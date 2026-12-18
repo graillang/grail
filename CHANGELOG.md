@@ -8,6 +8,15 @@
   implemented yet; owner decisions (2026-12-18) are recorded in its §7: `@` comptime
   canonical (`comptime` keyword deleted), `?` unchanged, capture lists keep brackets,
   float statics to implement, and the high-value Rattle subset adopted.
+- **Round 2 phase 0 (dual-accept):** `$name` is accepted everywhere `@name` attributes and
+  effects were written, with `$` canonical; `@` comptime forms remain the comptime sigil and
+  the `comptime` keyword forms still parse for now. `grail fmt` migrates `@attr` to `$attr`,
+  `comptime if/for/assert/embed/call/expr` to the `@` forms, and `<const N: T>` to `<@N: T>`,
+  token-safely (strings, comments, raw strings and f-string text are never rewritten inside).
+  **Hard removal pre-committed for 0.10.0**, the first minor shipping `$` canonical: the
+  `@attr`, `comptime`-keyword, `<const N>` and `f.get(x)` spellings are deleted there with
+  errors naming the `@`/`$` replacement, so the dual-accept window cannot harden into a
+  permanent two-spelling end state. See `docs/design/surface-consolidation-round2.md` §6.2.
 
 ## [0.9.0] (2026-12-18)
 

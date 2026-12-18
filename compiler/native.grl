@@ -24095,6 +24095,15 @@ fn unsafe_policy_of(c: &C, path: &[u8]) -> u64 {
 fn is_tok(c: &mut C, i: u64, text: &[u8]) -> bool {
     return (i < c.toks.len()) && (kind_at(&mut c, i) == 1) && is_at(&mut c, i, text);
 }
+// An attribute sigil: `$name` is canonical (round 2); `@name` is the dual-accepted legacy spelling.
+// Comptime forms keep `@` alone - the sigils are never interchangeable there.
+fn attr_sigil_at(c: &mut C, p: u64) -> bool {
+    k := kind_at(&mut c, p);
+    return (k == 36) || (k == 64);
+}
+fn attr_sigil_here(c: &mut C) -> bool {
+    return attr_sigil_at(&mut c, c.pos);
+}
 // Whether the declaration starting at token `at` (its `extern`) carries an effect claim: the
 // `@no_alloc`-style attributes before it, past a `pub` or `pub(crate)`.
 fn extern_claims_before(c: &mut C, at: u64) -> bool {
@@ -24105,7 +24114,7 @@ fn extern_claims_before(c: &mut C, at: u64) -> bool {
         j -= 4;
     }
     mut found := false;
-    while (j > 1) && (kind_at(&mut c, j - 2) == 64) && (kind_at(&mut c, j - 1) == 1) {
+    while (j > 1) && attr_sigil_at(&mut c, j - 2) && (kind_at(&mut c, j - 1) == 1) {
         if is_at(&mut c, j - 1, "no_alloc") || is_at(&mut c, j - 1, "no_panic") || is_at(&mut c, j - 1, "no_block")
             || is_at(&mut c, j - 1, "no_suspend") || is_at(&mut c, j - 1, "no_host") || is_at(&mut c, j - 1, "deterministic") {
             found = true;
@@ -35226,13 +35235,13 @@ fn implementation(c: &mut C, pass: u64) {
         expect(&mut c, "{");
         while !eat(&mut c, "}") {
             // A method carries effect claims the way a function does: `@no_alloc pub fn find(..)`.
-            while kind(&mut c) == 64 {
+            while attr_sigil_here(&mut c) {
                 if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
                     fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@no_host`, `@deterministic`, `@pure` and `@deprecated` only");
                 }
             }
             public := parse_visibility(&mut c);
-            while (public != 0) && (kind(&mut c) == 64) && (dep_attr_form(&mut c) != 0) {
+            while (public != 0) && attr_sigil_here(&mut c) && (dep_attr_form(&mut c) != 0) {
             }
             saved_mdep := c.in_deprecated;
             func(&mut c, pass, public);
@@ -35436,7 +35445,7 @@ fn implementation(c: &mut C, pass: u64) {
             }
             continue;
         }
-        while kind(&mut c) == 64 {
+        while attr_sigil_here(&mut c) {
             if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
                 fail(&mut c, "a method in an impl block takes `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@no_host`, `@deterministic`, `@pure` and `@deprecated` only");
             }
@@ -46870,12 +46879,12 @@ fn toplevel_item(c: &mut C, pass: u64) {
             ct_form(&mut c, pass, 1);
             return;
         }
-        if kind(&mut c) == 64 {
+        if attr_sigil_here(&mut c) {
             // Attributes a declaration carries: `@strict` (refinements), `@no_alloc` and `@no_panic`
             // (effects). They chain, and `@strict;` alone is the module-wide form.
             mut attrs := 0;
             mut strict_decl := 0;
-            while kind(&mut c) == 64 {
+            while attr_sigil_here(&mut c) {
                 mode := ref_strict_form(&mut c);
                 if mode == 2 {
                     // `@strict;`: every refinement obligation in this module is an error.
@@ -46910,7 +46919,7 @@ fn toplevel_item(c: &mut C, pass: u64) {
             fail(&mut c, "module-level `NAME := expr;` was removed in 0.9.0: write `const NAME: T = expr;` (or `static NAME: T = expr;`)");
         }
         // `pub @c struct` / `pub @copy enum` / `pub @deprecated fn`: attributes may follow visibility too.
-        while (public != 0) && (kind(&mut c) == 64) && ((layout_attr_form(&mut c) != 0) || (dep_attr_form(&mut c) != 0)) {
+        while (public != 0) && attr_sigil_here(&mut c) && ((layout_attr_form(&mut c) != 0) || (dep_attr_form(&mut c) != 0)) {
         }
         if eat(&mut c, "use") {
             parse_use_item(&mut c, pass, public);
@@ -82162,7 +82171,7 @@ fn statement_body(c: &mut C) {
         fail(&mut c, "a static is declared at module level, not inside a function: move it out of the body");
     }
     after := c.pos + 1;
-    if (kind(&mut c) == 64) && is_at(&mut c, after, "bounded") {
+    if attr_sigil_here(&mut c) && is_at(&mut c, after, "bounded") {
         // `@bounded(N) while ...`: the claim is proved here, before the loop is compiled.
         fx_bounded_form(&mut c);
         n := fx_bound(&mut c);

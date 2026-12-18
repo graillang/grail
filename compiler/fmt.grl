@@ -791,8 +791,12 @@ fn space(f: &F, s: &[u8], p: u64, i: u64, inline: u64) -> bool {
         return false;
     }
     // `pub @c struct`: an attribute after a word, or after `pub(crate)`.
-    if (k == 4) && (c == 64) && ((pk == 1) || ((pk == 4) && (pc == 41))) {
+    if (k == 4) && ((c == 64) || (c == 36)) && ((pk == 1) || ((pk == 4) && (pc == 41))) {
         return true;
+    }
+    // `@(2 + 3)`: a comptime expression sits against its sigil, as `@derive(` does.
+    if (k == 4) && (c == 40) && (pk == 4) && (pc == 64) {
+        return false;
     }
     if (k == 4) && (c == 91) && (pk == 1) && (f.end[p] < f.start[i]) {
         return true;
@@ -1201,7 +1205,7 @@ fn layout(f: &mut F, s: &[u8]) {
                 || is(&f, s, i, "lib")
                 || is(&f, s, i, "as")
                 || is(&f, s, i, "blocking"));
-            if !(is(&f, s, i, "pub") || is(&f, s, i, "unsafe") || is(&f, s, i, "comptime") || extern_word || in_pub_crate || ((i > 0) && punct(&f, i - 1, 64)) || (i < list_end)) {
+            if !(is(&f, s, i, "pub") || is(&f, s, i, "unsafe") || is(&f, s, i, "comptime") || extern_word || in_pub_crate || ((i > 0) && (punct(&f, i - 1, 64) || punct(&f, i - 1, 36))) || (i < list_end)) {
                 start = 0;
                 in_extern = 0;
             }
@@ -1209,7 +1213,7 @@ fn layout(f: &mut F, s: &[u8]) {
                 list_end = 0;
             }
         }
-        if (k == 4) && (c == 64) && (start != 0) {
+        if (k == 4) && ((c == 64) || (c == 36)) && (start != 0) {
             attr = 1;
         } else if (attr == 1) && (k == 1) {
             attr = 2;
@@ -1221,7 +1225,7 @@ fn layout(f: &mut F, s: &[u8]) {
         pub_crate_punct := (k == 4) && (((c == 40) && (i > 0) && is(&f, s, i - 1, "pub"))
             || ((c == 41) && (i > 2) && is(&f, s, i - 1, "crate") && punct(&f, i - 2, 40) && is(&f, s, i - 3, "pub")));
         extern_str := (in_extern != 0) && (k == 3) && (i > 0) && (is(&f, s, i - 1, "extern") || is(&f, s, i - 1, "lib") || is(&f, s, i - 1, "as"));
-        if start != 0 && k != 1 && k != 5 && k != 6 && !((k == 4) && (c == 64)) && !pub_crate_punct && !extern_str && (i >= list_end) {
+        if start != 0 && k != 1 && k != 5 && k != 6 && !((k == 4) && ((c == 64) || (c == 36))) && !pub_crate_punct && !extern_str && (i >= list_end) {
             start = 0;
             in_extern = 0;
         }
@@ -2423,6 +2427,135 @@ fn canonical_callable_properties(f: &F, s: &[u8]) -> u8[] {
     }
     return out;
 }
+// Round-2 migrations (docs/design/surface-consolidation-round2.md): the token-level rewrites
+// `grail fmt` applies on its way through a file. Tokens only - strings, raw strings, comments
+// and f-string text are single tokens here and are never rewritten inside. `@` comptime forms
+// and `x.@f` projection are untouched: `@` stays comptime, `$` takes attributes.
+fn sig_next(f: &F, i: u64) -> u64 {
+    mut j := i + 1;
+    while (j < f.kind.len()) && ((f.kind[j] == 5) || (f.kind[j] == 6)) {
+        j += 1;
+    }
+    return j;
+}
+fn sig_prev(f: &F, i: u64) -> u64 {
+    mut j := i;
+    while j != 0 {
+        j -= 1;
+        if (f.kind[j] != 5) && (f.kind[j] != 6) {
+            return j;
+        }
+    }
+    return f.kind.len();
+}
+fn round2_is_attr(f: &F, s: &[u8], i: u64) -> bool {
+    return is(&f, s, i, "derive")
+        || is(&f, s, i, "align")
+        || is(&f, s, i, "c")
+        || is(&f, s, i, "copy")
+        || is(&f, s, i, "packed")
+        || is(&f, s, i, "non_exhaustive")
+        || is(&f, s, i, "thread_affine")
+        || is(&f, s, i, "deprecated")
+        || is(&f, s, i, "no_alloc")
+        || is(&f, s, i, "no_panic")
+        || is(&f, s, i, "no_block")
+        || is(&f, s, i, "no_suspend")
+        || is(&f, s, i, "no_host")
+        || is(&f, s, i, "deterministic")
+        || is(&f, s, i, "pure")
+        || is(&f, s, i, "strict")
+        || is(&f, s, i, "bounded")
+        || is(&f, s, i, "action")
+        || is(&f, s, i, "invariant")
+        || is(&f, s, i, "witness");
+}
+fn round2_migrate(f: &F, s: &[u8]) -> u8[] {
+    n := f.kind.len();
+    mut starts := u64[];
+    mut ends := u64[];
+    mut reps := u8[][];
+    for i in n {
+        if punct(&f, i, 64) {
+            j := sig_next(&f, i);
+            if (j < n) && (f.kind[j] == 1) && round2_is_attr(&f, s, j) {
+                p := sig_prev(&f, i);
+                mut bad := false;
+                if p < n {
+                    if punct(&f, p, 46) || punct(&f, p, 60) {
+                        bad = true;
+                    }
+                }
+                if is(&f, s, j, "c") {
+                    after := sig_next(&f, j);
+                    if (after < n) && punct(&f, after, 40) {
+                        bad = true;
+                    }
+                }
+                if !bad {
+                    starts.push(f.start[i]);
+                    ends.push(f.end[i]);
+                    reps.push(dup_text("$"));
+                }
+            }
+            continue;
+        }
+        if is(&f, s, i, "comptime") {
+            j := sig_next(&f, i);
+            mut take := false;
+            if (j == i + 1) && (j < n) {
+                if is(&f, s, j, "if") || is(&f, s, j, "for") || is(&f, s, j, "assert") || is(&f, s, j, "embed") || punct(&f, j, 40) {
+                    take = true;
+                } else if f.kind[j] == 1 {
+                    after := sig_next(&f, j);
+                    if (after < n) && punct(&f, after, 40) {
+                        take = true;
+                    }
+                }
+                p := sig_prev(&f, i);
+                if (p < n) && punct(&f, p, 46) {
+                    take = false;
+                }
+            }
+            if take {
+                starts.push(f.start[i]);
+                ends.push(f.start[j]);
+                reps.push(dup_text("@"));
+            }
+            continue;
+        }
+        if punct(&f, i, 60) {
+            j := sig_next(&f, i);
+            if (j < n) && is(&f, s, j, "const") {
+                k := sig_next(&f, j);
+                if (k < n) && (f.kind[k] == 1) {
+                    m := sig_next(&f, k);
+                    if (m < n) && punct(&f, m, 58) {
+                        starts.push(f.start[j]);
+                        ends.push(f.end[j]);
+                        reps.push(dup_text("@"));
+                    }
+                }
+            }
+        }
+    }
+    if starts.len() == 0 {
+        return u8[];
+    }
+    mut out := u8[];
+    mut at := 0;
+    for r in starts.len() {
+        for b in at..starts[r] {
+            out.push(s[b]);
+        }
+        put(&mut out, reps[r]);
+        at = ends[r];
+    }
+    for b in at..s.len() {
+        out.push(s[b]);
+    }
+    return out;
+}
 pub fn format(source: &[u8]) -> u8[] {
     format_source(source, true)
 }
@@ -2443,6 +2576,8 @@ fn format_source(source: &[u8], migrate: bool) -> u8[] {
     scan(&mut f, source);
     mark_generics(&mut f, source);
     if migrate {
+        round2 := round2_migrate(&f, source);
+        if round2.len() != 0 { return format_source(&round2, migrate); }
         canonical := canonical_callable_properties(&f, source);
         if canonical.len() != 0 { return format_source(&canonical, migrate); }
         grouped := grouped_options(&f, source);
