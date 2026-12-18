@@ -23,7 +23,7 @@ is checked to agree.
 | `(a, b)`, `let (q, r) = ...;` | `(a, b)`, `(q, r) := ...;` | |
 | `\|n\| n > 4` | `\|n\| n > 4` | Types are inferred from the call; comparisons see through references. `\|n\| n > 4` abbreviates `\|n\| { n > 4 }`. |
 | `fn helper(..)` nested (no captures), or a closure | `fn helper(..) -> R { .. }` inside a body | A local function is a closure with a name: it may capture, and it may call itself (its result type then written). |
-| `F: Fn() -> R + Send + 'static` | `f: FnMut<Send, Owned>() -> R` | Bounds on the closure type: `Send`, `Share` (Rust's `Sync`), `Owned` (no borrows). A bare `Fn(..)` is neither `Send` nor `Share`. |
+| `F: Fn() -> R + Send + 'static` | `f: FnMut<Owned, Send>() -> R` | Bounds on the closure type: `Send`, `Share` (Rust's `Sync`), `Owned` (no borrows). A bare `Fn(..)` is neither `Send` nor `Share`. |
 | `data.par_chunks_mut(n).for_each(f)` (rayon) | `data.par_chunks_mut(n, f)` | Pieces of at most `n` elements; `f(base, piece)` gets the piece's first index; the split never depends on the number of cores. `v.into_par_chunks(n, f)`, `pool::range` and `data.par_chunks_reduce(..)` are the owned, index and folding forms. |
 | `rayon::join(a, b)` | `pool::join(a, b)` | `a` may run on another worker; `b` runs here. |
 | `v.iter().filter(..).collect()` | `v.iter().filter(..).collect()` | Borrows `v` and yields `&T`, lazily, in both; `v.into_iter()` moves the elements out. |

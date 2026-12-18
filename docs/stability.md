@@ -47,7 +47,7 @@ distinct compatibility promises before and after `1.0.0`:
 | `grail.toml` & `grail.lock` | Strict TOML subset; `grail.lock` format 2 | **Stable**; additive manifest keys on minor; lock schema versioned explicitly (`"lock": N`) |
 | CLI subcommands & primary flags | Stabilizing | **Stable** for documented user-facing subcommands and flags |
 | `--json` / `--diagnostics-json` | Protocol version 1 | **Versioned**; additive fields backwards-compatible within a protocol version |
-| Grail-to-Grail ABI, `.iface` (format 26), build caches | **Unstable** (toolchain-version-scoped) | **Unstable in `1.0`** by design — packages ship as source; C exports use explicit `extern "C" as "..."` names (versioned `_vN` by convention) |
+| Grail-to-Grail ABI, `.iface` (format 27), build caches | **Unstable** (toolchain-version-scoped) | **Unstable in `1.0`** by design — packages ship as source; C exports use explicit `extern "C" as "..."` names (versioned `_vN` by convention) |
 | Exported C library symbols (`pub extern "C" as "name"`) | Explicit C identifier (`_vN` recommended) | Explicit C identifier; C ABI contract in `docs/ffi.md` |
 
 ---
@@ -89,7 +89,7 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
 The following are **not** compatibility guarantees in `1.0` and may change in any release:
 
 - **No stable Grail-to-Grail ABI or plugin ABI:** Non-`@c` struct/enum layouts, vtable layouts,
-  internal calling conventions, `.iface` files (currently format 26), and compiler caches are
+  internal calling conventions, `.iface` files (currently format 27), and compiler caches are
   internal to a single compiler version. Packages are distributed as source and built with one
   pinned toolchain (see [docs/toolchains.md](toolchains.md)). Cross-binary boundaries use versioned
   C exports (`pub extern "C" as "name_v1"`).
@@ -234,14 +234,14 @@ Deprecations are marked in source with `@deprecated` or `@deprecated("reason")`,
 
 The [pre-1.0 audit closure ledger](../research/experiments/audit48/README.md) records the
 compatibility-relevant changes made while resolving its decisions. For source built against an
-earlier compiler in this line, rebuild generated `.iface` files (current format 26), then:
+earlier compiler in this line, rebuild generated `.iface` files (current format 27), then:
 
 - Replace the retired byte forwarders with methods: `bytes::find_byte(s, from, b)` becomes
   `s.find_byte(from, b)`, `bytes::load_u64(s, at)` becomes `s.load_u64(at)`, and
   `bytes::copy_back(&mut v, d, n)` becomes `v.copy_back(d, n)`.
 - Keep `FnOnce<no_block>` on lock callbacks. A callback that transfers ownership is valid; one
-  that leaves a blocking destructor for cleanup while the lock is held is rejected (E6150 or
-  E6122). Yielding is not blocking and keeps the lock held.
+  that leaves a blocking destructor for cleanup while the lock is held is rejected (`effect` or
+  `cleanup` property diagnostic, E6220). Yielding is not blocking and keeps the lock held.
 - Keep the type on forwarded results and handle them at the caller. `pool::with_class` can
   return owned results; eager fallbacks, discarded results and transfer of erased failures keep
   their existing restrictions. Error erasure carries an allocation or transfer cost where

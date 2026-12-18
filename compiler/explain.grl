@@ -41,6 +41,12 @@ fn same(x: &[u8], y: &[u8]) -> bool {
 // The code a diagnostic message carries, or "" for one without. The more specific messages come
 // first, so "use of moved, borrowed or partially initialized value" is a move error, not a borrow.
 pub fn code_of(msg: &[u8]) -> string {
+    // One family for every callable property diagnostic (docs/design/consolidation-plans.md, D6):
+    // the message names the property - retention, lifetime, capability, effect, cleanup or boxing -
+    // and the value or effect it was asked of. Folds the old E6122, E6150, E6211, E6212 and E6213.
+    if has(msg, "callable property `") && has(msg, "` is not satisfied: ") {
+        return "E6220";
+    }
     if same(msg, "thread-affine value may be live across suspension") {
         return "E6139";
     }
@@ -161,23 +167,8 @@ pub fn code_of(msg: &[u8]) -> string {
     if same(msg, "borrow is still used by implicit destruction") {
         return "E6121";
     }
-    if same(msg, "callable cleanup may violate the declared effect bound") {
-        return "E6122";
-    }
     if same(msg, "shared slice elements must be Share") {
         return "E6123";
-    }
-    if same(msg, "callable invocation may violate the declared effect bound") {
-        return "E6150";
-    }
-    if has(msg, "holds an erased closure that owns its environment") {
-        return "E6211";
-    }
-    if same(msg, "a kept callback parameter's type must say what its closure may borrow") {
-        return "E6213";
-    }
-    if has(msg, "is kept past the call: declare it") {
-        return "E6212";
     }
     if has(msg, "work budget exceeded: ") {
         return "E6210";
@@ -265,23 +256,11 @@ pub fn text(code: &[u8]) -> string {
     if same(code, "E6121") {
         return "E6121: borrow is still used by implicit destruction\n\nDrop the borrower before changing or consuming its source. User Drop may still inspect the borrow at scope exit.\n";
     }
-    if same(code, "E6122") {
-        return "E6122: callable cleanup may violate the declared effect bound\n\nA callback may be discarded without being called. Its `drop(...)` bound covers\nthat cleanup, even if the body would return every capture. Borrow the resource\nwhen its lifetime allows, or keep ownership outside the callback. E6150 covers\nwhat happens when the callback is called.\n";
-    }
     if same(code, "E6123") {
         return "E6123: shared slice elements must be Share\n\nMoving `&[T]` to another thread lets both threads read the same elements, which requires `Share(T)`. Move an owned copy or declare the element type shareable.\n";
     }
-    if same(code, "E6150") {
-        return "E6150: callable invocation may violate the declared effect bound\n\nA bound such as `Fn<no_alloc>` covers what happens during a call. This includes\ndropping captures still owned at the end of a consuming `FnOnce` call, even on\nan early return or `?` exit. Borrow the value or transfer it on every exit and\nclean it up outside the bound. Discarding an uncalled callback is a separate\nbound, `drop(...)` (E6122).\n";
-    }
-    if same(code, "E6211") {
-        return "E6211: an erased closure stored or returned needs a box\n\nAn erased closure type `Fn(T) -> R` lends a closure for a call. A field, a result, a static or\nan element that holds one owns its environment, which needs a box of its own: `^Fn(T) -> R`,\nbuilt with `^|x| ...`. Owning erasure is explicit so the allocation is visible.\n\n    struct Job { run: ^FnMut() -> u64 }\n    fn adder(k: u64) -> ^Fn(u64) -> u64 { ^[copy k] |x| x + k }\n";
-    }
-    if same(code, "E6213") {
-        return "E6213: a kept callback parameter's type must say what its closure may borrow\n\nA `keep` parameter's closure outlives the call, so its type states what the closure may borrow:\n`keep Fn<Owned>(..)` (nothing), `keep Fn<s>(..)` (storage of lifetime `s`), or a type parameter\n`f: keep F` whose closure type carries its own loans. A bare `Fn(..)` only says the closure is\nlent for the call.\n";
-    }
-    if same(code, "E6212") {
-        return "E6212: a callback parameter kept past the call\n\nA callable parameter (`f: Fn(..)`, `f: F` with a callable bound) is lent for the call: the function\nmay call it and pass it to other callable parameters. One that it returns, stores in a field or\na collection, or hands to a parameter declared `keep`, is declared `keep` itself:\n\n    fn remember<F: Fn() -> u64>(f: keep F) -> F { f }\n";
+    if same(code, "E6220") {
+        return "E6220: a callable property is not satisfied\n\nEvery callable type states its properties in one list, accepted in any order and printed in\ncanonical order: retention (`keep`, `Owned`), capabilities (`Send`, `Share`, `thread_affine`), at\nmost one lifetime, invocation effects (`no_alloc`, `no_panic`, `no_block`, `no_suspend`,\n`deterministic`, `no_host`), then cleanup `drop(...)` in the same order.\n\n    FnMut<keep, Send, s, no_alloc, drop(no_block)>(&Ctx) -> R\n\n`pure` is an input shorthand for `deterministic`, `no_block`, `no_suspend` and `no_host`; it prints\nexpanded. The message names the failed property and the value or effect it was asked of:\n\n- `effect`: calling a callback may exceed the bound on its call, such as `Fn<no_alloc>` (allows\n  allocating), `Fn<no_block>` (blocks), `Fn<no_suspend>` or `Fn<no_host>`. Move the effect out of\n  the callback or transfer ownership instead. A `?` or early return that leaves a capture owned\n  counts as part of a consuming call.\n- `cleanup`: discarding a callback without calling it may exceed its `drop(...)` bound (for\n  example `Fn<no_alloc, drop(no_alloc)>`). A callback the callee may drop uncalled owes the\n  cleanup proof too, even if its body returns every capture.\n- `retention`: a callable parameter is lent for the call. One the function returns, stores in a\n  field or collection, or hands to a parameter that keeps it states the `keep` property in its\n  callable type (`f: FnMut<keep, Owned>(..)`) or on its type parameter's bound (`F: Fn<keep>(..)`).\n  The old prefix `keep Fn(..)` / `f: keep F` is accepted as an alias.\n- `lifetime`: a kept erased callback outlives the call, so its type says what its closure may\n  borrow: `Fn<keep, Owned>(..)` (nothing), `Fn<keep, s>(..)` (storage of lifetime `s`), or a type\n  parameter `F: Fn<keep>(..)` whose closure type carries its own loans. A bare `Fn<keep>(..)` only\n  lends the closure for the call.\n- `boxing`: an erased closure stored in a field, returned, or held in a collection owns its\n  environment, which needs a box of its own: `^Fn(T) -> R`, built with `^|x| ...`.\n- `capability`: properties that contradict each other or the callable head, such as\n  `FnMut<Share>`, `thread_affine` with `Send` or `Share`, `Owned` with a lifetime, `keep` on a\n  boxed closure or `dyn` object, an unknown property, or a property a raw pointer `fn`/`cfn` does\n  not take (only invocation effects).\n\nThe five older codes E6122, E6150, E6211, E6212 and E6213 describe this one property family and\nare now reported as E6220.\n";
     }
     if same(code, "E6210") {
         return "E6210: work budget exceeded\n\nEach analysis that can grow faster than the code it reads (loan liveness, match\nexhaustiveness, range proofs, effect analysis, generic instantiation, compile-time evaluation)\ncounts its steps against a fixed budget per function. Steps, not time: the verdict is the same on\nevery machine, with or without a cache and with any number of workers.\n\n    error[E6210]: work budget exceeded: loan liveness of `parse` needs more than ... steps\n\nSplit the function the diagnostic names, as its help line suggests: each function is analysed\nwith a budget of its own. A compile-time evaluation has a budget per constant; a generic\ninstantiation is charged the size of its type arguments.\n";

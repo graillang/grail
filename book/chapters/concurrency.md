@@ -12,7 +12,7 @@ shareable elements (`Share(T)`), as `&T` does. Moving owned data or an exclusive
 only `Send(T)`. Results must hold no
 borrows. The library's generic bounds are spelled `Send`, `Share` and `Owned`, and a closure
 parameter states the same bounds on its type: `v.par_map(f)` takes `f: Fn<Share>(T) -> U`,
-`pool::spawn` takes `f: FnMut<Send, Owned>() -> R` (see "Saying what a closure may capture" in the
+`pool::spawn` takes `f: FnMut<Owned, Send>() -> R` (see "Saying what a closure may capture" in the
 closures chapter). A wrapper that takes a bare `Fn(..)` cannot pass it on to a worker: its type no
 longer shows the captures the worker would reach.
 

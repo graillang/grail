@@ -298,8 +298,8 @@ A claim also bounds the function's callable parameters, both calling them and dr
 caller proves the bound for the closure or named function it passes, at the place where it names it:
 
 ```
-error[E6150]: callable invocation may violate the declared effect bound
-error[E6122]: callable cleanup may violate the declared effect bound
+error[E6220]: callable property `effect` is not satisfied: calling it may allocate: ...
+error[E6220]: callable property `cleanup` is not satisfied: cleanup of the captured values may block: ...
 ```
 
 A parameter that states its own bounds keeps them exactly. The claim adds nothing to it, and the
