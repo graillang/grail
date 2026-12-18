@@ -898,6 +898,12 @@ refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and 
 | `size_of<T>()`, `align_of<T>()`, `offset_of<T>(field)` | Expression | Target layout queries returning `u64`. |
 | `<const N: u64>`, `<const B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
 
+`f.get(x)` is a compiler-recognised projection, not a library method: `f` must be the descriptor
+binding of an enclosing `comptime for`. For a read, `x` may be any value expression; for
+`&f.get(x)`, `&mut f.get(x)`, `f.get(x) = v` and `f.get(x) op= v`, `x` must be a binding, and the
+projection lowers to the same field place as `x.f` (with the same mutability and `@packed`
+checks). `f.name` and `f.index` remain descriptor properties.
+
 ```grl
 @c struct Packet {
     pub tag: u32,

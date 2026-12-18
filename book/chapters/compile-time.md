@@ -72,7 +72,9 @@ All fields must be visible. `f.get(x)` projects the exact field of `T`, not a sa
 another type or another specialization. Interpreted calls use the same descriptors and allow
 shared record arguments. The compiler charges the expanded body against its work budget.
 Inside, `f.name` is the field's name as a string, `f.index` its position, and `f.get(x)` the field
-itself, typed as that field is - so one generic function prints, compares or serialises any record:
+itself, typed as that field is. `f.get(x)` is a place, so `&f.get(x)`, `&mut f.get(x)` and
+`f.get(x) = value` mutate the exact field (with `x` a binding for the borrowed and assigned
+forms) - so one generic function prints, compares, updates or serialises any record:
 
 ```grl
 fn show<T>(v: &T) {
