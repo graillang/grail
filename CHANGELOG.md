@@ -1,5 +1,9 @@
 ## Unreleased
 
+- `[K: V]` brings its `hashmap` module in with the type: a declared module that writes a map
+  type, literal or method no longer needs `use hashmap;`. Existing `use hashmap;` lines stay
+  valid.
+
 - `grail fmt` lays out a long postfix chain with the head on the first line and one indented
   `.step` per line, a `??` fallback on its own line, and a chain that fits stays on one line.
   Chains with `?` steps, `.*` places, indexed heads, nested chains and a comment between steps
