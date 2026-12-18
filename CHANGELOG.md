@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Add `grail check --report effects[:FUNCTION]` to find checked promises
+  that rely on another package's inferred behavior. The optional report
+  names paths through local helpers, generic instances and destructors.
+  Regular checks still accept a proven but undeclared dependency.
+
 - Explain failing callback bounds at the captured value, including a consuming
   call's return or `?` exit and the `Drop` implementation, when known. E6150
   distinguishes this from disposal without a call (E6122). Effect rules and

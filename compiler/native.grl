@@ -44591,12 +44591,14 @@ fn fx_input_path(c: &C, parent: &u64[], from: u64, end: &[u8]) {
 // Resolve a source-level selector against the declarations, not a substring
 // of a linker symbol. Bare names are local to the entry module. A generic
 // needs the exact display name of an instance that this program emitted.
-fn fx_input_root(c: &mut C, selector: &[u8]) -> u64 {
-    entry := c.entry - 1;
-    if selector.len() == 0 {
-        return fx_find(&mut c, fx_func_symbol(&mut c, entry));
+fn fx_report_root(c: &mut C, selector: &[u8]) -> u64 {
+    mut m := u8[];
+    if c.entry != 0 {
+        if selector.len() == 0 {
+            return fx_find(&mut c, fx_func_symbol(&mut c, c.entry - 1));
+        }
+        m = c.funcs[c.entry - 1].module.copy();
     }
-    mut m := c.funcs[entry].module.copy();
     mut start := 0;
     mut end := selector.len();
     for i in selector.len() {
@@ -44637,11 +44639,210 @@ fn fx_input_root(c: &mut C, selector: &[u8]) -> u64 {
     }
     return found;
 }
+// Source order, so equally short report paths have a stable winner.
+fn fx_report_edges(c: &C) -> (u64[], u64[]) {
+    n := c.fx_syms.len();
+    mut first := u64[0; n];
+    mut next := u64[0; c.fx_edge_from.len()];
+    for i in next.len() {
+        e := next.len() - i - 1;
+        k := c.fx_edge_from[e];
+        next[e] = first[k];
+        first[k] = e + 1;
+    }
+    return (first, next);
+}
+// A whole-program view for API review, not another proof. Use the declaration
+// that owns a specialization, not the package that happened to emit it.
+fn fx_source_functions(c: &mut C) -> u64[] {
+    mut source := u64[0; c.fx_syms.len()];
+    for i in c.funcs.len() + c.specs.len() {
+        mut f := i;
+        mut sym := u8[];
+        if i < c.funcs.len() {
+            if (c.funcs[f].raw != 0) || (c.funcs[f].types != 0) { continue; }
+            sym = fx_func_symbol(&mut c, f);
+        } else {
+            spec := i - c.funcs.len();
+            f = c.specs[spec].template;
+            instance := special_name(&mut c, spec);
+            owner := c.funcs[f].module.copy();
+            sym = mangle_name(&mut c, owner, instance);
+        }
+        k := fx_find(&mut c, sym);
+        if (k == 0) || (c.fx_body[k - 1] == 0) { continue; }
+        source[k - 1] = f + 1;
+        if c.fx_entry_panic[k - 1] != 0 {
+            push_bytes(&mut sym, ".proved");
+            body := fx_find(&mut c, sym);
+            if body != 0 { source[body - 1] = f + 1; }
+        }
+    }
+    return source;
+}
+fn fx_promises(c: &C, k: u64) -> u64 {
+    return c.fx_attr_alloc[k] * DROP_NO_ALLOC + c.fx_attr_panic[k] * DROP_NO_PANIC
+        + c.fx_attr_block[k] * DROP_NO_BLOCK + (c.fx_attr_det[k] != 0).u64() * DROP_DET
+        + c.fx_attr_suspend[k] * DROP_NO_SUSPEND + c.fx_attr_host[k] * DROP_NO_HOST;
+}
+// The same exemptions as fx_solve. A task entry the runtime calls on a
+// separate stack, for example, need not satisfy its launcher's promises.
+fn fx_relies_on(c: &C, e: u64, effect: u64) -> bool {
+    kind := c.fx_edge_kind[e];
+    if (kind & (FX_EXECUTION_ONLY + FX_EDGE_DROPS)) != 0 { return false; }
+    if effect == DROP_NO_PANIC { return (kind & 16) == 0; }
+    if effect == DROP_DET { return (kind & 256) == 0; }
+    if effect == DROP_NO_HOST { return c.fx_host_boundary[c.fx_edge_from[e]] == 0; }
+    if (effect == DROP_NO_BLOCK) || (effect == DROP_NO_SUSPEND) {
+        return c.fx_fail_entry[c.fx_edge_to[e] - 1] == 0;
+    }
+    return true;
+}
+fn fx_boundary(c: &C, f: u64) -> u8[] {
+    if c.package_root.len() == 0 { return c.funcs[f].home.copy(); }
+    return find_mod_crate(&c, c.funcs[f].home);
+}
+fn fx_effect_path(c: &mut C, parent: &u64[], source: &u64[], target: u64, effect: &[u8]) -> u8[] {
+    mut line := u8[];
+    mut path := u64[];
+    mut at := target;
+    loop {
+        if (source[at] != 0) || same(c.fx_fn_name[at], "closure") { path.push(at); }
+        if parent[at] > c.fx_edge_from.len() { break; }
+        at = c.fx_edge_from[parent[at] - 1];
+    }
+    push_bytes(&mut line, "  @");
+    push_bytes(&mut line, effect);
+    push_bytes(&mut line, ": ");
+    for i in path.len() {
+        k := path[path.len() - i - 1];
+        if i != 0 {
+            push_bytes(&mut line, " -> ");
+            e := parent[k] - 1;
+            if (c.fx_edge_kind[e] & FX_DROP_HOOK) != 0 {
+                push_bytes(&mut line, c.fx_edge_why[e]);
+                push_bytes(&mut line, ".drop");
+                continue;
+            }
+        }
+        if source[k] != 0 {
+            owner := func_dep_module(&c, source[k] - 1);
+            receiver := c.funcs[source[k] - 1].owner;
+            if inherent_is_type_key(receiver) {
+                ty := inherent_owner_type(&mut c, receiver);
+                push_bytes(&mut line, source_type_name(&mut c, ty));
+            } else if starts_with(owner, ".") {
+                push_bytes(&mut line, c.funcs[source[k] - 1].home);
+            } else {
+                push_bytes(&mut line, owner);
+            }
+            push_bytes(&mut line, "::");
+        }
+        push_bytes(&mut line, c.fx_fn_name[k]);
+    }
+    push_bytes(&mut line, " (inferred, not declared)");
+    return line;
+}
+fn fx_effects(c: &mut C, selector: &[u8]) {
+    source := fx_source_functions(&mut c);
+    mut selected := 0;
+    if selector.len() != 0 {
+        selected = fx_report_root(&mut c, selector);
+        if (selected == 0) || (source[selected - 1] == 0) {
+            host::print("grail: effect report needs one emitted function; cannot resolve `");
+            host::print(selector);
+            host::print("`\n");
+            host::exit(1);
+        }
+    }
+    (first, next) := fx_report_edges(&c);
+    bits := cleanup_bound_bits_list();
+    names := cleanup_bound_names();
+    host::print("effects: inferred dependencies at the first ");
+    host::print(if c.package_root.len() == 0 { "module" } else { "package" });
+    host::print(" boundary (emitted functions only)\n");
+    mut roots := 0;
+    // Report one source path per (target, effect), not a line for every
+    // public caller of a widely shared helper. A selector narrows the roots.
+    mut row := u64[0; source.len() * bits.len()];
+    mut paths := u8[][];
+    mut count := u64[];
+    for root in source.len() {
+        if (source[root] == 0) || ((selected != 0) && (selected != root + 1)) { continue; }
+        claims := fx_promises(&c, root);
+        if claims == 0 { continue; }
+        f := source[root] - 1;
+        if selected == 0 {
+            if (c.funcs[f].public != 1) || ends_with(c.fx_syms[root], ".proved") { continue; }
+            owner := find_mod_crate(&c, c.funcs[f].home);
+            if same(owner, ".std") || ((c.package_root.len() != 0) && !same(owner, c.package_root)) { continue; }
+        }
+        roots += 1;
+        home := fx_boundary(&c, f);
+        for b in bits.len() {
+            effect := bits[b];
+            if (claims & effect) == 0 { continue; }
+            mut parent := u64[0; source.len()];
+            // Store the incoming edge plus one, so a drop can name its receiver.
+            parent[root] = c.fx_edge_from.len() + 1;
+            mut queue := u64[root];
+            mut cursor := 0;
+            while cursor < queue.len() {
+                k := queue[cursor];
+                cursor += 1;
+                mut link := first[k];
+                while link != 0 {
+                    e := link - 1;
+                    link = next[e];
+                    to := c.fx_edge_to[e];
+                    if (to == 0) || (parent[to - 1] != 0) || !fx_relies_on(&c, e, effect) { continue; }
+                    at := to - 1;
+                    parent[at] = e + 1;
+                    if source[at] != 0 {
+                        // Never descend into a dependency to demand declarations on
+                        // its private helpers. The boundary declaration is sufficient.
+                        if !same(home, fx_boundary(&c, source[at] - 1)) {
+                            if (fx_promises(&c, at) & effect) == 0 {
+                                key := at * bits.len() + b;
+                                if row[key] == 0 {
+                                    paths.push(fx_effect_path(&mut c, &parent, &source, at, names[b]));
+                                    count.push(0);
+                                    row[key] = paths.len();
+                                }
+                                count[row[key] - 1] += 1;
+                            }
+                            continue;
+                        }
+                    } else if c.fx_fn_file[at] != 0 && !same(c.fx_fn_name[at], "closure") {
+                        continue;
+                    }
+                    queue.push(at);
+                }
+            }
+        }
+    }
+    if roots == 0 {
+        host::print("  no declared effects on the selected functions\n");
+    } else if paths.len() == 0 {
+        host::print("  no inferred dependencies found\n");
+    }
+    for i in paths.len() {
+        host::print(paths[i]);
+        if count[i] > 1 {
+            host::print(" [");
+            mut n := u8[];
+            put_number(&mut n, count[i]);
+            host::print(n);
+            host::print(" callers]");
+        }
+        host::print("\n");
+    }
+}
 fn fx_inputs(c: &mut C, selector: &[u8]) {
     if c.entry == 0 {
         return;
     }
-    root := fx_input_root(&mut c, selector);
+    root := fx_report_root(&mut c, selector);
     if (root == 0) || (c.fx_body[root - 1] == 0) {
         if selector.len() == 0 {
             host::print("inputs: unknown (entry body unavailable)\n");
@@ -44658,14 +44859,7 @@ fn fx_inputs(c: &mut C, selector: &[u8]) {
         host::print(":\n");
     }
     n := c.fx_syms.len();
-    mut first := u64[0; n];
-    mut next := u64[0; c.fx_edge_from.len()];
-    for i in next.len() {
-        e := next.len() - i - 1;
-        k := c.fx_edge_from[e];
-        next[e] = first[k];
-        first[k] = e + 1;
-    }
+    (first, next) := fx_report_edges(&c);
     host::print("potential host inputs (not a determinism proof):\n");
     mut parent := u64[0; n];
     parent[root - 1] = root;
@@ -93258,7 +93452,8 @@ pub fn main() -> u64 {
     host_fn(&mut c, "cwd", 2);
     argc := host::argc();
     mut report_inputs := false;
-    mut input_selector := u8[];
+    mut report_effects := false;
+    mut report_selector := u8[];
     mut offset := 0;
     if 1 < argc {
         first := host::arg(1);
@@ -93584,7 +93779,14 @@ pub fn main() -> u64 {
                             if same(option, "--report-inputs") || (starts_with(option, "--report-inputs:") && (option.len() > 16)) {
                                 report_inputs = true;
                                 if option.len() > 16 {
-                                    input_selector = copy_bytes(option[16..]);
+                                    report_selector = copy_bytes(option[16..]);
+                                }
+                                c.fx_any = 1;
+                                offset += 1;
+                            } else if same(option, "--report-effects") || (starts_with(option, "--report-effects:") && (option.len() > 17)) {
+                                report_effects = true;
+                                if option.len() > 17 {
+                                    report_selector = copy_bytes(option[17..]);
                                 }
                                 c.fx_any = 1;
                                 offset += 1;
@@ -94270,7 +94472,10 @@ pub fn main() -> u64 {
     }
     }
     if report_inputs {
-        fx_inputs(&mut c, input_selector);
+        fx_inputs(&mut c, report_selector);
+    }
+    if report_effects {
+        fx_effects(&mut c, report_selector);
     }
     if (c.fn_dir.len() != 0) && (c.fn_quiet == 0) {
         // What this run did with the store, one line per module run: bodies replayed from cache,

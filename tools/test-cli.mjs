@@ -677,6 +677,94 @@ fn unused() { println(expired(&Live { offset: 0 })); }
   assert.equal(run(['check', '--report', 'inputs', '--cache', file], work, false).status, 2);
   checks += 8;
 }
+// A proof today is not a promise by a dependency. Crossing into another
+// module of the same package must not hide the actual package boundary.
+{
+  const dir = join(work, 'effect-report');
+  const cwd = join(dir, 'client');
+  const env = { ...process.env, GRAIL_PKG_STORE: join(dir, 'store'), GRAIL_CACHE_DIR: join(dir, 'cache') };
+  for (const pkg of ['client', 'numbers']) mkdirSync(join(dir, pkg, 'src'), { recursive: true });
+  writeFileSync(join(cwd, 'grail.toml'), `[package]
+name = "client"
+version = "0.1.0"
+[dependencies]
+numbers = { path = "../numbers" }
+[exports]
+api = ["downstream"]
+`);
+  writeFileSync(join(dir, 'numbers/grail.toml'), `[package]
+name = "numbers"
+version = "0.1.0"
+[exports]
+numbers = ["wrap", "stable"]
+`);
+  writeFileSync(join(cwd, 'src/main.grl'), 'use api;\nfn main() -> u64 { api::downstream() }\n');
+  writeFileSync(join(cwd, 'src/api.grl'), `module api;
+use helper;
+use numbers;
+@no_alloc @no_block pub fn downstream() -> u64 { helper::relay() + numbers::stable(8) }
+@no_block fn private_use() -> u64 { numbers::wrap(9) }
+`);
+  writeFileSync(join(cwd, 'src/helper.grl'), `module helper;
+use numbers;
+pub fn relay() -> u64 { numbers::wrap(7) }
+`);
+  const provider = claim => writeFileSync(join(dir, 'numbers/src/numbers.grl'), `module numbers;
+fn local() {}
+${claim}pub fn wrap<T>(x: T) -> T { local(); x }
+${claim ? '@no_block ' : ''}@no_alloc pub fn stable(x: u64) -> u64 { x }
+`);
+  provider('');
+  run(['update', '--offline'], cwd, true, env);
+  const report = name => run(['check', '--report', name], cwd, true, env).stdout;
+  const text = report('effects');
+  assert.match(text, /package boundary/);
+  assert.match(text, /@no_alloc: api::downstream -> helper::relay -> numbers::wrap<u64> \(inferred, not declared\)/);
+  assert.match(text, /@no_block: api::downstream -> numbers::stable/);
+  assert.equal(text.match(/inferred, not declared/g)?.length, 3);
+  assert.doesNotMatch(text, /private_use|numbers::local|@no_alloc: .*stable/);
+  assert.equal(report('effects:api::downstream'), text);
+  assert.match(report('effects:api::private_use'), /@no_block: api::private_use -> numbers::wrap<u64>/);
+  assert.match(report('effects:main'), /no declared effects/);
+  provider('@no_alloc @no_block ');
+  assert.match(report('effects'), /no inferred dependencies found/);
+  provider('');
+  assert.equal(report('effects'), text);
+  assert.doesNotMatch(run(['check'], cwd, true, env).stdout, /inferred dependencies/);
+  checks += 11;
+}
+// A standalone file uses module boundaries. Include libraries without a main
+// and the Drop hooks reached only through compiler-generated glue.
+{
+  const dir = join(work, 'effect-module'); mkdirSync(dir);
+  writeFileSync(join(dir, 'remote.grl'), `module remote;
+pub struct Handle { pub v: u64 }
+impl Drop for Handle { fn drop(&mut self) {} }
+pub fn wrap<T>(x: T) -> T { x }
+`);
+  writeFileSync(join(dir, 'api.grl'), `module api;
+use remote;
+@no_block pub fn consume(v: remote::Handle) -> u64 { v.v }
+@no_block pub fn consume_again(v: remote::Handle) -> u64 { v.v }
+@no_alloc pub fn clamped(v: u64) -> u64 { v.clamp(0, 255) }
+@no_alloc @no_panic @no_block @no_suspend @no_host @deterministic pub fn cross() -> u64 { remote::wrap(3) }
+`);
+  const check = name => ['check', '--no-entry', '--module-root', '.', 'api.grl', '--report', name];
+  const text = run(check('effects'), dir).stdout;
+  assert.match(text, /module boundary/);
+  assert.match(text, /@no_block: api::consume -> remote::Handle\.drop .*\[2 callers\]/);
+  assert.match(run(check('effects:api::consume_again'), dir).stdout, /@no_block: api::consume_again -> remote::Handle\.drop/);
+  assert.doesNotMatch(text, /drop glue/);
+  assert.match(text, /@no_alloc: api::clamped -> u64::clamp/);
+  assert.equal(text.match(/api::cross -> remote::wrap<u64>/g)?.length, 6);
+  for (const name of ['effects:', 'effects:missing', 'effects:remote::wrap', 'effects:remote::wrap<u8>']) {
+    assert.notEqual(run(check(name), dir, false).status, 0);
+  }
+  for (const flag of ['--cache', '--watch', '--json']) {
+    assert.equal(run([...check('effects'), flag], dir, false).status, 2);
+  }
+  checks += 13;
+}
 // `grail build --report checks`: every check left in the program's own functions, with its location
 // and kind; an index the prover settled is not among them.
 {

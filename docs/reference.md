@@ -817,7 +817,9 @@ graph (including runtime routines) and published in `.iface` files:
 A proof may rely on **inferred facts** about unannotated callees in another module. Those
 facts can change when a private helper or a destructor changes. To **promise** the property
 to callers, annotate the exported function itself. A generic promise is checked on each
-emitted instance. See [declarations versus facts](design/effects.md#interface-files).
+emitted instance. To see where a public claim relies on inference, use
+`grail check --report effects` (or `--report effects:module::function` for one caller).
+See [declarations versus facts](design/effects.md#interface-files).
 
 ### Effect Polymorphism on Callables
 
@@ -1204,7 +1206,7 @@ shapes = ["Circle", "area"]
 | Command | Purpose |
 |---|---|
 | `grail build [FILE] [flags]` | Compile executable or library (`-o OUT`, `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json FILE`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
-| `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
+| `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FN]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
 | `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs under the memory-checking interpreter; `--reload` runs under the hot-reload supervisor). |
 | `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check`, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |
 | `grail fmt [--check] [--json] [PATHS]` | Layout-only formatter (100 columns, 4 spaces); `--json` previews edits without writing. |

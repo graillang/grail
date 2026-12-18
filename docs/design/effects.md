@@ -336,6 +336,35 @@ under a generic wrapper and checks the client before and after reverting the edi
 `--interface` still requires sources; a saved interface with a mismatched source digest
 is stale even if the edit leaves all effects unchanged.
 
+### Finding inferred dependencies
+
+Use `grail check --report effects` before publishing or upgrading a dependency. A line like
+
+```text
+  @no_alloc: api::downstream -> helper::relay -> numbers::wrap<u64> (inferred, not declared)
+```
+
+means `downstream`'s promise holds **now**, not that `numbers` promises to keep `wrap`
+allocation-free. Ask the provider to declare it if that property is part of its API, or
+keep checking the client when upgrading. A declaration on `wrap` is enough; it need not
+also annotate private helpers. Each effect is separate: `@no_alloc` does not promise
+`@no_block`.
+
+- With a project, start at emitted `pub` functions in the root package and follow local
+  calls, including drops, to the first other package. With a standalone file, start at
+  emitted non-standard-library `pub` functions and use **module** boundaries instead.
+  The report groups repeated uses of a dependency by effect and callee, showing an
+  example path and the number of distinct calling roots when there is more than one.
+- Narrow it with `grail check --report effects:api::downstream` (also accepts a private
+  root or an emitted instance such as `'effects:api::relay<u64>'`). Bare names use the
+  entry module. For a library, use `--no-entry` and qualify the selector.
+- This is a human-readable whole-program report, not an additional proof or a reason
+  to reject a build. Run it separately from `--cache`, `--watch`, `--interface`, JSON
+  diagnostics and split builds. It shows named, emitted Grail callees, not all possible
+  specializations, unknown targets or foreign implementations. It traces the six
+  checked effects, including the corresponding components of `@pure`, not signature
+  restrictions, refinement proofs or loop bounds.
+
 ## `@bounded(n)`
 
 `@bounded(n)` is proved syntactically: `while i < K` (or `<=`, or with the bound on the left), where

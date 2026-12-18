@@ -1402,7 +1402,7 @@ fn build_argv(
     force_emit: bool = false,
     no_entry: bool = false,
     inputs: &[u8] = "".bytes(),
-    report_inputs: &[u8] = ""
+    check_report: &[u8] = ""
 .bytes()) -> u8[][] {
     check_only := flags % 2;
     debug := (flags / 2) % 2;
@@ -1464,8 +1464,8 @@ fn build_argv(
     if (flags / 134217728) % 2 != 0 {
         command.push(copy("--deny-warnings"));
     }
-    if report_inputs.len() != 0 {
-        command.push(cat("--report-", report_inputs));
+    if check_report.len() != 0 {
+        command.push(cat("--report-", check_report));
     }
     if report_checks != 0 {
         command.push(copy("--report-checks"));
@@ -1636,7 +1636,7 @@ fn compile_mode(
     force_emit: bool = false,
     no_entry: bool = false,
     inputs: &[u8] = "".bytes(),
-    report_inputs: &[u8] = ""
+    check_report: &[u8] = ""
 .bytes()) -> u64 {
     check_only := flags % 2;
     debug := (flags / 2) % 2;
@@ -1811,7 +1811,7 @@ fn compile_mode(
         force_emit: force_emit,
         no_entry: no_entry,
         inputs: inputs,
-        report_inputs: report_inputs
+        check_report: check_report
     );
     if inputs.len() != 0 {
         // `--print-inputs FILE` is the resolution oracle: the same command runs once more with the
@@ -1844,7 +1844,7 @@ fn compile_mode(
         && (diag.len() == 0)
         && !force_emit
         && (inputs.len() == 0)
-        && (report_inputs.len() == 0)
+        && (check_report.len() == 0)
         && linux_target(target)
         && (host::env("GRAIL_ANALYSIS_STEPS").len() == 0) {
         fast_check_key = cache_check_fast_key(&mut store, &command, asm, target);
@@ -8712,7 +8712,7 @@ struct Options {
     // `--report checks`: the build prints every check left in the program's own functions, with its
     // location and kind. One uncached run, so a cached module cannot hide its checks.
     report_checks: u64,
-    report_inputs: u8[],
+    check_report: u8[],
     // `--strict-refinements`: an obligation the prover cannot settle is refused, program-wide.
     strict: u64,
     // `--no-cache`: one compiler run over the whole program, nothing read from or filed in the
@@ -9192,12 +9192,17 @@ fn take_text(o: &mut Options, field: u64, word: &[u8]) {
     } else if field == F_CPU {
         o.cpu = cpu_level(word);
     } else if field == F_REPORT {
-        if eq(word, "inputs") || (starts(word, "inputs:") && (word.len() > 7)) {
-            o.report_inputs = copy(word);
+        if eq(word, "inputs") || (starts(word, "inputs:") && (word.len() > 7))
+            || eq(word, "effects") || (starts(word, "effects:") && (word.len() > 8)) {
+            if o.check_report.len() != 0 {
+                say("grail: choose one check report");
+                host::exit(2);
+            }
+            o.check_report = copy(word);
             return;
         }
         if !eq(word, "checks") {
-            say("grail: `--report` takes `checks` or `inputs[:FUNCTION]`");
+            say("grail: `--report` takes `checks`, `inputs[:FUNCTION]` or `effects[:FUNCTION]`");
             host::exit(2);
         }
         o.report_checks = 1;
@@ -9244,7 +9249,7 @@ fn options(args: &u8[][]) -> Options {
         verify: 0,
         verify_facts: 0,
         report_checks: 0,
-        report_inputs: u8[],
+        check_report: u8[],
         strict: 0,
         emit_ir: 0,
         dump_mir: 0,
@@ -9385,8 +9390,8 @@ fn interpret_program(h: &Home, entry: &[u8], modules: &u8[][], rules: &[u8], tar
     return host::command(argv);
 }
 fn build(args: &u8[][], o: &mut Options) -> u64 {
-    if o.report_inputs.len() != 0 {
-        say("grail: use `grail check --report inputs` for the host input report");
+    if o.check_report.len() != 0 {
+        say(cat("grail: use grail check --report ", o.check_report));
         return 2;
     }
     h := program_home(&o);
@@ -9794,11 +9799,12 @@ fn check_command(given: &u8[][]) -> u64 {
         }
         host::write_file(trace, trace_nodes(&files, trace_env(&files)));
     }
-    if o.report_inputs.len() != 0 {
-        // Need entry and all reachable bodies together, including private helpers.
+    if o.check_report.len() != 0 {
+        // Reports need all reachable bodies together, including private helpers.
         if (o.cache != 0) || (o.watch != 0) || (o.diag.len() != 0) || (o.iface.len() != 0)
-            || (o.no_entry != 0) || (o.split != 0) || (o.report_checks != 0) {
-            say("grail: --report inputs needs a standalone whole-program check");
+            || ((o.no_entry != 0) && starts(o.check_report, "inputs"))
+            || (o.split != 0) || (o.report_checks != 0) || ((o.json != 0) && starts(o.check_report, "effects")) {
+            say(cat(cat("grail: --report ", o.check_report), " needs a standalone whole-program check"));
             return 2;
         }
         o.whole = 1;
@@ -9874,7 +9880,7 @@ fn check_pass(h: &Home, o: &Options, diag: &[u8]) -> u64 {
             diag: diag,
             force_emit: o.iface_emit != 0,
             no_entry: o.no_entry != 0,
-            report_inputs: o.report_inputs[..],
+            check_report: o.check_report[..],
             inputs: o.inputs[..]
         );
     }
@@ -9897,7 +9903,7 @@ fn check_pass(h: &Home, o: &Options, diag: &[u8]) -> u64 {
         diag: diag,
         force_emit: o.iface_emit != 0,
         no_entry: o.no_entry != 0,
-        report_inputs: o.report_inputs[..],
+        check_report: o.check_report[..],
         inputs: o.inputs[..]
     );
 }
@@ -12751,6 +12757,7 @@ fn help() {
         "  grail build [FILE.grl] [--json] [-o OUT] [--target x86_64|aarch64|riscv64|windows-x86_64|windows-aarch64|macos-x86_64|macos-aarch64] [--release [--lto=thin|off]] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
     );
     say("  grail check [FILE.grl] [--json] [--deny-warnings]   type-check without building");
+    say("  grail check --report effects[:FUNCTION] trace claims relying on inferred effects in dependencies");
     say("  grail check --report inputs[:FUNCTION]   trace host inputs from the entry or a named function");
     say("  grail check --watch [--json] [--interval MS] [--debounce MS]   re-check on every change");
     say("  grail build --watch [--json] [--interval MS] [--debounce MS]   re-build on every change");
