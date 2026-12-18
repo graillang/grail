@@ -532,9 +532,48 @@ ${apply}fn main() { s := Slow { n: 2 }; println(apply([move s] || s.n)); }
   for (const cmd of ['check', 'build']) {
     const r = run([cmd, file], work, false);
     assert.equal(r.status, 1);
-    assert.match(r.stdout + r.stderr, /E6122[\s\S]*may block/);
+    assert.match(r.stdout + r.stderr, /E6122[\s\S]*may block: capture `s` is dropped when the callback is discarded/);
   }
   checks += 6;
+}
+// Destructor-only changes in a dependency can invalidate a previously filed
+// once body. The replayed edges must name the current capture and point at
+// the `?`, not the last token of the expression or the former byte offsets.
+{
+  const dir = join(work, 'callback-edits'); mkdirSync(dir);
+  const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store'), GRAIL_FN_CACHE: '1' };
+  const client = `use provider;
+fn pass(f: FnOnce<no_block>(u64?) -> provider::Slow?) -> provider::Slow? { f(1) }
+fn main() {
+    held := provider::Slow { n: 7 };
+    v := pass([move held] |n| -> provider::Slow? {
+        x := n?;
+        held
+    });
+}
+`;
+  for (const cmd of ['check', 'build']) {
+    for (const [slow, prefix] of [[false, ''], [true, ''], [true, '// moved\n\n'], [false, '']]) {
+      writeFileSync(join(dir, 'provider.grl'), `module provider;
+use host;
+pub struct Slow { pub n: u64 }
+impl Drop for Slow { fn drop(&mut self) { ${slow ? 'host::sleep_ms(1);' : ''} } }
+`);
+      const text = prefix + client;
+      writeFileSync(join(dir, 'main.grl'), text);
+      const r = run([cmd, '--json', '--cache', '--module-root', '.', 'main.grl'], dir, false, env);
+      assert.equal(r.status, Number(slow), r.stdout + r.stderr);
+      if (slow) {
+        const d = JSON.parse(r.stdout.trim().split('\n').at(-1)).diagnostics.find(d => d.severity === 'error');
+        assert.equal(d.code, 'E6150');
+        assert.match(d.help.join(' '), /capture `held` is still owned on the `\?` exit; `provider::Slow\.drop`/);
+        assert.deepEqual(d.related.map(l => text.slice(l.start, l.end)), ['held', '?']);
+        assert.equal(d.related[0].start, text.indexOf('held]'));
+        assert.equal(d.related[1].start, text.indexOf('n?;') + 1);
+      }
+      checks++;
+    }
+  }
 }
 // `grail check` reads `--module-root` as `grail build` does, every one of them.
 mkdirSync(join(work, 'roots/a'), { recursive: true }); mkdirSync(join(work, 'roots/b'), { recursive: true });

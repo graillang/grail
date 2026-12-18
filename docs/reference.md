@@ -830,6 +830,14 @@ emitted instance. See [declarations versus facts](design/effects.md#interface-fi
 - Supported callable effect bounds are `no_alloc`, `no_panic`, `no_block`, `no_suspend`,
   `deterministic`, `no_host`, and `pure` (for both invocation and `drop(...)`). Violations report
   E6150 (invocation) or E6122 (cleanup).
+- **`FnOnce` has two ways to finish.** Calling it includes cleanup of the captures it
+  still owns at each exit (including `return` and `?`). Discarding it without calling
+  it cleans up **all** its captures. For example, a lock callback with `no_block`
+  may return a captured value with a blocking destructor to the caller to drop after
+  unlocking. Reading a field and leaving the value behind instead can block inside
+  the lock (E6150). A separate `drop(no_block)` bound would still reject the capture
+  even if every call returns it (E6122). Borrow instead when the owner can outlive
+  the callback.
 
 ### State-Machine Specification Annotations
 

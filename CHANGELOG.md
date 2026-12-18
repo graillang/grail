@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Explain failing callback bounds at the captured value, including a consuming
+  call's return or `?` exit and the `Drop` implementation, when known. E6150
+  distinguishes this from disposal without a call (E6122). Effect rules and
+  accepted programs are unchanged.
+
 - Flag linear resources abandoned on a worker stack. E6203 rejects an explicit
   panic with an outstanding owner in the same frame; W0003 reports possible
   traps through checks and calls (`--deny-warnings` to enforce). `defer` is

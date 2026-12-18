@@ -1424,6 +1424,7 @@ struct C {
     fx_attr_det: u64[],
     fx_det: u64[],
     fx_det_via: u64[],
+    fx_suspend_via: u64[],
     fx_attr_block: u64[],
     fx_pin_types: u64[],
     fx_attr_suspend: u64[],
@@ -10927,8 +10928,14 @@ fn once_exit_effects(c: &mut C, root: u64) {
         k := j + 2;
         ty := field_type(&mut c, c.once_env_ty, k);
         field := member_place(&mut c, root, k, ty);
-        if ownership::status(&c.check, field) != 2 {
+        status := ownership::status(&c.check, field);
+        if status != 2 {
+            edge := c.fx_edge_kind.len();
             holder_step(&mut c, ty);
+            fx_capture_field(&mut c, edge, k);
+            if (status == 3) && (edge < c.fx_edge_kind.len()) {
+                c.fx_edge_kind[edge] = c.fx_edge_kind[edge] | FX_CAPTURE_MAYBE;
+            }
         }
     }
 }
@@ -18011,6 +18018,16 @@ const FX_PROGRAM_CHECK: u64 = 8796093022208;
 const FX_THREAD_ENTRY: u64 = 17592186044416;
 const FX_INTERNAL_CHECK: u64 = 35184372088832;
 const FX_PANIC_EXIT: u64 = 70368744177664;
+// Diagnostic provenance only. Field numbers, not names, survive sharing a
+// structural drop helper between environments. The high 15 bits are the
+// one-based capture ordinal (0 when unavailable). See fx_capture_help.
+const FX_DROP_HOOK: u64 = 140737488355328;
+const FX_CAPTURE_MAYBE: u64 = 281474976710656;
+fn fx_capture_field(c: &mut C, e: u64, field: u64) {
+    if (e < c.fx_edge_kind.len()) && (field >= 2) && (field - 1 < 32768) {
+        c.fx_edge_kind[e] = c.fx_edge_kind[e] | ((field - 1) << 49);
+    }
+}
 // Invocation bits moved to the cleanup positions, so both bounds share one edge encoding.
 fn invoke_as_drop(bits: u64) -> u64 {
     return (bits & CALL_BOUNDS) >> 8;
@@ -18364,6 +18381,7 @@ fn closure_effects_hold(c: &mut C, actual: u64, expected_mode: u64) -> bool {
         required := need | residual;
         return ((am & CLOSURE_UNBUILT) != 0) || ((am & required) == required);
     }
+    first := c.fx_edge_kind.len();
     if (need & DROP_BOUNDS) != 0 {
         cleanup_obligation(&mut c, env, need & DROP_BOUNDS);
     }
@@ -18374,6 +18392,18 @@ fn closure_effects_hold(c: &mut C, actual: u64, expected_mode: u64) -> bool {
     }
     if (need & CALL_BOUNDS) != 0 {
         invoke_obligation(&mut c, closure_body_symbol(&mut c, actual), need & CALL_BOUNDS);
+    }
+    // Keep the concrete identity on the conversion. Drop helpers may be
+    // shared even when the names or binding sites of the captures differ.
+    if first < c.fx_edge_kind.len() {
+        idx := find_closure_by_decl(&mut c, ty_arg(&mut c, env));
+        if (idx != 0) && (c.closures[idx - 1].captures.len() != 0) {
+            for e in first..c.fx_edge_kind.len() {
+                if (c.fx_edge_kind[e] & (FX_EDGE_CLEANUP + FX_EDGE_INVOKE)) != 0 {
+                    c.fx_edge_why[e] = c.closures[idx - 1].symbol.copy();
+                }
+            }
+        }
     }
     return true;
 }
@@ -18472,6 +18502,19 @@ fn affine_erasure_fail(c: &mut C, actual: u64, spelling: &[u8]) {
 }
 // The help for a closure whose borrowed captures cannot go where it is going: the capture list that
 // gives it the values instead (`[move bytes, copy at]`). Closure `index` + 1, or 0 for none.
+// From a closure body's start to `||`, the first `|` of `|..|`, or
+// `fn` for a named local function, in the currently loaded file.
+fn closure_opening_bar(c: &mut C, start: u64) -> u64 {
+    mut at := start;
+    while (at > 0) && (kind_at(&mut c, at) != 124) && (kind_at(&mut c, at) != 274) && !is_at(&mut c, at, "fn") {
+        at -= 1;
+    }
+    if (at > 0) && (kind_at(&mut c, at) == 124) {
+        at -= 1;
+        while (at > 0) && (kind_at(&mut c, at) != 124) { at -= 1; }
+    }
+    return at;
+}
 fn closure_capture_help(c: &mut C, index: u64) {
     if index == 0 {
         return;
@@ -18515,16 +18558,7 @@ fn closure_capture_help(c: &mut C, index: u64) {
     // Point at where the list goes: the literal's opening bar (or `fn` of a local function).
     mut at := c.closures[index - 1].start;
     if (c.closures[index - 1].file == c.file) && (at < c.toks.len()) {
-        while (at > 0) && (kind_at(&mut c, at) != 124) && (kind_at(&mut c, at) != 274) && !is_at(&mut c, at, "fn") {
-            at -= 1;
-        }
-        if kind_at(&mut c, at) == 124 {
-            // `|a, b|`: the closing bar was found; its opening one is the literal's start.
-            at -= 1;
-            while (at > 0) && (kind_at(&mut c, at) != 124) {
-                at -= 1;
-            }
-        }
+        at = closure_opening_bar(&mut c, at);
         mut label := copy_bytes("write `[");
         push_bytes(&mut label, entries);
         push_bytes(&mut label, "]` here");
@@ -29533,7 +29567,7 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     dep_surface := fn_dep_surface(&mut c, at, tok_end);
     place := fn_place(&mut c, at);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey 10\nunit ");
+    push_bytes(&mut key, "grail-fnkey 11\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -30800,6 +30834,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_attr_det: copy_numbers(&s.fx_attr_det),
         fx_det: copy_numbers(&s.fx_det),
         fx_det_via: copy_numbers(&s.fx_det_via),
+        fx_suspend_via: copy_numbers(&s.fx_suspend_via),
         fx_attr_block: copy_numbers(&s.fx_attr_block),
         fx_pin_types: u64[],
         fx_attr_suspend: copy_numbers(&s.fx_attr_suspend),
@@ -42554,6 +42589,7 @@ fn fx_sym(c: &mut C, sym: &[u8]) -> u64 {
     c.fx_attr_det.push(0);
     c.fx_det.push(0);
     c.fx_det_via.push(0);
+    c.fx_suspend_via.push(0);
     c.fx_attr_block.push(0);
     c.fx_attr_suspend.push(0);
     c.fx_own_block.push(0);
@@ -44070,6 +44106,7 @@ fn fx_solve(c: &mut C) {
         }
         if ((to == 0) || (c.fx_body[to - 1] == 0)) && (c.fx_suspend[from] == 0) && fx_suspends(&c, e) {
             c.fx_suspend[from] = 1;
+            c.fx_suspend_via[from] = e + 1;
             set = 1;
         }
         if (bl != 0) && (c.fx_block[from] == 0) {
@@ -44144,6 +44181,7 @@ fn fx_solve(c: &mut C) {
             }
             if (c.fx_suspend[k] != 0) && (c.fx_suspend[from] == 0) && (c.fx_fail_entry[k] == 0) {
                 c.fx_suspend[from] = 1;
+                c.fx_suspend_via[from] = e + 1;
                 set = 1;
             }
             if (c.fx_block[k] != 0) && (c.fx_block[from] == 0) && (c.fx_fail_entry[k] == 0) {
@@ -44692,6 +44730,131 @@ fn fx_inputs(c: &mut C, selector: &[u8]) {
 }
 // Each conversion of a concrete environment into a bounded callable is checked
 // against the solved effects of that environment's cleanup.
+// The same witness used by fx_cleanup_report, as a sequence of edges.
+// Only a failing conversion walks it. Ordinary invocation errors retain
+// their original call chain, including named function conversions.
+fn fx_cleanup_step(c: &C, k: u64, effect: u64) -> u64 {
+    if effect == DROP_DET { return c.fx_det_via[k]; }
+    if effect == DROP_NO_SUSPEND { return c.fx_suspend_via[k]; }
+    if effect == DROP_NO_HOST { return c.fx_host_edge[k]; }
+    mut next := 0;
+    if effect == DROP_NO_ALLOC { next = c.fx_alloc_thru[k]; }
+    if effect == DROP_NO_PANIC { next = c.fx_panic_thru[k]; }
+    if effect == DROP_NO_BLOCK { next = c.fx_block_thru[k]; }
+    if next == 0 { return 0; }
+    return fx_edge_of(&c, k, next);
+}
+// Find the written name only inside the literal's own capture list. The
+// list precedes the closure unit's start; its absolute offsets are not in
+// the unit and must not be reused across edits.
+fn fx_label_capture(c: &mut C, idx: u64, name: &[u8]) {
+    mut at := c.closures[idx].start;
+    if (c.closures[idx].file != c.file) || (at >= c.toks.len()) { return; }
+    at = closure_opening_bar(&mut c, at);
+    if (at == 0) || !is_at(&mut c, at - 1, "]") { return; }
+    at -= 1;
+    while at > 0 {
+        at -= 1;
+        if is_at(&mut c, at, "[") { break; }
+        if (at > 0) && is_at(&mut c, at - 1, "move") && token_names(&mut c, at, name) {
+            diag_label(&mut c, at, "captured here");
+            break;
+        }
+    }
+}
+fn fx_capture_help(c: &mut C, root: u64, effect: u64) -> u8[] {
+    mut out := u8[];
+    if (effect == 0) || (c.fx_edge_why[root].len() == 0) { return out; }
+    mut which := 0;
+    for i in c.closures.len() {
+        if same(c.closures[i].symbol, c.fx_edge_why[root]) {
+            which = i + 1;
+            break;
+        }
+    }
+    if which == 0 { return out; }
+    idx := which - 1;
+    mut k := c.fx_edge_to[root];
+    mut field := 0;
+    mut hook := 0;
+    for hop in 64 {
+        if k == 0 { break; }
+        step := fx_cleanup_step(&c, k - 1, effect);
+        if step == 0 { break; }
+        e := step - 1;
+        kind := c.fx_edge_kind[e];
+        if ((kind >> 49) != 0) && (field == 0) { field = step; }
+        // A body can itself call or discard other closures. The field
+        // must be reached directly on exit, or through the environment's
+        // own compiler-generated wrapper and step, never via user code.
+        if (field == 0) && ((kind & 4) == 0) { return out; }
+        if (kind & FX_DROP_HOOK) != 0 {
+            hook = step;
+            break;
+        }
+        k = c.fx_edge_to[e];
+    }
+    if field == 0 { return out; }
+    edge := field - 1;
+    kind := c.fx_edge_kind[edge];
+    ordinal := kind >> 49;
+    if ordinal > c.closures[idx].captures.len() { return out; }
+    name := c.closures[idx].captures[ordinal - 1].copy();
+    file := c.fx_edge_file[root];
+    load_file(&mut c, file);
+    c.file = file;
+    fx_label_capture(&mut c, idx, name);
+    push_bytes(&mut out, "capture `");
+    push_bytes(&mut out, name);
+    if (c.fx_edge_kind[root] & FX_EDGE_CLEANUP) != 0 {
+        push_bytes(&mut out, "` is dropped when the callback is discarded without calling it");
+    } else if (kind & 4) != 0 {
+        push_bytes(&mut out, "` is dropped after the consuming call");
+    } else {
+        if (kind & FX_CAPTURE_MAYBE) != 0 {
+            push_bytes(&mut out, "` may still be owned");
+        } else {
+            push_bytes(&mut out, "` is still owned");
+        }
+        mut pos := c.fx_edge_pos[edge];
+        if (file == c.fx_edge_file[edge]) && (pos < c.toks.len()) {
+            if (pos > 0) && is_at(&mut c, pos - 1, "?") { pos -= 1; }
+            if is_at(&mut c, pos, "?") {
+                push_bytes(&mut out, " on the `?` exit");
+            } else if is_at(&mut c, pos, "return") {
+                push_bytes(&mut out, " at this return");
+            } else {
+                push_bytes(&mut out, " when the callback exits");
+            }
+            diag_label(&mut c, pos, "capture cleaned up on this exit");
+        }
+    }
+    if hook != 0 {
+        push_bytes(&mut out, "; `");
+        push_bytes(&mut out, c.fx_edge_why[hook - 1]);
+        push_bytes(&mut out, ".drop`");
+        target := c.fx_edge_to[hook - 1];
+        if target != 0 {
+            next := fx_cleanup_step(&c, target - 1, effect);
+            if next != 0 {
+                called := c.fx_edge_to[next - 1];
+                if (called != 0) && (c.fx_fn_name[called - 1].len() != 0) {
+                    shown := c.fx_fn_name[called - 1].copy();
+                    if starts_with(shown, "rt_") || starts_with(shown, "drop glue for ") { return out; }
+                    push_bytes(&mut out, " calls `");
+                    if starts_with(shown, "f_host_") {
+                        push_bytes(&mut out, "host::");
+                        push_bytes(&mut out, shown[7..]);
+                    } else {
+                        push_bytes(&mut out, shown);
+                    }
+                    push_bytes(&mut out, "`");
+                }
+            }
+        }
+    }
+    return out;
+}
 fn fx_cleanup_report(c: &mut C) {
     for e in c.fx_edge_from.len() {
         kind := c.fx_edge_kind[e];
@@ -44701,28 +44864,31 @@ fn fx_cleanup_report(c: &mut C) {
         invoking := (kind & FX_EDGE_INVOKE) != 0;
         to := c.fx_edge_to[e];
         mut what := u8[];
+        mut effect := 0;
         if to == 0 {
             what = copy_bytes("cannot be followed by this check");
         } else if ((kind & DROP_NO_ALLOC) != 0) && (c.fx_alloc[to - 1] != 0) {
-            what = copy_bytes("may allocate: ");
-            push_bytes(&mut what, fx_chain(&c, &c.fx_alloc_thru, to - 1, 8));
+            effect = DROP_NO_ALLOC;
+            what = copy_bytes("may allocate");
         } else if invoking && ((kind & DROP_NO_PANIC) != 0) && (c.fx_entry_panic[to - 1] != 0) {
             // The callable promises to accept its whole domain. Unlike a direct call, a
             // conversion has no arguments that could prove the checked entry unnecessary.
             what = copy_bytes("may fail a parameter refinement at entry");
         } else if ((kind & DROP_NO_PANIC) != 0) && (c.fx_panic[to - 1] != 0) {
-            what = copy_bytes("may fail: ");
-            push_bytes(&mut what, fx_chain(&c, &c.fx_panic_thru, to - 1, 8));
+            effect = DROP_NO_PANIC;
+            what = copy_bytes("may fail");
         } else if ((kind & DROP_NO_BLOCK) != 0) && (c.fx_block[to - 1] != 0) {
-            what = copy_bytes("may block: ");
-            push_bytes(&mut what, fx_chain(&c, &c.fx_block_thru, to - 1, 8));
+            effect = DROP_NO_BLOCK;
+            what = copy_bytes("may block");
         } else if ((kind & DROP_DET) != 0) && (c.fx_det[to - 1] != 0) {
+            effect = DROP_DET;
             what = copy_bytes("may observe or change state outside its inputs");
         } else if ((kind & DROP_NO_SUSPEND) != 0) && (c.fx_suspend[to - 1] != 0) {
+            effect = DROP_NO_SUSPEND;
             what = copy_bytes("may suspend its task");
         } else if ((kind & DROP_NO_HOST) != 0) && (c.fx_host[to - 1] != 0) {
-            what = copy_bytes("may perform ambient host I/O: ");
-            push_bytes(&mut what, fx_chain_host(&mut c, to - 1, 8));
+            effect = DROP_NO_HOST;
+            what = copy_bytes("may perform ambient host I/O");
         }
         if what.len() != 0 {
             mut help := u8[];
@@ -44735,9 +44901,25 @@ fn fx_cleanup_report(c: &mut C) {
                 closure_bounds_text_named(&mut bound, kind & DROP_BOUNDS, "");
             }
             push_bytes(&mut help, what);
+            mut detail := fx_capture_help(&mut c, e, effect);
+            named := detail.len() != 0;
+            if !named {
+                if effect == DROP_NO_ALLOC { detail = fx_chain(&c, &c.fx_alloc_thru, to - 1, 8); }
+                if effect == DROP_NO_PANIC { detail = fx_chain(&c, &c.fx_panic_thru, to - 1, 8); }
+                if effect == DROP_NO_BLOCK { detail = fx_chain(&c, &c.fx_block_thru, to - 1, 8); }
+                if effect == DROP_NO_HOST { detail = fx_chain_host(&mut c, to - 1, 8); }
+            }
+            if detail.len() != 0 {
+                push_bytes(&mut help, ": ");
+                push_bytes(&mut help, detail);
+            }
             push_bytes(&mut help, "; the callable type it becomes requires `");
             push_bytes(&mut help, bound[3..]);
-            push_bytes(&mut help, "` (an effect claim on a function bounds its callable parameters)");
+            if named {
+                push_bytes(&mut help, "`. Borrow instead, or keep cleanup outside this bound.");
+            } else {
+                push_bytes(&mut help, "` (an effect claim on a function bounds its callable parameters)");
+            }
             diag_help(&mut c, help);
             if invoking {
                 fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], copy_bytes("callable invocation may violate the declared effect bound"));
@@ -45031,7 +45213,7 @@ fn fx_report(c: &mut C) {
             if edge != 0 {
                 at_file = c.fx_edge_file[edge - 1];
                 at_pos = c.fx_edge_pos[edge - 1];
-                if c.fx_edge_why[edge - 1].len() != 0 {
+                if (c.fx_edge_why[edge - 1].len() != 0) && ((c.fx_edge_kind[edge - 1] & (FX_EDGE_CLEANUP + FX_EDGE_INVOKE + FX_DROP_HOOK)) == 0) {
                     push_bytes(&mut msg, "\n = ");
                     push_bytes(&mut msg, c.fx_edge_why[edge - 1]);
                 }
@@ -64742,7 +64924,7 @@ fn fn_closure_key(c: &mut C, unit: &[u8], symbol: &[u8], decl: u64, from_byte: u
     dep_surface := fn_dep_surface(&mut c, start_tok, end_tok);
     place := fn_place(&mut c, start_tok);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey-cl 4\nunit ");
+    push_bytes(&mut key, "grail-fnkey-cl 5\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -80522,7 +80704,16 @@ fn return_exit(c: &mut C, how: u64) {
     if (c.defers.len() != 0) && (is_result_union(&mut c, expected_result)) {
         err = returned_failure(&mut c, written, expected_result);
     }
+    edges := c.fx_edge_kind.len();
     exit_cleanup(&mut c, 0, 0, err, v.t, v.ty);
+    if c.once_env != 0 {
+        exit := if ((how == 0) || (how == 3)) && (rstart != 0) { rstart - 1 } else { rstart };
+        for e in edges..c.fx_edge_kind.len() {
+            if (c.fx_edge_kind[e] >> 49) != 0 {
+                c.fx_edge_pos[e] = exit;
+            }
+        }
+    }
     restore := c.export_tls;
     if restore != 0 {
         tls_leave_callback(&mut c, restore, c.export_adopt, c.export_pin);
@@ -84575,6 +84766,16 @@ fn drop_step_symbol(name: u8[]) -> u8[] {
     }
     return out;
 }
+// Attach the user hook's receiver, not the enclosing holder's type: an
+// outer record may only call a destructor through one of its fields.
+fn drop_hook_call(c: &mut C, hook: &[u8], ty: u64) {
+    e := c.fx_edge_kind.len();
+    call_out(&mut c, hook);
+    if e < c.fx_edge_kind.len() {
+        c.fx_edge_kind[e] = c.fx_edge_kind[e] | FX_DROP_HOOK;
+        c.fx_edge_why[e] = source_type_name(&mut c, ty);
+    }
+}
 // The step that `holder_drop(t)` would reach with a word of `t` in %rdi, or "" when the drop is
 // not a helper call (a plain box is only freed, a value with nothing to drop has no helper).
 fn holder_step(c: &mut C, t: u64) -> u8[] {
@@ -85016,12 +85217,12 @@ fn emit_drops(c: &mut C) {
                     if direct(&mut c, ty) {
                         // A record's `&mut T` is the record's address: the receiver is the value.
                         o(&mut c, "movq %r12,%rdi\n");
-                        call_out(&mut c, hook);
+                        drop_hook_call(&mut c, hook, ty);
                     } else {
                         // An enum's `&mut T` is the address of a word holding it, so the receiver
                         // is one scratch word (two, to keep the call 16-byte aligned).
                         o(&mut c, "subq $16,%rsp\nmovq %r12,(%rsp)\nmovq %rsp,%rdi\n");
-                        call_out(&mut c, hook);
+                        drop_hook_call(&mut c, hook, ty);
                         o(&mut c, "addq $16,%rsp\n");
                     }
                 }
@@ -85193,6 +85394,7 @@ fn emit_drops(c: &mut C) {
                         count = 0;
                     }
                     is_enum := d.is_enum;
+                    environment := same(d.module, ".closure");
                     for i in count {
                         t := field_type(&mut c, ty, i);
                         // A framed Copy record owns nothing but, held in a word of its own (an enum's
@@ -85223,7 +85425,7 @@ fn emit_drops(c: &mut C) {
                                     phook := drop_hook_symbol(&mut c, pt);
                                     if phook.len() != 0 {
                                         o(&mut c, "leaq 8(%r12),%rdi\n");
-                                        call_out(&mut c, phook);
+                                        drop_hook_call(&mut c, phook, pt);
                                     }
                                     payload_fields(&mut c, t, i, 0, tail, step_sym);
                                     mark(&mut c, over);
@@ -85252,7 +85454,11 @@ fn emit_drops(c: &mut C) {
                                 o(&mut c, "movq ");
                                 on(&mut c, field_offset(&mut c, ty, i));
                                 o(&mut c, "(%r12),%rdi\n");
+                                edge := c.fx_edge_kind.len();
                                 holder_drop(&mut c, t);
+                                if environment {
+                                    fx_capture_field(&mut c, edge, i);
+                                }
                             }
                         }
                     }
@@ -85447,7 +85653,7 @@ fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
     }
     if hook.len() != 0 {
         o(&mut c, "movq %r12,%rdi\n");
-        call_out(&mut c, hook);
+        drop_hook_call(&mut c, hook, ty);
     }
     index := ty_arg(&mut c, ty);
     count := c.decls[index].count;
@@ -85519,7 +85725,9 @@ fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
             }
         }
     }
+    environment := same(c.decls[index].module, ".closure");
     for i in count {
+        edge := c.fx_edge_kind.len();
         t := field_type(&mut c, ty, i);
         if (i == last) && inline_field(&mut c, ty, i) && !is_array(&mut c, t) {
             // An inline last field's step runs in place; what it hands back is handed on.
@@ -85528,6 +85736,7 @@ fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
             o(&mut c, "(%r12),%rdi\n");
             call_out(&mut c, drop_step_symbol(drop_in_place_ref(&mut c, t)));
             jump(&mut c, "jmp", tail);
+            if environment { fx_capture_field(&mut c, edge, i); }
             continue;
         }
         if (i == last) && !inline_field(&mut c, ty, i) {
@@ -85546,6 +85755,7 @@ fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
                 o(&mut c, step);
                 o(&mut c, "(%rip),%rax\n");
                 jump(&mut c, "jmp", tail);
+                if environment { fx_capture_field(&mut c, edge, i); }
                 continue;
             }
         }
@@ -85574,6 +85784,7 @@ fn emit_drop_in_place(c: &mut C, ty: u64, hook: &[u8]) {
                 holder_drop(&mut c, t);
             }
         }
+        if environment { fx_capture_field(&mut c, edge, i); }
     }
     mark(&mut c, done);
     o(&mut c, "xorq %rax,%rax\n");
@@ -92736,6 +92947,7 @@ pub fn main() -> u64 {
         fx_attr_det: u64[],
         fx_det: u64[],
         fx_det_via: u64[],
+        fx_suspend_via: u64[],
         fx_attr_block: u64[],
         fx_pin_types: u64[],
         fx_attr_suspend: u64[],
