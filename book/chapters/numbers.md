@@ -12,7 +12,7 @@ Comparisons produce `bool` values, which combine with `&&`, `||` and `!`.
 When you want arithmetic modulo 2⁶⁴, such as a rolling hash, say so: `a.wrap_add(b)`,
 `a.wrap_sub(b)`, `a.wrap_mul(b)` and `a.wrap_pow(b)`, on every integer width. Conversions are
 postfix too: `x.u32()`, `n.f64()` and `c.char()` are checked casts that stop the program when the
-value does not fit, and `x.wrap_u8()` .. `x.wrap_isize()` truncate on purpose.
+value does not fit, and `x.wrap_u8()` .. `x.wrap_i64()` truncate on purpose.
 
 Integer SIMD checks `+`, `-`, `*` and each intermediate in the halving tree of `.sum()`.
 An error names the first failing lane, in stage order for sums, counting from zero. Use

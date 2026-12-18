@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Remove the unused `usize`/`isize` type aliases and their `.usize()`, `.isize()`,
+  `.wrap_usize()` and `.wrap_isize()` casts; use `u64`/`i64` and `.u64()`/`.i64()`.
+  Editor grammar, LSP built-in names and the reference follow.
+
 - Try the [prediction exercise](research/experiments/audit49/README.md) for
   consuming callbacks and worker failure. The optional check verifies the key
   against the compiler without running the sample programs.

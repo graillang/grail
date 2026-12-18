@@ -79,7 +79,7 @@ Notes:
 
 | Kind | Examples | Type & Rules |
 |---|---|---|
-| Integer | `42`, `1_000_000`, `0xFF`, `0b1010_0101`, `0o755` | Decimal, hex (`0x`/`0X`), binary (`0b`/`0B`), octal (`0o`/`0O`); `_` digit separators allowed. Optional adjacent type suffix with no space: `200u8`, `7i32`, `1_000u64` (`u8..u64`, `i8..i64`, `usize`, `isize`), range-checked at compile time (E0015). Unsuffixed integer literals default to `u64` and adopt a narrower or signed integer context when in range. |
+| Integer | `42`, `1_000_000`, `0xFF`, `0b1010_0101`, `0o755` | Decimal, hex (`0x`/`0X`), binary (`0b`/`0B`), octal (`0o`/`0O`); `_` digit separators allowed. Optional adjacent type suffix with no space: `200u8`, `7i32`, `1_000u64` (`u8..u64`, `i8..i64`), range-checked at compile time (E0015). Unsuffixed integer literals default to `u64` and adopt a narrower or signed integer context when in range. |
 | Float | `3.14`, `1e9`, `2.5e-3`, `2.5f32`, `1.0f64` | Decimal with fraction and/or exponent (`e`/`E`), `_` separators allowed, optional adjacent `f32`/`f64` suffix. Unsuffixed float literals default to `f64` and adopt `f32` in an `f32` context. Correctly rounded (ties to even). |
 | Character | `'a'`, `'\n'`, `'\u{1F600}'`, `'\u{FF_FD}'` | Escapes: `\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\u{...}` (`_` allowed in hex; surrogates and values `> U+10FFFF` are rejected). Non-ASCII literals are `char`; ASCII literals adopt `char` or integer contexts. |
 | Byte char | `b'a'`, `b'\n'`, `b'\xFF'` | Typed `u8`. Single ASCII character or escape (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\xHH`). |
@@ -110,8 +110,8 @@ fn main() {
 
 | Category | Types | Notes |
 |---|---|---|
-| Unsigned integers | `u8`, `u16`, `u32`, `u64` | `u64` is the canonical type for sizes, counts, and indices. `usize` is a built-in alias for `u64` on 64-bit targets (idiomatic code uses `u64`). |
-| Signed integers | `i8`, `i16`, `i32`, `i64` | Two's complement. `isize` is a built-in alias for `i64`. |
+| Unsigned integers | `u8`, `u16`, `u32`, `u64` | `u64` is the canonical type for sizes, counts, and indices. |
+| Signed integers | `i8`, `i16`, `i32`, `i64` | Two's complement. |
 | Floating point | `f32`, `f64` | Strict IEEE 754 binary32 / binary64. No fast-math switch. Moving preserves all bits; arithmetic NaN payloads are unspecified (use `.canonical_bits()` or `.canonicalize_nan()` when deterministic code observes bits). Explicit `x.mul_add(y, z)`, `x.round_ties_even()`, `f32::from_bits`, `f64::from_bits`. |
 | Boolean & char | `bool`, `char` | `bool` is `true` or `false` (no implicit integer conversion). `char` is a Unicode scalar value. |
 | Unit | `()` | Zero-information return type of statements and void functions. |
