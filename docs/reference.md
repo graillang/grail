@@ -848,8 +848,41 @@ fn main() {
 
 ### Checked Effects
 
-Effect attributes on functions and methods are proved transitively over the entire reachable call
-graph (including runtime routines) and published in `.iface` files:
+Effects are always part of the published interface. The compiler computes the effect facts of every
+declared function and records them in `.iface` files (format 27) beside the declaration, with an
+explicit status (`computed`, `assumed`, `template`, `interface-method`, or `unknown`). A caller's
+published facts therefore cannot silently change when a callee's body changes: changing an exported
+function's computed effect changes the interface surface and invalidates dependents. `grail check
+--report effects[:FUNCTION]` prints these published summaries (and `--json` emits them as records);
+`grail iface dump` shows each declaration's `effects` (declared claims) and `computed` (facts)
+rows.
+
+**Primitive effects.** The solver tracks five checked primitive hazards plus the determinism
+hazards:
+
+| Primitive | Meaning |
+|---|---|
+| `alloc` | May allocate on the Grail heap (`rt_alloc`, `rt_grow`, vector growth, drops that allocate). |
+| `panic` | May reach a failure entry (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`); a checked entry's refined-parameter check is tracked separately. |
+| `block` | May park/wait: locks that can park, sleeps, channel/task/thread joins, file/socket I/O, or a foreign call without `@no_block`. A failure entry does not propagate `block`. |
+| `suspend` | May move its green task through a scheduler switch (`host::yield_now`), or a wait that can park. |
+| `host` | May perform ambient OS/host access (`host::*`, `fs::*`, `env::*`, `process::*`, clocks, randomness) unless gated through `authority::*`. |
+| `deterministic` hazards | Non-replayable inputs: `static` state, `atomic`/synchronization, `unsafe` operations, non-canonical float bit inspection (`float_bits`), and unclaimed foreign or indirect calls. |
+
+An **effect attribute is only an upper-bound promise** checked against the computed facts; it is
+not the source of the fact. The named caps close under these implication rules:
+
+| Attribute | Cap over primitives | Implication rules |
+|---|---|---|
+| `@no_alloc` | ¬`alloc` | atom |
+| `@no_panic` | ¬`panic` | atom |
+| `@no_block` | ¬`block` | atom (does not imply `@no_alloc` or `@no_suspend`) |
+| `@no_suspend` | ¬`suspend` | atom (includes `host::yield_now`; refusal of blocking waits is tracked by `block`) |
+| `@no_host` | ¬`host` | atom |
+| `@deterministic` | replayable: no `static`, `atomic`, `unsafe`, `float_bits`, unclaimed foreign/indirect call | opt-in deterministic `pool` operations are verified inside |
+| `@pure` | `@deterministic` ∧ `@no_block` ∧ `@no_suspend` ∧ `@no_host` | implies all four caps, plus signature restrictions: no `&mut` / `FnMut` parameter, not `unsafe` |
+
+`@bounded(N)` is a separate syntactic loop proof obligation, not a call-graph effect cap.
 
 | Attribute | Proved property |
 |---|---|
@@ -863,10 +896,16 @@ graph (including runtime routines) and published in `.iface` files:
 | `@bounded(N)` | Statement attribute before a loop (`@bounded(64) while ...`); proves at most `N` iterations from the counter. |
 
 A proof may rely on **inferred facts** about unannotated callees in another module. Those
-facts can change when a private helper or a destructor changes. To **promise** the property
-to callers, annotate the exported function itself. A generic promise is checked on each
-emitted instance. To see where a public claim relies on inference, use
-`grail check --report effects` (or `--report effects:module::function` for one caller).
+facts can change when a private helper or a destructor changes, so a published computed change is
+a compatibility-visible change (widening an exported effect, or removing a declared promise, is
+breaking; narrowing an inferred effect or adding a promise is additive). To **promise** the
+property to callers, annotate the exported function itself. A generic promise is checked on each
+emitted instance; a template's published row has status `template` and its declared cap bound.
+To see published summaries and where a public claim relies on inference, use
+`grail check --report effects` (or `--report effects:module::function` for one declaration;
+`--report effects:declared` for only the inferred-dependency section; add `--json` for machine
+readable output). `grail iface diff OLD.iface NEW.iface [--json]` compares two interfaces, exits 1
+on a breaking effect/API change, and `grail iface dump` renders the declared and computed rows.
 See [declarations versus facts](design/effects.md#interface-files).
 
 ### Effect Polymorphism on Callables
@@ -1276,7 +1315,7 @@ shapes = ["Circle", "area"]
 | Command | Purpose |
 |---|---|
 | `grail build [FILE] [flags]` | Compile executable or library (`-o OUT`, `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json FILE`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
-| `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FN]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
+| `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FN] [--json]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
 | `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs under the memory-checking interpreter; `--reload` runs under the hot-reload supervisor). |
 | `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check`, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |
 | `grail fmt [--check] [--json] [PATHS]` | Layout-only formatter (100 columns, 4 spaces); `--json` previews edits without writing. |
@@ -1288,7 +1327,7 @@ shapes = ["Circle", "area"]
 | `grail debug lines\|info BINARY` | Inspect emitted DWARF line rows or `.debug_info`. |
 | `grail profile [--rate N] [--callers] [--out FILE] -- PROG` | Sampling profiler (Linux x86-64). |
 | `grail cache prune\|gc\|clear\|warm` | Manage the compiler build cache. |
-| `grail iface dump\|roundtrip FILE` | Inspect or round-trip a compiled `.iface` file (format 27). |
+| `grail iface dump\|roundtrip\|diff FILE` | Inspect, round-trip or compare compiled `.iface` files (format 27). |
 | `grail sim FILE [--steps N] [--traces M] [--seed S]` | Native state-machine simulator for `action`/`invariant`/`witness` models. |
 | `grail verify --lean [--veil] FILE [-o OUT.lean]` | Export state-machine model to Lean 4 / Veil. |
 | `grail new\|add\|remove\|update\|fetch\|tree` | Create projects and manage dependencies (`--offline` forbids network access on `add`, `update`, `fetch`). |

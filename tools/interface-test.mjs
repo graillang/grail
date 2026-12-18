@@ -246,10 +246,13 @@ function fnLayout(bytes, name) {
     const p = payload(bytes, record);
     if (p.str().toString() !== name) continue;
     const at = effectsAt(bytes, p.at);
-    const body = at.noPanic + 3; // no_block, deterministic, then the body
-    const [length, text] = readVar(bytes, body);
-    assert.equal(text + length, record.end, `${name}: the function record's layout no longer matches iface_enc_fn (the body is not its last field where the walk ends); update effectsAt`);
-    return { record, safety: at.safety, noAlloc: at.noAlloc, noPanic: at.noPanic, body };
+    const body = at.noPanic + 3; // no_block, deterministic, then the computed summary block and body
+    // Format 27: after the declared-claims bytes comes a length-counted computed summary block.
+    const [summaryLen, summaryAt] = readVar(bytes, body);
+    assert.ok(summaryLen >= 8, `${name}: the computed summary block is too short (${summaryLen} bytes)`);
+    const [bodyLen, bodyText] = readVar(bytes, summaryAt + summaryLen);
+    assert.equal(bodyText + bodyLen, record.end, `${name}: the function record's layout no longer matches iface_enc_fn (the body is not its last field after the computed block); update effectsAt`);
+    return { record, safety: at.safety, noAlloc: at.noAlloc, noPanic: at.noPanic, summary: summaryAt, body: summaryAt + summaryLen };
   }
   assert.fail(`no function record named ${name}`);
 }
@@ -1033,6 +1036,7 @@ function proveForeignClaimsTravel() {
   const ifaces = emit([main, lib, runtime, platform], join(directory, 'emit'));
   const text = dump(join(ifaces, 'cmath.iface'));
   assert.match(text, /effects 1 1 0 1 assumed/, `the claims must travel in the interface, marked assumed\n${text}`);
+  assert.match(text, /^\s*computed labs assumed alloc 0 fail 0 /m, `the trusted foreign claim must publish its assumed summary\n${text}`);
   assert.match(text, /unsafe assumed labs/, `the claim is an unsafe-surface item of the module\n${text}`);
   const caller = compile([main, lib, runtime, platform], join(directory, 'caller'), ['--interface', ifaces]);
   assert.equal(caller.status, 0, `the caller's proof must build against the claims in the interface\n${caller.output}`);
@@ -1127,6 +1131,7 @@ function proveGenericBodies() {
   const text = dump(generic);
   assert.match(text, new RegExp(`^grail-interface ${IFACE_VERSION}$`, 'm'), 'generics: the interface does not carry the current format version');
   assert.match(text, /^fn generic::twice <1> /m, 'generics: generic.iface does not declare the template');
+  assert.match(text, /^\s*computed twice template /m, 'generics: the template must publish its deferred summary status');
   assert.match(text, /^\s*body$/m, 'generics: generic.iface carries no body section');
   // The body is the template's own source text, one `|` row per line, readable in a diff.
   assert.ok(text.includes('|    return value;'), 'generics: the body section does not carry the template text');
@@ -1475,9 +1480,11 @@ function proveEffectsTravel() {
   const emit = compile(files, join(directory, 'emit'), ['--emit-interface', ifaces]);
   assert.equal(emit.status, 0, `effects: the claimed program does not compile\n${emit.output}`);
   const claimedPath = join(ifaces, 'fx_eff_lib.iface');
-  assert.match(dump(claimedPath), /^\s*effects 1 0 0 0$/m, 'effects: the claim did not travel in the interface');
-  // The summary is a computed fact, carried for every function the interface lists, claimed or not.
-  assert.match(dump(claimedPath), /^\s*facts \S+ [01] [01] [01]/m, 'effects: the summary did not travel in the interface');
+  const claimedDump = dump(claimedPath);
+  assert.match(claimedDump, /^\s*effects 1 0 0 0$/m, 'effects: the claim did not travel in the interface');
+  // Format 27: every listed declaration carries its computed summary beside its declared claims.
+  assert.match(claimedDump, /^\s*computed total computed alloc 0 fail [01] entry [01] block [01] suspend [01] host [01]/m, 'effects: the computed summary did not travel next to its declaration');
+  assert.doesNotMatch(claimedDump, /^\s*facts /m, 'effects: module interfaces no longer carry a separate facts record');
   const viaInterface = compile(files, join(directory, 'via'), ['--interface', ifaces]);
   assert.equal(viaInterface.status, 0, `effects: an interface build refused the claim its own interface records\n${viaInterface.output}`);
   const plainIfaces = join(directory, 'plain');
@@ -1486,8 +1493,8 @@ function proveEffectsTravel() {
   assert.equal(plainEmit.status, 0, `effects: the unclaimed module does not compile\n${plainEmit.output}`);
   const unclaimed = dump(join(plainIfaces, 'fx_eff_plain.iface'));
   assert.equal(unclaimed.match(/^\s*effects 0 0 0 0$/gm)?.length, 2, 'effects: both unclaimed functions publish zero bits');
-  assert.match(unclaimed, /^\s*facts grow 1 /m, 'effects: inferred allocation travels without a claim');
-  assert.match(unclaimed, /^\s*facts size 0 /m, 'effects: absence of allocation travels without a claim');
+  assert.match(unclaimed, /^\s*computed grow computed alloc 1 /m, 'effects: inferred allocation travels without a claim');
+  assert.match(unclaimed, /^\s*computed size computed alloc 0 /m, 'effects: absence of allocation travels without a claim');
   // (c) A claimed effect is a byte in the record stream, so a false claim is one changed byte -
   // re-sealed and re-pinned, `--verify` is what has to refuse it, and it names the declaration.
   const original = readFileSync(claimedPath);
@@ -1506,7 +1513,34 @@ function proveEffectsTravel() {
   assert.match(tampered.output, /effects 1 0 0/, 'effects: the refusal must show what the sources give');
   writeFileSync(claimedPath, original);
   writeFileSync(manifest, pinned);
-  return 'zero claim bits without a promise; changed bits refused; facts for every listed function';
+  // Format 27: a declaration's published computed row participates in semantic diffing. Flip the
+  // alloc bit of the unclaimed `size` summary (re-sealed, so the listener reaches the row), and
+  // `--iface-diff` (raw compiler spelling) reports the widening as breaking.
+  const plainPath = join(plainIfaces, 'fx_eff_plain.iface');
+  const plainOriginal = readFileSync(plainPath);
+  const plainLayout = fnLayout(plainOriginal, 'size');
+  const widenedPlain = Buffer.from(plainOriginal);
+  assert.equal(widenedPlain[plainLayout.summary + 1], 0, 'effects: size starts with alloc clear');
+  widenedPlain[plainLayout.summary + 1] = 1;
+  const oldCopy = join(plainIfaces, 'old_plain.iface');
+  writeFileSync(oldCopy, plainOriginal);
+  writeFileSync(plainPath, seal(widenedPlain));
+  const diff = spawnSync(compiler, [...numeric, '--iface-diff', oldCopy, plainPath], { encoding: 'utf8', timeout: 900_000 });
+  assert.equal(diff.status, 1, `effects: a widened computed row must be a breaking interface diff\n${diff.stdout ?? ''}${diff.stderr ?? ''}`);
+  assert.match(`${diff.stdout ?? ''}${diff.stderr ?? ''}`, /breaking computed fn fx_eff_plain::size: alloc 0 -> 1/, `effects: diff must name the widened fact\n${diff.stdout ?? ''}${diff.stderr ?? ''}`);
+  writeFileSync(plainPath, plainOriginal);
+  // And a computed row that contradicts the declaration's own promised cap is refused by the reader:
+  // the trusted claim `@no_alloc` with a computed alloc bit set cannot be read as an interface.
+  const claimedOriginal = readFileSync(claimedPath);
+  const totalLayout = fnLayout(claimedOriginal, 'total');
+  const badSummary = Buffer.from(claimedOriginal);
+  badSummary[totalLayout.summary + 1] = 1;
+  const badPath = join(directory, 'bad-claimed.iface');
+  writeFileSync(badPath, seal(badSummary));
+  const badRead = spawnSync(compiler, [...numeric, '--iface-roundtrip', badPath], { encoding: 'utf8', timeout: 900_000 });
+  assert.notEqual(badRead.status, 0, 'effects: a computed row exceeding its declared promise must be refused');
+  assert.match(`${badRead.stdout ?? ''}${badRead.stderr ?? ''}`, /computed effects exceed that promise/, `effects: the refusal must name the broken promise\n${badRead.stdout ?? ''}${badRead.stderr ?? ''}`);
+  return 'zero claim bits without a promise; changed bits refused; computed rows published, diffed and cap-checked';
 }
 
 // Inherent methods on a type no module declares (`impl u8[] { ... }`, `impl [u64] { ... }`,

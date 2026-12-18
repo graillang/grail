@@ -1,5 +1,20 @@
 ## Unreleased
 
+- **Effects are part of the published interface (D7, format 27):** every function record in a
+  `.iface` now carries its computed effect summary (status `computed`/`assumed`/`template`/
+  `interface-method`/`unknown`, fact bits for alloc/fail/entry/block/suspend/host/execution,
+  determinism cause, and `alloc-via`/`fail-via`/`block-via` witnesses) beside its declared claims;
+  the per-module `facts` record is gone (`runtime.facts` keeps it). A body edit that changes an
+  exported function's inferred effects changes the interface surface and rechecks dependents.
+  Interfaces from format 26 or earlier are refused; regenerate them with
+  `grail check --interface DIR`. An effect attribute is only an upper-bound promise checked
+  against the published facts, with the cap lattice (`@pure` = `@deterministic` + `@no_block` +
+  `@no_suspend` + `@no_host` plus signature restrictions) documented in `docs/reference.md` §8.
+  `grail check --report effects` now prints every published declaration's computed summary (with
+  `--json` output and `--report effects:declared` for the old dependency-only report), and
+  `grail iface diff OLD NEW [--json]` reports breaking (effect widening or removed promise) versus
+  additive changes.
+
 - Consolidate the text method forwarders in `strings`: the `str` methods keep delegating to the
   `[u8]` bodies and share one valid-text narrowing helper, with no public signature or allocation
   changes.

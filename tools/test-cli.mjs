@@ -742,15 +742,25 @@ ${claim ? '@no_block ' : ''}@no_alloc pub fn stable(x: u64) -> u64 { x }
   assert.match(text, /@no_block: api::downstream -> numbers::stable/);
   assert.equal(text.match(/inferred, not declared/g)?.length, 3);
   assert.doesNotMatch(text, /private_use|numbers::local|@no_alloc: .*stable/);
-  assert.equal(report('effects:api::downstream'), text);
+  // `effects:declared` is the dependency-only report (pre-lattice shape); the default also prints
+  // every published declaration's computed summary, and a selector narrows both sections.
+  assert.match(report('effects:declared'), /^effects: inferred dependencies/);
+  assert.equal(report('effects:declared').includes('published summaries:'), false);
+  assert.ok(text.startsWith(report('effects:declared')), 'the default report starts with the dependency section');
+  assert.match(text, /api::downstream: computed alloc 0 .* promises no_alloc no_block/);
+  const narrowed = report('effects:api::downstream');
+  assert.match(narrowed, /@no_alloc: api::downstream -> helper::relay -> numbers::wrap<u64>/);
+  assert.match(narrowed, /api::downstream: computed alloc 0 /);
+  assert.doesNotMatch(narrowed, /helper::relay: computed /);
   assert.match(report('effects:api::private_use'), /@no_block: api::private_use -> numbers::wrap<u64>/);
   assert.match(report('effects:main'), /no declared effects/);
   provider('@no_alloc @no_block ');
   assert.match(report('effects'), /no inferred dependencies found/);
+  assert.match(report('effects'), /api::downstream: computed alloc 0 /);
   provider('');
   assert.equal(report('effects'), text);
   assert.doesNotMatch(run(['check'], cwd, true, env).stdout, /inferred dependencies/);
-  checks += 11;
+  checks += 14;
 }
 // A standalone file uses module boundaries. Include libraries without a main
 // and the Drop hooks reached only through compiler-generated glue.
@@ -784,10 +794,78 @@ use math;
   for (const name of ['effects:', 'effects:missing', 'effects:remote::wrap', 'effects:remote::wrap<u8>']) {
     assert.notEqual(run(check(name), dir, false).status, 0);
   }
-  for (const flag of ['--cache', '--watch', '--json']) {
-    assert.equal(run([...check('effects'), flag], dir, false).status, 2);
-  }
-  checks += 14;
+  // D7: an effects report works beside --cache, split builds, --interface and --json; a watcher
+  // is still refused.
+  assert.equal(run([...check('effects'), '--watch'], dir, false).status, 2);
+  assert.equal(run([...check('effects'), '--json'], dir).status, 0);
+  const reportJson = JSON.parse(run([...check('effects'), '--json'], dir).stdout);
+  assert.ok(Array.isArray(reportJson) && reportJson.some(r => r.root === 'api::consume' && r.effect === 'no_block' && r.status === 'computed'), 'effects --json emits consistent records');
+  assert.equal(run([...check('effects'), '--cache'], dir, true, { ...process.env, GRAIL_CACHE_DIR: join(dir, 'cache') }).status, 0);
+  checks += 16;
+}
+// D7: effects are always part of the published interface (format 27). A callee whose body starts
+// allocating changes its published computed summary: the caller's `@no_alloc` promise is broken
+// once interfaces are rebuilt/reported, `--report effects --json` shows the widened facts, and
+// `grail iface diff` classes the widening as breaking. The cap lattice is checked as documented.
+{
+  const dir = join(work, 'effect-interface');
+  mkdirSync(dir, { recursive: true });
+  const lib = alloc =>
+    `module lib;\npub fn helper() -> u64 { ${alloc ? 'mut v := u64[]; v.push(1); v.len()' : '1'} }\n`;
+  writeFileSync(join(dir, 'lib.grl'), lib(false));
+  writeFileSync(join(dir, 'api.grl'), 'module api;\nuse lib;\n@no_alloc pub fn total() -> u64 { lib::helper() }\n');
+  writeFileSync(join(dir, 'wrap.grl'), 'module wrap;\nuse lib;\npub fn relay() -> u64 { lib::helper() }\n');
+  writeFileSync(join(dir, 'main.grl'), 'use api;\nfn main() -> u64 { api::total() }\n');
+  const cli = (args) => spawnSync(grail, args, { cwd: dir, encoding: 'utf8', timeout: 600_000 });
+  const check = (args) => cli(['check', '--no-entry', '--module-root', '.', ...args]);
+  const emitted = check(['--interface', 'ifaces', 'lib.grl']);
+  assert.equal(emitted.status, 0, `D7: emitting interfaces failed\n${emitted.stdout}${emitted.stderr}`);
+  const dumpOld = cli(['iface', 'dump', join(dir, 'ifaces/lib.iface')]).stdout;
+  assert.match(dumpOld, /^  computed helper computed alloc 0 /m, `D7: the interface must publish the computed summary\n${dumpOld}`);
+  const before = JSON.parse(check(['--report', 'effects', '--json', 'wrap.grl']).stdout);
+  const relayAlloc = before.find(r => r.root === 'wrap::relay' && r.effect === 'no_alloc');
+  assert.ok(relayAlloc && relayAlloc.status === 'computed' && relayAlloc.path.length === 0, `D7: --report effects --json must publish the computed summary: ${JSON.stringify(relayAlloc)}`);
+  const promised = check(['--report', 'effects', 'api.grl']);
+  assert.equal(promised.status, 0, `D7: the initial promised program must check\n${promised.stdout}${promised.stderr}`);
+  assert.match(promised.stdout, /@no_alloc: api::total -> lib::helper \(inferred, not declared\)/, promised.stdout);
+  assert.match(promised.stdout, /api::total: computed alloc 0 .* promises no_alloc/, promised.stdout);
+  assert.match(promised.stdout, /lib::helper: computed alloc 0 /, promised.stdout);
+  // The callee's body starts allocating. Its published interface row widens; diff calls that breaking.
+  writeFileSync(join(dir, 'lib.grl'), lib(true));
+  const emitted2 = check(['--interface', 'ifaces2', 'lib.grl']);
+  assert.equal(emitted2.status, 0, `D7: re-emitting lib failed\n${emitted2.stdout}${emitted2.stderr}`);
+  const diff = cli(['iface', 'diff', join(dir, 'ifaces/lib.iface'), join(dir, 'ifaces2/lib.iface')]);
+  assert.equal(diff.status, 1, `D7: a widened computed effect must be a breaking diff\n${diff.stdout}${diff.stderr}`);
+  assert.match(diff.stdout, /breaking computed fn lib::helper: alloc 0 -> 1/, diff.stdout);
+  const diffJson = cli(['iface', 'diff', join(dir, 'ifaces/lib.iface'), join(dir, 'ifaces2/lib.iface'), '--json']);
+  assert.equal(diffJson.status, 1, diffJson.stdout + diffJson.stderr);
+  const rows = JSON.parse(diffJson.stdout);
+  assert.ok(rows.some(r => r.declaration === 'fn lib::helper' && r.kind === 'computed' && r.breaking && /alloc 0 -> 1/.test(r.detail)), diffJson.stdout);
+  // The unclaimed caller's published summary now records allocation, with the witness.
+  const after = check(['--report', 'effects', 'wrap.grl']);
+  assert.equal(after.status, 0, after.stdout + after.stderr);
+  assert.match(after.stdout, /wrap::relay: computed alloc 1 .* alloc-via helper/, after.stdout);
+  assert.match(after.stdout, /lib::helper: computed alloc 1 .* alloc-via rt_new/, after.stdout);
+  const afterJson = JSON.parse(check(['--report', 'effects', '--json', 'wrap.grl']).stdout);
+  const widened = afterJson.find(r => r.root === 'wrap::relay' && r.effect === 'no_alloc');
+  assert.ok(widened && widened.path.includes('wrap::relay') && widened.path.includes('helper'), `D7: the widened JSON row must name the path: ${JSON.stringify(widened)}`);
+  // The caller's published `@no_alloc` promise is now broken when reported/rebuilt from source.
+  const broken = check(['--report', 'effects', 'api.grl']);
+  assert.equal(broken.status, 1, `D7: the @no_alloc promise must break when the callee allocates\n${broken.stdout}${broken.stderr}`);
+  assert.match(broken.stdout + broken.stderr, /`@no_alloc` function `total` performs a heap allocation: it calls total -> helper -> rt_new/, broken.stdout + broken.stderr);
+  // Building the program from source after the edit also refuses the promise.
+  const rebuilt = cli(['build', '--module-root', '.', '-o', 'target/prog', 'main.grl']);
+  assert.equal(rebuilt.status, 1, 'D7: the rebuild must refuse the broken promise');
+  // Cap lattice: `@pure` implies deterministic + no_host + no_block + no_suspend; a clean pure
+  // function is accepted and one reaching the host is refused under the `@pure` cap.
+  writeFileSync(join(dir, 'pure.grl'), 'use host;\n@pure\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\n@pure\nfn bad() -> u64 {\n    return host::now_ms();\n}\nfn main() {\n    println(good(3));\n}\n');
+  const pureBad = cli(['check', '--module-root', '.', 'pure.grl']);
+  assert.equal(pureBad.status, 1, 'D7: @pure must refuse host access');
+  assert.match(pureBad.stdout + pureBad.stderr, /@pure` cannot verify `bad`/, pureBad.stdout + pureBad.stderr);
+  writeFileSync(join(dir, 'pure.grl'), '@pure\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\nfn main() {\n    println(good(3));\n}\n');
+  const pureGood = cli(['check', '--module-root', '.', 'pure.grl']);
+  assert.equal(pureGood.status, 0, `D7: a clean @pure function must check\n${pureGood.stdout}${pureGood.stderr}`);
+  checks += 18;
 }
 // `grail build --report checks`: every check left in the program's own functions, with its location
 // and kind; an index the prover settled is not among them.
