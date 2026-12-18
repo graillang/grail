@@ -128,7 +128,7 @@ try {
   assert.ok(method.field('decl').some(l => l.endsWith(' implementation fn a::Foo::m')), method.out);
   assert.ok(method.field('affected').includes('impl a::Foo reads fn a::Foo::m'), method.out);
   assert.ok(!method.field('affected').some(l => l.startsWith('fn main::')), method.out);
-  assert.ok(method.field('contract +').some(l => l.startsWith('facts m ')), method.out);
+  assert.ok(method.field('contract +').some(l => l.includes('computed m ')), method.out);
   // A comment above a declaration moves only positions.
   const comment = edit('a::g', '// the second\nfn g() -> u64 { 2 }');
   assert.equal(comment.state, 'published', comment.out);

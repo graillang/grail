@@ -1419,6 +1419,7 @@ fn build_argv(
     mir_native := (flags / 1073741824) % 2;
     mir_stats := (flags / 2147483648) % 2;
     mir_strict := (flags / 4294967296) % 2;
+    json_report := (flags / 8589934592) % 2;
     if mir_llvm != 0 {
         command.push(copy("--backend=mir-llvm"));
     } else if mir_native != 0 {
@@ -1466,6 +1467,9 @@ fn build_argv(
     }
     if check_report.len() != 0 {
         command.push(cat("--report-", check_report));
+    }
+    if json_report != 0 {
+        command.push(copy("--json"));
     }
     if report_checks != 0 {
         command.push(copy("--report-checks"));
@@ -8902,7 +8906,9 @@ fn flag_bits(o: &Options, check_only: bool = false) -> u64 {
         + o.mir_stats
         * 2147483648
         + o.mir_strict
-        * 4294967296;
+        * 4294967296
+        + o.json
+        * 8589934592;
 }
 // The first `flags` line of /proc/cpuinfo with a space at each end, or empty.
 fn cpu_flags_line() -> u8[] {
@@ -9865,12 +9871,21 @@ fn check_command(given: &u8[][]) -> u64 {
         host::write_file(trace, trace_nodes(&files, trace_env(&files)));
     }
     if o.check_report.len() != 0 {
-        // Reports need all reachable bodies together, including private helpers.
-        if (o.cache != 0) || (o.watch != 0) || (o.diag.len() != 0) || (o.iface.len() != 0)
-            || ((o.no_entry != 0) && starts(o.check_report, "inputs"))
-            || (o.split != 0) || (o.report_checks != 0) || ((o.json != 0) && starts(o.check_report, "effects")) {
+        // The inputs report needs all reachable bodies together, including private helpers, with no
+        // store or listener in the way. The effects report reads what it can from published
+        // interface rows, so it also works beside a cache, split build, interface directory or JSON.
+        // The effects report reads interface rows too, so --cache/--split/--interface/--json work
+        // beside it; a watcher, a diagnostics listener and `--report checks` still require a plain
+        // one-shot check.
+        if (o.watch != 0) || (o.diag.len() != 0) || (o.report_checks != 0) {
             say(cat(cat("grail: --report ", o.check_report), " needs a standalone whole-program check"));
             return 2;
+        }
+        if starts(o.check_report, "inputs") {
+            if (o.cache != 0) || (o.iface.len() != 0) || o.no_entry != 0 || (o.split != 0) || (o.json != 0) {
+                say(cat(cat("grail: --report ", o.check_report), " needs a standalone whole-program check"));
+                return 2;
+            }
         }
         o.whole = 1;
     }
@@ -9905,7 +9920,7 @@ fn check_command(given: &u8[][]) -> u64 {
     if o.watch != 0 {
         return watch(&h, &mut o, 1);
     }
-    if o.json != 0 {
+    if (o.json != 0) && (o.check_report.len() == 0) {
         return watch_cycle(&h, &mut o, 1, 1);
     }
     if o.file.len() == 0 {
@@ -9921,7 +9936,7 @@ fn check_command(given: &u8[][]) -> u64 {
         host::write_file(listener, "");
     }
     status := check_pass(&h, &o, listener);
-    if (status == 0) && (listener.len() == 0) {
+    if (status == 0) && (listener.len() == 0) && (o.check_report.len() == 0) {
         say("ok");
     }
     return status;
@@ -12871,6 +12886,7 @@ fn help() {
     say("  (--offline works on add, update and fetch: no git or curl is run)");
     say("  grail iface dump FILE        render the typed records one interface carries");
     say("  grail iface roundtrip FILE   read it back, write it again, compare byte for byte");
+    say("  grail iface diff OLD NEW [--json]  compare two interfaces; exit 1 on a breaking effect/API change");
     say(
         "  grail [--target T] [--overflow=checked] OUT.s ENTRY.grl MODULE.grl...  (compiler)"
     );
@@ -12881,16 +12897,37 @@ fn help() {
 // reader's own view of the file - there is no second parser, and so no third spelling to drift.
 fn iface_command(args: &u8[][]) -> u64 {
     if args.len() < 2 {
-        say("usage: grail iface dump FILE | grail iface roundtrip FILE");
+        say("usage: grail iface dump FILE | grail iface roundtrip FILE | grail iface diff OLD NEW [--json]");
         return 1;
     }
     what := item(&args, 0);
+    if eq(what, "diff") {
+        mut json := false;
+        mut files := u8[][];
+        mut i: u64 = 1;
+        while i < args.len() {
+            arg := item(&args, i);
+            if eq(arg, "--json") {
+                json = true;
+            } else {
+                files.push(arg.copy());
+            }
+            i += 1;
+        }
+        if files.len() != 2 {
+            say("usage: grail iface diff OLD NEW [--json]");
+            return 2;
+        }
+        mut argv := u8[][host::exe_path(), copy("--iface-diff"), files[0].copy(), files[1].copy()];
+        if json { argv.push(copy("--json")); }
+        return host::command(argv);
+    }
     mut flag := copy("--iface-dump");
     if eq(what, "roundtrip") {
         flag = copy("--iface-roundtrip");
     } else {
         if !eq(what, "dump") {
-            say("grail: iface takes `dump` or `roundtrip`");
+            say("grail: iface takes `dump`, `roundtrip` or `diff`");
             return 1;
         }
     }

@@ -181,6 +181,18 @@ must lie within one line, so every edge names exactly one family. The resolver i
 deterministic backtracking search described in docs/packages.md; the rounds below describe the
 original greedy design.
 
+### 3.1.1 Published effects are API
+
+Format 27 interfaces publish every function's computed effect summary beside its declared caps.
+A change in a published function's computed effects or declared claims is a semver-visible API
+change: widening an effect fact (false -> true, e.g. a private helper starts allocating so an
+exported function's `alloc` flips on) or removing/narrowing a declared promise is **breaking**
+and requires a compatibility-line bump (major at 1.0+, `0.minor` at 0.x per `pkg.grl`'s
+`requirement_line`); narrowing an inferred effect or adding a declared promise is additive/minor.
+Enforcement lives in the interface layer: `grail iface diff OLD.iface NEW.iface [--json]` compares
+declarations, promised caps and computed rows and exits nonzero on a breaking change. A future
+publish command should run the same comparison before accepting a release.
+
 ### 3.2 Why unification and not a SAT solver
 
 Because a version solver's job is not to find *a* solution, it is to find *the* solution: the

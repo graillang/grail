@@ -198,14 +198,21 @@ claimed ones - and solves the fixpoint over them; the solved facts of each funct
 
 The summary travels three ways:
 
-- **Interfaces.** A `facts` record lists the summary of every function the interface lists,
-  claimed or not, in symbol order, inside the surface - so a changed fact is a changed surface and
-  every run that read it runs again. The record is added once the bodies are solved: the interface is
-  written in pass 1, before any body, and rewritten with the record (`iface_emit_facts`). A module check
-  that emits interfaces also computes summaries. Without a body, summary or applicable
-  declaration claim, a callee is unknown: assume it may allocate and fail.
-  `--verify` compares declarations and leaves the record out: it is a function of the bodies, which
-  the source digest pins.
+- **Interfaces.** Every function record carries its computed summary beside its declared claims
+  (format 27): a status byte (`computed`, `assumed`, `template`, `interface-method`, or `unknown`),
+  the fact bits (alloc, fail, entry, block, suspend, host, execution hazards, determinism cause)
+  and the witness symbols (`alloc-via`, `fail-via`, `block-via`). The summary is inside the surface
+  - so a changed fact is a changed surface and every run that read it runs again - and changing an
+  exported function's inferred effect is a semver-visible API change (`grail iface diff` classes a
+  widening as breaking). The interface is written in pass 1 with `unknown`/`template` placeholders
+  and re-encoded once the bodies are solved (`iface_emit_facts`); a declaration with no body,
+  summary, or applicable declaration claim is `unknown` and conservatively may allocate, fail,
+  block, suspend, access host state and be non-deterministic. A foreign declaration's declared
+  claims publish an `assumed` bound; a generic template publishes `template` (its declared bound,
+  with instances solved where emitted); an interface method publishes `interface-method`.
+  `--verify` compares declarations and ignores computed summary rows (a function of the bodies,
+  which the source digest pins) and lifted signatures; the seal and trailer stay strict.
+  `runtime.facts` keeps the old `facts` record (tag 20) with the same version number.
 - **`runtime.facts`.** The runtime has no interface (every run knows its declarations), so the run that
   emits its bodies writes its summary beside the interfaces; every run that reads interfaces there
   reads it first. In a module's own run, `rt_push` allocates and `rt_abort` fails because the
@@ -314,12 +321,22 @@ Declarations of one symbol must claim alike (`ffi_prototype`).
 
 ## Interface files
 
-An `effects` row records declarations, not an inference result. For instance a plain
-`pub fn size() -> u64 { 1 }` and a function that grows a vector can both have
-`effects 0 0 0 0` in `grail iface dump`. Their `facts` rows differ: the first allocation
-bit is clear for `size` and set for the grower. A caller claiming `@no_alloc` can use
-`size` without demanding an annotation. If `size` or a destructor it runs starts to
-allocate, the caller's proof must be checked again. There is no promise to preserve.
+An `effects` row records declarations - the upper-bound promise - and the `computed` row beside it
+records the facts. For instance a plain `pub fn size() -> u64 { 1 }` and a function that grows a
+vector can both have `effects 0 0 0 0` in `grail iface dump`; their `computed` rows differ (alloc
+clear for `size`, set for the grower). A caller claiming `@no_alloc` can use `size` without
+demanding an annotation. If `size` or a destructor it runs starts to allocate, the interface's
+computed row changes, the surface digest changes, dependents are rechecked, and the report or
+`grail iface diff` shows the widened fact. There is no promise to preserve unless the exported
+function declares it.
+
+The format (27) records the primitive effect facts (`alloc`, `panic`, `block`, `suspend`, `host`,
+determinism hazards) and the cap lattice over them: `@no_alloc`, `@no_panic`, `@no_block`,
+`@no_suspend`, `@no_host` exclude their named fact; `@deterministic` excludes non-replayable state
+and unclaimed foreign/indirect calls; `@pure` is `@deterministic` ∧ `@no_block` ∧ `@no_suspend` ∧
+`@no_host` plus its signature restrictions. The caps are promises a reader can check against the
+published facts; a declaration whose facts exceed its own promise is refused when the interface is
+read. `docs/reference.md §8` holds the table.
 
 Write the attribute on an exported definition to make it a compatibility obligation.
 A generic declaration carries it to each emitted instance. If both the client and the
@@ -350,20 +367,28 @@ keep checking the client when upgrading. A declaration on `wrap` is enough; it n
 also annotate private helpers. Each effect is separate: `@no_alloc` does not promise
 `@no_block`.
 
-- With a project, start at emitted `pub` functions in the root package and follow local
+- With a project, start at published declarations in the root package and follow local
   calls, including drops, to the first other package. With a standalone file, start at
-  emitted non-standard-library `pub` functions and use **module** boundaries instead.
+  non-standard-library `pub` declarations and use **module** boundaries instead.
   The report groups repeated uses of a dependency by effect and callee, showing an
   example path and the number of distinct calling roots when there is more than one.
+- The report has two sections: the declared-promise dependency section above, and a
+  `published summaries` section listing every published declaration's computed effects
+  and status read from its interface row (`--report effects:declared` prints only the
+  first section). `--json` emits the same data as records
+  `{root, effect, declared, status, path, callers}`. An interface row with no local
+  body is reported by its published facts and status (`unknown`, `template`, `assumed`,
+  `interface-method`) rather than omitted.
 - Narrow it with `grail check --report effects:api::downstream` (also accepts a private
-  root or an emitted instance such as `'effects:api::relay<u64>'`). Bare names use the
-  entry module. For a library, use `--no-entry` and qualify the selector.
-- This is a human-readable whole-program report, not an additional proof or a reason
-  to reject a build. Run it separately from `--cache`, `--watch`, `--interface`, JSON
-  diagnostics and split builds. It shows named, emitted Grail callees, not all possible
-  specializations, unknown targets or foreign implementations. It traces the six
-  checked effects, including the corresponding components of `@pure`, not signature
-  restrictions, refinement proofs or loop bounds.
+  declaration or an emitted instance such as `'effects:api::relay<u64>'`). Bare names use
+  the entry module. For a library, use `--no-entry` and qualify the selector.
+- This is a human-readable report, not an additional proof or a reason to reject a build.
+  `--report effects` also works beside `--cache`, split builds, `--interface` and `--json`;
+  it shows named Grail callees and published interface rows, not all possible
+  specializations or loop bounds. It traces the six checked effect caps, including the
+  corresponding components of `@pure`, not signature restrictions or refinement proofs.
+  `grail iface diff OLD.iface NEW.iface [--json]` compares two interfaces' declarations,
+  promised caps and computed rows, exiting nonzero on a breaking change.
 
 ## `@bounded(n)`
 

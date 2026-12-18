@@ -789,12 +789,30 @@ function proveEditCost(count) {
   assert.deepEqual(bodyOnly.line.names, ['util'], `a body-only edit must not rerun an importer: ${bodyOnly.output}`);
   assert.equal(surfaceOf(iface), before, 'a body-only edit must leave the interface surface unchanged');
   cases.push({ name: 'a body-only edit', line: bodyOnly.line, ms: bodyOnly.ms });
+  // (ii-b) D7: a body edit that CHANGES an exported function's computed effects is a surface edit.
+  // `twice` keeps its signature and claims but starts allocating on one branch; the format-27
+  // computed summary row changes, so the interface surface moves and the importer reruns.
+  writeFileSync(
+    join(project, 'src/util.grl'),
+    `${utilSource(3)}${privateHelper.replace('x + 1', 'x + 2')}`.replace(
+      'return x * 2;',
+      'if x == 0 { mut v := u64[]; v.push(x); }\n    return x * 2;',
+    ),
+  );
+  const widened = build(['--cache', '-o', output], { measure: true });
+  assert.equal(widened.status, 0, `the effect-widening edit failed\n${widened.output}`);
+  assert.ok(widened.line.names.includes('util'), `the edited module must miss: ${widened.output}`);
+  assert.ok(widened.line.names.includes('main'), `an effect-widening body edit must rerun the importer: ${widened.output}`);
+  assert.notEqual(surfaceOf(iface), before, 'an effect-widening body edit must change the interface surface');
+  assert.equal(run(output), '48', 'the effect-widened program prints the wrong answer');
+  cases.push({ name: 'an effect-widening body edit', line: widened.line, ms: widened.ms });
+  const widenedBefore = surfaceOf(iface);
   // (iii) an interface edit: a new `pub` function. The module and every run after it are redone.
   writeFileSync(join(project, 'src/util.grl'), `${utilSource(3)}${privateHelper.replace('x + 1', 'x + 2')}\npub fn extra() -> u64 {\n    return 1;\n}\n`);
   const surface = build(['--cache', '-o', output], { measure: true });
   assert.ok(surface.line.names.includes('util'), `the edited module must miss: ${surface.output}`);
   assert.ok(surface.line.names.length > 1, `an interface edit must rerun the runs after it: ${surface.output}`);
-  assert.notEqual(surfaceOf(iface), before, 'an interface edit must change the interface surface');
+  assert.notEqual(surfaceOf(iface), widenedBefore, 'an interface edit must change the interface surface');
   cases.push({ name: 'an interface edit', line: surface.line, ms: surface.ms });
   // (iv) one function of a large module: `big` is one module, so its run is redone - and nothing else.
   const bigPath = join(project, 'src/big.grl');

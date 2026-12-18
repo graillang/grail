@@ -568,6 +568,23 @@ struct IModule {
     // 1 when the module declared `use host;`.
     host: u64
 }
+// One declaration's computed effect summary: the published fact row in an interface (format 27).
+// `status` is FX_SUM_*; the fact fields are 0/1 except `host` (ambient host-kind mask), `execution`
+// (same-stack hazard bits) and `det` (0 replayable, else the determinism cause).
+struct FxSummary {
+    status: u64,
+    alloc: u64,
+    panic: u64,
+    entry: u64,
+    block: u64,
+    suspend: u64,
+    host: u64,
+    execution: u64,
+    det: u64,
+    alloc_via: u8[],
+    panic_via: u8[],
+    block_via: u8[]
+}
 // Declared before `C` because the typed-IR fact walker (docs/design/refinements.md) keeps a list of
 // them in the per-compile state: a fact is a comparison, a divisibility or a float class over named
 // terms.
@@ -1358,6 +1375,8 @@ struct C {
     // read-only: neither parses a source nor emits code.
     iface_dump: u8[],
     iface_roundtrip: u8[],
+    iface_diff_old: u8[],
+    iface_diff_new: u8[],
     // Every module the program loaded, in command-line order, with what its interface records about
     // the file it came from.
     iface_list: IModule[],
@@ -1408,6 +1427,9 @@ struct C {
     // 1 when a symbol's facts came from an interface's summary: a callee whose body is in another
     // run, answered with what that run proved. Its own facts and witnesses are the row's.
     fx_row: u64[],
+    // The status of a row installed from an interface (FX_SUM_*): 0 unknown, 1 computed, 2 assumed,
+    // 3 template, 4 interface method. A body emitted in this run replaces the row.
+    fx_row_status: u64[],
     // The interfaces this run wrote, kept so the summary can be added once the bodies are solved.
     iface_out_file: u8[][],
     iface_out_text: u8[][],
@@ -17994,6 +18016,97 @@ const DROP_DET: u64 = 524288;
 const DROP_NO_SUSPEND: u64 = 1048576;
 const DROP_NO_HOST: u64 = 2097152;
 const DROP_BOUNDS: u64 = 4128768;
+// ---- the effect cap lattice (docs/reference.md, Checked Effects) --------------------------------
+// The primitive facts a published summary records: whether a call may allocate, fail a check, block
+// a thread, suspend its task, enter the ambient host, or observe state outside its inputs
+// (determinism). The named caps are upper-bound promises over these facts. `@deterministic` also
+// rules out ambient host access, so it implies `@no_host`; `@pure` is shorthand for
+// `@deterministic` + `@no_block` + `@no_suspend` + `@no_host` (and is implied by them) plus the
+// signature restrictions (no &mut / FnMut parameter, not unsafe). `@no_suspend` and `@no_block` are
+// independent: a raw blocking syscall holds its thread without moving the task.
+const FX_CAP_NO_ALLOC: u64 = 1;
+const FX_CAP_NO_PANIC: u64 = 2;
+const FX_CAP_NO_BLOCK: u64 = 4;
+const FX_CAP_NO_SUSPEND: u64 = 8;
+const FX_CAP_NO_HOST: u64 = 16;
+const FX_CAP_DETERMINISTIC: u64 = 32;
+const FX_CAP_PURE: u64 = 64;
+const FX_FACT_ALLOC: u64 = 1;
+const FX_FACT_PANIC: u64 = 2;
+const FX_FACT_ENTRY: u64 = 4;
+const FX_FACT_BLOCK: u64 = 8;
+const FX_FACT_SUSPEND: u64 = 16;
+const FX_FACT_HOST: u64 = 32;
+const FX_FACT_NONDET: u64 = 64;
+const FX_SUM_UNKNOWN: u64 = 0;
+const FX_SUM_COMPUTED: u64 = 1;
+const FX_SUM_ASSUMED: u64 = 2;
+const FX_SUM_TEMPLATE: u64 = 3;
+const FX_SUM_METHOD: u64 = 4;
+// The closure of a set of caps under the lattice's implication rules: `@pure` is the conjunction
+// of `@deterministic`, `@no_block`, `@no_suspend` and `@no_host` (plus the signature restrictions
+// checked at declaration time). `@deterministic` rules out non-replayable ambient inputs through
+// its own proof, not the `@no_host` privilege cap: a deterministic function may still use a
+// runtime scheduler setup that reads its own tuning environment once. The other caps are atoms.
+fn fx_cap_close(caps: u64) -> u64 {
+    mut out := caps;
+    if (out & FX_CAP_PURE) != 0 {
+        out = out | FX_CAP_DETERMINISTIC | FX_CAP_NO_BLOCK | FX_CAP_NO_SUSPEND | FX_CAP_NO_HOST;
+    }
+    return out;
+}
+// The facts a closed cap set promises to exclude.
+fn fx_cap_facts(caps: u64) -> u64 {
+    c := fx_cap_close(caps);
+    mut f := 0;
+    if (c & FX_CAP_NO_ALLOC) != 0 { f = f | FX_FACT_ALLOC; }
+    if (c & FX_CAP_NO_PANIC) != 0 { f = f | FX_FACT_PANIC; }
+    if (c & FX_CAP_NO_BLOCK) != 0 { f = f | FX_FACT_BLOCK; }
+    if (c & FX_CAP_NO_SUSPEND) != 0 { f = f | FX_FACT_SUSPEND; }
+    if (c & FX_CAP_NO_HOST) != 0 { f = f | FX_FACT_HOST; }
+    if (c & FX_CAP_DETERMINISTIC) != 0 { f = f | FX_FACT_NONDET; }
+    return f;
+}
+// Claims as the interface stores them: the four claim words (`no_block` packs block/suspend/host).
+fn fx_claims_caps(no_alloc: u64, no_panic: u64, no_block: u64, det: u64) -> u64 {
+    mut caps := 0;
+    if no_alloc != 0 { caps = caps | FX_CAP_NO_ALLOC; }
+    if no_panic != 0 { caps = caps | FX_CAP_NO_PANIC; }
+    if (no_block & 1) != 0 { caps = caps | FX_CAP_NO_BLOCK; }
+    if (no_block & 2) != 0 { caps = caps | FX_CAP_NO_SUSPEND; }
+    if (no_block & 4) != 0 { caps = caps | FX_CAP_NO_HOST; }
+    if det != 0 { caps = caps | FX_CAP_DETERMINISTIC; }
+    return fx_cap_close(caps);
+}
+fn fx_caps_no_alloc(caps: u64) -> u64 { return ((caps & FX_CAP_NO_ALLOC) != 0).u64(); }
+fn fx_caps_no_panic(caps: u64) -> u64 { return ((caps & FX_CAP_NO_PANIC) != 0).u64(); }
+fn fx_caps_no_block_word(caps: u64) -> u64 {
+    return ((caps & FX_CAP_NO_BLOCK) != 0).u64() | (((caps & FX_CAP_NO_SUSPEND) != 0).u64() << 1)
+        | (((caps & FX_CAP_NO_HOST) != 0).u64() << 2);
+}
+fn fx_caps_det(caps: u64) -> u64 { return ((caps & FX_CAP_DETERMINISTIC) != 0).u64(); }
+// The fact bits a summary records.
+fn fx_summary_facts(s: &FxSummary) -> u64 {
+    mut f := 0;
+    if s.alloc != 0 { f = f | FX_FACT_ALLOC; }
+    if s.panic != 0 { f = f | FX_FACT_PANIC; }
+    if s.entry != 0 { f = f | FX_FACT_ENTRY; }
+    if s.block != 0 { f = f | FX_FACT_BLOCK; }
+    if s.suspend != 0 { f = f | FX_FACT_SUSPEND; }
+    if s.host != 0 { f = f | FX_FACT_HOST; }
+    if s.det != 0 { f = f | FX_FACT_NONDET; }
+    return f;
+}
+fn fx_caps_hold(caps: u64, s: &FxSummary) -> bool {
+    return (fx_cap_facts(caps) & fx_summary_facts(s)) == 0;
+}
+fn fx_summary_status_word(status: u64) -> u8[] {
+    if status == FX_SUM_COMPUTED { return copy_bytes("computed"); }
+    if status == FX_SUM_ASSUMED { return copy_bytes("assumed"); }
+    if status == FX_SUM_TEMPLATE { return copy_bytes("template"); }
+    if status == FX_SUM_METHOD { return copy_bytes("interface-method"); }
+    return copy_bytes("unknown");
+}
 // Effect edges: an unknown edge excluding these effects, and the conversion of a
 // concrete environment into a bounded callable, checked against DROP_* after solving.
 // Edge kinds keep bits 16-23 free for the effects an obligation needs (the DROP_* positions).
@@ -18174,6 +18287,29 @@ fn closure_bounds_text_named(out: &mut u8[], mode: u64, region: &[u8]) {
     out.push(62);
     return;
 }
+// The callable bits a set of caps maps to (the closure of the set, then the two bound encodings).
+fn fx_cap_call_bits(caps: u64) -> u64 {
+    c := fx_cap_close(caps);
+    mut bits := 0;
+    if (c & FX_CAP_NO_ALLOC) != 0 { bits = bits | CALL_NO_ALLOC; }
+    if (c & FX_CAP_NO_PANIC) != 0 { bits = bits | CALL_NO_PANIC; }
+    if (c & FX_CAP_NO_BLOCK) != 0 { bits = bits | CALL_NO_BLOCK; }
+    if (c & FX_CAP_NO_SUSPEND) != 0 { bits = bits | CALL_NO_SUSPEND; }
+    if (c & FX_CAP_NO_HOST) != 0 { bits = bits | CALL_NO_HOST; }
+    if (c & FX_CAP_DETERMINISTIC) != 0 { bits = bits | CALL_DET; }
+    return bits;
+}
+fn fx_cap_drop_bits(caps: u64) -> u64 {
+    c := fx_cap_close(caps);
+    mut bits := 0;
+    if (c & FX_CAP_NO_ALLOC) != 0 { bits = bits | DROP_NO_ALLOC; }
+    if (c & FX_CAP_NO_PANIC) != 0 { bits = bits | DROP_NO_PANIC; }
+    if (c & FX_CAP_NO_BLOCK) != 0 { bits = bits | DROP_NO_BLOCK; }
+    if (c & FX_CAP_NO_SUSPEND) != 0 { bits = bits | DROP_NO_SUSPEND; }
+    if (c & FX_CAP_NO_HOST) != 0 { bits = bits | DROP_NO_HOST; }
+    if (c & FX_CAP_DETERMINISTIC) != 0 { bits = bits | DROP_DET; }
+    return bits;
+}
 fn cleanup_bound_names() -> u8[][] {
     // Canonical effect order: the invocation effects print in this order and `drop(...)` repeats it.
     return u8[][copy_bytes("no_alloc"), copy_bytes("no_panic"), copy_bytes("no_block"), copy_bytes("no_suspend"), copy_bytes("deterministic"), copy_bytes("no_host")];
@@ -18270,9 +18406,9 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut u64[]) -
         }
         mut bit := closure_bound_bit(name);
         if (bit == 0) && same(name, "pure") {
-            bit = CALL_DET | CALL_NO_BLOCK | CALL_NO_SUSPEND | CALL_NO_HOST;
+            bit = fx_cap_call_bits(FX_CAP_PURE);
             if head == HEAD_CLOSURE {
-                bit = bit | DROP_DET | DROP_NO_BLOCK | DROP_NO_SUSPEND | DROP_NO_HOST;
+                bit = bit | fx_cap_drop_bits(FX_CAP_PURE);
             }
         }
         // `no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic`, `no_host`: what calling it
@@ -18318,6 +18454,7 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut u64[]) -
         }
         expect(&mut c, ",");
     }
+    // The cap lattice closes `pure` (already expanded above); the other names are atoms.
     if ((bits & CLOSURE_OWNED) != 0) && (regions.len() != 0) {
         property_fail(&mut c, "retention", "`Owned` and a lifetime cannot both bound a closure: `Owned` names no borrow beyond its signature, a lifetime names the one it may hold");
     }
@@ -28565,10 +28702,11 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
     // not this build's to prove, so the claims are trusted - assumed, not proved - and the callers'
     // proofs take them as the callee's facts (docs/design/effects.md, "Foreign declarations"). They
     // are consumed in every pass, so the next item does not inherit them.
-    claimed_alloc := c.fx_pending_alloc.replace(0);
-    claimed_panic := c.fx_pending_panic.replace(0);
-    claimed_block := c.fx_pending_block.replace(0);
-    claimed_det := c.fx_pending_det.replace(0);
+    caps := fx_claims_caps(c.fx_pending_alloc.replace(0), c.fx_pending_panic.replace(0), c.fx_pending_block.replace(0), c.fx_pending_det.replace(0));
+    claimed_alloc := fx_caps_no_alloc(caps);
+    claimed_panic := fx_caps_no_panic(caps);
+    claimed_block := fx_caps_no_block_word(caps);
+    claimed_det := fx_caps_det(caps);
     dep := c.dep_pending.replace(0);
     dep_note := c.dep_pending_note.replace(u8[]);
     if dep != 0 {
@@ -29610,6 +29748,7 @@ fn fx_unit_replay(c: &mut C, data: &[u8], text_at: u64, at: u64, claim_alloc: u6
     k := fx_sym(&mut c, sym) - 1;
     c.fx_body[k] = 1;
     c.fx_row[k] = 0;
+    c.fx_row_status[k] = 0;
     c.fx_alloc_thru[k] = 0;
     c.fx_panic_thru[k] = 0;
     c.fx_own_alloc[k] = own_a;
@@ -30927,6 +31066,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         iface_verify: s.iface_verify,
         iface_dump: vec_borrow(&s.iface_dump),
         iface_roundtrip: vec_borrow(&s.iface_roundtrip),
+        iface_diff_old: vec_borrow(&s.iface_diff_old),
+        iface_diff_new: vec_borrow(&s.iface_diff_new),
         iface_list: vec_borrow(&s.iface_list),
         iface_loaded: vec_borrow(&s.iface_loaded),
         iface_loaded_path: vec_borrow(&s.iface_loaded_path),
@@ -30954,6 +31095,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_sym_slots: copy_numbers(&s.fx_sym_slots),
         fx_sym_keys: copy_numbers(&s.fx_sym_keys),
         fx_row: copy_numbers(&s.fx_row),
+        fx_row_status: copy_numbers(&s.fx_row_status),
         iface_out_file: u8[][],
         iface_out_text: u8[][],
         iface_out_module: u8[][],
@@ -31249,6 +31391,8 @@ fn par_worker_detach(c: &mut C) {
     vec_unborrow(&mut c.iface_emit);
     vec_unborrow(&mut c.iface_dump);
     vec_unborrow(&mut c.iface_roundtrip);
+    vec_unborrow(&mut c.iface_diff_old);
+    vec_unborrow(&mut c.iface_diff_new);
     vec_unborrow(&mut c.iface_list);
     vec_unborrow(&mut c.iface_loaded);
     vec_unborrow(&mut c.iface_loaded_path);
@@ -32378,13 +32522,16 @@ fn func(c: &mut C, pass: u64, public: u64) {
         c.in_deprecated = 1;
     }
     // `@no_alloc`/`@no_panic`/`@pure`: the claims this body has to prove (docs/design/effects.md).
-    claimed_alloc := c.fx_pending_alloc.replace(0);
-    claimed_panic := c.fx_pending_panic.replace(0);
-    mut claimed_block := c.fx_pending_block.replace(0);
-    mut deterministic := c.fx_pending_det.replace(0);
+    mut caps := fx_claims_caps(c.fx_pending_alloc.replace(0), c.fx_pending_panic.replace(0), c.fx_pending_block.replace(0), c.fx_pending_det.replace(0));
     if is_pure != 0 {
-        claimed_block = claimed_block | 7;
-        deterministic = deterministic | 3;
+        caps = fx_cap_close(caps | FX_CAP_PURE);
+    }
+    claimed_alloc := fx_caps_no_alloc(caps);
+    claimed_panic := fx_caps_no_panic(caps);
+    mut claimed_block := fx_caps_no_block_word(caps);
+    mut deterministic := fx_caps_det(caps);
+    if is_pure != 0 {
+        deterministic = deterministic | 2;
     }
     if (pass == 3) && (c.dr_on != 0) && (c.current_spec == 0) && (c.validating == 0) && (c.par_on == 0) && (unsafe_fn == 0) {
         if dr_fast(&mut c, position, claimed_alloc, claimed_panic, claimed_block) {
@@ -42826,6 +42973,7 @@ fn fx_sym(c: &mut C, sym: &[u8]) -> u64 {
     c.fx_syms.push(copy_bytes(sym));
     c.fx_body.push(0);
     c.fx_row.push(0);
+    c.fx_row_status.push(0);
     c.fx_attr_alloc.push(0);
     c.fx_attr_panic.push(0);
     c.fx_own_alloc.push(0);
@@ -43124,6 +43272,7 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
     // A retried body starts over: facts from the discarded attempt are not this body's. A row read
     // for the same symbol is replaced by the body: what this run proves is what it answers with.
     c.fx_row[k] = 0;
+    c.fx_row_status[k] = 0;
     c.fx_alloc_thru[k] = 0;
     c.fx_panic_thru[k] = 0;
     c.fx_own_alloc[k] = 0;
@@ -43886,6 +44035,7 @@ fn fx_helper(c: &mut C, sym: &[u8]) {
     c.fx_fn_body_file[k] = 0;
     c.fx_fn_body_pos[k] = 0;
     c.fx_row[k] = 0;
+    c.fx_row_status[k] = 0;
     c.fx_alloc_thru[k] = 0;
     c.fx_panic_thru[k] = 0;
     c.fx_own_alloc[k] = 0;
@@ -44997,24 +45147,256 @@ fn fx_effect_path(c: &mut C, parent: &u64[], source: &u64[], target: u64, effect
     push_bytes(&mut line, " (inferred, not declared)");
     return line;
 }
-fn fx_effects(c: &mut C, selector: &[u8]) {
+// The source-level name of a declaration, as a report shows it: `module::name`, a method's owner
+// type and method name, or the type for a written-type method.
+fn fx_report_label(c: &mut C, f: u64) -> u8[] {
+    owner := func_dep_module(&c, f);
+    receiver := c.funcs[f].owner;
+    if inherent_is_type_key(receiver) {
+        ty := inherent_owner_type(&mut c, receiver);
+        mut out := source_type_name(&mut c, ty);
+        push_bytes(&mut out, "::");
+        push_bytes(&mut out, c.funcs[f].name);
+        return out;
+    }
+    mut out := u8[];
+    if starts_with(owner, ".") {
+        push_bytes(&mut out, c.funcs[f].home);
+    } else {
+        push_bytes(&mut out, owner);
+    }
+    push_bytes(&mut out, "::");
+    push_bytes(&mut out, c.funcs[f].name);
+    return out;
+}
+// Whether a declaration is published in the root boundary: a public function of the root package
+// (a project) or of any non-standard-library module (a standalone file), never a generated helper.
+fn fx_published(c: &mut C, f: u64) -> bool {
+    if f >= c.funcs.len() {
+        return false;
+    }
+    if c.funcs[f].public == 0 {
+        return false;
+    }
+    if c.funcs[f].raw != 0 {
+        return false;
+    }
+    home := c.funcs[f].home.copy();
+    // Compiler-provided builtins (`host::*`, `.builtin` boundary methods) are not a module's
+    // declarations: no source file declares them and no interface publishes them.
+    if (home.len() == 0) || (home[0] == 46) || same(home, "host") {
+        return false;
+    }
+    owner := find_mod_crate(&c, home);
+    if same(owner, ".std") || (owner.len() == 0) {
+        return false;
+    }
+    if (c.package_root.len() != 0) && !same(owner, c.package_root) {
+        return false;
+    }
+    return true;
+}
+// Resolve a selector to a declaration index + 1 for the published report: bare names use the entry
+// module, qualified names use `module::name`. Generics are refused without an emitted instance (the
+// dependency report resolves those through their instance names).
+fn fx_report_decl(c: &mut C, selector: &[u8]) -> u64 {
+    mut m := u8[];
+    if c.entry != 0 {
+        if selector.len() == 0 {
+            return c.entry;
+        }
+        m = c.funcs[c.entry - 1].module.copy();
+    }
+    mut start := 0;
+    mut end := selector.len();
+    for i in selector.len() {
+        if selector[i] == 60 {
+            end = i;
+            break;
+        }
+        if (selector[i] == 58) && (i + 1 < selector.len()) && (selector[i + 1] == 58) {
+            m = copy_bytes(selector[..i]);
+            start = i + 2;
+        }
+    }
+    if start >= end {
+        return 0;
+    }
+    decl := find_func_direct(&mut c, m, selector[start..end]);
+    if decl == 0 {
+        return 0;
+    }
+    if c.funcs[decl - 1].types != 0 {
+        // A generic template is resolved by its emitted instance name (fx_report_root).
+        return 0;
+    }
+    return decl;
+}
+// The witness shown for a computed fact: a source-level name when this run emitted the callee, else
+// the linker symbol as recorded.
+fn fx_report_witness(c: &mut C, sym: &[u8]) -> u8[] {
+    if sym.len() == 0 {
+        return u8[];
+    }
+    k := fx_find(&mut c, sym);
+    if k != 0 {
+        shown := c.fx_fn_name[k - 1].copy();
+        if (shown.len() != 0) && !starts_with(shown, "drop glue") {
+            return shown;
+        }
+    }
+    return fx_name(&c, sym);
+}
+// The cap names a declaration promises (for the published summary line).
+fn fx_caps_text(caps: u64) -> u8[] {
+    c := fx_cap_close(caps);
+    mut out := u8[];
+    if (c & FX_CAP_NO_ALLOC) != 0 { push_bytes(&mut out, "no_alloc "); }
+    if (c & FX_CAP_NO_PANIC) != 0 { push_bytes(&mut out, "no_panic "); }
+    if (c & FX_CAP_NO_BLOCK) != 0 { push_bytes(&mut out, "no_block "); }
+    if (c & FX_CAP_NO_SUSPEND) != 0 { push_bytes(&mut out, "no_suspend "); }
+    if (c & FX_CAP_NO_HOST) != 0 { push_bytes(&mut out, "no_host "); }
+    if (c & FX_CAP_DETERMINISTIC) != 0 { push_bytes(&mut out, "deterministic "); }
+    if (out.len() != 0) {
+        // Trim the trailing space.
+        mut trimmed := u8[];
+        for i in out.len() - 1 { trimmed.push(out[i]); }
+        return trimmed;
+    }
+    return out;
+}
+// The canonical effect names of the published summary (indexed like the summary facts).
+fn fx_summary_effect_name(bit: u64) -> u8[] {
+    if bit == DROP_NO_ALLOC { return copy_bytes("no_alloc"); }
+    if bit == DROP_NO_PANIC { return copy_bytes("no_panic"); }
+    if bit == DROP_NO_BLOCK { return copy_bytes("no_block"); }
+    if bit == DROP_NO_SUSPEND { return copy_bytes("no_suspend"); }
+    if bit == DROP_NO_HOST { return copy_bytes("no_host"); }
+    return copy_bytes("deterministic");
+}
+// One published summary's line for the human report: `  module::fn: <caps or none>; <facts>`.
+fn fx_published_line(c: &mut C, f: u64) -> u8[] {
+    s := fx_summary_of(&mut c, f);
+    label := fx_report_label(&mut c, f);
+    caps := fx_claims_caps(c.funcs[f].no_alloc, c.funcs[f].no_panic, c.funcs[f].no_block, c.funcs[f].deterministic);
+    mut line := u8[];
+    push_bytes(&mut line, "  ");
+    push_bytes(&mut line, label);
+    push_bytes(&mut line, ": ");
+    push_bytes(&mut line, fx_summary_status_word(s.status));
+    push_bytes(&mut line, " alloc ");
+    decimal(&mut line, s.alloc);
+    push_bytes(&mut line, " fail ");
+    decimal(&mut line, s.panic);
+    push_bytes(&mut line, " entry ");
+    decimal(&mut line, s.entry);
+    push_bytes(&mut line, " block ");
+    decimal(&mut line, s.block);
+    push_bytes(&mut line, " suspend ");
+    decimal(&mut line, s.suspend);
+    push_bytes(&mut line, " host ");
+    decimal(&mut line, s.host);
+    push_bytes(&mut line, " execution ");
+    decimal(&mut line, s.execution);
+    push_bytes(&mut line, " nondeterministic ");
+    decimal(&mut line, s.det);
+    if s.alloc_via.len() != 0 {
+        push_bytes(&mut line, " alloc-via ");
+        push_bytes(&mut line, fx_report_witness(&mut c, s.alloc_via));
+    }
+    if s.panic_via.len() != 0 {
+        push_bytes(&mut line, " fail-via ");
+        push_bytes(&mut line, fx_report_witness(&mut c, s.panic_via));
+    }
+    if s.block_via.len() != 0 {
+        push_bytes(&mut line, " block-via ");
+        push_bytes(&mut line, fx_report_witness(&mut c, s.block_via));
+    }
+    if caps != 0 {
+        push_bytes(&mut line, " promises ");
+        push_bytes(&mut line, fx_caps_text(caps));
+    }
+    return line;
+}
+// JSON escaping around one string value.
+fn fx_json_str(out: &mut u8[], text: &[u8]) {
+    out.push(34);
+    cli::json_text(&mut out, text);
+    out.push(34);
+    return;
+}
+// The summary fact bit an effect name's checked bit corresponds to.
+fn fx_effect_fact_bit(bit: u64) -> u64 {
+    if bit == DROP_NO_ALLOC { return FX_FACT_ALLOC; }
+    if bit == DROP_NO_PANIC { return FX_FACT_PANIC; }
+    if bit == DROP_NO_BLOCK { return FX_FACT_BLOCK; }
+    if bit == DROP_NO_SUSPEND { return FX_FACT_SUSPEND; }
+    if bit == DROP_NO_HOST { return FX_FACT_HOST; }
+    return FX_FACT_NONDET;
+}
+// One JSON object for a published (declaration, effect) row.
+fn fx_json_published(c: &mut C, f: u64, bit: u64, status: u64, present: u64, witness: &[u8], out: &mut u8[]) {
+    caps := fx_claims_caps(c.funcs[f].no_alloc, c.funcs[f].no_panic, c.funcs[f].no_block, c.funcs[f].deterministic);
+    declared := (fx_cap_facts(caps) & fx_effect_fact_bit(bit)) != 0;
+    label := fx_report_label(&mut c, f);
+    push_bytes(out, "{\"root\":");
+    fx_json_str(out, label);
+    push_bytes(out, ",\"effect\":");
+    fx_json_str(out, fx_summary_effect_name(bit));
+    push_bytes(out, ",\"declared\":");
+    if declared { push_bytes(out, "true"); } else { push_bytes(out, "false"); }
+    push_bytes(out, ",\"status\":");
+    fx_json_str(out, fx_summary_status_word(status));
+    push_bytes(out, ",\"path\":[");
+    if present != 0 {
+        fx_json_str(out, label);
+        if witness.len() != 0 {
+            push_bytes(out, ",");
+            fx_json_str(out, fx_report_witness(&mut c, witness));
+        }
+    }
+    push_bytes(out, "],\"callers\":1}");
+    return;
+}
+// The current `--report effects[:FUNCTION]`: a human-readable (or JSON) whole-program view, not a
+// proof. Two sections: (1) declared promises that rely on inferred callees across the boundary (the
+// original report), and (2) the computed effect summary of every published declaration, read from
+// its interface row even when this run has no body for it.
+fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
     source := fx_source_functions(&mut c);
+    mut sel := selector;
+    mut dep_only := false;
+    if same(selector, "declared") {
+        dep_only = true;
+        sel = "".bytes();
+    }
     mut selected := 0;
-    if selector.len() != 0 {
-        selected = fx_report_root(&mut c, selector);
-        if (selected == 0) || (source[selected - 1] == 0) {
+    if sel.len() != 0 {
+        selected = fx_report_root(&mut c, sel);
+    }
+    mut selected_decl := 0;
+    if sel.len() != 0 {
+        if (selected != 0) && (source[selected - 1] != 0) {
+            selected_decl = source[selected - 1];
+        }
+        if selected_decl == 0 {
+            selected_decl = fx_report_decl(&mut c, sel);
+        }
+        if selected_decl == 0 {
             host::print("grail: effect report needs one emitted function; cannot resolve `");
             host::print(selector);
             host::print("`\n");
             host::exit(1);
         }
     }
+    mut json_rows := u8[][];
     (first, next) := fx_report_edges(&c);
     bits := cleanup_bound_bits_list();
     names := cleanup_bound_names();
-    host::print("effects: inferred dependencies at the first ");
-    host::print(if c.package_root.len() == 0 { "module" } else { "package" });
-    host::print(" boundary (emitted functions only)\n");
+    mut text := u8[];
+    push_bytes(&mut text, "effects: inferred dependencies at the first ");
+    push_bytes(&mut text, if c.package_root.len() == 0 { "module" } else { "package" });
+    push_bytes(&mut text, " boundary (emitted functions only)\n");
     mut roots := 0;
     // Report one source path per (target, effect), not a line for every
     // public caller of a widely shared helper. A selector narrows the roots.
@@ -45022,11 +45404,11 @@ fn fx_effects(c: &mut C, selector: &[u8]) {
     mut paths := u8[][];
     mut count := u64[];
     for root in source.len() {
-        if (source[root] == 0) || ((selected != 0) && (selected != root + 1)) { continue; }
+        if (source[root] == 0) || ((sel.len() != 0) && (selected_decl != source[root])) { continue; }
         claims := fx_promises(&c, root);
         if claims == 0 { continue; }
         f := source[root] - 1;
-        if selected == 0 {
+        if sel.len() == 0 {
             if (c.funcs[f].public != 1) || ends_with(c.fx_syms[root], ".proved") { continue; }
             owner := find_mod_crate(&c, c.funcs[f].home);
             if same(owner, ".std") || ((c.package_root.len() != 0) && !same(owner, c.package_root)) { continue; }
@@ -45064,6 +45446,10 @@ fn fx_effects(c: &mut C, selector: &[u8]) {
                                     row[key] = paths.len();
                                 }
                                 count[row[key] - 1] += 1;
+                                if jsonout {
+                                    // The dependency root is the selected/owned declaration.
+                                    json_rows.push(fx_dependency_json(&mut c, source[root] - 1, effect, &parent, &source, at));
+                                }
                             }
                             continue;
                         }
@@ -45076,22 +45462,113 @@ fn fx_effects(c: &mut C, selector: &[u8]) {
         }
     }
     if roots == 0 {
-        host::print("  no declared effects on the selected functions\n");
+        push_bytes(&mut text, "  no declared effects on the selected functions\n");
     } else if paths.len() == 0 {
-        host::print("  no inferred dependencies found\n");
+        push_bytes(&mut text, "  no inferred dependencies found\n");
     }
     for i in paths.len() {
-        host::print(paths[i]);
+        push_bytes(&mut text, paths[i]);
         if count[i] > 1 {
-            host::print(" [");
+            push_bytes(&mut text, " [");
             mut n := u8[];
             put_number(&mut n, count[i]);
-            host::print(n);
-            host::print(" callers]");
+            push_bytes(&mut text, n);
+            push_bytes(&mut text, " callers]");
         }
-        host::print("\n");
+        text.push(10);
     }
+    // Section 2: every published declaration's computed summary. The summary is the row the
+    // interface publishes (format 27); a declaration with no body here is reported as unknown or
+    // assumed/template/interface-method rather than silently omitted.
+    mut published := 0;
+    if dep_only {
+        // `effects:declared`: only the dependency report, the pre-lattice output.
+    } else {
+    for f in c.funcs.len() {
+        if sel.len() != 0 {
+            if f + 1 != selected_decl { continue; }
+        } else if !fx_published(&mut c, f) {
+            continue;
+        }
+        if published == 0 {
+            mut head := u8[];
+            push_bytes(&mut head, "published summaries: ");
+            push_bytes(&mut head, if c.package_root.len() == 0 { "non-std modules" } else { "root package declarations" });
+            push_bytes(&mut head, " (computed effects, format 27)\n");
+            push_bytes(&mut text, head);
+        }
+        published += 1;
+        push_bytes(&mut text, fx_published_line(&mut c, f));
+        text.push(10);
+        if jsonout {
+            s := fx_summary_of(&mut c, f);
+            // One row per checked effect, present or not, so every declaration is represented.
+            for b in bits.len() {
+                effect := bits[b];
+                mut present := 0;
+                mut wit := u8[];
+                if effect == DROP_NO_ALLOC { present = s.alloc; wit = s.alloc_via.copy(); }
+                if effect == DROP_NO_PANIC { present = s.panic; wit = s.panic_via.copy(); }
+                if effect == DROP_NO_BLOCK { present = s.block; wit = s.block_via.copy(); }
+                if effect == DROP_NO_SUSPEND { present = s.suspend; }
+                if effect == DROP_NO_HOST { present = s.host; }
+                if effect == DROP_DET { present = (s.det != 0).u64(); }
+                mut obj := u8[];
+                fx_json_published(&mut c, f, effect, s.status, present, wit, &mut obj);
+                json_rows.push(obj);
+            }
+        }
+    }
+    if published == 0 {
+        push_bytes(&mut text, "  no published declarations\n");
+    }
+    }
+    if jsonout {
+        // Rebuilt below with all rows (the placeholder keeps the human path simple).
+        mut out := u8[];
+        out.push(91);
+        for i in json_rows.len() {
+            if i != 0 { out.push(44); }
+            push_bytes(&mut out, json_rows[i]);
+        }
+        out.push(93);
+        out.push(10);
+        host::print(out);
+        return;
+    }
+    host::print(text);
 }
+// A JSON object for one inferred dependency path (the same row the text report prints).
+fn fx_dependency_json(c: &mut C, rootf: u64, effect: u64, parent: &u64[], source: &u64[], target: u64) -> u8[] {
+    mut out := u8[];
+    root := fx_report_label(&mut c, rootf);
+    push_bytes(&mut out, "{\"root\":");
+    fx_json_str(&mut out, root);
+    push_bytes(&mut out, ",\"effect\":");
+    fx_json_str(&mut out, fx_summary_effect_name(effect));
+    push_bytes(&mut out, ",\"declared\":false,\"status\":\"computed\",\"path\":[");
+    mut path := u64[];
+    mut at := target;
+    loop {
+        if (source[at] != 0) || same(c.fx_fn_name[at], "closure") { path.push(at); }
+        if parent[at] > c.fx_edge_from.len() { break; }
+        at = c.fx_edge_from[parent[at] - 1];
+    }
+    for i in path.len() {
+        k := path[path.len() - i - 1];
+        if i != 0 { push_bytes(&mut out, ","); }
+        mut label := u8[];
+        if source[k] != 0 {
+            push_bytes(&mut label, fx_report_label(&mut c, source[k] - 1));
+        } else {
+            push_bytes(&mut label, c.fx_fn_name[k]);
+        }
+        fx_json_str(&mut out, label);
+    }
+    push_bytes(&mut out, "],\"callers\":1}");
+    return out;
+}
+
 fn fx_inputs(c: &mut C, selector: &[u8]) {
     if c.entry == 0 {
         return;
@@ -86902,6 +87379,8 @@ pub fn source_digest(data: &[u8]) -> u8[] {
 // Scope is a plain kind without a nested context type.
 // Version 25: a consuming callback's invocation proof includes residual destruction.
 // Version 26: same-stack trap and linear-owner facts.
+// Version 27: every function record carries its computed effect summary (status, facts and
+// witnesses) beside its declared claims; the module facts record is gone (runtime.facts keeps it).
 const IFACE_VERSION: u64 = 27;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
@@ -88438,6 +88917,8 @@ fn iface_enc_fn(c: &mut C, index: u64, deps: &mut u64[], text: &mut u8[]) -> u8[
     iface_w1(&mut body_bytes, no_panic);
     iface_w1(&mut body_bytes, no_block);
     iface_w1(&mut body_bytes, det);
+    summary := fx_summary_of(&mut c, index);
+    iface_ws(&mut body_bytes, fx_summary_encode(&summary));
     iface_ws(&mut body_bytes, body);
     push_bytes(&mut text, body);
     return body_bytes;
@@ -89104,7 +89585,7 @@ fn iface_is_section(tag: u64) -> bool {
 // source digest and the digest of every byte before it. `digest` is the source's source_digest, or empty to
 // read the source this module was built from; the round-trip command passes the digest the file
 // already records, so re-encoding a loaded module reproduces its bytes exactly.
-fn iface_module_bytes(c: &mut C, m: &[u8], path: &[u8], in_std: u64, unsafe_flag: u64, host_opt: u64, digest: &[u8]) -> u8[] {
+fn iface_module_bytes(c: &mut C, m: &[u8], path: &[u8], in_std: u64, unsafe_flag: u64, host_opt: u64, digest: &[u8], sigs: &[u8] = "".bytes()) -> u8[] {
     c.iface_env = u64[];
     c.iface_env_names = u8[][];
     mut items := iface_items(&mut c, m);
@@ -89235,10 +89716,8 @@ fn iface_module_bytes(c: &mut C, m: &[u8], path: &[u8], in_std: u64, unsafe_flag
             iface_wrec(&mut out, tag, items[i].payload);
         }
     }
-    listed := iface_listed_fns(&items, &keep);
-    facts := iface_facts_bytes(&mut c, m, &listed);
-    if facts.len() != 0 {
-        iface_wrec(&mut out, IFACE_TAG_FACTS, facts);
+    if sigs.len() != 0 {
+        iface_wrec(&mut out, IFACE_TAG_SIGS, sigs);
     }
     mut source_digest := digest.copy();
     if source_digest.len() == 0 {
@@ -89428,6 +89907,220 @@ fn iface_facts_bytes(c: &mut C, m: &[u8], listed: &u64[]) -> u8[] {
     }
     return body;
 }
+// The conservative maximum a declaration with no body or summary must be assumed to do:
+// allocation, failure, blocking, suspension, ambient host access and non-determinism all possible.
+fn fx_summary_unknown() -> FxSummary {
+    return FxSummary {
+        status: FX_SUM_UNKNOWN,
+        alloc: 1,
+        panic: 1,
+        entry: 0,
+        block: 1,
+        suspend: 1,
+        host: 1,
+        execution: 0,
+        det: DET_CALL,
+        alloc_via: u8[],
+        panic_via: u8[],
+        block_via: u8[]
+    };
+}
+// The upper bound a declared set of caps promises: an effect the cap excludes is clear, anything
+// unclaimed may happen. Used for gauges of declarations with no body in this build (a foreign
+// declaration trusted by its claims, a generic template, an interface method).
+fn fx_summary_bound(caps: u64, status: u64) -> FxSummary {
+    c := fx_cap_close(caps);
+    mut det := DET_CALL;
+    if (c & FX_CAP_DETERMINISTIC) != 0 {
+        det = 0;
+    }
+    return FxSummary {
+        status: status,
+        alloc: ((c & FX_CAP_NO_ALLOC) == 0).u64(),
+        panic: ((c & FX_CAP_NO_PANIC) == 0).u64(),
+        entry: 0,
+        block: ((c & FX_CAP_NO_BLOCK) == 0).u64(),
+        suspend: ((c & FX_CAP_NO_SUSPEND) == 0).u64(),
+        host: ((c & FX_CAP_NO_HOST) == 0).u64(),
+        execution: 0,
+        det: det,
+        alloc_via: u8[],
+        panic_via: u8[],
+        block_via: u8[]
+    };
+}
+// One declaration's computed effect summary, the row an interface publishes beside it. A body
+// emitted in this run is solved; a row read from an interface is reproduced with its status; a
+// foreign declaration is assumed from its claims; a generic template or interface method publishes
+// its declared bound; anything else is unknown and therefore the conservative maximum.
+fn fx_summary_of(c: &mut C, index: u64) -> FxSummary {
+    if index >= c.funcs.len() {
+        return fx_summary_unknown();
+    }
+    contract := c.funcs[index].contract;
+    types := c.funcs[index].types;
+    ext := c.funcs[index].ext;
+    caps := fx_claims_caps(c.funcs[index].no_alloc, c.funcs[index].no_panic, c.funcs[index].no_block, c.funcs[index].deterministic);
+    if contract != 0 {
+        return fx_summary_bound(caps, FX_SUM_METHOD);
+    }
+    if types != 0 {
+        return fx_summary_bound(caps, FX_SUM_TEMPLATE);
+    }
+    if (ext == 1) || (ext == 3) {
+        if caps == 0 {
+            return fx_summary_unknown();
+        }
+        return fx_summary_bound(caps, FX_SUM_ASSUMED);
+    }
+    sym := fx_func_symbol(&mut c, index);
+    k := fx_find(&mut c, sym);
+    if k == 0 {
+        return fx_summary_unknown();
+    }
+    kk := k - 1;
+    mut status := FX_SUM_UNKNOWN;
+    mut a := 0;
+    mut pf := 0;
+    mut e := 0;
+    mut bl := 0;
+    mut su := 0;
+    mut ho := 0;
+    mut ex := 0;
+    mut det := 0;
+    if c.fx_body[kk] != 0 {
+        status = FX_SUM_COMPUTED;
+        a = c.fx_alloc[kk];
+        pf = c.fx_panic[kk];
+        e = c.fx_entry_panic[kk];
+        bl = c.fx_block[kk];
+        su = c.fx_suspend[kk];
+        ho = c.fx_host[kk];
+        ex = c.fx_execution[kk];
+        det = c.fx_det[kk];
+    } else if c.fx_row[kk] != 0 {
+        status = c.fx_row_status[kk];
+        a = c.fx_own_alloc[kk];
+        pf = c.fx_own_panic[kk];
+        e = c.fx_entry_panic[kk];
+        bl = c.fx_own_block[kk];
+        su = c.fx_own_suspend[kk];
+        ho = c.fx_own_host[kk];
+        ex = c.fx_own_execution[kk];
+        det = c.fx_det[kk];
+    } else {
+        return fx_summary_unknown();
+    }
+    mut av := u8[];
+    if (a != 0) && (c.fx_alloc_thru[kk] != 0) {
+        av = c.fx_syms[c.fx_alloc_thru[kk] - 1].copy();
+    }
+    mut pv := u8[];
+    if (pf != 0) && (c.fx_panic_thru[kk] != 0) {
+        pv = c.fx_syms[c.fx_panic_thru[kk] - 1].copy();
+    }
+    mut bv := u8[];
+    if (bl != 0) && (c.fx_block_thru[kk] != 0) {
+        bv = c.fx_syms[c.fx_block_thru[kk] - 1].copy();
+    }
+    return FxSummary {
+        status: status,
+        alloc: a,
+        panic: pf,
+        entry: e,
+        block: bl,
+        suspend: su,
+        host: ho,
+        execution: ex,
+        det: det,
+        alloc_via: av,
+        panic_via: pv,
+        block_via: bv
+    };
+}
+// The computed summary block of one function record: status, fact bits, host mask, execution
+// hazards, determinism cause, and the three witnesses (symbols). Length-counted around the fields
+// so a future field is a version bump the reader detects (trailing bytes are refused).
+fn fx_summary_encode(s: &FxSummary) -> u8[] {
+    mut out := u8[];
+    iface_w1(&mut out, s.status);
+    iface_w1(&mut out, (s.alloc & 1) | ((s.panic & 1) << 1) | ((s.entry & 1) << 2)
+        | ((s.block & 1) << 3) | ((s.suspend & 1) << 4));
+    iface_w1(&mut out, s.host);
+    iface_w1(&mut out, s.execution);
+    iface_w1(&mut out, s.det);
+    iface_ws(&mut out, s.alloc_via);
+    iface_ws(&mut out, s.panic_via);
+    iface_ws(&mut out, s.block_via);
+    return out;
+}
+fn fx_summary_decode(bytes: &[u8], path: &[u8]) -> FxSummary {
+    mut sp := IR {
+        data: copy_bytes(bytes),
+        at: 0,
+        stop: bytes.len(),
+        path: copy_bytes(path),
+        phase: 2,
+        rtext: u8[],
+        what: copy_bytes("the computed effects of a function")
+    };
+    st := iface_r1(&mut sp);
+    if st > FX_SUM_METHOD {
+        iface_bad(&mut sp, "carries an unknown computed effect status");
+    }
+    flags := iface_r1(&mut sp);
+    host := iface_r1(&mut sp);
+    exec := iface_r1(&mut sp);
+    det := iface_r1(&mut sp);
+    av := iface_rs(&mut sp);
+    pv := iface_rs(&mut sp);
+    bv := iface_rs(&mut sp);
+    if sp.at != sp.stop {
+        iface_bad(&mut sp, "carries trailing bytes in its computed effects block");
+    }
+    return FxSummary {
+        status: st,
+        alloc: flags & 1,
+        panic: (flags >> 1) & 1,
+        entry: (flags >> 2) & 1,
+        block: (flags >> 3) & 1,
+        suspend: (flags >> 4) & 1,
+        host: host,
+        execution: exec,
+        det: det,
+        alloc_via: av,
+        panic_via: pv,
+        block_via: bv
+    };
+}
+// The cap promised by an effect bit list, for a diagnostic naming the broken promise.
+fn fx_caps_violation(caps: u64, s: &FxSummary) -> u8[] {
+    c := fx_cap_close(caps);
+    if ((c & FX_CAP_NO_ALLOC) != 0) && (s.alloc != 0) { return copy_bytes("@no_alloc"); }
+    if ((c & FX_CAP_NO_PANIC) != 0) && (s.panic != 0) { return copy_bytes("@no_panic"); }
+    if ((c & FX_CAP_NO_BLOCK) != 0) && (s.block != 0) { return copy_bytes("@no_block"); }
+    if ((c & FX_CAP_NO_SUSPEND) != 0) && (s.suspend != 0) { return copy_bytes("@no_suspend"); }
+    if ((c & FX_CAP_NO_HOST) != 0) && (s.host != 0) { return copy_bytes("@no_host"); }
+    if ((c & FX_CAP_DETERMINISTIC) != 0) && (s.det != 0) { return copy_bytes("@deterministic"); }
+    return u8[];
+}
+// A computed row with one or more facts set that the declaration's declared caps exclude: the
+// promise is an upper bound, so a row exceeding it is refused rather than trusted.
+fn fx_caps_check_bad(p: &mut IR, caps: u64, s: &FxSummary) -> bool {
+    if caps == 0 {
+        return false;
+    }
+    if fx_caps_hold(caps, s) {
+        return false;
+    }
+    bad := fx_caps_violation(caps, s);
+    mut msg := u8[];
+    push_bytes(&mut msg, "declares `");
+    push_bytes(&mut msg, bad);
+    push_bytes(&mut msg, "` but its computed effects exceed that promise");
+    iface_bad(p, msg);
+    return true;
+}
 // Byte-wise order: `a` before `b`.
 fn bytes_less(x: &[u8], y: &[u8]) -> bool {
     mut i := 0;
@@ -89439,77 +90132,19 @@ fn bytes_less(x: &[u8], y: &[u8]) -> bool {
     }
     return x.len() < y.len();
 }
-// The interface without its summary record, sealed again: the declarations alone.
-fn iface_without_facts(bytes: &[u8]) -> u8[] {
-    mut out := u8[];
-    if bytes.len() < 5 {
-        return copy_bytes(bytes);
-    }
-    for i in 5 {
-        out.push(bytes[i]);
-    }
-    mut at := 5;
-    mut found := 0;
-    while at < bytes.len() {
-        tag_at := at;
-        tag := bytes[at].u64();
+// Whether a dump line is a computed effect summary or a lifted-signature record: `--verify`
+// compares declarations before any body is emitted, so those body-dependent rows are ignored there
+// (while `grail iface diff` and the cap check compare them). Byte-for-byte seal and trailer checks
+// stay strict.
+fn iface_verify_ignored(line: &[u8]) -> bool {
+    mut at := 0;
+    while (at < line.len()) && (line[at] == 32) {
         at += 1;
-        mut len := 0;
-        mut scale := 1;
-        mut more := 1;
-        while (more != 0) && (at < bytes.len()) {
-            b := bytes[at].u64();
-            at += 1;
-            len = len + (b & 127) * scale;
-            if (b & 128) == 0 {
-                more = 0;
-            } else {
-                scale = scale * 128;
-            }
-        }
-        if tag == IFACE_TAG_TRAILER {
-            break;
-        }
-        if (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_SIGS) {
-            found = 1;
-        } else {
-            for i in tag_at..at + len {
-                out.push(bytes[i]);
-            }
-        }
-        at = at + len;
     }
-    if found == 0 {
-        return copy_bytes(bytes);
-    }
-    head := iface_r_head("", bytes);
-    iface_seal_out(&mut out, head.digest);
-    return out;
-}
-// `text` (an interface this run wrote before its bodies were emitted) with the summary of module `m`
-// added in front of the trailer, and sealed again: the bytes are exactly what `iface_module_bytes`
-// writes for the same module once its facts are known, so a re-read file round-trips.
-fn iface_with_facts(c: &mut C, text: &[u8], m: &[u8]) -> u8[] {
-    c.iface_env = u64[];
-    c.iface_env_names = u8[][];
-    items := iface_items(&mut c, m);
-    keep := iface_keep(&items);
-    listed := iface_listed_fns(&items, &keep);
-    facts := iface_facts_bytes(&mut c, m, &listed);
-    sigs := lifted_sigs_bytes(&c);
-    if (facts.len() == 0) && (sigs.len() == 0) {
-        return copy_bytes(text);
-    }
-    mut out := iface_surface(text);
-    if facts.len() != 0 {
-        iface_wrec(&mut out, IFACE_TAG_FACTS, facts);
-    }
-    if sigs.len() != 0 {
-        iface_wrec(&mut out, IFACE_TAG_SIGS, sigs);
-    }
-    head := iface_r_head("", text);
-    iface_seal_out(&mut out, head.digest);
-    return out;
+    rest := line[at..];
+    return starts_with(rest, "computed ") || starts_with(rest, "signature ")
+        || starts_with(rest, "digest ") || starts_with(rest, "source-hash ")
+        || ((rest.len() == 7) && starts_with(rest, "computed"));
 }
 // The trailer's offset, validated: the magic, the version, every record's framing and the file's own
 // digest. Returns the source digest the file records. A bad version, a truncated file, an unknown
@@ -90283,10 +90918,23 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         }
     }
     rpred := iface_rs(&mut p);
-    no_alloc := iface_r1(&mut p);
-    no_panic := iface_r1(&mut p);
-    no_block := iface_r1(&mut p);
-    det := iface_r1(&mut p);
+    mut no_alloc := iface_r1(&mut p);
+    mut no_panic := iface_r1(&mut p);
+    mut no_block := iface_r1(&mut p);
+    mut det := iface_r1(&mut p);
+    caps := fx_claims_caps(no_alloc, no_panic, no_block, det);
+    no_alloc = fx_caps_no_alloc(caps);
+    no_panic = fx_caps_no_panic(caps);
+    no_block = fx_caps_no_block_word(caps);
+    if det == 0 {
+        det = fx_caps_det(caps);
+    }
+    summary := fx_summary_decode(&iface_rs(&mut p), p.path);
+    if p.phase == 2 {
+        if fx_caps_check_bad(&mut p, caps, &summary) {
+            return;
+        }
+    }
     body := iface_rs(&mut p);
     if p.phase == 0 {
         if rpred.len() != 0 {
@@ -90316,6 +90964,50 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         if ((ext == 1) || (ext == 3)) && ((no_alloc | no_panic | no_block | det) != 0) {
             // A foreign declaration's claims are trusted: nothing in this build proved them.
             push_bytes(&mut p.rtext, " assumed");
+        }
+        iface_rt_indent(&mut p, "  computed ");
+        push_bytes(&mut p.rtext, name);
+        p.rtext.push(32);
+        push_bytes(&mut p.rtext, fx_summary_status_word(summary.status));
+        push_bytes(&mut p.rtext, " alloc ");
+        decimal(&mut p.rtext, summary.alloc);
+        push_bytes(&mut p.rtext, " fail ");
+        decimal(&mut p.rtext, summary.panic);
+        push_bytes(&mut p.rtext, " entry ");
+        decimal(&mut p.rtext, summary.entry);
+        push_bytes(&mut p.rtext, " block ");
+        decimal(&mut p.rtext, summary.block);
+        push_bytes(&mut p.rtext, " suspend ");
+        decimal(&mut p.rtext, summary.suspend);
+        push_bytes(&mut p.rtext, " host ");
+        decimal(&mut p.rtext, summary.host);
+        push_bytes(&mut p.rtext, " execution ");
+        decimal(&mut p.rtext, summary.execution);
+        push_bytes(&mut p.rtext, " nondeterministic ");
+        decimal(&mut p.rtext, summary.det);
+        if summary.alloc_via.len() != 0 {
+            push_bytes(&mut p.rtext, " alloc-via ");
+            push_bytes(&mut p.rtext, summary.alloc_via);
+        }
+        if summary.panic_via.len() != 0 {
+            push_bytes(&mut p.rtext, " fail-via ");
+            push_bytes(&mut p.rtext, summary.panic_via);
+        }
+        if summary.block_via.len() != 0 {
+            push_bytes(&mut p.rtext, " block-via ");
+            push_bytes(&mut p.rtext, summary.block_via);
+        }
+        if (summary.execution & EXEC_TRAP) != 0 {
+            push_bytes(&mut p.rtext, " may-trap");
+        }
+        if (summary.execution & EXEC_ABANDON) != 0 {
+            push_bytes(&mut p.rtext, " linear-across-trap");
+        }
+        if (summary.execution & EXEC_PANIC_EXIT) != 0 {
+            push_bytes(&mut p.rtext, " linear-at-panic");
+        }
+        if (summary.execution & EXEC_AFFINE) != 0 {
+            push_bytes(&mut p.rtext, " holds-affine-across-suspension");
         }
         if body.len() != 0 {
             iface_rt_indent(&mut p, indent);
@@ -90508,6 +91200,42 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         }
         item.default_files.push(dfile);
         record_iface_method(&mut c, contract, index);
+    }
+    // Install the published computed row for this declaration: a callee whose body is not in this
+    // run answers from its interface row. A body emitted in this run wins later (fx_begin clears
+    // the row). Templates defer to their instances, and foreign declarations are trusted from
+    // their claims through fx_solve, so neither needs a row here.
+    if ((ext == 0) && ((summary.status == FX_SUM_COMPUTED) || (summary.status == FX_SUM_UNKNOWN))) {
+        sk := fx_func_symbol(&mut c, index);
+        kk := fx_sym(&mut c, sk) - 1;
+        if c.fx_body[kk] == 0 {
+            c.fx_row[kk] = 1;
+            c.fx_row_status[kk] = summary.status;
+            c.fx_det[kk] = summary.det;
+            c.fx_own_alloc[kk] = summary.alloc;
+            c.fx_own_panic[kk] = summary.panic;
+            c.fx_entry_panic[kk] = summary.entry;
+            c.fx_fn_name[kk] = name.copy();
+            mut ta := 0;
+            if (summary.alloc != 0) && (summary.alloc_via.len() != 0) {
+                ta = fx_sym(&mut c, summary.alloc_via);
+            }
+            mut tp := 0;
+            if (summary.panic != 0) && (summary.panic_via.len() != 0) {
+                tp = fx_sym(&mut c, summary.panic_via);
+            }
+            c.fx_alloc_thru[kk] = ta;
+            c.fx_panic_thru[kk] = tp;
+            c.fx_own_block[kk] = summary.block;
+            c.fx_own_suspend[kk] = summary.suspend;
+            c.fx_own_execution[kk] = summary.execution;
+            c.fx_own_host[kk] = summary.host;
+            mut tb := 0;
+            if (summary.block != 0) && (summary.block_via.len() != 0) {
+                tb = fx_sym(&mut c, summary.block_via);
+            }
+            c.fx_block_thru[kk] = tb;
+        }
     }
     return;
 }
@@ -91231,6 +91959,7 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
             k := fx_sym(&mut c, sym) - 1;
             if c.fx_body[k] == 0 {
                 c.fx_row[k] = 1;
+                c.fx_row_status[k] = FX_SUM_COMPUTED;
                 c.fx_det[k] = det;
                 c.fx_own_alloc[k] = a;
                 c.fx_own_panic[k] = pf;
@@ -91533,6 +92262,438 @@ fn iface_dump(c: &mut C, path: &[u8]) {
     host::print(rtext);
     return;
 }
+// ---- `grail iface diff`: semantic interface comparison (docs/reference.md §8, D7) ---------------
+// One declaration's comparable view: its signature text (without effects/computed/body), the
+// declared caps it promises, and its computed effect summary. Keys are stable names (`fn m::f`,
+// `type m::T`, nested methods under their section).
+struct IfaceDiffUnit {
+    key: u8[],
+    kind: u8[],
+    sig: u8[],
+    body: u8[],
+    has_effects: u64,
+    caps: u64,
+    has_computed: u64,
+    comp_status: u64,
+    comp_facts: u64,
+    comp_det: u64
+}
+fn iface_diff_new_unit(key: &[u8], kind: &[u8]) -> IfaceDiffUnit {
+    return IfaceDiffUnit {
+        key: copy_bytes(key), kind: copy_bytes(kind), sig: u8[], body: u8[],
+        has_effects: 0, caps: 0, has_computed: 0, comp_status: 0, comp_facts: 0, comp_det: 0
+    };
+}
+fn diff_is_space(b: u8) -> bool {
+    return (b == 32) || (b == 9) || (b == 10) || (b == 13);
+}
+// Split a line on spaces/tabs.
+fn iface_diff_words(line: &[u8]) -> u8[][] {
+    mut out := u8[][];
+    mut i := 0;
+    while i < line.len() {
+        while (i < line.len()) && diff_is_space(line[i]) { i += 1; }
+        if i >= line.len() { break; }
+        start := i;
+        while (i < line.len()) && !diff_is_space(line[i]) { i += 1; }
+        mut w := u8[];
+        for j in start..i { w.push(line[j]); }
+        out.push(w);
+    }
+    return out;
+}
+fn iface_diff_dec(word: &[u8]) -> u64 {
+    mut n := 0;
+    for i in word.len() {
+        b := word[i];
+        if (b < 48) || (57 < b) { break; }
+        n = n * 10 + (b - 48).u64();
+    }
+    return n;
+}
+fn iface_diff_append_field(out: &mut u8[], line: &[u8]) {
+    if out.len() != 0 { out.push(10); }
+    push_bytes(out, line);
+    return;
+}
+// Parse the `effects` line of one function ('  effects 1 0 0 0 ...').
+fn iface_diff_parse_effects(unit: &mut IfaceDiffUnit, line: &[u8]) {
+    ws := iface_diff_words(line[2..]);
+    mut na := 0;
+    mut np := 0;
+    mut blword := 0;
+    mut det := 0;
+    if ws.len() > 1 { na = iface_diff_dec(ws[1]); }
+    if ws.len() > 2 { np = iface_diff_dec(ws[2]); }
+    if ws.len() > 4 { blword = iface_diff_dec(ws[4]) & 1; }
+    for i in 5..ws.len() {
+        if same(ws[i], "no_suspend") { blword = blword | 2; }
+        if same(ws[i], "no_host") { blword = blword | 4; }
+        if same(ws[i], "deterministic") { det = 1; }
+    }
+    unit.caps = fx_claims_caps(na, np, blword, det);
+    unit.has_effects = 1;
+    return;
+}
+// Parse the `computed` line of one function: status, fact bits (including entry), determinism cause.
+fn iface_diff_parse_computed(unit: &mut IfaceDiffUnit, line: &[u8]) {
+    ws := iface_diff_words(line[2..]);
+    if ws.len() < 2 { return; }
+    unit.has_computed = 1;
+    if same(ws[2], "computed") { unit.comp_status = FX_SUM_COMPUTED; }
+    else if same(ws[2], "assumed") { unit.comp_status = FX_SUM_ASSUMED; }
+    else if same(ws[2], "template") { unit.comp_status = FX_SUM_TEMPLATE; }
+    else if same(ws[2], "interface-method") { unit.comp_status = FX_SUM_METHOD; }
+    else { unit.comp_status = FX_SUM_UNKNOWN; }
+    mut i := 3;
+    while i + 1 < ws.len() {
+        key := ws[i];
+        val := iface_diff_dec(ws[i + 1]);
+        if same(key, "alloc") { if val != 0 { unit.comp_facts = unit.comp_facts | FX_FACT_ALLOC; } }
+        else if same(key, "fail") { if val != 0 { unit.comp_facts = unit.comp_facts | FX_FACT_PANIC; } }
+        else if same(key, "entry") { if val != 0 { unit.comp_facts = unit.comp_facts | FX_FACT_ENTRY; } }
+        else if same(key, "block") { if val != 0 { unit.comp_facts = unit.comp_facts | FX_FACT_BLOCK; } }
+        else if same(key, "suspend") { if val != 0 { unit.comp_facts = unit.comp_facts | FX_FACT_SUSPEND; } }
+        else if same(key, "host") { if val != 0 { unit.comp_facts = unit.comp_facts | FX_FACT_HOST; } }
+        else if same(key, "execution") { /* same-stack hazards are not checked caps here */ }
+        else if same(key, "nondeterministic") { unit.comp_det = val; if val != 0 { unit.comp_facts = unit.comp_facts | FX_FACT_NONDET; } }
+        else { i += 1; continue; }
+        i += 2;
+    }
+    return;
+}
+// The token after keyword `kw` (skipping leading indent spaces): the declaration's identity.
+fn iface_diff_token(line: &[u8], start: u64) -> u8[] {
+    mut i := start;
+    while (i < line.len()) && diff_is_space(line[i]) { i += 1; }
+    mut lo := i;
+    while (i < line.len()) && !diff_is_space(line[i]) && (line[i] != 60) { i += 1; }
+    mut out := u8[];
+    for j in lo..i { out.push(line[j]); }
+    return out;
+}
+// Parse one dump text into units. `section` is the current interface/impl/inherent header key.
+fn iface_diff_parse(dump: &[u8]) -> IfaceDiffUnit[] {
+    lines := iface_lines(dump);
+    mut units := IfaceDiffUnit[];
+    mut cur := 0;
+    mut section := u8[];
+    mut counters := u64[0; 64];
+    for li in lines.len() {
+        line := lines[li].copy();
+        if line.len() == 0 { continue; }
+        if same(line, "body") || (line[0] == 124) {
+            if cur != 0 { iface_diff_append_field(&mut units[cur - 1].body, &line); }
+            continue;
+        }
+        mut ind := 0;
+        while (ind < line.len()) && (line[ind] == 32) { ind += 1; }
+        if (ind == 0) {
+            if starts_with(line, "source ") || starts_with(line, "source-hash ") || starts_with(line, "digest ") || starts_with(line, "grail-interface ") {
+                continue;
+            }
+            if starts_with(line, "fn ") {
+                name := iface_diff_token(&line, 3);
+                mut key := copy_bytes("fn ");
+                push_bytes(&mut key, name);
+                units.push(iface_diff_new_unit(key, "fn"));
+                cur = units.len();
+                section = u8[];
+            } else if starts_with(line, "interface ") {
+                name := iface_diff_token(&line, 10);
+                mut key := copy_bytes("interface ");
+                push_bytes(&mut key, name);
+                units.push(iface_diff_new_unit(key, "interface"));
+                cur = units.len();
+                section = key.copy();
+                iface_diff_append_field(&mut units[cur - 1].sig, &line);
+            } else if starts_with(line, "impl ") || starts_with(line, "inherent ") || starts_with(line, "inherent_type ") {
+                units.push(iface_diff_new_unit(line, "section"));
+                cur = units.len();
+                section = line.copy();
+                iface_diff_append_field(&mut units[cur - 1].sig, &line);
+            } else if starts_with(line, "type ") || starts_with(line, "const ") || starts_with(line, "static ") {
+                // The keyword and the qualified name identify the declaration.
+                mut klen := 4;
+                if starts_with(line, "const ") { klen = 6; }
+                if starts_with(line, "static ") { klen = 7; }
+                mut key := u8[];
+                for j in klen { key.push(line[j]); }
+                push_bytes(&mut key, iface_diff_token(&line, klen));
+                units.push(iface_diff_new_unit(key, "decl"));
+                cur = units.len();
+                section = u8[];
+                iface_diff_append_field(&mut units[cur - 1].sig, &line);
+            } else {
+                ws := iface_diff_words(line);
+                mut w0 := u8[];
+                if ws.len() != 0 { w0 = ws[0].copy(); }
+                // A stable key per metadata line: its first word plus its ordinal among that word.
+                mut key := copy_bytes("meta ");
+                push_bytes(&mut key, w0);
+                push_bytes(&mut key, ":");
+                // Count occurrences of this first word in existing meta units.
+                mut count := 0;
+                for j in units.len() {
+                    if starts_with(units[j].key, key) { count += 1; }
+                }
+                decimal(&mut key, count);
+                units.push(iface_diff_new_unit(key, "meta"));
+                cur = units.len();
+                section = u8[];
+                iface_diff_append_field(&mut units[cur - 1].sig, &line);
+            }
+            continue;
+        }
+        // Indented lines: nested method (`  fn ...`) or a field of the current unit.
+        if (ind == 2) && starts_with(line[2..], "fn ") {
+            name := iface_diff_token(&line, 5);
+            mut key := copy_bytes("method ");
+            if section.len() != 0 {
+                push_bytes(&mut key, section);
+                push_bytes(&mut key, " | ");
+            }
+            push_bytes(&mut key, name);
+            units.push(iface_diff_new_unit(key, "fn"));
+            cur = units.len();
+            // The header line is part of the method's signature.
+            iface_diff_append_field(&mut units[cur - 1].sig, &line);
+            continue;
+        }
+        if cur == 0 { continue; }
+        if (ind >= 2) && starts_with(line[2..], "effects ") {
+            iface_diff_parse_effects(&mut units[cur - 1], &line);
+        } else if (ind >= 2) && starts_with(line[2..], "computed ") {
+            iface_diff_parse_computed(&mut units[cur - 1], &line);
+        } else if ((ind >= 2) && starts_with(line[2..], "body")) || ((ind >= 1) && (line[ind] == 124)) {
+            iface_diff_append_field(&mut units[cur - 1].body, &line);
+        } else {
+            iface_diff_append_field(&mut units[cur - 1].sig, &line);
+        }
+    }
+    return units;
+}
+fn iface_diff_find(units: &IfaceDiffUnit[], key: &[u8]) -> u64 {
+    for i in units.len() {
+        if same(units[i].key, key) { return i + 1; }
+    }
+    return 0;
+}
+fn iface_diff_module(dump: &[u8]) -> u8[] {
+    lines := iface_lines(dump);
+    for i in lines.len() {
+        if starts_with(lines[i], "module ") { return iface_diff_token(lines[i], 7); }
+    }
+    return u8[];
+}
+// Append one JSON row for a diff change. `kind` is signature/declared/computed/added/removed/body.
+fn iface_diff_json_row(module: &[u8], decl: &[u8], kind: &[u8], breaking: bool, detail: &[u8], rows: &mut u8[][]) {
+    mut out := u8[];
+    push_bytes(&mut out, "{\"module\":");
+    fx_json_str(&mut out, module);
+    push_bytes(&mut out, ",\"declaration\":");
+    fx_json_str(&mut out, decl);
+    push_bytes(&mut out, ",\"kind\":");
+    fx_json_str(&mut out, kind);
+    push_bytes(&mut out, ",\"breaking\":");
+    if breaking { push_bytes(&mut out, "true"); } else { push_bytes(&mut out, "false"); }
+    push_bytes(&mut out, ",\"detail\":");
+    fx_json_str(&mut out, detail);
+    push_bytes(&mut out, "}");
+    rows.push(out);
+    return;
+}
+// Human and JSON record of one diff change.
+fn iface_diff_report(module: &[u8], decl: &[u8], kind: &[u8], breaking: bool, detail: &[u8],
+                     text: &mut u8[], rows: &mut u8[][], nbreak: &mut u64, nadd: &mut u64) {
+    if breaking { nbreak.* = nbreak.* + 1; } else { nadd.* = nadd.* + 1; }
+    push_bytes(text, if breaking { "  breaking " } else { "  additive " });
+    push_bytes(text, kind);
+    push_bytes(text, " ");
+    push_bytes(text, decl);
+    if detail.len() != 0 {
+        push_bytes(text, ": ");
+        push_bytes(text, detail);
+    }
+    text.push(10);
+    iface_diff_json_row(module, decl, kind, breaking, detail, rows);
+    return;
+}
+fn iface_diff_effect_name(bit: u64) -> u8[] {
+    if bit == FX_FACT_ALLOC { return copy_bytes("alloc"); }
+    if bit == FX_FACT_PANIC { return copy_bytes("fail"); }
+    if bit == FX_FACT_ENTRY { return copy_bytes("entry"); }
+    if bit == FX_FACT_BLOCK { return copy_bytes("block"); }
+    if bit == FX_FACT_SUSPEND { return copy_bytes("suspend"); }
+    if bit == FX_FACT_HOST { return copy_bytes("host"); }
+    return copy_bytes("nondeterministic");
+}
+fn iface_diff_cap_name(bit: u64) -> u8[] {
+    if bit == FX_CAP_NO_ALLOC { return copy_bytes("no_alloc"); }
+    if bit == FX_CAP_NO_PANIC { return copy_bytes("no_panic"); }
+    if bit == FX_CAP_NO_BLOCK { return copy_bytes("no_block"); }
+    if bit == FX_CAP_NO_SUSPEND { return copy_bytes("no_suspend"); }
+    if bit == FX_CAP_NO_HOST { return copy_bytes("no_host"); }
+    if bit == FX_CAP_DETERMINISTIC { return copy_bytes("deterministic"); }
+    return copy_bytes("pure");
+}
+fn iface_diff_cap_bits_list() -> u64[] {
+    return u64[FX_CAP_NO_ALLOC, FX_CAP_NO_PANIC, FX_CAP_NO_BLOCK, FX_CAP_NO_SUSPEND,
+        FX_CAP_NO_HOST, FX_CAP_DETERMINISTIC];
+}
+// The semver-visible effect comparison: widening a computed fact is breaking; narrowing is
+// additive; removing a declared promise is breaking; adding one is additive.
+fn iface_diff_compare(old: &IfaceDiffUnit, new: &IfaceDiffUnit, module: &[u8], text: &mut u8[],
+                      rows: &mut u8[][], nbreak: &mut u64, nadd: &mut u64) {
+    decl := old.key.copy();
+    if !same(old.kind, new.kind) {
+        iface_diff_report(module, &decl, "signature", true, copy_bytes("declaration kind changed"), text, rows, nbreak, nadd);
+        return;
+    }
+    if !same(old.sig, new.sig) {
+        iface_diff_report(module, &decl, "signature", true, copy_bytes("signature changed"), text, rows, nbreak, nadd);
+    }
+    if old.has_effects != new.has_effects || ((old.caps != new.caps)) {
+        // The lattice is closed on both sides, so a newly promised cap is captured by the closure.
+        mut lost := old.caps & ~new.caps;
+        mut gained := new.caps & ~old.caps;
+        if lost != 0 {
+            mut detail := copy_bytes("declared promise removed: ");
+            bits := iface_diff_cap_bits_list();
+            mut first := true;
+            for i in bits.len() {
+                if (lost & bits[i]) != 0 {
+                    if !first { push_bytes(&mut detail, ", "); }
+                    push_bytes(&mut detail, iface_diff_cap_name(bits[i]));
+                    first = false;
+                }
+            }
+            iface_diff_report(module, &decl, "declared", true, detail, text, rows, nbreak, nadd);
+        }
+        if gained != 0 {
+            mut detail := copy_bytes("declared promise added: ");
+            bits := iface_diff_cap_bits_list();
+            mut first := true;
+            for i in bits.len() {
+                if (gained & bits[i]) != 0 {
+                    if !first { push_bytes(&mut detail, ", "); }
+                    push_bytes(&mut detail, iface_diff_cap_name(bits[i]));
+                    first = false;
+                }
+            }
+            iface_diff_report(module, &decl, "declared", false, detail, text, rows, nbreak, nadd);
+        }
+    }
+    if old.has_computed != new.has_computed {
+        iface_diff_report(module, &decl, "computed", true, copy_bytes("computed summary added or removed"), text, rows, nbreak, nadd);
+    } else if old.has_computed != 0 {
+        mut widened := new.comp_facts & ~old.comp_facts;
+        mut narrowed := old.comp_facts & ~new.comp_facts;
+        effects := u64[FX_FACT_ALLOC, FX_FACT_PANIC, FX_FACT_ENTRY, FX_FACT_BLOCK,
+            FX_FACT_SUSPEND, FX_FACT_HOST, FX_FACT_NONDET];
+        for i in effects.len() {
+            b := effects[i];
+            if (widened & b) != 0 {
+                mut detail := iface_diff_effect_name(b);
+                push_bytes(&mut detail, if old.comp_det != 0 && new.comp_det != 0 { " nondeterministic" } else { " 0 -> 1" });
+                iface_diff_report(module, &decl, "computed", true, detail, text, rows, nbreak, nadd);
+            } else if (narrowed & b) != 0 {
+                mut detail := iface_diff_effect_name(b);
+                push_bytes(&mut detail, if old.comp_det != 0 && new.comp_det != 0 { " nondeterministic" } else { " 1 -> 0" });
+                iface_diff_report(module, &decl, "computed", false, detail, text, rows, nbreak, nadd);
+            }
+        }
+        if (old.comp_status != new.comp_status) && (old.comp_status == FX_SUM_UNKNOWN || new.comp_status == FX_SUM_UNKNOWN) {
+            mut detail := copy_bytes("status ");
+            push_bytes(&mut detail, fx_summary_status_word(old.comp_status));
+            push_bytes(&mut detail, " -> ");
+            push_bytes(&mut detail, fx_summary_status_word(new.comp_status));
+            iface_diff_report(module, &decl, "computed", new.comp_status == FX_SUM_UNKNOWN, detail, text, rows, nbreak, nadd);
+        }
+    }
+    if !same(old.body, new.body) && old.body.len() != 0 && new.body.len() != 0 {
+        iface_diff_report(module, &decl, "body", false, copy_bytes("template or default body changed"), text, rows, nbreak, nadd);
+    }
+    return;
+}
+// `grail iface diff OLD NEW [--json]`: decode both interfaces (the version and seal checks are the
+// reader's own), compare declarations, claimed caps and computed rows, print the changes, and exit
+// 1 when any change is breaking (docs/reference.md §8).
+fn iface_diff_run(c: &mut C, old_path: &[u8], new_path: &[u8], jsonout: bool) -> u64 {
+    mut old_bytes := u8[];
+    mut new_bytes := u8[];
+    if host::exists(old_path) != 0 { old_bytes = host::read_file(old_path); }
+    if host::exists(new_path) != 0 { new_bytes = host::read_file(new_path); }
+    if old_bytes.len() == 0 { iface_refuse(old_path, "cannot read interface file"); }
+    if new_bytes.len() == 0 { iface_refuse(new_path, "cannot read interface file"); }
+    mut rt := u8[];
+    iface_r_head(old_path, old_bytes, c.iface_vouched != 0);
+    iface_r_head(new_path, new_bytes, c.iface_vouched != 0);
+    iface_decode(&mut c, old_path, old_bytes, "", 0, &mut rt);
+    old_dump := rt.copy();
+    rt = u8[];
+    iface_decode(&mut c, new_path, new_bytes, "", 0, &mut rt);
+    new_dump := rt.copy();
+    module := iface_diff_module(&old_dump);
+    mut old_units := iface_diff_parse(&old_dump);
+    mut new_units := iface_diff_parse(&new_dump);
+    mut text := u8[];
+    mut rows := u8[][];
+    mut nbreak := 0;
+    mut nadd := 0;
+    if !jsonout {
+        push_bytes(&mut text, "interface diff: ");
+        push_bytes(&mut text, old_path);
+        push_bytes(&mut text, " -> ");
+        push_bytes(&mut text, new_path);
+        text.push(10);
+    }
+    // Walk old units in order, matching by key; then report added units in new order.
+    for i in old_units.len() {
+        old := &old_units[i];
+        j := iface_diff_find(&new_units, old.key);
+        if j == 0 {
+            iface_diff_report(module, old.key, "removed", true, copy_bytes("declaration removed"), &mut text, &mut rows, &mut nbreak, &mut nadd);
+            continue;
+        }
+        iface_diff_compare(old, &new_units[j - 1], module, &mut text, &mut rows, &mut nbreak, &mut nadd);
+    }
+    for i in new_units.len() {
+        if iface_diff_find(&old_units, new_units[i].key) == 0 {
+            iface_diff_report(module, new_units[i].key, "added", false, copy_bytes("declaration added"), &mut text, &mut rows, &mut nbreak, &mut nadd);
+        }
+    }
+    if (nbreak == 0) && (nadd == 0) {
+        if jsonout {
+            host::print("[]\n");
+        } else {
+            push_bytes(&mut text, "  identical\n");
+            host::print(text);
+        }
+        return 0;
+    }
+    if jsonout {
+        mut out := u8[];
+        out.push(91);
+        for i in rows.len() {
+            if i != 0 { out.push(44); }
+            push_bytes(&mut out, rows[i]);
+        }
+        out.push(93);
+        out.push(10);
+        host::print(out);
+    } else {
+        push_bytes(&mut text, "interface diff: ");
+        decimal(&mut text, nbreak);
+        push_bytes(&mut text, " breaking, ");
+        decimal(&mut text, nadd);
+        push_bytes(&mut text, " additive\n");
+        host::print(text);
+    }
+    if nbreak != 0 { return 1; }
+    return 0;
+}
+
 // Write, read, write again: the bytes have to come back identical. This is the property that makes
 // one writer and one reader enough - the reader rebuilds the model the writer started from, so a
 // field either travels or the second write differs and says where.
@@ -91671,20 +92832,26 @@ fn iface_verify_module(c: &mut C, index: u64) {
         iface_refuse(file, msg);
     }
     got := iface_module_bytes(&mut c, m, path, in_std, unsafe_flag, optin, "");
-    // The summary is what the module's bodies proved, and this check compares declarations before
-    // any body is emitted: it is left out of the comparison. The source digest pins it.
-    want = iface_without_facts(want);
     if same(want, got) {
         return;
     }
-    // Different bytes: compare the two as the declarations they are, so the refusal names the one
-    // that differs rather than a byte offset.
+    // Different bytes: compare the two as the declarations they are, ignoring the computed summary
+    // rows and lifted signatures (they are functions of the bodies the source digest pins), so the
+    // refusal names the declaration that differs rather than a byte offset.
     mut left := u8[];
     iface_decode(&mut c, file, want, "", 0, &mut left);
     mut right := u8[];
     iface_decode(&mut c, file, got, "", 0, &mut right);
-    lines_a := iface_lines(&left);
-    lines_b := iface_lines(&right);
+    raw_a := iface_lines(&left);
+    raw_b := iface_lines(&right);
+    mut lines_a := u8[][];
+    for i in raw_a.len() {
+        if !iface_verify_ignored(raw_a[i]) { lines_a.push(raw_a[i].copy()); }
+    }
+    mut lines_b := u8[][];
+    for i in raw_b.len() {
+        if !iface_verify_ignored(raw_b[i]) { lines_b.push(raw_b[i].copy()); }
+    }
     mut at := 0;
     while (at < lines_a.len()) || (at < lines_b.len()) {
         mut a := u8[];
@@ -91710,7 +92877,8 @@ fn iface_verify_module(c: &mut C, index: u64) {
         }
         at += 1;
     }
-    iface_refuse(file, "does not match the module byte for byte; regenerate it with `grail check --interface DIR`");
+    // The declaration lines matched: only body-derived rows (computed effects, lifted signatures)
+    // differed, which is what this declaration check ignores. The source digest pins those rows.
     return;
 }
 // A long line is clipped so a diagnostic stays one line.
@@ -92915,11 +94083,26 @@ fn iface_emit_facts(c: &mut C, emit_runtime: bool = true) {
     host::mkdir(c.iface_emit);
     mut manifest := u8[];
     push_bytes(&mut manifest, "// grail-interfaces 1\n");
+    sigs := lifted_sigs_bytes(&c);
     for i in c.iface_out_file.len() {
         file := c.iface_out_file[i].copy();
         m := c.iface_out_module[i].copy();
         old := c.iface_out_text[i].copy();
-        text := iface_with_facts(&mut c, old, m);
+        mut ipath := u8[];
+        mut in_std := 0;
+        mut unsafe_flag := 0;
+        for j in c.iface_list.len() {
+            if same(c.iface_list[j].module, m) {
+                ipath = c.iface_list[j].path.copy();
+                in_std = c.iface_list[j].std;
+                unsafe_flag = c.iface_list[j].unsafe;
+            }
+        }
+        optin := host_opted(&c, m).u64();
+        mut text := old;
+        if ipath.len() != 0 {
+            text = iface_module_bytes(&mut c, m, ipath, in_std, unsafe_flag, optin, "", sigs);
+        }
         written := iface_write_atomic(file, text);
         if written != 0 {
             iface_refuse(file, "cannot write an interface file");
@@ -93551,6 +94734,8 @@ pub fn main() -> u64 {
         iface_verify: 0,
         iface_dump: u8[],
         iface_roundtrip: u8[],
+        iface_diff_old: u8[],
+        iface_diff_new: u8[],
         iface_list: IModule[],
         iface_loaded: u8[][],
         iface_loaded_path: u8[][],
@@ -93578,6 +94763,7 @@ pub fn main() -> u64 {
         fx_sym_slots: u64[],
         fx_sym_keys: u64[],
         fx_row: u64[],
+        fx_row_status: u64[],
         iface_out_file: u8[][],
         iface_out_text: u8[][],
         iface_out_module: u8[][],
@@ -93899,6 +95085,7 @@ pub fn main() -> u64 {
     argc := host::argc();
     mut report_inputs := false;
     mut report_effects := false;
+    mut report_json := false;
     mut report_selector := u8[];
     mut offset := 0;
     if 1 < argc {
@@ -94120,6 +95307,14 @@ pub fn main() -> u64 {
                 c.iface_roundtrip = host::arg(offset + 2);
             }
             offset += 2;
+        } else if same(option, "--iface-diff") {
+            // `grail iface diff OLD NEW`: compare two written interfaces, exit 1 on a breaking change.
+            if argc < offset + 4 {
+                fail_option(&mut c, "--iface-diff needs two interface files");
+            }
+            c.iface_diff_old = host::arg(offset + 2);
+            c.iface_diff_new = host::arg(offset + 3);
+            offset += 3;
         } else if same(option, "--verify-interface") {
             // Check the interfaces on disk against the sources just parsed instead of trusting
             // either side: an interface that disagrees is refused, naming the declaration.
@@ -94228,6 +95423,9 @@ pub fn main() -> u64 {
                                     report_selector = copy_bytes(option[16..]);
                                 }
                                 c.fx_any = 1;
+                                offset += 1;
+                            } else if same(option, "--json") {
+                                report_json = true;
                                 offset += 1;
                             } else if same(option, "--report-effects") || (starts_with(option, "--report-effects:") && (option.len() > 17)) {
                                 report_effects = true;
@@ -94350,6 +95548,10 @@ pub fn main() -> u64 {
     if c.iface_roundtrip.len() != 0 {
         iface_roundtrip(&mut c, c.iface_roundtrip.copy());
         host::exit(0);
+    }
+    if c.iface_diff_old.len() != 0 {
+        r := iface_diff_run(&mut c, c.iface_diff_old.copy(), c.iface_diff_new.copy(), report_json);
+        host::exit(r);
     }
     // The program's files: the command line's own, then every module their `use` lines reach through
     // the module roots. This settles the module set before any interface is checked or read, so an
@@ -94921,7 +96123,7 @@ pub fn main() -> u64 {
         fx_inputs(&mut c, report_selector);
     }
     if report_effects {
-        fx_effects(&mut c, report_selector);
+        fx_effects(&mut c, report_selector, report_json);
     }
     if (c.fn_dir.len() != 0) && (c.fn_quiet == 0) {
         // What this run did with the store, one line per module run: bodies replayed from cache,
