@@ -179,137 +179,48 @@ impl<T> Iterator for Iter<T> {
 }
 
 impl<T> Iter<T> {
-    pub fn next(&mut self) -> T? {
-        (self.step)()
+    // Erased adapters: the trait default would return the concrete adapter type (`Map<Iter<T>, ..>`),
+    // but a chain on `Iter` must stay an `Iter`, so the borrow it hides stays hidden in the value
+    // rather than in its type. Each one builds the concrete adapter (whose `next` is the single
+    // implementation of the operation) and erases its type once.
+    pub fn map<U, F: FnMut(T) -> U>(self, f: keep F) -> Iter<U> {
+        mut m := Map<Iter<T>, U, F> { it: self, f };
+        Iter { step: ^[move m] || -> U? m.next() }
     }
-    // The adapters as methods, so a chain reads left to right:
-    // `v.into_iter().filter(|x: &u64| -> bool *x > 1).map(|x: u64| -> u64 x * 2).collect()`.
-    pub fn map<U>(self, f: keep FnMut<Owned>(T) -> U) -> Iter<U> {
-        mut src := self;
-        mut g := f;
-        Iter { step: ^[move src, move g] || -> U? Some(g(src.next()?)) }
+    pub fn filter<F: FnMut(&T) -> bool>(self, keep: keep F) -> Iter<T> {
+        mut m := Filter<Iter<T>, F> { it: self, keep };
+        Iter { step: ^[move m] || -> T? m.next() }
     }
-    pub fn filter<a>(self, keep: keep FnMut<Owned>(&a T) -> bool) -> Iter<T> {
-        mut src := self;
-        mut k := keep;
-        Iter { step: ^[move src, move k] || -> T? {
-            while let Some(x) = src.next() {
-                if k(&x) {
-                    return Some(x);
-                }
-            }
-            None
-        } }
-    }
-    // At most the first n items.
     pub fn take(self, n: u64) -> Iter<T> {
-        mut src := self;
-        mut left := n;
-        Iter { step: ^[move src, copy left] || -> T? {
-            if left == 0 {
-                return None;
-            }
-            left -= 1;
-            src.next()
-        } }
+        mut m := Take<Iter<T>> { it: self, left: n };
+        Iter { step: ^[move m] || -> T? m.next() }
     }
     pub fn enumerate(self) -> Iter<(u64, T)> {
-        mut src := self;
-        mut n := 0;
-        Iter { step: ^[move src, copy n] || -> (u64, T)? {
-            x := src.next()?;
-            i := n;
-            n += 1;
-            Some((i, x))
-        } }
+        mut m := Enumerate<Iter<T>> { it: self, at: 0 };
+        Iter { step: ^[move m] || -> (u64, T)? m.next() }
     }
-    // Pairs items from both until either runs out.
     pub fn zip<B>(self, other: Iter<B>) -> Iter<(T, B)> {
-        mut l := self;
-        mut r := other;
-        Iter { step: ^[move l, move r] || -> (T, B)? {
-            a := l.next()?;
-            b := r.next()?;
-            Some((a, b))
-        } }
+        mut m := Zip<Iter<T>, Iter<B>> { a: self, b: other };
+        Iter { step: ^[move m] || -> (T, B)? m.next() }
     }
-
-    // Every remaining item, in order, in a new vector.
-    pub fn collect(self) -> T[] {
-        mut src := self;
-        mut out := T[];
-        while let Some(x) = src.next() {
-            out.push(x);
-        }
-        out
-    }
-    // How many items remain (consuming them).
-    pub fn count(self) -> u64 {
-        mut src := self;
-        mut n := 0;
-        while let Some(x) = src.next() {
-            n += 1;
-        }
-        n
-    }
-    // Combine every item into one value, starting from `init`.
-    pub fn fold<A>(self, init: A, f: FnMut(A, T) -> A) -> A {
-        mut src := self;
-        mut acc := init;
-        mut g := f;
-        while let Some(x) = src.next() {
-            acc = g(acc, x);
-        }
-        acc
-    }
-    // The one value `f` combines every item into, or None when there are none.
-    pub fn reduce(self, f: FnMut(T, T) -> T) -> T? {
-        mut src := self;
-        mut g := f;
-        if let Some(seed) = src.next() {
-            mut value := seed;
-            while let Some(x) = src.next() {
-                value = g(value, x);
-            }
-            return Some(value);
-        }
-        None
-    }
-    // At most the first `n` items are dropped.
     pub fn skip(self, n: u64) -> Iter<T> {
-        mut src := self;
-        mut left := n;
-        mut skipped := false;
-        Iter { step: ^[move src, copy left, copy skipped] || -> T? {
-            if !skipped {
-                while left > 0 {
-                    if src.next().is_none() {
-                        left = 0;
-                    } else {
-                        left -= 1;
-                    }
-                }
-                skipped = true;
-            }
-            src.next()
-        } }
+        mut m := Skip<Iter<T>> { it: self, skip: n };
+        Iter { step: ^[move m] || -> T? m.next() }
     }
-    // Every item of this iterator, then every item of `other`.
     pub fn chain(self, other: Iter<T>) -> Iter<T> {
-        mut first := self;
-        mut second := other;
-        mut on_second := false;
-        Iter { step: ^[move first, move second, copy on_second] || -> T? {
-            if !on_second {
-                if let Some(x) = first.next() {
-                    return Some(x);
-                }
-                on_second = true;
-            }
-            second.next()
-        } }
+        mut m := Chain<Iter<T>, Iter<T>> { a: self, b: other, first_done: false };
+        Iter { step: ^[move m] || -> T? m.next() }
     }
-    // Every item in reverse order (the whole iterator is pulled through first).
+    pub fn flat_map<U, F: FnMut(T) -> Iter<U>>(self, f: keep F) -> Iter<U> {
+        mut m := FlatMap<Iter<T>, Iter<U>, F> { it: self, f, cur: None };
+        Iter { step: ^[move m] || -> U? m.next() }
+    }
+    pub fn filter_map<U, F: FnMut(T) -> U?>(self, f: keep F) -> Iter<U> {
+        mut m := FilterMap<Iter<T>, U, F> { it: self, f };
+        Iter { step: ^[move m] || -> U? m.next() }
+    }
+    // Every item in reverse order (the whole iterator is pulled through first). `rev` has no trait
+    // default (it needs a double-ended source), so this is its one implementation.
     pub fn rev(self) -> Iter<T> {
         mut src := self;
         mut items := T[];
@@ -317,102 +228,6 @@ impl<T> Iter<T> {
             items.push(x);
         }
         Iter { step: ^[move items] || -> T? { items.pop() } }
-    }
-    // One iterator per item, concatenated, in order.
-    pub fn flat_map<U>(self, f: keep FnMut<Owned>(T) -> Iter<U>) -> Iter<U> {
-        mut src := self;
-        mut g := f;
-        mut current := from_fn(|| -> U? None);
-        mut have := false;
-        Iter { step: ^[move src, move g, move current, copy have] || -> U? {
-            loop {
-                if have {
-                    if let Some(x) = current.next() {
-                        return Some(x);
-                    }
-                    have = false;
-                }
-                current = g(src.next()?);
-                have = true;
-            }
-        } }
-    }
-
-    // The mapped value of every item that has one.
-    pub fn filter_map<U>(self, f: keep FnMut<Owned>(T) -> U?) -> Iter<U> {
-        mut src := self;
-        mut g := f;
-        Iter { step: ^[move src, move g] || -> U? {
-            while let Some(x) = src.next() {
-                if let Some(v) = g(x) {
-                    return Some(v);
-                }
-            }
-            None
-        } }
-    }
-    // Calls `f` on every item, in order; the iterator is consumed.
-    pub fn for_each(self, f: FnMut(T) -> ()) {
-        mut src := self;
-        mut g := f;
-        while let Some(x) = src.next() {
-            g(x);
-        }
-    }
-    // Numeric `sum`/`product` live in the concrete `impl Iter<u64/i64/f64/f32>` blocks below.
-    // Whether any item passes `test` (stops at the first that does).
-    pub fn any(self, test: FnMut(T) -> bool) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if t(x) {
-                return true;
-            }
-        }
-        false
-    }
-    // Whether every item passes `test` (stops at the first that does not).
-    pub fn all(self, test: FnMut(T) -> bool) -> bool {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if !t(x) {
-                return false;
-            }
-        }
-        true
-    }
-    // The first item passing `test`, or None.
-    pub fn find(self, test: FnMut(&T) -> bool) -> T? {
-        mut src := self;
-        mut t := test;
-        while let Some(x) = src.next() {
-            if t(&x) {
-                return Some(x);
-            }
-        }
-        None
-    }
-    // The index of the first item passing `test`, or None.
-    pub fn position(self, test: FnMut(&T) -> bool) -> u64? {
-        mut src := self;
-        mut t := test;
-        mut i := 0;
-        while let Some(x) = src.next() {
-            if t(&x) {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-    // The last item, or None.
-    pub fn last(self) -> T? {
-        mut items := self.collect();
-        if items.len() == 0 {
-            return None;
-        }
-        Some(items.remove(items.len() - 1))
     }
 }
 
