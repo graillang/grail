@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Fix reference methods on fields of temporary `@copy` records, including
+  `make().option.is_none()`. Escape and packed-layout checks still apply.
+
 - Do not lose edits made during startup of `grail check --watch` or
   `grail build --watch`, including changes just after the first summary.
 
