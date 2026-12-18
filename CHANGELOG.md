@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Record the pre-1.0 audit closure ledger with reproducible compiler and application checks,
+  explicit compatibility notes and remaining platform, hardware and release limits. Update
+  the documented current interface format to 25.
+
 - Check for null or misaligned sequence headers before loading through them
   under LLVM `--verify-facts`. Report the failing statement without attributing
   a runtime frame to a neighbouring function.

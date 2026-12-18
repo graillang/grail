@@ -560,3 +560,14 @@ rows on `main`, with every control.
 | Generated property tests and fuzz replay | Implemented | [239a3a25](https://github.com/graillang/grail/commit/239a3a25) |
 | Sanitizer and differential CI jobs | Implemented | `tools/test-sanitize.mjs` (ASan and UBSan over the C runtime ABI, the graphics library and the FFI shims), the checking-interpreter corpus as Grail's memory sanitizer, and `tools/test-differential.mjs` (native development, LLVM release and `run --check` must agree); CI jobs `sanitize-c`, `sanitize-grail` and `differential` ([docs/testing.md](../testing.md#sanitizer-and-differential-lanes)) |
 | One versioned diagnostic and edit protocol for CLI, formatter, LSP and review tools | Implemented | [71db2f86](https://github.com/graillang/grail/commit/71db2f86), [41775f07](https://github.com/graillang/grail/commit/41775f07), [5b712080](https://github.com/graillang/grail/commit/5b712080) |
+
+### Pre-1.0 audit closure
+
+The pre-1.0 cross-feature audit that started at `1538d1266` closed at `0047c576f`.
+The [closure ledger](../../research/experiments/audit48/README.md) records each decision from
+[the first wave](../../research/experiments/audit45/README.md),
+[the second wave](../../research/experiments/audit46/README.md) and
+[the consuming-callback study](../../research/experiments/audit47/README.md), the changes in
+Grail and the pinned Agent, Mothership and Abundance workflows, reproducible checks and the
+remaining platform, emulator, hardware and release limits. The 1.0 status below is unchanged by
+that record: deferred and owner-hardware items stay deferred until their own evidence exists.

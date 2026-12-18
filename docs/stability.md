@@ -47,7 +47,7 @@ distinct compatibility promises before and after `1.0.0`:
 | `grail.toml` & `grail.lock` | Strict TOML subset; `grail.lock` format 2 | **Stable**; additive manifest keys on minor; lock schema versioned explicitly (`"lock": N`) |
 | CLI subcommands & primary flags | Stabilizing | **Stable** for documented user-facing subcommands and flags |
 | `--json` / `--diagnostics-json` | Protocol version 1 | **Versioned**; additive fields backwards-compatible within a protocol version |
-| Grail-to-Grail ABI, `.iface` (format 21), build caches | **Unstable** (toolchain-version-scoped) | **Unstable in `1.0`** by design — packages ship as source; C exports use explicit `extern "C" as "..."` names (versioned `_vN` by convention) |
+| Grail-to-Grail ABI, `.iface` (format 25), build caches | **Unstable** (toolchain-version-scoped) | **Unstable in `1.0`** by design — packages ship as source; C exports use explicit `extern "C" as "..."` names (versioned `_vN` by convention) |
 | Exported C library symbols (`pub extern "C" as "name"`) | Explicit C identifier (`_vN` recommended) | Explicit C identifier; C ABI contract in `docs/ffi.md` |
 
 ---
@@ -89,7 +89,7 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
 The following are **not** compatibility guarantees in `1.0` and may change in any release:
 
 - **No stable Grail-to-Grail ABI or plugin ABI:** Non-`@c` struct/enum layouts, vtable layouts,
-  internal calling conventions, `.iface` files (currently format 21), and compiler caches are
+  internal calling conventions, `.iface` files (currently format 25), and compiler caches are
   internal to a single compiler version. Packages are distributed as source and built with one
   pinned toolchain (see [docs/toolchains.md](toolchains.md)). Cross-binary boundaries use versioned
   C exports (`pub extern "C" as "name_v1"`).
@@ -229,6 +229,35 @@ Deprecations are marked in source with `@deprecated` or `@deprecated("reason")`,
   - Versioned C library exports (`pub extern "C" as "name_v1"`) are never modified in place;
     breaking C signature changes publish a new versioned symbol (`name_v2`) while retaining
     `name_v1` during the library's own deprecation window.
+
+### Pre-1.0 closure notes
+
+The [pre-1.0 audit closure ledger](../research/experiments/audit48/README.md) records the
+compatibility-relevant changes made while resolving its decisions. For source built against an
+earlier compiler in this line, rebuild generated `.iface` files (current format 25), then:
+
+- Replace the retired byte forwarders with methods: `bytes::find_byte(s, from, b)` becomes
+  `s.find_byte(from, b)`, `bytes::load_u64(s, at)` becomes `s.load_u64(at)`, and
+  `bytes::copy_back(&mut v, d, n)` becomes `v.copy_back(d, n)`.
+- Keep `FnOnce<no_block>` on lock callbacks. A callback that transfers ownership is valid; one
+  that leaves a blocking destructor for cleanup while the lock is held is rejected (E6150 or
+  E6122). Yielding is not blocking and keeps the lock held.
+- Keep the type on forwarded results and handle them at the caller. `pool::with_class` can
+  return owned results; eager fallbacks, discarded results and transfer of erased failures keep
+  their existing restrictions. Error erasure carries an allocation or transfer cost where
+  declared.
+- Write one typed binding form (`x: T = v`, with optional `mut`), and group nested result types
+  as `(E!T)` where required; do not add implicit error converters.
+- `Thread.is_finished()` is an additive completion query; `try_join` remains the consuming
+  result. `fs::write_atomic` can report a directory-sync error after the new bytes are already
+  visible; inspect the error rather than assuming the old name is still present. A trap does
+  not unwind or clean up locks.
+- Windows callers receive `GRAIL_E_UNSUPPORTED` when asking the C ABI to switch a disk file to
+  or from nonblocking mode.
+
+Unchanged guarantees are not relaxed by these notes: unproved overflow and bounds checks stay,
+typed failure sets remain distinct from erased `!T`, and 1.0 compatibility obligations begin
+only at the 1.0 freeze described above.
 
 ---
 

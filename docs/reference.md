@@ -1197,7 +1197,7 @@ shapes = ["Circle", "area"]
 | `grail debug lines\|info BINARY` | Inspect emitted DWARF line rows or `.debug_info`. |
 | `grail profile [--rate N] [--callers] [--out FILE] -- PROG` | Sampling profiler (Linux x86-64). |
 | `grail cache prune\|gc\|clear\|warm` | Manage the compiler build cache. |
-| `grail iface dump\|roundtrip FILE` | Inspect or round-trip a compiled `.iface` file (format 21). |
+| `grail iface dump\|roundtrip FILE` | Inspect or round-trip a compiled `.iface` file (format 25). |
 | `grail sim FILE [--steps N] [--traces M] [--seed S]` | Native state-machine simulator for `action`/`invariant`/`witness` models. |
 | `grail verify --lean [--veil] FILE [-o OUT.lean]` | Export state-machine model to Lean 4 / Veil. |
 | `grail new\|add\|remove\|update\|fetch\|tree` | Create projects and manage dependencies (`--offline` forbids network access on `add`, `update`, `fetch`). |
