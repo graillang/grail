@@ -11,7 +11,7 @@ This closure takes a `u64`, returns a `u64` and captures `offset`. For a single 
 
 {{example:closures}}
 
-If the caller fixes the parameter type, leave it out: `v.map(|x| x * 2)`. When you write
+If the caller fixes the parameter type, leave it out: `v.iter().map(|x| x.* * 2)`. When you write
 a result or a union between the bars, group the type: `|x: (Fault!u64)| x ?? 0`,
 `|x: (!u64)| x ?? 0`, `|x: (A | B)| ...`. A named function's parameter list already
 supplies the outer parentheses: `fn read(x: Fault!u64) -> u64 { x ?? 0 }`.

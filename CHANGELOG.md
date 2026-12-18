@@ -5,6 +5,15 @@
   Chains with `?` steps, `.*` places, indexed heads, nested chains and a comment between steps
   keep their continuation indent and wrap without overflowing 100 columns.
 
+- **Breaking — vectors are lazy-only for chains:** remove the eager `T[]` shadows of the
+  `Iterator` family from `vecs` (`map`, `fold`, `filter`, `filter_map`, `flat_map`, `for_each`,
+  `reduce`, `any`, `all`, `count`, `find`, `position`). Write `v.iter().map(f).collect()`,
+  `v.iter().fold(init, f)`, `v.iter().filter(p).count()`, `v.iter().any(p)` and so on, or
+  `v.into_iter()` to move owned elements out; the bulk-only operations (`sort`, `min`, `max`,
+  `binary_search`, `dedup`, `get`, `first`, `last`, `sum` and friends) and `into_iter` stay. A
+  call to a removed name now reports a help line naming the `.iter()` form, and
+  `lexer::vecs_methods()` no longer auto-links `vecs` for those names.
+
 - Remove the unused `usize`/`isize` type aliases and their `.usize()`, `.isize()`,
   `.wrap_usize()` and `.wrap_isize()` casts; use `u64`/`i64` and `.u64()`/`.i64()`.
   Editor grammar, LSP built-in names and the reference follow.
