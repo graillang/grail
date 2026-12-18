@@ -1,5 +1,12 @@
 ## Unreleased
 
+## [0.9.0] (2026-12-18)
+
+The consolidation release: compile-time syntax moves to `comptime`, callable types carry one
+property grammar, effects are published in interfaces (format 27), and the standard library
+collapses to one spelling per operation. Several entries below are breaking; interface files
+from format 26 or earlier must be regenerated.
+
 - **Effects are part of the published interface (D7, format 27):** every function record in a
   `.iface` now carries its computed effect summary (status `computed`/`assumed`/`template`/
   `interface-method`/`unknown`, fact bits for alloc/fail/entry/block/suspend/host/execution,
