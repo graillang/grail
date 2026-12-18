@@ -29318,5 +29318,40 @@
       "has no method `map`",
       "v.iter().map(f).collect()"
     ]
+  },
+  {
+    "name": "task-is-finished",
+    "note": "Task completion poll: false while the task waits on a gate, true once it returns, without consuming the handle; join still returns the result.",
+    "source": "use host;\nstruct Shared { go: Atomic<u64>, done: Atomic<u64> }\nfn wait_and_finish(s: &Shared) -> u64 {\n    while s.go.load() == 0 {\n        host::sleep_ms(1);\n    }\n    s.done.store(1);\n    return 42;\n}\nfn body(s: &Shared) -> u64 {\n    task_scope(|scope| -> u64 {\n        t := scope.spawn([copy s] || wait_and_finish(s));\n        println(t.is_finished());\n        s.go.store(1);\n        t0 := host::now_ms();\n        while !t.is_finished() && host::now_ms() - t0 < 5000 {\n            host::sleep_ms(1);\n        }\n        println(t.is_finished());\n        println(t.join());\n        return s.done.load();\n    })\n}\nfn main() {\n    s := Shared { go: Atomic::new(0), done: Atomic::new(0) };\n    println(body(&s));\n    println(s.done.load());\n}\n",
+    "stdout": "false\ntrue\n42\n1\n1\n"
+  },
+  {
+    "name": "thread-scope-try-join-and-is-finished",
+    "note": "ScopedThread follows the handle protocol: is_finished polls without consuming or blocking, try_join takes the failure as a value (the scope does not re-raise it), and join still returns results.",
+    "source": "use thread;\nuse host;\nfn bad(n: u64) -> u64 {\n    v := u64[1];\n    return v[n];\n}\nfn main() {\n    go := Atomic::new(0);\n    done := Atomic::new(0);\n    rg := &go;\n    rd := &done;\n    out := thread::scope(|t| -> u64 {\n        a := t.spawn(|| -> u64 { while rg.load() == 0 { host::sleep_ms(1); } rd.store(1); return 42; });\n        b := t.spawn(|| -> u64 bad(7));\n        println(a.is_finished());\n        rg.store(1);\n        t0 := host::now_ms();\n        while !(a.is_finished() && b.is_finished()) && host::now_ms() - t0 < 5000 { host::sleep_ms(1); }\n        println(a.is_finished());\n        println(b.is_finished());\n        match a.try_join() {\n            v: u64 => { println(v); }\n            e: TaskFailure => { println(\"failed: {}\", e.message); }\n        }\n        match b.try_join() {\n            v: u64 => { println(v); }\n            e: TaskFailure => { println(\"failed: {}\", e.message); }\n        }\n        return 1;\n    });\n    println(out);\n    println(done.load());\n}\n",
+    "modules": [
+      "lib/thread.grl",
+      "lib/time.grl"
+    ],
+    "stdout": "false\ntrue\ntrue\n42\nfailed: index 7 out of bounds for length 1\n1\n1\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ]
+  },
+    {
+    "name": "pool-job-try-join-and-is-finished",
+    "note": "Job follows the task handle protocol: is_finished polls completion without consuming the handle, try_join returns the result or the TaskFailure as a must-handle value, and a failed job leaves the process running.",
+    "source": "use pool;\nuse rc;\nuse host;\nstruct Gate { started: Atomic<u64>, go: Atomic<u64>, done: Atomic<u64> }\nfn fail_job() -> u64 {\n    v := u64[1];\n    return v[5];\n}\nfn wait_and_fail(g: &Gate) -> u64 {\n    g.started.store(1);\n    while g.go.load() == 0 {\n        host::sleep_ms(1);\n    }\n    g.done.store(1);\n    return fail_job();\n}\nfn main() {\n    job := pool::spawn(|| -> u64 7);\n    t0 := host::now_ms();\n    while !job.is_finished() && host::now_ms() - t0 < 5000 {\n        host::sleep_ms(1);\n    }\n    println(job.is_finished());\n    match job.try_join() {\n        v: u64 => { println(v); }\n        f: TaskFailure => { println(\"failed: {}\", f.message); }\n    }\n    ok := pool::spawn(|| -> u64 42);\n    match ok.try_join() {\n        v: u64 => { println(v); }\n        f: TaskFailure => { println(\"failed: {}\", f.message); }\n    }\n    g := rc::Arc::new(Gate { started: Atomic::new(0), go: Atomic::new(0), done: Atomic::new(0) });\n    mine := g.clone();\n    bad := pool::spawn([move mine] || -> u64 wait_and_fail(mine.get()));\n    t1 := host::now_ms();\n    while g.get().started.load() == 0 && host::now_ms() - t1 < 5000 {\n        host::sleep_ms(1);\n    }\n    g.get().go.store(1);\n    match bad.try_join() {\n        v: u64 => { println(v); }\n        f: TaskFailure => { println(\"failed: {}\", f.message); }\n    }\n    println(g.get().done.load());\n    println(\"still running\");\n}\n",
+    "modules": [
+      "lib/pool.grl",
+      "lib/rc.grl",
+      "lib/core.grl"
+    ],
+    "stdout": "true\n7\n42\nfailed: index 5 out of bounds for length 1\n1\nstill running\n",
+    "backends": [
+      "native"
+    ]
   }
 ]

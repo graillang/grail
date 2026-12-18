@@ -965,9 +965,14 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   from outside the scope. It cannot borrow a body-local value, even if you plan to join it:
   the body returns before the scope finishes waiting. Use `[copy i] || work(i)` for a loop index
   or `[move data] || process(data)` to transfer ownership.
-- `t.join() -> R` waits and re-raises a task failure, as does scope exit for an unjoined failed
-  task. `t.try_join() -> TaskFailure!R` returns the failure instead (must-handle, E6200).
-  If `R` is `E!T`, returning `E` is a successful join carrying that error, not a `TaskFailure`.
+- Every spawn handle (`Task<R>`, `pool::Job<R>`, `thread::Thread<R>`, `thread::ScopedThread<s, U>`)
+  shares one protocol: `join(self) -> R` waits and re-raises a failure; `try_join(self) ->
+  TaskFailure!R` waits and returns the failure as the value (must-handle, E6200); `is_finished(&self)
+  -> bool` is a non-consuming, non-blocking completion poll (normal return and contained failure
+  both count as finished); `detach(self)` exists only on the un-scoped owning `Thread<R>`.
+  `task_scope` exit re-raises the first unjoined failed task; `thread::scope` does the same for a
+  scoped thread whose failure was not taken by `try_join`. If `R` is `E!T`, returning `E` is a
+  successful join carrying that error, not a `TaskFailure`.
 - **Traps do not unwind.** A failed check or `panic` skips `Drop`, `defer` and `errdefer` on
   the discarded stack. Even linear resources owned there can leak. Keep the owner outside
   `task_scope`, lend shared access and clean up in the parent after all borrowers finish, on
@@ -998,13 +1003,19 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `pool::spawn` / `Job<R>` (dropping an unjoined `Job<R>` waits). Splits depend only on length and
   `grain` (never core count) and are verified deterministic inside `@deterministic` functions.
   `pool::with_class(class, f)` joins before returning and forwards even a must-consume result
-  (`Send + Owned + linear`). A `Job<R>` instead needs a droppable `R`: its drop discards it.
+  (`Send + Owned + linear`). A `Job<R>` handle has `join()`, `try_join() -> TaskFailure!R` and
+  `is_finished()`; it instead needs a droppable `R` because dropping an unjoined handle waits and
+  discards it (there is no `detach` on a job).
 - **Dedicated OS threads (`lib/thread`):** `thread::spawn(cfg, f) -> thread::Error!Thread<R>`
   (joins on drop unless `.detach()`). `t.is_finished()` checks for return **or** contained
   failure without waiting or consuming the handle. `t.try_join()` waits and takes `TaskFailure!R`.
-  Also available: `thread::scope` / `ScopedThread` (may borrow caller state),
-  `thread::Local<T>` accessed via `thread::with_current` / `with_current_mut` (unavailable to
-  migrating tasks), and `thread::sleep_until(instant)`.
+  `thread::scope` / `ScopedThread<s, U>` (may borrow caller state) has the same `join`,
+  `try_join` and `is_finished`; it has no `detach` because the scope owns the wait.
+  Also available: `thread::Local<T>` accessed via `thread::with_current` /
+  `with_current_mut` (unavailable to migrating tasks), and `thread::sleep_until(instant)`.
+- **Deadlines:** blocking waits that take an absolute deadline spell it `_until(deadline:
+  time::Instant)` (`sync`/`chan` waits, `thread::sleep_until`); socket and network calls take a
+  relative `timeout_ms: u64` instead. There is no third spelling.
 - **Synchronization (`Mutex<T>`, `Atomic<T>`, `lib/sync`, `lib/concurrent_map`):**
   - `use sync;` supplies `m.lock(|v| ...)`, `try_lock`, `recover`, and `lock_until(deadline, f)`
     on `Mutex<T>`. Use `sync::lock_pair(&a, &b, |x, y| ...)` for two distinct mutexes in address

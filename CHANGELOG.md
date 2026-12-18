@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **One handle protocol (D9):** `Task<R>`, `pool::Job<R>`, `thread::Thread<R>` and
+  `thread::ScopedThread<s, U>` now expose the same handle surface where meaningful: `join`,
+  `try_join` and non-consuming, non-blocking `is_finished` (`Task::is_finished`,
+  `Job::try_join`/`Job::is_finished`, `ScopedThread::try_join`/`ScopedThread::is_finished` are
+  new); `detach` remains only on the un-scoped owning `Thread`. A job's `try_join` reuses the
+  task outcome type and builds the failure's message and join site. The reference records the
+  protocol and the deadline convention: absolute waits use `_until(deadline)`, socket/network
+  timeouts use relative `timeout_ms`.
+
 - **Breaking — one owned text type (D11):** remove `utf8::Utf8String`; `string` (with borrowed
   `&str`) is the single owned validated UTF-8 type. `utf8` keeps `Error` (`InvalidUtf8`,
   `NotCharBoundary`, `UnmappableCase`) with its messages and the checked gates

@@ -6753,6 +6753,66 @@ fn rt_job_wait(j: u64) -> u64 {
     }
     return r;
 }
+// Non-consuming completion poll for a Job handle: done when its state word says so. No await,
+// claim, release or block.
+fn rt_job_finished(j: u64) -> u64 {
+    return raw_atomic_load(j + 32) == 3;
+}
+// `try_join` for a Job handle: wait, release the job record, and return the result as a task
+// outcome - tag 0 the result word, tag 1 a three-word failure record {kind, message, site}, the
+// same shape rt_task_outcome returns. The failure's texts are built here as a joiner's report
+// would build them, and the shared failure record loses this joiner's reference.
+fn rt_job_outcome(j: u64) -> u64 {
+    rt_region_enter();
+    rt_job_await(j, rt_current());
+    rt_region_leave();
+    r := raw_load(j + 40);
+    f := raw_load(j + 80);
+    rt_job_release(j);
+    if f == 0 {
+        return rt_enum(0, r);
+    }
+    kind := raw_load(f);
+    a := raw_load(f + 8);
+    b := raw_load(f + 16);
+    site_at := raw_load(f + 24);
+    msg_at := raw_load(f + 32);
+    mut joined := raw_load(f + 56);
+    mut msg := 0;
+    if msg_at != 0 {
+        msg = rt_new();
+        rt_append(msg, msg_at);
+    } else {
+        msg = rt_fail_body_text(kind, a, b);
+    }
+    mut site := 0;
+    if (site_at & 1) == 1 {
+        site = site_at & 18446744073709551614;
+    } else {
+        site = rt_site_text(site_at);
+        if (joined == 0) {
+            me := rt_current();
+            if me != 0 {
+                joined = rt_site_above(me + 200, 0, 0);
+            }
+        }
+        if joined != 0 {
+            line := rt_new();
+            rt_reserveb(line, 400);
+            raw_store(line + 8, rt_fail_line(raw_load(line), 0, joined, b" = in a job joined at "));
+            rt_append(site, line);
+            rt_drop_seq(line);
+        }
+    }
+    if raw_atomic_fetch_sub(f + 40, 1) == 1 {
+        rt_job_failure_release(f);
+    }
+    rec := rt_alloc(24);
+    raw_store(rec, kind);
+    raw_store(rec + 8, msg);
+    raw_store(rec + 16, site);
+    return rt_enum(1, rec);
+}
 // `parallel_with(first, second, combine)`, which is pool::join: `first` is forked as a job and
 // `second` runs here, now, on the caller's stack; then the fork is joined - run here if no worker
 // took it - and the value is combine(first's word, second's word), `combine` being a plain function.
@@ -9815,6 +9875,11 @@ fn rt_fail_text(kind: u64, msg: u64, site: u64) -> u64 {
         rt_abort_park();
     }
     return rt_report_die(msg, site);
+}
+// Non-consuming completion poll for a Task handle: published (normal return or contained failure),
+// without waiting, waking or taking the outcome.
+fn rt_task_finished(t: u64) -> u64 {
+    return raw_atomic_load(t + 96) == 1;
 }
 // `try_join`: the same join, but the outcome is a value. Result: the task's result word on success,
 // and a two-word union record `{tag, payload}` on both arms - tag 0 carries the result, tag 1 a

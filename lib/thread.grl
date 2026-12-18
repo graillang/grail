@@ -483,6 +483,16 @@ impl<s, U> ScopedThread<s, U> {
     pub fn join(self) -> U {
         join_scoped(self)
     }
+    // Observe completion without taking the result. Both normal return and contained failure
+    // become ready; try_join tells them apart. The record stays for the scope to release.
+    @no_alloc @no_block @no_suspend
+    pub fn is_finished(&self) -> bool {
+        unsafe { host::thread_finished(self.record) != 0 }
+    }
+    // Wait for the thread; its failure, if it failed, is the value. The scope does not raise it.
+    pub fn try_join(self) -> TaskFailure!U {
+        try_join_scoped(self)
+    }
 }
 fn join_scoped<s, U>(h: ScopedThread<s, U>) -> U {
     rec := h.record;
@@ -491,6 +501,16 @@ fn join_scoped<s, U>(h: ScopedThread<s, U>) -> U {
     unsafe {
         if host::thread_wait(rec) != 0 {
             host::thread_reraise(rec);
+        }
+        return from_exposed<U>(rec + RESULT_AT).slot_read();
+    }
+}
+fn try_join_scoped<s, U>(h: ScopedThread<s, U>) -> TaskFailure!U {
+    rec := h.record;
+    mark_taken(rec);
+    unsafe {
+        if host::thread_wait(rec) != 0 {
+            return host::thread_failure(rec);
         }
         return from_exposed<U>(rec + RESULT_AT).slot_read();
     }
