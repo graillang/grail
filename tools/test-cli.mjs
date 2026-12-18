@@ -40,7 +40,7 @@ copyFileSync(join(root, 'tests/fmt/messy.grl'), messy);
   const known = run(['explain', 'E0004']);
   assert.equal(known.status, 0, `grail explain E0004 failed: ${known.stderr ?? ''}`);
   assert.match(known.stdout, /^E0004: type mismatch/, 'grail explain prints the code and its title first'); checks++;
-  for (const code of ['E6101', 'E6102', 'E6103', 'E6104', 'E6113', 'E6116', 'E6191']) {
+  for (const code of ['E6101', 'E6102', 'E6103', 'E6104', 'E6113', 'E6116', 'E6191', 'E6220']) {
     assert.ok(run(['explain', code]).stdout.startsWith(`${code}: `));
     checks++;
   }
