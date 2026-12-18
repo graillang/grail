@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Do not lose edits made during startup of `grail check --watch` or
+  `grail build --watch`, including changes just after the first summary.
+
 - Simplify the parent-owned file example with scoped `errdefer`. Show
   how to choose between a pending result and a close error without
   double-closing the file or losing the result on success.

@@ -978,6 +978,15 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.match(await project.at(2, 'the cycle after a project source changed'), /^check ok \d+ ms$/, 'a project cycle watches the project sources'); checks++;
   await project.stop();
 
+  // Edit as soon as the first start event arrives. Regardless of whether the
+  // first pass reads old or new bytes, the edit must get its own settled pass.
+  const early = new Watcher(['check', '--watch', '--json', ...fast, 'main.grl'], dir, line => JSON.parse(line).event === 'start');
+  assert.equal(JSON.parse(await early.at(1, 'initial start')).cycle, 1);
+  writeFileSync(file, broken);
+  assert.equal(JSON.parse(await early.at(2, 'edit during startup')).cycle, 2);
+  await early.stop();
+  checks += 2;
+
   // JSON cycles now have explicit start and terminal records. Only terminals complete a cycle.
   writeFileSync(file, broken);
   const stream = new Watcher(['check', '--watch', '--json', ...fast, 'main.grl'], dir, jsonSummary);
