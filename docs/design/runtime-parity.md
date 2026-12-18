@@ -366,7 +366,7 @@ and each task record move between cores.
 - **Integer overflow is checked in every build, release included** (S21, superseding the earlier
   plan here of wrapping in release). There is no global wrapping mode: `--overflow=wrap` and a
   manifest override are refused (E6133), and modular arithmetic is spelled with the explicit
-  `wrap_add`, `wrap_sub`, `wrap_mul`, `wrap_pow` and `wrap_u8`..`wrap_isize` operations. The
+  `wrap_add`, `wrap_sub`, `wrap_mul`, `wrap_pow` and `wrap_u8`..`wrap_i64` operations. The
   refinement prover removes the checks it can prove, so both profiles accept and run the same
   programs.
 - **Floating point is strict**: no fast-math, no implicit fused multiply-add, a specified order for
