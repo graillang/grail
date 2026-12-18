@@ -1,5 +1,14 @@
 ## Unreleased
 
+- **Proposal (no behavior change):** `docs/design/surface-consolidation-round2.md` records a
+  proposed second consolidation round — `@` for comptime only, `$` for attributes/effects
+  (`#` dropped: raw-string fence), `^` box kept — plus outright deletions (`format()` builtin,
+  `utf8::valid_view`, deprecated `strings::decode`, `keep` prefix alias, module `@strict;`)
+  and a phased migration across grail, abundance, mothership and agent. Nothing in it is
+  implemented yet; owner decisions (2026-12-18) are recorded in its §7: `@` comptime
+  canonical (`comptime` keyword deleted), `?` unchanged, capture lists keep brackets,
+  float statics to implement, and the high-value Rattle subset adopted.
+
 ## [0.9.0] (2026-12-18)
 
 The consolidation release: compile-time syntax moves to `comptime`, callable types carry one
