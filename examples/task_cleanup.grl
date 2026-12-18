@@ -28,18 +28,18 @@ fn main() -> !() {
     path := b"grail-task-cleanup-example/output.txt";
     mut file := fs::create(path)?;
     defer fs::remove_file(path).ignore();
-    match prepare(&mut file) {
-        _: () => {},
-        e: error => { file.close().ignore(); return e; },
+    {
+        errdefer file.close().ignore();
+        prepare(&mut file)?;
     }
 
     outcome := task_scope(|scope| {
         scope.spawn(|| check_then_fail(&file)).try_join()
     });
-    // All borrowers have finished. Close before handling either outcome.
-    match file.close() {
-        _: () => {},
-        e: fs::Error => { outcome.ignore(); return e; },
+    // All borrowers have finished. If close fails, report that error instead of the outcome.
+    {
+        errdefer outcome.ignore();
+        file.close()?;
     }
     match outcome {
         result: CheckError!() => { result?; },
@@ -49,9 +49,9 @@ fn main() -> !() {
     // A new open can take the exclusive lock only after the first file closed.
     mut other := fs::open(path)?;
     locked := other.lock(true, true);
-    match other.close() {
-        _: () => {},
-        e: fs::Error => { locked.ignore(); return e; },
+    {
+        errdefer locked.ignore();
+        other.close()?;
     }
     assert(locked?);
     println(fs::read(path)?);

@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Simplify the parent-owned file example with scoped `errdefer`. Show
+  how to choose between a pending result and a close error without
+  double-closing the file or losing the result on success.
+
 - Declare `@no_alloc @no_block` on integer `min` / `max`, numeric `clamp`
   and the floating-point methods in `math`. Clients can now rely on those
   properties across upgrades rather than inferring them from today's bodies.

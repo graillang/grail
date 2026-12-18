@@ -299,6 +299,21 @@ finishes. Even the `TaskFailure` arm is normal control flow for the parent: omit
 close there would be a compile error. A fresh open can take the lock, but the bytes written
 before the trap are still there. Containment does not undo side effects.
 
+What if both the worker and the close fail? The example gives the close error priority.
+It still owes the compiler an answer about the worker's result:
+
+```grl
+{
+    errdefer outcome.ignore();
+    file.close()?;
+}
+```
+
+If `close` fails, discard the pending outcome and return the close error. If it succeeds,
+`outcome` is still available to match. Compare the [two policies](../../tests/linear/fallible_close.grl):
+put the action whose error takes priority on the `?` line, and use `errdefer` to settle the
+other obligation on that error path.
+
 ## Shared ownership: `rc` and `arena`
 
 Two standard-library modules put owned values behind handles, so a structure can name its members
