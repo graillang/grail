@@ -123,8 +123,8 @@ export const fixtures = [
       'c_bv_roundtrip40'],
   },
   {
-    // The same shim's records by value both ways inside a function that proves `@no_alloc` and
-    // `@no_block` (the declarations claim both): no record crossing the C ABI is allocated, on
+    // The same shim's records by value both ways inside a function that proves `$no_alloc` and
+    // `$no_block` (the declarations claim both): no record crossing the C ABI is allocated, on
     // any target, and the values are what C read.
     name: 'byval_no_alloc',
     stdout: '63\n-2995\n9000007\n3002001\n7006\n10025\n22650\n4876\n9000015\n176\n3656322\n9008007\n54321\n'

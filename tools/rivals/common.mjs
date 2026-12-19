@@ -5,7 +5,8 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 export function run(argv, options = {}) {
-  const result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, ...options });
+  const env = { ...process.env, GOFLAGS: [...(process.env.GOFLAGS ?? '').split(/\s+/).filter(Boolean), '-buildvcs=false'].join(' '), ...(options.env ?? {}) };
+  const result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, ...options, env });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${argv.join(' ')} failed (${result.signal ?? result.status})\n${result.stdout}${result.stderr}`);
   return result;

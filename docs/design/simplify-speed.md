@@ -81,7 +81,7 @@ for `16d1bd2bc`, not the later compiler.
   filesystem before timing. Each used its own compiler,
   runtime and standard library with `GRAIL_HOME=$PWD`.
 - All nine benchmark files were byte-identical between A and B. Both used the corrected
-  `bench/strings.grl`: `split("\n")` and `split(",")` instead of byte literals, which
+  `bench/text.grl`: `split("\n")` and `split(",")` instead of byte literals, which
   the baseline rejects on text. Staging each source as `entry.grl` prevents a benchmark
   named after a library (such as `hashmap`) from shadowing its import.
 - **Build:** whole-program native build through linking, checked overflow, no build
@@ -132,7 +132,7 @@ for side, tree, tool in [('A', sys.argv[1], 'base'), ('B', '.', 'candidate')]:
     for sub in ('lib', 'compiler', 'bench'):
         shutil.copytree(Path(tree) / sub, d / sub)
     shutil.copy2('.work/simp/' + tool, d / 'grail')
-    shutil.copyfile('bench/strings.grl', d / 'bench/strings.grl')
+    shutil.copyfile('bench/text.grl', d / 'bench/text.grl')
 
 os.sched_setaffinity(0, {9})
 modules = ('native lexer ownership machine optimize llvm ir fncache jobs asm_x86 '

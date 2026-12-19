@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Bench rename:** `bench/strings.grl` and its C/C++/Rust/Go/Zig twins are now `bench/text.*`:
+  the old name shadowed the standard `strings` module for any multi-file program built out
+  of `bench/` (the scheduler bench failed to compile). The rivals runner also builds Go
+  with `-buildvcs=false`, so a stray VCS directory in the tree no longer breaks rival builds.
+
 - **Round 2 Atomic fixes (full-corpus fallout):** `lib/chan`'s cell table now borrows the
   counter word at the stored address (the slot cast named the table entry once `Atomic`
   became inline storage, livelocking every bounded channel), and an `Atomic<T>` cell is

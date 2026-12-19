@@ -403,7 +403,7 @@ const cPointerCall = `handle H;
 fn make() -> H { mut h: H; return h; }
 fn use_it(h: H) -> u64 { return 1; }
 extern "C" fn twice(v: i64) -> i64 { return v * 2; }
-@no_suspend fn call(f: cfn(i64) -> i64, v: i64) -> i64 {
+$no_suspend fn call(f: cfn(i64) -> i64, v: i64) -> i64 {
     mut r: i64 = 0;
     unsafe {
         r = f(v);

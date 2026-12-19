@@ -140,7 +140,7 @@ if (existsSync(zlibHeader)) {
   const text = readFileSync(zlibBinding, 'utf8');
   ok(text.includes('inflateBack(a0: CMutPtr, a1: cfn('), 'typed zlib callbacks');
   ok(/module zlib;/.test(text), 'the binding declares the module named by the output file');
-  ok(/pub @c struct z_stream \{/.test(text), 'z_stream is a C-layout record');
+  ok(/pub \$c struct z_stream \{/.test(text), 'z_stream is a C-layout record');
   ok(/pub extern "C" fn crc32\(a0: u64, a1: CPtr, a2: u32\) -> u64;/.test(text), 'crc32 is typed as zlib declares it');
   ok(/pub extern "C" fn inflateInit_\(a0: CMutPtr, a1: CStr, a2: i32\) -> i32;/.test(text), 'a `const char *` parameter is CStr');
   ok((text.match(/^pub extern "C" fn /gm) ?? []).length > 100, 'a real header yields its whole function surface');
@@ -162,28 +162,28 @@ void fixtureShim;
   const layoutRes = bindgen(['tests/bindgen/layout_attrs.h', '-o', layoutOut]);
   ok(layoutRes.status === 0, `layout_attrs.h failed: ${layoutRes.stdout}${layoutRes.stderr}`);
   const ltext = readFileSync(layoutOut, 'utf8');
-  ok(ltext.includes('pub @packed @c struct packed_pair'), 'bindgen must emit `@packed @c struct` for __attribute__((packed))');
+  ok(ltext.includes('pub $packed $c struct packed_pair'), 'bindgen must emit `$packed $c struct` for __attribute__((packed))');
   ok(ltext.includes('pub const PACKED_PAIR_SIZE: u64 = 5;'), 'packed_pair size must be 5');
   ok(ltext.includes('pub const PACKED_PAIR_OFFSET_VALUE: u64 = 1;'), 'packed_pair.value offset must be 1');
-  ok(ltext.includes('pub @packed @c struct pragma_pair'), 'bindgen must emit `@packed @c struct` for #pragma pack(push, 1)');
+  ok(ltext.includes('pub $packed $c struct pragma_pair'), 'bindgen must emit `$packed $c struct` for #pragma pack(push, 1)');
   ok(ltext.includes('pub const PRAGMA_PAIR_SIZE: u64 = 9;'), 'pragma_pair size must be 9');
-  ok(ltext.includes('pub @align(64) @c struct cache_aligned'), 'bindgen must emit `@align(64) @c struct` for __attribute__((aligned(64)))');
+  ok(ltext.includes('pub $align(64) $c struct cache_aligned'), 'bindgen must emit `$align(64) $c struct` for __attribute__((aligned(64)))');
   ok(ltext.includes('pub const CACHE_ALIGNED_SIZE: u64 = 64;'), 'cache_aligned size must be 64');
   ok(ltext.includes('pub const CACHE_ALIGNED_ALIGN: u64 = 64;'), 'cache_aligned align must be 64');
   const layoutCheckPath = join(work, 'layout_check.grl');
   writeFileSync(layoutCheckPath, `use layout_attrs;
 `
-    + `comptime assert(size_of<layout_attrs::packed_pair>() == layout_attrs::PACKED_PAIR_SIZE, "packed size");
+    + `@assert(size_of<layout_attrs::packed_pair>() == layout_attrs::PACKED_PAIR_SIZE, "packed size");
 `
-    + `comptime assert(align_of<layout_attrs::packed_pair>() == layout_attrs::PACKED_PAIR_ALIGN, "packed align");
+    + `@assert(align_of<layout_attrs::packed_pair>() == layout_attrs::PACKED_PAIR_ALIGN, "packed align");
 `
-    + `comptime assert(offset_of<layout_attrs::packed_pair>(value) == layout_attrs::PACKED_PAIR_OFFSET_VALUE, "packed off");
+    + `@assert(offset_of<layout_attrs::packed_pair>(value) == layout_attrs::PACKED_PAIR_OFFSET_VALUE, "packed off");
 `
-    + `comptime assert(size_of<layout_attrs::pragma_pair>() == layout_attrs::PRAGMA_PAIR_SIZE, "pragma size");
+    + `@assert(size_of<layout_attrs::pragma_pair>() == layout_attrs::PRAGMA_PAIR_SIZE, "pragma size");
 `
-    + `comptime assert(size_of<layout_attrs::cache_aligned>() == layout_attrs::CACHE_ALIGNED_SIZE, "aligned size");
+    + `@assert(size_of<layout_attrs::cache_aligned>() == layout_attrs::CACHE_ALIGNED_SIZE, "aligned size");
 `
-    + `comptime assert(align_of<layout_attrs::cache_aligned>() == layout_attrs::CACHE_ALIGNED_ALIGN, "aligned align");
+    + `@assert(align_of<layout_attrs::cache_aligned>() == layout_attrs::CACHE_ALIGNED_ALIGN, "aligned align");
 `
     + `fn main() -> u64 { return 0; }
 `);

@@ -703,7 +703,7 @@ function stage(context) {
     for (const file of test.project ?? []) writeFileSync(join(byName, basename(file)), readFileSync(resolve(root, file)));
     test.projectDir = byName;
   }
-  // A case's `data` files (what an `comptime embed` reads) are staged under their own names beside its
+  // A case's `data` files (what an `@embed` reads) are staged under their own names beside its
   // sources, so a path relative to the source resolves as it does in a project.
   for (const test of context.cases) for (const file of test.data ?? []) writeFileSync(join(snapshot, basename(file)), readFileSync(resolve(root, file)));
   // The compiler resolves `use NAME;` through its module roots, so a case's stdlib modules are

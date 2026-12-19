@@ -270,7 +270,7 @@ function effectsAt(bytes, from) {
     for (let i = 0; i < links; i += 1) at = skipStr(bytes, at);
   }
   const safety = at + 1;
-  at += 2; // @strict and unsafe fn
+  at += 2; // $strict and unsafe fn
   at = skipVar(bytes, at); // the values the function keeps (format 21)
   const [params, afterParams] = readVar(bytes, at);
   at = afterParams;
@@ -774,7 +774,7 @@ pub fn twice(x: u64) -> u64 {
   point.var();
   point.var();
   point.var();
-  point.var(); // layout_mod (@packed / @align)
+  point.var(); // layout_mod ($packed / $align)
   const fields = point.var();
   assert.equal(fields, 2, 'Point has two fields');
   const nameStart = point.at + 1;
@@ -1020,19 +1020,19 @@ function proveBlockingTravels() {
 report('extern "C" blocking travels in an interface', proveBlockingTravels());
 
 // A foreign declaration's effect claims travel too: the interface records them (shown `assumed`,
-// since C's body was never proved), and a caller's `@no_alloc @no_panic @no_block` proof built
+// since C's body was never proved), and a caller's `$no_alloc $no_panic $no_block` proof built
 // against the interface relies on them. Without the claims the same caller is refused.
 function proveForeignClaimsTravel() {
   const directory = join(work, 'claims');
   mkdirSync(directory, { recursive: true });
   const lib = join(directory, 'cmath.grl');
-  writeFileSync(lib, 'module cmath;\n\n@no_alloc @no_panic @no_block pub extern "C" lib "c" fn labs(x: i64) -> i64;\npub extern "C" lib "c" as "labs" fn labs_unclaimed_alias(x: i64) -> i64;\n');
+  writeFileSync(lib, 'module cmath;\n\n$no_alloc $no_panic $no_block pub extern "C" lib "c" fn labs(x: i64) -> i64;\npub extern "C" lib "c" as "labs" fn labs_unclaimed_alias(x: i64) -> i64;\n');
   const main = join(directory, 'main.grl');
-  writeFileSync(main, 'use cmath;\n\n@no_alloc @no_panic @no_block\nfn mag(x: i64) -> i64 {\n    unsafe {\n        return cmath::labs(x);\n    }\n}\n\nfn main() {\n    println(mag(-3));\n}\n');
+  writeFileSync(main, 'use cmath;\n\n$no_alloc $no_panic $no_block\nfn mag(x: i64) -> i64 {\n    unsafe {\n        return cmath::labs(x);\n    }\n}\n\nfn main() {\n    println(mag(-3));\n}\n');
   const refused = compile([main, lib, runtime, platform], join(directory, 'conflict'));
   assert.notEqual(refused.status, 0, 'two declarations of one C symbol must claim the same effects');
   assert.match(refused.output, /conflicting effect claims for C symbol `labs`/, refused.output);
-  writeFileSync(lib, 'module cmath;\n\n@no_alloc @no_panic @no_block pub extern "C" lib "c" fn labs(x: i64) -> i64;\n');
+  writeFileSync(lib, 'module cmath;\n\n$no_alloc $no_panic $no_block pub extern "C" lib "c" fn labs(x: i64) -> i64;\n');
   const ifaces = emit([main, lib, runtime, platform], join(directory, 'emit'));
   const text = dump(join(ifaces, 'cmath.iface'));
   assert.match(text, /effects 1 1 0 1 assumed/, `the claims must travel in the interface, marked assumed\n${text}`);
@@ -1043,7 +1043,7 @@ function proveForeignClaimsTravel() {
   writeFileSync(lib, 'module cmath;\n\npub extern "C" lib "c" fn labs(x: i64) -> i64;\n');
   const bare = compile([main, lib, runtime, platform], join(directory, 'bare'));
   assert.notEqual(bare.status, 0, 'without the claims the caller is refused');
-  assert.match(bare.output, /`@no_alloc` function `mag` performs a heap allocation/, bare.output);
+  assert.match(bare.output, /`\$no_alloc` function `mag` performs a heap allocation/, bare.output);
   return true;
 }
 report('foreign effect claims travel in an interface', proveForeignClaimsTravel());
@@ -1530,7 +1530,7 @@ function proveEffectsTravel() {
   assert.match(`${diff.stdout ?? ''}${diff.stderr ?? ''}`, /breaking computed fn fx_eff_plain::size: alloc 0 -> 1/, `effects: diff must name the widened fact\n${diff.stdout ?? ''}${diff.stderr ?? ''}`);
   writeFileSync(plainPath, plainOriginal);
   // And a computed row that contradicts the declaration's own promised cap is refused by the reader:
-  // the trusted claim `@no_alloc` with a computed alloc bit set cannot be read as an interface.
+  // the trusted claim `$no_alloc` with a computed alloc bit set cannot be read as an interface.
   const claimedOriginal = readFileSync(claimedPath);
   const totalLayout = fnLayout(claimedOriginal, 'total');
   const badSummary = Buffer.from(claimedOriginal);

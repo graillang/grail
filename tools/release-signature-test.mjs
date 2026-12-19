@@ -15,7 +15,7 @@ const compiler = buildCompiler();
 const work = join(root, '.work/release-signature-test');
 rmSync(work, { recursive: true, force: true });
 mkdirSync(work, { recursive: true });
-const programs = ['hashmap', 'json', 'strings', 'iterchain', 'bintrees'];
+const programs = ['hashmap', 'json', 'text', 'iterchain', 'bintrees'];
 // `define [linkage] RET @"NAME"(PARAMS)` and `declare RET @"NAME"(PARAMS)`: the type, without
 // parameter names or attributes.
 const shape = (ret, params) => `${ret.trim()} (${params.split(',').map(p => p.trim().split(/\s+/)[0]).filter(Boolean).join(', ')})`;

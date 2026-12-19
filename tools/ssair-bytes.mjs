@@ -168,7 +168,7 @@ async function corpusCase(test, o, work) {
   const dir = join(work, `case-${test.name}`);
   mkdirSync(dir, { recursive: true });
   if (!existsSync(join(dir, 'lib'))) symlinkSync(join(work, 'lib'), join(dir, 'lib'));
-  // A case's own data files (what a `comptime embed` reads) sit beside its sources, under their own names.
+  // A case's own data files (what an `@embed` reads) sit beside its sources, under their own names.
   for (const file of test.data ?? []) copyFileSync(resolve(root, file), join(dir, file.split('/').pop()));
   // A module that lives in lib/ resolves from the staged copy, as the compiler recognises the
   // standard library by the directory holding core.grl.
