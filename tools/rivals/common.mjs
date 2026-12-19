@@ -21,7 +21,8 @@ export function measurer(root, work) {
   // instructions (all threads), and what the program printed.
   return (argv, options = {}) => {
     const out = join(work, `measure.${process.pid}.json`);
-    const result = spawnSync(exe, [out, ...argv], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 1_800_000, ...options });
+    const env = { ...process.env, GOFLAGS: [...(process.env.GOFLAGS ?? '').split(/\s+/).filter(Boolean), '-buildvcs=false'].join(' '), ...(options.env ?? {}) };
+    const result = spawnSync(exe, [out, ...argv], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 1_800_000, ...options, env });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`${argv.join(' ')} failed (${result.signal ?? result.status})\n${result.stdout}${result.stderr}`);
     const m = JSON.parse(readFileSync(out, 'utf8'));
