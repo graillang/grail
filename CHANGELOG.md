@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Round 2 Atomic fix:** an `Atomic<T>` binding is now a tracked affine place, so copying an
+  atomic (`b := a`, `(&a).*`) or moving it while borrowed as a method receiver
+  (`a.store(consume(a))`) is rejected like any other non-Copy value, instead of silently
+  splitting one cell into two. Layout and emitted code are unchanged (plain word).
 - **Proposal (no behavior change):** `docs/design/surface-consolidation-round2.md` records a
   proposed second consolidation round — `@` for comptime only, `$` for attributes/effects
   (`#` dropped: raw-string fence), `^` box kept — plus outright deletions (`format()` builtin,
