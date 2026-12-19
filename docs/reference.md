@@ -1133,7 +1133,9 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     `acquire(n, f)` or `acquire_until(n, deadline, f)` runs with permits and may block.
   - `concurrent_map::Map<K, V>::new()` or `::with_seed(s0, s1)` creates a sharded map; call
     `insert`, `remove`, `contains` and `len` on the map itself.
-  - `Atomic<T>` (`u8..u64`, `i8..i64`, `bool`) is sequentially consistent by default (`load`,
+  - `Atomic<T>` (`u8..u64`, `i8..i64`, `bool`) is inline storage the size of `T` (no heap cell):
+    assigning one copies the current bit pattern, like any plain word. It is sequentially
+    consistent by default (`load`,
     `store`, `swap`, `compare_exchange`, `compare_exchange_weak`, checked `fetch_add`/`fetch_sub -> T?`,
     wrapping `fetch_wrap_add`/`fetch_wrap_sub`, `fetch_and`/`or`/`xor`/`min`/`max`), with explicit
     `_relaxed`, `_acquire`, `_release`, and `_acqrel` variants, plus `fence()`, `fence_acquire()`,

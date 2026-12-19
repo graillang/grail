@@ -1395,7 +1395,7 @@ const URI = 'file:///virtual/session.grl';
 
 // End-to-end `grail lsp` subcommand: locates `grail-lsp` (via GRAIL_LSP or beside `grail`),
 // sets GRAIL_LSP_COMPILER to the invoking compiler automatically, and surfaces real compiler
-// `@deprecated` warnings (W0001) as LSP Warning (severity 2) diagnostics!
+// `$deprecated` warnings (W0001) as LSP Warning (severity 2) diagnostics!
 {
   const client = new Client({
     command: compiler,
@@ -1408,7 +1408,7 @@ const URI = 'file:///virtual/session.grl';
 
   const depUri = 'file:///virtual/deprecated_lsp_demo.grl';
   const depSrc = [
-    '@deprecated("use fresh instead")',
+    '$deprecated("use fresh instead")',
     'fn old() -> u64 { return 1; }',
     'fn main() { println(old()); }',
     '',
@@ -1418,7 +1418,7 @@ const URI = 'file:///virtual/session.grl';
   });
   const pub = await client.waitFor(m => m.method === 'textDocument/publishDiagnostics' && m.params?.uri === depUri);
   equal(pub.params.diagnostics.length, 1, `expected 1 W0001 warning via grail lsp: ${JSON.stringify(pub.params.diagnostics)}`);
-  equal(pub.params.diagnostics[0].severity, 2, 'real @deprecated warning maps to LSP severity 2 (Warning)');
+  equal(pub.params.diagnostics[0].severity, 2, 'real $deprecated warning maps to LSP severity 2 (Warning)');
   equal(pub.params.diagnostics[0].code, 'W0001', 'warning code is W0001');
   ok(pub.params.diagnostics[0].message.includes('use fresh instead'), pub.params.diagnostics[0].message);
 

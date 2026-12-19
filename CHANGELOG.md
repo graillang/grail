@@ -39,6 +39,16 @@
   runtime conversion. A float inside a record or a vector is still refused (the lazy tier). The
   reference (§11) also now states that an `unsafe { ... }` block yields its tail value.
 
+- **Round 2 hard removal (for 0.10.0):** the `comptime` keyword spellings, `<const N: T>`,
+  `f.get(x)` and `@`-attribute spellings are deleted. Each fails with an error naming its
+  replacement (`@if`/`@for`/`@assert`/`@embed`, `<@N: T>`, `x.@f`, `$name`); the word `comptime`
+  stays reserved so the error fires cleanly. `grail fmt --migrate` rewrites all four token-safely.
+  `bindgen` emits `$packed`/`$c`/`$align`, and the cli prescan drops its legacy branches.
+- **Round 2 Atomic inline:** `Atomic<T>` is inline storage the size of `T` (plain and framable,
+  no heap cell and no leak on drop); assigning one copies the current bit pattern. `chan`/`rc`
+  casts through `slot_ref` are unchanged. Cache keys bump (`grail-declrec 6`, `grail-fnkey-cl 7`)
+  because layouts are baked into units.
+
 ## [0.9.0] (2026-12-18)
 
 The consolidation release: compile-time syntax moves to `comptime`, callable types carry one

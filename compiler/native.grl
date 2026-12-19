@@ -7392,7 +7392,6 @@ fn needs_drop(c: &mut C, ty: u64) -> bool {
         || (k == 8)
         || (k == 9)
         || (k == 10)
-        || (k == 11)
         || (k == 13)
         || (k == 16)
         || (k == 20)
@@ -26730,7 +26729,7 @@ fn bind(c: &mut C, name: u8[], ty: u64, id: u64, mutable: u64) {
             kind := ty_kind(&mut c, ty);
             // A handle, a C string or a raw pointer is one Copy word as well (kinds 23, 24, 34): its
             // binding is a place a borrow - a closure's default capture - can name.
-            if (kind == 1) || (kind == 2) || (kind == 12) || (kind == 18) || (kind == 19) || (kind == 21) || (kind == 22) || (kind == 26)
+            if (kind == 1) || (kind == 2) || (kind == 11) || (kind == 12) || (kind == 18) || (kind == 19) || (kind == 21) || (kind == 22) || (kind == 26)
                 || (kind == 23) || (kind == 24) || ((kind == 34) && !affine(&mut c, ty))
                 || ((kind == 32) && !array_moves(&mut c, ty))
                 || ((kind == 8) && is_copy_record(&mut c, ty))
@@ -32172,7 +32171,7 @@ fn par_end(c: &mut C) {
 // a missing unit, a record that does not read - takes the ordinary path.
 // (docs/design/incremental-compilation.md, "Reusing a module's run")
 fn dr_key_now(c: &mut C, files: u64) -> u8[] {
-    mut key := copy_bytes("grail-declrec 5\ncompiler ");
+    mut key := copy_bytes("grail-declrec 6\ncompiler ");
     push_bytes(&mut key, c.fn_id);
     push_bytes(&mut key, "\nversions prover=");
     decimal(&mut key, PROVER_VERSION);
@@ -36012,6 +36011,9 @@ fn ct_layout(c: &mut C, align: u64) -> u64 {
     }
     if k == 34 {
         return 8;
+    }
+    if k == 11 {
+        return narrow_width(&mut c, ty_arg(&mut c, base));
     }
     if k == 32 {
         if align != 0 {
@@ -47236,6 +47238,9 @@ fn member_align(c: &mut C, ft: u64) -> u64 {
     if closure_env_record(&mut c, t) {
         return 8;
     }
+    if ty_kind(&mut c, t) == 11 {
+        return narrow_width(&mut c, ty_arg(&mut c, t));
+    }
     if is_simd(&mut c, t) {
         return simd_words(&mut c, t) * 8;
     }
@@ -47262,6 +47267,9 @@ fn member_align(c: &mut C, ft: u64) -> u64 {
 fn narrow_width(c: &mut C, t0: u64) -> u64 {
     t := repr_ty(&mut c, t0);
     k := ty_kind(&mut c, t);
+    if k == 11 {
+        return narrow_width(&mut c, ty_arg(&mut c, t));
+    }
     if (k == 8) && (c.decls[type_decl(&c, t)].repr != NO_TYPE) {
         nrepr := c.decls[type_decl(&c, t)].repr;
         return narrow_width(&mut c, nrepr);
@@ -47309,6 +47317,9 @@ fn value_bytes(c: &mut C, ty0: u64) -> u64 {
     }
     if inline_enum(&mut c, ty) {
         return enum_size(&mut c, ty);
+    }
+    if ty_kind(&mut c, ty) == 11 {
+        return narrow_width(&mut c, ty_arg(&mut c, ty));
     }
     at := field_layout(&mut c, ty);
     n := c.layout_offsets[at].len();
@@ -48305,6 +48316,13 @@ fn layout_bits_now(c: &mut C, alias: u64) -> u64 {
         c.layout_memo[ty] = 6;
         return 5;
     }
+    if ty_kind(&mut c, ty) == 11 {
+        // Atomic<T> is inline storage (round 2): a plain word like its element, no heap cell.
+        // Not framable: its temp holds the word itself (like a scalar), and method receivers
+        // address the place that holds it. Assignment copies the bit pattern.
+        c.layout_memo[ty] = 2;
+        return 1;
+    }
     if small_enum(&mut c, ty) {
         // Plain, and held as its words (5a): a small enum is frame words wherever it is held.
         bits = 5;
@@ -48325,7 +48343,7 @@ fn layout_bits_now(c: &mut C, alias: u64) -> u64 {
             }
             if (k == 8) || (k == 32) || (k == 20) {
                 all = false;
-            } else if !((k == 0) || (k == 1) || (k == 2) || (k == 7) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 25) || (k == 26)) {
+            } else if !((k == 0) || (k == 1) || (k == 2) || (k == 7) || (k == 11) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 25) || (k == 26)) {
                 all = false;
             }
         }
@@ -48350,7 +48368,7 @@ fn layout_bits_now(c: &mut C, alias: u64) -> u64 {
                 } else {
                     all = false;
                 }
-            } else if !((k == 1) || (k == 2) || (k == 7) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 25) || (k == 26)) {
+            } else if !((k == 1) || (k == 2) || (k == 7) || (k == 11) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 25) || (k == 26)) {
                 all = false;
             }
         }
@@ -49095,6 +49113,9 @@ fn record_words(c: &mut C, ty: u64) -> u64 {
     }
     if inline_enum(&mut c, ty) {
         return enum_words(&mut c, ty);
+    }
+    if ty_kind(&mut c, ty) == 11 {
+        return 1;
     }
     d := ty_arg(&mut c, ty);
     if c.decls[d].c_layout != 0 {
@@ -60103,8 +60124,7 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
             }
         }
         ty := intern(&mut c, 11, elem);
-        slot := invoke(&mut c, "rt_atomic_new", one(a.t));
-        return own(&mut c, slot, ty);
+        return own(&mut c, a.t, ty);
     }
     fail(&mut c, "unknown builtin");
     return val(0, 0);
@@ -65949,7 +65969,7 @@ fn fn_closure_key(c: &mut C, unit: &[u8], symbol: &[u8], decl: u64, from_byte: u
     dep_surface := fn_dep_surface(&mut c, start_tok, end_tok);
     place := fn_place(&mut c, start_tok);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey-cl 6\nunit ");
+    push_bytes(&mut key, "grail-fnkey-cl 7\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -67551,10 +67571,14 @@ fn atomic_checked(c: &mut C, cell: u64, delta: u64, elem: u64, k: u64, order: u6
 // read-modify-writes and compare-exchanges all four; the bare name is sequentially consistent.
 // `compare_exchange` returns the value it saw; `compare_exchange_weak` may fail spuriously and so
 // returns whether it stored. `fetch_min`/`fetch_max` compare as `T` does (signed for `i*`).
-fn atomic_method(c: &mut C, value: Val, name: &[u8]) -> Val {
+fn atomic_method(c: &mut C, value: Val, source: u64, name: &[u8]) -> Val {
     fx_det_local(&mut c, DET_ATOMIC);
     cell := value.t;
-    elem := ty_arg(&mut c, value.ty);
+    // The receiver arrives as the prepared `&Atomic<T>` reference: cell is its address.
+    mut elem := ty_arg(&mut c, value.ty);
+    if ty_kind(&mut c, value.ty) == 7 {
+        elem = ty_arg(&mut c, elem);
+    }
     flag := is_bool(&mut c, elem);
     mut op := u8[];
     mut order := 5;
@@ -67610,13 +67634,21 @@ fn atomic_method(c: &mut C, value: Val, name: &[u8]) -> Val {
     // Interior atomic mutation needs read authority, but its owner must remain
     // alive and at the same place throughout evaluation of every argument.
     if c.raw == 0 {
-        target := place_of(&mut c, cell);
-        ty := reference_type(&mut c, value.ty, 0);
-        o(&mut c, "leaq ");
-        stack_slot(&mut c, cell);
-        o(&mut c, ",%rax\n");
+        // The keeper loan is taken from the receiver as written (`source`): its place and
+        // authority are the tracked ones, while `cell` (the prepared reference) is the address
+        // the operation itself uses.
+        mut target := place_of(&mut c, source);
+        src_res := resource(&mut c, source);
+        if (src_res != 0) && (ty_kind(&mut c, c.resources[src_res - 1].ty) == 7) {
+            target = target_of(&mut c, source);
+        }
+        mut ty := value.ty;
+        if ty_kind(&mut c, ty) != 7 {
+            ty = reference_type(&mut c, value.ty, 0);
+        }
+        get(&mut c, cell, "%rax");
         keeper = save(&mut c);
-        borrow_reference(&mut c, keeper, ty, cell, target, 0);
+        borrow_reference(&mut c, keeper, ty, source, target, 0);
     }
     mut arity := 1;
     if same(op, "load") {
@@ -67689,7 +67721,8 @@ fn method_receiver(c: &mut C, input: u64, inty: u64, xty: u64, formal: u64) -> V
                 mut index := resource(&mut c, input);
                 if (index == 0) && (c.raw == 0)
                     && (((ty_kind(&mut c, inty) == 8) && is_copy_record(&mut c, inty))
-                        || ((ty_kind(&mut c, base_type(&mut c, inty)) == 39) && !affine(&mut c, base_type(&mut c, inty)))) {
+                        || ((ty_kind(&mut c, base_type(&mut c, inty)) == 39) && !affine(&mut c, base_type(&mut c, inty)))
+                        || plain(&mut c, base_type(&mut c, inty))) {
                     // A Copy record made by an expression (`Point::new(1, 2).sum()`) has no owner to
                     // track: it gets a place of its own for the borrow the call takes.
                     index = copy_place(&mut c, input, inty);
@@ -70144,7 +70177,11 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         return pointer_method(&mut c, val(xt, xty), xty, name);
     }
     if k == 11 {
-        return atomic_method(&mut c, val(xt, xty), name);
+        // Inline storage: the cell is the receiver's own place, so the address comes from the
+        // ordinary &self receiver machinery (locals, fields, elements, temporaries, reborrows).
+        formal := reference_type(&mut c, xty, 0);
+        prepared := method_receiver(&mut c, input, inty, xty, formal);
+        return atomic_method(&mut c, prepared, input, name);
     }
     if k == 36 {
         return simd_method(&mut c, val(xt, xty), name);
