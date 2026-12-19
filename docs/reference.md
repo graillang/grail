@@ -20,7 +20,7 @@ Related documentation:
 2. [Types and Memory Layout](#2-types-and-memory-layout)
 3. [Bindings, Mutability, and Places](#3-bindings-mutability-and-places)
 4. [Expressions and Control Flow](#4-expressions-and-control-flow)
-5. [Functions, Methods, Generics, Interfaces, Closures, and `@derive`](#5-functions-methods-generics-interfaces-closures-and-derive)
+5. [Functions, Methods, Generics, Interfaces, Closures, and `$derive`](#5-functions-methods-generics-interfaces-closures-and-derive)
 6. [Ownership, Borrowing, Lifetimes, Linear Types, and Drop Order](#6-ownership-borrowing-lifetimes-linear-types-and-drop-order)
 7. [Error and Option Handling](#7-error-and-option-handling)
 8. [Refinements and Checked Effects](#8-refinements-and-checked-effects)
@@ -52,7 +52,7 @@ Identifiers match `[A-Za-z_][A-Za-z0-9_]*`.
 `compiler/native.grl`):
 
 ```text
-break    continue  defer    else     errdefer  false    for      if
+break    comptime   continue defer    else     errdefer  false    for      if
 in       loop      match    mut      return    true     unsafe   while
 ```
 
@@ -74,6 +74,21 @@ Notes:
 - `let` is used only in `if let`, `while let`, and `let ... else`; local bindings use `:=` or
   `name: T = expr` (module-level constants require `const NAME: T = expr;`).
 - `var` and `try` are **not** keywords.
+
+### Glyph Allocation
+
+One glyph, one job, by position:
+
+| Glyph | Job |
+|---|---|
+| `@` | Compile-time forms: `@if`, `@for`, `@assert(...)`, `@embed(...)`, `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f` (§9) |
+| `$` | Declaration attributes, checked effects, simulation markers: `$derive(...)`, `$c`, `$packed`, `$no_alloc`, `$bounded(N)`, `$strict`, `$action` (§5, §8) |
+| `^` | Heap box prefix (`^T`, `^expr`, `^dyn`, `^Fn(..)`) and infix XOR/`^=` |
+| `?` | Absence/failure in every position: `T?` absence, `x?` propagation, `x ?? y` coalescing (§7) |
+
+The `comptime` keyword spellings, `<const N: T>`, `f.get(x)` and `@`-attribute spellings remain
+accepted during the round-2 migration window and are deleted in 0.10.0, with errors naming the
+`@`/`$` replacements.
 
 ### Literals
 
@@ -146,8 +161,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     (`string`), returning `strings::Utf8Error` on failure.
   - `string` is the one owned UTF-8 text type (`&str` its borrowed view); there is no second
     wrapper type. `utf8` keeps checked byte-to-text gates and refusing character operations:
-    `utf8::from_bytes(bytes) -> Error!string`, `utf8::valid_view(bytes) -> Error!(&str)`,
-    `utf8::slice_chars(text, lo, hi) -> Error!string`, and ASCII-only `utf8::to_upper`/`to_lower`
+    `utf8::from_bytes(bytes) -> Error!string`, `utf8::slice_chars(text, lo, hi) -> Error!string`, and ASCII-only `utf8::to_upper`/`to_lower`
     (its `Error` names the first ill-formed byte offset, a non-boundary offset, or the unmappable
     code point). `str::to_ascii_upper()`/`to_ascii_lower()` map ASCII letters only, leaving other
     bytes unchanged; `to_upper()`/`to_lower()` apply the built-in Unicode mapping.
@@ -164,7 +178,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   may declare default initializers (`height: u32 = 0`); these declared defaults are the single
   source of default values for a struct. `Config { width: 1920, .. }` fills omitted fields **only**
   from declared defaults and checks field visibility (E6111, E6112); it never consults `Default`.
-  `@derive(Default)` generates `T::default()` from the same declarations: fields with a declared
+  `$derive(Default)` generates `T::default()` from the same declarations: fields with a declared
   default keep it, and fields without one use their field type's `Default`. Thus for every field
   with a declared default, `T::default()` and `T { .. }` agree; a field without one can be filled
   by `T::default()` but `T { .. }` refuses it. `base with { f: v }` is record update, not a
@@ -174,12 +188,12 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     or one payload type; pass a tuple or struct for multi-field payloads.
   - **Typed enums:** `enum Mode: u8 { Opaque = 0, Alpha = 1 }`. Stored as the named integer
     discriminant; `.u8()` reads the value; automatically `Copy`.
-  - **Extensible enums:** `@non_exhaustive pub enum Kind { ... }`. Callers in other packages must
+  - **Extensible enums:** `$non_exhaustive pub enum Kind { ... }`. Callers in other packages must
     include a `_` arm when matching; the defining package still matches exhaustively.
 - **Errors:** an ordinary struct or enum can be a typed failure. `error` is the owned,
   type-erased carrier.
 - **Distinct types and type aliases:**
-  - `[pub] [@copy] distinct UserId = u32;` creates a nominal type with the same representation as
+  - `[pub] [$copy] distinct UserId = u32;` creates a nominal type with the same representation as
     the underlying scalar/type and none of its operators. Construct with `UserId(raw)` and unwrap
     with `.inner()` or the target cast (`.u32()`).
   - `[pub] type Pair = (u64, u64);` defines a transparent type alias.
@@ -196,7 +210,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
 ### Copy vs Move and Layout Attributes
 
 Structs, ordinary enums (even fieldless ones) and distinct types **move by default**.
-Write `@copy` to allow reuse after passing or assigning a value. Every field, payload or
+Write `$copy` to allow reuse after passing or assigning a value. Every field, payload or
 underlying type must itself be `Copy`. The compiler rejects `Drop`, linear values, exclusive
 borrows and unconstrained type parameters in a `Copy` contract. Copying shared borrows
 (`&T`, `&[T]`, `&str`) preserves their loans.
@@ -207,24 +221,24 @@ larger than 64 bytes emit `warning[W0002]`; borrow the array or use `a.copy()` i
 
 | Attribute | Applies to | Meaning |
 |---|---|---|
-| `@c` | `struct` | C ABI layout (natural C field alignment and padding). Required for C interop structs and `offset_of`. |
-| `@packed` | `struct`, `@c struct` | 1-byte field alignment with no inter-field or tail padding. Taking references (`&` / `&mut`) to fields or implementing `Drop` on a `@packed` struct is rejected; cannot combine with `@align(N)`. |
-| `@align(N)` | `struct`, `@c struct` | Minimum alignment `N` (power of two in `1..=65536`), honoured on stack frames, arrays, `^T` boxes, and `T[]` vectors. Cannot appear on fields inside `@packed`. |
-| `@copy` | `struct`, `enum`, `distinct` | Opts into a checked `Copy` contract. |
-| `@thread_affine` | `struct`, `enum` | Marks a type as bound to its OS thread (not `Send`; cannot be live across a task/job suspension, E6139). |
-| `@non_exhaustive` | `pub enum` | External packages must include a `_` match arm, allowing new variants without breaking them. |
-| `@deprecated` / `@deprecated("reason")` | `fn`, method, `struct`, `enum`, `error`, `distinct`, `interface`, `impl`, `const`, `static` | Emits `warning[W0001]` at non-deprecated use sites (propagated across `.iface` files); enforced as an error with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`. |
+| `$c` | `struct` | C ABI layout (natural C field alignment and padding). Required for C interop structs and `offset_of`. |
+| `$packed` | `struct`, `$c struct` | 1-byte field alignment with no inter-field or tail padding. Taking references (`&` / `&mut`) to fields or implementing `Drop` on a `$packed` struct is rejected; cannot combine with `$align(N)`. |
+| `$align(N)` | `struct`, `$c struct` | Minimum alignment `N` (power of two in `1..=65536`), honoured on stack frames, arrays, `^T` boxes, and `T[]` vectors. Cannot appear on fields inside `$packed`. |
+| `$copy` | `struct`, `enum`, `distinct` | Opts into a checked `Copy` contract. |
+| `$thread_affine` | `struct`, `enum` | Marks a type as bound to its OS thread (not `Send`; cannot be live across a task/job suspension, E6139). |
+| `$non_exhaustive` | `pub enum` | External packages must include a `_` match arm, allowing new variants without breaking them. |
+| `$deprecated` / `$deprecated("reason")` | `fn`, method, `struct`, `enum`, `error`, `distinct`, `interface`, `impl`, `const`, `static` | Emits `warning[W0001]` at non-deprecated use sites (propagated across `.iface` files); enforced as an error with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`. |
 
-> **Layout note:** Layout of non-`@c` structs without `@packed`/`@align(N)` and of enums is
+> **Layout note:** Layout of non-`$c` structs without `$packed`/`$align(N)` and of enums is
 > compiler-chosen and not part of a stable ABI.
 
 ```grl
-@c struct Header {
+$c struct Header {
     pub magic: u32,
     pub length: u64,
 }
 
-@copy distinct UserId = u32;
+$copy distinct UserId = u32;
 
 struct Token {
     value: u64,
@@ -297,7 +311,7 @@ fn main() {
 - `static NAME: T = expr;` — one immutable read-only object at a single address (`static mut` does
   not exist; use `Mutex<T>` or `Atomic<T>` for shared mutable state). Cannot be generic and cannot
   hold borrows. Supports integers, `bool`, `string`, `distinct` scalars, vectors (`u64[1, 2, 3]`),
-  structs, and compile-time calls (`static TABLE: u64[] = comptime build();`). Float statics are not
+  structs, and compile-time calls (`static TABLE: u64[] = @build();`). Float statics are not
   implemented — use `const`.
 
 ### Place Expressions and Projections
@@ -323,7 +337,7 @@ fn make_table() -> u64[] {
     u64[1, 2, 4, 8]
 }
 
-static POWERS: u64[] = comptime make_table();
+static POWERS: u64[] = @make_table();
 
 struct Pair {
     pub x: u64,
@@ -383,8 +397,8 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
   `x.abs()`, `x.signum()`, `x.is_negative()`, `x.is_positive()`. SIMD float-to-int saturation uses
   `.sat_trunc_i32()`.
 - Integer `min` and `max`, integer and floating-point `clamp`, and the `f32` / `f64`
-  methods provided by `use math;` (such as `sin` and `pow`) declare `@no_alloc @no_block`.
-  These are not `@no_panic` promises: `clamp` still checks `lo <= hi`.
+  methods provided by `use math;` (such as `sin` and `pow`) declare `$no_alloc $no_block`.
+  These are not `$no_panic` promises: `clamp` still checks `lo <= hi`.
 
 ### Blocks, `if`/`else`, `if let`, and `let ... else`
 
@@ -480,7 +494,7 @@ fn main() {
 
 ---
 
-## 5. Functions, Methods, Generics, Interfaces, Closures, and `@derive`
+## 5. Functions, Methods, Generics, Interfaces, Closures, and `$derive`
 
 ### Functions and Methods
 
@@ -503,7 +517,7 @@ fn main() {
 ### Generics
 
 - Generic parameter lists place lifetimes (lowercase) before type parameters (`UpperCamel`) and
-  value parameters (`const N: u64` or `const B: bool`): `fn f<a, T: Shape, const N: u64>(...)`.
+  value parameters (`<@N: u64>` or `<@B: bool>`): `fn f<a, T: Shape, @N: u64>(...)`.
 - Every generic instantiation is **monomorphized** (specialized); templates are checked with opaque
   affine type variables before instantiation. Expanding polymorphic recursion is rejected (E6117).
 - Type/value arguments are inferred or written directly without turbofish: `identity<u64>(x)`,
@@ -529,7 +543,7 @@ fn main() {
     allocation.
   - Owned interface objects are explicitly boxed: `^dyn Shape`, constructed with `^value`. Bare
     `dyn Shape` is rejected.
-  - Erasing a `@thread_affine` type requires `dyn<thread_affine> Shape` (E6140).
+  - Erasing a `$thread_affine` type requires `dyn<thread_affine> Shape` (E6140).
 
 ### Closures
 
@@ -558,7 +572,7 @@ fn main() {
   contradictions are refused (`FnMut<Share>`, `thread_affine` with `Send`/`Share`, `Owned` with a
   lifetime, `keep` on `^Fn`).
 - **Generic callable parameters:** the property lives on the bound: `fn remember<F: Fn<keep>() -> u64>(f: F) -> F { f }`
-  (the older prefix spelling `f: keep F` / `f: keep Fn(..)` is still accepted as an alias).
+  (The prefix spelling `f: keep F` was removed in round 2; the property is the one spelling.)
 - **Retention and boxing:**
   - Callback parameters are lent for the duration of the call by default. A function that returns,
     stores, or forwards a callback to a keeping parameter must say so with the `keep` property
@@ -571,9 +585,9 @@ fn main() {
     (`retention`, `lifetime`, `capability`, `effect`, `cleanup` or `boxing`) and the value or effect
     it was asked of; `grail explain E6220` covers the family.
 
-### `@derive(...)`
+### `$derive(...)`
 
-Write `@derive(...)` once immediately before a `struct` or `enum`:
+Write `$derive(...)` once immediately before a `struct` or `enum`:
 
 | Derive | Generated implementation | Notes |
 |---|---|---|
@@ -590,7 +604,7 @@ interface Shape {
     fn area(&self) -> u64;
 }
 
-@derive(Eq, Clone, Debug, Default)
+$derive(Eq, Clone, Debug, Default)
 struct Square {
     pub side: u64 = 1,
 }
@@ -742,9 +756,9 @@ fn main() {
 - **Erased result:** `!T` means `error!T`, including in public signatures, interface methods,
   and calls through `dyn`. It never names an inferred set. Erasure needs no allocation on
   success. On failure, `?` or a direct return stores the typed value and its message in an
-  owned cell. Forwarding an existing `error` does not box it again. In `@no_alloc` code use
+  owned cell. Forwarding an existing `error` does not box it again. In `$no_alloc` code use
   typed propagation instead of erasing a failure.
-- **Conversion:** use `@derive(Error)` or implement `errs::Error` (`fn message(&self) -> string`).
+- **Conversion:** use `$derive(Error)` or implement `errs::Error` (`fn message(&self) -> string`).
   The erased value must be `Owned`, `Send`, `Share` and implicitly droppable. These restrictions
   apply at erasure, not to typed results. Use `error("reason")` for a message without a typed
   payload. When the success type itself implements the interface, returning it succeeds;
@@ -843,8 +857,9 @@ fn main() {
   wrap-safe constant self-updates (`i += 1`), inclusive/linear `for` ranges, `match` arms, and
   `assert`s. Proved calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep
   their runtime check. Statically false constant arguments are always a compile error.
-- **Strict mode:** `@strict;` (module-wide), `@strict` (on the next declaration), or CLI
-  `--strict-refinements` turns every unproved refinement obligation into a compile error.
+- **Strict mode:** `$strict` (on the next declaration) or CLI `--strict-refinements`
+  turns every unproved refinement obligation into a compile error. (The module-wide `$strict;`
+  spelling was removed in round 2; the semicolon form fails naming both replacements.)
 
 ### Checked Effects
 
@@ -864,7 +879,7 @@ hazards:
 |---|---|
 | `alloc` | May allocate on the Grail heap (`rt_alloc`, `rt_grow`, vector growth, drops that allocate). |
 | `panic` | May reach a failure entry (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`); a checked entry's refined-parameter check is tracked separately. |
-| `block` | May park/wait: locks that can park, sleeps, channel/task/thread joins, file/socket I/O, or a foreign call without `@no_block`. A failure entry does not propagate `block`. |
+| `block` | May park/wait: locks that can park, sleeps, channel/task/thread joins, file/socket I/O, or a foreign call without `$no_block`. A failure entry does not propagate `block`. |
 | `suspend` | May move its green task through a scheduler switch (`host::yield_now`), or a wait that can park. |
 | `host` | May perform ambient OS/host access (`host::*`, `fs::*`, `env::*`, `process::*`, clocks, randomness) unless gated through `authority::*`. |
 | `deterministic` hazards | Non-replayable inputs: `static` state, `atomic`/synchronization, `unsafe` operations, non-canonical float bit inspection (`float_bits`), and unclaimed foreign or indirect calls. |
@@ -874,26 +889,26 @@ not the source of the fact. The named caps close under these implication rules:
 
 | Attribute | Cap over primitives | Implication rules |
 |---|---|---|
-| `@no_alloc` | ¬`alloc` | atom |
-| `@no_panic` | ¬`panic` | atom |
-| `@no_block` | ¬`block` | atom (does not imply `@no_alloc` or `@no_suspend`) |
-| `@no_suspend` | ¬`suspend` | atom (includes `host::yield_now`; refusal of blocking waits is tracked by `block`) |
-| `@no_host` | ¬`host` | atom |
-| `@deterministic` | replayable: no `static`, `atomic`, `unsafe`, `float_bits`, unclaimed foreign/indirect call | opt-in deterministic `pool` operations are verified inside |
-| `@pure` | `@deterministic` ∧ `@no_block` ∧ `@no_suspend` ∧ `@no_host` | implies all four caps, plus signature restrictions: no `&mut` / `FnMut` parameter, not `unsafe` |
+| `$no_alloc` | ¬`alloc` | atom |
+| `$no_panic` | ¬`panic` | atom |
+| `$no_block` | ¬`block` | atom (does not imply `$no_alloc` or `$no_suspend`) |
+| `$no_suspend` | ¬`suspend` | atom (includes `host::yield_now`; refusal of blocking waits is tracked by `block`) |
+| `$no_host` | ¬`host` | atom |
+| `$deterministic` | replayable: no `static`, `atomic`, `unsafe`, `float_bits`, unclaimed foreign/indirect call | opt-in deterministic `pool` operations are verified inside |
+| `$pure` | `$deterministic` ∧ `$no_block` ∧ `$no_suspend` ∧ `$no_host` | implies all four caps, plus signature restrictions: no `&mut` / `FnMut` parameter, not `unsafe` |
 
-`@bounded(N)` is a separate syntactic loop proof obligation, not a call-graph effect cap.
+`$bounded(N)` is a separate syntactic loop proof obligation, not a call-graph effect cap.
 
 | Attribute | Proved property |
 |---|---|
-| `@no_alloc` | No heap allocation anywhere in the reachable call graph (including drops). |
-| `@no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`). |
-| `@no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not claimed `@no_block`). Does not imply `@no_alloc` or `@no_suspend`. |
-| `@no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
-| `@deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |
-| `@no_host` | No ambient OS/host calls anywhere in the reachable call graph (transitively rejects `host::*`, `fs::*`, `env::*`, `process::*`, etc. unless gated via `authority::*`). |
-| `@pure` | Referentially transparent and side-effect-free: transitively forbids `&mut` / `FnMut` parameters, `unsafe` blocks/functions, static/global mutation, atomics, locks, blocking/suspension, console I/O, host/non-deterministic calls, and unbounded indirect calls. |
-| `@bounded(N)` | Statement attribute before a loop (`@bounded(64) while ...`); proves at most `N` iterations from the counter. |
+| `$no_alloc` | No heap allocation anywhere in the reachable call graph (including drops). |
+| `$no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`). |
+| `$no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not claimed `$no_block`). Does not imply `$no_alloc` or `$no_suspend`. |
+| `$no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
+| `$deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |
+| `$no_host` | No ambient OS/host calls anywhere in the reachable call graph (transitively rejects `host::*`, `fs::*`, `env::*`, `process::*`, etc. unless gated via `authority::*`). |
+| `$pure` | Referentially transparent and side-effect-free: transitively forbids `&mut` / `FnMut` parameters, `unsafe` blocks/functions, static/global mutation, atomics, locks, blocking/suspension, console I/O, host/non-deterministic calls, and unbounded indirect calls. |
+| `$bounded(N)` | Statement attribute before a loop (`$bounded(64) while ...`); proves at most `N` iterations from the counter. |
 
 A proof may rely on **inferred facts** about unannotated callees in another module. Those
 facts can change when a private helper or a destructor changes, so a published computed change is
@@ -912,8 +927,8 @@ See [declarations versus facts](design/effects.md#interface-files).
 
 - An effect attribute on a function automatically bounds its unbounded callable parameters for both
   **invocation** and **cleanup** (dropping captured state):
-  - `@no_alloc fn apply(f: Fn(u64) -> u64)` treats `f` as `Fn<no_alloc, drop(no_alloc)>(u64) -> u64`.
-  - `@no_alloc fn call_ptr(f: fn(u64) -> u64)` treats `f` as `fn<no_alloc>(u64) -> u64`.
+  - `$no_alloc fn apply(f: Fn(u64) -> u64)` treats `f` as `Fn<no_alloc, drop(no_alloc)>(u64) -> u64`.
+  - `$no_alloc fn call_ptr(f: fn(u64) -> u64)` treats `f` as `fn<no_alloc>(u64) -> u64`.
 - Explicit bounds override the implicit propagation:
   `Fn<no_panic, drop(no_alloc, no_panic)>(u64) -> u64`.
 - Supported callable effect bounds are `no_alloc`, `no_panic`, `no_block`, `no_suspend`,
@@ -931,13 +946,13 @@ See [declarations versus facts](design/effects.md#interface-files).
 
 ### State-Machine Specification Annotations
 
-`@action`, `@invariant` (must return `bool`), and `@witness` (must return `bool`) attributes
+`$action`, `$invariant` (must return `bool`), and `$witness` (must return `bool`) attributes
 are accepted on `fn` declarations for native state-machine simulation (`grail sim`) and formal
-export (`grail verify --lean [--veil]`). `@pure` is also accepted there and is enforced as a full
+export (`grail verify --lean [--veil]`). `$pure` is also accepted there and is enforced as a full
 checked transitive call-graph effect (see above).
 
 ```grl
-@strict @no_alloc @no_panic fn sum_first(v: &[u64], n: u64 requires n <= v.len()) -> u64 {
+$strict $no_alloc $no_panic fn sum_first(v: &[u64], n: u64 requires n <= v.len()) -> u64 {
     mut acc := 0;
     for i in n {
         acc = acc.wrap_add(v[i]);
@@ -945,7 +960,7 @@ checked transitive call-graph effect (see above).
     acc
 }
 
-@no_alloc @no_panic fn apply_twice(x: u64, f: Fn(u64) -> u64) -> u64 {
+$no_alloc $no_panic fn apply_twice(x: u64, f: Fn(u64) -> u64) -> u64 {
     f(f(x))
 }
 
@@ -966,52 +981,55 @@ the requested target's facts, identically in `grail check` and `grail build`. Co
 refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and each constant or
 `comptime` expression has a fixed deterministic step budget (E6210).
 
-> **Syntax note:** `comptime` is a keyword introducing compile-time forms. `@` is reserved for
-> declaration, effect and simulation attributes (`@c`, `@packed`, `@derive(...)`, `@align(N)`,
-> `@no_alloc`, `@bounded(N)`, `@action`, ...). The old `@if` / `@for` / `@assert` / `@embed` /
-> `@expr` / `<@N>` / `x.@f` spellings are still accepted during the migration, but the spellings
-> below are the current grammar.
+> **Syntax note:** `@` introduces compile-time forms (`@if`, `@for`, `@assert(...)`, `@embed(...)`,
+> `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f`). `$` is reserved for declaration attributes, effects
+> and simulation markers (`$c`, `$packed`, `$derive(...)`, `$align(N)`, `$no_alloc`, `$bounded(N)`,
+> `$action`, ...). During the round-2 migration window the `comptime` keyword spellings, the
+> `<const N: T>` generic form and `f.get(x)` are still accepted alongside the `@` forms; they are
+> deleted in 0.10.0 with errors naming the `@` replacements, so the spellings below are the
+> current grammar.
 
 | Form | Scope | Meaning |
 |---|---|---|
-| `comptime <expr>` | Expression / `static` init | Evaluates an expression or direct call at compile time: `comptime (PAGE * 2)`, `comptime scale<3>(4)`, `static T: u64[] = comptime build();`. |
-| `comptime if cond { ... } else { ... }` | Top-level or statement | Conditional compilation; the untaken branch is skipped without type-checking. Supports `target.os` (`.linux`, `.windows`, `.macos`), `target.arch` (`.x86_64`, `.aarch64`, `.riscv64`), `target.pointer_bits`, constants, and value parameters. |
-| `comptime assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
-| `comptime for f in fields(T) { ... }` | Statement (inside fn) | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, and `f.get(x)` projects the typed field. |
-| `comptime for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
-| `comptime embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.copy()` for an owned `u8[]`). |
+| `@(expr)` / `@call(...)` | Expression / `static` init | Evaluates an expression or direct call at compile time: `@(PAGE * 2)`, `@scale<3>(4)`, `static T: u64[] = @build();`. |
+| `@if cond { ... } else { ... }` | Top-level or statement | Conditional compilation; the untaken branch is skipped without type-checking. Supports `target.os` (`.linux`, `.windows`, `.macos`), `target.arch` (`.x86_64`, `.aarch64`, `.riscv64`), `target.pointer_bits`, constants, and value parameters. |
+| `@assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
+| `@for f in fields(T) { ... }` | Statement (inside fn) | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, and `x.@f` projects the typed field. |
+| `@for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
+| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.copy()` for an owned `u8[]`). |
 | `size_of<T>()`, `align_of<T>()`, `offset_of<T>(field)` | Expression | Target layout queries returning `u64`. |
-| `<const N: u64>`, `<const B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
+| `<@N: u64>`, `<@B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
 
-`f.get(x)` is a compiler-recognised projection, not a library method: `f` must be the descriptor
-binding of an enclosing `comptime for`. For a read, `x` may be any value expression; for
-`&f.get(x)`, `&mut f.get(x)`, `f.get(x) = v` and `f.get(x) op= v`, `x` must be a binding, and the
-projection lowers to the same field place as `x.f` (with the same mutability and `@packed`
-checks). `f.name` and `f.index` remain descriptor properties.
+`x.@f` is a compiler-recognised projection, not a library method: `f` must be the descriptor
+binding of an enclosing `@for`. For a read, `x` may be any value expression; for
+`&x.@f`, `&mut x.@f`, `x.@f = v` and `x.@f op= v`, `x` must be a binding, and the
+projection lowers to the same field place as `x.f` (with the same mutability and `$packed`
+checks). `f.name` and `f.index` remain descriptor properties. (The `f.get(x)` spelling is accepted
+during the migration window only.)
 
 ```grl
-@c struct Packet {
+$c struct Packet {
     pub tag: u32,
     pub len: u64,
 }
 
-comptime assert(size_of<u64>() == 8, "u64 must be 8 bytes");
-comptime assert(offset_of<Packet>(len) == 8, "len must be 8-byte aligned");
+@assert(size_of<u64>() == 8, "u64 must be 8 bytes");
+@assert(offset_of<Packet>(len) == 8, "len must be 8-byte aligned");
 
-fn scale<const K: u64>(x: u64) -> u64 {
-    comptime assert(K > 0, "K must be positive");
+fn scale<@K: u64>(x: u64) -> u64 {
+    @assert(K > 0, "K must be positive");
     x * K
 }
 
 fn dump_fields<T>(v: &T) {
-    comptime for f in fields(T) {
-        println("{}[{}]={}", f.name, f.index, f.get(v));
+    @for f in fields(T) {
+        println("{}[{}]={}", f.name, f.index, v.@f);
     }
 }
 
 fn main() {
-    comptime if target.pointer_bits == 64 {
-        p := Packet { tag: 1, len: comptime scale<4>(16) };
+    @if target.pointer_bits == 64 {
+        p := Packet { tag: 1, len: @scale<4>(16) };
         dump_fields(&p);
     }
 }
@@ -1030,7 +1048,7 @@ fn main() {
   Moving a shared slice `&[T]` across threads requires `Share(T)` (E6123); moving `&mut [T]`
   requires `Send(T)`.
 - **`Owned`:** Value holds no borrows.
-- **Thread affinity:** Unclassified foreign `handle`s and `@thread_affine` structs/enums (and
+- **Thread affinity:** Unclassified foreign `handle`s and `$thread_affine` structs/enums (and
   anything containing them) are bound to their OS thread. They are never `Send` and cannot be live
   across a possible task suspension when spawned into a green task or pool job (E6139). `main` and
   dedicated `thread::spawn` threads never migrate, so affine values may live across waits there.
@@ -1088,7 +1106,7 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `xs.par_chunks_mut(grain, f)` (whose callback is `f(base, piece)`), `xs.par_chunks_reduce(...)`,
   `pool::run`, `pool::range`, `pool::reduce`, `pool::join`, `pool::zip2`..`pool::zip4`, and
   `pool::spawn` / `Job<R>` (dropping an unjoined `Job<R>` waits). Splits depend only on length and
-  `grain` (never core count) and are verified deterministic inside `@deterministic` functions.
+  `grain` (never core count) and are verified deterministic inside `$deterministic` functions.
   `pool::with_class(class, f)` joins before returning and forwards even a must-consume result
   (`Send + Owned + linear`). A `Job<R>` handle has `join()`, `try_join() -> TaskFailure!R` and
   `is_finished()`; it instead needs a droppable `R` because dropping an unjoined handle waits and
@@ -1173,6 +1191,8 @@ Grail has four explicit `unsafe` markers:
 1. **`unsafe { ... }` block:** Required around unchecked operations — raw pointer dereference and
    reads/writes, `x.cptr()` / `x.cptr_mut()` / `x.cstr()`, calling `unsafe fn`, calling `extern "C"`
    functions, and calling `cfn` pointers (E0020, E6142). Borrow and move checking still run inside.
+   Like a plain block, it yields its tail value (`count := unsafe { f() }`), with the unsafe depth
+   raised for the block and restored after.
 2. **`unsafe fn` declaration:** Obliges callers everywhere, including through function values,
    generics, and interfaces (E6110, E6119). An `unsafe fn` body is **not** an implicit `unsafe`
    block; unchecked operations inside it still need `unsafe { ... }`.
@@ -1202,15 +1222,15 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
 ### C Interop (`extern "C"`)
 
 - **Foreign declarations:**
-  `[@no_alloc ...] [pub] extern "C" [blocking] [lib "L"] [as "sym"] fn name(...) -> R;`
+  `[$no_alloc ...] [pub] extern "C" [blocking] [lib "L"] [as "sym"] fn name(...) -> R;`
   - `blocking` yields the scheduler worker to a spare thread immediately; default `extern "C"`
-    hands off after 10 ms; `@no_block` on the declaration emits a bare C call and contradicts
+    hands off after 10 ms; `$no_block` on the declaration emits a bare C call and contradicts
     `blocking`.
-  - Effect claims (`@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend`, `@deterministic`) on a
+  - Effect claims (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$deterministic`) on a
     foreign declaration are **trusted** (`assumed` in interfaces; refused under `unsafe = "forbid"`);
-    `@no_block` also makes every call through the declaration bare.
+    `$no_block` also makes every call through the declaration bare.
   - Standalone link request: `extern "C" lib "m";`.
-- **Types across C:** integers, `f32`, `f64`, `bool`, `@c struct` (by pointer, by value result, or
+- **Types across C:** integers, `f32`, `f64`, `bool`, `$c struct` (by pointer, by value result, or
   argument `v: byval R`), opaque `handle H [: Send [, Share]];`, out-parameters
   `slot: &mut H` / `slot: &mut R`, `CPtr` / `CMutPtr` / `CStr`, byte views `&[u8]`, and `cfn(...) -> R`
   function pointers.
@@ -1221,14 +1241,14 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
   target C compiler. See [docs/ffi.md](ffi.md) for the complete ABI contract and limits.
 
 ```grl
-@c struct Vec2 {
+$c struct Vec2 {
     pub x: f32,
     pub y: f32,
 }
 
 handle NativeCtx: Send;
 
-@no_alloc @no_panic @no_block extern "C" lib "c" fn abs(n: i32) -> i32;
+$no_alloc $no_panic $no_block extern "C" lib "c" fn abs(n: i32) -> i32;
 
 pub extern "C" as "dot_v1" fn dot(a: Vec2, b: Vec2) -> f32 {
     a.x * b.x + a.y * b.y
@@ -1274,10 +1294,10 @@ fn main() {
   - `use hash::{Hash, Equal, self as h};` — grouped imports.
   - `pub use mod::Item;` / `pub use mod::{A, B};` — re-exports accessible public items.
   - Conflicting imports are compile errors at the second binding (E6109).
-- **Ambient host opt-in & `@no_host`:** Under `--deny-ambient-host`, ambient OS access is checked
+- **Ambient host opt-in & `$no_host`:** Under `--deny-ambient-host`, ambient OS access is checked
   transitively across the call graph — modules without `use host;` cannot reach `host::` directly or
   indirectly through wrappers like `fs::` or `env::`, and must use [lib/authority](authority.md)
-  instead. Functions can also opt into per-function checking with `@no_host` and `Fn<no_host>`.
+  instead. Functions can also opt into per-function checking with `$no_host` and `Fn<no_host>`.
 
 ### Packages (`grail.toml` and `grail.lock`)
 

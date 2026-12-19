@@ -43,7 +43,7 @@ record Grail owns is passed as the *address of its own fields*, which is exactly
   how a create-info struct points at another struct — `VkInstanceCreateInfo::pApplicationInfo`,
   `VkRenderPassCreateInfo::pAttachments` — without laying the bytes out by hand.
 - `p: &mut R` in a declaration is the C `struct R *` the callee **writes**: the caller passes
-  `&mut` of a binding and reads the typed fields afterwards. An `@c struct` binding declared
+  `&mut` of a binding and reads the typed fields afterwards. An `$c struct` binding declared
   without an initializer gets zeroed storage, so a field the callee leaves alone has a defined value
   and a handle slot it fills starts as the null handle — but the binding has no *value* until the
   call (or an assignment) gives it one, so reading a field before that is refused with
@@ -186,7 +186,7 @@ C-layout records and the constants `sizeof`/`offsetof` would have given you.
 ```console
 $ grail bindgen /usr/include/zlib.h -o src/zlib.grl
 $ rg 'fn crc32|struct z_stream|Z_STREAM_SIZE' src/zlib.grl
-pub @c struct z_stream { next_in: CMutPtr, avail_in: u32, ... }
+pub $c struct z_stream { next_in: CMutPtr, avail_in: u32, ... }
 pub const Z_STREAM_SIZE: u64 = 112;
 pub extern "C" fn crc32(a0: u64, a1: CPtr, a2: u32) -> u64;
 ```
@@ -209,7 +209,7 @@ of `z_stream` is at the offset C puts it at, which is what `Z_STREAM_SIZE`/`Z_ST
 record, and `grail bindgen` compares them with the C compiler's own `sizeof`/`offsetof` in
 `tools/bindgen-test.mjs`.
 
-`__attribute__((packed))`, `__attribute__((aligned(N)))`, and `#pragma pack(1)` / `pack(push, 1)` / `pack(pop)` translate directly to `@packed @c struct` and `@align(N) @c struct`. What it refuses, it refuses by name: a bit-field, `#pragma pack(N)` with `N != 1`, `long double`,
+`__attribute__((packed))`, `__attribute__((aligned(N)))`, and `#pragma pack(1)` / `pack(push, 1)` / `pack(pop)` translate directly to `$packed $c struct` and `$align(N) $c struct`. What it refuses, it refuses by name: a bit-field, `#pragma pack(N)` with `N != 1`, `long double`,
 an anonymous union member - each with its `file:line`, because a binding that silently disagrees
 with C is worse than no binding. A file-scope variable or a function-like macro has no Grail
 spelling at all, so it is reported as a note and left out (`--strict` refuses those too).
@@ -233,9 +233,9 @@ One program is built for one target, but a module is compiled for every target t
 built for, so a binding that names a platform library needs a static branch:
 
 ```grl
-comptime if target.os == .linux {
+@if target.os == .linux {
     extern "C" lib "ssl" fn SSL_CTX_new(method: u64) -> u64;
-} else comptime if target.os == .windows {
+} else @if target.os == .windows {
     extern "C" lib "secur32" fn AcquireCredentialsHandleA(/* ... */) -> i32;
 }
 ```

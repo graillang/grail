@@ -16,7 +16,7 @@ help line naming that module (`add use xxhash;`).
 
 A program file (one with no `module` line) also links the standard-library modules it names without
 a `use` line: a path such as `hash::fnv1a64("a")` or `x.pow(3.0)`, a float method of `math`'s
-(`x.tan()`, `a.hypot(b)`), and what `@derive(Clone, Eq, Hash, Debug)` needs. A declared module writes
+(`x.tan()`, `a.hypot(b)`), and what `$derive(Clone, Eq, Hash, Debug)` needs. A declared module writes
 its `use` lines itself.
 
 A module in the same directory as the file you build is found with no setup: `grail run main.grl`
@@ -104,7 +104,7 @@ borrows that one.
 - `NAME := value;` infers a constant’s type. Like `const`, it is private unless explicitly
   published with `pub` or `pub(crate)`.
 - `static NAME: T = init;` always writes its type. Today a static is *baked*: its initialiser is a
-  constant expression or `comptime f(...)`, it is computed while compiling, and the program carries it as
+  constant expression or `@f(...)`, it is computed while compiling, and the program carries it as
   read-only data. Nothing runs before `main`, nothing is allocated when it is read, and nothing is
   freed when the program ends.
 - Reading a number or a `bool` static copies the word. Reading any other static borrows it:
@@ -115,14 +115,14 @@ borrows that one.
 - Its type must be shareable, because every thread can read it, and must not hold a borrow. A
   thread-affine handle or a reference is refused at the declaration.
 - A static may be a plain record, or a table of them, as long as every field is something a
-  static can hold: `static FLAGS: Flag[] = comptime flags();` builds the table while compiling and the
+  static can hold: `static FLAGS: Flag[] = @flags();` builds the table while compiling and the
   program reads `FLAGS[i].name` without building anything.
 - `pub static` exports it like a function. Another module reads `table::SQUARES`; its interface
   file carries the static's name and type, and the object code lives only in the module that
   declares it.
 
 Which one to use: `const` for numbers you compare against and fold into other constants
-(`comptime if`, `size_of`, array bounds); `static` for a table, a text or anything that should exist once.
+(`@if`, `size_of`, array bounds); `static` for a table, a text or anything that should exist once.
 A `const` string or table is rebuilt at every read - a copy, an allocation - which a static is not.
 
 Statics computed while the program runs (a `Mutex`, a `thread::Local`, a table built from the

@@ -65,37 +65,50 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
 - Checked integer arithmetic and narrowing in every build profile (with explicit `wrap_*`,
   `checked_*`, `saturating_*`; no global wrapping mode).
 - Strict IEEE 754 `f32`/`f64`, explicit `mul_add` and `round_ties_even`, and canonical NaN
-  observation under `@deterministic`.
+  observation under `$deterministic`.
 - UTF-8 `&str` / `string` separation from `&[u8]` / `u8[]`, boundary-checked slicing, and
   f-string-only interpolation.
 - Tagged `T?`, `E!T`, `(E1 | E2)!T`, private `!T`, `?`, `??`, `.expect(...)`, `.ignore()`, and
   must-handle enforcement (E6200/E6201).
-- Exhaustive pattern matching, `@non_exhaustive` public enums, `if let` / `while let` /
+- Exhaustive pattern matching, `$non_exhaustive` public enums, `if let` / `while let` /
   `let ... else` / `let` chains, and reference-mode payload binding.
-- Generics, value generics (`<const N: u64>`), interfaces, coherence/orphan rules, explicit owning
-  erasure (`^dyn I`, `^Fn`), `keep` callback retention, and `@derive(Eq, Ord, Hash, Clone, Debug, Default)`.
-- Refinements (`where`, `requires`, `ensures`, `@strict`) and checked effects (`@no_alloc`,
-  `@no_panic`, `@no_block`, `@no_suspend`, `@deterministic`, `@bounded(N)`) with callable effect
+- Generics, value generics (`<@N: u64>`), interfaces, coherence/orphan rules, explicit owning
+  erasure (`^dyn I`, `^Fn`), `keep` callback retention, and `$derive(Eq, Ord, Hash, Clone, Debug, Default)`.
+- Refinements (`where`, `requires`, `ensures`, `$strict`) and checked effects (`$no_alloc`,
+  `$no_panic`, `$no_block`, `$no_suspend`, `$deterministic`, `$bounded(N)`) with callable effect
   polymorphism.
-- Single bounded compile-time interpreter (`comptime <expr>`, `comptime if`, `comptime for`, `comptime assert`, `comptime embed`, `size_of`,
+- Single bounded compile-time interpreter (`@<expr>`, `@if`, `@for`, `@assert`, `@embed`, `size_of`,
   `align_of`, `offset_of`).
 - Structured stackful concurrency (`task_scope`, `Scope`, `Task`, `TaskFailure`, `Mutex`, `Atomic`,
-  `Send`/`Share`/`Owned`, `@thread_affine`, `Send`/`Share`).
+  `Send`/`Share`/`Owned`, `$thread_affine`, `Send`/`Share`).
 - Explicit `unsafe` boundaries (`unsafe { ... }`, `unsafe fn`, `unsafe struct`, `unsafe = "forbid"`),
   pointer provenance (`expose`/`from_exposed`/`with_addr`), and `extern "C"` FFI.
+
+### Surface Counts (round 2)
+
+The language surface is counted from the compiler's own tables and published here; to `1.0` the
+counts are non-increasing (a removal lands only in a hard-removal minor with a replacement-naming
+error, never by silent drift):
+
+| Surface | Count | Basis |
+|---|---|---|
+| Reserved keywords (cannot be bound) | 17 | `is_keyword` in `compiler/native.grl` |
+| Declaration attributes (`$...`) | 20 | the attribute-form parsers in `compiler/native.grl` |
+| Checked effects | 6 | `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic` (plus the `$pure` shorthand and the `$bounded(N)` loop bound) |
+| Builtin dispatch slots | 60 active | the `builtin_id` table (slot 36 stays reserved for the removed `format`) |
 
 ### Explicit Non-Guarantees (Even in `1.0`)
 
 The following are **not** compatibility guarantees in `1.0` and may change in any release:
 
-- **No stable Grail-to-Grail ABI or plugin ABI:** Non-`@c` struct/enum layouts, vtable layouts,
+- **No stable Grail-to-Grail ABI or plugin ABI:** Non-`$c` struct/enum layouts, vtable layouts,
   internal calling conventions, `.iface` files (currently format 27), and compiler caches are
   internal to a single compiler version. Packages are distributed as source and built with one
   pinned toolchain (see [docs/toolchains.md](toolchains.md)). Cross-binary boundaries use versioned
   C exports (`pub extern "C" as "name_v1"`).
 - **Task and thread interleaving order:** Portable programs rely on structured join/scope/sync
   contracts, never on scheduler interleaving order. Use `grail test --schedule SEED` for
-  deterministic task tests or `@deterministic` with `pool` data-parallel operations.
+  deterministic task tests or `$deterministic` with `pool` data-parallel operations.
 - **Arithmetic NaN bit payloads:** Bit patterns of NaNs produced by arithmetic are unspecified;
   use `.canonical_bits()` / `.canonicalize_nan()` when deterministic code inspects float bits.
 - **Human-readable diagnostic prose:** Error codes (`E0001`–`E0020`, `E6101`+) and structured JSON
@@ -119,14 +132,14 @@ These modules form the Grail standard library targeting `1.0` stability. Their A
 refined across `0.7.x` → `0.y` minor releases (with migration notes in `CHANGELOG.md`), and will
 freeze under `1.0` SemVer guarantees at `1.0.0`. Library records keep their fields private (using
 constructors, accessors, and declared defaults with `..`), and extensible enums use
-`@non_exhaustive`.
+`$non_exhaustive`.
 
 | Area | Modules in `lib/` | Role |
 |---|---|---|
 | **Auto-loaded prelude** | `core.grl`, `scalar.grl` | Automatically linked without `use`: `T?` combinators, `core::identity`, and inherent methods on integers, `char`, `f32`, and `f64`. |
 | **Language protocols & derives** | `clone.grl`, `debug.grl`, `default.grl`, `errs.grl`, `hash.grl`, `iter.grl`, `ops.grl`, `order.grl` | Core interfaces (`Clone`, `Debug`, `Default`, `Error`, `Hash`/`Equal`/`Hasher`, `Iter`/`Iterator`, operator traits `ops::*`, `Ord`). |
 | **Memory, allocators & collections** | `arena.grl`, `bitset.grl`, `btree.grl`, `bump.grl`, `concurrent_map.grl`, `hashmap.grl`, `mem.grl`, `pool.grl`, `rc.grl`, `vecs.grl` | `arena::Pool<T>`, `BitSet`, `BTreeMap`, `bump::Region`, `concurrent_map::Map`, `hashmap::Map` (`[K: V]`), `mem::{swap, Uninit, Bounded, Device}`, work-stealing `pool`, `Rc`/`Weak`/`Arc`, vector capacity/allocation errors. |
-| **Text, bytes & formats** | `bytes.grl`, `json.grl`, `span.grl`, `strings.grl`, `utf8.grl` | Byte search/copy, strict RFC 8259 JSON, `Span`, byte/text helpers and checked UTF-8 conversion gates (`from_bytes`, `valid_view`, `slice_chars`). |
+| **Text, bytes & formats** | `bytes.grl`, `json.grl`, `span.grl`, `strings.grl`, `utf8.grl` | Byte search/copy, strict RFC 8259 JSON, `Span`, byte/text helpers and checked UTF-8 conversion gates (`from_bytes`, `strings::validate`, `slice_chars`). |
 | **Math, hashing & randomness** | `float.grl`, `math.grl`, `rand.grl`, `sha256.grl`, `xxhash.grl` | Correctly-rounded decimal float parsing, `math` (the public math API: fdlibm elementary math & reduction trees), OS CSPRNG & deterministic Xoshiro256** `Rng`, FIPS 180-4 SHA-256, XXH64/XXH3. |
 | **OS, filesystem, time & authority** | `authority.grl`, `env.grl`, `fs.grl`, `io.grl`, `process.grl`, `time.grl`, `tz.grl` | Capability-gated `Authority`, CLI args & env vars, filesystem & linear `File`, `io::Error`, subprocesses & linear `Child`, monotonic/wall clocks & `WaitError`, TZif/POSIX time zones. |
 | **Networking & TLS** | `dns.grl`, `ip.grl`, `net.grl`, `socket.grl`, `tls.grl` | Stub DNS resolver, IPv4/IPv6 parsing & formatting, `socket` (the public TCP/UDP API over IPv4/IPv6), runtime-internal/advanced `net` IPv4 transport, OS-backed TLS client/streams over `socket`. |
@@ -212,7 +225,7 @@ instructions in `CHANGELOG.md`).
 
 ## 6. Deprecation Window Policy
 
-Deprecations are marked in source with `@deprecated` or `@deprecated("reason")`, which emits `warning[W0001]` (explained by `grail explain W0001`) across module boundaries and can be promoted to a hard error in CI with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`.
+Deprecations are marked in source with `$deprecated` or `$deprecated("reason")`, which emits `warning[W0001]` (explained by `grail explain W0001`) across module boundaries and can be promoted to a hard error in CI with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`.
 
 - **During `0.7.x` → `0.y` (pre-1.0):**
   - Grail prioritizes clean, final `1.0` contracts over carrying compatibility shims.

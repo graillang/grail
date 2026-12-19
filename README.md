@@ -72,6 +72,7 @@ fn main() {
 - **Reference:** [docs/reference.md](docs/reference.md), authoritative Grail language reference.
 - **Stability:** [docs/stability.md](docs/stability.md), pre-1.0 vs 1.0 compatibility policy and standard library tiers.
 - **Style:** [docs/style.md](docs/style.md), idiomatic Grail. See the [simplification review](docs/design/simplification.md) for trade-offs and migration from 0.7.1.
+- **Agents:** [docs/agents.md](docs/agents.md), the check loop for coding agents; [docs/threat-model.md](docs/threat-model.md), what the compiler trusts and does not claim.
 - **Build / cross-compile:** [compiler/README.md](compiler/README.md).
 - **Semantics:** [compiler/NATIVE.md](compiler/NATIVE.md).
 - **Tests:** `bun tools/test-native.mjs` and `bun tools/book.mjs check`.

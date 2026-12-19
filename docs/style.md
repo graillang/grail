@@ -233,7 +233,7 @@ must still wait goes in `task::shield(ms, f)`.
   consume or store. Take `&[T]` rather than `&T[]` when any contiguous run will do, `&str` for text
   and `&[u8]` for bytes.
 - **Live.** Copies are spelled: `.copy()` duplicates bytes and vectors, `.clone()` a `Clone` value.
-  Restructure rather than clone to satisfy the borrow checker. `@derive(Clone)` deep-copies records
+  Restructure rather than clone to satisfy the borrow checker. `$derive(Clone)` deep-copies records
   holding vectors, strings, options and maps.
 - **Live.** A loan ends on every path that cannot reach its holder again, so the owner is usable on
   the other branch: `if let Some(v) = map.get_mut(&k) { return v; }` may be followed by an insert.
@@ -243,7 +243,7 @@ must still wait goes in `task::shield(ms, f)`.
   every construction site; `Config { width: 1920, .. }` fills only declared defaults.
 - **Live.** `x.replace(v)`, `opt.take()` and `mem::swap(&mut a, &mut b)` instead of hand-written
   swaps. Don't call `.drop()` except to end a borrow or release a resource early.
-- **Live.** Use `@copy` on value structs, ordinary enums and distinct types meant for repeated by-value use. Otherwise they move. Primitives and numeric enums copy automatically; tuples, options and fixed arrays copy if their components do. Shared loans survive copying.
+- **Live.** Use `$copy` on value structs, ordinary enums and distinct types meant for repeated by-value use. Otherwise they move. Primitives and numeric enums copy automatically; tuples, options and fixed arrays copy if their components do. Shared loans survive copying.
 - **Live.** A projection `a[i].f[j]` reads through the element: indices are checked once and only
   the value read is copied, so `data[b].gets[j]` loads one word, not the whole record. An index or
   slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`):
@@ -333,7 +333,7 @@ other order.
   no allocation) unless you must own it; an owned object is `^dyn Shape`, built with `^value` where
   the allocation is visible.
 - **Live.** Keep bounds to what the body uses. Derive the field-walking impls:
-  `@derive(Eq, Ord, Hash, Clone, Debug)`.
+  `$derive(Eq, Ord, Hash, Clone, Debug)`.
 
 ```grl
 fn total_area<T: Shape>(shapes: &[T]) -> u64 {
@@ -354,19 +354,19 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
 
 ## Effects
 
-- **Live.** `@no_alloc`, `@no_panic` and `@no_block` state what a function never does, and the
-  compiler proves it through everything it calls; `@bounded(n)` bounds a loop. Claim them where a caller relies on the
+- **Live.** `$no_alloc`, `$no_panic` and `$no_block` state what a function never does, and the
+  compiler proves it through everything it calls; `$bounded(n)` bounds a loop. Claim them where a caller relies on the
   property: audio and frame callbacks, code under a lock, allocation-free leaves of the library.
   Each claim is published in the interface, so don't add one nobody needs.
-- **Live.** `@deterministic` goes on the boundary of a replayable state transition, not on every
+- **Live.** `$deterministic` goes on the boundary of a replayable state transition, not on every
   helper. Pass time and randomness in as values.
-- **Live.** `@no_panic` arithmetic either can't overflow from facts the prover has, or wraps
+- **Live.** `$no_panic` arithmetic either can't overflow from facts the prover has, or wraps
   explicitly.
-- **Live.** Suspension is an inferred effect, and `@no_suspend` is checked through calls and imports.
+- **Live.** Suspension is an inferred effect, and `$no_suspend` is checked through calls and imports.
   A thread-affine handle must not be live across a possible suspension (E6139).
 - **Live.** Dropping a callback is charged separately from calling it: a captured
-  value whose destructor allocates violates `@no_alloc` even if the closure is never called.
-- **Live.** Inside `@deterministic` code, observe float bits with `canonical_bits()` (or
+  value whose destructor allocates violates `$no_alloc` even if the closure is never called.
+- **Live.** Inside `$deterministic` code, observe float bits with `canonical_bits()` (or
   `canonicalize_nan()` first), not `to_bits()`: arithmetic NaN payloads are unspecified.
 
 ## Concurrency
@@ -386,7 +386,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
   without storing on overflow. A modular counter says so with `fetch_wrap_add`/`fetch_wrap_sub`.
 - **Live.** Cancellation lives in task scopes: `scope.cancel()`, and `task::cancelled()` or
   `task::check()?` inside; no token parameters. Cancellation is answered at waits.
-- **Live.** A function that must not suspend says `@no_suspend`; a thread-affine handle cannot be
+- **Live.** A function that must not suspend says `$no_suspend`; a thread-affine handle cannot be
   live across a suspension (E6139).
 - **Live.** Deadlines belong to scopes: put a timeout around code with `task_scope(body,
   ms)`; a nested scope keeps the earlier deadline.
@@ -472,13 +472,13 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   `s.bytes()[i]`, `s.bytes()[a..b]`, and `s.bytes() == other` compares them whole.
 - **Live.** Source files are valid UTF-8 (E6106); escapes still spell any byte. `string` is the
   single owned text type (`&str` its borrowed view); external bytes cross into text through the
-  checked gates `utf8::from_bytes` (`Error!string`), `utf8::valid_view` (`Error!(&str)`),
-  `strings::validate` or `bytes.decode_utf8()`. `utf8::slice_chars` checks character boundaries
+  checked gates `utf8::from_bytes` (`Error!string`), `strings::validate` (`Utf8Error!(&str)`) or
+  `bytes.decode_utf8()`. `utf8::slice_chars` checks character boundaries
   with an error instead of trapping.
 - **Live.** `s.get(a..b)` is the non-trapping slice (an option). Bytes become text once, at
   `strings::validate(bytes)` (a `&str`, no copy) or `vec.decode_utf8()` (a `string`, same
   storage); both report `Utf8Error { valid_up_to, error_len }`.
-- **Live.** Only `f"..."` reads bindings; in `format`, `println` and `write_fmt`, pass values to
+- **Live.** Only `f"..."` reads bindings; in `println` and `write_fmt`, pass values to
   `{}`. Bytes never go into text under a plain `{}`: write `{b:?}` (escaped), `{b:x}` (hex) or
   `{b.to_text_lossy()}`. `u8[]` targets and `println` to stdout take raw bytes.
 - **Live.** `s += t` appends text to an owned `string` (the same as `s.append(t)`).
@@ -489,10 +489,10 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 ## Patterns
 
 - **Live.** Matches are exhaustive. On an enum you own, list the variants rather than `_`, so a new
-  variant is a compile error at every match. `_` is for numbers, text and `@non_exhaustive` enums
+  variant is a compile error at every match. `_` is for numbers, text and `$non_exhaustive` enums
   from other packages.
 - **Live.** A public enum is closed: other packages match it exhaustively too, so a new variant
-  breaks them. Declare `@non_exhaustive pub enum` when it is meant to grow; other packages then
+  breaks them. Declare `$non_exhaustive pub enum` when it is meant to grow; other packages then
   need a `_` arm, even inside nested patterns, and its own package still lists every variant.
 - **Live.** Patterns nest: literals, ranges and variants inside a payload (`Some(0) =>`,
   `.Parsed(.Int(1..=9)) =>`), and tuples inside them (`while let Some((key, value)) = pairs.pop()`).

@@ -38,7 +38,7 @@ length and the grain only, never on the number of cores, so a floating-point `re
 same bits on a laptop and on a 64-core server. When several pieces fail, the failure reported is the
 lowest-indexed piece's, whichever failed first.
 
-Determinism is opt-in. Inside a `@deterministic` function the compiler follows the callbacks of
+Determinism is opt-in. Inside a `$deterministic` function the compiler follows the callbacks of
 `pool::run`, `range`, `reduce`, `par_map`, `into_par_chunks`, `par_chunks_reduce`, `par_chunks_mut`
 and `zip2`..`zip4` into their pieces and refuses any that synchronizes (atomics, locks, channels) or
 reads the outside world (clocks, I/O, randomness). Such a call's result, and its
@@ -138,7 +138,7 @@ under the lock, releases it while waiting, and runs `then` under the lock when r
 `no_block` is not `no_suspend`. A task may call `host::yield_now()` under the lock; it
 keeps the lock even if it resumes on another worker. Keep callbacks short. Yielding does
 not let another task take that lock, so do not spin waiting for it to do so. For work
-that must stay on one worker, check `@no_suspend` on the callback itself.
+that must stay on one worker, check `$no_suspend` on the callback itself.
 
 In `examples/locked_ticket.grl`, `reserve` returns `Limit!u64`. The line
 `ticket := last.lock(reserve)?;` releases the lock before `?` propagates an error or the
@@ -190,7 +190,7 @@ while !counter.compare_exchange_weak_acqrel(seen, seen + 1) {
 ```
 
 Each method compiles to the instructions at the call site. There is no runtime call, so none of
-them allocates or fails, and every one is allowed in a `@no_alloc @no_panic` function. The ops are:
+them allocates or fails, and every one is allowed in a `$no_alloc $no_panic` function. The ops are:
 
 - **x86-64:** acquire loads and release stores are plain `mov`s. A sequentially consistent load is
   a `mov` as well, and a sequentially consistent store is an `xchg`. A 64-bit `fetch_wrap_add` is one
@@ -250,7 +250,7 @@ must not be live across one. That is **thread affinity**, a capability of its ow
 These values are thread-affine:
 
 - a foreign handle that no declaration makes `transferable` (`handle Window;`);
-- a struct or enum declared `@thread_affine` - the way a safe wrapper of thread-bound C state (a
+- a struct or enum declared `$thread_affine` - the way a safe wrapper of thread-bound C state (a
   GL context, a window, an audio device) says so;
 - anything that holds one: a field, an element, a referent, a closure's capture, a type argument
   (an `Rc<Window>`).
@@ -270,7 +270,7 @@ storage is reachable only on its own thread, and `with` lends its value for the 
 Some values that are not `Send` are not affine. An `rc::Rc` cannot be sent, so all its clones live
 in one task and move with it when it resumes elsewhere; the hazard is state that belongs to a
 thread, not a task that migrates. Raw and C pointers are not followed: what they point to is the
-unsafe code's obligation, and a safe wrapper of thread-bound state declares `@thread_affine`.
+unsafe code's obligation, and a safe wrapper of thread-bound state declares `$thread_affine`.
 
 An erased callable or interface object hides what it holds, so it is affine only when its type says
 so: `Fn<thread_affine>(..)`, `dyn<thread_affine> I`. Erasing an affine value into one that does
@@ -278,7 +278,7 @@ not say so is refused (E6140). A call through an erased callable or a `dyn` valu
 suspension unless its bounds say otherwise, so in a task an affine one is called through
 `Fn<thread_affine, no_suspend, drop(no_suspend)>(..)`. A task started through a function value the
 compiler cannot name at the spawn (a parameter of type `fn(..)`) is not checked.
-`@no_suspend` checks that a function never suspends. `@no_block` alone does not imply this:
+`$no_suspend` checks that a function never suspends. `$no_block` alone does not imply this:
 `host::yield_now()` is a suspension without blocking a worker.
 
 `task_scope(body)` calls a function or closure with one `&Scope`. Inside the body,
@@ -334,7 +334,7 @@ tasks it spawns are bounded.
 `host::read_file`, `host::write_file`
 and `host::command` inside a green task hand the blocking work to a dedicated OS thread and suspend
 the task until it finishes, so other tasks keep running. Foreign (`extern "C"`) calls are governed by their declaration: `blocking` yields the scheduler
-worker to a spare thread immediately, plain `extern "C"` hands off after 10 ms, and `@no_block`
+worker to a spare thread immediately, plain `extern "C"` hands off after 10 ms, and `$no_block`
 on the declaration emits a bare C call (see [docs/reference.md](../../docs/reference.md#c-interop-extern-c)).
 Each `spawn` puts the task on the current worker's deque, and idle workers steal from each other's
 deques; there is one worker per CPU on every platform, Windows included. `host::worker_id()` returns

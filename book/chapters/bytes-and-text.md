@@ -12,7 +12,7 @@ length. Read an individual byte with `data[index]`.
 allocation: binding it (`s := "abc"`), calling a method on it (`"abc".len()`) or passing it as a
 `&str` copies nothing. Where the declared type asks for an owned `string` — `name: string = "x"`, a
 `string` parameter, a `-> string` return or a `string[...]` element — the literal is copied into one,
-which the type makes visible (and `@no_alloc` refuses). `b"hello"` is the same bytes as a `&[u8]`. An owned, growable `string` is made on purpose:
+which the type makes visible (and `$no_alloc` refuses). `b"hello"` is the same bytes as a `&[u8]`. An owned, growable `string` is made on purpose:
 `"hello".to_string()`, `string::new()`, or a format string `f"id={id}"`, which interpolates the
 expressions in braces (`{{` and `}}` are literal braces). Borrowing a `string` gives a `&str`, and
 `.bytes()` views either as `&[u8]`. A `string` is text, not a byte buffer: `mut s := "x".to_string()`
@@ -149,9 +149,10 @@ A `string` is owned text the language checks at its own boundaries, and a `&[u8]
 of a file, a socket's buffer, a piece of a packet. Handing those bytes to a function that wants
 text still means deciding where they are checked. Grail keeps one owned text type, `string` with
 its borrowed view `&str`, and puts the checked conversion in `utf8`: `utf8::from_bytes(bytes) ->
-utf8::Error!string` copies and validates, `utf8::valid_view(bytes) -> utf8::Error!(&str)` lends a
+utf8::Error!string` copies and validates, `strings::validate(&bytes) -> strings::Utf8Error!(&str)` lends a
 checked view with no copy, and `utf8::slice_chars` checks character boundaries. `utf8::Error`
-names the first ill-formed byte offset, a non-boundary offset, or an unmappable ASCII case.
+and `strings::Utf8Error` name the first ill-formed byte offset, a non-boundary offset, or an
+unmappable ASCII case.
 
 Nothing downstream re-validates: a `string` or `&str` already carries the invariant, so a
 concatenation, a replacement of valid text by valid text or a character-boundary slice is valid

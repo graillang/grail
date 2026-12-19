@@ -52,14 +52,15 @@ exact fallback, shared with `json`). `parse_u64` accepts decimal
 digits only and rejects empty input, a stray character and overflow; `parse_i64` also accepts a
 leading `-` and checks the signed range. `value.to_string()`, a method every integer has, is their
 inverse. Building a line from parts needs no library call:
-`format("{} of {}", done, total)` is a builtin and returns a `string`, which is what `println` uses. `out.write_fmt("{} of {}", done, total)` writes the same text onto the end of a
+`f"{done} of {total}"` is an interpolation and returns a `string`, which is what `println` writes
+with its arguments. `out.write_fmt("{} of {}", done, total)` writes the same text onto the end of a
 `string` or byte vector `out` instead, with no string of its own.
 
 ## Errors
 
 `errs::Error` has one method: `fn message(&self) -> string`. Standard library errors implement
 it, so a caller can report an error without losing access to its type-specific information.
-Use `@derive(Error)` on your own struct or enum. If it has a `show()` method returning a string,
+Use `$derive(Error)` on your own struct or enum. If it has a `show()` method returning a string,
 that supplies the message. Otherwise the message names the type and, for an enum, the variant.
 
 ## Addresses, IPv6 and DNS
@@ -394,8 +395,8 @@ disagree.
 
 `string` is the one owned text type and `&str` its borrowed view: the language checks UTF-8 at
 every boundary, so text values never need a second validated wrapper type. `utf8` keeps the checked
-gates from arbitrary bytes (`utf8::from_bytes` returns owned `string`, `utf8::valid_view` a
-borrowed `&str`, both with `utf8::Error` reporting the first ill-formed byte offset) and the
+gates from arbitrary bytes (`utf8::from_bytes` returns owned `string` (with `utf8::Error`), `strings::validate` a
+borrowed `&str` (with `strings::Utf8Error`), both reporting the first ill-formed byte offset) and the
 character-level helpers that refuse instead of trapping or substituting (`utf8::slice_chars`,
 `utf8::to_upper`/`to_lower` for exact ASCII case mapping).
 

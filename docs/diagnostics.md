@@ -103,15 +103,15 @@ The table and the explanations live in `compiler/explain.grl`, compiled into the
 
 A diagnostic without a code is rarer, and its message says everything there is to say.
 
-## Warnings and `@deprecated`
+## Warnings and `$deprecated`
 
 Non-fatal compiler warnings use the same source-excerpt format as errors (`warning[W...]: ...`)
 and print to stderr without aborting compilation. With `--diagnostics-json FILE`, each JSON record
 carries `"severity": "warning"` (or `"severity": "error"` for hard errors).
 
-Items marked `@deprecated` or `@deprecated("reason")` (functions, methods, structs, enums, errors,
+Items marked `$deprecated` or `$deprecated("reason")` (functions, methods, structs, enums, errors,
 distinct types, interfaces, constants, statics, and `impl` blocks) emit `warning[W0001]` at every
-use site outside another `@deprecated` declaration, including across separately compiled modules
+use site outside another `$deprecated` declaration, including across separately compiled modules
 (`.iface` files). Run `grail explain W0001` for details.
 
 Pass `--deny-warnings` to `grail build` / `grail check` (or set `GRAIL_DENY_WARNINGS=1`) to turn

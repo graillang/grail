@@ -33,7 +33,7 @@ is checked to agree.
 | `*r`, `*r = v` | `r.*`, `r.* = v` | Dereference is postfix; `.field`, `.method()` and `[i]` see through references by themselves. |
 | `Box<T>`, `Box::new(v)` | `^T`, `^v` | An owned heap box; `b.*` moves the value out. |
 | `[f32; 4]` | `[4]f32` | A fixed-size array; the repeat literal stays `[0.0; 4]`. |
-| `#[repr(C)] struct` | `@c struct` | Also `@packed` and `@align(N)`. |
+| `#[repr(C)] struct` | `$c struct` | Also `$packed` and `$align(N)`. |
 | `#[repr(u8)] enum Mode { A = 0 }` | `enum Mode: u8 { A = 0 }` | `mode.u8()` reads the discriminant. |
 | `struct Id(u32);` | `distinct Id = u32;` | `Id(raw)` builds one and `.u32()` unwraps it. |
 | `S { x: 1, ..Default::default() }` | `S { x: 1, .. }` | Omitted fields take their declared defaults. |
@@ -48,4 +48,4 @@ is checked to agree.
 | `unsafe { *p }` | `unsafe { p.* }` | Raw pointers are `*T` and `*mut T`; `p.* = v` writes through a `*mut T`. |
 | `cargo build` | `grail build` | Both carry debug information by default. Grail's development build is optimised and carries line tables and function ranges; `grail build --fast` (`-O0`) skips the native optimiser for the quickest edit-build cycle, `grail build --debug` also describes variables, and `--no-debug-info` leaves debug info out. |
 | `cargo build --release` | `grail build --release` | Neither carries debug information. `--lto=thin` is default on Linux; `--lto=off` skips ThinLTO for faster release iteration. |
-| `macro_rules!` | `comptime if`, `comptime for`, comptime calls | Compile-time code is ordinary Grail. |
+| `macro_rules!` | `@if`, `@for`, comptime calls | Compile-time code is ordinary Grail. |

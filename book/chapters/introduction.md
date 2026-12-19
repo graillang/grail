@@ -46,7 +46,7 @@ dependency (`--path` and `--git` for a directory or a repository) resolved into 
 2. **Cleanup and boundaries:** use `defer` for work every normal exit needs. Use `errdefer`
    to undo a step only if a later step fails. Handle a fallible final close explicitly.
 3. **Refinements:** a returned error is not a panic. Guard checked arithmetic before making
-   a `@no_panic` promise, or use a checked method and handle its optional result.
+   a `$no_panic` promise, or use a checked method and handle its optional result.
 4. **Concurrency:** return the result from a lock callback. Keep file I/O outside the lock,
    and keep ownership outside any task whose panic you intend to survive.
 
@@ -69,12 +69,12 @@ result:
 
 The compiler proves each predicate from the facts at the call site: constants, conditions, loop
 bounds and other refinements. Where it cannot, it inserts a check that fails with both locations.
-Under `@strict` an unproved obligation is a compile error instead, and the program carries a proof.
+Under `$strict` an unproved obligation is a compile error instead, and the program carries a proof.
 A proved refinement also removes the bounds checks it implies. `fn get(v: &u64[], i: u64 requires
 i < v.len())` indexes with no check at all.
 
-Effects build on the same proofs. `@no_alloc` and `@no_panic` are verified over everything a function
-can reach, the runtime included. `@bounded(n)` proves a loop's iteration count. A real-time audio
+Effects build on the same proofs. `$no_alloc` and `$no_panic` are verified over everything a function
+can reach, the runtime included. `$bounded(n)` proves a loop's iteration count. A real-time audio
 callback or a frame loop can say what it promises, and the build fails when the promise breaks,
 naming the call chain that broke it.
 
@@ -87,7 +87,7 @@ naming the call chain that broke it.
 - **Capabilities, not marker traits.** Whether a value may cross threads (`transferable`) or be
   shared (`shareable`) is derived structurally. A foreign handle has to be classified by an audited
   declaration, and anything unclassified is refused.
-- **Compile-time code is Grail.** `comptime if`, `comptime for` over a record's fields and compile-time function calls
+- **Compile-time code is Grail.** `@if`, `@for` over a record's fields and compile-time function calls
   replace macros.
 - **A self-hosted compiler.** It generates native code for x86-64, AArch64 and RISC-V Linux, and
   Windows (x86-64 and ARM64) and macOS programs, which run natively in CI. An LLVM path produces

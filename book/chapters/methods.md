@@ -54,7 +54,7 @@ not need the `use` line.)
 
 ## Deriving the boring impls
 
-`@derive(Eq, Ord, Hash, Clone, Debug)` before a `struct` or an `enum` writes the implementations you
+`$derive(Eq, Ord, Hash, Clone, Debug)` before a `struct` or an `enum` writes the implementations you
 would otherwise spell by hand, field by field and in declaration order:
 
 ```grail
@@ -64,10 +64,10 @@ use hash;
 use ops;
 use order;
 
-@derive(Eq, Ord, Hash, Clone, Debug)
+$derive(Eq, Ord, Hash, Clone, Debug)
 struct Point { x: u64, y: u64 }
 
-@derive(Eq, Ord, Clone, Debug)
+$derive(Eq, Ord, Clone, Debug)
 enum Shape { Circle(u64), Label(string), Point }
 ```
 
@@ -88,17 +88,17 @@ mistaken for a word.
 There is no macro system: the compiler renders fixed Grail source for the derives you asked for,
 appends it to the file's own text and parses it as ordinary items - so a derived method is checked,
 borrowed and dropped exactly like one you wrote. The bodies are the comptime loop over the type's
-fields (`comptime for f in fields(Self)`), which is what makes them field-wise; `--show-derives` prints the
-source each `@derive` generated:
+fields (`@for f in fields(Self)`), which is what makes them field-wise; `--show-derives` prints the
+source each `$derive` generated:
 
 ```
 $ grail build --show-derives program.grl
-// @derive on Point (program.grl)
+// $derive on Point (program.grl)
 impl ops::Eq for Point {
     fn eq(&self, other: &Self) -> bool {
         mut equal := true;
-        comptime for f in fields(Self) {
-            if !(f.get(self) == f.get(other)) { equal = false; }
+        @for f in fields(Self) {
+            if !(self.@f == other.@f) { equal = false; }
         }
         return equal;
     }
@@ -107,17 +107,17 @@ impl ops::Eq for Point {
 ```
 
 **What it refuses, and why.** A derive is checked against the fields it must handle, and a field it
-cannot handle is named rather than silently skipped: `@derive(Clone)` on a struct with a borrowed
+cannot handle is named rather than silently skipped: `$derive(Clone)` on a struct with a borrowed
 view says ``field `right` of type `&u64`: a borrowed view cannot be deep-cloned``, and a field whose
 type has no `clone::Clone`, `hash::Hash` or `debug::Debug` implementation says so and tells you to
 derive it on that type too. A derived implementation of a nominal field (or a variant payload,
 which is reached through a reference) comes from that type's own implementation, so a nested type
-that takes part must derive the same thing. `@derive(Ord)` needs an orderable field type - integers,
+that takes part must derive the same thing. `$derive(Ord)` needs an orderable field type - integers,
 `char`, text, bytes, or a type with `order::Ord` - and refuses `bool` instead of inventing an order.
 Bare `f32` and `f64` fields and variant payloads are not totally ordered by `<` (NaN compares
 neither less nor greater), so deriving `Ord` for them is an error, E6116. Use a named wrapper
 with an explicit total `order::Ord` implementation instead.
-`@derive(Hash)` refuses `f64`, as Rust does: a float has no equality that hash and `Eq` could agree
+`$derive(Hash)` refuses `f64`, as Rust does: a float has no equality that hash and `Eq` could agree
 on.
 
 **Generics.** A generic type derives per specialisation: the generated header repeats the
@@ -125,7 +125,7 @@ declaration's own parameters (its `Send`/`Share` classifications and interface b
 adds the derived interface as a bound on every parameter a field mentions, so
 
 ```grail
-@derive(Eq, Ord, Hash, Clone, Debug)
+$derive(Eq, Ord, Hash, Clone, Debug)
 struct Pair<T> { first: T, second: T }
 ```
 

@@ -103,7 +103,7 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
 // line too long to fit never breaks inside a capture list.
 {
   const caps = join(work, 'captures.grl');
-  const text = 'fn adder(k: u64) -> ^Fn(u64) -> u64 {\n    ^[copy k] |x| x + k\n}\nfn make(k: u64) -> Fn(u64) -> u64 {\n    [copy k] fn tri(n: u64) -> u64 {\n        n * k\n    }\n    tri\n}\nfn remember<F: Fn() -> u64>(f: keep F) -> F {\n    f\n}\nfn main() {\n    mut n := 1;\n    v := u64[1, 2];\n    mut f := [&mut n, &v] || {\n        n += v.len();\n        n\n    };\n    g := [move v] |x: u64| -> u64 { x };\n    t := thread::spawn<u64>(thread::config(), [move mine, copy each, copy p] |ctx: &thread::Ctx| -> u64 {\n        q := p + each;\n        q\n    });\n    m := u64[1, 2];\n    x := m[0] | m[1];\n}\n';
+  const text = 'fn adder(k: u64) -> ^Fn(u64) -> u64 {\n    ^[copy k] |x| x + k\n}\nfn make(k: u64) -> Fn(u64) -> u64 {\n    [copy k] fn tri(n: u64) -> u64 {\n        n * k\n    }\n    tri\n}\nfn remember<F: Fn<keep>() -> u64>(f: F) -> F {\n    f\n}\nfn main() {\n    mut n := 1;\n    v := u64[1, 2];\n    mut f := [&mut n, &v] || {\n        n += v.len();\n        n\n    };\n    g := [move v] |x: u64| -> u64 { x };\n    t := thread::spawn<u64>(thread::config(), [move mine, copy each, copy p] |ctx: &thread::Ctx| -> u64 {\n        q := p + each;\n        q\n    });\n    m := u64[1, 2];\n    x := m[0] | m[1];\n}\n';
   writeFileSync(caps, text);
   run(['fmt', caps]);
   assert.equal(readFileSync(caps, 'utf8'), text, 'grail fmt keeps capture lists, ^ closures and keep parameters');
@@ -187,16 +187,16 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   const derived = join(work, 'derive-attribute.grl');
   writeFileSync(derived, "use hash;\n\n@derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n");
   run(['fmt', derived]);
-  assert.equal(readFileSync(derived, 'utf8'), "use hash;\n\n@derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n", 'fmt lays out the item after an attribute');
+  assert.equal(readFileSync(derived, 'utf8'), "use hash;\n\n$derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n", 'fmt lays out the item after an attribute');
   run(['fmt', derived]);
-  assert.equal(readFileSync(derived, 'utf8'), "use hash;\n\n@derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n", 'and the result is a fixed point');
+  assert.equal(readFileSync(derived, 'utf8'), "use hash;\n\n$derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n", 'and the result is a fixed point');
   const checked = run(['check', derived], undefined, false);
   assert.equal(checked.status, 0, `the formatted file does not check:\n${checked.stdout}${checked.stderr}`);
   // `extern "C" [as "..."] fn ... { ... }` keeps declaration-header state until `fn` so exported
   // C callbacks format as blocks and reach a fixed point in one pass.
   const extCb = join(work, 'extern-callback.grl');
   writeFileSync(extCb, 'extern "C" fn add1(x: u64) -> u64 { x + 1 }\n@no_alloc @no_block extern "C" as "cb_v1" fn cb(x: u64) -> u64 { x + 2 }\nfn main() {}\n');
-  const extExpected = 'extern "C" fn add1(x: u64) -> u64 {\n    x + 1\n}\n@no_alloc @no_block extern "C" as "cb_v1" fn cb(x: u64) -> u64 {\n    x + 2\n}\nfn main() {}\n';
+  const extExpected = 'extern "C" fn add1(x: u64) -> u64 {\n    x + 1\n}\n$no_alloc $no_block extern "C" as "cb_v1" fn cb(x: u64) -> u64 {\n    x + 2\n}\nfn main() {}\n';
   run(['fmt', extCb]);
   assert.equal(readFileSync(extCb, 'utf8'), extExpected, 'fmt lays out extern "C" fn bodies as blocks');
   run(['fmt', extCb]);
@@ -638,16 +638,16 @@ checks += 12;
   run(['new', 'replay']);
   const helper = join(dir, 'src/projection.grl');
   const entry = join(dir, 'src/main.grl');
-  writeFileSync(entry, 'use projection; @deterministic fn main(){ assert(projection::next(1) == 2); }\n');
+  writeFileSync(entry, 'use projection; $deterministic fn main(){ assert(projection::next(1) == 2); }\n');
   writeFileSync(helper, 'module projection; pub fn next(x:u64) -> u64 { return x+1; }\n');
   for (let i = 0; i < 2; i++) assert.equal(run(['check'], dir).status, 0);
   writeFileSync(helper, 'module projection; use host; pub fn next(x:u64) -> u64 { return x+host::now_ns(); }\n');
   for (const args of [['check'], ['check', '--no-cache']]) {
     const result = run(args, dir, false);
     assert.equal(result.status, 1);
-    assert.match(result.stdout + result.stderr, /`@deterministic` cannot verify `main`: main -> next/);
+    assert.match(result.stdout + result.stderr, /`\$deterministic` cannot verify `main`: main -> next/);
   }
-  writeFileSync(entry, 'use hashmap; @deterministic fn main(){ m := [u64:u64](); assert(m.len()==0); }\n');
+  writeFileSync(entry, 'use hashmap; $deterministic fn main(){ m := [u64:u64](); assert(m.len()==0); }\n');
   const random = run(['check'], dir, false);
   assert.equal(random.status, 1);
   assert.match(random.stdout + random.stderr, /main -> rt_random_seed/);
@@ -738,10 +738,10 @@ ${claim ? '@no_block ' : ''}@no_alloc pub fn stable(x: u64) -> u64 { x }
   const report = name => run(['check', '--report', name], cwd, true, env).stdout;
   const text = report('effects');
   assert.match(text, /package boundary/);
-  assert.match(text, /@no_alloc: api::downstream -> helper::relay -> numbers::wrap<u64> \(inferred, not declared\)/);
-  assert.match(text, /@no_block: api::downstream -> numbers::stable/);
+  assert.match(text, /\$no_alloc: api::downstream -> helper::relay -> numbers::wrap<u64> \(inferred, not declared\)/);
+  assert.match(text, /\$no_block: api::downstream -> numbers::stable/);
   assert.equal(text.match(/inferred, not declared/g)?.length, 3);
-  assert.doesNotMatch(text, /private_use|numbers::local|@no_alloc: .*stable/);
+  assert.doesNotMatch(text, /private_use|numbers::local|$no_alloc: .*stable/);
   // `effects:declared` is the dependency-only report (pre-lattice shape); the default also prints
   // every published declaration's computed summary, and a selector narrows both sections.
   assert.match(report('effects:declared'), /^effects: inferred dependencies/);
@@ -749,10 +749,10 @@ ${claim ? '@no_block ' : ''}@no_alloc pub fn stable(x: u64) -> u64 { x }
   assert.ok(text.startsWith(report('effects:declared')), 'the default report starts with the dependency section');
   assert.match(text, /api::downstream: computed alloc 0 .* promises no_alloc no_block/);
   const narrowed = report('effects:api::downstream');
-  assert.match(narrowed, /@no_alloc: api::downstream -> helper::relay -> numbers::wrap<u64>/);
+  assert.match(narrowed, /\$no_alloc: api::downstream -> helper::relay -> numbers::wrap<u64>/);
   assert.match(narrowed, /api::downstream: computed alloc 0 /);
   assert.doesNotMatch(narrowed, /helper::relay: computed /);
-  assert.match(report('effects:api::private_use'), /@no_block: api::private_use -> numbers::wrap<u64>/);
+  assert.match(report('effects:api::private_use'), /\$no_block: api::private_use -> numbers::wrap<u64>/);
   assert.match(report('effects:main'), /no declared effects/);
   provider('@no_alloc @no_block ');
   assert.match(report('effects'), /no inferred dependencies found/);
@@ -785,10 +785,10 @@ use math;
   const check = name => ['check', '--no-entry', '--module-root', '.', 'api.grl', '--report', name];
   const text = run(check('effects'), dir).stdout;
   assert.match(text, /module boundary/);
-  assert.match(text, /@no_block: api::consume -> remote::Handle\.drop .*\[2 callers\]/);
-  assert.match(run(check('effects:api::consume_again'), dir).stdout, /@no_block: api::consume_again -> remote::Handle\.drop/);
+  assert.match(text, /\$no_block: api::consume -> remote::Handle\.drop .*\[2 callers\]/);
+  assert.match(run(check('effects:api::consume_again'), dir).stdout, /\$no_block: api::consume_again -> remote::Handle\.drop/);
   assert.doesNotMatch(text, /drop glue/);
-  assert.match(text, /@no_alloc: api::signed -> f64::signum/);
+  assert.match(text, /\$no_alloc: api::signed -> f64::signum/);
   assert.doesNotMatch(text, /api::(?:clamped|signal|channel) ->/);
   assert.equal(text.match(/api::cross -> remote::wrap<u64>/g)?.length, 6);
   for (const name of ['effects:', 'effects:missing', 'effects:remote::wrap', 'effects:remote::wrap<u8>']) {
@@ -827,7 +827,7 @@ use math;
   assert.ok(relayAlloc && relayAlloc.status === 'computed' && relayAlloc.path.length === 0, `D7: --report effects --json must publish the computed summary: ${JSON.stringify(relayAlloc)}`);
   const promised = check(['--report', 'effects', 'api.grl']);
   assert.equal(promised.status, 0, `D7: the initial promised program must check\n${promised.stdout}${promised.stderr}`);
-  assert.match(promised.stdout, /@no_alloc: api::total -> lib::helper \(inferred, not declared\)/, promised.stdout);
+  assert.match(promised.stdout, /\$no_alloc: api::total -> lib::helper \(inferred, not declared\)/, promised.stdout);
   assert.match(promised.stdout, /api::total: computed alloc 0 .* promises no_alloc/, promised.stdout);
   assert.match(promised.stdout, /lib::helper: computed alloc 0 /, promised.stdout);
   // The callee's body starts allocating. Its published interface row widens; diff calls that breaking.
@@ -851,8 +851,8 @@ use math;
   assert.ok(widened && widened.path.includes('wrap::relay') && widened.path.includes('helper'), `D7: the widened JSON row must name the path: ${JSON.stringify(widened)}`);
   // The caller's published `@no_alloc` promise is now broken when reported/rebuilt from source.
   const broken = check(['--report', 'effects', 'api.grl']);
-  assert.equal(broken.status, 1, `D7: the @no_alloc promise must break when the callee allocates\n${broken.stdout}${broken.stderr}`);
-  assert.match(broken.stdout + broken.stderr, /`@no_alloc` function `total` performs a heap allocation: it calls total -> helper -> rt_new/, broken.stdout + broken.stderr);
+  assert.equal(broken.status, 1, `D7: the $no_alloc promise must break when the callee allocates\n${broken.stdout}${broken.stderr}`);
+  assert.match(broken.stdout + broken.stderr, /`\$no_alloc` function `total` performs a heap allocation: it calls total -> helper -> rt_new/, broken.stdout + broken.stderr);
   // Building the program from source after the edit also refuses the promise.
   const rebuilt = cli(['build', '--module-root', '.', '-o', 'target/prog', 'main.grl']);
   assert.equal(rebuilt.status, 1, 'D7: the rebuild must refuse the broken promise');
@@ -860,11 +860,11 @@ use math;
   // function is accepted and one reaching the host is refused under the `@pure` cap.
   writeFileSync(join(dir, 'pure.grl'), 'use host;\n@pure\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\n@pure\nfn bad() -> u64 {\n    return host::now_ms();\n}\nfn main() {\n    println(good(3));\n}\n');
   const pureBad = cli(['check', '--module-root', '.', 'pure.grl']);
-  assert.equal(pureBad.status, 1, 'D7: @pure must refuse host access');
-  assert.match(pureBad.stdout + pureBad.stderr, /@pure` cannot verify `bad`/, pureBad.stdout + pureBad.stderr);
+  assert.equal(pureBad.status, 1, 'D7: $pure must refuse host access');
+  assert.match(pureBad.stdout + pureBad.stderr, /\$pure` cannot verify `bad`/, pureBad.stdout + pureBad.stderr);
   writeFileSync(join(dir, 'pure.grl'), '@pure\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\nfn main() {\n    println(good(3));\n}\n');
   const pureGood = cli(['check', '--module-root', '.', 'pure.grl']);
-  assert.equal(pureGood.status, 0, `D7: a clean @pure function must check\n${pureGood.stdout}${pureGood.stderr}`);
+  assert.equal(pureGood.status, 0, `D7: a clean $pure function must check\n${pureGood.stdout}${pureGood.stderr}`);
   checks += 18;
 }
 // `grail build --report checks`: every check left in the program's own functions, with its location
@@ -1210,7 +1210,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.equal(run(['build', 'derive.grl'], dir).status, 0);
   for (const command of ['build', 'check']) {
     const shown = run([command, '--show-derives', 'derive.grl'], dir);
-    assert.match(shown.stdout, /\/\/ @derive on P[\s\S]*impl ops::Eq for P \{/, `${command} --show-derives prints the expansion`); checks++;
+    assert.match(shown.stdout, /\/\/ \$derive on P[\s\S]*impl ops::Eq for P \{/, `${command} --show-derives prints the expansion`); checks++;
   }
   // After `--` every word is the program's, a `--word` included.
   writeFileSync(join(dir, 'args.grl'), 'fn main() {\n    println(host::argc());\n}\n');
@@ -1252,7 +1252,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.equal(per.status, 1, 'an allocating callee in another module refuses the claim');
   assert.equal(whole.status, 1, 'the whole-program build refuses it too');
   const first = (r) => (r.stdout + r.stderr).split('\n').find((l) => l.startsWith('error:')) ?? '';
-  assert.match(first(per), /`@no_alloc` function `loud` performs a heap allocation: it calls loud -> push_one -> grow -> rt_push/, first(per)); checks++;
+  assert.match(first(per), /`\$no_alloc` function `loud` performs a heap allocation: it calls loud -> push_one -> grow -> rt_push/, first(per)); checks++;
   assert.equal(first(per), first(whole), 'the per-module refusal names the chain the whole-program one does'); checks++;
   // A `dyn` value of an interface another module declares public: its implementations are not this
   // run's to see, so a claim over its drop is refused with that reason, per module and whole-program.
@@ -1261,7 +1261,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   for (const extra of [[], ['--whole-program']]) {
     const dyn = build('sink.grl', extra);
     assert.equal(dyn.status, 1, `a dyn drop of a public interface refuses the claim (${extra.join(' ') || 'per module'})`);
-    assert.match(first(dyn), /`@no_alloc` function `sink` performs a heap allocation/, first(dyn));
+    assert.match(first(dyn), /`\$no_alloc` function `sink` performs a heap allocation/, first(dyn));
     assert.match(dyn.stdout + dyn.stderr, /the drop of a `dyn Speak` value, whose implementations this module cannot see: `Speak` is public/, dyn.stdout + dyn.stderr); checks++;
   }
 }
@@ -1315,7 +1315,7 @@ ${claim ? '@no_alloc ' : ''}pub fn wrap<T>(x: T) -> T { g := Guard { id: 1 }; x 
   // emitted with, so a per-module build follows them as it follows the integer ones.
   writeFileSync(join(dir, 'claim_float.grl'), '@no_alloc\nfn level(x: f64) -> f64 {\n    x.clamp(-1.0, 1.0)\n}\n@no_alloc\nfn small(x: f32) -> f32 {\n    x.signum().abs().min(2.0)\n}\nfn main() {\n    println(level(3.0));\n    println(small(-3.0));\n}\n');
   const floats = check('claim_float.grl');
-  assert.equal(floats.status, 0, `a @no_alloc call to f64::clamp checks per module\n${floats.stdout}${floats.stderr}`); checks++;
+  assert.equal(floats.status, 0, `a $no_alloc call to f64::clamp checks per module\n${floats.stdout}${floats.stderr}`); checks++;
 }
 
 // A killed driver leaves no compiler behind: a module run started by `grail check` dies with it
@@ -1486,8 +1486,8 @@ fn settlement_reachable(s: &Escrow) -> bool {
   const formattedText = readFileSync(escrowFile, 'utf8');
   assert.ok(formattedText.includes('requires lo <= hi'), 'fmt preserved requires');
   assert.ok(formattedText.includes('ensures lo <= result && result <= hi'), 'fmt preserved ensures');
-  assert.ok(formattedText.includes('@invariant') && formattedText.includes('fn credit_conserved'), 'fmt preserved invariant');
-  assert.ok(formattedText.includes('@witness') && formattedText.includes('fn settlement_reachable'), 'fmt preserved witness');
+  assert.ok(formattedText.includes('$invariant') && formattedText.includes('fn credit_conserved'), 'fmt preserved invariant');
+  assert.ok(formattedText.includes('$witness') && formattedText.includes('fn settlement_reachable'), 'fmt preserved witness');
   checks++;
 
   for (const option of ['--steps', '--traces']) {

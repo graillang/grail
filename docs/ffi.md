@@ -50,19 +50,19 @@ a module that binds a C++ shim states the C runtime the shim expects this way
 | `&mut [u8]` (parameter) | `uint8_t *, size_t` | two: pointer then length |
 | `CStr` | `const char *` (NUL-terminated) | one 64-bit pointer |
 | `CPtr` / `CMutPtr` | `const void *` / `void *` | one 64-bit pointer |
-| `r.cptr()` / `r.cptr_mut()` (`r` an `@c struct`) | `const R *` / `R *` | one 64-bit pointer |
+| `r.cptr()` / `r.cptr_mut()` (`r` an `$c struct`) | `const R *` / `R *` | one 64-bit pointer |
 | `handle H` | an opaque C token (`uint64_t` by convention) | one 64-bit word |
 | `cfn(P...) -> R` | `R (*)(P...)` | one 64-bit code address |
-| `&mut H` (parameter, `H` a `handle`, `CPtr`, `CMutPtr` or an `@c struct`) | `H *` / `void **` / `R *`: storage the callee writes | one 64-bit pointer |
-| `@c struct R` (parameter) | `R *`, the address of the struct's fields | one 64-bit pointer |
-| `@c struct R` (result) | `R`, returned by value per the target ABI | registers or a hidden result pointer |
+| `&mut H` (parameter, `H` a `handle`, `CPtr`, `CMutPtr` or an `$c struct`) | `H *` / `void **` / `R *`: storage the callee writes | one 64-bit pointer |
+| `$c struct R` (parameter) | `R *`, the address of the struct's fields | one 64-bit pointer |
+| `$c struct R` (result) | `R`, returned by value per the target ABI | registers or a hidden result pointer |
 | `()` (result only) | `void` | result register ignored |
 
 Results may be any of the scalar types above, `CStr`, `CPtr`/`CMutPtr`, a `handle`, a `cfn`, or an
-`@c struct` by value. A view is never a result, because C cannot produce a Grail view record; a
+`$c struct` by value. A view is never a result, because C cannot produce a Grail view record; a
 C function that fills a buffer returns a length or status instead, and the Grail side re-slices.
 
-Anything else — `string`, any other reference shape, plain (non-`@c`) structs, closures —
+Anything else — `string`, any other reference shape, plain (non-`$c`) structs, closures —
 is rejected with a diagnostic. The remaining gaps are listed under Limits.
 
 ### Bare data pointers
@@ -70,7 +70,7 @@ is rejected with a diagnostic. The remaining gaps are listed under Limits.
 Many C APIs take a buffer as a lone pointer, with its size implied or passed elsewhere (keys,
 nonces and output buffers in libsodium, `pData` in Vulkan create-info structs). `CPtr` is a
 `const void *` and `CMutPtr` a `void *`; both are one word and may be parameters, results and
-`@c struct` fields:
+`$c struct` fields:
 
 ```grail
 extern "C" lib "sodium" fn crypto_hash_sha256(out: CMutPtr, input: &[u8]) -> i32;
@@ -101,12 +101,12 @@ fn digest<a>(input: &a [u8]) -> u8[] {
 
 A C struct that *points at* another struct — `VkInstanceCreateInfo::pApplicationInfo`,
 `VkRenderPassCreateInfo::pAttachments`, `VkPresentInfoKHR::pSwapchains` — needs the address of an
-`@c struct` Grail owns. `r.cptr()` is that address as a `CPtr`, and `r.cptr_mut()` the
+`$c struct` Grail owns. `r.cptr()` is that address as a `CPtr`, and `r.cptr_mut()` the
 same address as a `CMutPtr`:
 
 ```grail
-@c struct AppInfo { api_version: u32, flags: u32 }
-@c struct CreateInfo { s_type: u32, pad: u32, p_app: CPtr, p_names: CPtr, count: u32 }
+$c struct AppInfo { api_version: u32, flags: u32 }
+$c struct CreateInfo { s_type: u32, pad: u32, p_app: CPtr, p_names: CPtr, count: u32 }
 extern "C" lib "shim.o" fn c_create_info(info: CreateInfo) -> i64;
 
 fn main() -> u64 {
@@ -128,8 +128,8 @@ fn main() -> u64 {
   is — so `r.cptr()` and passing `r` itself reach the same bytes. One pointer type does not replace
   the other: a record parameter stays the way to pass a struct to a call, and `cptr` is the way to
   *name* its address when it has to be stored in a field, kept in a binding or compared.
-- Only an `@c struct` has a C layout to point at. `plain_record.cptr()` is refused with
-  ``cptr takes the address of an `@c struct`; a Grail record has no C layout``.
+- Only an `$c struct` has a C layout to point at. `plain_record.cptr()` is refused with
+  ``cptr takes the address of an `$c struct`; a Grail record has no C layout``.
 - The record must be named storage: `AppInfo { ... }.cptr()` is refused with `x.cptr() needs named
   storage: the address of a temporary would not outlive the pointer`, because a temporary's storage is a
   binding nobody can see and its lifetime would be a guess the caller cannot check.
@@ -149,7 +149,7 @@ fn main() -> u64 {
 
 ### Pointer lifetimes
 
-A `CPtr`/`CMutPtr` made by `cptr`/`cptr_mut` from Grail storage (a named `@c struct`, a
+A `CPtr`/`CMutPtr` made by `cptr`/`cptr_mut` from Grail storage (a named `$c struct`, a
 field of one, a byte sequence or a view) holds the same loan a reference to that storage would. It
 is checked with the ordinary ownership machinery and not with a separate one: the pointer value is a
 holder of the loan, and the loan follows the pointer wherever the pointer goes.
@@ -237,14 +237,14 @@ copied out whole (`v := r.f`) and assigned whole from another `[N]T` (`r.f = v`,
 `[0; N]`):
 
 ```grl
-@c struct PhysicalDeviceProperties { api_version: u32, device_type: u32, device_name: [256]u8 }
+$c struct PhysicalDeviceProperties { api_version: u32, device_type: u32, device_name: [256]u8 }
 
 name := props.device_name;        // 256 bytes, copied out
 props.device_name = renamed;      // renamed is a [256]u8
 println(props.device_name[0]);    // indexed in place
 ```
 
-An element may be an integer, `f32`/`f64`, a `handle`, `CStr`, `CPtr` or an `@c struct`.
+An element may be an integer, `f32`/`f64`, a `handle`, `CStr`, `CPtr` or an `$c struct`.
 
 **Handed out by pointer and length**: `unsafe p.to_vec<T>(n)` copies the `n` elements of `T` at the
 `CPtr` `p` - an array C returned along with its count - into a `T[]`:
@@ -313,21 +313,21 @@ extern "C" fn c_apply(callback: cfn(i64) -> i64, value: i64) -> i64;
 ### C-layout records
 
 ```grl
-@c struct Mixed { a: i32, b: i16, c: i8, d: i64 }
+$c struct Mixed { a: i32, b: i16, c: i8, d: i64 }
 
 extern "C" fn c_mixed_fill(m: Mixed, d: i64) -> i64;
 ```
 
-`@c struct` matches a C `struct` exactly:
+`$c struct` matches a C `struct` exactly:
 
 - fields are laid out with C rules — natural alignment, padding between fields, and tail
   padding up to the record alignment — so `offsetof` agrees with the C compiler
-  (`a: i32, b: i16, c: i8, d: i64` is `0, 4, 6, 8`, size 16, alignment 8). Add `@packed` for
-  1-byte unpadded layout (taking `&`/`&mut` references to fields of a `@packed` struct is refused)
-  or `@align(N)` (power of two in `1..=65536`) to raise minimum alignment on stack, array, box, and
+  (`a: i32, b: i16, c: i8, d: i64` is `0, 4, 6, 8`, size 16, alignment 8). Add `$packed` for
+  1-byte unpadded layout (taking `&`/`&mut` references to fields of a `$packed` struct is refused)
+  or `$align(N)` (power of two in `1..=65536`) to raise minimum alignment on stack, array, box, and
   vector storage;
 - a field may be an 8/16/32/64-bit integer, an `f32`/`f64`, a `handle`, a `CStr`, an inline C
-  array `[N]T` (see C arrays above) or another `@c struct`, which is embedded by value: its bytes sit at the field's C offset with
+  array `[N]T` (see C arrays above) or another `$c struct`, which is embedded by value: its bytes sit at the field's C offset with
   its own alignment and size, exactly like a C struct member. Anything else (an ordinary Grail
   record, a `string`, a view) is rejected, because those values are pointers and embedding one
   would store the pointer, not the bytes;
@@ -345,7 +345,7 @@ extern "C" fn c_mixed_fill(m: Mixed, d: i64) -> i64;
 - a record is plain data held as its C bytes wherever it is held - frame words for a local, a
   temporary or a call's result, inline in a containing record or vector - so constructing,
   copying, passing and returning one allocates nothing (`tests/ffi/byval_no_alloc.grl` proves it
-  with `@no_alloc` on every target);
+  with `$no_alloc` on every target);
 - a field may declare a default, as in `reserved: u32 = 0`. With `R { tag: 1, .. }`, omitted
   fields take their declared defaults; `..` never fills a field with zero. Defaults do not
   change the layout.
@@ -355,12 +355,12 @@ fields Grail reads back, and checks its own `offsetof`/`sizeof` values.
 
 ### Records by value as arguments
 
-An `@c struct` parameter is the C `R *`, which is what Win32, Vulkan and D3D12 declare. A C
+An `$c struct` parameter is the C `R *`, which is what Win32, Vulkan and D3D12 declare. A C
 function that instead takes the whole record by value (`ImVec2`, some SDL calls) is declared with the
 `byval` marker:
 
 ```grail
-@c struct Vec2 { x: f32, y: f32 }
+$c struct Vec2 { x: f32, y: f32 }
 
 extern "C" fn c_length(v: byval Vec2) -> f32;
 
@@ -387,8 +387,8 @@ length := unsafe { c_length(vec) };
 - Nothing is allocated, either direction: an argument is copied from the record's frame words into
   its registers, its stack slots or the caller's 16-byte-aligned copy the ABI passes by reference,
   and a result lands in frame words of the call site, from registers or through the hidden result
-  pointer (`sret`). A function that passes and returns records by value proves `@no_alloc`
-  (`tests/ffi/byval_no_alloc.grl`, whose C declarations claim `@no_alloc @no_block`).
+  pointer (`sret`). A function that passes and returns records by value proves `$no_alloc`
+  (`tests/ffi/byval_no_alloc.grl`, whose C declarations claim `$no_alloc $no_block`).
 - Verified against the C compiler on every ABI: `tools/test-ffi.mjs` runs the fixtures on Linux
   x86-64, AArch64 and RISC-V 64 (qemu) with the shim built by clang, and `tools/test-ffi-host.mjs`
   runs the same fixtures with the host's clang on the CI's Windows x64, Windows ARM64 and macOS
@@ -404,8 +404,8 @@ length := unsafe { c_length(vec) };
   same 25 checksum values the ELF targets print. Windows ARM64 follows AAPCS64 for fixed parameters
   and runs on the CI's `windows-11-arm` runner, macOS arm64 (Apple's AAPCS64 variant) on its
   `macos-15` runner, both through `tools/test-ffi-host.mjs`.
-- Refused with a diagnostic rather than approximated: anything that is not an `@c struct`
-  (``byval must name an `@c struct` type; a bare record parameter is a pointer``), and an
+- Refused with a diagnostic rather than approximated: anything that is not an `$c struct`
+  (``byval must name an `$c struct` type; a bare record parameter is a pointer``), and an
   `extern "C" fn` definition, because a C callback cannot take a record by value yet.
 - `tests/ffi/byval_records.grl` executes 4-, 8-, 12-, 16-, 24- and 40-byte records, mixed int/float
   fields, an ImVec2-shaped float pair, a three-float aggregate, an embedded array, a `byval`
@@ -508,16 +508,16 @@ fn main() -> u64 {
   callee writes the word; Grail reads the binding afterwards, and no cast or accessor is needed.
 - `&mut` is required. `&H` would be the C `const H *`, which C cannot store through, and is refused
   with `an extern C out-parameter needs &mut; a shared &H is the C const pointer`.
-- A `handle`, a `CPtr`/`CMutPtr`, or an `@c struct` is an out-parameter slot. Every other
+- A `handle`, a `CPtr`/`CMutPtr`, or an `$c struct` is an out-parameter slot. Every other
   reference shape — `&mut i64`, `&mut some_grail_record`, `&mut string` — is refused with
-  ``an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or `@c struct` ``.
-- `p: &mut R` for an `@c struct` is the C `R *`: the address of the record's own fields, so the
+  ``an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or `$c struct` ``.
+- `p: &mut R` for an `$c struct` is the C `R *`: the address of the record's own fields, so the
   callee fills the struct in place and Grail reads the typed fields afterwards
   (`vkGetPhysicalDeviceSurfaceCapabilitiesKHR`, `vkGetSurfaceFormats`). It needs a binding to write
   into: `c_fill(&mut Slots { ... })` is refused with `an extern C out-parameter needs a binding to
   write into; a temporary record would be discarded`, because the values C wrote would be dropped
   with the statement.
-- **A record slot starts zeroed, not initialised.** An `@c struct` binding declared without
+- **A record slot starts zeroed, not initialised.** An `$c struct` binding declared without
   an initializer (`mut caps: Caps;`) is an allocation of `sizeof(struct)` zero bytes: the storage
   exists so `&mut caps` is a valid pointer and a callee that reads a field before writing it reads 0
   (a handle slot C fills starts as `VK_NULL_HANDLE`). The *value* does not exist yet — reading a
@@ -527,7 +527,7 @@ fn main() -> u64 {
   an array of handles is created without constructing a handle: `mut buffers: CommandBuffers;` then
   `c_alloc_command_buffers(&mut buffers)`. A handle-typed field may also be seeded from a handle the
   program already holds (`Slots { h0: swapchain }`), which is how `pSwapchains`/`pCommandBuffers`
-  are built for `vkQueuePresentKHR` and `vkQueueSubmit`. A non-`@c` record or an integer
+  are built for `vkQueuePresentKHR` and `vkQueueSubmit`. A non-`$c` record or an integer
   declared without an initializer is still uninitialized and still rejected where it is used, and a
   handle itself still cannot be constructed (`File {}` is an error).
 - **The initial value is defined.** A handle or bare pointer binding declared without an
@@ -678,13 +678,13 @@ live owner in an unknown state.
 ## Effect claims on foreign declarations
 
 C's body is not this build's to prove, so a call to a C function is an unknown callee: a caller that
-claims `@no_alloc`, `@no_panic`, `@no_block`, `@no_suspend` or `@deterministic` is refused through it.
+claims `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend` or `$deterministic` is refused through it.
 The declaration may claim those effects for C:
 
 ```grail
-@no_alloc @no_panic @no_block extern "C" lib "SDL3" fn SDL_RenderLine(r: Renderer, x1: f32, y1: f32, x2: f32, y2: f32) -> bool;
+$no_alloc $no_panic $no_block extern "C" lib "SDL3" fn SDL_RenderLine(r: Renderer, x1: f32, y1: f32, x2: f32, y2: f32) -> bool;
 
-@no_alloc @no_panic @no_block
+$no_alloc $no_panic $no_block
 fn draw_frame(r: Renderer) {
     unsafe {
         SDL_RenderLine(r, 0.0, 0.0, 10.0, 10.0);
@@ -695,10 +695,10 @@ fn draw_frame(r: Renderer) {
 - A claim is **trusted, not proved**: the callers' proofs take it as the C function's own facts, and
   nothing checks C against it. A wrong claim makes the callers' proofs wrong, as a wrong `unsafe`
   block does. It covers only the effects it names.
-- `@no_block` on the declaration is both the promise and the call shape: the call is bare (no
+- `$no_block` on the declaration is both the promise and the call shape: the call is bare (no
   foreign-call marker), and the declaration cannot also say `blocking`. It is still only a promise
-  about blocking: a `@no_alloc` caller is refused through it.
-- `@deterministic` on the declaration lets a `@deterministic` caller call it. Inside a
+  about blocking: a `$no_alloc` caller is refused through it.
+- `$deterministic` on the declaration lets a `$deterministic` caller call it. Inside a
   deterministic boundary an `unsafe` block is no longer refused for being one: each unsafe
   operation in it is (a raw pointer access, a `cptr`, an unclaimed foreign or `cfn` call, an
   `unsafe fn` call).
@@ -708,7 +708,7 @@ fn draw_frame(r: Renderer) {
   marked `assumed`, and each claiming declaration is an `unsafe assumed <name>` site of the module's
   unsafe surface, which a package with `unsafe = "forbid"` refuses (docs/packages.md). An edit
   receipt's review record lists them as `assumed ... effects no_alloc+no_panic`.
-- A C call whose declaration is not claimed `@no_block` keeps its foreign-call marker. The
+- A C call whose declaration is not claimed `$no_block` keeps its foreign-call marker. The
   marker's return path neither allocates nor fails, so it does not undo a claim.
 
 ## Blocking foreign calls
@@ -721,10 +721,10 @@ call that occupies its worker for the call):
 | --- | --- | --- |
 | `extern "C" blocking fn` | gives the worker to another thread for the call, at once: other tasks and jobs keep running; the caller keeps its task (C's frames and thread-locals stay put) and afterwards becomes a spare thread | a runtime call before and after |
 | `extern "C" fn` (default) | counts itself in and out on its worker; if the call is still running after 10 ms while work is queued, the scheduler's monitor gives the worker away as for `blocking`, and says once on stderr which function it was | about 1.2 ns (10M calls of `labs`) |
-| `@no_block extern "C" fn` | a bare call, as from C: the promise is that it never blocks (math, an engine API that only records commands). If it blocks anyway, its worker is held for the call - latency, never a safety problem | none: the call is `call sym@plt` |
+| `$no_block extern "C" fn` | a bare call, as from C: the promise is that it never blocks (math, an engine API that only records commands). If it blocks anyway, its worker is held for the call - latency, never a safety problem | none: the call is `call sym@plt` |
 
 The attributes travel in interface files, so a call from another module behaves as declared.
-`@no_block` on the declaration (below) is the attribute form of the bare call, and contradicts
+`$no_block` on the declaration (below) is the attribute form of the bare call, and contradicts
 `blocking`.
 Off a worker - `main`, a `thread::spawn` thread, a callback from C - every form is a plain call: the
 thread is its own. Threads for blocked calls are made on demand and reused; an idle one retires
@@ -834,12 +834,12 @@ blocking (the default), so its foreign-call marker is included. x86-64, 2026-11-
 | (f) a Grail callback called 10 M times inside one C loop (qsort's shape) | 11 | 26 | 22 | the thunk's pin (~6) and the body's checked add |
 
 Scalars and floats are within the marker's cost of C (about 5 instructions on LLVM; an
-`@no_block` claim on the declaration removes it). Since the marker has no locked instruction (the scheduler's
+`$no_block` claim on the declaration removes it). Since the marker has no locked instruction (the scheduler's
 monitor pays with `membarrier` instead; docs/design/concurrency-model.md, 2.4.1), its time cost is
 small: user cycles per call on LLVM, before -> after, against C: three `i64` 8.6 -> 8.7 (C 6.5),
 `f64` 14.5 -> 8.8 (C 6.4), `f32` 8.2 -> 6.8 (C 6.6). What is left is the marker's entry, which finds
 the thread's record and its worker block (a libc-mode branch, a kind test and two loads). Records passed by value and returned
-are no longer boxed: an `@c struct` is frame words, so the (b) rows cost the marker and a store and
+are no longer boxed: an `$c struct` is frame words, so the (b) rows cost the marker and a store and
 reload of the fields around the call, and nothing is allocated (re-measured 2026-12-13, user
 instructions per call counted with perf_event as before). The view row's cost is its
 temporary's drop. The callback rows are the entry thunk. Those two are the open items; the table is
@@ -902,10 +902,10 @@ The mapping is the one in "Supported types":
 | `f(R value)` | `fn f(a0: byval R)` | passes a copy, never a pointer |
 | `R f(...)` | `-> R` | a record result by value, classified per ABI |
 | `R (*)(...)` | `cfn(...) -> ...` | in a parameter or result; a record *field* of that type is `CMutPtr` (a field cannot hold a `cfn`) |
-| `struct { ... }` | `@c struct` | C size, alignment, offsets and padding |
-| `__attribute__((packed))` / `#pragma pack(1)` struct | `@packed @c struct` | 1-byte alignment, zero padding (`#pragma pack(push, 1)` / `pack(pop)` supported) |
-| `__attribute__((aligned(N)))` struct | `@align(N) @c struct` | explicit power-of-two minimum alignment |
-| a union | `@c struct { bytes: [n]E }` | overlapping members have no Grail spelling, so only the exact size and alignment are exported |
+| `struct { ... }` | `$c struct` | C size, alignment, offsets and padding |
+| `__attribute__((packed))` / `#pragma pack(1)` struct | `$packed $c struct` | 1-byte alignment, zero padding (`#pragma pack(push, 1)` / `pack(pop)` supported) |
+| `__attribute__((aligned(N)))` struct | `$align(N) $c struct` | explicit power-of-two minimum alignment |
+| a union | `$c struct { bytes: [n]E }` | overlapping members have no Grail spelling, so only the exact size and alignment are exported |
 | an incomplete `struct` | `pub handle` | the type can be named and passed by pointer |
 | `enum` | verified `i32`, `u32`, `i64` or `u64` plus `pub const` per enumerator | |
 | `#define FOO (1u << 3)` | `pub const FOO: i64 = 8;` | any object-like macro whose expansion is a pure number expression |

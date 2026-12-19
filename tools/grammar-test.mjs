@@ -526,10 +526,10 @@ const fixtures = [
   },
   {
     where: 'spec 1.5: attributes on a declaration (synthetic)',
-    line: '@c @packed @align(16) @copy struct Header { pub len: u64, tag: u8 }',
+    line: '$c $packed $align(16) $copy struct Header { pub len: u64, tag: u8 }',
     expect: [
-      ['@c', 'meta.attribute.grail'],
-      ['c @', 'entity.other.attribute-name.grail'],
+      ['$c', 'meta.attribute.grail'],
+      ['c $', 'entity.other.attribute-name.grail'],
       ['packed', 'entity.other.attribute-name.grail'],
       ['align', 'entity.other.attribute-name.grail'],
       ['16', 'constant.numeric.grail'],

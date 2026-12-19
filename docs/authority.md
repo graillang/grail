@@ -7,7 +7,7 @@ argument count check. Programs that need neither can still use `fn main()`.
 ```grl
 use authority;
 
-@no_host fn report(files: &authority::Authority) {
+$no_host fn report(files: &authority::Authority) {
     data := files.read_file("q3.txt").expect("read report");
     println(data.len());
 }
@@ -96,8 +96,8 @@ The opt-in is the module-level declaration the language already has: `use host;`
 $ grail build --deny-ambient-host     # grail check and grail test forward it too
 ```
 
-The same call-graph effect is also available per function without a global flag via `@no_host` (and
-callable bounds `Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`): a `@no_host` function cannot reach
+The same call-graph effect is also available per function without a global flag via `$no_host` (and
+callable bounds `Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`): a `$no_host` function cannot reach
 ambient `host::` calls directly or through any helper, while explicit `authority::` operations stay
 permitted.
 
@@ -152,7 +152,7 @@ skip tests or enforce capabilities.
 - Every direct `host::name` reference AND every transitive call chain reaching ambient `host::`
   (for example through `fs::read`, `env::var`, or a helper module that opted in) from a module
   whose `use` lines do not name `host` is rejected, unless mediated through `authority::*`.
-- Per-function `@no_host` and callable bounds (`Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`) enforce
+- Per-function `$no_host` and callable bounds (`Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`) enforce
   the same transitive call-graph effect even when `--deny-ambient-host` is not passed.
 - The rejection is a normal compile error: exit status 1 and the previous output file is left
   untouched.
@@ -161,7 +161,7 @@ skip tests or enforce capabilities.
 
 - **Not a sandbox.** The compiler rejects access to private grant fields, not arbitrary unsafe
   code or dishonest foreign declarations. `use host;` still opts a module into ambient host
-  calls. Ungated foreign calls are checked transitively; an explicit `@no_host` foreign
+  calls. Ungated foreign calls are checked transitively; an explicit `$no_host` foreign
   declaration is trusted. Builtins such as `println` are not `host::` references.
 - **File checks are not atomic.** Gated operations and attenuation check path prefixes for
   symlinks using `fs::symlink_metadata`, including the grant root. This does not protect against

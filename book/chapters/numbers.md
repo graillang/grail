@@ -98,7 +98,7 @@ Arithmetic that produces a NaN gives a quiet NaN whose payload is not specified,
 WebAssembly. Moving a float is exact, though: copies, calls, records, collections and vector lanes
 keep every bit, and so do negation and `abs`. Where bits are observed, choose the view:
 `to_bits()` is exact, and `canonical_bits()` reads every NaN as the same positive quiet NaN
-(`x.canonicalize_nan()` gives that float back). A `@deterministic` function, and the helpers it
+(`x.canonicalize_nan()` gives that float back). A `$deterministic` function, and the helpers it
 calls, must use `canonical_bits()` to hash, serialize or compare float bits; the checker rejects
 `to_bits` there and names the call that reached it.
 

@@ -3,7 +3,7 @@
 Records are declared with `struct` and have named, explicitly typed fields. A field is private to
 its module unless it is marked `pub` (`pub struct Point { pub x: f32, secret: u64 }`). Records move
 by default. To let callers reuse a value after passing it by value, write, for example,
-`@copy struct Point { x: f32, y: f32 }`. Every field must be `Copy` and the record cannot
+`$copy struct Point { x: f32, y: f32 }`. Every field must be `Copy` and the record cannot
 implement `Drop`. A record literal can use field punning: when a variable
 already has the field's name, write `Message { body, label }` instead of repeating
 `body: body, label: label`. Moving one owned field does not move its siblings; the remaining fields
@@ -106,7 +106,7 @@ cfg := Config { width: 1920, .. }; // height 0, scale 0.0, label ""
 `distinct EntityId = u32;` declares a new type with `u32`'s size, layout and ABI but its own
 identity, so an `EntityId` cannot be passed where a `u32` - or another id type - is expected.
 `EntityId(raw)` makes one, `.u32()` gets the number back, and `impl EntityId { ... }` gives it
-methods. It moves unless declared `@copy distinct EntityId = u32;`.
+methods. It moves unless declared `$copy distinct EntityId = u32;`.
 
 {{example:newtypes}}
 
@@ -120,7 +120,7 @@ wide := config with { width: 1920 };
 tall := defaults() with { height: 2000, scale: 2.0 };
 ```
 
-The copied fields must be ones whose copy is the value - numbers, `bool`s and `@copy` records.
+The copied fields must be ones whose copy is the value - numbers, `bool`s and `$copy` records.
 A field that owns storage (a `string`, a vector) is written in the braces instead
 (`label: base.label.clone()`), so nothing is shared by accident.
 
@@ -146,9 +146,9 @@ numbers.
 - **`a.len()`** is the constant `N`. `for x in &a` and `for x in &mut a` borrow each element, as for a
   vector, and compile to a counted loop with no iterator.
 - **Copying.** A fixed-size array `[N]T` is `Copy` whenever `T` is `Copy`, regardless of length
-  (an enclosing struct still needs `@copy`); `a.copy()` also makes an explicit copy.
+  (an enclosing struct still needs `$copy`); `a.copy()` also makes an explicit copy.
   Assigning an array, `a = b` or `r.* = b`, copies the elements into `a`'s own storage. Shared
-  borrows (`&T`, `&[T]`), options of `Copy` types and `@copy` read-only views preserve
+  borrows (`&T`, `&[T]`), options of `Copy` types and `$copy` read-only views preserve
   their loans when copied. `W0002` warns on implicit array copies above 64 bytes.
 - **`==`** compares element by element (floats as IEEE, so `-0.0 == 0.0`), and an array prints as
   a vector does: `[1, 2, 3]`.
@@ -164,7 +164,7 @@ numbers.
   elements of a vector: `([4]f32)[]` stores its elements back to back, a C `float[n][4]`, with
   `push`, `insert`, `remove`, `pop`, `pop().expect(..)`, indexing and iteration. Elements are numbers, C
   handles and pointers, records, owners or arrays.
-- **C structs.** An `@c struct` field `[N]T` is an array: `d.ids[3]` and `d.ids[3] = 7`
+- **C structs.** An `$c struct` field `[N]T` is an array: `d.ids[3]` and `d.ids[3] = 7`
   work in place, `&d.name` is a `&[u8]`, `d.ids = [1, 2, 3, 4]` assigns it whole, and reading the
   whole field (`ids := d.ids`) copies it, as reading an embedded C struct does.
 - **By value.** A function can take and return arrays: `fn add(a: [3]f32, b: [3]f32) -> [3]f32`.
@@ -175,9 +175,9 @@ numbers.
   hold one owner per element. Such an array always moves, drops its elements when it ends,
   replaces an element by dropping the old one, and reading `a[i]` borrows the element. A literal
   gives every element; a repeat `[x; N]` of an owner is refused, as for vectors.
-- **Generic length.** A value parameter can be the length: `fn sum<const n: u64>(a: &[n]f32) -> f32`
+- **Generic length.** A value parameter can be the length: `fn sum<@n: u64>(a: &[n]f32) -> f32`
   is inferred from the argument (`sum(&v)` with `v: [3]f32` is `sum<3>`), given explicitly
-  (`zeros<4>()`), or a record's own (`struct Mat<const R: u64, const C: u64> { m: [R][C]f32 }`). Each
+  (`zeros<4>()`), or a record's own (`struct Mat<@R: u64, const C: u64> { m: [R][C]f32 }`). Each
   length is a specialisation of its own, so `n` is a constant inside the body.
 - **Not yet.** A closure can borrow an array (`[&a] || a[3]`) but not copy or move it into its
   capture list, and an array cannot be a spawned task's transfer value yet

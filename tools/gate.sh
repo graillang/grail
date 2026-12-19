@@ -111,6 +111,9 @@ done
 leg windows bun tools/windows.mjs check
 leg book bun tools/book.mjs check
 leg lint bun tools/ci.mjs lint
+# Byte-identical rebuilds (docs/threat-model.md): the same sources built twice, and from a
+# different path, give identical bytes in every profile - the audit path against a poisoned cache.
+leg repro env GRAIL=$GRAIL_COMPILER python3 tools/test-repro.py
 wait
 # Compile speed, after every other leg has finished so nothing else is running beside it: a report
 # of the numbers in docs/design/compile-speed.md, which fails only when a compile itself does.

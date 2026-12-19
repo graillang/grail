@@ -112,7 +112,7 @@ elements of one vector are swapped with `v.swap(i, j)` instead.
 
 Any element or field can be borrowed, whatever its size: `&mut v[i]` for an `f32[]`, `u32[]`,
 `i32[]` or byte vector, `for x in &mut v`, and `&mut rec.x` for a narrow field of an
-`@c struct`. A reference to an 8-, 16- or 32-bit value works the same whether it points at a
+`$c struct`. A reference to an 8-, 16- or 32-bit value works the same whether it points at a
 local, a record field or packed vector storage.
 
 Use a reference when the caller should keep the storage while a function reads or changes it. Use a

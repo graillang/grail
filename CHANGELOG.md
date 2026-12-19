@@ -18,6 +18,27 @@
   errors naming the `@`/`$` replacement, so the dual-accept window cannot harden into a
   permanent two-spelling end state. See `docs/design/surface-consolidation-round2.md` §6.2.
 
+- **Round 2 Tier A deletions:** the `format()` builtin is gone — an f-string writes the same
+  text with the same specs, and calls fail naming the replacement. `utf8::valid_view` is deleted
+  (`strings::validate` is the one checked view), the deprecated `strings::decode` alias is deleted
+  (`bytes.decode_utf8()`), the `keep` prefix alias is deleted (the `keep` property in the callable
+  type, or on its bound, is the one spelling), and the module-wide `$strict;` form is deleted
+  (per-declaration `$strict` or the `--strict-refinements` build flag; the semicolon form fails
+  naming both). `derive(Debug)` now emits f-strings. The phase-0 `@attr`/`comptime`-keyword dual
+  acceptance is unchanged and still hard-removes in 0.10.0.
+
+- **Round 2 B1 (one auto-link table):** the implicit standard-library modules (`iter`, `results`,
+  `hashmap`, `math`, `vecs`, `strings`, `pool`) are now one table in the lexer that both the module
+  gather and the cli prescan read, replacing five per-feature method lists that had drifted (the
+  lists knew only `par_map`; `par_chunks_mut`/`par_chunks_reduce` now link `pool` with no `use`
+  line). Detection is code-aware throughout: a method name in a comment or a literal links nothing.
+  Prescan caches move to scan13.
+- **Round 2 float statics (scalar slice):** `static X: f64 = ...` (and `f32`) now bake: literals,
+  negated literals, folded expressions and `comptime` calls become one read-only object holding the
+  raw IEEE bit pattern (NaN payloads and -0.0 included), with width mismatch converting like a
+  runtime conversion. A float inside a record or a vector is still refused (the lazy tier). The
+  reference (§11) also now states that an `unsafe { ... }` block yields its tail value.
+
 ## [0.9.0] (2026-12-18)
 
 The consolidation release: compile-time syntax moves to `comptime`, callable types carry one

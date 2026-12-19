@@ -165,23 +165,52 @@ pub fn is_simd_name(n: &[u8]) -> bool {
         || (n == "m8x16") || (n == "m8x32") || (n == "m32x4") || (n == "m32x8")
         || (n == "m64x2") || (n == "m64x4");
 }
-// The standard-library modules whose methods a built-in type has without a `use` line, and the
-// method names that bring each in: a source that calls `.sort(` or `.split(` links `vecs` or
-// `strings`, as one that calls `.iter(` links `iter`. A mention in a comment or a string answers yes
-// too; that only loads the module. A program that calls none of them does not carry them.
-pub fn vecs_methods() -> string[] {
-    return string["binary_search", "contains", "dedup", "first", "get", "insert_sorted", "into_iter", "is_sorted", "last", "max", "max_by_key", "max_index", "min", "min_by_key", "min_index", "sort", "sort_by", "sort_by_key", "sum"];
+// One implicit standard-library module: the methods a built-in type carries without a `use` line.
+//
+// A source that calls `.sort(`, `.split(`, `.iter(` or writes a map type `[K: V]` links the module
+// that defines the method (`vecs`, `strings`, `iter`, `hashmap`) with no `use` line, as every
+// program brings in `core`. This table is the one mechanism: the module gather in native.grl and
+// the cli prescan bitmask both read it, so they cannot drift (they did: `pool` listed only
+// `par_map` while lib/pool also defines `par_chunks_mut`/`par_chunks_reduce`). Detection is
+// code-aware (`calls_any`/`writes_map`/`uses_range_expr` skip comments and strings and scan
+// f-string holes): merely mentioning a name in a comment or a literal links nothing.
+pub struct AutoLinkRow {
+    pub module: string,
+    // Method names that bring the module in (empty for `hashmap`, detected by shape).
+    pub methods: string[],
+    // Prescan bit (0 for `hashmap`).
+    pub bit: u64,
+    // Only a script's own files link it implicitly.
+    pub scripts_only: bool,
+    // The found file must lie in the standard library (math, linked like a qualified path).
+    pub std_found: bool,
+    // An interface already carrying the module suffices (hashmap's map types).
+    pub skip_iface: bool,
 }
-pub fn strings_methods() -> string[] {
-    return string["char_count", "char_indices", "chars", "chunks", "find", "is_char_boundary", "is_utf8", "join", "lines", "parse_f64", "parse_i64", "parse_u64", "slice_chars", "split", "split_owned", "split_whitespace", "to_str", "to_text_lossy", "trim", "trim_end", "trim_start", "utf8_error", "windows"];
+pub fn auto_link_table() -> AutoLinkRow[] {
+    mut rows := AutoLinkRow[];
+    rows.push(AutoLinkRow { module: "iter", methods: string["iter"], bit: 1, scripts_only: false, std_found: false, skip_iface: false });
+    // `map_err` on a result: the published bootstrap compiles `core` but cannot compile an inherent
+    // impl on `E!T` yet, so `results` loads on demand like `iter`.
+    rows.push(AutoLinkRow { module: "results", methods: string["map_err"], bit: 32, scripts_only: false, std_found: false, skip_iface: false });
+    rows.push(AutoLinkRow { module: "hashmap", methods: string[], bit: 0, scripts_only: false, std_found: false, skip_iface: true });
+    // The float methods `math` defines (`x.tan()`, `a.hypot(b)`): a script that calls one links `math`.
+    rows.push(AutoLinkRow { module: "math", methods: string["acos", "asin", "atan", "atan2", "cos", "exp", "exp2", "exp_m1", "fmod", "hypot", "ln", "ln_1p", "log10", "log2", "pow", "powi", "sin", "tan", "tanh"], bit: 8, scripts_only: true, std_found: true, skip_iface: false });
+    rows.push(AutoLinkRow { module: "vecs", methods: string["all", "any", "binary_search", "contains", "count", "dedup", "filter", "filter_map", "first", "flat_map", "fold", "for_each", "get", "insert_sorted", "into_iter", "is_sorted", "last", "map", "max", "max_by_key", "max_index", "min", "min_by_key", "min_index", "position", "reduce", "sort", "sort_by", "sort_by_key", "sum"], bit: 2, scripts_only: true, std_found: false, skip_iface: false });
+    rows.push(AutoLinkRow { module: "strings", methods: string["char_count", "char_indices", "chars", "chunks", "find", "is_char_boundary", "is_utf8", "join", "lines", "parse_f64", "parse_i64", "parse_u64", "slice_chars", "split", "split_owned", "split_whitespace", "to_str", "to_text_lossy", "trim", "trim_end", "trim_start", "utf8_error", "windows"], bit: 4, scripts_only: true, std_found: false, skip_iface: false });
+    rows.push(AutoLinkRow { module: "pool", methods: string["par_chunks_mut", "par_chunks_reduce", "par_map"], bit: 16, scripts_only: true, std_found: false, skip_iface: false });
+    return rows;
 }
-// The parallel methods `pool` defines (`xs.par_map(f)`): a source that calls one links `pool`.
-pub fn pool_methods() -> string[] {
-    return string["par_map"];
-}
-// The float methods `math` defines (`x.tan()`, `a.hypot(b)`): a script that calls one links `math`.
-pub fn math_methods() -> string[] {
-    return string["acos", "asin", "atan", "atan2", "cos", "exp", "exp2", "exp_m1", "fmod", "hypot", "ln", "ln_1p", "log10", "log2", "pow", "powi", "sin", "tan", "tanh"];
+// Whether `text` calls one of the row's methods (code-aware) or writes its shape.
+pub fn auto_link_hit(row: &AutoLinkRow, text: &[u8]) -> bool {
+    if row.bit == 1 {
+        // `iter`: `.iter(` calls plus parenthesised ranges (`for x in (0..n)`).
+        return calls_any(text, string["iter"][..]) || uses_range_expr(text);
+    }
+    if row.bit == 0 {
+        return writes_map(text);
+    }
+    return calls_any(text, row.methods[..]);
 }
 // The names a source writes directly before `::` (`hash::fnv1a64`, `math::powf`), once each, outside
 // comments and strings: a script that names a standard-library module by path links it.
@@ -420,27 +449,6 @@ pub fn calls_any(text: &[u8], names: &[string]) -> bool {
     return false;
 }
 
-// Whether a source calls a method named `iter`: a dot, `iter`, then `(` (spaces allowed before it).
-// A mention in a comment or a string also answers yes; that only loads the module. Both the
-// compiler's module closure and the driver's build order ask it: `iter()` on a vector is a vector's own method,
-// written with no `use` line, whose iterator lives in the standard library's `iter` module.
-pub fn calls_iter(text: &[u8]) -> bool {
-    n := text.len();
-    mut i := 0;
-    while i + 5 < n {
-        if (text[i] == 46) && (text[i + 1] == 105) && (text[i + 2] == 116) && (text[i + 3] == 101) && (text[i + 4] == 114) {
-            mut j := i + 5;
-            while (j < n) && (text[j] == 32) {
-                j += 1;
-            }
-            if (j < n) && (text[j] == 40) {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    return false;
-}
 
 // Whether a source writes a parenthesised range expression `(a..b)` / `(a..=b)` (e.g. `(1..6).map(...)`),
 // which lowers to `iter::upto` / `iter::upto_inclusive` without requiring an explicit `use iter;`.

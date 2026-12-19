@@ -31,10 +31,10 @@ Grail-specific forms have their own scopes:
 
 | Form | Scope |
 | --- | --- |
-| declaration attributes only (`@c`, `@copy`, `@packed`, `@align(16)`, `@derive`, `@deprecated("...")`, `@no_alloc`, `@thread_affine`, `@action`, …) | `meta.attribute.grail`; the name `entity.other.attribute-name.grail` |
-| compile-time forms (`comptime if`, `comptime for`, `comptime assert`, `comptime embed(...)`, `comptime <expr>`) | `comptime` is `keyword.control.grail`; `embed` and calls highlight like any function/builtin |
-| value generic parameters (`<const N: u64>`, `<const B: bool>`) | `const` is `storage.type.grail`, the parameter `variable.other.constant.grail` |
-| field projection (`f.get(x)`) | ordinary method-call highlighting; `f` is the descriptor binding and `get` an `entity.name.function.grail` |
+| declaration attributes only (`$c`, `$copy`, `$packed`, `$align(16)`, `$derive`, `$deprecated("...")`, `$no_alloc`, `$thread_affine`, `$action`, …; the `@` spellings highlight too during the migration window) | `meta.attribute.grail`; the name `entity.other.attribute-name.grail` |
+| compile-time forms (`@if`, `@for`, `@assert`, `@embed(...)`, `@<expr>`) | the `@` forms take `meta.attribute.grail` for the sigil and highlight the form name like a call/builtin; the `comptime` keyword spellings are `keyword.control.grail` while the migration window lasts |
+| value generic parameters (`<@N: u64>`, `<@B: bool>`) | `@` is punctuation and the parameter name highlights ordinarily; the `<const ...>` spelling (migration window) highlights through the `const` keyword |
+| field projection (`x.@f`) | `@f` is `meta.attribute.grail` (sigil + descriptor name); the `f.get(x)` spelling (migration window) is ordinary method-call highlighting |
 | lifetime parameters and names (`<a>`, `<a, b>`, `&a T`, `&a mut T`, `&a [u8]`, `&'static str`) | `storage.modifier.lifetime.grail` |
 | loop labels (`'outer: loop`, `break 'outer;`) | `entity.name.label.grail` |
 | enum dot-shorthand (`.Alpha`, `.A \| .B =>`) | `variable.other.enummember.grail` |

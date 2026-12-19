@@ -25,7 +25,7 @@ match it again. Arms covering parts of a variant combine, so `A(true)` and `A(fa
 cover `A`. A missing part is named, as in `` `B(Inner(0))` is not covered ``.
 
 A public enum is closed: adding a variant is a breaking change, and matches name every variant.
-An enum that a package expects to grow is declared `@non_exhaustive pub enum Mode { .. }`. Inside
+An enum that a package expects to grow is declared `$non_exhaustive pub enum Mode { .. }`. Inside
 its own package it is still matched exhaustively, while every other package needs a `_` arm for
 variants added later.
 
@@ -172,7 +172,7 @@ cause. It means exactly `error!T`. A public function, a private helper and an in
 all make the same promise. The compiler does not infer a set of failures from the body.
 
 ```grl
-@derive(Error)
+$derive(Error)
 enum InputError { Empty }
 
 fn parse(text: &str) -> InputError!u64 {
@@ -215,7 +215,7 @@ can take `&T` with the bound `T: errs::Error` and ask for an owned `string`.
 
 {{example:errs}}
 
-`@derive(Error)` works without an import. The example imports `errs` to name the interface in
+`$derive(Error)` works without an import. The example imports `errs` to name the interface in
 `report`. The generated message uses `show()` if the type provides it, as `io::Error` does.
 Otherwise it names the struct or the enum and variant, without printing the payload. To include
 the line number in `Config`'s message, define `show(&self) -> string` or implement the interface

@@ -51,7 +51,7 @@ may an argument: `get(&v, i + 1)`, `get(&v, i - 1)` and `get(&v, v.len() - 1)` a
 facts about `i` and `v.len()`. Overflow traps before entering the callee.
 A subtraction whose operands the facts order (`hi - lo` with `lo <= hi`,
 `v.len() - 1` with `v.len() > 0`) keeps no underflow check, which is what lets a function that
-computes a width be `@no_panic`.
+computes a width be `$no_panic`.
 
 ```grl
 fn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {
@@ -122,7 +122,7 @@ struct Span {
 ```
 
 It is owed once a literal has every field, and at every write of either field; a mutable borrow of
-either is refused. Under `@strict`, a literal is proved from what the program knows about the
+either is refused. Under `$strict`, a literal is proved from what the program knows about the
 values, and `p.hi = 5` alone cannot be (nothing says what `p.lo` is then): rebuild the record
 instead. A `Span` read through a shared reference gives `s.lo <= s.hi` as a fact.
 
@@ -175,7 +175,7 @@ the base is not a shared reference, in which case the bound could go stale and t
 A function with refined parameters is compiled as two: the body, `<symbol>.proved`, which checks
 nothing, and `<symbol>`, a small wrapper that checks the parameters and calls the body. A call site
 that proved every parameter's predicate calls the body directly - the same instructions as a call to
-a function with no predicate - and counts as a call that cannot fail under `@no_panic`. Everything
+a function with no predicate - and counts as a call that cannot fail under `$no_panic`. Everything
 else - an unproved call, a function value, a `dyn` vtable entry, a foreign call - reaches the
 wrapper, because nothing was proved about the code it reaches; it pays one extra call on top of the
 checks.
@@ -195,7 +195,7 @@ error: the refinement `grain > 0` is false at this call: the arguments are const
 
 ## Strict mode
 
-`--strict-refinements`, `@strict;` at the top of a module, or `@strict` before a declaration turn
+`--strict-refinements`, `$strict;` at the top of a module, or `$strict` before a declaration turn
 every unproved obligation into a compile error at the call, the literal or the `return`. The program
 then carries a proof that the invariants hold everywhere:
 
@@ -232,16 +232,16 @@ A refinement states what is true of a value. An effect attribute states what a f
 does, and the compiler proves it over everything the function can reach:
 
 ```grl
-@no_alloc
+$no_alloc
 fn sum(v: &u64[]) -> u64 { ... }        // no heap allocation, in it or in anything it calls
 
-@no_panic
+$no_panic
 fn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {
     return v[i];                          // no runtime check is left that could fail
 }
 
 fn drain() {
-    @bounded(64)
+    $bounded(64)
     while i < 64 { i += 1; }               // at most 64 iterations, proved from the counter
 }
 ```
@@ -251,10 +251,10 @@ chain of calls reaches the allocator, and it can fail exactly when a chain reach
 that the prover did not remove. The refusal names that chain:
 
 ```
-error: `@no_alloc` function `grow` performs a heap allocation: it calls grow -> rt_push -> rt_push_slow -> rt_grow
+error: `$no_alloc` function `grow` performs a heap allocation: it calls grow -> rt_push -> rt_push_slow -> rt_grow
 ```
 
-A refined parameter's check belongs to the caller. A `@no_panic` function that calls `get` with an
+A refined parameter's check belongs to the caller. A `$no_panic` function that calls `get` with an
 index it has proved in bounds reaches `get`'s proved entry and passes; one that has not is refused,
 because the call goes through the check. The same rule applies to callbacks. A plain
 `fn<no_panic>(u64) -> u64` promises to handle **every** `u64`. A function requiring `n < 256`
@@ -262,12 +262,12 @@ cannot fill that slot directly, even if its body cannot fail. Pass a wrapper tha
 `n >= 256` and calls the refined function only in the proved branch.
 
 Overflow is a failure too: integer arithmetic traps on
-overflow in every build profile, so both builds accept exactly the same `@no_panic` functions.
+overflow in every build profile, so both builds accept exactly the same `$no_panic` functions.
 When overflow is expected, decide what the caller should see. For example, the counter in
 `examples/locked_ticket.grl` reports exhaustion instead of wrapping to zero:
 
 ```grl
-@no_alloc @no_panic fn reserve(last: &mut u64) -> Limit!u64 {
+$no_alloc $no_panic fn reserve(last: &mut u64) -> Limit!u64 {
     n := last.*;
     if n == u64::MAX { return Limit::Full; }
     next := n + 1;
@@ -283,7 +283,7 @@ returns `None` on overflow. Use `wrap_add` only for a counter that should roll o
 An effect claim crosses a module boundary through the interface file: each claimed function has an
 `effects` row, so a caller is checked against the row and not against the body. The facts are
 recorded as each statement is emitted, not read back out of the assembly, so a check the prover
-removed is not in the graph at all - that is what makes `@no_panic` exactly as strong as the prover.
+removed is not in the graph at all - that is what makes `$no_panic` exactly as strong as the prover.
 
 Indirect calls in user code (a function value, a `dyn` method) are unknown and refused under both
 attributes. The compiler's own dispatch is followed instead: a record's or a vector's drop helper
@@ -292,7 +292,7 @@ vtable to the drop helper of every concrete type that vtable can hold, because t
 that vtable itself.
 
 A claim also bounds the function's callable parameters, both calling them and dropping them. In
-`@no_alloc fn apply(f: Fn(u64) -> u64)`, the parameter type becomes
+`$no_alloc fn apply(f: Fn(u64) -> u64)`, the parameter type becomes
 `Fn<no_alloc, drop(no_alloc)>(u64) -> u64`, and a `fn(u64) -> u64` parameter becomes
 `fn<no_alloc>(u64) -> u64`. The call `f(1)` inside `apply` is then known not to allocate. Each
 caller proves the bound for the closure or named function it passes, at the place where it names it:
@@ -304,31 +304,31 @@ error[E6220]: callable property `cleanup` is not satisfied: cleanup of the captu
 
 A parameter that states its own bounds keeps them exactly. The claim adds nothing to it, and the
 body is checked against what the type states. A wrapper that only drops its callback asks for
-less: `@no_alloc fn discard(f: Fn<drop(no_alloc)>() -> u64)` accepts a closure that allocates when
+less: `$no_alloc fn discard(f: Fn<drop(no_alloc)>() -> u64)` accepts a closure that allocates when
 called, as long as its cleanup does not.
 
 Write the bounds yourself when storing a callable or passing one on:
 `Fn<no_panic, drop(no_alloc, no_panic)>() -> u64`. The bounds are `no_alloc`, `no_panic`,
 `no_block`, `no_suspend` and `deterministic`. An erased callable whose type states no bound
 may do anything when called or dropped. A value of an unbounded type, such as `g := inc`, cannot
-become bounded later; name the function where the bounded type is expected. Freeing memory is not a failure for `@no_panic`; the allocator stops only if
+become bounded later; name the function where the bounded type is expected. Freeing memory is not a failure for `$no_panic`; the allocator stops only if
 the heap is already corrupt.
 
-`@no_block` claims that a function never waits: no lock that can park, no sleep, no channel receive,
+`$no_block` claims that a function never waits: no lock that can park, no sleep, no channel receive,
 no file or socket I/O, no join on unfinished work, and no C function that is not claimed
-`@no_block`. Non-parking operations - `try_lock`, `try_acquire`, atomics - are fine, and
+`$no_block`. Non-parking operations - `try_lock`, `try_acquire`, atomics - are fine, and
 so is a check that can fail: a failure ends the frame, so what the runtime does after it is past the
-promise. Allocation is not blocking (`@no_block` does not imply `@no_alloc`):
+promise. Allocation is not blocking (`$no_block` does not imply `$no_alloc`):
 
 ```
-error: `@no_block` function `nap` can block: it calls nap -> sleep_ms -> f_host_sleep_ms -> rt_sleep_for
+error: `$no_block` function `nap` can block: it calls nap -> sleep_ms -> f_host_sleep_ms -> rt_sleep_for
 ```
 
-One record per emitted body means a generic is judged per instantiation. A `@no_alloc` function that
+One record per emitted body means a generic is judged per instantiation. A `$no_alloc` function that
 only reaches a quiet instance of a generic is accepted even when another instance of the same generic
 allocates, and a claim on the generic itself is checked for every instance that is emitted - the
 refusal names it:
 
 ```
-error: `@no_alloc` function `fill<main::File>` performs a heap allocation: it calls fill<main::File> -> rt_push -> rt_push_slow -> rt_grow
+error: `$no_alloc` function `fill<main::File>` performs a heap allocation: it calls fill<main::File> -> rt_push -> rt_push_slow -> rt_grow
 ```

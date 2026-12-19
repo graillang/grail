@@ -22,7 +22,7 @@
     "source": "@c struct Dial { n: u64 }\nimpl Dial { fn read(&self) -> u64 { self.n } }\n@c @packed struct Row { x: u8, dial: Dial }\nfn make() -> Row { Row { x: 0, dial: Dial { n: 9 } } }\nfn main() { println(make().dial.read()); }\n",
     "reject": true,
     "diagnostic": [
-      "cannot take a reference to a field of a `@packed` struct"
+      "cannot take a reference to a field of a `$packed` struct"
     ]
   },
   {
@@ -129,7 +129,7 @@
   },
   {
     "name": "format-bytes-into-text-refused",
-    "source": "fn raw(b: &[u8]) -> string {\n    return format(\"{}\", b);\n}\nfn main() {}\n",
+    "source": "fn raw(b: &[u8]) -> string {\n    return f\"{b}\";\n}\nfn main() {}\n",
     "reject": true,
     "diagnostic": "bytes are not text: formatting them into text needs a policy"
   },
@@ -222,7 +222,7 @@
     "name": "simd-exact-bits-deterministic-reject",
     "source": "@deterministic\nfn key(v: f32x4) -> u32 {\n    return v.to_bits().lane(0);\n}\nfn main() {\n    println(key(f32x4::splat(1.0)));\n}\n",
     "reject": true,
-    "diagnostic": "`@deterministic` cannot verify `key`"
+    "diagnostic": "`$deterministic` cannot verify `key`"
   },
   {
     "name": "float-exact-bits-deterministic-reject",
@@ -1577,6 +1577,25 @@
     "stdout": "42\n"
   },
   {
+    "name": "float-static-scalars",
+    "source": "static A: f64 = 1.5;\nstatic B: f64 = -0.0;\nstatic C: f32 = 0.5;\nstatic D: f64 = 1.5 + 2.25;\nfn build() -> f64 { return 3.75; }\nstatic E: f32 = comptime build();\nfn main() {\n    println(A);\n    println(B);\n    println(C);\n    println(D);\n    println(E);\n    println(B.to_bits());\n    println(D.to_bits());\n    println(C.to_bits());\n    println(E.to_bits());\n}\n",
+    "stdout": "1.5\n-0\n0.5\n3.75\n3.75\n9223372036854775808\n4615626668101337088\n1056964608\n1081081856\n",
+    "note": "Round 2 float statics (scalar slice): f32/f64 literals, negated literals, folded expressions and comptime calls bake as raw bit patterns in one read-only object; width mismatch converts like a runtime conversion"
+  },
+  {
+    "name": "float-static-nan-payload",
+    "source": "static X: f64 = 0.0 / 0.0;\nfn main() { println(X.is_nan()); println(X.to_bits()); }\n",
+    "stdout": "true\n9221120237041090560\n",
+    "note": "a folded NaN keeps its canonical payload bits in the baked object"
+  },
+  {
+    "name": "float-static-in-record-refused",
+    "source": "struct P { x: f64 }\nstatic P1: P = P { x: 1.5 };\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "needs code run while the program runs (the lazy tier)",
+    "note": "Round 2 float statics scalar slice: a float inside a record (or vector) is not baked yet and is refused as the lazy tier"
+  },
+  {
     "name": "interface-orphan-implementation",
     "files": [
       "compiler/tests/interface_orphan.grl",
@@ -1938,13 +1957,13 @@
     "name": "task-suspend-claim",
     "source": "use host; @no_suspend fn leaf() { host::yield_now(); } fn main() {}\n",
     "reject": true,
-    "diagnostic": "`@no_suspend` function may suspend"
+    "diagnostic": "`$no_suspend` function may suspend"
   },
   {
     "name": "task-suspend-indirect",
     "source": "@no_suspend fn call(f: &Fn() -> u64) -> u64 { return f(); } fn main() {}\n",
     "reject": true,
-    "diagnostic": "`@no_suspend` function may suspend",
+    "diagnostic": "`$no_suspend` function may suspend",
     "note": "a call through a borrowed callable whose type states no `no_suspend` bound is unknown, so it may suspend (an owned `fn`/`Fn` parameter is bounded by the claim instead, and its callers prove it)"
   },
   {
@@ -2467,12 +2486,19 @@
   },
   {
     "name": "format-to-string",
-    "source": "fn label(n:i32)->string{return format(\"item #{} ({})\", n, n<0);}\nfn main(){s:=format(\"{} + {} = {}\", 2, 3u8, 5);assert(s.len()==9);println(s);name:=\"w\u00f6rld\".text();g:=format(\"hi {}!\", name);println(g);println(label(-4));e:=format(\"plain\");println(e);}\n",
+    "source": "fn label(n:i32)->string{return f\"item #{n} ({n<0})\";}\nfn main(){s:=f\"{2} + {3u8} = {5}\";assert(s.len()==9);println(s);name:=\"w\u00f6rld\".text();g:=f\"hi {name}!\";println(g);println(label(-4));e:=f\"plain\";println(e);}\n",
     "stdout": "2 + 3 = 5\nhi w\u00f6rld!\nitem #-4 (true)\nplain\n"
   },
   {
+    "name": "format-builtin-removed",
+    "source": "fn main(){ s:=format(\"x {}\", 1); println(s); }\n",
+    "reject": true,
+    "diagnostic": "the `format` builtin was removed: write an f-string",
+    "note": "Round 2: the format() builtin is deleted; an f-string writes the same text (see format-to-string)"
+  },
+  {
     "name": "format-missing-argument-rejected",
-    "source": "fn main(){s:=format(\"{} {}\", 1);}",
+    "source": "fn main(){println(\"{} {}\", 1);}",
     "reject": true,
     "diagnostic": "missing argument"
   },
@@ -2529,6 +2555,12 @@
       "lib/core.grl"
     ],
     "stdout": "42\n"
+  },
+  {
+    "name": "pool-par-chunks-mut-implicit-link",
+    "source": "fn main(){ mut v := u64[1,2,3,4]; v.par_chunks_mut(2, |i: u64, c: &mut [u64]| { for k in c.len() { c[k] = c[k] * 10; } }); println(v); }\n",
+    "stdout": "[10, 20, 30, 40]\n",
+    "note": "Round 2 B1: the one auto-link table lists every pool parallel method, so par_chunks_mut links pool with no use line (the old per-feature lists had only par_map)"
   },
   {
     "name": "vecs-library-closures-generics",
@@ -2595,7 +2627,7 @@
   },
   {
     "name": "show-method-printing",
-    "source": "struct Point{x:i32,y:i32}\nimpl Point{fn show<a>(&a self)->string{return format(\"({}, {})\", self.x, self.y);}}\nstruct Line{from:Point,to:Point}\nimpl Line{fn show<a>(&a self)->string{return format(\"{} -> {}\", self.from, self.to);}}\nfn main(){p:=Point{x:1,y:-2};println(p);println(\"p = {}\", p);l:=Line{from:Point{x:0,y:0},to:Point{x:3,y:4}};s:=format(\"line {}\", l);println(s);println(p.x);}\n",
+    "source": "struct Point{x:i32,y:i32}\nimpl Point{fn show<a>(&a self)->string{return f\"({self.x}, {self.y})\";}}\nstruct Line{from:Point,to:Point}\nimpl Line{fn show<a>(&a self)->string{return f\"{self.from} -> {self.to}\";}}\nfn main(){p:=Point{x:1,y:-2};println(p);println(\"p = {}\", p);l:=Line{from:Point{x:0,y:0},to:Point{x:3,y:4}};s:=f\"line {l}\";println(s);println(p.x);}\n",
     "stdout": "(1, -2)\np = (1, -2)\nline (0, 0) -> (3, 4)\n1\n"
   },
   {
@@ -2634,7 +2666,7 @@
   },
   {
     "name": "enum-methods-and-show",
-    "source": "enum Shape{Circle(u64),Square(u64),Empty}\nimpl Shape{\n    fn area<a>(&a self)->u64{match self{Circle(r)=>{return 3*r*r;},Square(s)=>{return s*s;},Empty=>{return 0;}}}\n    fn show<a>(&a self)->string{return format(\"shape with area {}\", self.area());}\n}\nfn main(){c:=Shape::Circle(2);assert(c.area()==12);s:=Shape::Square(3);println(s);e:=Shape::Empty;assert(e.area()==0);println(42);}\n",
+    "source": "enum Shape{Circle(u64),Square(u64),Empty}\nimpl Shape{\n    fn area<a>(&a self)->u64{match self{Circle(r)=>{return 3*r*r;},Square(s)=>{return s*s;},Empty=>{return 0;}}}\n    fn show<a>(&a self)->string{return f\"shape with area {self.area()}\";}\n}\nfn main(){c:=Shape::Circle(2);assert(c.area()==12);s:=Shape::Square(3);println(s);e:=Shape::Empty;assert(e.area()==0);println(42);}\n",
     "stdout": "shape with area 9\n42\n"
   },
   {
@@ -2811,7 +2843,7 @@
   },
   {
     "name": "precision-missing-digits",
-    "source": "fn main(){s:=format(\"{:.}\", 1.5);}",
+    "source": "fn main(){s:=f\"{1.5:.}\";}",
     "reject": true,
     "diagnostic": "bad format spec"
   },
@@ -2920,7 +2952,7 @@
   },
   {
     "name": "match-on-integers-u8[]-bools",
-    "source": "fn name(n:u64)->string{match n{0=>{return \"zero\".text();},1|2=>{return \"small\".text();},_=>{return format(\"{}\", n);}}}\nfn sign(x:i32)->i32{match x{0=>{return 0;},-1=>{return -1;},_=>{if x<0{return -1;}return 1;}}}\nfn kind(b:u8)->u64{match b{'a'|'e'|'i'|'o'|'u'=>{return 1;},' '=>{return 2;},_=>{return 0;}}}\nfn yes(f:bool)->u64{match f{true=>{return 1;},false=>{return 0;}}}\nfn main(){println(name(0));println(name(2));println(name(42));println(sign(-1));println(sign(-7));println(sign(9));\n mut vowels:=0;for b in \"education is fun\"{if kind(b.u8())==1{vowels+=1;}}println(vowels);println(yes(3>2));\n owned:=u8[1];mut n:=0;match owned.len(){1=>{n=10;},_=>{n=20;}}println(n);}\n",
+    "source": "fn name(n:u64)->string{match n{0=>{return \"zero\".text();},1|2=>{return \"small\".text();},_=>{return f\"{n}\";}}}\nfn sign(x:i32)->i32{match x{0=>{return 0;},-1=>{return -1;},_=>{if x<0{return -1;}return 1;}}}\nfn kind(b:u8)->u64{match b{'a'|'e'|'i'|'o'|'u'=>{return 1;},' '=>{return 2;},_=>{return 0;}}}\nfn yes(f:bool)->u64{match f{true=>{return 1;},false=>{return 0;}}}\nfn main(){println(name(0));println(name(2));println(name(42));println(sign(-1));println(sign(-7));println(sign(9));\n mut vowels:=0;for b in \"education is fun\"{if kind(b.u8())==1{vowels+=1;}}println(vowels);println(yes(3>2));\n owned:=u8[1];mut n:=0;match owned.len(){1=>{n=10;},_=>{n=20;}}println(n);}\n",
     "stdout": "zero\nsmall\n42\n-1\n-1\n1\n7\n1\n10\n"
   },
   {
@@ -3010,7 +3042,7 @@
   },
   {
     "name": "print-vectors-like-rust-debug",
-    "source": "fn main(){v:=u64[1,2,3];println(v);println(i32[-1,0,5]);println(bool[true,false]);println(f64[0.5,2.0]);\n println(string[\"a\".text(),\"b c\".text()]);println(u64[][u64[1],u64[],u64[2,3]]);e:=u64[];println(e);\n s:=format(\"v={} n={}\", v, 4);println(s);println(\"{}\", u8[65]);}\n",
+    "source": "fn main(){v:=u64[1,2,3];println(v);println(i32[-1,0,5]);println(bool[true,false]);println(f64[0.5,2.0]);\n println(string[\"a\".text(),\"b c\".text()]);println(u64[][u64[1],u64[],u64[2,3]]);e:=u64[];println(e);\n s:=f\"v={v} n={4}\";println(s);println(\"{}\", u8[65]);}\n",
     "stdout": "[1, 2, 3]\n[-1, 0, 5]\n[true, false]\n[0.5, 2.0]\n[\"a\", \"b c\"]\n[[1], [], [2, 3]]\n[]\nv=[1, 2, 3] n=4\nA\n"
   },
   {
@@ -3049,7 +3081,7 @@
   },
   {
     "name": "match-bindings-and-guards",
-    "source": "fn describe(n:i32)->string{match n{0=>{return \"zero\".text();},x if x<0=>{return format(\"negative {}\", x);},x if x%2==0=>{return format(\"even {}\", x);},other=>{return format(\"odd {}\", other);}}}\nfn main(){println(describe(0));println(describe(-3));println(describe(8));println(describe(7));\n limit:=5;mut hits:=0;for i in 10{match i{1|2 if limit>3=>{hits+=10;},n if n>=limit=>{hits+=1;},_=>{}}}println(hits);}\n",
+    "source": "fn describe(n:i32)->string{match n{0=>{return \"zero\".text();},x if x<0=>{return f\"negative {x}\";},x if x%2==0=>{return f\"even {x}\";},other=>{return f\"odd {other}\";}}}\nfn main(){println(describe(0));println(describe(-3));println(describe(8));println(describe(7));\n limit:=5;mut hits:=0;for i in 10{match i{1|2 if limit>3=>{hits+=10;},n if n>=limit=>{hits+=1;},_=>{}}}println(hits);}\n",
     "stdout": "zero\nnegative -3\neven 8\nodd 7\n25\n"
   },
   {
@@ -3081,7 +3113,7 @@
   },
   {
     "name": "format-width-fill-align",
-    "source": "fn main(){\n    println(\"[{:5}]\", 42);println(\"[{:<5}]\", 42);println(\"[{:^6}]\", 42);println(\"[{:05}]\", -42i32);println(\"[{:3}]\", 12345);\n    println(\"[{:8}]\", \"abc\");println(\"[{:>8}]\", \"h\u00e9llo\");println(\"[{:*^9}]\", \"mid\");println(\"[{:8.2}]\", 3.14159);println(\"[{:<8.3}]\", -2.5);\n    println(\"[{:6}]\", true);println(\"[{:>6}]\", 1.5);println(\"[{:07.2}]\", -3.14159);s:=format(\"{:>4}|{:<4}|\", 7, 8);println(s);\n    for i in 3{println(\"{:>3} {:<6} {:6.1}\", i*7, \"row\", i.f64()*1.25);}\n}\n",
+    "source": "fn main(){\n    println(\"[{:5}]\", 42);println(\"[{:<5}]\", 42);println(\"[{:^6}]\", 42);println(\"[{:05}]\", -42i32);println(\"[{:3}]\", 12345);\n    println(\"[{:8}]\", \"abc\");println(\"[{:>8}]\", \"h\u00e9llo\");println(\"[{:*^9}]\", \"mid\");println(\"[{:8.2}]\", 3.14159);println(\"[{:<8.3}]\", -2.5);\n    println(\"[{:6}]\", true);println(\"[{:>6}]\", 1.5);println(\"[{:07.2}]\", -3.14159);s:=f\"{7:>4}|{8:<4}|\";println(s);\n    for i in 3{println(\"{:>3} {:<6} {:6.1}\", i*7, \"row\", i.f64()*1.25);}\n}\n",
     "stdout": "[   42]\n[42   ]\n[  42  ]\n[-0042]\n[12345]\n[abc     ]\n[   h\u00e9llo]\n[***mid***]\n[    3.14]\n[-2.500  ]\n[true  ]\n[   1.5]\n[-003.14]\n   7|8   |\n  0 row       0.0\n  7 row       1.2\n 14 row       2.5\n"
   },
   {
@@ -3498,7 +3530,7 @@
   },
   {
     "name": "index-field-assignment-self-read",
-    "source": "struct Tile { h: f64, tint: f32, name: string, deps: u64[] }\nfn main() {\n    mut v := Tile[];\n    v.push(Tile{h: 1.5, tint: 0.5, name: \"a\".text(), deps: u64[1, 2]});\n    i := 0;\n    v[i].h = v[i].h * 2.0;\n    println(v[0].h);\n    v[i].tint = 0.0044444444444444444;\n    println(v[0].tint.to_bits().u64());\n    v[i].name = format(\"{}-{}\", v[i].name, i);\n    println(v[0].name);\n    v[i].deps[1] = v[i].deps[0] + 41;\n    println(v[0].deps[1]);\n}\n",
+    "source": "struct Tile { h: f64, tint: f32, name: string, deps: u64[] }\nfn main() {\n    mut v := Tile[];\n    v.push(Tile{h: 1.5, tint: 0.5, name: \"a\".text(), deps: u64[1, 2]});\n    i := 0;\n    v[i].h = v[i].h * 2.0;\n    println(v[0].h);\n    v[i].tint = 0.0044444444444444444;\n    println(v[0].tint.to_bits().u64());\n    v[i].name = f\"{v[i].name}-{i}\";\n    println(v[0].name);\n    v[i].deps[1] = v[i].deps[0] + 41;\n    println(v[0].deps[1]);\n}\n",
     "stdout": "3\n999400116\na-0\n42\n",
     "note": "a field store through an index whose right side reads through the same index (`v[i].h = v[i].h * 2.0`, a call argument, another field of the element, an element of a vector field) is evaluated right side first, as `xs[i] = v` already was: the element loan a write target takes made the read \"`v` holds no value yet\". The right side is parsed with the field's own type, so an f32 field still takes its literal as f32"
   },
@@ -4551,7 +4583,7 @@
     "name": "ffi-cfn-bounds-reject-unbounded",
     "source": "@no_alloc fn run(f: cfn(u64) -> u64) -> u64 { unsafe { f(1) } }\nfn main() {}",
     "reject": true,
-    "diagnostic": "@no_alloc"
+    "diagnostic": "$no_alloc"
   },
   {
     "name": "ffi-cfn-bounds-reject-widening",
@@ -4641,7 +4673,7 @@
     "name": "ffi-reject-out-scalar",
     "source": "module ffi_reject;extern \"C\" fn c_take(p: &mut i64) -> i64;fn main(){}",
     "reject": true,
-    "diagnostic": "an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or `@c struct`",
+    "diagnostic": "an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or `$c struct`",
     "note": "only a handle or bare pointer slot is an out-parameter; a scalar borrow is not writable through the boundary"
   },
   {
@@ -4668,14 +4700,14 @@
     "name": "ffi-reject-byval-plain-record",
     "source": "module ffi_reject;struct R{a:i64,b:i64}extern \"C\" fn c_take(v: byval R) -> i64;fn main(){}",
     "reject": true,
-    "diagnostic": "byval must name an `@c struct` type; a bare record parameter is a pointer",
+    "diagnostic": "byval must name an `$c struct` type; a bare record parameter is a pointer",
     "note": "byval is only for an extern record; a bare R stays the C R *"
   },
   {
     "name": "ffi-reject-byval-scalar",
     "source": "module ffi_reject;@c struct R{a:i64}extern \"C\" fn c_take(v: byval i64) -> i64;fn main(){}",
     "reject": true,
-    "diagnostic": "byval must name an `@c struct` type; a bare record parameter is a pointer"
+    "diagnostic": "byval must name an `$c struct` type; a bare record parameter is a pointer"
   },
   {
     "name": "ffi-reject-byval-callback",
@@ -4754,7 +4786,7 @@
   },
   {
     "name": "vecs-fold-and-predicates",
-    "source": "use vecs;\nfn main() {\n    total := u64[1, 2, 3, 4].into_iter().fold(10, |acc: u64, x: u64| -> u64 acc + x * x);\n    println(total);\n    joined := string[\"a\", \"b\", \"c\"].into_iter().fold(\"\".text(), |acc: string, w: string| -> string format(\"{}{}\", acc, w));\n    println(joined);\n    nums := u64[3, 8, 5, 12];\n    println(nums.iter().any(|x: &u64| -> bool x.* > 10));\n    println(nums.iter().all(|x: &u64| -> bool x.* > 2));\n    println(nums.iter().filter(|x: &&u64| -> bool x.*.* % 2 == 0).count());\n    println(nums.iter().position(|x: &&u64| -> bool x.*.* == 5) ?? 99);\n    println(nums.iter().position(|x: &&u64| -> bool x.*.* == 99).is_none());\n}\n",
+    "source": "use vecs;\nfn main() {\n    total := u64[1, 2, 3, 4].into_iter().fold(10, |acc: u64, x: u64| -> u64 acc + x * x);\n    println(total);\n    joined := string[\"a\", \"b\", \"c\"].into_iter().fold(\"\".text(), |acc: string, w: string| -> string f\"{acc}{w}\");\n    println(joined);\n    nums := u64[3, 8, 5, 12];\n    println(nums.iter().any(|x: &u64| -> bool x.* > 10));\n    println(nums.iter().all(|x: &u64| -> bool x.* > 2));\n    println(nums.iter().filter(|x: &&u64| -> bool x.*.* % 2 == 0).count());\n    println(nums.iter().position(|x: &&u64| -> bool x.*.* == 5) ?? 99);\n    println(nums.iter().position(|x: &&u64| -> bool x.*.* == 99).is_none());\n}\n",
     "stdout": "40\nabc\ntrue\ntrue\n2\n2\ntrue\n",
     "modules": [
       "lib/vecs.grl",
@@ -5980,7 +6012,7 @@
   {
     "name": "vecs-fnmut-predicates-mutate-captures",
     "note": "the predicates and sorters are methods; a mutating FnMut sees exactly the elements a short-circuiting predicate reads",
-    "source": "use vecs;\nuse core;\nfn ascending(a: &u64, b: &u64) -> bool { return a.* < b.*; }\nfn main() {\n    nums := u64[3, 8, 5, 12];\n    mut counted := 0;\n    c := &mut counted;\n    println(\"count {} tested {}\", nums.iter().filter(|x: &&u64| -> bool { c.* += 1; return x.*.* % 2 == 0; }).count(), counted);\n    mut anyed := 0;\n    a := &mut anyed;\n    println(\"any {} tested {}\", nums.iter().any(|x: &u64| -> bool { a.* += 1; return x.* > 6; }), anyed);\n    mut alled := 0;\n    l := &mut alled;\n    println(\"all {} tested {}\", nums.iter().all(|x: &u64| -> bool { l.* += 1; return x.* < 10; }), alled);\n    mut found := 0;\n    f := &mut found;\n    println(\"position {} tested {}\", nums.iter().position(|x: &&u64| -> bool { f.* += 1; return x.*.* == 5; }) ?? 99, found);\n    mut toggle := 0;\n    kept := u64[1, 2, 3, 4, 5, 6].into_iter().filter(|x: &u64| -> bool { toggle += 1; return toggle % 2 == 1; }).collect();\n    println(kept);\n    mut index := 0;\n    numbered := string[\"a\", \"b\", \"c\"].into_iter().map(|w: string| -> string { index += 1; return format(\"{}{}\", w, index); }).collect();\n    println(\"{} {} {}\", numbered[0], numbered[1], numbered[2]);\n    mut steps := 0;\n    s := &mut steps;\n    total := u64[1, 2, 3].into_iter().fold(10, |acc: u64, x: u64| -> u64 { s.* += 1; return acc + x; });\n    println(\"fold {} steps {}\", total, steps);\n    mut items := u64[3, 1, 2];\n    mut keys := 0;\n    k := &mut keys;\n    items.sort_by_key(|x: &u64| -> u64 { k.* += 1; return 10 - x.*; });\n    println(\"{} keys {}\", items, keys);\n    items.sort_by(ascending);\n    println(items);\n    items.sort_by(|x: &u64, y: &u64| -> bool y.* < x.*);\n    println(items);\n    mut mapped := 0;\n    m := &mut mapped;\n    start: u64? = Some(4);\n    doubled := start.map(|x: u64| -> u64 { m.* += 1; return x * 2; });\n    println(\"{} {}\", doubled ?? 0, mapped);\n}\n",
+    "source": "use vecs;\nuse core;\nfn ascending(a: &u64, b: &u64) -> bool { return a.* < b.*; }\nfn main() {\n    nums := u64[3, 8, 5, 12];\n    mut counted := 0;\n    c := &mut counted;\n    println(\"count {} tested {}\", nums.iter().filter(|x: &&u64| -> bool { c.* += 1; return x.*.* % 2 == 0; }).count(), counted);\n    mut anyed := 0;\n    a := &mut anyed;\n    println(\"any {} tested {}\", nums.iter().any(|x: &u64| -> bool { a.* += 1; return x.* > 6; }), anyed);\n    mut alled := 0;\n    l := &mut alled;\n    println(\"all {} tested {}\", nums.iter().all(|x: &u64| -> bool { l.* += 1; return x.* < 10; }), alled);\n    mut found := 0;\n    f := &mut found;\n    println(\"position {} tested {}\", nums.iter().position(|x: &&u64| -> bool { f.* += 1; return x.*.* == 5; }) ?? 99, found);\n    mut toggle := 0;\n    kept := u64[1, 2, 3, 4, 5, 6].into_iter().filter(|x: &u64| -> bool { toggle += 1; return toggle % 2 == 1; }).collect();\n    println(kept);\n    mut index := 0;\n    numbered := string[\"a\", \"b\", \"c\"].into_iter().map(|w: string| -> string { index += 1; return f\"{w}{index}\"; }).collect();\n    println(\"{} {} {}\", numbered[0], numbered[1], numbered[2]);\n    mut steps := 0;\n    s := &mut steps;\n    total := u64[1, 2, 3].into_iter().fold(10, |acc: u64, x: u64| -> u64 { s.* += 1; return acc + x; });\n    println(\"fold {} steps {}\", total, steps);\n    mut items := u64[3, 1, 2];\n    mut keys := 0;\n    k := &mut keys;\n    items.sort_by_key(|x: &u64| -> u64 { k.* += 1; return 10 - x.*; });\n    println(\"{} keys {}\", items, keys);\n    items.sort_by(ascending);\n    println(items);\n    items.sort_by(|x: &u64, y: &u64| -> bool y.* < x.*);\n    println(items);\n    mut mapped := 0;\n    m := &mut mapped;\n    start: u64? = Some(4);\n    doubled := start.map(|x: u64| -> u64 { m.* += 1; return x * 2; });\n    println(\"{} {}\", doubled ?? 0, mapped);\n}\n",
     "stdout": "count 2 tested 4\nany true tested 2\nall false tested 4\nposition 2 tested 3\n[1, 3, 5]\na1 b2 c3\nfold 16 steps 3\n[3, 2, 1] keys 3\n[1, 2, 3]\n[3, 2, 1]\n8 1\n",
     "modules": [
       "lib/vecs.grl",
@@ -6376,7 +6408,7 @@
     "name": "ffi-reject-record-address-plain",
     "source": "module ffi_reject;struct R { a: u32 }extern \"C\" fn c_take(p: CPtr) -> i64;fn main(){mut r := R { a: 1 };mut v: i64 = 0;unsafe { v = c_take(r.cptr()); }}",
     "reject": true,
-    "diagnostic": "cptr takes the address of an `@c struct`; a Grail record has no C layout",
+    "diagnostic": "cptr takes the address of an `$c struct`; a Grail record has no C layout",
     "note": "only an extern \"C\" record has bytes a C function can read at the pointer"
   },
   {
@@ -6559,7 +6591,7 @@
     "name": "ffi-reject-record-out-plain",
     "source": "module ffi_reject;struct R { a: u32 }extern \"C\" fn c_fill(p: &mut R) -> i64;fn main(){}",
     "reject": true,
-    "diagnostic": "an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or `@c struct`",
+    "diagnostic": "an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or `$c struct`",
     "note": "only extern records have the C layout a callee can write"
   },
   {
@@ -6938,7 +6970,7 @@
       "lib/default.grl"
     ],
     "reject": true,
-    "diagnostic": "`@derive(Default)` on `Mode`: an enum has no declared default variant"
+    "diagnostic": "`$derive(Default)` on `Mode`: an enum has no declared default variant"
   },
   {
     "name": "comptime-tail-expressions",
@@ -7714,11 +7746,10 @@
     "note": "S5: a static whose compile-time initialiser reads itself is a cycle"
   },
   {
-    "name": "static-float-not-built",
-    "source": "static F: f64 = 1.5;\nfn main() -> u64 {\n    return 0;\n}\n",
-    "reject": true,
-    "diagnostic": "a float static is not built yet",
-    "note": "floats are not a baked type yet; a const serves"
+    "name": "static-float-scalar-built",
+    "source": "static F: f64 = 1.5;\nfn main() {\n    println(F);\n}\n",
+    "note": "Round 2 float statics (scalar slice): a scalar f64 static bakes; a float inside a record or vector is still refused (see float-static-in-record-refused)",
+    "stdout": "1.5\n"
   },
   {
     "name": "static-baked-record-table",
@@ -7744,7 +7775,7 @@
     "name": "static-enum-not-built",
     "source": "enum E {\n    A,\n    B(u64)\n}\nstatic X: E = comptime make();\nfn make() -> E {\n    return E::A;\n}\nfn main() -> u64 {\n    return 0;\n}\n",
     "reject": true,
-    "diagnostic": "an enum or a generic record is not one of them yet",
+    "diagnostic": "is not one of them yet",
     "note": "enums are data but not baked yet"
   },
   {
@@ -9760,8 +9791,8 @@
     "note": "`@strict` on a function makes only that function's obligations errors"
   },
   {
-    "name": "refinement-strict-module-proved",
-    "source": "module m;\n@strict;\n\nstruct Ray {\n    t_max: f32 requires t_max > 0.0\n}\n\nfn mark(t: f32) -> f32 {\n    return t;\n}\n\nfn main() -> u64 {\n    t := mark(1.5);\n    if t > 0.0 {\n        r := Ray { t_max: t };\n        println(r.t_max);\n    }\n    return 0;\n}\n",
+    "name": "refinement-strict-decl-proved",
+    "source": "module m;\n\nstruct Ray {\n    t_max: f32 requires t_max > 0.0\n}\n\n$strict\nfn mark(t: f32) -> f32 {\n    return t;\n}\n\n$strict\nfn main() -> u64 {\n    t := mark(1.5);\n    if t > 0.0 {\n        r := Ray { t_max: t };\n        println(r.t_max);\n    }\n    return 0;\n}\n",
     "stdout": "1.5\n",
     "targets": [
       "x86_64",
@@ -9771,7 +9802,14 @@
     "backends": [
       "native"
     ],
-    "note": "`@strict;` makes the whole module strict, and a proved field obligation passes"
+    "note": "`$strict` on a declaration makes its refinement obligations compile errors, and a proved field obligation passes"
+  },
+  {
+    "name": "strict-module-form-removed",
+    "source": "$strict;\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "the module-wide `$strict;` form was removed",
+    "note": "Round 2: strict is per-declaration (`$strict`) or per-build (`--strict-refinements`); the module spelling is deleted"
   },
   {
     "name": "refinement-strict-field-unproved",
@@ -10116,13 +10154,13 @@
     "name": "effects-no-alloc-push-refused",
     "source": "@no_alloc\nfn grow(v: &mut u64[]) {\n    v.push(1);\n}\nfn main() -> u64 { mut v := u64[]; grow(&mut v); return 0; }\n",
     "reject": true,
-    "diagnostic": "`@no_alloc` function `grow` performs a heap allocation: it calls grow -> rt_push -> rt_push_slow -> rt_grow"
+    "diagnostic": "`$no_alloc` function `grow` performs a heap allocation: it calls grow -> rt_push -> rt_push_slow -> rt_grow"
   },
   {
     "name": "effects-no-alloc-chain-refused",
     "source": "fn helper() -> u64[] {\n    return u64[1, 2];\n}\nfn middle() -> u64 {\n    return helper().len();\n}\n@no_alloc\nfn top() -> u64 {\n    return middle();\n}\nfn main() -> u64 { println(top()); return 0; }\n",
     "reject": true,
-    "diagnostic": "`@no_alloc` function `top` performs a heap allocation: it calls top -> middle -> helper"
+    "diagnostic": "`$no_alloc` function `top` performs a heap allocation: it calls top -> middle -> helper"
   },
   {
     "name": "effects-whole-bytes",
@@ -10138,13 +10176,13 @@
     "name": "effects-whole-subrange-refused",
     "source": "@no_panic fn bad(v: &str, n: u64) -> u64 { v.bytes()[..n].len() }\nfn main() { println(bad(\"a\", 2)); }\n",
     "reject": true,
-    "diagnostic": "`@no_panic` function `bad` can fail: it calls bad -> rt_slice_into"
+    "diagnostic": "`$no_panic` function `bad` can fail: it calls bad -> rt_slice_into"
   },
   {
     "name": "effects-whole-boundary-refused",
     "source": "@no_panic fn bad(v: &str) -> u64 { v[..1].len() }\nfn main() { println(bad(\"\u00e9\")); }\n",
     "reject": true,
-    "diagnostic": "`@no_panic` function `bad` can fail: it calls bad -> rt_str_slice_into"
+    "diagnostic": "`$no_panic` function `bad` can fail: it calls bad -> rt_str_slice_into"
   },
   {
     "name": "effects-u64-max-left",
@@ -10161,7 +10199,7 @@
     "name": "effects-u64-signed-left",
     "source": "@no_panic fn f(n: i64) -> i64 { i64::MAX - n } fn main() { println(f(-1)); }\n",
     "reject": true,
-    "diagnostic": "`@no_panic` function `f` can fail"
+    "diagnostic": "`$no_panic` function `f` can fail"
   },
   {
     "name": "effects-errno-predicate",
@@ -10214,7 +10252,7 @@
     "source": "@derive(Error)\nenum Fault { Empty }\nfn parse(n: u64) -> Fault!u64 { if n == 0 { return Fault::Empty; } n }\n@no_alloc fn forward(n: u64) -> !u64 { parse(n)? }\nfn main() { println(forward(0) ?? 7); }\n",
     "reject": true,
     "diagnostic": [
-      "`@no_alloc`",
+      "`$no_alloc`",
       "erasing a failure into `!T` allocates"
     ]
   },
@@ -10291,13 +10329,13 @@
     "name": "effects-no-panic-index-refused",
     "source": "@no_panic\nfn at(v: &u64[], i: u64) -> u64 {\n    return v[i];\n}\nfn main() -> u64 { v := u64[1]; println(at(&v, 0)); return 0; }\n",
     "reject": true,
-    "diagnostic": "`@no_panic` function `at` can fail: it calls at -> rt_slot"
+    "diagnostic": "`$no_panic` function `at` can fail: it calls at -> rt_slot"
   },
   {
     "name": "effects-no-panic-unwrap-refused",
     "source": "@no_panic\nfn first(x: u64?) -> u64 {\n    return x.expect(\"x is present\");\n}\nfn main() -> u64 { println(first(Some(3))); return 0; }\n",
     "reject": true,
-    "diagnostic": "`@no_panic` function `first` can fail",
+    "diagnostic": "`$no_panic` function `first` can fail",
     "modules": [
       "lib/core.grl"
     ]
@@ -10306,19 +10344,19 @@
     "name": "effects-no-panic-overflow-refused",
     "source": "@no_panic\nfn add(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn main() -> u64 { println(add(1, 2)); return 0; }\n",
     "reject": true,
-    "diagnostic": "`@no_panic` function `add` can fail"
+    "diagnostic": "`$no_panic` function `add` can fail"
   },
   {
     "name": "effects-no-panic-unproved-refinement-refused",
     "source": "fn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n@no_panic\nfn careless(v: &u64[], i: u64) -> u64 {\n    return get(v, i);\n}\nfn main() -> u64 { v := u64[1, 2]; println(careless(&v, 1)); return 0; }\n",
     "reject": true,
-    "diagnostic": "`@no_panic` function `careless` can fail: it calls careless -> get"
+    "diagnostic": "`$no_panic` function `careless` can fail: it calls careless -> get"
   },
   {
     "name": "effects-bounded-unprovable-refused",
     "source": "fn spin(n: u64) -> u64 {\n    mut i := 0;\n    @bounded(8)\n    while i != n {\n        i += 1;\n    }\n    return i;\n}\nfn main() -> u64 { println(spin(3)); return 0; }\n",
     "reject": true,
-    "diagnostic": "cannot prove `@bounded(8)`"
+    "diagnostic": "cannot prove `$bounded(8)`"
   },
   {
     "name": "dyn-borrowed-objects",
@@ -10579,7 +10617,7 @@
     "source": "interface Store {\n    fn put(&self, v: u64) -> u64;\n}\nstruct Loud { n: u64 }\nimpl Store for Loud {\n    fn put(&self, v: u64) -> u64 {\n        mut b := u64[];\n        b.push(v);\n        return b.len();\n    }\n}\n@no_alloc\nfn store_one<S: Store>(s: &S, v: u64) -> u64 {\n    return s.put(v);\n}\nfn main() -> u64 {\n    l := Loud { n: 3 };\n    println(\"{}\", store_one<Loud>(&l, 4));\n    return 0;\n}\n",
     "reject": true,
     "diagnostic": [
-      "`@no_alloc` function `store_one<Loud>` performs a heap allocation",
+      "`$no_alloc` function `store_one<Loud>` performs a heap allocation",
       "it calls store_one<Loud> -> put -> rt_new -> rt_alloc"
     ],
     "note": "the claim on a generic is the obligation and each emitted instance has to prove it: before per-instance records this allocating instantiation was accepted, because the claim sat on the template's symbol and the template has no body. The refusal names the instance"
@@ -10589,7 +10627,7 @@
     "source": "interface Speak {\n    fn speak(&self) -> u64;\n}\nstruct Talker { fd: u64 }\nimpl Speak for Talker {\n    fn speak(&self) -> u64 {\n        return self.fd;\n    }\n}\nimpl Drop for Talker {\n    fn drop(&mut self) {\n        mut b := u64[];\n        b.push(self.fd);\n        println(\"dropped {}\", b.len());\n    }\n}\n@no_alloc\nfn sink(s: ^dyn Speak) -> u64 {\n    return 0;\n}\nfn main() -> u64 {\n    s: ^dyn Speak = ^Talker { fd: 7 };\n    println(\"{}\", sink(s));\n    return 0;\n}\n",
     "reject": true,
     "diagnostic": [
-      "`@no_alloc` function `sink` performs a heap allocation",
+      "`$no_alloc` function `sink` performs a heap allocation",
       " -> drop -> rt_new -> rt_alloc"
     ],
     "note": "dropping a `dyn` value runs the vtable's drop slot; the compiler built that vtable from recorded entries, so the slot is resolved to the concrete drop helper and the user `Drop` that allocates is found - the old text scan stopped at `call *%rax`"
@@ -10626,7 +10664,7 @@
     "name": "fx-effects-indirect-call-refused",
     "source": "@no_alloc\nfn apply_step(f: &Fn(u64) -> u64, x: u64) -> u64 {\n    return f(x);\n}\nfn main() -> u64 {\n    g := |x: u64| -> u64 x + 1;\n    println(\"{}\", apply_step(&g, 4));\n    return 0;\n}\n",
     "reject": true,
-    "diagnostic": "`@no_alloc` function `apply_step` performs a heap allocation: it makes an indirect call the compiler cannot follow",
+    "diagnostic": "`$no_alloc` function `apply_step` performs a heap allocation: it makes an indirect call the compiler cannot follow",
     "note": "a call through a callable type that states no invocation bound (here a borrowed `&Fn`) names nothing, so it counts as both allocating and failing; the refusal points at the call and says why"
   },
   {
@@ -10656,7 +10694,7 @@
       "tests/interfaces/fx_eff_plain.grl"
     ],
     "reject": true,
-    "diagnostic": "`@no_alloc` function `mine` performs a heap allocation",
+    "diagnostic": "`$no_alloc` function `mine` performs a heap allocation",
     "note": "no claim in the definition module means no `effects` row for it, so an importer cannot trust the callee and its own claim is refused; `fx-effects-interface-proof` is the half where the row is present, and `tools/interface-test.mjs` asserts both the row's presence and that a removed row is refused by the manifest"
   },
   {
@@ -10994,7 +11032,7 @@
     "source": "interface Shape {\n    fn area(&self) -> u64;\n    fn grow(&mut self, by: u64);\n}\nstruct Sq {\n    side: u64,\n}\nimpl Shape for Sq {\n    fn area(&self) -> u64 {\n        return self.side * self.side;\n    }\n    fn grow(&mut self, by: u64) {\n        self.side = self.side + by;\n        return;\n    }\n}\nextern \"C\" fn c_grow(p: &mut dyn Shape, by: u64) {\n    p.grow(by);\n}\nfn main() {\n    mut q := Sq { side: 2 };\n    unsafe {\n        c_grow(&mut q, 1);\n    }\n    println(\"{}\", q.side);\n}\n",
     "reject": true,
     "diagnostic": [
-      "an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or `@c struct`"
+      "an extern C out-parameter must be &mut a handle, CPtr, CMutPtr or `$c struct`"
     ],
     "note": "a shared `&dyn I` is admitted as the C `const DynPair *` (dynf-pair-c-boundary), but the other two-word shapes are still refused: `&mut dyn I` would mean C writes a 16-byte pair, which is not part of the ABI, and every other reference parameter is an out-parameter and must be `&mut` a handle, `CPtr`, `CMutPtr` or an `extern \"C\"` record. Pinned so admitting one of them later is a decision with a test to update"
   },
@@ -12176,7 +12214,7 @@
   },
   {
     "name": "utf8-validated-string-operations",
-    "source": "use utf8;\nuse core;\nuse strings;\n\n// `string` is validated UTF-8 by the language. `utf8` keeps the checked byte -> text gates and\n// the character-level operations that refuse instead of trapping or substituting.\nfn main(){\n    good := utf8::from_bytes(\"g\\u{e4}ns\").expect(\"from_bytes succeeds\");\n    println(good.len());\n    println(good.char_count());\n    println(good);\n    match utf8::from_bytes(\"ab\") {\n        e: utf8::Error => { println(e.show()); },\n        v: string => { println(v); }\n    }\n    mut broken := u8[];\n    broken.push(97);\n    broken.push(197);\n    broken.push(44);\n    match utf8::from_bytes(broken) {\n        e: utf8::Error => { println(e.show()); },\n        v: string => { println(v); }\n    }\n    view := utf8::valid_view(b\"g\\xc3\\xa4ns\").expect(\"valid_view succeeds\");\n    println(view);\n    // slices at character boundaries, and one that is not\n    left := utf8::slice_chars(&good, 0, 1).expect(\"slice_chars succeeds\");\n    println(left);\n    match utf8::slice_chars(&good, 1, 2) {\n        e: utf8::Error => { println(e.show()); },\n        v: string => { println(v); }\n    }\n    whole := utf8::slice_chars(&good, 0, good.len()).expect(\"slice_chars succeeds\");\n    println(whole == good);\n    // concatenation and replacement preserve the invariant\n    joined := left + good;\n    println(joined);\n    replaced := good.replace(left, \"x\");\n    println(replaced);\n    println(joined == joined.to_string());\n    // ASCII case mapping is total, anything else is refused by code point\n    println(utf8::to_upper(\"Hello\").expect(\"to_upper succeeds\"));\n    println(\"Hello\".text().to_ascii_lower());\n    match utf8::to_upper(&good) {\n        e: utf8::Error => { println(e.show()); },\n        v: string => { println(v); }\n    }\n    // every code point of valid text decodes: no U+FFFD substitution can occur\n    mut codepoints := u64[];\n    for c in good.chars() {\n        codepoints.push(c.u64());\n    }\n    println(codepoints.len());\n    println(codepoints[1]);\n    // the view is the bytes, not a copy\n    raw := good.bytes();\n    println(raw.len());\n    println(raw.is_utf8());\n    // the unchecked hatch, used where the bytes are known good\n    mut hatched := \"\".to_string();\n    unsafe {\n        hatched = b\"safe\".copy().into_text_unchecked();\n    }\n    println(hatched);\n    println(\"done\");\n}\n",
+    "source": "use utf8;\nuse core;\nuse strings;\n\n// `string` is validated UTF-8 by the language. `utf8` keeps the checked byte -> text gates and\n// the character-level operations that refuse instead of trapping or substituting.\nfn main(){\n    good := utf8::from_bytes(\"g\\u{e4}ns\").expect(\"from_bytes succeeds\");\n    println(good.len());\n    println(good.char_count());\n    println(good);\n    match utf8::from_bytes(\"ab\") {\n        e: utf8::Error => { println(e.show()); },\n        v: string => { println(v); }\n    }\n    mut broken := u8[];\n    broken.push(97);\n    broken.push(197);\n    broken.push(44);\n    match utf8::from_bytes(broken) {\n        e: utf8::Error => { println(e.show()); },\n        v: string => { println(v); }\n    }\n    view := strings::validate(b\"g\\xc3\\xa4ns\").expect(\"validate succeeds\");\n    println(view);\n    // slices at character boundaries, and one that is not\n    left := utf8::slice_chars(&good, 0, 1).expect(\"slice_chars succeeds\");\n    println(left);\n    match utf8::slice_chars(&good, 1, 2) {\n        e: utf8::Error => { println(e.show()); },\n        v: string => { println(v); }\n    }\n    whole := utf8::slice_chars(&good, 0, good.len()).expect(\"slice_chars succeeds\");\n    println(whole == good);\n    // concatenation and replacement preserve the invariant\n    joined := left + good;\n    println(joined);\n    replaced := good.replace(left, \"x\");\n    println(replaced);\n    println(joined == joined.to_string());\n    // ASCII case mapping is total, anything else is refused by code point\n    println(utf8::to_upper(\"Hello\").expect(\"to_upper succeeds\"));\n    println(\"Hello\".text().to_ascii_lower());\n    match utf8::to_upper(&good) {\n        e: utf8::Error => { println(e.show()); },\n        v: string => { println(v); }\n    }\n    // every code point of valid text decodes: no U+FFFD substitution can occur\n    mut codepoints := u64[];\n    for c in good.chars() {\n        codepoints.push(c.u64());\n    }\n    println(codepoints.len());\n    println(codepoints[1]);\n    // the view is the bytes, not a copy\n    raw := good.bytes();\n    println(raw.len());\n    println(raw.is_utf8());\n    // the unchecked hatch, used where the bytes are known good\n    mut hatched := \"\".to_string();\n    unsafe {\n        hatched = b\"safe\".copy().into_text_unchecked();\n    }\n    println(hatched);\n    println(\"done\");\n}\n",
     "modules": [
       "lib/utf8.grl",
       "lib/strings.grl",
@@ -12997,7 +13035,7 @@
   },
   {
     "name": "resgen-stdlib-result-boundary",
-    "source": "module resgen;\nuse core;\nuse fs;\n\nfn size(path: &[u8]) -> fs::Error!u64 {\n    data := fs::read(path)?;\n    return data.len();\n}\nfn describe(path: &[u8]) -> u8[] {\n    match size(path) {\n        n: u64 => { return format(\"read {} bytes\", n).copy(); },\n        e: fs::Error => { return e.show().copy(); }\n    }\n}\nfn main() {\n    println(\"{}\", describe(\"definitely-missing.txt\"));\n    println(\"{}\", describe(\"no/such/dir/file.txt\"));\n}\n",
+    "source": "module resgen;\nuse core;\nuse fs;\n\nfn size(path: &[u8]) -> fs::Error!u64 {\n    data := fs::read(path)?;\n    return data.len();\n}\nfn describe(path: &[u8]) -> u8[] {\n    match size(path) {\n        n: u64 => { return f\"read {n} bytes\".copy(); },\n        e: fs::Error => { return e.show().copy(); }\n    }\n}\nfn main() {\n    println(\"{}\", describe(\"definitely-missing.txt\"));\n    println(\"{}\", describe(\"no/such/dir/file.txt\"));\n}\n",
     "modules": [
       "lib/core.grl",
       "lib/fs.grl"
@@ -13982,7 +14020,7 @@
     "name": "error-message-no-alloc",
     "source": "@no_alloc fn bad(s: string) -> error { return error(s); }\nfn main() { println(bad(\"oops\").message()); }\n",
     "reject": true,
-    "diagnostic": "`@no_alloc` function `bad` performs a heap allocation"
+    "diagnostic": "`$no_alloc` function `bad` performs a heap allocation"
   },
   {
     "name": "error-message-no-tables",
@@ -14435,7 +14473,7 @@
   },
   {
     "name": "refinement-argument-plus-constant",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    while i + 1 < v.len() {\n        t += get(&v, i + 1);\n        i += 1;\n    }\n    println(t);\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    while i + 1 < v.len() {\n        t += get(&v, i + 1);\n        i += 1;\n    }\n    println(t);\n}\n",
     "stdout": "5\n",
     "targets": [
       "x86_64",
@@ -14449,7 +14487,7 @@
   },
   {
     "name": "refinement-argument-minus-constant",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    for i in v.len() {\n        if i > 0 {\n            println(get(&v, i - 1));\n        }\n    }\n    n := v.len();\n    mut k := 0;\n    while k < n {\n        println(get(&v, k));\n        k += 1;\n    }\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    for i in v.len() {\n        if i > 0 {\n            println(get(&v, i - 1));\n        }\n    }\n    n := v.len();\n    mut k := 0;\n    while k < n {\n        println(get(&v, k));\n        k += 1;\n    }\n}\n",
     "stdout": "1\n2\n1\n2\n3\n",
     "targets": [
       "x86_64",
@@ -14463,7 +14501,7 @@
   },
   {
     "name": "refinement-argument-length-minus-constant",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    if v.len() > 0 {\n        println(get(&v, v.len() - 1));\n    }\n    if 0 < v.len() {\n        println(get(&v, 0));\n    }\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    if v.len() > 0 {\n        println(get(&v, v.len() - 1));\n    }\n    if 0 < v.len() {\n        println(get(&v, 0));\n    }\n}\n",
     "stdout": "3\n1\n",
     "targets": [
       "x86_64",
@@ -14477,7 +14515,7 @@
   },
   {
     "name": "refinement-field-path-proved",
-    "source": "@strict;\nstruct Cur { items: u64[], at: u64 }\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn peek(c: &Cur) -> u64 {\n    if c.at < c.items.len() {\n        return get(&c.items, c.at);\n    }\n    return 0;\n}\nfn main() {\n    c := Cur { items: u64[4, 5], at: 1 };\n    println(peek(&c));\n}\n",
+    "source": "struct Cur { items: u64[], at: u64 }\n$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn peek(c: &Cur) -> u64 {\n    if c.at < c.items.len() {\n        return get(&c.items, c.at);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    c := Cur { items: u64[4, 5], at: 1 };\n    println(peek(&c));\n}\n",
     "stdout": "5\n",
     "targets": [
       "x86_64",
@@ -14491,7 +14529,7 @@
   },
   {
     "name": "refinement-field-path-local-record",
-    "source": "@strict;\nstruct Cur { items: u64[], at: u64 }\nfn lt(i: u64, n: u64 requires i < n) -> u64 {\n    return i;\n}\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    c := Cur { items: u64[4, 5], at: 1 };\n    n := 9;\n    if c.at < n {\n        println(lt(c.at, n));\n    }\n    if c.at < c.items.len() {\n        println(get(&c.items, c.at));\n    }\n}\n",
+    "source": "struct Cur { items: u64[], at: u64 }\n$strict\nfn lt(i: u64, n: u64 requires i < n) -> u64 {\n    return i;\n}\n$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    c := Cur { items: u64[4, 5], at: 1 };\n    n := 9;\n    if c.at < n {\n        println(lt(c.at, n));\n    }\n    if c.at < c.items.len() {\n        println(get(&c.items, c.at));\n    }\n}\n",
     "stdout": "1\n5\n",
     "targets": [
       "x86_64",
@@ -14505,7 +14543,7 @@
   },
   {
     "name": "refinement-field-path-mutable-root-unproved",
-    "source": "@strict;\nstruct Cur { items: u64[], at: u64 }\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn bump(c: &mut Cur) -> u64 {\n    if c.at < c.items.len() {\n        c.at += 5;\n        return get(&c.items, c.at);\n    }\n    return 0;\n}\nfn main() {\n    mut c := Cur { items: u64[4, 5], at: 1 };\n    println(bump(&mut c));\n    if c.at < c.items.len() {\n        c.at = 9;\n        println(get(&c.items, c.at));\n    }\n}\n",
+    "source": "struct Cur { items: u64[], at: u64 }\n$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn bump(c: &mut Cur) -> u64 {\n    if c.at < c.items.len() {\n        c.at += 5;\n        return get(&c.items, c.at);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    mut c := Cur { items: u64[4, 5], at: 1 };\n    println(bump(&mut c));\n    if c.at < c.items.len() {\n        c.at = 9;\n        println(get(&c.items, c.at));\n    }\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`",
@@ -14540,7 +14578,7 @@
     "source": "@no_panic\nfn span(lo: u64, hi: u64) -> u64 {\n    return hi - lo;\n}\nfn main() {\n    println(span(2, 9));\n}\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `span` can fail"
+      "`$no_panic` function `span` can fail"
     ],
     "targets": [
       "x86_64",
@@ -14554,14 +14592,14 @@
   },
   {
     "name": "record-default-text",
-    "source": "struct P { x: u64, name: string }\nstruct Line { from: P, to: P, tags: string[], w: f64, ok: bool }\nstruct Unit {}\nenum E { A, B(u64) }\nfn main() {\n    p := P { x: 1, name: \"a\".text() };\n    println(\"{}\", p);\n    println(p);\n    t := (1, \"x\".text());\n    println(t);\n    l := Line { from: P { x: 0, name: \"o\".text() }, to: p, tags: [\"k\".text()], w: 1.5, ok: true };\n    println(l);\n    s := format(\"<{}>\", l.from);\n    println(s);\n    println(Unit {});\n    println([P { x: 7, name: \"v\".text() }].len());\n}\n",
+    "source": "struct P { x: u64, name: string }\nstruct Line { from: P, to: P, tags: string[], w: f64, ok: bool }\nstruct Unit {}\nenum E { A, B(u64) }\nfn main() {\n    p := P { x: 1, name: \"a\".text() };\n    println(\"{}\", p);\n    println(p);\n    t := (1, \"x\".text());\n    println(t);\n    l := Line { from: P { x: 0, name: \"o\".text() }, to: p, tags: [\"k\".text()], w: 1.5, ok: true };\n    println(l);\n    s := f\"<{l.from}>\";\n    println(s);\n    println(Unit {});\n    println([P { x: 7, name: \"v\".text() }].len());\n}\n",
     "stdout": "P { x: 1, name: \"a\" }\nP { x: 1, name: \"a\" }\n(1, \"x\")\nLine { from: P { x: 0, name: \"o\" }, to: P { x: 1, name: \"a\" }, tags: [\"k\"], w: 1.5, ok: true }\n<P { x: 0, name: \"o\" }>\nUnit\n1\n",
     "targets": [
       "x86_64",
       "aarch64",
       "riscv64"
     ],
-    "note": "a record with no `show` prints its name and fields in declaration order, a tuple prints as it is written, nested records and vectors inside; `format` takes the same form"
+    "note": "a record with no `show` prints its name and fields in declaration order, a tuple prints as it is written, nested records and vectors inside; an f-string takes the same form"
   },
   {
     "name": "format-named-capture-with-args",
@@ -14579,14 +14617,14 @@
   },
   {
     "name": "print-lone-literal-braces-are-text",
-    "source": "fn main() {\n    println(\"{braces} are text here\");\n    s := format(\"{}{{x}}\", 1);\n    println(s);\n}\n",
+    "source": "fn main() {\n    println(\"{braces} are text here\");\n    s := f\"{1}{{x}}\";\n    println(s);\n}\n",
     "stdout": "{braces} are text here\n1{x}\n",
     "targets": [
       "x86_64",
       "aarch64",
       "riscv64"
     ],
-    "note": "braces around a word that is no binding in scope are text in a lone literal, and `{{x}}` is `{x}` in a format string"
+    "note": "braces around a word that is no binding in scope are text in a lone literal, and `{{x}}` is `{x}` in an interpolated string"
   },
   {
     "name": "closure-result-inferred-from-expression",
@@ -15846,7 +15884,7 @@
   },
   {
     "name": "refinement-wrap-opaque-term-matches",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    while i + 1 < v.len() {\n        t += get(&v, i + 1);\n        i += 1;\n    }\n    println(t);\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    while i + 1 < v.len() {\n        t += get(&v, i + 1);\n        i += 1;\n    }\n    println(t);\n}\n",
     "stdout": "5\n",
     "targets": [
       "x86_64",
@@ -15860,7 +15898,7 @@
   },
   {
     "name": "refinement-wrap-opaque-term-matches-verify-facts",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    while i + 1 < v.len() {\n        t += get(&v, i + 1);\n        i += 1;\n    }\n    println(t);\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    while i + 1 < v.len() {\n        t += get(&v, i + 1);\n        i += 1;\n    }\n    println(t);\n}\n",
     "stdout": "5\n",
     "flags": [
       "--verify-facts"
@@ -15875,7 +15913,7 @@
   },
   {
     "name": "refinement-wrap-subtraction-normalised",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut t := 0;\n    for i in v.len() {\n        if i > 0 {\n            t += get(&v, i - 1);\n        }\n    }\n    println(t);\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut t := 0;\n    for i in v.len() {\n        if i > 0 {\n            t += get(&v, i - 1);\n        }\n    }\n    println(t);\n}\n",
     "stdout": "3\n",
     "targets": [
       "x86_64",
@@ -15889,7 +15927,7 @@
   },
   {
     "name": "refinement-wrap-subtraction-normalised-verify-facts",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut t := 0;\n    for i in v.len() {\n        if i > 0 {\n            t += get(&v, i - 1);\n        }\n    }\n    println(t);\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut t := 0;\n    for i in v.len() {\n        if i > 0 {\n            t += get(&v, i - 1);\n        }\n    }\n    println(t);\n}\n",
     "stdout": "3\n",
     "flags": [
       "--verify-facts"
@@ -15904,7 +15942,7 @@
   },
   {
     "name": "refinement-wrap-length-minus-one",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    if v.len() > 0 {\n        println(get(&v, v.len() - 1));\n    }\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    if v.len() > 0 {\n        println(get(&v, v.len() - 1));\n    }\n}\n",
     "stdout": "3\n",
     "targets": [
       "x86_64",
@@ -15918,7 +15956,7 @@
   },
   {
     "name": "refinement-wrap-length-minus-one-verify-facts",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    if v.len() > 0 {\n        println(get(&v, v.len() - 1));\n    }\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    if v.len() > 0 {\n        println(get(&v, v.len() - 1));\n    }\n}\n",
     "stdout": "3\n",
     "flags": [
       "--verify-facts"
@@ -15933,7 +15971,7 @@
   },
   {
     "name": "refinement-wrap-addition-normalised",
-    "source": "@strict;\nfn take_le(a: u64, n: u64 requires a <= n) -> u64 {\n    return n - a;\n}\nfn pick(v: &u64[], i: u64) -> u64 {\n    if i < v.len() {\n        return take_le(i + 1, v.len());\n    }\n    return 99;\n}\nfn main() {\n    v := u64[1, 2, 3];\n    println(pick(&v, 0));\n    println(pick(&v, 18446744073709551615));\n}\n",
+    "source": "$strict\nfn take_le(a: u64, n: u64 requires a <= n) -> u64 {\n    return n - a;\n}\n$strict\nfn pick(v: &u64[], i: u64) -> u64 {\n    if i < v.len() {\n        return take_le(i + 1, v.len());\n    }\n    return 99;\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    println(pick(&v, 0));\n    println(pick(&v, 18446744073709551615));\n}\n",
     "stdout": "2\n99\n",
     "targets": [
       "x86_64",
@@ -15947,7 +15985,7 @@
   },
   {
     "name": "refinement-wrap-addition-normalised-verify-facts",
-    "source": "@strict;\nfn take_le(a: u64, n: u64 requires a <= n) -> u64 {\n    return n - a;\n}\nfn pick(v: &u64[], i: u64) -> u64 {\n    if i < v.len() {\n        return take_le(i + 1, v.len());\n    }\n    return 99;\n}\nfn main() {\n    v := u64[1, 2, 3];\n    println(pick(&v, 0));\n    println(pick(&v, 18446744073709551615));\n}\n",
+    "source": "$strict\nfn take_le(a: u64, n: u64 requires a <= n) -> u64 {\n    return n - a;\n}\n$strict\nfn pick(v: &u64[], i: u64) -> u64 {\n    if i < v.len() {\n        return take_le(i + 1, v.len());\n    }\n    return 99;\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    println(pick(&v, 0));\n    println(pick(&v, 18446744073709551615));\n}\n",
     "stdout": "2\n99\n",
     "flags": [
       "--verify-facts"
@@ -15962,7 +16000,7 @@
   },
   {
     "name": "refinement-wrap-predicate-offset",
-    "source": "@strict;\nfn before(p: u64, n: u64 requires p + 1 < n) -> u64 {\n    return n - p;\n}\nfn main() {\n    n := 10;\n    mut i := 0;\n    mut t := 0;\n    while i + 1 < n {\n        t += before(i, n);\n        i += 1;\n    }\n    for j in n {\n        if j > 0 {\n            if j < n {\n                t += before(j - 1, n);\n            }\n        }\n    }\n    println(t);\n}\n",
+    "source": "$strict\nfn before(p: u64, n: u64 requires p + 1 < n) -> u64 {\n    return n - p;\n}\n$strict\nfn main() {\n    n := 10;\n    mut i := 0;\n    mut t := 0;\n    while i + 1 < n {\n        t += before(i, n);\n        i += 1;\n    }\n    for j in n {\n        if j > 0 {\n            if j < n {\n                t += before(j - 1, n);\n            }\n        }\n    }\n    println(t);\n}\n",
     "stdout": "108\n",
     "targets": [
       "x86_64",
@@ -15976,7 +16014,7 @@
   },
   {
     "name": "refinement-wrap-predicate-offset-verify-facts",
-    "source": "@strict;\nfn before(p: u64, n: u64 requires p + 1 < n) -> u64 {\n    return n - p;\n}\nfn main() {\n    n := 10;\n    mut i := 0;\n    mut t := 0;\n    while i + 1 < n {\n        t += before(i, n);\n        i += 1;\n    }\n    for j in n {\n        if j > 0 {\n            if j < n {\n                t += before(j - 1, n);\n            }\n        }\n    }\n    println(t);\n}\n",
+    "source": "$strict\nfn before(p: u64, n: u64 requires p + 1 < n) -> u64 {\n    return n - p;\n}\n$strict\nfn main() {\n    n := 10;\n    mut i := 0;\n    mut t := 0;\n    while i + 1 < n {\n        t += before(i, n);\n        i += 1;\n    }\n    for j in n {\n        if j > 0 {\n            if j < n {\n                t += before(j - 1, n);\n            }\n        }\n    }\n    println(t);\n}\n",
     "stdout": "108\n",
     "flags": [
       "--verify-facts"
@@ -15991,7 +16029,7 @@
   },
   {
     "name": "refinement-wrap-literal-bound",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\nfn f(i: u64) -> u64 {\n    if i < 10 {\n        return take_lt(i + 5, 20);\n    }\n    return 0;\n}\nfn main() {\n    println(f(3));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\n$strict\nfn f(i: u64) -> u64 {\n    if i < 10 {\n        return take_lt(i + 5, 20);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    println(f(3));\n}\n",
     "stdout": "12\n",
     "targets": [
       "x86_64",
@@ -16005,7 +16043,7 @@
   },
   {
     "name": "refinement-wrap-literal-bound-verify-facts",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\nfn f(i: u64) -> u64 {\n    if i < 10 {\n        return take_lt(i + 5, 20);\n    }\n    return 0;\n}\nfn main() {\n    println(f(3));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\n$strict\nfn f(i: u64) -> u64 {\n    if i < 10 {\n        return take_lt(i + 5, 20);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    println(f(3));\n}\n",
     "stdout": "12\n",
     "flags": [
       "--verify-facts"
@@ -16020,7 +16058,7 @@
   },
   {
     "name": "refinement-wrap-subtraction-unbounded-strict",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn at(v: &u64[], i: u64) -> u64 {\n    if i < v.len() {\n        return get(&v, i - 1);\n    }\n    return 0;\n}\nfn main() {\n    v := u64[1, 2, 3];\n    println(at(&v, 2));\n    println(at(&v, 0));\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn at(v: &u64[], i: u64) -> u64 {\n    if i < v.len() {\n        return get(&v, i - 1);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    println(at(&v, 2));\n    println(at(&v, 0));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -16054,7 +16092,7 @@
   },
   {
     "name": "refinement-wrap-both-sides-offset-strict",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\nfn f(i: u64, n: u64) -> u64 {\n    if i + 1 < n + 1 {\n        return take_lt(i, n);\n    }\n    return 0;\n}\nfn main() {\n    println(f(1, 5));\n    println(f(18446744073709551615, 5));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\n$strict\nfn f(i: u64, n: u64) -> u64 {\n    if i + 1 < n + 1 {\n        return take_lt(i, n);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    println(f(1, 5));\n    println(f(18446744073709551615, 5));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < n`"
@@ -16088,7 +16126,7 @@
   },
   {
     "name": "refinement-wrap-fact-after-assignment-strict",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn f(v: &u64[], start: u64, jump: u64) -> u64 {\n    mut i := start;\n    if i + 1 < v.len() {\n        i = jump;\n        return get(&v, i + 1);\n    }\n    return 0;\n}\nfn main() {\n    v := u64[1, 2, 3];\n    println(f(&v, 0, 0));\n    println(f(&v, 0, 7));\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn f(v: &u64[], start: u64, jump: u64) -> u64 {\n    mut i := start;\n    if i + 1 < v.len() {\n        i = jump;\n        return get(&v, i + 1);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    println(f(&v, 0, 0));\n    println(f(&v, 0, 7));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -16124,7 +16162,7 @@
   },
   {
     "name": "refinement-wrap-loop-write-kills-opaque-strict",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn f(v: &u64[], start: u64) -> u64 {\n    mut i := start;\n    mut t := 0;\n    if i + 1 < v.len() {\n        mut n := 0;\n        while n < 2 {\n            t += get(&v, i + 1);\n            i += 5;\n            n += 1;\n        }\n    }\n    return t;\n}\nfn main() {\n    v := u64[1, 2, 3];\n    println(f(&v, 0));\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn f(v: &u64[], start: u64) -> u64 {\n    mut i := start;\n    mut t := 0;\n    if i + 1 < v.len() {\n        mut n := 0;\n        while n < 2 {\n            t += get(&v, i + 1);\n            i += 5;\n            n += 1;\n        }\n    }\n    return t;\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    println(f(&v, 0));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -16160,7 +16198,7 @@
   },
   {
     "name": "refinement-wrap-guard-settled-after-loop-kill-strict",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\nfn f(start: u64, m: u64, n: u64) -> u64 {\n    mut j := start;\n    mut t := 0;\n    if j < m {\n        while j + 1 < n {\n            t += take_lt(j, n);\n            j = 18446744073709551615;\n        }\n    }\n    return t;\n}\nfn main() {\n    println(f(0, 9, 5));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\n$strict\nfn f(start: u64, m: u64, n: u64) -> u64 {\n    mut j := start;\n    mut t := 0;\n    if j < m {\n        while j + 1 < n {\n            t += take_lt(j, n);\n            j = 18446744073709551615;\n        }\n    }\n    return t;\n}\n$strict\nfn main() {\n    println(f(0, 9, 5));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < n`"
@@ -16194,7 +16232,7 @@
   },
   {
     "name": "refinement-wrap-predicate-offset-in-body-strict",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\nfn before(p: u64, n: u64 requires p + 1 < n) -> u64 {\n    return take_lt(p, n);\n}\nfn main() {\n    println(before(1, 5));\n    println(before(18446744073709551615, 5));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\n$strict\nfn before(p: u64, n: u64 requires p + 1 < n) -> u64 {\n    return take_lt(p, n);\n}\n$strict\nfn main() {\n    println(before(1, 5));\n    println(before(18446744073709551615, 5));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < n`"
@@ -16228,7 +16266,7 @@
   },
   {
     "name": "refinement-wrap-length-minus-one-empty-strict",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn last(v: &u64[]) -> u64 {\n    return get(&v, v.len() - 1);\n}\nfn main() {\n    println(last(&u64[1, 2, 3]));\n    e := u64[];\n    println(last(&e));\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn last(v: &u64[]) -> u64 {\n    return get(&v, v.len() - 1);\n}\n$strict\nfn main() {\n    println(last(&u64[1, 2, 3]));\n    e := u64[];\n    println(last(&e));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -16262,7 +16300,7 @@
   },
   {
     "name": "refinement-wrap-argument-and-predicate-offset-strict",
-    "source": "@strict;\nfn before(p: u64, n: u64 requires p + 1 < n) -> u64 {\n    return n - p;\n}\nfn f(i: u64, n: u64) -> u64 {\n    if i < n {\n        return before(i - 1, n);\n    }\n    return 0;\n}\nfn main() {\n    println(f(3, 9));\n}\n",
+    "source": "$strict\nfn before(p: u64, n: u64 requires p + 1 < n) -> u64 {\n    return n - p;\n}\n$strict\nfn f(i: u64, n: u64) -> u64 {\n    if i < n {\n        return before(i - 1, n);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    println(f(3, 9));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `p + 1 < n`"
@@ -16279,7 +16317,7 @@
   },
   {
     "name": "refinement-wrap-sized-offset-strict",
-    "source": "@strict;\nfn lt(a: u32, b: u32 requires a < b) -> u32 {\n    return b - a;\n}\nfn f(a: u32, b: u32) -> u32 {\n    if a < 100 {\n        if a + 1 < b {\n            return lt(a, b);\n        }\n    }\n    return 0;\n}\nfn main() {\n    println(f(3, 9));\n}\n",
+    "source": "$strict\nfn lt(a: u32, b: u32 requires a < b) -> u32 {\n    return b - a;\n}\n$strict\nfn f(a: u32, b: u32) -> u32 {\n    if a < 100 {\n        if a + 1 < b {\n            return lt(a, b);\n        }\n    }\n    return 0;\n}\n$strict\nfn main() {\n    println(f(3, 9));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `a < b`"
@@ -16296,7 +16334,7 @@
   },
   {
     "name": "refinement-wrap-loop-guard-call-strict",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    if i < v.len() {\n        while get(&v, i) != 9 {\n            i += 100;\n        }\n    }\n    println(i);\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    if i < v.len() {\n        while get(&v, i) != 9 {\n            i += 100;\n        }\n    }\n    println(i);\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -16360,7 +16398,7 @@
     "source": "@no_panic fn increment(p: &mut u64) -> u64 {\n    mut n := p.*;\n    if n == u64::MAX { return 0; }\n    n = u64::MAX;\n    n + 1\n}\nfn main() {}\n",
     "reject": true,
     "diagnostic": [
-      "@no_panic",
+      "$no_panic",
       "can fail"
     ]
   },
@@ -16369,7 +16407,7 @@
     "source": "@no_panic fn increment(p: &u64) -> u64 {\n    n := p.*.wrap_u8();\n    if p.* == u64::MAX { return 0; }\n    (n + 1).u64()\n}\nfn main() {}\n",
     "reject": true,
     "diagnostic": [
-      "@no_panic",
+      "$no_panic",
       "can fail"
     ]
   },
@@ -16391,7 +16429,7 @@
     "source": "@no_panic fn inc(x: u64) -> u64 { if x <= u64::MAX { return x + 1; } x }\nfn main() { println(inc(0)); }\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `inc` can fail: it calls inc -> rt_abort"
+      "`$no_panic` function `inc` can fail: it calls inc -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16407,7 +16445,7 @@
     "source": "@no_panic fn inc(x: u64) -> u64 { if x < u64::MAX { return x + 2; } x }\nfn main() { println(inc(0)); }\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `inc` can fail: it calls inc -> rt_abort"
+      "`$no_panic` function `inc` can fail: it calls inc -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16423,7 +16461,7 @@
     "source": "@no_panic fn inc(x: u64) -> u64 { if x != u64::MIN { return x + 1; } x }\nfn main() { println(inc(0)); }\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `inc` can fail: it calls inc -> rt_abort"
+      "`$no_panic` function `inc` can fail: it calls inc -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16439,7 +16477,7 @@
     "source": "@no_panic fn inc(x: u64) -> u64 { if x != u64::MAX - 1 { return x + 1; } x }\nfn main() { println(inc(0)); }\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `inc` can fail: it calls inc -> rt_abort"
+      "`$no_panic` function `inc` can fail: it calls inc -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16455,7 +16493,7 @@
     "source": "@no_panic fn inc(x: u64) -> u64 { mut y := x; if y == u64::MAX { return y; } y = u64::MAX; y + 1 }\nfn main() { println(inc(0)); }\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `inc` can fail: it calls inc -> rt_abort"
+      "`$no_panic` function `inc` can fail: it calls inc -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16471,7 +16509,7 @@
     "source": "@no_panic fn inc(x: u64) -> u64 { mut y := x; if y != u64::MAX { y += 1; return y + 1; } y }\nfn main() { println(inc(0)); }\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `inc` can fail: it calls inc -> rt_abort"
+      "`$no_panic` function `inc` can fail: it calls inc -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16487,7 +16525,7 @@
     "source": "@no_panic fn inc(x: u64) -> u64 { if x < u64::MAX { mut y := x; while y > 0 { y += 1; } return y; } x }\nfn main() { println(inc(0)); }\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `inc` can fail: it calls inc -> rt_abort"
+      "`$no_panic` function `inc` can fail: it calls inc -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16503,7 +16541,7 @@
     "source": "@no_panic fn inc(x: u64) -> u64 { if x < u64::MAX { return x; } x + 1 }\nfn main() { println(inc(0)); }\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `inc` can fail: it calls inc -> rt_abort"
+      "`$no_panic` function `inc` can fail: it calls inc -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16549,7 +16587,7 @@
     "source": "@no_panic\nfn sum(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn main() {\n    println(sum(2, 5));\n}\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `sum` can fail: it calls sum -> rt_abort"
+      "`$no_panic` function `sum` can fail: it calls sum -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16566,7 +16604,7 @@
     "source": "@no_panic\nfn next(i: u64, n: u64 requires i <= n) -> u64 {\n    return i + 1;\n}\nfn main() {\n    println(next(2, 5));\n}\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `next` can fail: it calls next -> rt_abort"
+      "`$no_panic` function `next` can fail: it calls next -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16583,7 +16621,7 @@
     "source": "@no_panic\nfn f(a: u64, b: u64) -> u64 {\n    return a * b;\n}\nfn main() {\n    println(f(2, 5));\n}\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `f` can fail: it calls f -> rt_abort"
+      "`$no_panic` function `f` can fail: it calls f -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16600,7 +16638,7 @@
     "source": "@no_panic\nfn f(a: u64, b: u64) -> u64 {\n    return a ** b;\n}\nfn main() {\n    println(f(2, 5));\n}\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `f` can fail: it calls f -> rt_pow -> rt_abort"
+      "`$no_panic` function `f` can fail: it calls f -> rt_pow -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16617,7 +16655,7 @@
     "source": "@no_panic\nfn f(a: i32, b: i32) -> i32 {\n    return a + b;\n}\nfn main() {\n    println(f(2, 5));\n}\n",
     "reject": true,
     "diagnostic": [
-      "`@no_panic` function `f` can fail: it calls f -> rt_abort"
+      "`$no_panic` function `f` can fail: it calls f -> rt_abort"
     ],
     "targets": [
       "x86_64",
@@ -16645,7 +16683,7 @@
   },
   {
     "name": "refinement-wrap-wrapping-call-opaque-strict",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    i := 0;\n    if i.wrap_add(1) < v.len() {\n        println(get(&v, i.wrap_add(1)));\n    }\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    i := 0;\n    if i.wrap_add(1) < v.len() {\n        println(get(&v, i.wrap_add(1)));\n    }\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -16662,7 +16700,7 @@
   },
   {
     "name": "refinement-wrap-large-offsets-sum",
-    "source": "@strict;\nfn far(p: u64, n: u64 requires p + 999999999999999 < n) -> u64 {\n    return n - p;\n}\nfn f(a: u64, b: u64, c: u64) -> u64 {\n    if a < 5 && a + 999999999999999 <= b && b < c && b + 999999999999999 <= c {\n        return far(a, c);\n    }\n    return 0;\n}\nfn main() {\n    println(f(1, 1000000000000000, 2000000000000001));\n}\n",
+    "source": "$strict\nfn far(p: u64, n: u64 requires p + 999999999999999 < n) -> u64 {\n    return n - p;\n}\n$strict\nfn f(a: u64, b: u64, c: u64) -> u64 {\n    if a < 5 && a + 999999999999999 <= b && b < c && b + 999999999999999 <= c {\n        return far(a, c);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    println(f(1, 1000000000000000, 2000000000000001));\n}\n",
     "stdout": "2000000000000000\n",
     "targets": [
       "x86_64",
@@ -16676,7 +16714,7 @@
   },
   {
     "name": "refinement-wrap-large-offsets-sum-verify-facts",
-    "source": "@strict;\nfn far(p: u64, n: u64 requires p + 999999999999999 < n) -> u64 {\n    return n - p;\n}\nfn f(a: u64, b: u64, c: u64) -> u64 {\n    if a < 5 && a + 999999999999999 <= b && b < c && b + 999999999999999 <= c {\n        return far(a, c);\n    }\n    return 0;\n}\nfn main() {\n    println(f(1, 1000000000000000, 2000000000000001));\n}\n",
+    "source": "$strict\nfn far(p: u64, n: u64 requires p + 999999999999999 < n) -> u64 {\n    return n - p;\n}\n$strict\nfn f(a: u64, b: u64, c: u64) -> u64 {\n    if a < 5 && a + 999999999999999 <= b && b < c && b + 999999999999999 <= c {\n        return far(a, c);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    println(f(1, 1000000000000000, 2000000000000001));\n}\n",
     "stdout": "2000000000000000\n",
     "flags": [
       "--verify-facts"
@@ -16691,7 +16729,7 @@
   },
   {
     "name": "refinement-wrap-large-offsets-exact-strict",
-    "source": "@strict;\nfn far(p: u64, n: u64 requires p + 999999999999999 < n) -> u64 {\n    return n - p;\n}\nfn f(a: u64, b: u64, c: u64) -> u64 {\n    if a < 5 && a + 999999999999999 <= b && b < c && b + 999999999999999 <= c {\n        return far(a, b);\n    }\n    return 0;\n}\nfn main() {\n    println(f(1, 1000000000000000, 2000000000000001));\n}\n",
+    "source": "$strict\nfn far(p: u64, n: u64 requires p + 999999999999999 < n) -> u64 {\n    return n - p;\n}\n$strict\nfn f(a: u64, b: u64, c: u64) -> u64 {\n    if a < 5 && a + 999999999999999 <= b && b < c && b + 999999999999999 <= c {\n        return far(a, b);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    println(f(1, 1000000000000000, 2000000000000001));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `p + 999999999999999 < n`"
@@ -16727,7 +16765,7 @@
   },
   {
     "name": "refinement-disjunction-then-states-nothing-strict",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\nfn f(i: u64, j: u64, n: u64) -> u64 {\n    if i < n || j < n {\n        return take_lt(i, n);\n    } else {\n        return 0;\n    }\n}\nfn main() {\n    println(f(1, 9, 5));\n    println(f(9, 1, 5));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\n$strict\nfn f(i: u64, j: u64, n: u64) -> u64 {\n    if i < n || j < n {\n        return take_lt(i, n);\n    } else {\n        return 0;\n    }\n}\n$strict\nfn main() {\n    println(f(1, 9, 5));\n    println(f(9, 1, 5));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < n`"
@@ -16763,7 +16801,7 @@
   },
   {
     "name": "refinement-disjunction-else-not-read-strict",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\nfn f(i: u64, j: u64, n: u64) -> u64 {\n    if n <= i || n <= j {\n        return 0;\n    } else {\n        return take_lt(i, n);\n    }\n}\nfn main() {\n    println(f(1, 9, 5));\n    println(f(9, 1, 5));\n    println(f(1, 2, 5));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\n$strict\nfn f(i: u64, j: u64, n: u64) -> u64 {\n    if n <= i || n <= j {\n        return 0;\n    } else {\n        return take_lt(i, n);\n    }\n}\n$strict\nfn main() {\n    println(f(1, 9, 5));\n    println(f(9, 1, 5));\n    println(f(1, 2, 5));\n}\n",
     "targets": [
       "x86_64",
       "aarch64",
@@ -16778,7 +16816,7 @@
   },
   {
     "name": "refinement-negated-conjunction-not-read-strict",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\nfn f(i: u64, j: u64, n: u64) -> u64 {\n    if !(i < n && j < n) {\n        return 0;\n    } else {\n        return take_lt(i, n);\n    }\n}\nfn main() {\n    println(f(1, 9, 5));\n    println(f(9, 1, 5));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\n$strict\nfn f(i: u64, j: u64, n: u64) -> u64 {\n    if !(i < n && j < n) {\n        return 0;\n    } else {\n        return take_lt(i, n);\n    }\n}\n$strict\nfn main() {\n    println(f(1, 9, 5));\n    println(f(9, 1, 5));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < n`"
@@ -16795,7 +16833,7 @@
   },
   {
     "name": "refinement-negated-disjunction-not-read-strict",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\nfn f(i: u64, j: u64, n: u64) -> u64 {\n    if !(n <= i || n <= j) {\n        return take_lt(i, n);\n    } else {\n        return 0;\n    }\n}\nfn main() {\n    println(f(1, 9, 5));\n    println(f(9, 1, 5));\n    println(f(1, 2, 5));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 {\n    return n - i;\n}\n$strict\nfn f(i: u64, j: u64, n: u64) -> u64 {\n    if !(n <= i || n <= j) {\n        return take_lt(i, n);\n    } else {\n        return 0;\n    }\n}\n$strict\nfn main() {\n    println(f(1, 9, 5));\n    println(f(9, 1, 5));\n    println(f(1, 2, 5));\n}\n",
     "targets": [
       "x86_64",
       "aarch64",
@@ -16810,7 +16848,7 @@
   },
   {
     "name": "refinement-loop-form-loop-break-strict",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    if i < v.len() {\n        loop {\n            if get(&v, i) == 9 {\n                break;\n            }\n            t += 1;\n            if t == 5 {\n                break;\n            }\n            i += 100;\n        }\n    }\n    println(t);\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    if i < v.len() {\n        loop {\n            if get(&v, i) == 9 {\n                break;\n            }\n            t += 1;\n            if t == 5 {\n                break;\n            }\n            i += 100;\n        }\n    }\n    println(t);\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -16846,7 +16884,7 @@
   },
   {
     "name": "refinement-loop-form-while-let-strict",
-    "source": "use core;\n@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn pick(v: &u64[], i: u64 requires i < v.len()) -> u64? {\n    if v[i] == 9 {\n        return None;\n    }\n    return Some(v[i]);\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    if i < v.len() {\n        while let Some(x) = pick(&v, i) {\n            t += x;\n            i += 100;\n        }\n    }\n    println(t);\n}\n",
+    "source": "use core;\n$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn pick(v: &u64[], i: u64 requires i < v.len()) -> u64? {\n    if v[i] == 9 {\n        return None;\n    }\n    return Some(v[i]);\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    if i < v.len() {\n        while let Some(x) = pick(&v, i) {\n            t += x;\n            i += 100;\n        }\n    }\n    println(t);\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -16882,7 +16920,7 @@
   },
   {
     "name": "refinement-loop-form-iterator-for-strict",
-    "source": "use core;\n@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nstruct Countdown { n: u64 }\nimpl Countdown {\n    fn next(&mut self) -> u64? {\n        if self.n == 0 {\n            return None;\n        }\n        self.n = self.n - 1;\n        return Some(self.n);\n    }\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    mut it := Countdown { n: 3 };\n    if i < v.len() {\n        for x in it {\n            t += get(&v, i) + x;\n            i += 100;\n        }\n    }\n    println(t);\n}\n",
+    "source": "use core;\n$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nstruct Countdown { n: u64 }\nimpl Countdown {\n    fn next(&mut self) -> u64? {\n        if self.n == 0 {\n            return None;\n        }\n        self.n = self.n - 1;\n        return Some(self.n);\n    }\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    mut it := Countdown { n: 3 };\n    if i < v.len() {\n        for x in it {\n            t += get(&v, i) + x;\n            i += 100;\n        }\n    }\n    println(t);\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -16918,7 +16956,7 @@
   },
   {
     "name": "refinement-loop-form-counted-for-strict",
-    "source": "@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    if i < v.len() {\n        for k in 3 {\n            t += get(&v, i) + k;\n            i += 100;\n        }\n    }\n    println(t);\n}\n",
+    "source": "$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    if i < v.len() {\n        for k in 3 {\n            t += get(&v, i) + k;\n            i += 100;\n        }\n    }\n    println(t);\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -16954,7 +16992,7 @@
   },
   {
     "name": "refinement-loop-form-map-for-strict",
-    "source": "use hashmap;\n@strict;\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    mut m := hashmap::with_seed<u64, u64>(1, 2);\n    m.insert(1, 10);\n    m.insert(2, 20);\n    if i < v.len() {\n        for k, val in &m {\n            t += get(&v, i) + k.* + val.*;\n            i += 100;\n        }\n    }\n    println(t);\n}\n",
+    "source": "use hashmap;\n$strict\nfn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {\n    return v[i];\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    mut t := 0;\n    mut m := hashmap::with_seed<u64, u64>(1, 2);\n    m.insert(1, 10);\n    m.insert(2, 20);\n    if i < v.len() {\n        for k, val in &m {\n            t += get(&v, i) + k.* + val.*;\n            i += 100;\n        }\n    }\n    println(t);\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `i < v.len()`"
@@ -17348,7 +17386,7 @@
   },
   {
     "name": "refinement-field-reader-fact",
-    "source": "@strict;\nstruct R {\n    n: u64 requires n > 5\n}\nfn need(k: u64 requires k > 5) -> u64 {\n    return k;\n}\nfn get(r: &R) -> u64 {\n    return need(r.n);\n}\nfn main() {\n    r := R { n: 9 };\n    println(get(&r));\n    println(need(r.n));\n}\n",
+    "source": "struct R {\n    n: u64 requires n > 5\n}\n$strict\nfn need(k: u64 requires k > 5) -> u64 {\n    return k;\n}\n$strict\nfn get(r: &R) -> u64 {\n    return need(r.n);\n}\n$strict\nfn main() {\n    r := R { n: 9 };\n    println(get(&r));\n    println(need(r.n));\n}\n",
     "stdout": "9\n9\n",
     "targets": [
       "x86_64",
@@ -17362,7 +17400,7 @@
   },
   {
     "name": "refinement-field-reader-mut-root",
-    "source": "@strict;\nstruct R {\n    n: u64 requires n > 5\n}\nfn need(k: u64 requires k > 5) -> u64 {\n    return k;\n}\nfn main() {\n    mut r := R { n: 9 };\n    println(need(r.n));\n}\n",
+    "source": "struct R {\n    n: u64 requires n > 5\n}\n$strict\nfn need(k: u64 requires k > 5) -> u64 {\n    return k;\n}\n$strict\nfn main() {\n    mut r := R { n: 9 };\n    println(need(r.n));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `k > 5`"
@@ -17379,7 +17417,7 @@
   },
   {
     "name": "refinement-field-reader-mut-reference",
-    "source": "@strict;\nstruct R {\n    n: u64 requires n > 5\n}\nfn need(k: u64 requires k > 5) -> u64 {\n    return k;\n}\nfn get(r: &mut R) -> u64 {\n    return need(r.n);\n}\nfn main() {\n    mut r := R { n: 9 };\n    println(get(&mut r));\n}\n",
+    "source": "struct R {\n    n: u64 requires n > 5\n}\n$strict\nfn need(k: u64 requires k > 5) -> u64 {\n    return k;\n}\n$strict\nfn get(r: &mut R) -> u64 {\n    return need(r.n);\n}\n$strict\nfn main() {\n    mut r := R { n: 9 };\n    println(get(&mut r));\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `k > 5`"
@@ -18791,7 +18829,7 @@
   {
     "name": "keep-erased-needs-borrow-bound",
     "note": "a kept erased closure says what it may borrow: `Fn<keep>(..)` alone is refused (E6220, property `lifetime`)",
-    "source": "struct H { f: ^Fn() -> u64 }\nfn store(f: keep Fn() -> u64) -> H { return H { f: f }; }\nfn main() {}\n",
+    "source": "struct H { f: ^Fn() -> u64 }\nfn store(f: Fn<keep>() -> u64) -> H { return H { f: f }; }\nfn main() {}\n",
     "reject": true,
     "diagnostic": "error[E6220]: callable property `lifetime` is not satisfied: a kept callback parameter's type must say what its closure may borrow"
   },
@@ -18803,8 +18841,8 @@
   },
   {
     "name": "fstring-hole-reads-sibling-of-assigned-place",
-    "note": "an f-string hole is part of the right side, evaluated before the target's place is borrowed, as `format`'s arguments are: a hole may read a sibling field of the element being assigned (Abundance migration)",
-    "source": "struct L { file: string, want_file: string }\nfn main() {\n    mut v := L[L { file: \"a\".text(), want_file: \"b\".text() }];\n    i: u64 = 0;\n    v[i].file = format(\"{}\", &v[i].want_file);\n    v[i].file = f\"{v[i].want_file}!\";\n    println(v[0].file);\n}\n",
+    "note": "an f-string hole is part of the right side, evaluated before the target's place is borrowed, as call arguments are: a hole may read a sibling field of the element being assigned (Abundance migration)",
+    "source": "struct L { file: string, want_file: string }\nfn main() {\n    mut v := L[L { file: \"a\".text(), want_file: \"b\".text() }];\n    i: u64 = 0;\n    v[i].file = f\"{v[i].want_file}!\";\n    println(v[0].file);\n}\n",
     "stdout": "b!\n"
   },
   {
@@ -19758,7 +19796,7 @@
       "lib/clone.grl"
     ],
     "reject": true,
-    "diagnostic": "`@derive(Clone)` on `Outer`: field `inner` of type `Inner`",
+    "diagnostic": "`$derive(Clone)` on `Outer`: field `inner` of type `Inner`",
     "note": "Unannotated structs move by default."
   },
   {
@@ -19777,7 +19815,7 @@
       "lib/ops.grl"
     ],
     "reject": true,
-    "diagnostic": "`@derive(Eq)` on `Empty`: the type has no fields or variants to derive from"
+    "diagnostic": "`$derive(Eq)` on `Empty`: the type has no fields or variants to derive from"
   },
   {
     "name": "derives-reject-unknown-name",
@@ -19795,7 +19833,7 @@
       "lib/ops.grl"
     ],
     "reject": true,
-    "diagnostic": "`@derive(...)` applies to a struct or an enum"
+    "diagnostic": "`$derive(...)` applies to a struct or an enum"
   },
   {
     "name": "derives-show-derives",
@@ -20046,7 +20084,7 @@
   },
   {
     "name": "array-owned-reassigned-in-a-loop",
-    "source": "fn main() {\n    mut a: [2]string = [\"x\".text(), \"y\".text()];\n    a = [\"p\".text(), \"q\".text()];\n    println(a);\n    for i in 2 {\n        a = [format(\"{}{}\", a[1], i), \"r\".text()];\n    }\n    println(a);\n}\n",
+    "source": "fn main() {\n    mut a: [2]string = [\"x\".text(), \"y\".text()];\n    a = [\"p\".text(), \"q\".text()];\n    println(a);\n    for i in 2 {\n        a = [f\"{a[1]}{i}\", \"r\".text()];\n    }\n    println(a);\n}\n",
     "stdout": "[\"p\", \"q\"]\n[\"r1\", \"r\"]\n",
     "note": "assigning a whole array of owners drops the elements it held; the loop's literal reads the variable while it is built"
   },
@@ -20412,7 +20450,7 @@
   },
   {
     "name": "refinement-field-cross-strict-proved",
-    "source": "@strict;\nstruct P {\n    lo: u64,\n    hi: u64 requires lo <= hi\n}\nfn mk(a: u64, b: u64 requires a <= b) -> P {\n    return P { lo: a, hi: b };\n}\nfn need_le(x: u64, y: u64 requires x <= y) -> u64 {\n    return y - x;\n}\nfn span(p: &P) -> u64 {\n    return need_le(p.lo, p.hi);\n}\nfn main() {\n    p := mk(2, 5);\n    println(span(&p));\n}\n",
+    "source": "struct P {\n    lo: u64,\n    hi: u64 requires lo <= hi\n}\n$strict\nfn mk(a: u64, b: u64 requires a <= b) -> P {\n    return P { lo: a, hi: b };\n}\n$strict\nfn need_le(x: u64, y: u64 requires x <= y) -> u64 {\n    return y - x;\n}\n$strict\nfn span(p: &P) -> u64 {\n    return need_le(p.lo, p.hi);\n}\n$strict\nfn main() {\n    p := mk(2, 5);\n    println(span(&p));\n}\n",
     "stdout": "3\n",
     "targets": [
       "x86_64",
@@ -20423,7 +20461,7 @@
   },
   {
     "name": "refinement-field-cross-strict-unproved",
-    "source": "@strict;\nstruct P {\n    lo: u64,\n    hi: u64 requires lo <= hi\n}\nfn mk(a: u64, b: u64) -> P {\n    return P { lo: a, hi: b };\n}\nfn main() {\n    println(mk(2, 5).hi);\n}\n",
+    "source": "struct P {\n    lo: u64,\n    hi: u64 requires lo <= hi\n}\n$strict\nfn mk(a: u64, b: u64) -> P {\n    return P { lo: a, hi: b };\n}\n$strict\nfn main() {\n    println(mk(2, 5).hi);\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `lo <= hi`"
@@ -20447,7 +20485,7 @@
   },
   {
     "name": "refinement-field-cross-write-strict-refused",
-    "source": "@strict;\nstruct P {\n    lo: u64,\n    hi: u64 requires lo <= hi\n}\nfn main() {\n    mut p := P { lo: 1, hi: 3 };\n    p.hi = 5;\n    println(p.hi);\n}\n",
+    "source": "struct P {\n    lo: u64,\n    hi: u64 requires lo <= hi\n}\n$strict\nfn main() {\n    mut p := P { lo: 1, hi: 3 };\n    p.hi = 5;\n    println(p.hi);\n}\n",
     "reject": true,
     "diagnostic": [
       "cannot prove the refinement `lo <= hi`",
@@ -21106,7 +21144,7 @@
     "note": "A foreign function claimed `@no_block` cannot also be declared `blocking`.",
     "source": "@no_block\nextern \"C\" blocking lib \"c\" fn labs(x: i64) -> i64;\nfn main() {}\n",
     "reject": true,
-    "diagnostic": "a foreign function claimed `@no_block` cannot be declared `blocking`",
+    "diagnostic": "a foreign function claimed `$no_block` cannot be declared `blocking`",
     "targets": [
       "x86_64"
     ]
@@ -21116,7 +21154,7 @@
     "note": "The `nonblocking` modifier on `extern \"C\"` was removed: `@no_block` is the declaration's promise and makes the call bare.",
     "source": "extern \"C\" nonblocking lib \"c\" fn labs(x: i64) -> i64;\nfn main() {}\n",
     "reject": true,
-    "diagnostic": "the `nonblocking` modifier on `extern \"C\"` was removed: write `@no_block` on the declaration",
+    "diagnostic": "the `nonblocking` modifier on `extern \"C\"` was removed: write `$no_block` on the declaration",
     "targets": [
       "x86_64"
     ]
@@ -21141,7 +21179,7 @@
     "note": "A claim covers only the effects it names: `labs` claims `@no_alloc`, so a `@no_panic` caller is still refused through it.",
     "source": "extern \"C\" lib \"c\";\n@no_alloc extern \"C\" fn labs(x: i64) -> i64;\n@no_alloc @no_panic\nfn draw(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\nfn main() {\n    println(draw(-5));\n}\n",
     "reject": true,
-    "diagnostic": "`@no_panic` function `draw` can fail: it calls draw -> labs",
+    "diagnostic": "`$no_panic` function `draw` can fail: it calls draw -> labs",
     "targets": [
       "x86_64"
     ]
@@ -21151,7 +21189,7 @@
     "note": "An unclaimed C function is an unknown callee; the refusal says how to claim its effects.",
     "source": "extern \"C\" lib \"c\" fn labs(x: i64) -> i64;\n@no_alloc\nfn draw(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\nfn main() {\n    println(draw(-5));\n}\n",
     "reject": true,
-    "diagnostic": "if C really does not allocate, write `@no_alloc extern \"C\" fn ...` (a trusted claim, recorded as assumed)",
+    "diagnostic": "if C really does not allocate, write `$no_alloc extern \"C\" fn ...` (a trusted claim, recorded as assumed)",
     "targets": [
       "x86_64"
     ]
@@ -21161,7 +21199,7 @@
     "note": "`@no_block` alone promises only that the call does not block: a `@no_alloc` caller is still refused.",
     "source": "@no_block\nextern \"C\" lib \"c\" fn labs(x: i64) -> i64;\n@no_alloc\nfn draw(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\nfn main() {\n    println(draw(-5));\n}\n",
     "reject": true,
-    "diagnostic": "`@no_alloc` function `draw` performs a heap allocation: it calls draw -> labs",
+    "diagnostic": "`$no_alloc` function `draw` performs a heap allocation: it calls draw -> labs",
     "targets": [
       "x86_64"
     ]
@@ -21181,7 +21219,7 @@
     "note": "`@no_block` and `blocking` contradict each other.",
     "source": "@no_block extern \"C\" blocking lib \"c\" fn labs(x: i64) -> i64;\nfn main() {}\n",
     "reject": true,
-    "diagnostic": "a foreign function claimed `@no_block` cannot be declared `blocking`",
+    "diagnostic": "a foreign function claimed `$no_block` cannot be declared `blocking`",
     "targets": [
       "x86_64"
     ]
@@ -21191,7 +21229,7 @@
     "note": "Without a `@deterministic` claim a C call is an unsafe operation the proof cannot see into.",
     "source": "extern \"C\" lib \"c\" fn labs(x: i64) -> i64;\n@deterministic\nfn step(x: i64) -> i64 {\n    unsafe {\n        return labs(x);\n    }\n}\nfn main() {\n    println(step(-2));\n}\n",
     "reject": true,
-    "diagnostic": "`@deterministic` cannot verify `step`: step -> unsafe code",
+    "diagnostic": "`$deterministic` cannot verify `step`: step -> unsafe code",
     "targets": [
       "x86_64"
     ]
@@ -22043,7 +22081,7 @@
       "lib/core.grl"
     ],
     "reject": true,
-    "diagnostic": "`@no_block` function `nap` can block: it calls nap -> sleep_ms -> f_host_sleep_ms -> rt_sleep_for"
+    "diagnostic": "`$no_block` function `nap` can block: it calls nap -> sleep_ms -> f_host_sleep_ms -> rt_sleep_for"
   },
   {
     "name": "fx-deterministic-good",
@@ -22100,7 +22138,7 @@
     "note": "effect chains name the drop glue by the type it drops, once, never by its internal symbols",
     "source": "struct Token { x: u64 }\nimpl Drop for Token { fn drop(&mut self) { println(self.x); } }\n@deterministic fn sink(f: Token) -> u64 { return 0; }\nfn main() { println(sink(Token { x: 1 })); }\n",
     "reject": true,
-    "diagnostic": "`@deterministic` cannot verify `sink`: sink -> drop glue for `main::Token` -> drop -> rt_print_number"
+    "diagnostic": "`$deterministic` cannot verify `sink`: sink -> drop glue for `main::Token` -> drop -> rt_print_number"
   },
   {
     "name": "fx-no-panic-refined-fn",
@@ -22182,7 +22220,7 @@
     "note": "the body is then checked against what the type states: calling an `f` whose type states no invocation bound is an unknown call",
     "source": "@no_alloc fn apply(f: Fn<drop(no_alloc)>() -> u64) -> u64 { return f(); }\nfn main() { println(apply(|| -> u64 1)); }\n",
     "reject": true,
-    "diagnostic": "`@no_alloc` function `apply` performs a heap allocation: it makes an indirect call"
+    "diagnostic": "`$no_alloc` function `apply` performs a heap allocation: it makes an indirect call"
   },
   {
     "name": "fx-deterministic-recur",
@@ -22194,39 +22232,39 @@
     "name": "fx-no-block-wait-refused",
     "source": "use host;\nfn probe() -> u64 { return host::wait(123); }\n@no_block\nfn tick() -> u64 { return probe(); }\nfn main() { println(tick()); }\n",
     "reject": true,
-    "diagnostic": "`@no_block` function `tick` can block: it calls tick -> probe -> f_host_wait"
+    "diagnostic": "`$no_block` function `tick` can block: it calls tick -> probe -> f_host_wait"
   },
   {
     "name": "fx-no-block-flock-refused",
     "source": "use host;\nfn probe() -> u64 { return host::flock(3, 2); }\n@no_block\nfn tick() -> u64 { return probe(); }\nfn main() { println(tick()); }\n",
     "reject": true,
-    "diagnostic": "`@no_block` function `tick` can block: it calls tick -> probe -> f_host_flock"
+    "diagnostic": "`$no_block` function `tick` can block: it calls tick -> probe -> f_host_flock"
   },
   {
     "name": "fx-no-block-exists-refused",
     "source": "use host;\nfn probe() -> u64 { return host::exists(\"fixture\"); }\n@no_block\nfn tick() -> u64 { return probe(); }\nfn main() { println(tick()); }\n",
     "reject": true,
-    "diagnostic": "`@no_block` function `tick` can block: it calls tick -> probe -> f_host_exists"
+    "diagnostic": "`$no_block` function `tick` can block: it calls tick -> probe -> f_host_exists"
   },
   {
     "name": "fx-no-block-poll-refused",
     "source": "use host;\nfn probe() -> u64 { return host::ready(0, 1000); }\n@no_block\nfn tick() -> u64 { return probe(); }\nfn main() { println(tick()); }\n",
     "reject": true,
-    "diagnostic": "`@no_block` function `tick` can block: it calls tick -> probe -> f_host_ready"
+    "diagnostic": "`$no_block` function `tick` can block: it calls tick -> probe -> f_host_ready"
   },
   {
     "name": "fx-no-block-print-refused",
     "note": "Printing writes to a file descriptor, which can block.",
     "source": "@no_block\nfn say(x: u64) {\n    println(x);\n    return;\n}\nfn main() {\n    say(1);\n}\n",
     "reject": true,
-    "diagnostic": "`@no_block` function `say` can block: it calls say -> rt_print_number -> rt_write_std"
+    "diagnostic": "`$no_block` function `say` can block: it calls say -> rt_print_number -> rt_write_std"
   },
   {
     "name": "fx-no-block-c-call-refused",
     "note": "A C function not declared `@no_block` may block.",
     "source": "extern \"C\" lib \"c\" fn labs(x: i64) -> i64;\n@no_block\nfn mag(x: i64) -> i64 {\n    mut r: i64 = 0;\n    unsafe {\n        r = labs(x);\n    }\n    return r;\n}\nfn main() {\n    println(mag(0.i64() - 4));\n}\n",
     "reject": true,
-    "diagnostic": "the target is `labs`, a C function not declared `@no_block`"
+    "diagnostic": "the target is `labs`, a C function not declared `$no_block`"
   },
   {
     "name": "fx-no-block-stdlib-claims",
@@ -24515,7 +24553,7 @@
   },
   {
     "name": "format-capture-unknown-name-refused",
-    "source": "fn main() {\n    println(format(\"v is {missing}\"));\n}\n",
+    "source": "fn main() {\n    s := f\"v is {missing}\";\n}\n",
     "reject": true
   },
   {
@@ -25902,7 +25940,7 @@
     "name": "context-no-alloc",
     "source": "@no_alloc\nfn run(x: u64?) { x.context(\"missing\").ignore(); }\nfn main() { run(Some(1)); }\n",
     "reject": true,
-    "diagnostic": "@no_alloc"
+    "diagnostic": "$no_alloc"
   },
   {
     "name": "context-message-effect",
@@ -26709,7 +26747,7 @@
     "name": "v04-reject-derive-copy",
     "source": "@derive(Copy)\nstruct P { x: u64 }\nfn main() { p := P { x: 1 }; println(p.x); }\n",
     "reject": true,
-    "diagnostic": "`@derive(Copy)` was removed in 0.4.0"
+    "diagnostic": "`$derive(Copy)` was removed in 0.4.0"
   },
   {
     "name": "v04-reject-box-type",
@@ -27329,7 +27367,7 @@
   },
   {
     "name": "dyn-method-stack-words",
-    "source": "interface Wide {\n    fn ints(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64;\n    fn refs(&self, p0: &u64, p1: &u64, p2: &u64, p3: &u64, p4: &u64, p5: &u64) -> u64;\n    fn floats(&self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64) -> f64;\n    fn mixed(&self, a: u64, x: f64, b: &u64, p: Pair, y: f32, c: u32, d: i64, q: Pair) -> u64;\n    fn big(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Big;\n    fn text(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> string;\n    fn bump(&mut self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64);\n}\nstruct Pair { x: u64, y: u64 }\nstruct Big { a: u64, b: u64, c: u64, d: u64 }\nstruct W { v: u64 }\nimpl Wide for W {\n    fn ints(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 { return self.v + a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7; }\n    fn refs(&self, p0: &u64, p1: &u64, p2: &u64, p3: &u64, p4: &u64, p5: &u64) -> u64 { return self.v + p0.* + p1.* * 2 + p5.* * 6; }\n    fn floats(&self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64) -> f64 { return a + b * 2.0 + c + d + e + f + g + h * 8.0 + i * 9.0; }\n    fn mixed(&self, a: u64, x: f64, b: &u64, p: Pair, y: f32, c: u32, d: i64, q: Pair) -> u64 { return self.v + a + x.to_bits() % 1000 + b.* + p.x + p.y * 10 + y.to_bits().u64() % 1000 + c.u64() + d.u64() + q.x * 100 + q.y * 1000; }\n    fn big(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Big { return Big { a: self.v + a, b: b + c, c: d + e, d: f * 9 }; }\n    fn text(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> string { return format(\"{}-{}-{}\", self.v + a, c + d, f); }\n    fn bump(&mut self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) { self.v = self.v + a + g * 10; }\n}\nfn show(d: &dyn Wide) {\n    one := 1;\n    two := 2;\n    println(d.ints(1, 2, 3, 4, 5, 6, 7));\n    println(d.refs(&one, &two, &one, &two, &one, &two));\n    println(d.floats(1.5, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.25, 9.5));\n    println(d.mixed(1, 2.5, &two, Pair { x: 3, y: 4 }, 1.25f32, 5u32, 6i64, Pair { x: 7, y: 8 }));\n    b := d.big(1, 2, 3, 4, 5, 6);\n    println(\"{} {} {} {}\", b.a, b.b, b.c, b.d);\n    println(d.text(1, 2, 3, 4, 5, 6));\n}\nfn work<T: Wide>(t: &T) -> u64 { return t.ints(7, 6, 5, 4, 3, 2, 1); }\nfn main() {\n    mut w := W { v: 100 };\n    show(&w);\n    w.bump(1, 2, 3, 4, 5, 6, 7);\n    println(work(&w));\n    mut o: ^dyn Wide = ^W { v: 200 };\n    one := 1;\n    two := 2;\n    println(o.ints(1, 2, 3, 4, 5, 6, 7));\n    println(o.refs(&one, &two, &one, &two, &one, &two));\n    println(o.floats(1.5, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.25, 9.5));\n    println(o.mixed(1, 2.5, &two, Pair { x: 3, y: 4 }, 1.25f32, 5u32, 6i64, Pair { x: 7, y: 8 }));\n    b := o.big(1, 2, 3, 4, 5, 6);\n    println(\"{} {} {} {}\", b.a, b.b, b.c, b.d);\n    println(o.text(1, 2, 3, 4, 5, 6));\n    o.bump(1, 2, 3, 4, 5, 6, 7);\n    println(o.ints(0, 0, 0, 0, 0, 0, 0));\n}\n",
+    "source": "interface Wide {\n    fn ints(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64;\n    fn refs(&self, p0: &u64, p1: &u64, p2: &u64, p3: &u64, p4: &u64, p5: &u64) -> u64;\n    fn floats(&self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64) -> f64;\n    fn mixed(&self, a: u64, x: f64, b: &u64, p: Pair, y: f32, c: u32, d: i64, q: Pair) -> u64;\n    fn big(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Big;\n    fn text(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> string;\n    fn bump(&mut self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64);\n}\nstruct Pair { x: u64, y: u64 }\nstruct Big { a: u64, b: u64, c: u64, d: u64 }\nstruct W { v: u64 }\nimpl Wide for W {\n    fn ints(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 { return self.v + a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7; }\n    fn refs(&self, p0: &u64, p1: &u64, p2: &u64, p3: &u64, p4: &u64, p5: &u64) -> u64 { return self.v + p0.* + p1.* * 2 + p5.* * 6; }\n    fn floats(&self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64) -> f64 { return a + b * 2.0 + c + d + e + f + g + h * 8.0 + i * 9.0; }\n    fn mixed(&self, a: u64, x: f64, b: &u64, p: Pair, y: f32, c: u32, d: i64, q: Pair) -> u64 { return self.v + a + x.to_bits() % 1000 + b.* + p.x + p.y * 10 + y.to_bits().u64() % 1000 + c.u64() + d.u64() + q.x * 100 + q.y * 1000; }\n    fn big(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> Big { return Big { a: self.v + a, b: b + c, c: d + e, d: f * 9 }; }\n    fn text(&self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> string { return f\"{self.v + a}-{c + d}-{f}\"; }\n    fn bump(&mut self, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) { self.v = self.v + a + g * 10; }\n}\nfn show(d: &dyn Wide) {\n    one := 1;\n    two := 2;\n    println(d.ints(1, 2, 3, 4, 5, 6, 7));\n    println(d.refs(&one, &two, &one, &two, &one, &two));\n    println(d.floats(1.5, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.25, 9.5));\n    println(d.mixed(1, 2.5, &two, Pair { x: 3, y: 4 }, 1.25f32, 5u32, 6i64, Pair { x: 7, y: 8 }));\n    b := d.big(1, 2, 3, 4, 5, 6);\n    println(\"{} {} {} {}\", b.a, b.b, b.c, b.d);\n    println(d.text(1, 2, 3, 4, 5, 6));\n}\nfn work<T: Wide>(t: &T) -> u64 { return t.ints(7, 6, 5, 4, 3, 2, 1); }\nfn main() {\n    mut w := W { v: 100 };\n    show(&w);\n    w.bump(1, 2, 3, 4, 5, 6, 7);\n    println(work(&w));\n    mut o: ^dyn Wide = ^W { v: 200 };\n    one := 1;\n    two := 2;\n    println(o.ints(1, 2, 3, 4, 5, 6, 7));\n    println(o.refs(&one, &two, &one, &two, &one, &two));\n    println(o.floats(1.5, 2.5, 3.0, 4.0, 5.0, 6.0, 7.0, 8.25, 9.5));\n    println(o.mixed(1, 2.5, &two, Pair { x: 3, y: 4 }, 1.25f32, 5u32, 6i64, Pair { x: 7, y: 8 }));\n    b := o.big(1, 2, 3, 4, 5, 6);\n    println(\"{} {} {} {}\", b.a, b.b, b.c, b.d);\n    println(o.text(1, 2, 3, 4, 5, 6));\n    o.bump(1, 2, 3, 4, 5, 6, 7);\n    println(o.ints(0, 0, 0, 0, 0, 0, 0));\n}\n",
     "stdout": "240\n117\n183\n9753\n101 5 9 54\n101-7-6\n255\n340\n217\n183\n9853\n201 5 9 54\n201-7-6\n271\n",
     "note": "an interface method taking more than six argument words, called through `&dyn` and `^dyn` (whose adapter thunk forwards its caller's stack words): integer, reference, float, f32, mixed and two-word record arguments, a result returned through memory, a string result and `&mut self`. The LLVM backend once indexed an empty outgoing area lifting the thunk (`grail build --release`)."
   },
@@ -27668,7 +27706,7 @@
       "lib/core.grl"
     ],
     "reject": true,
-    "diagnostic": "`@deterministic` cannot verify `all`",
+    "diagnostic": "`$deterministic` cannot verify `all`",
     "diagnosticCount": 1
   },
   {
@@ -27681,7 +27719,7 @@
     ],
     "reject": true,
     "diagnostic": [
-      "`@deterministic` cannot verify `stamp`: stamp -> par_chunks_mut<",
+      "`$deterministic` cannot verify `stamp`: stamp -> par_chunks_mut<",
       "-> closure -> atomic access"
     ]
   },
@@ -27831,7 +27869,7 @@
       "lib/core.grl"
     ],
     "reject": true,
-    "diagnostic": "cannot transfer closure capture `g`: g is thread-affine (declared `@thread_affine`)"
+    "diagnostic": "cannot transfer closure capture `g`: g is thread-affine (declared `$thread_affine`)"
   },
   {
     "name": "thread-affine-on-dedicated-thread-and-typed-erasure",
@@ -27871,7 +27909,7 @@
     "note": "Thread affinity: `@thread_affine` and an audited `transferable` classification contradict each other.",
     "source": "@thread_affine\nunsafe struct Gl: Send {\n    id: u64\n}\nfn main() {\n}\n",
     "reject": true,
-    "diagnostic": "a `@thread_affine` type is never Send"
+    "diagnostic": "a `$thread_affine` type is never Send"
   },
   {
     "name": "thread-affine-accepted-in-main",
@@ -28088,13 +28126,13 @@
     "name": "no-host-reject-transitive-host",
     "source": "use host;\nfn leak() -> u64 {\n    host::env(\"PATH\").len()\n}\n@no_host fn sandboxed() -> u64 {\n    leak()\n}\nfn main() {\n    println(\"{}\", sandboxed());\n}\n",
     "reject": true,
-    "diagnostic": "`@no_host` function `sandboxed` performs ambient host I/O"
+    "diagnostic": "`$no_host` function `sandboxed` performs ambient host I/O"
   },
   {
     "name": "no-host-reject-untrusted-extern-c",
     "source": "extern \"C\" fn getpid() -> i32;\n@no_host fn sandboxed() -> i32 {\n    unsafe { getpid() }\n}\nfn main() {\n    println(\"{}\", sandboxed());\n}\n",
     "reject": true,
-    "diagnostic": "`@no_host` function `sandboxed` performs ambient host I/O"
+    "diagnostic": "`$no_host` function `sandboxed` performs ambient host I/O"
   },
   {
     "name": "no-host-reject-host-closure",
@@ -28130,37 +28168,37 @@
     "name": "layout-packed-reject-ref",
     "source": "@packed struct P { a: u8, b: u64 }\nfn main() { p := P { a: 1u8, b: 2 }; r := &p.b; _ = r; }\n",
     "reject": true,
-    "diagnostic": "cannot take a reference to a field of a `@packed` struct"
+    "diagnostic": "cannot take a reference to a field of a `$packed` struct"
   },
   {
     "name": "layout-packed-reject-mutref",
     "source": "@packed struct P { a: u8, b: u64 }\nfn main() { mut p := P { a: 1u8, b: 2 }; r := &mut p.b; _ = r; }\n",
     "reject": true,
-    "diagnostic": "cannot take a reference to a field of a `@packed` struct"
+    "diagnostic": "cannot take a reference to a field of a `$packed` struct"
   },
   {
     "name": "layout-packed-reject-nested-ref",
     "source": "struct Inner { x: u64 }\n@packed struct P { a: u8, inner: Inner }\nfn main() { p := P { a: 1u8, inner: Inner { x: 2 } }; r := &p.inner.x; _ = r; }\n",
     "reject": true,
-    "diagnostic": "cannot take a reference to a field of a `@packed` struct"
+    "diagnostic": "cannot take a reference to a field of a `$packed` struct"
   },
   {
     "name": "layout-packed-reject-method-ref",
     "source": "struct Inner { x: u64 }\nimpl Inner { fn get(&self) -> u64 { return self.x; } }\n@packed struct P { a: u8, inner: Inner }\nfn main() -> u64 { p := P { a: 1u8, inner: Inner { x: 2 } }; return p.inner.get(); }\n",
     "reject": true,
-    "diagnostic": "cannot take a reference to a field of a `@packed` struct"
+    "diagnostic": "cannot take a reference to a field of a `$packed` struct"
   },
   {
     "name": "layout-packed-reject-with-align",
     "source": "@packed @align(16) struct Bad { a: u8, b: u64 }\nfn main() {}\n",
     "reject": true,
-    "diagnostic": "a struct cannot have both `@packed` and `@align(...)`"
+    "diagnostic": "a struct cannot have both `$packed` and `$align(...)`"
   },
   {
     "name": "layout-packed-reject-aligned-field",
     "source": "@align(16) struct A { x: u64 }\n@packed struct Bad { a: u8, b: A }\nfn main() {}\n",
     "reject": true,
-    "diagnostic": "cannot contain field `b` with explicit `@align(16)`"
+    "diagnostic": "cannot contain field `b` with explicit `$align(16)`"
   },
   {
     "name": "layout-align-reject-non-pow2",
@@ -28178,13 +28216,13 @@
     "name": "layout-packed-reject-drop",
     "source": "@packed struct Bad { a: u8, b: u64 }\nimpl Drop for Bad { fn drop(&mut self) {} }\nfn main() {}\n",
     "reject": true,
-    "diagnostic": "a `@packed` struct cannot implement Drop"
+    "diagnostic": "a `$packed` struct cannot implement Drop"
   },
   {
     "name": "layout-packed-reject-enum",
     "source": "@packed enum E { A, B }\nfn main() {}\n",
     "reject": true,
-    "diagnostic": "`@packed` applies to a struct"
+    "diagnostic": "`$packed` applies to a struct"
   },
   {
     "name": "mut-param-sync-callable-pure-runtime",
@@ -28220,19 +28258,19 @@
     "name": "pure-checked-reject-mut-ref",
     "source": "@pure fn bad(x: &mut u64) { x.* = 1; }\nfn main() {}\n",
     "reject": true,
-    "diagnostic": "a `@pure` function cannot take a mutable reference or `FnMut` parameter"
+    "diagnostic": "a `$pure` function cannot take a mutable reference or `FnMut` parameter"
   },
   {
     "name": "pure-checked-reject-fnmut",
     "source": "@pure fn bad(f: FnMut() -> u64) -> u64 { return f(); }\nfn main() {}\n",
     "reject": true,
-    "diagnostic": "a `@pure` function cannot take a mutable reference or `FnMut` parameter"
+    "diagnostic": "a `$pure` function cannot take a mutable reference or `FnMut` parameter"
   },
   {
     "name": "pure-checked-reject-println",
     "source": "@pure fn bad(x: u64) -> u64 { println(x); return x; }\nfn main() -> u64 { return bad(1); }\n",
     "reject": true,
-    "diagnostic": "`@pure` cannot verify `bad`"
+    "diagnostic": "`$pure` cannot verify `bad`"
   },
   {
     "name": "pure-checked-reject-static",
@@ -28250,13 +28288,13 @@
     "name": "pure-checked-reject-host-io",
     "source": "use fs;\n@pure fn bad() -> bool { return fs::exists(\"/tmp\"); }\nfn main() { b := bad(); if b {} }\n",
     "reject": true,
-    "diagnostic": "`@pure` cannot verify `bad`"
+    "diagnostic": "`$pure` cannot verify `bad`"
   },
   {
     "name": "pure-checked-reject-transitive",
     "source": "fn noisy(x: u64) -> u64 { println(x); return x; }\n@pure fn bad(x: u64) -> u64 { return noisy(x); }\nfn main() -> u64 { return bad(1); }\n",
     "reject": true,
-    "diagnostic": "`@pure` cannot verify `bad`"
+    "diagnostic": "`$pure` cannot verify `bad`"
   },
   {
     "name": "pure-checked-reject-impure-closure",
@@ -28272,91 +28310,91 @@
   },
   {
     "name": "refine-semantic-parens-commutative-chained",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return n - i; }\nfn take_div16(x: u64 requires x % 16 == 0) -> u64 { return x; }\nfn check(v: &u64[], i: u64, a: u64) -> u64 {\n    mut acc := 0;\n    if (i < v.len()) && ((1 + i) < v.len()) {\n        acc += v[(i + 1)] + v[1 + i];\n        acc += take_lt(1 + i, v.len());\n    }\n    if (i < v.len()) && ((i + 1 + 1) < v.len()) {\n        acc += v[i + 1 + 1];\n        acc += take_lt(i + 1 + 1, v.len());\n    }\n    if (a % 16) == 0 {\n        acc += take_div16(a);\n    }\n    return acc;\n}\nfn main() {\n    v := u64[10, 20, 30, 40];\n    println(check(&v, 0, 32));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return n - i; }\n$strict\nfn take_div16(x: u64 requires x % 16 == 0) -> u64 { return x; }\n$strict\nfn check(v: &u64[], i: u64, a: u64) -> u64 {\n    mut acc := 0;\n    if (i < v.len()) && ((1 + i) < v.len()) {\n        acc += v[(i + 1)] + v[1 + i];\n        acc += take_lt(1 + i, v.len());\n    }\n    if (i < v.len()) && ((i + 1 + 1) < v.len()) {\n        acc += v[i + 1 + 1];\n        acc += take_lt(i + 1 + 1, v.len());\n    }\n    if (a % 16) == 0 {\n        acc += take_div16(a);\n    }\n    return acc;\n}\n$strict\nfn main() {\n    v := u64[10, 20, 30, 40];\n    println(check(&v, 0, 32));\n}\n",
     "status": 0,
     "stdout": "107\n"
   },
   {
     "name": "refine-semantic-linear-bindings",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return i; }\nfn run(v: &u64[], i: u64) -> u64 {\n    if v.len() == 0 { return 0; }\n    last := v.len() - 1;\n    mut s := v[last] + take_lt(last, v.len());\n    if i + 1 < v.len() {\n        if i < v.len() {\n            j := i + 1;\n            s += v[j] + take_lt(j, v.len());\n        }\n    }\n    return s;\n}\nfn main() {\n    v := u64[10, 20, 30];\n    println(run(&v, 1));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return i; }\n$strict\nfn run(v: &u64[], i: u64) -> u64 {\n    if v.len() == 0 { return 0; }\n    last := v.len() - 1;\n    mut s := v[last] + take_lt(last, v.len());\n    if i + 1 < v.len() {\n        if i < v.len() {\n            j := i + 1;\n            s += v[j] + take_lt(j, v.len());\n        }\n    }\n    return s;\n}\n$strict\nfn main() {\n    v := u64[10, 20, 30];\n    println(run(&v, 1));\n}\n",
     "status": 0,
     "stdout": "64\n"
   },
   {
     "name": "refine-semantic-slice-lengths",
-    "source": "@strict;\nfn pick(s: &[u64], i: u64 requires i < s.len()) -> u64 { return s[i]; }\nfn run(v: &u64[], k: u64) -> u64 {\n    if v.len() < 4 || k < 2 || k > v.len() { return 0; }\n    all := v[..];\n    pre := v[0..k];\n    pre2 := v[..k];\n    suf := v[1..];\n    mid := v[1..k];\n    return pick(all, 3) + pick(pre, 1) + pick(pre2, 0) + pick(suf, 2) + pick(mid, 0);\n}\nfn main() {\n    v := u64[10, 20, 30, 40];\n    println(run(&v, 3));\n}\n",
+    "source": "$strict\nfn pick(s: &[u64], i: u64 requires i < s.len()) -> u64 { return s[i]; }\n$strict\nfn run(v: &u64[], k: u64) -> u64 {\n    if v.len() < 4 || k < 2 || k > v.len() { return 0; }\n    all := v[..];\n    pre := v[0..k];\n    pre2 := v[..k];\n    suf := v[1..];\n    mid := v[1..k];\n    return pick(all, 3) + pick(pre, 1) + pick(pre2, 0) + pick(suf, 2) + pick(mid, 0);\n}\n$strict\nfn main() {\n    v := u64[10, 20, 30, 40];\n    println(run(&v, 3));\n}\n",
     "status": 0,
     "stdout": "130\n"
   },
   {
     "name": "refine-semantic-nonzero-and-neq",
-    "source": "@strict;\nfn inv(d: u64 requires d != 0) -> u64 { return 100 / d; }\nfn eq_pair(a: u64, b: u64 requires a == b) -> u64 { return a + b; }\nfn run(v: &u64[], a: u64, b: u64) -> u64 {\n    if v.len() != 0 {\n        x := v[0] + v[v.len() - 1] + inv(v.len());\n        if a != b { return x; }\n        return x + eq_pair(a, b);\n    }\n    return 0;\n}\nfn main() {\n    v := u64[5, 15];\n    println(run(&v, 7, 7));\n}\n",
+    "source": "$strict\nfn inv(d: u64 requires d != 0) -> u64 { return 100 / d; }\n$strict\nfn eq_pair(a: u64, b: u64 requires a == b) -> u64 { return a + b; }\n$strict\nfn run(v: &u64[], a: u64, b: u64) -> u64 {\n    if v.len() != 0 {\n        x := v[0] + v[v.len() - 1] + inv(v.len());\n        if a != b { return x; }\n        return x + eq_pair(a, b);\n    }\n    return 0;\n}\n$strict\nfn main() {\n    v := u64[5, 15];\n    println(run(&v, 7, 7));\n}\n",
     "status": 0,
     "stdout": "84\n"
   },
   {
     "name": "refine-semantic-early-return-demorgan-and-zero",
-    "source": "@strict;\nfn take_pos(n: u64 requires n > 0) -> u64 { return n; }\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return n - i; }\nfn run(v: &u64[], i: u64, flag: bool) -> u64 {\n    if v.len() == 0 || i >= v.len() || flag {\n        return 0;\n    }\n    return take_pos(v.len()) + take_lt(i, v.len()) + v[i];\n}\nfn main() {\n    v := u64[10, 20, 30];\n    println(run(&v, 1, false));\n}\n",
+    "source": "$strict\nfn take_pos(n: u64 requires n > 0) -> u64 { return n; }\n$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return n - i; }\n$strict\nfn run(v: &u64[], i: u64, flag: bool) -> u64 {\n    if v.len() == 0 || i >= v.len() || flag {\n        return 0;\n    }\n    return take_pos(v.len()) + take_lt(i, v.len()) + v[i];\n}\n$strict\nfn main() {\n    v := u64[10, 20, 30];\n    println(run(&v, 1, false));\n}\n",
     "status": 0,
     "stdout": "25\n"
   },
   {
     "name": "refine-semantic-negation-boundary-sound-ok",
-    "source": "@strict;\nfn take_ge2(n: u64 requires 2 <= n) -> u64 { return n - 2; }\nfn f(n: u64) -> u64 {\n    if n < 2 { return 0; }\n    return take_ge2(n);\n}\nfn main() { println(f(2)); }\n",
+    "source": "$strict\nfn take_ge2(n: u64 requires 2 <= n) -> u64 { return n - 2; }\n$strict\nfn f(n: u64) -> u64 {\n    if n < 2 { return 0; }\n    return take_ge2(n);\n}\n$strict\nfn main() { println(f(2)); }\n",
     "status": 0,
     "stdout": "0\n"
   },
   {
     "name": "refine-semantic-negation-boundary-offbyone-reject",
-    "source": "@strict;\nfn take_ge3(n: u64 requires 3 <= n) -> u64 { return n - 3; }\nfn f(n: u64) -> u64 {\n    if n < 2 { return 0; }\n    return take_ge3(n);\n}\nfn main() { println(f(2)); }\n",
+    "source": "$strict\nfn take_ge3(n: u64 requires 3 <= n) -> u64 { return n - 3; }\n$strict\nfn f(n: u64) -> u64 {\n    if n < 2 { return 0; }\n    return take_ge3(n);\n}\n$strict\nfn main() { println(f(2)); }\n",
     "reject": true,
     "diagnostic": "cannot prove the refinement `3 <= n`"
   },
   {
     "name": "refine-semantic-signed-nonzero-reject",
-    "source": "@strict;\nfn need_pos(x: i64 requires x > 0) -> i64 { return x; }\nfn f(x: i64) -> i64 {\n    if x != 0 {\n        return need_pos(x);\n    }\n    return 0;\n}\nfn main() { println(f(-1)); }\n",
+    "source": "$strict\nfn need_pos(x: i64 requires x > 0) -> i64 { return x; }\n$strict\nfn f(x: i64) -> i64 {\n    if x != 0 {\n        return need_pos(x);\n    }\n    return 0;\n}\n$strict\nfn main() { println(f(-1)); }\n",
     "reject": true,
     "diagnostic": "cannot prove the refinement `x > 0`"
   },
   {
     "name": "refine-semantic-alias-div-and-finite",
-    "source": "@strict;\nfn align16(n: u64 requires n % 16 == 0) -> u64 { return n; }\nfn finite_f(x: f64 requires x.is_finite()) -> f64 { return x; }\nfn run(a: u64, f: f64) -> u64 {\n    mut out := 0;\n    if (a % 16 == 0) && (a < 1000) {\n        b := a;\n        c := b + 32;\n        out += align16(b) + align16(c);\n    }\n    if f.is_finite() {\n        g := f;\n        h := g;\n        _ := finite_f(h);\n        out += 1;\n    }\n    x := 16;\n    y := x;\n    z := y + 16;\n    out += align16(z);\n    return out;\n}\nfn main() { println(run(32, 1.5)); }\n",
+    "source": "$strict\nfn align16(n: u64 requires n % 16 == 0) -> u64 { return n; }\n$strict\nfn finite_f(x: f64 requires x.is_finite()) -> f64 { return x; }\n$strict\nfn run(a: u64, f: f64) -> u64 {\n    mut out := 0;\n    if (a % 16 == 0) && (a < 1000) {\n        b := a;\n        c := b + 32;\n        out += align16(b) + align16(c);\n    }\n    if f.is_finite() {\n        g := f;\n        h := g;\n        _ := finite_f(h);\n        out += 1;\n    }\n    x := 16;\n    y := x;\n    z := y + 16;\n    out += align16(z);\n    return out;\n}\n$strict\nfn main() { println(run(32, 1.5)); }\n",
     "status": 0,
     "stdout": "129\n"
   },
   {
     "name": "refine-semantic-overwrite-transitive-ineq",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return i; }\nfn run(v: &u64[], i: u64, mut mid: u64) -> u64 {\n    if i < mid && mid <= v.len() {\n        mid = 0;\n        return v[i] + take_lt(i, v.len()) + mid;\n    }\n    return 0;\n}\nfn main() {\n    v := u64[10, 20, 30];\n    println(run(&v, 1, 2));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return i; }\n$strict\nfn run(v: &u64[], i: u64, mut mid: u64) -> u64 {\n    if i < mid && mid <= v.len() {\n        mid = 0;\n        return v[i] + take_lt(i, v.len()) + mid;\n    }\n    return 0;\n}\n$strict\nfn main() {\n    v := u64[10, 20, 30];\n    println(run(&v, 1, 2));\n}\n",
     "status": 0,
     "stdout": "21\n"
   },
   {
     "name": "refine-semantic-step-shift",
-    "source": "@strict;\nfn take_le(a: u64, b: u64 requires a <= b) -> u64 { return a; }\nfn align16(n: u64 requires n % 16 == 0) -> u64 { return n; }\nfn run(v: &u64[], start: u64) -> u64 {\n    mut i := start;\n    mut acc := 0;\n    if i < v.len() {\n        i += 1;\n        acc += take_le(i, v.len()) + v[i - 1];\n    }\n    mut n := 48;\n    n += 1;\n    n -= 1;\n    acc += align16(n);\n    return acc;\n}\nfn main() {\n    v := u64[10, 20, 30];\n    println(run(&v, 1));\n}\n",
+    "source": "$strict\nfn take_le(a: u64, b: u64 requires a <= b) -> u64 { return a; }\n$strict\nfn align16(n: u64 requires n % 16 == 0) -> u64 { return n; }\n$strict\nfn run(v: &u64[], start: u64) -> u64 {\n    mut i := start;\n    mut acc := 0;\n    if i < v.len() {\n        i += 1;\n        acc += take_le(i, v.len()) + v[i - 1];\n    }\n    mut n := 48;\n    n += 1;\n    n -= 1;\n    acc += align16(n);\n    return acc;\n}\n$strict\nfn main() {\n    v := u64[10, 20, 30];\n    println(run(&v, 1));\n}\n",
     "status": 0,
     "stdout": "70\n"
   },
   {
     "name": "refine-semantic-branch-step-reject",
-    "source": "@strict;\nfn need_pos(x: u64 requires x > 0) -> u64 { return x; }\nfn f(cond: bool) -> u64 {\n    mut i := 0;\n    if cond {\n        i += 1;\n    }\n    return need_pos(i);\n}\nfn main() { println(f(false)); }\n",
+    "source": "$strict\nfn need_pos(x: u64 requires x > 0) -> u64 { return x; }\n$strict\nfn f(cond: bool) -> u64 {\n    mut i := 0;\n    if cond {\n        i += 1;\n    }\n    return need_pos(i);\n}\n$strict\nfn main() { println(f(false)); }\n",
     "reject": true,
     "diagnostic": "cannot prove the refinement `x > 0`"
   },
   {
     "name": "refine-semantic-for-linear-and-inclusive",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return i; }\nfn run(v: &u64[]) -> u64 {\n    if v.len() < 2 { return 0; }\n    mut acc := 0;\n    for i in 0..(v.len() - 1) {\n        acc += v[i] + v[i + 1] + take_lt(i + 1, v.len());\n    }\n    last := v.len() - 1;\n    for j in 0..=last {\n        acc += v[j] + take_lt(j, v.len());\n    }\n    return acc;\n}\nfn main() {\n    v := u64[1, 2, 3];\n    println(run(&v));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return i; }\n$strict\nfn run(v: &u64[]) -> u64 {\n    if v.len() < 2 { return 0; }\n    mut acc := 0;\n    for i in 0..(v.len() - 1) {\n        acc += v[i] + v[i + 1] + take_lt(i + 1, v.len());\n    }\n    last := v.len() - 1;\n    for j in 0..=last {\n        acc += v[j] + take_lt(j, v.len());\n    }\n    return acc;\n}\n$strict\nfn main() {\n    v := u64[1, 2, 3];\n    println(run(&v));\n}\n",
     "status": 0,
     "stdout": "20\n"
   },
   {
     "name": "refine-semantic-assert-fact",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return i; }\nfn run(v: &u64[], i: u64) -> u64 {\n    assert(i < v.len());\n    return v[i] + take_lt(i, v.len());\n}\nfn main() {\n    v := u64[10, 20, 30];\n    println(run(&v, 2));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return i; }\n$strict\nfn run(v: &u64[], i: u64) -> u64 {\n    assert(i < v.len());\n    return v[i] + take_lt(i, v.len());\n}\n$strict\nfn main() {\n    v := u64[10, 20, 30];\n    println(run(&v, 2));\n}\n",
     "status": 0,
     "stdout": "32\n"
   },
   {
     "name": "refine-semantic-large-many-unrelated-vars",
-    "source": "@strict;\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return i; }\nfn run(v: &u64[], i: u64) -> u64 {\n    a0 := 1;\n    a1 := 2;\n    a2 := 3;\n    a3 := 4;\n    a4 := 5;\n    a5 := 6;\n    a6 := 7;\n    a7 := 8;\n    a8 := 9;\n    a9 := 10;\n    a10 := 11;\n    a11 := 12;\n    a12 := 13;\n    a13 := 14;\n    a14 := 15;\n    a15 := 16;\n    a16 := 17;\n    a17 := 18;\n    a18 := 19;\n    a19 := 20;\n    a20 := 21;\n    a21 := 22;\n    a22 := 23;\n    a23 := 24;\n    a24 := 25;\n    a25 := 26;\n    if i < v.len() {\n        return v[i] + take_lt(i, v.len()) + a0 + a25;\n    }\n    return 0;\n}\nfn main() {\n    v := u64[10, 20];\n    println(run(&v, 1));\n}\n",
+    "source": "$strict\nfn take_lt(i: u64, n: u64 requires i < n) -> u64 { return i; }\n$strict\nfn run(v: &u64[], i: u64) -> u64 {\n    a0 := 1;\n    a1 := 2;\n    a2 := 3;\n    a3 := 4;\n    a4 := 5;\n    a5 := 6;\n    a6 := 7;\n    a7 := 8;\n    a8 := 9;\n    a9 := 10;\n    a10 := 11;\n    a11 := 12;\n    a12 := 13;\n    a13 := 14;\n    a14 := 15;\n    a15 := 16;\n    a16 := 17;\n    a17 := 18;\n    a18 := 19;\n    a19 := 20;\n    a20 := 21;\n    a21 := 22;\n    a22 := 23;\n    a23 := 24;\n    a24 := 25;\n    a25 := 26;\n    if i < v.len() {\n        return v[i] + take_lt(i, v.len()) + a0 + a25;\n    }\n    return 0;\n}\n$strict\nfn main() {\n    v := u64[10, 20];\n    println(run(&v, 1));\n}\n",
     "status": 0,
     "stdout": "48\n"
   },
@@ -28839,14 +28877,14 @@
     "note": "S15: `i += 1 - 1;` must not satisfy `@bounded(4)`.",
     "source": "fn main() {\n    mut i: u64 = 0;\n    @bounded(4) while i < 4 {\n        i += 1 - 1;\n    }\n}\n",
     "reject": true,
-    "diagnostic": "cannot prove `@bounded(4)`"
+    "diagnostic": "cannot prove `$bounded(4)`"
   },
   {
     "name": "soundness-bounded-mut-borrow-counter-rejected",
     "note": "S15: taking `&mut i` inside a `@bounded` loop body must be rejected.",
     "source": "fn reset(p: &mut u64) { p.* = 0; }\nfn main() {\n    mut i: u64 = 0;\n    @bounded(4) while i < 4 {\n        reset(&mut i);\n        i += 1;\n    }\n}\n",
     "reject": true,
-    "diagnostic": "cannot prove `@bounded(4)`"
+    "diagnostic": "cannot prove `$bounded(4)`"
   },
   {
     "name": "soundness-bounded-ge-off-by-one-rejected",
@@ -28918,14 +28956,14 @@
     "note": "S22: @no_host functions must not access OS clocks.",
     "source": "use host;\n@no_host fn tick() -> u64 {\n    return host::now_ms();\n}\nfn main() { println(tick()); }\n",
     "reject": true,
-    "diagnostic": "@no_host"
+    "diagnostic": "$no_host"
   },
   {
     "name": "soundness-no-host-reject-random",
     "note": "S22: @no_host functions must not access OS randomness.",
     "source": "use host;\n@no_host fn entropy() -> u64 {\n    return host::random_u64();\n}\nfn main() { println(entropy()); }\n",
     "reject": true,
-    "diagnostic": "@no_host"
+    "diagnostic": "$no_host"
   },
   {
     "name": "phase1f-bool-1b-and-struct-reordering",
@@ -29441,10 +29479,17 @@
     "stdout": "8\n"
   },
   {
-    "name": "callable-props-legacy-keep-prefix-accepted",
-    "note": "D6: the old `keep` prefix spelling is accepted as an alias for the property, on an erased type and on a generic `keep F` parameter, and means the same type",
-    "source": "struct Job { run: ^FnMut() -> u64 }\nfn job(f: keep FnMut<Owned>() -> u64) -> Job { Job { run: f } }\nfn remember<F: Fn() -> u64>(f: keep F) -> F { f }\nfn main() {\n    mut n := 0;\n    mut j := job([copy n] || -> u64 { n += 1; n });\n    r := remember(|| -> u64 3);\n    println((j.run)() + r());\n}\n",
+    "name": "callable-props-keep-property-canonical",
+    "note": "Round 2: the `keep` property inside the callable type, or on a bound (`F: Fn<keep>(..)`), is the one spelling; the prefix form is refused (see callable-props-keep-prefix-rejected)",
+    "source": "struct Job { run: ^FnMut() -> u64 }\nfn job(f: FnMut<keep, Owned>() -> u64) -> Job { Job { run: f } }\nfn remember<F: Fn<keep>() -> u64>(f: F) -> F { f }\nfn main() {\n    mut n := 0;\n    mut j := job([copy n] || -> u64 { n += 1; n });\n    r := remember(|| -> u64 3);\n    println((j.run)() + r());\n}\n",
     "stdout": "4\n"
+  },
+  {
+    "name": "callable-props-keep-prefix-rejected",
+    "source": "fn job(f: keep FnMut<Owned>() -> u64) -> u64 { return f(); }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "the `keep` prefix was removed",
+    "note": "Round 2: the keep prefix alias is deleted; the property inside the callable type is the one spelling"
   },
   {
     "name": "callable-props-folded-retention-diagnostic",
@@ -29529,5 +29574,14 @@
     "source": "fn f(g: Fn<thread_affine, Send>() -> u64) -> u64 { 0 }\nfn main() {}\n",
     "reject": true,
     "diagnostic": "error[E6220]: callable property `capability` is not satisfied: `thread_affine` and `Send` or `Share` cannot both bound a type"
-  }
-]
+  },
+{
+  "name": "trait-laws-ord-eq-hash",
+  "note": "Rattle adoption: trait-law tests (Ord antisymmetry/trichotomy/transitivity; == reflexive/symmetric; equal values hash equal) over lib/order + lib/hash",
+  "source": "use order;\nuse hash;\nfn ih(v: i64) -> u64 { mut s := hash::hasher(0, 0); hash::Hash::hash(&v, &mut s); return s.finish(); }\nfn sh(v: &string) -> u64 { mut s := hash::hasher(0, 0); hash::Hash::hash(v, &mut s); return s.finish(); }\nfn main() {\n    vals := [3i64, -1i64, 7i64, 3i64, 0i64];\n    for i in 0 .. 5 {\n        for j in 0 .. 5 {\n            a := vals[i];\n            b := vals[j];\n            assert(!(order::Ord::less(&a, &b) && order::Ord::less(&b, &a)));\n            assert(order::Ord::less(&a, &b) || order::Ord::less(&b, &a) || (a == b));\n            for k in 0 .. 5 {\n                c := vals[k];\n                if order::Ord::less(&a, &b) && order::Ord::less(&b, &c) {\n                    assert(order::Ord::less(&a, &c));\n                }\n            }\n        }\n    }\n    s1: string = \"trait-laws\";\n    s2: string = \"trait-laws\";\n    assert(s1 == s2);\n    assert(hash::Equal::equal(&s1, &s2));\n    assert(sh(&s1) == sh(&s2));\n    assert(ih(-5) == ih(-5));\n    assert(!(s1 == \"other\"));\n    println(\"ok\");\n}\n",
+  "modules": [
+    "lib/order.grl",
+    "lib/hash.grl"
+  ],
+  "stdout": "ok\n"
+}]
