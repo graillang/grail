@@ -236,7 +236,7 @@ const passes = {
   jobs4: { jobs: 4, env: { GRAIL_JOBS: '4', GOMAXPROCS: '4', GOFLAGS: '-mod=mod -p=4', CARGO_BUILD_JOBS: '4' } },
 };
 
-const twins = option('--twins', 'hashmap,bintrees,strings,json,dyncall,iterchain,ecs').split(',').filter(Boolean);
+const twins = option('--twins', 'hashmap,bintrees,text,json,dyncall,iterchain,ecs').split(',').filter(Boolean);
 const twinText = (lang, name) => lang === 'grail' ? readFileSync(join(root, 'bench', `${name}.grl`), 'utf8')
   : (lang === 'c' || lang === 'gcc') ? readFileSync(join(root, 'bench', `${name}.c`), 'utf8')
   : lang === 'rust' ? readFileSync(existsSync(join(root, 'bench/rivals', `${name}-rs`)) ? join(root, 'bench/rivals', `${name}-rs/src/main.rs`) : join(root, 'bench/rivals', `${name}.rs`), 'utf8')
