@@ -383,7 +383,7 @@ struct Constant {
 }
 // A module static (docs/design/module-values.md): one object at one address, in the declaring
 // module's object. Stage 1 is the baked tier only - the value is computed while compiling (a
-// constant expression or `comptime f(...)`) and emitted as read-only data, so a read is an address and
+// constant expression or `@f(...)`) and emitted as read-only data, so a read is an address and
 // nothing runs, allocates or is freed.
 struct Static {
     module: u8[],
@@ -36347,7 +36347,7 @@ fn ct_operand(c: &mut C) -> CVal {
             result := ct_call(&mut c);
             ct_close(&mut c);
             if (c.ct.active == 0) && !integer(&mut c, result.ty) && !is_bool(&mut c, result.ty) && !is_float(&mut c, result.ty) {
-                fail(&mut c, "bind a string or a table with `const NAME: T = f();` or `static NAME: T = comptime f();`");
+                fail(&mut c, "bind a string or a table with `const NAME: T = f();` or `static NAME: T = @f();`");
             }
             return result;
         }
@@ -36860,7 +36860,7 @@ fn ct_if(c: &mut C, pass: u64, top: u64) {
     }
     c.pos = after;
 }
-// `comptime assert(cond, "message")`: a compile error carrying the message when cond is false.
+// `@assert(cond, "message")`: a compile error carrying the message when cond is false.
 fn ct_assert(c: &mut C) {
     at := c.pos;
     c.ct_unbound = 0;
@@ -37137,7 +37137,7 @@ fn ct_machine() -> CtMachine {
 fn ct_refuse(c: &mut C) {
     fail(&mut c, "constant cannot be evaluated within the checked subset");
 }
-// Each evaluation root (a constant, a `comptime f()` in a body) has the compile-time budget to itself, so
+// Each evaluation root (a constant, an `@f()` in a body) has the compile-time budget to itself, so
 // what it may do does not depend on what else this process evaluated first.
 fn ct_charge(c: &mut C, n: u64) {
     if c.ct.fuel < n {
@@ -39739,7 +39739,7 @@ fn static_resolve(c: &mut C, i: u64) {
     } else if k == 64 {
         advance(&mut c);
         if !ct_call_ahead(&mut c) {
-            fail(&mut c, "`@` on a static's initialiser takes a call: `static TABLE: u64[] = comptime build();` (the legacy `@` spelling is accepted, but `comptime` is the current form)");
+            fail(&mut c, "`@` on a static's initialiser takes a call: `static TABLE: u64[] = @build();`");
         }
         start := c.pos;
         call := ct_take_call_text(&mut c);
@@ -39798,7 +39798,7 @@ fn static_resolve(c: &mut C, i: u64) {
         ct_value_fits(&mut c, v, ty, init);
         value = v.value;
     } else if ct_call_ahead(&mut c) {
-        fail(&mut c, "this call would run when the program runs: a static with a run-time initialiser is the lazy tier, which is not built yet; write `comptime f(...)` to compute it while compiling");
+        fail(&mut c, "this call would run when the program runs: a static with a run-time initialiser is the lazy tier, which is not built yet; write `@f(...)` to compute it while compiling");
     } else if (ct_seq_elem(&mut c, ty) != NO_TYPE) && static_vector_literal_ahead(&mut c) {
         // `u64[1, 2, -3]`: a table of constant expressions, laid out as the run tier lays a table
         // out (the element's C width), with no probe - the form the compiler's own sources use.
@@ -39848,7 +39848,7 @@ fn static_resolve(c: &mut C, i: u64) {
         if !(integer(&mut c, ty) || is_bool(&mut c, ty)) {
             mut msg := copy_bytes("a `");
             push_bytes(&mut msg, source_type_name(&mut c, ty));
-            push_bytes(&mut msg, "` static is computed by a call: `static NAME: T = comptime build();`");
+            push_bytes(&mut msg, "` static is computed by a call: `static NAME: T = @build();`");
             fail(&mut c, msg);
         }
         if eat(&mut c, "-") {
@@ -50585,7 +50585,7 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
             n := ident(&mut c);
             descriptor = ct_loop_binding(&mut c, n);
             if descriptor == 0 {
-                fail(&mut c, "x.@f needs a field from an enclosing comptime for f in fields(T); write f.get(x)");
+                fail(&mut c, "x.@f needs a field from an enclosing @for f in fields(T)");
             }
         } else if kind(&mut c) == 2 {
             f = tok_text(&mut c, c.pos);
@@ -77357,6 +77357,14 @@ fn tail_value_item(c: &mut C, p: u64, limit: u64) -> bool {
     if (kind_at(&mut c, p) == 1) && statement_head(tok_text(&mut c, p)) {
         return false;
     }
+    // A sigil-led item is a statement (`$bounded(N) while ...`), never a tail expression:
+    // without this the tail path parses it as an expression and refuses the sigil.
+    if kind_at(&mut c, p) == 36 {
+        return false;
+    }
+    if (kind_at(&mut c, p) == 64) && is_at(&mut c, p + 1, "bounded") {
+        return false;
+    }
     mut i := p;
     mut depth := 0;
     while i < limit {
@@ -79582,7 +79590,12 @@ fn assignment_ahead(c: &mut C) -> bool {
     }
     mut e := c.pos + 1;
     while kind_at(&mut c, e) == 46 {
-        e = e + 2;
+        e = e + 1;
+        if kind_at(&mut c, e) == 64 {
+            // `x.@f`: the descriptor sigil before the field name.
+            e = e + 1;
+        }
+        e = e + 1;
     }
     k := kind_at(&mut c, e);
     return is_assign_kind(k);
