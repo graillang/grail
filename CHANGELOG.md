@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Round 2 Atomic fixes (full-corpus fallout):** `lib/chan`'s cell table now borrows the
+  counter word at the stored address (the slot cast named the table entry once `Atomic`
+  became inline storage, livelocking every bounded channel), and an `Atomic<T>` cell is
+  always one word wide (narrow elements stored extended, as registers hold them), matching
+  the machine layer's 64-bit atom ops — narrow atomic fields in records no longer corrupt
+  their neighbours. The `atomic-inline-storage` corpus case asserts word sizes and drops
+  its snapshot copy (rejected since the affine tracking).
+
 - **Round 2 Atomic fix:** an `Atomic<T>` binding is now a tracked affine place, so copying an
   atomic (`b := a`, `(&a).*`) or moving it while borrowed as a method receiver
   (`a.store(consume(a))`) is rejected like any other non-Copy value, instead of silently
