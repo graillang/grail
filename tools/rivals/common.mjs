@@ -4,8 +4,16 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
+// Rival Go builds must not stamp VCS: a stray VCS directory in the tree (the sandbox's
+// .hg mount) otherwise fails every build. Per-pass GOFLAGS (compile-rivals) must compose
+// with -buildvcs=false, not replace it.
+function goEnv(options = {}) {
+  const base = options.env?.GOFLAGS ?? process.env.GOFLAGS ?? '';
+  return { ...process.env, ...(options.env ?? {}), GOFLAGS: [...base.split(/\s+/).filter(Boolean), '-buildvcs=false'].join(' ') };
+}
+
 export function run(argv, options = {}) {
-  const env = { ...process.env, GOFLAGS: [...(process.env.GOFLAGS ?? '').split(/\s+/).filter(Boolean), '-buildvcs=false'].join(' '), ...(options.env ?? {}) };
+  const env = goEnv(options);
   const result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, ...options, env });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${argv.join(' ')} failed (${result.signal ?? result.status})\n${result.stdout}${result.stderr}`);
@@ -21,7 +29,7 @@ export function measurer(root, work) {
   // instructions (all threads), and what the program printed.
   return (argv, options = {}) => {
     const out = join(work, `measure.${process.pid}.json`);
-    const env = { ...process.env, GOFLAGS: [...(process.env.GOFLAGS ?? '').split(/\s+/).filter(Boolean), '-buildvcs=false'].join(' '), ...(options.env ?? {}) };
+    const env = goEnv(options);
     const result = spawnSync(exe, [out, ...argv], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, timeout: 1_800_000, ...options, env });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`${argv.join(' ')} failed (${result.signal ?? result.status})\n${result.stdout}${result.stderr}`);
