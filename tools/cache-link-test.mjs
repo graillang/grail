@@ -24,7 +24,7 @@ function descriptors(flags, order) {
   for (const which of order) {
     const cwd = join(base, which);
     mkdirSync(cwd, { recursive: true });
-    writeFileSync(join(cwd, 'a.grl'), `@derive(Error)
+    writeFileSync(join(cwd, 'a.grl'), `$derive(Error)
 enum Bad { No }
 fn may(f: bool) -> Bad!u64 { if f { return Bad::No; } return 1; }
 fn main(){ ${which === 'b' ? 'println(0);' : ''} println(may(false) ?? 0); }
