@@ -17857,7 +17857,7 @@ fn load_file(c: &mut C, index: u64) {
             open := bstack.pop() ?? panic("bstack is not empty");
             bmatch[open] = i + 1;
         }
-        if ((k == 64) || ((k == 1) && is_at(&mut c, i, "comptime"))) && is_at(&mut c, i + 1, "embed") && is_at(&mut c, i + 2, "(") && (kind_at(&mut c, i + 3) == 3) && is_at(&mut c, i + 4, ")") {
+        if (k == 64) && is_at(&mut c, i + 1, "embed") && is_at(&mut c, i + 2, "(") && (kind_at(&mut c, i + 3) == 3) && is_at(&mut c, i + 4, ")") {
             saved_file := c.file.replace(index);
             rel := decode_literal(&mut c, i + 3);
             snapshot_embed(&mut c, rel);
@@ -21026,15 +21026,14 @@ fn lifetime_parameters(c: &mut C) {
     c.type_interfaces = u64[][];
     if eat(&mut c, "<") {
         while true {
-            // A value parameter (docs/design/comptime.md, C2): `<const k: u64>` in the generic list;
-            // the old `@k: u64` spelling is still accepted during the migration. It is a type
+            // A value parameter (docs/design/comptime.md, C2): `<@k: u64>` in the generic list.
+            // It is a type
             // parameter whose binding is a type-level constant, so specialisation, naming and
             // interfaces handle it with no second mechanism; bounds bit 4 marks it and the bits above
             // carry its declared type.
             mut value_param := eat(&mut c, "@");
             if !value_param && is(&mut c, "const") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, ":") {
-                advance(&mut c);
-                value_param = true;
+                fail(&mut c, "the `<const N>` generic spelling was removed in 0.10.0: write `<@N: T>`");
             }
             if value_param {
                 n := ident(&mut c);
@@ -24118,14 +24117,41 @@ fn unsafe_policy_of(c: &C, path: &[u8]) -> u64 {
 fn is_tok(c: &mut C, i: u64, text: &[u8]) -> bool {
     return (i < c.toks.len()) && (kind_at(&mut c, i) == 1) && is_at(&mut c, i, text);
 }
-// An attribute sigil: `$name` is canonical (round 2); `@name` is the dual-accepted legacy spelling.
-// Comptime forms keep `@` alone - the sigils are never interchangeable there.
+// An attribute sigil: `$name` only (round 2 hard removal, 0.10.0). The legacy `@name` spelling
+// is rejected at the consumption loops naming the `$` form. Comptime forms keep `@` alone.
 fn attr_sigil_at(c: &mut C, p: u64) -> bool {
     k := kind_at(&mut c, p);
     return (k == 36) || (k == 64);
 }
 fn attr_sigil_here(c: &mut C) -> bool {
     return attr_sigil_at(&mut c, c.pos);
+}
+// Round 2 hard removal (0.10.0): `@derive`-style attributes are gone; `$` is the attribute sigil.
+// True when the current tokens are `@` + an attribute name. Consumption loops reject before parsing.
+fn attr_legacy_ahead(c: &mut C) -> bool {
+    if kind_at(&mut c, c.pos) != 64 {
+        return false;
+    }
+    if kind_at(&mut c, c.pos + 1) != 1 {
+        return false;
+    }
+    return is_at(&mut c, c.pos + 1, "derive") || is_at(&mut c, c.pos + 1, "align") || is_at(&mut c, c.pos + 1, "c")
+        || is_at(&mut c, c.pos + 1, "copy") || is_at(&mut c, c.pos + 1, "packed") || is_at(&mut c, c.pos + 1, "non_exhaustive")
+        || is_at(&mut c, c.pos + 1, "thread_affine") || is_at(&mut c, c.pos + 1, "deprecated")
+        || is_at(&mut c, c.pos + 1, "no_alloc") || is_at(&mut c, c.pos + 1, "no_panic")
+        || is_at(&mut c, c.pos + 1, "no_block") || is_at(&mut c, c.pos + 1, "no_suspend")
+        || is_at(&mut c, c.pos + 1, "no_host") || is_at(&mut c, c.pos + 1, "deterministic")
+        || is_at(&mut c, c.pos + 1, "pure") || is_at(&mut c, c.pos + 1, "strict")
+        || is_at(&mut c, c.pos + 1, "bounded") || is_at(&mut c, c.pos + 1, "action")
+        || is_at(&mut c, c.pos + 1, "invariant") || is_at(&mut c, c.pos + 1, "witness");
+}
+fn reject_legacy_attr(c: &mut C) {
+    name := tok_text(&mut c, c.pos + 1);
+    mut msg := copy_bytes("the `@` attribute spelling was removed in 0.10.0: write `$");
+    push_bytes(&mut msg, &name);
+    push_bytes(&mut msg, "` instead");
+    fail(&mut c, msg);
+    return;
 }
 // Whether the declaration starting at token `at` (its `extern`) carries an effect claim: the
 // `$no_alloc`-style attributes before it, past a `pub` or `pub(crate)`.
@@ -35263,12 +35289,21 @@ fn implementation(c: &mut C, pass: u64) {
         while !eat(&mut c, "}") {
             // A method carries effect claims the way a function does: `$no_alloc pub fn find(..)`.
             while attr_sigil_here(&mut c) {
+                if attr_legacy_ahead(&mut c) {
+                    reject_legacy_attr(&mut c);
+                }
                 if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
                     fail(&mut c, "a method in an impl block takes `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, `$pure` and `$deprecated` only");
                 }
             }
             public := parse_visibility(&mut c);
-            while (public != 0) && attr_sigil_here(&mut c) && (dep_attr_form(&mut c) != 0) {
+            while (public != 0) && attr_sigil_here(&mut c) {
+                if attr_legacy_ahead(&mut c) {
+                    reject_legacy_attr(&mut c);
+                }
+                if dep_attr_form(&mut c) == 0 {
+                    break;
+                }
             }
             saved_mdep := c.in_deprecated;
             func(&mut c, pass, public);
@@ -35473,6 +35508,9 @@ fn implementation(c: &mut C, pass: u64) {
             continue;
         }
         while attr_sigil_here(&mut c) {
+            if attr_legacy_ahead(&mut c) {
+                reject_legacy_attr(&mut c);
+            }
             if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
                 fail(&mut c, "a method in an impl block takes `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, `$pure` and `$deprecated` only");
             }
@@ -35964,7 +36002,7 @@ fn ct_layout(c: &mut C, align: u64) -> u64 {
     if (is_rec || is_en) && (c.ct_pass != 0) && (c.ct_pass < 3) && c.ct_in_if {
         // A module-level comptime if decides which declarations exist, so it is decided in every pass,
         // before record layouts are complete: it can test scalars and target, not a record.
-        fail(&mut c, "a module-level comptime if cannot depend on the layout of a record; test it with comptime assert, or inside a function");
+        fail(&mut c, "a module-level @if cannot depend on the layout of a record; test it with @assert, or inside a function");
     }
     if (base == 0) || (k == 18) || (k == 21) || (k == 23) || (k == 24) || (k == 26) || (is_c_record(&mut c, base) != 0) {
         if align != 0 {
@@ -36026,7 +36064,7 @@ fn ct_offset_of(c: &mut C) -> u64 {
     expect(&mut c, "(");
     mut base := base_type(&mut c, ty);
     if (c.ct_pass != 0) && (c.ct_pass < 3) && c.ct_in_if {
-        fail(&mut c, "a module-level comptime if cannot depend on the layout of a record; test it with comptime assert, or inside a function");
+        fail(&mut c, "a module-level @if cannot depend on the layout of a record; test it with @assert, or inside a function");
     }
     mut off: u64 = 0;
     while true {
@@ -36085,19 +36123,21 @@ fn ct_operand(c: &mut C) -> CVal {
         advance(&mut c);
         return ct_bytes(&mut c, 3, bytes);
     }
-    if ((k == 64) || ((k == 1) && is_at(&mut c, here, "comptime"))) && is_at(&mut c, here + 1, "embed") {
+    if (k == 1) && is_at(&mut c, here, "comptime") && is_at(&mut c, here + 1, "embed") {
+        fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@embed(...)`");
+    }
+    if (k == 64) && is_at(&mut c, here + 1, "embed") {
         bytes := embed_bytes(&mut c);
         return ct_bytes(&mut c, 2, bytes);
     }
     if (k == 1) && is_at(&mut c, here, "comptime") {
-        advance(&mut c);
-        return ct_primary(&mut c);
+        fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@` before the expression");
     }
     if (k == 1) && (c.ct_loop_names.len() != 0) && is_at(&mut c, here + 1, ".") && is_at(&mut c, here + 2, "get")
         && is_at(&mut c, here + 3, "(") && (find_local(&mut c, tok_text(&mut c, here)) == 0) {
         cb := ct_loop_binding(&mut c, tok_text(&mut c, here));
         if cb != 0 {
-            return ct_descriptor_get(&mut c, cb);
+            fail(&mut c, "`f.get(x)` was removed in 0.10.0: write `x.@f`");
         }
     }
     if (k == 1) && (c.ct.active != 0) {
@@ -36787,15 +36827,14 @@ fn ct_select(c: &mut C) -> u64 {
     while true {
         expect(&mut c, "if");
         cond := ct_expr(&mut c, 0);
-        take := ct_bool(&mut c, cond, "comptime if needs a bool condition");
-        if !is(&mut c, "{") { fail(&mut c, "expected { after the comptime if condition"); }
+        take := ct_bool(&mut c, cond, "@if needs a bool condition");
+        if !is(&mut c, "{") { fail(&mut c, "expected { after the @if condition"); }
         if (take != 0) && (selected == NO_TYPE) { selected = c.pos; }
         skip_braces(&mut c);
         if !eat(&mut c, "else") { break; }
         if eat(&mut c, "@") { continue; }
         if is(&mut c, "comptime") && is_at(&mut c, c.pos + 1, "if") {
-            advance(&mut c);
-            continue;
+            fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `else @if`");
         }
         if !is(&mut c, "{") { fail(&mut c, "expected { after else"); }
         if selected == NO_TYPE { selected = c.pos; }
@@ -36829,7 +36868,7 @@ fn ct_assert(c: &mut C) {
     holds := ct_bool(&mut c, cond, "comptime assert needs a bool condition");
     expect(&mut c, ",");
     if kind(&mut c) != 3 {
-        fail(&mut c, "comptime assert needs a message: comptime assert(condition, \"why it must hold\")");
+        fail(&mut c, "@assert needs a message: @assert(condition, \"why it must hold\")");
     }
     text := decode_literal(&mut c, c.pos);
     advance(&mut c);
@@ -36839,7 +36878,7 @@ fn ct_assert(c: &mut C) {
     if (holds == 0) && (unbound == 0) {
         c.pos = at - 1;
         mut msg := u8[];
-        push_bytes(&mut msg, "comptime assert failed: ");
+        push_bytes(&mut msg, "@assert failed: ");
         push_bytes(&mut msg, text);
         if c.current_spec != 0 {
             spec := &c.specs[c.current_spec - 1];
@@ -36895,13 +36934,13 @@ fn ct_form(c: &mut C, pass: u64, top: u64) {
     }
     if is(&mut c, "for") {
         if top != 0 {
-            fail(&mut c, "comptime for is a statement: it unrolls a block inside a function");
+            fail(&mut c, "@for is a statement: it unrolls a block inside a function");
         }
         ct_for(&mut c, 0);
         c.ct_pass = old_pass;
         return;
     }
-    fail(&mut c, "unknown compile-time form: expected comptime if, comptime assert or comptime for here");
+    fail(&mut c, "unknown compile-time form: expected @if, @assert or @for here");
     return;
 }
 struct CTRes {
@@ -37327,12 +37366,12 @@ fn ct_certify(c: &mut C, f: u64, map: &u64[]) {
 fn ct_certify_range(c: &mut C, end: u64) {
     while c.pos < end {
         ct_charge(&mut c, 1);
-        if (is(&mut c, "@") || is(&mut c, "comptime")) && is_at(&mut c, c.pos + 1, "for") {
+        if is(&mut c, "@") && is_at(&mut c, c.pos + 1, "for") {
             advance(&mut c);
             ct_for(&mut c, 2);
             continue;
         }
-        if (is(&mut c, "@") || is(&mut c, "comptime")) && is_at(&mut c, c.pos + 1, "if") {
+        if is(&mut c, "@") && is_at(&mut c, c.pos + 1, "if") {
             advance(&mut c);
             open := ct_select(&mut c);
             if open != NO_TYPE {
@@ -37526,8 +37565,7 @@ fn ct_block(c: &mut C, tail: bool) -> CVal {
             ct_prefix = true;
         } else if is(&mut c, "comptime")
             && (is_at(&mut c, c.pos + 1, "for") || is_at(&mut c, c.pos + 1, "assert") || is_at(&mut c, c.pos + 1, "if")) {
-            advance(&mut c);
-            ct_prefix = true;
+            fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@for`, `@assert` or `@if`");
         }
         if ct_prefix {
             if is(&mut c, "for") {
@@ -37742,26 +37780,6 @@ fn ct_construct(c: &mut C) -> CVal {
     return ct_object(&mut c, ty, data);
 }
 // `f.get(x)` in compile-time evaluation: the field `f` names, read out of the record value `x`.
-fn ct_descriptor_get(c: &mut C, b: u64) -> CVal {
-    at := c.pos;
-    advance(&mut c);
-    advance(&mut c);
-    expect(&mut c, "get");
-    expect(&mut c, "(");
-    v := ct_expr(&mut c, 0);
-    expect(&mut c, ")");
-    if ty_kind(&mut c, v.ty) != 8 {
-        ct_refuse(&mut c);
-    }
-    obj := v.value;
-    d := ty_arg(&mut c, v.ty);
-    i := ct_member(&mut c, v.ty, b);
-    check_field_access(&mut c, d, i, at, "read");
-    if i >= c.ct.objects[obj].len() {
-        fail(&mut c, "compile-time index out of bounds");
-    }
-    return ct_val(c.ct.objects[obj][i].value, c.ct.objects[obj][i].ty);
-}
 fn ct_project(c: &mut C, initial: CVal) -> CVal {
     mut v := initial;
     while (v.ty == 2) || (v.ty == 3) || (ty_kind(&mut c, v.ty) == 6) || (ty_kind(&mut c, v.ty) == 8) {
@@ -37928,14 +37946,14 @@ fn ct_for(c: &mut C, mode: u64) -> CVal {
     which := ident(&mut c);
     want_enum := same(which, "variants");
     if !want_enum && !same(which, "fields") {
-        fail(&mut c, "comptime for iterates fields(T) or variants(E)");
+        fail(&mut c, "@for iterates fields(T) or variants(E)");
     }
     expect(&mut c, "(");
     ty := parse_type(&mut c);
     expect(&mut c, ")");
     open := c.pos;
     if !is(&mut c, "{") {
-        fail(&mut c, "expected { after the comptime for list");
+        fail(&mut c, "expected { after the @for list");
     }
     close := block_end(&mut c, open);
     mut t := ty;
@@ -39699,7 +39717,9 @@ fn static_resolve(c: &mut C, i: u64) {
     mut text := u8[];
     k := kind(&mut c);
     if is(&mut c, "comptime") {
-        advance(&mut c);
+        fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@` before the initializer (`static X: T = @f();`)");
+    }
+    if false {
         r := ct_freeze(&mut c, NO_TYPE);
         if (r.ty == ty) || (is_float(&mut c, ty) && is_float(&mut c, r.ty)) {
             value = static_float_bits(&mut c, r.value, r.ty, ty);
@@ -46874,10 +46894,8 @@ fn fx_bounded_refuse(c: &mut C, n: u64, why: &[u8], hint: &[u8]) {
 }
 fn toplevel_item(c: &mut C, pass: u64) {
     if true {
-        if (kind(&mut c) == 1) && is(&mut c, "comptime")
-            && (is_at(&mut c, c.pos + 1, "if") || is_at(&mut c, c.pos + 1, "assert") || is_at(&mut c, c.pos + 1, "for")) {
-            ct_form(&mut c, pass, 1);
-            return;
+        if (kind(&mut c) == 1) && is(&mut c, "comptime") {
+            fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@if`, `@assert` or `@for`");
         }
         if attr_sigil_here(&mut c) {
             // Attributes a declaration carries: `$strict` (refinements), `$no_alloc` and `$no_panic`
@@ -46885,6 +46903,9 @@ fn toplevel_item(c: &mut C, pass: u64) {
             mut attrs := 0;
             mut strict_decl := 0;
             while attr_sigil_here(&mut c) {
+                if attr_legacy_ahead(&mut c) {
+                    reject_legacy_attr(&mut c);
+                }
                 mode := ref_strict_form(&mut c);
                 if mode == 1 {
                     strict_decl = 1;
@@ -46915,7 +46936,13 @@ fn toplevel_item(c: &mut C, pass: u64) {
             fail(&mut c, "module-level `NAME := expr;` was removed in 0.9.0: write `const NAME: T = expr;` (or `static NAME: T = expr;`)");
         }
         // `pub @c struct` / `pub @copy enum` / `pub @deprecated fn`: attributes may follow visibility too.
-        while (public != 0) && attr_sigil_here(&mut c) && ((layout_attr_form(&mut c) != 0) || (dep_attr_form(&mut c) != 0)) {
+        while (public != 0) && attr_sigil_here(&mut c) {
+            if attr_legacy_ahead(&mut c) {
+                reject_legacy_attr(&mut c);
+            }
+            if (layout_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
+                break;
+            }
         }
         if eat(&mut c, "use") {
             parse_use_item(&mut c, pass, public);
@@ -50574,63 +50601,10 @@ fn descriptor_get_ahead(c: &mut C) -> bool {
 }
 // The base value `x` of `f.get(x)`: a simple binding keeps its place (with the mutability
 // rule a `&mut` or assignment owes); anything else is an expression evaluated to a value.
-fn descriptor_get_base(c: &mut C, address: u64) -> Val {
-    if kind(&mut c) == 1 && is_at(&mut c, c.pos + 1, ")") {
-        name := ident(&mut c);
-        l := find_local(&mut c, name);
-        if l != 0 {
-            id := local_id(&mut c, l - 1);
-            ty := local_ty(&mut c, l - 1);
-            commit_flex(&mut c, l - 1);
-            if address >= 2 {
-                if ty_kind(&mut c, ty) != 7 {
-                    require_mutable_binding(&mut c, id, 1);
-                }
-            }
-            return val(id, ty);
-        }
-        fail(&mut c, "f.get(x) needs a binding or value x");
-    }
-    if address >= 2 {
-        fail(&mut c, "f.get(x) takes a binding x when borrowed or assigned");
-    }
-    return expr(&mut c, 0);
-}
-// `f.get(x)`: the field descriptor `f` names, projected from `x`. `address` matches field_path:
-// 0 reads the value, 1/2 form `&f.get(x)` / `&mut f.get(x)`, 3 is the place an assignment writes.
 fn descriptor_get(c: &mut C, address: u64) -> Val {
-    at := c.pos;
-    name := tok_text(&mut c, c.pos);
-    b := ct_loop_binding(&mut c, name);
-    if b == 0 {
-        fail(&mut c, "f.get(x) needs a field from an enclosing comptime for f in fields(T)");
-    }
-    advance(&mut c);
-    advance(&mut c);
-    expect(&mut c, "get");
-    expect(&mut c, "(");
-    base := descriptor_get_base(&mut c, address);
-    expect(&mut c, ")");
-    next_dot := kind(&mut c) == 46;
-    step := field_step(&mut c, base, base.ty, 0, 0, b, "", at, address, next_dot && (address == 0));
-    mut v := val(step.t, step.ty);
-    if step.done == 0 {
-        if next_dot {
-            v = field_path(&mut c, step.t, step.ty, address);
-        } else {
-            observe(&mut c, step.t);
-        }
-    }
-    if address == 1 || address == 2 {
-        target := target_of(&mut c, v.t);
-        r := resource(&mut c, v.t);
-        info := &c.resources[r - 1];
-        source := info.base - 1;
-        return borrow_reference(&mut c, v.t, v.ty, source, target, address - 1);
-    }
-    return v;
+    fail(&mut c, "`f.get(x)` was removed in 0.10.0: write `x.@f`");
+    return val(0, 0);
 }
-
 fn place(c: &mut C, write: u64, slot: u64) -> Val {
     name := ident(&mut c);
     mut l := find_local(&mut c, name);
@@ -72819,9 +72793,12 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
     if (k == 46) && (next_kind(&mut c) == 1) && (c.raw == 0) {
         return dot_variant(&mut c, expected);
     }
-    // `comptime expr` (or the legacy `@expr`): the next operand, folded at compile time (stage C1:
+    // `@expr`: the next operand, folded at compile time (stage C1:
     // literals, constants, size_of, align_of and target; a call in it is the run tier, C3).
-    if ((k == 64) || ((k == 1) && is(&mut c, "comptime"))) && is_at(&mut c, c.pos + 1, "embed") {
+    if (k == 1) && is(&mut c, "comptime") && is_at(&mut c, c.pos + 1, "embed") {
+        fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@embed(...)`");
+    }
+    if (k == 64) && is_at(&mut c, c.pos + 1, "embed") {
         return embed_file(&mut c);
     }
     if (k == 1) && (c.ct_loop_names.len() != 0) && is_at(&mut c, c.pos + 1, ".") && is_at(&mut c, c.pos + 2, "get")
@@ -82160,6 +82137,9 @@ fn statement_body(c: &mut C) {
         fail(&mut c, "a static is declared at module level, not inside a function: move it out of the body");
     }
     after := c.pos + 1;
+    if attr_legacy_ahead(&mut c) && is_at(&mut c, after, "bounded") {
+        reject_legacy_attr(&mut c);
+    }
     if attr_sigil_here(&mut c) && is_at(&mut c, after, "bounded") {
         // `$bounded(N) while ...`: the claim is proved here, before the loop is compiled.
         fx_bounded_form(&mut c);
@@ -82175,8 +82155,7 @@ fn statement_body(c: &mut C) {
     }
     if (kind(&mut c) == 1) && is(&mut c, "comptime")
         && (is_at(&mut c, after, "if") || is_at(&mut c, after, "assert") || is_at(&mut c, after, "for")) {
-        ct_form(&mut c, 0, 0);
-        return;
+        fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@if`, `@assert` or `@for`");
     }
     // An `unsafe { ... }` block is the explicit boundary for foreign calls. It is
     // lexical and checked: move/drop/borrow rules still apply inside the body.

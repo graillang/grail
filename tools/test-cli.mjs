@@ -90,11 +90,11 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
 // as one item. Value parameters are generic, and a hand-broken parameter list stays one per line.
 {
   const wrap = join(work, 'wrap.grl');
-  writeFileSync(wrap, "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(map: &Map<K, V>, key: K, value: V) -> V? { None }\nfn valid(s: &S, slots: &S[]) -> bool { s.slot < slots.len() && slots[s.slot].kind == s.kind && slots[s.slot].instance == s.instance + 1000 }\nstruct Bounded<T, const N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(Insert { key: key, value: value }, |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value));\n}\n");
+  writeFileSync(wrap, "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(map: &Map<K, V>, key: K, value: V) -> V? { None }\nfn valid(s: &S, slots: &S[]) -> bool { s.slot < slots.len() && slots[s.slot].kind == s.kind && slots[s.slot].instance == s.instance + 1000 }\nstruct Bounded<T, @N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(Insert { key: key, value: value }, |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value));\n}\n");
   run(['fmt', wrap]);
-  assert.equal(readFileSync(wrap, 'utf8'), "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(\n    map: &Map<K, V>,\n    key: K,\n    value: V\n) -> V? {\n    None\n}\nfn valid(s: &S, slots: &S[]) -> bool {\n    s.slot < slots.len()\n        && slots[s.slot].kind == s.kind\n        && slots[s.slot].instance == s.instance + 1000\n}\nstruct Bounded<T, const N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(\n        Insert { key: key, value: value },\n        |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value)\n    );\n}\n", 'wrapping follows structure and precedence');
+  assert.equal(readFileSync(wrap, 'utf8'), "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(\n    map: &Map<K, V>,\n    key: K,\n    value: V\n) -> V? {\n    None\n}\nfn valid(s: &S, slots: &S[]) -> bool {\n    s.slot < slots.len()\n        && slots[s.slot].kind == s.kind\n        && slots[s.slot].instance == s.instance + 1000\n}\nstruct Bounded<T, @N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(\n        Insert { key: key, value: value },\n        |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value)\n    );\n}\n", 'wrapping follows structure and precedence');
   run(['fmt', wrap]);
-  assert.equal(readFileSync(wrap, 'utf8'), "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(\n    map: &Map<K, V>,\n    key: K,\n    value: V\n) -> V? {\n    None\n}\nfn valid(s: &S, slots: &S[]) -> bool {\n    s.slot < slots.len()\n        && slots[s.slot].kind == s.kind\n        && slots[s.slot].instance == s.instance + 1000\n}\nstruct Bounded<T, const N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(\n        Insert { key: key, value: value },\n        |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value)\n    );\n}\n", 'wrapped output is a fixed point');
+  assert.equal(readFileSync(wrap, 'utf8'), "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(\n    map: &Map<K, V>,\n    key: K,\n    value: V\n) -> V? {\n    None\n}\nfn valid(s: &S, slots: &S[]) -> bool {\n    s.slot < slots.len()\n        && slots[s.slot].kind == s.kind\n        && slots[s.slot].instance == s.instance + 1000\n}\nstruct Bounded<T, @N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(\n        Insert { key: key, value: value },\n        |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value)\n    );\n}\n", 'wrapped output is a fixed point');
   checks += 2;
 }
 
@@ -180,12 +180,12 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   checks += 2;
 }
 
-// An attribute with arguments (`@derive(Hash)`) ends with its `)`: the item after it is laid out
-// as an item. It once sent the rest of the file into list layout (`@derive(\n    Hash\n) struct`,
+// An attribute with arguments (`$derive(Hash)`) ends with its `)`: the item after it is laid out
+// as an item. It once sent the rest of the file into list layout (`$derive(\n    Hash\n) struct`,
 // `} impl`, a `,` after each method), and the output no longer parsed.
 {
   const derived = join(work, 'derive-attribute.grl');
-  writeFileSync(derived, "use hash;\n\n@derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n");
+  writeFileSync(derived, "use hash;\n\n$derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n");
   run(['fmt', derived]);
   assert.equal(readFileSync(derived, 'utf8'), "use hash;\n\n$derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl hash::Equal for CellKey {\n    fn equal<a, b>(l: &a Self, r: &b Self) -> bool {\n        l.x == r.x && l.y == r.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n", 'fmt lays out the item after an attribute');
   run(['fmt', derived]);
@@ -195,7 +195,7 @@ assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
   // `extern "C" [as "..."] fn ... { ... }` keeps declaration-header state until `fn` so exported
   // C callbacks format as blocks and reach a fixed point in one pass.
   const extCb = join(work, 'extern-callback.grl');
-  writeFileSync(extCb, 'extern "C" fn add1(x: u64) -> u64 { x + 1 }\n@no_alloc @no_block extern "C" as "cb_v1" fn cb(x: u64) -> u64 { x + 2 }\nfn main() {}\n');
+  writeFileSync(extCb, 'extern "C" fn add1(x: u64) -> u64 { x + 1 }\n$no_alloc $no_block extern "C" as "cb_v1" fn cb(x: u64) -> u64 { x + 2 }\nfn main() {}\n');
   const extExpected = 'extern "C" fn add1(x: u64) -> u64 {\n    x + 1\n}\n$no_alloc $no_block extern "C" as "cb_v1" fn cb(x: u64) -> u64 {\n    x + 2\n}\nfn main() {}\n';
   run(['fmt', extCb]);
   assert.equal(readFileSync(extCb, 'utf8'), extExpected, 'fmt lays out extern "C" fn bodies as blocks');
@@ -283,7 +283,7 @@ for (const name of ['wide.grl', 'chains.grl']) {
   const reparsed = run(['check', file], undefined, false);
   assert.equal(reparsed.status, 0, `formatted tests/fmt/${name} does not check:\n${reparsed.stdout ?? ''}${reparsed.stderr ?? ''}`); checks++;
 }
-// The 0.4.0 forms (`r.*`, `^T`, `[N]T`, `pub @c struct`, `defer`, `??`, `&=`, `for i, x`, `&str`,
+// The 0.4.0 forms (`r.*`, `^T`, `[N]T`, `pub $c struct`, `defer`, `??`, `&=`, `for i, x`, `&str`,
 // `&static str`, `f"..."`, `.Variant`, `enum E: u8`, `Foo { x: 1, .. }`, `distinct`,
 // `interface Add<Rhs = Self>`, `impl ops::Mul<f32> for T`, `<<=`) come out of the formatter as written.
 for (const name of ['v04_syntax.grl', 'v04_exits.grl', 'v04_strings.grl', 'v04_enums.grl', 'v04_ops.grl']) {
@@ -721,8 +721,8 @@ numbers = ["wrap", "stable"]
   writeFileSync(join(cwd, 'src/api.grl'), `module api;
 use helper;
 use numbers;
-@no_alloc @no_block pub fn downstream() -> u64 { helper::relay() + numbers::stable(8) }
-@no_block fn private_use() -> u64 { numbers::wrap(9) }
+$no_alloc $no_block pub fn downstream() -> u64 { helper::relay() + numbers::stable(8) }
+$no_block fn private_use() -> u64 { numbers::wrap(9) }
 `);
   writeFileSync(join(cwd, 'src/helper.grl'), `module helper;
 use numbers;
@@ -731,7 +731,7 @@ pub fn relay() -> u64 { numbers::wrap(7) }
   const provider = claim => writeFileSync(join(dir, 'numbers/src/numbers.grl'), `module numbers;
 fn local() {}
 ${claim}pub fn wrap<T>(x: T) -> T { local(); x }
-${claim ? '@no_block ' : ''}@no_alloc pub fn stable(x: u64) -> u64 { x }
+${claim ? '$no_block ' : ''}$no_alloc pub fn stable(x: u64) -> u64 { x }
 `);
   provider('');
   run(['update', '--offline'], cwd, true, env);
@@ -754,7 +754,7 @@ ${claim ? '@no_block ' : ''}@no_alloc pub fn stable(x: u64) -> u64 { x }
   assert.doesNotMatch(narrowed, /helper::relay: computed /);
   assert.match(report('effects:api::private_use'), /\$no_block: api::private_use -> numbers::wrap<u64>/);
   assert.match(report('effects:main'), /no declared effects/);
-  provider('@no_alloc @no_block ');
+  provider('$no_alloc $no_block ');
   assert.match(report('effects'), /no inferred dependencies found/);
   assert.match(report('effects'), /api::downstream: computed alloc 0 /);
   provider('');
@@ -774,13 +774,13 @@ pub fn wrap<T>(x: T) -> T { x }
   writeFileSync(join(dir, 'api.grl'), `module api;
 use remote;
 use math;
-@no_block pub fn consume(v: remote::Handle) -> u64 { v.v }
-@no_block pub fn consume_again(v: remote::Handle) -> u64 { v.v }
-@no_alloc @no_block pub fn clamped(v: u64) -> u64 { v.max(1).min(300).clamp(0, 255) }
-@no_alloc @no_block pub fn signal(v: f64) -> f64 { v.clamp(-1.0, 1.0).sin().pow(2.0) }
-@no_alloc @no_block pub fn channel(v: f32) -> f32 { v.clamp(-1.0, 1.0).cos().exp() }
-@no_alloc pub fn signed(v: f64) -> f64 { v.signum() }
-@no_alloc @no_panic @no_block @no_suspend @no_host @deterministic pub fn cross() -> u64 { remote::wrap(3) }
+$no_block pub fn consume(v: remote::Handle) -> u64 { v.v }
+$no_block pub fn consume_again(v: remote::Handle) -> u64 { v.v }
+$no_alloc $no_block pub fn clamped(v: u64) -> u64 { v.max(1).min(300).clamp(0, 255) }
+$no_alloc $no_block pub fn signal(v: f64) -> f64 { v.clamp(-1.0, 1.0).sin().pow(2.0) }
+$no_alloc $no_block pub fn channel(v: f32) -> f32 { v.clamp(-1.0, 1.0).cos().exp() }
+$no_alloc pub fn signed(v: f64) -> f64 { v.signum() }
+$no_alloc $no_panic $no_block $no_suspend $no_host $deterministic pub fn cross() -> u64 { remote::wrap(3) }
 `);
   const check = name => ['check', '--no-entry', '--module-root', '.', 'api.grl', '--report', name];
   const text = run(check('effects'), dir).stdout;
@@ -804,7 +804,7 @@ use math;
   checks += 16;
 }
 // D7: effects are always part of the published interface (format 27). A callee whose body starts
-// allocating changes its published computed summary: the caller's `@no_alloc` promise is broken
+// allocating changes its published computed summary: the caller's `$no_alloc` promise is broken
 // once interfaces are rebuilt/reported, `--report effects --json` shows the widened facts, and
 // `grail iface diff` classes the widening as breaking. The cap lattice is checked as documented.
 {
@@ -813,7 +813,7 @@ use math;
   const lib = alloc =>
     `module lib;\npub fn helper() -> u64 { ${alloc ? 'mut v := u64[]; v.push(1); v.len()' : '1'} }\n`;
   writeFileSync(join(dir, 'lib.grl'), lib(false));
-  writeFileSync(join(dir, 'api.grl'), 'module api;\nuse lib;\n@no_alloc pub fn total() -> u64 { lib::helper() }\n');
+  writeFileSync(join(dir, 'api.grl'), 'module api;\nuse lib;\n$no_alloc pub fn total() -> u64 { lib::helper() }\n');
   writeFileSync(join(dir, 'wrap.grl'), 'module wrap;\nuse lib;\npub fn relay() -> u64 { lib::helper() }\n');
   writeFileSync(join(dir, 'main.grl'), 'use api;\nfn main() -> u64 { api::total() }\n');
   const cli = (args) => spawnSync(grail, args, { cwd: dir, encoding: 'utf8', timeout: 600_000 });
@@ -849,20 +849,20 @@ use math;
   const afterJson = JSON.parse(check(['--report', 'effects', '--json', 'wrap.grl']).stdout);
   const widened = afterJson.find(r => r.root === 'wrap::relay' && r.effect === 'no_alloc');
   assert.ok(widened && widened.path.includes('wrap::relay') && widened.path.includes('helper'), `D7: the widened JSON row must name the path: ${JSON.stringify(widened)}`);
-  // The caller's published `@no_alloc` promise is now broken when reported/rebuilt from source.
+  // The caller's published `$no_alloc` promise is now broken when reported/rebuilt from source.
   const broken = check(['--report', 'effects', 'api.grl']);
   assert.equal(broken.status, 1, `D7: the $no_alloc promise must break when the callee allocates\n${broken.stdout}${broken.stderr}`);
   assert.match(broken.stdout + broken.stderr, /`\$no_alloc` function `total` performs a heap allocation: it calls total -> helper -> rt_new/, broken.stdout + broken.stderr);
   // Building the program from source after the edit also refuses the promise.
   const rebuilt = cli(['build', '--module-root', '.', '-o', 'target/prog', 'main.grl']);
   assert.equal(rebuilt.status, 1, 'D7: the rebuild must refuse the broken promise');
-  // Cap lattice: `@pure` implies deterministic + no_host + no_block + no_suspend; a clean pure
-  // function is accepted and one reaching the host is refused under the `@pure` cap.
-  writeFileSync(join(dir, 'pure.grl'), 'use host;\n@pure\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\n@pure\nfn bad() -> u64 {\n    return host::now_ms();\n}\nfn main() {\n    println(good(3));\n}\n');
+  // Cap lattice: `$pure` implies deterministic + no_host + no_block + no_suspend; a clean pure
+  // function is accepted and one reaching the host is refused under the `$pure` cap.
+  writeFileSync(join(dir, 'pure.grl'), 'use host;\n$pure\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\n$pure\nfn bad() -> u64 {\n    return host::now_ms();\n}\nfn main() {\n    println(good(3));\n}\n');
   const pureBad = cli(['check', '--module-root', '.', 'pure.grl']);
   assert.equal(pureBad.status, 1, 'D7: $pure must refuse host access');
   assert.match(pureBad.stdout + pureBad.stderr, /\$pure` cannot verify `bad`/, pureBad.stdout + pureBad.stderr);
-  writeFileSync(join(dir, 'pure.grl'), '@pure\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\nfn main() {\n    println(good(3));\n}\n');
+  writeFileSync(join(dir, 'pure.grl'), '$pure\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\nfn main() {\n    println(good(3));\n}\n');
   const pureGood = cli(['check', '--module-root', '.', 'pure.grl']);
   assert.equal(pureGood.status, 0, `D7: a clean $pure function must check\n${pureGood.stdout}${pureGood.stderr}`);
   checks += 18;
@@ -1206,7 +1206,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   const ir = readFileSync(join(dir, 'target/main.s.tir'), 'utf8');
   assert.ok(ir.startsWith('ssair 1\n') && ir.length > 1000, `--emit-ir wrote ${ir.length} bytes of IR`); checks++;
   // `--show-derives` reaches the compiler for `build` and `check`, even after a warm build.
-  writeFileSync(join(dir, 'derive.grl'), 'use ops;\n@derive(Eq)\nstruct P { x: u64 }\nfn main() {\n    println(P { x: 1 } == P { x: 1 });\n}\n');
+  writeFileSync(join(dir, 'derive.grl'), 'use ops;\n$derive(Eq)\nstruct P { x: u64 }\nfn main() {\n    println(P { x: 1 } == P { x: 1 });\n}\n');
   assert.equal(run(['build', 'derive.grl'], dir).status, 0);
   for (const command of ['build', 'check']) {
     const shown = run([command, '--show-derives', 'derive.grl'], dir);
@@ -1224,7 +1224,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   const dir = join(work, 'effect-words'); mkdirSync(dir, { recursive: true });
   const store = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
   const build = (file, extra = []) => spawnSync(grail, ['build', file, '--cache', '--module-root', '.', ...extra, '-o', 'target/out'], { cwd: dir, encoding: 'utf8', env: store });
-  writeFileSync(join(dir, 'words.grl'), '// @no_alloc is only mentioned here\nfn main() {\n    println("@no_panic in a string");\n}\n');
+  writeFileSync(join(dir, 'words.grl'), '// $no_alloc is only mentioned here\nfn main() {\n    println("$no_panic in a string");\n}\n');
   const words = build('words.grl');
   assert.equal(words.status, 0, words.stdout + words.stderr);
   assert.match(words.stdout + words.stderr, /grail: cache: /, 'a mention in a comment or a string leaves the build per module'); checks++;
@@ -1232,7 +1232,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   // and the runtime through util (an overflow check), and is proved without one whole-program run.
   writeFileSync(join(dir, 'util.grl'), 'module util;\npub fn add(a: u64, b: u64) -> u64 {\n    return a + b;\n}\npub fn grow(v: &mut u64[]) {\n    v.push(1);\n    return;\n}\n');
   writeFileSync(join(dir, 'mid.grl'), 'module mid;\nuse util;\npub fn sum3(a: u64, b: u64, c: u64) -> u64 {\n    return util::add(util::add(a, b), c);\n}\npub fn push_one(v: &mut u64[]) {\n    util::grow(v);\n    return;\n}\n');
-  writeFileSync(join(dir, 'claim.grl'), 'use mid;\n@no_alloc\nfn quiet(x: u64) -> u64 {\n    return mid::sum3(x, 1, 2);\n}\nfn main() {\n    println(quiet(4));\n}\n');
+  writeFileSync(join(dir, 'claim.grl'), 'use mid;\n$no_alloc\nfn quiet(x: u64) -> u64 {\n    return mid::sum3(x, 1, 2);\n}\nfn main() {\n    println(quiet(4));\n}\n');
   const claim = build('claim.grl');
   assert.equal(claim.status, 0, claim.stdout + claim.stderr);
   // The store is the one the build above filled, so the runtime and the standard modules may be hits.
@@ -1246,7 +1246,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.match(again.stdout + again.stderr, /grail: cache: \d+ hit, 0 miss/, 'the claiming program is up to date from the store'); checks++;
   // The same claim over a callee that allocates two modules away: refused per module with the chain
   // the whole-program build names.
-  writeFileSync(join(dir, 'loud.grl'), 'use mid;\n@no_alloc\nfn loud(v: &mut u64[]) {\n    mid::push_one(v);\n    return;\n}\nfn main() {\n    mut v := u64[];\n    loud(&mut v);\n    println(v.len());\n}\n');
+  writeFileSync(join(dir, 'loud.grl'), 'use mid;\n$no_alloc\nfn loud(v: &mut u64[]) {\n    mid::push_one(v);\n    return;\n}\nfn main() {\n    mut v := u64[];\n    loud(&mut v);\n    println(v.len());\n}\n');
   const per = build('loud.grl');
   const whole = build('loud.grl', ['--whole-program']);
   assert.equal(per.status, 1, 'an allocating callee in another module refuses the claim');
@@ -1257,7 +1257,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   // A `dyn` value of an interface another module declares public: its implementations are not this
   // run's to see, so a claim over its drop is refused with that reason, per module and whole-program.
   writeFileSync(join(dir, 'speak.grl'), 'module speak;\npub interface Speak {\n    fn speak(&self) -> u64;\n}\npub struct Quiet { pub tag: u64 }\nimpl Speak for Quiet {\n    fn speak(&self) -> u64 {\n        return self.tag;\n    }\n}\npub fn quiet(t: u64) -> ^dyn Speak {\n    return ^Quiet { tag: t };\n}\n');
-  writeFileSync(join(dir, 'sink.grl'), 'use speak;\n@no_alloc\nfn sink(s: ^dyn speak::Speak) -> u64 {\n    return 0;\n}\nfn main() {\n    println(sink(speak::quiet(3)));\n}\n');
+  writeFileSync(join(dir, 'sink.grl'), 'use speak;\n$no_alloc\nfn sink(s: ^dyn speak::Speak) -> u64 {\n    return 0;\n}\nfn main() {\n    println(sink(speak::quiet(3)));\n}\n');
   for (const extra of [[], ['--whole-program']]) {
     const dyn = build('sink.grl', extra);
     assert.equal(dyn.status, 1, `a dyn drop of a public interface refuses the claim (${extra.join(' ') || 'per module'})`);
@@ -1271,7 +1271,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   const dir = join(work, 'effect-words');
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store'), GRAIL_FN_CACHE: '1' };
   writeFileSync(join(dir, 'client.grl'), `use provider;
-@no_alloc fn client() -> u64 { provider::wrap(7) }
+$no_alloc fn client() -> u64 { provider::wrap(7) }
 fn main() -> u64 { client() }
 `);
   for (const cmd of ['check', 'build']) {
@@ -1279,7 +1279,7 @@ fn main() -> u64 { client() }
       writeFileSync(join(dir, 'provider.grl'), `module provider;
 struct Guard { id: u64 }
 impl Drop for Guard { fn drop(&mut self) { ${alloc ? 'mut v := u64[]; v.push(1);' : ''} } }
-${claim ? '@no_alloc ' : ''}pub fn wrap<T>(x: T) -> T { g := Guard { id: 1 }; x }
+${claim ? '$no_alloc ' : ''}pub fn wrap<T>(x: T) -> T { g := Guard { id: 1 }; x }
 `);
       const r = spawnSync(grail, [cmd, '--json', '--cache', '--module-root', '.', 'client.grl'], { cwd: dir, encoding: 'utf8', env });
       assert.equal(r.status, Number(alloc), r.stdout + r.stderr);
@@ -1308,12 +1308,12 @@ ${claim ? '@no_alloc ' : ''}pub fn wrap<T>(x: T) -> T { g := Guard { id: 1 }; x 
     assert.equal(r.status, 0, `grail check of a program using \`${name}\` failed\n${r.stdout}${r.stderr}`);
   }
   checks++;
-  writeFileSync(join(dir, 'claim_loop.grl'), '@no_alloc\nfn total(v: &u64[]) -> u64 {\n    mut t := 0;\n    for x in v {\n        t = t.wrap_add(x.*);\n    }\n    return t;\n}\nfn main() {\n    v := u64[1, 2];\n    println(total(&v));\n}\n');
+  writeFileSync(join(dir, 'claim_loop.grl'), '$no_alloc\nfn total(v: &u64[]) -> u64 {\n    mut t := 0;\n    for x in v {\n        t = t.wrap_add(x.*);\n    }\n    return t;\n}\nfn main() {\n    v := u64[1, 2];\n    println(total(&v));\n}\n');
   const loop = check('claim_loop.grl');
   assert.equal(loop.status, 0, `grail check of a claimed loop over a borrowed vector failed\n${loop.stdout}${loop.stderr}`); checks++;
   // A float's inherent methods (lib/scalar.grl `impl f64`) are summarised under the symbol they are
   // emitted with, so a per-module build follows them as it follows the integer ones.
-  writeFileSync(join(dir, 'claim_float.grl'), '@no_alloc\nfn level(x: f64) -> f64 {\n    x.clamp(-1.0, 1.0)\n}\n@no_alloc\nfn small(x: f32) -> f32 {\n    x.signum().abs().min(2.0)\n}\nfn main() {\n    println(level(3.0));\n    println(small(-3.0));\n}\n');
+  writeFileSync(join(dir, 'claim_float.grl'), '$no_alloc\nfn level(x: f64) -> f64 {\n    x.clamp(-1.0, 1.0)\n}\n$no_alloc\nfn small(x: f32) -> f32 {\n    x.signum().abs().min(2.0)\n}\nfn main() {\n    println(level(3.0));\n    println(small(-3.0));\n}\n');
   const floats = check('claim_float.grl');
   assert.equal(floats.status, 0, `a $no_alloc call to f64::clamp checks per module\n${floats.stdout}${floats.stderr}`); checks++;
 }
@@ -1410,7 +1410,7 @@ if (process.platform === 'linux' && process.arch === 'x64') {
     settled: bool,
 }
 
-@pure
+$pure
 fn total_credits(s: &Escrow) -> u64 {
     return s.alice + s.bob + s.escrow;
 }
@@ -1432,7 +1432,7 @@ fn init() -> Escrow {
     };
 }
 
-@action
+$action
 fn deposit(s: &mut Escrow, amount: u64) -> bool
     requires amount <= 50
 {
@@ -1444,7 +1444,7 @@ fn deposit(s: &mut Escrow, amount: u64) -> bool
     return true;
 }
 
-@action
+$action
 fn release(s: &mut Escrow) -> bool {
     if s.escrow == 0 {
         return false;
@@ -1455,7 +1455,7 @@ fn release(s: &mut Escrow) -> bool {
     return true;
 }
 
-@action
+$action
 fn refund(s: &mut Escrow) -> bool {
     if s.escrow == 0 {
         return false;
@@ -1465,12 +1465,12 @@ fn refund(s: &mut Escrow) -> bool {
     return true;
 }
 
-@invariant
+$invariant
 fn credit_conserved(s: &Escrow) -> bool {
     return s.alice + s.bob + s.escrow == s.total_supply;
 }
 
-@witness
+$witness
 fn settlement_reachable(s: &Escrow) -> bool {
     return s.settled && s.bob >= 60;
 }
@@ -1478,7 +1478,7 @@ fn settlement_reachable(s: &Escrow) -> bool {
   const escrowFile = join(dir, 'escrow.grl');
   writeFileSync(escrowFile, escrowSource);
 
-  // 2. Formatter idempotency on contracts + invariant + witness + action + @pure
+  // 2. Formatter idempotency on contracts + invariant + witness + action + $pure
   const fmt1 = spawnSync(grail, ['fmt', escrowFile], { cwd: dir, encoding: 'utf8', env });
   assert.equal(fmt1.status, 0, `grail fmt escrow.grl failed\n${fmt1.stdout}${fmt1.stderr}`);
   const fmt2 = spawnSync(grail, ['fmt', '--check', escrowFile], { cwd: dir, encoding: 'utf8', env });
@@ -1828,7 +1828,7 @@ pub fn worker() -> u64 {
   checks++;
 }
 
-// Compiler warnings, --deny-warnings, @deprecated (with cross-module .iface propagation), W0001
+// Compiler warnings, --deny-warnings, $deprecated (with cross-module .iface propagation), W0001
 // JSON severity, explain, fmt idempotence, and docgen handling.
 {
   const dir = join(work, 'deprecated-warnings');
@@ -1837,31 +1837,31 @@ pub fn worker() -> u64 {
   writeFileSync(join(dir, 'src', 'legacy.grl'), [
     'module legacy;',
     '',
-    '@deprecated("use fresh() instead")',
+    '$deprecated("use fresh() instead")',
     'pub fn old_fn() -> u64 { return 10; }',
     '',
-    '@deprecated',
+    '$deprecated',
     'pub fn bare_old<T>(x: T) -> T { return x; }',
     '',
-    '@deprecated("use Modern")',
+    '$deprecated("use Modern")',
     'pub struct OldBox { pub val: u64 }',
     '',
-    '@deprecated',
+    '$deprecated',
     'impl OldBox {',
-    '    @deprecated("use value()")',
+    '    $deprecated("use value()")',
     '    pub fn get(&self) -> u64 { return self.val; }',
     '}',
     '',
-    '@deprecated("use NewTrait")',
+    '$deprecated("use NewTrait")',
     'pub interface OldIface { fn tag(&self) -> u64; }',
     '',
-    '@deprecated("use NEW_LIMIT")',
+    '$deprecated("use NEW_LIMIT")',
     'pub const OLD_LIMIT: u64 = 99;',
     '',
-    '@deprecated("use NEW_SEED")',
+    '$deprecated("use NEW_SEED")',
     'pub static OLD_SEED: u64 = 7;',
     '',
-    '@deprecated("wrapper")',
+    '$deprecated("wrapper")',
     'pub fn wrapper() -> u64 {',
     '    b := OldBox { val: old_fn() + OLD_LIMIT + OLD_SEED };',
     '    return bare_old(b.get());',
@@ -1933,7 +1933,7 @@ pub fn worker() -> u64 {
   assert.ok(exp.stdout.includes('W0001: use of deprecated item'), exp.stdout);
   checks++;
 
-  // grail fmt formats @deprecated("...") idempotently and grail doc indexes it.
+  // grail fmt formats $deprecated("...") idempotently and grail doc indexes it.
   const fmted = spawnSync(grail, ['fmt', join(dir, 'src', 'legacy.grl')], { cwd: dir, encoding: 'utf8', env, timeout: 30_000 });
   assert.equal(fmted.status, 0, fmted.stdout + fmted.stderr);
   const fmtChk = spawnSync(grail, ['fmt', '--check', join(dir, 'src', 'legacy.grl')], { cwd: dir, encoding: 'utf8', env, timeout: 30_000 });

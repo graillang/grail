@@ -86,9 +86,8 @@ One glyph, one job, by position:
 | `^` | Heap box prefix (`^T`, `^expr`, `^dyn`, `^Fn(..)`) and infix XOR/`^=` |
 | `?` | Absence/failure in every position: `T?` absence, `x?` propagation, `x ?? y` coalescing (§7) |
 
-The `comptime` keyword spellings, `<const N: T>`, `f.get(x)` and `@`-attribute spellings remain
-accepted during the round-2 migration window and are deleted in 0.10.0, with errors naming the
-`@`/`$` replacements.
+The `comptime` keyword spellings, `<const N: T>`, `f.get(x)` and `@`-attribute spellings were
+deleted in 0.10.0 (round 2 hard removal); each fails with an error naming its `@`/`$` replacement.
 
 ### Literals
 
@@ -984,10 +983,8 @@ refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and 
 > **Syntax note:** `@` introduces compile-time forms (`@if`, `@for`, `@assert(...)`, `@embed(...)`,
 > `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f`). `$` is reserved for declaration attributes, effects
 > and simulation markers (`$c`, `$packed`, `$derive(...)`, `$align(N)`, `$no_alloc`, `$bounded(N)`,
-> `$action`, ...). During the round-2 migration window the `comptime` keyword spellings, the
-> `<const N: T>` generic form and `f.get(x)` are still accepted alongside the `@` forms; they are
-> deleted in 0.10.0 with errors naming the `@` replacements, so the spellings below are the
-> current grammar.
+> `$action`, ...). The pre-0.10.0 `comptime` keyword spellings, `<const N: T>` and `f.get(x)` were
+> deleted in 0.10.0 with errors naming the `@` replacements.
 
 | Form | Scope | Meaning |
 |---|---|---|
@@ -1004,8 +1001,7 @@ refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and 
 binding of an enclosing `@for`. For a read, `x` may be any value expression; for
 `&x.@f`, `&mut x.@f`, `x.@f = v` and `x.@f op= v`, `x` must be a binding, and the
 projection lowers to the same field place as `x.f` (with the same mutability and `$packed`
-checks). `f.name` and `f.index` remain descriptor properties. (The `f.get(x)` spelling is accepted
-during the migration window only.)
+checks). `f.name` and `f.index` remain descriptor properties. (`f.get(x)` was deleted in 0.10.0.)
 
 ```grl
 $c struct Packet {
