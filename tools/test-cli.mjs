@@ -952,10 +952,23 @@ fn main() {
   if (spawnSync('clang', ['--version']).status === 0) {
     const rel = spawnSync(grail, ['build', 'checks.grl', '-o', join(work, 'checks-release'), '--release', '--report', 'checks'], { cwd: work, encoding: 'utf8', timeout: 900_000 });
     assert.equal(rel.status, 0, `--release --report checks builds: ${rel.stdout}${rel.stderr}`);
+    // The general body still divides by a dynamic k. LLVM can tail-duplicate its shared
+    // rt_trap block after lowering, especially with the exact three-word runtime signature.
+    // Count actual targets independently; don't mistake shared code for a removed check.
+    const image = join(work, 'checks-release');
+    const dis = spawnSync(process.env.GRAIL_OBJDUMP || 'llvm-objdump',
+      ['-d', '--disassemble-symbols=f_4_main_total', image], { encoding: 'utf8' });
+    assert.equal(dis.status, 0, dis.stderr);
+    const traps = dis.stdout.match(/<rt_trap>/g)?.length ?? 0;
+    assert.equal(dis.stdout.match(/<rt_fail>/g)?.length, 1, dis.stdout);
+    assert.ok(traps === 1 || traps === 3, dis.stdout);
     const row = rel.stdout.split('\n').find(line => line.includes('f_4_main_total')) ?? '';
-    assert.match(row, /^  f_4_main_total\t2\toverflow 1, index 1$/, `the release report of total: ${rel.stdout}`);
-    assert.equal(String(execute(join(work, 'checks-release'), []).stdout), '8\n', 'the reported release build runs');
-    checks += 3;
+    const kinds = traps === 1 ? 'overflow 1, index 1' : 'divide 1, overflow 2, index 1';
+    assert.equal(row, `  f_4_main_total\t${traps + 1}\t${kinds}`, rel.stdout);
+    // The inlined call with k = 1 must still lose the division check.
+    assert.match(rel.stdout, /^  f_4_main_main\t2\toverflow 1, index 1$/m, rel.stdout);
+    assert.equal(String(execute(image, []).stdout), '8\n', 'the reported release build runs');
+    checks += 7;
   }
   const bad = spawnSync(grail, ['build', 'checks.grl', '--report', 'nope'], { cwd: work, encoding: 'utf8' });
   assert.notEqual(bad.status, 0, '--report rejects unknown reports');
