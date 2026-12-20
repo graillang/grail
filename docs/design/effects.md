@@ -388,6 +388,18 @@ also annotate private helpers. Each effect is separate: `$no_alloc` does not pro
 - Narrow it with `grail check --report effects:api::downstream` (also accepts a private
   declaration or an emitted instance such as `'effects:api::relay<u64>'`). Bare names use
   the entry module. For a library, use `--no-entry` and qualify the selector.
+- `effects:api::relay` with no type arguments queries a generic **contract**, even if
+  there are no callers. Each JSON row for that query includes `callables` (direct
+  callback parameter names and checked types) and `instances` (available selectors).
+  Read `declared` for a `template` row: an unpromised cap is unknown, not a measured
+  allocation, wait or failure. `Fn<no_block, drop(no_alloc)>` bounds blocking on
+  invocation and allocation on discard, not vice versa. A bare `F: Fn(...)` can
+  leave either check to specialization. The **function's** promises still have to
+  hold in each instance; there is no blanket requirement to bound an unused callback.
+- `effects:api::relay<u64>` asks only about that emitted body and its dependencies.
+  The computed row does not change the template's interface. A different argument's
+  destructor, for example, can allocate even when the `u64` version does not. A
+  selector for an absent or ambiguous instance is an error, not a wildcard.
 - This is a human-readable report, not an additional proof or a reason to reject a build.
   `--report effects` also works beside `--cache`, split builds, `--interface` and `--json`;
   it shows named Grail callees and published interface rows, not all possible

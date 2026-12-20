@@ -951,7 +951,12 @@ To see published summaries and where a public claim relies on inference, use
 `--report effects:declared` for only the inferred-dependency section; add `--json` for machine
 readable output). `grail iface diff OLD.iface NEW.iface [--json]` compares two interfaces, exits 1
 on a breaking effect/API change, and `grail iface dump` renders the declared and computed rows.
-See [declarations versus facts](design/effects.md#interface-files).
+For a generic, `--report effects:api::relay` shows the **template** promises, direct
+callback types (including invocation and `drop(...)` bounds), and the instance names
+this build emitted. A missing promise is not a measured cost. Quote a listed instance,
+e.g. `--report 'effects:api::relay<u64>'`, to ask about just that body. A zero in
+its computed row is not a guarantee for other type arguments. `--report inputs` still
+needs a body. See [declarations versus facts](design/effects.md#interface-files).
 
 ### Effect Polymorphism on Callables
 

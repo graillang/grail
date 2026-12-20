@@ -45103,13 +45103,14 @@ fn fx_input_path(c: &C, parent: &u64[], from: u64, end: &[u8]) {
     host::print("\n");
 }
 // Resolve a source-level selector against the declarations, not a substring
-// of a linker symbol. Bare names are local to the entry module. A generic
-// needs the exact display name of an instance that this program emitted.
-fn fx_report_root(c: &mut C, selector: &[u8]) -> u64 {
+// of a linker symbol. Return the declaration and the emitted body separately
+// (both one-based). An uninstantiated template is a contract, not a body:
+// effects can describe it; inputs still needs an actual execution root.
+fn fx_report_target(c: &mut C, selector: &[u8]) -> (u64, u64) {
     mut m := u8[];
     if c.entry != 0 {
         if selector.len() == 0 {
-            return fx_find(&mut c, fx_func_symbol(&mut c, c.entry - 1));
+            return (c.entry, fx_find(&mut c, fx_func_symbol(&mut c, c.entry - 1)));
         }
         m = c.funcs[c.entry - 1].module.copy();
     }
@@ -45126,14 +45127,17 @@ fn fx_report_root(c: &mut C, selector: &[u8]) -> u64 {
         }
     }
     if start >= end {
-        return 0;
+        return (0, 0);
     }
     decl := find_func_direct(&mut c, m, selector[start..end]);
-    if (decl == 0) || (c.funcs[decl - 1].raw != 0) || (c.funcs[decl - 1].ext != 0) {
-        return 0;
+    if (decl == 0) || (c.funcs[decl - 1].raw != 0) {
+        return (0, 0);
     }
     if end == selector.len() {
-        return fx_find(&mut c, fx_func_symbol(&mut c, decl - 1));
+        if (c.funcs[decl - 1].types != 0) || (c.funcs[decl - 1].ext != 0) {
+            return (decl, 0);
+        }
+        return (decl, fx_find(&mut c, fx_func_symbol(&mut c, decl - 1)));
     }
     mut found := 0;
     for i in c.specs.len() {
@@ -45144,14 +45148,15 @@ fn fx_report_root(c: &mut C, selector: &[u8]) -> u64 {
         instance := special_name(&mut c, i);
         mangle_into(&mut sym, c.plat, m, instance);
         k := fx_find(&mut c, sym);
-        if (k != 0) && same(c.fx_fn_name[k - 1], selector[start..]) {
+        if (k != 0) && (c.fx_body[k - 1] != 0) && same(c.fx_fn_name[k - 1], selector[start..]) {
             if (found != 0) && (found != k) {
-                return 0;
+                return (0, 0);
             }
             found = k;
         }
     }
-    return found;
+    if found == 0 { return (0, 0); }
+    return (decl, found);
 }
 // Source order, so equally short report paths have a stable winner.
 fn fx_report_edges(c: &C) -> (u64[], u64[]) {
@@ -45279,6 +45284,17 @@ fn fx_report_label(c: &mut C, f: u64) -> u8[] {
     push_bytes(&mut out, c.funcs[f].name);
     return out;
 }
+// A dependency on an instance is not a dependency on all its siblings.
+fn fx_report_node(c: &mut C, f: u64, k: u64) -> u8[] {
+    mut label := fx_report_label(&mut c, f);
+    if c.funcs[f].types != 0 {
+        off := c.funcs[f].name.len();
+        if off < c.fx_fn_name[k].len() {
+            push_bytes(&mut label, c.fx_fn_name[k][off..]);
+        }
+    }
+    return label;
+}
 // Whether a declaration is published in the root boundary: a public function of the root package
 // (a project) or of any non-standard-library module (a standalone file), never a generated helper.
 fn fx_published(c: &mut C, f: u64) -> bool {
@@ -45306,42 +45322,6 @@ fn fx_published(c: &mut C, f: u64) -> bool {
     }
     return true;
 }
-// Resolve a selector to a declaration index + 1 for the published report: bare names use the entry
-// module, qualified names use `module::name`. Generics are refused without an emitted instance (the
-// dependency report resolves those through their instance names).
-fn fx_report_decl(c: &mut C, selector: &[u8]) -> u64 {
-    mut m := u8[];
-    if c.entry != 0 {
-        if selector.len() == 0 {
-            return c.entry;
-        }
-        m = c.funcs[c.entry - 1].module.copy();
-    }
-    mut start := 0;
-    mut end := selector.len();
-    for i in selector.len() {
-        if selector[i] == 60 {
-            end = i;
-            break;
-        }
-        if (selector[i] == 58) && (i + 1 < selector.len()) && (selector[i + 1] == 58) {
-            m = copy_bytes(selector[..i]);
-            start = i + 2;
-        }
-    }
-    if start >= end {
-        return 0;
-    }
-    decl := find_func_direct(&mut c, m, selector[start..end]);
-    if decl == 0 {
-        return 0;
-    }
-    if c.funcs[decl - 1].types != 0 {
-        // A generic template is resolved by its emitted instance name (fx_report_root).
-        return 0;
-    }
-    return decl;
-}
 // The witness shown for a computed fact: a source-level name when this run emitted the callee, else
 // the linker symbol as recorded.
 fn fx_report_witness(c: &mut C, sym: &[u8]) -> u8[] {
@@ -45351,9 +45331,13 @@ fn fx_report_witness(c: &mut C, sym: &[u8]) -> u8[] {
     k := fx_find(&mut c, sym);
     if k != 0 {
         shown := c.fx_fn_name[k - 1].copy();
-        if (shown.len() != 0) && !starts_with(shown, "drop glue") {
-            return shown;
+        prefix := "drop glue for ".bytes();
+        if starts_with(shown, prefix) {
+            mut out := copy_bytes("cleanup of ");
+            push_bytes(&mut out, shown[prefix.len()..]);
+            return out;
         }
+        if shown.len() != 0 { return shown; }
     }
     return fx_name(&c, sym);
 }
@@ -45384,16 +45368,23 @@ fn fx_summary_effect_name(bit: u64) -> u8[] {
     if bit == DROP_NO_HOST { return copy_bytes("no_host"); }
     return copy_bytes("deterministic");
 }
-// One published summary's line for the human report: `  module::fn: <caps or none>; <facts>`.
-fn fx_published_line(c: &mut C, f: u64) -> u8[] {
-    s := fx_summary_of(&mut c, f);
-    label := fx_report_label(&mut c, f);
+// The declaration or a selected instance, from the same facts as the JSON report.
+fn fx_published_line(c: &mut C, f: u64, label: &[u8], s: &FxSummary) -> u8[] {
     caps := fx_claims_caps(c.funcs[f].no_alloc, c.funcs[f].no_panic, c.funcs[f].no_block, c.funcs[f].deterministic);
     mut line := u8[];
     push_bytes(&mut line, "  ");
     push_bytes(&mut line, label);
     push_bytes(&mut line, ": ");
     push_bytes(&mut line, fx_summary_status_word(s.status));
+    if s.status == FX_SUM_TEMPLATE {
+        // A missing promise is not evidence that a particular instance allocates.
+        if caps == 0 { push_bytes(&mut line, " (no declared effects)"); }
+        else {
+            push_bytes(&mut line, " promises ");
+            push_bytes(&mut line, fx_caps_text(caps));
+        }
+        return line;
+    }
     push_bytes(&mut line, " alloc ");
     decimal(&mut line, s.alloc);
     push_bytes(&mut line, " fail ");
@@ -45444,11 +45435,51 @@ fn fx_effect_fact_bit(bit: u64) -> u64 {
     if bit == DROP_NO_HOST { return FX_FACT_HOST; }
     return FX_FACT_NONDET;
 }
+// Only a direct template query needs a menu of instances and callback
+// contracts. Use the checked type (including inferred bounds) and the same
+// instance spelling as the selector; don't re-parse a source signature.
+fn fx_template_detail(c: &mut C, f: u64, source: &u64[], text: &mut u8[]) -> u8[] {
+    mut more := copy_bytes(",\"callables\":[");
+    mut n := 0;
+    for i in c.funcs[f].count {
+        formal := c.params[c.funcs[f].first + i];
+        bound := callable_or_self(&mut c, formal);
+        kind := ty_kind(&mut c, bound);
+        if (kind != 12) && (kind != 20) { continue; }
+        if n != 0 { more.push(44); }
+        n += 1;
+        name := c.funcs[f].pnames[i].copy();
+        printed := source_type_name(&mut c, bound);
+        push_bytes(&mut more, "{\"parameter\":");
+        fx_json_str(&mut more, name);
+        push_bytes(&mut more, ",\"type\":");
+        fx_json_str(&mut more, printed);
+        more.push(125);
+        push_bytes(text, "    callback ");
+        push_bytes(text, name);
+        push_bytes(text, ": ");
+        push_bytes(text, printed);
+        text.push(10);
+    }
+    push_bytes(&mut more, "],\"instances\":[");
+    n = 0;
+    for k in source.len() {
+        if (source[k] != f + 1) || ends_with(c.fx_syms[k], ".proved") { continue; }
+        label := fx_report_node(&mut c, f, k);
+        if n != 0 { more.push(44); }
+        n += 1;
+        fx_json_str(&mut more, label);
+        push_bytes(text, "    instance ");
+        push_bytes(text, label);
+        text.push(10);
+    }
+    more.push(93);
+    return more;
+}
 // One JSON object for a published (declaration, effect) row.
-fn fx_json_published(c: &mut C, f: u64, bit: u64, status: u64, present: u64, witness: &[u8], out: &mut u8[]) {
+fn fx_json_published(c: &mut C, f: u64, label: &[u8], detail: &[u8], bit: u64, status: u64, present: u64, witness: &[u8], out: &mut u8[]) {
     caps := fx_claims_caps(c.funcs[f].no_alloc, c.funcs[f].no_panic, c.funcs[f].no_block, c.funcs[f].deterministic);
     declared := (fx_cap_facts(caps) & fx_effect_fact_bit(bit)) != 0;
-    label := fx_report_label(&mut c, f);
     push_bytes(out, "{\"root\":");
     fx_json_str(out, label);
     push_bytes(out, ",\"effect\":");
@@ -45465,7 +45496,9 @@ fn fx_json_published(c: &mut C, f: u64, bit: u64, status: u64, present: u64, wit
             fx_json_str(out, fx_report_witness(&mut c, witness));
         }
     }
-    push_bytes(out, "],\"callers\":1}");
+    push_bytes(out, "],\"callers\":1");
+    push_bytes(out, detail);
+    out.push(125);
     return;
 }
 // The current `--report effects[:FUNCTION]`: a human-readable (or JSON) whole-program view, not a
@@ -45481,19 +45514,13 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
         sel = "".bytes();
     }
     mut selected := 0;
-    if sel.len() != 0 {
-        selected = fx_report_root(&mut c, sel);
-    }
     mut selected_decl := 0;
     if sel.len() != 0 {
-        if (selected != 0) && (source[selected - 1] != 0) {
-            selected_decl = source[selected - 1];
-        }
+        (decl, body) := fx_report_target(&mut c, sel);
+        selected_decl = decl;
+        selected = body;
         if selected_decl == 0 {
-            selected_decl = fx_report_decl(&mut c, sel);
-        }
-        if selected_decl == 0 {
-            host::print("grail: effect report needs one emitted function; cannot resolve `");
+            host::print("grail: effect report needs a declaration or one emitted instance; cannot resolve `");
             host::print(selector);
             host::print("`\n");
             host::exit(1);
@@ -45515,6 +45542,7 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
     mut count := u64[];
     for root in source.len() {
         if (source[root] == 0) || ((sel.len() != 0) && (selected_decl != source[root])) { continue; }
+        if (sel.len() != 0) && (c.funcs[source[root] - 1].types != 0) && (root + 1 != selected) { continue; }
         claims := fx_promises(&c, root);
         if claims == 0 { continue; }
         f := source[root] - 1;
@@ -45558,7 +45586,7 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
                                 count[row[key] - 1] += 1;
                                 if jsonout {
                                     // The dependency root is the selected/owned declaration.
-                                    json_rows.push(fx_dependency_json(&mut c, source[root] - 1, effect, &parent, &source, at));
+                                    json_rows.push(fx_dependency_json(&mut c, root, effect, &parent, &source, at));
                                 }
                             }
                             continue;
@@ -45571,7 +45599,10 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
             }
         }
     }
-    if roots == 0 {
+    template := (selected_decl != 0) && (c.funcs[selected_decl - 1].types != 0);
+    if template && (selected == 0) {
+        push_bytes(&mut text, "  generic contract; calls and destruction depending on type arguments are checked per instance\n");
+    } else if roots == 0 {
         push_bytes(&mut text, "  no declared effects on the selected functions\n");
     } else if paths.len() == 0 {
         push_bytes(&mut text, "  no inferred dependencies found\n");
@@ -45602,16 +45633,24 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
         }
         if published == 0 {
             mut head := u8[];
-            push_bytes(&mut head, "published summaries: ");
-            push_bytes(&mut head, if c.package_root.len() == 0 { "non-std modules" } else { "root package declarations" });
-            push_bytes(&mut head, " (computed effects, format 28)\n");
+            if template && (selected != 0) {
+                push_bytes(&mut head, "instance summary (not a template promise)\n");
+            } else {
+                push_bytes(&mut head, "published summaries: ");
+                push_bytes(&mut head, if c.package_root.len() == 0 { "non-std modules" } else { "root package declarations" });
+                push_bytes(&mut head, " (computed effects, format 28)\n");
+            }
             push_bytes(&mut text, head);
         }
         published += 1;
-        push_bytes(&mut text, fx_published_line(&mut c, f));
+        instance := template && (selected != 0);
+        s := if instance { fx_summary_at(&mut c, selected - 1) } else { fx_summary_of(&mut c, f) };
+        label := if instance { fx_report_node(&mut c, f, selected - 1) } else { fx_report_label(&mut c, f) };
+        push_bytes(&mut text, fx_published_line(&mut c, f, label, &s));
         text.push(10);
+        mut detail := u8[];
+        if template && !instance { detail = fx_template_detail(&mut c, f, &source, &mut text); }
         if jsonout {
-            s := fx_summary_of(&mut c, f);
             // One row per checked effect, present or not, so every declaration is represented.
             for b in bits.len() {
                 effect := bits[b];
@@ -45624,7 +45663,7 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
                 if effect == DROP_NO_HOST { present = s.host; }
                 if effect == DROP_DET { present = (s.det != 0).u64(); }
                 mut obj := u8[];
-                fx_json_published(&mut c, f, effect, s.status, present, wit, &mut obj);
+                fx_json_published(&mut c, f, label, detail, effect, s.status, present, wit, &mut obj);
                 json_rows.push(obj);
             }
         }
@@ -45649,9 +45688,9 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
     host::print(text);
 }
 // A JSON object for one inferred dependency path (the same row the text report prints).
-fn fx_dependency_json(c: &mut C, rootf: u64, effect: u64, parent: &u64[], source: &u64[], target: u64) -> u8[] {
+fn fx_dependency_json(c: &mut C, rootk: u64, effect: u64, parent: &u64[], source: &u64[], target: u64) -> u8[] {
     mut out := u8[];
-    root := fx_report_label(&mut c, rootf);
+    root := fx_report_node(&mut c, source[rootk] - 1, rootk);
     push_bytes(&mut out, "{\"root\":");
     fx_json_str(&mut out, root);
     push_bytes(&mut out, ",\"effect\":");
@@ -45669,7 +45708,7 @@ fn fx_dependency_json(c: &mut C, rootf: u64, effect: u64, parent: &u64[], source
         if i != 0 { push_bytes(&mut out, ","); }
         mut label := u8[];
         if source[k] != 0 {
-            push_bytes(&mut label, fx_report_label(&mut c, source[k] - 1));
+            push_bytes(&mut label, fx_report_node(&mut c, source[k] - 1, k));
         } else {
             push_bytes(&mut label, c.fx_fn_name[k]);
         }
@@ -45683,7 +45722,7 @@ fn fx_inputs(c: &mut C, selector: &[u8]) {
     if c.entry == 0 {
         return;
     }
-    root := fx_report_root(&mut c, selector);
+    (_, root) := fx_report_target(&mut c, selector);
     if (root == 0) || (c.fx_body[root - 1] == 0) {
         if selector.len() == 0 {
             host::print("inputs: unknown (entry body unavailable)\n");
@@ -90056,7 +90095,11 @@ fn fx_summary_of(c: &mut C, index: u64) -> FxSummary {
     if k == 0 {
         return fx_summary_unknown();
     }
-    kk := k - 1;
+    return fx_summary_at(&mut c, k - 1);
+}
+// Also used by an explicit report query for a specialization. Do not publish
+// those facts in the declaration's interface: another type can change them.
+fn fx_summary_at(c: &mut C, kk: u64) -> FxSummary {
     mut status := FX_SUM_UNKNOWN;
     mut a := 0;
     mut pf := 0;

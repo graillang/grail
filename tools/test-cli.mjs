@@ -813,7 +813,8 @@ $no_alloc $no_panic $no_block $no_suspend $no_host $deterministic pub fn cross()
   assert.match(text, /\$no_alloc: api::signed -> f64::signum/);
   assert.doesNotMatch(text, /api::(?:clamped|signal|channel) ->/);
   assert.equal(text.match(/api::cross -> remote::wrap<u64>/g)?.length, 6);
-  for (const name of ['effects:', 'effects:missing', 'effects:remote::wrap', 'effects:remote::wrap<u8>']) {
+  assert.match(run(check('effects:remote::wrap'), dir).stdout, /instance remote::wrap<u64>/);
+  for (const name of ['effects:', 'effects:missing', 'effects:remote::wrap<u8>']) {
     assert.notEqual(run(check(name), dir, false).status, 0);
   }
   // D7: an effects report works beside --cache, split builds, --interface and --json; a watcher
@@ -824,6 +825,54 @@ $no_alloc $no_panic $no_block $no_suspend $no_host $deterministic pub fn cross()
   assert.ok(Array.isArray(reportJson) && reportJson.some(r => r.root === 'api::consume' && r.effect === 'no_block' && r.status === 'computed'), 'effects --json emits consistent records');
   assert.equal(run([...check('effects'), '--cache'], dir, true, { ...process.env, GRAIL_CACHE_DIR: join(dir, 'cache') }).status, 0);
   checks += 16;
+}
+// A bare generic asks for its public contract, not a union of all bodies.
+// An instance uses the solved facts of that exact specialization, including drop.
+{
+  const dir = join(work, 'effect-templates');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'parts.grl'), `module parts;
+pub struct Small { pub n: u64 }
+impl Drop for Small { fn drop(&mut self) {} }
+pub struct Big { pub n: u64 }
+impl Drop for Big { fn drop(&mut self) { mut a := u64[]; a.push(0); } }
+pub fn discard<T>(v: T) {}
+$no_alloc pub fn idle<T>(x: T) -> T { x }
+$no_alloc $no_block pub fn both<T, F: Fn<no_block, drop(no_alloc)>(T) -> u64>(cb: F, x: T) -> u64 { cb(x) }
+$no_block pub fn indirect<T>(x: T, f: Fn(u64) -> u64) -> u64 { f(7) }
+$no_alloc $no_block pub fn param<T, F: Fn(T) -> T>(f: F, x: T) -> T { f(x) }
+`);
+  writeFileSync(join(dir, 'main.grl'), `use parts;
+fn main() {
+    parts::discard(parts::Small { n: 1 });
+    parts::discard(parts::Big { n: 2 });
+}
+`);
+  const args = name => ['check', '--module-root', '.', 'main.grl', '--report', `effects:parts::${name}`];
+  const query = name => run(args(name), dir).stdout;
+  const rows = name => JSON.parse(run([...args(name), '--json'], dir).stdout);
+  const alloc = name => rows(name).find(r => r.effect === 'no_alloc');
+  assert.match(query('idle'), /parts::idle: template promises no_alloc/);
+  assert.equal(alloc('idle').declared, true);
+  assert.deepEqual(alloc('both').callables, [{parameter: 'cb', type: 'Fn<no_block, drop(no_alloc)>(T) -> u64'}]);
+  assert.match(query('indirect'), /callback f: Fn<no_block, drop\(no_block\)>\(u64\) -> u64/);
+  assert.match(query('param'), /callback f: Fn\(T\) -> T/);
+  const contract = alloc('discard');
+  assert.equal(contract.status, 'template');
+  assert.equal(contract.declared, false);
+  assert.deepEqual(contract.instances.sort(), ['parts::discard<Big>', 'parts::discard<Small>']);
+  const small = alloc('discard<Small>');
+  assert.equal(small.status, 'computed');
+  assert.deepEqual(small.path, []);
+  const big = alloc('discard<Big>');
+  assert.equal(big.status, 'computed');
+  assert.equal(big.root, 'parts::discard<Big>');
+  assert.deepEqual(big.path, ['parts::discard<Big>', 'cleanup of `parts::Big`']);
+  assert.match(query('discard<Small>'), /parts::discard<Small>: computed alloc 0/);
+  assert.match(query('discard<Big>'), /parts::discard<Big>: computed alloc 1/);
+  assert.notEqual(run(args('discard<u64>'), dir, false).status, 0);
+  assert.notEqual(run([...args('discard').slice(0, -1), 'inputs:parts::discard'], dir, false).status, 0);
+  checks++;
 }
 // D7: effects are always part of the published interface (format 28). A callee whose body starts
 // allocating changes its published computed summary: the caller's `$no_alloc` promise is broken

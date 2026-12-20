@@ -1,5 +1,11 @@
 ## Unreleased
 
+- `grail check --report effects:module::name` accepts a generic template,
+  including one with no callers. It shows declared effects, direct callback types
+  and emitted instances. Querying a listed `name<T>` now reports that instance's
+  actual effects and dependencies instead of the template bound and sibling calls.
+  The JSON report distinguishes the contract from the computed instance too.
+
 - Worker trap analysis now follows internal runtime calls on all targets instead
   of exempting division and sequence helper names. A worker using
   `fs::write_atomic` no longer gets W0003 on macOS for the runtime's own
