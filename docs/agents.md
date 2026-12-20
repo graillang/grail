@@ -20,7 +20,7 @@ Read those first; this page is the working loop.
 ## The check loop
 
 1. Every diagnostic carries a stable code. `grail explain E6200` prints what
-   it means and how to fix it; `--diagnostics-json` gives the same for tools.
+   it means and how to fix it. Use `grail check --json` for structured output.
    Read the code's explanation before editing — most codes name the repair.
 2. Refinement failures under `$strict` / `--strict-refinements` print a
    **goal packet**: the goal, the facts in scope, the function's contract,
@@ -33,6 +33,31 @@ Read those first; this page is the working loop.
      a build green. A weakened predicate is a silent behavior change.
 3. Expect several rounds. A wrong guess costs one compile; a design guess
    costs a review cycle. Prefer the smallest change the diagnostic names.
+
+## Before writing a generic or resource-owning call
+
+- **Ask what is promised, then what was proved.** For `api::relay<T>`, run
+  `grail check --json --report effects:api::relay` in the client project. A
+  `template` row is a contract, not a measurement. Inspect `declared` and
+  `callables`; take an exact selector from `instances` and quote it in the
+  shell, e.g. `grail check --report 'effects:api::relay<u64>'`. That result
+  says nothing about another type's destructor. A library with no caller
+  can report the contract with `--no-entry`, not invent a specialization.
+- **Account for both callback exits.** `FnOnce<no_block, drop(no_alloc)>`
+  forbids blocking during the call and allocating on uncalled discard.
+  Moving a capture into the result can shift cleanup to the caller. Passing
+  a constant that usually makes a callback run does not relax its type.
+- **Keep iteration concrete.** Import `iter` directly. Chain adapters without
+  `.erased()` unless an API needs the uniform `iter::Iter<T>` type. Erasure
+  may allocate and does not end a borrow. A collection only releases a loan
+  if its elements no longer carry it.
+- **Decide who owns each failure.** Put `errdefer` safety nets in a work
+  block. End that scope before checking fallible closes in reverse order.
+  Decide which fault wins and who consumes a pending linear success if close
+  fails. [Two handles and a ticket](../examples/resource_outcomes.grl) shows
+  both first-fault and all-outcome policies. W0003 is different: a worker
+  trap skips even deferred cleanup. Check the named operation while the
+  owner is live, or borrow from a parent that survives the worker.
 
 ## Surface rules since Round 2
 
