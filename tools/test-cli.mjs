@@ -74,6 +74,19 @@ run(['fmt', messy]);
 assert.equal(readFileSync(messy, 'utf8'), readFileSync(join(root, 'tests/fmt/messy.expected.grl'), 'utf8'), 'golden formatting');
 assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
 
+// Prefix calls inside run-time expressions must migrate even with value or type arguments.
+{
+  const legacy = join(work, 'operands.grl');
+  const before = 'fn times<const N: u64>(x: u64) -> u64 { N * x }\nfn main() { println(comptime times<3>(14)); println(comptime (7 * 6)); }\n// comptime times<3>(14)\n';
+  const after = 'fn times<@N: u64>(x: u64) -> u64 { N * x }\nfn main() { println(@times<3>(14)); println(@(7 * 6)); }\n// comptime times<3>(14)\n';
+  writeFileSync(legacy, before);
+  for (let i = 0; i < 2; i++) {
+    run(['fmt', '--migrate', legacy]);
+    assert.equal(readFileSync(legacy, 'utf8'), after, 'migration is token-safe and idempotent');
+    checks++;
+  }
+}
+
 // A reference written against the `!` of an error type (and after a prefix `!`) stays a prefix: the
 // formatter once wrote `u64!&[u8]` as `u64!& [u8]` and `Error!&a str` as `Error!& a str`.
 {

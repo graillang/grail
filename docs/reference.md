@@ -978,7 +978,7 @@ fn main() {
 All compile-time evaluation runs in a single bounded in-process interpreter over checked Grail using
 the requested target's facts, identically in `grail check` and `grail build`. Console output is
 refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and each constant or
-`comptime` expression has a fixed deterministic step budget (E6210).
+compile-time expression has a fixed deterministic step budget (E6210).
 
 > **Syntax note:** `@` introduces compile-time forms (`@if`, `@for`, `@assert(...)`, `@embed(...)`,
 > `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f`). `$` is reserved for declaration attributes, effects

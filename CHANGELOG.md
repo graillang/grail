@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Compile-time expressions:** `@` is now the only spelling even inside a larger
+  expression or argument list. `grail fmt --migrate` converts `comptime (a + b)` to
+  `@(a + b)` and `comptime f()` to `@f()`. Diagnostics use the same syntax.
+
 - **Reflection:** Reads, borrows and assignments using the removed `f.get(x)` projection
   share the same diagnostic. Unknown descriptor properties now suggest `.name`, `.index`
   and `x.@f` instead of recommending the removed call.
