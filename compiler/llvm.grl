@@ -2121,10 +2121,10 @@ fn proved_byte_store(l: &mut L) {
     set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
     return;
 }
-// A call this lifter writes itself to the runtime function `name`, made exactly as the module
-// declares it (its signature fact's words, padded with zeros, and its result words): the first
-// result word, or empty when `args` are more words than the declaration takes.
-fn rt_call_word(l: &mut L, name: &[u8], args: &u8[][]) -> u8[] {
+// Every direct call synthesized by the lifter must agree with the runtime
+// declaration, including calls on the failure path. A missing signature
+// uses the six-word fallback. An incompatible one cannot be synthesized.
+fn rt_call_text(l: &mut L, name: &[u8], args: &u8[][]) -> (u8[], u64) {
     sig := set_get(&l.sigs, name);
     mut words := 6;
     mut res := 2;
@@ -2133,7 +2133,7 @@ fn rt_call_word(l: &mut L, name: &[u8], args: &u8[][]) -> u8[] {
         res = sig % 4;
     }
     if (words < args.len()) || (6 < words) || (res == 0) {
-        return u8[];
+        return (u8[], 0);
     }
     refs := ref_mask(&l, name);
     mut list := u8[];
@@ -2162,6 +2162,12 @@ fn rt_call_word(l: &mut L, name: &[u8], args: &u8[][]) -> u8[] {
     put(&mut text, "\"(");
     put(&mut text, list);
     put(&mut text, ")");
+    return (text, res);
+}
+// The first result word, or empty if the caller must use its fallback.
+fn rt_call_word(l: &mut L, name: &[u8], args: &u8[][]) -> u8[] {
+    (text, res) := rt_call_text(&mut l, name, &args);
+    if res == 0 { return u8[]; }
     if res == 1 {
         return def(&mut l, text, &u8[][]);
     }
@@ -2171,47 +2177,13 @@ fn rt_call_word(l: &mut L, name: &[u8], args: &u8[][]) -> u8[] {
     put(&mut ex, " {}, 0");
     return def(&mut l, ex, &u8[][pair]);
 }
-// Like `rt_call_word`, when the caller discards the result (or never returns).
+// A required call whose result is ignored, or which never returns.
 fn rt_call_void(l: &mut L, name: &[u8], args: &u8[][]) {
-    sig := set_get(&l.sigs, name);
-    mut words := 6;
-    mut res := 2;
-    if sig != 0 {
-        words = sig / 4;
-        res = sig % 4;
-    }
-    if (words < args.len()) || (6 < words) || (res == 0) {
+    (text, res) := rt_call_text(&mut l, name, &args);
+    if res == 0 {
         bad(&mut l);
         return;
     }
-    refs := ref_mask(&l, name);
-    mut list := u8[];
-    for q in words {
-        if q != 0 {
-            put(&mut list, ", ");
-        }
-        mut v := copy("0");
-        if q < args.len() {
-            v = copy(args[q]);
-        }
-        if ((refs >> q) & 1) != 0 {
-            pv := def(&mut l, "inttoptr i64 {} to ptr", &u8[][v]);
-            put(&mut list, "ptr ");
-            put(&mut list, pv);
-        } else {
-            put(&mut list, "i64 ");
-            put(&mut list, v);
-        }
-    }
-    l.calls.push(copy(name));
-    mut text := copy("call ");
-    put(&mut text, result_type(res));
-    put(&mut text, " @\"");
-    put(&mut text, name);
-    put(&mut text, "\"");
-    put(&mut text, "(");
-    put(&mut text, list);
-    put(&mut text, ")");
     emit(&mut l, text, &u8[][]);
     return;
 }
