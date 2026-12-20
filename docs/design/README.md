@@ -16,6 +16,7 @@ The language itself is described by the [book](../../book/chapters/introduction.
 
 ## Current
 
+- [One idiom per contract: imports, costs, exits and migration](one-contract.md)
 - [The allocator, and its per-thread caches](allocator.md)
 - [The cost of a call in Grail: the convention as it was, the approved one, and where it stands](call-abi.md)
 - [The checking interpreter](checking-interpreter.md)

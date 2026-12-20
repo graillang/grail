@@ -135,6 +135,21 @@ reference to the guarded value, take another lock, join, park or sleep. The comp
 operations, and both callbacks of `Condition.wait(&m, ready, then)`. The condition checks `ready`
 under the lock, releases it while waiting, and runs `then` under the lock when ready.
 
+The callback must also finish cleaning up **without blocking**. Suppose `item` has a
+blocking `Drop`, `key` is optional, and `m` guards a vector. Compare these two bodies:
+
+```grl
+m.lock([move item, move key] |a| -> u64? { k := key?; a.push(item); k })
+m.lock([move item, move key] |a| -> u64? { a.push(item); k := key?; k })
+```
+
+The first is rejected (E6220): `?` can return `None` while the callback still owns
+`item`, so it might drop the item under the lock. The second transfers ownership
+before either exit, but also **inserts even if the key is missing**. To skip the
+insert on `None`, check the key before calling `lock`. A separate `drop(no_block)`
+bound checks disposal of an *uncalled* callback: even the second closure still owns
+`item` until called, so neither meets that extra bound.
+
 `no_block` is not `no_suspend`. A task may call `host::yield_now()` under the lock; it
 keeps the lock even if it resumes on another worker. Keep callbacks short. Yielding does
 not let another task take that lock, so do not spin waiting for it to do so. For work
@@ -385,6 +400,13 @@ the joining scope. The [file cleanup example](../../examples/task_cleanup.grl) l
 `&fs::File` and closes the file on the surviving stack after `try_join` and scope exit. A failed
 task does not roll back its writes or release resources it owned. Keep any potentially blocking
 join and cleanup off a deadline-sensitive thread.
+
+An explicit `panic`, `todo` or `unreachable` while a worker owns a linear value is an
+error (E6203), including through a known helper. Scheduling a `defer` does not help:
+the stack it would run on is gone. An unproved runtime check, such as an index that
+might be out of bounds, gives W0003 instead. Use `--deny-warnings` to reject it or
+`s.get(i)` to handle a missing element. The compiler cannot trace every erased or
+mutable callback, so the parent-owner rule matters even without a diagnostic.
 
 General `async`/`await` syntax is not provided; the scope and task APIs are the current surface.
 

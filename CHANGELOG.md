@@ -1,5 +1,9 @@
 ## Unreleased
 
+- The [one idiom per contract guide](docs/design/one-contract.md) explains the
+  import rules, iterator costs, cleanup choices and migration steps. The book
+  pairs two lock callbacks whose only difference is the position of `?`.
+
 - **Text vs. elements:** on `&str` and `string`, `get(start..end)` checks UTF-8
   boundaries. Use `.bytes()` before generic slice methods (`get(i)`, `first`,
   `last`, `iter`), or `.chars()` for Unicode scalar values. Concrete byte APIs

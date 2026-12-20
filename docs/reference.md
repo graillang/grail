@@ -56,6 +56,9 @@ break    comptime   continue defer    else     errdefer  false    for      if
 in       loop      match    mut      return    true     unsafe   while
 ```
 
+`comptime` is reserved for a migration diagnostic, not an expression form. Use `@`
+for compile-time evaluation.
+
 **Declaration and contextual keywords** are recognized in declaration, type, pattern, or clause
 positions:
 
