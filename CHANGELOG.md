@@ -1,5 +1,8 @@
 ## Unreleased
 
+- A rejected `rev()` on a forward-only iterator now explains callback order and
+  explicit collection. Generic callers get the missing `iter::Reversible` bound.
+
 - **Worker liveness:** a suspended `pool::join` could discard another task's
   pending work when it resumed or failed on the same worker, leaving that
   other task waiting forever. Both paths now recover only their own job.
