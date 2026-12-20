@@ -1,5 +1,8 @@
 ## Unreleased
 
+- `Iterator.rev()` now works on concrete adapters as well as erased iterators.
+  It returns an `IntoIter` and reuses the owned buffer for `v.into_iter().rev()`.
+
 - **File errors:** a late close error is now reported by `fs::read` and by the
   directory-open check on Unix. An earlier read failure still wins. `File.close`
   moves the path into the error instead of allocating another copy.

@@ -64,6 +64,8 @@ doubled := v.iter().filter(|x|x > 4).map(|x| x.* * 2).collect();
 come from `use iter;`. The consuming iterator, `IntoIter<T>`, reverses the buffer in place once
 so that popping each item visits the original order. Breaking early drops the remaining items.
 A chain like `v.into_iter().map(|n| n * 2).fold(0, |a, n| a + n)` needs no heap allocation.
+`it.rev()` yields the remaining items in reverse order. On `IntoIter` this is in-place; the
+`Iterator` default collects a finite source into a buffer before it can return the last item.
 Use `iter::from_fn` for a type-erased source when that is what a field or other boundary needs.
 
 `map` from reference items to owned ones works too: `v.iter().map(|x| x.* * 2)`
