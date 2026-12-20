@@ -397,6 +397,11 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
   alone: a nonzero literal, `d: u64 requires d != 0`, or a still-valid guard
   such as `if d == 0 { return 0; } n / d`. The same proof applies to `/=` and
   `%=`. It does not prove `(n + 1) / d` safe: the addition can still overflow.
+- A bound on a `u64` local can likewise prove a conversion to an 8-, 16-
+  or 32-bit integer safe. For example, after `if n > 255 { return 0; }`,
+  `n.u8()` cannot fail but `n.i8()` still can. Writes, mutable loans and
+  shadowing can invalidate the proof. Use an ordinary checked conversion;
+  no wrapping or extra assertion is needed.
 - **Explicit wrapping:** built-in `x.wrap_add(y)`, `x.wrap_sub(y)`, `x.wrap_mul(y)`,
   `x.wrap_pow(y)`, truncating casts `x.wrap_u8()`..`x.wrap_i64()`, SIMD `.wrap_sum()`, and
   atomic `fetch_wrap_add` / `fetch_wrap_sub`.

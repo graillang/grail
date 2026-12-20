@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Checked narrowing from a `u64` read can use a verified range guard
+  for 8-, 16- or 32-bit destinations. A narrowing that can still fail now
+  points at the conversion name rather than the next token.
+
 - Generic collection keeps the loans of borrowed or erased elements,
   not the loan of a temporary callback used to produce independent values.
 

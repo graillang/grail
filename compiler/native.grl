@@ -7040,7 +7040,8 @@ fn needs_dest(c: &mut C, ret: u64) -> bool {
 // all when every value of the source fits the target, a truncation when the conversion wraps, and
 // otherwise a range test whose failing side calls `rt_int_cast` - which finds the value out of range
 // and reports it exactly as it always did. Only the unsafe runtime, which defines it, keeps the call.
-fn int_cast(c: &mut C, v: u64, from: u64, to: u64) -> u64 {
+fn int_cast(c: &mut C, v: u64, from: u64, to: u64, proved: bool) -> u64 {
+    if proved && (c.verify_facts == 0) { return v; }
     fb := from & 255;
     fs := (from / 256) & 1;
     tb := to & 255;
@@ -7117,7 +7118,11 @@ fn int_cast(c: &mut C, v: u64, from: u64, to: u64) -> u64 {
     o(&mut c, ",%rsi\nmovq $");
     on(&mut c, to);
     o(&mut c, ",%rdx\n");
-    call_out(&mut c, "rt_int_cast");
+    if proved {
+        call_accounted_out(&mut c, "rt_int_cast"); // verification only
+    } else {
+        call_out(&mut c, "rt_int_cast");
+    }
     // Do NOT emit mark_label into MIR for the internal cast label (emit_checked_int_cast creates its own ok_bb/fail_bb).
     lname(&mut c, ok);
     o(&mut c, ":\n");
@@ -17284,16 +17289,21 @@ fn pv_nonzero_divisor(c: &mut C, lo0: u64, hi0: u64) -> bool {
         positive := validate::positive_literal(&c.toks, &c.src, lo);
         return (literal_value(&mut c, lit) != 0) && vd_count(&mut c, 2, positive);
     }
+    return pv_local_relation(&mut c, lo, 6, "0");
+}
+// Recheck a single u64 read against a constant at the exact program point.
+// No call, field, computed expression, or prefix can stand in for that read.
+fn pv_local_relation(c: &mut C, lo: u64, rel: u64, bound: &[u8]) -> bool {
     if (c.raw != 0) || !pv_ir_live(&c) || (kind_at(&mut c, lo) != 1) {
         return false;
     }
-    divisor := pv_span_term(&mut c, lo, hi);
-    if (divisor.len() == 0) || !pv_u64_term(&mut c, divisor) {
+    term := pv_span_term(&mut c, lo, lo + 1);
+    if (term.len() == 0) || !pv_u64_term(&mut c, term) {
         return false;
     }
     mut facts := Atom[];
     pv_ir_read(&mut c, &mut facts);
-    if !pv_holds_c(&mut c, &facts, 6, divisor, "0", 0) {
+    if !pv_holds_c(&mut c, &facts, rel, term, bound, 0) {
         return false;
     }
     if !vd_fits(&mut c) { return vd_count(&mut c, 2, false); }
@@ -17301,12 +17311,22 @@ fn pv_nonzero_divisor(c: &mut C, lo0: u64, hi0: u64) -> bool {
         src := vd_hole_source(&mut c);
         if src != 0 {
             i := src - 1;
-            ok := validate::terms_ok(&c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, divisor, 6, "0", 0, false, c.contracts_mode == 0);
+            ok := validate::terms_ok(&c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, term, rel, bound, 0, false, c.contracts_mode == 0);
             return vd_count(&mut c, 2, ok);
         }
     }
-    valid := validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, divisor, 6, "0", 0, false, c.contracts_mode == 0);
+    valid := validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, term, rel, bound, 0, false, c.contracts_mode == 0);
     return vd_count(&mut c, 2, valid);
+}
+// Both checked representations are word-sized and agree whenever the u64
+// is in range. Only ask about cutoffs the two integer solvers can express.
+fn pv_fits_cast(c: &mut C, lo: u64, hi: u64, to: u64) -> bool {
+    bits := to & 255;
+    if (bits > 32) || (bits == 0) || (hi != lo + 1) || (kind_at(&mut c, lo) != 1) { return false; }
+    width := bits - ((to / 256) & 1);
+    limit := decimal_bytes(1 << width);
+    c.vd_at = lo;
+    return pv_local_relation(&mut c, lo, 0, limit);
 }
 // An addition or a subtraction the facts show cannot overflow: `hi - lo` with `lo <= hi` (which is
 // also `i - 1` with `1 <= i`), and `t + c` with a literal `c` under `NW+` (pv_nw). Both operands must
@@ -62371,7 +62391,7 @@ fn typed_enum_value(c: &mut C, xt: u64, xty: u64) -> Val {
     repr := typed_enum(&mut c, xty);
     if (repr != 0) && (ty_mode(&mut c, repr) != 0) && (ty_arg(&mut c, repr) < 64) {
         bits := ty_arg(&mut c, repr);
-        return val(int_cast(&mut c, xt, bits, bits + 256 + 512), repr);
+        return val(int_cast(&mut c, xt, bits, bits + 256 + 512, false), repr);
     }
     return val(xt, repr);
 }
@@ -69313,7 +69333,7 @@ fn scalar_method(c: &mut C, xt: u64, xty: u64, name: &[u8], lstart: u64, dot_at:
         // An integer's two's-complement pattern, as the unsigned type of its width.
         from := int_code(&mut c, source);
         bits := from & 255;
-        slot := int_cast(&mut c, xt, from, bits + 512);
+        slot := int_cast(&mut c, xt, from, bits + 512, false);
         return val(slot, int_type(&mut c, bits, 0));
     }
     mut target := copy_bytes(name);
@@ -69387,7 +69407,7 @@ fn int_wrap_method(c: &mut C, xt: u64, xty: u64, name: &[u8], lstart: u64, dot_a
     }
     code := int_code(&mut c, ty);
     if (code & 255) < 64 {
-        slot = int_cast(&mut c, slot, 64 + (code & 256), (code % 512) + 512);
+        slot = int_cast(&mut c, slot, 64 + (code & 256), (code % 512) + 512, false);
     }
     return val(slot, ty);
 }
@@ -72561,7 +72581,7 @@ fn scalar_convert(c: &mut C, value: Val, vstart: u64, vend: u64, target: &[u8], 
             code := int_code(&mut c, value.ty);
             u := int_type(&mut c, 64, 0);
             to := int_code(&mut c, u);
-            widened := int_cast(&mut c, value.t, code, to);
+            widened := int_cast(&mut c, value.t, code, to, false);
             slot := invoke(&mut c, "rt_char_from", one(widened));
             return val(slot, ty);
         }
@@ -72619,7 +72639,10 @@ fn scalar_convert(c: &mut C, value: Val, vstart: u64, vend: u64, target: &[u8], 
     if wrapping {
         to = (to % 512) + 512;
     }
-    slot := int_cast(&mut c, value.t, from, to);
+    proved := !wrapping && (source == 0) && pv_fits_cast(&mut c, vstart, vend, to);
+    after := c.pos.replace(vend + 1); // the conversion, not the next argument
+    slot := int_cast(&mut c, value.t, from, to, proved);
+    c.pos = after;
     return val(slot, ty);
 }
 // The replacement of a free builtin 0.4.0 removed (grail-0.4.0-spec.md, 2), or "" for any other name.
