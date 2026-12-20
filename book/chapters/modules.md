@@ -11,13 +11,13 @@ The supporting Grail and Rust files are included in the comparison above.
 `use geometry_shapes as gs;` gives the module a shorter name in this file: `gs::area(&b)`, and the
 full name still works.
 
-Calling a method that a standard-library module defines but your program never `use`s fails with a
-help line naming that module (`add use xxhash;`).
-
-A program file (one with no `module` line) also links the standard-library modules it names without
-a `use` line: a path such as `hash::fnv1a64("a")` or `x.pow(3.0)`, a float method of `math`'s
-(`x.tan()`, `a.hypot(b)`), and what `$derive(Clone, Eq, Hash, Debug)` needs. A declared module writes
-its `use` lines itself.
+A script and a named module follow the same rule: import the library whose
+extension or qualified name you use. Write `use iter;` before `v.into_iter()`,
+`use math;` before `x.sin()`, and `use hash;` before `hash::fnv1a64("a")`.
+Even if `geometry_shapes` imports `math`, that does not put `math` in scope here.
+A type's own methods travel with it. Basic operations such as `v.get(i)` need
+no extra import. The compiler supplies dependencies needed by `$derive` itself;
+it does not make their other operations available in your code.
 
 A module in the same directory as the file you build is found with no setup: `grail run main.grl`
 resolves `use shapes;` to `shapes.grl` beside it.

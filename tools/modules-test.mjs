@@ -70,6 +70,21 @@ check('fn main(){println(0.5.sin());}', /add `use math;`/);
 check('fn main(){s:=" hi ";println(f"{s.trim()}");}', /add `use strings;`/);
 check('fn main(){println(u64[2,3].par_map(|x: u64| x + 1));}', /add `use pool;`/);
 
+// Keep the graph and function body fixed. Removing a direct use must invalidate
+// the old function unit even though helper still brings iter into the build.
+for (const header of ['', 'module main; ']) {
+  for (const direct of [true, false, true]) {
+    put('main.grl', `${header}use helper; ${direct ? 'use iter;' : ''}
+fn main() { println(u64[1, 2].into_iter().count()); }`);
+    const r = spawnSync(compiler, ['run', 'main.grl'], { cwd, encoding: 'utf8',
+      env: { ...process.env, GRAIL_CACHE_DIR: join(cwd, 'units'), GRAIL_FN_CACHE: '1' } });
+    assert.equal(r.status, direct ? 0 : 1, r.stdout + r.stderr);
+    if (direct) assert.equal(r.stdout, '2\n');
+    else assert.match(r.stdout + r.stderr, /add `use iter;`/);
+    count++;
+  }
+}
+
 // Spelling a method, a module name or a derive in non-code never creates a graph edge.
 put('main.grl', `struct Report { n: u64 }
 impl Report {
