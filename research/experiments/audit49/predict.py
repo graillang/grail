@@ -18,7 +18,7 @@ CARDS = [
     ('tfail-linear-consumed-fields', 'ok', 'Neither field still owes a release at the panic.'),
     ('linear-errdefer-double-close', 'E0006', 'The final finish can fail with errdefer still armed for the same ticket.'),
     ('fx-once-generic-residual', 'E6220', 'Reading n leaves s owned; its destructor runs on consuming return.'),
-    ('tfail-linear-temporary', 'W0003', 'The first argument is live while evaluating the second one.'),
+    ('tfail-linear-temporary', 'E6203', 'The first argument is still owned when the second calls a function that panics.'),
     ('fx-once-transfer-both-arms', 'ok', 'Every path moves s out of the callback.'),
     ('tfail-linear-ordinary-result', 'ok', 'A pending result is not by itself a linear resource.'),
     ('fx-once-explicit-disposal-even-when-called', 'E6220', 'The type separately promises safe disposal even if never called.'),
