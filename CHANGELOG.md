@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Missing method diagnostics now prefer a matching extension over a
+  suggested rewrite. Byte-slice `find(needle)` suggests `use strings;`;
+  searching a general vector by predicate still suggests `v.iter().find(p)`.
+
 - `fn use() -> Outcome` no longer makes the compiler search for an
   `Outcome.grl` module. A function named `module` likewise leaves its file's
   declared name alone.

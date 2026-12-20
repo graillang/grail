@@ -77,6 +77,9 @@ for (const header of ['', 'module main; ']) {
   check(header + 'use iter; fn main(){println(u64[1].into_iter().rev().count());}');
 }
 check('fn main(){println(0.5.sin());}', /add `use math;`/);
+check('fn main(){s:=b"aabb";println(s.find(b"b").is_some());}', /add `use strings;`/);
+check('use strings; fn main(){s:=b"aabb";println(s.find(b"b").is_some());}');
+check('fn main(){println(u64[1,2].find(|p|p.*==1).is_some());}', /v\.iter\(\)\.find\(p\)/);
 check('fn main(){s:=" hi ";println(f"{s.trim()}");}', /add `use strings;`/);
 check('fn main(){println(u64[2,3].par_map(|x: u64| x + 1));}', /add `use pool;`/);
 
