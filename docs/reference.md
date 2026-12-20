@@ -1301,8 +1301,11 @@ fn main() {
   adds a module to a build.
   - Basic operations (`v.push(x)`, `v.len()`, `v.get(i)`, `v.first()`, `v.last()`), option
     combinators, `map_err` and scalar methods are available without imports (`core` and `scalar`).
-  - `use vecs;` for `v.sort()` and `v.into_iter()`, `use iter;` for `v.iter()` and **range
+  - `use vecs;` for `v.sort()`, `use iter;` for `v.iter()`, `v.into_iter()` and **range
     values** such as `(0..n).count()`. A `for i in 0..n` loop needs neither.
+    `v.into_iter()` consumes the vector and returns a concrete `iter::IntoIter<T>`. It reverses the
+    buffer in place and pops in original order. No callback is boxed, even on early exit. Unconsumed
+    elements still belong to the iterator and drop with it.
   - `use strings;` for `s.trim()`, `use math;` for `x.sin()`, `use pool;` for `v.par_map(f)`.
     In contrast, `[K: V]` and `$derive(...)` bring in the code they lower to, not a general
     import of those modules. For example, a map's own `get` needs no `use hashmap;`.

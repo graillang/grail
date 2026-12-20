@@ -1,7 +1,13 @@
 ## Unreleased
 
+- **Consuming iteration:** `v.into_iter()` now returns `iter::IntoIter<T>`, not a
+  boxed `Iter<T>`. Owned chains specialize without allocating a closure. `zip`,
+  `chain` and `flat_map` can mix concrete and erased sources through `Iterator`.
+  Fixed a closure symbol collision between free functions and methods on
+  concrete generic receivers such as `Box<f64>`.
+
 - **Breaking — explicit extension imports:** Scripts and named modules use the same
-  rule. Add `use vecs;` for `.sort()` / `.into_iter()`, `use iter;` for `.iter()` /
+  rule. Add `use vecs;` for `.sort()`, `use iter;` for `.iter()` / `.into_iter()` /
   `(lo..hi)` values, `use strings;` for `.trim()`, `use math;` for `.sin()`, and
   `use pool;` for `.par_map()`. Import qualified module references directly, too.
   Names in another module or a string never supply an import. Basic vector access

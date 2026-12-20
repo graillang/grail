@@ -53,14 +53,14 @@ first `len()` slots are initialized. `clear` and dropping release those values, 
 slot is a `mem::Uninit<T>`: storage the size of `T` that never drops a `T` itself.
 
 The compiler and `core` provide basic vector operations, including `get`, `first` and `last`.
-Import the module that extends the vector: `use vecs;` for sorting and `into_iter`, `use iter;`
-for borrowed iteration. `use strings;` brings text operations like `split`, `trim` and `join`
+Import the module that extends the vector: `use vecs;` for sorting, `use iter;` for borrowed
+and consuming iteration. `use strings;` brings text operations like `split`, `trim` and `join`
 into scope. These rules apply to scripts and named modules alike.
 
 The lazy chain and consumer names are the `Iterator` family: `v.iter()` borrows `v` and yields `&T`,
 `v.into_iter()` moves each element out as `T`, and `map`, `filter`, `filter_map`, `flat_map`, `fold`,
 `reduce`, `for_each`, `any`, `all`, `count`, `find` and `position` come from `iter::Iterator`
-(see Iteration). The bulk operations in `vecs` include `into_iter`, `sort`,
+(see Iteration). The bulk operations in `vecs` include `sort`,
 `sort_by`, `sort_by_key`, `is_sorted`, `min`, `max`, `min_by_key`, `max_by_key`, `binary_search`,
 `insert_sorted`, `dedup` and, on a `u64[]`, `sum` - plus the built-in `push`, `pop`, `len`, `insert`,
 `remove`, `swap`, `reverse`, `truncate`, `clear`, `contains` and `is_empty`. Nothing aborts where

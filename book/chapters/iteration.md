@@ -29,7 +29,7 @@ The `iter` module chains work lazily over an `Iter<T>` - a closure that yields t
 
 {{example:iterator-adapters}}
 
-`upto(lo, hi)` counts, `of(v)` moves the elements out of a vector, and `map`, `filter`, `take`,
+`(lo..hi)` counts, `v.into_iter()` moves the elements out of a vector, and `map`, `filter`, `take`,
 `enumerate` and `zip` wrap one iterator in another; `collect` pulls everything into a vector.
 `Iter<T>` is itself an iterator by the protocol above, so any adapter chain can sit in a `for`.
 `iter::Iterator` is the unified interface behind them (`type Item; fn next(&mut self) -> Self::Item?`),
@@ -60,13 +60,14 @@ for x in v.iter().filter(|x| x.*.* % 2 == 1) {
 doubled := v.iter().filter(|x|x > 4).map(|x| x.* * 2).collect();
 ```
 
-With `use vecs;`, `v.into_iter()` is the consuming form: it moves the elements out, and `v` is gone. Both `v.iter()`
-and `v.into_iter()` implement `iter::Iterator`, so `map`, `filter`, `take`, `skip`, `zip`, `chain`,
-`enumerate`, `fold`, `collect`, and the rest are all zero-cost direct methods on them; `refs(&v)`
-provides the erased `Iter<&T>` form for code that stores an iterator in a field.
+`v.into_iter()` is the consuming form: it moves the elements out, and `v` is gone. Both forms
+come from `use iter;`. The consuming iterator, `IntoIter<T>`, reverses the buffer in place once
+so that popping each item visits the original order. Breaking early drops the remaining items.
+A chain like `v.into_iter().map(|n| n * 2).fold(0, |a, n| a + n)` needs no heap allocation.
+Use `iter::from_fn` for a type-erased source when that is what a field or other boundary needs.
 
 `map` from reference items to owned ones works too: `v.iter().map(|x| x.* * 2)`
-is an `Iter<u64>` that still reads `v`, so `v` stays borrowed until it is done - as in Rust, a
+still reads `v`, so `v` stays borrowed until it is done - as in Rust, a
 generic function's result keeps the borrows of its arguments' type parameters. The same
 holds for any closure whose type returns a reference: `Fn() -> &a T` keeps what it captured
 borrowed for lifetime `a`.
