@@ -1419,6 +1419,9 @@ struct C {
     // call edges the emitter recorded as it wrote the body, and the facts the fixpoint settles.
     fx_any: u64,
     fx_cur: u64,
+    // The validation replay's partial record is not an emitted body. In particular it must
+    // not turn on recording of indirect calls, drop glue or worker obligations via fx_cur.
+    fx_template: u64,
     fx_syms: u8[][],
     // An open-addressed index over `fx_syms` (`index_add`), so a symbol's record is found in constant
     // time: every run records every body, and a linear scan per edge was quadratic in the program.
@@ -29925,7 +29928,7 @@ fn fx_unit_replay(c: &mut C, data: &[u8], text_at: u64, at: u64, claim_alloc: u6
     c.fx_attr_block[k] = claim_block & 1;
     c.fx_attr_suspend[k] = (claim_block >> 1) & 1;
     c.fx_attr_host[k] = (claim_block >> 2) & 1;
-    if (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && (in_std_dir(&c, site_path(&c, c.file)) == 0) {
+    if (c.validating == 0) && (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && (in_std_dir(&c, site_path(&c, c.file)) == 0) {
         c.fx_host_denied[k] = 1;
     } else {
         c.fx_host_denied[k] = 0;
@@ -31269,6 +31272,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         lib_owner: copy_names(&s.lib_owner),
         fx_any: s.fx_any,
         fx_cur: 0,
+        fx_template: 0,
         fx_syms: copy_names(&s.fx_syms),
         fx_sym_slots: copy_numbers(&s.fx_sym_slots),
         fx_sym_keys: copy_numbers(&s.fx_sym_keys),
@@ -43361,7 +43365,11 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
     // writes interfaces (a module of `grail check`) records too, or the runs after it would find no
     // summary - the runtime's least of all - and refuse every claim that calls it.
     if c.validating != 0 {
-        return;
+        // A literal-hint retry must discard only this replay's edges, even without a claim.
+        c.fx_edge_mark = c.fx_edge_from.len();
+        if c.flow_caller == 0 { return; }
+        f := &c.funcs[c.flow_caller - 1];
+        if (f.no_alloc | f.no_panic | f.no_block | f.deterministic) == 0 { return; }
     }
     k := fx_sym(&mut c, sym) - 1;
     c.fx_body[k] = 1;
@@ -43423,7 +43431,7 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
     }
     // All public OS operations here require an explicit Root, grant or handle.
     c.fx_host_boundary[k] = (same(c.module, "authority") && std_file).u64();
-    if (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && !std_file {
+    if (c.validating == 0) && (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && !std_file {
         c.fx_host_denied[k] = 1;
     } else {
         c.fx_host_denied[k] = 0;
@@ -43446,7 +43454,11 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
     if trusted != 0 {
         fx_root(&mut c, k, sym);
     }
-    c.fx_cur = k + 1;
+    if c.validating != 0 {
+        c.fx_template = k + 1;
+    } else {
+        c.fx_cur = k + 1;
+    }
     return;
 }
 // The runtime's own roots: where allocation and failure actually happen. Every other runtime body is
@@ -43807,13 +43819,22 @@ fn fx_named_entry(c: &mut C, fty: u64, slot: u64, kind: u64) {
     }
     return;
 }
+// Opaque replay has no layout or refinement proofs. Keep only operations which still
+// call the runtime independently of those decisions. In particular `rt_rec`, `rt_enum`
+// and checks that a concrete proof can eliminate are not evidence against a template.
+fn fx_template_runtime(name: &[u8]) -> bool {
+    return same(name, "rt_new") || same(name, "rt_alloc_unzeroed") || same(name, "rt_alloc")
+        || same(name, "rt_copy") || same(name, "rt_text") || same(name, "rt_concat") || same(name, "rt_concat_text")
+        || same(name, "rt_task_fail") || starts_with(name, "rt_print_") || same(name, "f_host_print");
+}
 // One edge of the body being emitted. `name` empty is a call nothing names - an indirect one in user
 // code - and the solver assumes it allocates and fails. `proved` marks a call that entered the
 // callee past its parameter checks.
 fn fx_edge(c: &mut C, name: &[u8], proved: u64) {
-    cur := c.fx_cur;
+    mut cur := c.fx_cur;
     if cur == 0 {
-        return;
+        if (c.fx_template == 0) || ((proved != 8) && !fx_template_runtime(name)) { return; }
+        cur = c.fx_template;
     }
     ab_charge(&mut c, AB_EFFECTS, 1);
     c.fx_edge_from.push(cur - 1);
@@ -44170,7 +44191,8 @@ fn fx_helper(c: &mut C, sym: &[u8]) {
 // exists that does not go through the recording helpers - a compiler bug that would otherwise be a
 // silently weaker proof.
 fn fx_end(c: &mut C) {
-    cur := c.fx_cur;
+    mut cur := c.fx_cur;
+    if c.fx_template != 0 { cur = c.fx_template.replace(0); }
     if cur == 0 {
         return;
     }
@@ -44466,6 +44488,9 @@ fn fx_solve(c: &mut C) {
         nb := c.funcs[i].no_block;
         det := c.funcs[i].deterministic;
         if (na != 0) || (np != 0) || (nb != 0) || (det != 0) {
+            // A concrete instance always has the stronger proof and the better witness. Only
+            // apply the declaration's claim to its partial record if no instance was emitted.
+            if (c.funcs[i].types != 0) && instantiated(&mut c, i) { continue; }
             mut sym := fx_func_symbol(&mut c, i);
             if (c.funcs[i].ext == 1) || (c.funcs[i].ext == 3) {
                 // A foreign declaration's claims belong to the C symbol its calls name.
@@ -55660,7 +55685,12 @@ fn emit_resolved_call(
         // indirect (a vtable's entry, a function value) proved nothing, and a call through an
         // interface may reach an implementation with predicates of its own.
         // `--verify-facts` keeps the check the proof removed, so the call keeps the checked entry.
-        if (proved != 0) && (dyn_entry == 0) && (contract == 0) && (c.verify_facts == 0) {
+        if (c.fx_template != 0) && (types == 0) && (contract == 0) {
+            // This direct callee is fixed. Its body counts, but entry checks (bit 8) are
+            // deferred: only specialisation runs the caller's refinement prover.
+            fx_edge(&mut c, callee, 8);
+            call_accounted_out(&mut c, callee);
+        } else if (proved != 0) && (dyn_entry == 0) && (contract == 0) && (c.verify_facts == 0) {
             call_proved_out(&mut c, callee);
         } else if (proved != 0) && (dyn_entry == 0) && (contract == 0) && (c.verify_facts != 0) {
             call_verified_out(&mut c, callee);
@@ -94890,6 +94920,7 @@ pub fn main() -> u64 {
         lib_owner: u8[][],
         fx_any: 0,
         fx_cur: 0,
+        fx_template: 0,
         fx_syms: u8[][],
         fx_sym_slots: u64[],
         fx_sym_keys: u64[],

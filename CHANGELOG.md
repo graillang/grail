@@ -1,5 +1,11 @@
 ## Unreleased
 
+- A generic function no longer needs a caller to expose an independent
+  effect violation, such as creating a vector under `$no_alloc`, calling
+  `panic` under `$no_panic` or sleeping under `$no_block`. Effects of type
+  arguments, including callback invocations and drops, are still checked
+  separately for each specialization.
+
 - `grail check --report effects:module::name` accepts a generic template,
   including one with no callers. It shows declared effects, direct callback types
   and emitted instances. Querying a listed `name<T>` now reports that instance's
