@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Generic collection keeps the loans of borrowed or erased elements,
+  not the loan of a temporary callback used to produce independent values.
+
 - Worker checks retain independently verified arithmetic facts in simple
   interpolations over immutable `u64` values, including loop successors and
   guarded divisors. Padding and UTF-8 scans no longer report an unreachable
