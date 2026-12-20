@@ -1735,7 +1735,7 @@ struct C {
     dr_applied: u64[],
     dr_start: u64[],
     dr_hole: u64,
-    hole: HoleSite,
+    holes: HoleSite[],
     // The pass a derive is being expanded in, for --show-derives and for the call trace.
     dr_pass: u64,
     // The expansions this file's declarations asked for in the pass being parsed (dr_parse_tail).
@@ -11745,19 +11745,23 @@ fn suggest_name(c: &mut C, module: &[u8], name: &[u8]) -> u8[] {
     return best;
 }
 // An interpolation has a private token stream but is a verbatim slice of its
-// enclosing source. Keep the byte origin while it is being checked. A generic
-// body loaded inside the hole has its own file and must not inherit the offset.
+// enclosing source. Keep its origin with the virtual file: effect diagnostics
+// can revisit it long after interpolation. A generic body loaded inside a hole
+// has its own file and must not inherit the offset.
 $copy struct HoleSite {
-    file: u64,
     source: u64,
     offset: u64
 }
 
-fn diag_offset(c: &C) -> u64 {
-    if (c.hole.file != 0) && (c.hole.file == c.file) {
-        return c.hole.offset;
+fn hole_site(c: &C) -> HoleSite {
+    if (c.file >= 1000000) && (c.file - 1000000 < c.holes.len()) {
+        return c.holes[c.file - 1000000];
     }
-    return 0;
+    return HoleSite { source: 0, offset: 0 };
+}
+
+fn diag_offset(c: &C) -> u64 {
+    return hole_site(&c).offset;
 }
 
 fn diag_source(c: &C) -> &u8[] {
@@ -11765,7 +11769,7 @@ fn diag_source(c: &C) -> &u8[] {
         // load_file parks the caller verbatim in the file cache. Never read
         // from disk again: the hash and spans must describe the same bytes.
         for i in c.file_cache_index.len() {
-            if c.file_cache_index[i] == c.hole.source {
+            if c.file_cache_index[i] == hole_site(&c).source {
                 return &c.file_cache_src[i];
             }
         }
@@ -11802,14 +11806,19 @@ fn diag_help(c: &mut C, text: &[u8]) {
 // refused by naming the first declaration, and that one may be in another file - whose token
 // indexes are not indexes into the current file's stream, so the position is kept as text.
 fn position_text(c: &mut C, at: u64) -> u8[] {
-    file := c.file;
-    mut out := file_path(&mut c, file);
+    site := hole_site(&c);
+    mut out := file_path(&mut c, if site.offset != 0 { site.source } else { c.file });
     mut tok := at;
     if c.toks.len() <= tok {
         tok = 0;
     }
-    line := c.toks[tok].line;
-    col := c.toks[tok].col;
+    mut line := c.toks[tok].line;
+    mut col := c.toks[tok].col;
+    if site.offset != 0 {
+        here := diag_pos(diag_source(&c), site.offset + c.toks[tok].start);
+        line = here.line;
+        col = here.column;
+    }
     out.push(58);
     push_bytes(&mut out, decimal_bytes(line));
     out.push(58);
@@ -12078,7 +12087,7 @@ fn fail(c: &mut C, msg: &[u8]) {
     base := diag_offset(&c);
     here := diag_pos(diag_source(&c), base + st);
     file := c.file;
-    path := file_path(&mut c, if base != 0 { c.hole.source } else { file });
+    path := file_path(&mut c, if base != 0 { hole_site(&c).source } else { file });
     // One diagnostic per distinct (file, line, column, message). A generic template is replayed for
     // its validation and again for each specialisation, so the same source line can be reached
     // several times in one compile; only the first reach of it is printed, and only that one is
@@ -12291,7 +12300,7 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
     }
     base := diag_offset(&c);
     here := diag_pos(diag_source(&c), base + st);
-    path := file_path(&mut c, if base != 0 { c.hole.source } else { c.file });
+    path := file_path(&mut c, if base != 0 { hole_site(&c).source } else { c.file });
     mut key := copy_bytes(path);
     key.push(58);
     push_bytes(&mut key, decimal_bytes(here.line));
@@ -31496,7 +31505,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         dr_applied: vec_borrow(&s.dr_applied),
         dr_start: vec_borrow(&s.dr_start),
         dr_hole: s.dr_hole,
-        hole: s.hole,
+        holes: vec_borrow(&s.holes),
         dr_pass: s.dr_pass,
         dr_tail: u8[],
         dr_errors: DrError[],
@@ -31608,6 +31617,7 @@ fn par_worker_detach(c: &mut C) {
     vec_unborrow(&mut c.mod_list_file);
     vec_unborrow(&mut c.virt_path);
     vec_unborrow(&mut c.virt_text);
+    vec_unborrow(&mut c.holes);
     vec_unborrow(&mut c.fn_dir);
     vec_unborrow(&mut c.fn_id);
     vec_unborrow(&mut c.fn_pack);
@@ -46268,7 +46278,8 @@ fn fx_abandon_report(c: &mut C, entry: u64) {
     c.file = file;
     // An imported summary has no local proof. The launch expression may
     // have live owners of its own; they do not belong to the worker.
-    origin := if owner { c.fx_edge_origin[site] } else { 0 };
+    // An outer owner's token position is not a token in the hole.
+    origin := if owner && (diag_offset(&c) == 0) { c.fx_edge_origin[site] } else { 0 };
     if !owner {
         push_bytes(&mut help, ". Check the worker body and the functions it calls");
     }
@@ -58477,10 +58488,9 @@ fn capture_end(text: &[u8], from: u64) -> u64 {
 }
 fn virtual_expr(c: &mut C, offset: u64, text: &[u8]) -> Val {
     file := virtual_source(&mut c, "f-string hole", text);
-    parent := c.hole;
-    base := diag_offset(&c);
-    source := if base != 0 { parent.source } else { c.file };
-    c.hole = HoleSite { file, source, offset: base + offset };
+    parent := hole_site(&c);
+    source := if parent.offset != 0 { parent.source } else { c.file };
+    c.holes[file - 1000000] = HoleSite { source, offset: parent.offset + offset };
     // A generated Debug method interpolates a qualified call. Preserve that
     // origin only for its own virtual file (including a nested format hole).
     outer_hole := c.dr_hole;
@@ -58515,7 +58525,6 @@ fn virtual_expr(c: &mut C, offset: u64, text: &[u8]) -> Val {
     c.cf_local = saved_cf_local;
     c.none_start = saved_none_start;
     c.none_end = saved_none_end;
-    c.hole = parent;
     c.dr_hole = outer_hole;
     return v;
 }
@@ -93908,6 +93917,7 @@ fn iface_suffix(text: &[u8], suffix: &[u8]) -> bool {
 fn virtual_source(c: &mut C, path: &[u8], text: &[u8]) -> u64 {
     c.virt_path.push(path.copy());
     c.virt_text.push(text.copy());
+    c.holes.push(HoleSite { source: 0, offset: 0 });
     return 1000000 + c.virt_text.len() - 1;
 }
 
@@ -94499,7 +94509,7 @@ pub fn main() -> u64 {
         dr_applied: u64[],
         dr_start: u64[],
         dr_hole: 0,
-        hole: HoleSite { file: 0, source: 0, offset: 0 },
+        holes: HoleSite[],
         dr_pass: 0,
         dr_tail: u8[],
         dr_errors: DrError[],

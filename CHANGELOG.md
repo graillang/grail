@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Delayed diagnostics in interpolated expressions point at the original
+  file and byte span, including checks reached through a worker call, instead
+  of the temporary `f-string hole` input.
+
 - In ordinary functions, an `errdefer` with no error exit no longer reports a
   successful move as a double use. The compiler still checks the guard with the
   borrows at registration, not after the block. End a conflicting borrow before

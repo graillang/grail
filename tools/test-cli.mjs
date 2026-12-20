@@ -1982,6 +1982,17 @@ pub fn worker() -> u64 {
   assert.match(soft.file, /helper\.grl$/);
   assert.match(soft.help.join(' '), /check at .*leaf\.grl:1:\d+/);
   assert.match(soft.help.join(' '), /`lease` is still owned/);
+  // Site replay after the expression parser has left its virtual token stream.
+  provider('f"番号 {lease.id + 2}".len()');
+  const inner = diag();
+  assert.equal(inner.code, 'W0003');
+  assert.match(inner.file, /helper\.grl$/);
+  assert.equal(inner.start, readFileSync(join(dir, 'src', 'helper.grl')).indexOf('+ 2'));
+  assert.equal(inner.end, inner.start + 1);
+  assert.match(inner.rendered, /番号/);
+  provider('leaf::fail(lease.id)');
+  leaf('f"value {i + 2}".len()');
+  assert.match(diag().help.join(' '), /check at .*leaf\.grl:1:\d+/);
   provider('1');
   assert.equal(build('--deny-warnings').status, 0);
   for (const code of ['E6203', 'W0003']) assert.ok(run(['explain', code]).stdout.startsWith(`${code}: `));
