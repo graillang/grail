@@ -10354,6 +10354,9 @@ fn validate_return(c: &mut C, v: Val) {
                     if (region == 0) || (allowed == 0) {
                         pointer_escape(&mut c, loan);
                         closure_capture_help(&mut c, closure_borrowing(&mut c, source));
+                        if erased_iterator(&mut c, v.ty) {
+                            diag_help(&mut c, "a lazy iterator still borrows its source after `.erased()`. Keep the source alive or collect owned items before returning");
+                        }
                         fail(&mut c, "returned borrow escapes its declared input lifetime");
                     }
                 }
@@ -12191,7 +12194,7 @@ fn fail(c: &mut C, msg: &[u8]) {
     // Labels in this file, by line, and the widest line number the excerpt prints.
     labels := c.diag_labels.replace(DiagLabel[]);
     helps := c.diag_help.replace(u8[][]);
-    primary := c.diag_primary.replace(u8[]);
+    mut primary := c.diag_primary.replace(u8[]);
     mut width := diag_digits(here.line);
     mut shown := DiagLabel[];
     // Which labels have been drawn. This used to be `pos = 0` on the label just rendered, and a real
@@ -12201,13 +12204,19 @@ fn fail(c: &mut C, msg: &[u8]) {
     mut rendered := u64[];
     for i in labels.len() {
         l := &labels[i];
-        if (l.file == file) && (l.pos < c.toks.len()) && (l.pos != p) {
-            lp := diag_pos(diag_source(&c), base + c.toks[l.pos].start);
-            if width < diag_digits(lp.line) {
-                width = diag_digits(lp.line);
+        if (l.file == file) && (l.pos < c.toks.len()) {
+            if l.pos == p {
+                if primary.len() == 0 {
+                    primary = l.text.copy();
+                }
+            } else {
+                lp := diag_pos(diag_source(&c), base + c.toks[l.pos].start);
+                if width < diag_digits(lp.line) {
+                    width = diag_digits(lp.line);
+                }
+                shown.push(DiagLabel { pos: l.pos, file: l.file, text: l.text.copy() });
+                rendered.push(0);
             }
-            shown.push(DiagLabel { pos: l.pos, file: l.file, text: l.text.copy() });
-            rendered.push(0);
         }
     }
     code := explain::code_of(msg);
@@ -23072,17 +23081,22 @@ fn reference_option_swapped(c: &mut C, r: u64, o: u64) -> bool {
     return same_type(&mut c, held_args[0], ty_arg(&mut c, o_args[0])) != 0;
 }
 // A reference to or box of an optional needs grouping on the inside: `&(T?)` / `^(T?)`.
-fn push_source_pointee(out: &mut u8[], c: &mut C, ty: u64) {
+fn push_source_pointee(out: &mut u8[], c: &mut C, ty: u64, signatures: bool) {
     wrap := is_option_storage(&mut c, ty);
     if wrap {
         out.push(40);
     }
-    push_bytes(&mut out, source_type_name(&mut c, ty));
+    push_bytes(&mut out, spell_type(&mut c, signatures, ty));
     if wrap {
         out.push(41);
     }
 }
 fn source_type_name(c: &mut C, ty: u64) -> u8[] {
+    return spell_type(&mut c, false, ty);
+}
+// For a mismatch show what a nested closure accepts and returns, not a compiler
+// environment record. Selectors still need to distinguish two concrete closures.
+fn spell_type(c: &mut C, signatures: bool, ty: u64) -> u8[] {
     mut out := u8[];
     if ty == 0 {
         push_bytes(&mut out, "u64");
@@ -23100,7 +23114,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
             if wrap {
                 text.push(40);
             }
-            push_bytes(&mut text, source_type_name(&mut c, inner[0]));
+            push_bytes(&mut text, spell_type(&mut c, signatures, inner[0]));
             if wrap {
                 text.push(41);
             }
@@ -23110,14 +23124,14 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
     }
     // A specialisation's binding is spelled as the type it stands for.
     if is_type_id(ty) && (ty_kind(&mut c, ty) == 10) {
-        return source_type_name(&mut c, base_type(&mut c, ty));
+        return spell_type(&mut c, signatures, base_type(&mut c, ty));
     }
     // A join outcome and its failure record are spelled as the book writes them.
     if is_type_id(ty) && (ty_kind(&mut c, ty) == 8) && same(c.decls[type_decl(&c, ty)].module, ".outcome") {
         push_bytes(&mut out, "TaskFailure");
         if !same(c.decls[type_decl(&c, ty)].name, "Failure") {
             out.push(33);
-            push_bytes(&mut out, source_type_name(&mut c, type_args(&mut c, ty)[0]));
+            push_bytes(&mut out, spell_type(&mut c, signatures, type_args(&mut c, ty)[0]));
         }
         return out;
     }
@@ -23129,14 +23143,14 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
             if i != s {
                 push_bytes(&mut out, " | ");
             }
-            push_bytes(&mut out, source_type_name(&mut c, members[i]));
+            push_bytes(&mut out, spell_type(&mut c, signatures, members[i]));
         }
         out.push(33);
         for i in s {
             if i != 0 {
                 push_bytes(&mut out, " | ");
             }
-            push_bytes(&mut out, source_type_name(&mut c, members[i]));
+            push_bytes(&mut out, spell_type(&mut c, signatures, members[i]));
         }
         return out;
     }
@@ -23147,7 +23161,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
             if i != 0 {
                 push_bytes(&mut out, " | ");
             }
-            push_bytes(&mut out, source_type_name(&mut c, members[i]));
+            push_bytes(&mut out, spell_type(&mut c, signatures, members[i]));
         }
         return out;
     }
@@ -23167,7 +23181,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
     }
     if k == 11 {
         push_bytes(&mut out, "Atomic<");
-        push_bytes(&mut out, source_type_name(&mut c, arg));
+        push_bytes(&mut out, spell_type(&mut c, signatures, arg));
         out.push(62);
         return out;
     }
@@ -23207,7 +23221,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
         return out;
     }
     if k == 6 {
-        inner := source_type_name(&mut c, arg);
+        inner := spell_type(&mut c, signatures, arg);
         push_bytes(&mut out, inner);
         push_bytes(&mut out, "[]");
         return out;
@@ -23221,7 +23235,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
             decimal(&mut out, ty_mode(&mut c, ty));
         }
         out.push(93);
-        inner := source_type_name(&mut c, arg);
+        inner := spell_type(&mut c, signatures, arg);
         wrap := ty_kind(&mut c, arg) == 6;
         if wrap {
             out.push(40);
@@ -23241,7 +23255,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
         if k == 5 {
             push_bytes(&mut out, "u8");
         } else {
-            push_bytes(&mut out, source_type_name(&mut c, arg));
+            push_bytes(&mut out, spell_type(&mut c, signatures, arg));
         }
         out.push(93);
         return out;
@@ -23251,18 +23265,18 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
         if ty_mode(&mut c, ty) != 0 {
             push_bytes(&mut out, "mut ");
         }
-        push_source_pointee(&mut out, &mut c, arg);
+        push_source_pointee(&mut out, &mut c, arg, signatures);
         return out;
     }
     if k == 13 {
         push_bytes(&mut out, "Mutex<");
-        push_bytes(&mut out, source_type_name(&mut c, arg));
+        push_bytes(&mut out, spell_type(&mut c, signatures, arg));
         out.push(62);
         return out;
     }
     if k == 38 {
         out.push(94);
-        push_source_pointee(&mut out, &mut c, arg);
+        push_source_pointee(&mut out, &mut c, arg, signatures);
         return out;
     }
     if k == 2 {
@@ -23276,7 +23290,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
             if i != 0 {
                 push_bytes(&mut out, ", ");
             }
-            push_bytes(&mut out, source_type_name(&mut c, elems[i]));
+            push_bytes(&mut out, spell_type(&mut c, signatures, elems[i]));
         }
         out.push(41);
         return out;
@@ -23286,14 +23300,14 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
         if ty_mode(&mut c, ty) != 0 {
             push_bytes(&mut out, "mut ");
         }
-        push_source_pointee(&mut out, &mut c, arg);
+        push_source_pointee(&mut out, &mut c, arg, signatures);
         return out;
     }
     if (k == 9) && (arg < c.tnames.len()) {
         push_bytes(&mut out, c.tnames[arg]);
         return out;
     }
-    if (k == 12) || ((k == 20) && (ty_env(&mut c, ty) == 0)) {
+    if (k == 12) || ((k == 20) && (signatures || (ty_env(&mut c, ty) == 0))) {
         // A closure type as a signature writes it: `Fn<Send>(u64) -> u64`.
         mode := ty_mode(&mut c, ty);
         if (mode & CLOSURE_BOXED) != 0 {
@@ -23323,11 +23337,11 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
             if i != 0 {
                 push_bytes(&mut out, ", ");
             }
-            inner := source_type_name(&mut c, params[i]);
+            inner := spell_type(&mut c, signatures, params[i]);
             push_bytes(&mut out, inner);
         }
         push_bytes(&mut out, ") -> ");
-        inner := source_type_name(&mut c, arg);
+        inner := spell_type(&mut c, signatures, arg);
         push_bytes(&mut out, inner);
         return out;
     }
@@ -23347,7 +23361,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
     if k == 35 {
         // The referent of a borrowed interface object prints as the dyn type it names, so
         // `&dyn Shape` reads back as it was written.
-        inner := source_type_name(&mut c, arg);
+        inner := spell_type(&mut c, signatures, arg);
         push_bytes(&mut out, &inner[1..]);
         return out;
     }
@@ -23355,7 +23369,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
         owner := c.decls[arg].module.copy();
         args := type_args(&mut c, ty);
         if same(owner, ".union") && (args.len() == 1) {
-            inner := source_type_name(&mut c, args[0]);
+            inner := spell_type(&mut c, signatures, args[0]);
             push_bytes(&mut out, inner);
             out.push(63);
             return out;
@@ -23372,7 +23386,7 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
                 if i != 0 {
                     push_bytes(&mut out, ", ");
                 }
-                inner := source_type_name(&mut c, args[i]);
+                inner := spell_type(&mut c, signatures, args[i]);
                 push_bytes(&mut out, inner);
             }
             out.push(62);
@@ -23383,6 +23397,12 @@ fn source_type_name(c: &mut C, ty: u64) -> u8[] {
 }
 fn require_type(c: &mut C, actual: u64, expected: u64) {
     require_store_type(&mut c, actual, expected, false);
+}
+fn erased_iterator(c: &mut C, ty: u64) -> bool {
+    t := base_type(&mut c, ty);
+    if ty_kind(&mut c, t) != 8 { return false; }
+    d := type_decl(&c, t);
+    return same(c.decls[d].module, "iter") && same(c.decls[d].name, "Iter");
 }
 fn require_store_type(c: &mut C, actual: u64, expected: u64, raw_write: bool) {
     // While a type hint is pending the function is recompiled anyway; mismatches are not final.
@@ -23516,11 +23536,17 @@ fn require_store_type(c: &mut C, actual: u64, expected: u64, raw_write: bool) {
         if reference_option_swapped(&mut c, want, actual) || reference_option_swapped(&mut c, actual, want) {
             diag_help(&mut c, "`(&T)?` is an optional reference; `&(T?)` is a reference to an optional");
         }
+        if erased_iterator(&mut c, want) && !erased_iterator(&mut c, actual) {
+            it := find_interface(&c, "iter", "Iterator");
+            if (it != 0) && satisfies_interface(&mut c, actual, it) {
+                diag_help(&mut c, "adapters stay concrete. For matching items, `.erased()` boxes the iterator step, but keeps any borrows of the source");
+            }
+        }
         mut said := copy_bytes("expected `");
-        wanted := source_type_name(&mut c, want);
+        wanted := spell_type(&mut c, true, want);
         push_bytes(&mut said, wanted);
         push_bytes(&mut said, "`, found `");
-        got := source_type_name(&mut c, actual);
+        got := spell_type(&mut c, true, actual);
         push_bytes(&mut said, got);
         push_bytes(&mut said, "`");
         c.diag_primary = said;
@@ -82153,10 +82179,14 @@ fn return_exit(c: &mut C, how: u64) {
     if (borrowed_object(&mut c, expected_result) != 0) && (borrowed_object(&mut c, v.ty) == 0) {
         v = borrow_dyn(&mut c, v, expected_result);
     }
+    // Point both type and escape failures at the value, not the next token
+    // (often `}` for a tail or the statement after an explicit `return`).
+    after := c.pos.replace(rstart);
     if c.raw == 0 {
         require_type(&mut c, v.ty, expected_result);
     }
     validate_return(&mut c, val(v.t, v.ty));
+    c.pos = after;
     rterm := pv_span_term(&mut c, rstart, rend);
     ref_result(&mut c, v.t, v.ty, rterm, rstart);
     move_out(&mut c, val(v.t, v.ty));

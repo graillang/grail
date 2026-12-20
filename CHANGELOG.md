@@ -1,5 +1,12 @@
 ## Unreleased
 
+- Return type mismatches and escaping-borrow refusals now point at the returned
+  expression rather than the following token, keeping any same-token suggestion
+  label on the primary span. Type mismatches print nested closure types by
+  signature (`Fn(&string) -> u64`) instead of internal environment records, and
+  concrete-adapter-to-`iter::Iter<T>` mismatches and erased-iterator escapes
+  note that `.erased()` boxes the step without ending source borrows.
+
 - Generic callback reports now use the queried function's type parameters,
   even if a later function has different names or fewer parameters. A
   `FnOnce(Item) -> Value` contract reads the same in text and JSON.
