@@ -25,6 +25,7 @@ inspect the installed library; guessing from a method name must never link it.
 | Inspect one byte | `text.bytes().get(i)` | none |
 | Convert a result's error | `result.map_err(convert)` | none |
 | Borrow or consume a vector | `v.iter()` or `v.into_iter()` | `use iter;` |
+| Loop over indices | `for i in lo..hi { … }` | none |
 | Construct a range value | `(lo..hi)` | `use iter;` |
 | Sort a vector | `v.sort()` | `use vecs;` |
 | Trim text | `text.trim()` | `use strings;` |
@@ -53,6 +54,15 @@ reverse order as elements are requested. To call `f` forwards and then reverse
 its results, write `v.into_iter().map(f).collect().into_iter().rev()`.
 The explicit `collect()` matters: a forward-only source may never finish.
 Never commute the operations automatically; callback order is observable.
+
+**Generic methods and effects answer different questions.** The body can use
+only the operations its bounds guarantee. A generic `it.rev()` needs
+`I: iter::Iterator + iter::Reversible` even if the only caller passes a range.
+The effect check runs on each specialization: `$no_alloc` on a function
+returning `it.take(1).sum()` with `I: iter::Iterator<Item = u64>` succeeds
+for a range, but rejects a mapped range whose callback allocates. A plain
+function pointer with no effect guarantee is not proof of a non-allocating
+callback; preserve the checked function type or use a direct call in a closure.
 
 ## Account for each exit
 

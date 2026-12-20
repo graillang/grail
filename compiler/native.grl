@@ -20582,14 +20582,9 @@ fn find_implementation_args(c: &mut C, contract: u64, ty: u64, args: u64[]) -> u
     bucket_len := c.impl_by_contract[contract].len();
     for bi in bucket_len {
         i := c.impl_by_contract[contract][bi];
-        other := c.implementations[i].ty;
-        mut bindings := u64[];
-        mut fits := same_type(&mut c, actual, other) != 0;
-        // `impl<T: B> I for X<T>` answers for every X<U> with U satisfying B.
-        if !fits && (impl_record(&mut c, generic_impl_key(i + 1)) != 0) {
-            bindings = impl_bindings(&mut c, i + 1, actual);
-            fits = bindings.len() != 0;
-        }
+        matched := impl_match(&mut c, i + 1, actual);
+        mut fits := matched.0;
+        bindings := matched.1;
         if fits && (nparams != 0) {
             if c.implementations[i].args.len() != nparams {
                 fits = false;
@@ -20612,43 +20607,34 @@ fn find_implementation_args(c: &mut C, contract: u64, ty: u64, args: u64[]) -> u
     }
     return 0;
 }
-// Parameter numbers are local to their declaration. The first parameter of
-// `impl<I: Source<Item = u64>> ... for I` is not an exact match for another
-// function's first parameter, even when both use slot zero. Bind and check it.
-fn impl_applies(c: &mut C, id: u64, actual: u64) -> bool {
+// Parameter numbers are local to their declaration. Even when the two types
+// intern identically (`Box<T>` vs `Box<U>` with both parameters in slot zero),
+// generic implementations must bind their variables and check their bounds.
+fn impl_match(c: &mut C, id: u64, actual: u64) -> (bool, u64[]) {
     pattern := c.implementations[id - 1].ty;
-    if (ty_kind(&mut c, pattern) != 9) && (same_type(&mut c, pattern, actual) != 0) {
-        return true;
-    }
-    return impl_bindings(&mut c, id, actual).len() != 0;
-}
-// The implementation's parameters bound so its type is `actual`, with their bounds met; empty when
-// it does not match (or is not generic).
-fn impl_bindings(c: &mut C, id: u64, actual: u64) -> u64[] {
     r := impl_record(&mut c, generic_impl_key(id));
     if r == 0 {
-        return u64[];
+        return (same_type(&mut c, pattern, actual) != 0, u64[]);
     }
     count := c.impl_params[r - 1].tnames.len();
-    pattern := c.implementations[id - 1].ty;
     mut map := u64[];
     for i in count {
         map.push(NO_TYPE);
     }
     if !type_matches(&mut c, pattern, actual, &mut map) {
-        return u64[];
+        return (false, u64[]);
     }
     sets := copy_constraints(&c.impl_params[r - 1].interfaces);
     infer_from_callables(&mut c, &sets, &mut map);
     for i in count {
         if map[i] == NO_TYPE {
-            return u64[];
+            return (false, u64[]);
         }
         if i < sets.len() {
             for k in sets[i].len() {
                 bound := map[i];
                 if !meets_requirement(&mut c, bound, sets[i][k], &map) {
-                    return u64[];
+                    return (false, u64[]);
                 }
             }
         }
@@ -20660,11 +20646,11 @@ fn impl_bindings(c: &mut C, id: u64, actual: u64) -> u64[] {
             given := project(&mut c, map[ep], eqs[3 * e + 1]);
             wanted := bind_types(&mut c, eqs[3 * e + 2], &map);
             if same_type(&mut c, given, wanted) == 0 {
-                return u64[];
+                return (false, u64[]);
             }
         }
     }
-    return map;
+    return (true, map);
 }
 // Structural match of an implementation's type, whose parameters are type parameters, against a
 // type; binds the parameters in `map`.
@@ -20682,7 +20668,9 @@ fn type_matches(c: &mut C, pattern: u64, actual: u64, map: &mut u64[]) -> bool {
         old := map[i];
         return same_type(&mut c, old, actual) != 0;
     }
-    if same_type(&mut c, pattern, actual) != 0 {
+    // An exact composite still has to populate `map`. For closed leaves there
+    // is nothing to bind and ordinary type equality is sufficient.
+    if ty_closed(&mut c, pattern) && (same_type(&mut c, pattern, actual) != 0) {
         return true;
     }
     a := base_type(&mut c, actual);
@@ -20724,7 +20712,7 @@ fn interface_symbol(c: &mut C, contract: u64, ty: u64, actual: u64, own: &u64[])
     implementation := find_implementation(&mut c, contract, ty);
     base := base_type(&mut c, ty);
     // The implementation's parameters (when it is generic), then the method's own.
-    mut bindings := impl_bindings(&mut c, implementation, base);
+    mut bindings := impl_match(&mut c, implementation, base).1;
     for k in own.len() {
         bindings.push(own[k]);
     }
@@ -22046,16 +22034,11 @@ fn assoc_type(c: &mut C, base: u64, name: &[u8]) -> u64 {
     mut found := NO_TYPE;
     for i in c.implementations.len() {
         item := &c.implementations[i];
-        ity := item.ty;
         names := copy_names(&item.assoc_names);
         types := copy_numbers(&item.assoc_types);
-        mut fits := same_type(&mut c, ity, b) != 0;
-        // A generic implementation gives its associated type with its parameters bound.
-        mut bindings := u64[];
-        if !fits {
-            bindings = impl_bindings(&mut c, i + 1, b);
-            fits = bindings.len() != 0;
-        }
+        matched := impl_match(&mut c, i + 1, b);
+        fits := matched.0;
+        bindings := matched.1;
         if fits {
             for j in names.len() {
                 if same(names[j], name) {
@@ -22191,7 +22174,7 @@ fn project_args(c: &mut C, base: u64, mode: u64, args: u64[], given: u64) -> u64
     item := &c.implementations[implementation - 1];
     names := copy_names(&item.assoc_names);
     types := copy_numbers(&item.assoc_types);
-    bindings := impl_bindings(&mut c, implementation, b);
+    bindings := impl_match(&mut c, implementation, b).1;
     for j in names.len() {
         if same(names[j], name) {
             mut out := types[j];
@@ -29955,7 +29938,7 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     dep_surface := fn_dep_surface(&mut c, at, tok_end);
     place := fn_place(&mut c, at);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey 16\nunit ");
+    push_bytes(&mut key, "grail-fnkey 17\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -35667,7 +35650,16 @@ fn check_interfaces(c: &mut C) {
             fail(&mut c, "interface and nominal type names conflict");
         }
     }
+    saved_eqs := copy_numbers(&c.assoc_eqs);
     for i in c.implementations.len() {
+        // Self::Item in a signature is projected in the implementation's own
+        // scope. In particular, `B: Source<Item = A::Item>` is in force here.
+        r := impl_record(&mut c, generic_impl_key(i + 1));
+        if r == 0 {
+            c.assoc_eqs = u64[];
+        } else {
+            c.assoc_eqs = copy_numbers(&c.impl_params[r - 1].assoc_eqs);
+        }
         item := &c.implementations[i];
         contract := item.contract;
         ty := item.ty;
@@ -35791,15 +35783,19 @@ fn check_interfaces(c: &mut C) {
                 fail(&mut c, message);
             }
         }
+        // Validate the implementation in hand, not a fresh lookup of its open
+        // receiver type in the caller's scope.
         for e in expected.len() {
-            name := c.funcs[expected[e]].name.copy();
-            mut present := false;
+            abstract := expected[e];
+            name := c.funcs[abstract].name.copy();
+            mut actual := NO_TYPE;
             for j in methods.len() {
                 if same(c.funcs[methods[j]].name, name) {
-                    present = true;
+                    actual = methods[j];
+                    break;
                 }
             }
-            if !present {
+            if actual == NO_TYPE {
                 mut message := u8[];
                 push_bytes(&mut message, "missing interface method `");
                 push_bytes(&mut message, name);
@@ -35811,13 +35807,7 @@ fn check_interfaces(c: &mut C) {
                 }
                 fail(&mut c, message);
             }
-        }
-        for j in expected.len() {
-            abstract := expected[j];
-            f := &c.funcs[abstract];
-            name := f.name.copy();
             impl_args := copy_numbers(&c.implementations[i].args);
-            actual := resolve_interface_method_args(&mut c, contract, ty, copy_numbers(&impl_args), name);
             mut arguments := u64[ty];
             for k in impl_args.len() {
                 arguments.push(impl_args[k]);
@@ -35857,6 +35847,7 @@ fn check_interfaces(c: &mut C) {
             }
         }
     }
+    c.assoc_eqs = saved_eqs;
     return;
 }
 fn interface_call(c: &mut C, contract: u64, name: &[u8]) -> Val {
@@ -65964,7 +65955,7 @@ fn fn_closure_key(c: &mut C, unit: &[u8], symbol: &[u8], decl: u64, from_byte: u
     dep_surface := fn_dep_surface(&mut c, start_tok, end_tok);
     place := fn_place(&mut c, start_tok);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey-cl 10\nunit ");
+    push_bytes(&mut key, "grail-fnkey-cl 11\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -66605,7 +66596,7 @@ fn box_method_needs_write(c: &mut C, box_ty: u64, name: &[u8]) -> u64 {
         mut m := find_func(&mut c, owner, name);
         if m == 0 {
             for i in c.implementations.len() {
-                fits := impl_applies(&mut c, i + 1, inner);
+                fits := impl_match(&mut c, i + 1, inner).0;
                 if fits {
                     cand := private_module(".impl_", i + 1);
                     m2 := find_func(&mut c, cand, name);
@@ -69213,7 +69204,7 @@ fn user_method_of(c: &mut C, ty: u64, name: &[u8]) -> bool {
         if (c.drop_iface != 0) && (contract == c.drop_iface) {
             continue;
         }
-        fits := impl_applies(&mut c, i + 1, ty);
+        fits := impl_match(&mut c, i + 1, ty).0;
         if fits && (find_func(&mut c, private_module(".impl_", i + 1), name) != 0) {
             return true;
         }
@@ -69402,7 +69393,7 @@ fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u
 // Whether an interface implemented for `concrete` has a method `name`.
 fn interface_defines_for(c: &mut C, concrete: u64, name: &[u8]) -> bool {
     for i in c.implementations.len() {
-        fits := impl_applies(&mut c, i + 1, concrete);
+        fits := impl_match(&mut c, i + 1, concrete).0;
         if fits && (find_func(&mut c, private_module(".impl_", i + 1), name) != 0) {
             return true;
         }
@@ -69669,7 +69660,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         if (method == 0) && !written {
             mut found := 0;
             for i in c.implementations.len() {
-                fits := impl_applies(&mut c, i + 1, xty);
+                fits := impl_match(&mut c, i + 1, xty).0;
                 if fits {
                     candidate := private_module(".impl_", i + 1);
                     m2 := find_func(&mut c, candidate, name);
@@ -70065,7 +70056,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         mut hidden := 0;
         for i in c.implementations.len() {
             // stays: a vector element read is a loan, so it conflicts with the call's &mut.
-            mut fits := impl_applies(&mut c, i + 1, concrete);
+            mut fits := impl_match(&mut c, i + 1, concrete).0;
             contract := c.implementations[i].contract;
             if fits && scoped && !interface_in_scope(&mut c, contract) {
                 if find_func(&mut c, private_module(".impl_", i + 1), name) != 0 {

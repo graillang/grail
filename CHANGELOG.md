@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Generic receivers now check the declared bounds even when their type
+  parameters occupy the same slots as the caller's. Chained wrappers such
+  as `it.take(1).sum()` retain the underlying iterator's item type.
+
 - A rejected `rev()` on a forward-only iterator now explains callback order and
   explicit collection. Generic callers get the missing `iter::Reversible` bound.
 
