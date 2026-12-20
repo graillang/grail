@@ -1,5 +1,8 @@
 ## Unreleased
 
+- A proved index now covers `&bytes[i]` as well as `bytes[i]` in `$no_panic`
+  code. An unproved index or a length change still requires a checked access.
+
 - `Iterator.rev()` now works on concrete adapters as well as erased iterators.
   It returns an `IntoIter` and reuses the owned buffer for `v.into_iter().rev()`.
 
