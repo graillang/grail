@@ -2,7 +2,8 @@
 
 - The [one idiom per contract guide](docs/design/one-contract.md) explains the
   import rules, iterator costs, cleanup choices and migration steps. The book
-  pairs two lock callbacks whose only difference is the position of `?`.
+  pairs two lock callbacks whose only difference is the position of `?`. Current
+  design notes use `$` for declaration attributes rather than `@`.
 
 - **Text vs. elements:** on `&str` and `string`, `get(start..end)` checks UTF-8
   boundaries. Use `.bytes()` before generic slice methods (`get(i)`, `first`,

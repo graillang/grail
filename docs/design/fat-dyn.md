@@ -58,7 +58,7 @@ The cost of the choice is one store pair and an address computation per conversi
 optimizer already folds: the pair is written straight into slots of the borrowing frame with
 `movq`s (no call, no allocation), and the handle is a `leaq` of the first slot. `dyn-borrowed-no-alloc`
 pins that: a program whose only objects are borrowed has no `rt_rec` call for one, and the
-function that builds and returns a `&dyn` still satisfies `@no_alloc`.
+function that builds and returns a `&dyn` still satisfies `$no_alloc`.
 
 The one place a dyn value *is* two words is a result. The pair lives in the returning frame, which
 does not outlive `ret`, so `return` hands back both words - data in the first result register,

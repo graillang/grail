@@ -1,4 +1,4 @@
-# Checked effects: `@deterministic`, `@no_alloc`, `@no_panic`, `@no_block`, `@bounded(n)`
+# Checked effects: `$deterministic`, `$no_alloc`, `$no_panic`, `$no_block`, `$bounded(n)`
 
 Status: implemented (gaps round, G26); effects moved from the emitted text to the call graph the
 front end records, per specialisation, with drop glue followed through dispatch (gaps2 round); the
@@ -6,14 +6,14 @@ proof is per run, against per-function summaries carried in interfaces (gaps12, 
 
 ## Deterministic boundaries
 
-`@deterministic` checks a conservative subset for replayable state transitions. Annotate the
+`$deterministic` checks a conservative subset for replayable state transitions. Annotate the
 boundary, not every helper. For example:
 
 ```grl
 struct State { x: u64, v: u64 }
 fn step(x: u64, v: u64) -> u64 { return x + v; }
 
-@deterministic
+$deterministic
 fn tick(s: &mut State, input: u64) {
     s.x = step(s.x, s.v) + input;
 }
@@ -23,7 +23,7 @@ The claim concerns returned values and updates to explicit state, **not purity**
 same executable, initial values (including collection state), inputs and floating-point environment,
 and sufficient resources. Pass time and random draws as values, or pass an explicit generator state.
 There is no promise about other targets, execution time, allocation addresses, termination, or the
-text of a trap. Checked failure is allowed; add `@no_panic` if failure must also be ruled out.
+text of a trap. Checked failure is allowed; add `$no_panic` if failure must also be ruled out.
 
 The compiler follows direct calls, emitted generic specialisations and recorded drops. A foreign
 or indirect call, a host operation (including printing), an unsafe block or function, static access
@@ -64,7 +64,7 @@ Give the compiler a concrete closure for every callback. For example, with `use 
 deterministic `piece(lo, hi)`:
 
 ```grl
-@deterministic
+$deterministic
 fn sum(n: u64) -> f64 {
     return pool::reduce<f64>(n, 4093, 0.0,
         |lo: u64, hi: u64| -> f64 piece(lo, hi),
@@ -81,7 +81,7 @@ is still allowed outside a checked boundary, but an unresolved call fails the pr
 
 ## Existing claims
 
-`@no_alloc` and `@no_panic` on a function, and `@bounded(n)` on a loop, are claims the compiler
+`$no_alloc` and `$no_panic` on a function, and `$bounded(n)` on a loop, are claims the compiler
 proves. None of them is trusted.
 
 ## How the proof works
@@ -145,7 +145,7 @@ reached the root, with the position of the call that continued it.
 
 Recording the statement instead of scanning the text matters for three reasons:
 
-- a check the prover removed is not in the IR at all, so it is not an edge. `@no_panic` is exactly as
+- a check the prover removed is not in the IR at all, so it is not an edge. `$no_panic` is exactly as
   strong as the refinement prover and bounds-check elimination: it fails where a check is left, and a
   function whose access the prover made check-free has nothing for the fixpoint to reach;
 - the callee is the symbol the front end chose, so dispatch the compiler built itself - a vtable's
@@ -161,7 +161,7 @@ by). A generic's declared claim is the obligation and each instance's own body i
 refuses it, so:
 
 - `fill<u8>` and `fill<File>` are judged apart: one allocating instance does not mark the other, and
-  a `@no_alloc` caller that only reaches the quiet instance is accepted;
+  a `$no_alloc` caller that only reaches the quiet instance is accepted;
 - a claim **on the generic itself** is checked once per emitted instance, and the diagnostic names the
   instance (`fill<main::File>`), because that is the code whose instantiation has to change. Before
   this, the claim sat on the template's symbol - which has no body - so an allocating instantiation of
@@ -251,8 +251,8 @@ for per-module proofs and is not built.
 
 ## Blocking
 
-`@no_block` claims that a function and everything it calls makes no blocking call, so a
-frame-critical loop can be proved free of stalls as `@no_alloc` proves it free of allocation. It is a
+`$no_block` claims that a function and everything it calls makes no blocking call, so a
+frame-critical loop can be proved free of stalls as `$no_alloc` proves it free of allocation. It is a
 third bit beside `alloc` and `panic`, carried the same way: own fact, solved fact and witness per
 record, the claim in the interface's `effects` row (its fourth number), `block` and `block-via` in
 the `facts` record, and the own fact in a function unit.
@@ -270,27 +270,27 @@ in the kernel without ever calling the scheduler. A C function that is not decla
 `try_lock`, `try_acquire`, an atomic - is not a root, and neither is anything reached only through
 an indirect call, which is unknown and so assumed to block, as it is assumed to allocate and fail.
 
-Not roots: the allocator's lock, a CAS spin that never parks - so `@no_block` does not imply
-`@no_alloc`, and a contended allocator can still spin; a futex wake, `sched_yield`, the clock, and
+Not roots: the allocator's lock, a CAS spin that never parks - so `$no_block` does not imply
+`$no_alloc`, and a contended allocator can still spin; a futex wake, `sched_yield`, the clock, and
 mmap/munmap.
 
 **The failure path does not propagate `block`.** A call into a failure entry (`rt_fail`, `rt_abort`,
 `rt_trap`, `rt_refine`, `rt_abort_park`, `rt_abort_final`) carries `panic` but never
 `block`. A failure ends the frame the claim is about: the report written and the thread parked after
-it are past the guarantee, so there is no later stall to protect. `@no_alloc` decides the other way
+it are past the guarantee, so there is no later stall to protect. `$no_alloc` decides the other way
 because an allocation on the failure path happens while the program can still observe it (the
 report text is built before anything ends); blocking after the failure is irrelevant to what
-`@no_block` promises. Without this rule every function that indexes would block.
+`$no_block` promises. Without this rule every function that indexes would block.
 
 ## Foreign declarations
 
-A foreign declaration may carry the claims (`@no_alloc @no_panic @no_block extern "C" fn f(..);`).
+A foreign declaration may carry the claims (`$no_alloc $no_panic $no_block extern "C" fn f(..);`).
 They are the one place a claim is trusted rather than proved: there is no body to prove it against.
 `fx_solve` seeds the C symbol's record from them, as it seeds an imported function's from its
 interface row, so an edge to the symbol resolves to that record and takes its claimed facts; an
-unclaimed C symbol has no record and stays an unknown edge. `@no_block` makes the call bare (the
+unclaimed C symbol has no record and stays an unknown edge. `$no_block` makes the call bare (the
 `nonblocking` edge bit 64 is set too), and a `nonblocking` edge keeps its bit when the symbol has a
-record. `@deterministic` exempts the call from the determinism refusal: the foreign call itself is
+record. `$deterministic` exempts the call from the determinism refusal: the foreign call itself is
 not counted as an unsafe operation (`unsafe_used`), and the edge is not a foreign cause. The
 foreign-call marker's return (`rt_foreign_return`) is audited: it allocates nothing, its checks are
 not a failure of the caller, and it is a deterministic value operation.
@@ -307,13 +307,13 @@ foreign-call marker's return, bookkeeping on the runtime's own words), `rt_load_
 `rt_f64_trunc`, `rt_f64_floor`, `rt_f64_ceil`, `rt_f64_round`), whose shift amounts are bounded by
 the exponent cases before them and whose operator dispatch fails only on a code the compiler never
 passes. A backend that leaves floats and narrow fields to these helpers (the LLVM lowering, which
-replaces most of them with instructions again) proves `@no_panic` exactly as the native one does.
+replaces most of them with instructions again) proves `$no_panic` exactly as the native one does.
 Converting a float to an integer (`rt_int_from_f64`) is not audited: it fails on a value out of
 range.
 
 The determinism refusal for unsafe code moved from the `unsafe` block to the unsafe operations in it
 (each gate that requires an `unsafe` block calls `unsafe_used`), so a block that only calls C
-functions claimed `@deterministic` keeps the proof.
+functions claimed `$deterministic` keeps the proof.
 
 The claims are recorded in the declaration's interface row like any function's, shown `assumed` by
 `grail iface dump`; the module's unsafe surface lists an `assumed` site per claiming declaration.
@@ -324,7 +324,7 @@ Declarations of one symbol must claim alike (`ffi_prototype`).
 An `effects` row records declarations - the upper-bound promise - and the `computed` row beside it
 records the facts. For instance a plain `pub fn size() -> u64 { 1 }` and a function that grows a
 vector can both have `effects 0 0 0 0` in `grail iface dump`; their `computed` rows differ (alloc
-clear for `size`, set for the grower). A caller claiming `@no_alloc` can use `size` without
+clear for `size`, set for the grower). A caller claiming `$no_alloc` can use `size` without
 demanding an annotation. If `size` or a destructor it runs starts to allocate, the interface's
 computed row changes, the surface digest changes, dependents are rechecked, and the report or
 `grail iface diff` shows the widened fact. There is no promise to preserve unless the exported
@@ -337,16 +337,16 @@ as well as possible abandonment (32). It never combines independent paths by tes
 unrelated facts at the function level. Launching a nested worker starts a new stack.
 
 The format (28) records the primitive effect facts (`alloc`, `panic`, `block`, `suspend`, `host`,
-determinism hazards) and the cap lattice over them: `@no_alloc`, `@no_panic`, `@no_block`,
-`@no_suspend`, `@no_host` exclude their named fact; `@deterministic` excludes non-replayable state
-and unclaimed foreign/indirect calls; `@pure` is `@deterministic` ∧ `@no_block` ∧ `@no_suspend` ∧
-`@no_host` plus its signature restrictions. The caps are promises a reader can check against the
+determinism hazards) and the cap lattice over them: `$no_alloc`, `$no_panic`, `$no_block`,
+`$no_suspend`, `$no_host` exclude their named fact; `$deterministic` excludes non-replayable state
+and unclaimed foreign/indirect calls; `$pure` is `$deterministic` ∧ `$no_block` ∧ `$no_suspend` ∧
+`$no_host` plus its signature restrictions. The caps are promises a reader can check against the
 published facts; a declaration whose facts exceed its own promise is refused when the interface is
 read. `docs/reference.md §8` holds the table.
 
 Write the attribute on an exported definition to make it a compatibility obligation.
 A generic declaration carries it to each emitted instance. If both the client and the
-instantiated provider promise `@no_alloc`, `@no_panic` or `@no_block`, the compiler
+instantiated provider promise `$no_alloc`, `$no_panic` or `$no_block`, the compiler
 follows the failure witness to a broken promise, points at the producer and includes
 the client chain in the diagnostic. A cached instance can point into the named template
 in `provider.iface`; an explicit interface build can point into the source. A separate
@@ -364,14 +364,14 @@ is stale even if the edit leaves all effects unchanged.
 Use `grail check --report effects` before publishing or upgrading a dependency. A line like
 
 ```text
-  @no_alloc: api::downstream -> helper::relay -> numbers::wrap<u64> (inferred, not declared)
+  $no_alloc: api::downstream -> helper::relay -> numbers::wrap<u64> (inferred, not declared)
 ```
 
 means `downstream`'s promise holds **now**, not that `numbers` promises to keep `wrap`
 allocation-free. Ask the provider to declare it if that property is part of its API, or
 keep checking the client when upgrading. A declaration on `wrap` is enough; it need not
-also annotate private helpers. Each effect is separate: `@no_alloc` does not promise
-`@no_block`.
+also annotate private helpers. Each effect is separate: `$no_alloc` does not promise
+`$no_block`.
 
 - With a project, start at published declarations in the root package and follow local
   calls, including drops, to the first other package. With a standalone file, start at
@@ -392,13 +392,13 @@ also annotate private helpers. Each effect is separate: `@no_alloc` does not pro
   `--report effects` also works beside `--cache`, split builds, `--interface` and `--json`;
   it shows named Grail callees and published interface rows, not all possible
   specializations or loop bounds. It traces the six checked effect caps, including the
-  corresponding components of `@pure`, not signature restrictions or refinement proofs.
+  corresponding components of `$pure`, not signature restrictions or refinement proofs.
   `grail iface diff OLD.iface NEW.iface [--json]` compares two interfaces' declarations,
   promised caps and computed rows, exiting nonzero on a breaking change.
 
-## `@bounded(n)`
+## `$bounded(n)`
 
-`@bounded(n)` is proved syntactically: `while i < K` (or `<=`, or with the bound on the left), where
+`$bounded(n)` is proved syntactically: `while i < K` (or `<=`, or with the bound on the left), where
 `i` is an unsigned counter the body changes only by a positive constant step, and `K` is a constant
 or a refined parameter's bound with `K <= n`. A `for i in a..b` with constant ends needs `b - a <= n`.
 Anything else is refused, and the refusal names what is missing.
@@ -426,7 +426,7 @@ Anything else is refused, and the refusal names what is missing.
   disposing of an uncalled `FnOnce` drops the whole environment. A caller that may skip
   invocation cannot use an invocation bound as evidence about that path.
 - **A `drop` of a `dyn` value is an over-approximation** over the interface's recorded vtables, so a
-  `@no_alloc` function that drops a `dyn I` is refused when *any* implementation's `Drop` allocates,
+  `$no_alloc` function that drops a `dyn I` is refused when *any* implementation's `Drop` allocates,
   even if the value that flows there is one that does not.
 - **A never-called specialisation** is not emitted, so its claim is not checked - the obligation is on
   code that exists.

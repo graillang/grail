@@ -1,7 +1,7 @@
 # Derives
 
-Status: **implemented.** `@derive(Eq, Ord, Hash, Clone, Debug, Error)` on a `struct` or an `enum`;
-`@derive(Default)` on a `struct`.
+Status: **implemented.** `$derive(Eq, Ord, Hash, Clone, Debug, Error)` on a `struct` or an `enum`;
+`$derive(Default)` on a `struct`.
 
 Three things had to be true at once: no macro system (the user cannot substitute tokens), the
 expansions must be ordinary Grail that the existing checker, ownership analysis and drop glue accept,
@@ -19,9 +19,9 @@ makes the bodies field-wise.
 | `Error` | `lib/errs.grl` |
 | `Clone`, `Debug` | `lib/clone.grl`, `lib/debug.grl` (new) |
 
-`@derive(...)` is parsed as one more declaration attribute, next to `@strict`, `@no_alloc` and
-`@no_panic`: it takes no `;` form, further attributes may follow, and the next declaration consumes
-it. Names are resolved there, so an unknown name, a repeated name and a `@derive` before something
+`$derive(...)` is parsed as one more declaration attribute, next to `$strict`, `$no_alloc` and
+`$no_panic`: it takes no `;` form, further attributes may follow, and the next declaration consumes
+it. Names are resolved there, so an unknown name, a repeated name and a `$derive` before something
 that is not a `struct` or an `enum` are refused at the attribute.
 
 ## The expansion
@@ -36,7 +36,7 @@ only in generated bodies unless the user explicitly imports them. `load_file` ca
 
 That is why the generated code is not a second-class citizen: `impl` headers, `comptime for`, `requires`
 predicates on fields, borrows, moves and drops all behave exactly as they would in a file the user
-wrote. `grail build --show-derives` and `grail check --show-derives` print the source each `@derive`
+wrote. `grail build --show-derives` and `grail check --show-derives` print the source each `$derive`
 produced and bypass build caches so the expansion is always shown; the corpus case
 `derives-show-derives` and `tools/test-cli.mjs` pin it.
 
@@ -97,11 +97,11 @@ A derive is checked in the last pass, where every implementation in the build is
 message can name the field and its type:
 
 ```
-`@derive(Clone)` on `Outer`: field `inner` of type `Inner`: it has no `clone::Clone`
-implementation: add `@derive(Clone)` to its type
+`$derive(Clone)` on `Outer`: field `inner` of type `Inner`: it has no `clone::Clone`
+implementation: add `$derive(Clone)` to its type
 ```
 
-Refused: an unknown name, a repeated name, `@derive` before anything but a struct or an enum, a type
+Refused: an unknown name, a repeated name, `$derive` before anything but a struct or an enum, a type
 with no fields or variants, a field or payload that cannot do what the derive
 needs, `Ord` on a type with no total order, `Hash` on `f64`, and a missing standard-library module
 (the message names the file to add).

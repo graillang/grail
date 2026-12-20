@@ -321,7 +321,7 @@ tested alone.
 ### Determinism
 
 Results land in their input slots, so `pool::map` returns input order whatever order the jobs finish
-in, and `for_chunks` returns chunk order. A `@deterministic` function can call the structured
+in, and `for_chunks` returns chunk order. A `$deterministic` function can call the structured
 operations and have that proven: the proof follows each callback through its fork and refuses
 synchronization, clocks, I/O and randomness ([effects.md](effects.md), "Deterministic pool
 operations"). The runtime also asserts an exactness invariant of its own:

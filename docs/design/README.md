@@ -27,7 +27,7 @@ The language itself is described by the [book](../../book/chapters/introduction.
 - [Interface objects behind `Rc` and `Arc`](dyn-shared-pointers.md)
 - [Edge-sensitive loans and the optimizer facts that depend on them](edge-loans.md)
 - [Conditional edits and receipts](edit-receipts.md)
-- [Checked effects: `@deterministic`, `@no_alloc`, `@no_panic`, `@no_block`, `@bounded(n)`](effects.md)
+- [Checked effects: `$deterministic`, `$no_alloc`, `$no_panic`, `$no_block`, `$bounded(n)`](effects.md)
 - [A borrowed trait object is one pointer to a `DynPair`](fat-dyn.md)
 - [Fixed-size arrays](fixed-arrays.md)
 - [Grail foundations plan](foundations-plan.md)

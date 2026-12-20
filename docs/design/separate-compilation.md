@@ -525,13 +525,13 @@ trailer   tag 2: source digest, then 32 raw bytes of fast_hash over every byte b
 | 10 | `type` | kind (struct/record/enum/handle), parameter and lifetime counts, `transfer`/`share`, bounds, requirements, fields with their names, types and refinements |
 | 11 | `alias` | name and the type it denotes |
 | 12 | `const` | type, kind (int/text/table), value and raw bytes |
-| 13 | `fn` | signature, generics and their bounds, interface requirements, `where` rows, parameter names and defaults, `ensures`, the declared-claims `effects` row, the format-28 computed effect summary row (status, facts and witnesses), `@strict`, the extern symbol, and a template's own body |
+| 13 | `fn` | signature, generics and their bounds, interface requirements, `where` rows, parameter names and defaults, `ensures`, the declared-claims `effects` row, the format-28 computed effect summary row (status, facts and witnesses), `$strict`, the extern symbol, and a template's own body |
 | 14 | `inherent` | a type's methods and the block's own parameters |
 | 15 | `interface` | supers, associated types and the interface's methods |
 | 16 | `impl` | the contract, the type, the implementation's parameters, associated types and methods |
 | 17 | `env` | a closure environment's captured fields |
 
-Format 18 stores a required safety byte after `@strict` on every function, including methods
+Format 18 stores a required safety byte after `$strict` on every function, including methods
 and generic templates. Only 0 (safe) and 1 (`unsafe fn`) are valid. The byte is independent of
 module privilege. A re-export (tag 24) binds a name to its target module and declaration name;
 lookup follows that chain to the original declaration rather than creating a local signature.
@@ -1374,7 +1374,7 @@ cost is a miss, not a wrong binary.
 
 ## Stage 6 as built: effect facts in interfaces
 
-`@no_alloc` and `@no_panic` are claims about a function *and everything it calls*
+`$no_alloc` and `$no_panic` are claims about a function *and everything it calls*
 (`docs/design/effects.md`), proved by a fixpoint over the call graph the run emitted. Separate
 compilation breaks the fixpoint's premise: the callee's body is not in this run.
 
@@ -1398,7 +1398,7 @@ The rows carry claims; since format 7 a `facts` record also carries every listed
 summary, so an unclaimed callee is known too, and the driver builds a claiming program one run per
 module (`docs/design/effects.md`, *Summaries*).
 
-1. **A program that claims `@no_alloc` builds per module.** The claim is proved in the module that
+1. **A program that claims `$no_alloc` builds per module.** The claim is proved in the module that
    owns the body, and the importer's claim is proved against the transported fact. `sep-*` cases in
    `tests/native-cases.json` build such a program through the default (one run per module) shape and
    an `--interface` build, and require the same answer.

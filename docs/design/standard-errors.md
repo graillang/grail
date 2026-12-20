@@ -13,7 +13,7 @@ it can outlive the original failure, and changing one message cannot change anot
 such as an operating-system code or a path stay on the concrete error. For example, after
 reporting an `fs::Error`, the caller can still ask `is_not_found()` or consume it with `into_io()`.
 
-`@derive(Error)` generates an ordinary implementation without requiring `use errs;`. It prefers
+`$derive(Error)` generates an ordinary implementation without requiring `use errs;`. It prefers
 an inherent `show(&self) -> string` so existing diagnostics, such as the path in `fs::Error`, are
 preserved. Otherwise the message names the struct or `Enum::Variant`. The latter uses a borrowed
 match, ignoring the payload, so `chan::Refused<T>` need not constrain `T` just to describe a

@@ -5,12 +5,17 @@ as built") and section 1 describes the runtime before it. Claims are tagged **[V
 **[P n]** (probe n in `docs/design/concurrency-probes/`, output quoted in section 1.9) or
 **[A]** (assumed, not verified). Probes ran on Linux x86-64, 24 logical CPUs, static (no libc) builds.
 
+**Reading the proposal today:** `@no_wait` below was a proposed name, not a
+current attribute. Use `$no_block` to rule out blocking and `$no_suspend` to
+rule out suspension. They are separate guarantees; see the
+[concurrency chapter](../../book/chapters/concurrency.md).
+
 ## 0. Decisions for the owner
 
 | # | Decision | Recommendation |
 |---|---|---|
 | D1 | One set of worker threads, or keep the pool and the scheduler separate? | **One.** Delete the pool's threads; jobs run on scheduler workers. Today they are two sets (50 threads on 24 CPUs) and a task waiting for a pool job blocks its worker [P1, P4]. |
-| D2 | May a job wait (lock, channel, I/O)? | **Legal, never the fast path.** A job that waits is promoted to a parked stack at that moment; `@no_wait` (a checked, opt-in effect like `@no_alloc`) is how a frame system proves it never does. No colouring. |
+| D2 | May a job wait (lock, channel, I/O)? | **Legal, never the fast path.** A job that waits is promoted to a parked stack at that moment; `@no_wait` (a checked, opt-in effect like `$no_alloc`) is how a frame system proves it never does. No colouring. |
 | D3 | Do dedicated OS threads exist as a public API? | **Yes, `thread::spawn` with name, stack, affinity, priority; joined by default.** Main, render and audio are threads, not workers; they reach the scheduler through scopes, channels and an executor mailbox. |
 | D4 | Expose memory orderings? | **Yes, as method suffixes** (`load_relaxed`, `store_release`, ...), not an `Ordering` argument: only valid combinations exist, unsuffixed is sequentially consistent. Half of this is already in the compiler. |
 | D5 | Thread-locals? | **Yes, but readable only through a `thread::Ctx` token that is neither `Send` nor `Share`**, so no task or job can hold one. Per-worker scratch is a separate `worker_local` with a callback-scoped borrow. |
@@ -260,7 +265,7 @@ it on the same stack. That is why waiting in a job is legal but discouraged, and
 exists:
 
 ```grail
-@no_wait                       // checked like @no_alloc: no path reaches a parking runtime entry
+@no_wait                       // checked like $no_alloc: no path reaches a parking runtime entry
 fn integrate(bodies: (&mut [Body]), dt: f64) -> unit { ... }
 ```
 
@@ -604,7 +609,7 @@ or yields a handle whose drop waits. The only detach is `thread::detach`, and it
   spin briefly before parking, the standard job-system trade of CPU for frame-time variance.
   `pin_workers` removes migration by the OS.
 - **No hidden allocation** on the frame path: job records in frames or the scope block, wait nodes
-  in frames, channels pre-sized, stacks warmed. Task `spawn` is one slab record. `@no_alloc`
+  in frames, channels pre-sized, stacks warmed. Task `spawn` is one slab record. `$no_alloc`
   already proves the rest per function.
 - **Timers.** A task sleep is an entry in the reactor's timer min-heap (`rt_os_timer`); frame
   pacing uses `thread::sleep_until` on the thread that owns the frame.

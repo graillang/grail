@@ -292,7 +292,7 @@ broken. Only the first is evidence about the front end. A mutation touches one f
 whose first error points at another file (a library module, a sibling) is the second kind until shown
 otherwise: the fuzzer checks that source unmutated, once, and a source that fails as it is becomes a bug
 of kind `baseline` with the first error and its place. Seed 1 on main dfd7b5d turned up 16 such cases:
-check-mode `@no_alloc` false positives in `lib/strings.grl`, `lib/hash.grl` and
+check-mode `$no_alloc` false positives in `lib/strings.grl`, `lib/hash.grl` and
 `tests/interfaces/fx_eff_lib.grl`, an entry-point search that picks `result.iface`'s `unwrap_or` for
 files with no `main`, and a compile-time probe that needs `cc`. Before, every one of them was counted
 as a fine refusal. The same run also found two aborts the mutations reached directly, both fixed with

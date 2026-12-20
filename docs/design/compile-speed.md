@@ -13,7 +13,7 @@ refinement that needs the callee's code, an inferred signature) puts a floor und
 parallel builds that no later work can remove. Effects already obey it (the `effects` row of an
 interface file); new features are reviewed against it.
 
-Effect claims used to break it: a program in which any function claimed `@no_alloc` or `@no_panic`
+Effect claims used to break it: a program in which any function claimed `$no_alloc` or `$no_panic`
 was built in one compiler run, because the proof walked every body the claim could reach. Now each
 run proves its claims against the summaries of the functions it calls - computed facts carried in
 every interface, and `runtime.facts` for the runtime (`docs/design/effects.md`, *Summaries*) - so a

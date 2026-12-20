@@ -21,7 +21,7 @@ fn normalize(x: f32 requires x.is_finite()) -> f32 ensures result.is_finite() { 
 
 The compiler proves each predicate where it can and checks it at run time where it cannot, so a
 refinement is never weaker than an assertion and usually costs nothing. With `--strict-refinements`
-(or `@strict` on a function or module), an unproved predicate is a compile error instead: the
+(or `$strict` on a function or module), an unproved predicate is a compile error instead: the
 program then carries a proof that the invariant holds everywhere.
 
 This is the everyday layer of "invariants checked, not just memory": the misaligned buffer, the
@@ -120,10 +120,10 @@ walker already refuses to reuse a shadowed name.
 Decided: integer arithmetic is checked in development builds and wraps in release builds
 (`docs/design/runtime-parity.md`). A proof must therefore not depend on which it is. Before this
 design the prover read a constant offset (`i + 1 < n`) only in a checked build, where an overflow
-has already stopped the program, and read nothing with an offset in a wrap build; so a `@strict`
+has already stopped the program, and read nothing with an offset in a wrap build; so a `$strict`
 program could compile in one mode and be refused in the other. **The rule now: what is accepted is
 decided as if arithmetic could wrap (so a proof needs evidence that it does not) and as if it could
-trap (so `@no_panic` needs evidence that it does not). Both builds accept exactly the same
+trap (so `$no_panic` needs evidence that it does not). Both builds accept exactly the same
 programs; the trap is only an extra check in a development build.**
 
 ### What an atom means
@@ -175,13 +175,13 @@ stop; it never makes an accepted program wrong. The one place the mode used to h
 arithmetic would have trapped, so the offset is exact" - is gone, and with it the difference
 between the builds.
 
-### `@no_panic` and the other effects
+### `$no_panic` and the other effects
 
 An arithmetic operation that could overflow is a possible failure of the function in *both* builds:
 the claim is about the program, not about a build of it. So where a development build would emit an
 overflow check, the effect analysis records "may fail" unless the facts prove the operation cannot
 overflow (`hi - lo` with `lo <= hi`; an addition bounded by `NW+`), whether or not the check is
-emitted. A release build emits no check and accepts no more `@no_panic` functions than a
+emitted. A release build emits no check and accepts no more `$no_panic` functions than a
 development build does.
 
 ### As implemented (2026-11-16)
@@ -212,7 +212,7 @@ development build does.
   check and this build does not (`fx_would_trap`), so the graph is the same in both modes.
   `pv_arith_proof` proves `hi - lo` (`lo <= hi`) and `t + c` (`NW+`); a proved operation has no
   check and no edge in either mode, and `--verify-facts` emits its check in both.
-- `@bounded` (`fx_bound_value`) and the bounds-check elimination (`pv_bce`) read a parameter
+- `$bounded` (`fx_bound_value`) and the bounds-check elimination (`pv_bce`) read a parameter
   predicate only when neither side has a constant.
 - `tools/overflow-parity-test.mjs` (in the gate and in CI) checks every corpus case that states a
   refinement or an effect under both modes and requires the same outcome and the same diagnostics.
@@ -243,7 +243,7 @@ development build does.
 - **Each loop form is pinned.** `while`, `loop` with a guarded `break`, `while let`, an iterator
   `for`, a counted `for` and a map `for` each have a case (`refinement-loop-form-*`, and
   `refinement-wrap-loop-guard-call-*` for `while`) where a call in the guard or the body's first
-  statement would be proved from a fact the body ends; each is refused under `@strict` and fires
+  statement would be proved from a fact the body ends; each is refused under `$strict` and fires
   at run time on the second iteration in both modes.
 
 One observation not used: `(x + a) + b` wraps to the same value as `x + (a + b)` whatever the

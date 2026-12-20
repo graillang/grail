@@ -467,7 +467,7 @@ a warm build after `grail cache gc` is the image an empty store gives.
 
 ### Not yet: effects
 
-Any effect claim (`@no_alloc`, `@no_panic`) turns units off for the whole run, so a program with
+Any effect claim (`$no_alloc`, `$no_panic`) turns units off for the whole run, so a program with
 one gets neither the store's per-function layer nor parallel bodies. The effect checker records per
 body which functions it calls and whether it allocates or fails, and settles the claims over the
 whole call graph at the end (`fx_solve`). Those per-body records are exactly what a unit would

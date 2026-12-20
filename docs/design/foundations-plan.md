@@ -103,7 +103,7 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
   them exactly. Arithmetic NaN results are always quiet, but their payload is unspecified, as in
   Rust and WebAssembly. **Owner decision during implementation:** canonicalizing every operation
   cost four extra SIMD instructions per operation and stopped hot loops inlining, so determinism
-  is enforced where bits are observed instead: inside `@deterministic` code, `to_bits`, hashing
+  is enforced where bits are observed instead: inside `$deterministic` code, `to_bits`, hashing
   and serialization of floats use the canonical NaN form (`canonical_bits()`), and the checker
   rejects raw `to_bits` there.
 - No fast-math switch. Fused multiply-add is an explicit `mul_add`. Parallel and SIMD reductions
@@ -169,7 +169,7 @@ The 0.6.0 defects found in this review share a few causes. Each became a rule:
   tracked separately, because a closure's destructor can have effects even if it's never called.
 - Effects are inferred inside a module and published in interfaces. Unknown means "might do
   anything".
-- `@deterministic` excludes external inputs and uncontrolled sharing.
+- `$deterministic` excludes external inputs and uncontrolled sharing.
 - There is no general algebraic-effect handler system. Async and generators share one internal
   suspension mechanism; failure, iteration, allocation and authority keep dedicated features.
 
@@ -494,11 +494,11 @@ rows on `main`, with every control.
 | Decision | Status | Evidence |
 |---|---|---|
 | Checked effect sets on functions and callable types, invocation and cleanup separately | Implemented | [9acd9af3](https://github.com/graillang/grail/commit/9acd9af3), [cbca0061](https://github.com/graillang/grail/commit/cbca0061), [2b284aae](https://github.com/graillang/grail/commit/2b284aae) (S08) |
-| `@deterministic`; opt-in deterministic `pool` operations | Implemented | [29701f2e](https://github.com/graillang/grail/commit/29701f2e), [39c48ede](https://github.com/graillang/grail/commit/39c48ede) (G5) |
+| `$deterministic`; opt-in deterministic `pool` operations | Implemented | [29701f2e](https://github.com/graillang/grail/commit/29701f2e), [39c48ede](https://github.com/graillang/grail/commit/39c48ede) (G5) |
 | `Send`/`Share`/`Owned`; a shared slice needs `Share` | Implemented | [e469d129](https://github.com/graillang/grail/commit/e469d129) (S10) |
 | Scoped threads and tasks borrow from the parent, which always waits, failure included | Implemented | [8d478da5](https://github.com/graillang/grail/commit/8d478da5), [b9cf2992](https://github.com/graillang/grail/commit/b9cf2992), [4c1047f8](https://github.com/graillang/grail/commit/4c1047f8) (S11, S09, D02) |
 | Lock callbacks cannot block; several locks through one call | Implemented | [a7ff21cd](https://github.com/graillang/grail/commit/a7ff21cd), [d1ce8fd7](https://github.com/graillang/grail/commit/d1ce8fd7), [e44aac7b](https://github.com/graillang/grail/commit/e44aac7b) (G4) |
-| Stackful structured tasks; suspension inferred; thread-affine values cannot cross a possible park | Implemented | [af1900f9](https://github.com/graillang/grail/commit/af1900f9), [c54bf1dd](https://github.com/graillang/grail/commit/c54bf1dd), [c9e04045](https://github.com/graillang/grail/commit/c9e04045) (S13); affinity is its own capability with `@thread_affine` ([6af300b0](https://github.com/graillang/grail/commit/6af300b0)) and is checked where a task or pool job starts, so `main` and thread bodies may hold affine values across waits |
+| Stackful structured tasks; suspension inferred; thread-affine values cannot cross a possible park | Implemented | [af1900f9](https://github.com/graillang/grail/commit/af1900f9), [c54bf1dd](https://github.com/graillang/grail/commit/c54bf1dd), [c9e04045](https://github.com/graillang/grail/commit/c9e04045) (S13); affinity is its own capability with `$thread_affine` ([6af300b0](https://github.com/graillang/grail/commit/6af300b0)) and is checked where a task or pool job starts, so `main` and thread bodies may hold affine values across waits |
 | Cancellation answered at waits; deadlines belong to scopes | Implemented | [ceb01f62](https://github.com/graillang/grail/commit/ceb01f62), [01645a6d](https://github.com/graillang/grail/commit/01645a6d) (S14) |
 | Deterministic seeded test scheduler with a virtual clock | Implemented | [071ce612](https://github.com/graillang/grail/commit/071ce612), [a91229bd](https://github.com/graillang/grail/commit/a91229bd) |
 | Scheduler fixes: one timer heap, fair yields, no huge-page stacks; no thread-per-task mode | Implemented | [7b8e7e59](https://github.com/graillang/grail/commit/7b8e7e59), [499a4577](https://github.com/graillang/grail/commit/499a4577), [6ad90676](https://github.com/graillang/grail/commit/6ad90676), [6c07af18](https://github.com/graillang/grail/commit/6c07af18) (V06-V08, T00) |

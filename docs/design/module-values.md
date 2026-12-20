@@ -18,7 +18,7 @@ changes until the decisions below are taken. Line numbers are for this branch's
 | S6 | A failing lazy initialiser | **Aborts the process, never contained**: there is no unwinding to reset the once-guard, and a guard left "running" would hang every later reader. |
 | S7 | Drop at exit | **Lazy statics are dropped at the end of `main`, in reverse order of initialisation, after the main thread's locals and before `rt_leak_exit`**, so the leak check stays exact. Skipped (with the leak check) while a detached thread runs. Reading a static after its drop aborts. |
 | S8 | Thread-locals | **No `thread_local` keyword.** `static TALLY: thread::Local<Tally> = thread::local(make_tally);` is an ordinary lazy static (`Local` is `Share`); its value is reached only through `with(ctx, f)` and a non-`Send` `thread::Ctx`, as concurrency-model D5 decided. |
-| S9 | `@no_alloc` / `@no_panic` | **Honest edges**: reading a lazy static is a call to its initialiser (allocates if that does) and to the cycle/poison abort, so `@no_alloc` and `@no_panic` bodies may read only baked statics. No "pre-warm" exemption. |
+| S9 | `$no_alloc` / `$no_panic` | **Honest edges**: reading a lazy static is a call to its initialiser (allocates if that does) and to the cycle/poison abort, so `$no_alloc` and `$no_panic` bodies may read only baked statics. No "pre-warm" exemption. |
 | S10 | Today's table/string constants copy on every read (probes 2, 8) | **Leave `const` a value; teach statics as the shared-table form.** Making a `string` constant's read a static view (no `rt_string_lit`) is a separate small change worth doing. |
 | S11 | Diagnostic bug found by the probes | **Fix separately**: a record- or `Mutex`-returning `NAME := f();` reports its error at `lib/result.grl:129`, not at the binding (probes 4, 5). |
 
@@ -63,7 +63,7 @@ changes until the decisions below are taken. Line numbers are for this branch's
   integer or bool is an immediate (N:18432); a string is its bytes in `.rodata` plus a call to
   `rt_string_lit` (N:18415-18431) — **a heap allocation per read**; a table is its elements in
   `.rodata` plus `rt_carray_load` into a fresh vector (N:18393-18414) — **a copy per read**.
-  Probe 2 (`@no_alloc fn third() -> u64 { return TABLE[3]; }`) is refused with
+  Probe 2 (`$no_alloc fn third() -> u64 { return TABLE[3]; }`) is refused with
   `it calls third -> rt_new -> rt_alloc`; probe 8 (`NAME.len()` on a `const NAME: string`) with
   `first -> rt_string_lit -> rt_lit -> rt_new -> rt_alloc`. Probe 3 shows two reads give two vectors.
 - **Interface files.** A constant is an item with tag `IFACE_TAG_CONST` (12, N:39169), written by
@@ -120,7 +120,7 @@ fn` / `unsafe struct` (N:20109-20116).
 
 ### 1.5 Effects and the prover
 
-`@no_alloc` / `@no_panic` are proved over the call graph the emitter records (`call_out` and
+`$no_alloc` / `$no_panic` are proved over the call graph the emitter records (`call_out` and
 friends; docs/design/effects.md:12-40); the roots are the allocator and the failure entries
 (effects.md:55-58). An indirect call is an unknown edge that both allocates and fails. The prover
 reads facts off source tokens; a term is a local's name, `v.len`, a stable field path or a literal
@@ -206,7 +206,7 @@ A plain call is lazy even when it would bake: the author did not ask for compile
 and the compile-time tier refuses effects a run-time initialiser may need (reading the environment,
 a config file). `comptime f()` that cannot bake is an error that says so (`comptime sha_round_constants() reads the
 clock; drop the @ to compute it on first use`). The tier is therefore stable under edits to the
-initialiser's body, which matters for the cache and for `@no_alloc` in other modules (§5, §6).
+initialiser's body, which matters for the cache and for `$no_alloc` in other modules (§5, §6).
 
 ### 3.2 Baked
 
@@ -313,7 +313,7 @@ Stage 3 rewrites `lib/thread.grl`'s comment and its tests to declare their `Loca
   (§1.1), and the reason a static has one address.
 - **Interface record**: a new tag `IFACE_TAG_STATIC`: module, name, public, type, tier, symbol, and
   for a lazy static the effect summary of its initialiser (allocates / may fail) so an importer's
-  `@no_alloc` / `@no_panic` check can follow the edge without the body. **The value is not in the
+  `$no_alloc` / `$no_panic` check can follow the edge without the body. **The value is not in the
   interface** — readers do not need it — except that a baked scalar may also carry its value, for
   the prover (§7). `iface_rec_*` grows a reader beside `iface_rec_const` (N:41363).
 - **What the cache records.** The declaration surface (`fn_surface_now`, N:14945-14970) adds every
@@ -332,9 +332,9 @@ Stage 3 rewrites `lib/thread.grl`'s comment and its tests to declare their `Loca
 
 - **Effects.** A baked read adds no edge. A lazy read adds an edge to `NAME.init` (recorded by
   `call_out` like any call, so `fx_end`'s count stays exact) and to the failure entry (cycle, read
-  after drop). Result: `@no_alloc fn f() { LOG.lock(...) }` is refused with
-  `f -> LOG.init -> Log::new -> rt_alloc`; `@no_panic` refuses every lazy read. That is the truth: the
-  first read on some path does allocate. A frame loop that wants `@no_alloc` passes the handle in or
+  after drop). Result: `$no_alloc fn f() { LOG.lock(...) }` is refused with
+  `f -> LOG.init -> Log::new -> rt_alloc`; `$no_panic` refuses every lazy read. That is the truth: the
+  first read on some path does allocate. A frame loop that wants `$no_alloc` passes the handle in or
   uses a baked static. No exemption for "already warmed", which the compiler cannot prove.
 - **Prover.** A static's name is a term like a local's (`pv_term` already returns any identifier,
   N:7493). It is sound because a static is immutable as a binding: `ROUND_K.len()` cannot change, so
@@ -362,19 +362,19 @@ Stage 3 rewrites `lib/thread.grl`'s comment and its tests to declare their `Loca
   order to compute across objects, and failures before the program's own error handling exists.
 - **Make every `const` a static** (one object per table/string): changes what `a := TABLE` means
   today (an owned vector, probe 3). Kept separate (S10).
-- **Always lazy, no baked tier**: simpler, but puts a guard and an `@no_alloc` edge on tables that
+- **Always lazy, no baked tier**: simpler, but puts a guard and an `$no_alloc` edge on tables that
   are pure data — the SHA constants, the flag table.
 
 ## 9. Staged plan
 
 | stage | builds | accept cases | refuse cases |
 |---|---|---|---|
-| 1. baked statics | `static` keyword, pass-1 registration beside constants, the type rules (§2.1), baked tier via `ct_expr`/`run_tier`, static-block emission in the declaring part, borrow reads, `IFACE_TAG_STATIC`, surface entry; migrate `pkg.grl` SHA constants | `static-baked-int`, `static-baked-table-no-copy` (`@no_alloc` read, the probe 2 shape), `static-baked-string-no-alloc`, `static-pub-across-modules` (interface-only importer), `static-in-prover-term` | `static-needs-type`, `static-mut-refused`, `static-assign-refused`, `static-move-out-refused`, `static-holds-borrow-refused`, `static-not-shareable-refused` (a `File`), `static-generic-refused`, `static-in-fn-refused`, `static-at-cannot-bake` (`@` + clock), `static-name-clashes-const` |
+| 1. baked statics | `static` keyword, pass-1 registration beside constants, the type rules (§2.1), baked tier via `ct_expr`/`run_tier`, static-block emission in the declaring part, borrow reads, `IFACE_TAG_STATIC`, surface entry; migrate `pkg.grl` SHA constants | `static-baked-int`, `static-baked-table-no-copy` (`$no_alloc` read, the probe 2 shape), `static-baked-string-no-alloc`, `static-pub-across-modules` (interface-only importer), `static-in-prover-term` | `static-needs-type`, `static-mut-refused`, `static-assign-refused`, `static-move-out-refused`, `static-holds-borrow-refused`, `static-not-shareable-refused` (a `File`), `static-generic-refused`, `static-in-fn-refused`, `static-at-cannot-bake` (`@` + clock), `static-name-clashes-const` |
 | 2. lazy statics | guard + `.init` + `rt_static_get`, green-task parking, static-dependency graph, run-time re-entry abort, non-containable init failure, drop list + exit order, effect edges, acquire load on AArch64/RV64 | `static-lazy-mutex-counter` (many tasks and threads increment, one total), `static-lazy-once-under-race` (init runs once, 64 threads), `static-lazy-drop-at-exit` (Drop prints, leak check clean), `static-lazy-drop-reverse-order`, `static-lazy-reads-env` | `static-cycle-refused` (direct calls, names the path), `static-cycle-runtime-abort` (through a closure), `static-init-failure-aborts` (from a task: not contained), `static-read-after-drop-aborts`, `static-lazy-in-no-alloc-refused`, `static-lazy-in-no-panic-refused` |
 | 3. thread-locals | after `gaps12-threads` lands: `Local` statics in `lib/thread.grl` docs/tests, threads.md "what that needs" closed | `thread-local-static-per-thread`, `thread-local-static-dropped-per-thread` | `thread-local-static-ctx-in-task-refused` (existing `Ctx` rule, now with a static) |
 | 4. baked records | run-tier serialisation of records/enums of data; migrate `cli.grl` flag table | `static-baked-record-table` | `static-baked-handle-refused` |
 | 5. prover values | baked scalar values as facts | `static-baked-value-proves-bound` | - |
-| follow-up `const-read-copies` | a `string` constant read is a static view and a table constant read is a borrow of one static object where the use only borrows (S10: the meaning of `a := TABLE` is unchanged) | probes 2 and 8 accepted under `@no_alloc` | - |
+| follow-up `const-read-copies` | a `string` constant read is a static view and a table constant read is a borrow of one static object where the use only borrows (S10: the meaning of `a := TABLE` is unchanged) | probes 2 and 8 accepted under `$no_alloc` | - |
 
 Book: a new section **"Module values: `const` and `static`"** in `book/chapters/modules.md` (when to
 use which, the two tiers, the type rule, exit order), a paragraph and cross-link in
@@ -388,14 +388,14 @@ Run with this branch's compiler (`grail run FILE --no-cache`):
 | # | program | result |
 |---|---|---|
 | 1 | `static COUNT: u64 = 1;` | `error: expected \`fn\`, found \`static\`` |
-| 2 | `TABLE := squares();` read in a `@no_alloc` fn | refused: `third -> rt_new -> rt_alloc` (read copies) |
+| 2 | `TABLE := squares();` read in a `$no_alloc` fn | refused: `third -> rt_new -> rt_alloc` (read copies) |
 | 3 | `a := TABLE; b := TABLE;` | `9 49` — two separate vectors |
 | 4 | `ORIGIN := origin();` returning a record | refused (data only); error located at `lib/result.grl:129` |
 | 5 | `LOCK := make();` returning `Mutex<u64>` | same refusal and the same misplaced location |
 | 6 | `A := fa(); B := fb();` mutually dependent | refused as a cycle |
 | 7 | `SEED := clock();` | refused: compile-time code cannot read the clock |
-| 8 | `const NAME: string` read in `@no_alloc` | refused: `rt_string_lit -> rt_lit -> rt_new -> rt_alloc` |
-| 9 | `const N: u64` read in `@no_alloc` | accepted, `8192` |
+| 8 | `const NAME: string` read in `$no_alloc` | refused: `rt_string_lit -> rt_lit -> rt_new -> rt_alloc` |
+| 9 | `const N: u64` read in `$no_alloc` | accepted, `8192` |
 
 ## Stage 1 as built (2026-11-16)
 
@@ -429,7 +429,7 @@ Run with this branch's compiler (`grail run FILE --no-cache`):
 
 Found while building, not changed here:
 
-- **`@no_alloc` refused every bounds-checked index** (the failure report allocated). Fixed in its own
+- **`$no_alloc` refused every bounds-checked index** (the failure report allocated). Fixed in its own
   commit: the dying report is written in a process-state block and allocates nothing.
 - **The run tier read signed results wrong** (a negative vector element stopped the probe; a negative
   scalar did not parse; integer results were typed `u64`). Fixed in its own commit.
