@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Generic method lookup:** check a blanket implementation's bounds, including
+  associated type equalities, even when its receiver and the caller's type
+  parameter happen to use the same parameter number.
+
 - **Text method lookup:** a matching interface method on text wins over the
   hint about byte access. The compiler no longer suggests an import alone
   for `s.iter()` on a string. Capture analysis uses the same candidate lookup.
