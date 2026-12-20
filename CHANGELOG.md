@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Calling a callback or function value whose result or `&mut` out-parameter can
+  hold an erased borrow now preserves loans moved out of the callback's captures
+  without tying that result to a call-only borrow of the callback itself or of a
+  read-only reference capture.
+
 - Release cross-module runtime calls now match their definitions instead of
   mixing caller-synthesized narrow declarations with 6-word runtime definitions:
   `unsafe module` bodies emit argument-word signature facts (with an empty

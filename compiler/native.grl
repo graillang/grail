@@ -474,7 +474,8 @@ $copy struct LnEvent {
 }
 $copy struct Origin {
     place: u64,
-    region: u64
+    region: u64,
+    param_cb: bool
 }
 // A loan held by a C pointer made from Grail storage (`cptr`/`cptr_mut`): `at` is the token of the
 // `cptr` that took it, so a conflict can say which pointer is still live.
@@ -8061,6 +8062,112 @@ fn normalize_readonly(c: &mut C, slot: u64, ty: u64) {
     }
     return;
 }
+// A callback can return or write back something it moved out of a capture (e.g.
+// `pending.pop()` yielding an erased iterator). The result or `&mut` destination
+// then keeps the captured value's loans without tying it to the receiver itself
+// or to a callable parameter's synthetic origins (init_parameter).
+fn is_param_cb_origin(c: &C, place: u64) -> bool {
+    for j in c.origins.len() {
+        if (c.origins[j].place == place) && c.origins[j].param_cb {
+            return true;
+        }
+    }
+    return false;
+}
+fn callback_result_bonds(c: &mut C, receiver: u64, dst: u64) {
+    if (receiver == 0) || (dst == 0) || !bond_under(&mut c, receiver) {
+        return;
+    }
+    n := c.bonds.len();
+    for i in n {
+        h := c.bonds[i].holder;
+        loan := c.bonds[i].loan;
+        if (loan_live(&mut c, loan) == 0) || !ownership::ancestor(&c.check, receiver, h) {
+            continue;
+        }
+        src := c.check.loans[loan - 1].source;
+        if src == receiver {
+            continue;
+        }
+        if c.bonds[i].guard == 0 {
+            // A reference capture lends its referent, not the reference itself.
+            return_bonds(&mut c, src, dst, 1);
+        } else if !is_param_cb_origin(&c, src) {
+            bond_kind(&mut c, dst, loan, 1);
+        }
+    }
+}
+fn callback_writeback_loan(c: &mut C, destination: u64, ty: u64, loan: u64) {
+    if (destination == 0) || (loan_live(&mut c, loan) == 0) {
+        return;
+    }
+    region := region_of(&mut c, destination);
+    if region == 18446744073709551615 {
+        mut owners := u64[];
+        for i in c.bonds.len() {
+            bh := c.bonds[i].holder;
+            bl := c.bonds[i].loan;
+            bg := c.bonds[i].guard;
+            if (bg == 3) && ownership::ancestor(&c.check, destination, bh) && (loan_live(&mut c, bl) != 0) {
+                owner := c.check.loans[bl - 1].source;
+                r := region_of(&mut c, owner);
+                if (r != 18446744073709551615) && (r != STATIC_REGION) {
+                    if r != 0 {
+                        fail(&mut c, "opaque external captured storage has no concrete invariant contract");
+                    }
+                    owners.push(owner);
+                }
+            }
+        }
+        if owners.len() == 0 {
+            fail(&mut c, "opaque captured storage lacks a checked local frame");
+        }
+        bond_kind(&mut c, destination, loan, 1);
+        for j in owners.len() {
+            bond_kind(&mut c, owners[j], loan, 1);
+        }
+        return;
+    }
+    if region != 0 {
+        allowed := type_caps(&mut c, ty, 0);
+        origin := c.check.loans[loan - 1].source;
+        r := region_of(&mut c, origin);
+        if (r != 18446744073709551615) && (r != STATIC_REGION) {
+            mut found := 0;
+            for j in allowed.len() {
+                if allowed[j] == r {
+                    found = 1;
+                }
+            }
+            if (r == 0) || (found == 0) {
+                fail(&mut c, "captured writeback violates invariant lifetime");
+            }
+        }
+    }
+    bond_kind(&mut c, destination, loan, 1);
+}
+fn callback_writeback_bonds(c: &mut C, receiver: u64, destination: u64, storage: u64) {
+    if (receiver == 0) || (destination == 0) || !bond_under(&mut c, receiver) {
+        return;
+    }
+    n := c.bonds.len();
+    for i in n {
+        h := c.bonds[i].holder;
+        loan := c.bonds[i].loan;
+        if (loan_live(&mut c, loan) == 0) || !ownership::ancestor(&c.check, receiver, h) {
+            continue;
+        }
+        src := c.check.loans[loan - 1].source;
+        if src == receiver {
+            continue;
+        }
+        if c.bonds[i].guard == 0 {
+            writeback_source(&mut c, destination, storage, src);
+        } else if !is_param_cb_origin(&c, src) {
+            callback_writeback_loan(&mut c, destination, storage, loan);
+        }
+    }
+}
 fn call_bonds(
     c: &mut C,
     result: Val,
@@ -8324,6 +8431,8 @@ fn writeback_source(c: &mut C, destination: u64, ty: u64, source: u64) {
 }
 fn call_writebacks(
     c: &mut C,
+    f: u64,
+    raw_first: u64,
     first: u64,
     args: &u64[],
     actuals: &u64[]
@@ -8368,7 +8477,20 @@ fn call_writebacks(
                     direct_hidden := (j != i) && (kind != 7) && inner_hides && arg_hides;
                     if intersects(&rs, &caps) || direct_unnamed || direct_hidden {
                         source := place_of(&mut c, argument);
-                        writeback_source(&mut c, destination, storage, source);
+                        mut lent_cb := false;
+                        if (kind == 20) && lent_parameter(&mut c, ty) && ((ty_mode(&mut c, ty) & CLOSURE_BOXED) == 0) {
+                            lent_cb = true;
+                        } else if f != NO_TYPE {
+                            bound := callable_formal(&mut c, f, c.params[raw_first + j]);
+                            if (bound != NO_TYPE) && ((ty_mode(&mut c, bound) & (CLOSURE_OWNED + CLOSURE_KEEP)) == 0) {
+                                lent_cb = true;
+                            }
+                        }
+                        if lent_cb && !intersects(&rs, &caps) {
+                            callback_writeback_bonds(&mut c, source, destination, storage);
+                        } else {
+                            writeback_source(&mut c, destination, storage, source);
+                        }
                     }
                     if kind == 7 {
                         j_inner := ty_arg(&mut c, ty);
@@ -9641,7 +9763,7 @@ fn region_of(c: &mut C, place: u64) -> u64 {
 }
 fn external_place(c: &mut C, region: u64, copy: u64) -> u64 {
     p := ownership::external_root(&mut c.check, copy);
-    c.origins.push(Origin { place: p, region: region });
+    c.origins.push(Origin { place: p, region: region, param_cb: false });
     return p;
 }
 fn add_external_capture(c: &mut C, holder: u64, region: u64, mode: u64) -> u64 {
@@ -9674,15 +9796,35 @@ fn init_parameter(c: &mut C, slot: u64, ty: u64) {
     // like a local's), so the callee may call it and pass it on to another such parameter, but
     // returning it, storing it, or capturing it in a closure that is returned or stored is the
     // ordinary escape error.
-    if (k == 20) && (ty_env(&mut c, ty) == 0) && ((mode & (CLOSURE_OWNED + CLOSURE_UNBUILT)) == 0) && (rs.len() == 0) {
+    opaque_cb := (k == 20) && (ty_env(&mut c, ty) == 0);
+    if opaque_cb && ((mode & (CLOSURE_OWNED + CLOSURE_UNBUILT)) == 0) && (rs.len() == 0) {
         call := external_place(&mut c, 0, 0);
+        oi := c.origins.len() - 1;
+        c.origins[oi].param_cb = true;
         scoped := lend(&mut c, call, 0);
         bond_kind(&mut c, holder, scoped, 1);
     }
+    bt := base_type(&mut c, ty);
+    bk := ty_kind(&mut c, bt);
+    brs := type_regions(&mut c, bt);
     captures := type_caps(&mut c, ty, 0);
     for i in captures.len() {
         mut r := captures[i];
         target := external_place(&mut c, r, 0);
+        if bk == 20 {
+            mut explicit := false;
+            if r != 0 {
+                for ri in brs.len() {
+                    if brs[ri] == r {
+                        explicit = true;
+                    }
+                }
+            }
+            if !explicit {
+                oi := c.origins.len() - 1;
+                c.origins[oi].param_cb = true;
+            }
+        }
         loan := lend(&mut c, target, 0);
         bond_kind(&mut c, holder, loan, 1);
     }
@@ -55846,16 +55988,16 @@ fn emit_resolved_call(
     }
     own(&mut c, slot, ret);
     shape_pair_result(&mut c, slot, ret);
-    call_writebacks(&mut c, first, &sources, &argtypes);
+    call_writebacks(&mut c, f - 1, c.funcs[f - 1].first, first, &sources, &argtypes);
     // Before call_bonds, whose close_loans ends the loans of arguments the call consumed.
-    captured_bonds(&mut c, val(slot, ret), f - 1, &map, &sources, &argtypes);
+    captured_bonds(&mut c, val(slot, ret), f - 1, c.funcs[f - 1].first, &map, &sources, &argtypes);
     call_bonds(&mut c, val(slot, ret), first, &sources, signature_ret);
     return val(slot, ret);
 }
 // A generic result can hold its arguments' loans (validate_return allows the same lifetimes).
 // A closure field can also carry a loan that is absent from the type arguments, or even
 // from a non-generic receiver: wrapping it again must not forget that loan.
-fn captured_bonds(c: &mut C, result: Val, f: u64, map: &u64[], sources: &u64[], argtypes: &u64[]) {
+fn captured_bonds(c: &mut C, result: Val, f: u64, first: u64, map: &u64[], sources: &u64[], argtypes: &u64[]) {
     if (c.raw != 0) || (c.bonds.len() == 0) {
         return;
     }
@@ -55890,15 +56032,20 @@ fn captured_bonds(c: &mut C, result: Val, f: u64, map: &u64[], sources: &u64[], 
         if i < argtypes.len() {
             // Only a direct callback parameter can be lent. A `keep` callback or one
             // already stored inside the receiver is part of the value being consumed.
-            formal := c.params[c.funcs[f].first + i];
-            bound := callable_formal(&mut c, f, formal);
-            if (bound != NO_TYPE) && ((ty_mode(&mut c, bound) & (CLOSURE_OWNED + CLOSURE_KEEP)) == 0) {
-                continue;
-            }
-            if (ty_kind(&mut c, formal) == 20) && lent_parameter(&mut c, formal) && ((ty_mode(&mut c, formal) & CLOSURE_BOXED) == 0) {
-                continue;
-            }
             t := argtypes[i];
+            formal := c.params[first + i];
+            mut bound := NO_TYPE;
+            if f != NO_TYPE {
+                bound = callable_formal(&mut c, f, formal);
+            }
+            if ((bound != NO_TYPE) && ((ty_mode(&mut c, bound) & (CLOSURE_OWNED + CLOSURE_KEEP)) == 0))
+                || (lent_parameter(&mut c, formal) && ((ty_mode(&mut c, formal) & CLOSURE_BOXED) == 0)) {
+                bt := base_type(&mut c, t);
+                if hidden && (ty_kind(&mut c, bt) == 20) && may_hide_borrow(&mut c, ty_arg(&mut c, bt)) {
+                    callback_result_bonds(&mut c, place_of(&mut c, sources[i]), holder);
+                }
+                continue;
+            }
             // A reference argument is lent for the call. Hand out loans of its referent,
             // not the reference itself (e.g. `it.next()` hands out items, not `&mut it`).
             by_ref := ty_kind(&mut c, t) == 7;
@@ -57069,7 +57216,7 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
         // extern call (floats, narrow integers, stack arguments, Win64, the host-TLS bridge).
         result := ffi_emit_call(&mut c, &args, &signature, &signature, resulttype, "", target, ty_mode(&mut c, ty) & CALL_BOUNDS);
         rslot := result.t;
-        call_writebacks(&mut c, first, &sources, &types);
+        call_writebacks(&mut c, NO_TYPE, first, first, &sources, &types);
         call_bonds(&mut c, val(rslot, resulttype), first, &sources, resulttype);
         release_temporary(&mut c, input);
         return val(rslot, resulttype);
@@ -57156,7 +57303,23 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     }
     own(&mut c, slot, resulttype);
     shape_pair_result(&mut c, slot, resulttype);
-    call_writebacks(&mut c, first, &sources, &types);
+    call_writebacks(&mut c, NO_TYPE, first, first, &sources, &types);
+    if (c.raw == 0) && (kind == 20) {
+        receiver := place_of(&mut c, pointer);
+        for i in sources.len() {
+            formal := c.params[first + i];
+            if (ty_kind(&mut c, formal) == 7) && (ty_mode(&mut c, formal) != 0) {
+                inner := ty_arg(&mut c, formal);
+                storage := ty_arg(&mut c, types[i]);
+                if may_hide_borrow(&mut c, inner) || may_hide_borrow(&mut c, storage) {
+                    destination := target_of(&mut c, sources[i]);
+                    frame_storage(&mut c, sources[i], destination);
+                    seed_storage(&mut c, destination, storage);
+                    callback_writeback_bonds(&mut c, receiver, destination, storage);
+                }
+            }
+        }
+    }
     result_caps := type_caps(&mut c, resulttype, 0);
     if (kind == 20) && (result_caps.len() != 0) {
         // A closure that returns a reference returns one into what it captured: the result holds
@@ -57179,6 +57342,13 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
                 }
             }
         }
+    }
+    if (c.raw == 0) && may_hide_borrow(&mut c, resulttype) {
+        if (kind == 20) && (result_caps.len() == 0) {
+            callback_result_bonds(&mut c, place_of(&mut c, pointer), place_of(&mut c, slot));
+        }
+        // Calling through a function value follows the same argument rule as a named call.
+        captured_bonds(&mut c, val(slot, resulttype), NO_TYPE, first, &u64[], &sources, &types);
     }
     call_bonds(&mut c, val(slot, resulttype), first, &sources, resulttype);
     if once {
@@ -62809,7 +62979,8 @@ fn move_as(c: &mut C, v: Val, ty: u64) -> Val {
     own(&mut c, slot, ty);
     dst := place_of(&mut c, slot);
     if contains_borrow(&mut c, v.ty, 0) || may_hide_borrow(&mut c, v.ty) {
-        return_bonds(&mut c, old, dst, 1);
+        // A change of callable signature does not turn a reference capture into an owned one.
+        transfer_bonds(&mut c, old, dst);
     }
     return val(slot, ty);
 }
@@ -65851,7 +66022,7 @@ fn closure_literal(c: &mut C) -> Val {
                 transfer_bonds(&mut c, source, field_place);
                 release_lent_capture(&mut c, slot, lent_refs[j]);
             } else if ((sk == 5) || (sk == 7) || (sk == 27)) && (ty_mode(&mut c, ty) == 0) && !needs_drop(&mut c, ty) {
-                return_bonds(&mut c, source, field_place, 1);
+                transfer_bonds(&mut c, source, field_place);
             } else {
                 transfer_bonds(&mut c, source, field_place);
                 move_out(&mut c, val(slot, ty));
