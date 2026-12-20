@@ -55762,28 +55762,15 @@ fn emit_resolved_call(
     shape_pair_result(&mut c, slot, ret);
     call_writebacks(&mut c, first, &sources, &argtypes);
     // Before call_bonds, whose close_loans ends the loans of arguments the call consumed.
-    // A closure given for a callable-bound parameter that is not `Owned` is lent for the call, as an
-    // `Fn(..)` parameter is (stage 3): the result cannot hold it.
-    mut lent := u64[];
-    for j in map.len() {
-        if j < c.funcs[f - 1].constraints.len() {
-            set := copy_numbers(&c.funcs[f - 1].constraints[j]);
-            bound := callable_in(&set);
-            if (bound != NO_TYPE) && ((ty_mode(&mut c, bound) & CLOSURE_OWNED) == 0) {
-                lent.push(map[j]);
-            }
-        }
-    }
-    captured_bonds(&mut c, val(slot, ret), &map, &sources, &argtypes, &lent);
+    captured_bonds(&mut c, val(slot, ret), f - 1, &map, &sources, &argtypes);
     call_bonds(&mut c, val(slot, ret), first, &sources, signature_ret);
     return val(slot, ret);
 }
-// A generic function's result may carry the lifetimes of its type arguments (Rust's rule for a
-// returned `impl Trait`): `map(refs(&v), f)` returns an `Iter<u64>` whose closure still reads `v`.
-// So the result holds the loans of every argument whose actual type carries one of them, and `v`
-// stays borrowed while the result lives (validate_return allows the same lifetimes).
-fn captured_bonds(c: &mut C, result: Val, map: &u64[], sources: &u64[], argtypes: &u64[], lent: &u64[]) {
-    if (c.raw != 0) || (map.len() == 0) {
+// A generic result can hold its arguments' loans (validate_return allows the same lifetimes).
+// A closure field can also carry a loan that is absent from the type arguments, or even
+// from a non-generic receiver: wrapping it again must not forget that loan.
+fn captured_bonds(c: &mut C, result: Val, f: u64, map: &u64[], sources: &u64[], argtypes: &u64[]) {
+    if (c.raw != 0) || (c.bonds.len() == 0) {
         return;
     }
     rb := base_type(&mut c, result.ty);
@@ -55792,58 +55779,46 @@ fn captured_bonds(c: &mut C, result: Val, map: &u64[], sources: &u64[], argtypes
         || is_copy_record(&mut c, rb) {
         return;
     }
-    // Only when a type argument holds a borrow: otherwise the result can carry none. A closure lent
-    // to a callable-bound parameter does not count.
-    mut borrowed := false;
-    for i in map.len() {
-        if map[i] != NO_TYPE {
-            t := map[i];
-            mut is_lent := false;
-            for q in lent.len() {
-                if lent[q] == t {
-                    is_lent = true;
-                }
-            }
-            if !is_lent && contains_borrow(&mut c, t, 0) {
-                borrowed = true;
-            }
-        }
-    }
-    if !borrowed {
-        return;
-    }
     holder := place_of(&mut c, result.t);
     if holder == 0 {
+        return;
+    }
+    hidden := may_hide_borrow(&mut c, result.ty);
+    // Collecting owned elements, unlike collecting references or erased values, ends the loan.
+    if ((rk == types::TY_VEC) || (rk == types::TY_BYTES)) && !hidden && concrete_type(&mut c, rb) && !contains_borrow(&mut c, rb, 0) {
+        return;
+    }
+    mut borrowed := false;
+    for i in map.len() {
+        if (map[i] != NO_TYPE) && contains_borrow(&mut c, map[i], 0) {
+            borrowed = true;
+        }
+    }
+    if !borrowed && !hidden {
         return;
     }
     aggregate := ty_kind(&mut c, result.ty) != 5;
     for i in sources.len() {
         if i < argtypes.len() {
-            t := argtypes[i];
-            mut is_lent := false;
-            for q in lent.len() {
-                if lent[q] == t {
-                    is_lent = true;
-                }
-            }
-            if is_lent {
+            // Only a direct callback parameter can be lent. A `keep` callback or one
+            // already stored inside the receiver is part of the value being consumed.
+            formal := c.params[c.funcs[f].first + i];
+            bound := callable_formal(&mut c, f, formal);
+            if (bound != NO_TYPE) && ((ty_mode(&mut c, bound) & (CLOSURE_OWNED + CLOSURE_KEEP)) == 0) {
                 continue;
             }
-            // A reference argument is lent for the call only; what it points at is the caller's.
-            if (ty_kind(&mut c, t) != 7) && contains_borrow(&mut c, t, 0) {
-                source := place_of(&mut c, sources[i]);
-                if source != 0 {
-                    return_bonds(&mut c, source, holder, aggregate.u64());
-                }
+            if (ty_kind(&mut c, formal) == 20) && lent_parameter(&mut c, formal) && ((ty_mode(&mut c, formal) & CLOSURE_BOXED) == 0) {
+                continue;
             }
-            // ...but the borrows its referent holds may be handed out: `it.next()` on a
-            // `Filter<SliceIter<a, T>, F>` returns an `I::Item`, a reference into the vector `it`
-            // borrows. A result whose own type can hold a borrow keeps those loans (not `it`).
-            if (ty_kind(&mut c, t) == 7) && contains_borrow(&mut c, ty_arg(&mut c, t), 0) && contains_borrow(&mut c, result.ty, 0) {
-                storage := target_of(&mut c, sources[i]);
-                if storage != 0 {
-                    return_bonds(&mut c, storage, holder, aggregate.u64());
-                }
+            t := argtypes[i];
+            // A reference argument is lent for the call. Hand out loans of its referent,
+            // not the reference itself (e.g. `it.next()` hands out items, not `&mut it`).
+            by_ref := ty_kind(&mut c, t) == 7;
+            source := if by_ref { ty_arg(&mut c, t) } else { t };
+            if (borrowed && contains_borrow(&mut c, source, 0) && (!by_ref || contains_borrow(&mut c, result.ty, 0)))
+                || (hidden && may_hide_borrow(&mut c, source)) {
+                place := if by_ref { target_of(&mut c, sources[i]) } else { place_of(&mut c, sources[i]) };
+                return_bonds(&mut c, place, holder, aggregate.u64());
             }
         }
     }

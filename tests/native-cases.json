@@ -19359,6 +19359,46 @@
     "diagnostic": "returned borrow escapes its declared input lifetime"
   },
   {
+    "name": "closure-hidden-call-identity",
+    "source": "fn id<T>(x: T) -> T { x }\nfn escape() -> ^FnMut() -> u64 {\n    n := 2;\n    f: ^FnMut() -> u64 = ^[&n] || -> u64 n;\n    id(f)\n}\nfn main() { mut f := escape(); println(f()); }\n",
+    "reject": true,
+    "diagnostic": "returned borrow escapes its declared input lifetime"
+  },
+  {
+    "name": "closure-hidden-call-retained",
+    "source": "fn boxed<F: FnMut<keep>() -> u64>(f: F) -> ^FnMut() -> u64 {\n    mut g := f;\n    ^[move g] || -> u64 g()\n}\nfn escape() -> ^FnMut() -> u64 {\n    n := 8;\n    boxed([&n] || n)\n}\nfn main() { mut f := escape(); println(f()); }\n",
+    "reject": true,
+    "diagnostic": "returned borrow escapes its declared input lifetime"
+  },
+  {
+    "name": "closure-hidden-call-wrapper",
+    "source": "struct Source { step: ^FnMut() -> u64 }\nimpl Source {\n    fn wrap(self) -> Source { self }\n}\nfn escape() -> Source {\n    n := 2;\n    it := Source { step: ^[&n] || -> u64 n };\n    it.wrap()\n}\nfn main() { mut it := escape(); println((it.step)()); }\n",
+    "reject": true,
+    "diagnostic": "returned borrow escapes its declared input lifetime"
+  },
+  {
+    "name": "closure-hidden-call-replace",
+    "source": "fn replace<T>(dst: &mut T, value: T) -> T { dst.replace(value) }\nfn bad() -> ^FnMut() -> u64 {\n    n := 2;\n    mut f: ^FnMut() -> u64 = ^[&n] || -> u64 n;\n    other: ^FnMut() -> u64 = ^|| -> u64 0;\n    replace(&mut f, other)\n}\nfn main() { mut f := bad(); println(f()); }\n",
+    "reject": true,
+    "diagnostic": "returned borrow escapes its declared input lifetime"
+  },
+  {
+    "name": "closure-hidden-call-lent-copy",
+    "source": "fn build<F: FnMut() -> u64>(f: F) -> ^FnMut() -> u64 {\n    mut g := f;\n    n := g();\n    ^[copy n] || -> u64 n\n}\nfn make() -> ^FnMut() -> u64 {\n    n := 8;\n    build([&n] || n)\n}\nfn main() { mut f := make(); println(f()); }\n",
+    "stdout": "8\n"
+  },
+  {
+    "name": "closure-hidden-call-owned-vector",
+    "source": "use iter;\nfn values() -> u64[] {\n    v := u64[1, 2, 3];\n    v.iter().map(|x| x.* * 2).collect()\n}\nfn main() { println(values().len()); }\n",
+    "stdout": "3\n"
+  },
+  {
+    "name": "closure-hidden-call-borrowed-vector",
+    "source": "use iter;\nfn refs<a>(unrelated: &a u64) -> (&a u64)[] {\n    v := u64[1, 2, 3];\n    v.iter().take(1).collect()\n}\nfn main() { n := 0; println(refs(&n).len()); }\n",
+    "reject": true,
+    "diagnostic": "returned borrow escapes its declared input lifetime"
+  },
+  {
     "name": "iter-hidden-borrow-not-sent-to-job",
     "note": "Q8 (a)/(b): an Iter mapped over an erased `iter::Iter` of references (`refs(&v)`, a closure over `v`) holds v's loan by flow and its `step` field is a bare `FnMut`, so it is not Send and cannot ride into a job (stands in for `thread::spawn`, which takes the same `FnMut<Owned, Send>`)",
     "source": "use pool;\nuse iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn main() {\n    v := u64[1, 2, 3];\n    it := refs(&v).map(|x: &u64| -> u64 x.* * 2);\n    j := pool::spawn(|| -> u64 { mut s := 0; while let Some(x) = it.next() { s += x; } return s; });\n    println(j.join());\n}\n",

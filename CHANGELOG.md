@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Calling a generic helper or wrapping a callback again no longer lets a boxed
+  closure outlive the local it borrows. A retained callback keeps its loans;
+  an immediately consumed callback does not. Collecting owned elements into
+  a vector no longer ties that result to the iterator’s source.
+
 - A generic function no longer needs a caller to expose an independent
   effect violation, such as pushing to a vector under `$no_alloc`, calling
   `panic` under `$no_panic` or calling an unmarked C function under
