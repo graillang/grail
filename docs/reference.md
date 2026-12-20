@@ -393,6 +393,10 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
   and narrowing casts (`x.u8()`, `x.i32()`, etc.) are **checked in every build profile** (dev and
   release). Overflow, underflow, division/remainder by zero, and out-of-range conversions trap.
   `--overflow=wrap` is refused (E6133).
+- The compiler can prove a `u64` division or remainder safe from the divisor
+  alone: a nonzero literal, `d: u64 requires d != 0`, or a still-valid guard
+  such as `if d == 0 { return 0; } n / d`. The same proof applies to `/=` and
+  `%=`. It does not prove `(n + 1) / d` safe: the addition can still overflow.
 - **Explicit wrapping:** built-in `x.wrap_add(y)`, `x.wrap_sub(y)`, `x.wrap_mul(y)`,
   `x.wrap_pow(y)`, truncating casts `x.wrap_u8()`..`x.wrap_i64()`, SIMD `.wrap_sum()`, and
   atomic `fetch_wrap_add` / `fetch_wrap_sub`.

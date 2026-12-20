@@ -1,7 +1,8 @@
 # Check removal: an independent validator for every removed check
 
 Status: **implemented** (2026-12-13) for every check the compiler removes: bounds checks on
-indexing, SIMD lane ranges, overflow checks on `+`, `-` and `*`, `for x in v` element reads,
+indexing, SIMD lane ranges, overflow checks on `+`, `-` and `*`, zero checks on `u64`
+`/`, `%` and their compound assignments, `for x in v` element reads,
 refinement obligations at calls, assignments and returns, and the accessor checks the LLVM
 lifter's range facts remove in release builds.
 
@@ -47,7 +48,7 @@ Anything else fails closed and the check stays. Under `@strict` the obligation i
 as unproved, as for any other refinement the build cannot discharge.
 
 `GRAIL_REMOVALS=1` prints `removals A/P ...` per compiler process: accepted and proposed removals by
-kind (index, SIMD, overflow, `for x in v`, refinement, fixed-array SIMD). `GRAIL_REMOVALS=2` also
+kind (index, SIMD, arithmetic, `for x in v`, refinement, fixed-array SIMD). `GRAIL_REMOVALS=2` also
 names each site where a proposed removal was kept.
 
 ## Agreement with `--verify-facts`
@@ -109,6 +110,17 @@ implements, in the same per-call header fact the lifter already reads (`fact_hea
 the call's ordinal among calls to that accessor). The check goes only when both the lifter's fact
 and the validator agree, so a wrong range fact alone removes nothing. `--verify-facts` re-emits
 the check as before. `tools/test-facts.mjs` covers the lifter's fixtures under both verdicts.
+
+## Unsigned division and remainder
+
+The unsigned word path only needs a nonzero right operand. For a literal,
+`validate::positive_literal` reads the digits directly (including binary,
+octal, hexadecimal and separators). For a named term, `validate::terms_ok`
+reconstructs `d != 0` at the divisor, not before the left operand: evaluating
+`clear(&mut d) / d` can invalidate the guard. Prove the whole operand, not
+its first token. In `n / (d - 1)` the fact `d != 0` is insufficient. This
+rule does not remove a signed overflow check or any other check performed
+while computing the operands.
 
 ## Interface for new facts
 

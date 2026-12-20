@@ -17204,6 +17204,38 @@ fn pv_call_give_up(c: &mut C, report: u64, pred: Pred, at: u64, need: &[u8], why
     }
     return 0;
 }
+// Division and remainder of two u64s have just one check, on the right operand.
+// Prove it at that operand, *after* any writes by the left operand. Never use
+// a fact about a prefix of a larger expression, or assume a method named len
+// measures a sequence. Sized/signed arithmetic has separate narrowing checks.
+fn pv_nonzero_divisor(c: &mut C, lo0: u64, hi0: u64) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if hi != lo + 1 {
+        return false;
+    }
+    c.vd_at = lo;
+    if kind_at(&mut c, lo) == 2 {
+        lit := tok_text(&mut c, lo);
+        positive := validate::positive_literal(&c.toks, &c.src, lo);
+        return (literal_value(&mut c, lit) != 0) && vd_count(&mut c, 2, positive);
+    }
+    if (c.raw != 0) || !pv_ir_live(&c) || (kind_at(&mut c, lo) != 1) {
+        return false;
+    }
+    divisor := pv_span_term(&mut c, lo, hi);
+    if (divisor.len() == 0) || !pv_u64_term(&mut c, divisor) {
+        return false;
+    }
+    mut facts := Atom[];
+    pv_ir_read(&mut c, &mut facts);
+    if !pv_holds_c(&mut c, &facts, 6, divisor, "0", 0) {
+        return false;
+    }
+    valid := vd_fits(&mut c) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, divisor, 6, "0", 0, false, c.contracts_mode == 0);
+    return vd_count(&mut c, 2, valid);
+}
 // An addition or a subtraction the facts show cannot overflow: `hi - lo` with `lo <= hi` (which is
 // also `i - 1` with `1 <= i`), and `t + c` with a literal `c` under `NW+` (pv_nw). Both operands must
 // be single terms - the whole left side of the operator and the whole right side - so a chain
@@ -74652,7 +74684,7 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
         o(&mut c, "mulq %rcx\n");
     }
     // Only a proof can discharge the check. --verify-facts retests discharged checks.
-    proved := ((k == 43) || (k == 45) || (k == 42)) && (c.pv_arith_ok != 0);
+    proved := ((k == 43) || (k == 45) || (k == 42) || (k == 47) || (k == 37)) && (c.pv_arith_ok != 0);
     c.pv_arith_ok = 0;
     if (k == 43) || (k == 45) || (k == 42) {
         if proved {
@@ -74705,12 +74737,19 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
         o(&mut c, "xorq %rcx,%rax\n");
     }
     if (k == 37) || (k == 47) {
-        o(&mut c, "testq %rcx,%rcx\n");
-        ok := label(&mut c);
-        jump(&mut c, "jnz", ok);
-        site_kind(&mut c, 5);
-        checked_abort(&mut c);
-        mark(&mut c, ok);
+        if !proved || (c.verify_facts != 0) {
+            o(&mut c, "testq %rcx,%rcx\n");
+            ok := label(&mut c);
+            jump(&mut c, "jnz", ok);
+            site_kind(&mut c, 5);
+            if proved {
+                fx_called(&mut c);
+                o(&mut c, "call rt_abort\n");
+            } else {
+                checked_abort(&mut c);
+            }
+            mark(&mut c, ok);
+        }
         o(&mut c, "xorq %rdx,%rdx\ndivq %rcx\n");
         if k == 37 {
             o(&mut c, "movq %rdx,%rax\n");
@@ -74759,7 +74798,9 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
         } else if k == 272 {
             mir_bridge::emit_checked_shift(&mut c.mb, out_slot, mir::OP_SHR, t_u64, left, right, 64, 0);
         } else if (k == 47) || (k == 37) {
-            mir_bridge::emit_zero_check(&mut c.mb, right, t_u64, 0, 0);
+            if !proved || (c.verify_facts != 0) {
+                mir_bridge::emit_zero_check(&mut c.mb, right, t_u64, 0, 0);
+            }
             op_d := if k == 47 { mir::OP_DIV } else { mir::OP_REM };
             mir_bridge::emit_binop(&mut c.mb, out_slot, op_d, t_u64, left, right, 0, 0);
         } else if p == 3 {
@@ -75178,7 +75219,7 @@ fn pv_loop_facts(c: &mut C, at: &u64[], head: u64) {
 // offset could wrap in a release build, and is not read. `--verify-facts` keeps every check.
 // ---- check removal: the validator's verdict (compiler/validate.grl) ------------------------------
 //
-// Kinds: 0 index, 1 SIMD lanes, 2 overflow, 3 whole-sequence iteration, 4 refinement, 5 fixed array.
+// Kinds: 0 index, 1 SIMD lanes, 2 arithmetic, 3 whole-sequence iteration, 4 refinement, 5 fixed array.
 // A removal the prover proposes is taken only when the validator, rereading the source, agrees.
 fn vd_count(c: &mut C, kind: u64, ok: bool) -> bool {
     if !ok && same(host::env("GRAIL_REMOVALS"), "2") {
@@ -77124,14 +77165,15 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                                     && is_bool(&mut c, rty);
                                                 if ((k == 45) || (k == 43) || (k == 42)) && (c.raw == 0) {
                                                     pv_arith_proof(&mut c, k, lstart, rstart, rend);
+                                                } else if (k == 47) || (k == 37) {
+                                                    c.pv_arith_ok = pv_nonzero_divisor(&mut c, rstart, rend).u64();
                                                 }
                                                 if ((k == 45) || (k == 43)) && (c.raw != 0) && (c.addr_arg != 0) {
                                                     raw_address_offset(&mut c, lstart, rstart, rend);
                                                 }
-                                                // Record an overflow edge at the operator, not the token after
-                                                // the right operand (often the closing brace of the function).
+                                                // Record the check at its operator rather than after the expression.
                                                 end_pos := c.pos;
-                                                if (k == 43) || (k == 45) || (k == 42) {
+                                                if (k == 43) || (k == 45) || (k == 42) || (k == 47) || (k == 37) {
                                                     c.pos = rstart - 1;
                                                 }
                                                 t = binary(&mut c, k, snap, right.t);
@@ -83848,6 +83890,8 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
                         tlo -= 2;
                     }
                     pv_arith_spans(&mut c, op, tlo, op_tok, vstart, vend);
+                } else if (op == 47) || (op == 37) {
+                    c.pv_arith_ok = pv_nonzero_divisor(&mut c, vstart, vend).u64();
                 }
                 value := binary(&mut c, op, oldvalue, v.t);
                 v = val(value, 0);

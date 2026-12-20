@@ -1,5 +1,10 @@
 ## Unreleased
 
+- A proven nonzero `u64` divisor now discharges the zero check for `/`,
+  `%`, `/=` and `%=`. Literals, dominating guards and checked preconditions
+  can satisfy `$no_panic` and avoid W0003 without a second unchecked API.
+  Other checks in the same expression still count.
+
 - Errors and warnings inside f-string expressions identify the enclosing
   file and byte range, including through nested interpolation. Missing
   method errors highlight the method name rather than its closing `)`.
