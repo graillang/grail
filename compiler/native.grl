@@ -1730,6 +1730,7 @@ struct C {
     dr_applied: u64[],
     dr_start: u64[],
     dr_hole: u64,
+    hole: HoleSite,
     // The pass a derive is being expanded in, for --show-derives and for the call trace.
     dr_pass: u64,
     // The expansions this file's declarations asked for in the pass being parsed (dr_parse_tail).
@@ -11714,6 +11715,36 @@ fn suggest_name(c: &mut C, module: &[u8], name: &[u8]) -> u8[] {
     }
     return best;
 }
+// An interpolation has a private token stream but is a verbatim slice of its
+// enclosing source. Keep the byte origin while it is being checked. A generic
+// body loaded inside the hole has its own file and must not inherit the offset.
+$copy struct HoleSite {
+    file: u64,
+    source: u64,
+    offset: u64
+}
+
+fn diag_offset(c: &C) -> u64 {
+    if (c.hole.file != 0) && (c.hole.file == c.file) {
+        return c.hole.offset;
+    }
+    return 0;
+}
+
+fn diag_source(c: &C) -> &u8[] {
+    if diag_offset(c) != 0 {
+        // load_file parks the caller verbatim in the file cache. Never read
+        // from disk again: the hash and spans must describe the same bytes.
+        for i in c.file_cache_index.len() {
+            if c.file_cache_index[i] == c.hole.source {
+                return &c.file_cache_src[i];
+            }
+        }
+        panic("interpolation lost its enclosing source");
+    }
+    return &c.src;
+}
+
 // A secondary label: another source position that explains the error (`borrowed here`).
 struct DiagLabel {
     pos: u64,
@@ -11958,8 +11989,9 @@ fn diag_excerpt(c: &mut C, width: u64, at: &DiagPos, span: u64, mark: u8, label:
     }
     on(&mut c, at.line);
     o(&mut c, " | ");
-    for i in at.finish - at.begin {
-        b := c.src[at.begin + i];
+    line := diag_source(&c)[at.begin..at.finish].copy();
+    for i in line.len() {
+        b := line[i];
         if b == 9 {
             c.out.push(32);
         } else {
@@ -12014,9 +12046,10 @@ fn fail(c: &mut C, msg: &[u8]) {
         st = c.toks[p].start;
     }
     c.out = u8[];
-    here := diag_pos(&c.src, st);
+    base := diag_offset(&c);
+    here := diag_pos(diag_source(&c), base + st);
     file := c.file;
-    path := file_path(&mut c, file);
+    path := file_path(&mut c, if base != 0 { c.hole.source } else { file });
     // One diagnostic per distinct (file, line, column, message). A generic template is replayed for
     // its validation and again for each specialisation, so the same source line can be reached
     // several times in one compile; only the first reach of it is printed, and only that one is
@@ -12059,7 +12092,7 @@ fn fail(c: &mut C, msg: &[u8]) {
     for i in labels.len() {
         l := &labels[i];
         if (l.file == file) && (l.pos < c.toks.len()) && (l.pos != p) {
-            lp := diag_pos(&c.src, c.toks[l.pos].start);
+            lp := diag_pos(diag_source(&c), base + c.toks[l.pos].start);
             if width < diag_digits(lp.line) {
                 width = diag_digits(lp.line);
             }
@@ -12117,7 +12150,7 @@ fn fail(c: &mut C, msg: &[u8]) {
             done = true;
             continue;
         }
-        lp := diag_pos(&c.src, best);
+        lp := diag_pos(diag_source(&c), base + best);
         if (last_line != 0) && (last_line + 1 < lp.line) {
             o(&mut c, "...\n");
         }
@@ -12227,8 +12260,9 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
     if 60 < span {
         span = 60;
     }
-    here := diag_pos(&c.src, st);
-    path := file_path(&mut c, c.file);
+    base := diag_offset(&c);
+    here := diag_pos(diag_source(&c), base + st);
+    path := file_path(&mut c, if base != 0 { c.hole.source } else { c.file });
     mut key := copy_bytes(path);
     key.push(58);
     push_bytes(&mut key, decimal_bytes(here.line));
@@ -12378,7 +12412,7 @@ fn diag_record_sev(
     push_bytes(&mut out, "\",\"file\":\"");
     cli::json_text(&mut out, path);
     push_bytes(&mut out, "\",\"source\":\"");
-    push_bytes(&mut out, cli::store_hash(c.src));
+    push_bytes(&mut out, cli::store_hash(diag_source(&c)));
     push_bytes(&mut out, "\",\"line\":");
     decimal(&mut out, here.line);
     push_bytes(&mut out, ",\"col\":");
@@ -12396,16 +12430,16 @@ fn diag_record_sev(
     decimal(&mut out, start);
     push_bytes(&mut out, ",\"end\":");
     mut finish := start + span;
-    if finish > c.src.len() { finish = c.src.len(); }
+    if finish > diag_source(&c).len() { finish = diag_source(&c).len(); }
     decimal(&mut out, finish);
     push_bytes(&mut out, ",\"related\":[");
     for i in labels.len() {
         if i != 0 { out.push(44); }
         at := labels[i].pos;
         push_bytes(&mut out, "{\"start\":");
-        decimal(&mut out, c.toks[at].start);
+        decimal(&mut out, diag_offset(&c) + c.toks[at].start);
         push_bytes(&mut out, ",\"end\":");
-        decimal(&mut out, c.toks[at].end);
+        decimal(&mut out, diag_offset(&c) + c.toks[at].end);
         push_bytes(&mut out, ",\"label\":\"");
         cli::json_text(&mut out, labels[i].text);
         push_bytes(&mut out, "\"}");
@@ -31406,6 +31440,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         dr_applied: vec_borrow(&s.dr_applied),
         dr_start: vec_borrow(&s.dr_start),
         dr_hole: s.dr_hole,
+        hole: s.hole,
         dr_pass: s.dr_pass,
         dr_tail: u8[],
         dr_errors: DrError[],
@@ -58131,7 +58166,7 @@ fn fstring_text(c: &mut C) -> Val {
         }
         format_raw(&mut c, acc, piece);
         piece = u8[];
-        value := virtual_expr(&mut c, "f-string hole", &code);
+        value := virtual_expr(&mut c, st + i + 1, &code);
         if colon != 0 {
             mut spec := copy_bytes("{");
             push_bytes(&mut spec, src[colon..stop]);
@@ -58321,8 +58356,12 @@ fn capture_end(text: &[u8], from: u64) -> u64 {
     }
     return 0;
 }
-fn virtual_expr(c: &mut C, label: &[u8], text: &[u8]) -> Val {
-    file := virtual_source(&mut c, label, text);
+fn virtual_expr(c: &mut C, offset: u64, text: &[u8]) -> Val {
+    file := virtual_source(&mut c, "f-string hole", text);
+    parent := c.hole;
+    base := diag_offset(&c);
+    source := if base != 0 { parent.source } else { c.file };
+    c.hole = HoleSite { file, source, offset: base + offset };
     // A generated Debug method interpolates a qualified call. Preserve that
     // origin only for its own virtual file (including a nested format hole).
     outer_hole := c.dr_hole;
@@ -58357,6 +58396,7 @@ fn virtual_expr(c: &mut C, label: &[u8], text: &[u8]) -> Val {
     c.cf_local = saved_cf_local;
     c.none_start = saved_none_start;
     c.none_end = saved_none_end;
+    c.hole = parent;
     c.dr_hole = outer_hole;
     return v;
 }
@@ -70543,7 +70583,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         push_bytes(&mut msg, "` has no method `");
         push_bytes(&mut msg, name);
         push_bytes(&mut msg, "`");
-        fail(&mut c, msg);
+        fail_at(&mut c, dot_at + 1, msg);
     }
     if k == 27 {
         fail(&mut c, "a slice cannot change length; use the vector it borrows");
@@ -94337,6 +94377,7 @@ pub fn main() -> u64 {
         dr_applied: u64[],
         dr_start: u64[],
         dr_hole: 0,
+        hole: HoleSite { file: 0, source: 0, offset: 0 },
         dr_pass: 0,
         dr_tail: u8[],
         dr_errors: DrError[],

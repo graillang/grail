@@ -56,6 +56,23 @@ pub fn use() -> Outcome { Outcome { value: 17 } }
 pub fn module() -> u64 { 25 }`);
 check('use own; fn main() { println(own::use().value + own::module()); }');
 
+// A nested hole is a real byte range in its enclosing file, not a synthetic
+// file named "f-string hole". Check both human and machine diagnostics.
+const hole = 'fn main() {\n    s := b"hello";\n    println(f"nested: {f"{s.to_text_lossy()}"}");\n}\n';
+check(hole, /main\.grl:3:\d+[\s\S]*nested:[\s\S]*add `use strings;`/);
+for (const flags of [['--no-cache'], [], []]) {
+  const result = spawnSync(compiler, ['check', ...flags, '--json', 'main.grl'], { cwd, encoding: 'utf8' });
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  const { diagnostics } = JSON.parse(result.stdout.trim().split('\n').at(-1));
+  assert.equal(diagnostics.length, 1);
+  const [d] = diagnostics;
+  assert.match(d.file, /main\.grl$/);
+  assert.equal(d.line, 3);
+  assert.equal(d.start, hole.indexOf('to_text_lossy'));
+  assert.equal(hole.slice(d.start, d.end), 'to_text_lossy');
+  count++;
+}
+
 // The same lexical imports in scripts, named modules, source builds and interface replay.
 put('helper.grl', `module helper;
 use vecs;

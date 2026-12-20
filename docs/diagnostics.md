@@ -62,6 +62,8 @@ cycle. Missing terminal is incomplete. The `--diagnostics-json FILE` side channe
 same individual `diagnostic` records: file and `source` digest (lowercase hex of XXH64 over the
 original bytes with seeds 0, 1, 2 and 3 concatenated in that order), half-open byte `start`/`end`,
 one-based line and byte columns, reason code, message, same-file `related` labels and `help`.
+For an expression in an f-string, even a nested one, those coordinates and the digest refer
+to the enclosing source, not a generated file containing only the expression.
 `rendered` is for people only; editors convert byte positions to their own units at the boundary.
 
 JSON reports preserve valid UTF-8 and spell each invalid input byte as `\xHH` in the decoded display text. Source positions still count original bytes.

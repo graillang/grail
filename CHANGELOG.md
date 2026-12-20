@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Errors and warnings inside f-string expressions identify the enclosing
+  file and byte range, including through nested interpolation. Missing
+  method errors highlight the method name rather than its closing `)`.
+
 - Missing method diagnostics now prefer a matching extension over a
   suggested rewrite. Byte-slice `find(needle)` suggests `use strings;`;
   searching a general vector by predicate still suggests `v.iter().find(p)`.
