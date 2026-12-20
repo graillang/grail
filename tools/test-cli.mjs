@@ -74,15 +74,24 @@ run(['fmt', messy]);
 assert.equal(readFileSync(messy, 'utf8'), readFileSync(join(root, 'tests/fmt/messy.expected.grl'), 'utf8'), 'golden formatting');
 assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
 
-// Prefix calls inside run-time expressions must migrate even with value or type arguments.
-{
-  const legacy = join(work, 'operands.grl');
-  const before = 'fn times<const N: u64>(x: u64) -> u64 { N * x }\nfn main() { println(comptime times<3>(14)); println(comptime (7 * 6)); }\n// comptime times<3>(14)\n';
-  const after = 'fn times<@N: u64>(x: u64) -> u64 { N * x }\nfn main() { println(@times<3>(14)); println(@(7 * 6)); }\n// comptime times<3>(14)\n';
-  writeFileSync(legacy, before);
-  for (let i = 0; i < 2; i++) {
-    run(['fmt', '--migrate', legacy]);
-    assert.equal(readFileSync(legacy, 'utf8'), after, 'migration is token-safe and idempotent');
+// Local spelling changes are mechanical, imports are type-directed. Check both
+// the text and behavior on each pass. Never infer an import from `sort` alone.
+for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'), 'utf8'))) {
+  const dir = join(work, `migration-${row.name}`);
+  mkdirSync(dir, { recursive: true });
+  const source = join(dir, 'main.grl');
+  writeFileSync(source, row.before);
+  for (let pass = 0; pass < 2; pass++) {
+    run(['fmt', '--migrate', 'main.grl'], dir);
+    assert.equal(readFileSync(source, 'utf8'), row.after, row.name);
+    if (row.add) {
+      const r = run(['check', 'main.grl'], dir, false);
+      assert.equal(r.status, 1, `${row.name}: expected manual import`);
+      assert.ok((r.stdout + r.stderr).includes(row.reason), r.stdout + r.stderr);
+      writeFileSync(source, row.add + row.after);
+    }
+    assert.equal(run(['run', 'main.grl'], dir).stdout, row.stdout, row.name);
+    if (row.add) writeFileSync(source, row.after);
     checks++;
   }
 }
