@@ -1088,8 +1088,9 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   error so cleanup runs ([close first](../tests/linear/close_before_trap.grl)). An owner
   borrowed from a surviving frame does not belong to the worker.
 - An unproved check (for example a dynamic index) while such an owner is live emits W0003. Use
-  `--deny-warnings` to enforce it. The compiler follows known calls and published module
-  facts, not all path conditions, opaque calls or erased callbacks. It reports a witness,
+  `--deny-warnings` to enforce it. The compiler follows known calls (including immutable
+  bindings and captures of named functions) and published module facts. It does not
+  reason about every path condition, mutable callback, or erased call. It reports a witness,
   not an exhaustive list or a proof of leak freedom. Code that needs reliable cleanup
   should keep ownership outside the recoverable operation even with a clean check.
 - **Cancellation:** `scope.cancel()` cancels all tasks in the scope. Waits (`time::sleep_ms`,

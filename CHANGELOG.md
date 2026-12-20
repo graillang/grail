@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Worker callbacks:** assigning a named function to an immutable local or capturing
+  it in a closure no longer hides its worker-safety checks. Mutable and erased call
+  targets remain unknown. No runtime tracking is added.
+
 - **Worker cleanup:** E6203 now also rejects explicit `panic`, `todo` or `unreachable`
   reached through same-stack helpers while a worker holds a linear value. Unproved
   checks remain W0003. Rebuild `.iface` files with format 28 for cross-module checks.

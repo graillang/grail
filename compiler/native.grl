@@ -313,6 +313,7 @@ struct Closure {
     file: u64,
     module: u8[],
     captures: u8[][],
+    targets: u8[][],
     names: u8[][],
     params: u64[],
     ret: u64,
@@ -1496,10 +1497,10 @@ struct C {
     // The type an expression is parsed for: a named function value given where a callable type
     // bounds invocation proves the bound against that function where it is named.
     fnval_hint: u64,
-    // The label of the last named function used as a value, and the slot that holds it: a spawn
-    // names its task's entry through them (fx_task_entry).
-    fnval_sym: u8[],
-    fnval_slot: u64,
+    // Known named callables in this body. Slots start at zero; only immutable
+    // bindings preserve a target. Unknown/erased calls stay indirect.
+    fnval_slots: u64[],
+    fnval_syms: u8[][],
     // Set while an argument moves into a call's callable parameter, which lends it for the call.
     cb_lend: u64,
     // The token after the start of an argument whose parameter lends a callable (lent_read), and
@@ -11521,6 +11522,10 @@ fn move_value(c: &mut C, v: Val) -> Val {
     own(&mut c, slot, v.ty);
     mut dst := place_of(&mut c, slot);
     kind := ty_kind(&mut c, v.ty);
+    if (kind == 12) && (c.fnval_slots.len() != 0) {
+        target_sym := fnval_target(&c, v.t);
+        fnval_note(&mut c, slot, target_sym);
+    }
     // A value typed by a generic signature (`Iter<T>`, T still a parameter), or a generic call's result
     // that captured its arguments' loans (captured_bonds: an `Iter<u64>` mapping references), may hold
     // borrows its type does not show; its loans move with it all the same.
@@ -26742,6 +26747,14 @@ fn is_keyword(name: &[u8]) -> bool {
     return false;
 }
 fn bind(c: &mut C, name: u8[], ty: u64, id: u64, mutable: u64) {
+    if (mutable != 0) && (c.validating == 0) && (c.fnval_slots.len() != 0) {
+        // Even a later assignment through &mut must not leave a stale edge.
+        for i in c.fnval_slots.len() {
+            if c.fnval_slots[i] == id {
+                c.fnval_syms[i] = u8[];
+            }
+        }
+    }
     // Every binding goes through here, so this is where the facts about the shadowed name stop being
     // about anything - and where they come back, when the block that made the binding closes.
     pv_ir_shadow(&mut c, name);
@@ -29177,6 +29190,7 @@ struct FnClosure {
     start_delta: u64,
     module: u8[],
     captures: u8[][],
+    targets: u8[][],
     names: u8[][],
     params: u64[],
     ret: u64,
@@ -29277,6 +29291,7 @@ fn fn_closure_encode(c: &mut C, from: u64, at: u64, ok: &mut u64) -> u8[] {
         cl_names := copy_names(&cl.names);
         cl_params := copy_numbers(&cl.params);
         cl_captures := copy_names(&cl.captures);
+        cl_targets := copy_names(&cl.targets);
         cl_written := copy_numbers(&cl.written);
         decl_name := c.decls[cl_decl].name.copy();
         first := c.decls[cl_decl].first;
@@ -29312,6 +29327,7 @@ fn fn_closure_encode(c: &mut C, from: u64, at: u64, ok: &mut u64) -> u8[] {
         iface_wv(&mut out, cl_captures.len());
         for j in cl_captures.len() {
             iface_ws(&mut out, cl_captures[j]);
+            iface_ws(&mut out, cl_targets[j]);
             iface_wv(&mut out, cl_written[j]);
             if !fn_spell(&mut c, &mut out, cap_tys[j]) {
                 ok.* = 0;
@@ -29410,10 +29426,12 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> FnReg[] {
                 return out;
             }
             mut cl_captures := u8[][];
+            mut cl_targets := u8[][];
             mut cl_written := u64[];
             mut cap_tys := u64[];
             for j in nc {
                 cl_captures.push(iface_rs(&mut p));
+                cl_targets.push(iface_rs(&mut p));
                 cl_written.push(iface_rv(&mut p));
                 cap_tys.push(fn_reg_type(&mut p, &mut c));
             }
@@ -29461,6 +29479,7 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> FnReg[] {
                 start_delta: start_delta,
                 module: cl_module,
                 captures: cl_captures,
+                targets: cl_targets,
                 names: cl_names,
                 params: cl_params,
                 ret: cl_ret,
@@ -29683,6 +29702,7 @@ fn fn_apply(c: &mut C, u: &fncache::Unit, regs: &FnReg[], line: u64, at: u64, cl
                         file: c.file,
                         module: fc.module.copy(),
                         captures: copy_names(&fc.captures),
+                        targets: copy_names(&fc.targets),
                         names: copy_names(&fc.names),
                         params: copy_numbers(&fc.params),
                         ret: fc.ret,
@@ -29925,7 +29945,7 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     dep_surface := fn_dep_surface(&mut c, at, tok_end);
     place := fn_place(&mut c, at);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey 12\nunit ");
+    push_bytes(&mut key, "grail-fnkey 13\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -30634,6 +30654,7 @@ fn par_clone_closures(src: &Closure[]) -> Closure[] {
                 file: cl.file,
                 module: cl.module.copy(),
                 captures: copy_names(&cl.captures),
+                targets: copy_names(&cl.targets),
                 names: copy_names(&cl.names),
                 params: copy_numbers(&cl.params),
                 ret: cl.ret,
@@ -31240,8 +31261,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_edge_why: copy_names(&s.fx_edge_why),
         fx_pending_alloc: s.fx_pending_alloc,
         fnval_hint: NO_TYPE,
-        fnval_sym: u8[],
-        fnval_slot: 0,
+        fnval_slots: u64[],
+        fnval_syms: u8[][],
         cb_lend: 0,
         cb_arg_at: 0,
         cb_call_arg: 0,
@@ -32726,6 +32747,8 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.resources = Resource[];
     resources_swapped(&mut c);
     c.next = 0;
+    c.fnval_slots = u64[];
+    c.fnval_syms = u8[][];
     // Facts are keyed by the symbol this body will be lifted under, and the `rt_f32_op` ordinals
     // restart with it. Both are known before the signature is parsed, so parameters get facts too.
     mut label := name.copy();
@@ -43638,14 +43661,33 @@ fn fx_library_entry(c: &mut C, f: u64, v: Val, at: u64) {
     fx_named_entry(&mut c, v.ty, v.t, kind + FX_EXECUTION_ONLY);
     c.pos = saved;
 }
+fn fnval_note(c: &mut C, slot: u64, sym: u8[]) {
+    if (c.validating == 0) && (sym.len() != 0) {
+        c.fnval_slots.push(slot);
+        c.fnval_syms.push(sym);
+    }
+}
+fn fnval_target(c: &C, slot: u64) -> u8[] {
+    mut i := c.fnval_slots.len();
+    while i != 0 {
+        i -= 1;
+        if c.fnval_slots[i] == slot {
+            return c.fnval_syms[i].copy();
+        }
+    }
+    return u8[];
+}
+fn fx_callable_target(c: &mut C, fty: u64, slot: u64) -> u8[] {
+    if ty_kind(&mut c, fty) == 12 {
+        return fnval_target(&c, slot);
+    }
+    return closure_body_symbol(&mut c, fty);
+}
 fn fx_named_entry(c: &mut C, fty: u64, slot: u64, kind: u64) {
     if (c.validating != 0) || (c.fx_cur == 0) {
         return;
     }
-    mut sym := closure_body_symbol(&mut c, fty);
-    if (sym.len() == 0) && (slot != 0) && (slot == c.fnval_slot) {
-        sym = c.fnval_sym.copy();
-    }
+    sym := fx_callable_target(&mut c, fty, slot);
     if sym.len() == 0 {
         return;
     }
@@ -55672,8 +55714,7 @@ fn specialized_function_value(c: &mut C, index: u64, map: u64[]) -> Val {
     symbol := special_name(&mut c, spec);
     label := mangle_name(&mut c, m, symbol);
     slot := mir_func_addr(&mut c, label);
-    c.fnval_sym = label;
-    c.fnval_slot = slot;
+    fnval_note(&mut c, slot, label);
     return val(slot, ty);
 }
 fn function_value(c: &mut C, index: u64) -> Val {
@@ -55741,8 +55782,7 @@ fn function_value(c: &mut C, index: u64) -> Val {
         }
     }
     if foreign == 0 {
-        c.fnval_sym = label_sym;
-        c.fnval_slot = slot;
+        fnval_note(&mut c, slot, label_sym);
     }
     return val(slot, proven);
 }
@@ -56242,7 +56282,7 @@ fn parallel_zip_core(c: &mut C, grain: Val, callee: Val, slices: Val[], literal:
     args.push(adapter);
     args.push(target);
     args.push(env);
-    slot := fx_parallel_dispatch(&mut c, fty, "rt_parallel_zip", args);
+    slot := fx_parallel_dispatch(&mut c, fty, input, "rt_parallel_zip", args);
     for i in slices.len() {
         release_temporary(&mut c, slices[i].t);
     }
@@ -56780,6 +56820,9 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     // closure, or a generic `F` bound to one) is called directly, so the optimiser can inline it:
     // the code word would only ever hold this body (docs/design/dyn-and-callable-bounds.md, 2b).
     body := closure_body_symbol(&mut c, ty);
+    if kind == 12 {
+        fx_same_stack_call(&mut c, ty, input);
+    }
     mut call_direct := false;
     if (kind == 20) && (body.len() != 0) && (c.raw == 0) {
         call_out(&mut c, body);
@@ -60342,7 +60385,7 @@ fn parallel_map_builtin(c: &mut C, items: Val) -> Val {
     pargs.push(imm(&mut c, iw));
     pargs.push(imm(&mut c, rw));
     // The runtime joins every worker and preserves slot order.
-    slot := fx_parallel_dispatch(&mut c, fty, "rt_parallel_mapw", pargs);
+    slot := fx_parallel_dispatch(&mut c, fty, input, "rt_parallel_mapw", pargs);
     ty := intern(&mut c, 6, result);
     observe(&mut c, context.t);
     release_temporary(&mut c, input);
@@ -60352,8 +60395,8 @@ fn parallel_map_builtin(c: &mut C, items: Val) -> Val {
 // A structured parallel call: its callback runs outside the caller's machine code, on the workers,
 // so the logical call edge is recorded first - the closure's body when the callable's type names
 // one, an unknown call otherwise - and the dispatch is marked as the fork that edge goes through.
-fn fx_parallel_dispatch(c: &mut C, fty: u64, name: &[u8], args: u64[]) -> u64 {
-    callback := closure_body_symbol(&mut c, fty);
+fn fx_parallel_dispatch(c: &mut C, fty: u64, input: u64, name: &[u8], args: u64[]) -> u64 {
+    callback := fx_callable_target(&mut c, fty, input);
     if callback.len() != 0 {
         at := c.fx_edge_kind.len();
         fx_edge(&mut c, callback, 0);
@@ -60491,7 +60534,7 @@ fn parallel_split_builtin(c: &mut C, data: Val) -> Val {
     pargs.push(env);
     pargs.push(width);
     pargs.push(imm(&mut c, with_at.u64()));
-    slot := fx_parallel_dispatch(&mut c, fty, "rt_parallel_split_at", pargs);
+    slot := fx_parallel_dispatch(&mut c, fty, input, "rt_parallel_split_at", pargs);
     release_temporary(&mut c, data.t);
     release_temporary(&mut c, input);
     close_loans(&mut c);
@@ -65342,6 +65385,7 @@ fn closure_literal(c: &mut C) -> Val {
     first := c.fields.len();
     c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
     c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+    mut targets := u8[][];
     mut slots := u64[];
     mut types := u64[];
     mut borrowed := u64[];
@@ -65353,6 +65397,7 @@ fn closure_literal(c: &mut C) -> Val {
         local := find_local(&mut c, key_root(name));
         id := local_id(&mut c, local - 1);
         ty := local_ty(&mut c, local - 1);
+        targets.push(fnval_target(&c, id));
         if contains_task(&mut c, ty, 0) {
             fail(&mut c, "closures cannot capture Task handles");
         }
@@ -65492,6 +65537,7 @@ fn closure_literal(c: &mut C) -> Val {
                     file: file,
                     module: module,
                     captures: captures,
+                    targets: targets,
                     names: names,
                     params: params,
                     ret: ret,
@@ -65812,6 +65858,10 @@ fn capture_field(c: &mut C, name: &[u8], address: u64, mode: u64) -> Val {
     }
     alias_field(&mut c, n, fty, b, k, via.u64());
     observe(&mut c, n);
+    if (address == 0) && (ty_kind(&mut c, fty) == 12) {
+        sym := c.closures[current - 1].targets[index].copy();
+        fnval_note(&mut c, n, sym);
+    }
     if (address == 0) && capture_indirect(&mut c, name) {
         // A borrowed capture: the field is the reference, and the body names the place it borrows.
         // A projection (`v.len()`, `p.x`, `v[i]`) goes through the reference as through any.
@@ -65819,7 +65869,12 @@ fn capture_field(c: &mut C, name: &[u8], address: u64, mode: u64) -> Val {
         if ((nk == 46) && (next_kind(&mut c) != 46)) || (nk == 91) {
             return val(n, fty);
         }
-        return deref(&mut c, val(n, fty));
+        v := deref(&mut c, val(n, fty));
+        if ty_kind(&mut c, v.ty) == 12 {
+            sym := c.closures[current - 1].targets[index].copy();
+            fnval_note(&mut c, v.t, sym);
+        }
+        return v;
     }
     return val(n, fty);
 }
@@ -65970,6 +66025,8 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         c.resources = Resource[];
         resources_swapped(&mut c);
         c.next = 0;
+        c.fnval_slots = u64[];
+        c.fnval_syms = u8[][];
         c.interior = u64[];
         c.boxed = u64[];
         c.temps = u64[];
@@ -94727,8 +94784,8 @@ pub fn main() -> u64 {
         fx_edge_why: u8[][],
         fx_pending_alloc: 0,
         fnval_hint: NO_TYPE,
-        fnval_sym: u8[],
-        fnval_slot: 0,
+        fnval_slots: u64[],
+        fnval_syms: u8[][],
         cb_lend: 0,
         cb_arg_at: 0,
         cb_call_arg: 0,

@@ -1797,7 +1797,8 @@ if (process.platform === 'linux') {
   writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "traptest"\nversion = "0.1.0"\nentry = "src/main.grl"\n');
   writeFileSync(join(dir, 'src', 'main.grl'), `use helper;
 fn main() {
-    outcome := task_scope(|s| s.spawn(helper::worker).try_join());
+    cb := helper::worker;
+    outcome := task_scope(|s| s.spawn(cb).try_join());
     match outcome { _: u64 => {}, _: TaskFailure => {}, }
 }
 `);
