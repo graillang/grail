@@ -167,8 +167,28 @@ refuses it, so:
   this, the claim sat on the template's symbol - which has no body - so an allocating instantiation of
   a claimed generic was silently accepted.
 
-A claim is checked in the run that emits the body: a function's in its own module's run, a generic's
-in every run that emits one of its instances.
+### Claimed definitions without an instance
+
+The compiler also checks for violations that do not need a type argument. For example,
+`$no_alloc pub fn make<T>(x: T) -> T[] { T[x] }` fails in the defining module even if
+nobody calls `make`: the vector needs storage. In contrast, `$no_alloc pub fn discard<T>(x: T) {}`
+can be exported. `discard(1)` is fine; `discard(guard)` fails if the guard's `Drop` allocates.
+A concrete guard created and dropped **inside** `discard` would count at definition time,
+even if the guard has no fields. Moving that guard out to the caller is not a drop.
+
+When a run emits no instance, the ordinary validation replay with opaque parameters keeps a
+private set of effect edges for a claimed template. It follows fixed non-generic calls (including
+named C calls), cleanup of concrete records and selected runtime operations such as growing a
+vector, explicit `panic` and printing. A unit-cache hit restores the edges, not the verdict: a
+helper or destructor edit can change the result. If a run emits instances it checks their full
+bodies instead, so a refusal names the actual instance and can show the caller chain.
+
+The partial check is **not** a proof for all type arguments. It does not infer an effect promise
+from a missing edge. In particular it defers generic and interface dispatch, callback invocations,
+type-dependent cleanup, layout choices and checks a concrete refinement proof could eliminate.
+For `F: Fn<no_alloc>(u64) -> u64` the bound constrains calling `f`, not other code around it:
+allocating a vector in the wrapper still fails. Only the declaration's bounds travel in the
+`template` row. The validation record is not a callable body or a report target.
 
 ## Drop glue
 
@@ -354,8 +374,8 @@ compilation that fails in the producer alone has no client chain to show. Summar
 records do not manufacture source locations.
 
 `tools/interface-test.mjs` checks zero and nonzero claim bits independently of facts and
-refuses a changed claim on verification. `tools/test-cli.mjs` edits a private destructor
-under a generic wrapper and checks the client before and after reverting the edit.
+refuses a changed claim on verification. `tools/test-cli.mjs` edits the destructor of a type
+passed to a generic wrapper and checks the client before and after reverting the edit.
 `--interface` still requires sources; a saved interface with a mismatched source digest
 is stale even if the edit leaves all effects unchanged.
 
@@ -440,7 +460,7 @@ Anything else is refused, and the refusal names what is missing.
 - **A `drop` of a `dyn` value is an over-approximation** over the interface's recorded vtables, so a
   `$no_alloc` function that drops a `dyn I` is refused when *any* implementation's `Drop` allocates,
   even if the value that flows there is one that does not.
-- **A never-called specialisation** is not emitted, so its claim is not checked - the obligation is on
-  code that exists.
+- **A never-called specialisation** is not emitted. The definition check above catches independent
+  violations; it cannot answer questions about a particular instance that does not exist.
 - Recording happens per emitted body, so a body recompiled after a literal-hint retry drops the edges
   of the discarded attempt with its bytes.
