@@ -41513,11 +41513,12 @@ fn dr_uses(c: &mut C, ty: u64, index: u64, depth: u64) -> bool {
     }
     return false;
 }
-// The generated implementation headers repeat the declaration's own parameters - its `Send`/`Share`
-// classifications, its interface bounds and, on the parameters a field mentions, the interface this
-// derive implements - so an instantiation of the type has exactly the constraints it was declared
-// with. `iface` names that interface (empty for the inherent `show`, which needs no bound).
-fn dr_head(c: &mut C, out: &mut u8[], name: &[u8], iface: &[u8], iface_id: u64) {
+// Most derives require the same interface on each field parameter. The
+// inherent `show` delegates to Debug; Error never looks at the payload.
+fn dr_head(c: &mut C, out: &mut u8[], name: &[u8], iface: &[u8]) {
+    dr_header(&mut c, &mut out, name, iface, iface);
+}
+fn dr_header(c: &mut C, out: &mut u8[], name: &[u8], iface: &[u8], field_bound: &[u8]) {
     types := c.dr_tnames.len();
     lifes := c.dr_rnames.len();
     push_bytes(&mut out, "impl");
@@ -41576,13 +41577,13 @@ fn dr_head(c: &mut C, out: &mut u8[], name: &[u8], iface: &[u8], iface_id: u64) 
                 }
             }
             used := c.dr_used[i];
-            if (iface_id != 0) && (used != 0) {
+            if (field_bound.len() != 0) && (used != 0) {
                 if more != 0 {
                     push_bytes(&mut out, " + ");
                 } else {
                     push_bytes(&mut out, ": ");
                 }
-                push_bytes(&mut out, iface);
+                push_bytes(&mut out, field_bound);
             }
         }
         push_bytes(&mut out, ">");
@@ -41729,7 +41730,7 @@ fn dr_compare_enum(c: &mut C, out: &mut u8[], d: u64, count: u64, ordered: bool)
 // The implementation `$derive(Eq)` writes: field by field in declaration order, or variant by
 // variant with the payloads compared per variant.
 fn dr_eq_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, count: u64) {
-    dr_head(&mut c, &mut out, name, "ops::Eq", dr_eq());
+    dr_head(&mut c, &mut out, name, "ops::Eq");
     push_bytes(&mut out, "    fn eq(&self, other: &Self) -> bool {\n");
     if is_enum == 0 {
         push_bytes(&mut out, "        mut equal := true;\n");
@@ -41745,7 +41746,7 @@ fn dr_eq_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, cou
 }
 // `$derive(Ord)`: lexicographic over the fields, and over the variants by declaration order first.
 fn dr_ord_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, count: u64) {
-    dr_head(&mut c, &mut out, name, "order::Ord", dr_ord());
+    dr_head(&mut c, &mut out, name, "order::Ord");
     push_bytes(&mut out, "    fn less<a, b>(left: (&a Self), right: (&b Self)) -> bool {\n");
     if is_enum == 0 {
         push_bytes(&mut out, "        @for f in fields(Self) {\n");
@@ -41763,7 +41764,7 @@ fn dr_ord_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, co
 // enum writes its variant index first. The fold is the hasher's own - the fields' bytes are the
 // stream - so two values that `Eq` reports equal always produce the same stream.
 fn dr_hash_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, count: u64) {
-    dr_head(&mut c, &mut out, name, "hash::Hash", dr_hash());
+    dr_head(&mut c, &mut out, name, "hash::Hash");
     push_bytes(&mut out, "    fn hash<a, b>(&a self, state: &b mut hash::Hasher) {\n");
     if is_enum == 0 {
         push_bytes(&mut out, "        @for f in fields(Self) {\n");
@@ -41804,7 +41805,7 @@ fn dr_hash_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, c
 // `$derive(Clone)`: a field-wise copy through each field type's own `clone`. A borrowed view has
 // nothing to copy into, so it is refused rather than shared.
 fn dr_clone_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, count: u64) {
-    dr_head(&mut c, &mut out, name, "clone::Clone", dr_clone());
+    dr_head(&mut c, &mut out, name, "clone::Clone");
     push_bytes(&mut out, "    fn clone(&self) -> Self {\n");
     if is_enum == 0 {
         push_bytes(&mut out, "        return ");
@@ -41865,7 +41866,7 @@ fn dr_clone_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, 
 // is an f-string over each field's `.debug()` text, because a generic field's `.debug()` is only known
 // to be text once the type is instantiated.
 fn dr_debug_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, count: u64) {
-    dr_head(&mut c, &mut out, name, "debug::Debug", dr_debug());
+    dr_head(&mut c, &mut out, name, "debug::Debug");
     push_bytes(&mut out, "    fn debug(&self) -> string {\n");
     if is_enum == 0 {
         push_bytes(&mut out, "        return f\"");
@@ -41915,7 +41916,7 @@ fn dr_debug_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64, 
     }
     push_bytes(&mut out, "    }\n}\n");
     // The formatter's own hook: `{}` meets a value of this type, and `show` is what it calls.
-    dr_head(&mut c, &mut out, name, "", 0);
+    dr_header(&mut c, &mut out, name, "", "debug::Debug");
     push_bytes(&mut out, "    fn show(&self) -> string {\n");
     push_bytes(&mut out, "        return debug::Debug::debug(self);\n");
     push_bytes(&mut out, "    }\n}\n");
@@ -42251,7 +42252,7 @@ fn dr_default_block(c: &mut C, out: &mut u8[], d: u64, name: &[u8], is_enum: u64
     }
     push_bytes(&mut out, "    }\n}\n");
     if has_iface {
-        dr_head(&mut c, &mut out, name, "default::Default", dr_default());
+        dr_head(&mut c, &mut out, name, "default::Default");
         push_bytes(&mut out, "    fn default() -> Self {\n        return Self::default();\n    }\n}\n");
     }
     return;
@@ -42802,7 +42803,7 @@ fn dr_expand(c: &mut C, d: u64, bits: u64) {
         // Save the header while the declaration's generic parameters are in scope. The message
         // doesn't inspect payloads, so it adds no `T: Error` bound.
         mut head := copy_bytes("\n");
-        dr_head(&mut c, &mut head, name, "errs::Error", 0);
+        dr_header(&mut c, &mut head, name, "errs::Error", "");
         c.dr_errors.push(DrError { decl: d, head });
     }
     if out.len() > 1 {
