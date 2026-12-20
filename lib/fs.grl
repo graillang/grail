@@ -573,6 +573,7 @@ pub fn read(path: &[u8]) -> Error!u8[] {
         chunk := host::read_fd(fd, 65536);
         if chunk.len() == 0 {
             if let Some(e) = stopped(path) {
+                // Preserve the read failure if close also fails.
                 host::close(fd);
                 return e;
             }
@@ -582,8 +583,18 @@ pub fn read(path: &[u8]) -> Error!u8[] {
             out.push(b);
         }
     }
-    host::close(fd);
+    close_checked(fd, path)?;
     out
+}
+
+// The path is borrowed, so allocate an error path only on failure. Use after
+// a successful operation; on an earlier error, keep that error instead.
+fn close_checked(fd: u64, path: &[u8]) -> Error!() {
+    code := host::close(fd);
+    if code != 0 {
+        return failed(path, code);
+    }
+    ()
 }
 
 // The file at `path` as text, or `InvalidUtf8` holding the offset of the first ill-formed sequence.
@@ -771,13 +782,14 @@ impl File {
     }
     // Releases the descriptor and consumes the file: there is nothing left to close twice. The
     // answer is the platform's verdict on the close, which can report a write that failed late.
+    // The error takes ownership of the path; constructing it doesn't copy the path.
     pub fn close(self) -> Error!() {
         match self {
             File { fd, path } => {
                 // close answers the errno itself, 0 when it succeeded.
                 code := host::close(fd);
                 if code != 0 {
-                    return failed(path[..], code);
+                    return Error { path, kind: io::from_errno(code) };
                 }
                 ()
             }
@@ -841,7 +853,7 @@ fn names_of(path: &[u8]) -> Error!u8[][] {
     }
     if !is_windows() {
         fd := opened(path, host::open(path, 0))?;
-        host::close(fd);
+        close_checked(fd, path)?;
     }
     raw := host::list_dir(path);
     mut trimmed := u8[][];

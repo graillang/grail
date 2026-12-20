@@ -1788,6 +1788,38 @@ if (process.platform === 'linux') {
   assert.ok(!readFileSync(join(app, 'grail.toml'), 'utf8').includes('dep ='), 'dep should be removed');
   checks++;
 }
+// Exercise real OS close, but deliver late failure as on a network filesystem.
+// Keep the fault inside this fixture, not a failpoint in the library or runtime.
+{
+  const dir = join(work, 'late-close');
+  mkdirSync(dir, { recursive: true });
+  const source = readFileSync(join(root, 'lib/fs.grl'), 'utf8')
+    .replace('module fs;', 'module late;')
+    .replaceAll('host::close(fd)', 'close_late(fd)');
+  writeFileSync(join(dir, 'late.grl'), source + `
+fn close_late(fd: u64) -> u64 {
+    host::close(fd);
+    5
+}
+`);
+  writeFileSync(join(dir, 'main.grl'), `use late;
+fn main() {
+    late::write("alpha.txt", "first").expect("write");
+    f := late::open("alpha.txt").expect("open");
+    match f.close() {
+        e: late::Error => println(e.path()),
+        () => panic("missing close error"),
+    }
+    match late::read("alpha.txt") {
+        e: late::Error => println(e.path()),
+        _: u8[] => panic("missing read error"),
+    }
+}
+`);
+  assert.equal(run(['run', 'main.grl'], dir).stdout, 'alpha.txt\nalpha.txt\n');
+  checks++;
+}
+
 // A provider can compile before anyone starts its function on another stack.
 // A body-only edit must invalidate the launcher's decision, in both directions.
 {

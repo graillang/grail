@@ -693,6 +693,25 @@ impl Receipt {
   IPv4-only transport kept for static-link builds (its `TcpStream`/`TcpListener` follow the same
   linear ownership rules).
 
+- A fallible close consumes the handle even on failure. To keep the **first** error, put
+  `errdefer` and the protected work in a block; return the final close **outside** it.
+  A failed close must not re-enter the guard. `fs::File.close()` passes its owned path to
+  the error. `fs::read` reports a failed close after success, not instead of a read failure.
+
+```grl
+use fs;
+fn save(mut file: fs::File, data: &[u8]) -> fs::Error!() {
+    {
+        errdefer file.close().ignore();
+        file.write(data)?;
+    }
+    file.close()
+}
+```
+
+If the close error must take precedence, keep the work result pending and discard it only
+on a failed close. [Both policies](../tests/linear/fallible_close.grl) use the same scope rule.
+
 ### Drop Order
 
 - Implement custom cleanup via `impl Drop for MyType { fn drop(&mut self) { ... } }` (`Drop` is

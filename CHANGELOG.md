@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **File errors:** a late close error is now reported by `fs::read` and by the
+  directory-open check on Unix. An earlier read failure still wins. `File.close`
+  moves the path into the error instead of allocating another copy.
+
 - **Worker callbacks:** assigning a named function to an immutable local or capturing
   it in a closure no longer hides its worker-safety checks. Mutable and erased call
   targets remain unknown. No runtime tracking is added.
