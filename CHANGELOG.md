@@ -1,5 +1,13 @@
 ## Unreleased
 
+- Release cross-module runtime calls now match their definitions instead of
+  mixing caller-synthesized narrow declarations with 6-word runtime definitions:
+  `unsafe module` bodies emit argument-word signature facts (with an empty
+  reference mask), `runtime.facts` waits to publish until LLVM lowering records
+  lifted signatures in `--backend=llvm`, and lifter-synthesized runtime calls
+  and failure-block merging follow the recorded signature. Cross-module
+  declarations and ThinLTO inlining now agree across narrow and >6-word calls.
+
 - Checked narrowing from a `u64` read can use a verified range guard
   for 8-, 16- or 32-bit destinations. A narrowing that can still fail now
   points at the conversion name rather than the next token.

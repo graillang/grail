@@ -6730,13 +6730,13 @@ fn signature_fact(c: &mut C, declared: u64) {
     // The native optimiser reads it too: a direct call to this body reads only its argument
     // registers (ir.grl `exact_calls`).
     mut words := arg_words(&c, declared);
-    // An `unsafe module` records no type facts, but a body taking more than six words still gets
-    // this one, which only counts them: without it the lifter cannot name the words past the sixth
-    // (stack_param) or pass them (lower_call), so the body and every caller that fills an outgoing
-    // area stayed native - the runtime's own seven-word functions ran unoptimised. Its reference
-    // mask stays empty there: the declared types are not checked.
-    raw_wide := (c.raw != 0) && (c.validating == 0) && (c.facts_fn.len() != 0) && (words > 6);
-    if !wants_facts(&c) && !raw_wide {
+    // An `unsafe module` records no type facts, but every body still gets its argument-word count
+    // (with an empty reference mask, since raw types are unchecked): the lifter uses it both to
+    // name stack arguments past the sixth (stack_param / lower_call) and to define and export the
+    // runtime's exact narrow signatures in `runtime.facts` so cross-module callers match the
+    // definition and ThinLTO can inline them without keeping dead argument registers alive.
+    raw_sig := (c.raw != 0) && (c.validating == 0) && (c.facts_fn.len() != 0);
+    if !wants_facts(&c) && !raw_sig {
         return;
     }
     if (c.forge_sig.len() != 0) && same(c.forge_sig, c.facts_fn) {
@@ -7144,16 +7144,6 @@ fn invoke(c: &mut C, name: &[u8], args: u64[]) -> u64 {
         get(&mut c, args[i], r);
     }
     call_out(&mut c, name);
-    // A release build's lifter calls a runtime function it has no signature for with all six
-    // argument registers, which keeps whatever they last held alive up to the call (a loop's index
-    // in %rsi, carried in a register of its own through the loop). The words passed here are the
-    // function's parameters (runtime.grl), so the lifter declares and calls it with exactly these.
-    // The lifter writes calls of its own to a few of them in the six-word form (failures, sized
-    // loads and stores, a push's slow path), so those keep it.
-    if (c.backend != 0) && wants_facts(&c) && (name.len() > 3) && (name[0] == 114) && (name[1] == 116) && (name[2] == 95)
-        && !same(name, "rt_fail") && !same(name, "rt_abort") && !same(name, "rt_load_sized") && !same(name, "rt_store_sized") && !same(name, "rt_pushwk_slow") {
-        llvm::fact_imported_signature(&mut c.facts, copy_bytes(name), args.len() * 4 + 2);
-    }
     if same(name, "rt_f32_op") {
         n := c.f64_ops;
         c.call_ord = n;
@@ -96462,7 +96452,12 @@ pub fn main() -> u64 {
         fx_check_calls(&mut c, &call_syms, &call_counts);
         // Publish the runtime's summary atomically once the optimiser has collected any
         // cross-module inlinable bodies (only the run that emitted the runtime writes it).
-        fx_write_runtime_facts(&mut c);
+        // In --backend=llvm (non-check), publication waits until record_lifted_sigs adds
+        // the lifted signatures so pipelined downstream modules never read runtime.facts
+        // before IFACE_TAG_SIGS is written.
+        if (c.backend != 1) || (c.check_only != 0) {
+            fx_write_runtime_facts(&mut c);
+        }
     }
     if c.mb.active {
         mir_bridge::declare_missing_callees(&mut c.mb);

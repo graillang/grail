@@ -2171,6 +2171,50 @@ fn rt_call_word(l: &mut L, name: &[u8], args: &u8[][]) -> u8[] {
     put(&mut ex, " {}, 0");
     return def(&mut l, ex, &u8[][pair]);
 }
+// Like `rt_call_word`, when the caller discards the result (or never returns).
+fn rt_call_void(l: &mut L, name: &[u8], args: &u8[][]) {
+    sig := set_get(&l.sigs, name);
+    mut words := 6;
+    mut res := 2;
+    if sig != 0 {
+        words = sig / 4;
+        res = sig % 4;
+    }
+    if (words < args.len()) || (6 < words) || (res == 0) {
+        bad(&mut l);
+        return;
+    }
+    refs := ref_mask(&l, name);
+    mut list := u8[];
+    for q in words {
+        if q != 0 {
+            put(&mut list, ", ");
+        }
+        mut v := copy("0");
+        if q < args.len() {
+            v = copy(args[q]);
+        }
+        if ((refs >> q) & 1) != 0 {
+            pv := def(&mut l, "inttoptr i64 {} to ptr", &u8[][v]);
+            put(&mut list, "ptr ");
+            put(&mut list, pv);
+        } else {
+            put(&mut list, "i64 ");
+            put(&mut list, v);
+        }
+    }
+    l.calls.push(copy(name));
+    mut text := copy("call ");
+    put(&mut text, result_type(res));
+    put(&mut text, " @\"");
+    put(&mut text, name);
+    put(&mut text, "\"");
+    put(&mut text, "(");
+    put(&mut text, list);
+    put(&mut text, ")");
+    emit(&mut l, text, &u8[][]);
+    return;
+}
 // The slot index of a `-N(%rbp)` operand plus one, else 0.
 fn frame_slot_of(op: &[u8]) -> u64 {
     if (op.len() < 8) || (op[0] != 45) || !ends(op, "(%rbp)") {
@@ -3888,11 +3932,7 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &u8[][n1, lp]);
         emit(&mut l, "br label %{}", &u8[][copy(done)]);
         begin_block(&mut l, slow);
-        l.calls.push(copy(slow_fn));
-        mut sc := copy("call {i64, i64} @\"");
-        put(&mut sc, slow_fn);
-        put(&mut sc, "\"(i64 {}, i64 {}, i64 0, i64 0, i64 0, i64 0)");
-        emit(&mut l, sc, &u8[][s, v]);
+        rt_call_void(&mut l, slow_fn, &u8[][s, v]);
         emit(&mut l, "br label %{}", &u8[][copy(done)]);
         begin_block(&mut l, done);
         set_reg(&mut l, "rax", "0");
@@ -3944,8 +3984,7 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &u8[][n1, lp]);
         emit(&mut l, "br label %{}", &u8[][copy(done)]);
         begin_block(&mut l, slow);
-        l.calls.push(copy("rt_pushwk_slow"));
-        emit(&mut l, "call {i64, i64} @\"rt_pushwk_slow\"(i64 {}, i64 {}, i64 {}, i64 0, i64 0, i64 0)", &u8[][s, src, w]);
+        rt_call_void(&mut l, "rt_pushwk_slow", &u8[][s, src, w]);
         emit(&mut l, "br label %{}", &u8[][copy(done)]);
         begin_block(&mut l, done);
         set_reg(&mut l, "rax", "0");
@@ -4010,9 +4049,8 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         wrong := fresh_block(&mut l);
         emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][empty, copy(wrong), copy(good)]);
         begin_block(&mut l, wrong);
-        l.calls.push(copy("rt_fail"));
         site_hint(&mut l);
-        emit(&mut l, "call {i64, i64} @\"rt_fail\"(i64 8, i64 0, i64 0, i64 0, i64 0, i64 0)", &u8[][]);
+        rt_call_void(&mut l, "rt_fail", &u8[][copy("8"), copy("0"), copy("0")]);
         emit(&mut l, "unreachable", &u8[][]);
         begin_block(&mut l, good);
         last := def(&mut l, "sub i64 {}, 1", &u8[][copy(n)]);
@@ -4091,13 +4129,8 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
             wrong := fresh_block(&mut l);
             emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
             begin_block(&mut l, wrong);
-            l.calls.push(copy("rt_fail"));
             site_hint(&mut l);
-            emit(
-                &mut l,
-                "call {i64, i64} @\"rt_fail\"(i64 1, i64 {}, i64 {}, i64 0, i64 0, i64 0)",
-                &u8[][i, len]
-            );
+            rt_call_void(&mut l, "rt_fail", &u8[][copy("1"), i, len]);
             emit(&mut l, "unreachable", &u8[][]);
             begin_block(&mut l, good);
         }
@@ -4133,13 +4166,8 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         wrong := fresh_block(&mut l);
         emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
         begin_block(&mut l, wrong);
-        l.calls.push(copy("rt_fail"));
         site_hint(&mut l);
-        emit(
-            &mut l,
-            "call {i64, i64} @\"rt_fail\"(i64 1, i64 {}, i64 {}, i64 0, i64 0, i64 0)",
-            &u8[][copy(i), len]
-        );
+        rt_call_void(&mut l, "rt_fail", &u8[][copy("1"), copy(i), len]);
         emit(&mut l, "unreachable", &u8[][]);
         begin_block(&mut l, good);
     }
@@ -4295,13 +4323,8 @@ fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
         emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
         begin_block(&mut l, wrong);
         // All checked widths report the index and the length, as the native backend's inline check does.
-        l.calls.push(copy("rt_fail"));
         site_hint(&mut l);
-        emit(
-            &mut l,
-            "call {i64, i64} @\"rt_fail\"(i64 1, i64 {}, i64 {}, i64 0, i64 0, i64 0)",
-            &u8[][copy(i), copy(l.elen[k][..])]
-        );
+        rt_call_void(&mut l, "rt_fail", &u8[][copy("1"), copy(i), copy(l.elen[k][..])]);
         emit(&mut l, "unreachable", &u8[][]);
         begin_block(&mut l, good);
     }
@@ -4331,9 +4354,8 @@ fn array_element(l: &mut L, target: &[u8]) {
         wrong := fresh_block(&mut l);
         emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
         begin_block(&mut l, wrong);
-        l.calls.push(copy("rt_fail"));
         site_hint(&mut l);
-        emit(&mut l, "call {i64, i64} @\"rt_fail\"(i64 1, i64 {}, i64 {}, i64 0, i64 0, i64 0)", &u8[][copy(i), copy(n)]);
+        rt_call_void(&mut l, "rt_fail", &u8[][copy("1"), copy(i), copy(n)]);
         emit(&mut l, "unreachable", &u8[][]);
         begin_block(&mut l, good);
     }
@@ -4745,11 +4767,10 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
                 wrong := fresh_block(&mut l);
                 emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
                 begin_block(&mut l, wrong);
-                l.calls.push(copy("rt_fail"));
                 site_hint(&mut l);
                 mut codetext := u8[];
                 num(&mut codetext, code);
-                emit(&mut l, "call {i64, i64} @\"rt_fail\"(i64 24, i64 0, i64 {}, i64 0, i64 0, i64 0)", &u8[][codetext]);
+                rt_call_void(&mut l, "rt_fail", &u8[][copy("24"), copy("0"), codetext]);
                 emit(&mut l, "unreachable", &u8[][]);
                 begin_block(&mut l, good);
                 mut tmpl := copy("fptoui double {} to i64");
@@ -4828,14 +4849,10 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
         r8 := emit_load_width(&mut l, p, 8, s, sc);
         emit(&mut l, "br label %{}", &u8[][copy(bdone)]);
         begin_block(&mut l, bdef);
-        l.calls.push(copy("rt_load_sized"));
-        lsig := set_get(&l.sigs, "rt_load_sized");
-        mut rdef := u8[];
-        if (lsig != 0) && (lsig % 4 == 1) && (lsig / 4 == 3) {
-            rdef = def(&mut l, "call i64 @\"rt_load_sized\"(i64 {}, i64 {}, i64 {})", &u8[][a, w, s]);
-        } else {
-            pair := def(&mut l, "call {i64, i64} @\"rt_load_sized\"(i64 {}, i64 {}, i64 {}, i64 0, i64 0, i64 0)", &u8[][a, w, s]);
-            rdef = def(&mut l, "extractvalue {i64, i64} {}, 0", &u8[][pair]);
+        rdef := rt_call_word(&mut l, "rt_load_sized", &u8[][a, w, s]);
+        if rdef.len() == 0 {
+            bad(&mut l);
+            return;
         }
         emit(&mut l, "br label %{}", &u8[][copy(bdone)]);
         begin_block(&mut l, bdone);
@@ -4928,13 +4945,7 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
         emit_store_width(&mut l, p, v, 8);
         emit(&mut l, "br label %{}", &u8[][copy(bdone)]);
         begin_block(&mut l, bdef);
-        l.calls.push(copy("rt_store_sized"));
-        ssig := set_get(&l.sigs, "rt_store_sized");
-        if (ssig != 0) && (ssig % 4 == 1) && (ssig / 4 == 3) {
-            emit(&mut l, "call i64 @\"rt_store_sized\"(i64 {}, i64 {}, i64 {})", &u8[][a, v, w]);
-        } else {
-            emit(&mut l, "call {i64, i64} @\"rt_store_sized\"(i64 {}, i64 {}, i64 {}, i64 0, i64 0, i64 0)", &u8[][a, v, w]);
-        }
+        rt_call_void(&mut l, "rt_store_sized", &u8[][a, v, w]);
         emit(&mut l, "br label %{}", &u8[][copy(bdone)]);
         begin_block(&mut l, bdone);
         set_reg(&mut l, "rax", "0");
@@ -5063,9 +5074,8 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
                 wrong := fresh_block(&mut l);
                 emit(&mut l, "br i1 {}, label %{}, label %{}", &u8[][ok, copy(good), copy(wrong)]);
                 begin_block(&mut l, wrong);
-                l.calls.push(copy("rt_fail"));
                 site_hint(&mut l);
-                emit(&mut l, "call {i64, i64} @\"rt_fail\"(i64 1, i64 {}, i64 {}, i64 0, i64 0, i64 0)", &u8[][idx, copy(l.elen[k][..])]);
+                rt_call_void(&mut l, "rt_fail", &u8[][copy("1"), idx, copy(l.elen[k][..])]);
                 emit(&mut l, "unreachable", &u8[][]);
                 begin_block(&mut l, good);
             }
@@ -7060,10 +7070,9 @@ fn signatures(facts: &Facts, taken: &Set, bad_sigs: &Set) -> Set {
     for i in facts.items.len() {
         f := &facts.items[i];
         if (f.kind == FACT_IMPORTED_SIGNATURE) && !set_has(&own, f.fn) && (f.a != 0) {
-            // The low 32 bits are the sig_code; above them the defining run's reference mask. A
-            // runtime function the front end calls (native.grl `invoke`) is recorded once per call
-            // site with the words that site passed: the declaration takes the most words and result
-            // words any of them says, so no call drops a word another passes.
+            // The low 32 bits are the sig_code; above them the defining run's reference mask. If
+            // multiple interfaces record the same symbol, keep the widest parameter/result count so
+            // no call drops a word.
             mut code := f.a & 4294967295;
             had := set_get(&out, f.fn);
             if had != 0 {
@@ -9862,6 +9871,7 @@ fn merge_failures(body: &[u8]) -> u8[] {
     mut c_site := u8[][];
     mut c_args := u8[][][];
     mut c_dbg := u8[][];
+    mut c_ret := u8[][];
     rt_word := ", ptr getelementptr (i8, ptr @\"rt_state\", i64 3440), align 8";
     for i in n {
         line := &lines[i];
@@ -9884,12 +9894,21 @@ fn merge_failures(body: &[u8]) -> u8[] {
             call = sub(call, eqat + 3, call.len());
         }
         mut which := 2;
+        mut ret_ty := u8[];
         for k in 2 {
-            mut head := copy("call {i64, i64} @\"");
-            put(&mut head, callees[k]);
-            put(&mut head, "\"(");
-            if starts(call, head) {
+            mut head2 := copy("call {i64, i64} @\"");
+            put(&mut head2, callees[k]);
+            put(&mut head2, "\"(");
+            if starts(call, head2) {
                 which = k;
+                ret_ty = copy("{i64, i64}");
+            }
+            mut head1 := copy("call i64 @\"");
+            put(&mut head1, callees[k]);
+            put(&mut head1, "\"(");
+            if starts(call, head1) {
+                which = k;
+                ret_ty = copy("i64");
             }
         }
         if (which == 2) || !starts(lines[j + 1], "unreachable") {
@@ -9980,19 +9999,22 @@ fn merge_failures(body: &[u8]) -> u8[] {
         c_site.push(sub(sl, 10, siteend));
         c_args.push(args);
         c_dbg.push(dbg);
+        c_ret.push(ret_ty);
     }
-    // A callee with two or more failures, all with the same number of arguments, is merged.
+    // A callee with two or more failures, all with the same signature, is merged.
     mut merge := u64[0, 0];
     for k in 2 {
         mut count := 0;
         mut words := 99;
+        mut rty := u8[];
         mut same := true;
         for x in c_callee.len() {
             if c_callee[x] == k {
                 count += 1;
                 if words == 99 {
                     words = c_args[x].len();
-                } else if words != c_args[x].len() {
+                    rty = copy(c_ret[x]);
+                } else if (words != c_args[x].len()) || !eq(rty, c_ret[x]) {
                     same = false;
                 }
             }
@@ -10024,7 +10046,9 @@ fn merge_failures(body: &[u8]) -> u8[] {
         }
         if alone[i] != 0 {
             x := alone[i] - 1;
-            put(&mut out, "call {i64, i64} @\"");
+            put(&mut out, "call ");
+            put(&mut out, c_ret[x]);
+            put(&mut out, " @\"");
             put(&mut out, callees[c_callee[x]]);
             put(&mut out, "\"(");
             for w in c_args[x].len() {
@@ -10110,7 +10134,9 @@ fn merge_failures(body: &[u8]) -> u8[] {
         put(&mut out, ".s");
         put(&mut out, rt_word);
         put(&mut out, c_dbg[first]);
-        put(&mut out, "\ncall {i64, i64} @\"");
+        put(&mut out, "\ncall ");
+        put(&mut out, c_ret[first]);
+        put(&mut out, " @\"");
         put(&mut out, name);
         put(&mut out, "\"(");
         for w in c_args[first].len() {
@@ -15203,6 +15229,12 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
             } else if f.a > 6 {
                 sig_names.push(copy(f.fn));
                 sig_codes.push(f.a * 4 + 2);
+            } else {
+                code := set_get(&l.sigs, f.fn);
+                if code != 0 {
+                    sig_names.push(copy(f.fn));
+                    sig_codes.push((code / 4) * 4 + 2);
+                }
             }
         }
     }
