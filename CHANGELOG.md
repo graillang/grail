@@ -2,8 +2,9 @@
 
 - A generic function no longer needs a caller to expose an independent
   effect violation, such as creating a vector under `$no_alloc`, calling
-  `panic` under `$no_panic` or sleeping under `$no_block`. Effects of type
-  arguments, including callback invocations and drops, are still checked
+  `panic` under `$no_panic`, sleeping under `$no_block` or dropping a
+  concrete guard with an allocating destructor under `$no_alloc`. Effects
+  of type arguments, including callback invocations and drops, are checked
   separately for each specialization. Interfaces still publish only the
   template’s declared bounds.
 

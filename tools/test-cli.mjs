@@ -1336,21 +1336,21 @@ const fast = ['--interval', '40', '--debounce', '60'];
     assert.match(dyn.stdout + dyn.stderr, /the drop of a `dyn Speak` value, whose implementations this module cannot see: `Speak` is public/, dyn.stdout + dyn.stderr); checks++;
   }
 }
-// An imported generic is checked where it is instantiated. Reuse the same store: a
-// destructor edit alone must invalidate the client, and reversing it must suffice.
+// A generic's T-dependent cleanup is checked where it is instantiated. Reuse the same
+// store: a destructor edit alone must invalidate the client, and reversing it must suffice.
 {
   const dir = join(work, 'effect-words');
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store'), GRAIL_FN_CACHE: '1' };
   writeFileSync(join(dir, 'client.grl'), `use provider;
-$no_alloc fn client() -> u64 { provider::wrap(7) }
+$no_alloc fn client() -> u64 { provider::wrap(provider::Guard { id: 1 }) }
 fn main() -> u64 { client() }
 `);
   for (const cmd of ['check', 'build']) {
     for (const [claim, alloc] of [[false, false], [false, true], [true, true], [false, false]]) {
       writeFileSync(join(dir, 'provider.grl'), `module provider;
-struct Guard { id: u64 }
+pub struct Guard { pub id: u64 }
 impl Drop for Guard { fn drop(&mut self) { ${alloc ? 'mut v := u64[]; v.push(1);' : ''} } }
-${claim ? '$no_alloc ' : ''}pub fn wrap<T>(x: T) -> T { g := Guard { id: 1 }; x }
+${claim ? '$no_alloc ' : ''}pub fn wrap<T>(x: T) -> u64 { 7 }
 `);
       const r = spawnSync(grail, [cmd, '--json', '--cache', '--module-root', '.', 'client.grl'], { cwd: dir, encoding: 'utf8', env });
       assert.equal(r.status, Number(alloc), r.stdout + r.stderr);
@@ -1358,8 +1358,8 @@ ${claim ? '$no_alloc ' : ''}pub fn wrap<T>(x: T) -> T { g := Guard { id: 1 }; x 
         const errors = JSON.parse(r.stdout.trim().split('\n').at(-1)).diagnostics.filter(d => d.severity === 'error');
         assert.equal(errors.length, 1, r.stdout);
         assert.match(errors[0].file, claim ? /provider\.iface:provider::wrap$/ : /client\.grl$/);
-        assert.match(errors[0].message, /wrap<u64> -> drop glue .* -> drop ->/);
-        assert.match(errors[0].help.join(' '), claim ? /client -> wrap<u64>/ : /inferred/);
+        assert.match(errors[0].message, /wrap<Guard> -> drop glue .* -> drop ->/);
+        assert.match(errors[0].help.join(' '), claim ? /client -> wrap<Guard>/ : /inferred/);
       }
       checks++;
     }

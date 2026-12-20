@@ -1420,7 +1420,7 @@ struct C {
     fx_any: u64,
     fx_cur: u64,
     // The validation replay's partial record is not an emitted body. In particular it must
-    // not turn on recording of indirect calls, drop glue or worker obligations via fx_cur.
+    // not turn on recording of indirect calls, erased cleanup or worker obligations via fx_cur.
     fx_template: u64,
     fx_syms: u8[][],
     // An open-addressed index over `fx_syms` (`index_add`), so a symbol's record is found in constant
@@ -10906,6 +10906,21 @@ fn drop_ref_name(c: &mut C, ty: u64) -> u8[] {
     c.fn_rec = rec;
     return name;
 }
+// Callers have already checked concrete_type. The glue of a closed record is fixed,
+// including a zero-field guard with Drop. An erased callable in a replay is not: the
+// actual environment and its cleanup bounds are only known in the specialisation.
+fn fx_records_drop(c: &mut C, ty: u64) -> bool {
+    return (c.fx_cur != 0) || ((c.fx_template != 0) && (ty_kind(&mut c, ty) == 8)
+        && !closure_env_record(&mut c, ty) && !unboxed_erasure(&mut c, ty, true));
+}
+fn drop_target_out(c: &mut C, ty: u64, sym: &[u8]) {
+    if (c.fx_template != 0) && fx_records_drop(&mut c, ty) {
+        fx_record_edge(&mut c, c.fx_template, sym, 0);
+        call_accounted_out(&mut c, sym);
+    } else {
+        call_out(&mut c, sym);
+    }
+}
 // A call to a type's drop helper: the `Drop` reached through the compiler's glue is a real edge.
 fn drop_call_out(c: &mut C, ty: u64) {
     // A framed record's words belong to a frame or to the place that holds them: nothing to free.
@@ -10916,11 +10931,11 @@ fn drop_call_out(c: &mut C, ty: u64) {
             return;
         }
         // A framed value's words are where it is held, so it is dropped in place.
-        call_out(&mut c, drop_in_place_ref(&mut c, ty));
+        drop_target_out(&mut c, ty, drop_in_place_ref(&mut c, ty));
         return;
     }
     name := drop_ref_name(&mut c, ty);
-    call_out(&mut c, name);
+    drop_target_out(&mut c, ty, name);
     return;
 }
 fn drop_call_check(c: &mut C, ty: u64) {
@@ -11005,7 +11020,7 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
         // In --check mode no assembly is written: keep drop/borrow/effect/generic-Drop facts and
         // skip emitting labels, stack-slot compares, and drop symbol hashing when effects are off.
         if concrete_type(&mut c, ty) {
-            if (c.fx_cur != 0) && !covered {
+            if !covered && fx_records_drop(&mut c, ty) {
                 drop_call_out(&mut c, ty);
             } else {
                 drop_call_check(&mut c, ty);
@@ -11044,7 +11059,7 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
             if covered {
                 call_accounted_out(&mut c, dsym);
             } else {
-                call_out(&mut c, dsym);
+                drop_target_out(&mut c, ty, dsym);
             }
         }
         c.mir_cov -= 1;
@@ -23884,7 +23899,7 @@ fn record_destructure(c: &mut C) {
             if !c_lay && needs_drop(&mut c, fty) {
                 if c.check_only != 0 {
                     if concrete_type(&mut c, fty) {
-                        if c.fx_cur != 0 {
+                        if fx_records_drop(&mut c, fty) {
                             drop_call_out(&mut c, fty);
                         } else {
                             drop_call_check(&mut c, fty);
@@ -43837,9 +43852,12 @@ fn fx_template_runtime(name: &[u8]) -> bool {
 fn fx_edge(c: &mut C, name: &[u8], proved: u64) {
     mut cur := c.fx_cur;
     if cur == 0 {
-        if (c.fx_template == 0) || ((proved != 8) && !fx_template_runtime(name)) { return; }
+        if (c.fx_template == 0) || !fx_template_runtime(name) { return; }
         cur = c.fx_template;
     }
+    fx_record_edge(&mut c, cur, name, proved);
+}
+fn fx_record_edge(c: &mut C, cur: u64, name: &[u8], proved: u64) {
     ab_charge(&mut c, AB_EFFECTS, 1);
     c.fx_edge_from.push(cur - 1);
     // Effect edges must match the body labels before darwin_line prefixes bare calls.
@@ -55695,7 +55713,7 @@ fn emit_resolved_call(
         if (c.fx_template != 0) && (types == 0) && (contract == 0) {
             // This direct callee is fixed. Its body counts, but entry checks (bit 8) are
             // deferred: only specialisation runs the caller's refinement prover.
-            fx_edge(&mut c, callee, 8);
+            fx_record_edge(&mut c, c.fx_template, callee, 8);
             call_accounted_out(&mut c, callee);
         } else if (proved != 0) && (dyn_entry == 0) && (contract == 0) && (c.verify_facts == 0) {
             call_proved_out(&mut c, callee);
