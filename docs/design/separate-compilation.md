@@ -1297,20 +1297,35 @@ The LLVM lifter types a body by its signature fact (its argument words, and two 
 it returns a pair), so `bytes::load_u64` is `define i64 comptime f_bytes_load_u64(i64, i64)`. A run that
 calls it from another module had no fact for it and declared the uniform six-words-in,
 two-words-out form: the call links (the registers are the same) but LLVM, ThinLTO included, never
-inlines a call whose type differs from the definition's, so no cross-module call was ever inlined
-in a release build. The defining run now records what its lowering defined every lifted body with
-(`llvm::Lowered.sig_names`/`sig_codes`, after the address-taken and wrong-fact exclusions) in a
-`signatures` record of its interface (tag 22; for the runtime, in `runtime.facts`), written again
-after lowering; a run that reads it declares and calls those bodies with exactly that type
-(`fact_imported_signature`). Like the effect facts, the record is not surface: a body edit that
-changes a code reruns nothing, and a stale code only costs the inline, since every form is the same
-calls at the machine level. Interface format 13.
+inlines a call whose type differs from the definition's. The defining run now records the final
+signature codes (`llvm::Lowered.sig_names`/`sig_codes`, after the address-taken and wrong-fact
+exclusions) in the interface's `signatures` record (tag 22; `runtime.facts` for the runtime).
+It includes the stack-argument count for a body that stayed native with more than six argument
+words. Importers use `fact_imported_signature` to declare and call those bodies. This is
+code-generation data, not an extra obligation in the public source signature.
 
-`tools/release-signature-test.mjs` is the guard: it builds std-heavy programs per module with
-`--release` and fails on any declaration that disagrees with another module's definition (51
-declarations across hashmap, json, strings, iterchain and bintrees). Measured, release, callgrind:
-`bench/hashmap.grl` 803.5M -> 742.2M instructions; a loop over `bytes::load_u64` 46.1M -> 33.9M;
-xxhash with `read64` through `load_u64` 1.200G -> 1.121G.
+**Custom LLVM builds:** a check-only interface can establish types without carrying the final
+calling convention. In the x86-64 lifter a missing signature for a call with more than six
+argument *words* can keep the whole caller in assembly, not just lose an inline. A consumer
+that uses only `.ll` can therefore miss a body entirely. Build providers before consumers.
+Write the final interface from the lowering invocation, for example for a named provider:
+
+```sh
+grail --backend=llvm --range-facts --use interfaces --separate \
+  --emit-interface interfaces --no-entry many.s many.grl
+```
+
+Pass the same `--use interfaces` to its consumers. Parallelize unrelated modules, not the
+write of a provider's interface against a read by its consumer. Cache the final interface
+with its matching code and compiler; don't substitute an earlier check-only artifact. To
+trace a refusal, set `GRAIL_LLVM_WHY` to the lowered caller symbol, not the source spelling.
+This describes the assembly lifter (`--backend=llvm`), not `--backend=mir-llvm`.
+
+`tools/interface-test.mjs` checks both a lifted caller and its eight-word call, since a
+missing body can elude a comparison of declarations. `tools/release-signature-test.mjs`
+checks declarations against definitions in std-heavy `--release` builds. Original release
+measurements with callgrind: `bench/hashmap.grl` 803.5M -> 742.2M instructions; a loop over
+`bytes::load_u64` 46.1M -> 33.9M; xxhash with `read64` through `load_u64` 1.200G -> 1.121G.
 
 ### The frame constant, which was a latent miscompile
 

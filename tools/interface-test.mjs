@@ -958,6 +958,31 @@ function report(label, detail) {
   console.log(`interface: ${label}: ${detail}`);
 }
 
+// A check-only interface is not enough for an x86-64 call with arguments on the stack.
+// Verify that the *caller* lifts after a separate LLVM build, not just that a link succeeds.
+if (target === 'x86_64') {
+  const dir = join(work, 'stack-args');
+  const cache = join(dir, 'interfaces');
+  mkdirSync(cache, { recursive: true });
+  function lower(name, source) {
+    const file = join(dir, `${name}.grl`);
+    writeFileSync(file, `module ${name};\n${source}\n`);
+    const result = compile([file], join(dir, name), ['--backend=llvm', '--range-facts',
+      '--use', cache, '--separate', '--emit-interface', cache, '--no-entry']);
+    assert.equal(result.status, 0, `${name}: ${result.output}`);
+    return readFileSync(`${result.asm}.ll`, 'utf8');
+  }
+  const provider = lower('many', `pub fn sum(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64 {
+    a ^ b ^ c ^ d ^ e ^ f ^ g ^ h
+  }`);
+  const caller = lower('wrapper', `use many;
+    pub fn first(x: u64) -> u64 { many::sum(x, 2, 3, 4, 5, 6, 7, 8) }`);
+  assert.match(provider, /^define .*@"f_4_many_sum"\(/m);
+  assert.match(caller, /^define .*@"f_7_wrapper_first"\(/m);
+  assert.match(caller, /call i64 @"f_4_many_sum"\((?:i64 [^,]+, ){7}i64 [^)]+\)/);
+  report('post-lift signatures', 'cross-module stack arguments kept in LLVM');
+}
+
 const leaked = proveLeakage();
 report('no body, local or synthetic declaration in an interface', `${leaked} interfaces checked`);
 
