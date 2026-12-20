@@ -135,9 +135,8 @@ character for `E2 82` followed by `A`, not three.
 {{example:utf8}}
 
 The Grail and Rust versions answer the same questions with the same numbers; two differences are
-Grail's. `text.chars()` copies the bytes it walks, because an `iter::Iter<T>` carries no lifetime
-and so cannot hold a borrow of the argument - Rust's `chars()` borrows the `str` and allocates
-nothing. And a decoded code point is a `char` all the way through, where Rust casts to `u32` to print
+Grail's. `text.chars()` copies the bytes it walks, because its return type, `iter::Iter<char>`, names
+no borrow of the text. Rust's `chars()` borrows the `str` and allocates nothing. And a decoded code point is a `char` all the way through, where Rust casts to `u32` to print
 it.
 
 **Try it:** add a five-byte sequence such as `F8 88 80 80 80` to `bad` and watch the replacement

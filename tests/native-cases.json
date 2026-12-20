@@ -6882,6 +6882,67 @@
     "stdout": "1\n2\n3\n6\n3\n6\n"
   },
   {
+    "name": "iter-erasure-generic-and-erased-source",
+    "source": "use iter;\nfn as_stream<I: iter::Iterator<Item = u64>>(items: I) -> iter::Iter<u64> {\n    items.skip(1).map(|x| x * 2).erased()\n}\nfn main() {\n    mut src := as_stream(1..6);\n    println(src.next() ?? 0);\n    println(src.take(2).sum());\n    step := iter::from_fn(|| -> u64? Some(7));\n    it := step.map(|x| x + 1).filter(|x| x > 0).take(3).skip(1)\n        .filter_map(|x| -> u64? Some(x + 1)).enumerate();\n    for (i, n) in it { println(\"{} {}\", i, n); }\n}\n",
+    "stdout": "4\n14\n0 9\n1 9\n"
+  },
+  {
+    "name": "iter-erasure-adapters-no-alloc",
+    "source": "use iter;\n$no_alloc\nfn prefix(it: iter::Iter<u64>) -> iter::Take<iter::Skip<iter::Iter<u64>>> {\n    it.skip(1).take(2)\n}\n$no_alloc\nfn adapt(it: iter::Iter<u64>) {\n    // Building the chain must not invoke the source or box any of the adapters.\n    chain := it.map(|x| x + 1).filter(|x| x > 0).take(3).skip(1)\n        .filter_map(|x| -> u64? Some(x)).enumerate();\n    chain.drop();\n}\nfn main() {\n    adapt(iter::from_fn(|| -> u64? Some(3)));\n    println(prefix((1..6).erased()).sum());\n}\n",
+    "stdout": "5\n"
+  },
+  {
+    "name": "iter-erasure-explicit-box",
+    "source": "use iter;\n$no_alloc\nfn boxed() -> iter::Iter<u64> { (1..3).erased() }\nfn main() { println(boxed().count()); }\n",
+    "reject": true,
+    "diagnostic": "performs a heap allocation"
+  },
+  {
+    "name": "iter-erasure-named-borrow-and-collect",
+    "source": "use hashmap;\nuse iter;\nfn names<a>(m: &a [string: u64]) -> iter::Iter<&a string> {\n    m.keys().take(2).erased()\n}\nfn main() {\n    mut m: [string: u64] = [\"a\": 1, \"b\": 2];\n    lengths := names(&m).map(|key| key.len()).erased().take(2).collect();\n    m.insert(\"c\", 3);\n    println(lengths);\n    println(m.len());\n}\n",
+    "stdout": "[1, 1]\n3\n"
+  },
+  {
+    "name": "iter-erasure-unrelated-owned-return",
+    "source": "use hashmap;\nuse iter;\nfn get() -> iter::Iter<u64> {\n    m: [string: u64] = [\"a\": 1, \"b\": 2];\n    n := m.keys().map(|key| key.len()).erased().sum();\n    (0..n).erased()\n}\nfn main() { println(get().count()); }\n",
+    "stdout": "2\n"
+  },
+  {
+    "name": "iter-erasure-borrowed-callback",
+    "source": "use iter;\nfn main() {\n    mut seen := 0;\n    it := (1..4).map([&mut seen] |x| { seen += 1; x }).erased().take(2);\n    println(it.sum());\n    println(seen);\n}\n",
+    "stdout": "3\n2\n"
+  },
+  {
+    "name": "iter-erasure-callback-exclusive",
+    "source": "use iter;\nfn main() {\n    mut seen := 0;\n    it := (1..4).map([&mut seen] |x| { seen += 1; x }).erased().take(2);\n    println(seen);\n    println(it.sum());\n}\n",
+    "reject": true,
+    "diagnostic": "`seen` is borrowed exclusively"
+  },
+  {
+    "name": "iter-erasure-repeated-wrapping-blocks-write",
+    "source": "use hashmap;\nuse iter;\nfn main() {\n    mut m: [string: u64] = [\"a\": 1];\n    it := m.keys().map(|key| key.len()).erased().take(1).erased();\n    m.insert(\"b\", 2);\n    println(it.sum());\n}\n",
+    "reject": true,
+    "diagnostic": "borrow conflicts with active access"
+  },
+  {
+    "name": "iter-erasure-repeated-wrapping-cannot-escape",
+    "source": "use hashmap;\nuse iter;\nfn escape() -> iter::Iter<u64> {\n    m: [string: u64] = [\"a\": 1];\n    m.keys().map(|key| key.len()).erased().take(1).erased()\n}\nfn main() { println(escape().sum()); }\n",
+    "reject": true,
+    "diagnostic": "returned borrow escapes its declared input lifetime"
+  },
+  {
+    "name": "iter-erasure-callback-cannot-escape",
+    "source": "use iter;\nfn escape() -> iter::Iter<u64> {\n    mut seen := 0;\n    (1..3).map([&mut seen] |x| { seen += 1; x }).erased()\n}\nfn main() { println(escape().sum()); }\n",
+    "reject": true,
+    "diagnostic": "returned borrow escapes its declared input lifetime"
+  },
+  {
+    "name": "iter-erasure-step-cannot-escape",
+    "source": "use hashmap;\nuse iter;\nfn step() -> ^FnMut() -> u64? {\n    m: [string: u64] = [\"abc\": 1];\n    it := m.keys().map(|key| key.len()).erased();\n    it.step\n}\nfn main() { mut f := step(); println(f() ?? 0); }\n",
+    "reject": true,
+    "diagnostic": "returned borrow escapes its declared input lifetime"
+  },
+  {
     "name": "iter-numeric-chains-no-alloc",
     "source": "use iter;\n$no_alloc\nfn sum_squares<I: iter::Iterator<Item = u64>>(it: I) -> u64 {\n    it.map(|x| x * x).sum()\n}\nfn total<I: iter::Iterator<Item = u64>>(it: I) -> u64 { it.sum() }\nfn main() {\n    println(sum_squares(1..=3));\n    println(total((1..5).rev()));\n    println((0..0).product());\n    println(i64[-1, 3].into_iter().map(|x| x * 2).product());\n    println(f64[1.0, 2.5].into_iter().filter(|x| x.* > 0.0).sum());\n}\n",
     "stdout": "14\n10\n1\n-12\n3.5\n"
@@ -19440,8 +19501,8 @@
   },
   {
     "name": "iter-hidden-borrow-not-sent-to-job",
-    "note": "Q8 (a)/(b): an Iter mapped over an erased `iter::Iter` of references (`refs(&v)`, a closure over `v`) holds v's loan by flow and its `step` field is a bare `FnMut`, so it is not Send and cannot ride into a job (stands in for `thread::spawn`, which takes the same `FnMut<Owned, Send>`)",
-    "source": "use pool;\nuse iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn main() {\n    v := u64[1, 2, 3];\n    it := refs(&v).map(|x: &u64| -> u64 x.* * 2);\n    j := pool::spawn(|| -> u64 { mut s := 0; while let Some(x) = it.next() { s += x; } return s; });\n    println(j.join());\n}\n",
+    "note": "Mapping references to values and erasing the chain keeps the loan. The boxed `step` is not Send, so the iterator cannot move into a job.",
+    "source": "use pool;\nuse iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn main() {\n    v := u64[1, 2, 3];\n    it := refs(&v).map(|x: &u64| -> u64 x.* * 2).erased();\n    j := pool::spawn(|| -> u64 { mut s := 0; while let Some(x) = it.next() { s += x; } return s; });\n    println(j.join());\n}\n",
     "reject": true,
     "diagnostic": "cannot transfer closure capture `it`",
     "modules": [
@@ -19452,14 +19513,14 @@
   {
     "name": "iter-hidden-borrow-not-a-task-item",
     "note": "...nor be handed to a task",
-    "source": "use iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: [copy i, copy v] || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn total(it: iter::Iter<u64>, unused: u64) -> u64 { mut s := 0; for x in it { s += x; } return s; }\nfn body(sc: &Scope, base: u64) -> u64 {\n    v := u64[1, 2, 3];\n    it := refs(&v).map([copy base] |x: &u64| -> u64 x.* + base);\n    t := sc.spawn([move it, copy base] || total(it, base));\n    return t.join();\n}\nfn main() { println(task_scope(|sc| body(sc, 10))); }\n",
+    "source": "use iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: [copy i, copy v] || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn total(it: iter::Iter<u64>, unused: u64) -> u64 { mut s := 0; for x in it { s += x; } return s; }\nfn body(sc: &Scope, base: u64) -> u64 {\n    v := u64[1, 2, 3];\n    it := refs(&v).map([copy base] |x: &u64| -> u64 x.* + base).erased();\n    t := sc.spawn([move it, copy base] || total(it, base));\n    return t.join();\n}\nfn main() { println(task_scope(|sc| body(sc, 10))); }\n",
     "reject": true,
     "diagnostic": "cannot transfer task capture `it`: a closure whose type does not say what it captured"
   },
   {
     "name": "iter-hidden-borrow-not-returned",
-    "note": "...nor be returned past the vector it borrows: call_bonds bonded the mapped Iter to `refs(&v)`'s loans",
-    "source": "use iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn doubled() -> iter::Iter<u64> {\n    v := u64[1, 2, 3];\n    return refs(&v).map(|x: &u64| -> u64 x.* * 2);\n}\nfn main() { for x in doubled() { println(x); } }\n",
+    "note": "...nor be returned past the vector it borrows, even though the erased item type is `u64`",
+    "source": "use iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn doubled() -> iter::Iter<u64> {\n    v := u64[1, 2, 3];\n    return refs(&v).map(|x: &u64| -> u64 x.* * 2).erased();\n}\nfn main() { for x in doubled() { println(x); } }\n",
     "reject": true,
     "diagnostic": "returned borrow escapes its declared input lifetime"
   },
@@ -19479,14 +19540,14 @@
   {
     "name": "iter-hidden-borrow-not-owned",
     "note": "a record with a bare closure field is not `Owned`: `Owned` is the only way across a lifetime boundary",
-    "source": "use iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn keep<T: Owned>(t: T) -> u64 { return 1; }\nfn main() { v := u64[1, 2]; it := refs(&v).map(|x: &u64| -> u64 x.*); println(keep(it)); }\n",
+    "source": "use iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn keep<T: Owned>(t: T) -> u64 { return 1; }\nfn main() { v := u64[1, 2]; it := refs(&v).map(|x: &u64| -> u64 x.*).erased(); println(keep(it)); }\n",
     "reject": true,
     "diagnostic": "type does not satisfy Owned: iter::Iter<u64> holds a closure whose type does not say it is `Owned`"
   },
   {
     "name": "iter-hidden-borrow-not-send",
     "note": "...nor Send",
-    "source": "use iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn keep<T: Send>(t: T) -> u64 { return 1; }\nfn main() { v := u64[1, 2]; it := refs(&v).map(|x: &u64| -> u64 x.*); println(keep(it)); }\n",
+    "source": "use iter;\nfn refs<a>(v: &a u64[]) -> iter::Iter<&a u64> {\n    mut i := 0;\n    return iter::Iter { step: || -> (&a u64)? {\n        if i < v.len() {\n            p := i;\n            i = i + 1;\n            return Some(&v[p]);\n        }\n        return None;\n    } };\n}\nfn keep<T: Send>(t: T) -> u64 { return 1; }\nfn main() { v := u64[1, 2]; it := refs(&v).map(|x: &u64| -> u64 x.*).erased(); println(keep(it)); }\n",
     "reject": true,
     "diagnostic": "type does not satisfy Send: iter::Iter<u64>"
   },

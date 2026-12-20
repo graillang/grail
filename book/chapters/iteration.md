@@ -33,23 +33,19 @@ With `use iter;`, each adapter wraps its source and pulls items only as needed:
 `enumerate` and `zip` wrap one iterator in another; `collect` pulls everything into a vector.
 A range value is a concrete `iter::Range` over `u64`, not a boxed closure. Any adapter chain
 can sit in a `for`.
-`iter::Iterator` is the unified interface behind them (`type Item; fn next(&mut self) -> Self::Item?`),
-providing zero-cost default adapters and consumers (`map`, `filter`, `take`, `skip`, `enumerate`,
-`zip`, `chain`, `fold`, `for_each`, `collect`, `count`, `any`, `all`, `find`, and more):
-implement `Iterator` once for your own type and you automatically get the full zero-cost adapter
-chain as well as generic `I: iter::Iterator` support. Each adapter is a method, so a chain reads
-left to right: `v.into_iter().filter(|x| x > 1).map(|x| x * 2).collect()`; `count()` and
-`fold(init, f)` consume one.
+`iter::Iterator` supplies the adapters and consumers. Implement this interface for your type
+by defining `Item` and `next`. You can then pass it to generic code taking `I: iter::Iterator`. A chain reads left to right:
+`v.into_iter().filter(|x| x > 1).map(|x| x * 2).collect()`. Like `collect()`, `count()` and
+`fold(init, f)` consume the iterator.
 The closures passed to adapters are `FnMut`, so they may update what they capture: `|x| { seen += 1; x * 2 }`
 counts into the caller's `seen`.
 
 With `use iter;`, `v.iter()` is a method of every vector, view (`&T[]`) and
 slice (`&[T]`). It yields references into the collection, as Rust's `iter()` does. `v`
 is only borrowed, so it is still usable afterwards, and it stays borrowed while the chain or any
-item from it is in use (pushing to `v` meanwhile is refused). Its chain is the typed one (`map`,
-`filter`, `take`, `enumerate`, `fold`, `collect`, `count`, `any`, `all`, `find`): each adapter is a
-type of its own, so `v.iter().filter(..).map(..).fold(..)` is one loop over the vector with every
-callback a direct call. `filter` over reference items hands its predicate a reference to each item,
+item from it is in use (pushing to `v` meanwhile is refused). Each adapter has a
+concrete type of its own, so `v.iter().filter(..).map(..).fold(..)` can run as one loop over
+the vector with direct calls to the callbacks. `filter` over reference items hands its predicate a reference to each item,
 as Rust does, so it takes `&&T`: a comparison reads through both by itself (`filter(|x| x > 4)`),
 arithmetic needs `x.*.*` (or the inner reference copied out, `r := x.*`). `collect` after it is a vector
 of references, and after a `map` to values a vector of values:
@@ -79,11 +75,32 @@ buffer in place. Generic code can ask for `I: iter::Iterator + iter::Reversible`
 
 `sum()` and `product()` work on iterators of `u64`, `i64`, `f32` and `f64`, even after a
 chain of adapters: `(1..=3).map(|x| x * x).sum()` is `14`. These are methods of
-`iter::Totals<N>`; they fold from zero and one respectively. Use `iter::from_fn` for a
-type-erased `iter::Iter<T>` when a field or other boundary needs one.
+`iter::Totals<N>`; they fold from zero and one respectively.
 
-`map` from reference items to owned ones works too: `v.iter().map(|x| x.* * 2)`
-still reads `v`, so `v` stays borrowed until it is done - as in Rust, a
-generic function's result keeps the borrows of its arguments' type parameters. The same
-holds for any closure whose type returns a reference: `Fn() -> &a T` keeps what it captured
-borrowed for lifetime `a`.
+## When you need one iterator type
+
+A range and a filtered range have different types. If a field or return value must hold either,
+use `.erased()` to move the iterator into a boxed step function:
+
+```grl
+use iter;
+
+fn numbers(evens: bool) -> iter::Iter<u64> {
+    if evens { return (1..10).filter(|n| n.* % 2 == 0).erased(); }
+    (1..10).erased()
+}
+
+fn main() { println(numbers(true).take(2).sum()); } // 6
+```
+
+`erased()` allocates the box without pulling an item. Each `next()` on `iter::Iter<T>` calls
+that step function indirectly. `take(2)` still builds a concrete `iter::Take<iter::Iter<u64>>`,
+not another box. The same holds for `map`, `filter`, `filter_map`, `skip` and `enumerate`.
+If you need an `Iter` again, call `.erased()` **after** the last adapter. If you already have a
+step function instead of an iterator, `iter::from_fn` boxes it directly.
+
+Erasing the type does not end a borrow. In
+`v.iter().map(|x| x.* * 2).erased()` the items are numbers, but the step function still reads
+`v`. You cannot return that iterator from a function that owns `v`, or push to `v` while the
+iterator is live. To keep the numbers alone, collect them into a vector. Collecting references
+instead keeps the source borrowed.

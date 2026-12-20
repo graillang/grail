@@ -276,7 +276,7 @@ Any function with a matching signature can be passed where a callback is expecte
 
 The stdlib callbacks that run on your thread, one call at a time — the vector methods `map`,
 `filter`, `filter_map`, `flat_map`, `fold`, `reduce`, `any`, `all`, `count`, `find`, `position`,
-`for_each`, `sort_by` and `sort_by_key`, the iterator adapters on `iter::Iter`, an option's `map`
+`for_each`, `sort_by` and `sort_by_key`, the iterator adapters on `iter::Iterator`, an option's `map`
 and the second callback of `pool::join` — take `FnMut`, so a comparator or predicate may write what
 it captured, and the caller sees the writes:
 

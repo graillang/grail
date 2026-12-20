@@ -2,19 +2,15 @@ module iter;
 
 use core;
 
-// Lazy iteration. `Iter<T>` is a type-erased closure iterator (for `from_fn`, `dyn Iterator`, or
-// storing heterogeneous iterators in a field). Typed adapters (`SliceIter`, `Map`, `Filter`,
-// `FilterMap`, `FlatMap`, `Take`, `Skip`, `TakeWhile`, `SkipWhile`, `StepBy`, `Enumerate`, `Zip`,
-// `Chain`) compose with zero heap allocation and full specialization via default methods on
-// `interface Iterator`.
+// A type-erased iterator. `from_fn` boxes a step function; `it.erased()` boxes an
+// existing iterator. Adapters over either one are ordinary concrete types again.
 pub struct Iter<T> {
     pub step: ^FnMut() -> T?
 }
 
-// The iterator interface: anything with a `next` that yields its items (Rust's Iterator). Generic
-// code takes `I: iter::Iterator` and names the item type `I::Item`. Every forward adapter and consumer is
-// defined once here as a zero-cost default method returning a concrete generic struct over `Self`,
-// and `for x in it` / `for x in &mut it` work on any `impl iter::Iterator` directly.
+// Generic code takes `I: iter::Iterator` and names the item type `I::Item`. Implement
+// `next` to use `for x in it` / `for x in &mut it` and the default adapters. They
+// store the source and callbacks directly, even when `Self` is already an `Iter`.
 pub interface Iterator {
     type Item;
     fn next(&mut self) -> Self::Item?;
@@ -31,6 +27,13 @@ pub interface Iterator {
             acc = f(acc, x);
         }
         acc
+    }
+
+    // Box this chain once when a field or return type needs `Iter`. Calling `next` then
+    // goes through `step`; the box keeps the iterator's loans, not just its items' loans.
+    fn erased(self) -> Iter<Self::Item> {
+        mut it := self;
+        Iter { step: ^[move it] || -> Self::Item? it.next() }
     }
 
     fn map<U, F: FnMut<keep>(Self::Item) -> U>(self, f: F) -> Map<Self, U, F> {
@@ -178,39 +181,8 @@ impl<T> Iterator for Iter<T> {
     }
 }
 
-impl<T> Iter<T> {
-    // Erased adapters: the trait default would return the concrete adapter type (`Map<Iter<T>, ..>`),
-    // but a chain on `Iter` must stay an `Iter`, so the borrow it hides stays hidden in the value
-    // rather than in its type. Each one builds the concrete adapter (whose `next` is the single
-    // implementation of the operation) and erases its type once.
-    pub fn map<U, F: FnMut<keep>(T) -> U>(self, f: F) -> Iter<U> {
-        mut m := Map<Iter<T>, U, F> { it: self, f };
-        Iter { step: ^[move m] || -> U? m.next() }
-    }
-    pub fn filter<F: FnMut<keep>(&T) -> bool>(self, keep: F) -> Iter<T> {
-        mut m := Filter<Iter<T>, F> { it: self, keep };
-        Iter { step: ^[move m] || -> T? m.next() }
-    }
-    pub fn take(self, n: u64) -> Iter<T> {
-        mut m := Take<Iter<T>> { it: self, left: n };
-        Iter { step: ^[move m] || -> T? m.next() }
-    }
-    pub fn enumerate(self) -> Iter<(u64, T)> {
-        mut m := Enumerate<Iter<T>> { it: self, at: 0 };
-        Iter { step: ^[move m] || -> (u64, T)? m.next() }
-    }
-    pub fn skip(self, n: u64) -> Iter<T> {
-        mut m := Skip<Iter<T>> { it: self, skip: n };
-        Iter { step: ^[move m] || -> T? m.next() }
-    }
-    pub fn filter_map<U, F: FnMut<keep>(T) -> U?>(self, f: F) -> Iter<U> {
-        mut m := FilterMap<Iter<T>, U, F> { it: self, f };
-        Iter { step: ^[move m] || -> U? m.next() }
-    }
-}
-
-// An iterator from any closure that yields the next item: the way a module outside `iter` makes its
-// own iterable (a map's keys, a file's lines), so every iterator behaves the same in a `for` header.
+// Start an erased iterator with a step function. Its captures must be owned or
+// borrowed for a lifetime in the result type (as in a map's `keys`).
 pub fn from_fn<T>(step: FnMut<keep, Owned>() -> T?) -> Iter<T> {
     Iter { step: ^step }
 }
