@@ -978,7 +978,7 @@ struct C {
     // Slots holding the address of array storage nothing is bound to yet (a literal's, a copy's).
     array_fresh: u64[],
     // site_pos's position cache (file, byte offset, line, column).
-    // `comptime for f in fields(T)` bindings in scope, innermost last: name, decl, field index.
+    // `@for f in fields(T)` bindings in scope, innermost last: name, decl, field index.
     ct_loop_names: u8[][],
     ct_loop_owners: u64[],
     ct_loop_index: u64[],
@@ -36135,13 +36135,6 @@ fn ct_operand(c: &mut C) -> CVal {
     if (k == 1) && is_at(&mut c, here, "comptime") {
         fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@` before the expression");
     }
-    if (k == 1) && (c.ct_loop_names.len() != 0) && is_at(&mut c, here + 1, ".") && is_at(&mut c, here + 2, "get")
-        && is_at(&mut c, here + 3, "(") && (find_local(&mut c, tok_text(&mut c, here)) == 0) {
-        cb := ct_loop_binding(&mut c, tok_text(&mut c, here));
-        if cb != 0 {
-            fail(&mut c, "`f.get(x)` was removed in 0.10.0: write `x.@f`");
-        }
-    }
     if (k == 1) && (c.ct.active != 0) {
         name := tok_text(&mut c, here);
         idx := ct_local(&mut c, name);
@@ -36318,14 +36311,12 @@ fn ct_operand(c: &mut C) -> CVal {
             loop_name := tok_text(&mut c, c.pos);
             b := ct_loop_binding(&mut c, loop_name);
             if b != 0 {
-                advance(&mut c);
-                advance(&mut c);
-                what := ident(&mut c);
+                what := descriptor_property(&mut c);
                 if same(what, "name") && (c.ct.active != 0) {
                     return ct_bytes(&mut c, 3, ct_loop_field_name(&mut c, b));
                 }
                 if !same(what, "index") {
-                    fail(&mut c, "in a compile-time condition a field from comptime for has .index");
+                    fail(&mut c, "in a compile-time condition an @for descriptor has .index");
                 }
                 return ct_val(c.ct_loop_index[b - 1], 0);
             }
@@ -37781,7 +37772,7 @@ fn ct_construct(c: &mut C) -> CVal {
     if drop_type(&mut c, ty) != 0 { ct_refuse(&mut c); }
     return ct_object(&mut c, ty, data);
 }
-// `f.get(x)` in compile-time evaluation: the field `f` names, read out of the record value `x`.
+// Project an element or field (including `x.@f`) during compile-time evaluation.
 fn ct_project(c: &mut C, initial: CVal) -> CVal {
     mut v := initial;
     while (v.ty == 2) || (v.ty == 3) || (ty_kind(&mut c, v.ty) == 6) || (ty_kind(&mut c, v.ty) == 8) {
@@ -37933,11 +37924,10 @@ fn path_cat(x: &[u8], y: &[u8]) -> u8[] {
     push_bytes(&mut out, y);
     return out;
 }
-// `comptime for f in fields(T) { ... }` / `comptime for v in variants(E) { ... }`: the block is
+// `@for f in fields(T) { ... }` / `@for v in variants(E) { ... }`: the block is
 // compiled once per field (or variant), in declaration order, with `f` a compile-time value:
-// `f.name` is its name as a string, `f.index` its position, and `f.get(x)` the field itself (the
-// legacy `x.@f` spelling is still accepted). Each copy is type-checked with that
-// field's type, so the body may do what the field's type allows. In a generic function checked
+// `f.name` is its name as a string, `f.index` its position, and `x.@f` the field itself.
+// Each copy is type-checked with that field's type. In a generic function checked
 // before it is instantiated, `T` has no fields yet: the block is checked in each specialisation.
 // Use one sequence of owner-checked descriptors for lowering (0), interpretation
 // (1) and effect certification (2). Never manufacture a field name for lookup.
@@ -38019,7 +38009,17 @@ fn ct_for(c: &mut C, mode: u64) -> CVal {
     c.pos = close + 1;
     return result;
 }
-// The `comptime for` binding named `name`, innermost first: index + 1, or 0.
+// Read descriptor metadata in either the interpreter or the ordinary expression parser.
+// A reflected field is a place on the record (`x.@f`), not a call on the descriptor.
+fn descriptor_property(c: &mut C) -> u8[] {
+    if is_at(&mut c, c.pos + 2, "get") && is_at(&mut c, c.pos + 3, "(") {
+        fail(&mut c, "`f.get(x)` was removed in 0.10.0: write `x.@f`");
+    }
+    advance(&mut c);
+    advance(&mut c);
+    return ident(&mut c);
+}
+// The `@for` binding named `name`, innermost first: index + 1, or 0.
 fn ct_loop_binding(c: &mut C, name: &[u8]) -> u64 {
     mut i := c.ct_loop_names.len();
     while i > 0 {
@@ -41283,7 +41283,7 @@ fn ref_strict_form(c: &mut C) -> u64 {
 // the type would otherwise spell by hand. There is no macro system: the compiler renders fixed Grail
 // source for the derives that were asked for, appends it to the file's own text and lets the
 // ordinary parser read it, so the generated methods are checked, borrowed and dropped exactly like
-// hand-written ones. What makes them field-wise is the `comptime for` over the type's fields, which
+// hand-written ones. What makes them field-wise is the `@for` over the type's fields, which
 // the generated source carries.
 //
 // The implementations are the standard library's own interfaces - `ops::Eq`, `order::Ord`,
@@ -50386,7 +50386,7 @@ struct FieldStep {
     packed: u64,
     done: u64
 }
-// One projection step (`x.f` or a descriptor `f.get(x)`): the shared lowering for reads,
+// One projection step (`x.f` or a reflected field `x.@f`): the shared lowering for reads,
 // references (`address` 1/2) and assignment places (`address` 3). `next_dot` is whether the
 // projection is followed by another `.` accessor.
 fn field_step(c: &mut C, base_in: Val, ty_in: u64, via_in: u64, packed_in: u64, descriptor: u64, f: &[u8], field_at: u64, address: u64, next_dot: bool) -> FieldStep {
@@ -50607,26 +50607,6 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
     }
     observe(&mut c, t);
     return val(t, ty);
-}
-// `f . get (` where `f` is a descriptor bound by an enclosing `comptime for`.
-fn descriptor_get_ahead(c: &mut C) -> bool {
-    if (kind(&mut c) != 1) || (c.ct_loop_names.len() == 0) {
-        return false;
-    }
-    if !is_at(&mut c, c.pos + 1, ".") || !is_at(&mut c, c.pos + 2, "get") || !is_at(&mut c, c.pos + 3, "(") {
-        return false;
-    }
-    name := tok_text(&mut c, c.pos);
-    if find_local(&mut c, name) != 0 {
-        return false;
-    }
-    return ct_loop_binding(&mut c, name) != 0;
-}
-// The base value `x` of `f.get(x)`: a simple binding keeps its place (with the mutability
-// rule a `&mut` or assignment owes); anything else is an expression evaluated to a value.
-fn descriptor_get(c: &mut C, address: u64) -> Val {
-    fail(&mut c, "`f.get(x)` was removed in 0.10.0: write `x.@f`");
-    return val(0, 0);
 }
 fn place(c: &mut C, write: u64, slot: u64) -> Val {
     name := ident(&mut c);
@@ -71257,9 +71237,6 @@ fn reference_borrow(c: &mut C, write: u64, expected: u64) -> Val {
             return static_literal_string_ref(&mut c);
         }
     }
-    if descriptor_get_ahead(&mut c) {
-        return descriptor_get(&mut c, 1 + write);
-    }
     if !borrow_place_ahead(&mut c) {
         return borrow_temporary(&mut c, write, expected);
     }
@@ -72842,20 +72819,11 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
     if (k == 64) && is_at(&mut c, c.pos + 1, "embed") {
         return embed_file(&mut c);
     }
-    if (k == 1) && (c.ct_loop_names.len() != 0) && is_at(&mut c, c.pos + 1, ".") && is_at(&mut c, c.pos + 2, "get")
-        && is_at(&mut c, c.pos + 3, "(") && (find_local(&mut c, tok_text(&mut c, c.pos)) == 0) {
-        cb := ct_loop_binding(&mut c, tok_text(&mut c, c.pos));
-        if cb != 0 {
-            return descriptor_get(&mut c, 0);
-        }
-    }
     if (k == 1) && (c.ct_loop_names.len() != 0) && (next_kind(&mut c) == 46) {
         loop_name := tok_text(&mut c, c.pos);
         b := ct_loop_binding(&mut c, loop_name);
         if b != 0 {
-            advance(&mut c);
-            advance(&mut c);
-            what := ident(&mut c);
+            what := descriptor_property(&mut c);
             if same(what, "name") {
                 field_name := ct_loop_field_name(&mut c, b);
                 return string_from_bytes(&mut c, &field_name);
@@ -72863,7 +72831,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             if same(what, "index") {
                 return val(imm(&mut c, c.ct_loop_index[b - 1]), int_type(&mut c, 64, 0));
             }
-            fail(&mut c, "a field from comptime for has .name, .index and .get(x)");
+            fail(&mut c, "an @for descriptor has .name and .index; project a field with `x.@f`");
         }
     }
     if (k == 64) || ((k == 1) && is(&mut c, "comptime")) {
@@ -79545,49 +79513,6 @@ fn index_assignment(c: &mut C) {
     c.pv_element = old_element;
     return;
 }
-fn descriptor_get_assign_ahead(c: &mut C) -> bool {
-    if !descriptor_get_ahead(&mut c) {
-        return false;
-    }
-    mut q := c.pos + 3;
-    mut depth: u64 = 0;
-    while kind_at(&mut c, q) != 0 {
-        kk := kind_at(&mut c, q);
-        if (kk == 40) || (kk == 91) || (kk == 123) {
-            depth += 1;
-        }
-        if (kk == 41) || (kk == 93) || (kk == 125) {
-            depth -= 1;
-            if depth == 0 {
-                q += 1;
-                break;
-            }
-        }
-        q += 1;
-    }
-    return is_assign_kind(kind_at(&mut c, q));
-}
-// `f.get(x) = v` / `f.get(x) op= v`: the same store `x.field = v` lowers to, through the
-// descriptor projection's place.
-fn descriptor_get_assignment(c: &mut C) {
-    start := c.pos;
-    c.ref_assign_d = 0;
-    c.ref_assign_k = 0;
-    c.ref_assign_target = 1;
-    a := descriptor_get(&mut c, 3);
-    c.ref_assign_target = 0;
-    target := a.t;
-    fieldty := ty_arg(&mut c, a.ty);
-    d := c.ref_assign_d;
-    k := c.ref_assign_k;
-    base_ty := c.ref_assign_rty;
-    mut fname := u8[];
-    if d != 0 {
-        fname = c.fields[c.decls[d - 1].first + k].name.copy();
-    }
-    assignment_tail(&mut c, 0, 0, base_ty, target, u64[1, fieldty, d, k, c.ref_assign_base, base_ty], fname, base_ty, 0, 0, 0, 0, 0, start);
-    return;
-}
 fn assignment_ahead(c: &mut C) -> bool {
     if kind(&mut c) != 1 {
         return false;
@@ -83397,10 +83322,6 @@ fn statement_body(c: &mut C) {
         if is_box_deref {
             release_temporary(&mut c, rt);
         }
-        return;
-    }
-    if descriptor_get_assign_ahead(&mut c) {
-        descriptor_get_assignment(&mut c);
         return;
     }
     if assignment_ahead(&mut c) {

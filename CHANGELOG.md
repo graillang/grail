@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Reflection:** Reads, borrows and assignments using the removed `f.get(x)` projection
+  share the same diagnostic. Unknown descriptor properties now suggest `.name`, `.index`
+  and `x.@f` instead of recommending the removed call.
+
 - **Bench rename:** `bench/strings.grl` and its C/C++/Rust/Go/Zig twins are now `bench/text.*`:
   the old name shadowed the standard `strings` module for any multi-file program built out
   of `bench/` (the scheduler bench failed to compile). The rivals runner also builds Go
@@ -59,7 +63,9 @@
 - **Round 2 hard removal (for 0.10.0):** the `comptime` keyword spellings, `<const N: T>`,
   `f.get(x)` and `@`-attribute spellings are deleted. Each fails with an error naming its
   replacement (`@if`/`@for`/`@assert`/`@embed`, `<@N: T>`, `x.@f`, `$name`); the word `comptime`
-  stays reserved so the error fires cleanly. `grail fmt --migrate` rewrites all four token-safely.
+  stays reserved so the error fires cleanly. `grail fmt --migrate` rewrites attributes,
+  `comptime` forms and value parameters. Change descriptor calls `f.get(x)` to `x.@f` by hand;
+  leave ordinary `.get` methods alone.
   `bindgen` emits `$packed`/`$c`/`$align`, and the cli prescan drops its legacy branches.
 - **Round 2 Atomic inline:** `Atomic<T>` is inline storage the size of `T` (plain and framable,
   no heap cell and no leak on drop); assigning one copies the current bit pattern. `chan`/`rc`
