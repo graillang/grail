@@ -25,16 +25,17 @@ as a `u8[]` moves out of the element, whose record is then freed.
 
 ## Adapters
 
-The `iter` module chains work lazily over an `Iter<T>` - a closure that yields the next item:
+With `use iter;`, each adapter wraps its source and pulls items only as needed:
 
 {{example:iterator-adapters}}
 
 `(lo..hi)` counts, `v.into_iter()` moves the elements out of a vector, and `map`, `filter`, `take`,
 `enumerate` and `zip` wrap one iterator in another; `collect` pulls everything into a vector.
-`Iter<T>` is itself an iterator by the protocol above, so any adapter chain can sit in a `for`.
+A range value is a concrete `iter::Range` over `u64`, not a boxed closure. Any adapter chain
+can sit in a `for`.
 `iter::Iterator` is the unified interface behind them (`type Item; fn next(&mut self) -> Self::Item?`),
 providing zero-cost default adapters and consumers (`map`, `filter`, `take`, `skip`, `enumerate`,
-`zip`, `chain`, `fold`, `for_each`, `collect`, `count`, `any`, `all`, `find`, `sum`, and more):
+`zip`, `chain`, `fold`, `for_each`, `collect`, `count`, `any`, `all`, `find`, and more):
 implement `Iterator` once for your own type and you automatically get the full zero-cost adapter
 chain as well as generic `I: iter::Iterator` support. Each adapter is a method, so a chain reads
 left to right: `v.into_iter().filter(|x| x > 1).map(|x| x * 2).collect()`; `count()` and
@@ -64,9 +65,22 @@ doubled := v.iter().filter(|x|x > 4).map(|x| x.* * 2).collect();
 come from `use iter;`. The consuming iterator, `IntoIter<T>`, reverses the buffer in place once
 so that popping each item visits the original order. Breaking early drops the remaining items.
 A chain like `v.into_iter().map(|n| n * 2).fold(0, |a, n| a + n)` needs no heap allocation.
-`it.rev()` yields the remaining items in reverse order. On `IntoIter` this is in-place; the
-`Iterator` default collects a finite source into a buffer before it can return the last item.
-Use `iter::from_fn` for a type-erased source when that is what a field or other boundary needs.
+
+`rev()` changes direction over the remaining items without allocating. On ranges and
+borrowed slices it switches ends in constant time. On `IntoIter` it reverses the remaining
+buffer in place. Generic code can ask for `I: iter::Iterator + iter::Reversible`.
+
+- To call `f` from the end, write `v.iter().rev().map(f)`. Taking just one item reads
+  only the last element and calls `f` once.
+- To call `f` forwards and reverse its **results**, write
+  `v.iter().map(f).collect().into_iter().rev()`. The explicit `collect()` buffers every
+  result, so the source must be finite. `map(f).rev()` is rejected rather than choosing
+  an order or silently allocating.
+
+`sum()` and `product()` work on iterators of `u64`, `i64`, `f32` and `f64`, even after a
+chain of adapters: `(1..=3).map(|x| x * x).sum()` is `14`. These are methods of
+`iter::Totals<N>`; they fold from zero and one respectively. Use `iter::from_fn` for a
+type-erased `iter::Iter<T>` when a field or other boundary needs one.
 
 `map` from reference items to owned ones works too: `v.iter().map(|x| x.* * 2)`
 still reads `v`, so `v` stays borrowed until it is done - as in Rust, a

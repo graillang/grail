@@ -1335,7 +1335,13 @@ fn main() {
     values** such as `(0..n).count()`. A `for i in 0..n` loop needs neither.
     `v.into_iter()` consumes the vector and returns a concrete `iter::IntoIter<T>`. It reverses the
     buffer in place and pops in original order. No callback is boxed, even on early exit. Unconsumed
-    elements still belong to the iterator and drop with it.
+    elements still belong to the iterator and drop with it. Range values are concrete
+    `iter::Range` iterators over `u64` (including `u64::MAX` as an inclusive endpoint).
+    On ranges and the iterators from `iter()` and `into_iter()`, `rev()` reverses what
+    remains without allocating (`iter::Reversible`, `fn rev(self) -> Self`). Forward-only
+    sources must be explicitly buffered: `it.collect().into_iter().rev()`.
+    Iterators of `u64`, `i64`, `f32` or `f64` support `sum()` and `product()` via
+    `iter::Totals<N>` (empty identities zero and one).
   - `use strings;` for `s.trim()`, `use math;` for `x.sin()`, `use pool;` for `v.par_map(f)`.
     In contrast, `[K: V]` and `$derive(...)` bring in the code they lower to, not a general
     import of those modules. For example, a map's own `get` needs no `use hashmap;`.

@@ -45,11 +45,14 @@ are inferred, and an explicit `$no_alloc` boundary checks the **whole** chain,
 including callbacks. An erased source can participate in the same chain; don't
 box every source just to give a function a shorter return type.
 
+`rev()` changes direction over the remaining items without allocating.
+`v.iter().rev().take(1)` reads only the last element; a pointer vector would
+make that innocent-looking operation proportional to the entire input.
 `v.into_iter().rev().map(f)` reuses the vector allocation and calls `f` in
-reverse order as elements are requested. `v.into_iter().map(f).rev()` runs
-`f` forwards and buffers the results before yielding any. Never commute these
-operations automatically: observable effects, when work happens, and whether
-an infinite input terminates can all change.
+reverse order as elements are requested. To call `f` forwards and then reverse
+its results, write `v.into_iter().map(f).collect().into_iter().rev()`.
+The explicit `collect()` matters: a forward-only source may never finish.
+Never commute the operations automatically; callback order is observable.
 
 ## Account for each exit
 

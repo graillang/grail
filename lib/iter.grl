@@ -12,7 +12,7 @@ pub struct Iter<T> {
 }
 
 // The iterator interface: anything with a `next` that yields its items (Rust's Iterator). Generic
-// code takes `I: iter::Iterator` and names the item type `I::Item`. Every adapter and consumer is
+// code takes `I: iter::Iterator` and names the item type `I::Item`. Every forward adapter and consumer is
 // defined once here as a zero-cost default method returning a concrete generic struct over `Self`,
 // and `for x in it` / `for x in &mut it` work on any `impl iter::Iterator` directly.
 pub interface Iterator {
@@ -89,11 +89,6 @@ pub interface Iterator {
             out.push(x);
         }
         out
-    }
-
-    // A forward-only source must finish before we can pop its last item.
-    fn rev(self) -> IntoIter<Self::Item> {
-        IntoIter { remaining: self.collect() }
     }
 
     fn count(self) -> u64 {
@@ -220,49 +215,68 @@ pub fn from_fn<T>(step: FnMut<keep, Owned>() -> T?) -> Iter<T> {
     Iter { step: ^step }
 }
 
-// lo, lo+1, ..., hi-1. Legacy alias for the range expression `lo..hi`, which is the composable
-// spelling: `for i in lo..hi`, `(lo..hi).map(f)`, `(lo..hi).filter(p)`.
-pub fn upto(lo: u64, hi: u64) -> Iter<u64> {
-    mut i := lo;
-    Iter { step: ^[copy i, copy hi] || -> u64? {
-        if i >= hi {
-            return None;
-        }
-        v := i;
-        i += 1;
-        Some(v)
-    } }
+// Changing direction is a separate capability from stepping forward. A forward-only
+// iterator must be collected explicitly before it can be traversed backwards.
+pub interface Reversible {
+    fn rev(self) -> Self;
 }
 
-// lo, lo+1, ..., hi. Legacy alias for the inclusive range expression `lo..=hi`.
-pub fn upto_inclusive(lo: u64, hi: u64) -> Iter<u64> {
-    mut i := lo;
-    mut done := lo > hi;
-    Iter { step: ^[copy i, copy hi, copy done] || -> u64? {
-        if done {
+// Closed bounds let an inclusive range end at u64::MAX. `lo > hi` means exhausted.
+pub struct Range {
+    lo: u64,
+    hi: u64,
+    backwards: bool
+}
+pub fn upto(lo: u64, hi: u64) -> Range {
+    if lo >= hi {
+        return upto_inclusive(1, 0);
+    }
+    upto_inclusive(lo, hi - 1)
+}
+pub fn upto_inclusive(lo: u64, hi: u64) -> Range {
+    Range { lo, hi, backwards: false }
+}
+impl Reversible for Range {
+    fn rev(self) -> Range {
+        mut it := self;
+        it.backwards = !it.backwards;
+        it
+    }
+}
+impl Iterator for Range {
+    type Item = u64;
+    fn next(&mut self) -> u64? {
+        lo := self.lo;
+        hi := self.hi;
+        if lo > hi {
             return None;
         }
-        v := i;
-        if i == hi {
-            done = true;
-        } else {
-            i += 1;
+        if lo == hi {
+            self.lo = 1;
+            self.hi = 0;
+            return Some(lo);
         }
-        Some(v)
-    } }
+        if self.backwards {
+            self.hi = hi - 1;
+            return Some(hi);
+        }
+        self.lo = lo + 1;
+        Some(lo)
+    }
 }
-
 
 // ---- Zero-cost typed adapters ------------------------------------------------------------------
 // Each adapter is a concrete struct holding its upstream iterator and callback by its concrete
 // closure type (`F: FnMut(..)`). All adapter and consumer methods come from `interface Iterator`
 // once, with zero per-adapter boilerplate; `SliceIter`, `Map`, `Filter`, `FilterMap`, `Take`,
-// `Skip`, and `Enumerate` override `fold` (and `collect`/`count` on `SliceIter`) for internal
+// `Skip`, and `Enumerate` override `fold` (and `count` on `SliceIter`) for internal
 // iteration speed.
 
 pub struct SliceIter<a, T> {
-    pub v: &a [T],
-    pub at: u64
+    v: &a [T],
+    at: u64,
+    end: u64,
+    backwards: bool
 }
 // The vector itself owns the unconsumed suffix, so abandoning a chain drops
 // exactly the remaining items. No box, erased callback or second allocation.
@@ -274,6 +288,8 @@ impl<T> Iterator for IntoIter<T> {
     fn next(&mut self) -> T? {
         self.remaining.pop()
     }
+}
+impl<T> Reversible for IntoIter<T> {
     // We already own a buffer. Reverse just the unconsumed items in place.
     fn rev(self) -> IntoIter<T> {
         mut it := self;
@@ -288,48 +304,56 @@ impl<T> T[] {
         IntoIter { remaining }
     }
     pub fn iter<a>(&a self) -> SliceIter<a, T> {
-        SliceIter { v: self[..], at: 0 }
+        SliceIter { v: self[..], at: 0, end: self.len(), backwards: false }
     }
 }
 impl<T> [T] {
     pub fn iter<a>(&a self) -> SliceIter<a, T> {
-        SliceIter { v: self, at: 0 }
+        SliceIter { v: self, at: 0, end: self.len(), backwards: false }
+    }
+}
+impl<a, T> Reversible for SliceIter<a, T> {
+    fn rev(self) -> SliceIter<a, T> {
+        mut it := self;
+        it.backwards = !it.backwards;
+        it
     }
 }
 impl<a, T> Iterator for SliceIter<a, T> {
     type Item = (&a T);
     fn next(&mut self) -> (&a T)? {
-        if self.at < self.v.len() {
-            p := self.at;
-            self.at = p + 1;
-            return Some(&self.v[p]);
+        if self.at >= self.end {
+            return None;
         }
-        None
+        if self.backwards {
+            self.end -= 1;
+            return Some(&self.v[self.end]);
+        }
+        p := self.at;
+        self.at = p + 1;
+        Some(&self.v[p])
     }
     fn fold<A, G: FnMut(A, &a T) -> A>(self, init: A, g: G) -> A {
         mut acc := init;
         mut f := g;
         v := self.v;
         mut i := self.at;
-        n := v.len();
-        while i < n {
-            acc = f(acc, &v[i]);
-            i += 1;
+        mut n := self.end;
+        if self.backwards {
+            while i < n {
+                n -= 1;
+                acc = f(acc, &v[n]);
+            }
+        } else {
+            while i < n {
+                acc = f(acc, &v[i]);
+                i += 1;
+            }
         }
         acc
     }
-    fn collect(self) -> (&a T)[] {
-        v := self.v;
-        mut out: (&a T)[] = [];
-        mut i := self.at;
-        while i < v.len() {
-            out.push(&v[i]);
-            i += 1;
-        }
-        out
-    }
     fn count(self) -> u64 {
-        self.v.len() - self.at
+        self.end - self.at
     }
 }
 
@@ -613,36 +637,25 @@ pub fn fold_all<I: Iterator, A, F: FnMut(A, I::Item) -> A>(it: I, init: A, f: F)
     it.fold(init, f)
 }
 
-// Numeric terminals use the same folding path for erased and owned sources.
-impl Iter<u64> {
-    pub fn sum(self) -> u64 { self.fold(0, |a, x| a + x) }
-    pub fn product(self) -> u64 { self.fold(1, |a, x| a * x) }
+// Numeric terminals belong to the item type, not the representation of the source.
+// Blanket impls also cover a user-defined Iterator or any concrete adapter chain.
+pub interface Totals<N> {
+    fn sum(self) -> N;
+    fn product(self) -> N;
 }
-impl IntoIter<u64> {
-    pub fn sum(self) -> u64 { self.fold(0, |a, x| a + x) }
-    pub fn product(self) -> u64 { self.fold(1, |a, x| a * x) }
+impl<I: Iterator<Item = u64>> Totals<u64> for I {
+    fn sum(self) -> u64 { self.fold(0, |a, x| a + x) }
+    fn product(self) -> u64 { self.fold(1, |a, x| a * x) }
 }
-impl Iter<i64> {
-    pub fn sum(self) -> i64 { self.fold(0i64, |a, x| a + x) }
-    pub fn product(self) -> i64 { self.fold(1i64, |a, x| a * x) }
+impl<I: Iterator<Item = i64>> Totals<i64> for I {
+    fn sum(self) -> i64 { self.fold(0i64, |a, x| a + x) }
+    fn product(self) -> i64 { self.fold(1i64, |a, x| a * x) }
 }
-impl IntoIter<i64> {
-    pub fn sum(self) -> i64 { self.fold(0i64, |a, x| a + x) }
-    pub fn product(self) -> i64 { self.fold(1i64, |a, x| a * x) }
+impl<I: Iterator<Item = f32>> Totals<f32> for I {
+    fn sum(self) -> f32 { self.fold(0.0f32, |a, x| a + x) }
+    fn product(self) -> f32 { self.fold(1.0f32, |a, x| a * x) }
 }
-impl Iter<f32> {
-    pub fn sum(self) -> f32 { self.fold(0.0f32, |a, x| a + x) }
-    pub fn product(self) -> f32 { self.fold(1.0f32, |a, x| a * x) }
-}
-impl IntoIter<f32> {
-    pub fn sum(self) -> f32 { self.fold(0.0f32, |a, x| a + x) }
-    pub fn product(self) -> f32 { self.fold(1.0f32, |a, x| a * x) }
-}
-impl Iter<f64> {
-    pub fn sum(self) -> f64 { self.fold(0.0, |a, x| a + x) }
-    pub fn product(self) -> f64 { self.fold(1.0, |a, x| a * x) }
-}
-impl IntoIter<f64> {
-    pub fn sum(self) -> f64 { self.fold(0.0, |a, x| a + x) }
-    pub fn product(self) -> f64 { self.fold(1.0, |a, x| a * x) }
+impl<I: Iterator<Item = f64>> Totals<f64> for I {
+    fn sum(self) -> f64 { self.fold(0.0, |a, x| a + x) }
+    fn product(self) -> f64 { self.fold(1.0, |a, x| a * x) }
 }

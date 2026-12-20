@@ -26,8 +26,12 @@
 - A proved index now covers `&bytes[i]` as well as `bytes[i]` in `$no_panic`
   code. An unproved index or a length change still requires a checked access.
 
-- `Iterator.rev()` now works on concrete adapters as well as erased iterators.
-  It returns an `IntoIter` and reuses the owned buffer for `v.into_iter().rev()`.
+- **Iteration:** range values now produce a concrete `iter::Range`, not a boxed
+  `Iter<u64>`. `rev()` changes direction without allocating on ranges, borrowed
+  slices and consuming vector iterators. Require `iter::Reversible` in generic
+  code; to buffer a forward-only source explicitly, write `it.collect().into_iter().rev()`.
+  Numeric `sum()` and `product()` now work through adapters and on user-defined
+  iterators, not just two specific kinds of source.
 
 - **File errors:** a late close error is now reported by `fs::read` and by the
   directory-open check on Unix. An earlier read failure still wins. `File.close`
