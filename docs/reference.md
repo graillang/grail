@@ -1356,6 +1356,12 @@ fn main() {
     sources must be explicitly buffered: `it.collect().into_iter().rev()`.
     Iterators of `u64`, `i64`, `f32` or `f64` support `sum()` and `product()` via
     `iter::Totals<N>` (empty identities zero and one).
+    Lazy adapters such as `map`, `filter` and `take` return concrete types on **every**
+    source, even `iter::Iter<T>` from `from_fn`. Let the chain's type be inferred. If an
+    API needs `iter::Iter<U>` (for example to unify different pipelines), use
+    `source.map(f).take(n).erased()` at that boundary. This boxes a step closure; it is
+    not a promise of one allocation. It neither extends a borrow nor grants `Owned` or
+    `Send`. Adapting the result again is concrete; don't erase between stages.
   - `use strings;` for `s.trim()`, `use math;` for `x.sin()`, `use pool;` for `v.par_map(f)`.
     In contrast, `[K: V]` and `$derive(...)` bring in the code they lower to, not a general
     import of those modules. For example, a map's own `get` needs no `use hashmap;`.

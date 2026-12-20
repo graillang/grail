@@ -585,16 +585,16 @@ adapters of `lib/iter.grl` (`map`, `filter`, `flat_map`, `filter_map` as methods
 before. Cases `closure-owned-*`.
 
 **Limit found while enforcing it on a field.** Typing `Iter<T>`'s own field `step: FnMut<Owned>`
-refuses `iter::map` itself: its step closure captures the source `Iter<(&a T)>` and yields `U`, so
-`a` is in no part of the closure's type. That borrow is kept today by loan flow (a generic call's
-result keeps its arguments' loans, `may_hide_borrow`), not by the type. So the non-parameter default
+would refuse `Iterator.erased()` on a source carrying a hidden loan. A step over borrowed
+elements may produce a number: the region occurs nowhere in the step's result. That borrow
+must be kept by loan flow, not just by the type. So the non-parameter default
 `Owned` cannot be enforced on fields as stated: either such a field names the region
 (`Iter<a, T>`), or the rule counts a capture whose type is an aggregate holding the loan as
 flow-tracked. **Decided (director, 2026-11-16):** neither `Iter<a, T>` nor a weaker `Owned`. The rule:
 **a value's hidden borrows are carried by loan flow and by its type not being `Owned`; `Owned` is
 the only way to cross a lifetime boundary.** `Iter<T>`'s field stays a bare `FnMut`. Its soundness
-rests on (a) loan flow - `iter::map(src, f)`'s result is bonded to `src`'s loans by `call_bonds`,
-because `src` is a non-closure argument - and (b) a record with a non-`Owned` closure field is
+rests on (a) loan flow across the concrete adapters, stored callbacks and `.erased()` itself,
+and (b) a record with a non-`Owned` closure field is
 itself not `Owned` (`owned_walk`) and not `Send`/`Share` (denial code 12). Pinned by the cases
 `iter-hidden-borrow-*`: such an Iter cannot ride into a job or a task, be returned past the vector,
 be kept across a push, or satisfy `T: Owned` / `T: Send`; consumed locally it is fine.

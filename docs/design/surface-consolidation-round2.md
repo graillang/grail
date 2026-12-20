@@ -314,7 +314,7 @@ language gets a worse surface faster.
 | `for i in n`, `.Variant` shorthand, `loop` break-value | Dominant sugar; churn exceeds gain (audit §2) |
 | `$pure` | Conjunction (`$deterministic+$no_block+$no_suspend+$no_host`) **plus** signature restrictions the conjunction cannot express (D7) |
 | Float `pow`/`powi`, scalar `min`/`max`/`clamp` | No `**` twin for floats; stated contracts, §3 B2 |
-| `Iter<T>` inherent adapter block | **Reverses audit D1.** `lib/iter.grl:181` comment: trait defaults return concrete `Map<Iter<T>,…>`; the inherent methods return erased `Iter<U>`. That return-type erasure is unique value — deleting the block changes every `from_fn` chain's type. ~5 lines of erasure over one adapter impl, not 21 duplicated operations |
+| `Iter<T>` inherent adapter block | **Superseded.** Its distinct erased result is now requested explicitly with `Iterator.erased()`. The old block silently re-boxed each step after `from_fn`; it has been removed. |
 
 Already landed since the audit (verified at HEAD, no action): eager `vecs` chain shadows
 gone (`lib/vecs.grl` keeps bulk ops + `into_iter` only, header comment says so);
@@ -455,7 +455,7 @@ never text substitution (§6.2 phase 0). Dialectic closed.
   `compiler/machine.grl:732`, `lib/chan.grl:239`, `lib/rc.grl:213`.
 - Float statics refused: `compiler/native.grl:39321,39706`. `unsafe` value form:
   `compiler/native.grl:72790`.
-- `Iter` erasure: `lib/iter.grl:174–196`. Hard-error precedent: `compiler/native.grl:28642`.
+- `Iter` erasure: `Iterator.erased()` in `lib/iter.grl`. Hard-error precedent: `compiler/native.grl:28642`.
 - Pre-1.0 break allowance / 1.0 freeze: `docs/stability.md` §1. Raw strings:
   `docs/reference.md:86`, `compiler/lexer.grl:808`. Downstream `@if` example:
   agent `borg/src/bin/borg_main.grl:2612`; generated `@assert` abundance `src/gpu_layout.grl`.

@@ -151,6 +151,10 @@ bounds alone fix the 2x; the 114x needs the adapters to be types. Both are propo
 
 ## 5. Step 2c, built: typed adapters - and where the 1.2x stands
 
+This section records the original experiment, not current API names. Today `Iterator`
+provides the same concrete adapters for all sources. Use `.erased()` only at a boundary
+requiring `Iter<T>`; see the [iteration chapter](../../book/chapters/iteration.md).
+
 `lib/iter.grl`: `VecIter<T>` (a vector reversed once in place, popped), `Map<I, U, F>` (the item type
 `U` is a parameter so the next adapter's callback is typed by it - there is no projection syntax for
 `<Map<..> as Iterator>::Item`), `Filter<I, F>` (item `I::Item`), each with `next`, `map`, `filter` and
