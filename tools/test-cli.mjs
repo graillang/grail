@@ -1912,6 +1912,7 @@ fn main() {
     const r = run([...flags, unsafe], work, false);
     assert.equal(r.status, 1, `${target}: ${r.stdout}${r.stderr}`);
     assert.match(r.stdout + r.stderr, /warning\[W0003\]/);
+    assert.match(r.stdout + r.stderr, /check at .*\.grl:1:36/);
     checks++;
   }
 }
@@ -1965,7 +1966,9 @@ pub fn worker() -> u64 {
     assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
     assert.match(rejected.stdout + rejected.stderr, /error\[E6203\].*linear value/);
   }
-  assert.equal(diag().code, 'E6203');
+  const nested = diag();
+  assert.equal(nested.code, 'E6203');
+  assert.match(nested.help.join(' '), /panic at .*leaf\.grl:1:\d+/);
   leaf('u64[7][i]');
   const warned = build();
   assert.equal(warned.status, 0, warned.stdout + warned.stderr);
@@ -1976,9 +1979,28 @@ pub fn worker() -> u64 {
   const soft = diag();
   assert.equal(soft.code, 'W0003');
   assert.equal(soft.severity, 'warning');
+  assert.match(soft.file, /helper\.grl$/);
+  assert.match(soft.help.join(' '), /check at .*leaf\.grl:1:\d+/);
+  assert.match(soft.help.join(' '), /`lease` is still owned/);
   provider('1');
   assert.equal(build('--deny-warnings').status, 0);
   for (const code of ['E6203', 'W0003']) assert.ok(run(['explain', code]).stdout.startsWith(`${code}: `));
+  checks++;
+}
+
+// Already unwinding: a second propagation could hide the original failure.
+{
+  const name = join(work, 'defer-help.grl');
+  writeFileSync(name, `fn g() -> u64? { return None; }
+fn f() -> u64? {
+    defer { x := g()?; }
+    return Some(1);
+}
+fn main() { f(); }
+`);
+  const error = run(['check', name], work, false);
+  assert.equal(error.status, 1);
+  assert.match(error.stdout + error.stderr, /explicitly after the work block.*errdefer/);
   checks++;
 }
 

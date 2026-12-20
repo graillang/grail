@@ -46212,6 +46212,7 @@ fn fx_abandon_report(c: &mut C, entry: u64) {
     mut k := to - 1;
     mut site := entry;
     mut owner := false;
+    mut terminal := 0;
     for link in 32 {
         if link != 0 {
             push_bytes(&mut help, " -> ");
@@ -46234,16 +46235,31 @@ fn fx_abandon_report(c: &mut C, entry: u64) {
             site = e;
             owner = true;
         }
+        // Bounds checks can end inside an accessor (rt_slot -> rt_fail).
+        // Keep the last source operation, not a token inside the runtime.
+        if (kind & 4) == 0 { terminal = e + 1; }
         next := c.fx_edge_to[e];
-        if ((kind & FX_PANIC_EXIT) != 0) || (!definite && ((kind & FX_PROGRAM_CHECK) != 0)) || (next == 0) {
+        if ((kind & FX_PANIC_EXIT) != 0) || (!definite && ((kind & FX_PROGRAM_CHECK) != 0)) {
             break;
         }
+        if next == 0 { break; }
         k = next - 1;
     }
     file := c.fx_edge_file[site];
     pos := c.fx_edge_pos[site];
     previous := c.file;
     saved_pos := c.pos;
+    // The caller owns the value, but it can be a check inside another module
+    // that skips cleanup. Only cite that operation if we saw its actual edge.
+    if owner && (terminal != 0) && (terminal != site + 1) {
+        last := terminal - 1;
+        load_file(&mut c, c.fx_edge_file[last]);
+        c.file = c.fx_edge_file[last];
+        if c.fx_edge_pos[last] < c.toks.len() {
+            push_bytes(&mut help, if definite { "; panic at " } else { "; check at " });
+            push_bytes(&mut help, position_text(&mut c, c.fx_edge_pos[last]));
+        }
+    }
     load_file(&mut c, file);
     c.file = file;
     // An imported summary has no local proof. The launch expression may
@@ -74418,6 +74434,7 @@ fn return_none(c: &mut C) {
 // lookup by index, which both trap on it instead. The branch is chosen by tag, never by payload type.
 fn propagate(c: &mut C, v: Val, unwrap: u64) -> Val {
     if (unwrap == 0) && (c.in_defer != 0) {
+        diag_help(&mut c, "if cleanup can fail, run it explicitly after the work block; use `errdefer` inside that block to handle earlier errors without replacing them");
         fail(&mut c, "`?` cannot leave a `defer` body: it runs while the scope is already exiting");
     }
     x := deref(&mut c, v);

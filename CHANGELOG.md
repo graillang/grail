@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Worker diagnostics now identify a reachable check or panic in a callee
+  alongside the caller that owns the linear value, when both sites are
+  available. An invalid `?` inside cleanup points to an explicit close after
+  a guarded work block instead of suggesting a second exit.
+
 - The [resource outcomes example](examples/resource_outcomes.grl) shows how to
   close two handles in reverse order, void a linear ticket once if either close
   fails, and keep multiple errors when the caller needs them all.
