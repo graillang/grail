@@ -57,12 +57,14 @@ for (const header of ['', 'module main; ']) {
     const prefix = header + imports;
     check(prefix + 'fn main(){mut v:=u64[2,1];v.sort();}', /add `use vecs;`/);
     check(prefix + 'fn main(){v:=u64[1];println(v.iter().count());}', /add `use iter;`/);
+    check(prefix + 'fn main(){println(u64[1].into_iter().count());}', /add `use iter;`/);
     check(prefix + 'fn main(){println((1..3).count());}', /add `use iter;`/);
     check(prefix + 'fn main(){println(hash::fnv1a64("a"));}', /add `use hash;`/);
   }
   check(header + 'use vecs as v; fn main(){mut a:=u64[2,1];a.sort();}');
   check(header + 'use helper; fn main(){println(helper::sum(u64[2,1], false));}');
   check(header + 'use iter; fn main(){println((1..3).count());}');
+  check(header + 'use iter; fn main(){println(u64[1].into_iter().rev().count());}');
 }
 check('fn main(){println(0.5.sin());}', /add `use math;`/);
 check('fn main(){s:=" hi ";println(f"{s.trim()}");}', /add `use strings;`/);
