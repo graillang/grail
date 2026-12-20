@@ -1059,6 +1059,8 @@ struct C {
     kn_end: u64,
     kn_value: u64,
     hints: u64[],
+    // Token positions of `errdefer`s with no error exits, for this body's next attempt.
+    unused_guards: u64[],
     tolerant: u64,
     retry: u64,
     attempts: u64,
@@ -31077,6 +31079,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         kn_end: s.kn_end,
         kn_value: s.kn_value,
         hints: copy_numbers(&s.hints),
+        unused_guards: u64[],
         tolerant: s.tolerant,
         retry: s.retry,
         attempts: s.attempts,
@@ -33806,7 +33809,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         mark(&mut c, dend);
     }
     c.mir_cov -= 1;
-    // A literal binding learned its type from a later use: discard this attempt and recompile.
+    // This attempt learned a literal type, a loop fact or an unreachable guard. Recompile.
     if c.retry != 0 {
         scope_undo(&mut c);
         c.fn_rec = 0;
@@ -33857,6 +33860,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         ref_wrapper(&mut c, m, name, body_symbol, export, count, position, claimed_alloc, claimed_panic, claimed_block, entry_state);
     }
     c.hints = u64[];
+    c.unused_guards = u64[];
     scope_end(&mut c);
     // ---- take this body as a unit, if the run got nothing from it a unit does not record ------
     //
@@ -77886,6 +77890,20 @@ fn defer_statement(c: &mut C) {
             }
         );
     c.pos = hi;
+    if (is_err != 0) && (c.in_defer == 0) {
+        for i in c.unused_guards.len() {
+            if c.unused_guards[i] == lo {
+                // Assigning a reference changes the resource's target and authority.
+                // Like the loans themselves, those must not escape an unused guard.
+                records := c.resources.copy();
+                index := c.defers.len() - 1;
+                check_unused_guard(&mut c, index);
+                c.resources = records;
+                resources_swapped(&mut c);
+                break;
+            }
+        }
+    }
     return;
 }
 // Compile the defer body `index` here. It sees the locals that were in scope where it was written
@@ -78097,17 +78115,30 @@ fn exit_cleanup(c: &mut C, res_mark: u64, defer_mark: u64, err: u64, slot: u64, 
     }
     return;
 }
-// The defers of a closing block that no exit compiled - its every path diverged through `panic`
-// or a loop with no way out - are compiled once where nothing runs them, so they are still checked.
+// A guard unreachable on any exit is still checked once where nothing runs it.
+fn check_unused_guard(c: &mut C, i: u64) {
+    skip := label(&mut c);
+    jump(&mut c, "jmp", skip);
+    before := ownership::snapshot(&c.check);
+    replay_defer(&mut c, i);
+    ownership::restore(&mut c.check, &before);
+    mark(&mut c, skip);
+    return;
+}
+// Error exits already checked the guards they reach. In a body `func` can retry,
+// check the others at registration, before a successful exit can move what they
+// name. One retry covers all of them; keep just token positions, not one copy of
+// the ownership state per guard. Other unreached defers are checked here as usual.
 fn check_dead_defers(c: &mut C, defer_mark: u64) {
+    can_retry := (c.pv_spec_ok != 0) && (c.raw == 0) && (c.in_defer == 0) && (c.attempts == 0);
     for i in defer_mark..c.defers.len() {
         if c.defers[i].replays == 0 {
-            skip := label(&mut c);
-            jump(&mut c, "jmp", skip);
-            before := ownership::snapshot(&c.check);
-            replay_defer(&mut c, i);
-            ownership::restore(&mut c.check, &before);
-            mark(&mut c, skip);
+            if can_retry && (c.defers[i].is_err != 0) {
+                c.unused_guards.push(c.defers[i].lo);
+                c.retry = 1;
+            } else {
+                check_unused_guard(&mut c, i);
+            }
         }
     }
     c.defers.truncate(defer_mark);
@@ -94675,6 +94706,7 @@ pub fn main() -> u64 {
         kn_end: 0,
         kn_value: 0,
         hints: u64[],
+        unused_guards: u64[],
         tolerant: 0,
         retry: 0,
         attempts: 0,

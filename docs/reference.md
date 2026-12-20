@@ -469,7 +469,9 @@ Supported pattern forms:
   - `defer stmt;` or `defer { ... }` runs at every normal scope exit in LIFO order, interleaved
     with local drops.
   - `errdefer stmt;` or `errdefer { ... }` is allowed in result-returning functions and runs only
-    when leaving with an error.
+    when leaving with an error. An error exit checks the guard against the values still owned
+    on that path. In an ordinary function, a guard that no error exit reaches is still checked
+    with the moves and borrows at registration. It does not run or consume anything on success.
 
 ```grl
 enum Op {

@@ -29956,6 +29956,84 @@
     ]
   },
   {
+    "name": "errdefer-dead-success-moves",
+    "source": "enum Fault { Broken }\nstruct Ticket: linear { id: u64 }\nimpl Ticket { fn void(self) { { id } := self; println(f\"void {id}\"); } }\nfn pass(t: Ticket) -> Fault!Ticket {\n    held := { errdefer t.void(); t };\n    p := { errdefer held.void(); &held };\n    println(p.id);\n    errdefer held.void();\n    held\n}\nfn main() { pass(Ticket { id: 7 }).expect(\"success\").void(); }\n",
+    "stdout": "7\nvoid 7\n",
+    "note": "No error exits: the first guard protects a block move, the second precedes a loan, the last precedes a successful return. Only the caller voids the ticket."
+  },
+  {
+    "name": "errdefer-real-exit-after-reassignment",
+    "source": "enum Fault { Broken }\nstruct Ticket: linear { id: u64 }\nimpl Ticket { fn void(self) { { id } := self; println(f\"void {id}\"); } }\nfn step(ok: bool) -> Fault!() {\n    if !ok { return Fault::Broken; }\n    ()\n}\nfn pass(mut t: Ticket, ok: bool) -> Fault!Ticket {\n    t.void();\n    errdefer t.void();\n    t = Ticket { id: 2 };\n    step(ok)?;\n    t\n}\nfn main() {\n    for ok in [false, true] {\n        match pass(Ticket { id: 1 }, ok) {\n            e: Fault => println(\"failed\"),\n            t: Ticket => { println(\"kept\"); t.void(); },\n        }\n    }\n}\n",
+    "stdout": "void 1\nvoid 2\nfailed\nvoid 1\nkept\nvoid 2\n",
+    "note": "A real error exit checks the guard after reinitialization, not at registration or on success."
+  },
+  {
+    "name": "errdefer-dead-type-error",
+    "source": "enum Fault { Broken }\nfn take(id: u64) {}\nfn f() -> Fault!() {\n    errdefer take(\"not a number\");\n    ()\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": [
+      "E0004",
+      "expected `u64`"
+    ]
+  },
+  {
+    "name": "errdefer-dead-moved-at-registration",
+    "source": "enum Fault { Broken }\nstruct Ticket: linear { id: u64 }\nimpl Ticket { fn void(self) { { id } := self; println(f\"void {id}\"); } }\nfn reassign(mut t: Ticket) -> Fault!Ticket {\n    t.void();\n    {\n        errdefer t.void();\n        t = Ticket { id: 2 };\n    }\n    t\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": [
+      "E0006",
+      "`t` was moved"
+    ]
+  },
+  {
+    "name": "errdefer-dead-double-move",
+    "source": "enum Fault { Broken }\nstruct Ticket: linear { id: u64 }\nimpl Ticket { fn void(self) { { id } := self; println(f\"void {id}\"); } }\nfn f(t: Ticket) -> Fault!() {\n    errdefer { t.void(); t.void(); }\n    t.void();\n    ()\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": [
+      "E0006",
+      "`t` was moved"
+    ]
+  },
+  {
+    "name": "errdefer-dead-loan-at-registration",
+    "source": "enum Fault { Broken }\nstruct Ticket: linear { id: u64 }\nimpl Ticket { fn void(self) { { id } := self; println(f\"void {id}\"); } }\nfn f(t: Ticket) -> Fault!() {\n    p := &t;\n    { errdefer t.void(); println(p.id); }\n    t.void();\n    ()\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": [
+      "E0007",
+      "unavailable or borrowed value"
+    ]
+  },
+  {
+    "name": "errdefer-dead-loan-at-exit",
+    "source": "enum Fault { Broken }\nstruct Ticket: linear { id: u64 }\nimpl Ticket { fn void(self) { { id } := self; println(f\"void {id}\"); } }\nfn f(t: Ticket) -> Fault!() {\n    p := { errdefer t.void(); &t };\n    t.void();\n    println(p.id);\n    ()\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": [
+      "E0007",
+      "unavailable or borrowed value"
+    ]
+  },
+  {
+    "name": "errdefer-dead-move-at-exit",
+    "source": "enum Fault { Broken }\nstruct Ticket: linear { id: u64 }\nimpl Ticket { fn void(self) { { id } := self; println(f\"void {id}\"); } }\nfn f(t: Ticket) -> Fault!() {\n    kept := { errdefer t.void(); t };\n    kept.void();\n    t.void();\n    ()\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": [
+      "E0006",
+      "`t` was moved"
+    ]
+  },
+  {
+    "name": "errdefer-dead-preserves-reference-target",
+    "source": "enum Fault { Broken }\nfn f() -> Fault!u64 {\n    mut a := 3;\n    mut b := 7;\n    mut p := &mut a;\n    { errdefer p = &mut b; }\n    q := &p.*; println(q.*);\n    p.*\n}\nfn main() { println(f() ?? 9); }\n",
+    "stdout": "3\n3\n",
+    "note": "The unused guard cannot redirect p or steal the authority needed to reborrow from it."
+  },
+  {
+    "name": "errdefer-dead-mixed-drops",
+    "source": "enum Fault { Broken }\nstruct Spy { id: u64 }\nimpl Drop for Spy { fn drop(&mut self) { println(f\"drop {self.id}\"); } }\nfn side(s: Spy) { println(f\"took {s.id}\"); }\nfn f(fail: bool) -> Fault!Spy {\n    a := Spy { id: 1 };\n    b := Spy { id: 2 };\n    errdefer side(a);\n    if fail { return Fault::Broken; }\n    { errdefer side(b); b }\n}\nfn main() {\n    v := f(false).expect(\"ok\");\n    println(f\"got {v.id}\");\n    f(true).ignore();\n}\n",
+    "stdout": "drop 1\ngot 2\ntook 1\ndrop 1\ndrop 2\ndrop 2\n",
+    "note": "On success the caller owns b. On failure only the outer guard runs; each Spy is dropped exactly once."
+  },
+  {
     "name": "linear-errdefer-double-close",
     "source": "enum Failure { Unavailable }\nstruct Ticket: linear { id: u64 }\nfn finish(t: Ticket) -> Failure!() { { id } := t; if id == 0 { return Failure::Unavailable; } () }\nfn save(ticket: Ticket) -> Failure!() {\n    errdefer finish(ticket).ignore();\n    finish(ticket)\n}\nfn main() {}\n",
     "reject": true,

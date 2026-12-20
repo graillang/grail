@@ -1,5 +1,10 @@
 ## Unreleased
 
+- In ordinary functions, an `errdefer` with no error exit no longer reports a
+  successful move as a double use. The compiler still checks the guard with the
+  borrows at registration, not after the block. End a conflicting borrow before
+  registering the unused guard, or remove the guard.
+
 - Worker diagnostics now identify a reachable check or panic in a callee
   alongside the caller that owns the linear value, when both sites are
   available. An invalid `?` inside cleanup points to an explicit close after
