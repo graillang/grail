@@ -22,7 +22,7 @@ specified error in each file, then inspect the surrounding match and caller.
 
 ## Three ways to write the same two calls
 
-**Library only, ran.** One local adapter over [map_err](../../../lib/results.grl#L3-L10).
+**Library only, ran.** One local adapter over [map_err](../../../lib/core.grl).
 For Agent, use `http_failure` as the converter at the five parser sites. For Abundance,
 wrap `fail` once and bind the converted success directly instead of assigning a temporary.
 The first operation below can stop the second; the second returns an owner, not a view.

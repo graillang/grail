@@ -2,7 +2,7 @@
 // and whole-source checking, and require both the status and the diagnostic.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildCompiler, root } from './native.mjs';
 
@@ -46,5 +46,45 @@ for (const reverse of [false, true]) {
   check(`interface Mark{} ${impls.join(' ')} fn main(){}`, /overlapping interface implementation/);
 }
 check('use ops; struct Local{} impl ops::Mul<Local> for f32{} fn main(){}', /implementation must own/);
+// The same lexical imports in scripts, named modules, source builds and interface replay.
+put('helper.grl', `module helper;
+use vecs;
+use iter;
+pub fn sum<T>(v: u64[], unused: T) -> u64 { v.iter().fold(0, |a, x| a + x.*) }
+`);
+for (const header of ['', 'module main; ']) {
+  for (const imports of ['', 'use helper; ']) {
+    const prefix = header + imports;
+    check(prefix + 'fn main(){mut v:=u64[2,1];v.sort();}', /add `use vecs;`/);
+    check(prefix + 'fn main(){v:=u64[1];println(v.iter().count());}', /add `use iter;`/);
+    check(prefix + 'fn main(){println((1..3).count());}', /add `use iter;`/);
+    check(prefix + 'fn main(){println(hash::fnv1a64("a"));}', /add `use hash;`/);
+  }
+  check(header + 'use vecs as v; fn main(){mut a:=u64[2,1];a.sort();}');
+  check(header + 'use helper; fn main(){println(helper::sum(u64[2,1], false));}');
+  check(header + 'use iter; fn main(){println((1..3).count());}');
+}
+check('fn main(){println(0.5.sin());}', /add `use math;`/);
+check('fn main(){s:=" hi ";println(f"{s.trim()}");}', /add `use strings;`/);
+check('fn main(){println(u64[2,3].par_map(|x: u64| x + 1));}', /add `use pool;`/);
+
+// Spelling a method, a module name or a derive in non-code never creates a graph edge.
+put('main.grl', `struct Report { n: u64 }
+impl Report {
+    fn iter(&self) -> u64 { self.n }
+    fn sort(&self) -> u64 { self.iter() }
+}
+fn main() {
+    // $derive(Eq) [K:V] use pool;
+    println("$derive(Hash) [K:V] math::sqrt(1.0)");
+    println(Report { n: 42 }.sort());
+    v := u64[1,2];
+    assert(v.get(0).is_some() && v.last().is_some() && v.first().is_some());
+}`);
+const emit = spawnSync(compiler, ['check', '--interface', 'out', 'main.grl'], { cwd, encoding: 'utf8' });
+assert.equal(emit.status, 0, emit.stderr);
+assert.deepEqual(readdirSync(join(cwd, 'out')).filter(f => f.endsWith('.iface')).sort(),
+  ['core.iface', 'main.iface', 'scalar.iface']);
+count++;
 console.log(`modules: ${count} checks passed`);
 

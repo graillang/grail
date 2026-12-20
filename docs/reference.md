@@ -1294,6 +1294,18 @@ fn main() {
   - `use hash::{Hash, Equal, self as h};` — grouped imports.
   - `pub use mod::Item;` / `pub use mod::{A, B};` — re-exports accessible public items.
   - Conflicting imports are compile errors at the second binding (E6109).
+- **Extensions use the same imports in scripts and named modules.** A type's own methods travel
+  with the type. For an extension of a built-in type, import its defining module directly. An alias
+  or item import from that module counts. Importing a dependency that happens to import it does not.
+  A qualified call like `hash::fnv1a64(bytes)` also needs `use hash;`. A method name alone never
+  adds a module to a build.
+  - Basic operations (`v.push(x)`, `v.len()`, `v.get(i)`, `v.first()`, `v.last()`), option
+    combinators, `map_err` and scalar methods are available without imports (`core` and `scalar`).
+  - `use vecs;` for `v.sort()` and `v.into_iter()`, `use iter;` for `v.iter()` and **range
+    values** such as `(0..n).count()`. A `for i in 0..n` loop needs neither.
+  - `use strings;` for `s.trim()`, `use math;` for `x.sin()`, `use pool;` for `v.par_map(f)`.
+    In contrast, `[K: V]` and `$derive(...)` bring in the code they lower to, not a general
+    import of those modules. For example, a map's own `get` needs no `use hashmap;`.
 - **Ambient host opt-in & `$no_host`:** Under `--deny-ambient-host`, ambient OS access is checked
   transitively across the call graph — modules without `use host;` cannot reach `host::` directly or
   indirectly through wrappers like `fs::` or `env::`, and must use [lib/authority](authority.md)

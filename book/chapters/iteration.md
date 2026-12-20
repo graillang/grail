@@ -42,8 +42,8 @@ left to right: `v.into_iter().filter(|x| x > 1).map(|x| x * 2).collect()`; `coun
 The closures passed to adapters are `FnMut`, so they may update what they capture: `|x| { seen += 1; x * 2 }`
 counts into the caller's `seen`.
 
-To iterate a vector you keep, ask it: `v.iter()` is a method of every vector, view (`&T[]`) and
-slice (`&[T]`), with no `use` line, and it yields references into it, as Rust's `iter()` does - `v`
+With `use iter;`, `v.iter()` is a method of every vector, view (`&T[]`) and
+slice (`&[T]`). It yields references into the collection, as Rust's `iter()` does. `v`
 is only borrowed, so it is still usable afterwards, and it stays borrowed while the chain or any
 item from it is in use (pushing to `v` meanwhile is refused). Its chain is the typed one (`map`,
 `filter`, `take`, `enumerate`, `fold`, `collect`, `count`, `any`, `all`, `find`): each adapter is a
@@ -60,7 +60,7 @@ for x in v.iter().filter(|x| x.*.* % 2 == 1) {
 doubled := v.iter().filter(|x|x > 4).map(|x| x.* * 2).collect();
 ```
 
-`v.into_iter()` is the consuming form: it moves the elements out, and `v` is gone. Both `v.iter()`
+With `use vecs;`, `v.into_iter()` is the consuming form: it moves the elements out, and `v` is gone. Both `v.iter()`
 and `v.into_iter()` implement `iter::Iterator`, so `map`, `filter`, `take`, `skip`, `zip`, `chain`,
 `enumerate`, `fold`, `collect`, and the rest are all zero-cost direct methods on them; `refs(&v)`
 provides the erased `Iter<&T>` form for code that stores an iterator in a field.

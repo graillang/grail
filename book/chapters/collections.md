@@ -52,19 +52,21 @@ example, `v.push_within(item)!` insists the capacity you set aside is enough.
 first `len()` slots are initialized. `clear` and dropping release those values, last first. Each
 slot is a `mem::Uninit<T>`: storage the size of `T` that never drops a `T` itself.
 
-A vector's operations are its own methods, with no `use` line: `vecs`, where the generic ones live,
-is linked by a program file that calls one (text's `split`, `trim`, `lines` and `join` come from
-`strings` the same way). A file that declares `module name;` writes `use vecs;` itself. The lazy
-chain and consumer names are the `Iterator` family instead: `v.iter()` borrows `v` and yields `&T`,
+The compiler and `core` provide basic vector operations, including `get`, `first` and `last`.
+Import the module that extends the vector: `use vecs;` for sorting and `into_iter`, `use iter;`
+for borrowed iteration. `use strings;` brings text operations like `split`, `trim` and `join`
+into scope. These rules apply to scripts and named modules alike.
+
+The lazy chain and consumer names are the `Iterator` family: `v.iter()` borrows `v` and yields `&T`,
 `v.into_iter()` moves each element out as `T`, and `map`, `filter`, `filter_map`, `flat_map`, `fold`,
 `reduce`, `for_each`, `any`, `all`, `count`, `find` and `position` come from `iter::Iterator`
-(see Iteration). The bulk operations `vecs` keeps are `get`, `first`, `last`, `into_iter`, `sort`,
+(see Iteration). The bulk operations in `vecs` include `into_iter`, `sort`,
 `sort_by`, `sort_by_key`, `is_sorted`, `min`, `max`, `min_by_key`, `max_by_key`, `binary_search`,
 `insert_sorted`, `dedup` and, on a `u64[]`, `sum` - plus the built-in `push`, `pop`, `len`, `insert`,
 `remove`, `swap`, `reverse`, `truncate`, `clear`, `contains` and `is_empty`. Nothing aborts where
 `None` can answer: `get`, `first`, `last`, `min`, `max`, `min_by_key`, `max_by_key` and
 `binary_search` all answer `None` on an empty vector or a miss, as do the iterator consumers
-`find`, `position` and `reduce`. `iter` is the vector's own too, like `len`, and needs no `use` line.
+`find`, `position` and `reduce`.
 
 Three asymmetries are deliberate rather than gaps, because the language's element rules are what
 they are:

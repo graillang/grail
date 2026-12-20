@@ -1,5 +1,6 @@
 module cli;
 use host;
+use native;
 use lexer;
 use docgen;
 use verify;
@@ -2629,7 +2630,6 @@ fn resolved_groups(store: &mut Cache, command: &u8[][], at: u64, list: &[u8], qu
         resolved_note(&mut store, note, command, text, probe_ms);
     }
     mut slots := gc_zero_slots(32);
-    mut is_script := u8[];
     mut start := 0;
     mut i := 0;
     while i <= text.len() {
@@ -2651,7 +2651,6 @@ fn resolved_groups(store: &mut Cache, command: &u8[][], at: u64, list: &[u8], qu
                     path.push(text[j]);
                 }
                 finfo := cache_file_info(&mut store, path, true);
-                script_file := (finfo.module.len() == 0).u8();
                 name = view_module(&view, path, name);
                 mut uses := u8[][];
                 for u in finfo.uses.len() {
@@ -2663,14 +2662,10 @@ fn resolved_groups(store: &mut Cache, command: &u8[][], at: u64, list: &[u8], qu
                         slots = group_table_build(&groups);
                     }
                     groups.push(ModuleGroup { name: name, files: u8[][path], uses: uses, done: 0 });
-                    is_script.push(script_file);
                     s := group_slot(&slots, &groups, groups[groups.len() - 1].name);
                     slots[s] = groups.len();
                 } else {
                     groups[g - 1].files.push(path);
-                    if script_file != 0 {
-                        is_script[g - 1] = 1;
-                    }
                     for u in uses.len() {
                         groups[g - 1].uses.push(item(&uses, u));
                     }
@@ -2685,10 +2680,8 @@ fn resolved_groups(store: &mut Cache, command: &u8[][], at: u64, list: &[u8], qu
     core_idx := group_table_find(&slots, &groups, "core");
     if core_idx != 0 {
         mut in_prelude := u8[];
-        mut under_any := u8[];
         for g in groups.len() {
             in_prelude.push(0);
-            under_any.push(0);
         }
         mut pwork := u64[core_idx - 1];
         in_prelude[core_idx - 1] = 1;
@@ -2704,23 +2697,6 @@ fn resolved_groups(store: &mut Cache, command: &u8[][], at: u64, list: &[u8], qu
                 }
             }
         }
-        // `vecs`, `strings`, `clone`, `math` are every program module's dependencies as well, except
-        // for the modules each is built from (its own transitive `use` closure and `scalar`).
-        mut implicit_names := u8[][];
-        for which in 4 {
-            mut name := "vecs";
-            if which == 1 {
-                name = "strings";
-            } else if which == 2 {
-                name = "clone";
-            } else if which == 3 {
-                name = "math";
-            }
-            if group_table_find(&slots, &groups, name.bytes()) != 0 {
-                implicit_names.push(copy(name.bytes()));
-                mark_module_closure(&groups, &slots, name.bytes(), &mut under_any);
-            }
-        }
         has_scalar := group_table_find(&slots, &groups, "scalar") != 0;
         for g in groups.len() {
             name := groups[g].name.copy();
@@ -2729,42 +2705,10 @@ fn resolved_groups(store: &mut Cache, command: &u8[][], at: u64, list: &[u8], qu
                 if has_scalar && !eq(name, "scalar") {
                     groups[g].uses.push(copy("scalar"));
                 }
-                if (under_any[g] == 0) && (is_script[g] != 0) {
-                    for m in implicit_names.len() {
-                        groups[g].uses.push(implicit_names[m].copy());
-                    }
-                }
             }
         }
     }
     return groups;
-}
-// Mark `name` and every module its `use` lines reach (plus `scalar`) in `visited`.
-fn mark_module_closure(groups: &ModuleGroup[], slots: &u64[], name: &[u8], visited: &mut u8[]) {
-    mut work := u64[];
-    start := group_table_find(slots, groups, name);
-    if (start != 0) && (visited[start - 1] == 0) {
-        visited[start - 1] = 1;
-        work.push(start - 1);
-    }
-    sc := group_table_find(slots, groups, "scalar");
-    if (sc != 0) && (visited[sc - 1] == 0) {
-        visited[sc - 1] = 1;
-        work.push(sc - 1);
-    }
-    mut q := 0;
-    while q < work.len() {
-        here := work[q];
-        q += 1;
-        for u in groups[here].uses.len() {
-            ug := group_table_find(slots, groups, groups[here].uses[u]);
-            if (ug != 0) && (visited[ug - 1] == 0) {
-                visited[ug - 1] = 1;
-                work.push(ug - 1);
-            }
-        }
-    }
-    return;
 }
 // The program's own modules. The runtime and platform files are the base group every program has,
 // and the standard library's core prelude (with `scalar`) is compiled whether a module names it or not, so neither
@@ -2778,12 +2722,6 @@ fn program_modules(groups: &ModuleGroup[]) -> u64 {
         n -= 1;
     }
     if group_of(&groups, "scalar") != 0 {
-        n -= 1;
-    }
-    if group_of(&groups, "vecs") != 0 {
-        n -= 1;
-    }
-    if group_of(&groups, "strings") != 0 {
         n -= 1;
     }
     return n;
@@ -6156,39 +6094,6 @@ fn fp_path(c: &mut Cache, path: &[u8]) -> u8[] {
     h := store_hash(name);
     return path_join(path_join(c.root, "fp"), h[0..32]);
 }
-// Single-pass source prescan: collects module declaration, `use` lines, qualified paths,
-// `$derive(...)` modules, `@embed(...)` asset paths, implicit method calls (`iter`, `vecs`,
-// `strings`, `math`, `pool`), map syntax (`[K: V]`), and parenthesised ranges `(a..b)` in one pass.
-struct Prescan {
-    module: u8[],
-    uses: u8[][],
-    qualified: u8[][],
-    embeds: u8[][],
-    embed_untracked: bool,
-    method_bits: u64,
-    derive_bits: u64,
-    has_map: bool,
-    has_range: bool
-}
-fn ident_start(c: u8) -> bool {
-    return ((c >= 97) && (c <= 122)) || ((c >= 65) && (c <= 90)) || (c == 95);
-}
-// Bitmask for implicit stdlib method calls: the bits are lexer::auto_link_table's row bits
-// (1=iter, 2=vecs, 4=strings, 8=math, 16=pool, 32=results; a word in two rows, `find`, sets both).
-fn classify_method(word: &[u8]) -> u64 {
-    mut bits := 0;
-    for row in lexer::auto_link_table() {
-        if row.bit == 0 {
-            continue;
-        }
-        for m in row.methods {
-            if m == word {
-                bits = bits | row.bit;
-            }
-        }
-    }
-    return bits;
-}
 fn push_unique(list: &mut u8[][], item_bytes: &[u8]) {
     if (list.len() != 0) && eq(list[list.len() - 1], item_bytes) {
         return;
@@ -6201,535 +6106,20 @@ fn push_unique(list: &mut u8[][], item_bytes: &[u8]) {
     list.push(copy(item_bytes));
     return;
 }
-// Parse the argument of `@embed(...)` starting just after `(`. Returns index after `)` if valid,
-// or 0 if dynamic / malformed (caller marks embed_untracked).
-fn prescan_parse_embed(text: &[u8], pos: u64, out_path: &mut u8[]) -> u64 {
-    n := text.len();
-    mut j := pos;
-    while (j < n) && ((text[j] == 32) || (text[j] == 9) || (text[j] == 10) || (text[j] == 13)) {
-        j += 1;
-    }
-    if j >= n {
-        return 0;
-    }
-    if text[j] == 34 {
-        // Normal string literal `"..."`.
-        j += 1;
-        while (j < n) && (text[j] != 34) {
-            if text[j] == 92 {
-                j += 1;
-                if j >= n {
-                    return 0;
-                }
-                e := text[j];
-                if e == 92 {
-                    out_path.push(92);
-                } else if e == 34 {
-                    out_path.push(34);
-                } else if e == 39 {
-                    out_path.push(39);
-                } else if e == 116 {
-                    out_path.push(9);
-                } else if e == 48 {
-                    out_path.push(0);
-                } else {
-                    // Reject newline/CR/unicode/hex escapes so fp/ line format stays lossless and exact.
-                    return 0;
-                }
-                j += 1;
-                continue;
-            }
-            if (text[j] == 10) || (text[j] == 13) {
-                return 0;
-            }
-            out_path.push(text[j]);
-            j += 1;
-        }
-        if (j >= n) || (text[j] != 34) {
-            return 0;
-        }
-        j += 1;
-    } else if (text[j] == 114) && (j + 1 < n) && ((text[j + 1] == 34) || (text[j + 1] == 35)) {
-        // Raw string literal `r"..."` or `r#"..."#`.
-        j += 1;
-        mut hashes := 0;
-        while (j < n) && (text[j] == 35) {
-            hashes += 1;
-            j += 1;
-        }
-        if (j >= n) || (text[j] != 34) {
-            return 0;
-        }
-        j += 1;
-        mut closed := false;
-        while j < n {
-            if text[j] == 34 {
-                mut ok := true;
-                if j + hashes >= n {
-                    return 0;
-                }
-                for h in hashes {
-                    if text[j + 1 + h] != 35 {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    j = j + 1 + hashes;
-                    closed = true;
-                    break;
-                }
-            }
-            if (text[j] == 10) || (text[j] == 13) {
-                return 0;
-            }
-            out_path.push(text[j]);
-            j += 1;
-        }
-        if !closed {
-            return 0;
-        }
-    } else {
-        return 0;
-    }
-    while (j < n) && ((text[j] == 32) || (text[j] == 9) || (text[j] == 10) || (text[j] == 13)) {
-        j += 1;
-    }
-    if (j >= n) || (text[j] != 41) {
-        return 0;
-    }
-    return j + 1;
-}
-fn prescan_code(text: &[u8], st: &mut Prescan, top_level: bool) {
-    n := text.len();
-    mut depth := u8[];
-    mut pdepth: u64 = 0;
-    mut bdepth: u64 = 0;
-    mut at_line_start := top_level;
-    mut i: u64 = 0;
-    while i < n {
-        ch := text[i];
-        if ch == 10 {
-            at_line_start = top_level;
-            i += 1;
-            continue;
-        }
-        if (ch == 32) || (ch == 9) || (ch == 13) {
-            i += 1;
-            continue;
-        }
-        // Line comment `// ...` and nested block comment `/* ... */`
-        if (ch == 47) && (i + 1 < n) && (text[i + 1] == 47) {
-            i += 2;
-            while (i < n) && (text[i] != 10) {
-                i += 1;
-            }
-            continue;
-        }
-        if (ch == 47) && (i + 1 < n) && (text[i + 1] == 42) {
-            mut cdepth: u64 = 1;
-            mut saw_nl := false;
-            i += 2;
-            while (i < n) && (cdepth != 0) {
-                if text[i] == 10 {
-                    saw_nl = true;
-                    i += 1;
-                } else if (text[i] == 47) && (i + 1 < n) && (text[i + 1] == 42) {
-                    cdepth += 1;
-                    i += 2;
-                } else if (text[i] == 42) && (i + 1 < n) && (text[i + 1] == 47) {
-                    cdepth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if saw_nl {
-                at_line_start = top_level;
-            }
-            continue;
-        }
-        // Char / byte literal `'x'`, `'"'`, `'\n'`, `'\u{...}'`
-        if ch == 39 {
-            at_line_start = false;
-            mut j := i + 1;
-            if (j < n) && (text[j] == 92) {
-                j += 2;
-                while (j < n) && (text[j] != 39) && (text[j] != 10) && (j < i + 12) {
-                    j += 1;
-                }
-            } else if j < n {
-                j += 1;
-                while (j < n) && ((text[j] & 192) == 128) {
-                    j += 1;
-                }
-            }
-            if (j < n) && (text[j] == 39) {
-                i = j + 1;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        // String / f-string literal
-        if ch == 34 {
-            at_line_start = false;
-            if lexer::fstring_quote(text, i) {
-                mut bad := 0;
-                fend := lexer::fstring_end(text, i - 1, &mut bad);
-                if fend > i {
-                    holes := lexer::fstring_code(text, i - 1, fend);
-                    prescan_code(&holes, &mut st, false);
-                    i = fend;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            i += 1;
-            while (i < n) && (text[i] != 34) {
-                if text[i] == 92 {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        // `$derive(...)` and `@embed(...)`
-        if (ch == 64) || (ch == 36) {
-            at_line_start = false;
-            if (i + 8 <= n) && (eq(text[i..i + 8], "$derive(")) {
-                mut j := i + 8;
-                while (j < n) && (text[j] != 41) {
-                    start := j;
-                    while (j < n) && ident_byte(text[j]) {
-                        j += 1;
-                    }
-                    if j != start {
-                        w := text[start..j];
-                        if eq(w, "Eq") { st.derive_bits = st.derive_bits | 1; }
-                        else if eq(w, "Ord") { st.derive_bits = st.derive_bits | 2; }
-                        else if eq(w, "Hash") { st.derive_bits = st.derive_bits | 4; }
-                        else if eq(w, "Clone") { st.derive_bits = st.derive_bits | 8; }
-                        else if eq(w, "Debug") { st.derive_bits = st.derive_bits | 16; }
-                        else if eq(w, "Default") { st.derive_bits = st.derive_bits | 32; }
-                        else if eq(w, "Error") { st.derive_bits = st.derive_bits | 64; }
-                    } else {
-                        j += 1;
-                    }
-                }
-                if (j < n) && (text[j] == 41) {
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
-            mut arg := i + 1;
-            while (arg < n) && (text[arg] <= 32) {
-                arg += 1;
-            }
-            if (arg < n) && (text[arg] == 47) {
-                // Comments between the sigil and its name require the tokenizer.
-                st.embed_untracked = true;
-            }
-            if (ch == 64) && (arg + 5 <= n) && eq(text[arg..arg + 5], "embed") {
-                arg += 5;
-                while (arg < n) && (text[arg] <= 32) {
-                    arg += 1;
-                }
-                if (arg == n) || (text[arg] != 40) {
-                    st.embed_untracked = true;
-                    i = arg;
-                    continue;
-                }
-                mut epath := u8[];
-                next := prescan_parse_embed(text, arg + 1, &mut epath);
-                if next != 0 {
-                    push_unique(&mut st.embeds, epath);
-                    i = next;
-                } else {
-                    st.embed_untracked = true;
-                    i = arg + 1;
-                }
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        // Dot: range `(a..b)` or method call `.name(`
-        if ch == 46 {
-            at_line_start = false;
-            if !st.has_range && (i + 1 < n) && (text[i + 1] == 46) && (pdepth != 0) && (bdepth == 0) {
-                st.has_range = true;
-            }
-            mut j := i + 1;
-            while (j < n) && ident_byte(text[j]) {
-                j += 1;
-            }
-            if j > i + 1 {
-                mut k := j;
-                while (k < n) && (text[k] == 32) {
-                    k += 1;
-                }
-                if (k < n) && (text[k] == 40) {
-                    st.method_bits = st.method_bits | classify_method(text[i + 1..j]);
-                }
-                if ident_start(text[i + 1]) && (j + 1 < n) && (text[j] == 58) && (text[j + 1] == 58) {
-                    push_unique(&mut st.qualified, text[i + 1..j]);
-                }
-                i = j;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        // Brackets and map colon
-        if ch == 40 {
-            at_line_start = false;
-            depth.push(40);
-            pdepth += 1;
-            i += 1;
-            continue;
-        }
-        if ch == 91 {
-            at_line_start = false;
-            depth.push(91);
-            bdepth += 1;
-            i += 1;
-            continue;
-        }
-        if ch == 123 {
-            at_line_start = false;
-            depth.push(123);
-            i += 1;
-            continue;
-        }
-        if ch == 41 {
-            at_line_start = false;
-            if depth.len() != 0 {
-                depth.pop() ?? panic("depth is not empty");
-            }
-            if pdepth != 0 {
-                pdepth -= 1;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == 93 {
-            at_line_start = false;
-            if depth.len() != 0 {
-                depth.pop() ?? panic("depth is not empty");
-            }
-            if bdepth != 0 {
-                bdepth -= 1;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == 125 {
-            at_line_start = false;
-            if depth.len() != 0 {
-                depth.pop() ?? panic("depth is not empty");
-            }
-            i += 1;
-            continue;
-        }
-        if ch == 58 {
-            at_line_start = false;
-            if !st.has_map && (depth.len() != 0) && (depth[depth.len() - 1] == 91) {
-                colon_pair := ((i + 1 < n) && (text[i + 1] == 58)) || ((i > 0) && (text[i - 1] == 58));
-                if !colon_pair {
-                    st.has_map = true;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if (ch == 59) && (depth.len() == 0) {
-            at_line_start = true;
-            i += 1;
-            continue;
-        }
-        // Identifiers: statement-leading `module` / `[pub[(...)]] use`, and qualified `mod::...`
-        if ident_byte(ch) {
-            was_line_start := at_line_start;
-            at_line_start = false;
-            start := i;
-            while (i < n) && ident_byte(text[i]) {
-                i += 1;
-            }
-            word := text[start..i];
-            if was_line_start {
-                if eq(word, "module") {
-                    mut k := i;
-                    while (k < n) && ((text[k] == 32) || (text[k] == 9)) {
-                        k += 1;
-                    }
-                    mstart := k;
-                    while (k < n) && ident_byte(text[k]) {
-                        k += 1;
-                    }
-                    if (k != mstart) && (st.module.len() == 0) {
-                        st.module = text[mstart..k].copy();
-                    }
-                    i = k;
-                    continue;
-                }
-                if eq(word, "use") {
-                    mut k := i;
-                    while (k < n) && ((text[k] == 32) || (text[k] == 9)) {
-                        k += 1;
-                    }
-                    ustart := k;
-                    while (k < n) && ident_byte(text[k]) {
-                        k += 1;
-                    }
-                    if k != ustart {
-                        st.uses.push(text[ustart..k].copy());
-                    }
-                    i = k;
-                    continue;
-                }
-                if eq(word, "pub") {
-                    mut k := i;
-                    while (k < n) && ((text[k] == 32) || (text[k] == 9)) {
-                        k += 1;
-                    }
-                    if (k < n) && (text[k] == 40) {
-                        k += 1;
-                        while (k < n) && (text[k] != 41) && (text[k] != 10) {
-                            k += 1;
-                        }
-                        if (k < n) && (text[k] == 41) {
-                            k += 1;
-                        }
-                        while (k < n) && ((text[k] == 32) || (text[k] == 9)) {
-                            k += 1;
-                        }
-                    }
-                    kw_start := k;
-                    while (k < n) && ident_byte(text[k]) {
-                        k += 1;
-                    }
-                    if eq(text[kw_start..k], "use") {
-                        while (k < n) && ((text[k] == 32) || (text[k] == 9)) {
-                            k += 1;
-                        }
-                        ustart := k;
-                        while (k < n) && ident_byte(text[k]) {
-                            k += 1;
-                        }
-                        if k != ustart {
-                            st.uses.push(text[ustart..k].copy());
-                        }
-                        i = k;
-                        continue;
-                    }
-                }
-            }
-            // Raw string / byte raw string: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`
-            if (eq(word, "r") || eq(word, "br")) && (i < n) && ((text[i] == 34) || (text[i] == 35)) {
-                mut h: u64 = 0;
-                while (i + h < n) && (text[i + h] == 35) {
-                    h += 1;
-                }
-                if (i + h < n) && (text[i + h] == 34) {
-                    i = i + h + 1;
-                    while i < n {
-                        if text[i] == 34 {
-                            mut ok := true;
-                            if i + h >= n {
-                                ok = false;
-                            } else {
-                                for k in h {
-                                    if text[i + 1 + k] != 35 {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if ok {
-                                i = i + 1 + h;
-                                break;
-                            }
-                        }
-                        i += 1;
-                    }
-                    continue;
-                }
-            }
-            if ident_start(ch) && ((start == 0) || !ident_byte(text[start - 1])) && (i + 1 < n) && (text[i] == 58) && (text[i + 1] == 58) && ((start == 0) || (text[start - 1] != 58)) {
-                push_unique(&mut st.qualified, word);
-            }
-            continue;
-        }
-        at_line_start = false;
-        i += 1;
-    }
-    return;
-}
 fn info_of(text: &[u8], scan: bool) -> FileInfo {
     mut info := FileInfo { digest: store_hash(text), tok_digest: u8[], module: u8[], uses: u8[][], embeds: u8[][], embed_untracked: false };
     if scan {
         info.tok_digest = store_hash(lexer::canonical_tokens(text));
-        mut st := Prescan {
-            module: u8[],
-            uses: u8[][],
-            qualified: u8[][],
-            embeds: u8[][],
-            embed_untracked: false,
-            method_bits: 0,
-            derive_bits: 0,
-            has_map: false,
-            has_range: false
-        };
-        prescan_code(text, &mut st, true);
+        st := lexer::prescan(text);
         info.module = st.module;
         info.uses = st.uses;
         info.embeds = st.embeds;
         info.embed_untracked = st.embed_untracked;
-        // `iter()` on a vector or a parenthesised range needs no `use` line, but the unit is built after `iter`.
-        if (((st.method_bits & 1) != 0) || st.has_range) && !eq(info.module, "iter") {
-            info.uses.push(copy("iter"));
-        }
-        if ((st.method_bits & 32) != 0) && !eq(info.module, "results") {
-            info.uses.push(copy("results"));
-        }
-        // `[K: V]` is built-in syntax whose type and methods live in `hashmap`: every module that
-        // writes one depends on it, the way `iter`'s methods do, with no `use hashmap;` line.
-        if st.has_map && !eq(info.module, "hashmap") {
-            push_unique(&mut info.uses, "hashmap");
-        }
-        // A script (no `module` line) gets the built-in types' other modules the same way.
-        if info.module.len() == 0 {
-            if (st.method_bits & 2) != 0 {
-                info.uses.push(copy("vecs"));
-            }
-            if (st.method_bits & 4) != 0 {
-                info.uses.push(copy("strings"));
-            }
-            if (st.method_bits & 8) != 0 {
-                info.uses.push(copy("math"));
-            }
-            if (st.method_bits & 16) != 0 {
-                info.uses.push(copy("pool"));
+        for i in st.implicit.len() {
+            if !eq(info.module, st.implicit[i]) {
+                push_unique(&mut info.uses, st.implicit[i]);
             }
         }
-        // A qualified path's module (`hash::fnv1a64`, `other_mod::f`).
-        for q in st.qualified.len() {
-            if !eq(info.module, st.qualified[q]) {
-                info.uses.push(st.qualified[q].copy());
-            }
-        }
-        // `$derive(...)` modules.
-        if ((st.derive_bits & 1) != 0) && !eq(info.module, "ops") { info.uses.push(copy("ops")); }
-        if ((st.derive_bits & 2) != 0) && !eq(info.module, "order") { info.uses.push(copy("order")); }
-        if ((st.derive_bits & 4) != 0) && !eq(info.module, "hash") { info.uses.push(copy("hash")); }
-        if ((st.derive_bits & 8) != 0) && !eq(info.module, "clone") { info.uses.push(copy("clone")); }
-        if ((st.derive_bits & 16) != 0) && !eq(info.module, "debug") { info.uses.push(copy("debug")); }
-        if ((st.derive_bits & 32) != 0) && !eq(info.module, "default") { info.uses.push(copy("default")); }
-        if ((st.derive_bits & 64) != 0) && !eq(info.module, "errs") { info.uses.push(copy("errs")); }
     }
     return info;
 }
@@ -6737,7 +6127,7 @@ fn info_of(text: &[u8], scan: bool) -> FileInfo {
 // module (`-` for none), the untracked-embed flag and `use`d names, the scan's format (fp_scan),
 // and one `embed <path>` line per static `@embed(...)` literal.
 fn fp_scan() -> string {
-    return "scan13";
+    return "scan14";
 }
 fn fp_write(c: &mut Cache, path: &[u8], stamp: &[u8], info: &FileInfo, scan: bool) {
     if (c.root.len() == 0) || (stamp.len() == 0) {

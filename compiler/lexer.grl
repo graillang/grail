@@ -165,318 +165,216 @@ pub fn is_simd_name(n: &[u8]) -> bool {
         || (n == "m8x16") || (n == "m8x32") || (n == "m32x4") || (n == "m32x8")
         || (n == "m64x2") || (n == "m64x4");
 }
-// One implicit standard-library module: the methods a built-in type carries without a `use` line.
-//
-// A source that calls `.sort(`, `.split(`, `.iter(` or writes a map type `[K: V]` links the module
-// that defines the method (`vecs`, `strings`, `iter`, `hashmap`) with no `use` line, as every
-// program brings in `core`. This table is the one mechanism: the module gather in native.grl and
-// the cli prescan bitmask both read it, so they cannot drift (they did: `pool` listed only
-// `par_map` while lib/pool also defines `par_chunks_mut`/`par_chunks_reduce`). Detection is
-// code-aware (`calls_any`/`writes_map`/`uses_range_expr` skip comments and strings and scan
-// f-string holes): merely mentioning a name in a comment or a literal links nothing.
-pub struct AutoLinkRow {
-    pub module: string,
-    // Method names that bring the module in (empty for `hashmap`, detected by shape).
-    pub methods: string[],
-    // Prescan bit (0 for `hashmap`).
-    pub bit: u64,
-    // Only a script's own files link it implicitly.
-    pub scripts_only: bool,
-    // The found file must lie in the standard library (math, linked like a qualified path).
-    pub std_found: bool,
-    // An interface already carrying the module suffices (hashmap's map types).
-    pub skip_iface: bool,
-}
-pub fn auto_link_table() -> AutoLinkRow[] {
-    mut rows := AutoLinkRow[];
-    rows.push(AutoLinkRow { module: "iter", methods: string["iter"], bit: 1, scripts_only: false, std_found: false, skip_iface: false });
-    // `map_err` on a result: the published bootstrap compiles `core` but cannot compile an inherent
-    // impl on `E!T` yet, so `results` loads on demand like `iter`.
-    rows.push(AutoLinkRow { module: "results", methods: string["map_err"], bit: 32, scripts_only: false, std_found: false, skip_iface: false });
-    rows.push(AutoLinkRow { module: "hashmap", methods: string[], bit: 0, scripts_only: false, std_found: false, skip_iface: true });
-    // The float methods `math` defines (`x.tan()`, `a.hypot(b)`): a script that calls one links `math`.
-    rows.push(AutoLinkRow { module: "math", methods: string["acos", "asin", "atan", "atan2", "cos", "exp", "exp2", "exp_m1", "fmod", "hypot", "ln", "ln_1p", "log10", "log2", "pow", "powi", "sin", "tan", "tanh"], bit: 8, scripts_only: true, std_found: true, skip_iface: false });
-    rows.push(AutoLinkRow { module: "vecs", methods: string["all", "any", "binary_search", "contains", "count", "dedup", "filter", "filter_map", "first", "flat_map", "fold", "for_each", "get", "insert_sorted", "into_iter", "is_sorted", "last", "map", "max", "max_by_key", "max_index", "min", "min_by_key", "min_index", "position", "reduce", "sort", "sort_by", "sort_by_key", "sum"], bit: 2, scripts_only: true, std_found: false, skip_iface: false });
-    rows.push(AutoLinkRow { module: "strings", methods: string["char_count", "char_indices", "chars", "chunks", "find", "is_char_boundary", "is_utf8", "join", "lines", "parse_f64", "parse_i64", "parse_u64", "slice_chars", "split", "split_owned", "split_whitespace", "to_str", "to_text_lossy", "trim", "trim_end", "trim_start", "utf8_error", "windows"], bit: 4, scripts_only: true, std_found: false, skip_iface: false });
-    rows.push(AutoLinkRow { module: "pool", methods: string["par_chunks_mut", "par_chunks_reduce", "par_map"], bit: 16, scripts_only: true, std_found: false, skip_iface: false });
-    return rows;
-}
-// Whether `text` calls one of the row's methods (code-aware) or writes its shape.
-pub fn auto_link_hit(row: &AutoLinkRow, text: &[u8]) -> bool {
-    if row.bit == 1 {
-        // `iter`: `.iter(` calls plus parenthesised ranges (`for x in (0..n)`).
-        return calls_any(text, string["iter"][..]) || uses_range_expr(text);
-    }
-    if row.bit == 0 {
-        return writes_map(text);
-    }
-    return calls_any(text, row.methods[..]);
-}
-// The names a source writes directly before `::` (`hash::fnv1a64`, `math::powf`), once each, outside
-// comments and strings: a script that names a standard-library module by path links it.
-pub fn qualified_names(text: &[u8]) -> u8[][] {
-    mut out := u8[][];
-    n := text.len();
-    mut i := 0;
-    while i < n {
-        ch := text[i];
-        if (ch == 47) && (i + 1 < n) && (text[i + 1] == 47) {
-            while (i < n) && (text[i] != 10) {
-                i += 1;
-            }
-            continue;
-        }
-        if (ch == 34) && fstring_quote(text, i) {
-            // An f-string's holes are code: scan them (fstring_code), not the text around them.
-            mut bad := 0;
-            fend := fstring_end(text, i - 1, &mut bad);
-            holes := fstring_code(text, i - 1, fend);
-            inner := qualified_names(&holes);
-            for q in inner.len() {
-                mut seen := false;
-                for k in out.len() {
-                    if out[k] == inner[q] {
-                        seen = true;
-                    }
-                }
-                if !seen {
-                    out.push(inner[q].copy());
-                }
-            }
-            i = fend;
-            continue;
-        }
-        if ch == 34 {
-            i += 1;
-            while (i < n) && (text[i] != 34) {
-                if text[i] == 92 {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if word_start(ch.u64()) && ((i == 0) || !word_byte(text[i - 1].u64())) {
-            start := i;
-            while (i < n) && word_byte(text[i].u64()) {
-                i += 1;
-            }
-            if (i + 1 < n) && (text[i] == 58) && (text[i + 1] == 58) && ((start == 0) || (text[start - 1] != 58)) {
-                mut name := u8[];
-                for k in start..i {
-                    name.push(text[k]);
-                }
-                mut seen := false;
-                for k in out.len() {
-                    if out[k] == name {
-                        seen = true;
-                    }
-                }
-                if !seen {
-                    out.push(name);
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-    return out;
-}
-// The modules a source's `@derive(...)` lists need: Eq `ops`, Ord `order`, Hash `hash`, Clone
-// `clone`, Debug `debug`, Default `default`, Error `errs`.
-pub fn derive_modules(text: &[u8]) -> u8[][] {
-    mut out := u8[][];
-    n := text.len();
-    mut i := 0;
-    while i + 8 < n {
-        if (((text[i] == 64) && (text[i..i + 8] == "@derive(")) || ((text[i] == 36) && (text[i..i + 8] == "$derive("))) {
-            mut j := i + 8;
-            while (j < n) && (text[j] != 41) {
-                start := j;
-                while (j < n) && word_byte(text[j].u64()) {
-                    j += 1;
-                }
-                word := text[start..j];
-                mut module := b"";
-                if word == "Eq" { module = b"ops"; }
-                if word == "Ord" { module = b"order"; }
-                if word == "Hash" { module = b"hash"; }
-                if word == "Clone" { module = b"clone"; }
-                if word == "Debug" { module = b"debug"; }
-                if word == "Default" { module = b"default"; }
-                if word == "Error" { module = b"errs"; }
-                if module.len() != 0 {
-                    mut seen := false;
-                    for k in out.len() {
-                        if out[k] == module {
-                            seen = true;
-                        }
-                    }
-                    if !seen {
-                        mut bytes := u8[];
-                        for k in module.len() {
-                            bytes.push(module[k]);
-                        }
-                        out.push(bytes);
-                    }
-                }
-                if j == start {
-                    j += 1;
-                }
-            }
-            i = j;
-        }
-        i += 1;
-    }
-    return out;
-}
 fn word_start(ch: u64) -> bool {
     return ((ch >= 97) && (ch <= 122)) || ((ch >= 65) && (ch <= 90)) || (ch == 95);
 }
 fn word_byte(ch: u64) -> bool {
     return word_start(ch) || ((ch >= 48) && (ch <= 57));
 }
-// Whether a source writes a map: a `:` directly inside square brackets (`[K: V]`, `["a": 1]`,
-// `[:]`). A slice's bounds are `..`, so a colon there is a map's. Comments and strings are skipped.
-pub fn writes_map(text: &[u8]) -> bool {
-    n := text.len();
-    mut depth := u8[];
-    mut i := 0;
-    while i < n {
-        ch := text[i];
-        if (ch == 47) && (i + 1 < n) && (text[i + 1] == 47) {
-            while (i < n) && (text[i] != 10) {
-                i += 1;
-            }
-            continue;
-        }
-        if (ch == 34) && fstring_quote(text, i) {
-            // An f-string's holes are code: scan them (fstring_code), not the text around them.
-            mut bad := 0;
-            fend := fstring_end(text, i - 1, &mut bad);
-            holes := fstring_code(text, i - 1, fend);
-            if writes_map(&holes) {
-                return true;
-            }
-            i = fend;
-            continue;
-        }
-        if ch == 34 {
-            i += 1;
-            while (i < n) && (text[i] != 34) {
-                if text[i] == 92 {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if (ch == 91) || (ch == 40) || (ch == 123) {
-            depth.push(ch);
-        } else if (ch == 93) || (ch == 41) || (ch == 125) {
-            if depth.len() != 0 {
-                depth.pop();
-            }
-        } else if (ch == 58) && (depth.len() != 0) && (depth[depth.len() - 1] == 91) {
-            // `::` is a path, not a map's colon.
-            colon_pair := ((i + 1 < n) && (text[i + 1] == 58)) || ((i > 0) && (text[i - 1] == 58));
-            if !colon_pair {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    return false;
+// Prescan declarations, imports, lowered map/derive syntax and embedded assets.
+// A method name carries no dependency, whether it appears in a script or a library.
+pub struct Prescan {
+    pub module: u8[],
+    pub uses: u8[][],
+    pub embeds: u8[][],
+    pub embed_untracked: bool,
+    pub implicit: u8[][]
 }
-// Whether `text` calls a method with one of `names`: a dot, the name, then `(` (spaces allowed).
-pub fn calls_any(text: &[u8], names: &[string]) -> bool {
+// Keep implicit dependencies separate: a lowered construct is not a source import.
+pub fn prescan(text: &[u8]) -> Prescan {
+    mut st := Prescan {
+        module: u8[],
+        uses: u8[][],
+        embeds: u8[][],
+        embed_untracked: false,
+        implicit: u8[][]
+    };
+    prescan_code(text, &mut st, true);
+    return st;
+}
+fn scan_unique(list: &mut u8[][], item: &[u8]) {
+    for k in list.len() {
+        if list[k] == item {
+            return;
+        }
+    }
+    list.push(item.copy());
+    return;
+}
+// Parse the argument of `@embed(...)` starting just after `(`. Returns index after `)` if valid,
+// or 0 if dynamic / malformed (caller marks embed_untracked).
+fn prescan_parse_embed(text: &[u8], pos: u64, out_path: &mut u8[]) -> u64 {
     n := text.len();
-    mut i := 0;
-    while i + 1 < n {
-        // A comment or a string literal is not a call.
-        if (text[i] == 47) && (text[i + 1] == 47) {
-            while (i < n) && (text[i] != 10) {
-                i += 1;
-            }
-            continue;
-        }
-        if (text[i] == 34) && fstring_quote(text, i) {
-            // An f-string's holes are code: scan them (fstring_code), not the text around them.
-            mut bad := 0;
-            fend := fstring_end(text, i - 1, &mut bad);
-            holes := fstring_code(text, i - 1, fend);
-            if calls_any(&holes, names) {
-                return true;
-            }
-            i = fend;
-            continue;
-        }
-        if text[i] == 34 {
-            i += 1;
-            while (i < n) && (text[i] != 34) {
-                if text[i] == 92 {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if text[i] == 46 {
-            mut j := i + 1;
-            while (j < n) && (((text[j] >= 97) && (text[j] <= 122)) || ((text[j] >= 65) && (text[j] <= 90)) || ((text[j] >= 48) && (text[j] <= 57)) || (text[j] == 95)) {
+    mut j := pos;
+    while (j < n) && ((text[j] == 32) || (text[j] == 9) || (text[j] == 10) || (text[j] == 13)) {
+        j += 1;
+    }
+    if j >= n {
+        return 0;
+    }
+    if text[j] == 34 {
+        // Normal string literal `"..."`.
+        j += 1;
+        while (j < n) && (text[j] != 34) {
+            if text[j] == 92 {
                 j += 1;
+                if j >= n {
+                    return 0;
+                }
+                e := text[j];
+                if e == 92 {
+                    out_path.push(92);
+                } else if e == 34 {
+                    out_path.push(34);
+                } else if e == 39 {
+                    out_path.push(39);
+                } else if e == 116 {
+                    out_path.push(9);
+                } else if e == 48 {
+                    out_path.push(0);
+                } else {
+                    // Reject newline/CR/unicode/hex escapes so fp/ line format stays lossless and exact.
+                    return 0;
+                }
+                j += 1;
+                continue;
             }
-            mut k := j;
-            while (k < n) && (text[k] == 32) {
-                k += 1;
+            if (text[j] == 10) || (text[j] == 13) {
+                return 0;
             }
-            if (j > i + 1) && (k < n) && (text[k] == 40) {
-                word := text[i + 1..j];
-                for m in names.len() {
-                    if names[m] == word {
-                        return true;
+            out_path.push(text[j]);
+            j += 1;
+        }
+        if (j >= n) || (text[j] != 34) {
+            return 0;
+        }
+        j += 1;
+    } else if (text[j] == 114) && (j + 1 < n) && ((text[j + 1] == 34) || (text[j + 1] == 35)) {
+        // Raw string literal `r"..."` or `r#"..."#`.
+        j += 1;
+        mut hashes := 0;
+        while (j < n) && (text[j] == 35) {
+            hashes += 1;
+            j += 1;
+        }
+        if (j >= n) || (text[j] != 34) {
+            return 0;
+        }
+        j += 1;
+        mut closed := false;
+        while j < n {
+            if text[j] == 34 {
+                mut ok := true;
+                if j + hashes >= n {
+                    return 0;
+                }
+                for h in hashes {
+                    if text[j + 1 + h] != 35 {
+                        ok = false;
+                        break;
                     }
                 }
+                if ok {
+                    j = j + 1 + hashes;
+                    closed = true;
+                    break;
+                }
             }
-            i = j;
+            if (text[j] == 10) || (text[j] == 13) {
+                return 0;
+            }
+            out_path.push(text[j]);
+            j += 1;
+        }
+        if !closed {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    while (j < n) && ((text[j] == 32) || (text[j] == 9) || (text[j] == 10) || (text[j] == 13)) {
+        j += 1;
+    }
+    if (j >= n) || (text[j] != 41) {
+        return 0;
+    }
+    return j + 1;
+}
+fn prescan_code(text: &[u8], st: &mut Prescan, top_level: bool) {
+    n := text.len();
+    mut depth := u8[];
+    // The next word after `module` / `use` (comments and newlines are trivia).
+    mut header: u64 = 0;
+    mut derive: u64 = 0;
+    mut has_map := false;
+    mut i: u64 = 0;
+    while i < n {
+        ch := text[i];
+        if ch <= 32 {
+            i += 1;
             continue;
         }
-        i += 1;
-    }
-    return false;
-}
-
-
-// Whether a source writes a parenthesised range expression `(a..b)` / `(a..=b)` (e.g. `(1..6).map(...)`),
-// which lowers to `iter::upto` / `iter::upto_inclusive` without requiring an explicit `use iter;`.
-pub fn uses_range_expr(text: &[u8]) -> bool {
-    n := text.len();
-    mut i := 0;
-    mut pdepth := 0;
-    mut bdepth := 0;
-    while i + 1 < n {
-        ch := text[i];
-        if (ch == 47) && (text[i + 1] == 47) {
+        // Line comment `// ...` and nested block comment `/* ... */`
+        if (ch == 47) && (i + 1 < n) && (text[i + 1] == 47) {
+            i += 2;
             while (i < n) && (text[i] != 10) {
                 i += 1;
             }
             continue;
         }
-        if (ch == 34) && fstring_quote(text, i) {
-            // An f-string's holes are code: scan them (fstring_code), not the text around them.
-            mut bad := 0;
-            fend := fstring_end(text, i - 1, &mut bad);
-            holes := fstring_code(text, i - 1, fend);
-            if uses_range_expr(&holes) {
-                return true;
+        if (ch == 47) && (i + 1 < n) && (text[i + 1] == 42) {
+            mut cdepth: u64 = 1;
+            i += 2;
+            while (i < n) && (cdepth != 0) {
+                if text[i] == 10 {
+                    i += 1;
+                } else if (text[i] == 47) && (i + 1 < n) && (text[i + 1] == 42) {
+                    cdepth += 1;
+                    i += 2;
+                } else if (text[i] == 42) && (i + 1 < n) && (text[i + 1] == 47) {
+                    cdepth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i = fend;
             continue;
         }
+        // Char / byte literal `'x'`, `'"'`, `'\n'`, `'\u{...}'`
+        if ch == 39 {
+            mut j := i + 1;
+            if (j < n) && (text[j] == 92) {
+                j += 2;
+                while (j < n) && (text[j] != 39) && (text[j] != 10) && (j < i + 12) {
+                    j += 1;
+                }
+            } else if j < n {
+                j += 1;
+                while (j < n) && ((text[j] & 192) == 128) {
+                    j += 1;
+                }
+            }
+            if (j < n) && (text[j] == 39) {
+                i = j + 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // String / f-string literal
         if ch == 34 {
+            if fstring_quote(text, i) {
+                mut bad := 0;
+                fend := fstring_end(text, i - 1, &mut bad);
+                if fend > i {
+                    holes := fstring_code(text, i - 1, fend);
+                    prescan_code(&holes, &mut st, false);
+                    i = fend;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             i += 1;
             while (i < n) && (text[i] != 34) {
                 if text[i] == 92 {
@@ -487,20 +385,141 @@ pub fn uses_range_expr(text: &[u8]) -> bool {
             i += 1;
             continue;
         }
-        if ch == 40 {
-            pdepth += 1;
-        } else if (ch == 41) && (pdepth != 0) {
-            pdepth -= 1;
-        } else if ch == 91 {
-            bdepth += 1;
-        } else if (ch == 93) && (bdepth != 0) {
-            bdepth -= 1;
-        } else if (ch == 46) && (text[i + 1] == 46) && (pdepth != 0) && (bdepth == 0) {
-            return true;
+        if ch == 36 {
+            derive = 1;
+            i += 1;
+            continue;
+        }
+        if ch == 64 {
+            mut arg := i + 1;
+            while (arg < n) && (text[arg] <= 32) {
+                arg += 1;
+            }
+            if (arg < n) && (text[arg] == 47) {
+                // Comments between the sigil and its name require the tokenizer.
+                st.embed_untracked = true;
+            }
+            if (arg + 5 <= n) && (text[arg..arg + 5] == "embed") {
+                arg += 5;
+                while (arg < n) && (text[arg] <= 32) {
+                    arg += 1;
+                }
+                if (arg == n) || (text[arg] != 40) {
+                    st.embed_untracked = true;
+                    i = arg;
+                    continue;
+                }
+                mut epath := u8[];
+                next := prescan_parse_embed(text, arg + 1, &mut epath);
+                if next != 0 {
+                    scan_unique(&mut st.embeds, epath);
+                    i = next;
+                } else {
+                    st.embed_untracked = true;
+                    i = arg + 1;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // A single colon inside brackets, not a named argument or a path separator.
+        if (ch == 40) || (ch == 91) || (ch == 123) {
+            if (derive == 2) && (ch == 40) {
+                derive = 3;
+            }
+            depth.push(ch);
+            i += 1;
+            continue;
+        }
+        if (ch == 41) || (ch == 93) || (ch == 125) {
+            derive = 0;
+            if depth.len() != 0 {
+                depth.pop() ?? panic("depth is not empty");
+            }
+            i += 1;
+            continue;
+        }
+        if ch == 58 {
+            if !has_map && (depth.len() != 0) && (depth[depth.len() - 1] == 91) {
+                colon_pair := ((i + 1 < n) && (text[i + 1] == 58)) || ((i > 0) && (text[i - 1] == 58));
+                if !colon_pair {
+                    has_map = true;
+                    scan_unique(&mut st.implicit, "hashmap");
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if word_byte(ch.u64()) {
+            start := i;
+            while (i < n) && word_byte(text[i].u64()) {
+                i += 1;
+            }
+            word := text[start..i];
+            if top_level && (depth.len() == 0) {
+                if header == 1 {
+                    st.module = word.copy();
+                    header = 0;
+                } else if header == 2 {
+                    scan_unique(&mut st.uses, word);
+                    header = 0;
+                } else if word == "module" {
+                    header = 1;
+                } else if word == "use" {
+                    header = 2;
+                }
+            }
+            if derive == 1 {
+                derive = 0;
+                if word == "derive" {
+                    derive = 2;
+                }
+            } else if derive == 3 {
+                if word == "Eq" { scan_unique(&mut st.implicit, "ops"); }
+                else if word == "Ord" { scan_unique(&mut st.implicit, "order"); }
+                else if word == "Hash" { scan_unique(&mut st.implicit, "hash"); }
+                else if word == "Clone" { scan_unique(&mut st.implicit, "clone"); }
+                else if word == "Debug" { scan_unique(&mut st.implicit, "debug"); }
+                else if word == "Default" { scan_unique(&mut st.implicit, "default"); }
+                else if word == "Error" { scan_unique(&mut st.implicit, "errs"); }
+            }
+            // Raw string / byte raw string: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`
+            if ((word == "r") || (word == "br")) && (i < n) && ((text[i] == 34) || (text[i] == 35)) {
+                mut h: u64 = 0;
+                while (i + h < n) && (text[i + h] == 35) {
+                    h += 1;
+                }
+                if (i + h < n) && (text[i + h] == 34) {
+                    i = i + h + 1;
+                    while i < n {
+                        if text[i] == 34 {
+                            mut ok := true;
+                            if i + h >= n {
+                                ok = false;
+                            } else {
+                                for k in h {
+                                    if text[i + 1 + k] != 35 {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                i = i + 1 + h;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            continue;
         }
         i += 1;
     }
-    return false;
+    return;
 }
 
 // ---- f-strings ----------------------------------------------------------------------------------

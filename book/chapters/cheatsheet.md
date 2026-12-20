@@ -26,7 +26,7 @@ is checked to agree.
 | `F: Fn() -> R + Send + 'static` | `f: FnMut<Owned, Send>() -> R` | Bounds on the closure type: `Send`, `Share` (Rust's `Sync`), `Owned` (no borrows). A bare `Fn(..)` is neither `Send` nor `Share`. |
 | `data.par_chunks_mut(n).for_each(f)` (rayon) | `data.par_chunks_mut(n, f)` | Pieces of at most `n` elements; `f(base, piece)` gets the piece's first index; the split never depends on the number of cores. `v.into_par_chunks(n, f)`, `pool::range` and `data.par_chunks_reduce(..)` are the owned, index and folding forms. |
 | `rayon::join(a, b)` | `pool::join(a, b)` | `a` may run on another worker; `b` runs here. |
-| `v.iter().filter(..).collect()` | `v.iter().filter(..).collect()` | Borrows `v` and yields `&T`, lazily, in both; `v.into_iter()` moves the elements out. |
+| `v.iter().filter(..).collect()` | `v.iter().filter(..).collect()` | `use iter;` to borrow `v` and yield `&T` lazily; `use vecs;` for `v.into_iter()` to move the elements out. |
 | `Rc::new(v)`, `Rc::clone(&r)` | `rc::Rc::new(v)`, `r.clone()` | `Arc` is the same shape. |
 | `impl Drop for Guard` | `impl Drop for Guard` | |
 | `let mut x: u32 = 5;` | `mut x: u32 = 5;` | `name := e` infers, `name: T = e` states the type; bare `x = e` is always assignment. |

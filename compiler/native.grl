@@ -1,5 +1,6 @@
 module native;
 use types;
+use ir;
 use mir;
 use llvm_mir;
 use native_mir;
@@ -1727,6 +1728,7 @@ struct C {
     // pass where every implementation is known and the derives can be checked field by field.
     dr_applied: u64[],
     dr_start: u64[],
+    dr_hole: u64,
     // The pass a derive is being expanded in, for --show-derives and for the call trace.
     dr_pass: u64,
     // The expansions this file's declarations asked for in the pass being parsed (dr_parse_tail).
@@ -20102,6 +20104,7 @@ fn find_interface(c: &C, module: &[u8], name: &[u8]) -> u64 {
 // Generated paths name their defining library directly. Keep the boundary in
 // compiler state (not in the source text) across passes and body workers.
 fn dr_generated(c: &C) -> bool {
+    if (c.dr_hole != 0) && (c.file == c.dr_hole) { return true; }
     return (c.file < c.dr_start.len()) && (c.dr_start[c.file] != 0) && (c.pos >= c.dr_start[c.file]);
 }
 fn import_index(c: &C, local: &[u8]) -> u64 {
@@ -20142,7 +20145,28 @@ fn resolve_mod_name(c: &mut C, name: &[u8]) -> u8[] {
     if mapped.len() != 0 {
         return mapped;
     }
-    return map_module(&mut c, name);
+    home := map_module(&mut c, name);
+    // `::` also qualifies types and interfaces. Check only actual modules here,
+    // never names such as `Result::Ok`, an imported type alias or `u64::MAX`.
+    if !dr_generated(&c) && !same(home, "runtime") && !same(home, "host") && !module_in_scope(&c, home)
+        && (mod_known(&c, home) || mod_from_iface(&c, home)) && (import_index(&c, name) == 0) {
+        here := module_copy(&mut c);
+        if (find_decl_internal(&mut c, here, name) == 0) && (find_interface_direct(&c, here, name) == 0)
+            && (find_alias_direct(&mut c, here, name) == 0) {
+            missing_import(&mut c, name);
+        }
+    }
+    return home;
+}
+fn missing_import(c: &mut C, name: &[u8]) {
+    mut help := copy_bytes("add `use ");
+    push_bytes(&mut help, name);
+    push_bytes(&mut help, ";` to this module");
+    diag_help(&mut c, help);
+    mut msg := copy_bytes("module `");
+    push_bytes(&mut msg, name);
+    push_bytes(&mut msg, "` is not in scope");
+    fail(&mut c, msg);
 }
 fn resolve_reexport(c: &mut C, module: &[u8], name: &[u8]) -> ResolvedImport {
     first := find_reexport_direct(&c, module, name);
@@ -31359,6 +31383,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         dr_used: vec_borrow(&s.dr_used),
         dr_applied: vec_borrow(&s.dr_applied),
         dr_start: vec_borrow(&s.dr_start),
+        dr_hole: s.dr_hole,
         dr_pass: s.dr_pass,
         dr_tail: u8[],
         dr_errors: DrError[],
@@ -34721,6 +34746,23 @@ fn inherent_bindings(c: &mut C, key: u64, actual: u64) -> (u64, u64[]) {
     }
     return (1, map);
 }
+// Replayed generic bodies loaded from a checked interface have no source imports
+// here. They use the definition's validated body, never the instantiating file's uses.
+fn module_in_scope(c: &C, home: &[u8]) -> bool {
+    return same(home, "core") || same(home, "scalar") || uses_module(c, c.module, home)
+        || !uses_module(c, c.module, c.module);
+}
+// Inherent methods on a named type belong to the type. A library extension of a
+// built-in type belongs to its defining module instead: loading an interface because
+// a dependency needs it does not silently extend every caller's vocabulary.
+fn inherent_in_scope(c: &mut C, key: u64, method: u64) -> bool {
+    if module_in_scope(&c, c.funcs[method - 1].home) {
+        return true;
+    }
+    owner := inherent_owner_type(&mut c, key);
+    k := ty_kind(&mut c, owner);
+    return (k == 39) || ((k == 8) && !written_named(&mut c, owner));
+}
 // The inherent method `name` that a written-type impl gives a receiver of type `ty`, or 0. An impl
 // whose owner is written concretely (`impl u64[]`) wins over a generic one (`impl<T> T[]`); two
 // impls that both define the name for the receiver are ambiguous, as two interfaces would be.
@@ -34735,7 +34777,7 @@ fn inherent_method_split(c: &mut C, ty: u64, name: &[u8]) -> (u64, u64) {
         }
         owner := inherent_type_module(key);
         m := find_func(&mut c, owner, name);
-        if m == 0 {
+        if (m == 0) || !inherent_in_scope(&mut c, key, m) {
             continue;
         }
         record := impl_record(&mut c, key);
@@ -34786,7 +34828,7 @@ fn inherent_unmet_bound(c: &mut C, ty: u64, name: &[u8]) -> (u8[], u8[]) {
         }
         owner := inherent_type_module(key);
         m := find_func(&mut c, owner, name);
-        if m == 0 {
+        if (m == 0) || !inherent_in_scope(&mut c, key, m) {
             continue;
         }
         sets := copy_constraints(&c.impl_params[record - 1].interfaces);
@@ -40010,12 +40052,8 @@ fn in_std_dir(c: &C, path: &[u8]) -> u64 {
 // command line's own. The closure is a queue, so a chain of imports resolves transitively, and a
 // name enters the set before its own `use` lines are read, so a cycle ends instead of looping.
 //
-// A source's header - its `module` line and its `use` lines - is scanned before anything is parsed,
-// when the module set is computed. `header_of` reads only that region of the text.
-struct Header {
-    module: u8[],
-    uses: u8[][]
-}
+// Read only the module name to seed the queue. All source dependencies come from
+// lexer::prescan, shared with the incremental driver and the separate-build graph.
 fn hdr_skip_space(text: &[u8], from: u64, end: u64) -> u64 {
     mut i := from;
     while i < end {
@@ -40044,9 +40082,6 @@ fn hdr_word(text: &[u8], from: u64, end: u64) -> u8[] {
     }
     return out;
 }
-// The header and top-level `use` / `pub use` imports of one source: the module it declares
-// (empty when it declares none, which only the entry file may do) and every module named in a
-// top-level `use` / `pub use` / `pub(crate) use` line (tracked at brace depth 0).
 // Fast module declaration extractor: reads only the leading header (before any non-`use` item)
 // so large files like `runtime.grl` are identified in nanoseconds without scanning their bodies.
 fn module_decl_of(text: &[u8]) -> u8[] {
@@ -40109,112 +40144,6 @@ fn module_decl_of(text: &[u8]) -> u8[] {
     }
     return u8[];
 }
-fn header_of(text: &[u8]) -> Header {
-    mut h := Header { module: u8[], uses: u8[][] };
-    mut pos: u64 = 0;
-    mut depth: u64 = 0;
-    mut in_header := true;
-    while pos < text.len() {
-        mut end := pos;
-        while end < text.len() {
-            if text[end] == 10 {
-                break;
-            }
-            end += 1;
-        }
-        a := hdr_skip_space(text, pos, end);
-        if (depth == 0) && (a < end) && (text[a] != 47) {
-            c0 := text[a];
-            if (c0 != 117) && (c0 != 112) && !(in_header && (c0 == 109)) {
-                in_header = false;
-            } else {
-            w := hdr_word(text, a, end);
-            if same(w, "use") {
-                b := hdr_skip_space(text, a + w.len(), end);
-                name := hdr_word(text, b, end);
-                if name.len() != 0 {
-                    h.uses.push(name);
-                }
-            } else if same(w, "pub") {
-                mut b := hdr_skip_space(text, a + w.len(), end);
-                if (b < end) && (text[b] == 40) {
-                    b += 1;
-                    while (b < end) && (text[b] != 41) {
-                        b += 1;
-                    }
-                    if b < end {
-                        b += 1;
-                    }
-                    b = hdr_skip_space(text, b, end);
-                }
-                w2 := hdr_word(text, b, end);
-                if same(w2, "use") {
-                    s := hdr_skip_space(text, b + w2.len(), end);
-                    name := hdr_word(text, s, end);
-                    if name.len() != 0 {
-                        h.uses.push(name);
-                    }
-                } else {
-                    in_header = false;
-                }
-            } else if in_header && same(w, "module") {
-                b := hdr_skip_space(text, a + w.len(), end);
-                name := hdr_word(text, b, end);
-                if name.len() != 0 {
-                    h.module = name;
-                }
-            } else if in_header && same(w, "unsafe") {
-                b := hdr_skip_space(text, a + w.len(), end);
-                w2 := hdr_word(text, b, end);
-                if !same(w2, "module") {
-                    in_header = false;
-                } else {
-                    s := hdr_skip_space(text, b + w2.len(), end);
-                    name := hdr_word(text, s, end);
-                    if name.len() != 0 {
-                        h.module = name;
-                    }
-                }
-            } else {
-                in_header = false;
-            }
-            }
-        }
-        // Update brace depth across this line (skipping `//` comments and string/char literals).
-        mut k := pos;
-        while k < end {
-            ch := text[k];
-            if (ch == 47) && (k + 1 < end) && (text[k + 1] == 47) {
-                break;
-            }
-            if (ch == 34) || (ch == 39) {
-                q := ch;
-                k += 1;
-                while (k < end) && (text[k] != q) {
-                    if text[k] == 92 {
-                        k += 1;
-                    }
-                    k += 1;
-                }
-                if k < end {
-                    k += 1;
-                }
-                continue;
-            }
-            if ch == 123 {
-                depth += 1;
-            } else if (ch == 125) && (depth > 0) {
-                depth -= 1;
-            } else if (ch == 59) && (depth == 0) {
-                end = k;
-                break;
-            }
-            k += 1;
-        }
-        pos = end + 1;
-    }
-    return h;
-}
 // The directory *containing* `path`, separator included, or empty for a bare name.
 fn mod_dirname(path: &[u8]) -> u8[] {
     mut cut := 0;
@@ -40256,17 +40185,15 @@ fn mod_add_root(c: &mut C, dir: &[u8]) {
     c.mod_roots.push(copy_bytes(dir));
     return;
 }
-// The file a module name resolves to, or empty: `ROOT/NAME.grl` in the first root that holds it.
-// A method a standard-library module this build did not link defines: say which, rather than leave
-// "has no method" reading as if the type could not do it.
-fn hint_unlinked_method(c: &mut C, name: &[u8]) {
-    home := unlinked_std_method(&mut c, name);
+// Missing extension: report the import, even if a dependency linked the provider.
+fn hint_unlinked_method(c: &mut C, ty: u64, name: &[u8]) {
+    home := unlinked_std_method(&mut c, ty, name);
     if home.len() != 0 {
         mut help := copy_bytes("`");
         push_bytes(&mut help, name);
         push_bytes(&mut help, "` is defined in the `");
         push_bytes(&mut help, home);
-        push_bytes(&mut help, "` module, which this build does not include: add `use ");
+        push_bytes(&mut help, "` module: add `use ");
         push_bytes(&mut help, home);
         push_bytes(&mut help, ";`");
         diag_help(&mut c, help);
@@ -40314,23 +40241,62 @@ fn lazy_vector_hint(c: &mut C, k: u64, name: &[u8]) -> bool {
     push_bytes(&mut help, name);
     push_bytes(&mut help, "` is a lazy `iter::Iterator` method: write `");
     push_bytes(&mut help, example);
-    push_bytes(&mut help, "` (or `v.into_iter().map(..).collect()` to move owned elements)");
+    push_bytes(&mut help, "` with `use iter;` (or `v.into_iter().map(..).collect()` with `use vecs;` to move owned elements)");
     diag_help(&mut c, help);
     return true;
 }
-// The standard-library module, not linked in this build, that declares a method `name` inside an
-// `impl` (a `pub fn name(` line indented under one), or empty. Read only on the error path.
-fn unlinked_std_method(c: &mut C, name: &[u8]) -> u8[] {
-    mut needle := copy_bytes("    pub fn ");
-    push_bytes(&mut needle, name);
+// Suggest an import only for an inherent impl whose receiver can serve the
+// expression. A `Map::iter` or `Cursor::iter` cannot explain a missing vector
+// method. This runs only after normal method lookup (including bounds) failed.
+fn extension_hint_matches(c: &mut C, ty: u64, text: &[u8], name: &[u8]) -> bool {
+    toks := lexer::tokenize(text);
+    shown := source_type_name(&mut c, ty);
+    k := ty_kind(&mut c, ty);
+    vec := (k == 3) || (k == 6);
+    bytes := byte_sequence_value(&mut c, ty) || is_str(&mut c, ty);
+    mut depth := 0;
+    mut start := 0;
+    mut fits := false;
+    for i in toks.len() {
+        t := &toks[i];
+        if t.kind == 123 {
+            if (depth == 0) && (start != 0) && (i > start) {
+                owner := text[toks[start].start..toks[i - 1].end];
+                fits = same(owner, shown) || (vec && same(owner, "T[]"))
+                    || ((vec || (k == 5) || (k == 27)) && same(owner, "[T]"))
+                    || (bytes && same(owner, "[u8]")) || ((k == 4) && same(owner, "str"));
+            }
+            depth += 1;
+        } else if (t.kind == 125) && (depth != 0) {
+            depth -= 1;
+            if depth == 0 {
+                fits = false;
+                start = 0;
+            }
+        } else if depth == 0 {
+            if lexer::token_text_is(text, t, "impl") || ((start != 0) && (t.kind == 62)) {
+                start = i + 1;
+            } else if lexer::token_text_is(text, t, "for") {
+                start = 0;
+            }
+        } else if fits && (depth == 1) && (i >= 2) && lexer::token_text_is(text, t, name)
+            && lexer::token_text_is(text, &toks[i - 1], "fn") && lexer::token_text_is(text, &toks[i - 2], "pub") {
+            return true;
+        }
+    }
+    return false;
+}
+fn std_hint_dirs(c: &C) -> u8[][] {
     // The standard-library directories: the module roots, and the directory of the `core.grl` this
     // build was handed (the driver passes its resolved files directly).
     mut dirs := u8[][];
     for r in c.mod_roots.len() {
-        dirs.push(mod_dir(c.mod_roots[r]));
+        if dir_has_std_marker(norm_dir_prefix(c.mod_roots[r])) {
+            dirs.push(mod_dir(c.mod_roots[r]));
+        }
     }
     for f in c.mod_base + c.mod_files.len() {
-        path := input_path(&c, f);
+        path := input_path(c, f);
         n := path.len();
         if (n >= 8) && same(path[n - 8.. n], "core.grl") && ((n == 8) || (path[n - 9] == 47) || (path[n - 9] == 92)) {
             dirs.push(copy_bytes(path[0.. n - 8]));
@@ -40379,6 +40345,24 @@ fn unlinked_std_method(c: &mut C, name: &[u8]) -> u8[] {
             }
         }
     }
+    return dirs;
+}
+fn module_available(c: &C, name: &[u8]) -> bool {
+    dirs := std_hint_dirs(c);
+    for i in dirs.len() {
+        mut path := dirs[i].copy();
+        push_bytes(&mut path, name);
+        push_bytes(&mut path, ".grl");
+        if mod_file_exact(path) {
+            return true;
+        }
+    }
+    return false;
+}
+fn unlinked_std_method(c: &mut C, ty: u64, name: &[u8]) -> u8[] {
+    mut needle := copy_bytes("pub fn ");
+    push_bytes(&mut needle, name);
+    dirs := std_hint_dirs(&c);
     for r in dirs.len() {
         dir := dirs[r].copy();
         entries := host::list_dir(dir);
@@ -40389,20 +40373,20 @@ fn unlinked_std_method(c: &mut C, name: &[u8]) -> u8[] {
                 continue;
             }
             module := copy_bytes(entry[0.. n - 4]);
-            if mod_known(&c, module) {
+            if module_in_scope(&c, module) {
                 continue;
             }
             mut path := dir.copy();
             push_bytes(&mut path, entry);
             text := host::read_file(path);
-            m := needle.len();
+            // Cheap filter before tokenizing a candidate; never resolve a dependency here.
             mut i := 0;
-            while i + m < text.len() {
-                if ((i == 0) || (text[i - 1] == 10)) && same(text[i.. i + m], needle) {
-                    after := text[i + m];
-                    if (after == 40) || (after == 60) {
+            while i + needle.len() < text.len() {
+                if (text[i] == 112) && same(text[i..i + needle.len()], needle) {
+                    if extension_hint_matches(&mut c, ty, text, name) {
                         return module;
                     }
+                    break;
                 }
                 i += 1;
             }
@@ -40410,6 +40394,7 @@ fn unlinked_std_method(c: &mut C, name: &[u8]) -> u8[] {
     }
     return u8[];
 }
+// The file a module name resolves to, or empty: `ROOT/NAME.grl` in the first root that holds it.
 fn mod_find(c: &C, name: &[u8]) -> u8[] {
     for i in c.mod_roots.len() {
         mut path := mod_dir(c.mod_roots[i]);
@@ -40655,7 +40640,7 @@ fn resolve_modules(c: &mut C, offset: u64) {
             c.mod_base_names.push(copy_bytes("main"));
         }
         // The trusted `runtime` base (runtime.grl + os-*.grl, ~500 KB) never `use`s stdlib modules
-        // and never triggers implicit `iter`/script imports; skipping its full-body scans saves
+        // and has no map literals or derives; skipping its full-body scans saves
         // ~50M instructions on every `--print-inputs` probe.
         if !same(name, "runtime") {
             queue.push(path.copy());
@@ -40667,9 +40652,7 @@ fn resolve_modules(c: &mut C, offset: u64) {
     // `core` is part of every program that has it: `Some(x)` and `None` lower to its constructors.
     // `scalar` is too: the methods of the integers, `char` and the floats' bits (`x.abs()`,
     // `c.to_digit(10)`, `f64::from_bits(b)`), which a program calls without importing anything.
-    // They are the two names asked for without a `use` line, and a root without the file has
-    // neither. (`scalar` is not in core because the published bootstrap compiles core, and it does
-    // not accept an impl on `u64`.)
+    // They form the fixed prelude. A root without the files has neither.
     for implicit in 2 {
         mut name := "core";
         if implicit == 1 {
@@ -40696,51 +40679,13 @@ fn resolve_modules(c: &mut C, offset: u64) {
         if text.len() == 0 {
             text = host::read_file(file);
         }
-        h := header_of(text);
+        h := lexer::prescan(text);
         if (fidx != 0) && (h.module.len() != 0) {
             c.mod_file_names[fidx - 1] = h.module.copy();
         }
-        // Implicit standard-library modules, one table (lexer::auto_link_table): a source that calls
-        // a built-in type's method (`.sort(`, `.split(`, `.iter(`), writes a map type, or (in a
-        // script) calls a float method brings the defining module in with no `use` line. Detection
-        // is code-aware (comments and literals do not count). A script's own files only get the
-        // `scripts_only` rows - those without a `module` line and outside std/; a declared module
-        // names what it uses with `use`, so what it builds against never depends on method names
-        // its text calls, the non-script rows (iter, results, hashmap: built-in syntax in any
-        // module) excepted.
-        is_script := (in_std_dir(&c, file) == 0) && (h.module.len() == 0);
-        for row in lexer::auto_link_table() {
-            if mod_known(&c, row.module.bytes()) {
-                continue;
-            }
-            if row.scripts_only && !is_script {
-                continue;
-            }
-            if row.skip_iface && mod_from_iface(&c, row.module.bytes()) {
-                continue;
-            }
-            if !lexer::auto_link_hit(&row, text) {
-                continue;
-            }
-            found := mod_find(&c, row.module.bytes());
-            if (found.len() != 0) && (!row.std_found || (in_std_dir(&c, found) != 0)) {
-                c.mod_names.push(copy_bytes(row.module.bytes()));
-                c.mod_file_names.push(copy_bytes(row.module.bytes()));
-                c.mod_files.push(found.copy());
-                queue.push(found);
-                queue_text.push(u8[]);
-                queue_fidx.push(c.mod_files.len());
-            }
-        }
-        // A derive names its library even in a declared module. Only scripts also link qualified
-        // paths (`hash::fnv1a64`) without a `use` line.
-        mut wanted := lexer::derive_modules(text);
-        if is_script {
-            qualified := lexer::qualified_names(text);
-            for q in qualified.len() {
-                wanted.push(copy_bytes(qualified[q]));
-            }
-        }
+        // Only compiler-lowered syntax can request a library dependency without a `use`.
+        // Identifiers in method calls are local to their receiver, not module names.
+        wanted := h.implicit;
         for w in wanted.len() {
             if !mod_known(&c, wanted[w]) && !mod_from_iface(&c, wanted[w]) {
                 found := mod_find(&c, wanted[w]);
@@ -54450,7 +54395,8 @@ fn scalar_static(c: &mut C, m: &[u8], name: &[u8]) -> u8[] {
             continue;
         }
         owner := inherent_type_module(key);
-        if find_func(&mut c, owner, name) != 0 {
+        method := find_func(&mut c, owner, name);
+        if (method != 0) && inherent_in_scope(&mut c, key, method) {
             return owner;
         }
     }
@@ -54525,6 +54471,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             push_bytes(&mut help, guess);
             push_bytes(&mut help, "`");
             diag_help(&mut c, help);
+        }
+        if !module_in_scope(&c, m) && module_available(&c, m) {
+            missing_import(&mut c, m);
         }
         mut msg := copy_bytes("unknown function `");
         push_bytes(&mut msg, name);
@@ -58284,6 +58233,12 @@ fn capture_end(text: &[u8], from: u64) -> u64 {
 }
 fn virtual_expr(c: &mut C, label: &[u8], text: &[u8]) -> Val {
     file := virtual_source(&mut c, label, text);
+    // A generated Debug method interpolates a qualified call. Preserve that
+    // origin only for its own virtual file (including a nested format hole).
+    outer_hole := c.dr_hole;
+    if dr_generated(&c) {
+        c.dr_hole = file;
+    }
     saved_file := c.file;
     saved_pos := c.pos;
     saved_cf_start := c.cf_start;
@@ -58312,6 +58267,7 @@ fn virtual_expr(c: &mut C, label: &[u8], text: &[u8]) -> Val {
     c.cf_local = saved_cf_local;
     c.none_start = saved_none_start;
     c.none_end = saved_none_end;
+    c.dr_hole = outer_hole;
     return v;
 }
 fn format_pieces(c: &mut C, acc: u64) -> bool {
@@ -63833,7 +63789,7 @@ fn inherent_type_access_one(c: &mut C, name: &[u8], ty: u64, recv: u64) -> u64 {
         }
         owner := inherent_type_module(key);
         m := find_func(&mut c, owner, name);
-        if m == 0 {
+        if (m == 0) || !inherent_in_scope(&mut c, key, m) {
             continue;
         }
         record := impl_record(&mut c, key);
@@ -70230,7 +70186,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         }
         is_step := same(name, "next_up") || same(name, "next_down");
         if (f.len() == 0) && !is_step {
-            hint_unlinked_method(&mut c, name);
+            hint_unlinked_method(&mut c, xty, name);
             fail(&mut c, "unknown float method (sqrt, abs, floor, ceil, trunc, round, round_ties_even, mul_add, min, max, is_nan, is_finite, is_infinite, next_up, next_down)");
         }
         expect(&mut c, ")");
@@ -70303,7 +70259,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             result = 0;
         }
         if f.len() == 0 {
-            hint_unlinked_method(&mut c, name);
+            hint_unlinked_method(&mut c, xty, name);
             fail(
                 &mut c,
                 "unknown char method (is_alphabetic, is_alphanumeric, is_ascii_digit, is_whitespace, is_uppercase, is_lowercase, is_ascii, to_upper, to_lower, len_utf8)"
@@ -70337,7 +70293,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
     }
     if c.raw == 0 {
         if (k != 3) && (k != 4) && (k != 5) && (k != 6) && (k != 27) {
-            hint_unlinked_method(&mut c, name);
+            hint_unlinked_method(&mut c, xty, name);
             mut msg := copy_bytes("`");
             push_bytes(&mut msg, source_type_name(&mut c, xty));
             push_bytes(&mut msg, "` has no method `");
@@ -70503,7 +70459,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         if same(name, "chars") && byte_sequence_value(&mut c, inty) {
             diag_help(&mut c, "add `use strings;`: `s.chars()` is its lazy iterator over the code points");
         } else if !lazy_vector_hint(&mut c, k, name) {
-            hint_unlinked_method(&mut c, name);
+            hint_unlinked_method(&mut c, xty, name);
         }
         recv := source_type_name(&mut c, xty);
         mut msg := copy_bytes("`");
@@ -77075,7 +77031,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
             fname = "upto_inclusive";
         }
         rf := find_func(&mut c, "iter", fname.bytes());
-        if rf == 0 {
+        if (rf == 0) || !module_in_scope(&c, "iter") {
             fail_at(&mut c, at_range, "range expressions require the `iter` module (add `use iter;`)");
         }
         mut rargs := u64[];
@@ -94283,6 +94239,7 @@ pub fn main() -> u64 {
         dr_used: u64[],
         dr_applied: u64[],
         dr_start: u64[],
+        dr_hole: 0,
         dr_pass: 0,
         dr_tail: u8[],
         dr_errors: DrError[],

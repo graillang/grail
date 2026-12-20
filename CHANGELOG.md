@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Breaking — explicit extension imports:** Scripts and named modules use the same
+  rule. Add `use vecs;` for `.sort()` / `.into_iter()`, `use iter;` for `.iter()` /
+  `(lo..hi)` values, `use strings;` for `.trim()`, `use math;` for `.sin()`, and
+  `use pool;` for `.par_map()`. Import qualified module references directly, too.
+  Names in another module or a string never supply an import. Basic vector access
+  (`get`, `first`, `last`) and result `map_err` moved to `core`; remove `use results;`.
+  See [Modules](docs/reference.md#modules-visibility-and-imports).
+
 - **Compile-time expressions:** `@` is now the only spelling even inside a larger
   expression or argument list. `grail fmt --migrate` converts `comptime (a + b)` to
   `@(a + b)` and `comptime f()` to `@f()`. Diagnostics use the same syntax.
