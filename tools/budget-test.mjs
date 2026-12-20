@@ -73,7 +73,7 @@ const cases = [
   {
     name: 'comptime',
     what: 'compile-time evaluation of `main::BIG`',
-    source: 'fn spin(n: u64) -> u64 {\n    mut t := 0;\n    for i in n {\n        t += i;\n    }\n    return t;\n}\nBIG := spin(5000000);\nfn main() { println(BIG); }\n',
+    source: 'fn spin(n: u64) -> u64 {\n    mut t := 0;\n    for i in n {\n        t += i;\n    }\n    return t;\n}\nconst BIG: u64 = spin(5000000);\nfn main() { println(BIG); }\n',
   },
 ];
 
