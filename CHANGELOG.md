@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **Text vs. elements:** on `&str` and `string`, `get(start..end)` checks UTF-8
+  boundaries. Use `.bytes()` before generic slice methods (`get(i)`, `first`,
+  `last`, `iter`), or `.chars()` for Unicode scalar values. Concrete byte APIs
+  are unchanged. Fixed a stale generic-parameter entry in interface builds when
+  two modules extend the same receiver.
+
+- **Safe element access:** slices and vectors share `get`, `first` and `last`
+  in `core`. These borrow an element or return `None`, with checked `$no_alloc`
+  and `$no_panic` contracts, including on byte views.
+
 - A proved index now covers `&bytes[i]` as well as `bytes[i]` in `$no_panic`
   code. An unproved index or a length change still requires a checked access.
 

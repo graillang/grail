@@ -34624,6 +34624,11 @@ fn inherent_pattern_fits(c: &mut C, pattern: u64, actual: u64, map: &mut u64[]) 
         return inherent_match(&mut c, ty_arg(&mut c, pattern), ty_arg(&mut c, actual), &mut map);
     }
     if (pk == 27) && (ak == 5) {
+        // Text borrows as bytes for explicit byte APIs, not as an arbitrary slice of
+        // elements. In particular `get` on `&str` always takes a UTF-8 range.
+        if is_str(&mut c, actual) {
+            return false;
+        }
         return inherent_match(&mut c, ty_arg(&mut c, pattern), int_type(&mut c, 8, 0), &mut map);
     }
     return inherent_match(&mut c, pattern, actual, &mut map);
@@ -63822,6 +63827,12 @@ fn struct_method_access(c: &mut C, name: &[u8], recv: u64) -> u64 {
     }
     return 0;
 }
+// A text receiver may use a concrete `impl [u8]`, but generic `impl<T> [T]`
+// methods require an explicit byte view. Capture analysis must agree with dispatch.
+fn text_byte_fallback(c: &mut C, recv: u64, view: u64) -> bool {
+    return ((ty_kind(&mut c, recv) == 4) || is_str(&mut c, recv))
+        && (ty_kind(&mut c, view) == 5) && !is_str(&mut c, view);
+}
 fn inherent_type_access_one(c: &mut C, name: &[u8], ty: u64, recv: u64) -> u64 {
     mut exact := 0;
     mut generic := 0;
@@ -63850,7 +63861,7 @@ fn inherent_type_access_one(c: &mut C, name: &[u8], ty: u64, recv: u64) -> u64 {
         }
     }
     mut m := exact;
-    if m == 0 {
+    if (m == 0) && !text_byte_fallback(&mut c, recv, ty) {
         m = generic;
     }
     if m == 0 {
@@ -68370,7 +68381,11 @@ fn text_method(c: &mut C, xt: u64, xty: u64, name: &[u8]) -> Val {
         result = 3;
     }
     bt := bool_type(&mut c);
-    if same(name, "get") && (c.raw == 0) && (result == 3) && range_argument_ahead(&mut c) {
+    if same(name, "get") && (c.raw == 0) && (result == 3) {
+        if !range_argument_ahead(&mut c) {
+            diag_help(&mut c, "use `s.get(start..end)` for text or `s.bytes().get(i)` for a byte");
+            fail(&mut c, "text `get` needs a range, not an element index");
+        }
         return text_get(&mut c, xt, xty);
     }
     if same(name, "contains") || same(name, "starts_with") || same(name, "ends_with") {
@@ -69922,9 +69937,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
     if ((k != 8) || written) && !(same(name, "contains") && builtin_contains(&mut c, xty)) {
         direct := inherent_method_split(&mut c, xty, name);
         mut method := direct.0;
-        // A byte vector or a string is byte text: concrete `impl [u8]` methods (like `strings::find`)
-        // take priority over generic `impl<T> T[]` methods, and generic `impl<T> [T]` methods serve as
-        // the final fallback when neither defines the name.
+        // Concrete `impl [u8]` methods take priority over `impl<T> T[]` methods.
+        // Generic `impl<T> [T]` methods are a fallback only for byte sequences, not text.
         // A `string` is text: the `impl str` methods serve it first (its view is a `&str`, so
         // `owned.trim()` stays text). A `&str`'s own `impl str` methods were found above; for both,
         // the `impl [u8]` methods are the fallback, since text is also bytes.
@@ -69933,13 +69947,17 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             method = spair.0;
         }
         if (method == 0) && (byte_sequence_value(&mut c, inty) || is_str(&mut c, xty)) {
-            bpair := inherent_method_split(&mut c, view_type_of(&mut c), name);
+            view := view_type_of(&mut c);
+            bpair := inherent_method_split(&mut c, view, name);
             if bpair.0 != 0 {
                 method = bpair.0;
             } else if direct.1 != 0 {
                 method = direct.1;
-            } else {
+            } else if !text_byte_fallback(&mut c, xty, view) {
                 method = bpair.1;
+            } else if (bpair.1 != 0) && !same(name, "get") {
+                diag_help(&mut c, "use `.bytes()` first for bytes, or `.chars()` for Unicode characters");
+                fail(&mut c, "text is not a slice of elements");
             }
         } else if method == 0 {
             method = direct.1;
@@ -91369,6 +91387,9 @@ fn iface_rec_inherent_type(c: &mut C, p: &mut IR, home: &[u8], source_index: u64
         }
         if known != 0 {
             c.impl_params.pop() ?? panic("c.impl_params is not empty");
+            // Comparing headers can index the tentative record. Cut that key before an
+            // unrelated impl reuses its slot: a later length check cannot see pop + push.
+            impl_param_index_sync(&mut c);
             key = known;
         } else {
             c.inherent_types.push(owner_ty);

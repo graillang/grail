@@ -149,6 +149,9 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   when the element type is inferred, empty `T[]` (or `[]` with an expected type; parenthesize
   complex element types as `([4]f32)[]` or `(^dyn Shape)[]`). Capacity methods:
   `T[]::with_capacity(n)`, `v.reserve(n)`, `v.try_reserve(n)`, `v.push_within(x)` (`use vecs;`).
+- **Optional element access:** `s.get(i)`, `s.first()` and `s.last()` work on vectors and
+  slices, including byte views. They return `(&T)?` without allocation or panic. The borrow
+  cannot outlive the source. Use `s[i]` when an invalid index is a programming error.
 - **Strings:**
   - `&str` is a borrowed validated UTF-8 text view (`&mut str` does not exist). A `&str` passes
     where `&[u8]` is expected, never the reverse.
@@ -156,6 +159,8 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   - Text has byte length (`s.len()`) and no integer subscript (`s[i]` is rejected). Use
     `s.bytes()[i]`, `s.chars()`, or `s.char_indices()`. Slicing `s[a..b]` traps unless both ends
     fall on UTF-8 character boundaries; `s.get(a..b)` returns `(&str)?`.
+    Generic slice methods do not apply to text. For example, `s.bytes().get(i)`
+    borrows one byte, not a character. Explicit `impl [u8]` APIs still accept text.
   - Validate external bytes once with `strings::validate(bytes)` (`&str`) or `vec.decode_utf8()`
     (`string`), returning `strings::Utf8Error` on failure.
   - `string` is the one owned UTF-8 text type (`&str` its borrowed view); there is no second
