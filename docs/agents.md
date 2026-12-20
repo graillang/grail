@@ -13,7 +13,7 @@ Read those first; this page is the working loop.
   binary first — the checked-in seed lags the tree by design.
 - Corpus: `GRAIL_COMPILER=<bin> bun tools/test-native.mjs --jobs 3`
   (one case: append its name). CLI checks: `bun tools/test-cli.mjs`.
-  Book examples: `bun tools/test-book.mjs`. Grammar: `bun tools/grammar-test.mjs`.
+  Book examples: `bun tools/book.mjs check`. Grammar: `bun tools/grammar-test.mjs`.
 - Never claim a fix from a targeted run alone when the change touches shared
   frontend code: run the full corpus.
 
