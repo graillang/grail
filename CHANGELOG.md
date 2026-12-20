@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Worker checks retain independently verified arithmetic facts in simple
+  interpolations over immutable `u64` values, including loop successors and
+  guarded divisors. Padding and UTF-8 scans no longer report an unreachable
+  bounds failure. Invalid UTF-8 and actual arithmetic checks are unchanged.
+
 - Delayed diagnostics in interpolated expressions point at the original
   file and byte span, including checks reached through a worker call, instead
   of the temporary `f-string hole` input.

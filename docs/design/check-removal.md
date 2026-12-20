@@ -122,6 +122,17 @@ its first token. In `n / (d - 1)` the fact `d != 0` is insufficient. This
 rule does not remove a signed overflow check or any other check performed
 while computing the operands.
 
+## Arithmetic inside interpolations
+
+An interpolation has its own tokens. Find the operands there, not at the same
+indices in the outer file. For a whole binary operation on immutable `u64`
+locals and literals the validator can reconstruct the facts at the surrounding
+string token: `for i in n { println(f"{i + 1}"); }` cannot overflow. This
+does not prove `i + 2` or the successor at an inclusive upper bound. Earlier
+holes may run arbitrary code. In `f"{clear(&mut d)}:{12 / d}"`, even a
+nonzero guard on entry is insufficient. Mutable operands, nested holes, calls
+and subexpressions do not get the outer environment.
+
 ## Interface for new facts
 
 A new prover fact that removes a check calls the validator at its removal site: `validate::index_ok`

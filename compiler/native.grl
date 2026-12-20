@@ -11750,14 +11750,15 @@ fn suggest_name(c: &mut C, module: &[u8], name: &[u8]) -> u8[] {
 // has its own file and must not inherit the offset.
 $copy struct HoleSite {
     source: u64,
-    offset: u64
+    offset: u64,
+    outer: u64 // Enclosing string token + 1, zero for nested/non-interpolated files.
 }
 
 fn hole_site(c: &C) -> HoleSite {
     if (c.file >= 1000000) && (c.file - 1000000 < c.holes.len()) {
         return c.holes[c.file - 1000000];
     }
-    return HoleSite { source: 0, offset: 0 };
+    return HoleSite { source: 0, offset: 0, outer: 0 };
 }
 
 fn diag_offset(c: &C) -> u64 {
@@ -17242,6 +17243,30 @@ fn pv_call_give_up(c: &mut C, report: u64, pred: Pred, at: u64, need: &[u8], why
     }
     return 0;
 }
+// The validator normally recovers its environment from the same tokens as
+// the operands. A direct interpolation is a separate token stream. Only
+// transport facts for a whole scalar operation on immutable u64 bindings or
+// literals. Previous holes may write mutable bindings; blocks, calls, nested
+// interpolations and lookalike names must not inherit another scope's facts.
+fn vd_hole_source(c: &mut C) -> u64 {
+    site := hole_site(&c);
+    if (site.outer == 0) || (kind_at(&mut c, 3) != 0) { return 0; }
+    for i in 2 {
+        at := i * 2;
+        if kind_at(&mut c, at) == 2 { continue; }
+        if kind_at(&mut c, at) != 1 { return 0; }
+        l := find_local(&mut c, tok_text(&mut c, at));
+        if (l == 0) || (local_ty(&mut c, l - 1) != 0) || (c.locals[l - 1].mutable != 0) {
+            return 0;
+        }
+    }
+    for i in c.file_cache_index.len() {
+        if (c.file_cache_index[i] == site.source) && (site.outer <= c.file_cache_toks[i].len()) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
 // Division and remainder of two u64s have just one check, on the right operand.
 // Prove it at that operand, *after* any writes by the left operand. Never use
 // a fact about a prefix of a larger expression, or assume a method named len
@@ -17271,7 +17296,16 @@ fn pv_nonzero_divisor(c: &mut C, lo0: u64, hi0: u64) -> bool {
     if !pv_holds_c(&mut c, &facts, 6, divisor, "0", 0) {
         return false;
     }
-    valid := vd_fits(&mut c) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, divisor, 6, "0", 0, false, c.contracts_mode == 0);
+    if !vd_fits(&mut c) { return vd_count(&mut c, 2, false); }
+    if (lo == 2) && (diag_offset(&c) != 0) {
+        src := vd_hole_source(&mut c);
+        if src != 0 {
+            i := src - 1;
+            ok := validate::terms_ok(&c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, divisor, 6, "0", 0, false, c.contracts_mode == 0);
+            return vd_count(&mut c, 2, ok);
+        }
+    }
+    valid := validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, divisor, 6, "0", 0, false, c.contracts_mode == 0);
     return vd_count(&mut c, 2, valid);
 }
 // An addition or a subtraction the facts show cannot overflow: `hi - lo` with `lo <= hi` (which is
@@ -17296,7 +17330,21 @@ fn pv_arith_spans(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
         // The facts must hold where the operation starts, before its own operands (a compound
         // assignment's target is one) are written.
         c.vd_at = llo;
-        vok := vd_fits(&mut c) && validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, c.contracts_mode == 0);
+        mut vok := false;
+        if vd_fits(&mut c) {
+            mut outer := 0;
+            if (llo == 0) && (lhi == 1) && (rlo == 2) && (rhi == 3) && (diag_offset(&c) != 0) {
+                outer = vd_hole_source(&mut c);
+            }
+            if outer != 0 {
+                i := outer - 1;
+                vok = validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, c.contracts_mode == 0,
+                    &c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1);
+            } else {
+                vok = validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, c.contracts_mode == 0,
+                    &c.toks, &c.src, &c.brace_match, llo);
+            }
+        }
         c.pv_arith_ok = vd_count(&mut c, 2, vok).u64();
     }
     return;
@@ -58490,7 +58538,8 @@ fn virtual_expr(c: &mut C, offset: u64, text: &[u8]) -> Val {
     file := virtual_source(&mut c, "f-string hole", text);
     parent := hole_site(&c);
     source := if parent.offset != 0 { parent.source } else { c.file };
-    c.holes[file - 1000000] = HoleSite { source, offset: parent.offset + offset };
+    outer := if parent.offset == 0 { c.pos + 1 } else { 0 };
+    c.holes[file - 1000000] = HoleSite { source, offset: parent.offset + offset, outer };
     // A generated Debug method interpolates a qualified call. Preserve that
     // origin only for its own virtual file (including a nested format hole).
     outer_hole := c.dr_hole;
@@ -93917,7 +93966,7 @@ fn iface_suffix(text: &[u8], suffix: &[u8]) -> bool {
 fn virtual_source(c: &mut C, path: &[u8], text: &[u8]) -> u64 {
     c.virt_path.push(path.copy());
     c.virt_text.push(text.copy());
-    c.holes.push(HoleSite { source: 0, offset: 0 });
+    c.holes.push(HoleSite { source: 0, offset: 0, outer: 0 });
     return 1000000 + c.virt_text.len() - 1;
 }
 

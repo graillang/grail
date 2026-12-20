@@ -1993,6 +1993,20 @@ pub fn worker() -> u64 {
   provider('leaf::fail(lease.id)');
   leaf('f"value {i + 2}".len()');
   assert.match(diag().help.join(' '), /check at .*leaf\.grl:1:\d+/);
+  // Plain immutable arithmetic retains the independent outer proof. A later
+  // interpolation cannot use a fact about mutable d from before the first.
+  provider('n := lease.id; for i in n { println(f"{n}:{i + 1:03}"); } if n != 0 { println(f"{12 / n}"); } 0');
+  for (const flags of [[], ['--verify-facts']]) {
+    const proved = build('--deny-warnings', ...flags);
+    assert.equal(proved.status, 0, proved.stdout + proved.stderr);
+  }
+  provider('n := lease.id; for i in n { println(f"{i + 2}"); } 0');
+  assert.equal(diag().code, 'W0003');
+  writeFileSync(join(dir, 'src', 'leaf.grl'), 'module leaf; pub fn clear(d: &mut u64) -> u64 { d.* = 0; 1 }\n');
+  provider('mut d := lease.id; if d != 0 { println(f"{leaf::clear(&mut d)}:{12 / d}"); } 0');
+  const mutated = diag();
+  assert.equal(mutated.code, 'W0003');
+  assert.equal(mutated.start, readFileSync(join(dir, 'src', 'helper.grl')).indexOf('/ d'));
   provider('1');
   assert.equal(build('--deny-warnings').status, 0);
   for (const code of ['E6203', 'W0003']) assert.ok(run(['explain', code]).stdout.startsWith(`${code}: `));
