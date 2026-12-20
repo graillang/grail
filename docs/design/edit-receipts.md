@@ -134,11 +134,14 @@ the closure, a transitive field default, an `unsafe` bit on a callee, mutual rec
 reached through a value. For each edit it builds before and after with `--no-error-sites
 --no-debug-info` and compares each function's machine code, without addresses, and it places each
 new diagnostic in its declaration: every function whose code or diagnostics changed must have a new
-code identity. It writes and dumps module `a`'s checked interface before and after: every declaration
-whose interface record changed must have a new interface identity. A body edit must move the edited
-function's implementation identity and leave every other implementation identity alone; a leading
-comment must move positions and nothing else; undoing an edit must restore every identity; and an
-edit that changes nothing observable fails the suite because it tests nothing. Reuse may only depend
+code identity. It writes and dumps module `a`'s checked interface before and after. A change to a
+**declared** record (including an effect promise) must change the node's interface identity. A
+change to a `computed` effect row must change its transitive code identity: inferred effects are
+published in the module interface but can change without a single edit to the signature. The suite
+checks this by adding an allocation to a function body. A body edit must move the edited function's
+implementation identity and leave every other implementation identity alone; a leading comment must
+move positions and nothing else; undoing an edit must restore every identity; and an edit that
+changes nothing observable fails the suite because it tests nothing. Reuse may only depend
 on these identities while this suite passes in CI on every change.
 
 ## Test reuse

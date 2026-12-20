@@ -1,9 +1,9 @@
 // The veto suite for definition reuse (docs/design/edit-receipts.md, "Definition nodes"). For
 // each edit, the identities `grail check --trace-reads` gives every definition are compared with
 // what the compiler actually produced:
-// - code: a function whose machine code or diagnostics changed must have a new code key;
+// - code: changed machine code, diagnostics or inferred effects require a new code key;
 // - interface: a declaration whose record in the module's checked interface (`grail iface dump`,
-//   less the inferred `facts` rows) changed must have a new interface key;
+//   less the body-derived `computed` rows) changed must have a new interface key;
 // - implementation and position: a body edit changes the edited definition's implementation key
 //   and no other's, and a comment moves only positions.
 // A leading comment changes no code, interface or implementation key, and undoing an edit restores
@@ -62,7 +62,7 @@ function oracle(dir) {
   return { ok: built.status === 0, code: new Map([...code].map(([k, v]) => [k, v.join('\n')])), diagnostics };
 }
 // Module `a`'s checked interface, one record per declaration: its header and indented rows, an
-// inherent method under its type (`a::V::get`). The `facts` rows are inferred from bodies.
+// inherent method under its type (`a::V::get`). Keep declared `effects` separate from inferred ones.
 function ifaceRecords(dir) {
   const out = join(dir, 'ifc');
   rmSync(out, { recursive: true, force: true });
@@ -78,14 +78,17 @@ function ifaceRecords(dir) {
       const m = line.match(/^(type|const|static|fn|interface|impl|inherent)\s+(\S+)/);
       inherent = m && m[1] === 'inherent' ? m[2] : null;
       current = m && !inherent ? m[2] : null;
-      if (current) records.set(current, line + '\n');
+      if (current) records.set(current, { declared: line + '\n', computed: '' });
       continue;
     }
     const method = inherent && line.match(/^  fn (\S+)/);
     if (method) {
       current = `${inherent}::${method[1]}`;
-      records.set(current, line + '\n');
-    } else if (current) records.set(current, records.get(current) + line + '\n');
+      records.set(current, { declared: line + '\n', computed: '' });
+    } else if (current) {
+      const part = line.startsWith('  computed ') ? 'computed' : 'declared';
+      records.get(current)[part] += line + '\n';
+    }
   }
   return records;
 }
@@ -121,14 +124,15 @@ function declAt(dir, file, line) {
 }
 let vetoes = 0;
 let ifaceVetoes = 0;
+let computedVetoes = 0;
 const report = [];
-function scenario(name, base, edit, { none = false, undo = true, expect } = {}) {
+function scenario(name, base, edit, { none = false, undo = true, expect, changesEffects = false } = {}) {
   const dir = mkdtempSync(join(work, name.replace(/\W+/g, '-') + '-'));
   write(dir, base);
   const t0 = trace(dir);
   const o0 = oracle(dir);
   const r0 = ifaceRecords(dir);
-  assert.ok(o0.ok, `${name}: the base program must build`);
+  assert.ok(o0.ok, `${name}: the base program must build\n${o0.diagnostics.map(d => d.message).join('\n')}`);
   write(dir, edit(base));
   const t1 = trace(dir);
   const o1 = oracle(dir);
@@ -136,16 +140,27 @@ function scenario(name, base, edit, { none = false, undo = true, expect } = {}) 
   const byName = t => new Map([...t.nodes.values()].map(n => [n.label.split(' ').slice(1).join(' '), n]));
   const n0 = byName(t0);
   const n1 = byName(t1);
-  // Every declaration whose interface record changed has a new interface key.
+  const computedBefore = computedVetoes;
+  // A node's iface key covers the declaration. Format 27 also publishes facts inferred
+  // from bodies and their callees; the transitive code key, not the declaration, covers those.
   if (r0 && r1) {
-    for (const [qualified, text] of r1) {
-      if (r0.get(qualified) === text) continue;
+    for (const [qualified, record] of r1) {
+      const prior = r0.get(qualified);
       const before = n0.get(qualified);
       const after = n1.get(qualified);
       if (!before || !after) continue;
-      assert.notEqual(after.iface, before.iface, `${name}: false hit: ${qualified}'s interface record changed but its interface key did not`);
-      ifaceVetoes++;
+      if (prior?.declared !== record.declared) {
+        assert.notEqual(after.iface, before.iface, `${name}: false hit: ${qualified}'s declaration changed but its interface key did not`);
+        ifaceVetoes++;
+      }
+      if (prior?.computed !== record.computed) {
+        assert.notEqual(after.key, before.key, `${name}: false hit: ${qualified}'s computed effects changed but its code key did not`);
+        computedVetoes++;
+      }
     }
+  }
+  if (changesEffects) {
+    assert.ok(computedVetoes > computedBefore, 'an allocation must change the published computed effects');
   }
   // The identities the edit is declared to move, and those it must leave alone.
   for (const [qualified, moves] of Object.entries(expect ?? {})) {
@@ -202,9 +217,9 @@ function scenario(name, base, edit, { none = false, undo = true, expect } = {}) 
 }
 
 const A = `module a;
-pub N := 3;
-pub D := 1;
-pub X := 10;
+pub const N: u64 = 3;
+pub const D: u64 = 1;
+pub const X: u64 = 10;
 pub struct Cfg { x: u64 = 0, y: u64 = D }
 pub fn f(x: u64) -> u64 { x + N }
 pub fn g() -> u64 { 5 }
@@ -230,16 +245,17 @@ const base = { 'a.grl': A, 'main.grl': MAIN };
 try {
   scenario('leading comment', base, b => ({ ...b, 'a.grl': '// a comment\n\n' + b['a.grl'] }), { none: true, undo: false, expect: { 'a::g': ['pos'], 'a::V::get': ['pos'], 'main::main': [] } });
   scenario('body edit and undo', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('{ 5 }', '{ 6 }') }), { expect: { 'a::g': ['key', 'impl'], 'a::f': [], 'main::main': ['key'] } });
+  scenario('body starts allocating', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('{ 5 }', '{ mut v := u64[]; v.push(5); v.len() }') }), { changesEffects: true });
   scenario('signature edit', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub fn g() -> u64 { 5 }', 'pub fn g() -> u32 { 5 }') }), { expect: { 'a::g': ['key', 'iface', 'impl'], 'a::f': [], 'main::main': ['key', 'impl'] } });
-  scenario('constant read by a function', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub N := 3;', 'pub N := 4;') }));
-  scenario('capture of a constant', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub X := 10;', 'pub X := 11;') }));
+  scenario('constant read by a function', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub const N: u64 = 3;', 'pub const N: u64 = 4;') }));
+  scenario('capture of a constant', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub const X: u64 = 10;', 'pub const X: u64 = 11;') }));
   scenario('capture edit inside the closure', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('k := || X + 1;', 'x := 7; k := || x + 1;') }));
-  scenario('transitive default', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub D := 1;', 'pub D := 9;') }));
+  scenario('transitive default', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub const D: u64 = 1;', 'pub const D: u64 = 9;') }));
   scenario('unsafe bit', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub fn g()', 'pub unsafe fn g()') }));
   scenario('mutual recursion', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('return false; } ev', 'return true; } ev') }));
   scenario('method through a value', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('self.v * 2', 'self.v * 3') }));
   console.log(report.join('\n'));
-  console.log(`node veto: ${vetoes} changed definitions, every one rekeyed; ${ifaceVetoes} changed interface records, every one with a new interface key; comments move only positions; undo restores every key`);
+  console.log(`node veto: ${vetoes} changed definitions, every one rekeyed; ${ifaceVetoes} changed declarations, every one with a new interface key; ${computedVetoes} computed changes with new code keys; comments move only positions; undo restores every key`);
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
