@@ -863,7 +863,7 @@ fn main() {
 ### Checked Effects
 
 Effects are always part of the published interface. The compiler computes the effect facts of every
-declared function and records them in `.iface` files (format 27) beside the declaration, with an
+declared function and records them in `.iface` files (format 28) beside the declaration, with an
 explicit status (`computed`, `assumed`, `template`, `interface-method`, or `unknown`). A caller's
 published facts therefore cannot silently change when a callee's body changes: changing an exported
 function's computed effect changes the interface surface and invalidates dependents. `grail check
@@ -1080,12 +1080,14 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   both `try_join` outcomes ([file example](../examples/task_cleanup.grl)). Containment does
   not roll back effects or catch process aborts such as out-of-memory termination.
 - **Linear owners in workers:** in a known task, pool job or thread entry, an explicit
-  `panic`, `todo` or `unreachable` in a frame still holding a linear value is an error
-  (E6203). This includes deferred closes, temporaries and remaining fields. It does not
+  `panic`, `todo` or `unreachable` with a linear owner on the worker stack is an error
+  (E6203). Extracting the panic into a helper, even in another module, does not change
+  the rule. A nested worker runs on a different stack. This includes deferred closes,
+  temporaries and remaining fields. It does not
   prohibit a worker from owning resources: consume them before failing, or return a typed
   error so cleanup runs ([close first](../tests/linear/close_before_trap.grl)). An owner
   borrowed from a surviving frame does not belong to the worker.
-- A check or call that **may** trap while such an owner is live emits W0003. Use
+- An unproved check (for example a dynamic index) while such an owner is live emits W0003. Use
   `--deny-warnings` to enforce it. The compiler follows known calls and published module
   facts, not all path conditions, opaque calls or erased callbacks. It reports a witness,
   not an exhaustive list or a proof of leak freedom. Code that needs reliable cleanup
@@ -1362,7 +1364,7 @@ shapes = ["Circle", "area"]
 | `grail debug lines\|info BINARY` | Inspect emitted DWARF line rows or `.debug_info`. |
 | `grail profile [--rate N] [--callers] [--out FILE] -- PROG` | Sampling profiler (Linux x86-64). |
 | `grail cache prune\|gc\|clear\|warm` | Manage the compiler build cache. |
-| `grail iface dump\|roundtrip\|diff FILE` | Inspect, round-trip or compare compiled `.iface` files (format 27). |
+| `grail iface dump\|roundtrip\|diff FILE` | Inspect, round-trip or compare compiled `.iface` files (format 28). |
 | `grail sim FILE [--steps N] [--traces M] [--seed S]` | Native state-machine simulator for `action`/`invariant`/`witness` models. |
 | `grail verify --lean [--veil] FILE [-o OUT.lean]` | Export state-machine model to Lean 4 / Veil. |
 | `grail new\|add\|remove\|update\|fetch\|tree` | Create projects and manage dependencies (`--offline` forbids network access on `add`, `update`, `fetch`). |

@@ -199,7 +199,7 @@ claimed ones - and solves the fixpoint over them; the solved facts of each funct
 The summary travels three ways:
 
 - **Interfaces.** Every function record carries its computed summary beside its declared claims
-  (format 27): a status byte (`computed`, `assumed`, `template`, `interface-method`, or `unknown`),
+  (format 28): a status byte (`computed`, `assumed`, `template`, `interface-method`, or `unknown`),
   the fact bits (alloc, fail, entry, block, suspend, host, execution hazards, determinism cause)
   and the witness symbols (`alloc-via`, `fail-via`, `block-via`). The summary is inside the surface
   - so a changed fact is a changed surface and every run that read it runs again - and changing an
@@ -330,7 +330,13 @@ computed row changes, the surface digest changes, dependents are rechecked, and 
 `grail iface diff` shows the widened fact. There is no promise to preserve unless the exported
 function declares it.
 
-The format (27) records the primitive effect facts (`alloc`, `panic`, `block`, `suspend`, `host`,
+The execution byte distinguishes a possible check failure from an explicit panic. The latter
+bit (128) propagates over same-stack call edges even if no owner is live in the callee. If a
+caller holds a linear value across that edge, the solver records explicit abandonment (64)
+as well as possible abandonment (32). It never combines independent paths by testing two
+unrelated facts at the function level. Launching a nested worker starts a new stack.
+
+The format (28) records the primitive effect facts (`alloc`, `panic`, `block`, `suspend`, `host`,
 determinism hazards) and the cap lattice over them: `@no_alloc`, `@no_panic`, `@no_block`,
 `@no_suspend`, `@no_host` exclude their named fact; `@deterministic` excludes non-replayable state
 and unclaimed foreign/indirect calls; `@pure` is `@deterministic` ∧ `@no_block` ∧ `@no_suspend` ∧

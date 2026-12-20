@@ -525,7 +525,7 @@ trailer   tag 2: source digest, then 32 raw bytes of fast_hash over every byte b
 | 10 | `type` | kind (struct/record/enum/handle), parameter and lifetime counts, `transfer`/`share`, bounds, requirements, fields with their names, types and refinements |
 | 11 | `alias` | name and the type it denotes |
 | 12 | `const` | type, kind (int/text/table), value and raw bytes |
-| 13 | `fn` | signature, generics and their bounds, interface requirements, `where` rows, parameter names and defaults, `ensures`, the declared-claims `effects` row, the format-27 computed effect summary row (status, facts and witnesses), `@strict`, the extern symbol, and a template's own body |
+| 13 | `fn` | signature, generics and their bounds, interface requirements, `where` rows, parameter names and defaults, `ensures`, the declared-claims `effects` row, the format-28 computed effect summary row (status, facts and witnesses), `@strict`, the extern symbol, and a template's own body |
 | 14 | `inherent` | a type's methods and the block's own parameters |
 | 15 | `interface` | supers, associated types and the interface's methods |
 | 16 | `impl` | the contract, the type, the implementation's parameters, associated types and methods |
@@ -629,7 +629,7 @@ out the branch and dumps both sides.
 
 **`grail iface dump` is the supported way to read an interface.** It renders everything the file
 carries - the header, every record with its fields, bounds (`bound=I:BITS`), interface requirements,
-refinements with their parameter names, the declared `effects` row, the computed effect summary row (format 27), a template's body rows and the trailer's
+refinements with their parameter names, the declared `effects` row, the computed effect summary row (format 28), a template's body rows and the trailer's
 two digests - because it is the reader walking the file, not a description of what a file is supposed
 to look like. Nothing else should parse the bytes: a tool that needs to know what an interface says
 runs the dump, and a test that needs to *corrupt* one changes a byte it located through the record

@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Worker cleanup:** E6203 now also rejects explicit `panic`, `todo` or `unreachable`
+  reached through same-stack helpers while a worker holds a linear value. Unproved
+  checks remain W0003. Rebuild `.iface` files with format 28 for cross-module checks.
+
 - **Consuming iteration:** `v.into_iter()` now returns `iter::IntoIter<T>`, not a
   boxed `Iter<T>`. Owned chains specialize without allocating a closure. `zip`,
   `chain` and `flat_map` can mix concrete and erased sources through `Iterator`.

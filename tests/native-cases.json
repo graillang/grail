@@ -11150,15 +11150,94 @@
   {
     "name": "tfail-linear-temporary",
     "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn take(lease: Lease, v: u64) { finish(lease); }\nfn fail() -> u64 { panic(\"in second argument\"); }\nfn worker() -> u64 {\n    take(Lease { id: 1 }, fail());\n    0\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
-    "flags": [
-      "--deny-warnings"
-    ],
     "reject": true,
     "diagnostic": [
-      "warning[W0003]: linear value may be abandoned by a contained trap",
+      "error[E6203]: explicit panic abandons a linear value in a worker",
       "worker -> fail"
     ],
     "note": "The first argument is still owned by the caller while it evaluates the second."
+  },
+  {
+    "name": "tfail-linear-helper",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn leaf(n: u64) -> u64 { if n > 1 { panic(\"broken\"); } n }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    leaf(10)\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "worker -> leaf",
+      "`lease` is still owned"
+    ]
+  },
+  {
+    "name": "tfail-linear-chain",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn leaf(n: u64) -> u64 { if n > 1 { panic(\"broken\"); } n }\nfn middle(n: u64) -> u64 { leaf(n) }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    middle(10)\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "worker -> middle -> leaf",
+      "`lease` is still owned"
+    ]
+  },
+  {
+    "name": "tfail-linear-competing-check",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn leaf(n: u64) -> u64 { if n > 1 { panic(\"broken\"); } n }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    n := u64[1,2];\n    leaf(n[1])\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "worker -> leaf",
+      "`lease` is still owned"
+    ]
+  },
+  {
+    "name": "tfail-linear-recursion",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn leaf(n: u64) -> u64 { if n > 1 { panic(\"broken\"); } n }\nfn dive(n: u64) -> u64 { if n == 0 { return leaf(10); } dive(n - 1) }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    dive(3)\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "worker -> dive -> leaf",
+      "`lease` is still owned"
+    ]
+  },
+  {
+    "name": "tfail-linear-helper-todo",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn leaf(n: u64) -> u64 { if n > 1 { todo(\"broken\"); } n }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    leaf(10)\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "worker -> leaf",
+      "`lease` is still owned"
+    ]
+  },
+  {
+    "name": "tfail-linear-helper-unreachable",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn leaf(n: u64) -> u64 { if n > 1 { unreachable(\"broken\"); } n }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    defer finish(lease);\n    leaf(10)\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "error[E6203]: explicit panic abandons a linear value in a worker",
+      "worker -> leaf",
+      "`lease` is still owned"
+    ]
+  },
+  {
+    "name": "tfail-linear-consumed-before-helper",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn leaf(n: u64) -> u64 { if n > 1 { panic(\"broken\"); } n }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    finish(lease);\n    leaf(10)\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "flags": [
+      "--deny-warnings"
+    ],
+    "stdout": "7\ncaught\n",
+    "note": "A helper may panic after the caller has discharged its obligation."
+  },
+  {
+    "name": "tfail-linear-disjoint-check",
+    "source": "struct Lease: linear { id: u64 }\nfn finish(x: Lease) { { id } := x; println(id); }\nfn leaf(n: u64) -> u64 { if n > 1 { panic(\"broken\"); } n }\nfn worker() -> u64 {\n    lease := Lease { id: 7 };\n    k := u64[1][lease.id];\n    finish(lease);\n    leaf(k)\n}\nfn main() {\n    outcome := task_scope(|s| s.spawn(worker).try_join());\n    match outcome { _: u64 => {}, _: TaskFailure => { println(\"caught\"); }, }\n}\n",
+    "reject": true,
+    "flags": [
+      "--deny-warnings"
+    ],
+    "diagnostic": [
+      "warning[W0003]: linear value may be abandoned by a contained trap",
+      "`lease` is still owned"
+    ],
+    "note": "An unrelated explicit panic after cleanup does not upgrade an earlier bounds check."
   },
   {
     "name": "tfail-linear-indirect-check",

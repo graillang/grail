@@ -569,7 +569,7 @@ struct IModule {
     // 1 when the module declared `use host;`.
     host: u64
 }
-// One declaration's computed effect summary: the published fact row in an interface (format 27).
+// One declaration's computed effect summary: the published fact row in an interface (format 28).
 // `status` is FX_SUM_*; the fact fields are 0/1 except `host` (ambient host-kind mask), `execution`
 // (same-stack hazard bits) and `det` (0 replayable, else the determinism cause).
 struct FxSummary {
@@ -45442,7 +45442,7 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
         text.push(10);
     }
     // Section 2: every published declaration's computed summary. The summary is the row the
-    // interface publishes (format 27); a declaration with no body here is reported as unknown or
+    // interface publishes (format 28); a declaration with no body here is reported as unknown or
     // assumed/template/interface-method rather than silently omitted.
     mut published := 0;
     if dep_only {
@@ -45458,7 +45458,7 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
             mut head := u8[];
             push_bytes(&mut head, "published summaries: ");
             push_bytes(&mut head, if c.package_root.len() == 0 { "non-std modules" } else { "root package declarations" });
-            push_bytes(&mut head, " (computed effects, format 27)\n");
+            push_bytes(&mut head, " (computed effects, format 28)\n");
             push_bytes(&mut text, head);
         }
         published += 1;
@@ -45828,9 +45828,11 @@ fn fx_cleanup_report(c: &mut C) {
 const EXEC_AFFINE: u64 = 2;
 const EXEC_TRAP: u64 = 16;
 const EXEC_ABANDON: u64 = 32;
-// An explicit panic in the frame holding the owner is an abrupt exit, not
-// merely a possible failing check in some other function.
+// Keep the two facts separate. A worker may panic *after* closing its last
+// owner and also have an unrelated, unproved check while that owner is live.
+// Only a path with both facts at one call edge is an explicit abandonment.
 const EXEC_PANIC_EXIT: u64 = 64;
+const EXEC_EXPLICIT: u64 = 128;
 fn fx_same_stack(kind: u64) -> bool {
     return (kind & (FX_TASK_ENTRY + FX_THREAD_ENTRY + FX_EDGE_DROPS)) == 0;
 }
@@ -45844,6 +45846,9 @@ fn fx_reach(c: &mut C, work: &mut u64[], e: u64, bits: u64) {
         reached = bits & EXEC_AFFINE;
     } else if ((bits & EXEC_TRAP) != 0) && ((kind & FX_LINEAR_LIVE) != 0) {
         reached = bits | EXEC_ABANDON;
+        if (bits & EXEC_EXPLICIT) != 0 {
+            reached = reached | EXEC_PANIC_EXIT;
+        }
     }
     old := c.fx_execution[from];
     if (old | reached) == old {
@@ -45853,7 +45858,8 @@ fn fx_reach(c: &mut C, work: &mut u64[], e: u64, bits: u64) {
     if (gained & EXEC_AFFINE) != 0 {
         c.fx_affine_via[from] = e + 1;
     }
-    if (gained & EXEC_TRAP) != 0 {
+    // Prefer a path to the explicit exit over a competing bounds-check path.
+    if (gained & (EXEC_TRAP + EXEC_EXPLICIT)) != 0 {
         c.fx_trap_via[from] = e + 1;
     }
     if (gained & (EXEC_ABANDON + EXEC_PANIC_EXIT)) != 0 {
@@ -45879,8 +45885,8 @@ fn fx_execution_solve(c: &mut C) {
         if ((kind & FX_AFFINE_LIVE) != 0) && fx_suspends(&c, e) {
             fx_reach(&mut c, &mut work, e, EXEC_AFFINE);
         }
-        if (kind & (FX_PANIC_EXIT + FX_LINEAR_LIVE)) == (FX_PANIC_EXIT + FX_LINEAR_LIVE) {
-            fx_reach(&mut c, &mut work, e, EXEC_TRAP + EXEC_ABANDON + EXEC_PANIC_EXIT);
+        if (kind & FX_PANIC_EXIT) != 0 {
+            fx_reach(&mut c, &mut work, e, EXEC_TRAP + EXEC_EXPLICIT);
         } else if (kind & (FX_PROGRAM_CHECK + 4)) == FX_PROGRAM_CHECK {
             fx_reach(&mut c, &mut work, e, EXEC_TRAP);
         }
@@ -45985,12 +45991,12 @@ fn fx_abandon_report(c: &mut C, entry: u64) {
         }
         e := via - 1;
         kind := c.fx_edge_kind[e];
-        if !owner && ((kind & FX_LINEAR_LIVE) != 0) && (!definite || ((kind & FX_PANIC_EXIT) != 0)) {
+        if !owner && ((kind & FX_LINEAR_LIVE) != 0) {
             site = e;
             owner = true;
         }
         next := c.fx_edge_to[e];
-        if ((kind & FX_PANIC_EXIT) != 0) || ((kind & FX_PROGRAM_CHECK) != 0) || (next == 0) {
+        if ((kind & FX_PANIC_EXIT) != 0) || (!definite && ((kind & FX_PROGRAM_CHECK) != 0)) || (next == 0) {
             break;
         }
         k = next - 1;
@@ -87277,7 +87283,9 @@ pub fn source_digest(data: &[u8]) -> u8[] {
 // Version 26: same-stack trap and linear-owner facts.
 // Version 27: every function record carries its computed effect summary (status, facts and
 // witnesses) beside its declared claims; the module facts record is gone (runtime.facts keeps it).
-const IFACE_VERSION: u64 = 27;
+// Version 28: execution bit 128 records an explicit panic on this stack even
+// when the owner that would be abandoned lives in a different module.
+const IFACE_VERSION: u64 = 28;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -90899,6 +90907,9 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         if (summary.execution & EXEC_ABANDON) != 0 {
             push_bytes(&mut p.rtext, " linear-across-trap");
         }
+        if (summary.execution & EXEC_EXPLICIT) != 0 {
+            push_bytes(&mut p.rtext, " explicit-panic");
+        }
         if (summary.execution & EXEC_PANIC_EXIT) != 0 {
             push_bytes(&mut p.rtext, " linear-at-panic");
         }
@@ -91805,7 +91816,7 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
         det := iface_r1(&mut p);
         // The suspend byte carries affinity in bit 1 and host access flags (ambient=1, root-ctor=2) in bits 2..3.
         host_fx := (susp >> 2) & 3;
-        execution := susp & (EXEC_AFFINE + EXEC_TRAP + EXEC_ABANDON + EXEC_PANIC_EXIT);
+        execution := susp & (EXEC_AFFINE + EXEC_TRAP + EXEC_ABANDON + EXEC_PANIC_EXIT + EXEC_EXPLICIT);
         susp = susp & 1;
         if p.phase == 0 {
             iface_rt_indent(&mut p, "");
@@ -91840,6 +91851,9 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
             }
             if (execution & EXEC_ABANDON) != 0 {
                 push_bytes(&mut p.rtext, " linear-across-trap");
+            }
+            if (execution & EXEC_EXPLICIT) != 0 {
+                push_bytes(&mut p.rtext, " explicit-panic");
             }
             if (execution & EXEC_PANIC_EXIT) != 0 {
                 push_bytes(&mut p.rtext, " linear-at-panic");

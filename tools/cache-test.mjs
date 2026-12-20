@@ -790,7 +790,7 @@ function proveEditCost(count) {
   assert.equal(surfaceOf(iface), before, 'a body-only edit must leave the interface surface unchanged');
   cases.push({ name: 'a body-only edit', line: bodyOnly.line, ms: bodyOnly.ms });
   // (ii-b) D7: a body edit that CHANGES an exported function's computed effects is a surface edit.
-  // `twice` keeps its signature and claims but starts allocating on one branch; the format-27
+  // `twice` keeps its signature and claims but starts allocating on one branch; the format-28
   // computed summary row changes, so the interface surface moves and the importer reruns.
   writeFileSync(
     join(project, 'src/util.grl'),

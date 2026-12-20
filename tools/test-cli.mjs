@@ -816,7 +816,7 @@ $no_alloc $no_panic $no_block $no_suspend $no_host $deterministic pub fn cross()
   assert.equal(run([...check('effects'), '--cache'], dir, true, { ...process.env, GRAIL_CACHE_DIR: join(dir, 'cache') }).status, 0);
   checks += 16;
 }
-// D7: effects are always part of the published interface (format 27). A callee whose body starts
+// D7: effects are always part of the published interface (format 28). A callee whose body starts
 // allocating changes its published computed summary: the caller's `$no_alloc` promise is broken
 // once interfaces are rebuilt/reported, `--report effects --json` shows the widened facts, and
 // `grail iface diff` classes the widening as breaking. The cap lattice is checked as documented.
@@ -1802,9 +1802,9 @@ fn main() {
 }
 `);
   const provider = tail => writeFileSync(join(dir, 'src', 'helper.grl'), `module helper;
+${tail.includes('leaf::') ? 'use leaf;' : ''}
 struct Lease: linear { id: u64 }
 fn finish(x: Lease) { { id } := x; println(id); }
-fn fail() -> u64 { panic("indirect"); }
 pub fn worker() -> u64 {
     lease := Lease { id: 1 };
     defer finish(lease);
@@ -1825,7 +1825,19 @@ pub fn worker() -> u64 {
   assert.equal(hard.code, 'E6203');
   assert.match(hard.file, /helper\.grl$/);
   assert.ok(hard.related.some(r => r.label.includes('linear owner')));
-  provider('fail()');
+  // A helper in another file carries the explicit-exit bit, not an owner. The
+  // worker acquires the owner. A body-only edit changes how the edge is judged.
+  const leaf = body => writeFileSync(join(dir, 'src', 'leaf.grl'),
+    `module leaf; pub fn fail(i: u64) -> u64 { ${body} }\n`);
+  leaf('panic("indirect");');
+  provider('leaf::fail(lease.id)');
+  for (let retry = 0; retry < 2; retry++) {
+    const rejected = build();
+    assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
+    assert.match(rejected.stdout + rejected.stderr, /error\[E6203\].*linear value/);
+  }
+  assert.equal(diag().code, 'E6203');
+  leaf('u64[7][i]');
   const warned = build();
   assert.equal(warned.status, 0, warned.stdout + warned.stderr);
   assert.match(warned.stdout + warned.stderr, /warning\[W0003\]/);
