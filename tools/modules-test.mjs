@@ -46,6 +46,16 @@ for (const reverse of [false, true]) {
   check(`interface Mark{} ${impls.join(' ')} fn main(){}`, /overlapping interface implementation/);
 }
 check('use ops; struct Local{} impl ops::Mul<Local> for f32{} fn main(){}', /implementation must own/);
+// A function named `use` or `module` does not import its return type or
+// rename its module. Real header names can still follow comments/newlines.
+put('own.grl', `module /* name */ own;
+use /* library */
+  math;
+pub struct Outcome { pub value: u64 }
+pub fn use() -> Outcome { Outcome { value: 17 } }
+pub fn module() -> u64 { 25 }`);
+check('use own; fn main() { println(own::use().value + own::module()); }');
+
 // The same lexical imports in scripts, named modules, source builds and interface replay.
 put('helper.grl', `module helper;
 use vecs;

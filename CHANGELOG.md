@@ -1,5 +1,9 @@
 ## Unreleased
 
+- `fn use() -> Outcome` no longer makes the compiler search for an
+  `Outcome.grl` module. A function named `module` likewise leaves its file's
+  declared name alone.
+
 - An incremental build now rechecks extension calls when a direct import
   disappears, even if a dependency still brings in the same library.
 
