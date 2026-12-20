@@ -29945,7 +29945,7 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     dep_surface := fn_dep_surface(&mut c, at, tok_end);
     place := fn_place(&mut c, at);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey 14\nunit ");
+    push_bytes(&mut key, "grail-fnkey 15\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -34790,6 +34790,13 @@ fn inherent_in_scope(c: &mut C, key: u64, method: u64) -> bool {
 // whose owner is written concretely (`impl u64[]`) wins over a generic one (`impl<T> T[]`); two
 // impls that both define the name for the receiver are ambiguous, as two interfaces would be.
 fn inherent_method_split(c: &mut C, ty: u64, name: &[u8]) -> (u64, u64) {
+    return inherent_candidates(&mut c, ty, ty, name, true);
+}
+// Capture analysis probes the same candidates without diagnosing ambiguity. An
+// implicit byte view of text may reach `impl [u8]`, not a generic `impl<T> [T]`.
+fn inherent_candidates(c: &mut C, ty: u64, recv: u64, name: &[u8], diagnose: bool) -> (u64, u64) {
+    bytes_of_text := (ty != recv) && text_receiver(&mut c, recv)
+        && (ty_kind(&mut c, ty) == 5) && !is_str(&mut c, ty);
     mut exact := 0;
     mut generic := 0;
     for i in c.inherent_types.len() {
@@ -34809,12 +34816,12 @@ fn inherent_method_split(c: &mut C, ty: u64, name: &[u8]) -> (u64, u64) {
             params = c.impl_params[record - 1].tnames.len();
         }
         if params == 0 {
-            if exact != 0 {
+            if (exact != 0) && diagnose {
                 ambiguous_inherent_fail(&mut c, ty, name);
             }
             exact = m;
-        } else {
-            if generic != 0 {
+        } else if !bytes_of_text {
+            if (generic != 0) && diagnose {
                 ambiguous_inherent_fail(&mut c, ty, name);
             }
             generic = m;
@@ -40226,9 +40233,10 @@ fn hint_unlinked_method(c: &mut C, ty: u64, name: &[u8]) {
 // The vector chain names that used to be eager methods in `lib/vecs.grl` and are now the lazy
 // `iter::Iterator` family. A missing one on a sequence says how to write it with `.iter()`, rather
 // than leaving "has no method" reading as if the type could not do it at all. True when it answered.
-fn lazy_vector_hint(c: &mut C, k: u64, name: &[u8]) -> bool {
-    // bytes(3), string(4), view(5), vec(6), slice(27): a sequence, not a scalar or a record.
-    if (k != 3) && (k != 4) && (k != 5) && (k != 6) && (k != 27) {
+fn lazy_vector_hint(c: &mut C, ty: u64, name: &[u8]) -> bool {
+    k := ty_kind(&mut c, ty);
+    // Only sequences with an element iterator: never suggest `s.iter()` on text.
+    if (k != 3) && ((k != 5) || is_str(&mut c, ty)) && (k != 6) && (k != 27) {
         return false;
     }
     mut example := "";
@@ -40264,7 +40272,10 @@ fn lazy_vector_hint(c: &mut C, k: u64, name: &[u8]) -> bool {
     push_bytes(&mut help, name);
     push_bytes(&mut help, "` is a lazy `iter::Iterator` method: write `");
     push_bytes(&mut help, example);
-    push_bytes(&mut help, "` with `use iter;` (or `v.into_iter().map(..).collect()` to move owned elements)");
+    push_bytes(&mut help, "` with `use iter;`");
+    if (k == 3) || (k == 6) {
+        push_bytes(&mut help, " (or `v.into_iter()` to move owned elements)");
+    }
     diag_help(&mut c, help);
     return true;
 }
@@ -40286,7 +40297,7 @@ fn extension_hint_matches(c: &mut C, ty: u64, text: &[u8], name: &[u8]) -> bool 
             if (depth == 0) && (start != 0) && (i > start) {
                 owner := text[toks[start].start..toks[i - 1].end];
                 fits = same(owner, shown) || (vec && same(owner, "T[]"))
-                    || ((vec || (k == 5) || (k == 27)) && same(owner, "[T]"))
+                    || ((vec || ((k == 5) && !is_str(&mut c, ty)) || (k == 27)) && same(owner, "[T]"))
                     || (bytes && same(owner, "[u8]")) || ((k == 4) && same(owner, "str"));
             }
             depth += 1;
@@ -51824,6 +51835,9 @@ fn view_type_of(c: &mut C) -> u64 {
 fn str_type(c: &mut C, mode: u64, rs: u64[]) -> u64 {
     u8t := int_type(&mut c, 8, 0);
     return intern_full(&mut c, 5, u8t, mode, rs);
+}
+fn text_receiver(c: &mut C, ty: u64) -> bool {
+    return (ty_kind(&mut c, ty) == 4) || is_str(&mut c, ty);
 }
 fn is_str(c: &mut C, ty: u64) -> bool {
     if !is_type_id(ty) || (c.types.len() <= ty) {
@@ -63827,42 +63841,11 @@ fn struct_method_access(c: &mut C, name: &[u8], recv: u64) -> u64 {
     }
     return 0;
 }
-// A text receiver may use a concrete `impl [u8]`, but generic `impl<T> [T]`
-// methods require an explicit byte view. Capture analysis must agree with dispatch.
-fn text_byte_fallback(c: &mut C, recv: u64, view: u64) -> bool {
-    return ((ty_kind(&mut c, recv) == 4) || is_str(&mut c, recv))
-        && (ty_kind(&mut c, view) == 5) && !is_str(&mut c, view);
-}
 fn inherent_type_access_one(c: &mut C, name: &[u8], ty: u64, recv: u64) -> u64 {
-    mut exact := 0;
-    mut generic := 0;
-    for i in c.inherent_types.len() {
-        key := inherent_type_base() + i + 1;
-        found := inherent_bindings(&mut c, key, ty);
-        if found.0 == 0 {
-            continue;
-        }
-        owner := inherent_type_module(key);
-        m := find_func(&mut c, owner, name);
-        if (m == 0) || !inherent_in_scope(&mut c, key, m) {
-            continue;
-        }
-        record := impl_record(&mut c, key);
-        mut params := 0;
-        if record != 0 {
-            params = c.impl_params[record - 1].tnames.len();
-        }
-        if params == 0 {
-            if exact == 0 {
-                exact = m;
-            }
-        } else if generic == 0 {
-            generic = m;
-        }
-    }
-    mut m := exact;
-    if (m == 0) && !text_byte_fallback(&mut c, recv, ty) {
-        m = generic;
+    pair := inherent_candidates(&mut c, ty, recv, name, false);
+    mut m := pair.0;
+    if m == 0 {
+        m = pair.1;
     }
     if m == 0 {
         return 0;
@@ -65958,7 +65941,7 @@ fn fn_closure_key(c: &mut C, unit: &[u8], symbol: &[u8], decl: u64, from_byte: u
     dep_surface := fn_dep_surface(&mut c, start_tok, end_tok);
     place := fn_place(&mut c, start_tok);
     mut key := u8[];
-    push_bytes(&mut key, "grail-fnkey-cl 8\nunit ");
+    push_bytes(&mut key, "grail-fnkey-cl 9\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -68374,14 +68357,13 @@ fn text_get(c: &mut C, xt: u64, xty: u64) -> Val {
     return val(out, opt);
 }
 fn text_method(c: &mut C, xt: u64, xty: u64, name: &[u8]) -> Val {
-    k := ty_kind(&mut c, xty);
     mut result := 2;
     // Text in, text out: a `string` or a `&str` receiver gives a `string`.
-    if (k == 4) || is_str(&mut c, xty) {
+    if text_receiver(&mut c, xty) {
         result = 3;
     }
     bt := bool_type(&mut c);
-    if same(name, "get") && (c.raw == 0) && (result == 3) {
+    if same(name, "get") && (result == 3) {
         if !range_argument_ahead(&mut c) {
             diag_help(&mut c, "use `s.get(start..end)` for text or `s.bytes().get(i)` for a byte");
             fail(&mut c, "text `get` needs a range, not an element index");
@@ -69948,16 +69930,13 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         }
         if (method == 0) && (byte_sequence_value(&mut c, inty) || is_str(&mut c, xty)) {
             view := view_type_of(&mut c);
-            bpair := inherent_method_split(&mut c, view, name);
+            bpair := inherent_candidates(&mut c, view, xty, name, true);
             if bpair.0 != 0 {
                 method = bpair.0;
             } else if direct.1 != 0 {
                 method = direct.1;
-            } else if !text_byte_fallback(&mut c, xty, view) {
+            } else {
                 method = bpair.1;
-            } else if (bpair.1 != 0) && !same(name, "get") {
-                diag_help(&mut c, "use `.bytes()` first for bytes, or `.chars()` for Unicode characters");
-                fail(&mut c, "text is not a slice of elements");
             }
         } else if method == 0 {
             method = direct.1;
@@ -70532,9 +70511,19 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             diag_help(&mut c, unmet.1);
             fail(&mut c, unmet.0);
         }
+        // Only explain a rejected slice fallback after interface and builtin lookup:
+        // a user-defined `first` on a string is a perfectly valid method.
+        if text_receiver(&mut c, xty) {
+            view := view_type_of(&mut c);
+            bytes := inherent_candidates(&mut c, view, view, name, false);
+            if same(name, "iter") || (bytes.1 != 0) {
+                diag_help(&mut c, "use `.bytes()` first for bytes (`use iter;` for `.iter()`), or `.chars()` with `use strings;` for characters");
+                fail(&mut c, "text is not a slice of elements");
+            }
+        }
         if same(name, "chars") && byte_sequence_value(&mut c, inty) {
             diag_help(&mut c, "add `use strings;`: `s.chars()` is its lazy iterator over the code points");
-        } else if !lazy_vector_hint(&mut c, k, name) {
+        } else if !lazy_vector_hint(&mut c, xty, name) {
             hint_unlinked_method(&mut c, xty, name);
         }
         recv := source_type_name(&mut c, xty);

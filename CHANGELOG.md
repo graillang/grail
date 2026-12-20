@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Text method lookup:** a matching interface method on text wins over the
+  hint about byte access. The compiler no longer suggests an import alone
+  for `s.iter()` on a string. Capture analysis uses the same candidate lookup.
+
 - The [one idiom per contract guide](docs/design/one-contract.md) explains the
   import rules, iterator costs, cleanup choices and migration steps. The book
   pairs two lock callbacks whose only difference is the position of `?`. Current
