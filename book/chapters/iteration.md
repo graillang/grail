@@ -93,9 +93,10 @@ fn numbers(evens: bool) -> iter::Iter<u64> {
 fn main() { println(numbers(true).take(2).sum()); } // 6
 ```
 
-`erased()` allocates the box without pulling an item. Each `next()` on `iter::Iter<T>` calls
-that step function indirectly. `take(2)` still builds a concrete `iter::Take<iter::Iter<u64>>`,
-not another box. The same holds for `map`, `filter`, `filter_map`, `skip` and `enumerate`.
+`erased()` allocates without pulling an item. The captured iterator state and the step
+function can require separate allocations. Each `next()` on `iter::Iter<T>` calls that step
+function indirectly. `take(2)` still builds a concrete `iter::Take<iter::Iter<u64>>`, not
+another box. The same holds for `map`, `filter`, `filter_map`, `skip` and `enumerate`.
 If you need an `Iter` again, call `.erased()` **after** the last adapter. If you already have a
 step function instead of an iterator, `iter::from_fn` boxes it directly.
 

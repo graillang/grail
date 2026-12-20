@@ -12,9 +12,9 @@
 - Iterator adapters now return the same concrete types on every source.
   On `iter::Iter<T>`, `map`, `filter`, `filter_map`, `take`, `skip` and
   `enumerate` no longer box each step. If a field or return type needs
-  `iter::Iter<U>`, append `.erased()` to the chain. It boxes the iterator,
-  not its items, and preserves borrows. `iter::from_fn` still boxes a step
-  function.
+  `iter::Iter<U>`, append `.erased()` to the chain. It preserves borrows
+  and boxes the step function, not each item. Captured iterator state may
+  allocate separately. `iter::from_fn` still boxes a step function directly.
 
 - Moving a boxed callback out of a field, tuple or optional now preserves
   its captured borrows, including through `match`, `if let`, `?` and `??`.
