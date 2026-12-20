@@ -8074,97 +8074,86 @@ fn is_param_cb_origin(c: &C, place: u64) -> bool {
     }
     return false;
 }
-fn callback_result_bonds(c: &mut C, receiver: u64, dst: u64) {
+// Opaque closure storage is local only when its frame loans say so. During
+// validation require a concrete frame; during transfer just collect the owners.
+fn writeback_owners(c: &mut C, dst: u64, require_local: bool) -> u64[] {
+    mut owners := u64[];
+    for i in c.bonds.len() {
+        b := c.bonds[i];
+        if (b.guard != 3) || !ownership::ancestor(&c.check, dst, b.holder) || (loan_live(&mut c, b.loan) == 0) {
+            continue;
+        }
+        owner := c.check.loans[b.loan - 1].source;
+        r := region_of(&mut c, owner);
+        if r == 0 {
+            owners.push(owner);
+        } else if require_local && (r != 18446744073709551615) && (r != STATIC_REGION) {
+            fail(&mut c, "opaque external captured storage has no concrete invariant contract");
+        }
+    }
+    if require_local && (owners.len() == 0) {
+        fail(&mut c, "opaque captured storage lacks a checked local frame");
+    }
+    return owners;
+}
+// Ordinary stores and writebacks through callbacks use exactly the same
+// invariant lifetime test. Static and frame-backed origins are handled apart.
+fn writeback_allows(c: &mut C, allowed: &u64[], loan: u64) -> bool {
+    origin := c.check.loans[loan - 1].source;
+    r := region_of(&mut c, origin);
+    if (r == 18446744073709551615) || (r == STATIC_REGION) {
+        return true;
+    }
+    if r != 0 {
+        for j in allowed.len() {
+            if allowed[j] == r { return true; }
+        }
+    }
+    return false;
+}
+fn callback_writeback_loan(c: &mut C, destination: u64, ty: u64, loan: u64) {
+    region := region_of(&mut c, destination);
+    mut owners := u64[];
+    if region == 18446744073709551615 {
+        owners = writeback_owners(&mut c, destination, true);
+    } else if region != 0 {
+        allowed := type_caps(&mut c, ty, 0);
+        if !writeback_allows(&mut c, &allowed, loan) {
+            fail(&mut c, "captured writeback violates invariant lifetime");
+        }
+    }
+    bond_kind(&mut c, destination, loan, 1);
+    for j in owners.len() {
+        bond_kind(&mut c, owners[j], loan, 1);
+    }
+}
+// A call result has no existing destination contract (storage = 0).
+// Writing into an argument must additionally honour its storage type.
+fn callback_bonds(c: &mut C, receiver: u64, dst: u64, storage: u64) {
     if (receiver == 0) || (dst == 0) || !bond_under(&mut c, receiver) {
         return;
     }
     n := c.bonds.len();
     for i in n {
-        h := c.bonds[i].holder;
-        loan := c.bonds[i].loan;
-        if (loan_live(&mut c, loan) == 0) || !ownership::ancestor(&c.check, receiver, h) {
+        b := c.bonds[i];
+        if (loan_live(&mut c, b.loan) == 0) || !ownership::ancestor(&c.check, receiver, b.holder) {
             continue;
         }
-        src := c.check.loans[loan - 1].source;
-        if src == receiver {
-            continue;
-        }
-        if c.bonds[i].guard == 0 {
+        src := c.check.loans[b.loan - 1].source;
+        if src == receiver { continue; }
+        if b.guard == 0 {
             // A reference capture lends its referent, not the reference itself.
-            return_bonds(&mut c, src, dst, 1);
+            if storage == 0 {
+                return_bonds(&mut c, src, dst, 1);
+            } else {
+                writeback_source(&mut c, dst, storage, src);
+            }
         } else if !is_param_cb_origin(&c, src) {
-            bond_kind(&mut c, dst, loan, 1);
-        }
-    }
-}
-fn callback_writeback_loan(c: &mut C, destination: u64, ty: u64, loan: u64) {
-    if (destination == 0) || (loan_live(&mut c, loan) == 0) {
-        return;
-    }
-    region := region_of(&mut c, destination);
-    if region == 18446744073709551615 {
-        mut owners := u64[];
-        for i in c.bonds.len() {
-            bh := c.bonds[i].holder;
-            bl := c.bonds[i].loan;
-            bg := c.bonds[i].guard;
-            if (bg == 3) && ownership::ancestor(&c.check, destination, bh) && (loan_live(&mut c, bl) != 0) {
-                owner := c.check.loans[bl - 1].source;
-                r := region_of(&mut c, owner);
-                if (r != 18446744073709551615) && (r != STATIC_REGION) {
-                    if r != 0 {
-                        fail(&mut c, "opaque external captured storage has no concrete invariant contract");
-                    }
-                    owners.push(owner);
-                }
+            if storage == 0 {
+                bond_kind(&mut c, dst, b.loan, 1);
+            } else {
+                callback_writeback_loan(&mut c, dst, storage, b.loan);
             }
-        }
-        if owners.len() == 0 {
-            fail(&mut c, "opaque captured storage lacks a checked local frame");
-        }
-        bond_kind(&mut c, destination, loan, 1);
-        for j in owners.len() {
-            bond_kind(&mut c, owners[j], loan, 1);
-        }
-        return;
-    }
-    if region != 0 {
-        allowed := type_caps(&mut c, ty, 0);
-        origin := c.check.loans[loan - 1].source;
-        r := region_of(&mut c, origin);
-        if (r != 18446744073709551615) && (r != STATIC_REGION) {
-            mut found := 0;
-            for j in allowed.len() {
-                if allowed[j] == r {
-                    found = 1;
-                }
-            }
-            if (r == 0) || (found == 0) {
-                fail(&mut c, "captured writeback violates invariant lifetime");
-            }
-        }
-    }
-    bond_kind(&mut c, destination, loan, 1);
-}
-fn callback_writeback_bonds(c: &mut C, receiver: u64, destination: u64, storage: u64) {
-    if (receiver == 0) || (destination == 0) || !bond_under(&mut c, receiver) {
-        return;
-    }
-    n := c.bonds.len();
-    for i in n {
-        h := c.bonds[i].holder;
-        loan := c.bonds[i].loan;
-        if (loan_live(&mut c, loan) == 0) || !ownership::ancestor(&c.check, receiver, h) {
-            continue;
-        }
-        src := c.check.loans[loan - 1].source;
-        if src == receiver {
-            continue;
-        }
-        if c.bonds[i].guard == 0 {
-            writeback_source(&mut c, destination, storage, src);
-        } else if !is_param_cb_origin(&c, src) {
-            callback_writeback_loan(&mut c, destination, storage, loan);
         }
     }
 }
@@ -8263,62 +8252,21 @@ fn check_writeback(c: &mut C, destination: u64, ty: u64, source: u64) {
         return;
     }
     if region == 18446744073709551615 {
-        mut found := 0;
-        for i in c.bonds.len() {
-            mut b := &c.bonds[i];
-            holder := b.holder;
-            guard := b.guard;
-            loan := b.loan;
-            if (guard == 3) && ownership::ancestor(&c.check, destination, holder) {
-                if loan_live(&mut c, loan) != 0 {
-                    mut l := &c.check.loans[loan - 1];
-                    source := l.source;
-                    mut r := region_of(&mut c, source);
-                    if (r != 18446744073709551615) && (r != STATIC_REGION) {
-                        if r != 0 {
-                            fail(
-                                &mut c,
-                                "opaque external captured storage has no concrete invariant contract"
-                            );
-                        }
-                        found = 1;
-                    }
-                }
-            }
-        }
-        if found == 0 {
-            fail(&mut c, "opaque captured storage lacks a checked local frame");
-        }
+        writeback_owners(&mut c, destination, true);
         return;
     }
     allowed := type_caps(&mut c, ty, 0);
     for i in c.bonds.len() {
-        mut b := &c.bonds[i];
-        holder := b.holder;
-        loan := b.loan;
-        if ownership::ancestor(&c.check, source, holder) {
-            if loan_live(&mut c, loan) != 0 {
-                mut l := &c.check.loans[loan - 1];
-                origin := l.source;
-                mut r := region_of(&mut c, origin);
-                if (r != 18446744073709551615) && (r != STATIC_REGION) {
-                    mut found := 0;
-                    for j in allowed.len() {
-                        if allowed[j] == r {
-                            found = 1;
-                        }
-                    }
-                    if (r == 0) || (found == 0) {
-                        if (ty_kind(&mut c, ty) == 20) && !contains_borrow(&mut c, ty, 0) {
-                            fail(
-                                &mut c,
-                                "this closure may only be used during the call it was passed to (a parameter typed `Fn(..)` borrows for the call), so it cannot be stored here: take `Fn<Owned>(..)` to keep it"
-                            );
-                        }
-                        fail(&mut c, "captured writeback violates invariant lifetime");
-                    }
-                }
+        b := c.bonds[i];
+        if ownership::ancestor(&c.check, source, b.holder) && (loan_live(&mut c, b.loan) != 0)
+            && !writeback_allows(&mut c, &allowed, b.loan) {
+            if (ty_kind(&mut c, ty) == 20) && !contains_borrow(&mut c, ty, 0) {
+                fail(
+                    &mut c,
+                    "this closure may only be used during the call it was passed to (a parameter typed `Fn(..)` borrows for the call), so it cannot be stored here: take `Fn<Owned>(..)` to keep it"
+                );
             }
+            fail(&mut c, "captured writeback violates invariant lifetime");
         }
     }
     return;
@@ -8385,21 +8333,7 @@ fn storage_bonds(c: &mut C, source: u64, destination: u64) {
     mut owners := u64[];
     n := c.bonds.len();
     if region_of(&mut c, destination) == 18446744073709551615 {
-        for i in n {
-            mut b := &c.bonds[i];
-            holder := b.holder;
-            guard := b.guard;
-            loan := b.loan;
-            if (guard == 3) && ownership::ancestor(&c.check, destination, holder) {
-                if loan_live(&mut c, loan) != 0 {
-                    mut l := &c.check.loans[loan - 1];
-                    owner := l.source;
-                    if region_of(&mut c, owner) == 0 {
-                        owners.push(owner);
-                    }
-                }
-            }
-        }
+        owners = writeback_owners(&mut c, destination, false);
     }
     for i in n {
         mut b := &c.bonds[i];
@@ -8487,7 +8421,7 @@ fn call_writebacks(
                             }
                         }
                         if lent_cb && !intersects(&rs, &caps) {
-                            callback_writeback_bonds(&mut c, source, destination, storage);
+                            callback_bonds(&mut c, source, destination, storage);
                         } else {
                             writeback_source(&mut c, destination, storage, source);
                         }
@@ -56042,7 +55976,7 @@ fn captured_bonds(c: &mut C, result: Val, f: u64, first: u64, map: &u64[], sourc
                 || (lent_parameter(&mut c, formal) && ((ty_mode(&mut c, formal) & CLOSURE_BOXED) == 0)) {
                 bt := base_type(&mut c, t);
                 if hidden && (ty_kind(&mut c, bt) == 20) && may_hide_borrow(&mut c, ty_arg(&mut c, bt)) {
-                    callback_result_bonds(&mut c, place_of(&mut c, sources[i]), holder);
+                    callback_bonds(&mut c, place_of(&mut c, sources[i]), holder, 0);
                 }
                 continue;
             }
@@ -57315,7 +57249,7 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
                     destination := target_of(&mut c, sources[i]);
                     frame_storage(&mut c, sources[i], destination);
                     seed_storage(&mut c, destination, storage);
-                    callback_writeback_bonds(&mut c, receiver, destination, storage);
+                    callback_bonds(&mut c, receiver, destination, storage);
                 }
             }
         }
@@ -57345,7 +57279,7 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     }
     if (c.raw == 0) && may_hide_borrow(&mut c, resulttype) {
         if (kind == 20) && (result_caps.len() == 0) {
-            callback_result_bonds(&mut c, place_of(&mut c, pointer), place_of(&mut c, slot));
+            callback_bonds(&mut c, place_of(&mut c, pointer), place_of(&mut c, slot), 0);
         }
         // Calling through a function value follows the same argument rule as a named call.
         captured_bonds(&mut c, val(slot, resulttype), NO_TYPE, first, &u64[], &sources, &types);
