@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Moving a boxed callback out of a field, tuple or optional now preserves
+  its captured borrows, including through `match`, `if let`, `?` and `??`.
+  Extracting an unrelated owned field does not carry those borrows.
+
 - Calling a generic helper or wrapping a callback again no longer lets a boxed
   closure outlive the local it borrows. A retained callback keeps its loans;
   an immediately consumed callback does not. Collecting owned elements into

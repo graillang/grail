@@ -10565,6 +10565,15 @@ fn capture_authority(c: &mut C, place: u64) {
     }
     return;
 }
+// Extracted fields and variant payloads may carry the parent's loans even when
+// their types no longer name them (e.g. a boxed callback). A plain sibling does not.
+fn projected_source(c: &mut C, parent: u64, slot: u64, ty: u64) {
+    if contains_borrow(&mut c, ty, 0) || may_hide_borrow(&mut c, ty) {
+        transfer_bonds(&mut c, parent, place_of(&mut c, slot));
+    }
+    stored_source(&mut c, slot, ty);
+    return;
+}
 fn alias_field(c: &mut C, slot: u64, ty: u64, base: u64, field: u64, via: u64) -> Val {
     if c.raw == 0 {
         root := place_of(&mut c, base);
@@ -10585,7 +10594,7 @@ fn alias_field(c: &mut C, slot: u64, ty: u64, base: u64, field: u64, via: u64) -
                     authority: authority,
                 }
             );
-        if contains_borrow(&mut c, ty, 0) {
+        if contains_borrow(&mut c, ty, 0) || may_hide_borrow(&mut c, ty) {
             inherit_guards(&mut c, place);
         }
         stored_source(&mut c, slot, ty);
@@ -23641,11 +23650,7 @@ fn tuple_element_bind(c: &mut C, names: &u8[][], ty: u64, slot: u64) {
         fty := field_type(&mut c, base, i);
         part := field_load(&mut c, slot, base, i, 0);
         own(&mut c, part, fty);
-        dest := place_of(&mut c, part);
-        if contains_borrow(&mut c, fty, 0) {
-            transfer_bonds(&mut c, source, dest);
-        }
-        stored_source(&mut c, part, fty);
+        projected_source(&mut c, source, part, fty);
         bind(&mut c, names[i].copy(), fty, part, 0);
     }
     move_out(&mut c, val(slot, ty));
@@ -23781,11 +23786,7 @@ fn tuple_destructure(c: &mut C) {
         fty := field_type(&mut c, ty, i);
         part := field_load(&mut c, held.t, ty, i, 0);
         own(&mut c, part, fty);
-        dest := place_of(&mut c, part);
-        if contains_borrow(&mut c, fty, 0) {
-            transfer_bonds(&mut c, source, dest);
-        }
-        stored_source(&mut c, part, fty);
+        projected_source(&mut c, source, part, fty);
         bind(&mut c, names[i].copy(), fty, part, muts[i]);
     }
     move_out(&mut c, val(held.t, held.ty));
@@ -23876,11 +23877,7 @@ fn record_destructure(c: &mut C) {
             part = field_load(&mut c, held.t, ty, slots[i], 0);
         }
         own(&mut c, part, fty);
-        dest := place_of(&mut c, part);
-        if contains_borrow(&mut c, fty, 0) || may_hide_borrow(&mut c, fty) {
-            transfer_bonds(&mut c, source, dest);
-        }
-        stored_source(&mut c, part, fty);
+        projected_source(&mut c, source, part, fty);
         bind(&mut c, names[i].copy(), fty, part, 0);
     }
     // Check and drop any omitted fields so linear/result fields cannot be silently discarded and
@@ -24699,7 +24696,7 @@ fn some_expr(c: &mut C, expected: u64) -> Val {
     }
     own(&mut c, slot, opt);
     dest := place_of(&mut c, slot);
-    if contains_borrow(&mut c, v.ty, 0) {
+    if contains_borrow(&mut c, v.ty, 0) || may_hide_borrow(&mut c, v.ty) {
         transfer_bonds(&mut c, source, dest);
     }
     move_out(&mut c, v);
@@ -62721,7 +62718,7 @@ fn move_as(c: &mut C, v: Val, ty: u64) -> Val {
     move_out(&mut c, val(v.t, v.ty));
     own(&mut c, slot, ty);
     dst := place_of(&mut c, slot);
-    if contains_borrow(&mut c, v.ty, 0) {
+    if contains_borrow(&mut c, v.ty, 0) || may_hide_borrow(&mut c, v.ty) {
         return_bonds(&mut c, old, dst, 1);
     }
     return val(slot, ty);
@@ -68280,12 +68277,7 @@ fn pattern_loop(
         } else {
             payload := payload_load_keep(&mut c, xt, xty, pty, keep_wl);
             own(&mut c, payload, pty);
-            source := place_of(&mut c, xt);
-            dest := place_of(&mut c, payload);
-            if contains_borrow(&mut c, pty, 0) {
-                transfer_bonds(&mut c, source, dest);
-            }
-            stored_source(&mut c, payload, pty);
+            projected_source(&mut c, place_of(&mut c, xt), payload, pty);
             if !keep_wl {
                 free_enum_shell(&mut c, xt, xty);
             }
@@ -74475,12 +74467,7 @@ fn propagate(c: &mut C, v: Val, unwrap: u64) -> Val {
         free_enum_shell(&mut c, xt, x.ty);
     }
     own(&mut c, n, ty);
-    source := place_of(&mut c, xt);
-    dest := place_of(&mut c, n);
-    if contains_borrow(&mut c, ty, 0) {
-        transfer_bonds(&mut c, source, dest);
-    }
-    stored_source(&mut c, n, ty);
+    projected_source(&mut c, place_of(&mut c, xt), n, ty);
     return val(n, ty);
 }
 // Take the active failure into one owned cell before evaluating the message. In particular a
@@ -74664,13 +74651,8 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
             free_enum_shell(&mut c, xt, ty);
         }
     }
-    source := place_of(&mut c, xt);
     own(&mut c, payload, ok_ty);
-    dest := place_of(&mut c, payload);
-    if contains_borrow(&mut c, ok_ty, 0) {
-        transfer_bonds(&mut c, source, dest);
-    }
-    stored_source(&mut c, payload, ok_ty);
+    projected_source(&mut c, place_of(&mut c, xt), payload, ok_ty);
     // Create the result place after the snapshot. Restoring the failure edge must leave it
     // dead: the success payload's bonds cannot keep loans alive while the fallback runs.
     mut dst_place := 0;
@@ -79846,10 +79828,7 @@ fn narrow_bind(c: &mut C, name: &[u8], xt: u64, xty: u64, pty: u64, optional: u6
         payload = frame_copy(&mut c, payload, pty);
     }
     own(&mut c, payload, pty);
-    if contains_borrow(&mut c, pty, 0) {
-        transfer_bonds(&mut c, place_of(&mut c, xt), place_of(&mut c, payload));
-    }
-    stored_source(&mut c, payload, pty);
+    projected_source(&mut c, place_of(&mut c, xt), payload, pty);
     bind(&mut c, copy_bytes(name), pty, payload, 0);
     c.narrowed.push(c.locals.len());
     c.narrowed.push(optional);
@@ -80157,12 +80136,7 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
         payloads = c.resources.len();
         payload := payload_load_keep(&mut c, xt, xty, pty, keep_il);
         own(&mut c, payload, pty);
-        source := place_of(&mut c, xt);
-        dest := place_of(&mut c, payload);
-        if contains_borrow(&mut c, pty, 0) {
-            transfer_bonds(&mut c, source, dest);
-        }
-        stored_source(&mut c, payload, pty);
+        projected_source(&mut c, place_of(&mut c, xt), payload, pty);
         if !keep_il {
             free_enum_shell(&mut c, xt, xty);
         }
@@ -80230,12 +80204,7 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
             }
             cp := payload_load_keep(&mut c, cx.t, cty, cpty, keep_ch);
             own(&mut c, cp, cpty);
-            csource := place_of(&mut c, cx.t);
-            cdest := place_of(&mut c, cp);
-            if contains_borrow(&mut c, cpty, 0) {
-                transfer_bonds(&mut c, csource, cdest);
-            }
-            stored_source(&mut c, cp, cpty);
+            projected_source(&mut c, place_of(&mut c, cx.t), cp, cpty);
             if !keep_ch {
                 free_enum_shell(&mut c, cx.t, cty);
             }
@@ -81514,13 +81483,7 @@ fn record_match(c: &mut C, sslot: u64, sty: u64, x: Val, byref: u64, refmode: u6
                 bind(&mut c, binder, fty, payload, 0);
             } else {
                 own(&mut c, payload, fty);
-                if contains_borrow(&mut c, fty, 0) {
-                    // The scrutinee's loans follow a moved or copied field: the record storage holds
-                    // them at its own place, so they copy/move from there to the extracted value.
-                    dest := place_of(&mut c, payload);
-                    transfer_bonds(&mut c, root, dest);
-                }
-                stored_source(&mut c, payload, fty);
+                projected_source(&mut c, root, payload, fty);
                 bind(&mut c, binder, fty, payload, 0);
             }
         }
@@ -82263,12 +82226,7 @@ fn let_else_stmt(c: &mut C) {
     } else {
         payload := payload_load_keep(&mut c, xt, xty, pty, keep_le);
         own(&mut c, payload, pty);
-        source := place_of(&mut c, xt);
-        dest := place_of(&mut c, payload);
-        if contains_borrow(&mut c, pty, 0) {
-            transfer_bonds(&mut c, source, dest);
-        }
-        stored_source(&mut c, payload, pty);
+        projected_source(&mut c, place_of(&mut c, xt), payload, pty);
         if !keep_le {
             free_enum_shell(&mut c, xt, xty);
         }
@@ -84686,12 +84644,7 @@ fn bind_or_payload(c: &mut C, name: &[u8], xt: u64, xty: u64, pty: u64, byref: u
     keep_or := keep_copy_enum(&mut c, xt, xty);
     payload := payload_load_keep(&mut c, xt, xty, pty, keep_or);
     own(&mut c, payload, pty);
-    source := place_of(&mut c, xt);
-    dest := place_of(&mut c, payload);
-    if contains_borrow(&mut c, pty, 0) {
-        transfer_bonds(&mut c, source, dest);
-    }
-    stored_source(&mut c, payload, pty);
+    projected_source(&mut c, place_of(&mut c, xt), payload, pty);
     if !keep_or {
         free_enum_shell(&mut c, xt, xty);
     }
@@ -85610,10 +85563,7 @@ fn match_statement(c: &mut C) {
                 observe(&mut c, xt);
                 gpayload := payload_load_keep(&mut c, xt, x.ty, pty, true);
                 own(&mut c, gpayload, pty);
-                if contains_borrow(&mut c, pty, 0) {
-                    transfer_bonds(&mut c, place_of(&mut c, xt), place_of(&mut c, gpayload));
-                }
-                stored_source(&mut c, gpayload, pty);
+                projected_source(&mut c, place_of(&mut c, xt), gpayload, pty);
                 bind(&mut c, b.copy(), pty, gpayload, 0);
             }
             if guarded && binds {
@@ -85633,12 +85583,7 @@ fn match_statement(c: &mut C) {
             }
             payload := payload_load_keep(&mut c, xt, x.ty, pty, keep_ms);
             own(&mut c, payload, pty);
-            source := place_of(&mut c, xt);
-            dest := place_of(&mut c, payload);
-            if contains_borrow(&mut c, pty, 0) {
-                transfer_bonds(&mut c, source, dest);
-            }
-            stored_source(&mut c, payload, pty);
+            projected_source(&mut c, place_of(&mut c, xt), payload, pty);
             if !keep_ms {
                 free_enum_shell(&mut c, xt, x.ty);
             }
