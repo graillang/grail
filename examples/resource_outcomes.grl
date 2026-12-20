@@ -1,0 +1,137 @@
+// Report the first failure. Open A, then B; work borrows both handles.
+fn issue(fail: Fail) -> Fault!Ticket {
+    a := open("A", fail.open_a, fail.close_a)?;
+    (b, ticket) := {
+        errdefer a.close().ignore();
+        b := open("B", fail.open_b, fail.close_b)?;
+        errdefer b.close().ignore();
+        ticket := work(&a, &b, fail.work)?;
+        (b, ticket)
+    };
+    // Neither handle guard is active. Now only the ticket needs compensation.
+    {
+        errdefer ticket.void();
+        close_pair(a, b)?;
+    }
+    ticket
+}
+
+// Try B then A. If B fails we still owe A a close, but already have our error.
+fn close_pair(a: Handle, b: Handle) -> Fault!() {
+    {
+        errdefer a.close().ignore();
+        b.close()?;
+    }
+    a.close()
+}
+
+// A dry run keeps all three outcomes, even if all three operations fail.
+struct Outcomes {
+    job: Fault!Ticket,
+    close_b: Fault!(),
+    close_a: Fault!()
+}
+
+fn trial(a: Handle, b: Handle, fail: bool) -> Outcomes {
+    job := work(&a, &b, fail);
+    close_b := b.close();
+    close_a := a.close();
+    Outcomes { job, close_b, close_a }
+}
+
+// A and B stand in for handles whose opens and closes can fail independently.
+$derive(Debug)
+enum Fault {
+    Open(string),
+    Work,
+    Close(string)
+}
+
+struct Fail {
+    open_a: bool = false,
+    open_b: bool = false,
+    work: bool = false,
+    close_a: bool = false,
+    close_b: bool = false,
+}
+
+struct Handle: linear {
+    name: string,
+    fail_close: bool
+}
+
+fn open(name: string, fail: bool, fail_close: bool) -> Fault!Handle {
+    if fail {
+        return Fault::Open(name);
+    }
+    Handle { name, fail_close }
+}
+
+impl Handle {
+    fn close(self) -> Fault!() {
+        { name, fail_close } := self;
+        if fail_close {
+            println(f"close {name} failed");
+            return Fault::Close(name);
+        }
+        println(f"close {name}");
+        ()
+    }
+}
+
+struct Ticket: linear {
+    route: string
+}
+
+fn work(a: &Handle, b: &Handle, fail: bool) -> Fault!Ticket {
+    if fail {
+        return Fault::Work;
+    }
+    Ticket { route: f"{a.name} to {b.name}" }
+}
+
+impl Ticket {
+    fn void(self) {
+        { route } := self;
+        println(f"void {route}");
+    }
+    fn redeem(self) {
+        { route } := self;
+        println(f"redeem {route}");
+    }
+}
+
+fn report(outcome: Fault!Ticket) {
+    match outcome {
+        e: Fault => println(f"error {e}"),
+        ticket: Ticket => ticket.redeem(),
+    }
+    println("");
+}
+
+fn main() {
+    report(issue(Fail { open_a: true, .. }));
+    for close_a in [false, true] {
+        report(issue(Fail { open_b: true, close_a, .. }));
+        for close_b in [false, true] {
+            for work in [false, true] {
+                report(issue(Fail { work, close_a, close_b, .. }));
+            }
+        }
+    }
+
+    println("dry run");
+    a := Handle { name: "A", fail_close: true };
+    b := Handle { name: "B", fail_close: true };
+    { job, close_b, close_a } := trial(a, b, true);
+    match job {
+        e: Fault => println(e),
+        ticket: Ticket => ticket.void(),
+    }
+    for closed in [close_b, close_a] {
+        match closed {
+            e: Fault => println(e),
+            () => (),
+        }
+    }
+}

@@ -1,5 +1,9 @@
 ## Unreleased
 
+- The [resource outcomes example](examples/resource_outcomes.grl) shows how to
+  close two handles in reverse order, void a linear ticket once if either close
+  fails, and keep multiple errors when the caller needs them all.
+
 - Iterator adapters now return the same concrete types on every source.
   On `iter::Iter<T>`, `map`, `filter`, `filter_map`, `take`, `skip` and
   `enumerate` no longer box each step. If a field or return type needs

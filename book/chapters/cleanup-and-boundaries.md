@@ -284,6 +284,41 @@ leave the earlier `errdefer` armed, asking it to close an already consumed file 
 That block ends at rename, **before** syncing the directory. After a successful rename the
 temporary name can already belong to someone else, even if the directory sync later fails.
 
+### What if the work returns a ticket?
+
+Run `grail run examples/resource_outcomes.grl` from the checkout. In
+[`issue`](../../examples/resource_outcomes.grl), opening B and doing the work both use `?`
+**inside** a block. Only A has a guard when B opens. By the time work starts, B has one too.
+On success the block yields `(b, ticket)` and both guards end. Putting a `?` **after** the
+closing brace would propagate too late for those guards to run.
+
+The ticket is linear. The program must either return it or explicitly void it:
+
+```grl
+{
+    errdefer ticket.void();
+    close_pair(a, b)?;
+}
+ticket
+```
+
+`close_pair` owns both handles. It closes B first, with a guard to close A if B fails.
+Otherwise it closes A outside that guard. Only **one** error can leave `close_pair`, so
+only one void is needed, even if both closes fail.
+
+| First failure | What runs next | Caller receives |
+| --- | --- | --- |
+| Open A | Nothing to close | Open A error |
+| Open B | Close A | Open B error |
+| Work | Close B, close A | Work error |
+| Close B | Close A, void ticket | Close B error |
+| Close A | Void ticket | Close A error |
+| None | Caller redeems ticket | Ticket |
+
+This order is a choice, not a rule for all programs. Compare `trial` in the same file:
+it saves the work result and both close results in `Outcomes` without using `?`. The dry
+run can report all three errors. It must still handle a successful ticket.
+
 ### Which stack owns cleanup?
 
 A worker returning an error runs its `errdefer`, `defer` and `Drop` code. So does a worker

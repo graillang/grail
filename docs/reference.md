@@ -723,6 +723,9 @@ fn save(mut file: fs::File, data: &[u8]) -> fs::Error!() {
 
 If the close error must take precedence, keep the work result pending and discard it only
 on a failed close. [Both policies](../tests/linear/fallible_close.grl) use the same scope rule.
+A result containing a linear value **cannot** be discarded with `ignore()`. The
+[two-handle example](../examples/resource_outcomes.grl) either returns the ticket or
+voids it once on a failed close. It also shows how to keep all the errors instead.
 
 ### Drop Order
 
