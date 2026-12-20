@@ -1,5 +1,10 @@
 ## Unreleased
 
+- Worker trap analysis now follows internal runtime calls on all targets instead
+  of exempting division and sequence helper names. A worker using
+  `fs::write_atomic` no longer gets W0003 on macOS for the runtime's own
+  bounded reads and arithmetic. User bounds checks still count.
+
 - A proven nonzero `u64` divisor now discharges the zero check for `/`,
   `%`, `/=` and `%=`. Literals, dominating guards and checked preconditions
   can satisfy `$no_panic` and avoid W0003 without a second unchecked API.

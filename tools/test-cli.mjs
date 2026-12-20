@@ -1829,6 +1829,44 @@ fn main() {
   checks++;
 }
 
+// A target's symbol spelling must not change the same-stack trap verdict.
+// The standard write path owns a File. The unguarded program division, by
+// contrast, still needs a check even if this caller supplies a literal.
+{
+  const safe = join(work, 'worker-write.grl');
+  const unsafe = join(work, 'worker-div.grl');
+  writeFileSync(safe, `use fs;
+fn worker() -> u64 {
+    match fs::write_atomic(b"no-run", b"x") { _: fs::Error => 1, () => 0, }
+}
+fn main() {
+    out := task_scope(|s| s.spawn(worker).try_join());
+    match out { _: u64 => {}, _: TaskFailure => {}, }
+}
+`);
+  writeFileSync(unsafe, `fn calc(x: u64, d: u64) -> u64 { x / d }
+struct Lease: linear { id: u64 }
+fn close(x: Lease) { { id } := x; }
+fn worker() -> u64 {
+    owner := Lease { id: 6 };
+    defer close(owner);
+    calc(owner.id, 2)
+}
+fn main() {
+    out := task_scope(|s| s.spawn(worker).try_join());
+    match out { _: u64 => {}, _: TaskFailure => {}, }
+}
+`);
+  for (const target of ['x86_64', 'aarch64', 'riscv64', 'macos-aarch64', 'macos-x86_64', 'windows-x86_64', 'windows-aarch64']) {
+    const flags = ['check', '--no-cache', '--target', target, '--deny-warnings'];
+    run([...flags, safe]);
+    const r = run([...flags, unsafe], work, false);
+    assert.equal(r.status, 1, `${target}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stdout + r.stderr, /warning\[W0003\]/);
+    checks++;
+  }
+}
+
 // A provider can compile before anyone starts its function on another stack.
 // A body-only edit must invalidate the launcher's decision, in both directions.
 {

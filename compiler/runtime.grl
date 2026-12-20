@@ -108,8 +108,8 @@ fn rt_stack_overflow_at(site: u64) -> u64 {
     words := rt_state_stack_guard();
     text := b"error: stack overflow\n";
     mut n := 0;
-    for i in text.len() {
-        raw_putbyte(words + 16 + n, text[i].u64());
+    while n < rt_len(text) {
+        raw_putbyte(words + 16 + n, rt_atbu(text, n));
         n = n + 1;
     }
     rt_write_all_low(2, words + 16, n);
@@ -788,7 +788,7 @@ fn rt_fail_put(buf: u64, n: u64, text: string) -> u64 {
     mut at := n;
     for i in text.len() {
         if at < rt_fail_limit() {
-            raw_putbyte(buf + at, text[i].u64());
+            raw_putbyte(buf + at, rt_atbu(text, i));
             at = at + 1;
         }
     }
@@ -1294,15 +1294,6 @@ const ERR_EEXIST: u64 = 18446744073709551599; // -17
 fn rt_errno_pos(r: u64) -> u64 {
     zero: u64 = 0;
     return zero.wrap_sub(r);
-}
-// Unsigned division, stopping the program on a zero divisor: the hardware instruction. (It was a
-// shift-and-subtract loop, which every sized or signed multiply's overflow check and every
-// sized or signed division paid for.)
-fn rt_div(n: u64, d: u64) -> u64 {
-    if d == 0 {
-        rt_fail(5, 0, 0);
-    }
-    return n / d;
 }
 // The allocator's shared state - the class lists, the arenas, the cache registry - is changed only
 // under this lock. A thread's own cache (rt_alloc_shared, docs/design/allocator.md) is not shared
@@ -3251,6 +3242,13 @@ fn rt_view_free(v: u64) -> u64 {
     }
     return 0;
 }
+// A view of the entire sequence: there are no user-supplied bounds to check.
+fn rt_full_view(s: u64) -> u64 {
+    v := rt_view_record();
+    raw_store(v, raw_load(s));
+    raw_store(v + 8, rt_len(s));
+    return v;
+}
 fn rt_slice(s: u64, a: u64, b: u64) -> u64 {
     if (b < a) + (raw_load(s.wrap_add(8)) < b) {
         rt_fail(7, a, b);
@@ -3747,8 +3745,8 @@ fn rt_read_file_blocking(path: u64) -> u64 {
     // read that finds the end needs no growth) and doubled if the file grew meanwhile.
     mut hint := 4096;
     fields := rt_new();
-    if rt_stat(name, 1, fields) == 0 {
-        hint = rt_at(fields, 2) + 1;
+    if (rt_stat(name, 1, fields) == 0) && (2 < rt_len(fields)) {
+        hint = raw_load(rt_slotu(fields, 2)) + 1;
     }
     rt_drop_seq(fields);
     rt_free(name);
@@ -3871,7 +3869,7 @@ fn rt_pow(base: u64, exponent: u64) -> u64 {
         if power % 2 {
             result = result * factor;
         }
-        power = rt_div(power, 2);
+        power = power / 2;
         if power != 0 {
             factor = factor * factor;
         }
@@ -3886,7 +3884,7 @@ fn rt_wrapping_pow(base: u64, exponent: u64) -> u64 {
         if power % 2 {
             result = result.wrap_mul(factor);
         }
-        power = rt_div(power, 2);
+        power = power / 2;
         if power != 0 {
             factor = factor.wrap_mul(factor);
         }
@@ -4667,7 +4665,7 @@ fn rt_lit_text(text: string) -> u64 {
     rt_reserveb(s, v.len());
     mut i := 0;
     while i < v.len() {
-        raw_putbyte(raw_load(s) + i, v[i].u64());
+        raw_putbyte(raw_load(s) + i, rt_atbu(v, i));
         i = i + 1;
     }
     raw_store(s + 8, v.len());
@@ -5957,7 +5955,7 @@ fn rt_uthread_main(rec: u64) -> u64 {
     }
     // Whole pages, and one more below them for the guard.
     page := rt_os_stack_guard();
-    size = (rt_div(size + page - 1, page) + 1) * page;
+    size = ((size + page - 1) / page + 1) * page;
     if rt_os_body_new(rec, size) != 0 {
         return rt_uthread_refuse(rec, 65536 + 12);
     }
@@ -6975,6 +6973,20 @@ fn rt_spin_unlock(p: u64) -> u64 {
     return 0;
 }
 
+// `prefix` is immutable for this scan. Compare only bytes inside its length,
+// and never read past the terminator of the C environment entry.
+fn rt_env_prefix(p: u64, prefix: u64) -> u64 {
+    n := rt_len(prefix);
+    mut i := 0;
+    while i < n {
+        ch := raw_byte(p + i);
+        if (ch == 0) || (ch != rt_atbu(prefix, i)) {
+            return 0;
+        }
+        i += 1;
+    }
+    return 1;
+}
 // 1 when the environment holds exactly NAME=VALUE. Allocation-free for use at startup.
 fn rt_env_is(name: u64, value: u64) -> u64 {
     n := rt_len(name);
@@ -6982,23 +6994,10 @@ fn rt_env_is(name: u64, value: u64) -> u64 {
     mut ep := raw_load(raw_state() + 16);
     while raw_load(ep) != 0 {
         p := raw_load(ep);
-        mut i := 0;
-        mut same := 1;
-        while i < n {
-            if raw_byte(p + i) != rt_atb(name, i) {
-                same = 0;
-                break;
-            }
-            i += 1;
-        }
-        if same != 0 {
+        if rt_env_prefix(p, name) {
             if raw_byte(p + n) == 61 {
-                mut j := 0;
-                while j < v {
-                    if raw_byte(p + n + 1 + j) != rt_atb(value, j) {
-                        return 0;
-                    }
-                    j += 1;
+                if rt_env_prefix(p + n + 1, value) == 0 {
+                    return 0;
                 }
                 if raw_byte(p + n + 1 + v) == 0 {
                     return 1;
@@ -7278,16 +7277,7 @@ fn rt_env_number(name: u64) -> u64 {
     mut ep := raw_load(raw_state() + 16);
     while raw_load(ep) != 0 {
         entry := raw_load(ep);
-        mut same := 1;
-        mut i := 0;
-        while i < width {
-            if raw_byte(entry + i) != rt_atb(name, i) {
-                same = 0;
-                break;
-            }
-            i += 1;
-        }
-        if same != 0 {
+        if rt_env_prefix(entry, name) {
             mut value := 0;
             mut at := width;
             while true {
@@ -9656,7 +9646,7 @@ fn rt_stop_deadline_ms(t: u64) -> u64 {
     if d == 0 {
         return 0;
     }
-    return rt_div(d + 999999, 1000000);
+    return (d + 999999) / 1000000;
 }
 // task::cancelled / task::check: the answer a cancellable wait would give now.
 fn f_host_task_status() -> u64 {
@@ -10062,7 +10052,7 @@ fn rt_fd_entry(s: u64, fd: u64) -> u64 {
         }
         rt_spin_unlock(s + 168);
     }
-    at := dir + rt_div(fd, 256) * 8;
+    at := dir + fd / 256 * 8;
     mut chunk := raw_atomic_load(at);
     if chunk == 0 {
         rt_spin_lock(s + 168);
@@ -10088,7 +10078,7 @@ fn rt_fd_peek(s: u64, fd: u64) -> u64 {
     if dir == 0 {
         return 0;
     }
-    chunk := raw_atomic_load(dir + rt_div(fd, 256) * 8);
+    chunk := raw_atomic_load(dir + fd / 256 * 8);
     if chunk == 0 {
         return 0;
     }
@@ -10303,7 +10293,7 @@ fn rt_wait_fd_until(fd: u64, events: u64, deadline_ns: u64) -> u64 {
             }
             // What is left, rounded up to the reactor timer's millisecond; re-armed per pass, as
             // rt_sleep_job does, so an early wake never sleeps on a timer that already fired.
-            timed = rt_timer_arm(s, t, rt_div(deadline_ns - now + 999999, 1000000)) == 0;
+            timed = rt_timer_arm(s, t, (deadline_ns - now + 999999) / 1000000) == 0;
             if !timed {
                 rt_yield();
                 continue;
@@ -10368,7 +10358,7 @@ fn rt_sleep_plain(ms: u64) -> u64 {
         return rt_test_sleep(ts, ms);
     }
     spec := rt_alloc(32);
-    raw_store(spec + 16, rt_div(ms, 1000));
+    raw_store(spec + 16, ms / 1000);
     raw_store(spec + 24, (ms % 1000) * 1000000);
     if (rt_current() == 0) {
         rt_syscall_low(35, spec + 16, 0, 0);
@@ -10401,7 +10391,7 @@ fn f_host_now_ms() -> u64 {
     }
     spec := rt_alloc(16);
     rt_syscall_low(228, 1, spec, 0);
-    ms := raw_load(spec) * 1000 + rt_div(raw_load(spec + 8), 1000000);
+    ms := raw_load(spec) * 1000 + (raw_load(spec + 8)) / 1000000;
     rt_free(spec);
     return ms;
 }
@@ -10414,7 +10404,7 @@ fn f_host_now_us() -> u64 {
     }
     spec := rt_alloc(16);
     rt_syscall_low(228, 1, spec, 0);
-    us := raw_load(spec) * 1000000 + rt_div(raw_load(spec + 8), 1000);
+    us := raw_load(spec) * 1000000 + (raw_load(spec + 8)) / 1000;
     rt_free(spec);
     return us;
 }
@@ -10435,7 +10425,7 @@ fn f_host_now_ns() -> u64 {
 fn f_host_wall_ms() -> u64 {
     spec := rt_alloc(16);
     rt_syscall_low(228, 0, spec, 0);
-    ms := raw_load(spec) * 1000 + rt_div(raw_load(spec + 8), 1000000);
+    ms := raw_load(spec) * 1000 + (raw_load(spec + 8)) / 1000000;
     rt_free(spec);
     return ms;
 }
@@ -10794,16 +10784,7 @@ fn f_host_env(name: u64) -> u64 {
     mut ep := raw_load(raw_state() + 16);
     while raw_load(ep) != 0 {
         p := raw_load(ep);
-        mut i := 0;
-        mut same := 1;
-        while i < n {
-            if raw_byte(p + i) != rt_atb(name, i) {
-                same = 0;
-                break;
-            }
-            i += 1;
-        }
-        if same {
+        if rt_env_prefix(p, name) {
             if raw_byte(p + n) == 61 {
                 mut m := 0;
                 while raw_byte(p + n + 1 + m) != 0 {
@@ -10985,7 +10966,7 @@ fn rt_int(op: u64, a: u64, b: u64, code: u64) -> u64 {
             mb := rt_int_abs(b);
             mr := ma.wrap_mul(mb);
             if ma != 0 {
-                if rt_div(mr, ma) != mb {
+                if mr / ma != mb {
                     over = 1;
                 }
             }
@@ -11004,7 +10985,7 @@ fn rt_int(op: u64, a: u64, b: u64, code: u64) -> u64 {
             rt_abort();
         }
         if signed {
-            q := rt_div(rt_int_abs(a), rt_int_abs(b));
+            q := rt_int_abs(a) / rt_int_abs(b);
             m := rt_int_abs(a) - q * rt_int_abs(b);
             if op == 47 {
                 if rt_int_neg(a) ^ rt_int_neg(b) {
@@ -11025,7 +11006,7 @@ fn rt_int(op: u64, a: u64, b: u64, code: u64) -> u64 {
                 }
             }
         } else {
-            q := rt_div(a, b);
+            q := a / b;
             if op == 47 {
                 r = q;
             } else {
@@ -11059,9 +11040,9 @@ fn rt_int(op: u64, a: u64, b: u64, code: u64) -> u64 {
             return rt_int_truncate(a.wrap_mul(p), bits, signed);
         }
         if signed & rt_int_neg(a) {
-            return 0.wrap_sub(rt_div(0.wrap_sub(a).wrap_sub(1), p)).wrap_sub(1);
+            return 0.wrap_sub(0.wrap_sub(a).wrap_sub(1) / p).wrap_sub(1);
         }
-        return rt_div(a, p);
+        return a / p;
     }
     if op == 258 {
         return a == b;
@@ -11197,7 +11178,7 @@ fn rt_print_bool(v: u64, newline: u64) -> u64 {
 // ---- TCP (IPv4) on the readiness reactor: accept/connect/read/write suspend only the task ----
 fn rt_sockaddr(addr: u64, port: u64) -> u64 {
     buf := rt_alloc(16);
-    network := (port % 256) * 256 + rt_div(port, 256);
+    network := (port % 256) * 256 + port / 256;
     raw_store(buf, 2 + network * 65536 + addr * 4294967296);
     raw_store(buf + 8, 0);
     return buf;
@@ -11247,9 +11228,9 @@ fn f_host_tcp_port(fd: u64) -> u64 {
         rt_abort();
     }
     word := raw_load(buf);
-    network := rt_div(word, 65536) % 65536;
+    network := word / 65536 % 65536;
     rt_free(buf);
-    return (network % 256) * 256 + rt_div(network, 256);
+    return (network % 256) * 256 + network / 256;
 }
 // A stopped descriptor wait as a negated errno: ETIMEDOUT (110) for 3, ECANCELED (125) for 4.
 fn rt_wait_errno(why: u64) -> u64 {
@@ -11623,7 +11604,7 @@ fn rt_f64_from_int(v: u64, code: u64) -> u64 {
     if v < 9223372036854775808 {
         return raw_f64_from_i64(v);
     }
-    mut q := rt_div(v, 2);
+    mut q := v / 2;
     if (v & 1) & ((q & 1) == 0) {
         q += 1;
     } // halve with a sticky low bit so rounding stays exact
@@ -11807,7 +11788,7 @@ fn rt_big(v: u64) -> u64 {
     i = 0;
     while x != 0 {
         raw_store(p + i * 8, x % 1000000000);
-        x = rt_div(x, 1000000000);
+        x = x / 1000000000;
         i += 1;
     }
     return p;
@@ -11818,7 +11799,7 @@ fn rt_big_mul(p: u64, m: u64) -> u64 {
     while i < 48 {
         t := raw_load(p + i * 8) * m + carry;
         raw_store(p + i * 8, t % 1000000000);
-        carry = rt_div(t, 1000000000);
+        carry = t / 1000000000;
         i += 1;
     }
     if carry != 0 {
@@ -11832,7 +11813,7 @@ fn rt_big_add(dst: u64, a: u64, b: u64) -> u64 {
     while i < 48 {
         t := raw_load(a + i * 8) + raw_load(b + i * 8) + carry;
         raw_store(dst + i * 8, t % 1000000000);
-        carry = rt_div(t, 1000000000);
+        carry = t / 1000000000;
         i += 1;
     }
     if carry != 0 {
@@ -11901,7 +11882,7 @@ fn rt_fmt_f64(acc: u64, v: u64) -> u64 {
     if negative {
         rt_pushb(acc, 45);
     }
-    exponent := rt_div(v, 4503599627370496) & 2047;
+    exponent := v / 4503599627370496 & 2047;
     fraction := v & 4503599627370495;
     if exponent == 2047 {
         return rt_push_text(acc, 105, 110, 102);
@@ -12232,7 +12213,7 @@ fn rt_f32_round(v: u64) -> u64 {
 }
 fn rt_round_binary32(v: u64) -> u64 {
     sign := v & 9223372036854775808;
-    e := rt_div(v, 4503599627370496) & 2047;
+    e := v / 4503599627370496 & 2047;
     if e == 2047 {
         return v;
     }
@@ -12276,7 +12257,7 @@ fn rt_f32_from_int(v: u64, code: u64) -> u64 {
     mut s := 0;
     while 9007199254740991 < x {
         lost := x & 1;
-        x = rt_div(x, 2);
+        x = x / 2;
         if lost {
             x = x | 1;
         }
@@ -12301,7 +12282,7 @@ fn rt_fmt_f32(acc: u64, bits: u64) -> u64 {
     if 9223372036854775807 < v {
         rt_pushb(acc, 45);
     }
-    e64 := rt_div(v, 4503599627370496) & 2047;
+    e64 := v / 4503599627370496 & 2047;
     frac := v & 4503599627370495;
     if e64 == 2047 {
         return rt_push_text(acc, 105, 110, 102);
@@ -12312,7 +12293,7 @@ fn rt_fmt_f32(acc: u64, bits: u64) -> u64 {
     }
     if 896 < e64 {
         e32 := e64 - 896;
-        fraction := rt_div(frac, 536870912);
+        fraction := frac / 536870912;
         f := fraction + 8388608; // value = f * 2^(e32-150)
         if e32 < 150 {
             return rt_fmt_shortest(acc, f, 150 - e32, 1, (fraction == 0) & (1 < e32));
@@ -12422,7 +12403,7 @@ fn rt_big_half(p: u64) -> u64 {
     while 0 < i {
         i -= 1;
         v := raw_load(p + i * 8) + carry * 1000000000;
-        raw_store(p + i * 8, rt_div(v, 2));
+        raw_store(p + i * 8, v / 2);
         carry = v % 2;
     }
     return carry;
@@ -12444,7 +12425,7 @@ fn rt_fmt_f64_fixed(acc: u64, v: u64, digits: u64) -> u64 {
     if 9223372036854775807 < v {
         rt_pushb(acc, 45);
     }
-    exponent := rt_div(v, 4503599627370496) & 2047;
+    exponent := v / 4503599627370496 & 2047;
     fraction := v & 4503599627370495;
     if exponent == 2047 {
         return rt_push_text(acc, 105, 110, 102);
@@ -12503,8 +12484,8 @@ fn rt_fmt_f64_fixed(acc: u64, v: u64, digits: u64) -> u64 {
         limb := raw_load(q + i * 8);
         mut scale := 100000000;
         while 0 < scale {
-            rt_pushb(text, 48 + rt_div(limb, scale) % 10);
-            scale = rt_div(scale, 10);
+            rt_pushb(text, 48 + limb / scale % 10);
+            scale = scale / 10;
         }
     }
     n := rt_len(text);
@@ -12618,7 +12599,7 @@ fn rt_fmt_value(acc: u64, v: u64, code: u64) -> u64 {
         return 0;
     }
     if (code & 4095) == 5 {
-        inner := rt_div(code, 4096);
+        inner := code / 4096;
         n := rt_len(v);
         rt_pushb(acc, 91);
         mut i := 0;
@@ -12635,7 +12616,7 @@ fn rt_fmt_value(acc: u64, v: u64, code: u64) -> u64 {
     }
     if (code & 4095) == 9 {
         // A vector of views: element i is the {pointer, length} pair at data + 16 * i.
-        inner := rt_div(code, 4096);
+        inner := code / 4096;
         n := rt_len(v);
         rt_pushb(acc, 91);
         mut i := 0;
@@ -12651,7 +12632,7 @@ fn rt_fmt_value(acc: u64, v: u64, code: u64) -> u64 {
         return 0;
     }
     if (code & 4095) == 8 {
-        inner := rt_div(code, 4096);
+        inner := code / 4096;
         n := rt_len(v);
         rt_pushb(acc, 91);
         mut i := 0;
@@ -12956,7 +12937,7 @@ fn rt_fmt_pad(acc: u64, tmp: u64, width: u64, align: u64, zero: u64, fill: u64) 
         before = pad;
     }
     if align == 3 {
-        before = rt_div(pad, 2);
+        before = pad / 2;
     }
     after := pad - before;
     mut k := 0;
@@ -13258,19 +13239,19 @@ fn rt_push_utf8(out: u64, v: u64) -> u64 {
         return 0;
     }
     if v < 2048 {
-        rt_pushb(out, 192 + rt_div(v, 64));
+        rt_pushb(out, 192 + v / 64);
         rt_pushb(out, 128 + v % 64);
         return 0;
     }
     if v < 65536 {
-        rt_pushb(out, 224 + rt_div(v, 4096));
-        rt_pushb(out, 128 + rt_div(v, 64) % 64);
+        rt_pushb(out, 224 + v / 4096);
+        rt_pushb(out, 128 + v / 64 % 64);
         rt_pushb(out, 128 + v % 64);
         return 0;
     }
-    rt_pushb(out, 240 + rt_div(v, 262144));
-    rt_pushb(out, 128 + rt_div(v, 4096) % 64);
-    rt_pushb(out, 128 + rt_div(v, 64) % 64);
+    rt_pushb(out, 240 + v / 262144);
+    rt_pushb(out, 128 + v / 4096 % 64);
+    rt_pushb(out, 128 + v / 64 % 64);
     rt_pushb(out, 128 + v % 64);
     return 0;
 }
@@ -13492,7 +13473,7 @@ fn rt_vec_swap4(s: u64, i: u64, j: u64) -> u64 {
 fn rt_vec_reverse4(s: u64) -> u64 {
     n := rt_len(s);
     mut i := 0;
-    while i < rt_div(n, 2) {
+    while i < n / 2 {
         rt_vec_swap4(s, i, n - 1 - i);
         i += 1;
     }
@@ -14287,7 +14268,7 @@ fn rt_prof_start() -> u64 {
     // ITIMER_PROF counts CPU time, so blocked programs do not accumulate samples. One tick interval
     // and one first tick: seconds stay zero because the rate is clamped to at most one per
     // microsecond.
-    mut usec := rt_div(1000000, rate);
+    mut usec := 1000000 / rate;
     if usec == 0 {
         usec = 1;
     }
@@ -14676,15 +14657,10 @@ fn rt_test_outside() -> u64 {
 }
 fn rt_test_requested() -> u64 {
     name := b"GRAIL_TEST_SCHED_SEED=";
-    n := rt_len(name);
     mut ep := raw_load(raw_state() + 16);
     while raw_load(ep) != 0 {
         entry := raw_load(ep);
-        mut i := 0;
-        while (i < n) && (raw_byte(entry + i) == rt_atb(name, i)) {
-            i += 1;
-        }
-        if i == n {
+        if rt_env_prefix(entry, name) {
             return 1;
         }
         ep = ep + 8;
@@ -14712,17 +14688,17 @@ fn rt_test_config(s: u64) -> u64 {
     }
     replay := f_host_env(b"GRAIL_TEST_SCHED_REPLAY");
     if rt_len(replay) != 0 {
-        fd := f_host_open(rt_slice(replay, 0, rt_len(replay)), 0);
+        fd := f_host_open(rt_full_view(replay), 0);
         if rt_error(fd) {
             rt_test_bad(b"cannot open GRAIL_TEST_SCHED_REPLAY\n");
         }
         rt_syscall(3, fd, 0, 0);
-        raw_store(s + 376, rt_read_file_blocking(rt_slice(replay, 0, rt_len(replay))));
+        raw_store(s + 376, rt_read_file_blocking(rt_full_view(replay)));
     }
     rt_drop_seq(replay);
     trace := f_host_env(b"GRAIL_TEST_SCHED_TRACE");
     if rt_len(trace) != 0 {
-        fd := f_host_open(rt_slice(trace, 0, rt_len(trace)), 1);
+        fd := f_host_open(rt_full_view(trace), 1);
         if rt_error(fd) {
             rt_test_bad(b"cannot create GRAIL_TEST_SCHED_TRACE\n");
         }
@@ -14740,7 +14716,7 @@ fn rt_test_number(text: u64) -> u64 {
     mut n := 0;
     mut i := 0;
     while i < rt_len(text) {
-        b := rt_atb(text, i);
+        b := rt_atbu(text, i);
         if (b < 48) || (57 < b) || (1844674407370955161 < n) || ((n == 1844674407370955161) && (53 < b)) {
             rt_test_bad(b"expected a decimal u64 setting\n");
         }
