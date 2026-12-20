@@ -12,16 +12,16 @@ ROOT = Path(__file__).resolve().parents[3]
 CARDS = [
     ('fx-once-transfer-all-returns', 'ok', 'Both exits return the owner; the caller drops it after unlock.'),
     ('tfail-linear-indirect-check', 'W0003', 'The worker owns the lease across an indexed read in a callee.'),
-    ('fx-once-question-exit', 'E6150', 'On the ? exit, s has not moved into the vector and its drop can block.'),
+    ('fx-once-question-exit', 'E6220', 'On the ? exit, s has not moved into the vector and its drop can block.'),
     ('tfail-linear-deferred-lock', 'E6203', 'A panic skips the deferred close even when the parent catches it.'),
     ('fx-once-reusable-read-after-unlock', 'ok', 'The reusable reader is released after unlock, not inside the call.'),
     ('tfail-linear-consumed-fields', 'ok', 'Neither field still owes a release at the panic.'),
     ('linear-errdefer-double-close', 'E0006', 'The final finish can fail with errdefer still armed for the same ticket.'),
-    ('fx-once-generic-residual', 'E6150', 'Reading n leaves s owned; its destructor runs on consuming return.'),
+    ('fx-once-generic-residual', 'E6220', 'Reading n leaves s owned; its destructor runs on consuming return.'),
     ('tfail-linear-temporary', 'W0003', 'The first argument is live while evaluating the second one.'),
     ('fx-once-transfer-both-arms', 'ok', 'Every path moves s out of the callback.'),
     ('tfail-linear-ordinary-result', 'ok', 'A pending result is not by itself a linear resource.'),
-    ('fx-once-explicit-disposal-even-when-called', 'E6122', 'The type separately promises safe disposal even if never called.'),
+    ('fx-once-explicit-disposal-even-when-called', 'E6220', 'The type separately promises safe disposal even if never called.'),
 ]
 
 
