@@ -29338,6 +29338,24 @@
     "stdout": ""
   },
   {
+    "name": "stackjob-overlap-yield-preserves-neighbors",
+    "env": {
+      "GRAIL_WORKERS": "2"
+    },
+    "source": "use host;\nuse pool;\n\n// A task yields in the second half of join. The worker can then accept\n// new joins before the first one resumes; their pending jobs must survive.\nfn run(i: u64) -> u64 {\n    p := pool::join(|| -> u64 i * 2, || -> u64 { host::yield_now(); return i + 1; });\n    p.first + p.second\n}\nfn batch(sc: &Scope) -> u64 {\n    mut jobs := Task<u64>[];\n    for i in 128 {\n        jobs.push(sc.spawn([copy i] || run(i)));\n    }\n    mut total := 0;\n    while let Some(job) = jobs.pop() { total += job.join(); }\n    total\n}\nfn main() { println(task_scope(|sc| batch(sc))); }\n",
+    "stdout": "24512\n",
+    "note": "Suspending after enqueue can leave another task’s first half above ours on the worker deque. Losing either ticket hangs join."
+  },
+  {
+    "name": "stackjob-overlap-panic-settles-only-its-job",
+    "env": {
+      "GRAIL_WORKERS": "2"
+    },
+    "source": "use host;\nuse pool;\n\n// A task yields in the second half of join. The worker can then accept\n// new joins before the first one resumes; their pending jobs must survive.\nfn run(i: u64) -> u64 {\n    p := pool::join(|| -> u64 i * 2, || -> u64 {\n        host::yield_now();\n        if i % 4 == 0 { panic(\"expected\"); }\n        return i + 1;\n    });\n    p.first + p.second\n}\nfn batch(sc: &Scope) -> u64 {\n    mut jobs := Task<u64>[];\n    for i in 128 {\n        jobs.push(sc.spawn([copy i] || run(i)));\n    }\n    mut total := 0;\n    mut failed := 0;\n    while let Some(job) = jobs.pop() {\n        match job.try_join() {\n            x: u64 => { total += x; },\n            _: TaskFailure => { failed += 1; },\n        }\n    }\n    println(failed);\n    total\n}\nfn main() { println(task_scope(|sc| batch(sc))); }\n",
+    "stdout": "32\n18528\n",
+    "note": "A failing second branch settles only its own first half. Surviving tasks must still complete."
+  },
+  {
     "name": "phase2b-stackjob-pool-join",
     "source": "use host;\nuse pool;\n\nfn pfib(n: u64) -> u64 {\n    if n <= 1 {\n        return n;\n    }\n    p := pool::join(|| -> u64 pfib(n - 1), || -> u64 pfib(n - 2));\n    return p.first + p.second;\n}\n\n// Exercises StackJob when `second` suspends and may migrate workers while `first` sits in or is\n// stolen from the original worker's deque.\nfn migrating_task(n: u64, _ctx: u64) -> u64 {\n    p := pool::join(\n        || -> u64 {\n            host::sleep_ms(1);\n            return n * 10;\n        },\n        || -> u64 {\n            host::sleep_ms(2);\n            return n + 3;\n        }\n    );\n    return p.first + p.second;\n}\n\nfn scope_body(sc: &Scope, n: u64) -> u64 {\n    mut hs := Task<u64>[];\n    for i in n {\n        hs.push(sc.spawn([copy i, copy n] || migrating_task(i, n)));\n    }\n    mut sum: u64 = 0;\n    while hs.len() != 0 {\n        sum += hs.pop().expect(\"nonempty\").join();\n    }\n    return sum;\n}\n\nfn main() -> u64 {\n    // 1. Main-thread + worker-thread nested recursive StackJob joins (21,891 joins)\n    if pfib(21) != 10946 {\n        return 1;\n    }\n    if pool::spawn<u64>(|| -> u64 pfib(21)).join() != 10946 {\n        return 2;\n    }\n    // 2. Migrating green tasks doing pool::join with suspension in both branches\n    // sum_{i=0..63} (11*i + 3) = 11 * 2016 + 192 = 22368\n    if task_scope(|sc| scope_body(sc, 64)) != 22368 {\n        return 3;\n    }\n    return 0;\n}\n",
     "targets": [

@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Worker liveness:** a suspended `pool::join` could discard another task's
+  pending work when it resumed or failed on the same worker, leaving that
+  other task waiting forever. Both paths now recover only their own job.
+
 - **Generic method lookup:** check a blanket implementation's bounds, including
   associated type equalities, even when its receiver and the caller's type
   parameter happen to use the same parameter number.

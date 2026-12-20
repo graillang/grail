@@ -6884,21 +6884,8 @@ fn rt_parallel_with(f1: u64, env1: u64, f2: u64, env2: u64, combine: u64, sj: u6
             // took `sj` — run `f1` inline with ZERO CAS on `sj+32` and ZERO release barriers!
             mut popped_mine := 0;
             if rt_job_block() == w {
-                mut k := rt_job_deque_pop(dq);
-                if k == sj + 1 {
+                if rt_job_deque_pop(dq, sj + 1) != 0 {
                     popped_mine = 1;
-                } else {
-                    while k != 0 {
-                        if k == sj + 1 {
-                            popped_mine = 1;
-                            break;
-                        }
-                        if (k & 1) == 0 {
-                            rt_job_inject_push(k);
-                            rt_notify(s);
-                        }
-                        k = rt_job_deque_pop(dq);
-                    }
                 }
             }
             mut first := 0;
@@ -7514,27 +7501,61 @@ fn rt_job_deque_push(w: u64, entry: u64, root: u64) -> u64 {
     raw_atomic_store_release(w + 16, tail + 1);
     return 1;
 }
-fn rt_job_deque_pop(w: u64) -> u64 {
-    mut tail := raw_atomic_load(w + 16);
-    if tail == 0 {
+// Owner pop. `wanted == 0` takes the newest job; a join wants its own entry.
+// After a suspension, *other* tasks may have queued StackJobs above ours. Never
+// pop those speculatively: a tagged entry is the sole ticket to run that job.
+fn rt_job_deque_pop(w: u64, wanted: u64) -> u64 {
+    end := raw_atomic_load(w + 16);
+    if end == 0 {
         return 0;
     }
-    tail = tail - 1;
-    raw_atomic_store(w + 16, tail);
-    head := raw_atomic_load(rt_deque_head(w));
-    if head <= tail {
-        task := raw_load(raw_load(w) + (tail & raw_load(w + 24)) * 16);
-        if head == tail {
-            if raw_atomic_cas(rt_deque_head(w), head, head + 1) != head {
-                raw_atomic_store_release(w + 16, tail + 1);
+    slots := raw_load(w);
+    mask := raw_load(w + 24);
+    mut tail := end - 1;
+    last := slots + (tail & mask) * 16;
+    mut p := last;
+    if (wanted != 0) && (raw_load(p) != wanted) {
+        // Slab jobs may be claimed by pointer; they need only the top-slot fast path.
+        if (wanted & 1) == 0 {
+            return 0;
+        }
+        // Only the owner writes slots. Compare tickets, never dereference a job
+        // until the usual last-item race with a thief has been decided.
+        floor := raw_atomic_load(rt_deque_head(w));
+        while raw_load(p) != wanted {
+            if tail <= floor {
                 return 0;
             }
-            raw_atomic_store_release(w + 16, tail + 1);
+            tail -= 1;
+            p = slots + (tail & mask) * 16;
         }
-        return task;
     }
-    raw_atomic_store_release(w + 16, tail + 1);
-    return 0;
+    // Hide the selected slot and its suffix from thieves before reading head.
+    raw_atomic_store(w + 16, tail);
+    head := raw_atomic_load(rt_deque_head(w));
+    mut task := 0;
+    mut publish := end;
+    if head < tail {
+        task = raw_load(p);
+        if p == last {
+            return task;
+        }
+        // Head is below us, so no thief could have seen this slot at the head.
+        // Fill the hole with the newest ticket AND its root, then republish.
+        raw_store(p, raw_load(last));
+        raw_store(p + 8, raw_load(last + 8));
+        publish = end - 1;
+    } else if (head == tail) && (raw_atomic_cas(rt_deque_head(w), head, head + 1) == head) {
+        // Head advanced past our slot. All later entries stay where they were.
+        task = raw_load(p);
+    }
+    raw_atomic_store_release(w + 16, publish);
+    if p != last {
+        // A last searcher may have parked while the suffix was hidden, even
+        // if a thief won the race. This is a fresh publication of that work.
+        rt_notify(raw_atomic_load(raw_state() + 72));
+    }
+    return task;
 }
 fn rt_job_deque_steal(v: u64) -> u64 {
     head := raw_atomic_load(rt_deque_head(v));
@@ -8395,7 +8416,7 @@ fn rt_job_inject_push(r: u64) -> u64 {
 // that order - skipping stale entries whose record is now another class.
 fn rt_job_take(s: u64, w: u64, class: u64) -> u64 {
     while true {
-        raw := rt_job_deque_pop(rt_job_deque(w, class));
+        raw := rt_job_deque_pop(rt_job_deque(w, class), 0);
         if raw == 0 {
             break;
         }
@@ -8707,14 +8728,7 @@ fn rt_job_await(r: u64, t: u64) -> u64 {
         if st == 1 {
             if raw_atomic_cas(r + 32, 1, rt_job_claim_on(w)) == 1 {
                 if w != 0 {
-                    k := rt_job_deque_pop(rt_job_deque(w, raw_load(r + 112)));
-                    if (k != 0) & (k != r) {
-                        if (k & 1) != 0 {
-                            rt_job_deque_push(rt_job_deque(w, raw_load(r + 112)), k, raw_load((k - 1) + 120));
-                        } else {
-                            rt_job_deque_push(rt_job_deque(w, raw_load(r + 112)), k, raw_load(k + 120));
-                        }
-                    }
+                    rt_job_deque_pop(rt_job_deque(w, raw_load(r + 112)), r);
                 }
                 rt_job_exec_by(r, 1, t);
                 return 0;
@@ -9027,18 +9041,9 @@ fn rt_job_settle(r: u64) -> u64 {
         w := rt_job_block();
         if (w != 0) && (w == raw_load(r + 96)) {
             dq := rt_job_deque(w, raw_load(r + 112));
-            s := raw_atomic_load(raw_state() + 72);
-            mut k := rt_job_deque_pop(dq);
-            while k != 0 {
-                if k == r + 1 {
-                    raw_store(r + 32, 3);
-                    return 0;
-                }
-                if (k & 1) == 0 {
-                    rt_job_inject_push(k);
-                    rt_notify(s);
-                }
-                k = rt_job_deque_pop(dq);
+            if rt_job_deque_pop(dq, r + 1) != 0 {
+                raw_store(r + 32, 3);
+                return 0;
             }
         }
         s := raw_atomic_load(raw_state() + 72);
