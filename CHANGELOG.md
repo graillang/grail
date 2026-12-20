@@ -52,6 +52,10 @@
   in `core`. These borrow an element or return `None`, with checked `$no_alloc`
   and `$no_panic` contracts, including on byte views.
 
+- Returning a scalar conversion such as `value.*.u64()` after `b.get(i)`
+  no longer reports that the borrowed element escapes. The original reference
+  still borrows the collection.
+
 - A proved index now covers `&bytes[i]` as well as `bytes[i]` in `$no_panic`
   code. An unproved index or a length change still requires a checked access.
 
