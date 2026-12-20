@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Generic callback reports now use the queried function's type parameters,
+  even if a later function has different names or fewer parameters. A
+  `FnOnce(Item) -> Value` contract reads the same in text and JSON.
+
 - Calling a callback or function value whose result or `&mut` out-parameter can
   hold an erased borrow now preserves loans moved out of the callback's captures
   without tying that result to a call-only borrow of the callback itself or of a

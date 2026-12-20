@@ -841,6 +841,7 @@ $no_alloc pub fn idle<T>(x: T) -> T { x }
 $no_alloc $no_block pub fn both<T, F: Fn<no_block, drop(no_alloc)>(T) -> u64>(cb: F, x: T) -> u64 { cb(x) }
 $no_block pub fn indirect<T>(x: T, f: Fn(u64) -> u64) -> u64 { f(7) }
 $no_alloc $no_block pub fn param<T, F: Fn(T) -> T>(f: F, x: T) -> T { f(x) }
+pub fn handoff<Item, Value>(x: Item, send: FnOnce(Item) -> Value) -> Value { send(x) }
 `);
   writeFileSync(join(dir, 'main.grl'), `use parts;
 fn main() {
@@ -857,6 +858,8 @@ fn main() {
   assert.deepEqual(alloc('both').callables, [{parameter: 'cb', type: 'Fn<no_block, drop(no_alloc)>(T) -> u64'}]);
   assert.match(query('indirect'), /callback f: Fn<no_block, drop\(no_block\)>\(u64\) -> u64/);
   assert.match(query('param'), /callback f: Fn\(T\) -> T/);
+  assert.match(query('handoff'), /callback send: FnOnce\(Item\) -> Value/);
+  assert.deepEqual(alloc('handoff').callables, [{parameter: 'send', type: 'FnOnce(Item) -> Value'}]);
   const contract = alloc('discard');
   assert.equal(contract.status, 'template');
   assert.equal(contract.declared, false);
