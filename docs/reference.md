@@ -953,7 +953,7 @@ hazards:
 | `panic` | May reach a failure entry (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`); a checked entry's refined-parameter check is tracked separately. |
 | `block` | May park/wait: locks that can park, sleeps, channel/task/thread joins, file/socket I/O, or a foreign call without `$no_block`. A failure entry does not propagate `block`. |
 | `suspend` | May move its green task through a scheduler switch (`host::yield_now`), or a wait that can park. |
-| `host` | May perform ambient OS/host access (`host::*`, `fs::*`, `env::*`, `process::*`, clocks, randomness) unless gated through `authority::*`. |
+| `host` | May perform **unmediated ambient** OS/host access (`host::*`, `fs::*`, `env::*`, `process::*`, clocks, randomness); typed `authority::*` capabilities (`DirRead`, `DirWrite`, `Dir`, `Proc`, `Net`, `Env`) are explicitly mediated and permitted under `$no_host`. |
 | `deterministic` hazards | Non-replayable inputs: `static` state, `atomic`/synchronization, `unsafe` operations, non-canonical float bit inspection (`float_bits`), and unclaimed foreign or indirect calls. |
 
 An **effect attribute is only an upper-bound promise** checked against the computed facts; it is
@@ -978,21 +978,25 @@ not the source of the fact. The named caps close under these implication rules:
 | `$no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not claimed `$no_block`). Does not imply `$no_alloc` or `$no_suspend`. |
 | `$no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
 | `$deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |
-| `$no_host` | No ambient OS/host calls anywhere in the reachable call graph (transitively rejects `host::*`, `fs::*`, `env::*`, `process::*`, etc. unless gated via `authority::*`). |
+| `$no_host` | No **unmediated ambient** OS/host calls anywhere in the reachable call graph (transitively rejects `host::*`, `fs::*`, `env::*`, `process::*`, etc.); explicitly mediated calls through typed `authority::*` capabilities remain allowed. |
 | `$pure` | Referentially transparent and side-effect-free: transitively forbids `&mut` / `FnMut` parameters, `unsafe` blocks/functions, static/global mutation, atomics, locks, blocking/suspension, console I/O, host/non-deterministic calls, and unbounded indirect calls. |
 | `$bounded(N)` | Statement attribute before a loop (`$bounded(64) while ...`); proves at most `N` iterations from the counter. |
 
-A proof may rely on **inferred facts** about unannotated callees in another module. Those
-facts can change when a private helper or a destructor changes, so a published computed change is
-a compatibility-visible change (widening an exported effect, or removing a declared promise, is
-breaking; narrowing an inferred effect or adding a promise is additive). To **promise** the
-property to callers, annotate the exported function itself. A generic promise is checked on each
-emitted instance; a template's published row has status `template` and its declared cap bound.
-To see published summaries and where a public claim relies on inference, use
-`grail check --report effects` (or `--report effects:module::function` for one declaration;
-`--report effects:declared` for only the inferred-dependency section; add `--json` for machine
-readable output). `grail iface diff OLD.iface NEW.iface [--json]` compares two interfaces, exits 1
-on a breaking effect/API change, and `grail iface dump` renders the declared and computed rows.
+Within a single package, a proof may rely on **inferred facts** about unannotated callees in
+another module. Across a **package boundary** (`grail.toml` dependencies), downstream checked
+effect guarantees (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`,
+`$deterministic`, `$pure`, and bounded callable conversions) depend **only on explicitly declared
+effect promises** unless the dependency package opts in via `[package] inferred_public_effects = true`.
+Computed facts remain published in `.iface` files for diagnostics, inspection, and intra-package
+checking. To **promise** a property across package boundaries, annotate the exported function itself.
+A generic promise is checked on each emitted instance; a template's published row has status
+`template` and its declared cap bound. To see published summaries and where a public claim relies on
+inference, use `grail check --report effects` (or `--report effects:module::function` for one
+declaration; `--report effects:declared` for only the inferred-dependency section; add `--json` for
+machine readable output). `grail iface diff OLD.iface NEW.iface [--json] [--declared-only]` compares
+two interfaces (exiting 1 on a breaking change; `--declared-only` treats widening an unannotated
+function's computed fact as non-breaking while keeping removed declared promises breaking), and
+`grail iface dump` renders the declared and computed rows.
 For a generic, `--report effects:api::relay` shows the **template** promises, direct
 callback types (including invocation and `drop(...)` bounds), and the instance names
 this build emitted. A missing promise is not a measured cost. Quote a listed instance,
@@ -1007,7 +1011,10 @@ needs a body. See [declarations versus facts](design/effects.md#interface-files)
   - `$no_alloc fn apply(f: Fn(u64) -> u64)` treats `f` as `Fn<no_alloc, drop(no_alloc)>(u64) -> u64`.
   - `$no_alloc fn call_ptr(f: fn(u64) -> u64)` treats `f` as `fn<no_alloc>(u64) -> u64`.
 - Explicit bounds override the implicit propagation:
-  `Fn<no_panic, drop(no_alloc, no_panic)>(u64) -> u64`.
+  `Fn<no_panic, drop(no_alloc, no_panic)>(u64) -> u64` (for example,
+  `$no_alloc fn discard(f: Fn<drop(no_alloc)>() -> u64)` never calls `f`). When an explicit bound
+  suppresses propagation and the body still requires an enclosing effect, diagnostics print the
+  parameter's effective callable type and suggest the complete callable signature.
 - Supported callable effect bounds are `no_alloc`, `no_panic`, `no_block`, `no_suspend`,
   `deterministic`, `no_host`, and `pure` (for both invocation and `drop(...)`). A violated bound
   reports `error[E6220]` with the failed property in the message: `effect` when calling the callable
@@ -1227,10 +1234,17 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     on `Mutex<T>`. Use `sync::lock_pair(&a, &b, |x, y| ...)` for two distinct mutexes in address
     order. A holder trap poisons the mutex (`is_poisoned()`); successful recovery clears the poison.
   - `RwLock` provides `read`, `write`, `try_read`, `try_write`, `read_until`, `write_until` and
-    `recover`. `Condition.wait(&m, ready, then)` and `wait_until(&m, deadline, ready, then)`
-    recheck `ready` under the lock after waking, then run `then` under that same lock.
-    All safe lock callbacks are checked `no_block` (E6220) and cannot leak the guarded borrow.
-    They are not implicitly `no_suspend`: a task that yields keeps the lock across the switch.
+    `recover` (all single-shot lock callbacks take `FnOnce`). `Condition.wait(&m, ready, then)` and
+    `wait_until(&m, deadline, ready, then)` recheck `ready` under the lock after waking, then run
+    `then` under that same lock. `Semaphore::acquire`, `acquire_until`, and `Once::get_or_init`
+    also take `FnOnce`.
+    All default safe lock callbacks are checked `no_block, no_suspend` (E6220) and cannot leak the
+    guarded borrow or suspend a green task while holding the lock. Explicit `*_may_suspend`
+    variants (`lock_may_suspend`, `try_lock_may_suspend`, `recover_may_suspend`,
+    `lock_until_may_suspend`, `lock_pair_may_suspend`, `read_may_suspend`, `write_may_suspend`,
+    `try_read_may_suspend`, `try_write_may_suspend`, `read_until_may_suspend`,
+    `write_until_may_suspend`, `wait_may_suspend`, `wait_until_may_suspend`) relax `no_suspend`
+    when holding a lock across a yield is explicitly intended.
     A callback can return a result or a linear value. `lock` forwards it after unlocking;
     `try_lock` wraps it in an option and `lock_until` in a wait result. Neither wrapper
     discharges the obligation to handle the inner value.

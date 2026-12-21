@@ -562,5 +562,133 @@ const distDir = join(work, 'dist');
   checks++;
 }
 
+// 20. Package-boundary declared effect policy (`[package] inferred_public_effects`).
+{
+  const fxDir = join(work, 'pkg_fx_boundary');
+  const depDir = join(fxDir, 'dep');
+  const appDir = join(fxDir, 'app');
+  mkdirSync(join(depDir, 'src'), { recursive: true });
+  mkdirSync(join(appDir, 'src'), { recursive: true });
+  const depToml = (inferred) => [
+    '[package]',
+    'name = "dep"',
+    'version = "0.1.0"',
+    ...(inferred ? ['inferred_public_effects = true'] : []),
+    '[exports]',
+    'dep = ["unannotated", "promised"]',
+    '',
+  ].join('\n');
+  writeFileSync(join(depDir, 'grail.toml'), depToml(false));
+  writeFileSync(join(depDir, 'src/dep.grl'), [
+    'module dep;',
+    'pub fn unannotated() -> u64 { 1 }',
+    '$no_alloc pub fn promised() -> u64 { 2 }',
+    '',
+  ].join('\n'));
+  writeFileSync(join(appDir, 'grail.toml'), [
+    '[package]',
+    'name = "app"',
+    'version = "0.1.0"',
+    '[dependencies]',
+    'dep = { path = "../dep" }',
+    '',
+  ].join('\n'));
+  // Intra-package unannotated helper + cross-package explicitly declared `$no_alloc` both pass!
+  writeFileSync(join(appDir, 'src/main.grl'), [
+    'use dep;',
+    'fn local_helper() -> u64 { 3 }',
+    '$no_alloc fn ok_caller() -> u64 { local_helper() + dep::promised() }',
+    'fn main() { println(ok_caller()); }',
+    '',
+  ].join('\n'));
+  run(['update', '--offline'], appDir);
+  assert.equal(run(['run'], appDir).stdout.trim(), '5', 'intra-package inferred + cross-package declared $no_alloc passes');
+  checks++;
+  // Cross-package unannotated callee is refused under default declared-only boundary.
+  writeFileSync(join(appDir, 'src/main.grl'), [
+    'use dep;',
+    '$no_alloc fn bad_caller() -> u64 { dep::unannotated() }',
+    'fn main() { println(bad_caller()); }',
+    '',
+  ].join('\n'));
+  const denied = run(['check'], appDir, 1);
+  ok(denied.text.includes('cross-package guarantees require declared effects') && denied.text.includes('inferred_public_effects = true'),
+    `cross-package unannotated callee must be refused with boundary guidance: ${denied.text}`);
+  checks++;
+  // Cross-package unannotated callee passed as `Fn<no_alloc>` is also refused.
+  writeFileSync(join(appDir, 'src/main.grl'), [
+    'use dep;',
+    'fn run_cb(f: Fn<no_alloc>() -> u64) -> u64 { f() }',
+    'fn main() { println(run_cb(dep::unannotated)); }',
+    '',
+  ].join('\n'));
+  const deniedCb = run(['check'], appDir, 1);
+  ok(deniedCb.text.includes('cross-package guarantees require declared effects'),
+    `cross-package unannotated function value as Fn<no_alloc> must be refused: ${deniedCb.text}`);
+  checks++;
+  // Editing dep::unannotated() body to allocate does not break app calling dep::promised() or unannotated in plain code.
+  writeFileSync(join(depDir, 'src/dep.grl'), [
+    'module dep;',
+    'pub fn unannotated() -> u64 { mut v := u64[]; v.push(1); v.len() }',
+    '$no_alloc pub fn promised() -> u64 { 2 }',
+    '',
+  ].join('\n'));
+  writeFileSync(join(appDir, 'src/main.grl'), [
+    'use dep;',
+    '$no_alloc fn ok_caller() -> u64 { dep::promised() }',
+    'fn main() { println(ok_caller() + dep::unannotated()); }',
+    '',
+  ].join('\n'));
+  assert.equal(run(['run'], appDir).stdout.trim(), '3', 'body edit in unannotated dep helper does not break downstream');
+  checks++;
+  // Opting in via `inferred_public_effects = true` on dep restores cross-package inference for dep.
+  writeFileSync(join(depDir, 'src/dep.grl'), [
+    'module dep;',
+    'pub fn unannotated() -> u64 { 1 }',
+    '$no_alloc pub fn promised() -> u64 { 2 }',
+    '',
+  ].join('\n'));
+  writeFileSync(join(depDir, 'grail.toml'), depToml(true));
+  writeFileSync(join(appDir, 'src/main.grl'), [
+    'use dep;',
+    '$no_alloc fn opt_in_caller() -> u64 { dep::unannotated() + dep::promised() }',
+    'fn main() { println(opt_in_caller()); }',
+    '',
+  ].join('\n'));
+  run(['update', '--offline'], appDir);
+  assert.equal(run(['run'], appDir).stdout.trim(), '3', 'inferred_public_effects = true allows cross-package inferred $no_alloc');
+  checks++;
+  // Non-boolean `inferred_public_effects` in grail.toml is rejected.
+  writeFileSync(join(depDir, 'grail.toml'), '[package]\nname = "dep"\nversion = "0.1.0"\ninferred_public_effects = "yes"\n');
+  const badInf = run(['check'], depDir, 1);
+  ok(badInf.text.includes('[package] inferred_public_effects must be a boolean'), `invalid inferred_public_effects rejected: ${badInf.text}`);
+  checks++;
+}
+
+// 21. `[package] ambient_host = "forbid"` refuses `use host;`, direct `host::`, and transitive ambient I/O
+// while permitting typed `authority` capabilities.
+{
+  const ah = join(work, 'pkg_ambient_forbid');
+  mkdirSync(join(ah, 'src'), { recursive: true });
+  const mf = (pol) => `[package]\nname = "nohost"\nversion = "0.1.0"\nambient_host = "${pol}"\n`;
+  writeFileSync(join(ah, 'grail.toml'), mf('forbid'));
+  writeFileSync(join(ah, 'src/main.grl'), 'use host;\nfn main() { println(host::random_u64()); }\n');
+  run(['update', '--offline'], ah);
+  const badUse = run(['check'], ah, 1);
+  ok(badUse.text.includes('ambient `use host;` is forbidden'), `ambient_host = "forbid" must refuse use host;: ${badUse.text}`);
+  checks++;
+  writeFileSync(join(ah, 'src/main.grl'), 'use fs;\nfn main() { fs::read("x").ignore(); }\n');
+  const badFs = run(['check'], ah, 1);
+  ok(badFs.text.includes('ambient host access is forbidden'), `ambient_host = "forbid" must refuse transitive fs: ${badFs.text}`);
+  checks++;
+  writeFileSync(join(ah, 'src/main.grl'), 'use authority;\nfn main(root: authority::Root) { d := root.open_read(".").expect("r"); println(d.exists("grail.toml").expect("ex")); }\n');
+  assert.equal(run(['run'], ah).stdout.trim(), 'true', 'ambient_host = "forbid" allows typed authority::DirRead');
+  checks++;
+  writeFileSync(join(ah, 'grail.toml'), mf('deny'));
+  const badPol = run(['check'], ah, 1);
+  ok(badPol.text.includes('[package] ambient_host must be "allow" or "forbid"'), `invalid ambient_host rejected: ${badPol.text}`);
+  checks++;
+}
+
 console.log(`pkg: ${checks} package-manager checks passed`);
 console.log('ok');

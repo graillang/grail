@@ -1312,6 +1312,7 @@ struct C {
     none_start: u64,
     none_end: u64,
     deny_ambient: u64,
+    forbid_ambient: u64,
     host_optin: u64,
     host_modules: u8[][],
     // The modules each module names in a `use` line, as pairs (use_from[i] uses use_to[i]); every
@@ -1397,6 +1398,7 @@ struct C {
     iface_roundtrip: u8[],
     iface_diff_old: u8[],
     iface_diff_new: u8[],
+    iface_diff_declared: u64,
     // Every module the program loaded, in command-line order, with what its interface records about
     // the file it came from.
     iface_list: IModule[],
@@ -1410,6 +1412,7 @@ struct C {
     // other; `mod_files` holds the sources resolution added, after the command line's own, and
     // `mod_base` is how many arguments the command line gave, which is where that list starts.
     mod_roots: u8[][],
+    std_roots: u8[][],
     mod_names: u8[][],
     mod_files: u8[][],
     mod_base_names: u8[][],
@@ -1453,6 +1456,8 @@ struct C {
     // The status of a row installed from an interface (FX_SUM_*): 0 unknown, 1 computed, 2 assumed,
     // 3 template, 4 interface method. A body emitted in this run replaces the row.
     fx_row_status: u64[],
+    fx_mod: u8[][],
+    fx_user_decl: u64[],
     // The interfaces this run wrote, kept so the summary can be added once the bodies are solved.
     iface_out_file: u8[][],
     iface_out_text: u8[][],
@@ -7878,7 +7883,7 @@ fn member_place(c: &mut C, root: u64, field: u64, ty: u64) -> u64 {
         }
     }
     copy := !affine(&mut c, ty);
-    place := ownership::field(&mut c.check, root, copy);
+    place := ownership::field(&mut c.check, root, copy.u64());
     c.members.push(Member { base: root, field: field, place: place });
     return place;
 }
@@ -8227,7 +8232,7 @@ fn call_bonds(
             data := type_caps(&mut c, inner, 0);
             if intersects(&data, &captures) {
                 storage := target_of(&mut c, slot);
-                return_bonds(&mut c, storage, holder, aggregate);
+                return_bonds(&mut c, storage, holder, aggregate.u64());
             }
         }
     }
@@ -13288,7 +13293,9 @@ fn pred_validate(c: &mut C, pred: Pred, names: &u8[][], slots: &u64[], tys: &u64
         s_det = c.fx_det[cur - 1];
     }
     v := pred_value(&mut c, pred, &names, &slots, &tys);
-    require_type(&mut c, v.ty, 0);
+    if c.raw == 0 {
+        strict_condition(&mut c, v.ty);
+    }
     if cur != 0 {
         c.fx_own_alloc[cur - 1] = s_oa;
         c.fx_own_panic[cur - 1] = s_op;
@@ -13594,7 +13601,7 @@ fn ref_check(c: &mut C, pred: Pred, names: &u8[][], slots: &u64[], tys: &u64[], 
     n := ref_number(&mut c);
     v := pred_value(&mut c, Pred { file: pred.file, lo: pred.lo, hi: pred.hi }, &names, &slots, &tys);
     if c.raw == 0 {
-        require_type(&mut c, v.ty, 0);
+        strict_condition(&mut c, v.ty);
     }
     get(&mut c, v.t, "%rax");
     o(&mut c, "testq %rax,%rax\n");
@@ -20327,7 +20334,7 @@ fn transfer_capability(
     arg := ty_arg(&mut c, ty);
     // Plain data: no foreign authority and no interior mutability.
     if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 11) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) {
-        return true;
+        return 1;
     }
     if k == 37 {
         return deny(&mut c, 16);
@@ -20354,11 +20361,11 @@ fn transfer_capability(
                     }
                     return 0;
                 }
-                return true;
+                return 1;
             }
             return transfer_capability(&mut c, arg, shared, &mut trail, depth + 1);
         }
-        return true;
+        return 1;
     }
     // An associated type of a parameter has no capability bounds to rely on.
     if k == 30 {
@@ -20372,7 +20379,7 @@ fn transfer_capability(
             need = CLOSURE_SHARE;
         }
         if (ty_mode(&mut c, ty) & need) != 0 {
-            return true;
+            return 1;
         }
         return deny(&mut c, 14);
     }
@@ -20388,7 +20395,7 @@ fn transfer_capability(
             bit = 2;
         }
         if (proof & bit) != 0 {
-            return true;
+            return 1;
         }
         return deny(&mut c, 8);
     }
@@ -20402,7 +20409,7 @@ fn transfer_capability(
         sh := c.decls[arg].share;
         if shared != 0 {
             if sh != 0 {
-                return true;
+                return 1;
             }
             if tr != 0 {
                 return deny(&mut c, 2);
@@ -20410,7 +20417,7 @@ fn transfer_capability(
             return deny(&mut c, 1);
         }
         if tr != 0 {
-            return true;
+            return 1;
         }
         if sh != 0 {
             return deny(&mut c, 2);
@@ -20438,7 +20445,7 @@ fn transfer_capability(
     key := ty * 2 + shared;
     for i in trail.len() {
         if trail[i] == key {
-            return true;
+            return 1;
         }
     }
     trail.push(key);
@@ -20514,7 +20521,7 @@ fn transfer_capability(
                 }
             }
             trail.pop() ?? panic("trail is not empty");
-            return true;
+            return 1;
         }
         count := c.decls[arg].count;
         first := c.decls[arg].first;
@@ -20579,7 +20586,7 @@ fn transfer_capability(
     }
     trail.pop() ?? panic("trail is not empty");
     if allowed != 0 {
-        return true;
+        return 1;
     }
     return deny(&mut c, why);
 }
@@ -23583,7 +23590,7 @@ fn same_type(c: &mut C, x: u64, y: u64) -> u64 {
     }
     if (a == 12) || (a == 20) || (a == 25) {
         mut map := u64[];
-        return callable_contract(&mut c, x, y, &mut map, 0);
+        return callable_contract(&mut c, x, y, &mut map, 0).u64();
     }
     // Types are interned: one id is one type, and every comparison below holds of a type and
     // itself (the callable kinds above keep their own contract check).
@@ -23655,10 +23662,10 @@ fn same_type(c: &mut C, x: u64, y: u64) -> u64 {
     if a == 18 {
         am := ty_mode(&mut c, x);
         bm := ty_mode(&mut c, y);
-        return (aa == bb) && (am == bm);
+        return ((aa == bb) && (am == bm)).u64();
     }
     if (a == 9) || (a == 21) {
-        return aa == bb;
+        return (aa == bb).u64();
     }
     if a == 37 {
         return 1;
@@ -23694,7 +23701,7 @@ fn same_type(c: &mut C, x: u64, y: u64) -> u64 {
     if a == 10 {
         am := ty_mode(&mut c, x);
         bm := ty_mode(&mut c, y);
-        return (aa == bb) && (am == bm);
+        return ((aa == bb) && (am == bm)).u64();
     }
     // Two `distinct` types are one only when they are one declaration.
     if a == 39 {
@@ -24190,9 +24197,6 @@ fn require_store_type(c: &mut C, actual: u64, expected: u64, raw_write: bool) {
         }
     }
     if alias_byte_seq_match(&mut c, actual, want) {
-        return;
-    }
-    if (want == 0) && is_bool(&mut c, actual) {
         return;
     }
     if (ty_kind(&mut c, want) == 23) || (ty_kind(&mut c, actual) == 23) {
@@ -25046,6 +25050,101 @@ fn package_granted(c: &C, owner: &[u8], role: &[u8], target: &[u8]) -> bool {
         }
     }
     return false;
+}
+fn ambient_host_forbidden(c: &mut C, file: u64, mod_name: &[u8]) -> bool {
+    if c.raw != 0 {
+        return false;
+    }
+    sp := site_path(c, file);
+    if in_std_dir(c, sp) != 0 {
+        return false;
+    }
+    for si in c.iface_list.len() {
+        if (c.iface_list[si].std != 0) && same(c.iface_list[si].module, mod_name) {
+            return false;
+        }
+    }
+    if c.forbid_ambient != 0 {
+        return true;
+    }
+    owner := file_owner(c, file);
+    if owner.len() == 0 {
+        return false;
+    }
+    return package_granted(c, owner, ":ambient_host:", "forbid");
+}
+fn fx_pkg_of(c: &C, k: u64) -> u8[] {
+    if k >= c.fx_mod.len() {
+        return u8[];
+    }
+    m := &c.fx_mod[k];
+    if m.len() == 0 {
+        return u8[];
+    }
+    for i in c.mod_crates.len() {
+        if same(c.mod_crates[i].module, m[..]) {
+            return c.mod_crates[i].root.copy();
+        }
+    }
+    return u8[];
+}
+fn fx_cross_pkg_declared(c: &C, from: u64, to: u64) -> bool {
+    if c.package_root.len() == 0 {
+        return false;
+    }
+    if (to == 0) || (to - 1 >= c.fx_user_decl.len()) || (c.fx_user_decl[to - 1] == 0) {
+        return false;
+    }
+    if same(c.fx_mod[to - 1], "runtime") || starts_with(c.fx_syms[to - 1], "rt_") || starts_with(c.fx_syms[to - 1], "_rt_") {
+        return false;
+    }
+    fp := fx_pkg_of(c, from);
+    if (fp.len() == 0) || same(fp, ".std") {
+        return false;
+    }
+    tp := fx_pkg_of(c, to - 1);
+    if (tp.len() == 0) || same(tp, ".std") || same(fp, tp) {
+        return false;
+    }
+    if package_granted(c, tp, ":public_effects:", "inferred") {
+        return false;
+    }
+    return true;
+}
+fn cur_fx_claims(c: &C) -> u64 {
+    if c.fx_cur == 0 {
+        return 0;
+    }
+    k := c.fx_cur - 1;
+    mut claims := 0;
+    if (k < c.fx_attr_alloc.len()) && (c.fx_attr_alloc[k] != 0) { claims = claims | DROP_NO_ALLOC; }
+    if (k < c.fx_attr_panic.len()) && (c.fx_attr_panic[k] != 0) { claims = claims | DROP_NO_PANIC; }
+    if (k < c.fx_attr_block.len()) && (c.fx_attr_block[k] != 0) { claims = claims | DROP_NO_BLOCK; }
+    if (k < c.fx_attr_suspend.len()) && (c.fx_attr_suspend[k] != 0) { claims = claims | DROP_NO_SUSPEND; }
+    if (k < c.fx_attr_host.len()) && (c.fx_attr_host[k] != 0) { claims = claims | DROP_NO_HOST; }
+    if (k < c.fx_attr_det.len()) && (c.fx_attr_det[k] != 0) { claims = claims | DROP_DET; }
+    return claims;
+}
+fn callable_edge_why(c: &mut C, ty: u64) -> u8[] {
+    kind := ty_kind(c, ty);
+    if (kind != 20) && (kind != 12) {
+        return copy_bytes("a function value");
+    }
+    effective := source_type_name(c, ty);
+    mode := ty_mode(c, ty);
+    claims := cur_fx_claims(c);
+    mut out := copy_bytes("a function value of effective type `");
+    push_bytes(&mut out, effective);
+    push_bytes(&mut out, "`");
+    if (claims != 0) && ((mode & (DROP_BOUNDS + CALL_BOUNDS)) != 0) && ((mode & (claims << 8)) != (claims << 8)) {
+        extra := if kind == 12 { claims << 8 } else { claims | (claims << 8) };
+        suggested_ty := with_mode(c, ty, mode | extra);
+        suggested := source_type_name(c, suggested_ty);
+        push_bytes(&mut out, " (explicit callable bounds suppress automatic propagation of enclosing effect claims; write `");
+        push_bytes(&mut out, suggested);
+        push_bytes(&mut out, "`)");
+    }
+    return out;
 }
 // A module name inside a package instance. The driver's `map` rows rename a module whose package
 // is present on two compatibility lines; the file's instance is the longest matching `dir` row.
@@ -28912,7 +29011,7 @@ fn ffi_emit_call(
         variadic_arg := fixed < i + 1;
         rv_var := (abi == 3) && variadic_arg;
         if plans[i].byval != 0 {
-            ffi_byval_emit(&mut c, args[i], &plans[i], copy_base, x86, abi);
+            ffi_byval_emit(&mut c, args[i], &plans[i], copy_base, x86.u64(), abi);
             ints = plans[i].ints;
             floats = plans[i].floats;
             next = plans[i].stack;
@@ -28930,11 +29029,11 @@ fn ffi_emit_call(
             get(&mut c, args[i], "%rax");
             if vwords == 2 {
                 o(&mut c, "movq %rax,%r10\nmovq (%r10),%rax\n");
-                ffi_store_stack(&mut c, x86, base + next * 8);
+                ffi_store_stack(&mut c, x86.u64(), base + next * 8);
                 next = next + 1;
                 o(&mut c, "movq 8(%r10),%rax\n");
             }
-            ffi_store_stack(&mut c, x86, base + next * 8);
+            ffi_store_stack(&mut c, x86.u64(), base + next * 8);
             next = next + 1;
             continue;
         }
@@ -28947,7 +29046,7 @@ fn ffi_emit_call(
                 c.out.push(10);
                 ints = ints + 1;
             } else {
-                ffi_store_stack(&mut c, x86, base + next * 8);
+                ffi_store_stack(&mut c, x86.u64(), base + next * 8);
                 next = next + 1;
             }
             continue;
@@ -29005,7 +29104,7 @@ fn ffi_emit_call(
                     o(&mut c, ffi_int_reg(abi, ireg));
                     c.out.push(10);
                 } else {
-                    ffi_store_stack(&mut c, x86, base + next * 8);
+                    ffi_store_stack(&mut c, x86.u64(), base + next * 8);
                     next = next + 1;
                 }
             }
@@ -29044,7 +29143,7 @@ fn ffi_emit_call(
                         o(&mut c, ffi_int_reg(abi, ireg));
                         c.out.push(10);
                     } else {
-                        ffi_store_stack(&mut c, x86, base + next * 8);
+                        ffi_store_stack(&mut c, x86.u64(), base + next * 8);
                         next = next + 1;
                     }
                 }
@@ -31056,7 +31155,9 @@ fn fx_unit_replay(c: &mut C, data: &[u8], text_at: u64, at: u64, claim_alloc: u6
     c.fx_attr_block[k] = claim_block & 1;
     c.fx_attr_suspend[k] = (claim_block >> 1) & 1;
     c.fx_attr_host[k] = (claim_block >> 2) & 1;
-    if (c.validating == 0) && (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && (in_std_dir(&c, site_path(&c, c.file)) == 0) {
+    c.fx_mod[k] = c.module.copy();
+    c.fx_user_decl[k] = 1;
+    if (c.validating == 0) && (c.raw == 0) && (in_std_dir(&c, site_path(&c, c.file)) == 0) && (((c.deny_ambient != 0) && (c.host_optin == 0)) || ambient_host_forbidden(&mut c, c.file, c.module.copy())) {
         c.fx_host_denied[k] = 1;
     } else {
         c.fx_host_denied[k] = 0;
@@ -32349,6 +32450,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         none_start: s.none_start,
         none_end: s.none_end,
         deny_ambient: s.deny_ambient,
+        forbid_ambient: s.forbid_ambient,
         host_optin: s.host_optin,
         host_modules: vec_borrow(&s.host_modules),
         use_from: vec_borrow(&s.use_from),
@@ -32393,11 +32495,13 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         iface_roundtrip: vec_borrow(&s.iface_roundtrip),
         iface_diff_old: vec_borrow(&s.iface_diff_old),
         iface_diff_new: vec_borrow(&s.iface_diff_new),
+        iface_diff_declared: s.iface_diff_declared,
         iface_list: vec_borrow(&s.iface_list),
         iface_loaded: vec_borrow(&s.iface_loaded),
         iface_loaded_path: vec_borrow(&s.iface_loaded_path),
         iface_loaded_bytes: u8[][],
         mod_roots: vec_borrow(&s.mod_roots),
+        std_roots: vec_borrow(&s.std_roots),
         mod_names: vec_borrow(&s.mod_names),
         mod_files: vec_borrow(&s.mod_files),
         mod_base_names: vec_borrow(&s.mod_base_names),
@@ -32422,6 +32526,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_sym_keys: copy_numbers(&s.fx_sym_keys),
         fx_row: copy_numbers(&s.fx_row),
         fx_row_status: copy_numbers(&s.fx_row_status),
+        fx_mod: copy_names(&s.fx_mod),
+        fx_user_decl: copy_numbers(&s.fx_user_decl),
         iface_out_file: u8[][],
         iface_out_text: u8[][],
         iface_out_module: u8[][],
@@ -32724,6 +32830,7 @@ fn par_worker_detach(c: &mut C) {
     vec_unborrow(&mut c.iface_loaded);
     vec_unborrow(&mut c.iface_loaded_path);
     vec_unborrow(&mut c.mod_roots);
+    vec_unborrow(&mut c.std_roots);
     vec_unborrow(&mut c.mod_names);
     vec_unborrow(&mut c.mod_files);
     vec_unborrow(&mut c.mod_base_names);
@@ -34749,6 +34856,9 @@ fn func(c: &mut C, pass: u64, public: u64) {
     if c.validating != 0 { push_bytes(&mut fx_label, ".template"); }
     fx_edge_at := c.fx_edge_from.len();
     fx_begin(&mut c, fx_label, name, c.file, position, claimed_alloc, claimed_panic, claimed_block);
+    if (deterministic != 0) && (c.fx_cur != 0) {
+        c.fx_attr_det[c.fx_cur - 1] = deterministic;
+    }
     o(&mut c, "pushq %rbp\nmovq %rsp,%rbp\n");
     frame := label(&mut c);
     c.array_big = 0;
@@ -41657,8 +41767,18 @@ fn dir_has_std_marker(dir: &[u8]) -> bool {
 }
 fn in_std_dir(c: &C, path: &[u8]) -> u64 {
     dir := norm_dir_prefix(mod_dirname(path));
-    // If `--module-root` roots were configured, ONLY a file directly inside a configured stdlib root
-    // counts as stdlib (an attacker placing a decoy `core.grl` next to user code never qualifies).
+    // If `--std-root` was configured by the driver, ONLY files directly inside a configured
+    // stdlib root count as stdlib: a decoy `core.grl`/`authority.grl`/`sync.grl` placed in the
+    // entry directory or a user `--module-root` can never spoof stdlib privileges.
+    if c.std_roots.len() != 0 {
+        for i in c.std_roots.len() {
+            if same(dir, norm_dir_prefix(c.std_roots[i])) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    // Fallback when invoked directly without `--std-root`:
     mut has_std_root := false;
     for i in c.mod_roots.len() {
         r := norm_dir_prefix(c.mod_roots[i]);
@@ -42078,13 +42198,34 @@ fn unlinked_std_method(c: &mut C, ty: u64, name: &[u8]) -> u8[] {
     }
     return u8[];
 }
-// The file a module name resolves to, or empty: `ROOT/NAME.grl` in the first root that holds it.
+// The file a module name resolves to, or empty: `ROOT/NAME.grl` in the first root that holds a
+// declared module (`module NAME;`). Standalone entry scripts without a `module` header (such as
+// `book/examples/bytes.grl` or `book/examples/authority.grl`) sit beside sibling programs in the
+// entry directory but are not library modules, so they must not shadow a real module in a later
+// root (such as the standard library).
 fn mod_find(c: &C, name: &[u8]) -> u8[] {
     for i in c.mod_roots.len() {
         mut path := mod_dir(c.mod_roots[i]);
         push_bytes(&mut path, name);
         push_bytes(&mut path, ".grl");
         if mod_file_exact(path) {
+            text := host::read_file(path);
+            if (module_decl_of(text).len() != 0) || (in_std_dir(c, path) != 0) {
+                return path;
+            }
+        }
+    }
+    return u8[];
+}
+// Standard-library-only module lookup: implicit prelude/syntax dependencies and `use` lines inside
+// standard library files resolve against stdlib roots first so user files cannot hijack stdlib
+// internal dependencies.
+fn mod_find_std(c: &C, name: &[u8]) -> u8[] {
+    for i in c.mod_roots.len() {
+        mut path := mod_dir(c.mod_roots[i]);
+        push_bytes(&mut path, name);
+        push_bytes(&mut path, ".grl");
+        if (in_std_dir(c, path) != 0) && mod_file_exact(path) {
             return path;
         }
     }
@@ -42343,7 +42484,10 @@ fn resolve_modules(c: &mut C, offset: u64) {
             name = "scalar";
         }
         if !mod_known(&c, name.bytes()) {
-            found := mod_find(&c, name.bytes());
+            mut found := mod_find_std(&c, name.bytes());
+            if found.len() == 0 {
+                found = mod_find(&c, name.bytes());
+            }
             if found.len() != 0 {
                 c.mod_names.push(copy_bytes(name.bytes()));
                 c.mod_file_names.push(copy_bytes(name.bytes()));
@@ -42372,8 +42516,8 @@ fn resolve_modules(c: &mut C, offset: u64) {
         wanted := h.implicit;
         for w in wanted.len() {
             if !mod_known(&c, wanted[w]) && !mod_from_iface(&c, wanted[w]) {
-                found := mod_find(&c, wanted[w]);
-                if (found.len() != 0) && (in_std_dir(&c, found) != 0) {
+                found := mod_find_std(&c, wanted[w]);
+                if found.len() != 0 {
                     c.mod_names.push(copy_bytes(wanted[w]));
                     c.mod_file_names.push(copy_bytes(wanted[w]));
                     c.mod_files.push(found.copy());
@@ -42394,7 +42538,13 @@ fn resolve_modules(c: &mut C, offset: u64) {
                 c.mod_names.push(name.copy());
                 continue;
             }
-            found := mod_find(&c, name);
+            mut found := u8[];
+            if in_std_dir(&c, file) != 0 {
+                found = mod_find_std(&c, name);
+            }
+            if found.len() == 0 {
+                found = mod_find(&c, name);
+            }
             if found.len() == 0 {
                 unresolved_module(&mut c, name, file, text);
                 return;
@@ -42696,6 +42846,9 @@ fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
         note_use(&mut c, here, m);
     }
     if same(m, "host") {
+        if ambient_host_forbidden(&mut c, c.file, c.module.copy()) {
+            fail(&mut c, "ambient `use host;` is forbidden by policy (`ambient_host = \"forbid\"` or `--forbid-ambient-host`); pass typed `authority` capabilities instead");
+        }
         c.host_optin = 1;
         if (pass != 3) && !host_opted(&c, c.module) {
             c.host_modules.push(module_copy(&mut c));
@@ -44631,6 +44784,8 @@ fn fx_sym(c: &mut C, sym: &[u8]) -> u64 {
     c.fx_body.push(0);
     c.fx_row.push(0);
     c.fx_row_status.push(0);
+    c.fx_mod.push(u8[]);
+    c.fx_user_decl.push(0);
     c.fx_attr_alloc.push(0);
     c.fx_attr_panic.push(0);
     c.fx_own_alloc.push(0);
@@ -44986,9 +45141,18 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
             }
         }
     }
+    if c.current_spec != 0 {
+        spec_tpl := c.specs[c.current_spec - 1].template;
+        c.fx_mod[k] = c.funcs[spec_tpl].module.copy();
+    } else {
+        c.fx_mod[k] = c.module.copy();
+    }
+    if !same(name, "closure") && !starts_with(sym, "drop_") && !starts_with(sym, "rt_") && !starts_with(sym, "_rt_") {
+        c.fx_user_decl[k] = 1;
+    }
     // All public OS operations here require an explicit Root, grant or handle.
     c.fx_host_boundary[k] = (same(c.module, "authority") && std_file).u64();
-    if (c.validating == 0) && (c.deny_ambient != 0) && (c.host_optin == 0) && (c.raw == 0) && !std_file {
+    if (c.validating == 0) && (c.raw == 0) && !std_file && (((c.deny_ambient != 0) && (c.host_optin == 0)) || ambient_host_forbidden(&mut c, file, c.module.copy())) {
         c.fx_host_denied[k] = 1;
     } else {
         c.fx_host_denied[k] = 0;
@@ -45863,6 +46027,9 @@ fn fx_suspends(c: &C, edge: u64) -> bool {
     if c.fx_fail_entry[k] != 0 {
         return false;
     }
+    if fx_cross_pkg_declared(c, c.fx_edge_from[edge], to) {
+        return c.fx_attr_suspend[k] == 0;
+    }
     if (c.fx_body[k] != 0) || (c.fx_row[k] != 0) {
         return c.fx_suspend[k] != 0;
     }
@@ -46062,7 +46229,8 @@ fn fx_solve(c: &mut C) {
         np := c.funcs[i].no_panic;
         nb := c.funcs[i].no_block;
         det := c.funcs[i].deterministic;
-        if (na != 0) || (np != 0) || (nb != 0) || (det != 0) {
+        has_claim := (na != 0) || (np != 0) || (nb != 0) || (det != 0);
+        if has_claim || ((c.funcs[i].ext == 0) && (c.funcs[i].types == 0)) {
             // A concrete instance always has the stronger proof and the better witness. Only
             // apply the declaration's claim to its partial record if no instance was emitted.
             mut sym := fx_func_symbol(&mut c, i);
@@ -46075,23 +46243,33 @@ fn fx_solve(c: &mut C) {
                 sym = fx_c_symbol(&c, c.funcs[i].symbol);
             }
             if sym.len() != 0 {
-                k := fx_sym(&mut c, sym) - 1;
-                if k < c.fx_attr_alloc.len() {
-                    if det != 0 {
-                        if c.fx_attr_det[k] < det {
-                            c.fx_attr_det[k] = det;
+                mut k_opt := fx_find(&mut c, sym);
+                if (k_opt == 0) && has_claim {
+                    k_opt = fx_sym(&mut c, sym);
+                }
+                if k_opt != 0 {
+                    k := k_opt - 1;
+                    if (c.funcs[i].ext == 0) && (c.funcs[i].module.len() != 0) {
+                        c.fx_mod[k] = c.funcs[i].module.copy();
+                        c.fx_user_decl[k] = 1;
+                    }
+                    if has_claim && (k < c.fx_attr_alloc.len()) {
+                        if det != 0 {
+                            if c.fx_attr_det[k] < det {
+                                c.fx_attr_det[k] = det;
+                            }
                         }
-                    }
-                    if na != 0 {
-                        c.fx_attr_alloc[k] = 1;
-                    }
-                    if np != 0 {
-                        c.fx_attr_panic[k] = 1;
-                    }
-                    if nb != 0 {
-                        c.fx_attr_block[k] = nb & 1;
-                        c.fx_attr_suspend[k] = (nb >> 1) & 1;
-                        c.fx_attr_host[k] = (nb >> 2) & 1;
+                        if na != 0 {
+                            c.fx_attr_alloc[k] = 1;
+                        }
+                        if np != 0 {
+                            c.fx_attr_panic[k] = 1;
+                        }
+                        if nb != 0 {
+                            c.fx_attr_block[k] = nb & 1;
+                            c.fx_attr_suspend[k] = (nb >> 1) & 1;
+                            c.fx_attr_host[k] = (nb >> 2) & 1;
+                        }
                     }
                 }
             }
@@ -46160,8 +46338,16 @@ fn fx_solve(c: &mut C) {
         mut a := 0;
         mut p := 0;
         mut bl := 0;
+        cross_pkg := fx_cross_pkg_declared(&c, from, to);
         if to != 0 {
-            if c.fx_body[to - 1] == 0 {
+            if cross_pkg {
+                a = (c.fx_attr_alloc[to - 1] == 0).u64();
+                p = (c.fx_attr_panic[to - 1] == 0).u64();
+                bl = (c.fx_attr_block[to - 1] == 0).u64();
+                if (kind & 16) != 0 {
+                    p = 0;
+                }
+            } else if c.fx_body[to - 1] == 0 {
                 a = fx_callee_alloc(&c, to);
                 p = fx_callee_panic(&c, to);
                 bl = fx_callee_block(&c, to);
@@ -46206,7 +46392,8 @@ fn fx_solve(c: &mut C) {
             c.fx_edge_kind[e] = kind | 256;
         } else if (c.fx_det[from] == 0) && ((kind & 256) == 0) && (runtime || foreign || (to == 0)
             || starts_with(name[off..], "f_host_")
-            || (!assumed_det && (c.fx_body[to - 1] == 0) && ((c.fx_row[to - 1] == 0) || (c.fx_det[to - 1] != 0)))) {
+            || (cross_pkg && (c.fx_attr_det[to - 1] == 0))
+            || (!cross_pkg && !assumed_det && (c.fx_body[to - 1] == 0) && ((c.fx_row[to - 1] == 0) || (c.fx_det[to - 1] != 0)))) {
             c.fx_det[from] = DET_CALL;
             c.fx_det_via[from] = e + 1;
             set = 1;
@@ -46221,7 +46408,7 @@ fn fx_solve(c: &mut C) {
             dp[from] = 1;
             set = 1;
         }
-        if ((to == 0) || (c.fx_body[to - 1] == 0)) && (c.fx_suspend[from] == 0) && fx_suspends(&c, e) {
+        if ((to == 0) || cross_pkg || (c.fx_body[to - 1] == 0)) && (c.fx_suspend[from] == 0) && fx_suspends(&c, e) {
             c.fx_suspend[from] = 1;
             c.fx_suspend_via[from] = e + 1;
             set = 1;
@@ -46239,7 +46426,11 @@ fn fx_solve(c: &mut C) {
             if ((kind & 128) != 0) && !((to != 0) && (c.fx_body[to - 1] == 0) && (c.fx_attr_host[to - 1] != 0)) {
                 ho = 1;
             }
-            if (to != 0) && (c.fx_body[to - 1] == 0) {
+            if (to != 0) && cross_pkg {
+                if (c.fx_attr_host[to - 1] == 0) && (c.fx_host_boundary[to - 1] == 0) {
+                    ho = ho | 1;
+                }
+            } else if (to != 0) && (c.fx_body[to - 1] == 0) {
                 ch := fx_callee_host(&c, to);
                 if ch != 0 {
                     ho = ho | ch;
@@ -46273,7 +46464,7 @@ fn fx_solve(c: &mut C) {
     mut into := u64[0; start[n] + 1];
     for e in c.fx_edge_from.len() {
         to := c.fx_edge_to[e];
-        if (to != 0) && (c.fx_body[to - 1] != 0) && ((c.fx_edge_kind[e] & (FX_EDGE_DROPS + FX_EXECUTION_ONLY)) == 0) {
+        if (to != 0) && (c.fx_body[to - 1] != 0) && !fx_cross_pkg_declared(&c, c.fx_edge_from[e], to) && ((c.fx_edge_kind[e] & (FX_EDGE_DROPS + FX_EXECUTION_ONLY)) == 0) {
             into[start[to - 1] + fill[to - 1]] = e;
             fill[to - 1] = fill[to - 1] + 1;
         }
@@ -46344,8 +46535,16 @@ fn fx_solve(c: &mut C) {
         mut a := 0;
         mut p := 0;
         mut bl := 0;
+        cross_w := fx_cross_pkg_declared(&c, from, to);
         if to != 0 {
-            if c.fx_body[to - 1] == 0 {
+            if cross_w {
+                a = (c.fx_attr_alloc[to - 1] == 0).u64();
+                p = (c.fx_attr_panic[to - 1] == 0).u64();
+                bl = (c.fx_attr_block[to - 1] == 0).u64();
+                if (kind & 16) != 0 {
+                    p = 0;
+                }
+            } else if c.fx_body[to - 1] == 0 {
                 a = fx_callee_alloc(&c, to);
                 p = fx_callee_panic(&c, to);
                 bl = fx_callee_block(&c, to);
@@ -46405,7 +46604,11 @@ fn fx_solve(c: &mut C) {
             } else if ((kind & 128) != 0) && !((to != 0) && (c.fx_body[to - 1] == 0) && (c.fx_attr_host[to - 1] != 0)) {
                 ho = 1;
             } else if to != 0 {
-                if c.fx_body[to - 1] == 0 {
+                if cross_w {
+                    if (c.fx_attr_host[to - 1] == 0) && (c.fx_host_boundary[to - 1] == 0) {
+                        ho = 1;
+                    }
+                } else if c.fx_body[to - 1] == 0 {
                     ho = fx_callee_host(&c, to);
                 } else if (c.fx_host[to - 1] != 0) && (dh[to - 1] < dh[from]) {
                     ho = 1;
@@ -46474,7 +46677,17 @@ fn fx_claim_site(c: &C, root: u64, via: &u64[], promised: &u64[], fails: &u64[],
         push_bytes(&mut note, fx_chain(&c, via, root, 8));
     } else if via[root] != 0 {
         target := via[root] - 1;
-        if (promised[target] == 0) && (c.fx_fn_name[target].len() != 0)
+        if fx_cross_pkg_declared(c, root, target + 1) && (promised[target] == 0) {
+            push_bytes(&mut note, "`");
+            push_bytes(&mut note, if c.fx_fn_name[target].len() != 0 { c.fx_fn_name[target][..] } else { c.fx_syms[target][..] });
+            push_bytes(&mut note, "` is in package `");
+            push_bytes(&mut note, fx_pkg_of(c, target));
+            push_bytes(&mut note, "` and does not declare `");
+            push_bytes(&mut note, effect);
+            push_bytes(&mut note, "`; cross-package guarantees require declared effects (declare `");
+            push_bytes(&mut note, effect);
+            push_bytes(&mut note, "` or set `inferred_public_effects = true` in that package's grail.toml)");
+        } else if (promised[target] == 0) && (c.fx_fn_name[target].len() != 0)
             && !starts_with(c.fx_syms[target], "rt_") && !starts_with(c.fx_syms[target], "_rt_")
             && ((c.fx_row[target] != 0) || (c.fx_fn_body_pos[target] != 0)) {
             push_bytes(&mut note, "the effect of `");
@@ -46673,7 +46886,7 @@ fn fx_chain_tail(c: &mut C, first: u64, panic: u64) -> u8[] {
     mut out := copy_bytes(", which makes an indirect call the compiler cannot follow (the target is ");
     push_bytes(&mut out, why);
     out.push(41);
-    if (panic == 0) && same(why, "a function value") {
+    if (panic == 0) && starts_with(why, "a function value") {
         push_bytes(&mut out, "\n = pass a checked `fn<no_alloc>(...)` or a closure that calls the function directly");
     }
     return out;
@@ -47547,30 +47760,40 @@ fn fx_cleanup_report(c: &mut C) {
         to := c.fx_edge_to[e];
         mut what := u8[];
         mut effect := 0;
+        mut cross_cb := false;
         if to == 0 {
             what = copy_bytes("cannot be followed by this check");
-        } else if ((kind & DROP_NO_ALLOC) != 0) && (c.fx_alloc[to - 1] != 0) {
-            effect = DROP_NO_ALLOC;
-            what = copy_bytes("may allocate");
-        } else if invoking && ((kind & DROP_NO_PANIC) != 0) && (c.fx_entry_panic[to - 1] != 0) {
-            // The callable promises to accept its whole domain. Unlike a direct call, a
-            // conversion has no arguments that could prove the checked entry unnecessary.
-            what = copy_bytes("may fail a parameter refinement at entry");
-        } else if ((kind & DROP_NO_PANIC) != 0) && (c.fx_panic[to - 1] != 0) {
-            effect = DROP_NO_PANIC;
-            what = copy_bytes("may fail");
-        } else if ((kind & DROP_NO_BLOCK) != 0) && (c.fx_block[to - 1] != 0) {
-            effect = DROP_NO_BLOCK;
-            what = copy_bytes("may block");
-        } else if ((kind & DROP_DET) != 0) && (c.fx_det[to - 1] != 0) {
-            effect = DROP_DET;
-            what = copy_bytes("may observe or change state outside its inputs");
-        } else if ((kind & DROP_NO_SUSPEND) != 0) && (c.fx_suspend[to - 1] != 0) {
-            effect = DROP_NO_SUSPEND;
-            what = copy_bytes("may suspend its task");
-        } else if ((kind & DROP_NO_HOST) != 0) && (c.fx_host[to - 1] != 0) {
-            effect = DROP_NO_HOST;
-            what = copy_bytes("may perform ambient host I/O");
+        } else {
+            cross_cb = fx_cross_pkg_declared(&c, c.fx_edge_from[e], to);
+            cb_alloc := if cross_cb { c.fx_attr_alloc[to - 1] == 0 } else { c.fx_alloc[to - 1] != 0 };
+            cb_panic := if cross_cb { c.fx_attr_panic[to - 1] == 0 } else { c.fx_panic[to - 1] != 0 };
+            cb_block := if cross_cb { c.fx_attr_block[to - 1] == 0 } else { c.fx_block[to - 1] != 0 };
+            cb_det := if cross_cb { c.fx_attr_det[to - 1] == 0 } else { c.fx_det[to - 1] != 0 };
+            cb_suspend := if cross_cb { c.fx_attr_suspend[to - 1] == 0 } else { c.fx_suspend[to - 1] != 0 };
+            cb_host := if cross_cb { c.fx_attr_host[to - 1] == 0 } else { c.fx_host[to - 1] != 0 };
+            if ((kind & DROP_NO_ALLOC) != 0) && cb_alloc {
+                effect = DROP_NO_ALLOC;
+                what = copy_bytes("may allocate");
+            } else if invoking && ((kind & DROP_NO_PANIC) != 0) && (c.fx_entry_panic[to - 1] != 0) {
+                // The callable promises to accept its whole domain. Unlike a direct call, a
+                // conversion has no arguments that could prove the checked entry unnecessary.
+                what = copy_bytes("may fail a parameter refinement at entry");
+            } else if ((kind & DROP_NO_PANIC) != 0) && cb_panic {
+                effect = DROP_NO_PANIC;
+                what = copy_bytes("may fail");
+            } else if ((kind & DROP_NO_BLOCK) != 0) && cb_block {
+                effect = DROP_NO_BLOCK;
+                what = copy_bytes("may block");
+            } else if ((kind & DROP_DET) != 0) && cb_det {
+                effect = DROP_DET;
+                what = copy_bytes("may observe or change state outside its inputs");
+            } else if ((kind & DROP_NO_SUSPEND) != 0) && cb_suspend {
+                effect = DROP_NO_SUSPEND;
+                what = copy_bytes("may suspend its task");
+            } else if ((kind & DROP_NO_HOST) != 0) && cb_host {
+                effect = DROP_NO_HOST;
+                what = copy_bytes("may perform unmediated ambient host I/O");
+            }
         }
         if what.len() != 0 {
             // One diagnostic family for a callable property (E6220): the message names the property
@@ -47588,11 +47811,47 @@ fn fx_cleanup_report(c: &mut C) {
             push_bytes(&mut detail, what);
             mut witness := fx_capture_help(&mut c, e, effect);
             named := witness.len() != 0;
-            if !named {
-                if effect == DROP_NO_ALLOC { witness = fx_chain(&c, &c.fx_alloc_thru, to - 1, 8); }
-                if effect == DROP_NO_PANIC { witness = fx_chain(&c, &c.fx_panic_thru, to - 1, 8); }
-                if effect == DROP_NO_BLOCK { witness = fx_chain(&c, &c.fx_block_thru, to - 1, 8); }
-                if effect == DROP_NO_HOST { witness = fx_chain_host(&mut c, to - 1, 8); }
+            if !named && (to != 0) {
+                if cross_cb {
+                    witness = if c.fx_fn_name[to - 1].len() != 0 { c.fx_fn_name[to - 1].copy() } else { c.fx_syms[to - 1].copy() };
+                } else {
+                    if effect == DROP_NO_ALLOC { witness = fx_chain(&c, &c.fx_alloc_thru, to - 1, 8); }
+                    if effect == DROP_NO_PANIC { witness = fx_chain(&c, &c.fx_panic_thru, to - 1, 8); }
+                    if effect == DROP_NO_BLOCK { witness = fx_chain(&c, &c.fx_block_thru, to - 1, 8); }
+                    if effect == DROP_NO_HOST { witness = fx_chain_host(&mut c, to - 1, 8); }
+                    if (effect == DROP_NO_SUSPEND) || (effect == DROP_DET) {
+                        mut cur_k := to - 1;
+                        mut steps := 0;
+                        mut last_link := u8[];
+                        while steps < 8 {
+                            mut link := if c.fx_fn_name[cur_k].len() != 0 { c.fx_fn_name[cur_k].copy() } else { c.fx_syms[cur_k].copy() };
+                            if !same(link, last_link) {
+                                if witness.len() != 0 { push_bytes(&mut witness, " -> "); }
+                                push_bytes(&mut witness, link);
+                                last_link = link;
+                            }
+                            via_e := if effect == DROP_NO_SUSPEND { c.fx_suspend_via[cur_k] } else { c.fx_det_via[cur_k] };
+                            if via_e == 0 { break; }
+                            ve := via_e - 1;
+                            vto := c.fx_edge_to[ve];
+                            if (vto == 0) || starts_with(c.fx_edge_name[ve], "f_host_") || starts_with(c.fx_edge_name[ve], "_f_host_") || starts_with(c.fx_edge_name[ve], "rt_") || starts_with(c.fx_edge_name[ve], "_rt_") {
+                                if c.fx_edge_name[ve].len() != 0 {
+                                    push_bytes(&mut witness, " -> ");
+                                    en := fx_name(&c, c.fx_edge_name[ve]);
+                                    if starts_with(en, "f_host_") {
+                                        push_bytes(&mut witness, "host::");
+                                        push_bytes(&mut witness, en[7..]);
+                                    } else {
+                                        push_bytes(&mut witness, en);
+                                    }
+                                }
+                                break;
+                            }
+                            cur_k = vto - 1;
+                            steps += 1;
+                        }
+                    }
+                }
             }
             if witness.len() != 0 {
                 push_bytes(&mut detail, ": ");
@@ -47602,14 +47861,15 @@ fn fx_cleanup_report(c: &mut C) {
             push_bytes(&mut help, bound);
             if named {
                 push_bytes(&mut help, "`. Borrow instead, or keep cleanup outside this bound.");
+            } else if cross_cb && (to != 0) {
+                push_bytes(&mut help, "` (cross-package guarantees require declared effects unless `");
+                push_bytes(&mut help, fx_pkg_of(&c, to - 1));
+                push_bytes(&mut help, "` sets `inferred_public_effects = true` in grail.toml)");
             } else {
-                push_bytes(&mut help, "` (an effect claim on a function bounds its callable parameters)");
+                push_bytes(&mut help, "` (write the matching effect bound on the callable, or declare the effect on the callee)");
             }
             diag_help(&mut c, help);
             mut msg := property_msg(if invoking { "effect" } else { "cleanup" }, detail);
-            if invoking {
-                fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], msg.copy());
-            }
             fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], msg);
         }
     }
@@ -47889,6 +48149,15 @@ fn fx_report(c: &mut C) {
         if (c.fx_attr_suspend[k] != 0) && fx_suspends(&c, e) {
             file := c.fx_edge_file[e];
             pos := c.fx_edge_pos[e];
+            to_s := c.fx_edge_to[e];
+            if fx_cross_pkg_declared(&c, k, to_s) && (c.fx_attr_suspend[to_s - 1] == 0) {
+                mut note := copy_bytes("`");
+                push_bytes(&mut note, if c.fx_fn_name[to_s - 1].len() != 0 { c.fx_fn_name[to_s - 1][..] } else { c.fx_syms[to_s - 1][..] });
+                push_bytes(&mut note, "` is in package `");
+                push_bytes(&mut note, fx_pkg_of(&c, to_s - 1));
+                push_bytes(&mut note, "` and does not declare `$no_suspend`; cross-package guarantees require declared effects (or set `inferred_public_effects = true` in that package's grail.toml)");
+                diag_help(&mut c, note);
+            }
             fx_fail_in(&mut c, k, file, pos, copy_bytes("`$no_suspend` function may suspend"));
         }
     }
@@ -48095,7 +48364,11 @@ fn fx_report(c: &mut C) {
         if has_ambient {
             push_bytes(&mut msg, "`: calls ");
             push_bytes(&mut msg, fx_chain_host(&mut c, k, 8));
-            push_bytes(&mut msg, "\n = add `use host;` to this module or call the gated authority:: functions (--deny-ambient-host)");
+            if ambient_host_forbidden(&mut c, c.fx_fn_file[k], c.fx_mod[k].copy()) {
+                push_bytes(&mut msg, "\n = ambient host access is forbidden (`ambient_host = \"forbid\"` or `--forbid-ambient-host`); pass typed `authority` capabilities instead");
+            } else {
+                push_bytes(&mut msg, "\n = add `use host;` to this module or call the gated authority:: functions (--deny-ambient-host)");
+            }
             if c.fx_host_edge[k] != 0 {
                 he := c.fx_host_edge[k] - 1;
                 at_file = c.fx_edge_file[he];
@@ -48112,7 +48385,11 @@ fn fx_report(c: &mut C) {
                 push_bytes(&mut msg, c.fx_edge_why[he]);
                 push_bytes(&mut msg, ")");
             }
-            push_bytes(&mut msg, "\n = bound the callable with `no_host` (`Fn<no_host>(..)`, `fn<no_host>(..)`), or add `use host;` (--deny-ambient-host)");
+            if ambient_host_forbidden(&mut c, c.fx_fn_file[k], c.fx_mod[k].copy()) {
+                push_bytes(&mut msg, "\n = bound the callable with `no_host` (`Fn<no_host>(..)`, `fn<no_host>(..)`); `use host;` is forbidden by policy");
+            } else {
+                push_bytes(&mut msg, "\n = bound the callable with `no_host` (`Fn<no_host>(..)`, `fn<no_host>(..)`), or add `use host;` (--deny-ambient-host)");
+            }
             at_file = c.fx_edge_file[he];
             at_pos = c.fx_edge_pos[he];
         }
@@ -48131,9 +48408,18 @@ fn fx_report(c: &mut C) {
         mut at_file := c.fx_fn_file[k];
         mut at_pos := c.fx_fn_pos[k];
         if c.fx_host[k] != 0 {
-            push_bytes(&mut msg, "` performs ambient host I/O: it calls ");
+            push_bytes(&mut msg, "` performs unmediated ambient host I/O: it calls ");
             push_bytes(&mut msg, fx_chain_host(&mut c, k, 8));
-            push_bytes(&mut msg, "\n = pass an `authority::Authority` grant, mark a safe foreign callee `$no_host extern \"C\"`, or remove `$no_host`");
+            if (c.fx_host_thru[k] != 0) && fx_cross_pkg_declared(&c, k, c.fx_host_thru[k]) && (c.fx_attr_host[c.fx_host_thru[k] - 1] == 0) {
+                ht := c.fx_host_thru[k] - 1;
+                mut hnote := copy_bytes("`");
+                push_bytes(&mut hnote, if c.fx_fn_name[ht].len() != 0 { c.fx_fn_name[ht][..] } else { c.fx_syms[ht][..] });
+                push_bytes(&mut hnote, "` is in package `");
+                push_bytes(&mut hnote, fx_pkg_of(&c, ht));
+                push_bytes(&mut hnote, "` and does not declare `$no_host`; cross-package guarantees require declared effects (or set `inferred_public_effects = true` in that package's grail.toml)");
+                diag_help(&mut c, hnote);
+            }
+            push_bytes(&mut msg, "\n = `$no_host` forbids unmediated ambient host access; pass a typed `authority` grant (`DirRead`/`DirWrite`/`Dir`/`Net`/`Env`/`Proc`), mark a safe foreign callee `$no_host extern \"C\"`, or remove `$no_host`");
             if c.fx_host_edge[k] != 0 {
                 he := c.fx_host_edge[k] - 1;
                 at_file = c.fx_edge_file[he];
@@ -52251,13 +52537,13 @@ fn field_step(c: &mut C, base_in: Val, ty_in: u64, via_in: u64, packed_in: u64, 
     }
     mut n := 0;
     if c.decls[d].c_layout != 0 {
-        c.cfield_more = next_dot;
-        n = cfield_load(&mut c, b, d, k, last);
+        c.cfield_more = next_dot.u64();
+        n = cfield_load(&mut c, b, d, k, last.u64());
     } else {
         if last && !place {
             n = field_reference(&mut c, b, base.ty, k);
         } else {
-            n = field_load(&mut c, b, base.ty, k, last);
+            n = field_load(&mut c, b, base.ty, k, last.u64());
         }
     }
     if last {
@@ -52274,7 +52560,7 @@ fn field_step(c: &mut C, base_in: Val, ty_in: u64, via_in: u64, packed_in: u64, 
                 }
             }
         }
-        rty := reference_type(&mut c, fty, address >= 2);
+        rty := reference_type(&mut c, fty, (address >= 2).u64());
         mut ref := n;
         // Only a C-layout container embeds the record's bytes. A plain record's field is a
         // word holding the record's own address, so `n` (that word's address) already is the
@@ -52330,7 +52616,7 @@ fn field_step(c: &mut C, base_in: Val, ty_in: u64, via_in: u64, packed_in: u64, 
         own(&mut c, n, fty);
         return FieldStep { t: n, ty: fty, via: via, packed: packed, done: 1 };
     }
-    if outer_c != 0 && address == 0 && !next_dot && inner_c {
+    if outer_c != 0 && address == 0 && !next_dot && (inner_c != 0) {
         // A copied-out embedded C record is a fresh value, independent of the field's place:
         // reading it is a read of the containing record, and the copy is owned by the reader.
         observe(&mut c, b);
@@ -53392,7 +53678,7 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty: u64, depth: u64) -> u64 {
         if ek == 21 {
             // Floats compare by value (IEEE: -0.0 == 0.0, NaN is unequal to everything).
             code := narrow_code(&mut c, e);
-            narrow := imm(&mut c, code != 0);
+            narrow := imm(&mut c, (code != 0).u64());
             return invoke(&mut c, "rt_vec_feq", three(x, y, narrow));
         }
     }
@@ -54337,7 +54623,7 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: u8[]) -> V
     if !array_record_elem(&mut c, elem) && !is_array(&mut c, elem) {
         slot = word_reference(&mut c, slot, elem);
     }
-    ty := reference_type(&mut c, elem, access >= 2);
+    ty := reference_type(&mut c, elem, (access >= 2).u64());
     mut root := place_of(&mut c, xt);
     if (root == 0) && (c.raw == 0) {
         // A temporary plain array (`o![2]`, `make()[2]`) has no drop flag and therefore no
@@ -54357,7 +54643,7 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: u8[]) -> V
     }
     target := member_place(&mut c, root, 0, elem);
     own(&mut c, slot, ty);
-    bind_loan(&mut c, slot, xt, root, access >= 2);
+    bind_loan(&mut c, slot, xt, root, (access >= 2).u64());
     set_target(&mut c, slot, target, slot + 1);
     if (access == 0) && array_read_elem(&mut c, elem) {
         result := array_load_elem(&mut c, slot, elem);
@@ -56568,7 +56854,7 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
     }
     mut more := 0;
     if method != 2 {
-        more = !eat(&mut c, ")");
+        more = (!eat(&mut c, ")")).u64();
     }
     // Two-phase borrows (Rust's): an argument `&mut place` is taken after the other arguments, so
     // they may still read what it will borrow - `f(&mut c, c.pos)`, `g(&mut c, h(&mut c, x))`.
@@ -58836,7 +59122,8 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
         call_direct = true;
     } else {
         get(&mut c, target, "%rax");
-        call_slot_out(&mut c, "call *%rax\n", "a function value");
+        cb_why := callable_edge_why(&mut c, ty);
+        call_slot_out(&mut c, "call *%rax\n", cb_why);
         // What the callable's type bounds, its invocation is proven not to do.
         if ((kind == 20) || (kind == 12)) && ((ty_mode(&mut c, ty) & CALL_BOUNDS) != 0) && (c.fx_cur != 0) {
             last := c.fx_edge_kind.len() - 1;
@@ -61339,7 +61626,7 @@ fn cptr_value(c: &mut C, a: Val, writable: bool) -> Val {
     x := deref(&mut c, a);
     k := ty_kind(&mut c, x.ty);
     if k == 8 {
-        return cptr_record(&mut c, operand, x, writable);
+        return cptr_record(&mut c, operand, x, writable.u64());
     }
     if (k != 2) && (k != 3) && (k != 4) && (k != 5) {
         fail(&mut c, "cptr requires a byte sequence or view");
@@ -61354,8 +61641,8 @@ fn cptr_value(c: &mut C, a: Val, writable: bool) -> Val {
         }
     }
     slot := apply(&mut c, "rt_view_ptr", one(x.t));
-    ty := intern_full(&mut c, 26, 0, writable, u64[]);
-    pointer_borrow(&mut c, slot, ty, operand, x.t, writable);
+    ty := intern_full(&mut c, 26, 0, writable.u64(), u64[]);
+    pointer_borrow(&mut c, slot, ty, operand, x.t, writable.u64());
     return val(slot, ty);
 }
 // `cstr(sequence)` / `sequence.cstr()` is the checked, zero-copy C string view: the bytes must end in
@@ -62019,7 +62306,7 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
         fail(&mut c, "a refinement predicate cannot call a builtin function");
     }
     if (id == 17) || (id == 18) {
-        return print_builtin(&mut c, id == 18);
+        return print_builtin(&mut c, (id == 18).u64());
     }
     if id == 36 {
         // The `format` builtin was removed in round 2: an f-string writes the same text.
@@ -64439,10 +64726,10 @@ fn literal_value(c: &mut C, t: &[u8]) -> u64 {
 // Literal metadata: the token span of the most recent bare literal and its (possibly negated) value.
 fn literal_fits(c: &mut C, ty: u64, value: u64, negative: u64) -> u64 {
     if ty == 0 {
-        return negative == 0;
+        return (negative == 0).u64();
     }
     if is_char(&mut c, ty) {
-        return negative == 0 && value < 1114112 && !((55295 < value) && (value < 57344));
+        return (negative == 0 && value < 1114112 && !((55295 < value) && (value < 57344))).u64();
     }
     bits := ty_arg(&mut c, ty);
     signed := ty_mode(&mut c, ty);
@@ -64457,12 +64744,12 @@ fn literal_fits(c: &mut C, ty: u64, value: u64, negative: u64) -> u64 {
     if signed != 0 {
         half := max / 2;
         if negative != 0 {
-            return (value < half + 2);
+            return (value < half + 2).u64();
         }
-        return (value < half + 1);
+        return (value < half + 1).u64();
     }
     if negative != 0 {
-        return value == 0;
+        return (value == 0).u64();
     }
     return (value < max || value == max).u64();
 }
@@ -64742,7 +65029,7 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             }
         }
         if (ty_kind(&mut c, v.ty) == 7) && (ty_kind(&mut c, expected) == 7) && (ty_mode(&mut c, v.ty) != 0)
-            && (ty_mode(&mut c, expected) == 0) && same_type(&mut c, ty_arg(&mut c, v.ty), ty_arg(&mut c, expected)) {
+            && (ty_mode(&mut c, expected) == 0) && (same_type(&mut c, ty_arg(&mut c, v.ty), ty_arg(&mut c, expected)) != 0) {
             // A `&mut T` where `&T` is wanted is a shared reborrow of it, as in Rust: `count(book)` with
             // `book: &mut Book` and `fn count(b: &Book)`. The value keeps the mutable borrow's loans,
             // which is the stricter of the two.
@@ -64753,7 +65040,7 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             return val(v.t, expected);
         }
         if (ty_kind(&mut c, v.ty) == 27) && (ty_kind(&mut c, expected) == 27) && (ty_mode(&mut c, v.ty) != 0)
-            && (ty_mode(&mut c, expected) == 0) && same_type(&mut c, ty_arg(&mut c, v.ty), ty_arg(&mut c, expected)) {
+            && (ty_mode(&mut c, expected) == 0) && (same_type(&mut c, ty_arg(&mut c, v.ty), ty_arg(&mut c, expected)) != 0) {
             return val(v.t, expected);
         }
         if (ty_kind(&mut c, v.ty) == 7) && (ty_kind(&mut c, expected) == 7) {
@@ -66685,7 +66972,7 @@ fn path_reference(c: &mut C, id: u64, ty: u64, fields: &u8[][], write: u64, at: 
         require_mutable_binding(&mut c, id, 1);
     }
     slot := slot_reference(&mut c, id, ty);
-    out := reference_type(&mut c, ty, write != 0);
+    out := reference_type(&mut c, ty, (write != 0).u64());
     own(&mut c, slot, out);
     bind_loan(&mut c, slot, id, place, write);
     set_target(&mut c, slot, place_of(&mut c, id), slot + 1);
@@ -67469,7 +67756,7 @@ fn closure_literal(c: &mut C) -> Val {
             c.fields.push(Field { name: name.copy(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0 });
             slots.push(r.t);
             types.push(field);
-            borrowed.push(true);
+            borrowed.push(1);
             lent_refs.push(r.ty);
             continue;
         }
@@ -67488,7 +67775,7 @@ fn closure_literal(c: &mut C) -> Val {
             c.fields.push(Field { name: name.copy(), ty: rfield, pred: no_pred(), dflt: no_pred(), vis: 0 });
             slots.push(r.t);
             types.push(rfield);
-            borrowed.push(true);
+            borrowed.push(1);
             lent_refs.push(0);
             continue;
         }
@@ -67502,7 +67789,7 @@ fn closure_literal(c: &mut C) -> Val {
         c.fields.push(Field { name: name.copy(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0 });
         slots.push(id);
         types.push(field);
-        borrowed.push(borrow);
+        borrowed.push(borrow.u64());
         lent_refs.push(0);
     }
     count := 2 + captures.len();
@@ -67782,7 +68069,7 @@ fn whole_slice(c: &mut C, x: Val, write: bool) -> Val {
     result := view_of(&mut c, xt);
     sty := intern_full(&mut c, 27, elem, write.u64(), u64[]);
     own(&mut c, result, sty);
-    view_bonds(&mut c, result, xt, write, false);
+    view_bonds(&mut c, result, xt, write.u64(), false);
     return val(result, sty);
 }
 fn copy_bytes(x: &[u8]) -> u8[] {
@@ -70191,7 +70478,6 @@ fn pattern_loop(
         mut v := expr(&mut c, 0);
         guard_end := c.pos;
         if c.raw == 0 {
-            require_type(&mut c, v.ty, 0);
             strict_condition(&mut c, v.ty);
         }
         cleanup(&mut c, tests);
@@ -70449,7 +70735,7 @@ fn text_method(c: &mut C, xt: u64, xty: u64, name: &[u8]) -> Val {
         expect(&mut c, ",");
         to := text_arg(&mut c);
         expect(&mut c, ")");
-        valid := imm(&mut c, result == 3);
+        valid := imm(&mut c, (result == 3).u64());
         mut args := u64[];
         args.push(xt);
         args.push(from.t);
@@ -72946,7 +73232,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         vend := c.pos;
         expect(&mut c, ")");
         // `v.contains(&x)`, the spelling every other element type uses, compares the value too.
-        if (ty_kind(&mut c, v.ty) == 7) && same_type(&mut c, ty_arg(&mut c, v.ty), elem) {
+        if (ty_kind(&mut c, v.ty) == 7) && (same_type(&mut c, ty_arg(&mut c, v.ty), elem) != 0) {
             v = deref(&mut c, v);
         }
         v = adopt_value(&mut c, v, vstart, vend, elem);
@@ -74385,7 +74671,7 @@ fn finish_type_literal(c: &mut C, ty: u64) -> Val {
         if promote_literal_ok(&mut c, cty) {
             return promoted_literal(&mut c, cty);
         }
-        return collection_literal(&mut c, cty, (cty == 2));
+        return collection_literal(&mut c, cty, (cty == 2).u64());
     }
     slot := apply(&mut c, "rt_new", u64[]);
     own(&mut c, slot, out);
@@ -76029,11 +76315,19 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         // --deny-ambient-host: OS access must be an explicit grant. A module opts in to the
         // ambient `host::` interface by declaring `use host;`; the gated stdlib module
         // (lib/authority.grl) is the recommended route and opts in exactly once.
-        if (same(qmod, "host")) && (c.deny_ambient != 0) && (c.host_optin == 0) {
-            fail(
-                &mut c,
-                "ambient host access is denied: add `use host;` to this module or call the gated authority:: functions (--deny-ambient-host)"
-            );
+        if same(qmod, "host") {
+            if ambient_host_forbidden(&mut c, c.file, c.module.copy()) {
+                fail(
+                    &mut c,
+                    "ambient host access is forbidden by policy (`ambient_host = \"forbid\"` or `--forbid-ambient-host`); pass typed `authority` capabilities instead"
+                );
+            }
+            if (c.deny_ambient != 0) && (c.host_optin == 0) {
+                fail(
+                    &mut c,
+                    "ambient host access is denied: add `use host;` to this module or call the gated authority:: functions (--deny-ambient-host)"
+                );
+            }
         }
         // `Some(value)` and `None` are the only spellings; the core constructors they lower to
         // cannot be named directly.
@@ -77304,7 +77598,7 @@ fn map_key(c: &mut C, keyty: u64) -> Val {
 // '[' has already been consumed. Borrow keys; never turn required lookup into insertion.
 fn map_index(c: &mut C, value: Val, mapty: u64, access: u64) -> Val {
     mode := access == 2;
-    formal := reference_type(&mut c, mapty, mode);
+    formal := reference_type(&mut c, mapty, mode.u64());
     receiver := method_receiver(&mut c, value.t, value.ty, mapty, formal);
     types := type_args(&mut c, mapty);
     keyty := types[0];
@@ -77468,9 +77762,9 @@ fn slice_between(c: &mut C, xt: u64, elem: u64, start: u64, end: u64, write: boo
     args.push(end);
     args.push(imm(&mut c, width));
     result := view_into(&mut c, "rt_vslice_into", args);
-    sty := intern_full(&mut c, 27, elem, write, u64[]);
+    sty := intern_full(&mut c, 27, elem, write.u64(), u64[]);
     own(&mut c, result, sty);
-    view_bonds(&mut c, result, xt, write, false);
+    view_bonds(&mut c, result, xt, write.u64(), false);
     return val(result, sty);
 }
 // A shared slice binding passed by name (`total(rooms)` for `rooms: &[Room]`): a fresh slice of all of
@@ -78111,7 +78405,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
                 release_temporary(&mut c, input);
                 return val(result, elem);
             }
-            ty := reference_type(&mut c, elem, access == 2);
+            ty := reference_type(&mut c, elem, (access == 2).u64());
             slot := byte_slot(&mut c, xt, xty, index, proved, bracket, bstart, bend);
             mut root := place_of(&mut c, xt);
             if (vk == 27) && (c.raw == 0) {
@@ -78122,7 +78416,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             }
             target := member_place(&mut c, root, 0, elem);
             own(&mut c, slot, ty);
-            bind_loan(&mut c, slot, xt, root, access == 2);
+            bind_loan(&mut c, slot, xt, root, (access == 2).u64());
             set_target(&mut c, slot, target, slot + 1);
             return val(slot, ty);
         }
@@ -78156,7 +78450,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             element := narrow_decode(&mut c, code, unit);
             return val(element, elem);
         }
-        ty := reference_type(&mut c, elem, access == 2);
+        ty := reference_type(&mut c, elem, (access == 2).u64());
         width := flat_bytes(&mut c, elem);
         mut slot := 0;
         if width != 0 {
@@ -78184,7 +78478,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         }
         target := member_place(&mut c, root, 0, elem);
         own(&mut c, slot, ty);
-        bind_loan(&mut c, slot, xt, root, access == 2);
+        bind_loan(&mut c, slot, xt, root, (access == 2).u64());
         set_target(&mut c, slot, target, slot + 1);
         ek := ty_kind(&mut c, elem);
         // A read of a one-word plain element is the value: numbers, and the C words - a handle, a
@@ -78241,7 +78535,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         require_type(&mut c, bound.ty, 0);
         expect(&mut c, "]");
         elem := int_type(&mut c, 8, 0);
-        ty := reference_type(&mut c, elem, access == 2);
+        ty := reference_type(&mut c, elem, (access == 2).u64());
         bend := c.pos - 1;
         proved := pv_index_ok(&mut c, bracket, bstart, bend, input);
         slot := byte_slot(&mut c, x.t, x.ty, bound.t, proved, bracket, bstart, bend);
@@ -78254,7 +78548,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         }
         target := member_place(&mut c, root, 0, elem);
         own(&mut c, slot, ty);
-        bind_loan(&mut c, slot, x.t, root, access == 2);
+        bind_loan(&mut c, slot, x.t, root, (access == 2).u64());
         set_target(&mut c, slot, target, slot + 1);
         return val(slot, ty);
     }
@@ -79026,10 +79320,10 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 // Short-circuit: the right operand runs only when needed (frames start zeroed, so
                                 // cleanup flags of skipped temporaries stay clear).
                                 if c.raw == 0 {
-                                    if !(is_bool(&mut c, ty) || ty == 0) {
+                                    if !is_bool(&mut c, ty) {
                                         fail(
                                             &mut c,
-                                            "&& and || need bool (or u64) operands"
+                                            "&& and || need bool operands"
                                         );
                                     }
                                 }
@@ -79045,7 +79339,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                     result = fresh(&mut c);
                                     short = label(&mut c);
                                 } else {
-                                    result = imm(&mut c, k == 274);
+                                    result = imm(&mut c, (k == 274).u64());
                                     zero = imm(&mut c, 0);
                                 }
                                 done := label(&mut c);
@@ -79084,10 +79378,10 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 }
                                 rt := right.ty;
                                 if c.raw == 0 {
-                                    if !(is_bool(&mut c, rt) || rt == 0) {
+                                    if !is_bool(&mut c, rt) {
                                         fail(
                                             &mut c,
-                                            "&& and || need bool (or u64) operands"
+                                            "&& and || need bool operands"
                                         );
                                     }
                                 }
@@ -79444,7 +79738,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                     || ty_kind(&mut c, ty) == 27
                                     || ty_kind(&mut c, ty) == 23
                                     || ty_kind(&mut c, ty) == 32)
-                                && comparable_sequences(&mut c, ty, rty) {
+                                && (comparable_sequences(&mut c, ty, rty) != 0) {
                                 // Structural equality of records (field by field) and of vectors and
                                 // slices (length, then element by element).
                                 eqv := structural_eq(&mut c, snap, right.t, ty, 0);
@@ -79573,13 +79867,15 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                                         "a handle is a foreign token: pass it, store it in a field, or compare it with == / != against a handle of the same type; it has no arithmetic, ordering or size"
                                                     );
                                                 }
-                                                if c.raw == 0 {
-                                                    require_type(&mut c, ty, 0);
-                                                    require_type(&mut c, rty, 0);
-                                                    strict_bool_check(&mut c, k, ty, rty, rstart - 1);
-                                                }
                                                 both := is_bool(&mut c, ty)
                                                     && is_bool(&mut c, rty);
+                                                if c.raw == 0 {
+                                                    strict_bool_check(&mut c, k, ty, rty, rstart - 1);
+                                                    if !both {
+                                                        require_type(&mut c, ty, 0);
+                                                        require_type(&mut c, rty, 0);
+                                                    }
+                                                }
                                                 if ((k == 45) || (k == 43) || (k == 42)) && (c.raw == 0) {
                                                     pv_arith_proof(&mut c, k, lstart, rstart, rend);
                                                 } else if (k == 47) || (k == 37) {
@@ -82647,7 +82943,6 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
             ctests := c.resources.len();
             g := expr(&mut c, 3);
             if c.raw == 0 {
-                require_type(&mut c, g.ty, 0);
                 strict_condition(&mut c, g.ty);
             }
             cleanup(&mut c, ctests);
@@ -83170,7 +83465,6 @@ fn if_value(c: &mut C, hint: u64, hint_at: u64, into: u64) -> Val {
     mut v := expr(&mut c, 0);
     cond_end := c.pos;
     if c.raw == 0 {
-        require_type(&mut c, v.ty, 0);
         strict_condition(&mut c, v.ty);
     }
     cleanup(&mut c, tests);
@@ -83689,7 +83983,7 @@ fn scalar_match(c: &mut C, s: Val, term: u8[], scrut_at: u64) {
             guard_at := c.pos;
             g := expr(&mut c, 0);
             guard_end := c.pos;
-            if !(is_bool(&mut c, g.ty) || g.ty == 0) {
+            if (c.raw == 0) && !is_bool(&mut c, g.ty) {
                 fail(&mut c, "match guard must be a bool");
             }
             cleanup(&mut c, tests);
@@ -84795,9 +85089,6 @@ fn statement_body(c: &mut C) {
                     v = borrow_dyn(&mut c, v, ty);
                 }
                 if c.raw == 0 {
-                    if (ty == 0) && is_bool(&mut c, v.ty) {
-                        fail(&mut c, "type mismatch");
-                    }
                     require_type(&mut c, v.ty, ty);
                 }
                 lent := lent_rebinding(&mut c, vstart, vend);
@@ -84850,7 +85141,7 @@ fn statement_body(c: &mut C) {
                 if !copy {
                     flag = imm(&mut c, 0) + 1;
                 }
-                place := ownership::root(&mut c.check, copy, live);
+                place := ownership::root(&mut c.check, copy.u64(), live);
                 c
                     .resources
                     .push(
@@ -85076,7 +85367,7 @@ fn statement_body(c: &mut C) {
         mut bytewise := 0;
         // An array loop is an index loop to the constant N: no iterator, no length load.
         mut arrty := 0;
-        if (c.raw == 0) && (v.ty != 0) && !is_bool(&mut c, v.ty) {
+        if (c.raw == 0) && (v.ty != 0) {
             x := deref(&mut c, val(v.t, v.ty));
             k := ty_kind(&mut c, x.ty);
             if is_array(&mut c, x.ty) {
@@ -85703,7 +85994,6 @@ fn statement_body(c: &mut C) {
         mut v := expr(&mut c, 0);
         cond_end := c.pos;
         if c.raw == 0 {
-            require_type(&mut c, v.ty, 0);
             strict_condition(&mut c, v.ty);
         }
         cleanup(&mut c, tests);
@@ -85796,7 +86086,7 @@ fn statement_body(c: &mut C) {
         mut v := expr(&mut c, 0);
         at_end := c.pos;
         if c.raw == 0 {
-            require_type(&mut c, v.ty, 0);
+            strict_condition(&mut c, v.ty);
         }
         expect(&mut c, ")");
         expect(&mut c, ";");
@@ -86946,7 +87236,7 @@ fn text_match(c: &mut C, s: Val, scrut_at: u64) {
         if eat(&mut c, "if") {
             tests := c.resources.len();
             g := expr(&mut c, 0);
-            if !(is_bool(&mut c, g.ty) || g.ty == 0) {
+            if (c.raw == 0) && !is_bool(&mut c, g.ty) {
                 fail(&mut c, "match guard must be a bool");
             }
             cleanup(&mut c, tests);
@@ -87108,7 +87398,7 @@ fn arm_guard(c: &mut C, next: u64, before: &ownership::State) -> ownership::Stat
 fn arm_guard_release(c: &mut C, next: u64, before: &ownership::State, payloads: u64) -> ownership::State {
     tests := c.resources.len();
     g := expr(&mut c, 0);
-    if !(is_bool(&mut c, g.ty) || g.ty == 0) {
+    if (c.raw == 0) && !is_bool(&mut c, g.ty) {
         fail(&mut c, "match guard must be a bool");
     }
     cleanup(&mut c, tests);
@@ -88958,7 +89248,11 @@ fn emit_drops(c: &mut C) {
                         fx_edge(&mut c, drop_ref_name(&mut c, env), 0);
                     } else {
                         fx_edge(&mut c, "", cleanup_edge_bits(ty_mode(&mut c, ty)));
-                        fx_why(&mut c, "the cleanup of an owned callable whose type does not bound it");
+                        if (ty_mode(&mut c, ty) & CALL_BOUNDS) != 0 {
+                            fx_why(&mut c, "the cleanup of an owned callable whose type does not bound it (explicit callable bounds suppress automatic propagation of enclosing effect claims; include `drop(...)` in the callable type)");
+                        } else {
+                            fx_why(&mut c, "the cleanup of an owned callable whose type does not bound it");
+                        }
                     }
                     o(&mut c, "movq %r12,%rdi\nmovq 8(%r12),%rax\n");
                     call_dispatch_out(&mut c, "call *%rax\n");
@@ -93903,6 +94197,8 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         if c.fx_body[kk] == 0 {
             c.fx_row[kk] = 1;
             c.fx_row_status[kk] = summary.status;
+            c.fx_mod[kk] = c.funcs[index].module.copy();
+            c.fx_user_decl[kk] = 1;
             c.fx_det[kk] = summary.det;
             c.fx_own_alloc[kk] = summary.alloc;
             c.fx_own_panic[kk] = summary.panic;
@@ -95269,7 +95565,7 @@ fn iface_diff_cap_bits_list() -> u64[] {
 }
 // The semver-visible effect comparison: widening a computed fact is breaking; narrowing is
 // additive; removing a declared promise is breaking; adding one is additive.
-fn iface_diff_compare(old: &IfaceDiffUnit, new: &IfaceDiffUnit, module: &[u8], text: &mut u8[],
+fn iface_diff_compare(old: &IfaceDiffUnit, new: &IfaceDiffUnit, module: &[u8], declared_only: bool, text: &mut u8[],
                       rows: &mut u8[][], nbreak: &mut u64, nadd: &mut u64) {
     decl := old.key.copy();
     if !same(old.kind, new.kind) {
@@ -95345,7 +95641,7 @@ fn iface_diff_compare(old: &IfaceDiffUnit, new: &IfaceDiffUnit, module: &[u8], t
             if (widened & b) != 0 {
                 mut detail := iface_diff_effect_name(b);
                 push_bytes(&mut detail, if old.comp_det != 0 && new.comp_det != 0 { " nondeterministic" } else { " 0 -> 1" });
-                iface_diff_report(module, &decl, "computed", true, detail, text, rows, nbreak, nadd);
+                iface_diff_report(module, &decl, "computed", !declared_only, detail, text, rows, nbreak, nadd);
             } else if (narrowed & b) != 0 {
                 mut detail := iface_diff_effect_name(b);
                 push_bytes(&mut detail, if old.comp_det != 0 && new.comp_det != 0 { " nondeterministic" } else { " 1 -> 0" });
@@ -95357,7 +95653,7 @@ fn iface_diff_compare(old: &IfaceDiffUnit, new: &IfaceDiffUnit, module: &[u8], t
             push_bytes(&mut detail, fx_summary_status_word(old.comp_status));
             push_bytes(&mut detail, " -> ");
             push_bytes(&mut detail, fx_summary_status_word(new.comp_status));
-            iface_diff_report(module, &decl, "computed", new.comp_status == FX_SUM_UNKNOWN, detail, text, rows, nbreak, nadd);
+            iface_diff_report(module, &decl, "computed", !declared_only && (new.comp_status == FX_SUM_UNKNOWN), detail, text, rows, nbreak, nadd);
         }
     }
     if !same(old.body, new.body) && old.body.len() != 0 && new.body.len() != 0 {
@@ -95405,7 +95701,7 @@ fn iface_diff_run(c: &mut C, old_path: &[u8], new_path: &[u8], jsonout: bool) ->
             iface_diff_report(module, old.key, "removed", true, copy_bytes("declaration removed"), &mut text, &mut rows, &mut nbreak, &mut nadd);
             continue;
         }
-        iface_diff_compare(old, &new_units[j - 1], module, &mut text, &mut rows, &mut nbreak, &mut nadd);
+        iface_diff_compare(old, &new_units[j - 1], module, c.iface_diff_declared != 0, &mut text, &mut rows, &mut nbreak, &mut nadd);
     }
     for i in new_units.len() {
         if iface_diff_find(&old_units, new_units[i].key) == 0 {
@@ -97453,6 +97749,7 @@ pub fn main() -> u64 {
         none_start: 0,
         none_end: 0,
         deny_ambient: 0,
+        forbid_ambient: 0,
         host_optin: 0,
         host_modules: u8[][],
         use_from: u8[][],
@@ -97497,11 +97794,13 @@ pub fn main() -> u64 {
         iface_roundtrip: u8[],
         iface_diff_old: u8[],
         iface_diff_new: u8[],
+        iface_diff_declared: 0,
         iface_list: IModule[],
         iface_loaded: u8[][],
         iface_loaded_path: u8[][],
         iface_loaded_bytes: u8[][],
         mod_roots: u8[][],
+        std_roots: u8[][],
         mod_names: u8[][],
         mod_files: u8[][],
         mod_base_names: u8[][],
@@ -97526,6 +97825,8 @@ pub fn main() -> u64 {
         fx_sym_keys: u64[],
         fx_row: u64[],
         fx_row_status: u64[],
+        fx_mod: u8[][],
+        fx_user_decl: u64[],
         iface_out_file: u8[][],
         iface_out_text: u8[][],
         iface_out_module: u8[][],
@@ -97898,6 +98199,12 @@ pub fn main() -> u64 {
             }
             c.reported.push(copy_bytes(host::arg(offset + 2)));
             offset += 2;
+        } else if same(option, "--forbid-ambient-host") {
+            c.forbid_ambient = 1;
+            offset += 1;
+        } else if same(option, "--declared-only") {
+            c.iface_diff_declared = 1;
+            offset += 1;
         } else if same(option, "--deny-ambient-host") || same(option, "--split") {
             // --split: one assembly file per module. OUT.s is replaced by OUT.NNN.module.s files,
             // and OUT.parts lists them in link order for the driver.
@@ -97982,6 +98289,14 @@ pub fn main() -> u64 {
                 fail_option(&mut c, "--module-root needs a directory");
             }
             c.mod_roots.push(copy_bytes(host::arg(offset + 2)));
+            offset += 2;
+        } else if same(option, "--std-root") {
+            if argc < offset + 3 {
+                fail_option(&mut c, "--std-root needs a directory");
+            }
+            sdir := host::arg(offset + 2);
+            c.std_roots.push(sdir.copy());
+            mod_add_root(&mut c, sdir);
             offset += 2;
         } else if same(option, "--print-inputs") {
             // Internal, for the driver: write the inputs this run would read - the command line's

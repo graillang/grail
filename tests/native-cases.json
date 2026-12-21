@@ -2761,7 +2761,7 @@
     "name": "f64-condition-rejected",
     "source": "fn main(){x:=1.5;if x{}}",
     "reject": true,
-    "diagnostic": "type mismatch"
+    "diagnostic": "a condition must be a bool"
   },
   {
     "name": "f64-literal-overflow-rejected",
@@ -5609,7 +5609,7 @@
     "name": "compile-error-does-not-abort",
     "source": "fn ok(x: u64) -> bool { return x > 1; }\nfn main() { if ok!(3) { println(\"y\"); } }\n",
     "reject": true,
-    "diagnostic": "type mismatch"
+    "diagnostic": "a condition must be a bool"
   },
   {
     "name": "for-owned-elements",
@@ -18601,7 +18601,7 @@
   },
   {
     "name": "fx-once-transfer-all-returns",
-    "source": "use sync;\nuse host;\nstruct Slow {\n    n: u64\n}\nimpl Drop for Slow {\n    fn drop(&mut self) {\n        host::sleep_ms(1);\n        println(\"drop\");\n    }\n}\nfn under<R: Owned + linear>(m: &Mutex<u64>, f: FnOnce<no_block>(&mut u64) -> R) -> R {\n    m.lock(f)\n}\nfn main() {\n    m := Mutex::new(2);\n    s := Slow { n: 3 };\n    result := under(&m, [move s] |v| -> Slow {\n        if v.* == 2 { return s; }\n        s\n    });\n    println(result.n);\n}\n",
+    "source": "use sync;\nuse host;\nstruct Slow {\n    n: u64\n}\nimpl Drop for Slow {\n    fn drop(&mut self) {\n        host::sleep_ms(1);\n        println(\"drop\");\n    }\n}\nfn under<R: Owned + linear>(m: &Mutex<u64>, f: FnOnce<no_block, no_suspend>(&mut u64) -> R) -> R {\n    m.lock(f)\n}\nfn main() {\n    m := Mutex::new(2);\n    s := Slow { n: 3 };\n    result := under(&m, [move s] |v| -> Slow {\n        if v.* == 2 { return s; }\n        s\n    });\n    println(result.n);\n}\n",
     "modules": [
       "lib/sync.grl",
       "lib/time.grl"
@@ -18620,7 +18620,7 @@
   },
   {
     "name": "fx-once-reusable-read-after-unlock",
-    "source": "use sync;\nuse host;\n\nstruct Probe<a> {\n    m: &a sync::RwLock<u64>,\n    n: u64\n}\nimpl<a> Drop for Probe<a> {\n    fn drop(&mut self) {\n        host::sleep_ms(1);\n        println(self.m.try_write(|v| v.*).is_some());\n    }\n}\nfn main() {\n    m := sync::RwLock::new(2);\n    p := Probe { m: &m, n: 3 };\n    n := m.read([move p] |v| {\n        p.n\n    });\n    println(n);\n    println(m.try_write(|v| v.*).is_some());\n}\n",
+    "source": "use sync;\nuse host;\n\nstruct Probe<a> {\n    m: &a sync::RwLock<u64>,\n    n: u64\n}\nimpl<a> Drop for Probe<a> {\n    fn drop(&mut self) {\n        host::sleep_ms(1);\n        println(self.m.try_write(|v| v.*).is_some());\n    }\n}\nfn read_reusable<T, R: Owned + linear>(m: &sync::RwLock<T>, f: Fn<no_block, no_suspend>(&T) -> R) -> R {\n    m.read(|v| f(v))\n}\nfn main() {\n    m := sync::RwLock::new(2);\n    p := Probe { m: &m, n: 3 };\n    n := read_reusable(&m, [move p] |v| {\n        p.n\n    });\n    println(n);\n    println(m.try_write(|v| v.*).is_some());\n}\n",
     "modules": [
       "lib/sync.grl",
       "lib/time.grl"
@@ -24082,7 +24082,7 @@
   },
   {
     "name": "closure-owned-through-lock-runs",
-    "source": "use sync;\nstruct Spec { body: ^Fn<Owned, Share, no_block, drop(no_block)>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run(b: &mut Box, i: u64) -> u64 { return (b.jobs[i].body)(10); }\nfn add(m: &Mutex<Box>, f: Fn<keep, Owned, Share, no_block, drop(no_block)>(u64) -> u64) { spec := Spec{body: f};\n    m.lock([move spec] |b| keep(b, spec)); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    add(m, |x: u64| -> u64 { return x + 1; });\n    q := p.*;\n    add(m, [copy q] |x: u64| -> u64 { return x + q; });\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock(|v| run(v, 0)));\n    println(m.lock(|v| run(v, 1)));\n}\n",
+    "source": "use sync;\nstruct Spec { body: ^Fn<Owned, Share, no_block, no_suspend, drop(no_block, no_suspend)>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run(b: &mut Box, i: u64) -> u64 { return (b.jobs[i].body)(10); }\nfn add(m: &Mutex<Box>, f: Fn<keep, Owned, Share, no_block, no_suspend, drop(no_block, no_suspend)>(u64) -> u64) { spec := Spec{body: f};\n    m.lock([move spec] |b| keep(b, spec)); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    add(m, |x: u64| -> u64 { return x + 1; });\n    q := p.*;\n    add(m, [copy q] |x: u64| -> u64 { return x + q; });\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock(|v| run(v, 0)));\n    println(m.lock(|v| run(v, 1)));\n}\n",
     "modules": [
       "lib/sync.grl"
     ],
@@ -24091,7 +24091,7 @@
   },
   {
     "name": "closure-owned-field-reference-param-through-lock",
-    "source": "use sync;\nstruct T { x: u64 }\nunsafe struct Spec: Send, Share { body: ^Fn<Owned, Share, no_block, drop(no_block)>((&T), u64) -> u64, deps: u64[] }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run0(b: &mut Box, x: u64) -> u64 { return (b.jobs[0].body)(&T{x: x}, b.jobs[0].deps.len()); }\nfn store(m: &Mutex<Box>, f: Fn<keep, Owned, Share, no_block, drop(no_block)>((&T), u64) -> u64) -> u64 {\n    spec := Spec{body: f, deps: u64[1, 2]};\n    return m.lock([move spec] |b| keep(b, spec));\n}\nfn main() {\n    m := Mutex::new(Box{jobs: Spec[]});\n    println(store(&m, |t: &T, k: u64| -> u64 { return t.x * k; }));\n    println(m.lock(|v| run0(v, 7)));\n}\n",
+    "source": "use sync;\nstruct T { x: u64 }\nunsafe struct Spec: Send, Share { body: ^Fn<Owned, Share, no_block, no_suspend, drop(no_block, no_suspend)>((&T), u64) -> u64, deps: u64[] }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run0(b: &mut Box, x: u64) -> u64 { return (b.jobs[0].body)(&T{x: x}, b.jobs[0].deps.len()); }\nfn store(m: &Mutex<Box>, f: Fn<keep, Owned, Share, no_block, no_suspend, drop(no_block, no_suspend)>((&T), u64) -> u64) -> u64 {\n    spec := Spec{body: f, deps: u64[1, 2]};\n    return m.lock([move spec] |b| keep(b, spec));\n}\nfn main() {\n    m := Mutex::new(Box{jobs: Spec[]});\n    println(store(&m, |t: &T, k: u64| -> u64 { return t.x * k; }));\n    println(m.lock(|v| run0(v, 7)));\n}\n",
     "modules": [
       "lib/sync.grl"
     ],
@@ -24100,7 +24100,7 @@
   },
   {
     "name": "closure-record-built-at-literal-through-lock-runs",
-    "source": "use sync;\nstruct Spec { body: ^Fn<Share, no_block, drop(no_block)>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run0(b: &mut Box, x: u64) -> u64 { return (b.jobs[0].body)(x); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    q := p.*;\n    spec := Spec{body: [copy q] |x: u64| -> u64 { return x + q; }};\n    m.lock([move spec] |b| keep(b, spec));\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock(|v| run0(v, 1)));\n}\n",
+    "source": "use sync;\nstruct Spec { body: ^Fn<Share, no_block, no_suspend, drop(no_block, no_suspend)>(u64) -> u64 }\nstruct Box { jobs: Spec[] }\nfn keep(b: &mut Box, s: Spec) -> u64 { b.jobs.push(s); return 0; }\nfn run0(b: &mut Box, x: u64) -> u64 { return (b.jobs[0].body)(x); }\nfn submit(m: &Mutex<Box>, p: &u64) {\n    q := p.*;\n    spec := Spec{body: [copy q] |x: u64| -> u64 { return x + q; }};\n    m.lock([move spec] |b| keep(b, spec));\n}\nfn main() {\n    k := 5;\n    m := Mutex::new(Box{jobs: Spec[]});\n    submit(&m, &k);\n    println(m.lock(|v| run0(v, 1)));\n}\n",
     "modules": [
       "lib/sync.grl"
     ],
@@ -28561,12 +28561,12 @@
     "note": "G4: a function value without the `fn<no_block>` bound cannot be a lock callback; the bounded parameter can.",
     "source": "use sync;\nfn bump(v: &mut u64, n: u64) -> u64 { v.* += n; v.* }\nfn go(m: &Mutex<u64>, f: fn(&mut u64, u64) -> u64) -> u64 { return m.lock(|v| f(v, 1)); }\nfn main() { m := Mutex::new(1); println(go(&m, bump)); }\n",
     "reject": true,
-    "diagnostic": "the callable type it becomes requires `Fn<no_block>`"
+    "diagnostic": "the callable type it becomes requires `Fn<no_block, no_suspend>`"
   },
   {
     "name": "lock-callback-bounded-value-runs",
     "note": "G4: a `fn<no_block>` value is a lock callback, proven where the named function is passed.",
-    "source": "use sync;\nfn bump(v: &mut u64, n: u64) -> u64 { v.* += n; v.* }\nfn go(m: &Mutex<u64>, f: fn<no_block>(&mut u64, u64) -> u64) -> u64 { return m.lock(|v| f(v, 1)); }\nfn main() { m := Mutex::new(1); println(go(&m, bump)); }\n",
+    "source": "use sync;\nfn bump(v: &mut u64, n: u64) -> u64 { v.* += n; v.* }\nfn go(m: &Mutex<u64>, f: fn<no_block, no_suspend>(&mut u64, u64) -> u64) -> u64 { return m.lock(|v| f(v, 1)); }\nfn main() { m := Mutex::new(1); println(go(&m, bump)); }\n",
     "stdout": "2\n"
   },
   {
@@ -29025,26 +29025,26 @@
   },
   {
     "name": "no-host-allow-authority-grant",
-    "source": "use authority;\n$no_host fn check_grant(a: &authority::Authority) -> bool {\n    a.can_read() && !a.can_write()\n}\nfn main(root: authority::Root) {\n    a := root.open_read(\".\").expect(\"open\");\n    println(\"{}\", check_grant(&a));\n}\n",
+    "source": "use authority;\n$no_host fn check_grant(a: &authority::DirRead) -> bool {\n    a.root().len() == 0\n}\nfn main(root: authority::Root) {\n    a := root.open_read(\".\").expect(\"open\");\n    println(\"{}\", check_grant(&a));\n}\n",
     "stdout": "true\n"
   },
   {
     "name": "no-host-reject-transitive-host",
     "source": "use host;\nfn leak() -> u64 {\n    host::env(\"PATH\").len()\n}\n$no_host fn sandboxed() -> u64 {\n    leak()\n}\nfn main() {\n    println(\"{}\", sandboxed());\n}\n",
     "reject": true,
-    "diagnostic": "`$no_host` function `sandboxed` performs ambient host I/O"
+    "diagnostic": "`$no_host` function `sandboxed` performs unmediated ambient host I/O"
   },
   {
     "name": "no-host-reject-untrusted-extern-c",
     "source": "extern \"C\" fn getpid() -> i32;\n$no_host fn sandboxed() -> i32 {\n    unsafe { getpid() }\n}\nfn main() {\n    println(\"{}\", sandboxed());\n}\n",
     "reject": true,
-    "diagnostic": "`$no_host` function `sandboxed` performs ambient host I/O"
+    "diagnostic": "`$no_host` function `sandboxed` performs unmediated ambient host I/O"
   },
   {
     "name": "no-host-reject-host-closure",
     "source": "use host;\n$no_host fn apply(f: Fn() -> u64) -> u64 {\n    f()\n}\nfn main() {\n    println(\"{}\", apply(|| host::env(\"PATH\").len()));\n}\n",
     "reject": true,
-    "diagnostic": "callable property `effect` is not satisfied: calling it may perform ambient host I/O"
+    "diagnostic": "callable property `effect` is not satisfied: calling it may perform unmediated ambient host I/O"
   },
   {
     "name": "iter-default-custom-adapters",
@@ -31594,5 +31594,129 @@
     "source": "use pool;\nfn add_idx(i: u64) -> u64 { i + 10 }\nfn add2(a: u64, b: u64) -> u64 { a + b }\nfn main() { println(pool::reduce(5, 2, 0, add_idx, add2)); }\n",
     "reject": true,
     "diagnostic": "does not meet the callable bound"
+  },
+  {
+    "name": "m8-strict-bool-return-u64-rejected",
+    "source": "fn f() -> u64 { return true; }\nfn main() { println(f()); }\n",
+    "reject": true,
+    "diagnostic": "expected `u64`, found `bool`"
+  },
+  {
+    "name": "m8-strict-bool-arg-u64-rejected",
+    "source": "fn f(x: u64) -> u64 { x }\nfn main() { println(f(true)); }\n",
+    "reject": true,
+    "diagnostic": "expected `u64`, found `bool`"
+  },
+  {
+    "name": "m8-strict-bool-assign-u64-rejected",
+    "source": "fn main() { mut x: u64 = 0; x = true; println(x); }\n",
+    "reject": true,
+    "diagnostic": "expected `u64`, found `bool`"
+  },
+  {
+    "name": "m8-strict-bool-and-u64-rejected",
+    "source": "fn main() { if 1 && 2 { println(1); } }\n",
+    "reject": true,
+    "diagnostic": "&& and || need bool operands"
+  },
+  {
+    "name": "m8-strict-bool-or-u64-rejected",
+    "source": "fn main() { if 0 || 1 { println(1); } }\n",
+    "reject": true,
+    "diagnostic": "&& and || need bool operands"
+  },
+  {
+    "name": "m8-strict-bool-assert-u64-rejected",
+    "source": "fn main() { assert(1); }\n",
+    "reject": true,
+    "diagnostic": "a condition must be a bool"
+  },
+  {
+    "name": "m8-strict-bool-match-guard-u64-rejected",
+    "source": "fn main() { match 1 { x if x => println(x), _ => {} } }\n",
+    "reject": true,
+    "diagnostic": "match guard must be a bool"
+  },
+  {
+    "name": "m8-strict-bool-for-in-bool-rejected",
+    "source": "fn main() { for i in true { println(i); } }\n",
+    "reject": true,
+    "diagnostic": "expected `u64`, found `bool`"
+  },
+  {
+    "name": "m8-strict-bool-explicit-u64-ok",
+    "source": "fn f(b: bool) -> u64 { b.u64() }\nfn main() { assert(true && !false); println(f(true) + f(false)); }\n",
+    "stdout": "1\n"
+  },
+  {
+    "name": "m8-callable-suppressed-invoke-diag",
+    "source": "$no_alloc fn run(f: Fn<no_block>() -> u64) -> u64 { f() }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "write `Fn<no_alloc, no_block, drop(no_alloc)>() -> u64`"
+  },
+  {
+    "name": "m8-callable-suppressed-drop-diag",
+    "source": "$no_alloc fn run(f: Fn<no_alloc>() -> u64) -> u64 { f() }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "explicit callable bounds suppress automatic propagation of enclosing effect claims; include `drop(...)`"
+  },
+  {
+    "name": "m8-callable-discard-drop-only-ok",
+    "source": "$no_alloc fn discard(f: Fn<drop(no_alloc)>() -> u64) -> u64 { 0 }\nfn main() { println(discard(|| { mut v := u64[]; v.push(1); v.len() })); }\n",
+    "stdout": "0\n"
+  },
+  {
+    "name": "m8-callable-fnonce-call-vs-discard",
+    "source": "$no_alloc fn maybe(go: bool, f: FnOnce() -> u64) -> u64 { if go { f() } else { 0 } }\nfn main() { println(maybe(true, || 7) + maybe(false, || 9)); }\n",
+    "stdout": "7\n"
+  },
+  {
+    "name": "m8-sync-lock-reject-suspend",
+    "source": "use sync;\nuse host;\nfn main() { m := Mutex::new(1); m.lock(|v| { host::yield_now(); v.* += 1; }); }\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "calling it may suspend its task: closure -> host::yield_now"
+  },
+  {
+    "name": "m8-sync-rwlock-read-reject-suspend",
+    "source": "use sync;\nuse host;\nfn main() { rw := sync::RwLock::new(1); rw.read(|v| { host::yield_now(); v.* }); }\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "calling it may suspend its task: closure -> host::yield_now"
+  },
+  {
+    "name": "m8-sync-lock-pair-reject-suspend",
+    "source": "use sync;\nuse host;\nfn main() { a := Mutex::new(1); b := Mutex::new(2); sync::lock_pair(&a, &b, |x, y| { host::yield_now(); x.* + y.* }); }\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "calling it may suspend its task: closure -> host::yield_now"
+  },
+  {
+    "name": "m8-sync-cond-wait-reject-suspend",
+    "source": "use sync;\nuse host;\nfn main() { m := Mutex::new(1); c := sync::Condition::new(); c.wait(&m, |v| v.* == 1, |v| { host::yield_now(); v.* }).ignore(); }\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "reject": true,
+    "diagnostic": "calling it may suspend its task: closure -> host::yield_now"
+  },
+  {
+    "name": "m8-sync-may-suspend-and-fnonce-ok",
+    "source": "use sync;\nuse host;\nfn take_vec(v: u64[]) -> u64 { v.len() }\nfn main() {\n    a := Mutex::new(1);\n    b := Mutex::new(2);\n    a.lock_may_suspend(|v| { host::yield_now(); v.* += 1; });\n    pair_sum := sync::lock_pair_may_suspend(&a, &b, |x, y| { host::yield_now(); x.* + y.* });\n    rw := sync::RwLock::new(10);\n    v1 := u64[1, 2, 3];\n    r1 := rw.read([move v1] |v| v.* + take_vec(v1));\n    r2 := rw.read_may_suspend(|v| { host::yield_now(); v.* });\n    sem := sync::Semaphore::new(1);\n    v2 := u64[4, 5];\n    s1 := sem.acquire(1, [move v2] || take_vec(v2)).expect(\"sem\");\n    once := sync::Once<u64[]>::new();\n    v3 := u64[7, 8, 9, 10];\n    o1 := once.get_or_init([move v3] || v3).expect(\"once\").len();\n    println(pair_sum + r1 + r2 + s1 + o1);\n}\n",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "stdout": "33\n"
   }
 ]

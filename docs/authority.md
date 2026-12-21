@@ -7,44 +7,43 @@ argument count check. Programs that need neither can still use `fn main()`.
 ```grl
 use authority;
 
-$no_host fn report(files: &authority::Authority) {
+$no_host fn report(files: &authority::DirRead) {
     data := files.read_file("q3.txt").expect("read report");
     println(data.len());
 }
 
 fn main(root: authority::Root) {
     data := root.open("/data").expect("grant");
-    reports := data.attenuate("reports", true, false).expect("read-only reports");
+    reports := data.subdir("reports").expect("reports dir").read_only();
     report(&reports);
 }
 ```
 
 Startup supplies one move-only `Root`. It has no public constructor. Calling `main` yourself
 still requires a value. Only pass `Root` to code you trust with **all** the grants below.
-Other functions should take a grant or a handle. The old free forwarding functions and static
-`Authority` constructors are gone, with or without `--deny-ambient-host`.
+Other functions should take the specific typed grant or handle they need. Each grant domain is
+a distinct nominal struct with private fields, so wrong-domain calls (such as
+`root.env().read_file(...)` or `dir_read.write_file(...)`) fail at **compile time**.
 
-| Method on Root | Grant | Methods on that grant |
+| Method on Root | Return type | Methods on that grant |
 | --- | --- | --- |
-| `root.open_read(path)` | read files under `path` | `read_file`, `exists`, `list_dir` |
-| `root.open_write(path)` | write under `path` | `write_file`, `mkdir`, `remove_file` |
-| `root.open(path)` | both | all the file methods |
-| `root.process()` | spawn processes | `spawn`, `spawn_with` |
-| `root.sockets()` | open TCP connections and listeners | `connect`, `listen` |
-| `root.env()` | read environment variables | `env_var`, `environment` |
+| `root.open_read(path)` | `Error!DirRead` | `root`, `subdir`, `read_file`, `exists`, `list_dir` |
+| `root.open_write(path)` | `Error!DirWrite` | `root`, `subdir`, `write_file`, `mkdir`, `remove_file` |
+| `root.open(path)` | `Error!Dir` | `root`, `subdir`, `read_only`, `write_only`, and all file methods |
+| `root.process()` | `Proc` | `spawn`, `spawn_with` |
+| `root.sockets()` | `Net` | `connect`, `listen` |
+| `root.env()` | `Env` | `env_var`, `environment` |
 
-File grants return `authority::Error!authority::Authority`; an empty path is `EmptyRoot`.
-The other three constructors return `authority::Authority` directly. `can_read`, `can_write`,
-`can_spawn`, `can_connect` and `can_env` report the grant's rights, and `root()` returns a
-copy of the normalized path. A missing permission or path escape is `Denied`, distinct from
-`Io(io::Error)`; `show()` describes the error.
+Directory constructors return `authority::Error!DirRead` / `DirWrite` / `Dir`; an empty path is
+`EmptyRoot`, and a path escape is `Denied`, distinct from `Io(io::Error)` (`show()` describes the
+error). `Proc`, `Net`, and `Env` are returned directly.
 
 ## Delegating less authority
 
-`a.attenuate(path, read, write)` derives a file grant. The path must be contained by `a`
-and the requested rights must be a nonempty subset of its file rights. The parent is unchanged.
-Use `a.subdir(path)` to keep the same rights, or `a.read_only()` / `a.write_only()` to keep
-the same root. A socket, environment or process grant cannot be turned into a file grant.
+`dir.subdir(path)` narrows a directory grant (`Dir`, `DirRead`, or `DirWrite`) dynamically: the
+resolved path must stay contained inside `dir`, and the parent is unchanged. On a read-write `Dir`,
+`dir.read_only() -> DirRead` and `dir.write_only() -> DirWrite` statically attenuate permission
+without failing.
 
 `net.listen(0)` returns a linear `Listener`; `listener.port()` reports the chosen port.
 `listener.accept()` and `net.connect(address, port)` return a linear `Socket`. Use
@@ -96,9 +95,15 @@ The opt-in is the module-level declaration the language already has: `use host;`
 $ grail build --deny-ambient-host     # grail check and grail test forward it too
 ```
 
+For an un-opt-outable package or build policy, use `--forbid-ambient-host` or
+`[package] ambient_host = "forbid"` in `grail.toml`: unlike `--deny-ambient-host`, `use host;`
+itself is refused in package modules, so ambient `host::` access cannot be re-enabled per module
+while typed `authority::*` grants remain allowed.
+
 The same call-graph effect is also available per function without a global flag via `$no_host` (and
-callable bounds `Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`): a `$no_host` function cannot reach
-ambient `host::` calls directly or through any helper, while explicit `authority::` operations stay
+callable bounds `Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`): `$no_host` means **no unmediated
+ambient host effect**—it transitively rejects ambient `host::`, `fs::`, `env::`, `process::`, and
+unclaimed foreign calls, while explicitly mediated calls through typed `authority::*` grants stay
 permitted.
 
 The switch covers calls, function values (`f := host::read_file;`), indirect callbacks, and

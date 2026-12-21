@@ -28,24 +28,41 @@ impl Error {
     }
 }
 
-// One grant: what it allows and the normalised root its file access applies to. The fields are
-// private, so a grant is only made by a constructor and only read through its methods.
-pub struct Authority {
-    root: u8[],
-    may_read: bool = false,
-    may_write: bool = false,
-    may_spawn: bool = false,
-    may_socket: bool = false,
-    may_env: bool = false
+// Typed capability grants: each capability kind is a distinct nominal record with private fields,
+// so wrong-kind operations (such as `root.env().read_file(...)` or `dir_read.write_file(...)`)
+// are rejected at compile time rather than at runtime. Path containment inside directory grants
+// (`DirRead`, `DirWrite`, `Dir`) remains dynamically verified on every access and attenuation.
+pub struct DirRead {
+    root: u8[]
 }
 
-// ---- constructors: each one is an explicit grant ----
+pub struct DirWrite {
+    root: u8[]
+}
 
-fn with_root(root: &[u8], may_read: bool, may_write: bool) -> Error!Authority {
+pub struct Dir {
+    root: u8[]
+}
+
+pub struct Proc {
+    seal: u64
+}
+
+pub struct Net {
+    seal: u64
+}
+
+pub struct Env {
+    seal: u64
+}
+
+// ---- internal helpers ----
+
+fn checked_root(root: &[u8]) -> Error!u8[] {
     if root.is_empty() {
         return Error::EmptyRoot;
     }
-    Authority { root: normalize(root)?, may_read, may_write, .. }
+    normalize(root)
 }
 
 // What a host call answered, or the failure it carries.
@@ -56,182 +73,193 @@ fn host_answer(answer: u64) -> Error!u64 {
     answer
 }
 
-impl Root {
-    pub fn open_read(&self, root: &[u8]) -> Error!Authority {
-        with_root(root, true, false)
-    }
-
-    pub fn open_write(&self, root: &[u8]) -> Error!Authority {
-        with_root(root, false, true)
-    }
-
-    pub fn open(&self, root: &[u8]) -> Error!Authority {
-        with_root(root, true, true)
-    }
-
-    pub fn process(&self) -> Authority {
-        Authority { root: u8[], may_spawn: true, .. }
-    }
-
-    pub fn sockets(&self) -> Authority {
-        Authority { root: u8[], may_socket: true, .. }
-    }
-
-    pub fn env(&self) -> Authority {
-        Authority { root: u8[], may_env: true, .. }
+fn dir_read_file(root: &[u8], path: &[u8]) -> Error!u8[] {
+    resolved := resolve_checked(root, path)?;
+    match fs::read(&resolved) {
+        data: u8[] => data,
+        e: fs::Error => Error::Io(e.kind),
     }
 }
 
-impl Authority {
-    pub fn can_read(&self) -> bool {
-        self.may_read
+fn dir_write_file(root: &[u8], path: &[u8], data: &[u8]) -> Error!() {
+    resolved := resolve_checked(root, path)?;
+    match fs::write(&resolved, data) {
+        e: fs::Error => Error::Io(e.kind),
+        _ => (),
+    }
+}
+
+fn dir_exists(root: &[u8], path: &[u8]) -> Error!bool {
+    resolved := resolve_checked(root, path)?;
+    host::exists(&resolved) != 0
+}
+
+fn dir_list_dir(root: &[u8], path: &[u8]) -> Error!u8[][] {
+    resolved := resolve_checked(root, path)?;
+    host::list_dir(&resolved)
+}
+
+fn dir_mkdir(root: &[u8], path: &[u8]) -> Error!() {
+    resolved := resolve_checked(root, path)?;
+    match host::create_dir(&resolved) {
+        0 => (),
+        errno => Error::Io(io::from_errno(errno)),
+    }
+}
+
+fn dir_remove_file(root: &[u8], path: &[u8]) -> Error!() {
+    resolved := resolve_checked(root, path)?;
+    match host::remove(&resolved, 0) {
+        0 => (),
+        errno => Error::Io(io::from_errno(errno)),
+    }
+}
+
+// ---- constructors on Root: each one mints a statically typed capability ----
+
+impl Root {
+    pub fn open_read(&self, root: &[u8]) -> Error!DirRead {
+        DirRead { root: checked_root(root)? }
     }
 
-    pub fn can_write(&self) -> bool {
-        self.may_write
+    pub fn open_write(&self, root: &[u8]) -> Error!DirWrite {
+        DirWrite { root: checked_root(root)? }
     }
 
-    pub fn can_spawn(&self) -> bool {
-        self.may_spawn
+    pub fn open(&self, root: &[u8]) -> Error!Dir {
+        Dir { root: checked_root(root)? }
     }
 
-    pub fn can_connect(&self) -> bool {
-        self.may_socket
+    pub fn process(&self) -> Proc {
+        Proc { seal: self.seal }
     }
 
-    pub fn can_env(&self) -> bool {
-        self.may_env
+    pub fn sockets(&self) -> Net {
+        Net { seal: self.seal }
     }
 
+    pub fn env(&self) -> Env {
+        Env { seal: self.seal }
+    }
+}
+
+impl DirRead {
     // The normalised root as bytes; empty means the process working directory (a "." grant).
     pub fn root(&self) -> u8[] {
         self.root.copy()
     }
 
-    // Request a subset of a file grant. Resolve before storing the new root so
-    // even a symlink in an intermediate directory cannot become a trusted prefix.
-    pub fn attenuate(&self, path: &[u8], read: bool, write: bool) -> Error!Authority {
-        if (!read && !write) || (read && !self.may_read) || (write && !self.may_write) {
-            return Error::Denied;
-        }
-        child := resolve_checked(&self.root, path)?;
-        Authority { root: child, may_read: read, may_write: write, .. }
+    // Narrow to a subdirectory. Resolves before storing so symlinks cannot escape the root.
+    pub fn subdir(&self, path: &[u8]) -> Error!DirRead {
+        DirRead { root: resolve_checked(&self.root, path)? }
     }
 
-    pub fn subdir(&self, path: &[u8]) -> Error!Authority {
-        self.attenuate(path, self.may_read, self.may_write)
-    }
-
-    pub fn read_only(&self) -> Error!Authority {
-        self.attenuate(".", true, false)
-    }
-
-    pub fn write_only(&self) -> Error!Authority {
-        self.attenuate(".", false, true)
-    }
-
-    // The gated operations, as methods: `a.read_file(path)`, `a.spawn(&argv)`,
-    // `a.connect(host, port)`...
     pub fn read_file(&self, path: &[u8]) -> Error!u8[] {
-        if !self.may_read {
-            return Error::Denied;
-        }
-        resolved := resolve_checked(&self.root, path)?;
-        match fs::read(&resolved) {
-            data: u8[] => data,
-            e: fs::Error => Error::Io(e.kind),
-        }
-    }
-
-    pub fn write_file(&self, path: &[u8], data: &[u8]) -> Error!() {
-        if !self.may_write {
-            return Error::Denied;
-        }
-        resolved := resolve_checked(&self.root, path)?;
-        match fs::write(&resolved, data) {
-            e: fs::Error => Error::Io(e.kind),
-            _ => (),
-        }
+        dir_read_file(&self.root, path)
     }
 
     pub fn exists(&self, path: &[u8]) -> Error!bool {
-        if !self.may_read {
-            return Error::Denied;
-        }
-        resolved := resolve_checked(&self.root, path)?;
-        host::exists(&resolved) != 0
+        dir_exists(&self.root, path)
     }
 
     pub fn list_dir(&self, path: &[u8]) -> Error!u8[][] {
-        if !self.may_read {
-            return Error::Denied;
-        }
-        resolved := resolve_checked(&self.root, path)?;
-        host::list_dir(&resolved)
+        dir_list_dir(&self.root, path)
+    }
+}
+
+impl DirWrite {
+    pub fn root(&self) -> u8[] {
+        self.root.copy()
+    }
+
+    pub fn subdir(&self, path: &[u8]) -> Error!DirWrite {
+        DirWrite { root: resolve_checked(&self.root, path)? }
+    }
+
+    pub fn write_file(&self, path: &[u8], data: &[u8]) -> Error!() {
+        dir_write_file(&self.root, path, data)
     }
 
     pub fn mkdir(&self, path: &[u8]) -> Error!() {
-        if !self.may_write {
-            return Error::Denied;
-        }
-        resolved := resolve_checked(&self.root, path)?;
-        match host::create_dir(&resolved) {
-            0 => (),
-            errno => Error::Io(io::from_errno(errno)),
-        }
+        dir_mkdir(&self.root, path)
     }
 
     pub fn remove_file(&self, path: &[u8]) -> Error!() {
-        if !self.may_write {
-            return Error::Denied;
-        }
-        resolved := resolve_checked(&self.root, path)?;
-        match host::remove(&resolved, 0) {
-            0 => (),
-            errno => Error::Io(io::from_errno(errno)),
-        }
+        dir_remove_file(&self.root, path)
+    }
+}
+
+impl Dir {
+    pub fn root(&self) -> u8[] {
+        self.root.copy()
     }
 
+    pub fn subdir(&self, path: &[u8]) -> Error!Dir {
+        Dir { root: resolve_checked(&self.root, path)? }
+    }
+
+    // Static attenuation: drop write permission to obtain a read-only grant.
+    pub fn read_only(&self) -> DirRead {
+        DirRead { root: self.root.copy() }
+    }
+
+    // Static attenuation: drop read permission to obtain a write-only grant.
+    pub fn write_only(&self) -> DirWrite {
+        DirWrite { root: self.root.copy() }
+    }
+
+    pub fn read_file(&self, path: &[u8]) -> Error!u8[] {
+        dir_read_file(&self.root, path)
+    }
+
+    pub fn write_file(&self, path: &[u8], data: &[u8]) -> Error!() {
+        dir_write_file(&self.root, path, data)
+    }
+
+    pub fn exists(&self, path: &[u8]) -> Error!bool {
+        dir_exists(&self.root, path)
+    }
+
+    pub fn list_dir(&self, path: &[u8]) -> Error!u8[][] {
+        dir_list_dir(&self.root, path)
+    }
+
+    pub fn mkdir(&self, path: &[u8]) -> Error!() {
+        dir_mkdir(&self.root, path)
+    }
+
+    pub fn remove_file(&self, path: &[u8]) -> Error!() {
+        dir_remove_file(&self.root, path)
+    }
+}
+
+impl Env {
     pub fn env_var(&self, name: &[u8]) -> Error!u8[] {
-        if !self.may_env {
-            return Error::Denied;
-        }
         host::env(name)
     }
 
     // Complete NAME=VALUE entries, for composing a child's environment.
     pub fn environment(&self) -> Error!u8[][] {
-        if !self.may_env {
-            return Error::Denied;
-        }
         host::environment()
     }
+}
 
+impl Proc {
     pub fn spawn(&self, argv: &u8[][]) -> Error!u64 {
-        if !self.may_spawn {
-            return Error::Denied;
-        }
         host::command(copy_all(argv))
     }
 
     pub fn spawn_with(&self, argv: &u8[][], env: &u8[][]) -> Error!u64 {
-        if !self.may_spawn {
-            return Error::Denied;
-        }
         host::command_with(copy_all(argv), copy_all(env))
     }
+}
 
+impl Net {
     pub fn connect(&self, address: &[u8], port: u64) -> Error!Socket {
-        if !self.may_socket {
-            return Error::Denied;
-        }
         Socket { fd: host_answer(host::tcp_connect(address, port))? }
     }
 
     pub fn listen(&self, port: u64) -> Error!Listener {
-        if !self.may_socket {
-            return Error::Denied;
-        }
         Listener { fd: host_answer(host::tcp_listen(port))? }
     }
 }

@@ -1,25 +1,21 @@
 // The gated read/write round trip runs in a scratch directory supplied by the suite: the
 // process working directory. Nothing here names a host:: function, so this file also compiles
-// under --deny-ambient-host without an opt-in.
+// under --deny-ambient-host and --forbid-ambient-host without an opt-in.
 use authority;
 
-$no_host fn narrow(parent: &authority::Authority) -> authority::Error!authority::Authority {
-    parent.attenuate("scratch", true, false)
+$no_host fn narrow(parent: &authority::Dir) -> authority::Error!authority::DirRead {
+    Ok(parent.subdir("scratch")?.read_only())
 }
 
-fn must_deny(result: authority::Error!authority::Authority) {
+fn must_deny_read(result: authority::Error!authority::DirRead) {
     match result {
         e: authority::Error => { assert(e.show() == "denied by authority"); },
-        authority::Authority => { assert(false); }
+        authority::DirRead => { assert(false); }
     }
 }
 
 fn main(root: authority::Root) {
     a := root.open(".").expect("open succeeds");
-    assert(a.can_read());
-    assert(a.can_write());
-    assert(!a.can_spawn());
-    assert(!a.can_connect());
 
     a.write_file("scratch/note.txt", "Grail\n").expect("write_file succeeds");
     data := a.read_file("scratch/note.txt").expect("read_file succeeds");
@@ -37,30 +33,12 @@ fn main(root: authority::Root) {
     }
     println(denied);
 
-    // A read-only grant cannot write.
-    ro := a.read_only().expect("narrow read");
-    match ro.write_file("scratch/other.txt", "x") {
-        e: authority::Error => { denied += 1; },
-        _ => {}
-    }
-    println(denied);
-
-    // A narrower root sees its own tree and refuses a sibling.
+    // Static attenuation: Dir -> DirRead / DirWrite, plus dynamic path containment on subdir().
     inner := narrow(&a).expect("narrow root and rights");
-    assert(inner.can_read() && !inner.can_write());
-    must_deny(inner.attenuate(".", true, true));
-    must_deny(inner.write_only());
-    must_deny(inner.subdir(".."));
-    must_deny(inner.subdir("/"));
-    must_deny(root.process().read_only());
-    writer := a.subdir("scratch").expect("subdir").write_only().expect("write only");
-    assert(writer.can_write() && !writer.can_read());
-    must_deny(writer.read_only());
-    assert(a.can_read() && a.can_write());
-    match inner.environment() {
-        e: authority::Error => { assert(e.show() == "denied by authority"); },
-        u8[][] => { assert(false); }
-    }
+    must_deny_read(inner.subdir(".."));
+    must_deny_read(inner.subdir("/"));
+    writer := a.subdir("scratch").expect("subdir").write_only();
+    writer.write_file("written.txt", "ok").expect("write_only writes");
     note := inner.read_file("note.txt").expect("read_file succeeds");
     println(note.len());
     match inner.read_file("../round_trip.grl") {
@@ -75,22 +53,12 @@ fn main(root: authority::Root) {
         _ => {}
     }
 
-    // Process authority spawns without a shell; a file grant cannot.
+    // Process authority spawns without a shell (other grant types lack `.spawn` statically).
     p := root.process();
-    assert(p.can_spawn());
-    assert(!p.can_read());
     mut argv := u8[][];
     argv.push("/bin/true".copy());
     println(p.spawn(&argv).expect("spawn succeeds"));
-    mut refused := 0;
-    match a.spawn(&argv) {
-        e: authority::Error => { refused = 1; },
-        _ => {}
-    }
-    println(refused);
 
-    // An explicit environment is the same capability: the grant decides whether a child may start,
-    // not what it starts with. A file grant is refused exactly as it is for a plain spawn.
     mut env := u8[][];
     env.push("GRAIL_AUTHORITY_TAG=tag".copy());
     mut probe := u8[][];
@@ -98,20 +66,12 @@ fn main(root: authority::Root) {
     probe.push("-c".copy());
     probe.push("test \"$GRAIL_AUTHORITY_TAG\" = tag".copy());
     println(p.spawn_with(&probe, &env).expect("spawn_with succeeds"));
-    mut spawn_with_refused := 0;
-    match a.spawn_with(&probe, &env) {
-        e: authority::Error => { spawn_with_refused = 1; },
-        _ => {}
-    }
-    println(spawn_with_refused);
 
-    // Composing additions needs this process's own environment, which the gated module offers so a
-    // program compiled with --deny-ambient-host can still build one.
+    // Environment authority reads process environment without ambient host access.
     println(root.env().environment().expect("environment").len() > 0);
 
     // Socket authority listens, reports the bound port, connects and closes.
     s := root.sockets();
-    assert(s.can_connect());
     listener := s.listen(0).expect("listen succeeds");
     port := listener.port().expect("port succeeds");
     client := s.connect("127.0.0.1", port).expect("connect succeeds");

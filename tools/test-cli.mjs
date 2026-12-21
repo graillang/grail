@@ -736,6 +736,7 @@ api = ["downstream"]
   writeFileSync(join(dir, 'numbers/grail.toml'), `[package]
 name = "numbers"
 version = "0.1.0"
+inferred_public_effects = true
 [exports]
 numbers = ["wrap", "stable"]
 `);
@@ -915,6 +916,11 @@ fn main() {
   assert.equal(diffJson.status, 1, diffJson.stdout + diffJson.stderr);
   const rows = JSON.parse(diffJson.stdout);
   assert.ok(rows.some(r => r.declaration === 'fn lib::helper' && r.kind === 'computed' && r.breaking && /alloc 0 -> 1/.test(r.detail)), diffJson.stdout);
+  // Under `--declared-only` (the package-boundary default), widening an unannotated computed fact is non-breaking.
+  const diffDecl = cli(['iface', 'diff', join(dir, 'ifaces/lib.iface'), join(dir, 'ifaces2/lib.iface'), '--declared-only', '--json']);
+  assert.equal(diffDecl.status, 0, `D7/M8: --declared-only computed widening must be non-breaking\n${diffDecl.stdout}${diffDecl.stderr}`);
+  const declRows = JSON.parse(diffDecl.stdout);
+  assert.ok(declRows.some(r => r.declaration === 'fn lib::helper' && r.kind === 'computed' && !r.breaking && /alloc 0 -> 1/.test(r.detail)), diffDecl.stdout);
   // The unclaimed caller's published summary now records allocation, with the witness.
   const after = check(['--report', 'effects', 'wrap.grl']);
   assert.equal(after.status, 0, after.stdout + after.stderr);
@@ -2161,5 +2167,17 @@ fn main() { f(); }
   const idx = readFileSync(join(docOut, 'index.json'), 'utf8');
   assert.ok(idx.includes('old_fn') && idx.includes('OldBox') && idx.includes('OldIface'), idx);
   checks++;
+}
+// M8.6: check and build resolve identical modules for book/examples/utf8.grl and authority.grl
+// even when standalone sibling programs (`bytes.grl`, `authority.grl`) sit in the same directory.
+{
+  for (const ex of ['book/examples/utf8.grl', 'book/examples/authority.grl']) {
+    const c = spawnSync(grail, ['check', ex], { cwd: root, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(c.status, 0, `check ${ex} failed\n${c.stdout}${c.stderr}`);
+    const outBin = join(work, `${ex.replace(/[^a-z0-9]/gi, '_')}_bin`);
+    const b = spawnSync(grail, ['build', ex, '-o', outBin], { cwd: root, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(b.status, 0, `build ${ex} failed\n${b.stdout}${b.stderr}`);
+    checks++;
+  }
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

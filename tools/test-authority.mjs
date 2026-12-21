@@ -68,7 +68,7 @@ function ok(label, condition, detail) {
   assert.equal(result.status, 0, `round trip: ${result.signal}: ${result.stdout}${result.stderr}`);
   assert.equal(
     result.stdout.toString(),
-    '6\n2\n3\n6\n4\nnot found\n0\n1\n0\n1\ntrue\nround trip ok\n',
+    '6\n2\n6\n3\nnot found\n0\n0\ntrue\nround trip ok\n',
     'round trip: stdout changed',
   );
   assert.equal(readFileSync(join(compiled.directory, 'scratch/note.txt'), 'utf8'), 'Grail\n', 'round trip: written bytes differ');
@@ -160,7 +160,7 @@ function ok(label, condition, detail) {
   assert.equal(gioRes.status, 0, `gated io roundtrip: ${gioRes.signal}: ${gioRes.stdout}${gioRes.stderr}`);
   assert.equal(
     gioRes.stdout.toString(),
-    'sock=4 4 4 4\nfs=true 1 false esc=4\nenv=true denied=1\n',
+    'sock=4 4 4 4\nfs=true 1 false esc=4\nenv=true\n',
     'gated io roundtrip: stdout changed',
   );
   ok('gated io escape', !existsSync(join(gio.directory, '../escape_dir')), 'denied mkdir created directory outside root');
@@ -195,7 +195,7 @@ fn main(root: authority::Root) {
     d4 := is_denied_unit(a.remove_file("escape_link"));
     match a.subdir("dir_link") {
         authority::Error => {},
-        authority::Authority => { assert(false); }
+        authority::Dir => { assert(false); }
     }
     linked := root.open_read("root/dir_link").expect("grant");
     d5 := is_denied_bytes(linked.read_file("secret.txt"));
@@ -247,13 +247,22 @@ fn main(root: authority::Root) {
 // ---- 7. Only startup can create Root, and handles are nominal and consumed. ----
 for (const [name, source, diagnostic] of [
   ['forge-root', 'fn main() { r := authority::Root { seal: 0 }; }', 'private field'],
-  ['forge-grant', 'fn main() { a := authority::Authority { root: u8[], may_spawn: true, .. }; }', 'private field'],
+  ['forge-dir-read', 'fn main() { a := authority::DirRead { root: u8[] }; }', 'private field'],
+  ['forge-dir-write', 'fn main() { a := authority::DirWrite { root: u8[] }; }', 'private field'],
+  ['forge-dir', 'fn main() { a := authority::Dir { root: u8[] }; }', 'private field'],
+  ['forge-proc', 'fn main() { p := authority::Proc { seal: 0 }; }', 'private field'],
+  ['forge-net', 'fn main() { n := authority::Net { seal: 0 }; }', 'private field'],
+  ['forge-env', 'fn main() { e := authority::Env { seal: 0 }; }', 'private field'],
   ['forge-socket', 'fn main() { s := authority::Socket { fd: 1 }; s.close().expect("close"); }', 'private field'],
   ['forge-listener', 'fn main() { l := authority::Listener { fd: 1 }; l.close().expect("close"); }', 'private field'],
   ['forge-module', 'module authority; fn main() {}', 'reserved for the standard library'],
   ['fake-root', 'struct Root { seal: u64 } fn main(root: Root) {}', 'authority::Root'],
   ['borrowed-root', 'fn main(root: &authority::Root) {}', 'authority::Root'],
-  ['old-static', 'fn main() { a := authority::Authority::sockets(); }', 'variant constructor requires enum'],
+  ['typed-env-no-read', 'fn main(root: authority::Root) { root.env().read_file("x").ignore(); }', 'has no field `read_file`'],
+  ['typed-read-no-write', 'fn main(root: authority::Root) { a := root.open_read(".").expect("r"); a.write_file("x", "y").ignore(); }', 'has no field `write_file`'],
+  ['typed-write-no-read', 'fn main(root: authority::Root) { a := root.open_write(".").expect("w"); a.read_file("x").ignore(); }', 'has no field `read_file`'],
+  ['typed-proc-no-read', 'fn main(root: authority::Root) { root.process().read_only(); }', 'has no field `read_only`'],
+  ['typed-net-no-spawn', 'fn main(root: authority::Root) { mut v := u8[][]; root.sockets().spawn(&v).ignore(); }', 'has no field `spawn`'],
   ['reuse', 'fn main(root: authority::Root) { l := root.sockets().listen(0).expect("listen"); l.close().expect("close"); l.close().expect("again"); }', 'moved'],
 ]) {
   const file = join(work, `${name}.grl`);
@@ -263,4 +272,14 @@ for (const [name, source, diagnostic] of [
   assert.equal(result.status, 1, `${name}: expected refusal, got ${result.status}\n${output}`);
   ok(name, output.includes(diagnostic), output);
 }
-console.log(`${target}: ${checks} authority checks passed (containment, gated round trip, --deny-ambient-host)`);
+// ---- 8. `--forbid-ambient-host` refuses `use host;` (cannot opt out per module) while allowing typed authority ----
+{
+  const optFile = join(fixtures, 'ambient_opted_in.grl');
+  const forbidOpt = runCompiler(['check', '--forbid-ambient-host', optFile], work);
+  assert.equal(forbidOpt.status, 1, `forbid-ambient-host must refuse use host;\n${forbidOpt.stdout}${forbidOpt.stderr}`);
+  ok('forbid-ambient-host refuses use host', `${forbidOpt.stdout}${forbidOpt.stderr}`.includes('ambient `use host;` is forbidden'), forbidOpt.stdout + forbidOpt.stderr);
+  const forbidGated = runCompiler(['check', '--forbid-ambient-host', join(fixtures, 'round_trip.grl')], work);
+  assert.equal(forbidGated.status, 0, `forbid-ambient-host must allow typed authority:: round_trip\n${forbidGated.stdout}${forbidGated.stderr}`);
+  checks += 2;
+}
+console.log(`${target}: ${checks} authority checks passed (containment, gated round trip, typed grants, --deny/forbid-ambient-host)`);

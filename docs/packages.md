@@ -26,6 +26,8 @@ grl-version = ">=0.1, <0.2"   # optional; the compilers this package supports
 entry = "src/main.grl"        # optional; the default is src/main.grl
 unsafe = "forbid"             # optional; "allow" (the default) or "forbid": see Unsafe code
 trap_policy = "abort"         # optional; "contain" (the default) or "abort" (process-fatal worker traps)
+ambient_host = "forbid"       # optional; "allow" (the default) or "forbid" (refuses `use host;` and ambient host I/O)
+inferred_public_effects = true # optional; false (default, declared-only cross-package effects) or true
 description = "..."           # optional metadata (also license, repository)
 
 [dependencies]

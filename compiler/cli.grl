@@ -1493,6 +1493,9 @@ fn build_argv(
     if deny != 0 {
         command.push(copy("--deny-ambient-host"));
     }
+    if (flags / 68719476736) % 2 != 0 {
+        command.push(copy("--forbid-ambient-host"));
+    }
     if split != 0 {
         command.push(copy("--split"));
     }
@@ -1557,7 +1560,7 @@ fn build_argv(
         }
     }
     if h.std.len() != 0 {
-        command.push(copy("--module-root"));
+        command.push(copy("--std-root"));
         command.push(copy(h.std));
     }
     command.push(copy(asm));
@@ -2417,7 +2420,7 @@ fn resolved_dirs(command: &u8[][], settled: &u8[][]) -> u8[][] {
     mut dirs := u8[][copy("."), copy("src")];
     for i in command.len() {
         word := &command[i];
-        if eq(word, "--module-root") && (i + 1 < command.len()) {
+        if (eq(word, "--module-root") || eq(word, "--std-root")) && (i + 1 < command.len()) {
             push_unique(&mut dirs, command[i + 1]);
         } else if ends_with_grl(word) {
             push_unique(&mut dirs, dirname(word));
@@ -4095,7 +4098,7 @@ fn per_module_build(
         }
         // A unit is one module of a settled set: every module the program has is a group, so the unit
         // does not resolve `use` through the roots again - that is what would compile a module twice.
-        if eq(a, "--module-root") {
+        if eq(a, "--module-root") || eq(a, "--std-root") {
             i += 2;
             continue;
         }
@@ -7374,7 +7377,7 @@ fn cache_build_id(
             push_bytes(&mut flagbuf, item(&argv, i + 1));
             flagbuf.push(10);
             i += 2;
-        } else if eq(a, "--module-root") && (i + 1 < argv.len()) {
+        } else if (eq(a, "--module-root") || eq(a, "--std-root")) && (i + 1 < argv.len()) {
             // `--module-root DIR` controls module resolution for the program as a whole, not a
             // settled unit (`per_module_build` strips `--module-root` and keys each unit by its
             // resolved source and dependency digests). Keep roots in `id.roots` for program-level
@@ -8089,6 +8092,7 @@ struct Options {
     contracts: u64,
     // 0 default (inherit package), 1 `--trap-policy=abort`, 2 `--trap-policy=contain`.
     trap_policy: u64,
+    forbid_ambient: u64,
     shared: u64,
     staticlib: u64,
     // 0 default (thin), 1 `--lto=thin`, 2 `--lto=off`.
@@ -8167,7 +8171,9 @@ fn flag_bits(o: &Options, check_only: bool = false) -> u64 {
         + o.json
         * 8589934592
         + o.trap_policy
-        * 17179869184;
+        * 17179869184
+        + o.forbid_ambient
+        * 68719476736;
 }
 // The first `flags` line of /proc/cpuinfo with a space at each end, or empty.
 fn cpu_flags_line() -> u8[] {
@@ -8300,6 +8306,7 @@ const F_DENY_WARNINGS: u64 = 56;
 const F_MIGRATE: u64 = 63;
 const F_TRAP_CONTAIN: u64 = 64;
 const F_TRAP_ABORT: u64 = 65;
+const F_FORBID_AMBIENT: u64 = 66;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> Flag[] {
@@ -8321,6 +8328,7 @@ fn flag_table() -> Flag[] {
         Flag { word: copy("--release"), kind: FLAG_SWITCH, field: F_RELEASE },
         Flag { word: copy("--cpu"), kind: FLAG_TEXT, field: F_CPU },
         Flag { word: copy("--deny-ambient-host"), kind: FLAG_SWITCH, field: F_DENY },
+        Flag { word: copy("--forbid-ambient-host"), kind: FLAG_SWITCH, field: F_FORBID_AMBIENT },
         Flag { word: copy("--split"), kind: FLAG_SWITCH, field: F_SPLIT },
         Flag { word: copy("--per-module"), kind: FLAG_IGNORED, field: 0 },
         Flag { word: copy("--whole-program"), kind: FLAG_SWITCH, field: F_WHOLE },
@@ -8443,6 +8451,8 @@ fn switch_on(o: &mut Options, field: u64) {
         o.release = 1;
     } else if field == F_DENY {
         o.deny = 1;
+    } else if field == F_FORBID_AMBIENT {
+        o.forbid_ambient = 1;
     } else if field == F_SPLIT {
         o.split = 1;
     } else if field == F_OVERFLOW_WRAP {
@@ -8621,6 +8631,7 @@ fn options(args: &u8[][]) -> Options {
         verbose: 0,
         contracts: 0,
         trap_policy: 0,
+        forbid_ambient: 0,
         shared: 0,
         staticlib: 0,
         lto: 0,
@@ -9133,10 +9144,7 @@ fn check_command(given: &u8[][]) -> u64 {
             say("grail: --trace-reads needs an entry FILE.grl");
             return 2;
         }
-        mut th := home();
-        for r in o.roots.len() {
-            th.roots.push(item(&o.roots, r).copy());
-        }
+        th := program_home(&o);
         if th.runtime.len() == 0 {
             return 1;
         }
@@ -9166,11 +9174,7 @@ fn check_command(given: &u8[][]) -> u64 {
         }
         o.whole = 1;
     }
-    mut h := home();
-    // `--module-root DIR`, as for a build: a module there is found by `use`.
-    for i in o.roots.len() {
-        h.roots.push(item(&o.roots, i).copy());
-    }
+    h := program_home(&o);
     if h.runtime.len() == 0 {
         return 1;
     }
@@ -10973,7 +10977,7 @@ fn run_plan(o: &TestOptions, selected: &u8[][], dir: &[u8]) -> u64 {
     } else {
         test_summary(passed, failed, skipped);
     }
-    return failed != 0;
+    return (failed != 0).u64();
 }
 fn fmt_command(args: &u8[][]) -> u64 {
     o := options(&args);
@@ -11060,7 +11064,7 @@ fn fmt_command(args: &u8[][]) -> u64 {
         return 1;
     }
     if o.check != 0 {
-        return changed != 0;
+        return (changed != 0).u64();
     }
     return 0;
 }
@@ -12183,23 +12187,27 @@ fn iface_command(args: &u8[][]) -> u64 {
     what := item(&args, 0);
     if eq(what, "diff") {
         mut json := false;
+        mut declared_only := false;
         mut files := u8[][];
         mut i: u64 = 1;
         while i < args.len() {
             arg := item(&args, i);
             if eq(arg, "--json") {
                 json = true;
+            } else if eq(arg, "--declared-only") {
+                declared_only = true;
             } else {
                 files.push(arg.copy());
             }
             i += 1;
         }
         if files.len() != 2 {
-            say("usage: grail iface diff OLD NEW [--json]");
+            say("usage: grail iface diff OLD NEW [--json] [--declared-only]");
             return 2;
         }
         mut argv := u8[][host::exe_path(), copy("--iface-diff"), files[0].copy(), files[1].copy()];
         if json { argv.push(copy("--json")); }
+        if declared_only { argv.push(copy("--declared-only")); }
         return host::command(argv);
     }
     mut flag := copy("--iface-dump");

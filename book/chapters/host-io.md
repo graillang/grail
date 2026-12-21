@@ -45,9 +45,8 @@ then run `just book-check` to see the checks catch a mismatch.
 ## Capabilities instead of ambient access
 
 `host::` is ambient: any module that declares `use host;` can read, write, spawn and connect
-anywhere the process can. The standard library's `authority` module turns that into a value. An
-`Authority` is an ordinary owned record holding one explicit grant, and the gated functions
-enforce it:
+anywhere the process can. The standard library's `authority` module turns each OS privilege into a
+statically typed capability value (`DirRead`, `DirWrite`, `Dir`, `Proc`, `Net`, `Env`):
 
 {{example:authority}}
 
@@ -61,6 +60,7 @@ Containment compares whole path components after normalising `.`, `..` and dupli
 so `/database` is not under `/data`. `authority::Error` distinguishes an OS error (`not found`)
 from a denial (`denied by authority`).
 
-`--deny-ambient-host` also refuses direct and transitive ambient calls from modules without
-`use host;`. The `authority` methods need no such opt-in from the caller. See `docs/authority.md`
-for the limits of this model.
+`--deny-ambient-host` refuses direct and transitive ambient calls from modules without `use host;`,
+and `--forbid-ambient-host` (or `[package] ambient_host = "forbid"` in `grail.toml`) refuses
+`use host;` itself. The typed `authority` methods need no such opt-in from the caller. See
+`docs/authority.md` for the limits of this model.

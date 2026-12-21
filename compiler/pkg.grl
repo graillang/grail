@@ -1951,6 +1951,10 @@ struct Manifest {
     unsafe_forbid: u64,
     // `trap_policy = "abort"`: worker traps abort the process instead of being contained.
     trap_abort: u64,
+    // `ambient_host = "forbid"`: refuse ambient `host::` and `use host;` in this package's sources.
+    ambient_host_forbid: u64,
+    // `inferred_public_effects = true`: opt in to exposing unannotated inferred effects across package boundaries.
+    inferred_public_effects: u64,
     exports: u8[][],
     name: u8[],
     version: u8[],
@@ -2033,6 +2037,12 @@ fn package_key_ok(key: &[u8]) -> bool {
         return true;
     }
     if eqb(key, "trap_policy") {
+        return true;
+    }
+    if eqb(key, "ambient_host") {
+        return true;
+    }
+    if eqb(key, "inferred_public_effects") {
         return true;
     }
     return false;
@@ -2327,6 +2337,8 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
     mut entry := u8[];
     mut unsafe_forbid := 0;
     mut trap_abort := 0;
+    mut ambient_host_forbid := 0;
+    mut inferred_public_effects := 0;
     for i in pkg.entries.len() {
         mut e := &pkg.entries[i];
         if !package_key_ok(e.key) {
@@ -2375,6 +2387,32 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                 },
                 _ => {
                     return err(e.line, copyb("[package] trap_policy must be \"contain\" or \"abort\""));
+                }
+            }
+        }
+        if eqb(e.key, "ambient_host") {
+            ev := &e.value;
+            match ev {
+                TStr(s) => {
+                    if eqb(s, "forbid") {
+                        ambient_host_forbid = 1;
+                    } else if !eqb(s, "allow") {
+                        return err(e.line, copyb("[package] ambient_host must be \"allow\" or \"forbid\""));
+                    }
+                },
+                _ => {
+                    return err(e.line, copyb("[package] ambient_host must be \"allow\" or \"forbid\""));
+                }
+            }
+        }
+        if eqb(e.key, "inferred_public_effects") {
+            ev := &e.value;
+            match ev {
+                TBool(b) => {
+                    inferred_public_effects = b.u64();
+                },
+                _ => {
+                    return err(e.line, copyb("[package] inferred_public_effects must be a boolean"));
                 }
             }
         }
@@ -2500,6 +2538,8 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
     return Manifest {
         unsafe_forbid: unsafe_forbid,
         trap_abort: trap_abort,
+        ambient_host_forbid: ambient_host_forbid,
+        inferred_public_effects: inferred_public_effects,
         exports: exports,
         name: name,
         version: version,
@@ -2529,6 +2569,12 @@ pub fn manifest_report(text: &[u8]) -> u8[] {
             }
             if m.trap_abort != 0 {
                 pushb(&mut out, "trap_policy abort\n");
+            }
+            if m.ambient_host_forbid != 0 {
+                pushb(&mut out, "ambient_host forbid\n");
+            }
+            if m.inferred_public_effects != 0 {
+                pushb(&mut out, "inferred_public_effects true\n");
             }
             if m.grl_version.len() != 0 {
                 pushb(&mut out, "grl-version ");
@@ -4567,6 +4613,8 @@ fn empty_manifest() -> Manifest {
     return Manifest {
         unsafe_forbid: 0,
         trap_abort: 0,
+        ambient_host_forbid: 0,
+        inferred_public_effects: 0,
         exports: u8[][],
         name: u8[],
         version: u8[],
@@ -5169,6 +5217,8 @@ struct Inst {
     exports: u8[][],
     forbid: u64,
     trap_abort: u64,
+    ambient_host_forbid: u64,
+    inferred_public_effects: u64,
     tests: u8[]
 }
 fn line_of(version: &[u8]) -> u8[] {
@@ -5228,6 +5278,12 @@ fn instance_rules(out: &mut Plan, insts: &Inst[], err: &mut u8[]) -> bool {
         }
         if inst.trap_abort != 0 {
             push_rule(&mut out.rules, inst.id, "trap_policy", "abort");
+        }
+        if inst.ambient_host_forbid != 0 {
+            push_rule(&mut out.rules, inst.id, "ambient_host", "forbid");
+        }
+        if inst.inferred_public_effects != 0 {
+            push_rule(&mut out.rules, inst.id, "public_effects", "inferred");
         }
         mut names := u8[][];
         mut idents := u8[][];
@@ -5370,6 +5426,8 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         mut exports := u8[][];
         mut forbid := 0;
         mut trap_abort := 0;
+        mut ambient_host_forbid := 0;
+        mut inferred_public_effects := 0;
         mut tests := u8[];
         if i == root {
             src = path_join(dir, "src");
@@ -5386,6 +5444,8 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
             }
             forbid = m.unsafe_forbid;
             trap_abort = m.trap_abort;
+            ambient_host_forbid = m.ambient_host_forbid;
+            inferred_public_effects = m.inferred_public_effects;
             // A project's tests are its own code: they see its dependencies and follow its policy.
             tests = catb(path_join(dir, "tests"), "/");
         } else {
@@ -5420,6 +5480,8 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
             }
             forbid = dm.unsafe_forbid;
             trap_abort = dm.trap_abort;
+            ambient_host_forbid = dm.ambient_host_forbid;
+            inferred_public_effects = dm.inferred_public_effects;
         }
         // One name on two compatibility lines: both instances' modules get the line in their
         // identity, so `log` in line 1 and `log` in line 2 are distinct modules.
@@ -5445,7 +5507,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         for k in files.len() {
             mods.push(module_decl_of(files[k]));
         }
-        insts.push(Inst { id: id, suffix: suffix, node: i, dir: src, files: files, mods: mods, deps: u64[], exports: exports, forbid: forbid, trap_abort: trap_abort, tests: tests });
+        insts.push(Inst { id: id, suffix: suffix, node: i, dir: src, files: files, mods: mods, deps: u64[], exports: exports, forbid: forbid, trap_abort: trap_abort, ambient_host_forbid: ambient_host_forbid, inferred_public_effects: inferred_public_effects, tests: tests });
         at_node[i] = insts.len();
     }
     for x in insts.len() {
