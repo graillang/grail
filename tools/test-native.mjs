@@ -17,7 +17,7 @@ import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { root, compilerSources, hostTarget, buildCompiler, compileProgram as compileUnix, execute, useAssemblerOf } from './native.mjs';
 
-const legacyReferenceSyntax = /\b(?:borrow|borrow_mut)\s*\(|(?<!\bfn )\b(?:read|mut)\s*</;
+const legacyReferenceSyntax = /\b(?:borrow|borrow_mut)\s*\(|(?<!\bfn |\.)\b(?:read|mut)\s*</;
 import { compileProgram as compileWindows } from './windows.mjs';
 const targetNames = ['windows-x86_64', 'windows-aarch64', 'x86_64', 'aarch64', 'riscv64', 'macos-x86_64', 'macos-aarch64'];
 const usage = `usage: bun tools/test-native.mjs [TARGET] [PATHS...] [--filter REGEX] [--shard i/n]

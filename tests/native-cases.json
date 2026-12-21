@@ -31956,7 +31956,7 @@
   },
   {
     "name": "m8-sync-may-suspend-and-fnonce-ok",
-    "source": "use sync;\nuse host;\nfn take_vec(v: u64[]) -> u64 { v.len() }\nfn main() {\n    a := Mutex::new(1);\n    b := Mutex::new(2);\n    a.lock_may_suspend(|v| { host::yield_now(); v.* += 1; });\n    pair_sum := sync::lock_pair_may_suspend(&a, &b, |x, y| { host::yield_now(); x.* + y.* });\n    rw := sync::RwLock::new(10);\n    v1 := u64[1, 2, 3];\n    r1 := rw.read([move v1] |v| v.* + take_vec(v1));\n    r2 := rw.read_may_suspend(|v| { host::yield_now(); v.* });\n    sem := sync::Semaphore::new(1);\n    v2 := u64[4, 5];\n    s1 := sem.acquire(1, [move v2] || take_vec(v2)).expect(\"sem\");\n    once := sync::Once<u64[]>::new();\n    v3 := u64[7, 8, 9, 10];\n    o1 := once.get_or_init([move v3] || v3).expect(\"once\").len();\n    println(pair_sum + r1 + r2 + s1 + o1);\n}\n",
+    "source": "use sync;\nuse host;\nfn take_vec(v: u64[]) -> u64 { v.len() }\nfn main() {\n    a := Mutex::new(1);\n    b := Mutex::new(2);\n    a.lock<$none>(|v| { host::yield_now(); v.* += 1; });\n    pair_sum := sync::lock_pair<$none>(&a, &b, |x, y| { host::yield_now(); x.* + y.* });\n    rw := sync::RwLock::new(10);\n    v1 := u64[1, 2, 3];\n    r1 := rw.read([move v1] |v| v.* + take_vec(v1));\n    r2 := rw.read<$none>(|v| { host::yield_now(); v.* });\n    sem := sync::Semaphore::new(1);\n    v2 := u64[4, 5];\n    s1 := sem.acquire(1, [move v2] || take_vec(v2)).expect(\"sem\");\n    once := sync::Once<u64[]>::new();\n    v3 := u64[7, 8, 9, 10];\n    o1 := once.get_or_init([move v3] || v3).expect(\"once\").len();\n    println(pair_sum + r1 + r2 + s1 + o1);\n}\n",
     "modules": [
       "lib/sync.grl",
       "lib/time.grl"
@@ -31988,5 +31988,53 @@
     "stdout": "",
     "stderr": "default abort boom",
     "note": "P2: Default trap policy aborts the process on worker trap instead of abandoning the stack."
+  },
+  {
+    "name": "p3-effect-poly-lock-default-rejects-suspend",
+    "source": "use sync;\nuse host;\nfn main() {\n    m := Mutex::new(1);\n    m.lock(|v| { host::yield_now(); v.* += 1; });\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "no_suspend"
+    ],
+    "note": "P3: Mutex::lock<R, $E = no_suspend> enforces no_suspend by default when $E is omitted."
+  },
+  {
+    "name": "p3-effect-poly-lock-none-allows-suspend-but-still-rejects-block",
+    "source": "use sync;\nuse host;\nfn main() {\n    m := Mutex::new(1);\n    m.lock<$none>(|v| { host::sleep_ms(1); v.* += 1; });\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "no_block"
+    ],
+    "note": "P3: Mutex::lock<$none> relaxes $E (no_suspend) while keeping fixed no_block enforced."
+  },
+  {
+    "name": "p3-effect-poly-lock-none-rejected-inside-no-suspend",
+    "source": "use sync;\nuse host;\n$no_suspend fn outer(m: &Mutex<u64>) -> u64 {\n    m.lock<$none>(|v| { host::yield_now(); v.* })\n}\nfn main() {\n    m := Mutex::new(7);\n    println(outer(&m));\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "no_suspend"
+    ],
+    "note": "P3: Calling lock<$none> inside a $no_suspend caller is still rejected because the specialized callee may suspend."
+  },
+  {
+    "name": "p3-effect-poly-hof-infers-enclosing-no-alloc-and-forwards",
+    "source": "fn apply<T, $E>(x: T, f: Fn<$E>(T) -> T) -> T { f(x) }\nfn wrap<T, $E>(x: T, f: Fn<$E>(T) -> T) -> T { apply<T, $E>(x, f) }\n$no_alloc fn pure_add(n: u64) -> u64 {\n    wrap(n, |v| v + 5)\n}\nfn main() {\n    v := apply(u64[1, 2], |xs| { mut ys := xs.copy(); ys.push(3); ys });\n    println(\"{} {}\", pure_add(37), v.len());\n}\n",
+    "stdout": "42 3\n",
+    "note": "P3: Generic <$E> HOFs infer enclosing $no_alloc automatically, forward $E, and still allow allocating callbacks outside $no_alloc."
+  },
+  {
+    "name": "p3-effect-poly-hof-explicit-no-alloc-rejects-alloc-callback",
+    "source": "fn apply<T, $E>(x: T, f: Fn<$E>(T) -> T) -> T { f(x) }\nfn main() {\n    v := apply<_, $no_alloc>(1, |x| { _ := u64[x]; x + 1 });\n    println(v);\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "no_alloc"
+    ],
+    "note": "P3: Explicit <_, $no_alloc> enforces no_alloc on the callback even from an unannotated caller."
+  },
+  {
+    "name": "p3-effect-poly-explicit-type-and-effect-on-method",
+    "source": "use sync;\nuse host;\nfn main() {\n    m := Mutex::new(40);\n    r := m.lock<u64, $none>(|v| { host::yield_now(); v.* + 2 });\n    rw := sync::RwLock::new(10);\n    r2 := rw.read<_, $none>(|v| { host::yield_now(); v.* });\n    println(r + r2);\n}\n",
+    "stdout": "52\n",
+    "note": "P3: Explicit method type + effect arguments (m.lock<u64, $none> and rw.read<_, $none>)."
   }
 ]

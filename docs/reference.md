@@ -1239,12 +1239,11 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     `then` under that same lock. `Semaphore::acquire`, `acquire_until`, and `Once::get_or_init`
     also take `FnOnce`.
     All default safe lock callbacks are checked `no_block, no_suspend` (E6220) and cannot leak the
-    guarded borrow or suspend a green task while holding the lock. Explicit `*_may_suspend`
-    variants (`lock_may_suspend`, `try_lock_may_suspend`, `recover_may_suspend`,
-    `lock_until_may_suspend`, `lock_pair_may_suspend`, `read_may_suspend`, `write_may_suspend`,
-    `try_read_may_suspend`, `try_write_may_suspend`, `read_until_may_suspend`,
-    `write_until_may_suspend`, `wait_may_suspend`, `wait_until_may_suspend`) relax `no_suspend`
-    when holding a lock across a yield is explicitly intended.
+    guarded borrow or suspend a green task while holding the lock. Each lock/wait operation is
+    parameterized by a defaulted effect constraint `<..., $E = no_suspend>` (`FnOnce<no_block, $E>`):
+    omitting `$E` enforces `no_suspend` by default, while passing `<$none>` (for example
+    `m.lock<$none>(|v| ...)` or `sync::lock_pair<$none>(&a, &b, |x, y| ...)`) explicitly relaxes
+    `no_suspend` while keeping `no_block` enforced and propagating suspension to the caller.
     A callback can return a result or a linear value. `lock` forwards it after unlocking;
     `try_lock` wraps it in an option and `lock_until` in a wait result. Neither wrapper
     discharges the obligation to handle the inner value.

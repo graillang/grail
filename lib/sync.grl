@@ -44,26 +44,18 @@ fn payload<T>(m: &Mutex<T>, at: u64) -> &mut T {
 
 // Take both locks in address order regardless of argument order. Passing the same mutex twice
 // fails before acquiring either lock. As with `lock`, poison fails the caller.
-pub fn lock_pair<A, B, R: Owned + linear>(
+pub fn lock_pair<A, B, R: Owned + linear, $E = no_suspend>(
     first: &Mutex<A>,
     second: &Mutex<B>,
-    f: FnOnce<no_block, no_suspend>(&mut A, &mut B) -> R
+    f: FnOnce<no_block, $E>(&mut A, &mut B) -> R
 ) -> R {
-    lock_pair_raw(first, second, f)
+    lock_pair_raw<A, B, R, $E>(first, second, f)
 }
 
-pub fn lock_pair_may_suspend<A, B, R: Owned + linear>(
+fn lock_pair_raw<A, B, R: Owned + linear, $E>(
     first: &Mutex<A>,
     second: &Mutex<B>,
-    f: FnOnce<no_block>(&mut A, &mut B) -> R
-) -> R {
-    lock_pair_raw(first, second, f)
-}
-
-fn lock_pair_raw<A, B, R: Owned + linear>(
-    first: &Mutex<A>,
-    second: &Mutex<B>,
-    f: FnOnce<no_block>(&mut A, &mut B) -> R
+    f: FnOnce<no_block, $E>(&mut A, &mut B) -> R
 ) -> R {
     x := block<A>(first);
     y := block<B>(second);
@@ -121,11 +113,7 @@ fn stopped(code: u64) -> time::WaitError {
 }
 
 impl<T> Mutex<T> {
-    pub fn lock<R: Owned + linear>(&self, f: FnOnce<no_block, no_suspend>(&mut T) -> R) -> R {
-        self.lock_may_suspend(f)
-    }
-
-    pub fn lock_may_suspend<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
+    pub fn lock<R: Owned + linear, $E = no_suspend>(&self, f: FnOnce<no_block, $E>(&mut T) -> R) -> R {
         at := block<T>(self);
         unsafe {
             host::mutex_lock(at);
@@ -137,11 +125,7 @@ impl<T> Mutex<T> {
         r
     }
 
-    pub fn try_lock<R: Owned + linear>(&self, f: FnOnce<no_block, no_suspend>(&mut T) -> R) -> R? {
-        self.try_lock_may_suspend(f)
-    }
-
-    pub fn try_lock_may_suspend<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R? {
+    pub fn try_lock<R: Owned + linear, $E = no_suspend>(&self, f: FnOnce<no_block, $E>(&mut T) -> R) -> R? {
         at := block<T>(self);
         unsafe {
             if host::mutex_try_lock(at) == 0 {
@@ -155,11 +139,7 @@ impl<T> Mutex<T> {
         Some(r)
     }
 
-    pub fn recover<R: Owned + linear>(&self, f: FnOnce<no_block, no_suspend>(&mut T) -> R) -> R {
-        self.recover_may_suspend(f)
-    }
-
-    pub fn recover_may_suspend<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
+    pub fn recover<R: Owned + linear, $E = no_suspend>(&self, f: FnOnce<no_block, $E>(&mut T) -> R) -> R {
         at := block<T>(self);
         unsafe {
             host::mutex_lock_recover(at);
@@ -171,18 +151,10 @@ impl<T> Mutex<T> {
         r
     }
 
-    pub fn lock_until<R: Owned + linear>(
+    pub fn lock_until<R: Owned + linear, $E = no_suspend>(
         &self,
         deadline: time::Instant,
-        f: FnOnce<no_block, no_suspend>(&mut T) -> R
-    ) -> time::WaitError!R {
-        self.lock_until_may_suspend(deadline, f)
-    }
-
-    pub fn lock_until_may_suspend<R: Owned + linear>(
-        &self,
-        deadline: time::Instant,
-        f: FnOnce<no_block>(&mut T) -> R
+        f: FnOnce<no_block, $E>(&mut T) -> R
     ) -> time::WaitError!R {
         at := block<T>(self);
         time::wait_answer(unsafe { host::mutex_lock_until(at, deadline.millis()) })?;
@@ -239,10 +211,7 @@ impl<T> RwLock<T> {
             self.cell.add(4).cast(T).slot_mut()
         }
     }
-    pub fn read<R: Owned + linear>(&self, f: FnOnce<no_block, no_suspend>(&T) -> R) -> R {
-        self.read_may_suspend(f)
-    }
-    pub fn read_may_suspend<R: Owned + linear>(&self, f: FnOnce<no_block>(&T) -> R) -> R {
+    pub fn read<R: Owned + linear, $E = no_suspend>(&self, f: FnOnce<no_block, $E>(&T) -> R) -> R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 1, 0, 0) };
         r := f(self.shared());
@@ -251,10 +220,7 @@ impl<T> RwLock<T> {
         }
         r
     }
-    pub fn write<R: Owned + linear>(&self, f: FnOnce<no_block, no_suspend>(&mut T) -> R) -> R {
-        self.write_may_suspend(f)
-    }
-    pub fn write_may_suspend<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
+    pub fn write<R: Owned + linear, $E = no_suspend>(&self, f: FnOnce<no_block, $E>(&mut T) -> R) -> R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 2, 0, 0) };
         r := f(self.exclusive());
@@ -263,10 +229,7 @@ impl<T> RwLock<T> {
         }
         r
     }
-    pub fn try_read<R: Owned + linear>(&self, f: FnOnce<no_block, no_suspend>(&T) -> R) -> R? {
-        self.try_read_may_suspend(f)
-    }
-    pub fn try_read_may_suspend<R: Owned + linear>(&self, f: FnOnce<no_block>(&T) -> R) -> R? {
+    pub fn try_read<R: Owned + linear, $E = no_suspend>(&self, f: FnOnce<no_block, $E>(&T) -> R) -> R? {
         at := address(self.cell);
         mut node := 0;
         unsafe {
@@ -281,10 +244,7 @@ impl<T> RwLock<T> {
         }
         Some(r)
     }
-    pub fn try_write<R: Owned + linear>(&self, f: FnOnce<no_block, no_suspend>(&mut T) -> R) -> R? {
-        self.try_write_may_suspend(f)
-    }
-    pub fn try_write_may_suspend<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R? {
+    pub fn try_write<R: Owned + linear, $E = no_suspend>(&self, f: FnOnce<no_block, $E>(&mut T) -> R) -> R? {
         at := address(self.cell);
         mut node := 0;
         unsafe {
@@ -299,17 +259,10 @@ impl<T> RwLock<T> {
         }
         Some(r)
     }
-    pub fn read_until<R: Owned + linear>(
+    pub fn read_until<R: Owned + linear, $E = no_suspend>(
         &self,
         deadline: time::Instant,
-        f: FnOnce<no_block, no_suspend>(&T) -> R
-    ) -> time::WaitError!R {
-        self.read_until_may_suspend(deadline, f)
-    }
-    pub fn read_until_may_suspend<R: Owned + linear>(
-        &self,
-        deadline: time::Instant,
-        f: FnOnce<no_block>(&T) -> R
+        f: FnOnce<no_block, $E>(&T) -> R
     ) -> time::WaitError!R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 1, deadline.millis(), 1) };
@@ -320,17 +273,10 @@ impl<T> RwLock<T> {
         }
         r
     }
-    pub fn write_until<R: Owned + linear>(
+    pub fn write_until<R: Owned + linear, $E = no_suspend>(
         &self,
         deadline: time::Instant,
-        f: FnOnce<no_block, no_suspend>(&mut T) -> R
-    ) -> time::WaitError!R {
-        self.write_until_may_suspend(deadline, f)
-    }
-    pub fn write_until_may_suspend<R: Owned + linear>(
-        &self,
-        deadline: time::Instant,
-        f: FnOnce<no_block>(&mut T) -> R
+        f: FnOnce<no_block, $E>(&mut T) -> R
     ) -> time::WaitError!R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 2, deadline.millis(), 1) };
@@ -341,10 +287,7 @@ impl<T> RwLock<T> {
         }
         r
     }
-    pub fn recover<R: Owned + linear>(&self, f: FnOnce<no_block, no_suspend>(&mut T) -> R) -> R {
-        self.recover_may_suspend(f)
-    }
-    pub fn recover_may_suspend<R: Owned + linear>(&self, f: FnOnce<no_block>(&mut T) -> R) -> R {
+    pub fn recover<R: Owned + linear, $E = no_suspend>(&self, f: FnOnce<no_block, $E>(&mut T) -> R) -> R {
         at := address(self.cell);
         node := unsafe { host::rw_lock(at, 2, 0, 4) };
         r := f(self.exclusive());
@@ -382,19 +325,11 @@ impl Condition {
         }
     }
 
-    pub fn wait<T, R: Owned + linear>(
+    pub fn wait<T, R: Owned + linear, $E = no_suspend>(
         &self,
         m: &Mutex<T>,
-        ready: Fn<no_block, no_suspend>(&T) -> bool,
-        then: FnOnce<no_block, no_suspend>(&mut T) -> R
-    ) -> time::WaitError!R {
-        self.wait_may_suspend(m, ready, then)
-    }
-    pub fn wait_may_suspend<T, R: Owned + linear>(
-        &self,
-        m: &Mutex<T>,
-        ready: Fn<no_block>(&T) -> bool,
-        then: FnOnce<no_block>(&mut T) -> R
+        ready: Fn<no_block, $E>(&T) -> bool,
+        then: FnOnce<no_block, $E>(&mut T) -> R
     ) -> time::WaitError!R {
         at := block<T>(m);
         mut locked := 0;
@@ -428,21 +363,12 @@ impl Condition {
         }
         r
     }
-    pub fn wait_until<T, R: Owned + linear>(
+    pub fn wait_until<T, R: Owned + linear, $E = no_suspend>(
         &self,
         m: &Mutex<T>,
         deadline: time::Instant,
-        ready: Fn<no_block, no_suspend>(&T) -> bool,
-        then: FnOnce<no_block, no_suspend>(&mut T) -> R
-    ) -> time::WaitError!R {
-        self.wait_until_may_suspend(m, deadline, ready, then)
-    }
-    pub fn wait_until_may_suspend<T, R: Owned + linear>(
-        &self,
-        m: &Mutex<T>,
-        deadline: time::Instant,
-        ready: Fn<no_block>(&T) -> bool,
-        then: FnOnce<no_block>(&mut T) -> R
+        ready: Fn<no_block, $E>(&T) -> bool,
+        then: FnOnce<no_block, $E>(&mut T) -> R
     ) -> time::WaitError!R {
         at := block<T>(m);
         time::wait_answer(unsafe { host::mutex_lock_until(at, deadline.millis()) })?;

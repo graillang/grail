@@ -83,8 +83,8 @@ function run(executable, args = [], options = {}) {
 
 // Describing a module is not making a program: `--no-entry` lets a run emit the interfaces of the
 // modules it has without also needing the entry module among them.
-function emit(files, directory) {
-  const result = compile(files, directory, ['--emit-interface', join(directory, 'ifaces'), '--no-entry']);
+function emit(files, directory, extra = []) {
+  const result = compile(files, directory, ['--emit-interface', join(directory, 'ifaces'), '--no-entry', ...extra]);
   assert.equal(result.status, 0, `${directory}: emitting interfaces failed\n${result.output}`);
   return join(directory, 'ifaces');
 }
@@ -458,16 +458,16 @@ function proveNoLeakage(directory, module) {
 }
 
 // (a) Equivalence for one program: source build, interface build, verify build.
-function proveEquivalent(name, files, directory, { stdout: expected, args = [], env = {} } = {}) {
+function proveEquivalent(name, files, directory, { stdout: expected, args = [], env = {}, extra = [] } = {}) {
   mkdirSync(directory, { recursive: true });
-  const source = compile(files, join(directory, 'source'));
+  const source = compile(files, join(directory, 'source'), extra);
   assert.equal(source.status, 0, `${name}: source build failed\n${source.output}`);
   const sourceExe = link(files, join(directory, 'source'));
 
-  const ifaces = emit(files, directory);
+  const ifaces = emit(files, directory, extra);
   proveDigests(ifaces);
 
-  const viaInterface = compile(files, join(directory, 'interface'), ['--interface', ifaces]);
+  const viaInterface = compile(files, join(directory, 'interface'), ['--interface', ifaces, ...extra]);
   assert.equal(viaInterface.status, 0, `${name}: interface build failed\n${viaInterface.output}`);
   const interfaceExe = link(files, join(directory, 'interface'));
 
@@ -478,7 +478,7 @@ function proveEquivalent(name, files, directory, { stdout: expected, args = [], 
     readFileSync(join(directory, 'source', 'out.s'), 'utf8'),
     `${name}: the interface build emits different assembly from the source build`,
   );
-  const verified = compile(files, join(directory, 'verify'), ['--interface', ifaces, '--verify-interface']);
+  const verified = compile(files, join(directory, 'verify'), ['--interface', ifaces, '--verify-interface', ...extra]);
   assert.equal(verified.status, 0, `${name}: interfaces disagree with their sources\n${verified.output}`);
   assert.equal(
     readFileSync(join(directory, 'verify', 'out.s'), 'utf8'),
@@ -889,14 +889,14 @@ function proveCorpus() {
     else if (test.compileOnly || test.timing) {
       const source = compile(files, join(directory, 'source'), extra);
       assert.equal(source.status, 0, `${test.name}: source build failed\n${source.output}`);
-      const ifaces = emit(files, join(directory, 'emit'));
+      const ifaces = emit(files, join(directory, 'emit'), extra);
       proveDigests(ifaces);
       const viaInterface = compile(files, join(directory, 'interface'), ['--interface', ifaces, ...extra]);
       assert.equal(viaInterface.status, 0, `${test.name}: interface build failed\n${viaInterface.output}`);
     } else {
       // The format expresses every type the corpus uses (format 3); a program it refuses is a
       // failure, so a new store kind cannot land without an interface spelling.
-      proveEquivalent(test.name, files, directory, { stdout: test.stdout, args: test.args ?? [], env: test.env ?? {} });
+      proveEquivalent(test.name, files, directory, { stdout: test.stdout, args: test.args ?? [], env: test.env ?? {}, extra });
     }
     // A full run otherwise keeps two assemblies and binaries per case (many GiB).
     // Leave failures and targeted reproductions available for inspection.

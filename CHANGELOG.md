@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **P3 — Minimal effect-constraint polymorphism (`<$E>` / `<$E = ...>`) & elimination of 14 `*_may_suspend` duplicates**:
+  - Added generic effect-constraint parameters (`<$E>` and defaulted `<$E = no_suspend>`) in `compiler/native.grl` usable inside callable bounds (`FnOnce<no_block, $E>`, `Fn<$E>`, `fn<$E>`), with call-site effect arguments (`<$none>`, `<$no_alloc>`, `<$(no_alloc, no_suspend)>`, `<_, $none>`) on both free functions and methods, forwarding across generic helpers, automatic enclosing-effect inference when omitted, and lossless `.iface` round-tripping.
+  - Deleted all 14 `*_may_suspend` duplicate methods in `lib/sync.grl` (`lock_pair`, `Mutex::{lock, try_lock, recover, lock_until}`, `RwLock::{read, write, try_read, try_write, read_until, write_until, recover}`, `Condition::{wait, wait_until}`) by parameterizing each with `<..., $E = no_suspend>`, preserving `no_suspend`-by-default lock safety.
+  - Added 6 P3 regression tests in `tests/native-cases.json`, migrated `tests/sched/yield_holding_mutex.grl`, and updated `docs/reference.md`.
+
 - **P2 — Default `--trap-policy=abort` (B5a containment as explicit opt-in)**:
   - Flipped the default worker trap policy to `--trap-policy=abort` in `compiler/native.grl`, `compiler/runtime.grl`, and `compiler/pkg.grl`, preserving strict `: linear` conservation on all non-process-terminating paths by default.
   - Kept B5a worker-trap containment (`try_join`, 5-field `TaskFailure`, `task::containment_stats()`, `E6203`/`W0003`) available as an explicit opt-in via `--trap-policy=contain` or `[package] trap_policy = "contain"` in `grail.toml`.
