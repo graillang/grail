@@ -58,13 +58,13 @@ doubled := v.iter().filter(|x|x > 4).map(|x| x.* * 2).collect();
 ```
 
 `v.into_iter()` is the consuming form: it moves the elements out, and `v` is gone. Both forms
-come from `use iter;`. The consuming iterator, `IntoIter<T>`, reverses the buffer in place once
-so that popping each item visits the original order. Breaking early drops the remaining items.
+come from `use iter;`. The consuming iterator, `IntoIter<T>`, takes ownership of the buffer in
+constant time (`$no_alloc`) with a `[head..tail]` cursor, so starting iteration does no upfront
+work. Breaking early drops the remaining unconsumed items cleanly.
 A chain like `v.into_iter().map(|n| n * 2).fold(0, |a, n| a + n)` needs no heap allocation.
 
-`rev()` changes direction over the remaining items without allocating. On ranges and
-borrowed slices it switches ends in constant time. On `IntoIter` it reverses the remaining
-buffer in place. Generic code can ask for `I: iter::Iterator + iter::Reversible`.
+`rev()` changes direction over the remaining items in constant time without allocating on ranges,
+borrowed slices, and `IntoIter`. Generic code can ask for `I: iter::Iterator + iter::Reversible`.
 
 - To call `f` from the end, write `v.iter().rev().map(f)`. Taking just one item reads
   only the last element and calls `f` once.

@@ -7003,7 +7003,7 @@
   {
     "name": "iter-owned-drop-suffix",
     "source": "use iter;\nstruct G { n: u64 }\nimpl Drop for G { fn drop(&mut self) { println(self.n); } }\nfn main() {\n    v := G[G { n: 1 }, G { n: 2 }, G { n: 3 }];\n    for x in v.into_iter().take(1) { println(x.n + 10); }\n    println(99);\n}\n",
-    "stdout": "11\n1\n3\n2\n99\n",
+    "stdout": "11\n1\n2\n3\n99\n",
     "note": "Breaking an owned chain drops each remaining element exactly once."
   },
   {
@@ -9792,7 +9792,10 @@
       "native"
     ],
     "asmAbsent": [
-      "call rt_refine"
+      {
+        "in": "f_4_main_main",
+        "text": "call rt_refine"
+      }
     ],
     "note": "the guard states both float-class facts the field wants, so the literal owes no check at all"
   },
@@ -12750,7 +12753,7 @@
     "modules": [
       "compiler/pkg.grl"
     ],
-    "stdout": "name demo\nversion 0.1.0\nentry src/main.grl\ngrl-version 0.1\ndep logging req 1.2\ndep colors path ../colors\ndep marks git https://example/marks.git tag v2.0.0\ndep testkit dev req 0.4\nerror: line 1: [package] demo needs a version\nerror: line 1: workspaces are not implemented (docs/design/package-manager.md section 2.6)\nerror: line 1: invalid package name <Demo> (lowercase letters, digits, '_' and '-', starting with a letter)\nerror: line 4: unknown [package] key <extra>\nerror: line 5: a git dependency pins at most one of rev, tag and branch\n",
+    "stdout": "name demo\nversion 0.1.0\nentry src/main.grl\ngrl-version 0.1\ndep logging req 1.2\ndep colors path ../colors\ndep marks git https://example/marks.git tag v2.0.0\ndep testkit dev req 0.4\nerror: line 1: [package] demo needs a version\nworkspace\nmember a\n\nerror: line 1: invalid package name <Demo> (lowercase letters, digits, '_' and '-', starting with a letter)\nerror: line 4: unknown [package] key <extra>\nerror: line 5: a git dependency pins at most one of rev, tag and branch\n",
     "status": 0
   },
   {
@@ -32036,5 +32039,53 @@
     "source": "use sync;\nuse host;\nfn main() {\n    m := Mutex::new(40);\n    r := m.lock<u64, $none>(|v| { host::yield_now(); v.* + 2 });\n    rw := sync::RwLock::new(10);\n    r2 := rw.read<_, $none>(|v| { host::yield_now(); v.* });\n    println(r + r2);\n}\n",
     "stdout": "52\n",
     "note": "P3: Explicit method type + effect arguments (m.lock<u64, $none> and rw.read<_, $none>)."
+  },
+  {
+    "name": "p4c-into-iter-o1-and-partial-drop",
+    "note": "P4c: O(1) IntoIter<T> ($no_alloc, O(1) rev, narrow/wide/owned/ZST elements, exact Drop of unconsumed suffix)",
+    "source": "use iter;\n\nstruct Wide { a: u64, b: u64, c: u64, d: u64 }\nstruct Unit {}\nstruct Tracked { id: u64, sum: *mut u64, count: *mut u64 }\nimpl Drop for Tracked {\n    fn drop(&mut self) {\n        unsafe {\n            self.sum.write(self.sum.read() + self.id);\n            self.count.write(self.count.read() + 1);\n        }\n    }\n}\n\n$no_alloc\nfn take_into(v: u64[]) -> iter::IntoIter<u64> {\n    v.into_iter()\n}\n\nfn main() {\n    mut empty := u64[].into_iter();\n    assert(empty.next().is_none());\n\n    mut it := take_into(u64[10, 20, 30, 40]);\n    assert(it.next().expect(\"10\") == 10);\n    mut rit := it.rev();\n    assert(rit.next().expect(\"40\") == 40);\n    mut fit := rit.rev();\n    assert(fit.next().expect(\"20\") == 20);\n    assert(fit.next().expect(\"30\") == 30);\n    assert(fit.next().is_none());\n\n    mut bs := u8[3, 4, 5].into_iter().rev();\n    assert(bs.next().expect(\"5\") == 5);\n    assert(bs.next().expect(\"4\") == 4);\n\n    mut ws := Wide[Wide { a: 1, b: 2, c: 3, d: 4 }, Wide { a: 5, b: 6, c: 7, d: 8 }].into_iter();\n    w0 := ws.next().expect(\"w0\");\n    assert((w0.a == 1) && (w0.d == 4));\n\n    mut us := Unit[Unit {}, Unit {}].into_iter();\n    assert(us.next().is_some());\n    assert(us.next().is_some());\n    assert(us.next().is_none());\n\n    mut sum: u64 = 0;\n    mut count: u64 = 0;\n    {\n        sp := unsafe { (&mut sum).mut_ptr() };\n        cp := unsafe { (&mut count).mut_ptr() };\n        mut tv := Tracked[\n            Tracked { id: 10, sum: sp, count: cp },\n            Tracked { id: 20, sum: sp, count: cp },\n            Tracked { id: 30, sum: sp, count: cp },\n        ];\n        mut ti := tv.into_iter();\n        first := ti.next().expect(\"first\");\n        assert(first.id == 10);\n    }\n    assert((count == 3) && (sum == 60));\n\n    sum = 0;\n    count = 0;\n    {\n        sp := unsafe { (&mut sum).mut_ptr() };\n        cp := unsafe { (&mut count).mut_ptr() };\n        mut tv := Tracked[\n            Tracked { id: 100, sum: sp, count: cp },\n            Tracked { id: 200, sum: sp, count: cp },\n            Tracked { id: 300, sum: sp, count: cp },\n        ];\n        mut ti := tv.into_iter().rev();\n        last := ti.next().expect(\"last\");\n        assert(last.id == 300);\n    }\n    assert((count == 3) && (sum == 600));\n    println(\"ok\");\n}\n",
+    "stdout": "ok\n"
+  },
+  {
+    "name": "p4d-stdlib-contracts-positive",
+    "note": "P4d: dogfooded stdlib requires/ensures contracts across iter, rand, scalar, bytes, math, mem, bitset, strings",
+    "source": "use iter;\nuse rand;\nuse bytes;\nuse math;\nuse mem;\nuse bitset;\nuse strings;\n\nenum Flag { A, B, C }\n\nfn main() {\n    mut sum: u64 = 0;\n    for x in (0..10).step_by(3) { sum += x; }\n    assert(sum == 18);\n\n    mut rng := rand::Rng::from_seed(42);\n    assert(rng.u64_below(7) < 7);\n    r := rng.i64_range(-5, 5);\n    assert((r >= -5) && (r < 5));\n    assert(rng.f64().is_finite());\n\n    assert(10.u64().min(3) == 3);\n    assert(10.u64().max(30) == 30);\n    assert(10.u64().clamp(0, 5) == 5);\n    assert((-10).i32().clamp(-5, 5) == -5);\n    assert(2.5.clamp(0.0, 1.0) == 1.0);\n\n    buf := u8[1, 2, 3, 4, 5, 6, 7, 8, 9];\n    assert(buf.load_u64(0) != 0);\n\n    xs := f32[1.0, 2.0, 3.0];\n    ys := f32[4.0, 5.0, 6.0];\n    assert(math::dot_tree32(&xs, &ys) == 32.0);\n    assert(math::dot_tree32_fma(&xs, &ys) == 32.0);\n\n    mut b := mem::Bounded<u64, 4>::new();\n    b.push(10).ignore();\n    assert((b.len() == 1) && (b.capacity() == 4));\n\n    mut bs := bitset::BitSet<Flag>::empty();\n    bs.set(Flag::A);\n    assert(bs.count() == 1);\n\n    s := \"hello world\";\n    assert(s.slice_chars(0, 5).len() == 5);\n    println(\"ok\");\n}\n",
+    "stdout": "ok\n"
+  },
+  {
+    "name": "p4d-ensures-pins-borrowed-params",
+    "note": "P4d compiler fix: ensures clauses referencing borrowed parameters (&self, &[u8]) keep them live across NLL until return",
+    "source": "fn prefix_len(v: &[u8]) -> u64 ensures result <= v.len() {\n    n := v.len();\n    if n == 0 { return 0; }\n    return n;\n}\nstruct Counter { x: u64 }\nimpl Counter {\n    pub fn read(&self) -> u64 { self.x }\n    pub fn dec(&self) -> u64 ensures result <= self.x {\n        a := self.read();\n        if a > 0 { return a - 1; }\n        return a;\n    }\n}\nfn main() {\n    assert(prefix_len(\"hello\") == 5);\n    assert(prefix_len(\"\") == 0);\n    c := Counter { x: 4 };\n    assert(c.dec() == 3);\n    println(\"ok\");\n}\n",
+    "stdout": "ok\n"
+  },
+  {
+    "name": "p4d-strict-negative-literals",
+    "note": "P4d prover+validator fix: negative integer literals prove bounds under --strict-refinements",
+    "flags": [
+      "--strict-refinements"
+    ],
+    "source": "fn main() {\n    x: i64 = 50;\n    println(x.clamp(-32768, 32767));\n    println((-100).i64().clamp(-50, 50));\n}\n",
+    "stdout": "50\n-50\n"
+  },
+  {
+    "name": "p4d-step-by-zero-rejected",
+    "note": "P4d: iter::step_by(0) is rejected statically by its `requires step > 0` contract",
+    "source": "use iter;\nfn main() { for x in (0..5).step_by(0) { println(x); } }\n",
+    "reject": true,
+    "diagnostic": "the refinement `step > 0` is false at this call"
+  },
+  {
+    "name": "p4d-clamp-neg-bounds-rejected",
+    "note": "P4d: scalar::clamp(-1, -5) is rejected statically by its `requires low <= high` contract",
+    "source": "fn main() { println(0.i64().clamp(-1, -5)); }\n",
+    "reject": true,
+    "diagnostic": "the refinement `low <= high` is false at this call"
+  },
+  {
+    "name": "p4d-rand-range-neg-rejected",
+    "note": "P4d: rand::i64_range(-5, -10) is rejected statically by its `requires lo < hi` contract",
+    "source": "use rand;\nfn main() { println(rand::i64_range(-5, -10)); }\n",
+    "reject": true,
+    "diagnostic": "the refinement `lo < hi` is false at this call"
   }
 ]

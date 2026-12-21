@@ -1955,6 +1955,9 @@ struct Manifest {
     ambient_host_forbid: u64,
     // `inferred_public_effects = true`: opt in to exposing unannotated inferred effects across package boundaries.
     inferred_public_effects: u64,
+    // 1 when `[workspace]` is declared; `members` holds normalized relative member paths.
+    is_workspace: u64,
+    members: u8[][],
     exports: u8[][],
     name: u8[],
     version: u8[],
@@ -2247,6 +2250,25 @@ fn export_name(name: &[u8]) -> bool {
     }
     return true;
 }
+fn export_mod_name(name: &[u8]) -> bool {
+    if name.len() == 0 {
+        return false;
+    }
+    mut start: u64 = 0;
+    mut i: u64 = 0;
+    while i < name.len() {
+        if (i + 1 < name.len()) && (name[i] == ':') && (name[i + 1] == ':') {
+            if !export_name(name[start..i]) {
+                return false;
+            }
+            start = i + 2;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    return export_name(name[start..name.len()]);
+}
 // A package explicitly lists which public items cross its boundary. Order is
 // immaterial and duplicate names are diagnosed instead of shadowing.
 fn package_exports(doc: &TomlDoc) -> Err!u8[][] {
@@ -2258,7 +2280,7 @@ fn package_exports(doc: &TomlDoc) -> Err!u8[][] {
     t := &doc.tables[idx];
     for i in t.entries.len() {
         entry := &t.entries[i];
-        if !export_name(entry.key) {
+        if !export_mod_name(entry.key) {
             return err(entry.line, copyb("invalid module in [exports]"));
         }
         ev := &entry.value;
@@ -2310,25 +2332,108 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
             continue;
         }
         if eqb(t.path, "package")
+            || eqb(t.path, "workspace")
             || eqb(t.path, "exports")
             || eqb(t.path, "dependencies")
             || eqb(t.path, "dev-dependencies")
             || eqb(t.path, "registry") {
             continue;
         }
-        if eqb(t.path, "workspace") {
-            return err(
-                t.line,
-                copyb(
-                    "workspaces are not implemented (docs/design/package-manager.md section 2.6)"
-                )
-            );
-        }
         return err(t.line, catb("unknown table [", catb(t.path, "]")));
+    }
+    mut is_workspace: u64 = 0;
+    mut members := u8[][];
+    wi := toml_table_index(&doc, "workspace");
+    if wi != NO_INDEX {
+        is_workspace = 1;
+        wt := &doc.tables[wi];
+        mut has_members := false;
+        for i in wt.entries.len() {
+            mut e := &wt.entries[i];
+            if !eqb(e.key, "members") {
+                return err(e.line, catb("unknown [workspace] key <", catb(e.key, "> (members)")));
+            }
+            has_members = true;
+            ev := &e.value;
+            match ev {
+                TArr(items) => {
+                    if items.len() == 0 {
+                        return err(e.line, copyb("[workspace] members must not be empty"));
+                    }
+                    for j in items.len() {
+                        iv := &items[j];
+                        match iv {
+                            TStr(s) => {
+                                if s.len() == 0 {
+                                    return err(e.line, copyb("[workspace] member path must not be empty"));
+                                }
+                                if is_abs_pkg(s) {
+                                    return err(e.line, catb("[workspace] member path must be relative: ", s));
+                                }
+                                norm := norm_rel_path(s);
+                                if eqb(norm, "..") || startsb(norm, "../") {
+                                    return err(e.line, catb("[workspace] member path cannot escape workspace root: ", s));
+                                }
+                                for k in members.len() {
+                                    if eqb(members[k], norm) {
+                                        return err(e.line, catb("duplicate [workspace] member: ", s));
+                                    }
+                                }
+                                members.push(norm);
+                            },
+                            _ => { return err(e.line, copyb("[workspace] members must be path strings")); }
+                        }
+                    }
+                },
+                _ => { return err(e.line, copyb("[workspace] members must be an array of paths")); }
+            }
+        }
+        if !has_members {
+            return err(wt.line, copyb("[workspace] requires a members list"));
+        }
     }
     pi := toml_table_index(&doc, "package");
     if pi == NO_INDEX {
-        return err(0, copyb("a manifest needs a [package] table"));
+        if is_workspace == 0 {
+            return err(0, copyb("a manifest needs a [package] table"));
+        }
+        if (toml_table_index(&doc, "dependencies") != NO_INDEX)
+            || (toml_table_index(&doc, "dev-dependencies") != NO_INDEX)
+            || (toml_table_index(&doc, "exports") != NO_INDEX) {
+            return err(0, copyb("virtual [workspace] manifest cannot declare [dependencies], [dev-dependencies], or [exports] without [package]"));
+        }
+        mut wregistry := u8[];
+        wri := toml_table_index(&doc, "registry");
+        if wri != NO_INDEX {
+            wt2 := &doc.tables[wri];
+            for i in wt2.entries.len() {
+                mut e := &wt2.entries[i];
+                if !eqb(e.key, "index") {
+                    return err(e.line, catb("unknown [registry] key <", catb(e.key, "> (index)")));
+                }
+                ev := &e.value;
+                match ev {
+                    TStr(s) => { wregistry = copyb(s); },
+                    _ => { return err(e.line, copyb("[registry] index must be a string")); }
+                }
+            }
+        }
+        return Manifest {
+            unsafe_forbid: 0,
+            trap_policy: 0,
+            ambient_host_forbid: 0,
+            inferred_public_effects: 0,
+            is_workspace: 1,
+            members: members,
+            exports: u8[][],
+            name: u8[],
+            version: u8[],
+            grl_version: u8[],
+            entry: u8[],
+            registry: wregistry,
+            deps: Dep[],
+            text: copyb(text),
+        };
     }
     pkg := &doc.tables[pi];
     mut name := u8[];
@@ -2542,6 +2647,8 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
         trap_policy: trap_policy,
         ambient_host_forbid: ambient_host_forbid,
         inferred_public_effects: inferred_public_effects,
+        is_workspace: is_workspace,
+        members: members,
         exports: exports,
         name: name,
         version: version,
@@ -2557,6 +2664,20 @@ pub fn manifest_report(text: &[u8]) -> u8[] {
     match manifest_parse(text) {
         m: Manifest => {
             mut out := u8[];
+            if (m.is_workspace != 0) && (m.name.len() == 0) {
+                pushb(&mut out, "workspace\n");
+                for i in m.members.len() {
+                    pushb(&mut out, "member ");
+                    pushb(&mut out, m.members[i]);
+                    out.push('\n');
+                }
+                if m.registry.len() != 0 {
+                    pushb(&mut out, "registry ");
+                    pushb(&mut out, m.registry);
+                    out.push('\n');
+                }
+                return out;
+            }
             pushb(&mut out, "name ");
             pushb(&mut out, m.name);
             out.push('\n');
@@ -2566,6 +2687,13 @@ pub fn manifest_report(text: &[u8]) -> u8[] {
             pushb(&mut out, "entry ");
             pushb(&mut out, m.entry);
             out.push('\n');
+            if m.is_workspace != 0 {
+                for i in m.members.len() {
+                    pushb(&mut out, "member ");
+                    pushb(&mut out, m.members[i]);
+                    out.push('\n');
+                }
+            }
             if m.unsafe_forbid != 0 {
                 pushb(&mut out, "unsafe forbid\n");
             }
@@ -4613,12 +4741,79 @@ fn resolve_path(dir: &[u8], rel: &[u8]) -> u8[] {
     }
     return path_join(dir, rel);
 }
+fn norm_rel_path(p: &[u8]) -> u8[] {
+    mut parts := u8[][];
+    abs := (p.len() != 0) && is_sep(p[0].u64());
+    mut i: u64 = 0;
+    while i < p.len() {
+        while (i < p.len()) && is_sep(p[i].u64()) {
+            i += 1;
+        }
+        start := i;
+        while (i < p.len()) && !is_sep(p[i].u64()) {
+            i += 1;
+        }
+        if i == start {
+            continue;
+        }
+        seg := head_from(p, start, i);
+        if eqb(seg, ".") {
+            continue;
+        }
+        if eqb(seg, "..") {
+            if (parts.len() != 0) && !eqb(parts[parts.len() - 1], "..") {
+                _ := parts.pop();
+            } else if !abs {
+                parts.push(seg);
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    mut out := u8[];
+    if abs {
+        out.push('/');
+    }
+    for k in parts.len() {
+        if k != 0 {
+            out.push('/');
+        }
+        pushb(&mut out, parts[k]);
+    }
+    return out;
+}
+fn abs_dir(dir: &[u8]) -> u8[] {
+    if dir.len() == 0 {
+        return norm_rel_path(host::cwd());
+    }
+    if is_abs_pkg(dir) {
+        return norm_rel_path(dir);
+    }
+    return norm_rel_path(path_join(host::cwd(), dir));
+}
+fn rel_between(base: &[u8], child: &[u8]) -> u8[] {
+    b := norm_rel_path(base);
+    c := norm_rel_path(child);
+    if eqb(b, c) {
+        return u8[];
+    }
+    mut prefix := copyb(b);
+    if (prefix.len() == 0) || !is_sep(prefix[prefix.len() - 1].u64()) {
+        prefix.push('/');
+    }
+    if startsb(c, prefix) {
+        return tail_from(c, prefix.len());
+    }
+    return copyb("!");
+}
 fn empty_manifest() -> Manifest {
     return Manifest {
         unsafe_forbid: 0,
         trap_policy: 0,
         ambient_host_forbid: 0,
         inferred_public_effects: 0,
+        is_workspace: 0,
+        members: u8[][],
         exports: u8[][],
         name: u8[],
         version: u8[],
@@ -4628,6 +4823,216 @@ fn empty_manifest() -> Manifest {
         deps: Dep[],
         text: u8[],
     };
+}
+pub struct WorkspaceMember {
+    pub name: u8[],
+    pub dir: u8[],
+    pub rel: u8[],
+    pub has_entry: bool
+}
+pub struct Workspace {
+    pub root: u8[],
+    pub is_workspace: bool,
+    pub has_root_pkg: bool,
+    pub members: WorkspaceMember[],
+    pub err: u8[]
+}
+fn ws_contains_member(m: &Manifest, rel: &[u8]) -> bool {
+    if m.is_workspace == 0 {
+        return false;
+    }
+    if (rel.len() == 0) && (m.name.len() != 0) {
+        return true;
+    }
+    for i in m.members.len() {
+        if eqb(m.members[i], rel) {
+            return true;
+        }
+    }
+    return false;
+}
+fn find_workspace_for(dir: &[u8]) -> u8[] {
+    here := abs_dir(dir);
+    mut ignore := u8[];
+    m0 := load_manifest_at(here, &mut ignore);
+    if (ignore.len() == 0) && (m0.is_workspace != 0) {
+        return here;
+    }
+    mut cur := copyb(here);
+    for step in 64 {
+        parent := parent_dir(cur);
+        if (parent.len() == 0) || eqb(parent, cur) {
+            return u8[];
+        }
+        if host::exists(manifest_path(parent)) != 0 {
+            mut pe := u8[];
+            pm := load_manifest_at(parent, &mut pe);
+            if (pe.len() == 0) && (pm.is_workspace != 0) {
+                rel := rel_between(parent, here);
+                if !eqb(rel, "!") && ws_contains_member(&pm, rel) {
+                    return norm_rel_path(parent);
+                }
+            }
+        }
+        cur = parent;
+    }
+    return u8[];
+}
+pub fn workspace_at(dir: &[u8]) -> Workspace {
+    ws_root := find_workspace_for(dir);
+    if ws_root.len() == 0 {
+        return Workspace { root: copyb(dir), is_workspace: false, has_root_pkg: true, members: WorkspaceMember[], err: u8[] };
+    }
+    mut err := u8[];
+    wm := load_manifest_at(ws_root, &mut err);
+    if err.len() != 0 {
+        return Workspace { root: ws_root, is_workspace: true, has_root_pkg: false, members: WorkspaceMember[], err: err };
+    }
+    mut members := WorkspaceMember[];
+    has_root_pkg := wm.name.len() != 0;
+    if has_root_pkg {
+        has_e := host::exists(path_join(ws_root, wm.entry)) != 0;
+        members.push(WorkspaceMember { name: copyb(wm.name), dir: copyb(ws_root), rel: u8[], has_entry: has_e });
+    }
+    for i in wm.members.len() {
+        rel := copyb(wm.members[i]);
+        if (rel.len() == 0) && has_root_pkg {
+            continue;
+        }
+        mdir := resolve_path(ws_root, rel);
+        if !dir_exists(mdir) {
+            return Workspace { root: ws_root, is_workspace: true, has_root_pkg: has_root_pkg, members: WorkspaceMember[], err: catb("workspace member directory does not exist: ", rel) };
+        }
+        mut me := u8[];
+        mm := load_manifest_at(mdir, &mut me);
+        if me.len() != 0 {
+            return Workspace { root: ws_root, is_workspace: true, has_root_pkg: has_root_pkg, members: WorkspaceMember[], err: cat3("workspace member ", rel, catb(": ", me)) };
+        }
+        if mm.name.len() == 0 {
+            return Workspace { root: ws_root, is_workspace: true, has_root_pkg: has_root_pkg, members: WorkspaceMember[], err: catb("workspace member has no [package] table: ", rel) };
+        }
+        for k in members.len() {
+            if eqb(members[k].name, mm.name) {
+                return Workspace { root: ws_root, is_workspace: true, has_root_pkg: has_root_pkg, members: WorkspaceMember[], err: catb("duplicate workspace package name: ", mm.name) };
+            }
+        }
+        has_e := host::exists(path_join(mdir, mm.entry)) != 0;
+        members.push(WorkspaceMember { name: copyb(mm.name), dir: mdir, rel: rel, has_entry: has_e });
+    }
+    return Workspace { root: ws_root, is_workspace: true, has_root_pkg: has_root_pkg, members: members, err: u8[] };
+}
+pub fn workspace_info() -> Workspace {
+    return workspace_at(find_root());
+}
+pub fn is_virtual_workspace() -> bool {
+    dir := find_root();
+    mut err := u8[];
+    m := load_manifest_at(dir, &mut err);
+    return (err.len() == 0) && (m.is_workspace != 0) && (m.name.len() == 0);
+}
+pub fn target_root() -> u8[] {
+    dir := find_root();
+    ws := find_workspace_for(dir);
+    if ws.len() != 0 {
+        return ws;
+    }
+    return dir;
+}
+pub fn plan_for(pkg_name: &[u8], dev: u64) -> Plan {
+    if pkg_name.len() == 0 {
+        return plan(dev);
+    }
+    ws := workspace_info();
+    if ws.err.len() != 0 {
+        mut e := copyb(ws.err);
+        fail(&mut e);
+        return plan_new();
+    }
+    if ws.is_workspace {
+        for i in ws.members.len() {
+            if eqb(ws.members[i].name, pkg_name) {
+                mut err := u8[];
+                p := plan_at(copyb(ws.members[i].dir), dev, &mut err);
+                if err.len() != 0 {
+                    fail(&mut err);
+                }
+                return p;
+            }
+        }
+        mut e := catb("unknown workspace package: ", pkg_name);
+        fail(&mut e);
+        return plan_new();
+    }
+    dir := find_root();
+    mut err := u8[];
+    m := load_manifest_at(dir, &mut err);
+    if err.len() != 0 {
+        fail(&mut err);
+        return plan_new();
+    }
+    if eqb(m.name, pkg_name) {
+        p := plan_at(dir, dev, &mut err);
+        if err.len() != 0 {
+            fail(&mut err);
+        }
+        return p;
+    }
+    mut e := catb("package not found: ", pkg_name);
+    fail(&mut e);
+    return plan_new();
+}
+fn ws_synthetic_manifest(ws: &Workspace, wm: &Manifest) -> Manifest {
+    mut deps := Dep[];
+    if ws.has_root_pkg {
+        for i in wm.deps.len() {
+            d := &wm.deps[i];
+            deps.push(dep_new(copyb(d.name), d.kind, copyb(d.req), copyb(d.path), copyb(d.url), d.pin_kind, copyb(d.pin), d.dev, d.line));
+        }
+    }
+    for i in ws.members.len() {
+        mem := &ws.members[i];
+        if mem.rel.len() == 0 {
+            continue;
+        }
+        mut exists := false;
+        for j in deps.len() {
+            if eqb(deps[j].name, mem.name) {
+                exists = true;
+            }
+        }
+        if !exists {
+            deps.push(dep_new(copyb(mem.name), KIND_PATH, u8[], copyb(mem.rel), u8[], 0, u8[], 0, 0));
+        }
+    }
+    mut name := copyb(wm.name);
+    mut version := copyb(wm.version);
+    if !ws.has_root_pkg {
+        name = copyb("workspace");
+        version = copyb("0.0.0");
+    }
+    return Manifest {
+        unsafe_forbid: wm.unsafe_forbid,
+        trap_policy: wm.trap_policy,
+        ambient_host_forbid: wm.ambient_host_forbid,
+        inferred_public_effects: wm.inferred_public_effects,
+        is_workspace: wm.is_workspace,
+        members: copy_paths(&wm.members),
+        exports: copy_paths(&wm.exports),
+        name: name,
+        version: version,
+        grl_version: copyb(wm.grl_version),
+        entry: copyb(wm.entry),
+        registry: copyb(wm.registry),
+        deps: deps,
+        text: copyb(wm.text),
+    };
+}
+fn copy_paths(xs: &u8[][]) -> u8[][] {
+    mut out := u8[][];
+    for i in xs.len() {
+        out.push(copyb(xs[i]));
+    }
+    return out;
 }
 fn load_manifest_at(dir: &[u8], err: &mut u8[]) -> Manifest {
     mut text := file_read(manifest_path(dir));
@@ -4720,28 +5125,32 @@ fn manifest_cand(
     text: &[u8],
     rev: &[u8],
     registry: &[u8],
+    include_dev: bool,
     err: &mut u8[]
 ) -> Cand {
     mut out := cand_new(copyb(m.name), copyb(m.version), kind, copyb(text));
     out.rev = copyb(rev);
     for i in m.deps.len() {
         mut d := &m.deps[i];
-        if d.dev != 0 {
+        if (d.dev != 0) && !include_dev {
             continue;
-        }
-        if d.kind == KIND_PATH {
-            mut msg := catb("package <", m.name);
-            msg = catb(msg, "> has a path dependency <");
-            msg = catb(msg, d.name);
-            msg = catb(
-                msg,
-                ">: path dependencies are only supported in the root package"
-            );
-            set_err(err, msg);
-            return cand_new(u8[], u8[], kind, copyb(text));
         }
         mut dep_text := copyb(d.url);
         mut dep_req := copyb("*");
+        if d.kind == KIND_PATH {
+            if kind != KIND_PATH {
+                mut msg := catb("package <", m.name);
+                msg = catb(msg, "> has a path dependency <");
+                msg = catb(msg, d.name);
+                msg = catb(
+                    msg,
+                    ">: path dependencies are only supported in the root package"
+                );
+                set_err(err, msg);
+                return cand_new(u8[], u8[], kind, copyb(text));
+            }
+            dep_text = norm_rel_path(resolve_path(text, d.path));
+        }
         if d.kind == KIND_REGISTRY {
             dep_text = copyb(registry);
             dep_req = copyb(d.req);
@@ -4772,12 +5181,22 @@ fn manifest_cand(
     return out;
 }
 // Candidates for one wanted package: the engine's only effect boundary.
+fn path_in_list(list: &u8[][], path: &[u8]) -> bool {
+    np := norm_rel_path(path);
+    for i in list.len() {
+        if eqb(list[i], np) {
+            return true;
+        }
+    }
+    return false;
+}
 fn load_want(
     s: &mut Store,
     e: &mut Engine,
     w: &Want,
     dir: &[u8],
     registry: &[u8],
+    ws_members: &u8[][],
     err: &mut u8[]
 ) -> u64 {
     if w.kind == KIND_REGISTRY {
@@ -4820,7 +5239,8 @@ fn load_want(
             set_err(err, msg);
             return 1;
         }
-        cand := manifest_cand(&m, KIND_PATH, w.text, u8[], registry, &mut err);
+        inc_dev := path_in_list(ws_members, w.text);
+        cand := manifest_cand(&m, KIND_PATH, w.text, u8[], registry, inc_dev, &mut err);
         if cand.name.len() == 0 {
             return 1;
         }
@@ -4854,7 +5274,7 @@ fn load_want(
         set_err(err, msg);
         return 1;
     }
-    cand := manifest_cand(&m, KIND_GIT, w.text, rev, registry, &mut err);
+    cand := manifest_cand(&m, KIND_GIT, w.text, rev, registry, false, &mut err);
     if cand.name.len() == 0 {
         return 1;
     }
@@ -4866,12 +5286,13 @@ fn load_want(
 }
 // Resolve the project: roots from the manifest, choices preferred from the lock (except for `ignore`,
 // which is `grail update NAME`), candidates loaded on demand.
-fn project_resolve(
+fn project_resolve_ws(
     dir: &[u8],
     registry: &[u8],
     roots: Edge[],
     locked: &Lock,
     ignore: &[u8],
+    ws_members: &u8[][],
     store: &mut Store,
     err: &mut u8[]
 ) -> Engine {
@@ -4919,12 +5340,24 @@ fn project_resolve(
         }
         e.wants = Want[];
         for i in wants.len() {
-            if load_want(&mut store, &mut e, &wants[i], dir, registry, &mut err) != 0 {
+            if load_want(&mut store, &mut e, &wants[i], dir, registry, ws_members, &mut err) != 0 {
                 return e;
             }
         }
     }
     return e;
+}
+fn project_resolve(
+    dir: &[u8],
+    registry: &[u8],
+    roots: Edge[],
+    locked: &Lock,
+    ignore: &[u8],
+    store: &mut Store,
+    err: &mut u8[]
+) -> Engine {
+    none := u8[][];
+    return project_resolve_ws(dir, registry, roots, locked, ignore, &none, &mut store, &mut err);
 }
 fn pick_version(e: &Engine, name: &[u8]) -> u8[] {
     pi := engine_pick_index(e, name);
@@ -5274,7 +5707,9 @@ fn instance_rules(out: &mut Plan, insts: &Inst[], err: &mut u8[]) -> bool {
         inst := &insts[x];
         push_rule(&mut out.rules, inst.id, "dir", catb(inst.dir, "/"));
         if x == 0 {
-            push_rule(&mut out.rules, inst.id, "dir", inst.files[0]);
+            if inst.files.len() != 0 {
+                push_rule(&mut out.rules, inst.id, "dir", inst.files[0]);
+            }
             push_rule(&mut out.rules, inst.id, "dir", inst.tests);
         }
         if inst.forbid != 0 {
@@ -5295,7 +5730,7 @@ fn instance_rules(out: &mut Plan, insts: &Inst[], err: &mut u8[]) -> bool {
         mut idents := u8[][];
         mut paths := u8[][];
         for k in inst.files.len() {
-            if (x != 0) || (k != 0) {
+            if (x != 0) || !eqb(inst.files[k], out.entry) {
                 out.modules.push(copyb(inst.files[k]));
             }
             if inst.mods[k].len() == 0 {
@@ -5335,9 +5770,13 @@ fn instance_rules(out: &mut Plan, insts: &Inst[], err: &mut u8[]) -> bool {
         }
         for e in inst.exports.len() {
             path := &inst.exports[e];
-            mut cut := 0;
-            while (cut + 1 < path.len()) && !((path[cut] == ':') && (path[cut + 1] == ':')) {
-                cut += 1;
+            mut cut := path.len();
+            mut ci: u64 = 0;
+            while ci + 1 < path.len() {
+                if (path[ci] == ':') && (path[ci + 1] == ':') {
+                    cut = ci;
+                }
+                ci += 1;
             }
             module := head_from(path, 0, cut);
             mut ident := copyb(module);
@@ -5354,20 +5793,49 @@ fn instance_rules(out: &mut Plan, insts: &Inst[], err: &mut u8[]) -> bool {
 pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
     mut out := plan_new();
     m := load_manifest_at(dir, &mut err);
-    if m.name.len() == 0 {
+    if err.len() != 0 {
         return out;
     }
-    // Every `grl-version` in the graph must accept this compiler, starting with the root's.
+    if m.name.len() == 0 {
+        set_err(err, "this manifest is a virtual [workspace] root; select a member with -p <package> or run inside a member directory");
+        return out;
+    }
     if !grl_version_ok(&m, &mut err) {
         return out;
     }
-    mut text := file_read(lock_path(dir));
+    ws_root := find_workspace_for(dir);
+    in_ws := ws_root.len() != 0;
+    lock_dir := if in_ws { copyb(ws_root) } else { copyb(dir) };
+    mem_rel := if in_ws { rel_between(ws_root, abs_dir(dir)) } else { u8[] };
+    mut ws_members_rel := u8[][];
+    mut ws_registry := u8[];
+    mut ws_synth := empty_manifest();
+    if in_ws {
+        ws := workspace_at(ws_root);
+        if ws.err.len() != 0 {
+            set_err(err, ws.err);
+            return out;
+        }
+        mut we := u8[];
+        wm := load_manifest_at(ws_root, &mut we);
+        if we.len() != 0 {
+            set_err(err, we);
+            return out;
+        }
+        ws_registry = project_registry_of(&wm);
+        ws_synth = ws_synthetic_manifest(&ws, &wm);
+        for mi in ws.members.len() {
+            if ws.members[mi].rel.len() != 0 {
+                ws_members_rel.push(copyb(ws.members[mi].rel));
+            }
+        }
+    }
+    mut text := file_read(lock_path(lock_dir));
     mut l := lock_new(copyb(m.name));
+    mut synthetic_single := false;
     if text.len() == 0 {
-        // A lockfile is the resolution of requirements. A package with none has nothing to lock, so
-        // it builds without one; as soon as it has a dependency the lock is mandatory.
         if m.deps.len() != 0 {
-            mut msg := catb("no grail.lock next to ", manifest_path(dir));
+            mut msg := catb("no grail.lock next to ", manifest_path(lock_dir));
             msg = catb(
                 msg,
                 "\n  run `grail update` to resolve the manifest and write one"
@@ -5378,6 +5846,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         mut root_node := lnode_new(copyb(m.name), copyb(m.version), copyb("root"));
         root_node.manifest = manifest_key(&m);
         l.nodes.push(root_node);
+        synthetic_single = true;
     } else {
         match lock_parse(text) {
             parsed: Lock => {
@@ -5390,30 +5859,107 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         }
     }
     mut registry := project_registry_of(&m);
-    if !check_locked_manifest(&l, lock_root(&l), &m, registry, &mut err) || !lock_roles(&mut l, &m, false, &mut err) {
-        // Even a stale lock cannot mask the compiler constraint at a new live path.
-        for i in m.deps.len() {
-            dep := &m.deps[i];
-            if (dep.kind == KIND_PATH) && ((dep.dev == 0) || (dev != 0)) {
-                mut reason := u8[];
-                dm := load_manifest_at(resolve_path(dir, dep.path), &mut reason);
-                if (reason.len() == 0) && !dependency_version_ok(&dm, &mut err) {
-                    return out;
+    if (registry.len() == 0) && (ws_registry.len() != 0) {
+        registry = copyb(ws_registry);
+    }
+    mut root := lock_root(&l);
+    if in_ws && !synthetic_single {
+        if mem_rel.len() != 0 {
+            root = NO_INDEX;
+            for i in l.nodes.len() {
+                if eqb(l.nodes[i].name, m.name) && eqb(l.nodes[i].source, "path") && eqb(norm_rel_path(l.nodes[i].path), mem_rel) {
+                    root = i;
+                    break;
                 }
             }
+            if !check_locked_manifest_at(&l, root, &m, mem_rel, registry, true, &mut err) {
+                for i in m.deps.len() {
+                    dep := &m.deps[i];
+                    if (dep.kind == KIND_PATH) && ((dep.dev == 0) || (dev != 0)) {
+                        mut reason := u8[];
+                        dm := load_manifest_at(resolve_path(dir, dep.path), &mut reason);
+                        if (reason.len() == 0) && !dependency_version_ok(&dm, &mut err) {
+                            return out;
+                        }
+                    }
+                }
+                return out;
+            }
+        } else {
+            if !check_locked_manifest_at(&l, root, &ws_synth, u8[], registry, true, &mut err) {
+                return out;
+            }
         }
-        return out;
+    } else {
+        if !check_locked_manifest(&l, root, &m, registry, &mut err) || !lock_roles(&mut l, &m, false, &mut err) {
+            for i in m.deps.len() {
+                dep := &m.deps[i];
+                if (dep.kind == KIND_PATH) && ((dep.dev == 0) || (dev != 0)) {
+                    mut reason := u8[];
+                    dm := load_manifest_at(resolve_path(dir, dep.path), &mut reason);
+                    if (reason.len() == 0) && !dependency_version_ok(&dm, &mut err) {
+                        return out;
+                    }
+                }
+            }
+            return out;
+        }
     }
     mut store := store_new(0);
     out.name = copyb(m.name);
     out.version = copyb(m.version);
     out.entry = path_join(dir, m.entry);
-    root := lock_root(&l);
-    // Package instances: the root first, then every locked package in lock order.
+    root_files_check := src_files(dir);
+    if (dev == 0) && (host::exists(out.entry) == 0) && (root_files_check.len() != 0) {
+        out.entry = path_join(path_join(dir, "src"), root_files_check[0]);
+    }
     mut order := u64[root];
-    for i in l.nodes.len() {
-        if i != root {
-            order.push(i);
+    if in_ws && !synthetic_single {
+        mut seen_n := u64[];
+        for i in l.nodes.len() {
+            seen_n.push(0);
+        }
+        seen_n[root] = 1;
+        mut q := u64[root];
+        mut qi: u64 = 0;
+        while qi < q.len() {
+            u := q[qi];
+            qi += 1;
+            mut um := empty_manifest();
+            if u == root {
+                um = load_manifest_at(dir, &mut err);
+            } else {
+                udir := node_dir(&mut store, &l.nodes[u], lock_dir, &mut err);
+                if udir.len() == 0 {
+                    return plan_new();
+                }
+                um = load_manifest_at(udir, &mut err);
+            }
+            if err.len() != 0 {
+                return plan_new();
+            }
+            for j in um.deps.len() {
+                d := &um.deps[j];
+                if (d.dev != 0) && ((u != root) || (dev == 0)) {
+                    continue;
+                }
+                for k in l.nodes[u].dep_names.len() {
+                    if eqb(l.nodes[u].dep_names[k], d.name) {
+                        dest := lock_find_v(&l, l.nodes[u].dep_names[k], l.nodes[u].dep_versions[k]);
+                        if (dest != NO_INDEX) && (seen_n[dest] == 0) {
+                            seen_n[dest] = 1;
+                            q.push(dest);
+                            order.push(dest);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for i in l.nodes.len() {
+            if i != root {
+                order.push(i);
+            }
         }
     }
     mut insts := Inst[];
@@ -5424,7 +5970,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
     for oi in order.len() {
         i := order[oi];
         mut n := &l.nodes[i];
-        if (i != root) && (n.dev != 0) && (dev == 0) {
+        if (!in_ws || synthetic_single) && (i != root) && (n.dev != 0) && (dev == 0) {
             continue;
         }
         mut files := u8[][];
@@ -5437,7 +5983,9 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         mut tests := u8[];
         if i == root {
             src = path_join(dir, "src");
-            files.push(copyb(out.entry));
+            if host::exists(out.entry) != 0 {
+                files.push(copyb(out.entry));
+            }
             root_files := src_files(dir);
             for k in root_files.len() {
                 f := path_join(src, root_files[k]);
@@ -5452,10 +6000,9 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
             trap_policy = m.trap_policy;
             ambient_host_forbid = m.ambient_host_forbid;
             inferred_public_effects = m.inferred_public_effects;
-            // A project's tests are its own code: they see its dependencies and follow its policy.
             tests = catb(path_join(dir, "tests"), "/");
         } else {
-            pkg_dir := node_dir(&mut store, &n, dir, &mut err);
+            pkg_dir := node_dir(&mut store, &n, lock_dir, &mut err);
             if pkg_dir.len() == 0 {
                 return plan_new();
             }
@@ -5467,7 +6014,9 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
                 stale_lock(&mut err, n.name);
                 return plan_new();
             }
-            if !check_locked_manifest(&l, i, &dm, registry, &mut err) {
+            n_rel := if eqb(n.source, "path") { norm_rel_path(n.path) } else { u8[] };
+            n_ws := in_ws && eqb(n.source, "path") && path_in_list(&ws_members_rel, n.path);
+            if !check_locked_manifest_at(&l, i, &dm, n_rel, registry, n_ws, &mut err) {
                 return plan_new();
             }
             src = path_join(pkg_dir, "src");
@@ -5583,6 +6132,13 @@ fn manifest_key(m: &Manifest) -> u8[] {
     manifest_part(&mut data, m.grl_version);
     manifest_part(&mut data, m.registry);
     manifest_part(&mut data, m.entry);
+    if m.is_workspace != 0 {
+        manifest_part(&mut data, "ws");
+        manifest_part(&mut data, dec(m.members.len()));
+        for i in m.members.len() {
+            manifest_part(&mut data, m.members[i]);
+        }
+    }
     manifest_part(&mut data, dec(m.exports.len()));
     for i in m.exports.len() {
         manifest_part(&mut data, m.exports[i]);
@@ -5609,12 +6165,14 @@ fn stale_lock(err: &mut u8[], name: &[u8]) -> bool {
     set_err(err, catb("[E6108]: grail.lock does not match the dependency graph; run grail update\n  = missing or changed package: ", name));
     return false;
 }
-fn edge_matches(d: &Dep, n: &LNode, registry: &[u8]) -> bool {
+fn edge_matches_at(d: &Dep, n: &LNode, m_rel: &[u8], registry: &[u8]) -> bool {
     if !eqb(n.source, source_name(d.kind)) {
         return false;
     }
     if d.kind == KIND_PATH {
-        return eqb(n.path, d.path);
+        want := norm_rel_path(resolve_path(m_rel, d.path));
+        got := norm_rel_path(n.path);
+        return eqb(got, want);
     }
     if d.kind == KIND_GIT {
         return eqb(n.url, d.url) && (n.rev.len() == 40) && ((d.pin_kind != PIN_REV) || startsb(n.rev, d.pin));
@@ -5632,9 +6190,10 @@ fn edge_matches(d: &Dep, n: &LNode, registry: &[u8]) -> bool {
         bad: Err => { return false; }
     }
 }
-// Check both directions: every live dependency has exactly one matching edge, and
-// the edge count agrees. Never use a version from an edge without checking its node.
-fn check_locked_manifest(l: &Lock, idx: u64, m: &Manifest, registry: &[u8], err: &mut u8[]) -> bool {
+fn edge_matches(d: &Dep, n: &LNode, registry: &[u8]) -> bool {
+    return edge_matches_at(d, n, u8[], registry);
+}
+fn check_locked_manifest_at(l: &Lock, idx: u64, m: &Manifest, m_rel: &[u8], registry: &[u8], include_dev: bool, err: &mut u8[]) -> bool {
     if (idx == NO_INDEX) || !eqb(l.nodes[idx].name, m.name) {
         return stale_lock(err, m.name);
     }
@@ -5642,11 +6201,10 @@ fn check_locked_manifest(l: &Lock, idx: u64, m: &Manifest, registry: &[u8], err:
     mut count := 0;
     for i in m.deps.len() {
         dep := &m.deps[i];
-        if (dep.dev != 0) && !eqb(n.source, "root") {
+        if (dep.dev != 0) && !eqb(n.source, "root") && !include_dev {
             continue;
         }
         count += 1;
-        // A manifest names each dependency once, so its node has exactly one edge of that name.
         mut target := NO_INDEX;
         mut hits := 0;
         for j in n.dep_names.len() {
@@ -5655,7 +6213,7 @@ fn check_locked_manifest(l: &Lock, idx: u64, m: &Manifest, registry: &[u8], err:
                 target = lock_find_v(l, dep.name, n.dep_versions[j]);
             }
         }
-        if (hits != 1) || (target == NO_INDEX) || !edge_matches(&dep, &l.nodes[target], registry) {
+        if (hits != 1) || (target == NO_INDEX) || !edge_matches_at(&dep, &l.nodes[target], m_rel, registry) {
             return stale_lock(err, dep.name);
         }
     }
@@ -5663,6 +6221,9 @@ fn check_locked_manifest(l: &Lock, idx: u64, m: &Manifest, registry: &[u8], err:
         return stale_lock(err, m.name);
     }
     return true;
+}
+fn check_locked_manifest(l: &Lock, idx: u64, m: &Manifest, registry: &[u8], err: &mut u8[]) -> bool {
+    return check_locked_manifest_at(l, idx, m, u8[], registry, false, err);
 }
 
 // ---- the commands (section 7) ----
@@ -5730,14 +6291,40 @@ fn update_command(args: &u8[][]) -> u64 {
             names.push(a);
         }
     }
-    dir := find_root();
+    mut dir := find_root();
     mut err := u8[];
-    m := load_manifest_at(dir, &mut err);
-    if m.name.len() == 0 {
+    ws := workspace_at(dir);
+    if ws.err.len() != 0 {
+        set_err(&mut err, ws.err);
         return fail(&mut err);
     }
-    if !grl_version_ok(&m, &mut err) {
-        return fail(&mut err);
+    mut ws_members_rel := u8[][];
+    mut m := empty_manifest();
+    if ws.is_workspace {
+        dir = copyb(ws.root);
+        wm := load_manifest_at(dir, &mut err);
+        if err.len() != 0 {
+            return fail(&mut err);
+        }
+        for mi in ws.members.len() {
+            if ws.members[mi].rel.len() != 0 {
+                ws_members_rel.push(copyb(ws.members[mi].rel));
+            }
+            mut me := u8[];
+            mm := load_manifest_at(ws.members[mi].dir, &mut me);
+            if (me.len() == 0) && !grl_version_ok(&mm, &mut err) {
+                return fail(&mut err);
+            }
+        }
+        m = ws_synthetic_manifest(&ws, &wm);
+    } else {
+        m = load_manifest_at(dir, &mut err);
+        if m.name.len() == 0 {
+            return fail(&mut err);
+        }
+        if !grl_version_ok(&m, &mut err) {
+            return fail(&mut err);
+        }
     }
     mut registry := project_registry_of(&m);
     mut store := store_new(offline);
@@ -5749,12 +6336,13 @@ fn update_command(args: &u8[][]) -> u64 {
         return fail(&mut err);
     }
     if names.len() == 0 {
-        mut e := project_resolve(
+        mut e := project_resolve_ws(
             dir,
             registry,
             roots,
             &locked,
             u8[],
+            &ws_members_rel,
             &mut store,
             &mut err
         );
@@ -5830,10 +6418,21 @@ fn report_locked(l: &Lock) {
 fn fetch_command(args: &u8[][]) -> u64 {
     offline := has_flag(&args, "--offline").u64();
     force := has_flag(&args, "--force");
-    dir := find_root();
+    mut dir := find_root();
     mut err := u8[];
+    ws := workspace_at(dir);
+    if ws.err.len() != 0 {
+        set_err(&mut err, ws.err);
+        return fail(&mut err);
+    }
+    if ws.is_workspace {
+        dir = copyb(ws.root);
+    }
     m := load_manifest_at(dir, &mut err);
-    if m.name.len() == 0 {
+    if err.len() != 0 {
+        return fail(&mut err);
+    }
+    if (m.name.len() == 0) && (m.is_workspace == 0) {
         return fail(&mut err);
     }
     mut l := lock_new(u8[]);
@@ -5948,8 +6547,16 @@ fn checkout_failed(n: &LNode, got: &[u8]) -> u8[] {
 }
 // `grail tree` — the resolved graph, depth-first, from the lock.
 fn tree_command(args: &u8[][]) -> u64 {
-    dir := find_root();
+    mut dir := find_root();
     mut err := u8[];
+    ws := workspace_at(dir);
+    if ws.err.len() != 0 {
+        set_err(&mut err, ws.err);
+        return fail(&mut err);
+    }
+    if ws.is_workspace {
+        dir = copyb(ws.root);
+    }
     mut l := lock_new(u8[]);
     if !parse_lock_at(dir, &mut l) {
         if err.len() == 0 {

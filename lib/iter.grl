@@ -107,7 +107,7 @@ pub interface IterExt {
     fn skip(self, n: u64) -> Skip<Self>;
     fn take_while<F: FnMut<keep>(&Self::Item) -> bool>(self, pred: F) -> TakeWhile<Self, F>;
     fn skip_while<F: FnMut<keep>(&Self::Item) -> bool>(self, pred: F) -> SkipWhile<Self, F>;
-    fn step_by(self, step: u64) -> StepBy<Self>;
+    fn step_by(self, step: u64 requires step > 0) -> StepBy<Self>;
     fn zip<B: Iterator>(self, other: B) -> Zip<Self, B>;
     fn collect(self) -> Self::Item[];
     fn count(self) -> u64;
@@ -142,8 +142,7 @@ impl<I: Iterator> IterExt for I {
     fn skip_while<F: FnMut<keep>(&I::Item) -> bool>(self, pred: F) -> SkipWhile<I, F> {
         SkipWhile::new(self, pred)
     }
-    fn step_by(self, step: u64) -> StepBy<I> {
-        if step == 0 { panic("step_by requires step > 0"); }
+    fn step_by(self, step: u64 requires step > 0) -> StepBy<I> {
         StepBy::new(self, step)
     }
     fn zip<B: Iterator>(self, other: B) -> Zip<I, B> {
@@ -319,27 +318,55 @@ unsafe fn slice_mut_elem<b, a, T: linear>(it: &b mut SliceIterMut<a, T>, idx: u6
 // The vector itself owns the unconsumed suffix, so abandoning a chain drops
 // exactly the remaining items. No box, erased callback or second allocation.
 pub struct IntoIter<T> {
-    remaining: T[]
+    items: T[],
+    head: u64,
+    tail: u64,
+    backwards: bool
+}
+impl<T> Drop for IntoIter<T> {
+    fn drop(&mut self) {
+        while self.head < self.tail {
+            i := self.head;
+            self.head += 1;
+            _ := unsafe { (&mut self.items[i]).mut_ptr().read() };
+        }
+        if self.items.len() != 0 {
+            unsafe {
+                hdr := (&mut self.items).mut_ptr().cast(*mut u64).read();
+                hdr.add(1).write(0);
+            }
+        }
+    }
 }
 impl<T> Iterator for IntoIter<T> {
     type Item = T;
     fn next(&mut self) -> T? {
-        self.remaining.pop()
+        if self.head >= self.tail {
+            return None;
+        }
+        idx := if self.backwards {
+            self.tail -= 1;
+            self.tail
+        } else {
+            i := self.head;
+            self.head += 1;
+            i
+        };
+        Some(unsafe { (&mut self.items[idx]).mut_ptr().read() })
     }
 }
 impl<T> Reversible for IntoIter<T> {
-    // We already own a buffer. Reverse just the unconsumed items in place.
     fn rev(self) -> IntoIter<T> {
         mut it := self;
-        it.remaining.reverse();
+        it.backwards = !it.backwards;
         it
     }
 }
 impl<T> T[] {
+    $no_alloc
     pub fn into_iter(self) -> IntoIter<T> {
-        mut remaining := self;
-        remaining.reverse();
-        IntoIter { remaining }
+        n := self.len();
+        IntoIter { items: self, head: 0, tail: n, backwards: false }
     }
 }
 impl<T: linear> T[] {
@@ -676,7 +703,7 @@ pub struct StepBy<I> {
     first: bool
 }
 impl<I> StepBy<I> {
-    pub fn new(it: I, step: u64) -> StepBy<I> { StepBy { it, step, first: true } }
+    pub fn new(it: I, step: u64 requires step > 0) -> StepBy<I> { StepBy { it, step, first: true } }
 }
 impl<I: Iterator> Iterator for StepBy<I> {
     type Item = I::Item;

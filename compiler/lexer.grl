@@ -176,6 +176,7 @@ fn word_byte(ch: u64) -> bool {
 pub struct Prescan {
     pub module: u8[],
     pub uses: u8[][],
+    pub use_exact: u64[],
     pub embeds: u8[][],
     pub embed_untracked: bool,
     pub implicit: u8[][]
@@ -185,12 +186,64 @@ pub fn prescan(text: &[u8]) -> Prescan {
     mut st := Prescan {
         module: u8[],
         uses: u8[][],
+        use_exact: u64[],
         embeds: u8[][],
         embed_untracked: false,
         implicit: u8[][]
     };
     prescan_code(text, &mut st, true);
     return st;
+}
+fn scan_use_unique(st: &mut Prescan, item: &[u8], exact: u64) {
+    for k in st.uses.len() {
+        if st.uses[k] == item {
+            if exact != 0 {
+                st.use_exact[k] = 1;
+            }
+            return;
+        }
+    }
+    st.uses.push(item.copy());
+    st.use_exact.push(exact);
+    return;
+}
+fn prescan_skip_trivia(text: &[u8], pos: u64) -> u64 {
+    n := text.len();
+    mut i := pos;
+    while i < n {
+        ch := text[i];
+        if ch <= 32 {
+            i += 1;
+            continue;
+        }
+        if (ch == 47) && (i + 1 < n) && (text[i + 1] == 47) {
+            i += 2;
+            while (i < n) && (text[i] != 10) {
+                i += 1;
+            }
+            continue;
+        }
+        if (ch == 47) && (i + 1 < n) && (text[i + 1] == 42) {
+            mut cdepth: u64 = 1;
+            i += 2;
+            while (i < n) && (cdepth != 0) {
+                if text[i] == 10 {
+                    i += 1;
+                } else if (text[i] == 47) && (i + 1 < n) && (text[i + 1] == 42) {
+                    cdepth += 1;
+                    i += 2;
+                } else if (text[i] == 42) && (i + 1 < n) && (text[i + 1] == 47) {
+                    cdepth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        break;
+    }
+    return i;
 }
 fn scan_unique(list: &mut u8[][], item: &[u8]) {
     for k in list.len() {
@@ -463,11 +516,42 @@ fn prescan_code(text: &[u8], st: &mut Prescan, top_level: bool) {
             }
             word := text[start..i];
             if top_level && (depth.len() == 0) {
-                if header == 1 {
-                    st.module = word.copy();
-                    header = 0;
-                } else if header == 2 {
-                    scan_unique(&mut st.uses, word);
+                if (header == 1) || (header == 2) {
+                    mut path := word.copy();
+                    mut segs: u64 = 1;
+                    mut is_group := false;
+                    while true {
+                        j := prescan_skip_trivia(text, i);
+                        if (j + 1 < n) && (text[j] == 58) && (text[j + 1] == 58) {
+                            k := prescan_skip_trivia(text, j + 2);
+                            if (header == 2) && (k < n) && (text[k] == 123) {
+                                is_group = true;
+                                i = j + 2;
+                                break;
+                            }
+                            if (k < n) && word_start(text[k].u64()) {
+                                mut e := k;
+                                while (e < n) && word_byte(text[e].u64()) {
+                                    e += 1;
+                                }
+                                path.push(58);
+                                path.push(58);
+                                for p in k..e {
+                                    path.push(text[p]);
+                                }
+                                segs += 1;
+                                i = e;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    if header == 1 {
+                        st.module = path;
+                    } else {
+                        exact := if (segs == 1) || is_group { 1 } else { 0 };
+                        scan_use_unique(&mut st, path, exact);
+                    }
                     header = 0;
                 } else if word == "module" {
                     header = 1;

@@ -1400,7 +1400,8 @@ fn main() {
 
 ### Modules, Visibility, and Imports
 
-- Every non-entry source file starts with `module name;`; the entry file may omit it and defines
+- Every non-entry source file starts with `module name;` or a hierarchical path `module a::b;`
+  (mapped to `DIR/a/b.grl` under `src/`, `--module-root`, or the stdlib root); the entry file may omit it and defines
   `fn main()` (returning `()`, or `-> u64` for exit status; optionally taking one `arg: &[u8]`
   argument view, or one owned `root: authority::Root` for [explicit OS grants](authority.md)).
   The Root form does not restrict the command-line argument count. `env::args()` provides the
@@ -1411,11 +1412,11 @@ fn main() {
     of `grail.toml`.
   - `pub(crate)` exposes an item to other modules in the same package only.
 - **Imports (`use`):**
-  - `use fs;` — binds module `fs` for qualified access (`fs::read`).
-  - `use fs as files;` — binds module under an alias.
-  - `use order::Ord;` / `use order::Ord as Ordering;` — imports an item.
-  - `use hash::{Hash, Equal, self as h};` — grouped imports.
-  - `pub use mod::Item;` / `pub use mod::{A, B};` — re-exports accessible public items.
+  - `use fs;` / `use net::v2::codec;` — binds module (`fs::read`, `codec::encode`, or full `net::v2::codec::encode`).
+  - `use fs as files;` / `use net::v2::codec as c;` — binds module under an alias.
+  - `use order::Ord;` / `use net::v2::codec::Kind;` / `use order::Ord as Ordering;` — imports an item.
+  - `use hash::{Hash, Equal, self as h};` / `use net::v2::codec::{encode, self};` — grouped imports.
+  - `pub use mod::Item;` / `pub use net::v2::codec::encode;` / `pub use mod::{A, B};` — re-exports accessible public items.
   - Conflicting imports are compile errors at the second binding (E6109).
 - **Extensions use the same imports in scripts and named modules.** A type's own methods travel
   with the type. For an extension of a built-in type, import its defining module directly. An alias
@@ -1426,12 +1427,13 @@ fn main() {
     combinators, `map_err` and scalar methods are available without imports (`core` and `scalar`).
   - `use vecs;` for `v.sort()`, `use iter;` for `v.iter()`, `v.into_iter()` and **range
     values** such as `(0..n).count()`. A `for i in 0..n` loop needs neither.
-    `v.into_iter()` consumes the vector and returns a concrete `iter::IntoIter<T>`. It reverses the
-    buffer in place and pops in original order. No callback is boxed, even on early exit. Unconsumed
-    elements still belong to the iterator and drop with it. Range values are concrete
-    `iter::Range` iterators over `u64` (including `u64::MAX` as an inclusive endpoint).
-    On ranges and the iterators from `iter()`, `iter_mut()`, and `into_iter()`, `rev()`
-    reverses what remains without allocating (`iter::Reversible`, `fn rev(self) -> Self`).
+    `v.into_iter()` consumes the vector in O(1) (`$no_alloc`) and returns a concrete
+    `iter::IntoIter<T>` tracking `[head..tail]` over the owned buffer without reversing upfront.
+    No callback is boxed, even on early exit; unconsumed elements still belong to the iterator and
+    drop in forward order with it. Range values are concrete `iter::Range` iterators over `u64`
+    (including `u64::MAX` as an inclusive endpoint).
+    On ranges and the iterators from `iter()`, `iter_mut()`, and `into_iter()`, `rev()` reverses
+    direction in O(1) without allocating (`iter::Reversible`, `fn rev(self) -> Self`).
     Forward-only sources must be explicitly buffered: `it.collect().into_iter().rev()`.
     Slices `[T]` also provide `$no_alloc $no_panic` `get`, `first`, `last`, `get_mut`,
     `first_mut`, and `last_mut` (for `T: linear`), and `iter()` / `iter_mut()` return zero-copy

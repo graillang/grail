@@ -705,5 +705,177 @@ const distDir = join(work, 'dist');
   checks++;
 }
 
+// 22. P4a: Hierarchical modules (`module a::b;`) & hierarchical `[exports]` keys (`"net::api" = [...]`).
+{
+  const hm = join(work, 'pkg_hier_mods');
+  mkdirSync(join(hm, 'libpkg/src/net/v2'), { recursive: true });
+  mkdirSync(join(hm, 'app/src'), { recursive: true });
+  writeFileSync(join(hm, 'libpkg/grail.toml'), `[package]
+name = "libpkg"
+version = "0.1.0"
+
+[exports]
+"net::api" = ["answer"]
+`);
+  writeFileSync(join(hm, 'libpkg/src/net/v2/codec.grl'), `module net::v2::codec;
+pub enum Kind { Text, Bin }
+pub fn encode(x: u64, k: Kind) -> u64 {
+    match k { Kind::Text => x * 10 + 1, Kind::Bin => x * 10 + 2 }
+}
+`);
+  writeFileSync(join(hm, 'libpkg/src/net/api.grl'), `module net::api;
+use net::v2::codec;
+use net::v2::codec as c;
+pub fn answer(x: u64) -> u64 {
+    codec::encode(x, c::Kind::Text) + net::v2::codec::encode(x, net::v2::codec::Kind::Bin)
+}
+pub fn hidden() -> u64 { 99 }
+`);
+  writeFileSync(join(hm, 'app/grail.toml'), `[package]
+name = "hmapp"
+version = "0.1.0"
+
+[dependencies]
+libpkg = { path = "../libpkg" }
+`);
+  writeFileSync(join(hm, 'app/src/main.grl'), `use net::api;
+fn main() { println(api::answer(4)); }
+`);
+  run(['update', '--offline'], join(hm, 'app'));
+  const okHm = run(['run'], join(hm, 'app'));
+  assert.equal(okHm.stdout.trim(), '83', `hierarchical module + exports failed: ${okHm.text}`);
+  checks++;
+
+  // Unexported item in hierarchical module must be refused.
+  writeFileSync(join(hm, 'app/src/main.grl'), `use net::api;
+fn main() { println(api::hidden()); }
+`);
+  const badHm = run(['check'], join(hm, 'app'), 1);
+  ok(badHm.text.includes('not listed in the dependency'), `unexported item in hierarchical module must fail: ${badHm.text}`);
+  checks++;
+}
+
+// 23. P4b: `[workspace]` support (virtual workspace, root+workspace, shared lock & target/, transitive local path deps, `-p`).
+{
+  const ws = join(work, 'pkg_workspace');
+  mkdirSync(join(ws, 'crates/corelib/src/corelib'), { recursive: true });
+  mkdirSync(join(ws, 'crates/corelib/tests'), { recursive: true });
+  mkdirSync(join(ws, 'crates/mid/src'), { recursive: true });
+  mkdirSync(join(ws, 'crates/app/src'), { recursive: true });
+  mkdirSync(join(ws, 'crates/app/tests'), { recursive: true });
+  writeFileSync(join(ws, 'grail.toml'), `[workspace]
+members = ["crates/corelib", "crates/mid", "crates/app"]
+`);
+  writeFileSync(join(ws, 'crates/corelib/grail.toml'), `[package]
+name = "corelib"
+version = "0.1.0"
+
+[exports]
+"corelib::math" = ["triple"]
+`);
+  writeFileSync(join(ws, 'crates/corelib/src/corelib/math.grl'), `module corelib::math;
+pub fn triple(x: u64) -> u64 { x * 3 }
+`);
+  writeFileSync(join(ws, 'crates/mid/grail.toml'), `[package]
+name = "mid"
+version = "0.1.0"
+
+[dependencies]
+corelib = { path = "../corelib" }
+
+[exports]
+mid = ["calc"]
+`);
+  writeFileSync(join(ws, 'crates/mid/src/mid.grl'), `module mid;
+use corelib::math;
+pub fn calc(x: u64) -> u64 { math::triple(x) + 1 }
+`);
+  writeFileSync(join(ws, 'crates/app/grail.toml'), `[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+mid = { path = "../mid" }
+corelib = { path = "../corelib" }
+`);
+  writeFileSync(join(ws, 'crates/app/src/main.grl'), `use mid;
+use corelib::math;
+fn main() { println("{} {}", mid::calc(5), math::triple(4)); }
+`);
+
+  writeFileSync(join(ws, 'crates/corelib/tests/test_triple.grl'), `use corelib::math;\nfn main() { assert(math::triple(7) == 21); }\n`);
+  writeFileSync(join(ws, 'crates/app/tests/test_app.grl'), `use mid;\nfn main() { assert(mid::calc(3) == 10); }\n`);
+  run(['update', '--offline'], ws);
+  ok(existsSync(join(ws, 'grail.lock')), 'workspace update writes shared grail.lock at workspace root');
+  ok(!existsSync(join(ws, 'crates/app/grail.lock')), 'member must not get separate grail.lock');
+  checks++;
+
+  const treeOut = run(['tree'], ws);
+  ok(treeOut.stdout.includes('corelib') && treeOut.stdout.includes('mid') && treeOut.stdout.includes('app'), `workspace tree lists members: ${treeOut.stdout}`);
+  checks++;
+
+  run(['check'], ws);
+  run(['build'], ws);
+  ok(existsSync(join(ws, 'target')), 'workspace build writes into shared target/ at workspace root');
+  ok(!existsSync(join(ws, 'crates/app/target')), 'member must not get separate target/');
+  checks++;
+
+  const runRoot = run(['run'], ws);
+  assert.equal(runRoot.stdout.trim(), '16 12', `workspace run auto-selects sole binary: ${runRoot.text}`);
+  checks++;
+
+  const runPkg = run(['run', '-p', 'app'], ws);
+  assert.equal(runPkg.stdout.trim(), '16 12', `workspace run -p app: ${runPkg.text}`);
+  checks++;
+
+  const runInMember = run(['run'], join(ws, 'crates/app'));
+  assert.equal(runInMember.stdout.trim(), '16 12', `run inside member dir: ${runInMember.text}`);
+  checks++;
+
+  const testAll = run(['test'], ws);
+  ok(testAll.text.includes('test_triple') && testAll.text.includes('test_app'), `workspace test runs all members: ${testAll.text}`);
+  checks++;
+
+  const testCore = run(['test', '-p', 'corelib'], ws);
+  ok(testCore.text.includes('test_triple') && !testCore.text.includes('test_app'), `workspace test -p corelib runs only corelib: ${testCore.text}`);
+  checks++;
+
+  const badPkg = run(['build', '-p', 'nope'], ws, 1);
+  ok(badPkg.text.includes('no workspace member named `nope`') || badPkg.text.includes('nope'), `unknown -p package rejected: ${badPkg.text}`);
+  checks++;
+
+  // Root-package workspace (`[package]` + `[workspace]`).
+  const rws = join(work, 'pkg_root_workspace');
+  mkdirSync(join(rws, 'src'), { recursive: true });
+  mkdirSync(join(rws, 'sub/src'), { recursive: true });
+  writeFileSync(join(rws, 'grail.toml'), `[package]
+name = "rootapp"
+version = "0.1.0"
+
+[dependencies]
+sub = { path = "sub" }
+
+[workspace]
+members = ["sub"]
+`);
+  writeFileSync(join(rws, 'sub/grail.toml'), `[package]
+name = "sub"
+version = "0.1.0"
+
+[exports]
+sub = ["val"]
+`);
+  writeFileSync(join(rws, 'sub/src/sub.grl'), `module sub;
+pub fn val() -> u64 { 77 }
+`);
+  writeFileSync(join(rws, 'src/main.grl'), `use sub;
+fn main() { println(sub::val()); }
+`);
+  run(['update', '--offline'], rws);
+  const rwsRun = run(['run'], rws);
+  assert.equal(rwsRun.stdout.trim(), '77', `root+workspace run failed: ${rwsRun.text}`);
+  checks++;
+}
+
 console.log(`pkg: ${checks} package-manager checks passed`);
 console.log('ok');

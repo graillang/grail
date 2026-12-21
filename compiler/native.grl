@@ -13279,6 +13279,7 @@ fn pred_validate(c: &mut C, pred: Pred, names: &u8[][], slots: &u64[], tys: &u64
     saved_ref_next := c.ref_next;
     saved_fx_calls := c.fx_calls;
     saved_check := ownership::clone(&c.check);
+    saved_bonds_len := c.bonds.len();
     saved_res_len := c.resources.len();
     saved_drop_len := c.drop_refs.len();
     saved_facts_len := llvm::facts_len(&c.facts);
@@ -13360,6 +13361,8 @@ fn pred_validate(c: &mut C, pred: Pred, names: &u8[][], slots: &u64[], tys: &u64
     c.ref_next = saved_ref_next;
     c.fx_calls = saved_fx_calls;
     c.check = saved_check;
+    c.bonds.truncate(saved_bonds_len);
+    bonds_swapped(&mut c);
     c.resources.truncate(saved_res_len);
     resources_swapped(&mut c);
     c.drop_refs.truncate(saved_drop_len);
@@ -13383,6 +13386,36 @@ fn func_has_ppreds(c: &C, index: u64) -> bool {
     return false;
 }
 // Compare two predicates for token equality up to positional parameter renaming.
+// True when `pred` mentions identifier `name` as a variable (not a field/method after `.` or `::`).
+fn pred_mentions_name(c: &mut C, pred: Pred, name: &[u8]) -> bool {
+    if !has_pred(&pred) || (name.len() == 0) {
+        return false;
+    }
+    saved_file := c.file;
+    if (pred.file != 0) && (c.file != pred.file) {
+        load_file(&mut c, pred.file);
+        c.file = pred.file;
+    }
+    mut found := false;
+    mut i := pred.lo;
+    while i < pred.hi {
+        if kind_at(&mut c, i) == 1 {
+            prev_sep := (i > pred.lo) && ((kind_at(&mut c, i - 1) == 46) || (kind_at(&mut c, i - 1) == 260));
+            if !prev_sep && same(tok_text(&mut c, i), name) {
+                found = true;
+                break;
+            }
+        }
+        i += 1;
+    }
+    if c.file != saved_file {
+        if saved_file != 0 {
+            load_file(&mut c, saved_file);
+        }
+        c.file = saved_file;
+    }
+    return found;
+}
 fn pred_norm_eq(c: &mut C, p1: Pred, names1: &u8[][], p2: Pred, names2: &u8[][]) -> bool {
     if !has_pred(&p1) && !has_pred(&p2) {
         return true;
@@ -13730,8 +13763,11 @@ fn ref_pred_count(c: &mut C) -> u64 {
 // this record: the caller's obligation), puts the arguments back and calls `<name>.proved`, whose
 // result it returns in `%rax`. Every unproved caller, a function value and a vtable reach it; a
 // proved call skips it. Words past the sixth arrive on the stack and are passed on the same way.
-fn ref_wrapper(c: &mut C, m: &[u8], name: &[u8], body_symbol: &[u8], export: u64, count: u64, position: u64, claimed_alloc: u64, claimed_panic: u64, claimed_block: u64, entry_state: ownership::State) {
+fn ref_wrapper(c: &mut C, m: &[u8], name: &[u8], body_symbol: &[u8], export: u64, count: u64, position: u64, claimed_alloc: u64, claimed_panic: u64, claimed_block: u64, entry_state: ownership::State, entry_bonds_len: u64) {
     after := c.check.replace(entry_state);
+    after_bonds := c.bonds.copy();
+    c.bonds.truncate(entry_bonds_len);
+    bonds_swapped(&mut c);
     func_directive(&mut c, m, name, body_symbol, export);
     label_at := c.out.len();
     body_text_at := c.fn_text_at.replace(label_at);
@@ -13846,6 +13882,8 @@ fn ref_wrapper(c: &mut C, m: &[u8], name: &[u8], body_symbol: &[u8], export: u64
     size_directive(&mut c, m, name, body_symbol, export);
     fx_end(&mut c);
     c.check = after;
+    c.bonds = after_bonds;
+    bonds_swapped(&mut c);
     if body_facts.len() != 0 {
         c.facts_fn = body_facts;
     }
@@ -14246,10 +14284,26 @@ fn pv_number(t: &[u8]) -> i64 {
     }
     return v;
 }
+// Unsigned digits or a leading `-` followed by digits (`-32768`).
+fn pv_signed_int(t: &[u8]) -> bool {
+    if pv_digits(t) {
+        return true;
+    }
+    if (t.len() < 2) || (t[0] != 45) {
+        return false;
+    }
+    return pv_digits(t[1..]);
+}
+fn pv_signed_val(t: &[u8]) -> i64 {
+    if (t.len() >= 2) && (t[0] == 45) {
+        return 0 - pv_number(t[1..]);
+    }
+    return pv_number(t);
+}
 // A literal the prover may name as a value: an integer, or a float spelled with digits and one dot. A
 // float literal is opaque - it is never ordered against another term - but a value can be `finite`.
 fn pv_literal(t: &[u8]) -> bool {
-    if pv_digits(t) {
+    if pv_signed_int(t) {
         return true;
     }
     if (t.len() == 0) || (15 < t.len()) {
@@ -14326,6 +14380,16 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> u8[] {
         t := tok_text(&mut c, at);
         if pv_literal(t) {
             return t;
+        }
+        return u8[];
+    }
+    if (k == 45) && (at + 1 < c.toks.len()) && (kind_at(&mut c, at + 1) == 2) {
+        lit := tok_text(&mut c, at + 1);
+        if pv_digits(lit) {
+            mut neg := copy_bytes("-");
+            push_bytes(&mut neg, lit);
+            used.* = 2;
+            return neg;
         }
         return u8[];
     }
@@ -14868,25 +14932,33 @@ fn pv_atom_span(c: &mut C, lo0: u64, hi0: u64, atom: &mut Atom) -> bool {
 // A literal with a constant folded in: the digits of the sum, or empty when the literal is not an
 // integer or the result is below zero.
 fn pv_fold(t: &[u8], o: i64) -> u8[] {
-    if !pv_digits(t) {
+    if !pv_signed_int(t) {
         return u8[];
     }
+    neg_src := (t.len() > 0) && (t[0] == 45);
     mut bad := 0;
-    v := pv_k_sum(pv_number(t), o, &mut bad);
-    if (bad != 0) || (v < 0) {
+    v := pv_k_sum(pv_signed_val(t), o, &mut bad);
+    if (bad != 0) || (!neg_src && (v < 0)) {
         return u8[];
     }
     mut out := u8[];
-    decimal(&mut out, v.u64());
+    if v < 0 {
+        out.push(45);
+        decimal(&mut out, (0 - v).u64());
+    } else {
+        decimal(&mut out, v.u64());
+    }
     return out;
 }
 // Where an opaque term's constant starts: the index of its `+` or `-`, or 0 when the term has none.
-// A name, a path and a literal contain neither sign.
+// Skip index 0 so a negative literal `-128` is not misread as an infix offset.
 fn pv_opaque_at(t: &[u8]) -> u64 {
-    for i in t.len() {
+    mut i := 1;
+    while i < t.len() {
         if (t[i] == 43) || (t[i] == 45) {
             return i;
         }
+        i += 1;
     }
     return 0;
 }
@@ -15046,7 +15118,7 @@ fn pv_nw(c: &mut C, facts: &Atom[], t: &[u8], o: i64) -> bool {
     while (qi < terms.len()) && (terms.len() < 48) {
         cur := terms[qi].copy();
         qi += 1;
-        if pv_digits(cur) {
+        if pv_signed_int(cur) {
             continue;
         }
         for i in facts.len() {
@@ -15070,8 +15142,8 @@ fn pv_nw(c: &mut C, facts: &Atom[], t: &[u8], o: i64) -> bool {
     mut et := u64[];
     mut ew := i64[];
     for i in 1..n {
-        if pv_digits(terms[i]) {
-            v := pv_number(terms[i]);
+        if pv_signed_int(terms[i]) {
+            v := pv_signed_val(terms[i]);
             // `terms[i] - 0 <= v` (rev: i -> 0 weight v) and `0 - terms[i] <= -v` (rev: 0 -> i weight -v).
             ef.push(i);
             et.push(0);
@@ -15808,7 +15880,7 @@ fn pv_implies(facts: &Atom[], rel: u64, a: &[u8], b: &[u8], k: i64, steps: &mut 
     while (qi < terms.len()) && (terms.len() < 48) {
         cur := terms[qi].copy();
         qi += 1;
-        if pv_digits(cur) {
+        if pv_signed_int(cur) {
             continue;
         }
         for i in facts.len() {
@@ -15836,8 +15908,8 @@ fn pv_implies(facts: &Atom[], rel: u64, a: &[u8], b: &[u8], k: i64, steps: &mut 
     mut ew := i64[];
     // Every decimal literal `L` has exact distance `L` from virtual zero (vertex 0).
     for i in 1..n {
-        if pv_digits(terms[i]) {
-            v := pv_number(terms[i]);
+        if pv_signed_int(terms[i]) {
+            v := pv_signed_val(terms[i]);
             ef.push(0);
             et.push(i);
             ew.push(v);
@@ -17519,10 +17591,20 @@ fn pv_ir_call_ensures(c: &mut C, name: &[u8], lo: u64, hi: u64) {
     if (kind_at(&mut c, lo) == 1) && (kind_at(&mut c, lo + 1) == 40) {
         fn_name = tok_text(&mut c, lo);
         open = lo + 1;
-    } else if (hi >= lo + 5) && (kind_at(&mut c, lo) == 1) && (kind_at(&mut c, lo + 1) == 260) && (kind_at(&mut c, lo + 2) == 1) && (kind_at(&mut c, lo + 3) == 40) {
-        mod_name = tok_text(&mut c, lo);
-        fn_name = tok_text(&mut c, lo + 2);
-        open = lo + 3;
+    } else if (hi >= lo + 5) && (kind_at(&mut c, lo) == 1) && (kind_at(&mut c, lo + 1) == 260) {
+        // Support both `m::f(...)` and hierarchical `a::b::f(...)`.
+        mut segs := u8[][tok_text(&mut c, lo)];
+        mut cur := lo + 1;
+        while (cur + 1 < hi) && (kind_at(&mut c, cur) == 260) && (kind_at(&mut c, cur + 1) == 1) {
+            segs.push(tok_text(&mut c, cur + 1));
+            cur += 2;
+        }
+        if (segs.len() < 2) || (cur >= hi) || (kind_at(&mut c, cur) != 40) {
+            return;
+        }
+        mod_name = join_mod_segs(&segs, segs.len() - 1);
+        fn_name = segs[segs.len() - 1].copy();
+        open = cur;
     } else {
         return;
     }
@@ -17966,10 +18048,10 @@ fn pv_proved(c: &mut C, pred: Pred, names: &u8[][], terms: &u8[][], pos: u64, re
 // judged false - an unproved obligation stays a check.
 fn pv_false_literal(facts: &Atom[], rel: u64, x: &[u8], y: &[u8], k: i64) -> bool {
     a := pv_resolve(&facts, x);
-    if !pv_digits(a) {
+    if !pv_signed_int(a) {
         return false;
     }
-    av := pv_number(a);
+    av := pv_signed_val(a);
     if rel == 3 {
         return (0 < k) && (av % k != 0);
     }
@@ -17979,10 +18061,10 @@ fn pv_false_literal(facts: &Atom[], rel: u64, x: &[u8], y: &[u8], k: i64) -> boo
     mut bv: i64 = 0;
     if y.len() != 0 {
         b := pv_resolve(&facts, y);
-        if !pv_digits(b) {
+        if !pv_signed_int(b) {
             return false;
         }
-        bv = pv_number(b);
+        bv = pv_signed_val(b);
     }
     mut bad := 0;
     rhs := pv_k_sum(bv, k, &mut bad);
@@ -21281,6 +21363,104 @@ fn resolve_mod_alias(c: &mut C, alias: &[u8]) -> u8[] {
     }
     return u8[];
 }
+fn mod_rel_path(name: &[u8]) -> u8[] {
+    mut out := u8[];
+    mut i: u64 = 0;
+    while i < name.len() {
+        if (i + 1 < name.len()) && (name[i] == 58) && (name[i + 1] == 58) {
+            out.push(47);
+            i += 2;
+        } else {
+            out.push(name[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+fn mod_parent_path(name: &[u8]) -> u8[] {
+    mut cut := name.len();
+    mut i: u64 = 0;
+    while i + 1 < name.len() {
+        if (name[i] == 58) && (name[i + 1] == 58) {
+            cut = i;
+        }
+        i += 1;
+    }
+    if cut == name.len() {
+        return u8[];
+    }
+    return slice_bytes(name, 0, cut);
+}
+fn mod_leaf_name(name: &[u8]) -> u8[] {
+    mut cut: u64 = 0;
+    mut i: u64 = 0;
+    while i + 1 < name.len() {
+        if (name[i] == 58) && (name[i + 1] == 58) {
+            cut = i + 2;
+        }
+        i += 1;
+    }
+    return slice_bytes(name, cut, name.len());
+}
+fn mangle_safe_mod(out: &mut u8[], m: &[u8]) {
+    for i in m.len() {
+        if m[i] == 58 {
+            out.push(36);
+        } else {
+            out.push(m[i]);
+        }
+    }
+    return;
+}
+fn iface_stem(name: &[u8]) -> u8[] {
+    mut out := u8[];
+    for i in name.len() {
+        if name[i] == 58 {
+            out.push(45);
+        } else {
+            out.push(name[i]);
+        }
+    }
+    return out;
+}
+fn is_known_mod_path(c: &mut C, path: &[u8]) -> bool {
+    mapped := map_module(&mut c, path);
+    return mod_known(&c, mapped) || mod_from_iface(&c, mapped) || uses_module(&c, c.module, mapped);
+}
+fn extend_mod_path(c: &mut C, first: &[u8]) -> u8[] {
+    mut best_pos := c.pos;
+    mut best := copy_bytes(first);
+    mut cur := copy_bytes(first);
+    mut p := c.pos;
+    while (kind_at(&mut c, p) == 260) && (kind_at(&mut c, p + 1) == 1) && (kind_at(&mut c, p + 2) == 260) {
+        push_bytes(&mut cur, "::");
+        push_bytes(&mut cur, tok_text(&mut c, p + 1));
+        p += 2;
+        if is_known_mod_path(&mut c, cur) {
+            best_pos = p;
+            best = cur.copy();
+        }
+    }
+    c.pos = best_pos;
+    return best;
+}
+fn extend_mod_path_at(c: &mut C, at: u64, out_next: &mut u64) -> u8[] {
+    mut best_pos := at + 1;
+    mut best := tok_text(&mut c, at);
+    mut cur := best.copy();
+    mut p := at + 1;
+    while (kind_at(&mut c, p) == 260) && (kind_at(&mut c, p + 1) == 1) && (kind_at(&mut c, p + 2) == 260) {
+        push_bytes(&mut cur, "::");
+        push_bytes(&mut cur, tok_text(&mut c, p + 1));
+        p += 2;
+        if is_known_mod_path(&mut c, cur) {
+            best_pos = p;
+            best = cur.copy();
+        }
+    }
+    out_next.* = best_pos;
+    return best;
+}
 fn resolve_mod_name(c: &mut C, name: &[u8]) -> u8[] {
     mapped := resolve_mod_alias(&mut c, name);
     if mapped.len() != 0 {
@@ -22328,9 +22508,11 @@ fn lifetime_parameters(c: &mut C) {
                             mut m := module_copy(&mut c);
                             mut n := constraint.copy();
                             mut qualified := 0;
-                            if eat(&mut c, "::") {
+                            if is(&mut c, "::") {
+                                cmod := extend_mod_path(&mut c, constraint);
+                                expect(&mut c, "::");
                                 qualified = 1;
-                                m = resolve_mod_name(&mut c, constraint);
+                                m = resolve_mod_name(&mut c, cmod);
                                 n = ident(&mut c);
                             }
                             if qualified == 0 {
@@ -26837,8 +27019,10 @@ fn parse_dyn_object(c: &mut C) -> u64 {
     first := ident(&mut c);
     mut m := module_copy(&mut c);
     mut n := first.copy();
-    if eat(&mut c, "::") {
-        m = resolve_mod_name(&mut c, first);
+    if is(&mut c, "::") {
+        qpath := extend_mod_path(&mut c, first);
+        expect(&mut c, "::");
+        m = resolve_mod_name(&mut c, qpath);
         n = ident(&mut c);
     } else {
         imp := resolve_import_full(&mut c, n);
@@ -27026,8 +27210,10 @@ fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
         }
         return st;
     }
-    if eat(&mut c, "::") {
-        qmod := resolve_mod_name(&mut c, first);
+    if is(&mut c, "::") {
+        qpath := extend_mod_path(&mut c, first);
+        expect(&mut c, "::");
+        qmod := resolve_mod_name(&mut c, qpath);
         n := ident(&mut c);
         a := find_alias(&mut c, qmod, n);
         if a != 0 {
@@ -27042,7 +27228,7 @@ fn base_named(c: &mut C, first: u8[], safety: u64) -> u64 {
         d := find_decl(&mut c, qmod, n);
         if d == 0 {
             mut msg := copy_bytes("unknown type `");
-            push_bytes(&mut msg, first);
+            push_bytes(&mut msg, qpath);
             push_bytes(&mut msg, "::");
             push_bytes(&mut msg, n);
             push_bytes(&mut msg, "`");
@@ -27323,7 +27509,7 @@ fn mangle_into(out: &mut u8[], plat: u64, m: &[u8], n: &[u8]) {
         decimal(&mut out, m.len());
         out.push(95);
     }
-    push_bytes(&mut out, m);
+    mangle_safe_mod(&mut out, m);
     out.push(95);
     push_bytes(&mut out, n);
     return;
@@ -27606,12 +27792,14 @@ fn distinct_call_ahead(c: &mut C, at: u64) -> u64 {
     }
     mut m := module_copy(&mut c);
     mut n := tok_text(&mut c, at);
-    if (kind_at(&mut c, at + 1) == 260) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) == 40) {
-        if find_local(&mut c, n) != 0 {
+    mut next_at := at + 1;
+    qpath := extend_mod_path_at(&mut c, at, &mut next_at);
+    if (kind_at(&mut c, next_at) == 260) && (kind_at(&mut c, next_at + 1) == 1) && (kind_at(&mut c, next_at + 2) == 40) {
+        if (next_at == at + 1) && (find_local(&mut c, n) != 0) {
             return 0;
         }
-        m = resolve_mod_name(&mut c, n);
-        n = tok_text(&mut c, at + 2);
+        m = resolve_mod_name(&mut c, qpath);
+        n = tok_text(&mut c, next_at + 1);
     } else if kind_at(&mut c, at + 1) != 40 {
         return 0;
     } else if find_local(&mut c, n) != 0 {
@@ -34963,10 +35151,23 @@ fn func(c: &mut C, pass: u64, public: u64) {
     }
     // Where each parameter is last used: only a body that is compiled here needs it, so a hit, a
     // body a worker skips and a body handed to a worker do not scan for it.
+    // Parameters referenced by an `ensures` clause are read at every `return`, so keep them live.
+    ensures_pins := c.place_pins.copy();
+    has_rpred := has_pred(&c.cur_rpred);
+    rpf_pin := c.cur_rpred.file;
+    rplo_pin := c.cur_rpred.lo;
+    rphi_pin := c.cur_rpred.hi;
     for i in c.locals.len() {
         mut l := &c.locals[i];
         name := l.name.copy();
-        last := last_name(&mut c, name, start, end);
+        slot_id := l.id;
+        mut last := last_name(&mut c, name, start, end);
+        if has_rpred && pred_mentions_name(&mut c, Pred { file: rpf_pin, lo: rplo_pin, hi: rphi_pin }, name) {
+            if end > last {
+                last = end;
+            }
+            c.place_pins.push(slot_id);
+        }
         mut l := &mut c.locals[i];
         l.last = last;
     }
@@ -35219,8 +35420,10 @@ fn func(c: &mut C, pass: u64, public: u64) {
     // reached, so a failure inside the check reports the call site rather than a line of this body.
     // The wrapper checks the parameters as they are here, before the body moved any of them.
     mut entry_state := ownership::new();
+    mut entry_bonds_len: u64 = 0;
     if wrapped {
         entry_state = ownership::clone(&c.check);
+        entry_bonds_len = c.bonds.len();
     } else {
         ref_params(&mut c);
     }
@@ -35253,6 +35456,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.last_semi_at = 0;
     c.tail_mode = 1;
     block(&mut c);
+    c.place_pins = ensures_pins;
     c.pv_spec_ok = 0;
     pv_end(&mut c);
     ab_end(&mut c);
@@ -35346,7 +35550,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     }
     fx_end(&mut c);
     if wrapped {
-        ref_wrapper(&mut c, m, name, body_symbol, export, count, position, claimed_alloc, claimed_panic, claimed_block, entry_state);
+        ref_wrapper(&mut c, m, name, body_symbol, export, count, position, claimed_alloc, claimed_panic, claimed_block, entry_state, entry_bonds_len);
     }
     c.hints = u64[];
     c.unused_guards = u64[];
@@ -35585,8 +35789,10 @@ fn interface_declaration(c: &mut C, pass: u64) {
             first := ident(&mut c);
             mut sm := module_copy(&mut c);
             mut sn := first.copy();
-            if eat(&mut c, "::") {
-                sm = resolve_mod_name(&mut c, first);
+            if is(&mut c, "::") {
+                qpath := extend_mod_path(&mut c, first);
+                expect(&mut c, "::");
+                sm = resolve_mod_name(&mut c, qpath);
                 sn = ident(&mut c);
             } else {
                 imp := resolve_import_full(&mut c, sn);
@@ -35675,8 +35881,10 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     first := ident(&mut c);
                     mut bm := module_copy(&mut c);
                     mut bn := first.copy();
-                    if eat(&mut c, "::") {
-                        bm = resolve_mod_name(&mut c, first);
+                    if is(&mut c, "::") {
+                        qpath := extend_mod_path(&mut c, first);
+                        expect(&mut c, "::");
+                        bm = resolve_mod_name(&mut c, qpath);
                         bn = ident(&mut c);
                     } else {
                         imp := resolve_import_full(&mut c, bn);
@@ -37042,9 +37250,11 @@ fn implementation(c: &mut C, pass: u64) {
     mut module := module_copy(&mut c);
     mut name := ident(&mut c);
     mut qualified := 0;
-    if eat(&mut c, "::") {
+    if is(&mut c, "::") {
+        qpath := extend_mod_path(&mut c, name);
+        expect(&mut c, "::");
         qualified = 1;
-        module = resolve_mod_name(&mut c, name);
+        module = resolve_mod_name(&mut c, qpath);
         name = ident(&mut c);
     }
     if qualified == 0 {
@@ -38412,7 +38622,10 @@ fn ct_operand(c: &mut C) -> CVal {
                 advance(&mut c);
                 return ct_val(limit.value, limit.ty);
             }
-            module = resolve_mod_name(&mut c, name);
+            c.pos -= 1;
+            qpath := extend_mod_path(&mut c, name);
+            expect(&mut c, "::");
+            module = resolve_mod_name(&mut c, qpath);
             name = ident(&mut c);
         } else if find_constant_direct(&mut c, module, name) == 0 {
             imp := resolve_import_full(&mut c, name);
@@ -39315,8 +39528,10 @@ fn ct_bind(c: &mut C, name: u8[], v: CVal) {
 fn ct_lookup_call(c: &mut C) -> u64 {
     mut home := module_copy(&mut c);
     mut name := ident(&mut c);
-    if eat(&mut c, "::") {
-        home = resolve_mod_name(&mut c, name);
+    if is(&mut c, "::") {
+        qpath := extend_mod_path(&mut c, name);
+        expect(&mut c, "::");
+        home = resolve_mod_name(&mut c, qpath);
         name = ident(&mut c);
     } else if find_func_direct(&mut c, home, name) == 0 {
         imp := resolve_import_full(&mut c, name);
@@ -40255,9 +40470,11 @@ fn const_is_aggregate(c: &mut C) -> bool {
         // instead of waiting for record layouts (`const A: Id = Id(0);`, `const B: ids::Id = ..`).
         mut m := module_copy(&mut c);
         mut n := w.copy();
-        if (kind_at(&mut c, i + 1) == 260) && (kind_at(&mut c, i + 2) == 1) {
-            m = resolve_mod_name(&mut c, w);
-            n = tok_text(&mut c, i + 2).copy();
+        mut nxt := i + 1;
+        qpath := extend_mod_path_at(&mut c, i, &mut nxt);
+        if (kind_at(&mut c, nxt) == 260) && (kind_at(&mut c, nxt + 1) == 1) {
+            m = resolve_mod_name(&mut c, qpath);
+            n = tok_text(&mut c, nxt + 1).copy();
         }
         mut d := find_decl_internal(&mut c, m, n);
         if d == 0 {
@@ -40324,13 +40541,16 @@ fn const_needs_iface_pass2(c: &mut C) -> bool {
             prev := kind_at(&mut c, i - 1);
             next := kind_at(&mut c, i + 1);
             if next == 260 {
-                // `mod::NAME` or `alias::NAME`
-                if kind_at(&mut c, i + 2) == 1 {
-                    qm := resolve_mod_name(&mut c, tok_text(&mut c, i));
-                    qn := tok_text(&mut c, i + 2);
+                // `mod::NAME`, `alias::NAME`, or hierarchical `a::b::NAME`
+                mut nxt := i + 1;
+                qpath := extend_mod_path_at(&mut c, i, &mut nxt);
+                if (kind_at(&mut c, nxt) == 260) && (kind_at(&mut c, nxt + 1) == 1) {
+                    qm := resolve_mod_name(&mut c, qpath);
+                    qn := tok_text(&mut c, nxt + 1);
                     if find_constant(&mut c, qm, qn) == 0 {
                         return true;
                     }
+                    i = nxt + 1;
                 }
             } else if (prev != 46) && (prev != 260) && (next != 40) {
                 n := tok_text(&mut c, i);
@@ -40478,8 +40698,10 @@ fn ct_pack_into(c: &mut C, ty: u64, buf: &mut u8[], off: u64, in_array: bool) {
         save_pos := c.pos;
         mut qm := module_copy(&mut c);
         mut qn := ident(&mut c);
-        if eat(&mut c, "::") {
-            qm = resolve_mod_name(&mut c, qn);
+        if is(&mut c, "::") {
+            qpath := extend_mod_path(&mut c, qn);
+            expect(&mut c, "::");
+            qm = resolve_mod_name(&mut c, qpath);
             qn = ident(&mut c);
         } else {
             imp := resolve_import_full(&mut c, qn);
@@ -40560,8 +40782,10 @@ fn ct_pack_into(c: &mut C, ty: u64, buf: &mut u8[], off: u64, in_array: bool) {
         }
         mut rmod := module_copy(&mut c);
         mut rname := ident(&mut c);
-        if eat(&mut c, "::") {
-            rmod = resolve_mod_name(&mut c, rname);
+        if is(&mut c, "::") {
+            qpath := extend_mod_path(&mut c, rname);
+            expect(&mut c, "::");
+            rmod = resolve_mod_name(&mut c, qpath);
             rname = ident(&mut c);
         } else {
             imp := resolve_import_full(&mut c, rname);
@@ -41027,7 +41251,7 @@ fn static_symbol(c: &mut C, m: &[u8], n: &[u8]) -> u8[] {
         out.push(95);
     }
     push_bytes(&mut out, "s_");
-    push_bytes(&mut out, m);
+    mangle_safe_mod(&mut out, m);
     out.push(95);
     push_bytes(&mut out, n);
     return out;
@@ -42103,6 +42327,29 @@ fn hdr_word(text: &[u8], from: u64, end: u64) -> u8[] {
 }
 // Fast module declaration extractor: reads only the leading header (before any non-`use` item)
 // so large files like `runtime.grl` are identified in nanoseconds without scanning their bodies.
+fn hdr_mod_path(text: &[u8], start: u64, end: u64) -> u8[] {
+    mut out := hdr_word(text, start, end);
+    if out.len() == 0 {
+        return out;
+    }
+    mut p := start + out.len();
+    while true {
+        q := hdr_skip_space(text, p, end);
+        if (q + 1 < end) && (text[q] == 58) && (text[q + 1] == 58) {
+            r := hdr_skip_space(text, q + 2, end);
+            seg := hdr_word(text, r, end);
+            if seg.len() != 0 {
+                out.push(58);
+                out.push(58);
+                push_bytes(&mut out, seg);
+                p = r + seg.len();
+                continue;
+            }
+        }
+        break;
+    }
+    return out;
+}
 fn module_decl_of(text: &[u8]) -> u8[] {
     mut pos: u64 = 0;
     n := text.len();
@@ -42118,7 +42365,7 @@ fn module_decl_of(text: &[u8]) -> u8[] {
                 w := hdr_word(text, a, end);
                 if same(w, "module") {
                     b := hdr_skip_space(text, a + w.len(), end);
-                    return hdr_word(text, b, end);
+                    return hdr_mod_path(text, b, end);
                 }
                 return u8[];
             } else if ch == 117 {
@@ -42128,7 +42375,7 @@ fn module_decl_of(text: &[u8]) -> u8[] {
                     w2 := hdr_word(text, b, end);
                     if same(w2, "module") {
                         s := hdr_skip_space(text, b + w2.len(), end);
-                        return hdr_word(text, s, end);
+                        return hdr_mod_path(text, s, end);
                     }
                     return u8[];
                 } else if !same(w, "use") {
@@ -42440,9 +42687,10 @@ fn unlinked_std_method(c: &mut C, ty: u64, name: &[u8]) -> u8[] {
 // entry directory but are not library modules, so they must not shadow a real module in a later
 // root (such as the standard library).
 fn mod_find(c: &C, name: &[u8]) -> u8[] {
+    rel := mod_rel_path(name);
     for i in c.mod_roots.len() {
         mut path := mod_dir(c.mod_roots[i]);
-        push_bytes(&mut path, name);
+        push_bytes(&mut path, rel);
         push_bytes(&mut path, ".grl");
         if mod_file_exact(path) {
             text := host::read_file(path);
@@ -42457,9 +42705,10 @@ fn mod_find(c: &C, name: &[u8]) -> u8[] {
 // standard library files resolve against stdlib roots first so user files cannot hijack stdlib
 // internal dependencies.
 fn mod_find_std(c: &C, name: &[u8]) -> u8[] {
+    rel := mod_rel_path(name);
     for i in c.mod_roots.len() {
         mut path := mod_dir(c.mod_roots[i]);
-        push_bytes(&mut path, name);
+        push_bytes(&mut path, rel);
         push_bytes(&mut path, ".grl");
         if (in_std_dir(c, path) != 0) && mod_file_exact(path) {
             return path;
@@ -42571,7 +42820,7 @@ fn unresolved_module(c: &mut C, name: &[u8], from: &[u8], text: &[u8]) {
         push_bytes(&mut msg, " is not named on the command line");
     } else {
         push_bytes(&mut msg, ": no module root holds `");
-        push_bytes(&mut msg, name);
+        push_bytes(&mut msg, mod_rel_path(name));
         push_bytes(&mut msg, ".grl`; searched ");
         for i in c.mod_roots.len() {
             if i != 0 {
@@ -42764,7 +43013,9 @@ fn resolve_modules(c: &mut C, offset: u64) {
             }
         }
         for j in h.uses.len() {
-            name := h.uses[j];
+            raw := h.uses[j];
+            exact := if j < h.use_exact.len() { h.use_exact[j] } else { 1 };
+            mut name := raw.copy();
             // `use host;` is a module's opt-in to the ambient host:: interface, not a file, and a
             // name that is already in the set is that module: no second file is read for it.
             if same(name, "host") || mod_known(&c, name) {
@@ -42781,8 +43032,29 @@ fn resolve_modules(c: &mut C, offset: u64) {
             if found.len() == 0 {
                 found = mod_find(&c, name);
             }
+            if (found.len() == 0) && (exact == 0) {
+                parent := mod_parent_path(raw);
+                if parent.len() != 0 {
+                    if same(parent, "host") || mod_known(&c, parent) {
+                        continue;
+                    }
+                    if mod_from_iface(&c, parent) {
+                        c.mod_names.push(parent.copy());
+                        continue;
+                    }
+                    if in_std_dir(&c, file) != 0 {
+                        found = mod_find_std(&c, parent);
+                    }
+                    if found.len() == 0 {
+                        found = mod_find(&c, parent);
+                    }
+                    if found.len() != 0 {
+                        name = parent;
+                    }
+                }
+            }
             if found.len() == 0 {
-                unresolved_module(&mut c, name, file, text);
+                unresolved_module(&mut c, raw, file, text);
                 return;
             }
             // In the set before its own `use` lines are read: that is what ends a cycle.
@@ -42815,8 +43087,17 @@ fn file_visit_order(c: &mut C, files: u64) -> u64[] {
         }
         mut name := copy_bytes("main");
         if same(tok_text(&mut c, p), "module") {
-            name = tok_text(&mut c, p + 1);
-            p += 3;
+            p += 1;
+            name = tok_text(&mut c, p);
+            p += 1;
+            while (p + 1 < c.toks.len()) && same(tok_text(&mut c, p), "::") {
+                push_bytes(&mut name, "::");
+                push_bytes(&mut name, tok_text(&mut c, p + 1));
+                p += 2;
+            }
+            if (p < c.toks.len()) && same(tok_text(&mut c, p), ";") {
+                p += 1;
+            }
         }
         mut deps := u8[][];
         while p < c.toks.len() {
@@ -42836,8 +43117,16 @@ fn file_visit_order(c: &mut C, files: u64) -> u64[] {
             if !same(tok_text(&mut c, q), "use") || !(q + 1 < c.toks.len()) {
                 break;
             }
-            deps.push(tok_text(&mut c, q + 1));
-            p = q + 2;
+            mut upath := tok_text(&mut c, q + 1);
+            mut r := q + 2;
+            deps.push(upath.copy());
+            while (r + 1 < c.toks.len()) && same(tok_text(&mut c, r), "::") && (kind_at(&mut c, r + 1) == 1) {
+                push_bytes(&mut upath, "::");
+                push_bytes(&mut upath, tok_text(&mut c, r + 1));
+                deps.push(upath.copy());
+                r += 2;
+            }
+            p = r;
             while (p < c.toks.len()) && !same(tok_text(&mut c, p), ";") {
                 p += 1;
             }
@@ -42852,9 +43141,25 @@ fn file_visit_order(c: &mut C, files: u64) -> u64[] {
             } else if (k == 125) && (depth > 0) {
                 depth -= 1;
             } else if (depth == 0) && (k == 1) && same(tok_text(&mut c, p), "use") && (kind_at(&mut c, p + 1) == 1) {
-                deps.push(tok_text(&mut c, p + 1));
+                mut upath := tok_text(&mut c, p + 1);
+                deps.push(upath.copy());
+                mut r := p + 2;
+                while (r + 1 < c.toks.len()) && same(tok_text(&mut c, r), "::") && (kind_at(&mut c, r + 1) == 1) {
+                    push_bytes(&mut upath, "::");
+                    push_bytes(&mut upath, tok_text(&mut c, r + 1));
+                    deps.push(upath.copy());
+                    r += 2;
+                }
             } else if (k == 1) && same(tok_text(&mut c, p + 1), "::") {
-                deps.push(tok_text(&mut c, p));
+                mut qpath := tok_text(&mut c, p);
+                deps.push(qpath.copy());
+                mut r := p + 1;
+                while (r + 2 < c.toks.len()) && same(tok_text(&mut c, r), "::") && (kind_at(&mut c, r + 1) == 1) && same(tok_text(&mut c, r + 2), "::") {
+                    push_bytes(&mut qpath, "::");
+                    push_bytes(&mut qpath, tok_text(&mut c, r + 1));
+                    deps.push(qpath.copy());
+                    r += 2;
+                }
             }
             p += 1;
         }
@@ -43074,94 +43379,142 @@ fn validate_binding(c: &mut C, local: &[u8], m: &[u8], n: &[u8], vis: u64) {
     }
     require_visible_level(&mut c, m, n, level);
 }
+fn join_mod_segs(segs: &u8[][], count: u64) -> u8[] {
+    mut out := u8[];
+    for i in count {
+        if i != 0 {
+            push_bytes(&mut out, "::");
+        }
+        push_bytes(&mut out, segs[i]);
+    }
+    return out;
+}
 fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
     here := module_copy(&mut c);
-    declared := ident(&mut c);
-    m := map_module(&mut c, declared);
-    if pass != 3 {
-        note_use(&mut c, here, m);
+    mut segs := u8[][ident(&mut c)];
+    mut has_group := false;
+    while eat(&mut c, "::") {
+        if eat(&mut c, "{") {
+            has_group = true;
+            break;
+        }
+        segs.push(ident(&mut c));
     }
-    if same(m, "host") {
-        if ambient_host_forbidden(&mut c, c.file, c.module.copy()) {
-            fail(&mut c, "ambient `use host;` is forbidden by policy (`ambient_host = \"forbid\"` or `--forbid-ambient-host`); pass typed `authority` capabilities instead");
-        }
-        c.host_optin = 1;
-        if (pass != 3) && !host_opted(&c, c.module) {
-            c.host_modules.push(module_copy(&mut c));
-        }
-    }
-    if eat(&mut c, "as") {
-        alias := ident(&mut c);
-        if vis != 0 {
-            fail(&mut c, "`pub use module as alias;` is not supported; re-export items with `pub use module::{Item, ...};`");
-        }
+    if has_group {
+        declared := join_mod_segs(&segs, segs.len());
+        m := map_module(&mut c, declared);
         if pass != 3 {
-            add_import(&mut c, here, alias, m, "");
+            note_use(&mut c, here, m);
+        }
+        if same(m, "host") {
+            if ambient_host_forbidden(&mut c, c.file, c.module.copy()) {
+                fail(&mut c, "ambient `use host;` is forbidden by policy (`ambient_host = \"forbid\"` or `--forbid-ambient-host`); pass typed `authority` capabilities instead");
+            }
+            c.host_optin = 1;
+            if (pass != 3) && !host_opted(&c, c.module) {
+                c.host_modules.push(module_copy(&mut c));
+            }
+        }
+        mut count: u64 = 0;
+        while !eat(&mut c, "}") {
+            item := ident(&mut c);
+            count += 1;
+            if same(item, "self") {
+                if eat(&mut c, "as") {
+                    alias := ident(&mut c);
+                    if vis != 0 {
+                        fail(&mut c, "`pub use module::{self as alias};` is not supported");
+                    }
+                    if pass != 3 {
+                        add_import(&mut c, here, alias, m, "");
+                    }
+                } else if vis != 0 {
+                    fail(&mut c, "`pub use module::{self};` cannot re-export a module");
+                } else if (segs.len() > 1) && (pass != 3) {
+                    add_import(&mut c, here, segs[segs.len() - 1], m, "");
+                }
+            } else {
+                mut local := item.copy();
+                if eat(&mut c, "as") {
+                    local = ident(&mut c);
+                }
+                if pass != 3 {
+                    add_import(&mut c, here, local, m, item);
+                } else {
+                    validate_binding(&mut c, local, m, item, vis);
+                }
+                if (vis != 0) && (pass == 1) {
+                    add_reexport(&mut c, here, local, m, item, vis);
+                }
+            }
+            if !eat(&mut c, ",") {
+                expect(&mut c, "}");
+                break;
+            }
+        }
+        if count == 0 {
+            fail(&mut c, "empty `use` group");
         }
         expect(&mut c, ";");
         return;
     }
-    if eat(&mut c, "::") {
-        if eat(&mut c, "{") {
-            mut count: u64 = 0;
-            while !eat(&mut c, "}") {
-                item := ident(&mut c);
-                count += 1;
-                if same(item, "self") {
-                    if eat(&mut c, "as") {
-                        alias := ident(&mut c);
-                        if vis != 0 {
-                            fail(&mut c, "`pub use module::{self as alias};` is not supported");
-                        }
-                        if pass != 3 {
-                            add_import(&mut c, here, alias, m, "");
-                        }
-                    } else if vis != 0 {
-                        fail(&mut c, "`pub use module::{self};` cannot re-export a module");
-                    }
-                } else {
-                    mut local := item.copy();
-                    if eat(&mut c, "as") {
-                        local = ident(&mut c);
-                    }
-                    if pass != 3 {
-                        add_import(&mut c, here, local, m, item);
-                    } else {
-                        validate_binding(&mut c, local, m, item, vis);
-                    }
-                    if (vis != 0) && (pass == 1) {
-                        add_reexport(&mut c, here, local, m, item, vis);
-                    }
-                }
-                if !eat(&mut c, ",") {
-                    expect(&mut c, "}");
-                    break;
-                }
+    full := join_mod_segs(&segs, segs.len());
+    full_m := map_module(&mut c, full);
+    mut is_module_import := segs.len() == 1;
+    if !is_module_import && (vis == 0) && (mod_known(&c, full_m) || mod_from_iface(&c, full_m)) {
+        is_module_import = true;
+    }
+    if is_module_import {
+        m := full_m;
+        if pass != 3 {
+            note_use(&mut c, here, m);
+        }
+        if same(m, "host") {
+            if ambient_host_forbidden(&mut c, c.file, c.module.copy()) {
+                fail(&mut c, "ambient `use host;` is forbidden by policy (`ambient_host = \"forbid\"` or `--forbid-ambient-host`); pass typed `authority` capabilities instead");
             }
-            if count == 0 {
-                fail(&mut c, "empty `use` group");
+            c.host_optin = 1;
+            if (pass != 3) && !host_opted(&c, c.module) {
+                c.host_modules.push(module_copy(&mut c));
+            }
+        }
+        if eat(&mut c, "as") {
+            alias := ident(&mut c);
+            if vis != 0 {
+                fail(&mut c, "`pub use module as alias;` is not supported; re-export items with `pub use module::{Item, ...};`");
+            }
+            if pass != 3 {
+                add_import(&mut c, here, alias, m, "");
             }
             expect(&mut c, ";");
             return;
         }
-        n := ident(&mut c);
-        mut local := n.copy();
-        if eat(&mut c, "as") {
-            local = ident(&mut c);
+        if vis != 0 {
+            fail(&mut c, "bare `pub use module;` cannot re-export an entire module; write `pub use module::{Item, ...};`");
         }
-        if pass != 3 {
-            add_import(&mut c, here, local, m, n);
-        } else {
-            validate_binding(&mut c, local, m, n, vis);
-        }
-        if (vis != 0) && (pass == 1) {
-            add_reexport(&mut c, here, local, m, n, vis);
+        if (segs.len() > 1) && (pass != 3) {
+            add_import(&mut c, here, segs[segs.len() - 1], m, "");
         }
         expect(&mut c, ";");
         return;
     }
-    if vis != 0 {
-        fail(&mut c, "bare `pub use module;` cannot re-export an entire module; write `pub use module::{Item, ...};`");
+    parent := join_mod_segs(&segs, segs.len() - 1);
+    m := map_module(&mut c, parent);
+    if pass != 3 {
+        note_use(&mut c, here, m);
+    }
+    n := segs[segs.len() - 1].copy();
+    mut local := n.copy();
+    if eat(&mut c, "as") {
+        local = ident(&mut c);
+    }
+    if pass != 3 {
+        add_import(&mut c, here, local, m, n);
+    } else {
+        validate_binding(&mut c, local, m, n, vis);
+    }
+    if (vis != 0) && (pass == 1) {
+        add_reexport(&mut c, here, local, m, n, vis);
     }
     expect(&mut c, ";");
     return;
@@ -43187,7 +43540,11 @@ fn toplevel(c: &mut C, pass: u64) {
     c.raw = raw;
     mut m := "main".copy();
     if eat(&mut c, "module") {
-        declared := ident(&mut c);
+        mut declared := ident(&mut c);
+        while eat(&mut c, "::") {
+            push_bytes(&mut declared, "::");
+            push_bytes(&mut declared, ident(&mut c));
+        }
         m = map_module(&mut c, declared);
         expect(&mut c, ";");
     } else {
@@ -68663,6 +69020,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         c.body_hi = 0;
         c.cur_ppreds = Pred[];
         c.cur_rpred = no_pred();
+        c.place_pins = u64[];
         c.strict_here = 0;
         c.resources = Resource[];
         resources_swapped(&mut c);
@@ -72258,7 +72616,28 @@ fn cptr_method(c: &mut C, input: u64, inty: u64, xty: u64, writable: bool) -> Va
     }
     return cptr_value(&mut c, operand, writable);
 }
+fn call_method_targs(c: &mut C, owner: u8[], name: &[u8], mt_at: &mut u64) -> Val {
+    mt := mt_at.*;
+    mt_at.* = 0;
+    saved := c.method_targs_at.replace(mt);
+    v := call(&mut c, owner, name);
+    leftover := c.method_targs_at.replace(saved);
+    if leftover != 0 {
+        c.pos = leftover;
+        fail(&mut c, "only the built-in methods `as_cfn` and `to_vec`, or generic methods, take type arguments");
+    }
+    return v;
+}
 fn collection_method(c: &mut C, value: Val) -> Val {
+    mut mt_at: u64 = 0;
+    v := collection_method_inner(&mut c, value, &mut mt_at);
+    if mt_at != 0 {
+        c.pos = mt_at;
+        fail(&mut c, "only the built-in methods `as_cfn` and `to_vec`, or generic methods, take type arguments");
+    }
+    return v;
+}
+fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     lstart := c.method_lstart;
     // ' '.is_whitespace(): a bare character literal receiver of a char method is a char.
     literal_receiver := (value.ty == 0) && (c.lit_end == c.pos) && (c.lit_value < 128);
@@ -72278,7 +72657,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             if end == 0 {
                 fail(&mut c, "malformed generic argument list on method call");
             }
-            c.method_targs_at = c.pos;
+            mt_at.* = c.pos;
             c.pos = end + 1;
         }
     }
@@ -72420,7 +72799,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
                         c.receiver_lo = lstart;
                         c.receiver_hi = dot_at;
                         c.has_receiver = 1;
-                        v := call(&mut c, owner, name);
+                        v := call_method_targs(&mut c, owner, name, &mut mt_at);
                         mut self_result := 0;
                         declared := find_func(&mut c, private_module(".interface_", picked_contract), name);
                         if declared != 0 {
@@ -72496,7 +72875,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
                     c.receiver_lo = lstart;
                     c.receiver_hi = dot_at;
                     c.has_receiver = 1;
-                    v := call(&mut c, b_owner, name);
+                    v := call_method_targs(&mut c, b_owner, name, &mut mt_at);
                     mut self_result := 0;
                     b_con := c.implementations[b_picked - 1].contract;
                     declared := find_func(&mut c, private_module(".interface_", b_con), name);
@@ -72566,7 +72945,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
                     c.receiver_lo = lstart;
                     c.receiver_hi = dot_at;
                     c.has_receiver = 1;
-                    return call(&mut c, owner, name);
+                    return call_method_targs(&mut c, owner, name, &mut mt_at);
                 }
             }
             if late_universal_name(name) {
@@ -72657,7 +73036,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         c.receiver_lo = lstart;
         c.receiver_hi = dot_at;
         c.has_receiver = 1;
-        return call(&mut c, owner, name);
+        return call_method_targs(&mut c, owner, name, &mut mt_at);
     }
     // `T?`, `E!T` and tuples are declarations underneath, but the impls that give them methods are written
     // for the type (`impl<T> T?`), so their methods are looked up below, after the declaration's own.
@@ -72726,7 +73105,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
                 c.receiver_lo = lstart;
                 c.receiver_hi = dot_at;
                 c.has_receiver = 3;
-                return call(&mut c, owner, name);
+                return call_method_targs(&mut c, owner, name, &mut mt_at);
             }
             prepared := method_receiver(&mut c, input, inty, xty, formal);
             rv := prepared.t;
@@ -72736,7 +73115,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             c.receiver_lo = lstart;
             c.receiver_hi = dot_at;
             c.has_receiver = 1;
-            return call(&mut c, owner, name);
+            return call_method_targs(&mut c, owner, name, &mut mt_at);
         }
         // `mode.u8()`, `mode.i32()`, `mode.wrap_u8()`: a typed enum converts as its repr does.
         if !written && (typed_enum(&mut c, xty) != NO_TYPE) && scalar_postfix_name(name)
@@ -72827,7 +73206,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         c.receiver_lo = lstart;
         c.receiver_hi = dot_at;
         c.has_receiver = 1;
-        return call(&mut c, owner, name);
+        return call_method_targs(&mut c, owner, name, &mut mt_at);
     }
     // `object.name()` on `&dyn I` / `&mut dyn I`: I's method, called through the pair's vtable. The
     // receiver's word is the handle, so the interface is taken from the marker's `dyn` argument.
@@ -72862,7 +73241,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         c.receiver_lo = lstart;
         c.receiver_hi = dot_at;
         c.has_receiver = 1;
-        return call(&mut c, owner, name);
+        return call_method_targs(&mut c, owner, name, &mut mt_at);
     }
     // The bounds are the parameter's proofs (satisfies_interface).
     if k == 9 {
@@ -72906,7 +73285,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             c.receiver_lo = lstart;
             c.receiver_hi = dot_at;
             c.has_receiver = 1;
-            return call(&mut c, owner, name);
+            return call_method_targs(&mut c, owner, name, &mut mt_at);
         }
     }
     // The text methods of `&str` and `string` (grail-0.4.0-spec.md, 1.4), answered before any `impl
@@ -73015,7 +73394,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
                 c.receiver_lo = lstart;
                 c.receiver_hi = dot_at;
                 c.has_receiver = 3;
-                return call(&mut c, owner, name);
+                return call_method_targs(&mut c, owner, name, &mut mt_at);
             }
             // A byte vector or a string handed to a `&[u8]` receiver is viewed for the call,
             // exactly as an argument of that type is (coerce_view): `bytes.trim()` is
@@ -73091,7 +73470,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             c.receiver_lo = lstart;
             c.receiver_hi = dot_at;
             c.has_receiver = 1;
-            return call(&mut c, owner, name);
+            return call_method_targs(&mut c, owner, name, &mut mt_at);
         }
     }
     // An interface method implemented for a non-record type (`impl Show for u64`, or a bound
@@ -73141,7 +73520,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             c.receiver_lo = lstart;
             c.receiver_hi = dot_at;
             c.has_receiver = 1;
-            v := call(&mut c, owner, name);
+            v := call_method_targs(&mut c, owner, name, &mut mt_at);
             // A specialisation binds a parameter (kind 10) to the concrete type it stands for, and
             // the implementation is found for that concrete type - but a method the interface
             // declares as *returning* `Self` gives back the parameter, not the concrete type it
@@ -76614,18 +76993,21 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
     }
     // `module::Type[...]` / `module::Type[]`: a type-first collection literal of another
     // module's type (the head re-read as a type, as for an unqualified `Type[`).
-    if is(&mut c, "::") && (kind_at(&mut c, c.pos + 2) == 91) {
-        qmod_lit := resolve_mod_name(&mut c, first);
-        qname := tok_text(&mut c, c.pos + 1);
-        if (find_decl(&mut c, qmod_lit, qname) != 0) || (find_alias(&mut c, qmod_lit, qname) != 0) {
-            c.pos = c.pos - 1;
-            mut qty := parse_type_base(&mut c);
-            return finish_type_literal(&mut c, qty);
+    if is(&mut c, "::") {
+        saved_q := c.pos;
+        qpath := extend_mod_path(&mut c, first);
+        if is(&mut c, "::") && (kind_at(&mut c, c.pos + 2) == 91) {
+            qmod_lit := resolve_mod_name(&mut c, qpath);
+            qname := tok_text(&mut c, c.pos + 1);
+            if (find_decl(&mut c, qmod_lit, qname) != 0) || (find_alias(&mut c, qmod_lit, qname) != 0) {
+                c.pos = saved_q - 1;
+                mut qty := parse_type_base(&mut c);
+                return finish_type_literal(&mut c, qty);
+            }
         }
-    }
-    if eat(&mut c, "::") {
+        expect(&mut c, "::");
         second := ident(&mut c);
-        qmod := resolve_mod_name(&mut c, first);
+        qmod := resolve_mod_name(&mut c, qpath);
         // --deny-ambient-host: OS access must be an explicit grant. A module opts in to the
         // ambient `host::` interface by declaring `use host;`; the gated stdlib module
         // (lib/authority.grl) is the recommended route and opts in exactly once.
@@ -82947,6 +83329,15 @@ fn check_pattern_qualifier(c: &mut C, d: u64, qualifier: &[u8], name: &[u8]) {
     if (qmod.len() != 0) && same(qmod, enum_mod) {
         return;
     }
+    qparent := mod_parent_path(qualifier);
+    if qparent.len() != 0 {
+        qleaf := mod_leaf_name(qualifier);
+        if same(qleaf, enum_name) {
+            if same(qparent, enum_mod) || same(resolve_mod_alias(&mut c, qparent), enum_mod) || same(map_module(&mut c, qparent), enum_mod) {
+                return;
+            }
+        }
+    }
     imp := resolve_import_full(&mut c, qualifier);
     if imp.found != 0 {
         mut im := imp.module;
@@ -83099,7 +83490,10 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
     mut name := ident(&mut c);
     mut qual := u8[];
     while eat(&mut c, "::") {
-        qual = name.copy();
+        if qual.len() != 0 {
+            push_bytes(&mut qual, "::");
+        }
+        push_bytes(&mut qual, name);
         name = ident(&mut c);
     }
     mut binding := u8[];
@@ -83201,7 +83595,10 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
             mut cname := ident(&mut c);
             mut cqual := u8[];
             while eat(&mut c, "::") {
-                cqual = cname.copy();
+                if cqual.len() != 0 {
+                    push_bytes(&mut cqual, "::");
+                }
+                push_bytes(&mut cqual, cname);
                 cname = ident(&mut c);
             }
             mut cbind := u8[];
@@ -85183,7 +85580,10 @@ fn let_else_stmt(c: &mut C) {
     mut name := ident(&mut c);
     mut qual := u8[];
     while eat(&mut c, "::") {
-        qual = name.copy();
+        if qual.len() != 0 {
+            push_bytes(&mut qual, "::");
+        }
+        push_bytes(&mut qual, name);
         name = ident(&mut c);
     }
     mut binding := u8[];
@@ -87621,13 +88021,17 @@ fn text_scrutinee(c: &mut C, ty: u64) -> bool {
 fn enum_pattern_name(c: &mut C, d: u64) -> u8[] {
     eat(&mut c, ".");
     mut name := ident(&mut c);
+    mut qual := u8[];
     while eat(&mut c, "::") {
-        qualifier := name.copy();
+        if qual.len() != 0 {
+            push_bytes(&mut qual, "::");
+        }
+        push_bytes(&mut qual, name);
         name = ident(&mut c);
         if is(&mut c, "::") {
             continue;
         }
-        check_pattern_qualifier(&mut c, d, qualifier, name);
+        check_pattern_qualifier(&mut c, d, qual, name);
     }
     return name;
 }
@@ -95206,6 +95610,7 @@ fn iface_walk(c: &mut C, p: &mut IR, home: &[u8], source_index: u64, raw_flag: u
                         }
                     }
                     if !exists {
+                        ikey := import_key(1000000, ilocal);
                         c.imports.push(Import {
                             pos: 0,
                             file: 1000000,
@@ -95214,6 +95619,7 @@ fn iface_walk(c: &mut C, p: &mut IR, home: &[u8], source_index: u64, raw_flag: u
                             module: imod,
                             name: iname
                         });
+                        index_add(&mut c.import_slots, &mut c.import_keys, ikey);
                     }
                 }
             }
@@ -96888,7 +97294,7 @@ fn iface_join(dir: &[u8], name: &[u8], ext: &[u8]) -> u8[] {
     mut out := u8[];
     push_bytes(&mut out, dir);
     out.push(47);
-    push_bytes(&mut out, name);
+    push_bytes(&mut out, iface_stem(name));
     push_bytes(&mut out, ext);
     return out;
 }
@@ -97004,7 +97410,7 @@ fn iface_load_used(c: &mut C, dir: &[u8]) {
     mut entries := u8[][];
     if c.iface_only_on != 0 {
         for i in c.iface_only.len() {
-            mut entry := c.iface_only[i].copy();
+            mut entry := iface_stem(c.iface_only[i]);
             push_bytes(&mut entry, ".iface");
             entries.push(entry);
         }
@@ -97214,9 +97620,28 @@ fn iface_scan(path: &[u8]) -> u8[] {
                 while (i < text.len()) && ((text[i] == 32) || (text[i] == 9)) {
                     i += 1;
                 }
-                while (i < text.len()) && iface_ident_byte(text[i].u64()) {
-                    name.push(text[i]);
-                    i += 1;
+                while true {
+                    while (i < text.len()) && iface_ident_byte(text[i].u64()) {
+                        name.push(text[i]);
+                        i += 1;
+                    }
+                    mut j := i;
+                    while (j < text.len()) && ((text[j] == 32) || (text[j] == 9)) {
+                        j += 1;
+                    }
+                    if (j + 1 < text.len()) && (text[j] == 58) && (text[j + 1] == 58) {
+                        mut k := j + 2;
+                        while (k < text.len()) && ((text[k] == 32) || (text[k] == 9)) {
+                            k += 1;
+                        }
+                        if (k < text.len()) && iface_ident_byte(text[k].u64()) {
+                            name.push(58);
+                            name.push(58);
+                            i = k;
+                            continue;
+                        }
+                    }
+                    break;
                 }
                 return name;
             }

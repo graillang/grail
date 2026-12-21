@@ -44,8 +44,11 @@ index = "https://example/grail-index.git"          # or $GRAIL_REGISTRY
 ```
 
 Unknown tables and unknown keys are errors with the key and the line, so a mistyped
-`[dev-dependecies]` cannot silently do nothing. `[workspace]` is refused by name: workspaces are
-not implemented (design note, section 2.6).
+`[dev-dependecies]` cannot silently do nothing. Multi-package workspaces are declared with a
+`[workspace]` table (`members = ["crates/a", "crates/b"]`), either as a virtual workspace (without
+`[package]`) or alongside a root `[package]`. Workspace members share a single `grail.lock` and
+`target/` at the workspace root, support transitive local `path` dependencies across members, and
+accept `-p` / `--package <name>` on `build`, `check`, `run`, and `test` (design note, section 2.6).
 
 The TOML reader accepts a subset and refuses the rest explicitly: comments, `[a.b]` tables, bare
 and quoted keys, dotted key paths, basic and literal strings, integers, booleans, single-line
@@ -63,7 +66,7 @@ package that defines `shapes`:
 shapes = ["Circle", "area"]
 ```
 
-Keys are module names; values are lists of member names. Without a table there are no
+Keys are module paths (flat `shapes` or quoted hierarchical `"net::api"`); values are lists of member names. Without a table there are no
 external grants. A listed name still has to be public. Import through a direct dependency,
 not a dependency of a dependency. `pub use` can forward an accessible public item without
 copying it. Changing the export table requires updating the lock.

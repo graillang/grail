@@ -2277,6 +2277,35 @@ fn package_view(command: &u8[][]) -> PackageView {
     }
     return v;
 }
+fn iface_stem(name: &[u8]) -> u8[] {
+    mut out := u8[];
+    for i in name.len() {
+        if name[i] == 58 {
+            out.push(45);
+        } else {
+            out.push(name[i]);
+        }
+    }
+    return out;
+}
+fn mod_parent_path(name: &[u8]) -> u8[] {
+    mut cut := name.len();
+    mut i: u64 = 0;
+    while i + 1 < name.len() {
+        if (name[i] == 58) && (name[i + 1] == 58) {
+            cut = i;
+        }
+        i += 1;
+    }
+    if cut == name.len() {
+        return u8[];
+    }
+    mut out := u8[];
+    for k in cut {
+        out.push(name[k]);
+    }
+    return out;
+}
 fn view_module(v: &PackageView, path: &[u8], name: &[u8]) -> u8[] {
     if v.map_keys.len() == 0 {
         return copy(name);
@@ -2293,6 +2322,15 @@ fn view_module(v: &PackageView, path: &[u8], name: &[u8]) -> u8[] {
     for i in v.map_keys.len() {
         if eq(v.map_keys[i], key) {
             return v.map_idents[i].copy();
+        }
+    }
+    parent := mod_parent_path(name);
+    if parent.len() != 0 {
+        pkey := cat(cat(owner, ":"), parent);
+        for i in v.map_keys.len() {
+            if eq(v.map_keys[i], pkey) {
+                return v.map_idents[i].copy();
+            }
         }
     }
     return copy(name);
@@ -2331,6 +2369,17 @@ fn group_table_find(slots: &u64[], groups: &ModuleGroup[], name: &[u8]) -> u64 {
         return 0;
     }
     return slots[group_slot(slots, groups, name)];
+}
+fn group_table_find_use(slots: &u64[], groups: &ModuleGroup[], name: &[u8]) -> u64 {
+    g := group_table_find(slots, groups, name);
+    if g != 0 {
+        return g;
+    }
+    parent := mod_parent_path(name);
+    if parent.len() != 0 {
+        return group_table_find(slots, groups, parent);
+    }
+    return 0;
 }
 fn group_table_build(groups: &ModuleGroup[]) -> u64[] {
     mut cap: u64 = 16;
@@ -2699,7 +2748,7 @@ fn resolved_groups(store: &mut Cache, command: &u8[][], at: u64, list: &[u8], qu
             here := pwork[k];
             k += 1;
             for u in groups[here].uses.len() {
-                ug := group_table_find(&slots, &groups, groups[here].uses[u]);
+                ug := group_table_find_use(&slots, &groups, groups[here].uses[u]);
                 if (ug != 0) && (in_prelude[ug - 1] == 0) {
                     in_prelude[ug - 1] = 1;
                     pwork.push(ug - 1);
@@ -2871,7 +2920,7 @@ fn unit_restore(
         return false;
     }
     if iface_blob.len() != 0 {
-        dest := path_join(ifaces, cat(name, ".iface"));
+        dest := path_join(ifaces, cat(iface_stem(name), ".iface"));
         if cache_blob_restore(&mut store, iface_blob, dest, 0) != 0 {
             return false;
         }
@@ -2937,7 +2986,7 @@ fn unit_file(
     push_bytes(&mut record, "\nobj ");
     push_bytes(&mut record, obj_blob);
     record.push(10);
-    iface := path_join(ifaces, cat(name, ".iface"));
+    iface := path_join(ifaces, cat(iface_stem(name), ".iface"));
     if host::exists(iface) != 0 {
         b := cache_blob_put(&mut store, iface);
         if b.len() != 64 {
@@ -2979,7 +3028,7 @@ fn unit_file_check(store: &mut Cache, key: &[u8], ifaces: &[u8], name: &[u8]) {
             suffix = copy(".facts");
             word = copy("facts ");
         }
-        file := path_join(ifaces, cat(name, suffix));
+        file := path_join(ifaces, cat(iface_stem(name), suffix));
         if host::exists(file) != 0 {
             b := cache_blob_put(&mut store, file);
             if b.len() != 64 {
@@ -3086,7 +3135,7 @@ fn unit_restore_check(store: &mut Cache, raw_key: &[u8], tok_key: &[u8], ifaces:
                     suffix = copy(".facts");
                 }
                 blobs.push(b);
-                dests.push(path_join(ifaces, cat(name, suffix)));
+                dests.push(path_join(ifaces, cat(iface_stem(name), suffix)));
             }
         }
         if !ok || (needed && (blobs.len() == 0)) {
@@ -3138,7 +3187,7 @@ fn iface_published(ifaces: &[u8], name: &[u8], read_by: bool) -> bool {
     if !read_by {
         return false;
     }
-    return host::exists(path_join(ifaces, cat(name, ".iface"))) != 0;
+    return host::exists(path_join(ifaces, cat(iface_stem(name), ".iface"))) != 0;
 }
 // Max-heap by size (with lower-index tie-breaker) for LPT Step 2 (`llvm-compile` / assemble) order.
 fn size_better(x: u64, y: u64, sizes: &u64[]) -> bool {
@@ -3303,7 +3352,7 @@ fn record_unit_surfaces(
     iface_hashes: &mut u8[][],
     facts_hashes: &mut u8[][]
 ) {
-    ipath := path_join(ifaces, cat(groups[g].name, ".iface"));
+    ipath := path_join(ifaces, cat(iface_stem(groups[g].name), ".iface"));
     if host::exists(ipath) != 0 {
         has_iface[g] = 1;
         if need_hashes {
@@ -3313,7 +3362,7 @@ fn record_unit_surfaces(
         }
     }
     if need_hashes {
-        fpath := path_join(ifaces, cat(groups[g].name, ".facts"));
+        fpath := path_join(ifaces, cat(iface_stem(groups[g].name), ".facts"));
         if host::exists(fpath) != 0 {
             facts_hashes[g] = cache_digest_file(&mut store, fpath);
         }
@@ -4227,7 +4276,7 @@ fn per_module_build(
             }
         }
         for u in groups[g].uses.len() {
-            ug := group_table_find(&gslots, &groups, groups[g].uses[u]);
+            ug := group_table_find_use(&gslots, &groups, groups[g].uses[u]);
             if (ug != 0) && (dep_mark[ug - 1] != stamp) {
                 dep_mark[ug - 1] = stamp;
                 deps[g].push(ug - 1);
@@ -4444,7 +4493,7 @@ fn per_module_build(
                 continue;
             }
             name := groups[g].name.copy();
-            stem := path_join(dir, name);
+            stem := path_join(dir, iface_stem(name));
             if checking && reads_failed_exec(&exec_done, &all_read_idxs[g]) {
                 state[g] = 4;
                 skipped_count += 1;
@@ -4528,7 +4577,7 @@ fn per_module_build(
             }
             g := prio_heap_pop(&mut spawn_q, &cp_work, &height, &src_sizes);
             name := groups[g].name.copy();
-            stem := path_join(dir, name);
+            stem := path_join(dir, iface_stem(name));
             mut read_by := read_bys[g] != 0;
             if eq(name, "runtime") {
                 read_by = true;
@@ -4753,7 +4802,7 @@ fn per_module_build(
                 continue;
             }
             name := groups[pick].name.copy();
-            stem := path_join(dir, name);
+            stem := path_join(dir, iface_stem(name));
             unit_asm := cat(stem, ".s");
             unit_obj := cat(stem, ".o");
             if (state[pick] == 2) && checking {
@@ -4984,7 +5033,7 @@ fn per_module_build(
                                 }
                             }
                         }
-                        stem_g := path_join(dir, groups[g].name);
+                        stem_g := path_join(dir, iface_stem(groups[g].name));
                         if release != 0 {
                             step2_sizes[g] = file_size_follow(cat(stem_g, ".s.ll"));
                         } else {
@@ -6136,7 +6185,7 @@ fn info_of(text: &[u8], scan: bool) -> FileInfo {
 // module (`-` for none), the untracked-embed flag and `use`d names, the scan's format (fp_scan),
 // and one `embed <path>` line per static `@embed(...)` literal.
 fn fp_scan() -> string {
-    return "scan14";
+    return "scan15";
 }
 fn fp_write(c: &mut Cache, path: &[u8], stamp: &[u8], info: &FileInfo, scan: bool) {
     if (c.root.len() == 0) || (stamp.len() == 0) {
@@ -7320,7 +7369,7 @@ fn cache_source_of(sources: &u8[][], digests: &u8[][], name: &[u8]) -> u64 {
 // dependency's source digest otherwise - a stand-in that costs extra misses instead of being wrong.
 fn cache_dep_digest(c: &mut Cache, id: &BuildId, name: &[u8]) -> u8[] {
     if id.iface_dir.len() != 0 {
-        name_file := cat(name, ".iface");
+        name_file := cat(iface_stem(name), ".iface");
         path := path_join(id.iface_dir, name_file);
         if host::exists(path) != 0 {
             return cache_digest_file(&mut c, path);
@@ -8013,6 +8062,7 @@ fn cache_split(
 struct Options {
     file: u8[],
     output: u8[],
+    package: u8[],
     target: u8[],
     rest: u8[][],
     check: u64,
@@ -8307,6 +8357,7 @@ const F_MIGRATE: u64 = 63;
 const F_TRAP_CONTAIN: u64 = 64;
 const F_TRAP_ABORT: u64 = 65;
 const F_FORBID_AMBIENT: u64 = 66;
+const F_PACKAGE: u64 = 67;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> Flag[] {
@@ -8368,7 +8419,9 @@ fn flag_table() -> Flag[] {
         Flag { word: copy("--trap-policy=contain"), kind: FLAG_SWITCH, field: F_TRAP_CONTAIN },
         Flag { word: copy("--trap-policy=abort"), kind: FLAG_SWITCH, field: F_TRAP_ABORT },
         Flag { word: copy("--lto=thin"), kind: FLAG_SWITCH, field: F_LTO_THIN },
-        Flag { word: copy("--lto=off"), kind: FLAG_SWITCH, field: F_LTO_OFF }
+        Flag { word: copy("--lto=off"), kind: FLAG_SWITCH, field: F_LTO_OFF },
+        Flag { word: copy("-p"), kind: FLAG_TEXT, field: F_PACKAGE },
+        Flag { word: copy("--package"), kind: FLAG_TEXT, field: F_PACKAGE }
     ];
 }
 // The row for `word`, or `table.len()` when no row has it: a sentinel rather than an optional, so the
@@ -8569,6 +8622,8 @@ fn take_text(o: &mut Options, field: u64, word: &[u8]) {
         o.diag = copy(word);
     } else if field == F_INPUTS {
         o.inputs = copy(word);
+    } else if field == F_PACKAGE {
+        o.package = copy(word);
     }
 }
 fn take_number(o: &mut Options, field: u64, word: &[u8]) {
@@ -8587,6 +8642,7 @@ fn options(args: &u8[][]) -> Options {
     mut o := Options {
         file: u8[],
         output: u8[],
+        package: u8[],
         target: target_name(host::target()),
         rest: u8[][],
         check: 0,
@@ -8806,7 +8862,7 @@ fn build(args: &u8[][], o: &mut Options) -> u64 {
         return watch_cycle(&h, o, 2, 1);
     }
     if o.file.len() == 0 {
-        host::mkdir(path_join(pkg::find_root(), "target"));
+        host::mkdir(path_join(pkg::target_root(), "target"));
     } else {
         host::mkdir("target");
     }
@@ -9099,13 +9155,69 @@ fn build_pass_inner(h: &Home, o: &mut Options, diag: &[u8]) -> u64 {
     // A project build reads grail.lock: the package manager has already resolved, fetched and
     // verified the graph, and hands back the entry file plus every module file (B1's module list,
     // unchanged). No resolution and no network happen here.
-    p := pkg::plan(0);
+    if (o.package.len() == 0) && pkg::is_virtual_workspace() {
+        ws := pkg::workspace_info();
+        if ws.err.len() != 0 {
+            say(cat("error: ", ws.err));
+            return 1;
+        }
+        tdir := path_join(ws.root, "target");
+        host::mkdir(tdir);
+        for mi in ws.members.len() {
+            mem := &ws.members[mi];
+            p := pkg::plan_for(mem.name, 0);
+            if p.name.len() == 0 {
+                return 1;
+            }
+            out_m := path_join(tdir, p.name);
+            mut st: u64 = 0;
+            if !mem.has_entry {
+                st = compile_mode(
+                    h: &h,
+                    entry: p.entry[..],
+                    modules: &p.modules,
+                    rules: p.rules[..],
+                    output: out_m[..],
+                    target: o.target[..],
+                    flags: flag_bits(&o, check_only: true),
+                    iface: o.iface[..],
+                    verify: o.verify,
+                    diag: diag,
+                    force_emit: o.iface_emit != 0,
+                    no_entry: true,
+                    check_report: o.check_report[..],
+                    inputs: o.inputs[..]
+                );
+            } else {
+                st = compile(
+                    h: &h,
+                    entry: p.entry[..],
+                    modules: &p.modules,
+                    rules: p.rules[..],
+                    output: out_m[..],
+                    target: o.target[..],
+                    flags: flag_bits(&o),
+                    iface: o.iface[..],
+                    verify: o.verify,
+                    diag: diag,
+                    force_emit: o.iface_emit != 0,
+                    no_entry: o.no_entry != 0,
+                    inputs: o.inputs[..]
+                );
+            }
+            if st != 0 {
+                return st;
+            }
+        }
+        return 0;
+    }
+    p := pkg::plan_for(o.package, 0);
     if p.name.len() == 0 {
         return 1;
     }
     if o.output.len() == 0 {
         name := copy(p.name);
-        o.output = path_join(path_join(pkg::find_root(), "target"), name);
+        o.output = path_join(path_join(pkg::target_root(), "target"), name);
     }
     return compile(
         h: &h,
@@ -9205,7 +9317,7 @@ fn check_command(given: &u8[][]) -> u64 {
         return watch_cycle(&h, &mut o, 1, 1);
     }
     if o.file.len() == 0 {
-        host::mkdir(path_join(pkg::find_root(), "target"));
+        host::mkdir(path_join(pkg::target_root(), "target"));
     } else {
         host::mkdir("target");
     }
@@ -9245,12 +9357,59 @@ fn check_pass(h: &Home, o: &Options, diag: &[u8]) -> u64 {
             inputs: o.inputs[..]
         );
     }
-    p := pkg::plan(0);
+    if (o.package.len() == 0) && pkg::is_virtual_workspace() {
+        ws := pkg::workspace_info();
+        if ws.err.len() != 0 {
+            say(cat("error: ", ws.err));
+            return 1;
+        }
+        tdir := path_join(ws.root, "target");
+        host::mkdir(tdir);
+        for mi in ws.members.len() {
+            mem := &ws.members[mi];
+            p := pkg::plan_for(mem.name, 0);
+            if p.name.len() == 0 {
+                return 1;
+            }
+            out_m := path_join(tdir, p.name);
+            no_ent_m := (o.no_entry != 0) || !mem.has_entry;
+            st := compile_mode(
+                h: &h,
+                entry: p.entry[..],
+                modules: &p.modules,
+                rules: p.rules[..],
+                output: out_m[..],
+                target: o.target[..],
+                flags: flag_bits(&o, check_only: true),
+                iface: o.iface[..],
+                verify: o.verify,
+                diag: diag,
+                force_emit: o.iface_emit != 0,
+                no_entry: no_ent_m,
+                check_report: o.check_report[..],
+                inputs: o.inputs[..]
+            );
+            if st != 0 {
+                return st;
+            }
+        }
+        return 0;
+    }
+    p := pkg::plan_for(o.package, 0);
     if p.name.len() == 0 {
         return 1;
     }
+    mut no_ent := o.no_entry != 0;
+    if o.package.len() != 0 {
+        ws := pkg::workspace_info();
+        for mi in ws.members.len() {
+            if eq(ws.members[mi].name, o.package) && !ws.members[mi].has_entry {
+                no_ent = true;
+            }
+        }
+    }
     name := copy(p.name);
-    out := path_join(path_join(pkg::find_root(), "target"), name);
+    out := path_join(path_join(pkg::target_root(), "target"), name);
     return compile_mode(
         h: &h,
         entry: p.entry[..],
@@ -9263,7 +9422,7 @@ fn check_pass(h: &Home, o: &Options, diag: &[u8]) -> u64 {
         verify: o.verify,
         diag: diag,
         force_emit: o.iface_emit != 0,
-        no_entry: o.no_entry != 0,
+        no_entry: no_ent,
         check_report: o.check_report[..],
         inputs: o.inputs[..]
     );
@@ -9749,6 +9908,25 @@ fn run_command(args: &u8[][]) -> u64 {
         return 1;
     }
     if o.reload { return run_reload(&args, &mut o); }
+    if (o.file.len() == 0) && (o.package.len() == 0) && pkg::is_virtual_workspace() {
+        ws := pkg::workspace_info();
+        if ws.err.len() != 0 {
+            say(cat("error: ", ws.err));
+            return 1;
+        }
+        mut runnable := u8[][];
+        for mi in ws.members.len() {
+            if ws.members[mi].has_entry {
+                runnable.push(copy(ws.members[mi].name));
+            }
+        }
+        if runnable.len() == 1 {
+            o.package = item(&runnable, 0);
+        } else {
+            say("grail run: virtual workspace has multiple or no binary packages; pass `-p <package>`");
+            return 1;
+        }
+    }
     if o.check != 0 {
         // `grail run --check`: the same program, executed by the checking interpreter.
         o.check = 0;
@@ -9766,7 +9944,7 @@ fn run_command(args: &u8[][]) -> u64 {
             }
             return interpret_program(&h, o.file[..], &extra, "", o.target[..], flag_bits(&o), &o.rest);
         }
-        p := pkg::plan(0);
+        p := pkg::plan_for(o.package, 0);
         if p.name.len() == 0 {
             return 1;
         }
@@ -10156,6 +10334,7 @@ fn run_reload(args: &u8[][], o: &mut Options) -> u64 {
 // Use --corpus explicitly for the repository engine; projects never choose scripts by cwd.
 struct TestOptions {
     paths: u8[][],
+    package: u8[],
     filter: u8[],
     list: u64,
     affected: bool,
@@ -10251,6 +10430,7 @@ fn set_test_shard(o: &mut TestOptions, text: &[u8]) {
 fn test_options(args: &u8[][]) -> TestOptions {
     mut o := TestOptions {
         paths: u8[][],
+        package: u8[],
         filter: u8[],
         list: 0,
         affected: false,
@@ -10281,7 +10461,12 @@ fn test_options(args: &u8[][]) -> TestOptions {
     mut i: u64 = 0;
     while i < args.len() {
         a := item(&args, i);
-        if eq(a, "--filter") && (i + 1 < args.len()) {
+        if (eq(a, "-p") || eq(a, "--package")) && (i + 1 < args.len()) {
+            i += 1;
+            o.package = item(&args, i);
+        } else if starts(a, "--package=") {
+            o.package = tail_from(a, 10);
+        } else if eq(a, "--filter") && (i + 1 < args.len()) {
             i += 1;
             o.filter = item(&args, i);
         } else if starts(a, "--filter=") {
@@ -10391,6 +10576,10 @@ fn test_build_flags(o: &TestOptions) -> u8[][] {
     mut flags := u8[][];
     flags.push(copy("--target"));
     flags.push(copy(o.target));
+    if o.package.len() != 0 {
+        flags.push(copy("-p"));
+        flags.push(copy(o.package));
+    }
     for r in o.roots.len() {
         flags.push(copy("--module-root"));
         flags.push(item(&o.roots, r));
@@ -10519,7 +10708,7 @@ fn test_program(o: &TestOptions, file: &[u8], rules: &mut u8[]) -> EditFile[] {
     }
     mut modules := u8[][];
     if pkg::has_manifest() {
-        p := pkg::plan(1);
+        p := pkg::plan_for(o.package, 1);
         if p.name.len() == 0 {
             return EditFile[];
         }
@@ -10608,7 +10797,7 @@ fn test_run_here(h: &Home, o: &TestOptions, file: &[u8]) -> TestResult {
     mut modules := u8[][];
     mut rules := u8[];
     if pkg::has_manifest() {
-        p := pkg::plan(1);
+        p := pkg::plan_for(o.package, 1);
         rules = p.rules.copy();
         if p.name.len() == 0 {
             return TestResult { status: 1, executed: false };
@@ -10715,7 +10904,54 @@ fn test_command(args: &u8[][]) -> u64 {
     if h.runtime.len() == 0 {
         return 1;
     }
-    root := pkg::find_root();
+    if (o.paths.len() == 0) && (o.package.len() == 0) && pkg::is_virtual_workspace() {
+        ws := pkg::workspace_info();
+        if ws.err.len() != 0 {
+            say(cat("error: ", ws.err));
+            return 1;
+        }
+        mut overall: u64 = 0;
+        for mi in ws.members.len() {
+            mem := &ws.members[mi];
+            mut mfiles := u8[][];
+            collect(path_join(mem.dir, "tests"), &mut mfiles);
+            if mfiles.len() == 0 {
+                continue;
+            }
+            mut sub := u8[][copy(host::exe_path()), copy("test"), copy("-p"), copy(mem.name)];
+            for ai in args.len() {
+                sub.push(item(&args, ai));
+            }
+            st := host::command(sub);
+            if st != 0 {
+                overall = st;
+                if o.fail_fast != 0 {
+                    return overall;
+                }
+            }
+        }
+        return overall;
+    }
+    mut root := pkg::find_root();
+    if o.package.len() != 0 {
+        ws := pkg::workspace_info();
+        if ws.err.len() != 0 {
+            say(cat("error: ", ws.err));
+            return 1;
+        }
+        mut found_mem := false;
+        for mi in ws.members.len() {
+            if eq(ws.members[mi].name, o.package) {
+                root = copy(ws.members[mi].dir);
+                found_mem = true;
+                break;
+            }
+        }
+        if !found_mem && ws.is_workspace {
+            say(cat("error: unknown workspace package: ", o.package));
+            return 1;
+        }
+    }
     mut files := u8[][];
     if o.paths.len() != 0 {
         cwd := host::cwd();
@@ -10775,7 +11011,7 @@ fn test_command(args: &u8[][]) -> u64 {
         say("grail test: no tests found (put programs in tests/)");
         return 1;
     }
-    tdir := path_join(root, "target");
+    tdir := path_join(pkg::target_root(), "target");
     host::mkdir(tdir);
     if ((o.trace.len() != 0) || (o.replay.len() != 0)) && (selected.len() != 1) {
         say("grail test: schedule trace and replay require exactly one case");

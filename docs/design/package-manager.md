@@ -149,23 +149,18 @@ keeps an accidental alpha out of everyone's lockfile.
 An empty requirement, an unknown operator, or a comparator with the wrong number of parts is an
 error with the text and the offset.
 
-### 2.6 Workspaces: not in this version
+### 2.6 Workspaces
 
-A workspace is a root `grail.toml` with `[workspace] members = [...]`, shared lockfile and
-shared `target/`. It buys two things: one lock for many crates, and one build for their shared
-dependencies. Grail already gets the second for free — the build cache
-(`grail build --cache`) keys per module across the whole store, so two packages that depend on
-`logging 1.2.0` compile it once whether or not they are in a workspace.
-
-That leaves the shared lockfile, which costs: member requirements must unify against each other
-(one version per name across the workspace), paths become relative to a root that is not the
-manifest's directory, `grail test` has to learn to run per member, and `grail add` has to work
-out which member it is in. Each of those is a place where a half-working workspace produces
-*wrong* resolutions rather than missing ones. Since a multi-crate project can already be a
-directory of packages that depend on each other with `path = "..."` — the same code, the same
-unification, no new syntax — workspaces are postponed until the single-package path has real
-users asking for them. The refusal is explicit: `[workspace]` in a manifest is an unknown-table
-error whose message says workspaces are not implemented.
+A workspace is a root `grail.toml` with `[workspace] members = ["path/a", "path/b", ...]` (either
+a virtual workspace with no `[package]` table or a root package with both `[package]` and
+`[workspace]`). All workspace members resolve together into one shared `grail.lock` at the
+workspace root (unifying shared versions across members) and build into one shared `target/` at
+the workspace root. Local `path` dependencies may be transitive across workspace members while
+remaining forbidden inside registry and git dependencies. `grail build`, `grail check`, `grail run`,
+and `grail test` operate across all workspace members by default from a virtual workspace root,
+accept `-p` / `--package <name>` to target a specific member, and work transparently when invoked
+from inside a member directory (`grail update`, `grail fetch`, and `grail tree` resolve at the
+workspace root).
 
 ## 3. Resolution
 

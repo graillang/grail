@@ -368,9 +368,11 @@ const original = join(work, 'original.s'), reformatted = join(work, 'reformatted
 // and the copies' paths change by design, as the runtime-error call-site table below does.
 command([grail, '--no-debug-info', '--module-root', join(root, 'lib'), original, ...compilerSources]);
 command([grail, '--no-debug-info', '--module-root', join(formattedDir, 'lib'), reformatted, ...compilerSources.map(f => formatted.get(f))]);
-// Runtime sites carry locations, and contract diagnostics include the path of the library.
-// Normalize only those copy paths; everything else must be byte-identical.
-const withoutSites = (text) => text.replace(/\n\.section grail_sites,"a"\n[\s\S]*?\n\.text\n/g, '\n');
+// Runtime sites carry locations, and contract diagnostics include the path and line:col of the library.
+// Normalize those locations; everything else must be byte-identical.
+const withoutSites = (text) => text
+  .replace(/\n\.section grail_sites,"a"\n[\s\S]*?\n\.text\n/g, '\n')
+  .replace(/\.asciz " = required by ([^"]+) at [^"]+?:\d+:\d+\\n"/g, '.asciz " = required by $1 at <loc>\\n"');
 assert.equal(withoutSites(readFileSync(original, 'utf8')), withoutSites(readFileSync(reformatted, 'utf8').replaceAll(formattedDir + '/', root + '/')), 'formatted compiler compiles to different assembly'); checks++;
 
 // 3. Project workflow: new / run / test / fmt / add / fetch / build.
