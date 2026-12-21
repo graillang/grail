@@ -150,7 +150,7 @@ export function verifyExample(example, compiler, suppliedArgs, target = hostTarg
   // The compiler resolves `use NAME;` through its module roots and the standard library is one, so an
   // example reaches a std module with its `use` line alone (docs/design/module-resolution.md);
   // `modules` names a source that is not reachable by name, like this chapter's sibling file.
-  const args = [compiler, '--module-root', join(root, 'lib'), '--target', target, asm, sourcePath(example.entry), ...(example.modules ?? []).map(sourcePath), join(root, 'compiler/runtime.grl'), join(root, 'compiler/os-linux.grl')];
+  const args = [compiler, '--module-root', join(root, 'lib'), '--target', target, ...(example.flags ?? []), asm, sourcePath(example.entry), ...(example.modules ?? []).map(sourcePath), join(root, 'compiler/runtime.grl'), join(root, 'compiler/os-linux.grl')];
   const result = Bun.spawnSync(args, { cwd: root, stdout: 'pipe', stderr: 'pipe' });
   if (example.diagnostic !== undefined) {
     const diagnostic = result.stdout.toString() + result.stderr.toString();

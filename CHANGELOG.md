@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **P2 — Default `--trap-policy=abort` (B5a containment as explicit opt-in)**:
+  - Flipped the default worker trap policy to `--trap-policy=abort` in `compiler/native.grl`, `compiler/runtime.grl`, and `compiler/pkg.grl`, preserving strict `: linear` conservation on all non-process-terminating paths by default.
+  - Kept B5a worker-trap containment (`try_join`, 5-field `TaskFailure`, `task::containment_stats()`, `E6203`/`W0003`) available as an explicit opt-in via `--trap-policy=contain` or `[package] trap_policy = "contain"` in `grail.toml`.
+  - Updated `docs/reference.md`, `book/book.json`, `tools/book.mjs`, `tools/pkg-test.mjs`, and `tests/native-cases.json` (plus 3 default-abort regression cases).
+
 - **P1 — Complete `authority::Root` capability surface & strict ambient console enforcement**:
   - Added typed capabilities to `lib/authority.grl`: `Root::args`/`arg` (and `Env::args`/`arg`), linear streaming `ReadFile` (`DirRead::open_file`, `Dir::open_file`) and `WriteFile` (`DirWrite::create_file`, `Dir::create_file`), `Clock` (`root.clock()` with `now`, `elapsed_ns`, `elapsed_ms`, `unix_seconds`, `now_timestamp`, `sleep_ms`), `Rand` (`root.random()` with `bytes`, `fill`, `u64`, `u64_below`, `rng`), and `Stdio`/`Stdin`/`Stdout`/`Stderr` (`root.stdio()`, `stdin()`, `stdout()`, `stderr()`).
   - Tracked ambient console builtins (`print`/`println` via `rt_print_*`/`f_host_print*`) as host roots in `compiler/native.grl` so `$no_host`, `--deny-ambient-host`, `--forbid-ambient-host`, and `[package] ambient_host = "forbid"` enforce strict capability discipline with no ambient stdout escape.

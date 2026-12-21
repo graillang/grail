@@ -525,7 +525,8 @@ const distDir = join(work, 'dist');
   const tp = join(work, 'trap-policy');
   mkdirs(join(tp, 'src'));
   const mf = (pol) => `[package]\nname = "trappol"\nversion = "0.1.0"\ntrap_policy = "${pol}"\n`;
-  writeFileSync(join(tp, 'grail.toml'), mf('abort'));
+  // Default package (no trap_policy key) uses abort: linear worker + checked index passes --deny-warnings, try_join refused.
+  writeFileSync(join(tp, 'grail.toml'), '[package]\nname = "trappol"\nversion = "0.1.0"\n');
   writeFileSync(join(tp, 'src/main.grl'), [
     'struct Lease: linear { id: u64 }',
     'impl Lease { fn close(self) -> u64 { { id } := self; id } }',
@@ -543,16 +544,25 @@ const distDir = join(work, 'dist');
     '',
   ].join('\n'));
   run(['update', '--offline'], tp);
-  // Under trap_policy = "abort", linear owner + checked index passes even with --deny-warnings.
   run(['check', '--deny-warnings'], tp);
-  assert.equal(run(['run'], tp).stdout.trim(), '42', 'trap_policy = "abort" runs linear worker cleanly');
+  assert.equal(run(['run'], tp).stdout.trim(), '42', 'default trap_policy (abort) runs linear worker cleanly');
   checks++;
-  // try_join is refused under trap_policy = "abort".
   writeFileSync(join(tp, 'src/main.grl'), 'fn main() { task_scope(|s| { s.spawn(|| -> u64 { 1 }).try_join().ignore(); }); }\n');
+  const refusedDefault = run(['check'], tp, 1);
+  ok(refusedDefault.text.includes('`try_join` is unavailable under `--trap-policy=abort`'), `default trap_policy refuses try_join: ${refusedDefault.text}`);
+  checks++;
+  // `[package] trap_policy = "contain"` opts into try_join, and CLI `--trap-policy=abort` overrides it.
+  writeFileSync(join(tp, 'grail.toml'), mf('contain'));
+  run(['check'], tp);
+  checks++;
+  const cliAbort = run(['check', '--trap-policy=abort'], tp, 1);
+  ok(cliAbort.text.includes('`try_join` is unavailable under `--trap-policy=abort`'), `CLI --trap-policy=abort overrides package contain: ${cliAbort.text}`);
+  checks++;
+  // Explicit `[package] trap_policy = "abort"` refuses try_join and CLI `--trap-policy=contain` overrides it.
+  writeFileSync(join(tp, 'grail.toml'), mf('abort'));
   const refused = run(['check'], tp, 1);
   ok(refused.text.includes('`try_join` is unavailable under `--trap-policy=abort`'), `trap_policy = "abort" refuses try_join: ${refused.text}`);
   checks++;
-  // CLI `--trap-policy=contain` overrides package `trap_policy = "abort"`.
   run(['check', '--trap-policy=contain'], tp);
   checks++;
   // Invalid trap_policy value in grail.toml is rejected.
