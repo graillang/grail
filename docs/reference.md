@@ -897,9 +897,25 @@ fn main() {
   wrap-safe constant self-updates (`i += 1`), inclusive/linear `for` ranges, `match` arms, and
   `assert`s. Proved calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep
   their runtime check. Statically false constant arguments are always a compile error.
+- **Uniform enforcement across call boundaries:** Refinement proofs, statically false constant
+  rejection, and strict mode apply uniformly across free functions, inherent and `impl` methods,
+  generic specializations, interface methods (static `<T: I>` and dynamic `dyn I`), and locally
+  known function values. Interface methods may declare `requires` and `ensures` clauses; an `impl`
+  method may weaken (omit) a `requires` precondition but never add or strengthen one, and must
+  preserve any interface `ensures` postcondition.
 - **Strict mode:** `$strict` (on the next declaration) or CLI `--strict-refinements`
-  turns every unproved refinement obligation into a compile error. (The module-wide `$strict;`
-  spelling was removed in round 2; the semicolon form fails naming both replacements.)
+  turns every unproved refinement obligation into a compile error, and forbids converting a refined
+  function to an unrefined function value (`fn(...)`) whose indirect calls cannot discharge its
+  `requires` contract. Combining `--strict-refinements` or `$strict` with `--contracts=assume` or
+  `--contracts=off` is rejected. (The module-wide `$strict;` spelling was removed in round 2; the
+  semicolon form fails naming both replacements.)
+- **Semantic predicate purity:** Refinement and contract predicates (`requires`, `ensures`, and
+  struct field predicates, including on unused declarations) are type-checked and semantically
+  verified to be total, deterministic, zero-allocation, and side-effect-free. Built-in pure queries
+  (`.len()` on built-in sequences/strings/slices/arrays, `.is_finite()`/`.is_nan()` on built-in
+  floats) are recognized by resolved receiver type, never by token spelling; user-defined helpers
+  called in predicates must be `$pure $no_panic` and verified non-allocating with no statics,
+  atomics, `unsafe`, or I/O.
 
 ### Checked Effects
 

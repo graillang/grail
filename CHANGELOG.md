@@ -1,5 +1,22 @@
 ## Unreleased
 
+- Unified contract and refinement checking across every call boundary (M1):
+  - Call-site refinement proving, constant-false rejection, and `--strict-refinements` /
+    `$strict` now apply uniformly to inherent and `impl` methods (e.g., `v.par_chunks_mut(0, ...)`
+    is now rejected at compile time), generic specializations, interface methods (`<T: I>` and
+    `dyn I`), and locally known function values.
+  - Interface method signatures now parse `requires` and `ensures` clauses, and `impl` checking
+    enforces behavioral subtyping (implementations may omit a `requires` precondition, never add
+    or strengthen one, and must preserve `ensures`).
+  - Strict mode refuses converting refined functions to unrefined `fn(...)` values, and combining
+    `--strict-refinements` or `$strict` with `--contracts=assume` or `--contracts=off` is now
+    rejected at both the CLI and compiler.
+  - Replaced token-spelling predicate purity checks with semantic verification: built-in `.len()`
+    / `.is_finite()` / `.is_nan()` are recognized by resolved receiver type only, user helpers in
+    predicates must be verified `$pure $no_panic` and non-allocating (rejecting statics, atomics,
+    `unsafe`, I/O, and heap allocation), and predicates on unused structs and interfaces are
+    validated even under `--contracts=assume` / `--contracts=off`.
+
 - Return type mismatches and escaping-borrow refusals now point at the returned
   expression rather than the following token, keeping any same-token suggestion
   label on the primary span. Type mismatches print nested closure types by

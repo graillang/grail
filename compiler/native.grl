@@ -1042,6 +1042,9 @@ struct C {
     // so a default of 0 would read as a u64 receiver.
     receiver_ty: u64,
     has_receiver: u64,
+    receiver_lo: u64,
+    receiver_hi: u64,
+    in_predicate: u64,
     call_self_hint: u64,
     // The next record() builds a tuple positionally.
     positional: u64,
@@ -1097,6 +1100,8 @@ struct C {
     pv_caps: u8[][],
     // 1 while a declaration's predicate is being read (see pv_read_pred).
     pv_pred_mode: u64,
+    // 1-based Func index whose predicate is being parsed in pv_read_pred (0 when not a call pred).
+    pv_pred_func: u64,
     // 1 for the next subtraction `binary` emits: the facts show it cannot underflow.
     pv_arith_ok: u64,
     // The first token (+1) of the raw call argument being parsed as an address (raw_address_offset).
@@ -1150,6 +1155,8 @@ struct C {
     // The mode this body is compiled in: the declaration's `$strict`, or its template's when the
     // body is a specialisation or a replay.
     strict_here: u64,
+    // 1 while evaluating arguments to a `$strict` callee (forbids erasing refined fn values).
+    strict_arg: u64,
     cur_name: u8[],
     cur_file: u64,
     cur_pos: u64,
@@ -12717,15 +12724,8 @@ fn pred_text(c: &mut C, p: Pred) -> u8[] {
     }
     return out;
 }
-// The pure calls a predicate may make: `len()` (through a `.`), `is_finite()` and `is_nan()`.
-fn pred_pure_call(name: &[u8], before: &[u8], dot: &[u8]) -> bool {
-    if same(name, "is_finite") || same(name, "is_nan") {
-        return true;
-    }
-    return same(name, "len") && same(before, dot);
-}
-// Refuse a predicate that could run user code or have a side effect (docs/design/refinements.md,
-// "Where predicates go"). The stop tokens are not part of the predicate.
+// Refuse statement/assignment tokens in a predicate at scan time; call and expression purity is
+// enforced semantically when the predicate expression is type-checked (`pred_value`/`pred_validate`).
 fn pred_check(c: &mut C, lo: u64, hi: u64, what: &[u8], stop_a: &[u8]) {
     if lo == hi {
         fail(&mut c, what);
@@ -12733,21 +12733,7 @@ fn pred_check(c: &mut C, lo: u64, hi: u64, what: &[u8], stop_a: &[u8]) {
     mut i := lo;
     while i < hi {
         t := tok_text(&mut c, i);
-        mut before := u8[];
-        if i != 0 {
-            before = tok_text(&mut c, i - 1);
-        }
         if kind_at(&mut c, i) == 1 {
-            mut after_ok := false;
-            if i + 1 < c.toks.len() {
-                after_ok = same(tok_text(&mut c, i + 1), "(");
-            }
-            if after_ok && !pred_pure_call(t, before, ".") {
-                mut msg := "a refinement predicate cannot call a function: ".to_string();
-                msg.append(t);
-                msg.append(" is not pure");
-                fail(&mut c, msg);
-            }
             if same(t, "mut")
                 || same(t, "return")
                 || same(t, "while")
@@ -13005,7 +12991,10 @@ fn pred_of_text(c: &mut C, label: &[u8], text: &[u8]) -> Pred {
     saved_file := c.file;
     saved_pos := c.pos;
     load_file(&mut c, file);
-    n := c.toks.len();
+    mut n := c.toks.len();
+    while (n > 0) && (kind_at(&mut c, n - 1) == 0) {
+        n -= 1;
+    }
     if saved_file != file {
         if saved_file != 0 {
             load_file(&mut c, saved_file);
@@ -13110,7 +13099,9 @@ fn pred_value(c: &mut C, pred: Pred, names: &u8[][], slots: &u64[], tys: &u64[])
             );
     }
     c.pos = pred.lo;
+    saved_in_pred := c.in_predicate.replace(1);
     v := expr(&mut c, 0);
+    c.in_predicate = saved_in_pred;
     while mark < c.locals.len() {
         c.locals.pop() ?? panic("c.locals is not empty");
     }
@@ -13120,6 +13111,312 @@ fn pred_value(c: &mut C, pred: Pred, names: &u8[][], slots: &u64[], tys: &u64[])
     }
     c.pos = saved_pos;
     return v;
+}
+// Validate a predicate's type and semantic purity without emitting runtime code or mutating
+// the enclosing function's ownership, MIR, or effect state (retaining only FX_PRED_CALLEE edges).
+fn pred_validate(c: &mut C, pred: Pred, names: &u8[][], slots: &u64[], tys: &u64[]) {
+    if !has_pred(&pred) || (c.raw != 0) {
+        return;
+    }
+    mir_bridge::suspend(&mut c.mb);
+    saved_quiet := c.quiet.replace(1);
+    saved_out_len := c.out.len();
+    saved_next := c.next;
+    saved_label := c.label;
+    saved_ref_next := c.ref_next;
+    saved_fx_calls := c.fx_calls;
+    saved_check := ownership::clone(&c.check);
+    saved_res_len := c.resources.len();
+    saved_drop_len := c.drop_refs.len();
+    saved_facts_len := llvm::facts_len(&c.facts);
+    saved_facts_fn := c.facts_fn.replace(u8[]);
+    saved_edge_len := c.fx_edge_from.len();
+    cur := c.fx_cur;
+    mut s_oa := 0;
+    mut s_op := 0;
+    mut s_ob := 0;
+    mut s_os := 0;
+    mut s_oh := 0;
+    mut s_oe := 0;
+    mut s_det := 0;
+    if cur != 0 {
+        s_oa = c.fx_own_alloc[cur - 1];
+        s_op = c.fx_own_panic[cur - 1];
+        s_ob = c.fx_own_block[cur - 1];
+        s_os = c.fx_own_suspend[cur - 1];
+        s_oh = c.fx_own_host[cur - 1];
+        s_oe = c.fx_own_execution[cur - 1];
+        s_det = c.fx_det[cur - 1];
+    }
+    v := pred_value(&mut c, pred, &names, &slots, &tys);
+    require_type(&mut c, v.ty, 0);
+    if cur != 0 {
+        c.fx_own_alloc[cur - 1] = s_oa;
+        c.fx_own_panic[cur - 1] = s_op;
+        c.fx_own_block[cur - 1] = s_ob;
+        c.fx_own_suspend[cur - 1] = s_os;
+        c.fx_own_host[cur - 1] = s_oh;
+        c.fx_own_execution[cur - 1] = s_oe;
+        c.fx_det[cur - 1] = s_det;
+    }
+    mut keep_from := u64[];
+    mut keep_to := u64[];
+    mut keep_kind := u64[];
+    mut keep_file := u64[];
+    mut keep_pos := u64[];
+    mut keep_orig := u64[];
+    mut keep_name := u8[][];
+    mut keep_why := u8[][];
+    mut e := saved_edge_len;
+    while e < c.fx_edge_from.len() {
+        if (c.fx_edge_kind[e] & FX_PRED_CALLEE) != 0 {
+            keep_from.push(c.fx_edge_from[e]);
+            keep_to.push(c.fx_edge_to[e]);
+            keep_kind.push(c.fx_edge_kind[e]);
+            keep_file.push(c.fx_edge_file[e]);
+            keep_pos.push(c.fx_edge_pos[e]);
+            keep_orig.push(c.fx_edge_origin[e]);
+            keep_name.push(c.fx_edge_name[e].copy());
+            keep_why.push(c.fx_edge_why[e].copy());
+        }
+        e += 1;
+    }
+    c.fx_edge_from.truncate(saved_edge_len);
+    c.fx_edge_to.truncate(saved_edge_len);
+    c.fx_edge_kind.truncate(saved_edge_len);
+    c.fx_edge_file.truncate(saved_edge_len);
+    c.fx_edge_pos.truncate(saved_edge_len);
+    c.fx_edge_origin.truncate(saved_edge_len);
+    c.fx_edge_name.truncate(saved_edge_len);
+    c.fx_edge_why.truncate(saved_edge_len);
+    for k in keep_from.len() {
+        c.fx_edge_from.push(keep_from[k]);
+        c.fx_edge_to.push(keep_to[k]);
+        c.fx_edge_kind.push(keep_kind[k]);
+        c.fx_edge_file.push(keep_file[k]);
+        c.fx_edge_pos.push(keep_pos[k]);
+        c.fx_edge_origin.push(keep_orig[k]);
+        c.fx_edge_name.push(keep_name[k].copy());
+        c.fx_edge_why.push(keep_why[k].copy());
+    }
+    c.out.truncate(saved_out_len);
+    c.next = saved_next;
+    c.label = saved_label;
+    c.ref_next = saved_ref_next;
+    c.fx_calls = saved_fx_calls;
+    c.check = saved_check;
+    c.resources.truncate(saved_res_len);
+    resources_swapped(&mut c);
+    c.drop_refs.truncate(saved_drop_len);
+    llvm::facts_truncate(&mut c.facts, saved_facts_len);
+    c.facts_fn = saved_facts_fn;
+    c.quiet = saved_quiet;
+    mir_bridge::resume(&mut c.mb);
+    return;
+}
+// Whether a function declaration carries any `requires` parameter/contract predicate.
+fn func_has_ppreds(c: &C, index: u64) -> bool {
+    if index >= c.funcs.len() {
+        return false;
+    }
+    for i in c.funcs[index].ppreds.len() {
+        p := &c.funcs[index].ppreds[i];
+        if p.hi != 0 {
+            return true;
+        }
+    }
+    return false;
+}
+// Compare two predicates for token equality up to positional parameter renaming.
+fn pred_norm_eq(c: &mut C, p1: Pred, names1: &u8[][], p2: Pred, names2: &u8[][]) -> bool {
+    if !has_pred(&p1) && !has_pred(&p2) {
+        return true;
+    }
+    if !has_pred(&p1) || !has_pred(&p2) {
+        return false;
+    }
+    saved_file := c.file;
+    saved_pos := c.pos;
+    mut t1 := u8[][];
+    if c.file != p1.file {
+        load_file(&mut c, p1.file);
+        c.file = p1.file;
+    }
+    mut i := p1.lo;
+    while i < p1.hi {
+        mut tok := tok_text(&mut c, i);
+        if kind_at(&mut c, i) == 1 {
+            mut prev_dot := (i > p1.lo) && (kind_at(&mut c, i - 1) == 46);
+            if !prev_dot {
+                for k in names1.len() {
+                    if same(tok, names1[k]) {
+                        tok = copy_bytes("@p");
+                        decimal(&mut tok, k);
+                        break;
+                    }
+                }
+            }
+        }
+        t1.push(tok);
+        i += 1;
+    }
+    mut t2 := u8[][];
+    if c.file != p2.file {
+        load_file(&mut c, p2.file);
+        c.file = p2.file;
+    }
+    mut j := p2.lo;
+    while j < p2.hi {
+        mut tok := tok_text(&mut c, j);
+        if kind_at(&mut c, j) == 1 {
+            mut prev_dot := (j > p2.lo) && (kind_at(&mut c, j - 1) == 46);
+            if !prev_dot {
+                for k in names2.len() {
+                    if same(tok, names2[k]) {
+                        tok = copy_bytes("@p");
+                        decimal(&mut tok, k);
+                        break;
+                    }
+                }
+            }
+        }
+        t2.push(tok);
+        j += 1;
+    }
+    if c.file != saved_file {
+        if saved_file != 0 {
+            load_file(&mut c, saved_file);
+        }
+        c.file = saved_file;
+    }
+    c.pos = saved_pos;
+    if t1.len() != t2.len() {
+        return false;
+    }
+    for k in t1.len() {
+        if !same(t1[k], t2[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+// Validate field predicates on unused non-generic structs and contract predicates on non-generic
+// interface methods so impure or ill-typed predicates are always caught even when uninstantiated.
+fn validate_decl_predicates(c: &mut C) {
+    if c.raw != 0 {
+        return;
+    }
+    saved_mod := c.module.copy();
+    saved_file := c.file;
+    saved_pos := c.pos;
+    for d in c.decls.len() {
+        if (c.decls[d].types != 0) || (c.decls[d].is_enum != 0) {
+            continue;
+        }
+        first := c.decls[d].first;
+        count := c.decls[d].count;
+        mut any_pred := false;
+        for f in count {
+            fi := first + f;
+            if (fi < c.fields.len()) && (c.fields[fi].pred.hi != 0) {
+                any_pred = true;
+                break;
+            }
+        }
+        if !any_pred {
+            continue;
+        }
+        mut names := u8[][];
+        mut slots := u64[];
+        mut tys := u64[];
+        for f in count {
+            fi := first + f;
+            if fi < c.fields.len() {
+                names.push(c.fields[fi].name.copy());
+                slots.push(f + 1);
+                tys.push(c.fields[fi].ty);
+            }
+        }
+        c.module = c.decls[d].module.copy();
+        for f in count {
+            fi := first + f;
+            if (fi < c.fields.len()) && (c.fields[fi].pred.hi != 0) {
+                pf := c.fields[fi].pred.file;
+                plo := c.fields[fi].pred.lo;
+                phi := c.fields[fi].pred.hi;
+                pred_validate(&mut c, Pred { file: pf, lo: plo, hi: phi }, &names, &slots, &tys);
+            }
+        }
+    }
+    for fi in c.funcs.len() {
+        if (c.funcs[fi].contract == 0) || (c.funcs[fi].file == 0) {
+            continue;
+        }
+        if !func_has_ppreds(&c, fi) && !has_pred(&c.funcs[fi].rpred) {
+            continue;
+        }
+        first := c.funcs[fi].first;
+        count := c.funcs[fi].count;
+        mut names := u8[][];
+        mut slots := u64[];
+        mut tys := u64[];
+        mut all_concrete := true;
+        for k in count {
+            pty := c.params[first + k];
+            if is_type_id(pty) && ((ty_kind(&mut c, pty) == 9) || ((ty_kind(&mut c, pty) == 7) && is_type_id(ty_arg(&mut c, pty)) && (ty_kind(&mut c, ty_arg(&mut c, pty)) == 9))) {
+                if k == 0 {
+                    continue;
+                }
+                all_concrete = false;
+                break;
+            }
+            if k < c.funcs[fi].pnames.len() {
+                names.push(c.funcs[fi].pnames[k].copy());
+                slots.push(k + 1);
+                tys.push(pty);
+            }
+        }
+        if !all_concrete {
+            continue;
+        }
+        c.module = c.funcs[fi].home.copy();
+        npreds := c.funcs[fi].ppreds.len();
+        for pi in npreds {
+            mut pf := 0;
+            mut plo := 0;
+            mut phi := 0;
+            if pi < c.funcs[fi].ppreds.len() {
+                p := &c.funcs[fi].ppreds[pi];
+                pf = p.file;
+                plo = p.lo;
+                phi = p.hi;
+            }
+            if phi != 0 {
+                pred_validate(&mut c, Pred { file: pf, lo: plo, hi: phi }, &names, &slots, &tys);
+            }
+        }
+        if has_pred(&c.funcs[fi].rpred) {
+            rty := c.funcs[fi].ret;
+            if !(is_type_id(rty) && (ty_kind(&mut c, rty) == 9)) {
+                names.push(copy_bytes("result"));
+                slots.push(count + 1);
+                tys.push(rty);
+                rpf := c.funcs[fi].rpred.file;
+                rplo := c.funcs[fi].rpred.lo;
+                rphi := c.funcs[fi].rpred.hi;
+                pred_validate(&mut c, Pred { file: rpf, lo: rplo, hi: rphi }, &names, &slots, &tys);
+            }
+        }
+    }
+    c.module = saved_mod;
+    if c.file != saved_file {
+        if saved_file != 0 {
+            load_file(&mut c, saved_file);
+        }
+        c.file = saved_file;
+    }
+    c.pos = saved_pos;
+    return;
 }
 // ` = required by <fn> at <where>` - the line a failure names after the location.
 fn ref_requirement(c: &mut C, fn_name: &[u8], at: &[u8]) -> u8[] {
@@ -13138,11 +13435,13 @@ fn ref_check(c: &mut C, pred: Pred, names: &u8[][], slots: &u64[], tys: &u64[], 
         return;
     }
     if c.validating != 0 {
+        pred_validate(&mut c, Pred { file: pred.file, lo: pred.lo, hi: pred.hi }, &names, &slots, &tys);
         return;
     }
-    // A proved obligation needs no check: the proof is the whole of what it needs. `--verify-facts`
-    // emits it anyway, so a prover bug shows up as a failing test rather than as a silent hole.
+    // A proved obligation needs no runtime check, but still validates predicate typing and purity.
+    // `--verify-facts` emits the runtime check anyway.
     if (proved != 0) && (c.verify_facts == 0) {
+        pred_validate(&mut c, Pred { file: pred.file, lo: pred.lo, hi: pred.hi }, &names, &slots, &tys);
         return;
     }
     // Entry checks precede the first body statement. Mark their site too, so
@@ -13201,7 +13500,28 @@ fn ref_check(c: &mut C, pred: Pred, names: &u8[][], slots: &u64[], tys: &u64[], 
 // parameter is (so the values are the arguments'), with the call site as the location a failure
 // reports - the frame above this one.
 fn ref_params(c: &mut C) {
-    if (c.cur_ppreds.len() == 0) || (c.contracts_mode != 0) {
+    if c.cur_ppreds.len() == 0 {
+        return;
+    }
+    if c.contracts_mode != 0 {
+        for i in c.cur_ppreds.len() {
+            mut pf := 0;
+            mut plo := 0;
+            mut phi := 0;
+            if i < c.cur_ppreds.len() {
+                p := &c.cur_ppreds[i];
+                pf = p.file;
+                plo = p.lo;
+                phi = p.hi;
+            }
+            if phi == 0 {
+                continue;
+            }
+            mut none := u8[][];
+            mut slots := u64[];
+            mut tys := u64[];
+            pred_validate(&mut c, Pred { file: pf, lo: plo, hi: phi }, &none, &slots, &tys);
+        }
         return;
     }
     mut emitted := 0;
@@ -13500,6 +13820,14 @@ fn ref_field_cross(c: &mut C, d: u64, j: u64, rty: u64, slots_by_field: &u64[], 
         }
         terms.push(t);
     }
+    if c.contracts_mode != 0 {
+        if (c.contracts_mode == 1) && (all_terms != 0) {
+            need := pv_need(&mut c, who, pf, plo);
+            _ := pv_proved(&mut c, Pred { file: pf, lo: plo, hi: phi }, &names, &terms, pos, 0, need);
+        }
+        pred_validate(&mut c, Pred { file: pf, lo: plo, hi: phi }, &names, &slots, &tys);
+        return;
+    }
     mut proved := 0;
     report := ref_strict(&c).u64();
     need := pv_need(&mut c, who, pf, plo);
@@ -13611,6 +13939,14 @@ fn ref_field(c: &mut C, d: u64, k: u64, slot: u64, term: &[u8], pos: u64) {
     mut tys := u64[fty];
     // The field's name stands for the value being stored: a proof reads the value's own term.
     mut terms := u8[][copy_bytes(term)];
+    if c.contracts_mode != 0 {
+        if (c.contracts_mode == 1) && (term.len() != 0) {
+            need := pv_need(&mut c, who, pf, plo);
+            _ := pv_proved(&mut c, Pred { file: pf, lo: plo, hi: phi }, &names, &terms, pos, 0, need);
+        }
+        pred_validate(&mut c, Pred { file: pf, lo: plo, hi: phi }, &names, &slots, &tys);
+        return;
+    }
     mut proved := 0;
     mut report := ref_strict(&c).u64();
     need := pv_need(&mut c, who, pf, plo);
@@ -13653,9 +13989,6 @@ fn ref_field_named(c: &mut C, ty: u64, fname: &[u8], slot: u64, term: &[u8], pos
 }
 // `-> T ensures P` at every `return`: `result` is the value on its way out.
 fn ref_result(c: &mut C, slot: u64, ty: u64, term: &[u8], pos: u64) {
-    if c.contracts_mode != 0 {
-        return;
-    }
     mut pf := 0;
     mut plo := 0;
     mut phi := 0;
@@ -13664,6 +13997,13 @@ fn ref_result(c: &mut C, slot: u64, ty: u64, term: &[u8], pos: u64) {
     plo = p.lo;
     phi = p.hi;
     if phi == 0 {
+        return;
+    }
+    if c.contracts_mode != 0 {
+        mut names := u8[][copy_bytes("result")];
+        mut slots := u64[slot];
+        mut tys := u64[ty];
+        pred_validate(&mut c, Pred { file: pf, lo: plo, hi: phi }, &names, &slots, &tys);
         return;
     }
     mut names := u8[][copy_bytes("result")];
@@ -13847,18 +14187,44 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> u8[] {
         used.* = 3;
         return copy_bytes("u64::MAX");
     }
-    // `NAME.len()` is the length of the thing NAME names.
+    // `NAME.len()` is the length of a built-in sequence/string/slice/array, never a user struct method.
     if (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) == 40) && (kind_at(&mut c, at + 4) == 41) {
         if is_at(&mut c, at + 2, "len") {
-            // A static string's or table's length is a known number (module-values stage 5).
             known := pv_known_literal(&mut c, t, true);
-            used.* = 5;
             if known.len() != 0 {
+                used.* = 5;
                 return known;
             }
-            mut out := t.copy();
-            push_bytes(&mut out, ".len");
-            return out;
+            mut len_ok := false;
+            if c.pv_pred_mode != 0 {
+                if (c.pv_pred_func != 0) && (c.pv_pred_func <= c.funcs.len()) {
+                    pf_idx := c.pv_pred_func - 1;
+                    mut matched_param := false;
+                    for pi in c.funcs[pf_idx].pnames.len() {
+                        if same(c.funcs[pf_idx].pnames[pi], t) {
+                            matched_param = true;
+                            if pi < c.funcs[pf_idx].count {
+                                pty := c.params[c.funcs[pf_idx].first + pi];
+                                len_ok = pv_type_builtin_pure(&mut c, pty, "len");
+                            }
+                            break;
+                        }
+                    }
+                    if !matched_param {
+                        len_ok = true;
+                    }
+                } else {
+                    len_ok = true;
+                }
+            } else {
+                len_ok = pv_local_builtin_pure(&mut c, t, "len");
+            }
+            if len_ok {
+                used.* = 5;
+                mut out := t.copy();
+                push_bytes(&mut out, ".len");
+                return out;
+            }
         }
     }
     // `ROOT.FIELD` and `ROOT.FIELD.len()`, when nothing in this body can write the field: the term
@@ -13992,7 +14358,7 @@ fn pv_path_kills(c: &mut C, lo: u64, hi: u64) {
                 if (nk == 61) || ((261 < nk) && (nk < 269)) {
                     pv_ir_wrote(&mut c, path);
                 } else if (nk == 46) && (kind_at(&mut c, j + 1) == 1) && (kind_at(&mut c, j + 2) == 40) {
-                    if !pv_pure_test(tok_text(&mut c, j + 1)) {
+                    if !pv_path_builtin_pure(&mut c, path, tok_text(&mut c, j + 1)) {
                         pv_ir_wrote(&mut c, path);
                     }
                 }
@@ -15693,29 +16059,37 @@ fn pv_span_term_off(c: &mut C, lo0: u64, hi0: u64, off: &mut i64) -> u8[] {
 // Whether a span could write through a name it mentions: `&mut` takes an exclusive loan, and a call
 // may write what it is given. A call site with such an argument proves nothing, since another
 // argument's evaluation could change what the proof read.
-fn pv_span_mutates(c: &mut C, lo: u64, hi: u64) -> bool {
+fn pv_span_mutates(c: &mut C, lo0: u64, hi0: u64) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi {
+        return false;
+    }
+    // Constructing a closure literal does not execute its body before the callee's entry checks.
+    if closure_at(&mut c, lo) {
+        return false;
+    }
     mut i := lo;
     while i < hi {
         k := kind_at(&mut c, i);
         if k == 38 {
-            if kind_at(&mut c, i + 1) == 1 {
+            if (i + 1 < hi) && (kind_at(&mut c, i + 1) == 1) {
                 if is_at(&mut c, i + 1, "mut") {
                     return true;
                 }
             }
         }
         if k == 1 {
-            if kind_at(&mut c, i + 1) == 40 {
-                // `.len()` and the other pure tests are spelled as calls and call nothing.
+            if (i + 1 < hi) && (kind_at(&mut c, i + 1) == 40) {
                 called := tok_text(&mut c, i);
-                if !((i > lo) && (kind_at(&mut c, i - 1) == 46) && pv_pure_test(called)) {
+                if !((i > lo) && (kind_at(&mut c, i - 1) == 46) && pv_receiver_builtin_pure(&mut c, lo, i - 1, called)) {
                     return true;
                 }
             }
-            if (kind_at(&mut c, i + 1) == 46) && (kind_at(&mut c, i + 3) == 40) {
-                // A pure test reads its receiver: `v.len()` in an argument writes nothing.
+            if (i + 3 < hi) && (kind_at(&mut c, i + 1) == 46) && (kind_at(&mut c, i + 3) == 40) {
                 m := tok_text(&mut c, i + 2);
-                if !pv_pure_test(m) {
+                if !pv_receiver_builtin_pure(&mut c, lo, i + 1, m) {
                     return true;
                 }
             }
@@ -16153,10 +16527,181 @@ fn pv_ir_wrote(c: &mut C, name: &[u8]) {
     }
     return;
 }
-// The pure tests a predicate may use: spelled like a method call, but they read their receiver and
-// write nothing, so a span that mentions one has not called anything.
-fn pv_pure_test(t: &[u8]) -> bool {
-    return same(t, "len") || same(t, "is_finite") || same(t, "is_nan");
+// Semantic check for built-in pure postfix tests (`.len()` on built-in sequence/string/slice/array,
+// `.is_finite()` / `.is_nan()` on built-in floats). Never accepts a user struct's own methods by name.
+fn pv_type_builtin_pure(c: &mut C, ty: u64, method: &[u8]) -> bool {
+    mut t := ty;
+    while is_type_id(t) && ((ty_kind(&mut c, t) == 7) || (ty_kind(&mut c, t) == 10)) {
+        if ty_kind(&mut c, t) == 7 {
+            t = ty_arg(&mut c, t);
+        } else {
+            t = base_type(&mut c, t);
+        }
+    }
+    if !is_type_id(t) {
+        return false;
+    }
+    k := ty_kind(&mut c, t);
+    if same(method, "len") {
+        return (k == 3) || (k == 4) || (k == 5) || (k == 6) || (k == 27) || (k == 32);
+    }
+    if same(method, "is_finite") || same(method, "is_nan") {
+        return k == 21;
+    }
+    return false;
+}
+fn pv_local_builtin_pure(c: &mut C, name: &[u8], method: &[u8]) -> bool {
+    l := find_local(&mut c, name);
+    if l == 0 {
+        return false;
+    }
+    return pv_type_builtin_pure(&mut c, local_ty(&mut c, l - 1), method);
+}
+fn pv_path_builtin_pure(c: &mut C, path: &[u8], method: &[u8]) -> bool {
+    if !(same(method, "len") || same(method, "is_finite") || same(method, "is_nan")) {
+        return false;
+    }
+    mut segs := u8[][];
+    mut cur := u8[];
+    for idx in path.len() {
+        if path[idx] == 46 {
+            segs.push(cur.copy());
+            cur = u8[];
+        } else {
+            cur.push(path[idx]);
+        }
+    }
+    if cur.len() != 0 {
+        segs.push(cur);
+    }
+    if segs.len() == 0 {
+        return false;
+    }
+    l := find_local(&mut c, segs[0]);
+    if l == 0 {
+        return same(method, "len") && (segs.len() == 1) && (pv_known_literal(&mut c, segs[0], true).len() != 0);
+    }
+    mut ty := local_ty(&mut c, l - 1);
+    for s in 1..segs.len() {
+        while is_type_id(ty) && ((ty_kind(&mut c, ty) == 7) || (ty_kind(&mut c, ty) == 10)) {
+            if ty_kind(&mut c, ty) == 7 {
+                ty = ty_arg(&mut c, ty);
+            } else {
+                ty = base_type(&mut c, ty);
+            }
+        }
+        if !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) {
+            return false;
+        }
+        d := ty_arg(&mut c, ty);
+        if d >= c.decls.len() {
+            return false;
+        }
+        mut found := false;
+        for f in c.decls[d].count {
+            fi := c.decls[d].first + f;
+            if (fi < c.fields.len()) && same(c.fields[fi].name, segs[s]) {
+                ty = field_type(&mut c, ty, f);
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    return pv_type_builtin_pure(&mut c, ty, method);
+}
+// Walk backward from `dot_at` (within `[lo, dot_at)`) to resolve the receiver's type for a built-in pure test.
+fn pv_receiver_builtin_pure(c: &mut C, lo: u64, dot_at: u64, method: &[u8]) -> bool {
+    if !(same(method, "len") || same(method, "is_finite") || same(method, "is_nan")) {
+        return false;
+    }
+    if dot_at <= lo {
+        return false;
+    }
+    mut step_kinds := u64[];
+    mut step_names := u8[][];
+    mut p := dot_at - 1;
+    while p >= lo {
+        pk := kind_at(&mut c, p);
+        if pk == 93 {
+            mut d: i64 = 1;
+            mut q := p;
+            while (q > lo) && (d > 0) {
+                q -= 1;
+                qk := kind_at(&mut c, q);
+                if qk == 93 { d += 1; }
+                else if qk == 91 { d -= 1; }
+            }
+            if (d != 0) || (q <= lo) {
+                return false;
+            }
+            step_kinds.push(1);
+            step_names.push(u8[]);
+            p = q - 1;
+            continue;
+        }
+        if pk == 1 {
+            if (p > lo) && (kind_at(&mut c, p - 1) == 46) {
+                step_kinds.push(0);
+                step_names.push(tok_text(&mut c, p));
+                if p < lo + 2 {
+                    return false;
+                }
+                p = p - 2;
+                continue;
+            }
+            root := tok_text(&mut c, p);
+            l := find_local(&mut c, root);
+            if l == 0 {
+                return same(method, "len") && (step_kinds.len() == 0) && (pv_known_literal(&mut c, root, true).len() != 0);
+            }
+            mut ty := local_ty(&mut c, l - 1);
+            mut si := step_kinds.len();
+            while si > 0 {
+                si -= 1;
+                while is_type_id(ty) && ((ty_kind(&mut c, ty) == 7) || (ty_kind(&mut c, ty) == 10)) {
+                    if ty_kind(&mut c, ty) == 7 { ty = ty_arg(&mut c, ty); }
+                    else { ty = base_type(&mut c, ty); }
+                }
+                if !is_type_id(ty) {
+                    return false;
+                }
+                if step_kinds[si] == 1 {
+                    tk := ty_kind(&mut c, ty);
+                    if (tk == 6) || (tk == 27) || (tk == 32) {
+                        ty = ty_arg(&mut c, ty);
+                    } else {
+                        return false;
+                    }
+                } else {
+                    if ty_kind(&mut c, ty) != 8 {
+                        return false;
+                    }
+                    d := ty_arg(&mut c, ty);
+                    if d >= c.decls.len() {
+                        return false;
+                    }
+                    mut found := false;
+                    for f in c.decls[d].count {
+                        fi := c.decls[d].first + f;
+                        if (fi < c.fields.len()) && same(c.fields[fi].name, step_names[si]) {
+                            ty = field_type(&mut c, ty, f);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return false;
+                    }
+                }
+            }
+            return pv_type_builtin_pure(&mut c, ty, method);
+        }
+        return false;
+    }
+    return false;
 }
 // Whether a span mentions a call or a mutable loan: what it names may be written by it.
 fn pv_span_calls(c: &mut C, lo: u64, hi: u64) -> bool {
@@ -16164,21 +16709,19 @@ fn pv_span_calls(c: &mut C, lo: u64, hi: u64) -> bool {
     while i < hi {
         k := kind_at(&mut c, i);
         if k == 38 {
-            if kind_at(&mut c, i + 1) == 1 {
+            if (i + 1 < hi) && (kind_at(&mut c, i + 1) == 1) {
                 if is_at(&mut c, i + 1, "mut") {
                     return true;
                 }
             }
         }
         if k == 1 {
-            if kind_at(&mut c, i + 1) == 40 {
-                // `x.len()`, `x.is_finite()` and `x.is_nan()` read their receiver and write nothing;
-                // the method's own name is the token the `(` follows.
+            if (i + 1 < hi) && (kind_at(&mut c, i + 1) == 40) {
                 mut pure := 0;
-                if 0 < i {
+                if i > lo {
                     if kind_at(&mut c, i - 1) == 46 {
                         n := tok_text(&mut c, i);
-                        if pv_pure_test(n) {
+                        if pv_receiver_builtin_pure(&mut c, lo, i - 1, n) {
                             pure = 1;
                         }
                     }
@@ -16187,9 +16730,9 @@ fn pv_span_calls(c: &mut C, lo: u64, hi: u64) -> bool {
                     return true;
                 }
             }
-            if (kind_at(&mut c, i + 1) == 46) && (kind_at(&mut c, i + 3) == 40) {
+            if (i + 3 < hi) && (kind_at(&mut c, i + 1) == 46) && (kind_at(&mut c, i + 3) == 40) {
                 m := tok_text(&mut c, i + 2);
-                if !pv_pure_test(m) {
+                if !pv_receiver_builtin_pure(&mut c, lo, i + 1, m) {
                     return true;
                 }
             }
@@ -16423,10 +16966,10 @@ fn pv_loop_kill(c: &mut C, open: u64, end: u64) {
             // `x = ...` and `x += ...` change what the name means from here on.
             mut hit := ((nk == 61) || ((261 < nk) && (nk < 269))).u64();
             if hit == 0 {
-                // `x.m()` may write x; the pure tests read their receiver and write nothing.
+                // `x.m()` may write x unless it is a built-in pure test on a built-in type.
                 if (nk == 46) && (kind_at(&mut c, i + 3) == 40) {
                     m := tok_text(&mut c, i + 2);
-                    if !pv_pure_test(m) {
+                    if !pv_local_builtin_pure(&mut c, tok_text(&mut c, i), m) {
                         hit = 1;
                     }
                 }
@@ -17554,41 +18097,52 @@ fn pv_call_proved(c: &mut C, f: u64, count: u64, spans: &u64[], at: u64, report:
     mut names := u8[][];
     mut terms := u8[][];
     mut offs := i64[];
+    mut bad_names := u8[][];
     mut facts := Atom[];
     pv_ir_read(&mut c, &mut facts);
     for i in count {
-        if i >= c.funcs[f - 1].pnames.len() {
-            return pv_call_give_up(&mut c, report, first, at, need, "the parameter has no name to substitute");
-        }
-        if (2 * i + 1) >= spans.len() {
-            return pv_call_give_up(&mut c, report, first, at, need, "the argument's source is unknown");
+        if (i >= c.funcs[f - 1].pnames.len()) || ((2 * i + 1) >= spans.len()) {
+            continue;
         }
         nm := c.funcs[f - 1].pnames[i].copy();
         if nm.len() == 0 {
-            return pv_call_give_up(&mut c, report, first, at, need, "the parameter has no name to substitute");
+            continue;
+        }
+        if spans[2 * i] >= spans[2 * i + 1] {
+            bad_names.push(nm);
+            continue;
         }
         mut off: i64 = 0;
         base := pv_span_term_off(&mut c, spans[2 * i], spans[2 * i + 1], &mut off);
         if base.len() == 0 {
-            return pv_call_give_up(&mut c, report, first, at, need, "an argument is not a name, a constant or one of those plus a constant");
+            bad_names.push(nm);
+            continue;
         }
         // The parameter stands for the wrapped value of the argument: the term with an integer
         // offset where the argument's addition cannot wrap, the opaque term where it might.
         mut settled: i64 = 0;
         tm := pv_side(&mut c, &facts, base, off, &mut settled);
         if tm.len() == 0 {
-            return pv_call_give_up(&mut c, report, first, at, need, "an argument is not a name, a constant or one of those plus a constant");
+            bad_names.push(nm);
+            continue;
         }
         names.push(nm);
         terms.push(tm);
         offs.push(settled);
     }
-    for i in terms.len() {
-        pv_field_facts(&mut c, terms[i], &mut facts);
-    }
+    mut any_mut := false;
     for i in count {
-        if pv_span_mutates(&mut c, spans[2 * i], spans[2 * i + 1]) {
-            return pv_call_give_up(&mut c, report, first, at, need, "an argument is borrowed or calls something");
+        if ((2 * i + 1) < spans.len()) && (spans[2 * i] < spans[2 * i + 1]) && pv_span_mutates(&mut c, spans[2 * i], spans[2 * i + 1]) {
+            any_mut = true;
+        }
+    }
+    if any_mut {
+        // An argument's evaluation may mutate local state, so pre-call local facts cannot be relied
+        // upon, though constant arguments that contradict a predicate are still rejected below.
+        facts = Atom[];
+    } else {
+        for i in terms.len() {
+            pv_field_facts(&mut c, terms[i], &mut facts);
         }
     }
     for i in c.funcs[f - 1].ppreds.len() {
@@ -17605,11 +18159,26 @@ fn pv_call_proved(c: &mut C, f: u64, count: u64, spans: &u64[], at: u64, report:
             continue;
         }
         mut atoms := Atom[];
-        if !pv_read_pred(&mut c, Pred { file: pf, lo: plo, hi: phi }, &mut atoms) {
+        old_pfunc := c.pv_pred_func.replace(f);
+        read_ok := pv_read_pred(&mut c, Pred { file: pf, lo: plo, hi: phi }, &mut atoms);
+        c.pv_pred_func = old_pfunc;
+        if !read_ok {
             return pv_call_give_up(&mut c, report, Pred { file: pf, lo: plo, hi: phi }, at, need, "the predicate is not a conjunction the prover reads");
         }
         for j in atoms.len() {
             rel := atoms[j].rel;
+            mut missing_arg := false;
+            for bi in bad_names.len() {
+                mut len_form := bad_names[bi].copy();
+                push_bytes(&mut len_form, ".len");
+                if same(atoms[j].a, bad_names[bi]) || same(atoms[j].a, len_form)
+                    || ((atoms[j].b.len() != 0) && (same(atoms[j].b, bad_names[bi]) || same(atoms[j].b, len_form))) {
+                    missing_arg = true;
+                }
+            }
+            if missing_arg {
+                return pv_call_give_up(&mut c, report, Pred { file: pf, lo: plo, hi: phi }, at, need, "an argument is not a name, a constant or one of those plus a constant");
+            }
             mut x := pv_rename_known(&mut c, atoms[j].a, &names, &terms);
             mut ok := x.len() != 0;
             mut y := u8[];
@@ -17666,6 +18235,9 @@ fn pv_call_proved(c: &mut C, f: u64, count: u64, spans: &u64[], at: u64, report:
                 pv_false_fail(&mut c, Pred { file: pf, lo: plo, hi: phi }, at, need);
             }
             if !ok {
+                if any_mut {
+                    return pv_call_give_up(&mut c, report, Pred { file: pf, lo: plo, hi: phi }, at, need, "an argument is borrowed or calls something");
+                }
                 return pv_call_give_up(&mut c, report, Pred { file: pf, lo: plo, hi: phi }, at, need, "the facts at the call do not settle it");
             }
         }
@@ -18406,6 +18978,8 @@ const CALL_NO_SUSPEND: u64 = 268435456;
 const CALL_NO_HOST: u64 = 536870912;
 const CALL_BOUNDS: u64 = 1056964608;
 const FX_EDGE_INVOKE: u64 = 34359738368;
+// A `$pure $no_panic` callee invoked from a refinement/contract predicate: verified zero-alloc in fx_check.
+const FX_PRED_CALLEE: u64 = 68719476736;
 // An unknown edge (a call through a bounded callable) that cannot suspend its task.
 const FX_EDGE_NO_SUSPEND: u64 = 137438953472;
 // A runtime call whose one call it cannot name is the element dropper it is handed (`truncate`,
@@ -31236,6 +31810,9 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         receiver: s.receiver,
         receiver_ty: s.receiver_ty,
         has_receiver: s.has_receiver,
+        receiver_lo: 0,
+        receiver_hi: 0,
+        in_predicate: 0,
         call_self_hint: s.call_self_hint,
         positional: s.positional,
         lazy_input: s.lazy_input,
@@ -31268,6 +31845,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         pv_pending: Atom[],
         pv_caps: u8[][],
         pv_pred_mode: s.pv_pred_mode,
+        pv_pred_func: 0,
         pv_arith_ok: s.pv_arith_ok,
         addr_arg: s.addr_arg,
         ref_assign_target: s.ref_assign_target,
@@ -31293,6 +31871,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         pending_pure: s.pending_pure,
         closure_mut_probe: 0,
         strict_here: s.strict_here,
+        strict_arg: 0,
         cur_name: u8[],
         cur_file: s.cur_file,
         cur_pos: s.cur_pos,
@@ -32869,6 +33448,9 @@ fn func(c: &mut C, pass: u64, public: u64) {
             strict_here = c.funcs[template].strict;
         }
     }
+    if (strict_here != 0) && (c.contracts_mode != 0) {
+        fail_at(&mut c, position, "`$strict` cannot be combined with `--contracts=assume` or `--contracts=off`");
+    }
     c.strict_here = strict_here;
     out_mark := c.out.len();
     fact_mark := llvm::facts_len(&c.facts);
@@ -34430,6 +35012,9 @@ fn interface_declaration(c: &mut C, pass: u64) {
         c.parsing_input = 1;
         mut count := 0;
         mut keeps := 0;
+        mut ppreds := Pred[];
+        mut pnames := u8[][];
+        mut rpred := no_pred();
         if !eat(&mut c, ")") {
             while true {
                 if is(&mut c, "mut") {
@@ -34444,6 +35029,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
                 recv := receiver_shorthand(&mut c);
                 mut p := u8[];
                 mut ty := recv.1;
+                mut pp := no_pred();
                 if recv.0 != 0 {
                     p = copy_bytes("self");
                 } else {
@@ -34457,12 +35043,18 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     if type_kept_property(&mut c, ty) && (count < 64) {
                         keeps = keeps | (1 << count);
                     }
+                    if is(&mut c, "requires") {
+                        advance(&mut c);
+                        pp = pred_scan(&mut c, ",", ")");
+                    }
                 }
                 if same(p, "self") && borrowed_receiver(&mut c, ty) {
                     rr := outer_region(&mut c, ty);
                     c.receiver_region = rr;
                 }
                 c.params.push(ty);
+                pnames.push(p);
+                ppreds.push(pp);
                 count += 1;
                 if eat(&mut c, ")") {
                     break;
@@ -34483,6 +35075,25 @@ fn interface_declaration(c: &mut C, pass: u64) {
             ret_at := c.pos;
             ret = parse_type(&mut c);
             refuse_unboxed_erasure(&mut c, ret, true, ret_at, "a method's result");
+        }
+        while is(&mut c, "requires") || is(&mut c, "ensures") {
+            if eat(&mut c, "requires") {
+                rp := contract_pred_scan(&mut c);
+                ppreds.push(rp);
+            } else {
+                advance(&mut c);
+                ep := contract_pred_scan(&mut c);
+                if !has_pred(&rpred) {
+                    rpred = ep;
+                } else {
+                    mut combined := copy_bytes("(");
+                    push_bytes(&mut combined, pred_text(&mut c, rpred));
+                    push_bytes(&mut combined, ") && (");
+                    push_bytes(&mut combined, pred_text(&mut c, ep));
+                    push_bytes(&mut combined, ")");
+                    rpred = pred_of_text(&mut c, "ensures", combined);
+                }
+            }
         }
         c.output_region = 0;
         // `fn name(...) -> T { body }` is a default: an implementation may leave it out.
@@ -34525,8 +35136,8 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     ret: ret,
                     types: method_types,
                     regions: regions,
-                    file: 0,
-                    pos: 0,
+                    file: c.file,
+                    pos: header,
                     raw: 0,
                     unsafe_fn: 0,
                     keeps: keeps,
@@ -34539,9 +35150,9 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     symbol: u8[],
                     body: default_text,
                     tnames: method_names,
-                    ppreds: Pred[],
-                    rpred: no_pred(),
-                    pnames: u8[][],
+                    ppreds: ppreds,
+                    rpred: rpred,
+                    pnames: pnames,
                     pdefaults: Pred[],
                     strict: 0,
                     no_alloc: 0,
@@ -36119,6 +36730,51 @@ fn check_interfaces(c: &mut C) {
                 c.pos = pos;
                 fail(&mut c, "method signature does not match the interface");
             }
+            // Behavioral subtyping: an impl may weaken (omit) an interface method's `requires`,
+            // never add or strengthen one; and it must preserve any interface `ensures` postcondition.
+            abs_pnames := copy_names(&c.funcs[abstract].pnames);
+            act_pnames := copy_names(&c.funcs[actual].pnames);
+            abs_ppreds := copy_preds(&c.funcs[abstract].ppreds);
+            act_ppreds := copy_preds(&c.funcs[actual].ppreds);
+            for pk in act_ppreds.len() {
+                if !has_pred(&act_ppreds[pk]) {
+                    continue;
+                }
+                if (pk >= abs_ppreds.len()) || !has_pred(&abs_ppreds[pk]) {
+                    file := c.funcs[actual].file;
+                    pos := c.funcs[actual].pos;
+                    if file != 0 {
+                        load_file(&mut c, file);
+                        c.file = file;
+                        c.pos = pos;
+                    }
+                    fail(&mut c, "interface implementation cannot add a `requires` precondition not declared on the interface method");
+                }
+                if !pred_norm_eq(&mut c, abs_ppreds[pk], &abs_pnames, act_ppreds[pk], &act_pnames) {
+                    file := c.funcs[actual].file;
+                    pos := c.funcs[actual].pos;
+                    if file != 0 {
+                        load_file(&mut c, file);
+                        c.file = file;
+                        c.pos = pos;
+                    }
+                    fail(&mut c, "interface implementation `requires` precondition must match (or omit) the interface method's precondition");
+                }
+            }
+            abs_rp := c.funcs[abstract].rpred;
+            act_rp := c.funcs[actual].rpred;
+            if has_pred(&abs_rp) {
+                if !has_pred(&act_rp) || !pred_norm_eq(&mut c, abs_rp, &abs_pnames, act_rp, &act_pnames) {
+                    file := c.funcs[actual].file;
+                    pos := c.funcs[actual].pos;
+                    if file != 0 {
+                        load_file(&mut c, file);
+                        c.file = file;
+                        c.pos = pos;
+                    }
+                    fail(&mut c, "interface implementation must preserve the interface method's `ensures` postcondition");
+                }
+            }
         }
     }
     c.assoc_eqs = saved_eqs;
@@ -37638,7 +38294,7 @@ fn ct_lookup_call(c: &mut C) -> u64 {
         fail(&mut c, "console output is not allowed at compile time");
     }
     f := find_func(&mut c, home, name);
-    if (f == 0) || (c.funcs[f - 1].ext != 0) || (c.funcs[f - 1].unsafe_fn != 0) || (c.funcs[f - 1].raw != 0) || (c.funcs[f - 1].file == 0) {
+    if (f == 0) || (c.funcs[f - 1].ext != 0) || (c.funcs[f - 1].unsafe_fn != 0) || (c.funcs[f - 1].raw != 0) || (c.funcs[f - 1].file == 0) || (c.funcs[f - 1].contract != 0) {
         ct_refuse(&mut c);
     }
     if c.funcs[f - 1].public != 1 {
@@ -41527,6 +42183,9 @@ fn ref_strict_form(c: &mut C) -> u64 {
         diag_help(&mut c, "write `$strict` before the declaration, or pass `--strict-refinements` for the whole build");
         fail_at(&mut c, next, "the module-wide `$strict;` form was removed: strict is per-declaration or per-build");
     }
+    if c.contracts_mode != 0 {
+        fail_at(&mut c, next, "`$strict` cannot be combined with `--contracts=assume` or `--contracts=off`");
+    }
     c.strict_next = 1;
     return 1;
 }
@@ -44036,6 +44695,17 @@ fn fx_edge(c: &mut C, name: &[u8], proved: u64) {
     fx_record_edge(&mut c, cur, name, proved);
 }
 fn fx_record_edge(c: &mut C, cur: u64, name: &[u8], proved: u64) {
+    if (c.in_predicate != 0) && ((proved & FX_PRED_CALLEE) == 0) && (c.raw == 0) {
+        off := ((name.len() != 0) && (name[0] == 95)).u64();
+        rn := name[off..];
+        if same(rn, "rt_new") || same(rn, "rt_alloc") || same(rn, "rt_alloc_unzeroed")
+            || same(rn, "rt_copy") || same(rn, "rt_text") || same(rn, "rt_concat") || same(rn, "rt_concat_text")
+            || same(rn, "rt_push") || same(rn, "rt_push4") || starts_with(rn, "rt_pushb") || starts_with(rn, "rt_pushw")
+            || starts_with(rn, "rt_vec_copy") || starts_with(rn, "rt_print_") || starts_with(rn, "f_host_")
+            || same(rn, "rt_trace_error") || same(rn, "rt_task_fail") {
+            fail(&mut c, "a refinement predicate cannot allocate or perform I/O");
+        }
+    }
     ab_charge(&mut c, AB_EFFECTS, 1);
     c.fx_edge_from.push(cur - 1);
     // Effect edges must match the body labels before darwin_line prefixes bare calls.
@@ -44617,6 +45287,9 @@ fn unsafe_used(c: &mut C) {
     fx_det_local(&mut c, DET_UNSAFE);
 }
 fn fx_det_local(c: &mut C, cause: u64) {
+    if (c.in_predicate != 0) && (c.raw == 0) {
+        fail(&mut c, "a refinement predicate must be deterministic and cannot read statics, atomics, unsafe state, or raw float bits");
+    }
     if c.fx_cur != 0 {
         c.fx_det[c.fx_cur - 1] = cause;
     }
@@ -46252,7 +46925,7 @@ const EXEC_ABANDON: u64 = 32;
 const EXEC_PANIC_EXIT: u64 = 64;
 const EXEC_EXPLICIT: u64 = 128;
 fn fx_same_stack(kind: u64) -> bool {
-    return (kind & (FX_TASK_ENTRY + FX_THREAD_ENTRY + FX_EDGE_DROPS)) == 0;
+    return (kind & (FX_TASK_ENTRY + FX_THREAD_ENTRY + FX_EDGE_DROPS + FX_PRED_CALLEE)) == 0;
 }
 fn fx_reach(c: &mut C, work: &mut u64[], e: u64, bits: u64) {
     from := c.fx_edge_from[e];
@@ -46777,6 +47450,44 @@ fn fx_report(c: &mut C) {
             at_pos = c.fx_edge_pos[he];
         }
         fx_fail_in(&mut c, k, at_file, at_pos, msg);
+    }
+    for e in c.fx_edge_kind.len() {
+        if (c.fx_edge_kind[e] & FX_PRED_CALLEE) == 0 {
+            continue;
+        }
+        to := c.fx_edge_to[e];
+        mut reason := u8[];
+        if to == 0 {
+            reason = copy_bytes(" has unverified effects");
+        } else if c.fx_body[to - 1] != 0 {
+            if c.fx_alloc[to - 1] != 0 {
+                reason = copy_bytes(" allocates on the heap");
+            } else if c.fx_panic[to - 1] != 0 {
+                reason = copy_bytes(" may trap or panic");
+            } else if (c.fx_block[to - 1] != 0) || (c.fx_suspend[to - 1] != 0) || (c.fx_host[to - 1] != 0) || (c.fx_det[to - 1] != 0) {
+                reason = copy_bytes(" is not side-effect-free and deterministic");
+            }
+        } else {
+            if fx_callee_alloc(&c, to) != 0 {
+                reason = copy_bytes(" allocates on the heap");
+            } else if fx_callee_panic(&c, to) != 0 {
+                reason = copy_bytes(" may trap or panic");
+            } else if (fx_callee_block(&c, to) != 0) || (fx_callee_host(&c, to) != 0) || (c.fx_det[to - 1] != 0) {
+                reason = copy_bytes(" is not side-effect-free and deterministic");
+            }
+        }
+        if reason.len() != 0 {
+            mut msg := copy_bytes("a refinement predicate cannot call a function: ");
+            if (to != 0) && (c.fx_fn_name[to - 1].len() != 0) {
+                push_bytes(&mut msg, c.fx_fn_name[to - 1]);
+            } else if c.fx_edge_why[e].len() != 0 {
+                push_bytes(&mut msg, c.fx_edge_why[e]);
+            } else {
+                push_bytes(&mut msg, c.fx_edge_name[e]);
+            }
+            push_bytes(&mut msg, reason);
+            fx_fail(&mut c, c.fx_edge_file[e], c.fx_edge_pos[e], msg);
+        }
     }
     return;
 }
@@ -55006,12 +55717,30 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
     }
     method := c.has_receiver;
     c.has_receiver = 0;
+    recv_lo := c.receiver_lo.replace(0);
+    recv_hi := c.receiver_hi.replace(0);
     call_name_pos := if (method != 0) && (c.pos >= 2) { c.pos - 2 } else if c.pos > 0 { c.pos - 1 } else { 0 };
     if method == 0 {
         if !is(&mut c, "(") {
             return specialized_function_value(&mut c, f - 1, map);
         }
         expect(&mut c, "(");
+    }
+    if (c.in_predicate != 0) && (c.raw == 0) {
+        pname := c.funcs[f - 1].name.copy();
+        if (c.funcs[f - 1].ext != 0) || (c.funcs[f - 1].unsafe_fn != 0) || (c.funcs[f - 1].contract != 0)
+            || ((c.funcs[f - 1].deterministic & 2) == 0) {
+            mut msg := copy_bytes("a refinement predicate cannot call a function: ");
+            push_bytes(&mut msg, pname);
+            push_bytes(&mut msg, " is not pure");
+            fail_at(&mut c, call_name_pos, msg);
+        }
+        if c.funcs[f - 1].no_panic == 0 {
+            mut msg := copy_bytes("a refinement predicate cannot call a function: ");
+            push_bytes(&mut msg, pname);
+            push_bytes(&mut msg, " is not `$no_panic` (mark it `$pure $no_panic`)");
+            fail_at(&mut c, call_name_pos, msg);
+        }
     }
     if c.deprecations.len() != 0 {
         fm := func_dep_module(&c, f - 1);
@@ -55037,6 +55766,10 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
     mut spans := u64[];
     for i in count * 2 {
         spans.push(0);
+    }
+    if (method != 0) && (count != 0) && (recv_lo < recv_hi) {
+        spans[0] = recv_lo;
+        spans[1] = recv_hi;
     }
     for i in count {
         args.push(0);
@@ -55206,7 +55939,12 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                         want = bounded;
                     }
                 }
+                old_sarg := c.strict_arg;
+                if c.funcs[f - 1].strict != 0 {
+                    c.strict_arg = 1;
+                }
                 v = expr_expected(&mut c, 0, want);
+                c.strict_arg = old_sarg;
             }
             c.lent_arg_at = 0;
             c.cb_arg_at = old_cb_arg;
@@ -55703,15 +56441,17 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         argtypes[index] = actual;
         sources[index] = slot;
     }
-    // A direct Grail call may enter past the callee's checks when every refined parameter is
-    // discharged here. A method call, an interface method solved to an implementation, and a foreign
-    // call proved nothing about the code they reach, and keep the checked entry.
+    // Run the call-site refinement prover uniformly for free functions, methods, and interface
+    // contracts. Direct calls (free functions and inherent/impl methods) enter `.proved` when
+    // discharged under `--contracts=check`; interface calls keep the checked entry; `--contracts=assume`
+    // still rejects provably-false constant arguments while omitting runtime entry wrappers.
     mut proved := 0;
-    // Every backend lifts the body and its checking wrapper as two ordinary functions (ref_wrapper),
-    // so a proof is used wherever it is found.
-    if (c.raw == 0) && (c.validating == 0) && (method == 0) && (c.funcs[f - 1].ext == 0) && (c.funcs[f - 1].contract == 0) && (c.contracts_mode == 0) {
-        strict := ref_strict(&c).u64();
-        proved = pv_call_proved(&mut c, f, count, &spans, call_at, strict);
+    if (c.raw == 0) && (c.validating == 0) && (c.funcs[f - 1].ext == 0) && (c.contracts_mode != 2) {
+        strict := if c.contracts_mode == 0 { ref_strict(&c).u64() } else { 0 };
+        p := pv_call_proved(&mut c, f, count, &spans, call_at, strict);
+        if (c.funcs[f - 1].contract == 0) && (c.contracts_mode == 0) {
+            proved = p;
+        }
     }
     return emit_resolved_call(&mut c, f, map, args, argtypes, sources, proved, call_at);
 }
@@ -55905,6 +56645,16 @@ fn emit_resolved_call(
         }
     } else {
         callee := mangle_name(&mut c, destination, symbol);
+        if (c.in_predicate != 0) && (c.validating == 0) {
+            pe := c.fx_edge_kind.len();
+            fcur := if c.fx_cur != 0 { c.fx_cur } else { 1 };
+            fx_record_edge(&mut c, fcur, callee, FX_PRED_CALLEE | FX_EXECUTION_ONLY);
+            if pe < c.fx_edge_why.len() {
+                c.fx_edge_why[pe] = name.copy();
+                c.fx_edge_pos[pe] = call_at;
+            }
+            c.fx_any = 1;
+        }
         edge := c.fx_edge_pos.len();
         // A direct call whose refined parameters were all proved enters past the checks. Anything
         // indirect (a vtable's entry, a function value) proved nothing, and a call through an
@@ -56044,6 +56794,13 @@ fn specialized_function_value(c: &mut C, index: u64, map: u64[]) -> Val {
     if raw != 0 && c.raw == 0 {
         fail(&mut c, "unsafe runtime function cannot be a safe callable value");
     }
+    if (c.raw == 0) && (c.validating == 0) && (ref_strict(&c) || (c.strict_arg != 0)) && func_has_ppreds(&c, index) {
+        diag_help(&mut c, "call the function directly, or wrap it in a closure that proves the `requires` contract before calling it");
+        mut msg := copy_bytes("cannot convert refined function `");
+        push_bytes(&mut msg, name);
+        push_bytes(&mut msg, "` to a function value in strict mode: its `requires` contract cannot be proved at indirect calls");
+        fail(&mut c, msg);
+    }
     if map.len() != types {
         fail(&mut c, "function value type argument count");
     }
@@ -56125,6 +56882,13 @@ fn function_value(c: &mut C, index: u64) -> Val {
     }
     if raw != 0 && c.raw == 0 {
         fail(&mut c, "unsafe runtime function cannot be a safe callable value");
+    }
+    if (c.raw == 0) && (c.validating == 0) && (ref_strict(&c) || (c.strict_arg != 0)) && func_has_ppreds(&c, index) {
+        diag_help(&mut c, "call the function directly, or wrap it in a closure that proves the `requires` contract before calling it");
+        mut msg := copy_bytes("cannot convert refined function `");
+        push_bytes(&mut msg, name);
+        push_bytes(&mut msg, "` to a function value in strict mode: its `requires` contract cannot be proved at indirect calls");
+        fail(&mut c, msg);
     }
     mut params := u64[];
     for i in count {
@@ -56918,6 +57682,9 @@ fn closure_captures_nothing(c: &mut C, ty: u64) -> bool {
     return false;
 }
 fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
+    if (c.in_predicate != 0) && (c.raw == 0) {
+        fail(&mut c, "a refinement predicate cannot make an indirect call");
+    }
     mut value := given;
     if (c.raw == 0) && (ty_kind(&mut c, given.ty) == 20) && ((ty_mode(&mut c, given.ty) & CLOSURE_ONCE) != 0) {
         r := resource(&mut c, given.t);
@@ -57037,10 +57804,12 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     // fields (or as a copy of them, for a `byval` parameter), and Grail keeps ownership - the same
     // rule a direct extern call follows.
     mut shared := u64[];
+    mut ind_spans := u64[];
     cfn_call := kind == 25;
     if opened == 0 {
         expect(&mut c, "(");
     }
+    ind_call_at := if c.pos > 0 { c.pos - 1 } else { 0 };
     if !eat(&mut c, ")") {
         while true {
             index := args.len();
@@ -57094,6 +57863,8 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
             c.cb_arg_at = old_cb_arg;
             c.cb_call_arg = old_cb_call;
             aend := c.pos;
+            ind_spans.push(astart);
+            ind_spans.push(aend);
             expected := signature[index];
             if c.raw == 0 {
                 value = adopt_value(&mut c, value, astart, aend, expected);
@@ -57162,6 +57933,26 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     }
     if args.len() != signature.len() {
         fail(&mut c, "callable arity mismatch");
+    }
+    if (c.raw == 0) && (c.validating == 0) && (kind == 12) && (c.contracts_mode != 2) {
+        mut ksym := fnval_target(&c, input);
+        if ksym.len() == 0 {
+            ksym = fnval_target(&c, pointer);
+        }
+        if ksym.len() != 0 {
+            for fi in c.funcs.len() {
+                if (c.funcs[fi].ext == 0) && (c.funcs[fi].types == 0) && func_has_ppreds(&c, fi) {
+                    fm := c.funcs[fi].module.copy();
+                    fnm := c.funcs[fi].name.copy();
+                    cand := mangle_name(&mut c, fm, fnm);
+                    if same(cand, ksym) {
+                        strict := if c.contracts_mode == 0 { ref_strict(&c).u64() } else { 0 };
+                        _ := pv_call_proved(&mut c, fi + 1, args.len(), &ind_spans, ind_call_at, strict);
+                        break;
+                    }
+                }
+            }
+        }
     }
     for i in args.len() {
         slot := args[i];
@@ -58419,6 +59210,9 @@ fn format_brace_refuse(c: &mut C, text: &[u8], at: u64) {
 // buffer is checked to be UTF-8 only when a hole may have written bytes that are not text.
 // An f-string builds text: a byte hole needs a policy (format_arg).
 fn fstring_lit(c: &mut C) -> Val {
+    if (c.in_predicate != 0) && (c.raw == 0) {
+        fail(&mut c, "a refinement predicate cannot allocate an f-string");
+    }
     old := c.fmt_text.replace(1);
     v := fstring_text(&mut c);
     c.fmt_text = old;
@@ -60388,6 +61182,9 @@ fn pointer_conflict(c: &mut C, place: u64, action: &[u8], reading: u64) {
     return;
 }
 fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
+    if (c.in_predicate != 0) && (c.raw == 0) {
+        fail(&mut c, "a refinement predicate cannot call a builtin function");
+    }
     if (id == 17) || (id == 18) {
         return print_builtin(&mut c, id == 18);
     }
@@ -69588,6 +70385,12 @@ fn user_method_of(c: &mut C, ty: u64, name: &[u8]) -> bool {
 // receiver as written and the cursor is after `(`. A receiver the method does not apply to gives
 // NO_TYPE, with nothing read.
 fn universal_early(c: &mut C, value: Val, name: &[u8], lstart: u64, dot_at: u64) -> Val {
+    if (c.in_predicate != 0) && (c.raw == 0) {
+        mut msg := copy_bytes("a refinement predicate cannot call a method: ");
+        push_bytes(&mut msg, name);
+        push_bytes(&mut msg, " is not pure");
+        fail(&mut c, msg);
+    }
     k := ty_kind(&mut c, value.ty);
     if same(name, "dbg") {
         // Prints `[file:line] receiver = value` and gives the value back unchanged.
@@ -69653,6 +70456,16 @@ fn universal_early(c: &mut C, value: Val, name: &[u8], lstart: u64, dot_at: u64)
 // `task.try_join()`, `job.join()`, `scope.spawn(f)`, `xs.par_split(n, f)`,
 // `a.par_for_zip(b, .., grain, f)`. NO_TYPE, with nothing read, when none of them applies.
 fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u8], targ: u64) -> Val {
+    if (c.in_predicate != 0) && (c.raw == 0) && !((ty_kind(&mut c, xty) == 26) && same(name, "is_null")) {
+        if same(name, "replace") || same(name, "cptr") || same(name, "cptr_mut") || same(name, "cstr")
+            || same(name, "as_cfn") || same(name, "join") || same(name, "try_join") || same(name, "spawn")
+            || same(name, "to_bytes") || same(name, "to_vec") || starts_with(name, "par_") {
+            mut msg := copy_bytes("a refinement predicate cannot call a method: ");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, " is not pure");
+            fail(&mut c, msg);
+        }
+    }
     k := ty_kind(&mut c, xty);
     // `s.replace(from, to)` is text's own method (text_method): the place form takes one value.
     if same(name, "replace") && (argument_ranges(&mut c).len() != 5) {
@@ -69866,11 +70679,17 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         }
     }
     if same(name, "context") && is_type_id(value.ty) && (is_option_storage(&mut c, value.ty) || is_result_union(&mut c, value.ty)) {
+        if (c.in_predicate != 0) && (c.raw == 0) {
+            fail(&mut c, "a refinement predicate cannot call `.context()`");
+        }
         return context_result(&mut c, value);
     }
     // `x.expect(reason)` on `T?`, `E!T`, `!T` or a task outcome: the success payload, or the task
     // fails with the reason, which is evaluated only then.
     if same(name, "expect") && designated_outcome(&mut c, value.ty) {
+        if (c.in_predicate != 0) && (c.raw == 0) {
+            fail(&mut c, "a refinement predicate cannot call `.expect()`");
+        }
         return propagate(&mut c, value, 2);
     }
     if same(name, "expect") && (ty_kind(&mut c, base_type(&mut c, value.ty)) == 8) && !user_postfix_method(&mut c, value.ty, name) {
@@ -70003,6 +70822,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         prepared := borrow_reference(&mut c, held, recv_ty, input, target, mode);
         c.receiver = prepared.t;
         c.receiver_ty = prepared.ty;
+        c.receiver_lo = lstart;
+        c.receiver_hi = dot_at;
         c.has_receiver = 1;
         return call(&mut c, owner, name);
     }
@@ -70066,6 +70887,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
                 c.lazy_input = input;
                 c.lazy_inty = inty;
                 c.lazy_xty = xty;
+                c.receiver_lo = lstart;
+                c.receiver_hi = dot_at;
                 c.has_receiver = 3;
                 return call(&mut c, owner, name);
             }
@@ -70074,6 +70897,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             rty := prepared.ty;
             c.receiver = rv;
             c.receiver_ty = rty;
+            c.receiver_lo = lstart;
+            c.receiver_hi = dot_at;
             c.has_receiver = 1;
             return call(&mut c, owner, name);
         }
@@ -70163,6 +70988,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         rty := prepared.ty;
         c.receiver = rv;
         c.receiver_ty = rty;
+        c.receiver_lo = lstart;
+        c.receiver_hi = dot_at;
         c.has_receiver = 1;
         return call(&mut c, owner, name);
     }
@@ -70196,6 +71023,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         rty := prepared.ty;
         c.receiver = rv;
         c.receiver_ty = rty;
+        c.receiver_lo = lstart;
+        c.receiver_hi = dot_at;
         c.has_receiver = 1;
         return call(&mut c, owner, name);
     }
@@ -70238,6 +71067,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             rty := prepared.ty;
             c.receiver = rv;
             c.receiver_ty = rty;
+            c.receiver_lo = lstart;
+            c.receiver_hi = dot_at;
             c.has_receiver = 1;
             return call(&mut c, owner, name);
         }
@@ -70345,6 +71176,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
                 c.lazy_input = input;
                 c.lazy_inty = inty;
                 c.lazy_xty = xty;
+                c.receiver_lo = lstart;
+                c.receiver_hi = dot_at;
                 c.has_receiver = 3;
                 return call(&mut c, owner, name);
             }
@@ -70419,6 +71252,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             rty := prepared.ty;
             c.receiver = rv;
             c.receiver_ty = rty;
+            c.receiver_lo = lstart;
+            c.receiver_hi = dot_at;
             c.has_receiver = 1;
             return call(&mut c, owner, name);
         }
@@ -70467,6 +71302,8 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             rty := prepared.ty;
             c.receiver = rv;
             c.receiver_ty = rty;
+            c.receiver_lo = lstart;
+            c.receiver_hi = dot_at;
             c.has_receiver = 1;
             v := call(&mut c, owner, name);
             // A specialisation binds a parameter (kind 10) to the concrete type it stands for, and
@@ -70526,9 +71363,15 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         return late;
     }
     if k == 34 {
+        if (c.in_predicate != 0) && (c.raw == 0) && !same(name, "is_null") {
+            fail(&mut c, "a refinement predicate cannot call raw pointer methods");
+        }
         return pointer_method(&mut c, val(xt, xty), xty, name);
     }
     if k == 11 {
+        if (c.in_predicate != 0) && (c.raw == 0) {
+            fail(&mut c, "a refinement predicate cannot call atomic methods");
+        }
         // Inline storage: the cell is the receiver's own place, so the address comes from the
         // ordinary &self receiver machinery (locals, fields, elements, temporaries, reborrows).
         formal := reference_type(&mut c, xty, 0);
@@ -70702,10 +71545,16 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         return val(slot, result);
     }
     if k == 14 {
+        if (c.in_predicate != 0) && (c.raw == 0) {
+            fail(&mut c, "a refinement predicate cannot call task scope methods");
+        }
         return scope_method(&mut c, xt, name);
     }
     if is_array(&mut c, xty) {
         if same(name, "len") || same(name, "copy") || same(name, "copy_from") {
+            if (c.in_predicate != 0) && (c.raw == 0) && !same(name, "len") {
+                fail(&mut c, "a refinement predicate cannot call a mutating or allocating method");
+            }
             return array_method(&mut c, xt, xty, input, inty, name);
         }
         // Every other method is a slice's: the array is viewed as one, exclusively when it is
@@ -70747,6 +71596,11 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         fact_seq_arg(&mut c, "rt_len", xt, xty, 0);
         release_temporary(&mut c, input);
         return val(slot, 0);
+    }
+    if (c.in_predicate != 0) && (c.raw == 0) && !(same(name, "is_empty") || same(name, "bytes") || same(name, "as_slice")) {
+        mut msg := copy_bytes("a refinement predicate cannot call a mutating or allocating method: ");
+        push_bytes(&mut msg, name);
+        fail(&mut c, msg);
     }
     if same(name, "copy") || same(name, "text") {
         expect(&mut c, ")");
@@ -73165,6 +74019,9 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
     // block; this is the value form, and it takes the same lexical boundary - the depth is raised for
     // the expression and restored after it, so move, drop and borrow rules still apply inside.
     if (k == 1) && is(&mut c, "unsafe") && is_at(&mut c, c.pos + 1, "{") {
+        if (c.in_predicate != 0) && (c.raw == 0) {
+            fail(&mut c, "a refinement predicate cannot use `unsafe`");
+        }
         advance(&mut c);
         depth := c.unsafe_depth;
         c.unsafe_depth = depth + 1;
@@ -73296,6 +74153,9 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         return val(m, target);
     }
     if k == 94 {
+        if (c.in_predicate != 0) && (c.raw == 0) {
+            fail(&mut c, "a refinement predicate cannot allocate on the heap");
+        }
         // `^expr`: a new box holding the value; postfix accessors bind tighter (`^n.f` boxes `n.f`).
         advance(&mut c);
         return box_new_value(&mut c, expected);
@@ -94908,6 +95768,9 @@ pub fn main() -> u64 {
         receiver: 0,
         receiver_ty: NO_TYPE,
         has_receiver: 0,
+        receiver_lo: 0,
+        receiver_hi: 0,
+        in_predicate: 0,
         call_self_hint: NO_TYPE,
         positional: 0,
         lazy_input: 0,
@@ -94940,6 +95803,7 @@ pub fn main() -> u64 {
         pv_pending: Atom[],
         pv_caps: u8[][],
         pv_pred_mode: 0,
+        pv_pred_func: 0,
         pv_arith_ok: 0,
         addr_arg: 0,
         ref_assign_target: 0,
@@ -94965,6 +95829,7 @@ pub fn main() -> u64 {
         closure_mut_probe: 0,
         strict_next: 0,
         strict_here: 0,
+        strict_arg: 0,
         cur_name: u8[],
         cur_file: 0,
         cur_pos: 0,
@@ -95918,6 +96783,10 @@ pub fn main() -> u64 {
         }
     }
     c.arg_offset = offset;
+    if (c.strict_refinements != 0) && (c.contracts_mode != 0) {
+        host::write_fd(2, "error: --strict-refinements cannot be combined with --contracts=assume or --contracts=off\n".bytes());
+        host::exit(1);
+    }
     if c.iface_dump.len() != 0 {
         iface_dump(&mut c, c.iface_dump.copy());
         host::exit(0);
@@ -96166,6 +97035,7 @@ pub fn main() -> u64 {
     // to instantiate it with, which is all `specialize` needs to add the body to this build.
     // Constants a compile-time call gives that nothing used are evaluated now (C3).
     resolve_all_pending(&mut c);
+    validate_decl_predicates(&mut c);
     emit_specializations(&mut c);
     jobs::phase("specialisations");
     // A closure body can instantiate a generic (`Some(x)` inside `|| ...`) and a specialisation can
