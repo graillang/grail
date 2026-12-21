@@ -825,6 +825,7 @@ struct C {
     // Set for one cfield_load: another `.field` projection follows this one.
     cfield_more: u64,
     alias_next: u64,
+    alias_bounds: u64[][],
     types: Ty[],
     decls: Decl[],
     aliases: Alias[],
@@ -12896,15 +12897,136 @@ fn contract_pred_scan(c: &mut C) -> Pred {
 // it at bracket depth 0. `c.pos` is left on that separator, so the caller reads its own comma or
 // paren. A closure's parameter list (`|a, b| x`) holds commas of its own at depth 0, so the bars are
 // counted and a comma between them does not end the default.
+// Whether `|` at `open` (depth 0, within a segment starting at `begin`) opens a closure
+// parameter list (`|a, b| ...`) rather than acting as bitwise OR (`a | b`). Returns the matching
+// closing `|` index, or 0.
+fn closure_param_end(c: &mut C, open: u64, begin: u64) -> u64 {
+    if open > begin {
+        pk := kind_at(&mut c, open - 1);
+        if (pk == 2) || (pk == 3) || (pk == 4) || (pk == 5) || (pk == 6)
+            || (pk == 41) || (pk == 93) || (pk == 125) || (pk == 63) {
+            return 0;
+        }
+        if (pk == 42) && (open >= begin + 2) && (kind_at(&mut c, open - 2) == 46) {
+            return 0;
+        }
+        if pk == 1 {
+            if !is_at(&mut c, open - 1, "move") && !is_at(&mut c, open - 1, "return")
+                && !is_at(&mut c, open - 1, "else") {
+                return 0;
+            }
+        }
+    }
+    mut d := 0;
+    mut p := open + 1;
+    while p < c.toks.len() {
+        tk := kind_at(&mut c, p);
+        if tk == 0 {
+            return 0;
+        }
+        if (tk == 40) || (tk == 91) || (tk == 123) {
+            d += 1;
+        } else if (tk == 41) || (tk == 93) || (tk == 125) {
+            if d == 0 {
+                return 0;
+            }
+            d -= 1;
+        } else if (tk == 59) && (d == 0) {
+            return 0;
+        } else if (tk == 124) && (d == 0) {
+            return p;
+        }
+        p += 1;
+    }
+    return 0;
+}
+// Whether `<` at `open` (depth 0, within a segment starting at `begin`) starts a generic type
+// argument list (`f<A, B>(...)`, `T<A, B>::...`, `S<A, B> { ... }`, `T<A, B>[...]`) rather than
+// a comparison or shift. Returns the matching `>` index, or 0.
+fn generic_args_end(c: &mut C, open: u64, begin: u64) -> u64 {
+    if open <= begin {
+        return 0;
+    }
+    if kind_at(&mut c, open - 1) != 1 {
+        return 0;
+    }
+    if (open + 1 < c.toks.len()) && (kind_at(&mut c, open + 1) == 60)
+        && (c.toks[open].end == c.toks[open + 1].start) {
+        return 0;
+    }
+    is_dot := (open >= begin + 2) && (kind_at(&mut c, open - 2) == 46);
+    is_path := (open >= begin + 2) && (kind_at(&mut c, open - 2) == 260);
+    // `.field < x` with whitespace before `<` is a comparison, not a generic method call `.m<T>(...)`.
+    if is_dot && (c.toks[open - 1].end != c.toks[open].start) {
+        return 0;
+    }
+    if !is_dot && !is_path && (find_local(&mut c, tok_text(&mut c, open - 1)) != 0) {
+        return 0;
+    }
+    angle_sync(&mut c);
+    if open >= c.angle_close.len() {
+        return 0;
+    }
+    close := c.angle_close[open];
+    if (close <= open + 1) || (close >= c.toks.len()) {
+        return 0;
+    }
+    nk := kind_at(&mut c, close + 1);
+    if (nk != 40) && (nk != 260) && (nk != 123) && (nk != 91) {
+        return 0;
+    }
+    mut d := 0;
+    mut p := open + 1;
+    while p < close {
+        tk := kind_at(&mut c, p);
+        if (tk == 40) || (tk == 91) || (tk == 123) {
+            d += 1;
+        } else if (tk == 41) || (tk == 93) || (tk == 125) {
+            if d == 0 {
+                return 0;
+            }
+            d -= 1;
+        } else if d == 0 {
+            if (tk == 46) || (tk == 47) || (tk == 37) || (tk == 58) || (tk == 59) || (tk == 61)
+                || (tk == 258) || (tk == 259) || (tk == 269) || (tk == 270) || (tk == 273)
+                || (tk == 274) || (tk == 276) {
+                return 0;
+            }
+            if (tk == 1) && (kind_at(&mut c, p - 1) != 260) && (kind_at(&mut c, p + 1) != 260) {
+                if find_local(&mut c, tok_text(&mut c, p)) != 0 {
+                    return 0;
+                }
+            }
+        }
+        p += 1;
+    }
+    if d != 0 {
+        return 0;
+    }
+    return close;
+}
 fn default_scan(c: &mut C) -> Pred {
     lo := c.pos;
     mut depth := 0;
-    mut bars := 0;
     mut i := c.pos;
     while i < c.toks.len() {
         k := kind_at(&mut c, i);
-        if (depth == 0) && (bars % 2 == 0) && ((k == 44) || (k == 41)) {
+        if (depth == 0) && ((k == 44) || (k == 41)) {
             break;
+        }
+        if (k == 124) && (depth == 0) {
+            ce := closure_param_end(&mut c, i, lo);
+            if ce != 0 {
+                i = ce + 1;
+                continue;
+            }
+        }
+        if (k == 60) && (depth == 0) {
+            ge := generic_args_end(&mut c, i, lo);
+            if ge != 0 {
+                i = ge + 1;
+                continue;
+            }
         }
         if (k == 40) || (k == 91) || (k == 123) {
             depth += 1;
@@ -12914,9 +13036,6 @@ fn default_scan(c: &mut C) -> Pred {
                 break;
             }
             depth -= 1;
-        }
-        if k == 124 {
-            bars += 1;
         }
         i += 1;
     }
@@ -12959,12 +13078,25 @@ fn field_pred_scan(c: &mut C) -> Pred {
 fn field_default_scan(c: &mut C) -> Pred {
     lo := c.pos;
     mut depth := 0;
-    mut bars := 0;
     mut i := c.pos;
     while i < c.toks.len() {
         k := kind_at(&mut c, i);
-        if (depth == 0) && (bars % 2 == 0) && ((k == 44) || (k == 125)) {
+        if (depth == 0) && ((k == 44) || (k == 125)) {
             break;
+        }
+        if (k == 124) && (depth == 0) {
+            ce := closure_param_end(&mut c, i, lo);
+            if ce != 0 {
+                i = ce + 1;
+                continue;
+            }
+        }
+        if (k == 60) && (depth == 0) {
+            ge := generic_args_end(&mut c, i, lo);
+            if ge != 0 {
+                i = ge + 1;
+                continue;
+            }
         }
         if (k == 40) || (k == 91) || (k == 123) {
             depth += 1;
@@ -12974,9 +13106,6 @@ fn field_default_scan(c: &mut C) -> Pred {
                 break;
             }
             depth -= 1;
-        }
-        if k == 124 {
-            bars += 1;
         }
         i += 1;
     }
@@ -31738,6 +31867,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         cb_thunked: s.cb_thunked,
         cfield_more: s.cfield_more,
         alias_next: s.alias_next,
+        alias_bounds: copy_constraints(&s.alias_bounds),
         types: par_clone_tys(&s.types),
         decls: par_clone_decls(&s.decls),
         aliases: vec_borrow(&s.aliases),
@@ -33578,6 +33708,22 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.cur_pos = position;
     // An impl for a written type may not take over a name the compiler already resolves on that
     // type: `v.len()` is how `for i in v.len()` is written, so its meaning is not an impl's to set.
+    if (pass == 2) && ((c.inherent != 0) || (c.current_impl != 0)) {
+        if same(name, "replace") {
+            diag_help(&mut c, "rename this method; `x.replace(value)` always refers to the built-in place replacement");
+            c.pos = position + 1;
+            fail(&mut c, "method name `replace` is reserved for the universal postfix `x.replace(value)` operation");
+        }
+        if same(name, "drop") {
+            is_drop_impl := (c.current_impl != 0) && (c.drop_iface != 0)
+                && (c.implementations[c.current_impl - 1].contract == c.drop_iface);
+            if !is_drop_impl {
+                diag_help(&mut c, "implement `impl Drop for T { fn drop(&mut self) { ... } }` for custom cleanup, or rename this method");
+                c.pos = position + 1;
+                fail(&mut c, "method name `drop` is reserved for the universal postfix `x.drop()` operation");
+            }
+        }
+    }
     if (pass == 2) && inherent_is_type_key(c.inherent) {
         inherent_protocol_refused(&mut c, c.inherent, name, position + 1);
     }
@@ -35049,7 +35195,18 @@ fn interface_declaration(c: &mut C, pass: u64) {
         }
         header := c.pos;
         expect(&mut c, "fn");
+        name_at := c.pos;
         name := ident(&mut c);
+        if same(name, "replace") {
+            diag_help(&mut c, "rename this method; `x.replace(value)` always refers to the built-in place replacement");
+            c.pos = name_at;
+            fail(&mut c, "method name `replace` is reserved for the universal postfix `x.replace(value)` operation");
+        }
+        if same(name, "drop") {
+            diag_help(&mut c, "implement `impl Drop for T { fn drop(&mut self) { ... } }` for custom cleanup, or rename this method");
+            c.pos = name_at;
+            fail(&mut c, "method name `drop` is reserved for the universal postfix `x.drop()` operation");
+        }
         lifetime_parameters(&mut c);
         // `fn map<U>(...)`: the method's own type parameters follow Self (parameter 0).
         own_names := c.tnames.replace(u8[][]);
@@ -54746,6 +54903,9 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base: Val, update_at: u6
             saved_file := c.file;
             saved_pos := c.pos;
             saved_mod := module_copy(&mut c);
+            saved_host_optin := c.host_optin;
+            saved_locals := c.locals.replace(Local[]);
+            saved_narrowed := c.narrowed.replace(u64[]);
             saved_cf_start := c.cf_start;
             saved_cf_end := c.cf_end;
             saved_cf_local := c.cf_local;
@@ -54754,6 +54914,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base: Val, update_at: u6
             dmod := c.decls[d].module.copy();
             if (dmod.len() != 0) && !same(dmod, saved_mod) {
                 c.module = dmod;
+                c.host_optin = host_opted(&c, c.module).u64();
             }
             if saved_file != df {
                 load_file(&mut c, df);
@@ -54805,6 +54966,9 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base: Val, update_at: u6
                 c.file = saved_file;
             }
             c.module = saved_mod;
+            c.host_optin = saved_host_optin;
+            c.locals = saved_locals;
+            c.narrowed = saved_narrowed;
             c.pos = saved_pos;
             c.cf_start = saved_cf_start;
             c.cf_end = saved_cf_end;
@@ -55541,11 +55705,29 @@ fn drain_specs(c: &mut C, from: u64) -> u64 {
             continue;
         }
         mut args := type_args_for_spec(&mut c, i);
+        tcons := function_constraints(&c, template);
         mut bindings := u64[];
         for j in args.len() {
             base := args[j];
             identity := c.alias_next;
             c.alias_next = identity + 1;
+            mut bset := u64[];
+            if j < tcons.len() {
+                for ci in tcons[j].len() {
+                    cid := tcons[j][ci];
+                    if cid < CALLABLE_BOUND {
+                        bset.push(cid);
+                        more := all_supers(&mut c, cid);
+                        for si in more.len() {
+                            bset.push(more[si]);
+                        }
+                    }
+                }
+            }
+            while c.alias_bounds.len() < identity {
+                c.alias_bounds.push(u64[]);
+            }
+            c.alias_bounds[identity - 1] = bset;
             alias := intern_full(&mut c, 10, base, identity, u64[]);
             bindings.push(alias);
         }
@@ -55622,8 +55804,19 @@ fn argument_ranges(c: &mut C) -> u64[] {
         if k == 0 {
             return u64[];
         }
-        if (k == 124) || (k == 274) {
-            return u64[];
+        if (k == 124) && (depth == 0) {
+            ce := closure_param_end(&mut c, at, begin);
+            if ce != 0 {
+                at = ce + 1;
+                continue;
+            }
+        }
+        if (k == 60) && (depth == 0) {
+            ge := generic_args_end(&mut c, at, begin);
+            if ge != 0 {
+                at = ge + 1;
+                continue;
+            }
         }
         if (k == 40) || (k == 91) || (k == 123) {
             depth += 1;
@@ -55765,8 +55958,11 @@ fn call_slots(c: &mut C, f: u64, ranges: &u64[], base: u64, callee: &[u8]) -> u6
 // or index, so taking its address later changes nothing but the loan's start - or empty when the
 // argument is anything else.
 fn mut_path(c: &mut C, ranges: &u64[], i: u64) -> u8[][] {
-    a := ranges[2 * i];
+    mut a := ranges[2 * i];
     b := ranges[2 * i + 1];
+    if (a + 1 < b) && (kind_at(&mut c, a) == 1) && (kind_at(&mut c, a + 1) == 58) {
+        a += 2;
+    }
     mut simple := (b >= a + 3) && (kind_at(&mut c, a) == 38) && is_at(&mut c, a + 1, "mut") && (kind_at(&mut c, a + 2) == 1);
     mut q := a + 3;
     while simple && (q < b) {
@@ -55790,8 +55986,11 @@ fn mut_path(c: &mut C, ranges: &u64[], i: u64) -> u8[][] {
 }
 // 1 when argument `i` names `root` anywhere among its tokens (an f-string hole included).
 fn argument_mentions(c: &mut C, ranges: &u64[], i: u64, root: &[u8]) -> bool {
-    start := ranges[2 * i];
+    mut start := ranges[2 * i];
     end := ranges[2 * i + 1];
+    if (start + 1 < end) && (kind_at(&mut c, start) == 1) && (kind_at(&mut c, start + 1) == 58) {
+        start += 2;
+    }
     for q in start..end {
         if token_names(&mut c, q, root) {
             return true;
@@ -56636,16 +56835,28 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         if (known != 0) && (types != 0) {
             context = bind_types(&mut c, formal, &map);
         }
-        // The default lives in the file it was written in - this parameter list, or the virtual
-        // source an interface carried - so that file is loaded while its expression compiles, and
-        // the caller's own file, position and call-flex records come back afterwards.
+        // Parameter defaults resolve lexically in their defining module with caller locals hidden:
+        // caller names cannot shadow or be captured by a default, while defining-module constants,
+        // private helpers and imports resolve identically at every call site.
         saved_file := c.file;
         saved_pos := c.pos;
+        saved_mod := module_copy(&mut c);
+        saved_host_optin := c.host_optin;
+        saved_locals := c.locals.replace(Local[]);
+        saved_narrowed := c.narrowed.replace(u64[]);
         saved_cf_start := c.cf_start;
         saved_cf_end := c.cf_end;
         saved_cf_local := c.cf_local;
         saved_none_start := c.none_start;
         saved_none_end := c.none_end;
+        mut def_mod := c.funcs[f - 1].home.copy();
+        if def_mod.len() == 0 {
+            def_mod = c.funcs[f - 1].module.copy();
+        }
+        if (def_mod.len() != 0) && !same(def_mod, saved_mod) {
+            c.module = def_mod;
+            c.host_optin = host_opted(&c, c.module).u64();
+        }
         if saved_file != dflt.file {
             load_file(&mut c, dflt.file);
             c.file = dflt.file;
@@ -56665,9 +56876,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         // argument loop above): a literal adopts the parameter's type, a value adopts a sized one,
         // and the loan it takes is recorded.
         if c.raw == 0 {
-            if ((v.ty == 0) || ((c.lit_negative != 0) && (c.lit_start == dflt.lo) && (c.lit_end == dflt.hi))) && (types == 0) {
+            if ((v.ty == 0) || ((c.lit_negative != 0) && (c.lit_start == dflt.lo) && (c.lit_end == dflt_end))) && (types == 0) {
                 if literal_target(&mut c, formal) {
-                    if adopt_literal(&mut c, dflt.lo, dflt.hi, formal) {
+                    if adopt_literal(&mut c, dflt.lo, dflt_end, formal) {
                         v = val(v.t, formal);
                     }
                 }
@@ -56675,9 +56886,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         }
         if (c.raw == 0) && (types == 0) {
             if is_f32(&mut c, formal) {
-                v = adopt_float(&mut c, v, dflt.lo, dflt.hi, formal);
+                v = adopt_float(&mut c, v, dflt.lo, dflt_end, formal);
             }
-            v = adopt_value(&mut c, v, dflt.lo, dflt.hi, formal);
+            v = adopt_value(&mut c, v, dflt.lo, dflt_end, formal);
         }
         if c.raw == 0 {
             k := ty_kind(&mut c, v.ty);
@@ -56702,7 +56913,7 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                     fail(&mut c, msg);
                 }
                 if known != 0 {
-                    v = adopt_value(&mut c, v, dflt.lo, dflt.hi, context);
+                    v = adopt_value(&mut c, v, dflt.lo, dflt_end, context);
                 }
                 infer_type(&mut c, formal, v.ty, &mut map);
             } else {
@@ -56719,6 +56930,10 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             load_file(&mut c, saved_file);
             c.file = saved_file;
         }
+        c.module = saved_mod;
+        c.host_optin = saved_host_optin;
+        c.locals = saved_locals;
+        c.narrowed = saved_narrowed;
         c.pos = saved_pos;
         c.cf_start = saved_cf_start;
         c.cf_end = saved_cf_end;
@@ -71149,21 +71364,230 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         move_out(&mut c, val(xt, xty));
         return own(&mut c, out, xty);
     }
-    // In a specialised generic body the receiver is a parameter bound to its concrete type (kind
-    // 10). The template was checked against the parameter, where `slot.replace(v)` is the place's
-    // own replace unless a bound's interface defines `replace`; the specialisation must make the same
-    // call, not a `replace` the concrete type happens to define (`hashmap<K, V>::insert` on a `V`
-    // with its own `replace` method).
-    if (ty_kind(&mut c, xty) == 10) && same(name, "replace") && (c.raw == 0) && !interface_defines_for(&mut c, base_type(&mut c, xty), name) {
-        return place_replace(&mut c, input, inty, xty);
-    }
-    // A specialisation binds a bounded parameter to its concrete record (kind 10 wraps it): its
-    // methods are the record's. Bound to an owned `dyn I` (`work(&o)` with `o: ^dyn I`), they are
-    // the object's, called through its vtable.
+    // Definition-selected method resolution for a specialized generic type parameter (kind 10):
+    // resolve methods exclusively through the template parameter's declared bounds (plus built-in
+    // Ordinal and universal operations). Concrete inherent methods or unrelated interface impls on
+    // the concrete type argument cannot redirect or make ambiguous a previously checked generic call.
     if ty_kind(&mut c, xty) == 10 {
         concrete := base_type(&mut c, xty);
-        if (ty_kind(&mut c, concrete) == 8) || (ty_kind(&mut c, concrete) == 33) {
+        ck := ty_kind(&mut c, concrete);
+        if (ck == 33) || (ck == 35) {
             xty = concrete;
+        } else {
+            ident_id := ty_mode(&mut c, xty);
+            mut picked_contract := 0;
+            if (ident_id != 0) && (ident_id <= c.alias_bounds.len()) {
+                bset := copy_numbers(&c.alias_bounds[ident_id - 1]);
+                mut seen := u64[];
+                for bi in bset.len() {
+                    cid := bset[bi];
+                    if numbers_contain(&seen, cid) {
+                        continue;
+                    }
+                    seen.push(cid);
+                    if (c.ordinal_iface != 0) && (cid == c.ordinal_iface) && same(name, "ordinal")
+                        && is(&mut c, ")") && ordinal_plain_enum(&mut c, concrete) {
+                        advance(&mut c);
+                        tag := emit_ordinal(&mut c, concrete, xt);
+                        return val(tag, 0);
+                    }
+                    iface_mod := private_module(".interface_", cid);
+                    if find_func(&mut c, iface_mod, name) != 0 {
+                        if picked_contract != 0 {
+                            fail(&mut c, "ambiguous method: several bounds define it (use Interface::method)");
+                        }
+                        picked_contract = cid;
+                    }
+                }
+            }
+            if picked_contract != 0 {
+                mut impl_id := find_implementation(&mut c, picked_contract, concrete);
+                if impl_id == 0 {
+                    impl_index_sync(&mut c);
+                    if picked_contract < c.impl_by_contract.len() {
+                        blen := c.impl_by_contract[picked_contract].len();
+                        for bi in blen {
+                            idx := c.impl_by_contract[picked_contract][bi];
+                            if impl_match(&mut c, idx + 1, concrete).0 {
+                                impl_id = idx + 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if impl_id != 0 {
+                    owner := private_module(".impl_", impl_id);
+                    method := find_func(&mut c, owner, name);
+                    if method != 0 {
+                        first := c.funcs[method - 1].first;
+                        if c.funcs[method - 1].count == 0 {
+                            fail(&mut c, "associated function called as a method (use Interface::name)");
+                        }
+                        prepared := method_receiver(&mut c, input, inty, concrete, c.params[first]);
+                        c.receiver = prepared.t;
+                        c.receiver_ty = prepared.ty;
+                        c.receiver_lo = lstart;
+                        c.receiver_hi = dot_at;
+                        c.has_receiver = 1;
+                        v := call(&mut c, owner, name);
+                        mut self_result := 0;
+                        declared := find_func(&mut c, private_module(".interface_", picked_contract), name);
+                        if declared != 0 {
+                            if ty_kind(&mut c, c.funcs[declared - 1].ret) == 9 {
+                                self_result = 1;
+                            }
+                        }
+                        if (self_result != 0) && (same_type(&mut c, v.ty, concrete) != 0) {
+                            if resource(&mut c, v.t) == 0 {
+                                own(&mut c, v.t, xty);
+                            }
+                            return val(v.t, xty);
+                        }
+                        return v;
+                    }
+                }
+            }
+            // Blanket interface impls over a bounded type parameter (e.g.,
+            // `impl<I: iter::Iterator<Item = u64>> Totals<u64> for I { fn sum(self) -> u64 }`):
+            // only consider impls whose target type is a bare type parameter (kind 9), whose
+            // interface is in scope in this defining module, and whose parameter bounds are all
+            // satisfied by this template parameter's declared bounds (`bset`). Concrete interface
+            // impls (`impl Other for Concrete`) are never eligible unless `Other` is in `bset`.
+            if (ident_id != 0) && (ident_id <= c.alias_bounds.len()) {
+                bset_if := copy_numbers(&c.alias_bounds[ident_id - 1]);
+                mut b_owner := u8[];
+                mut b_method := 0;
+                mut b_picked := 0;
+                for ii in c.implementations.len() {
+                    if ty_kind(&mut c, c.implementations[ii].ty) != 9 {
+                        continue;
+                    }
+                    b_contract := c.implementations[ii].contract;
+                    if !interface_in_scope(&mut c, b_contract) {
+                        continue;
+                    }
+                    cand := private_module(".impl_", ii + 1);
+                    m2 := find_func(&mut c, cand, name);
+                    if m2 == 0 {
+                        continue;
+                    }
+                    record := impl_record(&mut c, generic_impl_key(ii + 1));
+                    mut reqs_ok := true;
+                    if (record != 0) && (c.impl_params[record - 1].interfaces.len() != 0) {
+                        rset := copy_numbers(&c.impl_params[record - 1].interfaces[0]);
+                        for ri in rset.len() {
+                            if (rset[ri] < CALLABLE_BOUND) && !numbers_contain(&bset_if, rset[ri]) {
+                                reqs_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !reqs_ok {
+                        continue;
+                    }
+                    if impl_match(&mut c, ii + 1, concrete).0 {
+                        if b_method != 0 {
+                            fail(&mut c, "ambiguous method: several interfaces define it (use Interface::method)");
+                        }
+                        b_owner = cand;
+                        b_method = m2;
+                        b_picked = ii + 1;
+                    }
+                }
+                if b_method != 0 {
+                    first := c.funcs[b_method - 1].first;
+                    if c.funcs[b_method - 1].count == 0 {
+                        fail(&mut c, "associated function called as a method (use Interface::name)");
+                    }
+                    prepared := method_receiver(&mut c, input, inty, concrete, c.params[first]);
+                    c.receiver = prepared.t;
+                    c.receiver_ty = prepared.ty;
+                    c.receiver_lo = lstart;
+                    c.receiver_hi = dot_at;
+                    c.has_receiver = 1;
+                    v := call(&mut c, b_owner, name);
+                    mut self_result := 0;
+                    b_con := c.implementations[b_picked - 1].contract;
+                    declared := find_func(&mut c, private_module(".interface_", b_con), name);
+                    if declared != 0 {
+                        if ty_kind(&mut c, c.funcs[declared - 1].ret) == 9 {
+                            self_result = 1;
+                        }
+                    }
+                    if (self_result != 0) && (same_type(&mut c, v.ty, concrete) != 0) {
+                        if resource(&mut c, v.t) == 0 {
+                            own(&mut c, v.t, xty);
+                        }
+                        return val(v.t, xty);
+                    }
+                    return v;
+                }
+            }
+            // Blanket written-type inherent impls over a bounded type parameter (e.g.,
+            // `impl<I: iter::Iterator<Item = u64>> I { fn sum(self) -> u64 }`): only consider
+            // impls whose pattern is a bare type parameter (kind 9) and whose required interface
+            // bounds are all satisfied by this template parameter's declared bounds (`bset`).
+            // Concrete inherent impls (`impl Concrete`, `impl u64`, `impl [T]`) are never eligible.
+            if (ident_id != 0) && (ident_id <= c.alias_bounds.len()) {
+                bset2 := copy_numbers(&c.alias_bounds[ident_id - 1]);
+                mut bmethod := 0;
+                for ii in c.inherent_types.len() {
+                    pat := c.inherent_types[ii];
+                    if ty_kind(&mut c, pat) != 9 {
+                        continue;
+                    }
+                    key := inherent_type_base() + ii + 1;
+                    owner := inherent_type_module(key);
+                    m := find_func(&mut c, owner, name);
+                    if (m == 0) || !inherent_in_scope(&mut c, key, m) {
+                        continue;
+                    }
+                    record := impl_record(&mut c, key);
+                    mut reqs_ok := true;
+                    if (record != 0) && (c.impl_params[record - 1].interfaces.len() != 0) {
+                        rset := copy_numbers(&c.impl_params[record - 1].interfaces[0]);
+                        for ri in rset.len() {
+                            if (rset[ri] < CALLABLE_BOUND) && !numbers_contain(&bset2, rset[ri]) {
+                                reqs_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !reqs_ok {
+                        continue;
+                    }
+                    if inherent_bindings(&mut c, key, concrete).0 != 0 {
+                        if bmethod != 0 {
+                            ambiguous_inherent_fail(&mut c, xty, name);
+                        }
+                        bmethod = m;
+                    }
+                }
+                if bmethod != 0 {
+                    owner := c.funcs[bmethod - 1].module.copy();
+                    first := c.funcs[bmethod - 1].first;
+                    if c.funcs[bmethod - 1].count == 0 {
+                        fail(&mut c, "associated function called as a method (an inherent associated function is called on a value)");
+                    }
+                    prepared := method_receiver(&mut c, input, inty, concrete, c.params[first]);
+                    c.receiver = prepared.t;
+                    c.receiver_ty = prepared.ty;
+                    c.receiver_lo = lstart;
+                    c.receiver_hi = dot_at;
+                    c.has_receiver = 1;
+                    return call(&mut c, owner, name);
+                }
+            }
+            if late_universal_name(name) {
+                late := universal_late(&mut c, input, inty, xt, xty, name, targ);
+                if late.ty != NO_TYPE {
+                    return late;
+                }
+            }
+            mut msg := copy_bytes("type parameter has no bound defining method `");
+            push_bytes(&mut msg, name);
+            msg.push(96);
+            fail(&mut c, msg);
         }
     }
     // `e.ordinal()` on a payload-free enum (`.builtin::Ordinal`, which a specialisation of
@@ -89080,6 +89504,7 @@ const IFACE_TAG_REEXPORT: u64 = 24;
 // the function or item it is in, without positions, so moving code does not move the interface.
 const IFACE_TAG_UNSAFE: u64 = 25;
 const IFACE_TAG_DEPRECATED: u64 = 26;
+const IFACE_TAG_IMPORT: u64 = 27;
 
 // The ABI this compiler builds objects for, as the one line every interface carries: the `dyn`
 // layout (docs/design/fat-dyn.md) - a `&dyn I` is an 8-byte pointer to a 16-byte, 8-aligned
@@ -89328,6 +89753,9 @@ fn iface_tag_name(tag: u64) -> string {
     if tag == IFACE_TAG_DEPRECATED {
         return "deprecated";
     }
+    if tag == IFACE_TAG_IMPORT {
+        return "import";
+    }
     return "unknown";
 }
 fn iface_known_tag(tag: u64) -> bool {
@@ -89336,7 +89764,8 @@ fn iface_known_tag(tag: u64) -> bool {
         || (tag == IFACE_TAG_FN) || (tag == IFACE_TAG_INHERENT) || (tag == IFACE_TAG_IFACE)
         || (tag == IFACE_TAG_IMPL) || (tag == IFACE_TAG_ENV) || (tag == IFACE_TAG_INHERENT_TYPE)
         || (tag == IFACE_TAG_STATIC) || (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_INLINE)
-        || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_REEXPORT) || (tag == IFACE_TAG_UNSAFE) || (tag == IFACE_TAG_DEPRECATED);
+        || (tag == IFACE_TAG_SIGS) || (tag == IFACE_TAG_REEXPORT) || (tag == IFACE_TAG_UNSAFE)
+        || (tag == IFACE_TAG_DEPRECATED) || (tag == IFACE_TAG_IMPORT);
 }
 // Where a refusal happened, so no diagnostic says only "malformed".
 fn iface_where(p: &IR) -> u8[] {
@@ -91367,6 +91796,49 @@ fn iface_module_bytes(c: &mut C, m: &[u8], path: &[u8], in_std: u64, unsafe_flag
             iface_ws(&mut dbody, d.note);
         }
         iface_wrec(&mut out, IFACE_TAG_DEPRECATED, dbody);
+    }
+    // Carry defining-module imports referenced by kept default expressions or generic bodies so
+    // definition-bound defaults and replayed templates resolve imports identically across `.iface`.
+    {
+        mut kept_text := u8[];
+        for i in items.len() {
+            if (keep[i] != 0) && (items[i].text.len() != 0) {
+                push_bytes(&mut kept_text, items[i].text);
+                kept_text.push(32);
+            }
+        }
+        if kept_text.len() != 0 {
+            mut imp_idxs := u64[];
+            for k in c.imports.len() {
+                if !same(c.imports[k].owner, m) {
+                    continue;
+                }
+                if !iface_mentions(&kept_text, c.imports[k].local) {
+                    continue;
+                }
+                mut dup := false;
+                for p in imp_idxs.len() {
+                    if same(c.imports[imp_idxs[p]].local, c.imports[k].local) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup {
+                    imp_idxs.push(k);
+                }
+            }
+            if imp_idxs.len() != 0 {
+                mut ibody := u8[];
+                iface_wv(&mut ibody, imp_idxs.len());
+                for k in imp_idxs.len() {
+                    imp := &c.imports[imp_idxs[k]];
+                    iface_ws(&mut ibody, imp.local);
+                    iface_ws(&mut ibody, imp.module);
+                    iface_ws(&mut ibody, imp.name);
+                }
+                iface_wrec(&mut out, IFACE_TAG_IMPORT, ibody);
+            }
+        }
     }
     for i in items.len() {
         if items[i].parent != 0 {
@@ -93604,6 +94076,32 @@ fn iface_walk(c: &mut C, p: &mut IR, home: &[u8], source_index: u64, raw_flag: u
                 }
                 if p.phase == 1 {
                     record_deprecated(&mut c, dkind, home, dmod, dname, dnote);
+                }
+            }
+        } else if tag == IFACE_TAG_IMPORT {
+            icount := iface_rv(&mut p);
+            for k in icount {
+                ilocal := iface_rs(&mut p);
+                imod := iface_rs(&mut p);
+                iname := iface_rs(&mut p);
+                if p.phase == 1 {
+                    mut exists := false;
+                    for e in c.imports.len() {
+                        if same(c.imports[e].owner, home) && same(c.imports[e].local, ilocal) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if !exists {
+                        c.imports.push(Import {
+                            pos: 0,
+                            file: 1000000,
+                            owner: copy_bytes(home),
+                            local: ilocal,
+                            module: imod,
+                            name: iname
+                        });
+                    }
                 }
             }
         }
@@ -96115,6 +96613,7 @@ pub fn main() -> u64 {
         cb_thunked: 0,
         cfield_more: 0,
         alias_next: 1,
+        alias_bounds: u64[][],
         types: Ty[],
         decls: Decl[],
         aliases: Alias[],

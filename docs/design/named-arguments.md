@@ -55,18 +55,17 @@ fn compile(..., iface: &d [u8] = view(""), verify: u64 = 0, diag: &k [u8] = view
 ```
 
 A default is a **value the callee supplies when the argument is absent**, compiled at the *call site*
-in the *caller's* context, with the same ownership rules as an argument. Four consequences follow,
-and each of them is the reason a simpler rule was rejected:
+in the *defining module's* lexical context (with caller locals hidden), with the same ownership and
+effect rules as an argument. Four consequences follow:
 
 - **It is compiled, not fetched.** The default is a token range that the compiler parses where the
   call is, with the parameter's type as the expected type. So `n: u8 = 0` is a `u8`, not a `u64`
   whose conversion would be the caller's problem, and an owned default (`b: Buf = Buf::new()`) is
   built in the caller's frame and moved in, which is exactly what passing it would cost.
-- **The caller's names are the names.** A default expression's free names resolve where the call is
-  written, so a default should be written from literals, constants, functions and fully qualified
-  paths. A default that names the defining module's private items works for a caller in that module
-  and is an unknown-name error for an importer — the interface carries the *text*, and the text is
-  compiled by the importer.
+- **The defining module's names are the names.** Free names in parameter and field defaults resolve
+  lexically in the defining module with caller locals hidden: caller locals can never shadow or be
+  captured by a default, and defining-module constants, private helpers, and imports resolve
+  identically across every call site and `.iface` boundary.
 - **Defaults are evaluated after the written arguments**, in parameter order, so a default can call a
   function that borrows the caller's state without fighting the two-phase rule; a default may not
   name another parameter (parameters are not bindings at the call site).

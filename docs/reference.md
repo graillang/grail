@@ -334,7 +334,9 @@ A **place** is a local binding, field (`r.field`), dereference (`p.*`), or index
 - An index or slice expression that mutates, moves, or drops its own base (`v[f(&mut v)]`) is a
   borrow conflict; bind the index first.
 - Universal place helpers: `x.replace(new_val)` (replaces in place and returns the old value),
-  `mem::swap(&mut a, &mut b)`, `x.drop()` (early drop), and `x.dbg()`.
+  `mem::swap(&mut a, &mut b)`, `x.drop()` (early drop), and `x.dbg()`. Method names `drop` and
+  `replace` are reserved from user inherent and interface shadowing (`impl Drop for T { fn drop(&mut self) }`
+  remains the custom cleanup hook; free functions named `drop` or `replace` remain ordinary identifiers).
 
 ```grl
 const PAGE: u64 = 4096;
@@ -524,7 +526,12 @@ fn main() {
 
 - Functions returning `()` may omit `-> ()` and the final `return;`.
 - **Named arguments and parameter defaults:** Callers may pass arguments by name
-  (`rect(1, height: 2, width: 5)`) and omit trailing parameters that declare defaults.
+  (`rect(1, height: 2, width: 5)` — including alongside inline closures, `|`, `||`, nested generic
+  calls, and two-phase `&mut` borrows) and omit trailing parameters that declare defaults. Parameter
+  and field defaults resolve lexically in their defining module with caller locals hidden; explicit
+  arguments evaluate left-to-right, followed by omitted defaults in parameter order, contributing
+  their effects and cleanup obligations to the call. Public parameter names and defaults are part of
+  the module contract (flagged as breaking by `grail iface diff`).
 - **Local functions:** A `fn` declared inside a function body is a named closure: it may capture
   outer bindings and call itself recursively (with an explicit return type).
 - **Inherent methods:** `impl MyType { pub fn method(&self) -> u64 { ... } }`. Receivers are

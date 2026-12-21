@@ -504,16 +504,16 @@ function proveEquivalent(name, files, directory, { stdout: expected, args = [], 
 // (a) Equivalence for a rejected program: both builds must reject it. Interfaces can only be
 // emitted from a program that compiles, so a rejected program is split in two: its modules, which
 // emit, and its call site, which must be rejected against them.
-function proveRejected(name, files, directory) {
+function proveRejected(name, files, directory, extra = []) {
   mkdirSync(directory, { recursive: true });
-  const source = compile(files, join(directory, 'source'));
+  const source = compile(files, join(directory, 'source'), extra);
   assert.equal(source.status, 1, `${name}: the source build must reject this program\n${source.output}`);
   // The emitting run may fail before it writes anything (a case rejected in its headers) or after
   // (one rejected in a body); either way the build against the interfaces has to reject as well,
   // rather than quietly compile something the source build refuses.
   const ifaces = join(directory, 'emit', 'ifaces');
-  compile(files, join(directory, 'emit'), ['--emit-interface', ifaces]);
-  const viaInterface = compile(files, join(directory, 'interface'), ['--interface', ifaces]);
+  compile(files, join(directory, 'emit'), ['--emit-interface', ifaces, ...extra]);
+  const viaInterface = compile(files, join(directory, 'interface'), ['--interface', ifaces, ...extra]);
   assert.equal(viaInterface.status, 1, `${name}: the interface build must reject it too\n${viaInterface.output}`);
 }
 
@@ -882,15 +882,16 @@ function proveCorpus() {
       files = [input, ...modules];
     }
     files = [...files, runtime, platform];
-    if (test.reject) proveRejected(test.name, files, directory);
+    const extra = test.flags ?? [];
+    if (test.reject) proveRejected(test.name, files, directory, extra);
     // A case whose verdict is a wall-clock measurement (`timing`) proves nothing about interfaces when
     // it runs on a loaded machine, so its builds are compared but not run.
     else if (test.compileOnly || test.timing) {
-      const source = compile(files, join(directory, 'source'));
+      const source = compile(files, join(directory, 'source'), extra);
       assert.equal(source.status, 0, `${test.name}: source build failed\n${source.output}`);
       const ifaces = emit(files, join(directory, 'emit'));
       proveDigests(ifaces);
-      const viaInterface = compile(files, join(directory, 'interface'), ['--interface', ifaces]);
+      const viaInterface = compile(files, join(directory, 'interface'), ['--interface', ifaces, ...extra]);
       assert.equal(viaInterface.status, 0, `${test.name}: interface build failed\n${viaInterface.output}`);
     } else {
       // The format expresses every type the corpus uses (format 3); a program it refuses is a

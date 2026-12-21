@@ -1,5 +1,24 @@
 ## Unreleased
 
+- Consolidated lexical calls, defaults, generic method identity, and reserved universal methods (M4):
+  - Made parameter and struct field defaults lexically definition-bound: switched default evaluation
+    to the defining module with caller locals and narrowings hidden, persisted defining-module imports
+    referenced by kept defaults/templates in `.iface` (`IFACE_TAG_IMPORT`), and fixed EOF token-span
+    adoption for `.iface` defaults.
+  - Replaced the `|` / `||` bail-out in `argument_ranges`, `default_scan`, and `field_default_scan`
+    with context-aware `closure_param_end` and `generic_args_end` scanning so named, mixed, and
+    defaulted calls work seamlessly with inline closures (`|x, y|`, `||`), bitwise `|`, logical `||`,
+    and nested generic calls (`f<A, B>(...)`). Fixed `mut_path`/`argument_mentions` to skip `name:`
+    labels so two-phase borrows work identically for positional and labeled calls.
+  - Enforced definition-selected generic method identity by recording each specialized type
+    parameter's declared template bounds in `c.alias_bounds` and resolving `kind == 10` method calls
+    exclusively through those bounds, bound-satisfied blanket impls, `Ordinal`, and universal
+    operations—preventing concrete inherent methods or unrelated interface impls from redirecting or
+    making ambiguous checked generic calls, and deleting the one-off `slot.replace` special case.
+  - Reserved postfix method names `drop` and `replace` from inherent and interface user declarations
+    with migration guidance while preserving `impl Drop for T { fn drop(&mut self) }`, free
+    `fn drop`/`fn replace`, and user `dbg` methods.
+
 - Unified compile-time (CTFE) and runtime expression semantics (M3):
   - Made `**` right-associative in `ct_expr` (matching runtime: `2 ** 3 ** 2 == 512`), added
     checked signed and narrow exponentiation in CTFE, folded untyped `**` in runtime
