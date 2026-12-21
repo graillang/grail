@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **P1 — Complete `authority::Root` capability surface & strict ambient console enforcement**:
+  - Added typed capabilities to `lib/authority.grl`: `Root::args`/`arg` (and `Env::args`/`arg`), linear streaming `ReadFile` (`DirRead::open_file`, `Dir::open_file`) and `WriteFile` (`DirWrite::create_file`, `Dir::create_file`), `Clock` (`root.clock()` with `now`, `elapsed_ns`, `elapsed_ms`, `unix_seconds`, `now_timestamp`, `sleep_ms`), `Rand` (`root.random()` with `bytes`, `fill`, `u64`, `u64_below`, `rng`), and `Stdio`/`Stdin`/`Stdout`/`Stderr` (`root.stdio()`, `stdin()`, `stdout()`, `stderr()`).
+  - Tracked ambient console builtins (`print`/`println` via `rt_print_*`/`f_host_print*`) as host roots in `compiler/native.grl` so `$no_host`, `--deny-ambient-host`, `--forbid-ambient-host`, and `[package] ambient_host = "forbid"` enforce strict capability discipline with no ambient stdout escape.
+  - Added end-to-end capability-strict CLI tests in `tools/test-authority.mjs` (127 checks) and `tools/pkg-test.mjs` and updated `docs/authority.md`.
+
 - **M9 — Cross-boundary semantic consistency matrix, doc/spec alignment & pre-1.0 verification gate**:
   - Added the 7-axis cross-boundary semantic consistency matrix (`tools/semantic-consistency-test.mjs`, `just test-consistency`, and `tools/gate.sh`) verifying agreement across expression/statement contexts, CTFE vs. runtime evaluation, call boundaries (free functions, methods, generics, indirect callables), `check`/`build`/`run`/`run --check`, source vs. `.iface` separate compilation (including `grail iface diff --declared-only`), native vs. LLVM backends, and debug vs. `--release` profiles.
   - **Soundness, MIR parity & LLVM backtrace fixes uncovered by full M9 verification**:

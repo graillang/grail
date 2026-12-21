@@ -3,6 +3,8 @@ module authority;
 use host;
 use io;
 use fs;
+use time;
+use rand;
 
 // Process startup supplies the only Root to `fn main(root: authority::Root)`.
 // Keep this a single private word (the entry stub in compiler/native.grl owns its layout).
@@ -54,6 +56,39 @@ pub struct Net {
 
 pub struct Env {
     seal: u64
+}
+
+pub struct Clock {
+    seal: u64
+}
+
+pub struct Rand {
+    seal: u64
+}
+
+pub struct Stdio {
+    seal: u64
+}
+
+pub struct Stdin {
+    seal: u64
+}
+
+pub struct Stdout {
+    seal: u64
+}
+
+pub struct Stderr {
+    seal: u64
+}
+
+// Linear streaming file capabilities minted by DirRead/DirWrite/Dir after containment checks.
+pub struct ReadFile: linear {
+    fd: u64
+}
+
+pub struct WriteFile: linear {
+    fd: u64
 }
 
 // ---- internal helpers ----
@@ -115,6 +150,81 @@ fn dir_remove_file(root: &[u8], path: &[u8]) -> Error!() {
     }
 }
 
+fn dir_open_read(root: &[u8], path: &[u8]) -> Error!ReadFile {
+    resolved := resolve_checked(root, path)?;
+    fd := host_answer(host::open(&resolved, 0))?;
+    ReadFile { fd }
+}
+
+fn dir_create_write(root: &[u8], path: &[u8]) -> Error!WriteFile {
+    resolved := resolve_checked(root, path)?;
+    fd := host_answer(host::open(&resolved, 1))?;
+    WriteFile { fd }
+}
+
+fn read_chunk_fd(fd: u64, max: u64) -> Error!u8[] {
+    chunk := host::read_fd(fd, max);
+    if (chunk.len() == 0) && (max != 0) {
+        if let Some(e) = io::from_wait(host::task_status()) {
+            return Error::Io(e);
+        }
+    }
+    chunk
+}
+
+fn read_all_fd(fd: u64) -> Error!u8[] {
+    mut out := u8[];
+    loop {
+        chunk := host::read_fd(fd, 65536);
+        if chunk.len() == 0 {
+            if let Some(e) = io::from_wait(host::task_status()) {
+                return Error::Io(e);
+            }
+            break;
+        }
+        for b in chunk {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn write_all_fd(fd: u64, data: &[u8]) -> Error!() {
+    written := host::write_fd(fd, data);
+    if written != data.len() {
+        if let Some(e) = io::from_wait(host::task_status()) {
+            return Error::Io(e);
+        }
+        return Error::Io(io::Error::ShortWrite(written));
+    }
+    ()
+}
+
+fn write_line_fd(fd: u64, data: &[u8]) -> Error!() {
+    mut buf := u8[]::with_capacity(data.len() + 1);
+    for b in data {
+        buf.push(b);
+    }
+    buf.push(10u8);
+    write_all_fd(fd, &buf)
+}
+
+fn collect_args() -> u8[][] {
+    n := host::argc();
+    mut out := u8[][];
+    for i in n {
+        out.push(host::arg(i));
+    }
+    out
+}
+
+fn get_arg(index: u64) -> u8[]? {
+    if index >= host::argc() {
+        return None;
+    }
+    Some(host::arg(index))
+}
+
 // ---- constructors on Root: each one mints a statically typed capability ----
 
 impl Root {
@@ -141,6 +251,38 @@ impl Root {
     pub fn env(&self) -> Env {
         Env { seal: self.seal }
     }
+
+    pub fn clock(&self) -> Clock {
+        Clock { seal: self.seal }
+    }
+
+    pub fn random(&self) -> Rand {
+        Rand { seal: self.seal }
+    }
+
+    pub fn stdio(&self) -> Stdio {
+        Stdio { seal: self.seal }
+    }
+
+    pub fn stdin(&self) -> Stdin {
+        Stdin { seal: self.seal }
+    }
+
+    pub fn stdout(&self) -> Stdout {
+        Stdout { seal: self.seal }
+    }
+
+    pub fn stderr(&self) -> Stderr {
+        Stderr { seal: self.seal }
+    }
+
+    pub fn args(&self) -> u8[][] {
+        collect_args()
+    }
+
+    pub fn arg(&self, index: u64) -> u8[]? {
+        get_arg(index)
+    }
 }
 
 impl DirRead {
@@ -156,6 +298,10 @@ impl DirRead {
 
     pub fn read_file(&self, path: &[u8]) -> Error!u8[] {
         dir_read_file(&self.root, path)
+    }
+
+    pub fn open_file(&self, path: &[u8]) -> Error!ReadFile {
+        dir_open_read(&self.root, path)
     }
 
     pub fn exists(&self, path: &[u8]) -> Error!bool {
@@ -178,6 +324,10 @@ impl DirWrite {
 
     pub fn write_file(&self, path: &[u8], data: &[u8]) -> Error!() {
         dir_write_file(&self.root, path, data)
+    }
+
+    pub fn create_file(&self, path: &[u8]) -> Error!WriteFile {
+        dir_create_write(&self.root, path)
     }
 
     pub fn mkdir(&self, path: &[u8]) -> Error!() {
@@ -212,8 +362,16 @@ impl Dir {
         dir_read_file(&self.root, path)
     }
 
+    pub fn open_file(&self, path: &[u8]) -> Error!ReadFile {
+        dir_open_read(&self.root, path)
+    }
+
     pub fn write_file(&self, path: &[u8], data: &[u8]) -> Error!() {
         dir_write_file(&self.root, path, data)
+    }
+
+    pub fn create_file(&self, path: &[u8]) -> Error!WriteFile {
+        dir_create_write(&self.root, path)
     }
 
     pub fn exists(&self, path: &[u8]) -> Error!bool {
@@ -233,6 +391,58 @@ impl Dir {
     }
 }
 
+impl ReadFile {
+    pub fn read(&mut self, max: u64) -> Error!u8[] {
+        read_chunk_fd(self.fd, max)
+    }
+
+    pub fn read_all(&mut self) -> Error!u8[] {
+        read_all_fd(self.fd)
+    }
+
+    pub fn close(self) -> Error!() {
+        match self {
+            ReadFile { fd } => {
+                match host::close(fd) {
+                    0 => (),
+                    errno => Error::Io(io::from_errno(errno)),
+                }
+            }
+        }
+    }
+}
+
+impl WriteFile {
+    pub fn write(&mut self, data: &[u8]) -> Error!() {
+        write_all_fd(self.fd, data)
+    }
+
+    pub fn sync_data(&mut self) -> Error!() {
+        match host::sync_fd(self.fd, 1) {
+            0 => (),
+            errno => Error::Io(io::from_errno(errno)),
+        }
+    }
+
+    pub fn sync_all(&mut self) -> Error!() {
+        match host::sync_fd(self.fd, 0) {
+            0 => (),
+            errno => Error::Io(io::from_errno(errno)),
+        }
+    }
+
+    pub fn close(self) -> Error!() {
+        match self {
+            WriteFile { fd } => {
+                match host::close(fd) {
+                    0 => (),
+                    errno => Error::Io(io::from_errno(errno)),
+                }
+            }
+        }
+    }
+}
+
 impl Env {
     pub fn env_var(&self, name: &[u8]) -> Error!u8[] {
         host::env(name)
@@ -242,7 +452,108 @@ impl Env {
     pub fn environment(&self) -> Error!u8[][] {
         host::environment()
     }
+
+    pub fn args(&self) -> u8[][] {
+        collect_args()
+    }
+
+    pub fn arg(&self, index: u64) -> u8[]? {
+        get_arg(index)
+    }
 }
+
+impl Clock {
+    pub fn now(&self) -> time::Instant {
+        time::now()
+    }
+
+    pub fn elapsed_ns(&self, since: &time::Instant) -> u64 {
+        since.elapsed_ns()
+    }
+
+    pub fn elapsed_ms(&self, since: &time::Instant) -> u64 {
+        since.elapsed_ms()
+    }
+
+    pub fn unix_seconds(&self) -> u64 {
+        time::unix_seconds()
+    }
+
+    pub fn now_timestamp(&self) -> time::Timestamp {
+        time::now_timestamp()
+    }
+
+    pub fn sleep_ms(&self, milliseconds: u64) -> time::WaitError!() {
+        time::sleep_ms(milliseconds)
+    }
+}
+
+impl Rand {
+    pub fn bytes(&self, n: u64) -> u8[] {
+        rand::bytes(n)
+    }
+
+    pub fn fill(&self, out: &mut [u8]) {
+        rand::fill(out);
+    }
+
+    pub fn u64(&self) -> u64 {
+        rand::u64()
+    }
+
+    pub fn u64_below(&self, bound: u64) -> u64 {
+        rand::u64_below(bound)
+    }
+
+    pub fn rng(&self) -> rand::Rng {
+        rand::Rng::from_os()
+    }
+}
+
+impl Stdio {
+    pub fn stdin(&self) -> Stdin {
+        Stdin { seal: self.seal }
+    }
+
+    pub fn stdout(&self) -> Stdout {
+        Stdout { seal: self.seal }
+    }
+
+    pub fn stderr(&self) -> Stderr {
+        Stderr { seal: self.seal }
+    }
+}
+
+impl Stdin {
+    pub fn read(&self, max: u64) -> Error!u8[] {
+        read_chunk_fd(0, max)
+    }
+
+    pub fn read_all(&self) -> Error!u8[] {
+        read_all_fd(0)
+    }
+}
+
+impl Stdout {
+    pub fn write(&self, data: &[u8]) -> Error!() {
+        write_all_fd(1, data)
+    }
+
+    pub fn writeln(&self, data: &[u8]) -> Error!() {
+        write_line_fd(1, data)
+    }
+}
+
+impl Stderr {
+    pub fn write(&self, data: &[u8]) -> Error!() {
+        write_all_fd(2, data)
+    }
+
+    pub fn writeln(&self, data: &[u8]) -> Error!() {
+        write_line_fd(2, data)
+    }
+}
+
 
 impl Proc {
     pub fn spawn(&self, argv: &u8[][]) -> Error!u64 {

@@ -16,7 +16,7 @@ const runtime = join(root, 'compiler/runtime.grl');
 const osRuntime = join(root, 'compiler/os-linux.grl');
 // The compiler recognises standard-library modules by location (a directory holding core.grl),
 // so these are passed from lib/ rather than copied.
-const standard = ['authority', 'core', 'io', 'fs'].map(name => join(root, 'lib', `${name}.grl`));
+const standard = ['authority', 'core', 'io', 'fs', 'time', 'rand', 'strings', 'iter'].map(name => join(root, 'lib', `${name}.grl`));
 const denial = 'ambient host access is denied';
 
 function runCompiler(args, cwd = root) {
@@ -199,7 +199,7 @@ fn main(root: authority::Root) {
     }
     linked := root.open_read("root/dir_link").expect("grant");
     d5 := is_denied_bytes(linked.read_file("secret.txt"));
-    println("{} {} {} {} {}", d1, d2, d3, d4, d5);
+    root.stdout().writeln(f"{d1} {d2} {d3} {d4} {d5}").expect("stdout");
 }
 `);
   const compiled = compile('symlink', probePath, { deny: true });
@@ -253,6 +253,18 @@ for (const [name, source, diagnostic] of [
   ['forge-proc', 'fn main() { p := authority::Proc { seal: 0 }; }', 'private field'],
   ['forge-net', 'fn main() { n := authority::Net { seal: 0 }; }', 'private field'],
   ['forge-env', 'fn main() { e := authority::Env { seal: 0 }; }', 'private field'],
+  ['forge-clock', 'fn main() { c := authority::Clock { seal: 0 }; }', 'private field'],
+  ['forge-rand', 'fn main() { r := authority::Rand { seal: 0 }; }', 'private field'],
+  ['forge-stdio', 'fn main() { s := authority::Stdio { seal: 0 }; }', 'private field'],
+  ['forge-stdin', 'fn main() { s := authority::Stdin { seal: 0 }; }', 'private field'],
+  ['forge-stdout', 'fn main() { s := authority::Stdout { seal: 0 }; }', 'private field'],
+  ['forge-stderr', 'fn main() { s := authority::Stderr { seal: 0 }; }', 'private field'],
+  ['forge-read-file', 'fn main() { f := authority::ReadFile { fd: 0 }; f.close().ignore(); }', 'private field'],
+  ['forge-write-file', 'fn main() { f := authority::WriteFile { fd: 0 }; f.close().ignore(); }', 'private field'],
+  ['deny-ambient-println', 'fn main() { println("ambient"); }', denial],
+  ['typed-readfile-no-write', 'fn main(root: authority::Root) { d := root.open_read(".").expect("r"); mut f := d.open_file("x").expect("f"); f.write("y").ignore(); f.close().ignore(); }', 'has no field `write`'],
+  ['typed-writefile-no-read', 'fn main(root: authority::Root) { d := root.open_write(".").expect("w"); mut f := d.create_file("x").expect("f"); f.read(4).ignore(); f.close().ignore(); }', 'has no field `read`'],
+  ['linear-readfile-must-close', 'fn main(root: authority::Root) { d := root.open_read(".").expect("r"); _f := d.open_file("x").expect("f"); }', 'linear'],
   ['forge-socket', 'fn main() { s := authority::Socket { fd: 1 }; s.close().expect("close"); }', 'private field'],
   ['forge-listener', 'fn main() { l := authority::Listener { fd: 1 }; l.close().expect("close"); }', 'private field'],
   ['forge-module', 'module authority; fn main() {}', 'reserved for the standard library'],
@@ -281,5 +293,71 @@ for (const [name, source, diagnostic] of [
   const forbidGated = runCompiler(['check', '--forbid-ambient-host', join(fixtures, 'round_trip.grl')], work);
   assert.equal(forbidGated.status, 0, `forbid-ambient-host must allow typed authority:: round_trip\n${forbidGated.stdout}${forbidGated.stderr}`);
   checks += 2;
+
+  // ---- 9. Complete capability-strict CLI probe under --forbid-ambient-host ----
+  const cliDir = join(work, 'strict-cli');
+  mkdirSync(cliDir, { recursive: true });
+  const cliSrc = join(cliDir, 'strict_cli.grl');
+  writeFileSync(cliSrc, `use authority;
+
+fn stream_copy(r: &authority::DirRead, w: &authority::DirWrite, src: &[u8], dst: &[u8]) -> authority::Error!u64 {
+    mut fin := r.open_file(src)?;
+    total := {
+        errdefer fin.close().ignore();
+        mut fout := w.create_file(dst)?;
+        inner := {
+            errdefer fout.close().ignore();
+            mut n: u64 = 0;
+            loop {
+                chunk := fin.read(4)?;
+                if chunk.len() == 0 { break; }
+                n += chunk.len();
+                fout.write(&chunk)?;
+            }
+            fout.sync_data()?;
+            n
+        };
+        fout.close()?;
+        inner
+    };
+    fin.close()?;
+    total
+}
+
+fn main(root: authority::Root) -> !() {
+    stdio := root.stdio();
+    out := stdio.stdout();
+    err := stdio.stderr();
+    args := root.args();
+    tag := root.arg(1) ?? b"missing".copy();
+    dir := root.open(".")?;
+    dir.write_file("in.txt", "hello-stream")?;
+    copied := stream_copy(&dir.read_only(), &dir.write_only(), "in.txt", "out.txt")?;
+    checked := dir.read_file("out.txt")?;
+    assert(checked.len() == copied);
+    mut denied := 0;
+    match dir.open_file("../escape.txt") { _: authority::Error => { denied += 1; }, f: authority::ReadFile => { f.close().ignore(); } }
+    match dir.create_file("../escape.txt") { _: authority::Error => { denied += 1; }, f: authority::WriteFile => { f.close().ignore(); } }
+    clk := root.clock();
+    t0 := clk.now();
+    wall := clk.unix_seconds();
+    ts := clk.now_timestamp();
+    rng := root.random();
+    rb := rng.bytes(16);
+    rv := rng.u64_below(100);
+    assert((wall > 0) && (ts.unix_seconds() > 0) && (rb.len() == 16) && (rv < 100) && (clk.elapsed_ns(&t0) >= 0));
+    out.writeln(f"argc={args.len()} tag={tag.len()} copied={copied} denied={denied}")?;
+    err.writeln("stderr-ok")?;
+}
+`);
+  const cliAsm = join(cliDir, 'strict_cli.s');
+  const cliBuild = runCompiler(['--target', target, '--forbid-ambient-host', cliAsm, cliSrc, ...standard, runtime, osRuntime], cliDir);
+  assert.equal(cliBuild.status, 0, `strict CLI compile failed\n${cliBuild.stdout}${cliBuild.stderr}`);
+  const cliExe = assemble(cliAsm, join(cliDir, 'strict_cli'), target);
+  const cliRun = execute(cliExe, ['alpha'], target, { cwd: cliDir });
+  assert.equal(cliRun.status, 0, `strict CLI run failed: ${cliRun.signal}\n${cliRun.stdout}${cliRun.stderr}`);
+  ok('strict CLI stdout matches', cliRun.stdout.toString().trim() === 'argc=2 tag=5 copied=12 denied=2', cliRun.stdout.toString());
+  ok('strict CLI stderr matches', cliRun.stderr.toString().trim() === 'stderr-ok', cliRun.stderr.toString());
+  ok('strict CLI streamed file matches', readFileSync(join(cliDir, 'out.txt'), 'utf8') === 'hello-stream', 'out.txt content');
 }
 console.log(`${target}: ${checks} authority checks passed (containment, gated round trip, typed grants, --deny/forbid-ambient-host)`);

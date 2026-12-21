@@ -33,6 +33,11 @@ a distinct nominal struct with private fields, so wrong-domain calls (such as
 | `root.process()` | `Proc` | `spawn`, `spawn_with` |
 | `root.sockets()` | `Net` | `connect`, `listen` |
 | `root.env()` | `Env` | `env_var`, `environment` |
+- `root.args()` / `root.arg(i)` (and `env.args()` / `env.arg(i)`): process command-line arguments.
+- `root.clock() -> Clock`: monotonic (`now`, `elapsed_ns`, `elapsed_ms`), wall (`unix_seconds`, `now_timestamp`), and `sleep_ms`.
+- `root.random() -> Rand`: OS entropy (`bytes`, `fill`, `u64`, `u64_below`, `rng`).
+- `root.stdio() -> Stdio` (`stdin()`, `stdout()`, `stderr()`) and direct `root.stdin()` / `root.stdout()` / `root.stderr()`.
+- Streaming linear file handles: `DirRead::open_file` / `Dir::open_file` -> `Error!ReadFile` (`read`, `read_all`, `close`) and `DirWrite::create_file` / `Dir::create_file` -> `Error!WriteFile` (`write`, `sync_data`, `sync_all`, `close`).
 
 Directory constructors return `authority::Error!DirRead` / `DirWrite` / `Dir`; an empty path is
 `EmptyRoot`, and a path escape is `Denied`, distinct from `Io(io::Error)` (`show()` describes the
@@ -166,8 +171,10 @@ skip tests or enforce capabilities.
 
 - **Not a sandbox.** The compiler rejects access to private grant fields, not arbitrary unsafe
   code or dishonest foreign declarations. `use host;` still opts a module into ambient host
-  calls. Ungated foreign calls are checked transitively; an explicit `$no_host` foreign
-  declaration is trusted. Builtins such as `println` are not `host::` references.
+  calls under `--deny-ambient-host` (use `--forbid-ambient-host` or `[package] ambient_host = "forbid"`
+  to disallow `use host;` entirely). Ungated foreign calls and ambient console builtins
+  (`print`/`println`) are checked transitively as host access; use `root.stdout()` / `root.stderr()`
+  under strict authority policies. An explicit `$no_host` foreign declaration is trusted.
 - **File checks are not atomic.** Gated operations and attenuation check path prefixes for
   symlinks using `fs::symlink_metadata`, including the grant root. This does not protect against
   hard links, failed metadata lookups or replacing a path between the check and the operation.
