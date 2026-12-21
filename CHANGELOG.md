@@ -1,5 +1,22 @@
 ## Unreleased
 
+- Unified compile-time (CTFE) and runtime expression semantics (M3):
+  - Made `**` right-associative in `ct_expr` (matching runtime: `2 ** 3 ** 2 == 512`), added
+    checked signed and narrow exponentiation in CTFE, folded untyped `**` in runtime
+    `fold_constant` (fixing chained typed `2i64 ** 3 ** 2`), and upgraded `rt_int` `**` to
+    O(log n) exponentiation by squaring.
+  - Rejected ambiguous bare unary `-` before `**` (`-2 ** 2`, `-a ** b`, `2 ** -3 ** 2`) at both
+    compile time and run time with parenthesization suggestions (`(-a) ** b` or `-(a ** b)`),
+    while preserving binary subtraction `x - a ** b`.
+  - Made compile-time `&&` and `||` short-circuit so dead branches are still type-checked and
+    CTFE-certified without triggering runtime traps (division by zero, overflow, out-of-range
+    conversions, out-of-bounds constant array indexing, or dead CTFE call execution) or fuel charges.
+  - Unified shift semantics (`<<` discards high bits past operand width; shift counts `>= width`,
+    negative, or signed-mismatched fail at both stages), preserved narrow/signed `const` types and
+    refused mixed integer types in CTFE, added integer/float literal suffixes (`u8`..`i64`, `f32`,
+    `f64`) and `-128.i8()` to CTFE, and rounded explicit `f32` compile-time arithmetic regardless
+    of outer constant type.
+
 - Consolidated unsafe safety, conditional concurrency capabilities, and strict provenance (M2):
   - Marked `mem::Device::at` `pub unsafe fn`, added bounded `mem::DeviceRegion<T>` via
     `mem::device_region` with safe checked `at`/`get`, exposed `pub unsafe fn Uninit::assume_init`,

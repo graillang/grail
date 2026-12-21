@@ -374,7 +374,7 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
 |---|---|---|
 | Postfix | `f(..)`, `x.m(..)`, `x.f`, `x[i]`, `x.*`, `?`, `base with { f: v }` | Left-to-right. `base with { ... }` copies a record with updated fields (it copies the unmodified fields; it does not apply field defaults). |
 | Unary prefix | `!`, `~`, `-`, `&`, `&mut`, `^` | `!` is logical NOT (`bool` only); `~` is bitwise complement (integers / `ops::Not`); `^` allocates a box. |
-| 10 | `**` | **Right-associative** exponentiation (`0 ** 0 == 1`). |
+| 10 | `**` | **Right-associative** exponentiation (`0 ** 0 == 1`) at both compile time and run time. Bare unary `-` before `**` (e.g., `-2 ** 2` or `-a ** b`) is rejected as ambiguous; parenthesize `(-a) ** b` or `-(a ** b)`. Binary subtraction `x - a ** b` remains `x - (a ** b)`. |
 | 9 | `*`, `/`, `%` | Left-to-right. |
 | 8 | `+`, `-` | Left-to-right. |
 | 7 | `<<`, `>>` | Left-to-right. |
@@ -1038,9 +1038,15 @@ fn main() {
 ## 9. Compile-Time Evaluation
 
 All compile-time evaluation runs in a single bounded in-process interpreter over checked Grail using
-the requested target's facts, identically in `grail check` and `grail build`. Console output is
-refused (E6113), host/unsafe/indirect calls are outside the subset (E6191), and each constant or
-compile-time expression has a fixed deterministic step budget (E6210).
+the requested target's facts, identically in `grail check` and `grail build`. Every expression
+supported at both compile time and run time shares identical semantics: right-associative checked
+`**` (signed and unsigned), refusal of bare `-a ** b`, short-circuit `&&` and `||` (dead branches
+are still type-checked and CTFE-certified without evaluating traps or consuming fuel), width-checked
+shifts (`<<` discards high bits past the operand width; shift counts `>= width` or negative fail),
+signed and narrow integer width preservation (`u8`..`u64`, `i8`..`i64` with suffixes and `-128.i8()`),
+and `f32`/`f64` rounding. Console output is refused (E6113), host/unsafe/indirect calls are outside
+the subset (E6191), and each constant or compile-time expression has a fixed deterministic step
+budget (E6210).
 
 > **Syntax note:** `@` introduces compile-time forms (`@if`, `@for`, `@assert(...)`, `@embed(...)`,
 > `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f`). `$` is reserved for declaration attributes, effects

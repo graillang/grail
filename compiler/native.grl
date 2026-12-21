@@ -1101,6 +1101,8 @@ struct C {
     // The names a closure literal created in this body writes: a call in this body may write through
     // one of them, so no fact about them outlives a call (docs/design/refinements.md).
     pv_caps: u8[][],
+    // 1 while evaluating the dead right-hand side of a short-circuited CTFE `&&` / `||`.
+    ct_dead: u64,
     // 1 while a declaration's predicate is being read (see pv_read_pred).
     pv_pred_mode: u64,
     // 1-based Func index whose predicate is being parsed in pv_read_pred (0 when not a call pred).
@@ -31915,6 +31917,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         pv_trown: u64[],
         pv_pending: Atom[],
         pv_caps: u8[][],
+        ct_dead: 0,
         pv_pred_mode: s.pv_pred_mode,
         pv_pred_func: 0,
         pv_arith_ok: s.pv_arith_ok,
@@ -36868,7 +36871,8 @@ fn interface_call(c: &mut C, contract: u64, name: &[u8]) -> Val {
 // code; it is what `comptime if`, `comptime assert`, `comptime expr` and the right-hand side of a constant evaluate.
 $copy struct CVal {
     value: u64,
-    ty: u64
+    ty: u64,
+    lit: u64
 }
 fn ct_tag_ty() -> u64 {
     return CT_TAG;
@@ -36881,7 +36885,13 @@ fn ct_is_bool(c: &mut C, ty: u64) -> bool {
     return is_bool(&mut c, ty);
 }
 fn ct_val(value: u64, ty: u64) -> CVal {
-    return CVal { value: value, ty: ty };
+    return CVal { value: value, ty: ty, lit: 0 };
+}
+fn ct_lit(value: u64, ty: u64) -> CVal {
+    return CVal { value: value, ty: ty, lit: 1 };
+}
+fn ct_mk(value: u64, ty: u64, lit: u64) -> CVal {
+    return CVal { value: value, ty: ty, lit: lit };
 }
 // A value parameter in scope named `name`: index + 1, or 0.
 fn value_param(c: &mut C, name: &[u8]) -> u64 {
@@ -36954,62 +36964,287 @@ fn ct_signed_word(c: &mut C, x: u64, ty: u64) -> u64 {
     }
     return x;
 }
-// `+ - * / %` with a signed operand, in checked i64 arithmetic (Rust's: division truncates and the
-// remainder takes the dividend's sign). The bitwise operators, shifts and `**` stay unsigned-only.
-fn ct_signed_op(c: &mut C, k: u64, lv: u64, lt: u64, rv: u64, rt: u64) -> CVal {
-    a := ct_signed_word(&mut c, lv, lt);
-    b := ct_signed_word(&mut c, rv, rt);
+// Canonicalize a 64-bit word to `(bits, signed)`: unsigned values are masked to `bits` low bits;
+// signed values are sign-extended from bit `bits - 1`.
+fn ct_canon(v: u64, bits: u64, signed: u64) -> u64 {
+    if bits >= 64 {
+        return v;
+    }
+    mask := (1 << bits) - 1;
+    low := v & mask;
+    if signed == 0 {
+        return low;
+    }
+    sign_bit := 1 << (bits - 1);
+    if (low & sign_bit) != 0 {
+        return low | (18446744073709551615 ^ mask);
+    }
+    return low;
+}
+// Whether canonical 64-bit value `v` fits in `(bits, signed)`.
+fn ct_fits_width(v: u64, bits: u64, signed: u64) -> bool {
+    if bits >= 64 {
+        return true;
+    }
+    if signed == 0 {
+        return v < (1 << bits);
+    }
+    half := 1 << (bits - 1);
+    if (v >> 63) != 0 {
+        mag := 0.wrap_sub(v);
+        return mag <= half;
+    }
+    return v < half;
+}
+// Fail with a width-specific range diagnostic for narrow integers (`u8`..`i32`) and a 64-bit
+// overflow diagnostic for `u64`/`i64`.
+fn ct_fail_overflow(c: &mut C, bits: u64, signed: u64) {
+    if bits < 64 {
+        ty := int_type(&mut c, bits, signed);
+        mut msg := copy_bytes("compile-time value does not fit in `");
+        push_bytes(&mut msg, source_type_name(&mut c, ty));
+        msg.push(96);
+        fail(&mut c, msg);
+    }
+    fail(&mut c, "compile-time integer overflow");
+}
+// Checked signed/unsigned integer multiplication matching `rt_int(42, ...)`.
+fn ct_checked_mul(c: &mut C, a: u64, b: u64, bits: u64, signed: u64) -> u64 {
+    if signed == 0 {
+        if (a != 0) && (b > 18446744073709551615 / a) {
+            if c.ct_dead != 0 { return 0; }
+            ct_fail_overflow(&mut c, bits, 0);
+        }
+        r := a * b;
+        if !ct_fits_width(r, bits, 0) {
+            if c.ct_dead != 0 { return 0; }
+            ct_fail_overflow(&mut c, bits, 0);
+        }
+        return r;
+    }
     sa := (a >> 63) != 0;
     sb := (b >> 63) != 0;
-    mut out := 0;
-    if k == 43 {
-        out = a.wrap_add(b);
-        if (sa == sb) && (((out >> 63) != 0) != sa) {
-            fail(&mut c, "compile-time integer overflow");
+    ma := if sa { 0.wrap_sub(a) } else { a };
+    mb := if sb { 0.wrap_sub(b) } else { b };
+    if (ma != 0) && (mb > 9223372036854775808 / ma) {
+        if c.ct_dead != 0 { return 0; }
+        ct_fail_overflow(&mut c, bits, 1);
+    }
+    m := ma * mb;
+    neg := sa != sb;
+    if (m > 9223372036854775808) || ((m == 9223372036854775808) && !neg) {
+        if c.ct_dead != 0 { return 0; }
+        ct_fail_overflow(&mut c, bits, 1);
+    }
+    out := if neg { 0.wrap_sub(m) } else { m };
+    if !ct_fits_width(out, bits, 1) {
+        if c.ct_dead != 0 { return 0; }
+        ct_fail_overflow(&mut c, bits, 1);
+    }
+    return out;
+}
+// Unified compile-time integer operator evaluation: exact parity with `rt_int`/`int_binary`/`binary`
+// for all signed and unsigned integer widths (`u8..u64`, `i8..i64`, and untyped `0`).
+fn ct_int_op(c: &mut C, k: u64, left: CVal, right: CVal) -> CVal {
+    lt := left.ty;
+    rt := right.ty;
+    ll := left.lit != 0;
+    rl := right.lit != 0;
+    a_raw := ct_int(&mut c, left);
+    b_raw := ct_int(&mut c, right);
+    is_shift := (k == 271) || (k == 272);
+    mut res_ty: u64 = 0;
+    mut res_lit: u64 = 0;
+    if is_shift {
+        res_ty = lt;
+        if ll && rl {
+            res_lit = 1;
         }
-    } else if k == 45 {
-        out = a.wrap_sub(b);
-        if (sa != sb) && (((out >> 63) != 0) != sa) {
-            fail(&mut c, "compile-time integer overflow");
+        r_unsigned := (rt == 0) || ((ty_kind(&mut c, rt) == 18) && (ty_mode(&mut c, rt) == 0));
+        r_ok := rl || r_unsigned || ((lt != 0) && (same_type(&mut c, lt, rt) != 0));
+        if !r_ok {
+            fail(&mut c, "compile-time shift amount must be an unsigned integer or match the shifted type");
         }
-    } else if (k == 42) || (k == 47) || (k == 37) {
-        mut ma := a;
-        if sa {
-            ma = 0.wrap_sub(a);
-        }
-        mut mb := b;
-        if sb {
-            mb = 0.wrap_sub(b);
-        }
-        mut m := 0;
-        mut neg := sa != sb;
-        if k == 42 {
-            if (ma != 0) && (mb > 9223372036854775808 / ma) {
-                fail(&mut c, "compile-time integer overflow");
-            }
-            m = ma * mb;
+    } else if ll && rl {
+        if ct_signed(&mut c, lt) || ct_signed(&mut c, rt) {
+            res_ty = int_type(&mut c, 64, 1);
         } else {
+            res_ty = 0;
+        }
+        res_lit = 1;
+    } else if ll {
+        if ct_signed(&mut c, lt) && !ct_signed(&mut c, rt) {
+            fail(&mut c, "compile-time negative literal cannot mix with an unsigned integer");
+        }
+        res_ty = rt;
+    } else if rl {
+        if ct_signed(&mut c, rt) && !ct_signed(&mut c, lt) {
+            fail(&mut c, "compile-time negative literal cannot mix with an unsigned integer");
+        }
+        res_ty = lt;
+    } else {
+        if same_type(&mut c, lt, rt) == 0 {
+            fail(&mut c, "compile-time operator cannot mix different integer types");
+        }
+        res_ty = lt;
+    }
+    mut bits: u64 = 64;
+    mut signed: u64 = 0;
+    if (res_ty != 0) && (ty_kind(&mut c, res_ty) == 18) {
+        bits = ty_arg(&mut c, res_ty);
+        signed = ty_mode(&mut c, res_ty);
+    }
+    if is_shift {
+        a_sh := if signed != 0 { ct_signed_word(&mut c, a_raw, lt) } else { a_raw };
+        if ct_signed(&mut c, rt) && ((b_raw >> 63) != 0) {
+            if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+            mut msg := copy_bytes("compile-time shift amount must be below ");
+            decimal(&mut msg, bits);
+            fail(&mut c, msg);
+        }
+        if b_raw >= bits {
+            if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+            mut msg := copy_bytes("compile-time shift amount must be below ");
+            decimal(&mut msg, bits);
+            fail(&mut c, msg);
+        }
+        if k == 271 {
+            r := ct_canon(a_sh.wrap_mul(1 << b_raw), bits, signed);
+            return ct_mk(r, res_ty, res_lit);
+        }
+        if (signed != 0) && ((a_sh >> 63) != 0) {
+            r := 0.wrap_sub(0.wrap_sub(a_sh).wrap_sub(1) >> b_raw).wrap_sub(1);
+            return ct_mk(r, res_ty, res_lit);
+        }
+        return ct_mk(a_sh >> b_raw, res_ty, res_lit);
+    }
+    mut a := a_raw;
+    mut b := b_raw;
+    if signed != 0 {
+        a = ct_signed_word(&mut c, a_raw, lt);
+        b = ct_signed_word(&mut c, b_raw, rt);
+        if (!ct_fits_width(a, bits, 1) || !ct_fits_width(b, bits, 1)) && (c.ct_dead == 0) {
+            ct_fail_overflow(&mut c, bits, 1);
+        }
+    } else if bits < 64 {
+        if (!ct_fits_width(a, bits, 0) || !ct_fits_width(b, bits, 0)) && (c.ct_dead == 0) {
+            ct_fail_overflow(&mut c, bits, 0);
+        }
+    }
+    if k == 38 {
+        return ct_mk(a & b, res_ty, res_lit);
+    }
+    if k == 124 {
+        return ct_mk(a | b, res_ty, res_lit);
+    }
+    if k == 94 {
+        return ct_mk(a ^ b, res_ty, res_lit);
+    }
+    if k == 43 {
+        if signed != 0 {
+            sa := (a >> 63) != 0;
+            sb := (b >> 63) != 0;
+            out := a.wrap_add(b);
+            if ((sa == sb) && (((out >> 63) != 0) != sa)) || !ct_fits_width(out, bits, 1) {
+                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                ct_fail_overflow(&mut c, bits, 1);
+            }
+            return ct_mk(out, res_ty, res_lit);
+        }
+        out := a.wrap_add(b);
+        if (out < a) || !ct_fits_width(out, bits, 0) {
+            if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+            ct_fail_overflow(&mut c, bits, 0);
+        }
+        return ct_mk(out, res_ty, res_lit);
+    }
+    if k == 45 {
+        if signed != 0 {
+            sa := (a >> 63) != 0;
+            sb := (b >> 63) != 0;
+            out := a.wrap_sub(b);
+            if ((sa != sb) && (((out >> 63) != 0) != sa)) || !ct_fits_width(out, bits, 1) {
+                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                ct_fail_overflow(&mut c, bits, 1);
+            }
+            return ct_mk(out, res_ty, res_lit);
+        }
+        if b > a {
+            if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+            fail(&mut c, "compile-time integer underflow: constants are unsigned");
+        }
+        return ct_mk(a - b, res_ty, res_lit);
+    }
+    if k == 42 {
+        return ct_mk(ct_checked_mul(&mut c, a, b, bits, signed), res_ty, res_lit);
+    }
+    if (k == 47) || (k == 37) {
+        if signed != 0 {
+            sa := (a >> 63) != 0;
+            sb := (b >> 63) != 0;
+            ma := if sa { 0.wrap_sub(a) } else { a };
+            mb := if sb { 0.wrap_sub(b) } else { b };
             if mb == 0 {
+                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
                 fail(&mut c, "compile-time division by zero");
             }
+            mut m: u64 = 0;
+            mut neg := false;
             if k == 47 {
                 m = ma / mb;
+                neg = sa != sb;
             } else {
                 m = ma % mb;
                 neg = sa;
             }
+            if (m > 9223372036854775808) || ((m == 9223372036854775808) && !neg) {
+                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                ct_fail_overflow(&mut c, bits, 1);
+            }
+            out := if neg { 0.wrap_sub(m) } else { m };
+            if (k == 47) && !ct_fits_width(out, bits, 1) {
+                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                ct_fail_overflow(&mut c, bits, 1);
+            }
+            return ct_mk(out, res_ty, res_lit);
         }
-        if (m > 9223372036854775808) || ((m == 9223372036854775808) && !neg) {
-            fail(&mut c, "compile-time integer overflow");
+        if b == 0 {
+            if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+            fail(&mut c, "compile-time division by zero");
         }
-        out = m;
-        if neg {
-            out = 0.wrap_sub(m);
+        if k == 47 {
+            return ct_mk(a / b, res_ty, res_lit);
         }
-    } else {
-        fail(&mut c, "on a negative compile-time integer only + - * / % and the comparisons apply");
+        return ct_mk(a % b, res_ty, res_lit);
     }
-    return ct_val(out, int_type(&mut c, 64, 1));
+    if k == 267 {
+        if signed != 0 {
+            if (b >> 63) != 0 {
+                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                fail(&mut c, "compile-time exponent cannot be negative");
+            }
+        }
+        if c.ct_dead != 0 {
+            return ct_mk(0, res_ty, res_lit);
+        }
+        // Checked exponentiation by squaring (matches `rt_pow` and `rt_int(267, ...)`).
+        mut factor := a;
+        mut power := b;
+        mut result: u64 = 1;
+        while power != 0 {
+            ct_charge(&mut c, 1);
+            if (power & 1) != 0 {
+                result = ct_checked_mul(&mut c, result, factor, bits, signed);
+            }
+            power = power >> 1;
+            if power != 0 {
+                factor = ct_checked_mul(&mut c, factor, factor, bits, signed);
+            }
+        }
+        return ct_mk(result, res_ty, res_lit);
+    }
+    fail(&mut c, "unsupported compile-time integer operator");
+    return ct_mk(0, res_ty, res_lit);
 }
 fn ct_int(c: &mut C, v: CVal) -> u64 {
     if (v.ty == ct_tag_ty()) || ct_is_bool(&mut c, v.ty) || is_float(&mut c, v.ty) {
@@ -37036,18 +37271,26 @@ fn ct_float_pair(c: &mut C, l: &CVal, r: &CVal, what: &[u8]) -> f64[] {
     if !ct_float_ty(&mut c, l.ty) || !ct_float_ty(&mut c, r.ty) {
         fail(&mut c, what);
     }
+    mut lx := f64::from_bits(l.value);
+    mut rx := f64::from_bits(r.value);
     if same_type(&mut c, l.ty, r.ty) == 0 {
-        fail(&mut c, "a compile-time expression cannot mix f32 and f64: give the other precision's value a name of its own");
+        if is_f32(&mut c, l.ty) && (r.lit != 0) {
+            rx = rx.f32().f64();
+        } else if is_f32(&mut c, r.ty) && (l.lit != 0) {
+            lx = lx.f32().f64();
+        } else {
+            fail(&mut c, "a compile-time expression cannot mix f32 and f64: give the other precision's value a name of its own");
+        }
     }
     mut out := f64[];
-    out.push(f64::from_bits(l.value));
-    out.push(f64::from_bits(r.value));
+    out.push(lx);
+    out.push(rx);
     return out;
 }
-// A folded float's bits, rounded to the precision it folds at (c.ct_fp): a constant declared `f32`
-// folds as f32 arithmetic, to nearest even after every step.
-fn ct_round_bits(c: &mut C, x: f64) -> u64 {
-    if c.ct_fp == 24 {
+// A folded float's bits, rounded to the precision it folds at (`c.ct_fp` or explicit `f32` type):
+// an `f32` operation folds as f32 arithmetic, to nearest even after every step.
+fn ct_round_bits(c: &mut C, x: f64, ty: u64) -> u64 {
+    if (c.ct_fp == 24) || is_f32(&mut c, ty) {
         return x.f32().f64().canonical_bits();
     }
     return x.canonical_bits();
@@ -37240,8 +37483,21 @@ fn ct_operand(c: &mut C) -> CVal {
     if k == 2 {
         t := tok_text(&mut c, here);
         v := literal_value(&mut c, t);
+        num_end := c.toks[here].end;
         advance(&mut c);
-        return ct_val(v, 0);
+        if (kind(&mut c) == 1) && (c.pos < c.toks.len()) && (c.toks[c.pos].start == num_end) {
+            suffix := tok_text(&mut c, c.pos);
+            named := int_name(suffix);
+            if named != 0 {
+                ty := int_type_named(&mut c, named);
+                if (c.ct_dead == 0) && (literal_fits(&mut c, ty, v, 0) == 0) {
+                    fail(&mut c, literal_range_msg_v(&mut c, ty, v, 0));
+                }
+                advance(&mut c);
+                return ct_val(v, ty);
+            }
+        }
+        return ct_lit(v, 0);
     }
     if k == 6 {
         v := byte_literal(&mut c, here);
@@ -37254,18 +37510,30 @@ fn ct_operand(c: &mut C) -> CVal {
         if 127 < v {
             return ct_val(v, char_type(&mut c));
         }
-        return ct_val(v, 0);
+        return ct_lit(v, 0);
     }
     if k == 5 {
-        // A float literal is rounded from its decimal text at the precision being folded.
+        // A float literal is rounded from its decimal text at its suffix precision or `c.ct_fp`.
         t := tok_text(&mut c, here);
-        bits := float_bits_p(&mut c, t, c.ct_fp);
+        flt_end := c.toks[here].end;
         advance(&mut c);
+        if (kind(&mut c) == 1) && (c.pos < c.toks.len()) && (c.toks[c.pos].start == flt_end) {
+            suffix := tok_text(&mut c, c.pos);
+            if same(suffix, "f32") {
+                advance(&mut c);
+                return ct_val(float_bits_p(&mut c, t, 24), f32_type(&mut c));
+            }
+            if same(suffix, "f64") {
+                advance(&mut c);
+                return ct_val(float_bits_p(&mut c, t, 53), float_type(&mut c));
+            }
+        }
+        bits := float_bits_p(&mut c, t, c.ct_fp);
         mut ty := float_type(&mut c);
         if c.ct_fp == 24 {
             ty = f32_type(&mut c);
         }
-        return ct_val(bits, ty);
+        return ct_lit(bits, ty);
     }
     if is(&mut c, "true") || is(&mut c, "false") {
         v := is(&mut c, "true").u64();
@@ -37297,24 +37565,67 @@ fn ct_operand(c: &mut C) -> CVal {
         return ct_val(a ^ mask, vty);
     }
     if eat(&mut c, "-") {
-        // A float flips its sign bit. An integer becomes a signed 64-bit value (two's complement,
-        // typed `i64`), which the constant's own type range-checks at the end: `i32(-5)`, `-3 * 4`.
+        // `-128i8`: suffixed negative literal checked at its exact signed width.
+        if (kind(&mut c) == 2) && (kind_at(&mut c, c.pos + 1) == 1)
+            && (c.pos + 1 < c.toks.len()) && (c.toks[c.pos].end == c.toks[c.pos + 1].start) {
+            suffix := tok_text(&mut c, c.pos + 1);
+            named := int_name(suffix);
+            if named != 0 {
+                ty := int_type_named(&mut c, named);
+                if ty_mode(&mut c, ty) == 0 {
+                    fail(&mut c, "unary minus needs a signed integer");
+                }
+                v := literal_value(&mut c, tok_text(&mut c, c.pos));
+                if (c.ct_dead == 0) && (literal_fits(&mut c, ty, v, 1) == 0) {
+                    fail(&mut c, literal_range_msg_v(&mut c, ty, v, 1));
+                }
+                advance(&mut c);
+                advance(&mut c);
+                return ct_val(0.wrap_sub(v), ty);
+            }
+        }
+        // `-128.i8()`: a conversion method converts the negative literal (matching runtime `primary`).
+        if (kind(&mut c) == 2) && (kind_at(&mut c, c.pos + 1) == 46)
+            && (kind_at(&mut c, c.pos + 2) == 1) && is_at(&mut c, c.pos + 3, "(") && is_at(&mut c, c.pos + 4, ")")
+            && (ct_int_conversion(tok_text(&mut c, c.pos + 2)) != 0) {
+            v := literal_value(&mut c, tok_text(&mut c, c.pos));
+            ty := int_type(&mut c, 64, 1);
+            if (c.ct_dead == 0) && (literal_fits(&mut c, ty, v, 1) == 0) {
+                fail(&mut c, literal_range_msg_v(&mut c, ty, v, 1));
+            }
+            advance(&mut c);
+            return ct_lit(0.wrap_sub(v), ty);
+        }
+        // A float flips its sign bit. A typed signed integer preserves its width (checking overflow);
+        // an untyped literal becomes `i64` (preserving `lit` so it adopts a signed context).
         v := ct_primary(&mut c);
         if ct_float_ty(&mut c, v.ty) {
-            return ct_val(v.value ^ 9223372036854775808, v.ty);
+            return ct_mk(v.value ^ 9223372036854775808, v.ty, v.lit);
         }
         vty := v.ty;
         a := ct_int(&mut c, v);
-        if ct_signed(&mut c, vty) && ((a >> 63) != 0) {
-            if a == 9223372036854775808 {
-                fail(&mut c, "compile-time integer overflow");
-            }
-            return ct_val(0.wrap_sub(a), int_type(&mut c, 64, 1));
+        if !ct_signed(&mut c, vty) && ((vty != 0) || (v.lit == 0)) {
+            fail(&mut c, "unary minus needs a signed integer");
         }
-        if a > 9223372036854775808 {
+        mut out_ty := int_type(&mut c, 64, 1);
+        mut bits: u64 = 64;
+        if ct_signed(&mut c, vty) {
+            out_ty = vty;
+            bits = ty_arg(&mut c, vty);
+        }
+        if ct_signed(&mut c, vty) && ((a >> 63) != 0) {
+            out := 0.wrap_sub(a);
+            if (a == 9223372036854775808) || !ct_fits_width(out, bits, 1) {
+                if c.ct_dead != 0 { return ct_mk(0, out_ty, v.lit); }
+                ct_fail_overflow(&mut c, bits, 1);
+            }
+            return ct_mk(out, out_ty, v.lit);
+        }
+        if (a > 9223372036854775808) || !ct_fits_width(0.wrap_sub(a), bits, 1) {
+            if c.ct_dead != 0 { return ct_mk(0, out_ty, v.lit); }
             fail(&mut c, "compile-time integer overflow: a negative value must fit in i64");
         }
-        return ct_val(0.wrap_sub(a), int_type(&mut c, 64, 1));
+        return ct_mk(0.wrap_sub(a), out_ty, v.lit);
     }
     if eat(&mut c, ".") {
         name := ident(&mut c);
@@ -37456,6 +37767,7 @@ fn ct_operand(c: &mut C) -> CVal {
                     mut cur_ty := base_type(&mut c, ty);
                     mut cur_off := 0;
                     mut in_arr := false;
+                    mut oob := false;
                     ct_bytes := c.constants[i].text.copy();
                     while is(&mut c, ".") || is(&mut c, "[") {
                         if eat(&mut c, ".") {
@@ -37480,11 +37792,16 @@ fn ct_operand(c: &mut C) -> CVal {
                             idx_v := ct_expr(&mut c, 0);
                             expect(&mut c, "]");
                             alen := array_len(&mut c, cur_ty);
-                            if idx_v.value >= alen {
-                                fail(&mut c, "constant array index out of bounds");
-                            }
                             elem := array_elem(&mut c, cur_ty);
-                            cur_off = cur_off + idx_v.value * array_elem_bytes(&mut c, elem);
+                            if idx_v.value >= alen {
+                                if c.ct_dead != 0 {
+                                    oob = true;
+                                } else {
+                                    fail(&mut c, "constant array index out of bounds");
+                                }
+                            } else {
+                                cur_off = cur_off + idx_v.value * array_elem_bytes(&mut c, elem);
+                            }
                             cur_ty = base_type(&mut c, elem);
                             in_arr = true;
                         }
@@ -37492,6 +37809,15 @@ fn ct_operand(c: &mut C) -> CVal {
                     if ct_is_const_aggregate(&mut c, cur_ty) {
                         c.pos = here;
                         fail(&mut c, "expected a scalar constant value here (access a field or index the array)");
+                    }
+                    if oob {
+                        if ct_is_bool(&mut c, cur_ty) {
+                            return ct_val(0, bt);
+                        }
+                        if is_float(&mut c, cur_ty) || ((cur_ty != 0) && (ty_kind(&mut c, cur_ty) == 18)) {
+                            return ct_val(0, cur_ty);
+                        }
+                        return ct_val(0, 0);
                     }
                     if is_float(&mut c, cur_ty) {
                         if is_f32(&mut c, cur_ty) {
@@ -37515,8 +37841,8 @@ fn ct_operand(c: &mut C) -> CVal {
                             raw_v = raw_v | (18446744073709551615 ^ mask);
                         }
                     }
-                    if (ty_kind(&mut c, cur_ty) == 18) && (ty_mode(&mut c, cur_ty) != 0) && ((raw_v >> 63) != 0) {
-                        return ct_val(raw_v, int_type(&mut c, 64, 1));
+                    if (cur_ty != 0) && (ty_kind(&mut c, cur_ty) == 18) {
+                        return ct_val(raw_v, cur_ty);
                     }
                     return ct_val(raw_v, 0);
                 }
@@ -37541,8 +37867,8 @@ fn ct_operand(c: &mut C) -> CVal {
                             if ct_is_bool(&mut c, under) {
                                 return ct_val(value, bt);
                             }
-                            if (under != 0) && (ty_kind(&mut c, under) == 18) && (ty_mode(&mut c, under) != 0) && ((value >> 63) != 0) {
-                                return ct_val(value, int_type(&mut c, 64, 1));
+                            if (under != 0) && (ty_kind(&mut c, under) == 18) {
+                                return ct_val(value, under);
                             }
                             return ct_val(value, 0);
                         }
@@ -37555,8 +37881,8 @@ fn ct_operand(c: &mut C) -> CVal {
                 if ct_is_bool(&mut c, ty) {
                     return ct_val(value, bt);
                 }
-                if (ty != 0) && (ty_kind(&mut c, ty) == 18) && (ty_mode(&mut c, ty) != 0) && ((value >> 63) != 0) {
-                    return ct_val(value, int_type(&mut c, 64, 1));
+                if (ty != 0) && (ty_kind(&mut c, ty) == 18) {
+                    return ct_val(value, ty);
                 }
                 return ct_val(value, 0);
             }
@@ -37644,7 +37970,7 @@ fn ct_value_fits(c: &mut C, v: CVal, ty: u64, at: u64) {
         magnitude = 0.wrap_sub(v.value);
         below_zero = 1;
     }
-    if literal_fits(&mut c, ty, magnitude, below_zero) == 0 {
+    if (c.ct_dead == 0) && (literal_fits(&mut c, ty, magnitude, below_zero) == 0) {
         c.pos = at;
         mut msg := copy_bytes("compile-time value does not fit in `");
         push_bytes(&mut msg, source_type_name(&mut c, ty));
@@ -37691,6 +38017,9 @@ fn ct_int_convert(c: &mut C, inner: CVal, conv_name: &[u8]) -> CVal {
         fits = false;
     }
     if !fits {
+        if c.ct_dead != 0 {
+            return ct_val(0, int_type(&mut c, bits, signed));
+        }
         mut msg := copy_bytes("compile-time value does not fit in `");
         push_bytes(&mut msg, conv_name);
         msg.push(96);
@@ -37699,6 +38028,7 @@ fn ct_int_convert(c: &mut C, inner: CVal, conv_name: &[u8]) -> CVal {
     return ct_val(v, int_type(&mut c, bits, signed));
 }
 fn ct_expr(c: &mut C, min: u64) -> CVal {
+    lstart := c.pos;
     mut left := ct_primary(&mut c);
     bt := bool_type(&mut c);
     while true {
@@ -37721,11 +38051,33 @@ fn ct_expr(c: &mut C, min: u64) -> CVal {
         if (p == 0) || (p <= min) {
             break;
         }
+        if (k == 267) && (kind_at(&mut c, lstart) == 45) {
+            diag_help(&mut c, "parenthesize explicitly: `(-a) ** b` to raise the negated base, or `-(a ** b)` to negate the power");
+            fail(&mut c, "ambiguous unary `-` before `**`: parenthesize `(-a) ** b` or `-(a ** b)`");
+        }
         advance(&mut c);
         if joined {
             advance(&mut c);
         }
-        right := ct_expr(&mut c, p);
+        if (k == 274) || (k == 273) {
+            a := ct_bool(&mut c, left, "|| and && need bools");
+            short := ((k == 273) && (a == 0)) || ((k == 274) && (a != 0));
+            old_dead := c.ct_dead;
+            if short {
+                c.ct_dead = 1;
+            }
+            right := ct_expr(&mut c, p);
+            c.ct_dead = old_dead;
+            b := ct_bool(&mut c, right, "|| and && need bools");
+            if short {
+                left = ct_val(a, bt);
+            } else {
+                left = ct_val(b, bt);
+            }
+            continue;
+        }
+        next_min := if k == 267 { p - 1 } else { p };
+        right := ct_expr(&mut c, next_min);
         if (is_type_id(left.ty) && ((left.ty == 2) || (left.ty == 3) || (ty_kind(&mut c, left.ty) == 6) || (ty_kind(&mut c, left.ty) == 8)))
             || (is_type_id(right.ty) && ((right.ty == 2) || (right.ty == 3) || (ty_kind(&mut c, right.ty) == 6) || (ty_kind(&mut c, right.ty) == 8))) {
             ct_refuse(&mut c);
@@ -37740,16 +38092,6 @@ fn ct_expr(c: &mut C, min: u64) -> CVal {
                 continue;
             }
             fail(&mut c, "a distinct value has no arithmetic or ordering at compile time: unwrap it with `.inner()`");
-        }
-        if (k == 274) || (k == 273) {
-            a := ct_bool(&mut c, left, "|| and && need bools");
-            b := ct_bool(&mut c, right, "|| and && need bools");
-            if k == 274 {
-                left = ct_val(((a != 0) || (b != 0)).u64(), bt);
-            } else {
-                left = ct_val(((a != 0) && (b != 0)).u64(), bt);
-            }
-            continue;
         }
         if is_comparison(k) {
             if (left.ty == ct_tag_ty()) != (right.ty == ct_tag_ty()) {
@@ -37816,73 +38158,12 @@ fn ct_expr(c: &mut C, min: u64) -> CVal {
             if k == 45 { f = x - y; }
             if k == 42 { f = x * y; }
             if k == 47 { f = x / y; }
-            left = ct_val(ct_round_bits(&mut c, f), left.ty);
+            fty := if is_f32(&mut c, left.ty) || is_f32(&mut c, right.ty) { f32_type(&mut c) } else { left.ty };
+            flit := if (left.lit != 0) && (right.lit != 0) { 1 } else { 0 };
+            left = ct_mk(ct_round_bits(&mut c, f, fty), fty, flit);
             continue;
         }
-        lt := left.ty;
-        rt := right.ty;
-        if ct_signed(&mut c, lt) || ct_signed(&mut c, rt) {
-            left = ct_signed_op(&mut c, k, left.value, lt, right.value, rt);
-            continue;
-        }
-        a := ct_int(&mut c, left);
-        b := ct_int(&mut c, right);
-        mut r: u64 = 0;
-        if k == 38 { r = a & b; }
-        if k == 124 { r = a | b; }
-        if k == 94 { r = a ^ b; }
-        if (k == 271) || (k == 272) {
-            if 63 < b {
-                fail(&mut c, "compile-time shift amount must be below 64");
-            }
-            if k == 271 {
-                r = a << b;
-                if (r >> b) != a {
-                    fail(&mut c, "compile-time integer overflow");
-                }
-            } else {
-                r = a >> b;
-            }
-        }
-        if k == 43 {
-            r = a.wrap_add(b);
-            if r < a {
-                fail(&mut c, "compile-time integer overflow");
-            }
-        }
-        if k == 45 {
-            if b > a {
-                fail(&mut c, "compile-time integer underflow: constants are unsigned");
-            }
-            r = a - b;
-        }
-        if k == 42 {
-            if (a != 0) && (b > 18446744073709551615 / a) {
-                fail(&mut c, "compile-time integer overflow");
-            }
-            r = a * b;
-        }
-        if (k == 47) || (k == 37) {
-            if b == 0 {
-                fail(&mut c, "compile-time division by zero");
-            }
-            if k == 47 {
-                r = a / b;
-            } else {
-                r = a % b;
-            }
-        }
-        if k == 267 {
-            r = 1;
-            ct_charge(&mut c, b);
-            for i in b {
-                if (a != 0) && (r > 18446744073709551615 / a) {
-                    fail(&mut c, "compile-time integer overflow");
-                }
-                r = r * a;
-            }
-        }
-        left = ct_val(r, 0);
+        left = ct_int_op(&mut c, k, left, right);
     }
     return left;
 }
@@ -38208,6 +38489,9 @@ fn ct_refuse(c: &mut C) {
 // Each evaluation root (a constant, an `@f()` in a body) has the compile-time budget to itself, so
 // what it may do does not depend on what else this process evaluated first.
 fn ct_charge(c: &mut C, n: u64) {
+    if c.ct_dead != 0 {
+        return;
+    }
     if c.ct.fuel < n {
         mut who := ab_body_name(&mut c);
         if c.ct.roots.len() != 0 {
@@ -38545,6 +38829,9 @@ fn ct_call(c: &mut C) -> CVal {
         ret = bind_types(&mut c, ret, &map);
     }
     ct_certify(&mut c, f, &map);
+    if c.ct_dead != 0 {
+        return ct_val(0, ret);
+    }
     mut key := ct_memo_key(&mut c, f, &map, &args, ret);
     mut slot := 0;
     if key.len() != 0 {
@@ -38753,15 +39040,7 @@ fn ct_block(c: &mut C, tail: bool) -> CVal {
             mut v := ct_expr(&mut c, 0);
             if plus || minus {
                 if !integer(&mut c, ty) || !integer(&mut c, v.ty) { ct_refuse(&mut c); }
-                if ct_signed(&mut c, ty) {
-                    v = ct_signed_op(&mut c, 45 - 2 * plus.u64(), lhs, ty, v.value, v.ty);
-                } else if plus && (lhs.wrap_add(v.value) >= lhs) {
-                    v = ct_val(lhs + v.value, 0);
-                } else if minus && (lhs >= v.value) {
-                    v = ct_val(lhs - v.value, 0);
-                } else {
-                    fail(&mut c, "compile-time integer overflow");
-                }
+                v = ct_int_op(&mut c, 45 - 2 * plus.u64(), ct_val(lhs, ty), v);
             }
             result := ct_typed(&mut c, v, ty);
             c.ct.locals[local - 1] = result;
@@ -77878,6 +78157,10 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 continue;
                             }
                             // The left operand, [lstart, here), is a known constant (kn_start).
+                            if (k == 267) && (c.raw == 0) && (kind_at(&mut c, lstart) == 45) {
+                                diag_help(&mut c, "parenthesize explicitly: `(-a) ** b` to raise the negated base, or `-(a ** b)` to negate the power");
+                                fail(&mut c, "ambiguous unary `-` before `**`: parenthesize `(-a) ** b` or `-(a ** b)`");
+                            }
                             lknown := (c.kn_end == c.pos) && (c.kn_start == lstart);
                             lkv := c.kn_value;
                             llit_v := left_lit;
@@ -80273,9 +80556,7 @@ fn fold_constant(k: u64, a: u64, b: u64) -> u64[] {
         return u64[1, a % b];
     }
     if (k == 271) && (b < 64) {
-        if a <= (18446744073709551615 >> b) {
-            return u64[1, a << b];
-        }
+        return u64[1, a << b];
     }
     if (k == 272) && (b < 64) {
         return u64[1, a >> b];
@@ -80288,6 +80569,32 @@ fn fold_constant(k: u64, a: u64, b: u64) -> u64[] {
     }
     if k == 94 {
         return u64[1, a ^ b];
+    }
+    if k == 267 {
+        mut factor := a;
+        mut power := b;
+        mut result: u64 = 1;
+        mut ok := true;
+        while power != 0 {
+            if (power & 1) != 0 {
+                if (factor != 0) && (result > 18446744073709551615 / factor) {
+                    ok = false;
+                    break;
+                }
+                result = result * factor;
+            }
+            power = power >> 1;
+            if power != 0 {
+                if (factor != 0) && (factor > 18446744073709551615 / factor) {
+                    ok = false;
+                    break;
+                }
+                factor = factor * factor;
+            }
+        }
+        if ok {
+            return u64[1, result];
+        }
     }
     return u64[0, 0];
 }
@@ -95987,6 +96294,7 @@ pub fn main() -> u64 {
         pv_trown: u64[],
         pv_pending: Atom[],
         pv_caps: u8[][],
+        ct_dead: 0,
         pv_pred_mode: 0,
         pv_pred_func: 0,
         pv_arith_ok: 0,
