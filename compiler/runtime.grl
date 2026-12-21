@@ -216,8 +216,21 @@ pub fn rt_trap_site(kind: u64, a: u64, b: u64, site: u64) -> u64 {
     }
     return rt_fail(kind, a, b);
 }
+// Process-wide trap policy: 0 = contain worker traps (B5a), 1 = abort process on any trap.
+// Stored at rt_state + 3880 by the entry stub when built with `--trap-policy=abort` or
+// `[package] trap_policy = "abort"`.
+fn rt_trap_policy_word() -> u64 {
+    return raw_state() + 3880;
+}
+// Total mutexes poisoned by contained worker failures across the process (rt_state + 3888).
+fn rt_poisoned_word() -> u64 {
+    return raw_state() + 3888;
+}
 // The execution whose failure this call may contain, or 0.
 fn rt_containable() -> u64 {
+    if raw_load(rt_trap_policy_word()) == 1 {
+        return 0;
+    }
     t := rt_current();
     if t == 0 {
         // A dedicated thread (lib/thread.grl) is not a task, but its closure runs on a stack the
@@ -625,6 +638,8 @@ fn rt_report_die(msg: u64, site: u64) -> u64 {
 // (No function on the failure path takes more than six parameters: a seventh is passed in an
 // allocated record, and this path allocates nothing.)
 fn rt_contain_site(t: u64, kind: u64, a: u64, b: u64, site: u64, msg: u64) -> u64 {
+    raw_store(t + 200, 0);
+    raw_store(t + 208, 0);
     raw_store(t + 232, 0);
     return rt_contain_joined(t, kind, a, b, site, msg);
 }
@@ -730,6 +745,8 @@ fn rt_borrow_drain(owner: u64) -> u64 {
     return 0;
 }
 fn rt_contain_tail(t: u64) -> u64 {
+    prev_stacks := raw_load(t + 200);
+    prev_poisoned := raw_load(t + 208);
     held := rt_waiter_peek();
     mut site := raw_load(t + 184);
     if (site & 1) == 1 {
@@ -738,9 +755,15 @@ fn rt_contain_tail(t: u64) -> u64 {
     // Poisoned before the drain, so a borrower waiting for one of these locks fails instead of
     // waiting for good; released only after it, so no one reaches the payload while a borrower
     // still runs (rt_held_poison).
+    mut own_poisoned := 0;
     if held != 0 {
-        rt_held_poison(held, site);
+        own_poisoned = rt_held_poison(held, site);
+        if own_poisoned != 0 {
+            raw_atomic_fetch_add(rt_poisoned_word(), own_poisoned);
+        }
     }
+    raw_store(t + 200, prev_stacks + 1);
+    raw_store(t + 208, prev_poisoned + own_poisoned);
     rt_borrow_drain(t);
     rt_contained_note();
     raw_store(t + 144, 1);
@@ -2652,6 +2675,12 @@ fn rt_leak_exit() -> u64 {
         n = rt_fail_put(buf, n, b" (");
         n = rt_fail_num(buf, n, failures + extra);
         n = rt_fail_put(buf, n, b" stacks discarded)");
+    }
+    poisoned := raw_load(rt_poisoned_word());
+    if poisoned != 0 {
+        n = rt_fail_put(buf, n, b", ");
+        n = rt_fail_num(buf, n, poisoned);
+        n = rt_fail_put(buf, n, b" lock(s) poisoned");
     }
     n = rt_fail_put(buf, n, b"; the owners of a discarded stack are not released\n");
     rt_write_all_low(2, buf, n);
@@ -4946,6 +4975,7 @@ fn rt_holds_any() -> u64 {
 // one gets the payload before the borrowers are done (rt_held_settle releases it). It never
 // allocates and never parks.
 fn rt_held_poison(b: u64, site: u64) -> u64 {
+    mut poisoned := 0;
     mut e := raw_load(b + 32);
     while e != 0 {
         if raw_load(e + 32) == 1 {
@@ -4955,6 +4985,7 @@ fn rt_held_poison(b: u64, site: u64) -> u64 {
             }
             // Poisoned, and nobody is owed the lock any more: every waiter leaves the queue.
             rt_q_flags(e, 8, 4);
+            poisoned += 1;
             while true {
                 w := rt_q_pop(e);
                 if w == 0 {
@@ -4966,7 +4997,7 @@ fn rt_held_poison(b: u64, site: u64) -> u64 {
         }
         e = raw_load(e + 16);
     }
-    return 0;
+    return poisoned;
 }
 // `site` is the failing statement's site-table entry, or 0. It never allocates and never parks; it
 // frees the nodes it settles, and each release takes a queue lock (a bounded spin) and wakes.
@@ -6142,23 +6173,31 @@ fn f_host_thread_release(rec: u64) -> u64 {
     rt_free(rec);
     return 0;
 }
-// A failed thread's `{kind, message, site}`, the record a failed task's try_join carries.
+// A failed thread's `{kind, message, site, abandoned_stacks, poisoned_locks}`, the record a failed task's try_join carries.
 fn f_host_thread_failure(rec: u64) -> u64 {
     kind := raw_load(rec + 160);
+    mut stacks := raw_load(rec + 200);
+    if stacks == 0 { stacks = 1; }
+    poisoned := raw_load(rec + 208);
     msg := rt_task_message(rec);
     site := rt_task_site(rec);
-    out := rt_alloc(24);
+    out := rt_alloc(40);
     raw_store(out, kind);
     raw_store(out + 8, msg);
     raw_store(out + 16, site);
+    raw_store(out + 24, stacks);
+    raw_store(out + 32, poisoned);
     return out;
 }
 // A failed scoped thread's failure, raised here; the record stays for its scope to release.
 fn f_host_thread_reraise(rec: u64) -> u64 {
     kind := raw_load(rec + 160);
+    mut stacks := raw_load(rec + 200);
+    if stacks == 0 { stacks = 1; }
+    poisoned := raw_load(rec + 208);
     msg := rt_task_message(rec);
     site := rt_task_site(rec);
-    return rt_fail_text(kind, msg, site);
+    return rt_fail_text_with(kind, msg, site, stacks, poisoned);
 }
 // A failed thread's two failure texts, dropped (a sibling of the failure a scope re-raises).
 fn f_host_thread_forget_failure(rec: u64) -> u64 {
@@ -6170,10 +6209,26 @@ fn f_host_thread_forget_failure(rec: u64) -> u64 {
 // that already has its texts - contained by an enclosing task or thread, fatal on the main thread.
 fn f_host_thread_refail(rec: u64) -> u64 {
     kind := raw_load(rec + 160);
+    mut stacks := raw_load(rec + 200);
+    if stacks == 0 { stacks = 1; }
+    poisoned := raw_load(rec + 208);
     msg := rt_task_message(rec);
     site := rt_task_site(rec);
     f_host_thread_release(rec);
-    return rt_fail_text(kind, msg, site);
+    return rt_fail_text_with(kind, msg, site, stacks, poisoned);
+}
+// Honest process-wide containment accounting (lib/task.grl).
+fn f_host_contained_failures() -> u64 {
+    return rt_contained();
+}
+fn f_host_abandoned_stacks() -> u64 {
+    return rt_contained().wrap_add(raw_load(rt_discarded_word()));
+}
+fn f_host_poisoned_locks() -> u64 {
+    return raw_load(rt_poisoned_word());
+}
+fn f_host_live_allocations() -> u64 {
+    return rt_live();
 }
 // Whether the caller is a thread in the sense of lib/thread.grl - the main thread or a dedicated
 // one - and not a task or a runtime worker, which may not hold a thread::Ctx.
@@ -6767,7 +6822,9 @@ fn rt_job_finished(j: u64) -> u64 {
 // would build them, and the shared failure record loses this joiner's reference.
 fn rt_job_outcome(j: u64) -> u64 {
     rt_region_enter();
-    rt_job_await(j, rt_current());
+    // Never run `j` inline on the caller's stack: `try_join` promises containment even when
+    // called from `main` (which has no containable green stack) before a worker steals `j`.
+    rt_job_await_stolen(j, rt_current());
     rt_region_leave();
     r := raw_load(j + 40);
     f := raw_load(j + 80);
@@ -6781,6 +6838,9 @@ fn rt_job_outcome(j: u64) -> u64 {
     site_at := raw_load(f + 24);
     msg_at := raw_load(f + 32);
     mut joined := raw_load(f + 56);
+    mut stacks := raw_load(f + 64);
+    if stacks == 0 { stacks = 1; }
+    poisoned := raw_load(f + 72);
     mut msg := 0;
     if msg_at != 0 {
         msg = rt_new();
@@ -6810,10 +6870,12 @@ fn rt_job_outcome(j: u64) -> u64 {
     if raw_atomic_fetch_sub(f + 40, 1) == 1 {
         rt_job_failure_release(f);
     }
-    rec := rt_alloc(24);
+    rec := rt_alloc(40);
     raw_store(rec, kind);
     raw_store(rec + 8, msg);
     raw_store(rec + 16, site);
+    raw_store(rec + 24, stacks);
+    raw_store(rec + 32, poisoned);
     return rt_enum(1, rec);
 }
 // `parallel_with(first, second, combine)`, which is pool::join: `first` is forked as a job and
@@ -8875,6 +8937,9 @@ fn rt_job_join(r: u64, t: u64) -> u64 {
 // The stack whose failure is handled here, or 0: a green task or runner that is inside a parallel
 // region (its stack list is not empty). Anything else fails as it always has.
 fn rt_job_failing() -> u64 {
+    if raw_load(rt_trap_policy_word()) == 1 {
+        return 0;
+    }
     t := rt_current();
     if t == 0 {
         return 0;
@@ -8900,12 +8965,16 @@ fn rt_job_failing() -> u64 {
 // uses the record's scratch words, the last of which then says "no join site known yet").
 fn rt_job_fail_here(t: u64, kind: u64, a: u64, b: u64, msg: u64) -> u64 {
     site := rt_site_here(t + 200) & 18446744073709551614;
+    raw_store(t + 200, 0);
+    raw_store(t + 208, 0);
     raw_store(t + 232, 0);
     return rt_job_fail(t, kind, a, b, site, msg);
 }
 // The statement where the failed job was joined, when the caller knows it (a joiner re-raising), is
 // in the stack's word 232 (rt_job_fail_joined); 0 there means "find it here".
 fn rt_job_fail(t: u64, kind: u64, a: u64, b: u64, site: u64, msg: u64) -> u64 {
+    prev_stacks := raw_load(t + 200);
+    prev_poisoned := raw_load(t + 208);
     joined := raw_load(t + 232);
     raw_store(t + 232, 0);
     mut poison_site := site;
@@ -8914,7 +8983,12 @@ fn rt_job_fail(t: u64, kind: u64, a: u64, b: u64, site: u64, msg: u64) -> u64 {
     }
     // A sibling job waiting for a lock this stack holds fails as poisoned now, instead of being
     // waited for by the drain while it waits for the lock; the release still comes last (step 3).
-    rt_held_poison(t + 240, poison_site);
+    own_poisoned := rt_held_poison(t + 240, poison_site);
+    if own_poisoned != 0 {
+        raw_atomic_fetch_add(rt_poisoned_word(), own_poisoned);
+    }
+    total_stacks := prev_stacks + 1;
+    total_poisoned := prev_poisoned + own_poisoned;
     rt_borrow_drain(t);
     // The failure record is not a heap allocation: a failure may be raised where the allocator lock
     // is held, and inside `@no_alloc` code, so nothing on this path touches the allocator. It comes
@@ -8957,6 +9031,8 @@ fn rt_job_fail(t: u64, kind: u64, a: u64, b: u64, site: u64, msg: u64) -> u64 {
     raw_store(f + 16, b);
     raw_store(f + 24, site);
     raw_store(f + 32, msg);
+    raw_store(f + 64, total_stacks);
+    raw_store(f + 72, total_poisoned);
     // 1 and 2 in one walk of the stack list, newest entry first. A fork is settled before any job
     // older than it is published: the forks a job made (newer than it) may be borrowing that job's
     // frames and, through its captures, its forker's - which publishing lets the forker free. A
@@ -8997,6 +9073,9 @@ fn rt_job_fail(t: u64, kind: u64, a: u64, b: u64, site: u64, msg: u64) -> u64 {
     // 3. Discard the stack. A task keeps the failure as numbers (or as the texts a joiner already
     // built, when it was raised again at a join), and its own joiner formats it: this path builds
     // no text.
+    // Pass prior stack count (rt_contain_tail adds +1 for this stack) and already-counted locks.
+    raw_store(t + 200, prev_stacks);
+    raw_store(t + 208, total_poisoned);
     if raw_load(t + 104) == 3 {
         return rt_contain_tail(t);
     }
@@ -9006,12 +9085,12 @@ fn rt_job_fail(t: u64, kind: u64, a: u64, b: u64, site: u64, msg: u64) -> u64 {
     raw_store(t + 232, join_at);
     return rt_contain_joined(t, kind, a, b, site, msg);
 }
-// A failure record - kind, two operands, site, message, users, join site (words 0..40, 56) - from the jobs block's
+// A failure record - kind, two operands, site, message, users, join site, stacks, poisoned (words 0..72) - from the jobs block's
 // free list or its pages (rt_job_carve), never the heap.
 fn rt_job_failure_record() -> u64 {
     j := raw_load(rt_state_jobs());
     rt_spin_lock(j + 24);
-    f := rt_job_carve(j, 72, 64);
+    f := rt_job_carve(j, 72, 80);
     rt_spin_unlock(j + 24);
     return f;
 }
@@ -9101,6 +9180,9 @@ fn rt_job_reraise(f: u64) -> u64 {
     site := raw_load(f + 24);
     msg := rt_job_message(f);
     mut joined := raw_load(f + 56);
+    mut prev_stacks := raw_load(f + 64);
+    if prev_stacks == 0 { prev_stacks = 1; }
+    prev_poisoned := raw_load(f + 72);
     if raw_atomic_fetch_sub(f + 40, 1) == 1 {
         rt_job_failure_release(f);
     }
@@ -9112,11 +9194,15 @@ fn rt_job_reraise(f: u64) -> u64 {
     }
     j := rt_job_failing();
     if j != 0 {
+        raw_store(j + 200, prev_stacks);
+        raw_store(j + 208, prev_poisoned);
         raw_store(j + 232, joined);
         return rt_job_fail(j, kind, a, b, site, msg);
     }
     t := rt_containable();
     if t != 0 {
+        raw_store(t + 200, prev_stacks);
+        raw_store(t + 208, prev_poisoned);
         if (site & 1) != 0 {
             return rt_contain_text(t, kind, msg, site & 18446744073709551614);
         }
@@ -9853,22 +9939,40 @@ fn rt_task_join(t: u64) -> u64 {
     raw_store(t + 104, 1);
     kind := raw_load(t + 160);
     if kind != 0 {
+        mut stacks := raw_load(t + 200);
+        if stacks == 0 { stacks = 1; }
+        poisoned := raw_load(t + 208);
         msg := rt_task_message(t);
         site := rt_task_site(t);
-        return rt_fail_text(kind, msg, site);
+        return rt_fail_text_with(kind, msg, site, stacks, poisoned);
     }
     return raw_load(t + 80);
 }
 // Report a failure that already has its texts: contained by an enclosing task if there is one
 // (task-record words 184/192 then carry the two texts), fatal from the top of the program.
 fn rt_fail_text(kind: u64, msg: u64, site: u64) -> u64 {
+    return rt_fail_text_with(kind, msg, site, 0, 0);
+}
+fn rt_fail_text_with(kind: u64, msg: u64, site: u64, prev_stacks: u64, prev_poisoned: u64) -> u64 {
     j := rt_job_failing();
     if j != 0 {
+        if prev_stacks != 0 {
+            raw_atomic_fetch_add(rt_contained_word(), 0.wrap_sub(1));
+            raw_atomic_fetch_add(rt_discarded_word(), 1);
+        }
+        raw_store(j + 200, prev_stacks);
+        raw_store(j + 208, prev_poisoned);
         raw_store(j + 232, 0);
         return rt_job_fail(j, kind, 0, 0, site | 1, msg);
     }
     t := rt_containable();
     if t != 0 {
+        if prev_stacks != 0 {
+            raw_atomic_fetch_add(rt_contained_word(), 0.wrap_sub(1));
+            raw_atomic_fetch_add(rt_discarded_word(), 1);
+        }
+        raw_store(t + 200, prev_stacks);
+        raw_store(t + 208, prev_poisoned);
         return rt_contain_text(t, kind, msg, site);
     }
     if rt_abort_begin() == 0 {
@@ -9895,12 +9999,17 @@ fn rt_task_outcome(t: u64) -> u64 {
     if kind == 0 {
         return rt_enum(0, raw_load(t + 80));
     }
+    mut stacks := raw_load(t + 200);
+    if stacks == 0 { stacks = 1; }
+    poisoned := raw_load(t + 208);
     msg := rt_task_message(t);
     site := rt_task_site(t);
-    rec := rt_alloc(24);
+    rec := rt_alloc(40);
     raw_store(rec, kind);
     raw_store(rec + 8, msg);
     raw_store(rec + 16, site);
+    raw_store(rec + 24, stacks);
+    raw_store(rec + 32, poisoned);
     return rt_enum(1, rec);
 }
 // The recorded failure's message as an owned text. A failure that stored its own text (an explicit

@@ -72,9 +72,13 @@ A bug in any of these voids the claims above, in whole or in part:
   or an empty cache directory), and release builds run the byte-identical rebuild
   gate (two independent builds, identical bytes) so a poisoned cache cannot silently
   ship.
-- **Traps leak linear owners inside tasks.** A trap in a task leaks the owners it
-  held; keeping owners outside the `task_scope` avoids it. `W0003` warns heuristically;
-  it is not a proof.
+- **Contained traps abandon worker stacks.** Under `--trap-policy=contain`, a trap in a
+  worker discards its stack without unwinding, leaking owners held on that stack and
+  poisoning held mutexes; `TaskFailure` (`abandoned_stacks`, `poisoned_locks`) and
+  `task::containment_stats()` report what was abandoned, and `W0003` warns heuristically
+  (not a proof). Use `--trap-policy=abort` (or `[package] trap_policy = "abort"`) for
+  process-fatal traps with zero stack abandonment, or keep linear owners outside
+  `task_scope`.
 - **Foreign calls block workers.** `extern "C"` calls run synchronously on the calling
   worker; a blocking foreign call stalls structured concurrency for that scope.
 - **Ambient authority is the default.** `host::` is available without ceremony;

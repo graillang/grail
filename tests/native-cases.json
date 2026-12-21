@@ -31401,5 +31401,96 @@
     "diagnostic": [
       "private"
     ]
+  },
+  {
+    "name": "m6-task-failure-accounting-nested-and-poisoned",
+    "source": "use sync;\nuse task;\nuse pool;\nuse thread;\nuse rc;\n\nfn boom(n: u64) -> u64 {\n    xs := u64[1];\n    xs[n]\n}\n\nfn main() {\n    m1 := Mutex::new(10);\n    m2 := Mutex::new(20);\n    m3 := Mutex::new(30);\n    m4 := rc::Arc::new(Mutex::new(40));\n\n    // 1. Direct task trap holding 2 mutexes via lock_pair -> abandoned_stacks == 1, poisoned_locks == 2\n    out1 := task_scope(|scope| {\n        scope.spawn(|| {\n            sync::lock_pair(&m1, &m2, |a: &mut u64, b: &mut u64| {\n                a.* = 11;\n                b.* = 21;\n                _ := boom(5);\n            });\n        }).try_join()\n    });\n    match out1 {\n        _: () => { panic(\"expected failure\"); },\n        f: TaskFailure => {\n            assert(f.abandoned_stacks == 1);\n            assert(f.poisoned_locks == 2);\n        },\n    }\n    assert(m1.is_poisoned());\n    assert(m2.is_poisoned());\n\n    // 2. Nested task trap: inner holds m3 and traps, outer calls inner.join() -> 2 stacks, 1 poisoned lock\n    out2 := task_scope(|scope| {\n        scope.spawn(|| {\n            task_scope(|inner| {\n                inner.spawn(|| {\n                    m3.lock(|w| {\n                        w.* = 31;\n                        _ := boom(5);\n                    });\n                }).join();\n            });\n        }).try_join()\n    });\n    match out2 {\n        _: () => { panic(\"expected nested failure\"); },\n        f: TaskFailure => {\n            assert(f.abandoned_stacks == 2);\n            assert(f.poisoned_locks == 1);\n        },\n    }\n    assert(m3.is_poisoned());\n\n    // 3. Dedicated OS thread trap holding m4 -> 1 stack, 1 poisoned lock\n    m4_child := m4.clone();\n    t := thread::spawn(thread::config(), [move m4_child] |ctx: &thread::Ctx| -> u64 {\n        m4_child.get().lock(|v| {\n            v.* = 41;\n            _ := boom(5);\n        });\n        0\n    }).expect(\"thread spawn\");\n    match t.try_join() {\n        _: u64 => { panic(\"expected thread failure\"); },\n        f: TaskFailure => {\n            assert(f.abandoned_stacks == 1);\n            assert(f.poisoned_locks == 1);\n        },\n    }\n    assert(m4.get().is_poisoned());\n\n    // 4. Pool job trap without holding locks -> 1 stack, 0 poisoned locks\n    j := pool::spawn(|| -> u64 {\n        boom(5)\n    });\n    match j.try_join() {\n        _: u64 => { panic(\"expected job failure\"); },\n        f: TaskFailure => {\n            assert(f.abandoned_stacks == 1);\n            assert(f.poisoned_locks == 0);\n        },\n    }\n\n    // 5. Honest process-wide containment stats\n    stats := task::containment_stats();\n    assert(stats.contained_failures == 4);\n    assert(stats.abandoned_stacks == 5);\n    assert(stats.poisoned_locks == 4);\n    println(\"{} {} {}\", stats.contained_failures, stats.abandoned_stacks, stats.poisoned_locks);\n}\n",
+    "stdout": "4 5 4\n",
+    "note": "M6: TaskFailure carries exact abandoned_stacks and poisoned_locks across direct tasks, nested joins, dedicated threads, and pool jobs, matching task::containment_stats()."
+  },
+  {
+    "name": "m6-trap-policy-abort-allows-linear-worker",
+    "flags": [
+      "--trap-policy=abort"
+    ],
+    "source": "struct Lease: linear { id: u64 }\nimpl Lease {\n    fn close(self) -> u64 {\n        { id } := self;\n        id\n    }\n}\nfn worker(xs: &[u64], do_panic: bool) -> u64 {\n    lease := Lease { id: 7 };\n    // Under --trap-policy=abort, checked indexing and explicit panic are allowed with a live\n    // linear owner because traps terminate the process instead of abandoning a stack.\n    v := xs[1];\n    if do_panic {\n        panic(\"fatal under abort policy\");\n    }\n    lease.close() + v\n}\nfn main() {\n    data := u64[10, 35];\n    res := task_scope(|scope| {\n        scope.spawn(|| worker(&data, false)).join()\n    });\n    println(res);\n}\n",
+    "stdout": "42\n",
+    "note": "M6: Under --trap-policy=abort, ordinary workers owning linear values do not trigger E6203/W0003 because traps abort the process immediately."
+  },
+  {
+    "name": "m6-trap-policy-abort-terminates-on-worker-trap",
+    "flags": [
+      "--trap-policy=abort"
+    ],
+    "source": "fn main() {\n    task_scope(|scope| {\n        scope.spawn(|| {\n            panic(\"abort policy boom\");\n        }).join();\n    });\n    println(\"unreachable\");\n}\n",
+    "status": 134,
+    "stderr": "abort policy boom",
+    "note": "M6: Under --trap-policy=abort, a worker trap aborts the process immediately (status 134).",
+    "stdout": ""
+  },
+  {
+    "name": "m6-trap-policy-abort-refuses-try-join-task",
+    "flags": [
+      "--trap-policy=abort"
+    ],
+    "source": "fn main() {\n    out := task_scope(|scope| {\n        scope.spawn(|| -> u64 { 1 }).try_join()\n    });\n    out.ignore();\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "`try_join` is unavailable under `--trap-policy=abort`"
+    ]
+  },
+  {
+    "name": "m6-trap-policy-abort-refuses-try-join-job",
+    "flags": [
+      "--trap-policy=abort"
+    ],
+    "source": "use pool;\nfn main() {\n    j := pool::spawn(|| -> u64 { 1 });\n    j.try_join().ignore();\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "`try_join` is unavailable under `--trap-policy=abort`"
+    ]
+  },
+  {
+    "name": "m6-trap-policy-abort-refuses-try-join-thread",
+    "flags": [
+      "--trap-policy=abort"
+    ],
+    "source": "use thread;\nfn main() {\n    t := thread::spawn(thread::config(), |ctx: &thread::Ctx| -> u64 { 1 }).expect(\"spawn\");\n    t.try_join().ignore();\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "`try_join` is unavailable under `--trap-policy=abort`"
+    ]
+  },
+  {
+    "name": "m6-linear-scoped-cleanup-combinators",
+    "source": "use core;\n\nenum Fault { Work, Close(string) }\n\nstruct Handle: linear {\n    name: string,\n    fail_close: bool,\n    writes: u64\n}\nimpl Handle {\n    fn close(self) -> Fault!() {\n        { name, fail_close, writes } := self;\n        println(f\"close {name}:{writes}\");\n        if fail_close {\n            return Fault::Close(name);\n        }\n        ()\n    }\n    fn release(self) {\n        { name, fail_close, writes } := self;\n        println(f\"release {name}:{writes}\");\n    }\n}\n\nstruct Ticket: linear {\n    tag: string\n}\nimpl Ticket {\n    fn void(self) {\n        { tag } := self;\n        println(f\"void {tag}\");\n    }\n    fn redeem(self) -> string {\n        { tag } := self;\n        tag\n    }\n}\n\nfn main() {\n    // 1. core::using_mut happy path\n    h1 := Handle { name: \"f1\".to_string(), fail_close: false, writes: 0 };\n    r1 := core::using_mut(\n        h1,\n        |h: &mut Handle| -> Fault!u64 { h.writes += 3; 99 },\n        |h: Handle| -> Fault!() { h.close() }\n    );\n    assert(r1.expect(\"r1 ok\") == 99);\n\n    // 2. core::using first-error-wins (work fails AND close fails -> close still runs, work error returned)\n    h2 := Handle { name: \"f2\".to_string(), fail_close: true, writes: 1 };\n    r2 := core::using(\n        h2,\n        |h: &Handle| -> Fault!u64 { Fault::Work },\n        |h: Handle| -> Fault!() { h.close() }\n    );\n    match r2 {\n        e: Fault => {\n            match e {\n                Work => { println(\"r2 work\"); },\n                Close(_) => { panic(\"wrong err\"); },\n            }\n        },\n        _: u64 => { panic(\"expected err\"); },\n    }\n\n    // 3. core::using_with_undo: work succeeds with linear Ticket, close fails -> undo voids Ticket\n    h3 := Handle { name: \"f3\".to_string(), fail_close: true, writes: 2 };\n    r3 := core::using_with_undo(\n        h3,\n        |h: &Handle| -> Fault!Ticket { Ticket { tag: \"t3\".to_string() } },\n        |h: Handle| -> Fault!() { h.close() },\n        |t: Ticket| { t.void(); }\n    );\n    match r3 {\n        e: Fault => {\n            match e {\n                Close(name) => { println(f\"r3 close {name}\"); },\n                Work => { panic(\"wrong err\"); },\n            }\n        },\n        t: Ticket => { t.void(); panic(\"expected close err\"); },\n    }\n\n    // 4. core::using_pair: borrows A & B, closes B then A in LIFO, returns linear Ticket on success\n    a := Handle { name: \"A\".to_string(), fail_close: false, writes: 0 };\n    b := Handle { name: \"B\".to_string(), fail_close: false, writes: 0 };\n    t4 := core::using_pair(\n        a, b,\n        |ha: &Handle, hb: &Handle| -> Fault!Ticket { Ticket { tag: f\"{ha.name}+{hb.name}\" } },\n        |ha: Handle| -> Fault!() { ha.close() },\n        |hb: Handle| -> Fault!() { hb.close() },\n        |t: Ticket| { t.void(); }\n    ).expect(\"pair ok\");\n    println(t4.redeem());\n\n    // 5. core::using_pair when B fails close: still closes A, voids Ticket, reports B's error\n    a2 := Handle { name: \"A2\".to_string(), fail_close: true, writes: 0 };\n    b2 := Handle { name: \"B2\".to_string(), fail_close: true, writes: 0 };\n    r5 := core::using_pair(\n        a2, b2,\n        |ha: &Handle, hb: &Handle| -> Fault!Ticket { Ticket { tag: \"t5\".to_string() } },\n        |ha: Handle| -> Fault!() { ha.close() },\n        |hb: Handle| -> Fault!() { hb.close() },\n        |t: Ticket| { t.void(); }\n    );\n    match r5 {\n        e: Fault => {\n            match e {\n                Close(name) => { println(f\"r5 close {name}\"); },\n                Work => { panic(\"wrong err\"); },\n            }\n        },\n        t: Ticket => { t.void(); panic(\"expected close err\"); },\n    }\n\n    // 6. core::using_mut_infallible with linear result\n    h6 := Handle { name: \"f6\".to_string(), fail_close: false, writes: 5 };\n    t6 := core::using_mut_infallible(\n        h6,\n        |h: &mut Handle| -> Ticket { h.writes += 1; Ticket { tag: \"t6\".to_string() } },\n        |h: Handle| { h.release(); }\n    );\n    println(t6.redeem());\n}\n",
+    "stdout": "close f1:3\nclose f2:1\nr2 work\nclose f3:2\nvoid t3\nr3 close f3\nclose B:0\nclose A:0\nA+B\nclose B2:0\nclose A2:0\nvoid t5\nr5 close B2\nrelease f6:6\nt6\n",
+    "note": "M6: core::using, using_mut, using_with_undo, using_pair, close_both, and using_mut_infallible eliminate manual errdefer blocks while preserving linear consumption."
+  },
+  {
+    "name": "m6-mem-swap-linear-and-result",
+    "source": "use mem;\n\nstruct Token: linear { id: u64 }\nimpl Token {\n    fn consume(self) -> u64 {\n        { id } := self;\n        id\n    }\n}\n\nenum E { Fail }\n\nfn main() {\n    mut a := Token { id: 10 };\n    mut b := Token { id: 20 };\n    mem::swap(&mut a, &mut b);\n    assert(a.consume() == 20);\n    assert(b.consume() == 10);\n\n    mut r1: E!u64 = 7;\n    mut r2: E!u64 = E::Fail;\n    mem::swap(&mut r1, &mut r2);\n    match r1 {\n        _: E => {},\n        _: u64 => { panic(\"expected Fail\"); },\n    }\n    assert(r2.expect(\"r2 ok\") == 7);\n    println(\"ok\");\n}\n",
+    "stdout": "ok\n",
+    "note": "M6: mem::swap accepts T: linear (linear handles and E!T results)."
+  },
+  {
+    "name": "m6-pool-linear-borrowed-slices",
+    "source": "use pool;\n\nstruct Item: linear {\n    val: u64\n}\nimpl Item {\n    fn finish(self) -> u64 {\n        { val } := self;\n        val\n    }\n}\n\nfn main() {\n    mut xs := Item[Item { val: 1 }, Item { val: 2 }, Item { val: 3 }, Item { val: 4 }];\n    ys := Item[Item { val: 10 }, Item { val: 20 }, Item { val: 30 }, Item { val: 40 }];\n    xs.par_chunks_mut(2, |base: u64, chunk: &mut [Item]| {\n        mut ch := chunk;\n        for i in ch.len() {\n            r := &mut ch[i];\n            r.val = r.val + base + i;\n        }\n    });\n    pool::zip2(&mut xs, &ys, 2, |a: &mut [Item], b: &[Item]| {\n        mut aa := a;\n        for i in aa.len() {\n            r := &mut aa[i];\n            r.val = r.val + b[i].val;\n        }\n    });\n    mut sum := 0;\n    for it in xs {\n        sum += it.finish();\n    }\n    mut ysum := 0;\n    for it in ys {\n        ysum += it.finish();\n    }\n    println(\"{} {}\", sum, ysum);\n}\n",
+    "stdout": "116 100\n",
+    "note": "M6: pool::par_chunks_mut and pool::zip2 work over slices of linear elements without dropping them."
+  },
+  {
+    "name": "m6-bump-arena-str-bytes-and-vec",
+    "source": "use bump;\n\n$copy struct Pair {\n    x: u64,\n    y: i32\n}\n\n// Verified $no_alloc: fallible arena helpers never allocate on the heap or call panic.\n$no_alloc fn arena_work_no_alloc(b: &bump::Region) -> u64 {\n    s1 := match b.try_alloc_str(\"hello\") { Some(s) => s, None => { return 0; } };\n    s2 := match b.try_alloc_str(\" world\") { Some(s) => s, None => { return 0; } };\n    if (b.used() != 11) || (s2 != \" world\") { return 0; }\n\n    buf := match b.try_alloc_bytes_mut(4) { Some(v) => v, None => { return 0; } };\n    buf[0] = b'a';\n    buf[1] = b'b';\n    buf[2] = b'c';\n    buf[3] = b'd';\n    if buf[2] != b'c' { return 0; }\n\n    arr: [3]&str = [s1, \", \", \"grail!\"];\n    joined := match b.try_concat_str(&arr) { Some(s) => s, None => { return 0; } };\n    if joined != \"hello, grail!\" { return 0; }\n\n    mut vu := match bump::try_vec<u64>(b, 2) { Some(v) => v, None => { return 0; } };\n    if !vu.try_push(10) || !vu.try_push(20) { return 0; }\n    used_before := b.used();\n    if !vu.try_push(30) { return 0; } // in-place growth from cap 2 -> 4 (+16 bytes)\n    if b.used() != used_before + 16 { return 0; }\n    if !vu.try_push(40) { return 0; }\n    popped := match vu.pop() { Some(v) => v, None => { return 0; } };\n    if popped != 40 { return 0; }\n    if !vu.try_push(42) { return 0; }\n    s_u64: &[u64] = vu.as_slice();\n    if (s_u64.len() != 4) || (s_u64[0] != 10) || (s_u64[3] != 42) { return 0; }\n\n    // Relocating growth when another allocation sits at the bump frontier\n    _ := b.try_alloc(999u64);\n    if !vu.try_push(50) { return 0; }\n    final_slice: &[u64] = vu.into_slice();\n    if (final_slice.len() != 5) || (final_slice[4] != 50) { return 0; }\n\n    final_slice[0] + final_slice[1] + final_slice[2] + final_slice[3] + final_slice[4]\n}\n\nfn main() {\n    b := bump::Region::new(4096);\n    sum1 := arena_work_no_alloc(&b);\n\n    // Convenience panicking helpers + narrow/signed/struct RegionVec + RegionSlice helpers\n    assert(b.alloc_str(\"hi\") == \"hi\");\n    mut vb := bump::vec<u8>(&b, 2);\n    vb.extend_from_slice(b\"xyz\");\n    assert(vb.as_slice().len() == 3 && vb.as_slice()[1] == b'y');\n\n    mut vf := bump::vec<f32>(&b, 2);\n    vf.push(1.5f32);\n    vf.push(2.5f32);\n    vf.push(3.5f32);\n    assert(vf.as_slice()[2] == 3.5f32);\n\n    mut vi16 := bump::vec<i16>(&b, 2);\n    vi16.push(-10i16);\n    vi16.push(25i16);\n    mut s16 := vi16.as_mut_slice();\n    s16[0] = -20i16;\n    assert(vi16.as_slice()[0] == -20i16 && vi16.as_slice()[1] == 25i16);\n\n    src_pairs: [2]Pair = [Pair { x: 1, y: -2i32 }, Pair { x: 3, y: 4i32 }];\n    mut vp := b.vec_from(&src_pairs);\n    vp.push(Pair { x: 5, y: 6i32 });\n    ps: &[Pair] = vp.as_slice();\n    assert(ps.len() == 3 && ps[0].y == -2i32 && ps[2].x == 5);\n    assert(vp.first().expect(\"first\").x == 1);\n    assert(vp.last().expect(\"last\").x == 5);\n\n    rs := b.alloc_slice_copy(&src_pairs);\n    assert(rs.first().expect(\"f\").x == 1);\n    assert(rs.last().expect(\"l\").y == 4i32);\n    assert(rs.try_get(9).is_none());\n\n    println(sum1 + ps[2].x);\n}\n",
+    "stdout": "157\n",
+    "note": "M6: bump::Region zero-heap-allocation bytes, str, concat_str, alloc_slice_copy, and RegionVec<a, T> (in-place + relocating growth, narrow/signed/struct types, standard &[T] slice views)."
+  },
+  {
+    "name": "m6-bump-vec-slice-cannot-outlive-reset",
+    "source": "use bump;\nfn main() {\n    mut b := bump::Region::new(256);\n    mut v := bump::vec<u64>(&b, 4);\n    v.push(7);\n    s := v.into_slice();\n    b.reset();\n    println(s[0]);\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "borrow conflicts with active access"
+    ]
   }
 ]

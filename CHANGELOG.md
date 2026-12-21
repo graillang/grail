@@ -1,5 +1,13 @@
 ## Unreleased
 
+### M6 — Coherent failure containment, linear cleanup combinators & arena ergonomics
+- Explicit B5a trap policy via `--trap-policy=contain|abort` and `[package] trap_policy = "contain" | "abort"` in `grail.toml`: `--trap-policy=abort` terminates the process immediately on any worker trap (refusing `try_join()` at compile time and lifting `E6203`/`W0003` for workers owning linear handles), while `--trap-policy=contain` preserves non-unwinding containment with honest accounting.
+- `TaskFailure` now includes exact `abandoned_stacks: u64` and `poisoned_locks: u64` fields propagated across direct traps and nested `join()` re-raises on tasks, pool jobs, and OS threads, paired with `task::containment_stats() -> task::ContainmentStats` (`contained_failures`, `abandoned_stacks`, `poisoned_locks`, `live_allocations`).
+- Ergonomic linear scoped-cleanup combinators in `lib/core.grl`: `core::using`, `core::using_mut`, `core::using_with_undo`, `core::using_mut_with_undo`, `core::using_infallible`, `core::using_mut_infallible`, `core::close_both`, and `core::using_pair` for first-error-wins fallible and infallible resource cleanup without manual nested `{ errdefer }` blocks.
+- `mem::swap<a, b, T: linear>` in `lib/mem.grl` and `+ linear` support on borrowed parallel slice operations (`par_chunks_mut`, `pool::zip2`/`zip3`/`zip4`) in `lib/pool.grl`.
+- Zero-heap-allocation arena helpers in `lib/bump.grl`: `Region::alloc_bytes`, `alloc_bytes_mut`, `alloc_str`, `concat_str`, `alloc_slice_copy`, `vec_from`, `bump::vec`/`try_vec`, `RegionVec<a, T>` (with in-place bump-frontier growth and standard `&[T]`/`&mut [T]` slice views), `RegionSlice` `try_get`/`first`/`last` helpers, and raw-pointer `as_slice`/`as_mut_slice`/`slice_stride`/`slice_align`/`write_slice_elem`/`read_slice_elem` intrinsics.
+
+
 - Consolidated equality protocols, `$non_exhaustive` extensibility, `BitSet` masking, and Tier A encapsulation (M5):
   - Removed the duplicate `hash::Equal` interface and `hash::equal` helper, unifying equality across
     `==`/`!=`, `hashmap::Map`, `concurrent_map::Map`, `vecs::contains`, `vecs::dedup`, and `ip::Ipv4`/`Ipv6`

@@ -519,5 +519,48 @@ const distDir = join(work, 'dist');
   ok(run(['check'], project, 1).text.includes('[package] unsafe must be "forbid" or "allow"'), 'an unknown policy is refused');
 }
 
+// 19. `[package] trap_policy = "abort"`: process-fatal worker traps, try_join refused,
+//     CLI `--trap-policy=contain` override, and invalid values rejected.
+{
+  const tp = join(work, 'trap-policy');
+  mkdirs(join(tp, 'src'));
+  const mf = (pol) => `[package]\nname = "trappol"\nversion = "0.1.0"\ntrap_policy = "${pol}"\n`;
+  writeFileSync(join(tp, 'grail.toml'), mf('abort'));
+  writeFileSync(join(tp, 'src/main.grl'), [
+    'struct Lease: linear { id: u64 }',
+    'impl Lease { fn close(self) -> u64 { { id } := self; id } }',
+    'fn main() {',
+    '    xs := u64[10, 32];',
+    '    v := task_scope(|scope| {',
+    '        scope.spawn(|| -> u64 {',
+    '            l := Lease { id: 10 };',
+    '            n := xs[1];',
+    '            l.close() + n',
+    '        }).join()',
+    '    });',
+    '    println(v);',
+    '}',
+    '',
+  ].join('\n'));
+  run(['update', '--offline'], tp);
+  // Under trap_policy = "abort", linear owner + checked index passes even with --deny-warnings.
+  run(['check', '--deny-warnings'], tp);
+  assert.equal(run(['run'], tp).stdout.trim(), '42', 'trap_policy = "abort" runs linear worker cleanly');
+  checks++;
+  // try_join is refused under trap_policy = "abort".
+  writeFileSync(join(tp, 'src/main.grl'), 'fn main() { task_scope(|s| { s.spawn(|| -> u64 { 1 }).try_join().ignore(); }); }\n');
+  const refused = run(['check'], tp, 1);
+  ok(refused.text.includes('`try_join` is unavailable under `--trap-policy=abort`'), `trap_policy = "abort" refuses try_join: ${refused.text}`);
+  checks++;
+  // CLI `--trap-policy=contain` overrides package `trap_policy = "abort"`.
+  run(['check', '--trap-policy=contain'], tp);
+  checks++;
+  // Invalid trap_policy value in grail.toml is rejected.
+  writeFileSync(join(tp, 'grail.toml'), mf('ignore'));
+  const bad = run(['check'], tp, 1);
+  ok(bad.text.includes('[package] trap_policy must be "contain" or "abort"'), `invalid trap_policy rejected: ${bad.text}`);
+  checks++;
+}
+
 console.log(`pkg: ${checks} package-manager checks passed`);
 console.log('ok');

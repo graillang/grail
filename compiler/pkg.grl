@@ -1949,6 +1949,8 @@ struct Dep {
 struct Manifest {
     // `unsafe = "forbid"`: no unsafe site in this package's sources (docs/packages.md).
     unsafe_forbid: u64,
+    // `trap_policy = "abort"`: worker traps abort the process instead of being contained.
+    trap_abort: u64,
     exports: u8[][],
     name: u8[],
     version: u8[],
@@ -2028,6 +2030,9 @@ fn package_key_ok(key: &[u8]) -> bool {
         return true;
     }
     if eqb(key, "unsafe") {
+        return true;
+    }
+    if eqb(key, "trap_policy") {
         return true;
     }
     return false;
@@ -2321,6 +2326,7 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
     mut grl_version := u8[];
     mut entry := u8[];
     mut unsafe_forbid := 0;
+    mut trap_abort := 0;
     for i in pkg.entries.len() {
         mut e := &pkg.entries[i];
         if !package_key_ok(e.key) {
@@ -2354,6 +2360,21 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                 },
                 _ => {
                     return err(e.line, copyb("[package] overflow must be \"checked\""));
+                }
+            }
+        }
+        if eqb(e.key, "trap_policy") {
+            ev := &e.value;
+            match ev {
+                TStr(s) => {
+                    if eqb(s, "abort") {
+                        trap_abort = 1;
+                    } else if !eqb(s, "contain") {
+                        return err(e.line, copyb("[package] trap_policy must be \"contain\" or \"abort\""));
+                    }
+                },
+                _ => {
+                    return err(e.line, copyb("[package] trap_policy must be \"contain\" or \"abort\""));
                 }
             }
         }
@@ -2478,6 +2499,7 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
     exports := package_exports(&doc)?;
     return Manifest {
         unsafe_forbid: unsafe_forbid,
+        trap_abort: trap_abort,
         exports: exports,
         name: name,
         version: version,
@@ -2504,6 +2526,9 @@ pub fn manifest_report(text: &[u8]) -> u8[] {
             out.push('\n');
             if m.unsafe_forbid != 0 {
                 pushb(&mut out, "unsafe forbid\n");
+            }
+            if m.trap_abort != 0 {
+                pushb(&mut out, "trap_policy abort\n");
             }
             if m.grl_version.len() != 0 {
                 pushb(&mut out, "grl-version ");
@@ -4541,6 +4566,7 @@ fn resolve_path(dir: &[u8], rel: &[u8]) -> u8[] {
 fn empty_manifest() -> Manifest {
     return Manifest {
         unsafe_forbid: 0,
+        trap_abort: 0,
         exports: u8[][],
         name: u8[],
         version: u8[],
@@ -5142,6 +5168,7 @@ struct Inst {
     deps: u64[],
     exports: u8[][],
     forbid: u64,
+    trap_abort: u64,
     tests: u8[]
 }
 fn line_of(version: &[u8]) -> u8[] {
@@ -5198,6 +5225,9 @@ fn instance_rules(out: &mut Plan, insts: &Inst[], err: &mut u8[]) -> bool {
         }
         if inst.forbid != 0 {
             push_rule(&mut out.rules, inst.id, "unsafe", "forbid");
+        }
+        if inst.trap_abort != 0 {
+            push_rule(&mut out.rules, inst.id, "trap_policy", "abort");
         }
         mut names := u8[][];
         mut idents := u8[][];
@@ -5339,6 +5369,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         mut src := u8[];
         mut exports := u8[][];
         mut forbid := 0;
+        mut trap_abort := 0;
         mut tests := u8[];
         if i == root {
             src = path_join(dir, "src");
@@ -5354,6 +5385,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
                 exports.push(copyb(m.exports[k]));
             }
             forbid = m.unsafe_forbid;
+            trap_abort = m.trap_abort;
             // A project's tests are its own code: they see its dependencies and follow its policy.
             tests = catb(path_join(dir, "tests"), "/");
         } else {
@@ -5387,6 +5419,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
                 exports.push(copyb(dm.exports[k]));
             }
             forbid = dm.unsafe_forbid;
+            trap_abort = dm.trap_abort;
         }
         // One name on two compatibility lines: both instances' modules get the line in their
         // identity, so `log` in line 1 and `log` in line 2 are distinct modules.
@@ -5412,7 +5445,7 @@ pub fn plan_at(dir: u8[], dev: u64, err: &a mut u8[]) -> Plan {
         for k in files.len() {
             mods.push(module_decl_of(files[k]));
         }
-        insts.push(Inst { id: id, suffix: suffix, node: i, dir: src, files: files, mods: mods, deps: u64[], exports: exports, forbid: forbid, tests: tests });
+        insts.push(Inst { id: id, suffix: suffix, node: i, dir: src, files: files, mods: mods, deps: u64[], exports: exports, forbid: forbid, trap_abort: trap_abort, tests: tests });
         at_node[i] = insts.len();
     }
     for x in insts.len() {

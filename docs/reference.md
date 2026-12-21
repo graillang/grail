@@ -1156,11 +1156,22 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `task_scope` exit re-raises the first unjoined failed task; `thread::scope` does the same for a
   scoped thread whose failure was not taken by `try_join`. If `R` is `E!T`, returning `E` is a
   successful join carrying that error, not a `TaskFailure`.
-- **Traps do not unwind.** A failed check or `panic` skips `Drop`, `defer` and `errdefer` on
-  the discarded stack. Even linear resources owned there can leak. Keep the owner outside
-  `task_scope`, lend shared access and clean up in the parent after all borrowers finish, on
-  both `try_join` outcomes ([file example](../examples/task_cleanup.grl)). Containment does
-  not roll back effects or catch process aborts such as out-of-memory termination.
+- **Trap containment policy (`--trap-policy=contain|abort`, `[package] trap_policy`):**
+  Traps never unwind; a failed check or `panic` skips `Drop`, `defer` and `errdefer` on the
+  discarded stack. Two explicit policies govern worker traps:
+  - `--trap-policy=contain` (default): worker traps are contained and delivered as `TaskFailure`
+    to `try_join()` (or re-raised at `join()` / scope exit). Each `TaskFailure` carries
+    `{ kind: u64, message: string, site: string, abandoned_stacks: u64, poisoned_locks: u64 }`
+    so callers know exactly how many worker stacks were discarded and how many mutexes were
+    poisoned. `task::containment_stats()` reports process-wide `contained_failures`,
+    `abandoned_stacks`, `poisoned_locks`, and `live_allocations`. Keep linear owners outside
+    `task_scope`, lend shared access, and clean up in the parent after all borrowers finish
+    ([file example](../examples/task_cleanup.grl)). Containment does not roll back effects or
+    catch process aborts such as out-of-memory termination.
+  - `--trap-policy=abort` (or `[package] trap_policy = "abort"` in `grail.toml`): traps in
+    tasks, pool jobs, and threads abort the process immediately instead of discarding a stack
+    into a continuing process. Calling `try_join()` is rejected at compile time under this
+    policy, and workers owning linear resources do not trigger `E6203`/`W0003`.
 - **Linear owners in workers:** in a known task, pool job or thread entry, an explicit
   `panic`, `todo` or `unreachable` with a linear owner on the worker stack is an error
   (E6203). Extracting the panic into a helper, even in another module, does not change

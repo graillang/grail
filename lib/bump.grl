@@ -33,6 +33,54 @@ impl Region {
         }
     }
 
+    // Reserve `bytes` aligned to `align` (power of two, <= MAX_ALIGN), returning the byte offset
+    // from `self.base`, or `u64::MAX` when capacity is exhausted.
+    fn take_bytes(&self, bytes: u64, align: u64) -> u64 {
+        if MAX_ALIGN < align {
+            return u64::MAX;
+        }
+        a := if align == 0 { 1 } else { align };
+        used := self.used();
+        rem := used & (a - 1);
+        pad := if rem == 0 { 0 } else { a - rem };
+        if (self.cap - used) < pad {
+            return u64::MAX;
+        }
+        aligned := used + pad;
+        if (self.cap - aligned) < bytes {
+            return u64::MAX;
+        }
+        unsafe {
+            self.block.write(aligned + bytes);
+        }
+        return aligned;
+    }
+
+    // Attempt to extend an existing allocation `[off, off + old_bytes)` in place at the bump
+    // frontier to `new_bytes` without moving or wasting bytes.
+    fn try_grow_in_place(&self, ptr_addr: u64, old_bytes: u64, new_bytes: u64) -> bool {
+        base_addr := unsafe { self.base.addr() };
+        if ptr_addr < base_addr {
+            return false;
+        }
+        off := ptr_addr - base_addr;
+        used := self.used();
+        if off + old_bytes != used {
+            return false;
+        }
+        if new_bytes <= old_bytes {
+            return true;
+        }
+        extra := new_bytes - old_bytes;
+        if (self.cap - used) < extra {
+            return false;
+        }
+        unsafe {
+            self.block.write(used + extra);
+        }
+        return true;
+    }
+
     // Reserve the whole run before any callback (which can itself allocate). Check before
     // multiplying. Empty runs use the end address and can never be dereferenced.
     fn take(&self, count: u64, stride: u64, align: u64) -> u64 {
@@ -128,6 +176,131 @@ impl Region {
         return self.alloc_slice_with(count, |i: u64| -> T init.clone());
     }
 
+    // Copy a slice of `Plain` values into the region without requiring `Clone`.
+    pub fn try_alloc_slice_copy<a, T: Plain>(&a self, src: &[T]) -> (RegionSlice<a, T>)? {
+        count := src.len();
+        unsafe {
+            stride := self.base.cast(T).plain_words();
+            align := self.base.cast(T).plain_align();
+            at := self.take(count, stride, align);
+            if at == u64::MAX {
+                return None;
+            }
+            first := self.base.add(at);
+            for i in count {
+                first.add(i * stride).cast(T).write_plain((&src[i]).ptr().read());
+            }
+            return Some(RegionSlice<a, T> { owner: self, first: first, count: count });
+        }
+    }
+
+    pub fn alloc_slice_copy<a, T: Plain>(&a self, src: &[T]) -> RegionSlice<a, T> {
+        return self.try_alloc_slice_copy(src).expect("region: out of capacity for slice copy");
+    }
+
+    // Allocate a zero-initialized mutable byte slice in the region (zero heap allocation).
+    pub fn try_alloc_bytes_mut<a>(&a self, len: u64) -> (&a mut [u8])? {
+        off := self.take_bytes(len, 1);
+        if off == u64::MAX {
+            return None;
+        }
+        unsafe {
+            p := self.base.cast(u8).add(off);
+            for i in len {
+                p.add(i).write(0u8);
+            }
+            return Some(bytes_mut_at(self, p, len));
+        }
+    }
+
+    pub fn alloc_bytes_mut<a>(&a self, len: u64) -> &a mut [u8] {
+        return self.try_alloc_bytes_mut(len).expect("region: out of capacity for bytes");
+    }
+
+    // Copy a byte slice into the region (zero heap allocation).
+    pub fn try_alloc_bytes<a>(&a self, src: &[u8]) -> (&a [u8])? {
+        len := src.len();
+        off := self.take_bytes(len, 1);
+        if off == u64::MAX {
+            return None;
+        }
+        unsafe {
+            p := self.base.cast(u8).add(off);
+            for i in len {
+                p.add(i).write(src[i]);
+            }
+            return Some(bytes_at(self, p, len));
+        }
+    }
+
+    pub fn alloc_bytes<a>(&a self, src: &[u8]) -> &a [u8] {
+        return self.try_alloc_bytes(src).expect("region: out of capacity for bytes");
+    }
+
+    // Copy a validated UTF-8 string slice into the region and return `&a str` (zero heap allocation).
+    pub fn try_alloc_str<a>(&a self, s: &str) -> (&a str)? {
+        copied := match self.try_alloc_bytes(s.bytes()) {
+            Some(b) => b,
+            None => { return None; },
+        };
+        unsafe {
+            return Some(copied.to_str_unchecked());
+        }
+    }
+
+    pub fn alloc_str<a>(&a self, s: &str) -> &a str {
+        return self.try_alloc_str(s).expect("region: out of capacity for str");
+    }
+
+    // Concatenate multiple string slices directly into the region as one `&a str` (zero heap allocation).
+    pub fn try_concat_str<a>(&a self, parts: &[&str]) -> (&a str)? {
+        mut total: u64 = 0;
+        for i in parts.len() {
+            b := parts[i].bytes();
+            if (self.cap - total) < b.len() {
+                return None;
+            }
+            total += b.len();
+        }
+        off := self.take_bytes(total, 1);
+        if off == u64::MAX {
+            return None;
+        }
+        unsafe {
+            p := self.base.cast(u8).add(off);
+            mut cur: u64 = 0;
+            for i in parts.len() {
+                b := parts[i].bytes();
+                for j in b.len() {
+                    p.add(cur).write(b[j]);
+                    cur += 1;
+                }
+            }
+            view := bytes_at(self, p, total);
+            return Some(view.to_str_unchecked());
+        }
+    }
+
+    pub fn concat_str<a>(&a self, parts: &[&str]) -> &a str {
+        return self.try_concat_str(parts).expect("region: out of capacity for concat_str");
+    }
+
+    // Create a growable arena-backed `RegionVec<a, T>` pre-populated from `src` (infers `T`).
+    pub fn try_vec_from<a, T: Plain>(&a self, src: &[T]) -> (RegionVec<a, T>)? {
+        mut v := match try_vec<T>(self, src.len()) {
+            Some(v) => v,
+            None => { return None; },
+        };
+        if !v.try_extend_from_slice(src) {
+            return None;
+        }
+        return Some(v);
+    }
+
+    pub fn vec_from<a, T: Plain>(&a self, src: &[T]) -> RegionVec<a, T> {
+        return self.try_vec_from(src).expect("region: out of capacity for vec_from");
+    }
+
     pub fn mark(&self) -> Mark {
         return Mark { epoch: self.epoch, used: self.used() };
     }
@@ -191,6 +364,30 @@ fn slot_at<a, T: Plain>(owner: &a Region, p: *mut T) -> &a mut T {
     }
 }
 
+fn bytes_at<a>(owner: &a Region, p: *mut u8, len: u64) -> &a [u8] {
+    unsafe {
+        p.as_slice(len)
+    }
+}
+
+fn bytes_mut_at<a>(owner: &a Region, p: *mut u8, len: u64) -> &a mut [u8] {
+    unsafe {
+        p.as_mut_slice(len)
+    }
+}
+
+fn slice_at<a, T: Plain>(owner: &a Region, p: *mut T, len: u64) -> &a [T] {
+    unsafe {
+        p.as_slice(len)
+    }
+}
+
+fn slice_mut_at<a, T: Plain>(owner: &a Region, p: *mut T, len: u64) -> &a mut [T] {
+    unsafe {
+        p.as_mut_slice(len)
+    }
+}
+
 pub struct RegionSlice<a, T> {
     owner: &a Region,
     first: *mut u64,
@@ -221,5 +418,261 @@ impl<a, T: Plain> RegionSlice<a, T> {
         unsafe {
             self.at(i).plain_mut()
         }
+    }
+    pub fn try_get<b>(&b self, i: u64) -> (&b T)? {
+        if self.count <= i {
+            return None;
+        }
+        Some(self.get(i))
+    }
+    pub fn try_get_mut<b>(&b mut self, i: u64) -> (&b mut T)? {
+        if self.count <= i {
+            return None;
+        }
+        Some(self.get_mut(i))
+    }
+    pub fn first<b>(&b self) -> (&b T)? {
+        self.try_get(0)
+    }
+    pub fn last<b>(&b self) -> (&b T)? {
+        if self.count == 0 {
+            return None;
+        }
+        self.try_get(self.count - 1)
+    }
+    pub fn first_mut<b>(&b mut self) -> (&b mut T)? {
+        self.try_get_mut(0)
+    }
+    pub fn last_mut<b>(&b mut self) -> (&b mut T)? {
+        if self.count == 0 {
+            return None;
+        }
+        idx := self.count - 1;
+        self.try_get_mut(idx)
+    }
+}
+
+// A growable vector whose backing storage lives inside a `bump::Region` (zero heap allocations).
+// Elements are stored with exact `&[T]` slice layout so `as_slice()`, `as_mut_slice()`, and
+// `into_slice()` hand out standard Grail slices directly with zero copying.
+pub struct RegionVec<a, T> {
+    owner: &a Region,
+    data: *mut u8,
+    len: u64,
+    cap: u64,
+    stride: u64,
+    align: u64
+}
+
+// Create a growable arena-backed `RegionVec<a, T>` inside `region` with `capacity` reserved slots.
+pub fn try_vec<a, T: Plain>(region: &a Region, capacity: u64) -> (RegionVec<a, T>)? {
+    unsafe {
+        stride := region.base.cast(T).slice_stride();
+        align := region.base.cast(T).slice_align();
+        if MAX_ALIGN < align {
+            return None;
+        }
+        if capacity == 0 {
+            return Some(RegionVec<a, T> {
+                owner: region,
+                data: region.base.cast(u8),
+                len: 0,
+                cap: 0,
+                stride: stride,
+                align: align,
+            });
+        }
+        if (region.cap / stride) < capacity {
+            return None;
+        }
+        off := region.take_bytes(capacity * stride, align);
+        if off == u64::MAX {
+            return None;
+        }
+        return Some(RegionVec<a, T> {
+            owner: region,
+            data: region.base.cast(u8).add(off),
+            len: 0,
+            cap: capacity,
+            stride: stride,
+            align: align,
+        });
+    }
+}
+
+pub fn vec<a, T: Plain>(region: &a Region, capacity: u64) -> RegionVec<a, T> {
+    return try_vec<T>(region, capacity).expect("region: out of capacity for vec");
+}
+
+impl<a, T: Plain> RegionVec<a, T> {
+    pub fn try_new_in(owner: &a Region, capacity: u64) -> (RegionVec<a, T>)? {
+        try_vec<T>(owner, capacity)
+    }
+    pub fn new_in(owner: &a Region, capacity: u64) -> RegionVec<a, T> {
+        vec<T>(owner, capacity)
+    }
+    pub fn len(&self) -> u64 {
+        return self.len;
+    }
+    pub fn capacity(&self) -> u64 {
+        return self.cap;
+    }
+    pub fn is_empty(&self) -> bool {
+        return self.len == 0;
+    }
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+    fn grow_to(&mut self, min_cap: u64) -> bool {
+        if min_cap <= self.cap {
+            return true;
+        }
+        mut next_cap := if self.cap == 0 { 4 } else { self.cap * 2 };
+        if next_cap < min_cap {
+            next_cap = min_cap;
+        }
+        if (self.owner.cap / self.stride) < next_cap {
+            next_cap = min_cap;
+            if (self.owner.cap / self.stride) < next_cap {
+                return false;
+            }
+        }
+        new_bytes := next_cap * self.stride;
+        data_addr := unsafe { self.data.addr() };
+        if (self.cap != 0) && self.owner.try_grow_in_place(data_addr, self.cap * self.stride, new_bytes) {
+            self.cap = next_cap;
+            return true;
+        }
+        off := self.owner.take_bytes(new_bytes, self.align);
+        if off == u64::MAX {
+            if next_cap > min_cap {
+                min_bytes := min_cap * self.stride;
+                off2 := self.owner.take_bytes(min_bytes, self.align);
+                if off2 == u64::MAX {
+                    return false;
+                }
+                next_cap = min_cap;
+                unsafe {
+                    dst := self.owner.base.cast(u8).add(off2);
+                    copy_len := self.len * self.stride;
+                    for i in copy_len {
+                        dst.add(i).write(self.data.add(i).read());
+                    }
+                    self.data = dst;
+                    self.cap = next_cap;
+                }
+                return true;
+            }
+            return false;
+        }
+        unsafe {
+            dst := self.owner.base.cast(u8).add(off);
+            copy_len := self.len * self.stride;
+            for i in copy_len {
+                dst.add(i).write(self.data.add(i).read());
+            }
+            self.data = dst;
+            self.cap = next_cap;
+        }
+        return true;
+    }
+    pub fn try_push(&mut self, value: T) -> bool {
+        if self.len == self.cap {
+            need := self.len + 1;
+            if !self.grow_to(need) {
+                return false;
+            }
+        }
+        unsafe {
+            self.data.add(self.len * self.stride).cast(T).write_slice_elem(value);
+        }
+        self.len += 1;
+        return true;
+    }
+    pub fn push(&mut self, value: T) {
+        if !self.try_push(value) {
+            panic("region: out of capacity for vec push");
+        }
+    }
+    pub fn pop(&mut self) -> T? {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        unsafe {
+            return Some(self.data.add(self.len * self.stride).cast(T).read_slice_elem());
+        }
+    }
+    pub fn try_extend_from_slice(&mut self, src: &[T]) -> bool {
+        n := src.len();
+        if n == 0 {
+            return true;
+        }
+        need := self.len + n;
+        if !self.grow_to(need) {
+            return false;
+        }
+        for i in n {
+            unsafe {
+                self.data.add((self.len + i) * self.stride).cast(T).write_slice_elem((&src[i]).ptr().read());
+            }
+        }
+        self.len += n;
+        return true;
+    }
+    pub fn extend_from_slice(&mut self, src: &[T]) {
+        if !self.try_extend_from_slice(src) {
+            panic("region: out of capacity for vec extend");
+        }
+    }
+    pub fn as_slice<b>(&b self) -> &b [T] {
+        unsafe {
+            self.data.cast(T).as_slice(self.len)
+        }
+    }
+    pub fn as_mut_slice<b>(&b mut self) -> &b mut [T] {
+        unsafe {
+            self.data.cast(T).as_mut_slice(self.len)
+        }
+    }
+    // Consume the vector handle and return a slice tied to the region's lifetime `a`.
+    pub fn into_slice(self) -> &a [T] {
+        p := unsafe { self.data.cast(T) };
+        slice_at(self.owner, p, self.len)
+    }
+    pub fn into_mut_slice(self) -> &a mut [T] {
+        p := unsafe { self.data.cast(T) };
+        slice_mut_at(self.owner, p, self.len)
+    }
+    pub fn get<b>(&b self, i: u64) -> &b T {
+        s := self.as_slice();
+        &s[i]
+    }
+    pub fn get_mut<b>(&b mut self, i: u64) -> &b mut T {
+        mut s := self.as_mut_slice();
+        &mut s[i]
+    }
+    pub fn try_get<b>(&b self, i: u64) -> (&b T)? {
+        if self.len <= i {
+            return None;
+        }
+        s := self.as_slice();
+        Some(&s[i])
+    }
+    pub fn try_get_mut<b>(&b mut self, i: u64) -> (&b mut T)? {
+        if self.len <= i {
+            return None;
+        }
+        mut s := self.as_mut_slice();
+        Some(&mut s[i])
+    }
+    pub fn first<b>(&b self) -> (&b T)? {
+        self.try_get(0)
+    }
+    pub fn last<b>(&b self) -> (&b T)? {
+        if self.len == 0 {
+            return None;
+        }
+        self.try_get(self.len - 1)
     }
 }

@@ -1155,6 +1155,10 @@ struct C {
     strict_refinements: u64,
     strict_next: u64,
     contracts_mode: u64,
+    // B5a trap containment policy: 0 = contain (default), 1 = abort (process-fatal worker traps).
+    // trap_policy_cli: 0 = unset (inherit root package), 1 = explicit CLI override.
+    trap_policy: u64,
+    trap_policy_cli: u64,
     pending_action: u64,
     pending_pure: u64,
     closure_mut_probe: u64,
@@ -8212,7 +8216,8 @@ fn call_bonds(
         }
         if intersects(&rs, &captures) {
             mut role := aggregate.u64();
-            if (kind == 7) && (resultkind == 7) {
+            if (kind == 7) && ((resultkind == 7)
+                || (((resultkind == 5) || (resultkind == 27)) && (ty_mode(&mut c, result.ty) != 0) && (ty_mode(&mut c, ty) == 0))) {
                 role = 3;
             }
             return_bonds(&mut c, source, holder, role);
@@ -24978,6 +24983,14 @@ fn package_rule(c: &mut C, rule: &[u8]) {
     } else if starts_with(body, "root:") {
         c.package_root = owner;
     } else {
+        if starts_with(body, "trap_policy:") && (c.trap_policy_cli == 0) && same(owner, c.package_root) {
+            val := slice_bytes(body, 12, body.len());
+            if same(val, "abort") {
+                c.trap_policy = 1;
+            } else if same(val, "contain") {
+                c.trap_policy = 0;
+            }
+        }
         c.package_grants.push(copy_bytes(rule));
     }
 }
@@ -30989,6 +31002,10 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
         push_bytes(&mut key, " contracts=");
         decimal(&mut key, c.contracts_mode);
     }
+    if c.trap_policy != 0 {
+        push_bytes(&mut key, " trap_policy=");
+        decimal(&mut key, c.trap_policy);
+    }
     push_bytes(&mut key, "\ncompiler ");
     push_bytes(&mut key, c.fn_id);
     push_bytes(&mut key, "\nversions prover=");
@@ -32079,6 +32096,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         strict_refinements: s.strict_refinements,
         strict_next: s.strict_next,
         contracts_mode: s.contracts_mode,
+        trap_policy: s.trap_policy,
+        trap_policy_cli: s.trap_policy_cli,
         pending_action: s.pending_action,
         pending_pure: s.pending_pure,
         closure_mut_probe: 0,
@@ -47594,6 +47613,9 @@ fn fx_affine_chain(c: &mut C, root: u64) -> u8[] {
     return out;
 }
 fn fx_abandon_report(c: &mut C, entry: u64) {
+    if c.trap_policy == 1 {
+        return;
+    }
     to := c.fx_edge_to[entry];
     if (to == 0) || ((c.fx_execution[to - 1] & EXEC_ABANDON) == 0) {
         return;
@@ -53598,7 +53620,14 @@ fn array_read_elem(c: &mut C, elem: u64) -> bool {
 // bytes, reached through its address.
 fn array_record_elem(c: &mut C, elem: u64) -> bool {
     ty := base_type(&mut c, elem);
-    return (ty != 0) && (ty_kind(&mut c, ty) == 8) && ((is_c_record(&mut c, ty) != 0) || framable(&mut c, ty));
+    if ty == 0 {
+        return false;
+    }
+    k := ty_kind(&mut c, ty);
+    if (k == 5) || (k == 27) {
+        return true;
+    }
+    return (k == 8) && ((is_c_record(&mut c, ty) != 0) || framable(&mut c, ty));
 }
 // An element read as its value by `a[i]`: a number, a bool-free scalar, or a C word.
 fn array_scalar_elem(c: &mut C, elem: u64) -> bool {
@@ -53819,8 +53848,11 @@ fn array_store_elem(c: &mut C, addr: u64, elem: u64, value: Val) {
         return;
     }
     if array_record_elem(&mut c, elem) {
-        // The record's bytes are copied in and the record it was is used up (its box freed).
-        move_out(&mut c, val(value.t, value.ty));
+        // Shared views (`&str`, `&[T]`) are copied as 16-byte pairs without moving the source binding.
+        ek := ty_kind(&mut c, base_type(&mut c, elem));
+        if !(((ek == 5) || (ek == 27)) && (ty_mode(&mut c, elem) == 0)) {
+            move_out(&mut c, val(value.t, value.ty));
+        }
         if is_c_record(&mut c, elem) != 0 {
             caddr_store(&mut c, addr, base_type(&mut c, elem), value.t);
         } else {
@@ -53873,11 +53905,16 @@ fn array_literal(c: &mut C, ty: u64) -> Val {
         fail(&mut c, "an array starts full: give its elements, or one element repeated (`[0; N]`)");
     }
     mut count := 0;
+    mut elem_slots := u64[];
+    track_borrows := (c.raw == 0) && contains_borrow(&mut c, elem, 0);
     while true {
         estart := c.pos;
         mut v := expr_expected(&mut c, 0, elem);
         v = adopt_value(&mut c, v, estart, c.pos, elem);
         require_type(&mut c, v.ty, elem);
+        if track_borrows {
+            elem_slots.push(v.t);
+        }
         if (count == 0) && is(&mut c, ";") {
             if !plain_copy_elem(&mut c, elem) && !uninit_storage(&mut c, elem) {
                 fail(
@@ -53905,7 +53942,11 @@ fn array_literal(c: &mut C, ty: u64) -> Val {
                 invoke(&mut c, "rt_array_rep", args);
             }
             c.array_fresh.push(store);
-            return own(&mut c, store, ty);
+            out_rep := own(&mut c, store, ty);
+            if track_borrows && (elem_slots.len() != 0) {
+                storage_bonds(&mut c, elem_slots[0], store);
+            }
+            return out_rep;
         }
         if count < n {
             at := array_offset(&mut c, store, count * w);
@@ -53930,7 +53971,13 @@ fn array_literal(c: &mut C, ty: u64) -> Val {
         fail(&mut c, msg);
     }
     c.array_fresh.push(store);
-    return own(&mut c, store, ty);
+    out_arr := own(&mut c, store, ty);
+    if track_borrows {
+        for bi in elem_slots.len() {
+            storage_bonds(&mut c, elem_slots[bi], store);
+        }
+    }
+    return out_arr;
 }
 // The largest value a `u64` term can have by the facts: the least literal bound `t < L` (`L - 1`) or
 // `t <= L` among them; -1 when there is none.
@@ -62740,8 +62787,15 @@ fn parallel_join_builtin(c: &mut C, handle: Val) -> Val {
 }
 // `try_join(job) -> R |? TaskFailure`: the join that contains. The runtime returns the same
 // `{tag, payload}` outcome block a task's try_join does, with the failure's kind, message and site.
+fn refuse_try_join_under_abort(c: &mut C) {
+    if (c.trap_policy == 1) && (c.raw == 0) && !in_std_context(&c) {
+        diag_help(&mut c, "use `join()` when traps abort the process, or build with `--trap-policy=contain` to contain worker traps");
+        fail(&mut c, "`try_join` is unavailable under `--trap-policy=abort`: worker traps abort the process instead of being contained");
+    }
+}
 fn parallel_try_join_builtin(c: &mut C, handle: Val) -> Val {
     expect(&mut c, ")");
+    refuse_try_join_under_abort(&mut c);
     if ty_kind(&mut c, handle.ty) != 29 {
         fail(&mut c, "try_join requires an owned Job handle");
     }
@@ -63094,6 +63148,7 @@ fn join_builtin(c: &mut C, handle: Val) -> Val {
 // unless the program writes `.ignore()`. See docs/design/task-failure-containment.md.
 fn try_join_builtin(c: &mut C, handle: Val) -> Val {
     expect(&mut c, ")");
+    refuse_try_join_under_abort(&mut c);
     if ty_kind(&mut c, handle.ty) != 16 {
         fail(&mut c, "try_join requires an owned Task handle");
     }
@@ -63115,8 +63170,8 @@ fn task_outcome_type(c: &mut C, result: u64) -> u64 {
     args.push(task_failure_type(&mut c));
     return make_union(&mut c, args, 1, copy_bytes(".outcome"), "Outcome");
 }
-// `.outcome::Failure`: what a join produces when the task failed. A plain record - kind, message,
-// site - so the value a join sees carries the words a report would have printed.
+// `.outcome::Failure`: what a join produces when the task failed. Carries kind, message, site,
+// and honest abandoned-resource accounting (abandoned_stacks, poisoned_locks).
 fn task_failure_type(c: &mut C) -> u64 {
     // The two texts are `string`: the runtime builds them with rt_lit, which is the descriptor shape
     // a text value has, and a program can print, compare and pass one on like any other.
@@ -63125,15 +63180,19 @@ fn task_failure_type(c: &mut C) -> u64 {
     args.push(0);
     args.push(text);
     args.push(text);
+    args.push(0);
+    args.push(0);
     mut d := find_decl_internal(&mut c, ".outcome", "Failure");
     if d == 0 {
         first := c.fields.len();
         push_failure_field(&mut c, 0, "kind");
         push_failure_field(&mut c, 1, "message");
         push_failure_field(&mut c, 2, "site");
+        push_failure_field(&mut c, 3, "abandoned_stacks");
+        push_failure_field(&mut c, 4, "poisoned_locks");
         mut bounds := u64[];
         mut constraints := u64[][];
-        for i in 3 {
+        for i in 5 {
             bounds.push(0);
             constraints.push(u64[]);
         }
@@ -63153,7 +63212,7 @@ fn task_failure_type(c: &mut C) -> u64 {
                     share_reqs: u64[],
                     c_layout: 0,
                     first: first,
-                    count: 3,
+                    count: 5,
                     drop: 0,
                     is_linear: 0,
                     is_copy: 0,
@@ -63164,7 +63223,7 @@ fn task_failure_type(c: &mut C) -> u64 {
                     dense: 0,
                     is_distinct: 0,
                     regions: 0,
-                    types: 3,
+                    types: 5,
                     success: 0,
                     bounds: bounds,
                     constraints: constraints,
@@ -67745,6 +67804,10 @@ fn fn_closure_key(c: &mut C, unit: &[u8], symbol: &[u8], decl: u64, from_byte: u
         push_bytes(&mut key, " contracts=");
         decimal(&mut key, c.contracts_mode);
     }
+    if c.trap_policy != 0 {
+        push_bytes(&mut key, " trap_policy=");
+        decimal(&mut key, c.trap_policy);
+    }
     push_bytes(&mut key, "\ncompiler ");
     push_bytes(&mut key, c.fn_id);
     push_bytes(&mut key, "\nversions prover=");
@@ -70479,6 +70542,121 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
         release_temporary(&mut c, word);
         return val(imm(&mut c, 0), intern(&mut c, 2, 0));
     }
+    // Exact vector/slice element stride and alignment for `T: Plain`, plus slice-layout element
+    // read/write and zero-allocation slice views (`as_slice`/`as_mut_slice`).
+    if same(name, "slice_stride") || same(name, "slice_align") || same(name, "write_slice_elem") || same(name, "read_slice_elem") {
+        if !plain_storage(&mut c, pointee) {
+            fail(&mut c, "type does not satisfy Plain: expected owned drop-free inline data");
+        }
+        is_byte := byte_elem(&mut c, pointee);
+        is_narrow := narrow_code(&mut c, pointee) != 0;
+        fb := flat_bytes(&mut c, pointee);
+        stride := if is_byte { 1 } else if is_narrow { 4 } else if fb != 0 { fb } else { 8 };
+        align := if is_byte { 1 } else if is_narrow { 4 } else if fb != 0 { ptr_align(&mut c, pointee) } else { 8 };
+        if same(name, "slice_stride") {
+            expect(&mut c, ")");
+            release_temporary(&mut c, word);
+            return val(imm(&mut c, stride), 0);
+        }
+        if same(name, "slice_align") {
+            expect(&mut c, ")");
+            release_temporary(&mut c, word);
+            return val(imm(&mut c, align), 0);
+        }
+        if same(name, "write_slice_elem") {
+            pointer_writable(&mut c, mode);
+            v := pointer_operand(&mut c, pointee, true);
+            expect(&mut c, ")");
+            ptr_check_aligned(&mut c, address, align);
+            pv_raw_store(&mut c);
+            if is_byte || is_narrow {
+                caddr_store(&mut c, address, pointee, v.t);
+            } else if fb != 0 {
+                copy_into(&mut c, address, v.t, pointee);
+            } else {
+                c.mir_cov += 1;
+                get(&mut c, address, "%rcx");
+                get(&mut c, v.t, "%rax");
+                o(&mut c, "movq %rax,(%rcx)\n");
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mty := if (ty_kind(&mut c, base_type(&mut c, pointee)) == 21) && !is_f32(&mut c, pointee) { mir_ty(&mut c, pointee) } else { c.mb.mod_mir.types.t_u64 };
+                    mir_bridge::emit_deref_store(&mut c.mb, address, v.t, mty, 0);
+                }
+            }
+            move_out(&mut c, val(v.t, v.ty));
+            release_temporary(&mut c, word);
+            return val(imm(&mut c, 0), intern(&mut c, 2, 0));
+        }
+        expect(&mut c, ")");
+        ptr_check_aligned(&mut c, address, align);
+        mut loaded := 0;
+        if is_byte || is_narrow {
+            loaded = caddr_load(&mut c, address, pointee);
+        } else if fb != 0 {
+            loaded = ptr_load(&mut c, address, pointee);
+        } else {
+            c.mir_cov += 1;
+            get(&mut c, address, "%rax");
+            o(&mut c, "movq (%rax),%rax\n");
+            loaded = save(&mut c);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mty := if (ty_kind(&mut c, base_type(&mut c, pointee)) == 21) && !is_f32(&mut c, pointee) { mir_ty(&mut c, pointee) } else { c.mb.mod_mir.types.t_u64 };
+                mir_bridge::emit_deref_load(&mut c.mb, loaded, address, mty, 0);
+            }
+        }
+        own(&mut c, loaded, pointee);
+        release_temporary(&mut c, word);
+        return val(loaded, pointee);
+    }
+    if same(name, "as_slice") || same(name, "as_mut_slice") {
+        write := same(name, "as_mut_slice").u64();
+        if (write != 0) && (mode == 0) {
+            fail(&mut c, "as_mut_slice needs a *mut T; a *T only reads");
+        }
+        len_start := c.pos;
+        mut len_v := expr_expected(&mut c, 0, 0);
+        expect(&mut c, ")");
+        len_v = adopt_value(&mut c, len_v, len_start, c.pos, 0);
+        require_type(&mut c, len_v.ty, 0);
+        if c.in_return == 0 {
+            fail(&mut c, "as_slice and as_mut_slice are only the returned value of a function whose result is `&[T]` or `&mut [T]`");
+        }
+        rty := c.result;
+        rk := ty_kind(&mut c, rty);
+        is_byte := byte_elem(&mut c, pointee);
+        mut right := false;
+        if is_byte && (rk == 5) && !is_str(&mut c, rty) && (ty_mode(&mut c, rty) == write) {
+            right = true;
+        } else if (rk == 27) && (ty_mode(&mut c, rty) == write)
+            && (same_type(&mut c, ty_arg(&mut c, rty), pointee) != 0) {
+            right = true;
+        }
+        if !right {
+            fail(&mut c, "the function's result must be exactly the slice this gives: `&[T]` for as_slice, `&mut [T]` for as_mut_slice");
+        }
+        rs := type_regions(&mut c, rty);
+        if rs.len() == 0 {
+            fail(&mut c, "the result slice needs a declared lifetime");
+        }
+        region := rs[0];
+        is_narrow := narrow_code(&mut c, pointee) != 0;
+        fb := flat_bytes(&mut c, pointee);
+        stride := if is_byte { 1 } else if is_narrow { 4 } else if fb != 0 { fb } else { 8 };
+        align := if is_byte { 1 } else if is_narrow { 4 } else if fb != 0 { ptr_align(&mut c, pointee) } else { 8 };
+        ptr_check_aligned(&mut c, address, align);
+        mut args := two(address, imm(&mut c, 0));
+        args.push(len_v.t);
+        args.push(imm(&mut c, stride));
+        args.push(len_v.t);
+        slot := view_into(&mut c, "rt_aslice_into", args);
+        release_temporary(&mut c, word);
+        own(&mut c, slot, rty);
+        holder := place_of(&mut c, slot);
+        add_external_capture(&mut c, holder, region, write);
+        return val(slot, rty);
+    }
     // Inline Plain storage, in whole words. Unlike a slot holding a boxed owner this needs no
     // allocation, indirection or drop. All four operations agree on the representation.
     inline_ref := same(name, "plain_ref") || same(name, "plain_mut");
@@ -71728,6 +71906,10 @@ fn collection_method(c: &mut C, value: Val) -> Val {
             }
         }
         if method != 0 {
+            if same(name, "try_join") && same(c.decls[d].module, "thread")
+                && (same(c.decls[d].name, "Thread") || same(c.decls[d].name, "ScopedThread")) {
+                refuse_try_join_under_abort(&mut c);
+            }
             info := &c.funcs[method - 1];
             first := info.first;
             count := info.count;
@@ -96853,6 +97035,8 @@ pub fn main() -> u64 {
         ref_assign_rty: 0,
         strict_refinements: 0,
         contracts_mode: 0,
+        trap_policy: 0,
+        trap_policy_cli: 0,
         pending_action: 0,
         pending_pure: 0,
         closure_mut_probe: 0,
@@ -97251,6 +97435,10 @@ pub fn main() -> u64 {
     host_fn(&mut c, "thread_plain", 0);
     host_fn(&mut c, "storage_id", 0);
     host_fn(&mut c, "task_status", 0);
+    host_fn(&mut c, "contained_failures", 0);
+    host_fn(&mut c, "abandoned_stacks", 0);
+    host_fn(&mut c, "poisoned_locks", 0);
+    host_fn(&mut c, "live_allocations", 0);
     // task::shield's plumbing: the begin answers a record only its end may take.
     host_fn_unsafe(&mut c, "shield_begin", 0);
     host_fn_unsafe(&mut c, "shield_end", 0);
@@ -97791,6 +97979,17 @@ pub fn main() -> u64 {
                                     } else if same(option, "--contracts=off") {
                                         c.contracts_mode = 2;
                                         offset += 1;
+                                    } else if same(option, "--trap-policy=contain") {
+                                        c.trap_policy = 0;
+                                        c.trap_policy_cli = 1;
+                                        offset += 1;
+                                    } else if same(option, "--trap-policy=abort") {
+                                        c.trap_policy = 1;
+                                        c.trap_policy_cli = 1;
+                                        offset += 1;
+                                    } else if starts_with(option, "--trap-policy=") {
+                                        host::write_fd(2, "error: --trap-policy must be `contain` or `abort`\n".bytes());
+                                        host::exit(1);
                                     } else if same(option, "--no-error-sites") {
                                         // No call-site table: runtime errors print their
                                         // message without a location (tools comparing a
@@ -98150,6 +98349,9 @@ pub fn main() -> u64 {
         if sites_on(&c) {
             o(&mut c, "leaq rt_sites(%rip),%rax\nmovq %rax,rt_state+3400(%rip)\n");
         }
+        if c.trap_policy == 1 {
+            o(&mut c, "movl $1,%eax\nmovq %rax,rt_state+3880(%rip)\n");
+        }
         if c.target == 0 {
             o(&mut c, "movl $4099,%edi\nleaq rt_state+184(%rip),%rsi\nmovl $158,%eax\nsyscall\n");
         } else {
@@ -98286,6 +98488,13 @@ pub fn main() -> u64 {
             o(&mut c, "leaq rt_sites(%rip),%rax\nmovq %rax,_rt_state+3400(%rip)\n");
         } else {
             o(&mut c, "leaq rt_sites(%rip),%rax\nmovq %rax,rt_state+3400(%rip)\n");
+        }
+    }
+    if (c.trap_policy == 1) && (c.no_entry == 0) {
+        if c.plat == 1 {
+            o(&mut c, "movl $1,%eax\nmovq %rax,_rt_state+3880(%rip)\n");
+        } else {
+            o(&mut c, "movl $1,%eax\nmovq %rax,rt_state+3880(%rip)\n");
         }
     }
     if tls_bridge(&mut c) {

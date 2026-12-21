@@ -143,3 +143,199 @@ impl<E: linear, T: linear> E!T {
         }
     }
 }
+
+// ---- Scoped linear-resource cleanup combinators -------------------------------------------------
+//
+// Common fallible and infallible resource-lifecycle policies without manual nested `{ errdefer }`
+// brace blocks. Every combinator consumes its linear resource handle(s) on all paths and enforces
+// first-error-wins reporting unless a compensating undo callback is supplied for a linear result.
+
+// Borrow `resource` for `work`, then always consume it via `close` (first-error-wins).
+// If `work` fails, `close` still runs and its secondary error is ignored; if `work` succeeds
+// and `close` fails, `work`'s droppable value is dropped and `close`'s error is returned.
+pub fn using<R: linear, T, E, W: FnOnce(&R) -> E!T, C: FnOnce(R) -> E!()>(
+    resource: R,
+    work: W,
+    close: C
+) -> E!T {
+    outcome := work(&resource);
+    match outcome {
+        val: T => {
+            match close(resource) {
+                _: () => val,
+                err: E => err,
+            }
+        },
+        err: E => {
+            close(resource).ignore();
+            err
+        },
+    }
+}
+
+// Mutable-borrow counterpart to `using`: borrows `&mut R` for `work`, then consumes `R` via `close`.
+pub fn using_mut<R: linear, T, E, W: FnOnce(&mut R) -> E!T, C: FnOnce(R) -> E!()>(
+    resource: R,
+    work: W,
+    close: C
+) -> E!T {
+    mut handle := resource;
+    outcome := work(&mut handle);
+    match outcome {
+        val: T => {
+            match close(handle) {
+                _: () => val,
+                err: E => err,
+            }
+        },
+        err: E => {
+            close(handle).ignore();
+            err
+        },
+    }
+}
+
+// Like `using`, but supports a linear result `T`: if `work` produces `T` and `close` subsequently
+// fails, `on_close_err` compensates/consumes `T` before returning `close`'s error.
+pub fn using_with_undo<
+    R: linear,
+    T: linear,
+    E,
+    W: FnOnce(&R) -> E!T,
+    C: FnOnce(R) -> E!(),
+    U: FnOnce(T) -> ()
+>(
+    resource: R,
+    work: W,
+    close: C,
+    on_close_err: U
+) -> E!T {
+    outcome := work(&resource);
+    match outcome {
+        val: T => {
+            match close(resource) {
+                _: () => val,
+                err: E => {
+                    on_close_err(val);
+                    err
+                },
+            }
+        },
+        err: E => {
+            close(resource).ignore();
+            err
+        },
+    }
+}
+
+// Mutable-borrow counterpart to `using_with_undo`.
+pub fn using_mut_with_undo<
+    R: linear,
+    T: linear,
+    E,
+    W: FnOnce(&mut R) -> E!T,
+    C: FnOnce(R) -> E!(),
+    U: FnOnce(T) -> ()
+>(
+    resource: R,
+    work: W,
+    close: C,
+    on_close_err: U
+) -> E!T {
+    mut handle := resource;
+    outcome := work(&mut handle);
+    match outcome {
+        val: T => {
+            match close(handle) {
+                _: () => val,
+                err: E => {
+                    on_close_err(val);
+                    err
+                },
+            }
+        },
+        err: E => {
+            close(handle).ignore();
+            err
+        },
+    }
+}
+
+// Borrow `resource` for `work`, then consume it via an infallible `close`. Works for any `T: linear`
+// (including results `E!U` and other linear handles).
+pub fn using_infallible<R: linear, T: linear, W: FnOnce(&R) -> T, C: FnOnce(R) -> ()>(
+    resource: R,
+    work: W,
+    close: C
+) -> T {
+    out := work(&resource);
+    close(resource);
+    out
+}
+
+// Mutable-borrow counterpart to `using_infallible`.
+pub fn using_mut_infallible<R: linear, T: linear, W: FnOnce(&mut R) -> T, C: FnOnce(R) -> ()>(
+    resource: R,
+    work: W,
+    close: C
+) -> T {
+    mut handle := resource;
+    out := work(&mut handle);
+    close(handle);
+    out
+}
+
+// Close two linear resources in LIFO order (`b` then `a`), keeping the first failure while
+// guaranteeing both handles are closed exactly once.
+pub fn close_both<A: linear, B: linear, E, CA: FnOnce(A) -> E!(), CB: FnOnce(B) -> E!()>(
+    a: A,
+    b: B,
+    close_a: CA,
+    close_b: CB
+) -> E!() {
+    match close_b(b) {
+        _: () => close_a(a),
+        err: E => {
+            close_a(a).ignore();
+            err
+        },
+    }
+}
+
+// Borrow two linear resources `a` and `b` for `work`, then close `b` then `a` in LIFO order
+// (first-error-wins). If `work` succeeds with a linear result `T` and either close fails,
+// `on_close_err` compensates `T` before returning the first close error.
+pub fn using_pair<
+    A: linear,
+    B: linear,
+    T: linear,
+    E,
+    W: FnOnce(&A, &B) -> E!T,
+    CA: FnOnce(A) -> E!(),
+    CB: FnOnce(B) -> E!(),
+    U: FnOnce(T) -> ()
+>(
+    a: A,
+    b: B,
+    work: W,
+    close_a: CA,
+    close_b: CB,
+    on_close_err: U
+) -> E!T {
+    outcome := work(&a, &b);
+    match outcome {
+        val: T => {
+            match close_both<A, B, E>(a, b, close_a, close_b) {
+                _: () => val,
+                err: E => {
+                    on_close_err(val);
+                    err
+                },
+            }
+        },
+        err: E => {
+            close_both<A, B, E>(a, b, close_a, close_b).ignore();
+            err
+        },
+    }
+}

@@ -25,6 +25,7 @@ version = "0.1.0"             # required; semver
 grl-version = ">=0.1, <0.2"   # optional; the compilers this package supports
 entry = "src/main.grl"        # optional; the default is src/main.grl
 unsafe = "forbid"             # optional; "allow" (the default) or "forbid": see Unsafe code
+trap_policy = "abort"         # optional; "contain" (the default) or "abort" (process-fatal worker traps)
 description = "..."           # optional metadata (also license, repository)
 
 [dependencies]
