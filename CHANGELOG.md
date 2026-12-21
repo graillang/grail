@@ -1,5 +1,24 @@
 ## Unreleased
 
+- Consolidated equality protocols, `$non_exhaustive` extensibility, `BitSet` masking, and Tier A encapsulation (M5):
+  - Removed the duplicate `hash::Equal` interface and `hash::equal` helper, unifying equality across
+    `==`/`!=`, `hashmap::Map`, `concurrent_map::Map`, `vecs::contains`, `vecs::dedup`, and `ip::Ipv4`/`Ipv6`
+    on canonical `ops::Eq` so `$derive(Eq, Hash)` types work directly as map keys and in vector operations.
+    Added `ops::Eq` for `string` and `u8[]`, `hash::Hash` for `bool` and `char`, and explicit
+    `hash::CanonicalF64`/`hash::CanonicalF32` wrappers for total canonical float hashing while keeping
+    IEEE `f32`/`f64` ineligible for `hash::Hash`.
+  - Excluded `$non_exhaustive` enums unconditionally from `Ordinal` / `BitSet` (closed enums only,
+    independent of importer), blocked external `@for _ in variants(E)` reflection on `$non_exhaustive`
+    enums both directly and through generic specialization, and taught `grail iface diff` to classify
+    adding variants to a `$non_exhaustive` enum as additive while closed-enum additions remain breaking.
+  - Made `BitSet<E>`'s `bits` field private and masked every ingress (`from_raw`, `all`) and complement
+    (`~s`, `complement()`) to the exact domain cardinality of `E` (0, 1, sparse typed, and 64 variants).
+  - Made internal fields on all 12 concrete iterator adapters in `lib/iter.grl` private behind `::new`
+    constructors, marked the 11 extensible Tier A error/protocol enums `$non_exhaustive` (`io::Error`,
+    `fs::Kind`, `authority::Error`, `dns::Error`, `tls::Error`, `json::ErrorKind`, `reload::ErrorKind`,
+    `thread::Refused`, `ip::Scope`, `strings::Error`, `utf8::Error`), and reclassified `lib/net.grl`
+    out of Tier A to clarify `socket` as the unambiguous Tier A networking API.
+
 - Consolidated lexical calls, defaults, generic method identity, and reserved universal methods (M4):
   - Made parameter and struct field defaults lexically definition-bound: switched default evaluation
     to the defining module with caller locals and narrowings hidden, persisted defining-module imports

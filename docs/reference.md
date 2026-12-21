@@ -174,7 +174,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     bytes unchanged; `to_upper()`/`to_lower()` apply the built-in Unicode mapping.
 - **Maps:** `[K: V]` (backed by `hashmap::Map<K, V>`, compact insertion-ordered keyed SipHash map).
   Construct with `[K: V]()`, `[K: V]::with_seed(k0, k1)`, literal `["a": 1, "b": 2]`, or empty
-  `[:]` when the type is known. Custom keys implement `hash::Hash` and `hash::Equal`. Writing a
+  `[:]` when the type is known. Custom keys implement `hash::Hash` and `ops::Eq` (so `$derive(Eq, Hash)` works directly as a map key). IEEE `f32`/`f64` do not implement `hash::Hash`; use `hash::CanonicalF64`/`hash::CanonicalF32` for canonical float keys. Writing a
   map type, literal or method brings `hashmap` in automatically, so `.insert`, `.get`, `.remove`,
   `.contains`, `.len`, `.entry` and the rest need no `use hashmap;` line (an explicit one is
   harmless).

@@ -126,7 +126,7 @@ The following are **not** compatibility guarantees in `1.0` and may change in an
 
 All **59 source files** currently under `lib/` are classified into three explicit tiers below.
 
-### Tier A: Core Standard Library — `1.0` Stabilization Track (49 modules)
+### Tier A: Core Standard Library — `1.0` Stabilization Track (48 modules)
 
 These modules form the Grail standard library targeting `1.0` stability. Their APIs may still be
 refined across `0.7.x` → `0.y` minor releases (with migration notes in `CHANGELOG.md`), and will
@@ -137,16 +137,16 @@ constructors, accessors, and declared defaults with `..`), and extensible enums 
 | Area | Modules in `lib/` | Role |
 |---|---|---|
 | **Auto-loaded prelude** | `core.grl`, `scalar.grl` | Automatically linked without `use`: `T?` combinators, `core::identity`, and inherent methods on integers, `char`, `f32`, and `f64`. |
-| **Language protocols & derives** | `clone.grl`, `debug.grl`, `default.grl`, `errs.grl`, `hash.grl`, `iter.grl`, `ops.grl`, `order.grl` | Core interfaces (`Clone`, `Debug`, `Default`, `Error`, `Hash`/`Equal`/`Hasher`, `Iter`/`Iterator`, operator traits `ops::*`, `Ord`). |
+| **Language protocols & derives** | `clone.grl`, `debug.grl`, `default.grl`, `errs.grl`, `hash.grl`, `iter.grl`, `ops.grl`, `order.grl` | Core interfaces (`Clone`, `Debug`, `Default`, `Error`, `Hash`/`Hasher`/`CanonicalF64`/`CanonicalF32`, `Iter`/`Iterator`, operator traits `ops::*` including canonical `ops::Eq`, `Ord`). |
 | **Memory, allocators & collections** | `arena.grl`, `bitset.grl`, `btree.grl`, `bump.grl`, `concurrent_map.grl`, `hashmap.grl`, `mem.grl`, `pool.grl`, `rc.grl`, `vecs.grl` | `arena::Pool<T>`, `BitSet`, `BTreeMap`, `bump::Region`, `concurrent_map::Map`, `hashmap::Map` (`[K: V]`), `mem::{swap, Uninit, Bounded, Device}`, work-stealing `pool`, `Rc`/`Weak`/`Arc`, vector capacity/allocation errors. |
 | **Text, bytes & formats** | `bytes.grl`, `json.grl`, `span.grl`, `strings.grl`, `utf8.grl` | Byte search/copy, strict RFC 8259 JSON, `Span`, byte/text helpers and checked UTF-8 conversion gates (`from_bytes`, `strings::validate`, `slice_chars`). |
 | **Math, hashing & randomness** | `float.grl`, `math.grl`, `rand.grl`, `sha256.grl`, `xxhash.grl` | Correctly-rounded decimal float parsing, `math` (the public math API: fdlibm elementary math & reduction trees), OS CSPRNG & deterministic Xoshiro256** `Rng`, FIPS 180-4 SHA-256, XXH64/XXH3. |
 | **OS, filesystem, time & authority** | `authority.grl`, `env.grl`, `fs.grl`, `io.grl`, `process.grl`, `time.grl`, `tz.grl` | Capability-gated `Authority`, CLI args & env vars, filesystem & linear `File`, `io::Error`, subprocesses & linear `Child`, monotonic/wall clocks & `WaitError`, TZif/POSIX time zones. |
-| **Networking & TLS** | `dns.grl`, `ip.grl`, `net.grl`, `socket.grl`, `tls.grl` | Stub DNS resolver, IPv4/IPv6 parsing & formatting, `socket` (the public TCP/UDP API over IPv4/IPv6), runtime-internal/advanced `net` IPv4 transport, OS-backed TLS client/streams over `socket`. |
+| **Networking & TLS** | `dns.grl`, `ip.grl`, `socket.grl`, `tls.grl` | Stub DNS resolver, IPv4/IPv6 parsing & formatting, `socket` (the unambiguous public TCP/UDP API over IPv4/IPv6), and OS-backed TLS client/streams over `socket`. (`net.grl` is classified under Tier B as internal/advanced static-link IPv4 transport.) |
 | **Concurrency & scheduling** | `chan.grl`, `sched.grl`, `sync.grl`, `task.grl`, `thread.grl` | Bounded MPMC channels & `select`, scheduler configuration, `RwLock`/`Condition`/`Latch`/`Barrier`/`Semaphore`/`Once`/`lock_pair`, task cancellation & `shield`, dedicated OS threads, `thread::scope`, and `thread::Local`. |
 | **Testing & hot reload** | `property.grl`, `reload.grl` | Generated property tests with shrinking and replay; versioned hot-reload state schemas and worker sessions. |
 
-### Tier B: Extra / Unstable Modules — Extraction Candidates Before `1.0` (9 modules)
+### Tier B: Extra / Unstable Modules — Extraction Candidates Before `1.0` (10 modules)
 
 The following **9 domain-codec, geometry, and reference-math modules** currently live in `lib/` to
 support in-tree applications and parity testing, and carry **no `1.0` stability guarantee**:
@@ -159,6 +159,7 @@ support in-tree applications and parity testing, and carry **no `1.0` stability 
 | `lib/earcut.grl` | 2D polygon ear-clipping triangulation (earcut port) | Extra / Unstable — candidate for extraction to a standalone package before `1.0`. |
 | `lib/jpeg.grl` | Baseline and progressive JPEG decoder | Extra / Unstable — candidate for extraction to a standalone package before `1.0`. |
 | `lib/math_glibc.grl` | glibc 2.44 reference implementation behind `math`'s exact parity tests | Extra / Unstable — not a second public math API; candidate for extraction to a standalone package before `1.0`. |
+| `lib/net.grl` | Internal/advanced static-link IPv4 transport | Extra / Unstable — not a second public networking API; user code should use Tier A `socket`. |
 | `lib/png.grl` | PNG decoder and encoder | Extra / Unstable — candidate for extraction to a standalone package before `1.0`. |
 | `lib/zlib.grl` | DEFLATE / zlib compression, decompression, CRC32, Adler32 | Extra / Unstable — candidate for extraction to a standalone package before `1.0`. |
 | `lib/zstd.grl` | Zstandard frame decompression (RFC 8878) | Extra / Unstable — candidate for extraction to a standalone package before `1.0`. |

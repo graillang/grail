@@ -258,7 +258,7 @@ directly; a detached `thread::spawn` or a pool job needs owned captures, listed 
 `MutexGuard` is a value you can hold; Grail scopes the guard to a callback instead.
 
 The library also provides `[K: V]` maps (keyed SipHash, user key types via the `Hash` and
-`Equal` interfaces, imported with `use hash::Hash;` and `use hash::Equal;`) and a sharded `concurrent_map::Map` usable from many threads at once.
+`ops::Eq` interfaces, imported with `use hash::Hash;` and `use ops::Eq;`) and a sharded `concurrent_map::Map` usable from many threads at once.
 
 A task can continue on a different worker after a wait or yield, so a value bound to its OS thread
 must not be live across one. That is **thread affinity**, a capability of its own beside `Send`.

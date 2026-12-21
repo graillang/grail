@@ -438,6 +438,17 @@ const distDir = join(work, 'dist');
   }
   writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20, _ => 0 }\n}\nfn main() {\n    println(speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow));\n}\n');
   assert.equal(run(['run'], project).stdout.trim(), '12', 'a client with a `_` arm runs');
+  // M5: external generic reflection and Ordinal on `$non_exhaustive` enum are refused.
+  writeFileSync(src, 'use modes;\nfn count_v<E>() -> u64 {\n    mut n: u64 = 0;\n    @for _ in variants(E) { n += 1; }\n    return n;\n}\nfn main() { println(count_v<modes::Mode>()); }\n');
+  const genReflect = run(['check'], project, 1);
+  ok(genReflect.text.includes('cannot reflect variants of `$non_exhaustive` enum `Mode`'), `generic external reflection must fail: ${genReflect.text}`);
+  writeFileSync(src, 'use modes;\nuse bitset::BitSet;\nfn main() { s: BitSet<modes::Mode> = BitSet::empty(); println(s.count()); }\n');
+  const openOrd = run(['check'], project, 1);
+  ok(openOrd.text.includes('is `$non_exhaustive`: `Ordinal`'), `open enum must fail Ordinal: ${openOrd.text}`);
+  // Extending the `$non_exhaustive` enum preserves old clients with `_ =>`.
+  writeFileSync(join(lib, 'src/modes.grl'), 'module modes;\n$non_exhaustive pub enum Mode { Fast, Slow, Turbo }\npub fn rank(m: Mode) -> u64 {\n    match m { Fast => 1, Slow => 2, Turbo => 3 }\n}\n');
+  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20, _ => 0 }\n}\nfn main() {\n    println(speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow));\n}\n');
+  assert.equal(run(['run'], project).stdout.trim(), '12', 'old client still compiles and runs after open enum gains a variant');
   checks++;
 }
 

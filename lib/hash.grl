@@ -1,5 +1,7 @@
 module hash;
 
+use ops;
+
 // SipHash for keyed table hashing, not a digest or authentication API. `hasher` is SipHash-2-4;
 // `hash`, which the maps use, is SipHash-1-3, the variant Rust's HashMap and CPython's hash tables
 // use (one compression round per word, three finalization rounds). Callers supply both seed words
@@ -28,10 +30,6 @@ pub interface Hash {
     fn table_hash(value: &Self, base: &Hasher) -> u64 {
         stream_hash(value, base)
     }
-}
-
-pub interface Equal {
-    fn equal(left: &Self, right: &Self) -> bool;
 }
 
 // SipHash's initialization constants: "somepseudorandomlygeneratedbytes".
@@ -258,12 +256,6 @@ impl Hash for u64 {
     }
 }
 
-impl Equal for u64 {
-    fn equal(left: &Self, right: &Self) -> bool {
-        left.* == right.*
-    }
-}
-
 impl Hash for u8[] {
     fn hash(value: &Self, state: &mut Hasher) {
         state.write_num(value.len());
@@ -271,40 +263,10 @@ impl Hash for u8[] {
     }
 }
 
-impl Equal for u8[] {
-    fn equal(left: &Self, right: &Self) -> bool {
-        if left.len() != right.len() {
-            return false;
-        }
-        for i in left.len() {
-            if left[i] != right[i] {
-                return false;
-            }
-        }
-        true
-    }
-}
-
 impl Hash for string {
     fn hash(value: &Self, state: &mut Hasher) {
         state.write_num(value.len());
         state.write_bytes(value);
-    }
-}
-
-impl Equal for string {
-    fn equal(left: &Self, right: &Self) -> bool {
-        l := left.bytes();
-        r := right.bytes();
-        if l.len() != r.len() {
-            return false;
-        }
-        for i in l.len() {
-            if l[i] != r[i] {
-                return false;
-            }
-        }
-        true
     }
 }
 
@@ -318,24 +280,12 @@ impl Hash for u8 {
     }
 }
 
-impl Equal for u8 {
-    fn equal(left: &Self, right: &Self) -> bool {
-        left.* == right.*
-    }
-}
-
 impl Hash for u16 {
     fn hash(value: &Self, state: &mut Hasher) {
         state.write_num(value.*.wrap_u64());
     }
     fn table_hash(value: &Self, base: &Hasher) -> u64 {
         word_mix(value.*.wrap_u64(), base)
-    }
-}
-
-impl Equal for u16 {
-    fn equal(left: &Self, right: &Self) -> bool {
-        left.* == right.*
     }
 }
 
@@ -348,24 +298,12 @@ impl Hash for u32 {
     }
 }
 
-impl Equal for u32 {
-    fn equal(left: &Self, right: &Self) -> bool {
-        left.* == right.*
-    }
-}
-
 impl Hash for i8 {
     fn hash(value: &Self, state: &mut Hasher) {
         state.write_num(value.*.wrap_u64());
     }
     fn table_hash(value: &Self, base: &Hasher) -> u64 {
         word_mix(value.*.wrap_u64(), base)
-    }
-}
-
-impl Equal for i8 {
-    fn equal(left: &Self, right: &Self) -> bool {
-        left.* == right.*
     }
 }
 
@@ -378,12 +316,6 @@ impl Hash for i16 {
     }
 }
 
-impl Equal for i16 {
-    fn equal(left: &Self, right: &Self) -> bool {
-        left.* == right.*
-    }
-}
-
 impl Hash for i32 {
     fn hash(value: &Self, state: &mut Hasher) {
         state.write_num(value.*.wrap_u64());
@@ -393,24 +325,12 @@ impl Hash for i32 {
     }
 }
 
-impl Equal for i32 {
-    fn equal(left: &Self, right: &Self) -> bool {
-        left.* == right.*
-    }
-}
-
 impl Hash for i64 {
     fn hash(value: &Self, state: &mut Hasher) {
         state.write_num(value.*.wrap_u64());
     }
     fn table_hash(value: &Self, base: &Hasher) -> u64 {
         word_mix(value.*.wrap_u64(), base)
-    }
-}
-
-impl Equal for i64 {
-    fn equal(left: &Self, right: &Self) -> bool {
-        left.* == right.*
     }
 }
 
@@ -582,10 +502,6 @@ pub fn word_hash(word: u64, base: &Hasher) -> u64 {
     v0 ^ v1 ^ v2 ^ v3
 }
 
-pub fn equal<T: Equal>(left: &T, right: &T) -> bool {
-    Equal::equal(left, right)
-}
-
 // FNV-1a over bytes, 64-bit: the small, stable hash formats and caches use when the value has to
 // match another program's, not a seeded table hash.
 pub fn fnv1a64(data: &[u8]) -> u64 {
@@ -594,4 +510,90 @@ pub fn fnv1a64(data: &[u8]) -> u64 {
         h = (h ^ b.u64()).wrap_mul(0x100000001b3); // prime
     }
     h
+}
+
+impl Hash for bool {
+    fn hash(value: &Self, state: &mut Hasher) {
+        state.write_byte(if value.* { 1 } else { 0 });
+    }
+    fn table_hash(value: &Self, base: &Hasher) -> u64 {
+        word_mix(if value.* { 1 } else { 0 }, base)
+    }
+}
+
+impl Hash for char {
+    fn hash(value: &Self, state: &mut Hasher) {
+        state.write_num(value.*.u32().u64());
+    }
+    fn table_hash(value: &Self, base: &Hasher) -> u64 {
+        word_mix(value.*.u32().u64(), base)
+    }
+}
+
+// Explicit canonical float key wrappers for hash maps and sets.
+// IEEE `f64`/`f32` deliberately do not implement `hash::Hash` because `NaN != NaN` and `-0.0 == +0.0`.
+// `CanonicalF64` / `CanonicalF32` define a total equivalence relation compatible with hashing:
+// `-0.0` normalizes to `+0.0`, and all NaN bit patterns normalize to a single canonical quiet NaN.
+$copy pub struct CanonicalF64 {
+    bits: u64
+}
+
+impl CanonicalF64 {
+    $no_alloc $no_block $no_panic pub fn new(value: f64) -> CanonicalF64 {
+        b := if value == 0.0 { 0 } else { value.canonical_bits() };
+        CanonicalF64 { bits: b }
+    }
+    $no_alloc $no_block $no_panic pub fn value(&self) -> f64 {
+        f64::from_bits(self.bits)
+    }
+    $no_alloc $no_block $no_panic pub fn to_bits(&self) -> u64 {
+        self.bits
+    }
+}
+
+impl ops::Eq for CanonicalF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.bits == other.bits
+    }
+}
+
+impl Hash for CanonicalF64 {
+    fn hash(value: &Self, state: &mut Hasher) {
+        state.write_num(value.bits);
+    }
+    fn table_hash(value: &Self, base: &Hasher) -> u64 {
+        word_mix(value.bits, base)
+    }
+}
+
+$copy pub struct CanonicalF32 {
+    bits: u32
+}
+
+impl CanonicalF32 {
+    $no_alloc $no_block $no_panic pub fn new(value: f32) -> CanonicalF32 {
+        b := if value == 0.0f32 { 0u32 } else { value.canonical_bits() };
+        CanonicalF32 { bits: b }
+    }
+    $no_alloc $no_block $no_panic pub fn value(&self) -> f32 {
+        f32::from_bits(self.bits)
+    }
+    $no_alloc $no_block $no_panic pub fn to_bits(&self) -> u32 {
+        self.bits
+    }
+}
+
+impl ops::Eq for CanonicalF32 {
+    fn eq(&self, other: &Self) -> bool {
+        self.bits == other.bits
+    }
+}
+
+impl Hash for CanonicalF32 {
+    fn hash(value: &Self, state: &mut Hasher) {
+        state.write_num(value.bits.u64());
+    }
+    fn table_hash(value: &Self, base: &Hasher) -> u64 {
+        word_mix(value.bits.u64(), base)
+    }
 }

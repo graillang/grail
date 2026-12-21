@@ -21374,7 +21374,9 @@ fn ordinal_plain_enum(c: &mut C, ty: u64) -> bool {
         return false;
     }
     d := ty_arg(&mut c, ty);
-    if (c.decls[d].is_enum == 0) || (c.decls[d].count > 64) {
+    // Closed enums only (is_enum == 1): `$non_exhaustive` enums (is_enum == 2) are never Ordinal,
+    // independent of the importing module, so future variants cannot invalidate BitSet/Ordinal bounds.
+    if (c.decls[d].is_enum != 1) || (c.decls[d].count > 64) {
         return false;
     }
     for i in c.decls[d].count {
@@ -21393,6 +21395,12 @@ fn ordinal_ok(c: &mut C, ty: u64) -> bool {
     d := ty_arg(&mut c, ty);
     if (c.decls[d].is_enum == 0) {
         return false;
+    }
+    if c.decls[d].is_enum == 2 {
+        mut msg := copy_bytes("enum `");
+        push_bytes(&mut msg, c.decls[d].name);
+        push_bytes(&mut msg, "` is `$non_exhaustive`: `Ordinal` (and so `BitSet`) applies only to closed enums");
+        fail(&mut c, msg);
     }
     name := c.decls[d].name.copy();
     count := c.decls[d].count;
@@ -27664,7 +27672,7 @@ fn decl(c: &mut C, pass: u64) {
     }
     mut impossible := any_needs;
     if is_enum != 0 {
-        impossible = all_need;
+        impossible = any_needs && all_need;
     }
     if impossible {
         if closes != 0 {
@@ -35685,7 +35693,7 @@ fn inherent_protocol_refused(c: &mut C, owner: u64, name: &[u8], at: u64) {
     }
     if same(name, "contains") && !builtin_contains(&mut c, ty) {
         // The compiler's `contains` compares integers and bools; any other element type's
-        // `contains` is a library method (vecs: `impl<T: hash::Equal> [T]`).
+        // `contains` is a library method (vecs: `impl<T: ops::Eq> [T]`).
         return;
     }
     mut msg := copy_bytes("`");
@@ -39483,6 +39491,12 @@ fn ct_for(c: &mut C, mode: u64) -> CVal {
     }
     if !want_enum && (is_enum != 0) {
         fail(&mut c, "fields takes a record type; use variants for an enum");
+    }
+    if want_enum && enum_open_here(&mut c, d) {
+        mut msg := copy_bytes("cannot reflect variants of `$non_exhaustive` enum `");
+        push_bytes(&mut msg, c.decls[d].name);
+        push_bytes(&mut msg, "` outside its defining package");
+        fail(&mut c, msg);
     }
     count := c.decls[d].count;
     // Check the whole shape, even when the body only reads names. Charge expansion
@@ -72536,7 +72550,7 @@ fn collection_method(c: &mut C, value: Val) -> Val {
                 diag_help(&mut c, unmet.1);
                 fail(&mut c, unmet.0);
             }
-            diag_help(&mut c, "add `use vecs;`: its `contains` takes any element type with `hash::Equal`");
+            diag_help(&mut c, "add `use vecs;`: its `contains` takes any element type with `ops::Eq`");
             fail(&mut c, "contains on a vector of other than integers or bools is the `vecs` module's method");
         }
         vstart := c.pos;
@@ -92691,7 +92705,7 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
         index = iface_find_decl(&mut c, &mut p, module, name);
         // The bounds and the interface requirements of the declaration itself. They are read in the
         // name phase too, but a requirement names another interface and only the definition phase
-        // can resolve one, so they are installed here - `Map<K, V>`'s `Hash`/`Equal` are the case
+        // can resolve one, so they are installed here - `Map<K, V>`'s `Hash`/`Eq` are the case
         // this was written for.
         c.decls[index].bounds = bounds;
         c.decls[index].constraints = reqs;
@@ -94637,7 +94651,7 @@ fn iface_diff_parse(dump: &[u8]) -> IfaceDiffUnit[] {
                 iface_diff_append_field(&mut units[cur - 1].sig, &line);
             } else if starts_with(line, "type ") || starts_with(line, "const ") || starts_with(line, "static ") {
                 // The keyword and the qualified name identify the declaration.
-                mut klen := 4;
+                mut klen := 5;
                 if starts_with(line, "const ") { klen = 6; }
                 if starts_with(line, "static ") { klen = 7; }
                 mut key := u8[];
@@ -94774,7 +94788,30 @@ fn iface_diff_compare(old: &IfaceDiffUnit, new: &IfaceDiffUnit, module: &[u8], t
         return;
     }
     if !same(old.sig, new.sig) {
-        iface_diff_report(module, &decl, "signature", true, copy_bytes("signature changed"), text, rows, nbreak, nadd);
+        mut open_enum_additive := false;
+        if same(old.kind, "decl") && starts_with(old.key, "type ") {
+            old_lines := iface_lines(&old.sig);
+            new_lines := iface_lines(&new.sig);
+            if (old_lines.len() >= 1) && (new_lines.len() > old_lines.len())
+                && same(old_lines[0], new_lines[0])
+                && iface_mentions(&old_lines[0], "non_exhaustive") {
+                mut all_kept := true;
+                for li in 1..old_lines.len() {
+                    if !same(old_lines[li], new_lines[li]) {
+                        all_kept = false;
+                        break;
+                    }
+                }
+                if all_kept {
+                    open_enum_additive = true;
+                }
+            }
+        }
+        if open_enum_additive {
+            iface_diff_report(module, &decl, "signature", false, copy_bytes("non_exhaustive enum gained variants"), text, rows, nbreak, nadd);
+        } else {
+            iface_diff_report(module, &decl, "signature", true, copy_bytes("signature changed"), text, rows, nbreak, nadd);
+        }
     }
     if old.has_effects != new.has_effects || ((old.caps != new.caps)) {
         // The lattice is closed on both sides, so a newly promised cap is captured by the closure.

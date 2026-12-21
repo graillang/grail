@@ -2,29 +2,43 @@ module bitset;
 
 use ops;
 
-// A set of the variants of an enum, one bit per variant in a single word (grail-0.4.0-spec.md,
-// 3.9). `E` is any enum whose variants carry nothing, 64 of them at most - the built-in bound
-// `Ordinal`, whose `e.ordinal()` is the variant's index - so `BitSet<Flag>` costs what a `u64` costs
-// and only ever holds `Flag`s:
+// A set of the variants of a closed enum, one bit per variant in a single word.
+// `E` must satisfy the built-in bound `Ordinal` (closed enum, payload-free variants, at most 64):
 //
 //     mut s := BitSet::empty();
 //     s.set(Flag::Bold);
 //     if s.has(Flag::Bold) { ... }
-//     both := a | b;     // union; `&` intersection, `^` symmetric difference, `~` complement
+//     both := a | b;     // union; `&` intersection, `^` symmetric difference, `~` domain-masked complement
 //
-// `~s` flips every one of the 64 bits, so its `count()` includes the bits no variant uses; `has`
-// and the set operations are exact either way.
+// Every construction path (`empty`, `all`, `from_raw`) and complement (`~s`, `s.complement()`)
+// masks to the enum's exact variant domain, so `count()`, `raw()`, and `==` always agree with
+// the cardinality of `E` (including 0-variant, 1-variant, sparse typed, and 64-variant enums).
 $copy pub struct BitSet<E: Ordinal> {
-    pub bits: u64
+    bits: u64
 }
+
+fn domain_mask<E: Ordinal>() -> u64 {
+    mut mask: u64 = 0;
+    mut n: u64 = 0;
+    @for _ in variants(E) {
+        mask = mask | (1 << n);
+        n += 1;
+    }
+    return mask;
+}
+
 impl<E: Ordinal> BitSet<E> {
     // The set with no variants in it.
     pub fn empty() -> BitSet<E> {
         BitSet { bits: 0 }
     }
-    // The set whose bit `i` is variant `i`: what `raw()` gave back, or a mask from C.
+    // The set containing every variant of `E`.
+    pub fn all() -> BitSet<E> {
+        BitSet { bits: domain_mask<E>() }
+    }
+    // The set whose bit `i` is variant `i`, masked to the valid variant domain of `E`.
     pub fn from_raw(bits: u64) -> BitSet<E> {
-        BitSet { bits: bits }
+        BitSet { bits: bits & domain_mask<E>() }
     }
     pub fn raw(&self) -> u64 {
         self.bits
@@ -58,6 +72,10 @@ impl<E: Ordinal> BitSet<E> {
     pub fn diff(&self, other: &BitSet<E>) -> BitSet<E> {
         BitSet { bits: self.bits & ~other.bits }
     }
+    // The variants of `E` not in this set (masked to the domain of `E`).
+    pub fn complement(&self) -> BitSet<E> {
+        BitSet { bits: (~self.bits) & domain_mask<E>() }
+    }
 }
 impl<E: Ordinal> ops::BitOr for BitSet<E> {
     type Output = BitSet<E>;
@@ -80,7 +98,7 @@ impl<E: Ordinal> ops::BitXor for BitSet<E> {
 impl<E: Ordinal> ops::Not for BitSet<E> {
     type Output = BitSet<E>;
     fn not(self) -> BitSet<E> {
-        BitSet { bits: ~self.bits }
+        BitSet { bits: (~self.bits) & domain_mask<E>() }
     }
 }
 impl<E: Ordinal> ops::Eq for BitSet<E> {
