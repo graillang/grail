@@ -36,7 +36,7 @@ fn main() {
 | `p.byte_add(n)` / `p.wrap_add(n)` | step by `n` bytes, or by `n` elements with wrapping address arithmetic; both keep `p`'s loan |
 | `p.expose()` / `p.with_addr(a)` | the address as a `u64`, and a pointer at address `a` that keeps `p`'s provenance and loan |
 | `from_exposed<T>(a)` | a `*mut T` (a `*T` where one is expected) at an address some `p.expose()` published |
-| `mem::device<T>(a)` | a `mem::Device<T>`: memory Grail does not own, such as a device register; `read`/`write` are single volatile accesses, `at(i)` the `i`-th `T` after it |
+| `mem::device<T>(a)` / `mem::device_region<T>(a, n)` | volatile MMIO register handles: single-register `Device<T>` (with `unsafe` `at(i)`) and bounded `DeviceRegion<T>` (with safe checked `at(i)` and `get(i)`) |
 | `p.read_unaligned()` / `p.write_unaligned(v)` | an integer, bool, char or f32 at any alignment |
 | `p.read_volatile()` / `p.write_volatile(v)` | one access of the pointee's width that the optimizer keeps and does not merge; not atomic |
 
@@ -45,9 +45,11 @@ pointee’s width even when the local lives in a full word. A pointer to a recor
 to its bytes, not a box: `p.add(1)` advances by the record’s layout size, and `p.read()`
 never frees the source storage.
 
-The low-level storage libraries separately use `slot_read`, `slot_write`, `slot_ref`, and
-`slot_mut` for a single **word** holding a value, boxing larger values. Do not use these
-on a pointer to inline storage or mix the two representations.
+Standard-library concurrency primitives (`chan`, `rc`, `sync`, `thread`) internally use
+`slot_read`, `slot_write`, `slot_ref`, and `slot_mut` for one-word boxed holders; these
+operations are internal to the standard library so ordinary `*mut T` pointers unambiguously
+denote inline `T` storage (use `mem::Uninit<T>` with `unsafe` `assume_init` for manual
+inline storage).
 
 `p.read()`, `p.write(v)`, `p.*` and a reference made with `as_ref`/`as_mut` need an address that
 the pointee's alignment divides (its width for a number, its layout's for a record); a misaligned

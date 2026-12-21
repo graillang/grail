@@ -9117,8 +9117,9 @@
   },
   {
     "name": "unsafe-pointer-address-round-trip",
-    "source": "fn main() -> u64 {\n    mut x: u64 = 5;\n    unsafe {\n        p := (&mut x).mut_ptr();\n        a := p.addr();\n        println(a == p.addr());\n        println(0 < a);\n        same := from_exposed<u64>(a);\n        same.write(12);\n    }\n    println(x);\n    return 0;\n}\n",
-    "stdout": "true\ntrue\n12\n"
+    "source": "fn main() -> u64 {\n    mut x: u64 = 5;\n    unsafe {\n        p := (&mut x).mut_ptr();\n        a := p.addr();\n        println(a == p.addr());\n        println(0 < a);\n        exp := p.expose();\n        same := from_exposed<u64>(exp);\n        same.write(12);\n    }\n    println(x);\n    return 0;\n}\n",
+    "stdout": "true\ntrue\n12\n",
+    "note": "`.addr()` observes the integer address; `.expose()` publishes provenance for `from_exposed<T>`"
   },
   {
     "name": "unsafe-pointer-is-copy-and-null",
@@ -26388,7 +26389,7 @@
   },
   {
     "name": "v04-1b-raw-pointer-methods",
-    "source": "fn main() {\n    mut q: u64 = 10;\n    unsafe {\n        pp := (&q).ptr();\n        println(pp.read());\n        mp := (&mut q).mut_ptr();\n        mp.write(11);\n        a := mp.addr();\n        p2 := from_exposed<u64>(a);\n        println(p2.read());\n        p3 := from_exposed<u64>(a);\n        p3.write(12);\n        block := alloc(u32, 4);\n        block.write(5);\n        block.add(1).write(6);\n        block.add(2).write(7);\n        v := block.to_vec(3);\n        println(v);\n        block.free();\n    }\n    println(q);\n}\n",
+    "source": "fn main() {\n    mut q: u64 = 10;\n    unsafe {\n        pp := (&q).ptr();\n        println(pp.read());\n        mp := (&mut q).mut_ptr();\n        mp.write(11);\n        a := mp.expose();\n        p2 := from_exposed<u64>(a);\n        println(p2.read());\n        p3 := from_exposed<u64>(a);\n        p3.write(12);\n        block := alloc(u32, 4);\n        block.write(5);\n        block.add(1).write(6);\n        block.add(2).write(7);\n        v := block.to_vec(3);\n        println(v);\n        block.free();\n    }\n    println(q);\n}\n",
     "stdout": "10\n11\n[5, 6, 7]\n12\n",
     "note": "`(&x).ptr()` / `(&mut x).mut_ptr()` (was ptr_of), `from_exposed<T>(addr)` (was ptr_from_addr), `p.to_vec(n)` on a `*T` (was cslice) and `p.free()` (was free(p))"
   },
@@ -30968,5 +30969,116 @@
     "diagnostic": [
       "a refinement predicate cannot call a function: bad is not pure"
     ]
+  },
+  {
+    "name": "m2-device-at-requires-unsafe",
+    "note": "M2: `Device::at` is `unsafe` because `Device<T>` carries no mapping extent",
+    "source": "use mem;\nfn main() {\n    mut regs := u32[1, 2];\n    d := unsafe { mem::device<u32>((&mut regs[0]).mut_ptr().expose()) };\n    d2 := d.at(1);\n    println(d2.read());\n}\n",
+    "modules": [
+      "lib/mem.grl",
+      "lib/vecs.grl"
+    ],
+    "reject": true,
+    "diagnostic": [
+      "unsafe function called outside an `unsafe` block"
+    ]
+  },
+  {
+    "name": "m2-device-region-bounded-ok",
+    "note": "M2: `mem::DeviceRegion<T>` provides safe bounds-checked register-array access via `at`/`get`",
+    "source": "use mem;\nfn main() {\n    mut regs := u32[10, 20, 30];\n    r := unsafe { mem::device_region<u32>((&mut regs[0]).mut_ptr().expose(), 3) };\n    r.at(1).write(99);\n    println(r.len());\n    println(r.at(1).read());\n    match r.get(5) { Some(_) => println(\"bad\"), None => println(\"none\") }\n}\n",
+    "modules": [
+      "lib/mem.grl",
+      "lib/vecs.grl"
+    ],
+    "stdout": "3\n99\nnone\n"
+  },
+  {
+    "name": "m2-device-region-oob-traps",
+    "note": "M2: `DeviceRegion::at` rejects out-of-bounds index at runtime via `requires index < self.count`",
+    "source": "use mem;\nfn main() {\n    mut regs := u32[10, 20];\n    r := unsafe { mem::device_region<u32>((&mut regs[0]).mut_ptr().expose(), 2) };\n    println(r.at(2).read());\n}\n",
+    "modules": [
+      "lib/mem.grl",
+      "lib/vecs.grl"
+    ],
+    "signal": "SIGABRT",
+    "stderr": "refinement violated: index < self.count",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "m2-uninit-assume-init-requires-unsafe",
+    "note": "M2: `Uninit::assume_init` is `pub unsafe fn` (refused outside `unsafe`)",
+    "source": "use mem;\nfn main() {\n    mut u := mem::Uninit<u64>::new();\n    u.write(42);\n    println(u.assume_init());\n}\n",
+    "modules": [
+      "lib/mem.grl",
+      "lib/vecs.grl"
+    ],
+    "reject": true,
+    "diagnostic": [
+      "unsafe function called outside an `unsafe` block"
+    ]
+  },
+  {
+    "name": "m2-uninit-assume-init-unsafe-ok",
+    "note": "M2: third-party code can call `pub unsafe Uninit::assume_init` inside `unsafe`",
+    "source": "use mem;\nfn main() {\n    mut u := mem::Uninit<u64>::new();\n    u.write(42);\n    v := unsafe { u.assume_init() };\n    println(v);\n}\n",
+    "modules": [
+      "lib/mem.grl",
+      "lib/vecs.grl"
+    ],
+    "stdout": "42\n"
+  },
+  {
+    "name": "m2-cond-cap-user-chan-share-sendonly-ok",
+    "note": "M2: user-defined `unsafe struct MyChan<T>: Send(T: Send), Share(T: Send)` expresses Channel's exact rule without compiler hardcoding",
+    "source": "pub unsafe struct SendOnly: Send { p: *mut u64 }\npub unsafe struct MyChan<T>: Send(T: Send), Share(T: Send) { p: *mut T }\nfn need_share<X: Share>(x: &X) -> u64 { return 1; }\nfn main() {\n    c := unsafe { MyChan<SendOnly> { p: from_exposed<SendOnly>(0) } };\n    println(need_share(&c));\n}\n",
+    "stdout": "1\n"
+  },
+  {
+    "name": "m2-cond-cap-user-arc-send-sendonly-refused",
+    "note": "M2: user-defined `unsafe struct MyArc<T>: Send(T: Send + Share), Share(T: Send + Share)` enforces Arc's exact rule without compiler hardcoding",
+    "source": "pub unsafe struct SendOnly: Send { p: *mut u64 }\npub unsafe struct MyArc<T>: Send(T: Send + Share), Share(T: Send + Share) { p: *mut T }\nfn need_send<X: Send>(x: X) -> u64 { return 1; }\nfn main() {\n    a := unsafe { MyArc<SendOnly> { p: from_exposed<SendOnly>(0) } };\n    println(need_send(a));\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "type does not satisfy Send"
+    ]
+  },
+  {
+    "name": "m2-cond-cap-user-arc-send-sendshare-ok",
+    "note": "M2: user-defined `MyArc<u64>` satisfies both Send and Share",
+    "source": "pub unsafe struct MyArc<T>: Send(T: Send + Share), Share(T: Send + Share) { p: *mut T }\nfn need_both<X: Send + Share>(x: &X) -> u64 { return 2; }\nfn main() {\n    a := unsafe { MyArc<u64> { p: from_exposed<u64>(0) } };\n    println(need_both(&a));\n}\n",
+    "stdout": "2\n"
+  },
+  {
+    "name": "m2-cond-cap-unconditional-phantom-ok",
+    "note": "M2: `unsafe struct Phantom<T>: Send(), Share()` expresses unconditional capabilities over a phantom type param",
+    "source": "$thread_affine struct Local { x: u64 }\npub unsafe struct Phantom<T>: Send(), Share() { tag: u64 }\nfn need_both<X: Send + Share>(x: &X) -> u64 { return 3; }\nfn main() {\n    p := Phantom<Local> { tag: 0 };\n    println(need_both(&p));\n}\n",
+    "stdout": "3\n"
+  },
+  {
+    "name": "m2-slot-read-internal-refused",
+    "note": "M2: raw-pointer `slot_read` is internal to the stdlib one-word holder protocol and refused in user code",
+    "source": "fn main() {\n    mut x: u64 = 7;\n    unsafe {\n        p := (&mut x).mut_ptr();\n        v := p.slot_read();\n        println(v);\n    }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "raw pointer method `slot_read` is internal to the standard library's one-word holder protocol"
+    ]
+  },
+  {
+    "name": "m2-slot-write-internal-refused",
+    "note": "M2: raw-pointer `slot_write` is internal to the stdlib one-word holder protocol and refused in user code",
+    "source": "fn main() {\n    mut x: u64 = 7;\n    unsafe {\n        p := (&mut x).mut_ptr();\n        p.slot_write(8);\n    }\n}\n",
+    "reject": true,
+    "diagnostic": [
+      "raw pointer method `slot_write` is internal to the standard library's one-word holder protocol"
+    ]
+  },
+  {
+    "name": "m2-prov-with-addr-ok",
+    "note": "M2: `.with_addr()` preserves pointer provenance without exposing the allocation",
+    "source": "fn main() {\n    unsafe {\n        p := alloc(u64, 2);\n        p.write(55);\n        p.add(1).write(66);\n        a := p.addr() + 8;\n        q := p.with_addr(a);\n        println(q.read());\n        p.free();\n    }\n}\n",
+    "stdout": "66\n"
   }
 ]

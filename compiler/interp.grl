@@ -95,8 +95,11 @@ const O_CLTD: u64 = 58;
 const O_ATOM: u64 = 59;
 const O_LEASE: u64 = 60;
 const O_UNINIT: u64 = 61;
+const O_PROV: u64 = 62;
 // A tag with this bit names a lease (index + 1 below it); without it, a block (index + 1).
 const LEASE: u64 = 2147483648;
+// A tag with this bit marks a pointer recovered via `from_exposed` from an unexposed address.
+const UNEXPOSED: u64 = 1073741824;
 
 // The program: instructions in emission order, three operand slots each, and the data image.
 struct Prog {
@@ -1276,6 +1279,14 @@ fn decode_one(p: &mut Prog, i: u64) -> bool {
         p.w[i] = 8;
         p.aux[i] = same(m, "lease.mut").u64();
     }
+    if starts(m, "prov.") {
+        p.op[i] = O_PROV;
+        p.w[i] = 8;
+        if same(m, "prov.strip") { p.aux[i] = 0; }
+        else if same(m, "prov.expose") { p.aux[i] = 1; }
+        else if same(m, "prov.recover") { p.aux[i] = 2; }
+        else { p.aux[i] = 3; }
+    }
     if starts(m, "atom.") {
         line := p.text[a..e].copy();
         at := machine::atom_parse(line);
@@ -1303,7 +1314,7 @@ fn decode_one(p: &mut Prog, i: u64) -> bool {
         m.append(rest);
         k = j2;
     }
-    if (p.op[i] != O_LEASE) && (p.op[i] != O_UNINIT) && !mnemonic(&mut p, i, m) {
+    if (p.op[i] != O_LEASE) && (p.op[i] != O_UNINIT) && (p.op[i] != O_PROV) && !mnemonic(&mut p, i, m) {
         line := p.text[a..e].copy();
         p.error = "instruction ".copy();
         p.error.append(line);
@@ -1473,6 +1484,10 @@ struct M {
     xtl: u64[],
     xth: u64[],
     rtag: u32[][],
+    // 1 once block k's address was explicitly published by `.expose()` (strict provenance).
+    aexposed: u8[],
+    // Stack addresses explicitly published by `.expose()`.
+    exp_stack: u64[],
     // Growth in flight: the call depth it returns to, the block it was given, the size it asked for.
     rpend: u64[],
     // A free that went through to the allocator, by the call depth it returns to.
@@ -1531,7 +1546,7 @@ fn new_machine() -> M {
         rb: u64[], rm: u64[][], rsz: u64[], rlo: u64[], hit: 0, sorted: u64[], stack_r: NONE, mmap_next: MMAP, stop: 0, code: 0, why: u8[], calls: u64[], seed: 88172645463325252, slept: 0,
         check: false, abase: u64[], asize: u64[], alive: u64[], asite: u64[], afree: u64[], rown: u32[][], pend: u64[],
         quarantine: u64[], draining: false, leak_check: false, hook: u8[], free_fn: NONE,
-        rt: u64[], xtl: u64[], xth: u64[], rtag: u32[][], rpend: u64[], fpend: u64[],
+        rt: u64[], xtl: u64[], xth: u64[], rtag: u32[][], aexposed: u8[], exp_stack: u64[], rpend: u64[], fpend: u64[],
         lblock: u64[], lparent: u64[], lbase: u64[], lsize: u64[], lmut: u64[], lalive: u64[], lsite: u64[], lend: u64[],
         bleases: u64[][], lcode: 0,
         ths: Th[], cur: 0, slice: 4096, next_tid: 4242, fds: Fd[], t0_mono: 0, t0_wall: 0, jumped: 0, nsys: 0, nswitch: 0,
@@ -1641,8 +1656,21 @@ fn set_mem_tag(m: &mut M, addr: u64, w: u64, tag: u64) {
 }
 // An access the program makes through a pointer derived from block `tag - 1`.
 fn check_prov(m: &mut M, tag: u64, addr: u64, w: u64, write: bool) {
+    if m.stop != 0 {
+        return;
+    }
+    if (tag & UNEXPOSED) != 0 {
+        mut why := "provenance violation: ".copy();
+        if write { why.append("write of "); } else { why.append("read of "); }
+        why.append(dec(w));
+        why.append(" bytes through a pointer recovered by `from_exposed` from an address that was never published with `.expose()` (use `.expose()` or `.with_addr()`, not `.addr()`)");
+        m.why = why;
+        m.stop = 3;
+        m.code = tag ^ UNEXPOSED;
+        return;
+    }
     b := block_of(&m, tag);
-    if (b == 0) || (m.stop != 0) || (b > m.abase.len()) {
+    if (b == 0) || (b > m.abase.len()) {
         return;
     }
     k := b - 1;
@@ -3214,6 +3242,7 @@ fn new_block(m: &mut M, p: &Prog, ptr: u64, n: u64) {
     m.asite.push(site);
     m.afree.push(NONE);
     m.bleases.push(u64[]);
+    m.aexposed.push(0);
     mark_block(&mut m, ptr, size, m.abase.len());
     m.rt[0] = m.abase.len();
 }
@@ -3221,6 +3250,9 @@ fn new_block(m: &mut M, p: &Prog, ptr: u64, n: u64) {
 // difference or a hash computed from a pointer is not a pointer, and must not lend its tag to the
 // value it is later added to.
 fn near(m: &M, tag: u64, v: u64) -> u64 {
+    if (tag & UNEXPOSED) != 0 {
+        return tag;
+    }
     b := block_of(&m, tag);
     if (b == 0) || (b > m.abase.len()) {
         return 0;
@@ -3233,6 +3265,9 @@ fn near(m: &M, tag: u64, v: u64) -> u64 {
 }
 // The block a tag belongs to (index + 1), through its lease when it is one.
 fn block_of(m: &M, tag: u64) -> u64 {
+    if (tag & UNEXPOSED) != 0 {
+        return 0;
+    }
     if (tag & LEASE) == 0 {
         return tag;
     }
@@ -3874,6 +3909,71 @@ fn step(m: &mut M, p: &Prog) {
         m.lend.push(NONE);
         m.bleases[b - 1].push(index);
         put_t(&mut m, &p, j + 1, 8, v, LEASE | (index + 1));
+        return;
+    }
+    if op == O_PROV {
+        kind := p.aux[i];
+        if kind == 0 {
+            // prov.strip SLOT: `.addr()` observes address only, stripping provenance without exposing.
+            a := get(&mut m, &p, j, 8);
+            put_t(&mut m, &p, j, 8, a, 0);
+        } else if kind == 1 {
+            // prov.expose SLOT: `.expose()` publishes allocation/stack provenance and returns an integer.
+            a := get(&mut m, &p, j, 8);
+            t := tag_of(&mut m, &p, j, 8);
+            if m.check {
+                b := block_of(&m, t);
+                if (b != 0) && (b <= m.aexposed.len()) {
+                    m.aexposed[b - 1] = 1;
+                } else if (m.stack_r != NONE) && (a >= m.rb[m.stack_r]) && (a < m.rb[m.stack_r].wrap_add(m.rsz[m.stack_r])) {
+                    mut seen := false;
+                    for si in m.exp_stack.len() {
+                        if m.exp_stack[si] == a { seen = true; break; }
+                    }
+                    if !seen { m.exp_stack.push(a); }
+                } else if a != 0 {
+                    r := region(&mut m, a, 1);
+                    if (r != NONE) && (m.rown[r].len() != 0) {
+                        id := owner(&m, r, a);
+                        if (id != 0) && (id <= m.aexposed.len()) {
+                            m.aexposed[id - 1] = 1;
+                        }
+                    }
+                }
+            }
+            put_t(&mut m, &p, j, 8, a, 0);
+        } else if kind == 2 {
+            // prov.recover SLOT: `from_exposed<T>(a)` recovers exposed provenance or tags UNEXPOSED.
+            a := get(&mut m, &p, j, 8);
+            t := tag_of(&mut m, &p, j, 8);
+            if m.check && (a != 0) && (t == 0) {
+                r := region(&mut m, a, 1);
+                if (r != NONE) && (m.rown[r].len() != 0) {
+                    id := owner(&m, r, a);
+                    if (id != 0) && (id <= m.aexposed.len()) {
+                        if m.aexposed[id - 1] != 0 {
+                            put_t(&mut m, &p, j, 8, a, id);
+                        } else {
+                            put_t(&mut m, &p, j, 8, a, UNEXPOSED | id);
+                        }
+                    }
+                } else if (m.stack_r != NONE) && (a >= m.rb[m.stack_r]) && (a < m.rb[m.stack_r].wrap_add(m.rsz[m.stack_r])) {
+                    mut ok := false;
+                    for si in m.exp_stack.len() {
+                        e := m.exp_stack[si];
+                        if (a >= e) && (a - e < 4096) { ok = true; break; }
+                    }
+                    if !ok {
+                        put_t(&mut m, &p, j, 8, a, UNEXPOSED);
+                    }
+                }
+            }
+        } else {
+            // prov.with BASE,DST: `.with_addr(a)` transfers BASE's provenance onto DST.
+            t := tag_of(&mut m, &p, j, 8);
+            a := get(&mut m, &p, j + 1, 8);
+            put_t(&mut m, &p, j + 1, 8, a, t);
+        }
         return;
     }
     if op == O_NOP {

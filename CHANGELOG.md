@@ -1,5 +1,17 @@
 ## Unreleased
 
+- Consolidated unsafe safety, conditional concurrency capabilities, and strict provenance (M2):
+  - Marked `mem::Device::at` `pub unsafe fn`, added bounded `mem::DeviceRegion<T>` via
+    `mem::device_region` with safe checked `at`/`get`, exposed `pub unsafe fn Uninit::assume_init`,
+    and enabled `unsafe fn` / `pub unsafe fn` methods inside `impl` blocks.
+  - Added expressible conditional capability bounds on `unsafe struct` declarations (e.g.,
+    `Send(T: Send), Share(T: Send)` on `chan::Channel<T>` and `Send(T: Send + Share), Share(T: Send + Share)`
+    on `rc::Arc<T>`, serialized in `.iface`), deleting all nominal compiler hardcoding for `Channel`/`Arc`.
+  - Enforced normative `.addr()` (observation-only) vs `.expose()` (publishes provenance) vs
+    `.with_addr()` (preserves provenance) in the `--check` interpreter (`O_PROV`), migrated stdlib
+    and fixtures off `.addr()`-to-`from_exposed` round-trips, and restricted raw-pointer `slot_*`
+    holder methods to internal standard-library modules so `*mut T` denotes inline `T` storage.
+
 - Unified contract and refinement checking across every call boundary (M1):
   - Call-site refinement proving, constant-false rejection, and `--strict-refinements` /
     `$strict` now apply uniformly to inherent and `impl` methods (e.g., `v.par_chunks_mut(0, ...)`

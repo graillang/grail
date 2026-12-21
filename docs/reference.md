@@ -1113,6 +1113,13 @@ fn main() {
 - Capabilities are derived structurally for ordinary structs/enums. Foreign-backed structs opt in
   explicitly with `unsafe struct C<T>: Send, Share { ... }`, and handles with
   `handle H: Send;` or `handle H: Send, Share;`. (`Share` implies `Send`.)
+- **Conditional capability bounds:** A generic `unsafe struct` may specify exact per-parameter
+  bounds on `Send` and `Share` instead of the default (`Send` requires every parameter `Send`;
+  `Share` requires every parameter `Send + Share`), e.g.
+  `unsafe struct Channel<T>: Send(T: Send), Share(T: Send)` or
+  `unsafe struct Arc<T>: Send(T: Send + Share), Share(T: Send + Share)` or unconditional
+  `unsafe struct Phantom<T>: Send(), Share()`. Both standard-library and third-party concurrent
+  containers use this same mechanism with no nominal compiler exceptions.
 
 ### Structured Tasks (`task_scope`, `Scope`, `Task`, `lib/task`)
 
@@ -1273,16 +1280,21 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
 ### Raw Pointers and Provenance
 
 - Types: `*T` (read-only) and `*mut T` (writable).
-- Construction: `(&x).ptr()` (`*T`), `(&mut x).mut_ptr()` (`*mut T`) — both retain the source
-  reference's borrow/provenance until last use; `alloc(T, n)` / `alloc_uninit(T, n)`;
-  `from_exposed<T>(addr)` after `p.expose()`, or `p.with_addr(addr)` keeping `p`'s provenance.
-- Operations (inside `unsafe`): `p.*`, `p.read()`, `p.write(v)` (naturally aligned),
-  `p.read_unaligned()`, `p.write_unaligned(v)`, `p.read_volatile()`, `p.write_volatile(v)`
-  (scalars; or `mem::device<T>(addr)` for MMIO), `p.add(n)`, `p.sub(n)`, `p.byte_add(n)`,
-  `p.wrap_add(n)`, `p.cast(U)`, `p.is_null()`, `p.slot_read()`, `p.slot_write(v)`.
+- Construction & strict provenance: `(&x).ptr()` (`*T`), `(&mut x).mut_ptr()` (`*mut T`) — both
+  retain the source reference's borrow/provenance until last use; `alloc(T, n)` / `alloc_uninit(T, n)`;
+  `p.addr()` observes the integer address **without** publishing provenance; `p.expose()` explicitly
+  publishes provenance so `from_exposed<T>(addr)` may recover it; `p.with_addr(addr)` preserves `p`'s
+  provenance at a new address without exposing it.
+- Operations (inside `unsafe`): `p.*`, `p.read()`, `p.write(v)` (naturally aligned inline `T` storage),
+  `p.read_unaligned()`, `p.write_unaligned(v)`, `p.read_volatile()`, `p.write_volatile(v)` (scalars;
+  or `mem::device<T>(addr)` with `unsafe` `Device::at`, and bounded `mem::device_region<T>(addr, count)`
+  with safe checked `DeviceRegion::at`/`get`), `p.add(n)`, `p.sub(n)`, `p.byte_add(n)`,
+  `p.wrap_add(n)`, `p.cast(U)`, `p.is_null()`. `mem::Uninit<T>::assume_init` is `pub unsafe fn`.
+  The compiler's one-word holder protocol (`slot_read`/`slot_write`/`slot_ref`/`slot_mut`) is internal
+  to the standard library and not part of the public `*mut T` inline-storage contract.
 - Run `grail run --check` / `grail test --check` to execute unsafe code under the checking
-  interpreter, which detects use-after-free, double free, leaks, aliasing violations, uninitialized
-  reads, and data races.
+  interpreter, which detects use-after-free, double free, leaks, aliasing violations, unexposed
+  `from_exposed(p.addr())` provenance violations, uninitialized reads, and data races.
 
 ### C Interop (`extern "C"`)
 

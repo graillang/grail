@@ -36,8 +36,9 @@ impl<T> Uninit<T> {
         }
     }
 
-    // Takes the value out. The slot must hold one written by `write` and not yet taken.
-    fn assume_init(&mut self) -> T {
+    // Takes the value out. The caller vouches that the slot holds a value written by `write`
+    // and not yet taken.
+    pub unsafe fn assume_init(&mut self) -> T {
         unsafe {
             return self.mut_ptr().cast(T).read();
         }
@@ -83,14 +84,14 @@ impl<T, @N: u64> Bounded<T, N> {
             return None;
         }
         self.used -= 1;
-        Some((&mut self.items[self.used]).assume_init())
+        Some(unsafe { (&mut self.items[self.used]).assume_init() })
     }
 
     // Drops the values last first.
     pub fn clear(&mut self) {
         while self.used != 0 {
             self.used -= 1;
-            v := (&mut self.items[self.used]).assume_init();
+            v := unsafe { (&mut self.items[self.used]).assume_init() };
         }
     }
 }
@@ -132,9 +133,53 @@ impl<T> Device<T> {
     }
 
     // The `index`-th `T` after this one, as a register array is laid out.
-    pub fn at(&self, index: u64) -> Device<T> {
+    // Unsafe because `Device<T>` carries no mapping extent: the caller vouches that the derived
+    // register address is valid for volatile accesses of `T`. For bounds-checked register arrays,
+    // use `DeviceRegion<T>` via `mem::device_region`.
+    pub unsafe fn at(&self, index: u64) -> Device<T> {
         unsafe {
-            return Device<T> { addr: from_exposed<T>(self.addr).add(index).addr() };
+            return Device<T> { addr: from_exposed<T>(self.addr).add(index).expose() };
         }
+    }
+}
+
+// A bounded contiguous region of `count` volatile device registers of type `T` starting at `addr`.
+pub struct DeviceRegion<T> {
+    addr: u64,
+    count: u64
+}
+
+// The caller vouches that `[addr, addr + count * sizeof(T))` stays valid for volatile accesses
+// of `T` for as long as the region (and any derived `Device<T>`) is used.
+pub unsafe fn device_region<T>(addr: u64, count: u64) -> DeviceRegion<T> {
+    DeviceRegion<T> { addr: addr, count: count }
+}
+
+impl<T> DeviceRegion<T> {
+    pub fn addr(&self) -> u64 {
+        self.addr
+    }
+
+    pub fn len(&self) -> u64 {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    // Bounds-checked volatile register handle at `index` (0 <= index < self.len()).
+    pub fn at(&self, index: u64 requires index < self.count) -> Device<T> {
+        unsafe {
+            return Device<T> { addr: from_exposed<T>(self.addr).add(index).expose() };
+        }
+    }
+
+    // Checked optional access for dynamic indices.
+    pub fn get(&self, index: u64) -> Device<T>? {
+        if index >= self.count {
+            return None;
+        }
+        Some(unsafe { Device<T> { addr: from_exposed<T>(self.addr).add(index).expose() } })
     }
 }

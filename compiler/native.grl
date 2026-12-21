@@ -94,6 +94,9 @@ struct Decl {
     // transferable`, THREAD_AFFINE (2) for `$thread_affine`, 0 for what its fields are.
     transfer: u64,
     share: u64,
+    // Per-type-parameter capability masks when transfer == 3 / share == 3 (bit 1 = Send, bit 2 = Share).
+    send_reqs: u64[],
+    share_reqs: u64[],
     // 1 for `extern record`: fields use C layout (natural alignment, padding).
     c_layout: u64,
     first: u64,
@@ -20348,28 +20351,20 @@ fn transfer_capability(
             audited = c.decls[arg].transfer;
         }
         if audited != 0 {
-            dm := c.decls[arg].module.copy();
-            dn := c.decls[arg].name.copy();
-            is_chan := same(dm, "chan") && same(dn, "Channel");
-            is_arc := same(dm, "rc") && same(dn, "Arc");
             args := type_args(&mut c, ty);
+            reqs := if shared == 0 { copy_numbers(&c.decls[arg].send_reqs) } else { copy_numbers(&c.decls[arg].share_reqs) };
             for i in args.len() {
-                if is_chan {
-                    if transfer_capability(&mut c, args[i], 0, &mut trail, depth + 1) == 0 {
-                        trail.pop() ?? panic("trail is not empty");
-                        return 0;
-                    }
-                } else if is_arc || (shared != 0) {
-                    if (transfer_capability(&mut c, args[i], 0, &mut trail, depth + 1) == 0)
-                        || (transfer_capability(&mut c, args[i], 1, &mut trail, depth + 1) == 0) {
-                        trail.pop() ?? panic("trail is not empty");
-                        return 0;
-                    }
-                } else {
-                    if transfer_capability(&mut c, args[i], 0, &mut trail, depth + 1) == 0 {
-                        trail.pop() ?? panic("trail is not empty");
-                        return 0;
-                    }
+                mut need: u64 = if shared != 0 { 3 } else { 1 };
+                if audited == 3 {
+                    need = if i < reqs.len() { reqs[i] } else { 0 };
+                }
+                if ((need & 1) != 0) && (transfer_capability(&mut c, args[i], 0, &mut trail, depth + 1) == 0) {
+                    trail.pop() ?? panic("trail is not empty");
+                    return 0;
+                }
+                if ((need & 2) != 0) && (transfer_capability(&mut c, args[i], 1, &mut trail, depth + 1) == 0) {
+                    trail.pop() ?? panic("trail is not empty");
+                    return 0;
                 }
             }
             trail.pop() ?? panic("trail is not empty");
@@ -24229,6 +24224,8 @@ fn tuple_decl(c: &mut C, count: u64) -> u64 {
                 opaque: 0,
                 transfer: 0,
                 share: 0,
+                send_reqs: u64[],
+                share_reqs: u64[],
                 c_layout: 0,
                 first: first,
                 count: count,
@@ -25386,6 +25383,8 @@ fn make_option_type(c: &mut C, inner: u64) -> u64 {
             opaque: 0,
             transfer: 0,
             share: 0,
+            send_reqs: u64[],
+            share_reqs: u64[],
             c_layout: 0,
             first: first,
             count: 2,
@@ -25688,6 +25687,8 @@ fn make_union(c: &mut C, args: u64[], success: u64, module: u8[], prefix: &[u8])
                     opaque: 0,
                     transfer: 0,
                     share: 0,
+                    send_reqs: u64[],
+                    share_reqs: u64[],
                     c_layout: 0,
                     first: first,
                     count: args.len(),
@@ -26897,6 +26898,8 @@ fn distinct_declaration(c: &mut C, pass: u64) {
                     opaque: 0,
                     transfer: 0,
                     share: 0,
+                    send_reqs: u64[],
+                    share_reqs: u64[],
                     c_layout: 0,
                     first: first,
                     count: count,
@@ -27094,6 +27097,8 @@ fn handle_declaration(c: &mut C, pass: u64) {
                 opaque: 1,
                 transfer: transfer,
                 share: share,
+                send_reqs: u64[],
+                share_reqs: u64[],
                 c_layout: 0,
                 first: 0,
                 count: 0,
@@ -27181,6 +27186,8 @@ fn decl(c: &mut C, pass: u64) {
     unsafe_decl := c.pending_unsafe.replace(0);
     mut transfer := 0;
     mut share := 0;
+    mut send_reqs := u64[];
+    mut share_reqs := u64[];
     // `struct File: linear { .. }`: a value that is never dropped implicitly, so every normal path
     // must consume it - pass it on, return it, or take it apart (docs: cleanup-and-boundaries.md).
     mut linear := 0;
@@ -27211,17 +27218,69 @@ fn decl(c: &mut C, pass: u64) {
         }
         mut more := 1;
         while more != 0 {
+            mut is_send_cap := false;
             if is(&mut c, "Send") {
-                transfer = 1;
-            } else if is(&mut c, "Share") {
-                share = 1;
-            } else {
+                is_send_cap = true;
+            } else if !is(&mut c, "Share") {
                 fail(
                     &mut c,
-                    "a struct is classified `Send` or `Send, Share`; a struct with no classification is what its fields are"
+                    "a struct is classified `Send` or `Send, Share` (optionally with parameter bounds like `Send(T: Send), Share(T: Send)`); a struct with no classification is what its fields are"
                 );
             }
             advance(&mut c);
+            if eat(&mut c, "(") {
+                mut mask := u64[0; c.tnames.len()];
+                if !eat(&mut c, ")") {
+                    while true {
+                        pname := ident(&mut c);
+                        mut pidx := NO_TYPE;
+                        for ti in c.tnames.len() {
+                            if same(c.tnames[ti], pname) {
+                                pidx = ti;
+                                break;
+                            }
+                        }
+                        if pidx == NO_TYPE {
+                            mut msg := copy_bytes("unknown type parameter `");
+                            push_bytes(&mut msg, pname);
+                            push_bytes(&mut msg, "` in conditional capability clause");
+                            fail(&mut c, msg);
+                        }
+                        expect(&mut c, ":");
+                        mut bits: u64 = 0;
+                        while true {
+                            if eat(&mut c, "Send") {
+                                bits = bits | 1;
+                            } else if eat(&mut c, "Share") {
+                                bits = bits | 2;
+                            } else {
+                                fail(&mut c, "expected `Send` or `Share` in conditional capability bound");
+                            }
+                            if !eat(&mut c, "+") {
+                                break;
+                            }
+                        }
+                        mask[pidx] = mask[pidx] | bits;
+                        if eat(&mut c, ")") {
+                            break;
+                        }
+                        expect(&mut c, ",");
+                    }
+                }
+                if is_send_cap {
+                    transfer = 3;
+                    send_reqs = mask;
+                } else {
+                    share = 3;
+                    share_reqs = mask;
+                }
+            } else {
+                if is_send_cap {
+                    transfer = 1;
+                } else {
+                    share = 1;
+                }
+            }
             more = eat(&mut c, ",").u64();
         }
     }
@@ -27331,6 +27390,8 @@ fn decl(c: &mut C, pass: u64) {
                         opaque: 0,
                         transfer: transfer,
                         share: share,
+                        send_reqs: copy_numbers(&send_reqs),
+                        share_reqs: copy_numbers(&share_reqs),
                         c_layout: 0,
                         first: 0,
                         count: 0,
@@ -27514,6 +27575,8 @@ fn decl(c: &mut C, pass: u64) {
             opaque: 0,
             transfer: transfer,
             share: share,
+            send_reqs: send_reqs,
+            share_reqs: share_reqs,
             c_layout: 0,
             first: first,
             count: count,
@@ -29174,6 +29237,8 @@ fn ffi_record(c: &mut C, pass: u64) {
                         opaque: 0,
                         transfer: 0,
                         share: 0,
+                        send_reqs: u64[],
+                        share_reqs: u64[],
                         c_layout: 1,
                         first: 0,
                         count: 0,
@@ -29253,6 +29318,8 @@ fn ffi_record(c: &mut C, pass: u64) {
             opaque: 0,
             transfer: 0,
             share: 0,
+            send_reqs: u64[],
+            share_reqs: u64[],
             c_layout: 1,
             first: first,
             count: count,
@@ -30276,6 +30343,8 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> FnReg[] {
                         opaque: 0,
                         transfer: 0,
                         share: 0,
+                        send_reqs: u64[],
+                        share_reqs: u64[],
                         c_layout: 0,
                         first: first,
                         count: 2 + nc,
@@ -31437,6 +31506,8 @@ fn par_clone_decls(src: &Decl[]) -> Decl[] {
                 opaque: d.opaque,
                 transfer: d.transfer,
                 share: d.share,
+                send_reqs: copy_numbers(&d.send_reqs),
+                share_reqs: copy_numbers(&d.share_reqs),
                 c_layout: d.c_layout,
                 first: d.first,
                 count: d.count,
@@ -36254,6 +36325,9 @@ fn implementation(c: &mut C, pass: u64) {
                     break;
                 }
             }
+            if eat(&mut c, "unsafe") {
+                c.pending_unsafe = 1;
+            }
             saved_mdep := c.in_deprecated;
             func(&mut c, pass, public);
             c.in_deprecated = saved_mdep;
@@ -36466,6 +36540,9 @@ fn implementation(c: &mut C, pass: u64) {
         }
         before := c.funcs.len();
         // func prepends the implementation's own parameters (prepend_impl_params).
+        if eat(&mut c, "unsafe") {
+            c.pending_unsafe = 1;
+        }
         saved_tdep := c.in_deprecated;
         func(&mut c, pass, 0);
         c.in_deprecated = saved_tdep;
@@ -41002,6 +41079,18 @@ fn in_std_dir(c: &C, path: &[u8]) -> u64 {
         return 1;
     }
     return 0;
+}
+// Whether the currently compiling source or replayed `.iface` template belongs to the standard library.
+fn in_std_context(c: &C) -> bool {
+    if (c.raw != 0) || (in_std_dir(&c, site_path(&c, c.file)) != 0) {
+        return true;
+    }
+    for si in c.iface_list.len() {
+        if (c.iface_list[si].std != 0) && same(c.iface_list[si].module, c.module) {
+            return true;
+        }
+    }
+    return false;
 }
 // ---- module roots: the compiler resolves `use` (docs/design/module-resolution.md) ---------------
 //
@@ -57145,6 +57234,8 @@ fn fn_value_decl(c: &mut C) -> u64 {
                 opaque: 0,
                 transfer: 0,
                 share: 0,
+                send_reqs: u64[],
+                share_reqs: u64[],
                 c_layout: 0,
                 first: first,
                 count: 3,
@@ -62550,6 +62641,8 @@ fn task_failure_type(c: &mut C) -> u64 {
                     opaque: 0,
                     transfer: 0,
                     share: 0,
+                    send_reqs: u64[],
+                    share_reqs: u64[],
                     c_layout: 0,
                     first: first,
                     count: 3,
@@ -66652,6 +66745,8 @@ fn closure_literal(c: &mut C) -> Val {
                 opaque: 0,
                 transfer: 0,
                 share: 0,
+                send_reqs: u64[],
+                share_reqs: u64[],
                 c_layout: 0,
                 first: first,
                 count: count,
@@ -69674,8 +69769,16 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
     mode := ty_mode(&mut c, pty);
     if same(name, "addr") {
         expect(&mut c, ")");
+        mut out_slot := address;
+        if c.interp != 0 {
+            get(&mut c, address, "%rax");
+            out_slot = save(&mut c);
+            o(&mut c, "prov.strip ");
+            stack_slot(&mut c, out_slot);
+            c.out.push(10);
+        }
         release_temporary(&mut c, word);
-        return val(address, 0);
+        return val(out_slot, 0);
     }
     if same(name, "is_null") {
         expect(&mut c, ")");
@@ -69769,12 +69872,27 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
         }
         get(&mut c, nx.t, "%rax");
         slot := save(&mut c);
+        if c.interp != 0 {
+            o(&mut c, "prov.with ");
+            stack_slot(&mut c, address);
+            c.out.push(44);
+            stack_slot(&mut c, slot);
+            c.out.push(10);
+        }
         return derived_pointer(&mut c, word, slot, pty);
     }
     if same(name, "expose") {
         expect(&mut c, ")");
+        mut out_slot := address;
+        if c.interp != 0 {
+            get(&mut c, address, "%rax");
+            out_slot = save(&mut c);
+            o(&mut c, "prov.expose ");
+            stack_slot(&mut c, out_slot);
+            c.out.push(10);
+        }
         release_temporary(&mut c, word);
-        return val(address, 0);
+        return val(out_slot, 0);
     }
     if same(name, "add") || same(name, "sub") {
         nv := expr(&mut c, 0);
@@ -69802,6 +69920,10 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
     // A one-word holder is not a pointer to a record's fields: only these explicit
     // slot operations may box a frame value and take it out of its box again.
     if same(name, "slot_read") {
+        if !in_std_context(&c) {
+            diag_help(&mut c, "`*mut T` pointers denote inline `T` storage; use `.read()`/`.write()`/`.as_ref()`/`.as_mut()` or `mem::Uninit<T>`");
+            fail(&mut c, "raw pointer method `slot_read` is internal to the standard library's one-word holder protocol");
+        }
         expect(&mut c, ")");
         ptr_check_aligned(&mut c, address, 8);
         get(&mut c, address, "%rax");
@@ -69815,6 +69937,10 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
         return val(slot, pointee);
     }
     if same(name, "slot_write") {
+        if !in_std_context(&c) {
+            diag_help(&mut c, "`*mut T` pointers denote inline `T` storage; use `.read()`/`.write()`/`.as_ref()`/`.as_mut()` or `mem::Uninit<T>`");
+            fail(&mut c, "raw pointer method `slot_write` is internal to the standard library's one-word holder protocol");
+        }
         pointer_writable(&mut c, mode);
         v := pointer_operand(&mut c, pointee, true);
         expect(&mut c, ")");
@@ -69893,6 +70019,10 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
     }
     slot_ref := same(name, "slot_ref") || same(name, "slot_mut");
     if inline_ref || slot_ref || same(name, "as_ref") || same(name, "as_mut") {
+        if slot_ref && !in_std_context(&c) {
+            diag_help(&mut c, "`*mut T` pointers denote inline `T` storage; use `.as_ref()`/`.as_mut()` or `mem::Uninit<T>`");
+            fail(&mut c, "raw pointer methods `slot_ref`/`slot_mut` are internal to the standard library's one-word holder protocol");
+        }
         expect(&mut c, ")");
         if slot_ref {
             ptr_check_aligned(&mut c, address, 8);
@@ -70196,7 +70326,15 @@ fn from_exposed_builtin(c: &mut C, expected: u64) -> Val {
     if (expected != 0) && (expected != NO_TYPE) && is_type_id(expected) && (ty_kind(&mut c, expected) == 34) {
         mode = ty_mode(&mut c, expected);
     }
-    return val(x.t, intern_full(&mut c, 34, pointee, mode, u64[]));
+    mut out_slot := x.t;
+    if c.interp != 0 {
+        get(&mut c, x.t, "%rax");
+        out_slot = save(&mut c);
+        o(&mut c, "prov.recover ");
+        stack_slot(&mut c, out_slot);
+        c.out.push(10);
+    }
+    return val(out_slot, intern_full(&mut c, 34, pointee, mode, u64[]));
 }
 fn scalar_method(c: &mut C, xt: u64, xty: u64, name: &[u8], lstart: u64, dot_at: u64, targ: u64) -> Val {
     if same(name, "wrap_add") || same(name, "wrap_sub") || same(name, "wrap_mul") || same(name, "wrap_pow") {
@@ -89905,7 +90043,21 @@ fn iface_enc_decl(c: &mut C, index: u64, module: &[u8], deps: &mut u64[], text: 
     iface_wv(&mut body, c.decls[index].types);
     iface_wv(&mut body, c.decls[index].regions);
     iface_wv(&mut body, c.decls[index].transfer);
+    if c.decls[index].transfer == 3 {
+        sr := copy_numbers(&c.decls[index].send_reqs);
+        iface_wv(&mut body, sr.len());
+        for si in sr.len() {
+            iface_wv(&mut body, sr[si]);
+        }
+    }
     iface_wv(&mut body, c.decls[index].share);
+    if c.decls[index].share == 3 {
+        shr := copy_numbers(&c.decls[index].share_reqs);
+        iface_wv(&mut body, shr.len());
+        for si in shr.len() {
+            iface_wv(&mut body, shr[si]);
+        }
+    }
     mut layout_mod: u64 = 0;
     if c.decls[index].is_packed != 0 {
         layout_mod = 1;
@@ -91637,7 +91789,21 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
     params := iface_rv(&mut p);
     lifetimes := iface_rv(&mut p);
     transfer := iface_rv(&mut p);
+    mut send_reqs := u64[];
+    if transfer == 3 {
+        nsr := iface_rv(&mut p);
+        for si in nsr {
+            send_reqs.push(iface_rv(&mut p));
+        }
+    }
     share := iface_rv(&mut p);
+    mut share_reqs := u64[];
+    if share == 3 {
+        nshr := iface_rv(&mut p);
+        for si in nshr {
+            share_reqs.push(iface_rv(&mut p));
+        }
+    }
     layout_mod := iface_rv(&mut p);
     is_packed := (layout_mod == 1).u64();
     align_override := layout_mod / 2;
@@ -91670,6 +91836,21 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
         if kind == 3 {
             iface_rt_num(&mut p, " transfer=", transfer);
             iface_rt_num(&mut p, " share=", share);
+        } else if (transfer == 3) || (share == 3) {
+            if transfer == 3 {
+                push_bytes(&mut p.rtext, " send_reqs=");
+                for si in send_reqs.len() {
+                    if si != 0 { p.rtext.push(44); }
+                    decimal(&mut p.rtext, send_reqs[si]);
+                }
+            }
+            if share == 3 {
+                push_bytes(&mut p.rtext, " share_reqs=");
+                for si in share_reqs.len() {
+                    if si != 0 { p.rtext.push(44); }
+                    decimal(&mut p.rtext, share_reqs[si]);
+                }
+            }
         }
         iface_rt_num(&mut p, " public=", public);
         if is_linear != 0 {
@@ -91704,6 +91885,8 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
             opaque: (kind == 3).u64(),
             transfer: transfer,
             share: share,
+            send_reqs: send_reqs,
+            share_reqs: share_reqs,
             c_layout: (kind == 1).u64(),
             first: 0,
             count: 0,
@@ -92924,6 +93107,8 @@ fn iface_rec_env(c: &mut C, p: &mut IR, home: &[u8]) {
                     opaque: 0,
                     transfer: 0,
                     share: 0,
+                    send_reqs: u64[],
+                    share_reqs: u64[],
                     c_layout: 0,
                     first: 0,
                     count: 0,
