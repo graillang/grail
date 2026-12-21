@@ -116,9 +116,10 @@ surrogate, a value above U+10FFFF and a truncated sequence are all rejected), `t
 returns the offset of the first ill-formed sequence (`u64?`), and `text.char_count()` counts
 characters rather than bytes.
 
-`text.chars()` is a lazy iterator of `char` values and `text.char_indices()` of
-`(u64, char)` pairs, the number being the byte offset each character starts at. Both are
-`iter::Iter` values, so they chain with `map`, `filter`, `count` and `collect` like any other
+`text.chars()` is a lazy, zero-copy iterator (`strings::Chars<a>`) of `char` values and
+`text.char_indices()` (`strings::CharIndices<a>`) of `(u64, char)` pairs, the number being the
+byte offset each character starts at. Both implement `iter::Iterator`, so they chain with `map`,
+`filter`, `take`, `count` and `collect` without allocating, like any other
 iterator: `text.chars().collect()` is the `char[]` when a vector is more convenient.
 `text.is_char_boundary(i)` answers whether an offset starts a character, and
 `text.slice_chars(lo, hi)` cuts at two of them: an offset that is not a boundary stops the
@@ -134,10 +135,9 @@ character for `E2 82` followed by `A`, not three.
 
 {{example:utf8}}
 
-The Grail and Rust versions answer the same questions with the same numbers; two differences are
-Grail's. `text.chars()` copies the bytes it walks, because its return type, `iter::Iter<char>`, names
-no borrow of the text. Rust's `chars()` borrows the `str` and allocates nothing. And a decoded code point is a `char` all the way through, where Rust casts to `u32` to print
-it.
+The Grail and Rust versions answer the same questions with the same numbers: both `chars()`
+and `char_indices()` borrow the text lazily without allocating. One difference is Grail's: a
+decoded code point is a `char` all the way through, where Rust casts to `u32` to print it.
 
 **Try it:** add a five-byte sequence such as `F8 88 80 80 80` to `bad` and watch the replacement
 count grow by one per byte, then feed the result of `push_char` back into `is_utf8`.

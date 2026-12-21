@@ -30253,7 +30253,8 @@
     "name": "linear-discardfold",
     "source": "use iter;\nfn main() { x: u8!u64 = 3; u64[1].into_iter().fold(x, |a, b| a); }\n",
     "reject": true,
-    "diagnostic": "E6201"
+    "diagnostic": "E6200",
+    "note": "fold accepts A: linear so result accumulators work, and discarding the returned result still triggers E6200."
   },
   {
     "name": "linear-discardlazy",
@@ -30269,9 +30270,9 @@
   },
   {
     "name": "v10-result-map-err-overlap",
-    "source": "fn main() { r: u8!u64 = 2; r.map_err(|e| e.u64()).ignore(); }\n",
-    "reject": true,
-    "diagnostic": "appears twice"
+    "source": "fn main() {\n    a: u8!u64 = 2;\n    b: u8!u64 = 9.u8();\n    ra := a.map_err(|e| e.u64());\n    rb := b.map_err(|e| e.u64());\n    match ra { Ok(v) => println(v), Err(e) => println(e + 100) }\n    match rb { Ok(v) => println(v), Err(e) => println(e + 100) }\n}\n",
+    "stdout": "2\n109\n",
+    "note": "M7: map_err preserves template-time success/failure role identity when E == T (u64!u64)."
   },
   {
     "name": "v10-reject-union-paren-binding",
@@ -31492,5 +31493,106 @@
     "diagnostic": [
       "borrow conflicts with active access"
     ]
+  },
+  {
+    "name": "m7-named-fn-inference-pool-sync-iter",
+    "source": "use pool;\nuse sync;\nuse iter;\nstruct Math {}\nimpl Math { fn mul3(x: u64) -> u64 { x * 3 } }\nfn id<T>(x: T) -> T { x }\nfn work_unit() -> u64 { 42 }\nfn add_idx(i: u64) -> u64 { i + 10 }\nfn leaf_range(lo: u64, hi: u64) -> u64 { mut s := 0; for i in lo..hi { s += i + 10; } s }\nfn add2(a: u64, b: u64) -> u64 { a + b }\nfn inc(x: &mut u64) { x.* += 5; }\nfn read_v(x: &mut u64) -> u64 { x.* }\nfn chunk_fill(base: u64, s: &mut [u64]) { for i in s.len() { s[i] = base + i; } }\nfn chunk_sum(s: &[u64]) -> u64 { mut t := 0; for i in s.len() { t += s[i]; } t }\nfn add_slice(a: &mut [u64], b: &[u64]) { for i in a.len() { a[i] += b[i]; } }\nfn main() {\n    println(pool::spawn(work_unit).join());\n    println(pool::run(3, add_idx).len());\n    p := pool::join(work_unit, work_unit);\n    println(p.first + p.second);\n    println(pool::reduce(5, 2, 0, leaf_range, add2));\n    println(u64[1, 2, 3].par_map(Math::mul3)[2]);\n    println((1..4).map(Math::mul3).sum());\n    println((1..4).map(id<u64>).sum());\n    m := Mutex::new(10);\n    m.lock(inc);\n    println(m.lock(read_v));\n    mut data := u64[0, 0, 0, 0];\n    data.par_chunks_mut(2, chunk_fill);\n    println(data.par_chunks_reduce(2, 0, chunk_sum, add2));\n    mut a1 := u64[1, 2];\n    b1 := u64[10, 20];\n    pool::zip2(&mut a1[..], b1[..], 1, add_slice);\n    println(a1[1]);\n}\n",
+    "stdout": "42\n3\n84\n60\n9\n18\n6\n15\n6\n22\n"
+  },
+  {
+    "name": "m7-named-fn-declared-effects-preserved",
+    "source": "use iter;\nuse pool;\n$no_alloc fn dbl(x: u64) -> u64 { x * 2 }\n$deterministic fn dbl_det(x: u64) -> u64 { x * 2 }\n$no_alloc fn run_no_alloc() -> u64 { (1..4).map(dbl).sum() }\n$deterministic fn run_det() -> u64[] { u64[1, 2, 3].par_map(dbl_det) }\nfn main() {\n    println(run_no_alloc());\n    println(run_det()[2]);\n}\n",
+    "stdout": "12\n6\n"
+  },
+  {
+    "name": "m7-named-fn-effect-violation-rejected",
+    "source": "use sync;\nuse time;\nfn sleepy(x: &mut u64) { time::sleep_ms(1).ignore(); x.* += 1; }\nfn main() { m := Mutex::new(0); m.lock(sleepy); }\n",
+    "reject": true,
+    "diagnostic": "E6220"
+  },
+  {
+    "name": "m7-generic-result-e-eq-t-matrix",
+    "source": "use core;\n$derive(Error)\nenum Other { X }\nfn wrap<E, T>(x: T) -> E!T { x }\nfn fail_it<E, T>(e: E) -> E!T { e }\nfn inspect<E, T>(r: E!T) -> u64 { match r { e: E => 10, v: T => 20 } }\nfn pass<E, T>(r: E!T) -> E!T { v := r?; v }\nfn widen<E, T>(r: E!T) -> (E | Other)!T { r }\nfn classify<T>(flag: bool, x: T) -> string!T { if flag { return \"boom\".text(); } x }\nfn main() {\n    println(inspect<u64, u64>(wrap<u64, u64>(7)));\n    println(inspect<u64, u64>(fail_it<u64, u64>(7)));\n    println(inspect<u64, u64>(pass<u64, u64>(wrap<u64, u64>(7))));\n    println(inspect<u64, u64>(pass<u64, u64>(fail_it<u64, u64>(7))));\n    println(inspect<string, u64>(wrap<string, u64>(7)));\n    println(widen<u64, u64>(wrap<u64, u64>(5)) ?? 0);\n    println(widen<u64, u64>(fail_it<u64, u64>(5)) ?? 999);\n    println(classify<string>(false, \"ok\".text()) ?? \"bad\".text());\n    println(classify<string>(true, \"ok\".text()) ?? \"bad\".text());\n    println(wrap<u64, u64>(11).map_err(|e| e + 1) ?? 0);\n}\n",
+    "stdout": "20\n10\n20\n10\n20\n5\n999\nok\nbad\n11\n"
+  },
+  {
+    "name": "m7-concrete-result-ok-err",
+    "source": "fn make(flag: bool) -> u64!u64 {\n    if flag { return Err(99); }\n    Ok(7)\n}\nfn forward(flag: bool) -> u64!u64 {\n    v := make(flag)?;\n    Ok(v + 1)\n}\nfn main() {\n    match forward(false) { Ok(v) => println(v), Err(e) => println(e + 1000) }\n    match forward(true) { Ok(v) => println(v), Err(e) => println(e + 1000) }\n    if let Ok(v) = make(false) { println(v); }\n    let Err(e) = make(true) else { return; };\n    println(e);\n}\n",
+    "stdout": "8\n1099\n7\n99\n"
+  },
+  {
+    "name": "m7-concrete-result-overlap-ambiguous-rejected",
+    "source": "fn bad() -> u64!u64 { 7 }\nfn main() { println(bad() ?? 0); }\n",
+    "reject": true,
+    "diagnostic": "ambiguous union conversion"
+  },
+  {
+    "name": "m7-concrete-result-overlap-match-ambiguous-rejected",
+    "source": "fn main() { r: u64!u64 = Ok(7); match r { v: u64 => println(v), } }\n",
+    "reject": true,
+    "diagnostic": "ambiguous union match"
+  },
+  {
+    "name": "m7-result-duplicate-same-partition-rejected",
+    "source": "fn bad<E, T>(x: T) -> (E | T)!T { x }\nfn main() { println(bad<u64, u64>(7) ?? 0); }\n",
+    "reject": true,
+    "diagnostic": "appears twice"
+  },
+  {
+    "name": "m7-iter-obligation-preserving-map-and-try",
+    "source": "use iter;\nfn parse(n: u64) -> string!u64 { if n == 99 { return \"bad\".text(); } n * 10 }\nfn parse_fail(n: u64) -> string!u64 { if n == 2 { return \"bad2\".text(); } n * 10 }\nfn main() {\n    mut sum := 0;\n    for value in (1..4).map(parse) {\n        sum += value ?? 0;\n    }\n    println(sum);\n    xs := iter::try_collect((1..4).map(parse)) ?? u64[];\n    println(xs.len());\n    ys := (1..4).try_collect_map(parse) ?? u64[];\n    println(ys.len());\n    tot := (1..4).try_fold(0, |acc: u64, n: u64| -> string!u64 { acc + parse(n)? }) ?? 0;\n    println(tot);\n    match iter::try_collect((1..4).map(parse_fail)) {\n        v: u64[] => println(v.len()),\n        e: string => println(e),\n    }\n    mut seen := 0;\n    (1..4).try_for_each(|n: u64| -> string!() { seen += parse(n)?; () }).expect(\"ok\");\n    println(seen);\n}\n",
+    "stdout": "60\n3\n3\n60\nbad2\n60\n"
+  },
+  {
+    "name": "m7-iter-obligation-unhandled-loop-rejected",
+    "source": "use iter;\nfn parse(n: u64) -> string!u64 { n }\nfn main() { for value in (1..4).map(parse) {} }\n",
+    "reject": true,
+    "diagnostic": "E6200"
+  },
+  {
+    "name": "m7-iter-obligation-count-discard-rejected",
+    "source": "use iter;\nfn parse(n: u64) -> string!u64 { n }\nfn main() { println((1..4).map(parse).count()); }\n",
+    "reject": true,
+    "diagnostic": "E6200"
+  },
+  {
+    "name": "m7-iter-obligation-skip-discard-rejected",
+    "source": "use iter;\nfn parse(n: u64) -> string!u64 { n }\nfn main() { for v in (1..4).map(parse).skip(1) { println(v ?? 0); } }\n",
+    "reject": true,
+    "diagnostic": "E6200"
+  },
+  {
+    "name": "m7-chars-zero-copy-no-alloc",
+    "source": "use strings;\nuse iter;\n$no_alloc\nfn count_non_ascii(s: &str) -> u64 {\n    mut n := 0;\n    for c in s.chars() { if c.u64() >= 128 { n += 1; } }\n    n\n}\n$no_alloc\nfn map_take_sum(s: &str) -> u64 {\n    s.chars().map(|c: char| -> u64 c.u64()).take(2).sum()\n}\n$no_alloc\nfn idx_sum(s: &str) -> u64 {\n    mut total := 0;\n    for (i, c) in s.char_indices() { total += i + c.u64(); }\n    total\n}\nfn main() {\n    s := \"a\\u{e9}\\u{1f44b}\";\n    println(count_non_ascii(s));\n    println(s.chars().count());\n    println(map_take_sum(s));\n    println(idx_sum(s));\n    println(s.chars().erased().count());\n}\n",
+    "stdout": "2\n3\n330\n128409\n3\n"
+  },
+  {
+    "name": "m7-chars-borrows-source-mut-conflict",
+    "source": "use strings;\nfn main() {\n    mut s := \"abc\".text();\n    mut it := s.chars();\n    s.append(\"d\");\n    println(it.next() ?? 'x');\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "m7-chars-erased-escape-rejected",
+    "source": "use strings;\nuse iter;\nfn bad() -> iter::Iter<char> { s := \"abc\".text(); s.chars().erased() }\nfn main() { println(bad().count()); }\n",
+    "reject": true,
+    "diagnostic": "E0010"
+  },
+  {
+    "name": "m7-slice-get-mut-and-iter-mut",
+    "source": "use core;\nuse iter;\n$no_alloc $no_panic\nfn set_ends(s: &mut [u64]) {\n    if let Some(p) = s.first_mut() { p.* = 11; }\n    if let Some(p) = s.last_mut() { p.* = 33; }\n    if let Some(p) = s.get_mut(1) { p.* = 22; }\n}\nfn main() {\n    mut v := u64[10, 20, 30];\n    set_ends(&mut v[..]);\n    for x in v.iter_mut() { x.* *= 2; }\n    println(v[0]);\n    println(v[1]);\n    println(v[2]);\n    mut s := 0;\n    for x in v.iter_mut().rev() { s = s * 100 + x.*; }\n    println(s);\n    for (i, x) in v.iter_mut().enumerate() { x.* += i; }\n    if let Some(last) = v.iter_mut().last() { last.* += 100; }\n    println(v[0]);\n    println(v[1]);\n    println(v[2]);\n    println(v.iter_mut().count());\n}\n",
+    "stdout": "22\n44\n66\n664422\n22\n45\n168\n3\n"
+  },
+  {
+    "name": "m7-slice-iter-mut-conflict-rejected",
+    "source": "use iter;\nfn main() {\n    mut v := u64[1, 2, 3];\n    mut it := v.iter_mut();\n    println(v[0]);\n    if let Some(p) = it.next() { p.* += 1; }\n}\n",
+    "reject": true,
+    "diagnostic": "E0006"
+  },
+  {
+    "name": "m7-named-fn-wrong-arity-rejected",
+    "source": "use pool;\nfn add_idx(i: u64) -> u64 { i + 10 }\nfn add2(a: u64, b: u64) -> u64 { a + b }\nfn main() { println(pool::reduce(5, 2, 0, add_idx, add2)); }\n",
+    "reject": true,
+    "diagnostic": "does not meet the callable bound"
   }
 ]

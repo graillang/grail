@@ -1,6 +1,8 @@
 module strings;
 use core;
 use iter;
+pub use iter::Iterator;
+pub use iter::IterExt;
 use float;
 use bytes;
 
@@ -299,21 +301,12 @@ impl [u8] {
     // subpart*, the longest prefix of a well-formed sequence plus the byte that broke it (Unicode's
     // recommended practice, what Rust's `from_utf8_lossy` does).
 
-    // Every code point in order, lazily: `for c in s.chars()`, `s.chars().count()`,
-    // `s.chars().collect()`. Invalid sequences decode to U+FFFD by maximal subpart. The iterator owns
-    // a copy of the bytes: `iter::Iter<char>` names no borrow of the text in its return type
-    // (Rust's `str::chars` borrows instead).
-    pub fn chars(&self) -> iter::Iter<char> {
-        mut bytes := self.copy();
-        mut at := 0;
-        iter::from_fn([move bytes, copy at] || -> char? {
-            if at >= bytes.len() {
-                return None;
-            }
-            step := decode_owned(&bytes, at);
-            at = at + step.1;
-            Some(step.0)
-        })
+    // Every code point in order, lazily and zero-copy: `for c in s.chars()`, `s.chars().count()`,
+    // `s.chars().map(...)`, `s.chars().take(...)`, `s.chars().collect()`. Borrows the text without
+    // allocating; invalid sequences decode to U+FFFD by maximal subpart.
+    $no_alloc $no_panic $no_block
+    pub fn chars<a>(&a self) -> Chars<a> {
+        Chars { text: self, at: 0 }
     }
 
     // Whether every byte is part of a well-formed UTF-8 sequence.
@@ -357,19 +350,10 @@ impl [u8] {
         assert(self.is_char_boundary(lo) && self.is_char_boundary(hi) && (lo <= hi));
         self[lo..hi]
     }
-    // Every code point with the byte offset it starts at, lazily.
-    pub fn char_indices(&self) -> iter::Iter<(u64, char)> {
-        mut bytes := self.copy();
-        mut at := 0;
-        iter::from_fn([move bytes, copy at] || -> (u64, char)? {
-            if at >= bytes.len() {
-                return None;
-            }
-            start := at;
-            step := decode_owned(&bytes, at);
-            at = at + step.1;
-            Some((start, step.0))
-        })
+    // Every code point with the byte offset it starts at, lazily and zero-copy.
+    $no_alloc $no_panic $no_block
+    pub fn char_indices<a>(&a self) -> CharIndices<a> {
+        CharIndices { text: self, at: 0 }
     }
     // `self` as owned string text, with one U+FFFD for each maximal ill-formed subpart. This is the
     // display form of bytes that may not be UTF-8 at all, such as a path or a line from a file:
@@ -701,6 +685,43 @@ impl<a> (&a [u8])[] {
     }
 }
 
+// Zero-copy borrowing iterator over the Unicode scalar values of a byte/text slice.
+pub struct Chars<a> {
+    text: &a [u8],
+    at: u64
+}
+impl<a> iter::Iterator for Chars<a> {
+    type Item = char;
+    $no_alloc $no_block
+    fn next(&mut self) -> char? {
+        if self.at >= self.text.len() {
+            return None;
+        }
+        step := decode_at(self.text, self.at);
+        self.at = self.at + step.1;
+        Some(step.0)
+    }
+}
+
+// Zero-copy borrowing iterator over `(byte_offset, char)` pairs of a byte/text slice.
+pub struct CharIndices<a> {
+    text: &a [u8],
+    at: u64
+}
+impl<a> iter::Iterator for CharIndices<a> {
+    type Item = (u64, char);
+    $no_alloc $no_block
+    fn next(&mut self) -> (u64, char)? {
+        if self.at >= self.text.len() {
+            return None;
+        }
+        start := self.at;
+        step := decode_at(self.text, start);
+        self.at = start + step.1;
+        Some((start, step.0))
+    }
+}
+
 // ---- UTF-8 steps ------------------------------------------------------------------------------
 // The sequence length a leading byte starts, or 0 when no sequence can start with it.
 $no_alloc $no_panic $no_block pub fn utf8_width(lead: u8) -> u64 {
@@ -720,7 +741,7 @@ $no_alloc $no_panic $no_block pub fn utf8_width(lead: u8) -> u64 {
 }
 
 // Whether `byte` is a UTF-8 continuation byte (10xxxxxx).
-fn continuation(byte: u8) -> bool {
+$no_alloc $no_panic $no_block fn continuation(byte: u8) -> bool {
     (byte & 0xC0) == 0x80
 }
 
@@ -730,7 +751,7 @@ const REPLACEMENT: u64 = 0xFFFD;
 // One decoding step: (value, bytes consumed). Invalid input consumes its maximal subpart:
 // 1 byte for a bad lead or first continuation, 2 for a bad third byte, 3 for a bad fourth,
 // and the bytes that are there when the input ends early.
-fn step_at(lead: u8, b1: u8, b2: u8, b3: u8, left: u64) -> (char, u64) {
+$no_alloc $no_block fn step_at(lead: u8, b1: u8, b2: u8, b3: u8, left: u64) -> (char, u64) {
     w := utf8_width(lead);
     if w == 1 {
         return (lead.u64().char(), 1);
@@ -773,7 +794,7 @@ fn step_at(lead: u8, b1: u8, b2: u8, b3: u8, left: u64) -> (char, u64) {
     (v.char(), 4)
 }
 
-fn decode_at(text: &[u8], at: u64) -> (char, u64) {
+$no_alloc $no_block fn decode_at(text: &[u8], at: u64) -> (char, u64) {
     left := text.len() - at;
     mut b1 := 0.u8();
     mut b2 := 0.u8();
@@ -788,24 +809,6 @@ fn decode_at(text: &[u8], at: u64) -> (char, u64) {
         b3 = text[at + 3].u8();
     }
     step_at(text[at].u8(), b1, b2, b3, left)
-}
-// The same step over bytes an iterator owns (a `&u8[]`); kept apart from `decode_at` so neither
-// path allocates a view per character.
-fn decode_owned(bytes: &u8[], at: u64) -> (char, u64) {
-    left := bytes.len() - at;
-    mut b1 := 0.u8();
-    mut b2 := 0.u8();
-    mut b3 := 0.u8();
-    if left > 1 {
-        b1 = bytes[at + 1].u8();
-    }
-    if left > 2 {
-        b2 = bytes[at + 2].u8();
-    }
-    if left > 3 {
-        b3 = bytes[at + 3].u8();
-    }
-    step_at(bytes[at].u8(), b1, b2, b3, left)
 }
 
 // Whether `text` is `word` (lowercase ASCII) in any case.

@@ -841,6 +841,15 @@ fn main() {
 - `opt.ok_or(error)` turns `T?` into `E!T`: `Some(v)` passes through, and `None` becomes
   `error`. The argument is evaluated eagerly and must be droppable on success. Use
   `opt.ok_or_else(|| make_error())` to construct it only on absence.
+- **Template-time result role identity (`E == T`) and explicit `Ok`/`Err`:** Distinct failure
+  and success partitions of `E!T` are tagged independently. Within a generic function (such as
+  `fn wrap<E, T>(x: T) -> E!T { x }` or `map_err`), injection, `?` propagation, conversion, and
+  `match` resolve against each template parameter's role, so instantiating `E == T` (for example
+  `u64!u64` or `string!string`) succeeds without changing semantics. Duplicate types within the
+  same partition (`(E | E)!T` or `E!(T | T)`) remain rejected. In concrete code where both sides
+  contain the same type (`u64!u64`), bare injection and bare `v: u64 =>` matching are rejected as
+  ambiguous; use explicit `Ok(value)` / `Err(value)` constructors and `Ok(v)` / `Err(e)` patterns
+  (including in `match`, `if let`, and `let ... else`).
 - `result.map_err(|e| convert(e))` consumes `E!T` and returns `U!T`. The `FnOnce(E) -> U`
   callback runs exactly once on failure and never on success. Both methods can forward a linear
   success value. The mapped result still needs handling, for example with `?`. For results with
@@ -1408,9 +1417,20 @@ fn main() {
     buffer in place and pops in original order. No callback is boxed, even on early exit. Unconsumed
     elements still belong to the iterator and drop with it. Range values are concrete
     `iter::Range` iterators over `u64` (including `u64::MAX` as an inclusive endpoint).
-    On ranges and the iterators from `iter()` and `into_iter()`, `rev()` reverses what
-    remains without allocating (`iter::Reversible`, `fn rev(self) -> Self`). Forward-only
-    sources must be explicitly buffered: `it.collect().into_iter().rev()`.
+    On ranges and the iterators from `iter()`, `iter_mut()`, and `into_iter()`, `rev()`
+    reverses what remains without allocating (`iter::Reversible`, `fn rev(self) -> Self`).
+    Forward-only sources must be explicitly buffered: `it.collect().into_iter().rev()`.
+    Slices `[T]` also provide `$no_alloc $no_panic` `get`, `first`, `last`, `get_mut`,
+    `first_mut`, and `last_mut` (for `T: linear`), and `iter()` / `iter_mut()` return zero-copy
+    `SliceIter<a, T>` / `SliceIterMut<a, T>`.
+    `str::chars()` and `str::char_indices()` return zero-copy `$no_alloc` concrete cursors
+    (`strings::Chars<a>` and `strings::CharIndices<a>`) implementing `iter::Iterator` without
+    copying or boxing the text.
+    Obligation-preserving adapters and consumers (`map`, `take`, `enumerate`, `chain`, `fold`,
+    `for_each`, `try_fold`, `try_for_each`, `try_collect_map`, and `iter::try_collect`) accept
+    linear and must-handle `E!T` items directly (for example `for v in (1..4).map(parse)`), while
+    discarding or erasing operations (`count`, `skip`, `filter`, `erased`, etc. on `iter::IterExt`)
+    are instantiated on demand and continue rejecting dropped obligations at the call site.
     Iterators of `u64`, `i64`, `f32` or `f64` support `sum()` and `product()` via
     `iter::Totals<N>` (empty identities zero and one).
     Lazy adapters such as `map`, `filter` and `take` return concrete types on **every**

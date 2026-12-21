@@ -11001,7 +11001,7 @@ fn dropper_symbol(c: &mut C, ty: u64) -> u8[] {
 // that request is part of naming the helper, made again whenever the helper is named again, so it
 // is not recorded separately.
 fn drop_ref_name(c: &mut C, ty: u64) -> u8[] {
-    ty := closure_record(&mut c, ty);
+    ty := base_type(&mut c, closure_record(&mut c, ty));
     fn_reg_drop(&mut c, ty);
     c.drop_refs.push(ty);
     rec := c.fn_rec.replace(0);
@@ -19116,6 +19116,16 @@ const CALL_DET: u64 = 134217728;
 const CALL_NO_SUSPEND: u64 = 268435456;
 const CALL_NO_HOST: u64 = 536870912;
 const CALL_BOUNDS: u64 = 1056964608;
+fn fx_caps_to_call_bounds(caps: u64) -> u64 {
+    mut bits := 0;
+    if (caps & FX_CAP_NO_ALLOC) != 0 { bits = bits | CALL_NO_ALLOC; }
+    if (caps & FX_CAP_NO_PANIC) != 0 { bits = bits | CALL_NO_PANIC; }
+    if (caps & FX_CAP_NO_BLOCK) != 0 { bits = bits | CALL_NO_BLOCK; }
+    if (caps & FX_CAP_DETERMINISTIC) != 0 { bits = bits | CALL_DET; }
+    if (caps & FX_CAP_NO_SUSPEND) != 0 { bits = bits | CALL_NO_SUSPEND; }
+    if (caps & FX_CAP_NO_HOST) != 0 { bits = bits | CALL_NO_HOST; }
+    return bits;
+}
 const FX_EDGE_INVOKE: u64 = 34359738368;
 // A `$pure $no_panic` callee invoked from a refinement/contract predicate: verified zero-alloc in fx_check.
 const FX_PRED_CALLEE: u64 = 68719476736;
@@ -21957,14 +21967,24 @@ fn require_interfaces(c: &mut C, arguments: &u64[], sets: &u64[][]) {
                     }
                     if (ty_kind(&mut c, given) == 12) && (ty_kind(&mut c, bound) == 20) {
                         require_function_effects(&mut c, given, bound);
-                    } else {
-                        mut msg := copy_bytes("this argument does not meet the callable bound `");
-                        push_bytes(&mut msg, source_type_name(&mut c, bound));
-                        push_bytes(&mut msg, "`: it is `");
-                        push_bytes(&mut msg, source_type_name(&mut c, ty));
-                        push_bytes(&mut msg, "`");
-                        fail(&mut c, msg);
+                        plain := intern_args(&mut c, 20, ty_arg(&mut c, given), ty_mode(&mut c, bound), u64[], type_args(&mut c, given));
+                        mut fm := u64[];
+                        mut ok := callable_contract(&mut c, plain, bound, &mut fm, 0);
+                        if !ok {
+                            plain2 := intern_args(&mut c, 20, ty_arg(&mut c, given), ty_mode(&mut c, aliased), u64[], type_args(&mut c, given));
+                            mut fm2 := u64[];
+                            ok = callable_contract(&mut c, plain2, aliased, &mut fm2, 0);
+                        }
+                        if ok {
+                            continue;
+                        }
                     }
+                    mut msg := copy_bytes("this argument does not meet the callable bound `");
+                    push_bytes(&mut msg, source_type_name(&mut c, bound));
+                    push_bytes(&mut msg, "`: it is `");
+                    push_bytes(&mut msg, source_type_name(&mut c, ty));
+                    push_bytes(&mut msg, "`");
+                    fail(&mut c, msg);
                 }
                 continue;
             }
@@ -23238,12 +23258,34 @@ fn bind_types(c: &mut C, ty: u64, map: &u64[]) -> u64 {
         args[i] = v;
     }
     if is_union(&mut c, ty) {
-        for i in args.len() {
-            for j in i {
-                left := base_type(&mut c, args[i]);
-                right := base_type(&mut c, args[j]);
-                if same_type(&mut c, left, right) != 0 {
-                    fail_duplicate_member(&mut c, left);
+        if is_result_union(&mut c, ty) {
+            rs := result_success_count(&mut c, ty);
+            for i in rs {
+                for j in i {
+                    left := base_type(&mut c, args[i]);
+                    right := base_type(&mut c, args[j]);
+                    if same_type(&mut c, left, right) != 0 {
+                        fail_duplicate_member(&mut c, left);
+                    }
+                }
+            }
+            for i in rs..args.len() {
+                for j in rs..i {
+                    left := base_type(&mut c, args[i]);
+                    right := base_type(&mut c, args[j]);
+                    if same_type(&mut c, left, right) != 0 {
+                        fail_duplicate_member(&mut c, left);
+                    }
+                }
+            }
+        } else {
+            for i in args.len() {
+                for j in i {
+                    left := base_type(&mut c, args[i]);
+                    right := base_type(&mut c, args[j]);
+                    if same_type(&mut c, left, right) != 0 {
+                        fail_duplicate_member(&mut c, left);
+                    }
                 }
             }
         }
@@ -25598,6 +25640,98 @@ fn some_expr(c: &mut C, expected: u64) -> Val {
     move_out(&mut c, v);
     return val(slot, opt);
 }
+// Explicit `Ok(expr)` / `Err(expr)` role constructors for result unions `E!T`,
+// required when success and failure share a concrete type (e.g. `u64!u64`).
+fn result_role_expr(c: &mut C, is_ok: bool, expected: u64) -> Val {
+    expect(&mut c, "(");
+    if (expected == NO_TYPE) || !is_type_id(expected) || !is_result_union(&mut c, expected) {
+        diag_help(&mut c, "give a result union type context, e.g. `r: E!T = Ok(v)` or return from a function returning `E!T`");
+        if is_ok {
+            fail(&mut c, "`Ok(..)` requires a result union expected type");
+        } else {
+            fail(&mut c, "`Err(..)` requires a result union expected type");
+        }
+    }
+    args := type_args(&mut c, expected);
+    s := result_success_count(&mut c, expected);
+    lo := if is_ok { 0 } else { s };
+    hi := if is_ok { s } else { args.len() };
+    mut inner_hint := NO_TYPE;
+    if hi - lo == 1 {
+        inner_hint = args[lo];
+    }
+    vstart := c.pos;
+    mut v := expr_expected(&mut c, 0, inner_hint);
+    vend := c.pos;
+    expect(&mut c, ")");
+    if !is_ok && (c.raw == 0) && erased_result(&mut c, expected) && is_type_id(v.ty)
+        && !is_union(&mut c, v.ty) && !is_erased_error(&mut c, v.ty) && implements_error(&mut c, v.ty) {
+        v = box_error(&mut c, v);
+    } else if inner_hint != NO_TYPE {
+        v = adopt_value(&mut c, v, vstart, vend, inner_hint);
+    }
+    mut found := 0;
+    mut which := 0;
+    for i in lo..hi {
+        if same_type(&mut c, v.ty, args[i]) != 0 {
+            found += 1;
+            which = i;
+        }
+    }
+    if (found == 0) && (c.flit_start == vstart) && (c.flit_end == vend) && is_float(&mut c, v.ty) {
+        for i in lo..hi {
+            if (ty_kind(&mut c, args[i]) != 10) && is_f32(&mut c, args[i]) {
+                found += 1;
+                which = i;
+            }
+        }
+        if found == 1 {
+            v = adopt_float(&mut c, v, vstart, vend, args[which]);
+        }
+    }
+    if (found == 0) && (c.lit_start == vstart) && (c.lit_end == vend) && ((v.ty == 0) || (c.lit_negative != 0)) {
+        value := c.lit_value;
+        negative := c.lit_negative;
+        for i in lo..hi {
+            if (ty_kind(&mut c, args[i]) != 10) && literal_target(&mut c, args[i]) {
+                if literal_fits(&mut c, args[i], value, negative) != 0 {
+                    found += 1;
+                    which = i;
+                }
+            }
+        }
+        if found == 1 {
+            v = val(v.t, args[which]);
+        }
+    }
+    if found > 1 {
+        fail(&mut c, "ambiguous union conversion");
+    }
+    if found == 0 {
+        if is_ok {
+            fail(&mut c, "value does not match the success side of this result union");
+        } else {
+            fail(&mut c, "value does not match the failure side of this result union");
+        }
+    }
+    source := place_of(&mut c, v.t);
+    tag := imm(&mut c, which);
+    mut payload := v.t;
+    if framed(&mut c, v.ty) && !framed(&mut c, expected) && !boxed_inline(&mut c, expected, v.ty) {
+        payload = frame_box(&mut c, v.t, v.ty);
+    }
+    mut slot := 0;
+    if framed(&mut c, expected) {
+        slot = enum_frame(&mut c, tag, payload, expected, v.ty);
+    } else {
+        slot = boxed_enum(&mut c, tag, payload, expected, v.ty);
+    }
+    own(&mut c, slot, expected);
+    dest := place_of(&mut c, slot);
+    transfer_bonds(&mut c, source, dest);
+    move_out(&mut c, v);
+    return val(slot, expected);
+}
 // A descriptor is a weak, address-significant data symbol. Spell the full canonical
 // type key, not a hash of the declaration: Fault<u8> and Fault<string> must never alias.
 fn err_desc_symbol(c: &mut C, ty: u64) -> u8[] {
@@ -25788,17 +25922,27 @@ fn fail_duplicate_member(c: &mut C, ty: u64) {
     fail(&mut c, msg);
 }
 fn check_distinct_members(c: &mut C, args: &u64[], success: u64) {
+    if success != 0 {
+        for i in success {
+            for j in i {
+                if same_type(&mut c, args[i], args[j]) != 0 {
+                    fail_duplicate_member(&mut c, args[i]);
+                }
+            }
+        }
+        for i in success..args.len() {
+            for j in success..i {
+                if same_type(&mut c, args[i], args[j]) != 0 {
+                    fail_duplicate_member(&mut c, args[i]);
+                }
+            }
+        }
+        return;
+    }
     for i in args.len() {
         for j in i {
             if same_type(&mut c, args[i], args[j]) != 0 {
                 fail_duplicate_member(&mut c, args[i]);
-            }
-        }
-        if (success != 0) && (i < success) {
-            for j in success..args.len() {
-                if same_type(&mut c, args[i], args[j]) != 0 {
-                    fail(&mut c, "overlapping result union");
-                }
             }
         }
     }
@@ -36672,7 +36816,7 @@ fn implementation(c: &mut C, pass: u64) {
         if contract == c.drop_iface {
             drop_impl_registered(&mut c, ty);
         }
-        if impl_tnames.len() != 0 {
+        if (impl_tnames.len() != 0) || (impl_rnames.len() != 0) {
             c
                 .impl_params
                 .push(
@@ -56556,14 +56700,17 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                 // call's type arguments are not all fixed yet.
                 mut want := context;
                 if (want == NO_TYPE) && (argi < count) && (c.raw == 0) && (kind(&mut c) == 1)
-                    && ((kind_at(&mut c, c.pos + 1) == 44) || (kind_at(&mut c, c.pos + 1) == 41)) {
+                    && ((kind_at(&mut c, c.pos + 1) == 44) || (kind_at(&mut c, c.pos + 1) == 41)
+                        || (kind_at(&mut c, c.pos + 1) == 260)
+                        || ((kind_at(&mut c, c.pos + 1) == 60) && (find_local(&mut c, tok_text(&mut c, c.pos)) == 0))) {
                     formal := c.params[template_first + argi];
                     mut bounded := callable_formal(&mut c, f - 1, formal);
                     if bounded == NO_TYPE {
                         bounded = formal;
                     }
-                    if is_type_id(bounded) && ((ty_kind(&mut c, bounded) == 20) || (ty_kind(&mut c, bounded) == 12))
-                        && ((ty_mode(&mut c, bounded) & CALL_BOUNDS) != 0) {
+                    if is_type_id(bounded)
+                        && ((ty_kind(&mut c, bounded) == 20)
+                            || ((ty_kind(&mut c, bounded) == 12) && ((ty_mode(&mut c, bounded) & CALL_BOUNDS) != 0))) {
                         want = bounded;
                     }
                 }
@@ -57009,6 +57156,22 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             sets.push(copy_numbers(&c.funcs[f - 1].constraints[q]));
         }
         infer_from_callables(&mut c, &sets, &mut map);
+    }
+    // A parameter only an associated-type equality names (`fn try_collect<E, T, I: Iterator<Item = E!T>>(it: I)`)
+    // is fixed once `I` is known by matching `I::Item` against the bound's type pattern.
+    if numbers_contain(&map, NO_TYPE) && (c.func_eqs.len() != 0) {
+        eqs := copy_numbers(&c.func_eqs);
+        for e in eqs.len() / 4 {
+            if eqs[4 * e] == f - 1 {
+                ep := eqs[4 * e + 1];
+                if (ep < map.len()) && (map[ep] != NO_TYPE) {
+                    given := project(&mut c, map[ep], eqs[4 * e + 2]);
+                    if given != NO_TYPE {
+                        infer_expected(&mut c, eqs[4 * e + 3], given, &mut map);
+                    }
+                }
+            }
+        }
     }
     // What no argument fixes, the expected type of a call that is a whole expression fixes through
     // the result: `m: [u64: u64] = hashmap::with_seed(5, 6);`. The bounds are checked as for any
@@ -57498,8 +57661,25 @@ fn specialized_function_value(c: &mut C, index: u64, map: u64[]) -> Val {
     symbol := special_name(&mut c, spec);
     label := mangle_name(&mut c, m, symbol);
     slot := mir_func_addr(&mut c, label);
+    mut proven := ty;
+    hint := c.fnval_hint;
+    if (hint != NO_TYPE) && is_type_id(hint) && ((ty_kind(&mut c, hint) == 20) || (ty_kind(&mut c, hint) == 12) || (ty_kind(&mut c, hint) == 25)) {
+        need := ty_mode(&mut c, hint) & CALL_BOUNDS;
+        if need != 0 {
+            invoke_obligation(&mut c, label, need);
+        }
+        mut declared := 0;
+        if ty_kind(&mut c, hint) == 20 {
+            declared = fx_caps_to_call_bounds(fx_claims_caps(c.funcs[index].no_alloc, c.funcs[index].no_panic, c.funcs[index].no_block, c.funcs[index].deterministic));
+        }
+        extra := need | declared;
+        if extra != 0 {
+            wider := ty_mode(&mut c, ty) | extra;
+            proven = with_mode(&mut c, ty, wider);
+        }
+    }
     fnval_note(&mut c, slot, label);
-    return val(slot, ty);
+    return val(slot, proven);
 }
 fn function_value(c: &mut C, index: u64) -> Val {
     // A foreign *declaration* is a C symbol, not a Grail callable, so it cannot
@@ -57568,7 +57748,14 @@ fn function_value(c: &mut C, index: u64) -> Val {
                 push_bytes(&mut fx_sym, "_grail_body");
             }
             invoke_obligation(&mut c, fx_sym, need);
-            wider := ty_mode(&mut c, ty) | need;
+        }
+        mut declared := 0;
+        if (foreign == 0) && (ty_kind(&mut c, hint) == 20) {
+            declared = fx_caps_to_call_bounds(fx_claims_caps(c.funcs[index].no_alloc, c.funcs[index].no_panic, c.funcs[index].no_block, c.funcs[index].deterministic));
+        }
+        extra := need | declared;
+        if extra != 0 {
+            wider := ty_mode(&mut c, ty) | extra;
             proven = with_mode(&mut c, ty, wider);
         }
     }
@@ -64738,31 +64925,47 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             for i in from.len() {
                 mut found := 0;
                 mut target := 0;
-                for j in args.len() {
-                    if same_type(&mut c, from[i], args[j]) != 0 {
-                        found += 1;
-                        target = j;
+                if expected_result {
+                    lo := if i < from_success { 0 } else { to_success };
+                    hi := if i < from_success { to_success } else { args.len() };
+                    for j in lo..hi {
+                        if same_type(&mut c, from[i], args[j]) != 0 {
+                            found += 1;
+                            target = j;
+                        }
+                    }
+                    if found == 0 {
+                        fb := base_type(&mut c, from[i]);
+                        for j in lo..hi {
+                            ab := base_type(&mut c, args[j]);
+                            if same_type(&mut c, fb, ab) != 0 {
+                                found += 1;
+                                target = j;
+                            }
+                        }
+                    }
+                    if found == 0 {
+                        olo := if i < from_success { to_success } else { 0 };
+                        ohi := if i < from_success { args.len() } else { to_success };
+                        for j in olo..ohi {
+                            if same_type(&mut c, from[i], args[j]) != 0 {
+                                fail(
+                                    &mut c,
+                                    "result union conversion changes success/failure partition"
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for j in args.len() {
+                        if same_type(&mut c, from[i], args[j]) != 0 {
+                            found += 1;
+                            target = j;
+                        }
                     }
                 }
                 if found != 1 {
                     valid = 0;
-                }
-                if expected_result {
-                    if (i < from_success) {
-                        if to_success <= target {
-                            fail(
-                                &mut c,
-                                "result union conversion changes success/failure partition"
-                            );
-                        }
-                    } else {
-                        if target < to_success {
-                            fail(
-                                &mut c,
-                                "result union conversion changes success/failure partition"
-                            );
-                        }
-                    }
                 }
                 mapping.push(target);
             }
@@ -64828,7 +65031,7 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             && (c.flit_end == end)
             && is_float(&mut c, v.ty) {
             for i in args.len() {
-                if is_f32(&mut c, args[i]) {
+                if (ty_kind(&mut c, args[i]) != 10) && is_f32(&mut c, args[i]) {
                     found += 1;
                     which = i;
                 }
@@ -64841,7 +65044,7 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             value := c.lit_value;
             negative := c.lit_negative;
             for i in args.len() {
-                if literal_target(&mut c, args[i]) {
+                if (ty_kind(&mut c, args[i]) != 10) && literal_target(&mut c, args[i]) {
                     if literal_fits(&mut c, args[i], value, negative) != 0 {
                         found += 1;
                         which = i;
@@ -64853,6 +65056,9 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
             }
         }
         if found > 1 {
+            if is_result_union(&mut c, expected) {
+                diag_help(&mut c, "both the success and failure sides contain this type: construct explicitly with `Ok(value)` or `Err(value)`");
+            }
             fail(&mut c, "ambiguous union conversion");
         }
         if found == 1 {
@@ -74756,6 +74962,18 @@ fn primary_word(n: &[u8]) -> u64 {
         return 0;
     }
     f := n[0];
+    if (k == 2) && (f == 79) {
+        if same(n, "Ok") {
+            return 19;
+        }
+        return 0;
+    }
+    if (k == 3) && (f == 69) {
+        if same(n, "Err") {
+            return 20;
+        }
+        return 0;
+    }
     if (k == 4) && (f == 78) {
         if same(n, "None") {
             return 3;
@@ -75704,6 +75922,12 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         c.none_end = c.pos;
         return val(imm(&mut c, 0), 0);
     }
+    if ((fsp == 19) || (fsp == 20)) && is(&mut c, "(") {
+        m_role := module_copy(&mut c);
+        if (find_local(&mut c, first) == 0) && (find_func(&mut c, m_role, first) == 0) && (find_decl(&mut c, m_role, first) == 0) {
+            return result_role_expr(&mut c, fsp == 19, expected);
+        }
+    }
     // `T::Item[...]` / `Self::Item[...]`: a sequence literal of an associated type.
     here_pos := c.pos;
     if is(&mut c, "::") && (kind_at(&mut c, here_pos + 1) == 1) && (kind_at(&mut c, here_pos + 2) == 91) {
@@ -76400,6 +76624,16 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
                 if same_type(&mut c, args[i], returned[j]) != 0 {
                     found += 1;
                     target = j;
+                }
+            }
+            if found == 0 {
+                ab := base_type(&mut c, args[i]);
+                for j in rs..returned.len() {
+                    rb := base_type(&mut c, returned[j]);
+                    if same_type(&mut c, ab, rb) != 0 {
+                        found += 1;
+                        target = j;
+                    }
                 }
             }
             if (found == 0) && erased_result(&mut c, result) {
@@ -82074,6 +82308,25 @@ fn tail_if_needs_else(c: &mut C, mode: u64, at: u64) {
     }
     return;
 }
+fn pattern_variant_index(c: &mut C, xty: u64, d: u64, qual: &[u8], name: &[u8]) -> u64 {
+    if (qual.len() == 0) && is_result_union(&mut c, xty) && (same(name, "Ok") || same(name, "Err")) {
+        rs := result_success_count(&mut c, xty);
+        if same(name, "Ok") {
+            if rs != 1 {
+                fail(&mut c, "`Ok(..)` pattern requires a single success member");
+            }
+            return 0;
+        }
+        if type_args(&mut c, xty).len() - rs != 1 {
+            fail(&mut c, "`Err(..)` pattern requires a single failure member");
+        }
+        return rs;
+    }
+    if qual.len() != 0 {
+        check_pattern_qualifier(&mut c, d, qual, name);
+    }
+    return find_field(&mut c, d, name);
+}
 fn check_pattern_qualifier(c: &mut C, d: u64, qualifier: &[u8], name: &[u8]) {
     enum_name := c.decls[d].name.copy();
     enum_mod := c.decls[d].module.copy();
@@ -82222,7 +82475,7 @@ fn subject_missed(c: &mut C, tests: u64, xt: u64, xty: u64) {
         return;
     }
     end_temporaries(&mut c, tests, xt);
-    if !is_local_slot(&mut c, xt) && !implicit_use(&mut c, xty) {
+    if !is_local_slot(&mut c, xt) && !implicit_use(&mut c, xty) && !must_handle(&mut c, xty) {
         r := resource(&mut c, xt);
         sp := place_of(&mut c, xt);
         if (r != 0) && (c.resources[r - 1].base == 0) && (sp != 0) && ownership::can_cleanup(&c.check, sp) {
@@ -82277,10 +82530,7 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
     if decl.is_enum == 0 {
         fail(&mut c, "if let requires an enum value");
     }
-    if qual.len() != 0 {
-        check_pattern_qualifier(&mut c, d, qual, name);
-    }
-    k := find_field(&mut c, d, name);
+    k := pattern_variant_index(&mut c, xty, d, qual, name);
     pty := field_type(&mut c, xty, k);
     tag := enum_tag_load(&mut c, xt, xty);
     // The representation is settled on both paths before the test (see match_statement).
@@ -82366,10 +82616,7 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
             if c.decls[cd].is_enum == 0 {
                 fail(&mut c, "if let requires an enum value");
             }
-            if cqual.len() != 0 {
-                check_pattern_qualifier(&mut c, cd, cqual, cname);
-            }
-            ck := find_field(&mut c, cd, cname);
+            ck := pattern_variant_index(&mut c, cty, cd, cqual, cname);
             cpty := field_type(&mut c, cty, ck);
             ctag := enum_tag_load(&mut c, cx.t, cty);
             if c.raw == 0 {
@@ -84363,10 +84610,7 @@ fn let_else_stmt(c: &mut C) {
     if c.decls[d].is_enum == 0 {
         fail(&mut c, "`let ... else` requires an enum value");
     }
-    if qual.len() != 0 {
-        check_pattern_qualifier(&mut c, d, qual, name);
-    }
-    k := find_field(&mut c, d, name);
+    k := pattern_variant_index(&mut c, xty, d, qual, name);
     pty := field_type(&mut c, xty, k);
     tag := enum_tag_load(&mut c, xt, xty);
     if (byref == 0) && (c.raw == 0) {
@@ -87403,6 +87647,7 @@ fn match_statement(c: &mut C) {
         mut binder := u8[];
         mut pattern := 0;
         mut union_arm := 0;
+        mut role_filter := 0;
         mut alts := u64[];
         mut alt_binders := u8[][];
         if is(&mut c, "_") && !is_at(&mut c, c.pos + 1, ":") {
@@ -87411,16 +87656,49 @@ fn match_statement(c: &mut C) {
         } else {
             if is_union(&mut c, x.ty) {
                 union_arm = 1;
-                p := c.pos;
-                if (kind_at(&mut c, p) == 1) && is_at(&mut c, p + 1, ":") {
-                    if !eat(&mut c, "_") {
-                        binder = ident(&mut c);
+                if is_result_union(&mut c, x.ty) && (is(&mut c, "Ok") || is(&mut c, "Err")) && is_at(&mut c, c.pos + 1, "(") {
+                    role_filter = if is(&mut c, "Ok") { 1 } else { 2 };
+                    advance(&mut c);
+                    expect(&mut c, "(");
+                    rargs := type_args(&mut c, x.ty);
+                    rs := result_success_count(&mut c, x.ty);
+                    lo := if role_filter == 1 { 0 } else { rs };
+                    hi := if role_filter == 1 { rs } else { rargs.len() };
+                    rp := c.pos;
+                    if (kind_at(&mut c, rp) == 1) && is_at(&mut c, rp + 1, ":") {
+                        if !eat(&mut c, "_") {
+                            binder = ident(&mut c);
+                        }
+                        expect(&mut c, ":");
+                        pattern = parse_type(&mut c);
+                    } else if is_at(&mut c, rp + 1, ")") && ((kind_at(&mut c, rp) == 1) || is(&mut c, "_")) {
+                        if hi - lo != 1 {
+                            if role_filter == 1 {
+                                fail(&mut c, "this result has multiple success types: specify the member as `Ok(name: Type)`");
+                            } else {
+                                fail(&mut c, "this result has multiple failure types: specify the member as `Err(name: Type)`");
+                            }
+                        }
+                        if !eat(&mut c, "_") {
+                            binder = ident(&mut c);
+                        }
+                        pattern = rargs[lo];
+                    } else {
+                        pattern = parse_type(&mut c);
                     }
-                    expect(&mut c, ":");
-                }
-                pattern = parse_type(&mut c);
-                if is(&mut c, "(") {
-                    fail(&mut c, "bind a union or result member with `name: Type =>`, not `Type(name) =>`");
+                    expect(&mut c, ")");
+                } else {
+                    p := c.pos;
+                    if (kind_at(&mut c, p) == 1) && is_at(&mut c, p + 1, ":") {
+                        if !eat(&mut c, "_") {
+                            binder = ident(&mut c);
+                        }
+                        expect(&mut c, ":");
+                    }
+                    pattern = parse_type(&mut c);
+                    if is(&mut c, "(") {
+                        fail(&mut c, "bind a union or result member with `name: Type =>`, not `Type(name) =>`");
+                    }
                 }
             } else {
                 name = enum_pattern_name(&mut c, d);
@@ -87554,20 +87832,36 @@ fn match_statement(c: &mut C) {
         mut downcast := false;
         if union_arm != 0 {
             args := type_args(&mut c, x.ty);
+            mut lo := 0;
+            mut hi := args.len();
+            if role_filter == 1 {
+                hi = result_success_count(&mut c, x.ty);
+            } else if role_filter == 2 {
+                lo = result_success_count(&mut c, x.ty);
+            }
             mut found := 0;
-            for i in args.len() {
+            for i in lo..hi {
                 if same_type(&mut c, pattern, args[i]) != 0 {
                     found += 1;
                     k = i;
                 }
             }
-            if (found == 0) && erased_result(&mut c, x.ty) && implements_error(&mut c, pattern) {
+            if (found == 0) && (role_filter != 1) && erased_result(&mut c, x.ty) && implements_error(&mut c, pattern) {
                 downcast = true;
                 k = result_success_count(&mut c, x.ty);
             } else if found == 0 {
-                fail(&mut c, "type is not a union member");
+                if role_filter == 1 {
+                    fail(&mut c, "type is not in the success side of this result");
+                } else if role_filter == 2 {
+                    fail(&mut c, "type is not in the failure side of this result");
+                } else {
+                    fail(&mut c, "type is not a union member");
+                }
             }
             if found > 1 {
+                if is_result_union(&mut c, x.ty) {
+                    diag_help(&mut c, "both the success and failure sides contain this type: match explicitly with `Ok(v)` or `Err(e)`");
+                }
                 fail(&mut c, "ambiguous union match");
             }
         } else {
@@ -88705,7 +88999,7 @@ fn emit_drops(c: &mut C) {
                     }
                 }
                 if kind == 10 {
-                    drop_call(&mut c, arg);
+                    holder_drop(&mut c, arg);
                 }
                 if kind == 33 {
                     // {value, vtable}: the vtable's first word drops the value (0 when nothing does).
@@ -91108,6 +91402,9 @@ fn iface_enc_fn(c: &mut C, index: u64, deps: &mut u64[], text: &mut u8[]) -> u8[
     if ext != 0 {
         ext_word = ext_word | 1024;
     }
+    if default_copy(&c, index) {
+        ext_word = ext_word | 2048;
+    }
     iface_wv(&mut body_bytes, ext_word);
     iface_ws(&mut body_bytes, symbol);
     if ext != 0 {
@@ -93433,9 +93730,16 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         c.params.push(ptypes[i]);
         count += 1;
     }
+    mut fn_home := copy_bytes(home);
+    if ((ext_word & 2048) != 0) && (section == 3) && (implementation != 0) {
+        cid := c.implementations[implementation - 1].contract;
+        if cid != 0 {
+            fn_home = c.interfaces[cid - 1].module.copy();
+        }
+    }
     mut f := Func {
         public: public,
-        home: copy_bytes(home),
+        home: fn_home,
         module: copy_bytes(module),
         name: copy_bytes(name),
         first: first,
@@ -93469,6 +93773,9 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
     };
     c.funcs.push(f);
     index := c.funcs.len() - 1;
+    if (ext_word & 2048) != 0 {
+        c.default_copies.push(index);
+    }
     ffi_prototype(&mut c, index);
     for i in where_at.len() {
         at := where_at[i];
@@ -93683,7 +93990,7 @@ fn iface_r_impl_params(c: &mut C, p: &mut IR, key_params: u64, key_plain: u64) -
         }
     }
     mut key := key_params;
-    if ntypes == 0 {
+    if (ntypes == 0) && (nlifetimes == 0) {
         key = key_plain;
     }
     if (p.phase != 2) || (key == 0) {
