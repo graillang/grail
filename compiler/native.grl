@@ -696,6 +696,7 @@ struct C {
     // kind is already in %rdx, and the `call rt_abort` that follows is written as `call rt_trap`, so
     // the failure reports what failed instead of aborting silently.
     trap_next: u64,
+    mir_trap_kind: u64,
     // 1 with --verify-facts: the lifter checks every word a fact treats as an f32, and every word
     // it treats as a sequence header.
     verify_facts: u64,
@@ -3616,11 +3617,12 @@ fn site_pos(c: &mut C) {
 // Before an inline `call rt_abort`: what the check was (runtime.grl rt_fail's kinds).
 fn site_kind(c: &mut C, kind: u64) {
     c.mir_cov += 1;
+    c.mir_trap_kind = kind;
     if site_table_on(&c) {
         o(&mut c, ".gkind ");
         on(&mut c, kind);
         c.out.push(10);
-    } else if (c.backend == 1) && (c.raw == 0) && (kind != 1) && (kind != 7) && (kind != 9) && (kind != 10) {
+    } else if (c.backend != 0) && (c.raw == 0) && (kind != 1) && (kind != 7) && (kind != 9) && (kind != 10) {
         // No site table will rewrite the abort (the LLVM backend): the kind goes to `rt_trap` here.
         // Only the kinds whose message needs no operands; an index or range check names its
         // operands, which only the site table's pattern finds.
@@ -5555,6 +5557,8 @@ fn checked_abort(c: &mut C) {
     call_accounted_out(&mut c, "rt_abort");
 }
 fn abort_out(c: &mut C, checked: bool) {
+    mk := c.mir_trap_kind;
+    c.mir_trap_kind = 0;
     c.mir_cov += 1;
     if checked {
         checked_abort(&mut c);
@@ -5563,7 +5567,11 @@ fn abort_out(c: &mut C, checked: bool) {
     }
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_abort(&mut c.mb, 0);
+        if checked {
+            mir_bridge::emit_checked_abort(&mut c.mb, mk, 0);
+        } else {
+            mir_bridge::emit_abort(&mut c.mb, 0);
+        }
     }
 }
 
@@ -32073,6 +32081,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         f1_counts: u64[],
         f1_ord: s.f1_ord,
         trap_next: s.trap_next,
+        mir_trap_kind: s.mir_trap_kind,
         verify_facts: s.verify_facts,
         boxed: u64[],
         range_facts: s.range_facts,
@@ -49330,7 +49339,10 @@ fn member_align(c: &mut C, ft: u64) -> u64 {
 }
 // 1, 2 or 4 for a sized integer of that width or an f32, 8 for every other scalar or handle.
 fn narrow_width(c: &mut C, t0: u64) -> u64 {
-    t := repr_ty(&mut c, t0);
+    if (t0 == 0) || (t0 == NO_TYPE) {
+        return 8;
+    }
+    t := repr_ty(&mut c, base_type(&mut c, repr_ty(&mut c, t0)));
     k := ty_kind(&mut c, t);
     if k == 11 {
         // An Atomic cell is always one word: the machine's atom ops are 64 bits wide
@@ -65764,9 +65776,8 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             mt := mir_ty(&mut c, ty);
-            mir_bridge::emit_zero_check(&mut c.mb, right, mt, 0, 0);
             mop := if k == 47 { mir::OP_DIV } else { mir::OP_REM };
-            mir_bridge::emit_binop(&mut c.mb, s, mop, mt, left, right, 0, 0);
+            mir_bridge::emit_divrem(&mut c.mb, s, mop, mt, left, right, bits, signed != 0, 0);
         }
         return val(s, ty);
     }
@@ -97322,6 +97333,7 @@ pub fn main() -> u64 {
         f1_counts: u64[],
         f1_ord: 0,
         trap_next: 0,
+        mir_trap_kind: 0,
         verify_facts: 0,
         boxed: u64[],
         emit_ir: 0,

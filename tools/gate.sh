@@ -105,7 +105,7 @@ for i in 1 2 3; do
 done
 
 # Tool suites: independent of each other (each has its own .work directory).
-for t in test-selfhost test-ffi test-cli interface-test cache-test split-test test-facts test-optimiser-jumps test-optimiser-atomics test-atomics-litmus test-simd test-debug-lines borg-test grammar-test lsp-test fmt-corpus-test overflow-parity-test jobs-test pkg-test; do
+for t in test-selfhost test-ffi test-cli interface-test cache-test split-test test-facts test-optimiser-jumps test-optimiser-atomics test-atomics-litmus test-simd test-debug-lines borg-test grammar-test lsp-test fmt-corpus-test overflow-parity-test semantic-consistency-test jobs-test pkg-test; do
   leg $t bun tools/$t.mjs
 done
 leg windows bun tools/windows.mjs check

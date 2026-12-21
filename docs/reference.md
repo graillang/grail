@@ -89,8 +89,8 @@ One glyph, one job, by position:
 | `^` | Heap box prefix (`^T`, `^expr`, `^dyn`, `^Fn(..)`) and infix XOR/`^=` |
 | `?` | Absence/failure in every position: `T?` absence, `x?` propagation, `x ?? y` coalescing (§7) |
 
-The `comptime` keyword spellings, `<const N: T>`, `f.get(x)` and `@`-attribute spellings were
-deleted in 0.10.0 (round 2 hard removal); each fails with an error naming its `@`/`$` replacement.
+The legacy `comptime` keyword spellings, `<const N: T>`, `f.get(x)` and `@`-attribute spellings
+were removed during the `0.9` pre-1.0 consolidation; each fails with an error naming its `@`/`$` replacement.
 
 ### Literals
 
@@ -317,9 +317,8 @@ fn main() {
   (Module-level inferred `NAME := expr;` was removed in 0.9.0.)
 - `static NAME: T = expr;` — one immutable read-only object at a single address (`static mut` does
   not exist; use `Mutex<T>` or `Atomic<T>` for shared mutable state). Cannot be generic and cannot
-  hold borrows. Supports integers, `bool`, `string`, `distinct` scalars, vectors (`u64[1, 2, 3]`),
-  structs, and compile-time calls (`static TABLE: u64[] = @build();`). Float statics are not
-  implemented — use `const`.
+  hold borrows. Supports integers, scalar floats (`f32`/`f64`), `bool`, `string`, `distinct` scalars, vectors
+  (`u64[1, 2, 3]`), structs, and compile-time calls (`static TABLE: u64[] = @build();`).
 
 ### Place Expressions and Projections
 
@@ -1074,8 +1073,8 @@ budget (E6210).
 > **Syntax note:** `@` introduces compile-time forms (`@if`, `@for`, `@assert(...)`, `@embed(...)`,
 > `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f`). `$` is reserved for declaration attributes, effects
 > and simulation markers (`$c`, `$packed`, `$derive(...)`, `$align(N)`, `$no_alloc`, `$bounded(N)`,
-> `$action`, ...). The pre-0.10.0 `comptime` keyword spellings, `<const N: T>` and `f.get(x)` were
-> deleted in 0.10.0 with errors naming the `@` replacements.
+> `$action`, ...). The legacy `comptime` keyword spellings, `<const N: T>` and `f.get(x)` were
+> removed during the `0.9` pre-1.0 consolidation with errors naming the `@` replacements.
 
 | Form | Scope | Meaning |
 |---|---|---|
@@ -1092,7 +1091,7 @@ budget (E6210).
 binding of an enclosing `@for`. For a read, `x` may be any value expression; for
 `&x.@f`, `&mut x.@f`, `x.@f = v` and `x.@f op= v`, `x` must be a binding, and the
 projection lowers to the same field place as `x.f` (with the same mutability and `$packed`
-checks). `f.name` and `f.index` remain descriptor properties. (`f.get(x)` was deleted in 0.10.0.)
+checks). `f.name` and `f.index` remain descriptor properties. (`f.get(x)` was removed during the `0.9` pre-1.0 consolidation.)
 
 ```grl
 $c struct Packet {

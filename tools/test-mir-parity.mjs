@@ -52,6 +52,7 @@ const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "grail-mir-parity-"));
 // Like test-native, put standard-library fixtures inside the trusted module root.
 const std = path.join(tmpRoot, "lib");
 fs.mkdirSync(std);
+fs.symlinkSync(path.join(ROOT, "compiler"), path.join(tmpRoot, "compiler"));
 for (const source of ["lib", "tests/std"]) {
   for (const file of fs.readdirSync(path.join(ROOT, source))) {
     if (!file.endsWith(".grl") || (source === "tests/std" && file === "core.grl")) continue;
@@ -105,14 +106,24 @@ for (const bk of backends) {
     for (const file of [...(c.data ?? []), ...(c.roots ?? []), ...(c.project ?? [])]) {
       fs.copyFileSync(path.join(ROOT, file), path.join(dir, path.basename(file)));
     }
+    const extraRoots = new Set();
+    if (c.projectExtra) {
+      for (const [rel, body] of Object.entries(c.projectExtra)) {
+        const dest = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, body);
+        extraRoots.add(path.dirname(dest));
+      }
+    }
     const binPath = path.join(dir, "out_bin");
     const cmd = [grailBin, "build", `--backend=${bk}`, "--mir-stats", "--no-cache"];
     cmd.push("--module-root", std, `--overflow=${c.overflow ?? "checked"}`);
     if (c.roots || c.project) cmd.push("--module-root", dir);
+    for (const er of extraRoots) cmd.push("--module-root", er);
     if (strict) cmd.push("--mir-strict");
     cmd.push("-o", binPath, ...srcPaths);
 
-    const bproc = Bun.spawn(cmd, { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
+    const bproc = Bun.spawn(cmd, { cwd: ROOT, env: { ...process.env, GRAIL_HOME: tmpRoot }, stdout: "pipe", stderr: "pipe" });
     const [bout, berr] = await Promise.all([
       new Response(bproc.stdout).text(),
       new Response(bproc.stderr).text(),

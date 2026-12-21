@@ -70,6 +70,11 @@ interface artifact yet, so [implementation-status.md](implementation-status.md) 
 
 ## B2: ambient host authority, a recorded deviation
 
+> **Pre-1.0 consolidation update:** `lib/authority.grl` now separates capabilities into statically typed
+> grants (`DirRead`, `DirWrite`, `Dir`, `Proc`, `Net`, `Env`), and projects can enforce an un-opt-outable
+> policy with `[package] ambient_host = "forbid"` in `grail.toml` or `--forbid-ambient-host` (which refuses
+> `use host;` outright). `$no_host` is clarified as forbidding *unmediated ambient* host access.
+
 **Decision.** For v1, OS access stays ambient: any module may call the `host::` builtins and they
 need no capability, effect or `unsafe` block. This is recorded as a **known deviation** from the
 capability model the design wants, not as the intended end state.
@@ -158,6 +163,11 @@ on FFI, and documentation - the readiness row B2, the "Explicit authority / capa
 [surface-sketch.md](surface-sketch.md). The deviation itself is recorded in this page.
 
 ## B3: foreign calls block the executing thread
+
+> **Pre-1.0 consolidation update:** The runtime now implements `rt_sysmon` foreign-blocking handoff
+> (`compiler/runtime.grl`, documented in `docs/reference.md` §11): `extern "C" blocking fn` hands off
+> the scheduler worker immediately, default `extern "C" fn` hands off after 10 ms, and `$no_block extern "C" fn`
+> emits a bare C call. The historical decision text below is preserved for context.
 
 **Decision.** A foreign call is a blocking call. The compiler emits it as a direct C-ABI call with
 no runtime interception (`ffi_emit_call`, `compiler/native.grl:5485`), so the thread that makes the
@@ -407,6 +417,12 @@ without handlers; the native abort cases; and the "Abort paths do not unwind" st
 [implementation-status.md](implementation-status.md).
 
 ## B5a: a task failure is contained at its join
+
+> **Pre-1.0 consolidation update:** Worker trap containment is now an explicit policy (`--trap-policy=contain|abort`
+> and `[package] trap_policy = "contain" | "abort"` in `grail.toml`), `TaskFailure` reports exact
+> `abandoned_stacks` and `poisoned_locks` fields alongside `code`/`file`/`line`, `task::containment_stats()`
+> exposes process-wide accounting (`contained_failures`, `abandoned_stacks`, `poisoned_locks`, `live_allocations`),
+> and `core::using*`/`close_both`/`using_pair` provide ergonomic scoped linear cleanup.
 
 **Decision.** A runtime check failure *inside a task* no longer ends the process. It is contained at
 the task's own top frame and delivered to the join as a value: `try_join(t)` returns

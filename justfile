@@ -58,6 +58,10 @@ test-dbg:
 test-authority:
     bun tools/test-authority.mjs
 
+# Cross-boundary semantic consistency matrix (contexts, CTFE/rt, call boundaries, backends, .iface, profiles).
+test-consistency:
+    bun tools/semantic-consistency-test.mjs
+
 # Self-hosting fixpoint: the compiler compiles itself twice with identical output.
 test-selfhost:
     bun tools/test-selfhost.mjs

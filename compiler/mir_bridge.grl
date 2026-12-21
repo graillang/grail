@@ -666,6 +666,81 @@ pub fn emit_zero_check(b: &mut MirBridge, div_slot: u64, ty: u64, site_id: u64, 
     _ := mir::emit_zero_check(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, dv, site_id, loc_id);
 }
 
+// Signed/narrow division & remainder with exact Grail semantics (no LLVM UB / x86 #DE on MIN / -1 or MIN % -1):
+//   - rhs == 0 traps (`OP_ZERO_CHECK`)
+//   - signed `INT_MIN / -1` traps (`OP_TRAP` kind 2 = overflow/div)
+//   - signed `INT_MIN % -1` yields `0` without executing `srem`/`idiv`
+pub fn emit_divrem(
+    b: &mut MirBridge,
+    dst_slot: u64,
+    op: u64,
+    ty: u64,
+    lhs_slot: u64,
+    rhs_slot: u64,
+    bits: u64,
+    signed: bool,
+    loc_id: u64
+) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    lv := load_slot(&mut b, lhs_slot, ty, loc_id);
+    rv := load_slot(&mut b, rhs_slot, ty, loc_id);
+    fid := cur_fid(&b);
+    _ := mir::emit_zero_check(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, rv, 0, loc_id);
+    if !signed {
+        res := mir::emit(&mut b.mod_mir.funcs[fid], bb, op, ty, lv, rv, 0, 0, 0, loc_id);
+        store_slot_val(&mut b, dst_slot, res, ty, loc_id);
+        return;
+    }
+    t_bool := b.mod_mir.types.t_bool;
+    // Two's complement sign-extended 64-bit bit patterns for INT_MIN and -1.
+    min_bits: u64 = if bits == 8 {
+        18446744073709551488
+    } else if bits == 16 {
+        18446744073709518848
+    } else if bits == 32 {
+        18446744071562067968
+    } else {
+        9223372036854775808
+    };
+    neg1_bits: u64 = 18446744073709551615;
+    c_min := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, ty, min_bits, loc_id);
+    c_neg1 := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, ty, neg1_bits, loc_id);
+    eq_min := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ICMP, t_bool, lv, c_min, 0, mir::CC_EQ, 0, loc_id);
+    eq_neg1 := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ICMP, t_bool, rv, c_neg1, 0, mir::CC_EQ, 0, loc_id);
+    is_ovf := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_AND, t_bool, eq_min, eq_neg1, 0, 0, 0, loc_id);
+    top := b.stack.len() - 1;
+    if op == mir::OP_DIV {
+        blk_trap := mir::add_block(&mut b.mod_mir.funcs[fid], "div_ovf");
+        blk_ok := mir::add_block(&mut b.mod_mir.funcs[fid], "div_ok");
+        mir::term_condbr(&mut b.mod_mir.funcs[fid], bb, is_ovf, blk_trap, blk_ok, mir::PROB_LIKELY_FALSE, loc_id);
+        t_void := b.mod_mir.types.t_void;
+        _ := mir::emit(&mut b.mod_mir.funcs[fid], blk_trap, mir::OP_TRAP, t_void, 0, 0, 0, 2, 0, loc_id);
+        mir::term_unreachable(&mut b.mod_mir.funcs[fid], blk_trap, loc_id);
+        b.stack[top].cur_bb = blk_ok;
+        b.stack[top].terminated = false;
+        res := mir::emit(&mut b.mod_mir.funcs[fid], blk_ok, op, ty, lv, rv, 0, 0, 0, loc_id);
+        store_slot_val(&mut b, dst_slot, res, ty, loc_id);
+    } else {
+        blk_zero := mir::add_block(&mut b.mod_mir.funcs[fid], "rem_zero");
+        blk_ok := mir::add_block(&mut b.mod_mir.funcs[fid], "rem_ok");
+        blk_done := mir::add_block(&mut b.mod_mir.funcs[fid], "rem_done");
+        mir::term_condbr(&mut b.mod_mir.funcs[fid], bb, is_ovf, blk_zero, blk_ok, mir::PROB_LIKELY_FALSE, loc_id);
+        b.stack[top].cur_bb = blk_zero;
+        b.stack[top].terminated = false;
+        cz := mir::emit_const_int(&mut b.mod_mir.funcs[fid], blk_zero, ty, 0, loc_id);
+        store_slot_val(&mut b, dst_slot, cz, ty, loc_id);
+        mir::term_br(&mut b.mod_mir.funcs[fid], blk_zero, blk_done, loc_id);
+        b.stack[top].cur_bb = blk_ok;
+        b.stack[top].terminated = false;
+        res := mir::emit(&mut b.mod_mir.funcs[fid], blk_ok, op, ty, lv, rv, 0, 0, 0, loc_id);
+        store_slot_val(&mut b, dst_slot, res, ty, loc_id);
+        mir::term_br(&mut b.mod_mir.funcs[fid], blk_ok, blk_done, loc_id);
+        b.stack[top].cur_bb = blk_done;
+        b.stack[top].terminated = false;
+    }
+}
+
 // ---- Slice 2 Helpers: Floats, Unary, Casts, Memory/Refs, Struct/Word Loads & Runtime Invoke --
 
 pub fn emit_const_float(b: &mut MirBridge, dst_slot: u64, ty: u64, bits: u64, loc_id: u64) {
@@ -1401,6 +1476,21 @@ pub fn emit_abort(b: &mut MirBridge, loc_id: u64) {
     t_void := b.mod_mir.types.t_void;
     empty := u64[];
     _ := mir::emit_call(&mut b.mod_mir.funcs[fid], cur, t_void, "rt_abort", &empty, mir::FLAG_COLD | mir::FLAG_NORETURN, loc_id);
+    mir::term_unreachable(&mut b.mod_mir.funcs[fid], cur, loc_id);
+    b.stack[top].terminated = true;
+}
+
+// Containable checked failure (`assert`, `unwrap`, contract/bounds failure): lowers to
+// `@rt_trap_site(kind, 0, 0, 0)` so worker-task containment (`task_scope`) catches it identically
+// to the native and LLVM backends.
+pub fn emit_checked_abort(b: &mut MirBridge, kind: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    top := b.stack.len() - 1;
+    if b.stack[top].terminated { return; }
+    fid := b.stack[top].fid;
+    cur := b.stack[top].cur_bb;
+    t_void := b.mod_mir.types.t_void;
+    _ := mir::emit(&mut b.mod_mir.funcs[fid], cur, mir::OP_TRAP, t_void, 0, 0, 0, kind, 0, loc_id);
     mir::term_unreachable(&mut b.mod_mir.funcs[fid], cur, loc_id);
     b.stack[top].terminated = true;
 }

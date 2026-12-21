@@ -68,16 +68,16 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
   observation under `$deterministic`.
 - UTF-8 `&str` / `string` separation from `&[u8]` / `u8[]`, boundary-checked slicing, and
   f-string-only interpolation.
-- Tagged `T?`, `E!T`, `(E1 | E2)!T`, private `!T`, `?`, `??`, `.expect(...)`, `.ignore()`, and
-  must-handle enforcement (E6200/E6201).
+- Tagged `T?`, `E!T` (including generic `E == T` with `Ok`/`Err`), `(E1 | E2)!T`, erased `!T` (private
+  and public signatures), `?`, `??`, `.expect(...)`, `.ignore()`, and must-handle enforcement (E6200/E6201).
 - Exhaustive pattern matching, `$non_exhaustive` public enums, `if let` / `while let` /
   `let ... else` / `let` chains, and reference-mode payload binding.
 - Generics, value generics (`<@N: u64>`), interfaces, coherence/orphan rules, explicit owning
   erasure (`^dyn I`, `^Fn`), `keep` callback retention, and `$derive(Eq, Ord, Hash, Clone, Debug, Default)`.
 - Refinements (`where`, `requires`, `ensures`, `$strict`) and checked effects (`$no_alloc`,
-  `$no_panic`, `$no_block`, `$no_suspend`, `$deterministic`, `$bounded(N)`) with callable effect
-  polymorphism.
-- Single bounded compile-time interpreter (`@<expr>`, `@if`, `@for`, `@assert`, `@embed`, `size_of`,
+  `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, `$pure`, `$bounded(N)`)
+  with callable effect polymorphism and package-boundary declared effect promises.
+- Single bounded compile-time interpreter (`@(expr)`, `@if`, `@for`, `@assert`, `@embed`, `size_of`,
   `align_of`, `offset_of`).
 - Structured stackful concurrency (`task_scope`, `Scope`, `Task`, `TaskFailure`, `Mutex`, `Atomic`,
   `Send`/`Share`/`Owned`, `$thread_affine`, `Send`/`Share`).
@@ -115,8 +115,8 @@ The following are **not** compatibility guarantees in `1.0` and may change in an
   fields are stable; the human-facing `rendered` message text and `help:` wording may improve.
 - **Analysis step-budget limits:** Per-function analysis budgets (E6210) are deterministic for a
   given compiler version, but budget constants may be adjusted across releases.
-- **Unimplemented features:** Constructs not implemented in the compiler (such as float
-  `static`s, generic associated types, and `[workspace]` in `grail.toml`) are
+- **Unimplemented features:** Constructs not implemented in the compiler (such as generic
+  associated types and `[workspace]` in `grail.toml`) are
   explicitly rejected rather than silently approximated; if added later, they enter as additive
   minor-release features.
 
@@ -138,17 +138,17 @@ constructors, accessors, and declared defaults with `..`), and extensible enums 
 |---|---|---|
 | **Auto-loaded prelude** | `core.grl`, `scalar.grl` | Automatically linked without `use`: `T?` combinators, `core::identity`, and inherent methods on integers, `char`, `f32`, and `f64`. |
 | **Language protocols & derives** | `clone.grl`, `debug.grl`, `default.grl`, `errs.grl`, `hash.grl`, `iter.grl`, `ops.grl`, `order.grl` | Core interfaces (`Clone`, `Debug`, `Default`, `Error`, `Hash`/`Hasher`/`CanonicalF64`/`CanonicalF32`, `Iter`/`Iterator`, operator traits `ops::*` including canonical `ops::Eq`, `Ord`). |
-| **Memory, allocators & collections** | `arena.grl`, `bitset.grl`, `btree.grl`, `bump.grl`, `concurrent_map.grl`, `hashmap.grl`, `mem.grl`, `pool.grl`, `rc.grl`, `vecs.grl` | `arena::Pool<T>`, `BitSet`, `BTreeMap`, `bump::Region`, `concurrent_map::Map`, `hashmap::Map` (`[K: V]`), `mem::{swap, Uninit, Bounded, Device}`, work-stealing `pool`, `Rc`/`Weak`/`Arc`, vector capacity/allocation errors. |
+| **Memory, allocators & collections** | `arena.grl`, `bitset.grl`, `btree.grl`, `bump.grl`, `concurrent_map.grl`, `hashmap.grl`, `mem.grl`, `pool.grl`, `rc.grl`, `vecs.grl` | `arena::Pool<T>`, `BitSet`, `BTreeMap`, `bump::Region`, `concurrent_map::Map`, `hashmap::Map` (`[K: V]`), `mem::{swap, Uninit, Bounded, Device, DeviceRegion}`, work-stealing `pool`, `Rc`/`Weak`/`Arc`, vector capacity/allocation errors. |
 | **Text, bytes & formats** | `bytes.grl`, `json.grl`, `span.grl`, `strings.grl`, `utf8.grl` | Byte search/copy, strict RFC 8259 JSON, `Span`, byte/text helpers and checked UTF-8 conversion gates (`from_bytes`, `strings::validate`, `slice_chars`). |
 | **Math, hashing & randomness** | `float.grl`, `math.grl`, `rand.grl`, `sha256.grl`, `xxhash.grl` | Correctly-rounded decimal float parsing, `math` (the public math API: fdlibm elementary math & reduction trees), OS CSPRNG & deterministic Xoshiro256** `Rng`, FIPS 180-4 SHA-256, XXH64/XXH3. |
-| **OS, filesystem, time & authority** | `authority.grl`, `env.grl`, `fs.grl`, `io.grl`, `process.grl`, `time.grl`, `tz.grl` | Capability-gated `Authority`, CLI args & env vars, filesystem & linear `File`, `io::Error`, subprocesses & linear `Child`, monotonic/wall clocks & `WaitError`, TZif/POSIX time zones. |
+| **OS, filesystem, time & authority** | `authority.grl`, `env.grl`, `fs.grl`, `io.grl`, `process.grl`, `time.grl`, `tz.grl` | Statically typed capabilities (`Root`, `DirRead`, `DirWrite`, `Dir`, `Proc`, `Net`, `Env`), CLI args & env vars, filesystem & linear `File`, `io::Error`, subprocesses & linear `Child`, monotonic/wall clocks & `WaitError`, TZif/POSIX time zones. |
 | **Networking & TLS** | `dns.grl`, `ip.grl`, `socket.grl`, `tls.grl` | Stub DNS resolver, IPv4/IPv6 parsing & formatting, `socket` (the unambiguous public TCP/UDP API over IPv4/IPv6), and OS-backed TLS client/streams over `socket`. (`net.grl` is classified under Tier B as internal/advanced static-link IPv4 transport.) |
 | **Concurrency & scheduling** | `chan.grl`, `sched.grl`, `sync.grl`, `task.grl`, `thread.grl` | Bounded MPMC channels & `select`, scheduler configuration, `RwLock`/`Condition`/`Latch`/`Barrier`/`Semaphore`/`Once`/`lock_pair`, task cancellation & `shield`, dedicated OS threads, `thread::scope`, and `thread::Local`. |
 | **Testing & hot reload** | `property.grl`, `reload.grl` | Generated property tests with shrinking and replay; versioned hot-reload state schemas and worker sessions. |
 
 ### Tier B: Extra / Unstable Modules — Extraction Candidates Before `1.0` (10 modules)
 
-The following **9 domain-codec, geometry, and reference-math modules** currently live in `lib/` to
+The following **10 domain-codec, geometry, reference-math, and internal-transport modules** currently live in `lib/` to
 support in-tree applications and parity testing, and carry **no `1.0` stability guarantee**:
 
 | Module | Purpose | Pre-1.0 Status |
@@ -181,8 +181,8 @@ instructions in `CHANGELOG.md`).
 
 - **`grail.toml`:** Parsed as a strict TOML subset that rejects unknown tables and unknown keys so
   typos never fail silently. Documented tables (`[package]`, `[dependencies]`, `[dev-dependencies]`,
-  `[exports]`, `[registry]`) and keys (`name`, `version`, `grl-version`, `entry`, `unsafe`,
-  `description`, `license`, `repository`) stabilize at `1.0`. New optional tables/keys may be added
+  `[exports]`, `[registry]`) and keys (`name`, `version`, `grl-version`, `entry`, `unsafe`, `trap_policy`, `ambient_host`,
+  `inferred_public_effects`, `description`, `license`, `repository`) stabilize at `1.0`. New optional tables/keys may be added
   in minor releases; packages using them declare the required compiler range via `grl-version`
   (enforced with E6107).
 - **`grail.lock` (currently format 2):** Deterministic JSON carrying `"lock": 2`, parsed-manifest
