@@ -117,7 +117,7 @@ fn main() {
   expectReject('strict-method-dyn', 'struct S { v: u64 }\nimpl S { fn check(&self, n: u64 requires n > 0) -> u64 { self.v + n } }\nfn call(s: &S, n: u64) -> u64 { s.check(n) }\nfn main() { s := S { v: 1 }; println(call(&s, 1)); }\n', 'refinement', ['--strict-refinements']);
   expectReject('strict-generic', 'fn g<T>(x: T, n: u64 requires n > 0) -> u64 { n }\nfn main() { println(g<u64>(1, 0)); }\n', 'refinement', ['--strict-refinements']);
   expectReject('strict-indirect', 'fn f(n: u64 requires n > 0) -> u64 { n }\nfn main() { cb := f; println(cb(1)); }\n', 'cannot convert refined function', ['--strict-refinements']);
-  expectReject('strict-pool-method', 'use pool;\nfn main() { mut d := u64[1, 2]; d.par_chunks_mut(0, |b: u64, s: &mut [u64]| { s[0] = b; }); }\n', 'refinement', ['--strict-refinements']);
+  expectReject('strict-pool-method', 'use pool;\nfn main() { mut d := []u64[1, 2]; d.par_chunks_mut(0, |b: u64, s: &mut [u64]| { s[0] = b; }); }\n', 'refinement', ['--strict-refinements']);
   expectReject('strict-assume-conflict', 'fn main() {}\n', 'strict-refinements', ['--strict-refinements', '--contracts=assume']);
   expectReject('strict-off-conflict', 'fn main() {}\n', 'strict-refinements', ['--strict-refinements', '--contracts=off']);
   expectReject('pred-impure-len', 'struct Bad { v: u64 }\nimpl Bad { fn len(&self) -> u64 { println("side"); self.v } }\nfn f(b: &Bad requires b.len() > 0) -> u64 { 1 }\nfn main() { b := Bad { v: 1 }; println(f(&b)); }\n', 'refinement');
@@ -163,7 +163,7 @@ $no_alloc fn count_chars(s: &str) -> u64 {
 fn main() {
     r1: u64!u64 = wrap<u64, u64>(7);
     r2: u64!u64 = fail_of<u64, u64>(9);
-    mut xs := u64[1, 2, 3];
+    mut xs := []u64[1, 2, 3];
     for p in xs.iter_mut() { p.* = p.* * 10; }
     mut reg := bump::Region::new(256);
     s := reg.try_alloc_str("aé👋").expect("bump str");

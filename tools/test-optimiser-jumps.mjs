@@ -83,8 +83,8 @@ writeFileSync(floatSource, `fn scale_add(x: &mut [f64], y: &[f64], a: f64) {
     }
 }
 fn main() {
-    mut x := f64[];
-    mut y := f64[];
+    mut x := []f64();
+    mut y := []f64();
     for i in 1000 {
         x.push(i.f64());
         y.push(0.5);

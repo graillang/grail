@@ -268,11 +268,11 @@ print(json.dumps({"outer": outer, "pt": pt, "shape": sh}))
     const oobSrc = join(workDir, 'oob.grl');
     writeFileSync(
       oobSrc,
-      `fn bad_index(v: &u64[], idx: u64) -> u64 {
+      `fn bad_index(v: &[]u64, idx: u64) -> u64 {
     return v[idx];
 }
 fn main() -> u64 {
-    v := u64[10, 20, 30];
+    v := []u64[10, 20, 30];
     println(bad_index(&v, 9));
     return 0;
 }

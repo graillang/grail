@@ -50,8 +50,8 @@ impl ${prefix}Sub for M {
     fn bb(&self) -> u64 { return 60; }
 }
 `;
-const CALLS = (prefix) => `pub fn call_all(io: &dyn ${prefix}Io, g: &dyn ${prefix}Gen<Item = u64>, s: &dyn ${prefix}Sub) -> u64[] {
-    return u64[io.zz(), io.base(), io.c(), g.zz(5), g.aa(), s.zq(), s.ab(), s.zz(), s.bb()];
+const CALLS = (prefix) => `pub fn call_all(io: &dyn ${prefix}Io, g: &dyn ${prefix}Gen<Item = u64>, s: &dyn ${prefix}Sub) -> []u64 {
+    return []u64[io.zz(), io.base(), io.c(), g.zz(5), g.aa(), s.zq(), s.ab(), s.zz(), s.bb()];
 }
 `;
 const EXPECTED = '101 1 2 15 20 30 40 50 60';

@@ -25,10 +25,10 @@ runs" is `comptime`.
   platform. The same selection applies inside a compile-time call, before checking reachable effects.
   At module level it chooses declarations; inside a function, statements.
 - `comptime <expr>` folds one operand: `@(PAGE * 2)`.
-- `static TABLE: u64[] = @build();` runs `build` while compiling and keeps its result as one
+- `static TABLE: []u64 = @build();` runs `build` while compiling and keeps its result as one
   read-only object the program borrows (see *Module values* in the modules chapter).
-- A record static may be written out: `static ORIGIN: P = P { x: 1, y: 2 };`, `static PTS: P[] =
-  P[P { x: 5, y: 6 }];`, its fields constant expressions (other constants included). It is computed
+- A record static may be written out: `static ORIGIN: P = P { x: 1, y: 2 };`, `static PTS: []P =
+  []P[P { x: 5, y: 6 }];`, its fields constant expressions (other constants included). It is computed
   while compiling as a `comptime` expression is. A record is a `static`, not a `const`: a constant is pasted into
   each use, and the refusal says which to write.
 
@@ -38,7 +38,7 @@ overflow is a compile error rather than a wrapped value.
 
 ## Function calls
 
-`const N: u64 = count(10);`, `static T: u64[] = @table();` and `@count(10)` use the same bounded
+`const N: u64 = count(10);`, `static T: []u64 = @table();` and `@count(10)` use the same bounded
 interpreter in `check` and builds. It evaluates direct calls with the requested target's facts.
 It supports checked arithmetic, branches, local variables, loops, recursion, and constructing
 records and vectors. A cycle among module values is an error even when no function reads them.
@@ -85,7 +85,7 @@ fn show<T>(v: &T) {
 ```
 
 `variants(E)` does the same over an enum's variants (`v.name`, `v.index`). `@embed("logo.png")` is
-a file's bytes, read while compiling and placed in the program as `u8[]`; the path is relative to the
+a file's bytes, read while compiling and placed in the program as `[]u8`; the path is relative to the
 source file. The compiler hashes and snapshots the bytes once per path. A compile-time call
 and every runtime use read the same snapshot, including when body workers run in parallel.
 

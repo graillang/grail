@@ -21,7 +21,7 @@ vector is unaffected and compiles to the same counted loop as before.
 An element that is a tuple can be opened in the header: `for (i, x) in it.enumerate()` binds
 both halves, and `for (_, value) in indexed` skips one. The pattern has to name exactly as many
 fields as the element has; a non-tuple element is refused naming its type, and an owned field such
-as a `u8[]` moves out of the element, whose record is then freed.
+as a `[]u8` moves out of the element, whose record is then freed.
 
 ## Adapters
 
@@ -40,7 +40,7 @@ by defining `Item` and `next`. You can then pass it to generic code taking `I: i
 The closures passed to adapters are `FnMut`, so they may update what they capture: `|x| { seen += 1; x * 2 }`
 counts into the caller's `seen`.
 
-With `use iter;`, `v.iter()` is a method of every vector, view (`&T[]`) and
+With `use iter;`, `v.iter()` is a method of every vector, view (`&[]T`) and
 slice (`&[T]`). It yields references into the collection, as Rust's `iter()` does. `v`
 is only borrowed, so it is still usable afterwards, and it stays borrowed while the chain or any
 item from it is in use (pushing to `v` meanwhile is refused). Each adapter has a

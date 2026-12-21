@@ -112,11 +112,11 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // as one item. Value parameters are generic, and a hand-broken parameter list stays one per line.
 {
   const wrap = join(work, 'wrap.grl');
-  writeFileSync(wrap, "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(map: &Map<K, V>, key: K, value: V) -> V? { None }\nfn valid(s: &S, slots: &S[]) -> bool { s.slot < slots.len() && slots[s.slot].kind == s.kind && slots[s.slot].instance == s.instance + 1000 }\nstruct Bounded<T, @N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(Insert { key: key, value: value }, |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value));\n}\n");
+  writeFileSync(wrap, "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(map: &Map<K, V>, key: K, value: V) -> V? { None }\nfn valid(s: &S, slots: &S[]) -> bool { s.slot < slots.len() && slots[s.slot].kind == s.kind && slots[s.slot].instance == s.instance + 1000 }\nstruct Bounded<T, @N: u64> {\n    items: []T\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(Insert { key: key, value: value }, |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value));\n}\n");
   run(['fmt', wrap]);
-  assert.equal(readFileSync(wrap, 'utf8'), "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(\n    map: &Map<K, V>,\n    key: K,\n    value: V\n) -> V? {\n    None\n}\nfn valid(s: &S, slots: &S[]) -> bool {\n    s.slot < slots.len()\n        && slots[s.slot].kind == s.kind\n        && slots[s.slot].instance == s.instance + 1000\n}\nstruct Bounded<T, @N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(\n        Insert { key: key, value: value },\n        |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value)\n    );\n}\n", 'wrapping follows structure and precedence');
+  assert.equal(readFileSync(wrap, 'utf8'), "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(\n    map: &Map<K, V>,\n    key: K,\n    value: V\n) -> V? {\n    None\n}\nfn valid(s: &S, slots: &S[]) -> bool {\n    s.slot < slots.len()\n        && slots[s.slot].kind == s.kind\n        && slots[s.slot].instance == s.instance + 1000\n}\nstruct Bounded<T, @N: u64> {\n    items: []T\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(\n        Insert { key: key, value: value },\n        |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value)\n    );\n}\n", 'wrapping follows structure and precedence');
   run(['fmt', wrap]);
-  assert.equal(readFileSync(wrap, 'utf8'), "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(\n    map: &Map<K, V>,\n    key: K,\n    value: V\n) -> V? {\n    None\n}\nfn valid(s: &S, slots: &S[]) -> bool {\n    s.slot < slots.len()\n        && slots[s.slot].kind == s.kind\n        && slots[s.slot].instance == s.instance + 1000\n}\nstruct Bounded<T, @N: u64> {\n    items: T[]\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(\n        Insert { key: key, value: value },\n        |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value)\n    );\n}\n", 'wrapped output is a fixed point');
+  assert.equal(readFileSync(wrap, 'utf8'), "pub fn insert<K: Hash + Equal + Send + Share, V: Send + Share + Owned>(\n    map: &Map<K, V>,\n    key: K,\n    value: V\n) -> V? {\n    None\n}\nfn valid(s: &S, slots: &S[]) -> bool {\n    s.slot < slots.len()\n        && slots[s.slot].kind == s.kind\n        && slots[s.slot].instance == s.instance + 1000\n}\nstruct Bounded<T, @N: u64> {\n    items: []T\n}\nfn kept(\n    a: u64,\n    b: u64\n) -> u64 {\n    return a + b;\n}\nfn joined(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn closure_arg() {\n    target.write_with(\n        Insert { key: key, value: value },\n        |m: &mut [K: V], job: Insert<K, V>| -> V? m.insert(job.key, job.value)\n    );\n}\n", 'wrapped output is a fixed point');
   checks += 2;
 }
 
@@ -125,7 +125,7 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // line too long to fit never breaks inside a capture list.
 {
   const caps = join(work, 'captures.grl');
-  const text = 'fn adder(k: u64) -> ^Fn(u64) -> u64 {\n    ^[copy k] |x| x + k\n}\nfn make(k: u64) -> Fn(u64) -> u64 {\n    [copy k] fn tri(n: u64) -> u64 {\n        n * k\n    }\n    tri\n}\nfn remember<F: Fn<keep>() -> u64>(f: F) -> F {\n    f\n}\nfn main() {\n    mut n := 1;\n    v := u64[1, 2];\n    mut f := [&mut n, &v] || {\n        n += v.len();\n        n\n    };\n    g := [move v] |x: u64| -> u64 { x };\n    t := thread::spawn<u64>(thread::config(), [move mine, copy each, copy p] |ctx: &thread::Ctx| -> u64 {\n        q := p + each;\n        q\n    });\n    m := u64[1, 2];\n    x := m[0] | m[1];\n}\n';
+  const text = 'fn adder(k: u64) -> ^Fn(u64) -> u64 {\n    ^[copy k] |x| x + k\n}\nfn make(k: u64) -> Fn(u64) -> u64 {\n    [copy k] fn tri(n: u64) -> u64 {\n        n * k\n    }\n    tri\n}\nfn remember<F: Fn<keep>() -> u64>(f: F) -> F {\n    f\n}\nfn main() {\n    mut n := 1;\n    v := []u64[1, 2];\n    mut f := [&mut n, &v] || {\n        n += v.len();\n        n\n    };\n    g := [move v] |x: u64| -> u64 { x };\n    t := thread::spawn<u64>(thread::config(), [move mine, copy each, copy p] |ctx: &thread::Ctx| -> u64 {\n        q := p + each;\n        q\n    });\n    m := []u64[1, 2];\n    x := m[0] | m[1];\n}\n';
   writeFileSync(caps, text);
   run(['fmt', caps]);
   assert.equal(readFileSync(caps, 'utf8'), text, 'grail fmt keeps capture lists, ^ closures and keep parameters');
@@ -242,9 +242,9 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // statement's line, arms glued together), as any brace that opens with a control construct does.
 {
   const looped = join(work, 'loop-initializer.grl');
-  writeFileSync(looped, "fn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    at := loop {\n        match v[i] {\n            2 => {\n                break i;\n            },\n            _ => {\n                i += 1;\n            }\n        }\n    };\n    println(at);\n}\n");
+  writeFileSync(looped, "fn main() {\n    v := []u64[1, 2, 3];\n    mut i := 0;\n    at := loop {\n        match v[i] {\n            2 => {\n                break i;\n            },\n            _ => {\n                i += 1;\n            }\n        }\n    };\n    println(at);\n}\n");
   run(['fmt', looped]);
-  assert.equal(readFileSync(looped, 'utf8'), "fn main() {\n    v := u64[1, 2, 3];\n    mut i := 0;\n    at := loop {\n        match v[i] {\n            2 => {\n                break i;\n            },\n            _ => {\n                i += 1;\n            }\n        }\n    };\n    println(at);\n}\n", 'fmt keeps a loop initializer with a match body');
+  assert.equal(readFileSync(looped, 'utf8'), "fn main() {\n    v := []u64[1, 2, 3];\n    mut i := 0;\n    at := loop {\n        match v[i] {\n            2 => {\n                break i;\n            },\n            _ => {\n                i += 1;\n            }\n        }\n    };\n    println(at);\n}\n", 'fmt keeps a loop initializer with a match body');
   assert.equal(run(['check', looped], undefined, false).status, 0);
   checks += 2;
 }
@@ -253,9 +253,9 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // collapsed onto one line that kept the trailing comma); a short one written inline stays inline.
 {
   const assigned = join(work, 'match-assign.grl');
-  writeFileSync(assigned, "fn total(xs: u64[]) -> u64? {\n    mut acc: u64? = None;\n    for value in xs {\n        acc = match acc {\n            Some(sum) => Some(sum + value),\n            None => Some(value),\n        };\n    }\n    acc\n}\n\nfn main() {\n    println(total(u64[1, 2]).expect(\"non-empty\"));\n}\n");
+  writeFileSync(assigned, "fn total(xs: []u64) -> u64? {\n    mut acc: u64? = None;\n    for value in xs {\n        acc = match acc {\n            Some(sum) => Some(sum + value),\n            None => Some(value),\n        };\n    }\n    acc\n}\n\nfn main() {\n    println(total([]u64[1, 2]).expect(\"non-empty\"));\n}\n");
   run(['fmt', assigned]);
-  assert.equal(readFileSync(assigned, 'utf8'), "fn total(xs: u64[]) -> u64? {\n    mut acc: u64? = None;\n    for value in xs {\n        acc = match acc {\n            Some(sum) => Some(sum + value),\n            None => Some(value),\n        };\n    }\n    acc\n}\n\nfn main() {\n    println(total(u64[1, 2]).expect(\"non-empty\"));\n}\n", 'fmt keeps an assigned match one arm per line');
+  assert.equal(readFileSync(assigned, 'utf8'), "fn total(xs: []u64) -> u64? {\n    mut acc: u64? = None;\n    for value in xs {\n        acc = match acc {\n            Some(sum) => Some(sum + value),\n            None => Some(value),\n        };\n    }\n    acc\n}\n\nfn main() {\n    println(total([]u64[1, 2]).expect(\"non-empty\"));\n}\n", 'fmt keeps an assigned match one arm per line');
   assert.equal(run(['check', assigned], undefined, false).status, 0);
   const inline = join(work, 'match-inline.grl');
   writeFileSync(inline, "fn f(a: u64?) -> u64 {\n    y := match a { Some(v) => v, None => 0 };\n    y\n}\n");
@@ -266,14 +266,14 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 
 // A last record field that fits only without its trailing comma is broken in the first pass, as the
 // second pass (which reads the comma) would break it: one pass of grail fmt is a fixed point. Found
-// on Abundance as a nested record literal, a `string[..]` literal and a map constructor `[K: V]()`,
+// on Abundance as a nested record literal, a `[]string[..]` literal and a map constructor `[K: V]()`,
 // each the last field of a record literal at exactly 100 columns before its comma.
 {
   const edge = join(work, 'comma-edge.grl');
-  writeFileSync(edge, "struct Point {\n    east_m: f64,\n    north_m: f64\n}\nstruct Plot {\n    discovery: u64,\n    position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point\n}\nstruct Tech {\n    tier: u64,\n    unlocks_xxx: string[]\n}\nstruct Memo {\n    count: u64,\n    memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]\n}\nfn main() {\n    p := Plot {\n        discovery: 2,\n        position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point { east_m: -999.5, north_m: 799.5 }\n    };\n    t := Tech {\n        tier: 3,\n        unlocks_xxx: string[\"Flight Controller\".text(), \"Medium Drone\".text(), \"Heavy Drone\".text()]\n    };\n    m := Memo {\n        count: 0,\n        memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]()\n    };\n    println(f\"{p.discovery} {t.tier} {m.count}\");\n}\n");
+  writeFileSync(edge, "struct Point {\n    east_m: f64,\n    north_m: f64\n}\nstruct Plot {\n    discovery: u64,\n    position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point\n}\nstruct Tech {\n    tier: u64,\n    unlocks_xxx: []string\n}\nstruct Memo {\n    count: u64,\n    memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]\n}\nfn main() {\n    p := Plot {\n        discovery: 2,\n        position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point { east_m: -999.5, north_m: 799.5 }\n    };\n    t := Tech {\n        tier: 3,\n        unlocks_xxx: []string[\"Flight Controller\".text(), \"Medium Drone\".text(), \"Heavy Drone\".text()]\n    };\n    m := Memo {\n        count: 0,\n        memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]()\n    };\n    println(f\"{p.discovery} {t.tier} {m.count}\");\n}\n");
   run(['fmt', edge]);
   const once = readFileSync(edge, 'utf8');
-  assert.equal(once, "struct Point {\n    east_m: f64,\n    north_m: f64\n}\nstruct Plot {\n    discovery: u64,\n    position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point\n}\nstruct Tech {\n    tier: u64,\n    unlocks_xxx: string[]\n}\nstruct Memo {\n    count: u64,\n    memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]\n}\nfn main() {\n    p := Plot {\n        discovery: 2,\n        position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point {\n            east_m: -999.5,\n            north_m: 799.5,\n        },\n    };\n    t := Tech {\n        tier: 3,\n        unlocks_xxx: string[\n            \"Flight Controller\".text(),\n            \"Medium Drone\".text(),\n            \"Heavy Drone\".text()\n        ],\n    };\n    m := Memo {\n        count: 0,\n        memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [\n            u64: u64\n        ](),\n    };\n    println(f\"{p.discovery} {t.tier} {m.count}\");\n}\n", 'the comma counts toward a last field\'s width');
+  assert.equal(once, "struct Point {\n    east_m: f64,\n    north_m: f64\n}\nstruct Plot {\n    discovery: u64,\n    position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point\n}\nstruct Tech {\n    tier: u64,\n    unlocks_xxx: []string\n}\nstruct Memo {\n    count: u64,\n    memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]\n}\nfn main() {\n    p := Plot {\n        discovery: 2,\n        position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point {\n            east_m: -999.5,\n            north_m: 799.5,\n        },\n    };\n    t := Tech {\n        tier: 3,\n        unlocks_xxx: []string[\n            \"Flight Controller\".text(),\n            \"Medium Drone\".text(),\n            \"Heavy Drone\".text()\n        ],\n    };\n    m := Memo {\n        count: 0,\n        memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [\n            u64: u64\n        ](),\n    };\n    println(f\"{p.discovery} {t.tier} {m.count}\");\n}\n", 'the comma counts toward a last field\'s width');
   assert.ok(once.split('\n').every(line => line.length <= 100), 'no line over 100 columns after one pass');
   run(['fmt', edge]);
   assert.equal(readFileSync(edge, 'utf8'), once, 'fmt(fmt(x)) == fmt(x)');
@@ -323,36 +323,11 @@ for (const name of ['v04_syntax.grl', 'v04_exits.grl', 'v04_strings.grl', 'v04_e
   run(['fmt', tight]);
   assert.equal(readFileSync(tight, 'utf8'), enums, 'tight `.Variant` and `..` are spaced as operands'); checks++;
 }
-// Rewrite type sites only. In particular `&x?` in an expression borrows *after* propagation.
-{
-  const path = join(work, 'group-options.grl');
-  const legacy = `struct Node { next: ^Node?, deep: u64?? }
-fn get<a>(x: &a u64?, y: &mut u64?, z: &u64??) -> &a u64? {
-    n: [3]f32?? = None;
-    r := &value?;
-    cmp := a < b ?? x > y;
-    t: ^List<&T?>? = None;
-    y := Obj { value: &value? };
-    call(label: &value?);
-    println("&T? T??"); // &T? T??
-    value??fallback
-}
-`;
-  writeFileSync(path, legacy);
-  run(['fmt', path]);
-  const grouped = readFileSync(path, 'utf8');
-  for (const token of ['next: (^Node)?', 'deep: (u64?)?', 'x: (&a u64)?', 'y: (&mut u64)?',
-    'z: ((&u64)?)?', '-> (&a u64)?', 'a < b ?? x > y', '(^List<(&T)?>)?', 'n: ([3]f32?)?', 'r := &value?;', 'value: &value?',
-    'call(label: &value?)', '"&T? T??"', '// &T? T??', 'value ?? fallback']) {
-    assert.ok(grouped.includes(token), `${token} missing after migration:\n${grouped}`); checks++;
-  }
-  run(['fmt', '--check', path]);
-}
 // `??`, `&=`, `|=` and `^=` written tight are spaced as operators.
 {
   const exits = readFileSync(join(root, 'tests/fmt/v04_exits.grl'), 'utf8');
   const tight = join(work, 'v04_exits_tight.grl');
-  writeFileSync(tight, exits.replace('deep: (u64?)?', 'deep: u64??').replaceAll(' ?? ', '??').replaceAll(' &= ', '&=').replaceAll(' |= ', '|=').replaceAll(' ^= ', '^='));
+  writeFileSync(tight, exits.replaceAll(' ?? ', '??').replaceAll(' &= ', '&=').replaceAll(' |= ', '|=').replaceAll(' ^= ', '^='));
   run(['fmt', tight]);
   assert.equal(readFileSync(tight, 'utf8'), exits, 'tight `??` / `&=` / `|=` / `^=` are spaced as operators'); checks++;
   const ops = readFileSync(join(root, 'tests/fmt/v04_ops.grl'), 'utf8');
@@ -481,7 +456,7 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
   assert.equal(reused.status, 1, 'a reused pass cannot record a schedule');
   // The runtime scheduler itself: a recorded schedule replays under another seed, and a schedule
   // that does not match the program fails the case.
-  writeFileSync(join(dir, 'tests/tasks.grl'), 'use host;\nfn work(n: u64, unused: u64) -> u64 {\n    host::yield_now();\n    println(n);\n    host::yield_now();\n    return n;\n}\nfn body(sc: &Scope) -> u64 {\n    mut many := Task<u64>[];\n    for i in 6 {\n        many.push(sc.spawn([copy i] || work(i, 0)));\n    }\n    mut total := 0;\n    while many.len() != 0 {\n        total += many.pop().expect(\"many is not empty\").join();\n    }\n    return total;\n}\nfn main() {\n    println(task_scope(body));\n}\n');
+  writeFileSync(join(dir, 'tests/tasks.grl'), 'use host;\nfn work(n: u64, unused: u64) -> u64 {\n    host::yield_now();\n    println(n);\n    host::yield_now();\n    return n;\n}\nfn body(sc: &Scope) -> u64 {\n    mut many := []Task<u64>();\n    for i in 6 {\n        many.push(sc.spawn([copy i] || work(i, 0)));\n    }\n    mut total := 0;\n    while many.len() != 0 {\n        total += many.pop().expect(\"many is not empty\").join();\n    }\n    return total;\n}\nfn main() {\n    println(task_scope(body));\n}\n');
   const order = r => { const e = JSON.parse(r.stdout.trim().split('\n')[1]); assert.equal(e.evidence, 'executed:passed', e.output); return e.output.split('\n').filter(l => /^\d+$/.test(l)); };
   const traced = order(run(['test', '--json', '--schedule', '7', '--schedule-trace', 'schedule.trace', 'tests/tasks.grl'], dir));
   assert.ok(readFileSync(join(dir, 'schedule.trace'), 'utf8').trim().split('\n').length >= 6, 'one trace line per dispatch');
@@ -838,7 +813,7 @@ $no_alloc $no_panic $no_block $no_suspend $no_host $deterministic pub fn cross()
 pub struct Small { pub n: u64 }
 impl Drop for Small { fn drop(&mut self) {} }
 pub struct Big { pub n: u64 }
-impl Drop for Big { fn drop(&mut self) { mut a := u64[]; a.push(0); } }
+impl Drop for Big { fn drop(&mut self) { mut a := []u64(); a.push(0); } }
 pub fn discard<T>(v: T) {}
 $no_alloc pub fn idle<T>(x: T) -> T { x }
 $no_alloc $no_block pub fn both<T, F: Fn<no_block, drop(no_alloc)>(T) -> u64>(cb: F, x: T) -> u64 { cb(x) }
@@ -888,7 +863,7 @@ fn main() {
   const dir = join(work, 'effect-interface');
   mkdirSync(dir, { recursive: true });
   const lib = alloc =>
-    `module lib;\npub fn helper() -> u64 { ${alloc ? 'mut v := u64[]; v.push(1); v.len()' : '1'} }\n`;
+    `module lib;\npub fn helper() -> u64 { ${alloc ? 'mut v := []u64(); v.push(1); v.len()' : '1'} }\n`;
   writeFileSync(join(dir, 'lib.grl'), lib(false));
   writeFileSync(join(dir, 'api.grl'), 'module api;\nuse lib;\n$no_alloc pub fn total() -> u64 { lib::helper() }\n');
   writeFileSync(join(dir, 'wrap.grl'), 'module wrap;\nuse lib;\npub fn relay() -> u64 { lib::helper() }\n');
@@ -952,7 +927,7 @@ fn main() {
 // `grail build --report checks`: every check left in the program's own functions, with its location
 // and kind; an index the prover settled is not among them.
 {
-  writeFileSync(join(work, 'checks.grl'), 'fn total(v: &u64[], k: u64) -> u64 {\n    mut s: u64 = 0;\n    for i in v.len() {\n        s = s + v[i];\n    }\n    return s / k + v[k];\n}\nfn main() {\n    v := u64[1, 2, 3];\n    println(total(&v, 1));\n}\n');
+  writeFileSync(join(work, 'checks.grl'), 'fn total(v: &[]u64, k: u64) -> u64 {\n    mut s: u64 = 0;\n    for i in v.len() {\n        s = s + v[i];\n    }\n    return s / k + v[k];\n}\nfn main() {\n    v := []u64[1, 2, 3];\n    println(total(&v, 1));\n}\n');
   const r = spawnSync(grail, ['build', 'checks.grl', '-o', join(work, 'checks'), '--report', 'checks'], { cwd: work, encoding: 'utf8', timeout: 300_000 });
   assert.equal(r.status, 0, `--report checks builds: ${r.stdout}${r.stderr}`);
   const rows = r.stdout.split('\n').filter(line => line.includes('f_4_main_total'));
@@ -1325,8 +1300,8 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.match(words.stdout + words.stderr, /grail: cache: /, 'a mention in a comment or a string leaves the build per module'); checks++;
   // Three modules and a claim in the last: util <- mid <- main. The claim reaches util through mid,
   // and the runtime through util (an overflow check), and is proved without one whole-program run.
-  writeFileSync(join(dir, 'util.grl'), 'module util;\npub fn add(a: u64, b: u64) -> u64 {\n    return a + b;\n}\npub fn grow(v: &mut u64[]) {\n    v.push(1);\n    return;\n}\n');
-  writeFileSync(join(dir, 'mid.grl'), 'module mid;\nuse util;\npub fn sum3(a: u64, b: u64, c: u64) -> u64 {\n    return util::add(util::add(a, b), c);\n}\npub fn push_one(v: &mut u64[]) {\n    util::grow(v);\n    return;\n}\n');
+  writeFileSync(join(dir, 'util.grl'), 'module util;\npub fn add(a: u64, b: u64) -> u64 {\n    return a + b;\n}\npub fn grow(v: &mut []u64) {\n    v.push(1);\n    return;\n}\n');
+  writeFileSync(join(dir, 'mid.grl'), 'module mid;\nuse util;\npub fn sum3(a: u64, b: u64, c: u64) -> u64 {\n    return util::add(util::add(a, b), c);\n}\npub fn push_one(v: &mut []u64) {\n    util::grow(v);\n    return;\n}\n');
   writeFileSync(join(dir, 'claim.grl'), 'use mid;\n$no_alloc\nfn quiet(x: u64) -> u64 {\n    return mid::sum3(x, 1, 2);\n}\nfn main() {\n    println(quiet(4));\n}\n');
   const claim = build('claim.grl');
   assert.equal(claim.status, 0, claim.stdout + claim.stderr);
@@ -1341,7 +1316,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.match(again.stdout + again.stderr, /grail: cache: \d+ hit, 0 miss/, 'the claiming program is up to date from the store'); checks++;
   // The same claim over a callee that allocates two modules away: refused per module with the chain
   // the whole-program build names.
-  writeFileSync(join(dir, 'loud.grl'), 'use mid;\n$no_alloc\nfn loud(v: &mut u64[]) {\n    mid::push_one(v);\n    return;\n}\nfn main() {\n    mut v := u64[];\n    loud(&mut v);\n    println(v.len());\n}\n');
+  writeFileSync(join(dir, 'loud.grl'), 'use mid;\n$no_alloc\nfn loud(v: &mut []u64) {\n    mid::push_one(v);\n    return;\n}\nfn main() {\n    mut v := []u64();\n    loud(&mut v);\n    println(v.len());\n}\n');
   const per = build('loud.grl');
   const whole = build('loud.grl', ['--whole-program']);
   assert.equal(per.status, 1, 'an allocating callee in another module refuses the claim');
@@ -1373,7 +1348,7 @@ fn main() -> u64 { client() }
     for (const [claim, alloc] of [[false, false], [false, true], [true, true], [false, false]]) {
       writeFileSync(join(dir, 'provider.grl'), `module provider;
 pub struct Guard { pub id: u64 }
-impl Drop for Guard { fn drop(&mut self) { ${alloc ? 'mut v := u64[]; v.push(1);' : ''} } }
+impl Drop for Guard { fn drop(&mut self) { ${alloc ? 'mut v := []u64(); v.push(1);' : ''} } }
 ${claim ? '$no_alloc ' : ''}pub fn wrap<T>(x: T) -> u64 { 7 }
 `);
       const r = spawnSync(grail, [cmd, '--json', '--cache', '--module-root', '.', 'client.grl'], { cwd: dir, encoding: 'utf8', env });
@@ -1403,7 +1378,7 @@ ${claim ? '$no_alloc ' : ''}pub fn wrap<T>(x: T) -> u64 { 7 }
     assert.equal(r.status, 0, `grail check of a program using \`${name}\` failed\n${r.stdout}${r.stderr}`);
   }
   checks++;
-  writeFileSync(join(dir, 'claim_loop.grl'), '$no_alloc\nfn total(v: &u64[]) -> u64 {\n    mut t := 0;\n    for x in v {\n        t = t.wrap_add(x.*);\n    }\n    return t;\n}\nfn main() {\n    v := u64[1, 2];\n    println(total(&v));\n}\n');
+  writeFileSync(join(dir, 'claim_loop.grl'), '$no_alloc\nfn total(v: &[]u64) -> u64 {\n    mut t := 0;\n    for x in v {\n        t = t.wrap_add(x.*);\n    }\n    return t;\n}\nfn main() {\n    v := []u64[1, 2];\n    println(total(&v));\n}\n');
   const loop = check('claim_loop.grl');
   assert.equal(loop.status, 0, `grail check of a claimed loop over a borrowed vector failed\n${loop.stdout}${loop.stderr}`); checks++;
   // A float's inherent methods (lib/scalar.grl `impl f64`) are summarised under the symbol they are
@@ -1894,7 +1869,7 @@ fn main() {
     }
     match late::read("alpha.txt") {
         e: late::Error => println(e.path()),
-        _: u8[] => panic("missing read error"),
+        _: []u8 => panic("missing read error"),
     }
 }
 `);
@@ -1931,7 +1906,7 @@ fn main() {
 }
 `);
   for (const target of ['x86_64', 'aarch64', 'riscv64', 'macos-aarch64', 'macos-x86_64', 'windows-x86_64', 'windows-aarch64']) {
-    const flags = ['check', '--no-cache', '--target', target, '--deny-warnings'];
+    const flags = ['check', '--no-cache', '--trap-policy=contain', '--target', target, '--deny-warnings'];
     run([...flags, safe]);
     const r = run([...flags, unsafe], work, false);
     assert.equal(r.status, 1, `${target}: ${r.stdout}${r.stderr}`);
@@ -1947,7 +1922,7 @@ fn main() {
   const dir = join(work, 'contained-trap');
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'cache') };
   mkdirSync(join(dir, 'src'), { recursive: true });
-  writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "traptest"\nversion = "0.1.0"\nentry = "src/main.grl"\n');
+  writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "traptest"\nversion = "0.1.0"\nentry = "src/main.grl"\ntrap_policy = "contain"\n');
   writeFileSync(join(dir, 'src', 'main.grl'), `use helper;
 fn main() {
     cb := helper::worker;
@@ -1993,7 +1968,7 @@ pub fn worker() -> u64 {
   const nested = diag();
   assert.equal(nested.code, 'E6203');
   assert.match(nested.help.join(' '), /panic at .*leaf\.grl:1:\d+/);
-  leaf('u64[7][i]');
+  leaf('[]u64[7][i]');
   const warned = build();
   assert.equal(warned.status, 0, warned.stdout + warned.stderr);
   assert.match(warned.stdout + warned.stderr, /warning\[W0003\]/);

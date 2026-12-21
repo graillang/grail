@@ -12,7 +12,7 @@ are still released when the record ends.
 {{example:records}}
 
 A record is held as its words wherever it is held: in the function's frame, inline in the record
-that contains it, and back to back in a vector (`Person[]` stores each `Person`'s words in its
+that contains it, and back to back in a vector (`[]Person` stores each `Person`'s words in its
 buffer). Only what a record owns - its strings, vectors and other heap data - is on the heap, never
 the record itself, whether or not it owns anything or implements `Drop`. When a record ends, its
 fields are dropped in place, in declaration order, after its own `drop` if it has one; a vector
@@ -24,15 +24,15 @@ object (`&dyn I`) only points to the record and does not box it.
 `[10, 20, 30]` is a vector: the first element fixes the element type, and every other element is
 checked against it. Where the context already names a vector type - a typed binding, a parameter, a
 field, a return type, an enclosing literal - the literal takes that type instead, so
-`b: u8[] = [104, 105]` is bytes and `rows: u64[][] = [[1], []]` needs no type inside. The type can
-also lead the literal: `T[]` creates an empty vector, `u64[10, 20, 30]` initializes one, and
-`f32[0.0; n]` (or `[0.0; n]`) makes `n` copies of a plain value in one allocation. A bare `[]` names
+`b: []u8 = [104, 105]` is bytes and `rows: [][]u64 = [[1], []]` needs no type inside. The type can
+also lead the literal: `[]T` creates an empty vector, `[]u64[10, 20, 30]` initializes one, and
+`[]f32[0.0; n]` (or `[0.0; n]`) makes `n` copies of a plain value in one allocation. A bare `[]` names
 no element, so it is accepted only where a vector type is expected. A `[` that follows an expression
 is still indexing: `v[0]`, `f()[0]`. Owned elements (strings, vectors, records
 that own data) cannot be repeated, since each copy would share one owner; build those with `push`.
 `values.push(value)` consumes an element, and `values.pop()` takes the last one off as an option:
-`Some(element)`, or `None` when the vector is empty, so `while let Some(x) = values.pop() { ... }`
-empties it and `if let Some(x) = values.pop()` handles both cases. `values.pop().expect("reason")`
+`Some(element)`, or `None` when the vector is empty, so `while Some(x) := values.pop() { ... }`
+empties it and `if Some(x) := values.pop()` handles both cases. `values.pop().expect("reason")`
 insists there is one, and fails the task with the reason when there is not. A vector's buffer
 of 512 bytes or more starts on a 64-byte boundary (a cache line, and enough for any SIMD load); a
 smaller one starts on a 16-byte boundary.
@@ -40,7 +40,7 @@ smaller one starts on a 16-byte boundary.
 {{example:vectors}}
 
 `values[i]` copies a numeric element. `&values[i]` borrows any element readonly and `&mut values[i]`
-exclusively, whatever its size (a byte of `u8[]` or a 4-byte `f32` included). Non-numeric indexed
+exclusively, whatever its size (a byte of `[]u8` or a 4-byte `f32` included). Non-numeric indexed
 values stay borrowed rather than moving owned elements out of the vector. `slot.*` copies a numeric
 referent. After the reference's last use, growth may reallocate the vector.
 
@@ -87,7 +87,7 @@ remaining elements; callers own popped elements. `==` compares vectors of number
 `for value in values` moves owned elements out of the vector and consumes it; plain values such as numbers are copied, so a numeric vector stays usable. `for value in &values` borrows the elements either way (see [Branches and loops](control-flow.html)).
 Any vector can be sliced (see [Views and slices](views.html)).
 
-**Try it:** use `u8[][]`, push `u8[]`, and inspect the popped buffer's length.
+**Try it:** use `[][]u8`, push `[]u8`, and inspect the popped buffer's length.
 
 ## Filling the rest of a record
 
@@ -161,7 +161,7 @@ numbers.
   hot path takes `&[N]T`.
 - **Where arrays live.** In locals, as fields of structs, tuples and generic records (inline, as a
   plain record's fields are), as `T?` options and `enum` / `E!T` variant payloads, and as the
-  elements of a vector: `([4]f32)[]` stores its elements back to back, a C `float[n][4]`, with
+  elements of a vector: `[][4]f32` stores its elements back to back, a C `float[n][4]`, with
   `push`, `insert`, `remove`, `pop`, `pop().expect(..)`, indexing and iteration. Elements are numbers, C
   handles and pointers, records, owners or arrays.
 - **C structs.** An `$c struct` field `[N]T` is an array: `d.ids[3]` and `d.ids[3] = 7`
@@ -171,7 +171,7 @@ numbers.
   An argument copies if its elements are `Copy`; otherwise the array moves. Until results travel in registers, a returned array comes back through one short-lived
   heap block, so a hot inner function fills a `&mut [N]T` instead. `extern "C"` functions take
   and return arrays only as pointers, as C does.
-- **Owned elements.** `[3]string`, `[4](u64[])`, `[2]T?` and arrays of records that own data
+- **Owned elements.** `[3]string`, `[4][]u64`, `[2]T?` and arrays of records that own data
   hold one owner per element. Such an array always moves, drops its elements when it ends,
   replaces an element by dropping the old one, and reading `a[i]` borrows the element. A literal
   gives every element; a repeat `[x; N]` of an owner is refused, as for vectors.
@@ -188,7 +188,7 @@ numbers.
   runs on is refused at the array that makes it so - keep such data in a vector or a static.
 
 A fixed array can be named and collected like any element type: `type V3 = [3]f32;` gives it a
-name, and `([3]u32)[]` (or `V3[]`) is a vector of them - `tris.push([0, 1, 2])`, `tris[i][0]`.
+name, and `[][3]u32` (or `[]V3`) is a vector of them - `tris.push([0, 1, 2])`, `tris[i][0]`.
 
 ## Returning several values
 

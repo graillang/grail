@@ -16,7 +16,7 @@ editor that reads TextMate grammars):
 Declarations and their names (`fn`, `struct`, `enum`, `error`, `interface`, `impl`, `handle`,
 `distinct`, `type`, `module`, `use … as …`, `const`, `static`, `extern`), `pub`, `pub(crate)` and
 `mut`, the control keywords (`if`, `else`, `while`, `loop`, `for`, `in`, `match`, `return`,
-`break`, `continue`, `unsafe`, `let`, `defer`, `errdefer`, `comptime`), the contract keywords (`requires`,
+`break`, `continue`, `unsafe`, `defer`, `errdefer`, `comptime`), the contract keywords (`requires`,
 `ensures`, `where`), `self` and `Self`, `true` and `false`, the built-in types (`u8`..`u64`,
 `i8`..`i64`, `f32`, `f64`, `bool`, `char`, `str`, `string`, `error`, `CStr`,
 `CPtr`, `CMutPtr`, `Fn`, `FnMut`, …), string and character literals with their escapes — byte

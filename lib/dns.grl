@@ -38,7 +38,7 @@ const MAX_LABEL: u64 = 63;
 pub struct Answer {
     pub rtype: u64,
     pub ttl: u64,
-    pub data: u8[]
+    pub data: []u8
 }
 
 pub struct Response {
@@ -49,7 +49,7 @@ pub struct Response {
     pub rcode: u64,
     // 1 when the answer did not fit and the query has to be repeated over TCP (the TC bit).
     pub truncated: u64,
-    pub answers: Answer[]
+    pub answers: []Answer
 }
 
 // What went wrong asking a nameserver.
@@ -119,7 +119,7 @@ fn temporary(error: &Error) -> bool {
 // ---- encoding ---------------------------------------------------------------------------------
 
 // The low 16 bits of `value`, big-endian (network order).
-fn push_u16(out: &mut u8[], value: u64) {
+fn push_u16(out: &mut []u8, value: u64) {
     out.push(((value >> 8) & 0xFF).u8());
     out.push((value & 0xFF).u8());
 }
@@ -134,8 +134,8 @@ fn absolute(text: &[u8]) -> bool {
 
 // A name in wire form: one length-prefixed label per dotted part, then the root's zero byte. A
 // trailing dot is dropped; a leading dot or an empty label is refused (None).
-fn encode_name(text: &[u8]) -> u8[]? {
-    mut out := u8[];
+fn encode_name(text: &[u8]) -> ([]u8)? {
+    mut out := []u8();
     if text.len() == 0 {
         return None;
     }
@@ -173,9 +173,9 @@ fn encode_name(text: &[u8]) -> u8[]? {
 }
 
 // A query for `name`: a header with one question, recursion requested, then the question itself.
-pub fn encode_query(id: u64, name: &[u8], qtype: u64) -> u8[]? {
+pub fn encode_query(id: u64, name: &[u8], qtype: u64) -> ([]u8)? {
     wire := encode_name(name)?;
-    mut out := u8[];
+    mut out := []u8();
     push_u16(&mut out, id);
     push_u16(&mut out, RECURSION_DESIRED);
     push_u16(&mut out, 1); // one question
@@ -206,8 +206,8 @@ fn read_u16(message: &[u8], at: u64) -> u64 {
 // The dotted name at `start`, and the offset just past it in the sequence that holds it. A pointer
 // jumps to an earlier offset, so the walk always moves backwards through the message: at most
 // MAX_POINTERS jumps and never to an offset at or after the current one.
-fn read_name(message: &[u8], start: u64) -> (u8[], u64)? {
-    mut out := u8[];
+fn read_name(message: &[u8], start: u64) -> ([]u8, u64)? {
+    mut out := []u8();
     mut at := start;
     mut after := start;
     mut followed := 0;
@@ -289,7 +289,7 @@ pub fn parse_response(message: &[u8]) -> Error!Response {
         at += 4;
         q += 1;
     }
-    mut records := Answer[];
+    mut records := []Answer();
     mut a := 0;
     while a < answers {
         match read_name(message, at) {
@@ -339,10 +339,10 @@ fn record_address(record: &Answer) -> ip::Ip? {
 
 impl Response {
     // Every address in the answer section, in the order the server sent them.
-    pub fn addresses(&self) -> ip::Ip[] {
-        mut out := ip::Ip[];
+    pub fn addresses(&self) -> []ip::Ip {
+        mut out := []ip::Ip();
         for answer in &self.answers {
-            if let Some(addr) = record_address(answer) {
+            if Some(addr) := record_address(answer) {
                 out.push(addr);
             }
         }
@@ -354,7 +354,7 @@ impl Response {
 
 // Where to ask and how long to wait. `servers` is in the order to try them.
 pub struct Resolver {
-    pub servers: ip::Ip[],
+    pub servers: []ip::Ip,
     pub port: u64,
     pub timeout_ms: u64
 }
@@ -363,12 +363,12 @@ impl Resolver {
     // The resolver `/etc/resolv.conf` describes: its `nameserver` lines in order, port 53, one second.
     // A file that names no usable server answers `Error::NoNameServer` at the first lookup.
     pub fn configured() -> Resolver {
-        mut servers := ip::Ip[];
+        mut servers := []ip::Ip();
         data := read_conf();
         for line in data.lines() {
             trimmed := line.trim();
             if (trimmed.len() > 10) && trimmed.starts_with("nameserver") {
-                if let Some(addr) = ip::Ip::parse(trimmed[10..].trim()) {
+                if Some(addr) := ip::Ip::parse(trimmed[10..].trim()) {
                     servers.push(addr);
                 }
             }
@@ -377,15 +377,15 @@ impl Resolver {
     }
 }
 
-fn read_conf() -> u8[] {
+fn read_conf() -> []u8 {
     // A missing or unreadable resolv.conf is "no nameserver", whichever error `fs::read` answers.
-    fs::read("/etc/resolv.conf") ?? u8[]
+    fs::read("/etc/resolv.conf") ?? []u8()
 }
 
 impl Resolver {
     // A resolver with explicit servers, for a program that reads its own configuration or points at a
     // local stub server.
-    pub fn with_servers(servers: ip::Ip[], port: u64, timeout_ms: u64) -> Resolver {
+    pub fn with_servers(servers: []ip::Ip, port: u64, timeout_ms: u64) -> Resolver {
         Resolver { servers, port, timeout_ms }
     }
 }
@@ -393,14 +393,14 @@ impl Resolver {
 // One UDP exchange with `server`:`port`: the reply's bytes, or `Error::Timeout` when nothing arrives
 // from that address and port before `timeout_ms`. A datagram from anywhere else is not a reply and
 // is dropped while the wait goes on, so a spoofed answer has to match the source as well as the id.
-fn exchange_udp(query: &u8[], server: &ip::Ip, port: u64, timeout_ms: u64) -> Error!u8[] {
+fn exchange_udp(query: &[]u8, server: &ip::Ip, port: u64, timeout_ms: u64) -> Error![]u8 {
     socket := socket::datagram(server.family()) ?? return Error::Transport;
     if !socket.send_to(server, port, query) {
         socket.close().ignore();
         return Error::Transport;
     }
     deadline := host::now_ms() + timeout_ms;
-    mut buffer := u8[0; 4096];
+    mut buffer := []u8[0; 4096];
     loop {
         now := host::now_ms();
         if now >= deadline {
@@ -414,7 +414,7 @@ fn exchange_udp(query: &u8[], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
             },
             p: socket::Packet? => p,
         };
-        let Some(packet) = received else {
+        Some(packet) := received else {
             socket.close().ignore();
             return Error::Timeout;
         };
@@ -446,9 +446,9 @@ fn same_address(from: &ip::Ip, server: &ip::Ip) -> bool {
 
 // One TCP exchange: the two-byte length prefix RFC 1035 section 4.2.2 puts in front of the message,
 // then the reply in the same framing. What a truncated UDP answer is retried with.
-fn exchange_tcp(query: &u8[], server: &ip::Ip, port: u64, timeout_ms: u64) -> Error!u8[] {
+fn exchange_tcp(query: &[]u8, server: &ip::Ip, port: u64, timeout_ms: u64) -> Error![]u8 {
     mut stream := socket::connect(server, port, timeout_ms) ?? return Error::Transport;
-    mut framed := u8[]::with_capacity(2 + query.len());
+    mut framed := []u8::with_capacity(2 + query.len());
     push_u16(&mut framed, query.len());
     framed.append(query);
     reply := send_framed(&mut stream, &framed, timeout_ms);
@@ -457,7 +457,7 @@ fn exchange_tcp(query: &u8[], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
 }
 
 // Writes one framed query and reads the framed reply.
-fn send_framed(stream: &mut socket::Stream, framed: &u8[], timeout_ms: u64) -> Error!u8[] {
+fn send_framed(stream: &mut socket::Stream, framed: &[]u8, timeout_ms: u64) -> Error![]u8 {
     sent := match stream.write_all(framed) {
         e: io::Error => {
             return waited(e);
@@ -472,11 +472,11 @@ fn send_framed(stream: &mut socket::Stream, framed: &u8[], timeout_ms: u64) -> E
 }
 
 // Exactly `count` bytes, however the peer splits them, or `Error::Timeout` if it stops first.
-fn read_exactly(stream: &mut socket::Stream, count: u64, timeout_ms: u64) -> Error!u8[] {
-    mut out := u8[]::with_capacity(count);
+fn read_exactly(stream: &mut socket::Stream, count: u64, timeout_ms: u64) -> Error![]u8 {
+    mut out := []u8::with_capacity(count);
     while out.len() < count {
         // Never ask for more than is still owed: the next message starts right after it.
-        mut chunk := u8[0; (count - out.len()).min(4096)];
+        mut chunk := []u8[0; (count - out.len()).min(4096)];
         got := match stream.read(&mut chunk, timeout_ms) {
             e: io::Error => {
                 return waited(e);
@@ -493,7 +493,7 @@ fn read_exactly(stream: &mut socket::Stream, count: u64, timeout_ms: u64) -> Err
 
 // Asks one server one question and answers the message, retrying over TCP when it came back
 // truncated. `our_id` is the id the reply must repeat.
-fn ask(server: &ip::Ip, port: u64, query: &u8[], our_id: u64, timeout_ms: u64) -> Error!Response {
+fn ask(server: &ip::Ip, port: u64, query: &[]u8, our_id: u64, timeout_ms: u64) -> Error!Response {
     reply := exchange_udp(query, server, port, timeout_ms)?;
     parsed := parse_response(&reply)?;
     if parsed.id != our_id {
@@ -520,9 +520,9 @@ fn query_id() -> u64 {
 // The addresses `name` has in one family (1 for A, 28 for AAAA), asked of each configured nameserver
 // in turn until one answers. A name that is already a numeric address answers itself, as
 // `getaddrinfo` does.
-fn lookup(resolver: &Resolver, name: &[u8], rtype: u64) -> Error!ip::Ip[] {
-    if let Some(literal) = ip::Ip::parse(name) {
-        mut one := ip::Ip[];
+fn lookup(resolver: &Resolver, name: &[u8], rtype: u64) -> Error![]ip::Ip {
+    if Some(literal) := ip::Ip::parse(name) {
+        mut one := []ip::Ip();
         family := literal.family();
         if (rtype == TYPE_A && family == 4) || (rtype == TYPE_AAAA && family == 6) {
             one.push(literal);
@@ -570,16 +570,16 @@ impl Resolver {
     // Every address `name` has: the A records first, then the AAAA ones, which is the order a default
     // `getaddrinfo` returns them in. A name with no address of either family is `Error::NoAddress`;
     // a name that does not exist is `Error::NxDomain`.
-    pub fn resolve_all(&self, host: &[u8]) -> Error!ip::Ip[] {
-        if let Some(literal) = ip::Ip::parse(host) {
-            mut one := ip::Ip[];
+    pub fn resolve_all(&self, host: &[u8]) -> Error![]ip::Ip {
+        if Some(literal) := ip::Ip::parse(host) {
+            mut one := []ip::Ip();
             one.push(literal);
             return one;
         }
-        mut out := ip::Ip[];
+        mut out := []ip::Ip();
         mut first_error: Error? = None;
         match lookup(self, host, TYPE_A) {
-            found: ip::Ip[] => {
+            found: []ip::Ip => {
                 for addr in found {
                     out.push(addr);
                 }
@@ -592,7 +592,7 @@ impl Resolver {
             }
         }
         match lookup(self, host, TYPE_AAAA) {
-            found: ip::Ip[] => {
+            found: []ip::Ip => {
                 for addr in found {
                     out.push(addr);
                 }
@@ -612,9 +612,9 @@ impl Resolver {
 
 impl Resolver {
     // The IPv4 addresses of `name`, in the order the server answered.
-    pub fn resolve4(&self, host: &[u8]) -> Error!ip::Ipv4[] {
+    pub fn resolve4(&self, host: &[u8]) -> Error![]ip::Ipv4 {
         found := lookup(self, host, TYPE_A)?;
-        mut out := ip::Ipv4[];
+        mut out := []ip::Ipv4();
         for addr in found {
             match addr {
                 V4(v4) => {
@@ -631,9 +631,9 @@ impl Resolver {
 
 impl Resolver {
     // The IPv6 addresses of `name`, in the order the server answered.
-    pub fn resolve6(&self, host: &[u8]) -> Error!ip::Ipv6[] {
+    pub fn resolve6(&self, host: &[u8]) -> Error![]ip::Ipv6 {
         found := lookup(self, host, TYPE_AAAA)?;
-        mut out := ip::Ipv6[];
+        mut out := []ip::Ipv6();
         for addr in found {
             match addr {
                 V4(v4) => {

@@ -26,7 +26,7 @@ export function scalingProgram(n) {
 fn mk${i}(a: u64, b: u64) -> Rec${i} {
     return Rec${i} { a: a, b: b, name: "r${i}" };
 }
-fn work${i}(v: &u64[], k: u64) -> u64 {
+fn work${i}(v: &[]u64, k: u64) -> u64 {
     mut total := 0;
     for i in v.len() {
         x := v[i];
@@ -45,7 +45,7 @@ fn work${i}(v: &u64[], k: u64) -> u64 {
 }
 `);
   }
-  parts.push('fn main() {\n    v := u64[1, 2, 3, 4];\n    mut t := 0;\n');
+  parts.push('fn main() {\n    v := []u64[1, 2, 3, 4];\n    mut t := 0;\n');
   for (let i = 0; i < n; i++) parts.push(`    t = t.wrap_add(work${i}(&v, ${i}));\n`);
   parts.push('    println(t);\n}\n');
   return parts.join('');

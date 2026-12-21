@@ -5,8 +5,8 @@ on a record field it is `requires`; on a result it is `ensures`, with `result` n
 its way out:
 
 ```grl
-fn sample(v: &f32[], i: u64 requires i < v.len()) -> f32 { ... }      // i is in bounds
-fn upload(buf: &u8[], align: u64 requires align % 16 == 0) { ... }     // GPU alignment
+fn sample(v: &[]f32, i: u64 requires i < v.len()) -> f32 { ... }      // i is in bounds
+fn upload(buf: &[]u8, align: u64 requires align % 16 == 0) { ... }     // GPU alignment
 struct Ray { t_max: f32 requires t_max.is_finite() && t_max > 0.0 }    // no unbounded rays
 fn normalize(x: f32 requires x.is_finite()) -> f32 ensures result.is_finite() { ... }
 ```
@@ -54,16 +54,16 @@ A subtraction whose operands the facts order (`hi - lo` with `lo <= hi`,
 computes a width be `$no_panic`.
 
 ```grl
-fn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {
+fn get(v: &[]u64, i: u64 requires i < v.len()) -> u64 {
     v[i] // no bounds check: the entry said i < v.len()
 }
 
-fn second(v: &u64[], j: u64 requires j < v.len()) -> u64 {
+fn second(v: &[]u64, j: u64 requires j < v.len()) -> u64 {
     k := j; // k == j
     get(v, k) // and j < v.len(), so k < v.len()
 }
 
-fn total(v: &u64[]) -> u64 {
+fn total(v: &[]u64) -> u64 {
     mut sum := 0;
     for i in v.len() { // the loop states i < v.len()
         sum += get(v, i); // so this call is proved too
@@ -101,7 +101,7 @@ mutable borrow of a refined field is refused, because a write through it would s
 ```grl
 struct Batch {
     size: u64 requires size > 0,
-    items: u64[] requires items.len() <= 64
+    items: []u64 requires items.len() <= 64
 }
 
 fn grow(b: &mut Batch) {
@@ -132,7 +132,7 @@ Integer arithmetic traps on overflow in every profile. The prover treats a const
 a name in one of two ways:
 
 ```grl
-fn walk(v: &u64[]) -> u64 {
+fn walk(v: &[]u64) -> u64 {
     mut sum := 0;
     for i in v.len() {
         if i > 0 {
@@ -166,7 +166,7 @@ steps (`i += 1`). Anything outside what the prover and its independent validator
 jointly discharge is simply not proved, and its check stays. That is the whole safety argument: the
 prover can only remove a check it has a proof for.
 
-A refined parameter also feeds the bounds-check elimination. `i < v.len()` on `v: &u64[]` is exactly
+A refined parameter also feeds the bounds-check elimination. `i < v.len()` on `v: &[]u64` is exactly
 what `v[i]` needs, so the body indexes without a check - unless the body binds either name again, or
 the base is not a shared reference, in which case the bound could go stale and the check stays.
 
@@ -233,10 +233,10 @@ does, and the compiler proves it over everything the function can reach:
 
 ```grl
 $no_alloc
-fn sum(v: &u64[]) -> u64 { ... }        // no heap allocation, in it or in anything it calls
+fn sum(v: &[]u64) -> u64 { ... }        // no heap allocation, in it or in anything it calls
 
 $no_panic
-fn get(v: &u64[], i: u64 requires i < v.len()) -> u64 {
+fn get(v: &[]u64, i: u64 requires i < v.len()) -> u64 {
     return v[i];                          // no runtime check is left that could fail
 }
 

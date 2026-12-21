@@ -139,7 +139,7 @@ function declaration and foreign link request in the package's sources and tests
 own error, so you see all of them at once:
 
 ```
-error[E6134]: an `unsafe` block in package `parser`, which forbids unsafe code
+[]error[E6134]: an `unsafe` block in package `parser`, which forbids unsafe code
   --> src/main.grl:13:10
    |
 13 |     x := unsafe { raw() };

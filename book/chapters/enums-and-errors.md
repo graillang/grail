@@ -47,7 +47,7 @@ Where a `T?` is expected, a plain `T` is `Some` of it: a `-> P?` function may `r
 `x: u64? = 5` holds `Some(5)`, and `&a` passes for a `(&P)?` parameter.
 
 `(&T)?` is an optional reference - what `v.first()` and `m.get(&k)` give, and what a lookup
-returns: `fn find(v: &Entity[], id: u64) -> (&Entity)?`. A reference to an optional is the rare case
+returns: `fn find(v: &[]Entity, id: u64) -> (&Entity)?`. A reference to an optional is the rare case
 and is written `&(T?)`.
 
 Testing an optional against `None` narrows it. Where the test proves it present, its name is its
@@ -67,8 +67,8 @@ fn hp(target: (&Entity)?) -> u64 {
 optional itself is untouched, so it can still be tested or passed on afterwards. Narrowing applies
 to a binding that is not `mut` and holds an optional of a value that owns nothing: a number, a
 `bool`, a reference. An optional that owns its value (`string?`) is taken apart with
-`if let Some(s) = s`, which moves the value out only when it matches. On a miss, as with
-`let Some(s) = s else { .. }`, the value stays where it was, so the `else` branch may still use or
+`if Some(s) := s`, which moves the value out only when it matches. On a miss, as with
+`Some(s) := s else { .. }`, the value stays where it was, so the `else` branch may still use or
 return it. A structural union such as `T | U` holds a value of either member type: return a member
 directly and match it by type. Matches must cover every member, or use a final `_` arm.
 
@@ -97,7 +97,7 @@ or a custom enum has no failure alternative, so it is taken apart with `match`. 
 intended as a result, write `F!S` at the producer and in the caller's result type.
 
 A union may contain records, vectors, maps and optional values. Type arguments compose:
-`io::Error!u8[]`, `[K: V]?`, and `(u64 | string)[]` are all ordinary types. Parentheses are
+`io::Error![]u8`, `[K: V]?`, and `[](u64 | string)` are all ordinary types. Parentheses are
 needed when a union is an element type or the referent of a reference: `&T`, `&a T`, or
 `&a mut T`. An enum payload may itself be a union.
 
@@ -118,11 +118,11 @@ fn forward(flag: u64) -> ParseError!(bool | u64) {
 ```
 
 Matching selects members by their types, not by declaration names. Name the payload in a member
-pattern (`data: u8[]`) or match the bare type. A tuple payload is taken apart by names: `if let Some((a, b)) = pair { .. }`, as in
+pattern (`data: []u8`) or match the bare type. A tuple payload is taken apart by names: `if Some((a, b)) := pair { .. }`, as in
 `for (a, b) in pairs`.
 
-`if let` can continue with conditions and further patterns joined by `&&`:
-`if let Some(g) = a && ready(&g) && let Some(k) = b { .. }`. They run left to right. Each match
+`if Pat :=` can continue with conditions and further patterns joined by `&&`:
+`if Some(g) := a && ready(&g) && Some(k) := b { .. }`. They run left to right. Each match
 commits at once, and its names are visible in the rest of the chain and in the body. A later
 condition that fails cannot undo an earlier move: what the chain bound is dropped before the
 `else`, so a linear value bound early must be tested by reference or matched with a guard instead.
@@ -269,8 +269,8 @@ value (a number, `bool`, `char`, typed enum or raw pointer) is copied into its b
 other payload is borrowed shared: a record, a tuple, a vector, a string, a reference, even a record
 that is Copy. There are no binding keywords (`ref`, `copy`, `move`) to learn: by value a match
 moves, through `&mut` it borrows exclusively, and through `&` it copies plain values and borrows
-the rest. `if let`, `let .. else` and `while let` bind the same way through a reference
-(`if let Some(n) = &mut count { n.* += 1; }`), and so do the fields of a record pattern.
+the rest. `if Pat :=`, `Pat := expr else` and `while Pat :=` bind the same way through a reference
+(`if Some(n) := &mut count { n.* += 1; }`), and so do the fields of a record pattern.
 
 ## When a match takes its value
 
@@ -286,7 +286,7 @@ test leaves everything for the next arm. What happens once an arm is chosen depe
   `.ignore()` first. A `_` that can reach only successes or droppable variants consumes the value.
 - A temporary scrutinee (`match make()`) lasts only through selecting the arm and taking its
   bindings. Whatever the arm does not bind drops before its body runs.
-- A missed `if let` or `let .. else` leaves the value with its owner as well. When the variants
+- A missed `if Pat :=` or `Pat := expr else` leaves the value with its owner as well. When the variants
   left after the miss hold nothing that must be handled, as `None` after `Some(..)`, the miss
   discharges the value.
 

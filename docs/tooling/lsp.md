@@ -141,7 +141,7 @@ The server filters by the exact prefix it is given; an editor's own fuzzy matchi
 
 ## Document symbols
 
-`textDocument/documentSymbol` returns a hierarchical `DocumentSymbol[]` outline of the document's
+`textDocument/documentSymbol` returns a hierarchical `[]DocumentSymbol` outline of the document's
 top-level declarations (`fn`, `struct`, `enum`, `type`, `distinct`, `const`, `handle`) and `impl`
 methods in source order. Record fields are nested as `Field` children under their `struct`, and
 enum variants as `EnumMember` children under their `enum`. Each symbol's `range` covers the full
@@ -149,7 +149,7 @@ declaration and encloses its `selectionRange` (the identifier name).
 
 ## References
 
-`textDocument/references` returns a `Location[]` list of references across the current file, other
+`textDocument/references` returns a `[]Location` list of references across the current file, other
 open buffers, and discovered project `.grl` files on disk:
 
 - a local binding, `for` binding or parameter: every use in the same function that resolves to

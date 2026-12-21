@@ -17,7 +17,7 @@ their source immortal: their existence constrains when the owner may move, grow 
 
 Readonly view derivation can copy a descriptor while retaining its provenance. That is different
 from copying an owning buffer, and different from duplicating an exclusive view. An owned `string` or
-`u8[]` argument is adjusted to a `&[u8]` parameter when the expected type is already known, and a
+`[]u8` argument is adjusted to a `&[u8]` parameter when the expected type is already known, and a
 string literal passes as a `&string` (`greet("hi")`); every other position writes `&` explicitly.
 
 **Try it:** slice `[0..3]` instead, then return the first byte. Do not read index 3 from that view.
@@ -35,8 +35,8 @@ fn opens_with<b, c>(r: span::Span<c>, w: &b [u8]) -> bool {
     r.same_as(w)
 }
 fn main() {
-    stored := u8[1, 2, 3, 4];
-    name := u8[2, 3];
+    stored := []u8[1, 2, 3, 4];
+    name := []u8[2, 3];
     r := span::span_of(&stored, 1, 3); // the range, and the slice it was made from
     assert(r.len() == 2);
     assert(r.same_as(&name));
@@ -64,7 +64,7 @@ be written elsewhere; an exclusive slice excludes every other access. These chec
 time, so passing `&mut samples[2..]` cannot alias a live reader the way a raw pointer and length could.
 A slice compares with `==` against any vector or slice of the same element type.
 A shared slice passed on by name stays usable, as a `&[T]` is copied in Rust: `total(rooms) +
-biggest(rooms)` lends the same elements twice. Through a `&mut T[]`, several element reads may be
+biggest(rooms)` lends the same elements twice. Through a `&mut []T`, several element reads may be
 live at once (`a := v[i]; b := v[j];`); a write waits until they end.
 
 ## Exclusive views and reborrowing

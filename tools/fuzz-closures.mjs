@@ -65,7 +65,7 @@ fn call_keep<F: Fn() -> u64>(f: F) -> u64 { k := keep(f); g := &k.f; return g();
 const transforms = [
   // name, needs the value to be a local, produces lines and the new variable's name
   { name: 'field', make: (v, n) => [`h${n} := Hold { f: ${v} };`, `c${n} := h${n}.f;`] },
-  { name: 'vector', make: (v, n) => [`mut vs${n} := (Fn<Owned>() -> u64)[];`, `vs${n}.push(${v});`, `c${n} := vs${n}.pop().expect("the vector is not empty");`] },
+  { name: 'vector', make: (v, n) => [`mut vs${n} := []Fn<Owned>() -> u64();`, `vs${n}.push(${v});`, `c${n} := vs${n}.pop().expect("the vector is not empty");`] },
   { name: 'returned', make: (v, n) => [`c${n} := give(${v});`] },
   { name: 'nested', make: (v, n) => [`inner${n} := ${v};`, `c${n} := || -> u64 inner${n}();`] },
   { name: 'alias', make: (v, n) => [`c${n} := ${v};`] },
@@ -86,7 +86,7 @@ function generate(random, index) {
   const values = Array.from({ length: n }, () => 1 + random.next(9));
   const k = random.next(100);
   const expected = values.reduce((a, b) => a + b, 0) + k;
-  const lines = [`    data := u64[${values.join(', ')}];`, `    k := ${k};`];
+  const lines = [`    data := []u64[${values.join(', ')}];`, `    k := ${k};`];
   // The closure owns its data (moved in), so every path - including the Owned ones - accepts it.
   lines.push(`    c0 := || -> u64 { mut t := k; for i in data.len() { t += data[i]; } return t; };`);
   let current = 'c0';

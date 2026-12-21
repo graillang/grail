@@ -66,12 +66,12 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
   `checked_*`, `saturating_*`; no global wrapping mode).
 - Strict IEEE 754 `f32`/`f64`, explicit `mul_add` and `round_ties_even`, and canonical NaN
   observation under `$deterministic`.
-- UTF-8 `&str` / `string` separation from `&[u8]` / `u8[]`, boundary-checked slicing, and
+- UTF-8 `&str` / `string` separation from `&[u8]` / `[]u8`, boundary-checked slicing, and
   f-string-only interpolation.
 - Tagged `T?`, `E!T` (including generic `E == T` with `Ok`/`Err`), `(E1 | E2)!T`, erased `!T` (private
   and public signatures), `?`, `??`, `.expect(...)`, `.ignore()`, and must-handle enforcement (E6200/E6201).
-- Exhaustive pattern matching, `$non_exhaustive` public enums, `if let` / `while let` /
-  `let ... else` / `let` chains, and reference-mode payload binding.
+- Exhaustive pattern matching, `$non_exhaustive` public enums, `if Pat :=` / `while Pat :=` /
+  `Pat := expr else` / `let` chains, and reference-mode payload binding.
 - Generics, value generics (`<@N: u64>`), interfaces, coherence/orphan rules, explicit owning
   erasure (`^dyn I`, `^Fn`), `keep` callback retention, and `$derive(Eq, Ord, Hash, Clone, Debug, Default)`.
 - Refinements (`where`, `requires`, `ensures`, `$strict`) and checked effects (`$no_alloc`,

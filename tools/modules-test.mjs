@@ -77,35 +77,35 @@ for (const flags of [['--no-cache'], [], []]) {
 put('helper.grl', `module helper;
 use vecs;
 use iter;
-pub fn sum<T>(v: u64[], unused: T) -> u64 { v.iter().fold(0, |a, x| a + x.*) }
+pub fn sum<T>(v: []u64, unused: T) -> u64 { v.iter().fold(0, |a, x| a + x.*) }
 `);
 for (const header of ['', 'module main; ']) {
   for (const imports of ['', 'use helper; ']) {
     const prefix = header + imports;
-    check(prefix + 'fn main(){mut v:=u64[2,1];v.sort();}', /add `use vecs;`/);
-    check(prefix + 'fn main(){v:=u64[1];println(v.iter().count());}', /add `use iter;`/);
-    check(prefix + 'fn main(){println(u64[1].into_iter().count());}', /add `use iter;`/);
+    check(prefix + 'fn main(){mut v:=[]u64[2,1];v.sort();}', /add `use vecs;`/);
+    check(prefix + 'fn main(){v:=[]u64[1];println(v.iter().count());}', /add `use iter;`/);
+    check(prefix + 'fn main(){println([]u64[1].into_iter().count());}', /add `use iter;`/);
     check(prefix + 'fn main(){println((1..3).count());}', /add `use iter;`/);
     check(prefix + 'fn main(){println(hash::fnv1a64("a"));}', /add `use hash;`/);
   }
-  check(header + 'use vecs as v; fn main(){mut a:=u64[2,1];a.sort();}');
-  check(header + 'use helper; fn main(){println(helper::sum(u64[2,1], false));}');
+  check(header + 'use vecs as v; fn main(){mut a:=[]u64[2,1];a.sort();}');
+  check(header + 'use helper; fn main(){println(helper::sum([]u64[2,1], false));}');
   check(header + 'use iter; fn main(){println((1..3).count());}');
-  check(header + 'use iter; fn main(){println(u64[1].into_iter().rev().count());}');
+  check(header + 'use iter; fn main(){println([]u64[1].into_iter().rev().count());}');
 }
 check('fn main(){println(0.5.sin());}', /add `use math;`/);
 check('fn main(){s:=b"aabb";println(s.find(b"b").is_some());}', /add `use strings;`/);
 check('use strings; fn main(){s:=b"aabb";println(s.find(b"b").is_some());}');
-check('fn main(){println(u64[1,2].find(|p|p.*==1).is_some());}', /v\.iter\(\)\.find\(p\)/);
+check('fn main(){println([]u64[1,2].find(|p|p.*==1).is_some());}', /v\.iter\(\)\.find\(p\)/);
 check('fn main(){s:=" hi ";println(f"{s.trim()}");}', /add `use strings;`/);
-check('fn main(){println(u64[2,3].par_map(|x: u64| x + 1));}', /add `use pool;`/);
+check('fn main(){println([]u64[2,3].par_map(|x: u64| x + 1));}', /add `use pool;`/);
 
 // Keep the graph and function body fixed. Removing a direct use must invalidate
 // the old function unit even though helper still brings iter into the build.
 for (const header of ['', 'module main; ']) {
   for (const direct of [true, false, true]) {
     put('main.grl', `${header}use helper; ${direct ? 'use iter;' : ''}
-fn main() { println(u64[1, 2].into_iter().count()); }`);
+fn main() { println([]u64[1, 2].into_iter().count()); }`);
     const r = spawnSync(compiler, ['run', 'main.grl'], { cwd, encoding: 'utf8',
       env: { ...process.env, GRAIL_CACHE_DIR: join(cwd, 'units'), GRAIL_FN_CACHE: '1' } });
     assert.equal(r.status, direct ? 0 : 1, r.stdout + r.stderr);
@@ -125,7 +125,7 @@ fn main() {
     // $derive(Eq) [K:V] use pool;
     println("$derive(Hash) [K:V] math::sqrt(1.0)");
     println(Report { n: 42 }.sort());
-    v := u64[1,2];
+    v := []u64[1,2];
     assert(v.get(0).is_some() && v.last().is_some() && v.first().is_some());
 }`);
 const emit = spawnSync(compiler, ['check', '--interface', 'out', 'main.grl'], { cwd, encoding: 'utf8' });

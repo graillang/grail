@@ -885,7 +885,7 @@ const URI = 'file:///virtual/session.grl';
     '    mut cell := Cell { value: 1, next: 2, .. };',
     '    cell.bump();',
     '    id := EntityId(7);',
-    '    xs := u64[1, 2, 3];',
+    '    xs := []u64[1, 2, 3];',
     '    for i, x in &xs {',
     '        println(i + x.*);',
     '    }',

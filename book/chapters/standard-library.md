@@ -13,9 +13,9 @@ three modules below are the ones a first program usually reaches for.
 ## Strings
 
 `strings` works on byte text, and its operations are methods on the text itself: a `string`, a
-`u8[]` and a `&[u8]` view are all byte text, so `text.find(...)` reads the same whichever of them
+`[]u8` and a `&[u8]` view are all byte text, so `text.find(...)` reads the same whichever of them
 `text` is (a value receiver is viewed for the call, so nothing is copied). The ones that build text
-return an owned `u8[]` that `.text()` turns back into a `string`. Searching answers with an index or
+return an owned `[]u8` that `.text()` turns back into a `string`. Searching answers with an index or
 with `None`, and parsing answers with `Some(value)` or `None` rather than stopping the program.
 
 ```grl
@@ -121,7 +121,7 @@ use ip;
 fn main() {
     resolver := dns::Resolver::configured();
     match resolver.resolve_all("example.com") {
-        found: ip::Ip[] => {
+        found: []ip::Ip => {
             for addr in found {
                 println(addr.format());
             }
@@ -321,7 +321,7 @@ A child is started from an argument vector, never from a shell, and how it ended
 use process;
 
 fn main() {
-    mut argv := u8[][];
+    mut argv := [][]u8();
     argv.push("/bin/sh".copy());
     argv.push("-c".copy());
     argv.push("echo out; echo err 1>&2; exit 3".copy());
@@ -329,7 +329,7 @@ fn main() {
     println(captured.code()); // 3
     println(captured.out()); // out
     println(captured.err()); // err
-    mut victim := u8[][];
+    mut victim := [][]u8();
     victim.push("/bin/sh".copy());
     victim.push("-c".copy());
     victim.push("kill -9 $$".copy());

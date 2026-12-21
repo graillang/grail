@@ -66,7 +66,7 @@ positions:
 as         blocking   byval      cfn
 const      crate      distinct   dyn        ensures    enum       error
 extern     fn         Fn         FnMut      FnOnce     handle     impl
-interface  keep       let        lib        linear     module
+interface  keep       lib        linear     module
 None       Owned      pub        requires   self       Self
 Send       Share      Some       static     struct
 type       use        where      with
@@ -74,9 +74,9 @@ type       use        where      with
 
 Notes:
 - `print` and `println` are reserved prelude names and cannot be shadowed by top-level functions.
-- `let` is used only in `if let`, `while let`, and `let ... else`; local bindings use `:=` or
-  `name: T = expr` (module-level constants require `const NAME: T = expr;`).
-- `var` and `try` are **not** keywords.
+- Local bindings use `:=` or `name: T = expr`; pattern conditions and guards use `if Pat := expr`,
+  `while Pat := expr`, and `Pat := expr else { ... };` (module-level constants require `const NAME: T = expr;`).
+- `let`, `var`, and `try` are **not** keywords (`let` is an ordinary identifier).
 
 ### Glyph Allocation
 
@@ -146,12 +146,14 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
 - **Fixed-size arrays:** `[N]T` (value-typed; literal `[a, b, c]` or repeat `[0.0; 4]`). The legacy
   `[T; N]` type syntax is rejected.
 - **Slices:** `&[T]` (shared contiguous view) and `&mut [T]` (exclusive contiguous view). `&v`
-  borrows a vector `T[]` as `&[T]`; `&mut v` borrows it as `&mut [T]`. Prefer `&[T]` / `&mut [T]`
-  over `&T[]` / `&mut T[]` in function signatures unless capacity or resizing is needed.
-- **Vectors:** `T[]` (owned, heap-allocated growable array). Literals: `u64[1, 2, 3]`, `[1, 2, 3]`
-  when the element type is inferred, empty `T[]` (or `[]` with an expected type; parenthesize
-  complex element types as `([4]f32)[]` or `(^dyn Shape)[]`). Capacity methods:
-  `T[]::with_capacity(n)`, `v.reserve(n)`, `v.try_reserve(n)`, `v.push_within(x)` (`use vecs;`).
+  borrows a vector `[]T` as `&[T]`; `&mut v` borrows it as `&mut [T]`. Prefer `&[T]` / `&mut [T]`
+  over `&[]T` / `&mut []T` in function signatures unless capacity or resizing is needed.
+- **Vectors:** `[]T` (owned, heap-allocated growable array). Literals: `[]u64[1, 2, 3]`, `[1, 2, 3]`
+  when the element type is inferred, repeat `[]T[v; n]`, or empty `[]T()` (or `[]` with an expected
+  type). Prefix vectors compose cleanly with fixed arrays and boxes (`[][4]f32`, `[4][]f32`,
+  `[]^dyn Shape`); group optional vectors as `([]T)?` and vectors of optionals as `[](T?)` (`[]T?`
+  is rejected). Capacity methods: `[]T::with_capacity(n)`, `v.reserve(n)`, `v.try_reserve(n)`,
+  `v.push_within(x)` (`use vecs;`).
 - **Optional element access:** `s.get(i)`, `s.first()` and `s.last()` work on vectors and
   slices, including byte views. They return `(&T)?` without allocation or panic. The borrow
   cannot outlive the source. Use `s[i]` when an invalid index is a programming error.
@@ -230,7 +232,7 @@ larger than 64 bytes emit `warning[W0002]`; borrow the array or use `a.copy()` i
 |---|---|---|
 | `$c` | `struct` | C ABI layout (natural C field alignment and padding). Required for C interop structs and `offset_of`. |
 | `$packed` | `struct`, `$c struct` | 1-byte field alignment with no inter-field or tail padding. Taking references (`&` / `&mut`) to fields or implementing `Drop` on a `$packed` struct is rejected; cannot combine with `$align(N)`. |
-| `$align(N)` | `struct`, `$c struct` | Minimum alignment `N` (power of two in `1..=65536`), honoured on stack frames, arrays, `^T` boxes, and `T[]` vectors. Cannot appear on fields inside `$packed`. |
+| `$align(N)` | `struct`, `$c struct` | Minimum alignment `N` (power of two in `1..=65536`), honoured on stack frames, arrays, `^T` boxes, and `[]T` vectors. Cannot appear on fields inside `$packed`. |
 | `$copy` | `struct`, `enum`, `distinct` | Opts into a checked `Copy` contract. |
 | `$thread_affine` | `struct`, `enum` | Marks a type as bound to its OS thread (not `Send`; cannot be live across a task/job suspension, E6139). |
 | `$non_exhaustive` | `pub enum` | External packages must include a `_` match arm, allowing new variants without breaking them. |
@@ -261,7 +263,7 @@ type Point = (f64, f64);
 
 fn main() {
     arr: [3]u32 = [1, 2, 3];
-    mut vec := u64[10, 20];
+    mut vec := []u64[10, 20];
     vec.push(30);
     m := ["a": 1, "b": 2];
     b: ^u64 = ^42;
@@ -318,7 +320,7 @@ fn main() {
 - `static NAME: T = expr;` — one immutable read-only object at a single address (`static mut` does
   not exist; use `Mutex<T>` or `Atomic<T>` for shared mutable state). Cannot be generic and cannot
   hold borrows. Supports integers, scalar floats (`f32`/`f64`), `bool`, `string`, `distinct` scalars, vectors
-  (`u64[1, 2, 3]`), structs, and compile-time calls (`static TABLE: u64[] = @build();`).
+  (`[]u64[1, 2, 3]`), structs, and compile-time calls (`static TABLE: []u64 = @build();`).
 
 ### Place Expressions and Projections
 
@@ -341,11 +343,11 @@ A **place** is a local binding, field (`r.field`), dereference (`p.*`), or index
 const PAGE: u64 = 4096;
 const SCALE: f64 = 1.5;
 
-fn make_table() -> u64[] {
-    u64[1, 2, 4, 8]
+fn make_table() -> []u64 {
+    []u64[1, 2, 4, 8]
 }
 
-static POWERS: u64[] = @make_table();
+static POWERS: []u64 = @make_table();
 
 struct Pair {
     pub x: u64,
@@ -417,16 +419,16 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
   methods provided by `use math;` (such as `sin` and `pow`) declare `$no_alloc $no_block`.
   These are not `$no_panic` promises: `clamp` still checks `lo <= hi`.
 
-### Blocks, `if`/`else`, `if let`, and `let ... else`
+### Blocks, `if`/`else`, `if Pat :=`, and `Pat := expr else`
 
 - **Tail expressions:** The final expression of a block without a trailing `;` is the block's
   value; a trailing `;` yields `()`. `return` exits the enclosing function early.
 - **`if` / `else`:** Conditions must be `bool`. `if` is an expression when all branches yield a
   compatible type.
-- **`if let` and `let` chains:** `if let Some(v) = opt { ... } else { ... }`. On a miss, the
+- **`if Pat :=` and pattern chains:** `if Some(v) := opt { ... } else { ... }`. On a miss, the
   value stays with its owner. Conditions can chain left-to-right with `&&`:
-  `if let Some(a) = opt1 && a > 0 && let Some(b) = opt2 { ... }`.
-- **`let ... else`:** `let Some(v) = opt else { return 0; };`. The `else` block must diverge
+  `if Some(a) := opt1 && a > 0 && Some(b) := opt2 { ... }`.
+- **`Pat := expr else`:** `Some(v) := opt else { return 0; };`. The `else` block must diverge
   (`return`, `break`, `continue`, `panic`, etc.); on a miss, the value remains available in `else`.
 
 ### `match`, Exhaustiveness, and Patterns
@@ -446,22 +448,22 @@ Supported pattern forms:
   Use `_: Type` to handle a particular type without binding its value.
 - Or-patterns: `.Add(n) | .Sub(n) => n` (every alternative must bind the same name at the same
   type; nested patterns inside `|` require separate arms).
-- Tuple destructuring inside `if let` / `while let` (`while let Some((k, v)) = pairs.pop()`).
+- Tuple destructuring inside `if Pat :=` / `while Pat :=` (`while Some((k, v)) := pairs.pop()`).
 
 **Ownership in `match`:**
 - `match` inspects without taking up front; only the arm selected (after its guard passes) consumes
   the value, and unbound parts drop at the arm's end. `_` leaves the value with its owner (so `_`
   cannot discard a must-handle result or linear value, E6200/E6202).
 - Matching through references uses no `ref` keyword:
-  - `match &x` (and `if let`/`while let`/`let ... else` on `&x`) copies plain-value payloads
+  - `match &x` (and `if Pat :=`/`while Pat :=`/`Pat := expr else` on `&x`) copies plain-value payloads
     (numbers, `bool`, `char`, typed enums, raw pointers) and borrows other payloads shared.
-  - `match &mut x` (and `if let`/`while let`/`let ... else` on `&mut x`) borrows **every** payload
+  - `match &mut x` (and `if Pat :=`/`while Pat :=`/`Pat := expr else` on `&mut x`) borrows **every** payload
     and struct field exclusively (`&mut T`, plain values included), so `n.* += 1` updates in place.
     Refined fields cannot be bound through `&mut`.
 
 ### Loops, Labels, `defer`, and `errdefer`
 
-- `while cond { ... }` and `while let Pattern = expr { ... }`.
+- `while cond { ... }` and `while Pattern := expr { ... }`.
 - `loop { ... }` — infinite loop expression; `break value;` exits with `value`.
 - `for` loops:
   - `for i in n` (iterates `0..n` with `i < n` proved as a refinement fact),
@@ -497,7 +499,7 @@ fn eval(op: Op, base: u64) -> u64 {
 
 fn main() {
     mut acc := 10;
-    if let Some(a) = acc.checked_add(5) && a > 10 {
+    if Some(a) := acc.checked_add(5) && a > 10 {
         acc = a;
     }
     found := 'outer: loop {
@@ -653,8 +655,8 @@ fn make_adder(k: u64) -> ^Fn<Owned>(u64) -> u64 {
 
 fn main() {
     sq := Square { side: 4 };
-    squares := Square[sq.clone(), Square { .. }];
-    mut objs := (^dyn Shape)[];
+    squares := []Square[sq.clone(), Square { .. }];
+    mut objs := []^dyn Shape();
     objs.push(^sq);
     add5 := make_adder(5);
     println("{} {} {}", sum_areas(&squares), objs[0].area(), add5(10));
@@ -848,7 +850,7 @@ fn main() {
   same partition (`(E | E)!T` or `E!(T | T)`) remain rejected. In concrete code where both sides
   contain the same type (`u64!u64`), bare injection and bare `v: u64 =>` matching are rejected as
   ambiguous; use explicit `Ok(value)` / `Err(value)` constructors and `Ok(v)` / `Err(e)` patterns
-  (including in `match`, `if let`, and `let ... else`).
+  (including in `match`, `if Pat :=`, and `Pat := expr else`).
 - `result.map_err(|e| convert(e))` consumes `E!T` and returns `U!T`. The `FnOnce(E) -> U`
   callback runs exactly once on failure and never on success. Both methods can forward a linear
   success value. The mapped result still needs handling, for example with `?`. For results with
@@ -1048,7 +1050,7 @@ $no_alloc $no_panic fn apply_twice(x: u64, f: Fn(u64) -> u64) -> u64 {
 }
 
 fn main() {
-    xs := u64[10, 20, 30];
+    xs := []u64[10, 20, 30];
     s := sum_first(&xs, xs.len());
     r := apply_twice(s, |v| v.wrap_add(1));
     println(r);
@@ -1078,12 +1080,12 @@ budget (E6210).
 
 | Form | Scope | Meaning |
 |---|---|---|
-| `@(expr)` / `@call(...)` | Expression / `static` init | Evaluates an expression or direct call at compile time: `@(PAGE * 2)`, `@scale<3>(4)`, `static T: u64[] = @build();`. |
+| `@(expr)` / `@call(...)` | Expression / `static` init | Evaluates an expression or direct call at compile time: `@(PAGE * 2)`, `@scale<3>(4)`, `static T: []u64 = @build();`. |
 | `@if cond { ... } else { ... }` | Top-level or statement | Conditional compilation; the untaken branch is skipped without type-checking. Supports `target.os` (`.linux`, `.windows`, `.macos`), `target.arch` (`.x86_64`, `.aarch64`, `.riscv64`), `target.pointer_bits`, constants, and value parameters. |
 | `@assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
 | `@for f in fields(T) { ... }` | Statement (inside fn) | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, and `x.@f` projects the typed field. |
 | `@for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
-| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.copy()` for an owned `u8[]`). |
+| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.copy()` for an owned `[]u8`). |
 | `size_of<T>()`, `align_of<T>()`, `offset_of<T>(field)` | Expression | Target layout queries returning `u64`. |
 | `<@N: u64>`, `<@B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
 
@@ -1293,7 +1295,7 @@ fn main() {
     ch := chan::bounded<u64>(2);
     _ := ch.send(sum).expect("channel send succeeds");
     got := ch.recv().expect("channel not cancelled").expect("channel has value");
-    doubled := u64[1, 2, 3].par_map(|x| x * 2);
+    doubled := []u64[1, 2, 3].par_map(|x| x * 2);
     println("{} {}", got, doubled.len());
 }
 ```

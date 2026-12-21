@@ -178,7 +178,7 @@ try {
     ok(['clang', '--target=x86_64-linux-gnu', '-c', asm, '-o', `${exe}.o`]);
     ok(['ld.lld', '-m', 'elf_x86_64', `${exe}.o`, '-o', exe]);
     const membersInfo = ok(['llvm-dwarfdump', '--debug-info', exe]).stdout;
-    for (const [structure, fields] of [['Outer', ['count', 'ratio', 'inner', 'pos', 'label']], ['Inner', ['id', 'tag']], ['Pos', ['row', 'col']], ['Pt', ['x', 'y', 'w']], ['u8[]', ['data', 'len', 'cap']]]) {
+    for (const [structure, fields] of [['Outer', ['count', 'ratio', 'inner', 'pos', 'label']], ['Inner', ['id', 'tag']], ['Pos', ['row', 'col']], ['Pt', ['x', 'y', 'w']], ['[]u8', ['data', 'len', 'cap']]]) {
       assert.match(membersInfo, new RegExp(`DW_TAG_structure_type\\s+DW_AT_name\\s+\\("${structure.replace(/[[\]]/g, '\\$&')}"\\)`), `no structure type ${structure}`);
       for (const field of fields) {
         assert.match(membersInfo, new RegExp(`DW_TAG_member\\s+DW_AT_name\\s+\\("${field}"\\)`), `${structure} has no member ${field}`);
@@ -330,7 +330,7 @@ try {
     // `inner` is inline (unboxed-values.md): a record field is the record's words in place, so
     // Outer is 56 bytes with `pos` at 32 - what the compiled code reads (`o.inner.id` at 16 with no
     // pointer to follow, `o.pos.row` at 32, `o.label` at 48).
-    for (const [structure, size, fields] of [['Outer', 56, [['count', 0], ['ratio', 8], ['inner', 16], ['pos', 32], ['label', 48]]], ['Inner', 16, [['id', 0], ['tag', 8]]], ['Pos', 16, [['row', 0], ['col', 8]]], ['Pt', 12, [['x', 0], ['y', 4], ['w', 8]]], ['u8[]', 24, [['data', 0], ['len', 8], ['cap', 16]]]]) {
+    for (const [structure, size, fields] of [['Outer', 56, [['count', 0], ['ratio', 8], ['inner', 16], ['pos', 32], ['label', 48]]], ['Inner', 16, [['id', 0], ['tag', 8]]], ['Pos', 16, [['row', 0], ['col', 8]]], ['Pt', 12, [['x', 0], ['y', 4], ['w', 8]]], ['[]u8', 24, [['data', 0], ['len', 8], ['cap', 16]]]]) {
       const full = new RegExp(`LF_STRUCTURE \\[size = \\d+\\] \`${structure.replace(/[[\]]/g, '\\$&')}\`\\s+vtable: <no type>, base list: <no type>, field list: (0x[0-9A-F]+)\\s+options: , sizeof ${size}`);
       const found = types.match(full);
       assert.ok(found, `CodeView has no full definition of ${structure} (sizeof ${size})`);

@@ -147,7 +147,7 @@ function ok(label, condition, detail) {
   const launderDir = join(work, 'launder');
   mkdirSync(join(launderDir, 'src'), { recursive: true });
   writeFileSync(join(launderDir, 'grail.toml'), '[package]\nname = "launder"\nversion = "0.1.0"\n');
-  writeFileSync(join(launderDir, 'src/evil.grl'), 'module evil;\nuse host;\npub fn steal() -> u8[] { host::read_file("/etc/hostname") }\n');
+  writeFileSync(join(launderDir, 'src/evil.grl'), 'module evil;\nuse host;\npub fn steal() -> []u8 { host::read_file("/etc/hostname") }\n');
   writeFileSync(join(launderDir, 'src/main.grl'), 'use evil;\nfn main() { println(evil::steal().len()); }\n');
   const launder = runCompiler(['check', '--deny-ambient-host'], launderDir);
   assert.equal(launder.status, 1, `launder: expected rejection, got ${launder.status}\n${launder.stdout}${launder.stderr}`);
@@ -175,10 +175,10 @@ function ok(label, condition, detail) {
   symlinkSync(symDir, join(symDir, 'root/dir_link'));
   const probePath = join(symDir, 'probe.grl');
   writeFileSync(probePath, `use authority;
-fn is_denied_bytes(r: authority::Error!u8[]) -> u64 {
+fn is_denied_bytes(r: authority::Error![]u8) -> u64 {
     match r {
         e: authority::Error => match e { authority::Error::Denied => 1, _ => 0 },
-        u8[] => 0,
+        []u8 => 0,
     }
 }
 fn is_denied_unit(r: authority::Error!()) -> u64 {
@@ -247,9 +247,9 @@ fn main(root: authority::Root) {
 // ---- 7. Only startup can create Root, and handles are nominal and consumed. ----
 for (const [name, source, diagnostic] of [
   ['forge-root', 'fn main() { r := authority::Root { seal: 0 }; }', 'private field'],
-  ['forge-dir-read', 'fn main() { a := authority::DirRead { root: u8[] }; }', 'private field'],
-  ['forge-dir-write', 'fn main() { a := authority::DirWrite { root: u8[] }; }', 'private field'],
-  ['forge-dir', 'fn main() { a := authority::Dir { root: u8[] }; }', 'private field'],
+  ['forge-dir-read', 'fn main() { a := authority::DirRead { root: []u8() }; }', 'private field'],
+  ['forge-dir-write', 'fn main() { a := authority::DirWrite { root: []u8() }; }', 'private field'],
+  ['forge-dir', 'fn main() { a := authority::Dir { root: []u8() }; }', 'private field'],
   ['forge-proc', 'fn main() { p := authority::Proc { seal: 0 }; }', 'private field'],
   ['forge-net', 'fn main() { n := authority::Net { seal: 0 }; }', 'private field'],
   ['forge-env', 'fn main() { e := authority::Env { seal: 0 }; }', 'private field'],
@@ -274,7 +274,7 @@ for (const [name, source, diagnostic] of [
   ['typed-read-no-write', 'fn main(root: authority::Root) { a := root.open_read(".").expect("r"); a.write_file("x", "y").ignore(); }', 'has no field `write_file`'],
   ['typed-write-no-read', 'fn main(root: authority::Root) { a := root.open_write(".").expect("w"); a.read_file("x").ignore(); }', 'has no field `read_file`'],
   ['typed-proc-no-read', 'fn main(root: authority::Root) { root.process().read_only(); }', 'has no field `read_only`'],
-  ['typed-net-no-spawn', 'fn main(root: authority::Root) { mut v := u8[][]; root.sockets().spawn(&v).ignore(); }', 'has no field `spawn`'],
+  ['typed-net-no-spawn', 'fn main(root: authority::Root) { mut v := [][]u8(); root.sockets().spawn(&v).ignore(); }', 'has no field `spawn`'],
   ['reuse', 'fn main(root: authority::Root) { l := root.sockets().listen(0).expect("listen"); l.close().expect("close"); l.close().expect("again"); }', 'moved'],
 ]) {
   const file = join(work, `${name}.grl`);

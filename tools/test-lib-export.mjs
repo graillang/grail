@@ -176,7 +176,7 @@ fn main() {
         ii := i.i64();
         if unsafe { lib_add_v1(ii, 23) } != ii + 23 { ok = false; }
         if unsafe { lib_sum8_v1(1, 2, 3, 4, 5, 6, 7, ii) } != 28 + ii { ok = false; }
-        mut buf := u8[];
+        mut buf := []u8();
         for _ in 64 { buf.push(0); }
         cap := buf.len();
         s := "host".bytes();

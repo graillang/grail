@@ -108,14 +108,14 @@ borrows that one.
   read-only data. Nothing runs before `main`, nothing is allocated when it is read, and nothing is
   freed when the program ends.
 - Reading a number or a `bool` static copies the word. Reading any other static borrows it:
-  `SQUARES[3]`, `SQUARES.len()` and `sum(SQUARES)` (a `&u64[]` parameter) all look at the one
+  `SQUARES[3]`, `SQUARES.len()` and `sum(SQUARES)` (a `&[]u64` parameter) all look at the one
   table, and `r := SQUARES;` binds a borrow of it. `SQUARES.copy()` is an owned vector to change.
 - A static never changes. `static mut` does not exist, `X = 2` and `X.push(..)` are compile errors,
-  and passing it where an owned `u64[]` is expected is a type error (`found &u64[]`).
+  and passing it where an owned `[]u64` is expected is a type error (`found &[]u64()`).
 - Its type must be shareable, because every thread can read it, and must not hold a borrow. A
   thread-affine handle or a reference is refused at the declaration.
 - A static may be a plain record, or a table of them, as long as every field is something a
-  static can hold: `static FLAGS: Flag[] = @flags();` builds the table while compiling and the
+  static can hold: `static FLAGS: []Flag = @flags();` builds the table while compiling and the
   program reads `FLAGS[i].name` without building anything.
 - `pub static` exports it like a function. Another module reads `table::SQUARES`; its interface
   file carries the static's name and type, and the object code lives only in the module that

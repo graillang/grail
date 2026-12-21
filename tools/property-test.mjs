@@ -12,7 +12,7 @@ mkdirSync(cwd, { recursive: true });
 function trial(body, pass) {
   writeFileSync(join(cwd, 'example.grl'), `use property;
 fn ok(x:u64)->bool { return x==x; }
-fn fails(bytes:u8[])->u64 { for b in bytes { if b==42 {return 7;} } return 0; }
+fn fails(bytes:[]u8)->u64 { for b in bytes { if b==42 {return 7;} } return 0; }
 fn main() { ${body} }`);
   const r = spawnSync(compiler, ['test', '--json', 'example.grl'], { cwd, encoding: 'utf8' });
   assert.equal(r.status, pass ? 0 : 1, r.stdout + r.stderr);
@@ -22,7 +22,7 @@ fn main() { ${body} }`);
 }
 assert.match(trial('property::property("identity", 7, 10, property::integer, ok);', true), /sampled 10/);
 assert.match(trial('property::property("identity", 7, 0, property::integer, ok);', false), /assertion failed/);
-assert.match(trial('property::fuzz("test", 7, 3, u8[3,4,42,8], "full", "small", fails);', false), /reason 7/);
+assert.match(trial('property::fuzz("test", 7, 3, []u8[3,4,42,8], "full", "small", fails);', false), /reason 7/);
 assert.deepEqual([...readFileSync(join(cwd, 'full'))], [3, 4, 42, 8]);
 assert.deepEqual([...readFileSync(join(cwd, 'small'))], [42]);
 trial('property::replay("small", 7, fails);', true);

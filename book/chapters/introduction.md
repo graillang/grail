@@ -70,7 +70,7 @@ result:
 The compiler proves each predicate from the facts at the call site: constants, conditions, loop
 bounds and other refinements. Where it cannot, it inserts a check that fails with both locations.
 Under `$strict` an unproved obligation is a compile error instead, and the program carries a proof.
-A proved refinement also removes the bounds checks it implies. `fn get(v: &u64[], i: u64 requires
+A proved refinement also removes the bounds checks it implies. `fn get(v: &[]u64, i: u64 requires
 i < v.len())` indexes with no check at all.
 
 Effects build on the same proofs. `$no_alloc` and `$no_panic` are verified over everything a function

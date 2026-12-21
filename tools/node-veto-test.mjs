@@ -245,7 +245,7 @@ const base = { 'a.grl': A, 'main.grl': MAIN };
 try {
   scenario('leading comment', base, b => ({ ...b, 'a.grl': '// a comment\n\n' + b['a.grl'] }), { none: true, undo: false, expect: { 'a::g': ['pos'], 'a::V::get': ['pos'], 'main::main': [] } });
   scenario('body edit and undo', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('{ 5 }', '{ 6 }') }), { expect: { 'a::g': ['key', 'impl'], 'a::f': [], 'main::main': ['key'] } });
-  scenario('body starts allocating', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('{ 5 }', '{ mut v := u64[]; v.push(5); v.len() }') }), { changesEffects: true });
+  scenario('body starts allocating', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('{ 5 }', '{ mut v := []u64(); v.push(5); v.len() }') }), { changesEffects: true });
   scenario('signature edit', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub fn g() -> u64 { 5 }', 'pub fn g() -> u32 { 5 }') }), { expect: { 'a::g': ['key', 'iface', 'impl'], 'a::f': [], 'main::main': ['key', 'impl'] } });
   scenario('constant read by a function', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub const N: u64 = 3;', 'pub const N: u64 = 4;') }));
   scenario('capture of a constant', base, b => ({ ...b, 'a.grl': b['a.grl'].replace('pub const X: u64 = 10;', 'pub const X: u64 = 11;') }));

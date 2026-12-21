@@ -38,7 +38,7 @@ in full, because they are the module's interface (and what the build cache compa
 Start with a closure at the one call that needs it:
 
 ```grl
-fn report(prices: &u64[]) -> u64 {
+fn report(prices: &[]u64) -> u64 {
     sum_by(prices, |p: u64| -> u64 { p + p / 5 })
 }
 ```
@@ -46,7 +46,7 @@ fn report(prices: &u64[]) -> u64 {
 When it grows, or a second call wants it, it gets a name where it is used:
 
 ```grl
-fn report(prices: &u64[]) -> u64 {
+fn report(prices: &[]u64) -> u64 {
     fn with_tax(p: u64) -> u64 {
         p + p / 5
     }
@@ -60,7 +60,7 @@ and when other functions want it, the same text moves to the top level:
 fn with_tax(p: u64) -> u64 {
     p + p / 5
 }
-fn report(prices: &u64[]) -> u64 {
+fn report(prices: &[]u64) -> u64 {
     sum_by(prices, with_tax)
 }
 ```
@@ -144,7 +144,7 @@ A closure whose body gives away a value it holds - returns it, stores it, passes
 only once, so it is `FnOnce`:
 
 ```grl
-job := u64[1, 2, 3];
+job := []u64[1, 2, 3];
 take := [move job] || job;   // FnOnce: the call gives the vector back
 v := take();
 // take();                   // refused: `take` was moved by its call
@@ -316,7 +316,7 @@ capabilities (`Send`, `Share`, `thread_affine`), the lifetime, invocation effect
 last. Any order is accepted; the compiler prints the canonical one and `grail fmt` rewrites it.
 
 A lifetime may stand in the list too: `Fn<s>() -> u64` borrows only from `s`, and a record labelled
-`s` (`struct Holder<s> { items: (^Fn<s>() -> u64)[] }`) may keep it - the record then keeps the
+`s` (`struct Holder<s> { items: []^Fn<s>() -> u64 }`) may keep it - the record then keeps the
 closure's borrows alive for as long as it lives. A closure parameter is lent for the call unless
 its type carries `keep`, and a kept one says `Owned` or a lifetime.
 
@@ -399,7 +399,7 @@ closure or function given for `F` must not tie that parameter's lifetime to anyt
 reach - another parameter, its result, or something it captured:
 
 ```grl
-fn leak<a, b>(v: &a mut u64[], out: &b mut Out<a>) -> u64 {
+fn leak<a, b>(v: &a mut []u64, out: &b mut Out<a>) -> u64 {
     out.slot.push(v);
     0
 }

@@ -21,7 +21,7 @@ Methods also work on generic types: `impl<T> Stack<T> { ... }`.
 
 Numbers, characters, text and vectors have methods too: `x.abs()`, `x.checked_add(y)`,
 `n.to_string()`, `c.to_digit(10)`, `angle.sin()`, `v.sort()`. They come from the compiler and from
-the standard library, which is the only place an inherent `impl u64 { ... }` or `impl<T> T[] { ... }`
+the standard library, which is the only place an inherent `impl u64 { ... }` or `impl<T> []T { ... }`
 may be written - as in Rust, where only core and std give `u64` and slices their methods. To give a
 built-in type a method of your own, declare an interface and implement it for the type:
 

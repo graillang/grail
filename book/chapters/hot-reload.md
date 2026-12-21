@@ -27,7 +27,7 @@ struct Player {
 }
 struct World {
     tick: u64,
-    players: Player[]
+    players: []Player
 }
 fn save(w: &World, out: &mut reload::Writer) {
     out.u64(w.tick);
@@ -40,7 +40,7 @@ fn save(w: &World, out: &mut reload::Writer) {
 }
 fn load(r: &mut reload::Reader) -> reload::Error!World {
     tick := r.u64()?;
-    mut players := Player[];
+    mut players := []Player();
     for i in r.count()? {
         x := r.f64()?;
         y := r.f64()?;
@@ -51,7 +51,7 @@ fn load(r: &mut reload::Reader) -> reload::Error!World {
 }
 fn main() {
     mut session := reload::session(reload::schema("game", 1));
-    mut world := session.resume(load, save) ?? World { tick: 0, players: Player[] };
+    mut world := session.resume(load, save) ?? World { tick: 0, players: []Player() };
     loop {
         world.tick += 1; // one frame
         if session.hand_over(&world, save) {

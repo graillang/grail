@@ -60,7 +60,7 @@ fn main() {
 `);
   for (let i = 0; i < 2; i++) check(cwd, join(cwd, 'store'), flags, '1');
   // The same with one closure per argument: `|x| x.*` as a method argument (mod-style's crash).
-  writeFileSync(join(cwd, 'a.grl'), 'use iter;\nfn main() {\n    w := u64[4, 1, 7];\n    println(w.iter().find(|x| x.* > 7).map(|x| x.*) ?? 0);\n}\n');
+  writeFileSync(join(cwd, 'a.grl'), 'use iter;\nfn main() {\n    w := []u64[4, 1, 7];\n    println(w.iter().find(|x| x.* > 7).map(|x| x.*) ?? 0);\n}\n');
   for (let i = 0; i < 2; i++) check(cwd, join(cwd, 'store'), flags, '0');
 }
 

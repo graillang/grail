@@ -9,17 +9,17 @@ use lexer;
 // Token kinds: 1 word, 2 number, 3 string, 4 punctuation (byte or lexer multi-byte code), 5 comment
 // to the end of the line, 6 block comment (`/* ... */`, nesting; kept as written, inline or not).
 struct F {
-    kind: u64[],
-    start: u64[],
-    end: u64[],
-    nl: u64[],
-    code: u64[],
-    generic: u64[],
-    ltoken: u64[],
-    lspace: u64[],
-    lfirst: u64[],
-    lindent: u64[],
-    out: u8[]
+    kind: []u64,
+    start: []u64,
+    end: []u64,
+    nl: []u64,
+    code: []u64,
+    generic: []u64,
+    ltoken: []u64,
+    lspace: []u64,
+    lfirst: []u64,
+    lindent: []u64,
+    out: []u8
 }
 fn letter(c: u64) -> bool {
     return ((64 < c) && (c < 91)) || ((96 < c) && (c < 123)) || (c == 95);
@@ -607,6 +607,10 @@ fn prefix_position(f: &F, s: &[u8], i: u64) -> bool {
             // `[copy n, &mut v] |x| ..`: a capture list opens the closure after it.
             return true;
         }
+        if (c == 93) && (p > 0) && (f.kind[p - 1] == 4) && (f.code[p - 1] == 91) && (f.end[p] == f.start[i]) {
+            // `[]^dyn Shape`, `[]&T`, `[]*mut T`, `[]!T`: prefix `[]` opens its element type.
+            return true;
+        }
         if c == 41 || c == 93 || c == 125 || c == 63 {
             return false;
         }
@@ -786,9 +790,14 @@ fn space(f: &F, s: &[u8], p: u64, i: u64, inline: u64) -> bool {
     if postfix_deref(&f, p) && (k == 4) && ((c == 91) || (c == 40)) {
         return false;
     }
-    // `[4]f32`: an array type's element written against its length stays there.
-    if (pk == 4) && (pc == 93) && (k == 1) && (f.end[p] == f.start[i]) {
-        return false;
+    // `[4]f32` / `[]u8` / `[]^T` / `[]&T` / `[]*T` / `[](T?)` / `[][]T`:
+    // an array or vector prefix `]` stays tight against its element type.
+    if (pk == 4) && (pc == 93) && (f.end[p] == f.start[i]) {
+        if (k == 1) || ((k == 4) && ((c == 38) || (c == 273) || (c == 94) || (c == 42) || (c == 267) || (c == 40) || (c == 91) || (c == 33))) {
+            if !capture_list_close(&f, s, p) {
+                return false;
+            }
+        }
     }
     // `pub @c struct`: an attribute after a word, or after `pub(crate)`.
     if (k == 4) && ((c == 64) || (c == 36)) && ((pk == 1) || ((pk == 4) && (pc == 41))) {
@@ -1052,7 +1061,7 @@ fn holds_statements(f: &F, open: u64) -> bool {
 }
 fn layout(f: &mut F, s: &[u8]) {
     n := f.kind.len();
-    mut stack := u64[];
+    mut stack := []u64();
     mut indent := 0;
     mut pending := 1;
     mut header := 0;
@@ -1348,7 +1357,7 @@ fn layout(f: &mut F, s: &[u8]) {
         }
     }
 }
-fn put(out: &mut u8[], s: &[u8]) {
+fn put(out: &mut []u8, s: &[u8]) {
     for i in s.len() {
         out.push(s[i]);
     }
@@ -1974,136 +1983,15 @@ fn render_broken(f: &mut F, s: &[u8], lo: u64, hi: u64, indent: u64) {
     write_range(&mut f, s, lo, hi, indent);
 }
 
-// Migrate pre-0.8 optional types before laying out the line. Never treat a field initializer,
-// named argument or an expression like `&x?` as a type. If unsure, leave it for the parser.
-fn annotation(f: &F, s: &[u8], colon: u64, after: u64) -> bool {
-    // The assignment may follow several enclosing type suffixes, e.g. `^List<&T?>? =`.
-    mut end := after;
-    while end < f.kind.len() {
-        c := f.code[end];
-        if c == 61 { return true; }
-        if (f.kind[end] < 5) && (c != 41) && (c != 93) && (c != 63) && (c != 276)
-            && !((c == 62) && (f.generic[end] == 1)) { break; }
-        end += 1;
-    }
-    // Look for the enclosing declaration, not an arbitrary colon in a function body.
-    mut i := colon;
-    mut brace := false;
-    while i != 0 {
-        i -= 1;
-        c := f.code[i];
-        if (c == 59) || (c == 125) || (c == 261) || (c == 257) {
-            return false;
-        }
-        if c == 123 {
-            if brace { return false; }
-            brace = true;
-        }
-        if is(f, s, i, "fn") { return !brace; }
-        if is(f, s, i, "struct") || is(f, s, i, "enum") {
-            return brace;
-        }
-    }
-    false
-}
-// Walk over one payload, skipping balanced type arguments, tuples, array lengths and slices.
-// Stop at the nearest type boundary. A raw pointer takes `?` into its pointee, not around it.
-fn option_start(f: &F, s: &[u8], q: u64, after: u64) -> u64 {
-    mut i := q;
-    mut depth := 0;
-    mut start := q;
-    while i != 0 {
-        i -= 1;
-        c := f.code[i];
-        if (c == 41) || (c == 93) || ((c == 62) && (f.generic[i] == 1)) {
-            depth += 1;
-        } else if (c == 40) || (c == 91) || ((c == 60) && (f.generic[i] == 1)) {
-            if depth == 0 {
-                // Generic marks alone are not proof: `a < b ?? x > y` is an expression.
-                if start == q { start = i + 1; }
-            } else {
-                depth -= 1;
-            }
-        } else if depth == 0 {
-            if (c == 256) || ((c == 58) && annotation(f, s, i, after)) {
-                if start == q { return i + 1; }
-                return start;
-            }
-            if (c == 33) || (c == 42) || (c == 267) || (c == 124) || (c == 44) {
-                if start == q {
-                    start = i + 1;
-                    if (start < q) && is(f, s, start, "mut") { start += 1; }
-                }
-                continue;
-            }
-            if (f.kind[i] == 4) && (c != 38) && (c != 94) && (c != 273) && (c != 260) {
-                if (start < q) && ((c == 63) || (c == 276)) { continue; }
-                return q;
-            }
-            if keyword(f, s, i) { return q; }
-        }
-    }
-    q
-}
-fn grouped_options(f: &F, s: &[u8]) -> u8[] {
-    // Record the insertions before emitting: a nested payload may need parentheses both
-    // inside and outside `^List<&T?>?`. Only legacy files need the extra storage or rescan.
-    mut before := u8[];
-    mut i := 0;
-    while i < f.kind.len() {
-        q := i;
-        i += 1;
-        if !punct(f, q, 63) && !punct(f, q, 276) { continue; }
-        while (i < f.kind.len()) && (punct(f, i, 63) || punct(f, i, 276)) { i += 1; }
-        mut start := option_start(f, s, q, i);
-        while (start < q) && (f.kind[start] >= 5) { start += 1; }
-        if start == q { continue; }
-        prefix := punct(f, start, 38) || punct(f, start, 273) || punct(f, start, 94);
-        mut count := 0;
-        for t in q..i { count += f.end[t] - f.start[t]; }
-        if !prefix && (count == 1) { continue; }
-        if before.len() == 0 {
-            for _ in s.len() { before.push(0); }
-        }
-        // A run longer than this cannot be represented by a byte. Leave it to the parser.
-        if count > 255 { continue; }
-        before[f.start[start]] = (count - 1 + prefix.u64()).u8();
-        for t in q..i {
-            for at in f.start[t]..f.end[t] {
-                if prefix || (at != f.start[q]) { before[at] = 1; }
-            }
-        }
-    }
-    mut out := u8[];
-    for j in before.len() {
-        if s[j] == 63 {
-            if before[j] != 0 { out.push(41); }
-        } else {
-            for _ in before[j].u64() { out.push(40); }
-        }
-        out.push(s[j]);
-    }
-    out
-}
-// ---- callable property lists (docs/design/consolidation-plans.md, D6) ---------------------------
-// Every callable type states its properties in one list, and this pass rewrites any list the source
-// wrote in another order into the canonical order the compiler's printer uses: retention (`keep`,
-// `Owned`), capabilities (`Send`, `Share`, `thread_affine`), one lifetime, invocation effects
-// (`no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic`, `no_host`), then `drop(...)` in
-// that same order. `pure` is expanded to the four effect names it stands for. The word order table
-// mirrors `closure_bounds_text_named` in compiler/native.grl, which this module cannot import
-// (both are compiled into the driver); the two are kept in step by the tests that format a
-// property list and check the compiler's own diagnostic prints the same order. A list holding a
-// comment is left exactly as written (never move a comment silently).
 struct PropItem {
     key: u64,
-    text: u8[],
-    inner_keys: u64[],
-    inner_texts: u8[][],
+    text: []u8,
+    inner_keys: []u64,
+    inner_texts: [][]u8,
     is_drop: u64
 }
-fn dup_text(a: &[u8]) -> u8[] {
-    mut out := u8[];
+fn dup_text(a: &[u8]) -> []u8 {
+    mut out := []u8();
     put(&mut out, a);
     return out;
 }
@@ -2140,9 +2028,9 @@ fn lower_word(w: &[u8]) -> bool {
 }
 // The stable order of `keys` sorted ascending: `order[r]` is the index of the item that goes at
 // position r. Equal keys keep their source order.
-fn stable_order(keys: &u64[]) -> u64[] {
-    mut order := u64[];
-    mut used := u64[0; keys.len()];
+fn stable_order(keys: &[]u64) -> []u64 {
+    mut order := []u64();
+    mut used := []u64[0; keys.len()];
     for n in keys.len() {
         mut best := 0;
         for i in keys.len() {
@@ -2158,7 +2046,7 @@ fn stable_order(keys: &u64[]) -> u64[] {
     }
     return order;
 }
-fn has_key(keys: &u64[], key: u64) -> bool {
+fn has_key(keys: &[]u64, key: u64) -> bool {
     for i in keys.len() {
         if keys[i] == key {
             return true;
@@ -2170,9 +2058,9 @@ fn has_key(keys: &u64[], key: u64) -> bool {
 // rewrites (an unknown word, a nested generic, punctuation this grammar does not have).
 fn read_prop_item(f: &F, s: &[u8], a: u64, b: u64, item: &mut PropItem) -> bool {
     item.key = 0;
-    item.text = u8[];
-    item.inner_keys = u64[];
-    item.inner_texts = u8[][];
+    item.text = []u8();
+    item.inner_keys = []u64();
+    item.inner_texts = [][]u8();
     item.is_drop = 0;
     if (b == a + 1) && (f.kind[a] == 1) {
         if is(&f, s, a, "pure") {
@@ -2234,14 +2122,14 @@ fn canonical_list(
     j: u64,
     close: u64,
     head: u64,
-    starts: &mut u64[],
-    ends: &mut u64[],
-    reps: &mut u8[][]
+    starts: &mut []u64,
+    ends: &mut []u64,
+    reps: &mut [][]u8
 ) {
-    mut item_keys := u64[];
-    mut item_texts := u8[][];
-    mut drop_keys := u64[];
-    mut drop_texts := u8[][];
+    mut item_keys := []u64();
+    mut item_texts := [][]u8();
+    mut drop_keys := []u64();
+    mut drop_texts := [][]u8();
     mut have_drop := false;
     mut has_pure := false;
     mut drop_changed := false;
@@ -2285,7 +2173,7 @@ fn canonical_list(
             return;
         }
         if seg_start != t {
-            mut item := PropItem { key: 0, text: u8[], inner_keys: u64[], inner_texts: u8[][], is_drop: 0 };
+            mut item := PropItem { key: 0, text: []u8(), inner_keys: []u64(), inner_texts: [][]u8(), is_drop: 0 };
             if !read_prop_item(&f, s, seg_start, t, &mut item) {
                 return;
             }
@@ -2315,8 +2203,8 @@ fn canonical_list(
         t += 1;
     }
     if has_pure {
-        pure_keys := u64[9, 10, 11, 12];
-        pure_texts := u8[][dup_text("no_block"), dup_text("no_suspend"), dup_text("deterministic"), dup_text("no_host")];
+        pure_keys := []u64[9, 10, 11, 12];
+        pure_texts := [][]u8[dup_text("no_block"), dup_text("no_suspend"), dup_text("deterministic"), dup_text("no_host")];
         for q in pure_keys.len() {
             if !has_key(&item_keys, pure_keys[q]) {
                 item_keys.push(pure_keys[q]);
@@ -2370,11 +2258,11 @@ fn canonical_list(
     reps.push(rep);
     return;
 }
-fn canonical_callable_properties(f: &F, s: &[u8]) -> u8[] {
+fn canonical_callable_properties(f: &F, s: &[u8]) -> []u8 {
     n := f.kind.len();
-    mut starts := u64[];
-    mut ends := u64[];
-    mut reps := u8[][];
+    mut starts := []u64();
+    mut ends := []u64();
+    mut reps := [][]u8();
     mut i := 0;
     while i < n {
         if !is_callable_head(&f, s, i) || (i + 1 >= n) || !punct(&f, i + 1, 60) {
@@ -2411,9 +2299,9 @@ fn canonical_callable_properties(f: &F, s: &[u8]) -> u8[] {
         i = close + 1;
     }
     if starts.len() == 0 {
-        return u8[];
+        return []u8();
     }
-    mut out := u8[];
+    mut out := []u8();
     mut at := 0;
     for r in starts.len() {
         for b in at..starts[r] {
@@ -2470,11 +2358,11 @@ fn round2_is_attr(f: &F, s: &[u8], i: u64) -> bool {
         || is(&f, s, i, "invariant")
         || is(&f, s, i, "witness");
 }
-fn round2_migrate(f: &F, s: &[u8]) -> u8[] {
+fn round2_migrate(f: &F, s: &[u8]) -> []u8 {
     n := f.kind.len();
-    mut starts := u64[];
-    mut ends := u64[];
-    mut reps := u8[][];
+    mut starts := []u64();
+    mut ends := []u64();
+    mut reps := [][]u8();
     for i in n {
         if punct(&f, i, 64) {
             j := sig_next(&f, i);
@@ -2555,9 +2443,9 @@ fn round2_migrate(f: &F, s: &[u8]) -> u8[] {
         }
     }
     if starts.len() == 0 {
-        return u8[];
+        return []u8();
     }
-    mut out := u8[];
+    mut out := []u8();
     mut at := 0;
     for r in starts.len() {
         for b in at..starts[r] {
@@ -2573,23 +2461,23 @@ fn round2_migrate(f: &F, s: &[u8]) -> u8[] {
 }
 // `grail fmt --migrate`: the migrations `format` applies, without the layout pass - the
 // rewritten source byte for byte otherwise, so a tree can change spelling without reflowing.
-pub fn migrate_only(source: &[u8]) -> u8[] {
+pub fn migrate_only(source: &[u8]) -> []u8 {
     mut cur := dup_text(source);
     mut guard := 0;
     while guard < 16 {
         guard += 1;
         mut f := F {
-            kind: u64[],
-            start: u64[],
-            end: u64[],
-            nl: u64[],
-            code: u64[],
-            generic: u64[],
-            ltoken: u64[],
-            lspace: u64[],
-            lfirst: u64[],
-            lindent: u64[],
-            out: u8[],
+            kind: []u64(),
+            start: []u64(),
+            end: []u64(),
+            nl: []u64(),
+            code: []u64(),
+            generic: []u64(),
+            ltoken: []u64(),
+            lspace: []u64(),
+            lfirst: []u64(),
+            lindent: []u64(),
+            out: []u8(),
         };
         scan(&mut f, cur);
         mark_generics(&mut f, cur);
@@ -2598,31 +2486,28 @@ pub fn migrate_only(source: &[u8]) -> u8[] {
             nxt = canonical_callable_properties(&f, cur);
         }
         if nxt.len() == 0 {
-            nxt = grouped_options(&f, cur);
-        }
-        if nxt.len() == 0 {
             return cur;
         }
         cur = nxt;
     }
     return cur;
 }
-pub fn format(source: &[u8]) -> u8[] {
+pub fn format(source: &[u8]) -> []u8 {
     format_source(source, true)
 }
-fn format_source(source: &[u8], migrate: bool) -> u8[] {
+fn format_source(source: &[u8], migrate: bool) -> []u8 {
     mut f := F {
-        kind: u64[],
-        start: u64[],
-        end: u64[],
-        nl: u64[],
-        code: u64[],
-        generic: u64[],
-        ltoken: u64[],
-        lspace: u64[],
-        lfirst: u64[],
-        lindent: u64[],
-        out: u8[],
+        kind: []u64(),
+        start: []u64(),
+        end: []u64(),
+        nl: []u64(),
+        code: []u64(),
+        generic: []u64(),
+        ltoken: []u64(),
+        lspace: []u64(),
+        lfirst: []u64(),
+        lindent: []u64(),
+        out: []u8(),
     };
     scan(&mut f, source);
     mark_generics(&mut f, source);
@@ -2631,8 +2516,6 @@ fn format_source(source: &[u8], migrate: bool) -> u8[] {
         if round2.len() != 0 { return format_source(&round2, migrate); }
         canonical := canonical_callable_properties(&f, source);
         if canonical.len() != 0 { return format_source(&canonical, migrate); }
-        grouped := grouped_options(&f, source);
-        if grouped.len() != 0 { return format_source(&grouped, false); }
     }
     mark_pipes(&mut f, source);
     layout(&mut f, source);
@@ -2650,5 +2533,5 @@ fn format_source(source: &[u8], migrate: bool) -> u8[] {
             render(&mut f, source, lo, hi, indent);
         }
     }
-    return f.out.replace(u8[]);
+    return f.out.replace([]u8());
 }

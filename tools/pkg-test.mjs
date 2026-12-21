@@ -531,7 +531,7 @@ const distDir = join(work, 'dist');
     'struct Lease: linear { id: u64 }',
     'impl Lease { fn close(self) -> u64 { { id } := self; id } }',
     'fn main() {',
-    '    xs := u64[10, 32];',
+    '    xs := []u64[10, 32];',
     '    v := task_scope(|scope| {',
     '        scope.spawn(|| -> u64 {',
     '            l := Lease { id: 10 };',
@@ -639,7 +639,7 @@ const distDir = join(work, 'dist');
   // Editing dep::unannotated() body to allocate does not break app calling dep::promised() or unannotated in plain code.
   writeFileSync(join(depDir, 'src/dep.grl'), [
     'module dep;',
-    'pub fn unannotated() -> u64 { mut v := u64[]; v.push(1); v.len() }',
+    'pub fn unannotated() -> u64 { mut v := []u64(); v.push(1); v.len() }',
     '$no_alloc pub fn promised() -> u64 { 2 }',
     '',
   ].join('\n'));

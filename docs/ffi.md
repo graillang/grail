@@ -75,8 +75,8 @@ nonces and output buffers in libsodium, `pData` in Vulkan create-info structs). 
 ```grail
 extern "C" lib "sodium" fn crypto_hash_sha256(out: CMutPtr, input: &[u8]) -> i32;
 
-fn digest<a>(input: &a [u8]) -> u8[] {
-    mut out := u8[];
+fn digest<a>(input: &a [u8]) -> []u8 {
+    mut out := []u8();
     for i in 32 {
         out.push(0);
     }
@@ -207,7 +207,7 @@ nothing names its storage.
 
 A `&[u8]` parameter crosses as the C pair `(const uint8_t *, size_t)`, and `&mut [u8]`
 as `(uint8_t *, size_t)`. The pointer and the length come from the view's own record, so
-no copy and no temporary buffer are created, and an owned `u8[]`/`string` argument
+no copy and no temporary buffer are created, and an owned `[]u8`/`string` argument
 auto-borrows to the view exactly as it does for a Grail call. A view argument is a borrow
 for the duration of the call: C must not retain the pointer, and the same value cannot be
 mutably borrowed elsewhere in the same expression.
@@ -221,7 +221,7 @@ at compile time (`"name\0".cstr()`). It is `unsafe` because the pointer has no l
 across the call: C may keep it, and the bytes stay owned by Grail.
 
 `unsafe s.to_bytes()` goes the other way: it copies the bytes of a C string - one C returned
-(`SDL_GetError()`), or one Grail made - into a fresh `?u8[]`, up to the NUL. A null `CStr` gives
+(`SDL_GetError()`), or one Grail made - into a fresh `?[]u8()`, up to the NUL. A null `CStr` gives
 `None`; a non-null pointer to a single NUL gives `Some` with zero bytes. It is `unsafe` because only C knows the string is terminated and alive for the copy; the
 result is ordinary Grail bytes with no tie to C memory.
 
@@ -247,12 +247,12 @@ println(props.device_name[0]);    // indexed in place
 An element may be an integer, `f32`/`f64`, a `handle`, `CStr`, `CPtr` or an `$c struct`.
 
 **Handed out by pointer and length**: `unsafe p.to_vec<T>(n)` copies the `n` elements of `T` at the
-`CPtr` `p` - an array C returned along with its count - into a `T[]`:
+`CPtr` `p` - an array C returned along with its count - into a `[]T`:
 
 ```grl
 names := SDL_Vulkan_GetInstanceExtensions(count).to_vec<CStr>(count.value.u64());
 for i in names.len() {
-    println((names[i].to_bytes() ?? u8[]).text());
+    println((names[i].to_bytes() ?? []u8()).text());
 }
 ```
 
@@ -950,7 +950,7 @@ else, including a duplicate line or an unknown function, is refused and no bindi
 | --- | --- | --- |
 | `f in nonnull\|nullable call status` | `int f(const unsigned char *, unsigned long)` | `safe_f(&[u8]) -> FfiError!i32` |
 | `f inout nonnull\|nullable call status` | `int f(unsigned char *, unsigned long)` | `safe_f(&mut [u8]) -> FfiError!i32` |
-| `f out nonnull\|nullable call status` | `int f(unsigned char *, unsigned long)` | `safe_f(n) -> FfiError!u8[]` (zeroed first) |
+| `f out nonnull\|nullable call status` | `int f(unsigned char *, unsigned long)` | `safe_f(n) -> FfiError![]u8` (zeroed first) |
 | `f cstr nonnull call status` | `int f(const char *)` | `safe_f(&[u8]) -> FfiError!i32`; interior NUL is `Nul` |
 | `f owned nonnull drop g` | `void *f(void)`, `void g(void *)` | `safe_f() -> FfiError!Owned_f`; drop calls `g` |
 | `f registered nonnull same_thread unregister u drain d` | `void *f(int (*)(int))`, `void u(void *)`, `void d(void *)` | `safe_f() -> FfiError!Owned_f` |

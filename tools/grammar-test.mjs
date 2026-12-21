@@ -394,10 +394,10 @@ const fixtures = [
   },
   {
     where: 'lib/iter.grl:89',
-    line: '        while let Some(x) = src.next() {',
+    line: '        while Some(x) := src.next() {',
     expect: [
       ['while', 'keyword.control.grail'],
-      ['let', 'keyword.control.grail'],
+      [':=', 'keyword.operator.grail'],
       ['Some', 'constant.language.grail'],
       ['next', 'entity.name.function.grail'],
       ['.', 'punctuation.separator.period.grail'],

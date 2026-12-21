@@ -1623,7 +1623,7 @@ function proveWrittenInherent() {
   stageStdlibDir(withoutStd);
   const withoutLib = join(withoutStd, 'arithmetic.grl');
   const withoutStdRoot = ['--module-root', withoutStd];
-  writeFileSync(withoutLib, readFileSync(lib, 'utf8').replace(/impl u8\[\] \{[\s\S]*?\n\}\n/, ''));
+  writeFileSync(withoutLib, readFileSync(lib, 'utf8').replace(/impl \[\]u8 \{[\s\S]*?\n\}\n/, ''));
   const withoutIfaces = join(without, 'ifaces');
   mkdirSync(withoutIfaces, { recursive: true });
   const emitWithout = compile([withoutLib, runtime, platform], join(without, 'emit'), [...withoutStdRoot, '--emit-interface', withoutIfaces, '--no-entry']);

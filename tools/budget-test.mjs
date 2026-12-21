@@ -37,7 +37,7 @@ const cases = [
     what: 'loan liveness of `work`',
     // Four references held across a long run of branches: every statement asks again whether each
     // can still be used, and every answer walks the branches after it.
-    source: `fn work(w: &u64[], c: bool) -> u64 {\n    mut t := 0;\n${lines(4, (k) => `    r${k} := &w[${k}];`)}\n${lines(1500, (i) => `    if c { t += ${i}; }`)}\n    return t + r0.* + r1.* + r2.* + r3.*;\n}\nfn main() { w := u64[1, 2, 3, 4]; println(work(&w, true)); }\n`,
+    source: `fn work(w: &[]u64, c: bool) -> u64 {\n    mut t := 0;\n${lines(4, (k) => `    r${k} := &w[${k}];`)}\n${lines(1500, (i) => `    if c { t += ${i}; }`)}\n    return t + r0.* + r1.* + r2.* + r3.*;\n}\nfn main() { w := u64[1, 2, 3, 4]; println(work(&w, true)); }\n`,
   },
   {
     name: 'exhaustiveness',
@@ -56,7 +56,7 @@ const cases = [
       }
       for (let k = m - 1; k >= 0; k--) body += `${'    '.repeat(k + 1)}}\n`;
       const params = Array.from({ length: m }, (_, k) => `i${k}: u64`).join(', ');
-      return `fn sum(v: &u64[], ${params}) -> u64 {\n${body}    return t;\n}\nfn main() { v := u64[1]; println(sum(&v, ${Array(m).fill('0').join(', ')})); }\n`;
+      return `fn sum(v: &[]u64, ${params}) -> u64 {\n${body}    return t;\n}\nfn main() { v := []u64[1]; println(sum(&v, ${Array(m).fill('0').join(', ')})); }\n`;
     })(),
   },
   {

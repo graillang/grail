@@ -110,8 +110,8 @@ the value, `a.replace(a)`, is refused. `mem::swap(&mut a, &mut b)` exchanges two
 same type without copying or allocating; the two exclusive borrows must not overlap, so two
 elements of one vector are swapped with `v.swap(i, j)` instead.
 
-Any element or field can be borrowed, whatever its size: `&mut v[i]` for an `f32[]`, `u32[]`,
-`i32[]` or byte vector, `for x in &mut v`, and `&mut rec.x` for a narrow field of an
+Any element or field can be borrowed, whatever its size: `&mut v[i]` for an `[]f32`, `[]u32`,
+`[]i32` or byte vector, `for x in &mut v`, and `&mut rec.x` for a narrow field of an
 `$c struct`. A reference to an 8-, 16- or 32-bit value works the same whether it points at a
 local, a record field or packed vector storage.
 
@@ -119,7 +119,7 @@ Use a reference when the caller should keep the storage while a function reads o
 by-value parameter when ownership should move to the callee.
 
 `&value` and `&mut value` work the same way for scalars, records, collections and individual
-elements, including a single byte of a `u8[]` or one `f32` inside an `f32[]`.
+elements, including a single byte of a `[]u8` or one `f32` inside an `[]f32`.
 
 **Try it:** print `before` and observe that `replace` returns the old value, not the replacement.
 
@@ -162,7 +162,7 @@ Distinct mutable inputs remain distinct abstract targets even if they use one li
 Returned borrows conservatively retain compatible input origins; this is deliberately more
 restrictive than guessing which projection an opaque function returned.
 
-**Try it:** change `wrong` to return `u8[]` and move `local` out.
+**Try it:** change `wrong` to return `[]u8` and move `local` out.
 
 ## Replacing values that contain borrows
 

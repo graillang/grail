@@ -38,7 +38,7 @@ out.
 `v.sort()` sorts any vector whose element type implements the `Ord` interface, imported here with
 `use order::Ord;`; numbers and text already do, and here `Score` sorts by points, highest first.
 
-`T[]::with_capacity(n)` starts empty with room for at least `n` elements. `v.capacity()`
+`[]T::with_capacity(n)` starts empty with room for at least `n` elements. `v.capacity()`
 counts elements, not bytes. `v.reserve(n)` makes room for `n` **additional** elements;
 the heap may round up. It can relocate storage, so finish any borrows first.
 
@@ -62,7 +62,7 @@ The lazy chain and consumer names are the `Iterator` family: `v.iter()` borrows 
 `reduce`, `for_each`, `any`, `all`, `count`, `find` and `position` come from `iter::Iterator`
 (see Iteration). The bulk operations in `vecs` include `sort`,
 `sort_by`, `sort_by_key`, `is_sorted`, `min`, `max`, `min_by_key`, `max_by_key`, `binary_search`,
-`insert_sorted`, `dedup` and, on a `u64[]`, `sum` - plus the built-in `push`, `pop`, `len`, `insert`,
+`insert_sorted`, `dedup` and, on a `[]u64`, `sum` - plus the built-in `push`, `pop`, `len`, `insert`,
 `remove`, `swap`, `reverse`, `truncate`, `clear`, `contains` and `is_empty`. Nothing aborts where
 `None` can answer: `get`, `first`, `last`, `min`, `max`, `min_by_key`, `max_by_key` and
 `binary_search` all answer `None` on an empty vector or a miss, as do the iterator consumers
@@ -71,7 +71,7 @@ The lazy chain and consumer names are the `Iterator` family: `v.iter()` borrows 
 Three asymmetries are deliberate rather than gaps, because the language's element rules are what
 they are:
 
-- `u8[]` is byte text, a type of its own, and *not* a `T[]`: `bytes` has the byte operations
+- `[]u8` is byte text, a type of its own, and *not* a `[]T`: `bytes` has the byte operations
   (`push_char`, `chunks`, `windows`, the text methods, `copy`), and sequences borrow through
   `iter()` like any other vector.
 - `windows` and `chunks` are therefore byte-vector methods; a vector of records cannot hand out
@@ -86,7 +86,7 @@ Vectors of numbers print directly, like Rust's `{:?}`.
 ## Ordered maps
 
 `btree::BTreeMap<K, V>` is the map whose order is its keys': a B-tree keyed by the `order::Ord`
-interface, so any key with an implementation (the numbers, `string`, `u8[]`, or a record of yours)
+interface, so any key with an implementation (the numbers, `string`, `[]u8`, or a record of yours)
 works, and nothing needs a hash. `btree::BTreeMap::new()` makes an empty one.
 
 ```grl
@@ -106,10 +106,10 @@ fn main() {
     for pair in pages.range(&lo, &hi) { // b <= key < g
         println(pair.0);
     }
-    if let Some(first) = pages.first() { // the smallest key
+    if Some(first) := pages.first() { // the smallest key
         println(first.0);
     }
-    if let Some(last) = pages.last() { // the largest
+    if Some(last) := pages.last() { // the largest
         println(last.0);
     }
 }

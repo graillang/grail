@@ -117,7 +117,7 @@ fn main() {
 ## f32 and characters
 
 `f32` is the single-precision float: write `0.5f32`, or let an `f32` context adopt a plain literal
-(`ratio: f32 = 0.1`). Every result is rounded to `f32`, and an `f32[]` stores 4 bytes per element.
+(`ratio: f32 = 0.1`). Every result is rounded to `f32`, and an `[]f32` stores 4 bytes per element.
 The `from_bits` and `to_bits` pair is exact. Passing a float through a function, a record,
 a collection or a vector lane preserves even the sign and payload of a signaling NaN. Use
 `canonical_bits()` instead to read any NaN as the same positive quiet NaN.

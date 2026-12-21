@@ -47,7 +47,7 @@ storage—growing a buffer, updating a vector, changing a field, or taking mutab
 
 {{example:immutable-owner}}
 
-Repair this by writing `mut data := u8[];`. A `mut` binding permits mutation but does not override
+Repair this by writing `mut data := []u8();`. A `mut` binding permits mutation but does not override
 the borrow checker: an outstanding reader can still prevent a write or growth.
 
 ## A fixed binding may carry exclusive access
@@ -58,8 +58,8 @@ itself would. Mutable access is always explicit, so a read-only borrow never qui
 writable. Use `&mut owner` uniformly for records, vectors, maps, scalars and byte buffers.
 
 Bindings are lexically scoped. A new declaration - `:=`, or a typed `name: T = value` - may shadow
-a name; `=` on an existing name means reassignment. Parameters are fixed by default. Write `mut data: u8[]`
-to change an owned vector inside the function. Write `data: &mut u8[]` to borrow and change the
+a name; `=` on an existing name means reassignment. Parameters are fixed by default. Write `mut data: []u8`
+to change an owned vector inside the function. Write `data: &mut []u8` to borrow and change the
 caller's vector instead.
 
 **Try it:** change `mut answer := base` into `answer := base`. The compound assignment should fail.

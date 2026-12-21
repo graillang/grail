@@ -796,7 +796,7 @@ function proveEditCost(count) {
     join(project, 'src/util.grl'),
     `${utilSource(3)}${privateHelper.replace('x + 1', 'x + 2')}`.replace(
       'return x * 2;',
-      'if x == 0 { mut v := u64[]; v.push(x); }\n    return x * 2;',
+      'if x == 0 { mut v := []u64(); v.push(x); }\n    return x * 2;',
     ),
   );
   const widened = build(['--cache', '-o', output], { measure: true });
@@ -964,7 +964,7 @@ const richFunctions = count => {
 fn mk${i}(a: u64, b: u64) -> Rec${i} {
     return Rec${i} { a: a, b: b, name: "r${i}" };
 }
-pub fn work${i}(v: &u64[], k: u64) -> u64 {
+pub fn work${i}(v: &[]u64, k: u64) -> u64 {
     mut total := 0;
     for i in v.len() {
         x := v[i];
@@ -990,7 +990,7 @@ function richProject(count) {
   writeFileSync(join(project, 'src/rich.grl'), richFunctions(count));
   writeFileSync(
     join(project, 'src/main.grl'),
-    `use rich;\n\npub fn main() -> u64 {\n    v := u64[1, 2, 3, 4];\n    println(rich::work5(&v, 5) + rich::work9(&v, 9) + rich::work${count - 1}(&v, 3));\n    return 0;\n}\n`,
+    `use rich;\n\npub fn main() -> u64 {\n    v := []u64[1, 2, 3, 4];\n    println(rich::work5(&v, 5) + rich::work9(&v, 9) + rich::work${count - 1}(&v, 3));\n    return 0;\n}\n`,
   );
 }
 function proveIndependentUnits(count) {
@@ -1028,9 +1028,9 @@ function proveIndependentUnits(count) {
   };
   const cases = [];
   // The line count stays, the label count does not: one more branch in an early body.
-  cases.push(edited('an edit that keeps the line count', 'pub fn work5(v: &u64[], k: u64) -> u64 {\n    mut total := 0;', 'pub fn work5(v: &u64[], k: u64) -> u64 {\n    mut total := 0; if k > 100 { total = 1; }'));
+  cases.push(edited('an edit that keeps the line count', 'pub fn work5(v: &[]u64, k: u64) -> u64 {\n    mut total := 0;', 'pub fn work5(v: &[]u64, k: u64) -> u64 {\n    mut total := 0; if k > 100 { total = 1; }'));
   // Three more lines and a loop: every later body starts three lines further down.
-  cases.push(edited('an edit that adds lines', 'pub fn work9(v: &u64[], k: u64) -> u64 {\n    mut total := 0;', 'pub fn work9(v: &u64[], k: u64) -> u64 {\n    mut total := 0;\n    mut extra := k;\n    while extra > 10 {\n        extra = extra / 2;\n    }\n    total = total.wrap_add(extra);'));
+  cases.push(edited('an edit that adds lines', 'pub fn work9(v: &[]u64, k: u64) -> u64 {\n    mut total := 0;', 'pub fn work9(v: &[]u64, k: u64) -> u64 {\n    mut total := 0;\n    mut extra := k;\n    while extra > 10 {\n        extra = extra / 2;\n    }\n    total = total.wrap_add(extra);'));
   // And the lines go away again: the bodies after it move back up.
   cases.push(edited('an edit that removes lines', '    mut extra := k;\n    while extra > 10 {\n        extra = extra / 2;\n    }\n    total = total.wrap_add(extra);', '    total = total.wrap_add(k);'));
   write(3);
@@ -1447,7 +1447,7 @@ function proveCheckNeedsNoCc() {
   writeFileSync(join(dir, 'bin', 'cc'), '#!/bin/sh\necho "cc was called" >&2\nexit 1\n', { mode: 0o755 });
   const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` };
   const good = join(dir, 'good.grl');
-  writeFileSync(good, 'static T: u64[] = @t();\nfn t() -> u64[] {\n    return u64[1, 2, 3];\n}\nfn main() -> u64 {\n    println(T.len());\n    return 0;\n}\n');
+  writeFileSync(good, 'static T: []u64 = @t();\nfn t() -> []u64 {\n    return []u64[1, 2, 3];\n}\nfn main() -> u64 {\n    println(T.len());\n    return 0;\n}\n');
   const checked = spawnSync(compiler, ['check', good], { cwd: dir, encoding: 'utf8', env, timeout: 600_000 });
   assert.equal(checked.status, 0, `grail check with no working cc: ${checked.stdout}${checked.stderr}`);
   assert.ok(!`${checked.stdout}${checked.stderr}`.includes('cc was called'), 'grail check called cc');

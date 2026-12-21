@@ -100,7 +100,7 @@ In interactive or batch GDB sessions:
 gdb -q -ex "source tools/grail_dbg/pretty.py" target/debug_members
 ```
 
-Decodes `u8[]` / `string` (`"hello debugger" (len=14)`), `T[]` (`u64[len=3] {10, 20, 30}`), and
+Decodes `[]u8` / `string` (`"hello debugger" (len=14)`), `[]T` (`[]u64[len=3] {10, 20, 30}`), and
 Grail enums (`Shape::Square(7)`) safely, guarding against null pointers and corrupt lengths.
 
 ### 6. Live hang / deadlock triage and core dumps

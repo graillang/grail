@@ -18,14 +18,14 @@ use mir;
 //     `!DILocation`, `!DILocalVariable`, `#dbg_declare`)
 
 pub struct EmitResult {
-    pub ir: u8[],
-    pub error: u8[]
+    pub ir: []u8,
+    pub error: []u8
 }
 
 // ---- Byte-Buffer Helpers --------------------------------------------------------------------
 
-fn copy_s(src: &[u8]) -> u8[] {
-    mut out := u8[];
+fn copy_s(src: &[u8]) -> []u8 {
+    mut out := []u8();
     out.reserve(src.len());
     for i in src.len() {
         out.push(src[i]);
@@ -33,19 +33,19 @@ fn copy_s(src: &[u8]) -> u8[] {
     return out;
 }
 
-fn push_s(out: &mut u8[], src: &[u8]) {
+fn push_s(out: &mut []u8, src: &[u8]) {
     for i in src.len() {
         out.push(src[i]);
     }
 }
 
-fn push_u64(out: &mut u8[], v0: u64) {
+fn push_u64(out: &mut []u8, v0: u64) {
     mut v := v0;
     if v == 0 {
         out.push(48);
         return;
     }
-    mut buf := u8[];
+    mut buf := []u8();
     while v > 0 {
         buf.push((48 + (v % 10)).u8());
         v = v / 10;
@@ -57,7 +57,7 @@ fn push_u64(out: &mut u8[], v0: u64) {
     }
 }
 
-fn push_i64(out: &mut u8[], bits: u64) {
+fn push_i64(out: &mut []u8, bits: u64) {
     if (bits >> 63) != 0 {
         out.push(45);
         zero_u64: u64 = 0;
@@ -67,7 +67,7 @@ fn push_i64(out: &mut u8[], bits: u64) {
     }
 }
 
-fn push_hex64(out: &mut u8[], v: u64) {
+fn push_hex64(out: &mut []u8, v: u64) {
     push_s(&mut out, "0x");
     digits := "0123456789ABCDEF".bytes();
     mut shift: u64 = 60;
@@ -78,7 +78,7 @@ fn push_hex64(out: &mut u8[], v: u64) {
     }
 }
 
-fn push_escaped(out: &mut u8[], src: &[u8]) {
+fn push_escaped(out: &mut []u8, src: &[u8]) {
     digits := "0123456789ABCDEF".bytes();
     for i in src.len() {
         b := src[i];
@@ -102,7 +102,7 @@ fn eq_s(a: &[u8], b: &[u8]) -> bool {
 
 // ---- Target Triple & DataLayout -------------------------------------------------------------
 
-pub fn target_triple(target: u64) -> u8[] {
+pub fn target_triple(target: u64) -> []u8 {
     if target == mir::TARGET_LINUX_A64 { return copy_s("aarch64-unknown-linux-gnu"); }
     if target == mir::TARGET_LINUX_RV64 { return copy_s("riscv64-unknown-linux-gnu"); }
     if target == mir::TARGET_WIN_X64 { return copy_s("x86_64-pc-windows-msvc"); }
@@ -112,7 +112,7 @@ pub fn target_triple(target: u64) -> u8[] {
     return copy_s("x86_64-unknown-linux-gnu");
 }
 
-pub fn target_datalayout(target: u64) -> u8[] {
+pub fn target_datalayout(target: u64) -> []u8 {
     if target == mir::TARGET_LINUX_A64 {
         return copy_s("e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32");
     }
@@ -137,19 +137,19 @@ pub fn target_datalayout(target: u64) -> u8[] {
 // ---- Emitter State & Metadata Allocator -----------------------------------------------------
 
 struct EmitCtx {
-    out: u8[],
-    body: u8[],
+    out: []u8,
+    body: []u8,
     // Per-MirType struct logical-field -> LLVM struct element index
-    struct_field_map: u64[][],
+    struct_field_map: [][]u64,
     // Intrinsic declaration set (deduplicated string lines)
-    decls: u8[][],
+    decls: [][]u8,
     // Metadata nodes (indexed by metadata ID = idx + 1; 0 = none)
-    md_nodes: u8[][],
+    md_nodes: [][]u8,
     // Fixed metadata IDs
     md_tbaa_root: u64,
     md_tbaa_char: u64,
     // Maps MirType.tbaa_id -> LLVM TBAA access-tag metadata ID
-    tbaa_tags: u64[],
+    tbaa_tags: []u64,
     // Range & branch-weight metadata IDs
     md_range_bool: u64,
     md_range_char: u64,
@@ -157,7 +157,7 @@ struct EmitCtx {
     md_prof_cold_true: u64,
     // Debug metadata IDs (when m.has_debug)
     md_cu: u64,
-    md_di_files: u64[],
+    md_di_files: []u64,
     md_di_u64: u64,
     md_di_i64: u64,
     md_di_bool: u64,
@@ -198,7 +198,7 @@ fn new_tmp(ctx: &mut EmitCtx) -> u64 {
 // ---- LLVM Type Formatting -------------------------------------------------------------------
 
 // Value-form LLVM type (MT_BOOL -> i1 in SSA registers).
-fn push_llvm_val_ty(out: &mut u8[], tt: &mir::MirTypeTable, tid: u64) {
+fn push_llvm_val_ty(out: &mut []u8, tt: &mir::MirTypeTable, tid: u64) {
     if tid >= tt.items.len() {
         push_s(&mut out, "i64");
         return;
@@ -269,7 +269,7 @@ fn push_llvm_val_ty(out: &mut u8[], tt: &mir::MirTypeTable, tid: u64) {
 }
 
 // Memory-form LLVM type (MT_BOOL -> i8 in memory, struct fields, arrays, globals).
-fn push_llvm_mem_ty(out: &mut u8[], tt: &mir::MirTypeTable, tid: u64) {
+fn push_llvm_mem_ty(out: &mut []u8, tt: &mir::MirTypeTable, tid: u64) {
     if (tid < tt.items.len()) && (tt.items[tid].kind == mir::MT_BOOL) {
         push_s(&mut out, "i8");
         return;
@@ -284,7 +284,7 @@ fn is_float_word_abi(tt: &mir::MirTypeTable, tid: u64) -> bool {
     return (tid < tt.items.len()) && (tt.items[tid].kind == mir::MT_FLOAT);
 }
 
-fn push_llvm_abi_ty(out: &mut u8[], tt: &mir::MirTypeTable, tid: u64) {
+fn push_llvm_abi_ty(out: &mut []u8, tt: &mir::MirTypeTable, tid: u64) {
     if is_float_word_abi(&tt, tid) {
         push_s(out, "i64");
     } else {
@@ -495,12 +495,12 @@ fn push_tbaa(ctx: &mut EmitCtx, tbaa_id: u64) {
 
 fn emit_struct_types(ctx: &mut EmitCtx, m: &mir::MirModule) {
     n := m.types.items.len();
-    for _ in n { ctx.struct_field_map.push(u64[]); }
+    for _ in n { ctx.struct_field_map.push([]u64()); }
     for tid in n {
         t := &m.types.items[tid];
         if t.kind != mir::MT_STRUCT { continue; }
         nf := t.fields.len();
-        mut lmap := u64[];
+        mut lmap := []u64();
         for _ in nf { lmap.push(0); }
 
         push_s(&mut ctx.out, "%struct.");
@@ -547,7 +547,7 @@ fn emit_struct_types(ctx: &mut EmitCtx, m: &mir::MirModule) {
 
 // ---- Globals --------------------------------------------------------------------------------
 
-fn emit_reloc_global_init(out: &mut u8[], g: &mir::MirGlobal) {
+fn emit_reloc_global_init(out: &mut []u8, g: &mir::MirGlobal) {
     // Emit a packed struct `<{ [K x i8] c"...", ptr @sym, ... }>` covering init_bytes + 8-byte relocs.
     // Relocations are sorted by ascending offset (8-byte pointer entries).
     mut total := g.init_bytes.len();
@@ -556,7 +556,7 @@ fn emit_reloc_global_init(out: &mut u8[], g: &mir::MirGlobal) {
         if end_r > total { total = end_r; }
     }
     // Insertion sort relocation indices by offset
-    mut order := u64[];
+    mut order := []u64();
     for ri in g.relocs.len() { order.push(ri); }
     for i in order.len() {
         mut j := i;
@@ -576,7 +576,7 @@ fn emit_reloc_global_init(out: &mut u8[], g: &mir::MirGlobal) {
         if r.offset > cur {
             if fields > 0 { push_s(&mut ty_s, ", "); push_s(&mut val_s, ", "); }
             seg_len := r.offset - cur;
-            mut seg := u8[];
+            mut seg := []u8();
             for k in seg_len {
                 if (cur + k) < g.init_bytes.len() { seg.push(g.init_bytes[cur + k]); } else { seg.push(0); }
             }
@@ -604,7 +604,7 @@ fn emit_reloc_global_init(out: &mut u8[], g: &mir::MirGlobal) {
     if cur < total {
         if fields > 0 { push_s(&mut ty_s, ", "); push_s(&mut val_s, ", "); }
         seg_len := total - cur;
-        mut seg := u8[];
+        mut seg := []u8();
         for k in seg_len {
             if (cur + k) < g.init_bytes.len() { seg.push(g.init_bytes[cur + k]); } else { seg.push(0); }
         }
@@ -680,17 +680,17 @@ fn emit_globals(ctx: &mut EmitCtx, m: &mir::MirModule) {
 
 // ---- Value / Block Formatting ---------------------------------------------------------------
 
-fn push_val(out: &mut u8[], vid: u64) {
+fn push_val(out: &mut []u8, vid: u64) {
     push_s(&mut out, "%v");
     push_u64(&mut out, vid);
 }
 
-fn push_block_entry(out: &mut u8[], bb: u64) {
+fn push_block_entry(out: &mut []u8, bb: u64) {
     push_s(&mut out, "bb");
     push_u64(&mut out, bb);
 }
 
-fn push_block_exit(out: &mut u8[], bb: u64, splits: u64) {
+fn push_block_exit(out: &mut []u8, bb: u64, splits: u64) {
     push_s(&mut out, "bb");
     push_u64(&mut out, bb);
     if splits > 0 {
@@ -703,7 +703,7 @@ fn is_inline_check_op(op: u64) -> bool {
     return (op == mir::OP_BOUNDS_CHECK) || (op == mir::OP_ZERO_CHECK) || (op == mir::OP_OVERFLOW_CHECK);
 }
 
-fn push_ordering(out: &mut u8[], flags: u64) {
+fn push_ordering(out: &mut []u8, flags: u64) {
     ord := flags & 7;
     if ord == mir::ORD_RELAXED { push_s(&mut out, "monotonic"); }
     else if ord == mir::ORD_ACQUIRE { push_s(&mut out, "acquire"); }
@@ -712,7 +712,7 @@ fn push_ordering(out: &mut u8[], flags: u64) {
     else { push_s(&mut out, "seq_cst"); }
 }
 
-fn push_icmp_pred(out: &mut u8[], cc: u64, signed: bool) {
+fn push_icmp_pred(out: &mut []u8, cc: u64, signed: bool) {
     if cc == mir::CC_EQ { push_s(&mut out, "eq"); return; }
     if cc == mir::CC_NE { push_s(&mut out, "ne"); return; }
     if signed {
@@ -728,7 +728,7 @@ fn push_icmp_pred(out: &mut u8[], cc: u64, signed: bool) {
     }
 }
 
-fn push_fcmp_pred(out: &mut u8[], fcc: u64) {
+fn push_fcmp_pred(out: &mut []u8, fcc: u64) {
     if fcc == mir::FCC_OEQ { push_s(&mut out, "oeq"); }
     else if fcc == mir::FCC_ONE { push_s(&mut out, "one"); }
     else if fcc == mir::FCC_OLT { push_s(&mut out, "olt"); }
@@ -745,7 +745,7 @@ fn push_fcmp_pred(out: &mut u8[], fcc: u64) {
     else { push_s(&mut out, "uge"); }
 }
 
-fn push_param_attrs(out: &mut u8[], tt: &mir::MirTypeTable, tid: u64, attrs: u64) {
+fn push_param_attrs(out: &mut []u8, tt: &mir::MirTypeTable, tid: u64, attrs: u64) {
     if (attrs & mir::PATTR_NOUNDEF) != 0 { push_s(&mut out, " noundef"); }
     if (tid < tt.items.len()) && (tt.items[tid].kind == mir::MT_PTR) {
         if (attrs & mir::PATTR_NOALIAS) != 0 { push_s(&mut out, " noalias"); }
@@ -836,7 +836,7 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
 
     // Precompute check-split counts per block so OP_PHI predecessor labels always match LLVM CFG!
     nb := f.blocks.len();
-    mut block_splits := u64[];
+    mut block_splits := []u64();
     for bi in nb {
         mut cnt: u64 = 0;
         for k in f.blocks[bi].insts.len() {
@@ -1161,7 +1161,7 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
             // Bit intrinsics: clz, ctz, popcnt, bswap
             if (op >= mir::OP_CLZ) && (op <= mir::OP_BSWAP) {
                 bits := tt.items[ty].bits;
-                mut iname := u8[];
+                mut iname := []u8();
                 mut decl := copy_s("declare i");
                 push_u64(&mut decl, bits);
                 if op == mir::OP_CLZ {
@@ -1207,7 +1207,7 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
                 is_f32 := tt.items[ty].bits == 32;
                 ft := if is_f32 { copy_s("float") } else { copy_s("double") };
                 fsuf := if is_f32 { copy_s("f32") } else { copy_s("f64") };
-                mut iname := u8[];
+                mut iname := []u8();
                 mut is_bin := false;
                 if op == mir::OP_FSQRT { iname = copy_s("@llvm.sqrt."); }
                 else if op == mir::OP_FABS { iname = copy_s("@llvm.fabs."); }
@@ -1797,8 +1797,8 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
                 for si in inst.sym.len() {
                     if inst.sym[si] == 124 { sep = si; break; }
                 }
-                mut asm_s := u8[];
-                mut con_s := u8[];
+                mut asm_s := []u8();
+                mut con_s := []u8();
                 for si in sep { asm_s.push(inst.sym[si]); }
                 if sep < inst.sym.len() {
                     mut si := sep + 1;
@@ -1830,7 +1830,7 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
                 res_float := is_float_word_abi(&tt, ty);
                 // Grail's internal convention passes floats as GPR words too: convert each float
                 // argument to an i64 word (f32 zero-extended) before the call.
-                mut arg_conv := u64[];
+                mut arg_conv := []u64();
                 for ai in inst.args.len() {
                     av := inst.args[ai];
                     aty := f.insts[av - 1].ty;
@@ -2148,20 +2148,20 @@ fn emit_func(ctx: &mut EmitCtx, m: &mir::MirModule, f: &mir::MirFunc, func_attr_
 
 pub fn emit_module(m: &mir::MirModule, cpu: &[u8]) -> EmitResult {
     mut ctx := EmitCtx {
-        out: u8[],
-        body: u8[],
-        struct_field_map: u64[][],
-        decls: u8[][],
-        md_nodes: u8[][],
+        out: []u8(),
+        body: []u8(),
+        struct_field_map: [][]u64(),
+        decls: [][]u8(),
+        md_nodes: [][]u8(),
         md_tbaa_root: 0,
         md_tbaa_char: 0,
-        tbaa_tags: u64[],
+        tbaa_tags: []u64(),
         md_range_bool: 0,
         md_range_char: 0,
         md_prof_likely_true: 0,
         md_prof_cold_true: 0,
         md_cu: 0,
-        md_di_files: u64[],
+        md_di_files: []u64(),
         md_di_u64: 0,
         md_di_i64: 0,
         md_di_bool: 0,
@@ -2190,7 +2190,7 @@ pub fn emit_module(m: &mir::MirModule, cpu: &[u8]) -> EmitResult {
     emit_globals(&mut ctx, &m);
 
     // Emit functions into `ctx.body` (collecting per-function attribute groups & intrinsic decls)
-    mut extra_attr_groups := u8[][];
+    mut extra_attr_groups := [][]u8();
     for fi in m.funcs.len() {
         f := &m.funcs[fi];
         mut ag: u64 = 0;
@@ -2287,5 +2287,5 @@ pub fn emit_module(m: &mir::MirModule, cpu: &[u8]) -> EmitResult {
         }
     }
 
-    return EmitResult { ir: ctx.out, error: u8[] };
+    return EmitResult { ir: ctx.out, error: []u8() };
 }

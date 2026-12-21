@@ -80,19 +80,19 @@ invariant, and expose constructors and accessors; make a field `pub` only on pla
 ```grl
 // Before: any caller can break `bytes.len() <= limit`.
 pub struct Buffer {
-    pub bytes: u8[],
+    pub bytes: []u8,
     pub limit: u64
 }
 
 // After
 pub struct Buffer {
-    bytes: u8[],
+    bytes: []u8,
     limit: u64
 }
 
 impl Buffer {
     pub fn new(limit: u64) -> Buffer {
-        Buffer { bytes: u8[]::with_capacity(limit), limit }
+        Buffer { bytes: []u8::with_capacity(limit), limit }
     }
 
     pub fn len(&self) -> u64 {
@@ -230,13 +230,13 @@ must still wait goes in `task::shield(ms, f)`.
 ## Ownership, borrows and places
 
 - **Live.** Take the weakest access that works: `&T` to read, `&mut T` to change, `T` only to
-  consume or store. Take `&[T]` rather than `&T[]` when any contiguous run will do, `&str` for text
+  consume or store. Take `&[T]` rather than `&[]T` when any contiguous run will do, `&str` for text
   and `&[u8]` for bytes.
 - **Live.** Copies are spelled: `.copy()` duplicates bytes and vectors, `.clone()` a `Clone` value.
   Restructure rather than clone to satisfy the borrow checker. `$derive(Clone)` deep-copies records
   holding vectors, strings, options and maps.
 - **Live.** A loan ends on every path that cannot reach its holder again, so the owner is usable on
-  the other branch: `if let Some(v) = map.get_mut(&k) { return v; }` may be followed by an insert.
+  the other branch: `if Some(v) := map.get_mut(&k) { return v; }` may be followed by an insert.
 - **Live.** Bind a reference to a place you use repeatedly (`slot := &self.slots[i];`) instead of
   indexing again.
 - **Live.** Give record fields declared defaults (`height: u32 = 0`) rather than repeating zeros at
@@ -286,7 +286,7 @@ fn write_once(file: fs::File, data: &[u8]) -> fs::Error!() {
 - **Live.** A callback parameter is called directly, an `FnMut` one too: no `mut call := f;`.
 
 ```grl
-fn sum_by<F: Fn(u64) -> u64>(xs: &u64[], f: F) -> u64 {
+fn sum_by<F: Fn(u64) -> u64>(xs: &[]u64, f: F) -> u64 {
     mut total := 0;
     for x in xs {
         total += f(x.*);
@@ -294,7 +294,7 @@ fn sum_by<F: Fn(u64) -> u64>(xs: &u64[], f: F) -> u64 {
     total
 }
 
-fn count_where<F: FnMut(u64) -> bool>(xs: &u64[], pred: F) -> u64 {
+fn count_where<F: FnMut(u64) -> bool>(xs: &[]u64, pred: F) -> u64 {
     mut n := 0;
     for x in xs {
         if pred(x.*) {
@@ -348,7 +348,7 @@ fn area_of(s: &dyn Shape) -> u64 {
     s.area()
 }
 
-mut boxed := (^dyn Shape)[];
+mut boxed := []^dyn Shape();
 boxed.push(^Square { side: 4 }); // the one allocation, visible
 ```
 
@@ -395,7 +395,7 @@ boxed.push(^Square { side: 4 }); // the one allocation, visible
 
 ## Allocation and capacity
 
-- **Live.** Reserve when you know the size: `T[]::with_capacity(n)`, `v.reserve(n)`. Use
+- **Live.** Reserve when you know the size: `[]T::with_capacity(n)`, `v.reserve(n)`. Use
   `v.try_reserve(n)` when running out is a result the caller handles, and `v.push_within(x)` to
   append only within the current capacity (`use vecs;`).
 - **Live.** Reuse buffers in loops (`clear()` keeps capacity) and write into an existing buffer
@@ -462,7 +462,7 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 
 ## Text and bytes
 
-- **Live.** Text is `&str` (borrowed) and `string` (owned); bytes are `&[u8]` and `u8[]`. Take
+- **Live.** Text is `&str` (borrowed) and `string` (owned); bytes are `&[u8]` and `[]u8`. Take
   `&str` for text and `&[u8]` for bytes. Validate bytes once where they enter the program.
 - **Live.** `"..."` is a static `&str`, `b"..."` a static `&[u8]`, `f"..."` an owned `string`.
 - **Live.** Text has byte lengths and byte offsets, never an integer character index; walk
@@ -480,7 +480,7 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   storage); both report `Utf8Error { valid_up_to, error_len }`.
 - **Live.** Only `f"..."` reads bindings; in `println` and `write_fmt`, pass values to
   `{}`. Bytes never go into text under a plain `{}`: write `{b:?}` (escaped), `{b:x}` (hex) or
-  `{b.to_text_lossy()}`. `u8[]` targets and `println` to stdout take raw bytes.
+  `{b.to_text_lossy()}`. `[]u8` targets and `println` to stdout take raw bytes.
 - **Live.** `s += t` appends text to an owned `string` (the same as `s.append(t)`).
 - **Live.** Library functions take `&str` where the data is text (split/find/join on text, JSON
   keys, environment variable names) and `&[u8]` where it is bytes or an OS path; a `&str` passes
@@ -495,15 +495,14 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   breaks them. Declare `$non_exhaustive pub enum` when it is meant to grow; other packages then
   need a `_` arm, even inside nested patterns, and its own package still lists every variant.
 - **Live.** Patterns nest: literals, ranges and variants inside a payload (`Some(0) =>`,
-  `.Parsed(.Int(1..=9)) =>`), and tuples inside them (`while let Some((key, value)) = pairs.pop()`).
+  `.Parsed(.Int(1..=9)) =>`), and tuples inside them (`while Some((key, value)) := pairs.pop()`).
   An or-pattern binds a name that every alternative binds at one type (`.Add(n) | .Sub(n) => n`).
 - **Live.** Write `.Variant` when the type is known, arm bodies as expressions (`Some(v) => v,`)
   and braces only for statements. Join alternatives (`.A | .B =>`) and use ranges (`0..=9 =>`).
-- **Live.** `if let` for one interesting case, `let ... else` for an unpacking guard, `while let`
-  to drain, `match` for two cases or more. `match &x` inspects without moving. A missed `if let` or
-  `let ... else` leaves its value with its owner, so the `else` branch may still use or return it.
-- **Live.** Chain tests instead of nesting them: `if let Some(v) = map.get(&k) && v.ready && let
-  Some(job) = v.next() { .. }`. Each match commits left to right and its bindings reach the rest of
+- **Live.** `if Pat :=` for one interesting case, `Pat := expr else` for an unpacking guard, `while Pat :=`
+  to drain, `match` for two cases or more. `match &x` inspects without moving. A missed `if Pat :=` or
+  `Pat := expr else` leaves its value with its owner, so the `else` branch may still use or return it.
+- **Live.** Chain tests instead of nesting them: `if Some(v) := map.get(&k) && v.ready && Some(job) := v.next() { .. }`. Each match commits left to right and its bindings reach the rest of
   the chain and the body.
 - **Live.** A name in a pattern binds; it does not compare with a constant of that name. Match a
   constant's value with a literal or an `if` (`if code == DIR { .. }`).
@@ -531,9 +530,8 @@ match self {
   value, and parts it does not bind drop at the arm's end. `_` leaves the value with its owner, so
   it cannot stand for a failure or a linear value (E6200/E6202): name that arm
   (`e: io::Error => ..`).
-- **Live.** Through a reference there are no binding keywords. `match &mut x` (and `if let`, `let
-  .. else`, `while let` on `&mut x`) borrows every payload exclusively, a number too, so
-  `match &mut shape { .Circle(c) => c.r = 2.0, .. }` and `if let Some(n) = &mut count { n.* += 1; }`
+- **Live.** Through a reference there are no binding keywords. `match &mut x` (and `if Pat :=`, `Pat := expr else`, `while Pat :=` on `&mut x`) borrows every payload exclusively, a number too, so
+  `match &mut shape { .Circle(c) => c.r = 2.0, .. }` and `if Some(n) := &mut count { n.* += 1; }`
   update in place. `match &x` copies a plain-value payload (number, `bool`, `char`, typed enum, raw
   pointer) and borrows every other payload shared. A record pattern's fields follow the same rule.
   Match by value to move a payload out.

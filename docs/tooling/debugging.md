@@ -21,7 +21,7 @@ as something it is not:
 | `u64`, `i64`, `f64`, `bool`, `char` | a scalar in a frame slot | `print total` |
 | a record `Point{x, y}` | a *pointer* to its 8-byte fields | `print *p`, `print p->x` |
 | an enum `Shape` | a *pointer* to `{tag, payload}`; the tag's type is an enumeration | `print *s` → `{tag = Square, payload = 7}` |
-| `string`, `u8[]`, `T[]` | a *pointer* to `{data, len, cap}` | `print *values`, `print *values->data@values->len` |
+| `string`, `[]u8`, `[]T` | a *pointer* to `{data, len, cap}` | `print *values`, `print *values->data@values->len` |
 | `&T`, `&mut T` | a pointer | `print *r` |
 | an `extern "C"` record | its C layout, inline | `print *pt` |
 

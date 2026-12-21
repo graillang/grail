@@ -1,7 +1,7 @@
 # Bytes and text
 
-`u8[]` creates an empty owned growable byte sequence; `u8[10, 20, 30]` initializes one directly,
-and `u8[0; n]` makes `n` copies of one byte (a value above 255 stops the program).
+`[]u8` creates an empty owned growable byte sequence; `[]u8[10, 20, 30]` initializes one directly,
+and `[]u8[0; n]` makes `n` copies of one byte (a value above 255 stops the program).
 `data.push(byte)` appends a byte, `data.pop()` takes the last byte off as an option (`data.pop().expect("reason")` when there must be one), and `data.len()` reports its
 length. Read an individual byte with `data[index]`.
 
@@ -11,12 +11,12 @@ length. Read an individual byte with `data[index]`.
 `&str`: valid UTF-8 stored in the program, borrowed for the whole run (`&static str`), and never an
 allocation: binding it (`s := "abc"`), calling a method on it (`"abc".len()`) or passing it as a
 `&str` copies nothing. Where the declared type asks for an owned `string` — `name: string = "x"`, a
-`string` parameter, a `-> string` return or a `string[...]` element — the literal is copied into one,
+`string` parameter, a `-> string` return or a `[]string[...]` element — the literal is copied into one,
 which the type makes visible (and `$no_alloc` refuses). `b"hello"` is the same bytes as a `&[u8]`. An owned, growable `string` is made on purpose:
 `"hello".to_string()`, `string::new()`, or a format string `f"id={id}"`, which interpolates the
 expressions in braces (`{{` and `}}` are literal braces). Borrowing a `string` gives a `&str`, and
 `.bytes()` views either as `&[u8]`. A `string` is text, not a byte buffer: `mut s := "x".to_string()`
-makes the binding reassignable and appendable, not the bytes writable, as in Rust. Copy it to edit bytes — `mut b: u8[] = s.copy()` — and write through the vector. `.text()` converts borrowed bytes into owned text.
+makes the binding reassignable and appendable, not the bytes writable, as in Rust. Copy it to edit bytes — `mut b: []u8 = s.copy()` — and write through the vector. `.text()` converts borrowed bytes into owned text.
 Text length is measured in **bytes**, not Unicode characters or grapheme clusters.
 Text has no integer subscript, because a position could mean a byte, a character or a grapheme:
 read a byte with `s.bytes()[i]` or walk characters with `s.chars()`. A range of byte offsets,
@@ -58,7 +58,7 @@ A function that changes bytes takes `&mut [u8]`, and its caller writes `&mut dat
 
 ## Working with text
 
-Text values (`string`, `u8[]` and string literals) compare by content with `==` and `<`, join with
+Text values (`string`, `[]u8` and string literals) compare by content with `==` and `<`, join with
 `+`, and answer methods for everyday work: `contains`, `starts_with`, `ends_with`, `replace`,
 `to_upper`, `to_lower`, `is_empty` and `chars`. The rest are `strings` methods on the same text (`use
 strings;`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines`, `split_whitespace`,
@@ -70,7 +70,7 @@ view are all byte text, so `bytes.find(x)`, `text.find(x)` and `bytes[..].find(x
 {{example:text-methods}}
 
 Bytes become text at one checked gate. `strings::validate(bytes)` lends them back as a `&str` with
-no copy, and `bytes.decode_utf8()` turns an owned `u8[]` into a `string` that keeps the same
+no copy, and `bytes.decode_utf8()` turns an owned `[]u8` into a `string` that keeps the same
 storage. Either reports a `strings::Utf8Error`: `valid_up_to` bytes are text, then `error_len` bytes
 are one ill-formed sequence, or `error_len` is 0 when the input stops partway through a character
 (so a reader can wait for more). `decode` hands the bytes back with the error.
@@ -101,7 +101,7 @@ braces by mistake; one whose braces name nothing (`println("{json}")`) is just t
 Text sinks only ever receive text. Formatting into a `string` - an f-string, `format`, or
 `write_fmt` on a `string` - refuses a byte argument under a plain `{}`, because bytes are not text:
 choose `{b:x}` (two hex digits per byte), `{b:?}` (printable ASCII as it is, other bytes as `\xNN`),
-or `{b.to_text_lossy()}`. Byte sinks - `write_fmt` on a `u8[]`, and `println`/`print`, which write
+or `{b.to_text_lossy()}`. Byte sinks - `write_fmt` on a `[]u8`, and `println`/`print`, which write
 bytes to standard output - take the raw bytes under `{}`, and `{:x}`/`{:?}` work there too.
 
 **Try it:** print `clean.len()` and `line.len()` to see what `trim` removed.
@@ -120,7 +120,7 @@ characters rather than bytes.
 `text.char_indices()` (`strings::CharIndices<a>`) of `(u64, char)` pairs, the number being the
 byte offset each character starts at. Both implement `iter::Iterator`, so they chain with `map`,
 `filter`, `take`, `count` and `collect` without allocating, like any other
-iterator: `text.chars().collect()` is the `char[]` when a vector is more convenient.
+iterator: `text.chars().collect()` is the `[]char` when a vector is more convenient.
 `text.is_char_boundary(i)` answers whether an offset starts a character, and
 `text.slice_chars(lo, hi)` cuts at two of them: an offset that is not a boundary stops the
 program with a runtime error naming the call site, rather than handing back half a character.

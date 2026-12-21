@@ -3,14 +3,14 @@
 Declare a type parameter directly: `fn identity<T>(value:T)->T`. Uppercase generic names are
 types. Lifetime names are lowercase, appear inside reference types such as `&a [u8]`, and are
 inferred from the signature; they are never listed in `<...>`. Concrete arguments are ordinary
-types, such as `u64`, `u8[]`, or `u8[][]`.
+types, such as `u64`, `[]u8`, or `[][]u8`.
 
 Interface bounds can use an imported name:
 
 ```grl
 use order::Ord;
 
-fn sort<T: Ord>(items: T[])
+fn sort<T: Ord>(items: []T)
 ```
 
 Without the import, the same bound is written `T: order::Ord`. A `use module::Name;` declaration
@@ -59,7 +59,7 @@ An object-safe `dyn Shape` satisfies `Shape` behind a reference. For `show<T: Sh
 `s` use the object's method table. An unrelated bound is an error at the call.
 
 Recursive calls can forward or permute parameters. A cycle that wraps a parameter in a larger
-type, such as `f<T>` calling `f<T[]>`, would require unbounded specialization. It is rejected even
+type, such as `f<T>` calling `f<[]T>`, would require unbounded specialization. It is rejected even
 across functions and even when unused (E6117). Forward value parameters unchanged on a cycle or
 pass a constant independent of the parameter. Acyclic calls can still construct larger arguments.
 
@@ -103,7 +103,7 @@ methods too. List several with `+`: `interface Store: Read + Write`.
 ## Generic interface methods
 
 An interface method can have type parameters of its own, after `Self`:
-`fn wrap<U>(&self, u: U) -> U[];`. Each implementation writes the same parameters, and each
+`fn wrap<U>(&self, u: U) -> []U;`. Each implementation writes the same parameters, and each
 call is compiled for the types it uses. As in Rust, such a method has no single entry in a `dyn`
 vtable, so an interface with one cannot be used as `dyn`.
 
@@ -183,17 +183,17 @@ impl Source for Counter {
     fn pull(&mut self) -> u64? { ... }
 }
 
-fn drain<T: Source>(src: &mut T) -> T::Item[] {
-    mut out := T::Item[];
-    while let Some(x) = src.pull() {
+fn drain<T: Source>(src: &mut T) -> []T::Item {
+    mut out := []T::Item();
+    while Some(x) := src.pull() {
         out.push(x);
     }
     return out;
 }
 ```
 
-`drain(&mut counter)` returns a `u64[]`; the same function drains a source of strings into a
-`string[]`. Inside a generic body `T::Item` is as opaque as `T` itself, unless the interface bounds
+`drain(&mut counter)` returns a `[]u64`; the same function drains a source of strings into a
+`[]string`. Inside a generic body `T::Item` is as opaque as `T` itself, unless the interface bounds
 it - `type Item: order::Ord;` lets generic code compare items with `<` - or the function pins it:
 `fn total<I: iter::Iterator<Item = u64>>(it: &mut I) -> u64` sees `I::Item` as `u64`, and a call
 with another item type is refused. An interface object names its associated types the same way,
@@ -207,7 +207,7 @@ holds a value of any type that implements `Shape`, and a method called on it run
 implementation (Rust's `Box<dyn Trait>`).
 
 ```grl
-mut shapes := (^dyn Shape)[];
+mut shapes := []^dyn Shape();
 shapes.push(^Square { side: 2 });
 shapes.push(^Circle { r: 1, label: "c" });
 for s in &shapes {
@@ -243,7 +243,7 @@ println("{}", area_of(&q)); // 9
 grow_twice(&mut q); // the mutation reaches q
 println("{}", q.side); // 5
 
-mut shapes := (&dyn Shape)[];
+mut shapes := []&dyn Shape();
 shapes.push(&q); // a vector of borrowed objects
 for i in shapes.len() {
     println("{}", shapes[i].area());
