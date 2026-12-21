@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **P6 — 3-target bootstrap reseed (`x86_64`, `aarch64`, `riscv64`) & final contract restoration**:
+  - Re-enabled `ensures result <= self.len()` on `bytes::find_byte` in `lib/bytes.grl` (unlocked by the P4 prover fix once staged).
+  - Reseeded `compiler/bootstrap/{native,aarch64,riscv64}.s.zst` and `compiler/bootstrap/manifest.json` from `13f4b267b` via `tools/reseed.sh`, with all three targets proving byte-for-byte direct self-hosting and assembly identity, and verified 1-step builds and the full verification gate directly from the checked-in seed.
+
 - **P5 — Surface syntax unification: prefix `[]T` vectors, removal of `let` keyword, and deletion of duplicated legacy syntax**:
   - **Prefix vector syntax (`[]T`)**: Unified sequence types so fixed arrays (`[N]T`), slices (`&[T]` / `&mut [T]`), maps (`[K: V]`), and owned vectors (`[]T`) all compose prefix-first (`[][]u8`, `[][4]f32`, `[4][]f32`, `[]^dyn Shape`), eliminating the `[N]T[]` ambiguity and parenthesized element types (`([4]f32)[]`, `(^dyn Shape)[]`). Optional vectors group explicitly as `([]T)?` and vectors of optionals as `[](T?)` (`[]T?` is rejected). Empty vectors are `[]T()` (or `[]` with an expected type), typed literals are `[]T[a, b, c]` / `[]T[v; n]`, and capacity constructors are `[]T::with_capacity(n)`.
   - **Removal of the `let` keyword**: Pattern conditions and diverging pattern guards now use `:=` directly (`if Pat := expr`, `&& Pat := expr`, `while Pat := expr`, `Pat := expr else { ... };`). `let` is no longer a keyword and may be used as an ordinary identifier (`let := 42;`); legacy `if let` / `while let` / `let ... else` forms emit migration diagnostics.
