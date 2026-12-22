@@ -256,6 +256,11 @@ def classify_typed_arms(arms):
         err_idxs = [i for i, sc in enumerate(scores) if sc > 0]
         if len(ok_idxs) == 1 and len(err_idxs) == len(arms) - 1:
             return ["Ok" if i == ok_idxs[0] else "ErrTyped" for i in range(len(arms))]
+        # Union where exactly 1 arm is clearly a non-error primitive/value (score <= -2),
+        # at least 1 arm is clearly an error (score >= 4), and all other arms are neutral (>= 0).
+        strong_ok = [i for i, sc in enumerate(scores) if sc <= -2]
+        if len(strong_ok) == 1 and max(scores) >= 4 and all(scores[i] >= 0 for i in range(len(arms)) if i != strong_ok[0]):
+            return ["Ok" if i == strong_ok[0] else "ErrTyped" for i in range(len(arms))]
         return None
     return None
 
@@ -520,6 +525,11 @@ def self_test():
             "s4_single_err_with_wildcard",
             'match dir.open("..") {\n    _: authority::Error => { denied = 1; },\n    _ => {}\n}\n',
             'match dir.open("..") {\n    Err(_) => { denied = 1; },\n    _ => {}\n}\n',
+        ),
+        (
+            "s4_union_named_plus_neutral_err",
+            "fn f() { match r { _: Limit => 0, e: fs::Error => 1, _: u64 => 2 } }\n",
+            "fn f() { match r { Err(_: Limit) => 0, Err(e: fs::Error) => 1, Ok(_) => 2 } }\n",
         ),
         (
             "s4_ambiguous_not_guessed",
