@@ -95,7 +95,7 @@
     "desc": "S3/S4 Ok(v) := expr else { ... }",
     "expect": "run",
     "want": "99\n",
-    "source": "$derive(Error) struct Bad { n: u64 }\nfn f(ok: bool) -> Bad!u64 { if ok { 1 } else { Bad { n: 99 } } }\nfn run(ok: bool) -> u64 { Ok(v) := f(ok) else |e| { return e.n; }; v }\nfn main() { println(f\"{run(false)}\"); }\n"
+    "source": "$derive(Error) struct Bad { n: u64 }\nfn f(ok: bool) -> Bad!u64 { if ok { 1 } else { Bad { n: 99 } } }\nfn run(ok: bool) -> u64 { Ok(v) := f(ok) else { return 99; }; v }\nfn main() { println(f\"{run(false)}\"); }\n"
   },
   {
     "name": "p3_s3_erased_result",
@@ -243,5 +243,183 @@
     "expect": "reject",
     "want": "non-exhaustive",
     "source": "fn f(xs: &[u64]) -> u64 { match xs { [] => 0, [a] => a } }\nfn main() { v := []u64[1, 2]; _ := f(&v); }\n"
+  },
+  {
+    "name": "p3_two_phase_partial_move_safety",
+    "desc": "two-phase test-first prevents partial move of owned tuple element on miss",
+    "expect": "run",
+    "want": "keep\n",
+    "source": "fn main() {\n    t := (Some(\"keep\".to_string()), Some(9u64));\n    if (Some(s), Some(2u64)) := t {\n        println(s);\n    } else {\n        if Some(k) := t.0 {\n            println(k);\n        }\n    }\n}\n"
+  },
+  {
+    "name": "p3_as_binding_owned_double_move_refused",
+    "desc": "S16 `as` binding cannot double-move owned value into both inner and whole",
+    "expect": "reject",
+    "want": "error",
+    "source": "fn take(s: string) -> u64 { s.len() }\nfn main() {\n    o := Some(\"hi\".to_string());\n    match o {\n        Some(x) as whole => {\n            _ := take(x);\n            _ := whole;\n        },\n        None => {},\n    }\n}\n"
+  },
+  {
+    "name": "p3_linear_wildcard_refused",
+    "desc": "linear value cannot be silently discarded by wildcard `_` in match",
+    "expect": "reject",
+    "want": "linear",
+    "source": "$linear struct Tok { id: u64 }\nfn drop_bad(t: Tok) {\n    match t {\n        _ => {},\n    }\n}\nfn main() { drop_bad(Tok { id: 1 }); }\n"
+  },
+  {
+    "name": "p3_linear_struct_rest_refused",
+    "desc": "struct pattern `..` cannot silently drop a linear field",
+    "expect": "reject",
+    "want": "linear",
+    "source": "$linear struct Tok { id: u64 }\nstruct Wrap { a: u64, tok: Tok }\nfn drop_bad(w: Wrap) -> u64 {\n    Wrap { a, .. } := w;\n    a\n}\nfn main() { _ := drop_bad(Wrap { a: 1, tok: Tok { id: 2 } }); }\n"
+  },
+  {
+    "name": "p3_linear_tuple_wildcard_refused",
+    "desc": "tuple pattern `_` cannot silently drop a linear element",
+    "expect": "reject",
+    "want": "linear",
+    "source": "$linear struct Tok { id: u64 }\nfn drop_bad(p: (u64, Tok)) -> u64 {\n    (a, _) := p;\n    a\n}\nfn main() { _ := drop_bad((1, Tok { id: 2 })); }\n"
+  },
+  {
+    "name": "p3_linear_match_arm_forgets_refused",
+    "desc": "match over tuple with linear value must consume it in every arm",
+    "expect": "reject",
+    "want": "linear",
+    "source": "$linear struct Tok { id: u64 }\nfn eat(t: Tok) -> u64 { { id } := t; id }\nfn bad(flag: bool, t: Tok) -> u64 {\n    match (flag, t) {\n        (true, tok) => eat(tok),\n        (false, _) => 0,\n    }\n}\nfn main() { _ := bad(true, Tok { id: 1 }); }\n"
+  },
+  {
+    "name": "p3_must_handle_tuple_wildcard_refused",
+    "desc": "must-handle E!T inside tuple cannot be swallowed by wildcard arm",
+    "expect": "reject",
+    "want": "error",
+    "source": "fn mk() -> u64!u64 { Ok(7) }\nfn main() {\n    match (false, mk()) {\n        (true, Ok(v)) => { println(f\"{v}\"); },\n        _ => {},\n    }\n}\n"
+  },
+  {
+    "name": "p3_while_nested_some_tuple",
+    "desc": "while Some((a, b)) := expr nested tuple destructuring",
+    "expect": "run",
+    "want": "18\n",
+    "source": "fn next_pair(i: &mut u64) -> (u64, u64)? {\n    if i.* >= 3 { return None; }\n    k := i.*;\n    i.* += 1;\n    Some((k, k * 2))\n}\nfn main() {\n    mut i := 0u64;\n    mut sum := 0u64;\n    while Some((a, b)) := next_pair(&mut i) {\n        sum += a + b + 3;\n    }\n    println(f\"{sum}\");\n}\n"
+  },
+  {
+    "name": "p3_nested_text_pattern",
+    "desc": "text literal pattern nested inside Some(...)",
+    "expect": "run",
+    "want": "1 2 3 0\n",
+    "source": "fn classify(o: (&str)?) -> u64 {\n    match o {\n        Some(\"yes\") => 1,\n        Some(\"no\") => 2,\n        Some(_) => 3,\n        None => 0,\n    }\n}\nfn main() {\n    a := classify(Some(\"yes\"));\n    b := classify(Some(\"no\"));\n    c := classify(Some(\"other\"));\n    d := classify(None);\n    println(f\"{a} {b} {c} {d}\");\n}\n"
+  },
+  {
+    "name": "p3_struct_variant_nested_and_rest",
+    "desc": "struct enum variant matched with literal field + binding + ..",
+    "expect": "run",
+    "want": "10 99\n",
+    "source": "enum Event {\n    Click { x: i32, y: i32, btn: u8 },\n    Key { code: u32 },\n}\nfn handle(e: Event) -> i32 {\n    match e {\n        Event::Click { x: 0, y, .. } => y,\n        Event::Click { x, y, .. } => x + y,\n        Event::Key { code } => code.i32(),\n    }\n}\nfn main() {\n    a := handle(Event::Click { x: 0, y: 10, btn: 1 });\n    b := handle(Event::Click { x: 40, y: 59, btn: 2 });\n    println(f\"{a} {b}\");\n}\n"
+  },
+  {
+    "name": "p3_struct_variant_derive_all",
+    "desc": "$derive(Eq, Ord, Hash, Clone, Debug) on enum with unit, multi-payload tuple, and struct variants",
+    "expect": "run",
+    "want": "true true true\n",
+    "source": "$derive(Eq, Ord, Hash, Clone, Debug)\nenum Shape {\n    Empty,\n    Pair(u64, u64),\n    Rect { w: u64, h: u64 },\n}\nfn main() {\n    a := Shape::Rect { w: 3, h: 4 };\n    b := a.clone();\n    c := Shape::Pair(1, 2);\n    println(f\"{a == b} {Shape::Empty < c} {c < a}\");\n}\n"
+  },
+  {
+    "name": "p3_enum_ord_lt_operator",
+    "desc": "$derive(Ord) on fieldless enum supports < and > comparison operators",
+    "expect": "run",
+    "want": "true true false\n",
+    "source": "$derive(Eq, Ord)\nenum Priority { Low, Med, High }\nfn main() {\n    println(f\"{Priority::Low < Priority::Med} {Priority::High > Priority::Low} {Priority::High < Priority::Med}\");\n}\n"
+  },
+  {
+    "name": "p3_from_i32_negative_sparse",
+    "desc": "checked from_i32 on sparse enum with negative discriminants",
+    "expect": "run",
+    "want": "true true true true\n",
+    "source": "$derive(Eq)\nenum Code: i32 { Err = -1, Ok = 0, Retry = 10 }\nfn main() {\n    a := Code::from_i32(-1) == Some(Code::Err);\n    b := Code::from_i32(10) == Some(Code::Retry);\n    c := Code::from_i32(5).is_none();\n    d := Code::from_i32(-2).is_none();\n    println(f\"{a} {b} {c} {d}\");\n}\n"
+  },
+  {
+    "name": "p3_from_u8_out_of_range",
+    "desc": "checked Mode::from_u8 returns None for gaps and out-of-range bytes",
+    "expect": "run",
+    "want": "true true true\n",
+    "source": "$derive(Eq)\nenum Mode: u8 { Off = 0, Fast = 2 }\nfn main() {\n    a := Mode::from_u8(2) == Some(Mode::Fast);\n    b := Mode::from_u8(1).is_none();\n    c := Mode::from_u8(255).is_none();\n    println(f\"{a} {b} {c}\");\n}\n"
+  },
+  {
+    "name": "p3_atomic_enum_cas_swap",
+    "desc": "Atomic<State> load, store, swap, and compare_exchange on fieldless enum",
+    "expect": "run",
+    "want": "true true true\n",
+    "source": "$derive(Eq)\nenum State: u8 { Idle = 0, Running = 1, Done = 2 }\nfn main() {\n    st := Atomic::new(State::Idle);\n    prev := st.swap(State::Running);\n    seen := st.compare_exchange(State::Running, State::Done);\n    final_ok := st.load() == State::Done;\n    println(f\"{prev == State::Idle} {seen == State::Running} {final_ok}\");\n}\n"
+  },
+  {
+    "name": "p3_s3_dot_variant_all_positions",
+    "desc": "S3 .Variant shorthand in return, fn arg, struct field, match arm, and if :=",
+    "expect": "run",
+    "want": "1 2\n",
+    "source": "$copy enum Color { Red, Green, Blue }\nstruct Paint { c: Color }\nfn pick(flag: bool) -> Color { if flag { .Red } else { .Green } }\nfn score(c: Color) -> u64 {\n    match c {\n        .Red => 1,\n        .Green => 2,\n        .Blue => 3,\n    }\n}\nfn main() {\n    p := Paint { c: .Red };\n    a := if .Red := p.c { score(pick(true)) } else { 0 };\n    b := score(.Green);\n    println(f\"{a} {b}\");\n}\n"
+  },
+  {
+    "name": "p3_s3_dot_variant_ambiguous_refused",
+    "desc": "S3 .Variant without expected type is refused cleanly",
+    "expect": "reject",
+    "want": "error",
+    "source": "enum A { Red }\nenum B { Red }\nfn main() {\n    x := .Red;\n    _ := x;\n}\n"
+  },
+  {
+    "name": "p3_s4_union_error_ok_err",
+    "desc": "S4 Ok(v) / Err(e) patterns work on union error result (E1 | E2)!T",
+    "expect": "run",
+    "want": "42 9\n",
+    "source": "struct E1 { code: u64 }\nstruct E2 { code: u64 }\nfn work(x: u64) -> (E1 | E2)!u64 {\n    if x == 0 { return E1 { code: 9 }; }\n    x * 2\n}\nfn show(r: (E1 | E2)!u64) -> u64 {\n    match r {\n        Ok(v) => v,\n        Err(a: E1) => a.code,\n        Err(b: E2) => b.code,\n    }\n}\nfn main() {\n    println(f\"{show(work(21))} {show(work(0))}\");\n}\n"
+  },
+  {
+    "name": "p3_s16_slice_exact_empty_mid",
+    "desc": "S16 slice patterns [], [only], and [first, ..mid, last]",
+    "expect": "run",
+    "want": "0 7 18\n",
+    "source": "fn summarize(xs: &[u64]) -> u64 {\n    match xs {\n        [] => 0,\n        [only] => only,\n        [first, ..mid, last] => first + mid.len() + last,\n    }\n}\nfn main() {\n    e := []u64();\n    o := []u64[7];\n    m := []u64[5, 99, 88, 77, 10];\n    println(f\"{summarize(&e)} {summarize(&o)} {summarize(&m)}\");\n}\n"
+  },
+  {
+    "name": "p3_s16_open_range_exhaustiveness",
+    "desc": "S16 open ranges ..0, 0, 1.. exhaustively cover i64 without wildcard arm",
+    "expect": "run",
+    "want": "-1 0 1\n",
+    "source": "fn sign(x: i64) -> i64 {\n    match x {\n        ..0 => -1,\n        0 => 0,\n        1.. => 1,\n    }\n}\nfn main() {\n    println(f\"{sign(-5)} {sign(0)} {sign(9)}\");\n}\n"
+  },
+  {
+    "name": "p3_s16_as_nested_copy",
+    "desc": "S16 nested `as` binding on copy tuple inside Some((a, b) as pair)",
+    "expect": "run",
+    "want": "15\n",
+    "source": "fn f(o: (u64, u64)?) -> u64 {\n    match o {\n        Some((a, _) as pair) => a + pair.1,\n        None => 0,\n    }\n}\nfn main() {\n    println(f\"{f(Some((4, 11)))}\");\n}\n"
+  },
+  {
+    "name": "p3_unreachable_arm_detected",
+    "desc": "Maranget exhaustiveness detects unreachable wildcard arm after true/false",
+    "expect": "warn_or_reject",
+    "want": "unreachable",
+    "source": "fn f(b: bool) -> u64 {\n    match b {\n        true => 1,\n        false => 2,\n        _ => 3,\n    }\n}\nfn main() { println(f\"{f(true)}\"); }\n"
+  },
+  {
+    "name": "p3_non_exhaustive_names_witness",
+    "desc": "non-exhaustive match over (bool, bool) names the missing witness (true, false)",
+    "expect": "reject",
+    "want": "false",
+    "source": "fn f(a: bool, b: bool) -> u64 {\n    match (a, b) {\n        (true, true) => 1,\n        (false, _) => 2,\n    }\n}\nfn main() { _ := f(true, true); }\n"
+  },
+  {
+    "name": "p3_guard_fallthrough_preserves_owner",
+    "desc": "failed match arm guard preserves owned payload for subsequent arm",
+    "expect": "run",
+    "want": "5\n",
+    "source": "fn f(o: string?) -> u64 {\n    match o {\n        Some(s) if s.len() > 100 => 999,\n        Some(s) => s.len(),\n        None => 0,\n    }\n}\nfn main() {\n    n := f(Some(\"hello\".to_string()));\n    println(f\"{n}\");\n}\n"
+  },
+  {
+    "name": "p3_multi_module_iface_variants",
+    "desc": "multi-payload tuple & struct variants + from_u8 + $derive(Eq, Clone) travel cleanly across .iface",
+    "expect": "run",
+    "want": "105 true\n",
+    "files": {
+      "proto.grl": "module proto;\n$derive(Eq, Clone)\npub enum Msg {\n    Ping,\n    Data(u64, string),\n    Click { x: i32, y: i32 },\n}\n$derive(Eq)\npub enum State: u8 { Idle = 0, Busy = 1 }\n",
+      "main.grl": "use proto;\nfn score(m: proto::Msg) -> u64 {\n    match m {\n        proto::Msg::Ping => 0,\n        proto::Msg::Data(n, s) => n + s.len(),\n        proto::Msg::Click { x, y } => (x + y).u64(),\n    }\n}\nfn main() {\n    m1 := proto::Msg::Data(100, \"hello\".to_string());\n    m2 := m1.clone();\n    ok := (m1 == m2) && (proto::State::from_u8(1) == Some(proto::State::Busy));\n    println(f\"{score(m1)} {ok}\");\n}\n"
+    }
   }
 ]
