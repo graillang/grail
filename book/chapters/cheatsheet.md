@@ -17,9 +17,9 @@ is checked to agree.
 | `f64::from_bits(b)` | `f64::from_bits(b)` | |
 | `trait Ext { .. }` + `impl Ext for u64` | `interface Ext { .. }` + `impl Ext for u64` | Callable as `x.method()` where `Ext`'s module is `use`d; an inherent `impl u64` is the standard library's alone. |
 | `fn largest<T: Shape>(items: &[T])` | `fn largest<T: Shape>(items: &[T])` | `[]T` is a vector (`Vec<T>`); `&v` passes it where a slice is expected, and `for x in s` borrows each element. |
-| `vec![a, b]` | `[a, b]` or `Rect[a, b]` | The element type may lead the literal; `[]` alone needs an expected type. |
+| `vec![a, b]` | `[a, b]` or `[]Rect[a, b]` | The element type may lead the literal; `[]` alone needs an expected type. |
 | `Option<u64>`, `Some(x)`, `None` | `u64?`, `Some(x)`, `None` | `x.expect("reason")` insists, `?` propagates. |
-| `match t { Token::Num(n) => ..., }` | `match t { .Num(n) => ..., }` | `.Variant` wherever the enum type is known; an arm body is an expression or a block. |
+| `match t { Token::Num(n) => ..., }` | `match t { .Num(n) => ..., }` | `.Variant` (or `Enum::Var`); `Ok(v)`/`Err(e)` for results; `[h, ..rest]`, `..5`, `10..`, `Pat as x`, and unbraced `return`/`break`/`continue` work in all pattern positions. |
 | `(a, b)`, `let (q, r) = ...;` | `(a, b)`, `(q, r) := ...;` | |
 | `\|n\| n > 4` | `\|n\| n > 4` | Types are inferred from the call; comparisons see through references. `\|n\| n > 4` abbreviates `\|n\| { n > 4 }`. |
 | `fn helper(..)` nested (no captures), or a closure | `fn helper(..) -> R { .. }` inside a body | A local function is a closure with a name: it may capture, and it may call itself (its result type then written). |
@@ -34,7 +34,7 @@ is checked to agree.
 | `Box<T>`, `Box::new(v)` | `Box<T>`, `Box::new(v)` | An owned heap box; `b.*` moves the value out. |
 | `[f32; 4]` | `[4]f32` | A fixed-size array; the repeat literal stays `[0.0; 4]`. |
 | `#[repr(C)] struct` | `$c struct` | Also `$packed` and `$align(N)`. |
-| `#[repr(u8)] enum Mode { A = 0 }` | `enum Mode: u8 { A = 0 }` | `mode.u8()` reads the discriminant. |
+| `#[repr(u8)] enum Mode { A = 0 }` | `enum Mode: u8 { A = 0 }` | `mode.u8()` reads the discriminant; `Mode::from_u8(x) -> Mode?` checks back; `Atomic<Mode>` works inline. |
 | `struct Id(u32);` | `distinct Id = u32;` | `Id(raw)` builds one and `.u32()` unwraps it. |
 | `S { x: 1, ..base }` / `..Default::default()` | `S { x: 1, ..base }` / `S { x: 1, .. }` | Copy remaining fields from `base`, or fill omitted fields from declared defaults. |
 | `x as u32`, `x.wrapping_add(y)` | `x.u32()`, `x.wrap_add(y)` | Casts are checked postfix methods; `x.wrap_u8()` truncates. |

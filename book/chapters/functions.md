@@ -1,6 +1,6 @@
 # Functions and recursion
 
-Functions name parameters and result types. Calls evaluate arguments left to right and snapshot
+Functions name parameters (including irrefutable destructuring patterns like `(a, b): (u64, u64)` or `Rect { w, h }: Rect`) and result types. Calls evaluate arguments left to right and snapshot
 each value before evaluating the next argument. Recursion uses ordinary native calls.
 
 {{example:functions}}

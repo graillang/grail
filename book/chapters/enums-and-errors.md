@@ -1,12 +1,16 @@
 # Enums, match and early exits
 
-An enum chooses one variant. A variant may carry an owned payload, and `match` consumes the
+An enum chooses one variant. A variant may carry zero payloads (`Quit`), one or more positional
+payloads (`Click(i32, i32)`), or named fields (`Move { x: i32, y: i32 }`). `match` consumes the
 enum and hands the active payload to its arm. Cover every variant.
 
 {{example:enums}}
 
-An arm names its variant bare (`Circle(r) =>`) or qualified by its enum (`Shape::Circle(r) =>`),
-as a constructor is written. A block arm needs no comma before the next one.
+An arm names its variant with a leading dot (`.Circle(r) =>`, `.Move { x, y } =>`) or qualified by
+its enum (`Shape::Circle(r) =>`, `Event::Move { x, y } =>`). A bare identifier without a leading dot
+is always a variable binding, so a misspelled variant name cannot silently bind the value; the
+built-in constructors `Some`, `None`, `Ok`, and `Err` remain bare. A block arm needs no comma
+before the next one.
 
 ## `.Variant`, typed enums and `??`
 
@@ -17,25 +21,29 @@ also fix its representation and discriminants, as C and Rust's `#[repr(u8)]` do:
 back, and `Blend::from_u8(raw) -> Blend?` converts an integer back with a checked lookup (returning
 `None` for undeclared values, with zero heap allocation in `$no_alloc` code; untyped fieldless enums
 likewise provide `from_u8`..`from_u64` by declaration ordinal). Arms may join alternatives with `|` (`.Alpha | .Additive => ...`); each alternative may bind
-the same name to payloads of one type (`Left(n) | Right(n) => n`). `match` also works on text
-(`match cmd { "quit" | "exit" => ..., _ => ... }`).
+the same name to payloads of one type (`.Left(n) | .Right(n) => n`, even in different positions
+like `.Left(s, n) | .Right(n, s) => ...`). `match` also works on text
+(`match cmd { "quit" | "exit" => ..., _ => ... }`), tuples (`match (a, b) { ... }`), slices
+(`match xs { [] => ..., [first, ..rest] => ... }`), and records.
 
-A payload may itself be a pattern: `Some(0) => ...`, `Pressed(true) => ...` or
-`Shape(.Circle(_)) => ...`. A nested pattern is tested in place and takes nothing from the value.
-A name inside it copies a scalar payload; to take a non-scalar payload, bind the outer payload and
-match it again. Arms covering parts of a variant combine, so `A(true)` and `A(false)` together
-cover `A`. A missing part is named, as in `` `B(Inner(0))` is not covered ``.
+The same pattern grammar works uniformly in `match`, `if Pat :=`, `while Pat :=`, `Pat := expr else`,
+`for Pat in`, local `:=` bindings, and irrefutable function parameters. Any sub-pattern can nest
+arbitrarily: `Some((a, b))`, `Some(Msg::Text(s))`, `.Click { x: 0, y }`, `Some(n) as whole`, or
+`Ok(Some(v))`. Matching runs in two phases — test every tag, literal, range, slice length, and
+guard first, and move or bind only once the whole arm commits — so a partial miss never moves an
+owned value out of its owner. Arms covering parts of a variant or tuple combine, so `.A(true)` and
+`.A(false)` together cover `.A`, and a missing case is reported by witness (such as
+`` `(.B, false)` is not covered ``).
 
 A public enum is closed: adding a variant is a breaking change, and matches name every variant.
 An enum that a package expects to grow is declared `$non_exhaustive pub enum Mode { .. }`. Inside
 its own package it is still matched exhaustively, while every other package needs a `_` arm for
 variants added later.
 
-An arm may add a guard: `Circle(r) if r > 10 => ...`. The guard runs at most once. If it fails,
-the next arm sees the value untouched, so a guarded arm never covers its variant. A guard can read a
-copied scalar payload, or any payload under `match &value` or `match &mut value`. It cannot read a payload the arm moves out of
-the value, because a failed guard would leave nothing for the next arm. An arm that an earlier arm
-already covers, or a `_` after every variant, is rejected as unreachable.
+An arm may add a guard: `.Circle(r) if r > 10 => ...`. The guard runs at most once after the
+pattern matches and inspects bindings without taking ownership; if the guard fails, the next arm
+sees the value untouched, so a guarded arm never contributes to exhaustiveness. An arm that earlier
+unguarded arms already cover, or a `_` after complete coverage, is reported as unreachable.
 
 `opt ?? fallback` is the value inside an optional (or a result's success value), or `fallback` when
 there is none. The fallback is evaluated only when it is needed, and it may leave instead of
@@ -119,9 +127,11 @@ fn forward(flag: u64) -> ParseError!(bool | u64) {
 }
 ```
 
-Matching selects members by their types, not by declaration names. Name the payload in a member
-pattern (`data: []u8`) or match the bare type. A tuple payload is taken apart by names: `if Some((a, b)) := pair { .. }`, as in
-`for (a, b) in pairs`.
+Results (`E!T`, `!T`) are matched with `Ok(v)` and `Err(e)`; for multi-error unions `(E1 | E2)!T`,
+narrow each failure arm with `Err(e: E1)` and `Err(e: E2)`. Plain structural unions (`T | U`) match
+by member type (`data: []u8`). Any nested pattern works inside `Ok`, `Err`, `Some`, tuples, records,
+and slices: `if Ok(Some((a, b))) := pair { .. }`, `for Pair { a, b } in pairs`, or
+`Some(n) as whole := opt else { return 0; }`.
 
 `if Pat :=` can continue with conditions and further patterns joined by `&&`:
 `if Some(g) := a && ready(&g) && Some(k) := b { .. }`. They run left to right. Each match
@@ -194,7 +204,7 @@ nonzero status. With no extra message, `parse(text)?` also works: `?` erases the
 when the enclosing function returns `!T`. An existing `error` passes through unchanged.
 Use `return error("missing input");` when no caller needs a typed payload.
 
-To recover from a known cause, match `e: InputError` before `other: error`. The original type
+To recover from a known cause, match `Err(e: InputError)` before `Err(other: error)` (with `Ok(v)` for success). The original type
 survives context. Handle or forward `other` even if today only one type can fail. To guarantee
 exhaustive handling with no erasure cost, keep a typed signature like `(InputError | IoError)!T`.
 
@@ -239,10 +249,11 @@ match n {
 ```
 
 The expression form releases its temporaries at the end of the arm, exactly as the same expression
-with a semicolon inside the block form does, and the last arm before `}` may omit its comma. A body
-that is a statement (`while`, `for`, `loop`, `let`, `return`, `break`, `continue`, `drop`, `write`,
-`assert`, or an assignment) needs the braces: `_ => while c { ... }` is refused with that reason. A
-record literal needs no parentheses in an arm: `_ => Point { x: 1, y: 2 }` is the literal, and
+with a semicolon inside the block form does, and the last arm before `}` may omit its comma.
+`return`, `break`, and `continue` are allowed directly as unbraced arm bodies (`None => return 0`,
+`2 => continue`, `4 => break`). Other statements (`while`, `for`, `loop`, `assert`, or an
+assignment) take braces: `_ => while c { ... }` is refused with that reason. A record literal needs
+no parentheses in an arm: `_ => Point { x: 1, y: 2 }` is the literal, and
 `_ => { Point { x: 1, y: 2 }; }` is the block that builds and drops it.
 
 ## `match` as a value
@@ -256,7 +267,7 @@ n := match flag { 0 => 1, 1 => 2, _ => 3 };
 Every arm that reaches the end produces a value (either a single expression or a block ending in a
 tail expression), the arms unify to a compatible type (including shared/mutable borrows via borrow
 unification, such as `match n { 0 => &a, _ => &b }`), and the diagnostic names both when they do
-not. A diverging block arm (`return`, `break`) needs no value, so the other arms decide the type;
+not. A diverging arm (`return`, `break`, `continue`, braced or unbraced) needs no value, so the other arms decide the type;
 a block arm that falls through without a value is refused. An `if` with an `else` is also a valid
 arm body: `0 => if c { 1 } else { 2 },`.
 
@@ -265,8 +276,8 @@ arm body: `0 => if c { 1 } else { 2 },`.
 ## Binding through a reference
 
 `match &e` and `match &mut e` inspect the value where it is, and take nothing from it. Through
-`&mut`, every payload is borrowed exclusively in place, a plain value too: `B(p) => p.x = 10`
-updates a record payload and `A(n) => n.* += 1` a number. Through `&`, a payload that is a plain
+`&mut`, every payload is borrowed exclusively in place, a plain value too: `.B(p) => p.x = 10`
+updates a record payload and `.A(n) => n.* += 1` a number. Through `&`, a payload that is a plain
 value (a number, `bool`, `char`, typed enum or raw pointer) is copied into its binder, and any
 other payload is borrowed shared: a record, a tuple, a vector, a string, a reference, even a record
 that is Copy. There are no binding keywords (`ref`, `copy`, `move`) to learn: by value a match
@@ -279,7 +290,7 @@ the rest. `if Pat :=`, `Pat := expr else` and `while Pat :=` bind the same way t
 A match tests a value without taking it: tags, nested patterns and guards run first, and a failed
 test leaves everything for the next arm. What happens once an arm is chosen depends on its pattern:
 
-- A constructor arm (`Full(p)`, `Full(_)`, `Empty`, `A | B`, `n: u64` on a result) consumes the
+- A constructor arm (`.Full(p)`, `.Full(_)`, `.Empty`, `.A | .B`, `Ok(n)` / `Err(e)` on a result) consumes the
   value when it is taken. A binder takes what it binds and lives until the end of the arm. A scalar
   binder copies its payload. Unbound parts drop as the arm ends, fields in declaration order.
 - A `_` arm takes nothing. The value stays with its owner and drops when the owner's scope ends.
@@ -293,8 +304,8 @@ test leaves everything for the next arm. What happens once an arm is chosen depe
   discharges the value.
 
 ```grl
-match a { Full(_) => println(f"{10}"), Empty => {} } // prints 10, then drops a's payload
-match b { Empty => {}, _ => println(f"{13}") }      // b stays; it drops at the end of the scope
+match a { .Full(_) => println(f"{10}"), .Empty => {} } // prints 10, then drops a's payload
+match b { .Empty => {}, _ => println(f"{13}") }        // b stays; it drops at the end of the scope
 ```
 
 ## Matching through a borrow

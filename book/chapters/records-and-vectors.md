@@ -202,13 +202,17 @@ tuple owns its elements like a record owns its fields; `enumerate` and `zip` yie
 
 {{example:records-patterns}}
 
-`match` works on enums, unions, bools, integers and records (the next section): a name with a guard (`t if t < 0`) catches values that pass the test,
-`0..15` matches 0 up to but not including 15, and `_` handles everything else.
-A guard applies to the whole `|` pattern and runs at most once per arm. It can fail, so
-only unguarded arms establish coverage. For example, after `true if ready => 1` you still
+`match` works on enums, unions, bools, integers, chars, text, tuples, slices, and records (the next
+section): a name with a guard (`t if t < 0`) catches values that pass the test, `0..15` matches 0
+up to but not including 15, open ranges `..0` and `10..` cover unbounded ends, `Some(n) as whole`
+binds both the matched part and the enclosing value (for `Copy` or borrowed values), and `_` handles
+everything else. Slice patterns (`[]`, `[only]`, `[first, ..rest]`, `[..init, last]`,
+`[first, ..mid, last]`) work in `match`, `if`, `while`, and `:= else` with full length
+exhaustiveness. A guard applies to the whole `|` pattern and runs at most once per arm. It can
+fail, so only unguarded arms establish coverage. For example, after `true if ready => 1` you still
 need cases for both `true` and `false`, or a fallback. Integer and character arms are checked
-value by value. `0..128 => .., 128..=255 => ..` covers a `u8` without `_`, and a hole is reported
-by value (`` `127` is not covered ``). A pattern that earlier unguarded arms already cover is
+value by value: `..0 => .., 0 => .., 1.. => ..` covers `i64` and `..128 => .., 128.. => ..` covers
+`u8` without `_`, and a hole is reported by value (`` `127` is not covered ``). A pattern that earlier unguarded arms already cover is
 rejected. So is any arm after a catch-all, or a `_` after complete coverage. `{:>4}` right-aligns a
 number in four columns and `{:.1}` prints one decimal. `mut total: i32 = 0` declares the type
 explicitly; without it the literal `0` would be a `u64`.
@@ -217,10 +221,13 @@ explicitly; without it the literal `0` would be a `u64`.
 
 ## Record patterns
 
-A record can also be taken apart by `match`: `Order { items, .. }` names the fields the arm uses
-and `items: held` renames one. A record pattern matches every value of that record type, so it is
-the only pattern in the `match`; an explicit `_` may follow and is never taken. A field the pattern
-does not name is an error unless `..` covers the rest, and an unknown field is reported by name.
+A record can be taken apart in any pattern position (`match`, `if`, `while`, `:= else`, `for`,
+local `:=`, and function parameters): `Order { items, .. }` names the fields to bind, `items: held`
+renames one, and `{ items, .. }` omits the type name when the type is already known. Record fields
+accept arbitrary nested patterns (`Order { count: 0, .. } => ...`, `Order { count, .. } => ...`),
+so multiple record arms can distinguish cases and are checked for exhaustiveness and unreachability.
+A field the pattern does not name is an error unless `..` covers the rest, and an unknown field is
+reported by name.
 
 Matching through a reference leaves the record with its owner: `match &order` binds owned fields as
 shared references and `match &mut order` as exclusive ones, so the arm reads or changes them in
