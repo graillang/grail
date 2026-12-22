@@ -1,0 +1,245 @@
+#!/usr/bin/env bun
+// 3-app scratch canary builder (docs/design/design-completion.md, Phase 0).
+// Stages read-only scratch copies of mothership (DAW), agent/borg (Borg), and abundance (Engine)
+// under .work/canary/, converts legacy syntax using tests/design-completion/p5_codemod.py (extended
+// in Phase 2), and builds all three against the tree's compiler with persistent per-app build caches.
+// NEVER modifies /home/shulgin/mothership, /home/shulgin/agent, or /home/shulgin/abundance.
+//
+// Usage:
+//   bun tools/canary-apps.mjs [mothership|borg|abundance|all] [--resync] [--release] [--check-only]
+
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { buildCompiler, root } from './native.mjs';
+
+const args = process.argv.slice(2);
+const resync = args.includes('--resync');
+const release = args.includes('--release');
+const checkOnly = args.includes('--check-only');
+const targets = args.filter(a => !a.startsWith('-'));
+const want = new Set(targets.length ? (targets.includes('all') ? ['mothership', 'borg', 'abundance'] : targets) : ['mothership', 'borg', 'abundance']);
+
+const CANARY_ROOT = join(root, '.work/canary');
+const CODEMOD = join(root, 'tests/design-completion/p5_codemod.py');
+mkdirSync(CANARY_ROOT, { recursive: true });
+
+function gitHead(repo) {
+  const r = spawnSync('git', ['-C', repo, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' });
+  return r.status === 0 ? r.stdout.trim() : 'unknown';
+}
+
+function runConvert(dir) {
+  const py = `
+import sys
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(dirname(CODEMOD))})
+import p5_codemod
+root = Path(${JSON.stringify(dir)})
+changed = 0
+for f in sorted(root.rglob("*.grl")):
+    src = f.read_text(errors="replace")
+    out = p5_codemod.migrate_grail(src)
+    # Fix &mut[]T -> &mut []T spacing edge case
+    out = out.replace("&mut[]", "&mut []")
+    if out != src:
+        f.write_text(out)
+        changed += 1
+print(f"converted {changed} .grl files under {root}")
+`;
+  const r = spawnSync('python3', ['-c', py], { encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`codemod failed on ${dir}:\n${r.stderr}\n${r.stdout}`);
+  if (r.stdout.trim()) console.log('  ' + r.stdout.trim());
+}
+
+function findCachedPkg(revPrefix) {
+  const base = '/home/shulgin/.cache/grail/toolchains';
+  if (existsSync(base)) {
+    for (const tc of readdirSync(base)) {
+      const cand = join(base, tc, 'cache/pkg/src', `git-${revPrefix}`);
+      if (existsSync(cand)) return cand;
+    }
+  }
+  const xdg = `/home/shulgin/.cache/grail/pkg/src/git-${revPrefix}`;
+  if (existsSync(xdg)) return xdg;
+  return null;
+}
+
+const compiler = buildCompiler({ progress: false });
+const baseEnv = { ...process.env, GRAIL_HOME: root, SDL_AUDIODRIVER: 'dummy' };
+
+function stageMothership() {
+  const srcRepo = '/home/shulgin/mothership';
+  const sha = gitHead(srcRepo);
+  const dst = join(CANARY_ROOT, 'mothership');
+  const stamp = join(dst, '.canary-stamp');
+  if (resync || !existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== sha) {
+    rmSync(dst, { recursive: true, force: true });
+    mkdirSync(dst, { recursive: true });
+    cpSync(join(srcRepo, 'src'), join(dst, 'src'), { recursive: true });
+    for (const sub of ['assets', 'web']) {
+      if (existsSync(join(srcRepo, sub))) symlinkSync(join(srcRepo, sub), join(dst, sub));
+    }
+    mkdirSync(join(dst, 'deps'), { recursive: true });
+    const uiSrc = findCachedPkg('d7b87c720690');
+    const uitSrc = findCachedPkg('18b9a5198cdf');
+    if (!uiSrc || !uitSrc) throw new Error(`missing cached grail-ui (${uiSrc}) or grail-ui-text (${uitSrc})`);
+    cpSync(uiSrc, join(dst, 'deps/grail-ui'), { recursive: true });
+    cpSync(uitSrc, join(dst, 'deps/grail-ui-text'), { recursive: true });
+    writeFileSync(join(dst, 'grail.toml'), `[package]
+name = "mothership"
+version = "0.1.0"
+entry = "src/app_native/main.grl"
+
+[dependencies]
+grail-ui = { path = "deps/grail-ui" }
+grail-ui-text = { path = "deps/grail-ui-text" }
+`);
+    runConvert(dst);
+    const upd = spawnSync(compiler, ['update'], { cwd: dst, env: baseEnv, encoding: 'utf8' });
+    if (upd.status !== 0) throw new Error(`mothership grail update failed:\n${upd.stderr}\n${upd.stdout}`);
+    writeFileSync(stamp, sha + '\n');
+  }
+  return { dst, sha };
+}
+
+function stageBorg() {
+  const srcRepo = '/home/shulgin/agent';
+  const sha = gitHead(srcRepo);
+  const dst = join(CANARY_ROOT, 'borg');
+  const stamp = join(dst, '.canary-stamp');
+  if (resync || !existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== sha) {
+    rmSync(dst, { recursive: true, force: true });
+    mkdirSync(dst, { recursive: true });
+    cpSync(join(srcRepo, 'borg/src'), join(dst, 'src'), { recursive: true });
+    if (existsSync(join(srcRepo, 'borg/ui'))) symlinkSync(join(srcRepo, 'borg/ui'), join(dst, 'ui'));
+    runConvert(join(dst, 'src'));
+    writeFileSync(stamp, sha + '\n');
+  }
+  return { dst, sha };
+}
+
+function stageAbundance() {
+  const srcRepo = '/home/shulgin/abundance';
+  const sha = gitHead(srcRepo);
+  const dst = join(CANARY_ROOT, 'abundance');
+  const stamp = join(dst, '.canary-stamp');
+  if (resync || !existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== sha) {
+    rmSync(dst, { recursive: true, force: true });
+    mkdirSync(dst, { recursive: true });
+    cpSync(join(srcRepo, 'src'), join(dst, 'src'), { recursive: true });
+    for (const sub of ['third_party', 'tools', 'shaders', 'assets']) {
+      if (existsSync(join(srcRepo, sub))) symlinkSync(join(srcRepo, sub), join(dst, sub));
+    }
+    runConvert(join(dst, 'src'));
+    writeFileSync(stamp, sha + '\n');
+  }
+  return { dst, sha };
+}
+
+function parseAbundanceInputs() {
+  const txt = readFileSync('/home/shulgin/abundance/tools/build-ab-engine.mjs', 'utf8');
+  const m = txt.match(/function engineInputs\(\)\s*\{\s*return \[([\s\S]*?)\];\s*\}/);
+  if (!m) throw new Error('could not parse engineInputs() in build-ab-engine.mjs');
+  const out = [];
+  for (const line of m[1].split('\n')) {
+    const clean = line.replace(/\/\/.*$/, '').trim();
+    for (const sm of clean.matchAll(/'([^']+)'/g)) out.push(sm[1]);
+  }
+  return out;
+}
+
+const summary = [];
+let anyFail = false;
+
+if (want.has('mothership')) {
+  const t0 = Date.now();
+  const { dst, sha } = stageMothership();
+  const cacheDir = join(CANARY_ROOT, 'cache/mothership');
+  mkdirSync(cacheDir, { recursive: true });
+  const cmd = [checkOnly ? 'check' : 'build', ...(checkOnly ? [] : ['--cache']), ...(release ? ['--release'] : [])];
+  console.log(`[canary] mothership (${sha}): grail ${cmd.join(' ')}`);
+  const r = spawnSync(compiler, cmd, { cwd: dst, env: { ...baseEnv, GRAIL_CACHE_DIR: cacheDir }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const dt = ((Date.now() - t0) / 1000).toFixed(1);
+  if (r.status === 0) {
+    console.log(`  PASS mothership (${sha}) in ${dt}s`);
+    summary.push({ app: 'mothership', sha, ok: true, s: dt });
+  } else {
+    anyFail = true;
+    console.error(`  FAIL mothership (${sha}) rc=${r.status} in ${dt}s:\n${(r.stderr + '\n' + r.stdout).slice(-1500)}`);
+    summary.push({ app: 'mothership', sha, ok: false, s: dt, rc: r.status });
+  }
+}
+
+if (want.has('borg')) {
+  const t0 = Date.now();
+  const { dst, sha } = stageBorg();
+  const cacheDir = join(CANARY_ROOT, 'cache/borg');
+  const outDir = join(dst, 'out');
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+  const roots = ['ffi', 'core', 'net', 'runtime', 'providers', 'tools', 'tui', 'bin', 'client', 'display']
+    .flatMap(sub => ['--module-root', join(dst, 'src', sub)])
+    .concat(['--module-root', join(root, 'lib')]);
+  const bins = [
+    ['borg', 'borg_main.grl'],
+    ['borgd', 'borgd_main.grl'],
+    ['borg-relay', 'relay_main.grl'],
+    ['borg-capture', 'capture_main.grl'],
+    ['borg-display', 'display_main.grl'],
+  ];
+  let borgOk = true;
+  for (const [bname, entry] of bins) {
+    const cmd = checkOnly
+      ? ['check', ...roots, join(dst, 'src/bin', entry)]
+      : ['build', '--cache', ...(release ? ['--release'] : []), ...roots, '-o', join(outDir, bname), join(dst, 'src/bin', entry)];
+    const r = spawnSync(compiler, cmd, {
+      cwd: dst,
+      env: { ...baseEnv, GRAIL_CACHE_DIR: cacheDir, GRAIL_LINKER: '/home/shulgin/agent/borg/tools/borg-link.sh' },
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    if (r.status !== 0) {
+      borgOk = false;
+      anyFail = true;
+      console.error(`  FAIL borg/${bname} (${sha}) rc=${r.status}:\n${(r.stderr + '\n' + r.stdout).slice(-1500)}`);
+      break;
+    }
+    console.log(`  ok borg/${bname}`);
+  }
+  const dt = ((Date.now() - t0) / 1000).toFixed(1);
+  if (borgOk) console.log(`  PASS borg (${sha}, 5 bins) in ${dt}s`);
+  summary.push({ app: 'borg', sha, ok: borgOk, s: dt });
+}
+
+if (want.has('abundance')) {
+  const t0 = Date.now();
+  const { dst, sha } = stageAbundance();
+  const cacheDir = join(CANARY_ROOT, 'cache/abundance');
+  const outDir = join(dst, 'out');
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(outDir, { recursive: true });
+  const inputs = parseAbundanceInputs().map(p => p.startsWith('abundance/') ? p.slice('abundance/'.length) : join(root, p));
+  const cmd = checkOnly
+    ? ['check', '--overflow=checked', '--module-root', join(root, 'lib'), ...inputs]
+    : ['build', '--cache', ...(release ? ['--release'] : []), '--overflow=checked', '--module-root', join(root, 'lib'), '-o', join(outDir, 'ab-engine-grail'), ...inputs];
+  console.log(`[canary] abundance (${sha}, ${inputs.length} inputs): grail ${cmd[0]}`);
+  const r = spawnSync(compiler, cmd, {
+    cwd: dst,
+    env: { ...baseEnv, GRAIL_CACHE_DIR: cacheDir, GRAIL_LINKER: join(dst, 'tools/ab-link.sh') },
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const dt = ((Date.now() - t0) / 1000).toFixed(1);
+  if (r.status === 0) {
+    console.log(`  PASS abundance (${sha}) in ${dt}s`);
+    summary.push({ app: 'abundance', sha, ok: true, s: dt });
+  } else {
+    anyFail = true;
+    console.error(`  FAIL abundance (${sha}) rc=${r.status} in ${dt}s:\n${(r.stderr + '\n' + r.stdout).slice(-1500)}`);
+    summary.push({ app: 'abundance', sha, ok: false, s: dt, rc: r.status });
+  }
+}
+
+console.log('CANARY SUMMARY:', JSON.stringify(summary));
+if (anyFail) process.exit(1);

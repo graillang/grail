@@ -1,0 +1,843 @@
+#!/usr/bin/env bun
+// Feature-composition matrix runner (docs/design/design-completion.md, Phase 0 & Gate 1).
+// Generates one Grail program per cell across all 11 composition tables, builds & runs
+// each cell in parallel, and verifies every cell against its target 1.0 contract:
+//   - expect: "ok"      -> must compile cleanly and exit 0 (matching `stdout` if given)
+//   - expect: "refused" -> must fail to compile cleanly (no crash/ICE) for a written language reason
+//
+// A compiler crash, internal compiler error (`compiler/*.grl:` abort), signal/SIGSEGV,
+// or wrong runtime result ALWAYS fails, regardless of whether the cell expected "refused".
+//
+// Usage:
+//   bun tools/test-composition.mjs [--jobs N] [--table PREFIX] [--write-baseline PATH] [--strict]
+
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildCompiler, root } from './native.mjs';
+
+const args = process.argv.slice(2);
+const opt = (flag, def = null) => {
+  const i = args.indexOf(flag);
+  return i === -1 ? def : args[i + 1];
+};
+const jobs = Number(opt('--jobs', '16'));
+const tableFilter = opt('--table', null);
+const writeBaseline = opt('--write-baseline', null);
+const strictMode = args.includes('--strict');
+
+const refDir = join(root, 'tests/design-completion');
+const loadJson = name => JSON.parse(readFileSync(join(refDir, name), 'utf8'));
+
+function cell(table, name, source, spec) {
+  return {
+    id: `${table}::${name}`,
+    table,
+    name,
+    source: source.trimStart(),
+    expect: spec.expect ?? 'ok',
+    reason: spec.reason ?? '',
+    stdout: spec.stdout ?? null,
+    diagMatch: spec.diagMatch ?? null,
+    flags: spec.flags ?? [],
+    run: spec.run ?? true,
+    expectRunFail: spec.expectRunFail ?? false,
+    extraFiles: spec.extraFiles ?? null,
+  };
+}
+
+function buildTables() {
+  const cells = [];
+  const add = (...a) => cells.push(cell(...a));
+
+  // -------------------------------------------------------------------------
+  // Table 1: pattern forms x positions
+  // -------------------------------------------------------------------------
+  {
+    const T = 't01_patterns_x_positions';
+    const prelude = `
+$copy enum Color { Red, Blue }
+enum Msg { Empty, Num(u64), Text(string) }
+struct Pair { a: u64, b: u64 }
+`;
+    const forms = [
+      ['name', 'u64', 'Some(7u64)', 'x', 'x', '7'],
+      ['wildcard', 'u64', 'Some(7u64)', '_', '1u64', '1'],
+      ['literal', 'u64', 'Some(7u64)', '7', '1u64', '1'],
+      ['range', 'u64', 'Some(7u64)', '5..=9', '1u64', '1'],
+      ['text', 'string', 'Some("hi".to_string())', '"hi"', '1u64', '1'],
+      ['tuple', '(u64, u64)', 'Some((3u64, 4u64))', '(a, b)', 'a + b', '7'],
+      ['struct', 'Pair', 'Some(Pair { a: 3, b: 4 })', 'Pair { a, b }', 'a + b', '7'],
+      ['struct_lit_field', 'Pair', 'Some(Pair { a: 3, b: 4 })', 'Pair { a: 3, b }', 'b', '4'],
+      ['variant_unit', 'Color', 'Some(Color::Red)', '.Red', '1u64', '1'],
+      ['variant_payload', 'Msg', 'Some(Msg::Num(7))', '.Num(n)', 'n', '7'],
+      ['nested_owned', 'Msg', 'Some(Msg::Text("abc".to_string()))', '.Text(s)', 's.len()', '3'],
+      ['or_pattern', 'u64', 'Some(7u64)', '6 | 7', '1u64', '1'],
+    ];
+    for (const [fname, ty, init, pat, body, out] of forms) {
+      add(T, `match_some_${fname}`, `${prelude}
+fn main() {
+    o: (${ty})? = ${init};
+    r := match o { Some(${pat}) => ${body}, _ => 0u64 };
+    println(f"{r}");
+}`, { expect: 'ok', stdout: out });
+      add(T, `if_some_${fname}`, `${prelude}
+fn main() {
+    o: (${ty})? = ${init};
+    mut r: u64 = 0;
+    if Some(${pat}) := o { r = ${body}; }
+    println(f"{r}");
+}`, { expect: 'ok', stdout: out });
+      add(T, `while_some_${fname}`, `${prelude}
+fn main() {
+    mut o: (${ty})? = ${init};
+    mut r: u64 = 0;
+    while Some(${pat}) := o { r = ${body}; o = None; break; }
+    println(f"{r}");
+}`, { expect: 'ok', stdout: out });
+      add(T, `else_some_${fname}`, `${prelude}
+fn run() -> u64 {
+    o: (${ty})? = ${init};
+    Some(${pat}) := o else { return 0; };
+    ${body}
+}
+fn main() { println(f"{run()}"); }`, { expect: 'ok', stdout: out });
+    }
+    // Irrefutable positions: for header, local :=, fn param
+    add(T, 'for_tuple_hdr', `
+fn main() {
+    xs := [](u64, u64)[(1, 2), (3, 4)];
+    mut s: u64 = 0;
+    for (a, b) in xs { s += a + b; }
+    println(f"{s}");
+}`, { expect: 'ok', stdout: '10' });
+    add(T, 'for_struct_hdr', `
+struct Pair { a: u64, b: u64 }
+fn main() {
+    xs := []Pair[Pair { a: 1, b: 2 }, Pair { a: 3, b: 4 }];
+    mut s: u64 = 0;
+    for Pair { a, b } in xs { s += a + b; }
+    println(f"{s}");
+}`, { expect: 'ok', stdout: '10' });
+    add(T, 'local_tuple_bind', `
+fn main() { (a, b) := (3u64, 4u64); println(f"{a + b}"); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'local_struct_bind_named', `
+struct Pair { a: u64, b: u64 }
+fn main() { Pair { a, b } := Pair { a: 3, b: 4 }; println(f"{a + b}"); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'local_struct_bind_anon', `
+struct Pair { a: u64, b: u64 }
+fn main() { { a, b } := Pair { a: 3, b: 4 }; println(f"{a + b}"); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'fn_param_tuple', `
+fn sum_pair((a, b): (u64, u64)) -> u64 { a + b }
+fn main() { println(f"{sum_pair((3, 4))}"); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'match_tuple_pair', `
+$copy enum Side { L, R }
+fn main() {
+    r := match (Side::L, Side::R) {
+        (.L, .L) => 1u64,
+        (.L, .R) => 2u64,
+        (.R, .L) => 3u64,
+        (.R, .R) => 4u64,
+    };
+    println(f"{r}");
+}`, { expect: 'ok', stdout: '2' });
+    add(T, 'match_return_no_braces', `
+fn f(x: u64?) -> u64 {
+    match x { Some(v) => return v + 1, None => return 0 }
+}
+fn main() { println(f"{f(Some(6))}"); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'match_break_continue_no_braces', `
+fn main() {
+    mut s: u64 = 0;
+    for i in 5u64 {
+        match i {
+            2 => continue,
+            4 => break,
+            x => { s += x; },
+        }
+    }
+    println(f"{s}");
+}`, { expect: 'ok', stdout: '4' });
+    add(T, 'miss_preserves_owner', `
+enum Wrap { A(string), B(u64) }
+fn main() {
+    w := Wrap::A("keep".to_string());
+    if .B(n) := w { println(f"{n}"); }
+    match w { .A(s) => println(f"{s}"), .B(_) => {} }
+}`, { expect: 'ok', stdout: 'keep' });
+    add(T, 'bare_misspelled_variant_refused', `
+$copy enum Color { Red, Green }
+fn main() {
+    c: Color? = Some(Color::Red);
+    r := match c { Some(Red) => 1u64, Some(Gren) => 2u64, None => 0u64 };
+    println(f"{r}");
+}`, { expect: 'refused', reason: 'S3: bare variant names bind; second bare binder is unreachable/redundant' });
+  }
+
+  // -------------------------------------------------------------------------
+  // Table 2: variant kinds x patterns, exhaustiveness, derives, int conv, Atomic
+  // -------------------------------------------------------------------------
+  {
+    const T = 't02_variants_x_ops';
+    add(T, 'unit_enum_match', `
+$copy enum Mode { A, B }
+fn main() { m := Mode::B; r := match m { .A => 1u64, .B => 2u64 }; println(f"{r}"); }`, { expect: 'ok', stdout: '2' });
+    add(T, 'unit_enum_non_exhaustive', `
+$copy enum Mode { A, B }
+fn main() { m := Mode::B; r := match m { .A => 1u64 }; println(f"{r}"); }`, { expect: 'refused', reason: 'match must be exhaustive over enum variants' });
+    add(T, 'typed_u8_enum_from_u8', `
+$copy enum Mode: u8 { Off = 0, On = 1 }
+fn main() {
+    r := match Mode::from_u8(1u8) { Some(.On) => 1u64, _ => 0u64 };
+    println(f"{r}");
+}`, { expect: 'ok', stdout: '1' });
+    add(T, 'typed_u8_enum_from_u8_oob', `
+$copy enum Mode: u8 { Off = 0, On = 1 }
+fn main() {
+    r := match Mode::from_u8(9u8) { None => 1u64, _ => 0u64 };
+    println(f"{r}");
+}`, { expect: 'ok', stdout: '1' });
+    add(T, 'typed_enum_atomic', `
+$copy enum Phase: u64 { Idle = 0, Busy = 1 }
+fn main() {
+    a := Atomic::new(Phase::Busy);
+    println(f"{a.load().u64()}");
+}`, { expect: 'ok', stdout: '1' });
+    add(T, 'typed_enum_derive_ord', `
+$derive(Eq, Ord)
+$copy enum Level: u8 { Low = 0, Mid = 1, High = 2 }
+fn main() { println(f"{Level::Low < Level::High}"); }`, { expect: 'ok', stdout: 'true' });
+    add(T, 'multi_field_tuple_variant', `
+enum Expr { Add(u64, u64), Lit(u64) }
+fn main() {
+    e := Expr::Add(3, 4);
+    r := match e { .Add(a, b) => a + b, .Lit(x) => x };
+    println(f"{r}");
+}`, { expect: 'ok', stdout: '7' });
+    add(T, 'named_field_struct_variant', `
+enum Ev { Click { x: u64, y: u64 }, Quit }
+fn main() {
+    e := Ev::Click { x: 3, y: 4 };
+    r := match e { .Click { x, y } => x + y, .Quit => 0u64 };
+    println(f"{r}");
+}`, { expect: 'ok', stdout: '7' });
+    add(T, 'multi_field_derive_eq_clone', `
+$derive(Eq, Clone)
+enum Ev { Click { x: u64, y: u64 }, Pair(u64, u64) }
+fn main() {
+    a := Ev::Pair(3, 4);
+    b := a.clone();
+    println(f"{a == b}");
+}`, { expect: 'ok', stdout: 'true' });
+    add(T, 'tuple_exhaustiveness_missing', `
+$copy enum Side { L, R }
+fn main() {
+    r := match (Side::L, Side::R) { (.L, .L) => 1u64, (.L, .R) => 2u64, (.R, .L) => 3u64 };
+    println(f"{r}");
+}`, { expect: 'refused', reason: 'tuple match missing (.R, .R) must fail exhaustiveness naming the missing case' });
+  }
+
+  // -------------------------------------------------------------------------
+  // Table 3: automatic conversions x positions (170 cells from matrix2.json)
+  // -------------------------------------------------------------------------
+  {
+    const T = 't03_conversions_x_positions';
+    const m2 = loadJson('matrix2.json').filter(e => e.name.startsWith('conversions_x_'));
+    for (const e of m2) {
+      // Every conversion cell is expected to work cleanly (no crash, no silent failure).
+      // Any genuinely refused conversion will be classified explicitly once baseline is inspected.
+      add(T, e.name.slice('conversions_x_'.length), e.source, { expect: 'ok' });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Table 4: captured value x capture form x nesting x consumer
+  // -------------------------------------------------------------------------
+  {
+    const T = 't04_captures_x_nesting_x_consumers';
+    const m2 = loadJson('matrix2.json').filter(e =>
+      e.name.startsWith('captured_value_') || e.name.startsWith('fix_thread_') || e.name === 'boxed_once' || e.name === 'lin_once'
+    );
+    const t04DeliberateRefusals = new Map([
+      ['captured_value_x_use_shared_ref_T_pool_job', 'pool::spawn requires Owned closure; cannot capture local borrow'],
+      ['captured_value_x_use_shared_ref_T_spawn_inside', 'task_scope spawn cannot borrow a body-local variable (may outlive scope body)'],
+      ['captured_value_x_use_boxed_fn_pool_job', 'non-Send ^Fn<Owned> cannot transfer to worker pool'],
+      ['captured_value_x_use_boxed_fn_spawn_inside', 'non-Send ^Fn<Owned> cannot transfer to spawned task'],
+      ['captured_value_x_use_boxed_fn_thread', 'non-Send ^Fn<Owned> cannot transfer to OS thread'],
+      ['captured_value_x_use_owned_consumed_boxed', 'multi-call ^Fn<Owned> cannot move out of a captured owned value (needs FnOnce)'],
+      ['captured_value_x_use_owned_consumed_nested_no_list', 'inner closure cannot move out of a borrowed outer closure capture'],
+    ]);
+    for (const e of m2) {
+      let src = e.source;
+      // thread::spawn callback takes (&Ctx) -> R; fix 0-arg || in the 3 copied thread probes so they test capture rules, not arity.
+      if (e.name.endsWith('_thread') && src.includes('thread::spawn(')) {
+        src = src.replace(/\]\s*\|\|/g, '] |_ctx|');
+      }
+      if (t04DeliberateRefusals.has(e.name)) {
+        add(T, e.name, src, { expect: 'refused', reason: t04DeliberateRefusals.get(e.name) });
+      } else {
+        add(T, e.name, src, { expect: 'ok' });
+      }
+    }
+    add(T, 'field_capture_explicit_mut', `
+struct State { a: u64, b: u64 }
+fn run_cb<F: FnMut(u64) -> u64>(f: F, n: u64) -> u64 { f(n) }
+fn main() {
+    mut st := State { a: 1, b: 10 };
+    x := run_cb([&mut st.a] |k| { st.a += k; st.a }, st.b);
+    println(f"{x}");
+}`, { expect: 'ok', stdout: '11' });
+    add(T, 'field_capture_whole_struct_hint', `
+struct State { a: u64, b: u64 }
+fn run_cb<F: FnMut(u64) -> u64>(f: F, n: u64) -> u64 { f(n) }
+fn main() {
+    mut st := State { a: 1, b: 10 };
+    x := run_cb(|k| { st.a += k; st.a }, st.b);
+    println(f"{x}");
+}`, { expect: 'refused', diagMatch: 'E0006', reason: 'implicit whole-struct borrow conflicts with st.b; E0006 should suggest [&mut st.a]' });
+    add(T, 'thread_spawn_fnonce_owned_string', `
+use thread;
+fn eat(s: string) -> u64 { s.len() }
+fn main() {
+    s := "abcde".to_string();
+    h := thread::spawn(thread::Config { .. }, [move s] |_ctx| eat(s)).expect("spawn");
+    println(f"{h.join()}");
+}`, { expect: 'ok', stdout: '5' });
+    add(T, 'thread_spawn_fnonce_linear', `
+use thread;
+struct Ticket: linear { id: u64 }
+fn close_ticket(t: Ticket) -> u64 { { id } := t; id }
+fn main() {
+    t := Ticket { id: 7 };
+    h := thread::spawn(thread::Config { .. }, [move t] |_ctx| close_ticket(t)).expect("spawn");
+    println(f"{h.join()}");
+}`, { expect: 'ok', stdout: '7' });
+    add(T, 'task_scope_across_linear', `
+struct Ticket: linear { id: u64 }
+fn close_ticket(t: Ticket) -> u64 { { id } := t; id }
+fn main() {
+    t := Ticket { id: 7 };
+    r := task_scope([move t] |sc| -> u64 {
+        h := sc.spawn([move t] || close_ticket(t));
+        h.join()
+    });
+    println(f"{r}");
+}`, { expect: 'ok', stdout: '7' });
+  }
+
+  // -------------------------------------------------------------------------
+  // Table 5: effects x how callee is reached (harmless + violating)
+  // -------------------------------------------------------------------------
+  {
+    const T = 't05_effects_x_call_routes';
+    const m2 = loadJson('matrix2.json').filter(e => e.name.startsWith('ef_'));
+    for (const e of m2) {
+      const bad = e.name.endsWith('_bad');
+      const unpromisedDyn = e.name.endsWith('__dyn_I_good');
+      add(T, e.name, e.source, bad
+        ? { expect: 'refused', reason: 'violating callee must be rejected under enclosing effect constraint' }
+        : unpromisedDyn
+          ? { expect: 'refused', reason: 'dyn dispatch on an interface method without an effect promise cannot satisfy caller effect constraint' }
+          : { expect: 'ok' });
+    }
+    add(T, 'clamp_proved_cross_module_no_alloc', `
+$no_alloc fn f(n: u64) -> u64 { n.clamp(16, 4096) }
+fn main() { println(f"{f(100)}"); }`, { expect: 'ok', stdout: '100' });
+    add(T, 'clamp_proved_cross_module_no_block', `
+$no_block fn f(n: u64) -> u64 { n.clamp(16, 4096) }
+fn main() { println(f"{f(100)}"); }`, { expect: 'ok', stdout: '100' });
+    add(T, 'mutex_trylock_no_suspend', `
+use sync;
+$no_suspend fn try_read(m: &Mutex<u64>) -> u64? { m.try_lock(|v| v.*) }
+fn main() {
+    m := Mutex::new(42u64);
+    if Some(x) := try_read(&m) { println(f"{x}"); }
+}`, { expect: 'ok', stdout: '42' });
+    add(T, 'interface_effect_param', `
+interface Runner {
+    fn run<$E>(&self, f: Fn<$E>(u64) -> u64, x: u64) -> u64;
+}
+struct R {}
+impl Runner for R {
+    fn run<$E>(&self, f: Fn<$E>(u64) -> u64, x: u64) -> u64 { f(x) }
+}
+fn main() { r := R {}; println(f"{r.run(|x| x + 1, 9)}"); }`, { expect: 'ok', stdout: '10' });
+    add(T, 'interface_method_no_alloc_dyn_good', `
+interface Stage { $no_alloc fn step(&self, x: u64) -> u64; }
+struct Gain {}
+impl Stage for Gain { $no_alloc fn step(&self, x: u64) -> u64 { x + 1 } }
+$no_alloc fn run(s: &dyn Stage, x: u64) -> u64 { s.step(x) }
+fn main() { g := Gain {}; println(f"{run(&g, 6)}"); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'interface_method_no_alloc_impl_bad', `
+interface Stage { $no_alloc fn step(&self, x: u64) -> u64; }
+struct Bad {}
+impl Stage for Bad { fn step(&self, x: u64) -> u64 { v := []u64[x]; v[0] } }
+fn main() { b := Bad {}; println(f"{b.step(1)}"); }`, { expect: 'refused', reason: 'impl of $no_alloc interface method may not allocate' });
+    add(T, 'lifetime_named_no_alloc_refused', `
+struct S {}
+impl S { fn go<no_alloc>(&self) -> u64 { 1 } }
+fn main() { s := S {}; println(f"{s.go()}"); }`, { expect: 'refused', reason: 'S12: unused lifetime and effect-named lifetime parameter must be refused' });
+  }
+
+  // -------------------------------------------------------------------------
+  // Table 6: contracts x how callee is reached + stale-fact attacks + prover battery
+  // -------------------------------------------------------------------------
+  {
+    const T = 't06_contracts_x_call_routes';
+    add(T, 'direct_proved_ok', `
+fn pos(x: u64) -> u64 requires x > 0 ensures result > 0 { x }
+$strict fn caller() -> u64 { pos(5) }
+fn main() { println(f"{caller()}"); }`, { expect: 'ok', stdout: '5' });
+    add(T, 'direct_unproved_strict_refused', `
+fn pos(x: u64) -> u64 requires x > 0 { x }
+$strict fn caller(x: u64) -> u64 { pos(x) }
+fn main() { println(f"{caller(5)}"); }`, { expect: 'refused', reason: '$strict refuses unproved requires obligation' });
+    add(T, 'direct_false_const_refused', `
+fn pos(x: u64) -> u64 requires x > 0 { x }
+fn main() { println(f"{pos(0)}"); }`, { expect: 'refused', reason: 'statically false requires argument is always refused' });
+    add(T, 'strict_impl_method', `
+struct Ring { buf: []u64, head: u64 }
+impl Ring {
+    $strict fn peek(&self) -> u64 requires self.head < self.buf.len() { self.buf[self.head] }
+}
+fn main() { r := Ring { buf: []u64[5, 6], head: 1 }; println(f"{r.peek()}"); }`, { expect: 'ok', stdout: '6' });
+    add(T, 'strict_fn_ptr_conversion_refused', `
+fn pos(x: u64) -> u64 requires x > 0 { x }
+$strict fn take() -> fn(u64) -> u64 { pos }
+fn main() { f := take(); println(f"{f(1)}"); }`, { expect: 'refused', reason: '$strict forbids erasing a refined fn to an unrefined fn pointer' });
+    add(T, 'struct_len_predicate_allows_elem_write', `
+struct Buf { data: []f32, n: u64 requires self.n <= self.data.len() }
+fn zero(b: &mut Buf) {
+    for i in b.n { b.data[i] = 0.0; }
+}
+fn main() { mut b := Buf { data: []f32[1.0, 2.0], n: 2 }; zero(&mut b); println(f"{b.data[0]}"); }`, { expect: 'ok', stdout: '0' });
+    // All 16 stale-fact attacks from tests/design-completion/stale-facts.json (MUST ALL BE REFUSED!)
+    for (const e of loadJson('stale-facts.json')) {
+      add(T, `stale_${e.name}`, e.source, { expect: 'refused', flags: ['--strict-refinements'], reason: 'stale-fact prover soundness attack must be refused under --strict-refinements' });
+    }
+    // All 15 prover-battery cases from tests/design-completion/prover-battery.json
+    for (const e of loadJson('prover-battery.json')) {
+      add(T, `battery_${e.name}`, e.source, { expect: 'ok' });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Table 7: generics x operators, bounds, dyn conversion, interface methods
+  // -------------------------------------------------------------------------
+  {
+    const T = 't07_generics_x_ops_bounds_dyn';
+    add(T, 'copy_bound_fn', `
+fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }
+fn main() { (a, b) := dup(7u64); println(f"{a + b}"); }`, { expect: 'ok', stdout: '14' });
+    add(T, 'copy_bound_struct', `
+$copy struct Wrap<T: Copy> { v: T }
+fn main() { w := Wrap { v: 7u64 }; w2 := w; println(f"{w.v + w2.v}"); }`, { expect: 'ok', stdout: '14' });
+    add(T, 'ord_operator_slice_elements', `
+use order;
+fn max_idx<T: order::Ord>(xs: &[T]) -> u64? {
+    if xs.len() == 0 { return None; }
+    mut best: u64 = 0;
+    for i in 1..xs.len() {
+        if xs[i] > xs[best] { best = i; }
+    }
+    Some(best)
+}
+fn main() { xs := []u64[3, 9, 5]; if Some(i) := max_idx(&xs) { println(f"{i}"); } }`, { expect: 'ok', stdout: '1' });
+    add(T, 'eq_operator_slice_elements', `
+use ops;
+fn has<T: ops::Eq>(xs: &[T], wanted: &T) -> bool {
+    for i in xs.len() { if xs[i] == wanted.* { return true; } }
+    false
+}
+fn main() { xs := []u64[1, 2, 3]; w: u64 = 2; println(f"{has(&xs, &w)}"); }`, { expect: 'ok', stdout: 'true' });
+    add(T, 'generic_to_boxed_dyn', `
+interface Show { fn val(&self) -> u64; }
+struct A { n: u64 }
+impl Show for A { fn val(&self) -> u64 { self.n } }
+fn box_it<T: Show + Owned>(x: T) -> ^dyn Show { ^x }
+fn main() { b := box_it(A { n: 7 }); println(f"{b.val()}"); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'generic_int_lit_negative', `
+fn make<T>(a: T, b: T, f: Fn(T) -> T) -> T { f(a) + f(b) }
+fn main() { x: i64 = make(-2, 8, |v| v); println(f"{x}"); }`, { expect: 'ok', stdout: '6' });
+    add(T, 'concrete_impl_generic_struct', `
+struct Boxed<T> { v: T }
+impl Boxed<u64> { fn dbl(&self) -> u64 { self.v * 2 } }
+fn main() { b := Boxed { v: 21u64 }; println(f"{b.dbl()}"); }`, { expect: 'ok', stdout: '42' });
+  }
+
+  // -------------------------------------------------------------------------
+  // Table 8: containers x element kinds (70 cells + chk_* from matrix.json + Phase 5 cells)
+  // -------------------------------------------------------------------------
+  {
+    const T = 't08_containers_x_elements';
+    const m1 = loadJson('matrix.json').filter(e =>
+      e.name.startsWith('containers_x_') || e.name.startsWith('chk_')
+    );
+    const t08DeliberateRefusals = new Map([
+      ['containers_x_element_kind_borrow_u64__T', 'ungrouped &T? is forbidden by grammar; must write (&T)?'],
+      ['containers_x_element_kind_linear_map_value', 'E6201: Map drops overwritten/remaining values and cannot hold linear values'],
+      ['containers_x_element_kind_result_E_u64__map_value', 'E6201: Map drops overwritten/remaining values and cannot hold must-handle E!T values'],
+    ]);
+    for (const e of m1) {
+      if (t08DeliberateRefusals.has(e.name)) {
+        add(T, e.name, e.source, { expect: 'refused', reason: t08DeliberateRefusals.get(e.name) });
+      } else {
+        add(T, e.name, e.source, { expect: 'ok' });
+      }
+    }
+    add(T, 'vec_ctor_borrowed_str', `
+fn main() {
+    mut v := []&str();
+    v.push("hi");
+    println(f"{v[0]}");
+}`, { expect: 'ok', stdout: 'hi' });
+    add(T, 'map_ctor_borrowed_str_key', `
+fn main() {
+    mut m := [&str: u64]();
+    m.insert("a", 7);
+    if Some(v) := m.get(&"a") { println(f"{v.*}"); }
+}`, { expect: 'ok', stdout: '7' });
+    add(T, 'vec_literal_region_view', `
+struct View<a> { data: &a [u64] }
+fn main() {
+    xs := []u64[10, 20];
+    vs := []View[View { data: &xs }];
+    println(f"{vs[0].data[1]}");
+}`, { expect: 'ok', stdout: '20' });
+    add(T, 'nested_const_generic_array', `
+fn sum<@R: u64, @C: u64>(m: &[R][C]f64) -> f64 {
+    mut s: f64 = 0.0;
+    for r in R { for c in C { s += m[r][c]; } }
+    s
+}
+fn main() { m: [2][2]f64 = [[1.0, 2.0], [3.0, 4.0]]; println(f"{sum(&m)}"); }`, { expect: 'ok', stdout: '10' });
+    add(T, 'const_expr_array_len', `
+fn twice<@N: u64>() -> [N * 2]u64 { [0u64; N * 2] }
+fn main() { a := twice<3>(); println(f"{a.len()}"); }`, { expect: 'ok', stdout: '6' });
+    add(T, 'nested_map_index_assign', `
+fn main() {
+    mut m := [string: [string: u64]]();
+    m.insert("a".to_string(), [string: u64]());
+    m["a"]["b"] = 2;
+    println(f"{m[\"a\"][\"b\"]}");
+}`, { expect: 'ok', stdout: '2' });
+    add(T, 'for_kv_consumes_map', `
+fn main() {
+    mut m := [string: u64]();
+    m.insert("a".to_string(), 3);
+    m.insert("b".to_string(), 4);
+    mut s: u64 = 0;
+    for k, v in m { _ := k; s += v; }
+    println(f"{s}");
+}`, { expect: 'ok', stdout: '7' });
+  }
+
+  // -------------------------------------------------------------------------
+  // Table 9: borrowed types x containers, closures, iterators, results + 16 borrow attacks
+  // -------------------------------------------------------------------------
+  {
+    const T = 't09_borrows_x_contexts';
+    add(T, 'for_over_vec_of_refs', `
+fn main() {
+    a: u64 = 3;
+    b: u64 = 4;
+    mut v: []&u64 = [];
+    v.push(&a);
+    v.push(&b);
+    mut s: u64 = 0;
+    for x in v { s += x.*; }
+    println(f"{s}");
+}`, { expect: 'ok', stdout: '7' });
+    add(T, 'mut_string_compound_append', `
+fn add_x(s: &mut string) { s.* += "x"; }
+fn main() { mut s := "hi".to_string(); add_x(&mut s); println(f"{s}"); }`, { expect: 'ok', stdout: 'hix' });
+    add(T, 'mut_u64_compound_add', `
+fn inc(n: &mut u64) { n.* += 5; }
+fn main() { mut n: u64 = 2; inc(&mut n); println(f"{n}"); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'region_view_in_result', `
+struct E {}
+struct View<a> { x: &a u64 }
+fn get<a>(x: &a u64) -> E!View<a> { View { x } }
+fn main() { a: u64 = 7; v := get(&a).expect("ok"); println(f"{v.x.*}"); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'region_view_in_closure', `
+struct View<a> { x: &a u64 }
+fn main() {
+    a: u64 = 7;
+    v := View { x: &a };
+    f := || v.x.*;
+    println(f"{f()}");
+}`, { expect: 'ok', stdout: '7' });
+    add(T, 'borrowing_iterator_sound_ok', `
+interface BorrowIter { type Item; fn next(&mut self) -> (&Self::Item)?; }
+struct BufIter { buf: []u64, idx: u64 }
+impl BorrowIter for BufIter {
+    type Item = u64;
+    fn next(&mut self) -> (&u64)? {
+        if self.idx >= self.buf.len() { return None; }
+        i := self.idx; self.idx += 1;
+        Some(&self.buf[i])
+    }
+}
+fn main() {
+    mut it := BufIter { buf: []u64[7, 8], idx: 0 };
+    if Some(r) := it.next() { println(f"{r.*}"); }
+}`, { expect: 'ok', stdout: '7' });
+    // All 16 borrow-checker soundness attacks (MUST ALL BE REFUSED!)
+    for (const e of loadJson('borrow-attacks.json')) {
+      add(T, `attack_${e.name}`, e.source, { expect: 'refused', reason: 'borrow-checker soundness attack must be refused' });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Table 10: errors and linear values x ?, ??, defer, errdefer, containers, spawn, trap policies
+  // -------------------------------------------------------------------------
+  {
+    const T = 't10_errors_linear_x_control';
+    for (const e of loadJson('crash.json')) {
+      add(T, `crash_${e.name}`, e.source, { expect: 'ok' });
+    }
+    add(T, 'result_must_handle_refused', `
+struct E {}
+fn f() -> E!u64 { 1 }
+fn main() { f(); }`, { expect: 'refused', diagMatch: 'E6200', reason: 'must-handle E!T cannot be silently discarded' });
+    add(T, 'linear_drop_refused', `
+struct L: linear { id: u64 }
+fn main() { x := L { id: 1 }; _ := x; }`, { expect: 'refused', diagMatch: 'E6202', reason: 'linear value must be explicitly consumed' });
+    add(T, 'linear_vec_empty_after_pop', `
+struct Ticket: linear { id: u64 }
+fn close_t(t: Ticket) -> u64 { { id } := t; id }
+fn main() {
+    mut v := []Ticket[Ticket { id: 3 }, Ticket { id: 4 }];
+    mut s: u64 = 0;
+    while Some(t) := v.pop() { s += close_t(t); }
+    println(f"{s}");
+}`, { expect: 'ok', stdout: '7' });
+    add(T, 'errdefer_runs_on_err_only', `
+struct E {}
+fn run(fail_it: bool) -> E!u64 {
+    errdefer { println("err"); }
+    defer { println("always"); }
+    if fail_it { return E {}; }
+    7
+}
+fn main() {
+    _ := run(true).ignore();
+    _ := run(false).ignore();
+}`, { expect: 'ok', stdout: 'always\nerr\nalways' });
+    add(T, 'trap_policy_contain_worker', `
+fn main() {
+    task_scope(|sc| {
+        h := sc.spawn(|| { assert(false); 1u64 });
+        match h.try_join() {
+            _: TaskFailure => println("caught"),
+            v: u64 => println(f"{v}"),
+        }
+    });
+}`, { expect: 'ok', flags: ['--trap-policy=contain'], stdout: 'caught' });
+    add(T, 'trap_policy_abort_try_join_refused', `
+fn main() {
+    task_scope(|sc| {
+        h := sc.spawn(|| { assert(false); 1u64 });
+        _ := h.try_join().ignore();
+    });
+}`, { expect: 'refused', reason: 'try_join is refused under default --trap-policy=abort' });
+    add(T, 'trap_policy_abort_default_aborts', `
+fn main() {
+    task_scope(|sc| {
+        h := sc.spawn(|| { assert(false); 1u64 });
+        _ := h.join();
+    });
+}`, { expect: 'ok', expectRunFail: true });
+  }
+
+  // -------------------------------------------------------------------------
+  // Table 11: literals and defaults x contexts
+  // -------------------------------------------------------------------------
+  {
+    const T = 't11_literals_defaults_x_contexts';
+    add(T, 'range_i32_typed', `
+fn main() {
+    mut s: i32 = 0;
+    for x in 0i32..3i32 { s += x; }
+    println(f"{s}");
+}`, { expect: 'ok', stdout: '3' });
+    add(T, 'range_negative_bounds', `
+fn main() {
+    mut s: i64 = 0;
+    for x in -2..3 { s += x; }
+    println(f"{s}");
+}`, { expect: 'ok', stdout: '0' });
+    add(T, 'const_trap_u64_underflow_refused', `
+fn main() { x: u64 = 3 - 5; println(f"{x}"); }`, { expect: 'refused', reason: 'compile-time visible integer underflow (3 - 5) must be a compile error' });
+    add(T, 'const_trap_shift_64_refused', `
+fn main() { x: u64 = 1u64 << 64; println(f"{x}"); }`, { expect: 'refused', reason: 'compile-time visible shift overflow (1 << 64) must be a compile error' });
+    add(T, 'ascii_char_default_prints_char', `
+fn main() { c := 'a'; println(f"{c}"); }`, { expect: 'ok', stdout: 'a' });
+    add(T, 'unicode_char_prints_char', `
+fn main() { c := '\\u{e9}'; println(f"{c}"); }`, { expect: 'ok', stdout: '\u00e9' });
+    add(T, 'derive_ord_float_consistency', `
+$derive(Eq, Ord)
+struct Score { v: f64 }
+fn main() { a := Score { v: 1.0 }; b := Score { v: 2.0 }; println(f"{a < b}"); }`, { expect: 'ok', stdout: 'true' });
+    add(T, 'shadow_loop_unused_warning', `
+fn main() {
+    mut total: u64 = 0;
+    for i in 3u64 {
+        total := total + i;
+    }
+    println(f"{total}");
+}`, { expect: 'refused', flags: ['--deny-warnings'], reason: 'S14: unused shadowed binding must warn (and fail under --deny-warnings)' });
+    add(T, 'struct_default_dotdot', `
+struct Cfg { a: u64 = 3, b: u64 = 4 }
+fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok', stdout: '14' });
+  }
+
+  return cells;
+}
+
+function isInternalCrash(rc, signal, text) {
+  if (signal) return `signal:${signal}`;
+  if (rc < 0 || rc >= 128) return `exit_signal:${rc}`;
+  if (/compiler\/[a-z_]+\.grl:\d+:\d+/.test(text)) return 'compiler_internal_abort';
+  if (/error: runtime abort|segmentation fault|illegal instruction/i.test(text)) return 'compiler_runtime_abort';
+  return null;
+}
+
+function spawnAsync(cmd, argv, opts) {
+  return new Promise(resolve => {
+    const child = spawn(cmd, argv, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', d => { stdout += d; });
+    child.stderr.on('data', d => { stderr += d; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), opts.timeoutMs ?? 20000);
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? -1, signal, stdout, stderr });
+    });
+  });
+}
+
+async function runCell(compiler, workRoot, c) {
+  const dir = join(workRoot, c.id.replace(/[^A-Za-z0-9_.-]+/g, '_'));
+  mkdirSync(dir, { recursive: true });
+  const srcPath = join(dir, 'main.grl');
+  const binPath = join(dir, 'prog');
+  writeFileSync(srcPath, c.source + '\n');
+  if (c.extraFiles) {
+    for (const [k, v] of Object.entries(c.extraFiles)) writeFileSync(join(dir, k), v);
+  }
+  const env = { ...process.env, GRAIL_HOME: root, SDL_AUDIODRIVER: 'dummy' };
+  const buildRes = await spawnAsync(compiler, ['build', ...c.flags, srcPath, '-o', binPath], { cwd: dir, env, timeoutMs: 25000 });
+  const combined = `${buildRes.stderr}\n${buildRes.stdout}`.trim();
+  const crash = isInternalCrash(buildRes.code, buildRes.signal, combined);
+  if (crash) {
+    return { ...c, status: 'FAIL_CRASH', detail: `compiler ${crash}: ${combined.slice(0, 220)}` };
+  }
+  if (c.expect === 'refused') {
+    if (buildRes.code === 0) {
+      return { ...c, status: 'FAIL_WRONG', detail: 'expected refused, but compiled cleanly' };
+    }
+    if (c.diagMatch && !combined.includes(c.diagMatch)) {
+      return { ...c, status: 'FAIL_BAD_DIAG', detail: `missing ${c.diagMatch} in: ${combined.slice(0, 180)}` };
+    }
+    return { ...c, status: 'PASS_REFUSED', detail: '' };
+  }
+  // expect === 'ok'
+  if (buildRes.code !== 0) {
+    const lines = combined.split('\n').filter(l => l.trim() && !l.startsWith('Compiling [') && !l.startsWith('Cached ['));
+    return { ...c, status: 'FAIL_COMPILE', detail: lines.slice(0, 4).join(' | ').slice(0, 220) };
+  }
+  if (!c.run) return { ...c, status: 'PASS_OK', detail: '' };
+  const runRes = await spawnAsync(binPath, [], { cwd: dir, env, timeoutMs: 10000 });
+  if (c.expectRunFail) {
+    if (runRes.code === 0 && !runRes.signal) {
+      return { ...c, status: 'FAIL_WRONG', detail: 'expected non-zero/abort exit, got 0' };
+    }
+    return { ...c, status: 'PASS_OK', detail: '' };
+  }
+  if (runRes.signal || runRes.code >= 128 || runRes.code < 0) {
+    return { ...c, status: 'FAIL_CRASH', detail: `runtime crash code=${runRes.code} sig=${runRes.signal} err=${runRes.stderr.trim().slice(0, 140)}` };
+  }
+  if (runRes.code !== 0) {
+    return { ...c, status: 'FAIL_WRONG', detail: `runtime rc=${runRes.code} out=${JSON.stringify(runRes.stdout.trim())} err=${JSON.stringify(runRes.stderr.trim().slice(0, 140))}` };
+  }
+  if (c.stdout !== null && runRes.stdout.trim() !== c.stdout) {
+    return { ...c, status: 'FAIL_WRONG', detail: `stdout mismatch: got ${JSON.stringify(runRes.stdout.trim())}, expected ${JSON.stringify(c.stdout)}` };
+  }
+  return { ...c, status: 'PASS_OK', detail: '' };
+}
+
+const compiler = buildCompiler({ progress: false });
+let cells = buildTables();
+if (tableFilter) cells = cells.filter(c => c.table.includes(tableFilter));
+
+const workRoot = join(tmpdir(), `grail-comp-${process.pid}`);
+mkdirSync(workRoot, { recursive: true });
+const t0 = Date.now();
+const results = new Array(cells.length);
+let cursor = 0;
+async function worker() {
+  while (true) {
+    const idx = cursor++;
+    if (idx >= cells.length) return;
+    results[idx] = await runCell(compiler, workRoot, cells[idx]);
+  }
+}
+await Promise.all(Array.from({ length: Math.min(jobs, cells.length) }, () => worker()));
+rmSync(workRoot, { recursive: true, force: true });
+const elapsedS = ((Date.now() - t0) / 1000).toFixed(1);
+
+// Summarize per table
+const byTable = new Map();
+for (const r of results) {
+  if (!byTable.has(r.table)) byTable.set(r.table, { total: 0, pass: 0, compile: 0, wrong: 0, badDiag: 0, crash: 0 });
+  const s = byTable.get(r.table);
+  s.total++;
+  if (r.status === 'PASS_OK' || r.status === 'PASS_REFUSED') s.pass++;
+  else if (r.status === 'FAIL_COMPILE') s.compile++;
+  else if (r.status === 'FAIL_WRONG') s.wrong++;
+  else if (r.status === 'FAIL_BAD_DIAG') s.badDiag++;
+  else if (r.status === 'FAIL_CRASH') s.crash++;
+}
+
+let totalPass = 0, totalFail = 0, totalCrash = 0;
+console.log(`composition-matrix (${results.length} cells, ${byTable.size} tables, ${elapsedS}s):`);
+for (const [t, s] of byTable) {
+  const f = s.total - s.pass;
+  totalPass += s.pass; totalFail += f; totalCrash += s.crash;
+  console.log(`  ${t.padEnd(36)} pass=${String(s.pass).padStart(3)}/${String(s.total).padEnd(3)} fail=${String(f).padStart(3)} (compile=${s.compile} wrong=${s.wrong} diag=${s.badDiag} CRASH=${s.crash})`);
+}
+console.log(`TOTAL: pass=${totalPass}/${results.length} fail=${totalFail} (CRASH/ICE=${totalCrash})`);
+
+const failing = results
+  .filter(r => r.status !== 'PASS_OK' && r.status !== 'PASS_REFUSED')
+  .map(r => ({ id: r.id, table: r.table, name: r.name, expect: r.expect, status: r.status, reason: r.reason, detail: r.detail }));
+
+if (writeBaseline) {
+  const payload = {
+    generatedAt: new Date().toISOString(),
+    total: results.length,
+    tables: Object.fromEntries(byTable),
+    pass: totalPass,
+    fail: totalFail,
+    crash: totalCrash,
+    failing,
+  };
+  writeFileSync(writeBaseline, JSON.stringify(payload, null, 2) + '\n');
+  console.log(`Wrote baseline to ${writeBaseline} (${failing.length} failing cells)`);
+}
+
+if (strictMode && (totalFail > 0 || totalCrash > 0)) {
+  for (const f of failing.slice(0, 30)) {
+    console.error(`  [${f.status}] ${f.id}: ${f.detail}`);
+  }
+  process.exit(1);
+}
+if (!writeBaseline && totalCrash > 0) {
+  console.error(`UNCONDITIONAL FAILURE: ${totalCrash} crash/ICE cells detected!`);
+  for (const f of failing.filter(x => x.status === 'FAIL_CRASH')) {
+    console.error(`  [CRASH] ${f.id}: ${f.detail}`);
+  }
+  process.exit(2);
+}
