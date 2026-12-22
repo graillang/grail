@@ -11861,9 +11861,13 @@ fn move_value(c: &mut C, v: Val) -> Val {
         // constructor runs again only once this binding or argument is gone, so they are taken over
         // - a struct literal bound with `mut s = S { .. }` is built in place.
         slot = v.t;
-    } else if framed(&mut c, v.ty) {
+    } else if framed(&mut c, v.ty)
+        && ((borrowed_object(&mut c, v.ty) == 0)
+            || (binding_mode(&c, v.t) == 2)
+            || embedded_place(&mut c, resource(&mut c, v.t))) {
         // The value moves into storage of its own here: a binding, an argument or a field never
-        // shares the words of the place it came from, whose site may run again.
+        // shares the words of the place it came from, whose site may run again. An immutable local
+        // `&dyn I` cannot be replaced in place, so its 16-byte pair needs no copy on pass/dispatch.
         slot = frame_copy(&mut c, v.t, v.ty);
     } else {
         c.mir_cov += 1;
@@ -78009,9 +78013,18 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         // and re-enables range expressions inside parens (e.g. `for x in (1..6).map(...)`).
         old_nr := types::replace(&mut c.no_range, 0);
         mut inner := NO_TYPE;
-        if (c.raw == 0) && (expected != NO_TYPE) && is_f32(&mut c, expected)
-            && !postfix_changes_float_type(&mut c, skip_balanced_tokens(&mut c, pstart, 40, 41)) {
-            inner = expected;
+        if (c.raw == 0) && (expected != NO_TYPE) {
+            if is_f32(&mut c, expected) {
+                if !postfix_changes_float_type(&mut c, skip_balanced_tokens(&mut c, pstart, 40, 41)) {
+                    inner = expected;
+                }
+            } else if !is_float(&mut c, expected) && !integer(&mut c, expected) {
+                after_p := skip_balanced_tokens(&mut c, pstart, 40, 41);
+                ak := kind_at(&mut c, after_p);
+                if (ak != 46) && (ak != 91) && (ak != 40) && (ak != 63) {
+                    inner = expected;
+                }
+            }
         }
         istart := c.pos;
         v := expr_expected(&mut c, 0, inner);
@@ -89302,9 +89315,9 @@ fn settle_flex(c: &mut C, i: u64, value_ty: u64) -> u64 {
                 c.tolerant = 1;
             }
         }
-        text := tok_text(&mut c, lit);
-        mut wide := float_bits_p(&mut c, text, 53);
-        mut narrow := float_bits_p(&mut c, text, 24);
+        text := c.flit_texts[lit - 1].clone();
+        mut wide := float_bits_p(&mut c, &text, 53);
+        mut narrow := float_bits_p(&mut c, &text, 24);
         if neg != 0 {
             wide = wide ^ 9223372036854775808;
             narrow = narrow ^ 9223372036854775808;
