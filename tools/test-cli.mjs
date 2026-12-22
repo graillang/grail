@@ -2213,4 +2213,121 @@ fn main() { f(); }
   assert.equal(String(execute(cycRel, [], hostTarget).stdout).trim(), '42');
   checks++;
 }
+// P1.15b: diagnostic messages, exact spans, no internal names, and borrow errors (code + both locations + help).
+{
+  const p15b = join(work, 'p1_15b');
+  mkdirSync(p15b, { recursive: true });
+  const diagChecks = [
+    {
+      name: 'result_no_method',
+      src: 'fn f() -> u64!u64 { Ok(1) }\nfn main() { _ := f().bogus(); }\n',
+      want: ['`u64!u64` has no method `bogus`', ':2:22'],
+      forbid: ['Result2_1', 'has no variant'],
+    },
+    {
+      name: 'iface_no_method',
+      src: 'interface Foo { fn ok(&self) -> u64; }\nfn main() { _ := Foo::missing(); }\n',
+      want: ['error[E0002]: unknown method `missing` on interface `Foo`', ':2:23'],
+      forbid: ['.interface_'],
+    },
+    {
+      name: 'e6200_derive_span',
+      src: '$derive(Error)\nstruct Bad { code: u64 }\nfn mk() -> Bad!u64 { Ok(1) }\nfn main() { v := mk(); }\n',
+      want: ['error[E6200]: result must be handled', ':4:24', '`v` is never handled', '= help:'],
+      forbid: ['impl errs::Error'],
+    },
+    {
+      name: 'unknown_bound_span',
+      src: 'fn f<T: BogusBound>(x: T) -> T { x }\nfn main() { _ := f(1); }\n',
+      want: ['unknown interface in generic bound: `BogusBound`', ':1:9'],
+      forbid: [':3:1'],
+    },
+    {
+      name: 'sync_mutex_builtin',
+      src: 'use sync;\nfn main() { _ := sync::Mutex::new(1); }\n',
+      want: ['`Mutex` is a built-in type, not a declaration in `sync`', ':2:24', 'write `Mutex::new(...)` directly'],
+      forbid: ['unknown enum'],
+    },
+    {
+      name: 'misspelled_variant_span',
+      src: 'enum Color { Red, Green, Blue }\nfn f(c: Color) -> u64 {\n    match c {\n        Color::Red => 1,\n        Color::Gren => 2,\n        _ => 0,\n    }\n}\nfn main() { _ := f(Color::Red); }\n',
+      want: ['`Color` has no variant `Gren`', ':5:16', 'did you mean `Green`?'],
+      forbid: [':5:21'],
+    },
+    {
+      name: 'borrow_conflict_both_locs',
+      src: 'fn main() { mut x := 1; r := &mut x; _ := &x; println(r.*); }\n',
+      want: ['error[E0008]: borrow conflicts with active access', '`r` borrows `x` here', 'the borrow is still in use here', '= help:'],
+      forbid: [],
+    },
+    {
+      name: 'storage_ends_borrowed',
+      src: 'fn main() { mut out: &u64 = &0; { x := 5; out = &x; } println(out.*); }\n',
+      want: ['error[E0008]: storage ends while borrowed', ':1:53', '`out` borrows `x` here', 'the borrow is still in use here', '= help:'],
+      forbid: [],
+    },
+    {
+      name: 'move_while_borrowed',
+      src: 'fn main() { s := "hi".to_string(); r := &s; t := s; println(r.*); println(t); }\n',
+      want: ['error[E0007]: move of unavailable or borrowed value', ':1:45', '`r` borrows `s` here', 'the borrow is still in use here', '= help:'],
+      forbid: [],
+    },
+    {
+      name: 'double_move_both_locs',
+      src: 'fn main() { s := "hi".to_string(); a := s; b := s; println(a); println(b); }\n',
+      want: ['error[E0006]:', '`s` was moved here', '= help:'],
+      forbid: [],
+    },
+    {
+      name: 'readonly_deref_write',
+      src: 'fn f(x: &u64) { x.* = 2; }\nfn main() { v := 1; f(&v); }\n',
+      want: ['error[E0009]: mutation through readonly reference', ':1:19', '`x` is a shared borrow declared here', '= help:'],
+      forbid: [':1:26'],
+    },
+    {
+      name: 'readonly_field_write',
+      src: 'struct S { a: u64 }\nfn f(s: &S) { s.a = 2; }\nfn main() { s := S { a: 1 }; f(&s); }\n',
+      want: ['error[E0009]: mutation through readonly frame', '`s` is a shared borrow declared here', '= help:'],
+      forbid: [],
+    },
+    {
+      name: 'return_local_escape',
+      src: 'fn f(a: &u64) -> &u64 { x := 5; &x }\nfn main() { v := 1; _ := f(&v); }\n',
+      want: ['error[E0010]: returned borrow escapes its declared input lifetime', '`x` is a local value declared here', '= help:'],
+      forbid: [],
+    },
+    {
+      name: 'return_wrong_lifetime',
+      src: 'fn pick<a, b>(x: &a u64, y: &b u64) -> &a u64 { y }\nfn main() { x := 1; y := 2; _ := pick(&x, &y); }\n',
+      want: ['error[E0010]: returned borrow escapes its declared input lifetime', '`y` is declared with a different input lifetime here', '= help:'],
+      forbid: [],
+    },
+    {
+      name: 'two_mut_same_call',
+      src: 'fn g(a: &mut u64, b: &mut u64) { a.* = 1; b.* = 2; }\nfn main() { mut x := 0; g(&mut x, &mut x); }\n',
+      want: ['error[E0008]: borrow conflicts with active access', 'the earlier borrow of `x` starts here', '= help:'],
+      forbid: [],
+    },
+    {
+      name: 'removed_no_future_version',
+      src: 'fn main() { _ := comptime 1 + 2; }\n',
+      want: ['the `comptime` keyword was removed: write `@` before the expression'],
+      forbid: ['0.10.0'],
+    },
+  ];
+  for (const dc of diagChecks) {
+    const file = join(p15b, `${dc.name}.grl`);
+    writeFileSync(file, dc.src);
+    const r = spawnSync(grail, ['check', file], { cwd: p15b, encoding: 'utf8', timeout: 30_000 });
+    const out = r.stdout + r.stderr;
+    assert.notEqual(r.status, 0, `p15b ${dc.name}: expected refusal`);
+    for (const sub of dc.want) {
+      assert.ok(out.includes(sub), `p15b ${dc.name}: missing ${JSON.stringify(sub)} in:\n${out}`);
+    }
+    for (const bad of dc.forbid) {
+      assert.ok(!out.includes(bad), `p15b ${dc.name}: forbidden ${JSON.stringify(bad)} found in:\n${out}`);
+    }
+    checks++;
+  }
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

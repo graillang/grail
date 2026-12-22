@@ -294,7 +294,9 @@ struct Interface {
     // `interface Add<Rhs = Self>`: the interface's own type parameters, type parameters 1.. of
     // every method (after Self), and each one's default (a type that may name Self), or NO_TYPE.
     params: [][]u8,
-    param_defaults: []u64
+    param_defaults: []u64,
+    ref_file: u64,
+    ref_pos: u64
 }
 struct Implementation {
     contract: u64,
@@ -1222,6 +1224,8 @@ struct C {
     hasbreak: u64,
     bonds: []Bond,
     pointers: []Pointer,
+    loan_at: []u64,
+    move_at: []u64,
     origins: []Origin,
     scope_end: u64,
     // Per-body index for `last_name` (one linear pass per function body `[ln_start, ln_end)`).
@@ -8401,9 +8405,11 @@ fn call_bonds(
             }
         }
         if (k == 7) && (target_of(&mut c, result.t) == 0) {
+            diag_help(&mut c, "return an owned value or derive the reference from an input parameter with the declared lifetime");
             fail(&mut c, "reference result has no declared frame source");
         }
         if !has_bonds(&mut c, holder) {
+            diag_help(&mut c, "return an owned value or derive the borrow from an input parameter with the declared lifetime");
             fail(&mut c, "borrowed result has no declared input source");
         }
     }
@@ -9107,6 +9113,10 @@ fn drop_slot(c: &mut C, slot: u64) {
             capture_authority(&mut c, place);
             if ownership::drop_value(&mut c.check, place) != 0 {
                 pointer_conflict(&mut c, place, "drop", 0);
+                borrow_context(&mut c, place, "drop");
+                if c.diag_labels.len() == 0 {
+                    move_context(&mut c, place);
+                }
                 fail(&mut c, "drop of moved or unavailable value");
             }
         }
@@ -9738,11 +9748,13 @@ fn require_mutable_binding(c: &mut C, slot: u64, storage: u64) {
                 if a != 0 {
                     info := &c.resources[a - 1];
                     at := info.ty;
+                    ap := info.place;
                     if ty_kind(&mut c, at) == 7 {
                         if ty_mode(&mut c, at) != 0 {
                             return;
                         }
-                        fail_readonly(&mut c, place, "frame");
+                        rp := if place_name(&mut c, place).len() != 0 { place } else { ap };
+                        fail_readonly(&mut c, rp, "frame");
                     }
                 }
             }
@@ -9790,6 +9802,7 @@ fn require_write(c: &mut C, slot: u64) {
             info := &c.resources[r - 1];
             ty := info.ty;
             if ty_mode(&mut c, ty) == 0 {
+                readonly_context(&mut c, authority, target, "write");
                 fail(&mut c, "write through readonly frame");
             }
             loan := authority_loan(&mut c, authority, target);
@@ -9797,6 +9810,7 @@ fn require_write(c: &mut C, slot: u64) {
                 fail(&mut c, "field write has no authority");
             }
             if ownership::access_loan(&c.check, loan, target, 1) != 0 {
+                borrow_context(&mut c, target, "modify");
                 fail(&mut c, "field write conflicts with active loan");
             }
         } else {
@@ -9839,6 +9853,9 @@ fn require_write(c: &mut C, slot: u64) {
             info := &c.resources[r - 1];
             ty := info.ty;
             if ty_mode(&mut c, ty) == 0 {
+                if place_name(&mut c, place).len() == 0 {
+                    readonly_context(&mut c, authority, place, "write");
+                }
                 fail_readonly(&mut c, place, "frame");
             }
             loan := authority_loan(&mut c, authority, place);
@@ -9846,6 +9863,7 @@ fn require_write(c: &mut C, slot: u64) {
                 fail(&mut c, "write has no reference authority");
             }
             if ownership::access_loan(&c.check, loan, place, 1) != 0 {
+                borrow_context(&mut c, place, "modify");
                 fail(&mut c, "write conflicts with active loan");
             }
         } else {
@@ -10064,6 +10082,7 @@ fn bind_loan(c: &mut C, value: u64, source: u64, target: u64, mode: u64) {
             info := &c.resources[r - 1];
             ty := info.ty;
             if ty_mode(&mut c, ty) == 0 {
+                readonly_context(&mut c, authority, target, "mutably borrow");
                 fail(&mut c, "mutable borrow through readonly frame");
             }
         }
@@ -10116,6 +10135,7 @@ fn bind_loan(c: &mut C, value: u64, source: u64, target: u64, mode: u64) {
             );
         }
         pointer_conflict(&mut c, target, "borrow", (mode == 0).u64());
+        borrow_context(&mut c, target, "borrow");
         index_guard_help(&mut c, target);
         fail(&mut c, "borrow conflicts with active access");
     }
@@ -10445,14 +10465,18 @@ fn view_bonds(c: &mut C, slot: u64, source: u64, mode: u64, copied_ref: bool) {
                     info := &c.resources[r - 1];
                     ty := info.ty;
                     if ty_mode(&mut c, ty) == 0 {
+                        readonly_context(&mut c, authority, root, "mutably borrow");
                         fail(&mut c, "unique field reborrow through readonly frame");
                     }
                     parent := authority_loan(&mut c, authority, root);
                     if ownership::access_loan(&c.check, parent, root, 1) != 0 {
+                        borrow_context(&mut c, root, "mutably borrow");
+                        readonly_context(&mut c, authority, root, "mutably borrow");
                         fail(&mut c, "unique field reborrow requires mutable frame");
                     }
                 } else {
                     if !ownership::can_cleanup(&c.check, root) {
+                        borrow_context(&mut c, root, "mutably borrow");
                         fail(&mut c, "field frame is shared");
                     }
                 }
@@ -10481,6 +10505,7 @@ fn view_bonds(c: &mut C, slot: u64, source: u64, mode: u64, copied_ref: bool) {
             }
         }
         if found == 0 {
+            diag_help(&mut c, "return an owned value or derive the view from an input parameter with the declared lifetime");
             fail(&mut c, "view has no lifetime source");
         }
     } else {
@@ -10533,6 +10558,7 @@ fn validate_return(c: &mut C, v: Val) {
                         if erased_iterator(&mut c, v.ty) {
                             diag_help(&mut c, "a lazy iterator still borrows its source after `.erased()`. Keep the source alive or collect owned items before returning");
                         }
+                        escape_context(&mut c, source, region);
                         fail(&mut c, "returned borrow escapes its declared input lifetime");
                     }
                 }
@@ -10576,17 +10602,32 @@ fn fail_unusable(c: &mut C, place: u64) {
             diag_help(&mut c, help);
         } else if state == 3 {
             push_bytes(&mut msg, "` may have been moved on another path");
+            mat := lookup_move_at(&c, place);
+            if mat != 0 {
+                mut mtxt := copy_bytes("`");
+                push_bytes(&mut mtxt, name);
+                push_bytes(&mut mtxt, "` was moved here");
+                diag_label(&mut c, mat, mtxt);
+            }
             mut help := copy_bytes("move it on every path or on none, or copy it (`");
             push_bytes(&mut help, name);
             push_bytes(&mut help, ".copy()`)");
             diag_help(&mut c, help);
         } else if state == 1 {
+            _ := label_local_decl(&mut c, name, "is declared here without an initial value");
             push_bytes(&mut msg, "` holds no value yet");
             mut help := copy_bytes("write it (`");
             push_bytes(&mut help, name);
             push_bytes(&mut help, " = ...`) before reading it");
             diag_help(&mut c, help);
         } else {
+            mat := lookup_move_at(&c, place);
+            if mat != 0 {
+                mut mtxt := copy_bytes("`");
+                push_bytes(&mut mtxt, name);
+                push_bytes(&mut mtxt, "` was moved here");
+                diag_label(&mut c, mat, mtxt);
+            }
             push_bytes(&mut msg, "` was moved, so it cannot be read here");
             // During replay the diagnostic points into the cleanup, not at the later move.
             // Suggest a shorter cleanup scope instead of a copy (impossible for a linear handle).
@@ -10647,6 +10688,7 @@ fn fail_readonly(c: &mut C, place: u64, kind: &[u8]) {
     mut msg := copy_bytes("mutation through readonly ");
     push_bytes(&mut msg, kind);
     if name.len() != 0 {
+        _ := label_local_decl(&mut c, name, "is a shared borrow declared here");
         push_bytes(&mut msg, ": `");
         push_bytes(&mut msg, name);
         push_bytes(&mut msg, "` is a shared borrow, so it cannot be written through");
@@ -10659,6 +10701,19 @@ fn fail_readonly(c: &mut C, place: u64, kind: &[u8]) {
             push_bytes(&mut hint, "`");
         }
         diag_help(&mut c, hint);
+    } else if c.diag_help.len() == 0 {
+        diag_help(&mut c, "take an exclusive `&mut T` borrow if mutation through this reference is intended");
+    }
+    if (0 < c.pos) && (kind_at(&mut c, c.pos) == 125) && (kind_at(&mut c, c.pos - 1) == 59) {
+        mut start := c.pos - 1;
+        while 0 < start {
+            k := kind_at(&mut c, start - 1);
+            if (k == 59) || (k == 123) || (k == 125) {
+                break;
+            }
+            start -= 1;
+        }
+        c.pos = start;
     }
     fail(&mut c, msg);
 }
@@ -10706,6 +10761,7 @@ fn observe(c: &mut C, slot: u64) {
             fail(&mut c, "access has no live reference authority");
         }
         if ownership::access_loan(&c.check, loan, place, 0) != 0 {
+            borrow_context(&mut c, place, "access");
             fail(&mut c, "reference access conflicts with active borrow");
         }
     } else {
@@ -11259,6 +11315,7 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
                 }
                 if ownership::cleanup(&mut c.check, place) != 0 {
                     pointer_conflict(&mut c, place, "", 0);
+                    borrow_context(&mut c, place, "drop");
                     fail(&mut c, "storage ends while borrowed");
                 }
                 close_loans(&mut c);
@@ -11276,6 +11333,7 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
     if place != 0 {
         if ownership::cleanup(&mut c.check, place) != 0 {
             pointer_conflict(&mut c, place, "", 0);
+            borrow_context(&mut c, place, "drop");
             fail(&mut c, "cleanup conflicts with live loan");
         }
     }
@@ -11401,8 +11459,13 @@ fn move_out(c: &mut C, v: Val) {
         capture_authority(&mut c, place);
         if ownership::take(&mut c.check, place) != 0 {
             pointer_conflict(&mut c, place, "move", 0);
+            borrow_context(&mut c, place, "move");
+            if c.diag_labels.len() == 0 {
+                move_context(&mut c, place);
+            }
             fail(&mut c, "move of unavailable or borrowed value");
         }
+        record_move_at(&mut c, place, borrow_tok(&mut c));
     }
     if flag != 0 {
         c.mir_cov += 1;
@@ -21748,6 +21811,8 @@ fn ensure_interface(c: &mut C, module: []u8, name: []u8) -> u64 {
                 supers: []u64(),
                 params: [][]u8(),
                 param_defaults: []u64(),
+                ref_file: c.file + 1,
+                ref_pos: if c.pos > 0 { c.pos - 1 } else { 0 },
             }
         );
     index_add(&mut c.iface_slots, &mut c.iface_keys, key);
@@ -22574,7 +22639,7 @@ fn lifetime_parameters(c: &mut C) {
             }
             mut value_param := eat(&mut c, "@");
             if !value_param && is(&mut c, "const") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, ":") {
-                fail(&mut c, "the `<const N>` generic spelling was removed in 0.10.0: write `<@N: T>`");
+                fail(&mut c, "the `<const N>` generic spelling was removed: write `<@N: T>`");
             }
             if value_param {
                 n := ident(&mut c);
@@ -25891,7 +25956,7 @@ fn attr_legacy_ahead(c: &mut C) -> bool {
 }
 fn reject_legacy_attr(c: &mut C) {
     name := tok_text(&mut c, c.pos + 1);
-    mut msg := copy_bytes("the `@` attribute spelling was removed in 0.10.0: write `$");
+    mut msg := copy_bytes("the `@` attribute spelling was removed: write `$");
     push_bytes(&mut msg, &name);
     push_bytes(&mut msg, "` instead");
     fail(&mut c, msg);
@@ -26152,9 +26217,38 @@ fn duplicate_msg(c: &mut C, name: &[u8]) -> []u8 {
     push_bytes(&mut msg, "` is declared twice in this module: rename one, or remove it");
     return msg;
 }
+fn decl_display_name(c: &C, decl: u64) -> []u8 {
+    m := &c.decls[decl].module;
+    if same(m, ".result") {
+        return copy_bytes("result");
+    }
+    if same(m, ".union") {
+        return copy_bytes("union");
+    }
+    if same(m, ".tuple") {
+        return copy_bytes("tuple");
+    }
+    return c.decls[decl].name.copy();
+}
+fn parse_private_id(m: &[u8], prefix: &[u8]) -> u64 {
+    if !starts_with(m, prefix) || (m.len() <= prefix.len()) {
+        return 0;
+    }
+    mut acc := 0;
+    mut i := prefix.len();
+    while i < m.len() {
+        b := m[i];
+        if (b < 48) || (b > 57) {
+            return 0;
+        }
+        acc = acc * 10 + (b - 48).u64();
+        i += 1;
+    }
+    return acc + 1;
+}
 // Field index within decl, failing when absent.
 fn find_field(c: &mut C, decl: u64, n: &[u8]) -> u64 {
-    home := c.decls[decl].name.copy();
+    home := decl_display_name(&c, decl);
     d := &c.decls[decl];
     first := d.first;
     count := d.count;
@@ -26162,6 +26256,41 @@ fn find_field(c: &mut C, decl: u64, n: &[u8]) -> u64 {
         f := &c.fields[first + i];
         if same(f.name, n) {
             return i;
+        }
+    }
+    mut limit := n.len() / 3;
+    if limit == 0 {
+        limit = 1;
+    }
+    mut best := []u8();
+    mut best_cost := limit + 1;
+    for i in count {
+        cand := c.fields[first + i].name.copy();
+        cost := edit_distance(n, cand);
+        if cost < best_cost {
+            best_cost = cost;
+            best = cand;
+        }
+    }
+    if best.len() != 0 {
+        mut help := copy_bytes("did you mean `");
+        push_bytes(&mut help, best);
+        push_bytes(&mut help, "`?");
+        diag_help(&mut c, help);
+    }
+    mut at := c.pos;
+    if (0 < at) && (kind_at(&mut c, at - 1) == 1) && same(tok_text(&mut c, at - 1), n) {
+        at -= 1;
+    } else if (0 < at) && !((kind_at(&mut c, at) == 1) && same(tok_text(&mut c, at), n)) {
+        mut back := at;
+        mut steps := 0;
+        while (0 < back) && (steps < 8) {
+            back -= 1;
+            steps += 1;
+            if (kind_at(&mut c, back) == 1) && same(tok_text(&mut c, back), n) {
+                at = back;
+                break;
+            }
         }
     }
     enum := c.decls[decl].is_enum;
@@ -26174,7 +26303,7 @@ fn find_field(c: &mut C, decl: u64, n: &[u8]) -> u64 {
     }
     push_bytes(&mut msg, n);
     push_bytes(&mut msg, "`");
-    fail(&mut c, msg);
+    fail_at(&mut c, at, msg);
     return 0;
 }
 // find_field without the error: NO_TYPE when the record has no such field.
@@ -27146,6 +27275,7 @@ fn parse_reference(c: &mut C) -> u64 {
             // `r: &dyn I = &x` in a body names an inferred local borrow: like `&x`, the value carries
             // no named region, and the loan on the referent is what the checker follows.
         } else {
+            diag_help(&mut c, "name the lifetime explicitly (for example `fn f<a>(x: &a T) -> &a U`), return an owned value, or use `&static T` for static data");
             fail(&mut c, "elided output reference needs one input lifetime");
         }
     }
@@ -27335,6 +27465,7 @@ fn parse_type_base(c: &mut C) -> u64 {
             note_input_region(&mut c, r);
         } else {
             if c.output_region == 0 {
+                diag_help(&mut c, "name the lifetime explicitly (for example `fn f<a>(x: &a T) -> &a U`), return an owned value, or use `&static T` for static data");
                 fail(&mut c, "elided output reference needs one input lifetime");
             }
             r = c.output_region;
@@ -33036,6 +33167,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         hasbreak: s.hasbreak,
         bonds: []Bond(),
         pointers: []Pointer(),
+        loan_at: []u64(),
+        move_at: []u64(),
         origins: []Origin(),
         scope_end: s.scope_end,
         ln_file: 0,
@@ -34764,6 +34897,8 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.bonds = []Bond();
     bonds_swapped(&mut c);
     c.pointers = []Pointer();
+    c.loan_at = []u64();
+    c.move_at = []u64();
     c.origins = []Origin();
     c.loop_frames = []LoopFrame();
     c.defers = []Defer();
@@ -35699,7 +35834,12 @@ fn func(c: &mut C, pass: u64, public: u64) {
         ok_u := adopt_value(&mut c, val(imm(&mut c, 0), 1), c.pos, c.pos, ret);
         ok_t := ok_u.t;
         move_out(&mut c, val(ok_t, ret));
+        after_u := c.pos;
+        if after_u > 0 {
+            c.pos = after_u - 1;
+        }
         cleanup(&mut c, 0);
+        c.pos = after_u;
         return_and_leave(&mut c, ok_t, ret);
         c.terminated = 1;
     }
@@ -35709,7 +35849,12 @@ fn func(c: &mut C, pass: u64, public: u64) {
         }
     }
     if c.terminated == 0 {
+        after_f := c.pos;
+        if after_f > 0 {
+            c.pos = after_f - 1;
+        }
         cleanup(&mut c, 0);
+        c.pos = after_f;
     }
     if tls_slot != 0 {
         tls_leave_callback(&mut c, tls_slot, adopt_slot, pin_slot);
@@ -37714,7 +37859,15 @@ fn check_interfaces(c: &mut C) {
         module := item.module.copy();
         name := item.name.copy();
         if defined == 0 {
-            fail(&mut c, "unknown interface in generic bound");
+            rf := item.ref_file;
+            rp := item.ref_pos;
+            mut msg := copy_bytes("unknown interface in generic bound: `");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, "`");
+            if rf != 0 {
+                fail_in_file(&mut c, rf - 1, rp, msg);
+            }
+            fail(&mut c, msg);
         }
         // A census of the module's names, not a reference to one: `find_decl` would report that a
         // private nominal type is not visible from whichever module happened to be parsed last, which
@@ -38596,7 +38749,7 @@ fn ct_operand(c: &mut C) -> CVal {
         return ct_bytes(&mut c, 3, bytes);
     }
     if (k == 1) && is(&mut c, "comptime") {
-        fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@` before the expression");
+        fail(&mut c, "the `comptime` keyword was removed: write `@` before the expression");
     }
     if (k == 64) && is_at(&mut c, here + 1, "embed") {
         bytes := embed_bytes(&mut c);
@@ -39351,7 +39504,7 @@ fn ct_select(c: &mut C) -> u64 {
         if !eat(&mut c, "else") { break; }
         if eat(&mut c, "@") { continue; }
         if is(&mut c, "comptime") && is_at(&mut c, c.pos + 1, "if") {
-            fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `else @if`");
+            fail(&mut c, "the `comptime` keyword was removed: write `else @if`");
         }
         if !is(&mut c, "{") { fail(&mut c, "expected { after else"); }
         if selected == NO_TYPE { selected = c.pos; }
@@ -40098,7 +40251,7 @@ fn ct_block(c: &mut C, tail: bool) -> CVal {
             ct_prefix = true;
         } else if is(&mut c, "comptime")
             && (is_at(&mut c, c.pos + 1, "for") || is_at(&mut c, c.pos + 1, "assert") || is_at(&mut c, c.pos + 1, "if")) {
-            fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@for`, `@assert` or `@if`");
+            fail(&mut c, "the `comptime` keyword was removed: write `@for`, `@assert` or `@if`");
         }
         if ct_prefix {
             if is(&mut c, "for") {
@@ -40543,7 +40696,7 @@ fn ct_for(c: &mut C, mode: u64) -> CVal {
 // A reflected field is a place on the record (`x.@f`), not a call on the descriptor.
 fn descriptor_property(c: &mut C) -> []u8 {
     if is_at(&mut c, c.pos + 2, "get") && is_at(&mut c, c.pos + 3, "(") {
-        fail(&mut c, "`f.get(x)` was removed in 0.10.0: write `x.@f`");
+        fail(&mut c, "`f.get(x)` was removed: write `x.@f`");
     }
     advance(&mut c);
     advance(&mut c);
@@ -42270,7 +42423,7 @@ fn static_resolve(c: &mut C, i: u64) {
     mut text := []u8();
     k := kind(&mut c);
     if is(&mut c, "comptime") {
-        fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@` before the initializer (`static X: T = @f();`)");
+        fail(&mut c, "the `comptime` keyword was removed: write `@` before the initializer (`static X: T = @f();`)");
     }
     if k == 64 {
         advance(&mut c);
@@ -49955,7 +50108,7 @@ fn fx_bounded_refuse(c: &mut C, n: u64, why: &[u8], hint: &[u8]) {
 fn toplevel_item(c: &mut C, pass: u64) {
     if true {
         if (kind(&mut c) == 1) && is(&mut c, "comptime") {
-            fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@if`, `@assert` or `@for`");
+            fail(&mut c, "the `comptime` keyword was removed: write `@if`, `@assert` or `@for`");
         }
         if attr_sigil_here(&mut c) {
             // Attributes a declaration carries: `$strict` (refinements), `$no_alloc` and `$no_panic`
@@ -53875,6 +54028,7 @@ fn hold_borrowed_temporary(c: &mut C, v: Val, write: u64) -> Val {
     if ty_kind(&mut c, v.ty) == 7 {
         if write != 0 {
             if ty_mode(&mut c, v.ty) == 0 {
+                readonly_context(&mut c, 0, place_of(&mut c, v.t), "mutably borrow");
                 fail(&mut c, "mutable reborrow of shared reference");
             }
         }
@@ -56300,8 +56454,13 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base: Val, update_at: u6
                         if ownership::take(&mut c.check, mp) != 0 {
                             c.pos = update_at;
                             pointer_conflict(&mut c, mp, "move", 0);
+                            borrow_context(&mut c, mp, "move");
+                            if c.diag_labels.len() == 0 {
+                                move_context(&mut c, mp);
+                            }
                             fail(&mut c, "move of unavailable or borrowed value");
                         }
+                        record_move_at(&mut c, mp, update_at);
                     }
                 }
             }
@@ -56351,6 +56510,10 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base: Val, update_at: u6
                 if ownership::cleanup(&mut c.check, uplace) != 0 {
                     c.pos = update_at;
                     pointer_conflict(&mut c, uplace, "move", 0);
+                    borrow_context(&mut c, uplace, "move");
+                    if c.diag_labels.len() == 0 {
+                        move_context(&mut c, uplace);
+                    }
                     fail(&mut c, "move of unavailable or borrowed value");
                 }
             }
@@ -57721,6 +57884,42 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         }
         c.pos = back;
         guess := suggest_name(&mut c, m, name);
+        iface_id := parse_private_id(m, ".interface_");
+        inherent_id := parse_private_id(m, ".inherent_");
+        if (iface_id >= 2) && (iface_id - 2 < c.interfaces.len()) {
+            iname := c.interfaces[iface_id - 2].name.copy();
+            if guess.len() != 0 {
+                mut help := copy_bytes("a method with a similar spelling is on `");
+                push_bytes(&mut help, iname);
+                push_bytes(&mut help, "`: `");
+                push_bytes(&mut help, guess);
+                push_bytes(&mut help, "`");
+                diag_help(&mut c, help);
+            }
+            mut msg := copy_bytes("unknown method `");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, "` on interface `");
+            push_bytes(&mut msg, iname);
+            push_bytes(&mut msg, "`");
+            fail(&mut c, msg);
+        }
+        if (inherent_id != 0) && (inherent_id - 1 < c.decls.len()) {
+            dname := decl_display_name(&c, inherent_id - 1);
+            if guess.len() != 0 {
+                mut help := copy_bytes("a method with a similar spelling is on `");
+                push_bytes(&mut help, dname);
+                push_bytes(&mut help, "`: `");
+                push_bytes(&mut help, guess);
+                push_bytes(&mut help, "`");
+                diag_help(&mut c, help);
+            }
+            mut msg := copy_bytes("unknown method `");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, "` on `");
+            push_bytes(&mut msg, dname);
+            push_bytes(&mut msg, "`");
+            fail(&mut c, msg);
+        }
         if guess.len() != 0 {
             mut help := copy_bytes("a name with a similar spelling is in `");
             push_bytes(&mut help, m);
@@ -63164,23 +63363,80 @@ fn pv_lent(c: &mut C, place: u64) {
     pv_ir_wrote(&mut c, root);
     return;
 }
+fn borrow_tok(c: &mut C) -> u64 {
+    mut at := c.pos;
+    if at > 0 {
+        k := kind_at(&mut c, at);
+        if (k == 0) || (k == 59) || (k == 44) || (k == 41) || (k == 125) {
+            at -= 1;
+        }
+    }
+    return at;
+}
+fn record_loan_at(c: &mut C, loan: u64, at: u64) {
+    if loan == 0 {
+        return;
+    }
+    while c.loan_at.len() < loan {
+        c.loan_at.push(0);
+    }
+    c.loan_at[loan - 1] = at;
+    return;
+}
+fn record_move_at(c: &mut C, place: u64, at: u64) {
+    if place == 0 {
+        return;
+    }
+    while c.move_at.len() <= place {
+        c.move_at.push(0);
+    }
+    c.move_at[place] = at;
+    return;
+}
+fn lookup_move_at(c: &C, place: u64) -> u64 {
+    mut p := place;
+    mut guard := 0;
+    while (p != 0) && (guard < 64) {
+        if (p < c.move_at.len()) && (c.move_at[p] != 0) {
+            return c.move_at[p];
+        }
+        if p >= c.check.places.len() {
+            break;
+        }
+        p = c.check.places[p].parent;
+        guard += 1;
+    }
+    return 0;
+}
 fn lend(c: &mut C, place: u64, mode: u64) -> u64 {
     if mode == 1 {
         pv_lent(&mut c, place);
     }
-    return ownership::borrow_place(&mut c.check, place, mode);
+    loan := ownership::borrow_place(&mut c.check, place, mode);
+    if loan != 0 {
+        record_loan_at(&mut c, loan, borrow_tok(&mut c));
+    }
+    return loan;
 }
 fn relend_place(c: &mut C, parent: u64, place: u64, mode: u64) -> u64 {
     if mode == 1 {
         pv_lent(&mut c, place);
     }
-    return ownership::reborrow_place(&mut c.check, parent, place, mode);
+    loan := ownership::reborrow_place(&mut c.check, parent, place, mode);
+    if loan != 0 {
+        record_loan_at(&mut c, loan, borrow_tok(&mut c));
+    }
+    return loan;
 }
 fn relend(c: &mut C, parent: u64, mode: u64) -> u64 {
     if mode == 1 {
         pv_lent(&mut c, ownership::loan_source(&c.check, parent));
     }
-    return ownership::reborrow(&mut c.check, parent, mode);
+    loan := ownership::reborrow(&mut c.check, parent, mode);
+    if loan != 0 {
+        record_loan_at(&mut c, loan, borrow_tok(&mut c));
+    }
+    return loan;
 }
 fn place_name(c: &mut C, place: u64) -> []u8 {
     // The local that owns the storage names it first (`v`, not `*r` for an `r := &v`); a name
@@ -63298,34 +63554,83 @@ fn local_named(c: &mut C, name: &[u8]) -> u64 {
 }
 // Labels for a write that a live borrow forbids: where each local holding a borrow of `place`
 // took it, and where that local is used next - the use that keeps the borrow alive.
+fn strip_deref_prefix(name: &[u8]) -> []u8 {
+    if (name.len() != 0) && (name[0] == 42) {
+        mut bare := []u8();
+        for i in name.len() {
+            if i != 0 {
+                bare.push(name[i]);
+            }
+        }
+        return bare;
+    }
+    return copy_bytes(name);
+}
+fn label_local_decl(c: &mut C, raw_name: &[u8], suffix: &[u8]) -> bool {
+    bare := strip_deref_prefix(raw_name);
+    if bare.len() == 0 {
+        return false;
+    }
+    local := local_named(&mut c, bare);
+    if local == 0 {
+        return false;
+    }
+    born := c.locals[local - 1].born;
+    mut at := c.locals[local - 1].at;
+    if at == 0 {
+        at = decl_token(&mut c, born, bare);
+    }
+    mut text := copy_bytes("`");
+    push_bytes(&mut text, bare);
+    push_bytes(&mut text, "` ");
+    push_bytes(&mut text, suffix);
+    diag_label(&mut c, at, text);
+    return true;
+}
 fn borrow_context(c: &mut C, place: u64, action: &[u8]) {
     if (place == 0) || (c.raw != 0) {
         return;
     }
-    mut subject := place_name(&mut c, place);
+    mut subject := strip_deref_prefix(place_name(&mut c, place));
     mut found := false;
+    drop_ctx := same(action, "drop");
     for i in c.check.loans.len() {
         l := &c.check.loans[i];
         live := l.live;
         source := l.source;
         if (live != 0) && (ownership::ancestor(&c.check, place, source) || ownership::ancestor(&c.check, source, place)) {
+            if subject.len() == 0 {
+                subject = strip_deref_prefix(place_name(&mut c, source));
+            }
             for j in c.bonds.len() {
                 b := &c.bonds[j];
                 h := b.holder;
                 if (b.loan == i + 1) && !found {
                     state := ownership::status(&c.check, h);
                     if (state == 1) || (state == 3) {
-                        holder := place_name(&mut c, h);
+                        holder := strip_deref_prefix(place_name(&mut c, h));
                         local := local_named(&mut c, holder);
                         if (holder.len() != 0) && (local != 0) {
+                            if same(subject, holder) {
+                                subject = []u8();
+                            }
                             born := c.locals[local - 1].born;
                             last := c.locals[local - 1].last;
-                            at := decl_token(&mut c, born, holder);
+                            mut at := decl_token(&mut c, born, holder);
+                            if (i < c.loan_at.len()) && (c.loan_at[i] != 0) {
+                                at = c.loan_at[i];
+                            }
                             mut text := copy_bytes("`");
                             push_bytes(&mut text, holder);
-                            push_bytes(&mut text, "` borrows `");
-                            push_bytes(&mut text, subject);
-                            push_bytes(&mut text, "` here");
+                            push_bytes(&mut text, "` borrows ");
+                            if subject.len() != 0 {
+                                push_bytes(&mut text, "`");
+                                push_bytes(&mut text, subject);
+                                push_bytes(&mut text, "` ");
+                            } else {
+                                push_bytes(&mut text, "this value ");
+                            }
+                            push_bytes(&mut text, "here");
                             diag_label(&mut c, at, text);
                             if last > c.pos {
                                 mut later := copy_bytes("the borrow is still in use here");
@@ -63335,28 +63640,162 @@ fn borrow_context(c: &mut C, place: u64, action: &[u8]) {
                             push_bytes(&mut help, holder);
                             push_bytes(&mut help, "` before you ");
                             push_bytes(&mut help, action);
-                            push_bytes(&mut help, " `");
-                            push_bytes(&mut help, subject);
-                            push_bytes(&mut help, "`, or borrow it again afterwards");
+                            if subject.len() != 0 {
+                                push_bytes(&mut help, " `");
+                                push_bytes(&mut help, subject);
+                                push_bytes(&mut help, "`");
+                            } else {
+                                push_bytes(&mut help, " this value");
+                            }
+                            push_bytes(&mut help, ", or borrow it again afterwards");
                             diag_help(&mut c, help);
                             found = true;
-                            // The conflict is found once the statement is parsed; point at its
-                            // start (`v.push(3)`), not at the token after it.
-                            mut start := c.pos;
-                            while 0 < start {
-                                k := kind_at(&mut c, start - 1);
-                                if (k == 59) || (k == 123) || (k == 125) {
-                                    break;
+                            if !drop_ctx {
+                                // The conflict is found once the statement is parsed; point at its
+                                // start (`v.push(3)`), not at the token after it.
+                                mut start := c.pos;
+                                while 0 < start {
+                                    k := kind_at(&mut c, start - 1);
+                                    if (k == 59) || (k == 123) || (k == 125) {
+                                        break;
+                                    }
+                                    start -= 1;
                                 }
-                                start -= 1;
-                            }
-                            if start < c.pos {
-                                c.pos = start;
+                                if start < c.pos {
+                                    c.pos = start;
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+    if !found {
+        for i in c.check.loans.len() {
+            l := &c.check.loans[i];
+            live := l.live;
+            source := l.source;
+            if (live != 0) && (ownership::ancestor(&c.check, place, source) || ownership::ancestor(&c.check, source, place)) {
+                if subject.len() == 0 {
+                    subject = strip_deref_prefix(place_name(&mut c, source));
+                }
+                mut lat := 0;
+                if (i < c.loan_at.len()) && (c.loan_at[i] != 0) {
+                    lat = c.loan_at[i];
+                }
+                if lat != 0 {
+                    mut text := copy_bytes("the earlier borrow of ");
+                    if subject.len() != 0 {
+                        push_bytes(&mut text, "`");
+                        push_bytes(&mut text, subject);
+                        push_bytes(&mut text, "` ");
+                    } else {
+                        push_bytes(&mut text, "this value ");
+                    }
+                    push_bytes(&mut text, "starts here");
+                    diag_label(&mut c, lat, text);
+                } else {
+                    _ := label_local_decl(&mut c, subject, "is declared here");
+                }
+                mut help := copy_bytes("end the earlier borrow before you ");
+                push_bytes(&mut help, action);
+                if subject.len() != 0 {
+                    push_bytes(&mut help, " `");
+                    push_bytes(&mut help, subject);
+                    push_bytes(&mut help, "`");
+                } else {
+                    push_bytes(&mut help, " this value");
+                }
+                push_bytes(&mut help, ", or split the borrows into separate statements");
+                diag_help(&mut c, help);
+                if !drop_ctx {
+                    c.pos = borrow_tok(&mut c);
+                }
+                found = true;
+                break;
+            }
+        }
+    }
+    return;
+}
+fn move_context(c: &mut C, place: u64) {
+    if (place == 0) || (c.raw != 0) {
+        return;
+    }
+    name := strip_deref_prefix(place_name(&mut c, place));
+    mat := lookup_move_at(&c, place);
+    if mat != 0 {
+        mut text := if name.len() != 0 {
+            mut t := copy_bytes("`");
+            push_bytes(&mut t, name);
+            push_bytes(&mut t, "` was moved here");
+            t
+        } else {
+            copy_bytes("value was moved here")
+        };
+        diag_label(&mut c, mat, text);
+    } else if name.len() != 0 {
+        _ := label_local_decl(&mut c, name, "is declared here");
+    }
+    if c.diag_help.len() == 0 {
+        if name.len() != 0 {
+            mut help := copy_bytes("copy it (`");
+            push_bytes(&mut help, name);
+            push_bytes(&mut help, ".copy()`), borrow it (`&");
+            push_bytes(&mut help, name);
+            push_bytes(&mut help, "`), or avoid moving it twice");
+            diag_help(&mut c, help);
+        } else {
+            diag_help(&mut c, "borrow the value (`&value`) or copy it instead of moving it while it is unavailable or borrowed");
+        }
+    }
+    return;
+}
+fn readonly_context(c: &mut C, authority: u64, place: u64, action: &[u8]) {
+    if c.raw != 0 {
+        return;
+    }
+    mut name := strip_deref_prefix(place_name(&mut c, place));
+    if (name.len() == 0) && (authority != 0) {
+        ap := place_of(&mut c, authority - 1);
+        if ap != 0 {
+            name = strip_deref_prefix(place_name(&mut c, ap));
+        }
+    }
+    if name.len() != 0 {
+        _ := label_local_decl(&mut c, name, "is a shared borrow declared here");
+        mut hint := copy_bytes("take an exclusive borrow of `");
+        push_bytes(&mut hint, name);
+        push_bytes(&mut hint, "` (`&mut T`, passed as `&mut value`) to ");
+        push_bytes(&mut hint, action);
+        push_bytes(&mut hint, " through it");
+        diag_help(&mut c, hint);
+    } else {
+        mut hint := copy_bytes("take an exclusive `&mut T` borrow to ");
+        push_bytes(&mut hint, action);
+        push_bytes(&mut hint, " through this reference");
+        diag_help(&mut c, hint);
+    }
+    return;
+}
+fn escape_context(c: &mut C, source: u64, region: u64) {
+    if (source == 0) || (c.raw != 0) {
+        return;
+    }
+    name := strip_deref_prefix(place_name(&mut c, source));
+    if name.len() != 0 {
+        if region == 0 {
+            _ := label_local_decl(&mut c, name, "is a local value declared here and dropped when this function returns");
+        } else {
+            _ := label_local_decl(&mut c, name, "is declared with a different input lifetime here");
+        }
+    }
+    if c.diag_help.len() == 0 {
+        if region == 0 {
+            diag_help(&mut c, "return an owned value instead, or return a borrow derived from a function parameter");
+        } else {
+            diag_help(&mut c, "return a borrow derived from the parameter matching the declared return lifetime, or align the parameter and return lifetimes");
         }
     }
     return;
@@ -68073,6 +68512,8 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[][]u8, params: &[]u64) -> 
     saved_bonds := c.bonds.replace([]Bond());
     bonds_swapped(&mut c);
     saved_pointers := c.pointers.replace([]Pointer());
+    saved_loan_at := c.loan_at.replace([]u64());
+    saved_move_at := c.move_at.replace([]u64());
     saved_origins := c.origins.replace([]Origin());
     saved_next := c.next.replace(0);
     // Slot numbers restart in the nested body, so what is known about this function's slots is set
@@ -68154,6 +68595,8 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[][]u8, params: &[]u64) -> 
     c.bonds = saved_bonds;
     bonds_swapped(&mut c);
     c.pointers = saved_pointers;
+    c.loan_at = saved_loan_at;
+    c.move_at = saved_move_at;
     c.origins = saved_origins;
     c.next = saved_next;
     c.interior = saved_interior;
@@ -69943,6 +70386,8 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         c.bonds = []Bond();
     bonds_swapped(&mut c);
         c.pointers = []Pointer();
+        c.loan_at = []u64();
+        c.move_at = []u64();
         c.origins = []Origin();
         c.loop_frames = []LoopFrame();
         c.defers = []Defer();
@@ -70205,7 +70650,12 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
                 ok_u := adopt_value(&mut c, val(imm(&mut c, 0), 1), c.pos, c.pos, ret);
                 ok_t := ok_u.t;
                 move_out(&mut c, val(ok_t, ret));
+                after_cu := c.pos;
+                if after_cu > 0 {
+                    c.pos = after_cu - 1;
+                }
                 cleanup(&mut c, 0);
+                c.pos = after_cu;
                 return_and_leave(&mut c, ok_t, ret);
                 c.terminated = 1;
             }
@@ -70219,12 +70669,20 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
             require_type(&mut c, v.ty, ret);
             validate_return(&mut c, val(v.t, v.ty));
             move_out(&mut c, val(v.t, v.ty));
+            after_ce := c.pos;
+            c.pos = start;
             cleanup(&mut c, 0);
+            c.pos = after_ce;
             return_and_leave(&mut c, v.t, v.ty);
             c.terminated = 1;
         }
         if c.terminated == 0 {
+            after_c := c.pos;
+            if after_c > 0 {
+                c.pos = after_c - 1;
+            }
             cleanup(&mut c, 0);
+            c.pos = after_c;
         }
         frame_limit(&mut c);
         c.array_fresh = outer_fresh;
@@ -74060,6 +74518,14 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             if same(name, "rev") && (find_field_or_none(&mut c, d, name) == NO_TYPE) {
                 missing_reverse(&mut c, xty);
             }
+            if c.decls[d].is_enum != 0 {
+                mut msg := copy_bytes("`");
+                push_bytes(&mut msg, source_type_name(&mut c, xty));
+                push_bytes(&mut msg, "` has no method `");
+                push_bytes(&mut msg, name);
+                push_bytes(&mut msg, "`");
+                fail_at(&mut c, dot_at + 1, msg);
+            }
             field := find_field(&mut c, d, name);
             check_field_access(&mut c, d, field, dot_at + 1, "read");
             ft := field_type(&mut c, xty, field);
@@ -77196,7 +77662,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
     // `@expr`: the next operand, folded at compile time (stage C1:
     // literals, constants, size_of, align_of and target; a call in it is the run tier, C3).
     if (k == 1) && is(&mut c, "comptime") {
-        fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@` before the expression");
+        fail(&mut c, "the `comptime` keyword was removed: write `@` before the expression");
     }
     if (k == 64) && is_at(&mut c, c.pos + 1, "embed") {
         return embed_file(&mut c);
@@ -77846,6 +78312,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
     if is(&mut c, "::") {
         qpath := extend_mod_path(&mut c, first);
         expect(&mut c, "::");
+        second_at := c.pos;
         second := ident(&mut c);
         qmod := resolve_mod_name(&mut c, qpath);
         // --deny-ambient-host: OS access must be an explicit grant. A module opts in to the
@@ -77903,7 +78370,32 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             }
             d := find_decl(&mut c, qmod, second);
             if d == 0 {
-                fail(&mut c, "unknown enum");
+                if same(second, "Mutex") || same(second, "Atomic") || same(second, "CPtr")
+                    || same(second, "CMutPtr") || same(second, "Box") {
+                    mut help := copy_bytes("write `");
+                    push_bytes(&mut help, second);
+                    push_bytes(&mut help, "::");
+                    push_bytes(&mut help, third);
+                    push_bytes(&mut help, "(...)` directly (keep `use ");
+                    push_bytes(&mut help, qmod);
+                    push_bytes(&mut help, ";` for its methods)");
+                    diag_help(&mut c, help);
+                    mut msg := copy_bytes("`");
+                    push_bytes(&mut msg, second);
+                    push_bytes(&mut msg, "` is a built-in type, not a declaration in `");
+                    push_bytes(&mut msg, qmod);
+                    push_bytes(&mut msg, "`");
+                    fail_at(&mut c, second_at, msg);
+                }
+                if !module_in_scope(&c, qmod) && module_available(&c, qmod) {
+                    missing_import(&mut c, qmod);
+                }
+                mut msg := copy_bytes("unknown type `");
+                push_bytes(&mut msg, second);
+                push_bytes(&mut msg, "` in `");
+                push_bytes(&mut msg, qmod);
+                push_bytes(&mut msg, "`");
+                fail_at(&mut c, second_at, msg);
             }
             // `module::Type::method(...)`: the type's own function, as the two-part spelling finds it,
             // before the variant constructor of the same name (a type may have both).
@@ -78424,6 +78916,7 @@ fn absent_success(c: &mut C, slot: u64) {
     place := place_of(&mut c, slot);
     if place != 0 {
         ownership::take(&mut c.check, place);
+        record_move_at(&mut c, place, borrow_tok(&mut c));
     }
 }
 fn unwrap_failure(c: &mut C, unwrap: u64) {
@@ -82358,9 +82851,13 @@ fn block(c: &mut C) {
     if (c.pv_spec_open != 0) && (c.pv_spec_open == brace) {
         pv_spec_check(&mut c, brace);
     }
+    close_at := c.pos;
     advance(&mut c);
     if c.terminated == 0 {
+        after := c.pos;
+        c.pos = close_at;
         exit_cleanup(&mut c, owners, dmark, 0, 0, 0);
+        c.pos = after;
     }
     check_dead_defers(&mut c, dmark);
     pop_resources(&mut c, owners);
@@ -86634,7 +87131,7 @@ fn statement_body(c: &mut C) {
     }
     if (kind(&mut c) == 1) && is(&mut c, "comptime")
         && (is_at(&mut c, after, "if") || is_at(&mut c, after, "assert") || is_at(&mut c, after, "for")) {
-        fail(&mut c, "the `comptime` keyword was removed in 0.10.0: write `@if`, `@assert` or `@for`");
+        fail(&mut c, "the `comptime` keyword was removed: write `@if`, `@assert` or `@for`");
     }
     // An `unsafe { ... }` block is the explicit boundary for foreign calls. It is
     // lexical and checked: move/drop/borrow rules still apply inside the body.
@@ -86727,7 +87224,10 @@ fn statement_body(c: &mut C) {
                 }
                 lent := lent_rebinding(&mut c, vstart, vend);
                 old_lend := c.cb_lend.replace(lent.u64() | c.cb_lend);
+                after_tb := c.pos;
+                c.pos = vstart;
                 held := bind_value(&mut c, v, ty);
+                c.pos = after_tb;
                 c.cb_lend = old_lend;
                 bind(&mut c, name, ty, held.t, mutable);
                 if lent {
@@ -86841,7 +87341,10 @@ fn statement_body(c: &mut C) {
         // the same rule.
         lent := lent_rebinding(&mut c, vstart, vend);
         old_lend := c.cb_lend.replace(lent.u64() | c.cb_lend);
+        after_ub := c.pos;
+        c.pos = vstart;
         mut v := bind_value(&mut c, v, vty);
+        c.pos = after_ub;
         c.cb_lend = old_lend;
         bind(&mut c, name, v.ty, v.t, mutable);
         // Where the binding is written: a diagnostic about its value names it there.
@@ -88356,7 +88859,10 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
     if c.raw == 0 {
         check_writeback(&mut c, destination, storage, source);
         if through != 0 {
+            after_rw := c.pos;
+            c.pos = path_start;
             require_write(&mut c, target);
+            c.pos = after_rw;
         } else {
             place := place_of(&mut c, target);
             if place != 0 {
@@ -99388,6 +99894,8 @@ pub fn main() -> u64 {
         hasbreak: 0,
         bonds: []Bond(),
         pointers: []Pointer(),
+        loan_at: []u64(),
+        move_at: []u64(),
         origins: []Origin(),
         scope_end: 0,
         ln_file: 0,

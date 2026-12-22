@@ -80,15 +80,15 @@ E0006: use of a moved value
 | Code | Error |
 | --- | --- |
 | E0001 | undefined name |
-| E0002 | unknown function |
+| E0002 | unknown function or method |
 | E0003 | unknown type |
 | E0004 | type mismatch |
 | E0005 | mutation requires `mut` |
 | E0006 | use of a moved value |
 | E0007 | move of an unavailable value |
-| E0008 | borrow conflict |
-| E0009 | mutation through a read-only reference |
-| E0010 | a reference outlives its lifetime |
+| E0008 | borrow conflict (conflicting loan, or storage ends while borrowed) |
+| E0009 | mutation or mutable borrow through a read-only reference |
+| E0010 | a reference outlives or lacks a valid declared lifetime |
 | E0011 | non-exhaustive match |
 | E0012 | type is not `Send` |
 | E0013 | type is not `Share` |
@@ -97,7 +97,7 @@ E0006: use of a moved value
 | E0016 | drop of a moved value |
 | E0017 | private item |
 | E0018 | wrong number of arguments |
-| E0019 | `comptime assert` failed |
+| E0019 | `@assert` failed |
 | E0020 | requires an `unsafe` block |
 
 The table and the explanations live in `compiler/explain.grl`, compiled into the `grail` binary.
