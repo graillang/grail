@@ -19311,6 +19311,8 @@ const CLOSURE_AFFINE: u64 = 8192;
 // parser and one printer cover every callable property, and stays out of CLOSURE_BOUNDS so it never
 // changes what a closure must capture (docs/design/consolidation-plans.md, D6).
 const CLOSURE_KEEP: u64 = 16384;
+// `FnOnce<..., drop($E)>`: apply effect parameter substitution to cleanup (`drop(...)`) effects too.
+const CLOSURE_DROP_EP: u64 = 32768;
 // The bits that say how a closure may be called (Fn, FnMut, FnOnce).
 const CLOSURE_CALL: u64 = 2049;
 const CLOSURE_BOUNDS: u64 = 14;
@@ -19834,7 +19836,7 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
             if (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 31) {
                 caps := ty_arg(&mut c, bv);
                 bits = bits | fx_cap_call_bits(caps);
-                if (head == HEAD_CLOSURE) || (head == HEAD_CLOSURE_ONCE) {
+                if (head == HEAD_CLOSURE) || ((head == HEAD_CLOSURE_ONCE) && ((caps & FX_CAP_PURE) != 0)) {
                     bits = bits | fx_cap_drop_bits(caps);
                 }
             } else {
@@ -19859,20 +19861,41 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
             names := cleanup_bound_names();
             values := cleanup_bound_bits_list();
             while true {
-                claim := ident(&mut c);
-                mut bit := 0;
-                for i in names.len() {
-                    if same(names[i], claim) {
-                        bit = values[i];
+                if eat(&mut c, "$") {
+                    ep_name := ident(&mut c);
+                    ep := effect_param_index(&c, ep_name);
+                    if ep == 0 {
+                        property_fail(&mut c, "cleanup", "unknown effect parameter in `drop(...)`");
                     }
+                    ei := ep - 1;
+                    mut bv := if c.bindings.len() > ei { c.bindings[ei] } else { NO_TYPE };
+                    while (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 10) {
+                        bv = ty_arg(&mut c, bv);
+                    }
+                    if (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 31) {
+                        bits = bits | fx_cap_drop_bits(ty_arg(&mut c, bv));
+                    } else {
+                        if ei >= 16 {
+                            property_fail(&mut c, "cleanup", "effect parameter index exceeds 16 generic parameters");
+                        }
+                        bits = bits | CLOSURE_DROP_EP | (1 << (32 + ei));
+                    }
+                } else {
+                    claim := ident(&mut c);
+                    mut bit := 0;
+                    for i in names.len() {
+                        if same(names[i], claim) {
+                            bit = values[i];
+                        }
+                    }
+                    if bit == 0 {
+                        property_fail(&mut c, "cleanup", "a cleanup bound is `no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic` or `no_host`");
+                    }
+                    if (bits & bit) != 0 {
+                        property_fail(&mut c, "cleanup", "duplicate closure bound");
+                    }
+                    bits += bit;
                 }
-                if bit == 0 {
-                    property_fail(&mut c, "cleanup", "a cleanup bound is `no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic` or `no_host`");
-                }
-                if (bits & bit) != 0 {
-                    property_fail(&mut c, "cleanup", "duplicate closure bound");
-                }
-                bits += bit;
                 if eat(&mut c, ")") {
                     break;
                 }
@@ -23926,7 +23949,7 @@ fn substitute_effect_mode(c: &mut C, k: u64, mode: u64, map: &[]u64) -> u64 {
             if (mv != NO_TYPE) && is_type_id(mv) && (ty_kind(&mut c, mv) == 31) {
                 caps := ty_arg(&mut c, mv);
                 bound_mode = bound_mode | fx_cap_call_bits(caps);
-                if k == 20 {
+                if (k == 20) && (((bound_mode & CLOSURE_ONCE) == 0) || ((bound_mode & CLOSURE_DROP_EP) != 0) || ((caps & FX_CAP_PURE) != 0)) {
                     bound_mode = bound_mode | fx_cap_drop_bits(caps);
                 }
             } else if (mv != NO_TYPE) && is_type_id(mv) && (ty_kind(&mut c, mv) == 9) {
@@ -23952,6 +23975,9 @@ fn substitute_effect_mode(c: &mut C, k: u64, mode: u64, map: &[]u64) -> u64 {
         }
         em = em >> 1;
         pi += 1;
+    }
+    if (bound_mode >> 32) == 0 {
+        bound_mode = bound_mode & (18446744073709551615 ^ CLOSURE_DROP_EP);
     }
     return bound_mode;
 }

@@ -112,11 +112,10 @@ view says ``field `right` of type `&u64`: a borrowed view cannot be deep-cloned`
 type has no `clone::Clone`, `hash::Hash` or `debug::Debug` implementation says so and tells you to
 derive it on that type too. A derived implementation of a nominal field (or a variant payload,
 which is reached through a reference) comes from that type's own implementation, so a nested type
-that takes part must derive the same thing. `$derive(Ord)` needs an orderable field type - integers,
-`char`, text, bytes, or a type with `order::Ord` - and refuses `bool` instead of inventing an order.
-Bare `f32` and `f64` fields and variant payloads are not totally ordered by `<` (NaN compares
-neither less nor greater), so deriving `Ord` for them is an error, E6116. Use a named wrapper
-with an explicit total `order::Ord` implementation instead.
+that takes part must derive the same thing. `$derive(Ord)` delegates each field or variant payload to `order::Ord::less`, supporting integers,
+`f32`, `f64`, `bool`, `char`, text, bytes, and any type implementing `order::Ord`. Floating-point
+fields use the same total order as `order::Ord` (`NaN` sorts after every number and `-0.0 == +0.0`;
+see `docs/design/float-ord.md`).
 `$derive(Hash)` refuses `f64`, as Rust does: a float has no equality that hash and `Eq` could agree
 on.
 
