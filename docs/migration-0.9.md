@@ -1,0 +1,42 @@
+# Migrating from Grail 0.9.0
+
+This guide covers every source-level change introduced since `v0.9.0` (the Phase 2 consolidation and
+surface cleanup) and how to migrate an existing codebase automatically.
+
+## Automated migration
+
+Run the bundled codemod from the repository root (if migrating from a pre-`0.9.0` tree that still
+uses `let` or postfix `T[]`, run `tests/design-completion/p5_codemod.py` first):
+
+```bash
+python3 tools/migrate-p2.py path/to/src
+grail fmt path/to/src
+grail check path/to/src/main.grl
+```
+
+## Summary of syntax and surface changes
+
+| ID | Old (0.9.0) | New | Notes |
+|---|---|---|---|
+| **S1** | `^T`, `^dyn I`, `^Fn<Owned>(...)`, `^expr` | `Box<T>`, `Box<dyn I>`, `Box<Fn<Owned>(...)>`, `Box::new(expr)` | `^` is now exclusively bitwise XOR; closure boxing is explicit (`Box::new(...)`). |
+| **S2** | `Fn<no_alloc, drop(no_block)>(...)`, `fn<no_alloc>(...)` | `$no_alloc Fn<drop($no_block)>(...)`, `$no_alloc fn(...)` | All effects take `$` and go in front; `drop($...)` uses space-separated `$effect` atoms. |
+| **S5** | `println(x)`, `println("a={} b={}", a, b)` | `println(f"{x}")`, `println(f"a={a} b={b}")` | `println` / `print` accept `&str`, `string`, or an f-string. `println(f"...")` streams literals and integer/`bool`/`char`/`&str` holes without heap allocation (`$no_alloc`-clean). |
+| **S6** | `base with { a: 1 }` | `Config { a: 1, ..base }` | Struct update uses standard struct literal syntax (copies remaining fields from `base`). |
+| **S7** | `s.text()`, `b.text()`, `x.copy()`, `copy(s)` | `s.to_string()`, `b.to_text_lossy()`, `x.clone()`, `s.to_vec()` | Distinct names for UTF-8 conversion vs lossy bytes-to-text vs deep clone vs slice-to-vector copy. |
+| **S8** | `linear struct T`, `<linear T>` | `$linear struct T`, `<$linear T>` | Linearity is a `$` declaration/type-parameter attribute; `linear` is no longer a bare modifier keyword. |
+| **S9** | `fn f(v: &[]T)` | `fn f(v: &[T])` | Immutable borrowed vector parameters are banned — take a slice `&[T]`. `&mut []T` remains valid when growing a vector. |
+| **S10** | `x.replace(v)` | `mem::replace(&mut x, v)` | Frees `.replace(from, to)` for strings and collections without collision. |
+| **S11** | `a ** b` | `a.pow(b)` | No exponentiation operator (`u64::pow` takes `u32`; `f64::pow` takes `f64`). |
+| **S12** | Unused `<a, b>` lifetime parameters | Remove unused lifetime parameters | Every declared lifetime parameter must appear in a reference type; lowercase type-parameter names are rejected. |
+| **S14** | `'a'` defaults to `u8` | `'a'` defaults to `char` | Use `b'a'` for an explicit `u8` byte literal (ASCII `'a'` still adopts an explicit `u8` annotation). |
+| **S15** | `use strings;`, `use vecs;`, `use iter;`, `use math;`, `use bytes;`, `use clone;` | No `use` needed for built-in methods | Everyday stdlib methods resolve automatically on demand from the receiver's type. Unused `use` emits `W0004`. **Explicit `use` exceptions:** `pool`, `sha256`, `xxhash` (and qualified module calls like `hash::fnv1a64`). |
+| **S21** | `cfn(i64) -> i64`, `pub(crate)`, `error!T` | `extern "C" fn(i64) -> i64`, `pub(package)`, `!T` | Unified C function-pointer type, package visibility, and erased error type. `interface` stays `interface`. |
+| **Removals** | `Fn<keep>(...)`, `byval R`, `$pure`, `$bounded`, `core::using*` | `Box<Fn<...>>`, `CPtr`/`CMutPtr`/`&R`, explicit `$no_*` effects, `defer` | Removed duplicate/unused surface; every removed form emits a diagnostic naming its replacement. |
+
+## Edge cases to review after running `migrate-p2.py`
+
+1. **`.copy()` on slices vs strings vs owned values:** `migrate-p2.py` uses local heuristics. A `&[T]` slice copy needs `.to_vec()` (not `.clone()`, which yields `&[T]`), a `&str` copy needs `.to_string()`, and an owned value needs `.clone()`.
+2. **`.text()` on bytes vs user methods:** `&[u8]` / `[]u8` needs `.to_text_lossy()` (or fallible `.to_string()` returning `strings::Error!string`). If your own struct defines a `.text()` method, restore it where the codemod rewrote it.
+3. **`&[]T` inside comparator callbacks over `[][]T`:** For `names: [][]u8`, `names.sort_by(|a, b| ...)` passes `&[]u8` (a reference to each element vector) — omit the parameter type annotations (`|a, b|`) so the compiler infers the element reference directly.
+4. **Unused bindings and imports (`W0004`, `W0005`, `W0006`):** Remove redundant `use strings;` / `use vecs;` / `use iter;` / `use math;` lines (`W0004`), prefix intentionally ignored bindings with `_` (`W0005`), and drop `mut` on never-mutated bindings (`W0006`).
+5. **`authority::Root` split:** If migrating from pre-P1 code using `authority::Authority`, split into typed capabilities (`root.dir(...)`, `root.net()`, `root.process()`, `root.clock()`, `root.random()`).
