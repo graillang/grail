@@ -195,7 +195,9 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   - **Tagged enums:** `enum Event { Click((i32, i32)), Key(char), Quit }`. Each variant takes zero
     or one payload type; pass a tuple or struct for multi-field payloads.
   - **Typed enums:** `enum Mode: u8 { Opaque = 0, Alpha = 1 }`. Stored as the named integer
-    discriminant; `.u8()` reads the value; automatically `Copy`.
+    discriminant; `.u8()` reads the value; `Mode::from_u8(x) -> Mode?` checks whether an integer
+    matches a declared discriminant (fieldless untyped enums also provide `from_u8`..`from_u64`
+    by declaration ordinal); automatically `Copy`.
   - **Extensible enums:** `$non_exhaustive pub enum Kind { ... }`. Callers in other packages must
     include a `_` arm when matching; the defining package still matches exhaustively.
 - **Errors:** an ordinary struct or enum can be a typed failure. `error` is the owned,
@@ -608,11 +610,11 @@ Write `$derive(...)` once immediately before a `struct` or `enum`:
 
 | Derive | Generated implementation | Notes |
 |---|---|---|
-| `Eq` | `impl ops::Eq` | Field-wise structural equality. |
-| `Ord` | `impl order::Ord` | Lexicographic ordering via `order::Ord::less`; includes `f32`/`f64` (total order: NaN sorts after every number, `-0.0 == +0.0`; [decision record](design/float-ord.md)), `bool`, and `char`. |
-| `Hash` | `impl hash::Hash` | Field-wise hashing. |
-| `Clone` | `impl clone::Clone` | Deep copy, including vectors, strings, options, and maps. |
-| `Debug` | `impl debug::Debug` + inherent `show` | Used by `{}` / `println`. |
+| `Eq` | `impl ops::Eq` | Field-wise structural equality (auto-loads `ops`). |
+| `Ord` | `impl order::Ord` | Lexicographic ordering via `order::Ord::less`; enums order by variant declaration order then payload; includes `f32`/`f64` (total order: NaN sorts after every number, `-0.0 == +0.0`; [decision record](design/float-ord.md)), `bool`, and `char` (auto-loads `order`). |
+| `Hash` | `impl hash::Hash` | Field-wise hashing (auto-loads `hash`). |
+| `Clone` | `impl clone::Clone` | Deep copy, including vectors, strings, options, and maps (auto-loads `clone`). |
+| `Debug` | `impl debug::Debug` + inherent `show` | Used by `f"{x}"` / `println(f"{x}")`. Auto-loads `debug`. |
 | `Error` | `impl errs::Error` | No import needed. `message()` returns an owned string from `show()` if present, otherwise the type name or `Type::Variant`. |
 | `Default` | `impl default::Default` + inherent `default()` | Structs only. Uses declared field defaults, then each field type's `Default` for fields without one (§2); refused on enums. |
 
@@ -1252,7 +1254,7 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     `acquire(n, f)` or `acquire_until(n, deadline, f)` runs with permits and may block.
   - `concurrent_map::Map<K, V>::new()` or `::with_seed(s0, s1)` creates a sharded map; call
     `insert`, `remove`, `contains` and `len` on the map itself.
-  - `Atomic<T>` (`u8..u64`, `i8..i64`, `bool`) is inline storage one word in size (no heap
+  - `Atomic<T>` (`u8..u64`, `i8..i64`, `bool`, or any fieldless `enum`) is inline storage one word in size (no heap
     cell; a narrow element is stored extended, as a register holds it): assigning one copies
     the current bit pattern, like any plain word. Copying an `Atomic` binding is rejected
     (it would split one cell into two); share it by reference instead. It is sequentially
@@ -1260,7 +1262,8 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     `store`, `swap`, `compare_exchange`, `compare_exchange_weak`, checked `fetch_add`/`fetch_sub -> T?`,
     wrapping `fetch_wrap_add`/`fetch_wrap_sub`, `fetch_and`/`or`/`xor`/`min`/`max`), with explicit
     `_relaxed`, `_acquire`, `_release`, and `_acqrel` variants, plus `fence()`, `fence_acquire()`,
-    `fence_release()`, and `spin_hint()`.
+    `fence_release()`, and `spin_hint()`. On fieldless enums, `load`, `store`, `swap`,
+    `compare_exchange`, and `compare_exchange_weak` (and their ordering variants) are available.
 - **Channels (`lib/chan`):** Bounded MPMC `chan::bounded<T>(capacity)` with `send`, `try_send`,
   `send_until`, `recv`, `try_recv`, `recv_until`, `close`, `is_closed`, `select2`, and `select_any`.
 

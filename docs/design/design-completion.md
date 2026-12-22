@@ -185,7 +185,7 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] `return`, `break` and `continue` as an arm body without braces.
 - [ ] In every position, a miss leaves the value with its owner. Linear and must-handle values stay enforced.
 - [ ] Variants with several fields and with named fields: construction, patterns, derives, reflection, `.iface`, debug output.
-- [ ] Checked integer to enum conversion (`Mode::from_u8(x)` gives `Mode?`), `Atomic` of a fieldless enum, ordering through `$derive(Ord)`.
+- [x] Checked integer to enum conversion (`Mode::from_u8(x)` gives `Mode?`), `Atomic` of a fieldless enum, ordering through `$derive(Ord)`.
 - [ ] Delete `pattern_loop`, `scalar_match`, `record_match`, `let_else_stmt`, `text_match`, `sub_pattern` and the old `match_statement` paths. Report lines before and after.
 - [ ] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S16 (slice patterns `[first, ..rest]`, open ranges `10..`, `Some(n) as whole`), in every pattern position, with exhaustiveness (10/10 additions).
 - [ ] Reseed all three bootstrap targets (`x86_64`, `aarch64`, `riscv64`) after migrating `compiler/` and `lib/` to S3/S4/S13 and removing old pattern/Result match paths (added per reviewer 01a29afd agreement).
@@ -227,6 +227,8 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Linear values can be captured by a closure that runs once, and can cross `task_scope` into a spawn.
 - [ ] E0006 suggests a field capture such as `[&mut st.a]`.
 - [ ] An accept thread owns a linear listener with no raw descriptor.
+- [ ] Shared `&[T]` and `&str` default-capture by copy rather than moving out of the caller (`compiler/native.grl:70073-70097`, reported by `01a29afd` on `abundance/src/bottleneck_spill.grl`).
+- [ ] Explicit shared capture `[&atomic]` allows interior-mutating `Atomic<T>` methods (`store`, `swap`, `fetch_*`, `compare_exchange`) without falsely demanding `&mut`.
 
 ### Phase 7: prover
 Reasoning

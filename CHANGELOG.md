@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Design-Completion Phase 3 (enums — checked integer conversion, `Atomic<Enum>`, and `$derive` auto-std):**
+  - Added checked integer-to-enum constructors (`Mode::from_u8(x) -> Mode?`, matching declared repr `u8..u64`/`i8..i64` for typed enums, and `from_u8`..`from_u64` by declaration ordinal for untyped fieldless enums), rejecting mismatched reprs and signed constructors on untyped enums with targeted hints.
+  - Extended `Atomic<T>` to support fieldless enums (both typed and untyped, across native, LLVM, MIR, `--check`, and `.iface`) with `load`, `store`, `swap`, `compare_exchange`, `compare_exchange_weak`, and ordering variants, rejecting arithmetic/bitwise RMW on enum atomics.
+  - Enabled `$derive(Eq, Ord, Hash, Clone, Debug)` to auto-load their standard-library interface modules without manual `use` imports.
+
 - **Design-Completion Phase 2 complete (one mechanical rewrite, S1–S2/S5–S12/S14–S15/S21, 3-target bootstrap reseed, full docs/book/tools migration):**
   - Implemented **S21** (`extern "C" fn(..) -> R` replacing `cfn(..) -> R`; `pub(package)` replacing `pub(crate)`; `!T` only removing `error!T`), removed `keep`, `byval`, `core::using*`, `$pure`, and `$bounded`, and completed **S15** importless built-in stdlib method resolution (including inside generic functions and with documented inherent-over-interface shadowing precedence across `str`, slices, numbers, and options).
   - Reseeded all three bootstrap targets (`x86_64`, `aarch64`, `riscv64`, `a7b17dd2e`), verified direct self-hosting and byte-for-byte assembly identity on all three plus clean-clone `x86_64` verification with no `GRAIL_COMPILER` and zero hidden `--auto-std` self-host triggers.

@@ -28228,7 +28228,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         e := parse_type(&mut c);
         expect(&mut c, ">");
         if !atomic_element(&mut c, e) {
-            fail(&mut c, "Atomic<T> holds u8, u16, u32, u64, i8, i16, i32, i64 or bool");
+            fail(&mut c, "Atomic<T> holds u8, u16, u32, u64, i8, i16, i32, i64, bool, or a fieldless enum");
         }
         return intern(&mut c, 11, e);
     }
@@ -46200,6 +46200,7 @@ fn dr_fail(c: &mut C, name: &[u8], bit: u64, where_: &[u8], field: &[u8], ty: &[
     return;
 }
 fn dr_need_module(c: &mut C, name: &[u8], bit_name: &[u8], module: &[u8]) {
+    maybe_request_auto_std(&mut c, module);
     mut msg := copy_bytes("`$derive(");
     push_bytes(&mut msg, bit_name);
     push_bytes(&mut msg, ")` on `");
@@ -56888,10 +56889,114 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
     }
     return val(n, ty);
 }
+fn enum_from_int_ty(c: &mut C, name: &[u8]) -> u64 {
+    if same(name, "from_u8") { return int_type(&mut c, 8, 0); }
+    if same(name, "from_u16") { return int_type(&mut c, 16, 0); }
+    if same(name, "from_u32") { return int_type(&mut c, 32, 0); }
+    if same(name, "from_u64") { return 0; }
+    if same(name, "from_i8") { return int_type(&mut c, 8, 1); }
+    if same(name, "from_i16") { return int_type(&mut c, 16, 1); }
+    if same(name, "from_i32") { return int_type(&mut c, 32, 1); }
+    if same(name, "from_i64") { return int_type(&mut c, 64, 1); }
+    return NO_TYPE;
+}
+fn enum_from_int(c: &mut C, d: u64, name: &[u8], from_ty: u64) -> Val {
+    repr := c.decls[d].repr;
+    typed := repr != NO_TYPE;
+    if typed {
+        if same_type(&mut c, from_ty, repr) == 0 {
+            mut msg := copy_bytes("`");
+            push_bytes(&mut msg, c.decls[d].name);
+            push_bytes(&mut msg, "` has representation `");
+            push_bytes(&mut msg, source_type_name(&mut c, repr));
+            push_bytes(&mut msg, "`: use `");
+            push_bytes(&mut msg, c.decls[d].name);
+            push_bytes(&mut msg, "::from_");
+            push_bytes(&mut msg, source_type_name(&mut c, repr));
+            push_bytes(&mut msg, "`");
+            fail(&mut c, msg);
+        }
+    } else if (from_ty != 0) && (ty_mode(&mut c, from_ty) != 0) {
+        mut msg := copy_bytes("`");
+        push_bytes(&mut msg, c.decls[d].name);
+        push_bytes(&mut msg, "` has unsigned variant ordinals: use `from_u8` or `from_u64` (or declare a signed repr such as `enum ");
+        push_bytes(&mut msg, c.decls[d].name);
+        push_bytes(&mut msg, ": i32`)");
+        fail(&mut c, msg);
+    }
+    expect(&mut c, "(");
+    astart := c.pos;
+    mut arg := expr_expected(&mut c, 0, from_ty);
+    aend := c.pos;
+    expect(&mut c, ")");
+    arg = adopt_value(&mut c, arg, astart, aend, from_ty);
+    require_type(&mut c, arg.ty, from_ty);
+    // Normalize the integer to the enum's discriminant word (zero-extended to repr bits).
+    mut word := arg.t;
+    if typed && (repr != 0) && (ty_mode(&mut c, repr) != 0) && (ty_arg(&mut c, repr) < 64) {
+        mask := typed_enum_mask(&mut c, repr);
+        mslot := imm(&mut c, mask);
+        c.mir_cov += 1;
+        get(&mut c, arg.t, "%rax");
+        get(&mut c, mslot, "%rcx");
+        o(&mut c, "andq %rcx,%rax\n");
+        word = save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_binop(&mut c.mb, word, mir::OP_AND, t_u64, arg.t, mslot, 0, 0);
+        }
+    }
+    enum_ty := nominal_type(&mut c, d);
+    opt := make_option_type(&mut c, enum_ty);
+    some := success_variant(&mut c, ty_arg(&mut c, opt));
+    tag := imm(&mut c, 1 - some);
+    hit := label(&mut c);
+    done := label(&mut c);
+    count := c.decls[d].count;
+    for idx in count {
+        enum_tag_branch(&mut c, word, typed, d, idx, "je", mir::CC_EQ, hit);
+    }
+    jump(&mut c, "jmp", done);
+    mark(&mut c, hit);
+    c.mir_cov += 1;
+    o(&mut c, "movq $");
+    on(&mut c, some);
+    o(&mut c, ",");
+    stack_slot(&mut c, tag);
+    o(&mut c, "\n");
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u64 := c.mb.mod_mir.types.t_u64;
+        mir_bridge::emit_const_int(&mut c.mb, tag, t_u64, some, 0);
+    }
+    mark(&mut c, done);
+    mut payload := word;
+    if !typed {
+        payload = enum_frame(&mut c, word, imm(&mut c, 0), enum_ty, 1);
+    }
+    mut slot := 0;
+    if inline_enum(&mut c, opt) {
+        slot = enum_frame(&mut c, tag, payload, opt, enum_ty);
+    } else {
+        if framed(&mut c, enum_ty) && !boxed_inline(&mut c, opt, enum_ty) {
+            payload = frame_box(&mut c, payload, enum_ty);
+        }
+        slot = boxed_enum(&mut c, tag, payload, opt, enum_ty);
+    }
+    own(&mut c, slot, opt);
+    return val(slot, opt);
+}
 fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
     decl := &c.decls[d];
     if decl.is_enum == 0 {
         fail(&mut c, "variant constructor requires enum");
+    }
+    if (find_field_or_none(&mut c, d, name) == NO_TYPE) && is_fieldless_enum_decl(&c, d) && is(&mut c, "(") {
+        fty := enum_from_int_ty(&mut c, name);
+        if fty != NO_TYPE {
+            return enum_from_int(&mut c, d, name, fty);
+        }
     }
     hint := constructor_hint(&mut c, d, explicit);
     mut map := constructor_map(&mut c, d, hint);
@@ -64277,11 +64382,15 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
         if c.raw == 0 {
             elem = a.ty;
             if !atomic_element(&mut c, elem) {
-                fail(&mut c, "Atomic<T> holds u8, u16, u32, u64, i8, i16, i32, i64 or bool");
+                fail(&mut c, "Atomic<T> holds u8, u16, u32, u64, i8, i16, i32, i64, bool, or a fieldless enum");
             }
         }
+        mut init_word := a.t;
+        if (c.raw == 0) && is_inline_fieldless_enum(&mut c, elem) {
+            init_word = enum_tag_load(&mut c, a.t, elem);
+        }
         ty := intern(&mut c, 11, elem);
-        return own(&mut c, a.t, ty);
+        return own(&mut c, init_word, ty);
     }
     fail(&mut c, "unknown builtin");
     return val(0, 0);
@@ -72059,6 +72168,41 @@ fn simd_binary(c: &mut C, k: u64, left: u64, ty: u64, right: Val) -> Val {
     }
     return val(simd_emit(&mut c, op.bytes(), vty, vty, left, right.t, SIMD_NONE, SIMD_NONE, 0, false), vty);
 }
+fn is_fieldless_enum_decl(c: &C, d: u64) -> bool {
+    if (d >= c.decls.len()) || (c.decls[d].is_enum == 0) || (c.decls[d].drop != 0)
+        || (c.decls[d].types != 0) || (c.decls[d].regions != 0) || (c.decls[d].count == 0) {
+        return false;
+    }
+    if same(c.decls[d].module, ".option") || same(c.decls[d].module, ".result")
+        || same(c.decls[d].module, ".union") || same(c.decls[d].module, ".outcome") {
+        return false;
+    }
+    first := c.decls[d].first;
+    for i in c.decls[d].count {
+        if c.fields[first + i].ty != 1 {
+            return false;
+        }
+    }
+    return true;
+}
+fn fieldless_enum_decl(c: &mut C, ty: u64) -> u64 {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return 0;
+    }
+    b := base_type(&mut c, ty);
+    if ty_kind(&mut c, b) != 8 {
+        return 0;
+    }
+    d := ty_arg(&mut c, b);
+    if is_fieldless_enum_decl(&c, d) {
+        return d + 1;
+    }
+    return 0;
+}
+fn is_inline_fieldless_enum(c: &mut C, ty: u64) -> bool {
+    d1 := fieldless_enum_decl(&mut c, ty);
+    return (d1 != 0) && (c.decls[d1 - 1].repr == NO_TYPE);
+}
 fn atomic_element(c: &mut C, ty: u64) -> bool {
     if (ty == 0) || is_bool(&mut c, ty) {
         return true;
@@ -72067,7 +72211,7 @@ fn atomic_element(c: &mut C, ty: u64) -> bool {
         bits := ty_arg(&mut c, ty);
         return (bits == 8) || (bits == 16) || (bits == 32) || (bits == 64);
     }
-    return false;
+    return fieldless_enum_decl(&mut c, ty) != 0;
 }
 // The width word of an `atom.*` line (machine.grl, "atomics") for an element type.
 fn atomic_width(c: &mut C, ty: u64) -> []u8 {
@@ -72078,6 +72222,18 @@ fn atomic_width(c: &mut C, ty: u64) -> []u8 {
     }
     if is_bool(&mut c, ty) {
         push_bytes(&mut out, "bool");
+        return out;
+    }
+    fd := fieldless_enum_decl(&mut c, ty);
+    if fd != 0 {
+        repr := c.decls[fd - 1].repr;
+        if (repr != NO_TYPE) && (repr != 0) && (ty_kind(&mut c, repr) == 18) {
+            // Typed enum words are stored zero-extended to their repr width.
+            out.push(117);
+            decimal(&mut out, ty_arg(&mut c, repr));
+            return out;
+        }
+        push_bytes(&mut out, "u64");
         return out;
     }
     if ty_mode(&mut c, ty) != 0 {
@@ -72232,6 +72388,10 @@ fn atomic_method(c: &mut C, value: Val, source: u64, name: &[u8]) -> Val {
     if flag && ((arithmetic != 0) || same(op, "rmw add") || same(op, "rmw sub") || same(op, "rmw min") || same(op, "rmw max")) {
         atomic_no_method(&mut c, value.ty, name, "an Atomic<bool> has load, store, swap, fetch_and, fetch_or, fetch_xor, compare_exchange and compare_exchange_weak");
     }
+    is_fenum := fieldless_enum_decl(&mut c, elem) != 0;
+    if is_fenum && !same(op, "load") && !same(op, "store") && !same(op, "rmw xchg") && !same(op, "cas") && !same(op, "casw") {
+        atomic_no_method(&mut c, value.ty, name, "an Atomic<Enum> has load, store, swap, compare_exchange and compare_exchange_weak");
+    }
     observe(&mut c, cell);
     mut keeper := 0;
     // Interior atomic mutation needs read authority, but its owner must remain
@@ -72276,7 +72436,11 @@ fn atomic_method(c: &mut C, value: Val, source: u64, name: &[u8]) -> Val {
             }
             require_type(&mut c, argument.ty, elem);
         }
-        get(&mut c, argument.t, "%rax");
+        mut arg_slot := argument.t;
+        if (c.raw == 0) && is_inline_fieldless_enum(&mut c, elem) {
+            arg_slot = enum_tag_load(&mut c, argument.t, elem);
+        }
+        get(&mut c, arg_slot, "%rax");
         snapshot := save(&mut c);
         args.push(snapshot);
     }
@@ -72309,7 +72473,11 @@ fn atomic_operation(c: &mut C, cell: u64, elem: u64, op: &[u8], order: u64, arit
     if same(op, "casw") {
         result = bool_type(&mut c);
     }
-    slot := save(&mut c);
+    mut slot := save(&mut c);
+    if (c.raw == 0) && (result == elem) && is_inline_fieldless_enum(&mut c, elem) {
+        slot = enum_frame(&mut c, slot, imm(&mut c, 0), elem, 1);
+        return own(&mut c, slot, result);
+    }
     return val(slot, result);
 }
 fn method_receiver(c: &mut C, input: u64, inty: u64, xty: u64, formal: u64) -> Val {

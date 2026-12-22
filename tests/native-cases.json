@@ -16348,7 +16348,7 @@
     "name": "atomic-element-must-be-an-integer-or-bool",
     "source": "fn f(a:Atomic<f64>)->u64{return 0;}fn main(){}",
     "reject": true,
-    "diagnostic": "Atomic<T> holds u8, u16, u32, u64, i8, i16, i32, i64 or bool"
+    "diagnostic": "Atomic<T> holds u8, u16, u32, u64, i8, i16, i32, i64, bool, or a fieldless enum"
   },
   {
     "name": "atomic-argument-has-the-element-type",
@@ -32698,5 +32698,44 @@
     "source": "module p2_fstr_in_method_struct_arg;\nstruct S { t: string }\nstruct P { out: []S }\nimpl P {\n    fn add(&mut self, v: u64) {\n        self.out.push(S { t: f\"{v}\" });\n    }\n}\nfn main() {\n    mut p := P { out: []S() };\n    p.add(7);\n    p.add(42);\n    println(f\"{p.out.len()}:{p.out[0].t}:{p.out[1].t}\");\n}\n",
     "stdout": "2:7:42\n",
     "exit": 0
+  },
+  {
+    "name": "p3-enum-from-int",
+    "source": "$derive(Eq, Ord, Debug)\nenum Mode: u8 { Off = 0, Idle = 2, Run = 250 }\n$derive(Eq, Ord, Debug)\nenum Sign8: i8 { Neg = -10, Zero = 0, Pos = 127 }\n$derive(Eq, Ord, Debug)\nenum Sign16: i16 { Lo = -1000, Hi = 1000 }\n$derive(Eq, Ord, Debug)\nenum Sign32: i32 { Lo = -100000, Hi = 100000 }\n$derive(Eq, Ord, Debug)\nenum Sign64: i64 { Lo = -1000000000000, Hi = 1000000000000 }\n$derive(Eq, Ord, Debug)\nenum Color { Red, Green, Blue }\nfn main() {\n    assert(Mode::from_u8(0) == Some(Mode::Off));\n    assert(Mode::from_u8(1) == None);\n    assert(Mode::from_u8(2) == Some(Mode::Idle));\n    assert(Mode::from_u8(250) == Some(Mode::Run));\n    assert(Mode::from_u8(255) == None);\n    assert(Sign8::from_i8(-10) == Some(Sign8::Neg));\n    assert(Sign8::from_i8(-1) == None);\n    assert(Sign8::from_i8(0) == Some(Sign8::Zero));\n    assert(Sign8::from_i8(127) == Some(Sign8::Pos));\n    assert(Sign16::from_i16(-1000) == Some(Sign16::Lo));\n    assert(Sign16::from_i16(0) == None);\n    assert(Sign32::from_i32(-100000) == Some(Sign32::Lo));\n    assert(Sign32::from_i32(42) == None);\n    assert(Sign64::from_i64(-1000000000000) == Some(Sign64::Lo));\n    assert(Sign64::from_i64(0) == None);\n    assert(Color::from_u8(0) == Some(Color::Red));\n    assert(Color::from_u8(2) == Some(Color::Blue));\n    assert(Color::from_u8(3) == None);\n    assert(Color::from_u64(1) == Some(Color::Green));\n    assert(Color::from_u64(99) == None);\n    println(\"ok\");\n}\n",
+    "stdout": "ok\n"
+  },
+  {
+    "name": "p3-enum-from-int-wrong-repr",
+    "source": "enum Mode: u8 { A = 0 }\nfn main() { _ := Mode::from_u32(0); }\n",
+    "reject": true,
+    "diagnostic": "`Mode` has representation `u8`: use `Mode::from_u8`"
+  },
+  {
+    "name": "p3-enum-from-int-signed-untyped",
+    "source": "enum Color { Red, Green }\nfn main() { _ := Color::from_i32(0); }\n",
+    "reject": true,
+    "diagnostic": "`Color` has unsigned variant ordinals"
+  },
+  {
+    "name": "p3-atomic-fieldless-enum",
+    "source": "$derive(Eq, Ord, Debug)\nenum Mode: u8 { Off = 0, Idle = 2, Run = 250 }\n$derive(Eq, Ord, Debug)\nenum Sign8: i8 { Neg = -10, Zero = 0, Pos = 127 }\n$derive(Eq, Ord, Debug)\nenum Color { Red, Green, Blue }\nstruct Holder { m: Atomic<Mode>, s: Atomic<Sign8>, c: Atomic<Color> }\nfn main() {\n    h := Holder { m: Atomic::new(Mode::Off), s: Atomic::new(Sign8::Neg), c: Atomic::new(Color::Red) };\n    assert(h.m.load() == Mode::Off);\n    h.m.store(Mode::Run);\n    assert(h.m.swap(Mode::Idle) == Mode::Run);\n    assert(h.m.compare_exchange(Mode::Idle, Mode::Off) == Mode::Idle);\n    assert(h.m.compare_exchange_weak(Mode::Off, Mode::Run));\n    assert(h.m.load() == Mode::Run);\n    assert(h.s.load() == Sign8::Neg);\n    assert(h.s.load().i8().i64() == -10);\n    h.s.store(Sign8::Pos);\n    assert(h.s.swap(Sign8::Zero) == Sign8::Pos);\n    assert(h.s.load() == Sign8::Zero);\n    assert(h.c.load() == Color::Red);\n    h.c.store(Color::Blue);\n    assert(h.c.swap(Color::Green) == Color::Blue);\n    assert(h.c.compare_exchange(Color::Green, Color::Red) == Color::Green);\n    assert(h.c.compare_exchange_weak(Color::Red, Color::Blue));\n    assert(h.c.load() == Color::Blue);\n    state := Atomic::new(Sign8::Neg);\n    s := &state;\n    task_scope([copy s] |sc| {\n        t := sc.spawn([copy s] || { s.store(Sign8::Pos); });\n        t.join();\n    });\n    assert(state.load() == Sign8::Pos);\n    println(\"ok\");\n}\n",
+    "stdout": "ok\n"
+  },
+  {
+    "name": "p3-atomic-enum-reject-arithmetic",
+    "source": "enum Mode: u8 { A = 0 }\nfn main() { a := Atomic::new(Mode::A); _ := a.fetch_add(Mode::A); }\n",
+    "reject": true,
+    "diagnostic": "an Atomic<Enum> has load, store, swap, compare_exchange and compare_exchange_weak"
+  },
+  {
+    "name": "p3-atomic-enum-reject-payload",
+    "source": "enum E { A(u64), B }\nfn main() { _ := Atomic::new(E::B); }\n",
+    "reject": true,
+    "diagnostic": "Atomic<T> holds u8, u16, u32, u64, i8, i16, i32, i64, bool, or a fieldless enum"
+  },
+  {
+    "name": "p3-derive-ord-auto-std",
+    "source": "$derive(Eq, Ord, Hash, Clone, Debug)\nenum Rank { Low, Mid, High }\n$derive(Eq, Ord, Debug)\nenum SignedOrder: i8 { High = 50, Low = -5 }\nfn main() {\n    assert(Rank::Low < Rank::Mid);\n    assert(Rank::Mid < Rank::High);\n    assert(SignedOrder::High < SignedOrder::Low);\n    c := Rank::Mid.clone();\n    assert(c == Rank::Mid);\n    println(f\"{c}\");\n}\n",
+    "stdout": "Mid\n"
   }
 ]
