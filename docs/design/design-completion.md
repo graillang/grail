@@ -31,6 +31,7 @@ Objective to set with `create_goal`:
 | S12 | A lifetime parameter is an error if unused, or named like a type, a keyword or an effect. | agreed |
 | S13 | `{ x, y }` may leave out the struct name in any pattern where the type is known, as `.Red` leaves out the enum name. | agreed |
 | S14 | Already agreed: `'a'` is `char` with no other context; unused bindings and unused `mut` warn. `comptime` stops being reserved. | agreed |
+| S15 | A standard-library method on a built-in type needs no import: `.iter()`, `.sort()`, `.trim()`, `.clone()`, `x.sin()`. `use` is only for naming a module's types and free functions, such as `iter::from_fn` or `math::PI`. Owner (2026-12-22): "should everyday methods like `.iter()`, `.sort()` and `.trim()` work without an import? ... I'd make them available everywhere." -> "yes". | agreed |
 
 Unchanged: `x.*`, `T?`, `E!T`, `:=` and `if Pat :=`, `[]T`, `[N]T`, `[K: V]`, lifetimes without a tick, `$` for attributes and `@` for compile time, capture lists, `x.u32()` conversions.
 
@@ -76,29 +77,33 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 ## 7. Phases
 
 ### Phase 0: baseline
-- [ ] Commit this file.
-- [ ] Copy every program and script you need out of `/tmp/grail-dialectic-01a29afd` and `/tmp/grail-review` into the repo. `/tmp` does not survive a reboot.
-- [ ] Turn the feature tables into a test that generates one program per cell. A cell's expected result is "works" or "refused, with this code, for this language reason". Generators and programs to start from: `/tmp/grail-dialectic-01a29afd/matrix`, `matrix2`, `probes`. Tables:
-  - [ ] pattern forms x positions
-  - [ ] variant kinds x patterns, exhaustiveness, derives, integer conversion, `Atomic`
-  - [ ] automatic conversions x positions (170 cells: 161 work, 7 refused, 2 crash)
-  - [ ] captured value x capture form x nesting x consumer (call, generic, spawn, thread, pool, box)
-  - [ ] effects x how the callee is reached, with a harmless and a violating callee
-  - [ ] contracts x how the callee is reached
-  - [ ] generics x operators, bounds, `dyn` conversion, interface methods
-  - [ ] containers x element kinds
-  - [ ] borrowed types x containers, closures, iterators, results
-  - [ ] errors and linear values x `?`, `??`, `defer`, `errdefer`, containers, spawn, both trap policies
-  - [ ] literals and defaults x contexts
-- [ ] A crash, a wrong result or an internal error in any cell fails the test, whatever was expected.
-- [ ] Record today's failing cells as the baseline, and give each one a box in the right phase.
-- [ ] Canary script: convert scratch copies of the three apps and build them with the tree's compiler.
+- [x] Commit this file. (`a4cdbd94b`; `git show --stat a4cdbd94b`)
+- [x] Copy every program and script you need out of `/tmp/grail-dialectic-01a29afd` and `/tmp/grail-review` into the repo. `/tmp` does not survive a reboot. (`a4cdbd94b`; 854 `.grl` probes bundled under `tests/design-completion/*.json`, prover scripts under `tests/design-completion/prover/`, `p5_codemod.py`, `docs/design/design-completion-{usage.json,decision.md}`; `bun tools/ci.mjs lint` 156/156 passed)
+- [x] Turn the feature tables into a test that generates one program per cell. A cell's expected result is "works" or "refused, with this code, for this language reason". (`6c11c1890`; `tools/test-composition.mjs`; `bun tools/test-composition.mjs --jobs 16 --write-baseline tests/design-completion/baseline.json` -> 568 cells, 416 pass, 152 fail, 13 CRASH/ICE in 7.4s). Tables:
+  - [x] pattern forms x positions (`6c11c1890`; `t01_patterns_x_positions`: 17/59 pass, 42 fail -> Phase 3)
+  - [x] variant kinds x patterns, exhaustiveness, derives, integer conversion, `Atomic` (`6c11c1890`; `t02_variants_x_ops`: 4/10 pass, 6 fail -> Phase 3)
+  - [x] automatic conversions x positions (170 cells: 161 work, 7 refused, 2 crash) (`6c11c1890`; `t03_conversions_x_positions`: 161/170 pass, 7 compile fail, 2 SIGSEGV crash -> Phases 1 & 4)
+  - [x] captured value x capture form x nesting x consumer (call, generic, spawn, thread, pool, box) (`6c11c1890`; `t04_captures_x_nesting_x_consumers`: 47/73 pass, 26 fail -> Phases 1 & 6)
+  - [x] effects x how the callee is reached, with a harmless and a violating callee (`6c11c1890`; `t05_effects_x_call_routes`: 61/71 pass, 8 compile fail, 1 wrong, 1 ICE -> Phases 1, 2 & 4)
+  - [x] contracts x how the callee is reached (`6c11c1890`; `t06_contracts_x_call_routes`: 28/37 pass — 16/16 stale-fact attacks refused under `--strict-refinements`, 8/15 prover-battery pass, 9 fail -> Phase 7)
+  - [x] generics x operators, bounds, `dyn` conversion, interface methods (`6c11c1890`; `t07_generics_x_ops_bounds_dyn`: 1/7 pass, 6 fail -> Phases 1 & 4)
+  - [x] containers x element kinds (`6c11c1890`; `t08_containers_x_elements`: 64/92 pass, 25 compile fail, 3 SIGSEGV crash -> Phases 1 & 5)
+  - [x] borrowed types x containers, closures, iterators, results (`6c11c1890`; `t09_borrows_x_contexts`: 20/22 pass — 16/16 borrow attacks refused, 2 fail -> Phases 1 & 5)
+  - [x] errors and linear values x `?`, `??`, `defer`, `errdefer`, containers, spawn, both trap policies (`6c11c1890`; `t10_errors_linear_x_control`: 9/18 pass, 2 compile fail, 7 SIGSEGV crash -> Phases 1 & 5)
+  - [x] literals and defaults x contexts (`6c11c1890`; `t11_literals_defaults_x_contexts`: 4/9 pass, 1 compile fail, 4 wrong -> Phases 1, 2 & 5)
+- [x] A crash, a wrong result or an internal error in any cell fails the test, whatever was expected. (`6c11c1890`; `tools/test-composition.mjs` classifies signal/`compiler/*.grl:` abort as `FAIL_CRASH` and exits 2 unconditionally unless `--write-baseline` is explicitly requested, and exits 1 under `--strict` on any failure)
+- [x] Record today's failing cells as the baseline, and give each one a box in the right phase. (`6c11c1890`; full 152-cell baseline recorded in `tests/design-completion/baseline.json`; new boxes added in Phase 1 for `:= ... if ... else` & explicit `^||` into `E!T` and in Phase 5 for `^(^Fn)` & `^&u64`)
+- [x] Canary script: convert scratch copies of the three apps and build them with the tree's compiler. (`6c11c1890`; `tools/canary-apps.mjs`; recorded baseline app commits: `mothership` `da0c115` [converted 157 files, hits known P4 `clamp.proved` `$no_alloc` regression in `dspbuf.grl:34,41`], `agent/borg` `ad42dd56` [converted 73 files, hits newly discovered P5 `:= ... if ... else` bug in `tui_qr.grl:149`], `abundance` `fa03b3060` [converted 826 files, hits same `:= ... if ... else` bug in `bottleneck_spill.grl:327,336`])
+
+**Phase 0 straggler sweep:**
+- `rg -n '/tmp/grail-dialectic|/tmp/grail-review' tools/test-composition.mjs tools/canary-apps.mjs` -> empty (0 matches)
+- `bun tools/ci.mjs lint` -> `lint passed (156 checks)`
 
 ### Phase 1: defects
 - [ ] Memory safety: a closure returned directly as the success value of `E!T` or `!T` is not boxed, and calling it reads unmapped memory (`crash/`). Check every other implicit conversion through `E!T` at the same time.
 - [ ] `$no_alloc` / `$no_block` code calling integer `clamp` with provable bounds is refused, because the effects of `clamp.proved` are unknown across modules. Fix it for every contract function, not only `clamp`.
 - [ ] `Mutex::try_lock` is refused in `$no_suspend` code, with no call chain in the message.
-- [ ] `[K: Box<dyn I>]` cannot be inserted into; replacing a boxed interface object fails.
+- [ ] `[K: ^dyn I]` (carried over to `[K: Box<dyn I>]` in Phase 2) cannot be inserted into; replacing a boxed interface object fails.
 - [ ] A value does not convert to a boxed interface object through `E!T` or as a closure result.
 - [ ] A value captured by an explicit list cannot be captured again by a nested closure.
 - [ ] An effect parameter on an interface method crashes the compiler (`native.grl:23719`).
@@ -109,15 +114,23 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Messages: internal names (`Result2_1`, `.interface_18`), E6200 pointing into derived code, unknown bound reported at end of file, "removed in 0.10.0", `unknown enum` for `sync::Mutex::new`, a misspelled variant reported at `=>`. Every borrow error has a code, both locations and a help line.
 - [ ] Docs: the types example in reference section 2 (duplicate `UserId`); `[workspace]` "is refused" in reference and stability; "Tail-expression returns are deliberately absent" and "never listed in `<...>`" in the book; effect parameters missing from reference sections 5 and 8; `--report checks` missing from the CLI table; the book's "Not implemented yet" list (closing over a struct that holds a borrow already works).
 - [ ] `$derive(Ord)` refuses floats while the library orders them. Pick one rule and state it.
+- [ ] A local `:=` binding whose RHS contains an `if ... else { ... }` expression is mis-parsed as `Pat := expr else` (`borg/src/tui/tui_qr.grl:149`, `abundance/src/bottleneck_spill.grl:327,336`; discovered by Phase 0 canary).
+- [ ] Explicit boxed closure literal `^|| 7` returned as `E!T` success value fails type mismatch (`t10::crash_c_explicit_box`; discovered by Phase 0 baseline).
 
 ### Phase 2: one mechanical rewrite
-- [ ] S1, S2, S5 to S12 and S14, with one converter and one reseed of all three targets.
+- [ ] S1, S2, S5 to S12, S14 and S15, with one converter and one reseed of all three targets.
 - [ ] Converter in `tools/`, tested on compiler, lib, tests, benchmarks, examples, book and the three app copies. Delete it once the apps have moved.
 - [ ] Every removed spelling has an error naming its replacement, with a test.
 - [ ] Formatter, language server, VS Code grammar, `bindgen`, `doc` and `explain` follow.
 - [ ] Reference, style guide, book and stability counts follow. Every code block in the reference compiles in a test.
 - [ ] Printing a literal f-string allocates nothing and is accepted in `$no_alloc` code.
 - [ ] The unused-binding warning is reviewed by hand on compiler, lib and the app copies, and every hit is fixed or explained.
+- [ ] Decide whether `keep` still has a job once boxing is explicit (`S1`) and spawns take `FnOnce`; remove it in this rewrite if not (moved from Phase 4 per reviewer 01a29afd agreement to avoid a second breaking rewrite + reseed).
+- [ ] S15: The compiler finds stdlib methods on built-in types from the receiver's type without an import (`.iter()`, `.sort()`, `.trim()`, `.clone()`, `x.sin()`). Never scans text for names; links only what is called; a program calling none builds no more modules than today.
+- [ ] S15: Decide and document what happens when a user's interface adds a method with the same name as a standard one on a built-in type. Test for `str`, slices, numbers, and options, in declaring and importing packages.
+- [ ] S15: `pool` methods (`par_map`, etc.) keep their import because they start worker threads; document as the explicit exception (flag any other candidate exception to reviewer 01a29afd first).
+- [ ] S15: Unused `use` line emits a warning; remove redundant imports from the whole tree and have the converter do the same for the app copies.
+- [ ] S15: Update imports in reference, book, and style guide; missing-method errors no longer suggest an unneeded import.
 
 ### Phase 3: enums and patterns
 - [ ] One pattern parser that builds a small tree, and one lowering that tests everything first and binds or moves second.
@@ -131,6 +144,7 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Variants with several fields and with named fields: construction, patterns, derives, reflection, `.iface`, debug output.
 - [ ] Checked integer to enum conversion (`Mode::from_u8(x)` gives `Mode?`), `Atomic` of a fieldless enum, ordering through `$derive(Ord)`.
 - [ ] Delete `pattern_loop`, `scalar_match`, `record_match`, `let_else_stmt`, `text_match`, `sub_pattern` and the old `match_statement` paths. Report lines before and after.
+- [ ] Reseed all three bootstrap targets (`x86_64`, `aarch64`, `riscv64`) after migrating `compiler/` and `lib/` to S3/S4/S13 and removing old pattern/Result match paths (added per reviewer 01a29afd agreement).
 
 ### Phase 4: generics, effects and `dyn`
 - [ ] `T: Copy`, and `$copy struct W<T: Copy>`.
@@ -139,7 +153,6 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Effect promises on interface methods, checked in each impl, usable through `dyn` and generics, carried in `.iface`.
 - [ ] Effect parameters on interface methods, and through boxed closures.
 - [ ] Expected types reach closure results, `E!T` and map values.
-- [ ] Decide whether `keep` still has a job once boxing is explicit and spawns take `FnOnce`. Remove it if not.
 
 ### Phase 5: values and containers
 - [ ] `s.* += "x"` works through `&mut string`, and compound assignment works through any exclusive reference.
@@ -150,6 +163,7 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Range values work for every integer type and for negative bounds: `(0i32..3i32)`, `(-2..3)`.
 - [ ] An emptied vector of linear values can be let go without a dead loop.
 - [ ] A trap the compiler can already see is a compile error: `3 - 5`, `1 << 64`.
+- [ ] Nested boxed callable `Box<Box<Fn<..>>>` (`t08::containers_x_element_kind_boxed_fn__T`) and boxed borrow `Box<&T>` (`t08::containers_x_element_kind_borrow_u64___T`): either work cleanly or refuse for a documented soundness/language reason with a dedicated diagnostic (discovered by Phase 0 baseline).
 
 ### Phase 6: closures and threads
 - [ ] `thread::spawn`, scoped spawn and `pool::spawn` take `FnOnce`.
@@ -189,7 +203,7 @@ Usefulness
 - [ ] Every keyword, sigil, attribute, effect and builtin is listed with its use, or its stated 1.0 commitment, or is removed. Start from the 24 features with no use in any app (`feature-usage.json`).
 
 - [ ] Every deliberate limit is written down with its reason: opaque return types, lending iterators, single-threaded interior mutability, allocator parameters, user-defined derives, macros.
-- [ ] Questions for the owner, with a recommendation and evidence for each: whether everyday methods such as `.iter()`, `.sort()` and `.trim()` should need an import; whether sleeping should return a result that must be handled (Borg has 139 `.ignore()` calls).
+- [ ] Question for the owner, with a recommendation and evidence: whether sleeping should return a result that must be handled (Borg has 139 `.ignore()` calls). *(Everyday stdlib method imports resolved as S15 in Phase 2.)*
 
 ### Phase 9: finish gates
 - [ ] Gate 1: the composition tables pass. Every refusal has a language reason, a diagnostic and a test.
