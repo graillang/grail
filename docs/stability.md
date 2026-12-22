@@ -41,7 +41,7 @@ distinct compatibility promises before and after `1.0.0`:
 | Surface | `0.7.x` (Pre-1.0) | `1.0.x` (Stable) |
 |---|---|---|
 | Language syntax & semantics | Stabilizing; breaking changes allowed on `0.minor` bumps with migration notes | **Frozen** for `1.x` (additive changes on minor; breaking only on `2.0` or soundness fixes) |
-| Core standard library (`lib/`, 49 modules) | Stabilization track; APIs may tighten on `0.minor` | **Stable** for `1.x`; breaking changes require `2.0` |
+| Core standard library (`lib/`, 48 modules) | Stabilization track; APIs may tighten on `0.minor` | **Stable** for `1.x`; breaking changes require `2.0` |
 | Extra / Unstable `lib/` modules (9 domain-codec & specialized modules) | **Unstable** — extraction candidates to standalone packages before `1.0` | Not part of the `1.0` stdlib guarantee (distributed as standalone packages or explicitly versioned) |
 | Low-level target plumbing (`lib/sys/*`, 1 module) | **Unstable / internal** — tracks `runtime/abi` | **Internal / target-specific** — not part of the portable `1.0` user API |
 | `grail.toml` & `grail.lock` | Strict TOML subset; `grail.lock` format 2 | **Stable**; additive manifest keys on minor; lock schema versioned explicitly (`"lock": N`) |
