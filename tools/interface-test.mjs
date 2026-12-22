@@ -368,7 +368,7 @@ function proveManifestCoverage() {
   mkdirSync(join(project, 'src'), { recursive: true });
   writeFileSync(join(project, 'src/util.grl'), 'module util;\n\npub fn twice(x: u64) -> u64 {\n    return x * 2;\n}\n');
   writeFileSync(join(project, 'src/helper.grl'), 'module helper;\n\npub fn bump(x: u64) -> u64 {\n    return x + 7;\n}\n');
-  writeFileSync(join(project, 'src/main.grl'), 'use util;\nuse helper;\n\npub fn main() -> u64 {\n    println(util::twice(helper::bump(3)));\n    return 0;\n}\n');
+  writeFileSync(join(project, 'src/main.grl'), 'use util;\nuse helper;\n\npub fn main() -> u64 {\n    println(f"{util::twice(helper::bump(3))}");\n    return 0;\n}\n');
   const files = [join(project, 'src/main.grl'), join(project, 'src/util.grl'), join(project, 'src/helper.grl'), runtime, platform];
   const ifaces = emit(files, directory);
   const manifestPath = join(ifaces, 'interfaces.manifest');
@@ -579,7 +579,7 @@ function proveStale() {
   mkdirSync(join(project, 'src'), { recursive: true });
   writeFileSync(join(project, 'grail.toml'), '[package]\nname = "stale"\nversion = "0.1.0"\n');
   writeFileSync(join(project, 'src/util.grl'), 'module util;\n\npub fn twice(x: u64) -> u64 {\n    return x * 2;\n}\n');
-  writeFileSync(join(project, 'src/main.grl'), 'use util;\n\npub fn main() -> u64 {\n    println(util::twice(21));\n    return 0;\n}\n');
+  writeFileSync(join(project, 'src/main.grl'), 'use util;\n\npub fn main() -> u64 {\n    println(f"{util::twice(21)}");\n    return 0;\n}\n');
   const files = [join(project, 'src/main.grl'), join(project, 'src/util.grl'), runtime, platform];
   const ifaces = emit(files, directory);
   // A change that no declaration records: the digest is the only thing that can catch it.
@@ -625,7 +625,7 @@ pub fn twice(x: u64) -> u64 {
     return x * 2;
 }
 `);
-  writeFileSync(join(project, 'src/main.grl'), 'use util;\n\npub fn main() -> u64 {\n    p := util::Point { x: 1, y: 2 };\n    println(util::twice(p.x + p.y));\n    return 0;\n}\n');
+  writeFileSync(join(project, 'src/main.grl'), 'use util;\n\npub fn main() -> u64 {\n    p := util::Point { x: 1, y: 2 };\n    println(f"{util::twice(p.x + p.y)}");\n    return 0;\n}\n');
   const files = [join(project, 'src/main.grl'), join(project, 'src/util.grl'), runtime, platform];
   const ifaces = emit(files, directory);
   const util = join(ifaces, 'util.iface');
@@ -839,7 +839,7 @@ pub fn keep<T>(value: T) -> T {
     return value;
 }
 `);
-  writeFileSync(join(project, 'src/main.grl'), 'use util;\n\npub fn main() -> u64 {\n    zzprivatemessage := util::twice(2);\n    println(zzprivatemessage);\n    return 0;\n}\n');
+  writeFileSync(join(project, 'src/main.grl'), 'use util;\n\npub fn main() -> u64 {\n    zzprivatemessage := util::twice(2);\n    println(f"{zzprivatemessage}");\n    return 0;\n}\n');
   const files = [join(project, 'src/main.grl'), join(project, 'src/util.grl'), runtime, platform];
   const ifaces = emit(files, directory);
   proveNoLeakage(ifaces, 'util');
@@ -1029,7 +1029,7 @@ function proveBlockingTravels() {
   const lib = join(directory, 'sleeper.grl');
   writeFileSync(lib, 'module sleeper;\n\npub extern "C" blocking lib "sleeper.o" lib "c" fn usleep(us: u32) -> i32;\npub extern "C" lib "unused.o" fn unused();\n');
   const main = join(directory, 'main.grl');
-  writeFileSync(main, 'use sleeper;\n\nfn main() {\n    unsafe {\n        sleeper::usleep(1000);\n    }\n    println(1);\n}\n');
+  writeFileSync(main, 'use sleeper;\n\nfn main() {\n    unsafe {\n        sleeper::usleep(1000);\n    }\n    println("1");\n}\n');
   const ifaces = emit([main, lib, runtime, platform], join(directory, 'emit'));
   const text = dump(join(ifaces, 'sleeper.iface'));
   assert.match(text, /extern=1 blocking symbol=usleep/, `the blocking mark must travel in the interface\n${text}`);
@@ -1054,7 +1054,7 @@ function proveForeignClaimsTravel() {
   const lib = join(directory, 'cmath.grl');
   writeFileSync(lib, 'module cmath;\n\n$no_alloc $no_panic $no_block pub extern "C" lib "c" fn labs(x: i64) -> i64;\npub extern "C" lib "c" as "labs" fn labs_unclaimed_alias(x: i64) -> i64;\n');
   const main = join(directory, 'main.grl');
-  writeFileSync(main, 'use cmath;\n\n$no_alloc $no_panic $no_block\nfn mag(x: i64) -> i64 {\n    unsafe {\n        return cmath::labs(x);\n    }\n}\n\nfn main() {\n    println(mag(-3));\n}\n');
+  writeFileSync(main, 'use cmath;\n\n$no_alloc $no_panic $no_block\nfn mag(x: i64) -> i64 {\n    unsafe {\n        return cmath::labs(x);\n    }\n}\n\nfn main() {\n    println(f"{mag(-3)}");\n}\n');
   const refused = compile([main, lib, runtime, platform], join(directory, 'conflict'));
   assert.notEqual(refused.status, 0, 'two declarations of one C symbol must claim the same effects');
   assert.match(refused.output, /conflicting effect claims for C symbol `labs`/, refused.output);
@@ -1321,9 +1321,9 @@ fn twice<T>(value: T) -> T {
 fn main() {
     base := 7;
     printer := |x: u64| -> u64 x + base;
-    println(twice<u64>(1) + printer(2));
+    println(f"{twice<u64>(1) + printer(2)}");
     chosen := keep(printer);
-    println(chosen(3));
+    println(f"{chosen(3)}");
 }
 `);
   const files = [program, runtime, platform];

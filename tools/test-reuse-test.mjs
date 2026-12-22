@@ -20,7 +20,7 @@ try {
   mkdirSync(join(dir, 'src'));
   mkdirSync(join(dir, 'tests'));
   writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "reuse"\nversion = "0.1.0"\n');
-  writeFileSync(join(dir, 'src/main.grl'), 'use util;\nfn main() { println(util::twice(1)); }\n');
+  writeFileSync(join(dir, 'src/main.grl'), 'use util;\nfn main() { println(f"{util::twice(1)}"); }\n');
   writeFileSync(join(dir, 'src/util.grl'), UTIL);
   writeFileSync(join(dir, 'tests/closed.grl'), 'use util;\nfn main() { if util::twice(21) != 42 { host::exit(1); } }\n');
   writeFileSync(join(dir, 'tests/open.grl'), 'fn main() { if host::env("HOME").len() > 100000 { host::exit(1); } }\n');

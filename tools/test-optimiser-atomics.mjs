@@ -58,10 +58,10 @@ fn store_then_load<a>(s: &a Shared) -> u64 {
 fn main() {
     s := Shared { flag: Atomic::new(1), data: Atomic::new(40), count: Atomic::new(0) };
     cell := 1;
-    println(reader(&s) + reread(&s, &cell));
+    println(f"{reader(&s) + reread(&s, &cell)}");
     store_twice(&s);
-    println(twice(&s));
-    println(store_then_load(&s));
+    println(f"{twice(&s)}");
+    println(f"{store_then_load(&s)}");
 }
 `);
 const executable = compileProgram(compiler, [source], work, { target: 'x86_64', name: 'barrier' });

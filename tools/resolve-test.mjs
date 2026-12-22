@@ -29,7 +29,7 @@ function save(path, text) {
 }
 try {
   spawnSync('mkdir', ['-p', join(dir, 'modules')]);
-  writeFileSync(join(dir, 'main.grl'), 'use util;\nfn main() { println(util::twice(21)); }\n');
+  writeFileSync(join(dir, 'main.grl'), 'use util;\nfn main() { println(f"{util::twice(21)}"); }\n');
   writeFileSync(join(dir, 'modules/util.grl'), 'module util;\npub fn twice(x: u64) -> u64 { x * 2 }\n');
   check();
   const first = notes();

@@ -96,7 +96,7 @@ fn inspect_shapes(a: &Shape, b: &Shape) -> u64 {
 fn main() -> u64 {
     s := Shape::Square(7);
     e := Shape::Empty;
-    println(inspect_shapes(&s, &e));
+    println(f"{inspect_shapes(&s, &e)}");
     return 0;
 }
 `,
@@ -268,12 +268,12 @@ print(json.dumps({"outer": outer, "pt": pt, "shape": sh}))
     const oobSrc = join(workDir, 'oob.grl');
     writeFileSync(
       oobSrc,
-      `fn bad_index(v: &[]u64, idx: u64) -> u64 {
+      `fn bad_index(v: &[u64], idx: u64) -> u64 {
     return v[idx];
 }
 fn main() -> u64 {
     v := []u64[10, 20, 30];
-    println(bad_index(&v, 9));
+    println(f"{bad_index(&v, 9)}");
     return 0;
 }
 `,
@@ -304,7 +304,7 @@ fn cause_fault(bad: u64) -> u64 {
     }
 }
 fn main() -> u64 {
-    println(cause_fault(0x10));
+    println(f"{cause_fault(0x10)}");
     return 0;
 }
 `,
@@ -339,7 +339,7 @@ fn main() -> u64 {
     mut c := Counter { val: 10 };
     a := bump(&mut c, 5);
     b := bump(&mut c, 20);
-    println(a + b);
+    println(f"{a + b}");
     return 0;
 }
 `,

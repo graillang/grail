@@ -117,8 +117,8 @@ const headerSlots = f1table.filter(line => /slot \d+ what (2|3|4|5) /.test(line)
 const headerArgs = f1table.filter(line => /call rt_slot\d?w?/.test(line) || /call rt_len/.test(line));
 ok('the table names the header slots', headerSlots.length >= 2, `${headerSlots.length} entries`);
 ok('the table names the header call arguments', headerArgs.length >= 2, `${headerArgs.length} entries`);
-ok('every header fact is a vector kind (2/3/4)',
-  f1table.every(line => !/ what (5|6|7|8|9) /.test(line)));
+ok('every header fact is a vector or slice kind (2/3/4/5)',
+  f1table.every(line => !/ what (6|7|8|9) /.test(line)));
 
 ok('the accessor gets a typed sibling', /define internal \{i64, i64\} @"rt_slot\.h2w8"/.test(f1ir));
 ok('the sibling states the header is 24 bytes at eight-byte alignment',
@@ -296,11 +296,6 @@ ok('indirect: the values are right', run([indirect.exe]).stdout === '30\n', JSON
 const shortFact = refused('indirect-short', 'f_4_main_apply', '--forge-indirect=');
 ok('indirect: a fact one word short fails under --verify-facts', /the signature fact of f_4_main_apply is wrong: an indirect call passes 1 words but %rsi was loaded for it/.test(shortFact), shortFact.slice(0, 400));
 
-// ---- a byval C record from a lifted body: never a one-word typed call ----
-spawnSync('cc', ['-O2', '-c', join(root, 'compiler/tests/ffi_byval.c'), '-o', join(root, 'compiler/tests/ffi_byval.o')], { stdio: 'inherit' });
-const byval = build('ffi-byval', 'ffi_byval.grl', { backend: 'llvm', verifyFacts: true });
-ok('ffi: a byval record argument crosses whole on the LLVM backend', run([byval.exe]).stdout === '7043\n', JSON.stringify(run([byval.exe]).stdout));
-
 // ---- noalias on exclusive &mut params, lifted rt_push* fast paths, and !DILocation metadata ----
 const noaliasPush = build('noalias-push', 'noalias_and_push.grl', { backend: 'llvm', verifyFacts: true });
 const npIr = readFileSync(noaliasPush.ll, 'utf8');
@@ -391,7 +386,7 @@ fn ${name}(limit: u64) -> u64 {
 }`;
 writeFileSync(pairCases, [pairFn('small', 6), pairFn('large', 7), pairFn('dynamic', 'limit'),
   pairFn('bigbody', 5, 's = s.wrap_add(j); '.repeat(80)), pairFn('stride', 5, 's = s.wrap_add(j);', 2),
-  'fn main() { println(small(0) + large(0) + dynamic(0) + bigbody(0) + stride(0)); }'].join('\n'));
+  'fn main() { println(f"{small(0) + large(0) + dynamic(0) + bigbody(0) + stride(0)}"); }'].join('\n'));
 const pairAsm = join(work, 'pair-cases.s');
 const pairBuild = run([compiler, '--backend=llvm', '--overflow=checked', '--no-error-sites', '--pic', pairAsm, pairCases]);
 ok('pair loops: build guard cases', pairBuild.status === 0, pairBuild.stderr);

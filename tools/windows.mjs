@@ -386,7 +386,7 @@ export function selfhost({ full = false, target = windowsTarget, existing = null
   // Windows (and Wine) open files without regard to case: `use bitset::BitSet` must not also find
   // lib/bitset.grl as a module named `BitSet` and declare its struct twice.
   const cased = join(helloDirectory, 'cased.grl');
-  writeFileSync(cased, 'use bitset::BitSet;\nenum Flag { Bold, Italic }\nfn main() {\n    mut s: BitSet<Flag> = BitSet::empty();\n    s.set(Flag::Italic);\n    println(s.count());\n}\n');
+  writeFileSync(cased, 'use bitset::BitSet;\nenum Flag { Bold, Italic }\nfn main() {\n    mut s: BitSet<Flag> = BitSet::empty();\n    s.set(Flag::Italic);\n    println(f"{s.count()}");\n}\n');
   run([built.executable, '--module-root', path(join(root, 'lib')), '--target', target, path(join(helloDirectory, 'cased.s')), path(cased),
     path(runtime), path(join(root, platform))]);
   console.error('windows selfhost: module lookup matches file names by case');

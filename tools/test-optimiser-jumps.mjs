@@ -43,7 +43,7 @@ writeFileSync(source, `fn collatz(seed: u64, rounds: u64) -> u64 {
     return steps;
 }
 fn main() {
-    println(collatz(27, 1000));
+    println(f"{collatz(27, 1000)}");
 }
 `);
 const executable = compileProgram(compiler, [source], work, { target: 'x86_64', name: 'loop' });
@@ -96,7 +96,7 @@ fn main() {
     for i in 1000 {
         sum = sum + x[i];
     }
-    println(sum);
+    println(f"{sum}");
 }
 `);
 const floatExe = compileProgram(compiler, [floatSource], work, { target: 'x86_64', name: 'xform' });
@@ -131,7 +131,7 @@ fn deeper(n: u64) -> u64 {
 fn main() {
     top := frame();
     low := deeper(20);
-    println(low < top);
+    println(f"{low < top}");
 }
 `);
 const frameOut = join(work, 'frame.s');

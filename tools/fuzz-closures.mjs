@@ -101,7 +101,7 @@ function generate(random, index) {
   const term = terminals[random.next(terminals.length)];
   path.push(term.name);
   lines.push(`    r := ${term.make(current)};`);
-  lines.push('    println(r);');
+  lines.push('    println(f"{r}");');
   const source = `${helpers}fn main() {\n${lines.join('\n')}\n}\n`;
   return { id: String(index + 1).padStart(4, '0'), path: path.join(' > '), source, expected: `${expected}\n` };
 }

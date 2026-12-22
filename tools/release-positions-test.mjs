@@ -21,7 +21,7 @@ function test(lto) {
     return a[i];
 }
 ${functions}
-fn main(){v:=[]u64[4,5];println(index(&v[..],2));}
+fn main(){v:=[]u64[4,5];println(f"{index(&v[..],2)}");}
 `);
     const args = ['build', '--release', ...(lto === 'off' ? ['--lto=off'] : []), 'trap.grl', '-o', 'trap'];
     const result = spawnSync(compiler, args, { env, cwd: dir, encoding: 'utf8' });

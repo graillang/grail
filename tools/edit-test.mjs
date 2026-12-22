@@ -17,7 +17,7 @@ unsafe fn raw() -> u64 { 7 }
 pub struct Foo { v: u64 }
 impl Foo { pub fn m(&self) -> u64 { self.v } }
 `;
-const MAIN = 'use a;\nfn main() { println(a::f(1)); }\n';
+const MAIN = 'use a;\nfn main() { println(f"{a::f(1)}"); }\n';
 function reset() {
   writeFileSync(join(dir, 'a.grl'), A);
   writeFileSync(join(dir, 'main.grl'), MAIN);

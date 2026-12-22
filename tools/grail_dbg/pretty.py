@@ -68,13 +68,13 @@ def _is_slice_struct_type(t: Any) -> bool:
     if gdb is None or st.code != gdb.TYPE_CODE_STRUCT:
         return False
     tag = _clean_type_name(st)
-    if tag.endswith("[]"):
+    if tag.endswith("[]") or tag.startswith("[]") or tag.startswith("&[") or tag.startswith("&mut ["):
         return True
     try:
         flds = [f.name for f in st.fields() if f.name]
     except Exception:
         return False
-    if flds == ["data", "len", "cap"]:
+    if flds in (["data", "len", "cap"], ["data", "len"]):
         try:
             data_t = _strip(st["data"].type)
             return data_t.code == gdb.TYPE_CODE_PTR
@@ -212,9 +212,10 @@ def _decode_slice(
     st = _strip(struct_val.type)
     tag = _clean_type_name(st)
     try:
+        flds = [f.name for f in st.fields() if f.name]
         data_val = struct_val["data"]
         len_val = _safe_int(struct_val["len"])
-        cap_val = _safe_int(struct_val["cap"])
+        cap_val = _safe_int(struct_val["cap"]) if "cap" in flds else len_val
     except Exception as exc:
         return {
             "kind": "corrupt_slice",
@@ -257,8 +258,8 @@ def _decode_slice(
     elem_t = _strip(data_val.type).target()
     elem_name = _clean_type_name(elem_t)
 
-    # Byte slice / string: u8[]
-    if _is_byte_elem_type(elem_t) or tag == "u8[]":
+    # Byte slice / string: []u8 / &[u8] / string / view
+    if _is_byte_elem_type(elem_t) or tag in ("u8[]", "[]u8", "&[u8]", "&mut [u8]", "string", "view"):
         read_n = min(len_val, max_str)
         truncated = len_val > max_str
         raw = _safe_read_bytes(data_addr, read_n) if read_n > 0 else b""

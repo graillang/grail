@@ -54,12 +54,12 @@ use /* library */
 pub struct Outcome { pub value: u64 }
 pub fn use() -> Outcome { Outcome { value: 17 } }
 pub fn module() -> u64 { 25 }`);
-check('use own; fn main() { println(own::use().value + own::module()); }');
+check('use own; fn main() { println(f"{own::use().value + own::module()}"); }');
 
 // A nested hole is a real byte range in its enclosing file, not a synthetic
 // file named "f-string hole". Check both human and machine diagnostics.
-const hole = 'fn main() {\n    s := b"hello";\n    println(f"nested: {f"{s.to_text_lossy()}"}");\n}\n';
-check(hole, /main\.grl:3:\d+[\s\S]*nested:[\s\S]*add `use strings;`/);
+const hole = 'fn main() {\n    s := b"hello";\n    println(f"nested: {f"{s.sha256_hex_digest()}"}");\n}\n';
+check(hole, /main\.grl:3:\d+[\s\S]*nested:[\s\S]*add `use sha256;`/);
 for (const flags of [['--no-cache'], [], []]) {
   const result = spawnSync(compiler, ['check', ...flags, '--json', 'main.grl'], { cwd, encoding: 'utf8' });
   assert.equal(result.status, 1, result.stdout + result.stderr);
@@ -68,49 +68,47 @@ for (const flags of [['--no-cache'], [], []]) {
   const [d] = diagnostics;
   assert.match(d.file, /main\.grl$/);
   assert.equal(d.line, 3);
-  assert.equal(d.start, hole.indexOf('to_text_lossy'));
-  assert.equal(hole.slice(d.start, d.end), 'to_text_lossy');
+  assert.equal(d.start, hole.indexOf('sha256_hex_digest'));
+  assert.equal(hole.slice(d.start, d.end), 'sha256_hex_digest');
   count++;
 }
 
-// The same lexical imports in scripts, named modules, source builds and interface replay.
+// S15: everyday built-in methods (vecs, iter, math, strings) auto-resolve on demand from
+// receiver type without `use`, while explicit library modules (hash, pool) still require direct `use`.
 put('helper.grl', `module helper;
-use vecs;
-use iter;
-pub fn sum<T>(v: []u64, unused: T) -> u64 { v.iter().fold(0, |a, x| a + x.*) }
+use hash;
+pub fn sum<T>(v: []u64, unused: T) -> u64 { v.iter().fold(0, |a, x| a + x.*) + (hash::fnv1a64("k") & 0) }
 `);
 for (const header of ['', 'module main; ']) {
   for (const imports of ['', 'use helper; ']) {
     const prefix = header + imports;
-    check(prefix + 'fn main(){mut v:=[]u64[2,1];v.sort();}', /add `use vecs;`/);
-    check(prefix + 'fn main(){v:=[]u64[1];println(v.iter().count());}', /add `use iter;`/);
-    check(prefix + 'fn main(){println([]u64[1].into_iter().count());}', /add `use iter;`/);
-    check(prefix + 'fn main(){println((1..3).count());}', /add `use iter;`/);
-    check(prefix + 'fn main(){println(hash::fnv1a64("a"));}', /add `use hash;`/);
+    check(prefix + 'fn main(){mut v:=[]u64[2,1];v.sort();}');
+    check(prefix + 'fn main(){v:=[]u64[1];println(f"{v.iter().count()}");}');
+    check(prefix + 'fn main(){println(f"{[]u64[1].into_iter().count()}");}');
+    check(prefix + 'fn main(){println(f"{hash::fnv1a64(\"a\")}");}', /add `use hash;`/);
   }
   check(header + 'use vecs as v; fn main(){mut a:=[]u64[2,1];a.sort();}');
-  check(header + 'use helper; fn main(){println(helper::sum([]u64[2,1], false));}');
-  check(header + 'use iter; fn main(){println((1..3).count());}');
-  check(header + 'use iter; fn main(){println([]u64[1].into_iter().rev().count());}');
+  check(header + 'use helper; fn main(){println(f"{helper::sum([]u64[2,1], false)}");}');
+  check(header + 'use iter; fn main(){println(f"{(1..3).count()}");}');
+  check(header + 'fn main(){println(f"{[]u64[1].into_iter().rev().count()}");}');
 }
-check('fn main(){println(0.5.sin());}', /add `use math;`/);
-check('fn main(){s:=b"aabb";println(s.find(b"b").is_some());}', /add `use strings;`/);
-check('use strings; fn main(){s:=b"aabb";println(s.find(b"b").is_some());}');
-check('fn main(){println([]u64[1,2].find(|p|p.*==1).is_some());}', /v\.iter\(\)\.find\(p\)/);
-check('fn main(){s:=" hi ";println(f"{s.trim()}");}', /add `use strings;`/);
-check('fn main(){println([]u64[2,3].par_map(|x: u64| x + 1));}', /add `use pool;`/);
+check('fn main(){println(f"{0.5.sin()}");}');
+check('fn main(){s:=b"aabb";println(f"{s.find(b\"b\").is_some()}");}');
+check('fn main(){println(f"{[]u64[1,2].find(|p|p.*==1).is_some()}");}', /v\.iter\(\)\.find\(p\)/);
+check('fn main(){s:=" hi ";println(f"{s.trim()}");}');
+check('fn main(){println(f"{[]u64[2,3].par_map(|x: u64| x + 1).len()}");}', /add `use pool;`/);
 
 // Keep the graph and function body fixed. Removing a direct use must invalidate
-// the old function unit even though helper still brings iter into the build.
+// the old function unit even though helper still brings hash into the build.
 for (const header of ['', 'module main; ']) {
   for (const direct of [true, false, true]) {
-    put('main.grl', `${header}use helper; ${direct ? 'use iter;' : ''}
-fn main() { println([]u64[1, 2].into_iter().count()); }`);
+    put('main.grl', `${header}use helper; ${direct ? 'use hash;' : ''}
+fn main() { println(f"{hash::fnv1a64(\"a\") & 0}"); }`);
     const r = spawnSync(compiler, ['run', 'main.grl'], { cwd, encoding: 'utf8',
       env: { ...process.env, GRAIL_CACHE_DIR: join(cwd, 'units'), GRAIL_FN_CACHE: '1' } });
     assert.equal(r.status, direct ? 0 : 1, r.stdout + r.stderr);
-    if (direct) assert.equal(r.stdout, '2\n');
-    else assert.match(r.stdout + r.stderr, /add `use iter;`/);
+    if (direct) assert.equal(r.stdout, '0\n');
+    else assert.match(r.stdout + r.stderr, /add `use hash;`/);
     count++;
   }
 }
@@ -124,7 +122,7 @@ impl Report {
 fn main() {
     // $derive(Eq) [K:V] use pool;
     println("$derive(Hash) [K:V] math::sqrt(1.0)");
-    println(Report { n: 42 }.sort());
+    println(f"{Report { n: 42 }.sort()}");
     v := []u64[1,2];
     assert(v.get(0).is_some() && v.last().is_some() && v.first().is_some());
 }`);

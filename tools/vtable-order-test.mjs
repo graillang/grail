@@ -71,7 +71,7 @@ function program(impl, call) {
   main += `fn main() {
     m := ${maker};
     r := ${caller}(&m, &m, &m);
-    for x in &r { println(x); }
+    for x in &r { println(f"{x}"); }
 }
 `;
   files['main.grl'] = main;
@@ -105,10 +105,10 @@ use iface_b;
 fn main() {
     w := iface_b::World{s: 5};
     t: &dyn iface_a::Terrain = &w;
-    println(t.seed());
-    println(t.extent_m());
-    println(t.column(1.0));
-    println(iface_a::sample(t, 1.0));
+    println(f"{t.seed()}");
+    println(f"{t.extent_m()}");
+    println(f"{t.column(1.0)}");
+    println(f"{iface_a::sample(t, 1.0)}");
 }
 `,
 };

@@ -37,12 +37,12 @@ const cases = [
     what: 'loan liveness of `work`',
     // Four references held across a long run of branches: every statement asks again whether each
     // can still be used, and every answer walks the branches after it.
-    source: `fn work(w: &[]u64, c: bool) -> u64 {\n    mut t := 0;\n${lines(4, (k) => `    r${k} := &w[${k}];`)}\n${lines(1500, (i) => `    if c { t += ${i}; }`)}\n    return t + r0.* + r1.* + r2.* + r3.*;\n}\nfn main() { w := u64[1, 2, 3, 4]; println(work(&w, true)); }\n`,
+    source: `fn work(w: &[u64], c: bool) -> u64 {\n    mut t := 0;\n${lines(4, (k) => `    r${k} := &w[${k}];`)}\n${lines(1500, (i) => `    if c { t += ${i}; }`)}\n    return t + r0.* + r1.* + r2.* + r3.*;\n}\nfn main() { w := []u64[1, 2, 3, 4]; println(f"{work(&w, true)}"); }\n`,
   },
   {
     name: 'exhaustiveness',
     what: 'match exhaustiveness of `pick`',
-    source: `fn pick(x: u64) -> u64 {\n    match x { ${Array.from({ length: 4000 }, (_, i) => `${2 * i} => ${i}`).join(', ')}, _ => 0 }\n}\nfn main() { println(pick(4)); }\n`,
+    source: `fn pick(x: u64) -> u64 {\n    match x { ${Array.from({ length: 4000 }, (_, i) => `${2 * i} => ${i}`).join(', ')}, _ => 0 }\n}\nfn main() { println(f"{pick(4)}"); }\n`,
   },
   {
     name: 'proof',
@@ -56,24 +56,24 @@ const cases = [
       }
       for (let k = m - 1; k >= 0; k--) body += `${'    '.repeat(k + 1)}}\n`;
       const params = Array.from({ length: m }, (_, k) => `i${k}: u64`).join(', ');
-      return `fn sum(v: &[]u64, ${params}) -> u64 {\n${body}    return t;\n}\nfn main() { v := []u64[1]; println(sum(&v, ${Array(m).fill('0').join(', ')})); }\n`;
+      return `fn sum(v: &[u64], ${params}) -> u64 {\n${body}    return t;\n}\nfn main() { v := []u64[1]; println(f"{sum(&v, ${Array(m).fill('0').join(', ')})}"); }\n`;
     })(),
   },
   {
     name: 'effects',
     what: 'effect analysis of `many`',
-    source: `fn tick(x: u64) -> u64 { return x + 1; }\nfn many() -> u64 {\n    mut t := 0;\n${lines(270000, () => '    t = tick(t);')}\n    return t;\n}\nfn main() { println(many()); }\n`,
+    source: `fn tick(x: u64) -> u64 { return x + 1; }\nfn many() -> u64 {\n    mut t := 0;\n${lines(270000, () => '    t = tick(t);')}\n    return t;\n}\nfn main() { println(f"{many()}"); }\n`,
   },
   {
     name: 'instantiation',
     what: 'generic instantiation of `f14<..>`',
     // Each level doubles its type argument: the instance types grow exponentially in the depth.
-    source: `${lines(24, (i) => `fn f${i}<T>(x: u64) -> u64 { return f${i + 1}<(T, T)>(x) + f${i + 1}<T>(x + 1); }`)}\nfn f24<T>(x: u64) -> u64 { return x; }\nfn main() { println(f0<u8>(1)); }\n`,
+    source: `${lines(24, (i) => `fn f${i}<T>(x: u64) -> u64 { return f${i + 1}<(T, T)>(x) + f${i + 1}<T>(x + 1); }`)}\nfn f24<T>(x: u64) -> u64 { return x; }\nfn main() { println(f"{f0<u8>(1)}"); }\n`,
   },
   {
     name: 'comptime',
     what: 'compile-time evaluation of `main::BIG`',
-    source: 'fn spin(n: u64) -> u64 {\n    mut t := 0;\n    for i in n {\n        t += i;\n    }\n    return t;\n}\nconst BIG: u64 = spin(5000000);\nfn main() { println(BIG); }\n',
+    source: 'fn spin(n: u64) -> u64 {\n    mut t := 0;\n    for i in n {\n        t += i;\n    }\n    return t;\n}\nconst BIG: u64 = spin(5000000);\nfn main() { println(f"{BIG}"); }\n',
   },
 ];
 

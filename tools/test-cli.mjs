@@ -125,10 +125,10 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // line too long to fit never breaks inside a capture list.
 {
   const caps = join(work, 'captures.grl');
-  const text = 'fn adder(k: u64) -> ^Fn(u64) -> u64 {\n    ^[copy k] |x| x + k\n}\nfn make(k: u64) -> Fn(u64) -> u64 {\n    [copy k] fn tri(n: u64) -> u64 {\n        n * k\n    }\n    tri\n}\nfn remember<F: Fn<keep>() -> u64>(f: F) -> F {\n    f\n}\nfn main() {\n    mut n := 1;\n    v := []u64[1, 2];\n    mut f := [&mut n, &v] || {\n        n += v.len();\n        n\n    };\n    g := [move v] |x: u64| -> u64 { x };\n    t := thread::spawn<u64>(thread::config(), [move mine, copy each, copy p] |ctx: &thread::Ctx| -> u64 {\n        q := p + each;\n        q\n    });\n    m := []u64[1, 2];\n    x := m[0] | m[1];\n}\n';
+  const text = 'fn adder(k: u64) -> Box<Fn(u64) -> u64> {\n    Box::new([copy k] |x| x + k)\n}\nfn make(k: u64) -> Fn(u64) -> u64 {\n    [copy k] fn tri(n: u64) -> u64 {\n        n * k\n    }\n    tri\n}\nfn main() {\n    mut n := 1;\n    v := []u64[1, 2];\n    mut f := [&mut n, &v] || {\n        n += v.len();\n        n\n    };\n    g := [move v] |x: u64| -> u64 { x };\n    t := thread::spawn<u64>(thread::config(), [move mine, copy each, copy p] |ctx: &thread::Ctx| -> u64 {\n        q := p + each;\n        q\n    });\n    m := []u64[1, 2];\n    x := m[0] | m[1];\n}\n';
   writeFileSync(caps, text);
   run(['fmt', caps]);
-  assert.equal(readFileSync(caps, 'utf8'), text, 'grail fmt keeps capture lists, ^ closures and keep parameters');
+  assert.equal(readFileSync(caps, 'utf8'), text, 'grail fmt keeps capture lists and Box::new closures');
   checks++;
 }
 
@@ -150,7 +150,7 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // comment is left exactly as written, and a second pass changes nothing.
 {
   const props = join(work, 'props.grl');
-  writeFileSync(props, 'fn f<s>(g: FnMut<drop(no_block, no_alloc), s, keep, Send>() -> u64) -> u64 {\n    0\n}\nfn h<F: Fn<pure>(u64) -> u64>(x: F) -> u64 {\n    0\n}\nfn k(p: fn<no_host, no_alloc>(u64) -> u64) -> u64 {\n    0\n}\nfn m(g: Fn<Send, /* why */ Share>() -> u64) -> u64 {\n    0\n}\nfn main() {}\n');
+  writeFileSync(props, 'fn f<s>(g: $no_block FnMut<drop($no_block, $no_alloc), s, Send>() -> u64) -> u64 {\n    0\n}\nfn k(p: $no_host $no_alloc fn(u64) -> u64) -> u64 {\n    0\n}\nfn m(g: Fn<Send, /* why */ Share>() -> u64) -> u64 {\n    0\n}\nfn main() {}\n');
   run(['fmt', props]);
   const once = readFileSync(props, 'utf8');
   assert.equal(once, 'fn f<s>(g: FnMut<keep, Send, s, drop(no_alloc, no_block)>() -> u64) -> u64 {\n    0\n}\nfn h<F: Fn<no_block, no_suspend, deterministic, no_host, drop(no_block, no_suspend, deterministic, no_host)>(u64) -> u64>(\n    x: F\n) -> u64 {\n    0\n}\nfn k(p: fn<no_alloc, no_host>(u64) -> u64) -> u64 {\n    0\n}\nfn m(g: Fn < Send, /* why */ Share > () -> u64) -> u64 {\n    0\n}\nfn main() {}\n', 'fmt canonicalises callable property lists and expands pure');
@@ -584,7 +584,7 @@ impl Drop for Slow { fn drop(&mut self) { ${slow ? 'host::sleep_ms(1);' : ''} } 
         const d = JSON.parse(r.stdout.trim().split('\n').at(-1)).diagnostics.find(d => d.severity === 'error');
         assert.equal(d.code, 'E6220');
         assert.match(d.message, /callable property `effect` is not satisfied: calling it may block: capture `held` is still owned on the `\?` exit; `provider::Slow\.drop`/);
-        assert.match(d.help.join(' '), /^the callable type it becomes requires `Fn<no_block>`/);
+        assert.match(d.help.join(' '), /requires `\$no_block Fn`/);
         assert.deepEqual(d.related.map(l => text.slice(l.start, l.end)), ['held', '?']);
         assert.equal(d.related[0].start, text.indexOf('held]'));
         assert.equal(d.related[1].start, text.indexOf('n?;') + 1);
@@ -816,7 +816,7 @@ pub struct Big { pub n: u64 }
 impl Drop for Big { fn drop(&mut self) { mut a := []u64(); a.push(0); } }
 pub fn discard<T>(v: T) {}
 $no_alloc pub fn idle<T>(x: T) -> T { x }
-$no_alloc $no_block pub fn both<T, F: Fn<no_block, drop(no_alloc)>(T) -> u64>(cb: F, x: T) -> u64 { cb(x) }
+$no_alloc $no_block pub fn both<T, F: $no_block Fn<drop($no_alloc)>(T) -> u64>(cb: F, x: T) -> u64 { cb(x) }
 $no_block pub fn indirect<T>(x: T, f: Fn(u64) -> u64) -> u64 { f(7) }
 $no_alloc $no_block pub fn param<T, F: Fn(T) -> T>(f: F, x: T) -> T { f(x) }
 pub fn handoff<Item, Value>(x: Item, send: FnOnce(Item) -> Value) -> Value { send(x) }
@@ -833,8 +833,8 @@ fn main() {
   const alloc = name => rows(name).find(r => r.effect === 'no_alloc');
   assert.match(query('idle'), /parts::idle: template promises no_alloc/);
   assert.equal(alloc('idle').declared, true);
-  assert.deepEqual(alloc('both').callables, [{parameter: 'cb', type: 'Fn<no_block, drop(no_alloc)>(T) -> u64'}]);
-  assert.match(query('indirect'), /callback f: Fn<no_block, drop\(no_block\)>\(u64\) -> u64/);
+  assert.deepEqual(alloc('both').callables, [{parameter: 'cb', type: '$no_block Fn<drop($no_alloc)>(T) -> u64'}]);
+  assert.match(query('indirect'), /callback f: \$no_block Fn<drop\(\$no_block\)>\(u64\) -> u64/);
   assert.match(query('param'), /callback f: Fn\(T\) -> T/);
   assert.match(query('handoff'), /callback send: FnOnce\(Item\) -> Value/);
   assert.deepEqual(alloc('handoff').callables, [{parameter: 'send', type: 'FnOnce(Item) -> Value'}]);
@@ -927,7 +927,7 @@ fn main() {
 // `grail build --report checks`: every check left in the program's own functions, with its location
 // and kind; an index the prover settled is not among them.
 {
-  writeFileSync(join(work, 'checks.grl'), 'fn total(v: &[]u64, k: u64) -> u64 {\n    mut s: u64 = 0;\n    for i in v.len() {\n        s = s + v[i];\n    }\n    return s / k + v[k];\n}\nfn main() {\n    v := []u64[1, 2, 3];\n    println(total(&v, 1));\n}\n');
+  writeFileSync(join(work, 'checks.grl'), 'fn total(v: &[u64], k: u64) -> u64 {\n    mut s: u64 = 0;\n    for i in v.len() {\n        s = s + v[i];\n    }\n    return s / k + v[k];\n}\nfn main() {\n    v := []u64[1, 2, 3];\n    println(f"{total(&v, 1)}");\n}\n');
   const r = spawnSync(grail, ['build', 'checks.grl', '-o', join(work, 'checks'), '--report', 'checks'], { cwd: work, encoding: 'utf8', timeout: 300_000 });
   assert.equal(r.status, 0, `--report checks builds: ${r.stdout}${r.stderr}`);
   const rows = r.stdout.split('\n').filter(line => line.includes('f_4_main_total'));
@@ -1326,8 +1326,8 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.equal(first(per), first(whole), 'the per-module refusal names the chain the whole-program one does'); checks++;
   // A `dyn` value of an interface another module declares public: its implementations are not this
   // run's to see, so a claim over its drop is refused with that reason, per module and whole-program.
-  writeFileSync(join(dir, 'speak.grl'), 'module speak;\npub interface Speak {\n    fn speak(&self) -> u64;\n}\npub struct Quiet { pub tag: u64 }\nimpl Speak for Quiet {\n    fn speak(&self) -> u64 {\n        return self.tag;\n    }\n}\npub fn quiet(t: u64) -> ^dyn Speak {\n    return ^Quiet { tag: t };\n}\n');
-  writeFileSync(join(dir, 'sink.grl'), 'use speak;\n$no_alloc\nfn sink(s: ^dyn speak::Speak) -> u64 {\n    return 0;\n}\nfn main() {\n    println(sink(speak::quiet(3)));\n}\n');
+  writeFileSync(join(dir, 'speak.grl'), 'module speak;\npub interface Speak {\n    fn speak(&self) -> u64;\n}\npub struct Quiet { pub tag: u64 }\nimpl Speak for Quiet {\n    fn speak(&self) -> u64 {\n        return self.tag;\n    }\n}\npub fn quiet(t: u64) -> Box<dyn Speak> {\n    return Box::new(Quiet { tag: t });\n}\n');
+  writeFileSync(join(dir, 'sink.grl'), 'use speak;\n$no_alloc\nfn sink(s: Box<dyn speak::Speak>) -> u64 {\n    return 0;\n}\nfn main() {\n    println(f"{sink(speak::quiet(3))}");\n}\n');
   for (const extra of [[], ['--whole-program']]) {
     const dyn = build('sink.grl', extra);
     assert.equal(dyn.status, 1, `a dyn drop of a public interface refuses the claim (${extra.join(' ') || 'per module'})`);
@@ -1378,7 +1378,7 @@ ${claim ? '$no_alloc ' : ''}pub fn wrap<T>(x: T) -> u64 { 7 }
     assert.equal(r.status, 0, `grail check of a program using \`${name}\` failed\n${r.stdout}${r.stderr}`);
   }
   checks++;
-  writeFileSync(join(dir, 'claim_loop.grl'), '$no_alloc\nfn total(v: &[]u64) -> u64 {\n    mut t := 0;\n    for x in v {\n        t = t.wrap_add(x.*);\n    }\n    return t;\n}\nfn main() {\n    v := []u64[1, 2];\n    println(total(&v));\n}\n');
+  writeFileSync(join(dir, 'claim_loop.grl'), '$no_alloc\nfn total(v: &[u64]) -> u64 {\n    mut t := 0;\n    for x in v {\n        t = t.wrap_add(x.*);\n    }\n    return t;\n}\nfn main() {\n    v := []u64[1, 2];\n    println(f"{total(&v)}");\n}\n');
   const loop = check('claim_loop.grl');
   assert.equal(loop.status, 0, `grail check of a claimed loop over a borrowed vector failed\n${loop.stdout}${loop.stderr}`); checks++;
   // A float's inherent methods (lib/scalar.grl `impl f64`) are summarised under the symbol they are
@@ -1730,7 +1730,7 @@ fn settlement_reachable(s: &Escrow) -> bool {
   lines.push('    mut acc: f64 = 0.0;');
   lines.push('    for n in 8 { acc = acc + n.f64() * 1.25 + 0.5; }');
   lines.push('    return acc.u64();');
-  lines.push('}', 'fn main() { println("{} {} {}", pick(0), pick(44), pick(99)); }', '');
+  lines.push('}', 'fn main() { println(f"{pick(0)} {pick(44)} {pick(99)}"); }', '');
   writeFileSync(join(dir, 'repro.grl'), lines.join('\n'));
   const t0 = Date.now();
   const built = spawnSync(grail, ['build', 'repro.grl', '-o', 'target/repro'], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
@@ -1893,7 +1893,7 @@ fn main() {
 }
 `);
   writeFileSync(unsafe, `fn calc(x: u64, d: u64) -> u64 { x / d }
-struct Lease: linear { id: u64 }
+$linear struct Lease { id: u64 }
 fn close(x: Lease) { { id } := x; }
 fn worker() -> u64 {
     owner := Lease { id: 6 };
@@ -1932,7 +1932,7 @@ fn main() {
 `);
   const provider = tail => writeFileSync(join(dir, 'src', 'helper.grl'), `module helper;
 ${tail.includes('leaf::') ? 'use leaf;' : ''}
-struct Lease: linear { id: u64 }
+$linear struct Lease { id: u64 }
 fn finish(x: Lease) { { id } := x; println(id); }
 pub fn worker() -> u64 {
     lease := Lease { id: 1 };

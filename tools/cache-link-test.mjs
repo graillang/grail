@@ -27,7 +27,7 @@ function descriptors(flags, order) {
     writeFileSync(join(cwd, 'a.grl'), `$derive(Error)
 enum Bad { No }
 fn may(f: bool) -> Bad!u64 { if f { return Bad::No; } return 1; }
-fn main(){ ${which === 'b' ? 'println(0);' : ''} println(may(false) ?? 0); }
+fn main(){ ${which === 'b' ? 'println("0");' : ''} println(f"{may(false) ?? 0}"); }
 `);
     const log = check(cwd, join(base, 'store'), flags, which === 'b' ? '0\n1' : '1');
     // may and the derived Error.message are unchanged; main alone must be rebuilt.
@@ -40,7 +40,7 @@ function symbols(flags, second) {
   mkdirSync(cwd, { recursive: true });
   writeFileSync(join(cwd, 'a.grl'), 'module a;\npub fn b_c(x:u64)->u64 {x+1}\n');
   writeFileSync(join(cwd, 'a_b.grl'), `module a_b;\npub fn ${second}(x:u64)->u64 {x+2}\n`);
-  writeFileSync(join(cwd, 'entry.grl'), `use a;\nuse a_b;\nfn main(){ println(a::b_c(1)); println(a_b::${second}(1)); }\n`);
+  writeFileSync(join(cwd, 'entry.grl'), `use a;\nuse a_b;\nfn main(){ println(f"{a::b_c(1)}"); println(f"{a_b::${second}(1)}"); }\n`);
   check(cwd, join(work, 'symbols-store'), flags, '2\n3', 'entry.grl');
 }
 
@@ -53,14 +53,14 @@ function closureDeref(flags) {
   writeFileSync(join(cwd, 'a.grl'), `fn apply(x: u64, g: Fn(&u64, u64) -> u64) -> u64 { return g(&x, 0); }
 fn run(f: Fn(u64) -> u64) -> u64 { return f(1); }
 fn main() {
-    println(run(|k: u64| -> u64 {
+    println(f"{run(|k: u64| -> u64 {
         return apply(k, |v: &u64, u: u64| -> u64 v.*);
-    }));
+    })}");
 }
 `);
   for (let i = 0; i < 2; i++) check(cwd, join(cwd, 'store'), flags, '1');
   // The same with one closure per argument: `|x| x.*` as a method argument (mod-style's crash).
-  writeFileSync(join(cwd, 'a.grl'), 'use iter;\nfn main() {\n    w := []u64[4, 1, 7];\n    println(w.iter().find(|x| x.* > 7).map(|x| x.*) ?? 0);\n}\n');
+  writeFileSync(join(cwd, 'a.grl'), 'use iter;\nfn main() {\n    w := []u64[4, 1, 7];\n    println(f"{w.iter().find(|x| x.* > 7).map(|x| x.*) ?? 0}");\n}\n');
   for (let i = 0; i < 2; i++) check(cwd, join(cwd, 'store'), flags, '0');
 }
 

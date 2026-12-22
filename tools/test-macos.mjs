@@ -77,7 +77,7 @@ exports:
 process.env.GRAIL_SDK = sdk;
 const programs = [
   { name: 'hello', source: 'fn main() {\n    println("Hello, macOS!");\n}\n', literal: true },
-  { name: 'numbers', source: 'fn main() {\n    mut total := 0;\n    for i in 5 {\n        total += i * i;\n    }\n    println(total);\n}\n', literal: false },
+  { name: 'numbers', source: 'fn main() {\n    mut total := 0;\n    for i in 5 {\n        total += i * i;\n    }\n    println(f"{total}");\n}\n', literal: false },
 ];
 const cputypes = { 'macos-x86_64': 'X86_64', 'macos-aarch64': 'ARM64' };
 const files = { 'macos-x86_64': 'x86_64', 'macos-aarch64': 'arm64' };
@@ -412,13 +412,13 @@ $no_suspend fn call(f: cfn(i64) -> i64, v: i64) -> i64 {
 }
 fn main() {
     h := make();
-    println(call(twice, 21));
-    println(use_it(h));
+    println(f"{call(twice, 21)}");
+    println(f"{use_it(h)}");
 }
 `;
 // A task body holding a thread-affine handle across a yield is refused (E6139); main and thread
 // bodies may hold one, because they never move between threads (425953d7).
-const acrossYield = 'use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn work(x: u64, c: u64) -> u64 { h := make(); host::yield_now(); return use_it(h); }\nfn body(sc: &Scope) -> u64 { t := sc.spawn(|| work(0, 0)); return t.join(); }\nfn main() { println(task_scope(body)); }\n';
+const acrossYield = 'use host; handle H;\nfn make() -> H { mut h: H; return h; }\nfn use_it(h: H) -> u64 { return 1; }\nfn work(x: u64, c: u64) -> u64 { h := make(); host::yield_now(); return use_it(h); }\nfn body(sc: &Scope) -> u64 { t := sc.spawn(|| work(0, 0)); return t.join(); }\nfn main() { println(f"{task_scope(body)}"); }\n';
 let suspensionChecks = 0;
 for (const target of machoTargets) {
   const directory = join(work, target, 'suspension');
@@ -465,7 +465,7 @@ for (const target of machoTargets) {
   check(external.status === 0, `${target}: external GRAIL_LINKER without an SDK was refused: ${external.stdout}${external.stderr}`);
   has(tool('file', [saved]), new RegExp(`Mach-O 64-bit ${files[target]} object`), `${target}: the external linker did not receive the Mach-O object`);
   rmSync(saved, { force: true });
-  writeFileSync(source, 'extern "C" fn absent_probe(x:u64)->u64; fn main(){unsafe {println(absent_probe(1));}}');
+  writeFileSync(source, 'extern "C" fn absent_probe(x:u64)->u64; fn main(){unsafe {println(f"{absent_probe(1)}");}}');
   const missing = build(sdk);
   assert.equal(missing.status, 1);
   has(missing.stdout + missing.stderr, /undefined symbol: _absent_probe/, `${target}: expected real undefined symbol`);

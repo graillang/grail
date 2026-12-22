@@ -88,7 +88,7 @@ try {
     '    return t;',
     '}',
     'fn main() {',
-    '    println(host::env("GRAIL_PROFILE_ENV_PROBE"));',
+    '    println(host::env("GRAIL_PROFILE_ENV_PROBE").to_text_lossy());',
     '    deadline := host::now_ms() + 600;',
     '    mut total: u64 = 0;',
     '    mut k: u64 = 0;',
@@ -97,7 +97,7 @@ try {
     '        total = total + cool(k);',
     '        k += 1;',
     '    }',
-    '    println(total);',
+    '    println(f"{total}");',
     '}',
     '',
   ].join('\n'));
