@@ -62624,26 +62624,49 @@ fn exchange_into(c: &mut C, a: Val, b: Val) -> Val {
     // after the swap, copying the old value out from under the returned slot and zeroing the field
     // it still points at.
     materialise(&mut c, b.t, b.ty);
+    mut b_shared_copy := false;
+    mut b_plain_copy := false;
+    if c.raw == 0 {
+        bk := ty_kind(&mut c, b.ty);
+        bres := resource(&mut c, b.t);
+        b_non_temp := is_local_slot(&mut c, b.t) || ((bres != 0) && (c.resources[bres - 1].base != 0));
+        if b_non_temp {
+            if (((bk == 5) || (bk == 7) || (bk == 27)) && (ty_mode(&mut c, b.ty) == 0)) || is_borrow_copy_record(&mut c, b.ty) {
+                b_shared_copy = true;
+            } else if is_copy_record(&mut c, b.ty) || (is_array(&mut c, b.ty) && !affine(&mut c, b.ty)) {
+                b_plain_copy = true;
+            }
+        }
+    }
     if subword(&mut c, ty) {
         // A plain sub-word value, possibly in tagged narrow storage: read the old value, write the new.
         old := ref_load(&mut c, a.t, ty);
         ref_store(&mut c, a.t, ty, b.t);
-        move_out(&mut c, val(b.t, b.ty));
+        if b_shared_copy || b_plain_copy {
+            observe(&mut c, b.t);
+        } else {
+            move_out(&mut c, val(b.t, b.ty));
+        }
         own(&mut c, old, ty);
         return val(old, ty);
     }
     mut slot := 0;
     if direct(&mut c, ty) {
         // The reference is the record: its words and the new value's change places, and the new
-        // value's storage, which now holds the old words, is what comes back.
-        swap_records(&mut c, a.t, b.t, ty);
+        // value's storage, which now holds the old words, is what comes back. Copy a live Copy
+        // variable first so swapping does not overwrite the caller's variable in place.
+        mut swap_b := b.t;
+        if b_shared_copy || b_plain_copy {
+            swap_b = frame_copy(&mut c, b.t, ty);
+        }
+        swap_records(&mut c, a.t, swap_b, ty);
         c.mir_cov += 1;
-        get(&mut c, b.t, "%rax");
+        get(&mut c, swap_b, "%rax");
         slot = save(&mut c);
         c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             t_p8 := c.mb.mod_mir.types.t_ptr_u8;
-            mir_bridge::emit_copy_slot(&mut c.mb, slot, b.t, t_p8, 0);
+            mir_bridge::emit_copy_slot(&mut c.mb, slot, swap_b, t_p8, 0);
         }
     } else if (c.backend == 0) && (c.emit_ir == 0) {
         // The native backend writes the exchange out, so the optimiser sees a load and a store
@@ -62660,7 +62683,11 @@ fn exchange_into(c: &mut C, a: Val, b: Val) -> Val {
     return_bonds(&mut c, destination, result, 0);
     source := place_of(&mut c, b.t);
     storage_bonds(&mut c, source, destination);
-    move_out(&mut c, val(b.t, b.ty));
+    if b_shared_copy || b_plain_copy {
+        observe(&mut c, b.t);
+    } else {
+        move_out(&mut c, val(b.t, b.ty));
+    }
     if c.raw == 0 {
         stored_source(&mut c, slot, ty);
     }
@@ -66350,10 +66377,12 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
                 return borrow_dyn(&mut c, v, expected);
             }
         }
-        if (ty_kind(&mut c, expected) == 33) && (ty_kind(&mut c, v.ty) != 33) {
+        exp_base := base_type(&mut c, expected);
+        val_base := base_type(&mut c, v.ty);
+        if (ty_kind(&mut c, exp_base) == 33) && (ty_kind(&mut c, val_base) != 33) && (ty_kind(&mut c, val_base) != 9) {
             fail_at(&mut c, start, "construct an owned interface object explicitly with `^value`");
         }
-        if (ty_kind(&mut c, expected) == 33) && (ty_kind(&mut c, v.ty) == 33) && (same_type(&mut c, v.ty, expected) == 0) && (dyn_converts(&mut c, v.ty, expected) != 0) {
+        if (ty_kind(&mut c, exp_base) == 33) && (ty_kind(&mut c, val_base) == 33) && (same_type(&mut c, val_base, exp_base) == 0) && (dyn_converts(&mut c, val_base, exp_base) != 0) {
             return move_as(&mut c, v, expected);
         }
         if (ty_kind(&mut c, v.ty) == 12) && (ty_kind(&mut c, expected) == 20) {
@@ -71377,7 +71406,7 @@ fn method_receiver(c: &mut C, input: u64, inty: u64, xty: u64, formal: u64) -> V
     mut rv := input;
     mut rty := inty;
     if ty_kind(&mut c, formal) == 7 {
-        if ty_kind(&mut c, inty) != 7 {
+        if (ty_kind(&mut c, inty) != 7) || ((ty_kind(&mut c, inty) == 7) && (same_type(&mut c, inty, xty) != 0)) {
             mode := ty_mode(&mut c, formal);
             refty := reference_type(&mut c, xty, mode);
             mut temporary := 0;
@@ -71400,13 +71429,36 @@ fn method_receiver(c: &mut C, input: u64, inty: u64, xty: u64, formal: u64) -> V
             }
             if is_local_slot(&mut c, input) || temporary != 0 {
                 if mode != 0 && temporary == 0 {
-                    require_mutable_binding(&mut c, input, 1);
+                    if (ty_kind(&mut c, inty) == 7) && (same_type(&mut c, inty, xty) != 0) {
+                        if binding_mode(&c, input) != 2 {
+                            fail(&mut c, "owned storage mutation requires mut");
+                        }
+                    } else {
+                        require_mutable_binding(&mut c, input, 1);
+                    }
                 }
                 target := place_of(&mut c, input);
                 slot := slot_reference(&mut c, input, xty);
-                r := borrow_reference(&mut c, slot, refty, input, target, mode);
-                rv = r.t;
-                rty = r.ty;
+                if (c.raw == 0) && (ty_kind(&mut c, inty) == 7) && (same_type(&mut c, inty, xty) != 0) {
+                    own(&mut c, slot, refty);
+                    mut loan := lend(&mut c, target, mode);
+                    if loan == 0 {
+                        close_loans(&mut c);
+                        loan = lend(&mut c, target, mode);
+                    }
+                    if loan == 0 {
+                        pointer_conflict(&mut c, target, "borrow", (mode == 0).u64());
+                        fail(&mut c, "borrow conflicts with active access");
+                    }
+                    bond(&mut c, place_of(&mut c, slot), loan);
+                    set_target(&mut c, slot, target, slot + 1);
+                    rv = slot;
+                    rty = refty;
+                } else {
+                    r := borrow_reference(&mut c, slot, refty, input, target, mode);
+                    rv = r.t;
+                    rty = r.ty;
+                }
             } else {
                 // A field receiver (a.b.method()) is borrowed in place, like &a.b.
                 index := resource(&mut c, input);
@@ -73430,7 +73482,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     if ty_kind(&mut c, xty) == 10 {
         concrete := base_type(&mut c, xty);
         ck := ty_kind(&mut c, concrete);
-        if (ck == 33) || (ck == 35) {
+        if ((ck == 33) || (ck == 35)) && !late_universal_name(name) {
             xty = concrete;
         } else {
             ident_id := ty_mode(&mut c, xty);
@@ -73676,6 +73728,17 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     // vector of them hands back - dispatches through the pair's vtable. The loaded word is the
     // handle itself, so it is the receiver.
     receiver_object := borrowed_object_type(&mut c, inty);
+    // Universal `x.replace(v)` applies to boxed (`^dyn I`) and borrowed (`&dyn I`) interface objects
+    // as well (interfaces cannot declare a method named `replace`), so `[K: ^dyn I]::insert` and
+    // direct `d.replace(v)` work instead of failing interface method lookup.
+    bk_rep := ty_kind(&mut c, base_type(&mut c, xty));
+    if same(name, "replace") && (argument_ranges(&mut c).len() != 5)
+        && ((bk_rep == 33) || (bk_rep == 35) || (receiver_object != 0)) {
+        if receiver_object != 0 {
+            return place_replace(&mut c, input, inty, receiver_object);
+        }
+        return place_replace(&mut c, input, inty, xty);
+    }
     if receiver_object != 0 {
         want := receiver_object;
         marker := base_type(&mut c, ty_arg(&mut c, want));

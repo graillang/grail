@@ -32343,5 +32343,18 @@
     "source": "use sync::Mutex;\nuse host;\nstruct Sleeper { n: u64 }\nimpl Drop for Sleeper {\n    fn drop(&mut self) { host::sleep_ms(self.n); }\n}\n$no_suspend fn bad(m: &Mutex<u64>, s: Sleeper) -> Sleeper? {\n    m.try_lock([move s] |_v| s)\n}\nfn main() {\n    m := Mutex::new(1u64);\n    _ := bad(&m, Sleeper { n: 1 });\n}\n",
     "reject": true,
     "diagnostic": "error[E6220]: callable property `cleanup` is not satisfied"
+  },
+  {
+    "name": "p1_dyn_map_insert_and_replace",
+    "note": "P1.10: [K: ^dyn I] and [K: &dyn I] insert/overwrite/remove, direct replace on ^dyn I and &dyn I (local & field), and Copy-struct replace not clobbering the source variable.",
+    "source": "\ninterface S { fn val(&self) -> u64; }\nstruct A { n: u64 }\nimpl S for A { fn val(&self) -> u64 { self.n } }\nstruct B { n: u64 }\nimpl S for B { fn val(&self) -> u64 { self.n * 10 } }\nstruct Wrap<a> { d: &a dyn S }\n$copy struct Pt { x: u64, y: u64 }\n\nfn main() {\n    // 1. [string: ^dyn S] insert, overwrite (triggers self.values[i].replace(value)), get, remove\n    mut m: [string: ^dyn S] = [:];\n    _ := m.insert(\"a\".to_string(), ^A { n: 7 });\n    _ := m.insert(\"b\".to_string(), ^B { n: 3 });\n    old1 := m.insert(\"a\".to_string(), ^B { n: 5 });\n    mut acc := 0;\n    if Some(v) := old1 { acc = acc + v.val(); }           // +7 = 7\n    if Some(v) := m.get(\"a\") { acc = acc + v.val(); }     // +50 = 57\n    if Some(v) := m.get(\"b\") { acc = acc + v.val(); }     // +30 = 87\n    if Some(v) := m.remove(&\"b\".to_string()) { acc = acc + v.val(); } // +30 = 117\n\n    // 2. Direct replace on `mut d: ^dyn S`\n    mut d: ^dyn S = ^A { n: 2 };\n    old2 := d.replace(^B { n: 4 });\n    acc = acc + old2.val() + d.val();                     // +2 +40 = 159\n\n    // 3. Direct replace on `mut r: &dyn S`, keeping prior copy `r2` intact!\n    a := A { n: 11 };\n    b := B { n: 2 };\n    mut r: &dyn S = &a;\n    r2 := r;\n    old3 := r.replace(&b);\n    assert(r2.val() == 11);\n    acc = acc + old3.val() + r.val();                     // +11 +20 = 190\n\n    // 4. Field replace on `w.d` (`&dyn S`)\n    mut w := Wrap { d: &a };\n    old4 := w.d.replace(&b);\n    acc = acc + old4.val() + w.d.val();                   // +11 +20 = 221\n\n    // 5. [string: &dyn S] insert + overwrite (triggers values[i].replace on &dyn S!)\n    mut mr: [string: &dyn S] = [:];\n    _ := mr.insert(\"k\".to_string(), &a);\n    old5 := mr.insert(\"k\".to_string(), &b);\n    if Some(v) := old5 { acc = acc + v.val(); }           // +11 = 232\n    if Some(v) := mr.get(\"k\") { acc = acc + v.val(); }    // +20 = 252\n\n    // 6. Copy struct replace must NOT overwrite the source variable `q`!\n    mut p := Pt { x: 1, y: 2 };\n    q := Pt { x: 9, y: 8 };\n    oldp := p.replace(q);\n    assert(q.x == 9);\n    assert(q.y == 8);\n    assert(p.x == 9);\n    assert(oldp.x == 1);\n\n    println(f\"{acc}\");\n}\n",
+    "stdout": "252\n"
+  },
+  {
+    "name": "p1_dyn_replace_requires_mut_refused",
+    "note": "P1.10: replacing a non-mut `&dyn I` binding is refused.",
+    "source": "\ninterface S { fn val(&self) -> u64; }\nstruct A { n: u64 }\nimpl S for A { fn val(&self) -> u64 { self.n } }\nfn main() { a := A { n: 1 }; b := A { n: 2 }; r: &dyn S = &a; _ := r.replace(&b); }\n",
+    "reject": true,
+    "diagnostic": "owned storage mutation requires mut"
   }
 ]
