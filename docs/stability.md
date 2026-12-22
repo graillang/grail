@@ -116,7 +116,7 @@ The following are **not** compatibility guarantees in `1.0` and may change in an
 - **Analysis step-budget limits:** Per-function analysis budgets (E6210) are deterministic for a
   given compiler version, but budget constants may be adjusted across releases.
 - **Unimplemented features:** Constructs not implemented in the compiler (such as generic
-  associated types and `[workspace]` in `grail.toml`) are
+  associated types) are
   explicitly rejected rather than silently approximated; if added later, they enter as additive
   minor-release features.
 
@@ -205,7 +205,7 @@ instructions in `CHANGELOG.md`).
   `update`, `fetch`, and `tree` are the documented CLI surface. Primary flags (`-o`, `--target`,
   `--release`, `--lto`, `--fast`, `--debug`, `--no-debug-info`, `--shared`, `--staticlib`,
   `--check`, `--watch`, `--json`, `--diagnostics-json`, `--strict-refinements`,
-  `--deny-ambient-host`, `--report inputs`, `--schedule`, `--reload`, `--affected`, `--reuse`,
+  `--deny-ambient-host`, `--report checks`, `--report inputs`, `--report effects`, `--schedule`, `--reload`, `--affected`, `--reuse`,
   `--offline`) stabilize for `1.0`.
 - **Internal / diagnostic flags:** Compiler-testing and internal flags (such as `--verify-facts`,
   `--range-facts`, `--fn-cache*`, `--forge-*`, `--f1-what=*`, and raw assembly invocation mode

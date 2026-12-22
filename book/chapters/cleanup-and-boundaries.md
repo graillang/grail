@@ -517,13 +517,13 @@ system library.
 
 ## Not implemented yet
 
-- Closing over a struct or enum that merely holds a borrow; capture the reference itself instead.
+- Indexed map assignment currently updates a named map or a field path only; a temporary receiver or
+  a nested target such as `nested["a"]["b"] = 1` is rejected.
+- Map iteration currently borrows the map, so `for key, value in map` over an owned map is refused:
+  write `&map` (or `&mut map` to update values).
 
-Indexed map assignment currently updates a named map or a field path only; a temporary receiver or a
-nested target such as `nested["a"]["b"] = 1` is rejected. Map iteration only borrows the map, so
-`for key, value in map` over an owned map is refused: write `&map`.
-
-Tail-expression returns are deliberately absent, not pending.
+Final tail expressions without `;` return values from functions, blocks, `if` expressions, and
+`match` arms (and closures may capture structs or enums holding borrows directly).
 
 ## Where to go next
 

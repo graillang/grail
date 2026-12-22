@@ -258,7 +258,6 @@ enum Mode: u8 {
     Safe = 1,
 }
 
-distinct UserId = u32;
 type Point = (f64, f64);
 
 fn main() {
@@ -542,8 +541,9 @@ fn main() {
 
 ### Generics
 
-- Generic parameter lists place lifetimes (lowercase) before type parameters (`UpperCamel`) and
-  value parameters (`<@N: u64>` or `<@B: bool>`): `fn f<a, T: Shape, @N: u64>(...)`.
+- Generic parameter lists place lifetimes (lowercase) before type parameters (`UpperCamel`),
+  value parameters (`<@N: u64>` or `<@B: bool>`), and effect parameters (`<$E>` or with a default
+  constraint `<$E = $no_suspend>`): `fn f<a, T: Shape, @N: u64, $E>(...)`.
 - Every generic instantiation is **monomorphized** (specialized); templates are checked with opaque
   affine type variables before instantiation. Expanding polymorphic recursion is rejected (E6117).
 - Type/value arguments are inferred or written directly without turbofish: `identity<u64>(x)`,
@@ -551,7 +551,9 @@ fn main() {
 - **Bounds:** interface bounds (`T: Shape`, `T: ops::Add<Output = T>`), capability bounds (`Send`,
   `Share`, `Owned`, `Plain` for owned drop-free inline data such as `bump::Region` elements),
   `Ordinal` (built-in interface for fieldless enums with at most 64 variants, exposing
-  `.ordinal()`), callable bounds (`F: Fn(u64) -> u64`), and `T: linear` (promises the body
+  `.ordinal()`), callable bounds (`F: Fn(u64) -> u64`), effect parameters (`<$E>` or
+  `<$E = $no_suspend>`, instantiated with an effect set such as `$no_suspend`, `$no_alloc`, or
+  `$none` and propagated through callable types `Fn<..., $E>`), and `T: linear` (promises the body
   treats `T` linearly and never silently drops it, so callers may pass either ordinary affine
   types or linear/must-handle result types, E6201). Combine bounds with `+`.
 
@@ -588,7 +590,7 @@ fn main() {
      lifetime are mutually exclusive;
   4. **invocation effects:** `no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic`,
      `no_host` (`pure` is an input shorthand for `deterministic`, `no_block`, `no_suspend`,
-     `no_host`, printed expanded);
+     `no_host`, printed expanded), or an in-scope effect parameter `$E`;
   5. **cleanup:** `drop(...)` at the end, in that same effect order.
 
   So `FnMut<keep, Send, s, no_alloc, drop(no_block)>(&Ctx) -> R`, `^Fn<Owned>(u64) -> u64`,
@@ -1011,6 +1013,16 @@ needs a body. See [declarations versus facts](design/effects.md#interface-files)
 
 ### Effect Polymorphism on Callables
 
+- **Effect parameters (`<$E>`):** Functions, methods, and interface methods may declare an effect
+  parameter `<$E>` (or with a default constraint `<$E = $no_suspend>`) to parameterize a higher-order
+  operation over the effects its callback is allowed to perform:
+  - Use `$E` inside callable property lists (`f: FnOnce<$E>(&mut T) -> R`) and on the function's
+    own effect propagation so callers do not need duplicated `*_may_suspend` variants (for example,
+    `Mutex::lock<$E = $no_suspend, R>(&self, f: FnOnce<$E>(&mut T) -> R)` defaults to `$no_suspend`
+    and also accepts explicit `m.lock<$none>(|g| ...)` when suspension inside the callback is
+    intended).
+  - Effect arguments may be passed explicitly (`<$no_alloc>`, `<$no_suspend>`, `<$none>`) or
+    inferred from the callback and caller's declared effect constraints.
 - An effect attribute on a function automatically bounds its unbounded callable parameters for both
   **invocation** and **cleanup** (dropping captured state):
   - `$no_alloc fn apply(f: Fn(u64) -> u64)` treats `f` as `Fn<no_alloc, drop(no_alloc)>(u64) -> u64`.
@@ -1471,8 +1483,10 @@ fn main() {
 
 ### Packages (`grail.toml` and `grail.lock`)
 
-Projects are rooted at `grail.toml` (strict TOML subset; unknown tables/keys are errors;
-`[workspace]` is refused):
+Projects are rooted at `grail.toml` (strict TOML subset; unknown tables/keys are errors).
+Multi-package workspaces are supported via a `[workspace]` table (`members = ["crates/a", "crates/b"]`),
+sharing a single root `grail.lock` and `target/` with `-p` / `--package <name>` selection across
+`build`, `check`, `run`, and `test`:
 
 ```toml
 [package]
@@ -1504,7 +1518,7 @@ shapes = ["Circle", "area"]
 
 | Command | Purpose |
 |---|---|
-| `grail build [FILE] [flags]` | Compile executable or library (`-o OUT`, `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json FILE`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
+| `grail build [FILE] [flags]` | Compile executable or library (`-o OUT`, `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json FILE`, `--report checks`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
 | `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FN] [--json]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
 | `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs under the memory-checking interpreter; `--reload` runs under the hot-reload supervisor). |
 | `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check`, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |

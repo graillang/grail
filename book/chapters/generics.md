@@ -1,9 +1,10 @@
 # Generic types and functions
 
-Declare a type parameter directly: `fn identity<T>(value:T)->T`. Uppercase generic names are
+Declare a type parameter directly: `fn identity<T>(value: T) -> T`. Uppercase generic names are
 types. Lifetime names are lowercase, appear inside reference types such as `&a [u8]`, and are
-inferred from the signature; they are never listed in `<...>`. Concrete arguments are ordinary
-types, such as `u64`, `[]u8`, or `[][]u8`.
+declared first in `<...>` when needed (`fn pick<a>(x: &a [u8], y: &a [u8]) -> &a [u8]`), or elided
+when a single input lifetime determines the output. Concrete arguments are ordinary types, such as
+`u64`, `[]u8`, or `[][]u8`.
 
 Interface bounds can use an imported name:
 
