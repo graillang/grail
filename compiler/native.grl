@@ -68385,7 +68385,7 @@ fn capture_given_away(c: &mut C, name: &[u8], from: u64, to: u64, ty: u64) -> bo
         if (pk == 1) && is_at(&mut c, i - 1, "match") {
             continue;
         }
-        if (pk == 1) && is_at(&mut c, i - 1, "mut") {
+        if (pk == 1) && (is_at(&mut c, i - 1, "mut") || is_at(&mut c, i - 1, "copy")) {
             continue;
         }
         if (pk == 1) && is_at(&mut c, i - 1, "in") {
@@ -68751,6 +68751,17 @@ fn closure_literal(c: &mut C) -> Val {
         }
         i += 1;
     }
+    // Materialize any outer closure captures explicitly named in this closure's capture list first,
+    // so `[move v]`, `[copy v]`, `[&v]`, `[&mut v]` know the requested mode before body scanning.
+    if has_list && (c.closure_env != 0) {
+        for l in listed.len() {
+            root := key_root(listed[l]);
+            path := listed[l].len() > root.len();
+            if find_local(&mut c, root) == 0 {
+                _ := materialize_outer_capture(&mut c, root, listed_how[l], path, listed_at[l], start, end, &mut nested_mark, &mut relent);
+            }
+        }
+    }
     // The names an f-string's holes read are captures as well (they compile from virtual sources).
     i = start;
     while i < end {
@@ -68760,9 +68771,10 @@ fn closure_literal(c: &mut C) -> Val {
                 name := hole_names[h].copy();
                 if closure_free_name(&mut c, name, &names)
                     && closure_free_name(&mut c, name, &inner)
-                    && closure_free_name(&mut c, name, &captures)
-                    && (find_local(&mut c, name) != 0) {
-                    captures.push(name);
+                    && closure_free_name(&mut c, name, &captures) {
+                    if materialize_outer_capture(&mut c, name, 0, false, i, start, end, &mut nested_mark, &mut relent) {
+                        captures.push(name);
+                    }
                 }
             }
         }
@@ -68787,56 +68799,7 @@ fn closure_literal(c: &mut C) -> Val {
                 if closure_free_name(&mut c, name, &names)
                     && closure_free_name(&mut c, name, &inner)
                     && closure_free_name(&mut c, name, &captures) {
-                    if find_local(&mut c, name) != 0 {
-                        captures.push(name);
-                    } else if (c.closure_env != 0) && keys_have_path(&c.closures[c.closure_env - 1].captures, name) {
-                        fail_at(&mut c, i, "a closure inside this one cannot use a binding this one borrows along a path: list it whole (`&v`) in the enclosing closure");
-                    } else if capture_indirect(&mut c, name) {
-                        // A capture the enclosing closure borrows: this one borrows the same place
-                        // again, through a reborrow of the enclosing field's reference bound to a
-                        // local of the same name - exclusive when this body writes it - and reads
-                        // through it (CAPTURE_RELENT). The local is unbound once the closure is built.
-                        if nested_mark == 18446744073709551615 {
-                            nested_mark = c.locals.len();
-                        }
-                        inner_ty := capture_place_type(&mut c, name);
-                        mut writes := false;
-                        for q in i..end {
-                            if (kind_at(&mut c, q) == 1) && same(tok_text(&mut c, q), name) && capture_written_at(&mut c, q, end, inner_ty) {
-                                writes = true;
-                            }
-                        }
-                        lent := capture_place(&mut c, name, writes.u64());
-                        bind(&mut c, name.copy(), lent.ty, lent.t, 0);
-                        relent.push(name.copy());
-                        captures.push(name);
-                    } else if nested_shared_capture(&mut c, name) {
-                        // A closure inside a closure body naming a capture of the enclosing one: the
-                        // captured shared reference is re-borrowed into a local of the same name -
-                        // `name := load(&name)`, which keeps the loan it came from - and that local is
-                        // what this closure captures. The local is unbound again once the closure is
-                        // built, so the enclosing body's later uses read its own capture as before.
-                        if nested_mark == 18446744073709551615 {
-                            nested_mark = c.locals.len();
-                        }
-                        mut copied := val(0, NO_TYPE);
-                        if nested_exclusive_capture(&mut c, name) {
-                            // An exclusive slice (or `&mut T[]`) is re-borrowed whole, as `&mut x[:]`
-                            // would be: the nested closure holds an exclusive slice whose loan is a
-                            // child of the enclosing capture's, so the body cannot touch it meanwhile.
-                            field := capture_field(&mut c, name, 0, 0);
-                            fk := ty_kind(&mut c, field.ty);
-                            mut base := field;
-                            if fk == 7 {
-                                base = deref(&mut c, base);
-                            }
-                            copied = whole_slice(&mut c, base, true);
-                        } else {
-                            field := capture_field(&mut c, name, 1, 0);
-                            copied = deref_value(&mut c, field);
-                        }
-                        copied = move_value(&mut c, copied);
-                        bind(&mut c, name.copy(), copied.ty, copied.t, 0);
+                    if materialize_outer_capture(&mut c, name, 0, false, i, i, end, &mut nested_mark, &mut relent) {
                         captures.push(name);
                     }
                 }
@@ -69397,6 +69360,119 @@ fn release_lent_capture(c: &mut C, slot: u64, ty: u64) {
 }
 // Whether `name` is a capture of the closure whose body is being compiled, holding a shared
 // reference, view or slice that a nested closure may re-borrow.
+// Materialize an enclosing closure's capture `name` into a temporary local (recorded under
+// `nested_mark`, popped after the inner closure is built) so nested closures — with or without
+// an explicit capture list (`[move v]`, `[copy v]`, `[&v]`, `[&mut v]`) — can capture outer
+// borrowed, shared, or by-value (`move`/`copy`) captures with full ownership/borrow checking.
+// `want_how`: 0 (implicit), or CAPTURE_SHARED / CAPTURE_EXCLUSIVE / CAPTURE_COPY / CAPTURE_MOVE.
+fn materialize_outer_capture(
+    c: &mut C,
+    name: &[u8],
+    want_how: u64,
+    want_path: bool,
+    at_pos: u64,
+    scan_from: u64,
+    scan_to: u64,
+    nested_mark: &mut u64,
+    relent: &mut [][]u8
+) -> bool {
+    if find_local(&mut c, name) != 0 {
+        return true;
+    }
+    if c.closure_env == 0 {
+        return false;
+    }
+    if keys_have_path(&c.closures[c.closure_env - 1].captures, name) {
+        fail_at(&mut c, at_pos, "a closure inside this one cannot use a binding this one borrows along a path: list it whole (`&v`) in the enclosing closure");
+    }
+    if capture_of(&mut c, name) == 0 {
+        return false;
+    }
+    if capture_indirect(&mut c, name) {
+        if nested_mark.* == 18446744073709551615 {
+            nested_mark.* = c.locals.len();
+        }
+        inner_ty := capture_place_type(&mut c, name);
+        if (want_how == CAPTURE_COPY) && !want_path && !affine(&mut c, inner_ty) {
+            field := capture_field(&mut c, name, 0, 0);
+            copied := move_value(&mut c, field);
+            bind(&mut c, name.copy(), copied.ty, copied.t, 0);
+            return true;
+        }
+        mut writes := want_how == CAPTURE_EXCLUSIVE;
+        if !writes {
+            for q in scan_from..scan_to {
+                if (kind_at(&mut c, q) == 1) && same(tok_text(&mut c, q), name) && capture_written_at(&mut c, q, scan_to, inner_ty) {
+                    writes = true;
+                }
+            }
+        }
+        lent := capture_place(&mut c, name, writes.u64());
+        bind(&mut c, name.copy(), lent.ty, lent.t, 0);
+        relent.push(name.copy());
+        return true;
+    }
+    if nested_shared_capture(&mut c, name) {
+        if nested_mark.* == 18446744073709551615 {
+            nested_mark.* = c.locals.len();
+        }
+        mut copied := val(0, NO_TYPE);
+        if nested_exclusive_capture(&mut c, name) {
+            field := capture_field(&mut c, name, 0, 0);
+            fk := ty_kind(&mut c, field.ty);
+            mut base := field;
+            if fk == 7 {
+                base = deref(&mut c, base);
+            }
+            copied = whole_slice(&mut c, base, true);
+        } else {
+            field := capture_field(&mut c, name, 1, 0);
+            copied = deref_value(&mut c, field);
+        }
+        copied = move_value(&mut c, copied);
+        bind(&mut c, name.copy(), copied.ty, copied.t, 0);
+        return true;
+    }
+    // Outer closure owns `name` by value (`[move v]` or `[copy v]`).
+    if nested_mark.* == 18446744073709551615 {
+        nested_mark.* = c.locals.len();
+    }
+    if want_how == CAPTURE_MOVE {
+        field := capture_field(&mut c, name, 0, 0);
+        outer_once := (c.closures[c.closure_env - 1].mode & CLOSURE_ONCE) != 0;
+        if !outer_once && affine(&mut c, field.ty) {
+            fail_at(&mut c, at_pos, "cannot move a captured value out of a closure that may be called more than once");
+        }
+        moved := move_value(&mut c, field);
+        bind(&mut c, name.copy(), moved.ty, moved.t, 0);
+        return true;
+    }
+    if want_how == CAPTURE_COPY {
+        field := capture_field(&mut c, name, 0, 0);
+        if affine(&mut c, field.ty) && !capture_borrow(&mut c, field.ty) {
+            diag_help(&mut c, "capture it with `move` to give the closure the value, or borrow it with `&`");
+            fail_at(&mut c, at_pos, "`copy` needs a Copy value");
+        }
+        copied := move_value(&mut c, field);
+        bind(&mut c, name.copy(), copied.ty, copied.t, 0);
+        return true;
+    }
+    // Shared/exclusive borrow or implicit capture of an outer by-value capture: borrow its field
+    // in the enclosing closure's environment as `CAPTURE_RELENT` (checked against `capture_writable`).
+    inner_ty := capture_place_type(&mut c, name);
+    mut writes := want_how == CAPTURE_EXCLUSIVE;
+    if !writes {
+        for q in scan_from..scan_to {
+            if (kind_at(&mut c, q) == 1) && same(tok_text(&mut c, q), name) && capture_written_at(&mut c, q, scan_to, inner_ty) {
+                writes = true;
+            }
+        }
+    }
+    lent := capture_place(&mut c, name, writes.u64());
+    bind(&mut c, name.copy(), lent.ty, lent.t, 0);
+    relent.push(name.copy());
+    return true;
+}
 fn nested_shared_capture(c: &mut C, name: &[u8]) -> bool {
     current := c.closure_env;
     if current == 0 {

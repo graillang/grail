@@ -32356,5 +32356,37 @@
     "source": "\ninterface S { fn val(&self) -> u64; }\nstruct A { n: u64 }\nimpl S for A { fn val(&self) -> u64 { self.n } }\nfn main() { a := A { n: 1 }; b := A { n: 2 }; r: &dyn S = &a; _ := r.replace(&b); }\n",
     "reject": true,
     "diagnostic": "owned storage mutation requires mut"
+  },
+  {
+    "name": "p1_nested_explicit_capture_lists",
+    "note": "P1.11: values captured by explicit capture lists ([move], [copy], [&], [&mut]) can be captured again by nested closures (including 3-level move, framed struct move, Mutex [&m]->[&m], task_scope->spawn, and nested f-strings).",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl",
+      "lib/rc.grl"
+    ],
+    "source": "\nuse rc;\nuse sync::Mutex;\n\nstruct Big { s: string, n: u64 }\n$copy struct Pair { a: u64, b: u64 }\n\nfn once<F: FnOnce() -> u64>(f: F) -> u64 { f() }\nfn call_mut(mut f: FnMut() -> u64) -> u64 { f() }\nfn call_fn(f: Fn() -> u64) -> u64 { f() }\n\nfn main() {\n    mut total := 0;\n\n    // 1. 3-level nested [move v] on owned string\n    s1 := \"hello\".to_string();\n    total += once([move s1] || once([move s1] || once([move s1] || s1.len()))); // +5 = 5\n\n    // 2. 2-level nested [move b] on framed struct with owned field (tests unbox + zero drop slot)\n    b1 := Big { s: \"world!\".to_string(), n: 10 };\n    total += once([move b1] || once([move b1] || b1.s.len() + b1.n)); // +16 = 21\n\n    // 3. Nested [copy v] inside [copy v] (u64 + $copy struct)\n    n1 := 7u64;\n    total += once([copy n1] || once([copy n1] || n1 + 1)); // +8 = 29\n    pr := Pair { a: 3, b: 4 };\n    total += once([copy pr] || once([copy pr] || pr.a + pr.b)); // +7 = 36\n\n    // 4. Nested [copy v] inside [&v] (Copy value borrowed by outer, copied by inner)\n    n2 := 9u64;\n    total += call_fn([&n2] || call_fn([copy n2] || n2 * 2)); // +18 = 54\n\n    // 5. Nested [&v] inside [move v] (outer owns string, inner borrows it, outer uses it after!)\n    s2 := \"grail\".to_string();\n    total += once([move s2] || {\n        inner := call_fn([&s2] || s2.len());\n        inner + s2.len()\n    }); // +10 = 64\n\n    // 6. Nested [&mut v] inside [move v] (outer owns Vec, inner mutates it, outer reads it after!)\n    mut v2 := []u64[1, 2];\n    total += once([move v2] || {\n        _ := call_mut([&mut v2] || { v2.push(3); v2.len() });\n        v2.len()\n    }); // +3 = 67\n\n    // 7. Nested [&m] inside [&m] with Mutex (the exact pattern 01a29afd hit in Round 2!)\n    m := Mutex::new(12u64);\n    total += task_scope([&m] |sc| -> u64 {\n        h := sc.spawn([&m] || m.lock(|v| { v.* += 8; v.* }));\n        h.join()\n    }); // +20 = 87\n\n    // 8. Nested [move v] across task_scope -> sc.spawn with Arc & string & Send boxed Fn\n    arc := rc::Arc::new(5u64);\n    total += task_scope([move arc] |sc| -> u64 {\n        h := sc.spawn([move arc] || arc.get().*);\n        h.join()\n    }); // +5 = 92\n\n    s3 := \"spawned\".to_string();\n    total += task_scope([move s3] |sc| -> u64 {\n        h := sc.spawn([move s3] || s3.len());\n        h.join()\n    }); // +7 = 99\n\n    fsend: ^Fn<Owned, Send>() -> u64 = || 11;\n    total += task_scope([move fsend] |sc| -> u64 {\n        h := sc.spawn([move fsend] || fsend());\n        h.join()\n    }); // +11 = 110\n\n    // 9. Nested f-string capturing outer [move s]\n    s4 := \"ok\".to_string();\n    total += once([move s4] || once([&s4] || f\"{s4}\".len())); // +2 = 112\n\n    // 10. Nested [&mut v] inside [&mut v]\n    mut cnt := 4u64;\n    total += call_mut([&mut cnt] || call_mut([&mut cnt] || { cnt += 6; cnt })); // +10 = 122\n    assert(cnt == 10);\n\n    println(f\"{total}\");\n}\n",
+    "stdout": "122\n"
+  },
+  {
+    "name": "p1_nested_explicit_capture_double_move_refused",
+    "note": "P1.11 soundness: moving an outer [move s] capture twice into nested closures is refused with E0006.",
+    "source": "\nfn once<F: FnOnce() -> u64>(f: F) -> u64 { f() }\nfn main() { s := \"a\".to_string(); _ := once([move s] || { a := once([move s] || s.len()); b := once([move s] || s.len()); a + b }); }\n",
+    "reject": true,
+    "diagnostic": "error[E0006]: use of moved, borrowed or partially initialized value"
+  },
+  {
+    "name": "p1_nested_explicit_capture_move_borrowed_refused",
+    "note": "P1.11 soundness: moving an outer [&s] borrowed capture via nested [move s] is refused.",
+    "source": "\nfn once<F: FnOnce() -> u64>(f: F) -> u64 { f() }\nfn main() { s := \"a\".to_string(); _ := once([&s] || once([move s] || s.len())); }\n",
+    "reject": true,
+    "diagnostic": "a capture the enclosing closure borrows can only be borrowed again"
+  },
+  {
+    "name": "p1_nested_explicit_capture_mut_while_borrowed_refused",
+    "note": "P1.11 soundness: mutating an outer [move v] while an inner [&v] closure is still live is refused with E0008.",
+    "source": "\nfn once<F: FnOnce() -> u64>(f: F) -> u64 { f() }\nfn main() { mut v := []u64[1]; _ := once([move v] || { f := [&v] || v.len(); v.push(2); f() }); }\n",
+    "reject": true,
+    "diagnostic": "error[E0008]: write conflicts with active loan"
   }
 ]

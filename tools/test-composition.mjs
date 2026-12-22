@@ -279,6 +279,7 @@ fn main() {
       ['captured_value_x_use_shared_ref_T_spawn_inside', 'task_scope spawn cannot borrow a body-local variable (may outlive scope body)'],
       ['captured_value_x_use_boxed_fn_pool_job', 'non-Send ^Fn<Owned> cannot transfer to worker pool'],
       ['captured_value_x_use_boxed_fn_spawn_inside', 'non-Send ^Fn<Owned> cannot transfer to spawned task'],
+      ['captured_value_x_use_boxed_fn_spawn_across', 'non-Send ^Fn<Owned> cannot transfer to spawned task'],
       ['captured_value_x_use_boxed_fn_thread', 'non-Send ^Fn<Owned> cannot transfer to OS thread'],
       ['captured_value_x_use_owned_consumed_boxed', 'multi-call ^Fn<Owned> cannot move out of a captured owned value (needs FnOnce)'],
       ['captured_value_x_use_owned_consumed_nested_no_list', 'inner closure cannot move out of a borrowed outer closure capture'],
@@ -295,6 +296,14 @@ fn main() {
         add(T, e.name, src, { expect: 'ok' });
       }
     }
+    add(T, 'nested_boxed_send_fn_spawn_across', `
+fn main() { v: ^Fn<Owned, Send>() -> u64 = || 5; r := task_scope([move v] |s| -> u64 { h := s.spawn([move v] || v()); h.join() }); println(f"{r}"); }`, { expect: 'ok', stdout: '5' });
+    add(T, 'nested_mutex_explicit_ref_spawn', `
+use sync::Mutex;
+fn main() { m := Mutex::new(12u64); r := task_scope([&m] |s| -> u64 { h := s.spawn([&m] || m.lock(|v| { v.* += 8; v.* })); h.join() }); println(f"{r}"); }`, { expect: 'ok', stdout: '20' });
+    add(T, 'nested_three_level_move_string', `
+fn once<F: FnOnce() -> u64>(f: F) -> u64 { f() }
+fn main() { s := "hello".to_string(); println(f"{once([move s] || once([move s] || once([move s] || s.len())))}"); }`, { expect: 'ok', stdout: '5' });
     add(T, 'field_capture_explicit_mut', `
 struct State { a: u64, b: u64 }
 fn run_cb<F: FnMut(u64) -> u64>(f: F, n: u64) -> u64 { f(n) }
