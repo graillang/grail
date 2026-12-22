@@ -396,14 +396,14 @@ for (const target of machoTargets) {
 }
 
 // A C call holds its thread on every target, so a thread-affine handle may stay live across one:
-// a call through a `cfn` value is not inferred to suspend (S13). Only the static half runs here;
+// a call through an `extern "C" fn` value is not inferred to suspend (S13). Only the static half runs here;
 // the Linux case `task-suspend-c-pointer-call` runs it. The control - the same handle across a
 // yield - is still refused on Darwin.
 const cPointerCall = `handle H;
 fn make() -> H { mut h: H; return h; }
 fn use_it(h: H) -> u64 { return 1; }
 extern "C" fn twice(v: i64) -> i64 { return v * 2; }
-$no_suspend fn call(f: cfn(i64) -> i64, v: i64) -> i64 {
+$no_suspend fn call(f: extern "C" fn(i64) -> i64, v: i64) -> i64 {
     mut r: i64 = 0;
     unsafe {
         r = f(v);

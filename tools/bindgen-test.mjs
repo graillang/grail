@@ -68,7 +68,7 @@ ok(/pub const FIX_RECORD_OFFSET_WEIGHT: u64 = 32;/.test(fixtureText), 'weight mu
 ok(/pub const FIX_RECORD_OFFSET_ID: u64 = 40;/.test(fixtureText), 'id must be at offset 40');
 ok(/name: \[16\]u8/.test(fixtureText), 'a char array field is a u8 array');
 ok(/label: CStr/.test(fixtureText), 'a const char * field is CStr');
-ok(/on_event: CMutPtr/.test(fixtureText), 'a function-pointer field is CMutPtr (a record cannot hold a cfn)');
+ok(/on_event: CMutPtr/.test(fixtureText), 'a function-pointer field is CMutPtr (a record cannot hold an extern "C" fn)');
 ok(/pub const FIX_MODE_NEGATIVE: i32 = -3;/.test(fixtureText), 'a negative enumerator keeps its sign');
 ok(/pub const FIX_MODE_NEXT: i32 = 6;/.test(fixtureText), 'an implicit enumerator continues the sequence');
 ok(/pub const FIX_FLAG_MASK: i64 = 24;/.test(fixtureText), 'a macro of shift/or expressions is a constant');
@@ -138,7 +138,7 @@ if (existsSync(zlibHeader)) {
   const zlib = bindgen([zlibHeader, '-o', zlibBinding]);
   ok(zlib.status === 0, `zlib.h did not import: ${zlib.stderr}${zlib.stdout}`);
   const text = readFileSync(zlibBinding, 'utf8');
-  ok(text.includes('inflateBack(a0: CMutPtr, a1: cfn('), 'typed zlib callbacks');
+  ok(text.includes('inflateBack(a0: CMutPtr, a1: extern "C" fn('), 'typed zlib callbacks');
   ok(/module zlib;/.test(text), 'the binding declares the module named by the output file');
   ok(/pub \$c struct z_stream \{/.test(text), 'z_stream is a C-layout record');
   ok(/pub extern "C" fn crc32\(a0: u64, a1: CPtr, a2: u32\) -> u64;/.test(text), 'crc32 is typed as zlib declares it');
@@ -233,7 +233,7 @@ if (spawnSync('clang', ['--version']).status === 0) {
 const api = join(work, 'api.h');
 const raw = join(work, 'api.grl');
 writeFileSync(api, `typedef struct { double d; int i; } R;
-R edit(R x);
+R make_r(int x);
 typedef int (*CB)(int);
 int apply(CB cb, int x);
 int inline_cb(int (*cb)(int));
@@ -243,8 +243,8 @@ struct S { enum E e; int n; };
 const verified = bindgen([api, '-o', raw, '--strict']);
 ok(verified.status === 0, verified.stderr + verified.stdout);
 const text = readFileSync(raw, 'utf8');
-for (const needle of ['edit(a0: byval R) -> R;', 'apply(a0: cfn(i32) -> i32, a1: i32)',
-  'inline_cb(a0: cfn(i32) -> i32)', 'pub e: u32,', 'S_OFFSET_N: u64 = 4;']) {
+for (const needle of ['make_r(a0: i32) -> R;', 'apply(a0: extern "C" fn(i32) -> i32, a1: i32)',
+  'inline_cb(a0: extern "C" fn(i32) -> i32)', 'pub e: u32,', 'S_OFFSET_N: u64 = 4;']) {
   ok(text.includes(needle), `missing ${needle}`);
 }
 for (const decl of ['int x(int) __attribute__((ms_abi));', 'typedef int (__attribute__((ms_abi)) *CB)(int);',

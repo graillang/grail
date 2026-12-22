@@ -28,7 +28,7 @@ for (const vis of ['', 'pub ', '']) {
   put('dep.grl', `module dep; pub fn f(){} ${vis}const X: u64 = 7;`);
   check(read, vis ? null : /error\[E00(?:17|02)\]: .*`X`/);
 }
-put('dep.grl', 'module dep;\npub fn v()->u64{1}\nfn h(){}\npub(crate) fn w(){}');
+put('dep.grl', 'module dep;\npub fn v()->u64{1}\nfn h(){}\npub(package) fn w(){}');
 const useMid = 'use mid; fn main(){}';
 for (const name of ['h', 'w', 'absent']) {
   put('mid.grl', `module mid; pub use dep::${name};`);

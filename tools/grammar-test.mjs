@@ -15,7 +15,7 @@
 //     string and the escape inside it, a line comment, attributes and `comptime` forms, lifetimes,
 //     closures, operators,
 //     and the 0.4.0 forms of docs/design/grail-0.4.0-spec.md (raw/byte/`f"..."` strings, labels,
-//     `defer`, `distinct`, `pub(crate)`, `.*`, `??`, `..=`, `.Variant`).
+//     `defer`, `distinct`, `pub(package)`, `.*`, `??`, `..=`, `.Variant`).
 //
 // The tokenizer is the real TextMate engine (`vscode-textmate` + `vscode-oniguruma`) when those
 // packages are installed, and otherwise a small self-contained matcher over the grammar's own
@@ -514,11 +514,11 @@ const fixtures = [
     ],
   },
   {
-    where: 'spec 3.8 and 1.5: distinct newtypes and crate visibility (synthetic)',
-    line: 'pub(crate) distinct EntityId = u32;',
+    where: 'spec 3.8 and 1.5: distinct newtypes and package visibility (synthetic)',
+    line: 'pub(package) distinct EntityId = u32;',
     expect: [
       ['pub', 'storage.modifier.grail'],
-      ['crate', 'storage.modifier.visibility.grail'],
+      ['package', 'storage.modifier.visibility.grail'],
       ['distinct', 'storage.type.grail'],
       ['EntityId', 'entity.name.type.grail'],
       ['u32', 'support.type.grail'],

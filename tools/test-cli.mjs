@@ -153,7 +153,7 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
   writeFileSync(props, 'fn f<s>(g: $no_block FnMut<drop($no_block, $no_alloc), s, Send>() -> u64) -> u64 {\n    0\n}\nfn k(p: $no_host $no_alloc fn(u64) -> u64) -> u64 {\n    0\n}\nfn m(g: Fn<Send, /* why */ Share>() -> u64) -> u64 {\n    0\n}\nfn main() {}\n');
   run(['fmt', props]);
   const once = readFileSync(props, 'utf8');
-  assert.equal(once, 'fn f<s>(g: FnMut<keep, Send, s, drop(no_alloc, no_block)>() -> u64) -> u64 {\n    0\n}\nfn h<F: Fn<no_block, no_suspend, deterministic, no_host, drop(no_block, no_suspend, deterministic, no_host)>(u64) -> u64>(\n    x: F\n) -> u64 {\n    0\n}\nfn k(p: fn<no_alloc, no_host>(u64) -> u64) -> u64 {\n    0\n}\nfn m(g: Fn < Send, /* why */ Share > () -> u64) -> u64 {\n    0\n}\nfn main() {}\n', 'fmt canonicalises callable property lists and expands pure');
+  assert.equal(once, 'fn f<s>(g: $no_block FnMut<Send, s, drop($no_alloc $no_block)>() -> u64) -> u64 {\n    0\n}\nfn k(p: $no_host $no_alloc fn(u64) -> u64) -> u64 {\n    0\n}\nfn m(g: Fn<Send, /* why */ Share>() -> u64) -> u64 {\n    0\n}\nfn main() {}\n', 'fmt canonicalises callable property lists');
   run(['fmt', props]);
   assert.equal(readFileSync(props, 'utf8'), once, 'canonical callable properties are a fixed point');
   checks += 2;
@@ -194,9 +194,9 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // a product to break before (that wrote `error.` and `* = ...`, which no longer parses).
 {
   const place = join(work, 'deref-place.grl');
-  writeFileSync(place, "use strings;\nfn describe(error: &mut string, name: &string, left: u64) {\n    error.* = \"layer \" + name.text() + \" not fully consumed (\" + left.to_string() + \" bytes left) and then some\";\n}\nfn more(error: &mut string, name: &string) {\n    error.* = name.text().trim().to_upper().replace(\"a\", \"b\").replace(\"c\", \"d\").replace(\"e\", \"f\").text();\n}\nfn main() {\n    mut e := \"\".text();\n    describe(&mut e, &\"x\".text(), 3);\n    more(&mut e, &\"y\".text());\n    println(e);\n}\n");
+  writeFileSync(place, "fn describe(error: &mut string, name: &string, left: u64) {\n    error.* = \"layer \" + name.to_string() + \" not fully consumed (\" + left.to_string() + \" bytes left) and then some\";\n}\nfn more(error: &mut string, name: &string) {\n    error.* = name.to_string().trim().to_upper().replace(\"a\", \"b\").replace(\"c\", \"d\").replace(\"e\", \"f\").to_string();\n}\nfn main() {\n    mut e := \"\".to_string();\n    describe(&mut e, &\"x\".to_string(), 3);\n    more(&mut e, &\"y\".to_string());\n    println(e);\n}\n");
   run(['fmt', place]);
-  assert.equal(readFileSync(place, 'utf8'), "use strings;\nfn describe(error: &mut string, name: &string, left: u64) {\n    error.* = \"layer \"\n        + name.text()\n        + \" not fully consumed (\"\n        + left.to_string()\n        + \" bytes left) and then some\";\n}\nfn more(error: &mut string, name: &string) {\n    error.* = name\n        .text()\n        .trim()\n        .to_upper()\n        .replace(\"a\", \"b\")\n        .replace(\"c\", \"d\")\n        .replace(\"e\", \"f\")\n        .text();\n}\nfn main() {\n    mut e := \"\".text();\n    describe(&mut e, &\"x\".text(), 3);\n    more(&mut e, &\"y\".text());\n    println(e);\n}\n", 'fmt never breaks inside a dereferenced place');
+  assert.equal(readFileSync(place, 'utf8'), "fn describe(error: &mut string, name: &string, left: u64) {\n    error.* = \"layer \"\n        + name.to_string()\n        + \" not fully consumed (\"\n        + left.to_string()\n        + \" bytes left) and then some\";\n}\nfn more(error: &mut string, name: &string) {\n    error.* = name\n        .to_string()\n        .trim()\n        .to_upper()\n        .replace(\"a\", \"b\")\n        .replace(\"c\", \"d\")\n        .replace(\"e\", \"f\")\n        .to_string();\n}\nfn main() {\n    mut e := \"\".to_string();\n    describe(&mut e, &\"x\".to_string(), 3);\n    more(&mut e, &\"y\".to_string());\n    println(e);\n}\n", 'fmt never breaks inside a dereferenced place');
   const checked = run(['check', place], undefined, false);
   assert.equal(checked.status, 0, `the wrapped assignment does not check:\n${checked.stdout}${checked.stderr}`);
   checks += 2;
@@ -207,11 +207,11 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // `} impl`, a `,` after each method), and the output no longer parsed.
 {
   const derived = join(work, 'derive-attribute.grl');
-  writeFileSync(derived, "use hash;\nuse ops;\n\n$derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl ops::Eq for CellKey {\n    fn eq(&self, other: &Self) -> bool {\n        self.x == other.x && self.y == other.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n");
+  writeFileSync(derived, "use hash;\nuse ops;\n\n$derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl ops::Eq for CellKey {\n    fn eq(&self, other: &Self) -> bool {\n        self.x == other.x && self.y == other.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(f\"{k.x}\");\n    0\n}\n");
   run(['fmt', derived]);
-  assert.equal(readFileSync(derived, 'utf8'), "use hash;\nuse ops;\n\n$derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl ops::Eq for CellKey {\n    fn eq(&self, other: &Self) -> bool {\n        self.x == other.x && self.y == other.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n", 'fmt lays out the item after an attribute');
+  assert.equal(readFileSync(derived, 'utf8'), "use hash;\nuse ops;\n\n$derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl ops::Eq for CellKey {\n    fn eq(&self, other: &Self) -> bool {\n        self.x == other.x && self.y == other.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(f\"{k.x}\");\n    0\n}\n", 'fmt lays out the item after an attribute');
   run(['fmt', derived]);
-  assert.equal(readFileSync(derived, 'utf8'), "use hash;\nuse ops;\n\n$derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl ops::Eq for CellKey {\n    fn eq(&self, other: &Self) -> bool {\n        self.x == other.x && self.y == other.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(\"{}\", k.x);\n    0\n}\n", 'and the result is a fixed point');
+  assert.equal(readFileSync(derived, 'utf8'), "use hash;\nuse ops;\n\n$derive(Hash)\nstruct CellKey {\n    x: i64,\n    y: i64\n}\nimpl ops::Eq for CellKey {\n    fn eq(&self, other: &Self) -> bool {\n        self.x == other.x && self.y == other.y\n    }\n}\npub struct Paths {\n    pub active: bool\n}\nfn main() -> u64 {\n    k := CellKey { x: 1, y: 2 };\n    println(f\"{k.x}\");\n    0\n}\n", 'and the result is a fixed point');
   const checked = run(['check', derived], undefined, false);
   assert.equal(checked.status, 0, `the formatted file does not check:\n${checked.stdout}${checked.stderr}`);
   // `extern "C" [as "..."] fn ... { ... }` keeps declaration-header state until `fn` so exported
@@ -242,9 +242,9 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // statement's line, arms glued together), as any brace that opens with a control construct does.
 {
   const looped = join(work, 'loop-initializer.grl');
-  writeFileSync(looped, "fn main() {\n    v := []u64[1, 2, 3];\n    mut i := 0;\n    at := loop {\n        match v[i] {\n            2 => {\n                break i;\n            },\n            _ => {\n                i += 1;\n            }\n        }\n    };\n    println(at);\n}\n");
+  writeFileSync(looped, "fn main() {\n    v := []u64[1, 2, 3];\n    mut i := 0;\n    at := loop {\n        match v[i] {\n            2 => {\n                break i;\n            },\n            _ => {\n                i += 1;\n            }\n        }\n    };\n    println(f\"{at}\");\n}\n");
   run(['fmt', looped]);
-  assert.equal(readFileSync(looped, 'utf8'), "fn main() {\n    v := []u64[1, 2, 3];\n    mut i := 0;\n    at := loop {\n        match v[i] {\n            2 => {\n                break i;\n            },\n            _ => {\n                i += 1;\n            }\n        }\n    };\n    println(at);\n}\n", 'fmt keeps a loop initializer with a match body');
+  assert.equal(readFileSync(looped, 'utf8'), "fn main() {\n    v := []u64[1, 2, 3];\n    mut i := 0;\n    at := loop {\n        match v[i] {\n            2 => {\n                break i;\n            },\n            _ => {\n                i += 1;\n            }\n        }\n    };\n    println(f\"{at}\");\n}\n", 'fmt keeps a loop initializer with a match body');
   assert.equal(run(['check', looped], undefined, false).status, 0);
   checks += 2;
 }
@@ -253,9 +253,9 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // collapsed onto one line that kept the trailing comma); a short one written inline stays inline.
 {
   const assigned = join(work, 'match-assign.grl');
-  writeFileSync(assigned, "fn total(xs: []u64) -> u64? {\n    mut acc: u64? = None;\n    for value in xs {\n        acc = match acc {\n            Some(sum) => Some(sum + value),\n            None => Some(value),\n        };\n    }\n    acc\n}\n\nfn main() {\n    println(total([]u64[1, 2]).expect(\"non-empty\"));\n}\n");
+  writeFileSync(assigned, "fn total(xs: []u64) -> u64? {\n    mut acc: u64? = None;\n    for value in xs {\n        acc = match acc {\n            Some(sum) => Some(sum + value),\n            None => Some(value),\n        };\n    }\n    acc\n}\n\nfn main() {\n    println(f\"{total([]u64[1, 2]).expect(\"non-empty\")}\");\n}\n");
   run(['fmt', assigned]);
-  assert.equal(readFileSync(assigned, 'utf8'), "fn total(xs: []u64) -> u64? {\n    mut acc: u64? = None;\n    for value in xs {\n        acc = match acc {\n            Some(sum) => Some(sum + value),\n            None => Some(value),\n        };\n    }\n    acc\n}\n\nfn main() {\n    println(total([]u64[1, 2]).expect(\"non-empty\"));\n}\n", 'fmt keeps an assigned match one arm per line');
+  assert.equal(readFileSync(assigned, 'utf8'), "fn total(xs: []u64) -> u64? {\n    mut acc: u64? = None;\n    for value in xs {\n        acc = match acc {\n            Some(sum) => Some(sum + value),\n            None => Some(value),\n        };\n    }\n    acc\n}\n\nfn main() {\n    println(f\"{total([]u64[1, 2]).expect(\"non-empty\")}\");\n}\n", 'fmt keeps an assigned match one arm per line');
   assert.equal(run(['check', assigned], undefined, false).status, 0);
   const inline = join(work, 'match-inline.grl');
   writeFileSync(inline, "fn f(a: u64?) -> u64 {\n    y := match a { Some(v) => v, None => 0 };\n    y\n}\n");
@@ -270,10 +270,10 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
 // each the last field of a record literal at exactly 100 columns before its comma.
 {
   const edge = join(work, 'comma-edge.grl');
-  writeFileSync(edge, "struct Point {\n    east_m: f64,\n    north_m: f64\n}\nstruct Plot {\n    discovery: u64,\n    position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point\n}\nstruct Tech {\n    tier: u64,\n    unlocks_xxx: []string\n}\nstruct Memo {\n    count: u64,\n    memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]\n}\nfn main() {\n    p := Plot {\n        discovery: 2,\n        position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point { east_m: -999.5, north_m: 799.5 }\n    };\n    t := Tech {\n        tier: 3,\n        unlocks_xxx: []string[\"Flight Controller\".text(), \"Medium Drone\".text(), \"Heavy Drone\".text()]\n    };\n    m := Memo {\n        count: 0,\n        memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]()\n    };\n    println(f\"{p.discovery} {t.tier} {m.count}\");\n}\n");
+  writeFileSync(edge, "struct Point {\n    east_m: f64,\n    north_m: f64\n}\nstruct Plot {\n    discovery: u64,\n    position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point\n}\nstruct Tech {\n    tier: u64,\n    unlocks_xxx: []string\n}\nstruct Memo {\n    count: u64,\n    memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]\n}\nfn main() {\n    p := Plot {\n        discovery: 2,\n        position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point { east_m: -999.5, north_m: 799.5 }\n    };\n    t := Tech {\n        tier: 3,\n        unlocks_xxx: []string[\"Flight Controller\".to_string(), \"Medium Drone\".to_string(), \"Heavy Drone\".to_string()]\n    };\n    m := Memo {\n        count: 0,\n        memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]()\n    };\n    println(f\"{p.discovery} {t.tier} {m.count}\");\n}\n");
   run(['fmt', edge]);
   const once = readFileSync(edge, 'utf8');
-  assert.equal(once, "struct Point {\n    east_m: f64,\n    north_m: f64\n}\nstruct Plot {\n    discovery: u64,\n    position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point\n}\nstruct Tech {\n    tier: u64,\n    unlocks_xxx: []string\n}\nstruct Memo {\n    count: u64,\n    memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]\n}\nfn main() {\n    p := Plot {\n        discovery: 2,\n        position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point {\n            east_m: -999.5,\n            north_m: 799.5,\n        },\n    };\n    t := Tech {\n        tier: 3,\n        unlocks_xxx: []string[\n            \"Flight Controller\".text(),\n            \"Medium Drone\".text(),\n            \"Heavy Drone\".text()\n        ],\n    };\n    m := Memo {\n        count: 0,\n        memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [\n            u64: u64\n        ](),\n    };\n    println(f\"{p.discovery} {t.tier} {m.count}\");\n}\n", 'the comma counts toward a last field\'s width');
+  assert.equal(once, "struct Point {\n    east_m: f64,\n    north_m: f64\n}\nstruct Plot {\n    discovery: u64,\n    position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point\n}\nstruct Tech {\n    tier: u64,\n    unlocks_xxx: []string\n}\nstruct Memo {\n    count: u64,\n    memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [u64: u64]\n}\nfn main() {\n    p := Plot {\n        discovery: 2,\n        position_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: Point {\n            east_m: -999.5,\n            north_m: 799.5,\n        },\n    };\n    t := Tech {\n        tier: 3,\n        unlocks_xxx: []string[\n            \"Flight Controller\".to_string(),\n            \"Medium Drone\".to_string(),\n            \"Heavy Drone\".to_string()\n        ],\n    };\n    m := Memo {\n        count: 0,\n        memo_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx: [\n            u64: u64\n        ](),\n    };\n    println(f\"{p.discovery} {t.tier} {m.count}\");\n}\n", 'the comma counts toward a last field\'s width');
   assert.ok(once.split('\n').every(line => line.length <= 100), 'no line over 100 columns after one pass');
   run(['fmt', edge]);
   assert.equal(readFileSync(edge, 'utf8'), once, 'fmt(fmt(x)) == fmt(x)');
@@ -354,7 +354,7 @@ assert.equal(withoutSites(readFileSync(original, 'utf8')), withoutSites(readFile
 run(['new', 'demo']); const demo = join(work, 'demo');
 assert.equal(run(['run'], demo).stdout.trim(), 'Hello, world!');
 assert.match(run(['test'], demo).stdout, /passed 1 failed 0 skipped 0/);
-writeFileSync(join(demo, 'src/main.grl'), 'use mathlib;\nfn main(){println(mathlib::triple(14));}\n');
+writeFileSync(join(demo, 'src/main.grl'), 'use mathlib;\nfn main(){println(f"{mathlib::triple(14)}");}\n');
 assert.equal(run(['fmt', '--check'], demo, false).status, 1, 'fmt --check must fail on unformatted code');
 run(['fmt'], demo); assert.equal(run(['fmt', '--check'], demo).status, 0);
 const lib = join(work, 'mathlib'); mkdirSync(join(lib, 'src'), { recursive: true });
@@ -456,7 +456,7 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
   assert.equal(reused.status, 1, 'a reused pass cannot record a schedule');
   // The runtime scheduler itself: a recorded schedule replays under another seed, and a schedule
   // that does not match the program fails the case.
-  writeFileSync(join(dir, 'tests/tasks.grl'), 'use host;\nfn work(n: u64, unused: u64) -> u64 {\n    host::yield_now();\n    println(n);\n    host::yield_now();\n    return n;\n}\nfn body(sc: &Scope) -> u64 {\n    mut many := []Task<u64>();\n    for i in 6 {\n        many.push(sc.spawn([copy i] || work(i, 0)));\n    }\n    mut total := 0;\n    while many.len() != 0 {\n        total += many.pop().expect(\"many is not empty\").join();\n    }\n    return total;\n}\nfn main() {\n    println(task_scope(body));\n}\n');
+  writeFileSync(join(dir, 'tests/tasks.grl'), 'use host;\nfn work(n: u64, unused: u64) -> u64 {\n    host::yield_now();\n    println(f"{n}");\n    host::yield_now();\n    return n;\n}\nfn body(sc: &Scope) -> u64 {\n    mut many := []Task<u64>();\n    for i in 6 {\n        many.push(sc.spawn([copy i] || work(i, 0)));\n    }\n    mut total := 0;\n    while many.len() != 0 {\n        total += many.pop().expect(\"many is not empty\").join();\n    }\n    return total;\n}\nfn main() {\n    println(f"{task_scope(body)}");\n}\n');
   const order = r => { const e = JSON.parse(r.stdout.trim().split('\n')[1]); assert.equal(e.evidence, 'executed:passed', e.output); return e.output.split('\n').filter(l => /^\d+$/.test(l)); };
   const traced = order(run(['test', '--json', '--schedule', '7', '--schedule-trace', 'schedule.trace', 'tests/tasks.grl'], dir));
   assert.ok(readFileSync(join(dir, 'schedule.trace'), 'utf8').trim().split('\n').length >= 6, 'one trace line per dispatch');
@@ -536,15 +536,15 @@ assert.match(run(['check', 'args.grl']).stdout, /^ok/m);
 // callback failed a cleanup bound until a build had populated the cache.
 {
   const file = 'callback-check.grl';
-  const apply = 'fn apply(f: FnOnce<drop(no_block)>() -> u64) -> u64 { f() }\n';
-  writeFileSync(join(work, file), apply + 'fn main() { println(apply(|| 2)); }\n');
+  const apply = 'fn apply(f: FnOnce<drop($no_block)>() -> u64) -> u64 { f() }\n';
+  writeFileSync(join(work, file), apply + 'fn main() { println(f"{apply(|| 2)}"); }\n');
   assert.match(run(['check', file]).stdout, /^ok/m);
   run(['build', file]);
   assert.match(run(['check', file]).stdout, /^ok/m);
   writeFileSync(join(work, file), `use host;
 struct Slow { n: u64 }
 impl Drop for Slow { fn drop(&mut self) { host::sleep_ms(1); } }
-${apply}fn main() { s := Slow { n: 2 }; println(apply([move s] || s.n)); }
+${apply}fn main() { s := Slow { n: 2 }; println(f"{apply([move s] || s.n)}"); }
 `);
   for (const cmd of ['check', 'build']) {
     const r = run([cmd, file], work, false);
@@ -560,7 +560,7 @@ ${apply}fn main() { s := Slow { n: 2 }; println(apply([move s] || s.n)); }
   const dir = join(work, 'callback-edits'); mkdirSync(dir);
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store'), GRAIL_FN_CACHE: '1' };
   const client = `use provider;
-fn pass(f: FnOnce<no_block>(u64?) -> provider::Slow?) -> provider::Slow? { f(1) }
+fn pass(f: $no_block FnOnce(u64?) -> provider::Slow?) -> provider::Slow? { f(1) }
 fn main() {
     held := provider::Slow { n: 7 };
     v := pass([move held] |n| -> provider::Slow? {
@@ -666,10 +666,10 @@ struct Live { offset: u64 }
 impl Clock for Fixed { fn now(&self) -> u64 { return self.value; } }
 impl Clock for Live { fn now(&self) -> u64 { return time::unix_seconds() + self.offset; } }
 fn expired<T: Clock>(clock: &T) -> bool { return clock.now() >= 1700; }
-fn unused() { println(expired(&Live { offset: 0 })); }
+fn unused() { println(f"{expired(&Live { offset: 0 })}"); }
 `;
-  assert.match(report(clocks + 'fn main(){ println(expired(&Fixed { value: 1700 })); }'), /no host inputs found/);
-  const live = report(clocks + 'fn main(){ unused(); println(expired(&Live { offset: 0 })); println(expired(&Fixed { value: 1700 })); }');
+  assert.match(report(clocks + 'fn main(){ println(f"{expired(&Fixed { value: 1700 })}"); }'), /no host inputs found/);
+  const live = report(clocks + 'fn main(){ unused(); println(f"{expired(&Live { offset: 0 })}"); println(f"{expired(&Fixed { value: 1700 })}"); }');
   assert.match(live, /main -> expired<Live> -> now -> unix_seconds -> host::wall_ms/);
   assert.equal(live.match(/host::wall_ms/g)?.length, 1);
   assert.doesNotMatch(live, /host::print/);
@@ -683,14 +683,14 @@ fn unused() { println(expired(&Live { offset: 0 })); }
     assert.notEqual(scoped(name, false).status, 0, `reject unresolved inputs:${name}`);
   }
   checks += 8;
-  const random = report('use hashmap; fn main(){ println(hashmap::random_seed()); }');
+  const random = report('use hashmap; fn main(){ println(f"{hashmap::random_seed()}"); }');
   assert.match(random, /main -> random_seed -> rt_random_seed -> host::random_u64/);
   assert.equal(random.match(/host::random_u64/g)?.length, 1);
-  assert.match(report('use hashmap; fn main(){ m := [u64: u64]::with_seed(1, 2); println(m.len()); }'), /no host inputs found/);
+  assert.match(report('use hashmap; fn main(){ m := [u64: u64]::with_seed(1, 2); println(f"{m.len()}"); }'), /no host inputs found/);
   checks += 3;
   const fsInputs = report('use fs; fn main(){ fs::write_atomic("output", "value").expect("write the output"); }');
   assert.match(fsInputs, /main -> write_atomic -> temporary_name -> host::random_u64/);
-  assert.match(report('fn apply(f: Fn(u64) -> u64) -> u64 { return f(1); } fn main(){ println(apply(|x: u64| -> u64 x + 1)); }'), /main -> apply -> unknown:/);
+  assert.match(report('fn apply(f: Fn(u64) -> u64) -> u64 { return f(1); } fn main(){ println(f"{apply(|x: u64| -> u64 x + 1)}"); }'), /main -> apply -> unknown:/);
   assert.doesNotMatch(run(['check', file]).stdout, /potential host inputs/);
   assert.equal(run(['check', '--report', 'inputs', '--cache', file], work, false).status, 2);
   checks += 8;
@@ -913,15 +913,14 @@ fn main() {
   // Building the program from source after the edit also refuses the promise.
   const rebuilt = cli(['build', '--module-root', '.', '-o', 'target/prog', 'main.grl']);
   assert.equal(rebuilt.status, 1, 'D7: the rebuild must refuse the broken promise');
-  // Cap lattice: `$pure` implies deterministic + no_host + no_block + no_suspend; a clean pure
-  // function is accepted and one reaching the host is refused under the `$pure` cap.
-  writeFileSync(join(dir, 'pure.grl'), 'use host;\n$pure\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\n$pure\nfn bad() -> u64 {\n    return host::now_ms();\n}\nfn main() {\n    println(good(3));\n}\n');
+  // Cap lattice: `$deterministic` implies `$no_host`; `$pure` was removed.
+  writeFileSync(join(dir, 'pure.grl'), 'use host;\n$deterministic\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\n$deterministic\nfn bad() -> u64 {\n    return host::now_ms();\n}\nfn main() {\n    println(f"{good(3)}");\n}\n');
   const pureBad = cli(['check', '--module-root', '.', 'pure.grl']);
-  assert.equal(pureBad.status, 1, 'D7: $pure must refuse host access');
-  assert.match(pureBad.stdout + pureBad.stderr, /\$pure` cannot verify `bad`/, pureBad.stdout + pureBad.stderr);
-  writeFileSync(join(dir, 'pure.grl'), '$pure\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\nfn main() {\n    println(good(3));\n}\n');
+  assert.equal(pureBad.status, 1, 'D7: $deterministic must refuse host access');
+  assert.match(pureBad.stdout + pureBad.stderr, /\$deterministic` cannot verify `bad`/, pureBad.stdout + pureBad.stderr);
+  writeFileSync(join(dir, 'pure.grl'), '$deterministic $no_host $no_block $no_suspend\nfn good(x: u64) -> u64 {\n    return x * 2;\n}\nfn main() {\n    println(f"{good(3)}");\n}\n');
   const pureGood = cli(['check', '--module-root', '.', 'pure.grl']);
-  assert.equal(pureGood.status, 0, `D7: a clean $pure function must check\n${pureGood.stdout}${pureGood.stderr}`);
+  assert.equal(pureGood.status, 0, `D7: a clean deterministic function must check\n${pureGood.stdout}${pureGood.stderr}`);
   checks += 18;
 }
 // `grail build --report checks`: every check left in the program's own functions, with its location
@@ -961,7 +960,7 @@ fn main() {
   checks += 3;
 }
 // 4. Cross targets: the grail tool itself (formatter) and programs it builds.
-writeFileSync(join(work, 'hello.grl'), 'fn main() {\n    println(42);\n}\n');
+writeFileSync(join(work, 'hello.grl'), 'fn main() {\n    println("42");\n}\n');
 for (const target of ['x86_64', 'aarch64', 'riscv64']) {
   if (target === hostTarget) continue;
   const out = join(work, `hello-${target}`);
@@ -986,7 +985,7 @@ writeFileSync(join(clink, 'src/main.grl'), [
   'extern "C" lib "add.o" fn c_add3(a: i64, b: i64, c: i64) -> i64;',
   'fn main() {',
   '    unsafe {',
-  '        println(strlen("seven!!\\0".cstr()) + c_add3(1, 2, 3));',
+  '        println(f"{strlen(\"seven!!\\0\".cstr()) + c_add3(1, 2, 3)}");',
   '    }',
   '}',
   '',
@@ -1097,7 +1096,7 @@ const settle = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const fast = ['--interval', '40', '--debounce', '60'];
 {
   const dir = join(work, 'watch'); mkdirSync(dir, { recursive: true });
-  const ok = 'fn main() {\n    println(42);\n}\n';
+  const ok = 'fn main() {\n    println("42");\n}\n';
   const broken = 'fn main() {\n    x := 1;\n    x = 2;\n}\n';
   const file = join(dir, 'main.grl');
   writeFileSync(file, ok);
@@ -1141,7 +1140,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   const demoDir = join(work, 'demo');
   const project = new Watcher(['check', '--watch', ...fast], demoDir);
   assert.match(await project.at(1, 'the first project cycle'), /^check ok \d+ ms$/); checks++;
-  writeFileSync(join(demoDir, 'src/main.grl'), 'use mathlib;\nfn main() {\n    println(mathlib::triple(15));\n}\n');
+  writeFileSync(join(demoDir, 'src/main.grl'), 'use mathlib;\nfn main() {\n    println(f"{mathlib::triple(15)}");\n}\n');
   assert.match(await project.at(2, 'the cycle after a project source changed'), /^check ok \d+ ms$/, 'a project cycle watches the project sources'); checks++;
   await project.stop();
 
@@ -1228,7 +1227,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   const building = new Watcher(['build', '--watch', ...fast, 'main.grl', '-o', 'target/watched'], dir);
   assert.match(await building.at(1, 'the first build cycle'), /^built target\/watched \d+ ms$/, 'a build cycle names what it built'); checks++;
   assert.equal(String(execute(join(dir, 'target/watched'), [], hostTarget).stdout), '42\n', 'the first cycle wrote a runnable image'); checks++;
-  writeFileSync(file, 'fn main() {\n    println(43);\n}\n');
+  writeFileSync(file, 'fn main() {\n    println("43");\n}\n');
   assert.match(await building.at(2, 'the build cycle after a change'), /^built target\/watched \d+ ms$/); checks++;
   assert.equal(String(execute(join(dir, 'target/watched'), [], hostTarget).stdout), '43\n', 'the rebuild replaced the image'); checks++;
 
@@ -1255,7 +1254,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
 // into the input list, where `grail build` ignored it, so a misspelt flag compiled without the flag.
 {
   const dir = join(work, 'flags'); mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'main.grl'), 'fn take(n: u64 requires n % 2 == 0) -> u64 {\n    return n;\n}\nfn main() {\n    println(take(host::argc()));\n}\n');
+  writeFileSync(join(dir, 'main.grl'), 'fn take(n: u64 requires n % 2 == 0) -> u64 {\n    return n;\n}\nfn main() {\n    println(f"{take(host::argc())}");\n}\n');
   const typo = run(['build', 'main.grl', '--strict-refinments'], dir, false);
   assert.equal(typo.status, 1, 'a misspelt flag is refused');
   assert.match(typo.stdout + typo.stderr, /unknown option `--strict-refinments`\n\s+did you mean `--strict-refinements`\?/); checks++;
@@ -1276,14 +1275,14 @@ const fast = ['--interval', '40', '--debounce', '60'];
   const ir = readFileSync(join(dir, 'target/main.s.tir'), 'utf8');
   assert.ok(ir.startsWith('ssair 1\n') && ir.length > 1000, `--emit-ir wrote ${ir.length} bytes of IR`); checks++;
   // `--show-derives` reaches the compiler for `build` and `check`, even after a warm build.
-  writeFileSync(join(dir, 'derive.grl'), 'use ops;\n$derive(Eq)\nstruct P { x: u64 }\nfn main() {\n    println(P { x: 1 } == P { x: 1 });\n}\n');
+  writeFileSync(join(dir, 'derive.grl'), 'use ops;\n$derive(Eq)\nstruct P { x: u64 }\nfn main() {\n    println(f"{P { x: 1 } == P { x: 1 }}");\n}\n');
   assert.equal(run(['build', 'derive.grl'], dir).status, 0);
   for (const command of ['build', 'check']) {
     const shown = run([command, '--show-derives', 'derive.grl'], dir);
     assert.match(shown.stdout, /\/\/ \$derive on P[\s\S]*impl ops::Eq for P \{/, `${command} --show-derives prints the expansion`); checks++;
   }
   // After `--` every word is the program's, a `--word` included.
-  writeFileSync(join(dir, 'args.grl'), 'fn main() {\n    println(host::argc());\n}\n');
+  writeFileSync(join(dir, 'args.grl'), 'fn main() {\n    println(f"{host::argc()}");\n}\n');
   const passed = run(['run', 'args.grl', '--', '--bogus', 'x'], dir);
   assert.equal(passed.stdout.trim().split('\n').pop(), '3', 'the program sees its own name and both words'); checks++;
 }
@@ -1302,7 +1301,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   // and the runtime through util (an overflow check), and is proved without one whole-program run.
   writeFileSync(join(dir, 'util.grl'), 'module util;\npub fn add(a: u64, b: u64) -> u64 {\n    return a + b;\n}\npub fn grow(v: &mut []u64) {\n    v.push(1);\n    return;\n}\n');
   writeFileSync(join(dir, 'mid.grl'), 'module mid;\nuse util;\npub fn sum3(a: u64, b: u64, c: u64) -> u64 {\n    return util::add(util::add(a, b), c);\n}\npub fn push_one(v: &mut []u64) {\n    util::grow(v);\n    return;\n}\n');
-  writeFileSync(join(dir, 'claim.grl'), 'use mid;\n$no_alloc\nfn quiet(x: u64) -> u64 {\n    return mid::sum3(x, 1, 2);\n}\nfn main() {\n    println(quiet(4));\n}\n');
+  writeFileSync(join(dir, 'claim.grl'), 'use mid;\n$no_alloc\nfn quiet(x: u64) -> u64 {\n    return mid::sum3(x, 1, 2);\n}\nfn main() {\n    println(f"{quiet(4)}");\n}\n');
   const claim = build('claim.grl');
   assert.equal(claim.status, 0, claim.stdout + claim.stderr);
   // The store is the one the build above filled, so the runtime and the standard modules may be hits.
@@ -1316,7 +1315,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   assert.match(again.stdout + again.stderr, /grail: cache: \d+ hit, 0 miss/, 'the claiming program is up to date from the store'); checks++;
   // The same claim over a callee that allocates two modules away: refused per module with the chain
   // the whole-program build names.
-  writeFileSync(join(dir, 'loud.grl'), 'use mid;\n$no_alloc\nfn loud(v: &mut []u64) {\n    mid::push_one(v);\n    return;\n}\nfn main() {\n    mut v := []u64();\n    loud(&mut v);\n    println(v.len());\n}\n');
+  writeFileSync(join(dir, 'loud.grl'), 'use mid;\n$no_alloc\nfn loud(v: &mut []u64) {\n    mid::push_one(v);\n    return;\n}\nfn main() {\n    mut v := []u64();\n    loud(&mut v);\n    println(f"{v.len()}");\n}\n');
   const per = build('loud.grl');
   const whole = build('loud.grl', ['--whole-program']);
   assert.equal(per.status, 1, 'an allocating callee in another module refuses the claim');
@@ -1373,7 +1372,7 @@ ${claim ? '$no_alloc ' : ''}pub fn wrap<T>(x: T) -> u64 { 7 }
   const check = (file) => spawnSync(grail, ['check', file], { cwd: dir, encoding: 'utf8', env: store });
   for (const entry of readdirSync(join(root, 'lib')).filter((f) => f.endsWith('.grl')).sort()) {
     const name = entry.slice(0, -4);
-    writeFileSync(join(dir, `use_${name}.grl`), `use ${name};\nfn main() {\n    println(1);\n}\n`);
+    writeFileSync(join(dir, `use_${name}.grl`), `use ${name};\nfn main() {\n    println("1");\n}\n`);
     const r = check(`use_${name}.grl`);
     assert.equal(r.status, 0, `grail check of a program using \`${name}\` failed\n${r.stdout}${r.stderr}`);
   }
@@ -1383,7 +1382,7 @@ ${claim ? '$no_alloc ' : ''}pub fn wrap<T>(x: T) -> u64 { 7 }
   assert.equal(loop.status, 0, `grail check of a claimed loop over a borrowed vector failed\n${loop.stdout}${loop.stderr}`); checks++;
   // A float's inherent methods (lib/scalar.grl `impl f64`) are summarised under the symbol they are
   // emitted with, so a per-module build follows them as it follows the integer ones.
-  writeFileSync(join(dir, 'claim_float.grl'), '$no_alloc\nfn level(x: f64) -> f64 {\n    x.clamp(-1.0, 1.0)\n}\n$no_alloc\nfn small(x: f32) -> f32 {\n    x.signum().abs().min(2.0)\n}\nfn main() {\n    println(level(3.0));\n    println(small(-3.0));\n}\n');
+  writeFileSync(join(dir, 'claim_float.grl'), '$no_alloc\nfn level(x: f64) -> f64 {\n    x.clamp(-1.0, 1.0)\n}\n$no_alloc\nfn small(x: f32) -> f32 {\n    x.signum().abs().min(2.0)\n}\nfn main() {\n    println(f"{level(3.0)}");\n    println(f"{small(-3.0)}");\n}\n');
   const floats = check('claim_float.grl');
   assert.equal(floats.status, 0, `a $no_alloc call to f64::clamp checks per module\n${floats.stdout}${floats.stderr}`); checks++;
 }
@@ -1400,7 +1399,7 @@ if (process.platform === 'linux') {
   mkdirSync(join(dir, 'src'));
   writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "orphans"\nversion = "0.1.0"\n');
   writeFileSync(join(dir, 'src/big.grl'), big);
-  writeFileSync(join(dir, 'src/main.grl'), 'use big;\nfn main() {\n    println(big::f1(1));\n}\n');
+  writeFileSync(join(dir, 'src/main.grl'), 'use big;\nfn main() {\n    println(f"{big::f1(1)}");\n}\n');
   const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
   // The module runs of this build: compiler processes working in `dir`.
   const moduleRuns = () => readdirSync('/proc').filter(name => /^\d+$/.test(name)).filter(pid => {
@@ -1429,9 +1428,9 @@ if (process.platform === 'linux' && process.arch === 'x64') {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(join(dir, 'src'), { recursive: true });
   writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "two"\nversion = "0.1.0"\n');
-  writeFileSync(join(dir, 'src/main.grl'), 'use util;\nfn main() {\n    println(util::twice(21));\n}\n');
+  writeFileSync(join(dir, 'src/main.grl'), 'use util;\nfn main() {\n    println(f"{util::twice(21)}");\n}\n');
   writeFileSync(join(dir, 'src/util.grl'), 'module util;\npub fn twice(x: u64) -> u64 {\n    return x * 2;\n}\n');
-  writeFileSync(join(dir, 'one.grl'), 'fn main() {\n    println(6 * 7);\n}\n');
+  writeFileSync(join(dir, 'one.grl'), 'fn main() {\n    println(f"{6 * 7}");\n}\n');
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
   const shapes = [['build', '--release'], ['build', '--release'], ['build', '--release', '--no-cache'], ['build', '--release', '--whole-program'], ['build', 'one.grl', '-o', 'one', '--release', '--no-cache']];
   for (const args of shapes) {
@@ -1450,7 +1449,7 @@ if (process.platform === 'linux' && process.arch === 'x64') {
   const dir = join(work, 'siblings'); mkdirSync(join(dir, 'sub'), { recursive: true });
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
   writeFileSync(join(dir, 'sub', 'shapes.grl'), 'module shapes;\npub fn area(w: u64, h: u64) -> u64 {\n    return w * h;\n}\n');
-  writeFileSync(join(dir, 'sub', 'main.grl'), 'use shapes as s;\nfn main() {\n    println(s::area(3, 4));\n}\n');
+  writeFileSync(join(dir, 'sub', 'main.grl'), 'use shapes as s;\nfn main() {\n    println(f"{s::area(3, 4)}");\n}\n');
   for (const [cwd, file] of [[join(dir, 'sub'), 'main.grl'], [dir, 'sub/main.grl']]) {
     const ran = spawnSync(grail, ['run', file], { cwd, encoding: 'utf8', env });
     assert.equal(ran.status, 0, `grail run ${file} in ${cwd} failed\n${ran.stdout}${ran.stderr}`);
@@ -1480,7 +1479,7 @@ if (process.platform === 'linux' && process.arch === 'x64') {
     settled: bool,
 }
 
-$pure
+$deterministic $no_host $no_block $no_suspend
 fn total_credits(s: &Escrow) -> u64 {
     return s.alice + s.bob + s.escrow;
 }
@@ -1633,7 +1632,7 @@ fn settlement_reachable(s: &Escrow) -> bool {
 // (dropping every `requires` check), and `--contracts=assume`/`=off` were quiet/verbose.
 {
   const dir = join(work, 'progress-flags-contracts'); mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'main.grl'), 'fn half(x: u64) -> u64\n    requires x > 0\n{\n    return x / 2;\n}\n\nfn main() {\n    println(half(host::argc() - 1));\n}\n');
+  writeFileSync(join(dir, 'main.grl'), 'fn half(x: u64) -> u64\n    requires x > 0\n{\n    return x / 2;\n}\n\nfn main() {\n    println(f"{half(host::argc() - 1)}");\n}\n');
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
   delete env.GRAIL_QUIET;
   delete env.GRAIL_VERBOSE;
@@ -1657,7 +1656,7 @@ fn settlement_reachable(s: &Escrow) -> bool {
 {
   const dir = join(work, 'progress-colors'); mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'dep.grl'), 'module dep;\npub fn inc(x: u64) -> u64 { return x + 1; }\n');
-  writeFileSync(join(dir, 'main.grl'), 'use dep;\nfn main() { println(dep::inc(41)); }\n');
+  writeFileSync(join(dir, 'main.grl'), 'use dep;\nfn main() { println(f"{dep::inc(41)}"); }\n');
   const baseEnv = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
   delete baseEnv.GRAIL_COLOR;
   delete baseEnv.NO_COLOR;
@@ -1675,7 +1674,7 @@ fn settlement_reachable(s: &Escrow) -> bool {
 
   // Like Cargo, a cached module prints no line by default: a rebuild after only main.grl changed
   // compiles main and says nothing about the cached dep.
-  writeFileSync(join(dir, 'main.grl'), 'use dep;\nfn main() { println(dep::inc(40)); }\n');
+  writeFileSync(join(dir, 'main.grl'), 'use dep;\nfn main() { println(f"{dep::inc(40)}"); }\n');
   const named = spawnSync(grail, ['build', 'main.grl', '--cache', '--module-root', '.', '-o', 'target/app'], { cwd: dir, encoding: 'utf8', env: baseEnv });
   assert.equal(named.status, 0, named.stdout + named.stderr);
   assert.ok(!named.stderr.includes('Cached'), `default build must not print cached modules: ${named.stderr}`);
@@ -1685,7 +1684,7 @@ fn settlement_reachable(s: &Escrow) -> bool {
 
   // `--verbose` (like Cargo's `-v`) names each cached module too, and is not in the cache key: the
   // rebuild reuses dep from the default builds above.
-  writeFileSync(join(dir, 'main.grl'), 'use dep;\nfn main() { println(dep::inc(39)); }\n');
+  writeFileSync(join(dir, 'main.grl'), 'use dep;\nfn main() { println(f"{dep::inc(39)}"); }\n');
   const verbose = spawnSync(grail, ['build', 'main.grl', '--cache', '--module-root', '.', '-o', 'target/app', '--verbose'], { cwd: dir, encoding: 'utf8', env: baseEnv });
   assert.equal(verbose.status, 0, verbose.stdout + verbose.stderr);
   assert.match(verbose.stderr, /      Cached \[\s*\d+\/\d+\] dep/, verbose.stderr);
@@ -1724,7 +1723,7 @@ fn settlement_reachable(s: &Escrow) -> bool {
   const dir = join(work, 'scope-exit-compile-time'); mkdirSync(dir, { recursive: true });
   const lines = ['struct A { x: u64 }', 'fn pick(i: u64) -> u64 {'];
   for (let k = 0; k < 45; k++) {
-    const decls = Array.from({ length: 30 }, (_, m) => `v${k}_${m} := A{x: ${k + m}};`).join(' ');
+    const decls = Array.from({ length: 30 }, (_, m) => `${m === 0 || m === 29 ? '' : '_'}v${k}_${m} := A{x: ${k + m}};`).join(' ');
     lines.push(`    if i == ${k} { ${decls} return v${k}_0.x + v${k}_29.x; }`);
   }
   lines.push('    mut acc: f64 = 0.0;');
@@ -1746,7 +1745,7 @@ fn settlement_reachable(s: &Escrow) -> bool {
 if (process.platform === 'linux') {
   const dir = join(work, 'cache-llvm-part-recovery'); mkdirSync(dir, { recursive: true });
   const storeDir = join(dir, 'store');
-  writeFileSync(join(dir, 'main.grl'), 'fn sum(n: u64) -> u64 { mut s: u64 = 0; for i in n { s += i + 1; } return s; }\nfn main() { println(sum(10)); }\n');
+  writeFileSync(join(dir, 'main.grl'), 'fn sum(n: u64) -> u64 { mut s: u64 = 0; for i in n { s += i + 1; } return s; }\nfn main() { println(f"{sum(10)}"); }\n');
   const env = { ...process.env, GRAIL_CACHE_DIR: storeDir };
   const cold = spawnSync(grail, ['build', '--release', '--cache', 'main.grl', '-o', 'target/main'], { cwd: dir, env, encoding: 'utf8', timeout: 120_000 });
   assert.equal(cold.status, 0, cold.stdout + cold.stderr);
@@ -1785,7 +1784,7 @@ if (process.platform === 'linux') {
 
   writeFileSync(join(app, 'grail.toml'), '[package]\nname = "app"\nversion = "0.1.0"\nentry = "src/main.grl"\n');
   writeFileSync(join(app, 'src', 'helper.grl'), 'module helper;\npub fn base() -> u64 { return 7; }\n');
-  writeFileSync(join(app, 'src', 'main.grl'), 'use helper;\nfn main() { println(helper::base()); }\n');
+  writeFileSync(join(app, 'src', 'main.grl'), 'use helper;\nfn main() { println(f"{helper::base()}"); }\n');
   writeFileSync(join(testsDir, 'smoke.grl'), 'use helper;\nfn main() { assert(helper::base() == 7); }\n');
 
   const env = { ...process.env, GRAIL_COLOR: 'never' };
@@ -1833,7 +1832,7 @@ if (process.platform === 'linux') {
   checks++;
 
   // Use the added dependency from src/main.grl and run from src/sub
-  writeFileSync(join(app, 'src', 'main.grl'), 'use helper;\nuse dep;\nfn main() { println(helper::base() + dep::answer()); }\n');
+  writeFileSync(join(app, 'src', 'main.grl'), 'use helper;\nuse dep;\nfn main() { println(f"{helper::base() + dep::answer()}"); }\n');
   const ranDep = spawnSync(grail, ['run'], { cwd: sub, encoding: 'utf8', env, timeout: 60_000 });
   assert.equal(ranDep.status, 0, ranDep.stdout + ranDep.stderr);
   assert.equal(ranDep.stdout.trim(), '49');
@@ -1864,11 +1863,11 @@ fn main() {
     late::write("alpha.txt", "first").expect("write");
     f := late::open("alpha.txt").expect("open");
     match f.close() {
-        e: late::Error => println(e.path()),
+        e: late::Error => println(e.path().to_text_lossy()),
         () => panic("missing close error"),
     }
     match late::read("alpha.txt") {
-        e: late::Error => println(e.path()),
+        e: late::Error => println(e.path().to_text_lossy()),
         _: []u8 => panic("missing read error"),
     }
 }
@@ -1933,7 +1932,7 @@ fn main() {
   const provider = tail => writeFileSync(join(dir, 'src', 'helper.grl'), `module helper;
 ${tail.includes('leaf::') ? 'use leaf;' : ''}
 $linear struct Lease { id: u64 }
-fn finish(x: Lease) { { id } := x; println(id); }
+fn finish(x: Lease) { { id } := x; println(f"{id}"); }
 pub fn worker() -> u64 {
     lease := Lease { id: 1 };
     defer finish(lease);
@@ -2083,7 +2082,7 @@ fn main() { f(); }
     '    f := legacy::OLD_SEED;',
     '    g := legacy::fresh();',
     '    it := Item { n: 4 };',
-    '    println(a + b + d + e + f + g + it.tag());',
+    '    println(f"{a + b + d + e + f + g + it.tag()}");',
     '}',
     '',
   ].join('\n'));
@@ -2256,13 +2255,13 @@ fn main() { f(); }
     },
     {
       name: 'borrow_conflict_both_locs',
-      src: 'fn main() { mut x := 1; r := &mut x; _ := &x; println(r.*); }\n',
+      src: 'fn main() { mut x := 1; r := &mut x; _ := &x; println(f"{r.*}"); }\n',
       want: ['error[E0008]: borrow conflicts with active access', '`r` borrows `x` here', 'the borrow is still in use here', '= help:'],
       forbid: [],
     },
     {
       name: 'storage_ends_borrowed',
-      src: 'fn main() { mut out: &u64 = &0; { x := 5; out = &x; } println(out.*); }\n',
+      src: 'fn main() { mut out: &u64 = &0; { x := 5; out = &x; } println(f"{out.*}"); }\n',
       want: ['error[E0008]: storage ends while borrowed', ':1:53', '`out` borrows `x` here', 'the borrow is still in use here', '= help:'],
       forbid: [],
     },
@@ -2322,8 +2321,8 @@ fn main() { f(); }
     },
     {
       name: 'removed_no_future_version',
-      src: 'fn main() { _ := comptime 1 + 2; }\n',
-      want: ['the `comptime` keyword was removed: write `@` before the expression'],
+      src: '$pure fn f() {}\nfn main() { f(); }\n',
+      want: ['`$pure` was removed:'],
       forbid: ['0.10.0'],
     },
   ];
@@ -2432,7 +2431,7 @@ fn main() { f(); }
     '    x: f64 = 0.0;',
     '    n: u64 = 7;',
     '    o: u64? = None;',
-    '    println(ext::check_in_declaring());',
+    '    println(f"{ext::check_in_declaring()}");',
     '    println(f"{s.trim()}/{ext::MyTrimStr::trim(s)} {so.trim()}/{ext::MyTrim::trim(&so)} {sl.contains(&needle)}/{ext::MySlice::contains(sl, &needle)} {v.is_sorted()}/{ext::MySorted::is_sorted(&v)} {x.sin()}/{ext::MySin::sin(&x)} {n.clone()}/{ext::MyClone::clone(&n)} {o.unwrap_or_default()}/{ext::MyOpt::unwrap_or_default(&o)}");',
     '}',
   ].join('\n') + '\n');

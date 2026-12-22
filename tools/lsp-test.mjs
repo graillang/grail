@@ -861,7 +861,7 @@ const URI = 'file:///virtual/session.grl';
     '}',
     'pub struct Cell {',
     '    pub value: u64,',
-    '    pub(crate) next: u64,',
+    '    pub(package) next: u64,',
     '    secret: u64 = 0',
     '}',
     'impl Cell {',
@@ -908,7 +908,7 @@ const URI = 'file:///virtual/session.grl';
   ok((await hoverText('cell.bump()', 5)).includes('fn bump(&mut self)'), 'a `&mut self` method signature is shown as written');
   ok((await hoverText('self.value;', 6)).includes('value: u64'), 'a field reached through `&self`');
   const record = await hoverText('Cell {\n', 0);
-  ok(record.includes('struct Cell { value: u64, next: u64, secret: u64 }'), `pub and pub(crate) are not field names: ${record}`);
+  ok(record.includes('struct Cell { value: u64, next: u64, secret: u64 }'), `pub and pub(package) are not field names: ${record}`);
   ok((await hoverText('EntityId = u32', 0)).includes('distinct EntityId = u32'), 'a distinct type shows its representation');
   ok((await hoverText('id := EntityId', 0)).includes('id: EntityId'), 'a distinct constructor call has the distinct type');
   ok((await hoverText('Mode: u8', 0)).includes('enum Mode'), 'a typed enum is an enum');
