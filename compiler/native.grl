@@ -1200,6 +1200,7 @@ struct C {
     flit_tok: u64,
     flit_neg: u64,
     flit_texts: [][]u8,
+    fstr_tail_start: u64,
     fexpr_start: u64,
     fexpr_end: u64,
     type_bounds: []u64,
@@ -9330,8 +9331,11 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
 fn lv_use(c: &mut C, i: u64, name: &[u8]) -> bool {
     k := kind_at(&mut c, i);
     if (k == 3) || (k == 8) {
-        st := c.toks[i].start;
+        mut st := c.toks[i].start;
         en := c.toks[i].end;
+        if (k == 8) && (i == c.pos) && (c.fstr_tail_start > st) && (c.fstr_tail_start <= en) {
+            st = c.fstr_tail_start - 1;
+        }
         return (name.len() + 2 < en - st) && text_mentions(&c.src, st, en, name, k == 3);
     }
     if (k != 1) || !is_at(&mut c, i, name) {
@@ -9388,10 +9392,12 @@ fn lv_statement_uses(c: &mut C, i: u64, name: &[u8], budget: &mut u64) -> bool {
 fn lv_live(c: &mut C, name: &[u8], from: u64, scope_end: u64, lo: u64, kill_ok: bool) -> u64 {
     file := c.file + 1;
     ab_charge(&mut c, AB_LIVENESS, c.lv_memo.len() + 1);
-    for m in c.lv_memo.len() {
-        e := &c.lv_memo[m];
-        if (e.file == file) && (e.lo == lo) && (e.scope == scope_end) && (e.kill == kill_ok) && (e.from <= from) && (from <= e.to) && same(e.name, name) {
-            return e.r;
+    if c.fstr_tail_start == 0 {
+        for m in c.lv_memo.len() {
+            e := &c.lv_memo[m];
+            if (e.file == file) && (e.lo == lo) && (e.scope == scope_end) && (e.kill == kill_ok) && (e.from <= from) && (from <= e.to) && same(e.name, name) {
+                return e.r;
+            }
         }
     }
     mut budget := ab_left(&mut c, AB_LIVENESS);
@@ -9402,7 +9408,7 @@ fn lv_live(c: &mut C, name: &[u8], from: u64, scope_end: u64, lo: u64, kill_ok: 
     if (r == 2) || (budget == 0) {
         ab_refuse(&mut c, AB_LIVENESS);
     }
-    if seg != NO_TYPE {
+    if (seg != NO_TYPE) && (c.fstr_tail_start == 0) {
         entry := LvMemo { name: copy_bytes(name), lo: lo, scope: scope_end, kill: kill_ok, from: from, to: seg, r: r, file: file };
         mut slot := c.lv_memo.len();
         for m in c.lv_memo.len() {
@@ -10103,7 +10109,8 @@ fn bind_loan(c: &mut C, value: u64, source: u64, target: u64, mode: u64) {
             h := b.holder;
             guard := b.guard;
             if (h == owner) && (guard != 0) {
-                bond_kind(&mut c, holder, old, 1);
+                role := if guard == 3 { 3 } else { 1 };
+                bond_kind(&mut c, holder, old, role);
             }
             if (h == owner) && (old != parent) && (guard == 0) {
                 if loan_live(&mut c, old) != 0 {
@@ -10495,7 +10502,8 @@ fn view_bonds(c: &mut C, slot: u64, source: u64, mode: u64, copied_ref: bool) {
             if loan_live(&mut c, parent) != 0 {
                 if ownership::ancestor(&c.check, h, root) {
                     if guard != 0 {
-                        bond_kind(&mut c, holder, parent, 1);
+                        role := if guard == 3 { 3 } else { 1 };
+                        bond_kind(&mut c, holder, parent, role);
                     } else {
                         loan := relend(&mut c, parent, mode);
                         if loan == 0 {
@@ -33468,6 +33476,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         flit_tok: s.flit_tok,
         flit_neg: s.flit_neg,
         flit_texts: s.flit_texts.clone(),
+        fstr_tail_start: 0,
         fexpr_start: s.fexpr_start,
         fexpr_end: s.fexpr_end,
         type_bounds: []u64(),
@@ -56179,8 +56188,9 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
     lit_at := c.pos;
     mut deferred := []u64();
     mut index := 0;
-    // `..` uses declared defaults only. `..base` is spelled `base with { ... }`.
+    // `..` uses declared defaults only; `..base` copies/moves unmentioned fields from `base`.
     mut fill := 0;
+    mut update_local := false;
     mut fill_at := lit_at;
     if !eat_kind(&mut c, close) {
         while true {
@@ -56193,7 +56203,22 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                         fail(&mut c, "struct update base may only be given once");
                     }
                     update_at = c.pos;
-                    update_base = expr(&mut c, 0);
+                    // For a bare local struct `..s`, defer field liveness checks to the unmentioned
+                    // fields below so `S { a: s.a, ..s }` can move `s.a` first without failing whole-`s` observe.
+                    if (kind(&mut c) == 1) && ((next_kind(&mut c) == 44) || (next_kind(&mut c) == close)) {
+                        bname := tok_text(&mut c, c.pos);
+                        bl := find_local(&mut c, bname);
+                        if (bl != 0) && (c.locals[bl - 1].param != 3) && (ty_kind(&mut c, base_type(&mut c, local_ty(&mut c, bl - 1))) == 8) {
+                            mark_local_used(&mut c, bl - 1);
+                            update_base = val(local_id(&mut c, bl - 1), local_ty(&mut c, bl - 1));
+                            update_local = true;
+                            advance(&mut c);
+                        } else {
+                            update_base = expr(&mut c, 0);
+                        }
+                    } else {
+                        update_base = expr(&mut c, 0);
+                    }
                     bty_u := base_type(&mut c, update_base.ty);
                     if (ty_kind(&mut c, bty_u) == 8) && (ty_arg(&mut c, bty_u) == d) {
                         uargs := type_args(&mut c, bty_u);
@@ -56353,12 +56378,12 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
         if needs_move && (c.raw == 0) {
             if drop_type(&mut c, base_ty) != 0 {
                 c.pos = update_at;
-                fail(&mut c, "cannot move fields out of a value that implements Drop in `with`");
+                fail(&mut c, "cannot move fields out of a value that implements Drop in `..base`");
             }
             ures := resource(&mut c, update_base.t);
             if (ures != 0) && (c.resources[ures - 1].via != 0) {
                 c.pos = update_at;
-                fail(&mut c, "`with` cannot move owned fields out of a borrowed record");
+                fail(&mut c, "`..base` cannot move owned fields out of a borrowed record");
             }
             uplace := place_of(&mut c, update_base.t);
             if uplace != 0 {
@@ -56370,18 +56395,28 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                         }
                     }
                     fty := field_type(&mut c, base_ty, k);
-                    if !given && affine(&mut c, fty) {
+                    if !given {
                         mp := member_place(&mut c, uplace, k, fty);
-                        if ownership::take(&mut c.check, mp) != 0 {
+                        if affine(&mut c, fty) {
+                            if ownership::take(&mut c.check, mp) != 0 {
+                                c.pos = update_at;
+                                pointer_conflict(&mut c, mp, "move", 0);
+                                borrow_context(&mut c, mp, "move");
+                                if c.diag_labels.len() == 0 {
+                                    move_context(&mut c, mp);
+                                }
+                                fail(&mut c, "move of unavailable or borrowed value");
+                            }
+                            record_move_at(&mut c, mp, update_at);
+                        } else if update_local && (ownership::read(&c.check, mp) != 0) {
                             c.pos = update_at;
-                            pointer_conflict(&mut c, mp, "move", 0);
-                            borrow_context(&mut c, mp, "move");
+                            pointer_conflict(&mut c, mp, "read", 0);
+                            borrow_context(&mut c, mp, "read");
                             if c.diag_labels.len() == 0 {
                                 move_context(&mut c, mp);
                             }
-                            fail(&mut c, "move of unavailable or borrowed value");
+                            fail(&mut c, "use of moved, borrowed or partially initialized value");
                         }
-                        record_move_at(&mut c, mp, update_at);
                     }
                 }
             }
@@ -56395,8 +56430,15 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                 if given {
                     fty := field_type(&mut c, base_ty, k);
                     if needs_drop(&mut c, fty) {
-                        old_v := field_load(&mut c, update_base.t, base_ty, k, 0);
-                        drop_slot_typed(&mut c, old_v, fty);
+                        mut still_live := true;
+                        if uplace != 0 {
+                            mp := member_place(&mut c, uplace, k, fty);
+                            still_live = ownership::status(&c.check, mp) == 1;
+                        }
+                        if still_live {
+                            old_v := field_load(&mut c, update_base.t, base_ty, k, 0);
+                            drop_slot_typed(&mut c, old_v, fty);
+                        }
                     }
                 }
             }
@@ -56458,6 +56500,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                 invoke(&mut c, "rt_free", one(update_base.t));
             }
         } else {
+            uplace := place_of(&mut c, update_base.t);
             for k in count {
                 mut given := false;
                 for i in seen.len() {
@@ -56469,6 +56512,18 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                     continue;
                 }
                 fty := field_type(&mut c, base_ty, k);
+                if update_local && (c.raw == 0) && (uplace != 0) {
+                    mp := member_place(&mut c, uplace, k, fty);
+                    if ownership::read(&c.check, mp) != 0 {
+                        c.pos = update_at;
+                        pointer_conflict(&mut c, mp, "read", 0);
+                        borrow_context(&mut c, mp, "read");
+                        if c.diag_labels.len() == 0 {
+                            move_context(&mut c, mp);
+                        }
+                        fail(&mut c, "use of moved, borrowed or partially initialized value");
+                    }
+                }
                 part := field_load(&mut c, update_base.t, base_ty, k, 0);
                 if affine(&mut c, fty) {
                     own(&mut c, part, fty);
@@ -62036,8 +62091,13 @@ fn capture_end(text: &[u8], from: u64) -> u64 {
     return 0;
 }
 fn virtual_expr(c: &mut C, offset: u64, text: &[u8]) -> Val {
-    // Expire outer-file dead borrows before switching c.file/c.pos to the virtual hole.
+    // Expire outer-file dead borrows before switching c.file/c.pos to the virtual hole,
+    // restricting liveness on the current f-string token to `[offset..end]` so borrows
+    // used only in earlier holes expire before later holes run.
+    next_tail := if c.file < 1000000 { offset } else { 0 };
+    old_tail := types::replace(&mut c.fstr_tail_start, next_tail);
     expire_locals(&mut c);
+    c.fstr_tail_start = old_tail;
     file := virtual_source(&mut c, "f-string hole", text);
     parent := hole_site(&c);
     source := if parent.offset != 0 { parent.source } else { c.file };
@@ -99989,6 +100049,7 @@ pub fn main() -> u64 {
         flit_tok: 0,
         flit_neg: 0,
         flit_texts: [][]u8(),
+        fstr_tail_start: 0,
         fexpr_start: 0,
         fexpr_end: 0,
         type_bounds: []u64(),
