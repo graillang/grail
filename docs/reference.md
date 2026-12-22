@@ -192,8 +192,10 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   by `T::default()` but `T { .. }` refuses it. `T { f: v, ..base }` is record update, not a
   defaulting mechanism (§4).
 - **Enums:**
-  - **Tagged enums:** `enum Event { Click((i32, i32)), Key(char), Quit }`. Each variant takes zero
-    or one payload type; pass a tuple or struct for multi-field payloads.
+  - **Tagged enums:** `enum Event { Click(i32, i32), Move { x: i32, y: i32 }, Key(char), Quit }`.
+    Variants may be unit, single-payload, multi-payload tuple (`Click(i32, i32)`), or named-field
+    struct variants (`Move { x: i32, y: i32 }`). All four forms work in construction, patterns,
+    `$derive(Eq, Ord, Hash, Clone, Debug, Error)`, `@for` reflection, and `.iface` files.
   - **Typed enums:** `enum Mode: u8 { Opaque = 0, Alpha = 1 }`. Stored as the named integer
     discriminant; `.u8()` reads the value; `Mode::from_u8(x) -> Mode?` checks whether an integer
     matches a declared discriminant (fieldless untyped enums also provide `from_u8`..`from_u64`
@@ -422,33 +424,46 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
 
 ### `match`, Exhaustiveness, and Patterns
 
-`match` is an expression and must be **exhaustive** (E0011). Guarded arms (`pat if cond => ...`)
-never count toward exhaustiveness.
+`match` is an expression and must be **exhaustive** (E0011). Exhaustiveness and unreachable-arm
+checking run across tuples, structs, nested variants, integer/`char` intervals (skipping UTF-16
+surrogates), slices, and fixed-length `[N]T` arrays, naming a concrete missing case when a match
+is incomplete. Guarded arms (`pat if cond => ...`) never count toward exhaustiveness.
 
-Supported pattern forms:
-- Wildcard `_` and variable binding `name` (a name always binds; it does not compare against a
-  constant of the same name).
-- Literals (integers, characters, `bool`, strings) and inclusive integer/char ranges (`0..=9`,
-  `'a'..='z'`).
-- Enum variants `Enum::Var(pat)` or shorthand `.Var(pat)` when the enum type is known, including
-  nested payload patterns (`.Wrap(.N(1..=9))`).
-- Struct patterns `Point { x, y }` (or `{ x, .. }`).
-- Typed union / error arms: `e: io::Error => ...`, `n: u64 => ...`, `other: error => ...`.
-  Use `_: Type` to handle a particular type without binding its value.
-- Or-patterns: `.Add(n) | .Sub(n) => n` (every alternative must bind the same name at the same
-  type; nested patterns inside `|` require separate arms).
-- Tuple destructuring inside `if Pat :=` / `while Pat :=` (`while Some((k, v)) := pairs.pop()`).
+One unified pattern grammar works across **every pattern position**: `match` arms (including
+`match (a, b)`), `if Pat := expr`, `while Pat := expr`, `Pat := expr else { ... }`, `for Pat in`,
+irrefutable `Pat := expr;`, and irrefutable function parameters (`fn sum((a, b): (u64, u64)) -> u64`).
+`return`, `break`, and `continue` are allowed directly as `match` arm bodies without braces.
 
-**Ownership in `match`:**
-- `match` inspects without taking up front; only the arm selected (after its guard passes) consumes
-  the value, and unbound parts drop at the arm's end. `_` leaves the value with its owner (so `_`
-  cannot discard a must-handle result or linear value, E6200/E6202).
+Supported pattern forms (nestable to arbitrary depth, including owned payloads):
+- Wildcard `_` and variable binding `name` / `mut name` (a bare name **always** binds; it never
+  matches a constant or user enum variant).
+- Literals (integers, characters, `bool`, strings, byte strings) and integer/`char` ranges:
+  inclusive (`0..=9`, `'a'..='z'`), half-open (`0..10`), and open-ended (`..0`, `..=9`, `10..`).
+- Enum variants `Enum::Var(...)` / `.Var(...)` (unit, tuple, or struct `{ x, y, .. }` variants),
+  plus built-in `Some(pat)` / `None` for `T?` and `Ok(pat)` / `Err(pat)` for `E!T` / `!T`.
+- Tuples `(a, b)` and structs `Point { x, y }` or shorthand `{ x, y, .. }` when the struct type
+  is known.
+- Slice and fixed-array patterns on `&[T]`, `&mut [T]`, `&[u8]`, and `[N]T`: `[]`, `[a, b]`,
+  `[first, ..rest]`, `[..init, last]`, and `[first, ..mid, last]`.
+- Whole-value binding `pat as whole` (e.g. `Some(n) as whole`; moving both `whole` and an owned
+  sub-binding is rejected).
+- Results and structural unions: results (`E!T` and `!T`) always match with `Ok(v)` / `Err(e)`
+  (and `Err(e: ErrorType)` / `Ok(v: T)` to distinguish union members or downcast `!T`). Bare type
+  patterns (`n: u64 => ...`, `_: string => ...`) apply only to structural unions (`A | B`).
+- Or-patterns: `.Add(n) | .Sub(n) => n`, including nested or-patterns (every alternative must
+  bind the same names at the same types).
+
+**Two-phase ownership in patterns:**
+- Every pattern tests all conditions first and binds or moves second: a miss in `match`, `if`,
+  `while`, `:= else`, or a failed guard leaves the value with its owner. Linear (`$linear`) and
+  must-handle (`E!T`, `!T`) obligations stay enforced on every path; `_` leaves a named owner in
+  place and cannot silently discard a must-handle result or linear value (E6200/E6202).
 - Matching through references uses no `ref` keyword:
-  - `match &x` (and `if Pat :=`/`while Pat :=`/`Pat := expr else` on `&x`) copies plain-value payloads
-    (numbers, `bool`, `char`, typed enums, raw pointers) and borrows other payloads shared.
-  - `match &mut x` (and `if Pat :=`/`while Pat :=`/`Pat := expr else` on `&mut x`) borrows **every** payload
-    and struct field exclusively (`&mut T`, plain values included), so `n.* += 1` updates in place.
-    Refined fields cannot be bound through `&mut`.
+  - `match &x` (and `if`/`while`/`:= else` on `&x`) copies concrete plain-value payloads (numbers,
+    `bool`, `char`, typed enums, raw pointers) and borrows non-scalar or generic `T` payloads shared.
+  - `match &mut x` borrows **every** payload and struct/tuple field exclusively (`&mut T`, plain
+    values included), with disjoint field borrows (`{ a, b } := &mut s`), so `a.* += 1` updates in
+    place. Refined fields cannot be bound through `&mut`.
 
 ### Loops, Labels, `defer`, and `errdefer`
 
@@ -808,9 +823,10 @@ fn main() {
   apply at erasure, not to typed results. Use `error("reason")` for a message without a typed
   payload. When the success type itself implements the interface, returning it succeeds;
   `return error(value);` explicitly fails.
-- **Catching:** match specific types before `other: error`. A concrete arm checks the full type,
-  including generic arguments, and does not cover the open remainder. By-value extraction moves
-  the payload out and releases its reporting text. `match &result` borrows instead. A wildcard
+- **Catching:** match `!T` with `Ok(v)` and `Err(...)`, placing specific downcasts
+  `Err(e: ParseError)` before `Err(other: error)` or `Err(_)`. A concrete downcast checks the full
+  type, including generic arguments, and does not cover the open remainder. By-value extraction
+  moves the payload out and releases its reporting text. `match &result` borrows instead. A wildcard
   cannot silently discard an unhandled failure. `?` cannot narrow `error` to a closed error set.
 
 - **Reporting:** `e.message()` returns an owned string. `e.traced()` attaches a stack trace
@@ -844,10 +860,10 @@ fn main() {
   `fn wrap<E, T>(x: T) -> E!T { x }` or `map_err`), injection, `?` propagation, conversion, and
   `match` resolve against each template parameter's role, so instantiating `E == T` (for example
   `u64!u64` or `string!string`) succeeds without changing semantics. Duplicate types within the
-  same partition (`(E | E)!T` or `E!(T | T)`) remain rejected. In concrete code where both sides
-  contain the same type (`u64!u64`), bare injection and bare `v: u64 =>` matching are rejected as
-  ambiguous; use explicit `Ok(value)` / `Err(value)` constructors and `Ok(v)` / `Err(e)` patterns
-  (including in `match`, `if Pat :=`, and `Pat := expr else`).
+  same partition (`(E | E)!T` or `E!(T | T)`) remain rejected. All results match with `Ok(v)` and `Err(e)` (or `Ok(v: T)` / `Err(e: E)` for union partitions),
+  including in `match`, `if Pat :=`, and `Pat := expr else`; bare type patterns on `E!T` / `!T`
+  are rejected. In concrete code where both sides contain the same type (`u64!u64`), bare injection
+  is rejected as ambiguous; construct with explicit `Ok(value)` / `Err(value)`.
 - `result.map_err(|e| convert(e))` consumes `E!T` and returns `U!T`. The `FnOnce(E) -> U`
   callback runs exactly once on failure and never on success. Both methods can forward a linear
   success value. The mapped result still needs handling, for example with `?`. For results with

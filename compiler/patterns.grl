@@ -884,8 +884,23 @@ fn wild_bytes() -> []u8 {
     return b;
 }
 
+fn row_all_wild(ma: &MArena, r: &[u64]) -> bool {
+    for i in r.len() {
+        if ma.nodes[r[i]].kind != MP_WILD {
+            return false;
+        }
+    }
+    return true;
+}
+
 pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], shapes: &[u64], depth: u64) -> UsefulResult {
-    if depth > 64 {
+    if row.len() == 0 {
+        if matrix.len() == 0 {
+            return UsefulResult { useful: true, witness: [][]u8() };
+        }
+        return no_witness();
+    }
+    if depth > 256 {
         // Conservative fuel guard against pathological deeply-nested recursive matches.
         mut w := [][]u8();
         for _ in row.len() {
@@ -893,13 +908,12 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
         }
         return UsefulResult { useful: true, witness: w };
     }
-    if row.len() == 0 {
-        if matrix.len() == 0 {
-            return UsefulResult { useful: true, witness: [][]u8() };
-        }
-        return no_witness();
-    }
     flat := expand_matrix_heads(ma, matrix);
+    for i in flat.len() {
+        if row_all_wild(ma, &flat[i]) {
+            return no_witness();
+        }
+    }
     p0 := &ma.nodes[row[0]];
     sh0 := shapes[0];
     shape := &sa.shapes[sh0];
@@ -1135,6 +1149,23 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
     // 8. Query head is MP_WILD: branch on domain shape!
     // (a) Single-constructor products (tuple / struct): always complete!
     if (shape.kind == SHAPE_TUPLE) || (shape.kind == SHAPE_STRUCT) {
+        mut any_ctor := false;
+        for i in flat.len() {
+            if ma.nodes[flat[i][0]].kind == MP_CTOR {
+                any_ctor = true;
+                break;
+            }
+        }
+        if !any_ctor {
+            dmat := default_matrix(ma, &flat);
+            sub_row := tail_row(row);
+            sub_shapes := tail_row(shapes);
+            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+            if !res.useful {
+                return no_witness();
+            }
+            return with_witness(wild_bytes(), &res.witness);
+        }
         arity := shape.kids.len();
         sub_mat := specialize_ctor(ma, &flat, 0, arity);
         w := wilds(ma, arity);
