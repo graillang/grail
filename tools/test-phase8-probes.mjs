@@ -1,6 +1,6 @@
 // Phase 8 library & surface acceptance harness (docs/design/design-completion.md L252-L261).
-// Tests 11 target Phase 8 capabilities. Pre-Phase 8 runs report pass count and assert
-// 0 compiler crashes; pass `--strict` to require all 11/11 pass (Phase 8 closeout).
+// Tests 14 target Phase 8 capabilities. Pre-Phase 8 runs report pass count and assert
+// 0 compiler crashes; pass `--strict` to require all 14/14 pass (Phase 8 closeout).
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,7 +22,7 @@ try {
     writeFileSync(file, p.src);
     const args = p.mode === 'test'
       ? ['test', file]
-      : p.mode === 'check'
+      : (p.mode === 'check' || p.mode === 'reject')
         ? ['check', '--no-cache', file]
         : ['run', '--no-cache', file];
     const r = spawnSync(compiler, args, { encoding: 'utf8', timeout: 30_000 });
@@ -31,7 +31,10 @@ try {
     if (r.signal || (r.status !== 0 && r.status !== 1)) {
       crashes++;
       failures.push(`${p.id} [${p.req}]: CRASH status=${r.status} signal=${r.signal}`);
-    } else if (r.status === 0 && (p.mode !== 'run' || out === p.stdout)) {
+    } else if (p.mode === 'reject' && r.status === 1) {
+      passed++;
+      console.log(`  PASS  ${p.id} (${p.req}): ${p.title}`);
+    } else if (p.mode !== 'reject' && r.status === 0 && (p.mode !== 'run' || out === p.stdout)) {
       passed++;
       console.log(`  PASS  ${p.id} (${p.req}): ${p.title}`);
     } else {

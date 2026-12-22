@@ -1304,7 +1304,7 @@ def is_obviously_text_expr(arg_toks: List[Tok], text_vars: Set[str]) -> bool:
     return False
 
 
-def collect_local_types(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None, fn_ret_str: Optional[Set[str]] = None, fn_ret_vec_of_slice: Optional[Set[str]] = None) -> Tuple[Dict[str, str], Set[str], Set[str], Set[str]]:
+def collect_local_types(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None, fn_ret_str: Optional[Set[str]] = None, fn_ret_vec_of_slice: Optional[Set[str]] = None, field_types: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, str], Set[str], Set[str], Set[str]]:
     """
     Lightweight per-file / function scan of parameter & typed local annotations to guide:
       - S7: slice vs &str vs owned `.copy()`
@@ -1327,7 +1327,7 @@ def collect_local_types(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None
                 # Check predecessor isn't `.` or struct literal field?
                 # Even if struct field, wait: we want `name: &...` in params and `x: Type = ...`
                 p = prev_sig(toks, i - 1)
-                if p < 0 or toks[p].text in ("(", ",", "mut", ";", "{", "}"):
+                if p < 0 or toks[p].text in ("(", ",", "mut", "pub", ";", "{", "}"):
                     name = toks[i].text
                     ts = next_sig(toks, c + 1)
                     te = consume_type_span(toks, ts)
@@ -1411,13 +1411,14 @@ def collect_local_types(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None
                         else:
                             slice_vars.add(toks[elem_tok].text)
                     else:
-                        mit = re.match(r'^&?(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)$', it_txt)
+                        mit = re.match(r'^&?(?:mut\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)$', it_txt)
                         if mit:
                             it_var = mit.group(1)
                             if it_var in vec_of_slice_vars:
                                 slice_vars.add(toks[elem_tok].text)
-                            elif it_var in var_types:
-                                m_elem = re.match(r'^(?:&(?:[a-z]+\s+)?(?:mut\s+)?)?\[\]\s*(.+)$|^&(?:[a-z]+\s+)?(?:mut\s+)?\[([^\]]+)\]$', var_types[it_var])
+                            elif it_var in var_types or (field_types and it_var in field_types):
+                                _it_ty = var_types.get(it_var) or (field_types.get(it_var, "") if field_types else "")
+                                m_elem = re.match(r'^(?:&(?:[a-z]+\s+)?(?:mut\s+)?)?\[\]\s*(.+)$|^&(?:[a-z]+\s+)?(?:mut\s+)?\[([^\]]+)\]$', _it_ty)
                                 if m_elem:
                                     ety = (m_elem.group(1) or m_elem.group(2) or "").strip()
                                     if ety:
@@ -1427,7 +1428,7 @@ def collect_local_types(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None
 
 
 
-def collect_fn_scopes(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None, fn_ret_str: Optional[Set[str]] = None, fn_ret_vec_of_slice: Optional[Set[str]] = None) -> List[Tuple[int, int, Dict[str, str], Set[str], Set[str]]]:
+def collect_fn_scopes(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None, fn_ret_str: Optional[Set[str]] = None, fn_ret_vec_of_slice: Optional[Set[str]] = None, field_types: Optional[Dict[str, str]] = None) -> List[Tuple[int, int, Dict[str, str], Set[str], Set[str]]]:
     """Per-function (body_start, body_end, var_types, slice_vars, str_vars) scopes."""
     scopes: List[Tuple[int, int, Dict[str, str], Set[str], Set[str]]] = []
     n = len(toks)
@@ -1450,7 +1451,7 @@ def collect_fn_scopes(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None, 
                     if bi < n and toks[bi].text == "{":
                         be = find_matching(toks, bi, "{", "}")
                         if be != -1:
-                            vt, sv, stv, _ = collect_local_types(toks[lp:be + 1], fn_ret_slice, fn_ret_str, fn_ret_vec_of_slice)
+                            vt, sv, stv, _ = collect_local_types(toks[lp:be + 1], fn_ret_slice, fn_ret_str, fn_ret_vec_of_slice, field_types)
                             scopes.append((bi, be, vt, sv, stv))
         fi += 1
     return scopes
@@ -1551,7 +1552,7 @@ def pass_s7_copy_text(toks: List[Tok], proj_ret_slice: Optional[Set[str]] = None
     has_user_fn_text = bool(re.search(r"\bfn\s+text\s*[(<]", _full_src_s7))
     # Track per-function local annotations accurately by walking function scopes!
     g_var_types, g_slice_vars, g_str_vars, _ = collect_local_types(toks, fn_ret_slice, fn_ret_str, fn_ret_vec_of_slice)
-    fn_scopes = collect_fn_scopes(toks, fn_ret_slice, fn_ret_str, fn_ret_vec_of_slice)
+    fn_scopes = collect_fn_scopes(toks, fn_ret_slice, fn_ret_str, fn_ret_vec_of_slice, g_var_types)
     user_text_types: Set[str] = set()
     user_copy_types: Set[str] = set()
     for ki in range(len(toks)):

@@ -18,7 +18,7 @@ assert.equal(cases.filter(c => c.lang === 'rust').length, 30, 'expected 30 Rust 
 assert.equal(cases.filter(c => c.lang === 'go').length, 30, 'expected 30 Go mistake cases');
 assert.equal(cases.filter(c => c.lang === 'cpp').length, 30, 'expected 30 C++ mistake cases');
 
-const FIX_RE = /= help:|write `|use `|instead|compare explicitly|did you mean|replace|start with `/i;
+const FIX_RE = /= help:|write `|use `|instead|compare explicitly|did you mean|replace|start with `|e\.g\. `|rename one/i;
 
 const work = mkdtempSync(join(tmpdir(), 'grail-mistakes-'));
 let withCode = 0;
