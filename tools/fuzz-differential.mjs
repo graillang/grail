@@ -32,6 +32,9 @@ function parseArgs(argv) {
     keepFailures: null,
     jsonOut: null,
     requireCode: true,
+    batch: 1,
+    startIndex: 0,
+    progress: 0,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -45,6 +48,9 @@ function parseArgs(argv) {
     else if (a === '--keep-failures') opts.keepFailures = resolve(argv[++i]);
     else if (a === '--json') opts.jsonOut = resolve(argv[++i]);
     else if (a === '--no-require-code') opts.requireCode = false;
+    else if (a === '--batch') opts.batch = Math.max(1, Number(argv[++i]));
+    else if (a === '--start-index') opts.startIndex = Math.max(0, Number(argv[++i]));
+    else if (a === '--progress') opts.progress = Math.max(0, Number(argv[++i]));
     else {
       console.error(`unknown argument: ${a}`);
       process.exit(2);
@@ -1088,6 +1094,111 @@ async function testValidProgram(grail, prog, idx, opts, scratchRoot) {
   }
 }
 
+
+function rewriteCaseAsModule(prog, caseId) {
+  const modName = `c_${caseId}`;
+  const helperName = `h_${caseId}`;
+  const outFiles = {};
+  let mainSrc = prog.files['main.grl'];
+  if (prog.files['helper.grl']) {
+    outFiles[`${helperName}.grl`] = prog.files['helper.grl'].replace(/^module\s+helper\s*;/m, `module ${helperName};`);
+    mainSrc = mainSrc
+      .replace(/^use\s+helper\s*;/m, `use ${helperName};`)
+      .replace(/\bhelper::/g, `${helperName}::`);
+  }
+  mainSrc = mainSrc.replace(/\bfn\s+main\s*\(\s*\)/, 'pub fn run()');
+  outFiles[`${modName}.grl`] = `module ${modName};\n${mainSrc}`;
+  return { modName, outFiles };
+}
+
+async function testValidBatch(grail, indices, opts, scratchRoot, batchId) {
+  const progs = indices.map(idx => ({ idx, prog: generateValid(opts.seed, idx) }));
+  const dir = join(scratchRoot, `batch_${batchId}`);
+  mkdirSync(dir, { recursive: true });
+  const uses = [];
+  const calls = [];
+  for (const { idx, prog } of progs) {
+    const { modName, outFiles } = rewriteCaseAsModule(prog, idx);
+    for (const [fname, content] of Object.entries(outFiles)) {
+      writeFileSync(join(dir, fname), content);
+    }
+    uses.push(`use ${modName};`);
+    calls.push(`    println("===CASE ${idx}===");`);
+    calls.push(`    ${modName}::run();`);
+  }
+  const mainFile = join(dir, 'main.grl');
+  writeFileSync(mainFile, `${uses.join('\n')}\n\nfn main() {\n${calls.join('\n')}\n}\n`);
+  const envCold = { GRAIL_CACHE_DIR: join(dir, 'cache_cold') };
+  const envWarm = { GRAIL_CACHE_DIR: join(dir, 'cache_warm') };
+  const modArgs = ['--module-root', dir];
+
+  let batchOk = true;
+  try {
+    const chk = await runCmd(grail, ['check', ...modArgs, mainFile], { cwd: dir, env: envCold, timeout: 120_000 });
+    if (chk.code !== 0 || isCrash(chk)) batchOk = false;
+
+    let coldOut = null;
+    if (batchOk) {
+      const binCold = join(dir, 'prog_cold');
+      const bCold = await runCmd(grail, ['build', ...modArgs, mainFile, '-o', binCold], { cwd: dir, env: envCold, timeout: 120_000 });
+      if (bCold.code !== 0 || isCrash(bCold)) batchOk = false;
+      else {
+        const rCold = await runCmd(binCold, [], { cwd: dir, timeout: 60_000 });
+        if (rCold.code !== 0 || isCrash(rCold)) batchOk = false;
+        else coldOut = rCold.stdout;
+      }
+    }
+
+    if (batchOk) {
+      const binWarm = join(dir, 'prog_warm');
+      const bWarm = await runCmd(grail, ['build', '--cache', ...modArgs, mainFile, '-o', binWarm], { cwd: dir, env: envWarm, timeout: 120_000 });
+      const bWarm2 = bWarm.code === 0 ? await runCmd(grail, ['build', '--cache', ...modArgs, mainFile, '-o', binWarm], { cwd: dir, env: envWarm, timeout: 120_000 }) : bWarm;
+      if (bWarm2.code !== 0 || isCrash(bWarm2)) batchOk = false;
+      else {
+        const rWarm = await runCmd(binWarm, [], { cwd: dir, timeout: 60_000 });
+        if (rWarm.code !== 0 || isCrash(rWarm) || rWarm.stdout !== coldOut) batchOk = false;
+      }
+    }
+
+    if (batchOk) {
+      const rInterp = await runCmd(grail, ['run', '--check', ...modArgs, mainFile], { cwd: dir, env: envCold, timeout: 120_000 });
+      if (rInterp.code !== 0 || isCrash(rInterp) || rInterp.stdout !== coldOut) batchOk = false;
+    }
+
+    if (batchOk && opts.modes === 'all') {
+      const binRel = join(dir, 'prog_rel');
+      const bRel = await runCmd(grail, ['build', '--release', ...modArgs, mainFile, '-o', binRel], { cwd: dir, env: envCold, timeout: 180_000 });
+      if (bRel.code !== 0 || isCrash(bRel)) batchOk = false;
+      else {
+        const rRel = await runCmd(binRel, [], { cwd: dir, timeout: 60_000 });
+        if (rRel.code !== 0 || isCrash(rRel) || rRel.stdout !== coldOut) batchOk = false;
+      }
+    }
+
+    if (batchOk && opts.modes === 'all') {
+      const ifaceDir = join(dir, 'ifaces');
+      mkdirSync(ifaceDir, { recursive: true });
+      const emitIf = await runCmd(grail, ['check', '--interface', ifaceDir, ...modArgs, mainFile], { cwd: dir, env: envCold, timeout: 120_000 });
+      const verIf = emitIf.code === 0 ? await runCmd(grail, ['check', '--interface', ifaceDir, '--verify', ...modArgs, mainFile], { cwd: dir, env: envCold, timeout: 120_000 }) : emitIf;
+      if (emitIf.code !== 0 || verIf.code !== 0 || isCrash(emitIf) || isCrash(verIf)) batchOk = false;
+    }
+
+    if (batchOk) {
+      return progs.map(({ prog }) => ({ ok: true, family: prog.family, multiMod: prog.multiMod }));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Fallback: bisect/run each case individually to isolate the exact failing program(s)
+  console.error(`[batch ${batchId}] fallback to single-case isolation`);
+  const isolated = [];
+  for (const { idx, prog } of progs) {
+    isolated.push(await testValidProgram(grail, prog, idx, opts, scratchRoot));
+  }
+  return isolated;
+}
+
 async function testInvalidProgram(grail, prog, idx, opts, scratchRoot) {
   const dir = join(scratchRoot, `inv_${idx}`);
   mkdirSync(dir, { recursive: true });
@@ -1150,17 +1261,50 @@ async function main() {
       else if (half === 'invalid') invalidIndices = [idx];
       else throw new Error(`bad --only value: ${opts.only}`);
     } else {
-      validIndices = Array.from({ length: opts.count }, (_, i) => i);
-      invalidIndices = Array.from({ length: opts.invalid }, (_, i) => i);
+      validIndices = Array.from({ length: opts.count }, (_, i) => opts.startIndex + i);
+      invalidIndices = Array.from({ length: opts.invalid }, (_, i) => opts.startIndex + i);
     }
 
-    const validRes = await runPool(validIndices, opts.jobs, idx => {
-      const prog = generateValid(opts.seed, idx);
-      return testValidProgram(grail, prog, idx, opts, scratchRoot);
-    });
-    const invalidRes = await runPool(invalidIndices, opts.jobs, idx => {
+    let validDone = 0;
+    let validRes;
+    if (opts.batch > 1 && validIndices.length > 0) {
+      const chunks = [];
+      for (let i = 0; i < validIndices.length; i += opts.batch) {
+        chunks.push(validIndices.slice(i, i + opts.batch));
+      }
+      const chunkRes = await runPool(chunks, opts.jobs, async (chunk, ci) => {
+        const res = await testValidBatch(grail, chunk, opts, scratchRoot, ci);
+        validDone += chunk.length;
+        if (opts.progress > 0 && (validDone % opts.progress < chunk.length || validDone === validIndices.length)) {
+          const dt = ((Date.now() - t0) / 1000).toFixed(1);
+          console.error(`[progress] valid ${validDone}/${validIndices.length} (${(validDone / Math.max(0.1, (Date.now() - t0) / 1000)).toFixed(1)}/s, ${dt}s)`);
+        }
+        return res;
+      });
+      validRes = chunkRes.flat();
+    } else {
+      validRes = await runPool(validIndices, opts.jobs, async idx => {
+        const prog = generateValid(opts.seed, idx);
+        const r = await testValidProgram(grail, prog, idx, opts, scratchRoot);
+        validDone++;
+        if (opts.progress > 0 && (validDone % opts.progress === 0 || validDone === validIndices.length)) {
+          const dt = ((Date.now() - t0) / 1000).toFixed(1);
+          console.error(`[progress] valid ${validDone}/${validIndices.length} (${(validDone / Math.max(0.1, (Date.now() - t0) / 1000)).toFixed(1)}/s, ${dt}s)`);
+        }
+        return r;
+      });
+    }
+
+    let invalidDone = 0;
+    const invalidRes = await runPool(invalidIndices, opts.jobs, async idx => {
       const prog = generateInvalid(opts.seed, idx);
-      return testInvalidProgram(grail, prog, idx, opts, scratchRoot);
+      const r = await testInvalidProgram(grail, prog, idx, opts, scratchRoot);
+      invalidDone++;
+      if (opts.progress > 0 && (invalidDone % opts.progress === 0 || invalidDone === invalidIndices.length)) {
+        const dt = ((Date.now() - t0) / 1000).toFixed(1);
+        console.error(`[progress] invalid ${invalidDone}/${invalidIndices.length} (${dt}s)`);
+      }
+      return r;
     });
 
     const validPassed = validRes.filter(r => r.ok).length;
