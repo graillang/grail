@@ -78,7 +78,7 @@ use helper;
 
 pub fn main() -> u64 {
     a := util::SCALE;
-    println(util::twice(a) + helper::bump(a));
+    println(f"{util::twice(a) + helper::bump(a)}");
     return 0;
 }
 `;
@@ -964,7 +964,7 @@ const richFunctions = count => {
 fn mk${i}(a: u64, b: u64) -> Rec${i} {
     return Rec${i} { a: a, b: b, name: "r${i}" };
 }
-pub fn work${i}(v: &[]u64, k: u64) -> u64 {
+pub fn work${i}(v: &[u64], k: u64) -> u64 {
     mut total := 0;
     for i in v.len() {
         x := v[i];
@@ -990,7 +990,7 @@ function richProject(count) {
   writeFileSync(join(project, 'src/rich.grl'), richFunctions(count));
   writeFileSync(
     join(project, 'src/main.grl'),
-    `use rich;\n\npub fn main() -> u64 {\n    v := []u64[1, 2, 3, 4];\n    println(rich::work5(&v, 5) + rich::work9(&v, 9) + rich::work${count - 1}(&v, 3));\n    return 0;\n}\n`,
+    `use rich;\n\npub fn main() -> u64 {\n    v := []u64[1, 2, 3, 4];\n    println(f"{rich::work5(&v, 5) + rich::work9(&v, 9) + rich::work${count - 1}(&v, 3)}");\n    return 0;\n}\n`,
   );
 }
 function proveIndependentUnits(count) {
@@ -1028,9 +1028,9 @@ function proveIndependentUnits(count) {
   };
   const cases = [];
   // The line count stays, the label count does not: one more branch in an early body.
-  cases.push(edited('an edit that keeps the line count', 'pub fn work5(v: &[]u64, k: u64) -> u64 {\n    mut total := 0;', 'pub fn work5(v: &[]u64, k: u64) -> u64 {\n    mut total := 0; if k > 100 { total = 1; }'));
+  cases.push(edited('an edit that keeps the line count', 'pub fn work5(v: &[u64], k: u64) -> u64 {\n    mut total := 0;', 'pub fn work5(v: &[u64], k: u64) -> u64 {\n    mut total := 0; if k > 100 { total = 1; }'));
   // Three more lines and a loop: every later body starts three lines further down.
-  cases.push(edited('an edit that adds lines', 'pub fn work9(v: &[]u64, k: u64) -> u64 {\n    mut total := 0;', 'pub fn work9(v: &[]u64, k: u64) -> u64 {\n    mut total := 0;\n    mut extra := k;\n    while extra > 10 {\n        extra = extra / 2;\n    }\n    total = total.wrap_add(extra);'));
+  cases.push(edited('an edit that adds lines', 'pub fn work9(v: &[u64], k: u64) -> u64 {\n    mut total := 0;', 'pub fn work9(v: &[u64], k: u64) -> u64 {\n    mut total := 0;\n    mut extra := k;\n    while extra > 10 {\n        extra = extra / 2;\n    }\n    total = total.wrap_add(extra);'));
   // And the lines go away again: the bodies after it move back up.
   cases.push(edited('an edit that removes lines', '    mut extra := k;\n    while extra > 10 {\n        extra = extra / 2;\n    }\n    total = total.wrap_add(extra);', '    total = total.wrap_add(k);'));
   write(3);
@@ -1062,7 +1062,7 @@ function proveRegistrations() {
   rmSync(store, { recursive: true, force: true });
   write(3);
   writeFileSync(join(project, 'src/shared.grl'), sharedSource('same(x, 1)'));
-  writeFileSync(join(project, 'src/main.grl'), 'use shared;\n\npub fn main() -> u64 {\n    println(shared::first(3) + shared::second(4));\n    return 0;\n}\n');
+  writeFileSync(join(project, 'src/main.grl'), 'use shared;\n\npub fn main() -> u64 {\n    println(f"{shared::first(3) + shared::second(4)}");\n    return 0;\n}\n');
   const cold = build(['--cache', '-o', output]);
   assert.equal(cold.status, 0, `the cold build failed\n${cold.output}`);
   assert.equal(run(output), '7', 'the cold build prints the wrong answer');
@@ -1163,7 +1163,7 @@ function proveCheck() {
   mod('a', 'x + 1');
   mod('b', 'x + 2');
   mod('c', 'a::fa(x) + 3', 'use a;\n');
-  writeFileSync(join(dir, 'src/main.grl'), 'use a;\nuse b;\nuse c;\n\nfn main() {\n    println(a::fa(1) + b::fb(2) + c::fc(3));\n}\n');
+  writeFileSync(join(dir, 'src/main.grl'), 'use a;\nuse b;\nuse c;\n\nfn main() {\n    println(f"{a::fa(1) + b::fb(2) + c::fc(3)}");\n}\n');
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
   const check = () => {
     const r = spawnSync(compiler, ['check', '--cache'], { cwd: dir, encoding: 'utf8', env, timeout: 900_000 });
@@ -1203,14 +1203,14 @@ function proveCheck() {
   // An error in a module nothing else reads leaves every other module checked.
   mod('a', 'x + 1');
   mod('b', 'x + 2');
-  writeFileSync(join(dir, 'src/main.grl'), 'use a;\nuse c;\n\nfn main() {\n    println(a::fa(1) + c::fc(3) + true);\n}\n');
+  writeFileSync(join(dir, 'src/main.grl'), 'use a;\nuse c;\n\nfn main() {\n    println(f"{a::fa(1) + c::fc(3) + true}");\n}\n');
   const leaf = check();
   assert.equal(leaf.status, 1, `an error in main fails the check\n${leaf.out}`);
   assert.doesNotMatch(leaf.out, /not checked/, `nothing reads main\n${leaf.out}`);
   // A build after checks finds only check units - registrations, no text - and compiles every body,
   // as a cold build does (cargo's metadata against its rlib); a check after that build reuses the
   // build's full units.
-  writeFileSync(join(dir, 'src/main.grl'), 'use a;\nuse b;\nuse c;\n\nfn main() {\n    println(a::fa(1) + b::fb(2) + c::fc(3));\n}\n');
+  writeFileSync(join(dir, 'src/main.grl'), 'use a;\nuse b;\nuse c;\n\nfn main() {\n    println(f"{a::fa(1) + b::fb(2) + c::fc(3)}");\n}\n');
   const built = spawnSync(compiler, ['build', '--cache'], { cwd: dir, encoding: 'utf8', env, timeout: 900_000 });
   assert.equal(built.status, 0, `the build after the checks failed\n${built.stdout}${built.stderr}`);
   const bodies = sum(unitLines(`${built.stdout}${built.stderr}`));
@@ -1235,7 +1235,7 @@ function proveAdapter() {
   writeFileSync(join(dir, 'grail.toml'), '[package]\nname = "adapt"\nversion = "0.1.0"\n');
   const lib = other => `module adapt;\n\nstruct Pair {\n    a: u64,\n    b: u64\n}\nfn work(scope: &Scope) -> u64 {\n    handle := scope.spawn(|| -> Pair Pair { a: 15, b: 25 });\n    p := handle.join();\n    return p.a + p.b;\n}\npub fn run() -> u64 {\n    return task_scope(work);\n}\npub fn other() -> u64 {\n    return ${other};\n}\n`;
   writeFileSync(join(dir, 'src/adapt.grl'), lib('1'));
-  writeFileSync(join(dir, 'src/main.grl'), 'use adapt;\n\nfn main() {\n    println(adapt::run() + adapt::other());\n}\n');
+  writeFileSync(join(dir, 'src/main.grl'), 'use adapt;\n\nfn main() {\n    println(f"{adapt::run() + adapt::other()}");\n}\n');
   const env = { ...process.env, GRAIL_CACHE_DIR: join(dir, 'store') };
   const buildIt = () => spawnSync(compiler, ['build', '--cache', '-o', 'target/adapt'], { cwd: dir, encoding: 'utf8', env, timeout: 900_000 });
   const cold = buildIt();
@@ -1275,7 +1275,7 @@ function proveGc() {
     return `module work;\n\n${fns.join('\n')}`;
   };
   writeFileSync(join(dir, 'src/work.grl'), lib(0));
-  writeFileSync(join(dir, 'src/main.grl'), 'use work;\n\nfn main() {\n    println(work::f7(500) + work::f3(9));\n}\n');
+  writeFileSync(join(dir, 'src/main.grl'), 'use work;\n\nfn main() {\n    println(f"{work::f7(500) + work::f3(9)}");\n}\n');
   const store = join(dir, 'store');
   const buildIt = env => spawnSync(compiler, ['build', '--cache', '-o', 'target/gc'], { cwd: dir, encoding: 'utf8', env: { ...process.env, GRAIL_CACHE_DIR: store, ...env }, timeout: 900_000 });
   const cold = buildIt({ GRAIL_CACHE_GC_EVERY: '0' });
@@ -1412,8 +1412,8 @@ fn fb() -> u64 {
 }
 ${extra}
 fn main() -> u64 {
-    println(A);
-    println(B);
+    println(f"{A}");
+    println(f"{B}");
     return 0;
 }
 `;
@@ -1447,7 +1447,7 @@ function proveCheckNeedsNoCc() {
   writeFileSync(join(dir, 'bin', 'cc'), '#!/bin/sh\necho "cc was called" >&2\nexit 1\n', { mode: 0o755 });
   const env = { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` };
   const good = join(dir, 'good.grl');
-  writeFileSync(good, 'static T: []u64 = @t();\nfn t() -> []u64 {\n    return []u64[1, 2, 3];\n}\nfn main() -> u64 {\n    println(T.len());\n    return 0;\n}\n');
+  writeFileSync(good, 'static T: []u64 = @t();\nfn t() -> []u64 {\n    return []u64[1, 2, 3];\n}\nfn main() -> u64 {\n    println(f"{T.len()}");\n    return 0;\n}\n');
   const checked = spawnSync(compiler, ['check', good], { cwd: dir, encoding: 'utf8', env, timeout: 600_000 });
   assert.equal(checked.status, 0, `grail check with no working cc: ${checked.stdout}${checked.stderr}`);
   assert.ok(!`${checked.stdout}${checked.stderr}`.includes('cc was called'), 'grail check called cc');

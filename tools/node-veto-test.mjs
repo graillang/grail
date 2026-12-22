@@ -233,12 +233,12 @@ pub fn mk() -> V { V { v: 4 } }
 `;
 const MAIN = `use a;
 fn main() {
-    println(a::f(1));
-    println(a::g());
-    println(a::ev(4));
-    println(a::h());
-    println(a::cfg());
-    println(a::mk().get());
+    println(f"{a::f(1)}");
+    println(f"{a::g()}");
+    println(f"{a::ev(4)}");
+    println(f"{a::h()}");
+    println(f"{a::cfg()}");
+    println(f"{a::mk().get()}");
 }
 `;
 const base = { 'a.grl': A, 'main.grl': MAIN };

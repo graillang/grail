@@ -71,23 +71,23 @@ function expectParityRun(name, src, expectedStdout, { checkInterp = false, relea
 
 try {
   // === 1. Strict bool across every expression & statement context ===
-  expectReject('bool-local', 'fn main() { x: u64 = true; println(x); }\n', 'expected `u64`, found `bool`');
-  expectReject('bool-assign', 'fn main() { mut x: u64 = 0; x = true; println(x); }\n', 'expected `u64`, found `bool`');
-  expectReject('bool-arg', 'fn f(x: u64) -> u64 { x }\nfn main() { println(f(true)); }\n', 'expected `u64`, found `bool`');
-  expectReject('bool-ret', 'fn f() -> u64 { return true; }\nfn main() { println(f()); }\n', 'expected `u64`, found `bool`');
-  expectReject('bool-and-rt', 'fn main() { if 1 && 2 { println(1); } }\n', '&& and || need bool operands');
-  expectReject('bool-and-ct', 'const X: bool = 1 && 2;\nfn main() { println(X); }\n', 'need bool');
+  expectReject('bool-local', 'fn main() { x: u64 = true; println(f"{x}"); }\n', 'expected `u64`, found `bool`');
+  expectReject('bool-assign', 'fn main() { mut x: u64 = 0; x = true; println(f"{x}"); }\n', 'expected `u64`, found `bool`');
+  expectReject('bool-arg', 'fn f(x: u64) -> u64 { x }\nfn main() { println(f"{f(true)}"); }\n', 'expected `u64`, found `bool`');
+  expectReject('bool-ret', 'fn f() -> u64 { return true; }\nfn main() { println(f"{f()}"); }\n', 'expected `u64`, found `bool`');
+  expectReject('bool-and-rt', 'fn main() { if 1 && 2 { println(f"{1}"); } }\n', '&& and || need bool operands');
+  expectReject('bool-and-ct', 'const X: bool = 1 && 2;\nfn main() { println(f"{X}"); }\n', 'need bool');
   expectReject('bool-assert', 'fn main() { assert(1); }\n', 'a condition must be a bool');
-  expectReject('bool-guard', 'fn main() { match 1 { x if x => println(x), _ => {} } }\n', 'match guard must be a bool');
-  expectReject('bool-for', 'fn main() { for i in true { println(i); } }\n', 'expected `u64`, found `bool`');
+  expectReject('bool-guard', 'fn main() { match 1 { x if x => println(f"{x}"), _ => {} } }\n', 'match guard must be a bool');
+  expectReject('bool-for', 'fn main() { for i in true { println(f"{i}"); } }\n', 'expected `u64`, found `bool`');
 
   // === 2. CTFE vs Runtime expression parity (**, -a**b, short-circuit &&/||, << shifts, float statics) ===
-  expectReject('pow-ambig-rt', 'fn main() { x: i64 = -2 ** 2; println(x); }\n', 'ambiguous unary `-` before `**`');
-  expectReject('pow-ambig-ct', 'const X: i64 = -2 ** 2;\nfn main() { println(X); }\n', 'ambiguous unary `-` before `**`');
+  expectReject('pow-removed-rt', 'fn main() { x: i64 = -2 ** 2; println(f"{x}"); }\n', 'the `**` operator was removed');
+  expectReject('pow-removed-ct', 'const X: i64 = -2 ** 2;\nfn main() { println(f"{X}"); }\n', 'the `**` operator was removed');
   expectParityRun('ctfe-rt-parity', `
-const P1: u64 = 2 ** 3 ** 2;
-const P2: i64 = (-2) ** 3;
-const P3: i64 = -(2 ** 2);
+const P1: u64 = 2.pow(3.pow(2).u32());
+const P2: i64 = (-2).pow(3);
+const P3: i64 = -(2.pow(2));
 const SC1: bool = false && (1 / 0 == 0);
 const SC2: bool = true || (1 / 0 == 0);
 const SH1: u8 = 1u8 << 7;
@@ -100,27 +100,27 @@ fn main() {
     rt_sc1 := false && (1 / z == 0);
     rt_sc2 := true || (1 / z == 0);
     s8: u8 = 1u8 << 7;
-    assert(P1 == a ** b ** c);
-    assert(P2 == d ** e);
-    assert(P3 == -(f ** 2));
+    assert(P1 == a.pow(b.pow(c.u32()).u32()));
+    assert(P2 == d.pow(e.u32()));
+    assert(P3 == -(f.pow(2)));
     assert(SC1 == rt_sc1);
     assert(SC2 == rt_sc2);
     assert(SH1 == s8);
-    println("{} {} {} {} {} {}", P1, P2, P3, s8.u64(), SF32, SF64);
+    println(f"{P1} {P2} {P3} {s8.u64()} {SF32} {SF64}");
 }
 `, '512 -8 -4 128 1.5 2.25\n', { checkInterp: true, releaseCheck: true });
 
   // === 3. Contract & refinement uniformity across free fn, method, generic, indirect, and flags ===
-  expectReject('strict-free-const', 'fn f(n: u64 requires n > 0) -> u64 { n }\nfn main() { println(f(0)); }\n', 'refinement', ['--strict-refinements']);
-  expectReject('strict-free-dyn', 'fn f(n: u64 requires n > 0) -> u64 { n }\nfn call(n: u64) -> u64 { f(n) }\nfn main() { println(call(1)); }\n', 'refinement', ['--strict-refinements']);
-  expectReject('strict-method-const', 'struct S { v: u64 }\nimpl S { fn check(&self, n: u64 requires n > 0) -> u64 { self.v + n } }\nfn main() { s := S { v: 1 }; println(s.check(0)); }\n', 'refinement', ['--strict-refinements']);
-  expectReject('strict-method-dyn', 'struct S { v: u64 }\nimpl S { fn check(&self, n: u64 requires n > 0) -> u64 { self.v + n } }\nfn call(s: &S, n: u64) -> u64 { s.check(n) }\nfn main() { s := S { v: 1 }; println(call(&s, 1)); }\n', 'refinement', ['--strict-refinements']);
-  expectReject('strict-generic', 'fn g<T>(x: T, n: u64 requires n > 0) -> u64 { n }\nfn main() { println(g<u64>(1, 0)); }\n', 'refinement', ['--strict-refinements']);
-  expectReject('strict-indirect', 'fn f(n: u64 requires n > 0) -> u64 { n }\nfn main() { cb := f; println(cb(1)); }\n', 'cannot convert refined function', ['--strict-refinements']);
+  expectReject('strict-free-const', 'fn f(n: u64 requires n > 0) -> u64 { n }\nfn main() { println(f"{f(0)}"); }\n', 'refinement', ['--strict-refinements']);
+  expectReject('strict-free-dyn', 'fn f(n: u64 requires n > 0) -> u64 { n }\nfn call(n: u64) -> u64 { f(n) }\nfn main() { println(f"{call(1)}"); }\n', 'refinement', ['--strict-refinements']);
+  expectReject('strict-method-const', 'struct S { v: u64 }\nimpl S { fn check(&self, n: u64 requires n > 0) -> u64 { self.v + n } }\nfn main() { s := S { v: 1 }; println(f"{s.check(0)}"); }\n', 'refinement', ['--strict-refinements']);
+  expectReject('strict-method-dyn', 'struct S { v: u64 }\nimpl S { fn check(&self, n: u64 requires n > 0) -> u64 { self.v + n } }\nfn call(s: &S, n: u64) -> u64 { s.check(n) }\nfn main() { s := S { v: 1 }; println(f"{call(&s, 1)}"); }\n', 'refinement', ['--strict-refinements']);
+  expectReject('strict-generic', 'fn g<T>(x: T, n: u64 requires n > 0) -> u64 { n }\nfn main() { println(f"{g<u64>(1, 0)}"); }\n', 'refinement', ['--strict-refinements']);
+  expectReject('strict-indirect', 'fn f(n: u64 requires n > 0) -> u64 { n }\nfn main() { cb := f; println(f"{cb(1)}"); }\n', 'cannot convert refined function', ['--strict-refinements']);
   expectReject('strict-pool-method', 'use pool;\nfn main() { mut d := []u64[1, 2]; d.par_chunks_mut(0, |b: u64, s: &mut [u64]| { s[0] = b; }); }\n', 'refinement', ['--strict-refinements']);
   expectReject('strict-assume-conflict', 'fn main() {}\n', 'strict-refinements', ['--strict-refinements', '--contracts=assume']);
   expectReject('strict-off-conflict', 'fn main() {}\n', 'strict-refinements', ['--strict-refinements', '--contracts=off']);
-  expectReject('pred-impure-len', 'struct Bad { v: u64 }\nimpl Bad { fn len(&self) -> u64 { println("side"); self.v } }\nfn f(b: &Bad requires b.len() > 0) -> u64 { 1 }\nfn main() { b := Bad { v: 1 }; println(f(&b)); }\n', 'refinement');
+  expectReject('pred-impure-len', 'struct Bad { v: u64 }\nimpl Bad { fn len(&self) -> u64 { println("side"); self.v } }\nfn f(b: &Bad requires b.len() > 0) -> u64 { 1 }\nfn main() { b := Bad { v: 1 }; println(f"{f(&b)}"); }\n', 'refinement');
 
   // === 4. Generic E!T (E == T) + zero-copy Chars<a> + iter_mut + bump::Region across native/LLVM/--check ===
   expectParityRun('m9-generic-narrow-payload-and-signed-rem', `
@@ -136,9 +136,9 @@ fn id_i8(x: i8) -> i8 { x }
 fn main() {
     a: u8!u64 = 9.u8();
     b: i8!u64 = -5.i8();
-    println(map_narrow_err(a, from_u8));
-    println(map_narrow_err(b, from_i8));
-    println(id_i8(-128i8) % id_i8(-1i8));
+    println(f"{map_narrow_err(a, from_u8)}");
+    println(f"{map_narrow_err(b, from_i8)}");
+    println(f"{id_i8(-128i8) % id_i8(-1i8)}");
 }
 `, '9\n-5\n0\n', { checkInterp: true, releaseCheck: true });
 
@@ -167,7 +167,7 @@ fn main() {
     for p in xs.iter_mut() { p.* = p.* * 10; }
     mut reg := bump::Region::new(256);
     s := reg.try_alloc_str("aé👋").expect("bump str");
-    println("{} {} {} {}", inspect(r1), inspect(r2), xs[2], count_chars(s));
+    println(f"{inspect(r1)} {inspect(r2)} {xs[2]} {count_chars(s)}");
 }
 `, '10 20 30 3\n', { checkInterp: true, releaseCheck: true });
 
@@ -183,7 +183,7 @@ fn main() {
 
   // === 6. Debug vs Release checked overflow parity + --overflow=wrap refusal ===
   {
-    const { dir, file } = writeProg('overflow-parity', 'fn add8(a: u8, b: u8) -> u8 { a + b }\nfn main() { println(add8(250, 10).u64()); }\n');
+    const { dir, file } = writeProg('overflow-parity', 'fn add8(a: u8, b: u8) -> u8 { a + b }\nfn main() { println(f"{add8(250, 10).u64()}"); }\n');
     const dbgBin = join(dir, 'dbg');
     const relBin = join(dir, 'rel');
     assert.equal(runGrail(['build', '--no-cache', '-o', dbgBin, file], dir).status, 0);
@@ -222,7 +222,7 @@ fn main() {
     p2 := libmod::Pair { a: 1, b: 2 };
     r: u64!u64 = libmod::make_ok<u64, u64>(5);
     v := match r { Ok(n) => n, Err(_) => 0 };
-    println("{} {} {}", p1 == p2, v, libmod::chars_len("aé👋"));
+    println(f"{p1 == p2} {v} {libmod::chars_len("aé👋")}");
 }
 `);
     const rSrc = runGrail(['run', '--no-cache', '--module-root', ldir, join(adir, 'app.grl')], adir);
@@ -235,7 +235,7 @@ fn main() {
     const rSep = runGrail(['run', '--no-cache', '--interface', idir, '--module-root', ldir, join(adir, 'app.grl')], adir);
     assert.equal(rSep.status, 0, `iface-parity separate failed:\n${rSep.stdout}${rSep.stderr}`);
     assert.equal(rSep.stdout, rSrc.stdout);
-    writeFileSync(join(adir, 'bad_ne.grl'), 'use libmod;\nfn main() { mut n: u64 = 0; @for _ in variants(libmod::Status) { n += 1; } println(n); }\n');
+    writeFileSync(join(adir, 'bad_ne.grl'), 'use libmod;\nfn main() { mut n: u64 = 0; @for _ in variants(libmod::Status) { n += 1; } println(f"{n}"); }\n');
     for (const extra of [[], ['--interface', idir]]) {
       const rBad = runGrail(['check', '--no-cache', ...extra, '--module-root', ldir, join(adir, 'bad_ne.grl')], adir);
       assert.notEqual(rBad.status, 0, `external reflection on $non_exhaustive enum must be rejected (${extra.join(' ')})`);

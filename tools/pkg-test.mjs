@@ -72,7 +72,7 @@ const demo = join(work, 'demo');
   const lock = lockOf(demo);
   ok(lock.includes('"source": "path"') && lock.includes('"path": "../libs/mathlib"'), 'the lock records the path source');
   ok(!lock.includes(work), 'the lockfile holds no absolute paths');
-  writeFileSync(join(demo, 'src/main.grl'), 'use mathlib;\nfn main() {\n    println(mathlib::triple(14));\n}\n');
+  writeFileSync(join(demo, 'src/main.grl'), 'use mathlib;\nfn main() {\n    println(f"{mathlib::triple(14)}");\n}\n');
   assert.equal(run(['run'], demo).stdout.trim(), '42', 'a program using a path dependency runs');
   checks++;
   const tree = run(['tree'], demo).stdout;
@@ -152,7 +152,7 @@ const marksRemote = join(work, 'git/marks.git');
   ok(/"checksum": "[0-9a-f]{64}"/.test(lock), 'the lock records the checksum of the unpacked tree');
   writeFileSync(
     join(demo, 'src/main.grl'),
-    'use marks;\nuse mathlib;\nfn main() {\n    println(marks::tag() + mathlib::triple(1));\n}\n',
+    'use marks;\nuse mathlib;\nfn main() {\n    println(f"{marks::tag() + mathlib::triple(1)}");\n}\n',
   );
   assert.equal(run(['run'], demo).stdout.trim(), '10', 'a program using a git dependency runs');
   checks++;
@@ -203,13 +203,13 @@ const distDir = join(work, 'dist');
     join(withRegistry, 'grail.toml'),
     `[package]\nname = "with-registry"\nversion = "0.1.0"\n\n[registry]\nindex = "file://${indexDir}"\n`,
   );
-  writeFileSync(join(withRegistry, 'src/main.grl'), 'fn main() {\n    println(1);\n}\n');
+  writeFileSync(join(withRegistry, 'src/main.grl'), 'fn main() {\n    println(f"{1}");\n}\n');
   const added = run(['add', 'logging'], withRegistry);
   ok(/added logging 1\.1\.0/.test(added.text), 'grail add picks the highest version that satisfies');
   ok(readFileSync(join(withRegistry, 'grail.toml'), 'utf8').includes('logging = "1.1.0"'), 'the chosen version is written to the manifest');
   const lock = lockOf(withRegistry);
   ok(/"source": "registry"/.test(lock) && /"tarball": "[0-9a-f]{64}"/.test(lock), 'the lock records the archive checksum as well as the tree');
-  writeFileSync(join(withRegistry, 'src/main.grl'), 'use logging;\nfn main() {\n    println(logging::level());\n}\n');
+  writeFileSync(join(withRegistry, 'src/main.grl'), 'use logging;\nfn main() {\n    println(f"{logging::level()}");\n}\n');
   assert.equal(run(['run'], withRegistry).stdout.trim(), '2', 'a program using a registry package runs');
   checks++;
   ok(existsSync(join(store, 'tar')), 'the archive is cached in the store');
@@ -254,7 +254,7 @@ const distDir = join(work, 'dist');
     return dir;
   };
 
-  const lines = project('lines', 'aaa = "1.0"\nbbb = "1.0"\n', 'use aaa;\nuse bbb;\nfn main() {\n    println(aaa::a() + bbb::b() * 10);\n}\n');
+  const lines = project('lines', 'aaa = "1.0"\nbbb = "1.0"\n', 'use aaa;\nuse bbb;\nfn main() {\n    println(f"{aaa::a() + bbb::b() * 10}");\n}\n');
   run(['update'], lines);
   const lock = JSON.parse(lockOf(lines));
   ok(lock.packages.filter((p) => p.name === 'log').map((p) => p.version).join(' ') === '1.0.0 2.0.0', `both lines are locked: ${lockOf(lines)}`);
@@ -267,11 +267,11 @@ const distDir = join(work, 'dist');
   run(['update'], lines);
   ok(lockOf(lines) === before, 'resolving again keeps the same lock');
   // The root does not depend on log: its name means nothing here, on either line.
-  writeFileSync(join(lines, 'src/main.grl'), 'use log;\nfn main() {\n    println(log::v());\n}\n');
+  writeFileSync(join(lines, 'src/main.grl'), 'use log;\nfn main() {\n    println(f"{log::v()}");\n}\n');
   const hidden = run(['check'], lines, 1);
   ok(/log/.test(hidden.text), `a dependency's dependency is not visible: ${hidden.text}`);
 
-  const conflict = project('conflict', 'aaa = "1.0"\nccc = "1.0"\n', 'fn main() {\n    println(0);\n}\n');
+  const conflict = project('conflict', 'aaa = "1.0"\nccc = "1.0"\n', 'fn main() {\n    println(f"{0}");\n}\n');
   const failed = run(['update'], conflict, 1);
   ok(/no version of log in line 1 satisfies all requirements/.test(failed.text), `the conflict is diagnosed: ${failed.text}`);
   ok(/\^1\.0 \(from aaa 1\.0\.0\)/.test(failed.text) && /\^1\.1 \(from ccc 1\.0\.0\)/.test(failed.text), 'both requirements and both requirers are named');
@@ -372,7 +372,7 @@ const distDir = join(work, 'dist');
   ok(!lockOf(demo).includes('"marks"'), 'remove re-resolves, so marks leaves the lock');
   const refused = run(['remove', 'marks'], demo, 1);
   ok(/is not a dependency/.test(refused.text), 'removing an absent dependency is an error');
-  writeFileSync(join(demo, 'src/main.grl'), 'use mathlib;\nfn main() {\n    println(mathlib::triple(14));\n}\n');
+  writeFileSync(join(demo, 'src/main.grl'), 'use mathlib;\nfn main() {\n    println(f"{mathlib::triple(14)}");\n}\n');
   assert.equal(run(['run'], demo).stdout.trim(), '42', 'the project still builds after remove');
   checks++;
 }
@@ -387,7 +387,7 @@ const distDir = join(work, 'dist');
     join(project, 'grail.toml'),
     `[package]\nname = "dup"\nversion = "0.1.0"\n\n[dependencies]\none = { path = "../dup-libs/one" }\ntwo = { path = "../dup-libs/two" }\n`,
   );
-  writeFileSync(join(project, 'src/main.grl'), 'fn main() {\n    println(0);\n}\n');
+  writeFileSync(join(project, 'src/main.grl'), 'fn main() {\n    println(f"{0}");\n}\n');
   run(['update'], project);
   const refused = run(['build'], project, 1);
   ok(/module <shared> is defined twice/.test(refused.text), `a duplicate module name is refused: ${refused.text}`);
@@ -409,7 +409,7 @@ const distDir = join(work, 'dist');
     join(project, 'grail.toml'),
     '[package]\nname = "devtest"\nversion = "0.1.0"\n\n[dev-dependencies]\nkit = { path = "../dev-libs/kit" }\n',
   );
-  writeFileSync(join(project, 'src/main.grl'), 'fn main() {\n    println(1);\n}\n');
+  writeFileSync(join(project, 'src/main.grl'), 'fn main() {\n    println(f"{1}");\n}\n');
   writeFileSync(join(project, 'tests/smoke.grl'), 'use kit;\nfn main() {\n    assert(kit::answer() + 1 == 42);\n}\n');
   run(['update'], project);
   const node = JSON.parse(lockOf(project)).packages.find((p) => p.name === 'kit');
@@ -430,24 +430,24 @@ const distDir = join(work, 'dist');
   mkdirs(join(project, 'src'));
   writeFileSync(join(project, 'grail.toml'), '[package]\nname = "openclient"\nversion = "0.1.0"\n\n[dependencies]\nmodes = { path = "../open-libs/modes" }\n');
   const src = join(project, 'src/main.grl');
-  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20 }\n}\nfn main() {\n    println(speed(modes::Mode::Fast));\n}\n');
+  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20 }\n}\nfn main() {\n    println(f"{speed(modes::Mode::Fast)}");\n}\n');
   run(['update', '--offline'], project);
   for (const flags of [[], ['--no-cache']]) {
     const closed = run(['check', ...flags], project, 1);
     ok(closed.text.includes('`Mode` is `$non_exhaustive` and may gain variants outside its package'), `a client must handle unknown variants: ${closed.text}`);
   }
-  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20, _ => 0 }\n}\nfn main() {\n    println(speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow));\n}\n');
+  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20, _ => 0 }\n}\nfn main() {\n    println(f"{speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow)}");\n}\n');
   assert.equal(run(['run'], project).stdout.trim(), '12', 'a client with a `_` arm runs');
   // M5: external generic reflection and Ordinal on `$non_exhaustive` enum are refused.
-  writeFileSync(src, 'use modes;\nfn count_v<E>() -> u64 {\n    mut n: u64 = 0;\n    @for _ in variants(E) { n += 1; }\n    return n;\n}\nfn main() { println(count_v<modes::Mode>()); }\n');
+  writeFileSync(src, 'use modes;\nfn count_v<E>() -> u64 {\n    mut n: u64 = 0;\n    @for _ in variants(E) { n += 1; }\n    return n;\n}\nfn main() { println(f"{count_v<modes::Mode>()}"); }\n');
   const genReflect = run(['check'], project, 1);
   ok(genReflect.text.includes('cannot reflect variants of `$non_exhaustive` enum `Mode`'), `generic external reflection must fail: ${genReflect.text}`);
-  writeFileSync(src, 'use modes;\nuse bitset::BitSet;\nfn main() { s: BitSet<modes::Mode> = BitSet::empty(); println(s.count()); }\n');
+  writeFileSync(src, 'use modes;\nuse bitset::BitSet;\nfn main() { s: BitSet<modes::Mode> = BitSet::empty(); println(f"{s.count()}"); }\n');
   const openOrd = run(['check'], project, 1);
   ok(openOrd.text.includes('is `$non_exhaustive`: `Ordinal`'), `open enum must fail Ordinal: ${openOrd.text}`);
   // Extending the `$non_exhaustive` enum preserves old clients with `_ =>`.
   writeFileSync(join(lib, 'src/modes.grl'), 'module modes;\n$non_exhaustive pub enum Mode { Fast, Slow, Turbo }\npub fn rank(m: Mode) -> u64 {\n    match m { Fast => 1, Slow => 2, Turbo => 3 }\n}\n');
-  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20, _ => 0 }\n}\nfn main() {\n    println(speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow));\n}\n');
+  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20, _ => 0 }\n}\nfn main() {\n    println(f"{speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow)}");\n}\n');
   assert.equal(run(['run'], project).stdout.trim(), '12', 'old client still compiles and runs after open enum gains a variant');
   checks++;
 }
@@ -480,7 +480,7 @@ const distDir = join(work, 'dist');
     'fn main() {',
     '    f := Flags { unsafe: 2 };',
     '    x := unsafe { raw() };',
-    '    println(f.unsafe + x + cbits::magnitude(-3) + util::two());',
+    '    println(f"{f.unsafe + x + cbits::magnitude(-3) + util::two()}");',
     '}',
     '',
   ].join('\n');
@@ -528,7 +528,7 @@ const distDir = join(work, 'dist');
   // Default package (no trap_policy key) uses abort: linear worker + checked index passes --deny-warnings, try_join refused.
   writeFileSync(join(tp, 'grail.toml'), '[package]\nname = "trappol"\nversion = "0.1.0"\n');
   writeFileSync(join(tp, 'src/main.grl'), [
-    'struct Lease: linear { id: u64 }',
+    '$linear struct Lease { id: u64 }',
     'impl Lease { fn close(self) -> u64 { { id } := self; id } }',
     'fn main() {',
     '    xs := []u64[10, 32];',
@@ -539,7 +539,7 @@ const distDir = join(work, 'dist');
     '            l.close() + n',
     '        }).join()',
     '    });',
-    '    println(v);',
+    '    println(f"{v}");',
     '}',
     '',
   ].join('\n'));
@@ -608,7 +608,7 @@ const distDir = join(work, 'dist');
     'use dep;',
     'fn local_helper() -> u64 { 3 }',
     '$no_alloc fn ok_caller() -> u64 { local_helper() + dep::promised() }',
-    'fn main() { println(ok_caller()); }',
+    'fn main() { println(f"{ok_caller()}"); }',
     '',
   ].join('\n'));
   run(['update', '--offline'], appDir);
@@ -618,7 +618,7 @@ const distDir = join(work, 'dist');
   writeFileSync(join(appDir, 'src/main.grl'), [
     'use dep;',
     '$no_alloc fn bad_caller() -> u64 { dep::unannotated() }',
-    'fn main() { println(bad_caller()); }',
+    'fn main() { println(f"{bad_caller()}"); }',
     '',
   ].join('\n'));
   const denied = run(['check'], appDir, 1);
@@ -628,8 +628,8 @@ const distDir = join(work, 'dist');
   // Cross-package unannotated callee passed as `Fn<no_alloc>` is also refused.
   writeFileSync(join(appDir, 'src/main.grl'), [
     'use dep;',
-    'fn run_cb(f: Fn<no_alloc>() -> u64) -> u64 { f() }',
-    'fn main() { println(run_cb(dep::unannotated)); }',
+    'fn run_cb(f: $no_alloc Fn() -> u64) -> u64 { f() }',
+    'fn main() { println(f"{run_cb(dep::unannotated)}"); }',
     '',
   ].join('\n'));
   const deniedCb = run(['check'], appDir, 1);
@@ -646,7 +646,7 @@ const distDir = join(work, 'dist');
   writeFileSync(join(appDir, 'src/main.grl'), [
     'use dep;',
     '$no_alloc fn ok_caller() -> u64 { dep::promised() }',
-    'fn main() { println(ok_caller() + dep::unannotated()); }',
+    'fn main() { println(f"{ok_caller() + dep::unannotated()}"); }',
     '',
   ].join('\n'));
   assert.equal(run(['run'], appDir).stdout.trim(), '3', 'body edit in unannotated dep helper does not break downstream');
@@ -662,7 +662,7 @@ const distDir = join(work, 'dist');
   writeFileSync(join(appDir, 'src/main.grl'), [
     'use dep;',
     '$no_alloc fn opt_in_caller() -> u64 { dep::unannotated() + dep::promised() }',
-    'fn main() { println(opt_in_caller()); }',
+    'fn main() { println(f"{opt_in_caller()}"); }',
     '',
   ].join('\n'));
   run(['update', '--offline'], appDir);
@@ -682,7 +682,7 @@ const distDir = join(work, 'dist');
   mkdirSync(join(ah, 'src'), { recursive: true });
   const mf = (pol) => `[package]\nname = "nohost"\nversion = "0.1.0"\nambient_host = "${pol}"\n`;
   writeFileSync(join(ah, 'grail.toml'), mf('forbid'));
-  writeFileSync(join(ah, 'src/main.grl'), 'use host;\nfn main() { println(host::random_u64()); }\n');
+  writeFileSync(join(ah, 'src/main.grl'), 'use host;\nfn main() { println(f"{host::random_u64()}"); }\n');
   run(['update', '--offline'], ah);
   const badUse = run(['check'], ah, 1);
   ok(badUse.text.includes('ambient `use host;` is forbidden'), `ambient_host = "forbid" must refuse use host;: ${badUse.text}`);
@@ -739,7 +739,7 @@ version = "0.1.0"
 libpkg = { path = "../libpkg" }
 `);
   writeFileSync(join(hm, 'app/src/main.grl'), `use net::api;
-fn main() { println(api::answer(4)); }
+fn main() { println(f"{api::answer(4)}"); }
 `);
   run(['update', '--offline'], join(hm, 'app'));
   const okHm = run(['run'], join(hm, 'app'));
@@ -748,7 +748,7 @@ fn main() { println(api::answer(4)); }
 
   // Unexported item in hierarchical module must be refused.
   writeFileSync(join(hm, 'app/src/main.grl'), `use net::api;
-fn main() { println(api::hidden()); }
+fn main() { println(f"{api::hidden()}"); }
 `);
   const badHm = run(['check'], join(hm, 'app'), 1);
   ok(badHm.text.includes('not listed in the dependency'), `unexported item in hierarchical module must fail: ${badHm.text}`);
@@ -800,7 +800,7 @@ corelib = { path = "../corelib" }
 `);
   writeFileSync(join(ws, 'crates/app/src/main.grl'), `use mid;
 use corelib::math;
-fn main() { println("{} {}", mid::calc(5), math::triple(4)); }
+fn main() { println(f"{mid::calc(5)} {math::triple(4)}"); }
 `);
 
   writeFileSync(join(ws, 'crates/corelib/tests/test_triple.grl'), `use corelib::math;\nfn main() { assert(math::triple(7) == 21); }\n`);
@@ -869,7 +869,7 @@ sub = ["val"]
 pub fn val() -> u64 { 77 }
 `);
   writeFileSync(join(rws, 'src/main.grl'), `use sub;
-fn main() { println(sub::val()); }
+fn main() { println(f"{sub::val()}"); }
 `);
   run(['update', '--offline'], rws);
   const rwsRun = run(['run'], rws);

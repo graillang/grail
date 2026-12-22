@@ -26,7 +26,7 @@ try {
   writeFileSync(join(dir, 'helper.grl'), `module helper;
 pub fn greet(name: &[u8]) -> string {
     mut s := "hello, ".to_string();
-    s.append(&name.text());
+    s.append(&name.to_text_lossy());
     s.append("!");
     s
 }
@@ -39,7 +39,7 @@ extern "C" lib "c" fn memcpy(dst: CMutPtr, src: CPtr, n: u64) -> CMutPtr;
 
 const TAG: string = "grail-lib-v1";
 
-@c
+$c
 pub struct Pair {
     pub a: i64,
     pub b: i64
@@ -166,7 +166,7 @@ extern "C" lib "c";
 extern "C" lib "${libPath}" fn lib_add_v1(a: i64, b: i64) -> i64;
 extern "C" lib "${libPath}" fn lib_sum8_v1(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64;
 extern "C" lib "${libPath}" fn lib_format_v1(name: CPtr, name_len: u64, out: CMutPtr, out_cap: u64) -> u64;
-@c
+$c
 struct Pair { a: i64, b: i64 }
 extern "C" lib "${libPath}" fn lib_swap_v1(p: &mut Pair) -> i64;
 
