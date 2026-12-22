@@ -28,7 +28,7 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
   checker and make iterator combinator signatures opaque for minimal gain in real application code.
 - **What to use instead:** Standard `iter::Iterator` yields owned values or borrows tied to the
   iterator's own lifetime (`SliceIter<a, T>` yielding `&a T`). When streaming mutable windows or
-  reused scratch buffers, write a `while let` / `while Some(x) := reader.next_chunk()` loop or
+  reused scratch buffers, write a `while Some(x) := reader.next_chunk()` loop or
   `read_into(&mut buf)`.
 
 ### 4. No single-threaded interior mutability (`RefCell` / `Cell`)
