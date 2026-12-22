@@ -8,7 +8,7 @@ rules settle it; every rule is pinned by automated tests in `tools/`.
    in LIFO order). Borrows are shared (`&T`) or exclusive (`&mut T`), statically checked for aliasing
    and lifetime escape (`E0006`–`E0010`). Linear types (`$linear struct`) and must-handle results
    (`E!T`, `!T`) cannot be silently discarded (`E6200`–`E6202`).
-   *Tests:* `tools/test-composition.mjs` (`t09`, `t10`), `tools/test-cli.mjs`.
+   *Tests:* `tools/test-composition.mjs` (`t09`, `t10`), `tools/loan-facts-test.mjs`, `tools/test-cli.mjs`, `book/examples/file-chunks.grl`.
 
 2. **One spelling per intent — costs and boundaries are visible.**
    Heap allocation (`Box::new(v)`, `[]T::with_capacity`, `f"..."` values), copying (`.clone()`,
@@ -71,11 +71,11 @@ rules settle it; every rule is pinned by automated tests in `tools/`.
 11. **Refinements and facts are checked by a deterministic, bounded prover and an independent validator.**
     No external SMT solver sits in the compiler. Every optimization fact and proved check removal is
     re-checked by `--verify-facts` and audited against an independent oracle.
-    *Tests:* `tools/test-facts.mjs`, `tools/check-removal-test.mjs`, `tools/test-cli.mjs`.
+    *Tests:* `tools/test-facts.mjs`, `tools/check-removal-test.mjs`, `tools/test-prover-attacks.mjs`, `tools/test-cli.mjs`, `docs/contracts-guide.md`.
 
 12. **Deliberate non-goals keep the language small.**
     Grail deliberately omits allocator parameters, macros, GATs / lending iterators, single-threaded
     interior mutability (`RefCell`), lock guards, colored `async`, function overloading, implicit
     error conversion in `?`, automatic integer widening, and `unsafe interface`. Every refusal has a
     documented reason and diagnostic.
-    *Tests:* `docs/stability.md`, `tools/test-mistakes.mjs`.
+    *Tests:* `docs/deliberate-limits.md`, `docs/stability.md`, `tools/test-mistakes.mjs`, `tools/test-removed-spellings.mjs`.
