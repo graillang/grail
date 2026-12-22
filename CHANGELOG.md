@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **Design-Completion Phase 1 (defects)**:
+  - Fixed `pattern_bind_ahead` in `compiler/native.grl` to track nested `if`/`else` expression pairs (`if_depth`) instead of only checking the first RHS token, fixing local bindings whose RHS contains an `if ... else` expression (`n := a + if c { 0 } else { 1 };`) being mis-parsed as `Pat := expr else` while preserving bare `Pat := if ... else ... else { ... };` guards.
+
 - **P6 — 3-target bootstrap reseed (`x86_64`, `aarch64`, `riscv64`) & final contract restoration**:
   - Re-enabled `ensures result <= self.len()` on `bytes::find_byte` in `lib/bytes.grl` (unlocked by the P4 prover fix once staged).
   - Reseeded `compiler/bootstrap/{native,aarch64,riscv64}.s.zst` and `compiler/bootstrap/manifest.json` from `13f4b267b` via `tools/reseed.sh`, with all three targets proving byte-for-byte direct self-hosting and assembly identity, and verified 1-step builds and the full verification gate directly from the checked-in seed.

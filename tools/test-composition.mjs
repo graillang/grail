@@ -174,6 +174,20 @@ fn main() {
     r := match c { Some(Red) => 1u64, Some(Gren) => 2u64, None => 0u64 };
     println(f"{r}");
 }`, { expect: 'refused', reason: 'S3: bare variant names bind; second bare binder is unreachable/redundant' });
+    // P1.1 regression: `:=` RHS containing `if ... else` expression must not mis-parse as `Pat := expr else`
+    add(T, 'bind_rhs_if_else_expr', `
+fn pick(c: bool, d: bool) -> u64 {
+    a := 10u64 + if c { 1 } else { 2 };
+    b := 100u64 + if c { 10 } else if d { 20 } else { 30 };
+    a + b
+}
+fn check_none(c: bool) -> u64 {
+    None := if c { Some(5u64) } else { None } else { return 99; };
+    1
+}
+fn main() {
+    println(f"{pick(true, false)},{pick(false, true)},{pick(false, false)},{check_none(false)},{check_none(true)}");
+}`, { expect: 'ok', stdout: '121,132,142,1,99' });
   }
 
   // -------------------------------------------------------------------------
