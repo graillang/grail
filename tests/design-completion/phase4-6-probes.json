@@ -390,5 +390,112 @@
     "expect": "run",
     "want": "1:2\n",
     "source": "fn swap01<T>(xs: &mut [T]) {\n    xs.swap(0, 1);\n}\nfn main() {\n    mut v := []u64[2, 1];\n    swap01(&mut v);\n    println(f\"{v[0]}:{v[1]}\");\n}\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_copy_struct_noncopy_inst_refused",
+    "desc": "L195: instantiating $copy struct W<T: Copy> with non-Copy string is rejected",
+    "expect": "reject",
+    "want": "copy",
+    "source": "$copy struct W<T: Copy> { v: T }\nfn main() {\n    w := W { v: \"no\".to_string() };\n    _ := w;\n}\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_copy_bound_tuple_and_array",
+    "desc": "L195: T: Copy accepts tuples, fixed arrays of Copy, and typed enums",
+    "expect": "run",
+    "want": "1:2:7\n",
+    "source": "enum Mode: u8 { A = 1, B = 2 }\nfn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\nfn main() {\n    (m1, m2) := dup(Mode::A);\n    (p1, p2) := dup((1u64, 2u64));\n    arr: [2]u64 = [3, 4];\n    (a1, a2) := dup(arr);\n    println(f\"{m1.u8()}:{p1.1}:{a1[0] + a2[1]}\");\n    _ := m2; _ := p2;\n}\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_generic_ops_all_six_cmp_and_arith",
+    "desc": "L196: generic ==, !=, <, <=, >, >= on T: Ord + Eq and +,-,*,/ on custom Vec2",
+    "expect": "run",
+    "want": "true:true:5:6\n",
+    "source": "use ops;\nuse order;\n$copy $derive(Eq, Ord)\nstruct Vec2 { x: i64, y: i64 }\nimpl ops::Add<Vec2> for Vec2 {\n    type Output = Vec2;\n    fn add(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x + rhs.x, y: self.y + rhs.y } }\n}\nimpl ops::Sub<Vec2> for Vec2 {\n    type Output = Vec2;\n    fn sub(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x - rhs.x, y: self.y - rhs.y } }\n}\nfn ordered<T: order::Ord + ops::Eq>(xs: &[T]) -> bool {\n    xs[0] < xs[1] && xs[0] <= xs[1] && xs[1] > xs[0] && xs[1] >= xs[0] && xs[0] != xs[1] && xs[0] == xs[0]\n}\nfn diff_sum<T: ops::Add<T, Output = T> + ops::Sub<T, Output = T> + Copy>(a: T, b: T) -> T {\n    (a + b) - b + b\n}\nfn main() {\n    v := []Vec2[Vec2 { x: 1, y: 2 }, Vec2 { x: 4, y: 4 }];\n    ok1 := ordered(&v);\n    nums := []u64[10, 20];\n    ok2 := ordered(&nums);\n    r := diff_sum(v[0], v[1]);\n    println(f\"{ok1}:{ok2}:{r.x}:{r.y}\");\n}\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_generic_to_ref_dyn",
+    "desc": "L197: generic T: I coerces &T to &dyn I and &mut T to &mut dyn I",
+    "expect": "run",
+    "want": "15\n",
+    "source": "interface Counter {\n    fn get(&self) -> u64;\n    fn add(&mut self, d: u64);\n}\nstruct C { n: u64 }\nimpl Counter for C {\n    fn get(&self) -> u64 { self.n }\n    fn add(&mut self, d: u64) { self.n += d; }\n}\nfn read_dyn(c: &dyn Counter) -> u64 { c.get() }\nfn bump_dyn(c: &mut dyn Counter, d: u64) { c.add(d); }\nfn via_generic<T: Counter>(x: &mut T) -> u64 {\n    bump_dyn(x, 10);\n    read_dyn(x)\n}\nfn main() {\n    mut c := C { n: 5 };\n    println(f\"{via_generic(&mut c)}\");\n}\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_iface_effect_promise_cross_mod_iface",
+    "desc": "L198/L204: $no_alloc $no_block interface promises + S18 interface const travel cleanly across .iface",
+    "expect": "run",
+    "want": "14\n",
+    "files": {
+      "dsp.grl": "module dsp;\npub interface Stage {\n    const GAIN: u64;\n    $no_alloc $no_block fn process(&mut self, x: u64) -> u64;\n}\npub struct Amp { pub bias: u64 }\nimpl Stage for Amp {\n    const GAIN: u64 = 2;\n    $no_alloc $no_block fn process(&mut self, x: u64) -> u64 { x * 2 + self.bias }\n}\n$no_alloc $no_block\npub fn run_stage(s: &mut dyn Stage, x: u64) -> u64 { s.process(x) }\npub fn get_gain<T: Stage>() -> u64 { T::GAIN }\n",
+      "main.grl": "use dsp;\n$no_alloc $no_block\nfn run_all() -> u64 {\n    mut a := dsp::Amp { bias: 4 };\n    dsp::run_stage(&mut a, 4) + dsp::get_gain<dsp::Amp>()\n}\nfn main() { println(f\"{run_all()}\"); }\n"
+    }
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_iface_effect_promise_missing_refused",
+    "desc": "L198: calling a non-$no_alloc interface method inside $no_alloc via &dyn is rejected",
+    "expect": "reject",
+    "want": "no_alloc",
+    "source": "interface Work { fn run(&self) -> u64; }\nstruct W {}\nimpl Work for W { fn run(&self) -> u64 { \"x\".to_string().len() } }\n$no_alloc\nfn bad(w: &dyn Work) -> u64 { w.run() }\nfn main() { w := W {}; _ := bad(&w); }\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_fn_ref_elision_escape_refused",
+    "desc": "L203: Fn(&P) -> &u64 callback returning borrow of a local instead of parameter is rejected (E0010)",
+    "expect": "reject",
+    "want": "E0010",
+    "source": "struct P { x: u64 }\nfn apply(p: &P, f: Fn(&P) -> &u64) -> u64 { f(p).* }\nfn main() {\n    p := P { x: 1 };\n    _ := apply(&p, |_p| { local := 7u64; &local });\n}\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_derive_default_method_missing_refused",
+    "desc": "L205: $derive(CustomIface) refused when interface has a method without a default body",
+    "expect": "reject",
+    "want": "default",
+    "source": "interface Incomplete {\n    fn required(&self) -> u64;\n    fn helper(&self) -> u64 { self.required() }\n}\n$derive(Incomplete)\nstruct S { x: u64 }\nfn main() { s := S { x: 1 }; _ := s.helper(); }\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_derive_box_map_hash_ord",
+    "desc": "L202: $derive(Eq, Ord, Hash, Clone, Debug) over Box<u64>, string?, (u64, u64), []u64, [2]u64",
+    "expect": "run",
+    "want": "true:true:true\n",
+    "source": "$derive(Eq, Ord, Hash, Clone, Debug)\nstruct Full {\n    b: Box<u64>,\n    opt: string?,\n    pair: (u64, u64),\n    vec: []u64,\n    arr: [2]u64,\n}\nfn main() {\n    a := Full { b: Box::new(1), opt: Some(\"a\".to_string()), pair: (1, 2), vec: []u64[3, 4], arr: [5, 6] };\n    c := a.clone();\n    mut m := [Full: u64]();\n    m.insert(a.clone(), 99);\n    has := m.get(&c) != None;\n    d := Full { b: Box::new(2), opt: None, pair: (1, 2), vec: []u64[3, 4], arr: [5, 6] };\n    println(f\"{a == c}:{a < d}:{has}\");\n}\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_builtin_cmp_ord_hash_containers",
+    "desc": "L206: Option, []T, [N]T, tuples, Box compare/order/hash directly and work as map keys",
+    "expect": "run",
+    "want": "true:true:true:true:7\n",
+    "source": "fn main() {\n    c1 := Some(1u64) < Some(2u64);\n    c2 := []u64[1, 2] == []u64[1, 2];\n    c3 := []u64[1, 2] < []u64[1, 3];\n    c4 := (1u64, 2u64) < (1u64, 3u64);\n    mut m := [(u64, string): u64]();\n    m.insert((1, \"k\".to_string()), 7);\n    v := (m.get(&(1, \"k\".to_string())) ?? &0).*;\n    println(f\"{c1}:{c2}:{c3}:{c4}:{v}\");\n}\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_numeric_iface_sum_min_max",
+    "desc": "L207: numeric interface with ZERO/ONE works for generic sum/min/max on u64, i32, f64",
+    "expect": "run",
+    "want": "15:6:3.5\n",
+    "source": "use ops;\nuse order;\nfn sum_all<T: ops::Num>(xs: &[T]) -> T {\n    mut acc := T::ZERO;\n    for i in xs.len() { acc = acc + xs[i]; }\n    acc\n}\nfn main() {\n    a := []u64[1, 2, 3, 4, 5];\n    b := []i32[1, 2, 3];\n    c := []f64[1.5, 2.0];\n    println(f\"{sum_all(&a)}:{sum_all(&b)}:{sum_all(&c)}\");\n}\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_s17_some_mismatch_two_types_refused",
+    "desc": "L208: S17 -> some Interface returning two different concrete types is rejected",
+    "expect": "reject",
+    "want": "some",
+    "source": "interface Show { fn val(&self) -> u64; }\nstruct A { x: u64 }\nstruct B { y: u64 }\nimpl Show for A { fn val(&self) -> u64 { self.x } }\nimpl Show for B { fn val(&self) -> u64 { self.y } }\nfn pick(flag: bool) -> some Show {\n    if flag { return A { x: 1 }; }\n    B { y: 2 }\n}\nfn main() { _ := pick(true).val(); }\n"
+  },
+  {
+    "phase": "phase4",
+    "name": "p4_s17_some_in_param_refused",
+    "desc": "L208: S17 `some Interface` is restricted to return position (rejected in parameters)",
+    "expect": "reject",
+    "want": "return",
+    "source": "interface Show { fn val(&self) -> u64; }\nfn take(x: some Show) -> u64 { x.val() }\nfn main() {}\n"
   }
 ]
