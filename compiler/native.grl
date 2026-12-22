@@ -8363,6 +8363,10 @@ fn call_bonds(
                     return_bonds(&mut c, source, holder, 1);
                 }
             }
+        } else if (kind == 20)
+            && (contains_borrow(&mut c, result.ty, 0) || may_hide_borrow(&mut c, result.ty))
+            && (contains_borrow(&mut c, ty_arg(&mut c, ty), 0) || may_hide_borrow(&mut c, ty_arg(&mut c, ty))) {
+            callback_bonds(&mut c, source, holder, 0);
         }
         mut rs := type_caps(&mut c, ty, 0);
         if kind == 7 {
@@ -23935,13 +23939,14 @@ fn types_equal_core(
     c: &mut C,
     actual: u64,
     expected: u64,
-    check_regions: bool,
+    region_mode: u64,
     map: &mut []u64,
     depth: u64
 ) -> bool {
     if 64 < depth {
         return false;
     }
+    check_regions := region_mode != 0;
     ak := ty_kind(&mut c, actual);
     ek := ty_kind(&mut c, expected);
     if ak != ek {
@@ -23951,7 +23956,7 @@ fn types_equal_core(
     // contract + region alpha-equivalence checking with a fresh region map.
     if !check_regions && ((ak == 12) || (ak == 20) || (ak == 25)) {
         mut inner_map := []u64();
-        return types_equal_core(&mut c, actual, expected, true, &mut inner_map, depth);
+        return types_equal_core(&mut c, actual, expected, 1, &mut inner_map, depth);
     }
     // Types are interned: outside callable/region mode, identical IDs are always equal.
     if !check_regions && (actual == expected) {
@@ -23984,6 +23989,9 @@ fn types_equal_core(
             ar := type_regions(&mut c, actual);
             er := type_regions(&mut c, expected);
             if (ar.len() == 1) && (er.len() == 0) {
+                if region_mode == 2 {
+                    return bind_return_anon_region(&mut map, ar[0]);
+                }
                 return bind_contract_region(&mut map, ar[0], 1000000 + map.len() + depth + 1);
             }
             if ar.len() != er.len() {
@@ -24066,7 +24074,12 @@ fn types_equal_core(
         ar := type_regions(&mut c, actual);
         er := type_regions(&mut c, expected);
         if ((ak == 7) || (ak == 27)) && (ar.len() == 1) && (er.len() == 0) {
-            if !bind_contract_region(&mut map, ar[0], 1000000 + map.len() + depth + 1) {
+            ok_anon := if region_mode == 2 {
+                bind_return_anon_region(&mut map, ar[0])
+            } else {
+                bind_contract_region(&mut map, ar[0], 1000000 + map.len() + depth + 1)
+            };
+            if !ok_anon {
                 return false;
             }
         } else if ar.len() != er.len() {
@@ -24082,21 +24095,21 @@ fn types_equal_core(
     // 7. Single-child types (`arg` is a nested type, no mode).
     if (ak == 6) || (ak == 11) || (ak == 13) || (ak == 14) || (ak == 16)
         || (ak == 28) || (ak == 29) || (ak == 35) || (ak == 38) {
-        return types_equal_core(&mut c, aa, ea, check_regions, &mut map, depth + 1);
+        return types_equal_core(&mut c, aa, ea, region_mode, &mut map, depth + 1);
     }
     // 8. Single-child types (`arg` is a nested type + `mode`).
     if (ak == 7) || (ak == 27) || (ak == 30) || (ak == 34) || (ak == 36) {
         if ty_mode(&mut c, actual) != ty_mode(&mut c, expected) {
             return false;
         }
-        return types_equal_core(&mut c, aa, ea, check_regions, &mut map, depth + 1);
+        return types_equal_core(&mut c, aa, ea, region_mode, &mut map, depth + 1);
     }
     // 9. Fixed arrays (`[N]T`: `mode` = length, `arg` = element type, `args` = parametric length).
     if ak == 32 {
         if ty_mode(&mut c, actual) != ty_mode(&mut c, expected) {
             return false;
         }
-        if !types_equal_core(&mut c, aa, ea, check_regions, &mut map, depth + 1) {
+        if !types_equal_core(&mut c, aa, ea, region_mode, &mut map, depth + 1) {
             return false;
         }
         ax := type_args(&mut c, actual);
@@ -24105,7 +24118,7 @@ fn types_equal_core(
             return false;
         }
         for i in ax.len() {
-            if !types_equal_core(&mut c, ax[i], ex[i], check_regions, &mut map, depth + 1) {
+            if !types_equal_core(&mut c, ax[i], ex[i], region_mode, &mut map, depth + 1) {
                 return false;
             }
         }
@@ -24123,7 +24136,7 @@ fn types_equal_core(
         for i in n {
             left := c.types[actual].args[i];
             right := c.types[expected].args[i];
-            if !types_equal_core(&mut c, left, right, check_regions, &mut map, depth + 1) {
+            if !types_equal_core(&mut c, left, right, region_mode, &mut map, depth + 1) {
                 return false;
             }
         }
@@ -24143,17 +24156,18 @@ fn types_equal_core(
             return false;
         }
         for i in ax.len() {
-            if !types_equal_core(&mut c, ax[i], ex[i], check_regions, &mut map, depth + 1) {
+            if !types_equal_core(&mut c, ax[i], ex[i], region_mode, &mut map, depth + 1) {
                 return false;
             }
         }
         return true;
     }
     // 12. Callables (`fn`, `Fn`, `cfn`: `arg` = result type, `args` = parameter types).
+    // Check parameters before the result so unnamed input regions get distinct ids first, and an
+    // unnamed expected return region (e.g. generic `Fn(T) -> T` specialized to `&str`) accepts
+    // any input region bound to one of those anonymous ids (>= 1000000) while still refusing outer
+    // captured regions (< 1000000).
     if (ak == 12) || (ak == 20) || (ak == 25) {
-        if !types_equal_core(&mut c, aa, ea, true, &mut map, depth + 1) {
-            return false;
-        }
         ax := type_args(&mut c, actual);
         ex := type_args(&mut c, expected);
         if ax.len() != ex.len() {
@@ -24201,17 +24215,17 @@ fn types_equal_core(
                         }
                         return false;
                     }
-                    if types_equal_core(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), true, &mut map, depth + 1) {
+                    if types_equal_core(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), 1, &mut map, depth + 1) {
                         continue;
                     }
                     return false;
                 }
             }
-            if !types_equal_core(&mut c, left, right, true, &mut map, depth + 1) {
+            if !types_equal_core(&mut c, left, right, 1, &mut map, depth + 1) {
                 return false;
             }
         }
-        return true;
+        return types_equal_core(&mut c, aa, ea, 2, &mut map, depth + 1);
     }
     // Fail closed on any unrecognized type kind.
     return false;
@@ -24223,7 +24237,17 @@ fn callable_contract(
     map: &mut []u64,
     depth: u64
 ) -> bool {
-    return types_equal_core(&mut c, actual, expected, true, &mut map, depth);
+    return types_equal_core(&mut c, actual, expected, 1, &mut map, depth);
+}
+fn bind_return_anon_region(map: &mut []u64, from: u64) -> bool {
+    for j in map.len() / 2 {
+        if map[j * 2] == from {
+            return map[j * 2 + 1] >= 1000000;
+        }
+    }
+    map.push(from);
+    map.push(1000000);
+    return true;
 }
 fn bind_contract_region(map: &mut []u64, from: u64, to: u64) -> bool {
     for j in map.len() / 2 {
@@ -24270,13 +24294,13 @@ fn param_referent_fits(c: &mut C, left: u64, right: u64, map: &mut []u64, depth:
         return param_referent_fits(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map, depth + 1, fresh_base);
     }
     if (ty_kind(&mut c, left) == 10) || (ty_kind(&mut c, right) == 10) {
-        return types_equal_core(&mut c, base_type(&mut c, left), base_type(&mut c, right), true, &mut map, depth);
+        return types_equal_core(&mut c, base_type(&mut c, left), base_type(&mut c, right), 1, &mut map, depth);
     }
-    return types_equal_core(&mut c, left, right, true, &mut map, depth);
+    return types_equal_core(&mut c, left, right, 1, &mut map, depth);
 }
 fn same_type(c: &mut C, x: u64, y: u64) -> u64 {
     mut map := []u64();
-    return types_equal_core(&mut c, x, y, false, &mut map, 0).u64();
+    return types_equal_core(&mut c, x, y, 0, &mut map, 0).u64();
 }
 fn contains_borrow(c: &mut C, ty: u64, depth: u64) -> bool {
     // Remembered per type, as type_caps is: the stamp's low bit carries the answer.
@@ -54260,6 +54284,29 @@ fn infer_callable(c: &mut C, bound: u64, actual: u64, map: &mut []u64) {
 fn expression_ends(c: &mut C) -> bool {
     return is(&mut c, ";") || is(&mut c, ",") || is(&mut c, ")") || is(&mut c, "}") || is(&mut c, "]");
 }
+// Whether the call whose argument list begins at `c.pos` (just after `(`) ends its enclosing
+// expression right after the matching `)`, so the call's expected type applies to its result.
+fn call_ends_after_close(c: &C) -> bool {
+    mut p := c.pos;
+    mut depth: u64 = 1;
+    while (p < c.toks.len()) && (depth != 0) {
+        k := c.toks[p].kind;
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            depth -= 1;
+        }
+        p += 1;
+    }
+    if depth != 0 {
+        return false;
+    }
+    if p >= c.toks.len() {
+        return true;
+    }
+    nk := c.toks[p].kind;
+    return (nk == 59) || (nk == 44) || (nk == 41) || (nk == 125) || (nk == 93) || (nk == 0);
+}
 fn numbers_contain(xs: &[]u64, x: u64) -> bool {
     for i in xs.len() {
         if xs[i] == x {
@@ -57934,6 +57981,12 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             slots = call_slots(&mut c, f, &ranges, base, name);
         }
     }
+    mut hint_map := []u64();
+    if (more != 0) && (c.raw == 0) && (types != 0) && (expected != NO_TYPE) && (expected != 0)
+        && numbers_contain(&map, NO_TYPE) && call_ends_after_close(&c) {
+        hint_map = copy_numbers(&map);
+        infer_expected(&mut c, c.funcs[f - 1].ret, expected, &mut hint_map);
+    }
     mut slot_k := 0;
     if more != 0 {
         while true {
@@ -57970,6 +58023,8 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             }
             astart := c.pos;
             mut context := NO_TYPE;
+            mut ptarget := NO_TYPE;
+            mut phint := NO_TYPE;
             if argi < count {
                 mut known := 1;
                 for j in map.len() {
@@ -57978,14 +58033,19 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                     }
                 }
                 pformal := c.params[template_first + argi];
-                pk := ty_kind(&mut c, pformal);
                 if known != 0 {
-                    context = bind_types(&mut c, pformal, &map);
-                } else if ((pk == 12) || (pk == 20)) && !mentions_unbound(&mut c, pformal, &map) && !closure_at(&mut c, c.pos) {
-                    // A callable parameter whose own type is fixed already: a named function given
-                    // for it is checked against that type (and its invocation bound) where it is named.
-                    context = bind_types(&mut c, pformal, &map);
-                } else if closure_at(&mut c, c.pos) {
+                    ptarget = bind_types(&mut c, pformal, &map);
+                    context = ptarget;
+                } else if !mentions_unbound(&mut c, pformal, &map) {
+                    ptarget = bind_types(&mut c, pformal, &map);
+                    if !closure_at(&mut c, c.pos) {
+                        context = ptarget;
+                    }
+                }
+                if (ptarget == NO_TYPE) && (hint_map.len() != 0) && !mentions_unbound(&mut c, pformal, &hint_map) {
+                    phint = bind_types(&mut c, pformal, &hint_map);
+                }
+                if (context == NO_TYPE) && closure_at(&mut c, c.pos) {
                     // A closure argument of a generic call: the parameter types the call already
                     // fixes type its parameters; its result is inferred from its body. For a
                     // callable-bound parameter the bound is the type that hints it.
@@ -57994,7 +58054,17 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                     if callable != NO_TYPE {
                         hinted = callable;
                     }
-                    closure_hint(&mut c, hinted, &map);
+                    if hint_map.len() != 0 {
+                        mut merged_hint := copy_numbers(&map);
+                        for hi in merged_hint.len() {
+                            if (merged_hint[hi] == NO_TYPE) && (hi < hint_map.len()) {
+                                merged_hint[hi] = hint_map[hi];
+                            }
+                        }
+                        closure_hint(&mut c, hinted, &merged_hint);
+                    } else {
+                        closure_hint(&mut c, hinted, &map);
+                    }
                 }
             }
             // A reference or view binding passed by name is reborrowed, not moved: `f(r); g(r);`
@@ -58033,18 +58103,21 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                 v = reslice_argument(&mut c, shared_slice, want_shared);
             } else if reborrow != 0 {
                 v = place(&mut c, reborrow - 1, 0);
-            } else if (argi < count) && (c.raw == 0) && string_literal_for_ref(&mut c, c.params[template_first + argi]) {
+            } else if (argi < count) && (c.raw == 0) && string_literal_for_ref(&mut c, if ptarget != NO_TYPE { ptarget } else if phint != NO_TYPE { phint } else { c.params[template_first + argi] }) {
                 // `greet("hi")` for `fn greet(s: &string)`: static zero-alloc `&string`.
                 v = static_literal_string_ref(&mut c);
-            } else if (argi < count) && (c.raw == 0) && string_literal_for_view(&mut c, c.params[template_first + argi]) {
+            } else if (argi < count) && (c.raw == 0) && string_literal_for_view(&mut c, if ptarget != NO_TYPE { ptarget } else if phint != NO_TYPE { phint } else { c.params[template_first + argi] }) {
                 // `f("hi")` for `fn f(s: &[u8])`: static zero-alloc `&[u8]`.
-                v = static_literal_view(&mut c, c.params[template_first + argi]);
+                v = static_literal_view(&mut c, if ptarget != NO_TYPE { ptarget } else if phint != NO_TYPE { phint } else { c.params[template_first + argi] });
             } else {
                 // A named function given for a parameter whose callable type bounds invocation
                 // (`f: FnMut<no_block>(..)`, or `F` bounded so): parsed with that type as its hint,
                 // so function_value proves the bound against the function it names even while the
                 // call's type arguments are not all fixed yet.
                 mut want := context;
+                if (want == NO_TYPE) && (phint != NO_TYPE) && !closure_at(&mut c, c.pos) {
+                    want = phint;
+                }
                 if (want == NO_TYPE) && (argi < count) && (c.raw == 0) && (kind(&mut c) == 1)
                     && ((kind_at(&mut c, c.pos + 1) == 44) || (kind_at(&mut c, c.pos + 1) == 41)
                         || (kind_at(&mut c, c.pos + 1) == 260)
@@ -58081,10 +58154,16 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             }
             if c.raw == 0 {
                 if ((v.ty == 0) || ((c.lit_negative != 0) && (c.lit_start == astart) && (c.lit_end == aend))) && (argi < count) {
-                    formal := c.params[template_first + argi];
-                    if (types == 0) && literal_target(&mut c, formal) {
-                        if adopt_literal(&mut c, astart, aend, formal) {
-                            v = val(v.t, formal);
+                    lit_target := if types == 0 {
+                        c.params[template_first + argi]
+                    } else if ptarget != NO_TYPE {
+                        ptarget
+                    } else {
+                        phint
+                    };
+                    if (lit_target != NO_TYPE) && literal_target(&mut c, lit_target) {
+                        if adopt_literal(&mut c, astart, aend, lit_target) {
+                            v = val(v.t, lit_target);
                         }
                     }
                 }
@@ -58108,11 +58187,20 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                 if (argi + 1 == count) && (ty_kind(&mut c, formal) == 20) && ((ty_mode(&mut c, formal) & CLOSURE_SEND) != 0) {
                     fx_library_entry(&mut c, f - 1, v, astart);
                 }
-                if (types == 0) && is_f32(&mut c, formal) {
-                    v = adopt_float(&mut c, v, astart, aend, formal);
+                flt_target := if types == 0 {
+                    formal
+                } else if ptarget != NO_TYPE {
+                    ptarget
+                } else {
+                    phint
+                };
+                if (flt_target != NO_TYPE) && is_f32(&mut c, flt_target) {
+                    v = adopt_float(&mut c, v, astart, aend, flt_target);
                 }
                 if types == 0 {
                     v = adopt_value(&mut c, v, astart, aend, formal);
+                } else if ptarget != NO_TYPE {
+                    v = adopt_value(&mut c, v, astart, aend, ptarget);
                 }
             }
             if c.raw == 0 {
@@ -58918,7 +59006,8 @@ fn captured_bonds(c: &mut C, result: Val, f: u64, first: u64, map: &[]u64, sourc
             if ((bound != NO_TYPE) && ((ty_mode(&mut c, bound) & (CLOSURE_OWNED + CLOSURE_KEEP)) == 0))
                 || (lent_parameter(&mut c, formal) && ((ty_mode(&mut c, formal) & CLOSURE_BOXED) == 0)) {
                 bt := base_type(&mut c, t);
-                if hidden && (ty_kind(&mut c, bt) == 20) && may_hide_borrow(&mut c, ty_arg(&mut c, bt)) {
+                if (hidden || contains_borrow(&mut c, result.ty, 0)) && (ty_kind(&mut c, bt) == 20)
+                    && (may_hide_borrow(&mut c, ty_arg(&mut c, bt)) || contains_borrow(&mut c, ty_arg(&mut c, bt), 0)) {
                     callback_bonds(&mut c, place_of(&mut c, sources[i]), holder, 0);
                 }
                 continue;
@@ -60282,7 +60371,9 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
             for i in n {
                 holder := c.bonds[i].holder;
                 loan := c.bonds[i].loan;
-                if (loan_live(&mut c, loan) != 0) && ownership::ancestor(&c.check, callee_place, holder) {
+                if (loan_live(&mut c, loan) != 0)
+                    && ownership::ancestor(&c.check, callee_place, holder)
+                    && !is_param_cb_origin(&c, c.check.loans[loan - 1].source) {
                     bond_kind(&mut c, result_place, loan, role);
                 }
             }
@@ -68550,6 +68641,7 @@ fn closure_literal(c: &mut C) -> Val {
     mut names := [][]u8();
     mut params := []u64();
     mut param_regions := 0;
+    mut single_input_region := 0;
     // A local `fn name(..) { .. }` (local_function) comes here at its `fn` with the name still to
     // read: only its parameter list is spelled differently from `|a: u64| -> u64 { .. }`, and its
     // body is a block, as a named function's is.
@@ -68638,6 +68730,9 @@ fn closure_literal(c: &mut C) -> Val {
             }
             inner := c.rnames.replace(outer_names);
             param_regions = inner.len() - 1;
+            if c.input_regions.len() == 1 {
+                single_input_region = c.input_regions[0];
+            }
             c.input_regions = outer_inputs;
             c.parsing_input = outer_parsing;
         }
@@ -68650,7 +68745,12 @@ fn closure_literal(c: &mut C) -> Val {
     }
     if eat(&mut c, "->") {
         ret_at := c.pos;
+        old_out_reg := c.output_region;
+        if single_input_region != 0 {
+            c.output_region = single_input_region;
+        }
         ret = parse_type(&mut c);
+        c.output_region = old_out_reg;
         refuse_unboxed_erasure(&mut c, ret, true, ret_at, "a closure's result");
         if fn_form && !is(&mut c, "{") {
             diag_help(&mut c, "write it as a named function's: `fn(x: u64) -> u64 { x * 2 }`");
@@ -68658,6 +68758,12 @@ fn closure_literal(c: &mut C) -> Val {
         }
     } else if hinted && (hint_ret != NO_TYPE) {
         ret = hint_ret;
+        rk := ty_kind(&mut c, ret);
+        if ((rk == 5) || (rk == 7) || (rk == 27)) && (type_regions(&mut c, ret).len() == 0) && (single_input_region != 0) {
+            mut rrs := []u64();
+            rrs.push(single_input_region);
+            ret = intern_full(&mut c, rk, ty_arg(&mut c, ret), ty_mode(&mut c, ret), rrs);
+        }
     } else if !is(&mut c, "{") {
         // An expression body whose type nothing fixes - `map`'s U, or a closure bound to a name
         // with no expected type (`g := |x: u64| x * 2`): its type is the result. Without this the
@@ -76847,15 +76953,14 @@ fn dot_variant(c: &mut C, expected: u64) -> Val {
                 v := variant(&mut c, ty_arg(&mut c, opt), name, opt);
                 return adopt_value(&mut c, v, dot_at, c.pos, expected);
             }
-        } else {
-            en := unwrap_expected_target(&mut c, expected, EXPECT_ENUM, 0, 0);
-            if en != NO_TYPE {
-                if same_type(&mut c, en, expected) != 0 {
-                    target = en;
-                } else {
-                    v := variant(&mut c, ty_arg(&mut c, en), name, en);
-                    return adopt_value(&mut c, v, dot_at, c.pos, expected);
-                }
+        }
+        en := unwrap_expected_target(&mut c, expected, EXPECT_ENUM, 0, 0);
+        if en != NO_TYPE {
+            if same_type(&mut c, en, expected) != 0 {
+                target = en;
+            } else {
+                v := variant(&mut c, ty_arg(&mut c, en), name, en);
+                return adopt_value(&mut c, v, dot_at, c.pos, expected);
             }
         }
     }
