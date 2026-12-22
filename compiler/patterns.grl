@@ -1,0 +1,1500 @@
+module patterns;
+
+// Unified pattern AST and Maranget usefulness / exhaustiveness / witness solver
+// (docs/design/design-completion.md, Phase 3).
+//
+// Pure data & decision-matrix module with zero dependency on `native.grl`:
+// - `PatArena` holds the parsed syntax tree for every pattern position (`match`,
+//   `if Pat :=`, `while Pat :=`, `Pat := expr else { ... }`, `for Pat in`, `:=`,
+//   and irrefutable function parameters).
+// - `ShapeArena` holds abstract domain descriptors for Maranget checking:
+//   booleans, signed/unsigned integer & char intervals (mapped through an
+//   order-preserving unsigned key bijection `v ^ flip`), tuples, structs, enums
+//   (including `$non_exhaustive`, `Option`, `Result`, union errors, multi-payload
+//   tuple variants, and struct variants), slices (`[]`, `[a, ..rest]`, `[..init, last]`),
+//   and infinite domains (strings, floats, opaque values).
+// - `check_arms` checks every arm and every sub-branch of an or-pattern for
+//   unreachability, checks overall exhaustiveness, and formats an exact missing
+//   witness (e.g. `(true, false)`, `Some(.Blue)`, `[_, _, ..]`, `-1`).
+// - `check_irrefutable` reuses the exact same `is_useful` solver to test whether
+//   a binding/for/param pattern is irrefutable, naming the uncovered case if not.
+
+// ---- Pattern AST kinds -------------------------------------------------------------------------
+pub const PAT_WILD: u64 = 1;
+pub const PAT_BIND: u64 = 2;
+pub const PAT_INT: u64 = 3;
+pub const PAT_BOOL: u64 = 4;
+pub const PAT_RANGE: u64 = 5;
+pub const PAT_TEXT: u64 = 6;
+pub const PAT_TUPLE: u64 = 7;
+pub const PAT_STRUCT: u64 = 8;
+pub const PAT_VARIANT: u64 = 9;
+pub const PAT_OR: u64 = 10;
+pub const PAT_TYPE: u64 = 11;
+pub const PAT_SLICE: u64 = 12;
+pub const PAT_AS: u64 = 13;
+
+// Pat.flags bits:
+// - PAT_BIND / PAT_AS / PAT_TYPE: bit 0 = is_mut
+// - PAT_TYPE: bit 1 = is_wild (`_: T`)
+// - PAT_INT: bit 0 = lo_neg, bit 1 = is_char, bit 2 = is_byte_char
+// - PAT_TEXT: bit 0 = is_bytes (`b"..."`)
+// - PAT_RANGE: bit 0 = has_lo, bit 1 = has_hi, bit 2 = inclusive, bit 3 = is_char,
+//              bit 4 = lo_neg, bit 5 = hi_neg, bit 6 = is_byte_char
+// - PAT_STRUCT: bit 0 = has_rest (`..`), bit 1 = inferred (`{ x, y }`, S13)
+// - PAT_VARIANT: bit 0 = has_parens, bit 1 = has_braces, bit 2 = has_rest (`..`),
+//                bit 3 = is_dot (`.Variant`), bit 4 = is_builtin (`Some`/`None`/`Ok`/`Err`),
+//                bit 5 = is_legacy_bare
+// - PAT_SLICE: bit 0 = has_rest (`..`), bit 1 = rest_is_mut, bit 2 = rest_is_bound
+
+pub const PF_MUT: u64 = 1;
+pub const PF_TYPE_WILD: u64 = 2;
+pub const PF_INT_NEG: u64 = 1;
+pub const PF_INT_CHAR: u64 = 2;
+pub const PF_INT_BYTE: u64 = 4;
+pub const PF_TEXT_BYTES: u64 = 1;
+
+pub const PF_RANGE_LO: u64 = 1;
+pub const PF_RANGE_HI: u64 = 2;
+pub const PF_RANGE_INC: u64 = 4;
+pub const PF_RANGE_CHAR: u64 = 8;
+pub const PF_RANGE_LO_NEG: u64 = 16;
+pub const PF_RANGE_HI_NEG: u64 = 32;
+pub const PF_RANGE_BYTE: u64 = 64;
+
+pub const PF_STRUCT_REST: u64 = 1;
+pub const PF_STRUCT_INFERRED: u64 = 2;
+
+pub const PF_VAR_PARENS: u64 = 1;
+pub const PF_VAR_BRACES: u64 = 2;
+pub const PF_VAR_REST: u64 = 4;
+pub const PF_VAR_DOT: u64 = 8;
+pub const PF_VAR_BUILTIN: u64 = 16;
+pub const PF_VAR_LEGACY_BARE: u64 = 32;
+
+pub const PF_SLICE_REST: u64 = 1;
+pub const PF_SLICE_REST_MUT: u64 = 2;
+pub const PF_SLICE_REST_BOUND: u64 = 4;
+
+// Special resolved_tag values for Result / union error variants:
+pub const TAG_ALL_ERR: u64 = 1000000;
+pub const TAG_DOWNCAST: u64 = 1000001;
+
+pub struct Pat {
+    pub kind: u64,
+    pub at: u64,
+    pub flags: u64,
+    pub lo: u64,
+    pub hi: u64,
+    pub name: []u8,
+    pub mod_name: []u8,
+    pub enum_name: []u8,
+    pub prefix_len: u64,
+    pub tok_lo: u64,
+    pub tok_hi: u64,
+    pub resolved_ty: u64,
+    pub resolved_decl: u64,
+    pub resolved_tag: u64,
+    pub resolved_sub_ty: u64,
+    pub kids: []u64,
+    pub field_names: [][]u8,
+    pub field_indices: []u64,
+}
+
+pub struct PatArena {
+    pub pats: []Pat,
+}
+
+pub fn arena_new() -> PatArena {
+    return PatArena { pats: []Pat() };
+}
+
+pub fn new_pat(kind: u64, at: u64) -> Pat {
+    return Pat {
+        kind: kind,
+        at: at,
+        flags: 0,
+        lo: 0,
+        hi: 0,
+        name: []u8(),
+        mod_name: []u8(),
+        enum_name: []u8(),
+        prefix_len: 0,
+        tok_lo: 0,
+        tok_hi: 0,
+        resolved_ty: 0,
+        resolved_decl: 0,
+        resolved_tag: 0,
+        resolved_sub_ty: 0,
+        kids: []u64(),
+        field_names: [][]u8(),
+        field_indices: []u64(),
+    };
+}
+
+pub fn push_pat(a: &mut PatArena, p: Pat) -> u64 {
+    id := a.pats.len();
+    a.pats.push(p);
+    return id;
+}
+
+// ---- Maranget domain shapes --------------------------------------------------------------------
+pub const SHAPE_INFINITE: u64 = 0;
+pub const SHAPE_BOOL: u64 = 1;
+pub const SHAPE_INT: u64 = 2;
+pub const SHAPE_TUPLE: u64 = 3;
+pub const SHAPE_STRUCT: u64 = 4;
+pub const SHAPE_ENUM: u64 = 5;
+pub const SHAPE_SLICE: u64 = 6;
+
+pub struct EnumCtorShape {
+    pub name: []u8,
+    // 0 = unit/single-payload, 1 = multi-payload tuple, 2 = struct variant
+    pub vkind: u64,
+    pub has_payload: bool,
+    pub child_shapes: []u64,
+    pub field_names: [][]u8,
+    pub is_builtin: bool,
+}
+
+pub struct TypeShape {
+    pub kind: u64,
+    // SHAPE_INT: unsigned key domain [dom_lo, dom_hi] using key = val ^ flip;
+    // is_char excludes surrogate range [55296, 57343].
+    pub dom_lo: u64,
+    pub dom_hi: u64,
+    pub flip: u64,
+    pub is_char: bool,
+    pub is_byte_char: bool,
+    // SHAPE_STRUCT / SHAPE_TUPLE / SHAPE_SLICE (elem = kids[0]):
+    pub type_name: []u8,
+    pub kids: []u64,
+    pub field_names: [][]u8,
+    // SHAPE_ENUM:
+    pub ctors: []EnumCtorShape,
+    pub is_open: bool,
+    pub is_option: bool,
+    pub is_result: bool,
+}
+
+pub struct ShapeArena {
+    pub shapes: []TypeShape,
+}
+
+pub fn shape_arena_new() -> ShapeArena {
+    return ShapeArena { shapes: []TypeShape() };
+}
+
+pub fn push_shape(sa: &mut ShapeArena, s: TypeShape) -> u64 {
+    id := sa.shapes.len();
+    sa.shapes.push(s);
+    return id;
+}
+
+pub fn shape_infinite() -> TypeShape {
+    return TypeShape {
+        kind: SHAPE_INFINITE,
+        dom_lo: 0,
+        dom_hi: 0,
+        flip: 0,
+        is_char: false,
+        is_byte_char: false,
+        type_name: []u8(),
+        kids: []u64(),
+        field_names: [][]u8(),
+        ctors: []EnumCtorShape(),
+        is_open: false,
+        is_option: false,
+        is_result: false,
+    };
+}
+
+pub fn shape_bool() -> TypeShape {
+    mut s := shape_infinite();
+    s.kind = SHAPE_BOOL;
+    return s;
+}
+
+pub fn shape_int(dom_lo: u64, dom_hi: u64, flip: u64, is_char: bool, is_byte_char: bool) -> TypeShape {
+    mut s := shape_infinite();
+    s.kind = SHAPE_INT;
+    s.dom_lo = dom_lo;
+    s.dom_hi = dom_hi;
+    s.flip = flip;
+    s.is_char = is_char;
+    s.is_byte_char = is_byte_char;
+    return s;
+}
+
+pub fn shape_tuple(kids: []u64) -> TypeShape {
+    mut s := shape_infinite();
+    s.kind = SHAPE_TUPLE;
+    s.kids = kids;
+    return s;
+}
+
+pub fn shape_struct(type_name: []u8, kids: []u64, field_names: [][]u8) -> TypeShape {
+    mut s := shape_infinite();
+    s.kind = SHAPE_STRUCT;
+    s.type_name = type_name;
+    s.kids = kids;
+    s.field_names = field_names;
+    return s;
+}
+
+pub fn shape_enum(type_name: []u8, ctors: []EnumCtorShape, is_open: bool, is_option: bool, is_result: bool) -> TypeShape {
+    mut s := shape_infinite();
+    s.kind = SHAPE_ENUM;
+    s.type_name = type_name;
+    s.ctors = ctors;
+    s.is_open = is_open;
+    s.is_option = is_option;
+    s.is_result = is_result;
+    return s;
+}
+
+pub fn shape_slice(elem_shape: u64) -> TypeShape {
+    mut s := shape_infinite();
+    s.kind = SHAPE_SLICE;
+    s.kids.push(elem_shape);
+    return s;
+}
+
+// ---- Normalized Maranget patterns (MPat) -------------------------------------------------------
+pub const MP_WILD: u64 = 0;
+pub const MP_OR: u64 = 1;
+// Bool (tag 0/1), Tuple (tag 0, args), Struct (tag 0, args), Enum/Union/Option/Result (tag k, args)
+pub const MP_CTOR: u64 = 2;
+// Closed unsigned-key interval [lo, hi] in domain space
+pub const MP_INT_RANGE: u64 = 3;
+// Text / byte-string literal (never complete in SHAPE_INFINITE)
+pub const MP_TEXT: u64 = 4;
+// Exact-length slice [p0, ..., pk-1] (tag = k, args = [p0..pk-1])
+pub const MP_SLICE_EXACT: u64 = 5;
+// Open-length slice [p0..pa-1, .., s0..sb-1] (lo = a, hi = b, args = [p0..pa-1, s0..sb-1])
+pub const MP_SLICE_REST: u64 = 6;
+// Downcast of erased error (never completes the error constructor)
+pub const MP_DOWNCAST: u64 = 7;
+
+pub struct MPat {
+    pub kind: u64,
+    pub tag: u64,
+    pub lo: u64,
+    pub hi: u64,
+    pub args: []u64,
+    pub text: []u8,
+}
+
+pub struct MArena {
+    pub nodes: []MPat,
+    pub wild_id: u64,
+}
+
+pub fn marena_new() -> MArena {
+    mut a := MArena { nodes: []MPat(), wild_id: 0 };
+    a.nodes.push(MPat { kind: MP_WILD, tag: 0, lo: 0, hi: 0, args: []u64(), text: []u8() });
+    return a;
+}
+
+pub fn m_wild(ma: &MArena) -> u64 {
+    return ma.wild_id;
+}
+
+pub fn m_or(ma: &mut MArena, alts: []u64) -> u64 {
+    if alts.len() == 0 {
+        return ma.wild_id;
+    }
+    if alts.len() == 1 {
+        return alts[0];
+    }
+    id := ma.nodes.len();
+    ma.nodes.push(MPat { kind: MP_OR, tag: 0, lo: 0, hi: 0, args: alts, text: []u8() });
+    return id;
+}
+
+pub fn m_ctor(ma: &mut MArena, tag: u64, args: []u64) -> u64 {
+    id := ma.nodes.len();
+    ma.nodes.push(MPat { kind: MP_CTOR, tag: tag, lo: 0, hi: 0, args: args, text: []u8() });
+    return id;
+}
+
+pub fn m_int_range(ma: &mut MArena, lo: u64, hi: u64) -> u64 {
+    id := ma.nodes.len();
+    ma.nodes.push(MPat { kind: MP_INT_RANGE, tag: 0, lo: lo, hi: hi, args: []u64(), text: []u8() });
+    return id;
+}
+
+pub fn m_text(ma: &mut MArena, text: []u8) -> u64 {
+    id := ma.nodes.len();
+    ma.nodes.push(MPat { kind: MP_TEXT, tag: 0, lo: 0, hi: 0, args: []u64(), text: text });
+    return id;
+}
+
+pub fn m_slice_exact(ma: &mut MArena, args: []u64) -> u64 {
+    id := ma.nodes.len();
+    ma.nodes.push(MPat { kind: MP_SLICE_EXACT, tag: args.len(), lo: 0, hi: 0, args: args, text: []u8() });
+    return id;
+}
+
+pub fn m_slice_rest(ma: &mut MArena, prefix_len: u64, suffix_len: u64, args: []u64) -> u64 {
+    id := ma.nodes.len();
+    ma.nodes.push(MPat { kind: MP_SLICE_REST, tag: 0, lo: prefix_len, hi: suffix_len, args: args, text: []u8() });
+    return id;
+}
+
+pub fn m_downcast(ma: &mut MArena, type_id: u64) -> u64 {
+    id := ma.nodes.len();
+    ma.nodes.push(MPat { kind: MP_DOWNCAST, tag: type_id, lo: 0, hi: 0, args: []u64(), text: []u8() });
+    return id;
+}
+
+// ---- Formatting helpers for missing witnesses --------------------------------------------------
+fn push_str(out: &mut []u8, s: &[u8]) {
+    for i in s.len() {
+        out.push(s[i]);
+    }
+}
+
+fn push_u64_dec(out: &mut []u8, mut v: u64) {
+    if v == 0 {
+        out.push(48);
+        return;
+    }
+    mut digits := []u8();
+    while v != 0 {
+        digits.push(((v % 10) + 48).u8());
+        v = v / 10;
+    }
+    mut i := digits.len();
+    while i != 0 {
+        i -= 1;
+        out.push(digits[i]);
+    }
+}
+
+fn format_int_key(s: &TypeShape, key: u64) -> []u8 {
+    v := key ^ s.flip;
+    mut out := []u8();
+    if s.is_char {
+        if (32 <= v) && (v <= 126) && (v != 39) && (v != 92) {
+            out.push(39);
+            out.push(v.u8());
+            out.push(39);
+        } else {
+            push_str(&mut out, "'\\u{");
+            hex := b"0123456789abcdef";
+            mut d := []u8();
+            mut x := v;
+            if x == 0 {
+                d.push(48);
+            } else {
+                while x != 0 {
+                    d.push(hex[x & 15]);
+                    x = x >> 4;
+                }
+            }
+            mut i := d.len();
+            while i != 0 {
+                i -= 1;
+                out.push(d[i]);
+            }
+            push_str(&mut out, "}'");
+        }
+        return out;
+    }
+    if (s.flip != 0) && (v >= s.flip) {
+        out.push(45);
+        mag := 0.wrap_sub(v);
+        push_u64_dec(&mut out, mag);
+        return out;
+    }
+    push_u64_dec(&mut out, v);
+    return out;
+}
+
+fn format_wild_ctor(sa: &ShapeArena, shape_id: u64, tag: u64, sub_wits: &[[]u8]) -> []u8 {
+    s := &sa.shapes[shape_id];
+    mut out := []u8();
+    if s.kind == SHAPE_BOOL {
+        if tag == 0 {
+            push_str(&mut out, "false");
+        } else {
+            push_str(&mut out, "true");
+        }
+        return out;
+    }
+    if s.kind == SHAPE_TUPLE {
+        out.push(40);
+        for i in sub_wits.len() {
+            if i != 0 {
+                push_str(&mut out, ", ");
+            }
+            push_str(&mut out, &sub_wits[i]);
+        }
+        out.push(41);
+        return out;
+    }
+    if s.kind == SHAPE_STRUCT {
+        if s.type_name.len() != 0 {
+            push_str(&mut out, &s.type_name);
+            out.push(32);
+        }
+        push_str(&mut out, "{ ");
+        for i in sub_wits.len() {
+            if i != 0 {
+                push_str(&mut out, ", ");
+            }
+            if i < s.field_names.len() {
+                push_str(&mut out, &s.field_names[i]);
+                push_str(&mut out, ": ");
+            }
+            push_str(&mut out, &sub_wits[i]);
+        }
+        push_str(&mut out, " }");
+        return out;
+    }
+    if s.kind == SHAPE_ENUM {
+        if tag >= s.ctors.len() {
+            out.push(95);
+            return out;
+        }
+        ctor := &s.ctors[tag];
+        if !ctor.is_builtin && !s.is_option && !s.is_result {
+            out.push(46);
+        }
+        push_str(&mut out, &ctor.name);
+        if ctor.vkind == 2 {
+            push_str(&mut out, " { ");
+            for i in sub_wits.len() {
+                if i != 0 {
+                    push_str(&mut out, ", ");
+                }
+                if i < ctor.field_names.len() {
+                    push_str(&mut out, &ctor.field_names[i]);
+                    push_str(&mut out, ": ");
+                }
+                push_str(&mut out, &sub_wits[i]);
+            }
+            push_str(&mut out, " }");
+        } else if ctor.has_payload || (sub_wits.len() != 0) {
+            out.push(40);
+            for i in sub_wits.len() {
+                if i != 0 {
+                    push_str(&mut out, ", ");
+                }
+                push_str(&mut out, &sub_wits[i]);
+            }
+            out.push(41);
+        }
+        return out;
+    }
+    out.push(95);
+    return out;
+}
+
+fn format_slice_witness(elems: &[[]u8], open_tail: bool) -> []u8 {
+    mut out := []u8();
+    out.push(91);
+    for i in elems.len() {
+        if i != 0 {
+            push_str(&mut out, ", ");
+        }
+        push_str(&mut out, &elems[i]);
+    }
+    if open_tail {
+        if elems.len() != 0 {
+            push_str(&mut out, ", ");
+        }
+        push_str(&mut out, "..");
+    }
+    out.push(93);
+    return out;
+}
+
+// ---- Matrix helpers ----------------------------------------------------------------------------
+fn copy_row(r: &[u64]) -> []u64 {
+    mut out := []u64();
+    for i in r.len() {
+        out.push(r[i]);
+    }
+    return out;
+}
+
+fn tail_row(r: &[u64]) -> []u64 {
+    mut out := []u64();
+    mut i := 1;
+    while i < r.len() {
+        out.push(r[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn concat_row(prefix: &[u64], rest: &[u64], rest_from: u64) -> []u64 {
+    mut out := []u64();
+    for i in prefix.len() {
+        out.push(prefix[i]);
+    }
+    mut j := rest_from;
+    while j < rest.len() {
+        out.push(rest[j]);
+        j += 1;
+    }
+    return out;
+}
+
+fn wilds(ma: &MArena, n: u64) -> []u64 {
+    mut out := []u64();
+    for _ in n {
+        out.push(ma.wild_id);
+    }
+    return out;
+}
+
+fn ctor_arity(sa: &ShapeArena, shape_id: u64, tag: u64) -> u64 {
+    s := &sa.shapes[shape_id];
+    if (s.kind == SHAPE_TUPLE) || (s.kind == SHAPE_STRUCT) {
+        return s.kids.len();
+    }
+    if s.kind == SHAPE_ENUM {
+        if tag < s.ctors.len() {
+            return s.ctors[tag].child_shapes.len();
+        }
+    }
+    return 0;
+}
+
+fn ctor_child_shapes(sa: &ShapeArena, shape_id: u64, tag: u64) -> []u64 {
+    s := &sa.shapes[shape_id];
+    if (s.kind == SHAPE_TUPLE) || (s.kind == SHAPE_STRUCT) {
+        return copy_row(&s.kids);
+    }
+    if s.kind == SHAPE_ENUM {
+        if tag < s.ctors.len() {
+            return copy_row(&s.ctors[tag].child_shapes);
+        }
+    }
+    return []u64();
+}
+
+// Expand leading MP_OR nodes in a row into multiple flat rows.
+fn expand_row_head(ma: &MArena, row: &[u64], out: &mut [][]u64) {
+    if row.len() == 0 {
+        out.push([]u64());
+        return;
+    }
+    p := &ma.nodes[row[0]];
+    if p.kind == MP_OR {
+        for i in p.args.len() {
+            mut r := []u64();
+            r.push(p.args[i]);
+            mut j := 1;
+            while j < row.len() {
+                r.push(row[j]);
+                j += 1;
+            }
+            expand_row_head(ma, &r, out);
+        }
+        return;
+    }
+    out.push(copy_row(row));
+}
+
+fn expand_matrix_heads(ma: &MArena, matrix: &[[]u64]) -> [][]u64 {
+    mut out := [][]u64();
+    for i in matrix.len() {
+        expand_row_head(ma, &matrix[i], &mut out);
+    }
+    return out;
+}
+
+// Specialize matrix on constructor `tag` of arity `arity`.
+fn specialize_ctor(ma: &MArena, flat: &[[]u64], tag: u64, arity: u64) -> [][]u64 {
+    mut out := [][]u64();
+    for i in flat.len() {
+        row := &flat[i];
+        p := &ma.nodes[row[0]];
+        if p.kind == MP_WILD {
+            w := wilds(ma, arity);
+            out.push(concat_row(&w, row, 1));
+        } else if (p.kind == MP_CTOR) && (p.tag == tag) {
+            if p.args.len() == arity {
+                out.push(concat_row(&p.args, row, 1));
+            } else {
+                mut args := copy_row(&p.args);
+                while args.len() < arity {
+                    args.push(ma.wild_id);
+                }
+                out.push(concat_row(&args, row, 1));
+            }
+        }
+    }
+    return out;
+}
+
+// Specialize matrix on an integer interval [lo, hi] (row matches if its interval overlaps [lo, hi];
+// for soundness on elementary intervals, [lo, hi] is either completely contained in the row's interval
+// or disjoint from it!).
+fn specialize_int(ma: &MArena, flat: &[[]u64], lo: u64, hi: u64) -> [][]u64 {
+    mut out := [][]u64();
+    for i in flat.len() {
+        row := &flat[i];
+        p := &ma.nodes[row[0]];
+        if p.kind == MP_WILD {
+            out.push(tail_row(row));
+        } else if (p.kind == MP_INT_RANGE) && (p.lo <= lo) && (hi <= p.hi) {
+            out.push(tail_row(row));
+        }
+    }
+    return out;
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn specialize_text(ma: &MArena, flat: &[[]u64], text: &[u8]) -> [][]u64 {
+    mut out := [][]u64();
+    for i in flat.len() {
+        row := &flat[i];
+        p := &ma.nodes[row[0]];
+        if p.kind == MP_WILD {
+            out.push(tail_row(row));
+        } else if (p.kind == MP_TEXT) && bytes_eq(&p.text, text) {
+            out.push(tail_row(row));
+        }
+    }
+    return out;
+}
+
+fn specialize_downcast(ma: &MArena, flat: &[[]u64], tid: u64) -> [][]u64 {
+    mut out := [][]u64();
+    for i in flat.len() {
+        row := &flat[i];
+        p := &ma.nodes[row[0]];
+        if p.kind == MP_WILD {
+            out.push(tail_row(row));
+        } else if (p.kind == MP_DOWNCAST) && (p.tag == tid) {
+            out.push(tail_row(row));
+        }
+    }
+    return out;
+}
+
+// Expand a slice pattern to exact length `len` (returns empty if incompatible).
+fn slice_pat_for_len(ma: &MArena, p: &MPat, len: u64, out_args: &mut []u64) -> bool {
+    if p.kind == MP_WILD {
+        for _ in len {
+            out_args.push(ma.wild_id);
+        }
+        return true;
+    }
+    if p.kind == MP_SLICE_EXACT {
+        if p.tag != len {
+            return false;
+        }
+        for i in p.args.len() {
+            out_args.push(p.args[i]);
+        }
+        return true;
+    }
+    if p.kind == MP_SLICE_REST {
+        min_len := p.lo + p.hi;
+        if len < min_len {
+            return false;
+        }
+        for i in p.lo {
+            out_args.push(p.args[i]);
+        }
+        mid := len - min_len;
+        for _ in mid {
+            out_args.push(ma.wild_id);
+        }
+        for j in p.hi {
+            out_args.push(p.args[p.lo + j]);
+        }
+        return true;
+    }
+    return false;
+}
+
+fn specialize_slice(ma: &MArena, flat: &[[]u64], len: u64) -> [][]u64 {
+    mut out := [][]u64();
+    for i in flat.len() {
+        row := &flat[i];
+        p := &ma.nodes[row[0]];
+        mut args := []u64();
+        if slice_pat_for_len(ma, p, len, &mut args) {
+            out.push(concat_row(&args, row, 1));
+        }
+    }
+    return out;
+}
+
+fn default_matrix(ma: &MArena, flat: &[[]u64]) -> [][]u64 {
+    mut out := [][]u64();
+    for i in flat.len() {
+        row := &flat[i];
+        if ma.nodes[row[0]].kind == MP_WILD {
+            out.push(tail_row(row));
+        }
+    }
+    return out;
+}
+
+// ---- Integer interval splitting & gap detection (unsigned key domain) --------------------------
+// Given sorted/unsorted closed intervals [lo_i, hi_i] inside [dom_lo, dom_hi], compute
+// disjoint elementary intervals partitioning [dom_lo, dom_hi] (skipping UTF-16 surrogates
+// when `is_char` is true), and report whether any point is uncovered.
+struct IntervalSplit {
+    // Disjoint covered elementary intervals: pairs (lo, hi)
+    cov_lo: []u64,
+    cov_hi: []u64,
+    has_gap: bool,
+    first_gap: u64,
+}
+
+fn sort_u64(arr: &mut []u64) {
+    // Insertion sort (small n: number of distinct endpoints in a single match column).
+    mut i := 1;
+    while i < arr.len() {
+        v := arr[i];
+        mut j := i;
+        while (j > 0) && (arr[j - 1] > v) {
+            arr[j] = arr[j - 1];
+            j -= 1;
+        }
+        arr[j] = v;
+        i += 1;
+    }
+}
+
+fn split_int_intervals(dom_lo: u64, dom_hi: u64, is_char: bool, ilo: &[u64], ihi: &[u64]) -> IntervalSplit {
+    // Collect candidate split points (starts of elementary intervals):
+    // dom_lo, each clamped lo, each clamped hi + 1 (if hi < dom_hi),
+    // and for char: 55296 and 57344.
+    mut pts := []u64();
+    pts.push(dom_lo);
+    if is_char {
+        if (dom_lo <= 55296) && (55296 <= dom_hi) {
+            pts.push(55296);
+        }
+        if (dom_lo <= 57344) && (57344 <= dom_hi) {
+            pts.push(57344);
+        }
+    }
+    for i in ilo.len() {
+        mut a := ilo[i];
+        mut b := ihi[i];
+        if (b < dom_lo) || (a > dom_hi) || (a > b) {
+            continue;
+        }
+        if a < dom_lo { a = dom_lo; }
+        if b > dom_hi { b = dom_hi; }
+        pts.push(a);
+        if b < dom_hi {
+            pts.push(b + 1);
+        }
+    }
+    sort_u64(&mut pts);
+    // Deduplicate sorted starts
+    mut starts := []u64();
+    for i in pts.len() {
+        if (starts.len() == 0) || (starts[starts.len() - 1] != pts[i]) {
+            starts.push(pts[i]);
+        }
+    }
+    mut cov_lo := []u64();
+    mut cov_hi := []u64();
+    mut has_gap := false;
+    mut first_gap := dom_lo;
+    for i in starts.len() {
+        seg_lo := starts[i];
+        mut seg_hi := dom_hi;
+        if i + 1 < starts.len() {
+            seg_hi = starts[i + 1] - 1;
+        }
+        // Skip invalid UTF-16 surrogates [55296, 57343]
+        if is_char && (seg_lo >= 55296) && (seg_hi <= 57343) {
+            continue;
+        }
+        // Check if any interval covers [seg_lo, seg_hi] (by construction of split points,
+        // every input interval either fully covers or is disjoint from [seg_lo, seg_hi]).
+        mut covered := false;
+        for j in ilo.len() {
+            if (ilo[j] <= seg_lo) && (seg_hi <= ihi[j]) {
+                covered = true;
+                break;
+            }
+        }
+        if covered {
+            cov_lo.push(seg_lo);
+            cov_hi.push(seg_hi);
+        } else if !has_gap {
+            has_gap = true;
+            first_gap = seg_lo;
+        }
+    }
+    return IntervalSplit { cov_lo: cov_lo, cov_hi: cov_hi, has_gap: has_gap, first_gap: first_gap };
+}
+
+// ---- Core Maranget `is_useful` returning witness vector ----------------------------------------
+pub struct UsefulResult {
+    pub useful: bool,
+    pub witness: [][]u8,
+}
+
+fn no_witness() -> UsefulResult {
+    return UsefulResult { useful: false, witness: [][]u8() };
+}
+
+fn with_witness(head: []u8, rest: &[[]u8]) -> UsefulResult {
+    mut w := [][]u8();
+    w.push(head);
+    for i in rest.len() {
+        w.push(rest[i].clone());
+    }
+    return UsefulResult { useful: true, witness: w };
+}
+
+fn wild_bytes() -> []u8 {
+    mut b := []u8();
+    b.push(95);
+    return b;
+}
+
+pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], shapes: &[u64], depth: u64) -> UsefulResult {
+    if depth > 64 {
+        // Conservative fuel guard against pathological deeply-nested recursive matches.
+        mut w := [][]u8();
+        for _ in row.len() {
+            w.push(wild_bytes());
+        }
+        return UsefulResult { useful: true, witness: w };
+    }
+    if row.len() == 0 {
+        if matrix.len() == 0 {
+            return UsefulResult { useful: true, witness: [][]u8() };
+        }
+        return no_witness();
+    }
+    flat := expand_matrix_heads(ma, matrix);
+    p0 := &ma.nodes[row[0]];
+    sh0 := shapes[0];
+    shape := &sa.shapes[sh0];
+
+    // 1. Or-pattern in query row: useful if ANY branch is useful.
+    if p0.kind == MP_OR {
+        for i in p0.args.len() {
+            mut q := []u64();
+            q.push(p0.args[i]);
+            mut j := 1;
+            while j < row.len() {
+                q.push(row[j]);
+                j += 1;
+            }
+            res := is_useful(sa, ma, &flat, &q, shapes, depth + 1);
+            if res.useful {
+                return res;
+            }
+        }
+        return no_witness();
+    }
+
+    // 2. Concrete constructor in query row (bool / tuple / struct / enum).
+    if p0.kind == MP_CTOR {
+        arity := ctor_arity(sa, sh0, p0.tag);
+        sub_mat := specialize_ctor(ma, &flat, p0.tag, arity);
+        mut qargs := []u64();
+        for qi in arity {
+            if qi < p0.args.len() {
+                qargs.push(p0.args[qi]);
+            } else {
+                qargs.push(ma.wild_id);
+            }
+        }
+        sub_row := concat_row(&qargs, row, 1);
+        cshapes := ctor_child_shapes(sa, sh0, p0.tag);
+        sub_shapes := concat_row(&cshapes, shapes, 1);
+        res := is_useful(sa, ma, &sub_mat, &sub_row, &sub_shapes, depth + 1);
+        if !res.useful {
+            return no_witness();
+        }
+        mut sub_w := [][]u8();
+        for i in arity {
+            sub_w.push(res.witness[i].clone());
+        }
+        mut tail_w := [][]u8();
+        mut j := arity;
+        while j < res.witness.len() {
+            tail_w.push(res.witness[j].clone());
+            j += 1;
+        }
+        return with_witness(format_wild_ctor(sa, sh0, p0.tag, &sub_w), &tail_w);
+    }
+
+    // 3. Integer/char interval in query row.
+    if p0.kind == MP_INT_RANGE {
+        mut ilo := []u64();
+        mut ihi := []u64();
+        for i in flat.len() {
+            fp := &ma.nodes[flat[i][0]];
+            if fp.kind == MP_INT_RANGE {
+                ilo.push(fp.lo);
+                ihi.push(fp.hi);
+            }
+        }
+        sp := split_int_intervals(p0.lo, p0.hi, shape.is_char, &ilo, &ihi);
+        sub_shapes := tail_row(shapes);
+        sub_row := tail_row(row);
+        if sp.has_gap {
+            dmat := default_matrix(ma, &flat);
+            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+            if res.useful {
+                return with_witness(format_int_key(shape, sp.first_gap), &res.witness);
+            }
+        }
+        for i in sp.cov_lo.len() {
+            smat := specialize_int(ma, &flat, sp.cov_lo[i], sp.cov_hi[i]);
+            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+            if res.useful {
+                return with_witness(format_int_key(shape, sp.cov_lo[i]), &res.witness);
+            }
+        }
+        return no_witness();
+    }
+
+    // 4. Text literal in query row.
+    if p0.kind == MP_TEXT {
+        smat := specialize_text(ma, &flat, &p0.text);
+        sub_row := tail_row(row);
+        sub_shapes := tail_row(shapes);
+        res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+        if !res.useful {
+            return no_witness();
+        }
+        mut lit := []u8();
+        lit.push(34);
+        push_str(&mut lit, &p0.text);
+        lit.push(34);
+        return with_witness(lit, &res.witness);
+    }
+
+    // 5. Erased error downcast in query row.
+    if p0.kind == MP_DOWNCAST {
+        smat := specialize_downcast(ma, &flat, p0.tag);
+        sub_row := tail_row(row);
+        sub_shapes := tail_row(shapes);
+        res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+        if !res.useful {
+            return no_witness();
+        }
+        return with_witness(wild_bytes(), &res.witness);
+    }
+
+    // 6. Exact slice pattern in query row.
+    if p0.kind == MP_SLICE_EXACT {
+        len := p0.tag;
+        smat := specialize_slice(ma, &flat, len);
+        sub_row := concat_row(&p0.args, row, 1);
+        mut eshapes := []u64();
+        elem_sh := shape.kids[0];
+        for _ in len {
+            eshapes.push(elem_sh);
+        }
+        sub_shapes := concat_row(&eshapes, shapes, 1);
+        res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+        if !res.useful {
+            return no_witness();
+        }
+        mut ew := [][]u8();
+        for i in len {
+            ew.push(res.witness[i].clone());
+        }
+        mut tail_w := [][]u8();
+        mut j := len;
+        while j < res.witness.len() {
+            tail_w.push(res.witness[j].clone());
+            j += 1;
+        }
+        return with_witness(format_slice_witness(&ew, false), &tail_w);
+    }
+
+    // 7. Rest slice pattern in query row `[p0..pa-1, .., s0..sb-1]`.
+    if p0.kind == MP_SLICE_REST {
+        min_q := p0.lo + p0.hi;
+        mut max_l := min_q;
+        for i in flat.len() {
+            fp := &ma.nodes[flat[i][0]];
+            if (fp.kind == MP_SLICE_EXACT) && (fp.tag > max_l) {
+                max_l = fp.tag;
+            }
+            if (fp.kind == MP_SLICE_REST) && (fp.lo + fp.hi > max_l) {
+                max_l = fp.lo + fp.hi;
+            }
+        }
+        elem_sh := shape.kids[0];
+        mut l := min_q;
+        while l <= max_l + 1 {
+            smat := specialize_slice(ma, &flat, l);
+            mut qargs := []u64();
+            _ := slice_pat_for_len(ma, p0, l, &mut qargs);
+            sub_row := concat_row(&qargs, row, 1);
+            mut eshapes := []u64();
+            for _ in l {
+                eshapes.push(elem_sh);
+            }
+            sub_shapes := concat_row(&eshapes, shapes, 1);
+            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+            if res.useful {
+                mut ew := [][]u8();
+                for i in l {
+                    ew.push(res.witness[i].clone());
+                }
+                mut tail_w := [][]u8();
+                mut j := l;
+                while j < res.witness.len() {
+                    tail_w.push(res.witness[j].clone());
+                    j += 1;
+                }
+                return with_witness(format_slice_witness(&ew, l > max_l), &tail_w);
+            }
+            l += 1;
+        }
+        return no_witness();
+    }
+
+    // 8. Query head is MP_WILD: branch on domain shape!
+    // (a) Single-constructor products (tuple / struct): always complete!
+    if (shape.kind == SHAPE_TUPLE) || (shape.kind == SHAPE_STRUCT) {
+        arity := shape.kids.len();
+        sub_mat := specialize_ctor(ma, &flat, 0, arity);
+        w := wilds(ma, arity);
+        sub_row := concat_row(&w, row, 1);
+        sub_shapes := concat_row(&shape.kids, shapes, 1);
+        res := is_useful(sa, ma, &sub_mat, &sub_row, &sub_shapes, depth + 1);
+        if !res.useful {
+            return no_witness();
+        }
+        mut sub_w := [][]u8();
+        for i in arity {
+            sub_w.push(res.witness[i].clone());
+        }
+        mut tail_w := [][]u8();
+        mut j := arity;
+        while j < res.witness.len() {
+            tail_w.push(res.witness[j].clone());
+            j += 1;
+        }
+        return with_witness(format_wild_ctor(sa, sh0, 0, &sub_w), &tail_w);
+    }
+
+    // (b) Booleans (2 constructors: false = 0, true = 1).
+    if shape.kind == SHAPE_BOOL {
+        mut seen0 := false;
+        mut seen1 := false;
+        for i in flat.len() {
+            fp := &ma.nodes[flat[i][0]];
+            if fp.kind == MP_CTOR {
+                if fp.tag == 0 { seen0 = true; }
+                if fp.tag == 1 { seen1 = true; }
+            }
+        }
+        sub_row := tail_row(row);
+        sub_shapes := tail_row(shapes);
+        if seen0 && seen1 {
+            // Complete signature: test both false and true.
+            for tag in 2 {
+                smat := specialize_ctor(ma, &flat, tag, 0);
+                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+                if res.useful {
+                    empty_w := [][]u8();
+                    return with_witness(format_wild_ctor(sa, sh0, tag, &empty_w), &res.witness);
+                }
+            }
+            return no_witness();
+        }
+        dmat := default_matrix(ma, &flat);
+        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+        if !res.useful {
+            return no_witness();
+        }
+        if !seen0 && !seen1 {
+            return with_witness(wild_bytes(), &res.witness);
+        }
+        missing_tag := if !seen0 { 0 } else { 1 };
+        empty_w := [][]u8();
+        return with_witness(format_wild_ctor(sa, sh0, missing_tag, &empty_w), &res.witness);
+    }
+
+    // (c) Enums (including Option, Result, union errors, $non_exhaustive).
+    if shape.kind == SHAPE_ENUM {
+        nctors := shape.ctors.len();
+        mut seen := []u64();
+        for _ in nctors {
+            seen.push(0);
+        }
+        mut seen_count := 0;
+        for i in flat.len() {
+            fp := &ma.nodes[flat[i][0]];
+            if (fp.kind == MP_CTOR) && (fp.tag < nctors) {
+                if seen[fp.tag] == 0 {
+                    seen[fp.tag] = 1;
+                    seen_count += 1;
+                }
+            }
+        }
+        if !shape.is_open && (nctors != 0) && (seen_count == nctors) {
+            // Complete signature! Test every constructor.
+            for tag in nctors {
+                arity := shape.ctors[tag].child_shapes.len();
+                smat := specialize_ctor(ma, &flat, tag, arity);
+                w := wilds(ma, arity);
+                sub_row := concat_row(&w, row, 1);
+                sub_shapes := concat_row(&shape.ctors[tag].child_shapes, shapes, 1);
+                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+                if res.useful {
+                    mut sub_w := [][]u8();
+                    for k in arity {
+                        sub_w.push(res.witness[k].clone());
+                    }
+                    mut tail_w := [][]u8();
+                    mut j := arity;
+                    while j < res.witness.len() {
+                        tail_w.push(res.witness[j].clone());
+                        j += 1;
+                    }
+                    return with_witness(format_wild_ctor(sa, sh0, tag, &sub_w), &tail_w);
+                }
+            }
+            return no_witness();
+        }
+        // Incomplete signature (or $non_exhaustive): check default matrix.
+        dmat := default_matrix(ma, &flat);
+        sub_row := tail_row(row);
+        sub_shapes := tail_row(shapes);
+        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+        if !res.useful {
+            return no_witness();
+        }
+        if seen_count == 0 {
+            if (nctors == 0) || shape.is_open {
+                return with_witness(wild_bytes(), &res.witness);
+            }
+            // If all rows had wildcards or matrix was empty: still name first constructor if useful at top-level.
+            if flat.len() == 0 {
+                mut sub_w := [][]u8();
+                for _ in shape.ctors[0].child_shapes.len() {
+                    sub_w.push(wild_bytes());
+                }
+                return with_witness(format_wild_ctor(sa, sh0, 0, &sub_w), &res.witness);
+            }
+            return with_witness(wild_bytes(), &res.witness);
+        }
+        // Name the first uncovered variant (or `_` if all known variants are covered and enum is $non_exhaustive).
+        for tag in nctors {
+            if seen[tag] == 0 {
+                mut sub_w := [][]u8();
+                for _ in shape.ctors[tag].child_shapes.len() {
+                    sub_w.push(wild_bytes());
+                }
+                return with_witness(format_wild_ctor(sa, sh0, tag, &sub_w), &res.witness);
+            }
+        }
+        return with_witness(wild_bytes(), &res.witness);
+    }
+
+    // (d) Integers & chars (exact closed interval coverage over [dom_lo, dom_hi]).
+    if shape.kind == SHAPE_INT {
+        mut ilo := []u64();
+        mut ihi := []u64();
+        for i in flat.len() {
+            fp := &ma.nodes[flat[i][0]];
+            if fp.kind == MP_INT_RANGE {
+                ilo.push(fp.lo);
+                ihi.push(fp.hi);
+            }
+        }
+        sub_row := tail_row(row);
+        sub_shapes := tail_row(shapes);
+        if ilo.len() == 0 {
+            dmat := default_matrix(ma, &flat);
+            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+            if !res.useful {
+                return no_witness();
+            }
+            return with_witness(wild_bytes(), &res.witness);
+        }
+        sp := split_int_intervals(shape.dom_lo, shape.dom_hi, shape.is_char, &ilo, &ihi);
+        if !sp.has_gap {
+            // Complete interval cover! Test every elementary interval.
+            for i in sp.cov_lo.len() {
+                smat := specialize_int(ma, &flat, sp.cov_lo[i], sp.cov_hi[i]);
+                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+                if res.useful {
+                    return with_witness(format_int_key(shape, sp.cov_lo[i]), &res.witness);
+                }
+            }
+            return no_witness();
+        }
+        dmat := default_matrix(ma, &flat);
+        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+        if !res.useful {
+            return no_witness();
+        }
+        return with_witness(format_int_key(shape, sp.first_gap), &res.witness);
+    }
+
+    // (e) Slices (`[]`, `[a]`, `[first, ..rest]`, `[..init, last]`, `[first, ..mid, last]`).
+    if shape.kind == SHAPE_SLICE {
+        mut has_rest := false;
+        mut max_l := 0;
+        mut any_slice := false;
+        for i in flat.len() {
+            fp := &ma.nodes[flat[i][0]];
+            if fp.kind == MP_SLICE_EXACT {
+                any_slice = true;
+                if fp.tag > max_l {
+                    max_l = fp.tag;
+                }
+            } else if fp.kind == MP_SLICE_REST {
+                any_slice = true;
+                has_rest = true;
+                if fp.lo + fp.hi > max_l {
+                    max_l = fp.lo + fp.hi;
+                }
+            }
+        }
+        if !any_slice {
+            dmat := default_matrix(ma, &flat);
+            sub_row := tail_row(row);
+            sub_shapes := tail_row(shapes);
+            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+            if !res.useful {
+                return no_witness();
+            }
+            return with_witness(wild_bytes(), &res.witness);
+        }
+        elem_sh := shape.kids[0];
+        if has_rest {
+            // Complete length signature: test every exact length 0..=max_l AND representative length max_l + 1.
+            mut l := 0;
+            while l <= max_l + 1 {
+                smat := specialize_slice(ma, &flat, l);
+                w := wilds(ma, l);
+                sub_row := concat_row(&w, row, 1);
+                mut eshapes := []u64();
+                for _ in l {
+                    eshapes.push(elem_sh);
+                }
+                sub_shapes := concat_row(&eshapes, shapes, 1);
+                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+                if res.useful {
+                    mut ew := [][]u8();
+                    for k in l {
+                        ew.push(res.witness[k].clone());
+                    }
+                    mut tail_w := [][]u8();
+                    mut j := l;
+                    while j < res.witness.len() {
+                        tail_w.push(res.witness[j].clone());
+                        j += 1;
+                    }
+                    return with_witness(format_slice_witness(&ew, l > max_l), &tail_w);
+                }
+                l += 1;
+            }
+            return no_witness();
+        }
+        // Incomplete: no `..` slice pattern in column 0, so length >= max_l + 1 is uncovered by slice pats.
+        dmat := default_matrix(ma, &flat);
+        sub_row := tail_row(row);
+        sub_shapes := tail_row(shapes);
+        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+        if !res.useful {
+            return no_witness();
+        }
+        // Also check smaller uncovered lengths first (e.g. `[]` if missing) for crisp witnesses!
+        mut missing_len := max_l + 1;
+        mut open_tail := true;
+        mut l := 0;
+        while l <= max_l {
+            mut has_l := false;
+            for i in flat.len() {
+                fp := &ma.nodes[flat[i][0]];
+                if (fp.kind == MP_SLICE_EXACT) && (fp.tag == l) {
+                    has_l = true;
+                    break;
+                }
+            }
+            if !has_l {
+                missing_len = l;
+                open_tail = false;
+                break;
+            }
+            l += 1;
+        }
+        mut ew := [][]u8();
+        for _ in missing_len {
+            ew.push(wild_bytes());
+        }
+        return with_witness(format_slice_witness(&ew, open_tail), &res.witness);
+    }
+
+    // (f) Infinite domain (strings, floats, opaque, etc.): never complete without wildcards.
+    dmat := default_matrix(ma, &flat);
+    sub_row := tail_row(row);
+    sub_shapes := tail_row(shapes);
+    res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+    if !res.useful {
+        return no_witness();
+    }
+    return with_witness(wild_bytes(), &res.witness);
+}
+
+// ---- High-level match & irrefutability checking API --------------------------------------------
+pub struct ArmCheckInput {
+    pub pat_id: u64,
+    pub mpat: u64,
+    pub at: u64,
+    pub guarded: bool,
+    pub is_wild: bool,
+}
+
+pub struct MatchCheckResult {
+    pub exhaustive: bool,
+    pub has_unreachable: bool,
+    pub unreachable_at: u64,
+    pub unreachable_is_wild: bool,
+    pub unreachable_is_subpat: bool,
+    pub missing_witness: []u8,
+}
+
+// Check each arm (and each branch of a top-level or-pattern) for unreachability, then check
+// whether all unguarded arms together exhaust `root_shape`.
+pub fn check_match(sa: &ShapeArena, ma: &MArena, root_shape: u64, arms: &[ArmCheckInput]) -> MatchCheckResult {
+    mut shapes := []u64();
+    shapes.push(root_shape);
+    mut covered := [][]u64();
+    mut has_unreach := false;
+    mut unreach_at := 0;
+    mut unreach_wild := false;
+    mut unreach_sub := false;
+
+    for i in arms.len() {
+        arm := &arms[i];
+        mp := &ma.nodes[arm.mpat];
+        if mp.kind == MP_OR {
+            // Check each branch of a top-level or-pattern against covered + earlier branches of this arm.
+            mut local_cov := [][]u64();
+            for c in covered.len() {
+                local_cov.push(copy_row(&covered[c]));
+            }
+            mut any_useful := false;
+            for b in mp.args.len() {
+                mut brow := []u64();
+                brow.push(mp.args[b]);
+                u := is_useful(sa, ma, &local_cov, &brow, &shapes, 0);
+                if u.useful {
+                    any_useful = true;
+                    local_cov.push(brow);
+                } else if !has_unreach {
+                    has_unreach = true;
+                    unreach_at = arm.at;
+                    unreach_wild = false;
+                    unreach_sub = true;
+                }
+            }
+            if !any_useful && !has_unreach {
+                has_unreach = true;
+                unreach_at = arm.at;
+                unreach_wild = arm.is_wild;
+                unreach_sub = false;
+            }
+        } else {
+            mut qrow := []u64();
+            qrow.push(arm.mpat);
+            u := is_useful(sa, ma, &covered, &qrow, &shapes, 0);
+            if !u.useful && !has_unreach {
+                has_unreach = true;
+                unreach_at = arm.at;
+                unreach_wild = arm.is_wild;
+                unreach_sub = false;
+            }
+        }
+        if !arm.guarded {
+            mut add_row := []u64();
+            add_row.push(arm.mpat);
+            covered.push(add_row);
+        }
+    }
+
+    mut wild_q := []u64();
+    wild_q.push(ma.wild_id);
+    miss := is_useful(sa, ma, &covered, &wild_q, &shapes, 0);
+    if miss.useful {
+        mut w := []u8();
+        if miss.witness.len() != 0 {
+            w = miss.witness[0].clone();
+        } else {
+            w.push(95);
+        }
+        return MatchCheckResult {
+            exhaustive: false,
+            has_unreachable: has_unreach,
+            unreachable_at: unreach_at,
+            unreachable_is_wild: unreach_wild,
+            unreachable_is_subpat: unreach_sub,
+            missing_witness: w,
+        };
+    }
+    return MatchCheckResult {
+        exhaustive: true,
+        has_unreachable: has_unreach,
+        unreachable_at: unreach_at,
+        unreachable_is_wild: unreach_wild,
+        unreachable_is_subpat: unreach_sub,
+        missing_witness: []u8(),
+    };
+}
+
+// Check whether a single pattern `mpat` is irrefutable for `root_shape`.
+// Returns empty bytes if irrefutable, or the formatted uncovered witness if refutable.
+pub fn check_irrefutable(sa: &ShapeArena, ma: &MArena, root_shape: u64, mpat: u64) -> []u8 {
+    mut shapes := []u64();
+    shapes.push(root_shape);
+    mut mat := [][]u64();
+    mut r := []u64();
+    r.push(mpat);
+    mat.push(r);
+    mut wild_q := []u64();
+    wild_q.push(ma.wild_id);
+    miss := is_useful(sa, ma, &mat, &wild_q, &shapes, 0);
+    if !miss.useful {
+        return []u8();
+    }
+    if miss.witness.len() != 0 {
+        return miss.witness[0].clone();
+    }
+    return wild_bytes();
+}
+
+// Check whether an obligating sub-pattern `oblig_mpat` (representing a value carrying a linear or
+// must-handle obligation) is STILL reachable after `prior_rows` (used to verify whether a wildcard
+// arm or catch-all can silently discharge an obligation).
+pub fn obligation_reachable(sa: &ShapeArena, ma: &MArena, root_shape: u64, prior_rows: &[[]u64], oblig_mpat: u64) -> bool {
+    mut shapes := []u64();
+    shapes.push(root_shape);
+    mut q := []u64();
+    q.push(oblig_mpat);
+    res := is_useful(sa, ma, prior_rows, &q, &shapes, 0);
+    return res.useful;
+}
