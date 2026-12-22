@@ -52,12 +52,13 @@ Identifiers match `[A-Za-z_][A-Za-z0-9_]*`.
 `compiler/native.grl`):
 
 ```text
-break    comptime   continue defer    else     errdefer  false    for      if
+break    continue  defer    else     errdefer  false    for      if
 in       loop      match    mut      return    true     unsafe   while
 ```
 
-`comptime` is reserved for a migration diagnostic, not an expression form. Use `@`
-for compile-time evaluation.
+`comptime` is not a reserved keyword and may name bindings or parameters; legacy `comptime if` /
+`comptime for` / `comptime fn` / `comptime assert` / `comptime { ... }` statements still emit a
+migration diagnostic pointing to `@`.
 
 **Declaration and contextual keywords** are recognized in declaration, type, pattern, or clause
 positions:
@@ -98,7 +99,7 @@ were removed during the `0.9` pre-1.0 consolidation; each fails with an error na
 |---|---|---|
 | Integer | `42`, `1_000_000`, `0xFF`, `0b1010_0101`, `0o755` | Decimal, hex (`0x`/`0X`), binary (`0b`/`0B`), octal (`0o`/`0O`); `_` digit separators allowed. Optional adjacent type suffix with no space: `200u8`, `7i32`, `1_000u64` (`u8..u64`, `i8..i64`), range-checked at compile time (E0015). Unsuffixed integer literals default to `u64` and adopt a narrower or signed integer context when in range. |
 | Float | `3.14`, `1e9`, `2.5e-3`, `2.5f32`, `1.0f64` | Decimal with fraction and/or exponent (`e`/`E`), `_` separators allowed, optional adjacent `f32`/`f64` suffix. Unsuffixed float literals default to `f64` and adopt `f32` in an `f32` context. Correctly rounded (ties to even). |
-| Character | `'a'`, `'\n'`, `'\u{1F600}'`, `'\u{FF_FD}'` | Escapes: `\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\u{...}` (`_` allowed in hex; surrogates and values `> U+10FFFF` are rejected). Non-ASCII literals are `char`; ASCII literals adopt `char` or integer contexts. |
+| Character | `'a'`, `'\n'`, `'\u{1F600}'`, `'\u{FF_FD}'` | Escapes: `\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\u{...}` (`_` allowed in hex; surrogates and values `> U+10FFFF` are rejected). Character literals default to `char` with no other context; ASCII literals also adopt explicit integer contexts (`x: u8 = 'a'`, `b == '/'`). Use `b'a'` for an explicit `u8` byte literal. |
 | Byte char | `b'a'`, `b'\n'`, `b'\xFF'` | Typed `u8`. Single ASCII character or escape (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\xHH`). |
 | String | `"hello\n"`, `r"a\b"`, `r#"a"b"#` | Typed `&static str` (read-only validated UTF-8, zero heap allocation). Escapes in `"..."`: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x00`–`\x7F`, `\u{...}`. Raw strings `r"..."` / `r#"..."#` preserve bytes verbatim and must be valid UTF-8. Converts to owned `string` only when expected by type or via `.to_string()`. |
 | Byte string | `b"raw\xFF"`, `br"a\b"`, `br#"a"b"#` | Typed `&static [u8]` (zero heap allocation). Escapes include `\x00`–`\xFF`; `\u{...}` is rejected. Raw byte strings `br"..."` / `br#"..."#` disable escapes. |

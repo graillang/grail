@@ -121,5 +121,9 @@ standard-library methods on built-in types (`.trim()`, `.sort()`, `.iter()`, `.c
 `x.sin()`, etc.) resolve from the receiver's type without an import, redundant stdlib `use`
 lines that are only there for built-in methods are flagged with `W0004`.
 
+Unused local bindings emit `warning[W0005]` (prefix intentional bindings with `_`), and `mut`
+bindings or parameters that are never mutated emit `warning[W0006]` (run `grail explain W0005`
+or `grail explain W0006` for details).
+
 Pass `--deny-warnings` to `grail build` / `grail check` (or set `GRAIL_DENY_WARNINGS=1`) to turn
 warnings into a non-zero exit in CI.
