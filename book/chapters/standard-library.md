@@ -311,7 +311,7 @@ and normal without requiring anything to exist. Two writers' rules are stated wh
 operating system's rule), and `copy` creates or truncates its destination and copies a regular file
 only. A `File` handle is linear: `close(self)` consumes it and reports the platform's verdict, a second
 close is a use of a moved value, and a `File` left open at the end of its scope is a compile error
-(E6202) rather than a leaked descriptor. A short write is `ShortWrite`.
+(E6202) rather than a leaked descriptor. OS read and write failures (such as reading a directory or writing to a read-only descriptor or full disk) return their `io::Error` rather than looking like empty EOF or `ShortWrite`; `ShortWrite` is reserved for a partial write without an OS error.
 
 ## Processes
 

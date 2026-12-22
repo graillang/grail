@@ -327,7 +327,7 @@ runtime, FFI and tests:
 | --- | --- | --- |
 | `host::argc`, `host::arg` | entry shim → `grail_startup` | arguments are captured before init, UTF-8 on every platform |
 | `host::env` | `env::get` | missing vs empty distinguished; runtime copy is authoritative |
-| `host::open`, `read_fd`, `write_fd`, `close` | `fs::File` | partial reads/writes are explicit; 0 is EOF |
+| `host::open`, `read_fd`, `write_fd`, `io_error`, `close` | `fs::File`, `io::last_error` | partial reads/writes are explicit; OS errors recorded per execution in `host::io_error()`, 0 with `io_error() == 0` is EOF |
 | `host::read_file`, `write_file` | `fs::File::read_all` / `write_all` | no hidden abort on error |
 | `host::exists` | `fs::stat` | kind and metadata, not a boolean-only probe |
 | `host::list_dir` | `fs::open_dir` + `Dir::next` | no trailing `/` in names; caller sorts |

@@ -119,10 +119,12 @@ What the waiter sees:
   stop at a deadline of their own. The task goes on: it returns normally, so the values in its
   frames are dropped and a mutex it holds is released, not poisoned.
 - A descriptor wait (`host::read_fd`, `host::write_fd`) that is stopped reads nothing or writes a
-  short count, and `host::task_status()` says why (3 timed out, 4 cancelled). The library (`fs`,
-  `net`, `socket`, `tls`, `dns`) reports it as `io::Error::Cancelled` or `TimedOut` - never as end of
-  file, a closed peer or a short write. `host::tcp_accept` and `host::tcp_connect` answer -ETIMEDOUT
-  or -ECANCELED.
+  short count, and `host::task_status()` says why (3 timed out, 4 cancelled); an OS read/write error
+  on the descriptor is recorded in `host::io_error()` (cleared on each call, stored per green task
+  or OS thread). `io::last_error()` checks both so the library (`fs`, `authority`, `net`, `socket`,
+  `tls`, `process`, `dns`) reports scope stops (`Cancelled`, `TimedOut`) and OS errors (`EISDIR`,
+  `EIO`, `EBADF`, `ENOSPC`, etc.) as errors — never as end of file, a closed peer, or a silent short
+  write. `host::tcp_accept` and `host::tcp_connect` answer -ETIMEDOUT or -ECANCELED.
 - `task::check()` and `task::cancelled()` read the same chain without waiting.
 - `task::shield(ms, f)` runs cleanup that must still wait: a shield record ends the chain, so
   `f`'s waits ignore the scopes' cancellation and deadlines and answer TimedOut `ms` after the shield

@@ -382,6 +382,9 @@ fn step(out: &mut []u8, fd: u64, limit: u64) -> u64 {
     }
     chunk := host::read_fd(fd, 8192);
     if chunk.len() == 0 {
+        if io::last_error().is_some() {
+            return FAILED;
+        }
         return END;
     }
     for b in &chunk {
@@ -420,14 +423,21 @@ pub fn run_with(argv: &[][]u8, env: &Environment, limit: u64) -> Error!Output {
     mut read_out := true;
     mut read_err := true;
     mut truncated := false;
+    mut io_fail: io::Error? = None;
     while read_out || read_err {
         if read_out {
             code := step(&mut out, out_pair[0], limit);
+            if code == FAILED && io_fail.is_none() {
+                io_fail = Some(io::last_error() ?? io::Error::Other(5));
+            }
             read_out = code == MORE;
             truncated = truncated || (code == FULL);
         }
         if read_err {
             code := step(&mut err, err_pair[0], limit);
+            if code == FAILED && io_fail.is_none() {
+                io_fail = Some(io::last_error() ?? io::Error::Other(5));
+            }
             read_err = code == MORE;
             truncated = truncated || (code == FULL);
         }
@@ -435,6 +445,9 @@ pub fn run_with(argv: &[][]u8, env: &Environment, limit: u64) -> Error!Output {
     host::close(out_pair[0]);
     host::close(err_pair[0]);
     word := host::wait(id);
+    if Some(err_kind) := io_fail {
+        return Error { program: argv[0].copy(), kind: err_kind };
+    }
     if Some(code) := io::errno_of(word) {
         return Error { program: argv[0].copy(), kind: io::from_errno(code) };
     }

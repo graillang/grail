@@ -4409,14 +4409,18 @@ fn rt_main_waiter_ready() -> u64 {
 // tasks never do. Clearing all 496 bytes made every spawn of a burst write eight lines - the
 // record's last use left them in the cache of the worker that ran it - where half of them do.
 fn rt_task_record_new() -> u64 {
+    mut t := 0;
     if raw_load(raw_state() + 3416) == 0 {
-        return rt_alloc(rt_task_record_size());
+        t = rt_alloc(rt_task_record_size());
+    } else {
+        t = rt_alloc_shared_slow(rt_task_record_size(), 296);
     }
-    return rt_alloc_shared_slow(rt_task_record_size(), 296);
+    raw_store(t + 504, 0);
+    return t;
 }
 fn rt_task_record_size() -> u64 {
-    // 240 bytes of task record, waiter block (488), test node (488), and stolen-root word (496):
-    // 504 rounded to 16 = 512 (same 512B slab size class, zero extra memory overhead).
+    // 240 bytes of task record, waiter block (488), test node (488), stolen-root word (496),
+    // and last_io_error word (504): 512 bytes total (same 512B slab size class).
     return 512;
 }
 // The current execution's waiter block, or 0 for a thread that has none yet. Never allocates.
@@ -4456,7 +4460,7 @@ fn rt_waiter() -> u64 {
         if tp == raw_state() + 128 {
             b = rt_main_waiter_ready();
         } else {
-            b = rt_alloc(248);
+            b = rt_alloc(256);
             raw_store(b + 48, 4);
         }
         raw_store(tp + 96, b);
@@ -9744,6 +9748,46 @@ fn f_host_task_status() -> u64 {
     }
     return rt_stop(t);
 }
+// Per-execution last OS errno from host::read_fd / host::write_fd (0 on success, EOF, or scope stop).
+// Green tasks keep it in task record word 504 (migrates with the task); the main thread keeps it
+// in rt_state + 3896; any other OS thread keeps it in waiter-block word 248 (same 256B slab).
+fn rt_set_io_error(code: u64) -> u64 {
+    t := rt_current();
+    if t != 0 {
+        raw_store(t + 504, code);
+        return 0;
+    }
+    tp := raw_tp_get();
+    if (tp == 0) | (tp == raw_state() + 128) {
+        raw_store(raw_state() + 3896, code);
+        return 0;
+    }
+    if code == 0 {
+        b := raw_load(tp + 96);
+        if b != 0 {
+            raw_store(b + 248, 0);
+        }
+        return 0;
+    }
+    b := rt_waiter();
+    raw_store(b + 248, code);
+    return 0;
+}
+fn f_host_io_error() -> u64 {
+    t := rt_current();
+    if t != 0 {
+        return raw_load(t + 504);
+    }
+    tp := raw_tp_get();
+    if (tp == 0) | (tp == raw_state() + 128) {
+        return raw_load(raw_state() + 3896);
+    }
+    b := raw_load(tp + 96);
+    if b == 0 {
+        return 0;
+    }
+    return raw_load(b + 248);
+}
 // Cancellation is cooperative and observable; it also wakes tasks in cancellable waits.
 fn rt_cancel(s: u64) -> u64 {
     raw_atomic_store(s + 8, 1);
@@ -10557,6 +10601,7 @@ fn f_host_pipe() -> u64 {
 // `max` with bit 62 set (2^62 + n) reads at most n bytes and does not wait: nothing to read yet is an
 // empty vector (the jobserver's token take, compiler/jobs.grl).
 fn f_host_read_fd(fd: u64, asked: u64) -> u64 {
+    rt_set_io_error(0);
     out := rt_new();
     now_only := (asked / 4611686018427387904) & 1;
     max := asked % 4611686018427387904;
@@ -10575,6 +10620,9 @@ fn f_host_read_fd(fd: u64, asked: u64) -> u64 {
     }
     while true {
         n := rt_io(rt_read_now, fd, buf, max);
+        if n == 0.wrap_sub(4) {
+            continue;
+        }
         if n == 0.wrap_sub(11) {
             if now_only {
                 break;
@@ -10585,7 +10633,9 @@ fn f_host_read_fd(fd: u64, asked: u64) -> u64 {
                 break;
             }
         } else {
-            if (rt_error(n) == 0) & (n != 0) {
+            if rt_error(n) {
+                rt_set_io_error(0.wrap_sub(n));
+            } else if n != 0 {
                 // One copy of what arrived at most, not a push per byte: the compiler reads its
                 // workers' output through here, a hundred megabytes of it.
                 if direct {
@@ -10606,11 +10656,15 @@ fn f_host_read_fd(fd: u64, asked: u64) -> u64 {
 }
 // Writes everything (suspending while the pipe is full); returns bytes written.
 fn f_host_write_fd(fd: u64, data: u64) -> u64 {
+    rt_set_io_error(0);
     packed := rt_pack(data);
     length := rt_len(data);
     mut done := 0;
     while done < length {
         n := rt_io(rt_write_now, fd, packed + done, length - done);
+        if n == 0.wrap_sub(4) {
+            continue;
+        }
         if n == 0.wrap_sub(11) {
             // A stopped wait writes no more: the short count, with host::task_status, is how
             // io::write_fd reports Cancelled or TimedOut.
@@ -10619,6 +10673,10 @@ fn f_host_write_fd(fd: u64, data: u64) -> u64 {
             }
         } else {
             if rt_error(n) {
+                rt_set_io_error(0.wrap_sub(n));
+                break;
+            }
+            if n == 0 {
                 break;
             }
             done += n;

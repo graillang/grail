@@ -495,6 +495,65 @@ fn main() {
     }
     f.close().ignore();
 }`, { expect: 'ok', stdout: 'err' });
+    add(T, 'fs_file_read_all_dir_returns_err', `use fs;
+fn main() {
+    mut f := fs::open("/tmp").expect("open");
+    match f.read_all() {
+        _: []u8 => println("BUG_EMPTY"),
+        _: fs::Error => println("err"),
+    }
+    f.close().ignore();
+}`, { expect: 'ok', stdout: 'err' });
+    add(T, 'fs_file_write_ro_returns_ebadf', `use fs;
+use io;
+fn main() {
+    mut f := fs::open("/dev/null").expect("open");
+    match f.write("hi") {
+        e: fs::Error => {
+            match e.kind {
+                Other(c) => { assert(c == 9); println("ebadf"); },
+                _ => println("BUG_WRONG_KIND"),
+            }
+        },
+        _ => println("BUG_OK"),
+    }
+    f.close().ignore();
+}`, { expect: 'ok', stdout: 'ebadf' });
+    add(T, 'fs_read_dir_in_task_clears_after_eof', `use fs;
+use host;
+fn main() {
+    task_scope(|s| {
+        h := s.spawn(|| {
+            match fs::read("/tmp") {
+                _: []u8 => { assert(false); },
+                _: fs::Error => {},
+            }
+            mut z := fs::open("/dev/null").expect("open");
+            b := z.read(8).expect("eof");
+            assert(b.len() == 0);
+            assert(host::io_error() == 0);
+            z.close().ignore();
+            1
+        });
+        assert(h.join() == 1);
+    });
+    println("ok");
+}`, { expect: 'ok', stdout: 'ok' });
+    add(T, 'authority_read_dir_returns_err', `use authority;
+fn main(root: authority::Root) {
+    d := root.open_read("/tmp").expect("open_read");
+    match d.read_file(".") {
+        _: []u8 => { assert(false); },
+        _: authority::Error => {},
+    }
+    mut rf := d.open_file(".").expect("open_file");
+    match rf.read(16) {
+        _: []u8 => { assert(false); },
+        _: authority::Error => {},
+    }
+    rf.close().ignore();
+    root.stdout().writeln("err").expect("stdout");
+}`, { expect: 'ok', stdout: 'err' });
   }
 
   // -------------------------------------------------------------------------

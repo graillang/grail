@@ -50,10 +50,10 @@ fn opened(path: &[u8], answer: u64) -> Error!u64 {
     }
     answer
 }
-// An empty read or a short write in a task whose scopes stopped the wait (a pipe, a FIFO): Cancelled
-// or TimedOut, never end of file or ShortWrite. A regular file never waits.
-fn stopped(path: &[u8]) -> Error? {
-    kind := io::from_wait(host::task_status())?;
+// The failure recorded by the last `host::read_fd` or `host::write_fd`: a scope stop
+// (`Cancelled` or `TimedOut`) or an OS error (`EISDIR`, `EIO`, `EBADF`, `ENOSPC`, etc.).
+fn last_io_error(path: &[u8]) -> Error? {
+    kind := io::last_error()?;
     Some(Error { path: path.copy(), kind })
 }
 fn invalid_utf8(path: &[u8], at: u64) -> Error {
@@ -572,7 +572,7 @@ pub fn read(path: &[u8]) -> Error![]u8 {
     loop {
         chunk := host::read_fd(fd, 65536);
         if chunk.len() == 0 {
-            if Some(e) := stopped(path) {
+            if Some(e) := last_io_error(path) {
                 // Preserve the read failure if close also fails.
                 host::close(fd);
                 return e;
@@ -702,13 +702,12 @@ impl File {
     pub fn fd(&self) -> u64 {
         self.fd
     }
-    // Up to `max` bytes. An empty answer is end-of-file (a wait the task's scopes stopped answers
-    // Cancelled or TimedOut instead); a read failure on an open descriptor has no separate answer at
-    // this layer, which is why `read_all` is what a whole-file read uses.
+    // Up to `max` bytes. An empty answer is end-of-file; an OS read failure or a wait stopped
+    // by the task's scopes (`Cancelled`, `TimedOut`) returns `Error`.
     pub fn read(&mut self, max: u64) -> Error![]u8 {
         chunk := host::read_fd(self.fd, max);
         if (chunk.len() == 0) && (max != 0) {
-            if Some(e) := stopped(self.path) {
+            if Some(e) := last_io_error(self.path) {
                 return e;
             }
         }
@@ -719,7 +718,7 @@ impl File {
         loop {
             chunk := host::read_fd(self.fd, 65536);
             if chunk.len() == 0 {
-                if Some(e) := stopped(self.path) {
+                if Some(e) := last_io_error(self.path) {
                     return e;
                 }
                 break;
@@ -752,11 +751,12 @@ impl File {
         }
         ()
     }
-    // Every byte of `data`, or `ShortWrite` naming how many the platform accepted.
+    // Every byte of `data`, or an OS/scope error (or `ShortWrite` if the platform stopped early
+    // without an error code).
     pub fn write(&mut self, data: &[u8]) -> Error!() {
         written := host::write_fd(self.fd, data);
         if written != data.len() {
-            if Some(e) := stopped(self.path) {
+            if Some(e) := last_io_error(self.path) {
                 return e;
             }
             return Error { path: self.path.copy(), kind: io::Error::ShortWrite(written) };
