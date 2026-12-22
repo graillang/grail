@@ -522,16 +522,24 @@ fn main() {
   the module contract (flagged as breaking by `grail iface diff`).
 - **Local functions:** A `fn` declared inside a function body is a named closure: it may capture
   outer bindings and call itself recursively (with an explicit return type).
-- **Inherent methods:** `impl MyType { pub fn method(&self) -> u64 { ... } }`. Receivers are
+- **Inherent methods and S15 built-in resolution:** `impl MyType { pub fn method(&self) -> u64 { ... } }`. Receivers are
   `self`, `&self`, `&mut self`, `&a self`, or `&a mut self`. Only the standard library may write
   inherent `impl` blocks for built-in types; user code adds methods to built-in types through an
-  interface.
+  interface. Standard built-in methods from `strings`, `vecs`, `iter`, `math`, `bytes`, `clone`,
+  `default`, `sync`, and `chan` resolve automatically on demand from the receiver's type without
+  `use` (linking only modules actually called); `pool`, `sha256`, and `xxhash` remain explicit
+  `use` exceptions. Because inherent methods take precedence over interface methods in dot-call
+  syntax (`x.m()`), a user interface defining a method with the same name as a standard built-in
+  method (on `str`/`string`, slices/vectors, numbers, or options) never shadows the standard
+  method in either the declaring or an importing package — call the interface method explicitly via
+  `Iface::method(...)` (or `mod::Iface::method(...)`), while non-colliding user interface methods
+  continue to work via dot-call.
 
 ### Generics
 
 - Generic parameter lists place lifetimes (lowercase) before type parameters (`UpperCamel`),
   value parameters (`<@N: u64>` or `<@B: bool>`), and effect parameters (`<$E>` or with a default
-  constraint `<$E = no_suspend>`): `fn f<a, T: Shape, @N: u64, $E>(...)`.
+  constraint `<$E = $no_suspend>`): `fn f<a, T: Shape, @N: u64, $E>(...)`.
 - Every generic instantiation is **monomorphized** (specialized); templates are checked with opaque
   affine type variables before instantiation. Expanding polymorphic recursion is rejected (E6117).
 - Type/value arguments are inferred or written directly without turbofish: `identity<u64>(x)`,
@@ -1447,7 +1455,7 @@ fn main() {
     `source.map(f).take(n).erased()` at that boundary. This boxes a step closure; it is
     not a promise of one allocation. It neither extends a borrow nor grants `Owned` or
     `Send`. Adapting the result again is concrete; don't erase between stages.
-  - `use strings;` for `s.trim()`, `use math;` for `x.sin()`, `use pool;` for `v.par_map(f)`.
+  - Standard built-in methods (`s.trim()`, `x.sin()`, `v.sort()`, `v.iter()`, etc.) resolve automatically without `use`; explicit `use` is required only for `pool` (`v.par_map(f)`), `sha256`, and `xxhash`.
     In contrast, `[K: V]` and `$derive(...)` bring in the code they lower to, not a general
     import of those modules. For example, a map's own `get` needs no `use hashmap;`.
 - **Ambient host opt-in & `$no_host`:** Under `--deny-ambient-host`, ambient OS access is checked

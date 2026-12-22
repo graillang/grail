@@ -131,5 +131,49 @@ assert.equal(emit.status, 0, emit.stderr);
 assert.deepEqual(readdirSync(join(cwd, 'out')).filter(f => f.endsWith('.iface')).sort(),
   ['core.iface', 'main.iface', 'scalar.iface']);
 count++;
+// S15 precedence: standard built-in inherent methods win dot-call (`x.m()`) over a user interface
+// with the same name across `str`, slices, numbers, and options in both declaring and importing
+// packages, while qualified `Iface::m(...)` always dispatches to the user interface.
+{
+  const runShadow = (name, libSrc, mainSrc, expected) => {
+    const dir = join(cwd, `s15-shadow-${name}`);
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    if (libSrc) writeFileSync(join(dir, 'mylib.grl'), libSrc);
+    writeFileSync(join(dir, 'main.grl'), mainSrc);
+    const r = spawnSync(compiler, ['run', '--module-root', '.', 'main.grl'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(r.status, 0, `${name}: ${r.stdout}${r.stderr}`);
+    assert.equal(r.stdout.trim(), expected, `${name}: stdout mismatch`);
+    count++;
+  };
+  runShadow('str-decl', null,
+    'interface MyTrim { fn trim(self) -> u64; }\nimpl<a> MyTrim for &a str { fn trim(self) -> u64 { 42 } }\nfn main() { s: &str = " hi "; println(f"{s.trim()} | {MyTrim::trim(s)}"); }\n',
+    'hi | 42');
+  runShadow('str-imp',
+    'module mylib;\npub interface MyTrim { fn trim(self) -> u64; }\nimpl<a> MyTrim for &a str { fn trim(self) -> u64 { 42 } }\n',
+    'use mylib;\nfn main() { s: &str = " hi "; println(f"{s.trim()} | {mylib::MyTrim::trim(s)}"); }\n',
+    'hi | 42');
+  runShadow('slice-decl', null,
+    'interface MyIter { fn iter(self) -> u64; }\nimpl<a> MyIter for &a [u64] { fn iter(self) -> u64 { 99 } }\nfn f(xs: &[u64]) -> string { f"{xs.iter().count()} | {MyIter::iter(xs)}" }\nfn main() { v := []u64[1, 2]; println(f(&v)); }\n',
+    '2 | 99');
+  runShadow('slice-imp',
+    'module mylib;\npub interface MyIter { fn iter(self) -> u64; }\nimpl<a> MyIter for &a [u64] { fn iter(self) -> u64 { 99 } }\n',
+    'use mylib;\nfn f(xs: &[u64]) -> string { f"{xs.iter().count()} | {mylib::MyIter::iter(xs)}" }\nfn main() { v := []u64[1, 2]; println(f(&v)); }\n',
+    '2 | 99');
+  runShadow('num-decl', null,
+    'interface MySin { fn sin(&self) -> u64; }\nimpl MySin for f64 { fn sin(&self) -> u64 { 77 } }\nfn main() { x := 0.0; println(f"{x.sin()} | {MySin::sin(&x)}"); }\n',
+    '0 | 77');
+  runShadow('num-imp',
+    'module mylib;\npub interface MySin { fn sin(&self) -> u64; }\nimpl MySin for f64 { fn sin(&self) -> u64 { 77 } }\n',
+    'use mylib;\nfn main() { x := 0.0; println(f"{x.sin()} | {mylib::MySin::sin(&x)}"); }\n',
+    '0 | 77');
+  runShadow('opt-decl', null,
+    'interface MyDef { fn unwrap_or_default(self) -> u64; }\nimpl MyDef for u64? { fn unwrap_or_default(self) -> u64 { 88 } }\nfn main() { x: u64? = None; y: u64? = None; println(f"{x.unwrap_or_default()} | {MyDef::unwrap_or_default(y)}"); }\n',
+    '0 | 88');
+  runShadow('opt-imp',
+    'module mylib;\npub interface MyDef { fn unwrap_or_default(self) -> u64; }\nimpl MyDef for u64? { fn unwrap_or_default(self) -> u64 { 88 } }\n',
+    'use mylib;\nfn main() { x: u64? = None; y: u64? = None; println(f"{x.unwrap_or_default()} | {mylib::MyDef::unwrap_or_default(y)}"); }\n',
+    '0 | 88');
+}
 console.log(`modules: ${count} checks passed`);
 
