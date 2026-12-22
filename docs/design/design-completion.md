@@ -36,16 +36,16 @@ Objective to set with `create_goal`:
 Unchanged: `x.*`, `T?`, `E!T`, `:=` and `if Pat :=`, `[]T`, `[N]T`, `[K: V]`, lifetimes without a tick, `$` for attributes and `@` for compile time, capture lists, `x.u32()` conversions.
 
 ### Syntax decisions waiting for the owner (from 10/10 dialectic, 2026-12-22)
-**[SYNTAX]** marks boxes below that wait for the owner's go-ahead via session `01a29afd`.
+**[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** marks boxes below that wait for the owner's go-ahead via session `01a29afd`.
 
 | # | Proposal | Status |
 |---|---|---|
-| S16 | Slice patterns `[first, ..rest]`, open ranges `10..`, and `Some(n) as whole` to name the whole value. | awaiting owner |
-| S17 | `fn evens(n: u64) -> some Iterator<Item = u64>`: one hidden concrete type, not boxed (last in Phase 4, return position only, stop rule >2% `grail check` overhead or second mechanism). | awaiting owner |
-| S18 | `const` in interfaces and `impl` blocks: `T::ZERO`. | awaiting owner |
-| S19 | `$safe extern "C" fn getpid() -> i32;`: calling it needs no `unsafe`. | awaiting owner |
-| S20 | `$test fn name() { .. }` in any source file, run by `grail test`. | awaiting owner |
-| S21 | `extern "C" fn(..) -> R` replaces the type `cfn(..) -> R`. `pub(package)` replaces `pub(crate)`. `!T` is the only spelling, `error!T` goes. | awaiting owner |
+| S16 | Slice patterns `[first, ..rest]`, open ranges `10..`, and `Some(n) as whole` to name the whole value. | approved (2026-12-22 13:19 UTC) |
+| S17 | `fn evens(n: u64) -> some Iterator<Item = u64>`: one hidden concrete type, not boxed (last in Phase 4, return position only, stop rule >2% `grail check` overhead or second mechanism). | approved (2026-12-22 13:19 UTC) |
+| S18 | `const` in interfaces and `impl` blocks: `T::ZERO`. | approved (2026-12-22 13:19 UTC) |
+| S19 | `$safe extern "C" fn getpid() -> i32;`: calling it needs no `unsafe`. | approved (2026-12-22 13:19 UTC) |
+| S20 | `$test fn name() { .. }` in any source file, run by `grail test`. | approved (2026-12-22 13:19 UTC) |
+| S21 | `extern "C" fn(..) -> R` replaces the type `cfn(..) -> R`. `pub(package)` replaces `pub(crate)`. `!T` is the only spelling, `error!T` goes. | approved (2026-12-22 13:19 UTC) |
 
 ## 3. Done means all of this
 A box is ticked only when every line holds:
@@ -167,7 +167,7 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] S15: `pool` methods (`par_map`, etc.) keep their import because they start worker threads; document as the explicit exception (flag any other candidate exception to reviewer 01a29afd first).
 - [ ] S15: Unused `use` line emits a warning; remove redundant imports from the whole tree and have the converter do the same for the app copies.
 - [ ] S15: Update imports in reference, book, and style guide; missing-method errors no longer suggest an unneeded import.
-- [ ] **[SYNTAX]** S21 (`extern "C" fn(..) -> R` replaces `cfn(..) -> R`; `pub(package)` replaces `pub(crate)`; `!T` only, `error!T` removed) joins this rewrite so there is still only one (10/10 additions).
+- [ ] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S21 (`extern "C" fn(..) -> R` replaces `cfn(..) -> R`; `pub(package)` replaces `pub(crate)`; `!T` only, `error!T` removed) joins this rewrite so there is still only one (10/10 additions).
 - [ ] Remove the seven `core::using*` functions, `byval` (0 uses in the apps), `$pure`, and `$bounded` (10/10 additions).
 
 ### Phase 3: enums and patterns
@@ -182,7 +182,7 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Variants with several fields and with named fields: construction, patterns, derives, reflection, `.iface`, debug output.
 - [ ] Checked integer to enum conversion (`Mode::from_u8(x)` gives `Mode?`), `Atomic` of a fieldless enum, ordering through `$derive(Ord)`.
 - [ ] Delete `pattern_loop`, `scalar_match`, `record_match`, `let_else_stmt`, `text_match`, `sub_pattern` and the old `match_statement` paths. Report lines before and after.
-- [ ] **[SYNTAX]** S16 (slice patterns `[first, ..rest]`, open ranges `10..`, `Some(n) as whole`), in every pattern position, with exhaustiveness (10/10 additions).
+- [ ] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S16 (slice patterns `[first, ..rest]`, open ranges `10..`, `Some(n) as whole`), in every pattern position, with exhaustiveness (10/10 additions).
 - [ ] Reseed all three bootstrap targets (`x86_64`, `aarch64`, `riscv64`) after migrating `compiler/` and `lib/` to S3/S4/S13 and removing old pattern/Result match paths (added per reviewer 01a29afd agreement).
 
 ### Phase 4: generics, effects and `dyn`
@@ -195,11 +195,11 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Generator finding (Phase 4): generic callable bound `fn apply<T, F: Fn(T) -> T>(x: T, f: F) -> T` fails to infer closure param `|s| s` when `T = &str` (whereas erased `fn apply<T>(x: T, f: Fn(T) -> T) -> T` succeeds); unify `bound_or_unknown` with `closure_literal` fresh-lifetime hinting.
 - [ ] `$derive(Eq, Ord, Hash, Clone, Debug)` across ordinary field types (`[]u64`, `[]string`, `[3]u64`, `[string: u64]`, `Box<T>`, `Arc<T>`, `u64?`, `string?`, `(u64, u64)`, `bool`, `char`, `f64`) and enum payload kinds: make every sensible cell work, and document + test the language reason and diagnostic for every deliberate refusal (discovered by Phase 0 review / session 01a29afd).
 - [ ] `Fn(&P) -> &u64` accepts a callback that returns part of its argument (same elision rule as a function) (10/10 additions).
-- [ ] **[SYNTAX]** S18 (`const` in interfaces and `impl` blocks: `T::ZERO`) (10/10 additions).
+- [ ] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S18 (`const` in interfaces and `impl` blocks: `T::ZERO`) (10/10 additions).
 - [ ] `$derive` accepts any interface whose methods all have defaults, and generic code can build a value from its fields so decoding can be derived as well as encoding. Proof: an encoder and decoder written once, used on ten record types copied from the apps (10/10 additions).
 - [ ] Every built-in type (`Option`, `Result`, tuples, slices, vectors, maps, fixed arrays) prints, compares, orders and hashes when its parts do, and derives work through it (10/10 additions).
 - [ ] One small numeric interface built on `ops::*` and S18 constants (`ZERO`, `ONE`); `sum`, `min` and `max` work for every number type (10/10 additions).
-- [ ] **[SYNTAX]** S17 (`-> some Iterator<Item = u64>`), last in Phase 4. Limits: return position of a function or method only; one concrete type for all returns; not in interface methods, fields or parameters. Reuse what `.iface` files already do for generic functions. Stop and report if it adds >2% to `grail check` of the compiler or needs a second mechanism beside generics (10/10 additions).
+- [ ] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S17 (`-> some Iterator<Item = u64>`), last in Phase 4. Limits: return position of a function or method only; one concrete type for all returns; not in interface methods, fields or parameters. Reuse what `.iface` files already do for generic functions. Stop and report if it adds >2% to `grail check` of the compiler or needs a second mechanism beside generics (10/10 additions).
 
 ### Phase 5: values and containers
 - [ ] `s.* += "x"` works through `&mut string`, and compound assignment works through any exclusive reference.
@@ -256,7 +256,7 @@ Usefulness
 
 - [ ] Every deliberate limit is written down with its reason: opaque return types, lending iterators, single-threaded interior mutability, allocator parameters, user-defined derives, macros.
 - [ ] Question for the owner, with a recommendation and evidence: whether sleeping should return a result that must be handled (Borg has 139 `.ignore()` calls). *(Everyday stdlib method imports resolved as S15 in Phase 2.)*
-- [ ] **[SYNTAX]** S19 (`$safe extern "C" fn`) and S20 (`$test fn` in any source file run by `grail test`) (10/10 additions).
+- [ ] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S19 (`$safe extern "C" fn`) and S20 (`$test fn` in any source file run by `grail test`) (10/10 additions).
 - [ ] `.cstr()` on a literal is safe and adds its own terminator; text built at run time gets an owned, terminated type (10/10 additions).
 - [ ] `FixedVec<T, @N>` and `FixedString<@N>`, usable in `$no_alloc` code (10/10 additions).
 - [ ] A documented open, read in chunks, write and close example for files (10/10 additions).
