@@ -2842,6 +2842,33 @@ fn debug_type_of(c: &mut C, ty: u64, c_layout: u64) -> u64 {
         push_bytes(&mut name, debug_type_name(&mut c, elem));
         return debug_header(&mut c, name, et);
     }
+    if k == 27 {
+        // A slice `&[T]` / `&mut [T]` is a pointer to a 16-byte `{data, len}` header (for `&v` on a
+        // vector, the vector's own header prefix). Emit a 2-field struct pointer so debuggers walk
+        // its elements at the right stride.
+        elem := ty_arg(&mut c, ty);
+        mut et := 0;
+        if (ty_kind(&mut c, elem) == 21) && (ty_arg(&mut c, elem) == 8) {
+            et = debug_base(&mut c, "char", 8, 1);
+        } else {
+            et = debug_type_of(&mut c, elem, 0);
+            if (c.debug_types[et].kind == 0) && (c.debug_types[et].size != 8) {
+                et = debug_base(&mut c, "u64", 7, 8);
+            }
+            if flat_bytes(&mut c, elem) != 0 {
+                et = c.debug_types[et].pointee;
+            }
+        }
+        mut name := if ty_mode(&mut c, ty) == 1 { copy_bytes("&mut [") } else { copy_bytes("&[") };
+        push_bytes(&mut name, debug_type_name(&mut c, elem));
+        name.push(93);
+        word := debug_base(&mut c, "u64", 7, 8);
+        mut members := []DebugMember();
+        members.push(DebugMember { name: copy_bytes("data"), ty: debug_pointer(&mut c, et), offset: 0 });
+        members.push(DebugMember { name: copy_bytes("len"), ty: word, offset: 8 });
+        s := debug_type_add(&mut c, DebugType { name: name, kind: 2, enc: 0, size: 16, pointee: 0, members: members });
+        return debug_pointer(&mut c, s);
+    }
     if (k == 8) && (is_c_record(&mut c, ty) != 0) {
         d := ty_arg(&mut c, ty);
         name := c.decls[d].name.clone();
@@ -11175,7 +11202,7 @@ fn drop_symbol(c: &mut C, ty: u64) -> []u8 {
     for i in 16 {
         name.push(digest[i]);
     }
-    c.drop_names[ty] = name.to_vec();
+    c.drop_names[ty] = name.clone();
     return name;
 }
 // True when this specialisation has already been emitted in this object, whatever entry asked
@@ -11199,7 +11226,7 @@ fn drop_taken(c: &mut C, ty: u64) -> u64 {
     if names_find(&mut c.drop_em_slots, &mut c.drop_em_keys, &c.drop_emitted, name) != 0 {
         return 1;
     }
-    c.drop_emitted.push(name.to_vec());
+    c.drop_emitted.push(name.clone());
     return 0;
 }
 
@@ -12449,7 +12476,7 @@ fn fail(c: &mut C, msg: &[u8]) {
         host::exit(1);
         return;
     }
-    c.reported.push(key.to_vec());
+    c.reported.push(key.clone());
     // Labels in this file, by line, and the widest line number the excerpt prints.
     labels := types::replace(&mut c.diag_labels, []DiagLabel());
     helps := types::replace(&mut c.diag_help, [][]u8());
@@ -13424,7 +13451,7 @@ fn src_where(c: &mut C, file: u64, pos: u64) -> []u8 {
             col += 1;
         }
     }
-    mut out := path.to_vec();
+    mut out := path.clone();
     out.push(58);
     decimal(&mut out, line);
     out.push(58);
@@ -14025,7 +14052,7 @@ fn ref_wrapper(c: &mut C, m: &[u8], name: &[u8], body_symbol: &[u8], export: u64
     // The wrapper's own facts key, and the body's two-word result passing through it in rax:rdx.
     body_facts := c.facts_fn.clone();
     if body_facts.len() != 0 {
-        c.facts_fn = sym.to_vec();
+        c.facts_fn = sym.clone();
     }
     if c.dyn_result_seen != 0 {
         dyn_result(&mut c);
@@ -14237,7 +14264,7 @@ fn ref_field_cross(c: &mut C, d: u64, j: u64, rty: u64, slots_by_field: &[u64], 
     plo := c.fields[f].pred.lo;
     phi := c.fields[f].pred.hi;
     owner := c.decls[d].name.clone();
-    mut who := owner.to_vec();
+    mut who := owner.clone();
     who.push(46);
     push_bytes(&mut who, c.fields[f].name);
     fs := ref_pred_fields(&mut c, d, j);
@@ -14684,7 +14711,7 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> []u8 {
             }
             if len_ok {
                 used.* = 5;
-                mut out := t.to_vec();
+                mut out := t.clone();
                 push_bytes(&mut out, ".len");
                 return out;
             }
@@ -14695,7 +14722,7 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> []u8 {
     if (c.pv_pred_mode == 0) && (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) != 40) {
         f := tok_text(&mut c, at + 2);
         if pv_field_stable(&mut c, t, f) || pv_field_tracked(&mut c, t, f) {
-            mut out := t.to_vec();
+            mut out := t.clone();
             out.push(46);
             push_bytes(&mut out, f);
             used.* = 3;
@@ -14919,7 +14946,7 @@ fn pv_field_facts(c: &mut C, term: &[u8], facts: &mut []Atom) {
             if !pv_field_stable(&mut c, root, mname) {
                 stable = 0;
             }
-            mut path := root.to_vec();
+            mut path := root.clone();
             path.push(46);
             push_bytes(&mut path, mname);
             names.push(mname);
@@ -17689,7 +17716,7 @@ fn pv_ir_value(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
         if (l != 0) && pv_is_seq_type(&mut c, local_ty(&mut c, l - 1)) && !same(src, name) {
             mut a := copy_bytes(name);
             push_bytes(&mut a, ".len");
-            mut b := src.to_vec();
+            mut b := src.clone();
             push_bytes(&mut b, ".len");
             pv_add(&mut c.pv_facts, 2, a, b, 0);
         }
@@ -17742,7 +17769,7 @@ fn pv_ir_value(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
                 if (dots != 0) && (kind_at(&mut c, dots + 2) != 61) {
                     mut slen := copy_bytes(name);
                     push_bytes(&mut slen, ".len");
-                    mut blen := base.to_vec();
+                    mut blen := base.clone();
                     push_bytes(&mut blen, ".len");
                     rlo_s := br + 1;
                     rlo_e := dots;
@@ -18260,8 +18287,8 @@ fn pv_proved(c: &mut C, pred: Pred, names: &[[]u8], terms: &[[]u8], pos: u64, re
             ok = y.len() != 0;
         }
         // The validator reads the renamed atom before the prover settles it with its own facts.
-        vx := x.to_vec();
-        vy := y.to_vec();
+        vx := x.clone();
+        vy := y.clone();
         mut vk: i64 = 0;
         mut vbad := 0;
         vk = pv_k_sum(pv_k_sum(atoms[j].k, atoms[j].bo, &mut vbad), 0 - atoms[j].ao, &mut vbad);
@@ -18699,8 +18726,8 @@ fn pv_call_proved(c: &mut C, f: u64, count: u64, spans: &[u64], at: u64, report:
             ob := pv_rename_off(atoms[j].b, &names, &offs);
             // The validator reads the renamed atom before the prover settles it with its facts:
             // `x + oa + ao REL y + ob + bo + k`.
-            vx := x.to_vec();
-            vy := y.to_vec();
+            vx := x.clone();
+            vy := y.clone();
             mut vbad := 0;
             vk := pv_k_sum(pv_k_sum(pv_k_sum(atoms[j].k, atoms[j].bo + ob, &mut vbad), 0 - atoms[j].ao, &mut vbad), 0 - oa, &mut vbad);
             mut k := atoms[j].k;
@@ -22924,7 +22951,7 @@ fn lifetime_parameters(c: &mut C) {
                 // The parameter is in scope in its own bounds (`T: Add<Output = T>`): a placeholder
                 // entry, replaced once its bounds are read.
                 own_index := c.tnames.len();
-                c.tnames.push(n.to_vec());
+                c.tnames.push(n.clone());
                 c.type_bounds.push(0);
                 c.type_interfaces.push([]u64());
                 if eat(&mut c, ":") {
@@ -26378,7 +26405,7 @@ fn unsafe_sites_scan(c: &mut C) {
                     c.usite_pos.push(i);
                     c.usite_kind.push(USITE_ASSUMED);
                     c.usite_module.push(module_copy(&mut c));
-                    c.usite_name.push(name.to_vec());
+                    c.usite_name.push(name.clone());
                 }
             } else {
                 skip = true;
@@ -27716,7 +27743,7 @@ fn parse_dyn_object(c: &mut C) -> u64 {
     }
     first := ident(&mut c);
     mut m := module_copy(&mut c);
-    mut n := first.to_vec();
+    mut n := first.clone();
     if is(&mut c, "::") {
         qpath := extend_mod_path(&mut c, first);
         expect(&mut c, "::");
@@ -28211,7 +28238,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
     }
 
     mut m := module_copy(&mut c);
-    mut target := first.to_vec();
+    mut target := first.clone();
     a := find_alias(&mut c, m, first);
     if a != 0 {
         aty := c.aliases[a - 1].ty;
@@ -31230,7 +31257,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
         }
         mut exported := symbol;
         if exported.len() == 0 {
-            exported = name.to_vec();
+            exported = name.clone();
         }
         c.pending_ext = 2;
         c.pending_symbol = exported;
@@ -31263,7 +31290,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
         return;
     }
     if symbol.len() == 0 {
-        symbol = name.to_vec();
+        symbol = name.clone();
     }
     // `$no_block` on a foreign declaration is the whole promise: it makes the call a bare call
     // with no foreign-call marker, and its callers' proofs rely on it. It contradicts `blocking`.
@@ -31271,7 +31298,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
         fail(&mut c, "a foreign function claimed `$no_block` cannot be declared `blocking`");
     }
     if blocking != 0 {
-        c.ffi_blocking.push(symbol.to_vec());
+        c.ffi_blocking.push(symbol.clone());
     }
     // Byte-view parameters need an input lifetime context, exactly like a Grail
     // function signature; the region is irrelevant to the C ABI.
@@ -31318,7 +31345,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
             );
             words = words + ffi_words(&mut c, ty);
             c.params.push(ty);
-            pnames.push(p.to_vec());
+            pnames.push(p.clone());
             count = count + 1;
             if eat(&mut c, ")") {
                 break;
@@ -32355,7 +32382,7 @@ fn fx_unit_replay(c: &mut C, data: &[u8], text_at: u64, at: u64, claim_alloc: u6
         c.fx_edge_origin.push(if origin != 0 { at + origin } else { 0 });
         c.fx_edge_why.push(why);
     }
-    c.fx_body_sym.push(sym.to_vec());
+    c.fx_body_sym.push(sym.clone());
     c.fx_body_calls.push(calls);
     return;
 }
@@ -33531,7 +33558,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         flit_end: s.flit_end,
         flit_tok: s.flit_tok,
         flit_neg: s.flit_neg,
-        flit_texts: s.flit_texts.clone(),
+        flit_texts: copy_names(&s.flit_texts),
         fstr_tail_start: 0,
         fexpr_start: s.fexpr_start,
         fexpr_end: s.fexpr_end,
@@ -34751,7 +34778,7 @@ fn dr_load(c: &mut C, files: u64) {
         return;
     }
     key := dr_key_now(&mut c, files);
-    c.dr_key = key.to_vec();
+    c.dr_key = key.clone();
     mut name := copy_bytes("dr-");
     push_bytes(&mut name, fncache::hash(key));
     u := fn_load_unit(&mut c, name, true);
@@ -34793,7 +34820,7 @@ fn dr_load(c: &mut C, files: u64) {
         }
         i += 1;
     }
-    c.fn_used.push(name.to_vec());
+    c.fn_used.push(name.clone());
     c.dr_at = 0;
     c.dr_on = 1;
     return;
@@ -35058,7 +35085,7 @@ fn dr_fast(c: &mut C, position: u64, claim_alloc: u64, claim_panic: u64, claim_b
     c.fn_hits = c.fn_hits + 1;
     c.dr_hits = c.dr_hits + 1;
     name := c.dr_name[k].clone();
-    c.fn_used.push(name.to_vec());
+    c.fn_used.push(name.clone());
     // A body replayed through the body record is still one of this run's units: its pack keeps it.
     fn_pack_keep_raw(&mut c, name);
     dr_note(&mut c, position, last, ord, unit, name, rbytes);
@@ -35119,7 +35146,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         }
     }
     mut name := ident(&mut c);
-    c.cur_name = name.to_vec();
+    c.cur_name = name.clone();
     c.cur_file = c.file;
     c.cur_pos = position;
     // An impl for a written type may not take over a name the compiler already resolves on that
@@ -35199,7 +35226,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     }
     mut m := module_copy(&mut c);
     // A specialisation is requested by the module whose body instantiates the template.
-    mut asker := m.to_vec();
+    mut asker := m.clone();
     if c.current_spec != 0 {
         // A specialisation the replayed body instantiates in turn is asked for by the same module
         // that asked for this one, and is emitted into its part (B1 stage 4).
@@ -35227,7 +35254,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.fnval_syms = [][]u8();
     // Facts are keyed by the symbol this body will be lifted under, and the `rt_f32_op` ordinals
     // restart with it. Both are known before the signature is parsed, so parameters get facts too.
-    mut label := name.to_vec();
+    mut label := name.clone();
     if c.current_spec != 0 {
         label = special_name(&mut c, c.current_spec - 1);
     }
@@ -35361,7 +35388,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 advance(&mut c);
                 dflt = default_scan(&mut c);
                 if seen_default == 0 {
-                    first_default = p.to_vec();
+                    first_default = p.clone();
                 }
                 seen_default = 1;
             } else if seen_default != 0 {
@@ -35417,7 +35444,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 }
             }
             ppreds.push(pp);
-            pnames.push(p.to_vec());
+            pnames.push(p.clone());
             pdefaults.push(dflt);
             // A borrowed receiver - `&T`, or the view `&self` is on `str` and slices - gives an
             // elided output its lifetime.
@@ -36541,7 +36568,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
         while true {
             first := ident(&mut c);
             mut sm := module_copy(&mut c);
-            mut sn := first.to_vec();
+            mut sn := first.clone();
             if is(&mut c, "::") {
                 qpath := extend_mod_path(&mut c, first);
                 expect(&mut c, "::");
@@ -36633,7 +36660,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
                 while true {
                     first := ident(&mut c);
                     mut bm := module_copy(&mut c);
-                    mut bn := first.to_vec();
+                    mut bn := first.clone();
                     if is(&mut c, "::") {
                         qpath := extend_mod_path(&mut c, first);
                         expect(&mut c, "::");
@@ -36666,7 +36693,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     while item.assoc_bounds.len() <= j {
                         item.assoc_bounds.push([]u64());
                     }
-                    item.assoc_bounds[j] = bounds.to_vec();
+                    item.assoc_bounds[j] = bounds.clone();
                 }
             }
             continue;
@@ -36947,7 +36974,7 @@ fn default_methods(c: &mut C, pass: u64) {
             c.file = files[j];
             c.pos = defaults[j] - 1;
             c.raw = 0;
-            c.module = home.to_vec();
+            c.module = home.clone();
             c.host_optin = host_opted(&c, c.module).u64();
             c.rnames = [][]u8();
             c.tnames = [][]u8();
@@ -37917,7 +37944,7 @@ fn prepend_impl_params(c: &mut C) {
     r_shift := rn.len();
     for i in own_r.len() {
         x := &own_r[i];
-        rn.push(x.to_vec());
+        rn.push(x.clone());
         ru.push(if i < own_ru.len() { own_ru[i] } else { 0 });
         rp.push(if i < own_rp.len() { own_rp[i] } else { 0 });
     }
@@ -37928,7 +37955,7 @@ fn prepend_impl_params(c: &mut C) {
     own_t := copy_names(&c.tnames);
     for i in own_t.len() {
         x := &own_t[i];
-        tn.push(x.to_vec());
+        tn.push(x.clone());
     }
     // The function's own parameters now follow the implementation's.
     shift := tn.len() - own_t.len();
@@ -40937,7 +40964,7 @@ fn ct_block(c: &mut C, tail: bool) -> CVal {
             while lo < hi {
                 ct_charge(&mut c, 1);
                 c.pos = start;
-                ct_bind(&mut c, name.to_vec(), ct_val(lo, 0));
+                ct_bind(&mut c, name.clone(), ct_val(lo, 0));
                 v := ct_block(&mut c, false);
                 if v.ty != NO_TYPE { return v; }
                 at := c.ct.locals.len() - 1;
@@ -41303,7 +41330,7 @@ fn ct_for(c: &mut C, mode: u64) -> CVal {
     old_end := types::replace(&mut c.loop_end, end);
     mut result := ct_val(0, NO_TYPE);
     for i in count {
-        c.ct_loop_names.push(name.to_vec());
+        c.ct_loop_names.push(name.clone());
         c.ct_loop_owners.push(t);
         c.ct_loop_index.push(i);
         c.pos = open;
@@ -41533,7 +41560,7 @@ fn const_is_aggregate(c: &mut C) -> bool {
         // A `distinct` type already declared is a scalar: its constant folds with the others
         // instead of waiting for record layouts (`const A: Id = Id(0);`, `const B: ids::Id = ..`).
         mut m := module_copy(&mut c);
-        mut n := w.to_vec();
+        mut n := w.clone();
         mut nxt := i + 1;
         qpath := extend_mod_path_at(&mut c, i, &mut nxt);
         if (kind_at(&mut c, nxt) == 260) && (kind_at(&mut c, nxt + 1) == 1) {
@@ -42968,8 +42995,8 @@ fn static_declaration(c: &mut C, pass: u64) {
         static_public := c.decl_public;
         c.statics.push(
             Static {
-                module: module.to_vec(),
-                name: name.to_vec(),
+                module: module.clone(),
+                name: name.clone(),
                 declared_at: declared,
                 file: c.file,
                 at: at_name,
@@ -43042,7 +43069,7 @@ fn static_resolve(c: &mut C, i: u64) {
     // The initialiser's names are its module's: a constant it reads (`PAGE - 1`) is looked up in
     // the static's module, whoever asks for the value - the interface writer runs after the last
     // module has been read, so the current module is then someone else's.
-    saved_module := types::replace(&mut c.module, module.to_vec());
+    saved_module := types::replace(&mut c.module, module.clone());
     name := c.statics[i].name.clone();
     ty := c.statics[i].ty;
     at_name := c.statics[i].at;
@@ -43706,7 +43733,7 @@ fn std_hint_dirs(c: &C) -> [][]u8 {
         }
         mut dir := copy_bytes(exe[0.. cut]);
         for _ in 6 {
-            starts.push(dir.to_vec());
+            starts.push(dir.clone());
             push_bytes(&mut dir, "/..");
         }
         for s in starts.len() {
@@ -43762,7 +43789,7 @@ fn unlinked_std_method(c: &mut C, ty: u64, name: &[u8]) -> []u8 {
             if module_in_scope(&c, module) || is_s15_std_module(module) {
                 continue;
             }
-            mut path := dir.to_vec();
+            mut path := dir.clone();
             push_bytes(&mut path, entry);
             text := host::read_file(path);
             // Cheap filter before tokenizing a candidate; never resolve a dependency here.
@@ -44043,8 +44070,8 @@ fn resolve_modules(c: &mut C, offset: u64) {
             name = "main".bytes().to_vec();
         }
         if name.len() != 0 {
-            c.mod_base_names.push(name.to_vec());
-            c.mod_names.push(name.to_vec());
+            c.mod_base_names.push(name.clone());
+            c.mod_names.push(name.clone());
         } else {
             c.mod_base_names.push(copy_bytes("main"));
         }
@@ -44052,7 +44079,7 @@ fn resolve_modules(c: &mut C, offset: u64) {
         // and has no map literals or derives; skipping its full-body scans saves
         // ~50M instructions on every `--print-inputs` probe.
         if !same(name, "runtime") {
-            queue.push(path.to_vec());
+            queue.push(path.clone());
             queue_text.push(text);
             queue_fidx.push(0);
         }
@@ -44138,7 +44165,7 @@ fn resolve_modules(c: &mut C, offset: u64) {
                 continue;
             }
             if mod_from_iface(&c, name) {
-                c.mod_names.push(name.to_vec());
+                c.mod_names.push(name.clone());
                 continue;
             }
             mut found := []u8();
@@ -44155,7 +44182,7 @@ fn resolve_modules(c: &mut C, offset: u64) {
                         continue;
                     }
                     if mod_from_iface(&c, parent) {
-                        c.mod_names.push(parent.to_vec());
+                        c.mod_names.push(parent.clone());
                         continue;
                     }
                     if in_std_dir(&c, file) != 0 {
@@ -44174,8 +44201,8 @@ fn resolve_modules(c: &mut C, offset: u64) {
                 return;
             }
             // In the set before its own `use` lines are read: that is what ends a cycle.
-            c.mod_names.push(name.to_vec());
-            c.mod_file_names.push(name.to_vec());
+            c.mod_names.push(name.clone());
+            c.mod_file_names.push(name.clone());
             c.mod_files.push(found.clone());
             queue.push(found);
             queue_text.push([]u8());
@@ -44556,7 +44583,7 @@ fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
                         add_import(&mut c, here, segs[segs.len() - 1], m, "");
                     }
                     if (pass == 1) && (vis == 0) && (c.raw == 0) {
-                        local_m := if segs.len() > 1 { segs[segs.len() - 1].clone() } else { m.to_vec() };
+                        local_m := if segs.len() > 1 { segs[segs.len() - 1].clone() } else { m.clone() };
                         record_use_site(&mut c, c.file, item_pos, here, m, local_m, 0);
                     }
                 }
@@ -44630,7 +44657,7 @@ fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
             add_import(&mut c, here, segs[segs.len() - 1], m, "");
         }
         if (pass == 1) && (vis == 0) && (c.raw == 0) {
-            local_m := if segs.len() > 1 { segs[segs.len() - 1].clone() } else { m.to_vec() };
+            local_m := if segs.len() > 1 { segs[segs.len() - 1].clone() } else { m.clone() };
             record_use_site(&mut c, c.file, use_pos, here, m, local_m, 0);
         }
         expect(&mut c, ";");
@@ -44642,7 +44669,7 @@ fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
         note_use(&mut c, here, m);
     }
     n := segs[segs.len() - 1].clone();
-    mut local := n.to_vec();
+    mut local := n.clone();
     if eat(&mut c, "as") {
         local = ident(&mut c);
     }
@@ -46790,7 +46817,7 @@ fn ab_report(c: &mut C) {
     }
     mut path := copy_bytes(dir);
     path.push(47);
-    mut seed := out.to_vec();
+    mut seed := out.clone();
     decimal(&mut seed, host::now_us());
     decimal(&mut seed, c.par_me);
     push_bytes(&mut path, fncache::hash(seed));
@@ -56449,7 +56476,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
     }
     if update_base.ty != 0 {
         base_ty := base_type(&mut c, update_base.ty);
-        if (ty_kind(&mut c, base_ty) != ty_kind(&mut c, constructed_type(&mut c, d, hint, map.to_vec())))
+        if (ty_kind(&mut c, base_ty) != ty_kind(&mut c, constructed_type(&mut c, d, hint, map.clone())))
             || (ty_arg(&mut c, base_ty) != d) {
             c.pos = update_at;
             fail(&mut c, "`with` needs a record on its left");
@@ -59011,8 +59038,8 @@ fn emit_resolved_call(
     mut ret := template_ret;
     mut first := template_first;
     mut signature_ret := template_ret;
-    mut symbol := name.to_vec();
-    mut destination := m.to_vec();
+    mut symbol := name.clone();
+    mut destination := m.clone();
     if types != 0 {
         ret = bind_types(&mut c, template_ret, &map);
         signature_ret = ret;
@@ -59119,7 +59146,7 @@ fn emit_resolved_call(
         ty := argtypes[i];
         move_out(&mut c, val(slot, ty));
     }
-    mut sent := args.to_vec();
+    mut sent := args.clone();
     dest := call_dest(&mut c, ret);
     if dest != 0 {
         sent.push(dest);
@@ -59161,7 +59188,7 @@ fn emit_resolved_call(
             fcur := if c.fx_cur != 0 { c.fx_cur } else { 1 };
             fx_record_edge(&mut c, fcur, callee, FX_PRED_CALLEE | FX_EXECUTION_ONLY);
             if pe < c.fx_edge_why.len() {
-                c.fx_edge_why[pe] = name.to_vec();
+                c.fx_edge_why[pe] = name.clone();
                 c.fx_edge_pos[pe] = call_at;
             }
             c.fx_any = 1;
@@ -59439,7 +59466,7 @@ fn function_value(c: &mut C, index: u64) -> Val {
     ty := intern_args(&mut c, value_kind, result, safety, []u64(), params);
     mut label_sym := []u8();
     if foreign == 2 {
-        label_sym = symbol.to_vec();
+        label_sym = symbol.clone();
     } else {
         label_sym = mangle_name(&mut c, m, name);
     }
@@ -61003,7 +61030,7 @@ fn builtin_id(n: &[u8]) -> u64 {
 // site, and the value is their address.
 fn view_into(c: &mut C, f: &[u8], args: []u64) -> u64 {
     dst := frame_alloc_as(&mut c, 2, 1);
-    mut all := args.to_vec();
+    mut all := args.clone();
     all.push(dst);
     return invoke(&mut c, f, all);
 }
@@ -63536,7 +63563,7 @@ fn pv_lent(c: &mut C, place: u64) {
             i += 1;
         }
         if (field.len() != 0) && pv_field_tracked(&mut c, root, field) {
-            mut path := root.to_vec();
+            mut path := root.clone();
             path.push(46);
             push_bytes(&mut path, field);
             pv_ir_wrote(&mut c, path);
@@ -68969,7 +68996,7 @@ fn key_fields(key: &[u8]) -> [][]u8 {
     for i in key.len() {
         if key[i] == 46 {
             if seen {
-                out.push(part.to_vec());
+                out.push(part.clone());
             }
             part = []u8();
             seen = true;
@@ -69474,7 +69501,7 @@ fn closure_literal(c: &mut C) -> Val {
     mut inner := [][]u8();
     // A recursive local function's own name is its body's reference to itself, not a capture.
     if self_name.len() != 0 {
-        inner.push(self_name.to_vec());
+        inner.push(self_name.clone());
     }
     mut i := start;
     while i < end {
@@ -69772,7 +69799,7 @@ fn closure_literal(c: &mut C) -> Val {
     here := module_copy(&mut c);
     mut symbol := unit_module(&mut c, here);
     mut weak := 0;
-    mut owner_unit := symbol.to_vec();
+    mut owner_unit := symbol.clone();
     mut decl_name := copy_bytes("Closure");
     if c.current_spec != 0 {
         spec := c.current_spec - 1;
@@ -69844,7 +69871,7 @@ fn closure_literal(c: &mut C) -> Val {
             }
             add_region(&mut caps, capture_region(&mut c, r.t));
             field := capture_field_type(&mut c, r.ty);
-            c.fields.push(Field { name: name.to_vec(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            c.fields.push(Field { name: name.clone(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0 });
             slots.push(r.t);
             types.push(field);
             borrowed.push(1);
@@ -69863,7 +69890,7 @@ fn closure_literal(c: &mut C) -> Val {
             r := place_slot(&mut c, id, ty, (written[j] != 0).u64());
             add_region(&mut caps, capture_region(&mut c, r.t));
             rfield := capture_field_type(&mut c, r.ty);
-            c.fields.push(Field { name: name.to_vec(), ty: rfield, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            c.fields.push(Field { name: name.clone(), ty: rfield, pred: no_pred(), dflt: no_pred(), vis: 0 });
             slots.push(r.t);
             types.push(rfield);
             borrowed.push(1);
@@ -69877,7 +69904,7 @@ fn closure_literal(c: &mut C) -> Val {
         } else if contains_borrow(&mut c, ty, 0) || capture_hides_loan(&mut c, id, ty) {
             capture_aggregate_regions(&mut c, id, &mut caps);
         }
-        c.fields.push(Field { name: name.to_vec(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0 });
+        c.fields.push(Field { name: name.clone(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0 });
         slots.push(id);
         types.push(field);
         borrowed.push(borrow.u64());
@@ -69974,7 +70001,7 @@ fn closure_literal(c: &mut C) -> Val {
                     tnames: tn,
                     bindings: bn,
                     regions: param_regions,
-                    self_name: self_name.to_vec(),
+                    self_name: self_name.clone(),
                     thin: 0,
                     written: packed,
                     weak: weak,
@@ -70983,7 +71010,7 @@ fn copy_names(input: &[[]u8]) -> [][]u8 {
     mut out := [][]u8();
     for i in input.len() {
         x := &input[i];
-        out.push(x.to_vec());
+        out.push(x.clone());
     }
     return out;
 }
@@ -78194,7 +78221,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         if suffixed == 0 {
             c.flit_start = p;
             c.flit_end = c.pos;
-            c.flit_texts.push(t.to_vec());
+            c.flit_texts.push(t.clone());
             c.flit_tok = c.flit_texts.len();
             c.flit_neg = 0;
             c.fexpr_start = p;
@@ -80324,7 +80351,7 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
             if !pv_field_stable(&mut c, root, name) && !pv_field_tracked(&mut c, root, name) {
                 return false;
             }
-            mut path := root.to_vec();
+            mut path := root.clone();
             path.push(46);
             push_bytes(&mut path, name);
             name = path;
@@ -80361,7 +80388,7 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
             }
         }
     }
-    mut len := name.to_vec();
+    mut len := name.clone();
     push_bytes(&mut len, ".len");
     if !pv_implies_c(&mut c, &facts, 0, term, len, 0 - off) {
         return false;
@@ -86957,7 +86984,7 @@ fn local_function(c: &mut C) {
     c.lent_arg_at = 0;
     c.local_fn = name_at;
     if recursive {
-        c.local_self = name.to_vec();
+        c.local_self = name.clone();
     }
     c.pos = list_at;
     v := closure_literal(&mut c);
@@ -87700,7 +87727,7 @@ fn statement_body(c: &mut C) {
         // text in a copy of its own. A pattern's variable is hidden, so it states nothing.
         mut loop_name := []u8();
         if (c.pv_on != 0) && (names.len() == 0) {
-            loop_name = name.to_vec();
+            loop_name = name.clone();
         }
         // `for k, v in &m` names both halves of a map pair; `map_loop` lowers that form. Over a
         // slice, a vector or an array, `for i, x in xs` names the index and the element
@@ -87751,7 +87778,7 @@ fn statement_body(c: &mut C) {
             }
         }
         if (c.raw == 0) && (v.ty != 0) && (index_name.len() == 0) {
-            if iterator_loop(&mut c, name.to_vec(), v.t, v.ty, loopbase, &names) {
+            if iterator_loop(&mut c, name.clone(), v.t, v.ty, loopbase, &names) {
                 return;
             }
         }
@@ -88628,7 +88655,7 @@ fn statement_body(c: &mut C) {
         name := ident(&mut c);
         mut written := []u8();
         if c.pv_on != 0 {
-            written = name.to_vec();
+            written = name.clone();
         }
         l := find_local(&mut c, name);
         if l == 0 {
@@ -90803,13 +90830,13 @@ fn match_statement(c: &mut C) {
             copied := (b.len() != 0) && scalar(&mut c, pty);
             if copied {
                 value := payload_load(&mut c, xt, x.ty, pty);
-                bind(&mut c, b.to_vec(), pty, value, 0);
+                bind(&mut c, b.clone(), pty, value, 0);
             } else if guarded && binds && keep_ms {
                 observe(&mut c, xt);
                 gpayload := payload_load_keep(&mut c, xt, x.ty, pty, true);
                 own(&mut c, gpayload, pty);
                 projected_source(&mut c, place_of(&mut c, xt), gpayload, pty);
-                bind(&mut c, b.to_vec(), pty, gpayload, 0);
+                bind(&mut c, b.clone(), pty, gpayload, 0);
             }
             if guarded && binds {
                 expect(&mut c, "if");
@@ -95215,7 +95242,7 @@ fn iface_rec_sigs(c: &mut C, p: &mut IR) {
             decimal(&mut p.rtext, code % 4);
         }
         if p.phase == 2 {
-            llvm::fact_imported_signature(&mut c.facts, sym.to_vec(), code);
+            llvm::fact_imported_signature(&mut c.facts, sym.clone(), code);
         }
     }
     return;
@@ -95276,11 +95303,11 @@ fn iface_facts_bytes(c: &mut C, m: &[u8], listed: &[u64]) -> []u8 {
         if names_find(&mut seen_slots, &mut seen_keys, &seen, sym) != 0 {
             continue;
         }
-        seen.push(sym.to_vec());
+        seen.push(sym.clone());
         mut entries := []u8();
         mut shown := c.fx_fn_name[kk].clone();
         if shown.len() == 0 {
-            shown = sym.to_vec();
+            shown = sym.clone();
         }
         iface_ws(&mut entries, sym);
         iface_ws(&mut entries, shown);
@@ -96242,7 +96269,7 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
             }
         }
         if !known {
-            c.ffi_blocking.push(symbol.to_vec());
+            c.ffi_blocking.push(symbol.clone());
         }
     }
     strict := iface_r1(&mut p);
@@ -96326,7 +96353,7 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         at := iface_rv(&mut p);
         text := iface_rs(&mut p);
         where_at.push(at);
-        where_text.push(text.to_vec());
+        where_text.push(text.clone());
         if p.phase == 0 {
             iface_rt_indent(&mut p, "  where ");
             decimal(&mut p.rtext, at);
@@ -96346,7 +96373,7 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         name := iface_rs(&mut p);
         dtext := iface_rs(&mut p);
         args_at.push(at);
-        args_name.push(name.to_vec());
+        args_name.push(name.clone());
         args_default.push(dtext.clone());
         if p.phase == 0 {
             iface_rt_indent(&mut p, "  param ");
@@ -96617,7 +96644,7 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
     // default (which section 2 below compiles from a source of its own). Writing this interface
     // again reproduces it byte for byte only if every record keeps it.
     if body.len() != 0 {
-        c.funcs[index].body = body.to_vec();
+        c.funcs[index].body = body.clone();
     }
     for e in feqs.len() / 3 {
         c.func_eqs.push(index);
@@ -96676,7 +96703,7 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
             c.fx_own_alloc[kk] = summary.alloc;
             c.fx_own_panic[kk] = summary.panic;
             c.fx_entry_panic[kk] = summary.entry;
-            c.fx_fn_name[kk] = name.to_vec();
+            c.fx_fn_name[kk] = name.clone();
             mut ta := 0;
             if (summary.alloc != 0) && (summary.alloc_via.len() != 0) {
                 ta = fx_sym(&mut c, summary.alloc_via);
@@ -97180,7 +97207,7 @@ fn iface_rec_env(c: &mut C, p: &mut IR, home: &[u8]) {
                 }
             );
         c.iface_env.push(c.decls.len() - 1);
-        c.iface_env_names.push(local.to_vec());
+        c.iface_env_names.push(local.clone());
     }
     if p.phase == 2 {
         found := iface_env_decl(&mut c, local);
@@ -97544,7 +97571,7 @@ fn iface_decode(c: &mut C, path: &[u8], bytes: &[u8], source_path: &[u8], phase:
                 }
             }
             if known == 0 {
-                c.host_modules.push(module.to_vec());
+                c.host_modules.push(module.clone());
             }
         }
         // The `dyn` ABI: two modules must build a `&dyn I` the same way, or the pair one writes is
@@ -97606,14 +97633,14 @@ fn iface_decode(c: &mut C, path: &[u8], bytes: &[u8], source_path: &[u8], phase:
         iface_walk(&mut c, &mut p, module, source_index, head.unsafe);
         push_bytes(&mut rtext, p.rtext);
         register_mod_crate(&mut c, module, head.source, head.std);
-        c.iface_loaded.push(module.to_vec());
+        c.iface_loaded.push(module.clone());
         c.iface_loaded_path.push(path.to_vec());
         c.iface_loaded_bytes.push(types::replace(&mut p.data, []u8()));
         c
             .iface_list
             .push(
                 IModule {
-                    module: module.to_vec(),
+                    module: module.clone(),
                     path: source_path.to_vec(),
                     std: head.std,
                     unsafe: head.unsafe,
@@ -97901,12 +97928,12 @@ fn iface_diff_parse(dump: &[u8]) -> []IfaceDiffUnit {
                 push_bytes(&mut key, name);
                 units.push(iface_diff_new_unit(key, "interface"));
                 cur = units.len();
-                section = key.to_vec();
+                section = key.clone();
                 iface_diff_append_field(&mut units[cur - 1].sig, &line);
             } else if starts_with(line, "impl ") || starts_with(line, "inherent ") || starts_with(line, "inherent_type ") {
                 units.push(iface_diff_new_unit(line, "section"));
                 cur = units.len();
-                section = line.to_vec();
+                section = line.clone();
                 iface_diff_append_field(&mut units[cur - 1].sig, &line);
             } else if starts_with(line, "type ") || starts_with(line, "const ") || starts_with(line, "static ") {
                 // The keyword and the qualified name identify the declaration.
@@ -98872,7 +98899,7 @@ fn iface_env_name(c: &mut C, decl: u64) -> []u8 {
     push_bytes(&mut name, "env");
     decimal(&mut name, c.iface_env.len() + 1);
     c.iface_env.push(decl);
-    c.iface_env_names.push(name.to_vec());
+    c.iface_env_names.push(name.clone());
     return name;
 }
 
@@ -98965,7 +98992,7 @@ fn fmod_sync(c: &mut C) {
             }
             key := name_key(m, "");
             c.fmod_keys.push(key);
-            c.fmod_names.push(m.to_vec());
+            c.fmod_names.push(m.clone());
             c.fmod_ids.push([]u64());
             g = c.fmod_names.len();
             mask := c.fmod_slots.len() - 1;
@@ -99110,7 +99137,7 @@ fn iface_check_manifest(c: &mut C, dir: &[u8]) {
         if bytes.len() == 0 {
             iface_refuse(file, "is missing but the manifest lists it");
         }
-        listed.push(module.to_vec());
+        listed.push(module.clone());
         got := iface_digest(&bytes);
         if !same(got, want) {
             mut msg := []u8();
@@ -99244,7 +99271,7 @@ fn iface_load_used(c: &mut C, dir: &[u8]) {
             push_bytes(&mut msg, "`");
             iface_refuse(file, msg);
         }
-        c.iface_used.push(module.to_vec());
+        c.iface_used.push(module.clone());
     }
     return;
 }
@@ -99588,7 +99615,7 @@ fn fx_read_runtime_facts(c: &mut C) {
     if data[5].u64() != IFACE_TAG_FACTS {
         return;
     }
-    mut p := IR { data: data.to_vec(), at: 6, stop: data.len(), path: file.to_vec(), phase: 2, rtext: []u8(), what: []u8() };
+    mut p := IR { data: data.clone(), at: 6, stop: data.len(), path: file.clone(), phase: 2, rtext: []u8(), what: []u8() };
     len := iface_rv(&mut p);
     p.stop = p.at + len;
     iface_rec_facts(&mut c, &mut p);
@@ -99673,7 +99700,7 @@ fn iface_source_digest(c: &mut C, path: &[u8]) -> []u8 {
     source := host::read_file(path);
     digest := source_digest(&source);
     c.srcdig_paths.push(copy_bytes(path));
-    c.srcdig_vals.push(digest.to_vec());
+    c.srcdig_vals.push(digest.clone());
     c.srcdig_lens.push(source.len());
     return digest;
 }
@@ -99732,14 +99759,14 @@ fn iface_emit_all(c: &mut C) {
         if iface_owned(&mut c, m) {
             continue;
         }
-        seen.push(m.to_vec());
+        seen.push(m.clone());
         text := iface_module_bytes(&mut c, m, path, in_std, unsafe_flag, optin, "");
         file := iface_join(dir, m, ".iface");
         // Stage the interface bytes in memory; iface_emit_facts publishes the finalized
         // file atomically once effect facts (and LLVM lifted signatures) are settled.
-        c.iface_out_file.push(file.to_vec());
-        c.iface_out_text.push(text.to_vec());
-        c.iface_out_module.push(m.to_vec());
+        c.iface_out_file.push(file.clone());
+        c.iface_out_text.push(text.clone());
+        c.iface_out_module.push(m.clone());
         iface_source_digest(&mut c, path);
     }
     return;
@@ -101326,7 +101353,7 @@ pub fn main() -> u64 {
                     .push(
                         IModule {
                             module: module_copy(&mut c),
-                            path: path.to_vec(),
+                            path: path.clone(),
                             std: in_std_dir(&c, path),
                             unsafe: c.raw,
                             host: 0
