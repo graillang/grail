@@ -154,6 +154,23 @@ function parseAbundanceInputs() {
   return out;
 }
 
+function formatFailure(text) {
+  const lines = text.split('\n');
+  const picked = [];
+  let errs = 0;
+  for (let i = 0; i < lines.length && errs < 12; i++) {
+    const l = lines[i];
+    if (/^error(\[E\d+\])?: /.test(l) || (l.startsWith('grail:') && !l.includes('not checked:'))) {
+      errs++;
+      picked.push(l);
+      if (i + 1 < lines.length && lines[i + 1].trim().startsWith('-->')) {
+        picked.push(lines[i + 1]);
+      }
+    }
+  }
+  return picked.length ? picked.join('\n') : text.slice(-1500);
+}
+
 const summary = [];
 let anyFail = false;
 
@@ -171,7 +188,7 @@ if (want.has('mothership')) {
     summary.push({ app: 'mothership', sha, ok: true, s: dt });
   } else {
     anyFail = true;
-    console.error(`  FAIL mothership (${sha}) rc=${r.status} in ${dt}s:\n${(r.stderr + '\n' + r.stdout).slice(-1500)}`);
+    console.error(`  FAIL mothership (${sha}) rc=${r.status} in ${dt}s:\n${formatFailure(r.stderr + '\n' + r.stdout)}`);
     summary.push({ app: 'mothership', sha, ok: false, s: dt, rc: r.status });
   }
 }
@@ -207,7 +224,7 @@ if (want.has('borg')) {
     if (r.status !== 0) {
       borgOk = false;
       anyFail = true;
-      console.error(`  FAIL borg/${bname} (${sha}) rc=${r.status}:\n${(r.stderr + '\n' + r.stdout).slice(-1500)}`);
+      console.error(`  FAIL borg/${bname} (${sha}) rc=${r.status}:\n${formatFailure(r.stderr + '\n' + r.stdout)}`);
       break;
     }
     console.log(`  ok borg/${bname}`);
@@ -241,7 +258,7 @@ if (want.has('abundance')) {
     summary.push({ app: 'abundance', sha, ok: true, s: dt });
   } else {
     anyFail = true;
-    console.error(`  FAIL abundance (${sha}) rc=${r.status} in ${dt}s:\n${(r.stderr + '\n' + r.stdout).slice(-1500)}`);
+    console.error(`  FAIL abundance (${sha}) rc=${r.status} in ${dt}s:\n${formatFailure(r.stderr + '\n' + r.stdout)}`);
     summary.push({ app: 'abundance', sha, ok: false, s: dt, rc: r.status });
   }
 }
