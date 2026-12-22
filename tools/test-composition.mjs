@@ -297,7 +297,7 @@ fn main() {
       }
     }
     add(T, 'nested_boxed_send_fn_spawn_across', `
-fn main() { v: ^Fn<Owned, Send>() -> u64 = || 5; r := task_scope([move v] |s| -> u64 { h := s.spawn([move v] || v()); h.join() }); println(f"{r}"); }`, { expect: 'ok', stdout: '5' });
+fn main() { v: Box<Fn<Owned, Send>() -> u64> = Box::new(|| 5); r := task_scope([move v] |s| -> u64 { h := s.spawn([move v] || v()); h.join() }); println(f"{r}"); }`, { expect: 'ok', stdout: '5' });
     add(T, 'nested_mutex_explicit_ref_spawn', `
 use sync::Mutex;
 fn main() { m := Mutex::new(12u64); r := task_scope([&m] |s| -> u64 { h := s.spawn([&m] || m.lock(|v| { v.* += 8; v.* })); h.join() }); println(f"{r}"); }`, { expect: 'ok', stdout: '20' });
@@ -330,7 +330,7 @@ fn main() {
 }`, { expect: 'ok', stdout: '5' });
     add(T, 'thread_spawn_fnonce_linear', `
 use thread;
-struct Ticket: linear { id: u64 }
+$linear struct Ticket { id: u64 }
 fn close_ticket(t: Ticket) -> u64 { { id } := t; id }
 fn main() {
     t := Ticket { id: 7 };
@@ -338,7 +338,7 @@ fn main() {
     println(f"{h.join()}");
 }`, { expect: 'ok', stdout: '7' });
     add(T, 'task_scope_across_linear', `
-struct Ticket: linear { id: u64 }
+$linear struct Ticket { id: u64 }
 fn close_ticket(t: Ticket) -> u64 { { id } := t; id }
 fn main() {
     t := Ticket { id: 7 };
@@ -380,11 +380,11 @@ fn main() {
 }`, { expect: 'ok', stdout: '42' });
     add(T, 'interface_effect_param', `
 interface Runner {
-    fn run<$E>(&self, f: Fn<$E>(u64) -> u64, x: u64) -> u64;
+    fn run<$E>(&self, f: $E Fn(u64) -> u64, x: u64) -> u64;
 }
 struct R {}
 impl Runner for R {
-    fn run<$E>(&self, f: Fn<$E>(u64) -> u64, x: u64) -> u64 { f(x) }
+    fn run<$E>(&self, f: $E Fn(u64) -> u64, x: u64) -> u64 { f(x) }
 }
 fn main() { r := R {}; println(f"{r.run(|x| x + 1, 9)}"); }`, { expect: 'ok', stdout: '10' });
     add(T, 'interface_method_no_alloc_dyn_good', `
@@ -501,7 +501,7 @@ fn main() { xs := []u64[1, 2, 3]; w: u64 = 2; println(f"{has(&xs, &w)}"); }`, { 
 interface Show { fn val(&self) -> u64; }
 struct A { n: u64 }
 impl Show for A { fn val(&self) -> u64 { self.n } }
-fn box_it<T: Show + Owned>(x: T) -> ^dyn Show { ^x }
+fn box_it<T: Show + Owned>(x: T) -> Box<dyn Show> { Box::new(x) }
 fn main() { b := box_it(A { n: 7 }); println(f"{b.val()}"); }`, { expect: 'ok', stdout: '7' });
     add(T, 'generic_int_lit_negative', `
 fn make<T>(a: T, b: T, f: Fn(T) -> T) -> T { f(a) + f(b) }
@@ -648,10 +648,10 @@ struct E {}
 fn f() -> E!u64 { 1 }
 fn main() { f(); }`, { expect: 'refused', diagMatch: 'E6200', reason: 'must-handle E!T cannot be silently discarded' });
     add(T, 'linear_drop_refused', `
-struct L: linear { id: u64 }
+$linear struct L { id: u64 }
 fn main() { x := L { id: 1 }; _ := x; }`, { expect: 'refused', diagMatch: 'E6202', reason: 'linear value must be explicitly consumed' });
     add(T, 'linear_vec_empty_after_pop', `
-struct Ticket: linear { id: u64 }
+$linear struct Ticket { id: u64 }
 fn close_t(t: Ticket) -> u64 { { id } := t; id }
 fn main() {
     mut v := []Ticket[Ticket { id: 3 }, Ticket { id: 4 }];

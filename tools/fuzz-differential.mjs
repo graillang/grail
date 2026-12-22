@@ -323,11 +323,11 @@ pub fn sum_arr<@N: u64>(a: [N]u64) -> u64 {
     s
 }
 
-pub fn make_adder(k: u64) -> u64!(^Fn<Owned>(u64) -> u64) {
+pub fn make_adder(k: u64) -> u64!(Box<Fn<Owned>(u64) -> u64>) {
     if k == 0 {
         return Err(99);
     }
-    [copy k] |x: u64| x + k
+    Box::new([copy k] |x: u64| x + k)
 }
 `;
   const p = multiMod ? 'helper::' : '';
@@ -439,10 +439,10 @@ fn main() {
         None => 0,
     };
 
-    mut m: [string: ^dyn ${p}Measure] = [:];
-    m.insert("a".to_string(), ^${p}BoxA { x: ${v1} });
-    m.insert("b".to_string(), ^${p}BoxB { x: ${v2}, y: 7 });
-    m.insert("a".to_string(), ^${p}BoxA { x: ${v3} });
+    mut m: [string: Box<dyn ${p}Measure>] = [:];
+    m.insert("a".to_string(), Box::new(${p}BoxA { x: ${v1} }));
+    m.insert("b".to_string(), Box::new(${p}BoxB { x: ${v2}, y: 7 }));
+    m.insert("a".to_string(), Box::new(${p}BoxA { x: ${v3} }));
     mut msum: u64 = 0;
     for k, v in &m {
         msum += k.len() + v.val();
@@ -481,7 +481,7 @@ pub fn clamped(x: u64, lo: u64, hi: u64) -> u64 {
     x.clamp(lo, hi)
 }
 
-pub fn run_with_eff<$E = no_suspend>(x: u64, f: Fn<$E>(u64) -> u64) -> u64 {
+pub fn run_with_eff<$E = $no_suspend>(x: u64, f: $E Fn(u64) -> u64) -> u64 {
     f(x)
 }
 `;
@@ -665,7 +665,7 @@ function genLinearScopeMutex(rng, multiMod) {
   const b = rng.int(1, 40);
   const helper = `module helper;
 
-pub struct Ticket: linear {
+pub $linear struct Ticket {
     pub val: u64,
 }
 
@@ -678,7 +678,7 @@ pub fn close_ticket(t: Ticket) -> u64 {
     val * 2
 }
 
-pub fn pass_linear<T: linear>(x: T) -> T {
+pub fn pass_linear<$linear T>(x: T) -> T {
     x
 }
 `;
@@ -792,7 +792,7 @@ function generateInvalid(seed, index) {
     if (variant === 3) {
       return { cls, kind: 'effect_no_host', files: { 'main.grl': `use host;\n$no_host fn f() -> u64 { _ := host::exists("/tmp"); ${k} }\nfn main() { _ := f(); }\n` } };
     }
-    return { cls, kind: 'effect_callable_prop', files: { 'main.grl': `fn call_na(f: Fn<no_alloc>() -> u64) -> u64 { f() }\nfn main() { _ := call_na(|| "x_${k}".to_string().len()); }\n` } };
+    return { cls, kind: 'effect_callable_prop', files: { 'main.grl': `fn call_na(f: $no_alloc Fn() -> u64) -> u64 { f() }\nfn main() { _ := call_na(|| "x_${k}".to_string().len()); }\n` } };
   }
 
   if (cls === 'borrow') {
@@ -801,13 +801,13 @@ function generateInvalid(seed, index) {
       return { cls, kind: 'borrow_use_after_move', files: { 'main.grl': `fn main() { s := "s_${k}".to_string(); a := s; b := s; println(a); println(b); }\n` } };
     }
     if (variant === 1) {
-      return { cls, kind: 'borrow_mut_while_shared', files: { 'main.grl': `fn main() { mut x := ${k}; r := &x; x = 2; println(r.*); }\n` } };
+      return { cls, kind: 'borrow_mut_while_shared', files: { 'main.grl': `fn main() { mut x := ${k}; r := &x; x = 2; println(f"{r.*}"); }\n` } };
     }
     if (variant === 2) {
       return { cls, kind: 'borrow_two_mut', files: { 'main.grl': `fn g(a: &mut u64, b: &mut u64) { a.* = 1; b.* = 2; }\nfn main() { mut x := ${k}; g(&mut x, &mut x); }\n` } };
     }
     if (variant === 3) {
-      return { cls, kind: 'borrow_storage_ends', files: { 'main.grl': `fn main() { mut out: &u64 = &0; { x := ${k}; out = &x; } println(out.*); }\n` } };
+      return { cls, kind: 'borrow_storage_ends', files: { 'main.grl': `fn main() { mut out: &u64 = &0; { x := ${k}; out = &x; } println(f"{out.*}"); }\n` } };
     }
     if (variant === 4) {
       return { cls, kind: 'borrow_readonly_write', files: { 'main.grl': `struct S { a: u64 }\nfn f(s: &S) { s.a = ${k}; }\nfn main() { s := S { a: 1 }; f(&s); }\n` } };
@@ -824,10 +824,10 @@ function generateInvalid(seed, index) {
       return { cls, kind: 'must_use_result_local', files: { 'main.grl': `fn mk() -> u64!u64 { Ok(${k}) }\nfn main() { v := mk(); }\n` } };
     }
     if (variant === 1) {
-      return { cls, kind: 'must_use_linear_struct', files: { 'main.grl': `struct Tok: linear { id: u64 }\nfn main() { t := Tok { id: ${k} }; }\n` } };
+      return { cls, kind: 'must_use_linear_struct', files: { 'main.grl': `$linear struct Tok { id: u64 }\nfn main() { t := Tok { id: ${k} }; }\n` } };
     }
     if (variant === 2) {
-      return { cls, kind: 'must_use_linear_generic', files: { 'main.grl': `struct Tok: linear { id: u64 }\nfn drop_it<T>(x: T) { _ := x; }\nfn main() { drop_it(Tok { id: ${k} }); }\n` } };
+      return { cls, kind: 'must_use_linear_generic', files: { 'main.grl': `$linear struct Tok { id: u64 }\nfn drop_it<T>(x: T) { _ := x; }\nfn main() { drop_it(Tok { id: ${k} }); }\n` } };
     }
     return { cls, kind: 'must_use_result_stmt', files: { 'main.grl': `fn mk() -> u64!u64 { Ok(${k}) }\nfn main() { mk(); }\n` } };
   }
@@ -851,7 +851,7 @@ function generateInvalid(seed, index) {
       kind: 'vis_private_field_read',
       multiMod: true,
       files: {
-        'helper.grl': `module helper;\npub struct Box { secret: u64 }\npub fn make() -> Box { Box { secret: ${k} } }\n`,
+        'helper.grl': `module helper;\npub struct Vault { secret: u64 }\npub fn make() -> Vault { Vault { secret: ${k} } }\n`,
         'main.grl': `use helper;\nfn main() { b := helper::make(); _ := b.secret; }\n`,
       },
     };

@@ -76,8 +76,8 @@ export function addExpandedCompositionCells(add) {
       },
       {
         id: 'boxed',
-        decl: 'enum E { A(^E), B }',
-        mk: 'E::A(^E::B)',
+        decl: 'enum E { A(Box<E>), B }',
+        mk: 'E::A(Box::new(E::B))',
         armVal: '.A(_x) => 1',
         armRef: '.A(_x) => 1',
         ifPat: 'if .A(_x) := e { 1 } else { 0 }',
@@ -106,8 +106,8 @@ export function addExpandedCompositionCells(add) {
       },
       {
         id: 'closure',
-        decl: 'enum E { A(^Fn<Owned>() -> u64), B }',
-        mk: 'E::A(|| 1)',
+        decl: 'enum E { A(Box<Fn<Owned>() -> u64>), B }',
+        mk: 'E::A(Box::new(|| 1))',
         armVal: '.A(f) => f()',
         armRef: '.A(f) => f()',
         ifPat: 'if .A(f) := e { f() } else { 0 }',
@@ -116,8 +116,8 @@ export function addExpandedCompositionCells(add) {
       },
       {
         id: 'dyn',
-        decl: 'interface S { fn go(&self) -> u64; }\nstruct D { }\nimpl S for D { fn go(&self) -> u64 { 1 } }\nenum E { A(^dyn S), B }',
-        mk: 'E::A(^D { })',
+        decl: 'interface S { fn go(&self) -> u64; }\nstruct D { }\nimpl S for D { fn go(&self) -> u64 { 1 } }\nenum E { A(Box<dyn S>), B }',
+        mk: 'E::A(Box::new(D { }))',
         armVal: '.A(d) => d.go()',
         armRef: '.A(d) => d.go()',
         ifPat: 'if .A(d) := e { d.go() } else { 0 }',
@@ -249,7 +249,7 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
       { id: 'array3', ty: '[3]u64', mk: '[1u64, 2u64, 3u64]', noHash: false, noOrd: false },
       { id: 'struct', ty: 'In', mk: 'In { n: 7 }', noHash: false, noOrd: false },
       { id: 'enum', ty: 'En', mk: 'En::B(7)', noHash: false, noOrd: false },
-      { id: 'box_struct', ty: '^In', mk: '^In { n: 7 }', noHash: false, noOrd: false },
+      { id: 'box_struct', ty: 'Box<In>', mk: 'Box::new(In { n: 7 })', noHash: false, noOrd: false },
       { id: 'vec_struct', ty: '[]In', mk: '[In { n: 7 }]', noHash: false, noOrd: false },
       { id: 'map', ty: '[string: u64]', mk: '["a".to_string(): 1u64]', noHash: true, noOrd: true },
       { id: 'arc', ty: 'rc::Arc<In>', mk: 'rc::Arc::new(In { n: 7 })', noHash: false, noOrd: false },
@@ -406,7 +406,7 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
       const capFn = b.mutOnly ? 'FnMut() -> u64' : 'Fn() -> u64';
       add(T, `b_${b.id}_closure_cap`, `${p}fn call(mut f: ${capFn}) -> u64 { f() }\nfn main() { ${b.setup} v := ${b.expr}; println(f"{call([move v] || ${b.read})}"); }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_generic_arg`, `${p}fn id<T>(x: T) -> T { x }\nfn main() { ${b.setup} v := id(${b.expr}); println(f"{${b.read}}"); }`, { expect: 'ok', stdout: b.out });
-      add(T, `b_${b.id}_box`, `${p}fn main() { ${b.setup} b := ^(${b.expr}); v := b.*; println(f"{${b.read}}"); }`, { expect: 'ok', stdout: b.out });
+      add(T, `b_${b.id}_box`, `${p}fn main() { ${b.setup} b := Box::new(${b.expr}); v := b.*; println(f"{${b.read}}"); }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_escape_refused`, `${p}fn f() -> ${b.ty} { ${b.setup} ${b.expr} }\nfn main() { _ := f(); }`, { expect: 'refused', reason: 'returning a borrow of a local must be refused' });
     }
     // Also explicitly test View<_> elision syntax
@@ -441,7 +441,7 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
     add(T, 'p17_dyn_ret_vec_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> []&a dyn Show { mut v := []&a dyn Show(); v.push(x); v.push(y); v }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; v := mk(&a, &b); _ := clobber(10); println(f"{v[0].val() + v[1].val()}"); }`, { expect: 'ok', stdout: '41' });
     add(T, 'p17_dyn_ret_arr_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> [2]&a dyn Show { [x, y] }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; ar := mk(&a, &b); _ := clobber(10); println(f"{ar[0].val() + ar[1].val()}"); }`, { expect: 'ok', stdout: '41' });
     add(T, 'p17_dyn_ret_map_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> [string: &a dyn Show] { mut m := [string: &a dyn Show](); m.insert("a".to_string(), x); m.insert("b".to_string(), y); m }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; m := mk(&a, &b); _ := clobber(10); if Some(d) := m.get("b") { println(f"{d.val()}"); } }`, { expect: 'ok', stdout: '34' });
-    add(T, 'p17_dyn_ret_closure_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> ^Fn<a>() -> u64 { [copy x] || x.val() }\nfn main() { b := B { k: 3, m: 4 }; f := mk(&b); _ := clobber(10); println(f"{f()}"); }`, { expect: 'ok', stdout: '34' });
+    add(T, 'p17_dyn_ret_closure_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Box<Fn<a>() -> u64> { Box::new([copy x] || x.val()) }\nfn main() { b := B { k: 3, m: 4 }; f := mk(&b); _ := clobber(10); println(f"{f()}"); }`, { expect: 'ok', stdout: '34' });
     add(T, 'p17_dyn_ret_mut_opt_clobber', `${dynPre}\nfn mk<a>(x: &a mut dyn MutShow) -> (&a mut dyn MutShow)? { Some(x) }\nfn main() { mut a := A { n: 10 }; o := mk(&mut a); _ := clobber(10); if Some(d) := o { println(f"{d.bump(5)}"); } }`, { expect: 'ok', stdout: '15' });
     add(T, 'p17_dyn_ret_mut_res_clobber', `${dynPre}\nfn mk<a>(x: &a mut dyn MutShow) -> Bad!(&a mut dyn MutShow) { x }\nfn main() { mut a := A { n: 10 }; r := mk(&mut a); _ := clobber(10); match r { d: &mut dyn MutShow => println(f"{d.bump(7)}"), _: Bad => println("0") } }`, { expect: 'ok', stdout: '17' });
     add(T, 'p17_dyn_copy_reassign_independent', `${dynPre}\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; mut d1: &dyn Show = &a; d2 := d1; d1 = &b; _ := clobber(10); println(f"{d2.val()},{d1.val()}"); }`, { expect: 'ok', stdout: '7,34' });
@@ -451,7 +451,7 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
     add(T, 'p17_dyn_escape_struct_refused', `${dynPre}\nfn mk<a>(_: &a A) -> Wrap<a> { a := A { n: 1 }; Wrap { d: &a } }\nfn main() { x := A { n: 2 }; _ := mk(&x); }`, { expect: 'refused', reason: 'returning &dyn Show to local inside struct must be refused' });
     add(T, 'p17_dyn_escape_enum_refused', `${dynPre}\nfn mk<a>(_: &a A) -> Choice<a> { a := A { n: 1 }; Choice::Hit(&a) }\nfn main() { x := A { n: 2 }; _ := mk(&x); }`, { expect: 'refused', reason: 'returning &dyn Show to local inside enum must be refused' });
     add(T, 'p17_dyn_escape_vec_refused', `${dynPre}\nfn mk() -> []&dyn Show { a := A { n: 1 }; mut v := []&dyn Show(); v.push(&a); v }\nfn main() { _ := mk(); }`, { expect: 'refused', reason: 'returning &dyn Show to local inside Vec must be refused' });
-    add(T, 'p17_dyn_escape_closure_refused', `${dynPre}\nfn mk() -> ^Fn<Owned>() -> u64 { a := A { n: 1 }; d: &dyn Show = &a; [copy d] || d.val() }\nfn main() { _ := mk(); }`, { expect: 'refused', reason: 'returning Owned closure capturing &dyn Show to local must be refused' });
+    add(T, 'p17_dyn_escape_closure_refused', `${dynPre}\nfn mk() -> Box<Fn<Owned>() -> u64> { a := A { n: 1 }; d: &dyn Show = &a; [copy d] || d.val() }\nfn main() { _ := mk(); }`, { expect: 'refused', reason: 'returning Owned closure capturing &dyn Show to local must be refused' });
   }
 
   // -------------------------------------------------------------------------
@@ -466,19 +466,19 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
       {
         id: 'linear',
         ty: 'L',
-        pre: 'struct L: linear { id: u64 }\nfn mk() -> L { L { id: 7 } }\nfn eat(l: L) -> u64 { { id } := l; id }',
+        pre: '$linear struct L { id: u64 }\nfn mk() -> L { L { id: 7 } }\nfn eat(l: L) -> u64 { { id } := l; id }',
         diag: 'E6202',
       },
       {
         id: 'linear_struct',
         ty: 'H',
-        pre: 'struct L: linear { id: u64 }\nstruct H: linear { l: L }\nfn mk() -> H { H { l: L { id: 7 } } }\nfn eat(h: H) -> u64 { { l } := h; { id } := l; id }',
+        pre: '$linear struct L { id: u64 }\n$linear struct H { l: L }\nfn mk() -> H { H { l: L { id: 7 } } }\nfn eat(h: H) -> u64 { { l } := h; { id } := l; id }',
         diag: 'E6202',
       },
       {
         id: 'linear_opt',
         ty: 'L?', vecTy: '[](L?)',
-        pre: 'struct L: linear { id: u64 }\nfn mk() -> L? { Some(L { id: 7 }) }\nfn eat(o: L?) -> u64 { match o { Some(l) => { { id } := l; id }, None => 0 } }',
+        pre: '$linear struct L { id: u64 }\nfn mk() -> L? { Some(L { id: 7 }) }\nfn eat(o: L?) -> u64 { match o { Some(l) => { { id } := l; id }, None => 0 } }',
         diag: 'E6202',
       },
       {
@@ -500,7 +500,7 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
       add(T, `mu_ok_${k.id}_through_try`, `${k.pre}\n$derive(Error) struct E {}\nfn step() -> E!u64 { 0 }\nfn f() -> E!u64 { v := mk(); errdefer { _ := eat(v); } _ := step()?; eat(v) }\nfn main() { r := f().expect("x"); println(f"{r}"); }`, { expect: 'ok', stdout: '7' });
       add(T, `mu_ok_${k.id}_vec_drained`, `${k.pre}\nfn main() { mut l: ${k.vecTy ?? `[]${k.ty}`} = []; l.push(mk()); mut s := 0u64; for v in l { s += eat(v); } println(f"{s}"); }`, { expect: 'ok', stdout: '7' });
       add(T, `mu_ok_${k.id}_match_parts`, `${k.pre}\nfn main() { v := mk(); (a, b) := (v, 1u64); println(f"{eat(a)}"); _ := b; }`, { expect: 'ok', stdout: '7' });
-      add(T, `mu_ok_${k.id}_replace_field`, `${k.pre}\nstruct K: linear { v: ${k.ty} }\nfn main() { mut k := K { v: mk() }; old := k.v.replace(mk()); a := eat(old); { v } := k; println(f"{eat(v) + a - 7}"); }`, { expect: 'ok', stdout: '7' });
+      add(T, `mu_ok_${k.id}_replace_field`, `use mem;\n${k.pre}\n$linear struct K { v: ${k.ty} }\nfn main() { mut k := K { v: mk() }; old := mem::replace(&mut k.v, mk()); a := eat(old); { v } := k; println(f"{eat(v) + a - 7}"); }`, { expect: 'ok', stdout: '7' });
       add(T, `mu_ok_${k.id}_closure_once`, `${k.pre}\nfn main() { v := mk(); f := [move v] || eat(v); println(f"{f()}"); }`, { expect: 'ok', stdout: '7' });
       add(T, `mu_ok_${k.id}_spawned`, `${k.pre}\nfn main() { r := task_scope(|s| -> u64 { v := mk(); h := s.spawn([move v] || eat(v)); h.join() }); println(f"{r}"); }`, { expect: 'ok', stdout: '7' });
 
@@ -524,11 +524,11 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
     }
 
     // FnOnce partial-consume & one-branch-only leak inside task_scope.spawn
-    add(T, 'mu_bad_linear_spawn_fnonce_partial', `struct L: linear { id: u64 }
+    add(T, 'mu_bad_linear_spawn_fnonce_partial', `$linear struct L { id: u64 }
 fn mk() -> L { L { id: 7 } }
 fn eat(l: L) -> u64 { { id } := l; id }
 fn main() { r := task_scope(|s| -> u64 { a := mk(); b := mk(); h := s.spawn([move a, move b] || eat(a)); h.join() }); println(f"{r}"); }`, { expect: 'refused', diagMatch: 'E6202', reason: 'FnOnce spawn body consuming only one of two linear captures must fail E6202' });
-    add(T, 'mu_bad_linear_spawn_fnonce_one_branch', `struct L: linear { id: u64 }
+    add(T, 'mu_bad_linear_spawn_fnonce_one_branch', `$linear struct L { id: u64 }
 fn mk() -> L { L { id: 7 } }
 fn eat(l: L) -> u64 { { id } := l; id }
 fn c(n: u64) -> bool { n > 100 }
@@ -537,7 +537,7 @@ fn main() { r := task_scope(|s| -> u64 { a := mk(); h := s.spawn([move a] || -> 
 fn mk() -> Bad!u64 { 7 }
 fn eat(r: Bad!u64) -> u64 { r ?? 0 }
 fn main() { r := task_scope(|s| -> u64 { a := mk(); b := mk(); h := s.spawn([move a, move b] || eat(a)); h.join() }); println(f"{r}"); }`, { expect: 'refused', diagMatch: 'E6200', reason: 'FnOnce spawn body handling only one of two Result captures must fail E6200' });
-    add(T, 'mu_ok_linear_spawn_fnonce_both', `struct L: linear { id: u64 }
+    add(T, 'mu_ok_linear_spawn_fnonce_both', `$linear struct L { id: u64 }
 fn mk() -> L { L { id: 7 } }
 fn eat(l: L) -> u64 { { id } := l; id }
 fn main() { r := task_scope(|s| -> u64 { a := mk(); b := mk(); h := s.spawn([move a, move b] || eat(a) + eat(b)); h.join() }); println(f"{r}"); }`, { expect: 'ok', stdout: '14' });
@@ -838,11 +838,11 @@ fn main() {
       {
         id: 'effect',
         decl: '',
-        want: '^Fn<Owned, no_alloc>() -> u64',
-        have: '^Fn<Owned>() -> u64',
+        want: 'Box<Fn<Owned, no_alloc>() -> u64>',
+        have: 'Box<Fn<Owned>() -> u64>',
         mkHave: 'mk_alloc_cl()',
         mkWant: 'mk_pure_cl()',
-        extraHelper: 'fn mk_alloc_cl() -> ^Fn<Owned>() -> u64 { || { mut v: []u64 = []; v.push(1); v.len() } }\nfn mk_pure_cl() -> ^Fn<Owned, no_alloc>() -> u64 { || 1 }',
+        extraHelper: 'fn mk_alloc_cl() -> Box<Fn<Owned>() -> u64> { || { mut v: []u64 = []; v.push(1); v.len() } }\nfn mk_pure_cl() -> Box<Fn<Owned, no_alloc>() -> u64> { || 1 }',
         useVal: '_x()',
       },
     ];
@@ -941,16 +941,16 @@ fn mk() -> Bad!(u8?) { None }
 fn main() { if mk().expect("e").is_none() { println("ok"); } }`, { expect: 'ok', stdout: 'ok' });
     add(T, 'nw_extra_ok_in_opt_res', `$derive(Error) struct Bad { n: u64 = 0 }
 fn mk() -> (Bad!u8)? { Ok(7) }
-fn main() { if Some(r) := mk() { println(r.expect("e").u64()); } }`, { expect: 'ok', stdout: '7' });
+fn main() { if Some(r) := mk() { println(f"{r.expect(\"e\").u64()}"); } }`, { expect: 'ok', stdout: '7' });
     add(T, 'nw_extra_same_err_nested_res', `$derive(Error) struct Bad { n: u64 = 0 }
 fn mk() -> Bad!(Bad!u8) { Ok(Ok(7)) }
-fn main() { println(mk().expect("e1").expect("e2").u64()); }`, { expect: 'ok', stdout: '7' });
+fn main() { println(f"{mk().expect(\"e1\").expect(\"e2\").u64()}"); }`, { expect: 'ok', stdout: '7' });
     add(T, 'nw_extra_inner_err_nested_res', `$derive(Error) struct Bad { n: u64 = 0 }
 $derive(Error) struct Bad2 { m: u64 = 0 }
 fn mk() -> Bad!(Bad2!u8) { Ok(Err(Bad2 { m: 9 })) }
 fn main() {
     match mk().expect("e1") {
-        e: Bad2 => { println(e.m); },
+        e: Bad2 => { println(f"{e.m}"); },
         _: u8 => { assert(false); },
     }
 }`, { expect: 'ok', stdout: '9' });
@@ -966,29 +966,29 @@ fn main() {
 struct Wrap<T> { x: T }
 fn mk() -> Bad!(Wrap<u8>?) { Some(Wrap { x: 7 }) }
 fn main() {
-    if Some(w) := mk().expect("e") { println(w.x.u64()); }
+    if Some(w) := mk().expect("e") { println(f"{w.x.u64()}"); }
 }`, { expect: 'ok', stdout: '7' });
 
     // Negative safety & syntax refusal cases (must be refused at compile time)
     add(T, 'nw_refuse_raw_opt_concrete_closure', `fn main() {
-    f := || 7;
+    f := Box::new(|| 7);
     raw_opt := Some(f);
-    bad_opt: (^Fn<Owned>() -> u64)? = raw_opt;
-    if Some(g) := bad_opt { println(g()); }
+    bad_opt: (Box<Fn<Owned>() -> u64>)? = raw_opt;
+    if Some(g) := bad_opt { println(f"{g()}"); }
 }`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside Option cannot unify with boxed ^Fn inside Option' });
     add(T, 'nw_refuse_raw_tuple_concrete_closure', `fn main() {
     k := 7;
-    f := [copy k] || k;
+    f := Box::new([copy k] || k);
     p := (f, 1);
-    q: (^Fn<Owned>() -> u64, u64) = p;
+    q: (Box<Fn<Owned>() -> u64>, u64) = p;
     (g, _) := q;
-    println(g());
+    println(f"{g()}");
 }`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside tuple cannot unify with boxed ^Fn inside tuple' });
     add(T, 'nw_refuse_raw_vec_concrete_closure', `fn main() {
-    f := || 7;
+    f := Box::new(|| 7);
     v := [f];
-    w: []^Fn<Owned>() -> u64 = v;
-    println(w[0]());
+    w: []Box<Fn<Owned>() -> u64> = v;
+    println(f"{w[0]()}");
 }`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside vector cannot unify with boxed ^Fn inside vector' });
     add(T, 'nw_refuse_unparen_abc_result', `struct A { n: u64 = 0 }
 struct B { n: u64 = 0 }
