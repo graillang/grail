@@ -893,9 +893,10 @@ pub fn step_cell(s: &StateCell, next_c: Code, next_d: Delta, next_st: Stage) -> 
     acc
 }
 
-pub fn local_debug_len() -> u64 {
-    t := f"{Code::B}:{Delta::Mid}:{Stage::Active}";
-    t.len()
+$no_alloc $no_panic
+pub fn decode_code_no_alloc(x: u8) -> u8 {
+    c := Code::from_u8(x) ?? return 0;
+    c.u8()
 }
 `;
   const p = multiMod ? 'helper::' : '';
@@ -927,7 +928,8 @@ fn main() {
     fin := cell.stage.load();
     mut fin_n := 0u64;
     if fin == ${p}Stage::Done { fin_n = 7; }
-    println(f"{score}:{v}:{stepped}:{fin_n}:{${p}local_debug_len()}");
+    na := ${p}decode_code_no_alloc(${a1}) + ${p}decode_code_no_alloc(${missU8});
+    println(f"{score}:{v}:{stepped}:{fin_n}:{na}:{${p}Code::B}:{${p}Delta::Mid}:{${p}Stage::Active}");
 }
 `;
   return {
