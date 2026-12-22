@@ -1,0 +1,88 @@
+# Deliberate Limits and Non-Goals
+
+Grail is intentionally smaller than C++ and Rust. Every omission below is a deliberate design
+choice with a concrete rationale and a documented idiomatic alternative — never an accidental gap.
+Where code attempts a refused feature, the compiler rejects it with a targeted diagnostic (see
+`tools/test-mistakes.mjs` and `tools/test-removed-spellings.mjs`).
+
+## Deliberate Limits
+
+### 1. No allocator parameters on standard collections
+- **Why omitted:** Parameterizing `[]T`, `string`, and `[K: V]` over an allocator multiplies every
+  library signature, breaks uniform FFI/ABI layout, and forces allocator plumbing through code that
+  never uses custom arenas.
+- **What to use instead:** Enforce zero heap allocation on hot paths with `$no_alloc`, pre-allocate
+  buffers with `[]T::with_capacity(n)` / `push_within`, use `bump::Region` for arena/scratch
+  lifetimes, or use inline `mem::Bounded<T, @N>` / `FixedVec<T, @N>` / `FixedString<@N>`.
+
+### 2. No procedural or text-substitution macros
+- **Why omitted:** Macros break fast separate compilation (`.iface` summaries), obscure source
+  spans and formatting (`grail fmt`), and duplicate compile-time features that already exist with
+  typed semantics.
+- **What to use instead:** `@if` / `@for` / `@assert` / `@embed` / `@size_of` for typed compile-time
+  evaluation, `$derive(...)` (including interfaces whose methods all have defaults) for boilerplate
+  generation, and ordinary generic functions + closures.
+
+### 3. No GATs or lending iterators
+- **Why omitted:** Generic associated types add higher-kinded lifetime unification to the type
+  checker and make iterator combinator signatures opaque for minimal gain in real application code.
+- **What to use instead:** Standard `iter::Iterator` yields owned values or borrows tied to the
+  iterator's own lifetime (`SliceIter<a, T>` yielding `&a T`). When streaming mutable windows or
+  reused scratch buffers, write a `while let` / `while Some(x) := reader.next_chunk()` loop or
+  `read_into(&mut buf)`.
+
+### 4. No single-threaded interior mutability (`RefCell` / `Cell`)
+- **Why omitted:** Runtime borrow-panicking wrappers (`RefCell`) hide aliasing errors until
+  production and encourage shared-mutable object graphs that resist `$no_panic` and parallelization.
+- **What to use instead:** Pass `&mut` explicitly, capture disjoint fields (`[&mut st.a]`), store
+  indices/handles in a dense table or arena, or use `Atomic<T>` / `sync::Mutex<T>` where genuine
+  shared mutation is required.
+
+### 5. No SMT solver inside the compiler
+- **Why omitted:** Calling an external SMT solver makes compile times unpredictable, breaks
+  deterministic builds across machines/versions, and undermines Grail's millisecond edit-check loop.
+- **What to use instead:** Grail's in-compiler prover uses deterministic, bounded linear arithmetic
+  plus the row rule and contract summaries, cross-checked outside the compiler against Z3 in tests
+  and re-verified by the independent `--verify-facts` validator.
+
+### 6. No lock guards (`MutexGuard<T>`)
+- **Why omitted:** Holding a lock across arbitrary control flow or task suspension points is a
+  primary source of deadlocks and priority inversion.
+- **What to use instead:** Scoped closures `m.lock(|v| ...)` and `m.try_lock(|v| ...)` bound lock
+  duration lexically and enforce `$no_suspend` inside the critical section statically.
+
+### 7. No colored `async` / `await`
+- **Why omitted:** Splitting every function and interface into sync vs async duplicates the entire
+  ecosystem and complicates structured cancellation.
+- **What to use instead:** Structured concurrency via `task_scope` and lightweight tasks backed by
+  a work-stealing runtime, with `$no_suspend` / `$no_block` effect promises where suspension or
+  blocking must be statically forbidden (e.g., audio callbacks and lock critical sections).
+
+### 8. No function overloading
+- **Why omitted:** Overloading interacts poorly with type inference, generic calls, and readable
+  diagnostics.
+- **What to use instead:** Distinct method names (`.to_string()`, `.to_text_lossy()`, `.to_vec()`),
+  optional named parameters with defaults (`rect(1, height: 2)`), or interface dispatch.
+
+### 9. No implicit error conversion in `?`
+- **Why omitted:** Silent `From` conversions hide error-type boundaries and make it hard to see
+  which failures a function can produce.
+- **What to use instead:** Structural error unions `(E1 | E2)!T` compose directly without wrapper
+  enums or conversion boilerplate; use `.map_err(...)` when intentionally translating an error.
+
+### 10. No automatic numeric widening (except unsigned slice indexing / range bounds)
+- **Why omitted:** Implicit conversions between integer widths or signedness hide truncation and
+  sign-extension bugs.
+- **What to use instead:** Explicit scalar conversions (`.u64()`, `.i64()`, `.f64()`, `.checked_u16()`).
+  Only unsigned integers in slice indexing and range bounds adapt automatically.
+
+### 11. No `unsafe interface` or `c"..."` literal
+- **Why omitted:** `unsafe` marks unsafe operations at the call site rather than coloring
+  interfaces; `.cstr()` on string literals handles C NUL-terminated strings without adding a fourth
+  string-literal prefix alongside `"..."`, `b"..."`, and `f"..."`.
+
+### 12. Limited opaque return types (`-> some Interface`, Phase 4 S17)
+- **Why bounded:** Return-position `-> some Interface` is deliberately restricted to a single
+  concrete return type on functions and methods — never in parameters, struct fields, or interface
+  methods — so it reuses monomorphization and `.iface` summaries without introducing existential
+  types.
