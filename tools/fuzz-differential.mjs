@@ -841,6 +841,102 @@ fn main() {
   };
 }
 
+function genPhase3EnumFromAtomicDerive(rng, multiMod) {
+  const a0 = rng.int(0, 20);
+  const a1 = a0 + rng.int(1, 30);
+  const a2 = a1 + rng.int(1, 50);
+  const missU8 = a2 + 1;
+  const n0 = -rng.int(10, 100);
+  const n1 = rng.int(1, 50);
+  const n2 = n1 + rng.int(1, 60);
+  const missI8 = n0 - 1;
+  const pickOrd = rng.int(0, 2);
+  const helper = `module helper;
+
+$derive(Eq, Ord, Hash, Clone, Debug)
+pub enum Code: u8 { A = ${a0}, B = ${a1}, C = ${a2} }
+
+$derive(Eq, Ord, Debug)
+pub enum Delta: i8 { Lo = ${n0}, Mid = ${n1}, Hi = ${n2} }
+
+$derive(Eq, Ord, Hash, Clone, Debug)
+pub enum Stage { Init, Active, Done }
+
+pub struct StateCell {
+    pub code: Atomic<Code>,
+    pub delta: Atomic<Delta>,
+    pub stage: Atomic<Stage>,
+}
+
+pub fn make_cell() -> StateCell {
+    StateCell {
+        code: Atomic::new(Code::A),
+        delta: Atomic::new(Delta::Lo),
+        stage: Atomic::new(Stage::Init),
+    }
+}
+
+pub fn id_u8(x: u8) -> u8 { x }
+pub fn id_i8(x: i8) -> i8 { x }
+pub fn id_u64(x: u64) -> u64 { x }
+
+pub fn step_cell(s: &StateCell, next_c: Code, next_d: Delta, next_st: Stage) -> u64 {
+    prev_c := s.code.swap_acqrel(next_c);
+    s.delta.store_release(next_d);
+    got_d := s.delta.load_acquire();
+    prev_st := s.stage.compare_exchange_acqrel(Stage::Init, next_st);
+    ok_weak := s.stage.compare_exchange_weak(next_st, Stage::Done);
+    mut acc := prev_c.u8().u64() + s.code.load().u8().u64();
+    if got_d == next_d { acc += 10; }
+    if prev_st == Stage::Init { acc += 20; }
+    if ok_weak { acc += 40; }
+    acc
+}
+
+pub fn local_debug_len() -> u64 {
+    t := f"{Code::B}:{Delta::Mid}:{Stage::Active}";
+    t.len()
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn main() {
+    c_hit := ${p}Code::from_u8(${p}id_u8(${a2}));
+    c_miss := ${p}Code::from_u8(${p}id_u8(${missU8}));
+    d_hit := ${p}Delta::from_i8(${p}id_i8(${n0}));
+    d_miss := ${p}Delta::from_i8(${p}id_i8(${missI8}));
+    s_hit := ${p}Stage::from_u64(${p}id_u64(${pickOrd}));
+    s_miss := ${p}Stage::from_u64(${p}id_u64(9));
+    mut score := 0u64;
+    if c_hit == Some(${p}Code::C) { score += 1; }
+    if c_miss == None { score += 2; }
+    if d_hit == Some(${p}Delta::Lo) { score += 4; }
+    if d_miss == None { score += 8; }
+    if s_hit != None { score += 16; }
+    if s_miss == None { score += 32; }
+    if ${p}Code::A < ${p}Code::C { score += 64; }
+    if ${p}Delta::Lo < ${p}Delta::Hi { score += 128; }
+    if ${p}Stage::Init < ${p}Stage::Done { score += 256; }
+    mut tbl := [${p}Code: u64]();
+    tbl.insert(${p}Code::A, ${a0 + 1});
+    tbl.insert(${p}Code::C.clone(), ${a2 + 1});
+    v := (tbl.get(&${p}Code::C) ?? &0).*;
+    cell := ${p}make_cell();
+    stepped := ${p}step_cell(&cell, ${p}Code::C, ${p}Delta::Hi, ${p}Stage::Active);
+    fin := cell.stage.load();
+    mut fin_n := 0u64;
+    if fin == ${p}Stage::Done { fin_n = 7; }
+    println(f"{score}:{v}:{stepped}:{fin_n}:{${p}local_debug_len()}");
+}
+`;
+  return {
+    family: 'phase3_enum_from_atomic_derive',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -852,6 +948,7 @@ const VALID_GENERATORS = [
   genLinearScopeMutex,
   genPhase2SurfaceMix,
   genPhase2BoxedCallablesAndSlices,
+  genPhase3EnumFromAtomicDerive,
 ];
 
 function generateValid(seed, index) {
