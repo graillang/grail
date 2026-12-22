@@ -1098,6 +1098,80 @@ fn main() {
   };
 }
 
+function genPhase4CopyBound(rng, multiMod) {
+  const k1 = rng.int(1, 50);
+  const k2 = rng.int(1, 50);
+  const b1 = rng.int(1, 20);
+  const helper = `module helper;
+
+$copy pub struct Wrap<T: Copy> {
+    pub inner: T,
+    pub tag: u8,
+}
+
+$copy pub enum Holder<T: Copy> {
+    Empty,
+    Pair(T, T),
+    Tagged { v: T, flag: bool },
+}
+
+pub fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }
+
+pub fn deref_dup<T: Copy>(r: &T) -> (T, T) {
+    v := r.*;
+    (v, v)
+}
+
+pub fn idx_dup<T: Copy>(xs: &[T], i: u64) -> (T, T) {
+    v := xs[i];
+    (v, v)
+}
+
+pub fn cap_dup<T: Copy>(x: T) -> u64 {
+    f := [copy x] || { _ := x; 1u64 };
+    f() + f()
+}
+
+pub fn unwrap_box_dup<T: Copy>(b: Box<T>) -> (T, T) {
+    v := b.*;
+    (v, v)
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+$copy struct Pt { x: u64, y: u64 }
+$copy struct Span<a> { s: &a str }
+
+fn main() {
+    w := ${p}Wrap { inner: Pt { x: ${k1}, y: ${k2} }, tag: ${b1}u8 };
+    (w1, w2) := ${p}dup(w);
+    (d1, d2) := ${p}deref_dup(&w1);
+    arr: [2]u64 = [${k1}, ${k2}];
+    (a1, a2) := ${p}dup(arr);
+    xs := []u64[${k1}, ${k2}, ${k1 + k2}];
+    (x1, x2) := ${p}idx_dup(&xs, 2);
+    h := ${p}Holder::Tagged { v: w2.inner, flag: true };
+    (h1, h2) := ${p}dup(h);
+    hv := match h2 { .Tagged { v, flag: true } => v.x + v.y, _ => 0 };
+    (b1v, b2v) := ${p}unwrap_box_dup(Box::new(${k1}u64));
+    owned := "copy_ok".to_string();
+    sp := Span { s: &owned };
+    (s1, s2) := ${p}dup(sp);
+    o: u64? = Some(${k2}u64);
+    (o1, o2) := ${p}dup(o);
+    cc := ${p}cap_dup(d1);
+    println(f"{d2.inner.x + w2.inner.y}:{a1[0] + a2[1]}:{x1 + x2}:{hv}:{b1v + b2v}:{s1.s.len() + s2.s.len()}:{(o1 ?? 0) + (o2 ?? 0)}:{cc}");
+    _ := h1;
+}
+`;
+  return {
+    family: 'phase4_copy_bound',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -1112,6 +1186,7 @@ const VALID_GENERATORS = [
   genPhase3EnumFromAtomicDerive,
   genPhase3MultiPayloadStructVariants,
   genPhase3UnifiedPatternsS16,
+  genPhase4CopyBound,
 ];
 
 function generateValid(seed, index) {
