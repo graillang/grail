@@ -180,21 +180,20 @@ type `Fn(..)` is refused (the `boxing` property diagnostic, E6220); write `Box<F
 
 A callback parameter (`f: Fn(..)`, or `f: F` with a callable bound) is lent for the call. The
 function may call it, bind it to a local (`mut call := f;`) and pass it on to another callable
-parameter. A function that keeps it past the call - returns it, stores it in a field or a
-collection, or hands it to a parameter that keeps it - puts the `keep` property in its callable
-type, on the bound for a type parameter (`F: Fn<keep>(..)`) or in the list for an erased callback
-(`f: FnMut<keep, Owned>(..)`):
+parameter. A function that keeps an erased closure past the call — returning it, storing it in a
+field or a collection, or passing it to a parameter that stores it — boxes it explicitly with
+`Box<Fn<Owned>(..)>` (or `Box<Fn<s>(..)>` when borrowing storage of lifetime `s`); generic
+parameters keep closures by value with no heap allocation:
 
 ```grl
 fn remember<F: Fn() -> u64>(f: F) -> F { f }
-struct Job { run: Box<FnMut() -> u64> }
-fn job(f: FnMut<Owned>() -> u64) -> Job { Job { run: f } }
+struct Job { run: Box<FnMut<Owned>() -> u64> }
+fn job(f: Box<FnMut<Owned>() -> u64>) -> Job { Job { run: f } }
 ```
 
-A kept closure outlives the call, so its type says what it may borrow: `Fn<keep, Owned>(..)`
-(nothing), `Fn<keep, s>(..)` (storage of lifetime `s`), or a type parameter, whose closure type
-carries its loans to the caller. A bare `f: Fn<keep>(..)` is refused (the `lifetime` property
-diagnostic, E6220).
+A kept erased closure outlives the call, so its type says what it may borrow: `Box<Fn<Owned>(..)>`
+(nothing) or `Box<Fn<s>(..)>` (storage of lifetime `s`). Storing an unboxed erased closure or one
+whose lifetime is unspecified is refused with E6220.
 
 ## Capturing a borrowed value
 

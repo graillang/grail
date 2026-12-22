@@ -51,7 +51,7 @@ digits only and rejects empty input, a stray character and overflow; `parse_i64`
 leading `-` and checks the signed range. `value.to_string()`, a method every integer has, is their
 inverse. Building a line from parts needs no library call:
 `f"{done} of {total}"` is an interpolation and returns a `string`, which is what `println` writes
-with its arguments. `out.write_fmt("{} of {}", done, total)` writes the same text onto the end of a
+with its arguments. `out.write_fmt(f"{done} of {total}")` writes the same text onto the end of a
 `string` or byte vector `out` instead, with no string of its own.
 
 ## Errors
@@ -400,7 +400,6 @@ character-level helpers that refuse instead of trapping or substituting (`utf8::
 
 ```grl
 use utf8;
-use strings;
 
 fn main() {
     text := utf8::from_bytes("caf\u{e9} \u{4e16}\u{754c}").expect("valid UTF-8"); // or the offset that refused

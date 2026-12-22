@@ -136,8 +136,8 @@ fn main() {
 Every integer type exposes built-in associated constants `T::MIN`, `T::MAX`, and `T::BITS` (for
 example `u64::MAX`, `i32::MIN`, `u8::BITS`).
 
-`use math;` (`lib/math.grl`) is the public math module: it adds the elementary functions and
-constants to `f32`/`f64`. `math_glibc` is a public Extra/Unstable reference implementation kept
+`lib/math.grl` provides elementary methods on `f32`/`f64` (resolved automatically on demand without
+`use math;`) and module constants/functions (`math::PI`, etc.) imported with `use math;`. `math_glibc` is a public Extra/Unstable reference implementation kept
 for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
 
 ### Compound, Collection, and Reference Types
@@ -403,7 +403,7 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
   `x.abs()`, `x.signum()`, `x.is_negative()`, `x.is_positive()`. SIMD float-to-int saturation uses
   `.sat_trunc_i32()`.
 - Integer `min` and `max`, integer and floating-point `clamp`, and the `f32` / `f64`
-  methods provided by `use math;` (such as `sin` and `pow`) declare `$no_alloc $no_block`.
+  methods from `lib/math.grl` (such as `sin` and `pow`, resolved on demand) declare `$no_alloc $no_block`.
   These are not `$no_panic` promises: `clamp` still checks `lo <= hi`.
 
 ### Blocks, `if`/`else`, `if Pat :=`, and `Pat := expr else`

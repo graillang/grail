@@ -9,7 +9,7 @@ use authority;
 
 $no_host fn report(files: &authority::DirRead) {
     data := files.read_file("q3.txt").expect("read report");
-    println(data.len());
+    println(f"{data.len()}");
 }
 
 fn main(root: authority::Root) {
@@ -106,7 +106,7 @@ itself is refused in package modules, so ambient `host::` access cannot be re-en
 while typed `authority::*` grants remain allowed.
 
 The same call-graph effect is also available per function without a global flag via `$no_host` (and
-callable bounds `Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`): `$no_host` means **no unmediated
+callable types `$no_host Fn(..)`, `$no_host fn(..)`, `$no_host extern "C" fn(..)`): `$no_host` means **no unmediated
 ambient host effect**—it transitively rejects ambient `host::`, `fs::`, `env::`, `process::`, and
 unclaimed foreign calls, while explicitly mediated calls through typed `authority::*` grants stay
 permitted.
@@ -162,7 +162,7 @@ skip tests or enforce capabilities.
 - Every direct `host::name` reference AND every transitive call chain reaching ambient `host::`
   (for example through `fs::read`, `env::var`, or a helper module that opted in) from a module
   whose `use` lines do not name `host` is rejected, unless mediated through `authority::*`.
-- Per-function `$no_host` and callable bounds (`Fn<no_host>`, `fn<no_host>`, `cfn<no_host>`) enforce
+- Per-function `$no_host` and callable types (`$no_host Fn(..)`, `$no_host fn(..)`, `$no_host extern "C" fn(..)`) enforce
   the same transitive call-graph effect even when `--deny-ambient-host` is not passed.
 - The rejection is a normal compile error: exit status 1 and the previous output file is left
   untouched.
