@@ -1,5 +1,6 @@
 module jpeg;
 
+use mem;
 // Baseline and progressive JPEG decoding with stb_image's exact results (stbi_load): its Huffman
 // fast paths, 16-bit coefficient arithmetic, integer IDCT (jidctint), chroma upsampling filters,
 // fixed-point YCbCr conversion, Adobe CMYK/YCCK handling and output channel rules. stb's SIMD
@@ -141,7 +142,7 @@ fn short(x: i64) -> i64 {
 
 // ---- Huffman tables ----
 
-fn build_huffman(h: &mut Huff, count: &[]u64) -> bool {
+fn build_huffman(h: &mut Huff, count: &[u64]) -> bool {
     mut k: u64 = 0;
     for i in 16 {
         for _ in count[i] {
@@ -616,7 +617,7 @@ fn clamp(x: i64) -> u64 {
 }
 
 // One 1D pass: returns t0..t3 and x0..x3 as stb's STBI__IDCT_1D macro leaves them.
-fn idct_1d(s: &[]i64, base: u64, step: u64, e: &mut []i64) {
+fn idct_1d(s: &[i64], base: u64, step: u64, e: &mut []i64) {
     s0 := s[base];
     s1 := s[base + step];
     s2 := s[base + step * 2];
@@ -674,7 +675,7 @@ fn idct_block<a, b, c, g>(
     out: &a mut []u8,
     at: u64,
     stride: u64,
-    d: &b []i64,
+    d: &b [i64],
     base: u64,
     v: &c mut []i64,
     e: &g mut []i64
@@ -736,10 +737,10 @@ fn idct_block<a, b, c, g>(
 }
 
 // IDCT a decoded block into component n's plane.
-fn store_block(z: &mut Jpeg, n: u64, data: &[]i64, base: u64, at: u64) {
+fn store_block(z: &mut Jpeg, n: u64, data: &[i64], base: u64, at: u64) {
     stride := z.comps[n].w2;
-    mut v := z.idct_v.replace([]i64());
-    mut e := z.idct_e.replace([]i64());
+    mut v := mem::replace(&mut z.idct_v, []i64());
+    mut e := mem::replace(&mut z.idct_e, []i64());
     idct_block(&mut z.comps[n].data, at, stride, &data, base, &mut v, &mut e);
     z.idct_v = v;
     z.idct_e = e;
@@ -814,7 +815,7 @@ fn entropy(r: &mut Reader, z: &mut Jpeg) -> bool {
         for j in h {
             for i in w {
                 if z.progressive {
-                    mut coeff := z.comps[n].coeff.replace([]i64());
+                    mut coeff := mem::replace(&mut z.comps[n].coeff, []i64());
                     base := 64 * (i + j * z.comps[n].coeff_w);
                     mut ok := true;
                     if z.spec_start == 0 {
@@ -858,7 +859,7 @@ fn entropy(r: &mut Reader, z: &mut Jpeg) -> bool {
                             x2 := i * ch + x;
                             y2 := j * cv + y;
                             base := 64 * (x2 + y2 * cw);
-                            mut coeff := z.comps[n].coeff.replace([]i64());
+                            mut coeff := mem::replace(&mut z.comps[n].coeff, []i64());
                             ok := decode_prog_dc(&mut r, &mut z, &mut coeff, base, n);
                             z.comps[n].coeff = coeff;
                             if !ok {
@@ -1187,7 +1188,7 @@ fn finish_progressive(z: &mut Jpeg) {
         w := (z.comps[n].x + 7) >> 3;
         h := (z.comps[n].y + 7) >> 3;
         tq := z.comps[n].tq;
-        mut coeff := z.comps[n].coeff.replace([]i64());
+        mut coeff := mem::replace(&mut z.comps[n].coeff, []i64());
         for j in h {
             for i in w {
                 base := 64 * (i + j * z.comps[n].coeff_w);
@@ -1513,7 +1514,7 @@ pub fn decode(data: &[u8], desired: u64) -> Image? {
     if 4 < desired {
         return None;
     }
-    mut r := Reader { src: data.copy(), pos: 0, buffer: 0, bits: 0, marker: NONE, nomore: false };
+    mut r := Reader { src: data.to_vec(), pos: 0, buffer: 0, bits: 0, marker: NONE, nomore: false };
     mut dcs := []Huff();
     mut acs := []Huff();
     for _ in 4 {

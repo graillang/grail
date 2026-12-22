@@ -1,5 +1,6 @@
 module zlib;
 
+use mem;
 // DEFLATE (RFC 1951) and zlib (RFC 1950) decompression. Any correct inflater produces the same
 // bytes, so this is checked against CPython's zlib on streams of every level and strategy.
 // Decoding uses a 9-bit fast table (as stb_image does) with the canonical slow path beyond it.
@@ -35,7 +36,7 @@ fn reverse_bits(code: u64, len: u64) -> u64 {
 
 // None when the lengths over-subscribe the code space (incomplete codes are allowed, as zlib
 // permits a single distance code).
-fn build(lengths: &[]u64) -> Huffman? {
+fn build(lengths: &[u64]) -> Huffman? {
     mut count := []u64();
     for _ in 16 {
         count.push(0);
@@ -381,11 +382,11 @@ fn blocks(z: &mut Inflater) -> bool {
 
 // Raw DEFLATE data (no zlib header): the decompressed bytes, or None for a malformed stream.
 pub fn inflate_raw(data: &[u8]) -> ([]u8)? {
-    mut z := Inflater { data: data.copy(), at: 0, bits: 0, nbits: 0, out: []u8(), failed: false };
+    mut z := Inflater { data: data.to_vec(), at: 0, bits: 0, nbits: 0, out: []u8(), failed: false };
     if !blocks(&mut z) {
         return None;
     }
-    Some(z.out.replace([]u8()))
+    Some(mem::replace(&mut z.out, []u8()))
 }
 
 pub fn adler32(data: &[u8]) -> u64 {
@@ -409,7 +410,7 @@ pub fn inflate(data: &[u8]) -> ([]u8)? {
     if ((cmf & 15) != 8) || (((cmf << 8) | flg) % 31 != 0) || ((flg & 32) != 0) {
         return None;
     }
-    mut z := Inflater { data: data.copy(), at: 2, bits: 0, nbits: 0, out: []u8(), failed: false };
+    mut z := Inflater { data: data.to_vec(), at: 2, bits: 0, nbits: 0, out: []u8(), failed: false };
     if !blocks(&mut z) {
         return None;
     }
@@ -426,7 +427,7 @@ pub fn inflate(data: &[u8]) -> ([]u8)? {
     if adler32(&z.out) != want {
         return None;
     }
-    Some(z.out.replace([]u8()))
+    Some(mem::replace(&mut z.out, []u8()))
 }
 
 // A zlib stream without verifying the Adler-32 trailer (which may be absent), as image decoders
@@ -444,11 +445,11 @@ pub fn inflate_lenient(data: &[u8], header: bool) -> ([]u8)? {
         }
         start = 2;
     }
-    mut z := Inflater { data: data.copy(), at: start, bits: 0, nbits: 0, out: []u8(), failed: false };
+    mut z := Inflater { data: data.to_vec(), at: start, bits: 0, nbits: 0, out: []u8(), failed: false };
     if !blocks(&mut z) {
         return None;
     }
-    Some(z.out.replace([]u8()))
+    Some(mem::replace(&mut z.out, []u8()))
 }
 
 // ---- compression: stb_image_write's zlib compressor, byte for byte ----
@@ -658,7 +659,7 @@ pub fn compress(data: &[u8], level: u64) -> []u8 {
         mut best: u64 = 3;
         mut bestloc: u64 = 0;
         mut found := false;
-        mut list := table[h].replace([]u64());
+        mut list := mem::replace(&mut table[h], []u64());
         for j in list.len() {
             p := list[j];
             // Within the window: p - data > i - 32768.
@@ -726,7 +727,7 @@ pub fn compress(data: &[u8], level: u64) -> []u8 {
     while w.count != 0 {
         put(&mut w, 0, 1);
     }
-    mut out := w.out.replace([]u8());
+    mut out := mem::replace(&mut w.out, []u8());
     if n + 2 + ((n + 32766) / 32767) * 5 < out.len() {
         // Stored blocks are smaller: keep the 2-byte header and copy the data in 32767-byte blocks.
         out = []u8[120, 94];

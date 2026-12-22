@@ -4,7 +4,7 @@ module iter;
 // A type-erased iterator. `from_fn` boxes a step function; `it.erased()` boxes an
 // existing iterator. Adapters over either one are ordinary concrete types again.
 pub struct Iter<T> {
-    pub step: ^FnMut() -> T?
+    pub step: Box<FnMut() -> T?>
 }
 
 // Generic code takes `I: iter::Iterator` and names the item type `I::Item`. Implement
@@ -18,7 +18,7 @@ pub interface Iterator {
     // composed callback down to the iterator they wrap (internal iteration, as Rust's `fold`): the
     // whole chain then runs as the innermost iterator's one loop, which the optimiser can vectorise,
     // instead of a `next` call per item that loops inside each filter.
-    fn fold<A: linear, G: FnMut(A, Self::Item) -> A>(self, init: A, g: G) -> A {
+    fn fold<$linear A, G: FnMut(A, Self::Item) -> A>(self, init: A, g: G) -> A {
         mut it := self;
         mut acc := init;
         mut f := g;
@@ -29,7 +29,7 @@ pub interface Iterator {
     }
 
     // Fallible fold: stops at the first error from `f` and returns it.
-    fn try_fold<A, E: linear, G: FnMut(A, Self::Item) -> E!A>(self, init: A, g: G) -> E!A {
+    fn try_fold<A, $linear E, G: FnMut(A, Self::Item) -> E!A>(self, init: A, g: G) -> E!A {
         mut it := self;
         mut acc := init;
         mut f := g;
@@ -40,7 +40,7 @@ pub interface Iterator {
     }
 
     // Fallible consumer: runs `f` on each item in order, stopping at the first error.
-    fn try_for_each<E: linear, G: FnMut(Self::Item) -> E!()>(self, f: G) -> E!() {
+    fn try_for_each<$linear E, G: FnMut(Self::Item) -> E!()>(self, f: G) -> E!() {
         mut src := self;
         mut call := f;
         while Some(x) := src.next() {
@@ -50,7 +50,7 @@ pub interface Iterator {
     }
 
     // Fallible map + collect: maps each item via `f` and collects successes, stopping at the first error.
-    fn try_collect_map<T, E: linear, G: FnMut(Self::Item) -> E!T>(self, f: G) -> E!([]T) {
+    fn try_collect_map<T, $linear E, G: FnMut(Self::Item) -> E!T>(self, f: G) -> E!([]T) {
         mut src := self;
         mut call := f;
         mut out: []T = [];
@@ -60,7 +60,7 @@ pub interface Iterator {
         out
     }
 
-    fn map<U: linear, F: FnMut<keep>(Self::Item) -> U>(self, f: F) -> Map<Self, U, F> {
+    fn map<$linear U, F: FnMut(Self::Item) -> U>(self, f: F) -> Map<Self, U, F> {
         Map::new(self, f)
     }
 
@@ -100,19 +100,19 @@ pub interface Iterator {
 pub interface IterExt {
     type Item;
     fn erased(self) -> Iter<Self::Item>;
-    fn filter<F: FnMut<keep>(&Self::Item) -> bool>(self, keep: F) -> Filter<Self, F>;
-    fn filter_map<U, F: FnMut<keep>(Self::Item) -> U?>(self, f: F) -> FilterMap<Self, U, F>;
-    fn flat_map<U: Iterator, F: FnMut<keep>(Self::Item) -> U>(self, f: F) -> FlatMap<Self, U, F>;
+    fn filter<F: FnMut(&Self::Item) -> bool>(self, keep: F) -> Filter<Self, F>;
+    fn filter_map<U, F: FnMut(Self::Item) -> U?>(self, f: F) -> FilterMap<Self, U, F>;
+    fn flat_map<U: Iterator, F: FnMut(Self::Item) -> U>(self, f: F) -> FlatMap<Self, U, F>;
     fn skip(self, n: u64) -> Skip<Self>;
-    fn take_while<F: FnMut<keep>(&Self::Item) -> bool>(self, pred: F) -> TakeWhile<Self, F>;
-    fn skip_while<F: FnMut<keep>(&Self::Item) -> bool>(self, pred: F) -> SkipWhile<Self, F>;
+    fn take_while<F: FnMut(&Self::Item) -> bool>(self, pred: F) -> TakeWhile<Self, F>;
+    fn skip_while<F: FnMut(&Self::Item) -> bool>(self, pred: F) -> SkipWhile<Self, F>;
     fn step_by(self, step: u64 requires step > 0) -> StepBy<Self>;
     fn zip<B: Iterator>(self, other: B) -> Zip<Self, B>;
     fn collect(self) -> []Self::Item;
     fn count(self) -> u64;
     fn any<G: FnMut(Self::Item) -> bool>(self, test: G) -> bool;
     fn all<G: FnMut(Self::Item) -> bool>(self, test: G) -> bool;
-    fn find<G: FnMut<keep>(&Self::Item) -> bool>(self, test: G) -> Self::Item?;
+    fn find<G: FnMut(&Self::Item) -> bool>(self, test: G) -> Self::Item?;
     fn position<G: FnMut(&Self::Item) -> bool>(self, test: G) -> u64?;
     fn nth(&mut self, n: u64) -> Self::Item?;
     fn last(self) -> Self::Item?;
@@ -121,24 +121,24 @@ impl<I: Iterator> IterExt for I {
     type Item = I::Item;
     fn erased(self) -> Iter<I::Item> {
         mut it := self;
-        Iter { step: ^[move it] || -> I::Item? it.next() }
+        Iter { step: Box::new([move it] || -> I::Item? it.next())}
     }
-    fn filter<F: FnMut<keep>(&I::Item) -> bool>(self, keep: F) -> Filter<I, F> {
+    fn filter<F: FnMut(&I::Item) -> bool>(self, keep: F) -> Filter<I, F> {
         Filter::new(self, keep)
     }
-    fn filter_map<U, F: FnMut<keep>(I::Item) -> U?>(self, f: F) -> FilterMap<I, U, F> {
+    fn filter_map<U, F: FnMut(I::Item) -> U?>(self, f: F) -> FilterMap<I, U, F> {
         FilterMap::new(self, f)
     }
-    fn flat_map<U: Iterator, F: FnMut<keep>(I::Item) -> U>(self, f: F) -> FlatMap<I, U, F> {
+    fn flat_map<U: Iterator, F: FnMut(I::Item) -> U>(self, f: F) -> FlatMap<I, U, F> {
         FlatMap::new(self, f)
     }
     fn skip(self, n: u64) -> Skip<I> {
         Skip::new(self, n)
     }
-    fn take_while<F: FnMut<keep>(&I::Item) -> bool>(self, pred: F) -> TakeWhile<I, F> {
+    fn take_while<F: FnMut(&I::Item) -> bool>(self, pred: F) -> TakeWhile<I, F> {
         TakeWhile::new(self, pred)
     }
-    fn skip_while<F: FnMut<keep>(&I::Item) -> bool>(self, pred: F) -> SkipWhile<I, F> {
+    fn skip_while<F: FnMut(&I::Item) -> bool>(self, pred: F) -> SkipWhile<I, F> {
         SkipWhile::new(self, pred)
     }
     fn step_by(self, step: u64 requires step > 0) -> StepBy<I> {
@@ -178,7 +178,7 @@ impl<I: Iterator> IterExt for I {
         }
         true
     }
-    fn find<G: FnMut<keep>(&I::Item) -> bool>(self, test: G) -> I::Item? {
+    fn find<G: FnMut(&I::Item) -> bool>(self, test: G) -> I::Item? {
         mut kept := Filter { it: self, keep: test };
         kept.next()
     }
@@ -216,7 +216,7 @@ impl<I: Iterator> IterExt for I {
 }
 
 // Collect an iterator of fallible `E!T` items into `E!(T[])`, stopping at the first error.
-pub fn try_collect<E: linear, T, I: Iterator<Item = E!T>>(it: I) -> E!([]T) {
+pub fn try_collect<$linear E, T, I: Iterator<Item = E!T>>(it: I) -> E!([]T) {
     mut src := it;
     mut out: []T = [];
     while Some(item) := src.next() {
@@ -234,8 +234,8 @@ impl<T> Iterator for Iter<T> {
 
 // Start an erased iterator with a step function. Its captures must be owned or
 // borrowed for a lifetime in the result type (as in a map's `keys`).
-pub fn from_fn<T>(step: FnMut<keep, Owned>() -> T?) -> Iter<T> {
-    Iter { step: ^step }
+pub fn from_fn<T>(step: FnMut<Owned>() -> T?) -> Iter<T> {
+    Iter { step: Box::new(step) }
 }
 
 // Changing direction is a separate capability from stepping forward. A forward-only
@@ -295,19 +295,19 @@ impl Iterator for Range {
 // `Skip`, and `Enumerate` override `fold` (and `count` on `SliceIter`) for internal
 // iteration speed.
 
-pub struct SliceIter<a, T: linear> {
+pub struct SliceIter<a, $linear T> {
     v: &a [T],
     at: u64,
     end: u64,
     backwards: bool
 }
-pub struct SliceIterMut<a, T: linear> {
+pub struct SliceIterMut<a, $linear T> {
     v: &a mut [T],
     at: u64,
     end: u64,
     backwards: bool
 }
-unsafe fn slice_mut_elem<b, a, T: linear>(it: &b mut SliceIterMut<a, T>, idx: u64) -> &a mut [T] {
+unsafe fn slice_mut_elem<b, a, $linear T>(it: &b mut SliceIterMut<a, T>, idx: u64) -> &a mut [T] {
     unsafe {
         p := (&mut it.v[idx]).mut_ptr();
         return p.as_mut_slice(1);
@@ -368,7 +368,7 @@ impl<T> []T {
         IntoIter { items: self, head: 0, tail: n, backwards: false }
     }
 }
-impl<T: linear> []T {
+impl<$linear T> []T {
     $no_alloc
     pub fn iter<a>(&a self) -> SliceIter<a, T> {
         SliceIter { v: self[..], at: 0, end: self.len(), backwards: false }
@@ -379,7 +379,7 @@ impl<T: linear> []T {
         SliceIterMut { v: &mut self[..], at: 0, end: n, backwards: false }
     }
 }
-impl<T: linear> [T] {
+impl<$linear T> [T] {
     $no_alloc $no_panic
     pub fn iter<a>(&a self) -> SliceIter<a, T> {
         SliceIter { v: self, at: 0, end: self.len(), backwards: false }
@@ -390,14 +390,14 @@ impl<T: linear> [T] {
         SliceIterMut { v: self, at: 0, end: n, backwards: false }
     }
 }
-impl<a, T: linear> Reversible for SliceIter<a, T> {
+impl<a, $linear T> Reversible for SliceIter<a, T> {
     fn rev(self) -> SliceIter<a, T> {
         mut it := self;
         it.backwards = !it.backwards;
         it
     }
 }
-impl<a, T: linear> Iterator for SliceIter<a, T> {
+impl<a, $linear T> Iterator for SliceIter<a, T> {
     type Item = (&a T);
     fn next(&mut self) -> (&a T)? {
         if self.at >= self.end {
@@ -411,7 +411,7 @@ impl<a, T: linear> Iterator for SliceIter<a, T> {
         self.at = p + 1;
         Some(&self.v[p])
     }
-    fn fold<A: linear, G: FnMut(A, &a T) -> A>(self, init: A, g: G) -> A {
+    fn fold<$linear A, G: FnMut(A, &a T) -> A>(self, init: A, g: G) -> A {
         mut acc := init;
         mut f := g;
         v := self.v;
@@ -431,7 +431,7 @@ impl<a, T: linear> Iterator for SliceIter<a, T> {
         acc
     }
 }
-impl<a, T: linear> SliceIter<a, T> {
+impl<a, $linear T> SliceIter<a, T> {
     $no_alloc $no_panic
     pub fn count(self) -> u64 {
         if self.at >= self.end {
@@ -440,14 +440,14 @@ impl<a, T: linear> SliceIter<a, T> {
         self.end.wrap_sub(self.at)
     }
 }
-impl<a, T: linear> Reversible for SliceIterMut<a, T> {
+impl<a, $linear T> Reversible for SliceIterMut<a, T> {
     fn rev(self) -> SliceIterMut<a, T> {
         mut it := self;
         it.backwards = !it.backwards;
         it
     }
 }
-impl<a, T: linear> Iterator for SliceIterMut<a, T> {
+impl<a, $linear T> Iterator for SliceIterMut<a, T> {
     type Item = (&a mut T);
     fn next(&mut self) -> (&a mut T)? {
         if self.at >= self.end {
@@ -464,7 +464,7 @@ impl<a, T: linear> Iterator for SliceIterMut<a, T> {
         one := unsafe { slice_mut_elem(self, idx) };
         Some(&mut one[0])
     }
-    fn fold<A: linear, G: FnMut(A, &a mut T) -> A>(self, init: A, g: G) -> A {
+    fn fold<$linear A, G: FnMut(A, &a mut T) -> A>(self, init: A, g: G) -> A {
         mut acc := init;
         mut f := g;
         mut it := self;
@@ -474,7 +474,7 @@ impl<a, T: linear> Iterator for SliceIterMut<a, T> {
         acc
     }
 }
-impl<a, T: linear> SliceIterMut<a, T> {
+impl<a, $linear T> SliceIterMut<a, T> {
     $no_alloc $no_panic
     pub fn count(self) -> u64 {
         if self.at >= self.end {
@@ -501,14 +501,14 @@ impl<a, T: linear> SliceIterMut<a, T> {
     }
 }
 
-pub struct Map<I, U: linear, F> {
+pub struct Map<I, $linear U, F> {
     it: I,
     f: F
 }
-impl<I, U: linear, F> Map<I, U, F> {
+impl<I, $linear U, F> Map<I, U, F> {
     pub fn new(it: I, f: F) -> Map<I, U, F> { Map { it, f } }
 }
-impl<I: Iterator, U: linear, F: FnMut(I::Item) -> U> Iterator for Map<I, U, F> {
+impl<I: Iterator, $linear U, F: FnMut(I::Item) -> U> Iterator for Map<I, U, F> {
     type Item = U;
     fn next(&mut self) -> U? {
         match self.it.next() {
@@ -521,7 +521,7 @@ impl<I: Iterator, U: linear, F: FnMut(I::Item) -> U> Iterator for Map<I, U, F> {
             }
         }
     }
-    fn fold<A: linear, G: FnMut(A, U) -> A>(self, init: A, g: G) -> A {
+    fn fold<$linear A, G: FnMut(A, U) -> A>(self, init: A, g: G) -> A {
         mut h := g;
         mut m := self.f;
         self.it.fold(init, |a: A, x: I::Item| -> A h(a, m(x)))
@@ -546,7 +546,7 @@ impl<I: Iterator, F: FnMut(&I::Item) -> bool> Iterator for Filter<I, F> {
         }
         None
     }
-    fn fold<A: linear, G: FnMut(A, I::Item) -> A>(self, init: A, g: G) -> A {
+    fn fold<$linear A, G: FnMut(A, I::Item) -> A>(self, init: A, g: G) -> A {
         mut h := g;
         mut k := self.keep;
         self.it.fold(init, |a: A, x: I::Item| -> A filter_step(&mut k, &mut h, a, x))
@@ -571,7 +571,7 @@ impl<I: Iterator, U, F: FnMut(I::Item) -> U?> Iterator for FilterMap<I, U, F> {
         }
         None
     }
-    fn fold<A: linear, G: FnMut(A, U) -> A>(self, init: A, g: G) -> A {
+    fn fold<$linear A, G: FnMut(A, U) -> A>(self, init: A, g: G) -> A {
         mut h := g;
         mut m := self.f;
         self.it.fold(init, |a: A, x: I::Item| -> A {
@@ -743,7 +743,7 @@ impl<I: Iterator> Iterator for Enumerate<I> {
             }
         }
     }
-    fn fold<A: linear, G: FnMut(A, (u64, I::Item)) -> A>(self, init: A, g: G) -> A {
+    fn fold<$linear A, G: FnMut(A, (u64, I::Item)) -> A>(self, init: A, g: G) -> A {
         mut h := g;
         mut n := self.at;
         self.it.fold(init, |a: A, x: I::Item| -> A {
@@ -800,7 +800,7 @@ fn tested<b, T, K: FnMut(&T) -> bool>(keep: &b mut K, x: T) -> (bool, T) {
     (kept, x)
 }
 // One step of a filtered fold: the item goes on to `step` when `keep` accepts it.
-fn filter_step<b, d, T, A: linear, K: FnMut(&T) -> bool, H: FnMut(A, T) -> A>(
+fn filter_step<b, d, T, $linear A, K: FnMut(&T) -> bool, H: FnMut(A, T) -> A>(
     keep: &b mut K,
     step: &d mut H,
     acc: A,
@@ -813,7 +813,7 @@ fn filter_step<b, d, T, A: linear, K: FnMut(&T) -> bool, H: FnMut(A, T) -> A>(
 }
 
 // Combine every item of a typed iterator into one value, starting from `init`.
-pub fn fold_all<I: Iterator, A: linear, F: FnMut(A, I::Item) -> A>(it: I, init: A, f: F) -> A {
+pub fn fold_all<I: Iterator, $linear A, F: FnMut(A, I::Item) -> A>(it: I, init: A, f: F) -> A {
     it.fold(init, f)
 }
 

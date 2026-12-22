@@ -6,7 +6,7 @@ module core;
 // below attach to `T?` as a standard-library inherent impl. `x.expect(reason)` (the value, or the
 // task fails with the reason) and `x ?? fallback` are built in as well.
 
-impl<T: linear> T? {
+impl<$linear T> T? {
     pub fn is_some(&self) -> bool {
         match self {
             Some(_) => true,
@@ -21,7 +21,7 @@ impl<T: linear> T? {
         }
     }
 
-    pub fn map<U: linear, F: FnOnce(T) -> U>(self, f: F) -> U? {
+    pub fn map<$linear U, F: FnOnce(T) -> U>(self, f: F) -> U? {
         match self {
             Some(v) => Some(f(v)),
             None => None,
@@ -35,7 +35,7 @@ impl<T: linear> T? {
         }
     }
 
-    pub fn map_or_else<U: linear, D: FnOnce() -> U, F: FnOnce(T) -> U>(
+    pub fn map_or_else<$linear U, D: FnOnce() -> U, F: FnOnce(T) -> U>(
         self,
         fallback: D,
         f: F
@@ -46,7 +46,7 @@ impl<T: linear> T? {
         }
     }
 
-    pub fn and_then<U: linear, F: FnOnce(T) -> U?>(self, f: F) -> U? {
+    pub fn and_then<$linear U, F: FnOnce(T) -> U?>(self, f: F) -> U? {
         match self {
             Some(v) => f(v),
             None => None,
@@ -62,7 +62,7 @@ impl<T: linear> T? {
     }
 
     // Unlike `ok_or`, the fallback value is only constructed on the path that returns it.
-    pub fn ok_or_else<E: linear, F: FnOnce() -> E>(self, f: F) -> E!T {
+    pub fn ok_or_else<$linear E, F: FnOnce() -> E>(self, f: F) -> E!T {
         match self {
             Some(v) => v,
             None => f(),
@@ -85,7 +85,12 @@ impl<T: linear> T? {
 
     // The value, leaving None in its place.
     pub fn take(&mut self) -> T? {
-        self.replace(None)
+        unsafe {
+            p := self.mut_ptr();
+            old := p.read();
+            p.write(None);
+            old
+        }
     }
 }
 
@@ -104,11 +109,11 @@ impl<T> T? {
     }
 }
 
-pub fn identity<T: linear>(value: T) -> T {
+pub fn identity<$linear T>(value: T) -> T {
     value
 }
 
-impl<T: linear> [T] {
+impl<$linear T> [T] {
     // The element at `i`, or None: an index past the end is not an error here.
     $no_alloc
     $no_panic
@@ -157,9 +162,9 @@ impl<T: linear> [T] {
     }
 }
 
-impl<E: linear, T: linear> E!T {
+impl<$linear E, $linear T> E!T {
     // Move a success through unchanged. Only a failure consumes the callback by calling it.
-    pub fn map_err<U: linear, F: FnOnce(E) -> U>(self, f: F) -> U!T {
+    pub fn map_err<$linear U, F: FnOnce(E) -> U>(self, f: F) -> U!T {
         match self {
             v: T => v,
             e: E => f(e),
@@ -173,192 +178,3 @@ impl<E: linear, T: linear> E!T {
 // brace blocks. Every combinator consumes its linear resource handle(s) on all paths and enforces
 // first-error-wins reporting unless a compensating undo callback is supplied for a linear result.
 
-// Borrow `resource` for `work`, then always consume it via `close` (first-error-wins).
-// If `work` fails, `close` still runs and its secondary error is ignored; if `work` succeeds
-// and `close` fails, `work`'s droppable value is dropped and `close`'s error is returned.
-pub fn using<R: linear, T, E, W: FnOnce(&R) -> E!T, C: FnOnce(R) -> E!()>(
-    resource: R,
-    work: W,
-    close: C
-) -> E!T {
-    outcome := work(&resource);
-    match outcome {
-        val: T => {
-            match close(resource) {
-                _: () => val,
-                err: E => err,
-            }
-        },
-        err: E => {
-            close(resource).ignore();
-            err
-        },
-    }
-}
-
-// Mutable-borrow counterpart to `using`: borrows `&mut R` for `work`, then consumes `R` via `close`.
-pub fn using_mut<R: linear, T, E, W: FnOnce(&mut R) -> E!T, C: FnOnce(R) -> E!()>(
-    resource: R,
-    work: W,
-    close: C
-) -> E!T {
-    mut handle := resource;
-    outcome := work(&mut handle);
-    match outcome {
-        val: T => {
-            match close(handle) {
-                _: () => val,
-                err: E => err,
-            }
-        },
-        err: E => {
-            close(handle).ignore();
-            err
-        },
-    }
-}
-
-// Like `using`, but supports a linear result `T`: if `work` produces `T` and `close` subsequently
-// fails, `on_close_err` compensates/consumes `T` before returning `close`'s error.
-pub fn using_with_undo<
-    R: linear,
-    T: linear,
-    E,
-    W: FnOnce(&R) -> E!T,
-    C: FnOnce(R) -> E!(),
-    U: FnOnce(T) -> ()
->(
-    resource: R,
-    work: W,
-    close: C,
-    on_close_err: U
-) -> E!T {
-    outcome := work(&resource);
-    match outcome {
-        val: T => {
-            match close(resource) {
-                _: () => val,
-                err: E => {
-                    on_close_err(val);
-                    err
-                },
-            }
-        },
-        err: E => {
-            close(resource).ignore();
-            err
-        },
-    }
-}
-
-// Mutable-borrow counterpart to `using_with_undo`.
-pub fn using_mut_with_undo<
-    R: linear,
-    T: linear,
-    E,
-    W: FnOnce(&mut R) -> E!T,
-    C: FnOnce(R) -> E!(),
-    U: FnOnce(T) -> ()
->(
-    resource: R,
-    work: W,
-    close: C,
-    on_close_err: U
-) -> E!T {
-    mut handle := resource;
-    outcome := work(&mut handle);
-    match outcome {
-        val: T => {
-            match close(handle) {
-                _: () => val,
-                err: E => {
-                    on_close_err(val);
-                    err
-                },
-            }
-        },
-        err: E => {
-            close(handle).ignore();
-            err
-        },
-    }
-}
-
-// Borrow `resource` for `work`, then consume it via an infallible `close`. Works for any `T: linear`
-// (including results `E!U` and other linear handles).
-pub fn using_infallible<R: linear, T: linear, W: FnOnce(&R) -> T, C: FnOnce(R) -> ()>(
-    resource: R,
-    work: W,
-    close: C
-) -> T {
-    out := work(&resource);
-    close(resource);
-    out
-}
-
-// Mutable-borrow counterpart to `using_infallible`.
-pub fn using_mut_infallible<R: linear, T: linear, W: FnOnce(&mut R) -> T, C: FnOnce(R) -> ()>(
-    resource: R,
-    work: W,
-    close: C
-) -> T {
-    mut handle := resource;
-    out := work(&mut handle);
-    close(handle);
-    out
-}
-
-// Close two linear resources in LIFO order (`b` then `a`), keeping the first failure while
-// guaranteeing both handles are closed exactly once.
-pub fn close_both<A: linear, B: linear, E, CA: FnOnce(A) -> E!(), CB: FnOnce(B) -> E!()>(
-    a: A,
-    b: B,
-    close_a: CA,
-    close_b: CB
-) -> E!() {
-    match close_b(b) {
-        _: () => close_a(a),
-        err: E => {
-            close_a(a).ignore();
-            err
-        },
-    }
-}
-
-// Borrow two linear resources `a` and `b` for `work`, then close `b` then `a` in LIFO order
-// (first-error-wins). If `work` succeeds with a linear result `T` and either close fails,
-// `on_close_err` compensates `T` before returning the first close error.
-pub fn using_pair<
-    A: linear,
-    B: linear,
-    T: linear,
-    E,
-    W: FnOnce(&A, &B) -> E!T,
-    CA: FnOnce(A) -> E!(),
-    CB: FnOnce(B) -> E!(),
-    U: FnOnce(T) -> ()
->(
-    a: A,
-    b: B,
-    work: W,
-    close_a: CA,
-    close_b: CB,
-    on_close_err: U
-) -> E!T {
-    outcome := work(&a, &b);
-    match outcome {
-        val: T => {
-            match close_both<A, B, E>(a, b, close_a, close_b) {
-                _: () => val,
-                err: E => {
-                    on_close_err(val);
-                    err
-                },
-            }
-        },
-        err: E => {
-            close_both<A, B, E>(a, b, close_a, close_b).ignore();
-            err
-        },
-    }
-}

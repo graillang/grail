@@ -1,10 +1,10 @@
 module optimize;
+use types;
 use fncache;
 use machine;
 use ir;
 use jobs;
 use xxhash;
-use bytes;
 use llvm;
 use llvm;
 
@@ -1097,7 +1097,7 @@ fn peephole(o: &mut ir::Body, s: &[u8], first: u64, last: u64) {
 // that an instruction this pass does not read uses, counts as read. The prologue's
 // zeroing (the cleared frame's 0, or `movq $0` into a promoted register) is only needed for these:
 // for any other slot every read sees a value the body wrote first.
-fn slots_live_in(o: &ir::Body, s: &[u8], cands: &[]u64, prologue: u64) -> []u64 {
+fn slots_live_in(o: &ir::Body, s: &[u8], cands: &[u64], prologue: u64) -> []u64 {
     mut out := []u64[0; cands.len()];
     // Worked out once for every chunk: each line's jump target and whether a call never returns,
     // and the slots an address-taking or opaque line uses, which count as read.
@@ -1160,7 +1160,7 @@ fn slots_live_in(o: &ir::Body, s: &[u8], cands: &[]u64, prologue: u64) -> []u64 
     return out;
 }
 // The bits of `bits` (by slot number) for operand value `v` of kind `k`: a slot operand `-8n(%rbp)`.
-fn slot_bits(bits: &[]u64, k: u64, v: u64) -> u64 {
+fn slot_bits(bits: &[u64], k: u64, v: u64) -> u64 {
     if (k == 2) && (v % 8 == 0) && (v / 8 < bits.len()) {
         return bits[v / 8];
     }
@@ -1171,7 +1171,7 @@ fn slot_bits(bits: &[]u64, k: u64, v: u64) -> u64 {
 // operand, or a slot destination of an instruction that is not a plain move (`addq $1,-8(%rbp)`
 // reads it too); a plain move into the slot writes it. A slot whose address is taken, or that an
 // instruction this pass does not read uses, counts as read (slots_live_in).
-fn chunk_live_in(o: &ir::Body, cands: &[]u64, bits: &[]u64, tgt: &[]u64, stops: &[]u64, prologue: u64) -> u64 {
+fn chunk_live_in(o: &ir::Body, cands: &[u64], bits: &[u64], tgt: &[u64], stops: &[u64], prologue: u64) -> u64 {
     last := o.op.len();
     all := (1 << cands.len()) - 1;
     mut lin := []u64[0; last];
@@ -1643,7 +1643,7 @@ fn reg_read_later(s: &[u8], from: u64, reg: &[u8], low: &[u8]) -> bool {
             }
             budget -= 1;
             e := line_at(s, a);
-            line := s[a..e].copy();
+            line := s[a..e].to_vec();
             n := line.len();
             if (n == 0) || (line[n - 1] == 58) || (line[0] == 46) {
                 a = e + 1;
@@ -1678,7 +1678,7 @@ fn reg_read_later(s: &[u8], from: u64, reg: &[u8], low: &[u8]) -> bool {
                 if (sp + 1 >= n) || (line[sp + 1] != 46) {
                     return true;
                 }
-                target := line[sp + 1..n].copy();
+                target := line[sp + 1..n].to_vec();
                 mut visited := false;
                 for k in seen.len() {
                     if ir::same_range(seen[k], 0, seen[k].len(), target) {
@@ -1690,7 +1690,7 @@ fn reg_read_later(s: &[u8], from: u64, reg: &[u8], low: &[u8]) -> bool {
                     if at > s.len() {
                         return true;
                     }
-                    seen.push(target.copy());
+                    seen.push(target.clone());
                     work.push(at);
                 }
                 if ir::at(line, 0, "jmp ") {
@@ -1704,12 +1704,12 @@ fn reg_read_later(s: &[u8], from: u64, reg: &[u8], low: &[u8]) -> bool {
             mut last_is := false;
             for x in n {
                 for which in 2 {
-                    mut r := reg.copy();
+                    mut r := reg.to_vec();
                     if which == 1 {
                         if low.len() == 0 {
                             continue;
                         }
-                        r = low.copy();
+                        r = low.to_vec();
                     }
                     if (x + r.len() <= n) && ir::same_range(line, x, x + r.len(), r) {
                         mentions += 1;
@@ -1863,7 +1863,7 @@ fn scratch_fold(s: &[u8], a: u64, out: &mut []u8) -> u64 {
     if src_is_d && (xd != xa) && !commutes {
         return 0;
     }
-    opname := s[l..l + 6].copy();
+    opname := s[l..l + 6].to_vec();
     if src_is_d && (xd != xa) {
         out.append(opname);
         out.append(s[a + 7..e1 - 6]);
@@ -1887,7 +1887,7 @@ fn scratch_fold(s: &[u8], a: u64, out: &mut []u8) -> u64 {
 }
 pub fn f32_const_ops(s: &[u8]) -> []u8 {
     if !has_f32_const_ops(s) {
-        return s.copy();
+        return s.to_vec();
     }
     mut out := []u8();
     mut a := 0;
@@ -1907,7 +1907,7 @@ pub fn f32_const_ops(s: &[u8]) -> []u8 {
                 && ir::same_range(s, l3, e3, "movq %rcx,%xmm1")
                 && (e4 - l4 == 17) && ir::at(s, l4 + 3, "sd %xmm1,%xmm0")
                 && ir::same_range(s, l5, e5, "cvtsd2ss %xmm0,%xmm0") {
-                op := s[l4..l4 + 3].copy();
+                op := s[l4..l4 + 3].to_vec();
                 okop := ir::same_range(op, 0, 3, "mul") || ir::same_range(op, 0, 3, "add") || ir::same_range(op, 0, 3, "sub") || ir::same_range(op, 0, 3, "div");
                 mut bits: u64 = 0;
                 mut digits := true;
@@ -1923,14 +1923,14 @@ pub fn f32_const_ops(s: &[u8]) -> []u8 {
                     out.append("movl $");
                     put_num(&mut out, f - 1);
                     out.append(",%ecx\nmovd %ecx,%xmm1\n");
-                    src := s[l2 + 9..e2 - 6].copy();
+                    src := s[l2 + 9..e2 - 6].to_vec();
                     // The result usually goes straight on to its register (`movaps %xmm0,%xmmD`): with
                     // the scratch not read after, the operation is done in D itself.
                     l6 := e5 + 1;
                     e6 := line_at(s, l6);
                     mut dst := []u8();
                     if (l6 < s.len()) && (e6 - l6 >= 18) && (e6 - l6 <= 19) && ir::at(s, l6, "movaps %xmm0,%xmm") {
-                        d := s[l6 + 13..e6].copy();
+                        d := s[l6 + 13..e6].to_vec();
                         if !ir::same_range(d, 0, d.len(), "%xmm1") && !reg_read_later(s, e6 + 1, "%xmm0", "") {
                             dst = d;
                         }
@@ -2005,7 +2005,7 @@ pub fn probe_frames(s: &[u8], after: u64) -> []u8 {
     mut scan := frame_scan(s);
     if scan.names.len() == 0 {
         frame_check(s, &scan);
-        return s.copy();
+        return s.to_vec();
     }
     mut added := [][]u8();
     names := &scan.names;
@@ -2027,7 +2027,7 @@ pub fn probe_frames(s: &[u8], after: u64) -> []u8 {
             while (stop < e - 5) && (s[stop] != 43) {
                 stop += 1;
             }
-            name = s[a + 6..stop].copy();
+            name = s[a + 6..stop].to_vec();
             if stop < e - 5 {
                 for x in stop + 1..e - 5 {
                     if (48 <= s[x]) && (s[x] <= 57) {
@@ -2041,7 +2041,7 @@ pub fn probe_frames(s: &[u8], after: u64) -> []u8 {
             while (stop < e) && (s[stop] != 43) {
                 stop += 1;
             }
-            name = s[a + 9..stop].copy();
+            name = s[a + 9..stop].to_vec();
             if stop < e {
                 for x in stop + 1..e {
                     if (48 <= s[x]) && (s[x] <= 57) {
@@ -2077,7 +2077,7 @@ pub fn probe_frames(s: &[u8], after: u64) -> []u8 {
         }
         if probe.len() != 0 {
             // The probe's loop label, as the check reads a probed frame.
-            added.push(name.copy());
+            added.push(name.to_vec());
             if after == 0 {
                 // Before the frame line.
                 out.append(s[pend..a]);
@@ -2104,7 +2104,7 @@ pub fn probe_frames(s: &[u8], after: u64) -> []u8 {
     // same functions (a probe adds only `.L` lines and moves of 4096), and its probes are the input's
     // and the ones just added - so reading the output again would find exactly this.
     for i in added.len() {
-        scan.probed.push(added[i].copy());
+        scan.probed.push(added[i].clone());
     }
     frame_check(s, &scan);
     return out;
@@ -2145,7 +2145,7 @@ fn frame_scan(s: &[u8]) -> FrameScan {
                     // Every frame: the saved-register area a frame line adds (`+K`, well under 128
                     // bytes) can carry one just under a page over it.
                     if 4096 < v + 128 {
-                        f.names.push(s[a + 5..comma].copy());
+                        f.names.push(s[a + 5..comma].to_vec());
                         f.sizes.push(v);
                     }
                 } else if (e - a > 15) && (s[e - 1] == 58) && ir::at(s, a, ".Lgrail_probe_") {
@@ -2249,7 +2249,7 @@ pub fn lower_leaf_calls(s: &[u8]) -> []u8 {
         }
         mut op := 0;
         if (e - a > 7) && ir::at(s, a, "call rt_") {
-            name := s[a + 5..e].copy();
+            name := s[a + 5..e].to_vec();
             op = leaf_op(name);
         }
         if op != 0 {
@@ -2332,7 +2332,7 @@ fn emit_line(o: &mut ir::Body, s: &[u8], i: u64) {
             if (w >= 8) && (w <= 64) && ((w & 7) == 0) {
                 mut label := []u8();
                 label.append("opt");
-                prefix := o.uprefix.copy();
+                prefix := o.uprefix.clone();
                 label.append(prefix);
                 label.push(95);
                 fast := ir::uniq_take(&mut o);
@@ -2345,7 +2345,7 @@ fn emit_line(o: &mut ir::Body, s: &[u8], i: u64) {
         }
         mut label := []u8();
         label.append("opt");
-        prefix := o.uprefix.copy();
+        prefix := o.uprefix.clone();
         label.append(prefix);
         label.push(95);
         // Only the forms with labels number them, as they always have.
@@ -2432,7 +2432,7 @@ fn emit_line(o: &mut ir::Body, s: &[u8], i: u64) {
 // numbers do not depend on the expansions the units before it emitted.
 fn opt_label(o: &mut ir::Body) {
     app(&mut o.out, "opt");
-    prefix := o.uprefix.copy();
+    prefix := o.uprefix.clone();
     app(&mut o.out, prefix);
     o.out.push(95);
 }
@@ -2487,7 +2487,7 @@ fn body(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::FactIndex, wan
         ir::build_facts(&mut o, s, facts, ix);
     }
     // What the effect recorder's count is held against: the calls this body parses to.
-    call_syms.push(o.name.copy());
+    call_syms.push(o.name.clone());
     call_counts.push(ir::count_calls(&o));
     // The slots the fact table says hold a slice's descriptor (F1 `what` 5: SEQ-STABLE, so its
     // `data` and `len` cannot change while the slice lives).
@@ -2499,7 +2499,7 @@ fn body(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::FactIndex, wan
     }
     function(&mut o, s, &desc);
 }
-fn function(o: &mut ir::Body, s: &[u8], desc: &[]u64) {
+fn function(o: &mut ir::Body, s: &[u8], desc: &[u64]) {
     first := 0;
     last := o.op.len();
     // Nothing of the previous body's vectors (vec_regs).
@@ -3727,7 +3727,7 @@ fn sw_rbp_mem(op: &[u8]) -> bool {
 // The guard's operand with the setup undone: an immediate stays, an argument register stays, a
 // callee-saved register or parameter slot becomes the argument register it was copied from. Empty
 // when the operand is anything else (it would read what the prologue has not built).
-fn sw_subst(op: &[u8], from: &[][]u8, to: &[][]u8) -> []u8 {
+fn sw_subst(op: &[u8], from: &[[]u8], to: &[[]u8]) -> []u8 {
     if sw_starts(op, "$") || sw_arg(op) {
         return copy_line(op);
     }
@@ -3769,7 +3769,7 @@ fn never_returns(o: &ir::Body, s: &[u8], i: u64) -> bool {
 // the ones live just after the prologue, which start as the cleared frame's 0. A non-empty
 // `interf` collects, per candidate, the candidates live at the same time as it, and a non-empty
 // `callive` the candidates live across each drop helper call, which are saved around it instead.
-fn xmm_live(o: &ir::Body, s: &[u8], cands: &[]u64, lin: &mut []u64, prologue: u64, out: &mut []u64, interf: &mut []u64, callive: &mut []u64) -> u64 {
+fn xmm_live(o: &ir::Body, s: &[u8], cands: &[u64], lin: &mut []u64, prologue: u64, out: &mut []u64, interf: &mut []u64, callive: &mut []u64) -> u64 {
     last := o.op.len();
     all := (1 << cands.len()) - 1;
     mut live := 0;
@@ -4847,7 +4847,7 @@ fn loop_consts(o: &mut ir::Body, s: &[u8], last: u64, pre: &mut []u64, pre_line:
 }
 // desc_regs's fold of accessor i's element address (`leaq (%D,%X,W),%rax`, X = `index`) into the one
 // load or store after it that reads it through `(%rax)` or copies of it; true when it was made.
-fn desc_fold(o: &mut ir::Body, s: &[u8], last: u64, lo: &[]u64, i: u64, index: u64) -> bool {
+fn desc_fold(o: &mut ir::Body, s: &[u8], last: u64, lo: &[u64], i: u64, index: u64) -> bool {
     op := o.op[i];
     data := o.v0[i];
     mut w := 8;
@@ -5235,7 +5235,7 @@ fn f32_indexed(o: &mut ir::Body, s: &[u8], last: u64) {
 // address is never taken; the descriptor it holds is SEQ-STABLE, so the fields read at the store are
 // the fields everywhere. An accessor of it is an element accessor (40, 41, 42, 44, 47..51) whose rdi
 // was loaded from the slot within the same straight line. `dacc[i]` is the slice (+1) line i reads.
-fn desc_scan(o: &ir::Body, desc: &[]u64, f: &F, prologue: u64, dslot: &mut []u64, dwline: &mut []u64, dacc: &mut []u64, dloop: &mut []u64, dend: &mut []u64) {
+fn desc_scan(o: &ir::Body, desc: &[u64], f: &F, prologue: u64, dslot: &mut []u64, dwline: &mut []u64, dacc: &mut []u64, dloop: &mut []u64, dend: &mut []u64) {
     last := o.op.len();
     mut entry_end := last;
     for i in last {
@@ -5394,7 +5394,7 @@ fn desc_scan(o: &ir::Body, desc: &[]u64, f: &F, prologue: u64, dslot: &mut []u64
 // and no jump in the body has a target the optimiser cannot see. Heaviest sequences first; each
 // register serves several sequences only when their loops do not overlap. The callee-saved registers
 // are then left for everything else.
-fn loop_regs(o: &ir::Body, s: &[u8], f: &F, dslot: &[]u64, dwline: &[]u64, dloop: &[]u64, dend: &[]u64, dneed: &[]u64, dwt: &[]u64, ddata: &mut []u64, dlen: &mut []u64) {
+fn loop_regs(o: &ir::Body, s: &[u8], f: &F, dslot: &[u64], dwline: &[u64], dloop: &[u64], dend: &[u64], dneed: &[u64], dwt: &[u64], ddata: &mut []u64, dlen: &mut []u64) {
     last := o.op.len();
     for i in last {
         if (o.del[i] == 0) && ir::is_jump(o.op[i]) && (o.op[i] != 15) && (jump_target(&o, i) >= last) {
@@ -5460,7 +5460,7 @@ fn loop_regs(o: &ir::Body, s: &[u8], f: &F, dslot: &[]u64, dwline: &[]u64, dloop
 }
 // The registers of `pool` sequence k's loop leaves alone and no sequence in `given` whose loop
 // overlaps k's holds.
-fn loop_free(pool: &[]u64, touched: &[]u64, given: &[]u64, dwline: &[]u64, dend: &[]u64, ddata: &[]u64, dlen: &[]u64, k: u64) -> []u64 {
+fn loop_free(pool: &[u64], touched: &[u64], given: &[u64], dwline: &[u64], dend: &[u64], ddata: &[u64], dlen: &[u64], k: u64) -> []u64 {
     mut busy := touched[k];
     for g in given.len() {
         x := given[g];
@@ -5480,7 +5480,7 @@ fn loop_free(pool: &[]u64, touched: &[]u64, given: &[]u64, dwline: &[]u64, dend:
 // is the slot's only write besides constant stores before it, all of it in the entry block, and every
 // read of the slot is a `movq` from it after the copy (so the length's register can stand in). 0 when
 // there is none.
-fn desc_alias(o: &ir::Body, dacc: &[]u64, k: u64, prologue: u64) -> u64 {
+fn desc_alias(o: &ir::Body, dacc: &[u64], k: u64, prologue: u64) -> u64 {
     last := o.op.len();
     mut entry_end := last;
     for i in last {
@@ -6729,7 +6729,7 @@ fn retarget(o: &mut ir::Body, s: &[u8], last: u64) {
 // that is the destination of an operation other than a move (`addq %rax,-8(%rbp)`, `cmpq $0,...`)
 // is read there. `interf[c]` collects the candidates live at the same time as candidate c.
 // `bits` is the candidates' bits by slot number and `tgt` each line's jump target (slots_live_in).
-fn gpr_live(o: &ir::Body, cands: &[]u64, bits: &[]u64, tgt: &[]u64, lin: &mut []u64, interf: &mut []u64) -> u64 {
+fn gpr_live(o: &ir::Body, cands: &[u64], bits: &[u64], tgt: &[u64], lin: &mut []u64, interf: &mut []u64) -> u64 {
     last := o.op.len();
     all := (1 << cands.len()) - 1;
     mut live := 0;
@@ -6793,7 +6793,7 @@ fn gpr_live(o: &ir::Body, cands: &[]u64, bits: &[]u64, tgt: &[]u64, lin: &mut []
 // the heaviest 63 candidates are coloured by interference into `pal`, so slots whose lives do not
 // overlap - the variables of one loop and those of the next - share a callee-saved register. Fills
 // the slot-to-register map and marks the slots taken.
-fn gpr_colour(o: &ir::Body, f: &mut F, own: &[]u64, ns: u64, pal: &[]u64, mslot: &mut []u64, mreg: &mut []u64) {
+fn gpr_colour(o: &ir::Body, f: &mut F, own: &[u64], ns: u64, pal: &[u64], mslot: &mut []u64, mreg: &mut []u64) {
     last := o.op.len();
     mut cands := []u64();
     mut taken := []u64[0; ns];
@@ -7487,7 +7487,7 @@ fn index_cse(o: &mut ir::Body, s: &[u8], last: u64) {
 // transparent `jcc L; call rt_abort; L:`, no expansion), ranges sharing a register do
 // not overlap, and the slot must not be a word of a frame value, have its address taken, be read
 // by text emitted outside the lines (`keep`), or be named by any other line.
-fn scratch_temps(o: &mut ir::Body, s: &[u8], last: u64, keep: &[]u64) {
+fn scratch_temps(o: &mut ir::Body, s: &[u8], last: u64, keep: &[u64]) {
     ns := o.maxslot / 8 + 1;
     mut count := []u64[0; ns + 1];
     mut store := []u64[0; ns + 1];
@@ -8066,7 +8066,7 @@ fn vr_reads(a: u64, note: u64) -> u64 {
     r
 }
 // The candidates (bit per frame vector in `offs`) whose 16 bytes the frame slot at -v(%rbp) overlaps.
-fn vr_overlap(offs: &[]u64, v: u64) -> u64 {
+fn vr_overlap(offs: &[u64], v: u64) -> u64 {
     mut m := 0;
     for c in offs.len() {
         n := offs[c];
@@ -8786,7 +8786,7 @@ fn all_regs_mask() -> u64 {
 // no line reads - not as a source, not as the destination of anything but a move, not by `leaq`,
 // not as a word of a two-word value, and not by text emitted outside the lines (`keep`, item 6's
 // loop-entry load) - goes.
-fn late_slots(o: &mut ir::Body, s: &[u8], last: u64, keep: &[]u64) {
+fn late_slots(o: &mut ir::Body, s: &[u8], last: u64, keep: &[u64]) {
     for i in last {
         if (o.del[i] != 0) || (o.op[i] != 1) || (o.k0[i] != 1) || (o.k1[i] != 2) {
             continue;
@@ -8951,7 +8951,7 @@ fn push_decimal(out: &mut []u8, v: u64) {
     out.push((48 + v % 10).u8());
 }
 // Whether `text[a..e]` ends `_i<prefix>_<digits>` for one of the unit prefixes: a copy's label.
-fn copy_label(text: &[u8], a: u64, e: u64, prefixes: &[][]u8) -> bool {
+fn copy_label(text: &[u8], a: u64, e: u64, prefixes: &[[]u8]) -> bool {
     mut d := e;
     while (d > a) && (48 <= text[d - 1]) && (text[d - 1] <= 57) {
         d -= 1;
@@ -9046,7 +9046,7 @@ fn mark_bounds_checks(text: &[u8]) -> []u8 {
 // external labels) so the parent can renumber it sequentially without collisions.
 fn number_copy_labels_one(
     text: &[u8],
-    prefixes: &[][]u8,
+    prefixes: &[[]u8],
     nums: &mut [][]u8,
     tops: &mut []u64,
     nhead: &mut []u64,
@@ -9082,7 +9082,7 @@ fn number_copy_labels_one(
                     }
                 }
                 if !known {
-                    names.push(text[i..e].copy());
+                    names.push(text[i..e].to_vec());
                 }
             } else {
                 mut v := 0;
@@ -9105,12 +9105,12 @@ fn number_copy_labels_one(
         }
     }
     if names.len() == 0 {
-        return text.copy();
+        return text.to_vec();
     }
     mut prefix := []u8();
     mut base := top;
     if pe != 0 {
-        prefix = text[pa..pe].copy();
+        prefix = text[pa..pe].to_vec();
     } else {
         mut k := 0;
         while k + 10 < be {
@@ -9158,7 +9158,7 @@ fn number_copy_labels_one(
                 return []u8();
             }
             idx := nums.len();
-            nums.push(prefix.copy());
+            nums.push(prefix.to_vec());
             tops.push(base + names.len());
             nowner.push(0);
             nshared.push(1);
@@ -9207,7 +9207,7 @@ fn number_copy_labels_one(
 fn is_rt_name(n: &[u8]) -> bool {
     return (n.len() > 3) && (n[0] == 114) && (n[1] == 116) && (n[2] == 95);
 }
-fn body_calls_in_range(text: &[u8], o: &ir::Body, cand_from: u64, cand_to: u64, active_bits: &[]u64, unit: &[u8]) -> bool {
+fn body_calls_in_range(text: &[u8], o: &ir::Body, cand_from: u64, cand_to: u64, active_bits: &[u64], unit: &[u8]) -> bool {
     n := text.len();
     mut a := 0;
     while a < n {
@@ -9264,7 +9264,7 @@ fn record_label_top(
         k = nnext[x];
     }
     idx := nums.len();
-    nums.push(prefix.copy());
+    nums.push(prefix.to_vec());
     tops.push(v);
     nowner.push(owner);
     nshared.push((owner == 0).u64());
@@ -9275,9 +9275,9 @@ fn record_label_top(
 // own-label prefix's max counter and whether more than one body (or code outside bodies) owns it.
 fn scan_label_tops(
     s: &[u8],
-    prefixes: &[][]u8,
-    rb_lo: &[]u64,
-    rb_hi: &[]u64,
+    prefixes: &[[]u8],
+    rb_lo: &[u64],
+    rb_hi: &[u64],
     nums: &mut [][]u8,
     tops: &mut []u64,
     nhead: &mut []u64,
@@ -9382,7 +9382,7 @@ fn targeted_merge_inl(o: &mut ir::Body, cn: &[u8], cb: &[u8], cu: &[u8]) {
         k = o.inl_next[k - 1];
     }
     if !identical {
-        inl_file(&mut o, cn.copy(), cb.copy(), cu.copy());
+        inl_file(&mut o, cn.to_vec(), cb.to_vec(), cu.to_vec());
     }
 }
 // Splice one body `b` for round `round`. Sets `deferred.* = true` if `check_owner != 0` and its
@@ -9391,12 +9391,12 @@ fn targeted_splice_body(
     o: &mut ir::Body,
     s: &[u8],
     bidx: u64,
-    rb_unit: &[][]u8,
-    rb_uprefix: &[][]u8,
-    rb_lo: &[]u64,
-    rb_hi: &[]u64,
-    rb_spliced: &[][]u8,
-    prefixes: &[][]u8,
+    rb_unit: &[[]u8],
+    rb_uprefix: &[[]u8],
+    rb_lo: &[u64],
+    rb_hi: &[u64],
+    rb_spliced: &[[]u8],
+    prefixes: &[[]u8],
     nums: &mut [][]u8,
     tops: &mut []u64,
     nhead: &mut []u64,
@@ -9428,11 +9428,11 @@ fn targeted_splice_body(
         hi := rb_hi[bidx];
         buf.append(s[lo..hi]);
     }
-    saved_out := o.out.replace(buf);
+    saved_out := types::replace(&mut o.out, buf);
     b_lines.clear();
     lines_of_interest(o.out, 0, b_lines);
     inline_calls_with_cross(&mut o, 1, dummy_marks, b_lines, tr_cross, tr_cross_known);
-    spliced_full := o.out.replace(saved_out);
+    spliced_full := types::replace(&mut o.out, saved_out);
     mut body_start: u64 = 0;
     if has_hdr {
         nl := spliced_full.find_byte(0, 10);
@@ -9524,8 +9524,8 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                 sym_next.push(sym_head[sh]);
                 ir::put(&mut sym_head, sh, bidx + 1);
                 rb_sym.push(sym);
-                rb_unit.push(cur_unit.copy());
-                rb_uprefix.push(cur_uprefix.copy());
+                rb_unit.push(cur_unit.clone());
+                rb_uprefix.push(cur_uprefix.clone());
                 rb_gbase.push(cur_gbase);
                 mut ord: u64 = 0;
                 if cur_unit.len() == 0 {
@@ -9540,7 +9540,7 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                         }
                     }
                     if ui == u_names.len() {
-                        u_names.push(cur_unit.copy());
+                        u_names.push(cur_unit.clone());
                         u_counts.push(1);
                         ord = 1;
                     } else {
@@ -9574,10 +9574,10 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                 while (sp < e) && (s[sp] != 32) {
                     sp += 1;
                 }
-                cur_unit = s[pos + 12..sp].copy();
+                cur_unit = s[pos + 12..sp].to_vec();
                 if sp + 1 < e {
-                    cur_uprefix = s[sp + 1..e].copy();
-                    prefixes.push(cur_uprefix.copy());
+                    cur_uprefix = s[sp + 1..e].to_vec();
+                    prefixes.push(cur_uprefix.clone());
                 } else {
                     cur_uprefix = []u8();
                 }
@@ -9597,9 +9597,9 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
             sh := name_hash(cur_sym, 0, cur_sym.len());
             sym_next.push(sym_head[sh]);
             ir::put(&mut sym_head, sh, bidx + 1);
-            rb_sym.push(cur_sym.copy());
-            rb_unit.push(cur_unit.copy());
-            rb_uprefix.push(cur_uprefix.copy());
+            rb_sym.push(cur_sym.clone());
+            rb_unit.push(cur_unit.clone());
+            rb_uprefix.push(cur_uprefix.clone());
             rb_gbase.push(cur_gbase);
             mut ord: u64 = 0;
             if cur_unit.len() == 0 {
@@ -9614,7 +9614,7 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                     }
                 }
                 if ui == u_names.len() {
-                    u_names.push(cur_unit.copy());
+                    u_names.push(cur_unit.clone());
                     u_counts.push(1);
                     ord = 1;
                 } else {
@@ -9730,8 +9730,8 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                     o.out = []u8();
                     mut sub := ir::new_body();
                     sub.inl_head = []u64[0; 4096];
-                    sub.memo_dir = o.memo_dir.copy();
-                    sub.memo_id = o.memo_id.copy();
+                    sub.memo_dir = o.memo_dir.clone();
+                    sub.memo_id = o.memo_id.clone();
                     sub.vregs = o.vregs;
                     mut d_ir := []u8();
                     mut d_syms := [][]u8();
@@ -9761,9 +9761,9 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                             put_word(&mut packed, b);
                             continue;
                         }
-                        sub.name = rb_sym[b].copy();
-                        sub.unit = rb_unit[b].copy();
-                        sub.uprefix = rb_uprefix[b].copy();
+                        sub.name = rb_sym[b].clone();
+                        sub.unit = rb_unit[b].clone();
+                        sub.uprefix = rb_uprefix[b].clone();
                         sub.gbase = rb_gbase[b];
                         sub.uniq = rb_ord[b] * 1048576 + round * 16384;
                         sub.out.clear();
@@ -9791,7 +9791,7 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                         }
                     }
                     put_word(&mut packed, 0);
-                    used := sub.memo_used.replace([][]u8());
+                    used := types::replace(&mut sub.memo_used, [][]u8());
                     fncache::note_used(sub.memo_dir, &used);
                     put_word(&mut packed, 6072411188134084935);
                     host::write_fd(pair[1], packed);
@@ -9876,8 +9876,8 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                 if deferred_b.len() != 0 {
                     mut sub := ir::new_body();
                     sub.inl_head = []u64[0; 4096];
-                    sub.memo_dir = o.memo_dir.copy();
-                    sub.memo_id = o.memo_id.copy();
+                    sub.memo_dir = o.memo_dir.clone();
+                    sub.memo_id = o.memo_id.clone();
                     sub.vregs = o.vregs;
                     mut d_ir := []u8();
                     mut d_syms := [][]u8();
@@ -9893,9 +9893,9 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                             &mut tr_cross, &mut tr_cross_known, &mut b_lines, &mut dummy_marks,
                             has_sites, 0, round, &mut def_flag
                         );
-                        sub.name = rb_sym[b].copy();
-                        sub.unit = rb_unit[b].copy();
-                        sub.uprefix = rb_uprefix[b].copy();
+                        sub.name = rb_sym[b].clone();
+                        sub.unit = rb_unit[b].clone();
+                        sub.uprefix = rb_uprefix[b].clone();
                         sub.gbase = rb_gbase[b];
                         sub.uniq = rb_ord[b] * 1048576 + round * 16384;
                         sub.out.clear();
@@ -9908,18 +9908,18 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                         if keep_spliced {
                             rb_spliced[b] = spliced_body;
                         }
-                        rb_opt[b] = sub.out.copy();
-                        rb_opt_lines[b] = sub.interest.copy();
+                        rb_opt[b] = sub.out.clone();
+                        rb_opt_lines[b] = sub.interest.clone();
                         for ci in inl_before..sub.inl_names.len() {
                             d_b.push(b);
-                            d_cn.push(sub.inl_names[ci].copy());
-                            d_cb.push(sub.inl_bodies[ci].copy());
-                            d_cu.push(sub.inl_units[ci].copy());
+                            d_cn.push(sub.inl_names[ci].clone());
+                            d_cb.push(sub.inl_bodies[ci].clone());
+                            d_cu.push(sub.inl_units[ci].clone());
                         }
                         any_round = true;
                         any_replaced = true;
                     }
-                    used := sub.memo_used.replace([][]u8());
+                    used := types::replace(&mut sub.memo_used, [][]u8());
                     fncache::note_used(sub.memo_dir, &used);
                 }
                 mut wi := 0;
@@ -9941,8 +9941,8 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
             // Single-process path: reuse one `Body` so `pm_head` stays warm across bodies.
             mut sub := ir::new_body();
             sub.inl_head = []u64[0; 4096];
-            sub.memo_dir = o.memo_dir.copy();
-            sub.memo_id = o.memo_id.copy();
+            sub.memo_dir = o.memo_dir.clone();
+            sub.memo_id = o.memo_id.clone();
             sub.vregs = o.vregs;
             mut d_ir := []u8();
             mut d_syms := [][]u8();
@@ -9974,9 +9974,9 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                     &mut tr_cross, &mut tr_cross_known, &mut b_lines, &mut dummy_marks,
                     has_sites, 0, round, &mut def_flag
                 );
-                sub.name = rb_sym[b].copy();
-                sub.unit = rb_unit[b].copy();
-                sub.uprefix = rb_uprefix[b].copy();
+                sub.name = rb_sym[b].clone();
+                sub.unit = rb_unit[b].clone();
+                sub.uprefix = rb_uprefix[b].clone();
                 sub.gbase = rb_gbase[b];
                 sub.uniq = rb_ord[b] * 1048576 + round * 16384;
                 sub.out.clear();
@@ -9989,12 +9989,12 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                 if keep_spliced {
                     rb_spliced[b] = spliced_body;
                 }
-                rb_opt[b] = sub.out.copy();
-                rb_opt_lines[b] = sub.interest.copy();
+                rb_opt[b] = sub.out.clone();
+                rb_opt_lines[b] = sub.interest.clone();
                 for ci in inl_before..sub.inl_names.len() {
-                    new_cn.push(sub.inl_names[ci].copy());
-                    new_cb.push(sub.inl_bodies[ci].copy());
-                    new_cu.push(sub.inl_units[ci].copy());
+                    new_cn.push(sub.inl_names[ci].clone());
+                    new_cb.push(sub.inl_bodies[ci].clone());
+                    new_cu.push(sub.inl_units[ci].clone());
                 }
                 any_round = true;
                 any_replaced = true;
@@ -10002,7 +10002,7 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
             for ci in new_cn.len() {
                 targeted_merge_inl(&mut o, new_cn[ci], new_cb[ci], new_cu[ci]);
             }
-            used := sub.memo_used.replace([][]u8());
+            used := types::replace(&mut sub.memo_used, [][]u8());
             fncache::note_used(sub.memo_dir, &used);
         }
         for hi in hidden.len() {
@@ -10021,8 +10021,8 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
     // Patch `o.out` in one O(N) pass, jumping straight to `@function` openings via `find_byte('@')`
     // and updating `lines` incrementally (shifting untouched offsets and appending replaced bodies'
     // `sub.interest`) so the full output never has to be rescanned by `lines_of_interest`.
-    orig := o.out.replace([]u8());
-    old_lines := lines.replace([]u64());
+    orig := types::replace(&mut o.out, []u8());
+    old_lines := types::replace(&mut lines, []u64());
     m := orig.len();
     mut pend := 0;
     mut li := 0;
@@ -10152,7 +10152,7 @@ fn name_hash(s: &[u8], a: u64, e: u64) -> u64 {
 // caller's registers in a copy, so the copy keeps them in free scratch registers instead: a leaf's
 // copy holds nothing across a call, and the saves and restores around the body are not in it.
 const INLINE_COST: u64 = 48;
-fn inline_candidate(o: &mut ir::Body, s: &[u8], prologue: u64, chosen: &[]u64, zeroed: &[]u64, zkeep: &[]u64) {
+fn inline_candidate(o: &mut ir::Body, s: &[u8], prologue: u64, chosen: &[u64], zeroed: &[u64], zkeep: &[u64]) {
     if o.dyn_pairs.len() != 0 {
         return;
     }
@@ -10600,7 +10600,7 @@ fn inline_candidate(o: &mut ir::Body, s: &[u8], prologue: u64, chosen: &[]u64, z
     }
     // Filed under the body's symbol, from its `.type` line: the line after it is a statement's site
     // label (`.Lgs<n>:`) in a build with error locations, not the symbol's own label.
-    mut name := o.name.copy();
+    mut name := o.name.clone();
     if name.len() == 0 {
         na := o.ls[1];
         ne := o.le[1] - 1;
@@ -10608,7 +10608,7 @@ fn inline_candidate(o: &mut ir::Body, s: &[u8], prologue: u64, chosen: &[]u64, z
             name.push(s[na + x]);
         }
     }
-    unit := o.unit.copy();
+    unit := o.unit.clone();
     // Filed with its positions made absolute (the copy will stand in other functions); the copy as
     // written is what one_body remembers, since that one does not depend on where the function is.
     absolute := ir::absolute_positions(body, o.gbase);
@@ -10618,7 +10618,7 @@ fn inline_candidate(o: &mut ir::Body, s: &[u8], prologue: u64, chosen: &[]u64, z
 // Whether a line of the copy (after the prologue, live and reachable) names register `r`. A call
 // that does not return (a failed check's report) is handed its arguments by lines that name them,
 // so what else it could read is not counted.
-fn copy_names(o: &ir::Body, s: &[u8], prologue: u64, dead: &[]u64, r: u64) -> bool {
+fn copy_names(o: &ir::Body, s: &[u8], prologue: u64, dead: &[u64], r: u64) -> bool {
     for i in o.op.len() {
         if (prologue < i) && (o.del[i] == 0) && (dead[i] == 0) && (o.op[i] != 100) && (o.op[i] != 101) {
             mut m := ir::mask_of(o.k0[i], o.v0[i], o.m0[i]) | ir::mask_of(o.k1[i], o.v1[i], o.m1[i]);
@@ -10689,7 +10689,7 @@ fn rename_register(text: &[u8], from: &[u8], to: &[u8]) -> []u8 {
 // is live across it, so its copy may keep the call - a dispatcher like rt_alloc, which picks one of
 // two routines, is inlined as its test and the call it picks. The call is made at the caller's stack
 // pointer, which is aligned at a call site, and it clobbers only what the call it replaces did.
-fn tail_call(o: &ir::Body, i: u64, last: u64, dead: &[]u64) -> bool {
+fn tail_call(o: &ir::Body, i: u64, last: u64, dead: &[u64]) -> bool {
     mut j := i + 1;
     mut seen := 0;
     while j < last {
@@ -10770,14 +10770,14 @@ fn lines_of_interest(text: &[u8], from: u64, out: &mut []u64) {
 }
 // The lines of interest in what was written to `o.out` from `from` on, noted in `o.interest`.
 fn note_interest(o: &mut ir::Body, from: u64) {
-    mut noted := o.interest.replace([]u64());
+    mut noted := types::replace(&mut o.interest, []u64());
     lines_of_interest(o.out, from, &mut noted);
     o.interest = noted;
 }
 // Replaces `call NAME` lines for inlinable functions by their bodies with per-site labels.
 // Inlining rewrites the output, so the `--split` marker offsets recorded on the way through are
 // rewritten with it: markers are copied in stream order, and each one takes its new offset here.
-fn inline_calls(o: &mut ir::Body, split: u64, marks: &mut []u64, lines: &[]u64) {
+fn inline_calls(o: &mut ir::Body, split: u64, marks: &mut []u64, lines: &[u64]) {
     mut cross := [][]u8();
     mut cross_known := []u64[0; o.inl_names.len()];
     for _ in o.inl_names.len() {
@@ -10785,8 +10785,8 @@ fn inline_calls(o: &mut ir::Body, split: u64, marks: &mut []u64, lines: &[]u64) 
     }
     inline_calls_with_cross(&mut o, split, marks, lines, &mut cross, &mut cross_known);
 }
-fn inline_calls_with_cross(o: &mut ir::Body, split: u64, marks: &mut []u64, lines: &[]u64, cross: &mut [][]u8, cross_known: &mut []u64) {
-    text := o.out.replace([]u8());
+fn inline_calls_with_cross(o: &mut ir::Body, split: u64, marks: &mut []u64, lines: &[u64], cross: &mut [][]u8, cross_known: &mut []u64) {
+    text := types::replace(&mut o.out, []u8());
     n_text := text.len();
     mut modified := false;
     mut start := 0;
@@ -10840,9 +10840,9 @@ fn inline_calls_with_cross(o: &mut ir::Body, split: u64, marks: &mut []u64, line
                             o.out.append(text[pend..a]);
                             pend = start;
                             {
-                                mut body := o.inl_bodies[k - 1].copy();
+                                mut body := o.inl_bodies[k - 1].clone();
                                 if here == 0 {
-                                    body = cross[k - 1].copy();
+                                    body = cross[k - 1].clone();
                                 }
                                 expand_copy(&mut o, body, unit, uprefix, 1, &mut site, cross, cross_known);
                             }
@@ -10891,7 +10891,7 @@ fn inline_calls_with_cross(o: &mut ir::Body, split: u64, marks: &mut []u64, line
                         ir::put(&mut counts, cur, site);
                     }
                     if slot == seen.len() {
-                        seen.push(fresh_prefix.copy());
+                        seen.push(fresh_prefix.clone());
                         counts.push(0);
                     }
                     cur = slot;
@@ -10995,7 +10995,7 @@ fn export_form(body: &[u8]) -> []u8 {
                 continue;
             }
             if (i - a > 3) && (body[a] == 46) && (body[a + 1] == 76) && (body[i - 1] == 58) {
-                defined.push(body[a..i - 1].copy());
+                defined.push(body[a..i - 1].to_vec());
             }
             out.append(body[a..i + 1]);
         }
@@ -11040,7 +11040,7 @@ fn import_bodies(o: &mut ir::Body, shared: &Shared) {
             }
         }
         if !mine {
-            inl_file(&mut o, shared.names[i].copy(), shared.bodies[i].copy(), copy_text("runtime"));
+            inl_file(&mut o, shared.names[i].clone(), shared.bodies[i].clone(), copy_text("runtime"));
         }
     }
 }
@@ -11053,7 +11053,7 @@ fn export_bodies(o: &ir::Body, own: u64, imported_end: u64, shared: &mut Shared)
             if crossing_unit(o.inl_units[k]) {
                 form := export_form(o.inl_bodies[k]);
                 if form.len() != 0 {
-                    shared.names.push(o.inl_names[k].copy());
+                    shared.names.push(o.inl_names[k].clone());
                     shared.bodies.push(form);
                 }
             }
@@ -11071,7 +11071,7 @@ fn expand_copy(o: &mut ir::Body, body: &[u8], unit: &[u8], uprefix: &[u8], depth
     if depth >= COPY_DEPTH {
         return;
     }
-    t := o.out[mark..o.out.len()].copy();
+    t := o.out[mark..o.out.len()].to_vec();
     // Only when the copy keeps a call that is a candidate itself.
     mut any := false;
     mut start := 0;
@@ -11101,9 +11101,9 @@ fn expand_copy(o: &mut ir::Body, body: &[u8], unit: &[u8], uprefix: &[u8], depth
             k := copy_index(&o, t, a + 5, i, unit, &mut cross, &mut known);
             if k != 0 {
                 site.* = site.* + 1;
-                mut inner := o.inl_bodies[k - 1].copy();
+                mut inner := o.inl_bodies[k - 1].clone();
                 if !same_text(o.inl_units[k - 1], unit) && (unit.len() != 0) {
-                    inner = cross[k - 1].copy();
+                    inner = cross[k - 1].clone();
                 }
                 expand_copy(&mut o, inner, unit, uprefix, depth + 1, site, cross, known);
                 continue;
@@ -11137,7 +11137,7 @@ fn copy_index(o: &ir::Body, t: &[u8], a: u64, e: u64, unit: &[u8], cross: &mut [
 // one body, and the unit prefix keeps a body label without a prefix of its own (`.Lret`) apart from
 // the same label minted by another unit of the same file.
 fn emit_body(o: &mut ir::Body, k: u64, site: u64, prefix: &[u8]) {
-    body := o.inl_bodies[k].copy();
+    body := o.inl_bodies[k].clone();
     emit_text(&mut o, body, site, prefix);
 }
 fn emit_text(o: &mut ir::Body, body: &[u8], site: u64, prefix: &[u8]) {
@@ -11253,7 +11253,7 @@ fn compact(o: &mut ir::Body, s: &[u8], prologue: u64, ns: u64) -> u64 {
         }
     }
     // Where each slot went, for text emitted after compact that names one (item 6's loop-entry load).
-    o.slotmap = map.copy();
+    o.slotmap = map.clone();
     // A small frame is cleared with direct stores instead of `rep stosq` (leaq/movq/xorl/rep).
     words := (used * 8 + 15) / 16 * 16 / 8;
     o.zline = 0;
@@ -11306,7 +11306,7 @@ fn compact(o: &mut ir::Body, s: &[u8], prologue: u64, ns: u64) -> u64 {
     }
     return (used * 8 + 15) / 16 * 16;
 }
-pub fn optimize(s: &[u8], facts: &llvm::Facts, want_ir: u64, ir_text: &mut []u8, call_syms: &mut [][]u8, call_counts: &mut []u64, memo_dir: &[u8], memo_id: &[u8], starts: &[]u64, known: &ir::Known, shared: &mut Shared) -> []u8 {
+pub fn optimize(s: &[u8], facts: &llvm::Facts, want_ir: u64, ir_text: &mut []u8, call_syms: &mut [][]u8, call_counts: &mut []u64, memo_dir: &[u8], memo_id: &[u8], starts: &[u64], known: &ir::Known, shared: &mut Shared) -> []u8 {
     mut marks := []u64();
     mut names := [][]u8();
     return optimize_parts(s, 0, &mut marks, &mut names, facts, want_ir, ir_text, call_syms, call_counts, memo_dir, memo_id, starts, known, shared);
@@ -11317,7 +11317,7 @@ pub fn optimize(s: &[u8], facts: &llvm::Facts, want_ir: u64, ir_text: &mut []u8,
 // `starts`: where the emitter wrote the lines the cut planning reads (plan_from) - a body's `.type`
 // line, a part's marker, a function's `.gbase` - so it does not scan the stream for them. Possibly
 // stale (the emitter takes text back on a retry) and in no particular order; empty means scan.
-pub fn optimize_parts(s: &[u8], split: u64, marks: &mut []u64, names: &mut [][]u8, facts: &llvm::Facts, want_ir: u64, ir_text: &mut []u8, call_syms: &mut [][]u8, call_counts: &mut []u64, memo_dir: &[u8], memo_id: &[u8], starts: &[]u64, known: &ir::Known, shared: &mut Shared) -> []u8 {
+pub fn optimize_parts(s: &[u8], split: u64, marks: &mut []u64, names: &mut [][]u8, facts: &llvm::Facts, want_ir: u64, ir_text: &mut []u8, call_syms: &mut [][]u8, call_counts: &mut []u64, memo_dir: &[u8], memo_id: &[u8], starts: &[u64], known: &ir::Known, shared: &mut Shared) -> []u8 {
     want := host::env("GRAIL_OPT_ROUNDS");
     mut rounds: u64 = 4;
     if (want.len() == 1) && (48 < want[0]) && (want[0] < 58) {
@@ -11327,9 +11327,9 @@ pub fn optimize_parts(s: &[u8], split: u64, marks: &mut []u64, names: &mut [][]u
     ix := ir::index_facts(facts);
     mut o := ir::new_body();
     o.inl_head = []u64[0; 4096];
-    o.memo_dir = memo_dir.copy();
+    o.memo_dir = memo_dir.to_vec();
     o.known = known_checked(s, known);
-    o.memo_id = memo_id.copy();
+    o.memo_id = memo_id.to_vec();
     o.vregs = shared.vregs;
     // A stream of any size is cut where one function ends and the next begins, and the pieces are
     // optimised by forked copies of this process: every body's work depends only on its own lines
@@ -11359,10 +11359,10 @@ pub fn optimize_parts(s: &[u8], split: u64, marks: &mut []u64, names: &mut [][]u
     mut lines := []u64();
     if parallel {
         rest = cuts[cuts.len() - 1].at;
-        lines = o.table.replace([]u64());
+        lines = types::replace(&mut o.table, []u64());
     } else {
         rest = run_range(&mut o, s, 0, s.len(), split, marks, names, facts, &ix, want_ir, ir_text, call_syms, call_counts);
-        lines = o.interest.replace([]u64());
+        lines = types::replace(&mut o.interest, []u64());
     }
     tail := o.out.len();
     o.out.append(s[rest..s.len()]);
@@ -11380,7 +11380,7 @@ pub fn optimize_parts(s: &[u8], split: u64, marks: &mut []u64, names: &mut [][]u
     }
     export_bodies(&o, own, imported_end, &mut shared);
     jobs::phase("optimiser-inline");
-    return o.out.replace([]u8());
+    return types::replace(&mut o.out, []u8());
 }
 // Where a piece of the stream starts, and what the optimiser knows on arriving there: the unit it is
 // in and how many functions each unit has had.
@@ -11398,16 +11398,16 @@ struct Cut {
 fn cut_here(p: &ir::Body, at: u64) -> Cut {
     mut units := [][]u8();
     for i in p.uniq_units.len() {
-        units.push(p.uniq_units[i].copy());
+        units.push(p.uniq_units[i].clone());
     }
     return Cut {
         at: at,
-        unit: p.unit.copy(),
-        uprefix: p.uprefix.copy(),
+        unit: p.unit.clone(),
+        uprefix: p.uprefix.clone(),
         marked: p.marked,
         index: p.uniq_index,
         units: units,
-        counts: p.uniq_next.copy(),
+        counts: p.uniq_next.clone(),
         plain: p.uniq_plain,
         gbase: p.gbase
     };
@@ -11499,7 +11499,7 @@ fn plan(s: &[u8], jobs: u64) -> []Cut {
 // so a note can be stale or repeated - and they are read in stream order. Cuts are made only at a
 // body's opening line, which is outside every body; the output does not depend on where the cuts
 // fall (ir::function_begin), only on the state they carry.
-fn plan_from(s: &[u8], starts: &[]u64, jobs: u64) -> []Cut {
+fn plan_from(s: &[u8], starts: &[u64], jobs: u64) -> []Cut {
     mut p := ir::new_body();
     mut cuts := []Cut();
     cuts.push(cut_here(&p, 0));
@@ -11507,7 +11507,7 @@ fn plan_from(s: &[u8], starts: &[]u64, jobs: u64) -> []Cut {
         return cuts;
     }
     // In order, once each: the notes are written in order except where text was taken back.
-    mut at := starts.copy();
+    mut at := starts.to_vec();
     mut i := 1;
     while i < at.len() {
         v := at[i];
@@ -11584,15 +11584,15 @@ fn known_checked(s: &[u8], known: &ir::Known) -> ir::Known {
         }
         out.open.push(a);
         out.end.push(e);
-        out.key.push(known.key[k].copy());
+        out.key.push(known.key[k].clone());
         last = e;
     }
     return out;
 }
-fn copy_texts(v: &[][]u8) -> [][]u8 {
+fn copy_texts(v: &[[]u8]) -> [][]u8 {
     mut out := [][]u8();
     for i in v.len() {
-        out.push(v[i].copy());
+        out.push(v[i].clone());
     }
     return out;
 }
@@ -11635,14 +11635,14 @@ fn run_range(o: &mut ir::Body, s: &[u8], lo: u64, hi: u64, split: u64, marks: &m
         }
         o.name = ir::type_symbol(s, a, ae);
         ir::function_begin(&mut o);
-        key := o.known.key[k].copy();
+        key := o.known.key[k].clone();
         one_body(&mut o, s, a, e, true, key, facts, ix, want_ir, ir_text, call_syms, call_counts);
         cursor = e;
         k += 1;
     }
     done := scan_range(&mut o, s, cursor, hi, split, marks, names, facts, ix, want_ir, ir_text, call_syms, call_counts);
     // What this piece used, once (the store's GC reads it).
-    used := o.memo_used.replace([][]u8());
+    used := types::replace(&mut o.memo_used, [][]u8());
     fncache::note_used(o.memo_dir, &used);
     return done;
 }
@@ -11671,7 +11671,7 @@ fn scan_range(o: &mut ir::Body, s: &[u8], lo: u64, hi: u64, split: u64, marks: &
                     if ir::marker(&mut o, s, a, e) != 0 {
                         if split != 0 {
                             marks.push(o.out.len());
-                            names.push(o.unit.copy());
+                            names.push(o.unit.clone());
                         }
                     } else {
                         ir::gbase_line(&mut o, s, a, e);
@@ -11732,7 +11732,7 @@ fn one_body(o: &mut ir::Body, s: &[u8], from: u64, to: u64, whole: bool, unit_ke
         }
         h1 := keyed.hash64(1) ^ meta.hash64(3);
         h2 := keyed.hash64(2) ^ meta.hash64(4);
-        file = o.memo_dir.copy();
+        file = o.memo_dir.clone();
         file.append("/opt-");
         hex_word(&mut file, h1);
         hex_word(&mut file, h2);
@@ -11762,7 +11762,7 @@ fn one_body(o: &mut ir::Body, s: &[u8], from: u64, to: u64, whole: bool, unit_ke
                     for _ in lines {
                         o.interest.push(base + take_word(kept, &mut at));
                     }
-                    call_syms.push(o.name.copy());
+                    call_syms.push(o.name.clone());
                     call_counts.push(count);
                     o.memo_used.push(memo_name(file));
                     return;
@@ -11824,7 +11824,7 @@ fn verify_memo(unit_key: &[u8]) -> bool {
     return (unit_key.len() != 0) && (host::env("GRAIL_MEMO_VERIFY").len() != 0);
 }
 fn copy_text(text: &[u8]) -> []u8 {
-    return text.copy();
+    return text.to_vec();
 }
 fn hex_word(out: &mut []u8, n: u64) {
     mut shift := 64;
@@ -11881,7 +11881,7 @@ fn inl_file(o: &mut ir::Body, name: []u8, body: []u8, unit: []u8) {
 // text, the unit markers it kept, the inlinable bodies it found, the typed IR and the call counts.
 // This process reads the pipes in order, which is the order one process would have produced.
 // False when the platform cannot fork: the caller then does the work itself.
-fn run_forked(o: &mut ir::Body, s: &[u8], cuts: &[]Cut, split: u64, marks: &mut []u64, names: &mut [][]u8, facts: &llvm::Facts, ix: &ir::FactIndex, want_ir: u64, ir_text: &mut []u8, call_syms: &mut [][]u8, call_counts: &mut []u64, js: &mut jobs::Jobs) -> bool {
+fn run_forked(o: &mut ir::Body, s: &[u8], cuts: &[Cut], split: u64, marks: &mut []u64, names: &mut [][]u8, facts: &llvm::Facts, ix: &ir::FactIndex, want_ir: u64, ir_text: &mut []u8, call_syms: &mut [][]u8, call_counts: &mut []u64, js: &mut jobs::Jobs) -> bool {
     pieces := cuts.len() - 1;
     mut readers := []u64();
     mut children := []u64();
@@ -11896,19 +11896,19 @@ fn run_forked(o: &mut ir::Body, s: &[u8], cuts: &[]Cut, split: u64, marks: &mut 
             mut w := ir::new_body();
             w.inl_head = []u64[0; 4096];
             cut := &cuts[k];
-            w.unit = cut.unit.copy();
-            w.uprefix = cut.uprefix.copy();
+            w.unit = cut.unit.clone();
+            w.uprefix = cut.uprefix.clone();
             w.marked = cut.marked;
             w.uniq_index = cut.index;
             for i in cut.units.len() {
-                w.uniq_units.push(cut.units[i].copy());
+                w.uniq_units.push(cut.units[i].clone());
             }
-            w.uniq_next = cut.counts.copy();
+            w.uniq_next = cut.counts.clone();
             w.uniq_plain = cut.plain;
             w.gbase = cut.gbase;
-            w.memo_dir = o.memo_dir.copy();
-            w.known = ir::Known { open: o.known.open.copy(), end: o.known.end.copy(), key: copy_texts(&o.known.key) };
-            w.memo_id = o.memo_id.copy();
+            w.memo_dir = o.memo_dir.clone();
+            w.known = ir::Known { open: o.known.open.clone(), end: o.known.end.clone(), key: copy_texts(&o.known.key) };
+            w.memo_id = o.memo_id.clone();
             w.vregs = o.vregs;
             mut wmarks := []u64();
             mut wnames := [][]u8();
@@ -11917,7 +11917,7 @@ fn run_forked(o: &mut ir::Body, s: &[u8], cuts: &[]Cut, split: u64, marks: &mut 
             mut wcounts := []u64();
             run_range(&mut w, s, cut.at, cuts[k + 1].at, split, &mut wmarks, &mut wnames, facts, ix, want_ir, &mut wir, &mut wsyms, &mut wcounts);
             mut packed := []u8();
-            wlines := w.interest.replace([]u64());
+            wlines := types::replace(&mut w.interest, []u64());
             put_word(&mut packed, w.marked);
             put_text(&mut packed, w.out);
             put_word(&mut packed, wlines.len());

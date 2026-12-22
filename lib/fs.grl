@@ -40,7 +40,7 @@ impl Error {
 }
 
 fn failed(path: &[u8], code: u64) -> Error {
-    Error { path: path.copy(), kind: io::from_errno(code) }
+    Error { path: path.to_vec(), kind: io::from_errno(code) }
 }
 // The descriptor a host open answered, or the failure it carries.
 fn opened(path: &[u8], answer: u64) -> Error!u64 {
@@ -53,13 +53,13 @@ fn opened(path: &[u8], answer: u64) -> Error!u64 {
 // (`Cancelled` or `TimedOut`) or an OS error (`EISDIR`, `EIO`, `EBADF`, `ENOSPC`, etc.).
 fn last_io_error(path: &[u8]) -> Error? {
     kind := io::last_error()?;
-    Some(Error { path: path.copy(), kind })
+    Some(Error { path: path.to_vec(), kind })
 }
 fn invalid_utf8(path: &[u8], at: u64) -> Error {
-    Error { path: path.copy(), kind: io::Error::InvalidUtf8(at) }
+    Error { path: path.to_vec(), kind: io::Error::InvalidUtf8(at) }
 }
 fn moved_path(path: &[u8]) -> Error {
-    Error { path: path.copy(), kind: io::Error::Other(0) }
+    Error { path: path.to_vec(), kind: io::Error::Other(0) }
 }
 
 // ---- kinds and metadata ------------------------------------------------------------------------
@@ -214,11 +214,11 @@ pub struct Path {
 
 // A path from any byte view.
 pub fn path(bytes: &[u8]) -> Path {
-    Path { bytes: bytes.copy() }
+    Path { bytes: bytes.to_vec() }
 }
 // A path from owned string text.
 pub fn path_of(text: string) -> Path {
-    Path { bytes: text.copy() }
+    Path { bytes: text.bytes().to_vec() }
 }
 
 impl Path {
@@ -228,7 +228,7 @@ impl Path {
     }
     // The path as owned bytes, for a call that keeps or modifies them.
     pub fn to_bytes(&self) -> []u8 {
-        self.bytes.copy()
+        self.bytes.clone()
     }
     // The path as text, with U+FFFD where its bytes are not UTF-8.
     pub fn show(&self) -> string {
@@ -265,13 +265,13 @@ impl Path {
     // `other` replaces the base, as `Path::join` does in Rust.
     pub fn join(&self, other: &[u8]) -> Path {
         if other.len() == 0 {
-            return Path { bytes: self.bytes.copy() };
+            return Path { bytes: self.bytes.clone() };
         }
-        other_path := Path { bytes: other.copy() };
+        other_path := Path { bytes: other.to_vec() };
         if other_path.is_absolute() {
             return other_path;
         }
-        mut out := self.bytes.copy();
+        mut out := self.bytes.clone();
         if out.len() != 0 {
             last := out[out.len() - 1];
             if (last != 47) && (last != 92) {
@@ -528,7 +528,7 @@ fn is_dot_dot(part: &[u8]) -> bool {
 
 // `dir` and `name` with exactly one separator between them.
 fn joined(dir: &[u8], name: &[u8]) -> []u8 {
-    mut out := dir.copy();
+    mut out := dir.to_vec();
     n := out.len();
     mut needs := true;
     if n != 0 {
@@ -618,7 +618,7 @@ pub fn write(path: &[u8], data: &[u8]) -> Error!() {
 // the same directory so the rename stays on one file system. It is created O_EXCL (`create_new`),
 // so two writers can never share one.
 fn temporary_name(path: &[u8]) -> []u8 {
-    mut out := path.copy();
+    mut out := path.to_vec();
     suffix := f".tmp.{host::random_u64()}";
     for b in &suffix {
         out.push(b);
@@ -629,7 +629,7 @@ fn temporary_name(path: &[u8]) -> []u8 {
 // `path` created for writing; `AlreadyExists` when anything is there (O_EXCL).
 fn create_new(path: &[u8]) -> Error!File {
     fd := opened(path, host::open(path, 3))?;
-    File { fd, path: path.copy() }
+    File { fd, path: path.to_vec() }
 }
 
 // Syncs the directory holding `target`, which is what makes a rename into it durable. A file system
@@ -677,7 +677,7 @@ pub fn write_atomic(path: &[u8], data: &[u8]) -> Error!() {
 // An open file, from `open` or `create`. Every normal path must pass it on or consume it with
 // `close` (E6202). A trap skips cleanup, even `defer`. To recover from a worker trap, keep the
 // file in the parent and lend it to the worker, or close it before the work that can trap.
-pub struct File: linear {
+pub $linear struct File {
     fd: u64,
     path: []u8
 }
@@ -685,12 +685,12 @@ pub struct File: linear {
 // `path` opened for reading.
 pub fn open(path: &[u8]) -> Error!File {
     fd := opened(path, host::open(path, 0))?;
-    File { fd, path: path.copy() }
+    File { fd, path: path.to_vec() }
 }
 // `path` opened for writing, created when missing and truncated when present.
 pub fn create(path: &[u8]) -> Error!File {
     fd := opened(path, host::open(path, 1))?;
-    File { fd, path: path.copy() }
+    File { fd, path: path.to_vec() }
 }
 
 impl File {
@@ -758,7 +758,7 @@ impl File {
             if Some(e) := last_io_error(self.path) {
                 return e;
             }
-            return Error { path: self.path.copy(), kind: io::Error::ShortWrite(written) };
+            return Error { path: self.path.clone(), kind: io::Error::ShortWrite(written) };
         }
         ()
     }
@@ -812,7 +812,7 @@ fn bytes_less(x: &[u8], y: &[u8]) -> bool {
 }
 
 // The entries of `names` in byte order, as new vectors.
-fn sorted_names(names: &[][]u8) -> [][]u8 {
+fn sorted_names(names: &[[]u8]) -> [][]u8 {
     n := names.len();
     mut used := []u64();
     mut i := 0;
@@ -835,7 +835,7 @@ fn sorted_names(names: &[][]u8) -> [][]u8 {
             }
             j = j + 1;
         }
-        out.push(names[best].copy());
+        out.push(names[best].clone());
         used[best] = 1;
         k = k + 1;
     }
@@ -881,7 +881,7 @@ impl WalkEntry {
         self.path[..]
     }
     pub fn to_path(&self) -> []u8 {
-        self.path.copy()
+        self.path.clone()
     }
     pub fn kind(&self) -> Kind {
         kind_of(self.code)
@@ -973,7 +973,7 @@ fn walk_into(
         md := symlink_metadata(child)?;
         is_dir := md.is_dir();
         is_link := md.is_symlink();
-        out.push(WalkEntry { path: child.copy(), code: md.code, depth: depth });
+        out.push(WalkEntry { path: child.clone(), code: md.code, depth: depth });
         if is_dir {
             descent(out, child, &md, depth, options, ancestors)?;
         }

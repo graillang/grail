@@ -130,7 +130,7 @@ pub fn is_owned_wrapper(k: u64) -> bool {
         || (k == TY_ARENA_BOX);
 }
 
-// Wrappers that carry lifetimes/regions in their referent or element (`&T`, `&[T]`, `T[]`, `^T`,
+// Wrappers that carry lifetimes/regions in their referent or element (`&T`, `&[T]`, `[]T`, `Box<T>`,
 // `[N]T`, `distinct`, `Mutex`, `Scope`, `Task`, `Job`, `Box`, `UnsafeCell`, `&out T`, `^a T`, etc.).
 pub fn is_region_wrapper(k: u64) -> bool {
     return is_owned_wrapper(k)
@@ -187,7 +187,7 @@ pub const VISIT_ALL: u64 = 255;
 // Single canonical structural child enumerator for any interned `Ty`.
 // Note: for `TY_NAMED` (`k == 8`), instantiated struct/enum fields are expanded by the caller
 // (which owns the declaration table); `VISIT_NAMED_ARGS` includes `ty.args` directly.
-pub fn visit_children(k: u64, arg: u64, env: u64, args: &[]u64, flags: u64) -> []u64 {
+pub fn visit_children(k: u64, arg: u64, env: u64, args: &[u64], flags: u64) -> []u64 {
     mut out := []u64();
     if is_owned_wrapper(k) {
         if ((flags & VISIT_OWNED) != 0) && is_type_id(arg) {
@@ -269,7 +269,7 @@ pub fn visit_children(k: u64, arg: u64, env: u64, args: &[]u64, flags: u64) -> [
 
 // Niche kinds:
 //   0 = none
-//   1 = non-null pointer (`&T`, `&mut T`, `^T`, `^a T`, `&[T]` ptr, `&str` ptr, `&dyn T` ptr): 0 is niche
+//   1 = non-null pointer (`&T`, `&mut T`, `Box<T>`, `&[T]` ptr, `&str` ptr, `&dyn T` ptr): 0 is niche
 //   2 = bool (valid 0..1; 2..255 are niches)
 //   3 = char (valid 0..=0x10FFFF; 0x110000+ are niches)
 //   4 = enum tag (valid 0..n_variants-1; n_variants..max are niches)
@@ -326,12 +326,12 @@ pub fn niche_of_kind(k: u64) -> u64 {
 // - Native non-`@c` structs: reorders fields by descending alignment (stable within equal alignment)
 //   to eliminate interior padding while keeping every field naturally aligned.
 pub fn compute_struct_layout(
-    sizes: &[]u64,
-    aligns: &[]u64,
-    niche_kinds: &[]u64,
-    niche_offsets: &[]u64,
-    niche_maxes: &[]u64,
-    unsafe_cells: &[]u8,
+    sizes: &[u64],
+    aligns: &[u64],
+    niche_kinds: &[u64],
+    niche_offsets: &[u64],
+    niche_maxes: &[u64],
+    unsafe_cells: &[u8],
     packed: bool,
     c_layout: bool,
     align_override: u64
@@ -413,14 +413,14 @@ pub fn compute_struct_layout(
 }
 
 // Compute compact enum/Option layout with tag sizing (1/2/4 bytes) and single-payload niche
-// optimization (e.g., `Option<&T>` = 8B, `Option<^T>` = 8B, `Option<bool>` = 1B, `Option<char>` = 4B).
+// optimization (e.g., `Option<&T>` = 8B, `Option<Box<T>>` = 8B, `Option<bool>` = 1B, `Option<char>` = 4B).
 pub fn compute_enum_layout(
     n_variants: u64,
-    payload_sizes: &[]u64,
-    payload_aligns: &[]u64,
-    payload_niche_kinds: &[]u64,
-    payload_niche_offsets: &[]u64,
-    payload_niche_maxes: &[]u64,
+    payload_sizes: &[u64],
+    payload_aligns: &[u64],
+    payload_niche_kinds: &[u64],
+    payload_niche_offsets: &[u64],
+    payload_niche_maxes: &[u64],
     has_unsafe_cell: bool
 ) -> Layout {
     if n_variants == 0 {
@@ -534,4 +534,15 @@ pub fn compute_enum_layout(
         niche_valid_max: n_variants - 1,
         has_unsafe_cell: has_unsafe_cell
     };
+}
+
+// Moves `val` into `dst` and returns the previous value without copying, dropping, or allocating.
+// Mirrors `mem::replace` for compiler modules (which compile without linking `lib/mem.grl`).
+pub fn replace<a, $linear T>(dst: &a mut T, val: T) -> T {
+    unsafe {
+        p := dst.mut_ptr();
+        old := p.read();
+        p.write(val);
+        old
+    }
 }
