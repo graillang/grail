@@ -356,6 +356,34 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
         out: '7',
         mutOnly: false,
       },
+      {
+        id: 'ref_dyn',
+        pre: 'interface Show { fn val(&self) -> u64; }\nstruct Num { n: u64 }\nimpl Show for Num { fn val(&self) -> u64 { self.n } }',
+        setup: 'x := Num { n: 7 }; d_in: &dyn Show = &x;',
+        expr: 'd_in',
+        ty: '&dyn Show',
+        tyParen: '(&dyn Show)',
+        tyOpt: '(&dyn Show)?',
+        tyA: '&a dyn Show',
+        tyAParen: '(&a dyn Show)',
+        read: 'v.val()',
+        out: '7',
+        mutOnly: false,
+      },
+      {
+        id: 'mut_ref_dyn',
+        pre: 'interface MutShow { fn bump(&mut self, by: u64) -> u64; }\nstruct Num { n: u64 }\nimpl MutShow for Num { fn bump(&mut self, by: u64) -> u64 { self.n = self.n + by; self.n } }',
+        setup: 'mut x := Num { n: 6 }; d_in: &mut dyn MutShow = &mut x;',
+        expr: 'd_in',
+        ty: '&mut dyn MutShow',
+        tyParen: '(&mut dyn MutShow)',
+        tyOpt: '(&mut dyn MutShow)?',
+        tyA: '&a mut dyn MutShow',
+        tyAParen: '(&a mut dyn MutShow)',
+        read: 'v.bump(1)',
+        out: '7',
+        mutOnly: true,
+      },
     ];
     for (const b of bTypes) {
       const p = b.pre ? `${b.pre}\n` : '';
@@ -373,7 +401,8 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
       add(T, `b_${b.id}_tuple`, `${p}fn main() { ${b.setup} (v, _n) := (${b.expr}, 1u64); println(f"{${b.read}}"); }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_result_ok`, `${p}$derive(Error) struct E {}\nfn f<a>(v: ${b.tyA}) -> E!${b.tyA} { v }\nfn main() { ${b.setup} v := f(${b.expr}).expect("e"); println(f"{${b.read}}"); }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_enum_payload`, `${p}enum E<a> { A(${b.tyA}), B }\nfn main() { ${b.setup} e := E::A(${b.expr}); match e { .A(v) => println(f"{${b.read}}"), .B => println("0") } }`, { expect: 'ok', stdout: b.out });
-      add(T, `b_${b.id}_closure_cap`, `${p}fn call(f: Fn() -> u64) -> u64 { f() }\nfn main() { ${b.setup} v := ${b.expr}; println(f"{call([move v] || ${b.read})}"); }`, { expect: 'ok', stdout: b.out });
+      const capFn = b.mutOnly ? 'FnMut() -> u64' : 'Fn() -> u64';
+      add(T, `b_${b.id}_closure_cap`, `${p}fn call(mut f: ${capFn}) -> u64 { f() }\nfn main() { ${b.setup} v := ${b.expr}; println(f"{call([move v] || ${b.read})}"); }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_generic_arg`, `${p}fn id<T>(x: T) -> T { x }\nfn main() { ${b.setup} v := id(${b.expr}); println(f"{${b.read}}"); }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_box`, `${p}fn main() { ${b.setup} b := ^(${b.expr}); v := b.*; println(f"{${b.read}}"); }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_escape_refused`, `${p}fn f() -> ${b.ty} { ${b.setup} ${b.expr} }\nfn main() { _ := f(); }`, { expect: 'refused', reason: 'returning a borrow of a local must be refused' });
@@ -381,6 +410,46 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
     // Also explicitly test View<_> elision syntax
     add(T, 'b_view_elided_underscore_local', `struct View<a> { d: &a [u64] }\nfn main() { xs := [7u64, 8u64]; v: View<_> = View { d: &xs[..] }; println(f"{v.d[0]}"); }`, { expect: 'ok', stdout: '7' });
     add(T, 'b_view_elided_underscore_param', `struct View<a> { d: &a [u64] }\nfn f(v: View<_>) -> u64 { v.d[0] }\nfn main() { xs := [7u64, 8u64]; println(f"{f(View { d: &xs[..] })}"); }`, { expect: 'ok', stdout: '7' });
+
+    // P1.7: Returning &a dyn I and &a mut dyn I across function boundaries inside every wrapper,
+    // with aggressive stack clobbering between return and dispatch (catches dangling stack DynPair).
+    const dynPre = [
+      'interface Show { fn val(&self) -> u64; }',
+      'interface MutShow { fn bump(&mut self, by: u64) -> u64; }',
+      'struct A { n: u64 }',
+      'impl Show for A { fn val(&self) -> u64 { self.n } }',
+      'impl MutShow for A { fn bump(&mut self, by: u64) -> u64 { self.n = self.n + by; self.n } }',
+      'struct B { k: u64, m: u64 }',
+      'impl Show for B { fn val(&self) -> u64 { self.k * 10 + self.m } }',
+      'struct Bad { code: u64 }',
+      'struct Wrap<a> { d: &a dyn Show }',
+      '$copy struct CopyWrap<a> { d: &a dyn Show }',
+      'struct Pair<a> { d1: &a dyn Show, d2: &a dyn Show }',
+      'enum Choice<a> { Hit(&a dyn Show), Empty }',
+      'fn clobber(depth: u64) -> u64 { mut buf := [0xdeadbeefcafebabe; 16]; if depth == 0 { return buf[0] ^ buf[15]; } return clobber(depth - 1) ^ buf[depth % 16]; }',
+    ].join('\n');
+    add(T, 'p17_dyn_ret_opt_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> (&a dyn Show)? { Some(x) }\nfn main() { a := A { n: 7 }; o := mk(&a); _ := clobber(10); if Some(d) := o { println(f"{d.val()}"); } }`, { expect: 'ok', stdout: '7' });
+    add(T, 'p17_dyn_ret_res_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Bad!(&a dyn Show) { x }\nfn main() { b := B { k: 3, m: 4 }; r := mk(&b); _ := clobber(10); match r { d: &dyn Show => println(f"{d.val()}"), _: Bad => println("0") } }`, { expect: 'ok', stdout: '34' });
+    add(T, 'p17_dyn_ret_err_any_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> !(&a dyn Show) { x }\nfn main() { a := A { n: 7 }; r := mk(&a); _ := clobber(10); match r { d: &dyn Show => println(f"{d.val()}"), Err(_) => println("0") } }`, { expect: 'ok', stdout: '7' });
+    add(T, 'p17_dyn_ret_tup_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> (&a dyn Show, &a dyn Show) { (x, y) }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; tp := mk(&a, &b); _ := clobber(10); println(f"{tp.0.val() + tp.1.val()}"); }`, { expect: 'ok', stdout: '41' });
+    add(T, 'p17_dyn_ret_struct_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Wrap<a> { Wrap { d: x } }\nfn main() { a := A { n: 7 }; w := mk(&a); _ := clobber(10); println(f"{w.d.val()}"); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'p17_dyn_ret_copy_struct_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> CopyWrap<a> { CopyWrap { d: x } }\nfn main() { a := A { n: 7 }; cw := mk(&a); cw2 := cw; _ := clobber(10); println(f"{cw.d.val() + cw2.d.val()}"); }`, { expect: 'ok', stdout: '14' });
+    add(T, 'p17_dyn_ret_enum_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Choice<a> { Choice::Hit(x) }\nfn main() { b := B { k: 3, m: 4 }; ch := mk(&b); _ := clobber(10); match ch { Choice::Hit(d) => println(f"{d.val()}"), Choice::Empty => println("0") } }`, { expect: 'ok', stdout: '34' });
+    add(T, 'p17_dyn_ret_nested_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Bad!(((&a dyn Show, u64))?) { Some((x, 42)) }\nfn main() { a := A { n: 7 }; r := mk(&a); _ := clobber(10); match r { o: ((&dyn Show, u64))? => { if Some(p) := o { println(f"{p.0.val() + p.1}"); } }, _: Bad => println("0") } }`, { expect: 'ok', stdout: '49' });
+    add(T, 'p17_dyn_ret_vec_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> []&a dyn Show { mut v := []&a dyn Show(); v.push(x); v.push(y); v }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; v := mk(&a, &b); _ := clobber(10); println(f"{v[0].val() + v[1].val()}"); }`, { expect: 'ok', stdout: '41' });
+    add(T, 'p17_dyn_ret_arr_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> [2]&a dyn Show { [x, y] }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; ar := mk(&a, &b); _ := clobber(10); println(f"{ar[0].val() + ar[1].val()}"); }`, { expect: 'ok', stdout: '41' });
+    add(T, 'p17_dyn_ret_map_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> [string: &a dyn Show] { mut m := [string: &a dyn Show](); m.insert("a".to_string(), x); m.insert("b".to_string(), y); m }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; m := mk(&a, &b); _ := clobber(10); if Some(d) := m.get("b") { println(f"{d.val()}"); } }`, { expect: 'ok', stdout: '34' });
+    add(T, 'p17_dyn_ret_closure_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> ^Fn<a>() -> u64 { [copy x] || x.val() }\nfn main() { b := B { k: 3, m: 4 }; f := mk(&b); _ := clobber(10); println(f"{f()}"); }`, { expect: 'ok', stdout: '34' });
+    add(T, 'p17_dyn_ret_mut_opt_clobber', `${dynPre}\nfn mk<a>(x: &a mut dyn MutShow) -> (&a mut dyn MutShow)? { Some(x) }\nfn main() { mut a := A { n: 10 }; o := mk(&mut a); _ := clobber(10); if Some(d) := o { println(f"{d.bump(5)}"); } }`, { expect: 'ok', stdout: '15' });
+    add(T, 'p17_dyn_ret_mut_res_clobber', `${dynPre}\nfn mk<a>(x: &a mut dyn MutShow) -> Bad!(&a mut dyn MutShow) { x }\nfn main() { mut a := A { n: 10 }; r := mk(&mut a); _ := clobber(10); match r { d: &mut dyn MutShow => println(f"{d.bump(7)}"), _: Bad => println("0") } }`, { expect: 'ok', stdout: '17' });
+    add(T, 'p17_dyn_copy_reassign_independent', `${dynPre}\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; mut d1: &dyn Show = &a; d2 := d1; d1 = &b; _ := clobber(10); println(f"{d2.val()},{d1.val()}"); }`, { expect: 'ok', stdout: '7,34' });
+    add(T, 'p17_dyn_writeback_cycle_release', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Pair<a> { Pair { d1: x, d2: x } }\nfn set_p<a>(p: &mut Pair<a>, x: &a dyn Show) { p.d1 = x; p.d2 = x; }\nfn main() { a := A { n: 7 }; mut b := B { k: 3, m: 4 }; { mut p := mk(&a); _ := p.d1.val(); _ := p.d2.val(); set_p(&mut p, &b); _ := clobber(10); assert(p.d1.val() == 34); assert(p.d2.val() == 34); } b.k = 9; println(f"{b.k}"); }`, { expect: 'ok', stdout: '9' });
+    add(T, 'p17_dyn_escape_opt_refused', `${dynPre}\nfn mk() -> (&dyn Show)? { a := A { n: 1 }; Some(&a) }\nfn main() { _ := mk(); }`, { expect: 'refused', reason: 'returning &dyn Show to local inside Option must be refused' });
+    add(T, 'p17_dyn_escape_res_refused', `${dynPre}\nfn mk() -> Bad!(&dyn Show) { a := A { n: 1 }; &a }\nfn main() { _ := mk(); }`, { expect: 'refused', reason: 'returning &dyn Show to local inside Result must be refused' });
+    add(T, 'p17_dyn_escape_struct_refused', `${dynPre}\nfn mk<a>(_: &a A) -> Wrap<a> { a := A { n: 1 }; Wrap { d: &a } }\nfn main() { x := A { n: 2 }; _ := mk(&x); }`, { expect: 'refused', reason: 'returning &dyn Show to local inside struct must be refused' });
+    add(T, 'p17_dyn_escape_enum_refused', `${dynPre}\nfn mk<a>(_: &a A) -> Choice<a> { a := A { n: 1 }; Choice::Hit(&a) }\nfn main() { x := A { n: 2 }; _ := mk(&x); }`, { expect: 'refused', reason: 'returning &dyn Show to local inside enum must be refused' });
+    add(T, 'p17_dyn_escape_vec_refused', `${dynPre}\nfn mk() -> []&dyn Show { a := A { n: 1 }; mut v := []&dyn Show(); v.push(&a); v }\nfn main() { _ := mk(); }`, { expect: 'refused', reason: 'returning &dyn Show to local inside Vec must be refused' });
+    add(T, 'p17_dyn_escape_closure_refused', `${dynPre}\nfn mk() -> ^Fn<Owned>() -> u64 { a := A { n: 1 }; d: &dyn Show = &a; [copy d] || d.val() }\nfn main() { _ := mk(); }`, { expect: 'refused', reason: 'returning Owned closure capturing &dyn Show to local must be refused' });
   }
 
   // -------------------------------------------------------------------------

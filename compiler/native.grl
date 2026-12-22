@@ -2918,6 +2918,14 @@ fn debug_type_of(c: &mut C, ty: u64, c_layout: u64) -> u64 {
         return debug_type_add(&mut c, DebugType { name: copy_bytes("view"), kind: 2, enc: 0, size: 16, pointee: 0, members: members });
     }
     if k == 7 {
+        if borrowed_object(&mut c, ty) != 0 {
+            word := debug_base(&mut c, "u64", 7, 8);
+            mut members := []DebugMember();
+            members.push(DebugMember { name: copy_bytes("data"), ty: word, offset: 0 });
+            members.push(DebugMember { name: copy_bytes("vtable"), ty: word, offset: 8 });
+            s := debug_type_add(&mut c, DebugType { name: copy_bytes("DynPair"), kind: 2, enc: 0, size: 16, pointee: 0, members: members });
+            return debug_pointer(&mut c, s);
+        }
         // A reference is the address of its referent's word - except a reference to a record, which
         // is the record's own address (`direct`, unboxed-values.md stage 1a), so it is described as
         // the record value is: a pointer to its fields.
@@ -5240,6 +5248,12 @@ fn save_result(c: &mut C, ret: u64) -> u64 {
         o(&mut c, line);
         return dst;
     }
+    if borrowed_object(&mut c, ret) != 0 {
+        // %rax is the data and %rdx the vtable of the returned pair.
+        pair := dyn_pair_of_words(&mut c, "%rax", "%rdx");
+        dyn_pair_handle(&mut c, pair);
+        return save(&mut c);
+    }
     if framed(&mut c, ret) {
         words := record_words(&mut c, base_type(&mut c, ret));
         if words <= 2 {
@@ -5255,12 +5269,6 @@ fn save_result(c: &mut C, ret: u64) -> u64 {
         }
         return slot;
     }
-    if borrowed_object(&mut c, ret) == 0 {
-        return save(&mut c);
-    }
-    // %rax is the data and %rdx the vtable of the returned pair.
-    pair := dyn_pair_of_words(&mut c, "%rax", "%rdx");
-    dyn_pair_handle(&mut c, pair);
     return save(&mut c);
 }
 fn get(c: &mut C, id: u64, reg: &[u8]) {
@@ -7278,9 +7286,6 @@ fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     t := base_type(&mut c, ty);
     k := ty_kind(&mut c, t);
     if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, t) == 0) {
-        if (k == 7) && (ty_kind(&mut c, ty_arg(&mut c, t)) == 35) {
-            return false;
-        }
         return true;
     }
     if type_is_copy(&mut c, t, depth) {
@@ -7878,6 +7883,141 @@ fn close_loans(c: &mut C) {
                 }
             }
         }
+        if changed == 0 {
+            // Reclaim isolated cycles of anonymous origins (e.g. a field's anonymous origin
+            // holding a guard bond on its own or a sibling anonymous origin's loan): an anonymous
+            // origin stays live only while reachable from a live non-anonymous place.
+            mut live_anon := []u64();
+            for j in c.origins.len() {
+                if c.origins[j].region == 18446744073709551615 {
+                    root := c.origins[j].place;
+                    ostate := ownership::status(&c.check, root);
+                    if (ostate == 1) || (ostate == 3) {
+                        live_anon.push(root);
+                    }
+                }
+            }
+            if live_anon.len() != 0 {
+                bonds_sync(&mut c);
+                nloans := c.check.loans.len();
+                mut lreach := []u64();
+                for _ in nloans + 1 {
+                    lreach.push(0);
+                }
+                mut oreach := []u64();
+                for _ in live_anon.len() {
+                    oreach.push(0);
+                }
+                alive := ownership::live_count(&mut c.check);
+                for k in alive {
+                    id := ownership::live_at(&c.check, k);
+                    mut j := 0;
+                    if id < c.bond_head.len() {
+                        j = c.bond_head[id];
+                    }
+                    while j != 0 {
+                        holder := c.bonds[j - 1].holder;
+                        state := ownership::status(&c.check, holder);
+                        if (state == 1) || (state == 3) {
+                            mut in_anon := false;
+                            for a in live_anon.len() {
+                                if ownership::ancestor(&c.check, live_anon[a], holder) {
+                                    in_anon = true;
+                                    break;
+                                }
+                            }
+                            if !in_anon {
+                                lreach[id] = 1;
+                                break;
+                            }
+                        }
+                        j = c.bond_next[j - 1];
+                    }
+                }
+                mut grew := 1;
+                while grew != 0 {
+                    grew = 0;
+                    for k in alive {
+                        id := ownership::live_at(&c.check, k);
+                        if lreach[id] != 0 {
+                            par := c.check.loans[id - 1].parent;
+                            if (par != 0) && (par <= nloans) && (lreach[par] == 0) {
+                                lreach[par] = 1;
+                                grew = 1;
+                            }
+                            src := c.check.loans[id - 1].source;
+                            for a in live_anon.len() {
+                                if (oreach[a] == 0) && ownership::ancestor(&c.check, live_anon[a], src) {
+                                    oreach[a] = 1;
+                                    grew = 1;
+                                }
+                            }
+                        } else {
+                            mut j := 0;
+                            if id < c.bond_head.len() {
+                                j = c.bond_head[id];
+                            }
+                            while j != 0 {
+                                holder := c.bonds[j - 1].holder;
+                                state := ownership::status(&c.check, holder);
+                                if (state == 1) || (state == 3) {
+                                    for a in live_anon.len() {
+                                        if (oreach[a] != 0) && ownership::ancestor(&c.check, live_anon[a], holder) {
+                                            lreach[id] = 1;
+                                            grew = 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if lreach[id] != 0 {
+                                    break;
+                                }
+                                j = c.bond_next[j - 1];
+                            }
+                        }
+                    }
+                }
+                mut dead_any := false;
+                for a in live_anon.len() {
+                    if oreach[a] == 0 {
+                        dead_any = true;
+                        break;
+                    }
+                }
+                if dead_any {
+                    mut progressed := 1;
+                    while progressed != 0 {
+                        progressed = 0;
+                        mut m := ownership::live_count(&mut c.check);
+                        while m != 0 {
+                            m = m - 1;
+                            id := ownership::live_at(&c.check, m);
+                            if (id <= nloans) && (lreach[id] == 0) {
+                                src := c.check.loans[id - 1].source;
+                                mut in_dead := false;
+                                for a in live_anon.len() {
+                                    if (oreach[a] == 0) && ownership::ancestor(&c.check, live_anon[a], src) {
+                                        in_dead = true;
+                                        break;
+                                    }
+                                }
+                                if in_dead && (ownership::end_loan(&mut c.check, id) == 0) {
+                                    progressed = 1;
+                                    changed = 1;
+                                }
+                            }
+                        }
+                    }
+                    for a in live_anon.len() {
+                        if oreach[a] == 0 {
+                            if ownership::cleanup(&mut c.check, live_anon[a]) == 0 {
+                                changed = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     return;
 }
@@ -8354,7 +8494,7 @@ fn frame_storage(c: &mut C, slot: u64, destination: u64) {
         guard := b.guard;
         loan := b.loan;
         if holder == root && guard != 0 {
-            if loan_live(&mut c, loan) != 0 {
+            if (loan_live(&mut c, loan) != 0) && !ownership::ancestor(&c.check, destination, c.check.loans[loan - 1].source) {
                 bond_kind(&mut c, destination, loan, guard);
             }
         }
@@ -10637,8 +10777,9 @@ fn inherit_guards(c: &mut C, place: u64) {
         mut b := &c.bonds[i];
         holder := b.holder;
         loan := b.loan;
-        if holder != place {
-            if ownership::ancestor(&c.check, holder, place) {
+        if (holder != place) && (loan_live(&mut c, loan) != 0) {
+            if ownership::ancestor(&c.check, holder, place)
+                && !ownership::ancestor(&c.check, place, c.check.loans[loan - 1].source) {
                 bond_kind(&mut c, place, loan, 1);
             }
         }
@@ -11586,7 +11727,7 @@ fn move_value(c: &mut C, v: Val) -> Val {
             if non_temp && (sold != 0) && has_bonds(&mut c, sold) {
                 observe(&mut c, v.t);
                 mut cslot := 0;
-                if sk == 7 {
+                if (sk == 7) && (borrowed_object(&mut c, v.ty) == 0) {
                     cslot = mir_word_copy(&mut c, v.t, v.ty);
                 } else {
                     cslot = view_of(&mut c, v.t);
@@ -11639,7 +11780,7 @@ fn move_value(c: &mut C, v: Val) -> Val {
         // constructor runs again only once this binding or argument is gone, so they are taken over
         // - a struct literal bound with `mut s = S { .. }` is built in place.
         slot = v.t;
-    } else if framed(&mut c, v.ty) {
+    } else if framed(&mut c, v.ty) && (borrowed_object(&mut c, v.ty) == 0) {
         // The value moves into storage of its own here: a binding, an argument or a field never
         // shares the words of the place it came from, whose site may run again.
         slot = frame_copy(&mut c, v.t, v.ty);
@@ -44958,9 +45099,6 @@ fn copy_field_eligible(c: &mut C, ty: u64, depth: u64) -> bool {
         return true;
     }
     if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, t) == 0) {
-        if (k == 7) && (ty_kind(&mut c, ty_arg(&mut c, t)) == 35) {
-            return false;
-        }
         return true;
     }
     if k == 32 {
@@ -49892,7 +50030,8 @@ fn deref(c: &mut C, v: Val) -> Val {
                 holder := b.holder;
                 loan := b.loan;
                 guard := b.guard;
-                if holder == owner && guard != 0 {
+                if (holder == owner) && (guard != 0) && (loan_live(&mut c, loan) != 0)
+                    && !ownership::ancestor(&c.check, target, c.check.loans[loan - 1].source) {
                     bond_kind(&mut c, target, loan, guard);
                 }
             }
@@ -50020,7 +50159,7 @@ fn member_align(c: &mut C, ft: u64) -> u64 {
     if inline_enum(&mut c, t) {
         return enum_align(&mut c, t);
     }
-    if (ty_kind(&mut c, t) == 5) || (ty_kind(&mut c, t) == 27) {
+    if (ty_kind(&mut c, t) == 5) || (ty_kind(&mut c, t) == 27) || (borrowed_object(&mut c, t) != 0) {
         return 8;
     }
     if is_c_record(&mut c, t) != 0 {
@@ -50073,7 +50212,7 @@ fn round_up(n: u64, align: u64) -> u64 {
 // alignment, then its live word (stage 4) if it has one.
 fn value_bytes(c: &mut C, ty0: u64) -> u64 {
     ty := repr_ty(&mut c, ty0);
-    if (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) {
+    if (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) || (borrowed_object(&mut c, ty) != 0) {
         return 16;
     }
     // A closure held as its environment record (S6(A)): a word per field.
@@ -50285,10 +50424,6 @@ fn small_enum(c: &mut C, ty: u64) -> bool {
     for i in count {
         ft := repr_ty(&mut c, base_type(&mut c, field_type(&mut c, ty, i)));
         k := ty_kind(&mut c, ft);
-        if (k == 7) && (ty_kind(&mut c, ty_arg(&mut c, ft)) == 35) {
-            // `&dyn I` is a handle to a pair in the frame that built it.
-            return false;
-        }
         if (k == 1) || (k == 2) || (k == 5) || (k == 7) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 27) || (k == 34) {
             continue;
         }
@@ -50320,9 +50455,6 @@ fn owned_enum(c: &mut C, ty: u64) -> bool {
     for i in count {
         ft := repr_ty(&mut c, base_type(&mut c, field_type(&mut c, ty, i)));
         k := ty_kind(&mut c, ft);
-        if (k == 7) && (ty_kind(&mut c, ty_arg(&mut c, ft)) == 35) {
-            return false;
-        }
         if (k == 1) || (k == 2) || (k == 5) || (k == 7) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 23) || (k == 24) || (k == 25) || (k == 26) || (k == 27) || (k == 34) {
             continue;
         }
@@ -51079,8 +51211,9 @@ fn layout_bits_now(c: &mut C, alias: u64) -> u64 {
     // A record being worked out is not plain to itself (a record cannot hold itself by value).
     c.layout_memo[ty] = 1;
     mut bits := 0;
-    if (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) {
-        // A view: two words {pointer, length}, plain and held as its words (views as two words).
+    if (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) || (borrowed_object(&mut c, ty) != 0) {
+        // A view/slice `{ptr, len}` or borrowed trait object `{data, vtable}`: two words, plain
+        // and held inline as its words wherever stored (structs, tuples, enums, arrays, vectors, maps).
         c.layout_memo[ty] = 6;
         return 5;
     }
@@ -51116,7 +51249,7 @@ fn layout_bits_now(c: &mut C, alias: u64) -> u64 {
             if typed_enum(&mut c, ft) != NO_TYPE {
                 continue;
             }
-            if (k == 8) || (k == 32) || (k == 20) {
+            if (k == 8) || (k == 32) || (k == 20) || (borrowed_object(&mut c, ft) != 0) {
                 all = false;
             } else if !((k == 0) || (k == 1) || (k == 2) || (k == 7) || (k == 11) || (k == 12) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 25) || (k == 26)) {
                 all = false;
@@ -51659,7 +51792,7 @@ fn frame_copy(c: &mut C, src: u64, ty: u64) -> u64 {
         mir_bridge::emit_memcpy_const(&mut c.mb, dst, src, exact, 8, 0);
     }
     k := ty_kind(&mut c, base_type(&mut c, ty));
-    if (k == 5) || (k == 27) {
+    if (k == 5) || (k == 27) || (borrowed_object(&mut c, bty) != 0) {
         o(&mut c, "movq %rdx,%rax\n");
         out_s := save(&mut c);
         c.mir_cov -= 1;
@@ -54770,7 +54903,7 @@ fn array_record_elem(c: &mut C, elem: u64) -> bool {
         return false;
     }
     k := ty_kind(&mut c, ty);
-    if (k == 5) || (k == 27) {
+    if (k == 5) || (k == 27) || (borrowed_object(&mut c, ty) != 0) {
         return true;
     }
     return (k == 8) && ((is_c_record(&mut c, ty) != 0) || framable(&mut c, ty));
@@ -54996,7 +55129,7 @@ fn array_store_elem(c: &mut C, addr: u64, elem: u64, value: Val) {
     if array_record_elem(&mut c, elem) {
         // Shared views (`&str`, `&[T]`) are copied as 16-byte pairs without moving the source binding.
         ek := ty_kind(&mut c, base_type(&mut c, elem));
-        if !(((ek == 5) || (ek == 27)) && (ty_mode(&mut c, elem) == 0)) {
+        if !(((ek == 5) || (ek == 27) || (borrowed_object(&mut c, elem) != 0)) && (ty_mode(&mut c, elem) == 0)) {
             move_out(&mut c, val(value.t, value.ty));
         }
         if is_c_record(&mut c, elem) != 0 {
@@ -63273,7 +63406,8 @@ fn deref_value(c: &mut C, a: Val) -> Val {
                 holder := b.holder;
                 loan := b.loan;
                 guard := b.guard;
-                if holder == frame && guard != 0 {
+                if (holder == frame) && (guard != 0) && (loan_live(&mut c, loan) != 0)
+                    && !ownership::ancestor(&c.check, target, c.check.loans[loan - 1].source) {
                     bond_kind(&mut c, target, loan, guard);
                 }
             }
@@ -68982,10 +69116,10 @@ fn closure_literal(c: &mut C) -> Val {
             source := place_of(&mut c, slot);
             vk := ty_kind(&mut c, base_type(&mut c, ty));
             mut pointer := 0;
-            if (vk == 5) || (vk == 27) {
-                // A view's value is the address of its pair, which may be a copy in this frame that
-                // is gone when the closure runs: the environment keeps a box of the pair, which its
-                // drop frees (holder_drop).
+            if (vk == 5) || (vk == 27) || (borrowed_object(&mut c, ty) != 0) {
+                // A view/slice or `&dyn I` value is the address of its pair, which may be a copy
+                // in this frame that is gone when the closure runs: the environment keeps a box
+                // of the pair, which its drop frees (holder_drop).
                 pointer = frame_box(&mut c, slot, ty);
             } else {
                 pointer = mir_word_copy(&mut c, slot, ty);
@@ -78570,7 +78704,8 @@ fn map_read_place(c: &mut C, reference: Val) -> Val {
         holder := b.holder;
         loan := b.loan;
         guard := b.guard;
-        if holder == owner && guard != 0 {
+        if (holder == owner) && (guard != 0) && (loan_live(&mut c, loan) != 0)
+            && !ownership::ancestor(&c.check, target, c.check.loans[loan - 1].source) {
             bond_kind(&mut c, target, loan, guard);
         }
     }
@@ -87865,10 +88000,25 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
             return;
         }
     }
+    mut rhs_shared_copy := false;
+    if c.raw == 0 {
+        vsk := ty_kind(&mut c, v.ty);
+        if ((((vsk == 5) || (vsk == 7) || (vsk == 27)) && (ty_mode(&mut c, v.ty) == 0)) || is_borrow_copy_record(&mut c, v.ty)) {
+            vres := resource(&mut c, v.t);
+            if is_local_slot(&mut c, v.t) || ((vres != 0) && (c.resources[vres - 1].base != 0)) {
+                rhs_shared_copy = true;
+            }
+        }
+    }
     if through != 0 {
         require_handled(&mut c, fieldty, destination, target);
         storage_bonds(&mut c, source, destination);
-        move_out(&mut c, val(v.t, v.ty));
+        if rhs_shared_copy {
+            materialise(&mut c, v.t, v.ty);
+            observe(&mut c, v.t);
+        } else {
+            move_out(&mut c, val(v.t, v.ty));
+        }
     }
     if through == 0 {
         old := resource(&mut c, target);
@@ -87963,7 +88113,11 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
     if through == 0 {
         transfer_bonds(&mut c, source, destination);
         newtarget := target_of(&mut c, v.t);
-        move_out(&mut c, val(v.t, v.ty));
+        if rhs_shared_copy {
+            observe(&mut c, v.t);
+        } else {
+            move_out(&mut c, val(v.t, v.ty));
+        }
         if ty_kind(&mut c, ty) == 7 {
             set_target(&mut c, target, newtarget, target + 1);
         }

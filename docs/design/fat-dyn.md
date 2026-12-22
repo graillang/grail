@@ -20,11 +20,14 @@ dyn I         (owned) 8 bytes         one pointer to a heap cell { value @0, vta
                                       (a record held as its words: its bytes follow @16, and value = cell+16)
 ```
 
-A borrowed object is therefore a *thin* pointer, exactly like `&T`: same size, same alignment,
-same copy, same drop (none - it does not own). A vector stores each pair inline at stride 16;
-indexing borrows the pair at its destination, so repeated conversions in a loop do not all point
-at the last pair. The data pointer still borrows the original storage. The pair itself is not a value the language can name or copy: it is the
-referent the handle points at, 16 bytes written into the borrowing frame at the conversion.
+At call boundaries (arguments and `extern "C"`), a borrowed object is passed as one *thin* pointer
+(`const DynPair *`), keeping the single-word call ABI and C boundary intact. Inside every container
+(structs, tuples, `Option`, `Result`, enums, fixed arrays, vectors, maps), `&dyn I` / `&mut dyn I`
+is stored **inline as its 16-byte `DynPair { data, vtable }`** (size 16, align 8, plain framable
+value, identical to `&str` and `&[T]`), and inside heap-erased closures the pair is boxed with the
+closure environment and freed on drop. That eliminates dangling callee-frame `DynPair` pointers when
+a container holding `&a dyn I` is returned across a function boundary, while direct `&dyn I`
+conversion and dispatch still require zero heap allocation.
 
 `VTable` word 0 is the drop glue: the concrete type's destructor (a user `impl Drop`, then its
 fields) or the literal 0 when the type needs no drop. Words 1.. are the interface's methods in
@@ -46,9 +49,12 @@ argument is usually decided there. It is the wrong choice for this language, for
   register pair for a 16-byte result: the caller passes `sret` as an extra leading argument. A
   `&dyn`-returning signature would then differ between a 64-bit and a 32-bit target in a way the
   language would have to expose at every foreign boundary.
-- **A 16-byte `&dyn` doubles every aggregate that holds one.** `struct Wrapper { shape: &dyn I }`,
-  `(&dyn Shape)[]` and every `Option`-shaped wrapper would carry 16 bytes per element and align 8,
-  for a value that is a borrow. One word keeps a borrow a borrow.
+- **Inline pair storage inside containers, thin pointer at call boundaries.** Containers (`struct`,
+  tuple, `Option`, `Result`, `enum`, `[N]T`, `[]T`, `[K: V]`) store the 16-byte `DynPair` inline
+  (size 16, align 8, just like `&str` and `&[T]`), because storing only a stack pointer inside a
+  returned container would dangle into the callee's frame. Passing a `&dyn I` to a function or
+  across `extern "C"` still passes one word (`const DynPair *`), avoiding Win64 hidden-copy
+  overhead and keeping the C boundary uniform.
 - **Grail's value model is one word.** A `Val` is a frame slot; every store, load, argument and
   result is one word. A two-word reference makes the two-word value the *ordinary* case, so the
   adjacency/promotion/liveness rule the optimizer has for pairs would have to hold for every
