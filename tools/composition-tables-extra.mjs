@@ -452,6 +452,25 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
       add(T, `mu_bad_${k.id}_pool_spawn_leaks`, `use pool;\n${k.pre}\nfn main() { v := mk(); h := pool::spawn([move v] || 1u64); println(f"{h.join()}"); }`, { expect: 'refused', reason: `P0 soundness: ${k.id} moved into pool::spawn must not silently vanish`, diagMatch: k.diag });
     }
 
+    // FnOnce partial-consume & one-branch-only leak inside task_scope.spawn
+    add(T, 'mu_bad_linear_spawn_fnonce_partial', `struct L: linear { id: u64 }
+fn mk() -> L { L { id: 7 } }
+fn eat(l: L) -> u64 { { id } := l; id }
+fn main() { r := task_scope(|s| -> u64 { a := mk(); b := mk(); h := s.spawn([move a, move b] || eat(a)); h.join() }); println(f"{r}"); }`, { expect: 'refused', diagMatch: 'E6202', reason: 'FnOnce spawn body consuming only one of two linear captures must fail E6202' });
+    add(T, 'mu_bad_linear_spawn_fnonce_one_branch', `struct L: linear { id: u64 }
+fn mk() -> L { L { id: 7 } }
+fn eat(l: L) -> u64 { { id } := l; id }
+fn c(n: u64) -> bool { n > 100 }
+fn main() { r := task_scope(|s| -> u64 { a := mk(); h := s.spawn([move a] || -> u64 { if c(1) { return eat(a); } 0 }); h.join() }); println(f"{r}"); }`, { expect: 'refused', diagMatch: 'E6202', reason: 'FnOnce spawn body consuming linear capture on only one branch must fail E6202' });
+    add(T, 'mu_bad_result_spawn_fnonce_partial', `$derive(Error) struct Bad {}
+fn mk() -> Bad!u64 { 7 }
+fn eat(r: Bad!u64) -> u64 { r ?? 0 }
+fn main() { r := task_scope(|s| -> u64 { a := mk(); b := mk(); h := s.spawn([move a, move b] || eat(a)); h.join() }); println(f"{r}"); }`, { expect: 'refused', diagMatch: 'E6200', reason: 'FnOnce spawn body handling only one of two Result captures must fail E6200' });
+    add(T, 'mu_ok_linear_spawn_fnonce_both', `struct L: linear { id: u64 }
+fn mk() -> L { L { id: 7 } }
+fn eat(l: L) -> u64 { { id } := l; id }
+fn main() { r := task_scope(|s| -> u64 { a := mk(); b := mk(); h := s.spawn([move a, move b] || eat(a) + eat(b)); h.join() }); println(f"{r}"); }`, { expect: 'ok', stdout: '14' });
+
     // Data-loss bug: failed reads must report fs::Error, never empty 0-byte success!
     add(T, 'fs_read_dir_returns_err', `use fs;
 fn main() {

@@ -11109,6 +11109,7 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
         if base == 0 {
             if place != 0 {
                 if (c.once_env == slot + 1) && (ty == c.once_env_ty) {
+                    require_handled(&mut c, ty, place, slot);
                     once_exit_effects(&mut c, place);
                 }
                 if ownership::cleanup(&mut c.check, place) != 0 {
@@ -63861,6 +63862,15 @@ fn parallel_spawn_builtin(c: &mut C, callee: Val) -> Val {
         fail(&mut c, "a pool job callback takes no arguments: move what it needs in as captures");
     }
     result := ty_arg(&mut c, fty);
+    if closure && (c.raw == 0) && (ty_env(&mut c, fty) != 0)
+        && ((ty_mode(&mut c, fty) & (CLOSURE_ONCE + CLOSURE_UNBUILT)) == 0)
+        && must_handle(&mut c, ty_env(&mut c, fty)) {
+        diag_help(&mut c, "consume every captured linear or result value inside the spawned closure body");
+        if holds_linear(&mut c, ty_env(&mut c, fty)) {
+            fail(&mut c, "linear value must be consumed");
+        }
+        fail(&mut c, "result must be handled");
+    }
     // One worker runs it, so the environment is transferable, not shared.
     require_parallel_closure(&mut c, fty, 0, "job capture");
     if contains_borrow(&mut c, fty, 0) {
@@ -64305,6 +64315,15 @@ fn spawn_builtin(c: &mut C, scope: Val) -> Val {
     result := ty_arg(&mut c, fty);
     require_parallel_closure(&mut c, fty, 0, "task capture");
     require_sendable_owned(&mut c, result, "spawned result");
+    if closure && (c.raw == 0) && (ty_env(&mut c, fty) != 0)
+        && ((ty_mode(&mut c, fty) & (CLOSURE_ONCE + CLOSURE_UNBUILT)) == 0)
+        && must_handle(&mut c, ty_env(&mut c, fty)) {
+        diag_help(&mut c, "consume every captured linear or result value inside the spawned closure body");
+        if holds_linear(&mut c, ty_env(&mut c, fty)) {
+            fail(&mut c, "linear value must be consumed");
+        }
+        fail(&mut c, "result must be handled");
+    }
     if closure {
         task_capture_check(&mut c, sref, function.t, fty);
     }
@@ -64606,7 +64625,7 @@ fn obligation_remains(c: &mut C, ty: u64, place: u64, minimum: u64) -> bool {
         return true;
     }
     d := ty_arg(&mut c, t);
-    if (c.decls[d].is_enum != 0) || ((c.decls[d].module.len() != 0) && (c.decls[d].module[0] == 46) && !same(c.decls[d].module, ".tuple") && ((minimum == 1) || !same(c.decls[d].module, ".closure"))) {
+    if (c.decls[d].is_enum != 0) || ((c.decls[d].module.len() != 0) && (c.decls[d].module[0] == 46) && !same(c.decls[d].module, ".tuple") && !same(c.decls[d].module, ".closure")) {
         return true;
     }
     for i in c.decls[d].count {
@@ -65556,6 +65575,7 @@ fn widen_to_fnmut_formal(c: &mut C, v: Val, formal: u64) -> Val {
     regions := type_regions(&mut c, v.ty);
     args := type_args(&mut c, v.ty);
     widened := intern_args(&mut c, 20, result, fm & (CLOSURE_CALL + CLOSURE_BOUNDS + CLOSURE_KEEP + CALL_UNSAFE + DROP_BOUNDS + CALL_BOUNDS), regions, args);
+    affine_erasure_check(&mut c, v.ty, widened);
     return move_as(&mut c, v, widened);
 }
 // `&mut Fn(...)` used where `&mut FnMut(...)` is expected: same referent, same loan, wider call
