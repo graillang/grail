@@ -1,0 +1,448 @@
+// Phase 7 DAW 12-kernel prover & release-speed benchmark (design-completion.md L245, L247).
+// Authentic audio-callback loops extracted from mothership/src/dsp_core/{dspbuf,flowdsp}.grl:
+//   1. clear             2. copy_from         3. add_scaled       4. mix_dry_wet
+//   5. peak_abs          6. to_interleaved_f32
+//   7. shp_interp        8. tape_channel      9. sat_channel     10. halfband
+//  11. ring_read_ch     12. spectrum_at
+use time;
+
+pub struct PlanarBus {
+    pub channels: u64,
+    pub stride: u64,
+    pub frames: u64,
+    pub data: []f64,
+}
+
+fn new_bus(channels: u64, stride: u64, seed: f64) -> PlanarBus {
+    mut data := []f64::with_capacity(channels * stride);
+    for i in channels * stride {
+        data.push(((i % 97).f64() - 48.0) * 0.015 + seed);
+    }
+    PlanarBus { channels: channels, stride: stride, frames: stride, data: data }
+}
+
+$no_alloc $no_block pub fn clear(b: &mut PlanarBus, frames: u64) {
+    n := frames.min(b.stride);
+    b.frames = n;
+    if n == 0 || b.data.len() < b.channels * b.stride {
+        return;
+    }
+    z := f64x4::splat(0.0);
+    for ch in b.channels {
+        base := ch * b.stride;
+        mut i: u64 = 0;
+        while i + 4 <= n {
+            z.store(&mut b.data[..], base + i);
+            i += 4;
+        }
+        while i < n {
+            b.data[base + i] = 0.0;
+            i += 1;
+        }
+    }
+}
+
+$no_alloc $no_block pub fn copy_from(dst: &mut PlanarBus, src: &PlanarBus, frames: u64) {
+    n := frames.min(dst.stride).min(src.stride);
+    dst.frames = n;
+    if n == 0 || dst.data.len() < dst.channels * dst.stride || src.data.len() < src.channels * src.stride {
+        return;
+    }
+    z := f64x4::splat(0.0);
+    for ch in dst.channels {
+        db := ch * dst.stride;
+        if ch < src.channels || src.channels == 1 {
+            sb := (if src.channels == 1 { 0 } else { ch }) * src.stride;
+            mut i: u64 = 0;
+            while i + 4 <= n {
+                v := f64x4::load(&src.data[..], sb + i);
+                v.store(&mut dst.data[..], db + i);
+                i += 4;
+            }
+            while i < n {
+                dst.data[db + i] = src.data[sb + i];
+                i += 1;
+            }
+        } else {
+            mut i: u64 = 0;
+            while i + 4 <= n {
+                z.store(&mut dst.data[..], db + i);
+                i += 4;
+            }
+            while i < n {
+                dst.data[db + i] = 0.0;
+                i += 1;
+            }
+        }
+    }
+}
+
+$no_alloc $no_block pub fn add_scaled(dst: &mut PlanarBus, src: &PlanarBus, gain: f64, frames: u64) {
+    n := frames.min(dst.stride).min(src.stride);
+    if n == 0 || gain == 0.0 || !gain.is_finite() {
+        return;
+    }
+    if dst.data.len() < dst.channels * dst.stride || src.data.len() < src.channels * src.stride {
+        return;
+    }
+    gv := f64x4::splat(gain);
+    for ch in dst.channels {
+        if ch >= src.channels && src.channels != 1 {
+            break;
+        }
+        db := ch * dst.stride;
+        sb := (if src.channels == 1 { 0 } else { ch }) * src.stride;
+        mut i: u64 = 0;
+        while i + 4 <= n {
+            sv := f64x4::load(&src.data[..], sb + i);
+            dv := f64x4::load(&dst.data[..], db + i);
+            (dv + sv * gv).store(&mut dst.data[..], db + i);
+            i += 4;
+        }
+        while i < n {
+            dst.data[db + i] = dst.data[db + i] + src.data[sb + i] * gain;
+            i += 1;
+        }
+    }
+}
+
+$no_alloc $no_block pub fn mix_dry_wet(
+    dst: &mut PlanarBus,
+    dry: &PlanarBus,
+    wet_g: f64,
+    dry_g: f64,
+    frames: u64
+) {
+    n := frames.min(dst.stride).min(dry.stride);
+    if n == 0 || dst.data.len() < dst.channels * dst.stride || dry.data.len() < dry.channels * dry.stride {
+        return;
+    }
+    wv := f64x4::splat(wet_g);
+    dv := f64x4::splat(dry_g);
+    for ch in dst.channels {
+        db := ch * dst.stride;
+        if ch < dry.channels || dry.channels == 1 {
+            sb := (if dry.channels == 1 { 0 } else { ch }) * dry.stride;
+            mut i: u64 = 0;
+            while i + 4 <= n {
+                wet := f64x4::load(&dst.data[..], db + i);
+                dr := f64x4::load(&dry.data[..], sb + i);
+                (wet * wv + dr * dv).store(&mut dst.data[..], db + i);
+                i += 4;
+            }
+            while i < n {
+                dst.data[db + i] = dst.data[db + i] * wet_g + dry.data[sb + i] * dry_g;
+                i += 1;
+            }
+        } else {
+            mut i: u64 = 0;
+            while i + 4 <= n {
+                v := f64x4::load(&dst.data[..], db + i) * wv;
+                v.store(&mut dst.data[..], db + i);
+                i += 4;
+            }
+            while i < n {
+                dst.data[db + i] *= wet_g;
+                i += 1;
+            }
+        }
+    }
+}
+
+$no_alloc $no_block pub fn peak_abs(b: &PlanarBus, frames: u64) -> f64 {
+    n := frames.min(b.stride);
+    if n == 0 || b.data.len() < b.channels * b.stride {
+        return 0.0;
+    }
+    mut best: f64 = 0.0;
+    for ch in b.channels {
+        base := ch * b.stride;
+        mut acc := f64x4::splat(0.0);
+        mut i: u64 = 0;
+        while i + 4 <= n {
+            v := f64x4::load(&b.data[..], base + i);
+            av := v.max(f64x4::splat(0.0) - v);
+            acc = acc.max(av);
+            i += 4;
+        }
+        p0 := acc.lane(0).max(acc.lane(1));
+        p1 := acc.lane(2).max(acc.lane(3));
+        best = best.max(p0.max(p1));
+        while i < n {
+            a := b.data[base + i].abs();
+            if a > best {
+                best = a;
+            }
+            i += 1;
+        }
+    }
+    best
+}
+
+$no_alloc $no_block pub fn to_interleaved_f32(src: &PlanarBus, dst: &mut [f32], frames: u64) {
+    n := frames.min(src.stride).min(dst.len() / 2);
+    if n == 0 || src.channels == 0 || src.data.len() < src.channels * src.stride {
+        return;
+    }
+    if src.channels == 1 {
+        for i in n {
+            v := src.data[i].f32();
+            dst[2 * i] = v;
+            dst[2 * i + 1] = v;
+        }
+        return;
+    }
+    r_base := src.stride;
+    if src.channels == 2 {
+        for i in n {
+            dst[2 * i] = src.data[i].f32();
+            dst[2 * i + 1] = src.data[r_base + i].f32();
+        }
+        return;
+    }
+    scale_extra := 1.0 / ((src.channels + 1) / 2).f64().sqrt();
+    for i in n {
+        mut l := src.data[i];
+        mut r := src.data[r_base + i];
+        for ch in 2..src.channels {
+            v := src.data[ch * src.stride + i] * scale_extra;
+            if (ch & 1) == 0 {
+                l += v;
+            } else {
+                r += v;
+            }
+        }
+        dst[2 * i] = l.f32();
+        dst[2 * i + 1] = r.f32();
+    }
+}
+
+$no_alloc fn tanh_fast(x: f64) -> f64 {
+    if x > 18.0 { return 1.0; }
+    if x < -18.0 { return -1.0; }
+    e := (2.0 * x).exp();
+    (e - 1.0) / (e + 1.0)
+}
+
+$no_alloc fn tanh_area(x: f64) -> f64 {
+    ax := x.abs();
+    if ax > 18.0 { return ax - 0.6931471805599453; }
+    ax + (1.0 + (-2.0 * ax).exp()).ln() - 0.6931471805599453
+}
+
+$no_alloc fn tape_adaa(ring: &mut [f64], base: u64, x: f64) -> f64 {
+    a := ring[base + 80];
+    ring[base + 80] = x;
+    mid := (a + x) * 0.5;
+    delta := x - a;
+    prev := ring[base + 81];
+    if delta.abs() < 1e-5 {
+        ring[base + 81] = 0.5 * tanh_fast(mid);
+        return prev + ring[base + 81];
+    }
+    m := tanh_area(mid);
+    ring[base + 81] = (tanh_area(x) - m) / delta;
+    prev + (m - tanh_area(a)) / delta
+}
+
+$no_alloc fn sat_curve(x: f64, shape: f64) -> f64 {
+    a := x / (1.0 + x * x).sqrt();
+    t := x.clamp(-1.5, 1.5);
+    b := t * (1.0 - (4.0 / 27.0) * t * t);
+    a + shape * (b - a)
+}
+
+$no_alloc fn sat_narrow(ring: &[f64], base: u64, n: u64) -> f64 {
+    -0.001329554116 * (ring[base + n] + ring[base + ((n + 7) & 7)])
+        + 0.021896819546 * (ring[base + ((n + 1) & 7)] + ring[base + ((n + 6) & 7)])
+        - 0.117649547070 * (ring[base + ((n + 2) & 7)] + ring[base + ((n + 5) & 7)])
+        + 0.597082281640 * (ring[base + ((n + 3) & 7)] + ring[base + ((n + 4) & 7)])
+}
+
+$no_alloc fn sat_wide(ring: &[f64], base: u64, n: u64) -> f64 {
+    -0.000075060883 * (ring[base + n] + ring[base + ((n + 19) & 31)])
+        + 0.000805815531 * (ring[base + ((n + 1) & 31)] + ring[base + ((n + 18) & 31)])
+        - 0.002819893928 * (ring[base + ((n + 2) & 31)] + ring[base + ((n + 17) & 31)])
+        + 0.007148368875 * (ring[base + ((n + 3) & 31)] + ring[base + ((n + 16) & 31)])
+        - 0.015376135912 * (ring[base + ((n + 4) & 31)] + ring[base + ((n + 15) & 31)])
+        + 0.029857793099 * (ring[base + ((n + 5) & 31)] + ring[base + ((n + 14) & 31)])
+        - 0.054561268717 * (ring[base + ((n + 6) & 31)] + ring[base + ((n + 13) & 31)])
+        + 0.098485319078 * (ring[base + ((n + 7) & 31)] + ring[base + ((n + 12) & 31)])
+        - 0.193631156068 * (ring[base + ((n + 8) & 31)] + ring[base + ((n + 11) & 31)])
+        + 0.630166218925 * (ring[base + ((n + 9) & 31)] + ring[base + ((n + 10) & 31)])
+}
+
+$no_alloc fn sat_inner(
+    ring: &mut [f64],
+    base: u64,
+    n: u64,
+    x: f64,
+    bias: f64,
+    shape: f64,
+    offset: f64
+) -> f64 {
+    ring[base + 32 + n] = x;
+    ring[base + 40 + n] = sat_curve(sat_narrow(ring, base + 32, n) + bias, shape) - offset;
+    ring[base + 48 + n] = sat_curve(ring[base + 32 + ((n + 3) & 7)] + bias, shape) - offset;
+    0.5 * (sat_narrow(ring, base + 40, n) + ring[base + 48 + ((n + 4) & 7)])
+}
+
+$no_alloc pub fn shp_interp(ring: &[f64], base: u64, n: u64) -> f64 {
+    -0.00101547800138 * (ring[base + n] + ring[base + ((n + 23) & 31)])
+        + 0.00218749537172 * (ring[base + ((n + 1) & 31)] + ring[base + ((n + 22) & 31)])
+        - 0.00438626102326 * (ring[base + ((n + 2) & 31)] + ring[base + ((n + 21) & 31)])
+        + 0.00787201706031 * (ring[base + ((n + 3) & 31)] + ring[base + ((n + 20) & 31)])
+        - 0.01311329775605 * (ring[base + ((n + 4) & 31)] + ring[base + ((n + 19) & 31)])
+        + 0.02074061744196 * (ring[base + ((n + 5) & 31)] + ring[base + ((n + 18) & 31)])
+        - 0.03169104036170 * (ring[base + ((n + 6) & 31)] + ring[base + ((n + 17) & 31)])
+        + 0.04758617687521 * (ring[base + ((n + 7) & 31)] + ring[base + ((n + 16) & 31)])
+        - 0.07178698582443 * (ring[base + ((n + 8) & 31)] + ring[base + ((n + 15) & 31)])
+        + 0.11300802692466 * (ring[base + ((n + 9) & 31)] + ring[base + ((n + 14) & 31)])
+        - 0.20342617205090 * (ring[base + ((n + 10) & 31)] + ring[base + ((n + 13) & 31)])
+        + 0.63402490134385 * (ring[base + ((n + 11) & 31)] + ring[base + ((n + 12) & 31)])
+}
+
+$no_alloc pub fn tape_channel(ring: &mut [f64], base: u64, n: u64, x: f64, drive: f64) -> f64 {
+    ring[base + n] = x;
+    even := shp_interp(ring, base, n) * drive;
+    odd := ring[base + ((n + 11) & 31)] * drive;
+    ring[base + 32 + (n & 15)] = tape_adaa(ring, base, even);
+    ring[base + 48 + n] = tape_adaa(ring, base, odd);
+    0.5 * (shp_interp(ring, base + 48, n) + ring[base + 32 + ((n + 11) & 15)])
+}
+
+$no_alloc pub fn sat_channel(
+    ring: &mut [f64],
+    base: u64,
+    n: u64,
+    x: f64,
+    drive: f64,
+    bias: f64,
+    shape: f64
+) -> f64 {
+    ring[base + n] = x * drive;
+    even := sat_wide(ring, base, n);
+    odd := ring[base + ((n + 9) & 31)];
+    offset := sat_curve(bias, shape);
+    a := sat_inner(ring, base, (2 * n + 1) & 7, even, bias, shape, offset);
+    b := sat_inner(ring, base, (2 * n) & 7, odd, bias, shape, offset);
+    ring[base + 88 + (n & 15)] = a;
+    ring[base + 56 + n] = b;
+    0.5 * (sat_wide(ring, base + 56, n) + ring[base + 88 + ((n + 9) & 15)])
+}
+
+$no_alloc pub fn halfband(a: &[32]f64, n: u64) -> f64 {
+    weights: [16]f64 = [
+        -0.0000145921560224, 0.000057302099246, -0.000161889784859, 0.000379678760270,
+        -0.000786546567862, 0.00148782158256, -0.00262290060738, 0.00437228316392,
+        -0.00697042968140, 0.0107362926616, -0.0161461786448, 0.0240198824745,
+        -0.0360447653252, 0.0565813470992, -0.101709459514, 0.316822154440,
+    ];
+    mut sum := 0.0;
+    for i in 16 {
+        sum += weights[i] * (a[(n + i) & 31] + a[(n + 31 - i) & 31]);
+    }
+    sum
+}
+
+$no_alloc pub fn ring_read_ch(
+    ring: &[f64],
+    base: u64,
+    mask: u64,
+    pos: u64,
+    delay_smp: f64,
+    ch: u64
+) -> f64 {
+    len := mask + 1;
+    max_d := (len - 4).f64();
+    ds := if delay_smp.is_finite() { delay_smp.clamp(1.0, max_d) } else { 1.0 };
+    i0 := ds.u64();
+    frac := ds - i0.f64();
+    p0 := (pos + len - i0) & mask;
+    y0 := ring[2 * (base + p0) + ch];
+    if frac < 1e-9 { return y0; }
+    p1 := (pos + len - (i0 + 1)) & mask;
+    y1 := ring[2 * (base + p1) + ch];
+    if i0 < 2 { return y0 + (y1 - y0) * frac; }
+    pm1 := (pos + len - (i0 - 1)) & mask;
+    p2 := (pos + len - (i0 + 2)) & mask;
+    ym1 := ring[2 * (base + pm1) + ch];
+    y2 := ring[2 * (base + p2) + ch];
+    c0 := y0;
+    c1 := 0.5 * (y1 - ym1);
+    c2 := ym1 - 2.5 * y0 + 2.0 * y1 - 0.5 * y2;
+    c3 := 0.5 * (y2 - ym1) + 1.5 * (y0 - y1);
+    ((c3 * frac + c2) * frac + c1) * frac + c0
+}
+
+$no_alloc fn sine(table: &[f64], phase: f64) -> f64 {
+    x := (phase - phase.floor()) * 4096.0;
+    n := x.u64() & 4095;
+    table[n] + (table[n + 1] - table[n]) * (x - x.floor())
+}
+
+$no_alloc pub fn spectrum_at(
+    table: &[f64],
+    amps: &[f64],
+    phases: &[f64],
+    hz: f64,
+    phase: f64,
+    position: f64,
+    morph: bool
+) -> f64 {
+    pos := if position.is_finite() { position.clamp(0.0, 1.0) } else { 0.0 };
+    frame := if morph { (pos * 3.0).u64().min(2) } else { 0 };
+    mix := if morph { pos * 3.0 - frame.f64() } else { 0.0 };
+    mut sum := 0.0;
+    abs_hz := hz.abs();
+    for i in 16 {
+        harmonic := (i + 1).f64();
+        fh := harmonic * abs_hz;
+        if fh >= 23500.0 { break; }
+        nyq := if fh > 21500.0 { (23500.0 - fh) * 0.0005 } else { 1.0 };
+        p := harmonic * phase;
+        j := frame * 16 + i;
+        if amps[j] != 0.0 { sum += nyq * (1.0 - mix) * amps[j] * sine(table, p + phases[j]); }
+        if morph && mix != 0.0 && amps[j + 16] != 0.0 {
+            sum += nyq * mix * amps[j + 16] * sine(table, p + phases[j + 16]);
+        }
+    }
+    sum
+}
+
+fn main() {
+    mut bus_a := new_bus(2, 256, 0.1);
+    bus_b := new_bus(2, 256, -0.05);
+    mut inter := []f32::with_capacity(512);
+    for _ in 512 { inter.push(0.0.f32()); }
+    mut ring := []f64::with_capacity(2048);
+    for i in 2048 { ring.push(((i % 61).f64() - 30.0) * 0.02); }
+    mut hb: [32]f64 = [0.0; 32];
+    for i in 32 { hb[i] = (i.f64() - 15.5) * 0.03; }
+    mut stab := []f64::with_capacity(4097);
+    for i in 4097 { stab.push((i.f64() * 6.283185307179586 / 4096.0).sin()); }
+    mut amps := []f64::with_capacity(64);
+    mut phases := []f64::with_capacity(64);
+    for i in 64 { amps.push(1.0 / ((i % 16) + 1).f64()); phases.push(i.f64() * 0.13); }
+
+    t0 := time::now();
+    mut acc := 0.0;
+    for r in 4000 {
+        clear(&mut bus_a, 256);
+        copy_from(&mut bus_a, &bus_b, 256);
+        add_scaled(&mut bus_a, &bus_b, 0.5, 256);
+        mix_dry_wet(&mut bus_a, &bus_b, 0.6, 0.4, 256);
+        acc += peak_abs(&bus_a, 256);
+        to_interleaved_f32(&bus_a, &mut inter, 256);
+        acc += inter[r & 511].f64();
+        n := r & 31;
+        acc += shp_interp(&ring, 0, n);
+        acc += tape_channel(&mut ring, 0, n, 0.25, 1.5);
+        acc += sat_channel(&mut ring, 128, n, 0.25, 1.2, 0.1, 0.5);
+        acc += halfband(&hb, n);
+        acc += ring_read_ch(&ring, 256, 255, r & 255, 17.35, r & 1);
+        acc += spectrum_at(&stab, &amps, &phases, 440.0, (r.f64()) * 0.009, 0.42, true);
+    }
+    dt_us := t0.elapsed_ns() / 1000;
+    println(f"checksum={acc:.6} elapsed_us={dt_us}");
+}
