@@ -3880,12 +3880,26 @@ fn rt_write_file_blocking(path: u64, data: u64) -> u64 {
     return 0;
 }
 fn f_host_print(data: u64) -> u64 {
-    packed := rt_pack(data);
-    err := rt_write_std(1, packed, rt_len(data));
-    rt_free(packed);
+    n := raw_load(data.wrap_add(8));
+    mut err := 0;
+    if n != 0 {
+        err = rt_write_std(1, raw_load(data), n);
+    }
     rt_view_free(data);
     if err != 0 {
         rt_abort();
+    }
+    return 0;
+}
+fn rt_print_seq(s: u64, newline: u64) -> u64 {
+    n := raw_load(s.wrap_add(8));
+    if n != 0 {
+        if rt_write_std(1, raw_load(s), n) != 0 {
+            rt_abort();
+        }
+    }
+    if newline != 0 {
+        return rt_print_newline();
     }
     return 0;
 }
@@ -3920,26 +3934,77 @@ fn rt_wrapping_pow(base: u64, exponent: u64) -> u64 {
     }
     return result;
 }
-fn rt_print_number(n: u64, newline: u64) -> u64 {
-    buf := rt_alloc(32);
-    mut pos := 31;
-    mut remaining := n;
-    if newline {
-        pos = 30;
-        raw_putbyte(buf + 31, 10);
+fn rt_print_u64_chunk(val: u64, pad8: u64, nl: u64) -> u64 {
+    mut w := 0;
+    p := &mut w;
+    mut pos := 7;
+    mut rem := val;
+    if nl != 0 {
+        raw_putbyte(p + 7, 10);
+        pos = 6;
+    }
+    if pad8 != 0 {
+        mut k := 8;
+        while k != 0 {
+            k = k - 1;
+            raw_putbyte(p + k, 48 + rem % 10);
+            rem = rem / 10;
+        }
+        if rt_write_std(1, p, 8) != 0 {
+            rt_abort();
+        }
+        return 0;
     }
     while 1 {
-        raw_putbyte(buf + pos, 48 + remaining % 10);
-        remaining = remaining / 10;
-        if remaining == 0 {
+        raw_putbyte(p + pos, 48 + rem % 10);
+        rem = rem / 10;
+        if rem == 0 {
             break;
         }
         pos = pos - 1;
     }
-    err := rt_write_std(1, buf + pos, 32 - pos);
-    rt_free(buf);
-    if err != 0 {
+    if rt_write_std(1, p + pos, 8 - pos) != 0 {
         rt_abort();
+    }
+    return 0;
+}
+fn rt_print_number(n: u64, newline: u64) -> u64 {
+    if (n < 10000000) || ((newline == 0) && (n < 100000000)) {
+        mut w := 0;
+        p := &mut w;
+        mut pos := 7;
+        mut rem := n;
+        if newline != 0 {
+            raw_putbyte(p + 7, 10);
+            pos = 6;
+        }
+        while 1 {
+            raw_putbyte(p + pos, 48 + rem % 10);
+            rem = rem / 10;
+            if rem == 0 {
+                break;
+            }
+            pos = pos - 1;
+        }
+        if rt_write_std(1, p + pos, 8 - pos) != 0 {
+            rt_abort();
+        }
+        return 0;
+    }
+    hi := n / 100000000;
+    lo := n % 100000000;
+    if hi < 100000000 {
+        rt_print_u64_chunk(hi, 0, 0);
+        rt_print_u64_chunk(lo, 1, 0);
+    } else {
+        top := hi / 100000000;
+        mid := hi % 100000000;
+        rt_print_u64_chunk(top, 0, 0);
+        rt_print_u64_chunk(mid, 1, 0);
+        rt_print_u64_chunk(lo, 1, 0);
+    }
+    if newline != 0 {
+        return rt_print_newline();
     }
     return 0;
 }
@@ -3947,11 +4012,10 @@ fn rt_print_num(n: u64) -> u64 {
     return rt_print_number(n, 1);
 }
 fn rt_print_newline() -> u64 {
-    buf := rt_alloc(1);
-    raw_putbyte(buf, 10);
-    err := rt_write_std(1, buf, 1);
-    rt_free(buf);
-    if err != 0 {
+    mut w := 0;
+    p := &mut w;
+    raw_putbyte(p, 10);
+    if rt_write_std(1, p, 1) != 0 {
         rt_abort();
     }
     return 0;
@@ -11310,11 +11374,10 @@ fn rt_int_cast(v: u64, from: u64, to: u64) -> u64 {
 fn rt_print_int(v: u64, newline: u64, code: u64) -> u64 {
     signed := (code / 256) & 1;
     if signed & rt_int_neg(v) {
-        buf := rt_alloc(1);
-        raw_putbyte(buf, 45);
-        err := rt_write_std(1, buf, 1);
-        rt_free(buf);
-        if err != 0 {
+        mut w := 0;
+        p := &mut w;
+        raw_putbyte(p, 45);
+        if rt_write_std(1, p, 1) != 0 {
             rt_abort();
         }
         return rt_print_number(0.wrap_sub(v), newline);
@@ -11324,7 +11387,8 @@ fn rt_print_int(v: u64, newline: u64, code: u64) -> u64 {
 
 fn rt_print_bool(v: u64, newline: u64) -> u64 {
     n := 4 + (v == 0);
-    buf := rt_alloc(8);
+    mut w := 0;
+    buf := &mut w;
     if v {
         raw_putbyte(buf, 116);
         raw_putbyte(buf + 1, 114);
@@ -11342,9 +11406,7 @@ fn rt_print_bool(v: u64, newline: u64) -> u64 {
         raw_putbyte(buf + n, 10);
         m = n + 1;
     }
-    err := rt_write_std(1, buf, m);
-    rt_free(buf);
-    if err != 0 {
+    if rt_write_std(1, buf, m) != 0 {
         rt_abort();
     }
     return 0;
@@ -11570,6 +11632,353 @@ fn rt_print_raw(p: u64, n: u64) -> u64 {
     if rt_write_std(1, p, n) != 0 {
         rt_abort();
     }
+    return 0;
+}
+
+fn rt_print_utf8_cp(cp: u64) -> u64 {
+    mut w := 0;
+    p := &mut w;
+    mut len := 1;
+    if cp < 128 {
+        raw_putbyte(p, cp);
+    } else if cp < 2048 {
+        raw_putbyte(p, 192 | (cp / 64));
+        raw_putbyte(p + 1, 128 | (cp & 63));
+        len = 2;
+    } else if cp < 65536 {
+        raw_putbyte(p, 224 | (cp / 4096));
+        raw_putbyte(p + 1, 128 | ((cp / 64) & 63));
+        raw_putbyte(p + 2, 128 | (cp & 63));
+        len = 3;
+    } else {
+        raw_putbyte(p, 240 | (cp / 262144));
+        raw_putbyte(p + 1, 128 | ((cp / 4096) & 63));
+        raw_putbyte(p + 2, 128 | ((cp / 64) & 63));
+        raw_putbyte(p + 3, 128 | (cp & 63));
+        len = 4;
+    }
+    if rt_write_std(1, p, len) != 0 {
+        rt_abort();
+    }
+    return 0;
+}
+
+fn rt_print_fill(ch: u64, count: u64) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    if ch < 128 {
+        mut w := 0;
+        p := &mut w;
+        mut k := 0;
+        while k < 8 {
+            raw_putbyte(p + k, ch);
+            k += 1;
+        }
+        mut rem := count;
+        while rem >= 8 {
+            if rt_write_std(1, p, 8) != 0 {
+                rt_abort();
+            }
+            rem -= 8;
+        }
+        if rem != 0 {
+            if rt_write_std(1, p, rem) != 0 {
+                rt_abort();
+            }
+        }
+        return 0;
+    }
+    mut i := 0;
+    while i < count {
+        rt_print_utf8_cp(ch);
+        i += 1;
+    }
+    return 0;
+}
+
+fn rt_print_radix_digits(r0: u64, base: u64, n: u64, upper: u64) -> u64 {
+    mut pow := 1;
+    mut step := n - 1;
+    while step != 0 {
+        pow = pow * base;
+        step -= 1;
+    }
+    mut r := r0;
+    mut w := 0;
+    p := &mut w;
+    mut k := 0;
+    mut i := 0;
+    while i < n {
+        d := r / pow;
+        r = r - d * pow;
+        if pow >= base {
+            pow = pow / base;
+        }
+        mut ch := 48 + d;
+        if 9 < d {
+            if upper != 0 {
+                ch = 55 + d;
+            } else {
+                ch = 87 + d;
+            }
+        }
+        raw_putbyte(p + k, ch);
+        k += 1;
+        if k == 8 {
+            if rt_write_std(1, p, 8) != 0 {
+                rt_abort();
+            }
+            k = 0;
+        }
+        i += 1;
+    }
+    if k != 0 {
+        if rt_write_std(1, p, k) != 0 {
+            rt_abort();
+        }
+    }
+    return 0;
+}
+
+fn rt_print_radix_pad(v: u64, spec: u64, width: u64, fill: u64) -> u64 {
+    base := spec & 255;
+    bits := (spec >> 8) & 255;
+    upper := (spec >> 16) & 1;
+    align := (spec >> 20) & 3;
+    zero := (spec >> 24) & 1;
+    mut r := v;
+    if (bits != 0) & (bits < 64) {
+        r = r & ((1 << bits) - 1);
+    }
+    mut n := 1;
+    mut t := r / base;
+    while t != 0 {
+        n += 1;
+        t = t / base;
+    }
+    mut pad := 0;
+    if n < width {
+        pad = width - n;
+    }
+    if zero != 0 {
+        rt_print_fill(48, pad);
+        rt_print_radix_digits(r, base, n, upper);
+        return 0;
+    }
+    mut left := 0;
+    mut right := 0;
+    if align == 1 {
+        right = pad;
+    } else if align == 3 {
+        left = pad / 2;
+        right = pad - left;
+    } else {
+        left = pad;
+    }
+    rt_print_fill(fill, left);
+    rt_print_radix_digits(r, base, n, upper);
+    rt_print_fill(fill, right);
+    return 0;
+}
+
+fn rt_print_int_pad(v: u64, spec: u64, width: u64, fill: u64) -> u64 {
+    signed := spec & 1;
+    align := (spec >> 4) & 3;
+    zero := (spec >> 8) & 1;
+    mut neg := 0;
+    mut mag := v;
+    if (signed != 0) & rt_int_neg(v) {
+        neg = 1;
+        mag = 0.wrap_sub(v);
+    }
+    mut d := 1;
+    mut t := mag / 10;
+    while t != 0 {
+        d += 1;
+        t = t / 10;
+    }
+    total := d + neg;
+    mut pad := 0;
+    if total < width {
+        pad = width - total;
+    }
+    if zero != 0 {
+        if neg != 0 {
+            rt_print_fill(45, 1);
+        }
+        rt_print_fill(48, pad);
+        rt_print_radix_digits(mag, 10, d, 0);
+        return 0;
+    }
+    mut left := 0;
+    mut right := 0;
+    if align == 1 {
+        right = pad;
+    } else if align == 3 {
+        left = pad / 2;
+        right = pad - left;
+    } else {
+        left = pad;
+    }
+    rt_print_fill(fill, left);
+    if neg != 0 {
+        rt_print_fill(45, 1);
+    }
+    rt_print_radix_digits(mag, 10, d, 0);
+    rt_print_fill(fill, right);
+    return 0;
+}
+
+fn rt_print_seq_pad(s: u64, width: u64, align: u64, fill: u64) -> u64 {
+    ptr := raw_load(s);
+    n := raw_load(s.wrap_add(8));
+    mut chars := 0;
+    mut i := 0;
+    while i < n {
+        if (raw_byte(ptr + i) & 192) != 128 {
+            chars += 1;
+        }
+        i += 1;
+    }
+    mut pad := 0;
+    if chars < width {
+        pad = width - chars;
+    }
+    mut left := 0;
+    mut right := 0;
+    if align == 1 {
+        right = pad;
+    } else if align == 3 {
+        left = pad / 2;
+        right = pad - left;
+    } else {
+        left = pad;
+    }
+    rt_print_fill(fill, left);
+    rt_print_seq(s, 0);
+    rt_print_fill(fill, right);
+    return 0;
+}
+
+fn rt_print_bytes_pad(s: u64, mode: u64, width: u64, align: u64, fill: u64) -> u64 {
+    ptr := raw_load(s);
+    n := raw_load(s.wrap_add(8));
+    mut out_len := n * 2;
+    if mode != 0 {
+        out_len = 0;
+        mut i := 0;
+        while i < n {
+            b := raw_byte(ptr + i);
+            if (b == 92) | (b == 34) {
+                out_len += 2;
+            } else if (32 <= b) & (b <= 126) {
+                out_len += 1;
+            } else {
+                out_len += 4;
+            }
+            i += 1;
+        }
+    }
+    mut pad := 0;
+    if out_len < width {
+        pad = width - out_len;
+    }
+    mut left := 0;
+    mut right := 0;
+    if align == 1 {
+        right = pad;
+    } else if align == 3 {
+        left = pad / 2;
+        right = pad - left;
+    } else {
+        left = pad;
+    }
+    rt_print_fill(fill, left);
+    mut w := 0;
+    p := &mut w;
+    mut i := 0;
+    while i < n {
+        b := raw_byte(ptr + i);
+        if mode == 0 {
+            hi := b / 16;
+            lo := b & 15;
+            raw_putbyte(p, if hi < 10 { 48 + hi } else { 87 + hi });
+            raw_putbyte(p + 1, if lo < 10 { 48 + lo } else { 87 + lo });
+            if rt_write_std(1, p, 2) != 0 {
+                rt_abort();
+            }
+        } else if (b == 92) | (b == 34) {
+            raw_putbyte(p, 92);
+            raw_putbyte(p + 1, b);
+            if rt_write_std(1, p, 2) != 0 {
+                rt_abort();
+            }
+        } else if (32 <= b) & (b <= 126) {
+            raw_putbyte(p, b);
+            if rt_write_std(1, p, 1) != 0 {
+                rt_abort();
+            }
+        } else {
+            hi := b / 16;
+            lo := b & 15;
+            raw_putbyte(p, 92);
+            raw_putbyte(p + 1, 120);
+            raw_putbyte(p + 2, if hi < 10 { 48 + hi } else { 87 + hi });
+            raw_putbyte(p + 3, if lo < 10 { 48 + lo } else { 87 + lo });
+            if rt_write_std(1, p, 4) != 0 {
+                rt_abort();
+            }
+        }
+        i += 1;
+    }
+    rt_print_fill(fill, right);
+    return 0;
+}
+
+fn rt_print_char_pad(cp: u64, width: u64, align: u64, fill: u64) -> u64 {
+    mut pad := 0;
+    if 1 < width {
+        pad = width - 1;
+    }
+    mut left := 0;
+    mut right := 0;
+    if align == 1 {
+        right = pad;
+    } else if align == 3 {
+        left = pad / 2;
+        right = pad - left;
+    } else {
+        left = pad;
+    }
+    rt_print_fill(fill, left);
+    rt_print_utf8_cp(cp);
+    rt_print_fill(fill, right);
+    return 0;
+}
+
+fn rt_print_bool_pad(v: u64, width: u64, align: u64, fill: u64) -> u64 {
+    mut blen := 5;
+    if v != 0 {
+        blen = 4;
+    }
+    mut pad := 0;
+    if blen < width {
+        pad = width - blen;
+    }
+    mut left := 0;
+    mut right := 0;
+    if align == 1 {
+        right = pad;
+    } else if align == 3 {
+        left = pad / 2;
+        right = pad - left;
+    } else {
+        left = pad;
+    }
+    rt_print_fill(fill, left);
+    rt_print_bool(v, 0);
+    rt_print_fill(fill, right);
     return 0;
 }
 
@@ -12502,18 +12911,35 @@ fn rt_char_from(v: u64) -> u64 {
     return v;
 }
 fn rt_print_char(v: u64, newline: u64) -> u64 {
-    acc := rt_new();
-    rt_push_utf8(acc, v);
-    if newline {
-        rt_pushb(acc, 10);
+    mut w := 0;
+    buf := &mut w;
+    mut len := 0;
+    if v < 128 {
+        raw_putbyte(buf, v);
+        len = 1;
+    } else if v < 2048 {
+        raw_putbyte(buf, 192 | (v >> 6));
+        raw_putbyte(buf + 1, 128 | (v & 63));
+        len = 2;
+    } else if v < 65536 {
+        raw_putbyte(buf, 224 | (v >> 12));
+        raw_putbyte(buf + 1, 128 | ((v >> 6) & 63));
+        raw_putbyte(buf + 2, 128 | (v & 63));
+        len = 3;
+    } else {
+        raw_putbyte(buf, 240 | (v >> 18));
+        raw_putbyte(buf + 1, 128 | ((v >> 12) & 63));
+        raw_putbyte(buf + 2, 128 | ((v >> 6) & 63));
+        raw_putbyte(buf + 3, 128 | (v & 63));
+        len = 4;
     }
-    n := rt_len(acc);
-    packed := rt_pack(acc);
-    if rt_write_std(1, packed, n) != 0 {
+    if newline != 0 {
+        raw_putbyte(buf + len, 10);
+        len = len + 1;
+    }
+    if rt_write_std(1, buf, len) != 0 {
         rt_abort();
     }
-    rt_free(packed);
-    rt_drop_seq(acc);
     return 0;
 }
 fn rt_char_upper(v: u64) -> u64 {

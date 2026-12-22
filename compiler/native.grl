@@ -1013,6 +1013,10 @@ struct C {
     // Copy-backs for `p: &mut R` callback parameters: (C pointer slot, copy slot, bytes) triples.
     export_copyback: []u64,
     rnames: [][]u8,
+    rnames_used: []u64,
+    rnames_pos: []u64,
+    rnames_own_start: u64,
+    rnames_own_end: u64,
     tnames: [][]u8,
     closures: []Closure,
     fn_thunk_used: u64,
@@ -19931,6 +19935,9 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
                 for i in c.rnames.len() {
                     if same(c.rnames[i], name) {
                         found = i + 1;
+                        if i < c.rnames_used.len() {
+                            c.rnames_used[i] = 1;
+                        }
                     }
                 }
                 if found == 0 {
@@ -22617,15 +22624,77 @@ fn region_id(c: &mut C) -> u64 {
     for i in c.rnames.len() {
         mut r := &c.rnames[i];
         if same(r, n) {
+            if i < c.rnames_used.len() {
+                c.rnames_used[i] = 1;
+            }
             return i + 1;
         }
     }
     fail(&mut c, "undeclared lifetime");
     return 0;
 }
+fn is_effect_lifetime_name(name: &[u8]) -> bool {
+    return same(name, "no_alloc") || same(name, "no_panic") || same(name, "no_block")
+        || same(name, "no_suspend") || same(name, "no_host") || same(name, "deterministic")
+        || same(name, "alloc") || same(name, "panic") || same(name, "block")
+        || same(name, "suspend") || same(name, "host") || same(name, "blocking")
+        || same(name, "pure") || same(name, "bounded");
+}
+fn is_type_lifetime_name(name: &[u8]) -> bool {
+    return same(name, "u8") || same(name, "u16") || same(name, "u32") || same(name, "u64")
+        || same(name, "i8") || same(name, "i16") || same(name, "i32") || same(name, "i64")
+        || same(name, "f32") || same(name, "f64") || same(name, "bool") || same(name, "char")
+        || same(name, "string") || same(name, "str") || same(name, "never")
+        || same(name, "usize") || same(name, "isize") || same(name, "void") || same(name, "error")
+        || same(name, "c_char") || same(name, "c_int") || same(name, "c_uint")
+        || same(name, "c_long") || same(name, "c_ulong") || same(name, "c_short")
+        || same(name, "c_ushort") || same(name, "c_void") || same(name, "c_size")
+        || same(name, "c_ssize") || same(name, "cfn") || same(name, "dyn") || same(name, "self");
+}
+fn is_keyword_lifetime_name(name: &[u8]) -> bool {
+    return is_keyword(name)
+        || same(name, "fn") || same(name, "let") || same(name, "const") || same(name, "pub")
+        || same(name, "use") || same(name, "mod") || same(name, "module") || same(name, "struct")
+        || same(name, "enum") || same(name, "interface") || same(name, "impl") || same(name, "type")
+        || same(name, "distinct") || same(name, "extern") || same(name, "as") || same(name, "is")
+        || same(name, "where") || same(name, "with") || same(name, "move") || same(name, "copy")
+        || same(name, "keep") || same(name, "linear") || same(name, "drop")
+        || same(name, "requires") || same(name, "ensures") || same(name, "invariant")
+        || same(name, "crate") || same(name, "package") || same(name, "super")
+        || same(name, "byval") || same(name, "some") || same(name, "any")
+        || same(name, "and") || same(name, "or") || same(name, "not")
+        || same(name, "yield") || same(name, "async") || same(name, "await")
+        || same(name, "try") || same(name, "spawn");
+}
+fn check_unused_lifetimes(c: &mut C) {
+    if (c.raw != 0) || (c.validating != 0) || (c.bindings.len() != 0) {
+        return;
+    }
+    mut i := c.rnames_own_start;
+    while (i < c.rnames_own_end) && (i < c.rnames.len()) && (i < c.rnames_used.len()) {
+        if c.rnames_used[i] == 0 {
+            mut msg := copy_bytes("unused lifetime parameter `");
+            push_bytes(&mut msg, c.rnames[i]);
+            push_bytes(&mut msg, "`");
+            mut help := copy_bytes("remove `");
+            push_bytes(&mut help, c.rnames[i]);
+            push_bytes(&mut help, "` from `<...>`, or use it in a reference type (`&");
+            push_bytes(&mut help, c.rnames[i]);
+            push_bytes(&mut help, " T`)");
+            diag_help(&mut c, help);
+            fail_at(&mut c, c.rnames_pos[i], msg);
+        }
+        i += 1;
+    }
+    return;
+}
 fn lifetime_parameters(c: &mut C) {
     c.assoc_eqs = []u64();
     c.rnames = [][]u8();
+    c.rnames_used = []u64();
+    c.rnames_pos = []u64();
+    c.rnames_own_start = 0;
+    c.rnames_own_end = 0;
     c.tnames = [][]u8();
     c.type_bounds = []u64();
     c.type_interfaces = [][]u64();
@@ -22685,6 +22754,7 @@ fn lifetime_parameters(c: &mut C) {
                 expect(&mut c, ",");
                 continue;
             }
+            at_param := c.pos;
             n := ident(&mut c);
             is_type := (64 < n[0]) && (n[0] < 91);
             if is_type {
@@ -22851,15 +22921,40 @@ fn lifetime_parameters(c: &mut C) {
                     fail(&mut c, "lifetimes must precede type parameters");
                 }
                 if same(n, "static") {
-                    fail(&mut c, "`static` cannot be declared as a lifetime parameter; `static` is built in");
+                    fail_at(&mut c, at_param, "`static` cannot be declared as a lifetime parameter; `static` is built in");
+                }
+                if is_effect_lifetime_name(n) {
+                    mut msg := copy_bytes("`");
+                    push_bytes(&mut msg, n);
+                    push_bytes(&mut msg, "` is an effect name and cannot be declared as a lifetime parameter");
+                    mut help := copy_bytes("put effects in front with `$` (`$");
+                    push_bytes(&mut help, n);
+                    push_bytes(&mut help, " fn ...`), or declare an effect parameter with `<$E>`");
+                    diag_help(&mut c, help);
+                    fail_at(&mut c, at_param, msg);
+                }
+                if is_type_lifetime_name(n) {
+                    mut msg := copy_bytes("`");
+                    push_bytes(&mut msg, n);
+                    push_bytes(&mut msg, "` is a type name and cannot be declared as a lifetime parameter");
+                    fail_at(&mut c, at_param, msg);
+                }
+                if is_keyword_lifetime_name(n) {
+                    mut msg := copy_bytes("`");
+                    push_bytes(&mut msg, n);
+                    push_bytes(&mut msg, "` is a keyword and cannot be declared as a lifetime parameter");
+                    fail_at(&mut c, at_param, msg);
                 }
                 for i in c.rnames.len() {
                     mut r := &c.rnames[i];
                     if same(r, n) {
-                        fail(&mut c, "duplicate lifetime");
+                        fail_at(&mut c, at_param, "duplicate lifetime");
                     }
                 }
                 c.rnames.push(n);
+                c.rnames_used.push(0);
+                c.rnames_pos.push(at_param);
+                c.rnames_own_end = c.rnames.len();
             }
             if eat(&mut c, ">") {
                 break;
@@ -27162,6 +27257,9 @@ fn lifetime_region(c: &mut C, name: &[u8]) -> u64 {
     for i in c.rnames.len() {
         r := &c.rnames[i];
         if same(r, name) {
+            if i < c.rnames_used.len() {
+                c.rnames_used[i] = 1;
+            }
             return i + 1;
         }
     }
@@ -28762,6 +28860,9 @@ fn decl(c: &mut C, pass: u64) {
     first := c.fields.len();
     while reverse.len() != 0 {
         c.fields.push(reverse.pop() ?? panic("reverse is not empty"));
+    }
+    if pass == 2 {
+        check_unused_lifetimes(&mut c);
     }
     carried := c.decls[d - 1].declared_at.copy();
     c.decls[d - 1] = Decl {
@@ -33069,6 +33170,10 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         diag_json: []u8(),
         export_copyback: []u64(),
         rnames: [][]u8(),
+        rnames_used: []u64(),
+        rnames_pos: []u64(),
+        rnames_own_start: 0,
+        rnames_own_end: 0,
         tnames: [][]u8(),
         closures: par_clone_closures(&s.closures),
         fn_thunk_used: s.fn_thunk_used,
@@ -35198,6 +35303,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.output_region = 0;
     c.result = ret;
     if pass == 2 {
+        check_unused_lifetimes(&mut c);
         if find_func_direct(&mut c, m, name) != 0 {
             // The name token sits right after `fn`, so the caret lands on the declaration itself
             // rather than on whatever the signature ended with.
@@ -36449,6 +36555,9 @@ fn interface_declaration(c: &mut C, pass: u64) {
             }
         }
         c.output_region = 0;
+        if pass == 2 {
+            check_unused_lifetimes(&mut c);
+        }
         // `fn name(...) -> T { body }` is a default: an implementation may leave it out.
         mut default := 0;
         mut default_text := []u8();
@@ -37363,10 +37472,26 @@ fn prepend_impl_params(c: &mut C) {
     mut bd := copy_numbers(&p.bounds);
     mut it := copy_constraints(&p.interfaces);
     own_r := copy_names(&c.rnames);
+    own_ru := copy_numbers(&c.rnames_used);
+    own_rp := copy_numbers(&c.rnames_pos);
+    own_r_end := c.rnames_own_end;
+    mut ru := []u64();
+    mut rp := []u64();
+    for i in rn.len() {
+        ru.push(1);
+        rp.push(0);
+    }
+    r_shift := rn.len();
     for i in own_r.len() {
         x := &own_r[i];
         rn.push(x.copy());
+        ru.push(if i < own_ru.len() { own_ru[i] } else { 0 });
+        rp.push(if i < own_rp.len() { own_rp[i] } else { 0 });
     }
+    c.rnames_used = ru;
+    c.rnames_pos = rp;
+    c.rnames_own_start = r_shift;
+    c.rnames_own_end = r_shift + own_r_end;
     own_t := copy_names(&c.tnames);
     for i in own_t.len() {
         x := &own_t[i];
@@ -37498,6 +37623,9 @@ fn implementation(c: &mut C, pass: u64) {
         }
         module := module_copy(&mut c);
         ty := parse_inherent_owner(&mut c);
+        if pass == 2 {
+            check_unused_lifetimes(&mut c);
+        }
         mut owner := 0;
         if (ty_kind(&mut c, ty) == 8) && !written_named(&mut c, ty) {
             decl_owner := ty_arg(&mut c, ty) + 1;
@@ -37701,6 +37829,7 @@ fn implementation(c: &mut C, pass: u64) {
     }
     mut id := find_implementation_args(&mut c, contract, ty, copy_numbers(&impl_args));
     if pass == 2 {
+        check_unused_lifetimes(&mut c);
         if (id != 0) || intersects_impl(&mut c, contract, ty, &impl_args) {
             fail(&mut c, "overlapping interface implementation");
         }
@@ -61676,6 +61805,11 @@ fn print_builtin(c: &mut C, newline: u64) -> Val {
         }
         return val(imm(&mut c, 0), 1);
     }
+    if (kind(&mut c) == 8) && (next_kind(&mut c) == 41) {
+        print_fstring(&mut c, newline);
+        expect(&mut c, ")");
+        return val(imm(&mut c, 0), 1);
+    }
     input := expr(&mut c, 0);
     expect(&mut c, ")");
     print_value(&mut c, input, newline);
@@ -61702,12 +61836,11 @@ fn fstring_lit(c: &mut C) -> Val {
     c.fmt_text = old;
     return v;
 }
-fn fstring_text(c: &mut C) -> Val {
+fn fstring_into(c: &mut C, acc: u64) -> bool {
     p := c.pos;
     st := c.toks[p].start;
     en := c.toks[p].end;
     src := c.src[st..en].copy();
-    acc := invoke(&mut c, "rt_new", []u64());
     mut raw := false;
     mut piece := []u8();
     close := src.len() - 1;
@@ -61791,10 +61924,225 @@ fn fstring_text(c: &mut C) -> Val {
     push_bytes(&mut piece, decode_span(&mut c, &src, seg, close, false));
     format_raw(&mut c, acc, piece);
     advance(&mut c);
+    return raw;
+}
+fn fstring_text(c: &mut C) -> Val {
+    acc := invoke(&mut c, "rt_new", []u64());
+    raw := fstring_into(&mut c, acc);
     if raw {
         invoke(&mut c, "rt_utf8", one(acc));
     }
     return own(&mut c, acc, 3);
+}
+fn print_fstring_spec(c: &mut C, sp: FormatSpec, value: Val) {
+    original := value.t;
+    if ((sp.radix == 120) || (sp.radix == 63)) && byte_arg(&mut c, value.ty) {
+        if sp.precision != 18446744073709551615 {
+            fail(&mut c, "{:x} and {:?} on bytes take no precision");
+        }
+        d := deref(&mut c, value);
+        observe(&mut c, d.t);
+        align := if sp.align == 0 { 1 } else { sp.align };
+        mode := if sp.radix == 63 { 1 } else { 0 };
+        mut args := []u64();
+        args.push(d.t);
+        args.push(imm(&mut c, mode));
+        args.push(imm(&mut c, sp.width));
+        args.push(imm(&mut c, align));
+        args.push(imm(&mut c, sp.fill));
+        invoke(&mut c, "rt_print_bytes_pad", args);
+        release_temporary(&mut c, original);
+        return;
+    }
+    if sp.radix == 63 {
+        fail(&mut c, "{:?} formats bytes (escaped); text and numbers print with {}");
+    }
+    if sp.radix != 0 {
+        vk := ty_kind(&mut c, value.ty);
+        if (sp.precision != 18446744073709551615) || !((value.ty == 0) || (vk == 18)) {
+            fail(&mut c, "{:x}, {:X}, {:b} and {:o} need an integer argument (and no precision)");
+        }
+        mut base := 16;
+        if sp.radix == 98 {
+            base = 2;
+        } else if sp.radix == 111 {
+            base = 8;
+        }
+        mut flags := 64;
+        if vk == 18 {
+            flags = ty_arg(&mut c, value.ty);
+        }
+        if sp.radix == 88 {
+            flags = flags + 256;
+        }
+        align := if sp.align == 0 { 2 } else { sp.align };
+        bits := flags & 255;
+        upper := (flags >> 8) & 1;
+        spec := base | (bits << 8) | (upper << 16) | (align << 20) | (sp.zero << 24);
+        mut args := []u64();
+        args.push(value.t);
+        args.push(imm(&mut c, spec));
+        args.push(imm(&mut c, sp.width));
+        args.push(imm(&mut c, sp.fill));
+        invoke(&mut c, "rt_print_radix_pad", args);
+        release_temporary(&mut c, original);
+        return;
+    }
+    if sp.precision == 18446744073709551615 {
+        d := deref(&mut c, value);
+        dk := ty_kind(&mut c, d.ty);
+        if (c.raw == 0) && (c.fmt_text != 0) && byte_arg(&mut c, value.ty) {
+            diag_help(&mut c, "write `{b:x}` for hex, `{b:?}` for the escaped form, or `{b.to_text_lossy()}`");
+            fail(&mut c, "bytes are not text: formatting them into text needs a policy");
+        }
+        if (dk == 1) || (dk == 18) {
+            observe(&mut c, d.t);
+            align := if sp.align == 0 { 2 } else { sp.align };
+            signed := if dk == 18 { (int_code(&mut c, d.ty) >> 8) & 1 } else { 0 };
+            spec := signed | (align << 4) | (sp.zero << 8);
+            mut args := []u64();
+            args.push(d.t);
+            args.push(imm(&mut c, spec));
+            args.push(imm(&mut c, sp.width));
+            args.push(imm(&mut c, sp.fill));
+            invoke(&mut c, "rt_print_int_pad", args);
+            release_temporary(&mut c, original);
+            return;
+        }
+        if (dk == 3) || (dk == 4) || (dk == 5) {
+            observe(&mut c, d.t);
+            align := if sp.align == 0 { 1 } else { sp.align };
+            mut args := []u64();
+            args.push(d.t);
+            args.push(imm(&mut c, sp.width));
+            args.push(imm(&mut c, align));
+            args.push(imm(&mut c, sp.fill));
+            invoke(&mut c, "rt_print_seq_pad", args);
+            release_temporary(&mut c, original);
+            return;
+        }
+        if dk == 22 {
+            observe(&mut c, d.t);
+            align := if sp.align == 0 { 1 } else { sp.align };
+            mut args := []u64();
+            args.push(d.t);
+            args.push(imm(&mut c, sp.width));
+            args.push(imm(&mut c, align));
+            args.push(imm(&mut c, sp.fill));
+            invoke(&mut c, "rt_print_char_pad", args);
+            release_temporary(&mut c, original);
+            return;
+        }
+        if dk == 19 {
+            observe(&mut c, d.t);
+            align := if sp.align == 0 { 1 } else { sp.align };
+            mut args := []u64();
+            args.push(d.t);
+            args.push(imm(&mut c, sp.width));
+            args.push(imm(&mut c, align));
+            args.push(imm(&mut c, sp.fill));
+            invoke(&mut c, "rt_print_bool_pad", args);
+            release_temporary(&mut c, original);
+            return;
+        }
+    }
+    acc := invoke(&mut c, "rt_new", []u64());
+    format_spec_value(&mut c, acc, sp, value);
+    zero := imm(&mut c, 0);
+    invoke(&mut c, "rt_print_acc", two(acc, zero));
+    return;
+}
+fn print_fstring(c: &mut C, newline: u64) {
+    old := c.fmt_text.replace(1);
+    p := c.pos;
+    st := c.toks[p].start;
+    en := c.toks[p].end;
+    src := c.src[st..en].copy();
+    mut piece := []u8();
+    close := src.len() - 1;
+    mut seg := 2;
+    mut i := 2;
+    while i < close {
+        b := src[i];
+        if b == 92 {
+            if (i + 2 < close) && (src[i + 1] == 117) && (src[i + 2] == 123) {
+                i += 3;
+                while (i < close) && (src[i] != 125) {
+                    i += 1;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        mut next := 0;
+        if i + 1 < close {
+            next = src[i + 1];
+        }
+        if ((b == 123) && (next == 123)) || ((b == 125) && (next == 125)) {
+            push_bytes(&mut piece, decode_span(&mut c, &src, seg, i, false));
+            piece.push(b);
+            i += 2;
+            seg = i;
+            continue;
+        }
+        if b == 125 {
+            format_brace_refuse(&mut c, &src, i);
+        }
+        if b != 123 {
+            i += 1;
+            continue;
+        }
+        push_bytes(&mut piece, decode_span(&mut c, &src, seg, i, false));
+        mut bad := 0;
+        stop := lexer::fstring_hole_end(&src, i, &mut bad);
+        if (bad != 0) || (close < stop) {
+            fail(&mut c, "unclosed f-string hole: close it with `}` (write `{{` for a literal brace)");
+        }
+        colon := fstring_spec_colon(&src, i + 1, stop - 1);
+        mut code_end := stop - 1;
+        if colon != 0 {
+            code_end = colon;
+        }
+        code := src[i + 1..code_end].copy();
+        mut blank := true;
+        for k in code.len() {
+            if !((code[k] == 32) || (code[k] == 9) || (code[k] == 10) || (code[k] == 13)) {
+                blank = false;
+            }
+        }
+        if blank {
+            diag_help(&mut c, "write the value to show inside the braces (`{x}`), or `{{` / `}}` for literal braces");
+            fail(&mut c, "an f-string hole needs an expression");
+        }
+        print_raw(&mut c, piece);
+        piece = []u8();
+        value := virtual_expr(&mut c, st + i + 1, &code);
+        if colon != 0 {
+            mut spec := copy_bytes("{");
+            push_bytes(&mut spec, src[colon..stop]);
+            sp := parse_spec(&mut c, &spec, 0);
+            if sp.end != spec.len() {
+                fail(&mut c, "bad format spec (expected {:[fill][<^>][0][width][.precision][x|X|b|o]})");
+            }
+            print_fstring_spec(&mut c, sp, value);
+        } else {
+            if (c.raw == 0) && (c.fmt_text != 0) && byte_arg(&mut c, value.ty) {
+                diag_help(&mut c, "write `{b:x}` for hex, `{b:?}` for the escaped form, or `{b.to_text_lossy()}`");
+                fail(&mut c, "bytes are not text: formatting them into text needs a policy");
+            }
+            print_value(&mut c, value, 0);
+        }
+        i = stop;
+        seg = i;
+    }
+    push_bytes(&mut piece, decode_span(&mut c, &src, seg, close, false));
+    print_raw(&mut c, piece);
+    advance(&mut c);
+    if newline != 0 {
+        invoke(&mut c, "rt_print_newline", []u64());
+    }
+    c.fmt_text = old;
+    return;
 }
 // The offset of the `:` that starts a hole's format spec in `text[from..to]`: the first one outside
 // brackets, strings and character literals that is not half of a `::` path. 0 when there is none.
@@ -62779,18 +63127,10 @@ fn print_value_inner(c: &mut C, input: Val, newline: u64, keep: u64) {
                     }
                     print_refuse(&mut c, value.ty);
                 }
-                ty := intern_full(&mut c, 5, 0, 0, []u64());
-                slot := view_of(&mut c, value.t);
-                own(&mut c, slot, ty);
-                view_bonds(&mut c, slot, value.t, 0, false);
-                move_out(&mut c, val(slot, ty));
-                invoke(&mut c, "f_host_print", one(slot));
-                close_loans(&mut c);
+                line := imm(&mut c, newline);
+                invoke(&mut c, "rt_print_seq", two(value.t, line));
                 if keep == 0 {
                     release_temporary(&mut c, original);
-                }
-                if newline != 0 {
-                    invoke(&mut c, "rt_print_newline", []u64());
                 }
             }
         }
@@ -75289,7 +75629,30 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             start = invoke(&mut c, "rt_len", one(xt));
         }
         old := c.fmt_text.replace((k == 4).u64());
-        raw := format_pieces(&mut c, xt);
+        mut raw := false;
+        if (kind(&mut c) == 8) && (next_kind(&mut c) == 41) {
+            raw = fstring_into(&mut c, xt);
+            expect(&mut c, ")");
+        } else if (kind(&mut c) != 3) || (next_kind(&mut c) == 41) {
+            if (kind(&mut c) == 3) && (next_kind(&mut c) == 41) {
+                refuse_plain_capture(&mut c, decode_literal(&mut c, c.pos));
+            }
+            arg := expr(&mut c, 0);
+            expect(&mut c, ")");
+            d := deref(&mut c, arg);
+            if !is_str(&mut c, arg.ty) && !is_str(&mut c, d.ty) && (ty_kind(&mut c, d.ty) != 4) {
+                if (k == 3) && byte_arg(&mut c, arg.ty) {
+                    raw = true;
+                } else {
+                    fail(&mut c, "write_fmt requires an f-string or text (`&str` / `string`)");
+                }
+            }
+            observe(&mut c, d.t);
+            invoke(&mut c, "rt_fmt_seq", two(xt, d.t));
+            release_temporary(&mut c, arg.t);
+        } else {
+            raw = format_pieces(&mut c, xt);
+        }
         c.fmt_text = old;
         if (k == 4) && raw {
             invoke(&mut c, "rt_utf8_from", two(xt, start));
@@ -99799,6 +100162,10 @@ pub fn main() -> u64 {
         diag_json: []u8(),
         export_copyback: []u64(),
         rnames: [][]u8(),
+        rnames_used: []u64(),
+        rnames_pos: []u64(),
+        rnames_own_start: 0,
+        rnames_own_end: 0,
         tnames: [][]u8(),
         closures: []Closure(),
         fn_thunk_used: 0,
