@@ -393,6 +393,8 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
       add(T, `b_${b.id}_pass_return`, `${p}fn f<a>(v: ${b.tyA}) -> ${b.tyA} { v }\nfn main() { ${b.setup} v := f(${b.expr}); println(f"{${b.read}}"); }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_struct_field`, `${p}struct H<a> { v: ${b.tyA} }\nfn main() { ${b.setup} h := H { v: ${b.expr} }; { v } := h; println(f"{${b.read}}"); }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_vec`, `${p}fn main() { ${b.setup} mut l: []${b.tyParen} = []; l.push(${b.expr}); if Some(v) := l.pop() { println(f"{${b.read}}"); } }`, { expect: 'ok', stdout: b.out });
+      add(T, `b_${b.id}_vec_ctor_empty`, `${p}fn main() { ${b.setup} mut l := []${b.tyParen}(); l.push(${b.expr}); if Some(v) := l.pop() { println(f"{${b.read}}"); } }`, { expect: 'ok', stdout: b.out });
+      add(T, `b_${b.id}_map_ctor_empty`, `${p}fn main() { ${b.setup} mut m := [u64: ${b.ty}](); m.insert(1, ${b.expr}); if Some(v) := m.remove(&1) { println(f"{${b.read}}"); } }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_vec_lit`, `${p}fn main() { ${b.setup} l := [${b.expr}]; println(f"{l.len() + 6}"); }`, { expect: 'ok', stdout: '7' });
       add(T, `b_${b.id}_for_val`, `${p}fn main() { ${b.setup} mut l: []${b.tyParen} = []; l.push(${b.expr}); for v in l { println(f"{${b.read}}"); } }`, { expect: 'ok', stdout: b.out });
       add(T, `b_${b.id}_fixed_array`, `${p}fn main() { ${b.setup} l: [1]${b.tyParen} = [${b.expr}]; println(f"{l.len() + 6}"); }`, { expect: 'ok', stdout: '7' });

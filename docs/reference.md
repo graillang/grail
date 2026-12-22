@@ -543,7 +543,7 @@ fn main() {
 
 - Generic parameter lists place lifetimes (lowercase) before type parameters (`UpperCamel`),
   value parameters (`<@N: u64>` or `<@B: bool>`), and effect parameters (`<$E>` or with a default
-  constraint `<$E = $no_suspend>`): `fn f<a, T: Shape, @N: u64, $E>(...)`.
+  constraint `<$E = no_suspend>`): `fn f<a, T: Shape, @N: u64, $E>(...)`.
 - Every generic instantiation is **monomorphized** (specialized); templates are checked with opaque
   affine type variables before instantiation. Expanding polymorphic recursion is rejected (E6117).
 - Type/value arguments are inferred or written directly without turbofish: `identity<u64>(x)`,
@@ -552,7 +552,7 @@ fn main() {
   `Share`, `Owned`, `Plain` for owned drop-free inline data such as `bump::Region` elements),
   `Ordinal` (built-in interface for fieldless enums with at most 64 variants, exposing
   `.ordinal()`), callable bounds (`F: Fn(u64) -> u64`), effect parameters (`<$E>` or
-  `<$E = $no_suspend>`, instantiated with an effect set such as `$no_suspend`, `$no_alloc`, or
+  `<$E = no_suspend>`, instantiated with an effect set such as `$no_suspend`, `$no_alloc`, or
   `$none` and propagated through callable types `Fn<..., $E>`), and `T: linear` (promises the body
   treats `T` linearly and never silently drops it, so callers may pass either ordinary affine
   types or linear/must-handle result types, E6201). Combine bounds with `+`.
@@ -1014,7 +1014,7 @@ needs a body. See [declarations versus facts](design/effects.md#interface-files)
 ### Effect Polymorphism on Callables
 
 - **Effect parameters (`<$E>`):** Functions, methods, and interface methods may declare an effect
-  parameter `<$E>` (or with a default constraint `<$E = $no_suspend>`) to parameterize a higher-order
+  parameter `<$E>` (or with a default constraint `<$E = no_suspend>`) to parameterize a higher-order
   operation over the effects its callback is allowed to perform:
   - Use `$E` inside callable property lists (`f: FnOnce<$E>(&mut T) -> R`) and on the function's
     own effect propagation so callers do not need duplicated `*_may_suspend` variants (for example,

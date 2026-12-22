@@ -1,0 +1,1099 @@
+#!/usr/bin/env bun
+// Differential program generator v1 (docs/design/design-completion.md, Phase 1 / Confidence).
+//
+// Two halves:
+//   1. Valid random feature-mixing programs checked differentially across:
+//        - `grail check`
+//        - Native dev build (`grail build`) — cold cache & warm cache
+//        - LLVM release build (`grail build --release`)
+//        - Memory-checking interpreter (`grail run --check`)
+//        - Cross-module `.iface` separate compilation (for 2-module programs)
+//      Every mode must exit 0 and produce byte-for-byte identical stdout.
+//   2. Same-family programs with one deliberate break across 6 classes:
+//        `type`, `size`, `effect`, `borrow`, `must_use`, `visibility`
+//      Every mutated program must be refused (exit != 0), never ICE/crash,
+//      and carry a diagnostic error code (`error[E...]`).
+
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { buildCompiler, hostTarget } from './native.mjs';
+
+function parseArgs(argv) {
+  const opts = {
+    seed: 20261222,
+    count: 200,
+    invalid: 200,
+    jobs: Math.max(1, Number(process.env.GRAIL_JOBS || 16)),
+    modes: 'all', // 'all' | 'fast'
+    grail: null,
+    only: null, // 'valid:N' | 'invalid:N'
+    keepFailures: null,
+    jsonOut: null,
+    requireCode: true,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--seed') opts.seed = Number(argv[++i]);
+    else if (a === '--count') opts.count = Number(argv[++i]);
+    else if (a === '--invalid') opts.invalid = Number(argv[++i]);
+    else if (a === '--jobs') opts.jobs = Math.max(1, Number(argv[++i]));
+    else if (a === '--modes') opts.modes = argv[++i];
+    else if (a === '--grail') opts.grail = resolve(argv[++i]);
+    else if (a === '--only') opts.only = argv[++i];
+    else if (a === '--keep-failures') opts.keepFailures = resolve(argv[++i]);
+    else if (a === '--json') opts.jsonOut = resolve(argv[++i]);
+    else if (a === '--no-require-code') opts.requireCode = false;
+    else {
+      console.error(`unknown argument: ${a}`);
+      process.exit(2);
+    }
+  }
+  return opts;
+}
+
+// Deterministic 32-bit PRNG (Mulberry32) keyed per (seed, salt, index).
+function makeRng(seed, salt, index) {
+  let a = (Math.imul(seed ^ 0x9e3779b9, 0x85ebca6b) ^ Math.imul(salt, 0xc2b2ae35) ^ Math.imul(index + 1, 0x27d4eb2d)) >>> 0;
+  return {
+    u32() {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0);
+    },
+    int(lo, hi) {
+      return lo + (this.u32() % (hi - lo + 1));
+    },
+    pick(arr) {
+      return arr[this.u32() % arr.length];
+    },
+    bool(p = 0.5) {
+      return (this.u32() / 0x100000000) < p;
+    },
+  };
+}
+
+function runCmd(cmd, args, { cwd, env, timeout = 45_000 } = {}) {
+  return new Promise(resolvePromise => {
+    const child = spawn(cmd, args, {
+      cwd,
+      env: { ...process.env, SDL_AUDIODRIVER: 'dummy', ...(env || {}) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let killed = false;
+    const timer = setTimeout(() => {
+      killed = true;
+      child.kill('SIGKILL');
+    }, timeout);
+    child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      resolvePromise({ code: code ?? -1, signal: signal || null, timedOut: killed, stdout, stderr });
+    });
+    child.on('error', err => {
+      clearTimeout(timer);
+      resolvePromise({ code: -1, signal: 'ERR', timedOut: false, stdout, stderr: String(err) });
+    });
+  });
+}
+
+function isCrash(res) {
+  if (res.timedOut) return true;
+  if (res.signal) return true;
+  if (res.code < 0 || res.code >= 128) return true;
+  const out = `${res.stdout}\n${res.stderr}`;
+  return /runtime abort|assertion failed|Segmentation fault|SIGSEGV|SIGABRT|SIGBUS|SIGFPE|internal compiler error/i.test(out);
+}
+
+// ---------------------------------------------------------------------------
+// Half 1: Valid feature-mixing program generators
+// ---------------------------------------------------------------------------
+
+function genArithmeticNarrowFloat(rng, multiMod) {
+  const u8a = rng.int(1, 100);
+  const u8b = rng.int(1, 100);
+  const i8a = rng.int(-40, 40);
+  const i8b = rng.int(-40, 40);
+  const i16a = rng.int(-500, 500);
+  const i16b = rng.int(1, 50);
+  const i32a = rng.int(-10000, 10000);
+  const i32b = rng.int(1, 97);
+  const u64a = rng.int(10, 50000);
+  const u64b = rng.int(1, 997);
+  const f32a = (rng.int(-50, 50) / 4).toFixed(2);
+  const f32b = (rng.int(1, 40) / 4).toFixed(2);
+  const f64a = (rng.int(-100, 100) / 8).toFixed(3);
+  const f64b = (rng.int(1, 80) / 8).toFixed(3);
+  const useWrap = rng.bool();
+
+  const helper = `module helper;
+use order;
+
+$copy $derive(Eq, Ord)
+pub struct Metric {
+    pub tag: u8,
+    pub score: f64,
+    pub delta: i16,
+    pub flag: bool,
+}
+
+pub const LABEL: &str = "m_${rng.int(1, 99)}";
+
+$no_alloc $no_panic
+pub fn mix_u8(a: u8, b: u8) -> u8 {
+    ${useWrap ? 'a.wrap_add(b).wrap_sub(a & b)' : 'a.wrap_add(b) ^ (a & b)'}
+}
+
+$no_alloc
+pub fn mix_u8_chk(a: u8, b: u8) -> u8 {
+    ((a.u64() + b.u64()) % 251).u8()
+}
+
+$no_alloc
+pub fn mix_i32(a: i32, b: i32) -> i32 {
+    q := a / b;
+    r := a % b;
+    q.wrap_mul(b).wrap_add(r)
+}
+
+$no_alloc
+pub fn f32_step(x: f32, y: f32) -> i32 {
+    z := (x * 2.0 + y) - y;
+    if z > x { 1 } else if z < x { -1 } else { 0 }
+}
+`;
+
+  const main = `${multiMod ? 'use helper;\n' : ''}use order;
+
+${multiMod ? '' : helper.replace(/^module helper;\nuse order;\n/, '')}
+fn main() {
+    a8: u8 = ${u8a};
+    b8: u8 = ${u8b};
+    s8: i8 = ${i8a};
+    t8: i8 = ${i8b};
+    a16: i16 = ${i16a};
+    b16: i16 = ${i16b};
+    a32: i32 = ${i32a};
+    b32: i32 = ${i32b};
+    a64: u64 = ${u64a};
+    b64: u64 = ${u64b};
+    x32: f32 = ${f32a};
+    y32: f32 = ${f32b};
+    x64: f64 = ${f64a};
+    y64: f64 = ${f64b};
+    m1 := ${multiMod ? 'helper::' : ''}Metric { tag: ${multiMod ? 'helper::' : ''}mix_u8(a8, b8) ^ ${multiMod ? 'helper::' : ''}mix_u8_chk(a8, b8), score: x64 + y64, delta: a16 / b16, flag: s8 < t8 };
+    m2 := ${multiMod ? 'helper::' : ''}Metric { tag: m1.tag, score: x64, delta: a16 % b16, flag: s8 >= t8 };
+    r32 := ${multiMod ? 'helper::' : ''}mix_i32(a32, b32);
+    fs := ${multiMod ? 'helper::' : ''}f32_step(x32, y32);
+    c := a64.clamp(50, 20000);
+    o1 := order::Ord::less(&m1, &m2);
+    o2 := order::Ord::less(&m2, &m1);
+    eq := m1 == m2;
+    println(f"{${multiMod ? 'helper::' : ''}LABEL}:{m1.tag}:{r32}:{fs}:{c}:{a64 / b64}:{a64 % b64}:{o1}:{o2}:{eq}:{s8.wrap_add(t8)}");
+}
+`;
+  return {
+    family: 'arith_narrow_float_ord',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+function genEnumsResultsMatch(rng, multiMod) {
+  const n = rng.int(3, 9);
+  const seedVal = rng.int(1, 50);
+  const errCode = rng.int(1, 9);
+  const okVal = rng.int(10, 99);
+
+  const helper = `module helper;
+
+$copy $derive(Eq)
+pub enum Kind: u8 {
+    Alpha = 1,
+    Beta = 2,
+    Gamma = 3,
+}
+
+pub enum Msg {
+    None,
+    Num(u64),
+    Text(string),
+    Pair((u64, i32)),
+}
+
+$copy
+pub struct Bad {
+    pub code: u8,
+}
+
+pub fn step(i: u64) -> Bad!u64 {
+    if i % 3 == 0 {
+        return Err(Bad { code: ((i % 7) + ${errCode}).u8() });
+    }
+    Ok(i * 10 + ${okVal})
+}
+
+pub fn make_msg(i: u64) -> Msg {
+    r := i % 4;
+    if r == 0 {
+        return .None;
+    }
+    if r == 1 {
+        return Msg::Num(i + ${seedVal});
+    }
+    if r == 2 {
+        return Msg::Text(f"t{i}");
+    }
+    Msg::Pair((i, (i.i32() - 4)))
+}
+`;
+
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn score_msg(m: ${p}Msg) -> u64 {
+    match m {
+        ${p}Msg::None => 1,
+        ${p}Msg::Num(v) => v + 2,
+        ${p}Msg::Text(s) => s.len() + 3,
+        ${p}Msg::Pair(pr) => pr.0 + (if pr.1 < 0 { (0 - pr.1).u64() } else { pr.1.u64() }) + 4,
+    }
+}
+
+fn chain(i: u64) -> ${p}Bad!u64 {
+    v := ${p}step(i)?;
+    Ok(v + 5)
+}
+
+fn main() {
+    mut acc: u64 = 0;
+    mut errs: u64 = 0;
+    for i in 0..${n} {
+        acc += score_msg(${p}make_msg(i));
+        match chain(i) {
+            Ok(v) => { acc += v; },
+            Err(e) => { errs += e.code.u64(); },
+        }
+        k := if i % 3 == 0 { ${p}Kind::Alpha } else if i % 3 == 1 { ${p}Kind::Beta } else { ${p}Kind::Gamma };
+        acc += k.u8().u64();
+    }
+    println(f"{acc}:{errs}");
+}
+`;
+  return {
+    family: 'enums_results_match',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+function genGenericsClosuresCaptures(rng, multiMod) {
+  const k1 = rng.int(1, 30);
+  const k2 = rng.int(-20, 20);
+  const lim = rng.int(3, 8);
+  const arrN = rng.pick([3, 4, 5]);
+  const arrElems = Array.from({ length: arrN }, () => rng.int(1, 25)).join(', ');
+
+  const helper = `module helper;
+
+pub struct Wrap<T> {
+    pub val: T,
+}
+
+pub fn id<T>(x: T) -> T { x }
+
+pub fn apply<T>(x: T, f: Fn(T) -> T) -> T {
+    f(x)
+}
+
+pub fn apply_gen<T, F: Fn(T) -> T>(x: T, f: F) -> T {
+    f(x)
+}
+
+pub fn sum_arr<@N: u64>(a: [N]u64) -> u64 {
+    mut s: u64 = 0;
+    for i in 0..N {
+        s += a[i];
+    }
+    s
+}
+
+pub fn make_adder(k: u64) -> u64!(^Fn<Owned>(u64) -> u64) {
+    if k == 0 {
+        return Err(99);
+    }
+    [copy k] |x: u64| x + k
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn main() {
+    y8: u8 = ${p}id(${rng.int(1, 200)});
+    y32: f32 = ${p}apply_gen(1.5, |q| q + 0.5);
+    ys: &str = ${p}apply("hello", |s| s);
+    w := ${p}Wrap { val: ${k1} };
+    wval := w.val;
+    base: i64 = ${k2};
+    outer := [copy wval, copy base] |n: u64| {
+        inner := [copy wval, copy n] |m: u64| m + n + wval;
+        inner(3) + (if base < 0 { (0 - base).u64() } else { base.u64() })
+    };
+    mut total: u64 = 0;
+    for i in 0..${lim} {
+        total += outer(i);
+    }
+    arr: [${arrN}]u64 = [${arrElems}];
+    sa := ${p}sum_arr(arr);
+    mut fsum: u64 = 0;
+    match ${p}make_adder(${k1}) {
+        Ok(f) => { fsum = f(10) + f(20); },
+        Err(e) => { fsum = e; },
+    }
+    println(f"{y8}:{y32 > 1.5}:{ys}:{total}:{sa}:{fsum}");
+}
+`;
+  return {
+    family: 'generics_closures_captures',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+function genContainersBorrowsDyn(rng, multiMod) {
+  const n = rng.int(3, 7);
+  const v1 = rng.int(1, 50);
+  const v2 = rng.int(51, 100);
+  const v3 = rng.int(101, 150);
+
+  const helper = `module helper;
+
+pub interface Measure {
+    fn val(&self) -> u64;
+}
+
+pub struct BoxA {
+    pub x: u64,
+}
+
+pub struct BoxB {
+    pub x: u64,
+    pub y: u64,
+}
+
+impl Measure for BoxA {
+    fn val(&self) -> u64 { self.x }
+}
+
+impl Measure for BoxB {
+    fn val(&self) -> u64 { self.x + self.y }
+}
+
+pub struct View<a> {
+    pub p: &a u64,
+}
+
+pub fn pick<a>(a: &a u64, b: &a u64, first: bool) -> &a u64 {
+    if first { a } else { b }
+}
+
+pub fn opt_dyn<a>(flag: bool, r: &a dyn Measure) -> (&a dyn Measure)? {
+    if flag { Some(r) } else { None }
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\nuse helper::Measure;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn main() {
+    a := ${v1};
+    b := ${v2};
+    c := ${v3};
+    mut refs := []&u64();
+    refs.push(&a);
+    refs.push(&b);
+    refs.push(&c);
+    mut sum_ref: u64 = 0;
+    for r in refs {
+        sum_ref += r.*;
+    }
+    chosen := ${p}pick(&a, &b, ${(v1 % 2) === 0 ? 'true' : 'false'});
+    vw := ${p}View { p: chosen };
+    read_vw := || vw.p.*;
+
+    ba := ${p}BoxA { x: ${v1} };
+    bb := ${p}BoxB { x: ${v2}, y: ${n} };
+    mut dyn_refs := []&dyn ${p}Measure();
+    dyn_refs.push(&ba);
+    dyn_refs.push(&bb);
+    mut dsum: u64 = 0;
+    for dr in dyn_refs {
+        dsum += dr.val();
+    }
+    od := match ${p}opt_dyn(true, &bb) {
+        Some(r) => r.val(),
+        None => 0,
+    };
+
+    mut m: [string: ^dyn ${p}Measure] = [:];
+    m.insert("a".to_string(), ^${p}BoxA { x: ${v1} });
+    m.insert("b".to_string(), ^${p}BoxB { x: ${v2}, y: 7 });
+    m.insert("a".to_string(), ^${p}BoxA { x: ${v3} });
+    mut msum: u64 = 0;
+    for k, v in &m {
+        msum += k.len() + v.val();
+    }
+    println(f"{sum_ref}:{read_vw()}:{dsum}:{od}:{msum}:{m.len()}");
+}
+`;
+  return {
+    family: 'containers_borrows_dyn',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+function genEffectsSyncDefer(rng, multiMod) {
+  const initVal = rng.int(1, 50);
+  const addVal = rng.int(1, 20);
+  const failFlag = rng.bool();
+
+  const helper = `module helper;
+use sync;
+
+$no_suspend
+pub fn bump_try(m: &Mutex<u64>, delta: u64) -> u64 {
+    match m.try_lock(|g| {
+        g.* += delta;
+        g.*
+    }) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+$no_alloc
+pub fn clamped(x: u64, lo: u64, hi: u64) -> u64 {
+    x.clamp(lo, hi)
+}
+
+pub fn run_with_eff<$E = no_suspend>(x: u64, f: Fn<$E>(u64) -> u64) -> u64 {
+    f(x)
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use sync;
+
+${multiMod ? '' : helper.replace(/^module helper;\nuse sync;\n/, '')}
+fn work(flag: bool, log: &mut []u64) -> u64!u64 {
+    defer { log.push(99); }
+    errdefer { log.push(77); }
+    log.push(1);
+    if flag {
+        return Err(42);
+    }
+    log.push(2);
+    Ok(10)
+}
+
+fn main() {
+    m := Mutex::new(${initVal});
+    v1 := ${p}bump_try(&m, ${addVal});
+    v2 := ${p}clamped(v1, 10, 60);
+    v3 := ${p}run_with_eff(v2, |z| z + 3);
+    mut log := []u64();
+    mut res: u64 = 0;
+    match work(${failFlag ? 'true' : 'false'}, &mut log) {
+        Ok(x) => { res = x; },
+        Err(e) => { res = e; },
+    }
+    mut lsum: u64 = 0;
+    for x in &log {
+        lsum = lsum * 100 + x.*;
+    }
+    println(f"{v1}:{v2}:{v3}:{res}:{lsum}");
+}
+`;
+  return {
+    family: 'effects_sync_defer',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+function genStringsIterDerive(rng, multiMod) {
+  const words = ['alpha', 'beta', 'gamma', 'delta', 'omega'];
+  const w1 = rng.pick(words);
+  const w2 = rng.pick(words);
+  const n = rng.int(2, 6);
+
+  const helper = `module helper;
+use clone;
+
+$derive(Clone)
+pub struct Rec {
+    pub name: string,
+    pub vals: []u64,
+}
+
+pub fn make_rec(tag: &str, count: u64) -> Rec {
+    mut v := []u64();
+    for i in 0..count {
+        v.push((i + 1) * 3);
+    }
+    Rec { name: tag.to_string(), vals: v }
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use clone;
+use iter;
+
+${multiMod ? '' : helper.replace(/^module helper;\nuse clone;\n/, '')}
+fn main() {
+    r1 := ${p}make_rec("${w1}", ${n});
+    mut r2 := r1.clone();
+    eq1 := r1.vals.len() == r2.vals.len();
+    r2.vals.push(99);
+    eq2 := r1.vals.len() == r2.vals.len();
+    mut s := "${w1}".to_string();
+    s.append("_");
+    s.append("${w2}");
+    mut tot: u64 = 0;
+    for x in r2.vals.into_iter() {
+        tot += x;
+    }
+    println(f"{eq1}:{eq2}:{s}:{s.len()}:{tot}:{r1.name}");
+}
+`;
+  return {
+    family: 'strings_iter_derive',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+function genNestedWrappersComptime(rng, multiMod) {
+  const k = rng.int(2, 30);
+  const flag = rng.bool();
+  const helper = `module helper;
+
+pub const BASE: u64 = ${k};
+pub const TAG: &str = "ct_${k}";
+
+$copy
+pub struct ECode {
+    pub n: u8,
+}
+
+pub fn wrap_opt_res(x: u64, ok: bool) -> (ECode!u64)? {
+    if x == 0 {
+        return None;
+    }
+    if !ok {
+        return Some(Err(ECode { n: (x % 9 + 1).u8() }));
+    }
+    Some(Ok(x + BASE))
+}
+
+pub fn wrap_res_opt(x: u64, ok: bool) -> ECode!(u64?) {
+    if !ok {
+        return Err(ECode { n: 7 });
+    }
+    if x % 2 == 0 {
+        return Ok(Some(x * 3));
+    }
+    Ok(None)
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn ct_val<@N: u64>() -> u64 {
+    @assert(N > 0, "N positive");
+    @if N > 10 {
+        return N * 2;
+    } else {
+        return N + 10;
+    }
+}
+
+fn main() {
+    a := ct_val<${k}>();
+    mut r1: u64 = 0;
+    match ${p}wrap_opt_res(${k}, ${flag ? 'true' : 'false'}) {
+        Some(res) => {
+            match res {
+                Ok(v) => { r1 = v; },
+                Err(e) => { r1 = e.n.u64() * 100; },
+            }
+        },
+        None => { r1 = 999; },
+    }
+    mut r2: u64 = 0;
+    match ${p}wrap_res_opt(${k}, ${flag ? 'true' : 'false'}) {
+        Ok(opt) => {
+            match opt {
+                Some(v) => { r2 = v; },
+                None => { r2 = 55; },
+            }
+        },
+        Err(e) => { r2 = e.n.u64() * 10; },
+    }
+    mut strs := []&str();
+    strs.push(${p}TAG);
+    strs.push("end");
+    mut slen: u64 = 0;
+    for s in strs {
+        slen += s.len();
+    }
+    println(f"{${p}TAG}:{a}:{r1}:{r2}:{slen}");
+}
+`;
+  return {
+    family: 'nested_wrappers_comptime',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+function genLinearScopeMutex(rng, multiMod) {
+  const a = rng.int(1, 40);
+  const b = rng.int(1, 40);
+  const helper = `module helper;
+
+pub struct Ticket: linear {
+    pub val: u64,
+}
+
+pub fn open_ticket(v: u64) -> Ticket {
+    Ticket { val: v }
+}
+
+pub fn close_ticket(t: Ticket) -> u64 {
+    { val } := t;
+    val * 2
+}
+
+pub fn pass_linear<T: linear>(x: T) -> T {
+    x
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use sync;
+
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn main() {
+    m := Mutex::new(0);
+    task_scope(|sc| {
+        h1 := sc.spawn([&m] || {
+            t := ${p}pass_linear(${p}open_ticket(${a}));
+            v := ${p}close_ticket(t);
+            m.lock(|g| { g.* += v; });
+        });
+        h2 := sc.spawn([&m] || {
+            t := ${p}open_ticket(${b});
+            v := ${p}close_ticket(t);
+            m.lock(|g| { g.* += v; });
+        });
+        h1.join();
+        h2.join();
+    });
+    total := m.lock(|g| g.*);
+    println(f"{total}");
+}
+`;
+  return {
+    family: 'linear_scope_mutex',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+const VALID_GENERATORS = [
+  genArithmeticNarrowFloat,
+  genEnumsResultsMatch,
+  genGenericsClosuresCaptures,
+  genContainersBorrowsDyn,
+  genEffectsSyncDefer,
+  genStringsIterDerive,
+  genNestedWrappersComptime,
+  genLinearScopeMutex,
+];
+
+function generateValid(seed, index) {
+  const rng = makeRng(seed, 0x1111, index);
+  const gen = VALID_GENERATORS[index % VALID_GENERATORS.length];
+  const multiMod = rng.bool(0.5);
+  return gen(rng, multiMod);
+}
+
+// ---------------------------------------------------------------------------
+// Half 2: 1-edit invalid mutations across 6 required classes
+// ---------------------------------------------------------------------------
+
+function generateInvalid(seed, index) {
+  const rng = makeRng(seed, 0x2222, index);
+  const classes = ['type', 'size', 'effect', 'borrow', 'must_use', 'visibility'];
+  const cls = classes[index % classes.length];
+  const k = rng.int(1, 50);
+
+  if (cls === 'type') {
+    const variant = rng.int(0, 5);
+    if (variant === 0) {
+      return { cls, kind: 'type_binding_mismatch', files: { 'main.grl': `fn main() { x: u64 = "bad_${k}"; _ := x; }\n` } };
+    }
+    if (variant === 1) {
+      return { cls, kind: 'type_return_mismatch', files: { 'main.grl': `fn f(x: u64) -> u64 { if x > 0 { "nope" } else { "no" } }\nfn main() { _ := f(${k}); }\n` } };
+    }
+    if (variant === 2) {
+      return { cls, kind: 'type_arg_mismatch', files: { 'main.grl': `fn add(a: u64, b: u64) -> u64 { a + b }\nfn main() { _ := add(${k}, true); }\n` } };
+    }
+    if (variant === 3) {
+      return { cls, kind: 'type_iface_bound', files: { 'main.grl': `interface I { fn go(&self) -> u64; }\nstruct S { x: u64 }\nfn run<T: I>(t: &T) -> u64 { t.go() }\nfn main() { s := S { x: ${k} }; _ := run(&s); }\n` } };
+    }
+    if (variant === 4) {
+      return { cls, kind: 'type_cptr_cmutptr', files: { 'main.grl': `fn take(p: CMutPtr) { _ := p; }\nfn main() { p: CPtr = CPtr::null(); take(p); }\n` } };
+    }
+    return { cls, kind: 'type_send_bound', files: { 'main.grl': `$thread_affine struct Local { x: u64 }\nfn need_send<T: Send>(x: T) { _ := x; }\nfn main() { l := Local { x: ${k} }; need_send(l); }\n` } };
+  }
+
+  if (cls === 'size') {
+    const variant = rng.int(0, 4);
+    if (variant === 0) {
+      return { cls, kind: 'size_fixed_array_arg', files: { 'main.grl': `fn take(a: [4]u64) -> u64 { a[0] }\nfn main() { a: [3]u64 = [1, 2, ${k}]; _ := take(a); }\n` } };
+    }
+    if (variant === 1) {
+      return { cls, kind: 'size_const_generic_unify', files: { 'main.grl': `fn same<@N: u64>(a: [N]u64, b: [N]u64) -> u64 { a[0] + b[0] }\nfn main() { a: [2]u64 = [1, 2]; b: [3]u64 = [1, 2, ${k}]; _ := same(a, b); }\n` } };
+    }
+    if (variant === 2) {
+      return { cls, kind: 'size_u8_range', files: { 'main.grl': `fn main() { x: u8 = ${256 + k}; _ := x; }\n` } };
+    }
+    if (variant === 3) {
+      return { cls, kind: 'size_i8_range', files: { 'main.grl': `fn main() { x: i8 = ${-129 - k}; _ := x; }\n` } };
+    }
+    return { cls, kind: 'size_array_lit_len', files: { 'main.grl': `fn main() { a: [3]u64 = [1, ${k}]; _ := a; }\n` } };
+  }
+
+  if (cls === 'effect') {
+    const variant = rng.int(0, 4);
+    if (variant === 0) {
+      return { cls, kind: 'effect_no_alloc', files: { 'main.grl': `$no_alloc fn f() -> u64 { s := "hi_${k}".to_string(); s.len() }\nfn main() { _ := f(); }\n` } };
+    }
+    if (variant === 1) {
+      return { cls, kind: 'effect_no_panic', files: { 'main.grl': `$no_panic fn f(x: u64) -> u64 { x + ${k} }\nfn main() { _ := f(1); }\n` } };
+    }
+    if (variant === 2) {
+      return { cls, kind: 'effect_no_suspend', files: { 'main.grl': `use sync;\n$no_suspend fn f(m: &Mutex<u64>) -> u64 { m.lock(|g| g.*) }\nfn main() { m := Mutex::new(${k}); _ := f(&m); }\n` } };
+    }
+    if (variant === 3) {
+      return { cls, kind: 'effect_no_host', files: { 'main.grl': `use host;\n$no_host fn f() -> u64 { _ := host::exists("/tmp"); ${k} }\nfn main() { _ := f(); }\n` } };
+    }
+    return { cls, kind: 'effect_callable_prop', files: { 'main.grl': `fn call_na(f: Fn<no_alloc>() -> u64) -> u64 { f() }\nfn main() { _ := call_na(|| "x_${k}".to_string().len()); }\n` } };
+  }
+
+  if (cls === 'borrow') {
+    const variant = rng.int(0, 6);
+    if (variant === 0) {
+      return { cls, kind: 'borrow_use_after_move', files: { 'main.grl': `fn main() { s := "s_${k}".to_string(); a := s; b := s; println(a); println(b); }\n` } };
+    }
+    if (variant === 1) {
+      return { cls, kind: 'borrow_mut_while_shared', files: { 'main.grl': `fn main() { mut x := ${k}; r := &x; x = 2; println(r.*); }\n` } };
+    }
+    if (variant === 2) {
+      return { cls, kind: 'borrow_two_mut', files: { 'main.grl': `fn g(a: &mut u64, b: &mut u64) { a.* = 1; b.* = 2; }\nfn main() { mut x := ${k}; g(&mut x, &mut x); }\n` } };
+    }
+    if (variant === 3) {
+      return { cls, kind: 'borrow_storage_ends', files: { 'main.grl': `fn main() { mut out: &u64 = &0; { x := ${k}; out = &x; } println(out.*); }\n` } };
+    }
+    if (variant === 4) {
+      return { cls, kind: 'borrow_readonly_write', files: { 'main.grl': `struct S { a: u64 }\nfn f(s: &S) { s.a = ${k}; }\nfn main() { s := S { a: 1 }; f(&s); }\n` } };
+    }
+    if (variant === 5) {
+      return { cls, kind: 'borrow_escape_local', files: { 'main.grl': `fn f(a: &u64) -> &u64 { x := ${k}; _ := a; &x }\nfn main() { v := 1; _ := f(&v); }\n` } };
+    }
+    return { cls, kind: 'borrow_move_while_borrowed', files: { 'main.grl': `fn main() { s := "m_${k}".to_string(); r := &s; t := s; println(r.*); println(t); }\n` } };
+  }
+
+  if (cls === 'must_use') {
+    const variant = rng.int(0, 3);
+    if (variant === 0) {
+      return { cls, kind: 'must_use_result_local', files: { 'main.grl': `fn mk() -> u64!u64 { Ok(${k}) }\nfn main() { v := mk(); }\n` } };
+    }
+    if (variant === 1) {
+      return { cls, kind: 'must_use_linear_struct', files: { 'main.grl': `struct Tok: linear { id: u64 }\nfn main() { t := Tok { id: ${k} }; }\n` } };
+    }
+    if (variant === 2) {
+      return { cls, kind: 'must_use_linear_generic', files: { 'main.grl': `struct Tok: linear { id: u64 }\nfn drop_it<T>(x: T) { _ := x; }\nfn main() { drop_it(Tok { id: ${k} }); }\n` } };
+    }
+    return { cls, kind: 'must_use_result_stmt', files: { 'main.grl': `fn mk() -> u64!u64 { Ok(${k}) }\nfn main() { mk(); }\n` } };
+  }
+
+  // visibility (2-module)
+  const variant = rng.int(0, 3);
+  if (variant === 0) {
+    return {
+      cls,
+      kind: 'vis_private_fn',
+      multiMod: true,
+      files: {
+        'helper.grl': `module helper;\nfn secret() -> u64 { ${k} }\npub fn ok() -> u64 { secret() }\n`,
+        'main.grl': `use helper;\nfn main() { _ := helper::secret(); }\n`,
+      },
+    };
+  }
+  if (variant === 1) {
+    return {
+      cls,
+      kind: 'vis_private_field_read',
+      multiMod: true,
+      files: {
+        'helper.grl': `module helper;\npub struct Box { secret: u64 }\npub fn make() -> Box { Box { secret: ${k} } }\n`,
+        'main.grl': `use helper;\nfn main() { b := helper::make(); _ := b.secret; }\n`,
+      },
+    };
+  }
+  if (variant === 2) {
+    return {
+      cls,
+      kind: 'vis_private_struct',
+      multiMod: true,
+      files: {
+        'helper.grl': `module helper;\nstruct Hidden { x: u64 }\npub fn ok() -> u64 { Hidden { x: ${k} }.x }\n`,
+        'main.grl': `use helper;\nfn main() { _ := helper::Hidden { x: 1 }; }\n`,
+      },
+    };
+  }
+  return {
+    cls,
+    kind: 'vis_private_iface',
+    multiMod: true,
+    files: {
+      'helper.grl': `module helper;\ninterface Priv { fn go(&self) -> u64; }\npub struct S { pub x: u64 }\nimpl Priv for S { fn go(&self) -> u64 { self.x + ${k} } }\n`,
+      'main.grl': `use helper;\nfn run<T: helper::Priv>(t: &T) -> u64 { t.go() }\nfn main() { s := helper::S { x: 1 }; _ := run(&s); }\n`,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Runners
+// ---------------------------------------------------------------------------
+
+async function testValidProgram(grail, prog, idx, opts, scratchRoot) {
+  const dir = join(scratchRoot, `v_${idx}`);
+  mkdirSync(dir, { recursive: true });
+  for (const [name, content] of Object.entries(prog.files)) {
+    writeFileSync(join(dir, name), content);
+  }
+  const mainFile = join(dir, 'main.grl');
+  const cacheDir = join(dir, 'cache');
+  const envCold = { GRAIL_CACHE_DIR: cacheDir };
+
+  try {
+    // 1. grail check (cold)
+    const chk = await runCmd(grail, ['check', mainFile], { cwd: dir, env: envCold });
+    if (chk.code !== 0 || isCrash(chk)) {
+      return { ok: false, kind: 'valid_check_fail', mode: 'check', family: prog.family, multiMod: prog.multiMod, idx, detail: (chk.stdout + chk.stderr).trim().slice(0, 600), files: prog.files };
+    }
+
+    // 2. Native dev build (cold cache) + run
+    const binDev = join(dir, 'app_dev');
+    const bDev = await runCmd(grail, ['build', mainFile, '-o', binDev], { cwd: dir, env: envCold });
+    if (bDev.code !== 0 || isCrash(bDev)) {
+      return { ok: false, kind: 'valid_build_fail', mode: 'native-dev-cold', family: prog.family, multiMod: prog.multiMod, idx, detail: (bDev.stdout + bDev.stderr).trim().slice(0, 600), files: prog.files };
+    }
+    const rDev = await runCmd(binDev, [], { cwd: dir });
+    if (rDev.code !== 0 || isCrash(rDev)) {
+      return { ok: false, kind: 'valid_run_fail', mode: 'native-dev-cold', family: prog.family, multiMod: prog.multiMod, idx, detail: `rc=${rDev.code} sig=${rDev.signal} out=${rDev.stdout} err=${rDev.stderr}`.slice(0, 600), files: prog.files };
+    }
+    const expectedOut = rDev.stdout;
+
+    // 3. Native dev build (warm cache — second build reusing cacheDir) + run
+    const binWarm = join(dir, 'app_warm');
+    const bWarm = await runCmd(grail, ['build', mainFile, '-o', binWarm], { cwd: dir, env: envCold });
+    if (bWarm.code !== 0 || isCrash(bWarm)) {
+      return { ok: false, kind: 'valid_build_fail', mode: 'native-dev-warm', family: prog.family, multiMod: prog.multiMod, idx, detail: (bWarm.stdout + bWarm.stderr).trim().slice(0, 600), files: prog.files };
+    }
+    const rWarm = await runCmd(binWarm, [], { cwd: dir });
+    if (rWarm.code !== 0 || rWarm.stdout !== expectedOut) {
+      return { ok: false, kind: 'valid_diff', mode: 'native-dev-warm', family: prog.family, multiMod: prog.multiMod, idx, detail: `expected=${JSON.stringify(expectedOut)} got=${JSON.stringify(rWarm.stdout)} rc=${rWarm.code}`, files: prog.files };
+    }
+
+    // 4. Interpreter (`grail run --check`)
+    const rInterp = await runCmd(grail, ['run', '--check', mainFile], { cwd: dir, env: envCold });
+    if (rInterp.code !== 0 || isCrash(rInterp)) {
+      return { ok: false, kind: 'valid_run_fail', mode: 'interp', family: prog.family, multiMod: prog.multiMod, idx, detail: `rc=${rInterp.code} out=${rInterp.stdout} err=${rInterp.stderr}`.slice(0, 600), files: prog.files };
+    }
+    if (rInterp.stdout !== expectedOut) {
+      return { ok: false, kind: 'valid_diff', mode: 'interp', family: prog.family, multiMod: prog.multiMod, idx, detail: `expected=${JSON.stringify(expectedOut)} got=${JSON.stringify(rInterp.stdout)}`, files: prog.files };
+    }
+
+    if (opts.modes === 'all') {
+      // 5. LLVM release build (`grail build --release`) + run
+      const binRel = join(dir, 'app_rel');
+      const bRel = await runCmd(grail, ['build', '--release', mainFile, '-o', binRel], { cwd: dir, env: envCold, timeout: 60_000 });
+      if (bRel.code !== 0 || isCrash(bRel)) {
+        return { ok: false, kind: 'valid_build_fail', mode: 'llvm-release', family: prog.family, multiMod: prog.multiMod, idx, detail: (bRel.stdout + bRel.stderr).trim().slice(0, 600), files: prog.files };
+      }
+      const rRel = await runCmd(binRel, [], { cwd: dir });
+      if (rRel.code !== 0 || isCrash(rRel) || rRel.stdout !== expectedOut) {
+        return { ok: false, kind: 'valid_diff', mode: 'llvm-release', family: prog.family, multiMod: prog.multiMod, idx, detail: `expected=${JSON.stringify(expectedOut)} got=${JSON.stringify(rRel.stdout)} rc=${rRel.code} err=${rRel.stderr}`.slice(0, 600), files: prog.files };
+      }
+
+      // 6. For 2-module programs, verify `--interface` export + `.iface` verification + warm-cache check!
+      if (prog.multiMod) {
+        const ifaceDir = join(dir, 'ifaces');
+        mkdirSync(ifaceDir, { recursive: true });
+        const emitIf = await runCmd(grail, ['check', '--interface', ifaceDir, mainFile], { cwd: dir, env: envCold });
+        if (emitIf.code !== 0 || isCrash(emitIf)) {
+          return { ok: false, kind: 'valid_iface_fail', mode: 'iface-emit', family: prog.family, multiMod: prog.multiMod, idx, detail: (emitIf.stdout + emitIf.stderr).trim().slice(0, 600), files: prog.files };
+        }
+        const verIf = await runCmd(grail, ['check', '--interface', ifaceDir, '--verify', mainFile], { cwd: dir, env: envCold });
+        if (verIf.code !== 0 || isCrash(verIf)) {
+          return { ok: false, kind: 'valid_iface_fail', mode: 'iface-verify', family: prog.family, multiMod: prog.multiMod, idx, detail: (verIf.stdout + verIf.stderr).trim().slice(0, 600), files: prog.files };
+        }
+      }
+    }
+
+    return { ok: true, family: prog.family, multiMod: prog.multiMod };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function testInvalidProgram(grail, prog, idx, opts, scratchRoot) {
+  const dir = join(scratchRoot, `inv_${idx}`);
+  mkdirSync(dir, { recursive: true });
+  for (const [name, content] of Object.entries(prog.files)) {
+    writeFileSync(join(dir, name), content);
+  }
+  const mainFile = join(dir, 'main.grl');
+  try {
+    const chk = await runCmd(grail, ['check', mainFile], { cwd: dir, env: { GRAIL_CACHE_DIR: join(dir, 'cache') } });
+    const out = `${chk.stdout}\n${chk.stderr}`;
+    if (isCrash(chk)) {
+      return { ok: false, kind: 'invalid_crash', cls: prog.cls, mutKind: prog.kind, idx, detail: out.trim().slice(0, 600), files: prog.files };
+    }
+    if (chk.code === 0) {
+      return { ok: false, kind: 'invalid_accepted', cls: prog.cls, mutKind: prog.kind, idx, detail: out.trim().slice(0, 600), files: prog.files };
+    }
+    const codeMatch = out.match(/error\[(E\d+)\]:/);
+    if (opts.requireCode && !codeMatch) {
+      const firstErr = out.split('\n').find(l => l.startsWith('error')) || out.trim().slice(0, 200);
+      return { ok: false, kind: 'invalid_no_code', cls: prog.cls, mutKind: prog.kind, idx, detail: firstErr, files: prog.files };
+    }
+    return { ok: true, cls: prog.cls, mutKind: prog.kind, code: codeMatch ? codeMatch[1] : null };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function runPool(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) break;
+      results[i] = await fn(items[i], i);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  return results;
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const t0 = Date.now();
+  const grail = opts.grail || buildCompiler();
+  if (!existsSync(grail)) {
+    console.error(`compiler not found: ${grail}`);
+    process.exit(2);
+  }
+  const scratchRoot = mkdtempSync(join(tmpdir(), 'grail-fuzz-diff-'));
+  const failures = [];
+
+  try {
+    let validIndices = [];
+    let invalidIndices = [];
+    if (opts.only) {
+      const [half, rawIdx] = opts.only.split(':');
+      const idx = Number(rawIdx);
+      if (half === 'valid') validIndices = [idx];
+      else if (half === 'invalid') invalidIndices = [idx];
+      else throw new Error(`bad --only value: ${opts.only}`);
+    } else {
+      validIndices = Array.from({ length: opts.count }, (_, i) => i);
+      invalidIndices = Array.from({ length: opts.invalid }, (_, i) => i);
+    }
+
+    const validRes = await runPool(validIndices, opts.jobs, idx => {
+      const prog = generateValid(opts.seed, idx);
+      return testValidProgram(grail, prog, idx, opts, scratchRoot);
+    });
+    const invalidRes = await runPool(invalidIndices, opts.jobs, idx => {
+      const prog = generateInvalid(opts.seed, idx);
+      return testInvalidProgram(grail, prog, idx, opts, scratchRoot);
+    });
+
+    const validPassed = validRes.filter(r => r.ok).length;
+    const invalidPassed = invalidRes.filter(r => r.ok).length;
+    for (const r of [...validRes, ...invalidRes]) {
+      if (!r.ok) failures.push(r);
+    }
+
+    if (opts.keepFailures && failures.length > 0) {
+      mkdirSync(opts.keepFailures, { recursive: true });
+      for (const f of failures.slice(0, 50)) {
+        const sub = join(opts.keepFailures, `${f.kind}_${f.cls || f.family}_${f.idx}`);
+        mkdirSync(sub, { recursive: true });
+        for (const [name, content] of Object.entries(f.files || {})) {
+          writeFileSync(join(sub, name), content);
+        }
+        writeFileSync(join(sub, 'failure.json'), JSON.stringify({ ...f, files: undefined }, null, 2) + '\n');
+      }
+    }
+
+    // Group distinct findings
+    const groups = new Map();
+    for (const f of failures) {
+      const key = `${f.kind} | ${f.cls || f.family} | ${f.mutKind || f.mode} | ${String(f.detail).split('\n')[0].slice(0, 120)}`;
+      const entry = groups.get(key) || { key, count: 0, sample: f };
+      entry.count++;
+      groups.set(key, entry);
+    }
+
+    const elapsedSec = ((Date.now() - t0) / 1000).toFixed(2);
+    const summary = {
+      seed: opts.seed,
+      hostTarget,
+      modes: opts.modes,
+      elapsedSec: Number(elapsedSec),
+      valid: { total: validRes.length, passed: validPassed, failed: validRes.length - validPassed },
+      invalid: { total: invalidRes.length, passed: invalidPassed, failed: invalidRes.length - invalidPassed },
+      distinctFindings: [...groups.values()].map(g => ({ count: g.count, key: g.key })),
+    };
+
+    if (opts.jsonOut) {
+      writeFileSync(opts.jsonOut, JSON.stringify(summary, null, 2) + '\n');
+    }
+
+    console.log(`fuzz-differential (seed=${opts.seed}, modes=${opts.modes}, ${elapsedSec}s):`);
+    console.log(`  valid:   ${validPassed}/${validRes.length} agreed across all backends`);
+    console.log(`  invalid: ${invalidPassed}/${invalidRes.length} refused cleanly with code`);
+    if (groups.size > 0) {
+      console.log(`  distinct findings (${groups.size}):`);
+      for (const g of groups.values()) {
+        console.log(`    [${g.count}x] ${g.key}`);
+      }
+      process.exit(1);
+    }
+  } finally {
+    rmSync(scratchRoot, { recursive: true, force: true });
+  }
+}
+
+await main();

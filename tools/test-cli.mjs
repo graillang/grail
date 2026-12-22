@@ -2309,6 +2309,18 @@ fn main() { f(); }
       forbid: [],
     },
     {
+      name: 'effect_code_e6221',
+      src: '$no_alloc fn f() -> u64 { s := "hi".to_string(); s.len() }\nfn main() { _ := f(); }\n',
+      want: ['error[E6221]:', 'performs a heap allocation'],
+      forbid: [],
+    },
+    {
+      name: 'array_len_code_e0004',
+      src: 'fn main() { a: [3]u64 = [1, 2]; _ := a; }\n',
+      want: ['error[E0004]:', 'this literal has 2 elements, and `[3]u64` holds 3'],
+      forbid: [],
+    },
+    {
       name: 'removed_no_future_version',
       src: 'fn main() { _ := comptime 1 + 2; }\n',
       want: ['the `comptime` keyword was removed: write `@` before the expression'],
@@ -2329,5 +2341,11 @@ fn main() { f(); }
     }
     checks++;
   }
+}
+{
+  const rExp = spawnSync(grail, ['explain', 'E6221'], { cwd: work, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(rExp.status, 0, `explain E6221 failed: ${rExp.stdout}${rExp.stderr}`);
+  assert.ok(rExp.stdout.includes('E6221: checked effect violation'), `unexpected explain E6221 output: ${rExp.stdout}`);
+  checks++;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);
