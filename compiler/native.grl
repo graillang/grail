@@ -9630,7 +9630,7 @@ fn expire_path_dead(c: &mut C) {
     return;
 }
 fn expire_locals(c: &mut C) {
-    if (c.raw != 0) || (c.synth_store != 0) || (c.file >= 1000000) {
+    if (c.raw != 0) || (c.synth_store != 0) || (hole_site(&c).offset != 0) {
         return;
     }
     for i in c.locals.len() {
@@ -19259,7 +19259,7 @@ fn load_file(c: &mut C, index: u64) {
                 fail_literal(&mut c, i, k);
             }
             if c.src[c.toks[i].start] == 35 {
-                fail(&mut c, "`#` is not Grail syntax: comments start with //, and compile-time forms with `@`");
+                fail(&mut c, "`#` is not Grail syntax: comments start with `//`, attributes with `$`, and compile-time forms with `@`");
             }
             fail(&mut c, "unexpected character");
         }
@@ -22882,6 +22882,10 @@ fn lifetime_parameters(c: &mut C) {
             // interfaces handle it with no second mechanism; bounds bit 4 marks it and the bits above
             // carry its declared type.
             mut linear_param := 0;
+            if is(&mut c, "linear") && (kind_at(&mut c, c.pos + 1) == 1) {
+                diag_help(&mut c, "write `<$linear T>` for a type parameter that accepts linear values");
+                fail(&mut c, "bare `linear` on a type parameter was removed: write `<$linear T>`");
+            }
             if eat(&mut c, "$") {
                 if is(&mut c, "linear") && (kind_at(&mut c, c.pos + 1) == 1) {
                     advance(&mut c);
@@ -37536,7 +37540,7 @@ fn has_auto_std(c: &C, name: &[u8]) -> bool {
     return false;
 }
 fn maybe_request_auto_std(c: &mut C, std_mod: &[u8]) {
-    if (std_mod.len() == 0) || (c.raw != 0) || (c.validating != 0) || (c.tolerant != 0) {
+    if (std_mod.len() == 0) || (c.raw != 0) || (c.tolerant != 0) {
         return;
     }
     if same(c.module, std_mod) || mod_known(&c, std_mod) || mod_from_iface(&c, std_mod) || has_auto_std(&c, std_mod) {
@@ -50420,6 +50424,10 @@ fn toplevel_item(c: &mut C, pass: u64) {
                 break;
             }
         }
+        if is(&mut c, "linear") && (is_at(&mut c, c.pos + 1, "struct") || is_at(&mut c, c.pos + 1, "enum") || is_at(&mut c, c.pos + 1, "handle")) {
+            diag_help(&mut c, "write `$linear struct T` (or `$linear enum T`)");
+            fail(&mut c, "bare `linear` before a type declaration was removed: write `$linear`");
+        }
         if eat(&mut c, "use") {
             parse_use_item(&mut c, pass, public);
             return;
@@ -58025,6 +58033,13 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             push_bytes(&mut help, "`");
             diag_help(&mut c, help);
         }
+        if same(m, "core") && starts_with(name, "using") {
+            diag_help(&mut c, "use `defer` / `errdefer` or `?` with explicit cleanup instead");
+            fail(&mut c, "`core::using*` was removed: use `defer` / `errdefer` or explicit cleanup");
+        }
+        if same(name, "copy") && same(m, c.module) {
+            diag_help(&mut c, "use `.to_string()`, `.to_vec()`, or `.clone()` instead of `copy(...)`");
+        }
         if !module_in_scope(&c, m) && module_available(&c, m) {
             missing_import(&mut c, m);
         }
@@ -62225,7 +62240,7 @@ fn virtual_expr(c: &mut C, offset: u64, text: &[u8]) -> Val {
     // Expire outer-file dead borrows before switching c.file/c.pos to the virtual hole,
     // restricting liveness on the current f-string token to `[offset..end]` so borrows
     // used only in earlier holes expire before later holes run.
-    next_tail := if c.file < 1000000 { offset } else { 0 };
+    next_tail := if hole_site(&c).offset == 0 { offset } else { 0 };
     old_tail := types::replace(&mut c.fstr_tail_start, next_tail);
     expire_locals(&mut c);
     c.fstr_tail_start = old_tail;
@@ -85234,12 +85249,12 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
     xt := x.t;
     xty := x.ty;
     if ty_kind(&mut c, xty) != 8 {
-        fail(&mut c, "if let requires an enum value");
+        fail(&mut c, "`if Pat := expr` requires an enum, option, or result value");
     }
     d := ty_arg(&mut c, xty);
     decl := &c.decls[d];
     if decl.is_enum == 0 {
-        fail(&mut c, "if let requires an enum value");
+        fail(&mut c, "`if Pat := expr` requires an enum, option, or result value");
     }
     k := pattern_variant_index(&mut c, xty, d, qual, name);
     pty := field_type(&mut c, xty, k);
@@ -85327,11 +85342,11 @@ fn if_let(c: &mut C, mode: u64, at: u64) {
             cx := deref(&mut c, cs);
             cty := cx.ty;
             if ty_kind(&mut c, cty) != 8 {
-                fail(&mut c, "if let requires an enum value");
+                fail(&mut c, "`if Pat := expr` requires an enum, option, or result value");
             }
             cd := ty_arg(&mut c, cty);
             if c.decls[cd].is_enum == 0 {
-                fail(&mut c, "if let requires an enum value");
+                fail(&mut c, "`if Pat := expr` requires an enum, option, or result value");
             }
             ck := pattern_variant_index(&mut c, cty, cd, cqual, cname);
             cpty := field_type(&mut c, cty, ck);
