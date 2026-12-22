@@ -330,8 +330,8 @@ report `false` and success, and waits never answer early.
 ```grl
 fn fetch(n: u64) -> u64 {
     match time::sleep_ms(5000) {
-        e: time::WaitError => { return 0; }, // cancelled: return what we have
-        () => { return n; }
+        Err(_) => return 0, // cancelled: return what we have
+        Ok(_) => n,
     }
 }
 ```

@@ -119,12 +119,12 @@ use ip;
 fn main() {
     resolver := dns::Resolver::configured();
     match resolver.resolve_all("example.com") {
-        found: []ip::Ip => {
+        Ok(found) => {
             for addr in found {
                 println(f"{addr.format()}");
             }
         },
-        error: dns::Error => {
+        Err(error) => {
             println(f"{error.show()}");
         }
     }
@@ -222,7 +222,7 @@ fn main() -> u64 {
     cfg.add_alpn("h2,http/1.1");
     cfg.set_min_version(tls::VERSION_TLS12);
     match tls::client(&cfg) {
-        ready: tls::TlsClient => {
+        Ok(ready) => {
             mut client := ready;
             // The address is an IP literal (IPv4 or IPv6): the runtime has no name lookup. The
             // third argument is the name the certificate must carry, and it is what SNI sends.
@@ -235,7 +235,7 @@ fn main() -> u64 {
             println(f"{body.len() > 0}");
             s.close().expect("close the connection");
         },
-        error: tls::Error => {
+        Err(error) => {
             println(f"{error.show()}");
         }
     }

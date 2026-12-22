@@ -494,11 +494,16 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 - **Live.** A public enum is closed: other packages match it exhaustively too, so a new variant
   breaks them. Declare `$non_exhaustive pub enum` when it is meant to grow; other packages then
   need a `_` arm, even inside nested patterns, and its own package still lists every variant.
-- **Live.** Patterns nest: literals, ranges and variants inside a payload (`Some(0) =>`,
-  `.Parsed(.Int(1..=9)) =>`), and tuples inside them (`while Some((key, value)) := pairs.pop()`).
-  An or-pattern binds a name that every alternative binds at one type (`.Add(n) | .Sub(n) => n`).
-- **Live.** Write `.Variant` when the type is known, arm bodies as expressions (`Some(v) => v,`)
-  and braces only for statements. Join alternatives (`.A | .B =>`) and use ranges (`0..=9 =>`).
+- **Live.** The same pattern grammar works everywhere (`match`, `match (a, b)`, `if Pat :=`,
+  `while Pat :=`, `Pat := expr else`, `for Pat in`, `:=`, and irrefutable parameters). Patterns
+  nest arbitrarily (`Some((key, value))`, `.Parsed(.Int(1..=9))`, `.Click { x: 0, y }`,
+  `[first, ..rest]`, `..0` / `10..`, `Some(n) as whole`, `{ x, y }`). An or-pattern binds a name
+  that every alternative binds at one type (`.Add(n) | .Sub(n) => n`, or swapped positions
+  `.Left(s, n) | .Right(n, s) => ...`).
+- **Live.** Write `.Variant` (or `Enum::Variant`) in patterns — a bare name binds a variable
+  (only `Some`, `None`, `Ok`, `Err` stay bare). Write arm bodies as expressions (`Some(v) => v,`)
+  or unbraced `return`/`break`/`continue` (`None => return 0`); use braces for other statements.
+  Join alternatives (`.A | .B =>`) and use ranges (`0..=9 =>`, `10.. =>`).
 - **Live.** `if Pat :=` for one interesting case, `Pat := expr else` for an unpacking guard, `while Pat :=`
   to drain, `match` for two cases or more. `match &x` inspects without moving. A missed `if Pat :=` or
   `Pat := expr else` leaves its value with its owner, so the `else` branch may still use or return it.
@@ -506,8 +511,10 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   the chain and the body.
 - **Live.** A name in a pattern binds; it does not compare with a constant of that name. Match a
   constant's value with a literal or an `if` (`if code == DIR { .. }`).
-- **Live.** Bind union and result members with `name: Type => ...` (for example
-  `e: io::Error => ...`, `n: u64 => ...`). Parentheses bind enum payloads, as in `Some(v)`.
+- **Live.** Match results (`E!T`, `!T`) with `Ok(v)` and `Err(e)` (or `Err(e: E1)` for
+  multi-error unions `(E1 | E2)!T`). Plain structural unions (`T | U`) match by member type
+  (`name: Type => ...`). Parentheses bind tuple/enum payloads, as in `Some(v)` or `.Pair(a, b)`,
+  and braces bind struct/struct-variant fields, as in `.Move { x, y }`.
 
 ```grl
 // Before
@@ -529,7 +536,7 @@ match self {
 - **Live.** A match takes nothing up front: the arm that is chosen, after its guard, consumes the
   value, and parts it does not bind drop at the arm's end. `_` leaves the value with its owner, so
   it cannot stand for a failure or a linear value (E6200/E6202): name that arm
-  (`e: io::Error => ..`).
+  (`Err(e) => ..` or `Err(e: io::Error) => ..`).
 - **Live.** Through a reference there are no binding keywords. `match &mut x` (and `if Pat :=`, `Pat := expr else`, `while Pat :=` on `&mut x`) borrows every payload exclusively, a number too, so
   `match &mut shape { .Circle(c) => c.r = 2.0, .. }` and `if Some(n) := &mut count { n.* += 1; }`
   update in place. `match &x` copies a plain-value payload (number, `bool`, `char`, typed enum, raw
