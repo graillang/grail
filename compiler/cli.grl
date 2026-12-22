@@ -1894,7 +1894,12 @@ fn compile_mode(
             if groups.len() == 0 {
                 return 1;
             }
-            if (cache == 0) && (program_modules(&groups) < 2) {
+            if groups_have_cycle(&groups) {
+                // Mutual `use` cycles between modules are allowed (docs/design/module-cycles.md);
+                // they have no topological per-module `.iface` order, so compile whole-program.
+                cache = 0;
+                per_module = 0;
+            } else if (cache == 0) && (program_modules(&groups) < 2) {
                 // Resolution settled a program of one module (a lone entry that uses std modules):
                 // that is one compiler run, not a per-module build, so nothing is split into parts.
                 per_module = 0;
@@ -2771,6 +2776,72 @@ fn resolved_groups(store: &mut Cache, command: &[][]u8, at: u64, list: &[u8], qu
 // The program's own modules. The runtime and platform files are the base group every program has,
 // and the standard library's core prelude (with `scalar`) is compiled whether a module names it or not, so neither
 // makes a program multi-module: what is left is what the program is made of.
+// Whether the module dependency graph contains a cycle of `use` edges.
+// Mirrors per_module_build's exact edges (`runtime` base + `group_table_find_use`).
+fn groups_have_cycle(groups: &[]ModuleGroup) -> bool {
+    gcount := groups.len();
+    if gcount < 2 {
+        return false;
+    }
+    gslots := group_table_build(&groups);
+    mut is_base := []u8();
+    mut base_idxs := []u64();
+    mut indeg := []u64();
+    mut rdeps := [][]u64();
+    mut dep_mark := []u64();
+    for g in gcount {
+        b := eq(groups[g].name, "runtime");
+        is_base.push(if b { 1 } else { 0 });
+        if b {
+            base_idxs.push(g);
+        }
+        indeg.push(0);
+        rdeps.push([]u64());
+        dep_mark.push(0);
+    }
+    for g in gcount {
+        if is_base[g] != 0 {
+            continue;
+        }
+        stamp := g + 1;
+        dep_mark[g] = stamp;
+        for b in base_idxs.len() {
+            bg := base_idxs[b];
+            if dep_mark[bg] != stamp {
+                dep_mark[bg] = stamp;
+                indeg[g] += 1;
+                rdeps[bg].push(g);
+            }
+        }
+        for u in groups[g].uses.len() {
+            ug := group_table_find_use(&gslots, &groups, groups[g].uses[u]);
+            if (ug != 0) && (dep_mark[ug - 1] != stamp) {
+                dep_mark[ug - 1] = stamp;
+                indeg[g] += 1;
+                rdeps[ug - 1].push(g);
+            }
+        }
+    }
+    mut q := []u64();
+    for g in gcount {
+        if indeg[g] == 0 {
+            q.push(g);
+        }
+    }
+    mut head: u64 = 0;
+    while head < q.len() {
+        u := q[head];
+        head += 1;
+        for j in rdeps[u].len() {
+            v := rdeps[u][j];
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                q.push(v);
+            }
+        }
+    }
+    return head < gcount;
+}
 fn program_modules(groups: &[]ModuleGroup) -> u64 {
     mut n := groups.len();
     if group_of(&groups, "runtime") != 0 {
@@ -4932,7 +5003,7 @@ fn per_module_build(
                 host::wait(pids[ag]);
             }
             say(
-                "grail: --per-module found a cycle of `use` between modules; build without --per-module"
+                "grail: internal scheduler stalled on a cyclic module graph"
             );
             return 1;
         }
@@ -8748,36 +8819,62 @@ fn options(args: &[][]u8) -> Options {
 // The module roots a program build reads: the named ones, then the entry file's own directory, so
 // `grail build main.grl` finds `shapes.grl` beside it for `use shapes;`, as most languages find a
 // sibling file. It comes before the stdlib, so a file there may shadow a std module by name.
-fn program_home(o: &Options) -> Home {
+fn add_file_dir_root(roots: &mut [][]u8, file: &[u8]) {
+    if file.len() == 0 {
+        return;
+    }
+    mut cut := 0;
+    for i in file.len() {
+        if (file[i] == 47) || (file[i] == 92) {
+            cut = i + 1;
+        }
+    }
+    mut dir := copy(".");
+    if cut != 0 {
+        dir = copy(file[0..cut - 1]);
+        if dir.len() == 0 {
+            dir = copy("/");
+        }
+    }
+    mut known := false;
+    for i in roots.len() {
+        if eq(item(&roots, i), dir) {
+            known = true;
+        }
+    }
+    if !known {
+        roots.push(dir);
+    }
+}
+fn program_home_for(o: &Options, file: &[u8]) -> Home {
     mut h := home();
     for i in o.roots.len() {
         h.roots.push(item(&o.roots, i).copy());
     }
-    if o.file.len() != 0 {
-        mut cut := 0;
-        for i in o.file.len() {
-            if (o.file[i] == 47) || (o.file[i] == 92) {
-                cut = i + 1;
-            }
-        }
-        mut dir := copy(".");
-        if cut != 0 {
-            dir = copy(o.file[0..cut - 1]);
-            if dir.len() == 0 {
-                dir = copy("/");
-            }
-        }
-        mut known := false;
-        for i in h.roots.len() {
-            if eq(item(&h.roots, i), dir) {
-                known = true;
-            }
-        }
-        if !known {
-            h.roots.push(dir);
+    add_file_dir_root(&mut h.roots, file);
+    return h;
+}
+fn program_home(o: &Options) -> Home {
+    return program_home_for(&o, o.file[..]);
+}
+fn check_input_files(o: &Options) -> u64 {
+    if o.json != 0 {
+        return 0;
+    }
+    if (o.file.len() != 0) && (host::exists(o.file) == 0) {
+        msg := cat(cat("grail: cannot read input file ", o.file), "\n");
+        _ := host::write_fd(2, msg);
+        return 1;
+    }
+    for i in o.paths.len() {
+        p := item(&o.paths, i);
+        if ends(p, ".grl") && (host::exists(p) == 0) {
+            msg := cat(cat("grail: cannot read input file ", p), "\n");
+            _ := host::write_fd(2, msg);
+            return 1;
         }
     }
-    return h;
+    return 0;
 }
 // `grail run --check` / `grail test --check`: one compiler run over the whole program that executes
 // it in the checking interpreter (compiler/interp.grl) instead of writing it, as the process
@@ -8808,6 +8905,9 @@ fn build(args: &[][]u8, o: &mut Options) -> u64 {
     if o.check_report.len() != 0 {
         say(cat("grail: use grail check --report ", o.check_report));
         return 2;
+    }
+    if check_input_files(&o) != 0 {
+        return 1;
     }
     h := program_home(&o);
     if h.runtime.len() == 0 {
@@ -9251,6 +9351,9 @@ fn check_command(given: &[][]u8) -> u64 {
         i += 1;
     }
     mut o := options(&args);
+    if check_input_files(&o) != 0 {
+        return 1;
+    }
     if trace.len() != 0 {
         if o.file.len() == 0 {
             say("grail: --trace-reads needs an entry FILE.grl");
@@ -9338,13 +9441,59 @@ fn check_command(given: &[][]u8) -> u64 {
 // linking. `diag` is the file the compiler appends structured diagnostics to.
 fn check_pass(h: &Home, o: &Options, diag: &[u8]) -> u64 {
     if o.file.len() != 0 {
+        mut extra := [][]u8();
+        mut any_module := false;
+        for i in o.paths.len() {
+            p := item(&o.paths, i);
+            if ends(p, ".grl") && !eq(p, o.file) {
+                if (host::exists(p) != 0) && (lexer::prescan(host::read_file(p)).module.len() != 0) {
+                    any_module = true;
+                }
+                extra.push(p);
+            }
+        }
+        if (extra.len() != 0) && !any_module {
+            // Multiple standalone entry files (`grail check a.grl b.grl`): check each one.
+            mut overall: u64 = 0;
+            mut none := [][]u8();
+            for i in o.paths.len() {
+                p := item(&o.paths, i);
+                if !ends(p, ".grl") {
+                    continue;
+                }
+                fh := program_home_for(&o, p[..]);
+                if fh.runtime.len() == 0 {
+                    return 1;
+                }
+                stem := basename(p);
+                out := path_join("target", stem);
+                st := compile_mode(
+                    h: &fh,
+                    entry: p[..],
+                    modules: &none,
+                    output: out[..],
+                    target: o.target[..],
+                    flags: flag_bits(&o, check_only: true),
+                    iface: o.iface[..],
+                    verify: o.verify,
+                    diag: diag,
+                    force_emit: o.iface_emit != 0,
+                    no_entry: o.no_entry != 0,
+                    check_report: o.check_report[..],
+                    inputs: o.inputs[..]
+                );
+                if st != 0 {
+                    overall = st;
+                }
+            }
+            return overall;
+        }
         stem := basename(o.file);
         out := path_join("target", stem);
-        mut none := [][]u8();
         return compile_mode(
             h: &h,
             entry: o.file[..],
-            modules: &none,
+            modules: &extra,
             output: out[..],
             target: o.target[..],
             flags: flag_bits(&o, check_only: true),
@@ -9896,6 +10045,9 @@ fn watch(h: &Home, o: &mut Options, mode: u64) -> u64 {
 }
 fn run_command(args: &[][]u8) -> u64 {
     mut o := options(&args);
+    if check_input_files(&o) != 0 {
+        return 1;
+    }
     if o.watch != 0 {
         say("grail run: watch mode is `grail build --watch` and `grail check --watch`; `grail run --reload` reruns a program");
         return 1;
@@ -10806,13 +10958,22 @@ fn test_run_here(h: &Home, o: &TestOptions, file: &[u8]) -> TestResult {
             modules.push(item(&p.modules, i));
         }
     }
+    mut th := Home {
+        runtime: h.runtime.copy(),
+        std: h.std.copy(),
+        roots: [][]u8(),
+    };
+    for ri in h.roots.len() {
+        th.roots.push(item(&h.roots, ri).copy());
+    }
+    add_file_dir_root(&mut th.roots, file);
     if o.check != 0 {
         // A checked run is an execution too: the interpreter runs the test's program to its exit.
-        status := interpret_program(&h, file, &modules, rules[..], o.target[..], test_bits(&o), &[][]u8());
+        status := interpret_program(&th, file, &modules, rules[..], o.target[..], test_bits(&o), &[][]u8());
         return TestResult { status: status, executed: status != 98 };
     }
     out := cat(o.slot, ".bin");
-    status := compile(h: h, entry: file[..], rules: rules[..], modules: &modules, output: out[..], target: o.target[..], flags: test_bits(&o));
+    status := compile(h: &th, entry: file[..], rules: rules[..], modules: &modules, output: out[..], target: o.target[..], flags: test_bits(&o));
     if status != 0 {
         return TestResult { status: status, executed: false };
     }

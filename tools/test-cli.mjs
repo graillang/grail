@@ -2157,4 +2157,60 @@ fn main() { f(); }
     checks++;
   }
 }
+// P1.14: missing input file gives clean error (never runtime abort), `grail check a.grl b.grl`
+// checks every listed file, and cyclic `use` modules agree across every command.
+{
+  const p14 = join(work, 'p1_14');
+  mkdirSync(p14, { recursive: true });
+  writeFileSync(join(p14, 'ok_a.grl'), 'fn main() { println("a"); }\n');
+  writeFileSync(join(p14, 'ok_b.grl'), 'fn main() { println("b"); }\n');
+  writeFileSync(join(p14, 'bad_b.grl'), 'fn main() { x: u64 = "not_a_num"; }\n');
+  writeFileSync(join(p14, 'helper.grl'), 'module helper;\npub fn ans() -> u64 { 42 }\n');
+  writeFileSync(join(p14, 'uses_helper.grl'), 'use helper;\nfn main() { println(f"{helper::ans()}"); }\n');
+  const missing = join(p14, 'missing.grl');
+  for (const args of [['run', missing], ['run', '--check', missing], ['check', missing], ['build', missing]]) {
+    const r = spawnSync(grail, args, { cwd: p14, encoding: 'utf8', timeout: 30_000 });
+    assert.notEqual(r.status, 0, `grail ${args.join(' ')} must fail`);
+    const out = r.stdout + r.stderr;
+    assert.ok(out.includes('cannot read input file'), `expected cannot read input file for ${args.join(' ')}, got:\n${out}`);
+    assert.ok(!out.includes('runtime abort'), `must not abort inside compiler for ${args.join(' ')}, got:\n${out}`);
+  }
+  const directMissing = spawnSync(grail, [join(p14, 'out.s'), missing], { cwd: p14, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(directMissing.status, 0);
+  assert.ok(!(directMissing.stdout + directMissing.stderr).includes('runtime abort'), directMissing.stdout + directMissing.stderr);
+  const chkBad = spawnSync(grail, ['check', join(p14, 'ok_a.grl'), join(p14, 'bad_b.grl')], { cwd: p14, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(chkBad.status, 0, `grail check a.grl bad.grl must report error in second file\n${chkBad.stdout}${chkBad.stderr}`);
+  assert.ok((chkBad.stdout + chkBad.stderr).includes('type mismatch'), chkBad.stdout + chkBad.stderr);
+  const chkBothOk = spawnSync(grail, ['check', join(p14, 'ok_a.grl'), join(p14, 'ok_b.grl')], { cwd: p14, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(chkBothOk.status, 0, `grail check ok_a.grl ok_b.grl failed\n${chkBothOk.stdout}${chkBothOk.stderr}`);
+  const chkMod = spawnSync(grail, ['check', join(p14, 'uses_helper.grl'), join(p14, 'helper.grl')], { cwd: p14, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(chkMod.status, 0, `grail check uses_helper.grl helper.grl failed\n${chkMod.stdout}${chkMod.stderr}`);
+
+  const cyc = join(p14, 'cyc');
+  mkdirSync(cyc, { recursive: true });
+  writeFileSync(join(cyc, 'ma.grl'), 'module ma;\nuse mb;\npub fn ping(n: u64) -> u64 { if n == 0 { 42 } else { mb::pong(n - 1) } }\n');
+  writeFileSync(join(cyc, 'mb.grl'), 'module mb;\nuse ma;\npub fn pong(n: u64) -> u64 { if n == 0 { 99 } else { ma::ping(n - 1) } }\n');
+  writeFileSync(join(cyc, 'main.grl'), 'use ma;\nfn main() { assert(ma::ping(4) == 42); println(f"{ma::ping(4)}"); }\n');
+  const cycMain = join(cyc, 'main.grl');
+  const cycOut = join(cyc, 'cyc_bin');
+  const cycRel = join(cyc, 'cyc_rel');
+  for (const [label, args, wantSub] of [
+    ['check', ['check', cycMain], 'ok'],
+    ['build', ['build', cycMain, '-o', cycOut], ''],
+    ['build --release', ['build', '--release', cycMain, '-o', cycRel], ''],
+    ['run', ['run', cycMain], '42'],
+    ['run --check', ['run', '--check', cycMain], '42'],
+    ['test', ['test', cycMain], 'passed 1'],
+    ['test --check', ['test', '--check', cycMain], 'passed 1'],
+  ]) {
+    const r = spawnSync(grail, args, { cwd: p14, encoding: 'utf8', timeout: 60_000 });
+    const out = r.stdout + r.stderr;
+    assert.equal(r.status, 0, `cyclic ${label} failed:\n${out}`);
+    assert.ok(!out.includes('--per-module'), `cyclic ${label} must not mention --per-module:\n${out}`);
+    if (wantSub) assert.ok(out.includes(wantSub), `cyclic ${label} missing ${wantSub}:\n${out}`);
+  }
+  assert.equal(String(execute(cycOut, [], hostTarget).stdout).trim(), '42');
+  assert.equal(String(execute(cycRel, [], hostTarget).stdout).trim(), '42');
+  checks++;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

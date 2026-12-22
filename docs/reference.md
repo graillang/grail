@@ -1424,6 +1424,7 @@ fn main() {
   - `use hash::{Hash, Equal, self as h};` / `use net::v2::codec::{encode, self};` — grouped imports.
   - `pub use mod::Item;` / `pub use net::v2::codec::encode;` / `pub use mod::{A, B};` — re-exports accessible public items.
   - Conflicting imports are compile errors at the second binding (E6109).
+- **Mutual imports (`use` cycles):** Modules may `use` each other across every command (`check`, `build`, `build --release`, `run`, `run --check`, `test`, `--interface`). Acyclic module graphs compile separately per module via `.iface` and the incremental cache; cyclic graphs compile whole-program automatically ([decision record](design/module-cycles.md)).
 - **Extensions use the same imports in scripts and named modules.** A type's own methods travel
   with the type. For an extension of a built-in type, import its defining module directly. An alias
   or item import from that module counts. Importing a dependency that happens to import it does not.
