@@ -313,7 +313,7 @@ fn main() {
 
 ### Module-Level Bindings (`const`, `static`)
 
-- `const NAME: T = expr;` — typed compile-time constant (scalars, `bool`, `char`, floats, `string`,
+- `const NAME: T = expr;` — typed compile-time constant (scalars, `bool`, `char`, floats, `&str`, `&[u8]`, `string`,
   plain compile-time aggregates, or compile-time calls such as `const N: u64 = sum_to(10);`).
   Order-independent across declarations and modules; value is substituted at each use.
   (Module-level inferred `NAME := expr;` was removed in 0.9.0.)
@@ -618,7 +618,7 @@ Write `$derive(...)` once immediately before a `struct` or `enum`:
 | Derive | Generated implementation | Notes |
 |---|---|---|
 | `Eq` | `impl ops::Eq` | Field-wise structural equality. |
-| `Ord` | `impl order::Ord` | Lexicographic ordering; refuses `f32`/`f64` fields (no total order, E6116). |
+| `Ord` | `impl order::Ord` | Lexicographic ordering via `order::Ord::less`; includes `f32`/`f64` (total order: NaN sorts after every number, `-0.0 == +0.0`; [decision record](design/float-ord.md)), `bool`, and `char`. |
 | `Hash` | `impl hash::Hash` | Field-wise hashing. |
 | `Clone` | `impl clone::Clone` | Deep copy, including vectors, strings, options, and maps. |
 | `Debug` | `impl debug::Debug` + inherent `show` | Used by `{}` / `println`. |

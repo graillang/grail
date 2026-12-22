@@ -41244,7 +41244,10 @@ fn constant_declaration(c: &mut C, pass: u64) {
         skip_const_stmt(&mut c);
         return;
     }
+    old_const_out := c.output_region;
+    c.output_region = STATIC_REGION;
     ty := parse_type(&mut c);
+    c.output_region = old_const_out;
     expect(&mut c, "=");
     module := module_copy(&mut c);
     refuse_duplicate_constant(&mut c, module, name, at_name);
@@ -41378,10 +41381,16 @@ fn constant_declaration(c: &mut C, pass: u64) {
             fail(&mut c, "only integer constants can be negative");
         }
         if k == 3 {
-            if ty != 3 {
-                fail(&mut c, "text constant needs type string");
+            is_static_text := is_str(&mut c, ty);
+            is_static_bytes := (ty_kind(&mut c, ty) == 5) && (ty_mode(&mut c, ty) == 0) && !is_static_text;
+            if (ty != 3) && !is_static_text && !is_static_bytes {
+                fail(&mut c, "text constant needs type `&str`, `&[u8]`, or `string`");
             }
             text = decode_literal(&mut c, here);
+            if is_static_text && !utf8_well_formed(&text) {
+                diag_help(&mut c, "write a byte string (`b\"...\"`) with type `&[u8]` for bytes that are not UTF-8");
+                fail(&mut c, "this string literal is not valid UTF-8, so it cannot be a `&str`");
+            }
             advance(&mut c);
         } else {
             if is(&mut c, "true") || is(&mut c, "false") {
@@ -41486,6 +41495,9 @@ fn constant_value(c: &mut C, module: &[u8], name: &[u8], start: u64) -> Val {
                 }
                 c.temps.push(dst);
                 return own(&mut c, dst, ty);
+            }
+            if (ty_kind(&mut c, ty) == 5) && (ty_mode(&mut c, ty) == 0) {
+                return emit_static_bytes_view(&mut c, text, is_str(&mut c, ty));
             }
             if ty == 3 {
                 l := label(&mut c);
@@ -44333,18 +44345,11 @@ fn dr_eq_payload(c: &mut C, out: &mut []u8, pty: u64, left: &[u8], right: &[u8])
     return;
 }
 fn dr_ord_payload(c: &mut C, out: &mut []u8, pty: u64, left: &[u8], right: &[u8]) {
-    k := ty_kind(&mut c, pty);
-    if (k == 8) || (k == 9) || (k == 10) {
-        push_bytes(&mut out, "order::Ord::less(");
-        push_bytes(&mut out, left);
-        push_bytes(&mut out, ", ");
-        push_bytes(&mut out, right);
-        push_bytes(&mut out, ")");
-    } else {
-        push_bytes(&mut out, left);
-        push_bytes(&mut out, " < ");
-        push_bytes(&mut out, right);
-    }
+    push_bytes(&mut out, "order::Ord::less(");
+    dr_bind_ref(&mut c, &mut out, pty, left);
+    push_bytes(&mut out, ", ");
+    dr_bind_ref(&mut c, &mut out, pty, right);
+    push_bytes(&mut out, ")");
     return;
 }
 // The address a payload binding needs: a scalar binds by value, everything else as a reference to
@@ -44433,8 +44438,8 @@ fn dr_ord_block(c: &mut C, out: &mut []u8, d: u64, name: &[u8], is_enum: u64, co
     push_bytes(&mut out, "    fn less<a, b>(left: (&a Self), right: (&b Self)) -> bool {\n");
     if is_enum == 0 {
         push_bytes(&mut out, "        @for f in fields(Self) {\n");
-        push_bytes(&mut out, "            if left.@f < right.@f { return true; }\n");
-        push_bytes(&mut out, "            if right.@f < left.@f { return false; }\n");
+        push_bytes(&mut out, "            if order::Ord::less(&left.@f, &right.@f) { return true; }\n");
+        push_bytes(&mut out, "            if order::Ord::less(&right.@f, &left.@f) { return false; }\n");
         push_bytes(&mut out, "        }\n");
         push_bytes(&mut out, "        return false;\n");
     } else {
@@ -44941,35 +44946,6 @@ fn dr_default_block(c: &mut C, out: &mut []u8, d: u64, name: &[u8], is_enum: u64
     }
     return;
 }
-// An explicit nominal witness is the boundary for a wrapper with its own
-// ordering policy. Otherwise follow concrete fields (including substitutions)
-// before reporting a missing implementation. Visit each type once, not each path.
-fn dr_require_total(c: &mut C, d: u64) {
-    mut pending := []u64();
-    mut seen := []u64();
-    for i in c.decls[d].count {
-        pending.push(dr_field_type(&mut c, d, i));
-    }
-    id := dr_interface(&mut c, "order", "Ord");
-    while pending.len() != 0 {
-        ty := pending.pop() ?? panic("pending is not empty");
-        if is_float(&mut c, ty) {
-            c.pos = c.dr_pos;
-            fail(&mut c, "cannot derive Ord for floating-point data without a total order");
-        }
-        if (ty_kind(&mut c, ty) != 8) || (find_implementation(&mut c, id, ty) != 0) {
-            continue;
-        }
-        while seen.len() <= ty { seen.push(0); }
-        if seen[ty] != 0 { continue; }
-        seen[ty] = 1;
-        decl := ty_arg(&mut c, ty);
-        for i in c.decls[decl].count {
-            ct_charge(&mut c, 1);
-            pending.push(field_type(&mut c, ty, i));
-        }
-    }
-}
 // The derives a declaration asked for, checked against its fields where the impl table is complete.
 // A missing implementation names the field (or variant) and its type, because a silent omission
 // would make `==` or `hash` quietly wrong.
@@ -45028,7 +45004,6 @@ fn dr_check(c: &mut C, d: u64, bits: u64) {
             dr_need_module(&mut c, name, "Debug", "debug");
         }
     }
-    if (bits & dr_ord()) != 0 { dr_require_total(&mut c, d); }
     for i in count {
         fname := dr_field_name(&mut c, d, i);
         fty := dr_field_type(&mut c, d, i);
@@ -45113,11 +45088,14 @@ fn dr_ord_ok(c: &mut C, ty: u64, payload: u64) -> bool {
     if (k == 9) || (k == 10) {
         return true;
     }
-    if (k == 8) {
-        id := dr_interface(&mut c, "order", "Ord");
-        return find_implementation(&mut c, id, ty) != 0;
+    if (ty == 0) || (k == 3) || (k == 4) || (k == 18) || (k == 19) || (k == 21) || (k == 22) {
+        return true;
     }
-    return (ty == 0) || (k == 3) || (k == 4) || (k == 18);
+    id := dr_interface(&mut c, "order", "Ord");
+    if id == 0 {
+        return true;
+    }
+    return find_implementation(&mut c, id, ty) != 0;
 }
 fn dr_hash_ok(c: &mut C, ty: u64) -> bool {
     k := ty_kind(&mut c, ty);
