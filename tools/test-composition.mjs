@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildCompiler, root } from './native.mjs';
+import { addExpandedCompositionCells } from './composition-tables-extra.mjs';
 
 const args = process.argv.slice(2);
 const opt = (flag, def = null) => {
@@ -542,7 +543,7 @@ fn main() {
 fn main() {
     a: u64 = 3;
     b: u64 = 4;
-    mut v: []&u64 = [];
+    mut v: [](&u64) = [];
     v.push(&a);
     v.push(&b);
     mut s: u64 = 0;
@@ -693,6 +694,7 @@ struct Cfg { a: u64 = 3, b: u64 = 4 }
 fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok', stdout: '14' });
   }
 
+  addExpandedCompositionCells(add);
   return cells;
 }
 
@@ -728,7 +730,8 @@ async function runCell(compiler, workRoot, c) {
     for (const [k, v] of Object.entries(c.extraFiles)) writeFileSync(join(dir, k), v);
   }
   const env = { ...process.env, GRAIL_HOME: root, SDL_AUDIODRIVER: 'dummy' };
-  const buildRes = await spawnAsync(compiler, ['build', ...c.flags, srcPath, '-o', binPath], { cwd: dir, env, timeoutMs: 25000 });
+  const modFlags = c.extraFiles ? ['--module-root', dir] : [];
+  const buildRes = await spawnAsync(compiler, ['build', ...modFlags, ...c.flags, srcPath, '-o', binPath], { cwd: dir, env, timeoutMs: 25000 });
   const combined = `${buildRes.stderr}\n${buildRes.stdout}`.trim();
   const crash = isInternalCrash(buildRes.code, buildRes.signal, combined);
   if (crash) {
@@ -770,6 +773,20 @@ async function runCell(compiler, workRoot, c) {
 
 const compiler = buildCompiler({ progress: false });
 let cells = buildTables();
+// Assert every cell has a unique id and a unique sanitized working directory.
+{
+  const seenIds = new Set();
+  const seenDirs = new Map();
+  for (const c of cells) {
+    if (seenIds.has(c.id)) throw new Error(`Duplicate composition cell id: ${c.id}`);
+    seenIds.add(c.id);
+    const dirName = c.id.replace(/[^A-Za-z0-9_.-]+/g, '_');
+    if (seenDirs.has(dirName)) {
+      throw new Error(`Sanitized directory collision: ${c.id} and ${seenDirs.get(dirName)} both map to ${dirName}`);
+    }
+    seenDirs.set(dirName, c.id);
+  }
+}
 if (tableFilter) cells = cells.filter(c => c.table.includes(tableFilter));
 
 const workRoot = join(tmpdir(), `grail-comp-${process.pid}`);
@@ -808,7 +825,24 @@ for (const [t, s] of byTable) {
   totalPass += s.pass; totalFail += f; totalCrash += s.crash;
   console.log(`  ${t.padEnd(36)} pass=${String(s.pass).padStart(3)}/${String(s.total).padEnd(3)} fail=${String(f).padStart(3)} (compile=${s.compile} wrong=${s.wrong} diag=${s.badDiag} CRASH=${s.crash})`);
 }
-console.log(`TOTAL: pass=${totalPass}/${results.length} fail=${totalFail} (CRASH/ICE=${totalCrash})`);
+function crashCauseKey(detail) {
+  const mLoc = detail.match(/compiler\/[a-z_]+\.grl:\d+:\d+/);
+  if (mLoc) return `compiler_ice:${mLoc[0]}`;
+  const mSig = detail.match(/runtime crash code=(-?\d+) sig=(\S+)/);
+  if (mSig) return `runtime_crash:code=${mSig[1]},sig=${mSig[2]}`;
+  return detail.slice(0, 80);
+}
+const crashCauses = new Map();
+for (const r of results) {
+  if (r.status === 'FAIL_CRASH') {
+    const k = crashCauseKey(r.detail);
+    crashCauses.set(k, (crashCauses.get(k) ?? 0) + 1);
+  }
+}
+console.log(`TOTAL: pass=${totalPass}/${results.length} fail=${totalFail} (CRASH/ICE=${totalCrash}, distinct_causes=${crashCauses.size})`);
+for (const [cause, count] of crashCauses) {
+  console.log(`  crash cause (${count} cells): ${cause}`);
+}
 
 const failing = results
   .filter(r => r.status !== 'PASS_OK' && r.status !== 'PASS_REFUSED')
@@ -822,6 +856,7 @@ if (writeBaseline) {
     pass: totalPass,
     fail: totalFail,
     crash: totalCrash,
+    distinctCrashCauses: Object.fromEntries(crashCauses),
     failing,
   };
   writeFileSync(writeBaseline, JSON.stringify(payload, null, 2) + '\n');

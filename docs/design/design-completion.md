@@ -95,12 +95,17 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [x] Record today's failing cells as the baseline, and give each one a box in the right phase. (`6c11c1890`; full 152-cell baseline recorded in `tests/design-completion/baseline.json`; new boxes added in Phase 1 for `:= ... if ... else` & explicit `^||` into `E!T` and in Phase 5 for `^(^Fn)` & `^&u64`)
 - [x] Canary script: convert scratch copies of the three apps and build them with the tree's compiler. (`6c11c1890`; `tools/canary-apps.mjs`; recorded baseline app commits: `mothership` `da0c115` [converted 157 files, hits known P4 `clamp.proved` `$no_alloc` regression in `dspbuf.grl:34,41`], `agent/borg` `ad42dd56` [converted 73 files, hits newly discovered P5 `:= ... if ... else` bug in `tui_qr.grl:149`], `abundance` `fa03b3060` [converted 826 files, hits same `:= ... if ... else` bug in `bottleneck_spill.grl:327,336`])
 
+- [x] Phase 0 review fold-in (session 01a29afd + newcomer probes): preserved `tests/design-completion/review0-cells.json` (707 cells) and `tests/design-completion/newcomer-probes.json` (38 programs/probes), expanded `tools/test-composition.mjs` + `tools/composition-tables-extra.mjs` to 1,316 cells across 12 tables with programmatic generators, unique cell-folder collision checks, and distinct crash-cause grouping (`943/1316` pass, `373` fail, `13` CRASH/ICE across `2` distinct causes, `7.9s`), added `**/__pycache__/` to `.gitignore`, and added new boxes for const-generic size unification, spawn-vanishing must-use values, failed-read data loss, and `$derive` across container/primitive field types.
+
 **Phase 0 straggler sweep:**
 - `rg -n '/tmp/grail-dialectic|/tmp/grail-review' tools/test-composition.mjs tools/canary-apps.mjs` -> empty (0 matches)
 - `bun tools/ci.mjs lint` -> `lint passed (156 checks)`
 
 ### Phase 1: defects
 - [ ] Memory safety: a closure returned directly as the success value of `E!T` or `!T` is not boxed, and calling it reads unmapped memory (`crash/`). Check every other implicit conversion through `E!T` at the same time.
+- [ ] Memory safety: const-generic size parameters (`@N: u64`) on structs and enums are never compared during type equality or unification (`V<2>` accepted as `V<9>`, `&mut V<2>` passed to `&mut V<9>`, `fn mk() -> V<9>` returning `V<2>`, `E<2>::A(..)` as `E<9>`, `fn sum<@N>(a: &V<N>, b: &V<N>)` accepting `V<9>` and `V<2>`). Fix every type comparison and unification site (binding, argument, return, field, payload, generic inference, impl selection, interface objects, closures, and `.iface` signatures and caches; discovered by newcomer review / session 01a29afd).
+- [ ] Soundness: must-use values (`: linear` structs, linear-in-struct, linear-in-option, unhandled `E!T`) silently vanish when moved into `s.spawn([move v] || 1)`, `thread::spawn`, or `pool::spawn`. Enforce `E6202`/`E6200` on every spawn consumer (discovered by Phase 0 review / session 01a29afd).
+- [ ] Data loss: failed reads look like empty files (`fs::read("/tmp")`, `fs::read("/proc/self/mem")`, and `f.read(16)` on a directory succeed with 0 bytes). Every read and write path (`fs`, `authority`, `io`, runtime) must propagate errors, with a test for each failure (discovered by newcomer review / session 01a29afd).
 - [ ] `$no_alloc` / `$no_block` code calling integer `clamp` with provable bounds is refused, because the effects of `clamp.proved` are unknown across modules. Fix it for every contract function, not only `clamp`.
 - [ ] `Mutex::try_lock` is refused in `$no_suspend` code, with no call chain in the message.
 - [ ] `[K: ^dyn I]` (carried over to `[K: Box<dyn I>]` in Phase 2) cannot be inserted into; replacing a boxed interface object fails.
@@ -108,10 +113,10 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] A value captured by an explicit list cannot be captured again by a nested closure.
 - [ ] An effect parameter on an interface method crashes the compiler (`native.grl:23719`).
 - [ ] `for x in v` over a vector of references: "reference target is not tracked".
-- [ ] Integer literals at a generic call: `make(-2, 8, |x| x)`.
+- [ ] Integer, float, char, and text literals at a generic call: `make(-2, 8, |x| x)`, `y: u8 = id(200)`, and `y: &str = ap("hi", |q| q)` (expected-type propagation and borrow lifetime preservation through generic calls).
 - [ ] `grail run missing.grl` aborts inside the compiler instead of saying the file is missing. `grail check a.grl b.grl` ignores the second file silently.
 - [ ] Modules that use each other fail with "--per-module found a cycle", a flag the user never passed. Decide whether cycles are allowed, and make every command agree.
-- [ ] Messages: internal names (`Result2_1`, `.interface_18`), E6200 pointing into derived code, unknown bound reported at end of file, "removed in 0.10.0", `unknown enum` for `sync::Mutex::new`, a misspelled variant reported at `=>`. Every borrow error has a code, both locations and a help line.
+- [ ] Messages: internal names (`Result2_1`, `.interface_18`), E6200 pointing into derived code, unknown bound reported at end of file, "removed in 0.10.0", `unknown enum` for `sync::Mutex::new`, a misspelled variant reported at `=>`, and `const K: &str = "hi"` ("elided output reference needs one input lifetime") vs `&static str` ("text constant needs type string") — accept `&str` or unify with a clear message. Every borrow error has a code, both locations and a help line.
 - [ ] Docs: the types example in reference section 2 (duplicate `UserId`); `[workspace]` "is refused" in reference and stability; "Tail-expression returns are deliberately absent" and "never listed in `<...>`" in the book; effect parameters missing from reference sections 5 and 8; `--report checks` missing from the CLI table; the book's "Not implemented yet" list (closing over a struct that holds a borrow already works).
 - [ ] `$derive(Ord)` refuses floats while the library orders them. Pick one rule and state it.
 - [ ] A local `:=` binding whose RHS contains an `if ... else { ... }` expression is mis-parsed as `Pat := expr else` (`borg/src/tui/tui_qr.grl:149`, `abundance/src/bottleneck_spill.grl:327,336`; discovered by Phase 0 canary).
@@ -153,12 +158,13 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Effect promises on interface methods, checked in each impl, usable through `dyn` and generics, carried in `.iface`.
 - [ ] Effect parameters on interface methods, and through boxed closures.
 - [ ] Expected types reach closure results, `E!T` and map values.
+- [ ] `$derive(Eq, Ord, Hash, Clone, Debug)` across ordinary field types (`[]u64`, `[]string`, `[3]u64`, `[string: u64]`, `Box<T>`, `Arc<T>`, `u64?`, `string?`, `(u64, u64)`, `bool`, `char`, `f64`) and enum payload kinds: make every sensible cell work, and document + test the language reason and diagnostic for every deliberate refusal (discovered by Phase 0 review / session 01a29afd).
 
 ### Phase 5: values and containers
 - [ ] `s.* += "x"` works through `&mut string`, and compound assignment works through any exclusive reference.
-- [ ] Constructors and literals accept borrowed element types where an annotation does: `[]&str()`, `[&str: u64]()`, `[]View[..]`.
+- [ ] Constructors, literals, and annotations accept borrowed element types and elided lifetime arguments on borrowing structs (`View` / `View<_>` in locals, signatures, containers, options, `[]&str()`, `[&str: u64]()`, `[]View[..]`), matching the book's rule that signatures and local bodies do not require manual lifetime names.
 - [ ] Fixed arrays hold any element kind (references, boxes, closures), and can be consumed by value, linear elements included.
-- [ ] Value generics work in nested arrays (`[R][C]f64` with literals), and array lengths accept constant expressions (`[N * 2]T`).
+- [ ] Value generics work in nested arrays (`[R][C]f64` with literals), array lengths accept constant expressions (`[N * 2]T`), and multi-parameter value-generic interface impls (`impl<@R: u64, @K: u64, @C: u64> ops::Mul<Matrix<K, C>> for Matrix<R, K>`) compile without spurious EOF errors.
 - [ ] `m["a"]["b"] = 2` works, and `for k, v in m` consumes a map.
 - [ ] Range values work for every integer type and for negative bounds: `(0i32..3i32)`, `(-2..3)`.
 - [ ] An emptied vector of linear values can be let go without a dead loop.
