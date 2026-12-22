@@ -58,12 +58,6 @@ not need the `use` line.)
 would otherwise spell by hand, field by field and in declaration order:
 
 ```grail
-use clone;
-use debug;
-use hash;
-use ops;
-use order;
-
 $derive(Eq, Ord, Hash, Clone, Debug)
 struct Point { x: u64, y: u64 }
 
@@ -71,7 +65,8 @@ $derive(Eq, Ord, Clone, Debug)
 enum Shape { Circle(u64), Label(string), Point }
 ```
 
-Each name stands for one standard-library interface, and only what you ask for is generated:
+Each name stands for one standard-library interface (auto-loaded on demand without manual `use`
+imports), and only what you ask for is generated:
 
 | derive | generated | what it does |
 |---|---|---|

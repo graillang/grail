@@ -172,7 +172,7 @@ same pair cannot deadlock each other.
 
 ### Atomics and memory orderings
 
-`Atomic<T>` holds a `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64` or `bool`. Its type comes
+`Atomic<T>` holds a `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `bool`, or any fieldless `enum`. Its type comes
 from the value it starts with: `Atomic::new(0)` is an `Atomic<u64>`, as it always was, and a narrow
 cell starts from a value of its type, `Atomic::new(0.u8())`. Every operation is a method, and its
 memory ordering is part of the name. The bare name is sequentially consistent, so the short
@@ -191,7 +191,7 @@ loads there are. `fetch_add` and `fetch_sub` return `Some(previous)` on success 
 storing on overflow. They retry a strong compare-exchange on contention. `fetch_wrap_add` and
 `fetch_wrap_sub` explicitly wrap at `T`'s width and return the previous value. Both forms
 evaluate the operand once. The operations `fetch_min`/`fetch_max` compare as
-`T` does: signed for `i*`, unsigned for `u*`. An `Atomic<bool>` has no arithmetic. A
+`T` does: signed for `i*`, unsigned for `u*`. An `Atomic<bool>` has no arithmetic, and an `Atomic<Enum>` provides `load`, `store`, `swap`, `compare_exchange`, and `compare_exchange_weak` (plus their ordering variants). A
 compare-exchange's failure ordering is derived as C++ derives it: acquire for `_acquire` and
 `_acqrel`, relaxed for `_relaxed` and `_release`. `fence()`, `fence_acquire()` and
 `fence_release()` are standalone fences, and `spin_hint()` tells the CPU that a loop is waiting

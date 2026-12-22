@@ -13,8 +13,10 @@ as a constructor is written. A block arm needs no comma before the next one.
 Wherever the enum type is already known - a typed binding, a parameter, a return value, the arms of
 a `match` on it - a variant can be written with a leading dot: `.Square(4)`, `.Empty`. An enum can
 also fix its representation and discriminants, as C and Rust's `#[repr(u8)]` do:
-`enum Blend: u8 { Opaque = 0, Alpha = 1, Additive = 4 }`, and `mode.u8()` reads the discriminant
-back. Arms may join alternatives with `|` (`.Alpha | .Additive => ...`); each alternative may bind
+`enum Blend: u8 { Opaque = 0, Alpha = 1, Additive = 4 }`, `mode.u8()` reads the discriminant
+back, and `Blend::from_u8(raw) -> Blend?` converts an integer back with a checked lookup (returning
+`None` for undeclared values, with zero heap allocation in `$no_alloc` code; untyped fieldless enums
+likewise provide `from_u8`..`from_u64` by declaration ordinal). Arms may join alternatives with `|` (`.Alpha | .Additive => ...`); each alternative may bind
 the same name to payloads of one type (`Left(n) | Right(n) => n`). `match` also works on text
 (`match cmd { "quit" | "exit" => ..., _ => ... }`).
 
