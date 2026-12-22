@@ -45,6 +45,7 @@ export const fixtures = [
     stdout: '80\nRadeon 680M\n4 100 103\n0.5 1.5\n-3 2.5\n-1 -3\n424242\n1459\nhello from C\n1\n0\n'
       + 'VK_KHR_surface\nVK_KHR_xlib_surface\nVK_EXT_debug_utils\n-6 -8\n2 0.5\n',
     symbols: ['c_ca_fill', 'c_ca_sum', 'c_ca_size', 'c_ca_greeting', 'c_ca_null', 'c_ca_names', 'c_ca_ints', 'c_ca_pts'],
+    modules: ['lib/strings.grl'],
   },
   {
     // C records with f32/f64 fields at C offsets, written by Grail and by C.
@@ -105,33 +106,6 @@ export const fixtures = [
     targets: ['x86_64'],
     extra: ['--cpu=x86-64-v3'],
     linkNote: '// grail-link: shim_avx.o',
-  },
-  {
-    // Records passed to C by value (`v: byval R`): 4, 8, 12, 16, 24 and 40 bytes, mixed int/float
-    // fields, an ImVec2-shaped float pair and an embedded array, plus a byval parameter after six
-    // integer arguments, a byval record sharing the stack area with a following scalar, and a call
-    // through a `cfn` whose signature declares the byval parameter. Then records back out by value
-    // (4, 12, 16, 24, 40 bytes), a callee that writes its own copy, and a record that arrives and
-    // leaves by value in the same call.
-    name: 'byval_records',
-    stdout: '63\n-2995\n9000007\n3002001\n7006\n10025\n22650\n4321\n9000015\n176\n4876\n7009000\n3656322\n90662328\n'
-      + '9008007\n54321\n3147650\n9000007\n17\n102101100\n41997\n15010005\n11154210\n7008009\n12345\n',
-    symbols: ['c_byval4', 'c_byval8', 'c_byval12', 'c_byval16', 'c_byval24', 'c_byval40', 'c_byval_3f',
-      'c_byval_mix', 'c_byval_md', 'c_byval_2f', 'c_byval_arr', 'c_byval_4f', 'c_byval_after',
-      'c_byval_two', 'c_byval_slot', 'c_byval_tail', 'c_byval_mix_stack', 'c_byval_mutate',
-      'c_bv_ret4', 'c_bv_ret12', 'c_bv_ret16', 'c_bv_ret24', 'c_bv_ret40', 'c_bv_roundtrip12',
-      'c_bv_roundtrip40'],
-  },
-  {
-    // The same shim's records by value both ways inside a function that proves `$no_alloc` and
-    // `$no_block` (the declarations claim both): no record crossing the C ABI is allocated, on
-    // any target, and the values are what C read.
-    name: 'byval_no_alloc',
-    stdout: '63\n-2995\n9000007\n3002001\n7006\n10025\n22650\n4876\n9000015\n176\n3656322\n9008007\n54321\n'
-      + '3147650\n102101100\n41997\n15010005\n11154210\n7008009\n12345\n',
-    symbols: ['c_byval4', 'c_byval8', 'c_byval16', 'c_byval24', 'c_byval_mix', 'c_byval_md', 'c_byval_2f',
-      'c_byval_4f', 'c_byval_after', 'c_byval_two', 'c_byval_tail', 'c_byval12', 'c_byval40', 'c_byval_3f',
-      'c_bv_ret12', 'c_bv_ret16', 'c_bv_ret24', 'c_bv_ret40', 'c_bv_roundtrip12', 'c_bv_roundtrip40'],
   },
   {
     // Argument-register exhaustion and an indirect result beside eight integer arguments (AAPCS64
@@ -253,6 +227,7 @@ export const fixtures = [
     stdout: '104156\n714052\n909089\n',
     symbols: ['c_call_record_write'],
     defines: ['edit'],
+    modules: ['lib/mem.grl'],
   },
   {
     // Callbacks with arguments on the caller's stack (decision B7 follow-up, docs/ffi.md): 24
@@ -328,6 +303,7 @@ export const fixtures = [
     stdout: '3\nindex 7 out of bounds for length 3\nthe process goes on\n',
     symbols: ['c_apply'],
     defines: ['c_checked'],
-    modules: ['lib/thread.grl', 'lib/time.grl'],
+    modules: ['lib/thread.grl', 'lib/time.grl', 'lib/strings.grl'],
+    extra: ['--trap-policy=contain'],
   },
 ];

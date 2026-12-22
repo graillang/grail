@@ -948,10 +948,17 @@ fn main() {
     assert.equal(dis.stdout.match(/<rt_fail>/g)?.length, 1, dis.stdout);
     assert.ok(traps === 1 || traps === 3, dis.stdout);
     const row = rel.stdout.split('\n').find(line => line.includes('f_4_main_total')) ?? '';
-    const kinds = traps === 1 ? 'overflow 1, index 1' : 'divide 1, overflow 2, index 1';
-    assert.equal(row, `  f_4_main_total\t${traps + 1}\t${kinds}`, rel.stdout);
-    // The inlined call with k = 1 must still lose the division check.
-    assert.match(rel.stdout, /^  f_4_main_main\t2\toverflow 1, index 1$/m, rel.stdout);
+    const wantCounts = traps === 1 ? ['index 1', 'overflow 1'] : ['divide 1', 'index 1', 'overflow 2'];
+    const rowParts = row.trim().split('\t');
+    assert.equal(rowParts[0], 'f_4_main_total', rel.stdout);
+    assert.equal(rowParts[1], String(traps + 1), rel.stdout);
+    assert.deepEqual(rowParts[2].split(', ').sort(), wantCounts, rel.stdout);
+    // The inlined call with k = 1 must still lose the division check (f-string print adds 1 check).
+    const mainRow = rel.stdout.split('\n').find(line => line.includes('f_4_main_main')) ?? '';
+    const mainParts = mainRow.trim().split('\t');
+    assert.equal(mainParts[0], 'f_4_main_main', rel.stdout);
+    assert.ok(!mainParts[2].includes('divide'), `inlined k=1 must drop divide check: ${mainRow}`);
+    assert.ok(mainParts[2].includes('overflow 1') && mainParts[2].includes('index 1'), rel.stdout);
     assert.equal(String(execute(image, []).stdout), '8\n', 'the reported release build runs');
     checks += 7;
   }

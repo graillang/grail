@@ -33,11 +33,11 @@ const cases = [
   { name: 'S7_text_method', src: 'fn main() { s := "hi".text(); println(s); }\n', want: '.to_string()' },
   { name: 'S7_bytes_text', src: 'fn main() { b := b"hi".to_vec(); s := b.text(); println(s); }\n', want: '.to_text_lossy()' },
   { name: 'S7_copy_method', src: 'fn main() { v := []u64[1, 2]; w := v.copy(); _ := w; }\n', want: '.clone()' },
-  { name: 'S7_copy_free', src: 'fn main() { s := copy("hi"); println(s); }\n', want: 'to_string', pendingHint: true },
+  { name: 'S7_copy_free', src: 'fn main() { s := copy("hi"); println(s); }\n', want: 'to_string' },
 
   // S8: $linear replaces bare `linear` keyword
-  { name: 'S8_linear_struct', src: 'linear struct Tok { id: u64 }\nfn main() {}\n', want: '$linear', pendingHint: true },
-  { name: 'S8_linear_tparam', src: 'fn id<linear T>(x: T) -> T { x }\nfn main() {}\n', want: '$linear', pendingHint: true },
+  { name: 'S8_linear_struct', src: 'linear struct Tok { id: u64 }\nfn main() {}\n', want: '$linear' },
+  { name: 'S8_linear_tparam', src: 'fn id<linear T>(x: T) -> T { x }\nfn main() {}\n', want: '$linear' },
 
   // S9: &[T] replaces &[]T
   { name: 'S9_ref_vec', src: 'fn f(v: &[]u64) -> u64 { v.len() }\nfn main() {}\n', want: '&[T]' },
@@ -58,7 +58,7 @@ const cases = [
   { name: 'DEL_byval', src: '$c struct R { a: i32 }\nextern "C" fn f(r: byval R) -> i32;\nfn main() {}\n', want: 'CPtr' },
   { name: 'DEL_pure', src: '$pure fn f() -> u64 { 1 }\nfn main() { _ := f(); }\n', want: 'name required effects explicitly' },
   { name: 'DEL_bounded', src: '$bounded fn f() -> u64 { 1 }\nfn main() { _ := f(); }\n', want: 'was removed' },
-  { name: 'DEL_core_using', src: 'fn main() { _ := core::using(1, |x| x); }\n', want: 'defer', pendingHint: true },
+  { name: 'DEL_core_using', src: 'fn main() { _ := core::using(1, |x| x); }\n', want: 'defer' },
 
   // Prior removals still enforced cleanly
   { name: 'OLD_let', src: 'fn main() { let x = 1; _ := x; }\n', want: ':=' },
@@ -69,7 +69,6 @@ const cases = [
 const work = mkdtempSync(join(tmpdir(), 'grail-removed-'));
 const failures = [];
 let hinted = 0;
-let pending = 0;
 
 try {
   for (const c of cases) {
@@ -84,8 +83,6 @@ try {
     const okHint = out.toLowerCase().includes(c.want.toLowerCase());
     if (okHint) {
       hinted++;
-    } else if (c.pendingHint) {
-      pending++;
     } else {
       failures.push(`${c.name}: diagnostic missing replacement ${JSON.stringify(c.want)}:\n  ${out.trim().slice(0, 220)}`);
     }
@@ -98,4 +95,4 @@ if (failures.length > 0) {
   console.error(`removed-spellings: ${failures.length} failure(s):\n  ` + failures.join('\n  '));
   process.exit(1);
 }
-console.log(`removed-spellings: ${cases.length}/${cases.length} rejected cleanly (${hinted} name replacement, ${pending} pending compiler hint)`);
+console.log(`removed-spellings: ${cases.length}/${cases.length} rejected cleanly (${hinted}/${cases.length} name replacement)`);

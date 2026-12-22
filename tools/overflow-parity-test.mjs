@@ -1,6 +1,6 @@
 // Refinements and effect diagnostics must agree between the default and explicit checked builds.
-// This pass takes every corpus case whose source states a refinement (`where`, `ensures`) or an
-// attribute the compiler has to prove (`$strict`, `$no_panic`, `$no_alloc`, `@bounded`), checks it
+// This pass takes every corpus case whose source states a refinement (`requires`, `ensures`) or an
+// attribute the compiler has to prove (`$strict`, `$no_panic`, `$no_alloc`), checks it
 // under both modes with `--check`, and requires the same outcome and the same diagnostics.
 //   bun tools/overflow-parity-test.mjs [regex]
 import { readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
@@ -16,7 +16,7 @@ const runtime = join(root, 'compiler/runtime.grl');
 const osRuntime = join(root, 'compiler/os-linux.grl');
 const cases = JSON.parse(readFileSync(join(root, 'tests/native-cases.json'), 'utf8'));
 const filter = process.argv[2] ? new RegExp(process.argv[2]) : null;
-const claims = /\b(where|requires|ensures)\b|@(strict|no_panic|no_alloc|bounded)\b/;
+const claims = /\b(requires|ensures)\b|\$(strict|no_panic|no_alloc)\b/;
 const roots = ['--module-root', join(root, 'lib')];
 
 let compared = 0;
