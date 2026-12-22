@@ -34,7 +34,12 @@ GPU_TESTS := vk_probe vk_backend
 TEST_BINS := $(patsubst %,$(BUILD)/test_%,$(TESTS))
 BLOBS := $(shell find ../.work/shaders -name '*.refl.bin' 2>/dev/null)
 
-.PHONY: all test shaders shader-check perm-test vk-probe vk-smoke vk-surface vk-cache d3d12-smoke d3d12-present tool clean
+.PHONY: all lib test shaders shader-check perm-test vk-probe vk-smoke vk-surface vk-cache d3d12-smoke d3d12-present tool clean
+
+lib: $(BUILD)/libgrail_graphics.a
+
+$(BUILD)/libgrail_graphics.a: $(OBJ) | $(BUILD)
+	ar rcs $@ $(OBJ)
 
 all: test
 

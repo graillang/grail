@@ -2650,6 +2650,24 @@ gr_result gr_d3d12_abi_present(gr_handle queue_handle, gr_handle swapchain, uint
     return GR_OK;
 }
 
+gr_result gr_d3d12_abi_swapchain_create_native(gr_handle device, const gr_native_swapchain_desc *desc,
+                                               gr_handle *out_swapchain)
+{
+    (void)device;
+    (void)desc;
+    if (out_swapchain) *out_swapchain = GR_NULL_HANDLE;
+    return GR_ERROR_UNSUPPORTED;
+}
+
+gr_result gr_d3d12_abi_present_damaged(gr_handle queue, gr_handle swapchain, uint32_t image_index,
+                                       uint64_t wait_value, const gr_damage_rect *rects,
+                                       uint32_t rect_count, uint64_t *out_value)
+{
+    (void)rects;
+    (void)rect_count;
+    return gr_d3d12_abi_present(queue, swapchain, image_index, wait_value, out_value);
+}
+
 gr_result gr_d3d12_abi_swapchain_recreate(gr_handle swapchain, uint32_t width, uint32_t height,
                                           uint64_t after_value)
 {
@@ -3049,12 +3067,32 @@ gr_result gr_d3d12_abi_swapchain_recreate(gr_handle swapchain, uint32_t width, u
     return GR_ERROR_UNSUPPORTED;
 }
 
+gr_result gr_d3d12_abi_swapchain_create_native(gr_handle device, const gr_native_swapchain_desc *desc, gr_handle *out_swapchain)
+{
+    (void)device;
+    (void)desc;
+    if (out_swapchain) *out_swapchain = GR_NULL_HANDLE;
+    return GR_ERROR_UNSUPPORTED;
+}
+
 gr_result gr_d3d12_abi_present(gr_handle queue, gr_handle swapchain, uint32_t image_index, uint64_t wait_value, uint64_t *out_value)
 {
     (void)queue;
     (void)swapchain;
     (void)image_index;
     (void)wait_value;
+    (void)out_value;
+    return GR_ERROR_UNSUPPORTED;
+}
+
+gr_result gr_d3d12_abi_present_damaged(gr_handle queue, gr_handle swapchain, uint32_t image_index, uint64_t wait_value, const gr_damage_rect *rects, uint32_t rect_count, uint64_t *out_value)
+{
+    (void)queue;
+    (void)swapchain;
+    (void)image_index;
+    (void)wait_value;
+    (void)rects;
+    (void)rect_count;
     (void)out_value;
     return GR_ERROR_UNSUPPORTED;
 }

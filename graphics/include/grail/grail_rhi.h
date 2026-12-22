@@ -49,7 +49,8 @@ typedef enum gr_device_flags {
     GR_DEVICE_GPU_TIMING = 1u << 2,   /* allocate timestamp queries and enable counters */
     GR_DEVICE_PIPELINE_STATS = 1u << 3, /* log per-pipeline statistics at build time */
     GR_DEVICE_LOW_POWER = 1u << 4,    /* prefer an integrated device */
-    GR_DEVICE_CAPTURE = 1u << 5       /* enable RenderDoc/PIX/RGP-friendly markers */
+    GR_DEVICE_CAPTURE = 1u << 5,      /* enable RenderDoc/PIX/RGP-friendly markers */
+    GR_DEVICE_SURFACE_WAYLAND = 1u << 6 /* enable native Wayland surface + swapchain extensions */
 } gr_device_flags;
 
 typedef struct gr_device_desc {
@@ -645,6 +646,44 @@ gr_result gr_swapchain_acquire(gr_handle swapchain, uint64_t timeout_ns,
 /* Rebuilds the swapchain in place, retiring the old one at `after_value`. */
 gr_result gr_swapchain_recreate(gr_handle swapchain, uint32_t width, uint32_t height,
                                uint64_t after_value);
+
+typedef enum gr_alpha_mode {
+    GR_ALPHA_OPAQUE = 0,
+    GR_ALPHA_PREMULTIPLIED = 1,
+    GR_ALPHA_POSTMULTIPLIED = 2,
+    GR_ALPHA_INHERIT = 3
+} gr_alpha_mode;
+
+typedef enum gr_native_surface_kind {
+    GR_NATIVE_SURFACE_NONE = 0,
+    GR_NATIVE_SURFACE_WAYLAND = 1 /* display = wl_display*, surface = wl_surface* */
+} gr_native_surface_kind;
+
+typedef struct gr_native_swapchain_desc {
+    gr_desc_head head;
+    uint32_t surface_kind;       /* gr_native_surface_kind */
+    uint32_t alpha_mode;         /* gr_alpha_mode */
+    void *display;               /* wl_display* on Wayland */
+    void *surface;               /* wl_surface* on Wayland */
+    uint32_t width, height;
+    uint32_t image_count;        /* 0: a backend default (3) */
+    gr_format format;            /* GR_FORMAT_UNDEFINED: the backend's preferred */
+    uint32_t present_mode;       /* gr_present_mode */
+    uint32_t usage;              /* gr_texture_usage */
+    gr_str name;
+} gr_native_swapchain_desc;
+
+gr_result gr_swapchain_create_native(gr_handle device, const gr_native_swapchain_desc *desc,
+                                     gr_handle *out_swapchain);
+
+typedef struct gr_damage_rect {
+    int32_t x, y;
+    uint32_t width, height;
+} gr_damage_rect;
+
+gr_result gr_queue_present_damaged(gr_handle queue, gr_handle swapchain, uint32_t image_index,
+                                   uint64_t wait_value, const gr_damage_rect *rects,
+                                   uint32_t rect_count, uint64_t *out_value);
 
 /* =======================================================================================
  * Queries

@@ -2090,6 +2090,21 @@ gr_result gr_submit_commands(const gr_submit *submit, uint64_t *out_value)
     return GR_OK;
 }
 
+gr_result gr_queue_present_damaged(gr_handle queue_handle, gr_handle swapchain, uint32_t image_index,
+                                   uint64_t wait_value, const gr_damage_rect *rects,
+                                   uint32_t rect_count, uint64_t *out_value)
+{
+    if (gr_active_backend() == GR_BACKEND_D3D12)
+        return gr_d3d12_abi_present_damaged(queue_handle, swapchain, image_index, wait_value, rects,
+                                            rect_count, out_value);
+    if (gr_active_backend() == GR_BACKEND_VULKAN)
+        return gr_vk_abi_present_damaged(queue_handle, swapchain, image_index, wait_value, rects,
+                                         rect_count, out_value);
+    if (rect_count && !rects)
+        return GR_ERROR_INVALID_ARGUMENT;
+    return gr_queue_present(queue_handle, swapchain, image_index, wait_value, out_value);
+}
+
 gr_result gr_queue_present(gr_handle queue_handle, gr_handle swapchain, uint32_t image_index,
                            uint64_t wait_value, uint64_t *out_value)
 {
@@ -2158,6 +2173,52 @@ gr_result gr_swapchain_create(gr_handle device_handle, const gr_swapchain_desc *
     sc->image_count = desc->image_count ? desc->image_count : 3u;
     if (sc->image_count > 4)
         sc->image_count = 4; /* the views array's bound */
+    sc->present_mode = desc->present_mode;
+    handle = gr_object_insert(gr_objects(), GR_HANDLE_SWAPCHAIN, sc);
+    if (handle == GR_NULL_HANDLE) {
+        free(sc);
+        return GR_ERROR_OUT_OF_MEMORY;
+    }
+    device->swapchain = handle;
+    *out_swapchain = handle;
+    return GR_OK;
+}
+
+gr_result gr_swapchain_create_native(gr_handle device_handle, const gr_native_swapchain_desc *desc,
+                                     gr_handle *out_swapchain)
+{
+    if (gr_active_backend() == GR_BACKEND_D3D12)
+        return gr_d3d12_abi_swapchain_create_native(device_handle, desc, out_swapchain);
+    if (gr_active_backend() == GR_BACKEND_VULKAN)
+        return gr_vk_abi_swapchain_create_native(device_handle, desc, out_swapchain);
+    gr_null_device *device = (gr_null_device *)null_get(NULL, device_handle, GR_HANDLE_DEVICE, NULL);
+    gr_null_swapchain *sc;
+    gr_handle handle;
+    uint32_t w = desc ? desc->width : 0, h = desc ? desc->height : 0;
+
+    if (!device || !desc || !out_swapchain)
+        return GR_ERROR_INVALID_ARGUMENT;
+    *out_swapchain = GR_NULL_HANDLE;
+    if (desc->head.size != sizeof(gr_native_swapchain_desc))
+        return GR_ERROR_VERSION_MISMATCH;
+    if (desc->surface_kind != GR_NATIVE_SURFACE_WAYLAND || !desc->display || !desc->surface)
+        return GR_ERROR_INVALID_ARGUMENT;
+    if (desc->alpha_mode > GR_ALPHA_INHERIT || desc->present_mode > GR_PRESENT_FIFO_RELAXED)
+        return GR_ERROR_INVALID_ARGUMENT;
+    if (w == 0) w = 1280u;
+    if (h == 0) h = 720u;
+
+    sc = (gr_null_swapchain *)calloc(1, sizeof(*sc));
+    if (!sc)
+        return GR_ERROR_OUT_OF_MEMORY;
+    sc->device = device;
+    sc->window = GR_NULL_HANDLE;
+    sc->format = desc->format == GR_FORMAT_UNDEFINED ? GR_FORMAT_B8G8R8A8_UNORM : desc->format;
+    sc->width = w;
+    sc->height = h;
+    sc->image_count = desc->image_count ? desc->image_count : 3u;
+    if (sc->image_count > 4u)
+        sc->image_count = 4u;
     sc->present_mode = desc->present_mode;
     handle = gr_object_insert(gr_objects(), GR_HANDLE_SWAPCHAIN, sc);
     if (handle == GR_NULL_HANDLE) {

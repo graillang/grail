@@ -165,7 +165,19 @@ typedef struct gr_vk_dev {
     PFN_vkGetBufferDeviceAddress get_buffer_address;
     PFN_vkCreateComputePipelines create_compute_pipelines;
     PFN_vkCmdDispatch cmd_dispatch;
+    int has_incremental_present;
 } gr_vk_dev;
+
+/* Wayland surface creation ABI without requiring <wayland-client.h>. */
+typedef struct gr_vk_wayland_surface_create_info {
+    VkStructureType sType;
+    const void *pNext;
+    VkFlags flags;
+    void *display;
+    void *surface;
+} gr_vk_wayland_surface_create_info;
+typedef VkResult (VKAPI_PTR *gr_pfn_vk_create_wayland_surface)(
+    VkInstance, const gr_vk_wayland_surface_create_info *, const VkAllocationCallbacks *, VkSurfaceKHR *);
 
 typedef struct gr_vk_buffer {
     gr_vk_dev *device;
@@ -228,6 +240,11 @@ typedef struct gr_vk_swap {
     gr_handle view_handles[8];   /* ABI view objects, so a pass can name an acquired image */
     uint32_t last_index;
     gr_handle window;
+    uint32_t alpha_mode;
+    uint32_t present_mode;
+    uint32_t want_images;
+    gr_format want_format;
+    int owned_by_sdl;
 } gr_vk_swap;
 
 typedef struct gr_vk_fence_obj {
@@ -749,7 +766,7 @@ gr_result gr_vk_abi_device_create(const gr_device_desc *desc, gr_handle *out_dev
     /* Function scope, not block scope: device_info points into this and is used after any inner
      * block would have ended. A dangling name here makes vkCreateDevice fail with
      * EXTENSION_NOT_PRESENT, which reads like a missing extension rather than a lifetime bug. */
-    const char *device_extensions[2];
+    const char *device_extensions[4];
     uint32_t device_extension_count = 0;
 
     if (!out_device || !desc)
@@ -795,15 +812,15 @@ gr_result gr_vk_abi_device_create(const gr_device_desc *desc, gr_handle *out_dev
                 free(dev);
                 return GR_ERROR_UNSUPPORTED;
             }
-            /* Indexed by the surface list, not by extension_count: the validation extensions are
-             * already in front of it, so using the same counter for both would copy the wrong
-             * entry — and incrementing it inside its own subscript is undefined. */
             {
                 uint32_t surface_index;
                 for (surface_index = 0; surface_index < surface_count && extension_count < 8u;
                      ++surface_index)
                     extensions[extension_count++] = surface_extensions[surface_index];
             }
+        } else if (desc->flags & GR_DEVICE_SURFACE_WAYLAND) {
+            extensions[extension_count++] = "VK_KHR_surface";
+            extensions[extension_count++] = "VK_KHR_wayland_surface";
         }
         if (gr_vk_instance_create(&dev->loader, VK_API_VERSION_1_3, layers, layer_count, extensions,
                                   extension_count, &dev->instance, &api) != GR_OK) {
@@ -852,17 +869,31 @@ gr_result gr_vk_abi_device_create(const gr_device_desc *desc, gr_handle *out_dev
         return GR_ERROR_UNSUPPORTED;
     }
 
-    /* Pick the first device that satisfies the contract; a discrete GPU wins a tie. */
-    for (i = 0; i < count; ++i) {
-        uint32_t missing;
-        get_properties(devices[i], &properties);
-        missing = gr_vk_evaluate_required(&dev->loader, dev->instance, devices[i], &properties);
-        if (missing == 0) {
-            chosen = i;
-            break;
+    /* Pick a device satisfying the contract: prefer integrated when GR_DEVICE_LOW_POWER is set,
+     * discrete otherwise. */
+    {
+        uint32_t best_score = 0;
+        uint32_t prefer_type = (desc->flags & GR_DEVICE_LOW_POWER)
+            ? (uint32_t)VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+            : (uint32_t)VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        for (i = 0; i < count; ++i) {
+            uint32_t missing, score = 0;
+            get_properties(devices[i], &properties);
+            missing = gr_vk_evaluate_required(&dev->loader, dev->instance, devices[i], &properties);
+            if (missing == 0) {
+                score = 2u;
+                if ((uint32_t)properties.deviceType == prefer_type)
+                    score = 3u;
+                else if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
+                    score = 1u;
+                if (score > best_score) {
+                    best_score = score;
+                    chosen = i;
+                }
+            } else if (chosen == ~0u) {
+                chosen = i;
+            }
         }
-        if (chosen == ~0u)
-            chosen = i;
     }
     if (chosen == ~0u) {
         dev->destroy_instance(dev->instance, NULL);
@@ -998,8 +1029,25 @@ gr_result gr_vk_abi_device_create(const gr_device_desc *desc, gr_handle *out_dev
     /* A swapchain needs VK_KHR_swapchain enabled on the device, or vkCreateSwapchainKHR does not
      * even resolve — which is how this was found: every surface function returned NULL and the
      * swapchain reported UNSUPPORTED with no further explanation. */
-    if (!gr_handle_is_null(desc->window))
+    if (!gr_handle_is_null(desc->window) || (desc->flags & GR_DEVICE_SURFACE_WAYLAND)) {
+        PFN_vkEnumerateDeviceExtensionProperties enumerate_ext =
+            (PFN_vkEnumerateDeviceExtensionProperties)dev->loader.gipa(dev->instance, "vkEnumerateDeviceExtensionProperties");
+        uint32_t ext_count = 0, k;
+        VkExtensionProperties *offered = NULL;
         device_extensions[device_extension_count++] = "VK_KHR_swapchain";
+        if (enumerate_ext && enumerate_ext(dev->physical, NULL, &ext_count, NULL) == VK_SUCCESS && ext_count)
+            offered = (VkExtensionProperties *)calloc(ext_count, sizeof(*offered));
+        if (offered && enumerate_ext(dev->physical, NULL, &ext_count, offered) >= 0) {
+            for (k = 0; k < ext_count; ++k) {
+                if (strcmp(offered[k].extensionName, "VK_KHR_incremental_present") == 0) {
+                    device_extensions[device_extension_count++] = "VK_KHR_incremental_present";
+                    dev->has_incremental_present = 1;
+                    break;
+                }
+            }
+        }
+        free(offered);
+    }
 #if defined(__APPLE__)
     /* A device that offers VK_KHR_portability_subset (MoltenVK) must have it enabled. */
     {
@@ -1970,7 +2018,9 @@ gr_result gr_vk_abi_pipeline_create(gr_handle device_handle, const gr_pipeline_d
         }
         blend_attachment.colorBlendOp = VK_BLEND_OP_ADD;
         blend_attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        blend_attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend_attachment.dstAlphaBlendFactor =
+            desc->blend[0] == GR_BLEND_ADDITIVE ? VK_BLEND_FACTOR_ONE
+                                                : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         blend_attachment.alphaBlendOp = VK_BLEND_OP_ADD;
     }
     memset(&blend, 0, sizeof(blend));
@@ -3141,7 +3191,29 @@ static gr_result vk_swapchain_build(gr_vk_swap *swap, uint32_t want_width, uint3
     info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.preTransform = caps.currentTransform;
-    info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    {
+        VkCompositeAlphaFlagBitsKHR ca = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        if (swap->alpha_mode == GR_ALPHA_PREMULTIPLIED) {
+            if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)
+                ca = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+            else if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+                ca = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+        } else if (swap->alpha_mode == GR_ALPHA_POSTMULTIPLIED) {
+            if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR)
+                ca = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
+            else if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+                ca = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+        } else if (swap->alpha_mode == GR_ALPHA_INHERIT) {
+            if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+                ca = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+        } else if (!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)) {
+            if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR)
+                ca = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+            else if (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR)
+                ca = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+        }
+        info.compositeAlpha = ca;
+    }
     info.presentMode = chosen_mode;
     info.clipped = VK_TRUE;
     info.oldSwapchain = swap->swapchain;
@@ -3231,6 +3303,11 @@ gr_result gr_vk_abi_swapchain_create(gr_handle device_handle, const gr_swapchain
         return GR_ERROR_OUT_OF_MEMORY;
     swap->device = dev;
     swap->window = desc->window;
+    swap->alpha_mode = GR_ALPHA_OPAQUE;
+    swap->present_mode = desc->present_mode;
+    swap->want_images = desc->image_count;
+    swap->want_format = desc->format;
+    swap->owned_by_sdl = 1;
 
     if (gr_window_get_native(desc->window, &native) != GR_OK || !native.handle_a) {
         free(swap);
@@ -3254,6 +3331,76 @@ gr_result gr_vk_abi_swapchain_create(gr_handle device_handle, const gr_swapchain
     handle = gr_object_insert(gr_objects(), GR_HANDLE_SWAPCHAIN, swap);
     if (gr_handle_is_null(handle)) {
         dev->destroy_swapchain(dev->device, swap->swapchain, NULL);
+        free(swap);
+        return GR_ERROR_OUT_OF_MEMORY;
+    }
+    if (dev->swapchain_count < 8u)
+        dev->swapchains[dev->swapchain_count++] = handle;
+    *out_swapchain = handle;
+    return GR_OK;
+}
+
+gr_result gr_vk_abi_swapchain_create_native(gr_handle device_handle, const gr_native_swapchain_desc *desc,
+                                            gr_handle *out_swapchain)
+{
+    gr_vk_dev *dev = vk_device_of(device_handle);
+    gr_vk_swap *swap;
+    gr_pfn_vk_create_wayland_surface create_wl;
+    gr_vk_wayland_surface_create_info wl_info;
+    gr_result status;
+    gr_handle handle;
+
+    if (!dev || !desc || !out_swapchain)
+        return GR_ERROR_INVALID_ARGUMENT;
+    *out_swapchain = GR_NULL_HANDLE;
+    if (desc->head.size != sizeof(gr_native_swapchain_desc))
+        return GR_ERROR_VERSION_MISMATCH;
+    if (desc->surface_kind != GR_NATIVE_SURFACE_WAYLAND || !desc->display || !desc->surface)
+        return GR_ERROR_INVALID_ARGUMENT;
+
+    {
+        PFN_vkVoidFunction fn = dev->loader.gipa(dev->instance, "vkCreateWaylandSurfaceKHR");
+        create_wl = NULL;
+        if (fn && sizeof(fn) == sizeof(create_wl))
+            memcpy(&create_wl, &fn, sizeof(create_wl));
+    }
+    if (!create_wl)
+        return GR_ERROR_UNSUPPORTED;
+
+    swap = (gr_vk_swap *)calloc(1, sizeof(*swap));
+    if (!swap)
+        return GR_ERROR_OUT_OF_MEMORY;
+    swap->device = dev;
+    swap->window = GR_NULL_HANDLE;
+    swap->alpha_mode = desc->alpha_mode;
+    swap->present_mode = desc->present_mode;
+    swap->want_images = desc->image_count;
+    swap->want_format = desc->format;
+    swap->owned_by_sdl = 0;
+
+    memset(&wl_info, 0, sizeof(wl_info));
+    wl_info.sType = (VkStructureType)1000006000; /* VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR */
+    wl_info.display = desc->display;
+    wl_info.surface = desc->surface;
+    if (create_wl(dev->instance, &wl_info, NULL, &swap->surface) != VK_SUCCESS) {
+        free(swap);
+        return GR_ERROR_BACKEND;
+    }
+
+    status = vk_swapchain_build(swap, desc->width, desc->height, desc->format, desc->present_mode,
+                                desc->image_count);
+    if (status != GR_OK) {
+        if (dev->destroy_surface)
+            dev->destroy_surface(dev->instance, swap->surface, NULL);
+        free(swap);
+        return status;
+    }
+
+    handle = gr_object_insert(gr_objects(), GR_HANDLE_SWAPCHAIN, swap);
+    if (gr_handle_is_null(handle)) {
+        dev->destroy_swapchain(dev->device, swap->swapchain, NULL);
+        if (dev->destroy_surface)
+            dev->destroy_surface(dev->instance, swap->surface, NULL);
         free(swap);
         return GR_ERROR_OUT_OF_MEMORY;
     }
@@ -3351,34 +3498,39 @@ gr_result gr_vk_abi_swapchain_recreate(gr_handle swapchain, uint32_t width, uint
             swap->views[i] = VK_NULL_HANDLE;
         }
     }
-    swap->swapchain = VK_NULL_HANDLE; /* build() carries `old` through oldSwapchain */
+    swap->swapchain = old; /* build() passes swap->swapchain as oldSwapchain */
     {
-        gr_result status = vk_swapchain_build(swap, width, height, GR_FORMAT_UNDEFINED,
-                                              GR_PRESENT_FIFO, 0);
-        if (old)
+        gr_result status = vk_swapchain_build(swap, width, height, swap->want_format,
+                                              swap->present_mode, swap->want_images);
+        if (old && swap->swapchain != old)
             dev->destroy_swapchain(dev->device, old, NULL);
         return status;
     }
 }
 
-gr_result gr_vk_abi_present(gr_handle queue_handle, gr_handle swapchain, uint32_t image_index,
-                            uint64_t wait_value, uint64_t *out_value)
+gr_result gr_vk_abi_present_damaged(gr_handle queue_handle, gr_handle swapchain, uint32_t image_index,
+                                    uint64_t wait_value, const gr_damage_rect *rects,
+                                    uint32_t rect_count, uint64_t *out_value)
 {
     gr_vk_queue *queue = (gr_vk_queue *)gr_object_lookup(gr_objects(), queue_handle,
                                                          GR_HANDLE_QUEUE, NULL);
     gr_vk_swap *swap = (gr_vk_swap *)gr_object_lookup(gr_objects(), swapchain,
                                                       GR_HANDLE_SWAPCHAIN, NULL);
     VkPresentInfoKHR info;
+    VkPresentRegionsKHR regions_info;
+    VkPresentRegionKHR region;
+    VkRectLayerKHR vk_rects[32];
     VkResult result;
 
     if (!queue || !swap)
         return GR_ERROR_INVALID_HANDLE;
     if (image_index >= swap->image_count)
         return GR_ERROR_INVALID_ARGUMENT;
+    if (rect_count && !rects)
+        return GR_ERROR_INVALID_ARGUMENT;
+
     memset(&info, 0, sizeof(info));
     info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-    /* Wait for the submission that rendered into this image, not for the queue to drain: the whole
-     * point is that other work may still be in flight. */
     if (image_index < swap->image_count && swap->render_finished[image_index]) {
         info.waitSemaphoreCount = 1;
         info.pWaitSemaphores = &swap->render_finished[image_index];
@@ -3386,6 +3538,37 @@ gr_result gr_vk_abi_present(gr_handle queue_handle, gr_handle swapchain, uint32_
     info.swapchainCount = 1;
     info.pSwapchains = &swap->swapchain;
     info.pImageIndices = &image_index;
+
+    if (queue->device->has_incremental_present && rects && rect_count > 0 && rect_count <= 32u) {
+        uint32_t i, n = 0;
+        for (i = 0; i < rect_count; ++i) {
+            int32_t x0 = rects[i].x < 0 ? 0 : rects[i].x;
+            int32_t y0 = rects[i].y < 0 ? 0 : rects[i].y;
+            int32_t x1 = rects[i].x + (int32_t)rects[i].width;
+            int32_t y1 = rects[i].y + (int32_t)rects[i].height;
+            if (x1 > (int32_t)swap->width) x1 = (int32_t)swap->width;
+            if (y1 > (int32_t)swap->height) y1 = (int32_t)swap->height;
+            if (x1 > x0 && y1 > y0) {
+                vk_rects[n].offset.x = x0;
+                vk_rects[n].offset.y = y0;
+                vk_rects[n].extent.width = (uint32_t)(x1 - x0);
+                vk_rects[n].extent.height = (uint32_t)(y1 - y0);
+                vk_rects[n].layer = 0;
+                n++;
+            }
+        }
+        if (n > 0) {
+            memset(&region, 0, sizeof(region));
+            region.rectangleCount = n;
+            region.pRectangles = vk_rects;
+            memset(&regions_info, 0, sizeof(regions_info));
+            regions_info.sType = VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR;
+            regions_info.swapchainCount = 1;
+            regions_info.pRegions = &region;
+            info.pNext = &regions_info;
+        }
+    }
+
     (void)wait_value;
     result = queue->device->queue_present(queue->queue, &info);
     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
@@ -3395,6 +3578,12 @@ gr_result gr_vk_abi_present(gr_handle queue_handle, gr_handle swapchain, uint32_
     if (out_value)
         *out_value = ++queue->submitted;
     return GR_OK;
+}
+
+gr_result gr_vk_abi_present(gr_handle queue_handle, gr_handle swapchain, uint32_t image_index,
+                            uint64_t wait_value, uint64_t *out_value)
+{
+    return gr_vk_abi_present_damaged(queue_handle, swapchain, image_index, wait_value, NULL, 0, out_value);
 }
 
 /* ---------------------------------------------------------------------------------------
@@ -4032,10 +4221,12 @@ gr_result gr_vk_abi_cmd_bind_index_buffer(gr_handle c, gr_handle b, uint64_t o, 
 gr_result gr_vk_abi_submit(const gr_submit *s, uint64_t *v) { (void)s; (void)v; return GR_ERROR_UNSUPPORTED; }
 gr_result gr_vk_abi_fence_create(gr_handle d, uint64_t i, gr_handle *o) { (void)d; (void)i; (void)o; return GR_ERROR_UNSUPPORTED; }
 gr_result gr_vk_abi_swapchain_create(gr_handle d, const gr_swapchain_desc *s, gr_handle *o) { (void)d; (void)s; (void)o; return GR_ERROR_UNSUPPORTED; }
+gr_result gr_vk_abi_swapchain_create_native(gr_handle d, const gr_native_swapchain_desc *s, gr_handle *o) { (void)d; (void)s; if (o) *o = GR_NULL_HANDLE; return GR_ERROR_UNSUPPORTED; }
 gr_result gr_vk_abi_swapchain_info(gr_handle s, gr_format *f, uint32_t *w, uint32_t *h, uint32_t *c) { (void)s; (void)f; (void)w; (void)h; (void)c; return GR_ERROR_UNSUPPORTED; }
 gr_result gr_vk_abi_swapchain_acquire(gr_handle s, uint64_t t, uint32_t *i, gr_handle *v, int32_t *r) { (void)s; (void)t; (void)i; (void)v; (void)r; return GR_ERROR_UNSUPPORTED; }
 gr_result gr_vk_abi_swapchain_recreate(gr_handle s, uint32_t w, uint32_t h, uint64_t a) { (void)s; (void)w; (void)h; (void)a; return GR_ERROR_UNSUPPORTED; }
 gr_result gr_vk_abi_present(gr_handle q, gr_handle s, uint32_t i, uint64_t w, uint64_t *o) { (void)q; (void)s; (void)i; (void)w; (void)o; return GR_ERROR_UNSUPPORTED; }
+gr_result gr_vk_abi_present_damaged(gr_handle q, gr_handle s, uint32_t i, uint64_t w, const gr_damage_rect *r, uint32_t n, uint64_t *o) { (void)q; (void)s; (void)i; (void)w; (void)r; (void)n; (void)o; return GR_ERROR_UNSUPPORTED; }
 gr_result gr_vk_abi_fence_wait(gr_handle f, uint64_t v, uint64_t t, gr_result *s) { (void)f; (void)v; (void)t; (void)s; return GR_ERROR_UNSUPPORTED; }
 uint64_t gr_vk_abi_fence_value(gr_handle f) { (void)f; return 0; }
 gr_result gr_vk_abi_cmd_push_frame_offset(gr_handle c, uint32_t s) { (void)c; (void)s; return GR_ERROR_UNSUPPORTED; }
