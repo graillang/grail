@@ -713,6 +713,128 @@ fn main() {
   };
 }
 
+
+function genPhase2SurfaceMix(rng, multiMod) {
+  const a = rng.int(2, 5);
+  const exp = rng.int(2, 4);
+  const delta = rng.int(1, 20);
+  const ch = rng.pick(['a', 'k', 'z', 'M']);
+  const helper = `module helper;
+use mem;
+
+$derive(Error) pub struct ZeroErr {
+    pub code: u64,
+}
+
+$copy pub struct Cfg {
+    pub base: u64,
+    pub step: u64,
+    pub tag: char,
+}
+
+pub(package) fn tweak(c: Cfg, d: u64) -> Cfg {
+    Cfg { base: c.base + d, ..c }
+}
+
+pub fn swap_val(slot: &mut u64, next: u64) -> u64 {
+    mem::replace(slot, next)
+}
+
+pub fn fallible_pow(x: u64, e: u32) -> !u64 {
+    if x == 0 {
+        return ZeroErr { code: 1 };
+    }
+    x.pow(e)
+}
+
+$no_alloc pub fn report_tag(c: char, n: u64) {
+    println(f"tag={c} n={n}");
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : 'use mem;\n'}
+${multiMod ? '' : helper.replace(/^module helper;\nuse mem;\n/, '')}
+fn main() {
+    c0 := ${p}Cfg { base: ${a}, step: ${delta}, tag: '${ch}' };
+    c1 := ${p}tweak(c0, ${delta});
+    mut cur := c1.base;
+    old := ${p}swap_val(&mut cur, cur + 3);
+    // S15 importless stdlib methods: trim, sort, iter/map/fold, to_vec/to_text_lossy, unwrap_or_default
+    trimmed := "  grail  ".trim().to_string();
+    cloned := trimmed.clone();
+    mut nums := []u64[old, cur, c0.step];
+    nums.sort();
+    folded := nums.iter().map(|x| x + 1).fold(0u64, |acc, x| acc + x);
+    lossy := b"ok".to_vec().to_text_lossy();
+    opt: u64? = None;
+    pw := ${p}fallible_pow(${a}, ${exp}).expect("nonzero");
+    ${p}report_tag(c1.tag, pw + folded + opt.unwrap_or_default() + cloned.len() + lossy.len());
+}
+`;
+  return {
+    family: 'phase2_surface_mix',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+function genPhase2BoxedCallablesAndSlices(rng, multiMod) {
+  const k1 = rng.int(1, 30);
+  const k2 = rng.int(1, 30);
+  const scale = rng.int(2, 5);
+  const helper = `module helper;
+
+pub interface Meter {
+    fn score(&self) -> u64;
+}
+
+pub struct Gauge {
+    pub raw: u64,
+}
+
+impl Meter for Gauge {
+    fn score(&self) -> u64 {
+        self.raw * ${scale}
+    }
+}
+
+$no_alloc $no_block pub fn apply_slice(xs: &mut [u64], f: $no_alloc $no_block Fn<drop($no_alloc $no_block)>(u64) -> u64) -> u64 {
+    mut s := 0u64;
+    for i in xs.len() {
+        xs[i] = f(xs[i]);
+        s += xs[i];
+    }
+    s
+}
+
+pub fn make_adder(bias: u64) -> Box<Fn<Owned>(u64) -> u64> {
+    Box::new([copy bias] |x: u64| -> u64 x + bias)
+}
+
+pub fn box_meter(v: u64) -> Box<dyn Meter> {
+    Box::new(Gauge { raw: v })
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn main() {
+    mut data := []u64[${k1}, ${k2}, ${k1 + k2}];
+    total := ${p}apply_slice(&mut data, |x| x + 2);
+    adder := ${p}make_adder(${k1});
+    m := ${p}box_meter(${k2});
+    b := Box::new(total);
+    ans := adder(b.*) + m.score() + data[0];
+    println(f"{ans}");
+}
+`;
+  return {
+    family: 'phase2_boxed_slices',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -722,6 +844,8 @@ const VALID_GENERATORS = [
   genStringsIterDerive,
   genNestedWrappersComptime,
   genLinearScopeMutex,
+  genPhase2SurfaceMix,
+  genPhase2BoxedCallablesAndSlices,
 ];
 
 function generateValid(seed, index) {
