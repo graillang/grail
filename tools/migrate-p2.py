@@ -1328,13 +1328,81 @@ def collect_local_types(toks: List[Tok]) -> Tuple[Dict[str, str], Set[str], Set[
                     var_types[name] = tt
                     if re.match(r'^&(?:[a-z]+\s+)?mut\s+(?!\[)', tt):
                         mut_ref_vars.add(name)
-                    if re.match(r'^&(?:[a-z]+\s+)?(?:mut\s+)?\[', tt):
+                    if re.match(r'^&(?:[a-z]+\s+)?(?:mut\s+)?\[[^\]]+\]$', tt):
                         slice_vars.add(name)
                     if tt in ("string", "&str") or re.match(r'^&[a-z]+\s+str$', tt):
                         str_vars.add(name)
+        if toks[i].kind == "IDENT":
+            aeq = next_sig(toks, i + 1)
+            if aeq < n and toks[aeq].text == ":=":
+                rhs_s = next_sig(toks, aeq + 1)
+                j = rhs_s
+                dp = db = dc = 0
+                while j < n:
+                    tj = toks[j].text
+                    if tj in ("(", "[", "{"):
+                        if tj == "(": dp += 1
+                        elif tj == "[": db += 1
+                        else: dc += 1
+                    elif tj in (")", "]", "}"):
+                        if dp == 0 and db == 0 and dc == 0:
+                            break
+                        if tj == ")": dp = max(0, dp - 1)
+                        elif tj == "]": db = max(0, db - 1)
+                        else: dc = max(0, dc - 1)
+                    elif tj == ";" and dp == 0 and db == 0 and dc == 0:
+                        break
+                    j += 1
+                rhs = detok(toks[rhs_s:j]).strip()
+                if (
+                    rhs.startswith("@embed(")
+                    or re.search(r'\.bytes\(\)$', rhs)
+                    or re.search(r'\.as_slice\(\)$', rhs)
+                    or re.search(r'\.trim(?:_start|_end)?\(\)$', rhs)
+                    or (rhs.endswith("]") and ".." in rhs and not rhs.endswith(".to_vec()") and not rhs.endswith(".to_string()"))
+                ):
+                    if not (rhs.startswith('"') or rhs.startswith('f"')):
+                        slice_vars.add(toks[i].text)
+                elif rhs.startswith('"') or rhs.startswith('f"') or rhs.endswith(".to_string()") or rhs.endswith(".to_text_lossy()"):
+                    str_vars.add(toks[i].text)
         i += 1
     return var_types, slice_vars, str_vars, mut_ref_vars
 
+
+
+def collect_fn_scopes(toks: List[Tok]) -> List[Tuple[int, int, Dict[str, str], Set[str], Set[str]]]:
+    """Per-function (body_start, body_end, var_types, slice_vars, str_vars) scopes."""
+    scopes: List[Tuple[int, int, Dict[str, str], Set[str], Set[str]]] = []
+    n = len(toks)
+    fi = 0
+    while fi < n:
+        if toks[fi].kind == "IDENT" and toks[fi].text == "fn":
+            lp = next_sig(toks, fi + 1)
+            while lp < n and toks[lp].text not in ("(", "{", ";"):
+                if toks[lp].text == "<":
+                    ge = find_matching(toks, lp, "<", ">")
+                    lp = ge + 1 if ge != -1 else lp + 1
+                else:
+                    lp += 1
+            if lp < n and toks[lp].text == "(":
+                rp = find_matching(toks, lp, "(", ")")
+                if rp != -1:
+                    bi = rp + 1
+                    while bi < n and toks[bi].text not in ("{", ";"):
+                        bi += 1
+                    if bi < n and toks[bi].text == "{":
+                        be = find_matching(toks, bi, "{", "}")
+                        if be != -1:
+                            vt, sv, stv, _ = collect_local_types(toks[lp:be + 1])
+                            scopes.append((bi, be, vt, sv, stv))
+        fi += 1
+    return scopes
+
+def lookup_scope(scopes, pos: int, fallback):
+    for b0, b1, vt, sv, stv in reversed(scopes):
+        if b0 <= pos <= b1:
+            return vt, sv, stv
+    return fallback
 
 def pass_s5_print_fmt(toks: List[Tok]) -> List[Tok]:
     """S5: println/print/write_fmt format args -> f-strings, and non-text single-arg println(x) -> println(f"{x}")."""
@@ -1405,12 +1473,40 @@ def pass_s7_copy_text(toks: List[Tok]) -> List[Tok]:
       .copy() -> .to_vec() on slices/subslice/b"...", .bytes().to_vec() on &str/"...", .clone() on owned values.
     """
     # Track per-function local annotations accurately by walking function scopes!
-    var_types, slice_vars, str_vars, _ = collect_local_types(toks)
+    g_var_types, g_slice_vars, g_str_vars, _ = collect_local_types(toks)
+    fn_scopes = collect_fn_scopes(toks)
+    str_fields: Set[str] = set()
+    _full_src_s7 = detok(toks)
+    for _fm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:string|&(?:[a-z]+\s+)?str)\b", _full_src_s7):
+        str_fields.add(_fm.group(1))
+    for _cm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\.is_char_boundary\s*\(", _full_src_s7):
+        str_fields.add(_cm.group(1))
+    user_text_types: Set[str] = set()
+    user_copy_types: Set[str] = set()
+    for ki in range(len(toks)):
+        if toks[ki].kind == "IDENT" and toks[ki].text == "impl":
+            bi = next_sig(toks, ki + 1)
+            tname = None
+            while bi < len(toks) and toks[bi].text != "{":
+                if toks[bi].kind == "IDENT" and toks[bi].text[0].isupper():
+                    tname = toks[bi].text
+                bi += 1
+            if tname and bi < len(toks) and toks[bi].text == "{":
+                be = find_matching(toks, bi, "{", "}")
+                if be != -1:
+                    for kj in range(bi + 1, be):
+                        if toks[kj].kind == "IDENT" and toks[kj].text == "fn":
+                            nm = next_sig(toks, kj + 1)
+                            if nm < be and toks[nm].text == "text":
+                                user_text_types.add(tname)
+                            elif nm < be and toks[nm].text == "copy":
+                                user_copy_types.add(tname)
     out: List[Tok] = []
     i = 0
     n = len(toks)
     while i < n:
         if toks[i].text == ".":
+            var_types, slice_vars, str_vars = lookup_scope(fn_scopes, i, (g_var_types, g_slice_vars, g_str_vars))
             m = next_sig(toks, i + 1)
             if m < n and toks[m].kind == "IDENT" and toks[m].text in ("copy", "text"):
                 lp = next_sig(toks, m + 1)
@@ -1426,8 +1522,10 @@ def pass_s7_copy_text(toks: List[Tok]) -> List[Tok]:
                                     lp2 = next_sig(toks, m2 + 1)
                                     rp2 = next_sig(toks, lp2 + 1) if (lp2 < n and toks[lp2].text == "(") else -1
                                     if rp2 != -1 and rp2 < n and toks[rp2].text == ")":
+                                        p_ct = prev_sig(out, len(out) - 1)
+                                        is_ct_text = p_ct >= 0 and (out[p_ct].kind in ("STR", "RAWSTR", "FSTR") or (out[p_ct].kind == "IDENT" and out[p_ct].text in str_vars))
                                         out.append(Tok("PUNCT", "."))
-                                        out.append(Tok("IDENT", "to_string"))
+                                        out.append(Tok("IDENT", "to_string" if is_ct_text else "to_text_lossy"))
                                         out.append(Tok("PUNCT", "("))
                                         out.append(Tok("PUNCT", ")"))
                                         i = rp2 + 1
@@ -1450,6 +1548,35 @@ def pass_s7_copy_text(toks: List[Tok]) -> List[Tok]:
                                     p = prev_sig(out, p - 1)
                                     continue
                                 break
+                            if user_copy_types and p >= 0:
+                                _rec_is_ucopy = False
+                                if out[p].text == "self":
+                                    _rec_is_ucopy = True
+                                elif out[p].kind == "IDENT":
+                                    _rty = var_types.get(out[p].text, "")
+                                    if any(uc in _rty for uc in user_copy_types):
+                                        _rec_is_ucopy = True
+                                    elif out[p].text not in slice_vars and out[p].text not in str_vars:
+                                        # Check if file defines `fn copy(` and receiver is not a known primitive/vec/slice/string
+                                        if not re.match(r'^(?:&|mut\s|\[\]|\[|string|str|u\d+|i\d+|f\d+|bool|char)', _rty):
+                                            if re.search(rf'\b(?:{"|".join(re.escape(u) for u in user_copy_types)})\b', _full_src_s7):
+                                                # Check for loop binder or index on vec of user_copy_type
+                                                _rec_is_ucopy = True
+                                elif out[p].text == "]":
+                                    # e.g. `snapshot.corpses[index].copy()` in a file with user_copy_types
+                                    _lb_c = -1; _db_c = 0; _kc = p
+                                    while _kc >= 0:
+                                        if out[_kc].text == "]": _db_c += 1
+                                        elif out[_kc].text == "[":
+                                            _db_c -= 1
+                                            if _db_c == 0: _lb_c = _kc; break
+                                        _kc -= 1
+                                    if _lb_c != -1 and not any(t.text == ".." for t in out[_lb_c + 1:p]):
+                                        _rec_is_ucopy = True
+                                if _rec_is_ucopy:
+                                    out.append(toks[i])
+                                    i += 1
+                                    continue
                             repl_method = "clone"
                             if p >= 0:
                                 pt = out[p]
@@ -1484,7 +1611,7 @@ def pass_s7_copy_text(toks: List[Tok]) -> List[Tok]:
                                     if lp_r > 0:
                                         fn_idx = prev_sig(out, lp_r - 1)
                                         if fn_idx >= 0 and out[fn_idx].kind == "IDENT":
-                                            if out[fn_idx].text in ("bytes", "as_slice", "as_bytes", "as_mut_slice"):
+                                            if out[fn_idx].text in ("bytes", "as_slice", "as_bytes", "as_mut_slice", "embed", "trim", "trim_start", "trim_end", "view", "path"):
                                                 repl_method = "to_vec"
                                 elif pt.kind == "IDENT":
                                     # Check it's a bare local (not `obj.field`!)
@@ -1501,9 +1628,62 @@ def pass_s7_copy_text(toks: List[Tok]) -> List[Tok]:
                             i = rp + 1
                             continue
                         else:
-                            # `.text()` -> `.to_string()`
+                            # Preserve user-defined `.text()` methods:
+                            # (a) `self.text()` when file defines `fn text(`
+                            # (b) `x.text().to_string()` / `x.text().to_text_lossy()` (method returning &[u8]/&str)
+                            p_rec = prev_sig(out, len(out) - 1)
+                            d_next = next_sig(toks, rp + 1)
+                            m_next = next_sig(toks, d_next + 1) if (d_next < n and toks[d_next].text == ".") else -1
+                            has_user_fn_text = any(
+                                toks[k].kind == "IDENT" and toks[k].text == "fn"
+                                and next_sig(toks, k + 1) < n and toks[next_sig(toks, k + 1)].text == "text"
+                                for k in range(n)
+                            )
+                            rec_is_user_text_struct = False
+                            if p_rec >= 0 and out[p_rec].kind == "IDENT" and user_text_types:
+                                rty = var_types.get(out[p_rec].text, "")
+                                if any(ut in rty for ut in user_text_types):
+                                    rec_is_user_text_struct = True
+                                elif out[p_rec].text not in slice_vars and out[p_rec].text not in str_vars and rty == "":
+                                    if re.search(rf'\b{re.escape(out[p_rec].text)}\s*:=[^;]*\b(?:{"|".join(re.escape(u) for u in user_text_types)})\b', detok(toks)):
+                                        rec_is_user_text_struct = True
+                            is_user_text_method = (
+                                (p_rec >= 0 and out[p_rec].text == "self" and has_user_fn_text)
+                                or rec_is_user_text_struct
+                                or (m_next != -1 and m_next < n and toks[m_next].text in ("to_string", "to_text_lossy", "copy"))
+                            )
+                            if is_user_text_method:
+                                out.append(toks[i])
+                                i += 1
+                                continue
+                            # Decide `.to_string()` (string literal / &str / string) vs `.to_text_lossy()` (bytes []u8 / &[u8])
+                            is_text_rec = False
+                            if p_rec >= 0:
+                                pr = out[p_rec]
+                                if pr.kind in ("STR", "RAWSTR", "FSTR"):
+                                    is_text_rec = True
+                                elif pr.kind == "IDENT":
+                                    before_pr = prev_sig(out, p_rec - 1)
+                                    if (before_pr < 0 or out[before_pr].text != ".") and pr.text in str_vars:
+                                        is_text_rec = True
+                                    elif before_pr >= 0 and out[before_pr].text == "." and pr.text in str_fields:
+                                        is_text_rec = True
+                                elif pr.text == "]":
+                                    lb = -1; db = 0; k = p_rec
+                                    while k >= 0:
+                                        if out[k].text == "]": db += 1
+                                        elif out[k].text == "[":
+                                            db -= 1
+                                            if db == 0: lb = k; break
+                                        k -= 1
+                                    if lb > 0:
+                                        base_i = prev_sig(out, lb - 1)
+                                        if base_i >= 0 and out[base_i].kind == "IDENT":
+                                            bn = out[base_i].text
+                                            if bn in str_vars or bn in str_fields:
+                                                is_text_rec = True
                             out.append(Tok("PUNCT", "."))
-                            out.append(Tok("IDENT", "to_string"))
+                            out.append(Tok("IDENT", "to_string" if is_text_rec else "to_text_lossy"))
                             out.append(Tok("PUNCT", "("))
                             out.append(Tok("PUNCT", ")"))
                             i = rp + 1
@@ -1642,9 +1822,14 @@ def pass_s10_replace(toks: List[Tok], compiler_mode: bool) -> Tuple[List[Tok], b
                                 dst_str = rec_toks[0].text
                             else:
                                 dst_str = "&mut " + detok(rec_toks)
+                            root_id = rec_toks[0].text if (rec_toks and rec_toks[0].kind == "IDENT") else ""
+                            arg_mentions_root = bool(root_id) and any((t.kind == "IDENT" and t.text == root_id) or (t.kind == "FSTR" and re.search(rf"\b{re.escape(root_id)}\b", t.text)) for t in arg_toks)
                             # Preserve leading whitespace before rec_start
                             del out[rec_start:]
-                            out.extend(tokenize(f"{fn_name}({dst_str}, {detok(arg_toks)})"))
+                            if arg_mentions_root:
+                                out.extend(tokenize(f"{{ __p2_r := {detok(arg_toks)}; {fn_name}({dst_str}, __p2_r) }}"))
+                            else:
+                                out.extend(tokenize(f"{fn_name}({dst_str}, {detok(arg_toks)})"))
                             used_mem = True
                             i = rp + 1
                             continue
@@ -1654,43 +1839,65 @@ def pass_s10_replace(toks: List[Tok], compiler_mode: bool) -> Tuple[List[Tok], b
 
 
 def pass_s11_pow(toks: List[Tok]) -> List[Tok]:
-    """S11: a ** b -> a.pow(b)."""
+    """
+    S11: Convert `lhs ** rhs` (right-associative: `a ** b ** c` -> `a.pow(b.pow(c))`)
+    and `lhs **= rhs` -> `lhs = lhs.pow(rhs)`.
+    Leave raw pointer-to-pointer `**T` untouched.
+    """
     out: List[Tok] = []
     i = 0
     n = len(toks)
+    def parse_pow_rhs(start_idx: int) -> Tuple[List[Tok], int]:
+        rhs_start = next_sig(toks, start_idx)
+        if rhs_start >= n:
+            return [], n
+        rhs_end = consume_expr_unary_operand(toks, rhs_start)
+        rhs_toks = strip_trivia(toks[rhs_start:rhs_end])
+        nxt = next_sig(toks, rhs_end)
+        if nxt < n and toks[nxt].text == "**":
+            inner_rhs, end2 = parse_pow_rhs(nxt + 1)
+            if inner_rhs:
+                combined = tokenize(f"{detok(rhs_toks)}.pow({detok(inner_rhs)})")
+                return combined, end2
+        return rhs_toks, rhs_end
+
     while i < n:
-        if toks[i].text == "**":
-            # Consume RHS unary operand
-            rhs_start = next_sig(toks, i + 1)
-            rhs_end = consume_expr_unary_operand(toks, rhs_start)
-            # Trim trailing WS from out before `.pow(...)`
-            while out and out[-1].kind == "WS":
-                out.pop()
-            rhs_toks = pass_s11_pow(toks[rhs_start:rhs_end])
-            out.extend(tokenize(f".pow({detok(strip_trivia(rhs_toks))})"))
-            i = rhs_end
-            continue
+        if toks[i].text in ("**", "**="):
+            prev_i = prev_sig(out, len(out) - 1)
+            is_bin = prev_i >= 0 and (
+                out[prev_i].kind in ("IDENT", "NUM", "INT", "FLOAT", "CHAR")
+                or out[prev_i].text in (")", "]")
+            ) and not (out[prev_i].kind == "IDENT" and out[prev_i].text in (
+                "fn", "return", "let", "mut", "const", "static", "pub", "as", "in", "if", "else", "while", "for", "match"
+            ))
+            if is_bin:
+                rec_start = extract_receiver_start(out)
+                lhs_toks = strip_trivia(out[rec_start:])
+                rhs_toks, rhs_end = parse_pow_rhs(i + 1)
+                if lhs_toks and rhs_toks:
+                    del out[rec_start:]
+                    lhs_s = detok(lhs_toks)
+                    rhs_s = detok(rhs_toks)
+                    if toks[i].text == "**=":
+                        out.extend(tokenize(f"{lhs_s} = {lhs_s}.pow({rhs_s})"))
+                    else:
+                        out.extend(tokenize(f"{lhs_s}.pow({rhs_s})"))
+                    i = rhs_end
+                    continue
         out.append(toks[i])
         i += 1
     return out
 
 
 def ensure_use_mem(src: str, compiler_mode: bool) -> str:
-    if compiler_mode:
-        if re.search(r'^\s*use\s+types\s*;', src, re.M):
-            return src
-        if re.search(r'^\s*module\s+types\s*;', src, re.M):
-            return src
-        m = re.search(r'^(\s*module\s+[^;]+;\s*\n)', src, re.M)
-        if m:
-            return src[:m.end()] + "use types;\n" + src[m.end():]
-        return "use types;\n" + src
-    if re.search(r'^\s*use\s+mem\s*;', src, re.M) or re.search(r'^\s*module\s+mem\s*;', src, re.M):
+    mod_name = "types" if compiler_mode else "mem"
+    if re.search(rf'\b(?:use|module)\s+{mod_name}\s*;', src):
         return src
-    m = re.search(r'^(\s*module\s+[^;]+;\s*\n)', src, re.M)
+    m = re.search(r'^(\s*module\s+[^;]+;\s*\n?)', src, re.M)
     if m:
-        return src[:m.end()] + "use mem;\n" + src[m.end():]
-    return "use mem;\n" + src
+        sep = "" if m.group(1).endswith("\n") else "\n"
+        return src[:m.end()] + sep + f"use {mod_name};\n" + src[m.end():]
+    return f"use {mod_name};\n" + src
 
 
 def migrate_fstring_tok(fstr: str, compiler_mode: bool) -> str:
@@ -1772,15 +1979,45 @@ def migrate_source(src: str, compiler_mode: bool = False, skip_s5: bool = False)
     toks = pass_decl_linear(toks)
     toks = pass_s9_ref_vec(toks)
     toks = pass_s1_box(toks)
-    if not skip_s5:
-        toks = pass_s5_print_fmt(toks)
     toks = pass_s7_copy_text(toks)
     toks, used_mem = pass_s10_replace(toks, compiler_mode)
     toks = pass_s11_pow(toks)
+    if not skip_s5:
+        toks = pass_s5_print_fmt(toks)
     out = detok(toks)
     if used_mem:
         out = ensure_use_mem(out, compiler_mode)
     return out
+
+
+def prune_unused_imports_from_diag(diag_text: str, base_dir: Path) -> int:
+    """Parse `warning[W0004]: unused import ... --> path:line:col` and remove those `use` lines."""
+    lines = diag_text.splitlines()
+    to_drop: Dict[Path, Set[int]] = {}
+    for idx, line in enumerate(lines):
+        if "warning[W0004]:" in line:
+            for j in range(idx + 1, min(len(lines), idx + 4)):
+                m = re.match(r"^\s*-->\s+(.+):(\d+):\d+\s*$", lines[j])
+                if m:
+                    p_str, ln = m.group(1), int(m.group(2))
+                    fp = Path(p_str)
+                    if not fp.is_absolute():
+                        fp = (base_dir / fp).resolve()
+                    to_drop.setdefault(fp, set()).add(ln)
+                    break
+    removed = 0
+    for fp, line_nums in to_drop.items():
+        if not fp.exists():
+            continue
+        flines = fp.read_text().splitlines(keepends=True)
+        out_lines = []
+        for ln_idx, fl in enumerate(flines, 1):
+            if ln_idx in line_nums and re.match(r"^\s*use\s+[A-Za-z_][A-Za-z0-9_:]*\s*;\s*(?://.*)?$", fl.rstrip("\r\n")):
+                removed += 1
+                continue
+            out_lines.append(fl)
+        fp.write_text("".join(out_lines))
+    return removed
 
 
 def main():

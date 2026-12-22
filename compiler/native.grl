@@ -8433,6 +8433,15 @@ fn call_bonds(
     }
     pointer_results(&mut c, result.t, result.ty, first, &args);
     normalize_readonly(&mut c, result.t, result.ty);
+    for i in args.len() {
+        slot := args[i];
+        if slot != result.t {
+            ak := ty_kind(&mut c, c.params[first + i]);
+            if (ak == 5) || (ak == 7) || (ak == 27) {
+                release_temporary(&mut c, slot);
+            }
+        }
+    }
     close_loans(&mut c);
     return;
 }
@@ -18290,7 +18299,16 @@ fn pv_proved(c: &mut C, pred: Pred, names: &[[]u8], terms: &[[]u8], pos: u64, re
         if ok {
             c.vd_at = pos;
             real := !pv_u64_term(&mut c, vx) || ((vy.len() != 0) && !pv_u64_term(&mut c, vy));
-            vok := (vbad == 0) && vd_fits(&mut c) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, pos, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
+            mut vok := false;
+            if (vbad == 0) && vd_fits(&mut c) {
+                hsrc := if diag_offset(&c) != 0 { vd_outer_source(&c) } else { 0 };
+                if hsrc != 0 {
+                    hi := hsrc - 1;
+                    vok = validate::terms_ok(&c.file_cache_toks[hi], &c.file_cache_src[hi], &c.file_cache_braces[hi], hole_site(&c).outer - 1, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
+                } else {
+                    vok = validate::terms_ok(&c.toks, &c.src, &c.brace_match, pos, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
+                }
+            }
             ok = vd_count(&mut c, 4, vok);
         }
         if !ok {
@@ -18368,6 +18386,16 @@ fn pv_call_give_up(c: &mut C, report: u64, pred: Pred, at: u64, need: &[u8], why
 // transport facts for a whole scalar operation on immutable u64 bindings or
 // literals. Previous holes may write mutable bindings; blocks, calls, nested
 // interpolations and lookalike names must not inherit another scope's facts.
+fn vd_outer_source(c: &C) -> u64 {
+    site := hole_site(&c);
+    if site.outer == 0 { return 0; }
+    for i in c.file_cache_index.len() {
+        if (c.file_cache_index[i] == site.source) && (site.outer <= c.file_cache_toks[i].len()) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
 fn vd_hole_source(c: &mut C) -> u64 {
     site := hole_site(&c);
     if (site.outer == 0) || (kind_at(&mut c, 3) != 0) { return 0; }
@@ -18719,7 +18747,16 @@ fn pv_call_proved(c: &mut C, f: u64, count: u64, spans: &[u64], at: u64, report:
                 if ok {
                     c.vd_at = at;
                     real := !pv_u64_term(&mut c, vx) || ((vy.len() != 0) && !pv_u64_term(&mut c, vy));
-                    vok := (vbad == 0) && vd_fits(&mut c) && validate::terms_ok(&c.toks, &c.src, &c.brace_match, at, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
+                    mut vok := false;
+                    if (vbad == 0) && vd_fits(&mut c) {
+                        hsrc := if diag_offset(&c) != 0 { vd_outer_source(&c) } else { 0 };
+                        if hsrc != 0 {
+                            hi := hsrc - 1;
+                            vok = validate::terms_ok(&c.file_cache_toks[hi], &c.file_cache_src[hi], &c.file_cache_braces[hi], hole_site(&c).outer - 1, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
+                        } else {
+                            vok = validate::terms_ok(&c.toks, &c.src, &c.brace_match, at, pv_vd_term(vx), rel, pv_vd_term(vy), vk, real, c.contracts_mode == 0);
+                        }
+                    }
                     ok = vd_count(&mut c, 4, vok);
                 }
             }
@@ -23300,7 +23337,7 @@ fn dyn_box(c: &mut C, v: Val, expected: u64) -> Val {
     borrowing := type_regions(&mut c, expected).len() != 0;
     if !borrowing && (contains_borrow(&mut c, concrete, 0)
         || (may_hide_borrow(&mut c, concrete) && holds_live_loan(&mut c, place_of(&mut c, v.t)))) {
-        fail(&mut c, "a dyn value cannot hold borrowed data: its lifetime would be lost; write `^dyn<s> I` to keep the borrow");
+        fail(&mut c, "a dyn value cannot hold borrowed data: its lifetime would be lost; write `Box<dyn<s> I>` to keep the borrow");
     }
     // The bounds the dyn type states are met by the concrete type, checked here where it is known.
     dyn_bits := ty_mode(&mut c, expected);
@@ -37432,7 +37469,7 @@ fn std_builtin_method_module(c: &mut C, xty: u64, name: &[u8]) -> []u8 {
     if (k == 6) || (k == 27) {
         elem := ty_arg(&mut c, xty);
         ek := ty_kind(&mut c, elem);
-        if (k == 6) && same(name, "join") && ((ek == 4) || (ek == 3) || (ek == 5)) {
+        if same(name, "join") && ((ek == 4) || (ek == 3) || (ek == 5)) {
             return copy_bytes("strings");
         }
         if (k == 6) && (ek == 1) && same(name, "sum") {
@@ -39274,11 +39311,23 @@ fn ct_primary(c: &mut C) -> CVal {
     if (c.ct.active != 0) && is_type_id(left.ty) {
         left = ct_project(&mut c, left);
     }
-    while is(&mut c, ".") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, "(") && is_at(&mut c, c.pos + 3, ")")
-        && (ct_int_conversion(tok_text(&mut c, c.pos + 1)) != 0) && (left.ty != ct_tag_ty())
-        && ((left.ty == 0) || (ty_kind(&mut c, left.ty) != 39)) {
-        conv_name := tok_text(&mut c, c.pos + 1);
-        left = ct_int_convert(&mut c, left, conv_name);
+    while is(&mut c, ".") && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 2, "(")
+        && (left.ty != ct_tag_ty()) && ((left.ty == 0) || (ty_kind(&mut c, left.ty) != 39)) {
+        mname := tok_text(&mut c, c.pos + 1);
+        if is_at(&mut c, c.pos + 3, ")") && (ct_int_conversion(mname) != 0) {
+            left = ct_int_convert(&mut c, left, mname);
+            continue;
+        }
+        if same(mname, "pow") && integer(&mut c, left.ty) {
+            advance(&mut c);
+            advance(&mut c);
+            expect(&mut c, "(");
+            rhs := ct_expr(&mut c, 0);
+            expect(&mut c, ")");
+            left = ct_int_op(&mut c, 267, left, rhs);
+            continue;
+        }
+        break;
     }
     return left;
 }
@@ -41006,6 +41055,9 @@ fn ct_project(c: &mut C, initial: CVal) -> CVal {
                 expect(&mut c, ")");
                 if same(name, "len") && (ty_kind(&mut c, v.ty) != 8) {
                     return ct_val(c.ct.objects[obj].len(), 0);
+                }
+                if same(name, "to_string") && (v.ty == 3) {
+                    continue;
                 }
                 ct_refuse(&mut c);
             }
@@ -50126,9 +50178,9 @@ fn fx_report(c: &mut C) {
                 push_bytes(&mut msg, ")");
             }
             if ambient_host_forbidden(&mut c, c.fx_fn_file[k], c.fx_mod[k].clone()) {
-                push_bytes(&mut msg, "\n = bound the callable with `no_host` (`Fn<no_host>(..)`, `fn<no_host>(..)`); `use host;` is forbidden by policy");
+                push_bytes(&mut msg, "\n = bound the callable with `$no_host` (`$no_host Fn(..)`, `$no_host fn(..)`); `use host;` is forbidden by policy");
             } else {
-                push_bytes(&mut msg, "\n = bound the callable with `no_host` (`Fn<no_host>(..)`, `fn<no_host>(..)`), or add `use host;` (--deny-ambient-host)");
+                push_bytes(&mut msg, "\n = bound the callable with `$no_host` (`$no_host Fn(..)`, `$no_host fn(..)`), or add `use host;` (--deny-ambient-host)");
             }
             at_file = c.fx_edge_file[he];
             at_pos = c.fx_edge_pos[he];
@@ -50176,7 +50228,7 @@ fn fx_report(c: &mut C) {
                 push_bytes(&mut msg, c.fx_edge_why[he]);
                 push_bytes(&mut msg, ")");
             }
-            push_bytes(&mut msg, "\n = bound the callable with `no_host` (`Fn<no_host>(..)`, `fn<no_host>(..)`), or remove `$no_host`");
+            push_bytes(&mut msg, "\n = bound the callable with `$no_host` (`$no_host Fn(..)`, `$no_host fn(..)`), or remove `$no_host`");
             at_file = c.fx_edge_file[he];
             at_pos = c.fx_edge_pos[he];
         }
@@ -55425,6 +55477,15 @@ fn reborrow_view_as(c: &mut C, v: Val, vty: u64) -> Val {
     mode := ty_mode(&mut c, vty);
     slot := view_of(&mut c, v.t);
     own(&mut c, slot, vty);
+    if (c.raw == 0) && !is_local_slot(&mut c, v.t) {
+        vp := place_of(&mut c, v.t);
+        sp := place_of(&mut c, slot);
+        if (vp != 0) && (sp != 0) && has_bonds(&mut c, vp) {
+            transfer_bonds(&mut c, vp, sp);
+            _ := ownership::take(&mut c.check, vp);
+            return val(slot, vty);
+        }
+    }
     view_bonds(&mut c, slot, v.t, mode, false);
     return val(slot, vty);
 }
@@ -57775,10 +57836,10 @@ fn type_args_for_spec(c: &mut C, index: u64) -> []u64 {
 // Whether the method call whose `.` is at `dot` has a plain local receiver (`c.m(...)`) that one
 // of its arguments names; c.pos is just past the `(`.
 fn receiver_read_by_args(c: &mut C, dot: u64) -> bool {
-    if dot < 2 {
+    if dot == 0 {
         return false;
     }
-    if (kind_at(&mut c, dot - 1) != 1) || (kind_at(&mut c, dot - 2) == 46) || (kind_at(&mut c, dot - 2) == 260) {
+    if (kind_at(&mut c, dot - 1) != 1) || ((dot >= 2) && ((kind_at(&mut c, dot - 2) == 46) || (kind_at(&mut c, dot - 2) == 260))) {
         return false;
     }
     root := tok_text(&mut c, dot - 1);
@@ -63913,6 +63974,23 @@ fn fail_backedge(c: &mut C, what: &[u8]) {
 }
 // The line of the token at `at`, for "made by cptr at line N".
 fn token_line(c: &mut C, at: u64) -> u64 {
+    if (c.file >= 1000000) || (at >= c.toks.len()) {
+        hsrc := vd_outer_source(&c);
+        if hsrc != 0 {
+            hi := hsrc - 1;
+            if at < c.file_cache_toks[hi].len() {
+                st := c.file_cache_toks[hi][at].start;
+                mut line := 1;
+                for i in st {
+                    if (i < c.file_cache_src[hi].len()) && (c.file_cache_src[hi][i] == 10) {
+                        line += 1;
+                    }
+                }
+                return line;
+            }
+        }
+        return 1;
+    }
     t := &c.toks[at];
     st := t.start;
     mut line := 1;
@@ -64521,7 +64599,7 @@ fn deref_value(c: &mut C, a: Val) -> Val {
             return val(slot, ty);
         }
         if affine(&mut c, ty) && (ty_kind(&mut c, ty) != 7) {
-            fail(&mut c, "cannot copy an owned value out of a reference; use `.replace(v)`");
+            fail(&mut c, "cannot copy an owned value out of a reference; use `mem::replace(&mut r, v)`");
         }
     }
     release_temporary(&mut c, a.t);
@@ -77724,7 +77802,7 @@ fn removed_builtin(n: &[u8]) -> string {
         return "`r.*`";
     }
     if same(n, "exchange") {
-        return "`x.replace(v)` (or `x = v;` when the old value is not used)";
+        return "`mem::replace(&mut x, v)` (or `x = v;` when the old value is not used)";
     }
     if same(n, "drop") || same(n, "dbg") || same(n, "cstr") || same(n, "cptr") || same(n, "cptr_mut") || same(n, "free") {
         mut text := "`x.".to_string();
@@ -78225,7 +78303,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         release_temporary(&mut c, r.t);
         target := ty_arg(&mut c, inner);
         if needs_drop(&mut c, target) {
-            fail(&mut c, "cannot copy an owned value out of a reference; use `.replace(v)`");
+            fail(&mut c, "cannot copy an owned value out of a reference; use `mem::replace(&mut r, v)`");
         }
         k2 := ty_kind(&mut c, target);
         if (k2 == 5) || (k2 == 27) || (k2 == 7) {
@@ -82957,23 +83035,8 @@ fn fall_through(c: &mut C, what: &[u8], ret: u64) {
 // drops of the locals declared between them, last written first.
 fn defer_names(c: &mut C, name: &[u8], lo: u64, hi: u64) -> bool {
     for i in lo..hi {
-        if kind_at(&mut c, i) == 1 {
-            t := &c.toks[i];
-            st := t.start;
-            en := t.end;
-            if en - st == name.len() {
-                mut same_name := true;
-                mut j := 0;
-                while same_name && (j < name.len()) {
-                    if c.src[st + j] != name[j] {
-                        same_name = false;
-                    }
-                    j += 1;
-                }
-                if same_name {
-                    return true;
-                }
-            }
+        if token_names(&mut c, i, name) {
+            return true;
         }
     }
     return false;
@@ -88805,7 +88868,7 @@ fn statement_body(c: &mut C) {
                 } else {
                     observe(&mut c, rt);
                     if (c.raw == 0) && affine(&mut c, expected) && (ty_kind(&mut c, expected) != 7) {
-                        fail(&mut c, "cannot copy an owned value out of a reference; use `.replace(v)`");
+                        fail(&mut c, "cannot copy an owned value out of a reference; use `mem::replace(&mut r, v)`");
                     }
                     cur_slot := ref_load(&mut c, rt, expected);
                     current = val(cur_slot, expected);

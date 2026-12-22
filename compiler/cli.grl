@@ -1987,7 +1987,7 @@ fn compile_mode(
         mut s15_program := program.to_vec();
         mut built: u64 = 1;
         mut s15_round: u64 = 0;
-        while s15_round < 12 {
+        while s15_round < 64 {
             mut need_from := [][]u8();
             mut need_to := [][]u8();
             built = per_module_build(
@@ -2064,6 +2064,7 @@ fn compile_mode(
                 break;
             }
             mut missing_std := false;
+            // Step A: add every exact discovered S15 edge (s15_from -> s15_to).
             for ei in s15_to.len() {
                 gi := group_of(&groups, s15_from[ei]);
                 ti := group_of(&groups, s15_to[ei]);
@@ -2084,6 +2085,52 @@ fn compile_mode(
                     }
                 }
             }
+            // Step B: broadcast each auto-added stdlib module to every user group that cannot be
+            // depended on by it (forbidding all s15_added modules and their transitive deps).
+            if !missing_std {
+                mut std_forbid := []u64[0; groups.len()];
+                mut sq := []u64();
+                for ai in s15_added.len() {
+                    ti := group_of(&groups, s15_added[ai]);
+                    if ti == 0 {
+                        missing_std = true;
+                        break;
+                    }
+                    if std_forbid[ti - 1] == 0 {
+                        std_forbid[ti - 1] = 1;
+                        sq.push(ti - 1);
+                    }
+                }
+                mut sqh := 0;
+                while sqh < sq.len() {
+                    cur := sq[sqh];
+                    sqh += 1;
+                    for ui in groups[cur].uses.len() {
+                        di := group_of(&groups, groups[cur].uses[ui]);
+                        if (di != 0) && (std_forbid[di - 1] == 0) {
+                            std_forbid[di - 1] = 1;
+                            sq.push(di - 1);
+                        }
+                    }
+                }
+                for ai in s15_added.len() {
+                    for gi in groups.len() {
+                        if std_forbid[gi] != 0 {
+                            continue;
+                        }
+                        mut has_u := false;
+                        for ui in groups[gi].uses.len() {
+                            if eq(groups[gi].uses[ui], s15_added[ai]) {
+                                has_u = true;
+                                break;
+                            }
+                        }
+                        if !has_u {
+                            groups[gi].uses.push(s15_added[ai].clone());
+                        }
+                    }
+                }
+            }
             if missing_std {
                 built = 1;
                 break;
@@ -2094,6 +2141,9 @@ fn compile_mode(
                 s15_program = asset_key(cache_program_key(&mut store, &s15_id, target, asm, lib_kind), &s15_assets);
             }
             s15_round += 1;
+        }
+        if built == 79 {
+            built = 1;
         }
         clear_assets(snapshot);
         jobs::give_all(&mut js);
