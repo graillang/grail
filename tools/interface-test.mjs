@@ -1027,7 +1027,7 @@ function proveBlockingTravels() {
   const directory = join(work, 'blocking');
   mkdirSync(directory, { recursive: true });
   const lib = join(directory, 'sleeper.grl');
-  writeFileSync(lib, 'module sleeper;\n\npub extern "C" blocking lib "sleeper.o" lib "c" fn usleep(us: u32) -> i32;\npub extern "C" lib "unused.o" fn unused();\n');
+  writeFileSync(lib, 'module sleeper;\n\n$blocking pub extern "C" lib "sleeper.o" lib "c" fn usleep(us: u32) -> i32;\npub extern "C" lib "unused.o" fn unused();\n');
   const main = join(directory, 'main.grl');
   writeFileSync(main, 'use sleeper;\n\nfn main() {\n    unsafe {\n        sleeper::usleep(1000);\n    }\n    println("1");\n}\n');
   const ifaces = emit([main, lib, runtime, platform], join(directory, 'emit'));

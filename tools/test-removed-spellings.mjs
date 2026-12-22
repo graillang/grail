@@ -21,6 +21,7 @@ const cases = [
   { name: 'S2_fnptr_angle_eff', src: 'fn f(g: fn<no_alloc>() -> u64) -> u64 { g() }\nfn main() {}\n', want: '$no_alloc Fn' },
   { name: 'S2_drop_no_dollar', src: 'fn f(g: FnOnce<drop(no_block)>() -> u64) -> u64 { g() }\nfn main() {}\n', want: 'drop($no_block)' },
   { name: 'S2_eff_plus', src: 'fn f<$E = $no_alloc + $no_block>() {}\nfn main() {}\n', want: '$no_alloc $no_suspend' },
+  { name: 'S2_extern_c_blocking', src: 'extern "C" blocking fn usleep(us: u32) -> i32;\nfn main() {}\n', want: '$blocking extern "C"' },
 
   // S5: f-string-only println
   { name: 'S5_println_num', src: 'fn main() { println(42); }\n', want: 'println(f"' },
