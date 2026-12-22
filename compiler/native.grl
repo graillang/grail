@@ -170,6 +170,9 @@ struct Field {
     // `pub field:` 1, `pub(package) field:` 2, 0 when written without either (grail-0.4.0-spec.md,
     // 1.5). Carried through interfaces for both named and omitted fields.
     vis: u64,
+    // For enum variants: 0 = unit or single-payload, 1 = multi-payload tuple `V(T0, T1, ...)`,
+    // 2 = struct variant `V { f0: T0, ... }` (payload type is synthetic struct `<Enum>$<Variant>`).
+    variant_kind: u64,
     // `field: T requires P`: the field's predicate, or no_pred() when it has none.
     pred: Pred,
     // `field: T = expr`: the field's default value expression, or no_pred() when it has none.
@@ -25457,7 +25460,7 @@ fn tuple_decl(c: &mut C, count: u64) -> u64 {
         mut field := []u8();
         decimal(&mut field, i);
         ty := intern_args(&mut c, 9, i, 0, []u64(), []u64());
-        c.fields.push(Field { name: field, ty: ty, pred: no_pred(), dflt: no_pred(), vis: 0 });
+        c.fields.push(Field { name: field, ty: ty, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
         bounds.push(0);
         constraints.push([]u64());
     }
@@ -26789,8 +26792,8 @@ fn make_option_type(c: &mut C, inner: u64) -> u64 {
     if d == 0 {
         first := c.fields.len();
         p0 := intern_args(&mut c, 9, 0, 0, []u64(), []u64());
-        c.fields.push(Field { name: copy_bytes("Some"), ty: p0, pred: no_pred(), dflt: no_pred(), vis: 0 });
-        c.fields.push(Field { name: copy_bytes("None"), ty: 1, pred: no_pred(), dflt: no_pred(), vis: 0 });
+        c.fields.push(Field { name: copy_bytes("Some"), ty: p0, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
+        c.fields.push(Field { name: copy_bytes("None"), ty: 1, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
         bounds := []u64[0];
         mut constraints := [][]u64();
         constraints.push([]u64());
@@ -27192,7 +27195,7 @@ fn make_union(c: &mut C, args: []u64, success: u64, module: []u8, prefix: &[u8])
             mut field := []u8();
             decimal(&mut field, i);
             param := intern_args(&mut c, 9, i, 0, []u64(), []u64());
-            c.fields.push(Field { name: field, ty: param, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            c.fields.push(Field { name: field, ty: param, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
         }
         mut bounds := []u64();
         mut constraints := [][]u64();
@@ -28524,7 +28527,7 @@ fn distinct_declaration(c: &mut C, pass: u64) {
             ty := parse_type(&mut c);
             expect(&mut c, ";");
             first = c.fields.len();
-            c.fields.push(Field { name: copy_bytes("0"), ty: ty, vis: 1, pred: no_pred(), dflt: no_pred() });
+            c.fields.push(Field { name: copy_bytes("0"), ty: ty, vis: 1, variant_kind: 0, pred: no_pred(), dflt: no_pred() });
             count = 1;
         } else {
             skip_alias_type(&mut c);
@@ -28583,7 +28586,7 @@ fn distinct_declaration(c: &mut C, pass: u64) {
         fail_at(&mut c, at_name, "a distinct type wraps a number, `bool`, `char` or another distinct type");
     }
     first := c.fields.len();
-    c.fields.push(Field { name: copy_bytes("0"), ty: ty, vis: 1, pred: no_pred(), dflt: no_pred() });
+    c.fields.push(Field { name: copy_bytes("0"), ty: ty, vis: 1, variant_kind: 0, pred: no_pred(), dflt: no_pred() });
     c.decls[found - 1].first = first;
     c.decls[found - 1].count = 1;
     return;
@@ -29078,6 +29081,7 @@ fn decl(c: &mut C, pass: u64) {
             at_field := c.pos;
             f := ident(&mut c);
             mut ty := 1;
+            mut vkind := 0;
             mut fp := no_pred();
             mut fd := no_pred();
             if is_enum != 0 {
@@ -29086,10 +29090,155 @@ fn decl(c: &mut C, pass: u64) {
                         fail(&mut c, "a typed enum's variants carry no payload: each is one discriminant of its integer type");
                     }
                     advance(&mut c);
-                    ty_at := c.pos;
-                    ty = parse_type(&mut c);
-                    refuse_unboxed_erasure(&mut c, ty, true, ty_at, "a variant's payload");
-                    expect(&mut c, ")");
+                    if eat(&mut c, ")") {
+                        fail(&mut c, "an enum variant with no payload is written without `()`: omit `()`");
+                    }
+                    mut vtypes := []u64();
+                    while true {
+                        ty_at := c.pos;
+                        vt := parse_type(&mut c);
+                        refuse_unboxed_erasure(&mut c, vt, true, ty_at, "a variant's payload");
+                        vtypes.push(vt);
+                        if eat(&mut c, ")") {
+                            break;
+                        }
+                        expect(&mut c, ",");
+                        if eat(&mut c, ")") {
+                            break;
+                        }
+                    }
+                    if vtypes.len() == 1 {
+                        ty = vtypes[0];
+                        vkind = 0;
+                    } else {
+                        ty = tuple_type(&mut c, &vtypes);
+                        vkind = 1;
+                    }
+                } else if is(&mut c, "{") {
+                    if repr != NO_TYPE {
+                        fail(&mut c, "a typed enum's variants carry no payload: each is one discriminant of its integer type");
+                    }
+                    advance(&mut c);
+                    mut vfields := []Field();
+                    mut vspots := []u64();
+                    if !eat(&mut c, "}") {
+                        while true {
+                            vf_at := c.pos;
+                            vfn := ident(&mut c);
+                            expect(&mut c, ":");
+                            vft_at := c.pos;
+                            vft := parse_type(&mut c);
+                            refuse_unboxed_erasure(&mut c, vft, true, vft_at, "a variant field");
+                            mut vfp := no_pred();
+                            if is(&mut c, "requires") {
+                                advance(&mut c);
+                                vfp = field_pred_scan(&mut c);
+                                ref_field_pred_rules(&mut c, vfn, vft, vfp.lo, vfp.hi, vf_at);
+                            }
+                            mut vfd := no_pred();
+                            if eat(&mut c, "=") {
+                                vfd = field_default_scan(&mut c);
+                            }
+                            mut vdup := 0;
+                            for vi in vfields.len() {
+                                if same(vfields[vi].name, vfn) {
+                                    vdup = vi + 1;
+                                }
+                            }
+                            if vdup != 0 {
+                                diag_label(&mut c, vspots[vdup - 1], "the first one is here");
+                                duplicate_field_fail(&mut c, f, vfn, 0, vf_at);
+                            }
+                            vspots.push(vf_at);
+                            vfields.push(Field { name: vfn, ty: vft, pred: vfp, dflt: vfd, vis: 1, variant_kind: 0 });
+                            if eat(&mut c, "}") {
+                                break;
+                            }
+                            expect(&mut c, ",");
+                            if eat(&mut c, "}") {
+                                break;
+                            }
+                        }
+                    }
+                    for vi in vfields.len() {
+                        vplo := vfields[vi].pred.lo;
+                        vphi := vfields[vi].pred.hi;
+                        if vphi != 0 {
+                            ref_field_pred_names(&mut c, f, &vfields, vplo, vphi);
+                        }
+                    }
+                    vfirst := c.fields.len();
+                    for vi in vfields.len() {
+                        vitem := &vfields[vi];
+                        c.fields.push(Field {
+                            name: vitem.name.clone(),
+                            ty: vitem.ty,
+                            vis: 1,
+                            variant_kind: 0,
+                            pred: Pred { file: vitem.pred.file, lo: vitem.pred.lo, hi: vitem.pred.hi },
+                            dflt: Pred { file: vitem.dflt.file, lo: vitem.dflt.lo, hi: vitem.dflt.hi },
+                        });
+                    }
+                    mut syn_name := copy_bytes(name);
+                    syn_name.push(36);
+                    push_bytes(&mut syn_name, f);
+                    syn_d := c.decls.len();
+                    ed := &c.decls[d - 1];
+                    ed_pub := ed.public;
+                    ed_decl_at := ed.declared_at.clone();
+                    ed_transfer := ed.transfer;
+                    ed_share := ed.share;
+                    ed_send_reqs := copy_numbers(&ed.send_reqs);
+                    ed_share_reqs := copy_numbers(&ed.share_reqs);
+                    ed_copy := ed.is_copy;
+                    ed_regions := ed.regions;
+                    ed_types := ed.types;
+                    ed_bounds := copy_numbers(&ed.bounds);
+                    ed_constraints := copy_constraints(&ed.constraints);
+                    c.decls.push(Decl {
+                        public: ed_pub,
+                        module: copy_bytes(m),
+                        name: syn_name,
+                        declared_at: ed_decl_at,
+                        is_enum: 0,
+                        opaque: 0,
+                        transfer: ed_transfer,
+                        share: ed_share,
+                        send_reqs: ed_send_reqs,
+                        share_reqs: ed_share_reqs,
+                        c_layout: 0,
+                        first: vfirst,
+                        count: vfields.len(),
+                        drop: 0,
+                        is_linear: 0,
+                        is_copy: ed_copy,
+                        is_packed: 0,
+                        align_override: 0,
+                        repr: NO_TYPE,
+                        discs: []u64(),
+                        dense: 0,
+                        is_distinct: 0,
+                        regions: ed_regions,
+                        types: ed_types,
+                        success: 0,
+                        bounds: ed_bounds,
+                        constraints: ed_constraints,
+                    });
+                    mut rargs := []u64();
+                    for ri in ed_regions {
+                        rargs.push(ri + 1);
+                    }
+                    mut targs := []u64();
+                    for ti in ed_types {
+                        tb := if ti < c.decls[syn_d].bounds.len() { c.decls[syn_d].bounds[ti] } else { 0 };
+                        mut tp := []u64();
+                        if ti < c.decls[syn_d].constraints.len() {
+                            tp = copy_numbers(&c.decls[syn_d].constraints[ti]);
+                        }
+                        targs.push(intern_args(&mut c, 9, ti, tb, []u64(), tp));
+                    }
+                    ty = intern_args(&mut c, 8, syn_d, 0, rargs, targs);
+                    vkind = 2;
                 }
                 // `Opaque = 0`: the variant's discriminant, kept as its token range and folded below.
                 if is(&mut c, "=") {
@@ -29128,7 +29277,7 @@ fn decl(c: &mut C, pass: u64) {
                 duplicate_field_fail(&mut c, name, f, is_enum, at_field);
             }
             spots.push(at_field);
-            pending.push(Field { name: f, ty: ty, pred: fp, dflt: fd, vis: fvis });
+            pending.push(Field { name: f, ty: ty, pred: fp, dflt: fd, vis: fvis, variant_kind: vkind });
             count = count + 1;
             if eat(&mut c, "}") {
                 break;
@@ -30901,7 +31050,7 @@ fn ffi_record(c: &mut C, pass: u64) {
             if eat(&mut c, "=") {
                 fd = field_default_scan(&mut c);
             }
-            pending.push(Field { name: f, ty: ty, pred: no_pred(), dflt: fd, vis: fvis });
+            pending.push(Field { name: f, ty: ty, pred: no_pred(), dflt: fd, vis: fvis, variant_kind: 0 });
             count = count + 1;
             if eat(&mut c, "}") {
                 break;
@@ -31937,10 +32086,10 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> []FnReg {
                 cap_tys.push(fn_reg_type(&mut p, &mut c));
             }
             first := c.fields.len();
-            c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
-            c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
+            c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
             for j in nc {
-                c.fields.push(Field { name: cl_captures[j].clone(), ty: cap_tys[j], pred: no_pred(), dflt: no_pred(), vis: 0 });
+                c.fields.push(Field { name: cl_captures[j].clone(), ty: cap_tys[j], pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
             }
             c
                 .decls
@@ -33158,6 +33307,7 @@ fn par_clone_fields(src: &[Field]) -> []Field {
                 name: f.name.clone(),
                 ty: f.ty,
                 vis: f.vis,
+                variant_kind: f.variant_kind,
                 pred: Pred { file: f.pred.file, lo: f.pred.lo, hi: f.pred.hi },
                 dflt: Pred { file: f.dflt.file, lo: f.dflt.lo, hi: f.dflt.hi },
             }
@@ -45900,50 +46050,64 @@ fn dr_check(c: &mut C, d: u64, bits: u64) {
     for i in count {
         fname := dr_field_name(&mut c, d, i);
         fty := dr_field_type(&mut c, d, i);
+        vkind := c.fields[c.decls[d].first + i].variant_kind;
         // A variant with no payload carries nothing to compare, order, hash, clone or print.
         if (is_enum != 0) && (fty == 1) {
             continue;
         }
-        ftype := source_type_name(&mut c, fty);
-        if (bits & dr_eq()) != 0 {
-            if !dr_eq_ok(&mut c, fty, is_enum) {
-                if (is_enum != 0) && (ty_kind(&mut c, fty) == 8) {
-                    // A payload is reached through a reference, so it compares through its own
-                    // implementation rather than the built-in structural comparison.
-                    dr_fail(&mut c, name, dr_eq(), where_, fname, ftype, "it has no `ops::Eq` implementation: add `$derive(Eq)` to its type");
-                } else {
-                    dr_fail(&mut c, name, dr_eq(), where_, fname, ftype, "it cannot be compared: equality needs a scalar, text, bytes, a record or an enum");
+        mut sub_tys := []u64();
+        if (is_enum != 0) && (vkind == 1) {
+            sub_tys = type_args(&mut c, fty);
+        } else if (is_enum != 0) && (vkind == 2) {
+            syn_d := ty_arg(&mut c, fty);
+            for si in c.decls[syn_d].count {
+                sub_tys.push(c.fields[c.decls[syn_d].first + si].ty);
+            }
+        } else {
+            sub_tys.push(fty);
+        }
+        for si in sub_tys.len() {
+            cty := sub_tys[si];
+            ftype := source_type_name(&mut c, cty);
+            if (bits & dr_eq()) != 0 {
+                if !dr_eq_ok(&mut c, cty, is_enum) {
+                    if (is_enum != 0) && (ty_kind(&mut c, cty) == 8) {
+                        dr_fail(&mut c, name, dr_eq(), where_, fname, ftype, "it has no `ops::Eq` implementation: add `$derive(Eq)` to its type");
+                    } else {
+                        dr_fail(&mut c, name, dr_eq(), where_, fname, ftype, "it cannot be compared: equality needs a scalar, text, bytes, a record or an enum");
+                    }
                 }
             }
-        }
-        if (bits & dr_ord()) != 0 {
-            if !dr_ord_ok(&mut c, fty, is_enum) {
-                dr_fail(&mut c, name, dr_ord(), where_, fname, ftype, "it has no total order: order a field whose type does, or add `$derive(Ord)` to it");
-            }
-        }
-        if (bits & dr_hash()) != 0 {
-            if !dr_hash_ok(&mut c, fty) {
-                dr_fail(&mut c, name, dr_hash(), where_, fname, ftype, "it has no `hash::Hash` implementation: add `$derive(Hash)` to its type");
-            }
-        }
-        if (bits & dr_clone()) != 0 {
-            if !dr_clone_ok(&mut c, fty) {
-                if dr_borrowed(&mut c, fty) {
-                    dr_fail(&mut c, name, dr_clone(), where_, fname, ftype, "a borrowed view cannot be deep-cloned: `$derive(Clone)` needs owned fields");
-                } else {
-                    dr_fail(&mut c, name, dr_clone(), where_, fname, ftype, "it has no `clone::Clone` implementation: add `$derive(Clone)` to its type");
+            if (bits & dr_ord()) != 0 {
+                if !dr_ord_ok(&mut c, cty, is_enum) {
+                    dr_fail(&mut c, name, dr_ord(), where_, fname, ftype, "it has no total order: order a field whose type does, or add `$derive(Ord)` to it");
                 }
             }
-        }
-        if (bits & dr_debug()) != 0 {
-            if !dr_debug_ok(&mut c, fty) {
-                dr_fail(&mut c, name, dr_debug(), where_, fname, ftype, "it has no `debug::Debug` implementation: add `$derive(Debug)` to its type");
+            if (bits & dr_hash()) != 0 {
+                if !dr_hash_ok(&mut c, cty) {
+                    dr_fail(&mut c, name, dr_hash(), where_, fname, ftype, "it has no `hash::Hash` implementation: add `$derive(Hash)` to its type");
+                }
+            }
+            if (bits & dr_clone()) != 0 {
+                if !dr_clone_ok(&mut c, cty) {
+                    if dr_borrowed(&mut c, cty) {
+                        dr_fail(&mut c, name, dr_clone(), where_, fname, ftype, "a borrowed view cannot be deep-cloned: `$derive(Clone)` needs owned fields");
+                    } else {
+                        dr_fail(&mut c, name, dr_clone(), where_, fname, ftype, "it has no `clone::Clone` implementation: add `$derive(Clone)` to its type");
+                    }
+                }
+            }
+            if (bits & dr_debug()) != 0 {
+                if !dr_debug_ok(&mut c, cty) {
+                    dr_fail(&mut c, name, dr_debug(), where_, fname, ftype, "it has no `debug::Debug` implementation: add `$derive(Debug)` to its type");
+                }
             }
         }
         if (bits & dr_default()) != 0 {
             if is_enum == 0 {
                 has_dflt := has_pred(&c.fields[c.decls[d].first + i].dflt);
                 if !has_dflt && !dr_default_ok(&mut c, fty, 0) {
+                    ftype := source_type_name(&mut c, fty);
                     dr_fail(&mut c, name, dr_default(), where_, fname, ftype, "it has no default value: add `$derive(Default)` to its type or write `= expr` on the field");
                 }
             }
@@ -57001,10 +57165,150 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
     hint := constructor_hint(&mut c, d, explicit);
     mut map := constructor_map(&mut c, d, hint);
     k := find_field(&mut c, d, name);
+    vkind := c.fields[c.decls[d].first + k].variant_kind;
     mut payload := imm(&mut c, 0);
     mut source := 0;
     mut has := 0;
-    if eat(&mut c, "(") {
+    if vkind == 2 {
+        if !is(&mut c, "{") {
+            fail(&mut c, "struct variant requires `{ field: value, ... }`");
+        }
+        has = 1;
+        expected := field_ty(&mut c, d, k);
+        mut context := NO_TYPE;
+        mut known := 1;
+        for i in map.len() {
+            if map[i] == NO_TYPE {
+                known = 0;
+            }
+        }
+        if known != 0 {
+            context = bind_types(&mut c, expected, &map);
+        }
+        syn_d := ty_arg(&mut c, expected);
+        start := c.pos;
+        v := record(&mut c, syn_d, context);
+        infer_type(&mut c, expected, v.ty, &mut map);
+        mut resolved := 1;
+        for i in map.len() {
+            if map[i] == NO_TYPE {
+                resolved = 0;
+            }
+        }
+        if resolved != 0 {
+            target := bind_types(&mut c, expected, &map);
+            saved_vp := c.pos;
+            c.pos = start;
+            require_type(&mut c, v.ty, target);
+            c.pos = saved_vp;
+        }
+        payload = v.t;
+        source = place_of(&mut c, v.t);
+        move_out(&mut c, v);
+    } else if vkind == 1 {
+        if !eat(&mut c, "(") {
+            fail(&mut c, "tuple variant requires payload arguments `(...)`");
+        }
+        has = 1;
+        expected := field_ty(&mut c, d, k);
+        elem_expected := type_args(&mut c, expected);
+        mut eslots := []u64();
+        mut etys := []u64();
+        mut estarts := []u64();
+        mut eends := []u64();
+        for ei in elem_expected.len() {
+            if ei != 0 {
+                expect(&mut c, ",");
+            }
+            if is(&mut c, ")") {
+                fail(&mut c, "too few arguments for tuple variant");
+            }
+            eexp := elem_expected[ei];
+            mut ectx := NO_TYPE;
+            mut eknown := 1;
+            for mi in map.len() {
+                if map[mi] == NO_TYPE {
+                    eknown = 0;
+                }
+            }
+            if eknown != 0 {
+                ectx = bind_types(&mut c, eexp, &map);
+            } else if concrete_type(&mut c, eexp) {
+                ectx = eexp;
+            }
+            estart := c.pos;
+            mut ev := expr_expected(&mut c, 0, ectx);
+            eend := c.pos;
+            infer_union_member(&mut c, eexp, ev.ty, &mut map);
+            if ectx != NO_TYPE {
+                ev = adopt_value(&mut c, ev, estart, eend, ectx);
+            }
+            infer_type(&mut c, eexp, ev.ty, &mut map);
+            mut now_known := 1;
+            for mi in map.len() {
+                if map[mi] == NO_TYPE {
+                    now_known = 0;
+                }
+            }
+            if (ectx == NO_TYPE) && (now_known != 0) {
+                etarget := bind_types(&mut c, eexp, &map);
+                ev = adopt_value(&mut c, ev, estart, eend, etarget);
+            }
+            eslots.push(ev.t);
+            etys.push(ev.ty);
+            estarts.push(estart);
+            eends.push(eend);
+        }
+        eat(&mut c, ",");
+        if !eat(&mut c, ")") {
+            fail(&mut c, "too many arguments for tuple variant");
+        }
+        mut resolved := 1;
+        for mi in map.len() {
+            if map[mi] == NO_TYPE {
+                resolved = 0;
+            }
+        }
+        mut final_etys := []u64();
+        for ei in elem_expected.len() {
+            mut fty := etys[ei];
+            if resolved != 0 {
+                etarget := bind_types(&mut c, elem_expected[ei], &map);
+                saved_vp := c.pos;
+                c.pos = estarts[ei];
+                require_type(&mut c, etys[ei], etarget);
+                c.pos = saved_vp;
+                fty = etarget;
+            }
+            final_etys.push(fty);
+        }
+        tup_ty := tuple_type(&mut c, &final_etys);
+        mut tn := 0;
+        if framed(&mut c, tup_ty) {
+            tn = frame_alloc_fresh(&mut c, record_words(&mut c, tup_ty), tup_ty);
+            if plain(&mut c, tup_ty) {
+                c.temps.push(tn);
+            }
+        } else {
+            sz := imm(&mut c, record_words(&mut c, tup_ty));
+            tn = invoke(&mut c, "rt_rec", one(sz));
+        }
+        for ei in eslots.len() {
+            field_store(&mut c, tn, tup_ty, ei, eslots[ei]);
+        }
+        own(&mut c, tn, tup_ty);
+        troot := place_of(&mut c, tn);
+        for ei in eslots.len() {
+            tsrc := place_of(&mut c, eslots[ei]);
+            tchild := member_place(&mut c, troot, ei, final_etys[ei]);
+            transfer_bonds(&mut c, tsrc, tchild);
+            move_out(&mut c, val(eslots[ei], final_etys[ei]));
+        }
+        v := val(tn, tup_ty);
+        payload = v.t;
+        source = place_of(&mut c, v.t);
+        move_out(&mut c, v);
+    } else if eat(&mut c, "(") {
         has = 1;
         expected := field_ty(&mut c, d, k);
         mut context := NO_TYPE;
@@ -59832,9 +60136,9 @@ fn fn_value_decl(c: &mut C) -> u64 {
         }
     }
     first := c.fields.len();
-    c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
-    c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
-    c.fields.push(Field { name: copy_bytes("target"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+    c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
+    c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
+    c.fields.push(Field { name: copy_bytes("target"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
     item_public_11 := c.decl_public;
     c
         .decls
@@ -65700,7 +66004,7 @@ fn task_failure_type(c: &mut C) -> u64 {
 }
 fn push_failure_field(c: &mut C, index: u64, name: &[u8]) {
     param := intern_args(&mut c, 9, index, 0, []u64(), []u64());
-    c.fields.push(Field { name: copy_bytes(name), ty: param, pred: no_pred(), dflt: no_pred(), vis: 0 });
+    c.fields.push(Field { name: copy_bytes(name), ty: param, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
     return;
 }
 // A result (`E!T`, `!T`) or a join outcome: the values that carry a failure, and so must be handled.
@@ -69975,8 +70279,8 @@ fn closure_literal(c: &mut C) -> Val {
         decimal(&mut decl_name, index);
     }
     first := c.fields.len();
-    c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
-    c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0 });
+    c.fields.push(Field { name: copy_bytes("__code"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
+    c.fields.push(Field { name: copy_bytes("__drop"), ty: 0, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
     mut targets := [][]u8();
     mut slots := []u64();
     mut types := []u64();
@@ -70013,7 +70317,7 @@ fn closure_literal(c: &mut C) -> Val {
             }
             add_region(&mut caps, capture_region(&mut c, r.t));
             field := capture_field_type(&mut c, r.ty);
-            c.fields.push(Field { name: name.clone(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            c.fields.push(Field { name: name.clone(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
             slots.push(r.t);
             types.push(field);
             borrowed.push(1);
@@ -70032,7 +70336,7 @@ fn closure_literal(c: &mut C) -> Val {
             r := place_slot(&mut c, id, ty, (written[j] != 0).u64());
             add_region(&mut caps, capture_region(&mut c, r.t));
             rfield := capture_field_type(&mut c, r.ty);
-            c.fields.push(Field { name: name.clone(), ty: rfield, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            c.fields.push(Field { name: name.clone(), ty: rfield, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
             slots.push(r.t);
             types.push(rfield);
             borrowed.push(1);
@@ -70046,7 +70350,7 @@ fn closure_literal(c: &mut C) -> Val {
         } else if contains_borrow(&mut c, ty, 0) || capture_hides_loan(&mut c, id, ty) {
             capture_aggregate_regions(&mut c, id, &mut caps);
         }
-        c.fields.push(Field { name: name.clone(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0 });
+        c.fields.push(Field { name: name.clone(), ty: field, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
         slots.push(id);
         types.push(field);
         borrowed.push(borrow.u64());
@@ -94329,7 +94633,7 @@ fn iface_enc_decl(c: &mut C, index: u64, module: &[u8], deps: &mut []u64, text: 
             push_bytes(&mut text, dtxt);
             text.push(32);
         }
-        iface_w1(&mut body, c.fields[first + i].vis);
+        iface_w1(&mut body, c.fields[first + i].vis | (c.fields[first + i].variant_kind * 4));
     }
     return body;
 }
@@ -96197,7 +96501,9 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
         ty := iface_r_type(&mut p, &mut c);
         pred := iface_rs(&mut p);
         mut dflt := iface_rs(&mut p);
-        fvis := iface_r1(&mut p);
+        fvis_raw := iface_r1(&mut p);
+        fvis := fvis_raw & 3;
+        vkind := fvis_raw / 4;
         if kind == 7 {
             // A typed enum's discriminant, folded by the writer: a decimal, `-` first when negative.
             mut value := 0;
@@ -96266,7 +96572,7 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
                 push_bytes(&mut label, "=default");
                 df = pred_of_text(&mut c, label, dflt);
             }
-            pending_fields.push(Field { name: copy_bytes(field), ty: ty, pred: pr, dflt: df, vis: fvis });
+            pending_fields.push(Field { name: copy_bytes(field), ty: ty, pred: pr, dflt: df, vis: fvis, variant_kind: vkind });
         }
     }
     if p.phase == 2 {
@@ -96279,6 +96585,7 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
                 pred: Pred { file: fitem.pred.file, lo: fitem.pred.lo, hi: fitem.pred.hi },
                 dflt: Pred { file: fitem.dflt.file, lo: fitem.dflt.lo, hi: fitem.dflt.hi },
                 vis: fitem.vis,
+                variant_kind: fitem.variant_kind,
             });
         }
         c.decls[index].first = first;
@@ -97428,14 +97735,14 @@ fn iface_rec_env(c: &mut C, p: &mut IR, home: &[u8]) {
         }
         ty := iface_r_type(&mut p, &mut c);
         if p.phase == 2 {
-            pending_env.push(Field { name: copy_bytes(field), ty: ty, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            pending_env.push(Field { name: copy_bytes(field), ty: ty, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
         }
     }
     if p.phase == 2 {
         first = c.fields.len();
         for i in pending_env.len() {
             fitem := &pending_env[i];
-            c.fields.push(Field { name: fitem.name.clone(), ty: fitem.ty, pred: no_pred(), dflt: no_pred(), vis: 0 });
+            c.fields.push(Field { name: fitem.name.clone(), ty: fitem.ty, pred: no_pred(), dflt: no_pred(), vis: 0, variant_kind: 0 });
         }
         c.decls[decl].first = first;
         c.decls[decl].count = count;
