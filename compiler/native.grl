@@ -167,7 +167,7 @@ struct Alias {
 struct Field {
     name: []u8,
     ty: u64,
-    // `pub field:` 1, `pub(crate) field:` 2, 0 when written without either (grail-0.4.0-spec.md,
+    // `pub field:` 1, `pub(package) field:` 2, 0 when written without either (grail-0.4.0-spec.md,
     // 1.5). Carried through interfaces for both named and omitted fields.
     vis: u64,
     // `field: T requires P`: the field's predicate, or no_pred() when it has none.
@@ -801,7 +801,7 @@ struct C {
     validating: u64,
     // Named-parameter count of the variadic extern call being lowered; 0 otherwise.
     ffi_fixed: u64,
-    // C symbols declared `extern "C" blocking`, and the call being emitted's blocking mode:
+    // C symbols declared `$blocking extern "C"`, and the call being emitted's blocking mode:
     // 0 plain, 1 `blocking`, 2 bare (the declaration claims `$no_block`).
     ffi_blocking: [][]u8,
     ffi_call_mode: u64,
@@ -19414,7 +19414,7 @@ const CLOSURE_BOXED: u64 = 4096;
 // its thread (thread_affine), so it is checked across suspension like a handle. Without it an erased
 // callable or `dyn` is not affine, and erasing an affine value into one is refused (E6140).
 const CLOSURE_AFFINE: u64 = 8192;
-// `Fn<keep>(..)` / `FnMut<keep, Send, Owned>(..)`: the callee may retain this callback past the call.
+// Retained boxed callbacks (`Box<Fn<Owned>(..)>` / `Box<FnMut<Send, s>(..)>`).
 // A retention contract on the signature, not a capture capability: it travels in the type so one
 // parser and one printer cover every callable property, and stays out of CLOSURE_BOUNDS so it never
 // changes what a closure must capture (docs/design/consolidation-plans.md, D6).
@@ -19439,7 +19439,7 @@ const DROP_BOUNDS: u64 = 4128768;
 // The primitive facts a published summary records: whether a call may allocate, fail a check, block
 // a thread, suspend its task, enter the ambient host, or observe state outside its inputs
 // (determinism). The named caps are upper-bound promises over these facts. `$deterministic` also
-// rules out ambient host access, so it implies `$no_host`; `$pure` is shorthand for
+// rules out ambient host access, so it implies `$no_host`; full effect conjunction is
 // `$deterministic` + `$no_block` + `$no_suspend` + `$no_host` (and is implied by them) plus the
 // signature restrictions (no &mut / FnMut parameter, not unsafe). `$no_suspend` and `$no_block` are
 // independent: a raw blocking syscall holds its thread without moving the task.
@@ -19568,7 +19568,7 @@ const FX_SUM_COMPUTED: u64 = 1;
 const FX_SUM_ASSUMED: u64 = 2;
 const FX_SUM_TEMPLATE: u64 = 3;
 const FX_SUM_METHOD: u64 = 4;
-// The closure of a set of caps under the lattice's implication rules: `$pure` is the conjunction
+// The closure of a set of caps under the lattice's implication rules:
 // of `$deterministic`, `$no_block`, `$no_suspend` and `$no_host` (plus the signature restrictions
 // checked at declaration time). `$deterministic` rules out non-replayable ambient inputs through
 // its own proof, not the `$no_host` privilege cap: a deterministic function may still use a
@@ -19653,7 +19653,7 @@ fn fx_caps_to_call_bounds(caps: u64) -> u64 {
     return bits;
 }
 const FX_EDGE_INVOKE: u64 = 34359738368;
-// A `$pure $no_panic` callee invoked from a refinement/contract predicate: verified zero-alloc in fx_check.
+// A `$deterministic $no_block $no_suspend $no_host $no_panic` callee invoked from a refinement/contract predicate: verified zero-alloc in fx_check.
 const FX_PRED_CALLEE: u64 = 68719476736;
 // An unknown edge (a call through a bounded callable) that cannot suspend its task.
 const FX_EDGE_NO_SUSPEND: u64 = 137438953472;
@@ -20087,7 +20087,7 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
     return bits;
 }
 // Whether a parameter type states that the callee may keep the callback: the `keep` property on the
-// erased type itself (`Fn<keep, Owned>(..)`) or on a type parameter's callable bound (`F: Fn<keep>(..)`).
+// erased boxed type itself (`Box<Fn<Owned>(..)>`) or on a type parameter's callable bound.
 fn type_kept_property(c: &mut C, ty: u64) -> bool {
     if !is_type_id(ty) {
         return false;
@@ -21996,7 +21996,7 @@ fn resolve_interface_checked(c: &mut C, module: &[u8], name: &[u8]) -> u64 {
     return 0;
 }
 // An interface (a set of methods a type implements) is private to its module unless declared
-// `pub` (or `pub(crate)` within the same crate), like any other item.
+// `pub` (or `pub(package)` within the same package), like any other item.
 fn interface_visible(c: &mut C, id: u64) {
     if (id == 0) || (c.interfaces[id - 1].defined == 0) {
         return;
@@ -26349,7 +26349,7 @@ fn reject_legacy_attr(c: &mut C) {
     return;
 }
 // Whether the declaration starting at token `at` (its `extern`) carries an effect claim: the
-// `$no_alloc`-style attributes before it, past a `pub` or `pub(crate)`.
+// `$no_alloc`-style attributes before it, past a `pub` or `pub(package)`.
 fn extern_claims_before(c: &mut C, at: u64) -> bool {
     mut j := at;
     if (j > 0) && is_tok(&mut c, j - 1, "pub") {
@@ -26534,7 +26534,7 @@ fn same_crate(c: &C, here: &[u8], home: &[u8]) -> bool {
     }
     return same(r1, r2);
 }
-// `pub` / `pub(crate)` before a struct field's name: 1 / 2, or 0 when neither is written. A field
+// `pub` / `pub(package)` before a struct field's name: 1 / 2, or 0 when neither is written. A field
 // named `pub` is still a field: the visibility is only `pub` with a name after it.
 fn field_visibility(c: &mut C) -> u64 {
     if !is(&mut c, "pub") {
@@ -26565,7 +26565,7 @@ fn parse_visibility(c: &mut C) -> u64 {
     return 1;
 }
 // Visibility (docs/design/separate-compilation.md, "Visibility"): an item declared without `pub` is
-// private to the module that declares it; `pub(crate)` is visible within the same crate.
+// private to the module that declares it; `pub(package)` is visible within the same package.
 fn require_visible_level(c: &mut C, home: &[u8], name: &[u8], level: u64) {
     if (c.vis_off != 0) || (level == 1) {
         return;
@@ -28834,7 +28834,7 @@ fn decl(c: &mut C, pass: u64) {
     mut share := 0;
     mut send_reqs := []u64();
     mut share_reqs := []u64();
-    // `struct File: linear { .. }`: a value that is never dropped implicitly, so every normal path
+    // `$linear struct File { .. }`: a value that is never dropped implicitly, so every normal path
     // must consume it - pass it on, return it, or take it apart (docs: cleanup-and-boundaries.md).
     linear := types::replace(&mut c.linear_pending, 0);
     if is(&mut c, ":") && is_at(&mut c, c.pos + 1, "linear") {
@@ -35150,7 +35150,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     mut dstart := 0;
     mut dend := 0;
     expect(&mut c, "fn");
-    // Consume `$action` (1), `$invariant` (2), `$witness` (3), and `$pure` attributes.
+    // Consume `$action` (1), `$invariant` (2), and `$witness` (3) attributes.
     decl_kind := types::replace(&mut c.pending_action, 0);
     // `unsafe fn`: consumed here, whatever pass this is, so the next item does not inherit it.
     unsafe_fn := types::replace(&mut c.pending_unsafe, 0);
@@ -35159,7 +35159,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     if dep != 0 {
         c.in_deprecated = 1;
     }
-    // `$no_alloc`/`$no_panic`/`$pure`: the claims this body has to prove (docs/design/effects.md).
+    // `$no_alloc`/`$no_panic`/`$deterministic`: the claims this body has to prove (docs/design/effects.md).
     caps := fx_claims_caps(types::replace(&mut c.fx_pending_alloc, 0), types::replace(&mut c.fx_pending_panic, 0), types::replace(&mut c.fx_pending_block, 0), types::replace(&mut c.fx_pending_det, 0));
     claimed_alloc := fx_caps_no_alloc(caps);
     claimed_panic := fx_caps_no_panic(caps);
@@ -35367,8 +35367,8 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 duplicate_param_fail(&mut c, fname, p, at_param);
             }
             pspots.push(at_param);
-            // `f: FnMut<keep, Send, Owned>(..)`: the callee may keep the callback past the call (return it,
-            // store it). The `keep` property inside the list, or on a callable bound (`F: Fn<keep>(..)`),
+            // `f: Box<FnMut<Send, Owned>(..)>`: the callee may retain the boxed callback past the call (return it,
+            // store it). Retained closures are explicitly boxed and name their lifetime (`Owned` or `s`),
             // is the one spelling.
             if shorthand == 0 {
                 expect(&mut c, ":");
@@ -35449,7 +35449,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                     | (c.funcs[template].deterministic != 0).u64() * DROP_DET;
             }
             // A parameter whose type states its own bounds is the wrapper naming what it uses
-            // (`$no_alloc fn discard(f: Fn<drop(no_alloc)>() -> u64)` never calls `f`): the claim
+            // (`$no_alloc fn discard(f: Fn<drop($no_alloc)>() -> u64)` never calls `f`): the claim
             // adds nothing, and the body is checked against what the type states.
             if (ty_mode(&mut c, ty) & (DROP_BOUNDS + CALL_BOUNDS)) != 0 {
                 claims = 0;
@@ -35484,9 +35484,9 @@ fn func(c: &mut C, pass: u64, public: u64) {
             bind(&mut c, p, ty, id, is_mut_param);
             last_local := c.locals.len() - 1;
             // A callback parameter is lent for the call unless its type says the callee may keep it: the
-            // `keep` property in the list (`f: FnMut<keep, Send, Owned>(..)`) or a callable bound that states
-            // it (`F: Fn<keep>(..)`). A kept erased closure outlives the call,
-            // so its type says what it may borrow: `Fn<keep, Owned>`, a lifetime `Fn<keep, s>`, or a type
+            // explicit boxing (`f: Box<FnMut<Send, Owned>(..)>`). A retained closure outlives the call,
+            // and names what it may borrow explicitly.
+            // Its type says what it may borrow: `Box<Fn<Owned>>`, a lifetime `Box<Fn<s>>`, or a type
             // parameter whose closure type carries its own loans.
             kept := formal_kept_property(&mut c, ty, count);
             if kept && (c.raw == 0) && lent_parameter(&mut c, ty) && ((ty_mode(&mut c, ty) & CLOSURE_BOXED) == 0) {
@@ -36810,8 +36810,8 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     p = ident(&mut c);
                     expect(&mut c, ":");
                     if is(&mut c, "keep") && (next_kind(&mut c) != 44) && (next_kind(&mut c) != 41) && (next_kind(&mut c) != 61) {
-                        diag_help(&mut c, "state it in the callable type: `f: FnMut<keep>(..)`");
-                        fail(&mut c, "the `keep` prefix was removed: write the `keep` property in the callable type");
+                        diag_help(&mut c, "write `Box<Fn<Owned>(..)>` (or `Box<Fn<s>(..)>`) to retain a closure past the call");
+                        fail(&mut c, "`keep` was removed: box retained closures explicitly with `Box<Fn<..>(..)>`");
                     }
                     ty = parse_type(&mut c);
                     if type_kept_property(&mut c, ty) && (count < 64) {
@@ -44522,7 +44522,7 @@ fn local_visibility(c: &mut C, m: &[u8], n: &[u8]) -> u64 {
     return 3;
 }
 // Pass 3 sees all signatures. Validate each edge in its declaring module, even
-// if the binding has no readers. A public re-export cannot widen pub(crate).
+// if the binding has no readers. A public re-export cannot widen pub(package).
 fn validate_binding(c: &mut C, local: &[u8], m: &[u8], n: &[u8], vis: u64) {
     check_package_path(&mut c, m, n);
     home := module_copy(&mut c);
@@ -47973,9 +47973,6 @@ fn fx_det_local(c: &mut C, cause: u64) {
 }
 fn fx_det_report(c: &mut C, root: u64) {
     mut msg := copy_bytes("`$deterministic` cannot verify `");
-    if c.fx_attr_det[root] >= 2 {
-        msg = copy_bytes("`$pure` cannot verify `");
-    }
     push_bytes(&mut msg, c.fx_fn_name[root]);
     push_bytes(&mut msg, "`: ");
     mut k := root;
@@ -50453,7 +50450,7 @@ fn toplevel_item(c: &mut C, pass: u64) {
             parse_use_item(&mut c, pass, public);
             return;
         }
-        // Every item takes `pub` or `pub(crate)`; without it the item is private to this module.
+        // Every item takes `pub` or `pub(package)`; without it the item is private to this module.
         c.decl_public = public;
         // `unsafe fn` and `unsafe struct C<T>: transferable, shareable`: the hatch for one item. The
         // declaration that owns it consumes the flag; anything else that leaves it set is refused.
@@ -56210,14 +56207,14 @@ fn eat_kind(c: &mut C, k: u64) -> bool {
 fn record(c: &mut C, d: u64, explicit: u64) -> Val {
     return record_with(&mut c, d, explicit, val(0, 0), 0);
 }
-// `base with { f: v, .. }` (expr_rest): a record of base's type, each field not written copied
+// `C { f: v, ..base }` (expr_rest): a record of base's type, each field not written copied
 // from `base`. `base` is read, not moved, so each field it supplies must be one whose copy is the
 // value (an integer, float, bool or plain record); a field that owns storage is written out.
 // `..` omits field `k` of record `d`: it must be one the literal could have written - a private field
 // of another module's struct cannot be filled from outside it (grail-0.4.0-spec.md, 1.5).
 // Whether field `k` of record `d` may be named from the module being compiled (grail-0.4.0-spec.md,
-// 1.5): always in its own module, `pub` everywhere, `pub(crate)` within its crate (as an item's
-// `pub(crate)` is, require_visible_level), and a private field nowhere else. `what` says what the
+// 1.5): always in its own module, `pub` everywhere, `pub(package)` within its package (as an item's
+// `pub(package)` is, require_visible_level), and a private field nowhere else. `what` says what the
 // refused use was: read, write, build, match. Enum variants, tuples, closures and the compiler's
 // own records (a module starting with `.`) are not structs with field privacy.
 // Check before field-specific errors, including a literal with no field tokens.
@@ -58421,7 +58418,7 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                 v = static_literal_view(&mut c, if ptarget != NO_TYPE { ptarget } else if phint != NO_TYPE { phint } else { c.params[template_first + argi] });
             } else {
                 // A named function given for a parameter whose callable type bounds invocation
-                // (`f: FnMut<no_block>(..)`, or `F` bounded so): parsed with that type as its hint,
+                // (`f: $no_block FnMut(..)`, or `F` bounded so): parsed with that type as its hint,
                 // so function_value proves the bound against the function it names even while the
                 // call's type arguments are not all fixed yet.
                 mut want := context;
@@ -65666,7 +65663,7 @@ fn obligation_walk(c: &mut C, ty: u64) -> u64 {
         return most;
     }
     k := ty_kind(&mut c, t);
-    // A parameter declared `T: linear` may stand for a linear value, so the template keeps every `T`.
+    // A parameter declared `<$linear T>` may stand for a linear value, so the template keeps every `T`.
     if k == 9 {
         if (ty_mode(&mut c, t) & 36) == 32 {
             return 2;
@@ -82408,7 +82405,7 @@ fn tail_open_brace(c: &mut C, p: u64) -> u64 {
     return 0;
 }
 // The construct an item at `p` starts: 1 `if`, 2 `match`, 3 `{ }`, 4 `unsafe { }`, 5 a loop, 6 a
-// `comptime if`/`comptime for` form or the legacy `@if`/`@for`/`$bounded` spelling, or 0 for an item
+// `@if`/`@for` compile-time form, or 0 for an item
 // that is not one.
 fn tail_construct(c: &mut C, p: u64) -> u64 {
     k := kind_at(&mut c, p);
@@ -82530,7 +82527,7 @@ fn tail_value_item(c: &mut C, p: u64, limit: u64) -> bool {
     if (kind_at(&mut c, p) == 1) && statement_head(tok_text(&mut c, p)) {
         return false;
     }
-    // A sigil-led item is a statement (`$bounded(N) while ...`), never a tail expression:
+    // A sigil-led item is a statement, never a tail expression:
     // without this the tail path parses it as an expression and refuses the sigil.
     if kind_at(&mut c, p) == 36 {
         return false;
@@ -94214,7 +94211,7 @@ fn iface_enc_fn(c: &mut C, index: u64, deps: &mut []u64, text: &mut []u8) -> []u
     iface_w1(&mut body_bytes, public);
     iface_wv(&mut body_bytes, types);
     iface_wv(&mut body_bytes, regions);
-    // Bit 8 of the extern word: the function is `extern "C" blocking` (ffi_blocking), so a caller in
+    // Bit 8 of the extern word: the function is `$blocking extern "C"` (ffi_blocking), so a caller in
     // another module hands its worker off too.
     mut ext_word := ext;
     if ext != 0 {
@@ -96296,7 +96293,7 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
             links.push(link);
         }
     }
-    // `extern "C" blocking` in the module that declared it (bit 8): calls from here hand off too.
+    // `$blocking extern "C"` in the module that declared it (bit 8): calls from here hand off too.
     if (ext_word & 256) != 0 {
         mut known := false;
         for bi in c.ffi_blocking.len() {

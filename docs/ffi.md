@@ -751,9 +751,6 @@ blocking (the default), so its foreign-call marker is included. x86-64, 2026-11-
 | shape | C -> C | Grail native | Grail LLVM | where the difference is |
 |---|---|---|---|---|
 | (a) three `i64` | 9 | 22 | 15 | the marker (counter in, counter out plus one load; no locked instruction since the asymmetric-fence marker) |
-| (b) `byval` 16-byte record | 8 | 27 | 14.5 | the marker, and the record's fields written to frame words before they are loaded into registers (2026-12-13; was 293/190 while records were boxed) |
-| (b) `byval` {f64, i64} | 13 | 32 | 15.5 | same |
-| (b) `byval` 24-byte record (memory) | 15 | 40 | 22.5 | the marker, and the copy into the outgoing stack area |
 | (b) record result in rax:rdx | 9 | 35 | 21.5 | the marker, and the result stored to frame words and read back |
 | (c) `f64` arguments and result | 6 | 25 | 15 | the marker |
 | (c) `f32` | 8 | 27 | 13 | the marker |
@@ -1052,7 +1049,6 @@ Rejections are part of the normal native corpus (`tests/native-cases.json`):
 `ffi-reject-arity`, `ffi-reject-duplicate`, `ffi-reject-handle-out-slot`,
 `ffi-reject-handle-null-seed`, `ffi-reject-out-shared-borrow`, `ffi-reject-out-scalar`,
 `ffi-reject-out-callback`, `ffi-reject-out-cfn`, `ffi-reject-out-double-borrow`,
-`ffi-reject-byval-plain-record`, `ffi-reject-byval-scalar`, `ffi-reject-byval-callback`,
 `ffin-reject-c-definition-slice`, `ffin-reject-c-definition-slice-mut`,
 `ffin-reject-c-definition-slice-result`, `handle-reject-arithmetic`,
 `ffi-reject-handle-construction`,

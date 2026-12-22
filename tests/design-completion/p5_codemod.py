@@ -486,8 +486,16 @@ def migrate_grail(src: str, extra_types: set = None, is_expr_fragment: bool = Fa
         eb = enclosing_brace[atom_start_si]
         eb_kind = brace_kind.get(eb, "top") if eb != -1 else "top"
 
-        # Top-level or inside struct/enum/interface/impl-header
+        # Top-level or inside struct/enum/interface/impl-header (except struct field default expr after `=`)
         if eb_kind == "type_decl":
+            q = atom_start_si - 1
+            while q > eb:
+                qt = st(q)[1]
+                if qt == "=":
+                    return False
+                if qt in (",", ";", "{", ":"):
+                    break
+                q -= 1
             return True
 
         # Check token immediately preceding atom_start_si

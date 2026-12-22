@@ -1304,7 +1304,7 @@ def is_obviously_text_expr(arg_toks: List[Tok], text_vars: Set[str]) -> bool:
     return False
 
 
-def collect_local_types(toks: List[Tok]) -> Tuple[Dict[str, str], Set[str], Set[str], Set[str]]:
+def collect_local_types(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None, fn_ret_str: Optional[Set[str]] = None) -> Tuple[Dict[str, str], Set[str], Set[str], Set[str]]:
     """
     Lightweight per-file / function scan of parameter & typed local annotations to guide:
       - S7: slice vs &str vs owned `.copy()`
@@ -1360,23 +1360,49 @@ def collect_local_types(toks: List[Tok]) -> Tuple[Dict[str, str], Set[str], Set[
                         break
                     j += 1
                 rhs = detok(toks[rhs_s:j]).strip()
+                mcall = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\s*\(', rhs) if rhs.endswith(")") else None
                 if (
                     rhs.startswith("@embed(")
                     or re.search(r'\.bytes\(\)$', rhs)
                     or re.search(r'\.as_slice\(\)$', rhs)
                     or re.search(r'\.trim(?:_start|_end)?\(\)$', rhs)
                     or (rhs.endswith("]") and ".." in rhs and not rhs.endswith(".to_vec()") and not rhs.endswith(".to_string()"))
+                    or (mcall is not None and fn_ret_slice and mcall.group(1) in fn_ret_slice)
                 ):
                     if not (rhs.startswith('"') or rhs.startswith('f"')):
                         slice_vars.add(toks[i].text)
-                elif rhs.startswith('"') or rhs.startswith('f"') or rhs.endswith(".to_string()") or rhs.endswith(".to_text_lossy()"):
+                elif (
+                    rhs.startswith('"')
+                    or rhs.startswith('f"')
+                    or rhs.endswith(".to_string()")
+                    or rhs.endswith(".to_text_lossy()")
+                    or (mcall is not None and fn_ret_str and mcall.group(1) in fn_ret_str)
+                ):
                     str_vars.add(toks[i].text)
+        if toks[i].kind == "IDENT" and toks[i].text == "for":
+            v1 = next_sig(toks, i + 1)
+            if v1 < n and toks[v1].kind == "IDENT":
+                in_k = next_sig(toks, v1 + 1)
+                if in_k < n and toks[in_k].text == "in":
+                    # Scan iterable expression up to `{`
+                    it_s = next_sig(toks, in_k + 1)
+                    it_e = it_s
+                    while it_e < n and toks[it_e].text != "{":
+                        it_e += 1
+                    it_txt = detok(toks[it_s:it_e]).strip()
+                    if re.search(r'\.(?:split_whitespace|split|lines|chunks|windows)\s*\(', it_txt):
+                        # If receiver is a known str var, element is &str; otherwise &[u8] slice!
+                        mrecv = re.match(r'^([A-Za-z_][A-Za-z0-9_]*)\.', it_txt)
+                        if mrecv and mrecv.group(1) in str_vars and ".bytes()" not in it_txt:
+                            str_vars.add(toks[v1].text)
+                        else:
+                            slice_vars.add(toks[v1].text)
         i += 1
     return var_types, slice_vars, str_vars, mut_ref_vars
 
 
 
-def collect_fn_scopes(toks: List[Tok]) -> List[Tuple[int, int, Dict[str, str], Set[str], Set[str]]]:
+def collect_fn_scopes(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None, fn_ret_str: Optional[Set[str]] = None) -> List[Tuple[int, int, Dict[str, str], Set[str], Set[str]]]:
     """Per-function (body_start, body_end, var_types, slice_vars, str_vars) scopes."""
     scopes: List[Tuple[int, int, Dict[str, str], Set[str], Set[str]]] = []
     n = len(toks)
@@ -1399,7 +1425,7 @@ def collect_fn_scopes(toks: List[Tok]) -> List[Tuple[int, int, Dict[str, str], S
                     if bi < n and toks[bi].text == "{":
                         be = find_matching(toks, bi, "{", "}")
                         if be != -1:
-                            vt, sv, stv, _ = collect_local_types(toks[lp:be + 1])
+                            vt, sv, stv, _ = collect_local_types(toks[lp:be + 1], fn_ret_slice, fn_ret_str)
                             scopes.append((bi, be, vt, sv, stv))
         fi += 1
     return scopes
@@ -1478,15 +1504,26 @@ def pass_s7_copy_text(toks: List[Tok]) -> List[Tok]:
       .text() -> .to_string()
       .copy() -> .to_vec() on slices/subslice/b"...", .bytes().to_vec() on &str/"...", .clone() on owned values.
     """
-    # Track per-function local annotations accurately by walking function scopes!
-    g_var_types, g_slice_vars, g_str_vars, _ = collect_local_types(toks)
-    fn_scopes = collect_fn_scopes(toks)
+    # Fast early exit when file has no `.copy()` or `.text()` call.
+    if not any(t.kind == "IDENT" and t.text in ("copy", "text") for t in toks):
+        return toks
     str_fields: Set[str] = set()
+    fn_ret_slice: Set[str] = set()
+    fn_ret_str: Set[str] = set()
     _full_src_s7 = detok(toks)
     for _fm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:string|&(?:[a-z]+\s+)?str)\b", _full_src_s7):
         str_fields.add(_fm.group(1))
     for _cm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\.is_char_boundary\s*\(", _full_src_s7):
         str_fields.add(_cm.group(1))
+    for _rm in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*->\s*&(?:[a-z]+\s+)?(?:mut\s+)?(\[|str\b)", _full_src_s7):
+        if _rm.group(2) == "[":
+            fn_ret_slice.add(_rm.group(1))
+        else:
+            fn_ret_str.add(_rm.group(1))
+    has_user_fn_text = bool(re.search(r"\bfn\s+text\s*[(<]", _full_src_s7))
+    # Track per-function local annotations accurately by walking function scopes!
+    g_var_types, g_slice_vars, g_str_vars, _ = collect_local_types(toks, fn_ret_slice, fn_ret_str)
+    fn_scopes = collect_fn_scopes(toks, fn_ret_slice, fn_ret_str)
     user_text_types: Set[str] = set()
     user_copy_types: Set[str] = set()
     for ki in range(len(toks)):
@@ -1512,13 +1549,13 @@ def pass_s7_copy_text(toks: List[Tok]) -> List[Tok]:
     n = len(toks)
     while i < n:
         if toks[i].text == ".":
-            var_types, slice_vars, str_vars = lookup_scope(fn_scopes, i, (g_var_types, g_slice_vars, g_str_vars))
             m = next_sig(toks, i + 1)
             if m < n and toks[m].kind == "IDENT" and toks[m].text in ("copy", "text"):
                 lp = next_sig(toks, m + 1)
                 if lp < n and toks[lp].text == "(":
                     rp = next_sig(toks, lp + 1)
                     if rp < n and toks[rp].text == ")":
+                        var_types, slice_vars, str_vars = lookup_scope(fn_scopes, i, (g_var_types, g_slice_vars, g_str_vars))
                         if toks[m].text == "copy":
                             # Check for `.copy().text()`
                             d2 = next_sig(toks, rp + 1)
@@ -1617,8 +1654,10 @@ def pass_s7_copy_text(toks: List[Tok]) -> List[Tok]:
                                     if lp_r > 0:
                                         fn_idx = prev_sig(out, lp_r - 1)
                                         if fn_idx >= 0 and out[fn_idx].kind == "IDENT":
-                                            if out[fn_idx].text in ("bytes", "as_slice", "as_bytes", "as_mut_slice", "embed", "trim", "trim_start", "trim_end", "view", "path"):
+                                            if out[fn_idx].text in ("bytes", "as_slice", "as_bytes", "as_mut_slice", "embed", "trim", "trim_start", "trim_end", "view", "path") or out[fn_idx].text in fn_ret_slice:
                                                 repl_method = "to_vec"
+                                            elif out[fn_idx].text in fn_ret_str:
+                                                repl_method = "bytes().to_vec"
                                 elif pt.kind == "IDENT":
                                     # Check it's a bare local (not `obj.field`!)
                                     before_id = prev_sig(out, p - 1)
@@ -1640,18 +1679,13 @@ def pass_s7_copy_text(toks: List[Tok]) -> List[Tok]:
                             p_rec = prev_sig(out, len(out) - 1)
                             d_next = next_sig(toks, rp + 1)
                             m_next = next_sig(toks, d_next + 1) if (d_next < n and toks[d_next].text == ".") else -1
-                            has_user_fn_text = any(
-                                toks[k].kind == "IDENT" and toks[k].text == "fn"
-                                and next_sig(toks, k + 1) < n and toks[next_sig(toks, k + 1)].text == "text"
-                                for k in range(n)
-                            )
                             rec_is_user_text_struct = False
                             if p_rec >= 0 and out[p_rec].kind == "IDENT" and user_text_types:
                                 rty = var_types.get(out[p_rec].text, "")
                                 if any(ut in rty for ut in user_text_types):
                                     rec_is_user_text_struct = True
                                 elif out[p_rec].text not in slice_vars and out[p_rec].text not in str_vars and rty == "":
-                                    if re.search(rf'\b{re.escape(out[p_rec].text)}\s*:=[^;]*\b(?:{"|".join(re.escape(u) for u in user_text_types)})\b', detok(toks)):
+                                    if re.search(rf'\b{re.escape(out[p_rec].text)}\s*:=[^;]*\b(?:{"|".join(re.escape(u) for u in user_text_types)})\b', _full_src_s7):
                                         rec_is_user_text_struct = True
                             is_user_text_method = (
                                 (p_rec >= 0 and out[p_rec].text == "self" and has_user_fn_text)
@@ -1686,7 +1720,7 @@ def pass_s7_copy_text(toks: List[Tok]) -> List[Tok]:
                                         base_i = prev_sig(out, lb - 1)
                                         if base_i >= 0 and out[base_i].kind == "IDENT":
                                             bn = out[base_i].text
-                                            if bn in str_vars or bn in str_fields:
+                                            if bn not in slice_vars and (bn in str_vars or bn in str_fields):
                                                 is_text_rec = True
                             out.append(Tok("PUNCT", "."))
                             out.append(Tok("IDENT", "to_string" if is_text_rec else "to_text_lossy"))
@@ -2091,22 +2125,46 @@ def main():
             files.append(path)
 
     changed_count = 0
-    for f in files:
-        orig = f.read_text()
-        conv = migrate_source(orig, compiler_mode=args.compiler_mode, skip_s5=args.skip_s5)
-        if conv != orig:
-            changed_count += 1
-            if args.dry_run:
-                print(f"WOULD CHANGE: {f}")
-                if args.diff:
-                    import difflib
-                    diff = list(difflib.unified_diff(orig.splitlines(), conv.splitlines(), fromfile=str(f), tofile=str(f), lineterm=""))
-                    for line in diff[:80]:
-                        print(" ", line)
-            else:
-                f.write_text(conv)
-                print(f"CHANGED: {f}")
+    if not args.dry_run and len(files) > 16:
+        import os
+        from concurrent.futures import ProcessPoolExecutor
+        global _mp2_worker_args
+        _mp2_worker_args = (args.compiler_mode, args.skip_s5)
+        with ProcessPoolExecutor(max_workers=min(12, os.cpu_count() or 4)) as ex:
+            for f, did_change in ex.map(_mp2_convert_one, files):
+                if did_change:
+                    changed_count += 1
+                    print(f"CHANGED: {f}")
+    else:
+        for f in files:
+            orig = f.read_text()
+            conv = migrate_source(orig, compiler_mode=args.compiler_mode, skip_s5=args.skip_s5)
+            if conv != orig:
+                changed_count += 1
+                if args.dry_run:
+                    print(f"WOULD CHANGE: {f}")
+                    if args.diff:
+                        import difflib
+                        diff = list(difflib.unified_diff(orig.splitlines(), conv.splitlines(), fromfile=str(f), tofile=str(f), lineterm=""))
+                        for line in diff[:80]:
+                            print(" ", line)
+                else:
+                    f.write_text(conv)
+                    print(f"CHANGED: {f}")
     print(f"Processed {len(files)} file(s), changed {changed_count}.")
+
+
+_mp2_worker_args = (False, False)
+
+
+def _mp2_convert_one(f: Path) -> Tuple[Path, bool]:
+    compiler_mode, skip_s5 = _mp2_worker_args
+    orig = f.read_text()
+    conv = migrate_source(orig, compiler_mode=compiler_mode, skip_s5=skip_s5)
+    if conv != orig:
+        f.write_text(conv)
+        return (f, True)
+    return (f, False)
 
 
 if __name__ == "__main__":

@@ -6,9 +6,9 @@ Grail measures language completeness by compiling and running feature-pair compo
 through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Rule 7 and
 [Design Completion Plan](design/design-completion.md) Gate 1).
 
-- **Recorded baseline:** **1397 / 1675 (83.4%)** cells passing
+- **Recorded baseline:** **1399 / 1675 (83.5%)** cells passing
 - **Compiler crashes / ICEs:** **0** (distinct causes: [object Object])
-- **Remaining planned cells:** 278
+- **Remaining planned cells:** 276
 
 ## Summary by Table
 
@@ -18,7 +18,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 | `t02_variants_x_ops` | Enum Variants x Operations | Phase 3 | Rule 7 | 134/166 | 32 | 0 | 80.7% |
 | `t03_conversions_x_positions` | Automatic Conversions x Positions | Phase 1 | Rule 2 / Rule 7 | 170/170 | 0 | 0 | 100.0% |
 | `t04_captures_x_nesting_x_consumers` | Captures x Nesting x Consumers | Phase 6 | Rule 6 | 60/76 | 16 | 0 | 78.9% |
-| `t05_effects_x_call_routes` | Checked Effects x Call Routes | Phase 4 | Rule 4 | 68/74 | 6 | 0 | 91.9% |
+| `t05_effects_x_call_routes` | Checked Effects x Call Routes | Phase 4 | Rule 4 | 70/74 | 4 | 0 | 94.6% |
 | `t06_contracts_x_call_routes` | Contracts x Call Routes | Phase 7 | Rule 11 | 28/37 | 9 | 0 | 75.7% |
 | `t07_generics_x_ops_bounds_dyn` | Generics x Operators, Bounds & dyn | Phase 4 | Rule 7 | 85/212 | 127 | 0 | 40.1% |
 | `t08_containers_x_elements` | Containers x Element Kinds | Phase 5 | Rule 7 | 76/92 | 16 | 0 | 82.6% |
@@ -35,7 +35,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 - **`t02_variants_x_ops`** (134/166, 32 remaining): `typed_u8_enum_from_u8`, `typed_u8_enum_from_u8_oob`, `typed_enum_atomic`, `multi_field_tuple_variant`, `named_field_struct_variant`, `multi_field_derive_eq_clone`, `v_unit_if_pat`, `v_scalar_if_pat`, … (+24 more)
 - **`t03_conversions_x_positions`**: **170/170 (100% complete)**
 - **`t04_captures_x_nesting_x_consumers`** (60/76, 16 remaining): `captured_value_x_use_linear_FnOnce_generic`, `captured_value_x_use_linear_boxed`, `captured_value_x_use_linear_direct`, `captured_value_x_use_linear_nested_lists`, `captured_value_x_use_linear_nested_no_list`, `captured_value_x_use_linear_pool_job`, `captured_value_x_use_linear_spawn_across`, `captured_value_x_use_linear_thread`, … (+8 more)
-- **`t05_effects_x_call_routes`** (68/74, 6 remaining): `ef__no_alloc_promise_on_interface_good`, `ef__no_block_promise_on_interface_good`, `ef__no_host_promise_on_interface_good`, `ef__no_panic_promise_on_interface_good`, `interface_method_no_alloc_dyn_good`, `interface_method_no_alloc_impl_bad`
+- **`t05_effects_x_call_routes`** (70/74, 4 remaining): `ef__no_alloc_promise_on_interface_good`, `ef__no_block_promise_on_interface_good`, `ef__no_host_promise_on_interface_good`, `ef__no_panic_promise_on_interface_good`
 - **`t06_contracts_x_call_routes`** (28/37, 9 remaining): `strict_impl_method`, `struct_len_predicate_allows_elem_write`, `battery_pv_arr256`, `battery_pv_byteidx`, `battery_pv_grid`, `battery_pv_half`, `battery_pv_half0`, `battery_pv_isempty`, … (+1 more)
 - **`t07_generics_x_ops_bounds_dyn`** (85/212, 127 remaining): `copy_bound_fn`, `copy_bound_struct`, `ord_operator_slice_elements`, `eq_operator_slice_elements`, `generic_to_boxed_dyn`, `generic_int_lit_negative`, `gcmp_eq_u64_ref`, `gcmp_eq_u64_deref`, … (+119 more)
 - **`t08_containers_x_elements`** (76/92, 16 remaining): `chk_array_dyn`, `chk_array_linear_consume`, `containers_x_element_kind_borrow_u64___1_T`, `containers_x_element_kind_borrow_u64___T`, `containers_x_element_kind_boxed_dyn__1_T`, `containers_x_element_kind_boxed_fn__1_T`, `containers_x_element_kind_boxed_fn__T`, `containers_x_element_kind_linear__1_T`, … (+8 more)
