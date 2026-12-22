@@ -116,5 +116,10 @@ distinct types, interfaces, constants, statics, and `impl` blocks) emit `warning
 use site outside another `$deprecated` declaration, including across separately compiled modules
 (`.iface` files). Run `grail explain W0001` for details.
 
+Unused `use` imports emit `warning[W0004]` (run `grail explain W0004` for details). Because
+standard-library methods on built-in types (`.trim()`, `.sort()`, `.iter()`, `.clone()`,
+`x.sin()`, etc.) resolve from the receiver's type without an import, redundant stdlib `use`
+lines that are only there for built-in methods are flagged with `W0004`.
+
 Pass `--deny-warnings` to `grail build` / `grail check` (or set `GRAIL_DENY_WARNINGS=1`) to turn
 warnings into a non-zero exit in CI.

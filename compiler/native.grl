@@ -361,6 +361,15 @@ struct Closure {
     task_body: u64,
     mut_mask: u64
 }
+struct UseSite {
+    file: u64,
+    pos: u64,
+    from_mod: []u8,
+    target_mod: []u8,
+    local: []u8,
+    is_item: u64,
+    used: u64
+}
 struct ImplParams {
     decl: u64,
     rnames: [][]u8,
@@ -1747,6 +1756,10 @@ struct C {
     deny_warnings: u64,
     warning_count: u64,
     reported_warnings: [][]u8,
+    use_sites: []UseSite,
+    auto_std_mods: [][]u8,
+    need_std_path: []u8,
+    par_ran: u64,
     dep_pending: u64,
     dep_pending_note: []u8,
     in_deprecated: u64,
@@ -12753,6 +12766,21 @@ fn fail_in_file(c: &mut C, file: u64, pos: u64, msg: &[u8]) {
     fail(&mut c, msg);
     return;
 }
+fn warn_in_file(c: &mut C, file: u64, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
+    saved_file := c.file;
+    saved_pos := c.pos;
+    if c.file != file {
+        load_file(&mut c, file);
+        c.file = file;
+    }
+    warn_at(&mut c, pos, code, msg, help);
+    if c.file != saved_file {
+        load_file(&mut c, saved_file);
+        c.file = saved_file;
+    }
+    c.pos = saved_pos;
+    return;
+}
 // One diagnostic as a JSON object on its own line, appended to the listener's file
 // (`--diagnostics-json FILE`). The fields come from the diagnostic itself - the position it was
 // built with and the width of the token it points at, the message, and the code `grail explain`
@@ -21711,9 +21739,114 @@ fn extend_mod_path_at(c: &mut C, at: u64, out_next: &mut u64) -> []u8 {
     out_next.* = best_pos;
     return best;
 }
+fn mark_use_module(c: &mut C, target: &[u8]) {
+    here := c.module.copy();
+    for i in c.use_sites.len() {
+        if (c.use_sites[i].is_item == 0) && same(c.use_sites[i].from_mod, here) && same(c.use_sites[i].target_mod, target) {
+            c.use_sites[i].used = 1;
+        }
+    }
+    return;
+}
+fn mark_use_alias(c: &mut C, local: &[u8]) {
+    here := c.module.copy();
+    for i in c.use_sites.len() {
+        if (c.use_sites[i].is_item == 0) && same(c.use_sites[i].from_mod, here) && same(c.use_sites[i].local, local) {
+            c.use_sites[i].used = 1;
+        }
+    }
+    return;
+}
+fn mark_use_local(c: &mut C, local: &[u8]) {
+    here := c.module.copy();
+    for i in c.use_sites.len() {
+        if (c.use_sites[i].is_item != 0) && same(c.use_sites[i].from_mod, here) && same(c.use_sites[i].local, local) {
+            c.use_sites[i].used = 1;
+        }
+    }
+    return;
+}
+fn mark_use_interface(c: &mut C, iface: u64) {
+    if (iface == 0) || (iface > c.interfaces.len()) {
+        return;
+    }
+    ihome := c.interfaces[iface - 1].module.copy();
+    iname := c.interfaces[iface - 1].name.copy();
+    if same(ihome, "clone") || same(ihome, "iter") {
+        return;
+    }
+    mark_use_module(&mut c, ihome);
+    here := c.module.copy();
+    for i in c.use_sites.len() {
+        if (c.use_sites[i].is_item != 0) && same(c.use_sites[i].from_mod, here) && same(c.use_sites[i].target_mod, ihome) {
+            c.use_sites[i].used = 1;
+        }
+    }
+    for i in c.reexports.len() {
+        if same(c.reexports[i].target_mod, ihome) && same(c.reexports[i].target_name, iname) {
+            rmod := c.reexports[i].module.copy();
+            mark_use_module(&mut c, rmod);
+        }
+    }
+    return;
+}
+fn record_use_site(c: &mut C, file: u64, pos: u64, from_mod: &[u8], target_mod: &[u8], local: &[u8], is_item: u64) {
+    if same(local, "_") || same(target_mod, from_mod) {
+        return;
+    }
+    for i in c.use_sites.len() {
+        u := &c.use_sites[i];
+        if (u.file == file) && (u.pos == pos) && same(u.local, local) && (u.is_item == is_item) {
+            return;
+        }
+    }
+    c.use_sites.push(UseSite {
+        file: file,
+        pos: pos,
+        from_mod: copy_bytes(from_mod),
+        target_mod: copy_bytes(target_mod),
+        local: copy_bytes(local),
+        is_item: is_item,
+        used: 0,
+    });
+    return;
+}
+fn warn_unused_uses(c: &mut C) {
+    if (c.raw != 0) || (c.par_me != 0) || (c.par_ran != 0) || (c.fn_hits != 0) || (c.skip_bodies.len() != 0) {
+        return;
+    }
+    for i in c.use_sites.len() {
+        if (c.use_sites[i].used != 0) || (c.use_sites[i].file >= c.mod_base) {
+            continue;
+        }
+        file := c.use_sites[i].file;
+        pos := c.use_sites[i].pos;
+        target := c.use_sites[i].target_mod.copy();
+        local := c.use_sites[i].local.copy();
+        is_item := c.use_sites[i].is_item;
+        mut msg := copy_bytes("unused import `");
+        if is_item != 0 {
+            push_bytes(&mut msg, target);
+            push_bytes(&mut msg, "::");
+            push_bytes(&mut msg, local);
+        } else {
+            push_bytes(&mut msg, local);
+        }
+        push_bytes(&mut msg, "`");
+        mut help := copy_bytes("remove this unused `use` import");
+        if (is_item == 0) && is_s15_std_module(target) {
+            help = copy_bytes("remove this `use` line (methods on built-in types from `");
+            push_bytes(&mut help, target);
+            push_bytes(&mut help, "` work without an import)");
+        }
+        warn_in_file(&mut c, file, pos, "W0004", msg, help);
+    }
+    return;
+}
 fn resolve_mod_name(c: &mut C, name: &[u8]) -> []u8 {
     mapped := resolve_mod_alias(&mut c, name);
     if mapped.len() != 0 {
+        mark_use_alias(&mut c, name);
         return mapped;
     }
     home := map_module(&mut c, name);
@@ -21725,6 +21858,15 @@ fn resolve_mod_name(c: &mut C, name: &[u8]) -> []u8 {
         if (find_decl_internal(&mut c, here, name) == 0) && (find_interface_direct(&c, here, name) == 0)
             && (find_alias_direct(&mut c, here, name) == 0) {
             missing_import(&mut c, name);
+        }
+    }
+    if same(home, "host") {
+        mark_use_module(&mut c, "host");
+    } else if uses_module(&c, c.module, home) && !same(home, c.module) {
+        here := module_copy(&mut c);
+        if (find_decl_internal(&mut c, here, name) == 0) && (find_interface_direct(&c, here, name) == 0)
+            && (find_alias_direct(&mut c, here, name) == 0) {
+            mark_use_module(&mut c, home);
         }
     }
     return home;
@@ -21777,6 +21919,7 @@ fn resolve_import_full(c: &mut C, n: &[u8]) -> ResolvedImport {
     if (id == 0) || (c.imports[id - 1].name.len() == 0) {
         return ResolvedImport { found: 0, module: []u8(), name: []u8() };
     }
+    mark_use_local(&mut c, n);
     return ResolvedImport { found: 1, module: c.imports[id - 1].module.copy(), name: c.imports[id - 1].name.copy() };
 }
 fn resolve_import(c: &mut C, n: &[u8]) -> []u8 {
@@ -33624,6 +33767,10 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         deny_warnings: s.deny_warnings,
         warning_count: 0,
         reported_warnings: [][]u8(),
+        use_sites: []UseSite(),
+        auto_std_mods: [][]u8(),
+        need_std_path: []u8(),
+        par_ran: 0,
         dep_pending: 0,
         dep_pending_note: []u8(),
         in_deprecated: 0,
@@ -34117,6 +34264,7 @@ fn par_fork(c: &mut C, file: u64, off: u64, want: u64) -> u64 {
             unsafe {
                 out_ptr := alloc(ParWorkerOut, 1);
                 out_addr = out_ptr.addr();
+                c.par_ran = 1;
                 arg_ptr := alloc(ParWorkerArg, 1);
                 wc := par_worker_new(&c, k + 1, file, off);
                 arg_ptr.write(ParWorkerArg { c: wc, files: c.par_files, out_addr: out_addr, die: (die && (k == 0)).u64() });
@@ -34154,6 +34302,9 @@ fn par_fork(c: &mut C, file: u64, off: u64, want: u64) -> u64 {
             par_fall_back(&mut c, "a body worker thread could not be started");
         }
         return 0;
+    }
+    if j > 1 {
+        c.par_ran = 1;
     }
     for k in j - 1 {
         pair := host::pipe();
@@ -37118,8 +37269,178 @@ fn module_in_scope(c: &C, home: &[u8]) -> bool {
 // Inherent methods on a named type belong to the type. A library extension of a
 // built-in type belongs to its defining module instead: loading an interface because
 // a dependency needs it does not silently extend every caller's vocabulary.
+fn is_s15_std_module(home: &[u8]) -> bool {
+    return same(home, "strings") || same(home, "vecs") || same(home, "iter")
+        || same(home, "math") || same(home, "bytes") || same(home, "clone")
+        || same(home, "default") || same(home, "sync");
+}
+fn is_s15_builtin_clone_ty(c: &mut C, ty: u64) -> bool {
+    k := ty_kind(&mut c, ty);
+    if (k == 1) || (k == 3) || (k == 4) || (k == 6) || (k == 18) || (k == 19) || (k == 21) || (k == 22) || (k == 32) || (k == 38) {
+        return true;
+    }
+    if (k == 8) && (is_option_storage(&mut c, ty) || is_result_union(&mut c, ty) || same(c.decls[type_decl(&c, ty)].module, ".tuple")) {
+        return true;
+    }
+    return false;
+}
+fn is_s15_math_method(name: &[u8]) -> bool {
+    return same(name, "sin") || same(name, "cos") || same(name, "tan")
+        || same(name, "asin") || same(name, "acos") || same(name, "atan") || same(name, "atan2")
+        || same(name, "exp") || same(name, "exp2") || same(name, "exp_m1")
+        || same(name, "ln") || same(name, "ln_1p") || same(name, "log2") || same(name, "log10")
+        || same(name, "pow") || same(name, "powi") || same(name, "hypot")
+        || same(name, "tanh") || same(name, "fmod");
+}
+fn is_s15_strings_str_method(name: &[u8]) -> bool {
+    return same(name, "find") || same(name, "split") || same(name, "split_owned")
+        || same(name, "lines") || same(name, "split_whitespace")
+        || same(name, "trim") || same(name, "trim_start") || same(name, "trim_end")
+        || same(name, "strip_prefix") || same(name, "strip_suffix")
+        || same(name, "to_ascii_upper") || same(name, "to_ascii_lower")
+        || same(name, "to_str") || same(name, "parse_u64") || same(name, "parse_f64") || same(name, "parse_i64")
+        || same(name, "chars") || same(name, "is_utf8") || same(name, "utf8_error")
+        || same(name, "char_count") || same(name, "is_char_boundary") || same(name, "slice_chars")
+        || same(name, "char_indices") || same(name, "to_text_lossy") || same(name, "split_byte")
+        || same(name, "chunks") || same(name, "windows");
+}
+fn is_s15_bytes_method(name: &[u8]) -> bool {
+    return same(name, "find_byte") || same(name, "load_u64") || same(name, "data_addr");
+}
+fn is_s15_iter_method(name: &[u8]) -> bool {
+    return same(name, "iter") || same(name, "iter_mut") || same(name, "into_iter");
+}
+fn is_s15_vecs_method(name: &[u8]) -> bool {
+    return same(name, "try_reserve") || same(name, "push_within")
+        || same(name, "min_by_key") || same(name, "max_by_key")
+        || same(name, "sort_by") || same(name, "sort_by_key")
+        || same(name, "contains") || same(name, "dedup")
+        || same(name, "sort") || same(name, "is_sorted")
+        || same(name, "min") || same(name, "max") || same(name, "min_index") || same(name, "max_index")
+        || same(name, "binary_search") || same(name, "insert_sorted");
+}
+fn is_s15_sync_mutex_method(name: &[u8]) -> bool {
+    return same(name, "lock") || same(name, "try_lock") || same(name, "recover")
+        || same(name, "lock_until") || same(name, "is_poisoned");
+}
+// S15: receiver-type-driven lookup of stdlib methods on built-in types (never scans source text).
+// `pool` (par_map, etc.) is intentionally excluded and stays an explicit `use pool;`.
+fn std_builtin_method_module(c: &mut C, xty: u64, name: &[u8]) -> []u8 {
+    k := ty_kind(&mut c, xty);
+    if same(name, "clone") && is_s15_builtin_clone_ty(&mut c, xty) {
+        return copy_bytes("clone");
+    }
+    if (k == 21) && is_s15_math_method(name) {
+        return copy_bytes("math");
+    }
+    if is_str(&mut c, xty) || (k == 4) {
+        if is_s15_strings_str_method(name) {
+            return copy_bytes("strings");
+        }
+        if is_s15_bytes_method(name) {
+            return copy_bytes("bytes");
+        }
+        return []u8();
+    }
+    if (k == 3) || ((k == 5) && !is_str(&mut c, xty)) {
+        if (k == 3) && same(name, "decode_utf8") {
+            return copy_bytes("strings");
+        }
+        if (k == 3) && same(name, "copy_back") {
+            return copy_bytes("bytes");
+        }
+        if is_s15_strings_str_method(name) || same(name, "to_string") {
+            return copy_bytes("strings");
+        }
+        if is_s15_bytes_method(name) {
+            return copy_bytes("bytes");
+        }
+        if is_s15_iter_method(name) {
+            return copy_bytes("iter");
+        }
+        if is_s15_vecs_method(name) {
+            return copy_bytes("vecs");
+        }
+        return []u8();
+    }
+    if (k == 6) || (k == 27) {
+        elem := ty_arg(&mut c, xty);
+        ek := ty_kind(&mut c, elem);
+        if (k == 6) && same(name, "join") && ((ek == 4) || (ek == 3) || (ek == 5)) {
+            return copy_bytes("strings");
+        }
+        if (k == 6) && (ek == 1) && same(name, "sum") {
+            return copy_bytes("vecs");
+        }
+        if is_s15_iter_method(name) {
+            return copy_bytes("iter");
+        }
+        if is_s15_vecs_method(name) {
+            return copy_bytes("vecs");
+        }
+        return []u8();
+    }
+    if (k == 8) && is_option_storage(&mut c, xty) && same(name, "unwrap_or_default") {
+        return copy_bytes("default");
+    }
+    if (k == 13) && is_s15_sync_mutex_method(name) {
+        return copy_bytes("sync");
+    }
+    return []u8();
+}
+fn has_auto_std(c: &C, name: &[u8]) -> bool {
+    for i in c.auto_std_mods.len() {
+        if same(c.auto_std_mods[i], name) {
+            return true;
+        }
+    }
+    return false;
+}
+fn maybe_request_auto_std(c: &mut C, std_mod: &[u8]) {
+    if (std_mod.len() == 0) || (c.raw != 0) || (c.validating != 0) || (c.tolerant != 0) {
+        return;
+    }
+    if same(c.module, std_mod) || mod_known(&c, std_mod) || mod_from_iface(&c, std_mod) || has_auto_std(&c, std_mod) {
+        return;
+    }
+    if c.auto_std_mods.len() >= 12 {
+        return;
+    }
+    if c.par_me != 0 {
+        if c.par_thr != 0 {
+            assert(false);
+        }
+        host::exit(79);
+    }
+    if c.need_std_path.len() != 0 {
+        mut out := copy_bytes(std_mod);
+        out.push(10);
+        host::write_file(c.need_std_path, out);
+        host::exit(79);
+    }
+    mut found := mod_find_std(&c, std_mod);
+    if found.len() == 0 {
+        found = mod_find(&c, std_mod);
+    }
+    if found.len() == 0 {
+        return;
+    }
+    mut argv := [][]u8();
+    argv.push(host::exe_path());
+    argv.push(copy_bytes("--auto-std"));
+    argv.push(copy_bytes(std_mod));
+    argc := host::argc();
+    mut ai: u64 = 1;
+    while ai < argc {
+        argv.push(host::arg(ai));
+        ai += 1;
+    }
+    rc := host::command(argv);
+    host::exit(rc);
+    return;
+}
 fn inherent_in_scope(c: &mut C, key: u64, method: u64) -> bool {
-    if module_in_scope(&c, c.funcs[method - 1].home) {
+    if module_in_scope(&c, c.funcs[method - 1].home) || is_s15_std_module(c.funcs[method - 1].home) {
         return true;
     }
     owner := inherent_owner_type(&mut c, key);
@@ -43144,7 +43465,7 @@ fn lazy_vector_hint(c: &mut C, ty: u64, name: &[u8]) {
     push_bytes(&mut help, name);
     push_bytes(&mut help, "` is a lazy `iter::Iterator` method: write `");
     push_bytes(&mut help, example);
-    push_bytes(&mut help, "` with `use iter;`");
+    push_bytes(&mut help, "`");
     if (k == 3) || (k == 6) {
         push_bytes(&mut help, " (or `v.into_iter()` to move owned elements)");
     }
@@ -43279,7 +43600,7 @@ fn unlinked_std_method(c: &mut C, ty: u64, name: &[u8]) -> []u8 {
                 continue;
             }
             module := copy_bytes(entry[0.. n - 4]);
-            if module_in_scope(&c, module) {
+            if module_in_scope(&c, module) || is_s15_std_module(module) {
                 continue;
             }
             mut path := dir.copy();
@@ -43602,6 +43923,23 @@ fn resolve_modules(c: &mut C, offset: u64) {
             }
         }
     }
+    for ai in c.auto_std_mods.len() {
+        aname := c.auto_std_mods[ai].copy();
+        if !mod_known(&c, aname) && !mod_from_iface(&c, aname) {
+            mut found := mod_find_std(&c, aname);
+            if found.len() == 0 {
+                found = mod_find(&c, aname);
+            }
+            if found.len() != 0 {
+                c.mod_names.push(aname.copy());
+                c.mod_file_names.push(aname.copy());
+                c.mod_files.push(found.copy());
+                queue.push(found);
+                queue_text.push([]u8());
+                queue_fidx.push(c.mod_files.len());
+            }
+        }
+    }
     mut k := 0;
     while k < queue.len() {
         file := queue[k].copy();
@@ -43881,7 +44219,7 @@ fn interface_in_scope(c: &mut C, iface: u64) -> bool {
     here := module_copy(&mut c);
     home := c.interfaces[iface - 1].module.copy();
     iname := c.interfaces[iface - 1].name.copy();
-    if same(here, home) {
+    if same(here, home) || same(home, "clone") || same(home, "iter") {
         return true;
     }
     if dr_generated(&c) {
@@ -44010,6 +44348,7 @@ fn join_mod_segs(segs: &[][]u8, count: u64) -> []u8 {
 }
 fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
     here := module_copy(&mut c);
+    use_pos := c.pos;
     mut segs := [][]u8[ident(&mut c)];
     mut has_group := false;
     while eat(&mut c, "::") {
@@ -44036,10 +44375,12 @@ fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
         }
         mut count: u64 = 0;
         while !eat(&mut c, "}") {
+            item_pos := c.pos;
             item := ident(&mut c);
             count += 1;
             if same(item, "self") {
                 if eat(&mut c, "as") {
+                    alias_pos := c.pos;
                     alias := ident(&mut c);
                     if vis != 0 {
                         fail(&mut c, "`pub use module::{self as alias};` is not supported");
@@ -44047,10 +44388,19 @@ fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
                     if pass != 3 {
                         add_import(&mut c, here, alias, m, "");
                     }
+                    if (pass == 1) && (vis == 0) && (c.raw == 0) {
+                        record_use_site(&mut c, c.file, alias_pos, here, m, alias, 0);
+                    }
                 } else if vis != 0 {
                     fail(&mut c, "`pub use module::{self};` cannot re-export a module");
-                } else if (segs.len() > 1) && (pass != 3) {
-                    add_import(&mut c, here, segs[segs.len() - 1], m, "");
+                } else {
+                    if (segs.len() > 1) && (pass != 3) {
+                        add_import(&mut c, here, segs[segs.len() - 1], m, "");
+                    }
+                    if (pass == 1) && (vis == 0) && (c.raw == 0) {
+                        local_m := if segs.len() > 1 { segs[segs.len() - 1].copy() } else { m.copy() };
+                        record_use_site(&mut c, c.file, item_pos, here, m, local_m, 0);
+                    }
                 }
             } else {
                 mut local := item.copy();
@@ -44061,6 +44411,9 @@ fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
                     add_import(&mut c, here, local, m, item);
                 } else {
                     validate_binding(&mut c, local, m, item, vis);
+                }
+                if (pass == 1) && (vis == 0) && (c.raw == 0) {
+                    record_use_site(&mut c, c.file, item_pos, here, m, local, 1);
                 }
                 if (vis != 0) && (pass == 1) {
                     add_reexport(&mut c, here, local, m, item, vis);
@@ -44098,12 +44451,16 @@ fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
             }
         }
         if eat(&mut c, "as") {
+            alias_pos := c.pos;
             alias := ident(&mut c);
             if vis != 0 {
                 fail(&mut c, "`pub use module as alias;` is not supported; re-export items with `pub use module::{Item, ...};`");
             }
             if pass != 3 {
                 add_import(&mut c, here, alias, m, "");
+            }
+            if (pass == 1) && (vis == 0) && (c.raw == 0) {
+                record_use_site(&mut c, c.file, alias_pos, here, m, alias, 0);
             }
             expect(&mut c, ";");
             return;
@@ -44113,6 +44470,10 @@ fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
         }
         if (segs.len() > 1) && (pass != 3) {
             add_import(&mut c, here, segs[segs.len() - 1], m, "");
+        }
+        if (pass == 1) && (vis == 0) && (c.raw == 0) {
+            local_m := if segs.len() > 1 { segs[segs.len() - 1].copy() } else { m.copy() };
+            record_use_site(&mut c, c.file, use_pos, here, m, local_m, 0);
         }
         expect(&mut c, ";");
         return;
@@ -44134,6 +44495,9 @@ fn parse_use_item(c: &mut C, pass: u64, vis: u64) {
     }
     if (vis != 0) && (pass == 1) {
         add_reexport(&mut c, here, local, m, n, vis);
+    }
+    if (pass == 1) && (vis == 0) && (c.raw == 0) {
+        record_use_site(&mut c, c.file, use_pos, here, m, local, 1);
     }
     expect(&mut c, ";");
     return;
@@ -74605,6 +74969,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                     }
                 }
                 if b_method != 0 {
+                    mark_use_interface(&mut c, c.implementations[b_picked - 1].contract);
                     first := c.funcs[b_method - 1].first;
                     if c.funcs[b_method - 1].count == 0 {
                         fail(&mut c, "associated function called as a method (use Interface::name)");
@@ -74812,16 +75177,34 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 written = true;
             }
         }
+        if (method == 0) && !written && (c.raw == 0) && written_named(&mut c, xty) {
+            std_mod := std_builtin_method_module(&mut c, xty, name);
+            if std_mod.len() != 0 {
+                maybe_request_auto_std(&mut c, std_mod);
+            }
+        }
         // Otherwise an interface method implemented for this type: value.less(other).
         if (method == 0) && !written {
             mut found := 0;
+            mut picked_iface := 0;
             for i in c.implementations.len() {
                 fits := impl_match(&mut c, i + 1, xty).0;
                 if fits {
                     candidate := private_module(".impl_", i + 1);
                     m2 := find_func(&mut c, candidate, name);
                     if m2 != 0 {
+                        ic := c.implementations[i].contract;
                         if found != 0 {
+                            prev_clone := same(c.interfaces[picked_iface - 1].module, "clone");
+                            cur_clone := same(c.interfaces[ic - 1].module, "clone");
+                            if same(name, "clone") && written_named(&mut c, xty) && (prev_clone != cur_clone) {
+                                if cur_clone {
+                                    owner = candidate;
+                                    method = m2;
+                                    picked_iface = ic;
+                                }
+                                continue;
+                            }
                             fail(
                                 &mut c,
                                 "ambiguous method: several interfaces define it (use Interface::method)"
@@ -74830,8 +75213,12 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                         found = 1;
                         owner = candidate;
                         method = m2;
+                        picked_iface = ic;
                     }
                 }
+            }
+            if picked_iface != 0 {
+                mark_use_interface(&mut c, picked_iface);
             }
         }
         if method != 0 {
@@ -75134,7 +75521,17 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             method = inherent_method_for(&mut c, slice_type_of(&mut c, xty), name);
             whole = method != 0;
         }
+        if (method == 0) && (c.raw == 0) {
+            std_mod := std_builtin_method_module(&mut c, xty, name);
+            if std_mod.len() != 0 {
+                maybe_request_auto_std(&mut c, std_mod);
+            }
+        }
         if method != 0 {
+            mhome := c.funcs[method - 1].home.copy();
+            if !is_s15_std_module(mhome) {
+                mark_use_module(&mut c, mhome);
+            }
             owner := c.funcs[method - 1].module.copy();
             first := c.funcs[method - 1].first;
             count := c.funcs[method - 1].count;
@@ -75258,6 +75655,17 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 m2 := find_func(&mut c, candidate, name);
                 if m2 != 0 {
                     if method != 0 {
+                        prev_c := c.implementations[picked - 1].contract;
+                        prev_clone := same(c.interfaces[prev_c - 1].module, "clone");
+                        cur_clone := same(c.interfaces[contract - 1].module, "clone");
+                        if same(name, "clone") && is_s15_builtin_clone_ty(&mut c, concrete) && (prev_clone != cur_clone) {
+                            if cur_clone {
+                                owner = candidate;
+                                method = m2;
+                                picked = i + 1;
+                            }
+                            continue;
+                        }
                         fail(&mut c, "ambiguous method: several interfaces define it (use Interface::method)");
                     }
                     owner = candidate;
@@ -75267,6 +75675,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             }
         }
         if method != 0 {
+            mark_use_interface(&mut c, c.implementations[picked - 1].contract);
             first := c.funcs[method - 1].first;
             if c.funcs[method - 1].count == 0 {
                 fail(&mut c, "associated function called as a method (use Interface::name)");
@@ -75750,11 +76159,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 fail(&mut c, "text is not a slice of elements");
             }
         }
-        if same(name, "chars") && byte_sequence_value(&mut c, inty) {
-            diag_help(&mut c, "add `use strings;`: `s.chars()` is its lazy iterator over the code points");
-        } else {
-            hint_unlinked_method(&mut c, xty, name);
-        }
+        hint_unlinked_method(&mut c, xty, name);
         recv := source_type_name(&mut c, xty);
         mut msg := copy_bytes("`");
         push_bytes(&mut msg, recv);
@@ -99971,6 +100376,10 @@ pub fn main() -> u64 {
         deny_warnings: 0,
         warning_count: 0,
         reported_warnings: [][]u8(),
+        use_sites: []UseSite(),
+        auto_std_mods: [][]u8(),
+        need_std_path: []u8(),
+        par_ran: 0,
         dep_pending: 0,
         dep_pending_note: []u8(),
         in_deprecated: 0,
@@ -100906,6 +101315,18 @@ pub fn main() -> u64 {
             sdir := host::arg(offset + 2);
             c.std_roots.push(sdir.copy());
             mod_add_root(&mut c, sdir);
+            offset += 2;
+        } else if same(option, "--auto-std") {
+            if argc < offset + 3 {
+                fail_option(&mut c, "--auto-std needs a module name");
+            }
+            c.auto_std_mods.push(host::arg(offset + 2));
+            offset += 2;
+        } else if same(option, "--need-std") {
+            if argc < offset + 3 {
+                fail_option(&mut c, "--need-std needs a path");
+            }
+            c.need_std_path = host::arg(offset + 2);
             offset += 2;
         } else if same(option, "--print-inputs") {
             // Internal, for the driver: write the inputs this run would read - the command line's
@@ -101893,6 +102314,7 @@ pub fn main() -> u64 {
         host::print(line);
     }
     fn_pack_flush(&mut c);
+    warn_unused_uses(&mut c);
     jobs::phase("front-end-done");
     if same(host::env("GRAIL_DENY_WARNINGS"), "1") {
         c.deny_warnings = 1;

@@ -1321,7 +1321,7 @@ const fast = ['--interval', '40', '--debounce', '60'];
   const whole = build('loud.grl', ['--whole-program']);
   assert.equal(per.status, 1, 'an allocating callee in another module refuses the claim');
   assert.equal(whole.status, 1, 'the whole-program build refuses it too');
-  const first = (r) => (r.stdout + r.stderr).split('\n').find((l) => l.startsWith('error:')) ?? '';
+  const first = (r) => (r.stdout + r.stderr).split('\n').find((l) => /^error(?:\[E\d+\])?:/.test(l)) ?? '';
   assert.match(first(per), /`\$no_alloc` function `loud` performs a heap allocation: it calls loud -> push_one -> grow -> rt_push/, first(per)); checks++;
   assert.equal(first(per), first(whole), 'the per-module refusal names the chain the whole-program one does'); checks++;
   // A `dyn` value of an interface another module declares public: its implementations are not this
@@ -2347,5 +2347,116 @@ fn main() { f(); }
   assert.equal(rExp.status, 0, `explain E6221 failed: ${rExp.stdout}${rExp.stderr}`);
   assert.ok(rExp.stdout.includes('E6221: checked effect violation'), `unexpected explain E6221 output: ${rExp.stdout}`);
   checks++;
+}
+{
+  // Phase 2 Step 2.1b (S15): importless stdlib built-in methods, selective module linking,
+  // declaring+importing conflict rule, pool exception, and W0004 unused-import warning.
+  const s15Dir = join(work, 'p2-s15');
+  mkdirSync(s15Dir, { recursive: true });
+
+  // 1. Minimal decoy program builds ONLY 4 modules (never scans text for method names).
+  const minPkg = join(s15Dir, 'minimal');
+  mkdirSync(join(minPkg, 'src'), { recursive: true });
+  writeFileSync(join(minPkg, 'grail.toml'), '[package]\nname = "minpkg"\nversion = "0.1.0"\n');
+  writeFileSync(join(minPkg, 'src/main.grl'), [
+    'module main;',
+    '// decoy: .trim() .sort() .iter() .sin() .clone()',
+    'struct Decoy { v: u64 }',
+    'impl Decoy { fn trim(&self) -> u64 { self.v } }',
+    'fn main() {',
+    '    d := Decoy { v: 7 };',
+    '    s := "trim sort iter sin";',
+    '    println(f"{d.trim()} {s}");',
+    '}',
+  ].join('\n') + '\n');
+  const rMin = spawnSync(grail, ['build', '--verbose'], { cwd: minPkg, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(rMin.status, 0, `s15 minimal failed: ${rMin.stdout}${rMin.stderr}`);
+  assert.ok(rMin.stderr.includes('(4 modules)'), `s15 minimal built extra modules:\n${rMin.stderr}`);
+  assert.ok(!rMin.stderr.includes('strings') && !rMin.stderr.includes('vecs') && !rMin.stderr.includes('iter') && !rMin.stderr.includes('math'), rMin.stderr);
+  checks++;
+
+  // 2. Selective linking: only x.sin() links math and NOT strings/vecs/iter.
+  const mathPkg = join(s15Dir, 'mathonly');
+  mkdirSync(join(mathPkg, 'src'), { recursive: true });
+  writeFileSync(join(mathPkg, 'grail.toml'), '[package]\nname = "mathpkg"\nversion = "0.1.0"\n');
+  writeFileSync(join(mathPkg, 'src/main.grl'), 'module main;\nfn main() { x: f64 = 0.0; println(f"{x.sin()} {x.cos()}"); }\n');
+  const rMath = spawnSync(grail, ['run', '--verbose'], { cwd: mathPkg, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(rMath.status, 0, `s15 math-only failed: ${rMath.stdout}${rMath.stderr}`);
+  assert.equal(rMath.stdout, '0 1\n');
+  assert.ok(rMath.stderr.includes('math') && !rMath.stderr.includes('strings') && !rMath.stderr.includes('vecs') && !rMath.stderr.includes('iter'), rMath.stderr);
+  checks++;
+
+  // 3. Conflict rule across declaring & importing packages (str, string, slices, vecs, numbers, options).
+  const confPkg = join(s15Dir, 'conflict');
+  mkdirSync(join(confPkg, 'src'), { recursive: true });
+  writeFileSync(join(confPkg, 'grail.toml'), '[package]\nname = "confpkg"\nversion = "0.1.0"\n');
+  writeFileSync(join(confPkg, 'src/ext.grl'), [
+    'module ext;',
+    'pub interface MyTrim { fn trim(&self) -> u64; }',
+    'impl MyTrim for string { fn trim(&self) -> u64 { 101 } }',
+    'pub interface MyTrimStr { fn trim(self) -> u64; }',
+    'impl<a> MyTrimStr for &a str { fn trim(self) -> u64 { 102 } }',
+    'pub interface MySlice { fn contains(self, x: &string) -> u64; }',
+    'impl<a> MySlice for &a [string] { fn contains(self, x: &string) -> u64 { 201 } }',
+    'pub interface MySorted { fn is_sorted(&self) -> u64; }',
+    'impl MySorted for []u64 { fn is_sorted(&self) -> u64 { 202 } }',
+    'pub interface MySin { fn sin(&self) -> u64; }',
+    'impl MySin for f64 { fn sin(&self) -> u64 { 303 } }',
+    'pub interface MyClone { fn clone(&self) -> u64; }',
+    'impl MyClone for u64 { fn clone(&self) -> u64 { 404 } }',
+    'pub interface MyOpt { fn unwrap_or_default(&self) -> u64; }',
+    'impl MyOpt for u64? { fn unwrap_or_default(&self) -> u64 { 505 } }',
+    'pub fn check_in_declaring() -> string {',
+    '    s := "  hi  ";',
+    '    so := "  hi  ".to_string();',
+    '    v := []u64[1, 2];',
+    '    vs := []string["a".to_string(), "b".to_string()];',
+    '    sl: &[string] = &vs;',
+    '    needle := "b".to_string();',
+    '    x: f64 = 0.0;',
+    '    n: u64 = 7;',
+    '    o: u64? = None;',
+    '    f"{s.trim()}/{MyTrimStr::trim(s)} {so.trim()}/{MyTrim::trim(&so)} {sl.contains(&needle)}/{MySlice::contains(sl, &needle)} {v.is_sorted()}/{MySorted::is_sorted(&v)} {x.sin()}/{MySin::sin(&x)} {n.clone()}/{MyClone::clone(&n)} {o.unwrap_or_default()}/{MyOpt::unwrap_or_default(&o)}"',
+    '}',
+  ].join('\n') + '\n');
+  writeFileSync(join(confPkg, 'src/main.grl'), [
+    'module main;',
+    'use ext;',
+    'fn main() {',
+    '    s := "  hi  ";',
+    '    so := "  hi  ".to_string();',
+    '    v := []u64[1, 2];',
+    '    vs := []string["a".to_string(), "b".to_string()];',
+    '    sl: &[string] = &vs;',
+    '    needle := "b".to_string();',
+    '    x: f64 = 0.0;',
+    '    n: u64 = 7;',
+    '    o: u64? = None;',
+    '    println(ext::check_in_declaring());',
+    '    println(f"{s.trim()}/{ext::MyTrimStr::trim(s)} {so.trim()}/{ext::MyTrim::trim(&so)} {sl.contains(&needle)}/{ext::MySlice::contains(sl, &needle)} {v.is_sorted()}/{ext::MySorted::is_sorted(&v)} {x.sin()}/{ext::MySin::sin(&x)} {n.clone()}/{ext::MyClone::clone(&n)} {o.unwrap_or_default()}/{ext::MyOpt::unwrap_or_default(&o)}");',
+    '}',
+  ].join('\n') + '\n');
+  const wantConf = 'hi/102 hi/101 true/201 true/202 0/303 7/404 0/505\nhi/102 hi/101 true/201 true/202 0/303 7/404 0/505\n';
+  for (const mode of [['run'], ['run', '--check']]) {
+    const rConf = spawnSync(grail, mode, { cwd: confPkg, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(rConf.status, 0, `s15 conflict ${mode.join(' ')} failed: ${rConf.stdout}${rConf.stderr}`);
+    assert.equal(rConf.stdout, wantConf);
+    checks++;
+  }
+
+  // 4. W0004 unused-import warning + explain W0004 + pool exception.
+  const w4Pkg = join(s15Dir, 'w0004');
+  mkdirSync(join(w4Pkg, 'src'), { recursive: true });
+  writeFileSync(join(w4Pkg, 'grail.toml'), '[package]\nname = "w4pkg"\nversion = "0.1.0"\n');
+  writeFileSync(join(w4Pkg, 'src/main.grl'), 'module main;\nuse strings;\nfn main() { println("  ok  ".trim()); }\n');
+  const rW4 = spawnSync(grail, ['check'], { cwd: w4Pkg, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rW4.status, 0);
+  assert.ok((rW4.stdout + rW4.stderr).includes('warning[W0004]: unused import `strings`'), rW4.stdout + rW4.stderr);
+  const rW4Deny = spawnSync(grail, ['check', '--deny-warnings'], { cwd: w4Pkg, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rW4Deny.status, 0);
+  const rExpW4 = spawnSync(grail, ['explain', 'W0004'], { cwd: work, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(rExpW4.status, 0);
+  assert.ok(rExpW4.stdout.includes('W0004: unused import'), rExpW4.stdout);
+  checks += 3;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

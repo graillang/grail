@@ -1976,26 +1976,127 @@ fn compile_mode(
             }
             env.push(cat("GRAIL_EMBED_ROOT=", snapshot));
         }
-        built := per_module_build(
-            &command,
-            at,
-            &mut groups,
-            &assets,
-            output,
-            target,
-            emulation,
-            &assemble,
-            &mut store,
-            &id,
-            program,
-            cache,
-            &mut js,
-            &env,
-            progress_mode,
-            lib_kind,
-            lto_off,
-            fast_check_key
-        );
+        mut s15_cmd := [][]u8();
+        for ci in command.len() {
+            s15_cmd.push(item(&command, ci));
+        }
+        mut s15_at := at;
+        mut s15_added := [][]u8();
+        mut s15_from := [][]u8();
+        mut s15_to := [][]u8();
+        mut s15_assets := assets;
+        mut s15_id := id;
+        mut s15_program := program.copy();
+        mut built: u64 = 1;
+        mut s15_round: u64 = 0;
+        while s15_round < 12 {
+            mut need_from := [][]u8();
+            mut need_to := [][]u8();
+            built = per_module_build(
+                &s15_cmd,
+                s15_at,
+                &mut groups,
+                &s15_assets,
+                output,
+                target,
+                emulation,
+                &assemble,
+                &mut store,
+                &s15_id,
+                s15_program,
+                cache,
+                &mut js,
+                &env,
+                &mut need_from,
+                &mut need_to,
+                progress_mode,
+                lib_kind,
+                lto_off,
+                fast_check_key
+            );
+            if (built != 79) || (need_to.len() == 0) {
+                break;
+            }
+            mut any_new := false;
+            for ni in need_to.len() {
+                mf := need_from[ni].copy();
+                mt := need_to[ni].copy();
+                mut have_edge := false;
+                for ei in s15_to.len() {
+                    if eq(s15_from[ei], mf) && eq(s15_to[ei], mt) {
+                        have_edge = true;
+                        break;
+                    }
+                }
+                if !have_edge {
+                    s15_from.push(mf);
+                    s15_to.push(mt.copy());
+                    any_new = true;
+                }
+                mut have_mod := false;
+                for ai in s15_added.len() {
+                    if eq(s15_added[ai], mt) {
+                        have_mod = true;
+                        break;
+                    }
+                }
+                if !have_mod {
+                    s15_added.push(mt.copy());
+                    mut next_cmd := [][]u8();
+                    for ci in s15_at {
+                        next_cmd.push(item(&s15_cmd, ci));
+                    }
+                    next_cmd.push(copy("--auto-std"));
+                    next_cmd.push(mt);
+                    for ci in s15_cmd.len() - s15_at {
+                        next_cmd.push(item(&s15_cmd, s15_at + ci));
+                    }
+                    s15_cmd = next_cmd;
+                    s15_at += 2;
+                    any_new = true;
+                }
+            }
+            if !any_new {
+                built = 1;
+                break;
+            }
+            groups = resolved_groups(&mut store, &s15_cmd, s15_at, cat(asm, ".inputs"));
+            if groups.len() == 0 {
+                built = 1;
+                break;
+            }
+            mut missing_std := false;
+            for ei in s15_to.len() {
+                gi := group_of(&groups, s15_from[ei]);
+                ti := group_of(&groups, s15_to[ei]);
+                if ti == 0 {
+                    missing_std = true;
+                    break;
+                }
+                if gi != 0 {
+                    mut has_u := false;
+                    for ui in groups[gi - 1].uses.len() {
+                        if eq(groups[gi - 1].uses[ui], s15_to[ei]) {
+                            has_u = true;
+                            break;
+                        }
+                    }
+                    if !has_u {
+                        groups[gi - 1].uses.push(s15_to[ei].copy());
+                    }
+                }
+            }
+            if missing_std {
+                built = 1;
+                break;
+            }
+            s15_assets = freeze_assets(&mut store, &groups, true);
+            if cache != 0 {
+                s15_id = cache_build_id(&mut store, &s15_cmd, asm, emulation, &assemble, lto_off);
+                s15_program = asset_key(cache_program_key(&mut store, &s15_id, target, asm, lib_kind), &s15_assets);
+            }
+            s15_round += 1;
+        }
         clear_assets(snapshot);
         jobs::give_all(&mut js);
         if made.len() != 0 {
@@ -4183,6 +4284,41 @@ fn said_has_warning(s: &[u8]) -> bool {
     }
     return false;
 }
+fn is_need_std_status(st: u64) -> bool {
+    return ((st & 127) == 0) && (((st / 256) & 255) == 79);
+}
+fn collect_need_std(
+    dir: &[u8],
+    groups: &[]ModuleGroup,
+    statuses: &[]u64,
+    out_from: &mut [][]u8,
+    out_to: &mut [][]u8
+) {
+    for g in groups.len() {
+        if !is_need_std_status(statuses[g]) {
+            continue;
+        }
+        ns_path := cat(path_join(dir, iface_stem(groups[g].name)), ".needstd");
+        if host::exists(ns_path) == 0 {
+            continue;
+        }
+        txt := host::read_file(ns_path);
+        host::remove(ns_path, 0);
+        mut s: u64 = 0;
+        mut i: u64 = 0;
+        while i <= txt.len() {
+            if (i == txt.len()) || (txt[i] == 10) {
+                if i > s {
+                    out_from.push(groups[g].name.copy());
+                    out_to.push(txt[s..i].copy());
+                }
+                s = i + 1;
+            }
+            i += 1;
+        }
+    }
+    return;
+}
 fn per_module_build(
     command: &[][]u8,
     at: u64,
@@ -4198,6 +4334,8 @@ fn per_module_build(
     cache: u64,
     js: &mut jobs::Jobs,
     env: &[][]u8,
+    out_need_from: &mut [][]u8,
+    out_need_to: &mut [][]u8,
     progress_mode: u64 = 0,
     lib_kind: u64 = 0,
     lto_off: bool = false,
@@ -4218,7 +4356,7 @@ fn per_module_build(
         }
         // A unit is one module of a settled set: every module the program has is a group, so the unit
         // does not resolve `use` through the roots again - that is what would compile a module twice.
-        if eq(a, "--module-root") || eq(a, "--std-root") {
+        if eq(a, "--module-root") || eq(a, "--std-root") || eq(a, "--auto-std") {
             i += 2;
             continue;
         }
@@ -4531,6 +4669,7 @@ fn per_module_build(
     mut active_running := []u64();
     mut running: u64 = 0;
     mut build_failed := false;
+    mut need_std_hit := false;
     total := gcount;
     mut prog := progress_init(progress_mode != 0, progress_mode == 2);
     build_start := host::now_ms();
@@ -4681,6 +4820,14 @@ fn per_module_build(
                 compile.push(ifaces.copy());
             }
             compile.push(copy("--separate"));
+            if !eq(name, base[0]) {
+                ns_path := cat(stem, ".needstd");
+                if host::exists(ns_path) != 0 {
+                    host::remove(ns_path, 0);
+                }
+                compile.push(copy("--need-std"));
+                compile.push(ns_path);
+            }
             // `GRAIL_FN_CACHE=0` turns the per-function layer off and leaves the module store on:
             // enabled for both native and `--release` (separate `-llvm` pack suffix keeps packs
             // disjoint). Bind the pack reads to the frozen asset inputs as well.
@@ -4894,6 +5041,17 @@ fn per_module_build(
             } else {
                 said := (&mut outputs[pick]).replace([]u8());
                 status := statuses[pick];
+                if need_std_hit || is_need_std_status(status) {
+                    progress_bar_clear(&mut prog);
+                    for ai in active_running.len() {
+                        ag := active_running[ai];
+                        host::close(pipes[ag]);
+                        statuses[ag] = host::wait(pids[ag]);
+                        state[ag] = 3;
+                    }
+                    collect_need_std(dir, &groups, &statuses, out_need_from, out_need_to);
+                    return 79;
+                }
                 if said.len() != 0 {
                     progress_bar_clear(&mut prog);
                     if status == 0 {
@@ -5010,6 +5168,17 @@ fn per_module_build(
         // In a non-check build where a module already failed (possibly ahead of `rec_q[0]` via
         // pipelining) and the next deterministic `pick` is not running, drain all running workers,
         // print the first failed module's diagnostics, and abort cleanly without linking.
+        if need_std_hit {
+            progress_bar_clear(&mut prog);
+            for ai in active_running.len() {
+                ag := active_running[ai];
+                host::close(pipes[ag]);
+                statuses[ag] = host::wait(pids[ag]);
+                state[ag] = 3;
+            }
+            collect_need_std(dir, &groups, &statuses, out_need_from, out_need_to);
+            return 79;
+        }
         if !checking && build_failed && ((state[rec_q[0]] == 0) || (state[rec_q[0]] == 5)) {
             progress_bar_clear(&mut prog);
             for ai in active_running.len() {
@@ -5125,7 +5294,9 @@ fn per_module_build(
                                 ms = now - starts[g];
                             }
                             done_now := cached_count + finished_compiles + skipped_count;
-                            if statuses[g] != 0 {
+                            if is_need_std_status(statuses[g]) {
+                                // Silent S15 on-demand stdlib retry.
+                            } else if statuses[g] != 0 {
                                 progress_module_failed(&mut prog, groups[g].name, ms);
                                 if checking && prog.tty && (running > 0) {
                                     active := active_module_names(&groups, &state);
@@ -5162,6 +5333,9 @@ fn per_module_build(
                                     }
                                 }
                             }
+                        } else if is_need_std_status(st) {
+                            need_std_hit = true;
+                            build_failed = true;
                         } else if checking {
                             exec_done[g] = 2;
                             for r in rdeps[g].len() {
