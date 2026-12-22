@@ -843,6 +843,7 @@ struct C {
     cfield_more: u64,
     alias_next: u64,
     alias_bounds: [][]u64,
+    alias_copy: []u64,
     types: []Ty,
     decls: []Decl,
     aliases: []Alias,
@@ -7254,6 +7255,9 @@ fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     if types::is_scalar_copy(k) {
         return true;
     }
+    if tparam_is_copy(&mut c, t) && ((ty_mode(&mut c, t) & 8) != 0) {
+        return true;
+    }
     if k == 32 {
         // Uniform rule: `[N]T` is Copy iff `T` is Copy (W0002 warns on implicit copies > 64 bytes).
         return type_is_copy(&mut c, ty_arg(&mut c, t), depth + 1);
@@ -7270,13 +7274,10 @@ fn type_is_copy(c: &mut C, ty: u64, depth: u64) -> bool {
         if !copy_eligible_decl(&mut c, d) {
             return false;
         }
-        if !concrete_type(&mut c, t) {
-            return false;
-        }
         if contains_borrow(&mut c, t, 0) {
             return false;
         }
-        if !(framed(&mut c, t) && plain(&mut c, t)) {
+        if concrete_type(&mut c, t) && !(framed(&mut c, t) && plain(&mut c, t)) {
             return false;
         }
         is_enum := c.decls[d].is_enum;
@@ -7309,6 +7310,9 @@ fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64) -> bool {
     if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, t) == 0) {
         return true;
     }
+    if tparam_is_copy(&mut c, t) {
+        return true;
+    }
     if type_is_copy(&mut c, t, depth) {
         return true;
     }
@@ -7327,7 +7331,7 @@ fn type_is_borrow_copy(c: &mut C, ty: u64, depth: u64) -> bool {
         if !copy_eligible_decl(&mut c, d) || (c.decls[d].c_layout != 0) || (c.decls[d].repr != NO_TYPE) {
             return false;
         }
-        if !concrete_type(&mut c, t) || !framed(&mut c, t) || may_hide_borrow(&mut c, t) {
+        if (concrete_type(&mut c, t) && !framed(&mut c, t)) || may_hide_borrow(&mut c, t) {
             return false;
         }
         is_enum := c.decls[d].is_enum;
@@ -7355,7 +7359,7 @@ fn is_borrow_copy_record(c: &mut C, ty: u64) -> bool {
     if ty_kind(&mut c, t) != 8 {
         return false;
     }
-    if !contains_borrow(&mut c, t, 0) {
+    if !contains_borrow(&mut c, t, 0) && concrete_type(&mut c, t) {
         return false;
     }
     return type_is_borrow_copy(&mut c, t, 0);
@@ -7419,6 +7423,9 @@ fn needs_drop(c: &mut C, ty: u64) -> bool {
     // `A` needs no drop flag, no drop call and no callee-saved register to hold either.
     if (k == 10) && (c.raw == 0) {
         return needs_drop(&mut c, base_type(&mut c, ty));
+    }
+    if (k == 9) && (c.raw == 0) && tparam_is_copy(&mut c, ty) {
+        return false;
     }
     // An array owns what its elements own; its storage is never a box of its own.
     if (k == 32) && (c.raw == 0) {
@@ -11860,21 +11867,24 @@ fn move_value(c: &mut C, v: Val) -> Val {
     // Shared references, byte views, and slices (`&T`, `&[u8]`, `&[T]`) are Copy (reborrowed
     // with sibling shared loans), so bindings, struct fields, and field reads stay usable.
     if c.raw == 0 {
-        sk := ty_kind(&mut c, v.ty);
-        if ((sk == 5) || (sk == 7) || (sk == 27)) && (ty_mode(&mut c, v.ty) == 0) {
+        mv_bt := if (ty_kind(&mut c, v.ty) == 10) && spec_is_copy(&mut c, v.ty) { base_type(&mut c, v.ty) } else { v.ty };
+        sk := ty_kind(&mut c, mv_bt);
+        if ((sk == 5) || (sk == 7) || (sk == 27)) && (ty_mode(&mut c, mv_bt) == 0) {
             sres := resource(&mut c, v.t);
             non_temp := is_local_slot(&mut c, v.t) || ((sres != 0) && (c.resources[sres - 1].base != 0));
             sold := place_of(&mut c, v.t);
-            if non_temp && (sold != 0) && has_bonds(&mut c, sold) {
+            if non_temp && (sold != 0) {
                 observe(&mut c, v.t);
                 mut cslot := 0;
-                if (sk == 7) && (borrowed_object(&mut c, v.ty) == 0) {
+                if (sk == 7) && (borrowed_object(&mut c, mv_bt) == 0) {
                     cslot = mir_word_copy(&mut c, v.t, v.ty);
                 } else {
                     cslot = view_of(&mut c, v.t);
                 }
                 own(&mut c, cslot, v.ty);
-                view_bonds(&mut c, cslot, v.t, 0, sk == 7);
+                if has_bonds(&mut c, sold) {
+                    view_bonds(&mut c, cslot, v.t, 0, sk == 7);
+                }
                 if sk == 7 {
                     starget := target_of(&mut c, v.t);
                     if starget != 0 {
@@ -11884,19 +11894,37 @@ fn move_value(c: &mut C, v: Val) -> Val {
                 return val(cslot, v.ty);
             }
         }
-        // Shared-borrow Copy aggregates (`(&T)?`, `(&T, u64)`, `Span<a>`, etc.) copy their frame
+        // Generic `T: Copy` at template time: observe without moving out, and duplicate any shared loans.
+        if tparam_is_copy(&mut c, v.ty) {
+            sres := resource(&mut c, v.t);
+            non_temp := is_local_slot(&mut c, v.t) || ((sres != 0) && (c.resources[sres - 1].base != 0));
+            sold := place_of(&mut c, v.t);
+            if non_temp && (sold != 0) {
+                observe(&mut c, v.t);
+                cslot := mir_word_copy(&mut c, v.t, v.ty);
+                own(&mut c, cslot, v.ty);
+                dst := place_of(&mut c, cslot);
+                if dst != 0 {
+                    copy_shared_bonds(&mut c, sold, dst);
+                }
+                return val(cslot, v.ty);
+            }
+        }
+        // Shared-borrow Copy aggregates (`(&T)?`, `(&T, u64)`, `Span<a>`, `W<T: Copy>`, etc.) copy their frame
         // words and duplicate their live shared loans onto the copy without moving the source.
-        if is_borrow_copy_record(&mut c, v.ty) {
+        if ((ty_kind(&mut c, v.ty) != 10) || spec_is_copy(&mut c, v.ty)) && is_borrow_copy_record(&mut c, v.ty) {
             sres := resource(&mut c, v.t);
             non_temp := is_local_slot(&mut c, v.t) || ((sres != 0) && (c.resources[sres - 1].base != 0));
             sold := place_of(&mut c, v.t);
             if non_temp && (sold != 0) {
                 observe(&mut c, v.t);
                 warn_large_implicit_copy(&mut c, v.ty);
-                cslot := frame_copy(&mut c, v.t, v.ty);
+                cslot := if framed(&mut c, v.ty) { frame_copy(&mut c, v.t, v.ty) } else { mir_word_copy(&mut c, v.t, v.ty) };
                 own(&mut c, cslot, v.ty);
                 dst := place_of(&mut c, cslot);
-                copy_shared_bonds(&mut c, sold, dst);
+                if dst != 0 {
+                    copy_shared_bonds(&mut c, sold, dst);
+                }
                 return val(cslot, v.ty);
             }
         }
@@ -19468,6 +19496,27 @@ const FX_CAP_DETERMINISTIC: u64 = 32;
 // bit 6 marks an effect parameter (`$E`), bit 7 marks an explicit default (`$E = no_suspend`),
 // and bits 8.. carry the default FX_CAP_* bitmask.
 const EFFECT_PARAM_BIT: u64 = 64;
+const COPY_BOUND_BIT: u64 = 256;
+fn tparam_is_copy(c: &mut C, t: u64) -> bool {
+    if (t == 0) || (t == NO_TYPE) || !is_type_id(t) {
+        return false;
+    }
+    if ty_kind(&mut c, t) != 9 {
+        return false;
+    }
+    m := ty_mode(&mut c, t);
+    return ((m & (4 + EFFECT_PARAM_BIT)) == 0) && ((m & COPY_BOUND_BIT) != 0);
+}
+fn spec_is_copy(c: &mut C, ty: u64) -> bool {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return false;
+    }
+    if ty_kind(&mut c, ty) != 10 {
+        return false;
+    }
+    id := ty_mode(&mut c, ty);
+    return (id != 0) && (id <= c.alias_copy.len()) && (c.alias_copy[id - 1] != 0);
+}
 const EFFECT_HAS_DEFAULT_BIT: u64 = 128;
 
 fn effect_atom_caps(name: &[u8]) -> u64 {
@@ -21507,6 +21556,19 @@ fn require_constraints(c: &mut C, arguments: &[u64], bounds: &[u64]) {
         if ((mask & 20) == 16) && !plain_storage(&mut c, ty) {
             fail(&mut c, "type does not satisfy Plain: expected owned drop-free inline data");
         }
+        // `Copy` (bit 256): scalars, shared borrows, `$copy` types, and generic `T: Copy`.
+        if ((mask & 4) == 0) && ((mask & COPY_BOUND_BIT) != 0) {
+            mut ok_copy := type_is_borrow_copy(&mut c, ty, 0);
+            if (ty_kind(&mut c, ty) == 10) && !spec_is_copy(&mut c, ty) {
+                ok_copy = false;
+            }
+            if !ok_copy {
+                mut msg := copy_bytes("type does not satisfy Copy: `");
+                push_bytes(&mut msg, source_type_name(&mut c, ty));
+                push_bytes(&mut msg, "` is not Copy");
+                fail(&mut c, msg);
+            }
+        }
         // `Owned` (bit 8; bit 4 marks a value parameter, whose upper bits are its type): the type
         // holds no borrow, and every type parameter inside it is itself known to be `Owned`.
         if ((mask & 4) == 0) && ((mask & 8) != 0) {
@@ -23036,6 +23098,9 @@ fn lifetime_parameters(c: &mut C) {
                         }
                         if same(constraint, "Plain") && !is(&mut c, "::") {
                             bit = 24;
+                        }
+                        if same(constraint, "Copy") && !is(&mut c, "::") {
+                            bit = COPY_BOUND_BIT;
                         }
                         if same(constraint, "linear") && !is(&mut c, "::") {
                             diag_help(&mut c, "write `<$linear T>` instead of `<T: linear>`");
@@ -33240,6 +33305,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         cfield_more: s.cfield_more,
         alias_next: s.alias_next,
         alias_bounds: copy_constraints(&s.alias_bounds),
+        alias_copy: copy_numbers(&s.alias_copy),
         types: par_clone_tys(&s.types),
         decls: par_clone_decls(&s.decls),
         aliases: vec_borrow(&s.aliases),
@@ -46065,6 +46131,9 @@ fn copy_field_eligible(c: &mut C, ty: u64, depth: u64) -> bool {
     if ((k == 5) || (k == 7) || (k == 27)) && (ty_mode(&mut c, t) == 0) {
         return true;
     }
+    if tparam_is_copy(&mut c, t) {
+        return true;
+    }
     if k == 32 {
         return copy_field_eligible(&mut c, ty_arg(&mut c, t), depth + 1);
     }
@@ -53968,9 +54037,11 @@ fn place_slot(c: &mut C, id: u64, ty: u64, write: u64) -> Val {
         }
     }
     if (c.raw == 0) && (resource(&mut c, id) == 0)
-        && (((ty_kind(&mut c, ty) == 8) && is_copy_record(&mut c, ty)) || ((ty_kind(&mut c, ty) == 39) && !affine(&mut c, ty))) {
-        // A Copy record an expression made (`a.clone() == a` borrows it for `eq`): no owner tracks
-        // it, so the borrow gets a place of its own.
+        && (((ty_kind(&mut c, ty) == 8) && is_copy_record(&mut c, ty))
+            || ((ty_kind(&mut c, ty) == 39) && !affine(&mut c, ty))
+            || tparam_is_copy(&mut c, ty)
+            || spec_is_copy(&mut c, ty)) {
+        // A Copy record or `T: Copy` value has no drop resource; give it a place of its own when borrowed.
         copy_place(&mut c, id, ty);
     }
     target := place_of(&mut c, id);
@@ -54002,6 +54073,9 @@ fn reference_slot(c: &mut C, id: u64, ty: u64) -> Val {
         fail(&mut c, "owned storage mutation requires mut");
     }
     mark_slot_mutated(&mut c, id);
+    if (c.raw == 0) && (resource(&mut c, id) == 0) && (tparam_is_copy(&mut c, ty) || spec_is_copy(&mut c, ty)) {
+        copy_place(&mut c, id, ty);
+    }
     target := place_of(&mut c, id);
     slot := slot_reference(&mut c, id, ty);
     out := reference_type(&mut c, ty, 1);
@@ -55370,7 +55444,13 @@ fn affine(c: &mut C, ty: u64) -> bool {
     // the base type, which only decides the drop flag. An `Atomic<T>` binding is likewise a
     // tracked place: it is a plain word for layout, but copying it would split one cell into
     // two, so moves and borrows of it are checked like any affine value.
-    if (c.raw == 0) && ((ty_kind(&mut c, ty) == 10) || (ty_kind(&mut c, ty) == 11)) {
+    if (c.raw == 0) && (ty_kind(&mut c, ty) == 11) {
+        return true;
+    }
+    if (c.raw == 0) && (ty_kind(&mut c, ty) == 10) {
+        if spec_is_copy(&mut c, ty) {
+            return affine(&mut c, base_type(&mut c, ty));
+        }
         return true;
     }
     return needs_drop(&mut c, ty) || affine_nodrop(&mut c, ty);
@@ -55931,6 +56011,23 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: []u8) -> V
         result := array_load_elem(&mut c, slot, elem);
         release_temporary(&mut c, slot);
         return val(result, elem);
+    }
+    if (access == 0) && !projection_ahead(&mut c) && (tparam_is_copy(&mut c, elem) || spec_is_copy(&mut c, elem)) {
+        if is_copy_record(&mut c, elem) {
+            copied := frame_copy(&mut c, slot, elem);
+            release_temporary(&mut c, slot);
+            c.temps.push(copied);
+            copy_place(&mut c, copied, elem);
+            return val(copied, elem);
+        }
+        if is_array(&mut c, base_type(&mut c, elem)) {
+            copied := array_fresh_copy(&mut c, slot, elem);
+            release_temporary(&mut c, slot);
+            c.array_fresh.push(copied);
+            own(&mut c, copied, elem);
+            return val(copied, elem);
+        }
+        return deref_value(&mut c, val(slot, ty));
     }
     if (access == 0) && (c.raw == 0) && projection_ahead(&mut c) {
         // `cells[i].x`: the element is a place the projection reads through (projection_leaf).
@@ -57813,6 +57910,7 @@ fn drain_specs(c: &mut C, from: u64) -> u64 {
         }
         args := type_args_for_spec(&mut c, i);
         tcons := function_constraints(&c, template);
+        tbounds := function_bounds(&c, template);
         mut bindings := []u64();
         for j in args.len() {
             base := args[j];
@@ -57835,6 +57933,10 @@ fn drain_specs(c: &mut C, from: u64) -> u64 {
                 c.alias_bounds.push([]u64());
             }
             c.alias_bounds[identity - 1] = bset;
+            while c.alias_copy.len() < identity {
+                c.alias_copy.push(0);
+            }
+            c.alias_copy[identity - 1] = ((j < tbounds.len()) && ((tbounds[j] & (4 + EFFECT_PARAM_BIT)) == 0) && ((tbounds[j] & COPY_BOUND_BIT) != 0)).u64();
             alias := intern_full(&mut c, 10, base, identity, []u64());
             bindings.push(alias);
         }
@@ -64606,15 +64708,16 @@ fn deref_value(c: &mut C, a: Val) -> Val {
     ty := ty_arg(&mut c, a.ty);
     n := ref_load(&mut c, a.t, ty);
     if c.raw == 0 {
-        k := ty_kind(&mut c, ty);
+        dv_bt := if (ty_kind(&mut c, ty) == 10) && spec_is_copy(&mut c, ty) { base_type(&mut c, ty) } else { ty };
+        k := ty_kind(&mut c, dv_bt);
         // A shared reference behind a shared reference is copied out like a shared view (Rust's
         // `&T: Copy`): the copy holds a shared reborrow of what the inner reference borrows. An
         // exclusive one would be a second `&mut`.
-        if (k == 7) && ((ty_mode(&mut c, ty) != 0) || (ty_mode(&mut c, a.ty) != 0)) {
+        if (k == 7) && ((ty_mode(&mut c, dv_bt) != 0) || (ty_mode(&mut c, a.ty) != 0)) {
             fail(&mut c, "indirect reference copies require explicit reborrow");
         }
         if (k == 5) || (k == 27) || (k == 7) {
-            if ty_mode(&mut c, ty) != 0 {
+            if ty_mode(&mut c, dv_bt) != 0 {
                 fail(&mut c, "cannot copy an exclusive view out of a reference; reborrow explicitly");
             }
             mut slot := 0;
@@ -64665,9 +64768,27 @@ fn deref_value(c: &mut C, a: Val) -> Val {
             release_temporary(&mut c, a.t);
             return val(slot, ty);
         }
+        if tparam_is_copy(&mut c, ty) || (((ty_kind(&mut c, ty) != 10) || spec_is_copy(&mut c, ty)) && is_borrow_copy_record(&mut c, ty)) {
+            cslot := if framed(&mut c, ty) { frame_copy(&mut c, n, ty) } else { mir_word_copy(&mut c, n, ty) };
+            own(&mut c, cslot, ty);
+            target := target_of(&mut c, a.t);
+            dst := place_of(&mut c, cslot);
+            if (target != 0) && (dst != 0) {
+                copy_shared_bonds(&mut c, target, dst);
+            }
+            release_temporary(&mut c, a.t);
+            return val(cslot, ty);
+        }
         if affine(&mut c, ty) && (ty_kind(&mut c, ty) != 7) {
             fail(&mut c, "cannot copy an owned value out of a reference; use `mem::replace(&mut r, v)`");
         }
+    }
+    if (c.raw == 0) && is_copy_record(&mut c, ty) && framed(&mut c, ty) {
+        copied := frame_copy(&mut c, n, ty);
+        release_temporary(&mut c, a.t);
+        c.temps.push(copied);
+        copy_place(&mut c, copied, ty);
+        return val(copied, ty);
     }
     release_temporary(&mut c, a.t);
     return val(n, ty);
@@ -82139,7 +82260,9 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         }
         if ty_kind(&mut c, r.ty) == 38 {
             // `b.*` of a box whose value is not Copy moves the value out (grail-0.4.0-spec.md, 1.3).
-            if (c.raw == 0) && affine(&mut c, ty_arg(&mut c, r.ty)) && !type_is_copy(&mut c, ty_arg(&mut c, r.ty), 0) {
+            bd_inner := ty_arg(&mut c, r.ty);
+            bd_is_copy := type_is_borrow_copy(&mut c, bd_inner, 0) && ((ty_kind(&mut c, bd_inner) != 10) || spec_is_copy(&mut c, bd_inner));
+            if (c.raw == 0) && affine(&mut c, bd_inner) && !bd_is_copy {
                 return box_into_inner(&mut c, r);
             }
             return deref_value(&mut c, box_borrow(&mut c, r, 0));
@@ -84900,6 +85023,16 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             c.temps.push(copied);
             copy_place(&mut c, copied, elem);
             return val(copied, elem);
+        }
+        if (access == 0) && (tparam_is_copy(&mut c, elem) || spec_is_copy(&mut c, elem)) {
+            if is_array(&mut c, base_type(&mut c, elem)) {
+                copied := array_fresh_copy(&mut c, slot, elem);
+                release_temporary(&mut c, slot);
+                c.array_fresh.push(copied);
+                own(&mut c, copied, elem);
+                return val(copied, elem);
+            }
+            return deref_value(&mut c, val(slot, ty));
         }
         return val(slot, ty);
     }
@@ -91583,7 +91716,7 @@ fn statement_body(c: &mut C) {
         }
         is_box_deref := ty_kind(&mut c, rty) == 38;
         if !is_box_deref && (ty_kind(&mut c, rty) != 7) {
-            fail(&mut c, "`.*` requires a typed reference or ^T");
+            fail(&mut c, "`.*` requires a typed reference or Box<T>");
         }
         expected := ty_arg(&mut c, rty);
         mut v := val(0, 0);
@@ -101583,6 +101716,7 @@ pub fn main() -> u64 {
         cfield_more: 0,
         alias_next: 1,
         alias_bounds: [][]u64(),
+        alias_copy: []u64(),
         types: []Ty(),
         decls: []Decl(),
         aliases: []Alias(),

@@ -9183,7 +9183,7 @@
     "name": "reject-raw-deref-assign-pointer-to-value",
     "source": "fn main() -> u64 {\n    unsafe {\n        q := alloc(u64, 1);\n        q.*.* = 2;\n        q.free();\n    }\n    return 0;\n}\n",
     "reject": true,
-    "diagnostic": "`.*` requires a typed reference or ^T"
+    "diagnostic": "`.*` requires a typed reference or Box<T>"
   },
   {
     "name": "drop-hook-order",
@@ -32741,5 +32741,52 @@
     "name": "p3-enum-from-int-no-alloc",
     "source": "enum Mode: u8 { Off = 0, Run = 250 }\nenum Sign8: i8 { Neg = -10, Pos = 127 }\n$no_alloc fn parse_mode(x: u8) -> u8 { m := Mode::from_u8(x) ?? return 99; m.u8() }\n$no_alloc fn parse_sign(x: i8) -> i8 { s := Sign8::from_i8(x) ?? return 0; s.i8() }\nfn main() {\n    assert(parse_mode(0) == 0);\n    assert(parse_mode(1) == 99);\n    assert(parse_mode(250) == 250);\n    assert(parse_sign(-10) == -10);\n    assert(parse_sign(1) == 0);\n    println(\"ok\");\n}\n",
     "stdout": "ok\n"
+  },
+  {
+    "name": "p4-copy-bound-generics-and-wrapper",
+    "source": "use ops;\n$copy struct Pt { x: u64, y: u64 }\n$copy struct W<T: Copy> { val: T }\n$copy struct Span<a> { s: &a str }\n$copy enum Opt<T: Copy> { Just(T), Empty }\n$copy enum Multi<T: Copy> { Pair(T, T), Named { a: T, b: u64 }, None_ }\nimpl<T: Copy> W<T> {\n    fn pair(self) -> (T, T) { (self.val, self.val) }\n}\nfn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\nfn dup_w<T: Copy>(w: W<T>) -> (W<T>, W<T>) { (w, w) }\nfn fwd<U: Copy>(x: U) -> (U, U) { dup(x) }\nfn get<T: Copy>(r: &T) -> T { r.* }\nfn get_box<T: Copy>(b: Box<T>) -> (T, T) { (b.*, b.*) }\nfn first_t<T: Copy>(xs: &[T]) -> T { xs[0] }\nfn first_arr<T: Copy>(a: [2]T) -> (T, T) { (a[0], a[1]) }\nfn same_dup<T: Copy + ops::Eq>(x: T, y: T) -> (bool, T, T) { (ops::Eq::eq(&x, &y), x, y) }\nfn main() {\n    (a, b) := dup(21u64);\n    (p1, p2) := dup(Pt { x: 3, y: 4 });\n    n := 10u64;\n    (r1, r2) := dup(&n);\n    w := W { val: Pt { x: 5, y: 6 } };\n    (w1, w2) := dup_w(w);\n    (wp1, wp2) := w.pair();\n    sp := Span { s: \"hi\" };\n    ws := W { val: sp };\n    (ws1, ws2) := dup_w(ws);\n    o := Opt::Just(8u64);\n    (o1, o2) := fwd(o);\n    ov := match (o1, o2) { (.Just(x), .Just(y)) => x + y, _ => 0 };\n    m := Multi::Pair(3u64, 4u64);\n    (m1, m2) := dup(m);\n    mv := match (m1, m2) { (.Pair(x, y), .Pair(z, q)) => x + y + z + q, _ => 0 };\n    v := []u64[7, 8];\n    f1 := first_t(&v);\n    pts := []Pt[Pt { x: 1, y: 2 }];\n    f2 := first_t(&pts);\n    arr: [2]Pt = [Pt { x: 2, y: 3 }, Pt { x: 4, y: 5 }];\n    (a0, a1) := first_arr(arr);\n    g := get(&p1);\n    (bx1, bx2) := get_box(Box::new(11u64));\n    (eq, s1, s2) := same_dup(a, b);\n    println(f\"{a+b}:{p1.x+p2.y}:{r1.*+r2.*}:{w1.val.x+w2.val.y+wp1.x+wp2.y}:{ws1.val.s}:{ws2.val.s}:{ov}:{mv}:{f1}:{f2.x}:{a0.x+a1.y}:{g.y}:{bx1+bx2}:{eq}:{s1+s2}\");\n}\n",
+    "stdout": "42:7:20:22:hi:hi:16:14:7:1:7:4:22:true:42\n"
+  },
+  {
+    "name": "p4-copy-bound-reject-string",
+    "source": "fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\nfn main() { _ := dup(\"hi\".to_string()); }\n",
+    "diagnostic": "type does not satisfy Copy",
+    "reject": true
+  },
+  {
+    "name": "p4-copy-bound-reject-mut-ref",
+    "source": "fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\nfn main() { mut n := 1u64; _ := dup(&mut n); }\n",
+    "diagnostic": "type does not satisfy Copy",
+    "reject": true
+  },
+  {
+    "name": "p4-copy-bound-reject-noncopy-struct",
+    "source": "struct Nc { x: u64 }\nfn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\nfn main() { _ := dup(Nc { x: 1 }); }\n",
+    "diagnostic": "type does not satisfy Copy",
+    "reject": true
+  },
+  {
+    "name": "p4-copy-bound-reject-wrapper-string",
+    "source": "$copy struct W<T: Copy> { val: T }\nfn main() { _ := W { val: \"hi\".to_string() }; }\n",
+    "diagnostic": "type does not satisfy Copy",
+    "reject": true
+  },
+  {
+    "name": "p4-copy-bound-reject-unbounded-struct",
+    "source": "$copy struct Bad<T> { val: T }\nfn main() {}\n",
+    "diagnostic": "which is not Copy",
+    "reject": true
+  },
+  {
+    "name": "p4-copy-bound-reject-unbounded-forwarding",
+    "source": "fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\nfn bad<T>(x: T) -> (T, T) { dup(x) }\nfn main() { _ := bad(1u64); }\n",
+    "diagnostic": "type does not satisfy Copy",
+    "reject": true
+  },
+  {
+    "name": "p4-copy-bound-borrow-soundness-reject",
+    "source": "fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\nfn main() { mut n := 10u64; (r1, r2) := dup(&n); n = 99; println(f\"{r1.* + r2.*}\"); }\n",
+    "diagnostic": "assignment conflicts with live borrow",
+    "reject": true
   }
 ]
