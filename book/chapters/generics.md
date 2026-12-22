@@ -30,8 +30,14 @@ call is expected to have: `m: [u64: u64] = hashmap::with_seed(5, 6);` makes both
 
 {{example:affine-generic}}
 
-Even specializing this function to `u64` does not make duplicating `T` valid. A body may also drop
-a `T`, so a plain parameter admits only types that may be dropped: a result (E6200) or a linear
+Even specializing this function to `u64` does not make duplicating an unbounded `T` valid. When a
+generic function, `$copy struct W<T: Copy>`, or `$copy enum E<T: Copy>` needs bitwise copy
+semantics (duplicating a value, dereferencing `r.*` from `&T`, or copying out of `xs[i]`), bound
+the parameter with `T: Copy`. Primitives, shared borrows (`&T`, `&str`, `&[T]`), typed enums,
+`$copy` records/enums whose fields are `Copy`, and tuples/fixed arrays of `Copy` elements satisfy
+`Copy`; `&mut T`, `Atomic<T>`, `Box<T>`, `string`, `[]T`, `impl Drop` types, results, and `$linear`
+types do not. A body may also drop a `T`, so a plain parameter admits only types that may be
+dropped: a result (E6200) or a linear
 value (E6202) instantiates only a parameter declared `$linear T` (E6201), and such a body is checked as
 if every `T` must be consumed - returned, passed on or taken apart.
 

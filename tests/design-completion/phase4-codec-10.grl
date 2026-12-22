@@ -1,0 +1,193 @@
+// Phase 4 L205 proof fixture (docs/design/design-completion.md:205):
+//   "$derive accepts any interface whose methods all have defaults, and generic code
+//    can build a value from its fields so decoding can be derived as well as encoding.
+//    Proof: an encoder and decoder written once, used on ten record types copied from the apps."
+//
+// 10 real record types copied from the three Grail apps:
+//   Mothership (DAW):    DspConfig (dspbuf.grl), PlanarBus (dspbuf.grl), FlowNode (flow.grl)
+//   Borg (Agent):        MuxFrame (net_mux.grl), LaneCredit (net_mux.grl), Uuid (borg_types.grl), SessionId (borg_types.grl)
+//   Abundance (Engine):  AbtexError (abtex.grl), GeoPage (abgeo.grl), TileKey (terrain_page_job.grl)
+//
+// Once Phase 4 L202 ($derive(Eq, Debug) on []T/[N]T) and L205 ($derive(Wire) + field-wise generic
+// decode) land, add `$derive(Wire)` to all 10 records and round-trip encode -> decode -> assert(a == b).
+
+// --- 1. Mothership: src/dsp_core/dspbuf.grl ---
+$copy $derive(Eq, Debug)
+pub struct DspConfig {
+    pub sample_rate: f64,
+    pub block_frames: u64,
+    pub channels: u64,
+}
+
+// --- 2. Mothership: src/dsp_core/dspbuf.grl ---
+$derive(Eq, Debug)
+pub struct PlanarBus {
+    pub channels: u64,
+    pub frames: u64,
+    pub stride: u64,
+    pub data: []f64,
+}
+
+// --- 3. Mothership: src/dsp_core/flow.grl (Node) ---
+$copy $derive(Eq, Debug)
+pub struct FlowNode {
+    pub id: u64,
+    pub kind: u64,
+    pub fast: bool,
+    pub bypassed: u64,
+    pub cluster: u64,
+}
+
+// --- 4. Borg: borg/src/net/net_mux.grl (Frame) ---
+$derive(Eq, Debug)
+pub struct MuxFrame {
+    pub lane: u8,
+    pub kind: u8,
+    pub stream_id: u16,
+    pub flags: u8,
+    pub payload: []u8,
+}
+
+// --- 5. Borg: borg/src/net/net_mux.grl ---
+$copy $derive(Eq, Debug)
+pub struct LaneCredit {
+    pub tx_window: u64,
+    pub rx_window: u64,
+    pub consumed: u64,
+}
+
+// --- 6. Borg: borg/src/core/borg_types.grl ---
+$copy $derive(Eq, Debug)
+pub struct Uuid {
+    pub bytes: [16]u8,
+}
+
+// --- 7. Borg: borg/src/core/borg_types.grl ---
+$copy $derive(Eq, Debug)
+pub struct SessionId {
+    pub uuid: Uuid,
+}
+
+// --- 8. Abundance: src/abtex.grl (Error) ---
+$derive(Eq, Debug)
+pub struct AbtexError {
+    pub what: string,
+}
+
+// --- 9. Abundance: src/abgeo.grl (Page) ---
+$copy $derive(Eq, Debug)
+pub struct GeoPage {
+    pub file_offset: u64,
+    pub byte_size: u64,
+    pub first_group: u64,
+    pub group_count: u64,
+    pub first_dependency: u64,
+    pub dependency_count: u64,
+    pub cluster_count: u64,
+    pub flags: u64,
+}
+
+// --- 10. Abundance: src/terrain_page_job.grl ---
+$copy $derive(Eq, Debug)
+pub struct TileKey {
+    pub x: i64,
+    pub y: i64,
+    pub level: i64,
+}
+
+pub struct Writer {
+    pub buf: []u8,
+}
+
+impl Writer {
+    pub fn new() -> Writer { Writer { buf: []u8() } }
+    pub fn put_u8(&mut self, v: u8) { self.buf.push(v); }
+    pub fn put_u16(&mut self, v: u16) {
+        self.buf.push((v & 255).u8());
+        self.buf.push(((v >> 8) & 255).u8());
+    }
+    pub fn put_u64(&mut self, v: u64) {
+        mut x := v;
+        for _ in 8 {
+            self.buf.push((x & 255).u8());
+            x = x >> 8;
+        }
+    }
+    pub fn put_i64(&mut self, v: i64) { self.put_u64(v.u64()); }
+    pub fn put_f64(&mut self, v: f64) { self.put_u64(v.to_bits()); }
+    pub fn put_bool(&mut self, v: bool) { self.buf.push(if v { 1u8 } else { 0u8 }); }
+    pub fn put_bytes(&mut self, b: &[u8]) {
+        self.put_u64(b.len());
+        self.buf.append(b);
+    }
+}
+
+pub struct Reader {
+    pub data: []u8,
+    pub pos: u64,
+}
+
+impl Reader {
+    pub fn new(data: []u8) -> Reader { Reader { data, pos: 0 } }
+    pub fn get_u8(&mut self) -> u8? {
+        if self.pos >= self.data.len() { return None; }
+        v := self.data[self.pos];
+        self.pos += 1;
+        Some(v)
+    }
+    pub fn get_u16(&mut self) -> u16? {
+        lo := self.get_u8()?.u16();
+        hi := self.get_u8()?.u16();
+        Some(lo | (hi << 8))
+    }
+    pub fn get_u64(&mut self) -> u64? {
+        mut out := 0u64;
+        for i in 8u64 {
+            b := self.get_u8()?.u64();
+            out = out | (b << (i * 8));
+        }
+        Some(out)
+    }
+    pub fn get_i64(&mut self) -> i64? { Some(self.get_u64()?.i64()) }
+    pub fn get_f64(&mut self) -> f64? { Some(f64::from_bits(self.get_u64()?)) }
+    pub fn get_bool(&mut self) -> bool? { Some(self.get_u8()? != 0) }
+    pub fn get_bytes(&mut self) -> ([]u8)? {
+        n := self.get_u64()?;
+        if self.pos + n > self.data.len() { return None; }
+        out := self.data[self.pos..self.pos + n].to_vec();
+        self.pos += n;
+        Some(out)
+    }
+}
+
+pub interface Wire {
+    fn encode(&self, w: &mut Writer) {
+        @for f in fields(Self) {
+            Wire::encode(&self.@f, w);
+        }
+    }
+}
+
+impl Wire for u8 { fn encode(&self, w: &mut Writer) { w.put_u8(self.*); } }
+impl Wire for u16 { fn encode(&self, w: &mut Writer) { w.put_u16(self.*); } }
+impl Wire for u64 { fn encode(&self, w: &mut Writer) { w.put_u64(self.*); } }
+impl Wire for i64 { fn encode(&self, w: &mut Writer) { w.put_i64(self.*); } }
+impl Wire for f64 { fn encode(&self, w: &mut Writer) { w.put_f64(self.*); } }
+impl Wire for bool { fn encode(&self, w: &mut Writer) { w.put_bool(self.*); } }
+impl Wire for string { fn encode(&self, w: &mut Writer) { w.put_bytes(self.bytes()); } }
+impl Wire for []u8 { fn encode(&self, w: &mut Writer) { w.put_bytes(self); } }
+impl Wire for []f64 {
+    fn encode(&self, w: &mut Writer) {
+        w.put_u64(self.len());
+        for i in self.len() { w.put_f64(self[i]); }
+    }
+}
+impl Wire for [16]u8 {
+    fn encode(&self, w: &mut Writer) {
+        for i in 16 { w.put_u8(self[i]); }
+    }
+}
+
+fn main() {
+    println("phase4-codec-10 fixture staged");
+}

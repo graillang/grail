@@ -43,10 +43,12 @@ rules settle it; every rule is pinned by automated tests in `tools/`.
    *Tests:* `tools/test-composition.mjs` (`t04`), `tools/test-native.mjs`.
 
 7. **Composition without special cases.**
-   Type equality is structural and fail-closed across wrappers, generics, value generics, arrays,
-   closures, and `dyn` objects. Patterns, expected-type propagation, and derives follow uniform rules
-   regardless of nesting depth or syntactic position.
-   *Tests:* `tools/test-composition.mjs` (`t01`–`t14`), `tools/semantic-consistency-test.mjs`.
+   Type equality is structural and fail-closed across wrappers, generics (`T: Copy`, `$copy W<T: Copy>`),
+   value generics, arrays, closures, and `dyn` objects. One unified two-phase pattern engine with
+   Maranget exhaustiveness covers every position (`match`, `if`, `while`, `:= else`, `for`, `:=`,
+   and irrefutable parameters) across unit, multi-payload tuple, and struct variants, slices, open
+   ranges, and `as` bindings.
+   *Tests:* `tools/test-composition.mjs` (`t01`–`t14`), `tools/test-phase3-probes.mjs`, `tools/semantic-consistency-test.mjs`.
 
 8. **Everyday standard methods resolve on demand from receiver type (S15).**
    Standard methods in `strings`, `vecs`, `iter`, `math`, `bytes`, `clone`, `default`, `sync`, and
