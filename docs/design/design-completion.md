@@ -175,20 +175,21 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
   - Verification matrix (zero `GRAIL_COMPILER`, using freshly reseeded bootstrap `a7b17dd2e`): `test-native` native **3,950/3,950** & LLVM **3,711/3,711**, `test-mir-parity` **1,346×2** (`99.6%` MIR), `fuzz-differential` v2 **500/500**, `test-cli` **750/750**, `test-selfhost` **PASS (94,510,350B)**, `interface-test` **26/26 proofs + 33-module self-host + corpus PASS**, `loan-facts-test` **88/88**, `fmt-corpus-test` **4,004/4,004**, `test-ffi` **34/34**, `test-check` **22/22 + 1,565/1,565**, `modules-test` **147/147**, `bindgen-test` **111/111**, `test-authority` **127/127**, `pkg-test` **142/142**, `lsp-test` **299/299**, `grammar-test` **396/396**, `test-dbg` **14/14**, `test-reference` **13/13**, `test-removed-spellings` **31/31**, `test-mistakes` **90/90**, `book` **83/83 + 16/16**, `borg` **14/14 + 26/26**, `semantic-consistency` **28/28**, `test-design-rules` **12/12**, `ci lint` **156/156**.
   - Straggler sweep across `compiler lib book examples editors borg bench docs/*.md README.md` (excluding historical `docs/design/`, `docs/migration-0.9.md`, `test-removed-spellings`, `test-mistakes`, converter scripts, and error hints naming replacements): **0 hits** for `pub(crate)`, `error!`, `cfn(`, `core::using`, ` with {`, `Fn<no_`, `drop(no_`, `: linear`, `$pure`/`$bounded`, `Fn<keep`, `extern "C" blocking`, and `^dyn`/`^Fn`/`^T` in docs/book.
 
-### Phase 3: enums and patterns
-- [ ] One pattern parser that builds a small tree, and one lowering that tests everything first and binds or moves second.
-- [ ] Forms: name, `_`, literal, range, text, tuple, struct with literal fields and `..`, variant, or-pattern, type pattern, nested to any depth, owned payloads included.
-- [ ] Positions: match arms at top level and nested, `if`, `while`, `else` bindings, `for`, `:=`, and parameters where the pattern cannot fail.
-- [ ] `match (a, b)`.
-- [ ] S3, S4 and S13.
-- [ ] Exhaustiveness and unreachable arms across tuples, structs and nested variants, naming a missing case.
-- [ ] `return`, `break` and `continue` as an arm body without braces.
-- [ ] In every position, a miss leaves the value with its owner. Linear and must-handle values stay enforced.
-- [ ] Variants with several fields and with named fields: construction, patterns, derives, reflection, `.iface`, debug output.
+### Phase 3: enums and patterns *(COMPLETE — reseeded at `26dc9aff1`, closed on `main`)*
+- [x] One pattern parser that builds a small tree, and one lowering that tests everything first and binds or moves second (`compiler/patterns.grl` + `pat_parse`/`pat_check`/`pat_test`/`pat_bind_ref`/`pat_bind_owned` in `compiler/native.grl`, `2621609fc`).
+- [x] Forms: name, `_`, literal, range, text, tuple, struct with literal fields and `..`, variant, or-pattern, type pattern, nested to any depth, owned payloads included (`test-phase3-probes.mjs` 66/66 `--all-backends`, `test-native.mjs` 3,958/3,958).
+- [x] Positions: match arms at top level and nested, `if`, `while`, `else` bindings, `for`, `:=`, and parameters where the pattern cannot fail.
+- [x] `match (a, b)`.
+- [x] S3, S4 and S13 (enforced strictly at `271865c42`; `test-removed-spellings.mjs` 35/35; `tools/migrate-p3.py` 11/11 self-tests; entire repo migrated).
+- [x] Exhaustiveness and unreachable arms across tuples, structs, nested variants, integer/`char` intervals (skipping UTF-16 surrogates), slices, and fixed-length `[N]T` arrays, naming a missing case (`compiler/patterns.grl`, including O(1) all-wild / large-struct fast-path at `75f6b1788` and `$non_exhaustive` E0011 hint).
+- [x] `return`, `break` and `continue` as an arm body without braces.
+- [x] In every position, a miss leaves the value with its owner. Linear and must-handle values stay enforced (borrowed guards preserve owned/linear payloads on fallthrough; guard-used bindings propagate `W0005` cleanly).
+- [x] Variants with several fields and with named fields: construction, patterns, derives (`Eq`, `Ord`, `Hash`, `Clone`, `Debug`, `Error`), reflection, `.iface`, debug output.
 - [x] Checked integer to enum conversion (`Mode::from_u8(x)` gives `Mode?`), `Atomic` of a fieldless enum, ordering through `$derive(Ord)`.
-- [ ] Delete `pattern_loop`, `scalar_match`, `record_match`, `let_else_stmt`, `text_match`, `sub_pattern` and the old `match_statement` paths. Report lines before and after.
-- [ ] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S16 (slice patterns `[first, ..rest]`, open ranges `10..`, `Some(n) as whole`), in every pattern position, with exhaustiveness (10/10 additions).
-- [ ] Reseed all three bootstrap targets (`x86_64`, `aarch64`, `riscv64`) after migrating `compiler/` and `lib/` to S3/S4/S13 and removing old pattern/Result match paths (added per reviewer 01a29afd agreement).
+- [x] Delete `pattern_loop` (271), `scalar_match` (367), `record_match` (211), `let_else_stmt` (100), `text_match` (160), `sub_pattern` (94), `match_statement` (601) — **1,804 lines** across the 7 named functions, **39 legacy pattern functions (~2,980 lines)** deleted in total (including `if_let`, `enum_or_arm`, `bind_payload_ref`, `bind_payload_address`). Line counts: `compiler/native.grl` `102715` (pre-P3.3) -> `103812` (post-P3.5, `+1097`); `compiler/patterns.grl` `1628` lines.
+- [x] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S16 (slice patterns `[first, ..rest]`, `[..init, last]`, `[first, ..mid, last]`, open ranges `..0` / `10..`, `Some(n) as whole` with double-move rejection), in every pattern position, with exhaustiveness (10/10 additions).
+- [x] Reseed all three bootstrap targets (`x86_64`, `aarch64`, `riscv64`) after migrating `compiler/` and `lib/` to S3/S4/S13 and removing old pattern/Result match paths (`26dc9aff1`; all 3 targets verified direct self-hosting byte-for-byte; `selfhost` stage-2 == stage-3 `95,866,496` bytes; full 26-suite matrix green with zero `GRAIL_COMPILER`).
+- *Phase 3 §6 Straggler sweep (all EMPTY):* `rg -n '^fn (pattern_loop|scalar_match|record_match|let_else_stmt|text_match|sub_pattern|match_statement|if_let|enum_or_arm|bind_payload_ref|bind_payload_address)\b' compiler/`, `rg -n 'PAT_ALLOW_LEGACY_P3|PF_VAR_LEGACY_BARE' compiler/`, `rg -n '^\s+\(\)\s*=>' compiler/ lib/ examples/ borg/ bench/ tests/authority/`, `rg -n 'Each variant takes zero or one payload' docs/ book/`.
 
 ### Phase 4: generics, effects and `dyn`
 - [ ] `T: Copy`, and `$copy struct W<T: Copy>`.
@@ -221,6 +222,7 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] `for x in xs { if better { best = x; } }` can return `best` (10/10 additions).
 - [ ] Arrays, records, vectors and floats computed at compile time, as `const` and `static`; no message mentions a "lazy tier" (10/10 additions).
 - [ ] `const`, `type`, `struct`, `enum` and generic functions inside a function (10/10 additions).
+- [ ] `&mut [T]::swap(i, j)` works on mutable slices of any type (including generic `T`) so in-place generic `sort` needs no workaround (discovered by session `01a29afd` Track 16, probe `p5_mut_slice_swap`).
 
 ### Phase 6: closures and threads
 - [ ] `thread::spawn`, scoped spawn and `pool::spawn` take `FnOnce`.
