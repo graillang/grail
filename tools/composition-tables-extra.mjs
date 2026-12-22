@@ -842,4 +842,92 @@ fn main() {
     add(T, 'td_raw_ptr_pointee_fn_ptr', `fn g(_x: *u64) -> u64 { 1 }\nfn main() { f: fn(*i64) -> u64 = g; _ := f; }`, { expect: 'refused', reason: '*u64 vs *i64 must not mix in fn pointers' });
   }
 
+  // -------------------------------------------------------------------------
+  // H. t14_nested_wrappers: 7 value kinds x 11 nested wrapper shapes (77 cells
+  //    from nested-wrappers.json) + 6 nested positive cases + 6 safety/syntax
+  //    refusal cases = 89 cells.
+  // -------------------------------------------------------------------------
+  {
+    const T = 't14_nested_wrappers';
+    const nwPath = join(root, 'tests/design-completion/nested-wrappers.json');
+    const nw = JSON.parse(readFileSync(nwPath, 'utf8'));
+    const normVecCols = new Set(['vector in E!(T?)', 'vector in !(T?)', 'vector in T??']);
+    let nwIdx = 0;
+    for (const [k, entry] of Object.entries(nw)) {
+      nwIdx += 1;
+      let src = entry.source;
+      if (normVecCols.has(k)) {
+        src = src.replaceAll('[]u8?', '([]u8)?');
+      }
+      const slug = k.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+      const id = `nw_${String(nwIdx).padStart(2, '0')}_${slug}`;
+      add(T, id, src, { expect: 'ok', stdout: '7' });
+    }
+
+    // Extra nested expected-type positive cases
+    add(T, 'nw_extra_none_in_res_opt', `$derive(Error) struct Bad { n: u64 = 0 }
+fn mk() -> Bad!(u8?) { None }
+fn main() { if mk().expect("e").is_none() { println("ok"); } }`, { expect: 'ok', stdout: 'ok' });
+    add(T, 'nw_extra_ok_in_opt_res', `$derive(Error) struct Bad { n: u64 = 0 }
+fn mk() -> (Bad!u8)? { Ok(7) }
+fn main() { if Some(r) := mk() { println(r.expect("e").u64()); } }`, { expect: 'ok', stdout: '7' });
+    add(T, 'nw_extra_same_err_nested_res', `$derive(Error) struct Bad { n: u64 = 0 }
+fn mk() -> Bad!(Bad!u8) { Ok(Ok(7)) }
+fn main() { println(mk().expect("e1").expect("e2").u64()); }`, { expect: 'ok', stdout: '7' });
+    add(T, 'nw_extra_inner_err_nested_res', `$derive(Error) struct Bad { n: u64 = 0 }
+$derive(Error) struct Bad2 { m: u64 = 0 }
+fn mk() -> Bad!(Bad2!u8) { Ok(Err(Bad2 { m: 9 })) }
+fn main() {
+    match mk().expect("e1") {
+        e: Bad2 => { println(e.m); },
+        _: u8 => { assert(false); },
+    }
+}`, { expect: 'ok', stdout: '9' });
+    add(T, 'nw_extra_dot_variant_in_res_opt', `$derive(Error) struct Bad { n: u64 = 0 }
+enum Color { Red, Blue }
+fn mk() -> Bad!(Color?) { Some(.Red) }
+fn main() {
+    if Some(c) := mk().expect("e") {
+        match c { Red => { println("7"); }, Blue => { assert(false); } }
+    }
+}`, { expect: 'ok', stdout: '7' });
+    add(T, 'nw_extra_generic_struct_in_res_opt', `$derive(Error) struct Bad { n: u64 = 0 }
+struct Wrap<T> { x: T }
+fn mk() -> Bad!(Wrap<u8>?) { Some(Wrap { x: 7 }) }
+fn main() {
+    if Some(w) := mk().expect("e") { println(w.x.u64()); }
+}`, { expect: 'ok', stdout: '7' });
+
+    // Negative safety & syntax refusal cases (must be refused at compile time)
+    add(T, 'nw_refuse_raw_opt_concrete_closure', `fn main() {
+    f := || 7;
+    raw_opt := Some(f);
+    bad_opt: (^Fn<Owned>() -> u64)? = raw_opt;
+    if Some(g) := bad_opt { println(g()); }
+}`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside Option cannot unify with boxed ^Fn inside Option' });
+    add(T, 'nw_refuse_raw_tuple_concrete_closure', `fn main() {
+    k := 7;
+    f := [copy k] || k;
+    p := (f, 1);
+    q: (^Fn<Owned>() -> u64, u64) = p;
+    (g, _) := q;
+    println(g());
+}`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside tuple cannot unify with boxed ^Fn inside tuple' });
+    add(T, 'nw_refuse_raw_vec_concrete_closure', `fn main() {
+    f := || 7;
+    v := [f];
+    w: []^Fn<Owned>() -> u64 = v;
+    println(w[0]());
+}`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside vector cannot unify with boxed ^Fn inside vector' });
+    add(T, 'nw_refuse_unparen_abc_result', `struct A { n: u64 = 0 }
+struct B { n: u64 = 0 }
+fn mk() -> A!B!u64 { 7 }
+fn main() {}`, { expect: 'refused', reason: 'unparenthesized A!B!C is non-associative' });
+    add(T, 'nw_refuse_unparen_bangbang', `fn mk() -> !!u64 { 7 }
+fn main() {}`, { expect: 'refused', reason: 'unparenthesized !!T is non-associative' });
+    add(T, 'nw_refuse_unparen_vec_opt', `$derive(Error) struct Bad { n: u64 = 0 }
+fn mk() -> Bad!([]u8?) { Some([1, 2]) }
+fn main() {}`, { expect: 'refused', reason: 'optional vector must be parenthesized as ([]u8)?' });
+  }
+
 }

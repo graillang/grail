@@ -23854,7 +23854,15 @@ fn types_equal_core(
         if (am & CLOSURE_CALL) != (em & CLOSURE_CALL) {
             return false;
         }
-        if (ty_env(&mut c, actual) != 0) && (ty_env(&mut c, expected) != 0) && (ty_env(&mut c, actual) != ty_env(&mut c, expected)) {
+        aenv := ty_env(&mut c, actual);
+        eenv := ty_env(&mut c, expected);
+        if (aenv != 0) && (eenv != 0) && (aenv != eenv) {
+            return false;
+        }
+        if (aenv != 0) && ((em & CLOSURE_BOXED) != 0) {
+            return false;
+        }
+        if (depth > 0) && ((aenv != 0) != (eenv != 0)) {
             return false;
         }
         if !closure_effects_hold(&mut c, actual, em) {
@@ -26122,8 +26130,9 @@ fn make_option_type(c: &mut C, inner: u64) -> u64 {
 fn some_expr(c: &mut C, expected: u64) -> Val {
     expect(&mut c, "(");
     mut inner_hint := NO_TYPE;
-    if (expected != NO_TYPE) && is_type_id(expected) && is_option_storage(&mut c, expected) {
-        ia := type_args(&mut c, expected);
+    opt_exp := unwrap_expected_target(&mut c, expected, EXPECT_OPTION, 0, 0);
+    if (opt_exp != NO_TYPE) && is_type_id(opt_exp) && is_option_storage(&mut c, opt_exp) {
+        ia := type_args(&mut c, opt_exp);
         if ia.len() == 1 {
             inner_hint = ia[0];
         }
@@ -26160,7 +26169,8 @@ fn some_expr(c: &mut C, expected: u64) -> Val {
 // required when success and failure share a concrete type (e.g. `u64!u64`).
 fn result_role_expr(c: &mut C, is_ok: bool, expected: u64) -> Val {
     expect(&mut c, "(");
-    if (expected == NO_TYPE) || !is_type_id(expected) || !is_result_union(&mut c, expected) {
+    res_exp := unwrap_expected_target(&mut c, expected, EXPECT_RESULT, 0, 0);
+    if (res_exp == NO_TYPE) || !is_type_id(res_exp) || !is_result_union(&mut c, res_exp) {
         diag_help(&mut c, "give a result union type context, e.g. `r: E!T = Ok(v)` or return from a function returning `E!T`");
         if is_ok {
             fail(&mut c, "`Ok(..)` requires a result union expected type");
@@ -26168,6 +26178,7 @@ fn result_role_expr(c: &mut C, is_ok: bool, expected: u64) -> Val {
             fail(&mut c, "`Err(..)` requires a result union expected type");
         }
     }
+    expected := res_exp;
     args := type_args(&mut c, expected);
     s := result_success_count(&mut c, expected);
     lo := if is_ok { 0 } else { s };
@@ -26541,8 +26552,9 @@ fn parse_type(c: &mut C) -> u64 {
     stop_at_option := c.no_option.replace(0);
     start := c.pos;
     if eat(&mut c, "!") {
+        inner_start := c.pos;
         inner := parse_union_member(&mut c);
-        if is(&mut c, "!") || is_result_union(&mut c, inner) {
+        if is(&mut c, "!") || (!is_at(&mut c, inner_start, "(") && is_result_union(&mut c, inner)) {
             fail(&mut c, "result type `!` is non-associative");
         }
         if is(&mut c, "|") {
@@ -26622,8 +26634,9 @@ fn parse_type(c: &mut C) -> u64 {
             if had_pipe {
                 fail(&mut c, "group union errors before `!` as `(E1 | E2)!T`");
             }
+            s_start := c.pos;
             s := parse_union_member(&mut c);
-            if is(&mut c, "!") || is_result_union(&mut c, s) {
+            if is(&mut c, "!") || (!is_at(&mut c, s_start, "(") && is_result_union(&mut c, s)) {
                 fail(&mut c, "result type `!` is non-associative");
             }
             if is(&mut c, "|") {
@@ -54246,14 +54259,19 @@ fn constructor_hint(c: &mut C, decl: u64, explicit: u64) -> u64 {
     if explicit != NO_TYPE {
         return explicit;
     }
+    if (c.fnval_hint != NO_TYPE) && is_type_id(c.fnval_hint) {
+        h := unwrap_expected_target(&mut c, c.fnval_hint, EXPECT_DECL, decl, 0);
+        if h != NO_TYPE {
+            return h;
+        }
+    }
     result := c.result;
     // No `-> T` to read the type from: `c.result` is unknown where nothing is being returned
     // (a top-level statement, and every expression compiled in isolation for inference).
     if result != 18446744073709551615 {
-        if ty_kind(&mut c, result) == 8 {
-            if ty_arg(&mut c, result) == decl {
-                return result;
-            }
+        h := unwrap_expected_target(&mut c, result, EXPECT_DECL, decl, 0);
+        if h != NO_TYPE {
+            return h;
         }
     }
     return NO_TYPE;
@@ -65764,60 +65782,88 @@ fn closure_erase(c: &mut C, v: Val, expected: u64) -> Val {
     }
     return move_as(&mut c, v, expected);
 }
-// Unwrap an Option (`T?`) or union (`E!T`, `!T`, `A | B`) expected type when strictly one member
-// matches the target category: `want_box == true` looks for boxed targets (`^dyn I`, `^T`, `^Fn`),
-// `want_box == false` looks for callable targets (`Fn`/`fn`). Returns `expected` unchanged if none
-// or more than one member matches.
-fn unwrap_expected_for(c: &mut C, expected: u64, want_box: bool) -> u64 {
-    if (expected == 0) || (expected == NO_TYPE) || !is_type_id(expected) {
+// Single canonical recursive expected-type unwrapper across all wrapper types (`T?`, `E!T`, `!T`,
+// `A | B`). Every expression form (`Some`, `Ok`/`Err`, tuples, vectors/arrays/maps, `^x`, closures,
+// `.Variant`, struct/enum constructors, and text literals) consults this helper rather than
+// peeling one ad-hoc wrapper layer.
+const EXPECT_CALLABLE: u64 = 1;
+const EXPECT_BOX: u64 = 2;
+const EXPECT_OPTION: u64 = 3;
+const EXPECT_RESULT: u64 = 4;
+const EXPECT_TUPLE: u64 = 5;
+const EXPECT_COLLECTION: u64 = 6;
+const EXPECT_ENUM: u64 = 7;
+const EXPECT_DECL: u64 = 8;
+const EXPECT_STR_REF: u64 = 9;
+const EXPECT_STR_VIEW: u64 = 10;
+
+fn matches_expected_goal(c: &mut C, ty: u64, goal: u64, extra: u64) -> bool {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return false;
+    }
+    t := base_type(&mut c, ty);
+    k := ty_kind(&mut c, t);
+    if goal == EXPECT_CALLABLE {
+        return (k == 20) || (k == 12);
+    }
+    if goal == EXPECT_BOX {
+        return (k == 33) || (k == 38) || ((k == 20) && ((ty_mode(&mut c, t) & CLOSURE_BOXED) != 0));
+    }
+    if goal == EXPECT_OPTION {
+        return is_option_storage(&mut c, t);
+    }
+    if goal == EXPECT_RESULT {
+        return is_result_union(&mut c, t);
+    }
+    if goal == EXPECT_TUPLE {
+        return (k == 8) && (ty_arg(&mut c, t) == extra);
+    }
+    if goal == EXPECT_COLLECTION {
+        return is_vector_type(&mut c, t) || is_array(&mut c, t) || is_map_type(&mut c, t);
+    }
+    if goal == EXPECT_ENUM {
+        return (k == 8) && (c.decls[type_decl(&c, t)].is_enum != 0)
+            && !is_option_storage(&mut c, t) && !is_union(&mut c, t);
+    }
+    if goal == EXPECT_DECL {
+        return (k == 8) && (ty_arg(&mut c, t) == extra);
+    }
+    if goal == EXPECT_STR_REF {
+        return (k == 7) && (ty_mode(&mut c, t) == 0) && (ty_kind(&mut c, ty_arg(&mut c, t)) == 4);
+    }
+    if goal == EXPECT_STR_VIEW {
+        if (k == 5) && (ty_mode(&mut c, t) == 0) {
+            return true;
+        }
+        return (k == 27) && (ty_mode(&mut c, t) == 0) && byte_elem(&mut c, ty_arg(&mut c, t));
+    }
+    return false;
+}
+
+fn unwrap_expected_target(c: &mut C, expected: u64, goal: u64, extra: u64, depth: u64) -> u64 {
+    if (depth > 16) || (expected == 0) || (expected == NO_TYPE) || !is_type_id(expected) {
+        return NO_TYPE;
+    }
+    if matches_expected_goal(&mut c, expected, goal, extra) {
         return expected;
     }
-    k := ty_kind(&mut c, expected);
-    if want_box {
-        if (k == 33) || (k == 38) || ((k == 20) && ((ty_mode(&mut c, expected) & CLOSURE_BOXED) != 0)) {
-            return expected;
-        }
-    } else {
-        if (k == 20) || (k == 12) {
-            return expected;
-        }
+    t := base_type(&mut c, expected);
+    if is_option_storage(&mut c, t) {
+        od := ty_arg(&mut c, t);
+        pty := field_type(&mut c, t, find_field(&mut c, od, "Some"));
+        return unwrap_expected_target(&mut c, pty, goal, extra, depth + 1);
     }
-    if is_option_storage(&mut c, expected) {
-        od := ty_arg(&mut c, expected);
-        pty := field_type(&mut c, expected, find_field(&mut c, od, "Some"));
-        inner := unwrap_expected_for(&mut c, pty, want_box);
-        if inner != pty {
-            return inner;
-        }
-        pk := if is_type_id(pty) { ty_kind(&mut c, pty) } else { 0 };
-        if want_box {
-            if (pk == 33) || (pk == 38) || ((pk == 20) && ((ty_mode(&mut c, pty) & CLOSURE_BOXED) != 0)) {
-                return pty;
-            }
-        } else {
-            if (pk == 20) || (pk == 12) {
-                return pty;
-            }
-        }
-        return expected;
-    }
-    if is_union(&mut c, expected) {
-        args := type_args(&mut c, expected);
+    if is_union(&mut c, t) {
+        args := type_args(&mut c, t);
         mut found := 0;
-        mut picked := expected;
+        mut picked := NO_TYPE;
         for i in args.len() {
             m := args[i];
-            if !is_type_id(m) {
+            if (m == NO_TYPE) || !is_type_id(m) {
                 continue;
             }
-            cand := unwrap_expected_for(&mut c, m, want_box);
-            ck := ty_kind(&mut c, cand);
-            ok := if want_box {
-                (ck == 33) || (ck == 38) || ((ck == 20) && ((ty_mode(&mut c, cand) & CLOSURE_BOXED) != 0))
-            } else {
-                (ck == 20) || (ck == 12)
-            };
-            if ok {
+            cand := unwrap_expected_target(&mut c, m, goal, extra, depth + 1);
+            if cand != NO_TYPE {
                 found += 1;
                 picked = cand;
             }
@@ -65826,11 +65872,25 @@ fn unwrap_expected_for(c: &mut C, expected: u64, want_box: bool) -> u64 {
             return picked;
         }
     }
+    return NO_TYPE;
+}
+
+fn unwrap_expected_or(c: &mut C, expected: u64, goal: u64, extra: u64) -> u64 {
+    got := unwrap_expected_target(&mut c, expected, goal, extra, 0);
+    if got != NO_TYPE {
+        return got;
+    }
     return expected;
 }
 // Whether `adopt_value` can implicitly convert a value of type `actual` to `target` (used when
 // selecting a unique union/result/option member to wrap into).
 fn can_adopt_into_member(c: &mut C, actual: u64, target: u64, start: u64, end: u64) -> bool {
+    return can_adopt_into_member_rec(&mut c, actual, target, start, end, 0);
+}
+fn can_adopt_into_member_rec(c: &mut C, actual: u64, target: u64, start: u64, end: u64, depth: u64) -> bool {
+    if depth > 8 {
+        return false;
+    }
     if !is_type_id(actual) || !is_type_id(target) {
         return false;
     }
@@ -65964,13 +66024,37 @@ fn can_adopt_into_member(c: &mut C, actual: u64, target: u64, start: u64, end: u
             }
         }
     }
+    if (c.flit_start == start) && (c.flit_end == end) && is_float(&mut c, actual)
+        && (ty_kind(&mut c, target) != 10) && is_f32(&mut c, target) {
+        return true;
+    }
+    if (c.lit_start == start) && (c.lit_end == end) && ((actual == 0) || (c.lit_negative != 0))
+        && (ty_kind(&mut c, target) != 10) && literal_target(&mut c, target)
+        && (literal_fits(&mut c, target, c.lit_value, c.lit_negative) != 0) {
+        return true;
+    }
     if is_option_storage(&mut c, target) && !is_option_storage(&mut c, actual) {
         if (c.none_start == start) && (c.none_end == end) {
             return true;
         }
         od := ty_arg(&mut c, target);
         pty := field_type(&mut c, target, find_field(&mut c, od, "Some"));
-        if is_type_id(pty) && can_adopt_into_member(&mut c, actual, pty, start, end) {
+        if is_type_id(pty) && can_adopt_into_member_rec(&mut c, actual, pty, start, end, depth + 1) {
+            return true;
+        }
+    }
+    if is_union(&mut c, target) && !is_union(&mut c, actual) {
+        if erased_result(&mut c, target) && !is_erased_error(&mut c, actual) && implements_error(&mut c, actual) {
+            return true;
+        }
+        targs := type_args(&mut c, target);
+        mut ufound := 0;
+        for ui in targs.len() {
+            if can_adopt_into_member_rec(&mut c, actual, targs[ui], start, end, depth + 1) {
+                ufound += 1;
+            }
+        }
+        if ufound == 1 {
             return true;
         }
     }
@@ -66183,7 +66267,13 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
     }
     if is_union(&mut c, expected) && (same_type(&mut c, v.ty, expected) == 0) {
         args := type_args(&mut c, expected);
-        if is_union(&mut c, v.ty) {
+        mut direct_member := false;
+        for di in args.len() {
+            if same_type(&mut c, v.ty, args[di]) != 0 {
+                direct_member = true;
+            }
+        }
+        if is_union(&mut c, v.ty) && !direct_member {
             expected_result := is_result_union(&mut c, expected);
             actual_result := is_result_union(&mut c, v.ty);
             if expected_result != actual_result {
@@ -67415,7 +67505,7 @@ fn capture_place(c: &mut C, name: &[u8], write: u64) -> Val {
 // `map` is the call's inference so far: a parameter whose type mentions an unfixed type parameter is
 // left unknown.
 fn closure_hint(c: &mut C, expected: u64, map: &[]u64) {
-    eff := unwrap_expected_for(&mut c, expected, false);
+    eff := unwrap_expected_or(&mut c, expected, EXPECT_CALLABLE, 0);
     k := ty_kind(&mut c, eff);
     if (k != 20) && (k != 12) {
         return;
@@ -69790,7 +69880,7 @@ fn box_borrow(c: &mut C, value: Val, write: u64) -> Val {
 // `^expr` (grail-0.4.0-spec.md, 1.3): heap-allocates a single `T` (inline words for framed `T`,
 // one 8-byte word cell otherwise) and moves the operand, a unary expression, into it.
 fn box_new_value(c: &mut C, expected: u64) -> Val {
-    eff := unwrap_expected_for(&mut c, expected, true);
+    eff := unwrap_expected_or(&mut c, expected, EXPECT_BOX, 0);
     if (eff != NO_TYPE) && is_type_id(eff) && (ty_kind(&mut c, eff) == 33) {
         concrete := expr(&mut c, 11);
         return dyn_box(&mut c, concrete, eff);
@@ -75926,17 +76016,7 @@ fn map_expression(c: &mut C, expected: u64) -> Val {
     // the context fixes is honoured first: a vector type reads the literal as `T[...]` would.
     mut lit_expected := expected;
     if (c.raw == 0) && (lit_expected != NO_TYPE) && is_type_id(lit_expected) {
-        if is_option_storage(&mut c, lit_expected) {
-            oa := type_args(&mut c, lit_expected);
-            if oa.len() == 1 {
-                lit_expected = oa[0];
-            }
-        } else if is_result_union(&mut c, lit_expected) && (result_success_count(&mut c, lit_expected) == 1) {
-            ra := type_args(&mut c, lit_expected);
-            if ra.len() >= 1 {
-                lit_expected = ra[0];
-            }
-        }
+        lit_expected = unwrap_expected_or(&mut c, lit_expected, EXPECT_COLLECTION, 0);
     }
     if is_vector_type(&mut c, lit_expected) {
         return collection_literal(&mut c, lit_expected, (lit_expected == 2).u64());
@@ -76326,16 +76406,21 @@ fn dot_variant(c: &mut C, expected: u64) -> Val {
     name := ident(&mut c);
     mut target := NO_TYPE;
     if (expected != NO_TYPE) && is_type_id(expected) {
-        et := base_type(&mut c, expected);
-        if (ty_kind(&mut c, et) == 8) && (c.decls[type_decl(&c, et)].is_enum != 0) {
-            if is_option_storage(&mut c, et) && !same(name, "Some") && !same(name, "None") {
-                inner := base_type(&mut c, field_type(&mut c, et, success_variant(&mut c, ty_arg(&mut c, et))));
-                if (ty_kind(&mut c, inner) == 8) && (c.decls[type_decl(&c, inner)].is_enum != 0) {
-                    v := variant(&mut c, ty_arg(&mut c, inner), name, inner);
+        if same(name, "Some") || same(name, "None") {
+            opt := unwrap_expected_target(&mut c, expected, EXPECT_OPTION, 0, 0);
+            if opt != NO_TYPE {
+                v := variant(&mut c, ty_arg(&mut c, opt), name, opt);
+                return adopt_value(&mut c, v, dot_at, c.pos, expected);
+            }
+        } else {
+            en := unwrap_expected_target(&mut c, expected, EXPECT_ENUM, 0, 0);
+            if en != NO_TYPE {
+                if same_type(&mut c, en, expected) != 0 {
+                    target = en;
+                } else {
+                    v := variant(&mut c, ty_arg(&mut c, en), name, en);
                     return adopt_value(&mut c, v, dot_at, c.pos, expected);
                 }
-            } else {
-                target = et;
             }
         }
     }
@@ -76747,22 +76832,8 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             }
             d := tuple_decl(&mut c, count);
             mut texplicit := NO_TYPE;
-            mut te := expected;
-            if (c.raw == 0) && (te != NO_TYPE) && is_type_id(te) {
-                if is_option_storage(&mut c, te) {
-                    oa := type_args(&mut c, te);
-                    if oa.len() == 1 {
-                        te = oa[0];
-                    }
-                } else if is_result_union(&mut c, te) && (result_success_count(&mut c, te) == 1) {
-                    ra := type_args(&mut c, te);
-                    if ra.len() >= 1 {
-                        te = ra[0];
-                    }
-                }
-            }
-            if (te != NO_TYPE) && is_type_id(te) && (ty_kind(&mut c, te) == 8) && (ty_arg(&mut c, te) == d) {
-                texplicit = te;
+            if (c.raw == 0) && (expected != NO_TYPE) && is_type_id(expected) {
+                texplicit = unwrap_expected_target(&mut c, expected, EXPECT_TUPLE, d, 0);
             }
             c.positional = 1;
             return record(&mut c, d, texplicit);
@@ -79939,18 +80010,13 @@ fn string_literal_for_ref(c: &mut C, expected: u64) -> bool {
     if !standalone_string_literal(&mut c) || !is_type_id(expected) {
         return false;
     }
-    return (ty_kind(&mut c, expected) == 7) && (ty_mode(&mut c, expected) == 0)
-        && (ty_kind(&mut c, ty_arg(&mut c, expected)) == 4);
+    return unwrap_expected_target(&mut c, expected, EXPECT_STR_REF, 0, 0) != NO_TYPE;
 }
 fn string_literal_for_view(c: &mut C, expected: u64) -> bool {
     if !standalone_string_literal(&mut c) || !is_type_id(expected) {
         return false;
     }
-    if (ty_kind(&mut c, expected) == 5) && (ty_mode(&mut c, expected) == 0) {
-        return true;
-    }
-    // `&[u8]` spelled as a shared slice: the literal's bytes, read-only, as `b"..."` would be.
-    return (ty_kind(&mut c, expected) == 27) && (ty_mode(&mut c, expected) == 0) && byte_elem(&mut c, ty_arg(&mut c, expected));
+    return unwrap_expected_target(&mut c, expected, EXPECT_STR_VIEW, 0, 0) != NO_TYPE;
 }
 // Whether the operand ending at token `close` is a call's result (`f(..)`, `x.m(..)`): its `)`
 // matches a `(` written right after a name. A field or a binding (`w.workshop == None`) is a place,
@@ -80001,30 +80067,38 @@ fn signed_word(c: &mut C, slot: u64, ty: u64) -> u64 {
     c.mir_cov -= 1;
     return slot;
 }
-// Whether a text literal in a place of type `ty` must become an owned `string`: `ty` is `string`, or an
-// option or error union whose text member is `string` (and none is a `&str` a literal already is).
-fn wants_owned_text(c: &mut C, ty: u64) -> bool {
-    if ty_kind(&mut c, ty) == 4 {
-        return true;
+// Whether a text literal in a place of type `ty` must become an owned `string`: `ty` is `string`, or
+// any nesting of option/union/result whose text member is `string` (and none is a `&str` or `&[u8]`).
+// Returns 0 = none, 1 = wants owned `string`, 2 = borrowed `&str` present (blocks owned promotion).
+fn wants_owned_text_rec(c: &mut C, ty: u64, depth: u64) -> u64 {
+    if (depth > 16) || (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return 0;
     }
-    if is_option_storage(&mut c, ty) || is_result_union(&mut c, ty) {
-        members := type_args(&mut c, ty);
-        mut owned := false;
+    t := base_type(&mut c, ty);
+    if is_str(&mut c, t) {
+        return 2;
+    }
+    if ty_kind(&mut c, t) == 4 {
+        return 1;
+    }
+    if is_option_storage(&mut c, t) || is_union(&mut c, t) {
+        members := type_args(&mut c, t);
+        mut owned := 0;
         for i in members.len() {
-            m := members[i];
-            if (m == NO_TYPE) || !is_type_id(m) {
-                continue;
+            r := wants_owned_text_rec(&mut c, members[i], depth + 1);
+            if r == 2 {
+                return 2;
             }
-            if is_str(&mut c, m) {
-                return false;
-            }
-            if ty_kind(&mut c, m) == 4 {
-                owned = true;
+            if r == 1 {
+                owned = 1;
             }
         }
         return owned;
     }
-    return false;
+    return 0;
+}
+fn wants_owned_text(c: &mut C, ty: u64) -> bool {
+    return wants_owned_text_rec(&mut c, ty, 0) == 1;
 }
 fn expr_expected(c: &mut C, min: u64, expected: u64) -> Val {
     lstart := c.pos;
@@ -80038,7 +80112,8 @@ fn expr_expected(c: &mut C, min: u64, expected: u64) -> Val {
         return static_literal_string_ref(&mut c);
     }
     if (c.raw == 0) && (expected != NO_TYPE) && (expected != 0) && string_literal_for_view(&mut c, expected) {
-        return static_literal_view(&mut c, expected);
+        vtarget := unwrap_expected_target(&mut c, expected, EXPECT_STR_VIEW, 0, 0);
+        return static_literal_view(&mut c, vtarget);
     }
     if (c.raw == 0) && (min <= 3) && (kind(&mut c) == 3) && is_comparison(kind_at(&mut c, c.pos + 1)) {
         first := static_literal_view(&mut c, 0);

@@ -800,7 +800,11 @@ fn main() {
   including mutable and named borrows (`(*T)?` is an optional raw pointer; `*(T?)` is a pointer
   to an optional). This affects types only: `&x?` still propagates before borrowing.
 - **Typed result:** `E!T`, `(E1 | E2)!T`, or `E!(A | B)`. Parenthesize a union next to
-  `!`. A caller can propagate into a larger declared failure set without a wrapper enum.
+  `!`. `!` is non-associative (`A!B!C` and `!!T` are errors), while explicitly parenthesized nested
+  results (`E1!(E2!T)`, `!(E!T)`, `!(!T)`) are allowed. Expected types propagate recursively through
+  nested `T?`, `E!T`, `!T`, and union wrappers (`Some(..)`, `Ok(..)`, `Err(..)`, tuples,
+  collections, arrays, boxed values, closures, `.Variant`, generic constructors, and literals). A
+  caller can propagate into a larger declared failure set without a wrapper enum.
 - **Erased result:** `!T` means `error!T`, including in public signatures, interface methods,
   and calls through `dyn`. It never names an inferred set. Erasure needs no allocation on
   success. On failure, `?` or a direct return stores the typed value and its message in an

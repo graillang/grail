@@ -35,6 +35,18 @@ Objective to set with `create_goal`:
 
 Unchanged: `x.*`, `T?`, `E!T`, `:=` and `if Pat :=`, `[]T`, `[N]T`, `[K: V]`, lifetimes without a tick, `$` for attributes and `@` for compile time, capture lists, `x.u32()` conversions.
 
+### Syntax decisions waiting for the owner (from 10/10 dialectic, 2026-12-22)
+**[SYNTAX]** marks boxes below that wait for the owner's go-ahead via session `01a29afd`.
+
+| # | Proposal | Status |
+|---|---|---|
+| S16 | Slice patterns `[first, ..rest]`, open ranges `10..`, and `Some(n) as whole` to name the whole value. | awaiting owner |
+| S17 | `fn evens(n: u64) -> some Iterator<Item = u64>`: one hidden concrete type, not boxed (last in Phase 4, return position only, stop rule >2% `grail check` overhead or second mechanism). | awaiting owner |
+| S18 | `const` in interfaces and `impl` blocks: `T::ZERO`. | awaiting owner |
+| S19 | `$safe extern "C" fn getpid() -> i32;`: calling it needs no `unsafe`. | awaiting owner |
+| S20 | `$test fn name() { .. }` in any source file, run by `grail test`. | awaiting owner |
+| S21 | `extern "C" fn(..) -> R` replaces the type `cfn(..) -> R`. `pub(package)` replaces `pub(crate)`. `!T` is the only spelling, `error!T` goes. | awaiting owner |
+
 ## 3. Done means all of this
 A box is ticked only when every line holds:
 - the behaviour works on native and LLVM, dev and release, through `check`, `build`, `run` and `run --check`, from source and from `.iface`;
@@ -106,8 +118,8 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Memory safety: returning `&a dyn I` inside a container (`(&a dyn I)?`, `E!(&a dyn I)`, `(&a dyn I, u64)`, `struct W<a> { d: &a dyn I }`, `enum E<a> { A(&a dyn I) }`) returns a pointer to a callee-stack `DynPair` (`dyn_pair_slots`) and segfaults / reads unmapped memory on native & `--check` (discovered while stress-testing P1.4 implicit conversions through `E!T`).
 - [x] Memory safety: const-generic size parameters (`@N: u64`) on structs and enums are never compared during type equality or unification (`V<2>` accepted as `V<9>`, `&mut V<2>` passed to `&mut V<9>`, `fn mk() -> V<9>` returning `V<2>`, `E<2>::A(..)` as `E<9>`, `fn sum<@N>(a: &V<N>, b: &V<N>)` accepting `V<9>` and `V<2>`). Fix every type comparison and unification site (binding, argument, return, field, payload, generic inference, impl selection, interface objects, closures, and `.iface` signatures and caches; discovered by newcomer review / session 01a29afd). (`3b29c7aae`, `985c3c9cf`; unified all type-equality sites behind fail-closed `types_equal_core` covering all 43 `TY_*` kinds — callers audited & unified: `same_type`, `callable_contract`, `require_store_type`, `closure_conversion`, `type_matches`, `inherent_match`, `inherent_same_header`, `heads_intersect`, `infer_type`, `struct_lit`, `variant`, `ffi_prototype_type`, `interface_method` signature check, `.iface` serialization/hashing; `bun tools/test-composition.mjs --table t12_const_generics_x_unification && bun tools/test-composition.mjs --table t13_type_diff_x_meeting_sites` -> 57/57 `size-attacks.json` + 22/23 `t12` + 124/124 `t13`)
 - [x] Soundness: must-use values (`: linear` structs, linear-in-struct, linear-in-option, unhandled `E!T`) silently vanish when moved into `s.spawn([move v] || 1)`, `thread::spawn`, or `pool::spawn`. Enforce `E6202`/`E6200` on every spawn consumer (discovered by Phase 0 review / session 01a29afd). (`dbd1f2e7d`; `bun tools/test-composition.mjs --table t10_errors_linear_x_control && bun tools/test-native.mjs --filter linear` -> all 15 spawn/FnOnce leak cells refused `E6202`/`E6200`, all 5 valid `spawned` cells pass, `linear` 88/88, `spawn` 16/16, `thread` 54/54, `pool` 61/61)
-- [ ] Memory safety & wrapper expected types: `Some(|| 7)` inside `Bad!((^Fn<Owned>() -> u64)?)` (or `!T`, or tuple inside `Option`) crashes in safe code, and `Some(..)` fails to receive expected types through `E!T` (`Bad!(string?)`, `Bad!(u8?)`, `Bad!((^dyn S)?)`, `Bad!([7]u8?)`); unify expected-type propagation through every wrapper (`E!T`, `!T`, `T?`, tuples, etc.) in one place, cover all 77 cells of `tests/design-completion/nested-wrappers.json` in the composition suite, and fix or explain `E!(E!T)` (discovered by session 01a29afd review of `cb06f95f1`).
-- [x] Data loss: failed reads look like empty files (`fs::read("/tmp")`, `fs::read("/proc/self/mem")`, and `f.read(16)` on a directory succeed with 0 bytes). Every read and write path (`fs`, `authority`, `io`, runtime) must propagate errors, with a test for each failure (discovered by newcomer review / session 01a29afd). (P1.6 commit below; `bun tools/test-native.mjs --filter p1_io_error && bun tools/test-composition.mjs --table t10_errors_linear_x_control` -> `t10` 132/137 with 0 CRASH, `fs` 50/50, `authority` 5/5, `net` 6/6, `socket` 3/3, `process` 6/6, `io` 378/378, `tls` 6/6)
+- [x] Memory safety & unified wrapper expected types: `Some(|| 7)` inside `Bad!((^Fn<Owned>() -> u64)?)` (or `!T`, or tuple inside `Option`) crashes in safe code, concrete closures unify with `^Fn` inside containers, and `Some(..)`/`Ok(..)`/`Err(..)`/tuples/collections/constructors/literals fail to receive expected types through nested wrappers (`E!T`, `!T`, `T?`, `A | B`); unify expected-type propagation in one place (`unwrap_expected_target`), cover all 77 cells of `tests/design-completion/nested-wrappers.json`, and allow parenthesized `E!(E!T)` (discovered by session 01a29afd review of `cb06f95f1` + `WORK_ORDER_ADDITIONS.md`). (P1.6b commit below; `bun tools/test-composition.mjs --table t14_nested_wrappers && bun tools/test-native.mjs --filter p1_nested_wrappers && bun tools/test-native.mjs --filter p1_unboxed_closure` -> `t14` 89/89 including 77/77 `nested-wrappers.json`, `closure` 278/278, `result` 90/90, `option` 55/55, `union` 53/53, `dyn` 77/77, `tuple` 19/19)
+- [x] Data loss: failed reads look like empty files (`fs::read("/tmp")`, `fs::read("/proc/self/mem")`, and `f.read(16)` on a directory succeed with 0 bytes). Every read and write path (`fs`, `authority`, `io`, runtime) must propagate errors, with a test for each failure (discovered by newcomer review / session 01a29afd). (`336c2ca31`; `bun tools/test-native.mjs --filter p1_io_error && bun tools/test-composition.mjs --table t10_errors_linear_x_control` -> `t10` 132/137 with 0 CRASH, `fs` 50/50, `authority` 5/5, `net` 6/6, `socket` 3/3, `process` 6/6, `io` 378/378, `tls` 6/6; independently verified 8/8 by session 01a29afd)
 - [x] `$no_alloc` / `$no_block` code calling integer `clamp` with provable bounds is refused, because the effects of `clamp.proved` are unknown across modules. Fix it for every contract function, not only `clamp`. (`9e61718af`; `bun tools/test-native.mjs --filter p1_clamp_proved_no_alloc_no_block_no_panic && bun tools/test-composition.mjs --table t05_effects_x_call_routes`)
 - [ ] `Mutex::try_lock` is refused in `$no_suspend` code, with no call chain in the message.
 - [ ] `[K: ^dyn I]` (carried over to `[K: Box<dyn I>]` in Phase 2) cannot be inserted into; replacing a boxed interface object fails.
@@ -123,6 +135,8 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] `$derive(Ord)` refuses floats while the library orders them. Pick one rule and state it.
 - [x] A local `:=` binding whose RHS contains an `if ... else { ... }` expression is mis-parsed as `Pat := expr else` (`borg/src/tui/tui_qr.grl:149`, `abundance/src/bottleneck_spill.grl:327,336`; discovered by Phase 0 canary). (`25e4981f0`; `bun tools/test-native.mjs --filter p1_bind_rhs_if_else_expr && bun tools/test-composition.mjs --table t01_patterns_x_positions`)
 - [x] Explicit boxed closure literal `^|| 7` returned as `E!T` success value fails type mismatch (`t10::crash_c_explicit_box`; discovered by Phase 0 baseline). (`cb06f95f1`; `bun tools/test-composition.mjs --table t10_errors_linear_x_control` -> 11/11 `crash_*` pass)
+- [ ] Borrowed values inside every wrapper, `&dyn I` included, in the composition tables: `T?`, `E!T`, tuples, structs, enums, vectors, maps, closures (10/10 additions).
+- [ ] Program generator, first version (differential valid programs across native/LLVM/interpreter/dev/release/source/`.iface` + 1-edit invalid programs refused with diagnostic code), running before Phase 2 starts (10/10 additions).
 
 ### Phase 2: one mechanical rewrite
 - [ ] S1, S2, S5 to S12, S14 and S15, with one converter and one reseed of all three targets.
@@ -138,6 +152,8 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] S15: `pool` methods (`par_map`, etc.) keep their import because they start worker threads; document as the explicit exception (flag any other candidate exception to reviewer 01a29afd first).
 - [ ] S15: Unused `use` line emits a warning; remove redundant imports from the whole tree and have the converter do the same for the app copies.
 - [ ] S15: Update imports in reference, book, and style guide; missing-method errors no longer suggest an unneeded import.
+- [ ] **[SYNTAX]** S21 (`extern "C" fn(..) -> R` replaces `cfn(..) -> R`; `pub(package)` replaces `pub(crate)`; `!T` only, `error!T` removed) joins this rewrite so there is still only one (10/10 additions).
+- [ ] Remove the seven `core::using*` functions, `byval` (0 uses in the apps), `$pure`, and `$bounded` (10/10 additions).
 
 ### Phase 3: enums and patterns
 - [ ] One pattern parser that builds a small tree, and one lowering that tests everything first and binds or moves second.
@@ -151,6 +167,7 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Variants with several fields and with named fields: construction, patterns, derives, reflection, `.iface`, debug output.
 - [ ] Checked integer to enum conversion (`Mode::from_u8(x)` gives `Mode?`), `Atomic` of a fieldless enum, ordering through `$derive(Ord)`.
 - [ ] Delete `pattern_loop`, `scalar_match`, `record_match`, `let_else_stmt`, `text_match`, `sub_pattern` and the old `match_statement` paths. Report lines before and after.
+- [ ] **[SYNTAX]** S16 (slice patterns `[first, ..rest]`, open ranges `10..`, `Some(n) as whole`), in every pattern position, with exhaustiveness (10/10 additions).
 - [ ] Reseed all three bootstrap targets (`x86_64`, `aarch64`, `riscv64`) after migrating `compiler/` and `lib/` to S3/S4/S13 and removing old pattern/Result match paths (added per reviewer 01a29afd agreement).
 
 ### Phase 4: generics, effects and `dyn`
@@ -161,6 +178,12 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Effect parameters on interface methods, and through boxed closures.
 - [ ] Expected types reach closure results, `E!T` and map values.
 - [ ] `$derive(Eq, Ord, Hash, Clone, Debug)` across ordinary field types (`[]u64`, `[]string`, `[3]u64`, `[string: u64]`, `Box<T>`, `Arc<T>`, `u64?`, `string?`, `(u64, u64)`, `bool`, `char`, `f64`) and enum payload kinds: make every sensible cell work, and document + test the language reason and diagnostic for every deliberate refusal (discovered by Phase 0 review / session 01a29afd).
+- [ ] `Fn(&P) -> &u64` accepts a callback that returns part of its argument (same elision rule as a function) (10/10 additions).
+- [ ] **[SYNTAX]** S18 (`const` in interfaces and `impl` blocks: `T::ZERO`) (10/10 additions).
+- [ ] `$derive` accepts any interface whose methods all have defaults, and generic code can build a value from its fields so decoding can be derived as well as encoding. Proof: an encoder and decoder written once, used on ten record types copied from the apps (10/10 additions).
+- [ ] Every built-in type (`Option`, `Result`, tuples, slices, vectors, maps, fixed arrays) prints, compares, orders and hashes when its parts do, and derives work through it (10/10 additions).
+- [ ] One small numeric interface built on `ops::*` and S18 constants (`ZERO`, `ONE`); `sum`, `min` and `max` work for every number type (10/10 additions).
+- [ ] **[SYNTAX]** S17 (`-> some Iterator<Item = u64>`), last in Phase 4. Limits: return position of a function or method only; one concrete type for all returns; not in interface methods, fields or parameters. Reuse what `.iface` files already do for generic functions. Stop and report if it adds >2% to `grail check` of the compiler or needs a second mechanism beside generics (10/10 additions).
 
 ### Phase 5: values and containers
 - [ ] `s.* += "x"` works through `&mut string`, and compound assignment works through any exclusive reference.
@@ -172,6 +195,11 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] An emptied vector of linear values can be let go without a dead loop.
 - [ ] A trap the compiler can already see is a compile error: `3 - 5`, `1 << 64`.
 - [ ] Nested boxed callable `Box<Box<Fn<..>>>` (`t08::containers_x_element_kind_boxed_fn__T`) and boxed borrow `Box<&T>` (`t08::containers_x_element_kind_borrow_u64___T`): either work cleanly or refuse for a documented soundness/language reason with a dedicated diagnostic (discovered by Phase 0 baseline).
+- [ ] Any unsigned integer can index a slice or bound a range; no other automatic conversion; a conversion to the type a value already has emits a warning (10/10 additions).
+- [ ] A map with owned keys can be read with the borrowed form of the key: `string` with `&str`, `[]T` with `&[T]` (10/10 additions).
+- [ ] `for x in xs { if better { best = x; } }` can return `best` (10/10 additions).
+- [ ] Arrays, records, vectors and floats computed at compile time, as `const` and `static`; no message mentions a "lazy tier" (10/10 additions).
+- [ ] `const`, `type`, `struct`, `enum` and generic functions inside a function (10/10 additions).
 
 ### Phase 6: closures and threads
 - [ ] `thread::spawn`, scoped spawn and `pool::spawn` take `FnOnce`.
@@ -212,6 +240,19 @@ Usefulness
 
 - [ ] Every deliberate limit is written down with its reason: opaque return types, lending iterators, single-threaded interior mutability, allocator parameters, user-defined derives, macros.
 - [ ] Question for the owner, with a recommendation and evidence: whether sleeping should return a result that must be handled (Borg has 139 `.ignore()` calls). *(Everyday stdlib method imports resolved as S15 in Phase 2.)*
+- [ ] **[SYNTAX]** S19 (`$safe extern "C" fn`) and S20 (`$test fn` in any source file run by `grail test`) (10/10 additions).
+- [ ] `.cstr()` on a literal is safe and adds its own terminator; text built at run time gets an owned, terminated type (10/10 additions).
+- [ ] `FixedVec<T, @N>` and `FixedString<@N>`, usable in `$no_alloc` code (10/10 additions).
+- [ ] A documented open, read in chunks, write and close example for files (10/10 additions).
+- [ ] Audit `$deterministic` with the zero-app-use features (drop if 0 app users and no 1.0 commitment); update the deliberate-limits doc to remove user-defined derives (and opaque return types if S17 is approved) (10/10 additions).
+- [ ] Feature budget: the finished list is no longer than today's `design-completion-usage.json`; show the count at the end of each phase (10/10 additions).
+
+### Confidence (running from Phase 1 through Phase 9)
+- [ ] **Program generator.** Two halves: valid programs agree across native, LLVM, the interpreter, dev, release, source and `.iface` (cold and warm cache); the same programs with one deliberate break (type, size, effect, borrow, must-use value, visibility) are refused with a diagnostic code. Every finding becomes a box and a table cell. Runs at the end of every phase; 1,000,000 programs run clean before Phase 9 closes.
+- [ ] **Newcomer trials** after Phases 2, 5, and 8, run by session `01a29afd` with fresh testers (including HTTP server with graceful shutdown, generic B-tree, zero-alloc binary codec, and C-library CLI tool from Phase 5). Passes when two trials in a row have zero doc/limitation/bug/poor-message failures.
+- [ ] **Rewrites.** Two or three workaround-heavy modules from each app rewritten in the new style on scratch copies; report lines and `unsafe` blocks before and after.
+- [ ] **Specification.** Numbered rules, each linked to the tests that hold it; no rule without a test, and no table without a rule.
+- [ ] **Mistakes.** 30 typical mistakes from Rust, Go, and C++ each get the right cause, place, and fix.
 
 ### Phase 9: finish gates
 - [ ] Gate 1: the composition tables pass. Every refusal has a language reason, a diagnostic and a test.
@@ -223,6 +264,8 @@ Usefulness
 - [ ] Final straggler sweep over the whole repository, with an empty result recorded.
 - [ ] Full project gate on all three targets, and a fresh reseed.
 - [ ] Session 01a29afd reviews independently: reruns the tables, draws the random functions, and attacks the new pattern and prover code. The implementer does not sign off its own work.
+- [ ] Gate 4: a million generated programs with no finding (10/10 additions).
+- [ ] Gate 5: two clean newcomer trials in a row (10/10 additions).
 - [ ] Final report to the owner: what changed, what was struck out and why, and the plan for moving the real apps.
 
-Not in scope: an SMT solver in the compiler, macros, GATs, allocator parameters.
+Refused (with reasons recorded in the docs): allocator parameters, macros, GATs / lending iterators, `RefCell` / single-threaded interior mutability, an SMT solver in the compiler, lock guards, colored `async`, function overloading, implicit error conversion in `?`, automatic number widening, `unsafe interface`, a `c"..."` literal. A `select` form or library type only if the HTTP server needs one.
