@@ -19767,7 +19767,7 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
             if (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 31) {
                 caps := ty_arg(&mut c, bv);
                 bits = bits | fx_cap_call_bits(caps);
-                if (head == HEAD_CLOSURE) || ((head == HEAD_CLOSURE_ONCE) && ((caps & FX_CAP_PURE) != 0)) {
+                if (head == HEAD_CLOSURE) || (head == HEAD_CLOSURE_ONCE) {
                     bits = bits | fx_cap_drop_bits(caps);
                 }
             } else {
@@ -23857,7 +23857,7 @@ fn substitute_effect_mode(c: &mut C, k: u64, mode: u64, map: &[]u64) -> u64 {
             if (mv != NO_TYPE) && is_type_id(mv) && (ty_kind(&mut c, mv) == 31) {
                 caps := ty_arg(&mut c, mv);
                 bound_mode = bound_mode | fx_cap_call_bits(caps);
-                if (k == 20) && (((bound_mode & CLOSURE_ONCE) == 0) || ((caps & FX_CAP_PURE) != 0)) {
+                if k == 20 {
                     bound_mode = bound_mode | fx_cap_drop_bits(caps);
                 }
             } else if (mv != NO_TYPE) && is_type_id(mv) && (ty_kind(&mut c, mv) == 9) {
@@ -45694,16 +45694,38 @@ fn fx_sym(c: &mut C, sym: &[u8]) -> u64 {
 }
 // The name a diagnostic shows for a specialisation: the template's name and this instance's type
 // arguments, so a refusal names `fill<main::File>` rather than the template it came from.
+fn fx_spell_effect_caps(caps: u64) -> []u8 {
+    mut out := copy_bytes("$");
+    if caps == 0 {
+        push_bytes(&mut out, "none");
+        return out;
+    }
+    mut any := false;
+    if (caps & FX_CAP_NO_ALLOC) != 0 { push_bytes(&mut out, "no_alloc"); any = true; }
+    if (caps & FX_CAP_NO_PANIC) != 0 { if any { push_bytes(&mut out, " + "); } push_bytes(&mut out, "no_panic"); any = true; }
+    if (caps & FX_CAP_NO_BLOCK) != 0 { if any { push_bytes(&mut out, " + "); } push_bytes(&mut out, "no_block"); any = true; }
+    if (caps & FX_CAP_NO_SUSPEND) != 0 { if any { push_bytes(&mut out, " + "); } push_bytes(&mut out, "no_suspend"); any = true; }
+    if (caps & FX_CAP_NO_HOST) != 0 { if any { push_bytes(&mut out, " + "); } push_bytes(&mut out, "no_host"); any = true; }
+    if (caps & FX_CAP_DETERMINISTIC) != 0 { if any { push_bytes(&mut out, " + "); } push_bytes(&mut out, "deterministic"); any = true; }
+    if !any { push_bytes(&mut out, "none"); }
+    return out;
+}
 fn fx_instance_name(c: &mut C, name: &[u8], spec: u64) -> []u8 {
     mut out := copy_bytes(name);
     out.push(60);
     args := type_args_for_spec(&mut c, spec);
+    tmpl := c.specs[spec].template;
     for i in args.len() {
         if i != 0 {
             push_bytes(&mut out, ", ");
         }
-        spelling := source_type_name(&mut c, args[i]);
-        push_bytes(&mut out, spelling);
+        if (i < c.funcs[tmpl].bounds.len()) && ((c.funcs[tmpl].bounds[i] & EFFECT_PARAM_BIT) != 0)
+            && is_type_id(args[i]) && (ty_kind(&mut c, args[i]) == 31) {
+            push_bytes(&mut out, fx_spell_effect_caps(ty_arg(&mut c, args[i])));
+        } else {
+            spelling := source_type_name(&mut c, args[i]);
+            push_bytes(&mut out, spelling);
+        }
     }
     out.push(62);
     return out;
@@ -46150,11 +46172,19 @@ fn fx_is_block_root(name: &[u8]) -> bool {
 }
 // rt_error is only the negative-errno predicate, not a failure entry.
 fn fx_panic_root(name: &[u8]) -> bool {
-    return same(name, "rt_abort") || same(name, "rt_fail") || same(name, "rt_trap") || same(name, "rt_refine");
+    return same(name, "rt_abort")
+        || same(name, "rt_fail")
+        || same(name, "rt_trap")
+        || same(name, "rt_refine")
+        || same(name, "rt_fail_message")
+        || same(name, "rt_fail_text")
+        || same(name, "rt_fail_text_with")
+        || same(name, "rt_task_fail");
 }
 // Whether a symbol is one of the runtime's failure entries: a call into one carries `panic` but not
-// `block`, because the failure ends the frame the claim is about (the report written and the thread
-// parked after it are past the guarantee). The leading `_` of a platform prefix is ignored.
+// `block` or `suspend`, because the failure ends the frame the claim is about (the report written,
+// borrow drain, and thread park after it are past the guarantee). The leading `_` of a platform
+// prefix is ignored.
 fn fx_is_fail_name(sym: &[u8]) -> bool {
     mut at := 0;
     if (sym.len() != 0) && (sym[0] == 95) {
@@ -46164,7 +46194,10 @@ fn fx_is_fail_name(sym: &[u8]) -> bool {
     for i in sym.len() - at {
         name.push(sym[at + i]);
     }
-    return fx_panic_root(name) || same(name, "rt_abort_park") || same(name, "rt_abort_final");
+    return fx_panic_root(name)
+        || same(name, "rt_abort_park")
+        || same(name, "rt_abort_final")
+        || same(name, "rt_contain_tail");
 }
 // The mark lives on the call edge (including implicit cleanup), not the callee:
 // two callers of the same function can have different live sets. A type's
@@ -48633,12 +48666,18 @@ fn fx_capture_help(c: &mut C, root: u64, effect: u64) -> []u8 {
     return out;
 }
 fn fx_cleanup_report(c: &mut C) {
+    // Report invocation violations before uncalled-cleanup violations so the primary call-site
+    // effect error (e.g. `no_block`) is shown before secondary uncalled-drop cleanup bounds.
+    for pass in 2 {
     for e in c.fx_edge_from.len() {
         kind := c.fx_edge_kind[e];
         if (kind & (FX_EDGE_CLEANUP + FX_EDGE_INVOKE)) == 0 {
             continue;
         }
         invoking := (kind & FX_EDGE_INVOKE) != 0;
+        if (pass == 0) != invoking {
+            continue;
+        }
         to := c.fx_edge_to[e];
         mut what := []u8();
         mut effect := 0;
@@ -48755,6 +48794,7 @@ fn fx_cleanup_report(c: &mut C) {
             fx_fail_in(&mut c, c.fx_edge_from[e], c.fx_edge_file[e], c.fx_edge_pos[e], msg);
         }
     }
+    }
     return;
 }
 // Same-stack hazards share a reverse call graph. Only a task or pool job can
@@ -48856,6 +48896,73 @@ fn fx_execution_solve(c: &mut C) {
             fx_reach(&mut c, &mut work, e, bits);
         }
     }
+}
+// The call chain that explains why a `$no_suspend` function may suspend, starting at caller edge `e`.
+fn fx_suspend_chain(c: &C, first_edge: u64) -> []u8 {
+    mut out := []u8();
+    mut from := c.fx_edge_from[first_edge];
+    mut head := c.fx_fn_name[from].copy();
+    if head.len() == 0 {
+        head = fx_name(c, c.fx_syms[from]);
+    }
+    push_bytes(&mut out, head);
+    mut last := head;
+    mut e := first_edge;
+    for _step in 64 {
+        to := c.fx_edge_to[e];
+        name := c.fx_edge_name[e][..];
+        off := ((name.len() != 0) && (name[0] == 95)).u64();
+        mut hop := []u8();
+        if to == 0 {
+            if starts_with(name[off..], "f_host_") {
+                push_bytes(&mut hop, "host::");
+                push_bytes(&mut hop, name[off + 7..]);
+            } else if name.len() != 0 {
+                push_bytes(&mut hop, fx_name(c, name));
+            } else {
+                push_bytes(&mut hop, "an indirect call");
+            }
+            if !same(hop, last) {
+                push_bytes(&mut out, " -> ");
+                push_bytes(&mut out, hop);
+            }
+            return out;
+        }
+        cur := to - 1;
+        if starts_with(name[off..], "f_host_") {
+            push_bytes(&mut hop, "host::");
+            push_bytes(&mut hop, name[off + 7..]);
+        } else if c.fx_fn_name[cur].len() != 0 {
+            push_bytes(&mut hop, c.fx_fn_name[cur]);
+        } else if name.len() != 0 {
+            push_bytes(&mut hop, fx_name(c, name));
+        } else {
+            push_bytes(&mut hop, fx_name(c, c.fx_syms[cur]));
+        }
+        if !same(hop, last) {
+            push_bytes(&mut out, " -> ");
+            push_bytes(&mut out, hop);
+            last = hop;
+        }
+        if fx_cross_pkg_declared(c, c.fx_edge_from[e], to) {
+            push_bytes(&mut out, " (cross-package; does not declare `$no_suspend`)");
+            return out;
+        }
+        if c.fx_own_suspend[cur] != 0 {
+            return out;
+        }
+        via := c.fx_suspend_via[cur];
+        if via == 0 {
+            if (c.fx_body[cur] == 0) && (c.fx_row[cur] != 0) {
+                push_bytes(&mut out, " (may suspend per its module interface)");
+            } else if c.fx_body[cur] == 0 {
+                push_bytes(&mut out, " (unknown callee; does not declare `$no_suspend`)");
+            }
+            return out;
+        }
+        e = via - 1;
+    }
+    return out;
 }
 // The chain that explains a body's affinity fact: its calls down to the call that may suspend while a
 // thread-affine value is live.
@@ -49040,7 +49147,9 @@ fn fx_report(c: &mut C) {
                 push_bytes(&mut note, "` and does not declare `$no_suspend`; cross-package guarantees require declared effects (or set `inferred_public_effects = true` in that package's grail.toml)");
                 diag_help(&mut c, note);
             }
-            fx_fail_in(&mut c, k, file, pos, copy_bytes("`$no_suspend` function may suspend"));
+            mut msg := copy_bytes("`$no_suspend` function may suspend: ");
+            push_bytes(&mut msg, fx_suspend_chain(&c, e));
+            fx_fail_in(&mut c, k, file, pos, msg);
         }
     }
     if c.fx_any == 0 {

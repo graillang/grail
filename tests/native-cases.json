@@ -32311,5 +32311,37 @@
     "source": "interface Runner { fn run<$E>(&self, f: Fn<$E>(u64) -> u64, x: u64) -> u64; }\nstruct R {}\nimpl Runner for R { fn run<$E>(&self, f: Fn<$E>(u64) -> u64, x: u64) -> u64 { f(x) } }\n$no_alloc fn bad<T: Runner>(r: &T) -> u64 { r.run(|x| { v := []u64[x]; v[0] }, 1) }\nfn main() { r := R {}; _ := bad(&r); }\n",
     "reject": true,
     "diagnostic": "error[E6220]: callable property `effect` is not satisfied"
+  },
+  {
+    "name": "p1_sync_try_methods_in_no_suspend",
+    "note": "P1.9: Mutex::try_lock, RwLock::try_read, RwLock::try_write, and Semaphore::try_acquire are accepted inside $no_suspend functions.",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "source": "use sync::Mutex;\nuse sync::RwLock;\nuse sync::Semaphore;\n\n$no_suspend fn check_all(m: &Mutex<u64>, rw: &RwLock<u64>, sem: &Semaphore) -> u64 {\n    a := m.try_lock(|v| { v.* = v.* + 1; v.* }) ?? 0;\n    b := rw.try_read(|v| v.*) ?? 0;\n    c := rw.try_write(|v| { v.* = v.* + 2; v.* }) ?? 0;\n    mut d := 0;\n    if Some(_p) := sem.try_acquire(1) {\n        d = 10;\n    }\n    a + b + c + d\n}\n\nfn main() {\n    m := Mutex::new(40u64);\n    rw := RwLock::new(5u64);\n    sem := Semaphore::new(2);\n    println(f\"{check_all(&m, &rw, &sem)}\");\n}\n",
+    "stdout": "63\n"
+  },
+  {
+    "name": "p1_no_suspend_call_chain_diagnostic",
+    "note": "P1.9: `$no_suspend` violation reports the full call chain to the suspending callee (with effect parameter names spelled rather than raw bitmasks).",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "source": "use sync::Mutex;\nfn leaf(m: &Mutex<u64>) -> u64 { m.lock(|v| v.*) }\nfn mid(m: &Mutex<u64>) -> u64 { leaf(m) }\n$no_suspend fn top(m: &Mutex<u64>) -> u64 { mid(m) }\nfn main() { m := Mutex::new(1u64); println(f\"{top(&m)}\"); }\n",
+    "reject": true,
+    "diagnostic": "`$no_suspend` function may suspend: top -> mid -> leaf -> lock<u64, u64, $no_suspend> -> host::mutex_lock"
+  },
+  {
+    "name": "p1_try_lock_suspending_drop_capture_refused",
+    "note": "P1.9 soundness: a capture whose Drop suspends passed into Mutex::try_lock inside $no_suspend is still refused on uncalled-closure cleanup (E6220).",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "source": "use sync::Mutex;\nuse host;\nstruct Sleeper { n: u64 }\nimpl Drop for Sleeper {\n    fn drop(&mut self) { host::sleep_ms(self.n); }\n}\n$no_suspend fn bad(m: &Mutex<u64>, s: Sleeper) -> Sleeper? {\n    m.try_lock([move s] |_v| s)\n}\nfn main() {\n    m := Mutex::new(1u64);\n    _ := bad(&m, Sleeper { n: 1 });\n}\n",
+    "reject": true,
+    "diagnostic": "error[E6220]: callable property `cleanup` is not satisfied"
   }
 ]
