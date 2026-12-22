@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { root } from './native.mjs';
+
 // Programmatic composition-table generators folded in from Phase 0 review and
 // newcomer testing (docs/design/design-completion.md, Phase 0 & Gate 1).
 // Every cell is generated from structured axes with explicit target 1.0 contracts.
@@ -578,4 +582,186 @@ fn main() {
     println(f"{r.x[0]}");
 }`, { expect: 'refused', reason: 'M<2, 3> * M<2, 3> must be refused because inner dimensions 3 != 2' });
   }
+  // -------------------------------------------------------------------------
+  // F2. All 57 size-attacks.json programs folded into t12_const_generics_x_unification
+  // -------------------------------------------------------------------------
+  {
+    const T = 't12_const_generics_x_unification';
+    const sa = JSON.parse(readFileSync(join(root, 'tests/design-completion/size-attacks.json'), 'utf8'));
+    let idx = 0;
+    for (const [label, val] of Object.entries(sa)) {
+      idx++;
+      const wantRefuse = label.startsWith('refuse');
+      const slug = `sa_${String(idx).padStart(2, '0')}_${label.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_|_$/g, '')}`;
+      let source = '';
+      let extraFiles = null;
+      if (typeof val === 'string') {
+        source = val;
+      } else {
+        source = val['main.grl'] ?? val.source ?? '';
+        extraFiles = {};
+        for (const [k, v] of Object.entries(val)) {
+          if (k !== 'main.grl' && k.endsWith('.grl')) extraFiles[k] = v;
+        }
+        if (Object.keys(extraFiles).length === 0) extraFiles = null;
+      }
+      add(T, slug, source, wantRefuse
+        ? { expect: 'refused', reason: `size-attacks.json (${label}): mismatched const-generic size must be refused`, extraFiles }
+        : { expect: 'ok', run: false, extraFiles });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // G. Table 13: t13_type_diff_x_meeting_sites
+  //    Type difference (name, type_param, size, bool_param, ref_kind, str_vs_bytes,
+  //    optional, error_set, effect, region) x where types meet (binding, arg, return,
+  //    field, payload, fn_ptr, closure_param, closure_ret, named_fn_as_closure,
+  //    iface_impl_sig, assoc_type, generic_unify, cross_module_iface).
+  // -------------------------------------------------------------------------
+  {
+    const T = 't13_type_diff_x_meeting_sites';
+    // Value-carrying type differences (all non-region, non-effect first)
+    const diffs = [
+      {
+        id: 'name',
+        decl: 'pub struct A { pub n: u64 }\npub struct B { pub n: u64 }',
+        want: 'A',
+        have: 'B',
+        mkHave: 'B { n: 1 }',
+        mkWant: 'A { n: 1 }',
+        useVal: '_x',
+      },
+      {
+        id: 'type_param',
+        decl: 'pub struct Box1<T> { pub v: T }',
+        want: 'Box1<u64>',
+        have: 'Box1<i64>',
+        mkHave: 'Box1<i64> { v: 1 }',
+        mkWant: 'Box1<u64> { v: 1 }',
+        useVal: '_x',
+      },
+      {
+        id: 'size_param',
+        decl: 'pub struct V<@N: u64> { pub d: [N]u64 }',
+        want: 'V<9>',
+        have: 'V<2>',
+        mkHave: 'V<2> { d: [1, 2] }',
+        mkWant: 'V<9> { d: [1; 9] }',
+        useVal: '_x',
+      },
+      {
+        id: 'bool_param',
+        decl: 'pub struct Flag<@B: bool> { pub n: u64 }',
+        want: 'Flag<true>',
+        have: 'Flag<false>',
+        mkHave: 'Flag<false> { n: 1 }',
+        mkWant: 'Flag<true> { n: 1 }',
+        useVal: '_x',
+      },
+      {
+        id: 'optional',
+        decl: '',
+        want: 'u64',
+        have: 'u64?',
+        mkHave: 'Some(1u64)',
+        mkWant: '1u64',
+        useVal: '_x',
+      },
+      {
+        id: 'optional_inner',
+        decl: '',
+        want: 'u64?',
+        have: 'bool?',
+        mkHave: 'Some(true)',
+        mkWant: 'Some(1u64)',
+        useVal: '_x',
+      },
+      {
+        id: 'error_set',
+        decl: '$derive(Error) pub struct E1 {}\n$derive(Error) pub struct E2 {}',
+        want: 'E1!u64',
+        have: 'E2!u64',
+        mkHave: 'mk_e2()',
+        mkWant: 'mk_e1()',
+        extraHelper: 'fn mk_e1() -> E1!u64 { 1 }\nfn mk_e2() -> E2!u64 { 1 }',
+        useVal: '_x.ignore()',
+      },
+      {
+        id: 'effect',
+        decl: '',
+        want: '^Fn<Owned, no_alloc>() -> u64',
+        have: '^Fn<Owned>() -> u64',
+        mkHave: 'mk_alloc_cl()',
+        mkWant: 'mk_pure_cl()',
+        extraHelper: 'fn mk_alloc_cl() -> ^Fn<Owned>() -> u64 { || { mut v: []u64 = []; v.push(1); v.len() } }\nfn mk_pure_cl() -> ^Fn<Owned, no_alloc>() -> u64 { || 1 }',
+        useVal: '_x()',
+      },
+    ];
+    for (const d of diffs) {
+      const pre = [d.decl, d.extraHelper ?? ''].filter(Boolean).join('\n');
+      const reason = `type mismatch (${d.id}: ${d.have} vs ${d.want}) must be refused`;
+      const isErr = d.id === 'error_set';
+      const discard = isErr ? 'x.ignore();' : '_ := x;';
+      const bodyUse = isErr ? '_x.ignore(); 1' : '1';
+      add(T, `td_${d.id}_binding`, `${pre}\nfn main() { x: ${d.want} = ${d.mkHave}; ${discard} }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_arg`, `${pre}\nfn take(_x: ${d.want}) -> u64 { ${bodyUse} }\nfn main() { _ := take(${d.mkHave}); }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_return`, `${pre}\nfn mk() -> ${d.want} { ${d.mkHave} }\nfn main() { x := mk(); ${discard} }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_field`, `${pre}\nstruct H { v: ${d.want} }\nfn main() { h := H { v: ${d.mkHave} }; ${isErr ? 'h.v.ignore();' : '_ := h;'} }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_payload`, `${pre}\nenum U { A(${d.want}), B }\nfn main() { u := U::A(${d.mkHave}); ${isErr ? 'match u { .A(x) => { x.ignore(); }, .B => {} }' : '_ := u;'} }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_fn_ptr`, `${pre}\nfn g(_x: ${d.have}) -> u64 { ${bodyUse} }\nfn main() { f: fn(${d.want}) -> u64 = g; _ := f(${d.mkWant}); }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_closure_param`, `${pre}\nfn use_f(f: Fn(${d.want}) -> u64) -> u64 { f(${d.mkWant}) }\nfn main() { _ := use_f(|_x: ${d.have}| -> u64 { ${bodyUse} }); }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_closure_ret`, `${pre}\nfn use_f(f: Fn() -> ${d.want}) { x := f(); ${discard} }\nfn main() { use_f(|| ${d.mkHave}); }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_named_fn_closure`, `${pre}\nfn g(_x: ${d.have}) -> u64 { ${bodyUse} }\nfn use_f(f: Fn(${d.want}) -> u64) -> u64 { f(${d.mkWant}) }\nfn main() { _ := use_f(g); }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_iface_impl_sig`, `${pre}\ninterface I { fn go(&self, _x: ${d.want}) -> u64; }\nstruct S {}\nimpl I for S { fn go(&self, _x: ${d.have}) -> u64 { ${bodyUse} } }\nfn main() { _ := S {}; }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_assoc_type`, `${pre}\ninterface I { type Out; fn mk(&self) -> Self::Out; }\nstruct S {}\nimpl I for S { type Out = ${d.want}; fn mk(&self) -> ${d.have} { ${d.mkHave} } }\nfn main() { _ := S {}; }`, { expect: 'refused', reason });
+      add(T, `td_${d.id}_generic_unify`, `${pre}\nfn same<T>(_a: T, _b: T) -> u64 { 1 }\nfn main() { _ := same(${d.mkWant}, ${d.mkHave}); }`, { expect: 'refused', reason });
+      if (d.decl) {
+        const qWant = d.want.replace(/\b(A|B|Box1|V|Flag|E1|E2)\b/g, 'tdmod::$1');
+        const qHave = d.have.replace(/\b(A|B|Box1|V|Flag|E1|E2)\b/g, 'tdmod::$1');
+        const qMkHave = d.mkHave.replace(/\b(A|B|Box1|V|Flag|E1|E2)\b/g, 'tdmod::$1');
+        const modSrc = `module tdmod;\n${d.decl}\n${d.extraHelper ? d.extraHelper.replace(/^fn /gm, 'pub fn ') : ''}\npub fn take(_x: ${d.want}) -> u64 { ${bodyUse} }\n`;
+        const callExpr = d.id === 'error_set' ? 'tdmod::mk_e2()' : qMkHave;
+        add(T, `td_${d.id}_cross_mod_iface`, `use tdmod;\nfn main() { _ := tdmod::take(${callExpr}); }`, {
+          expect: 'refused',
+          reason: `cross-module .iface mismatch (${d.id}: ${qHave} vs ${qWant}) must be refused`,
+          extraFiles: { 'tdmod.grl': modSrc },
+        });
+      }
+    }
+
+    // Reference-kind differences (&u64 vs &mut u64) and view-kind differences (&[u8] vs &str) across meeting sites
+    const refDiffs = [
+      { id: 'ref_mut_vs_shared', want: '&mut u64', have: '&u64', setup: 'n: u64 = 1;', mkHave: '&n', mkWantSetup: 'mut m: u64 = 1;', mkWant: '&mut m' },
+      { id: 'bytes_vs_str', want: '&str', have: '&[u8]', setup: 'b := []u8[65];', mkHave: '&b[..]', mkWantSetup: '', mkWant: '"a"' },
+    ];
+    for (const rd of refDiffs) {
+      const reason = `reference/view kind mismatch (${rd.id}: ${rd.have} vs ${rd.want}) must be refused`;
+      add(T, `td_${rd.id}_binding`, `fn main() { ${rd.setup} x: ${rd.want} = ${rd.mkHave}; _ := x; }`, { expect: 'refused', reason });
+      add(T, `td_${rd.id}_arg`, `fn take(_x: ${rd.want}) -> u64 { 1 }\nfn main() { ${rd.setup} _ := take(${rd.mkHave}); }`, { expect: 'refused', reason });
+      add(T, `td_${rd.id}_fn_ptr`, `fn g(_x: ${rd.have}) -> u64 { 1 }\nfn main() { ${rd.mkWantSetup} f: fn(${rd.want}) -> u64 = g; _ := f(${rd.mkWant}); }`, { expect: 'refused', reason });
+      add(T, `td_${rd.id}_closure_param`, `fn use_f(f: Fn(${rd.want}) -> u64) -> u64 { ${rd.mkWantSetup} f(${rd.mkWant}) }\nfn main() { _ := use_f(|_x: ${rd.have}| -> u64 { 1 }); }`, { expect: 'refused', reason });
+      add(T, `td_${rd.id}_named_fn_closure`, `fn g(_x: ${rd.have}) -> u64 { 1 }\nfn use_f(f: Fn(${rd.want}) -> u64) -> u64 { ${rd.mkWantSetup} f(${rd.mkWant}) }\nfn main() { _ := use_f(g); }`, { expect: 'refused', reason });
+      add(T, `td_${rd.id}_iface_impl_sig`, `interface I { fn go(&self, _x: ${rd.want}) -> u64; }\nstruct S {}\nimpl I for S { fn go(&self, _x: ${rd.have}) -> u64 { 1 } }\nfn main() { _ := S {}; }`, { expect: 'refused', reason });
+    }
+
+    // Region / lifetime mismatch across callable meeting sites (a vs b swapped!)
+    const regReason = 'region/lifetime mismatch (returning &b where &a is contracted) must be refused';
+    add(T, 'td_region_fn_ptr', `fn pick_b<a, b>(_x: &a u64, y: &b u64) -> &b u64 { y }\nfn main() { f: fn<a, b>(&a u64, &b u64) -> &a u64 = pick_b; x: u64 = 1; y: u64 = 2; _ := f(&x, &y); }`, { expect: 'refused', reason: regReason });
+    add(T, 'td_region_closure_param', `fn use_f(f: Fn<a, b>(&a u64, &b u64) -> &a u64) -> u64 { x: u64 = 1; y: u64 = 2; f(&x, &y).* }\nfn main() { _ := use_f(|_x: &a u64, y: &b u64| -> &b u64 { y }); }`, { expect: 'refused', reason: regReason });
+    add(T, 'td_region_iface_impl_sig', `interface Pick { fn pick<a, b>(&self, x: &a u64, y: &b u64) -> &a u64; }\nstruct S {}\nimpl Pick for S { fn pick<a, b>(&self, _x: &a u64, y: &b u64) -> &b u64 { y } }\nfn main() { _ := S {}; }`, { expect: 'refused', reason: regReason });
+    add(T, 'td_region_return_swap', `fn pick<a, b>(_x: &a u64, y: &b u64) -> &a u64 { y }\nfn main() { x: u64 = 1; y: u64 = 2; _ := pick(&x, &y); }`, { expect: 'refused', reason: regReason });
+
+    // Opaque C handle mismatch across meeting sites
+    const hPre = 'extern "C" struct HandleA;\nextern "C" struct HandleB;\nextern "C" fn mk_a() -> HandleA;\nextern "C" fn take_b(b: HandleB);';
+    add(T, 'td_handle_arg', `${hPre}\nfn main() { unsafe { a := mk_a(); take_b(a); } }`, { expect: 'refused', reason: 'distinct opaque C handles must not mix in calls' });
+    add(T, 'td_handle_fn_ptr', `${hPre}\nfn g(_a: HandleA) -> u64 { 1 }\nfn main() { f: fn(HandleB) -> u64 = g; _ := f; }`, { expect: 'refused', reason: 'distinct opaque C handles must not mix in fn pointers' });
+    add(T, 'td_handle_iface_impl_sig', `${hPre}\ninterface I { fn go(&self, _x: HandleB) -> u64; }\nstruct S {}\nimpl I for S { fn go(&self, _x: HandleA) -> u64 { 1 } }\nfn main() { _ := S {}; }`, { expect: 'refused', reason: 'distinct opaque C handles must not mix in impl signatures' });
+
+    // Float width (f32 vs f64) & raw ptr (*u64 vs *mut u64) in fn pointers / impl signatures
+    add(T, 'td_float_fn_ptr', `fn g(_x: f32) -> u64 { 1 }\nfn main() { f: fn(f64) -> u64 = g; _ := f(1.0); }`, { expect: 'refused', reason: 'f32 vs f64 must not mix in fn pointers' });
+    add(T, 'td_float_iface_impl_sig', `interface I { fn go(&self, _x: f64) -> u64; }\nstruct S {}\nimpl I for S { fn go(&self, _x: f32) -> u64 { 1 } }\nfn main() { _ := S {}; }`, { expect: 'refused', reason: 'f32 vs f64 must not mix in impl signatures' });
+    add(T, 'td_raw_ptr_fn_ptr', `fn g(_x: *u64) -> u64 { 1 }\nfn main() { f: fn(*mut u64) -> u64 = g; _ := f; }`, { expect: 'refused', reason: '*u64 vs *mut u64 must not mix in fn pointers' });
+    add(T, 'td_raw_ptr_pointee_fn_ptr', `fn g(_x: *u64) -> u64 { 1 }\nfn main() { f: fn(*i64) -> u64 = g; _ := f; }`, { expect: 'refused', reason: '*u64 vs *i64 must not mix in fn pointers' });
+  }
+
 }

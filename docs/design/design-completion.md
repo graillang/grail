@@ -102,7 +102,7 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - `bun tools/ci.mjs lint` -> `lint passed (156 checks)`
 
 ### Phase 1: defects
-- [ ] Memory safety: a closure returned directly as the success value of `E!T` or `!T` is not boxed, and calling it reads unmapped memory (`crash/`). Check every other implicit conversion through `E!T` at the same time.
+- [x] Memory safety: a closure returned directly as the success value of `E!T` or `!T` is not boxed, and calling it reads unmapped memory (`crash/`). Check every other implicit conversion through `E!T` at the same time. (`cb06f95f1`; `bun tools/test-native.mjs --filter p1_closure_returned_in_result_no_segfault && bun tools/test-native.mjs --filter p1_implicit_conversions_through_result && bun tools/test-composition.mjs --table t10_errors_linear_x_control` -> 0 CRASH across all 12 SIGSEGV cells)
 - [ ] Memory safety: returning `&a dyn I` inside a container (`(&a dyn I)?`, `E!(&a dyn I)`, `(&a dyn I, u64)`, `struct W<a> { d: &a dyn I }`, `enum E<a> { A(&a dyn I) }`) returns a pointer to a callee-stack `DynPair` (`dyn_pair_slots`) and segfaults / reads unmapped memory on native & `--check` (discovered while stress-testing P1.4 implicit conversions through `E!T`).
 - [ ] Memory safety: const-generic size parameters (`@N: u64`) on structs and enums are never compared during type equality or unification (`V<2>` accepted as `V<9>`, `&mut V<2>` passed to `&mut V<9>`, `fn mk() -> V<9>` returning `V<2>`, `E<2>::A(..)` as `E<9>`, `fn sum<@N>(a: &V<N>, b: &V<N>)` accepting `V<9>` and `V<2>`). Fix every type comparison and unification site (binding, argument, return, field, payload, generic inference, impl selection, interface objects, closures, and `.iface` signatures and caches; discovered by newcomer review / session 01a29afd).
 - [ ] Soundness: must-use values (`: linear` structs, linear-in-struct, linear-in-option, unhandled `E!T`) silently vanish when moved into `s.spawn([move v] || 1)`, `thread::spawn`, or `pool::spawn`. Enforce `E6202`/`E6200` on every spawn consumer (discovered by Phase 0 review / session 01a29afd).
@@ -110,7 +110,7 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [x] `$no_alloc` / `$no_block` code calling integer `clamp` with provable bounds is refused, because the effects of `clamp.proved` are unknown across modules. Fix it for every contract function, not only `clamp`. (`9e61718af`; `bun tools/test-native.mjs --filter p1_clamp_proved_no_alloc_no_block_no_panic && bun tools/test-composition.mjs --table t05_effects_x_call_routes`)
 - [ ] `Mutex::try_lock` is refused in `$no_suspend` code, with no call chain in the message.
 - [ ] `[K: ^dyn I]` (carried over to `[K: Box<dyn I>]` in Phase 2) cannot be inserted into; replacing a boxed interface object fails.
-- [ ] A value does not convert to a boxed interface object through `E!T` or as a closure result.
+- [x] A value does not convert to a boxed interface object through `E!T` or as a closure result. (`cb06f95f1`; `bun tools/test-native.mjs --filter p1_dyn_box_in_result_and_closure_result && bun tools/test-composition.mjs --table t03_conversions_x_positions` -> `169/170`)
 - [ ] A value captured by an explicit list cannot be captured again by a nested closure.
 - [ ] An effect parameter on an interface method crashes the compiler (`native.grl:23719`).
 - [ ] `for x in v` over a vector of references: "reference target is not tracked".
@@ -121,7 +121,7 @@ Search all of these for old spellings, old names and out-of-date claims, and rec
 - [ ] Docs: the types example in reference section 2 (duplicate `UserId`); `[workspace]` "is refused" in reference and stability; "Tail-expression returns are deliberately absent" and "never listed in `<...>`" in the book; effect parameters missing from reference sections 5 and 8; `--report checks` missing from the CLI table; the book's "Not implemented yet" list (closing over a struct that holds a borrow already works).
 - [ ] `$derive(Ord)` refuses floats while the library orders them. Pick one rule and state it.
 - [x] A local `:=` binding whose RHS contains an `if ... else { ... }` expression is mis-parsed as `Pat := expr else` (`borg/src/tui/tui_qr.grl:149`, `abundance/src/bottleneck_spill.grl:327,336`; discovered by Phase 0 canary). (`25e4981f0`; `bun tools/test-native.mjs --filter p1_bind_rhs_if_else_expr && bun tools/test-composition.mjs --table t01_patterns_x_positions`)
-- [ ] Explicit boxed closure literal `^|| 7` returned as `E!T` success value fails type mismatch (`t10::crash_c_explicit_box`; discovered by Phase 0 baseline).
+- [x] Explicit boxed closure literal `^|| 7` returned as `E!T` success value fails type mismatch (`t10::crash_c_explicit_box`; discovered by Phase 0 baseline). (`cb06f95f1`; `bun tools/test-composition.mjs --table t10_errors_linear_x_control` -> 11/11 `crash_*` pass)
 
 ### Phase 2: one mechanical rewrite
 - [ ] S1, S2, S5 to S12, S14 and S15, with one converter and one reseed of all three targets.

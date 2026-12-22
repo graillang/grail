@@ -23767,10 +23767,15 @@ fn reference_type(c: &mut C, ty: u64, mode: u64) -> u64 {
     return intern_full(&mut c, 7, ty, mode, []u64());
 }
 // Shape checking does not discharge lifetime obligations; the loan pass handles those separately.
-fn callable_contract(
+// Single canonical type comparison shared by `same_type` (non-region structural equality,
+// entering region/contract checking at callable boundaries) and `callable_contract` (full
+// region-mapped callable/signature equality). Every `TY_*` kind in `compiler/types.grl` is
+// handled explicitly; unrecognized kinds fail closed (`false`).
+fn types_equal_core(
     c: &mut C,
     actual: u64,
     expected: u64,
+    check_regions: bool,
     map: &mut []u64,
     depth: u64
 ) -> bool {
@@ -23782,15 +23787,57 @@ fn callable_contract(
     if ak != ek {
         return false;
     }
+    // Entering a callable type (`fn`, `Fn`, `cfn`) from non-region mode activates full
+    // contract + region alpha-equivalence checking with a fresh region map.
+    if !check_regions && ((ak == 12) || (ak == 20) || (ak == 25)) {
+        mut inner_map := []u64();
+        return types_equal_core(&mut c, actual, expected, true, &mut inner_map, depth);
+    }
+    // Types are interned: outside callable/region mode, identical IDs are always equal.
+    if !check_regions && (actual == expected) {
+        return true;
+    }
     aa := ty_arg(&mut c, actual);
     ea := ty_arg(&mut c, expected);
-    if (ak == 5) || (ak == 7) || (ak == 27) || (ak == 10) {
-        am := ty_mode(&mut c, actual);
-        em := ty_mode(&mut c, expected);
-        if am != em {
+    // 1. Plain leaf kinds (no `arg`, `mode`, or child types).
+    if (ak == 1) || (ak == 2) || (ak == 3) || (ak == 4) || (ak == 19) || (ak == 22)
+        || (ak == 24) || (ak == 37) || (ak == 43) {
+        return true;
+    }
+    // 2. Scalar / ID leaf kinds whose identity is `arg`.
+    if (ak == 9) || (ak == 15) || (ak == 21) || (ak == 23) || (ak == 31) {
+        return aa == ea;
+    }
+    // 3. Mode-only leaf kinds (`CPtr`/`CMutPtr`, `distinct`).
+    if (ak == 26) || (ak == 39) {
+        return ty_mode(&mut c, actual) == ty_mode(&mut c, expected);
+    }
+    // 4. `arg` + `mode` leaf kinds (`int`, `TY_SPEC`, and `&str` / `&[u8]` views).
+    if (ak == 18) || (ak == 10) {
+        return (aa == ea) && (ty_mode(&mut c, actual) == ty_mode(&mut c, expected));
+    }
+    if ak == 5 {
+        if (aa != ea) || (ty_mode(&mut c, actual) != ty_mode(&mut c, expected)) {
             return false;
         }
+        if check_regions {
+            ar := type_regions(&mut c, actual);
+            er := type_regions(&mut c, expected);
+            if (ar.len() == 1) && (er.len() == 0) {
+                return bind_contract_region(&mut map, ar[0], 1000000 + map.len() + depth + 1);
+            }
+            if ar.len() != er.len() {
+                return false;
+            }
+            for i in ar.len() {
+                if !bind_contract_region(&mut map, ar[i], er[i]) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
+    // 5. Callable-head contract checks (`fn`, `Fn`, `cfn`).
     if ((ak == 12) || (ak == 20)) && ((ty_mode(&mut c, actual) & CALL_UNSAFE) != (ty_mode(&mut c, expected) & CALL_UNSAFE)) {
         return false;
     }
@@ -23801,18 +23848,11 @@ fn callable_contract(
         }
     }
     if ak == 20 {
-        // The call mode is part of the type. So are the bounds, but a closure expression's own type
-        // states none: its environment answers for it (closure_bounds_hold). Two signature types
-        // must state the same ones - a container of `Fn<Send>` is not a container of `Fn`.
         am := ty_mode(&mut c, actual);
         em := ty_mode(&mut c, expected);
         if (am & CLOSURE_CALL) != (em & CLOSURE_CALL) {
             return false;
         }
-        // Each closure expression is a type of its own: two of them are the same type only if they
-        // are the same literal (the environment record names it), whatever their signatures - or a
-        // `Keep<F>` built from one could be assigned one built from another, and calls through it,
-        // which go straight to the first literal's body, would run the wrong closure.
         if (ty_env(&mut c, actual) != 0) && (ty_env(&mut c, expected) != 0) && (ty_env(&mut c, actual) != ty_env(&mut c, expected)) {
             return false;
         }
@@ -23826,18 +23866,6 @@ fn callable_contract(
         } else if ((em & CLOSURE_UNBUILT) == 0) && ((am & CLOSURE_BOUNDS) != (em & CLOSURE_BOUNDS)) {
             return false;
         }
-    }
-    if (ak == 8) || (ak == 9) || (ak == 10) || (ak == 11) || (ak == 18) || (ak == 33) || (ak == 36) {
-        if aa != ea {
-            return false;
-        }
-    }
-    if (ak == 18) || (ak == 32) || (ak == 33) || (ak == 36) || (ak == 39) {
-        if ty_mode(&mut c, actual) != ty_mode(&mut c, expected) {
-            return false;
-        }
-    }
-    if ak == 20 {
         // Regions captured in the closure's environment are fixed outer lifetimes: they must never
         // be unified with a fresh/unnamed input lifetime from `expected`.
         mut env_caps := type_regions(&mut c, actual);
@@ -23865,86 +23893,169 @@ fn callable_contract(
             }
         }
     }
-    ar := type_regions(&mut c, actual);
-    er := type_regions(&mut c, expected);
-    // A closure's own regions are the lifetimes it captured, not part of its signature: a closure
-    // that borrows is accepted where a plain `Fn(...)` is expected. The loan stays on the value, so
-    // letting the value outlive the borrow is still rejected elsewhere.
-    if ak != 20 {
-        if ((ak == 5) || (ak == 7) || (ak == 27)) && (ar.len() == 1) && (er.len() == 0) {
-            // An unnamed region in `expected` is a fresh independent lifetime: bind `ar[0]` to a
-            // unique synthetic ID so `actual` cannot tie two fresh inputs together or to its output/env.
+    // 6. Region matching (in contract mode for non-closures; plus `dyn` region arity in plain mode).
+    if check_regions && (ak != 20) {
+        ar := type_regions(&mut c, actual);
+        er := type_regions(&mut c, expected);
+        if ((ak == 7) || (ak == 27)) && (ar.len() == 1) && (er.len() == 0) {
             if !bind_contract_region(&mut map, ar[0], 1000000 + map.len() + depth + 1) {
                 return false;
             }
         } else if ar.len() != er.len() {
             return false;
         } else {
-        for i in ar.len() {
-            if !bind_contract_region(&mut map, ar[i], er[i]) {
-                return false;
-            }
-        }
-        }
-    }
-    if (ak == 6) || (ak == 27) || (ak == 28) || (ak == 7) || (ak == 12) || (ak == 13) || (ak == 16) || (ak == 20) || (ak == 29) || (ak == 32) || (ak == 35) || (ak == 38) {
-        if !callable_contract(&mut c, aa, ea, &mut map, depth + 1) {
-            return false;
-        }
-    }
-    ax := type_args(&mut c, actual);
-    ex := type_args(&mut c, expected);
-    if ax.len() != ex.len() {
-        return false;
-    }
-    for i in ax.len() {
-        left := ax[i];
-        right := ex[i];
-        // A parameter's cleanup bound is contravariant: a callee that requires quiet cleanup
-        // cannot stand where callers are promised none is required.
-        if (ty_kind(&mut c, left) == 20) && (ty_kind(&mut c, right) == 20) && (ty_env(&mut c, right) == 0) {
-            required := ty_mode(&mut c, left) & (DROP_BOUNDS + CALL_BOUNDS);
-            if (ty_mode(&mut c, right) & required) != required {
-                return false;
-            }
-        }
-        // A closure's reference parameter may carry a fresh input lifetime when `expected` names
-        // none, provided `actual` does not equate that fresh lifetime with another input, return,
-        // or captured environment lifetime.
-        if ak == 20 {
-            lk := ty_kind(&mut c, left);
-            if ((lk == 5) || (lk == 7) || (lk == 27)) && (ty_kind(&mut c, right) == lk)
-                && (ty_mode(&mut c, left) == ty_mode(&mut c, right)) {
-                if !check_param_ref_region(&mut c, left, right, &mut map, 1000000 + (i + 1) * 4096 + map.len() + 1) {
+            for i in ar.len() {
+                if !bind_contract_region(&mut map, ar[i], er[i]) {
                     return false;
                 }
-                if (lk == 5) || param_referent_fits(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map, depth + 1, 1000000 + (i + 1) * 4096 + 2048) {
-                    continue;
-                }
-                return false;
             }
-        }
-        // A `dyn` method's reference parameter keeps the same relaxation, in the one direction a
-        // binding without a lifetime asks for. Result positions are not relaxed.
-        if ak == 12 {
-            lk := ty_kind(&mut c, left);
-            if ((lk == 5) || (lk == 7) || (lk == 27)) && (ty_kind(&mut c, right) == lk)
-                && (type_regions(&mut c, right).len() == 0) && (type_regions(&mut c, left).len() == 1)
-                && (ty_mode(&mut c, left) == ty_mode(&mut c, right)) {
-                if !bind_contract_region(&mut map, type_regions(&mut c, left)[0], 1000000 + (i + 1) * 4096 + map.len() + 1) {
-                    return false;
-                }
-                if (lk == 5) || callable_contract(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map, depth + 1) {
-                    continue;
-                }
-                return false;
-            }
-        }
-        if !callable_contract(&mut c, left, right, &mut map, depth + 1) {
-            return false;
         }
     }
-    return true;
+    // 7. Single-child types (`arg` is a nested type, no mode).
+    if (ak == 6) || (ak == 11) || (ak == 13) || (ak == 14) || (ak == 16)
+        || (ak == 28) || (ak == 29) || (ak == 35) || (ak == 38) {
+        return types_equal_core(&mut c, aa, ea, check_regions, &mut map, depth + 1);
+    }
+    // 8. Single-child types (`arg` is a nested type + `mode`).
+    if (ak == 7) || (ak == 27) || (ak == 30) || (ak == 34) || (ak == 36) {
+        if ty_mode(&mut c, actual) != ty_mode(&mut c, expected) {
+            return false;
+        }
+        return types_equal_core(&mut c, aa, ea, check_regions, &mut map, depth + 1);
+    }
+    // 9. Fixed arrays (`[N]T`: `mode` = length, `arg` = element type, `args` = parametric length).
+    if ak == 32 {
+        if ty_mode(&mut c, actual) != ty_mode(&mut c, expected) {
+            return false;
+        }
+        if !types_equal_core(&mut c, aa, ea, check_regions, &mut map, depth + 1) {
+            return false;
+        }
+        ax := type_args(&mut c, actual);
+        ex := type_args(&mut c, expected);
+        if ax.len() != ex.len() {
+            return false;
+        }
+        for i in ax.len() {
+            if !types_equal_core(&mut c, ax[i], ex[i], check_regions, &mut map, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // 10. Nominal types (structs, enums, tuples, options, unions, results: `arg` = decl, `args` = type/const args).
+    if ak == 8 {
+        if aa != ea {
+            return false;
+        }
+        n := c.types[actual].args.len();
+        if n != c.types[expected].args.len() {
+            return false;
+        }
+        for i in n {
+            left := c.types[actual].args[i];
+            right := c.types[expected].args[i];
+            if !types_equal_core(&mut c, left, right, check_regions, &mut map, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // 11. Owned interface objects (`^dyn I`: `arg` = interface id, `mode` = bounds, `args` = assoc bindings).
+    if ak == 33 {
+        if (aa != ea) || (ty_mode(&mut c, actual) != ty_mode(&mut c, expected)) {
+            return false;
+        }
+        if !check_regions && (type_regions(&mut c, actual).len() != type_regions(&mut c, expected).len()) {
+            return false;
+        }
+        ax := type_args(&mut c, actual);
+        ex := type_args(&mut c, expected);
+        if ax.len() != ex.len() {
+            return false;
+        }
+        for i in ax.len() {
+            if !types_equal_core(&mut c, ax[i], ex[i], check_regions, &mut map, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // 12. Callables (`fn`, `Fn`, `cfn`: `arg` = result type, `args` = parameter types).
+    if (ak == 12) || (ak == 20) || (ak == 25) {
+        if !types_equal_core(&mut c, aa, ea, true, &mut map, depth + 1) {
+            return false;
+        }
+        ax := type_args(&mut c, actual);
+        ex := type_args(&mut c, expected);
+        if ax.len() != ex.len() {
+            return false;
+        }
+        for i in ax.len() {
+            left := ax[i];
+            right := ex[i];
+            if (ty_kind(&mut c, left) == 20) && (ty_kind(&mut c, right) == 20) && (ty_env(&mut c, right) == 0) {
+                required := ty_mode(&mut c, left) & (DROP_BOUNDS + CALL_BOUNDS);
+                if (ty_mode(&mut c, right) & required) != required {
+                    return false;
+                }
+            }
+            if ak == 20 {
+                lk := ty_kind(&mut c, left);
+                if ((lk == 5) || (lk == 7) || (lk == 27)) && (ty_kind(&mut c, right) == lk)
+                    && (ty_mode(&mut c, left) == ty_mode(&mut c, right)) {
+                    if !check_param_ref_region(&mut c, left, right, &mut map, 1000000 + (i + 1) * 4096 + map.len() + 1) {
+                        return false;
+                    }
+                    if lk == 5 {
+                        if ty_arg(&mut c, left) == ty_arg(&mut c, right) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    if param_referent_fits(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map, depth + 1, 1000000 + (i + 1) * 4096 + 2048) {
+                        continue;
+                    }
+                    return false;
+                }
+            }
+            if ak == 12 {
+                lk := ty_kind(&mut c, left);
+                if ((lk == 5) || (lk == 7) || (lk == 27)) && (ty_kind(&mut c, right) == lk)
+                    && (type_regions(&mut c, right).len() == 0) && (type_regions(&mut c, left).len() == 1)
+                    && (ty_mode(&mut c, left) == ty_mode(&mut c, right)) {
+                    if !bind_contract_region(&mut map, type_regions(&mut c, left)[0], 1000000 + (i + 1) * 4096 + map.len() + 1) {
+                        return false;
+                    }
+                    if lk == 5 {
+                        if ty_arg(&mut c, left) == ty_arg(&mut c, right) {
+                            continue;
+                        }
+                        return false;
+                    }
+                    if types_equal_core(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), true, &mut map, depth + 1) {
+                        continue;
+                    }
+                    return false;
+                }
+            }
+            if !types_equal_core(&mut c, left, right, true, &mut map, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Fail closed on any unrecognized type kind.
+    return false;
+}
+fn callable_contract(
+    c: &mut C,
+    actual: u64,
+    expected: u64,
+    map: &mut []u64,
+    depth: u64
+) -> bool {
+    return types_equal_core(&mut c, actual, expected, true, &mut map, depth);
 }
 fn bind_contract_region(map: &mut []u64, from: u64, to: u64) -> bool {
     for j in map.len() / 2 {
@@ -23978,10 +24089,6 @@ fn check_param_ref_region(c: &mut C, left: u64, right: u64, map: &mut []u64, fre
     }
     return true;
 }
-// The referent of a closure's reference parameter, compared as a signature. Nested references may
-// omit a region on `expected` (when a generic substitution drops it), but every named region on
-// `left` is checked against `map` with a distinct fresh ID so `actual` cannot equate distinct
-// lifetimes (e.g. a lock-guarded `&mut T` with an outer `&mut (&mut T)` slot).
 fn param_referent_fits(c: &mut C, left: u64, right: u64, map: &mut []u64, depth: u64, fresh_base: u64) -> bool {
     lk := ty_kind(&mut c, left);
     if ((lk == 5) || (lk == 7) || (lk == 27)) && (ty_kind(&mut c, right) == lk) && (ty_mode(&mut c, left) == ty_mode(&mut c, right))
@@ -23994,142 +24101,14 @@ fn param_referent_fits(c: &mut C, left: u64, right: u64, map: &mut []u64, depth:
         }
         return param_referent_fits(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map, depth + 1, fresh_base);
     }
-    // A specialisation's alias inside the referent is the type it stands for (the bound is built
-    // from plain types, a closure written in the specialisation from its aliases).
     if (ty_kind(&mut c, left) == 10) || (ty_kind(&mut c, right) == 10) {
-        return callable_contract(&mut c, base_type(&mut c, left), base_type(&mut c, right), &mut map, depth);
+        return types_equal_core(&mut c, base_type(&mut c, left), base_type(&mut c, right), true, &mut map, depth);
     }
-    return callable_contract(&mut c, left, right, &mut map, depth);
+    return types_equal_core(&mut c, left, right, true, &mut map, depth);
 }
 fn same_type(c: &mut C, x: u64, y: u64) -> u64 {
-    a := ty_kind(&mut c, x);
-    mut b := ty_kind(&mut c, y);
-    if a != b {
-        return 0;
-    }
-    if (a == 12) || (a == 20) || (a == 25) {
-        mut map := []u64();
-        return callable_contract(&mut c, x, y, &mut map, 0).u64();
-    }
-    // Types are interned: one id is one type, and every comparison below holds of a type and
-    // itself (the callable kinds above keep their own contract check).
-    if x == y {
-        return 1;
-    }
-    aa := ty_arg(&mut c, x);
-    bb := ty_arg(&mut c, y);
-    // An `Atomic<T>` is its element's (`Atomic<u8>` is not `Atomic<u64>`); a SIMD vector is its
-    // element and lane count, and whether it is a mask.
-    if a == 11 {
-        return same_type(&mut c, aa, bb);
-    }
-    if a == 36 {
-        return ((aa == bb) && (ty_mode(&mut c, x) == ty_mode(&mut c, y))).u64();
-    }
-    // `&str` (argument u8) and `&[u8]` (argument 0) are two types (grail-0.4.0-spec.md, 1.4): text
-    // is bytes known to be UTF-8, so bytes become text only through `.to_str()?`, and text is read as
-    // bytes through `.bytes()`.
-    if (a == 5) && (aa != bb) {
-        return 0;
-    }
-    if (a == 5) || (a == 7) || (a == 27) || (a == 34) {
-        am := ty_mode(&mut c, x);
-        bm := ty_mode(&mut c, y);
-        if am != bm {
-            return 0;
-        }
-    }
-    if (a == 6) || (a == 7) || (a == 27) || (a == 28) || (a == 13) || (a == 14) || (a == 16) || (a == 29) || (a == 34) || (a == 35) || (a == 38) {
-        return same_type(&mut c, aa, bb);
-    }
-    if a == 32 {
-        if ty_mode(&mut c, x) != ty_mode(&mut c, y) {
-            return 0;
-        }
-        if same_type(&mut c, aa, bb) == 0 {
-            return 0;
-        }
-        xa := type_args(&mut c, x);
-        ya := type_args(&mut c, y);
-        if xa.len() != ya.len() {
-            return 0;
-        }
-        for i in xa.len() {
-            if same_type(&mut c, xa[i], ya[i]) == 0 {
-                return 0;
-            }
-        }
-        return 1;
-    }
-    if a == 8 {
-        if aa != bb {
-            return 0;
-        }
-        // The arguments are read in place, not copied out (type_args).
-        n := c.types[x].args.len();
-        if n != c.types[y].args.len() {
-            return 0;
-        }
-        for i in n {
-            ex := c.types[x].args[i];
-            ey := c.types[y].args[i];
-            if same_type(&mut c, ex, ey) == 0 {
-                return 0;
-            }
-        }
-    }
-    if a == 18 {
-        am := ty_mode(&mut c, x);
-        bm := ty_mode(&mut c, y);
-        return ((aa == bb) && (am == bm)).u64();
-    }
-    if (a == 9) || (a == 15) || (a == 21) || (a == 23) || (a == 31) {
-        return (aa == bb).u64();
-    }
-    if a == 26 {
-        return (ty_mode(&mut c, x) == ty_mode(&mut c, y)).u64();
-    }
-    if a == 37 {
-        return 1;
-    }
-    if a == 33 {
-        if aa != bb {
-            return 0;
-        }
-        if ty_mode(&mut c, x) != ty_mode(&mut c, y) {
-            return 0;
-        }
-        if type_regions(&mut c, x).len() != type_regions(&mut c, y).len() {
-            return 0;
-        }
-        xa := type_args(&mut c, x);
-        ya := type_args(&mut c, y);
-        if xa.len() != ya.len() {
-            return 0;
-        }
-        for i in xa.len() {
-            if same_type(&mut c, xa[i], ya[i]) == 0 {
-                return 0;
-            }
-        }
-        return 1;
-    }
-    if a == 30 {
-        if ty_mode(&mut c, x) != ty_mode(&mut c, y) {
-            return 0;
-        }
-        return same_type(&mut c, aa, bb);
-    }
-    if a == 10 {
-        am := ty_mode(&mut c, x);
-        bm := ty_mode(&mut c, y);
-        return ((aa == bb) && (am == bm)).u64();
-    }
-    // Two `distinct` types are one only when they are one declaration.
-    if a == 39 {
-        return (ty_mode(&mut c, x) == ty_mode(&mut c, y)).u64();
-    }
-    return 1;
+    mut map := []u64();
+    return types_equal_core(&mut c, x, y, false, &mut map, 0).u64();
 }
 fn contains_borrow(c: &mut C, ty: u64, depth: u64) -> bool {
     // Remembered per type, as type_caps is: the stamp's low bit carries the answer.
@@ -37731,8 +37710,25 @@ fn check_interfaces(c: &mut C) {
                 arguments.push(marker);
                 own.push(marker);
             }
+            saved_eqs := c.assoc_eqs.len();
+            if ty_kind(&mut c, ty) == 9 {
+                tparam := ty_arg(&mut c, ty);
+                anames := copy_names(&c.implementations[i].assoc_names);
+                atypes := copy_numbers(&c.implementations[i].assoc_types);
+                ic_assoc := copy_names(&c.interfaces[contract - 1].assoc);
+                for ai in anames.len() {
+                    for aj in ic_assoc.len() {
+                        if same(anames[ai], ic_assoc[aj]) {
+                            c.assoc_eqs.push(tparam);
+                            c.assoc_eqs.push(contract * 1024 + aj);
+                            c.assoc_eqs.push(atypes[ai]);
+                        }
+                    }
+                }
+            }
             signature := bound_signature(&mut c, abstract, &arguments);
             concrete := bound_signature(&mut c, actual, &own);
+            c.assoc_eqs.truncate(saved_eqs);
             if same_type(&mut c, concrete, signature) == 0 {
                 // Report at the implementing method, not wherever parsing ended.
                 g := &c.funcs[actual];
@@ -54176,6 +54172,9 @@ fn infer_type(c: &mut C, formal: u64, actual: u64, map: &mut []u64) {
             a := as[i];
             infer_type(&mut c, f, a, &mut map);
         }
+        if !mentions_unbound(&mut c, formal, &map) {
+            require_type(&mut c, actual, bind_types(&mut c, formal, &map));
+        }
         return;
     }
     if k == 8 {
@@ -55892,6 +55891,9 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base: Val, update_at: u6
                 saved_p := c.pos;
                 c.pos = astart;
                 infer_type(&mut c, ft, v.ty, &mut map);
+                if resolved != 0 {
+                    require_type(&mut c, v.ty, bind_types(&mut c, ft, &map));
+                }
                 c.pos = saved_p;
             }
             held := move_value(&mut c, v);
@@ -56140,6 +56142,9 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base: Val, update_at: u6
                 v = hint_use(&mut c, v, dlo, dflt_end, ft);
             }
             infer_type(&mut c, ft, v.ty, &mut map);
+            if resolved != 0 {
+                require_type(&mut c, v.ty, bind_types(&mut c, ft, &map));
+            }
             held := move_value(&mut c, v);
             seen.push(k);
             sources.push(held.t);
@@ -56308,6 +56313,13 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
                 target := bind_types(&mut c, expected, &map);
                 v = adopt_value(&mut c, v, start, end, target);
             }
+        }
+        if resolved != 0 {
+            target := bind_types(&mut c, expected, &map);
+            saved_vp := c.pos;
+            c.pos = start;
+            require_type(&mut c, v.ty, target);
+            c.pos = saved_vp;
         }
         payload = v.t;
         source = place_of(&mut c, v.t);
