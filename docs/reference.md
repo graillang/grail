@@ -468,7 +468,7 @@ Supported pattern forms:
 - `for` loops:
   - `for i in n` (iterates `0..n` with `i < n` proved as a refinement fact),
   - `for i in a..b` / `for i in a..=b`,
-  - `for x in vec` (consumes `vec`, moving elements out),
+  - `for x in vec` (copies scalar and shared-borrow elements `&T` / `&str` / `&[T]` / `&dyn I` by value while keeping `vec` live and preserving borrow loans; moves owned and exclusive elements out, consuming `vec`),
   - `for x in &v` / `for x in &mut v` (borrows elements),
   - `for i, x in &v` / `for i, x in &mut v` (yields in-bounds index `i` and element borrow `x`).
 - **Labeled loops:** Prefix `loop`, `while`, or `for` with `'label:` and target it with

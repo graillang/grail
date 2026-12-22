@@ -52072,6 +52072,20 @@ fn materialise(c: &mut C, slot: u64, ty: u64) {
         return;
     }
     c.interior[found] = 18446744073709551615;
+    if borrowed_object(&mut c, base_type(&mut c, ty)) != 0 {
+        copy := view_of(&mut c, slot);
+        c.mir_cov += 1;
+        get(&mut c, copy, "%rax");
+        o(&mut c, "movq %rax,");
+        stack_slot(&mut c, slot);
+        c.out.push(10);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_copy_slot(&mut c.mb, slot, copy, t_u64, 0);
+        }
+        return;
+    }
     if framed(&mut c, ty) {
         copy := frame_copy(&mut c, slot, ty);
         if frame_drops(&mut c, ty) {
@@ -75140,7 +75154,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         } else {
             invoke(&mut c, "rt_vec_insert", three(xt, i.t, bt));
         }
-        transfer_bonds(&mut c, source, target);
+        return_bonds(&mut c, source, target, 1);
         return val(imm(&mut c, 0), 1);
     }
     pstart := c.pos;
@@ -75277,7 +75291,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         invoke(&mut c, f.bytes(), two(xt, unit));
     }
     root := place_of(&mut c, xt);
-    transfer_bonds(&mut c, source, root);
+    return_bonds(&mut c, source, root, 1);
     return val(imm(&mut c, 0), 1);
 }
 fn collection_literal(c: &mut C, ty: u64, bytes: u64) -> Val {
@@ -75412,7 +75426,7 @@ fn collection_body(
                 invoke(&mut c, f.bytes(), two(slot, unit));
             }
             target := place_of(&mut c, slot);
-            transfer_bonds(&mut c, source, target);
+            return_bonds(&mut c, source, target, 1);
             first = 0;
             if eat(&mut c, "]") {
                 break;
@@ -86902,6 +86916,7 @@ fn statement_body(c: &mut C) {
         mut byref := 0;
         mut refmode := 0;
         mut consume := 0;
+        mut shared_copy := 0;
         mut hidden_local := 0;
         mut bytewise := 0;
         // An array loop is an index loop to the constant N: no iterator, no length load.
@@ -86944,14 +86959,14 @@ fn statement_body(c: &mut C) {
                     if byte_elem(&mut c, a) {
                         bytewise = 1;
                     }
-                    // Owners are moved out one at a time; plain scalar loops copy. Shared views
-                    // and references (`text.split(10)` gives `(&[u8])[]`) are borrowed in place, as
-                    // `for x in &v` does: moving one out would drop the loan it carries.
+                    // Owners are moved out one at a time; plain scalar loops copy. Shared
+                    // references, views and slices (`&T`, `&dyn I`, `&str`, `&[u8]`, `&[T]`)
+                    // copy out by value without consuming the vector, carrying the vector's
+                    // guard bonds via `projected_source`.
                     ak := ty_kind(&mut c, a);
-                    shared_elem := ((ak == 5) || (ak == 7)) && (ty_mode(&mut c, a) == 0);
+                    shared_elem := ((ak == 5) || (ak == 7) || (ak == 27)) && (ty_mode(&mut c, a) == 0);
                     if shared_elem && (ty_kind(&mut c, v.ty) == 6) {
-                        byref = 1;
-                        refmode = 0;
+                        shared_copy = 1;
                     } else if (!scalar(&mut c, a)) && (ty_kind(&mut c, v.ty) == 6) {
                         owned := move_value(&mut c, v);
                         bind(&mut c, copy_bytes("__iterated"), owned.ty, owned.t, 0);
@@ -87220,6 +87235,11 @@ fn statement_body(c: &mut C) {
                 bind(&mut c, name, rty, at, 0);
             } else {
                 element := array_load_elem(&mut c, at, elemty);
+                if (c.raw == 0) && (contains_borrow(&mut c, elemty, 0) || may_hide_borrow(&mut c, elemty)) {
+                    own(&mut c, element, elemty);
+                    projected_source(&mut c, place_of(&mut c, seq), element, elemty);
+                    shared_copy = 1;
+                }
                 bind(&mut c, name, elemty, element, 0);
             }
         } else if iterable != 0 {
@@ -87296,8 +87316,16 @@ fn statement_body(c: &mut C) {
                             element = invoke(&mut c, f.bytes(), two(seq, i));
                         }
                     }
-                    if consume != 0 {
+                    if shared_copy != 0 {
+                        ek := ty_kind(&mut c, elemty);
+                        if (ek == 5) || (ek == 27) {
+                            element = view_of(&mut c, element);
+                        }
                         own(&mut c, element, elemty);
+                        projected_source(&mut c, place_of(&mut c, seq), element, elemty);
+                    } else if consume != 0 {
+                        own(&mut c, element, elemty);
+                        projected_source(&mut c, place_of(&mut c, seq), element, elemty);
                     }
                     bind(&mut c, name, elemty, element, 0);
                 }
@@ -87325,7 +87353,7 @@ fn statement_body(c: &mut C) {
             index := save(&mut c);
             bind(&mut c, index_name.copy(), 0, index, 0);
         }
-        if (byref == 0) && (consume == 0) {
+        if (byref == 0) && (consume == 0) && (shared_copy == 0) {
             entry = ownership::snapshot(&c.check);
         }
         c.terminated = 0;
@@ -87428,7 +87456,7 @@ fn statement_body(c: &mut C) {
         pv_ir_pending(&mut c, &guard);
         block(&mut c);
         pv_loop_facts(&mut c, &loop_at, head);
-        if (byref + consume) != 0 {
+        if (byref + consume + shared_copy) != 0 {
             if c.terminated == 0 {
                 cleanup(&mut c, loopmark);
             }
