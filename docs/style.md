@@ -16,7 +16,7 @@ syntax rule only after a reseed.
 1. **Say it once.** No final `return`, no lifetime the compiler infers, no type it can see, no
    comment that repeats the code.
 2. **Make costs and failures visible.** Allocation (`^v`, `with_capacity`, `f"..."`), boxing
-   (`^dyn`), copies (`.copy()`, `.clone()`), wrapping (`wrap_add`), traps (`expect("why")`) and
+   (`Box<dyn>`), copies (`.clone()`, `.to_vec()`), wrapping (`wrap_add`), traps (`expect("why")`) and
    unchecked code (`unsafe`) are written where they happen.
 3. **Let the checker carry invariants.** Private fields, refinements (`requires i < v.len()`), typed
    errors and effect claims are cheaper than comments that ask the reader to be careful.
@@ -71,7 +71,7 @@ port := config.primary_endpoint().port_number().checked_u16()
 ## Modules, visibility and exports
 
 **Live.** Every item, field, import and `const` is private to its module. Mark
-`pub` only what other modules call, `pub(crate)` what only this package calls. A package lists what
+`pub` only what other modules call, `pub(package)` what only this package calls. A package lists what
 other packages may use in the manifest's `[exports]` table.
 
 **Live.** A `pub struct` does not open its fields. Keep fields private whenever the type has an
@@ -142,7 +142,7 @@ failed condition as a fact for the rest of the block, which removes checks after
   of assigning a `mut` in each branch.
 - **Live.** Propagate with `?`. For one fallback write `x := opt ?? fallback` (including
   `?? continue` or `?? return 0`). Use `let … else` for a richer pattern or a recovery block.
-- **Live.** Put `?` outside the group for an optional reference `(&T)?`, optional box `(^T)?`
+- **Live.** Put `?` outside the group for an optional reference `(&T)?`, optional box `(Box<T>)?`
   or nested optional `(T?)?`. `&(T?)` borrows an optional. `&x?` in an expression borrows
   the successful value after propagation.
 - **Live.** Elide lifetimes when there is one input reference or a `&self`:
@@ -209,7 +209,7 @@ task outcomes; the reason states the invariant and is evaluated only on failure.
 **Live.** A result must be handled on every normal exit (E6200): propagated, matched, returned,
 extracted with `expect`, or discarded by name with `.ignore()`, including inside a tuple, record,
 vector, closure or unjoined task handle. A generic parameter admits a result only when declared
-`T: linear` (E6201).
+`$linear T` (E6201).
 
 ```grl
 // Before
@@ -230,9 +230,9 @@ must still wait goes in `task::shield(ms, f)`.
 ## Ownership, borrows and places
 
 - **Live.** Take the weakest access that works: `&T` to read, `&mut T` to change, `T` only to
-  consume or store. Take `&[T]` rather than `&[]T` when any contiguous run will do, `&str` for text
+  consume or store. Take `&[T]` (never `&[]T`, which is rejected) when any contiguous run will do, `&str` for text
   and `&[u8]` for bytes.
-- **Live.** Copies are spelled: `.copy()` duplicates bytes and vectors, `.clone()` a `Clone` value.
+- **Live.** Copies are spelled: `.clone()` duplicates owned values (`Self -> Self`), `.to_vec()` copies a slice into a vector, and `.to_string()` copies `&str` into a `string`.
   Restructure rather than clone to satisfy the borrow checker. `$derive(Clone)` deep-copies records
   holding vectors, strings, options and maps.
 - **Live.** A loan ends on every path that cannot reach its holder again, so the owner is usable on
@@ -241,16 +241,16 @@ must still wait goes in `task::shield(ms, f)`.
   indexing again.
 - **Live.** Give record fields declared defaults (`height: u32 = 0`) rather than repeating zeros at
   every construction site; `Config { width: 1920, .. }` fills only declared defaults.
-- **Live.** `x.replace(v)`, `opt.take()` and `mem::swap(&mut a, &mut b)` instead of hand-written
+- **Live.** `mem::replace(&mut x, v)`, `opt.take()` and `mem::swap(&mut a, &mut b)` instead of hand-written
   swaps. Don't call `.drop()` except to end a borrow or release a resource early.
 - **Live.** Use `$copy` on value structs, ordinary enums and distinct types meant for repeated by-value use. Otherwise they move. Primitives and numeric enums copy automatically; tuples, options and fixed arrays copy if their components do. Shared loans survive copying.
 - **Live.** A projection `a[i].f[j]` reads through the element: indices are checked once and only
   the value read is copied, so `data[b].gets[j]` loads one word, not the whole record. An index or
   slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`):
-  bind the index first. A part of an element that owns storage moves only with `.copy()`.
+  bind the index first. A part of an element that owns storage moves only with `.clone()`.
 - **Live.** A type whose values must not be dropped silently (a ticket, a transaction, `fs::File`)
-  is declared `struct T: linear { .. }`: every normal path passes it on, returns it or takes it
-  apart (E6202). It cannot implement `Drop`, and a generic parameter admits it only as `T: linear`.
+  is declared `$linear struct T { .. }`: every normal path passes it on, returns it or takes it
+  apart (E6202). It cannot implement `Drop`, and a generic parameter admits it only as `$linear T`.
 - **Live.** OS handles are linear: `process::Child` is reaped with `wait(self)`, and sockets, TCP
   and TLS streams end with `close(self)`, which consumes the handle and reports. Write
   `stream.close()?`, or `stream.close().ignore()` on an error path where a failed close changes
@@ -286,7 +286,7 @@ fn write_once(file: fs::File, data: &[u8]) -> fs::Error!() {
 - **Live.** A callback parameter is called directly, an `FnMut` one too: no `mut call := f;`.
 
 ```grl
-fn sum_by<F: Fn(u64) -> u64>(xs: &[]u64, f: F) -> u64 {
+fn sum_by<F: Fn(u64) -> u64>(xs: &[u64], f: F) -> u64 {
     mut total := 0;
     for x in xs {
         total += f(x.*);
@@ -294,7 +294,7 @@ fn sum_by<F: Fn(u64) -> u64>(xs: &[]u64, f: F) -> u64 {
     total
 }
 
-fn count_where<F: FnMut(u64) -> bool>(xs: &[]u64, pred: F) -> u64 {
+fn count_where<F: FnMut(u64) -> bool>(xs: &[u64], pred: F) -> u64 {
     mut n := 0;
     for x in xs {
         if pred(x.*) {
@@ -317,11 +317,11 @@ callback called at most once; it accepts every closure. A borrow in a capture li
 path (`[&v.a]`), leaving the rest of the record usable.
 
 **Live.** Callback parameters are lent for the call: call them, bind them, pass them on. A function
-that returns or stores one says `keep` (`F: Fn<keep>(..)` on the bound, or `f: Fn<keep, Owned>(..)`
-on an erased callback type), and an erased closure that is stored or returned is boxed explicitly
-(`^Fn(..)`); a closure literal converts where `^Fn` is expected. Callable property lists are written
-in canonical order -- retention (`keep`, `Owned`), capabilities (`Send`, `Share`, `thread_affine`),
-the lifetime, invocation effects in effect order, then `drop(...)` -- and `grail fmt` normalises any
+that returns or stores a generic callback keeps `F: Fn(..)` directly (borrow checking tracks capture
+loans through the return type). Storing or returning an erased closure boxes it explicitly
+(`Box<Fn<Owned>(..)>` / `Box<Fn<s>(..)>`, built with `Box::new(...)`). Invocation effects use prefix `$`; remaining callable properties are written
+in canonical order -- ownership/lifetime (`Owned` or `s`), capabilities (`Send`, `Share`, `thread_affine`),
+then `drop($...)` -- and `grail fmt` normalises any
 other order.
 
 ## Generics and `dyn`
@@ -330,7 +330,7 @@ other order.
   dictionary. Don't make a function generic for a single type.
 - **Live.** Use an interface object when the set of types is open at run time (plugins, mixed
   lists) or one shared body matters more than speed. Borrow it (`&dyn Shape`, `&mut dyn Shape`:
-  no allocation) unless you must own it; an owned object is `^dyn Shape`, built with `^value` where
+  no allocation) unless you must own it; an owned object is `Box<dyn Shape>`, built with `Box::new(value)` where
   the allocation is visible.
 - **Live.** Keep bounds to what the body uses. Derive the field-walking impls:
   `$derive(Eq, Ord, Hash, Clone, Debug)`.
@@ -348,14 +348,14 @@ fn area_of(s: &dyn Shape) -> u64 {
     s.area()
 }
 
-mut boxed := []^dyn Shape();
-boxed.push(^Square { side: 4 }); // the one allocation, visible
+mut boxed := []Box<dyn Shape>();
+boxed.push(Box::new(Square { side: 4 })); // the one allocation, visible
 ```
 
 ## Effects
 
 - **Live.** `$no_alloc`, `$no_panic` and `$no_block` state what a function never does, and the
-  compiler proves it through everything it calls; `$bounded(n)` bounds a loop. Claim them where a caller relies on the
+  compiler proves it through everything it calls. Claim them where a caller relies on the
   property: audio and frame callbacks, code under a lock, allocation-free leaves of the library.
   Each claim is published in the interface, so don't add one nobody needs.
 - **Live.** `$deterministic` goes on the boundary of a replayable state transition, not on every

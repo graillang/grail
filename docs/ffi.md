@@ -30,7 +30,7 @@ extern "C" fn c_identity(v: u64) -> u64;
   the C symbol is the Grail declaration name, unmangled (`call c_add`, not
   `f_module_c_add`). Aliases must agree on the C prototype, including variadic tails and
   results, even when no call is emitted. A typed enum crosses as its representation, and a
-  record passed by address occupies a pointer slot, unlike a `byval` parameter.
+  record passed by address occupies a pointer slot (`byval` was removed).
 - A declaration has no body and is not a definition. It is callable from any file in the
   same module.
 
@@ -52,13 +52,13 @@ a module that binds a C++ shim states the C runtime the shim expects this way
 | `CPtr` / `CMutPtr` | `const void *` / `void *` | one 64-bit pointer |
 | `r.cptr()` / `r.cptr_mut()` (`r` an `$c struct`) | `const R *` / `R *` | one 64-bit pointer |
 | `handle H` | an opaque C token (`uint64_t` by convention) | one 64-bit word |
-| `cfn(P...) -> R` | `R (*)(P...)` | one 64-bit code address |
+| `extern "C" fn(P...) -> R` | `R (*)(P...)` | one 64-bit code address |
 | `&mut H` (parameter, `H` a `handle`, `CPtr`, `CMutPtr` or an `$c struct`) | `H *` / `void **` / `R *`: storage the callee writes | one 64-bit pointer |
 | `$c struct R` (parameter) | `R *`, the address of the struct's fields | one 64-bit pointer |
 | `$c struct R` (result) | `R`, returned by value per the target ABI | registers or a hidden result pointer |
 | `()` (result only) | `void` | result register ignored |
 
-Results may be any of the scalar types above, `CStr`, `CPtr`/`CMutPtr`, a `handle`, a `cfn`, or an
+Results may be any of the scalar types above, `CStr`, `CPtr`/`CMutPtr`, a `handle`, an `extern "C" fn`, or an
 `$c struct` by value. A view is never a result, because C cannot produce a Grail view record; a
 C function that fills a buffer returns a length or status instead, and the Grail side re-slices.
 
@@ -119,7 +119,7 @@ fn main() -> u64 {
     unsafe {
         created = c_create_info(info);
     }
-    println(created); // 5 + 7 + 1
+    println(f"{created}"); // 5 + 7 + 1
     return 0;
 }
 ```
@@ -241,7 +241,7 @@ $c struct PhysicalDeviceProperties { api_version: u32, device_type: u32, device_
 
 name := props.device_name;        // 256 bytes, copied out
 props.device_name = renamed;      // renamed is a [256]u8
-println(props.device_name[0]);    // indexed in place
+println(f"{props.device_name[0]}");    // indexed in place
 ```
 
 An element may be an integer, `f32`/`f64`, a `handle`, `CStr`, `CPtr` or an `$c struct`.
@@ -252,7 +252,7 @@ An element may be an integer, `f32`/`f64`, a `handle`, `CStr`, `CPtr` or an `$c 
 ```grl
 names := SDL_Vulkan_GetInstanceExtensions(count).to_vec<CStr>(count.value.u64());
 for i in names.len() {
-    println((names[i].to_bytes() ?? []u8()).text());
+    println((names[i].to_bytes() ?? []u8()).to_text_lossy());
 }
 ```
 
@@ -274,19 +274,19 @@ extern "C" fn c_double(v: i64) -> i64 {
 extern "C" as "c_triple" fn triple(v: i64) -> i64 {
     return v * 3;
 }
-extern "C" fn c_apply(callback: cfn(i64) -> i64, value: i64) -> i64;
+extern "C" fn c_apply(callback: extern "C" fn(i64) -> i64, value: i64) -> i64;
 ```
 
 - `extern "C" fn name(params) -> result { ... }` is a *definition*, not a declaration:
   the body is ordinary Grail, but the function is emitted with the stated C symbol
   (`as "name"` renames it, otherwise the Grail name is the symbol) and every parameter
   and the result must sit inside the C ABI slice. That is what makes it C-callable.
-- `cfn(P...) -> R` is the type of a C function pointer: one word, no environment, called
+- `extern "C" fn(P...) -> R` is the type of a C function pointer: one word, no environment, called
   with the C ABI. Only `extern "C"` definitions have such a value, so a closure or an
-  ordinary Grail function is a type mismatch where a `cfn` is expected — there is no way
+  ordinary Grail function is a type mismatch where an `extern "C" fn` is expected — there is no way
   to hand C an address it cannot call. A direct call by name to a Grail-defined callback is safe.
-  Every call through a `cfn`, even to that same callback, requires an `unsafe` block at the call
-  site (E6142). A pointer parameter `R` never matches a `byval R` parameter. A `cfn` never converts to `fn` or `Fn`; use a checked wrapper instead.
+  Every call through an `extern "C" fn`, even to that same callback, requires an `unsafe` block at the call
+  site (E6142). An `extern "C" fn` never converts to `fn` or `Fn`; use a checked wrapper instead.
 - Taking the address of an `extern "C"` *declaration* (no body) is still rejected: that
   is a symbol C owns, not a Grail value. This also applies to variadic declarations.
 - Generated code preserves the callee-saved registers it allocates and keeps the frame
@@ -304,7 +304,7 @@ extern "C" fn c_apply(callback: cfn(i64) -> i64, value: i64) -> i64;
 - A record **by value** into a callback is still refused (`a C callback cannot take a record by
   value yet`), because the copy the callee is owed would have to be materialised in the callback's
   own frame from register halves and stack words. That is the one remaining callback shape with no
-  implementation; `byval` on a declaration Grail *calls* works on every ABI.
+  implementation.
 - The callback's parameter types are a promise the compiler cannot verify against the
   actual C function-pointer type (a function pointer carries no signature at run time),
   so the declaration and the C prototype must agree; a mismatch is an ABI bug the
@@ -353,83 +353,11 @@ extern "C" fn c_mixed_fill(m: Mixed, d: i64) -> i64;
 Verified by `tests/ffi/extern_records.grl`: the C shim reads fields Grail wrote, writes
 fields Grail reads back, and checks its own `offsetof`/`sizeof` values.
 
-### Records by value as arguments
+### Records by value as arguments (removed)
 
-An `$c struct` parameter is the C `R *`, which is what Win32, Vulkan and D3D12 declare. A C
-function that instead takes the whole record by value (`ImVec2`, some SDL calls) is declared with the
-`byval` marker:
-
-```grail
-$c struct Vec2 { x: f32, y: f32 }
-
-extern "C" fn c_length(v: byval Vec2) -> f32;
-
-vec := Vec2 { x: 3.0, y: 4.0 };
-length := unsafe { c_length(vec) };
-```
-
-- The marker is part of the parameter's type, so one declaration can use both spellings
-  (`near: byval Vec2, far: Vec2`) and each call site is checked against the one it names.
-- Classification reuses the record's C layout, flattened through embedded records, and follows the
-  target ABI: SysV x86-64 per-eightbyte INTEGER/SSE classes with a mixed eightbyte counting as
-  INTEGER, MEMORY over 16 bytes or when a register class is exhausted; AAPCS64 homogeneous float
-  aggregates in `v0`-`v7`, other composites up to 16 bytes in consecutive `x` registers, larger
-  records by reference to a caller copy, and a composite with too few registers left on the stack,
-  closing its register file to every later argument (NSRN or NGRN set to 8 - unlike SysV, where a
-  later scalar still takes a register the record could not use); RV64 by reference over 2*XLEN and
-  otherwise one register per field for one or two fields with a float when enough of each kind are
-  left, else one integer register per eightbyte, a two-word record with only `a7` left split between
-  `a7` and the stack. The argument
-  counters of the call are advanced by the plan, so a `byval` record keeps its place among the
-  arguments around it, and a call through a `cfn` that declares the marker uses the same lowering.
-- The record is borrowed, not moved: it is still usable after the call, like a C-layout record passed
-  by pointer.
-- Nothing is allocated, either direction: an argument is copied from the record's frame words into
-  its registers, its stack slots or the caller's 16-byte-aligned copy the ABI passes by reference,
-  and a result lands in frame words of the call site, from registers or through the hidden result
-  pointer (`sret`). A function that passes and returns records by value proves `$no_alloc`
-  (`tests/ffi/byval_no_alloc.grl`, whose C declarations claim `$no_alloc $no_block`).
-- Verified against the C compiler on every ABI: `tools/test-ffi.mjs` runs the fixtures on Linux
-  x86-64, AArch64 and RISC-V 64 (qemu) with the shim built by clang, and `tools/test-ffi-host.mjs`
-  runs the same fixtures with the host's clang on the CI's Windows x64, Windows ARM64 and macOS
-  arm64 runners (and on Linux, Windows x64 under Wine); each fixture prints checksums the C side
-  computed over every field it received, which must match the Linux output exactly.
-- Win64 passes a record of 1, 2, 4 or 8 bytes as one integer word in its positional slot
-  (`rcx`/`rdx`/`r8`/`r9`, then the stack above the 32-byte home area) - floats included, since Win64
-  never passes a struct in `xmm` - and any other size by reference to a 16-byte-aligned copy the
-  caller makes. Windows ARM64 follows AAPCS64 for fixed parameters (homogeneous float aggregates in
-  `v` registers, up to 16 bytes in `x` registers, larger by reference), which is the lowering it uses.
-  The Win64 shapes execute under Wine (`ffi-byval-records` in `tests/windows-cases.json`): every
-  record size from 4 to 40 bytes, both directions and the callee-writes-its-copy case, with the
-  same 25 checksum values the ELF targets print. Windows ARM64 follows AAPCS64 for fixed parameters
-  and runs on the CI's `windows-11-arm` runner, macOS arm64 (Apple's AAPCS64 variant) on its
-  `macos-15` runner, both through `tools/test-ffi-host.mjs`.
-- Refused with a diagnostic rather than approximated: anything that is not an `$c struct`
-  (``byval must name an `$c struct` type; a bare record parameter is a pointer``), and an
-  `extern "C" fn` definition, because a C callback cannot take a record by value yet.
-- `tests/ffi/byval_records.grl` executes 4-, 8-, 12-, 16-, 24- and 40-byte records, mixed int/float
-  fields, an ImVec2-shaped float pair, a three-float aggregate, an embedded array, a `byval`
-  parameter after six integer arguments and a record sharing the stack area with a following scalar,
-  with `tests/ffi/byval_shim.c` returning a checksum over every field each twin received, on x86-64,
-  AArch64 and RISC-V 64.
-  The 12-byte shape is the interesting one: it is neither a power of two nor a whole number of
-  eightbyte words, so SysV spends two INTEGER eightbytes (the second 4 bytes wide), AAPCS64 two `x`
-  registers, and Win64 and RV64 pass it by reference. The 40-byte shape exhausts both integer
-  register files before the callee sees it, so SysV uses MEMORY and AAPCS64, RV64 and Win64 pass a
-  pointer to a caller copy.
-- `tests/ffi/abi_edges.grl` (`tests/ffi/edges_shim.c`) covers where the ABIs part ways once
-  registers run out: a two-double HFA after seven doubles followed by a double, a float pair after
-  eight doubles, a 16-byte integer record after five and after seven integers followed by an integer,
-  and a 24-byte result beside eight integer arguments (`x8` on AAPCS64, the first argument register on
-  SysV and Win64). It runs on all three ELF targets and under Wine.
-- The same fixture covers the other direction and the copy semantics: records of 4, 12, 16, 24 and
-  40 bytes **returned by value** (Win64 returns only a 1/2/4/8-byte record in `rax` and any other
-  size through a hidden result pointer in `rcx`; SysV uses `rax:rdx` up to 16 bytes and MEMORY above
-  it), a callee that writes its own copy (the caller's fields must not change), and one call that
-  takes a record by value and returns a record by value, so the argument copy's address and the
-  hidden result pointer are live at the same time. That last shape is the one a Win32 API such as
-  `MulDiv`-style record-returning calls need, and it is where an off-by-one in the argument counter
-  would put the result pointer in a register the callee already used.
+`byval` record parameters were removed in Phase 2 (0 uses across all applications). C-layout
+records (`$c struct`) cross C FFI parameters by pointer (`&R`, `&mut R`, `CPtr<R>`, or `CMutPtr<R>`).
+Writing `byval` in a declaration is a compile error naming the pointer alternative.
 
 ### Opaque handles
 
@@ -541,13 +469,13 @@ fn main() -> u64 {
 - The borrow is call-scoped, like a view: the write is visible after the call, and the callee must
   not keep the pointer. The call still sits inside an `unsafe` block.
 - Only a declaration Grail calls can take a handle or pointer out-parameter. An `extern "C" fn`
-  *definition* (a C callback) and a `cfn` type declaring `&mut H` are refused by name, because
+  *definition* (a C callback) and an `extern "C" fn` type declaring `&mut H` are refused by name, because
   Grail has no deref-assignment: a callback could not store a word through the pointer C handed it.
 - A record out-parameter is the exception: a callback may take `p: &mut R` for the `R *` C passes,
-  and a `cfn` type may declare it. The callback's body works on a Grail-owned copy of C's struct,
+  and an `extern "C" fn` type may declare it. The callback's body works on a Grail-owned copy of C's struct,
   and every exit - falling off the end or any `return` - copies the bytes back into C's storage
-  before the copy is freed, so `p.field = v`, passing `p` on, and even `p.replace(other)` are all
-  sound (one record-sized copy each way). A call *through* such a `cfn` passes the record's own
+  before the copy is freed, so `p.field = v`, passing `p` on, and even `mem::replace(p, other)` are all
+  sound (one record-sized copy each way). A call *through* such an `extern "C" fn` passes the record's own
   address, as a direct extern call does (`tests/ffi/callback_record_write.grl`,
   `ffi-cfn-record-mut-param`).
 - A handle cannot be constructed at all, not even as null from Grail (`CPtr::null()` is a `CPtr`, and
@@ -594,7 +522,7 @@ C callback entry reads one argument word per parameter - take `v: CPtr` and a `u
 the bytes with `p.to_vec<u8>(n)` inside an unsafe block
 ```
 
-A `cfn` *type* may still declare a byte view: a `cfn` describes a callee Grail calls, and a call
+An `extern "C" fn` *type* may still declare a byte view: it describes a callee Grail calls, and a call
 emits the pair, so only a definition (a callee C calls) cannot take one. The result position has no
 buffer shape either — a callback result is an integer, `f32`/`f64`, a `CStr` or a handle, and a
 buffer answer is a length or a status. Past the registers, arguments sit
@@ -616,7 +544,7 @@ fn main() -> u64 {
     unsafe {
         sum = c_add(19, 23);
     }
-    println(sum);
+    println(f"{sum}");
     return 0;
 }
 ```
@@ -700,7 +628,7 @@ fn draw_frame(r: Renderer) {
   about blocking: a `$no_alloc` caller is refused through it.
 - `$deterministic` on the declaration lets a `$deterministic` caller call it. Inside a
   deterministic boundary an `unsafe` block is no longer refused for being one: each unsafe
-  operation in it is (a raw pointer access, a `cptr`, an unclaimed foreign or `cfn` call, an
+  operation in it is (a raw pointer access, a `cptr`, an unclaimed foreign or `extern "C" fn` call, an
   `unsafe fn` call).
 - Every declaration of one C symbol (aliases with `as`) makes the same claims, or the build is
   refused.
@@ -719,7 +647,7 @@ call that occupies its worker for the call):
 
 | declaration | what a call from a task does | cost per call |
 | --- | --- | --- |
-| `extern "C" blocking fn` | gives the worker to another thread for the call, at once: other tasks and jobs keep running; the caller keeps its task (C's frames and thread-locals stay put) and afterwards becomes a spare thread | a runtime call before and after |
+| `$blocking extern "C" fn` | gives the worker to another thread for the call, at once: other tasks and jobs keep running; the caller keeps its task (C's frames and thread-locals stay put) and afterwards becomes a spare thread | a runtime call before and after |
 | `extern "C" fn` (default) | counts itself in and out on its worker; if the call is still running after 10 ms while work is queued, the scheduler's monitor gives the worker away as for `blocking`, and says once on stderr which function it was | about 1.2 ns (10M calls of `labs`) |
 | `$no_block extern "C" fn` | a bare call, as from C: the promise is that it never blocks (math, an engine API that only records commands). If it blocks anyway, its worker is held for the call - latency, never a safety problem | none: the call is `call sym@plt` |
 
@@ -899,9 +827,8 @@ The mapping is the one in "Supported types":
 | `T *` (not `char`) | `CPtr` / `CMutPtr` | const pointee → `CPtr`; the type is a one-word C pointer |
 | `const char *` | `CStr` | `char *` (non-const) is `CMutPtr`: it may be an output buffer |
 | `R *`, `struct R *` | `CPtr` | `r.cptr()` supplies a record's address, `CPtr::null()` a null |
-| `f(R value)` | `fn f(a0: byval R)` | passes a copy, never a pointer |
 | `R f(...)` | `-> R` | a record result by value, classified per ABI |
-| `R (*)(...)` | `cfn(...) -> ...` | in a parameter or result; a record *field* of that type is `CMutPtr` (a field cannot hold a `cfn`) |
+| `R (*)(...)` | `extern "C" fn(...) -> ...` | in a parameter or result; a record *field* of that type is `CMutPtr` (a field cannot hold an `extern "C" fn`) |
 | `struct { ... }` | `$c struct` | C size, alignment, offsets and padding |
 | `__attribute__((packed))` / `#pragma pack(1)` struct | `$packed $c struct` | 1-byte alignment, zero padding (`#pragma pack(push, 1)` / `pack(pop)` supported) |
 | `__attribute__((aligned(N)))` struct | `$align(N) $c struct` | explicit power-of-two minimum alignment |
@@ -984,13 +911,13 @@ Not implemented yet, and each rejected rather than approximated:
 
 - macOS callbacks use the same SysV/AAPCS64 lowering, stack arguments included, but are compiled and
   linked only (no macOS runner);
-- an out-parameter on a C callback or a `cfn` type: only a declaration Grail calls can write a slot
+- an out-parameter on a C callback or an `extern "C" fn` type: only a declaration Grail calls can write a slot
   (see Out-parameters above);
 - a byte view parameter on a C callback (refused by name, with the `CPtr` + `u64` spelling and
   `.to_vec<u8>(n)`), because a definition's entry reads one argument word per parameter and C passes a view
-  in two; and any buffer-shaped callback result, for the same reason. A `cfn` type may declare a
+  in two; and any buffer-shaped callback result, for the same reason. An `extern "C" fn` type may declare a
   view, because only Grail calls through one;
-- a `byval` record parameter on a C callback. Record results are
+- Record results are
   returned by value on every ABI, float fields included, embedded records included: the register
   classification runs over the flattened field list, so a float inside an embedded record is
   classified like one at the top level (`tests/ffi/call_records.grl`, `float_record_results.grl`,
@@ -1015,7 +942,7 @@ Not implemented yet, and each rejected rather than approximated:
 
 The platform loader is reached through ordinary C declarations; no builtin is involved.
 A loader handle is an opaque `handle`. Declare `dlsym` once. After checking the returned
-address with `.is_null()`, use `unsafe { p.as_cfn<cfn(i64, i64) -> i64>() }` to supply the
+address with `.is_null()`, use `unsafe { p.as_cfn<extern "C" fn(i64, i64) -> i64>() }` to supply the
 actual signature. The caller must guarantee a live target with that exact ABI, both at the
 conversion and at each indirect call. Do not unload the provider while the pointer is live.
 
@@ -1026,7 +953,7 @@ extern "C" lib "c" fn dlsym(library: Library, symbol: CStr) -> CMutPtr;
 extern "C" lib "c" fn dlclose(library: Library) -> i64;
 ```
 
-A `cfn` result is accepted from an extern declaration, and a `cfn` local or capture is
+An `extern "C" fn` result is accepted from an extern declaration, and an `extern "C" fn` local or capture is
 callable with the C ABI. Linking any `lib` input now produces a dynamically linked
 executable with the host loader.
 

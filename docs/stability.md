@@ -61,7 +61,7 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
 - Lexical rules (UTF-8 source, nested `/* */`, integer/float/char/byte/raw/f-string literals and
   type suffixes).
 - Ownership, per-path borrow checking, lifetimes (`<a>`, `&a T`, `&a mut T`, `&static`), linear
-  types (`: linear`), Rust-order destruction on constant stack, and trap-without-unwind semantics.
+  types (`$linear`), Rust-order destruction on constant stack, and trap-without-unwind semantics.
 - Checked integer arithmetic and narrowing in every build profile (with explicit `wrap_*`,
   `checked_*`, `saturating_*`; no global wrapping mode).
 - Strict IEEE 754 `f32`/`f64`, explicit `mul_add` and `round_ties_even`, and canonical NaN
@@ -73,9 +73,9 @@ The language surface specified in [docs/reference.md](reference.md) is on the `1
 - Exhaustive pattern matching, `$non_exhaustive` public enums, `if Pat :=` / `while Pat :=` /
   `Pat := expr else` / `let` chains, and reference-mode payload binding.
 - Generics, value generics (`<@N: u64>`), interfaces, coherence/orphan rules, explicit owning
-  erasure (`^dyn I`, `^Fn`), `keep` callback retention, and `$derive(Eq, Ord, Hash, Clone, Debug, Default)`.
+  erasure (`Box<dyn I>`, `Box<Fn>`), explicit `Box::new(...)`, and `$derive(Eq, Ord, Hash, Clone, Debug, Default)`.
 - Refinements (`where`, `requires`, `ensures`, `$strict`) and checked effects (`$no_alloc`,
-  `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, `$pure`, `$bounded(N)`)
+  `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`)
   with callable effect polymorphism and package-boundary declared effect promises.
 - Single bounded compile-time interpreter (`@(expr)`, `@if`, `@for`, `@assert`, `@embed`, `size_of`,
   `align_of`, `offset_of`).
@@ -92,9 +92,9 @@ error, never by silent drift):
 
 | Surface | Count | Basis |
 |---|---|---|
-| Reserved keywords (cannot be bound) | 17 | `is_keyword` in `compiler/native.grl` |
-| Declaration attributes (`$...`) | 20 | the attribute-form parsers in `compiler/native.grl` |
-| Checked effects | 6 | `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic` (plus the `$pure` shorthand and the `$bounded(N)` loop bound) |
+| Reserved keywords (cannot be bound) | 16 | `is_keyword` in `compiler/native.grl` (`comptime` unreserved) |
+| Declaration attributes (`$...`) | 20 | the attribute-form parsers in `compiler/native.grl` (`$linear` and `$blocking` added; `$pure` and `$bounded` removed) |
+| Checked effects | 6 | `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic` (`$pure` and `$bounded` removed) |
 | Builtin dispatch slots | 60 active | the `builtin_id` table (slot 36 stays reserved for the removed `format`) |
 
 ### Explicit Non-Guarantees (Even in `1.0`)
@@ -253,7 +253,7 @@ earlier compiler in this line, rebuild generated `.iface` files (current format 
 - Replace the retired byte forwarders with methods: `bytes::find_byte(s, from, b)` becomes
   `s.find_byte(from, b)`, `bytes::load_u64(s, at)` becomes `s.load_u64(at)`, and
   `bytes::copy_back(&mut v, d, n)` becomes `v.copy_back(d, n)`.
-- Keep `FnOnce<no_block>` on lock callbacks. A callback that transfers ownership is valid; one
+- Keep `$no_block FnOnce` on lock callbacks. A callback that transfers ownership is valid; one
   that leaves a blocking destructor for cleanup while the lock is held is rejected (`effect` or
   `cleanup` property diagnostic, E6220). Yielding is not blocking and keeps the lock held.
 - Keep the type on forwarded results and handle them at the caller. `pool::with_class` can

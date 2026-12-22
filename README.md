@@ -63,8 +63,8 @@ Full methodology, instruction counts, and tables are in
 fn main() {
     mut data := u8[10, 20, 30];
     data.push(40);
-    println(data[1]);
-    println(data.pop().expect("data is not empty"));
+    println(f"{data[1]}");
+    println(f"{data.pop().expect("data is not empty")}");
 }
 ```
 
@@ -92,7 +92,7 @@ fn main() {
   runs the metadata/reparse/DNS paths under Wine, and statically checks the macOS ARM64 call sites.
 - **Owner decisions on language readiness (B1-B7):** [docs/design/decisions-b2-b6.md](docs/design/decisions-b2-b6.md)
   - separate compilation, ambient authority, blocking foreign calls, Windows I/O readiness,
-  abort/unwind, closure captures and `byval` records, each with its alternatives and the condition
+  abort/unwind, closure captures and C FFI records, each with its alternatives and the condition
   that would reopen it.
 - **Proposed numeric types:** [docs/design/numeric-types.md](docs/design/numeric-types.md) (partly implemented: sized integers, `f64`, `f32`, `char`).
 

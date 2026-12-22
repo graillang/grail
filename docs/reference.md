@@ -64,13 +64,11 @@ migration diagnostic pointing to `@`.
 positions:
 
 ```text
-as         blocking   byval      cfn
-const      crate      distinct   dyn        ensures    enum       error
-extern     fn         Fn         FnMut      FnOnce     handle     impl
-interface  keep       lib        linear     module
-None       Owned      pub        requires   self       Self
-Send       Share      Some       static     struct
-type       use        where      with
+as         const      distinct   dyn        ensures    enum       extern
+fn         Fn         FnMut      FnOnce     handle     impl       interface
+lib        module     None       Owned      package    pub        requires
+self       Self       Send       Share      Some       static     struct
+type       use        where
 ```
 
 Notes:
@@ -86,8 +84,8 @@ One glyph, one job, by position:
 | Glyph | Job |
 |---|---|
 | `@` | Compile-time forms: `@if`, `@for`, `@assert(...)`, `@embed(...)`, `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f` (§9) |
-| `$` | Declaration attributes, checked effects, simulation markers: `$derive(...)`, `$c`, `$packed`, `$no_alloc`, `$bounded(N)`, `$strict`, `$action` (§5, §8) |
-| `^` | Heap box prefix (`^T`, `^expr`, `^dyn`, `^Fn(..)`) and infix XOR/`^=` |
+| `$` | Declaration attributes and checked effects: `$derive(...)`, `$c`, `$packed`, `$linear`, `$blocking`, `$no_alloc`, `$strict`, `$action` (§5, §8) |
+| `^` | Infix bitwise XOR (`^`, `^=`) |
 | `?` | Absence/failure in every position: `T?` absence, `x?` propagation, `x ?? y` coalescing (§7) |
 
 The legacy `comptime` keyword spellings, `<const N: T>`, `f.get(x)` and `@`-attribute spellings
@@ -147,14 +145,14 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
 - **Fixed-size arrays:** `[N]T` (value-typed; literal `[a, b, c]` or repeat `[0.0; 4]`). The legacy
   `[T; N]` type syntax is rejected.
 - **Slices:** `&[T]` (shared contiguous view) and `&mut [T]` (exclusive contiguous view). `&v`
-  borrows a vector `[]T` as `&[T]`; `&mut v` borrows it as `&mut [T]`. Prefer `&[T]` / `&mut [T]`
-  over `&[]T` / `&mut []T` in function signatures unless capacity or resizing is needed.
+  borrows a vector `[]T` as `&[T]`; `&mut v` borrows it as `&mut [T]`. Writing `&[]T` directly is a
+  compile error (use `&[T]` instead; `&mut []T` remains legal when resizing a vector).
 - **Vectors:** `[]T` (owned, heap-allocated growable array). Literals: `[]u64[1, 2, 3]`, `[1, 2, 3]`
   when the element type is inferred, repeat `[]T[v; n]`, or empty `[]T()` (or `[]` with an expected
   type). Prefix vectors compose cleanly with fixed arrays and boxes (`[][4]f32`, `[4][]f32`,
-  `[]^dyn Shape`); group optional vectors as `([]T)?` and vectors of optionals as `[](T?)` (`[]T?`
+  `[]Box<dyn Shape>`); group optional vectors as `([]T)?` and vectors of optionals as `[](T?)` (`[]T?`
   is rejected). Capacity methods: `[]T::with_capacity(n)`, `v.reserve(n)`, `v.try_reserve(n)`,
-  `v.push_within(x)` (`use vecs;`).
+  `v.push_within(x)` (standard vector methods resolve without `use vecs;`).
 - **Optional element access:** `s.get(i)`, `s.first()` and `s.last()` work on vectors and
   slices, including byte views. They return `(&T)?` without allocation or panic. The borrow
   cannot outlive the source. Use `s[i]` when an invalid index is a programming error.
@@ -182,7 +180,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   `.contains`, `.len`, `.entry` and the rest need no `use hashmap;` line (an explicit one is
   harmless).
 - **Tuples:** `(A, B, ...)`, accessed by `.0`, `.1`, and destructured with `(a, b) := pair;`.
-- **Owned heap boxes:** `^T`, allocated with `^expr`. `b.*` copies the inner value when `T` is
+- **Owned heap boxes:** `Box<T>`, allocated explicitly with `Box::new(expr)`. `b.*` copies the inner value when `T` is
   `Copy`, or moves it out otherwise.
 - **Structs:** Named product types with private fields by default (`pub` exposes a field). Fields
   may declare default initializers (`height: u32 = 0`); these declared defaults are the single
@@ -191,7 +189,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   `$derive(Default)` generates `T::default()` from the same declarations: fields with a declared
   default keep it, and fields without one use their field type's `Default`. Thus for every field
   with a declared default, `T::default()` and `T { .. }` agree; a field without one can be filled
-  by `T::default()` but `T { .. }` refuses it. `base with { f: v }` is record update, not a
+  by `T::default()` but `T { .. }` refuses it. `T { f: v, ..base }` is record update, not a
   defaulting mechanism (§4).
 - **Enums:**
   - **Tagged enums:** `enum Event { Click((i32, i32)), Key(char), Quit }`. Each variant takes zero
@@ -208,12 +206,12 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     with `.inner()` or the target cast (`.u32()`).
   - `[pub] type Pair = (u64, u64);` defines a transparent type alias.
 - **Function pointers, closures, and `dyn`:**
-  - `fn(T) -> R` (plain function pointer; optional invocation effect bounds `fn<no_alloc>(T) -> R`;
+  - `fn(T) -> R` (plain function pointer; optional prefix invocation effects `$no_alloc fn(T) -> R`;
     `unsafe fn(T) -> R` for unsafe functions).
-  - `cfn(T) -> R` (C ABI function pointer; up to 64 arguments; supports `byval` records).
+  - `extern "C" fn(T) -> R` (C ABI function pointer; up to 64 arguments; prefix `$no_alloc` / `$blocking` effects allowed).
   - `Fn(T) -> R`, `FnMut(T) -> R`, `FnOnce(T) -> R` (erased closures, up to 16 parameters; boxed
-    owning closure is `^Fn(...) -> R`).
-  - `&dyn I`, `&mut dyn I`, `^dyn I` (interface objects; bare `dyn I` is rejected).
+    owning closure is `Box<Fn(...) -> R>`, built explicitly with `Box::new(...)`).
+  - `&dyn I`, `&mut dyn I`, `Box<dyn I>` (interface objects; bare `dyn I` is rejected).
 - **Raw pointers, FFI, and concurrency primitives:** `*T`, `*mut T`, `CPtr`, `CMutPtr`, `CStr`,
   `handle H`, `Atomic<T>`, `Mutex<T>`, `Scope`, `Task<R>`, `Job<R>`, `TaskFailure`.
 
@@ -227,15 +225,16 @@ borrows and unconstrained type parameters in a `Copy` contract. Copying shared b
 
 Primitive values and numeric-representation enums (`enum Mode: u8`) copy automatically.
 Tuples, `T?` and `[N]T` copy when all their elements do. Implicit copies of fixed arrays
-larger than 64 bytes emit `warning[W0002]`; borrow the array or use `a.copy()` instead.
+larger than 64 bytes emit `warning[W0002]`; borrow the array or use `a.clone()` instead.
 
 | Attribute | Applies to | Meaning |
 |---|---|---|
 | `$c` | `struct` | C ABI layout (natural C field alignment and padding). Required for C interop structs and `offset_of`. |
 | `$packed` | `struct`, `$c struct` | 1-byte field alignment with no inter-field or tail padding. Taking references (`&` / `&mut`) to fields or implementing `Drop` on a `$packed` struct is rejected; cannot combine with `$align(N)`. |
-| `$align(N)` | `struct`, `$c struct` | Minimum alignment `N` (power of two in `1..=65536`), honoured on stack frames, arrays, `^T` boxes, and `[]T` vectors. Cannot appear on fields inside `$packed`. |
+| `$align(N)` | `struct`, `$c struct` | Minimum alignment `N` (power of two in `1..=65536`), honoured on stack frames, arrays, `Box<T>` boxes, and `[]T` vectors. Cannot appear on fields inside `$packed`. |
 | `$copy` | `struct`, `enum`, `distinct` | Opts into a checked `Copy` contract. |
 | `$thread_affine` | `struct`, `enum` | Marks a type as bound to its OS thread (not `Send`; cannot be live across a task/job suspension, E6139). |
+| `$linear` | `struct`, `enum`, type parameter | Marks a must-consume linear type (`$linear struct T`) or linear-accepting type parameter (`<$linear T>`). |
 | `$non_exhaustive` | `pub enum` | External packages must include a `_` match arm, allowing new variants without breaking them. |
 | `$deprecated` / `$deprecated("reason")` | `fn`, method, `struct`, `enum`, `error`, `distinct`, `interface`, `impl`, `const`, `static` | Emits `warning[W0001]` at non-deprecated use sites (propagated across `.iface` files); enforced as an error with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`. |
 
@@ -266,24 +265,13 @@ fn main() {
     mut vec := []u64[10, 20];
     vec.push(30);
     m := ["a": 1, "b": 2];
-    b: ^u64 = ^42;
+    b: Box<u64> = Box::new(42);
     id := UserId(7);
     pt: Point = (1.5, 2.5);
     mode := Mode::Safe;
     hdr := Header { magic: 0x47524C31, length: 64 };
     tok := Token { value: 9 };
-    println(
-        "{} {} {} {} {} {} {} {} {}",
-        arr[0],
-        vec.len(),
-        m.len(),
-        b.*,
-        id.inner(),
-        pt.0,
-        mode.u8(),
-        hdr.magic,
-        tok.value
-    );
+    println(f"{arr[0]} {vec.len()} {m.len()} {b.*} {id.inner()} {pt.0} {mode.u8()} {hdr.magic} {tok.value}");
 }
 ```
 
@@ -334,7 +322,7 @@ A **place** is a local binding, field (`r.field`), dereference (`p.*`), or index
   leaf value is loaded.
 - An index or slice expression that mutates, moves, or drops its own base (`v[f(&mut v)]`) is a
   borrow conflict; bind the index first.
-- Universal place helpers: `x.replace(new_val)` (replaces in place and returns the old value),
+- Universal place helpers: `mem::replace(&mut x, new_val)` (replaces in place and returns the old value),
   `mem::swap(&mut a, &mut b)`, `x.drop()` (early drop), and `x.dbg()`. Method names `drop` and
   `replace` are reserved from user inherent and interface shadowing (`impl Drop for T { fn drop(&mut self) }`
   remains the custom cleanup hook; free functions named `drop` or `replace` remain ordinary identifiers).
@@ -356,12 +344,12 @@ struct Pair {
 
 fn main() {
     x := 10;
-    x := x + 5; // shadow in same block
-    mut p := Pair { x: 1, y: 2 };
+    base := x + 5;
+    mut p := Pair { x: base, y: 2 };
     r := &mut p.y;
     r.* = 20;
     { x, y } := p;
-    println("{} {} {} {} {}", PAGE, SCALE, POWERS.len(), x, y);
+    println(f"{PAGE} {SCALE} {POWERS.len()} {x} {y}");
 }
 ```
 
@@ -375,9 +363,8 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
 
 | Level | Operators | Associativity / Notes |
 |---|---|---|
-| Postfix | `f(..)`, `x.m(..)`, `x.f`, `x[i]`, `x.*`, `?`, `base with { f: v }` | Left-to-right. `base with { ... }` copies a record with updated fields (it copies the unmodified fields; it does not apply field defaults). |
+| Postfix | `f(..)`, `x.m(..)`, `x.f`, `x[i]`, `x.*`, `?` | Left-to-right. Record update uses struct literal syntax `T { f: v, ..base }` (copies unmodified fields from `base`; does not apply defaults). |
 | Unary prefix | `!`, `~`, `-`, `&`, `&mut`, `^` | `!` is logical NOT (`bool` only); `~` is bitwise complement (integers / `ops::Not`); `^` allocates a box. |
-| 10 | `**` | **Right-associative** exponentiation (`0 ** 0 == 1`) at both compile time and run time. Bare unary `-` before `**` (e.g., `-2 ** 2` or `-a ** b`) is rejected as ambiguous; parenthesize `(-a) ** b` or `-(a ** b)`. Binary subtraction `x - a ** b` remains `x - (a ** b)`. |
 | 9 | `*`, `/`, `%` | Left-to-right. |
 | 8 | `+`, `-` | Left-to-right. |
 | 7 | `<<`, `>>` | Left-to-right. |
@@ -388,11 +375,11 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
 | 2 | `&&` | Short-circuit logical AND (`bool`). |
 | 1 | `||` | Short-circuit logical OR (`bool`). |
 | Range | `a..b`, `a..=b` | Half-open and inclusive integer ranges. |
-| Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `&=`, `|=`, `^=` | Statements only (not value-yielding expressions). |
+| Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=` | Statements only (not value-yielding expressions). |
 
 ### Checked, Wrapping, and Saturating Arithmetic
 
-- All integer operators (`+`, `-`, `*`, `/`, `%`, `**`), compound assignments, SIMD integer lanes,
+- All integer operators (`+`, `-`, `*`, `/`, `%`) and `.pow(exp)`, compound assignments, SIMD integer lanes,
   and narrowing casts (`x.u8()`, `x.i32()`, etc.) are **checked in every build profile** (dev and
   release). Overflow, underflow, division/remainder by zero, and out-of-range conversions trap.
   `--overflow=wrap` is refused (E6133).
@@ -509,7 +496,7 @@ fn main() {
             }
         }
     };
-    println(found);
+    println(f"{found}");
 }
 ```
 
@@ -520,7 +507,7 @@ fn main() {
 ### Functions and Methods
 
 ```text
-[attributes] [pub | pub(crate)] [unsafe] fn name<lifetimes, types, const values>(
+[attributes] [pub | pub(package)] [unsafe] fn name<lifetimes, types, const values>(
     param: T [= default] [requires pred], ...
 ) [-> ReturnType] [requires pred] [ensures pred] { ... }
 ```
@@ -553,8 +540,8 @@ fn main() {
   `Share`, `Owned`, `Plain` for owned drop-free inline data such as `bump::Region` elements),
   `Ordinal` (built-in interface for fieldless enums with at most 64 variants, exposing
   `.ordinal()`), callable bounds (`F: Fn(u64) -> u64`), effect parameters (`<$E>` or
-  `<$E = no_suspend>`, instantiated with an effect set such as `$no_suspend`, `$no_alloc`, or
-  `$none` and propagated through callable types `Fn<..., $E>`), and `T: linear` (promises the body
+  `<$E = $no_suspend>`, instantiated with an effect set such as `$no_suspend`, `$no_alloc`, or
+  `$none` and propagated through prefix callable effects `$E Fn(...)`), and `$linear T` (promises the body
   treats `T` linearly and never silently drops it, so callers may pass either ordinary affine
   types or linear/must-handle result types, E6201). Combine bounds with `+`.
 
@@ -570,7 +557,7 @@ fn main() {
 - **Dynamic dispatch:**
   - Borrowed interface objects `&dyn Shape` and `&mut dyn Shape` are fat pointers with no heap
     allocation.
-  - Owned interface objects are explicitly boxed: `^dyn Shape`, constructed with `^value`. Bare
+  - Owned interface objects are explicitly boxed: `Box<dyn Shape>`, constructed with `Box::new(value)`. Bare
     `dyn Shape` is rejected.
   - Erasing a `$thread_affine` type requires `dyn<thread_affine> Shape` (E6140).
 
@@ -582,34 +569,27 @@ fn main() {
   borrows: `[copy n, move buf, &rec.a, &mut rec.b] |x| ...`. Unlisted variables stay borrowed.
 - **Callable kinds:** `Fn` (shared call), `FnMut` (exclusive call; called directly without needing
   a `mut` rebinding), and `FnOnce` (consumes captured environment; called at most once).
-- **Callable properties:** every callable type spelling (`Fn`, `FnMut`, `FnOnce`, `fn`, `cfn`, `^Fn`,
-  `dyn`) takes one property list `<...>`, accepted in any order and printed in one canonical order:
-  1. **retention:** `keep` (the callee may retain this callback past the call), then `Owned`
-     (closure captures no borrows); `keep` and `Owned` are independent;
+- **Callable effects and properties:** invocation effects are written in front with `$`
+  (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$deterministic`, `$no_host`, or an
+  in-scope effect parameter `$E`), matching function declarations. Capabilities, at most one
+  lifetime, and cleanup `drop($...)` go inside `<...>`, printed in canonical order:
+  1. **ownership/lifetime:** `Owned` (closure captures no borrows) or a single lifetime `s`
+     (mutually exclusive);
   2. **capabilities:** `Send`, `Share`, `thread_affine`;
-  3. **lifetime:** at most one lifetime `s` (lowercase, after the capabilities); `Owned` and a
-     lifetime are mutually exclusive;
-  4. **invocation effects:** `no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic`,
-     `no_host` (`pure` is an input shorthand for `deterministic`, `no_block`, `no_suspend`,
-     `no_host`, printed expanded), or an in-scope effect parameter `$E`;
-  5. **cleanup:** `drop(...)` at the end, in that same effect order.
+  3. **cleanup:** `drop($...)` at the end, using `$`-prefixed effect bounds.
 
-  So `FnMut<keep, Send, s, no_alloc, drop(no_block)>(&Ctx) -> R`, `^Fn<Owned>(u64) -> u64`,
-  `fn<no_alloc, no_host>(i64, i64) -> i64`. A `fn`/`cfn` raw pointer states invocation effects only
-  (a raw pointer has no captures); `dyn` states capabilities and one lifetime. `grail fmt` rewrites a
-  property list into canonical order, and the compiler prints types that way. Duplicates and
-  contradictions are refused (`FnMut<Share>`, `thread_affine` with `Send`/`Share`, `Owned` with a
-  lifetime, `keep` on `^Fn`).
-- **Generic callable parameters:** the property lives on the bound: `fn remember<F: Fn<keep>() -> u64>(f: F) -> F { f }`
-  (The prefix spelling `f: keep F` was removed in round 2; the property is the one spelling.)
+  So `$no_alloc FnMut<Send, s, drop($no_block)>(&Ctx) -> R`, `Box<Fn<Owned>(u64) -> u64>`,
+  `$no_alloc $no_host fn(i64, i64) -> i64`, and `$no_alloc extern "C" fn(i64) -> i64`. Raw function
+  pointers state invocation effects only (no captures); `dyn` states capabilities and one lifetime.
+  `grail fmt` rewrites property lists into canonical order. Duplicates and contradictions are
+  refused (`FnMut<Share>`, `thread_affine` with `Send`/`Share`, `Owned` with a lifetime).
 - **Retention and boxing:**
-  - Callback parameters are lent for the duration of the call by default. A function that returns,
-    stores, or forwards a callback to a keeping parameter must say so with the `keep` property
-    (`f: FnMut<keep, Owned>(..)`, or `F: Fn<keep>(..)` for a type parameter).
-  - A kept erased closure must state its lifetime or ownership (`Fn<keep, Owned>(..)` or
-    `Fn<keep, s>(..)`).
+  - A bare `Fn(..)` parameter is lent for the call. Generic combinators (`F: FnMut(..)`) may store
+    and return `F` directly (`keep` was removed — borrow checking tracks capture loans through the
+    return type).
   - Storing or returning an erased closure in a struct field, result, static, or collection element
-    requires explicit boxing `^Fn(..)`; closure literals convert where `^Fn` is expected.
+    requires explicit boxing `Box<Fn<Owned>(..)>` or `Box<Fn<s>(..)>`, constructed explicitly with
+    `Box::new(...)` (no implicit closure boxing).
   - One diagnostic family covers all of these: `error[E6220]` names the failed property
     (`retention`, `lifetime`, `capability`, `effect`, `cleanup` or `boxing`) and the value or effect
     it was asked of; `grail explain E6220` covers the family.
@@ -652,17 +632,17 @@ fn sum_areas<T: Shape>(xs: &[T]) -> u64 {
     total
 }
 
-fn make_adder(k: u64) -> ^Fn<Owned>(u64) -> u64 {
-    [copy k] |x: u64| -> u64 x + k
+fn make_adder(k: u64) -> Box<Fn<Owned>(u64) -> u64> {
+    Box::new([copy k] |x: u64| -> u64 x + k)
 }
 
 fn main() {
     sq := Square { side: 4 };
     squares := []Square[sq.clone(), Square { .. }];
-    mut objs := []^dyn Shape();
-    objs.push(^sq);
+    mut objs := []Box<dyn Shape>();
+    objs.push(Box::new(sq));
     add5 := make_adder(5);
-    println("{} {} {}", sum_areas(&squares), objs[0].area(), add5(10));
+    println(f"{sum_areas(&squares)} {objs[0].area()} {add5(10)}");
 }
 ```
 
@@ -697,10 +677,10 @@ fn main() {
 
 ### Linear Types
 
-Declare a type that must never be silently dropped with `: linear`:
+Declare a type that must never be silently dropped with `$linear`:
 
 ```grl
-struct Receipt: linear {
+$linear struct Receipt {
     id: u64,
 }
 
@@ -716,7 +696,7 @@ impl Receipt {
   destructuring it (`{ id } := self;` or `match self { Receipt { id } => id }`); dropping it
   silently is a compile error (E6202).
 - A linear type cannot implement `Drop`, and an `error` type cannot be linear.
-- Generic parameters accept linear types only when declared `T: linear` (E6201).
+- Generic parameters accept linear types only when declared `$linear T` (E6201).
 - Standard OS handles (`fs::File`, `socket::Stream`, `socket::Listener`, `socket::Datagram`,
   `tls::TlsStream`, `process::Child`) are linear and are consumed by `.close()` / `.wait()`.
   `socket` is the public TCP/UDP API over IPv4 and IPv6; `net` is a runtime-internal/advanced
@@ -784,10 +764,10 @@ impl Drop for Guard {
 fn main() {
     a := "alpha".to_string();
     b := "beta".to_string();
-    println("{} {}", longest(&a, &b), tag());
+    println(f"{longest(&a, &b)} {tag()}");
     g1 := Guard { id: 1 };
     g2 := Guard { id: 2 };
-    println("{} {}", g1.id, g2.id); // drops g2, then g1
+    println(f"{g1.id} {g2.id}"); // drops g2, then g1
 }
 ```
 
@@ -798,8 +778,8 @@ fn main() {
 ### Types
 
 - **Optional:** `T?`, with constructors `Some(value)` and `None`. Group an optional reference
-  `(&T)?` or box `(^T)?` to distinguish it from a reference `&(T?)` or box `^(T?)` holding an
-  optional. Nest optionals as `(T?)?`. Ungrouped `&T?`, `^T?`, `*T?`, and `T??` are errors,
+  `(&T)?` or box `(Box<T>)?` to distinguish it from a reference `&(T?)` or box `Box<T?>` holding an
+  optional. Nest optionals as `(T?)?`. Ungrouped `&T?`, `*T?`, and `T??` are errors,
   including mutable and named borrows (`(*T)?` is an optional raw pointer; `*(T?)` is a pointer
   to an optional). This affects types only: `&x?` still propagates before borrowing.
 - **Typed result:** `E!T`, `(E1 | E2)!T`, or `E!(A | B)`. Parenthesize a union next to
@@ -808,7 +788,7 @@ fn main() {
   nested `T?`, `E!T`, `!T`, and union wrappers (`Some(..)`, `Ok(..)`, `Err(..)`, tuples,
   collections, arrays, boxed values, closures, `.Variant`, generic constructors, and literals). A
   caller can propagate into a larger declared failure set without a wrapper enum.
-- **Erased result:** `!T` means `error!T`, including in public signatures, interface methods,
+- **Erased result:** `!T` is the single erased-error result type, including in public signatures, interface methods,
   and calls through `dyn`. It never names an inferred set. Erasure needs no allocation on
   success. On failure, `?` or a direct return stores the typed value and its message in an
   owned cell. Forwarding an existing `error` does not box it again. In `$no_alloc` code use
@@ -836,7 +816,7 @@ fn main() {
   written `(x?)?`.
 - `??` unwraps `Some(v)` / success `v`, or evaluates the right-hand fallback (`opt ?? 0`). The
   fallback may diverge (`opt ?? return 0`, `opt ?? continue`).
-- `.context(msg)` turns a `T?` or `E!T` into `error!T` (also written `!T`). `Some(v)` and
+- `.context(msg)` turns a `T?` or `E!T` into `!T`. `Some(v)` and
   successes pass through without evaluating `msg`. `None` becomes a new error with that message.
   For an existing failure, including a member of an error union, the message is prepended to the
   original error. Chaining `read().context("read file").context("load config")?` puts “load config”
@@ -867,7 +847,7 @@ fn main() {
   every normal exit — propagated (`?`), coalesced (`??`), matched, returned, extracted with
   `.expect(...)`, or discarded explicitly with `.ignore()`. This applies inside tuples, records,
   vectors, closures, and unjoined task handles. Generic parameters admit results only when bounded
-  `T: linear` (E6201).
+  `$linear T` (E6201).
 
 ```grl
 enum ParseError {
@@ -897,7 +877,7 @@ fn main() {
     val := parse_u64("42").expect("literal digits are valid");
     fallback := parse_u64("x") ?? 0;
     parse_u64("").ignore();
-    println("{} {}", val, fallback);
+    println(f"{val} {fallback}");
 }
 ```
 
@@ -938,7 +918,7 @@ fn main() {
   verified to be total, deterministic, zero-allocation, and side-effect-free. Built-in pure queries
   (`.len()` on built-in sequences/strings/slices/arrays, `.is_finite()`/`.is_nan()` on built-in
   floats) are recognized by resolved receiver type, never by token spelling; user-defined helpers
-  called in predicates must be `$pure $no_panic` and verified non-allocating with no statics,
+  called in predicates must be `$deterministic $no_alloc $no_panic $no_block $no_suspend $no_host` with no statics,
   atomics, `unsafe`, or I/O.
 
 ### Checked Effects
@@ -975,9 +955,6 @@ not the source of the fact. The named caps close under these implication rules:
 | `$no_suspend` | ¬`suspend` | atom (includes `host::yield_now`; refusal of blocking waits is tracked by `block`) |
 | `$no_host` | ¬`host` | atom |
 | `$deterministic` | replayable: no `static`, `atomic`, `unsafe`, `float_bits`, unclaimed foreign/indirect call | opt-in deterministic `pool` operations are verified inside |
-| `$pure` | `$deterministic` ∧ `$no_block` ∧ `$no_suspend` ∧ `$no_host` | implies all four caps, plus signature restrictions: no `&mut` / `FnMut` parameter, not `unsafe` |
-
-`$bounded(N)` is a separate syntactic loop proof obligation, not a call-graph effect cap.
 
 | Attribute | Proved property |
 |---|---|
@@ -987,13 +964,11 @@ not the source of the fact. The named caps close under these implication rules:
 | `$no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
 | `$deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |
 | `$no_host` | No **unmediated ambient** OS/host calls anywhere in the reachable call graph (transitively rejects `host::*`, `fs::*`, `env::*`, `process::*`, etc.); explicitly mediated calls through typed `authority::*` capabilities remain allowed. |
-| `$pure` | Referentially transparent and side-effect-free: transitively forbids `&mut` / `FnMut` parameters, `unsafe` blocks/functions, static/global mutation, atomics, locks, blocking/suspension, console I/O, host/non-deterministic calls, and unbounded indirect calls. |
-| `$bounded(N)` | Statement attribute before a loop (`$bounded(64) while ...`); proves at most `N` iterations from the counter. |
 
 Within a single package, a proof may rely on **inferred facts** about unannotated callees in
 another module. Across a **package boundary** (`grail.toml` dependencies), downstream checked
 effect guarantees (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`,
-`$deterministic`, `$pure`, and bounded callable conversions) depend **only on explicitly declared
+`$deterministic`, and bounded callable conversions) depend **only on explicitly declared
 effect promises** unless the dependency package opts in via `[package] inferred_public_effects = true`.
 Computed facts remain published in `.iface` files for diagnostics, inspection, and intra-package
 checking. To **promise** a property across package boundaries, annotate the exported function itself.
@@ -1015,26 +990,26 @@ needs a body. See [declarations versus facts](design/effects.md#interface-files)
 ### Effect Polymorphism on Callables
 
 - **Effect parameters (`<$E>`):** Functions, methods, and interface methods may declare an effect
-  parameter `<$E>` (or with a default constraint `<$E = no_suspend>`) to parameterize a higher-order
+  parameter `<$E>` (or with a default constraint `<$E = $no_suspend>`) to parameterize a higher-order
   operation over the effects its callback is allowed to perform:
-  - Use `$E` inside callable property lists (`f: FnOnce<$E>(&mut T) -> R`) and on the function's
-    own effect propagation so callers do not need duplicated `*_may_suspend` variants (for example,
-    `Mutex::lock<$E = $no_suspend, R>(&self, f: FnOnce<$E>(&mut T) -> R)` defaults to `$no_suspend`
-    and also accepts explicit `m.lock<$none>(|g| ...)` when suspension inside the callback is
-    intended).
+  - Write `$E` as a prefix effect on callable types (`f: $E FnOnce(&mut T) -> R`) and inside
+    `drop($E)` so callers do not need duplicated `*_may_suspend` variants (for example,
+    `Mutex::lock<$linear R: Owned, $E = $no_suspend>(&self, f: $no_block $E FnOnce(&mut T) -> R)`
+    defaults to `$no_suspend` and accepts explicit `m.lock<$none>(|g| ...)` when suspension inside
+    the callback is intended).
   - Effect arguments may be passed explicitly (`<$no_alloc>`, `<$no_suspend>`, `<$none>`) or
     inferred from the callback and caller's declared effect constraints.
 - An effect attribute on a function automatically bounds its unbounded callable parameters for both
   **invocation** and **cleanup** (dropping captured state):
-  - `$no_alloc fn apply(f: Fn(u64) -> u64)` treats `f` as `Fn<no_alloc, drop(no_alloc)>(u64) -> u64`.
-  - `$no_alloc fn call_ptr(f: fn(u64) -> u64)` treats `f` as `fn<no_alloc>(u64) -> u64`.
+  - `$no_alloc fn apply(f: Fn(u64) -> u64)` treats `f` as `$no_alloc Fn<drop($no_alloc)>(u64) -> u64`.
+  - `$no_alloc fn call_ptr(f: fn(u64) -> u64)` treats `f` as `$no_alloc fn(u64) -> u64`.
 - Explicit bounds override the implicit propagation:
-  `Fn<no_panic, drop(no_alloc, no_panic)>(u64) -> u64` (for example,
-  `$no_alloc fn discard(f: Fn<drop(no_alloc)>() -> u64)` never calls `f`). When an explicit bound
+  `$no_panic Fn<drop($no_alloc, $no_panic)>(u64) -> u64` (for example,
+  `$no_alloc fn discard(f: Fn<drop($no_alloc)>() -> u64)` never calls `f`). When an explicit bound
   suppresses propagation and the body still requires an enclosing effect, diagnostics print the
   parameter's effective callable type and suggest the complete callable signature.
-- Supported callable effect bounds are `no_alloc`, `no_panic`, `no_block`, `no_suspend`,
-  `deterministic`, `no_host`, and `pure` (for both invocation and `drop(...)`). A violated bound
+- Supported callable effect bounds are `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`,
+  `$deterministic`, and `$no_host` (for both prefix invocation effects and `drop($...)`). A violated bound
   reports `error[E6220]` with the failed property in the message: `effect` when calling the callable
   may exceed its invocation bound, `cleanup` when discarding it may exceed its `drop(...)` bound.
 - **`FnOnce` has two ways to finish.** Calling it includes cleanup of the captures it
@@ -1042,7 +1017,7 @@ needs a body. See [declarations versus facts](design/effects.md#interface-files)
   it cleans up **all** its captures. For example, a lock callback with `no_block`
   may return a captured value with a blocking destructor to the caller to drop after
   unlocking. Reading a field and leaving the value behind instead can block inside
-  the lock (an `effect` property diagnostic, E6220). A separate `drop(no_block)` bound would
+  the lock (an `effect` property diagnostic, E6220). A separate `drop($no_block)` bound would
   still reject the capture even if every call returns it (a `cleanup` property diagnostic,
   E6220). Borrow instead when the owner can outlive the callback.
 
@@ -1050,8 +1025,7 @@ needs a body. See [declarations versus facts](design/effects.md#interface-files)
 
 `$action`, `$invariant` (must return `bool`), and `$witness` (must return `bool`) attributes
 are accepted on `fn` declarations for native state-machine simulation (`grail sim`) and formal
-export (`grail verify --lean [--veil]`). `$pure` is also accepted there and is enforced as a full
-checked transitive call-graph effect (see above).
+export (`grail verify --lean [--veil]`).
 
 ```grl
 $strict $no_alloc $no_panic fn sum_first(v: &[u64], n: u64 requires n <= v.len()) -> u64 {
@@ -1070,7 +1044,7 @@ fn main() {
     xs := []u64[10, 20, 30];
     s := sum_first(&xs, xs.len());
     r := apply_twice(s, |v| v.wrap_add(1));
-    println(r);
+    println(f"{r}");
 }
 ```
 
@@ -1081,7 +1055,7 @@ fn main() {
 All compile-time evaluation runs in a single bounded in-process interpreter over checked Grail using
 the requested target's facts, identically in `grail check` and `grail build`. Every expression
 supported at both compile time and run time shares identical semantics: right-associative checked
-`**` (signed and unsigned), refusal of bare `-a ** b`, short-circuit `&&` and `||` (dead branches
+`.pow(exp)` (signed and unsigned), short-circuit `&&` and `||` (dead branches
 are still type-checked and CTFE-certified without evaluating traps or consuming fuel), width-checked
 shifts (`<<` discards high bits past the operand width; shift counts `>= width` or negative fail),
 signed and narrow integer width preservation (`u8`..`u64`, `i8`..`i64` with suffixes and `-128.i8()`),
@@ -1091,7 +1065,7 @@ budget (E6210).
 
 > **Syntax note:** `@` introduces compile-time forms (`@if`, `@for`, `@assert(...)`, `@embed(...)`,
 > `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f`). `$` is reserved for declaration attributes, effects
-> and simulation markers (`$c`, `$packed`, `$derive(...)`, `$align(N)`, `$no_alloc`, `$bounded(N)`,
+> and simulation markers (`$c`, `$packed`, `$derive(...)`, `$align(N)`, `$linear`, `$blocking`, `$no_alloc`,
 > `$action`, ...). The legacy `comptime` keyword spellings, `<const N: T>` and `f.get(x)` were
 > removed during the `0.9` pre-1.0 consolidation with errors naming the `@` replacements.
 
@@ -1102,7 +1076,7 @@ budget (E6210).
 | `@assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
 | `@for f in fields(T) { ... }` | Statement (inside fn) | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, and `x.@f` projects the typed field. |
 | `@for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
-| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.copy()` for an owned `[]u8`). |
+| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.to_vec()` for an owned `[]u8`). |
 | `size_of<T>()`, `align_of<T>()`, `offset_of<T>(field)` | Expression | Target layout queries returning `u64`. |
 | `<@N: u64>`, `<@B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
 
@@ -1128,7 +1102,7 @@ fn scale<@K: u64>(x: u64) -> u64 {
 
 fn dump_fields<T>(v: &T) {
     @for f in fields(T) {
-        println("{}[{}]={}", f.name, f.index, v.@f);
+        println(f"{f.name}[{f.index}]={v.@f}");
     }
 }
 
@@ -1195,7 +1169,7 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   discarded stack. Two explicit policies govern worker traps:
   - `--trap-policy=abort` (default, or `[package] trap_policy = "abort"` in `grail.toml`): traps in
     tasks, pool jobs, and threads abort the process immediately instead of discarding a stack
-    into a continuing process, preserving strict `: linear` conservation by default. Calling
+    into a continuing process, preserving strict `$linear` conservation by default. Calling
     `try_join()` is rejected at compile time under this policy (use `join()`), and workers owning
     linear resources do not trigger `E6203`/`W0003`.
   - `--trap-policy=contain` (opt-in, or `[package] trap_policy = "contain"` in `grail.toml`): worker
@@ -1259,7 +1233,7 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     also take `FnOnce`.
     All default safe lock callbacks are checked `no_block, no_suspend` (E6220) and cannot leak the
     guarded borrow or suspend a green task while holding the lock. Each lock/wait operation is
-    parameterized by a defaulted effect constraint `<..., $E = no_suspend>` (`FnOnce<no_block, $E>`):
+    parameterized by a defaulted effect constraint `<..., $E = $no_suspend>` (`$no_block $E FnOnce`):
     omitting `$E` enforces `no_suspend` by default, while passing `<$none>` (for example
     `m.lock<$none>(|v| ...)` or `sync::lock_pair<$none>(&a, &b, |x, y| ...)`) explicitly relaxes
     `no_suspend` while keeping `no_block` enforced and propagating suspension to the caller.
@@ -1285,7 +1259,6 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
 ```grl
 use chan;
 use pool;
-use sync;
 
 struct Shared {
     total: Mutex<u64>,
@@ -1313,7 +1286,7 @@ fn main() {
     _ := ch.send(sum).expect("channel send succeeds");
     got := ch.recv().expect("channel not cancelled").expect("channel has value");
     doubled := []u64[1, 2, 3].par_map(|x| x * 2);
-    println("{} {}", got, doubled.len());
+    println(f"{got} {doubled.len()}");
 }
 ```
 
@@ -1327,7 +1300,7 @@ Grail has four explicit `unsafe` markers:
 
 1. **`unsafe { ... }` block:** Required around unchecked operations — raw pointer dereference and
    reads/writes, `x.cptr()` / `x.cptr_mut()` / `x.cstr()`, calling `unsafe fn`, calling `extern "C"`
-   functions, and calling `cfn` pointers (E0020, E6142). Borrow and move checking still run inside.
+   functions, and calling `extern "C" fn` pointers (E0020, E6142). Borrow and move checking still run inside.
    Like a plain block, it yields its tail value (`count := unsafe { f() }`), with the unsafe depth
    raised for the block and restored after.
 2. **`unsafe fn` declaration:** Obliges callers everywhere, including through function values,
@@ -1373,8 +1346,8 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
     `$no_block` also makes every call through the declaration bare.
   - Standalone link request: `extern "C" lib "m";`.
 - **Types across C:** integers, `f32`, `f64`, `bool`, `$c struct` (by pointer, by value result, or
-  argument `v: byval R`), opaque `handle H [: Send [, Share]];`, out-parameters
-  `slot: &mut H` / `slot: &mut R`, `CPtr` / `CMutPtr` / `CStr`, byte views `&[u8]`, and `cfn(...) -> R`
+  by pointer `&R`/`&mut R`/`CPtr<R>`/`CMutPtr<R>`), opaque `handle H [: Send [, Share]];`, out-parameters
+  `slot: &mut H` / `slot: &mut R`, `CPtr` / `CMutPtr` / `CStr`, byte views `&[u8]`, and `extern "C" fn(...) -> R`
   function pointers.
 - **Exporting C symbols** (`--shared` / `--staticlib`):
   `pub extern "C" as "step_v1" fn step(...) -> i32 { ... }`. Exported library names must be valid C identifiers and must not begin with `rt_`, `f_`, or
@@ -1409,7 +1382,7 @@ fn main() {
         write_word((&mut cell).mut_ptr(), 99);
         mag = abs(-7i32);
     }
-    println("{} {}", cell, mag);
+    println(f"{cell} {mag}");
 }
 ```
 
@@ -1429,7 +1402,7 @@ fn main() {
   its module.
   - `pub` exposes an item to other modules in the package, and externally if listed in `[exports]`
     of `grail.toml`.
-  - `pub(crate)` exposes an item to other modules in the same package only.
+  - `pub(package)` exposes an item to other modules in the same package only.
 - **Imports (`use`):**
   - `use fs;` / `use net::v2::codec;` — binds module (`fs::read`, `codec::encode`, or full `net::v2::codec::encode`).
   - `use fs as files;` / `use net::v2::codec as c;` — binds module under an alias.
@@ -1456,7 +1429,7 @@ fn main() {
     direction in O(1) without allocating (`iter::Reversible`, `fn rev(self) -> Self`).
     Forward-only sources must be explicitly buffered: `it.collect().into_iter().rev()`.
     Slices `[T]` also provide `$no_alloc $no_panic` `get`, `first`, `last`, `get_mut`,
-    `first_mut`, and `last_mut` (for `T: linear`), and `iter()` / `iter_mut()` return zero-copy
+    `first_mut`, and `last_mut` (for `$linear T`), and `iter()` / `iter_mut()` return zero-copy (standard built-in methods resolve automatically without `use`, except `pool`, `sha256`, and `xxhash`)
     `SliceIter<a, T>` / `SliceIterMut<a, T>`.
     `str::chars()` and `str::char_indices()` return zero-copy `$no_alloc` concrete cursors
     (`strings::Chars<a>` and `strings::CharIndices<a>`) implementing `iter::Iterator` without
@@ -1480,7 +1453,7 @@ fn main() {
 - **Ambient host opt-in & `$no_host`:** Under `--deny-ambient-host`, ambient OS access is checked
   transitively across the call graph — modules without `use host;` cannot reach `host::` directly or
   indirectly through wrappers like `fs::` or `env::`, and must use [lib/authority](authority.md)
-  instead. Functions can also opt into per-function checking with `$no_host` and `Fn<no_host>`.
+  instead. Functions can also opt into per-function checking with `$no_host` and `$no_host Fn`.
 
 ### Packages (`grail.toml` and `grail.lock`)
 

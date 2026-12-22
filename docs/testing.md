@@ -442,7 +442,7 @@ error, a timeout, or a construct the interpreter reports as `unsupported`, which
 | kind | why it is outside | example cases |
 | --- | --- | --- |
 | a foreign function | a C function's body is machine code outside the program: there is nothing in the typed IR to check, and calling the host's would mix unchecked memory into the run | `ffi-no-block-call-is-bare`, `v04-1b-ffi-methods` |
-| a call through a pointer to code outside the program | the same, reached through a `cfn` value or `dlsym` | |
+| a call through a pointer to code outside the program | the same, reached through an `extern "C" fn` value or `dlsym` | |
 | the file system | files, directories, permissions and links are the host's state, not the program's memory; a checked run models memory, threads and the standard streams only, so the same run replays anywhere | `fsx-text-handles-and-errors`, `host-chmod-sets-permission-bits` |
 | a child process | `fork`, `exec` and `wait` start and observe other programs, which run unchecked | `command-with-env-carries-its-entries`, `fsx-process-capture-and-status` |
 | the network | sockets talk to other processes and hosts | `net-loopback-connect-accept-read-write`, `stdmap-dns-stub-resolver` |
