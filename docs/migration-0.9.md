@@ -40,3 +40,18 @@ grail check path/to/src/main.grl
 3. **`&[]T` inside comparator callbacks over `[][]T`:** For `names: [][]u8`, `names.sort_by(|a, b| ...)` passes `&[]u8` (a reference to each element vector) — omit the parameter type annotations (`|a, b|`) so the compiler infers the element reference directly.
 4. **Unused bindings and imports (`W0004`, `W0005`, `W0006`):** Remove redundant `use strings;` / `use vecs;` / `use iter;` / `use math;` lines (`W0004`), prefix intentionally ignored bindings with `_` (`W0005`), and drop `mut` on never-mutated bindings (`W0006`).
 5. **`authority::Root` split:** If migrating from pre-P1 code using `authority::Authority`, split into typed capabilities (`root.dir(...)`, `root.net()`, `root.process()`, `root.clock()`, `root.random()`).
+## Phase 3 Automated Migration (`S3`, `S4`, `S13`, `S16`)
+
+Once Phase 3 (enums and unified patterns) is active, run the Phase 3 mechanical migrator:
+
+```sh
+python3 tools/migrate-p3.py --dry-run --report-ambiguous src/
+python3 tools/migrate-p3.py src/
+```
+
+| Change | Before (0.9.x / Phase 2) | After (Phase 3) | Notes |
+|---|---|---|---|
+| **S3** | `Red => ...`, `Good(x) => ...`, `if Full(n) := v` | `.Red => ...`, `.Good(x) => ...`, `if .Full(n) := v` | `Some`, `None`, `Ok`, and `Err` are the only bare constructors; any other bare name binds. `Enum::Variant` remains valid everywhere. |
+| **S4** | `match r { v: u64 => ..., e: fs::Error => ... }` | `match r { Ok(v) => ..., Err(e) => ... }` | Union error results `(E1 | E2)!T` use `Ok(v)` and `Err(a: E1)` / `Err(b: E2)`. |
+| **S13** | `Point { x, y } := p;` | `{ x, y } := p;` (optional shorthand) | Struct name may be omitted in any pattern whose type is known. |
+| **S16** | Manual slice indexing / `match` guards | `[first, ..rest]`, `10..`, `..5`, `Some(n) as whole` | Works uniformly across `match`, `if`, `while`, `:= else`, `for`, `:=`, and parameters. |
