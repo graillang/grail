@@ -49,26 +49,27 @@ function rng(seed) {
 // The steps a closure value can take. Each turns an expression `e` (of the closure's type, a
 // closure literal at the start) into statements and a new expression, using helpers declared once.
 // `owned` steps need a closure that captures no borrow; the generator only captures owned data.
-const helpers = `struct Hold { f: Fn<Owned>() -> u64 }
+const helpers = `struct Hold { f: Box<Fn<Owned>() -> u64> }
 struct Keep<F> { f: F }
 fn erased(f: Fn() -> u64) -> u64 { return f(); }
 fn erased_mut(f: FnMut() -> u64) -> u64 { mut g := f; return g(); }
 fn generic<F: Fn() -> u64>(f: F) -> u64 { return f(); }
 fn by_ref(f: &Fn() -> u64) -> u64 { return f(); }
 fn keep<F: Fn() -> u64>(f: F) -> Keep<F> { return Keep { f: f }; }
-fn give(f: Fn<Owned>() -> u64) -> Fn<Owned>() -> u64 { return f; }
+fn give(f: Box<Fn<Owned>() -> u64>) -> Box<Fn<Owned>() -> u64> { return f; }
 fn twice_generic<F: Fn() -> u64>(f: F) -> u64 { g := || -> u64 f(); return g(); }
 fn call_keep<F: Fn() -> u64>(f: F) -> u64 { k := keep(f); g := &k.f; return g(); }
 `;
 
 // Terminal uses consume the value and produce a u64; transforms keep a closure.
+// Under S1, owned erased callables are explicitly boxed (`Box<Fn<Owned>() -> u64>`).
 const transforms = [
-  // name, needs the value to be a local, produces lines and the new variable's name
-  { name: 'field', make: (v, n) => [`h${n} := Hold { f: ${v} };`, `c${n} := h${n}.f;`] },
-  { name: 'vector', make: (v, n) => [`mut vs${n} := []Fn<Owned>() -> u64();`, `vs${n}.push(${v});`, `c${n} := vs${n}.pop().expect("the vector is not empty");`] },
-  { name: 'returned', make: (v, n) => [`c${n} := give(${v});`] },
-  { name: 'nested', make: (v, n) => [`inner${n} := ${v};`, `c${n} := || -> u64 inner${n}();`] },
-  { name: 'alias', make: (v, n) => [`c${n} := ${v};`] },
+  // name, makes lines and reports whether c${n} is boxed
+  { name: 'field', outBoxed: true, make: (v, n, boxed) => [`h${n} := Hold { f: ${boxed ? v : `Box::new(${v})`} };`, `c${n} := h${n}.f;`] },
+  { name: 'vector', outBoxed: true, make: (v, n, boxed) => [`mut vs${n} := []Box<Fn<Owned>() -> u64>();`, `vs${n}.push(${boxed ? v : `Box::new(${v})`});`, `c${n} := vs${n}.pop().expect("the vector is not empty");`] },
+  { name: 'returned', outBoxed: true, make: (v, n, boxed) => [`c${n} := give(${boxed ? v : `Box::new(${v})`});`] },
+  { name: 'nested', outBoxed: false, make: (v, n) => [`inner${n} := ${v};`, `c${n} := [move inner${n}] || -> u64 inner${n}();`] },
+  { name: 'alias', outBoxed: null, make: (v, n) => [`c${n} := ${v};`] },
 ];
 const terminals = [
   { name: 'call', make: v => `${v}()` },
@@ -88,14 +89,16 @@ function generate(random, index) {
   const expected = values.reduce((a, b) => a + b, 0) + k;
   const lines = [`    data := []u64[${values.join(', ')}];`, `    k := ${k};`];
   // The closure owns its data (moved in), so every path - including the Owned ones - accepts it.
-  lines.push(`    c0 := || -> u64 { mut t := k; for i in data.len() { t += data[i]; } return t; };`);
+  lines.push(`    c0 := [move data, copy k] || -> u64 { mut t := k; for i in data.len() { t += data[i]; } return t; };`);
   let current = 'c0';
+  let boxed = false;
   const steps = random.next(4);
   const path = [];
   for (let s = 1; s <= steps; s += 1) {
     const t = transforms[random.next(transforms.length)];
-    for (const line of t.make(current, s)) lines.push(`    ${line}`);
+    for (const line of t.make(current, s, boxed)) lines.push(`    ${line}`);
     current = `c${s}`;
+    if (t.outBoxed !== null) boxed = t.outBoxed;
     path.push(t.name);
   }
   const term = terminals[random.next(terminals.length)];
