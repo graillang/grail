@@ -323,9 +323,9 @@ A **place** is a local binding, field (`r.field`), dereference (`p.*`), or index
 - An index or slice expression that mutates, moves, or drops its own base (`v[f(&mut v)]`) is a
   borrow conflict; bind the index first.
 - Universal place helpers: `mem::replace(&mut x, new_val)` (replaces in place and returns the old value),
-  `mem::swap(&mut a, &mut b)`, `x.drop()` (early drop), and `x.dbg()`. Method names `drop` and
-  `replace` are reserved from user inherent and interface shadowing (`impl Drop for T { fn drop(&mut self) }`
-  remains the custom cleanup hook; free functions named `drop` or `replace` remain ordinary identifiers).
+  `mem::swap(&mut a, &mut b)`, `x.drop()` (early drop), and `x.dbg()`. Method name `drop` is
+  reserved from user inherent and interface shadowing (`impl Drop for T { fn drop(&mut self) }`
+  remains the custom cleanup hook; free functions named `drop` remain ordinary identifiers; `replace` is an ordinary name).
 
 ```grl
 const PAGE: u64 = 4096;
@@ -1012,7 +1012,7 @@ needs a body. See [declarations versus facts](design/effects.md#interface-files)
   - `$no_alloc fn apply(f: Fn(u64) -> u64)` treats `f` as `$no_alloc Fn<drop($no_alloc)>(u64) -> u64`.
   - `$no_alloc fn call_ptr(f: fn(u64) -> u64)` treats `f` as `$no_alloc fn(u64) -> u64`.
 - Explicit bounds override the implicit propagation:
-  `$no_panic Fn<drop($no_alloc, $no_panic)>(u64) -> u64` (for example,
+  `$no_panic Fn<drop($no_alloc $no_panic)>(u64) -> u64` (for example,
   `$no_alloc fn discard(f: Fn<drop($no_alloc)>() -> u64)` never calls `f`). When an explicit bound
   suppresses propagation and the body still requires an enclosing effect, diagnostics print the
   parameter's effective callable type and suggest the complete callable signature.

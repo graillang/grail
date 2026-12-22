@@ -146,7 +146,7 @@ m.lock([move item, move key] |a| -> u64? { a.push(item); k := key?; k })
 The first is rejected (E6220): `?` can return `None` while the callback still owns
 `item`, so it might drop the item under the lock. The second transfers ownership
 before either exit, but also **inserts even if the key is missing**. To skip the
-insert on `None`, check the key before calling `lock`. A separate `drop(no_block)`
+insert on `None`, check the key before calling `lock`. A separate `drop($no_block)`
 bound checks disposal of an *uncalled* callback: even the second closure still owns
 `item` until called, so neither meets that extra bound.
 

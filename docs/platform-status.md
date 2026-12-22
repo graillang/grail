@@ -159,11 +159,10 @@ and bare `.cptr()`/`.cptr_mut()`/`CPtr::null()`; the address of a Grail-owned `$
 records is an array of structs; opaque handles, nameable across modules and comparable by identity,
 including a record of handle fields as an array of handles; C-layout `$c struct` values by
 pointer and as by-value *results* (SysV eightbyte classes, AAPCS64 HFAs, RV64 flattening, nested
-records and float fields included); records passed by value as *arguments* spelled `v: byval R` on
-SysV x86-64, AAPCS64 and RV64; out-parameter slots (`slot: &mut H`) for handles, bare pointers and
-`extern "C"` records, the last being the C `R *` a callee fills in place; calls of seven to nine
+records and float fields included); out-parameter slots (`slot: &mut H`) for handles, bare pointers and
+`$c struct` records, the last being the C `R *` a callee fills in place; calls of seven to nine
 word arguments through the target's registers and then the outgoing stack; variadic C calls; C
-callbacks and `cfn` function pointers including the COM-shaped seven-argument slot; and
+callbacks and `extern "C" fn` function pointers including the COM-shaped seven-argument slot; and
 `dlopen`/`dlsym`/`dlclose` on the three Linux targets through a per-thread host-TLS bridge (any runtime thread)
 or, on Windows x86-64, through ordinary `LoadLibraryA`/`GetProcAddress` imports.
 
@@ -172,10 +171,9 @@ fixture instances execute (19 on x86-64 alone, 38 reported link-only without a r
 `ffi-out-params`, `ffi-call-words` and callback-abort sources are also `tests/windows-cases.json`
 cases that execute under Wine on Windows x86-64.
 
-Still refused with a diagnostic rather than approximated: a `byval` record parameter on a C
-callback; variadic callbacks; callback results that are function pointers; the address of a
-*temporary* record (`cptr needs a named record`); and dynamic loading on macOS. `byval` works on
-every ABI, Win64 included (executed under Wine; Windows ARM64 follows AAPCS64 and is cross-built). The C headers under `include/grail` are the runtime ABI contract.
+Still refused with a diagnostic rather than approximated: variadic callbacks; callback results
+that are function pointers; the address of a *temporary* record (`cptr needs a named record`); and
+dynamic loading on macOS. The C headers under `include/grail` are the runtime ABI contract.
 
 ## Graphics and shaders
 
@@ -270,7 +268,7 @@ bun tools/windows.mjs selfhost   # grail.exe under Wine: hello end to end, self-
 bun tools/windows.mjs compiler   # the compiler as grail.exe (PE), cross-built
 bun tools/native.mjs compiler --target macos-aarch64   # the compiler as Mach-O
 bun tools/test-macos.mjs        # Mach-O objects/images, frameworks, signatures, driver links
-bun tools/test-ffi.mjs          # $c structs/handles/callbacks/byval/out-params
+bun tools/test-ffi.mjs          # $c structs/handles/callbacks/out-params
 bun tools/test-ffi-runtime.mjs  # Grail File/Error wrapper over the C ABI
 bun test tools/platforms.test.mjs tools/archive.test.mjs tools/sign.test.mjs
 bun tools/test-debug-lines.mjs  # Linux x86-64 DWARF line rows and `grail debug lines`

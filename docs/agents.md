@@ -43,7 +43,7 @@ Read those first; this page is the working loop.
   shell, e.g. `grail check --report 'effects:api::relay<u64>'`. That result
   says nothing about another type's destructor. A library with no caller
   can report the contract with `--no-entry`, not invent a specialization.
-- **Account for both callback exits.** `FnOnce<no_block, drop(no_alloc)>`
+- **Account for both callback exits.** `$no_block FnOnce<drop($no_alloc)>`
   forbids blocking during the call and allocating on uncalled discard.
   Moving a capture into the result can shift cleanup to the caller. Passing
   a constant that usually makes a callback run does not relax its type.
@@ -63,7 +63,7 @@ Read those first; this page is the working loop.
 
 - `@` is compile time only (`@if`, `@for`, `@assert`, `@expr`, `@embed`,
   `<@N: u64>`, `x.@f`). `$` is attributes and effects (`$derive(...)`,
-  `$no_alloc`, `$strict`). `^` is box and XOR. `?` is absence/failure.
+  `$no_alloc`, `$strict`). `Box<T>` boxes values; `^` is XOR. `?` is absence/failure.
 - Deleted spellings stay deleted: the `comptime` keyword, `<const N>`,
   `f.get(x)`, the `keep` prefix, `format()` (use f-strings), `utf8::valid_view`,
   `strings::decode`, module `$strict;`. Diagnostics for them name the

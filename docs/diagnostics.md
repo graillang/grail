@@ -101,7 +101,7 @@ E0006: use of a moved value
 | E0020 | requires an `unsafe` block |
 
 The table and the explanations live in `compiler/explain.grl`, compiled into the `grail` binary.
-`grail explain E6101` through `E6104` cover work path reservation, worker status, simulation counts and binding-safe rename respectively. See `E6113` and `E6191` for compile-time I/O and constant evaluation, `E6220` for callable property/effect mismatches, and `E6221` for checked effect violations (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, `$pure`, and forbidden ambient host access). (`E6116` was retired when `$derive(Ord)` was unified with `order::Ord`'s total float ordering.)
+`grail explain E6101` through `E6104` cover work path reservation, worker status, simulation counts and binding-safe rename respectively. See `E6113` and `E6191` for compile-time I/O and constant evaluation, `E6220` for callable property/effect mismatches, and `E6221` for checked effect violations (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, and forbidden ambient host access). (`E6116` was retired when `$derive(Ord)` was unified with `order::Ord`'s total float ordering.)
 
 A diagnostic without a code is rarer, and its message says everything there is to say.
 

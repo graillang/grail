@@ -108,19 +108,17 @@ export const fixtures = [
     linkNote: '// grail-link: shim_avx.o',
   },
   {
-    // Argument-register exhaustion and an indirect result beside eight integer arguments (AAPCS64
-    // NSRN/NGRN = 8 once a record spills; SysV keeps filling registers; Win64 positional slots):
-    // tests/ffi/edges_shim.c.
+    // Indirect 24-byte C record result beside eight integer arguments: tests/ffi/edges_shim.c.
     name: 'abi_edges',
-    stdout: '140349\n204056\n90807055\n90807140\n4321\n8765\n8\n',
-    symbols: ['c_fp_spill', 'c_fp_spill8', 'c_int_spill5', 'c_int_spill7', 'c_ret24_8'],
+    stdout: '4321\n8765\n8\n',
+    symbols: ['c_ret24_8'],
   },
   {
-    // Homogeneous float aggregates of doubles by value both ways (AAPCS64 d0-d3 even at 32 bytes;
-    // SysV memory; Win64 and RV64 by reference): tests/ffi/hfa_shim.c.
+    // Homogeneous float aggregates of doubles returned by value (AAPCS64 d0-d3 even at 32 bytes;
+    // SysV memory; Win64 and RV64 by indirect pointer): tests/ffi/hfa_shim.c.
     name: 'hfa_records',
-    stdout: '34\n1234\n701234\n18\n5678\n',
-    symbols: ['c_hfa_d2', 'c_hfa_d4', 'c_hfa_d4_after', 'c_hfa_ret_d2', 'c_hfa_ret_d4'],
+    stdout: '18\n5678\n',
+    symbols: ['c_hfa_ret_d2', 'c_hfa_ret_d4'],
   },
   {
     // `!` on None inside an `extern "C"` callback: the unwrap reaches the checked abort path, so C
@@ -155,14 +153,12 @@ export const fixtures = [
     // canonical word (6), a `connect` declared twice - narrow and wide - must each receive the word
     // its own ABI requires (1, 1: zero-extended on x86-64/AAPCS64, sign-extended on RV64), a result
     // the callee left unextended must be re-extended (2147483649, -2147483647, 65535, -3, 200,
-    // -56), and narrow fields of a 16-byte byval record must arrive at their own offsets
-    // (200, -56, 65535, -3, 4000000000, -7).
+    // -56).
     name: 'narrow_upper',
-    stdout: '1\n1\n2147483649\n-2147483647\n65535\n-3\n200\n-56\n200\n-56\n65535\n-3\n4000000000\n-7\n6\n',
+    stdout: '1\n1\n2147483649\n-2147483647\n65535\n-3\n200\n-56\n6\n',
     symbols: ['ns_u8', 'ns_i8', 'ns_u16', 'ns_i16', 'ns_u32', 'ns_i32', 'ns_connect_u32',
       'ns_connect_u64', 'ns_ret_u32', 'ns_ret_i32', 'ns_ret_u16', 'ns_ret_i16', 'ns_ret_u8',
-      'ns_ret_i8', 'ns_field_u8', 'ns_field_i8', 'ns_field_u16', 'ns_field_i16', 'ns_field_u32',
-      'ns_field_i32'],
+      'ns_ret_i8'],
   },
   {
     // Out-parameters: C writes a handle or a bare pointer through `&mut` slot the Grail side owns,
