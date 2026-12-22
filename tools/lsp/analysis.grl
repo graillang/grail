@@ -260,9 +260,108 @@ pub fn scan<a>(text: &a [u8]) -> []Token {
                 i += 1;
             }
         } else {
-            // `f"..."` (an owned, formatted string) and `b"..."` (bytes) keep their prefix in the
-            // token, so the literal's type can be read from its first byte.
-            prefixed := ((c == 102) || (c == 98)) && (i + 1 < size) && (text[i + 1] == 34);
+            // `f"..."` (an owned, formatted string): emit literal segments as kind 3 and scan each
+            // `{expr}` hole into real tokens at their exact offsets so definition/hover/rename work
+            // inside f-strings. `b"..."` keeps its prefix in one kind 3 token.
+            is_fstr := (c == 102) && (i + 1 < size) && (text[i + 1] == 34);
+            if is_fstr {
+                mut seg_start := start;
+                i += 2;
+                while i < size {
+                    b := text[i];
+                    if b == 34 {
+                        i += 1;
+                        tokens.push(Token { kind: 3, start: seg_start, end: i, depth: depth });
+                        break;
+                    }
+                    if b == 10 {
+                        tokens.push(Token { kind: 3, start: seg_start, end: i, depth: depth });
+                        break;
+                    }
+                    if b == 92 {
+                        i += 1;
+                        if (i < size) && (text[i] != 10) {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if b == 123 {
+                        if (i + 1 < size) && (text[i + 1] == 123) {
+                            i += 2;
+                            continue;
+                        }
+                        // Emit prefix segment up through `{`, then scan hole expression.
+                        tokens.push(Token { kind: 3, start: seg_start, end: i + 1, depth: depth });
+                        hole_start := i + 1;
+                        mut j := hole_start;
+                        mut hd: u64 = 1;
+                        mut spec_at := 0;
+                        while (j < size) && (hd != 0) {
+                            hb := text[j];
+                            if hb == 10 {
+                                break;
+                            }
+                            if hb == 34 {
+                                j += 1;
+                                while j < size {
+                                    if text[j] == 92 {
+                                        j += 2;
+                                        continue;
+                                    }
+                                    if (text[j] == 34) || (text[j] == 10) {
+                                        if text[j] == 34 { j += 1; }
+                                        break;
+                                    }
+                                    j += 1;
+                                }
+                                continue;
+                            }
+                            if hb == 123 {
+                                hd += 1;
+                            } else if hb == 125 {
+                                hd -= 1;
+                                if hd == 0 {
+                                    break;
+                                }
+                            } else if (hb == 58) && (hd == 1) && (spec_at == 0) {
+                                prev_c := if j > hole_start { text[j - 1] } else { 0 };
+                                next_c := if j + 1 < size { text[j + 1] } else { 0 };
+                                if (prev_c != 58) && (next_c != 58) {
+                                    spec_at = j;
+                                }
+                            }
+                            j += 1;
+                        }
+                        code_end := if spec_at != 0 { spec_at } else { j };
+                        if hole_start < code_end {
+                            sub := scan(text[hole_start..code_end]);
+                            for si in sub.len() {
+                                st := &sub[si];
+                                tokens.push(Token {
+                                    kind: st.kind,
+                                    start: hole_start + st.start,
+                                    end: hole_start + st.end,
+                                    depth: depth + st.depth
+                                });
+                            }
+                        }
+                        if (j < size) && (text[j] == 125) {
+                            i = j + 1;
+                        } else {
+                            i = j;
+                        }
+                        seg_start = j;
+                        continue;
+                    }
+                    if (b == 125) && (i + 1 < size) && (text[i + 1] == 125) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            prefixed := (c == 98) && (i + 1 < size) && (text[i + 1] == 34);
             if (c == 34) || prefixed {
                 // A string ends at its closing quote, or - unterminated - at the end of
                 // its line, so one stray quote cannot swallow the rest of the buffer.
@@ -568,7 +667,7 @@ fn empty_item() -> Item {
     };
 }
 
-fn tok_is<a>(text: &a [u8], tokens: &[]Token, i: u64, word: &[u8]) -> bool {
+fn tok_is<a>(text: &a [u8], tokens: &[Token], i: u64, word: &[u8]) -> bool {
     if tokens.len() <= i {
         return false;
     }
@@ -578,7 +677,7 @@ fn tok_is<a>(text: &a [u8], tokens: &[]Token, i: u64, word: &[u8]) -> bool {
     return eq(text[tokens[i].start..tokens[i].end], word);
 }
 // The token that closes the group opened at `open`, or the last token when it is unclosed.
-fn close_index(tokens: &[]Token, open: u64) -> u64 {
+fn close_index(tokens: &[Token], open: u64) -> u64 {
     mut depth := 0;
     mut i := open;
     while i < tokens.len() {
@@ -600,7 +699,7 @@ fn close_index(tokens: &[]Token, open: u64) -> u64 {
     }
     return tokens.len() - 1;
 }
-fn skip_angles(tokens: &[]Token, open: u64) -> u64 {
+fn skip_angles(tokens: &[Token], open: u64) -> u64 {
     mut depth := 0;
     mut i := open;
     while i < tokens.len() {
@@ -624,7 +723,7 @@ fn skip_angles(tokens: &[]Token, open: u64) -> u64 {
 }
 // The source text of a token range, with every gap between tokens collapsed to one space.
 // Comments never reach it: only token text is copied.
-fn render<a>(text: &a [u8], tokens: &[]Token, lo: u64, hi: u64) -> []u8 {
+fn render<a>(text: &a [u8], tokens: &[Token], lo: u64, hi: u64) -> []u8 {
     mut out := []u8();
     mut i := lo;
     while i < hi {
@@ -645,7 +744,7 @@ fn render<a>(text: &a [u8], tokens: &[]Token, lo: u64, hi: u64) -> []u8 {
     }
     return out;
 }
-fn copy_names<a>(names: &a [][]u8) -> [][]u8 {
+fn copy_names<a>(names: &a [[]u8]) -> [][]u8 {
     mut out := [][]u8();
     for i in names.len() {
         out.push(copy_bytes(names[i]));
@@ -654,7 +753,7 @@ fn copy_names<a>(names: &a [][]u8) -> [][]u8 {
 }
 // The names declared by a generic parameter list, in order. A bound (`T: Ord`) contributes
 // its parameter, never the bound.
-fn append_names<a>(text: &a [u8], tokens: &[]Token, lo: u64, hi: u64, out: &mut [][]u8) {
+fn append_names<a>(text: &a [u8], tokens: &[Token], lo: u64, hi: u64, out: &mut [][]u8) {
     mut angle := 0;
     mut i := lo;
     mut expect := true;
@@ -688,7 +787,7 @@ fn append_names<a>(text: &a [u8], tokens: &[]Token, lo: u64, hi: u64, out: &mut 
 // The first token after the type that starts at `start`: a separator, a closing bracket, a
 // body brace or the refinement keyword. Angle brackets are tracked, so `Foo<Bar, Baz>` and
 // `(A | B)` stay one type.
-fn type_end<a>(text: &a [u8], tokens: &[]Token, start: u64) -> u64 {
+fn type_end<a>(text: &a [u8], tokens: &[Token], start: u64) -> u64 {
     mut nest := 0;
     mut i := start;
     while i < tokens.len() {
@@ -727,7 +826,7 @@ fn type_end<a>(text: &a [u8], tokens: &[]Token, start: u64) -> u64 {
     return i;
 }
 // The first top-level comma at or after `from`, or `close`.
-fn next_comma<a>(text: &a [u8], tokens: &[]Token, from: u64, close: u64) -> u64 {
+fn next_comma<a>(text: &a [u8], tokens: &[Token], from: u64, close: u64) -> u64 {
     mut nest := 0;
     mut i := from;
     while i < close {
@@ -749,7 +848,7 @@ fn next_comma<a>(text: &a [u8], tokens: &[]Token, from: u64, close: u64) -> u64 
     }
     return close;
 }
-fn parse_params<a>(text: &a [u8], tokens: &[]Token, open: u64, close: u64) -> []Param {
+fn parse_params<a>(text: &a [u8], tokens: &[Token], open: u64, close: u64) -> []Param {
     mut out := []Param();
     mut i := open + 1;
     while i < close {
@@ -862,10 +961,10 @@ fn doc_before(text: &[u8], offset: u64) -> []u8 {
 }
 fn parse_fn_item<a>(
     text: &a [u8],
-    tokens: &[]Token,
+    tokens: &[Token],
     at: u64,
     module: &[u8],
-    impls: &[]Impl,
+    impls: &[Impl],
     impl_at: u64,
     external: bool
 ) -> Item {
@@ -929,7 +1028,7 @@ fn parse_fn_item<a>(
     item.doc = doc_before(text, tokens[at].start);
     return item;
 }
-fn scan_module<a>(text: &a [u8], tokens: &[]Token) -> []u8 {
+fn scan_module<a>(text: &a [u8], tokens: &[Token]) -> []u8 {
     mut i := 0;
     while i < tokens.len() {
         if tokens[i].kind == 1 {
@@ -945,7 +1044,7 @@ fn scan_module<a>(text: &a [u8], tokens: &[]Token) -> []u8 {
     }
     return []u8();
 }
-fn scan_imports<a>(text: &a [u8], tokens: &[]Token) -> []Import {
+fn scan_imports<a>(text: &a [u8], tokens: &[Token]) -> []Import {
     mut out := []Import();
     mut i := 0;
     while i < tokens.len() {
@@ -988,7 +1087,7 @@ fn scan_imports<a>(text: &a [u8], tokens: &[]Token) -> []Import {
     }
     return out;
 }
-fn impl_containing(impls: &[]Impl, token: u64) -> u64 {
+fn impl_containing(impls: &[Impl], token: u64) -> u64 {
     for i in impls.len() {
         if impls[i].lo <= token {
             if token < impls[i].hi {
@@ -998,7 +1097,7 @@ fn impl_containing(impls: &[]Impl, token: u64) -> u64 {
     }
     return no_index();
 }
-fn scan_impls<a>(text: &a [u8], tokens: &[]Token) -> []Impl {
+fn scan_impls<a>(text: &a [u8], tokens: &[Token]) -> []Impl {
     mut out := []Impl();
     mut i := 0;
     while i + 2 < tokens.len() {
@@ -1066,7 +1165,7 @@ fn scan_impls<a>(text: &a [u8], tokens: &[]Token) -> []Impl {
     }
     return out;
 }
-fn parse_fields<a>(text: &a [u8], tokens: &[]Token, brace: u64, close: u64, is_enum: bool) -> Item {
+fn parse_fields<a>(text: &a [u8], tokens: &[Token], brace: u64, close: u64, is_enum: bool) -> Item {
     mut item := empty_item();
     if is_enum {
         item.kind = K_ENUM;
@@ -1126,7 +1225,7 @@ fn parse_fields<a>(text: &a [u8], tokens: &[]Token, brace: u64, close: u64, is_e
     }
     return item;
 }
-fn scan_items<a>(text: &a [u8], tokens: &[]Token, impls: &[]Impl, module: &[u8]) -> []Item {
+fn scan_items<a>(text: &a [u8], tokens: &[Token], impls: &[Impl], module: &[u8]) -> []Item {
     mut items := []Item();
     mut i := 0;
     while i < tokens.len() {
@@ -1251,7 +1350,7 @@ fn scan_items<a>(text: &a [u8], tokens: &[]Token, impls: &[]Impl, module: &[u8])
     return items;
 }
 // The `fn` token governing each token: a name can only bind inside its own function.
-fn scan_scopes(tokens: &[]Token, items: &[]Item) -> []u64 {
+fn scan_scopes(tokens: &[Token], items: &[Item]) -> []u64 {
     mut scopes := []u64();
     for i in tokens.len() {
         scopes.push(no_index());
@@ -1284,13 +1383,13 @@ fn scan_scopes(tokens: &[]Token, items: &[]Item) -> []u64 {
     }
     return scopes;
 }
-fn owner_of(scopes: &[]u64, at: u64) -> u64 {
+fn owner_of(scopes: &[u64], at: u64) -> u64 {
     if scopes.len() <= at {
         return no_index();
     }
     return scopes[at];
 }
-fn scan_bindings<a>(text: &a [u8], tokens: &[]Token, items: &[]Item, scopes: &[]u64) -> []Binding {
+fn scan_bindings<a>(text: &a [u8], tokens: &[Token], items: &[Item], scopes: &[u64]) -> []Binding {
     mut out := []Binding();
     for k in items.len() {
         kind := items[k].kind;
@@ -1500,9 +1599,9 @@ fn strip_refs(ty: &[u8]) -> []u8 {
     while again != 0 {
         again = 0;
         if 0 < t.len() {
-            // A box (`^T`) is reached through like a reference: `.field` auto-derefs it.
-            if t[0] == 94 {
-                t = trim(t[1..t.len()]);
+            // A box (`Box<T>`) is reached through like a reference: `.field` auto-derefs it.
+            if (t.len() >= 5) && (t[0] == 66) && (t[1] == 111) && (t[2] == 120) && (t[3] == 60) && (t[t.len() - 1] == 62) {
+                t = trim(t[4..t.len() - 1]);
                 again = 1;
                 continue;
             }
@@ -1557,13 +1656,16 @@ fn strip_refs(ty: &[u8]) -> []u8 {
     }
     return t;
 }
-// One dereference: `&T`, `^T`, `*T` and `*mut T` all read as `T`.
+// One dereference: `&T`, `Box<T>`, `*T` and `*mut T` all read as `T`.
 fn deref_ty(ty: &[u8]) -> []u8 {
     t := trim(ty);
     if t.len() == 0 {
         return t;
     }
-    if (t[0] == 94) || (t[0] == 42) {
+    if (t.len() >= 5) && (t[0] == 66) && (t[1] == 111) && (t[2] == 120) && (t[3] == 60) && (t[t.len() - 1] == 62) {
+        return trim(t[4..t.len() - 1]);
+    }
+    if t[0] == 42 {
         mut rest := trim(t[1..t.len()]);
         if has_word_prefix(rest, "mut") {
             rest = trim(rest[3..rest.len()]);
@@ -1693,7 +1795,7 @@ fn outer_args(ty: &[u8]) -> [][]u8 {
 }
 // A generic declaration's parameters replaced by the arguments at this use: the field of
 // `Map<u64, string>` has the field's declared type with `K` and `V` filled in.
-fn substitute(ty: &[u8], names: &[][]u8, args: &[][]u8) -> []u8 {
+fn substitute(ty: &[u8], names: &[[]u8], args: &[[]u8]) -> []u8 {
     if names.len() != args.len() || names.len() == 0 {
         return copy_bytes(ty);
     }
@@ -1822,7 +1924,7 @@ fn own_item(s: &Source, qualified: &[u8], want: u64) -> Item {
     }
     return empty_item();
 }
-fn foreign_item(others: &[]Item, module: &[u8], name: &[u8], want: u64) -> Item {
+fn foreign_item(others: &[Item], module: &[u8], name: &[u8], want: u64) -> Item {
     for i in others.len() {
         if want_match(others[i].kind, want) {
             if eq(others[i].module, module) {
@@ -1836,7 +1938,7 @@ fn foreign_item(others: &[]Item, module: &[u8], name: &[u8], want: u64) -> Item 
 }
 // The declaration a written type name refers to: this file's own items, an imported one,
 // or - stated in full - another open document's `module::Name`.
-fn resolve_item(s: &Source, others: &[]Item, qualified: &[u8], want: u64, budget: u64) -> Item {
+fn resolve_item(s: &Source, others: &[Item], qualified: &[u8], want: u64, budget: u64) -> Item {
     if budget == 0 {
         return empty_item();
     }
@@ -1882,7 +1984,7 @@ fn resolve_item(s: &Source, others: &[]Item, qualified: &[u8], want: u64, budget
     }
     return empty_item();
 }
-fn find_record(s: &Source, others: &[]Item, ty: &[u8], budget: u64) -> Item {
+fn find_record(s: &Source, others: &[Item], ty: &[u8], budget: u64) -> Item {
     name := outer_name(ty);
     if name.len() == 0 {
         return empty_item();
@@ -1895,7 +1997,7 @@ fn find_record(s: &Source, others: &[]Item, ty: &[u8], budget: u64) -> Item {
 }
 // The field of a record type, with the record's generic parameters filled in from the
 // receiver. Empty when the receiver is not a record this server can see.
-fn field_of(s: &Source, others: &[]Item, ty: &[u8], field: &[u8], budget: u64) -> FieldDecl {
+fn field_of(s: &Source, others: &[Item], ty: &[u8], field: &[u8], budget: u64) -> FieldDecl {
     rec := find_record(s, others, ty, budget);
     if rec.kind == 0 {
         return FieldDecl { name: []u8(), ty: []u8(), token: no_index() };
@@ -1914,7 +2016,7 @@ fn field_of(s: &Source, others: &[]Item, ty: &[u8], field: &[u8], budget: u64) -
     }
     return FieldDecl { name: []u8(), ty: []u8(), token: no_index() };
 }
-fn method_of(s: &Source, others: &[]Item, ty: &[u8], name: &[u8], budget: u64) -> Item {
+fn method_of(s: &Source, others: &[Item], ty: &[u8], name: &[u8], budget: u64) -> Item {
     if budget == 0 {
         return empty_item();
     }
@@ -1981,7 +2083,7 @@ fn binding_index(s: &Source, decl: u64) -> u64 {
 }
 // The declared type a binding gives a name; inferred from its initializer when it has no
 // annotation, and from what the loop walks for a `for` binding.
-fn binding_ty(s: &Source, others: &[]Item, decl: u64, budget: u64) -> []u8 {
+fn binding_ty(s: &Source, others: &[Item], decl: u64, budget: u64) -> []u8 {
     if budget == 0 {
         return []u8();
     }
@@ -2146,7 +2248,7 @@ fn literal_ty(s: &Source, at: u64) -> []u8 {
     }
     return []u8();
 }
-fn ident_ty(s: &Source, others: &[]Item, at: u64, budget: u64) -> []u8 {
+fn ident_ty(s: &Source, others: &[Item], at: u64, budget: u64) -> []u8 {
     decl := resolve_binding(s, at);
     if decl != no_index() {
         return binding_ty(s, others, decl, budget);
@@ -2176,7 +2278,7 @@ fn compare_kind(k: u64) -> bool {
     return (k == 258) || (k == 259) || (k == 269) || (k == 270) || (k == 273) || (k == 274);
 }
 // The last binary operator at bracket depth zero, or no_index() when there is none.
-fn last_binary(tokens: &[]Token, lo: u64, hi: u64) -> u64 {
+fn last_binary(tokens: &[Token], lo: u64, hi: u64) -> u64 {
     mut nest := 0;
     mut i := lo;
     mut last := no_index();
@@ -2211,7 +2313,7 @@ fn last_binary(tokens: &[]Token, lo: u64, hi: u64) -> u64 {
     }
     return last;
 }
-fn last_dot(tokens: &[]Token, lo: u64, hi: u64) -> u64 {
+fn last_dot(tokens: &[Token], lo: u64, hi: u64) -> u64 {
     mut nest := 0;
     mut i := lo;
     mut last := no_index();
@@ -2234,7 +2336,7 @@ fn last_dot(tokens: &[]Token, lo: u64, hi: u64) -> u64 {
     }
     return last;
 }
-fn call_open(tokens: &[]Token, lo: u64, hi: u64) -> u64 {
+fn call_open(tokens: &[Token], lo: u64, hi: u64) -> u64 {
     mut nest := 0;
     mut i := lo;
     while i < hi {
@@ -2260,7 +2362,7 @@ fn call_open(tokens: &[]Token, lo: u64, hi: u64) -> u64 {
     }
     return no_index();
 }
-fn tuple_ty(s: &Source, others: &[]Item, lo: u64, hi: u64, budget: u64) -> []u8 {
+fn tuple_ty(s: &Source, others: &[Item], lo: u64, hi: u64, budget: u64) -> []u8 {
     if budget == 0 {
         return []u8();
     }
@@ -2309,7 +2411,7 @@ fn tuple_ty(s: &Source, others: &[]Item, lo: u64, hi: u64, budget: u64) -> []u8 
 }
 // The type of the expression in tokens [lo, hi): a literal, a name, a field, a call, a
 // reference or a binary operation. Empty when this server cannot be sure.
-fn ty_of(s: &Source, others: &[]Item, lo: u64, hi: u64, budget: u64) -> []u8 {
+fn ty_of(s: &Source, others: &[Item], lo: u64, hi: u64, budget: u64) -> []u8 {
     if budget == 0 {
         return []u8();
     }
@@ -2325,6 +2427,10 @@ fn ty_of(s: &Source, others: &[]Item, lo: u64, hi: u64, budget: u64) -> []u8 {
     text := s.text[..];
     tokens := &s.tokens;
     last_kind := s.tokens[hi - 1].kind;
+    // Multi-token f-string (`f"...{expr}..."`): an owned `string`.
+    if (s.tokens[lo].kind == 3) && (last_kind == 3) && (s.tokens[lo].start < text.len()) && (text[s.tokens[lo].start] == 102) {
+        return copy_bytes("string");
+    }
     // (expr) and (a, b)
     if s.tokens[lo].kind == 40 {
         close := close_index(tokens, lo);
@@ -2579,7 +2685,7 @@ fn ty_of(s: &Source, others: &[]Item, lo: u64, hi: u64, budget: u64) -> []u8 {
     }
     return []u8();
 }
-fn ty_of_token(s: &Source, others: &[]Item, at: u64, budget: u64) -> []u8 {
+fn ty_of_token(s: &Source, others: &[Item], at: u64, budget: u64) -> []u8 {
     k := s.tokens[at].kind;
     if k == 1 {
         if 0 < at {
@@ -2598,7 +2704,7 @@ fn ty_of_token(s: &Source, others: &[]Item, at: u64, budget: u64) -> []u8 {
     return literal_ty(s, at);
 }
 // The type a call produces, given its callee and its argument token range.
-fn call_ty(s: &Source, others: &[]Item, lo: u64, open: u64, alo: u64, ahi: u64, budget: u64) -> []u8 {
+fn call_ty(s: &Source, others: &[Item], lo: u64, open: u64, alo: u64, ahi: u64, budget: u64) -> []u8 {
     if budget == 0 {
         return []u8();
     }
@@ -2884,7 +2990,7 @@ fn variant_decl_hit(s: &Source, at: u64) -> VariantHit {
     return VariantHit { variant: VariantDecl { name: []u8(), payload: []u8(), typed: false, token: no_index() }, record: []u8() };
 }
 // The item a name token names: its own declaration, or a declaration it refers to.
-fn item_for(s: &Source, others: &[]Item, at: u64) -> Item {
+fn item_for(s: &Source, others: &[Item], at: u64) -> Item {
     declared := item_with_token(s, at);
     if declared.kind != 0 {
         return declared;
@@ -2904,7 +3010,7 @@ fn item_for(s: &Source, others: &[]Item, at: u64) -> Item {
     }
     return resolve_item(s, others, name, 0, 4);
 }
-fn field_body(s: &Source, others: &[]Item, recv: &[u8], name: &[u8]) -> Hover {
+fn field_body(s: &Source, others: &[Item], recv: &[u8], name: &[u8]) -> Hover {
     found := field_of(s, others, recv, name, 8);
     if found.name.len() == 0 {
         return no_hover();
@@ -2919,7 +3025,7 @@ fn field_body(s: &Source, others: &[]Item, recv: &[u8], name: &[u8]) -> Hover {
     put(&mut body, "`");
     return Hover { text: body, lo: 0, hi: 0 };
 }
-pub fn hover(s: &Source, others: &[]Item, offset: u64) -> Hover {
+pub fn hover(s: &Source, others: &[Item], offset: u64) -> Hover {
     at := ident_at(s, offset);
     if at == no_index() {
         lit := token_at(s, offset);
@@ -3197,6 +3303,10 @@ fn expr_start(s: &Source, stop: u64) -> u64 {
                 }
             } else {
                 if depth == 0 {
+                    // An f-string segment ending with `{` starts a hole expression.
+                    if (k == 3) && (s.tokens[i].end > s.tokens[i].start) && (s.text[s.tokens[i].end - 1] == 123) {
+                        return i + 1;
+                    }
                     // `.*` is a postfix dereference inside the operand, not a multiplication.
                     postfix := (k == 42) && (0 < i) && (s.tokens[i - 1].kind == 46);
                     if ends_operand(k) && !postfix {
@@ -3250,7 +3360,7 @@ fn completion_add(out: &mut []Completion, label: &[u8], kind: u64, detail: &[u8]
         );
     }
 }
-fn has_completion(seen: &[]Completion, label: &[u8]) -> bool {
+fn has_completion(seen: &[Completion], label: &[u8]) -> bool {
     for i in seen.len() {
         if eq(seen[i].label, label) {
             return true;
@@ -3422,7 +3532,7 @@ fn method_matches(item: &Item, record: &[u8]) -> bool {
     name := outer_name(item.receiver);
     return eq(name, record);
 }
-fn field_completions(s: &Source, others: &[]Item, recv: &[u8], out: &mut []Completion) {
+fn field_completions(s: &Source, others: &[Item], recv: &[u8], out: &mut []Completion) {
     rec := find_record(s, others, recv, 4);
     if rec.kind == 0 {
         return;
@@ -3450,7 +3560,7 @@ fn field_completions(s: &Source, others: &[]Item, recv: &[u8], out: &mut []Compl
         k += 1;
     }
 }
-fn static_completions(s: &Source, others: &[]Item, record: &[u8], out: &mut []Completion) {
+fn static_completions(s: &Source, others: &[Item], record: &[u8], out: &mut []Completion) {
     mut k := 0;
     while k < s.items.len() {
         if s.items[k].kind == K_METHOD && !s.items[k].has_self && method_matches(&s.items[k], record) {
@@ -3484,7 +3594,7 @@ fn variant_completions(item: &Item, out: &mut []Completion) {
     }
 }
 // The parameters of the call whose `(` was just typed.
-fn parameter_completions(s: &Source, others: &[]Item, at: u64, out: &mut []Completion) {
+fn parameter_completions(s: &Source, others: &[Item], at: u64, out: &mut []Completion) {
     if s.tokens[at].kind != 1 {
         return;
     }
@@ -3518,7 +3628,7 @@ fn parameter_completions(s: &Source, others: &[]Item, at: u64, out: &mut []Compl
     }
 }
 // Everything an editor offers at `offset`, in the context the text before it states.
-pub fn completions(s: &Source, others: &[]Item, offset: u64) -> []Completion {
+pub fn completions(s: &Source, others: &[Item], offset: u64) -> []Completion {
     mut out := []Completion();
     mut start := offset;
     while 0 < start {
@@ -3728,7 +3838,7 @@ fn is_module_import_token(s: &Source, at: u64) -> bool {
     }
     return false;
 }
-fn has_foreign_module(others: &[]Item, module: &[u8]) -> bool {
+fn has_foreign_module(others: &[Item], module: &[u8]) -> bool {
     if module.len() == 0 {
         return false;
     }
@@ -3741,7 +3851,7 @@ fn has_foreign_module(others: &[]Item, module: &[u8]) -> bool {
 }
 // Resolve the declaration at `offset` in `s`, consulting `others` for cross-file items,
 // fields, variants, methods, and imported modules.
-pub fn definition_target(s: &Source, others: &[]Item, offset: u64) -> DefTarget {
+pub fn definition_target(s: &Source, others: &[Item], offset: u64) -> DefTarget {
     at := ident_at(s, offset);
     if at == no_index() {
         return no_def();
@@ -4204,7 +4314,7 @@ fn target_item(item: &Item, module: &[u8], decl: u64) -> Target {
 }
 // The spans of a token list, in document order and without repeats: a field's declaration
 // is matched both as its own token and as a label in the record's body.
-fn span_list(s: &Source, ats: &[]u64) -> []Span {
+fn span_list(s: &Source, ats: &[u64]) -> []Span {
     mut chosen := []u64();
     for i in ats.len() {
         at := ats[i];
@@ -4333,7 +4443,7 @@ fn target_item_ref(item: &Item, module: &[u8], decl: u64, for_rename: bool) -> T
         refusal: []u8()
     };
 }
-fn resolve_symbol_target(s: &Source, others: &[]Item, offset: u64, for_rename: bool) -> Target {
+fn resolve_symbol_target(s: &Source, others: &[Item], offset: u64, for_rename: bool) -> Target {
     at := ident_at(s, offset);
     if at == no_index() {
         return no_rename();
@@ -4489,17 +4599,17 @@ fn resolve_symbol_target(s: &Source, others: &[]Item, offset: u64, for_rename: b
     }
     return no_rename();
 }
-pub fn rename_target(s: &Source, others: &[]Item, offset: u64) -> Target {
+pub fn rename_target(s: &Source, others: &[Item], offset: u64) -> Target {
     return resolve_symbol_target(s, others, offset, true);
 }
-pub fn references_target(s: &Source, others: &[]Item, offset: u64) -> Target {
+pub fn references_target(s: &Source, others: &[Item], offset: u64) -> Target {
     return resolve_symbol_target(s, others, offset, false);
 }
 // Reanalyse the whole proposed overlay. Token ordinals, unlike byte offsets, survive an
 // identifier replacement. Local identities are declaration ordinals; imported declarations
 // also carry the module and owner. Never treat two unresolved affected uses as a match.
 pub fn preserves_bindings(
-    before: &Source, after: &Source, old_world: &[]Item, new_world: &[]Item, target: &Target, new_name: &[u8]
+    before: &Source, after: &Source, old_world: &[Item], new_world: &[Item], target: &Target, new_name: &[u8]
 ) -> bool {
     if is_keyword(new_name) || eq(new_name, "_") || eq(new_name, "self") || eq(new_name, "main")
         || eq(target.name, "main") || (before.tokens.len() != after.tokens.len()) {
@@ -4509,10 +4619,6 @@ pub fn preserves_bindings(
         a := &before.tokens[i];
         b := &after.tokens[i];
         if (a.kind != b.kind) || (a.depth != b.depth) || (a.kind == 999) {
-            return false;
-        }
-        // The scanner does not expose references embedded in interpolation holes.
-        if (a.kind == 3) && (before.text[a.start] == 102) {
             return false;
         }
         if a.kind != 1 {
@@ -4647,7 +4753,7 @@ pub fn item_spans(s: &Source, module: &[u8], name: &[u8], decl: u64, defining: b
 }
 // The tokens to rewrite when renaming a record field: its declaration, every `x.field`
 // whose receiver is that record, and the field's label in a record literal or pattern.
-pub fn field_spans(s: &Source, others: &[]Item, module: &[u8], record: &[u8], name: &[u8]) -> []Span {
+pub fn field_spans(s: &Source, others: &[Item], module: &[u8], record: &[u8], name: &[u8]) -> []Span {
     mut ats := []u64();
     mine := own_record(s, record);
     if mine.kind != 0 {

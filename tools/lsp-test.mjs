@@ -186,7 +186,7 @@ const GOOD = 'fn main() {\n    println("hello");\n}\n';
 // A call to something the file never declares: the compiler's own `unknown function`.
 const UNKNOWN_CALL = 'fn main() {\n    missing(1);\n}\n';
 // A wrong argument count on line 5 (1-based, the closing paren is column 19).
-const WRONG_ARITY = 'fn add(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn main() {\n    println(add(1));\n}\n';
+const WRONG_ARITY = 'fn add(a: u64, b: u64) -> u64 {\n    return a + b;\n}\nfn main() {\n    println(f"{add(1)}");\n}\n';
 
 const URI = 'file:///virtual/session.grl';
 
@@ -314,7 +314,7 @@ const URI = 'file:///virtual/session.grl';
     '}',
     'fn main() {',
     '    total := add(1, 2);',
-    '    println(total);',
+    '    println(f"{total}");',
     '}',
     '',
   ].join('\n');
@@ -327,7 +327,7 @@ const URI = 'file:///virtual/session.grl';
   equal(call.result?.range.start, { line: 0, character: 3 }, 'a call resolves to the function declaration');
 
   // `total` on line 6 points at the binding on line 5.
-  const local = await client.request(4, 'textDocument/definition', { textDocument: { uri }, position: { line: 6, character: 13 } });
+  const local = await client.request(4, 'textDocument/definition', { textDocument: { uri }, position: { line: 6, character: 15 } });
   equal(local.result?.range.start, { line: 5, character: 4 }, 'a local use resolves to its declaration');
 
   // `sum` inside add: the use on line 2 points at the binding on line 1.
@@ -392,9 +392,9 @@ const URI = 'file:///virtual/session.grl';
     '    p := Point { x: 1, y: 2 };',
     '    total := add(p.x, 3);',
     '    tag := "héllo 😀"; tail := 1;',
-    '    println(tail);',
+    '    println(f"{tail}");',
     '    w := Word::Second(4);',
-    '    println(w);',
+    '    println(f"{w}");',
     '    ghost := absent;',
     '}',
     '',
@@ -627,13 +627,13 @@ const URI = 'file:///virtual/session.grl';
     '    a := 1;',
     '    {',
     '        a := 2;',
-    '        println(a);',
+    '        println(f"{a}");',
     '    }',
-    '    println(a);',
+    '    println(f"{a}");',
     '    tag := "héllo 😀"; trinket := add(p.x, a);',
     '    note := "a x trinket p";',
     '    // a x trinket p',
-    '    println(trinket);',
+    '    println(f"{trinket}");',
     '}',
     '',
     'struct Pair {',
@@ -642,7 +642,7 @@ const URI = 'file:///virtual/session.grl';
     '',
     'fn pair() {',
     '    pair := Pair { x: "text" };',
-    '    println(pair.x);',
+    '    println(f"{pair.x}");',
     '}',
     '',
     'fn lone(b: u64) -> u64 {',
@@ -679,12 +679,12 @@ const URI = 'file:///virtual/session.grl';
   }
   // A shadowed binding: only its own uses, never the shadowed one's.
   {
-    const inner = await edits(pointIn(RENAME, 'println(a);\n    }\n', 'println('.length));
+    const inner = await edits(pointIn(RENAME, 'println(f"{a}");\n    }\n', 'println(f"{'.length));
     equal(inner.length, 2, 'the shadowing binding has its own two edits');
     equal(inner.map(span => span.range.start.line), [12, 13], 'the inner declaration and use');
   }
   {
-    const outer = await edits(pointIn(RENAME, 'println(a);\n    tag', 8));
+    const outer = await edits(pointIn(RENAME, 'println(f"{a}");\n    tag', 11));
     equal(outer.length, 3, 'the outer binding has three edits');
     equal(outer.map(span => span.range.start.line), [10, 15, 16], 'declaration and both uses');
   }
@@ -723,7 +723,7 @@ const URI = 'file:///virtual/session.grl';
     // `Pair` has a field of the same name and is a different field: untouched.
     ok(!field.some(span => span.range.start.line >= 22), 'a same-named field of another record is not renamed');
   }
-  const nested = 'fn main() { x:=1; { x:=2; println(x); } { y:=3; println(x); println(y); } }';
+  const nested = 'fn main() { x:=1; { x:=2; println(f"{x}"); } { y:=3; println(f"{x}"); println(f"{y}"); } }';
   const nestedUri = 'file:///virtual/nested.grl';
   await client.open(nestedUri, 3, nested);
   const tryRename = (name, newName, version = 3) => client.request(nextId(), 'textDocument/rename', {
@@ -740,9 +740,9 @@ const URI = 'file:///virtual/session.grl';
     const keyword = await renameAt(pointIn(RENAME, 'fn add', 0));
     equal(keyword.error.code, -32001, 'renaming a keyword is refused');
     ok(/keyword/.test(keyword.error.message), `refusal says why: ${keyword.error.message}`);
-    const builtin = await renameAt(pointIn(RENAME, 'println(a);\n    tag', 1));
+    const builtin = await renameAt(pointIn(RENAME, 'println(f"{a}");\n    tag', 1));
     equal(builtin.error.code, -32001, 'renaming a builtin is refused');
-    equal((await prepareAt(pointIn(RENAME, 'println(a);\n    tag', 1))).result, null,
+    equal((await prepareAt(pointIn(RENAME, 'println(f"{a}");\n    tag', 1))).result, null,
       'prepareRename answers null for a name it will not rename');
     const nothing = await prepareAt({ line: 0, character: 0 });
     ok(nothing.result === null || nothing.error, 'a position with no name answers null or an error');
@@ -761,7 +761,7 @@ const URI = 'file:///virtual/session.grl';
   const client = new Client();
   await client.initialize(1, { workspace: { workspaceEdit: { documentChanges: true } } });
   const uri = 'file:///virtual/versioned.grl';
-  const text = 'fn main() { n := 42; println(n); }\n';
+  const text = 'fn main() { n := 42; println(f"{n}"); }\n';
   await client.open(uri, 17, text);
   const edit = await client.request(2, 'textDocument/rename', {
     textDocument: { uri }, position: pointIn(text, 'n := 42', 0), newName: 'count',
@@ -783,9 +783,9 @@ const URI = 'file:///virtual/session.grl';
     'module app;', '', 'use mathlib;', 'use mathlib::Bundle;', '',
     'fn main() {', '    x := mathlib::helper(1);',
     '    b := Bundle { item: 2, other: 3 };',
-    '    println(b.item);', '    println(x);', '}', '',
+    '    println(f"{b.item}");', '    println(f"{x}");', '}', '',
   ].join('\n');
-  const OTHER = ['module other;', '', 'use somewhere;', '', 'fn main() {', '    y := somewhere::thing(1);', '    println(y);', '}', ''].join('\n');
+  const OTHER = ['module other;', '', 'use somewhere;', '', 'fn main() {', '    y := somewhere::thing(1);', '    println(f"{y}");', '}', ''].join('\n');
   const lib = 'file:///virtual/mathlib.grl';
   const app = 'file:///virtual/app.grl';
   const other = 'file:///virtual/other.grl';
@@ -887,13 +887,13 @@ const URI = 'file:///virtual/session.grl';
     '    id := EntityId(7);',
     '    xs := []u64[1, 2, 3];',
     '    for i, x in &xs {',
-    '        println(i + x.*);',
+    '        println(f"{i + x.*}");',
     '    }',
     '    label := f"cell {cell.get()}";',
     '    raw := b"raw";',
-    '    defer println(raw.len());',
+    '    defer println(f"{raw.len()}");',
     '    println(label);',
-    '    println(deref(&cell) + id.u32().u64() + pick(.Alpha));',
+    '    println(f"{deref(&cell) + id.u32().u64() + pick(.Alpha)}");',
     '}',
     '',
   ].join('\n');
@@ -933,14 +933,14 @@ const URI = 'file:///virtual/session.grl';
   const client = new Client();
   await client.initialize();
   const uri = 'file:///virtual/typing.grl';
-  const HALF = 'fn main() {\n    s := "hej\n    x := 1;\n    println(x);\n}\n';
+  const HALF = 'fn main() {\n    s := "hej\n    x := 1;\n    println(f"{x}");\n}\n';
   client.notify('textDocument/didOpen', { textDocument: { uri, languageId: 'grail', version: 1, text: HALF } });
   const answer = await client.request(nextId(), 'textDocument/hover', {
     textDocument: { uri }, position: pointIn(HALF, 'x := 1', 1),
   });
   ok(answer.result && answer.result.contents.value.includes('x: u64'), 'hover works inside a half-typed buffer');
   const items = await client.request(nextId(), 'textDocument/completion', {
-    textDocument: { uri }, position: pointIn(HALF, 'println(x)', 8),
+    textDocument: { uri }, position: pointIn(HALF, 'println(f"{x}")', 11),
   });
   ok(Array.isArray(items.result.items) && items.result.items.length > 0, 'completion works too');
   // An unterminated character literal is not fatal either.
@@ -1006,7 +1006,7 @@ const URI = 'file:///virtual/session.grl';
     '',
     'fn main() {',
     '    b := helper::Boxed { val: helper::foo(extra::twice(10)) };',
-    '    println(b.val);',
+    '    println(f"{b.val}");',
     '}',
     '',
   ].join('\n');
@@ -1141,7 +1141,7 @@ const URI = 'file:///virtual/session.grl';
     'fn main() {',
     '    x := foo(5);',
     '    y := helper::',
-    '    println(x);',
+    '    println(f"{x}");',
     '}',
     '',
   ].join('\n');
@@ -1149,12 +1149,11 @@ const URI = 'file:///virtual/session.grl';
   writeFileSync(testPath, TEST_FILE);
   const testUri = pathToFileURL(testPath).href;
   const TEST_CLEAN = [
-    'use helper;',
     'use helper::foo;',
     '',
     'fn main() {',
     '    x := foo(5);',
-    '    println(x);',
+    '    println(f"{x}");',
     '}',
     '',
   ].join('\n');
@@ -1181,7 +1180,7 @@ const URI = 'file:///virtual/session.grl';
   const spaceDir = join(work, 'my project', 'src');
   mkdirSync(spaceDir, { recursive: true });
   const SIB = 'module sib;\npub fn greet() -> u64 {\n    return 7;\n}\n';
-  const SPACE_MAIN = 'use sib;\nfn main() {\n    println(sib::greet());\n}\n';
+  const SPACE_MAIN = 'use sib;\nfn main() {\n    println(f"{sib::greet()}");\n}\n';
   const sibPath = join(spaceDir, 'sib.grl');
   const spaceMainPath = join(spaceDir, 'main.grl');
   writeFileSync(sibPath, SIB);
@@ -1284,7 +1283,7 @@ const URI = 'file:///virtual/session.grl';
     '    mut factor := 2;',
     '    {',
     '        factor := 3;',
-    '        println(factor);',
+    '        println(f"{factor}");',
     '    }',
     '    return v * factor;',
     '}',
@@ -1295,7 +1294,7 @@ const URI = 'file:///virtual/session.grl';
     '',
     'fn main() {',
     '    r := shapes::Rect { w: shapes::scale(3), h: 4 };',
-    '    println(r.w + r.area());',
+    '    println(f"{r.w + r.area()}");',
     '}',
     '',
   ].join('\n');
@@ -1410,7 +1409,7 @@ const URI = 'file:///virtual/session.grl';
   const depSrc = [
     '$deprecated("use fresh instead")',
     'fn old() -> u64 { return 1; }',
-    'fn main() { println(old()); }',
+    'fn main() { println(f"{old()}"); }',
     '',
   ].join('\n');
   client.notify('textDocument/didOpen', {
