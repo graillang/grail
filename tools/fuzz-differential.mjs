@@ -939,6 +939,165 @@ fn main() {
   };
 }
 
+function genPhase3MultiPayloadStructVariants(rng, multiMod) {
+  const x1 = rng.int(1, 40);
+  const y1 = rng.int(1, 40);
+  const a1 = rng.int(1, 50);
+  const b1 = rng.int(1, 50);
+  const tag1 = rng.int(1, 9);
+  const helper = `module helper;
+
+$derive(Eq, Ord, Hash, Clone, Debug)
+pub enum Action {
+    Quit,
+    Span(u64, u64),
+    Move { x: u64, y: u64, tag: u8 },
+}
+
+$no_alloc $no_panic
+pub fn score_action(a: Action) -> u64 {
+    match a {
+        .Quit => 0,
+        .Span(lo, hi) => if hi > lo { hi } else { lo },
+        .Move { tag: 0, .. } => 1,
+        .Move { y, x, .. } => if x > y { x } else { y },
+    }
+}
+
+pub fn describe_pair(a: &Action, b: &Action) -> u64 {
+    mut s := 0u64;
+    ca := a.clone();
+    cb := b.clone();
+    if ca == cb { s += 1; }
+    if ca < cb { s += 2; }
+    c := b.clone();
+    if c == cb { s += 4; }
+    s + f"{a}:{b}".len()
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn main() {
+    a1 := ${p}Action::Span(${a1}, ${b1});
+    a2 := ${p}Action::Move { tag: ${tag1}, y: ${y1}, x: ${x1} };
+    a3 := ${p}Action::Quit;
+    mut tbl := [${p}Action: u64]();
+    tbl.insert(a1.clone(), 11);
+    tbl.insert(a2.clone(), 22);
+    hv := (tbl.get(&a2) ?? &0).*;
+    d := ${p}describe_pair(&a1, &a2);
+    s1 := ${p}score_action(a1);
+    s2 := ${p}score_action(a2);
+    s3 := ${p}score_action(a3);
+    println(f"{s1}:{s2}:{s3}:{hv}:{d}");
+}
+`;
+  return {
+    family: 'phase3_multi_struct_variants',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+function genPhase3UnifiedPatternsS16(rng, multiMod) {
+  const cut = rng.int(10, 60);
+  const v0 = rng.int(1, 20);
+  const v1 = rng.int(1, 20);
+  const v2 = rng.int(1, 20);
+  const v3 = rng.int(1, 20);
+  const flag = rng.bool(0.5);
+  const helper = `module helper;
+
+pub struct Pt { pub x: u64, pub y: u64 }
+
+pub enum Dual {
+    Left(string, u64),
+    Right(u64, string),
+}
+
+pub fn sum_pair((a, b): (u64, u64)) -> u64 { a + b }
+
+pub fn sum_pt(Pt { x, y }: Pt) -> u64 { x * 3 + y }
+
+pub fn classify_range(n: i64) -> u64 {
+    match n {
+        ..0 => 1,
+        0 => 2,
+        1..${cut} => 3,
+        ${cut}.. => 4,
+    }
+}
+
+pub fn peel_slice(mut xs: &[u64]) -> u64 {
+    mut acc := 0u64;
+    while [head, ..rest] := xs {
+        acc += head;
+        xs = rest;
+    }
+    acc
+}
+
+pub fn slice_edges(xs: &[u64]) -> u64 {
+    match xs {
+        [] => 0,
+        [only] => only * 10,
+        [first, ..mid, last] as all => first + last + mid.len() * 100 + all.len(),
+    }
+}
+
+pub fn merge_dual(d: Dual) -> u64 {
+    match d {
+        .Left(s, n) | .Right(n, s) => s.len() + n,
+    }
+}
+
+pub fn guard_and_unbraced(o: (string, u64)?, lim: u64) -> u64 {
+    Some((s, n)) := o else { return 999; };
+    match (s, n) {
+        (t, k) if k > lim => return t.len() + k + 50,
+        (t, k) => t.len() + k,
+    }
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn main() {
+    p1 := ${p}sum_pair((${v0}, ${v1})) + ${p}sum_pt(${p}Pt { x: ${v2}, y: ${v3} });
+    pts := []${p}Pt[${p}Pt { x: ${v0}, y: ${v1} }, ${p}Pt { x: ${v2}, y: ${v3} }];
+    mut ps := 0u64;
+    for ${p}Pt { x, y } in pts { ps += x + y; }
+    rg := ${p}classify_range(-5) * 1000 + ${p}classify_range(0) * 100 + ${p}classify_range(${cut - 1}) * 10 + ${p}classify_range(${cut + 5});
+    nums := []u64[${v0}, ${v1}, ${v2}, ${v3}];
+    sl := ${p}peel_slice(&nums) + ${p}slice_edges(&nums);
+    du := ${p}merge_dual(${p}Dual::Left("abc".to_string(), ${v0})) + ${p}merge_dual(${p}Dual::Right(${v1}, "de".to_string()));
+    g1 := ${p}guard_and_unbraced(Some(("hello".to_string(), ${cut + 5})), ${cut});
+    g2 := ${p}guard_and_unbraced(Some(("hi".to_string(), 2)), ${cut});
+    g3 := ${p}guard_and_unbraced(None, ${cut});
+    mut lsum := 0u64;
+    for i in 0u64..6 {
+        step := match i {
+            1 => continue,
+            4 => break,
+            k => k * 5,
+        };
+        lsum += step;
+    }
+    tup := match (${flag ? 'true' : 'false'}, ${v0}u64) {
+        (true, x) as whole => x + (if whole.0 { 1 } else { 0 }),
+        (false, x) => x + 10,
+    };
+    println(f"{p1}:{ps}:{rg}:{sl}:{du}:{g1}:{g2}:{g3}:{lsum}:{tup}");
+}
+`;
+  return {
+    family: 'phase3_unified_patterns_s16',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -951,6 +1110,8 @@ const VALID_GENERATORS = [
   genPhase2SurfaceMix,
   genPhase2BoxedCallablesAndSlices,
   genPhase3EnumFromAtomicDerive,
+  genPhase3MultiPayloadStructVariants,
+  genPhase3UnifiedPatternsS16,
 ];
 
 function generateValid(seed, index) {
@@ -991,7 +1152,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'size') {
-    const variant = rng.int(0, 4);
+    const variant = rng.int(0, 5);
+    if (variant === 5) {
+      return { cls, kind: 'size_non_exhaustive_u8_range', files: { 'main.grl': `fn f(x: u8) -> u64 { match x { ..=254 => ${k} } }\nfn main() { _ := f(0); }\n` } };
+    }
     if (variant === 0) {
       return { cls, kind: 'size_fixed_array_arg', files: { 'main.grl': `fn take(a: [4]u64) -> u64 { a[0] }\nfn main() { a: [3]u64 = [1, 2, ${k}]; _ := take(a); }\n` } };
     }
@@ -1048,7 +1212,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'must_use') {
-    const variant = rng.int(0, 3);
+    const variant = rng.int(0, 4);
+    if (variant === 4) {
+      return { cls, kind: 'must_use_linear_struct_variant_rest', files: { 'main.grl': `$linear struct Tok { id: u64 }\nenum E { Send { a: Tok, b: Tok } }\nfn eat(t: Tok) { { id } := t; _ := id; }\nfn main() { e := E::Send { a: Tok { id: ${k} }, b: Tok { id: 1 } }; match e { .Send { a, .. } => eat(a) } }\n` } };
+    }
     if (variant === 0) {
       return { cls, kind: 'must_use_result_local', files: { 'main.grl': `fn mk() -> u64!u64 { Ok(${k}) }\nfn main() { v := mk(); }\n` } };
     }

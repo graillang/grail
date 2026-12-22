@@ -1,4 +1,4 @@
-// Phase 3 (enums & unified patterns) acceptance & soundness probe suite (63 probes).
+// Phase 3 (enums & unified patterns) acceptance & soundness probe suite (65 probes).
 // Maps directly to every Phase 3 box in docs/design/design-completion.md (L173-L186) plus
 // adversarial ownership/linearity/exhaustiveness soundness checks and cross-module .iface replay.
 // Usage:
