@@ -70,7 +70,6 @@ pub const PF_VAR_BRACES: u64 = 2;
 pub const PF_VAR_REST: u64 = 4;
 pub const PF_VAR_DOT: u64 = 8;
 pub const PF_VAR_BUILTIN: u64 = 16;
-pub const PF_VAR_LEGACY_BARE: u64 = 32;
 
 pub const PF_SLICE_REST: u64 = 1;
 pub const PF_SLICE_REST_MUT: u64 = 2;
@@ -175,6 +174,9 @@ pub struct TypeShape {
     pub is_open: bool,
     pub is_option: bool,
     pub is_result: bool,
+    // Fixed-length array `[N]T` specialization on SHAPE_SLICE:
+    pub has_fixed_len: bool,
+    pub fixed_len: u64,
 }
 
 pub struct ShapeArena {
@@ -206,6 +208,8 @@ pub fn shape_infinite() -> TypeShape {
         is_open: false,
         is_option: false,
         is_result: false,
+        has_fixed_len: false,
+        fixed_len: 0,
     };
 }
 
@@ -257,6 +261,15 @@ pub fn shape_slice(elem_shape: u64) -> TypeShape {
     mut s := shape_infinite();
     s.kind = SHAPE_SLICE;
     s.kids.push(elem_shape);
+    return s;
+}
+
+pub fn shape_array(elem_shape: u64, fixed_len: u64) -> TypeShape {
+    mut s := shape_infinite();
+    s.kind = SHAPE_SLICE;
+    s.kids.push(elem_shape);
+    s.has_fixed_len = true;
+    s.fixed_len = fixed_len;
     return s;
 }
 
@@ -1031,6 +1044,53 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
     // 7. Rest slice pattern in query row `[p0..pa-1, .., s0..sb-1]`.
     if p0.kind == MP_SLICE_REST {
         min_q := p0.lo + p0.hi;
+        if shape.has_fixed_len {
+            if min_q > shape.fixed_len {
+                return no_witness();
+            }
+            mut any_exact := false;
+            mut max_pref := p0.lo;
+            mut max_suf := p0.hi;
+            for i in flat.len() {
+                fp := &ma.nodes[flat[i][0]];
+                if fp.kind == MP_SLICE_EXACT {
+                    any_exact = true;
+                } else if fp.kind == MP_SLICE_REST {
+                    if fp.lo > max_pref { max_pref = fp.lo; }
+                    if fp.hi > max_suf { max_suf = fp.hi; }
+                }
+            }
+            mut eff_l := shape.fixed_len;
+            if !any_exact && (shape.fixed_len > 32) {
+                eff_l = max_pref + max_suf;
+                if eff_l > shape.fixed_len { eff_l = shape.fixed_len; }
+            }
+            elem_sh := shape.kids[0];
+            smat := specialize_slice(ma, &flat, eff_l);
+            mut qargs := []u64();
+            _ := slice_pat_for_len(ma, p0, eff_l, &mut qargs);
+            sub_row := concat_row(&qargs, row, 1);
+            mut eshapes := []u64();
+            for _ in eff_l {
+                eshapes.push(elem_sh);
+            }
+            sub_shapes := concat_row(&eshapes, shapes, 1);
+            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+            if !res.useful {
+                return no_witness();
+            }
+            mut ew := [][]u8();
+            for i in eff_l {
+                ew.push(res.witness[i].clone());
+            }
+            mut tail_w := [][]u8();
+            mut j := eff_l;
+            while j < res.witness.len() {
+                tail_w.push(res.witness[j].clone());
+                j += 1;
+            }
+            return with_witness(format_slice_witness(&ew, eff_l < shape.fixed_len), &tail_w);
+        }
         mut max_l := min_q;
         for i in flat.len() {
             fp := &ma.nodes[flat[i][0]];
@@ -1253,15 +1313,20 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
         return with_witness(format_int_key(shape, sp.first_gap), &res.witness);
     }
 
-    // (e) Slices (`[]`, `[a]`, `[first, ..rest]`, `[..init, last]`, `[first, ..mid, last]`).
+    // (e) Slices (`[]`, `[a]`, `[first, ..rest]`, `[..init, last]`, `[first, ..mid, last]`)
+    //     and fixed-length arrays (`[N]T`, where only length `N` is reachable).
     if shape.kind == SHAPE_SLICE {
         mut has_rest := false;
+        mut any_exact := false;
         mut max_l := 0;
+        mut max_pref := 0;
+        mut max_suf := 0;
         mut any_slice := false;
         for i in flat.len() {
             fp := &ma.nodes[flat[i][0]];
             if fp.kind == MP_SLICE_EXACT {
                 any_slice = true;
+                any_exact = true;
                 if fp.tag > max_l {
                     max_l = fp.tag;
                 }
@@ -1271,6 +1336,8 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
                 if fp.lo + fp.hi > max_l {
                     max_l = fp.lo + fp.hi;
                 }
+                if fp.lo > max_pref { max_pref = fp.lo; }
+                if fp.hi > max_suf { max_suf = fp.hi; }
             }
         }
         if !any_slice {
@@ -1284,6 +1351,36 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
             return with_witness(wild_bytes(), &res.witness);
         }
         elem_sh := shape.kids[0];
+        if shape.has_fixed_len {
+            mut eff_l := shape.fixed_len;
+            if !any_exact && (shape.fixed_len > 32) {
+                eff_l = max_pref + max_suf;
+                if eff_l > shape.fixed_len { eff_l = shape.fixed_len; }
+            }
+            smat := specialize_slice(ma, &flat, eff_l);
+            w := wilds(ma, eff_l);
+            sub_row := concat_row(&w, row, 1);
+            mut eshapes := []u64();
+            for _ in eff_l {
+                eshapes.push(elem_sh);
+            }
+            sub_shapes := concat_row(&eshapes, shapes, 1);
+            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+            if !res.useful {
+                return no_witness();
+            }
+            mut ew := [][]u8();
+            for k in eff_l {
+                ew.push(res.witness[k].clone());
+            }
+            mut tail_w := [][]u8();
+            mut j := eff_l;
+            while j < res.witness.len() {
+                tail_w.push(res.witness[j].clone());
+                j += 1;
+            }
+            return with_witness(format_slice_witness(&ew, eff_l < shape.fixed_len), &tail_w);
+        }
         if has_rest {
             // Complete length signature: test every exact length 0..=max_l AND representative length max_l + 1.
             mut l := 0;

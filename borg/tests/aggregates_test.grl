@@ -278,8 +278,8 @@ fn malformed<a>(name: &a [u8], failure: &borg_events::EventError, index: u64) {
 
 fn outcome<a>(events: &a [borg_events::Event]) -> string {
     match borg_replay::replay(events) {
-        state: borg_replay::State => { return borg_replay::aggregate_checksum_text(&state); },
-        refusal: borg_replay::Refusal => { return refusal_text(&refusal); }
+        Ok(state) => { return borg_replay::aggregate_checksum_text(&state); },
+        Err(refusal) => { return refusal_text(&refusal); }
     }
 }
 
@@ -311,12 +311,12 @@ fn capture_case<a, b>(name: &a [u8], events: &b [borg_events::Event], truncate: 
     stream := borg_events::decode_stream(&cut);
     mut verdict := "ok".to_string();
     match borg_replay::replay_stream(&stream) {
-        state: borg_replay::State => {
+        Ok(state) => {
             if !text_is(&borg_replay::aggregate_checksum_text(&state), &outcome(events)) {
                 verdict = "differs".to_string();
             }
         },
-        refusal: borg_replay::Refusal => { verdict = refusal_text(&refusal); }
+        Err(refusal) => { verdict = refusal_text(&refusal); }
     }
     pair_line("capture", name, &verdict);
 }
@@ -324,9 +324,9 @@ fn capture_case<a, b>(name: &a [u8], events: &b [borg_events::Event], truncate: 
 fn twice_case<a, b>(name: &a [u8], events: &b [borg_events::Event]) {
     mut verdict := "fail".to_string();
     match borg_replay::replay(events) {
-        first: borg_replay::State => {
+        Ok(first) => {
             match borg_replay::replay(events) {
-                second: borg_replay::State => {
+                Ok(second) => {
                     same_state := text_is(&borg_replay::checksum_text(&first), &borg_replay::checksum_text(&second));
                     if same_state {
                         if text_is(&borg_replay::aggregate_checksum_text(&first), &borg_replay::aggregate_checksum_text(&second)) {
@@ -336,14 +336,14 @@ fn twice_case<a, b>(name: &a [u8], events: &b [borg_events::Event]) {
                         }
                     }
                 },
-                _refusal: borg_replay::Refusal => { }
+                Err(_refusal) => { }
             }
         },
-        refusal: borg_replay::Refusal => {
+        Err(refusal) => {
             // A refusal is an outcome too: replaying the same journal must refuse the same way.
             match borg_replay::replay(events) {
-                _state: borg_replay::State => { },
-                second: borg_replay::Refusal => {
+                Ok(_state) => { },
+                Err(second) => {
                     if text_is(&refusal_text(&refusal), &refusal_text(&second)) {
                         verdict = "ok".to_string();
                     }
@@ -366,21 +366,21 @@ fn append_case<a, b>(name: &a [u8], events: &b [borg_events::Event]) {
         }
         whole := outcome(events);
         match borg_replay::replay(&prefix) {
-            state: borg_replay::State => {
+            Ok(state) => {
                 match borg_replay::apply(&state, &events[total - 1], total - 1) {
-                    next: borg_replay::State => {
+                    Ok(next) => {
                         if !text_is(&borg_replay::aggregate_checksum_text(&next), &whole) {
                             verdict = "fail".to_string();
                         }
                     },
-                    refusal: borg_replay::Refusal => {
+                    Err(refusal) => {
                         if !text_is(&refusal_text(&refusal), &whole) {
                             verdict = "fail".to_string();
                         }
                     }
                 }
             },
-            refusal: borg_replay::Refusal => {
+            Err(refusal) => {
                 if !text_is(&refusal_text(&refusal), &whole) {
                     verdict = "fail".to_string();
                 }
@@ -404,8 +404,8 @@ fn events_of<a, b>(scenario: &a borg_json::Json, name: &b [u8]) -> Decoded {
                 match borg_json::array_item(&list, index) {
                     Some(item) => {
                         match borg_events::decode(&item) {
-                            event: borg_events::Event => { out.events.push(event); },
-                            failure: borg_events::EventError => {
+                            Ok(event) => { out.events.push(event); },
+                            Err(failure) => {
                                 malformed(name, &failure, index);
                                 out.failed = true;
                                 return out;
@@ -440,8 +440,8 @@ fn stream_case<a>(name: &a [u8], events: &[borg_events::Event], truncate: u64) {
     }
     stream := borg_events::decode_stream(&cut);
     match borg_replay::replay_stream(&stream) {
-        state: borg_replay::State => { show_state(name, &state); },
-        refusal: borg_replay::Refusal => { show_refusal(name, &refusal); }
+        Ok(state) => { show_state(name, &state); },
+        Err(refusal) => { show_refusal(name, &refusal); }
     }
     handed := borg_events::stream_events(&stream);
     twice_case(name, &handed);
@@ -450,8 +450,8 @@ fn stream_case<a>(name: &a [u8], events: &[borg_events::Event], truncate: u64) {
 
 fn direct_case<a>(name: &a [u8], events: &[borg_events::Event], truncate: u64) {
     match borg_replay::replay(events) {
-        state: borg_replay::State => { show_state(name, &state); },
-        refusal: borg_replay::Refusal => { show_refusal(name, &refusal); }
+        Ok(state) => { show_state(name, &state); },
+        Err(refusal) => { show_refusal(name, &refusal); }
     }
     capture_case(name, events, truncate);
     twice_case(name, events);
@@ -528,13 +528,13 @@ fn cli_case<x>(grants: &x authority::Net, listener: &authority::Listener, held: 
     served := borg_daemon::serve_stateful(listener, held);
     folded := borg_daemon::served_state(&served);
     match borg_client::resume_answered(&client, &session) {
-        answered: borg_client::Answered => {
+        Ok(answered) => {
             said := borg_client::reply_line(&borg_client::answered_reply(&answered));
             daemon := borg_client::reply_line(&borg_daemon::served_reply(&served));
             assert(text_is(&said, &daemon));
             borg_cli::show_answer(&borg_cli::prepared_command(&prepared), &answered, work_only);
         },
-        failure: borg_frames::Refusal => {
+        Err(failure) => {
             borg_cli::show_failure(&borg_cli::prepared_command(&prepared), &failure);
         }
     }
@@ -629,8 +629,8 @@ fn main(root: authority::Root) -> u64 {
         name := basename(&path);
         data := fs::read(&path).expect("read succeeds");
         match borg_json::parse(&data) {
-            scenario: borg_json::Json => { run_case(&scenario, &name); },
-            _failure: borg_json::ParseError => { two_words("case", &name, "malformed", "scenario"); }
+            Ok(scenario) => { run_case(&scenario, &name); },
+            Err(_failure) => { two_words("case", &name, "malformed", "scenario"); }
         }
         index += 1;
     }

@@ -75,14 +75,14 @@ $copy $non_exhaustive pub enum Error {
 impl Error {
     pub fn show(&self) -> string {
         match self {
-            NoNameServer => "no nameserver in /etc/resolv.conf".to_string(),
-            NxDomain => "no such name".to_string(),
-            Timeout => "nameserver timed out".to_string(),
-            Malformed => "malformed DNS message".to_string(),
-            ServerFailure(code) => f"nameserver failure {code}",
-            NoAddress => "no address of that family".to_string(),
-            Transport => "socket error".to_string(),
-            Cancelled => "cancelled".to_string(),
+            .NoNameServer => "no nameserver in /etc/resolv.conf".to_string(),
+            .NxDomain => "no such name".to_string(),
+            .Timeout => "nameserver timed out".to_string(),
+            .Malformed => "malformed DNS message".to_string(),
+            .ServerFailure(code) => f"nameserver failure {code}",
+            .NoAddress => "no address of that family".to_string(),
+            .Transport => "socket error".to_string(),
+            .Cancelled => "cancelled".to_string(),
         }
     }
 }
@@ -94,7 +94,7 @@ fn malformed() -> Error {
 // nameserver that did not answer in time.
 fn waited(e: io::Error) -> Error {
     match e {
-        Cancelled => Error::Cancelled,
+        .Cancelled => Error::Cancelled,
         _ => Error::Timeout,
     }
 }
@@ -102,7 +102,7 @@ fn waited(e: io::Error) -> Error {
 // Whether the name does not exist: nothing is gained by asking another nameserver or family.
 fn nxdomain(error: &Error) -> bool {
     match error {
-        NxDomain => true,
+        .NxDomain => true,
         _ => false,
     }
 }
@@ -110,7 +110,7 @@ fn nxdomain(error: &Error) -> bool {
 // Whether another nameserver might not repeat the failure: a timeout or a mangled reply.
 fn temporary(error: &Error) -> bool {
     match error {
-        Timeout | Malformed => true,
+        .Timeout | .Malformed => true,
         _ => false,
     }
 }
@@ -407,11 +407,11 @@ fn exchange_udp(query: &[u8], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
             return Error::Timeout;
         }
         received := match socket.recv_packet(&mut buffer, deadline - now) {
-            e: io::Error => {
+            Err(e) => {
                 socket.close().ignore();
                 return waited(e);
             },
-            p: socket::Packet? => p,
+            Ok(p) => p,
         };
         Some(packet) := received else {
             socket.close().ignore();
@@ -428,16 +428,16 @@ fn exchange_udp(query: &[u8], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
 // scope is not compared - the kernel reports the interface it arrived on).
 fn same_address(from: &ip::Ip, server: &ip::Ip) -> bool {
     match from {
-        V4(a) => {
+        .V4(a) => {
             match server {
-                V4(b) => a.bits == b.bits,
-                V6(_) => false,
+                .V4(b) => a.bits == b.bits,
+                .V6(_) => false,
             }
         },
-        V6(a) => {
+        .V6(a) => {
             match server {
-                V4(_) => false,
-                V6(b) => (a.hi == b.hi) && (a.lo == b.lo),
+                .V4(_) => false,
+                .V6(b) => (a.hi == b.hi) && (a.lo == b.lo),
             }
         },
     }
@@ -458,10 +458,10 @@ fn exchange_tcp(query: &[u8], server: &ip::Ip, port: u64, timeout_ms: u64) -> Er
 // Writes one framed query and reads the framed reply.
 fn send_framed(stream: &mut socket::Stream, framed: &[u8], timeout_ms: u64) -> Error![]u8 {
     sent := match stream.write_all(framed) {
-        e: io::Error => {
+        Err(e) => {
             return waited(e);
         },
-        all: bool => all,
+        Ok(all) => all,
     };
     if !sent {
         return Error::Transport;
@@ -477,10 +477,10 @@ fn read_exactly(stream: &mut socket::Stream, count: u64, timeout_ms: u64) -> Err
         // Never ask for more than is still owed: the next message starts right after it.
         mut chunk := []u8[0; (count - out.len()).min(4096)];
         got := match stream.read(&mut chunk, timeout_ms) {
-            e: io::Error => {
+            Err(e) => {
                 return waited(e);
             },
-            n: u64 => n,
+            Ok(n) => n,
         };
         if got == 0 {
             return Error::Timeout;
@@ -538,7 +538,7 @@ fn lookup(resolver: &Resolver, name: &[u8], rtype: u64) -> Error![]ip::Ip {
         id := query_id();
         query := encode_query(id, name, rtype) ?? return Error::Malformed;
         match ask(server, resolver.port, &query, id, resolver.timeout_ms) {
-            response: Response => {
+            Ok(response) => {
                 if response.rcode == 3 {
                     return Error::NxDomain;
                 }
@@ -551,7 +551,7 @@ fn lookup(resolver: &Resolver, name: &[u8], rtype: u64) -> Error![]ip::Ip {
                 }
                 return found;
             },
-            error: Error => {
+            Err(error) => {
                 // Timeouts and mangled replies move on to the next nameserver; nothing else does.
                 if temporary(&error) == false {
                     return error;
@@ -578,12 +578,12 @@ impl Resolver {
         mut out := []ip::Ip();
         mut first_error: Error? = None;
         match lookup(self, host, TYPE_A) {
-            found: []ip::Ip => {
+            Ok(found) => {
                 for addr in found {
                     out.push(addr);
                 }
             },
-            error: Error => {
+            Err(error) => {
                 if nxdomain(&error) {
                     return error;
                 }
@@ -591,12 +591,12 @@ impl Resolver {
             }
         }
         match lookup(self, host, TYPE_AAAA) {
-            found: []ip::Ip => {
+            Ok(found) => {
                 for addr in found {
                     out.push(addr);
                 }
             },
-            error: Error => {
+            Err(error) => {
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -616,10 +616,10 @@ impl Resolver {
         mut out := []ip::Ipv4();
         for addr in found {
             match addr {
-                V4(v4) => {
+                .V4(v4) => {
                     out.push(v4);
                 },
-                V6(_) => {
+                .V6(_) => {
                     return Error::NoAddress;
                 }
             }
@@ -635,10 +635,10 @@ impl Resolver {
         mut out := []ip::Ipv6();
         for addr in found {
             match addr {
-                V4(_) => {
+                .V4(_) => {
                     return Error::NoAddress;
                 },
-                V6(v6) => {
+                .V6(v6) => {
                     out.push(v6);
                 }
             }

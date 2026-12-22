@@ -1870,12 +1870,12 @@ fn main() {
     late::write("alpha.txt", "first").expect("write");
     f := late::open("alpha.txt").expect("open");
     match f.close() {
-        e: late::Error => println(e.path().to_text_lossy()),
-        () => panic("missing close error"),
+        Err(e) => println(e.path().to_text_lossy()),
+        Ok(()) => panic("missing close error"),
     }
     match late::read("alpha.txt") {
-        e: late::Error => println(e.path().to_text_lossy()),
-        _: []u8 => panic("missing read error"),
+        Err(e) => println(e.path().to_text_lossy()),
+        Ok(_) => panic("missing read error"),
     }
 }
 `);
@@ -1891,11 +1891,11 @@ fn main() {
   const unsafe = join(work, 'worker-div.grl');
   writeFileSync(safe, `use fs;
 fn worker() -> u64 {
-    match fs::write_atomic(b"no-run", b"x") { _: fs::Error => 1, () => 0, }
+    match fs::write_atomic(b"no-run", b"x") { Err(_) => 1, Ok(()) => 0, }
 }
 fn main() {
     out := task_scope(|s| s.spawn(worker).try_join());
-    match out { _: u64 => {}, _: TaskFailure => {}, }
+    match out { Ok(_) => {}, Err(_) => {}, }
 }
 `);
   writeFileSync(unsafe, `fn calc(x: u64, d: u64) -> u64 { x / d }
@@ -1908,7 +1908,7 @@ fn worker() -> u64 {
 }
 fn main() {
     out := task_scope(|s| s.spawn(worker).try_join());
-    match out { _: u64 => {}, _: TaskFailure => {}, }
+    match out { Ok(_) => {}, Err(_) => {}, }
 }
 `);
   for (const target of ['x86_64', 'aarch64', 'riscv64', 'macos-aarch64', 'macos-x86_64', 'windows-x86_64', 'windows-aarch64']) {
@@ -1933,7 +1933,7 @@ fn main() {
 fn main() {
     cb := helper::worker;
     outcome := task_scope(|s| s.spawn(cb).try_join());
-    match outcome { _: u64 => {}, _: TaskFailure => {}, }
+    match outcome { Ok(_) => {}, Err(_) => {}, }
 }
 `);
   const provider = tail => writeFileSync(join(dir, 'src', 'helper.grl'), `module helper;

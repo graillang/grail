@@ -61,6 +61,12 @@ const cases = [
   { name: 'DEL_bounded', src: '$bounded fn f() -> u64 { 1 }\nfn main() { _ := f(); }\n', want: 'was removed' },
   { name: 'DEL_core_using', src: 'fn main() { _ := core::using(1, |x| x); }\n', want: 'defer' },
 
+  // Phase 3 removals: S3 bare variant & S4 bare result type patterns
+  { name: 'S3_bare_variant_match', src: 'enum Color { Red, Blue }\nfn f(c: Color) -> u64 { match c { Red => 1, Blue => 2 } }\nfn main() {}\n', want: 'unreachable' },
+  { name: 'S4_bare_type_result', src: 'fn f() -> string!u64 { 1 }\nfn main() { match f() { n: u64 => {}, e: string => {} } }\n', want: 'Ok(v)' },
+  { name: 'S4_bare_type_erased', src: 'fn f() -> !u64 { 1 }\nfn main() { match f() { n: u64 => {}, e: error => {} } }\n', want: 'Ok(v)' },
+  { name: 'S4_unit_result', src: 'fn f() -> string!() { () }\nfn main() { match f() { () => {}, Err(_) => {} } }\n', want: 'Ok(())' },
+
   // Prior removals still enforced cleanly
   { name: 'OLD_let', src: 'fn main() { let x = 1; _ := x; }\n', want: ':=' },
   { name: 'OLD_if_let', src: 'fn main() { x: u64? = Some(1); if let Some(v) = x { println(f"{v}"); } }\n', want: 'if Pat := expr' },

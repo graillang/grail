@@ -126,8 +126,8 @@ fn main() {
   expectParityRun('m9-generic-narrow-payload-and-signed-rem', `
 fn map_narrow_err<E>(x: E!u64, f: fn(E) -> i64) -> i64 {
     match x {
-        v: u64 => v.i64(),
-        e: E => f(e),
+        Ok(v) => v.i64(),
+        Err(e) => f(e),
     }
 }
 fn from_u8(x: u8) -> i64 { x.i64() }

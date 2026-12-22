@@ -45546,10 +45546,7 @@ fn dr_error_block(c: &mut C, d: u64, head: []u8) {
         for i in c.decls[d].count {
             variant := dr_field_name(&mut c, d, i);
             push_bytes(&mut out, "            ");
-            push_bytes(&mut out, variant);
-            if dr_field_type(&mut c, d, i) != 1 {
-                push_bytes(&mut out, "(_)");
-            }
+            dr_enum_pat(&mut c, &mut out, d, i, "x", true);
             push_bytes(&mut out, " => { return \"");
             push_bytes(&mut out, name);
             push_bytes(&mut out, "::");
@@ -72985,10 +72982,6 @@ fn iterator_loop(c: &mut C, name: []u8, vt: u64, vty: u64, loopbase: u64, for_ha
 // Used in EVERY pattern position: `match` (statement & expression), `if Pat :=`, `while Pat :=`,
 // `Pat := expr else { ... }`, `Pat := expr;`, `for Pat in`, and irrefutable function parameters.
 
-// Temporary bridge flag while compiler/ and lib/ still use pre-S3 bare variant patterns & pre-S4
-// bare type patterns on E!T before the P3.5 migration & 3-target reseed.
-const PAT_ALLOW_LEGACY_P3: bool = true;
-
 // Parse an optional adjacent integer suffix (`2u64`, `5i32`, etc.) right after token `here`.
 fn pat_parse_int_suffix(c: &mut C, here: u64) -> u64 {
     if kind(&mut c) != 1 {
@@ -73253,18 +73246,6 @@ fn pat_parse_atom(c: &mut C, a: &mut patterns::PatArena) -> u64 {
 
     // 8. Slice pattern `[first, ..rest, last]` (S16)
     if eat(&mut c, "[") {
-        if PAT_ALLOW_LEGACY_P3 && is(&mut c, "]") && ((next_kind(&mut c) == 1) || is_at(&mut c, c.pos + 1, "[")) {
-            // Legacy bare slice/vec type pattern `[]u8 =>` in match on Result/union (removed in P3.5)
-            c.pos = at;
-            ts := pat_parse_type_span(&mut c);
-            mut p := patterns::new_pat(patterns::PAT_TYPE, at);
-            p.name = copy_bytes("_");
-            p.flags = patterns::PF_TYPE_WILD;
-            p.tok_lo = ts.0;
-            p.tok_hi = ts.1;
-            p.resolved_sub_ty = ts.2;
-            return patterns::push_pat(a, p);
-        }
         mut p := patterns::new_pat(patterns::PAT_SLICE, at);
         mut seen_rest := false;
         while !eat(&mut c, "]") {
@@ -73414,31 +73395,20 @@ fn pat_parse_atom(c: &mut C, a: &mut patterns::PatArena) -> u64 {
             return patterns::push_pat(a, p);
         }
 
-        // Legacy bare tuple variant `Variant(...)` (kept only during P3.3 transition; deleted in P3.5)
+        // S3: bare `Variant(...)` is forbidden; variants require `.Variant(...)` or `Enum::Variant(...)`.
+        // Lowercase `u64(n)` / `string(s)` is an attempted type-constructor pattern on a union/result.
         if is(&mut c, "(") {
-            if !PAT_ALLOW_LEGACY_P3 {
-                mut msg := copy_bytes("bare variant pattern `");
-                push_bytes(&mut msg, first);
-                push_bytes(&mut msg, "(...)` was removed: write `.");
-                push_bytes(&mut msg, first);
-                push_bytes(&mut msg, "(...)` or `Enum::");
-                push_bytes(&mut msg, first);
-                push_bytes(&mut msg, "(...)`");
-                fail_at(&mut c, at, msg);
+            if (first.len() != 0) && (first[0] >= 97) && (first[0] <= 122) {
+                fail_at(&mut c, at, "bind a union or result member with `Ok(v)` / `Err(e)` or `name: Type =>`, not `Type(name) =>`");
             }
-            mut p := patterns::new_pat(patterns::PAT_VARIANT, at);
-            p.name = first;
-            p.flags = patterns::PF_VAR_PARENS | patterns::PF_VAR_LEGACY_BARE;
-            advance(&mut c);
-            if !eat(&mut c, ")") {
-                while true {
-                    p.kids.push(pat_parse(&mut c, a));
-                    if eat(&mut c, ")") { break; }
-                    expect(&mut c, ",");
-                    if eat(&mut c, ")") { break; }
-                }
-            }
-            return patterns::push_pat(a, p);
+            mut msg := copy_bytes("bare variant pattern `");
+            push_bytes(&mut msg, first);
+            push_bytes(&mut msg, "(...)` was removed: write `.");
+            push_bytes(&mut msg, first);
+            push_bytes(&mut msg, "(...)` or `Enum::");
+            push_bytes(&mut msg, first);
+            push_bytes(&mut msg, "(...)`");
+            fail_at(&mut c, at, msg);
         }
 
         // Type pattern `e: io::Error`
@@ -73715,7 +73685,11 @@ fn pat_build_shape(c: &mut C, sa: &mut patterns::ShapeArena, ty0: u64, depth: u6
         return patterns::push_shape(sa, patterns::shape_int(dom.0, dom.1, dom.2, is_ch, is_bc));
     }
     k := ty_kind(&mut c, ty);
-    if (k == 27) || is_array(&mut c, ty) || ((k == 5) && !is_str(&mut c, ty) && allow_byte_slice) {
+    if is_array(&mut c, ty) {
+        elem_sh := pat_build_shape(&mut c, sa, pat_slice_elem_ty(&mut c, ty), depth + 1, max_depth, false);
+        return patterns::push_shape(sa, patterns::shape_array(elem_sh, array_len(&mut c, ty)));
+    }
+    if (k == 27) || ((k == 5) && !is_str(&mut c, ty) && allow_byte_slice) {
         elem_sh := pat_build_shape(&mut c, sa, pat_slice_elem_ty(&mut c, ty), depth + 1, max_depth, false);
         return patterns::push_shape(sa, patterns::shape_slice(elem_sh));
     }
@@ -73886,7 +73860,10 @@ fn pat_collect_bindings(a: &patterns::PatArena, pid: u64, names: &mut [][]u8, ty
 fn pat_resolve_decl_for_variant(c: &mut C, mod_n: &[u8], enum_n: &[u8], at: u64) -> u64 {
     mut m := module_copy(&mut c);
     if mod_n.len() != 0 {
+        saved_pos := c.pos;
+        c.pos = at;
         m = resolve_mod_name(&mut c, mod_n);
+        c.pos = saved_pos;
     }
     mut found := find_decl(&mut c, m, enum_n);
     if (found == 0) && (mod_n.len() == 0) {
@@ -73996,48 +73973,7 @@ fn pat_check(c: &mut C, a: &mut patterns::PatArena, pid: u64, ty0: u64, byref: u
     }
 
     if pk == patterns::PAT_BIND {
-        // Temporary P3.3 transition: legacy bare enum unit variants & bare union member type names.
-        // Deleted in P3.5 so bare names ALWAYS bind (S3/S4).
-        if PAT_ALLOW_LEGACY_P3 && (ty_kind(&mut c, ty) == 8) {
-            d := ty_arg(&mut c, ty);
-            if c.decls[d].is_enum != 0 {
-                nm := a.pats[pid].name.clone();
-                if is_union(&mut c, ty) || is_result_union(&mut c, ty) {
-                    args := type_args(&mut c, ty);
-                    mut match_idx := NO_TYPE;
-                    for ui in args.len() {
-                        sn := source_type_name(&mut c, args[ui]);
-                        if same(sn, nm) {
-                            match_idx = ui;
-                            break;
-                        }
-                        if ty_kind(&mut c, args[ui]) == 8 {
-                            ud := ty_arg(&mut c, args[ui]);
-                            if same(c.decls[ud].name, nm) {
-                                match_idx = ui;
-                                break;
-                            }
-                        }
-                    }
-                    if match_idx != NO_TYPE {
-                        a.pats[pid].kind = patterns::PAT_TYPE;
-                        a.pats[pid].flags = patterns::PF_TYPE_WILD;
-                        a.pats[pid].resolved_decl = d + 1;
-                        a.pats[pid].resolved_tag = match_idx;
-                        a.pats[pid].resolved_sub_ty = args[match_idx];
-                        return;
-                    }
-                } else {
-                    fidx := find_field_or_none(&mut c, d, nm);
-                    if fidx != NO_TYPE {
-                        a.pats[pid].kind = patterns::PAT_VARIANT;
-                        a.pats[pid].flags = patterns::PF_VAR_LEGACY_BARE;
-                        pat_check(&mut c, a, pid, ty0, byref, refmode);
-                        return;
-                    }
-                }
-            }
-        }
+        // S3: a bare identifier in a pattern ALWAYS binds a variable.
         return;
     }
 
@@ -74119,21 +74055,10 @@ fn pat_check(c: &mut C, a: &mut patterns::PatArena, pid: u64, ty0: u64, byref: u
     if pk == patterns::PAT_TUPLE {
         nkids := a.pats[pid].kids.len();
         if nkids == 0 {
-            if PAT_ALLOW_LEGACY_P3 && (ty != 1) && (is_result_union(&mut c, ty) || is_union(&mut c, ty)) {
-                args := type_args(&mut c, ty);
-                for ui in args.len() {
-                    if base_type(&mut c, args[ui]) == 1 {
-                        d := ty_arg(&mut c, ty);
-                        a.pats[pid].kind = patterns::PAT_TYPE;
-                        a.pats[pid].flags = patterns::PF_TYPE_WILD;
-                        a.pats[pid].resolved_decl = d + 1;
-                        a.pats[pid].resolved_tag = ui;
-                        a.pats[pid].resolved_sub_ty = 1;
-                        return;
-                    }
-                }
-            }
             if ty != 1 {
+                if is_result_union(&mut c, ty) {
+                    diag_help(&mut c, "match a unit result with `Ok(())` or `Ok(_)`");
+                }
                 fail_at(&mut c, at, "unit pattern `()` requires unit type `()`");
             }
             return;
@@ -74234,7 +74159,7 @@ fn pat_check(c: &mut C, a: &mut patterns::PatArena, pid: u64, ty0: u64, byref: u
         d := ty_arg(&mut c, ty);
         args := type_args(&mut c, ty);
         target := a.pats[pid].resolved_sub_ty;
-        if is_result_union(&mut c, ty) && !PAT_ALLOW_LEGACY_P3 {
+        if is_result_union(&mut c, ty) {
             diag_help(&mut c, "match results with `Ok(v)` and `Err(e)` (or `Err(e: ErrorType)` for union errors)");
             fail_at(&mut c, at, "bare type pattern on a result `E!T` was removed: write `Ok(v)` or `Err(e)`");
         }
@@ -74280,7 +74205,10 @@ fn pat_check(c: &mut C, a: &mut patterns::PatArena, pid: u64, ty0: u64, byref: u
                 } else {
                     a.pats[pid].enum_name.clone()
                 };
+                saved_pos := c.pos;
+                c.pos = at;
                 rmod := resolve_mod_name(&mut c, qmod);
+                c.pos = saved_pos;
                 sname := a.pats[pid].name.clone();
                 if !same(rmod, c.decls[sd].module) || !same(sname, c.decls[sd].name) {
                     fail_at(&mut c, at, "pattern type is not the scrutinee's record type");
@@ -74309,12 +74237,35 @@ fn pat_check(c: &mut C, a: &mut patterns::PatArena, pid: u64, ty0: u64, byref: u
             args := type_args(&mut c, ty);
             a.pats[pid].resolved_decl = d + 1;
             if same(vname, "Ok") {
+                nk := a.pats[pid].kids.len();
                 if succ_n != 1 {
-                    fail_at(&mut c, at, "multi-success union requires type pattern inside `Ok(...)`");
+                    if nk != 1 {
+                        fail_at(&mut c, at, "multi-success result requires a typed pattern inside `Ok(v: Type)`");
+                    }
+                    kid := a.pats[pid].kids[0];
+                    if a.pats[kid].kind != patterns::PAT_TYPE {
+                        fail_at(&mut c, at, "multi-success result requires a typed pattern inside `Ok(v: Type)`");
+                    }
+                    sty := a.pats[kid].resolved_sub_ty;
+                    mut found := 0;
+                    mut k := 0;
+                    for si in succ_n {
+                        if same_type(&mut c, sty, args[si]) != 0 {
+                            found += 1;
+                            k = si;
+                        }
+                    }
+                    if found == 0 {
+                        fail_at(&mut c, a.pats[kid].at, "type is not in the success side of this result");
+                    }
+                    a.pats[pid].resolved_tag = k;
+                    a.pats[pid].resolved_sub_ty = sty;
+                    a.pats[kid].resolved_ty = sty;
+                    a.pats[kid].resolved_tag = k;
+                    return;
                 }
                 ok_ty := args[0];
                 a.pats[pid].resolved_tag = 0;
-                nk := a.pats[pid].kids.len();
                 if nk == 0 {
                     if ok_ty != 1 {
                         fail_at(&mut c, at, "`Ok` pattern requires a payload pattern: write `Ok(v)` or `Ok(_)`");
@@ -74402,10 +74353,7 @@ fn pat_check(c: &mut C, a: &mut patterns::PatArena, pid: u64, ty0: u64, byref: u
                 fail_at(&mut c, at, msg);
             }
         } else if ((fl & patterns::PF_VAR_BUILTIN) != 0) && !is_opt {
-            // Bare `Some`/`None`/`Ok`/`Err` on a non-Option/non-Result enum (unless legacy bare matches a variant)
-            if !PAT_ALLOW_LEGACY_P3 || (find_field_or_none(&mut c, d, vname) == NO_TYPE) {
-                fail_at(&mut c, at, "pattern variant does not match the scrutinee's type");
-            }
+            fail_at(&mut c, at, "pattern variant does not match the scrutinee's type");
         }
 
         k := find_field_or_none(&mut c, d, vname);
@@ -75290,7 +75238,7 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
     }
     if pk == patterns::PAT_BIND {
         bmut := p.flags & patterns::PF_MUT;
-        if (scalar(&mut c, ty) && (refmode == 0)) || ((ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27)) {
+        if (scalar(&mut c, ty0) && (refmode == 0)) || ((ty_kind(&mut c, ty0) == 5) || (ty_kind(&mut c, ty0) == 27)) {
             is_reflike := (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) || (ty_kind(&mut c, ty) == 7);
             mut bslot := slot;
             if (bmut != 0) || (is_reflike && ((bslot == owner_slot) || is_local_slot(&mut c, bslot))) {
@@ -75318,7 +75266,7 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
     if pk == patterns::PAT_AS {
         pat_bind_ref(&mut c, a, p.kids[0], slot, addr_slot, ty0, refmode, owner_slot, cur_place, out);
         bmut := p.flags & patterns::PF_MUT;
-        if (scalar(&mut c, ty) && (refmode == 0)) || ((ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27)) {
+        if (scalar(&mut c, ty0) && (refmode == 0)) || ((ty_kind(&mut c, ty0) == 5) || (ty_kind(&mut c, ty0) == 27)) {
             is_reflike := (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) || (ty_kind(&mut c, ty) == 7);
             mut bslot := slot;
             if (bmut != 0) || (is_reflike && ((bslot == owner_slot) || is_local_slot(&mut c, bslot))) {
@@ -89093,36 +89041,6 @@ fn chain_miss(c: &mut C, payloads: u64, misses: &mut []ownership::State, to: u64
 // `l.* += 1` update it. Through `&` a plain value (a number, `bool`, `char`, a typed enum, a raw
 // pointer) is copied into its binder and anything else is borrowed shared (book, "Binding through a
 // reference").
-fn bind_payload_ref(c: &mut C, b: []u8, xt: u64, xty: u64, pty: u64, refmode: u64, bind_mut: u64) {
-    if scalar(&mut c, pty) && (refmode == 0) {
-        value := payload_load(&mut c, xt, xty, pty);
-        bind(&mut c, b, pty, value, bind_mut);
-        return;
-    }
-    at := payload_ref_word(&mut c, xt, xty, pty);
-    n := payload_reference(&mut c, at, xty, pty);
-    bind_payload_address(&mut c, b, xt, pty, refmode, bind_mut, n);
-}
-fn bind_payload_address(c: &mut C, b: []u8, xt: u64, pty: u64, refmode: u64, bind_mut: u64, n: u64) {
-    refty := reference_type(&mut c, pty, refmode);
-    root := place_of(&mut c, xt);
-    target := member_place(&mut c, root, 1, pty);
-    authority := authority_of(&mut c, xt);
-    c.resources.push(Resource {
-        slot: n,
-        ty: refty,
-        flag: 0,
-        base: xt + 1,
-        field: 1,
-        via: 1,
-        place: 0,
-        target: target,
-        authority: authority,
-    });
-    r := borrow_reference(&mut c, n, refty, xt, target, refmode);
-    bind(&mut c, b, r.ty, r.t, bind_mut);
-    return;
-}
 fn subject_evaluated(c: &mut C, tests: u64, xt: u64, xty: u64) {
     if (c.raw != 0) || is_local_slot(&mut c, xt) || contains_borrow(&mut c, xty, 0) {
         return;

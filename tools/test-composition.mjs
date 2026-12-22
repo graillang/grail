@@ -164,7 +164,7 @@ fn main() {
 enum Wrap { A(string), B(u64) }
 fn main() {
     w := Wrap::A("keep".to_string());
-    if .B(n) := w { println(f"{n}"); }
+    if .B(n) := w { println(f"{n}"); return; }
     match w { .A(s) => println(f"{s}"), .B(_) => {} }
 }`, { expect: 'ok', stdout: 'keep' });
     add(T, 'bare_misspelled_variant_refused', `
@@ -676,8 +676,8 @@ fn main() {
     task_scope(|sc| {
         h := sc.spawn(|| { assert(false); 1u64 });
         match h.try_join() {
-            _: TaskFailure => println("caught"),
-            v: u64 => println(f"{v}"),
+            Err(_) => println("caught"),
+            Ok(v) => println(f"{v}"),
         }
     });
 }`, { expect: 'ok', flags: ['--trap-policy=contain'], stdout: 'caught' });

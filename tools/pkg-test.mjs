@@ -425,18 +425,18 @@ const distDir = join(work, 'dist');
   const lib = join(work, 'open-libs', 'modes');
   mkdirs(join(lib, 'src'));
   writeFileSync(join(lib, 'grail.toml'), '[package]\nname = "modes"\nversion = "0.1.0"\n\n[exports]\nmodes = ["Mode", "rank"]\n');
-  writeFileSync(join(lib, 'src/modes.grl'), 'module modes;\n$non_exhaustive pub enum Mode { Fast, Slow }\npub fn rank(m: Mode) -> u64 {\n    match m { Fast => 1, Slow => 2 }\n}\n');
+  writeFileSync(join(lib, 'src/modes.grl'), 'module modes;\n$non_exhaustive pub enum Mode { Fast, Slow }\npub fn rank(m: Mode) -> u64 {\n    match m { .Fast => 1, .Slow => 2 }\n}\n');
   const project = join(work, 'openclient');
   mkdirs(join(project, 'src'));
   writeFileSync(join(project, 'grail.toml'), '[package]\nname = "openclient"\nversion = "0.1.0"\n\n[dependencies]\nmodes = { path = "../open-libs/modes" }\n');
   const src = join(project, 'src/main.grl');
-  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20 }\n}\nfn main() {\n    println(f"{speed(modes::Mode::Fast)}");\n}\n');
+  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { .Fast => 10, .Slow => 20 }\n}\nfn main() {\n    println(f"{speed(modes::Mode::Fast)}");\n}\n');
   run(['update', '--offline'], project);
   for (const flags of [[], ['--no-cache']]) {
     const closed = run(['check', ...flags], project, 1);
     ok(closed.text.includes('`Mode` is `$non_exhaustive` and may gain variants outside its package'), `a client must handle unknown variants: ${closed.text}`);
   }
-  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20, _ => 0 }\n}\nfn main() {\n    println(f"{speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow)}");\n}\n');
+  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { .Fast => 10, .Slow => 20, _ => 0 }\n}\nfn main() {\n    println(f"{speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow)}");\n}\n');
   assert.equal(run(['run'], project).stdout.trim(), '12', 'a client with a `_` arm runs');
   // M5: external generic reflection and Ordinal on `$non_exhaustive` enum are refused.
   writeFileSync(src, 'use modes;\nfn count_v<E>() -> u64 {\n    mut n: u64 = 0;\n    @for _ in variants(E) { n += 1; }\n    return n;\n}\nfn main() { println(f"{count_v<modes::Mode>()}"); }\n');
@@ -446,8 +446,8 @@ const distDir = join(work, 'dist');
   const openOrd = run(['check'], project, 1);
   ok(openOrd.text.includes('is `$non_exhaustive`: `Ordinal`'), `open enum must fail Ordinal: ${openOrd.text}`);
   // Extending the `$non_exhaustive` enum preserves old clients with `_ =>`.
-  writeFileSync(join(lib, 'src/modes.grl'), 'module modes;\n$non_exhaustive pub enum Mode { Fast, Slow, Turbo }\npub fn rank(m: Mode) -> u64 {\n    match m { Fast => 1, Slow => 2, Turbo => 3 }\n}\n');
-  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { Fast => 10, Slow => 20, _ => 0 }\n}\nfn main() {\n    println(f"{speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow)}");\n}\n');
+  writeFileSync(join(lib, 'src/modes.grl'), 'module modes;\n$non_exhaustive pub enum Mode { Fast, Slow, Turbo }\npub fn rank(m: Mode) -> u64 {\n    match m { .Fast => 1, .Slow => 2, .Turbo => 3 }\n}\n');
+  writeFileSync(src, 'use modes;\nfn speed(m: modes::Mode) -> u64 {\n    match m { .Fast => 10, .Slow => 20, _ => 0 }\n}\nfn main() {\n    println(f"{speed(modes::Mode::Fast) + modes::rank(modes::Mode::Slow)}");\n}\n');
   assert.equal(run(['run'], project).stdout.trim(), '12', 'old client still compiles and runs after open enum gains a variant');
   checks++;
 }

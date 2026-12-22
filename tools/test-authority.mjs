@@ -177,14 +177,14 @@ function ok(label, condition, detail) {
   writeFileSync(probePath, `use authority;
 fn is_denied_bytes(r: authority::Error![]u8) -> u64 {
     match r {
-        e: authority::Error => match e { authority::Error::Denied => 1, _ => 0 },
-        []u8 => 0,
+        Err(e) => match e { authority::Error::Denied => 1, _ => 0 },
+        Ok(_) => 0,
     }
 }
 fn is_denied_unit(r: authority::Error!()) -> u64 {
     match r {
-        e: authority::Error => match e { authority::Error::Denied => 1, _ => 0 },
-        () => 0,
+        Err(e) => match e { authority::Error::Denied => 1, _ => 0 },
+        Ok(()) => 0,
     }
 }
 fn main(root: authority::Root) {
@@ -194,8 +194,8 @@ fn main(root: authority::Root) {
     d3 := is_denied_bytes(a.read_file("dir_link/secret.txt"));
     d4 := is_denied_unit(a.remove_file("escape_link"));
     match a.subdir("dir_link") {
-        authority::Error => {},
-        authority::Dir => { assert(false); }
+        Err(_) => {},
+        Ok(_) => { assert(false); }
     }
     linked := root.open_read("root/dir_link").expect("grant");
     d5 := is_denied_bytes(linked.read_file("secret.txt"));
@@ -336,8 +336,8 @@ fn main(root: authority::Root) -> !() {
     checked := dir.read_file("out.txt")?;
     assert(checked.len() == copied);
     mut denied := 0;
-    match dir.open_file("../escape.txt") { _: authority::Error => { denied += 1; }, f: authority::ReadFile => { f.close().ignore(); } }
-    match dir.create_file("../escape.txt") { _: authority::Error => { denied += 1; }, f: authority::WriteFile => { f.close().ignore(); } }
+    match dir.open_file("../escape.txt") { Err(_) => { denied += 1; }, Ok(f) => { f.close().ignore(); } }
+    match dir.create_file("../escape.txt") { Err(_) => { denied += 1; }, Ok(f) => { f.close().ignore(); } }
     clk := root.clock();
     t0 := clk.now();
     wall := clk.unix_seconds();

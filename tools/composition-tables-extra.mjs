@@ -431,19 +431,19 @@ $derive(Eq, Ord, Hash, Clone, Debug) enum En { A, B(u64) }`;
       'fn clobber(depth: u64) -> u64 { mut buf := [0xdeadbeefcafebabe; 16]; if depth == 0 { return buf[0] ^ buf[15]; } return clobber(depth - 1) ^ buf[depth % 16]; }',
     ].join('\n');
     add(T, 'p17_dyn_ret_opt_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> (&a dyn Show)? { Some(x) }\nfn main() { a := A { n: 7 }; o := mk(&a); _ := clobber(10); if Some(d) := o { println(f"{d.val()}"); } }`, { expect: 'ok', stdout: '7' });
-    add(T, 'p17_dyn_ret_res_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Bad!(&a dyn Show) { x }\nfn main() { b := B { k: 3, m: 4 }; r := mk(&b); _ := clobber(10); match r { d: &dyn Show => println(f"{d.val()}"), _: Bad => println("0") } }`, { expect: 'ok', stdout: '34' });
-    add(T, 'p17_dyn_ret_err_any_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> !(&a dyn Show) { x }\nfn main() { a := A { n: 7 }; r := mk(&a); _ := clobber(10); match r { d: &dyn Show => println(f"{d.val()}"), Err(_) => println("0") } }`, { expect: 'ok', stdout: '7' });
+    add(T, 'p17_dyn_ret_res_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Bad!(&a dyn Show) { x }\nfn main() { b := B { k: 3, m: 4 }; r := mk(&b); _ := clobber(10); match r { Ok(d) => println(f"{d.val()}"), Err(_) => println("0") } }`, { expect: 'ok', stdout: '34' });
+    add(T, 'p17_dyn_ret_err_any_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> !(&a dyn Show) { x }\nfn main() { a := A { n: 7 }; r := mk(&a); _ := clobber(10); match r { Ok(d) => println(f"{d.val()}"), Err(_) => println("0") } }`, { expect: 'ok', stdout: '7' });
     add(T, 'p17_dyn_ret_tup_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> (&a dyn Show, &a dyn Show) { (x, y) }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; tp := mk(&a, &b); _ := clobber(10); println(f"{tp.0.val() + tp.1.val()}"); }`, { expect: 'ok', stdout: '41' });
     add(T, 'p17_dyn_ret_struct_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Wrap<a> { Wrap { d: x } }\nfn main() { a := A { n: 7 }; w := mk(&a); _ := clobber(10); println(f"{w.d.val()}"); }`, { expect: 'ok', stdout: '7' });
     add(T, 'p17_dyn_ret_copy_struct_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> CopyWrap<a> { CopyWrap { d: x } }\nfn main() { a := A { n: 7 }; cw := mk(&a); cw2 := cw; _ := clobber(10); println(f"{cw.d.val() + cw2.d.val()}"); }`, { expect: 'ok', stdout: '14' });
     add(T, 'p17_dyn_ret_enum_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Choice<a> { Choice::Hit(x) }\nfn main() { b := B { k: 3, m: 4 }; ch := mk(&b); _ := clobber(10); match ch { Choice::Hit(d) => println(f"{d.val()}"), Choice::Empty => println("0") } }`, { expect: 'ok', stdout: '34' });
-    add(T, 'p17_dyn_ret_nested_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Bad!(((&a dyn Show, u64))?) { Some((x, 42)) }\nfn main() { a := A { n: 7 }; r := mk(&a); _ := clobber(10); match r { o: ((&dyn Show, u64))? => { if Some(p) := o { println(f"{p.0.val() + p.1}"); } }, _: Bad => println("0") } }`, { expect: 'ok', stdout: '49' });
+    add(T, 'p17_dyn_ret_nested_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Bad!(((&a dyn Show, u64))?) { Some((x, 42)) }\nfn main() { a := A { n: 7 }; r := mk(&a); _ := clobber(10); match r { Ok(o) => { if Some(p) := o { println(f"{p.0.val() + p.1}"); } }, Err(_) => println("0") } }`, { expect: 'ok', stdout: '49' });
     add(T, 'p17_dyn_ret_vec_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> []&a dyn Show { mut v := []&a dyn Show(); v.push(x); v.push(y); v }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; v := mk(&a, &b); _ := clobber(10); println(f"{v[0].val() + v[1].val()}"); }`, { expect: 'ok', stdout: '41' });
     add(T, 'p17_dyn_ret_arr_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> [2]&a dyn Show { [x, y] }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; ar := mk(&a, &b); _ := clobber(10); println(f"{ar[0].val() + ar[1].val()}"); }`, { expect: 'ok', stdout: '41' });
     add(T, 'p17_dyn_ret_map_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show, y: &a dyn Show) -> [string: &a dyn Show] { mut m := [string: &a dyn Show](); m.insert("a".to_string(), x); m.insert("b".to_string(), y); m }\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; m := mk(&a, &b); _ := clobber(10); if Some(d) := m.get("b") { println(f"{d.val()}"); } }`, { expect: 'ok', stdout: '34' });
     add(T, 'p17_dyn_ret_closure_clobber', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Box<Fn<a>() -> u64> { Box::new([copy x] || x.val()) }\nfn main() { b := B { k: 3, m: 4 }; f := mk(&b); _ := clobber(10); println(f"{f()}"); }`, { expect: 'ok', stdout: '34' });
     add(T, 'p17_dyn_ret_mut_opt_clobber', `${dynPre}\nfn mk<a>(x: &a mut dyn MutShow) -> (&a mut dyn MutShow)? { Some(x) }\nfn main() { mut a := A { n: 10 }; o := mk(&mut a); _ := clobber(10); if Some(d) := o { println(f"{d.bump(5)}"); } }`, { expect: 'ok', stdout: '15' });
-    add(T, 'p17_dyn_ret_mut_res_clobber', `${dynPre}\nfn mk<a>(x: &a mut dyn MutShow) -> Bad!(&a mut dyn MutShow) { x }\nfn main() { mut a := A { n: 10 }; r := mk(&mut a); _ := clobber(10); match r { d: &mut dyn MutShow => println(f"{d.bump(7)}"), _: Bad => println("0") } }`, { expect: 'ok', stdout: '17' });
+    add(T, 'p17_dyn_ret_mut_res_clobber', `${dynPre}\nfn mk<a>(x: &a mut dyn MutShow) -> Bad!(&a mut dyn MutShow) { x }\nfn main() { mut a := A { n: 10 }; r := mk(&mut a); _ := clobber(10); match r { Ok(d) => println(f"{d.bump(7)}"), Err(_) => println("0") } }`, { expect: 'ok', stdout: '17' });
     add(T, 'p17_dyn_copy_reassign_independent', `${dynPre}\nfn main() { a := A { n: 7 }; b := B { k: 3, m: 4 }; mut d1: &dyn Show = &a; d2 := d1; d1 = &b; _ := clobber(10); println(f"{d2.val()},{d1.val()}"); }`, { expect: 'ok', stdout: '7,34' });
     add(T, 'p17_dyn_writeback_cycle_release', `${dynPre}\nfn mk<a>(x: &a dyn Show) -> Pair<a> { Pair { d1: x, d2: x } }\nfn set_p<a>(p: &mut Pair<a>, x: &a dyn Show) { p.d1 = x; p.d2 = x; }\nfn main() { a := A { n: 7 }; mut b := B { k: 3, m: 4 }; { mut p := mk(&a); _ := p.d1.val(); _ := p.d2.val(); set_p(&mut p, &b); _ := clobber(10); assert(p.d1.val() == 34); assert(p.d2.val() == 34); } b.k = 9; println(f"{b.k}"); }`, { expect: 'ok', stdout: '9' });
     add(T, 'p17_dyn_escape_opt_refused', `${dynPre}\nfn mk() -> (&dyn Show)? { a := A { n: 1 }; Some(&a) }\nfn main() { _ := mk(); }`, { expect: 'refused', reason: 'returning &dyn Show to local inside Option must be refused' });
@@ -546,23 +546,23 @@ fn main() { r := task_scope(|s| -> u64 { a := mk(); b := mk(); h := s.spawn([mov
     add(T, 'fs_read_dir_returns_err', `use fs;
 fn main() {
     match fs::read("/tmp") {
-        _: []u8 => println("BUG_EMPTY"),
-        _: fs::Error => println("err"),
+        Ok(_) => println("BUG_EMPTY"),
+        Err(_) => println("err"),
     }
 }`, { expect: 'ok', stdout: 'err' });
     add(T, 'fs_read_proc_mem_returns_err', `use fs;
 fn main() {
     match fs::read("/proc/self/mem") {
-        _: []u8 => println("BUG_EMPTY"),
-        _: fs::Error => println("err"),
+        Ok(_) => println("BUG_EMPTY"),
+        Err(_) => println("err"),
     }
 }`, { expect: 'ok', stdout: 'err' });
     add(T, 'fs_file_read_dir_returns_err', `use fs;
 fn main() {
     mut f := fs::open("/tmp").expect("open");
     match f.read(16) {
-        _: []u8 => println("BUG_EMPTY"),
-        _: fs::Error => println("err"),
+        Ok(_) => println("BUG_EMPTY"),
+        Err(_) => println("err"),
     }
     f.close().ignore();
 }`, { expect: 'ok', stdout: 'err' });
@@ -570,8 +570,8 @@ fn main() {
 fn main() {
     mut f := fs::open("/tmp").expect("open");
     match f.read_all() {
-        _: []u8 => println("BUG_EMPTY"),
-        _: fs::Error => println("err"),
+        Ok(_) => println("BUG_EMPTY"),
+        Err(_) => println("err"),
     }
     f.close().ignore();
 }`, { expect: 'ok', stdout: 'err' });
@@ -580,13 +580,13 @@ use io;
 fn main() {
     mut f := fs::open("/dev/null").expect("open");
     match f.write("hi") {
-        e: fs::Error => {
+        Err(e) => {
             match e.kind {
-                Other(c) => { assert(c == 9); println("ebadf"); },
+                .Other(c) => { assert(c == 9); println("ebadf"); },
                 _ => println("BUG_WRONG_KIND"),
             }
         },
-        _ => println("BUG_OK"),
+        Ok(_) => println("BUG_OK"),
     }
     f.close().ignore();
 }`, { expect: 'ok', stdout: 'ebadf' });
@@ -596,8 +596,8 @@ fn main() {
     task_scope(|s| {
         h := s.spawn(|| {
             match fs::read("/tmp") {
-                _: []u8 => { assert(false); },
-                _: fs::Error => {},
+                Ok(_) => { assert(false); },
+                Err(_) => {},
             }
             mut z := fs::open("/dev/null").expect("open");
             b := z.read(8).expect("eof");
@@ -614,13 +614,13 @@ fn main() {
 fn main(root: authority::Root) {
     d := root.open_read("/tmp").expect("open_read");
     match d.read_file(".") {
-        _: []u8 => { assert(false); },
-        _: authority::Error => {},
+        Ok(_) => { assert(false); },
+        Err(_) => {},
     }
     mut rf := d.open_file(".").expect("open_file");
     match rf.read(16) {
-        _: []u8 => { assert(false); },
-        _: authority::Error => {},
+        Ok(_) => { assert(false); },
+        Err(_) => {},
     }
     rf.close().ignore();
     root.stdout().writeln("err").expect("stdout");
@@ -950,8 +950,8 @@ $derive(Error) struct Bad2 { m: u64 = 0 }
 fn mk() -> Bad!(Bad2!u8) { Ok(Err(Bad2 { m: 9 })) }
 fn main() {
     match mk().expect("e1") {
-        e: Bad2 => { println(f"{e.m}"); },
-        _: u8 => { assert(false); },
+        Err(e) => { println(f"{e.m}"); },
+        Ok(_) => { assert(false); },
     }
 }`, { expect: 'ok', stdout: '9' });
     add(T, 'nw_extra_dot_variant_in_res_opt', `$derive(Error) struct Bad { n: u64 = 0 }
@@ -959,7 +959,7 @@ enum Color { Red, Blue }
 fn mk() -> Bad!(Color?) { Some(.Red) }
 fn main() {
     if Some(c) := mk().expect("e") {
-        match c { Red => { println("7"); }, Blue => { assert(false); } }
+        match c { .Red => { println("7"); }, .Blue => { assert(false); } }
     }
 }`, { expect: 'ok', stdout: '7' });
     add(T, 'nw_extra_generic_struct_in_res_opt', `$derive(Error) struct Bad { n: u64 = 0 }

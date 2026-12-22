@@ -203,8 +203,16 @@ def find_matching(toks, ci, pos_in_ci, open_ch, close_ch):
 def is_upper_variant_name(name: str) -> bool:
     if not name or not name[0].isupper() or name in BARE_CONSTRUCTORS:
         return False
-    # Exclude ALL_CAPS constants (e.g. MODE_FOO, MAX_LEN, OK, IO_ERR) — require at least one lowercase char
-    return any(ch.islower() for ch in name)
+    if "_" in name and name.upper() == name:
+        return False
+    # PascalCase (has lowercase), single-letter variant (A/B/C), or short tag with digit (V4/V6)
+    if any(ch.islower() for ch in name):
+        return True
+    if len(name) == 1:
+        return True
+    if any(ch.isdigit() for ch in name) and "_" not in name:
+        return True
+    return False
 
 
 def score_err_arm(bind_name: str, ty_text: str) -> int:
@@ -486,6 +494,11 @@ def migrate_source(src: str, filename: str = "<input>"):
 
 def self_test():
     cases = [
+        (
+            "s3_short_variants",
+            "fn f(ip: Ip) -> u64 { match ip { V4(a) => 4, V6(_) => 6 } }\nfn g(e: E) -> u64 { match e { A => 1, B(x) => x } }\n",
+            "fn f(ip: Ip) -> u64 { match ip { .V4(a) => 4, .V6(_) => 6 } }\nfn g(e: E) -> u64 { match e { .A => 1, .B(x) => x } }\n",
+        ),
         (
             "s3_basic_and_or",
             'match c {\n    Red | Green => 1,\n    Blue(x) => x,\n    Color::Yellow => 2,\n    .Cyan => 3,\n    Some(v) => v,\n    None => 0,\n    _ => 9,\n}\n',

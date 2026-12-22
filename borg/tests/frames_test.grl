@@ -208,8 +208,8 @@ fn events_of<a>(scenario: &a borg_json::Json) -> []borg_events::Event {
                 match borg_json::array_item(&list, index) {
                     Some(item) => {
                         match borg_events::decode(&item) {
-                            event: borg_events::Event => { out.push(event); },
-                            _failure: borg_events::EventError => { }
+                            Ok(event) => { out.push(event); },
+                            Err(_failure) => { }
                         }
                     },
                     None => { }
@@ -321,12 +321,12 @@ fn show_frames<a>(name: &a [u8], bytes: &a [u8]) {
     mut index := 0.u64();
     while true {
         match borg_frames::next(&mut whole) {
-            Frame(value) => {
+            .Frame(value) => {
                 frame_line("frame", name, index, &value);
                 index = index + 1;
             },
-            Pending => { return; },
-            Refused(_answer) => { return; }
+            .Pending => { return; },
+            .Refused(_answer) => { return; }
         }
     }
 }
@@ -345,12 +345,12 @@ fn show_split<a>(name: &a [u8], bytes: &a [u8]) {
         mut more := !stopped;
         while more {
             match borg_frames::next(&mut slow) {
-                Frame(value) => {
+                .Frame(value) => {
                     frame_line("split", name, index, &value);
                     index = index + 1;
                 },
-                Pending => { more = false; },
-                Refused(_answer) => { more = false; stopped = true; }
+                .Pending => { more = false; },
+                .Refused(_answer) => { more = false; stopped = true; }
             }
         }
     }
@@ -365,8 +365,8 @@ fn show_capture<a>(name: &a [u8], events: &a [borg_events::Event]) {
     mut result := "-".to_string();
     stream := borg_events::decode_stream(&bytes);
     match borg_replay::replay_stream(&stream) {
-        state: borg_replay::State => { result = borg_replay::checksum_text(&state); },
-        refusal: borg_replay::Refusal => {
+        Ok(state) => { result = borg_replay::checksum_text(&state); },
+        Err(refusal) => {
             result = f"{borg_replay::refusal_reason(&refusal)}/{borg_replay::refusal_at(&refusal)}";
         }
     }
@@ -385,9 +385,9 @@ fn header_case<a>(label: &a [u8], bytes: &a [u8]) {
     mut state := borg_frames::transport();
     borg_frames::feed(&mut state, bytes);
     match borg_frames::next(&mut state) {
-        Frame(value) => { frame_line("frame", label, 0, &value); },
-        Pending => { note_line(label); },
-        Refused(answer) => { refused_line("header", &answer); }
+        .Frame(value) => { frame_line("frame", label, 0, &value); },
+        .Pending => { note_line(label); },
+        .Refused(answer) => { refused_line("header", &answer); }
     }
 }
 
@@ -397,14 +397,14 @@ fn event_case<a>(label: &a [u8], bytes: &a [u8]) {
     mut state := borg_frames::transport();
     borg_frames::feed(&mut state, bytes);
     match borg_frames::next(&mut state) {
-        Frame(value) => {
+        .Frame(value) => {
             match borg_frames::event_of(&value) {
-                _event: borg_events::Event => { note_line(label); },
-                failure: borg_frames::Refusal => { refused_line("event", &failure); }
+                Ok(_event) => { note_line(label); },
+                Err(failure) => { refused_line("event", &failure); }
             }
         },
-        Pending => { note_line(label); },
-        Refused(answer) => { refused_line("header", &answer); }
+        .Pending => { note_line(label); },
+        .Refused(answer) => { refused_line("header", &answer); }
     }
     stream := borg_events::decode_stream(bytes);
     code_line(label, borg_events::stream_status(&stream));
@@ -417,9 +417,9 @@ fn stream_case<a>(label: &a [u8], bytes: &a [u8]) {
     mut stopped := false;
     while true {
         match borg_frames::next(&mut state) {
-            Frame(_value) => { },
-            Pending => { break; },
-            Refused(answer) => {
+            .Frame(_value) => { },
+            .Pending => { break; },
+            .Refused(answer) => {
                 refused_line("stream", &answer);
                 stopped = true;
                 break;
@@ -459,14 +459,14 @@ fn show_refusals<a>(events: &a [borg_events::Event]) {
     mut first := borg_frames::transport();
     borg_frames::feed(&mut first, &bytes);
     match borg_frames::next(&mut first) {
-        Frame(value) => {
+        .Frame(value) => {
             clipped_frame := clipped(&value);
             event_case("truncated-event", &clipped_frame);
             padded_frame := padded(&value, 0);
             event_case("trailing-bytes", &padded_frame);
         },
-        Pending => { },
-        Refused(_answer) => { }
+        .Pending => { },
+        .Refused(_answer) => { }
     }
 
     // A presence byte that is neither 0 nor 1.
@@ -485,33 +485,33 @@ fn show_refusals<a>(events: &a [borg_events::Event]) {
     mut answer := borg_frames::transport();
     borg_frames::feed(&mut answer, &broken);
     match borg_frames::next(&mut answer) {
-        Frame(value) => {
+        .Frame(value) => {
             match borg_frames::reply_of(&value) {
-                _reply_value: borg_frames::Reply => { note_line("bad-reply"); },
-                failure: borg_frames::Refusal => { refused_line("reply", &failure); }
+                Ok(_reply_value) => { note_line("bad-reply"); },
+                Err(failure) => { refused_line("reply", &failure); }
             }
         },
-        Pending => { },
-        Refused(value) => { refused_line("reply", &value); }
+        .Pending => { },
+        .Refused(value) => { refused_line("reply", &value); }
     }
 
     // An event frame before any handshake.
     mut fresh := borg_frames::transport();
     borg_frames::feed(&mut fresh, &bytes);
     match borg_frames::next(&mut fresh) {
-        Frame(value) => {
+        .Frame(value) => {
             match borg_frames::event_of(&value) {
-                event: borg_events::Event => {
+                Ok(event) => {
                     match borg_frames::admit(&mut fresh, &event) {
                         Some(refusal) => { refused_line("handshake", &refusal); },
                         None => { note_line("not-handshaken"); }
                     }
                 },
-                _failure: borg_frames::Refusal => { }
+                Err(_failure) => { }
             }
         },
-        Pending => { },
-        Refused(_value) => { }
+        .Pending => { },
+        .Refused(_value) => { }
     }
 
     // An event for a session the handshake did not name.
@@ -520,36 +520,36 @@ fn show_refusals<a>(events: &a [borg_events::Event]) {
     borg_frames::feed(&mut foreign, &opening);
     mut agreed := false;
     match borg_frames::next(&mut foreign) {
-        Frame(value) => {
+        .Frame(value) => {
             match borg_frames::hello_of(&value) {
-                parsed: borg_frames::Hello => {
+                Ok(parsed) => {
                     match borg_frames::accept_hello(&mut foreign, &parsed) {
                         Some(_refusal) => { },
                         None => { agreed = true; }
                     }
                 },
-                _failure: borg_frames::Refusal => { }
+                Err(_failure) => { }
             }
         },
-        Pending => { },
-        Refused(_value) => { }
+        .Pending => { },
+        .Refused(_value) => { }
     }
     assert(agreed);
     borg_frames::feed(&mut foreign, &bytes);
     match borg_frames::next(&mut foreign) {
-        Frame(value) => {
+        .Frame(value) => {
             match borg_frames::event_of(&value) {
-                event: borg_events::Event => {
+                Ok(event) => {
                     match borg_frames::admit(&mut foreign, &event) {
                         Some(refusal) => { refused_line("session", &refusal); },
                         None => { note_line("session-mismatch"); }
                     }
                 },
-                _failure: borg_frames::Refusal => { }
+                Err(_failure) => { }
             }
         },
-        Pending => { },
-        Refused(_value) => { }
+        .Pending => { },
+        .Refused(_value) => { }
     }
 
     // A version the daemon does not speak, naming both.
@@ -557,19 +557,19 @@ fn show_refusals<a>(events: &a [borg_events::Event]) {
     older := borg_frames::hello(2, "s1");
     borg_frames::feed(&mut dated, &older);
     match borg_frames::next(&mut dated) {
-        Frame(value) => {
+        .Frame(value) => {
             match borg_frames::hello_of(&value) {
-                parsed: borg_frames::Hello => {
+                Ok(parsed) => {
                     match borg_frames::accept_hello(&mut dated, &parsed) {
                         Some(refusal) => { refused_line("version", &refusal); },
                         None => { note_line("version-mismatch"); }
                     }
                 },
-                _failure: borg_frames::Refusal => { }
+                Err(_failure) => { }
             }
         },
-        Pending => { },
-        Refused(_value) => { }
+        .Pending => { },
+        .Refused(_value) => { }
     }
 
     // A frame that decodes and then cannot be applied: the fold's own index and reason, carried.
@@ -579,26 +579,26 @@ fn show_refusals<a>(events: &a [borg_events::Event]) {
     borg_frames::feed(&mut state, &bytes);
     while true {
         match borg_frames::next(&mut state) {
-            Frame(value) => {
+            .Frame(value) => {
                 match borg_frames::event_of(&value) {
-                    event: borg_events::Event => {
+                    Ok(event) => {
                         match borg_replay::apply(&folded, &event, step) {
-                            next: borg_replay::State => {
+                            Ok(next) => {
                                 folded = next;
                                 step = step + 1;
                             },
-                            refusal: borg_replay::Refusal => {
+                            Err(refusal) => {
                                 stopped := borg_frames::refused_fold(&refusal);
                                 refused_line("fold", &stopped);
                                 return;
                             }
                         }
                     },
-                    _failure: borg_frames::Refusal => { }
+                    Err(_failure) => { }
                 }
             },
-            Pending => { return; },
-            Refused(_value) => { return; }
+            .Pending => { return; },
+            .Refused(_value) => { return; }
         }
     }
 }
@@ -644,8 +644,8 @@ fn loopback<a, b>(grants: &a authority::Net, name: &b [u8], scenario: &a borg_js
     said := borg_client::reply_line(&answer);
     mut heard := "-".to_string();
     match borg_client::resume(&client, &session) {
-        reply: borg_frames::Reply => { heard = borg_client::reply_line(&reply); },
-        refusal: borg_frames::Refusal => { heard = borg_client::refusal_line(&refusal); }
+        Ok(reply) => { heard = borg_client::reply_line(&reply); },
+        Err(refusal) => { heard = borg_client::refusal_line(&refusal); }
     }
     loopback_line(name, &heard);
     assert(same(&heard, &said));
@@ -665,8 +665,8 @@ fn socket_short_read<a>(grants: &a authority::Net) {
     peer.write(&cut).expect("write");
     peer.close().expect("close");
     match borg_client::resume(&client, "s1") {
-        _reply: borg_frames::Reply => { note_line("socket"); },
-        refusal: borg_frames::Refusal => {
+        Ok(_reply) => { note_line("socket"); },
+        Err(refusal) => {
             line := borg_client::refusal_line(&refusal);
             loopback_line("socket", &line);
         }
@@ -728,8 +728,8 @@ fn main(root: authority::Root) -> u64 {
         name := basename(&path);
         data := fs::read(&path).expect("read succeeds");
         match borg_json::parse(&data) {
-            scenario: borg_json::Json => { run_case(&grants, &scenario, &name); },
-            _failure: borg_json::ParseError => {
+            Ok(scenario) => { run_case(&grants, &scenario, &name); },
+            Err(_failure) => {
                 mut out := []u8();
                 word(&mut out, "case");
                 word(&mut out, &name);
