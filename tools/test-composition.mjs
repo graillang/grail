@@ -167,6 +167,57 @@ fn main() {
     if .B(n) := w { println(f"{n}"); return; }
     match w { .A(s) => println(f"{s}"), .B(_) => {} }
 }`, { expect: 'ok', stdout: 'keep' });
+    add(T, 'miss_preserves_owner_else', `
+enum Wrap { A(string), B(u64) }
+fn main() {
+    w := Wrap::A("keep".to_string());
+    if .B(n) := w { println(f"{n}"); } else { match w { .A(s) => println(f"{s}"), .B(_) => {} } }
+}`, { expect: 'ok', stdout: 'keep' });
+    // S16: slice patterns, open ranges, and `as` bindings
+    add(T, 's16_slice_first_rest', `
+fn head_sum(xs: &[u64]) -> u64 {
+    match xs { [] => 0, [first, ..rest] => first + rest.len() }
+}
+fn main() { v := []u64[10, 20, 30]; println(f"{head_sum(&v)}"); }`, { expect: 'ok', stdout: '12' });
+    add(T, 's16_slice_init_last', `
+fn tail_sum(xs: &[u64]) -> u64 {
+    match xs { [] => 0, [..init, last] => init.len() * 10 + last }
+}
+fn main() { v := []u64[1, 2, 7]; println(f"{tail_sum(&v)}"); }`, { expect: 'ok', stdout: '27' });
+    add(T, 's16_slice_exact_empty_mid', `
+fn describe(xs: &[u64]) -> u64 {
+    match xs {
+        [] => 0,
+        [only] => only,
+        [first, ..mid, last] => first + mid.len() * 10 + last,
+    }
+}
+fn main() {
+    a := []u64(); b := []u64[5]; c := []u64[1, 9, 9, 2];
+    println(f"{describe(&a)}:{describe(&b)}:{describe(&c)}");
+}`, { expect: 'ok', stdout: '0:5:23' });
+    add(T, 's16_open_range_exhaustive', `
+fn sign(x: i64) -> u64 {
+    match x { ..0 => 1, 0 => 2, 1.. => 3 }
+}
+fn main() { println(f"{sign(-5)}{sign(0)}{sign(9)}"); }`, { expect: 'ok', stdout: '123' });
+    add(T, 's16_as_binding_copy', `
+fn main() {
+    o: u64? = Some(7);
+    r := match o { Some(n) as whole => n + (whole ?? 0), None => 0 };
+    println(f"{r}");
+}`, { expect: 'ok', stdout: '14' });
+    add(T, 's16_as_binding_owned_refused', `
+fn main() {
+    o := Some("hi".to_string());
+    match o { Some(s) as whole => { println(s); _ := whole; }, None => {} }
+}`, { expect: 'refused', reason: 'S16: `as` binding on a non-Copy value cannot also move inner payloads' });
+    add(T, 's16_non_exhaustive_slice_empty', `
+fn f(xs: &[u64]) -> u64 { match xs { [a, ..] => a } }
+fn main() { v := []u64[1]; println(f"{f(&v)}"); }`, { expect: 'refused', reason: 'S16: slice match missing [] must fail exhaustiveness' });
+    add(T, 's16_non_exhaustive_slice_len1', `
+fn f(xs: &[u64]) -> u64 { match xs { [] => 0, [a, .., b] => a + b } }
+fn main() { v := []u64[1]; println(f"{f(&v)}"); }`, { expect: 'refused', reason: 'S16: slice match missing [_] must fail exhaustiveness' });
     add(T, 'bare_misspelled_variant_refused', `
 $copy enum Color { Red, Green }
 fn main() {
