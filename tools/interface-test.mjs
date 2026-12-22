@@ -882,7 +882,7 @@ function proveCorpus() {
       files = [input, ...modules];
     }
     files = [...files, runtime, platform];
-    const extra = test.flags ?? [];
+    const extra = [...(test.noRoots ? [] : ['--module-root', join(root, 'lib')]), ...(test.flags ?? [])];
     if (test.reject) proveRejected(test.name, files, directory, extra);
     // A case whose verdict is a wall-clock measurement (`timing`) proves nothing about interfaces when
     // it runs on a loaded machine, so its builds are compared but not run.
