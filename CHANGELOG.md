@@ -1,6 +1,7 @@
 ## Unreleased
 
 - **Design-Completion Phase 1 (defects)**:
+  - **Memory safety (P0)**: Fixed `same_type` in `compiler/native.grl` to compare `TY_CONST_VAL` (`31`), `TY_HANDLE` (`23`), `TY_PROOF` (`15`), `TY_CPTR` (`26`, with safe `CMutPtr -> CPtr` widening in `require_store_type`), and `TY_ATOMIC` (`11`), and updated `spell_type` to render const-generic values and `CPtr`/`CMutPtr` cleanly. Mismatched const-generic sizes (`V<2>` vs `V<9>`, `E<2>` vs `E<9>`, generic unification, impl selection, closures, interfaces, and cross-module `.iface` signatures/caches) are now rejected with clear `expected V<9>, found V<2>` errors.
   - Fixed cross-module `.proved` effect resolution in `fx_lookup` (`compiler/native.grl`): proved calls to refined/contract functions across modules now fall back from `<sym>.proved` to the imported `.iface` summary on `<sym>` (whose `fx_entry_panic` bit is already exempted on proved edges), restoring `$no_alloc` / `$no_block` / `$no_panic` calls to `clamp` and all cross-module contract functions.
   - Fixed `pattern_bind_ahead` in `compiler/native.grl` to track nested `if`/`else` expression pairs (`if_depth`) instead of only checking the first RHS token, fixing local bindings whose RHS contains an `if ... else` expression (`n := a + if c { 0 } else { 1 };`) being mis-parsed as `Pat := expr else` while preserving bare `Pat := if ... else ... else { ... };` guards.
 
