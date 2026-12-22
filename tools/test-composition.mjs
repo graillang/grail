@@ -393,6 +393,28 @@ fn main() { b := Bad {}; println(f"{b.step(1)}"); }`, { expect: 'refused', reaso
 struct S {}
 impl S { fn go<no_alloc>(&self) -> u64 { 1 } }
 fn main() { s := S {}; println(f"{s.go()}"); }`, { expect: 'refused', reason: 'S12: unused lifetime and effect-named lifetime parameter must be refused' });
+    // P1.2 regressions: cross-module .proved effect summary resolution for every contract function
+    add(T, 'p1_cross_module_proved_pure_ok', `use cmod;
+$no_alloc $no_block $no_panic fn f(n: u64) -> u64 { cmod::pick_mid(n, 2, 8) }
+fn main() { println(f"{f(1)},{f(5)},{f(9)}"); }`, {
+      expect: 'ok',
+      stdout: '2,5,8',
+      extraFiles: { 'cmod.grl': 'module cmod;\n$no_alloc $no_block pub fn pick_mid(x: u64, lo: u64, hi: u64) -> u64 requires lo <= hi { if x < lo { return lo; } if x > hi { return hi; } x }\n' },
+    });
+    add(T, 'p1_cross_module_unproved_panic_refused', `use cmod;
+$no_panic fn f(n: u64, lo: u64, hi: u64) -> u64 { cmod::pick_mid(n, lo, hi) }
+fn main() { println(f"{f(5, 2, 8)}"); }`, {
+      expect: 'refused',
+      reason: 'unproved call to refined cross-module fn may fail entry check in $no_panic',
+      extraFiles: { 'cmod.grl': 'module cmod;\n$no_alloc $no_block pub fn pick_mid(x: u64, lo: u64, hi: u64) -> u64 requires lo <= hi { if x < lo { return lo; } if x > hi { return hi; } x }\n' },
+    });
+    add(T, 'p1_cross_module_proved_panicking_body_refused', `use cmod;
+$no_panic fn f() -> u64 { cmod::bad_body(5) }
+fn main() { println(f"{f()}"); }`, {
+      expect: 'refused',
+      reason: 'proved call to cross-module contract fn whose body still panics must be refused in $no_panic',
+      extraFiles: { 'cmod.grl': 'module cmod;\npub fn bad_body(x: u64) -> u64 requires x > 0 { assert(x > 10); x }\n' },
+    });
   }
 
   // -------------------------------------------------------------------------

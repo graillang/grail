@@ -1,6 +1,7 @@
 ## Unreleased
 
 - **Design-Completion Phase 1 (defects)**:
+  - Fixed cross-module `.proved` effect resolution in `fx_lookup` (`compiler/native.grl`): proved calls to refined/contract functions across modules now fall back from `<sym>.proved` to the imported `.iface` summary on `<sym>` (whose `fx_entry_panic` bit is already exempted on proved edges), restoring `$no_alloc` / `$no_block` / `$no_panic` calls to `clamp` and all cross-module contract functions.
   - Fixed `pattern_bind_ahead` in `compiler/native.grl` to track nested `if`/`else` expression pairs (`if_depth`) instead of only checking the first RHS token, fixing local bindings whose RHS contains an `if ... else` expression (`n := a + if c { 0 } else { 1 };`) being mis-parsed as `Pat := expr else` while preserving bare `Pat := if ... else ... else { ... };` guards.
 
 - **P6 — 3-target bootstrap reseed (`x86_64`, `aarch64`, `riscv64`) & final contract restoration**:
