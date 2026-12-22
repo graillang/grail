@@ -14,7 +14,7 @@ editor that reads TextMate grammars):
 ## What is highlighted
 
 Declarations and their names (`fn`, `struct`, `enum`, `error`, `interface`, `impl`, `handle`,
-`distinct`, `type`, `module`, `use … as …`, `const`, `static`, `extern`), `pub`, `pub(crate)` and
+`distinct`, `type`, `module`, `use … as …`, `const`, `static`, `extern`), `pub`, `pub(package)` and
 `mut`, the control keywords (`if`, `else`, `while`, `loop`, `for`, `in`, `match`, `return`,
 `break`, `continue`, `unsafe`, `defer`, `errdefer`, `comptime`), the contract keywords (`requires`,
 `ensures`, `where`), `self` and `Self`, `true` and `false`, the built-in types (`u8`..`u64`,

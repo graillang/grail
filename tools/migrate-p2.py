@@ -985,6 +985,12 @@ def is_type_position_caret(toks: List[Tok], caret_idx: int) -> bool:
             return True
         if nt.text in ("$", "*"):
             return True
+        if nt.text == "(":
+            in1 = next_sig(toks, nxt + 1)
+            if in1 < n and toks[in1].text == "^":
+                in2 = next_sig(toks, in1 + 1)
+                if in2 < n and (toks[in2].text in ("dyn", "Fn", "FnMut", "FnOnce", "fn", "cfn", "extern", "$", "*", "[") or (toks[in2].kind == "IDENT" and toks[in2].text[0].isupper())):
+                    return True
         if nt.text == "[" and next_sig(toks, nxt + 1) < n:
             rb = find_matching(toks, nxt, "[", "]")
             if rb != -1:
@@ -1120,7 +1126,7 @@ def is_type_position_caret(toks: List[Tok], caret_idx: int) -> bool:
                     if bp >= 0 and toks[bp].kind == "IDENT" and toks[bp].text in CALLABLE_HEADS:
                         return True
                     # Check if tuple return type `-> (^T, U)`
-                    if bp >= 0 and toks[bp].text in ("->", ":", "as"):
+                    if bp >= 0 and toks[bp].text in ("->", ":", "as", "^"):
                         return True
                     return False
                 dp -= 1
@@ -1968,6 +1974,52 @@ def migrate_fstring_tok(fstr: str, compiler_mode: bool) -> str:
     return "".join(out)
 
 
+def pass_s21(toks: List[Tok]) -> List[Tok]:
+    """S21: cfn(..) -> extern "C" fn(..), pub(crate) -> pub(package), error!T -> !T."""
+    n = len(toks)
+    out: List[Tok] = []
+    i = 0
+    while i < n:
+        t = toks[i]
+        # pub(crate) -> pub(package)
+        if t.kind == "IDENT" and t.text == "pub":
+            lp = next_sig(toks, i + 1)
+            if lp < n and toks[lp].text == "(":
+                cr = next_sig(toks, lp + 1)
+                if cr < n and toks[cr].kind == "IDENT" and toks[cr].text == "crate":
+                    rp = next_sig(toks, cr + 1)
+                    if rp < n and toks[rp].text == ")":
+                        for k in range(i, rp + 1):
+                            if k == cr:
+                                out.append(Tok("IDENT", "package"))
+                            else:
+                                out.append(toks[k])
+                        i = rp + 1
+                        continue
+        # cfn( / cfn< -> extern "C" fn( / extern "C" fn<
+        if t.kind == "IDENT" and t.text == "cfn":
+            nxt = next_sig(toks, i + 1)
+            if nxt < n and toks[nxt].text in ("(", "<"):
+                out.append(Tok("IDENT", "extern"))
+                out.append(Tok("WS", " "))
+                out.append(Tok("STR", '"C"'))
+                out.append(Tok("WS", " "))
+                out.append(Tok("IDENT", "fn"))
+                i += 1
+                continue
+        # error!T -> !T (literal `error` directly before `!` token, not `!=`)
+        if t.kind == "IDENT" and t.text == "error":
+            prev = prev_sig(toks, i - 1)
+            nxt = next_sig(toks, i + 1)
+            if nxt < n and toks[nxt].text == "!" and (prev < 0 or toks[prev].text not in (".", "::")):
+                # Drop `error` and any whitespace directly between `error` and `!`
+                i = nxt
+                continue
+        out.append(t)
+        i += 1
+    return out
+
+
 def migrate_source(src: str, compiler_mode: bool = False, skip_s5: bool = False) -> str:
     toks = tokenize(src)
     for t in toks:
@@ -1982,6 +2034,7 @@ def migrate_source(src: str, compiler_mode: bool = False, skip_s5: bool = False)
     toks = pass_s7_copy_text(toks)
     toks, used_mem = pass_s10_replace(toks, compiler_mode)
     toks = pass_s11_pow(toks)
+    toks = pass_s21(toks)
     if not skip_s5:
         toks = pass_s5_print_fmt(toks)
     out = detok(toks)

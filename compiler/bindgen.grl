@@ -223,7 +223,6 @@ fn bg_keyword(name: &[u8]) -> bool {
         || bg_eq(name, "bool")
         || bg_eq(name, "char")
         || bg_eq(name, "string")
-        || bg_eq(name, "cfn")
         || bg_eq(name, "CStr")
         || bg_eq(name, "CPtr")
         || bg_eq(name, "CMutPtr");
@@ -3480,9 +3479,9 @@ fn bg_spell(c: &mut Ctx, ty: u64) -> []u8 {
     }
     if kind == 6 {
         if c.types[ty].variadic != 0 {
-            bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "variadic C callback has no cfn spelling");
+            bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "variadic C callback has no extern \"C\" fn spelling");
         }
-        mut out := "cfn(".bytes().to_vec();
+        mut out := "extern \"C\" fn(".bytes().to_vec();
         for i in c.types[ty].params.len() {
             if 0 < i {
                 out = bg_cat(out, ", ");
@@ -3503,7 +3502,7 @@ fn bg_spell(c: &mut Ctx, ty: u64) -> []u8 {
 // a function-pointer member, which a Grail record field cannot hold as a `cfn`.
 fn bg_spell_field(c: &mut Ctx, ty: u64, count: u64) -> []u8 {
     mut inner := bg_spell(&mut c, ty);
-    if bg_starts(inner, "cfn(") {
+    if bg_starts(inner, "extern \"C\" fn(") {
         inner = "CMutPtr".bytes().to_vec();
     }
     if count > 1 {
@@ -3644,6 +3643,22 @@ fn bg_emit_records(c: &mut Ctx) {
 }
 // The byte array standing in for a union has its alignment but not its ABI register
 // classification. Passing such a record, even indirectly nested, would be a guess.
+fn bg_returnable(c: &mut Ctx, ty: u64) -> bool {
+    if c.types[ty].kind != 3 {
+        return true;
+    }
+    r := c.types[ty].rec;
+    if c.recs[r].complete == 0 || c.recs[r].unioned != 0 || c.recs[r].name.len() == 0 {
+        return false;
+    }
+    for j in c.recs[r].fields.len() {
+        field := c.recs[r].fields[j].ty;
+        if !bg_returnable(&mut c, field) {
+            return false;
+        }
+    }
+    return true;
+}
 fn bg_passable(c: &mut Ctx, ty: u64) -> bool {
     // `byval` was removed: C functions taking structs by value are skipped; pass by pointer.
     return c.types[ty].kind != 3;
@@ -4015,7 +4030,7 @@ fn bg_proof_type(c: &mut Ctx, ty: u64, seen: &mut []u64) {
         }
     } else if kind == 6 {
         ret := c.types[ty].ret;
-        if !bg_passable(&mut c, ret) {
+        if !bg_returnable(&mut c, ret) {
             bg_put(&mut c.diag, "error[E6143]: unverified C record passing mode\n");
             c.failed = 1;
         }
@@ -4192,7 +4207,7 @@ fn bg_contract_owner(c: &mut Ctx, words: &[[]u8], ty: u64) -> bool {
             return false;
         }
         arg := c.types[ty].params[0];
-        if !bg_eq(bg_spell(&mut c, arg), "cfn(i32) -> i32") || bg_eq(words[5], words[7]) {
+        if !bg_eq(bg_spell(&mut c, arg), "extern \"C\" fn(i32) -> i32") || bg_eq(words[5], words[7]) {
             return false;
         }
         // A module-local, checked function, never a borrowed closure or a foreign code

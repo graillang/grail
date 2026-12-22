@@ -12394,7 +12394,7 @@ fn fail(c: &mut C, msg: &[u8]) {
     // itself, which reports the error exactly as a compile in one process does.
     if c.par_me != 0 {
         if c.par_thr != 0 {
-            assert(false);
+            unsafe { host::thread_bail(); }
         }
         host::exit(3);
     }
@@ -20023,7 +20023,7 @@ fn closure_bounds_list(c: &mut C, fnmut: bool, head: u64, regions: &mut []u64) -
         }
         if kind.len() != 0 {
             if head == HEAD_CFN {
-                property_fail(&mut c, kind, "a C function pointer type states only prefix invocation effects: `$no_alloc cfn(..)`");
+                property_fail(&mut c, kind, "a C function pointer type states only prefix invocation effects: `$no_alloc extern \"C\" fn(..)`");
             }
             property_fail(&mut c, kind, "a function pointer type states only prefix invocation effects: `$no_alloc fn(..)`");
         }
@@ -24841,22 +24841,36 @@ fn spell_type(c: &mut C, signatures: bool, ty: u64) -> []u8 {
         }
         return out;
     }
-    // A result is spelled as written: its failures, `!`, then its successes.
+    // A result is spelled as written: its failures (omitted for erased `!T`), `!`, then its successes.
     if is_type_id(ty) && (ty_kind(&mut c, ty) == 8) && same(c.decls[type_decl(&c, ty)].module, ".result") {
         members := type_args(&mut c, ty);
         s := result_success_count(&mut c, ty);
-        for i in s..members.len() {
-            if i != s {
-                push_bytes(&mut out, " | ");
+        if !((members.len() == s + 1) && is_erased_error(&mut c, members[s])) {
+            if members.len() > s + 1 {
+                out.push(40);
             }
-            push_bytes(&mut out, spell_type(&mut c, signatures, members[i]));
+            for i in s..members.len() {
+                if i != s {
+                    push_bytes(&mut out, " | ");
+                }
+                push_bytes(&mut out, spell_type(&mut c, signatures, members[i]));
+            }
+            if members.len() > s + 1 {
+                out.push(41);
+            }
         }
         out.push(33);
+        if s > 1 {
+            out.push(40);
+        }
         for i in s {
             if i != 0 {
                 push_bytes(&mut out, " | ");
             }
             push_bytes(&mut out, spell_type(&mut c, signatures, members[i]));
+        }
+        if s > 1 {
+            out.push(41);
         }
         return out;
     }
@@ -25023,6 +25037,23 @@ fn spell_type(c: &mut C, signatures: bool, ty: u64) -> []u8 {
     }
     if (k == 9) && (arg < c.tnames.len()) {
         push_bytes(&mut out, c.tnames[arg]);
+        return out;
+    }
+    if k == 25 {
+        mode := ty_mode(&mut c, ty);
+        callable_prefix_effects_text(&mut out, mode);
+        push_bytes(&mut out, "extern \"C\" fn(");
+        params := type_args(&mut c, ty);
+        for i in params.len() {
+            if i != 0 {
+                push_bytes(&mut out, ", ");
+            }
+            inner := spell_type(&mut c, signatures, params[i]);
+            push_bytes(&mut out, inner);
+        }
+        push_bytes(&mut out, ") -> ");
+        inner := spell_type(&mut c, signatures, arg);
+        push_bytes(&mut out, inner);
         return out;
     }
     if (k == 12) || ((k == 20) && (signatures || (ty_env(&mut c, ty) == 0))) {
@@ -26271,7 +26302,7 @@ fn extern_claims_before(c: &mut C, at: u64) -> bool {
     mut j := at;
     if (j > 0) && is_tok(&mut c, j - 1, "pub") {
         j -= 1;
-    } else if (j > 3) && (kind_at(&mut c, j - 1) == 41) && is_tok(&mut c, j - 2, "crate") && (kind_at(&mut c, j - 3) == 40) && is_tok(&mut c, j - 4, "pub") {
+    } else if (j > 3) && (kind_at(&mut c, j - 1) == 41) && is_tok(&mut c, j - 2, "package") && (kind_at(&mut c, j - 3) == 40) && is_tok(&mut c, j - 4, "pub") {
         j -= 4;
     }
     mut found := false;
@@ -26469,8 +26500,12 @@ fn parse_visibility(c: &mut C) -> u64 {
     }
     if eat(&mut c, "(") {
         scope := ident(&mut c);
-        if !same(scope, "crate") {
-            fail(&mut c, "only `pub(crate)` visibility restriction is supported");
+        if same(scope, "crate") {
+            diag_help(&mut c, "replace `pub(crate)` with `pub(package)`");
+            fail(&mut c, "`pub(crate)` was removed: write `pub(package)`");
+        }
+        if !same(scope, "package") {
+            fail(&mut c, "only `pub(package)` visibility restriction is supported");
         }
         expect(&mut c, ")");
         return 2;
@@ -26493,7 +26528,7 @@ fn require_visible_level(c: &mut C, home: &[u8], name: &[u8], level: u64) {
     mut text := copy_bytes("`");
     push_bytes(&mut text, name);
     if level == 2 {
-        push_bytes(&mut text, "` is `pub(crate)` in module `");
+        push_bytes(&mut text, "` is `pub(package)` in module `");
     } else {
         push_bytes(&mut text, "` is private to module `");
     }
@@ -27249,6 +27284,10 @@ fn parse_type(c: &mut C) -> u64 {
             if had_pipe {
                 fail(&mut c, "group union errors before `!` as `(E1 | E2)!T`");
             }
+            if (members.len() == 1) && is_type_id(members[0]) && (ty_kind(&mut c, members[0]) == 37) {
+                diag_help(&mut c, "write `!T` for an erased-error result type");
+                fail(&mut c, "`error!T` was removed: write `!T`");
+            }
             s_start := c.pos;
             s := parse_union_member(&mut c);
             if is(&mut c, "!") || (!is_at(&mut c, s_start, "(") && is_result_union(&mut c, s)) {
@@ -27870,8 +27909,8 @@ fn parse_type_base(c: &mut C) -> u64 {
     if (safety != 0) && !same(first, "fn") && !same(first, "Fn") && !same(first, "FnMut") && !same(first, "FnOnce") {
         fail(&mut c, "expected fn, Fn, FnMut or FnOnce after unsafe");
     }
-    if has_pfx && !same(first, "fn") && !same(first, "cfn") && !same(first, "Fn") && !same(first, "FnMut") && !same(first, "FnOnce") {
-        property_fail(&mut c, "effect", "prefix `$effect` in a type applies only to `Fn`, `FnMut`, `FnOnce`, `fn`, or `cfn`");
+    if has_pfx && !same(first, "fn") && !same(first, "extern") && !same(first, "cfn") && !same(first, "Fn") && !same(first, "FnMut") && !same(first, "FnOnce") {
+        property_fail(&mut c, "effect", "prefix `$effect` in a type applies only to `Fn`, `FnMut`, `FnOnce`, `fn`, or `extern \"C\" fn`");
     }
     return base_named_fx(&mut c, first, safety, pfx_call, pfx_drop_closure, pfx_drop_once);
 }
@@ -28005,10 +28044,19 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         return intern_args(&mut c, 20, result, fnmut + safety, closure_regions, params);
     }
     if same(first, "cfn") {
+        diag_help(&mut c, "write `extern \"C\" fn(..) -> R` (with any `$no_alloc` effects in front)");
+        fail(&mut c, "`cfn(..)` was removed: write `extern \"C\" fn(..)`");
+    }
+    if same(first, "extern") {
         // C function pointer: one word, no environment, called with the C ABI. Only
         // `extern "C"` definitions (or `p.as_cfn<...>()` inside `unsafe`) have such an address,
-        // so a closure cannot sneak in. Optional `<no_alloc, no_block, ...>` states invocation
+        // so a closure cannot sneak in. Prefix `$no_alloc` / `$no_block` / ... states invocation
         // bounds promised by the callee.
+        abi := ffi_string(&mut c, "extern requires a quoted ABI name");
+        if !same(abi, "C") {
+            fail(&mut c, "only `extern \"C\" fn(..)` is supported in types");
+        }
+        expect(&mut c, "fn");
         mut cfn_bounds := pfx_call;
         if is(&mut c, "<") {
             mut no_regions := []u64();
@@ -28033,7 +28081,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
             }
         }
         if 64 < params.len() {
-            fail(&mut c, "cfn type exceeds 64 arguments");
+            fail(&mut c, "extern \"C\" fn type exceeds 64 arguments");
         }
         for i in params.len() {
             // `&mut R` of an extern record is the C `R *` a callback writes through (copy-in/copy-out
@@ -28042,13 +28090,13 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
             if ffi_out_param(&mut c, params[i]) && (ffi_record_out_param(&mut c, params[i]) == 0) {
                 fail(
                     &mut c,
-                    "an out-parameter is only for an extern \"C\" declaration; a cfn type cannot declare one"
+                    "an out-parameter is only for an extern \"C\" declaration; an `extern \"C\" fn` type cannot declare one"
                 );
             }
             ffi_direct_param(
                 &mut c,
                 params[i],
-                "cfn parameters must be an integer, f32, f64, CStr, handle, byte view, cfn, extern record or byval record"
+                "extern \"C\" fn parameters must be an integer, f32, f64, CStr, handle, byte view, extern \"C\" fn, or extern record"
             );
         }
         expect(&mut c, "->");
@@ -31266,7 +31314,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
             ffi_direct_param(
                 &mut c,
                 ty,
-                "extern C parameters must be an integer, f32, f64, CStr, handle, byte view, cfn, extern record or byval record"
+                "extern C parameters must be an integer, f32, f64, CStr, handle, byte view, extern \"C\" fn, or extern record"
             );
             words = words + ffi_words(&mut c, ty);
             c.params.push(ty);
@@ -34345,7 +34393,7 @@ fn par_fork(c: &mut C, file: u64, off: u64, want: u64) -> u64 {
                         mut arg := from_exposed<ParWorkerArg>(arg_addr).read();
                         from_exposed<ParWorkerArg>(arg_addr).free();
                         if arg.die != 0 {
-                            assert(false);
+                            host::thread_bail();
                         }
                         par_worker_entry(&mut arg.c, arg.files, arg.out_addr);
                         par_worker_detach(&mut arg.c);
@@ -36631,11 +36679,16 @@ fn interface_declaration(c: &mut C, pass: u64) {
             if fx_attr_form(&mut c) == 0 {
                 fail(&mut c, "an interface method takes effect attributes (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`) only");
             }
+            if types::replace(&mut c.pending_action, 0) != 0 {
+                fail(&mut c, "an interface method takes effect attributes (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`) only");
+            }
         }
-        _ := types::replace(&mut c.fx_pending_alloc, 0);
-        _ := types::replace(&mut c.fx_pending_panic, 0);
-        _ := types::replace(&mut c.fx_pending_block, 0);
-        _ := types::replace(&mut c.fx_pending_det, 0);
+        iface_fx_caps := fx_claims_caps(
+            types::replace(&mut c.fx_pending_alloc, 0),
+            types::replace(&mut c.fx_pending_panic, 0),
+            types::replace(&mut c.fx_pending_block, 0),
+            types::replace(&mut c.fx_pending_det, 0)
+        );
         expect(&mut c, "fn");
         name_at := c.pos;
         name := ident(&mut c);
@@ -36827,10 +36880,10 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     pnames: pnames,
                     pdefaults: []Pred(),
                     strict: 0,
-                    no_alloc: 0,
-                    no_panic: 0,
-                    no_block: 0,
-                    deterministic: 0,
+                    no_alloc: fx_caps_no_alloc(iface_fx_caps),
+                    no_panic: fx_caps_no_panic(iface_fx_caps),
+                    no_block: fx_caps_no_block_word(iface_fx_caps),
+                    deterministic: fx_caps_det(iface_fx_caps),
                 }
             );
         index := c.funcs.len() - 1;
@@ -37467,7 +37520,7 @@ fn maybe_request_auto_std(c: &mut C, std_mod: &[u8]) {
     }
     if c.par_me != 0 {
         if c.par_thr != 0 {
-            assert(false);
+            unsafe { host::thread_bail(); }
         }
         host::exit(79);
     }
@@ -38103,7 +38156,7 @@ fn implementation(c: &mut C, pass: u64) {
                     reject_legacy_attr(&mut c);
                 }
                 if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
-                    fail(&mut c, "a method in an impl block takes `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, `$pure` and `$deprecated` only");
+                    fail(&mut c, "a method in an impl block takes `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic` and `$deprecated` only");
                 }
             }
             public := parse_visibility(&mut c);
@@ -38328,7 +38381,7 @@ fn implementation(c: &mut C, pass: u64) {
                 reject_legacy_attr(&mut c);
             }
             if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
-                fail(&mut c, "a method in an impl block takes `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, `$pure` and `$deprecated` only");
+                fail(&mut c, "a method in an impl block takes `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic` and `$deprecated` only");
             }
         }
         before := c.funcs.len();
@@ -38689,6 +38742,35 @@ fn check_interfaces(c: &mut C) {
                         c.pos = pos;
                     }
                     fail(&mut c, "interface implementation must preserve the interface method's `ensures` postcondition");
+                }
+            }
+            abs_caps := fx_claims_caps(
+                c.funcs[abstract].no_alloc,
+                c.funcs[abstract].no_panic,
+                c.funcs[abstract].no_block,
+                c.funcs[abstract].deterministic
+            );
+            if abs_caps != 0 {
+                act_caps := fx_claims_caps(
+                    c.funcs[actual].no_alloc,
+                    c.funcs[actual].no_panic,
+                    c.funcs[actual].no_block,
+                    c.funcs[actual].deterministic
+                );
+                missing_caps := abs_caps & (abs_caps ^ act_caps);
+                if missing_caps != 0 {
+                    file := c.funcs[actual].file;
+                    pos := c.funcs[actual].pos;
+                    if file != 0 {
+                        load_file(&mut c, file);
+                        c.file = file;
+                        c.pos = pos;
+                    }
+                    mut msg := copy_bytes("interface implementation method `");
+                    push_bytes(&mut msg, c.funcs[actual].name);
+                    push_bytes(&mut msg, "` must declare the interface's effect promise: ");
+                    push_bytes(&mut msg, fx_spell_effect_caps(missing_caps));
+                    fail(&mut c, msg);
                 }
             }
         }
@@ -46456,19 +46538,17 @@ fn fx_sym(c: &mut C, sym: &[u8]) -> u64 {
 // The name a diagnostic shows for a specialisation: the template's name and this instance's type
 // arguments, so a refusal names `fill<main::File>` rather than the template it came from.
 fn fx_spell_effect_caps(caps: u64) -> []u8 {
-    mut out := copy_bytes("$");
     if caps == 0 {
-        push_bytes(&mut out, "none");
-        return out;
+        return copy_bytes("$none");
     }
-    mut any := false;
-    if (caps & FX_CAP_NO_ALLOC) != 0 { push_bytes(&mut out, "no_alloc"); any = true; }
-    if (caps & FX_CAP_NO_PANIC) != 0 { if any { push_bytes(&mut out, " + "); } push_bytes(&mut out, "no_panic"); any = true; }
-    if (caps & FX_CAP_NO_BLOCK) != 0 { if any { push_bytes(&mut out, " + "); } push_bytes(&mut out, "no_block"); any = true; }
-    if (caps & FX_CAP_NO_SUSPEND) != 0 { if any { push_bytes(&mut out, " + "); } push_bytes(&mut out, "no_suspend"); any = true; }
-    if (caps & FX_CAP_NO_HOST) != 0 { if any { push_bytes(&mut out, " + "); } push_bytes(&mut out, "no_host"); any = true; }
-    if (caps & FX_CAP_DETERMINISTIC) != 0 { if any { push_bytes(&mut out, " + "); } push_bytes(&mut out, "deterministic"); any = true; }
-    if !any { push_bytes(&mut out, "none"); }
+    mut out := []u8();
+    if (caps & FX_CAP_NO_ALLOC) != 0 { push_bytes(&mut out, "$no_alloc"); }
+    if (caps & FX_CAP_NO_PANIC) != 0 { if out.len() != 0 { out.push(32); } push_bytes(&mut out, "$no_panic"); }
+    if (caps & FX_CAP_NO_BLOCK) != 0 { if out.len() != 0 { out.push(32); } push_bytes(&mut out, "$no_block"); }
+    if (caps & FX_CAP_NO_SUSPEND) != 0 { if out.len() != 0 { out.push(32); } push_bytes(&mut out, "$no_suspend"); }
+    if (caps & FX_CAP_NO_HOST) != 0 { if out.len() != 0 { out.push(32); } push_bytes(&mut out, "$no_host"); }
+    if (caps & FX_CAP_DETERMINISTIC) != 0 { if out.len() != 0 { out.push(32); } push_bytes(&mut out, "$deterministic"); }
+    if out.len() == 0 { return copy_bytes("$none"); }
     return out;
 }
 fn fx_instance_name(c: &mut C, name: &[u8], spec: u64) -> []u8 {
@@ -49481,13 +49561,15 @@ fn fx_cleanup_report(c: &mut C) {
             // One diagnostic family for a callable property (E6220): the message names the property
             // (`effect` for calling it, `cleanup` for dropping its captures), the effect it may have
             // and the capture or chain that breaks the bound; the help names the canonical type.
-            mut bound := copy_bytes("Fn");
+            mut bound := []u8();
             mut detail := []u8();
             if invoking {
                 push_bytes(&mut detail, "calling it ");
-                closure_bounds_text_named(&mut bound, (kind & DROP_BOUNDS) << 8, "");
+                callable_prefix_effects_text(&mut bound, (kind & DROP_BOUNDS) << 8);
+                push_bytes(&mut bound, "Fn");
             } else {
                 push_bytes(&mut detail, "cleanup of the captured values ");
+                push_bytes(&mut bound, "Fn");
                 closure_bounds_text_named(&mut bound, kind & DROP_BOUNDS, "");
             }
             push_bytes(&mut detail, what);
@@ -56124,7 +56206,7 @@ fn check_field_access(c: &mut C, d: u64, k: u64, at: u64, what: &[u8]) {
     mut msg := copy_bytes("cannot ");
     push_bytes(&mut msg, what);
     if level == 2 {
-        push_bytes(&mut msg, " the `pub(crate)` field `");
+        push_bytes(&mut msg, " the `pub(package)` field `");
     } else {
         push_bytes(&mut msg, " the private field `");
     }
@@ -59061,6 +59143,16 @@ fn emit_resolved_call(
             on(&mut c, (dyn_entry - 1) * 8);
             o(&mut c, "(%rax),%rax\n");
             call_slot_out(&mut c, "call *%rax\n", iface_reason(&mut c, contract));
+        }
+        iface_caps := fx_claims_caps(
+            c.funcs[f - 1].no_alloc,
+            c.funcs[f - 1].no_panic,
+            c.funcs[f - 1].no_block,
+            c.funcs[f - 1].deterministic
+        );
+        if (iface_caps != 0) && (c.fx_cur != 0) && (c.fx_edge_kind.len() != 0) {
+            last := c.fx_edge_kind.len() - 1;
+            c.fx_edge_kind[last] = c.fx_edge_kind[last] | invoke_edge_bits(fx_caps_to_call_bounds(iface_caps));
         }
     } else {
         callee := mangle_name(&mut c, destination, symbol);
@@ -73959,7 +74051,7 @@ fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u
         }
         unsafe_used(&mut c);
         if (targ == NO_TYPE) || (ty_kind(&mut c, targ) != 25) {
-            fail(&mut c, "as_cfn requires a cfn signature");
+            fail(&mut c, "as_cfn requires an `extern \"C\" fn` signature");
         }
         return val(xt, targ);
     }
@@ -76559,7 +76651,8 @@ fn borrow_chain_end(c: &mut C, start: u64) -> u64 {
 fn method_targs_ahead(c: &mut C) -> bool {
     // A cfn signature includes parentheses, arrows and commas. The leading type
     // keyword distinguishes this built-in from a comparison with a field.
-    if is_at(&mut c, c.pos + 1, "as_cfn") && is_at(&mut c, c.pos + 3, "cfn") {
+    if is_at(&mut c, c.pos + 1, "as_cfn")
+        && (is_at(&mut c, c.pos + 3, "extern") || (kind_at(&mut c, c.pos + 3) == 36) || is_at(&mut c, c.pos + 3, "cfn")) {
         return true;
     }
     // `.field < x` with whitespace before `<` is a comparison, not a generic/effect method call.
@@ -82135,8 +82228,11 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
             fname = "upto_inclusive";
         }
         rf := find_func(&mut c, "iter", fname.bytes());
-        if (rf == 0) || !module_in_scope(&c, "iter") {
-            fail_at(&mut c, at_range, "range expressions require the `iter` module (add `use iter;`)");
+        if (rf == 0) && (c.raw == 0) {
+            maybe_request_auto_std(&mut c, "iter");
+        }
+        if rf == 0 {
+            fail_at(&mut c, at_range, "range expressions require the `iter` module");
         }
         mut rargs := []u64();
         mut ractuals := []u64();
@@ -100479,6 +100575,7 @@ pub fn main() -> u64 {
     host_fn_unsafe(&mut c, "thread_refail", 0);
     host_fn_unsafe(&mut c, "thread_reraise", 0);
     host_fn_unsafe(&mut c, "thread_forget_failure", 0);
+    host_fn_unsafe(&mut c, "thread_bail", 0);
     // The Mutex operations in lib/sync.grl (runtime.grl, "Mutex<T>"):
     // each takes the address of a mutex block.
     host_fn_unsafe(&mut c, "mutex_try_lock", 0);
