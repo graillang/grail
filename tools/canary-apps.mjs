@@ -22,6 +22,7 @@ const want = new Set(targets.length ? (targets.includes('all') ? ['mothership', 
 
 const CANARY_ROOT = join(root, '.work/canary');
 const CODEMOD = join(root, 'tests/design-completion/p5_codemod.py');
+const MIGRATE_P2 = join(root, 'tools/migrate-p2.py');
 mkdirSync(CANARY_ROOT, { recursive: true });
 
 function gitHead(repo) {
@@ -50,6 +51,10 @@ print(f"converted {changed} .grl files under {root}")
   const r = spawnSync('python3', ['-c', py], { encoding: 'utf8' });
   if (r.status !== 0) throw new Error(`codemod failed on ${dir}:\n${r.stderr}\n${r.stdout}`);
   if (r.stdout.trim()) console.log('  ' + r.stdout.trim());
+  const r2 = spawnSync('python3', [MIGRATE_P2, dir], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  if (r2.status !== 0) throw new Error(`migrate-p2.py failed on ${dir}:\n${r2.stderr}\n${r2.stdout}`);
+  const summaryLine = (r2.stdout || '').trim().split('\n').slice(-1)[0];
+  if (summaryLine) console.log('  migrate-p2: ' + summaryLine);
 }
 
 function findCachedPkg(revPrefix) {
@@ -70,7 +75,7 @@ const baseEnv = { ...process.env, GRAIL_HOME: root, SDL_AUDIODRIVER: 'dummy' };
 
 function stageMothership() {
   const srcRepo = '/home/shulgin/mothership';
-  const sha = gitHead(srcRepo);
+  const sha = gitHead(srcRepo) + '-p2';
   const dst = join(CANARY_ROOT, 'mothership');
   const stamp = join(dst, '.canary-stamp');
   if (resync || !existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== sha) {
@@ -105,7 +110,7 @@ grail-ui-text = { path = "deps/grail-ui-text" }
 
 function stageBorg() {
   const srcRepo = '/home/shulgin/agent';
-  const sha = gitHead(srcRepo);
+  const sha = gitHead(srcRepo) + '-p2';
   const dst = join(CANARY_ROOT, 'borg');
   const stamp = join(dst, '.canary-stamp');
   if (resync || !existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== sha) {
@@ -121,7 +126,7 @@ function stageBorg() {
 
 function stageAbundance() {
   const srcRepo = '/home/shulgin/abundance';
-  const sha = gitHead(srcRepo);
+  const sha = gitHead(srcRepo) + '-p2';
   const dst = join(CANARY_ROOT, 'abundance');
   const stamp = join(dst, '.canary-stamp');
   if (resync || !existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== sha) {
