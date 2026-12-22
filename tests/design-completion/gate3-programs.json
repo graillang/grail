@@ -1,0 +1,46 @@
+[
+  {
+    "name": "g3_01_accept_thread_linear",
+    "desc": "Accept thread owning a $linear listener with no raw descriptor (Phase 6)",
+    "flags": [],
+    "want": "accepted 3\n",
+    "source": "use thread;\n$linear struct Listener { id: u64, count: u64 }\nimpl Listener {\n    fn accept_all(self) -> u64 {\n        { id, count } := self;\n        _ := id;\n        count\n    }\n}\nfn main() {\n    listener := Listener { id: 1, count: 3 };\n    t := thread::spawn(thread::config(), [move listener] |_ctx| listener.accept_all());\n    println(f\"accepted {t.join()}\");\n}\n"
+  },
+  {
+    "name": "g3_02_audio_stage_dyn_no_alloc",
+    "desc": "Audio stage called through &mut dyn Stage in $no_alloc $no_block code (Phase 4)",
+    "flags": [],
+    "want": "4\n",
+    "source": "interface Stage {\n    $no_alloc $no_block fn process(&mut self, samples: &mut [f64]);\n}\nstruct Gain { factor: f64 }\nimpl Stage for Gain {\n    $no_alloc $no_block fn process(&mut self, samples: &mut [f64]) {\n        for i in samples.len() {\n            samples[i] = samples[i] * self.factor;\n        }\n    }\n}\n$no_alloc $no_block fn run_stage(stage: &mut dyn Stage, buf: &mut [f64]) {\n    stage.process(buf);\n}\nfn main() {\n    mut g := Gain { factor: 2.0 };\n    mut buf := []f64[1.0, 2.0];\n    run_stage(&mut g, &mut buf);\n    println(f\"{buf[1].u64()}\");\n}\n"
+  },
+  {
+    "name": "g3_03_generic_algos_operators",
+    "desc": "Generic contains, max, sort, binary_search written with == / < operators (Phase 4)",
+    "flags": [],
+    "want": "true 9 2\n",
+    "source": "use clone;\nuse ops::Eq;\nuse order::Ord;\nfn g_contains<T: Eq>(xs: &[T], wanted: &T) -> bool {\n    for i in xs.len() {\n        if xs[i] == wanted { return true; }\n    }\n    false\n}\nfn g_max<T: Ord + clone::Clone>(xs: &[T]) -> T? {\n    if xs.len() == 0 { return None; }\n    mut best := 0u64;\n    for i in 1..xs.len() {\n        if xs[best] < xs[i] { best = i; }\n    }\n    Some(xs[best].clone())\n}\nfn g_sort<T: Ord>(xs: &mut [T]) {\n    mut i := 1u64;\n    while i < xs.len() {\n        mut j := i;\n        while j > 0 && xs[j] < xs[j - 1] {\n            mem::swap(&mut xs[j], &mut xs[j - 1]);\n            j -= 1;\n        }\n        i += 1;\n    }\n}\nfn g_bsearch<T: Ord + Eq>(xs: &[T], wanted: &T) -> u64? {\n    mut lo := 0u64;\n    mut hi := xs.len();\n    while lo < hi {\n        mid := lo + (hi - lo) / 2;\n        if xs[mid] == wanted { return Some(mid); }\n        if xs[mid] < wanted { lo = mid + 1; } else { hi = mid; }\n    }\n    None\n}\nfn main() {\n    mut v := []u64[9, 2, 7, 4];\n    g_sort(&mut v);\n    has := g_contains(&v, &7);\n    mx := g_max(&v).expect(\"non-empty\");\n    pos := g_bsearch(&v, &7).expect(\"found\");\n    println(f\"{has} {mx} {pos}\");\n}\n"
+  },
+  {
+    "name": "g3_04_streaming_binary_reader_no_alloc",
+    "desc": "Streaming binary reader allocating nothing ($no_alloc) (Phase 2/5/8)",
+    "flags": [],
+    "want": "258 772\n",
+    "source": "$derive(Error) enum ReadErr { Eof }\nstruct Reader<a> { data: &a [u8], pos: u64 }\nimpl<a> Reader<a> {\n    $no_alloc fn new(data: &a [u8]) -> Reader<a> { Reader { data: data, pos: 0 } }\n    $no_alloc fn u16_be(&mut self) -> ReadErr!u16 {\n        if self.pos + 2 > self.data.len() { return ReadErr::Eof; }\n        hi := self.data[self.pos].u16();\n        lo := self.data[self.pos + 1].u16();\n        self.pos += 2;\n        (hi << 8) | lo\n    }\n}\n$no_alloc fn decode_pair(buf: &[u8]) -> ReadErr!(u16, u16) {\n    mut r := Reader::new(buf);\n    a := r.u16_be()?;\n    b := r.u16_be()?;\n    (a, b)\n}\nfn main() {\n    raw: [4]u8 = [1, 2, 3, 4];\n    (a, b) := decode_pair(&raw).expect(\"4 bytes\");\n    println(f\"{a} {b}\");\n}\n"
+  },
+  {
+    "name": "g3_05_ast_nested_patterns",
+    "desc": "Syntax tree matched with nested patterns (Phase 3)",
+    "flags": [],
+    "want": "14\n",
+    "source": "enum Expr {\n    Num(i64),\n    Add(Box<Expr>, Box<Expr>),\n    Mul(Box<Expr>, Box<Expr>),\n}\nfn eval(e: &Expr) -> i64 {\n    match e {\n        Expr::Num(n) => n.*,\n        Expr::Add(a, b) => eval(a) + eval(b),\n        Expr::Mul(a, b) => eval(a) * eval(b),\n    }\n}\nfn main() {\n    e := Expr::Add(Box::new(Expr::Num(2)), Box::new(Expr::Mul(Box::new(Expr::Num(3)), Box::new(Expr::Num(4)))));\n    println(f\"{eval(&e)}\");\n}\n"
+  },
+  {
+    "name": "g3_06_authority_cli_deny_ambient",
+    "desc": "Command-line tool with --deny-ambient-host (Phase 2/8)",
+    "flags": [
+      "--deny-ambient-host"
+    ],
+    "want": "argc>=1\n",
+    "source": "use authority;\nfn main(root: authority::Root) -> !() {\n    args := root.args();\n    if args.len() >= 1 {\n        root.stdio().stdout().write(\"argc>=1\\n\")?;\n    }\n    ()\n}\n"
+  }
+]
