@@ -1,7 +1,7 @@
 # Numbers
 
 `u64` is Grail's everyday integer: an unsigned 64-bit value that counts sizes, indices and bytes.
-Arithmetic is checked in every build mode: `+`, `-`, `*` and `**` stop the program on overflow or
+Arithmetic is checked in every build mode: `+`, `-`, `*` and `.pow(exp)` stop the program on overflow or
 underflow, and `/` and `%` stop it on a zero divisor, instead of continuing with a wrong number.
 This includes `--release`, tests and unsafe modules. `--overflow=checked` makes this explicit.
 There is no global wrapping mode: neither a flag nor a package may opt out of checking.
@@ -33,15 +33,15 @@ and `checked_mul` compile to the operation and a branch on its overflow, so a pa
 ```grl
 fn main() {
     small: u8 = 250;
-    println(small.checked_add(10).is_none()); // true: 260 does not fit
-    println(small.saturating_add(10)); // 255
-    println(small.wrap_add(10)); // 4
+    println(f"{small.checked_add(10).is_none()}"); // true: 260 does not fit
+    println(f"{small.saturating_add(10)}"); // 255
+    println(f"{small.wrap_add(10)}"); // 4
     delta: i32 = -7;
-    println(delta.abs().pow(2)); // 49
+    println(f"{delta.abs().pow(2)}"); // 49
     flags: u64 = 40;
-    println(flags.count_ones()); // 2
-    println(flags.trailing_zeros()); // 3
-    println(flags.to_string().len()); // 2
+    println(f"{flags.count_ones()}"); // 2
+    println(f"{flags.trailing_zeros()}"); // 3
+    println(f"{flags.to_string().len()}"); // 2
 }
 ```
 
@@ -49,9 +49,9 @@ fn main() {
 
 {{example:operators}}
 
-`+=`, `-=`, `*=`, `/=`, `%=` and `**=` update a number in place with the same checks; the right-hand
-side runs once. `/` truncates. `**` binds more tightly than `*` and groups right to left, and
-`0 ** 0 == 1`. `^` is bitwise XOR, not a power.
+`+=`, `-=`, `*=`, `/=` and `%=` update a number in place with the same checks; the right-hand
+side runs once. `/` truncates. Integer exponentiation is `x.pow(exp)` (`0.pow(0) == 1`) or
+`x.wrap_pow(exp)` for modular power. `^` is bitwise XOR, not a power.
 
 ## Sized and signed integers
 
@@ -81,7 +81,7 @@ Floats have `sqrt`, `abs`, `floor`, `ceil`, `trunc`, `round` (halves away from z
 without a hardware fused multiply-add), `min`, `max` (a NaN operand yields the other),
 `clamp(low, high)`, `signum`, `is_nan`, `is_finite`, `is_infinite`, `next_up` and `next_down`,
 all bit-identical to the C library, and `to_bits` (with `f64::from_bits(b)` and `f32::from_bits(b)`
-for the way back). `use math;` adds the elementary functions as methods of `f64` and `f32`: `sin`,
+for the way back). The elementary functions are available directly as methods of `f64` and `f32` (import `math` only for constants like `math::PI`): `sin`,
 `cos`, `tan`, `asin`, `acos`, `atan`, `y.atan2(x)`, `exp`, `exp2`, `ln`, `log2`, `log10`, `pow`,
 `powi`, `hypot`, `fmod`, `tanh`, and `exp_m1` and `ln_1p` (e^x - 1 and ln(1 + x) without the
 cancellation near zero), with the constants `math::PI`, `math::TAU` and `math::E`. The f32 routines
@@ -107,10 +107,10 @@ use math;
 
 fn main() {
     angle := math::PI / 6.0;
-    println(angle.sin()); // 0.49999999999999994
-    println(3.0.hypot(4.0)); // 5
-    println(2.0.powi(10)); // 1024
-    println(1.0.atan2(1.0) * 4.0); // 3.141592653589793
+    println(f"{angle.sin()}"); // 0.49999999999999994
+    println(f"{3.0.hypot(4.0)}"); // 5
+    println(f"{2.0.powi(10)}"); // 1024
+    println(f"{1.0.atan2(1.0) * 4.0}"); // 3.141592653589793
 }
 ```
 

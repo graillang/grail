@@ -19,7 +19,7 @@ A function without its name is a function literal, a value like any other:
 
 ```grl
 double := |a: u64| -> u64 { a * 2 };
-println(apply(|a: u64| -> u64 { a + 1 }, 41));
+println(f"{apply(|a: u64| -> u64 { a + 1 }, 41)}");
 ```
 
 It is a closure: it copies or moves the values it uses into itself and reads them in its body, and
@@ -71,7 +71,7 @@ named one every argument is named, so the argument list reads as a set of slots 
 sequence a reader has to count:
 
 ```grail
-println(rect(1, height: 2, width: 5)); // 1 is `area`; the other two say which they are
+println(f"{rect(1, height: 2, width: 5)}"); // 1 is `area`; the other two say which they are
 ```
 
 A parameter may also carry a default - `fn scaled(value: u64, by: u64 = 2, plus: u64 = 0)` - and a

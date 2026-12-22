@@ -18,7 +18,7 @@ the record itself, whether or not it owns anything or implements `Drop`. When a 
 fields are dropped in place, in declaration order, after its own `drop` if it has one; a vector
 drops its elements in index order. Moving a field out leaves that field empty, so only the rest is
 dropped. An enum can store a record inline, including in `T?`; recursive payloads can require
-indirection. An owned interface object (`^dyn I`) stores the record in its heap cell. A borrowed
+indirection. An owned interface object (`Box<dyn I>`) stores the record in its heap cell. A borrowed
 object (`&dyn I`) only points to the record and does not box it.
 
 `[10, 20, 30]` is a vector: the first element fixes the element type, and every other element is
@@ -50,7 +50,7 @@ An index followed by a field or another index is a *place*, not a copy of the el
 that final value is read. A number or another Copy value at the end of the path is copied there and
 the loan ends with the read, so `show(data[0].pos, bump(&mut data))` passes the old `pos`. A part
 that moves - an array of move-only records, a vector - is not taken out of the element: copy it
-(`data[0].gets.copy()`) or borrow it (`&data[0].gets`).
+(`data[0].gets.clone()`) or borrow it (`&data[0].gets`).
 
 Because the base is held while an index is evaluated, an index that changes what it indexes is a
 borrow conflict, for vectors, slices, arrays, slice bounds, assignment targets and `ops::Index`
@@ -97,7 +97,7 @@ applies without `..`. Either way, the caller must be allowed to set every field.
 default does not make a public constructor; expose a factory function instead.
 
 ```grl
-struct Config { width: u32, height: u32 = 0, scale: f32 = 0.0, label: string = "".text() }
+struct Config { width: u32, height: u32 = 0, scale: f32 = 0.0, label: string = "".to_string() }
 cfg := Config { width: 1920, .. }; // height 0, scale 0.0, label ""
 ```
 
@@ -112,12 +112,12 @@ methods. It moves unless declared `$copy distinct EntityId = u32;`.
 
 ## A copy with some fields changed
 
-`base with { field: value, .. }` is a new record of `base`'s type: the fields written take the new
+`Type { field: value, ..base }` is a new record of `Type`: the fields written take the new
 values and every other field is copied from `base`, which stays usable.
 
 ```grail
-wide := config with { width: 1920 };
-tall := defaults() with { height: 2000, scale: 2.0 };
+wide := Config { width: 1920, ..config };
+tall := Config { height: 2000, scale: 2.0, ..defaults() };
 ```
 
 The copied fields must be ones whose copy is the value - numbers, `bool`s and `$copy` records.
@@ -146,7 +146,7 @@ numbers.
 - **`a.len()`** is the constant `N`. `for x in &a` and `for x in &mut a` borrow each element, as for a
   vector, and compile to a counted loop with no iterator.
 - **Copying.** A fixed-size array `[N]T` is `Copy` whenever `T` is `Copy`, regardless of length
-  (an enclosing struct still needs `$copy`); `a.copy()` also makes an explicit copy.
+  (an enclosing struct still needs `$copy`); `a.clone()` also makes an explicit copy.
   Assigning an array, `a = b` or `r.* = b`, copies the elements into `a`'s own storage. Shared
   borrows (`&T`, `&[T]`), options of `Copy` types and `$copy` read-only views preserve
   their loans when copied. `W0002` warns on implicit array copies above 64 bytes.
@@ -177,7 +177,7 @@ numbers.
   gives every element; a repeat `[x; N]` of an owner is refused, as for vectors.
 - **Generic length.** A value parameter can be the length: `fn sum<@n: u64>(a: &[n]f32) -> f32`
   is inferred from the argument (`sum(&v)` with `v: [3]f32` is `sum<3>`), given explicitly
-  (`zeros<4>()`), or a record's own (`struct Mat<@R: u64, const C: u64> { m: [R][C]f32 }`). Each
+  (`zeros<4>()`), or a record's own (`struct Mat<@R: u64, @C: u64> { m: [R][C]f32 }`). Each
   length is a specialisation of its own, so `n` is a constant inside the body.
 - **Not yet.** A closure can borrow an array (`[&a] || a[3]`) but not copy or move it into its
   capture list, and an array cannot be a spawned task's transfer value yet

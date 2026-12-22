@@ -42,7 +42,7 @@ out.
 counts elements, not bytes. `v.reserve(n)` makes room for `n` **additional** elements;
 the heap may round up. It can relocate storage, so finish any borrows first.
 
-With `use vecs;`, `try_reserve(n)` returns `vecs::AllocError!()` and leaves the old
+`try_reserve(n)` returns `vecs::AllocError!()` (import `vecs` only when naming `vecs::AllocError` or `vecs::Full`) and leaves the old
 vector intact on failure. `push_within(item)` never grows the buffer. It returns
 `vecs::Full<T>!()` with the original `value` in the error when there is no room. For
 example, `v.push_within(item)!` insists the capacity you set aside is enough.
@@ -53,9 +53,10 @@ first `len()` slots are initialized. `clear` and dropping release those values, 
 slot is a `mem::Uninit<T>`: storage the size of `T` that never drops a `T` itself.
 
 The compiler and `core` provide basic vector operations, including `get`, `first` and `last`.
-Import the module that extends the vector: `use vecs;` for sorting, `use iter;` for borrowed
-and consuming iteration. `use strings;` brings text operations like `split`, `trim` and `join`
-into scope. These rules apply to scripts and named modules alike.
+Standard methods on built-in types — sorting (`sort`, `binary_search`), iteration (`iter`, `into_iter`),
+and text operations (`split`, `trim`, `join`) — resolve automatically from the receiver type with no `use`
+required. Import a library only to name its types, constants, or free functions, or for the explicit
+exceptions `pool`, `sha256`, and `xxhash`.
 
 The lazy chain and consumer names are the `Iterator` family: `v.iter()` borrows `v` and yields `&T`,
 `v.into_iter()` moves each element out as `T`, and `map`, `filter`, `filter_map`, `flat_map`, `fold`,
@@ -95,22 +96,22 @@ use order;
 
 fn main() {
     mut pages := btree::BTreeMap<string, u64>::new();
-    pages.insert("beta".text(), 2);
-    pages.insert("alpha".text(), 1);
-    pages.insert("gamma".text(), 3);
+    pages.insert("beta".to_string(), 2);
+    pages.insert("alpha".to_string(), 1);
+    pages.insert("gamma".to_string(), 3);
     for pair in pages.iter() { // key order: alpha, beta, gamma
-        println("{} {}", pair.0, pair.1);
+        println(f"{pair.0} {pair.1}");
     }
-    lo := "b".text();
-    hi := "g".text();
+    lo := "b".to_string();
+    hi := "g".to_string();
     for pair in pages.range(&lo, &hi) { // b <= key < g
-        println(pair.0);
+        println(f"{pair.0}");
     }
     if Some(first) := pages.first() { // the smallest key
-        println(first.0);
+        println(f"{first.0}");
     }
     if Some(last) := pages.last() { // the largest
-        println(last.0);
+        println(f"{last.0}");
     }
 }
 ```

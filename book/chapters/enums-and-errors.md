@@ -47,7 +47,7 @@ Where a `T?` is expected, a plain `T` is `Some` of it: a `-> P?` function may `r
 `x: u64? = 5` holds `Some(5)`, and `&a` passes for a `(&P)?` parameter.
 
 `(&T)?` is an optional reference - what `v.first()` and `m.get(&k)` give, and what a lookup
-returns: `fn find(v: &[]Entity, id: u64) -> (&Entity)?`. A reference to an optional is the rare case
+returns: `fn find(v: &[Entity], id: u64) -> (&Entity)?`. A reference to an optional is the rare case
 and is written `&(T?)`.
 
 Testing an optional against `None` narrows it. Where the test proves it present, its name is its
@@ -151,11 +151,11 @@ vector, option or box that is dropped are all refused. Moving a field out of a r
 that field, so `b.result.ignore()` lets the rest of `b` drop normally.
 
 A generic function may drop the values of its type parameters, so a result instantiates only a
-parameter declared `T: linear`, and that function's body is checked as if every `T` must be consumed
+parameter declared `$linear T`, and that function's body is checked as if every `T` must be consumed
 (E6201):
 
 ```grl
-fn keep<T: linear>(x: T) -> T { return x; }    // accepts a result
+fn keep<$linear T>(x: T) -> T { return x; }    // accepts a result
 fn sink<T>(x: T) {}                         // drops x, so `sink(r)` is refused for a result
 ```
 
@@ -168,7 +168,7 @@ failure handling. For expected failures, match all member types or propagate fai
 ## Reporting errors without naming every cause
 
 Use `!T` when a caller wants to report a failure, not recover differently for every possible
-cause. It means exactly `error!T`. A public function, a private helper and an interface method
+cause, written `!T`. A public function, a private helper and an interface method
 all make the same promise. The compiler does not infer a set of failures from the body.
 
 ```grl
@@ -182,7 +182,7 @@ fn parse(text: &str) -> InputError!u64 {
 
 fn main() -> !() {
     n := parse("").context("reading input")?;
-    println(n);
+    println(f"{n}");
 }
 ```
 
@@ -291,8 +291,8 @@ test leaves everything for the next arm. What happens once an arm is chosen depe
   discharges the value.
 
 ```grl
-match a { Full(_) => println(10), Empty => {} } // prints 10, then drops a's payload
-match b { Empty => {}, _ => println(13) }      // b stays; it drops at the end of the scope
+match a { Full(_) => println(f"{10}"), Empty => {} } // prints 10, then drops a's payload
+match b { Empty => {}, _ => println(f"{13}") }      // b stays; it drops at the end of the scope
 ```
 
 ## Matching through a borrow

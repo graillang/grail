@@ -16,10 +16,10 @@ fn main() {
         p.* += 1;
         q := alloc(u64, 4); // *mut u64 over four zeroed elements
         q.add(1).* = 9; // steps by the element width
-        println(q.add(1).*);
+        println(f"{q.add(1).*}");
         q.free();
     }
-    println(x); // 42
+    println(f"{x}"); // 42
 }
 ```
 
@@ -112,7 +112,7 @@ unsafe fn bump(p: *mut u64) -> u64 {
 fn main() {
     mut x: u64 = 41;
     unsafe {
-        println(bump((&mut x).mut_ptr()));
+        println(f"{bump((&mut x).mut_ptr())}");
     } // 42
 }
 ```
@@ -172,7 +172,7 @@ struct Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        println("closing session {} ({})", self.id, self.tags);
+        println(f"closing session {self.id} ({self.tags})");
     }
 }
 ```
@@ -237,7 +237,7 @@ values stand for a step the program must not forget - a ticket to redeem, a conn
 and check - is declared `linear`, and then no normal path may drop one implicitly:
 
 ```grl
-pub struct Ticket: linear {
+pub $linear struct Ticket {
     id: u64
 }
 pub fn redeem(t: Ticket) -> u64 {
@@ -252,7 +252,7 @@ A linear value is passed on, returned, or taken apart, on every path including e
 it is refused (E6202). The rule follows the value into records, tuples, vectors, options, boxes,
 results and closures that hold it, and `ignore()` and `??` never drop one. With private fields, only
 the defining module can take the value apart, so its consuming functions are the only way out.
-A generic parameter admits a linear type only when declared `T: linear` (E6201), and an interface
+A generic parameter admits a linear type only when declared `$linear T` (E6201), and an interface
 object, `Rc`, `Arc` or a mutex cannot hold one. A linear type cannot implement `Drop` - nothing would
 ever call it. Linearity covers normal control flow, not a stack discarded by a trap.
 
@@ -364,8 +364,8 @@ without a tree of references.
 use rc;
 a := rc::Rc::new(load_config());
 b := a.clone(); // strong count 2
-println("{}", a.strong_count()); // 2
-println("{}", b.get().retries); // the value, borrowed from the handle
+println(f"{a.strong_count()}"); // 2
+println(f"{b.get().retries}"); // the value, borrowed from the handle
 ```
 
 `r.get()` hands out `&T`, borrowed for as long as the handle lives, and there is no way to write
@@ -388,15 +388,15 @@ use rc;
 interface Shape {
     fn area(&self) -> u64;
 }
-o: ^dyn Shape = ^Rect { w: 3, h: 4 };
-r: rc::Rc<^dyn Shape> = rc::Rc::new(o);
+o: Box<dyn Shape> = Box::new(Rect { w: 3, h: 4 });
+r: rc::Rc<Box<dyn Shape>> = rc::Rc::new(o);
 b := r.clone(); // strong count 2
-println("{}", b.get().area()); // the method through the object
+println(f"{b.get().area()}"); // the method through the object
 r.drop(); // the value stays alive in b
 ```
 
 A `dyn` object's concrete type is not known where it would cross a thread, so it is neither
-transferable nor shareable: `Rc<^dyn I>` and `Arc<^dyn I>` stay local, and passing either to a worker
+transferable nor shareable: `Rc<Box<dyn I>>` and `Arc<Box<dyn I>>` stay local, and passing either to a worker
 is refused by name. `Arc` gives shared *ownership*, not shared *mutation* - that is
 `Arc<Mutex<T>>`, and a `&mut self` method is not reachable through a shared handle.
 
@@ -409,7 +409,7 @@ use arena;
 mut a := arena::Pool<Node>::new();
 root := a.insert(Node { weight: 1 });
 child := a.insert(Node { weight: 2 });
-println("{}", a.get(&root).expect("root is still in the arena").weight);
+println(f"{a.get(&root).expect("root is still in the arena").weight}");
 taken := a.remove(&child).expect("child is still in the arena"); // the value comes back, still owned
 ```
 
@@ -426,29 +426,29 @@ block:
 ```grl
 handle Instance;
 
-$c struct Vec2 { x: f64, y: f64 } extern "C" fn c_length(vector: byval Vec2) -> f64;
+$c struct Vec2 { x: f64, y: f64 }
+extern "C" fn c_length(vector: &Vec2) -> f64;
 extern "C" fn c_create(slot: &mut Instance) -> i32;
 
 fn main() -> u64 {
+    v := Vec2 { x: 3.0, y: 4.0 };
     mut length: f64 = 0.0;
     unsafe {
-        length = c_length(Vec2 { x: 3.0, y: 4.0 });
+        length = c_length(&v);
     }
-    println(length);
+    println(f"{length}");
     0
 }
 ```
 
-A bare record parameter is the C `R *`; passing the whole record by value is written `v: byval R`,
-and `byval` is only accepted on an `$c struct`, on x86-64, AArch64 and RISC-V 64:
+C structs cross parameters by pointer (`&R`, `&mut R`, `CPtr<R>`, or `CMutPtr<R>`), never by value.
 
-{{example:byval-record}}
 
 The rest of the surface is implemented and executed, and `docs/ffi.md` is the contract:
 
 - `extern "C"` declarations and exports: scalar, float and narrow-integer parameters and results,
   byte views and `CStr`, opaque handles, C-layout records by pointer and by value as results, the
-  address of a record as a value (`cptr`/`cptr_mut`), callbacks and `cfn` function pointers, and
+  address of a record as a value (`cptr`/`cptr_mut`), callbacks and `extern "C" fn` function pointers, and
   variadic C functions.
 - A handle can appear in another module's signature (`use sys_grail::File;`), and two handles of the
   same type compare with `==`/`!=` by identity; a handle has no arithmetic, ordering or size, and
@@ -463,8 +463,8 @@ The rest of the surface is implemented and executed, and `docs/ffi.md` is the co
   calls stay on the main thread; on Windows x86-64 the loader is reached through ordinary
   `LoadLibraryA`/`GetProcAddress` imports. macOS dynamic loading is not implemented.
 
-`byval` follows each ABI's struct rules, Windows included. Still refused, with a
-diagnostic: a `byval` callback parameter, a handle or pointer out-parameter on a callback or `cfn`
+Still refused, with a
+diagnostic: passing a struct by value across C FFI, a handle or pointer out-parameter on a callback or `extern "C" fn`
 type, the address of a *temporary* record (`cptr
 needs a named record`) or of a record that has no C layout, foreign calls from a thread other than
 the main one on Linux, and dynamic loading on macOS. Tests that execute the C ABI against real

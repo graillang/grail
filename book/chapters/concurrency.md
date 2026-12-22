@@ -127,7 +127,7 @@ must still handle that result. `with_class` does not turn a trap into `Fault`.
 {{example:pool-job-handle}}
 
 In the `concurrency` example above, four tasks each increment an `Atomic` counter and a
-`Mutex`-protected total 1000 times. The `Atomic` uses `fetch_add`. With `use sync;`,
+`Mutex`-protected total 1000 times. The `Atomic` uses `fetch_add`. Without needing an import,
 `shared.total.lock(|v| { v.* += 1; })` gives the callback exclusive access to the payload only
 while the lock is held. A closure can capture the amount to add. It cannot return or stash a
 reference to the guarded value, take another lock, join, park or sleep. The compiler checks
@@ -291,7 +291,7 @@ An erased callable or interface object hides what it holds, so it is affine only
 so: `Fn<thread_affine>(..)`, `dyn<thread_affine> I`. Erasing an affine value into one that does
 not say so is refused (E6140). A call through an erased callable or a `dyn` value is a possible
 suspension unless its bounds say otherwise, so in a task an affine one is called through
-`Fn<thread_affine, no_suspend, drop(no_suspend)>(..)`. A task started through a function value the
+`$no_suspend Fn<thread_affine, drop($no_suspend)>(..)`. A task started through a function value the
 compiler cannot name at the spawn (a parameter of type `fn(..)`) is not checked.
 `$no_suspend` checks that a function never suspends. `$no_block` alone does not imply this:
 `host::yield_now()` is a suspension without blocking a worker.

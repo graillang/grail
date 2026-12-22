@@ -11,9 +11,11 @@ The supporting Grail and Rust files are included in the comparison above.
 `use geometry_shapes as gs;` gives the module a shorter name in this file: `gs::area(&b)`, and the
 full name still works.
 
-A script and a named module follow the same rule: import the library whose
-extension or qualified name you use. Write `use iter;` before `v.into_iter()`,
-`use math;` before `x.sin()`, and `use hash;` before `hash::fnv1a64("a")`.
+A script and a named module follow the same rule: standard methods on built-in types
+(`v.into_iter()`, `x.sin()`, `s.trim()`, `v.sort()`, `x.clone()`) resolve automatically
+without an import. Write `use` to name a module's types, constants, or free functions
+(`use hash;` before `hash::fnv1a64("a")`), or for the three explicit-import modules
+(`pool`, `sha256`, `xxhash`).
 Even if `geometry_shapes` imports `math`, that does not put `math` in scope here.
 A type's own methods travel with it. Basic operations such as `v.get(i)` need
 no extra import. The compiler supplies dependencies needed by `$derive` itself;
@@ -54,7 +56,7 @@ variants and interfaces all use `::` for qualification; `.` remains field and me
 ## Visibility
 
 In a package, mark an item `pub` to share it and list its path in the manifest’s `[exports]`
-table for other packages. `pub(crate)` shares only within the package. Unmarked items are
+table for other packages. `pub(package)` shares only within the package. Unmarked items are
 private to their module. That holds
 for every kind of item: functions, `extern` declarations, records, enums, handles, constants, type
 aliases, interfaces and methods.
@@ -84,7 +86,7 @@ help: declare it `pub` in `shapes` to use it from `main`
 ```
 
 A `pub` record does not open its fields. Each field needs `pub` for external access or
-`pub(crate)` for access within the package. That includes initializing it by omission or `..`.
+`pub(package)` for access within the package. That includes initializing it by omission or `..`.
 Methods of an `impl Interface for T` are as visible as the interface they implement. A module's interface file
 carries only its public surface, so changing a private function does not make its importers
 rebuild - unless a public generic function's body calls it, in which case it travels in the
@@ -102,16 +104,16 @@ borrows that one.
 {{example:statics}}
 
 - `NAME := value;` infers a constant’s type. Like `const`, it is private unless explicitly
-  published with `pub` or `pub(crate)`.
+  published with `pub` or `pub(package)`.
 - `static NAME: T = init;` always writes its type. Today a static is *baked*: its initialiser is a
   constant expression or `@f(...)`, it is computed while compiling, and the program carries it as
   read-only data. Nothing runs before `main`, nothing is allocated when it is read, and nothing is
   freed when the program ends.
 - Reading a number or a `bool` static copies the word. Reading any other static borrows it:
-  `SQUARES[3]`, `SQUARES.len()` and `sum(SQUARES)` (a `&[]u64` parameter) all look at the one
-  table, and `r := SQUARES;` binds a borrow of it. `SQUARES.copy()` is an owned vector to change.
+  `SQUARES[3]`, `SQUARES.len()` and `sum(SQUARES)` (a `&[u64]` parameter) all look at the one
+  table, and `r := SQUARES;` binds a borrow of it. `SQUARES.to_vec()` is an owned vector to change.
 - A static never changes. `static mut` does not exist, `X = 2` and `X.push(..)` are compile errors,
-  and passing it where an owned `[]u64` is expected is a type error (`found &[]u64()`).
+  and passing it where an owned `[]u64` is expected is a type error (`found &[u64]`).
 - Its type must be shareable, because every thread can read it, and must not hold a borrow. A
   thread-affine handle or a reference is refused at the declaration.
 - A static may be a plain record, or a table of them, as long as every field is something a

@@ -106,7 +106,7 @@ fn load(r: &mut reload::Reader) -> reload::Error!World {
     tick := r.u64()?;
     mut name := "unnamed".to_string();
     if r.version() >= 2 {
-        name = r.text()?;
+        name = r.to_text_lossy()?;
     }
     World { tick, name }
 }

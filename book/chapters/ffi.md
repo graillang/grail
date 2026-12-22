@@ -8,7 +8,7 @@ generator or libc is required. `docs/ffi.md` is the contract; this chapter is th
 
 `extern "C"` parameters are C's own: integers of every width, `f64`/`f32`, `CStr` for a
 `const char *`, `&[u8]`/`&mut [u8]` for a `(pointer, length)` pair, `handle Name;` for an opaque
-C token, `cfn(...) -> R` for a function pointer, and `CPtr`/`CMutPtr` for a bare `void *`.
+C token, `extern "C" fn(...) -> R` for a function pointer, and `CPtr`/`CMutPtr` for a bare `void *`.
 
 ```grl
 extern "C" lib "shim.o" fn c_add(a: i64, b: i64) -> i64;
@@ -130,9 +130,8 @@ data.
   the same reason: it is borrowed, never freed.
 - A `handle` is an opaque C token and still cannot be constructed: it comes from a declaration's
   out-parameter or from a record field a foreign call filled.
-- A record crosses by pointer unless the declaration spells `v: byval R`, which passes the struct by
-  value per the target ABI, including Windows. A callback cannot
-  write through a pointer it is given (there is no deref-assignment), and there is no pointer
+- A C-layout record (`$c struct`) crosses parameters by pointer (`&R`, `&mut R`, `CPtr<R>`, or `CMutPtr<R>`).
+  A callback cannot write through a pointer it is given (there is no deref-assignment), and there is no pointer
   arithmetic, so an array of dynamic length is a fixed-capacity record with its count checked
   afterwards.
 - A `CPtr` made by `cptr`/`cptr_mut` is a borrow of the record or bytes it points at. The
@@ -216,7 +215,7 @@ spelling at all, so it is reported as a note and left out (`--strict` refuses th
 
 What still has no expression: pointer arithmetic (an array of dynamic length is a fixed-capacity
 record with its count checked afterwards). A C callback writes into the struct C hands it by taking
-`p: &mut R`, and `byval` records work on every ABI, Windows included. `docs/ffi.md` states each
+and `p: &mut R` work on every ABI, Windows included. `docs/ffi.md` states each
 remaining limit with the diagnostic it produces.
 
 ## Link inputs, and per-target bindings

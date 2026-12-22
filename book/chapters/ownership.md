@@ -13,7 +13,7 @@ be used after its move, even though the underlying object still exists under a n
 
 This is an intentional compile error. To keep data usable in two places, take a shared borrow
 with `&owner` (or `owner[a..b]` for part of it),
-or request an explicit copy such as `data.copy()` when a separate buffer is really wanted.
+or request an explicit clone such as `data.clone()` (or `slice.to_vec()` for a slice) when a separate buffer is really wanted.
 
 **Try it:** repair the rejected example by printing `moved.len()` instead.
 
@@ -56,10 +56,9 @@ The value read is copied before the borrow starts. Any plain path works there, i
 computes (`bump(&mut c, c.pos + 1)`) or a call that only reads (`bump(&mut c, peek(&mut c))`). A
 borrow that lives through the call is still a conflict: `take(&mut c, &c.pos)` is refused.
 
-`place.replace(value)` is two-phase the same way, so its value argument may read the place:
-`x := p.replace(p + 1)` stores the old `p` plus one, returns the old `p`, and needs no
-temporary. The place itself as the value is refused, because the write would discard what the
-argument named: `a.replace(a)` and `a.replace(&mut a)` are errors.
+`mem::replace(&mut place, value)` replaces a stored value and returns the old one:
+`x := mem::replace(&mut p, v)` stores `v` in `p` and returns the old `p` without leaving `p` uninitialised.
+Borrowing `p` both mutably and by value in the same call is refused.
 
 A read through a vector element works the same way: in `bump(&mut c, c.rows[i].field)` the element
 `c.rows[i]` is borrowed only until its field is read, so the call's `&mut c` starts after that loan
@@ -103,10 +102,8 @@ is a plain value. This holds for integers, floats, bools and chars. Assignment t
 still names it: `n.* += 1`. Text compares through a reference as well; records and vectors compare as
 values only.
 
-`reference.replace(new_value)` replaces the stored value and returns the old one instead of
-dropping it: use it to move an owned value out of a reference. Its value argument is read before
-the swap, so `x := p.replace(p + 1)` leaves the old `p` in `x`; naming the place itself as
-the value, `a.replace(a)`, is refused. `mem::swap(&mut a, &mut b)` exchanges two places of the
+`mem::replace(&mut place, new_value)` (or `mem::replace(reference, new_value)`) replaces the stored value
+and returns the old one instead of dropping it: use it to move an owned value out of a mutable reference. `mem::swap(&mut a, &mut b)` exchanges two places of the
 same type without copying or allocating; the two exclusive borrows must not overlap, so two
 elements of one vector are swapped with `v.swap(i, j)` instead.
 

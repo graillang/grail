@@ -38,7 +38,7 @@ in full, because they are the module's interface (and what the build cache compa
 Start with a closure at the one call that needs it:
 
 ```grl
-fn report(prices: &[]u64) -> u64 {
+fn report(prices: &[u64]) -> u64 {
     sum_by(prices, |p: u64| -> u64 { p + p / 5 })
 }
 ```
@@ -46,7 +46,7 @@ fn report(prices: &[]u64) -> u64 {
 When it grows, or a second call wants it, it gets a name where it is used:
 
 ```grl
-fn report(prices: &[]u64) -> u64 {
+fn report(prices: &[u64]) -> u64 {
     fn with_tax(p: u64) -> u64 {
         p + p / 5
     }
@@ -60,7 +60,7 @@ and when other functions want it, the same text moves to the top level:
 fn with_tax(p: u64) -> u64 {
     p + p / 5
 }
-fn report(prices: &[]u64) -> u64 {
+fn report(prices: &[u64]) -> u64 {
     sum_by(prices, with_tax)
 }
 ```
@@ -95,7 +95,7 @@ So a parameter that only calls what it is given takes `Fn(..)`; take `fn(..)` on
 function pointer is what you need.
 
 Closures have the type `Fn(params) -> result`, so they can be passed to functions, and returned
-or stored boxed as `^Fn(params) -> result`. A closure borrows what it captures: `add_offset` reads `offset` where it lives, and a
+or stored boxed as `Box<Fn(params) -> result>`. A closure borrows what it captures: `add_offset` reads `offset` where it lives, and a
 closure that writes a capture borrows it exclusively, so the caller sees the writes. The borrow
 lasts until the closure's last use, as a reference's does. A closure that must outlive what it
 uses - returned like `make_adder`'s, stored, or handed to a thread - takes the values with a
@@ -161,23 +161,22 @@ It is the widest of the three: a parameter of that type accepts any closure, sin
 `FnMut` closure can also be called just once. An `FnOnce` closure is refused where `Fn` or `FnMut`
 is asked for, because the callee may call it again.
 
-## Boxed closures: `^Fn`
+## Boxed closures: `Box<Fn>`
 
-`^Fn(T) -> R` is an erased closure that owns its environment in a box of its own: the type to
+`Box<Fn(T) -> R>` is an erased closure that owns its environment in a box of its own: the type to
 return, store in a record field or keep in a vector when different closures share one type. Build
-one with `^`, which is where the allocation happens:
+one explicitly with `Box::new(...)`, which is where the allocation happens:
 
 ```grl
-fn adder(k: u64) -> ^Fn(u64) -> u64 {
-    ^[copy k] |x| x + k
+fn adder(k: u64) -> Box<Fn(u64) -> u64> {
+    Box::new([copy k] |x| x + k)
 }
-struct Job { run: ^FnMut() -> u64 }
+struct Job { run: Box<FnMut() -> u64> }
 ```
 
 A boxed closure is called like any other and lent to an `Fn(..)` parameter as it is. An erased
 closure that is stored or returned is always boxed. A field, a result, a static or an element of
-type `Fn(..)` is refused (the `boxing` property diagnostic, E6220); write `^Fn(..)`. A closure literal given where a `^Fn` is
-expected is boxed there.
+type `Fn(..)` is refused (the `boxing` property diagnostic, E6220); write `Box<Fn(..)>` and construct it explicitly with `Box::new(...)` so every heap allocation is visible.
 
 A callback parameter (`f: Fn(..)`, or `f: F` with a callable bound) is lent for the call. The
 function may call it, bind it to a local (`mut call := f;`) and pass it on to another callable
@@ -187,9 +186,9 @@ type, on the bound for a type parameter (`F: Fn<keep>(..)`) or in the list for a
 (`f: FnMut<keep, Owned>(..)`):
 
 ```grl
-fn remember<F: Fn<keep>() -> u64>(f: F) -> F { f }
-struct Job { run: ^FnMut() -> u64 }
-fn job(f: FnMut<keep, Owned>() -> u64) -> Job { Job { run: f } }
+fn remember<F: Fn() -> u64>(f: F) -> F { f }
+struct Job { run: Box<FnMut() -> u64> }
+fn job(f: FnMut<Owned>() -> u64) -> Job { Job { run: f } }
 ```
 
 A kept closure outlives the call, so its type says what it may borrow: `Fn<keep, Owned>(..)`
@@ -260,7 +259,7 @@ mut n := 1;
 mut bump := [&mut n] || { n += 1; n };
 bump();
 bump();
-println(n); // 3
+println(f"{n}"); // 3
 ```
 
 ## Sorting with a closure
@@ -286,7 +285,7 @@ items.sort_by(|a, b| {
     compares += 1;
     a < b
 });
-println(compares);
+println(f"{compares}");
 ```
 
 The `pool` callbacks that run on workers (`par_map`, `into_par_chunks`, `par_chunks_mut`, `pool::run`, `pool::range`, `pool::reduce`) stay `Fn`:
@@ -316,21 +315,21 @@ capabilities (`Send`, `Share`, `thread_affine`), the lifetime, invocation effect
 last. Any order is accepted; the compiler prints the canonical one and `grail fmt` rewrites it.
 
 A lifetime may stand in the list too: `Fn<s>() -> u64` borrows only from `s`, and a record labelled
-`s` (`struct Holder<s> { items: []^Fn<s>() -> u64 }`) may keep it - the record then keeps the
-closure's borrows alive for as long as it lives. A closure parameter is lent for the call unless
-its type carries `keep`, and a kept one says `Owned` or a lifetime.
+`s` (`struct Holder<s> { items: []Box<Fn<s>() -> u64> }`) may keep it - the record then keeps the
+closure's borrows alive for as long as it lives. A bare `Fn(..)` parameter is lent for the call;
+a retained erased closure is written `Box<Fn<Owned>(..)>` or `Box<Fn<s>(..)>`.
 
 They combine (`FnMut<Owned, Send>() -> R` is what `pool::spawn` takes). They are checked where a
 closure expression meets the type - the captures are known there - and carried by the type from
 then on. A bare `Fn(..)` states none of them: it is not `Send` or `Share`, so a record with a
-`^Fn(..)` field cannot cross a thread, and a parameter typed `Fn(..)` cannot be handed to one that
+`Box<Fn(..)>` field cannot cross a thread, and a parameter typed `Fn(..)` cannot be handed to one that
 asks for `Fn<Send>`:
 
 ```grl
 struct Work {
-    run: ^Fn<Send>() -> u64
+    run: Box<Fn<Send>() -> u64>
 } // a Work may now be sent to a worker
-fn start<R: Send + Owned>(f: FnMut<keep, Owned, Send>() -> R) -> Job<R> {
+fn start<R: Send + Owned>(f: FnMut<Owned, Send>() -> R) -> Job<R> {
     parallel_spawn(f)
 }
 ```
@@ -360,10 +359,10 @@ type, and its result from that type or its body, as in Rust: `v.into_iter().map(
 A closure called immediately takes them from the call's arguments:
 
 ```grl
-println((|x|x + 1)(41)); // x is u64
+println(f"{(|x|x + 1)(41)}"); // x is u64
 n: u32 = 20;
-println((|x|x + 1)(n)); // x is u32
-println((|p|p.x)(Point { x: 2, y: 3 }));
+println(f"{(|x|x + 1)(n)}"); // x is u32
+println(f"{(|p|p.x)(Point { x: 2, y: 3 })}");
 ```
 
 An argument that is itself a closure, and an argument borrowed (`&buf`) whose parameter would then

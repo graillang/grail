@@ -32,10 +32,10 @@ call is expected to have: `m: [u64: u64] = hashmap::with_seed(5, 6);` makes both
 
 Even specializing this function to `u64` does not make duplicating `T` valid. A body may also drop
 a `T`, so a plain parameter admits only types that may be dropped: a result (E6200) or a linear
-value (E6202) instantiates only a parameter declared `T: linear` (E6201), and such a body is checked as
+value (E6202) instantiates only a parameter declared `$linear T` (E6201), and such a body is checked as
 if every `T` must be consumed - returned, passed on or taken apart.
 
-For a helper that simply forwards its input, write `fn keep<T: linear>(x: T) -> T { x }`.
+For a helper that simply forwards its input, write `fn forward<$linear T>(x: T) -> T { x }`.
 It accepts **both** an ordinary `u64` and a `ParseError!u64`. The bound restricts what the
 helper can do, not what the caller must pass. The caller still has to handle the returned
 result. For example, `core::identity` passes its input on, and a vector's `fold` passes the
@@ -86,7 +86,7 @@ impl Shape for Circle {
 }
 
 fn show<T: Shape>(s: &T) {
-    println("{} {}", s.name(), s.area());
+    println(f"{s.name()} {s.area()}");
 }
 ```
 
@@ -110,11 +110,11 @@ vtable, so an interface with one cannot be used as `dyn`.
 
 ## Generic implementations
 
-An implementation can be generic itself: `impl<T: Show> Show for ^T` makes every `^T` a
+An implementation can be generic itself: `impl<T: Show> Show for Box<T>` makes every `Box<T>` a
 `Show` whose `T` is one, and its methods are compiled for each `T` used:
 
 ```grl
-impl<T: Show> Show for ^T {
+impl<T: Show> Show for Box<T> {
     fn show(&self) -> u64 {
         self.v.show() + 100
     }
@@ -203,28 +203,28 @@ with another item type is refused. An interface object names its associated type
 ## Interface objects
 
 A generic function is compiled once per type it is used with. When the type is only known at run
-time - a list of shapes of different kinds, a plugin - use an interface object instead: `^dyn Shape`
+time - a list of shapes of different kinds, a plugin - use an interface object instead: `Box<dyn Shape>`
 holds a value of any type that implements `Shape`, and a method called on it runs that type's
 implementation (Rust's `Box<dyn Trait>`).
 
 ```grl
-mut shapes := []^dyn Shape();
-shapes.push(^Square { side: 2 });
-shapes.push(^Circle { r: 1, label: "c" });
+mut shapes := []Box<dyn Shape>();
+shapes.push(Box::new(Square { side: 2 }));
+shapes.push(Box::new(Circle { r: 1, label: "c" }));
 for s in &shapes {
     total = total + s.area();
 }
 ```
 
-Where `^dyn Shape` is expected, `^value` moves the value into a new heap cell. There is no
+Where `Box<dyn Shape>` is expected, `Box::new(value)` moves the value into a new heap cell. There is no
 implicit boxing. `&dyn Shape` and `&mut dyn Shape` borrow one like any value, and
-dropping a `^dyn Shape` drops what it holds. An interface can be used this way when every method
+dropping a `Box<dyn Shape>` drops what it holds. An interface can be used this way when every method
 takes `&self` or `&mut self` first and mentions `Self` nowhere else, and it has no
-associated types unless the `dyn` type fixes them (`dyn I<Item = u64>`) (Rust's object safety); a `^dyn I` cannot hold borrowed data unless it declares the borrow as `^dyn<s> I`.
+associated types unless the `dyn` type fixes them (`dyn I<Item = u64>`) (Rust's object safety); a `Box<dyn I>` cannot hold borrowed data unless it declares the borrow as `Box<dyn<s> I>`.
 
 ### Borrowing an object
 
-`^dyn Shape` owns what it holds: `shapes.push(^Square { side: 2 })` moves the square into storage the
+`Box<dyn Shape>` owns what it holds: `shapes.push(Box::new(Square { side: 2 }))` moves the square into storage the
 compiler allocates for it. When the value is already somewhere and you only want to run its methods,
 borrow it instead. `&dyn Shape` and `&mut dyn Shape` are *borrowed interface objects*: `&value` (and
 `&mut value`) becomes one wherever a `&dyn Shape` is expected - a typed binding, an argument, a
@@ -240,14 +240,14 @@ fn grow_twice(s: &mut dyn Shape) {
 }
 
 mut q := Square { side: 3 };
-println("{}", area_of(&q)); // 9
+println(f"{area_of(&q)}"); // 9
 grow_twice(&mut q); // the mutation reaches q
-println("{}", q.side); // 5
+println(f"{q.side}"); // 5
 
 mut shapes := []&dyn Shape();
 shapes.push(&q); // a vector of borrowed objects
 for i in shapes.len() {
-    println("{}", shapes[i].area());
+    println(f"{shapes[i].area()}");
 }
 ```
 
@@ -265,7 +265,7 @@ second word is the method table (`docs/design/fat-dyn.md`). The table's first wo
 destructor's slot and its later words are the interface's methods in declaration order. A vector stores the pair inline, so a loop such as
 `for i in xs.len() { shapes.push(&xs[i]); }` over an immutable vector keeps each of its borrows
 separately, without allocating per element. The call ABI is unchanged.
-`^dyn Shape` is one word too - a pointer to a heap cell holding the value and its table -
+`Box<dyn Shape>` is one word too - a pointer to a heap cell holding the value and its table -
 and dropping it runs the concrete type's destructor through the table's first slot.
 
 Interface files carry the form, so a separately compiled module can take a `&dyn Shape` as

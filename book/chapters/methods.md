@@ -38,8 +38,8 @@ impl Percent for u64 {
 
 fn main() {
     done: u64 = 3;
-    println(done.percent_of(12)); // 25
-    println(done.pow(2).max(5)); // 9: integer methods every program has
+    println(f"{done.percent_of(12)}"); // 25
+    println(f"{done.pow(2).max(5)}"); // 9: integer methods every program has
 }
 ```
 
@@ -82,12 +82,12 @@ Each name stands for one standard-library interface, and only what you ask for i
 | `Debug` | `impl debug::Debug` and an inherent `show` | `Point { x: 1, y: 2 }`, `Circle(2)`, `Point` |
 
 `Debug` also gives the type the `show` method `println`, `print` and `format` already call, so
-`println("{}", p)` prints the derived form. Text is quoted (`name: "ada"`) so a value cannot be
+`println(f"{p}")` prints the derived form. Text is quoted (`name: "ada"`) so a value cannot be
 mistaken for a word.
 
 There is no macro system: the compiler renders fixed Grail source for the derives you asked for,
 appends it to the file's own text and parses it as ordinary items - so a derived method is checked,
-borrowed and dropped exactly like one you wrote. The bodies are the comptime loop over the type's
+borrowed and dropped exactly like one you wrote. The bodies are the compile-time loop over the type's
 fields (`@for f in fields(Self)`), which is what makes them field-wise; `--show-derives` prints the
 source each `$derive` generated:
 

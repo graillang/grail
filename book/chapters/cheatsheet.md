@@ -13,7 +13,7 @@ is checked to agree.
 | `fn f(a: u64) -> u64 { a }` | `fn f(a: u64) -> u64 { a }` | The last expression of a block, without `;`, is its value; `return` exits early. |
 | `trait Shape { fn area(&self) -> u64; }` | `interface Shape { fn area(&self) -> u64; }` | Receivers are `&self`, `&mut self`, `&a self` or `self`. |
 | `impl Shape for Rect` | `impl Shape for Rect` | |
-| `x.abs()`, `x.checked_add(y)`, `x.to_string()` | `x.abs()`, `x.checked_add(y)`, `x.to_string()` | Integer and `char` methods need no `use`; float functions such as `x.sin()` come with `use math;`. |
+| `x.abs()`, `x.checked_add(y)`, `x.to_string()` | `x.abs()`, `x.checked_add(y)`, `x.to_string()` | Standard methods on built-in types (including `x.sin()`, `v.iter()`, `v.sort()`, `s.trim()`, `x.clone()`) need no `use`. |
 | `f64::from_bits(b)` | `f64::from_bits(b)` | |
 | `trait Ext { .. }` + `impl Ext for u64` | `interface Ext { .. }` + `impl Ext for u64` | Callable as `x.method()` where `Ext`'s module is `use`d; an inherent `impl u64` is the standard library's alone. |
 | `fn largest<T: Shape>(items: &[T])` | `fn largest<T: Shape>(items: &[T])` | `[]T` is a vector (`Vec<T>`); `&v` passes it where a slice is expected, and `for x in s` borrows each element. |
@@ -26,26 +26,26 @@ is checked to agree.
 | `F: Fn() -> R + Send + 'static` | `f: FnMut<Owned, Send>() -> R` | Bounds on the closure type: `Send`, `Share` (Rust's `Sync`), `Owned` (no borrows). A bare `Fn(..)` is neither `Send` nor `Share`. |
 | `data.par_chunks_mut(n).for_each(f)` (rayon) | `data.par_chunks_mut(n, f)` | Pieces of at most `n` elements; `f(base, piece)` gets the piece's first index; the split never depends on the number of cores. `v.into_par_chunks(n, f)`, `pool::range` and `data.par_chunks_reduce(..)` are the owned, index and folding forms. |
 | `rayon::join(a, b)` | `pool::join(a, b)` | `a` may run on another worker; `b` runs here. |
-| `v.iter().filter(..).collect()` | `v.iter().filter(..).collect()` | `use iter;` for both. `v.iter()` borrows `v` and yields `&T`; `v.into_iter()` moves the elements out. |
+| `v.iter().filter(..).collect()` | `v.iter().filter(..).collect()` | No `use` needed. `v.iter()` borrows `v` and yields `&T`; `v.into_iter()` moves the elements out. |
 | `Rc::new(v)`, `Rc::clone(&r)` | `rc::Rc::new(v)`, `r.clone()` | `Arc` is the same shape. |
 | `impl Drop for Guard` | `impl Drop for Guard` | |
 | `let mut x: u32 = 5;` | `mut x: u32 = 5;` | `name := e` infers, `name: T = e` states the type; bare `x = e` is always assignment. |
 | `*r`, `*r = v` | `r.*`, `r.* = v` | Dereference is postfix; `.field`, `.method()` and `[i]` see through references by themselves. |
-| `Box<T>`, `Box::new(v)` | `^T`, `^v` | An owned heap box; `b.*` moves the value out. |
+| `Box<T>`, `Box::new(v)` | `Box<T>`, `Box::new(v)` | An owned heap box; `b.*` moves the value out. |
 | `[f32; 4]` | `[4]f32` | A fixed-size array; the repeat literal stays `[0.0; 4]`. |
 | `#[repr(C)] struct` | `$c struct` | Also `$packed` and `$align(N)`. |
 | `#[repr(u8)] enum Mode { A = 0 }` | `enum Mode: u8 { A = 0 }` | `mode.u8()` reads the discriminant. |
 | `struct Id(u32);` | `distinct Id = u32;` | `Id(raw)` builds one and `.u32()` unwraps it. |
-| `S { x: 1, ..Default::default() }` | `S { x: 1, .. }` | Omitted fields take their declared defaults. |
+| `S { x: 1, ..base }` / `..Default::default()` | `S { x: 1, ..base }` / `S { x: 1, .. }` | Copy remaining fields from `base`, or fill omitted fields from declared defaults. |
 | `x as u32`, `x.wrapping_add(y)` | `x.u32()`, `x.wrap_add(y)` | Casts are checked postfix methods; `x.wrap_u8()` truncates. |
 | `format!("id={id}")` | `f"id={id}"` | An owned `string`; `"text"` is a `&str` and `b"raw"` a `&[u8]`. |
 | `opt.unwrap_or(d)` | `opt ?? d` | The right side may diverge: `?? continue`, `?? return e`. |
 | `for (i, x) in v.iter().enumerate()` | `for i, x in &v` | The index is known to be in bounds. |
-| `std::mem::replace(&mut x, v)`, `std::mem::swap(&mut a, &mut b)`, `drop(x)` | `x.replace(v)`, `mem::swap(&mut a, &mut b)`, `x.drop()` | |
+| `std::mem::replace(&mut x, v)`, `std::mem::swap(&mut a, &mut b)`, `drop(x)` | `mem::replace(&mut x, v)`, `mem::swap(&mut a, &mut b)`, `x.drop()` | |
 | `impl Add for V` | `impl ops::Add<V> for V` | `p += q` follows from `+`. |
 | scope guard (`Drop`) | `defer stmt;`, `errdefer stmt;` | Run at scope exit, last first; `errdefer` only on an error exit. |
 | `assert!(b != 0)` at run time | `b: u64 requires b != 0` | Proved at the call when it can be, checked otherwise. |
 | `unsafe { *p }` | `unsafe { p.* }` | Raw pointers are `*T` and `*mut T`; `p.* = v` writes through a `*mut T`. |
 | `cargo build` | `grail build` | Both carry debug information by default. Grail's development build is optimised and carries line tables and function ranges; `grail build --fast` (`-O0`) skips the native optimiser for the quickest edit-build cycle, `grail build --debug` also describes variables, and `--no-debug-info` leaves debug info out. |
 | `cargo build --release` | `grail build --release` | Neither carries debug information. `--lto=thin` is default on Linux; `--lto=off` skips ThinLTO for faster release iteration. |
-| `macro_rules!` | `@if`, `@for`, comptime calls | Compile-time code is ordinary Grail. |
+| `macro_rules!` | `@if`, `@for`, `@f(...)` calls | Compile-time code is ordinary Grail. |

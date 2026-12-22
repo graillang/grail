@@ -5,8 +5,8 @@ on a record field it is `requires`; on a result it is `ensures`, with `result` n
 its way out:
 
 ```grl
-fn sample(v: &[]f32, i: u64 requires i < v.len()) -> f32 { ... }      // i is in bounds
-fn upload(buf: &[]u8, align: u64 requires align % 16 == 0) { ... }     // GPU alignment
+fn sample(v: &[f32], i: u64 requires i < v.len()) -> f32 { ... }      // i is in bounds
+fn upload(buf: &[u8], align: u64 requires align % 16 == 0) { ... }     // GPU alignment
 struct Ray { t_max: f32 requires t_max.is_finite() && t_max > 0.0 }    // no unbounded rays
 fn normalize(x: f32 requires x.is_finite()) -> f32 ensures result.is_finite() { ... }
 ```
@@ -54,16 +54,16 @@ A subtraction whose operands the facts order (`hi - lo` with `lo <= hi`,
 computes a width be `$no_panic`.
 
 ```grl
-fn get(v: &[]u64, i: u64 requires i < v.len()) -> u64 {
+fn get(v: &[u64], i: u64 requires i < v.len()) -> u64 {
     v[i] // no bounds check: the entry said i < v.len()
 }
 
-fn second(v: &[]u64, j: u64 requires j < v.len()) -> u64 {
+fn second(v: &[u64], j: u64 requires j < v.len()) -> u64 {
     k := j; // k == j
     get(v, k) // and j < v.len(), so k < v.len()
 }
 
-fn total(v: &[]u64) -> u64 {
+fn total(v: &[u64]) -> u64 {
     mut sum := 0;
     for i in v.len() { // the loop states i < v.len()
         sum += get(v, i); // so this call is proved too
@@ -132,7 +132,7 @@ Integer arithmetic traps on overflow in every profile. The prover treats a const
 a name in one of two ways:
 
 ```grl
-fn walk(v: &[]u64) -> u64 {
+fn walk(v: &[u64]) -> u64 {
     mut sum := 0;
     for i in v.len() {
         if i > 0 {
@@ -166,7 +166,7 @@ steps (`i += 1`). Anything outside what the prover and its independent validator
 jointly discharge is simply not proved, and its check stays. That is the whole safety argument: the
 prover can only remove a check it has a proof for.
 
-A refined parameter also feeds the bounds-check elimination. `i < v.len()` on `v: &[]u64` is exactly
+A refined parameter also feeds the bounds-check elimination. `i < v.len()` on `v: &[u64]` is exactly
 what `v[i]` needs, so the body indexes without a check - unless the body binds either name again, or
 the base is not a shared reference, in which case the bound could go stale and the check stays.
 
@@ -233,17 +233,13 @@ does, and the compiler proves it over everything the function can reach:
 
 ```grl
 $no_alloc
-fn sum(v: &[]u64) -> u64 { ... }        // no heap allocation, in it or in anything it calls
+fn sum(v: &[u64]) -> u64 { ... }        // no heap allocation, in it or in anything it calls
 
 $no_panic
-fn get(v: &[]u64, i: u64 requires i < v.len()) -> u64 {
+fn get(v: &[u64], i: u64 requires i < v.len()) -> u64 {
     return v[i];                          // no runtime check is left that could fail
 }
 
-fn drain() {
-    $bounded(64)
-    while i < 64 { i += 1; }               // at most 64 iterations, proved from the counter
-}
 ```
 
 The proof walks the call graph, the runtime's own included: a function allocates exactly when a
@@ -293,8 +289,8 @@ that vtable itself.
 
 A claim also bounds the function's callable parameters, both calling them and dropping them. In
 `$no_alloc fn apply(f: Fn(u64) -> u64)`, the parameter type becomes
-`Fn<no_alloc, drop(no_alloc)>(u64) -> u64`, and a `fn(u64) -> u64` parameter becomes
-`fn<no_alloc>(u64) -> u64`. The call `f(1)` inside `apply` is then known not to allocate. Each
+`$no_alloc Fn<drop($no_alloc)>(u64) -> u64`, and a `fn(u64) -> u64` parameter becomes
+`$no_alloc fn(u64) -> u64`. The call `f(1)` inside `apply` is then known not to allocate. Each
 caller proves the bound for the closure or named function it passes, at the place where it names it:
 
 ```
@@ -304,12 +300,12 @@ error[E6220]: callable property `cleanup` is not satisfied: cleanup of the captu
 
 A parameter that states its own bounds keeps them exactly. The claim adds nothing to it, and the
 body is checked against what the type states. A wrapper that only drops its callback asks for
-less: `$no_alloc fn discard(f: Fn<drop(no_alloc)>() -> u64)` accepts a closure that allocates when
+less: `$no_alloc fn discard(f: Fn<drop($no_alloc)>() -> u64)` accepts a closure that allocates when
 called, as long as its cleanup does not.
 
 Write the bounds yourself when storing a callable or passing one on:
-`Fn<no_panic, drop(no_alloc, no_panic)>() -> u64`. The bounds are `no_alloc`, `no_panic`,
-`no_block`, `no_suspend` and `deterministic`. An erased callable whose type states no bound
+`$no_panic Fn<drop($no_alloc, $no_panic)>() -> u64`. The bounds are `$no_alloc`, `$no_panic`,
+`$no_block`, `$no_suspend`, `$no_host` and `$deterministic`. An erased callable whose type states no bound
 may do anything when called or dropped. A value of an unbounded type, such as `g := inc`, cannot
 become bounded later; name the function where the bounded type is expected. Freeing memory is not a failure for `$no_panic`; the allocator stops only if
 the heap is already corrupt.

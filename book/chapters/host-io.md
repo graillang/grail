@@ -29,7 +29,7 @@ environment as entries, so the additive spelling is explicit rather than assumed
 
 ```grl
 mut env := host::environment();
-env.push("APP_MODE=batch".copy());
+env.push("APP_MODE=batch".bytes().to_vec());
 status := host::command_with(argv, env); // inherited entries plus APP_MODE
 host::command_with(argv, [][]u8()); // no environment at all
 ```

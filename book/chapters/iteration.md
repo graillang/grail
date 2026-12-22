@@ -25,7 +25,7 @@ as a `[]u8` moves out of the element, whose record is then freed.
 
 ## Adapters
 
-With `use iter;`, each adapter wraps its source and pulls items only as needed:
+Each adapter wraps its source and pulls items only as needed:
 
 {{example:iterator-adapters}}
 
@@ -40,8 +40,7 @@ by defining `Item` and `next`. You can then pass it to generic code taking `I: i
 The closures passed to adapters are `FnMut`, so they may update what they capture: `|x| { seen += 1; x * 2 }`
 counts into the caller's `seen`.
 
-With `use iter;`, `v.iter()` is a method of every vector, view (`&[]T`) and
-slice (`&[T]`). It yields references into the collection, as Rust's `iter()` does. `v`
+`v.iter()` is a method of every vector and slice (`&[T]`), available without an import. It yields references into the collection, as Rust's `iter()` does. `v`
 is only borrowed, so it is still usable afterwards, and it stays borrowed while the chain or any
 item from it is in use (pushing to `v` meanwhile is refused). Each adapter has a
 concrete type of its own, so `v.iter().filter(..).map(..).fold(..)` can run as one loop over
@@ -57,8 +56,7 @@ for x in v.iter().filter(|x| x.*.* % 2 == 1) {
 doubled := v.iter().filter(|x|x > 4).map(|x| x.* * 2).collect();
 ```
 
-`v.into_iter()` is the consuming form: it moves the elements out, and `v` is gone. Both forms
-come from `use iter;`. The consuming iterator, `IntoIter<T>`, takes ownership of the buffer in
+`v.into_iter()` is the consuming form: it moves the elements out, and `v` is gone. The consuming iterator, `IntoIter<T>`, takes ownership of the buffer in
 constant time (`$no_alloc`) with a `[head..tail]` cursor, so starting iteration does no upfront
 work. Breaking early drops the remaining unconsumed items cleanly.
 A chain like `v.into_iter().map(|n| n * 2).fold(0, |a, n| a + n)` needs no heap allocation.
@@ -90,7 +88,7 @@ fn numbers(evens: bool) -> iter::Iter<u64> {
     (1..10).erased()
 }
 
-fn main() { println(numbers(true).take(2).sum()); } // 6
+fn main() { println(f"{numbers(true).take(2).sum()}"); } // 6
 ```
 
 `erased()` allocates without pulling an item. The captured iterator state and the step

@@ -13,10 +13,10 @@ allocation: binding it (`s := "abc"`), calling a method on it (`"abc".len()`) or
 `&str` copies nothing. Where the declared type asks for an owned `string` — `name: string = "x"`, a
 `string` parameter, a `-> string` return or a `[]string[...]` element — the literal is copied into one,
 which the type makes visible (and `$no_alloc` refuses). `b"hello"` is the same bytes as a `&[u8]`. An owned, growable `string` is made on purpose:
-`"hello".to_string()`, `string::new()`, or a format string `f"id={id}"`, which interpolates the
+`"hello".to_string()`, `"".to_string()`, or a format string `f"id={id}"`, which interpolates the
 expressions in braces (`{{` and `}}` are literal braces). Borrowing a `string` gives a `&str`, and
 `.bytes()` views either as `&[u8]`. A `string` is text, not a byte buffer: `mut s := "x".to_string()`
-makes the binding reassignable and appendable, not the bytes writable, as in Rust. Copy it to edit bytes — `mut b: []u8 = s.copy()` — and write through the vector. `.text()` converts borrowed bytes into owned text.
+makes the binding reassignable and appendable, not the bytes writable, as in Rust. Copy it to edit bytes — `mut b: []u8 = s.bytes().to_vec()` — and write through the vector. `.to_string()` converts borrowed text into an owned `string`, and `bytes.to_str()` / `bytes.to_string()` validate UTF-8.
 Text length is measured in **bytes**, not Unicode characters or grapheme clusters.
 Text has no integer subscript, because a position could mean a byte, a character or a grapheme:
 read a byte with `s.bytes()[i]` or walk characters with `s.chars()`. A range of byte offsets,
@@ -44,11 +44,11 @@ fn count(data: &[u8]) -> u64 {
     data.len()
 }
 fn main() {
-    println(length("hello")); // a literal is already a `&str`
+    println(f"{length("hello")}"); // a literal is already a `&str`
     name := "grail".to_string();
-    println(length(&name)); // borrowing a `string` gives a `&str`
-    println(count(b"raw")); // a byte literal is a `&[u8]`
-    println(count(name.bytes())); // and `.bytes()` views text as bytes
+    println(f"{length(&name)}"); // borrowing a `string` gives a `&str`
+    println(f"{count(b"raw")}"); // a byte literal is a `&[u8]`
+    println(f"{count(name.bytes())}"); // and `.bytes()` views text as bytes
 }
 ```
 

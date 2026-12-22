@@ -2,8 +2,8 @@
 
 Some values are known before a program runs: a page size, a mask derived from it, the layout of a
 record that is read from disk, which operating system the build is for. Grail computes these while
-compiling and bakes the answers into the program. The keyword for "decided before the program
-runs" is `comptime`.
+compiling and bakes the answers into the program. The prefix for "decided before the program
+runs" is `@` (`@if`, `@for`, `@f(...)`).
 
 {{example:comptime}}
 
@@ -29,7 +29,7 @@ runs" is `comptime`.
   read-only object the program borrows (see *Module values* in the modules chapter).
 - A record static may be written out: `static ORIGIN: P = P { x: 1, y: 2 };`, `static PTS: []P =
   []P[P { x: 5, y: 6 }];`, its fields constant expressions (other constants included). It is computed
-  while compiling as a `comptime` expression is. A record is a `static`, not a `const`: a constant is pasted into
+  while compiling as an `@...` compile-time expression is. A record is a `static`, not a `const`: a constant is pasted into
   each use, and the refusal says which to write.
 
 Constant expressions use literals, other constants, integer limits (`u32::MAX`), `size_of`, `align_of`, `target.os`,
@@ -79,7 +79,7 @@ forms) - so one generic function prints, compares, updates or serialises any rec
 ```grl
 fn show<T>(v: &T) {
     @for f in fields(T) {
-        println("{} = {}", f.name, v.@f);
+        println(f"{f.name} = {v.@f}");
     }
 }
 ```
@@ -90,6 +90,6 @@ source file. The compiler hashes and snapshots the bytes once per path. A compil
 and every runtime use read the same snapshot, including when body workers run in parallel.
 
 A record takes value parameters as functions do: `struct Ring<T, @N: u64>` makes `Ring<u64, 8>` and
-`Ring<u64, 16>` two types, and `fn capacity<T, const N: u64>(r: &Ring<T, N>) -> u64` reads `N` back from
+`Ring<u64, 16>` two types, and `fn capacity<T, @N: u64>(r: &Ring<T, N>) -> u64` reads `N` back from
 its argument's type.
 
