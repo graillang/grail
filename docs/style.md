@@ -15,7 +15,7 @@ syntax rule only after a reseed.
 
 1. **Say it once.** No final `return`, no lifetime the compiler infers, no type it can see, no
    comment that repeats the code.
-2. **Make costs and failures visible.** Allocation (`^v`, `with_capacity`, `f"..."`), boxing
+2. **Make costs and failures visible.** Allocation (`Box::new(v)`, `with_capacity`, `f"..."` values; note `println(f"...")` streams literals and integers/bools/chars/`&str` without allocating), boxing
    (`Box<dyn>`), copies (`.clone()`, `.to_vec()`), wrapping (`wrap_add`), traps (`expect("why")`) and
    unchecked code (`unsafe`) are written where they happen.
 3. **Let the checker carry invariants.** Private fields, refinements (`requires i < v.len()`), typed
@@ -35,7 +35,7 @@ fits stays on one line.
 
 ```grl
 // Before
-trimmed := request.headers().get("content-type").unwrap_or("text/plain").split(';').first().trim();
+trimmed := request.headers().get("content-type").unwrap_or("text/plain").split(";").first().trim();
 port := config.primary_endpoint().port_number().checked_u16() ?? default_connection_port_when_missing;
 
 // After
@@ -43,7 +43,7 @@ trimmed := request
     .headers()
     .get("content-type")
     .unwrap_or("text/plain")
-    .split(';')
+    .split(";")
     .first()
     .trim();
 port := config.primary_endpoint().port_number().checked_u16()

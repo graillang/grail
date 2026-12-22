@@ -121,8 +121,8 @@ fn main() {
 The `from_bits` and `to_bits` pair is exact. Passing a float through a function, a record,
 a collection or a vector lane preserves even the sign and payload of a signaling NaN. Use
 `canonical_bits()` instead to read any NaN as the same positive quiet NaN.
-`char` is a Unicode scalar value: `'ï'` is a `char`, while an ASCII literal such as `'g'` is a byte
-unless a `char` context adopts it. Characters compare with `<` and `==`, convert with `c.u32()` and the
+`char` is a Unicode scalar value: character literals such as `'g'` and `'ï'` default to `char`
+(an ASCII literal also adopts an explicit `u8` context, and `b'g'` writes an explicit `u8` byte). Characters compare with `<` and `==`, convert with `c.u32()` and the
 checked `n.char()`, and offer `is_alphabetic`, `is_whitespace`, `to_upper`, `to_lower`, `to_digit(radix)`,
 `is_digit(radix)`, `is_ascii_punctuation`, `to_ascii_lowercase`, `eq_ignore_ascii_case`, `to_string`
 and Rust's other everyday character methods.

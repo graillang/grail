@@ -14,7 +14,10 @@ allocation: binding it (`s := "abc"`), calling a method on it (`"abc".len()`) or
 `string` parameter, a `-> string` return or a `[]string[...]` element — the literal is copied into one,
 which the type makes visible (and `$no_alloc` refuses). `b"hello"` is the same bytes as a `&[u8]`. An owned, growable `string` is made on purpose:
 `"hello".to_string()`, `"".to_string()`, or a format string `f"id={id}"`, which interpolates the
-expressions in braces (`{{` and `}}` are literal braces). Borrowing a `string` gives a `&str`, and
+expressions in braces (`{{` and `}}` are literal braces). Inside `print(f"...")` and
+`println(f"...")`, literal text and integer/`bool`/`char`/`&str` holes stream directly without
+allocating on the heap (accepted in `$no_alloc` code; floats and precision specifiers like `:.4`
+still allocate). Borrowing a `string` gives a `&str`, and
 `.bytes()` views either as `&[u8]`. A `string` is text, not a byte buffer: `mut s := "x".to_string()`
 makes the binding reassignable and appendable, not the bytes writable, as in Rust. Copy it to edit bytes — `mut b: []u8 = s.bytes().to_vec()` — and write through the vector. `.to_string()` converts borrowed text into an owned `string`, and `bytes.to_str()` / `bytes.to_string()` validate UTF-8.
 Text length is measured in **bytes**, not Unicode characters or grapheme clusters.
@@ -87,14 +90,13 @@ An empty separator splits text into Unicode scalar values, with an empty piece a
 `"aé".split("")` gives `""`, `"a"`, `"é"`, `""`. Splitting bytes with `b""` instead gives one
 piece per byte between the empty ends. Both give two empty pieces on empty input.
 
-A loop over the pieces borrows them, whether it is `for part in name.split(' ')` or a loop over a
+A loop over the pieces borrows them, whether it is `for part in name.split(" ")` or a loop over a
 bound `&parts`. `parse_f64` reads a decimal number correctly rounded, as Rust's and Go's parsers do,
-and `out.write_fmt("{}:{};", a, b)` writes `format`'s text onto the end of `out` without making a
-string of its own (Rust's `write!`).
+and `out += f"{a}:{b};"` appends formatted text onto `out`.
 
 Only an f-string reads bindings: `f"x is {x}"` and `f"{p.name} at {p.x}"` interpolate, while a
-plain literal is the same text wherever it appears. In `format`, `println` and `write_fmt`, `{}` takes
-the next argument and `{{`/`}}` are braces. A plain literal whose braces spell a binding in scope
+plain literal is the same text wherever it appears (`println` takes `&str`, `string`, or an
+f-string — `println(f"{x}")`). A plain literal whose braces spell a binding in scope
 (`println("x is {x}")`) is refused with the f-string spelled out, so it is never printed with its
 braces by mistake; one whose braces name nothing (`println("{json}")`) is just text.
 

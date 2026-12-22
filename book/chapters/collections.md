@@ -17,9 +17,10 @@ rejected. `&map[key]` and `&mut map[key]` refer to the stored slot.
 
 Lookups that can miss use `contains` for presence and the optional forms `get`, `get_mut` and
 `entry`. They borrow the key, while `insert` takes ownership and returns the previous value as `V?`.
-`entry` returns an optional `Entry<a, K, V>` view with a shared `key` and a mutable `value`; it never
-inserts, and there is no `or_insert`. Insert with `map[key] = value`, update an existing entry through
-its `value` or `get_mut`, and move a non-copyable value out with `remove`, which returns `V?`.
+`entry` returns `hashmap::MapEntry<a, K, V>` (`Occupied(entry)` with `.key` and `.value`, or
+`Vacant(_)`); it never inserts, and there is no `or_insert`. Insert with `map[key] = value`, update
+an existing entry through its `value` or `get_mut`, and move a non-copyable value out with `remove`,
+which returns `V?`.
 
 Key borrows use `&key`; explicit mutable map arguments use `&mut map`.
 
@@ -45,7 +46,7 @@ the heap may round up. It can relocate storage, so finish any borrows first.
 `try_reserve(n)` returns `vecs::AllocError!()` (import `vecs` only when naming `vecs::AllocError` or `vecs::Full`) and leaves the old
 vector intact on failure. `push_within(item)` never grows the buffer. It returns
 `vecs::Full<T>!()` with the original `value` in the error when there is no room. For
-example, `v.push_within(item)!` insists the capacity you set aside is enough.
+example, `v.push_within(item).expect("reserved capacity")` insists the capacity you set aside is enough.
 
 `mem::Bounded<T, N>` holds up to `N` values inline, with no heap block. `push` returns
 `vecs::Full<T>!()` with the value when all `N` slots are full, and `pop` returns `T?`. Only the
@@ -77,8 +78,9 @@ they are:
   `iter()` like any other vector.
 - `windows` and `chunks` are therefore byte-vector methods; a vector of records cannot hand out
   borrowed runs, because a `&[T]` of them would be a second borrow of the vector per window.
-- there is no generic `clone`: duplicating a vector needs a way to duplicate an element, and this
-  language has no `Copy`/`Clone` bound to ask for. Copy the elements yourself into a new vector.
+- duplicating a vector of arbitrary elements requires `T: clone::Clone` (or `$derive(Clone)` on
+  your type); when `T` implements `Clone`, `v.clone()` duplicates the vector, and otherwise copy the
+  elements yourself into a new vector.
 
 Vectors of numbers print directly, like Rust's `{:?}`.
 

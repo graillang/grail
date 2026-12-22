@@ -195,7 +195,7 @@ error: the refinement `grain > 0` is false at this call: the arguments are const
 
 ## Strict mode
 
-`--strict-refinements`, `$strict;` at the top of a module, or `$strict` before a declaration turn
+`--strict-refinements` or `$strict` before a declaration turns
 every unproved obligation into a compile error at the call, the literal or the `return`. The program
 then carries a proof that the invariants hold everywhere:
 
@@ -253,7 +253,7 @@ error: `$no_alloc` function `grow` performs a heap allocation: it calls grow -> 
 A refined parameter's check belongs to the caller. A `$no_panic` function that calls `get` with an
 index it has proved in bounds reaches `get`'s proved entry and passes; one that has not is refused,
 because the call goes through the check. The same rule applies to callbacks. A plain
-`fn<no_panic>(u64) -> u64` promises to handle **every** `u64`. A function requiring `n < 256`
+`$no_panic fn(u64) -> u64` promises to handle **every** `u64`. A function requiring `n < 256`
 cannot fill that slot directly, even if its body cannot fail. Pass a wrapper that handles
 `n >= 256` and calls the refined function only in the proved branch.
 

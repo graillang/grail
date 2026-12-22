@@ -309,10 +309,10 @@ of its own type - its parameters or its result. A closure that captures `&a Map`
 lives (this is how `map.keys()` works); one that also captured `&b Other`, or any borrow of a local,
 is not. A closure that captures no borrow at all is always `Owned`.
 
-The property list is written in one canonical order: retention (`keep`, `Owned`), then
-capabilities (`Send`, `Share`, `thread_affine`), the lifetime, invocation effects in effect order
-(`no_alloc`, `no_panic`, `no_block`, `no_suspend`, `deterministic`, `no_host`), and `drop(...)`
-last. Any order is accepted; the compiler prints the canonical one and `grail fmt` rewrites it.
+Invocation effects go in front with `$` (`$no_alloc $no_block FnMut<...>`). Inside `<...>`, the
+property list is written in one canonical order: `Owned`, capabilities (`Send`, `Share`,
+`thread_affine`), the lifetime, and `drop($...)` last (for example `drop($no_alloc $no_block)`).
+Any order inside `<...>` is accepted; the compiler prints the canonical one and `grail fmt` rewrites it.
 
 A lifetime may stand in the list too: `Fn<s>() -> u64` borrows only from `s`, and a record labelled
 `s` (`struct Holder<s> { items: []Box<Fn<s>() -> u64> }`) may keep it - the record then keeps the
@@ -387,7 +387,7 @@ bound. `vecs` methods and typed iterator adapters take their callbacks this way.
 A function pointer instead gives `F` its signature. Two pointers with the same type can call
 different functions. To preserve an allocation guarantee in `r.map_err(classify)`, either
 write `r.map_err(|e| classify(e))` so the call is direct, or bind
-`f: fn<no_alloc>(Ink) -> Page = classify;` and pass `f`. The compiler checks `classify` at
+`f: $no_alloc fn(Ink) -> Page = classify;` and pass `f`. The compiler checks `classify` at
 the binding. A plain `fn(Ink) -> Page` does not carry the proof.
 
 An elided reference in the bound's parameters is new on every call. Inferring a result

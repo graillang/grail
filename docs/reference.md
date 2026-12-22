@@ -101,7 +101,7 @@ were removed during the `0.9` pre-1.0 consolidation; each fails with an error na
 | Byte char | `b'a'`, `b'\n'`, `b'\xFF'` | Typed `u8`. Single ASCII character or escape (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\xHH`). |
 | String | `"hello\n"`, `r"a\b"`, `r#"a"b"#` | Typed `&static str` (read-only validated UTF-8, zero heap allocation). Escapes in `"..."`: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x00`–`\x7F`, `\u{...}`. Raw strings `r"..."` / `r#"..."#` preserve bytes verbatim and must be valid UTF-8. Converts to owned `string` only when expected by type or via `.to_string()`. |
 | Byte string | `b"raw\xFF"`, `br"a\b"`, `br#"a"b"#` | Typed `&static [u8]` (zero heap allocation). Escapes include `\x00`–`\xFF`; `\u{...}` is rejected. Raw byte strings `br"..."` / `br#"..."#` disable escapes. |
-| f-string | `f"id={id}, hex={n:04x}"` | Always allocates an owned `string`. `{...}` holes evaluate arbitrary expressions with optional format specifiers; `{{` and `}}` escape literal braces. Plain `"..."` strings never interpolate. Bytes in text require an explicit format policy (`{b:?}`, `{b:x}`, or `{b.to_text_lossy()}`). |
+| f-string | `f"id={id}, hex={n:04x}"` | Produces an owned `string` (allocating on the heap), except inside `print(f"...")` / `println(f"...")`, which streams literal text and integer/`bool`/`char`/`&str` holes directly with zero heap allocation (accepted in `$no_alloc` code; floats and precision specifiers like `:.4` still allocate). `{...}` holes evaluate arbitrary expressions with optional format specifiers; `{{` and `}}` escape literal braces. Plain `"..."` strings never interpolate. Bytes in text require an explicit format policy (`{b:?}`, `{b:x}`, or `{b.to_text_lossy()}`). |
 
 ```grl
 fn main() {
@@ -364,7 +364,7 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
 | Level | Operators | Associativity / Notes |
 |---|---|---|
 | Postfix | `f(..)`, `x.m(..)`, `x.f`, `x[i]`, `x.*`, `?` | Left-to-right. Record update uses struct literal syntax `T { f: v, ..base }` (copies unmodified fields from `base`; does not apply defaults). |
-| Unary prefix | `!`, `~`, `-`, `&`, `&mut`, `^` | `!` is logical NOT (`bool` only); `~` is bitwise complement (integers / `ops::Not`); `^` allocates a box. |
+| Unary prefix | `!`, `~`, `-`, `&`, `&mut` | `!` is logical NOT (`bool` only); `~` is bitwise complement (integers / `ops::Not`); heap boxing uses `Box::new(v)` rather than a prefix operator. |
 | 9 | `*`, `/`, `%` | Left-to-right. |
 | 8 | `+`, `-` | Left-to-right. |
 | 7 | `<<`, `>>` | Left-to-right. |
@@ -1419,15 +1419,14 @@ fn main() {
   - `pub use mod::Item;` / `pub use net::v2::codec::encode;` / `pub use mod::{A, B};` — re-exports accessible public items.
   - Conflicting imports are compile errors at the second binding (E6109).
 - **Mutual imports (`use` cycles):** Modules may `use` each other across every command (`check`, `build`, `build --release`, `run`, `run --check`, `test`, `--interface`). Acyclic module graphs compile separately per module via `.iface` and the incremental cache; cyclic graphs compile whole-program automatically ([decision record](design/module-cycles.md)).
-- **Extensions use the same imports in scripts and named modules.** A type's own methods travel
-  with the type. For an extension of a built-in type, import its defining module directly. An alias
-  or item import from that module counts. Importing a dependency that happens to import it does not.
-  A qualified call like `hash::fnv1a64(bytes)` also needs `use hash;`. A method name alone never
-  adds a module to a build.
-  - Basic operations (`v.push(x)`, `v.len()`, `v.get(i)`, `v.first()`, `v.last()`), option
-    combinators, `map_err` and scalar methods are available without imports (`core` and `scalar`).
-  - `use vecs;` for `v.sort()`, `use iter;` for `v.iter()`, `v.into_iter()` and **range
-    values** such as `(0..n).count()`. A `for i in 0..n` loop needs neither.
+- **Built-in method resolution (S15) and explicit imports.** A type's own methods travel with
+  the type, and standard built-in methods from `strings`, `vecs`, `iter`, `math`, `bytes`, `clone`,
+  `default`, `sync`, and `chan` (including range values such as `(0..n).count()`) resolve
+  automatically from the receiver's type on demand without `use` (linking only modules actually
+  called). Explicit `use` is still required for qualified module calls (such as `hash::fnv1a64(bytes)`),
+  for user-defined interface extensions, and for the three explicit-import stdlib exceptions: `pool`
+  (`v.par_map(f)`), `sha256`, and `xxhash`. Importing a dependency that uses a module never leaks
+  that module's explicit imports into the caller.
     `v.into_iter()` consumes the vector in O(1) (`$no_alloc`) and returns a concrete
     `iter::IntoIter<T>` tracking `[head..tail]` over the owned buffer without reversing upfront.
     No callback is boxed, even on early exit; unconsumed elements still belong to the iterator and
