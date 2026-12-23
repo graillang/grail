@@ -1532,6 +1532,124 @@ fn main() {
   };
 }
 
+function genPhase4ContainersCustomDerive(rng, multiMod) {
+  const k1 = rng.int(1, 30);
+  const k2 = rng.int(31, 60);
+  const failAt = rng.int(1, 2);
+  const helper = `module helper;
+
+$derive(Error)
+pub struct BuildErr { pub at: u64 }
+
+pub interface ReadField {
+    fn read_f(step: &mut u64) -> BuildErr!Self;
+}
+
+pub interface AutoBuild {
+    fn build(step: &mut u64) -> BuildErr!Self {
+        Ok(Self {
+            @for f in fields(Self) {
+                @f: ReadField::read_f<f.type>(step)?,
+            }
+        })
+    }
+}
+
+pub interface Tagged {
+    fn field_count(&self) -> u64 {
+        mut n := 0u64;
+        @for _ in fields(Self) { n += 1; }
+        n
+    }
+}
+
+impl ReadField for u64 {
+    fn read_f(step: &mut u64) -> BuildErr!u64 {
+        cur := step.*;
+        step.* = cur + 1;
+        if cur == ${failAt} { return Err(BuildErr { at: cur }); }
+        Ok(cur + ${k1})
+    }
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use rc;
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+$derive(Eq, Ord, Hash, Clone, Debug, ${p}Tagged)
+pub struct Bundle {
+    pub arr: [2]string,
+    pub vec: []u64,
+    pub opt: (u64, string)?,
+    pub bx: Box<u64>,
+    pub tup: (u8, i8, bool),
+}
+
+pub struct Part { pub id: u64, pub label: string }
+impl ${p}ReadField for Part {
+    fn read_f(step: &mut u64) -> ${p}BuildErr!Part {
+        cur := step.*;
+        step.* = cur + 1;
+        if cur == ${failAt} { return Err(${p}BuildErr { at: cur }); }
+        Ok(Part { id: cur + ${k2}, label: f"p{cur}" })
+    }
+}
+
+$derive(${p}AutoBuild)
+pub struct Rec3 {
+    pub a: Part,
+    pub b: Part,
+    pub c: u64,
+}
+
+fn main() {
+    b1 := Bundle {
+        arr: ["aa".to_string(), "bb".to_string()],
+        vec: []u64[${k1}u64, ${k2}u64],
+        opt: Some((${k1}u64, "hi".to_string())),
+        bx: Box::new(${k2}u64),
+        tup: (1u8, -2i8, true),
+    };
+    mut b2 := b1.clone();
+    b2.arr[1] = "zz".to_string();
+    b2.vec.push(99);
+    ord_ok := (b1 < b2) && (b1 != b2) && (b1.arr[1] == "bb");
+
+    mut bm := [Bundle: u64]();
+    bm.insert(b1.clone(), ${k1});
+    h_ok := (bm.get(&b1) ?? &0).* == ${k1};
+
+    mut m1 := [string: []u64]();
+    m1.insert("x".to_string(), []u64[${k1}u64]);
+    m1.insert("y".to_string(), []u64[${k2}u64]);
+    mut m2 := [string: []u64]();
+    m2.insert("y".to_string(), []u64[${k2}u64]);
+    m2.insert("x".to_string(), []u64[${k1}u64]);
+    m_ok := (m1 == m2) && (m1.clone() == m2);
+
+    r1 := rc::Rc::new(${k1}u64);
+    a1 := rc::Arc::new(${k2}u64);
+    ra_ok := (r1 == r1.clone()) && (a1 == a1.clone());
+
+    mut s_fail := 0u64;
+    err_at := match ${p}AutoBuild::build<Rec3>(&mut s_fail) {
+        Ok(_) => 999u64,
+        Err(e) => e.at,
+    };
+    mut s_ok := 10u64;
+    sum_ok := match ${p}AutoBuild::build<Rec3>(&mut s_ok) {
+        Ok(r) => r.a.id + r.b.id + r.c,
+        Err(_) => 0u64,
+    };
+    println(f"{ord_ok}:{h_ok}:{m_ok}:{ra_ok}:{b1.field_count()}:{err_at}:{sum_ok}:{f\"{b1.opt}\".len() > 4}");
+}
+`;
+  return {
+    family: 'phase4_containers_custom_derive',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -1552,6 +1670,7 @@ const VALID_GENERATORS = [
   genPhase4GenericDynElision,
   genPhase4IfaceEffectsEp,
   genPhase4S18ConstNum,
+  genPhase4ContainersCustomDerive,
 ];
 
 function generateValid(seed, index) {
