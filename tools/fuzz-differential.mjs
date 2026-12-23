@@ -1905,6 +1905,111 @@ fn main() {
   };
 }
 
+
+function genPhase5FixedArraysValGenerics(rng, multiMod) {
+  const k1 = rng.int(1, 15);
+  const k2 = rng.int(1, 15);
+  const k3 = rng.int(1, 15);
+  const helper = `module helper;
+use ops;
+
+$copy
+pub struct Matrix<@R: u64, @C: u64> { pub data: [R][C]i64 }
+
+impl<@R: u64, @K: u64, @C: u64> ops::Mul<Matrix<K, C>> for Matrix<R, K> {
+    type Output = Matrix<R, C>;
+    fn mul(&self, rhs: &Matrix<K, C>) -> Matrix<R, C> {
+        mut out: [R][C]i64 = [[0; C]; R];
+        for r in R {
+            for c in C {
+                mut acc := 0i64;
+                for k in K { acc += self.data[r][k] * rhs.data[k][c]; }
+                out[r][c] = acc;
+            }
+        }
+        Matrix { data: out }
+    }
+}
+
+pub interface Meter { fn v(&self) -> u64; }
+
+pub fn sum_meters(arr: [2]Box<dyn Meter>) -> u64 {
+    mut s := 0u64;
+    for m in arr { s += m.v(); }
+    s
+}
+
+pub struct Boxed { pub s: string }
+impl Boxed {
+    pub fn as_view(&self) -> (&str)? { Some(&self.s[..]) }
+}
+pub fn opt_chain(opt: (&Boxed)?) -> (&str)? {
+    opt.and_then(|x| x.as_view())
+}
+pub fn opt_map_view(opt: (&Boxed)?) -> (&str)? {
+    opt.map(|x| &x.s[..])
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use ops;
+${multiMod ? '' : helper.replace(/^module helper;\nuse ops;\n/, '')}
+struct M { n: u64 }
+impl ${p}Meter for M { fn v(&self) -> u64 { self.n } }
+
+$linear struct Tok { id: u64 }
+fn spend(t: Tok) -> u64 { Tok { id } := t; id }
+
+fn dbl_sum<@N: u64>(a: &[N]u64) -> u64 {
+    mut out: [N * 2 + 1]u64 = [1; N * 2 + 1];
+    for i in N {
+        out[i] = a[i];
+        out[i + N] = a[i] * 2;
+    }
+    mut s := 0u64;
+    for i in (N * 2 + 1) { s += out[i]; }
+    s
+}
+
+fn main() {
+    a := ${p}Matrix<2, 3> { data: [[${k1}, 2, 3], [4, ${k2}, 6]] };
+    b := ${p}Matrix<3, 2> { data: [[7, 8], [9, ${k3}], [11, 12]] };
+    c := a * b;
+
+    src: [3]u64 = [${k1}, ${k2}, ${k3}];
+    ds := dbl_sum<3>(&src);
+
+    x := ${k1}u64;
+    y := ${k2}u64;
+    refs: [2]&u64 = [&x, &y];
+    mut mx := ${k1}u64;
+    mut my := ${k2}u64;
+    mrefs: [2]&mut u64 = [&mut mx, &mut my];
+    for r in mrefs { r.* += 3; }
+
+    fns: [2]Box<Fn<Owned>() -> u64> = [Box::new(|| ${k1}u64), Box::new(|| ${k2}u64)];
+    mut fsum := 0u64;
+    for f in fns { fsum += f(); break; }
+
+    msum := ${p}sum_meters([Box::new(M { n: ${k1} }), Box::new(M { n: ${k3} })]);
+
+    toks: [2]Tok = [Tok { id: ${k1} }, Tok { id: ${k2} }];
+    mut tsum := 0u64;
+    for t in toks { tsum += spend(t); }
+
+    bx := ${p}Boxed { s: "p53".to_string() };
+    v1 := ${p}opt_chain(Some(&bx)).expect("v1");
+    v2 := ${p}opt_map_view(Some(&bx)).expect("v2");
+
+    println(f"{c.data[0][0]},{c.data[1][1]}:{ds}:{refs[0].* + refs[1].*}:{mx},{my}:{fsum}:{msum}:{tsum}:{v1}:{v2}");
+}
+`;
+  return {
+    family: 'phase5_fixed_arrays_val_generics',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -1929,6 +2034,7 @@ const VALID_GENERATORS = [
   genPhase4S17SomeOpaque,
   genPhase5DerefSwapMapOps,
   genPhase5ElidedViewParamBounds,
+  genPhase5FixedArraysValGenerics,
 ];
 
 function generateValid(seed, index) {
@@ -1984,7 +2090,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'size') {
-    const variant = rng.int(0, 5);
+    const variant = rng.int(0, 6);
+    if (variant === 6) {
+      return { cls, kind: 'size_const_expr_arr_mismatch', files: { 'main.grl': `fn take_dbl<@N: u64>(a: &[N * 2]u64) -> u64 { a.len() }\nfn main() { bad: [5]u64 = [1, 2, 3, 4, ${k}]; _ := take_dbl<2>(&bad); }\n` } };
+    }
     if (variant === 5) {
       return { cls, kind: 'size_non_exhaustive_u8_range', files: { 'main.grl': `fn f(x: u8) -> u64 { match x { ..=254 => ${k} } }\nfn main() { _ := f(0); }\n` } };
     }
@@ -2056,7 +2165,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'must_use') {
-    const variant = rng.int(0, 4);
+    const variant = rng.int(0, 5);
+    if (variant === 5) {
+      return { cls, kind: 'must_use_linear_arr_early_return', files: { 'main.grl': `$linear struct Tok { id: u64 }\nfn spend(t: Tok) -> u64 { Tok { id } := t; id }\nfn go() -> u64 { a: [2]Tok = [Tok { id: ${k} }, Tok { id: 2 }]; for t in a { return spend(t); } 0 }\nfn main() { _ := go(); }\n` } };
+    }
     if (variant === 4) {
       return { cls, kind: 'must_use_linear_struct_variant_rest', files: { 'main.grl': `$linear struct Tok { id: u64 }\nenum E { Send { a: Tok, b: Tok } }\nfn eat(t: Tok) { { id } := t; _ := id; }\nfn main() { e := E::Send { a: Tok { id: ${k} }, b: Tok { id: 1 } }; match e { .Send { a, .. } => eat(a) } }\n` } };
     }
