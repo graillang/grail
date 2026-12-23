@@ -683,6 +683,21 @@ struct LvMemo {
     r: u64,
     file: u64
 }
+// Linear integer inequality `sum(coefs[i] * vars[i]) <= rhs` over Z (Phase 7 bounded solver).
+struct LinFact {
+    vars: [][]u8,
+    coefs: []i64,
+    rhs: i64,
+}
+struct LinExpr {
+    vars: [][]u8,
+    coefs: []i64,
+    konst: i64,
+}
+struct LinRow {
+    coefs: []i64,
+    rhs: i64,
+}
 struct Atom {
     // 0 `<`, 1 `<=`, 2 `==`, 3 `%`, 4 `finite`, 5 `nan`, 6 `!=`.
     rel: u64,
@@ -1233,6 +1248,9 @@ struct C {
     pv_on: u64,
     pv_facts: []Atom,
     pv_marks: []u64,
+    pv_lin: []LinFact,
+    pv_lin_marks: []u64,
+    pv_lin_pending: []LinFact,
     pv_trmarks: []u64,
     pv_trail: []Atom,
     // The block each `pv_trail` atom came back into: a fact a binding shadowed belongs to the block
@@ -1600,6 +1618,7 @@ struct C {
     // call edges the emitter recorded as it wrote the body, and the facts the fixpoint settles.
     fx_any: u64,
     fx_cur: u64,
+    fx_entry_check: u64,
     // The validation replay's partial record is not an emitted body. In particular it must
     // not turn on recording of indirect calls, erased cleanup or worker obligations via fx_cur.
     fx_template: u64,
@@ -14589,7 +14608,9 @@ fn ref_check(c: &mut C, pred: Pred, names: &[[]u8], slots: &[u64], tys: &[u64], 
         c.pos = saved;
     }
     n := ref_number(&mut c);
+    saved_ec := if at_entry != 0 { types::replace(&mut c.fx_entry_check, 1) } else { c.fx_entry_check };
     v := pred_value(&mut c, Pred { file: pred.file, lo: pred.lo, hi: pred.hi }, &names, &slots, &tys);
+    c.fx_entry_check = saved_ec;
     if c.raw == 0 {
         strict_condition(&mut c, v.ty);
     }
@@ -15432,8 +15453,8 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> []u8 {
         used.* = 3;
         return copy_bytes("u64::MAX");
     }
-    // Inside a struct field predicate, `self.field` / `self.field.len()` refers to `field` / `field.len`.
-    if (c.pv_pred_mode != 0) && same(t, "self") && (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) {
+    // Inside a struct field predicate (`pv_pred_mode == 2`), `self.field` / `self.field.len()` refers to `field` / `field.len`.
+    if (c.pv_pred_mode == 2) && same(t, "self") && (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) {
         f := tok_text(&mut c, at + 2);
         if (kind_at(&mut c, at + 3) == 46) && (kind_at(&mut c, at + 4) == 1) && is_at(&mut c, at + 4, "len") && (kind_at(&mut c, at + 5) == 40) && (kind_at(&mut c, at + 6) == 41) {
             used.* = 7;
@@ -15483,12 +15504,23 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> []u8 {
                 return out;
             }
         }
+        wbits := pv_widening_cast_bits(tok_text(&mut c, at + 2));
+        if (wbits != 0) && (c.pv_pred_mode == 0) {
+            l := find_local(&mut c, t);
+            if l != 0 {
+                sbits := pv_unsigned_bits(&mut c, local_ty(&mut c, l - 1));
+                if (sbits != 0) && (sbits <= wbits) {
+                    used.* = 5;
+                    return t;
+                }
+            }
+        }
     }
     // `ROOT.FIELD` and `ROOT.FIELD.len()`, when nothing in this body can write the field: the term
     // is the path, and it means one value for as long as the binding lives (pv_field_stable).
-    if (c.pv_pred_mode == 0) && (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) != 40) {
+    if (c.pv_pred_mode <= 1) && (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) != 40) {
         f := tok_text(&mut c, at + 2);
-        if pv_field_stable(&mut c, t, f) || pv_field_tracked(&mut c, t, f) {
+        if (c.pv_pred_mode == 1) || pv_field_stable(&mut c, t, f) || pv_field_tracked(&mut c, t, f) {
             mut out := t.clone();
             out.push(46);
             push_bytes(&mut out, f);
@@ -15497,6 +15529,11 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> []u8 {
                 if is_at(&mut c, at + 4, "len") {
                     push_bytes(&mut out, ".len");
                     used.* = 7;
+                } else {
+                    wbits := pv_widening_cast_bits(tok_text(&mut c, at + 4));
+                    if (wbits != 0) && (pv_term_unsigned_bits(&mut c, out) != 0) && (pv_term_unsigned_bits(&mut c, out) <= wbits) {
+                        used.* = 7;
+                    }
                 }
             }
             return out;
@@ -15725,7 +15762,7 @@ fn pv_field_facts(c: &mut C, term: &[u8], facts: &mut []Atom) {
         f := c.decls[d].first + j;
         pred := Pred { file: c.fields[f].pred.file, lo: c.fields[f].pred.lo, hi: c.fields[f].pred.hi };
         mut atoms := []Atom();
-        if !pv_read_pred(&mut c, pred, &mut atoms) {
+        if !pv_read_pred_partial_mode(&mut c, pred, 2, &mut atoms) {
             continue;
         }
         mut ok := 1;
@@ -15822,7 +15859,7 @@ fn pv_atom_span(c: &mut C, lo0: u64, hi0: u64, atom: &mut Atom) -> bool {
     if lo >= hi {
         return false;
     }
-    // `x.is_finite()` / `x.is_nan()`
+    // `x.is_finite()` / `x.is_nan()` / `v.is_empty()`
     if (hi >= lo + 5) && (kind_at(&mut c, hi - 4) == 46) && (kind_at(&mut c, hi - 2) == 40) && (kind_at(&mut c, hi - 1) == 41) {
         m := pv_tok(&mut c, hi - 3);
         if same(m, "is_finite") || same(m, "is_nan") {
@@ -15833,6 +15870,15 @@ fn pv_atom_span(c: &mut C, lo0: u64, hi0: u64, atom: &mut Atom) -> bool {
                     rel = 5;
                 }
                 atom.* = Atom { rel: rel, a: t1, b: []u8(), k: 0, ao: 0, bo: 0 };
+                return true;
+            }
+        }
+        if same(m, "is_empty") && ((c.pv_pred_mode != 0) || pv_receiver_builtin_pure(&mut c, lo, hi - 4, "is_empty")) {
+            t1 := pv_span_term(&mut c, lo, hi - 4);
+            if t1.len() != 0 {
+                mut len_t := t1.clone();
+                push_bytes(&mut len_t, ".len");
+                atom.* = Atom { rel: 2, a: len_t, b: copy_bytes("0"), k: 0, ao: 0, bo: 0 };
                 return true;
             }
         }
@@ -16015,16 +16061,34 @@ fn pv_opaque(t: &[u8], o: i64) -> []u8 {
 // Whether a term is a `u64` in this body: an integer literal, a length, a `u64` local or parameter,
 // a `u64` field of a record local, or an opaque term over one of those. The no-wrap conditions are
 // stated for `u64`; a sized or signed term wraps at another boundary and is never normalised.
-fn pv_u64_term(c: &mut C, t: &[u8]) -> bool {
-    if pv_digits(t) || same(t, "u64::MAX") {
-        return true;
+fn pv_widening_cast_bits(m: &[u8]) -> u64 {
+    if same(m, "u64") { return 64; }
+    if same(m, "u32") { return 32; }
+    if same(m, "u16") { return 16; }
+    return 0;
+}
+fn pv_unsigned_bits(c: &mut C, ty0: u64) -> u64 {
+    if ty0 == 0 { return 64; }
+    ty := base_type(&mut c, ty0);
+    if ty == 0 { return 64; }
+    if (ty_kind(&mut c, ty) == 18) && (ty_mode(&mut c, ty) == 0) {
+        return ty_arg(&mut c, ty);
     }
+    return 0;
+}
+fn pv_narrow_upper(c: &mut C, ty0: u64) -> i64 {
+    b := pv_unsigned_bits(&mut c, ty0);
+    if b == 8 { return 255; }
+    if b == 16 { return 65535; }
+    if b == 32 { return 4294967295; }
+    return -1;
+}
+fn pv_term_unsigned_bits(c: &mut C, t: &[u8]) -> u64 {
+    if pv_digits(t) || same(t, "u64::MAX") { return 64; }
     mut n := pv_opaque_at(t);
-    if n == 0 {
-        n = t.len();
-    }
+    if n == 0 { n = t.len(); }
     if (4 < n) && (t[n - 4] == 46) && (t[n - 3] == 108) && (t[n - 2] == 101) && (t[n - 1] == 110) {
-        return true;
+        return 64;
     }
     mut root := []u8();
     mut field := []u8();
@@ -16033,34 +16097,35 @@ fn pv_u64_term(c: &mut C, t: &[u8]) -> bool {
         if (t[i] == 46) && (dotted == 0) {
             dotted = 1;
         } else {
-            if dotted == 0 {
-                root.push(t[i]);
-            } else {
-                field.push(t[i]);
-            }
+            if dotted == 0 { root.push(t[i]); } else { field.push(t[i]); }
         }
     }
     l := find_local(&mut c, root);
-    if l == 0 {
-        return false;
-    }
+    if l == 0 { return 0; }
     mut ty := local_ty(&mut c, l - 1);
     if dotted == 0 {
-        return ty == 0;
+        return pv_unsigned_bits(&mut c, ty);
     }
-    if ty_kind(&mut c, ty) == 7 {
-        ty = ty_arg(&mut c, ty);
-    }
+    if ty_kind(&mut c, ty) == 7 { ty = ty_arg(&mut c, ty); }
     ty = base_type(&mut c, ty);
-    if ty_kind(&mut c, ty) != 8 {
-        return false;
-    }
+    if ty_kind(&mut c, ty) != 8 { return 0; }
     d := ty_arg(&mut c, ty);
     idx := field_index(&mut c, d, field);
-    if idx == 0 {
-        return false;
-    }
-    return field_type(&mut c, ty, idx - 1) == 0;
+    if idx == 0 { return 0; }
+    return pv_unsigned_bits(&mut c, field_type(&mut c, ty, idx - 1));
+}
+fn pv_term_narrow_upper(c: &mut C, t: &[u8]) -> i64 {
+    b := pv_term_unsigned_bits(&mut c, t);
+    if b == 8 { return 255; }
+    if b == 16 { return 65535; }
+    if b == 32 { return 4294967295; }
+    return -1;
+}
+fn pv_u64_term(c: &mut C, t: &[u8]) -> bool {
+    return pv_term_unsigned_bits(&mut c, t) == 64;
+}
+fn pv_unsigned_term(c: &mut C, t: &[u8]) -> bool {
+    return pv_term_unsigned_bits(&mut c, t) != 0;
 }
 fn pv_float_term(c: &mut C, t: &[u8]) -> bool {
     if t.len() == 0 {
@@ -16267,11 +16332,11 @@ fn pv_nw(c: &mut C, facts: &[Atom], t: &[u8], o: i64) -> bool {
 // Both a direct inequality and the failure of an equality exclude an endpoint. Only
 // zero-offset comparisons qualify: x != MAX - 1 does not give x < MAX.
 fn pv_endpoint_ne(c: &mut C, a: &[u8], b: &[u8], out: &mut []Atom) -> bool {
-    if (same(a, "0") && pv_u64_term(&mut c, b)) || (same(b, "u64::MAX") && pv_u64_term(&mut c, a)) {
+    if (same(a, "0") && pv_unsigned_term(&mut c, b)) || (same(b, "u64::MAX") && pv_unsigned_term(&mut c, a)) {
         pv_add(&mut out, 0, a, b, 0);
         return true;
     }
-    if (same(b, "0") && pv_u64_term(&mut c, a)) || (same(a, "u64::MAX") && pv_u64_term(&mut c, b)) {
+    if (same(b, "0") && pv_unsigned_term(&mut c, a)) || (same(a, "u64::MAX") && pv_unsigned_term(&mut c, b)) {
         pv_add(&mut out, 0, b, a, 0);
         return true;
     }
@@ -16515,6 +16580,74 @@ fn pv_atoms(c: &mut C, lo0: u64, hi0: u64, out: &mut []Atom) -> bool {
 }
 // Read a predicate's atoms where it is written. A predicate carried by an interface is its own
 // virtual source, so the file is switched for the read and switched back.
+fn pv_atoms_partial(c: &mut C, lo0: u64, hi0: u64, out: &mut []Atom) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi {
+        return false;
+    }
+    mut depth: i64 = 0;
+    mut has_and := false;
+    mut i := lo;
+    while i < hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 {
+                return false;
+            }
+            depth -= 1;
+        } else if depth == 0 {
+            if (k == 274) || (k == 124) {
+                return false;
+            }
+            if k == 273 {
+                has_and = true;
+            }
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return false;
+    }
+    if has_and {
+        mut start := lo;
+        mut d2: i64 = 0;
+        mut j := lo;
+        before := out.len();
+        while j <= hi {
+            mut kj := 0;
+            if j < hi {
+                kj = kind_at(&mut c, j);
+            }
+            if (kj == 40) || (kj == 91) || (kj == 123) {
+                d2 += 1;
+            } else if (kj == 41) || (kj == 93) || (kj == 125) {
+                d2 -= 1;
+            }
+            if (j == hi) || ((d2 == 0) && (kj == 273)) {
+                pv_atoms_partial(&mut c, start, j, &mut out);
+                start = j + 1;
+            }
+            j += 1;
+        }
+        return out.len() > before;
+    }
+    if kind_at(&mut c, lo) == 33 {
+        return pv_parse_negated(&mut c, lo + 1, hi, &mut out);
+    }
+    if 32 <= out.len() {
+        return false;
+    }
+    mut atom := Atom { rel: 0, a: []u8(), b: []u8(), k: 0, ao: 0, bo: 0 };
+    if !pv_atom_span(&mut c, lo, hi, &mut atom) {
+        return false;
+    }
+    out.push(atom);
+    return true;
+}
 fn pv_read_pred(c: &mut C, pred: Pred, out: &mut []Atom) -> bool {
     pf := pred.file;
     plo := pred.lo;
@@ -16539,6 +16672,32 @@ fn pv_read_pred(c: &mut C, pred: Pred, out: &mut []Atom) -> bool {
         c.pos = saved_pos;
     }
     return ok;
+}
+fn pv_read_pred_partial_mode(c: &mut C, pred: Pred, mode: u64, out: &mut []Atom) -> bool {
+    pf := pred.file;
+    plo := pred.lo;
+    phi := pred.hi;
+    if (phi == 0) || (pf == 0) {
+        return false;
+    }
+    saved_file := c.file;
+    saved_pos := c.pos;
+    if saved_file != pf {
+        load_file(&mut c, pf);
+        c.file = pf;
+    }
+    c.pv_pred_mode = mode;
+    ok := pv_atoms_partial(&mut c, plo, phi, &mut out);
+    c.pv_pred_mode = 0;
+    if saved_file != pf {
+        load_file(&mut c, saved_file);
+        c.file = saved_file;
+        c.pos = saved_pos;
+    }
+    return ok;
+}
+fn pv_read_pred_partial(c: &mut C, pred: Pred, out: &mut []Atom) -> bool {
+    return pv_read_pred_partial_mode(&mut c, pred, 1, &mut out);
 }
 fn pv_add(facts: &mut []Atom, rel: u64, a: &[u8], b: &[u8], k: i64) {
     for i in facts.len() {
@@ -16611,7 +16770,7 @@ fn pv_negation_c(c: &mut C, atoms: &[Atom], out: &mut []Atom) {
     }
     if rel == 0 {
         // `!(0 < u)` on `u64` is `u == 0`; in general `!(a < b + k)` is `b <= a - k`.
-        if (k == 0) && same(a, "0") && pv_u64_term(&mut c, b) {
+        if (k == 0) && same(a, "0") && pv_unsigned_term(&mut c, b) {
             pv_add(&mut out, 2, b, "0", 0);
             return;
         }
@@ -17123,6 +17282,12 @@ fn pv_implies_c(c: &mut C, facts: &[Atom], rel: u64, x: &[u8], y: &[u8], k: i64)
     if ((rel == 1) || (rel == 2)) && same(x, y) && (k == 0) && pv_float_term(&mut c, x) && !pv_float_non_nan(&facts, x) {
         return false;
     }
+    if (rel == 1) && (k == 0) && same(x, "0") && pv_unsigned_term(&mut c, y) {
+        return true;
+    }
+    if (rel == 1) && (k == 0) && same(y, "u64::MAX") && pv_unsigned_term(&mut c, x) {
+        return true;
+    }
     mut steps := 0;
     r := pv_implies(&facts, rel, x, y, k, &mut steps);
     ab_charge(&mut c, AB_PROOF, steps);
@@ -17131,6 +17296,12 @@ fn pv_implies_c(c: &mut C, facts: &[Atom], rel: u64, x: &[u8], y: &[u8], k: i64)
 fn pv_holds_c(c: &mut C, facts: &[Atom], rel: u64, x: &[u8], y: &[u8], k: i64) -> bool {
     if ((rel == 1) || (rel == 2)) && same(x, y) && (k == 0) && pv_float_term(&mut c, x) && !pv_float_non_nan(&facts, x) {
         return false;
+    }
+    if (rel == 1) && (k == 0) && same(x, "0") && pv_unsigned_term(&mut c, y) {
+        return true;
+    }
+    if (rel == 1) && (k == 0) && same(y, "u64::MAX") && pv_unsigned_term(&mut c, x) {
+        return true;
     }
     mut steps := 0;
     r := pv_holds(&facts, rel, x, y, k, &mut steps);
@@ -17157,14 +17328,13 @@ fn pv_rename(t: &[u8], from: &[[]u8], to: &[[]u8]) -> []u8 {
         if same(from[i], t) {
             return copy_bytes(to[i]);
         }
-        mut len_form := from[i].clone();
-        push_bytes(&mut len_form, ".len");
-        if same(len_form, t) {
+        fl := from[i].len();
+        if (t.len() > fl + 1) && (t[fl] == 46) && same(slice_bytes(t, 0, fl), from[i]) {
             if pv_literal(to[i]) || (pv_opaque_at(to[i]) != 0) {
                 return []u8();
             }
             mut out := to[i].clone();
-            push_bytes(&mut out, ".len");
+            push_bytes(&mut out, slice_bytes(t, fl, t.len()));
             return out;
         }
     }
@@ -17365,9 +17535,1091 @@ fn pv_span_mutates(c: &mut C, lo0: u64, hi0: u64) -> bool {
 }
 // The facts the function being compiled assumes at its body's start: each refined parameter's
 // predicate holds here, because the entry checked it or the caller proved it.
+// ---- Phase 7 bounded linear integer arithmetic + row-rule solver -------------------------
+const PV_LIN_MAX: i64 = 1152921504606846976; // 2^60
+const PV_ARITH_CAP: i64 = 1125899906842624;  // 2^50 (safe arithmetic overflow cap, well inside PV_LIN_MAX)
+const PV_ALLOC_MAX: i64 = 140737488355328;   // 2^47 (largest possible allocation/slice length)
+
+fn pv_lin_abs(x: i64) -> i64 {
+    if x < 0 { return 0 - x; }
+    return x;
+}
+fn pv_lin_add(a: i64, b: i64, ok: &mut bool) -> i64 {
+    if !ok.* { return 0; }
+    if (a > PV_LIN_MAX) || (a < 0 - PV_LIN_MAX) || (b > PV_LIN_MAX) || (b < 0 - PV_LIN_MAX) {
+        ok.* = false;
+        return 0;
+    }
+    if (b > 0) && (a > PV_LIN_MAX - b) { ok.* = false; return 0; }
+    if (b < 0) && (a < (0 - PV_LIN_MAX) - b) { ok.* = false; return 0; }
+    return a + b;
+}
+fn pv_lin_mul(a: i64, b: i64, ok: &mut bool) -> i64 {
+    if !ok.* { return 0; }
+    aa := pv_lin_abs(a);
+    bb := pv_lin_abs(b);
+    if (aa == 0) || (bb == 0) { return 0; }
+    if aa > PV_LIN_MAX / bb { ok.* = false; return 0; }
+    return a * b;
+}
+fn pv_lin_gcd(a0: i64, b0: i64) -> i64 {
+    mut a := pv_lin_abs(a0).u64();
+    mut b := pv_lin_abs(b0).u64();
+    while b != 0 {
+        t := a % b;
+        a = b;
+        b = t;
+    }
+    return a.i64();
+}
+fn pv_lin_floor_div(a: i64, d: i64) -> i64 {
+    q := a / d;
+    r := a % d;
+    if (r != 0) && (a < 0) {
+        return q - 1;
+    }
+    return q;
+}
+fn pv_lin_copy(f: &LinFact) -> LinFact {
+    mut vs := [][]u8();
+    mut cs := []i64();
+    for i in f.vars.len() {
+        vs.push(f.vars[i].clone());
+        cs.push(f.coefs[i]);
+    }
+    return LinFact { vars: vs, coefs: cs, rhs: f.rhs };
+}
+fn pv_lin_copy_vec(src: &[LinFact]) -> []LinFact {
+    mut out := []LinFact();
+    for i in src.len() { out.push(pv_lin_copy(&src[i])); }
+    return out;
+}
+fn pv_lin_push(dst: &mut []LinFact, f: &LinFact) {
+    if dst.len() >= 128 { return; }
+    for i in dst.len() {
+        if (dst[i].rhs == f.rhs) && (dst[i].vars.len() == f.vars.len()) {
+            mut eq := true;
+            for j in f.vars.len() {
+                if (dst[i].coefs[j] != f.coefs[j]) || !same(dst[i].vars[j], f.vars[j]) {
+                    eq = false;
+                    break;
+                }
+            }
+            if eq { return; }
+        }
+    }
+    dst.push(pv_lin_copy(&f));
+}
+fn pv_lin_var_mentions(v: &[u8], name: &[u8], keep_len: bool) -> bool {
+    if (v.len() > 2) && (v[0] == 42) {
+        mut sep := 0;
+        for i in 1..v.len() {
+            if v[i] == 42 { sep = i; break; }
+        }
+        if (sep > 1) && (sep + 1 < v.len()) {
+            return pv_lin_var_mentions(v[1..sep], name, keep_len) || pv_lin_var_mentions(v[(sep + 1)..], name, keep_len);
+        }
+    }
+    if !pv_mentions(v, name) { return false; }
+    if keep_len && pv_len_of(v, name) { return false; }
+    return true;
+}
+fn pv_lin_kill_c(c: &mut C, name: &[u8], keep_len: bool) {
+    if c.pv_lin.len() == 0 { return; }
+    mut keep := []LinFact();
+    mut below := []u64();
+    mut kept := 0;
+    for i in c.pv_lin.len() {
+        below.push(kept);
+        mut hit := false;
+        for j in c.pv_lin[i].vars.len() {
+            if pv_lin_var_mentions(c.pv_lin[i].vars[j], name, keep_len) {
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            keep.push(pv_lin_copy(&c.pv_lin[i]));
+            kept += 1;
+        }
+    }
+    if kept == c.pv_lin.len() { return; }
+    for j in c.pv_lin_marks.len() {
+        m := c.pv_lin_marks[j];
+        if m < below.len() {
+            c.pv_lin_marks[j] = below[m];
+        } else {
+            c.pv_lin_marks[j] = kept;
+        }
+    }
+    c.pv_lin = keep;
+}
+fn pv_lin_lex_le(a: &[u8], b: &[u8]) -> bool {
+    n := if a.len() < b.len() { a.len() } else { b.len() };
+    for i in n {
+        if a[i] != b[i] { return a[i] < b[i]; }
+    }
+    return a.len() <= b.len();
+}
+fn pv_lin_prod_name(a: &[u8], b: &[u8]) -> []u8 {
+    mut out := []u8();
+    out.push(42);
+    if pv_lin_lex_le(a, b) {
+        push_bytes(&mut out, a);
+        out.push(42);
+        push_bytes(&mut out, b);
+    } else {
+        push_bytes(&mut out, b);
+        out.push(42);
+        push_bytes(&mut out, a);
+    }
+    return out;
+}
+fn pv_lin_expr_add_term(e: &mut LinExpr, v: &[u8], c0: i64, ok: &mut bool) {
+    if c0 == 0 { return; }
+    for i in e.vars.len() {
+        if same(e.vars[i], v) {
+            e.coefs[i] = pv_lin_add(e.coefs[i], c0, ok);
+            return;
+        }
+    }
+    if e.vars.len() >= 16 { ok.* = false; return; }
+    e.vars.push(copy_bytes(v));
+    e.coefs.push(c0);
+}
+fn pv_lin_expr_combine(a: &LinExpr, b: &LinExpr, scale_b: i64, ok: &mut bool) -> LinExpr {
+    mut out := LinExpr { vars: [][]u8(), coefs: []i64(), konst: a.konst };
+    for i in a.vars.len() {
+        pv_lin_expr_add_term(&mut out, a.vars[i], a.coefs[i], ok);
+    }
+    bk := pv_lin_mul(b.konst, scale_b, ok);
+    out.konst = pv_lin_add(out.konst, bk, ok);
+    for i in b.vars.len() {
+        bc := pv_lin_mul(b.coefs[i], scale_b, ok);
+        pv_lin_expr_add_term(&mut out, b.vars[i], bc, ok);
+    }
+    mut vs := [][]u8();
+    mut cs := []i64();
+    for i in out.vars.len() {
+        if out.coefs[i] != 0 {
+            vs.push(out.vars[i].clone());
+            cs.push(out.coefs[i]);
+        }
+    }
+    return LinExpr { vars: vs, coefs: cs, konst: out.konst };
+}
+fn pv_lin_le_fact(lhs: &LinExpr, rhs: &LinExpr, strict: bool, ok: &mut bool) -> LinFact {
+    diff := pv_lin_expr_combine(lhs, rhs, -1, ok);
+    mut r := pv_lin_add(0, 0 - diff.konst, ok);
+    if strict { r = pv_lin_add(r, -1, ok); }
+    return LinFact { vars: diff.vars, coefs: diff.coefs, rhs: r };
+}
+fn pv_lin_slack_name(prefix: u8, id: &mut u64) -> []u8 {
+    mut s := []u8();
+    s.push(35);
+    s.push(prefix);
+    decimal(&mut s, id.*);
+    id.* += 1;
+    return s;
+}
+fn pv_lin_is_unsigned_var(c: &mut C, v: &[u8]) -> bool {
+    if v.len() == 0 { return false; }
+    if (v[0] == 42) || (v[0] == 35) { return true; }
+    return pv_unsigned_term(&mut c, v);
+}
+fn pv_lin_is_len_var(v: &[u8]) -> bool {
+    n := v.len();
+    return (n > 4) && (v[n - 4] == 46) && (v[n - 3] == 108) && (v[n - 2] == 101) && (v[n - 1] == 110);
+}
+fn pv_span_has_min(c: &mut C, lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        if (kind_at(&mut c, i) == 1) && is_at(&mut c, i, "min") && (i > lo) && (kind_at(&mut c, i - 1) == 46) && (i + 1 < hi) && (kind_at(&mut c, i + 1) == 40) {
+            return true;
+        }
+    }
+    return false;
+}
+fn pv_lin_parse(c: &mut C, lo0: u64, hi0: u64, out: &mut LinExpr, aux: &mut []LinFact, slack: &mut u64, depth: u64) -> bool {
+    if depth > 12 { return false; }
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi { return false; }
+    // 1. Lowest precedence: bitwise `&` (`a & m`)
+    and_at := pv_find_top_op(&mut c, lo, hi, 38);
+    if and_at != 0 {
+        mut rhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+        if pv_lin_parse(&mut c, and_at + 1, hi, &mut rhs, &mut aux, &mut slack, depth + 1) {
+            sn := pv_lin_slack_name(109, &mut slack);
+            se := LinExpr { vars: [][]u8[sn.clone()], coefs: []i64[1], konst: 0 };
+            mut ok := true;
+            f1 := pv_lin_le_fact(&se, &rhs, false, &mut ok);
+            if ok { pv_lin_push(&mut aux, &f1); }
+            mut lhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+            if pv_lin_parse(&mut c, lo, and_at, &mut lhs, &mut aux, &mut slack, depth + 1) {
+                mut ok2 := true;
+                f2 := pv_lin_le_fact(&se, &lhs, false, &mut ok2);
+                if ok2 { pv_lin_push(&mut aux, &f2); }
+            }
+            out.* = se;
+            return true;
+        }
+        return false;
+    }
+    // 2. Rightmost top-level `+` or `-` (ignoring unary leading `-`)
+    mut d: i64 = 0;
+    mut add_at := 0;
+    for i in lo..hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) { d += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) { if d == 0 { return false; } d -= 1; }
+        else if (d == 0) && (i > lo) && (i + 1 < hi) && ((k == 43) || (k == 45)) {
+            add_at = i;
+        }
+    }
+    if add_at != 0 {
+        mut lhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+        mut rhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+        if !pv_lin_parse(&mut c, lo, add_at, &mut lhs, &mut aux, &mut slack, depth + 1) { return false; }
+        if !pv_lin_parse(&mut c, add_at + 1, hi, &mut rhs, &mut aux, &mut slack, depth + 1) { return false; }
+        mut ok := true;
+        scale: i64 = if kind_at(&mut c, add_at) == 43 { 1 } else { -1 };
+        res := pv_lin_expr_combine(&lhs, &rhs, scale, &mut ok);
+        if !ok { return false; }
+        out.* = res;
+        return true;
+    }
+    // 3. Rightmost top-level `*`, `/`, or `>>` (lexer emits `>>` as two touching `>` tokens, kind 62)
+    mut mul_at := 0;
+    mut mul_is_shr := false;
+    d = 0;
+    for i in lo..hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) { d += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) { if d == 0 { return false; } d -= 1; }
+        else if (d == 0) && (i > lo) && (i + 1 < hi) && ((k == 42) || (k == 47)) {
+            mul_at = i;
+            mul_is_shr = false;
+        } else if (d == 0) && (i > lo) && (i + 2 < hi) && (k == 62) && (kind_at(&mut c, i + 1) == 62) && (c.toks[i].end == c.toks[i + 1].start) {
+            mul_at = i;
+            mul_is_shr = true;
+        }
+    }
+    if mul_at != 0 {
+        op := if mul_is_shr { 272 } else { kind_at(&mut c, mul_at) };
+        if op == 42 {
+            mut lhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+            mut rhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+            if !pv_lin_parse(&mut c, lo, mul_at, &mut lhs, &mut aux, &mut slack, depth + 1) { return false; }
+            if !pv_lin_parse(&mut c, mul_at + 1, hi, &mut rhs, &mut aux, &mut slack, depth + 1) { return false; }
+            mut ok := true;
+            if lhs.vars.len() == 0 {
+                zero := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+                res := pv_lin_expr_combine(&zero, &rhs, lhs.konst, &mut ok);
+                if !ok { return false; }
+                out.* = res;
+                return true;
+            }
+            if rhs.vars.len() == 0 {
+                zero := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+                res := pv_lin_expr_combine(&zero, &lhs, rhs.konst, &mut ok);
+                if !ok { return false; }
+                out.* = res;
+                return true;
+            }
+            if (lhs.vars.len() == 1) && (lhs.coefs[0] == 1) && (lhs.konst == 0)
+                && (rhs.vars.len() == 1) && (rhs.coefs[0] == 1) && (rhs.konst == 0)
+                && ((c.pv_pred_mode != 0) || (pv_lin_is_unsigned_var(&mut c, lhs.vars[0]) && pv_lin_is_unsigned_var(&mut c, rhs.vars[0]))) {
+                pn := pv_lin_prod_name(lhs.vars[0], rhs.vars[0]);
+                out.* = LinExpr { vars: [][]u8[pn], coefs: []i64[1], konst: 0 };
+                return true;
+            }
+            return false;
+        }
+        rhs_start := if mul_is_shr { mul_at + 2 } else { mul_at + 1 };
+        rt := pv_span_term(&mut c, rhs_start, hi);
+        if !pv_digits(rt) { return false; }
+        mut dv: i64 = pv_number(rt);
+        if op == 272 {
+            if (dv < 0) || (dv > 30) { return false; }
+            dv = (1 << dv.u64()).i64();
+        }
+        if (dv < 1) || (dv > 1073741824) { return false; }
+        mut lhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+        if !pv_lin_parse(&mut c, lo, mul_at, &mut lhs, &mut aux, &mut slack, depth + 1) { return false; }
+        sn := pv_lin_slack_name(113, &mut slack);
+        se := LinExpr { vars: [][]u8[sn.clone()], coefs: []i64[1], konst: 0 };
+        scaled := LinExpr { vars: [][]u8[sn.clone()], coefs: []i64[dv], konst: 0 };
+        scaled_hi := LinExpr { vars: [][]u8[sn.clone()], coefs: []i64[dv], konst: dv - 1 };
+        mut ok1 := true;
+        f1 := pv_lin_le_fact(&scaled, &lhs, false, &mut ok1);
+        if ok1 { pv_lin_push(&mut aux, &f1); }
+        mut ok2 := true;
+        f2 := pv_lin_le_fact(&lhs, &scaled_hi, false, &mut ok2);
+        if ok2 { pv_lin_push(&mut aux, &f2); }
+        out.* = se;
+        return true;
+    }
+    // 4. Method `.min(b)`
+    mut mn := []u8();
+    mut a1_lo := 0;
+    mut a1_hi := 0;
+    mut a2_lo := 0;
+    mut a2_hi := 0;
+    dot := pv_split_method(&mut c, lo, hi, &mut mn, &mut a1_lo, &mut a1_hi, &mut a2_lo, &mut a2_hi);
+    if dot != 0 {
+        if same(mn, "min") && (a2_lo == 0) {
+            mut lhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+            mut rhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+            lok := pv_lin_parse(&mut c, lo, dot, &mut lhs, &mut aux, &mut slack, depth + 1);
+            rok := pv_lin_parse(&mut c, a1_lo, a1_hi, &mut rhs, &mut aux, &mut slack, depth + 1);
+            if lok || rok {
+                sn := pv_lin_slack_name(99, &mut slack);
+                se := LinExpr { vars: [][]u8[sn], coefs: []i64[1], konst: 0 };
+                if lok {
+                    mut ok1 := true;
+                    f1 := pv_lin_le_fact(&se, &lhs, false, &mut ok1);
+                    if ok1 { pv_lin_push(&mut aux, &f1); }
+                }
+                if rok {
+                    mut ok2 := true;
+                    f2 := pv_lin_le_fact(&se, &rhs, false, &mut ok2);
+                    if ok2 { pv_lin_push(&mut aux, &f2); }
+                }
+                out.* = se;
+                return true;
+            }
+        }
+    }
+    // 5. Single atomic term
+    mut used := 0;
+    t := pv_term(&mut c, lo, &mut used);
+    if (t.len() == 0) || (lo + used != hi) { return false; }
+    if pv_digits(t) {
+        v := pv_number(t);
+        if (v < 0) || (v > PV_LIN_MAX) { return false; }
+        out.* = LinExpr { vars: [][]u8(), coefs: []i64(), konst: v };
+        return true;
+    }
+    if (c.pv_pred_mode == 0) && !pv_unsigned_term(&mut c, t) { return false; }
+    out.* = LinExpr { vars: [][]u8[t], coefs: []i64[1], konst: 0 };
+    return true;
+}
+fn pv_lin_span_has_len(c: &mut C, lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        if (kind_at(&mut c, i) == 1) && is_at(&mut c, i, "len") && (i > lo) && (kind_at(&mut c, i - 1) == 46) {
+            return true;
+        }
+    }
+    return false;
+}
+fn pv_lin_parse_cmp_one(c: &mut C, lo0: u64, hi0: u64, negate: bool, from_pred: bool, out: &mut []LinFact, slack: &mut u64) {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi { return; }
+    mut dummy_atom := Atom { rel: 0, a: []u8(), b: []u8(), k: 0, ao: 0, bo: 0 };
+    if pv_atom_span(&mut c, lo, hi, &mut dummy_atom) && !pv_lin_span_has_len(&mut c, lo, hi) {
+        return;
+    }
+    mut d: i64 = 0;
+    mut op_at := 0;
+    mut op_cnt := 0;
+    for i in lo..hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) { d += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) { if d == 0 { return; } d -= 1; }
+        else if d == 0 {
+            if (k == 60) || (k == 62) {
+                touching := ((i + 1 < hi) && (kind_at(&mut c, i + 1) == k) && (c.toks[i].end == c.toks[i + 1].start))
+                    || ((i > lo) && (kind_at(&mut c, i - 1) == k) && (c.toks[i - 1].end == c.toks[i].start));
+                if touching { return; }
+                op_at = i;
+                op_cnt += 1;
+            } else if (k == 269) || (k == 270) || (k == 258) || (k == 259) {
+                op_at = i;
+                op_cnt += 1;
+            } else if (k == 273) || (k == 274) || (k == 124) || (k == 61) {
+                return;
+            }
+        }
+    }
+    if (op_cnt != 1) || (op_at <= lo) || (op_at + 1 >= hi) { return; }
+    op := kind_at(&mut c, op_at);
+    if (op == 259) && !negate { return; }
+    if (op == 258) && negate { return; }
+    mut aux := []LinFact();
+    mut lhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+    mut rhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+    if !pv_lin_parse(&mut c, lo, op_at, &mut lhs, &mut aux, &mut slack, 0) { return; }
+    if !pv_lin_parse(&mut c, op_at + 1, hi, &mut rhs, &mut aux, &mut slack, 0) { return; }
+    if !from_pred {
+        for i in lhs.vars.len() {
+            if (lhs.vars[i][0] != 42) && (lhs.vars[i][0] != 35) && (pv_term_unsigned_bits(&mut c, lhs.vars[i]) != 64) { return; }
+        }
+        for i in rhs.vars.len() {
+            if (rhs.vars[i][0] != 42) && (rhs.vars[i][0] != 35) && (pv_term_unsigned_bits(&mut c, rhs.vars[i]) != 64) { return; }
+        }
+    }
+    for i in aux.len() { pv_lin_push(&mut out, &aux[i]); }
+    mut ok := true;
+    if (!negate && (op == 60)) || (negate && (op == 270)) {
+        f := pv_lin_le_fact(&lhs, &rhs, true, &mut ok);
+        if ok { pv_lin_push(&mut out, &f); }
+    } else if (!negate && (op == 269)) || (negate && (op == 62)) {
+        f := pv_lin_le_fact(&lhs, &rhs, false, &mut ok);
+        if ok { pv_lin_push(&mut out, &f); }
+    } else if (!negate && (op == 62)) || (negate && (op == 269)) {
+        f := pv_lin_le_fact(&rhs, &lhs, true, &mut ok);
+        if ok { pv_lin_push(&mut out, &f); }
+    } else if (!negate && (op == 270)) || (negate && (op == 60)) {
+        f := pv_lin_le_fact(&rhs, &lhs, false, &mut ok);
+        if ok { pv_lin_push(&mut out, &f); }
+    } else if (!negate && (op == 258)) || (negate && (op == 259)) {
+        f1 := pv_lin_le_fact(&lhs, &rhs, false, &mut ok);
+        if ok { pv_lin_push(&mut out, &f1); }
+        mut ok2 := true;
+        f2 := pv_lin_le_fact(&rhs, &lhs, false, &mut ok2);
+        if ok2 { pv_lin_push(&mut out, &f2); }
+    }
+}
+fn pv_lin_parse_cmp(c: &mut C, lo0: u64, hi0: u64, negate: bool, from_pred: bool, out: &mut []LinFact) {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi { return; }
+    if !from_pred && pv_span_calls(&mut c, lo, hi) { return; }
+    split := if negate { 274 } else { 273 };
+    other := if negate { 273 } else { 274 };
+    mut d: i64 = 0;
+    for i in lo..hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) { d += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) { if d == 0 { return; } d -= 1; }
+        else if (d == 0) && (k == other) { return; }
+    }
+    mut slack: u64 = 100;
+    mut start := lo;
+    d = 0;
+    for i in lo..(hi + 1) {
+        mut k := 0;
+        if i < hi { k = kind_at(&mut c, i); }
+        if (k == 40) || (k == 91) || (k == 123) { d += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) { d -= 1; }
+        if (i == hi) || ((d == 0) && (k == split)) {
+            pv_lin_parse_cmp_one(&mut c, start, i, negate, from_pred, &mut out, &mut slack);
+            start = i + 1;
+        }
+    }
+}
+fn pv_lin_read_pred_mode(c: &mut C, pred: Pred, mode: u64, out: &mut []LinFact) {
+    if (pred.hi == 0) || (pred.file == 0) { return; }
+    saved_file := c.file;
+    saved_pos := c.pos;
+    saved_mode := c.pv_pred_mode;
+    if saved_file != pred.file {
+        load_file(&mut c, pred.file);
+        c.file = pred.file;
+    }
+    c.pv_pred_mode = mode;
+    pv_lin_parse_cmp(&mut c, pred.lo, pred.hi, false, true, &mut out);
+    c.pv_pred_mode = saved_mode;
+    if saved_file != pred.file {
+        load_file(&mut c, saved_file);
+        c.file = saved_file;
+        c.pos = saved_pos;
+    }
+}
+fn pv_lin_read_pred(c: &mut C, pred: Pred, out: &mut []LinFact) {
+    pv_lin_read_pred_mode(&mut c, pred, 1, &mut out);
+}
+fn pv_lin_rename_var(v: &[u8], names: &[[]u8], paths: &[[]u8]) -> []u8 {
+    if (v.len() > 2) && (v[0] == 42) {
+        mut sep := 0;
+        for i in 1..v.len() {
+            if v[i] == 42 { sep = i; break; }
+        }
+        if (sep > 1) && (sep + 1 < v.len()) {
+            ra := pv_lin_rename_var(v[1..sep], &names, &paths);
+            rb := pv_lin_rename_var(v[(sep + 1)..], &names, &paths);
+            if (ra.len() == 0) || (rb.len() == 0) { return []u8(); }
+            return pv_lin_prod_name(ra, rb);
+        }
+    }
+    if (v.len() > 0) && (v[0] == 35) { return v.to_vec(); }
+    return pv_rename(v, &names, &paths);
+}
+fn pv_field_lin_facts(c: &mut C, root: &[u8], out: &mut []LinFact) {
+    l := find_local(&mut c, root);
+    if l == 0 { return; }
+    d := slot_record_decl(&mut c, local_ty(&mut c, l - 1));
+    if d == 18446744073709551615 { return; }
+    mut names := [][]u8();
+    mut paths := [][]u8();
+    for j in c.decls[d].count {
+        f := c.decls[d].first + j;
+        if f >= c.fields.len() { break; }
+        fname := c.fields[f].name.clone();
+        mut p := copy_bytes(root);
+        p.push(46);
+        push_bytes(&mut p, fname);
+        names.push(fname);
+        paths.push(p);
+    }
+    for j in c.decls[d].count {
+        f := c.decls[d].first + j;
+        if (f >= c.fields.len()) || (c.fields[f].pred.hi == 0) { continue; }
+        pred := Pred { file: c.fields[f].pred.file, lo: c.fields[f].pred.lo, hi: c.fields[f].pred.hi };
+        mut raw := []LinFact();
+        pv_lin_read_pred_mode(&mut c, pred, 2, &mut raw);
+        for ri in raw.len() {
+            mut nvs := [][]u8();
+            mut ncs := []i64();
+            mut ok := true;
+            for vi in raw[ri].vars.len() {
+                rv := pv_lin_rename_var(raw[ri].vars[vi], &names, &paths);
+                if rv.len() == 0 { ok = false; break; }
+                if rv[0] == 42 {
+                    mut pa := []u8();
+                    mut pb := []u8();
+                    if !pv_lin_split_prod(rv, &mut pa, &mut pb) || !pv_lin_is_unsigned_var(&mut c, pa) || !pv_lin_is_unsigned_var(&mut c, pb) {
+                        ok = false; break;
+                    }
+                } else if (rv[0] != 35) && !pv_lin_is_unsigned_var(&mut c, rv) {
+                    ok = false; break;
+                }
+                nvs.push(rv);
+                ncs.push(raw[ri].coefs[vi]);
+            }
+            if ok {
+                lf := LinFact { vars: nvs, coefs: ncs, rhs: raw[ri].rhs };
+                pv_lin_push(&mut out, &lf);
+            }
+        }
+    }
+}
+fn pv_lin_var_idx(vnames: &mut [][]u8, v: &[u8]) -> i64 {
+    for i in vnames.len() {
+        if same(vnames[i], v) { return i.i64(); }
+    }
+    if vnames.len() >= 32 { return -1; }
+    idx := vnames.len().i64();
+    vnames.push(copy_bytes(v));
+    return idx;
+}
+fn pv_lin_find_var(vnames: &[[]u8], v: &[u8]) -> i64 {
+    for i in vnames.len() {
+        if same(vnames[i], v) { return i.i64(); }
+    }
+    return -1;
+}
+fn pv_lin_norm_row(r: &mut LinRow) -> i64 {
+    mut g: i64 = 0;
+    for i in r.coefs.len() {
+        if r.coefs[i] != 0 {
+            g = if g == 0 { pv_lin_abs(r.coefs[i]) } else { pv_lin_gcd(g, r.coefs[i]) };
+        }
+    }
+    if g == 0 {
+        if r.rhs < 0 { return -1; }
+        return 0;
+    }
+    if g > 1 {
+        for i in r.coefs.len() {
+            r.coefs[i] = r.coefs[i] / g;
+        }
+        r.rhs = pv_lin_floor_div(r.rhs, g);
+    }
+    return 1;
+}
+fn pv_lin_row_push(rows: &mut []LinRow, r0: LinRow) -> i64 {
+    mut r := r0;
+    st := pv_lin_norm_row(&mut r);
+    if st == -1 { return -1; }
+    if st == 0 { return 0; }
+    for i in rows.len() {
+        mut same_c := true;
+        for j in r.coefs.len() {
+            if rows[i].coefs[j] != r.coefs[j] { same_c = false; break; }
+        }
+        if same_c {
+            if r.rhs < rows[i].rhs { rows[i].rhs = r.rhs; }
+            return 0;
+        }
+    }
+    if rows.len() < 96 {
+        rows.push(r);
+    }
+    return 0;
+}
+fn pv_lin_split_prod(v: &[u8], a_out: &mut []u8, b_out: &mut []u8) -> bool {
+    if (v.len() < 4) || (v[0] != 42) { return false; }
+    mut sep := 0;
+    for i in 1..v.len() {
+        if v[i] == 42 { sep = i; break; }
+    }
+    if (sep <= 1) || (sep + 1 >= v.len()) { return false; }
+    a_out.* = v[1..sep].to_vec();
+    b_out.* = v[(sep + 1)..].to_vec();
+    return true;
+}
+fn pv_lin_entails(c: &mut C, facts: &[Atom], lins: &[LinFact], aux_lins: &[LinFact], goal: &LinFact) -> bool {
+    mut vnames := [][]u8();
+    for i in goal.vars.len() {
+        if pv_lin_var_idx(&mut vnames, goal.vars[i]) < 0 { return false; }
+    }
+    mut all_lins := []LinFact();
+    for i in aux_lins.len() { pv_lin_push(&mut all_lins, &aux_lins[i]); }
+    for i in lins.len() { pv_lin_push(&mut all_lins, &lins[i]); }
+    mut seen_roots := [][]u8();
+    for pass in 3 {
+        vn0 := vnames.len();
+        for vi in vn0 {
+            mut pa := []u8();
+            mut pb := []u8();
+            if pv_lin_split_prod(vnames[vi], &mut pa, &mut pb) {
+                pv_lin_var_idx(&mut vnames, pa);
+                pv_lin_var_idx(&mut vnames, pb);
+            }
+        }
+        vn1 := vnames.len();
+        for vi in vn1 {
+            mut dot := 0;
+            for k in vnames[vi].len() {
+                if vnames[vi][k] == 46 { dot = k; break; }
+            }
+            if (dot > 0) && (vnames[vi][0] != 42) && (vnames[vi][0] != 35) {
+                root := vnames[vi][..dot].to_vec();
+                mut dup := false;
+                for sr in seen_roots.len() { if same(seen_roots[sr], root) { dup = true; break; } }
+                if !dup {
+                    seen_roots.push(root.clone());
+                    pv_field_lin_facts(&mut c, root, &mut all_lins);
+                }
+            }
+        }
+        mut grew := false;
+        for i in all_lins.len() {
+            mut touches := false;
+            for j in all_lins[i].vars.len() {
+                if pv_lin_find_var(&vnames, all_lins[i].vars[j]) >= 0 { touches = true; break; }
+                mut pa := []u8();
+                mut pb := []u8();
+                if pv_lin_split_prod(all_lins[i].vars[j], &mut pa, &mut pb)
+                    && (pv_lin_find_var(&vnames, pa) >= 0) && (pv_lin_find_var(&vnames, pb) >= 0) {
+                    touches = true;
+                    break;
+                }
+            }
+            if touches {
+                for j in all_lins[i].vars.len() {
+                    if (pv_lin_find_var(&vnames, all_lins[i].vars[j]) < 0) && (vnames.len() < 32) {
+                        pv_lin_var_idx(&mut vnames, all_lins[i].vars[j]);
+                        grew = true;
+                    }
+                }
+            }
+        }
+        for i in facts.len() {
+            x := &facts[i];
+            if x.rel > 2 { continue; }
+            ha := (x.a.len() != 0) && !pv_digits(x.a) && (pv_lin_find_var(&vnames, x.a) >= 0);
+            hb := (x.b.len() != 0) && !pv_digits(x.b) && (pv_lin_find_var(&vnames, x.b) >= 0);
+            if ha && (x.b.len() != 0) && !pv_digits(x.b) && pv_unsigned_term(&mut c, x.b) && (pv_lin_find_var(&vnames, x.b) < 0) && (vnames.len() < 32) {
+                pv_lin_var_idx(&mut vnames, x.b);
+                grew = true;
+            }
+            if hb && (x.a.len() != 0) && !pv_digits(x.a) && pv_unsigned_term(&mut c, x.a) && (pv_lin_find_var(&vnames, x.a) < 0) && (vnames.len() < 32) {
+                pv_lin_var_idx(&mut vnames, x.a);
+                grew = true;
+            }
+        }
+        if !grew && (pass > 0) { break; }
+    }
+    nv := vnames.len();
+    if nv == 0 {
+        return goal.rhs >= 0;
+    }
+    mut efacts := []Atom();
+    copy_atoms(&facts, &mut efacts);
+    for vi in nv {
+        if (vnames[vi][0] != 42) && (vnames[vi][0] != 35) && contains_text(vnames[vi], ".") {
+            pv_field_facts(&mut c, vnames[vi], &mut efacts);
+        }
+    }
+    mut rows := []LinRow();
+    for i in all_lins.len() {
+        mut cs := []i64();
+        for _ in nv { cs.push(0); }
+        mut ok := true;
+        for j in all_lins[i].vars.len() {
+            idx := pv_lin_find_var(&vnames, all_lins[i].vars[j]);
+            if idx < 0 { ok = false; break; }
+            cs[idx.u64()] = pv_lin_add(cs[idx.u64()], all_lins[i].coefs[j], &mut ok);
+        }
+        if ok {
+            if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: all_lins[i].rhs }) < 0 { return true; }
+        }
+    }
+    for i in efacts.len() {
+        x := &efacts[i];
+        if x.rel > 2 { continue; }
+        mut cs := []i64();
+        for _ in nv { cs.push(0); }
+        mut ok := true;
+        mut rhs := x.k;
+        if x.a.len() != 0 {
+            if pv_digits(x.a) {
+                rhs = pv_lin_add(rhs, 0 - pv_number(x.a), &mut ok);
+            } else {
+                ia := pv_lin_find_var(&vnames, x.a);
+                if ia < 0 { continue; }
+                cs[ia.u64()] = pv_lin_add(cs[ia.u64()], 1, &mut ok);
+            }
+        }
+        if x.b.len() != 0 {
+            if pv_digits(x.b) {
+                rhs = pv_lin_add(rhs, pv_number(x.b), &mut ok);
+            } else {
+                ib := pv_lin_find_var(&vnames, x.b);
+                if ib < 0 { continue; }
+                cs[ib.u64()] = pv_lin_add(cs[ib.u64()], -1, &mut ok);
+            }
+        }
+        if !ok { continue; }
+        if x.rel == 0 {
+            r0 := pv_lin_add(rhs, -1, &mut ok);
+            if ok && (pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: r0 }) < 0) { return true; }
+        } else if x.rel == 1 {
+            if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: rhs }) < 0 { return true; }
+        } else {
+            mut neg_cs := []i64();
+            for j in nv { neg_cs.push(0 - cs[j]); }
+            if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: rhs }) < 0 { return true; }
+            if pv_lin_row_push(&mut rows, LinRow { coefs: neg_cs, rhs: 0 - rhs }) < 0 { return true; }
+        }
+    }
+    for vi in nv {
+        if pv_lin_is_unsigned_var(&mut c, vnames[vi]) {
+            mut cs := []i64();
+            for _ in nv { cs.push(0); }
+            cs[vi] = -1;
+            if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: 0 }) < 0 { return true; }
+        }
+        if pv_lin_is_len_var(vnames[vi]) {
+            mut cs := []i64();
+            for _ in nv { cs.push(0); }
+            cs[vi] = 1;
+            if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: PV_ALLOC_MAX }) < 0 { return true; }
+        } else if (vnames[vi][0] != 42) && (vnames[vi][0] != 35) {
+            nub := pv_term_narrow_upper(&mut c, vnames[vi]);
+            if nub >= 0 {
+                mut cs := []i64();
+                for _ in nv { cs.push(0); }
+                cs[vi] = 1;
+                if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: nub }) < 0 { return true; }
+            }
+        }
+    }
+    mut lo_b := []i64();
+    mut hi_b := []i64();
+    for _ in nv { lo_b.push(0 - PV_LIN_MAX); hi_b.push(PV_LIN_MAX); }
+    for ri in rows.len() {
+        mut nz := 0;
+        mut idx := 0;
+        for j in nv {
+            if rows[ri].coefs[j] != 0 { nz += 1; idx = j; }
+        }
+        if nz == 1 {
+            cf := rows[ri].coefs[idx];
+            if cf > 0 {
+                ub := pv_lin_floor_div(rows[ri].rhs, cf);
+                if ub < hi_b[idx] { hi_b[idx] = ub; }
+            } else {
+                lb := 0 - pv_lin_floor_div(rows[ri].rhs, 0 - cf);
+                if lb > lo_b[idx] { lo_b[idx] = lb; }
+            }
+        }
+    }
+    mut prod_idx := []u64();
+    mut prod_a := []u64();
+    mut prod_b := []u64();
+    for vi in nv {
+        mut pa := []u8();
+        mut pb := []u8();
+        if pv_lin_split_prod(vnames[vi], &mut pa, &mut pb) {
+            ia := pv_lin_find_var(&vnames, pa);
+            ib := pv_lin_find_var(&vnames, pb);
+            if (ia >= 0) && (ib >= 0) {
+                prod_idx.push(vi);
+                prod_a.push(ia.u64());
+                prod_b.push(ib.u64());
+            }
+        }
+    }
+    for pi in prod_idx.len() {
+        p := prod_idx[pi];
+        a := prod_a[pi];
+        b := prod_b[pi];
+        if (lo_b[a] >= 0) && (lo_b[b] >= 0) {
+            if (hi_b[a] < PV_LIN_MAX) && (hi_b[b] < PV_LIN_MAX) {
+                mut ok := true;
+                prod_hi := pv_lin_mul(hi_b[a], hi_b[b], &mut ok);
+                if ok {
+                    mut cs := []i64();
+                    for _ in nv { cs.push(0); }
+                    cs[p] = 1;
+                    if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: prod_hi }) < 0 { return true; }
+                }
+            }
+            if lo_b[a] > 0 {
+                mut cs := []i64();
+                for _ in nv { cs.push(0); }
+                cs[b] = lo_b[a];
+                cs[p] = -1;
+                if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: 0 }) < 0 { return true; }
+            }
+            if lo_b[b] > 0 {
+                mut cs := []i64();
+                for _ in nv { cs.push(0); }
+                cs[a] = lo_b[b];
+                cs[p] = -1;
+                if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: 0 }) < 0 { return true; }
+            }
+            if hi_b[a] < PV_LIN_MAX {
+                mut cs := []i64();
+                for _ in nv { cs.push(0); }
+                cs[p] = 1;
+                cs[b] = 0 - hi_b[a];
+                if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: 0 }) < 0 { return true; }
+            }
+            if hi_b[b] < PV_LIN_MAX {
+                mut cs := []i64();
+                for _ in nv { cs.push(0); }
+                cs[p] = 1;
+                cs[a] = 0 - hi_b[b];
+                if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: 0 }) < 0 { return true; }
+            }
+        }
+    }
+    for i in prod_idx.len() {
+        for j in (i + 1)..prod_idx.len() {
+            p1 := prod_idx[i];
+            p2 := prod_idx[j];
+            for orient in 4 {
+                a1 := if (orient == 0) || (orient == 1) { prod_a[i] } else { prod_b[i] };
+                m1 := if (orient == 0) || (orient == 1) { prod_b[i] } else { prod_a[i] };
+                a2 := if (orient == 0) || (orient == 2) { prod_a[j] } else { prod_b[j] };
+                m2 := if (orient == 0) || (orient == 2) { prod_b[j] } else { prod_a[j] };
+                if (m1 != m2) || (a1 == a2) || (lo_b[m1] < 0) { continue; }
+                if pv_implies_c(&mut c, &efacts, 0, vnames[a1], vnames[a2], 0) || ((hi_b[a1] < PV_LIN_MAX) && (lo_b[a2] > 0 - PV_LIN_MAX) && (hi_b[a1] < lo_b[a2])) {
+                    mut cs := []i64();
+                    for _ in nv { cs.push(0); }
+                    cs[p1] = 1;
+                    cs[m1] = 1;
+                    cs[p2] = -1;
+                    if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: 0 }) < 0 { return true; }
+                } else if pv_implies_c(&mut c, &efacts, 1, vnames[a1], vnames[a2], 0) {
+                    mut cs := []i64();
+                    for _ in nv { cs.push(0); }
+                    cs[p1] = 1;
+                    cs[p2] = -1;
+                    if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: 0 }) < 0 { return true; }
+                }
+                if pv_implies_c(&mut c, &efacts, 0, vnames[a2], vnames[a1], 0) || ((hi_b[a2] < PV_LIN_MAX) && (lo_b[a1] > 0 - PV_LIN_MAX) && (hi_b[a2] < lo_b[a1])) {
+                    mut cs := []i64();
+                    for _ in nv { cs.push(0); }
+                    cs[p2] = 1;
+                    cs[m1] = 1;
+                    cs[p1] = -1;
+                    if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: 0 }) < 0 { return true; }
+                } else if pv_implies_c(&mut c, &efacts, 1, vnames[a2], vnames[a1], 0) {
+                    mut cs := []i64();
+                    for _ in nv { cs.push(0); }
+                    cs[p2] = 1;
+                    cs[p1] = -1;
+                    if pv_lin_row_push(&mut rows, LinRow { coefs: cs, rhs: 0 }) < 0 { return true; }
+                }
+            }
+        }
+    }
+    mut gcs := []i64();
+    for _ in nv { gcs.push(0); }
+    mut gok := true;
+    for i in goal.vars.len() {
+        idx := pv_lin_find_var(&vnames, goal.vars[i]);
+        if idx < 0 { return false; }
+        gcs[idx.u64()] = pv_lin_add(gcs[idx.u64()], 0 - goal.coefs[i], &mut gok);
+    }
+    grhs := pv_lin_add(0 - goal.rhs, -1, &mut gok);
+    if !gok { return false; }
+    if pv_lin_row_push(&mut rows, LinRow { coefs: gcs, rhs: grhs }) < 0 { return true; }
+
+    mut steps := 0;
+    for _ in nv {
+        if (rows.len() == 0) || (steps >= 512) { break; }
+        mut pruned := true;
+        while pruned && (rows.len() > 0) {
+            pruned = false;
+            for v in nv {
+                mut pos := 0;
+                mut neg := 0;
+                for ri in rows.len() {
+                    if rows[ri].coefs[v] > 0 { pos += 1; }
+                    else if rows[ri].coefs[v] < 0 { neg += 1; }
+                }
+                if ((pos > 0) && (neg == 0)) || ((neg > 0) && (pos == 0)) {
+                    mut next := []LinRow();
+                    for ri in rows.len() {
+                        if rows[ri].coefs[v] == 0 {
+                            next.push(LinRow { coefs: rows[ri].coefs.clone(), rhs: rows[ri].rhs });
+                        }
+                    }
+                    rows = next;
+                    pruned = true;
+                }
+            }
+        }
+        if rows.len() == 0 { break; }
+        mut best_v := nv;
+        mut best_prod := 1000000;
+        for v in nv {
+            mut pos := 0;
+            mut neg := 0;
+            for ri in rows.len() {
+                if rows[ri].coefs[v] > 0 { pos += 1; }
+                else if rows[ri].coefs[v] < 0 { neg += 1; }
+            }
+            if (pos > 0) && (neg > 0) && (pos * neg < best_prod) {
+                best_prod = pos * neg;
+                best_v = v;
+            }
+        }
+        if (best_v == nv) || (best_prod > 48) { break; }
+        mut pos_rows := []u64();
+        mut neg_rows := []u64();
+        mut next := []LinRow();
+        for ri in rows.len() {
+            if rows[ri].coefs[best_v] > 0 { pos_rows.push(ri); }
+            else if rows[ri].coefs[best_v] < 0 { neg_rows.push(ri); }
+            else { next.push(LinRow { coefs: rows[ri].coefs.clone(), rhs: rows[ri].rhs }); }
+        }
+        for pi in pos_rows.len() {
+            pr := &rows[pos_rows[pi]];
+            cp := pr.coefs[best_v];
+            for ni in neg_rows.len() {
+                steps += 1;
+                if steps > 512 { return false; }
+                nr := &rows[neg_rows[ni]];
+                cn := 0 - nr.coefs[best_v];
+                g := pv_lin_gcd(cp, cn);
+                mp := cn / g;
+                mn := cp / g;
+                mut ncs := []i64();
+                mut rok := true;
+                for j in nv {
+                    a := pv_lin_mul(pr.coefs[j], mp, &mut rok);
+                    b := pv_lin_mul(nr.coefs[j], mn, &mut rok);
+                    ncs.push(pv_lin_add(a, b, &mut rok));
+                }
+                ra := pv_lin_mul(pr.rhs, mp, &mut rok);
+                rb := pv_lin_mul(nr.rhs, mn, &mut rok);
+                nrhs := pv_lin_add(ra, rb, &mut rok);
+                if rok {
+                    if pv_lin_row_push(&mut next, LinRow { coefs: ncs, rhs: nrhs }) < 0 {
+                        ab_charge(&mut c, AB_PROOF, steps);
+                        return true;
+                    }
+                }
+            }
+        }
+        rows = next;
+    }
+    ab_charge(&mut c, AB_PROOF, steps);
+    return false;
+}
+fn pv_lin_check_index(c: &mut C, len_var: &[u8], lo: u64, hi: u64) -> bool {
+    mut aux := []LinFact();
+    mut slack: u64 = 1;
+    mut expr_lin := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+    if !pv_lin_parse(&mut c, lo, hi, &mut expr_lin, &mut aux, &mut slack, 0) { return false; }
+    len_expr := LinExpr { vars: [][]u8[copy_bytes(len_var)], coefs: []i64[1], konst: 0 };
+    mut ok := true;
+    goal := pv_lin_le_fact(&expr_lin, &len_expr, true, &mut ok);
+    if !ok { return false; }
+    mut facts := []Atom();
+    pv_ir_read(&mut c, &mut facts);
+    lins := pv_lin_copy_vec(&c.pv_lin);
+    return pv_lin_entails(&mut c, &facts, &lins, &aux, &goal);
+}
+fn pv_lin_check_array_index(c: &mut C, n: u64, lo: u64, hi: u64) -> bool {
+    if (n == 0) || (n > PV_ALLOC_MAX.u64()) { return false; }
+    mut aux := []LinFact();
+    mut slack: u64 = 1;
+    mut expr_lin := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+    if !pv_lin_parse(&mut c, lo, hi, &mut expr_lin, &mut aux, &mut slack, 0) { return false; }
+    n_expr := LinExpr { vars: [][]u8(), coefs: []i64(), konst: n.i64() };
+    mut ok := true;
+    goal := pv_lin_le_fact(&expr_lin, &n_expr, true, &mut ok);
+    if !ok { return false; }
+    mut facts := []Atom();
+    pv_ir_read(&mut c, &mut facts);
+    lins := pv_lin_copy_vec(&c.pv_lin);
+    return pv_lin_entails(&mut c, &facts, &lins, &aux, &goal);
+}
+fn pv_lin_check_arith(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) -> bool {
+    mut aux := []LinFact();
+    mut slack: u64 = 1;
+    mut lhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+    mut rhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+    if !pv_lin_parse(&mut c, llo, lhi, &mut lhs, &mut aux, &mut slack, 0) { return false; }
+    if !pv_lin_parse(&mut c, rlo, rhi, &mut rhs, &mut aux, &mut slack, 0) { return false; }
+    mut facts := []Atom();
+    pv_ir_read(&mut c, &mut facts);
+    lins := pv_lin_copy_vec(&c.pv_lin);
+    if k == 45 {
+        mut ok := true;
+        goal := pv_lin_le_fact(&rhs, &lhs, false, &mut ok);
+        return ok && pv_lin_entails(&mut c, &facts, &lins, &aux, &goal);
+    }
+    mut target := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+    mut ok := true;
+    if k == 43 {
+        target = pv_lin_expr_combine(&lhs, &rhs, 1, &mut ok);
+    } else if k == 42 {
+        if lhs.vars.len() == 0 {
+            zero := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+            target = pv_lin_expr_combine(&zero, &rhs, lhs.konst, &mut ok);
+        } else if rhs.vars.len() == 0 {
+            zero := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+            target = pv_lin_expr_combine(&zero, &lhs, rhs.konst, &mut ok);
+        } else if (lhs.vars.len() == 1) && (lhs.coefs[0] == 1) && (lhs.konst == 0)
+            && (rhs.vars.len() == 1) && (rhs.coefs[0] == 1) && (rhs.konst == 0)
+            && pv_lin_is_unsigned_var(&mut c, lhs.vars[0]) && pv_lin_is_unsigned_var(&mut c, rhs.vars[0]) {
+            pn := pv_lin_prod_name(lhs.vars[0], rhs.vars[0]);
+            target = LinExpr { vars: [][]u8[pn], coefs: []i64[1], konst: 0 };
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    if !ok { return false; }
+    cap := LinExpr { vars: [][]u8(), coefs: []i64(), konst: PV_ARITH_CAP };
+    goal := pv_lin_le_fact(&target, &cap, false, &mut ok);
+    return ok && pv_lin_entails(&mut c, &facts, &lins, &aux, &goal);
+}
 fn pv_seed_params(c: &mut C, facts: &mut []Atom) {
     if c.contracts_mode == 2 {
         return;
+    }
+    for li in c.locals.len() {
+        lty := local_ty(&mut c, li);
+        ub := pv_narrow_upper(&mut c, lty);
+        if ub >= 0 {
+            lname := c.locals[li].name.clone();
+            pv_add(&mut facts, 1, lname, decimal_bytes(ub.u64()), 0);
+        }
     }
     for i in c.cur_ppreds.len() {
         mut pf := 0;
@@ -17383,7 +18635,7 @@ fn pv_seed_params(c: &mut C, facts: &mut []Atom) {
             continue;
         }
         mut atoms := []Atom();
-        if pv_read_pred(&mut c, Pred { file: pf, lo: plo, hi: phi }, &mut atoms) {
+        if pv_read_pred_partial(&mut c, Pred { file: pf, lo: plo, hi: phi }, &mut atoms) {
             // What the entry checked is the wrapped value of each side, so a constant in the
             // predicate is settled like any other: with the predicates before it as the facts.
             mut settled := []Atom();
@@ -17392,6 +18644,11 @@ fn pv_seed_params(c: &mut C, facts: &mut []Atom) {
                     pv_add(&mut facts, settled[j].rel, settled[j].a, settled[j].b, settled[j].k);
                 }
             }
+        }
+        mut lpred := []LinFact();
+        pv_lin_read_pred(&mut c, Pred { file: pf, lo: plo, hi: phi }, &mut lpred);
+        for lj in lpred.len() {
+            pv_lin_push(&mut c.pv_lin, &lpred[lj]);
         }
     }
     return;
@@ -17475,11 +18732,16 @@ fn pv_ir_open(c: &mut C) {
         return;
     }
     c.pv_marks.push(c.pv_facts.len());
+    c.pv_lin_marks.push(c.pv_lin.len());
     c.pv_trmarks.push(c.pv_trail.len());
     pending := types::replace(&mut c.pv_pending, []Atom());
     for i in pending.len() {
         x := &pending[i];
         pv_add(&mut c.pv_facts, x.rel, x.a, x.b, x.k);
+    }
+    lpending := types::replace(&mut c.pv_lin_pending, []LinFact());
+    for i in lpending.len() {
+        pv_lin_push(&mut c.pv_lin, &lpending[i]);
     }
     return;
 }
@@ -17494,6 +18756,12 @@ fn pv_ir_close(c: &mut C) {
     trmark := c.pv_trmarks.pop() ?? panic("c.pv_trmarks is not empty");
     while mark < c.pv_facts.len() {
         c.pv_facts.pop() ?? panic("c.pv_facts is not empty");
+    }
+    if c.pv_lin_marks.len() != 0 {
+        lmark := c.pv_lin_marks.pop() ?? panic("c.pv_lin_marks is not empty");
+        while lmark < c.pv_lin.len() {
+            c.pv_lin.pop() ?? panic("c.pv_lin is not empty");
+        }
     }
     if trmark < c.pv_trail.len() {
         // Only the atoms a binding made *in this block* shadowed come back here. A binding made
@@ -17573,6 +18841,7 @@ fn pv_ir_shadow(c: &mut C, name: &[u8]) {
     if !pv_ir_live(&c) {
         return;
     }
+    pv_lin_kill_c(&mut c, name, false);
     // The block this binding is made in: its close is the one that may bring the facts back.
     mut owner := 0;
     if c.pv_trmarks.len() != 0 {
@@ -17629,6 +18898,7 @@ fn pv_ir_called(c: &mut C, name: &[u8]) {
         keep.push((!hit).u64());
     }
     pv_ir_keep(&mut c, &keep);
+    pv_lin_kill_c(&mut c, name, true);
     return;
 }
 // Whether `term` is a length reached from `name`: `name.len` or `name.<fields>.len`.
@@ -17659,11 +18929,16 @@ fn pv_raw_store(c: &mut C) {
     c.pv_kill_log.push([]u8());
     c.pv_facts = []Atom();
     c.pv_pending = []Atom();
+    c.pv_lin = []LinFact();
+    c.pv_lin_pending = []LinFact();
     c.pv_trail = []Atom();
     c.pv_trown = []u64();
     for i in c.pv_marks.len() {
         c.pv_marks[i] = 0;
         c.pv_trmarks[i] = 0;
+    }
+    for i in c.pv_lin_marks.len() {
+        c.pv_lin_marks[i] = 0;
     }
 }
 // A write to `name`: what the facts said is false from here on, and stays false, because the write
@@ -17672,6 +18947,7 @@ fn pv_ir_wrote(c: &mut C, name: &[u8]) {
     if !pv_ir_live(&c) {
         return;
     }
+    pv_lin_kill_c(&mut c, name, false);
     c.pv_kill_log.push(copy_bytes(name));
     // A shadowed fact can mention another name that is still writable. For example,
     // { v := ...; i = ...; } must not restore i < v.len when the outer v comes back.
@@ -17812,7 +19088,7 @@ fn pv_type_builtin_pure(c: &mut C, ty: u64, method: &[u8]) -> bool {
         return false;
     }
     k := ty_kind(&mut c, t);
-    if same(method, "len") {
+    if same(method, "len") || same(method, "is_empty") {
         return (k == 3) || (k == 4) || (k == 5) || (k == 6) || (k == 27) || (k == 32);
     }
     if same(method, "is_finite") || same(method, "is_nan") {
@@ -17884,7 +19160,7 @@ fn pv_path_builtin_pure(c: &mut C, path: &[u8], method: &[u8]) -> bool {
 }
 // Walk backward from `dot_at` (within `[lo, dot_at)`) to resolve the receiver's type for a built-in pure test.
 fn pv_receiver_builtin_pure(c: &mut C, lo: u64, dot_at: u64, method: &[u8]) -> bool {
-    if !(same(method, "len") || same(method, "is_finite") || same(method, "is_nan")) {
+    if !(same(method, "len") || same(method, "is_empty") || same(method, "is_finite") || same(method, "is_nan")) {
         return false;
     }
     if dot_at <= lo {
@@ -18455,7 +19731,7 @@ fn pv_ir_statement(c: &mut C, lo: u64, hi: u64) {
     // A name written kills the facts that mention it; with none held there is nothing to kill. A
     // tracked root read through a path (`z.data[i]`, `z.at`) is not handed to the call: only the
     // paths pv_path_kills saw written lose their facts, and a bare `z` loses all of them.
-    while (i < hi) && (c.pv_facts.len() != 0) {
+    while (i < hi) && ((c.pv_facts.len() != 0) || (c.pv_lin.len() != 0)) {
         if kind_at(&mut c, i) == 1 {
             n := tok_text(&mut c, i);
             mut through_path := false;
@@ -18496,6 +19772,30 @@ fn pv_ir_value(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
         return;
     }
     pv_bind_bounds(&mut c, name, lo, hi);
+    if !pv_span_calls(&mut c, lo, hi) || pv_span_has_min(&mut c, lo, hi) {
+        nl_lin := find_local(&mut c, name);
+        if (nl_lin != 0) && (pv_unsigned_bits(&mut c, local_ty(&mut c, nl_lin - 1)) == 64) {
+            mut laux := []LinFact();
+            mut lslack: u64 = 200;
+            mut lexpr := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+            if pv_lin_parse(&mut c, lo, hi, &mut lexpr, &mut laux, &mut lslack, 0) {
+                mut self_ref := false;
+                for vi in lexpr.vars.len() {
+                    if pv_lin_var_mentions(lexpr.vars[vi], name, false) { self_ref = true; break; }
+                }
+                if !self_ref && ((lexpr.vars.len() > 1) || ((lexpr.vars.len() == 1) && ((lexpr.coefs[0] != 1) || (lexpr.vars[0][0] == 42) || (lexpr.vars[0][0] == 35)))) {
+                    for ai in laux.len() { pv_lin_push(&mut c.pv_lin, &laux[ai]); }
+                    ne := LinExpr { vars: [][]u8[copy_bytes(name)], coefs: []i64[1], konst: 0 };
+                    mut ok1 := true;
+                    f1 := pv_lin_le_fact(&ne, &lexpr, false, &mut ok1);
+                    if ok1 { pv_lin_push(&mut c.pv_lin, &f1); }
+                    mut ok2 := true;
+                    f2 := pv_lin_le_fact(&lexpr, &ne, false, &mut ok2);
+                    if ok2 { pv_lin_push(&mut c.pv_lin, &f2); }
+                }
+            }
+        }
+    }
     // `x := y`, `x := &y`, `x := &mut y`, `x := y.clone()`, `x := y.to_vec()` with `y` a sequence local: same length.
     mut slo := lo;
     if (slo < hi) && (kind_at(&mut c, slo) == 38) {
@@ -18749,7 +20049,7 @@ fn pv_ir_call_ensures(c: &mut C, name: &[u8], lo: u64, hi: u64) {
         offs.push(settled);
     }
     mut atoms := []Atom();
-    if !pv_read_pred(&mut c, Pred { file: rpf, lo: rplo, hi: rphi }, &mut atoms) {
+    if !pv_read_pred_partial(&mut c, Pred { file: rpf, lo: rplo, hi: rphi }, &mut atoms) {
         return;
     }
     for j in atoms.len() {
@@ -18781,9 +20081,9 @@ fn pv_ir_call_ensures(c: &mut C, name: &[u8], lo: u64, hi: u64) {
             mut bad := 0;
             k = pv_k_sum(pv_k_sum(k, kb, &mut bad), 0 - ka, &mut bad);
             if (sx.len() != 0) && (sy.len() != 0) && (bad == 0) {
-                if (rel == 6) && (k == 0) && same(sy, "0") && pv_u64_term(&mut c, sx) {
+                if (rel == 6) && (k == 0) && same(sy, "0") && pv_unsigned_term(&mut c, sx) {
                     pv_add(&mut c.pv_facts, 0, "0", sx, 0);
-                } else if (rel == 6) && (k == 0) && same(sx, "0") && pv_u64_term(&mut c, sy) {
+                } else if (rel == 6) && (k == 0) && same(sx, "0") && pv_unsigned_term(&mut c, sy) {
                     pv_add(&mut c.pv_facts, 0, "0", sy, 0);
                 } else {
                     pv_add(&mut c.pv_facts, rel, sx, sy, k);
@@ -18819,13 +20119,245 @@ fn pv_operand_upper(c: &mut C, facts: &[Atom], lo: u64, hi: u64) -> i64 {
 //   subtraction cannot wrap, so `x <= A`;
 // - `v := T[e; n + k]`: the vector's length is the count, `v.len == n + k`, the constant settled
 //   like any side (an addition the facts cannot show unwrapped is the opaque `n+k`).
-fn pv_bind_bounds(c: &mut C, name: &[u8], lo: u64, hi: u64) {
+fn pv_find_top_op(c: &mut C, lo: u64, hi: u64, op: u64) -> u64 {
+    mut depth: i64 = 0;
+    mut at := 0;
+    for i in lo..hi {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) { depth += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) { if depth == 0 { return 0; } depth -= 1; }
+        else if (depth == 0) && (op == 272) && (i > lo) && (i + 2 < hi) && (k == 62) && (kind_at(&mut c, i + 1) == 62) && (c.toks[i].end == c.toks[i + 1].start) {
+            at = i;
+        } else if (depth == 0) && (op != 272) && (i > lo) && (i + 1 < hi) && (k == op) {
+            if (op == 38) && ((kind_at(&mut c, i - 1) == 38) || (kind_at(&mut c, i + 1) == 38)) {
+                continue;
+            }
+            at = i;
+        }
+    }
+    return at;
+}
+fn pv_split_method(c: &mut C, lo0: u64, hi0: u64, method_out: &mut []u8, a1_lo: &mut u64, a1_hi: &mut u64, a2_lo: &mut u64, a2_hi: &mut u64) -> u64 {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if (hi < lo + 5) || (kind_at(&mut c, hi - 1) != 41) { return 0; }
+    mut depth: i64 = 0;
+    mut open := 0;
+    mut i := hi;
+    while i > lo {
+        i -= 1;
+        k := kind_at(&mut c, i);
+        if (k == 41) || (k == 93) || (k == 125) { depth += 1; }
+        else if (k == 40) || (k == 91) || (k == 123) {
+            depth -= 1;
+            if depth == 0 {
+                if k == 40 { open = i; }
+                break;
+            }
+        }
+    }
+    if (open < lo + 3) || (kind_at(&mut c, open - 1) != 1) || (kind_at(&mut c, open - 2) != 46) {
+        return 0;
+    }
+    method_out.* = tok_text(&mut c, open - 1);
+    a1_lo.* = open + 1;
+    a1_hi.* = hi - 1;
+    a2_lo.* = 0;
+    a2_hi.* = 0;
+    mut cd: i64 = 0;
+    for j in (open + 1)..(hi - 1) {
+        kj := kind_at(&mut c, j);
+        if (kj == 40) || (kj == 91) || (kj == 123) { cd += 1; }
+        else if (kj == 41) || (kj == 93) || (kj == 125) { cd -= 1; }
+        else if (cd == 0) && (kj == 44) {
+            if a2_lo.* != 0 { return 0; }
+            a1_hi.* = j;
+            a2_lo.* = j + 1;
+            a2_hi.* = hi - 1;
+        }
+    }
+    return open - 2;
+}
+fn pv_bind_bounds(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi { return; }
+    nl := find_local(&mut c, name);
+    if nl != 0 {
+        nub := pv_narrow_upper(&mut c, local_ty(&mut c, nl - 1));
+        if nub >= 0 {
+            pv_add(&mut c.pv_facts, 1, name, decimal_bytes(nub.u64()), 0);
+        }
+    }
     mut facts := []Atom();
     pv_ir_read(&mut c, &mut facts);
+    and_at := pv_find_top_op(&mut c, lo, hi, 38);
+    if and_at != 0 {
+        rt := pv_span_term(&mut c, and_at + 1, hi);
+        if (rt.len() != 0) && pv_unsigned_term(&mut c, rt) && !same(rt, name) {
+            pv_add(&mut c.pv_facts, 1, name, rt, 0);
+        }
+        lt := pv_span_term(&mut c, lo, and_at);
+        if (lt.len() != 0) && pv_unsigned_term(&mut c, lt) && !same(lt, name) {
+            pv_add(&mut c.pv_facts, 1, name, lt, 0);
+        }
+        return;
+    }
+    shr_at := pv_find_top_op(&mut c, lo, hi, 272);
+    if shr_at != 0 {
+        lt := pv_span_term(&mut c, lo, shr_at);
+        rt := pv_span_term(&mut c, shr_at + 2, hi);
+        if (lt.len() != 0) && pv_unsigned_term(&mut c, lt) && pv_digits(rt) {
+            sh := pv_number(rt);
+            if (0 <= sh) && (sh < 64) {
+                if !same(lt, name) {
+                    if (sh >= 1) && pv_implies_c(&mut c, &facts, 0, "0", lt, 0) {
+                        pv_add(&mut c.pv_facts, 0, name, lt, 0);
+                    } else {
+                        pv_add(&mut c.pv_facts, 1, name, lt, 0);
+                    }
+                }
+                ub := pv_upper(&facts, lt);
+                if ub >= 0 {
+                    pv_add(&mut c.pv_facts, 1, name, decimal_bytes(ub.u64() >> sh.u64()), 0);
+                }
+            }
+        }
+        return;
+    }
+    div_at := pv_find_top_op(&mut c, lo, hi, 47);
+    if div_at != 0 {
+        lt := pv_span_term(&mut c, lo, div_at);
+        rt := pv_span_term(&mut c, div_at + 1, hi);
+        if (lt.len() != 0) && pv_unsigned_term(&mut c, lt) && pv_digits(rt) {
+            d := pv_number(rt);
+            if d >= 1 {
+                if !same(lt, name) {
+                    if (d >= 2) && pv_implies_c(&mut c, &facts, 0, "0", lt, 0) {
+                        pv_add(&mut c.pv_facts, 0, name, lt, 0);
+                    } else {
+                        pv_add(&mut c.pv_facts, 1, name, lt, 0);
+                    }
+                }
+                ub := pv_upper(&facts, lt);
+                if ub >= 0 {
+                    pv_add(&mut c.pv_facts, 1, name, decimal_bytes((ub / d).u64()), 0);
+                }
+            }
+        }
+        return;
+    }
+    rem_at := pv_find_top_op(&mut c, lo, hi, 37);
+    if rem_at != 0 {
+        lt := pv_span_term(&mut c, lo, rem_at);
+        rt := pv_span_term(&mut c, rem_at + 1, hi);
+        if (rt.len() != 0) && pv_unsigned_term(&mut c, rt) && !same(rt, name) {
+            mut pos := false;
+            if pv_digits(rt) {
+                pos = pv_number(rt) > 0;
+            } else {
+                pos = pv_implies_c(&mut c, &facts, 0, "0", rt, 0) || pv_implies_c(&mut c, &facts, 6, rt, "0", 0);
+            }
+            if pos {
+                pv_add(&mut c.pv_facts, 0, name, rt, 0);
+            }
+        }
+        if (lt.len() != 0) && pv_unsigned_term(&mut c, lt) && !same(lt, name) {
+            pv_add(&mut c.pv_facts, 1, name, lt, 0);
+        }
+        return;
+    }
+    mut mname := []u8();
+    mut a1_lo := 0;
+    mut a1_hi := 0;
+    mut a2_lo := 0;
+    mut a2_hi := 0;
+    dot := pv_split_method(&mut c, lo, hi, &mut mname, &mut a1_lo, &mut a1_hi, &mut a2_lo, &mut a2_hi);
+    if (dot != 0) && (nl != 0) && (pv_unsigned_bits(&mut c, local_ty(&mut c, nl - 1)) != 0) {
+        if same(mname, "min") && (a2_lo == 0) {
+            mut cur_hi := hi;
+            for _ in 6 {
+                mut cm := []u8();
+                mut ca1 := 0;
+                mut ca2 := 0;
+                mut cb1 := 0;
+                mut cb2 := 0;
+                cdot := pv_split_method(&mut c, lo, cur_hi, &mut cm, &mut ca1, &mut ca2, &mut cb1, &mut cb2);
+                if (cdot == 0) || !same(cm, "min") || (cb1 != 0) { break; }
+                rt := pv_span_term(&mut c, ca1, ca2);
+                if (rt.len() != 0) && pv_unsigned_term(&mut c, rt) && !same(rt, name) {
+                    pv_add(&mut c.pv_facts, 1, name, rt, 0);
+                } else {
+                    rub := pv_index_max(&mut c, &facts, ca1, ca2);
+                    if rub >= 0 {
+                        pv_add(&mut c.pv_facts, 1, name, decimal_bytes(rub.u64()), 0);
+                    }
+                }
+                cur_hi = cdot;
+            }
+            lt := pv_span_term(&mut c, lo, cur_hi);
+            if (lt.len() != 0) && pv_unsigned_term(&mut c, lt) && !same(lt, name) {
+                pv_add(&mut c.pv_facts, 1, name, lt, 0);
+            } else {
+                lub := pv_index_max(&mut c, &facts, lo, cur_hi);
+                if lub >= 0 {
+                    pv_add(&mut c.pv_facts, 1, name, decimal_bytes(lub.u64()), 0);
+                }
+            }
+            return;
+        }
+        if same(mname, "max") && (a2_lo == 0) {
+            lt := pv_span_term(&mut c, lo, dot);
+            rt := pv_span_term(&mut c, a1_lo, a1_hi);
+            if (lt.len() != 0) && pv_unsigned_term(&mut c, lt) && !same(lt, name) {
+                pv_add(&mut c.pv_facts, 1, lt, name, 0);
+            }
+            if (rt.len() != 0) && pv_unsigned_term(&mut c, rt) && !same(rt, name) {
+                pv_add(&mut c.pv_facts, 1, rt, name, 0);
+            }
+            return;
+        }
+        if same(mname, "clamp") && (a2_lo != 0) {
+            lo_t := pv_span_term(&mut c, a1_lo, a1_hi);
+            hi_t := pv_span_term(&mut c, a2_lo, a2_hi);
+            if (lo_t.len() != 0) && (hi_t.len() != 0) && pv_unsigned_term(&mut c, lo_t) && pv_unsigned_term(&mut c, hi_t) {
+                if pv_implies_c(&mut c, &facts, 1, lo_t, hi_t, 0) {
+                    if !same(lo_t, name) { pv_add(&mut c.pv_facts, 1, lo_t, name, 0); }
+                    if !same(hi_t, name) { pv_add(&mut c.pv_facts, 1, name, hi_t, 0); }
+                }
+            }
+            return;
+        }
+        if same(mname, "saturating_sub") && (a2_lo == 0) {
+            lt := pv_span_term(&mut c, lo, dot);
+            kt := pv_span_term(&mut c, a1_lo, a1_hi);
+            if (lt.len() != 0) && pv_unsigned_term(&mut c, lt) && !same(lt, name) {
+                mut kpos := false;
+                if (kt.len() != 0) && pv_unsigned_term(&mut c, kt) {
+                    if pv_digits(kt) { kpos = pv_number(kt) >= 1; }
+                    else { kpos = pv_implies_c(&mut c, &facts, 0, "0", kt, 0); }
+                }
+                if kpos && pv_implies_c(&mut c, &facts, 0, "0", lt, 0) {
+                    pv_add(&mut c.pv_facts, 0, name, lt, 0);
+                } else {
+                    pv_add(&mut c.pv_facts, 1, name, lt, 0);
+                }
+            }
+            return;
+        }
+    }
     if (hi > lo + 2) && (kind_at(&mut c, lo + 1) == 45) {
         mut used := 0;
         a := pv_term(&mut c, lo, &mut used);
         if (used == 1) && (a.len() != 0) {
+            if pv_unsigned_term(&mut c, a) && !same(a, name) {
+                b := pv_span_term(&mut c, lo + 2, hi);
+                if (b.len() != 0) && pv_unsigned_term(&mut c, b) {
+                    pv_add(&mut c.pv_facts, 1, name, a, 0);
+                }
+            }
             av := pv_upper(&facts, a);
             r := pv_resolve(&facts, a);
             ub := pv_operand_upper(&mut c, &facts, lo + 2, hi);
@@ -19024,6 +20556,9 @@ fn pv_begin(c: &mut C) {
     c.pv_indexed = []u64();
     c.pv_facts = []Atom();
     c.pv_marks = []u64();
+    c.pv_lin = []LinFact();
+    c.pv_lin_marks = []u64();
+    c.pv_lin_pending = []LinFact();
     c.pv_trmarks = []u64();
     c.pv_trail = []Atom();
     c.pv_pending = []Atom();
@@ -19048,6 +20583,9 @@ fn pv_end(c: &mut C) {
     c.pv_on = 0;
     c.pv_facts = []Atom();
     c.pv_marks = []u64();
+    c.pv_lin = []LinFact();
+    c.pv_lin_marks = []u64();
+    c.pv_lin_pending = []LinFact();
     c.pv_trmarks = []u64();
     c.pv_trail = []Atom();
     c.pv_pending = []Atom();
@@ -19105,7 +20643,7 @@ fn pv_proved(c: &mut C, pred: Pred, names: &[[]u8], terms: &[[]u8], pos: u64, re
         }
         if ok {
             c.vd_at = pos;
-            real := !pv_u64_term(&mut c, vx) || ((vy.len() != 0) && !pv_u64_term(&mut c, vy));
+            real := !pv_unsigned_term(&mut c, vx) || ((vy.len() != 0) && !pv_unsigned_term(&mut c, vy));
             mut vok := false;
             if (vbad == 0) && vd_fits(&mut c) {
                 hsrc := if diag_offset(&c) != 0 { vd_outer_source(&c) } else { 0 };
@@ -19230,16 +20768,66 @@ fn pv_nonzero_divisor(c: &mut C, lo0: u64, hi0: u64) -> bool {
     mut lo := lo0;
     mut hi := hi0;
     pv_strip_parens(&mut c, &mut lo, &mut hi);
-    if hi != lo + 1 {
+    if lo >= hi {
         return false;
     }
     c.vd_at = lo;
-    if kind_at(&mut c, lo) == 2 {
+    if (hi == lo + 1) && (kind_at(&mut c, lo) == 2) {
         lit := tok_text(&mut c, lo);
         positive := validate::positive_literal(&c.toks, &c.src, lo);
         return (literal_value(&mut c, lit) != 0) && vd_count(&mut c, 2, positive);
     }
-    return pv_local_relation(&mut c, lo, 6, "0");
+    if (c.raw != 0) || !pv_ir_live(&c) {
+        return false;
+    }
+    term := pv_span_term(&mut c, lo, hi);
+    if (term.len() == 0) || !pv_u64_term(&mut c, term) {
+        return false;
+    }
+    mut facts := []Atom();
+    pv_ir_read(&mut c, &mut facts);
+    if contains_text(term, ".") {
+        pv_field_facts(&mut c, term, &mut facts);
+    }
+    if !pv_holds_c(&mut c, &facts, 6, term, "0", 0) && !pv_holds_c(&mut c, &facts, 0, "0", term, 0) {
+        return false;
+    }
+    if !vd_fits(&mut c) { return vd_count(&mut c, 2, false); }
+    valid := validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, term, 6, "0", 0, false, c.contracts_mode == 0)
+        || validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, "0", 0, term, 0, false, c.contracts_mode == 0);
+    return vd_count(&mut c, 2, valid);
+}
+fn pv_shift_ok(c: &mut C, lo0: u64, hi0: u64, bits: u64) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if (c.raw != 0) || (lo >= hi) {
+        return false;
+    }
+    c.vd_at = lo;
+    if (hi == lo + 1) && (kind_at(&mut c, lo) == 2) {
+        lit := tok_text(&mut c, lo);
+        if literal_value(&mut c, lit) >= bits {
+            return false;
+        }
+        vok := vd_fits(&mut c) && validate::shift_ok(&c.toks, &c.src, &c.brace_match, lo, lo, hi, bits, c.contracts_mode == 0);
+        return vd_count(&mut c, 2, vok);
+    }
+    if !pv_ir_live(&c) {
+        return false;
+    }
+    term := pv_span_term(&mut c, lo, hi);
+    if (term.len() == 0) || !pv_u64_term(&mut c, term) {
+        return false;
+    }
+    mut facts := []Atom();
+    pv_ir_read(&mut c, &mut facts);
+    limit := decimal_bytes(bits);
+    if !pv_holds_c(&mut c, &facts, 0, term, limit, 0) {
+        return false;
+    }
+    vok := vd_fits(&mut c) && validate::shift_ok(&c.toks, &c.src, &c.brace_match, lo, lo, hi, bits, c.contracts_mode == 0);
+    return vd_count(&mut c, 2, vok);
 }
 // Recheck a single u64 read against a constant at the exact program point.
 // No call, field, computed expression, or prefix can stand in for that read.
@@ -19345,6 +20933,9 @@ fn pv_arith_claim(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
             return;
         }
         if k == 42 {
+            if pv_lin_check_arith(&mut c, k, llo, lhi, rlo, rhi) {
+                c.pv_arith_ok = 1;
+            }
             return;
         }
     }
@@ -19365,6 +20956,9 @@ fn pv_arith_claim(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
     left := pv_span_term(&mut c, llo, lhi);
     right := pv_span_term(&mut c, rlo, rhi);
     if (left.len() == 0) || (right.len() == 0) {
+        if ((k == 43) || (k == 45) || (k == 42)) && pv_lin_check_arith(&mut c, k, llo, lhi, rlo, rhi) {
+            c.pv_arith_ok = 1;
+        }
         return;
     }
     if !pv_u64_term(&mut c, left) || !pv_u64_term(&mut c, right) {
@@ -19384,7 +20978,7 @@ fn pv_arith_claim(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
             ok = pv_nw(&mut c, &facts, right, pv_number(left));
         }
     }
-    if ok {
+    if ok || (((k == 43) || (k == 45) || (k == 42)) && pv_lin_check_arith(&mut c, k, llo, lhi, rlo, rhi)) {
         c.pv_arith_ok = 1;
     }
     return;
@@ -19553,7 +21147,7 @@ fn pv_call_proved(c: &mut C, f: u64, count: u64, spans: &[u64], at: u64, report:
                 }
                 if ok {
                     c.vd_at = at;
-                    real := !pv_u64_term(&mut c, vx) || ((vy.len() != 0) && !pv_u64_term(&mut c, vy));
+                    real := !pv_unsigned_term(&mut c, vx) || ((vy.len() != 0) && !pv_unsigned_term(&mut c, vy));
                     mut vok := false;
                     if (vbad == 0) && vd_fits(&mut c) {
                         hsrc := if diag_offset(&c) != 0 { vd_outer_source(&c) } else { 0 };
@@ -35317,6 +36911,9 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         pv_on: s.pv_on,
         pv_facts: []Atom(),
         pv_marks: []u64(),
+        pv_lin: []LinFact(),
+        pv_lin_marks: []u64(),
+        pv_lin_pending: []LinFact(),
         pv_trmarks: []u64(),
         pv_trail: []Atom(),
         pv_trown: []u64(),
@@ -35543,6 +37140,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         lib_owner: copy_names(&s.lib_owner),
         fx_any: s.fx_any,
         fx_cur: 0,
+        fx_entry_check: 0,
         fx_template: 0,
         fx_syms: copy_names(&s.fx_syms),
         fx_sym_slots: copy_numbers(&s.fx_sym_slots),
@@ -50523,6 +52121,10 @@ fn fx_edge(c: &mut C, name: &[u8], proved: u64) {
         if (c.fx_template == 0) || !fx_template_runtime(name) { return; }
         cur = c.fx_template;
     }
+    if (c.fx_entry_check != 0) && fx_is_panic_rt(name) {
+        c.fx_entry_panic[cur - 1] = 1;
+        return;
+    }
     fx_record_edge(&mut c, cur, name, proved);
 }
 fn fx_record_edge(c: &mut C, cur: u64, name: &[u8], proved: u64) {
@@ -50633,6 +52235,10 @@ fn fx_called(c: &mut C) {
     return;
 }
 // A direct call: record the edge before emitting the instruction.
+fn fx_is_panic_rt(s: &[u8]) -> bool {
+    return same(s, "rt_abort") || same(s, "rt_trap") || same(s, "rt_refine")
+        || same(s, "rt_fail") || same(s, "rt_error") || fx_index_accessor(s);
+}
 fn call_out(c: &mut C, callee: &[u8]) {
     fx_edge(&mut c, callee, 0);
     call_accounted_out(&mut c, callee);
@@ -59612,17 +61218,105 @@ fn pv_span_term_bound(facts: &[Atom], t: &[u8], exact: bool) -> i64 {
     }
     return pv_upper(&facts, t);
 }
-fn pv_span_bound(c: &mut C, facts: &[Atom], lo: u64, hi: u64, exact: bool) -> i64 {
+fn pv_span_bound(c: &mut C, facts: &[Atom], lo0: u64, hi0: u64, exact: bool) -> i64 {
     limit: i64 = 1099511627776;
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi { return -1; }
+    if !exact {
+        and_at := pv_find_top_op(&mut c, lo, hi, 38);
+        if (and_at != 0) && (and_at + 2 == hi) && pv_digits(tok_text(&mut c, and_at + 1)) {
+            mask := pv_number(tok_text(&mut c, and_at + 1));
+            if (0 <= mask) && (mask <= limit) {
+                lhs_ub := pv_span_bound(&mut c, &facts, lo, and_at, false);
+                if (lhs_ub >= 0) && (lhs_ub < mask) { return lhs_ub; }
+                return mask;
+            }
+        }
+        rem_at := pv_find_top_op(&mut c, lo, hi, 37);
+        if (rem_at != 0) && (rem_at + 2 == hi) && pv_digits(tok_text(&mut c, rem_at + 1)) {
+            d := pv_number(tok_text(&mut c, rem_at + 1));
+            if (d > 0) && (d <= limit) {
+                lhs_ub := pv_span_bound(&mut c, &facts, lo, rem_at, false);
+                if (lhs_ub >= 0) && (lhs_ub < d - 1) { return lhs_ub; }
+                return d - 1;
+            }
+        }
+        shr_at := pv_find_top_op(&mut c, lo, hi, 272);
+        if (shr_at != 0) && (shr_at + 3 == hi) && pv_digits(tok_text(&mut c, shr_at + 2)) {
+            sh := pv_number(tok_text(&mut c, shr_at + 2));
+            if (0 <= sh) && (sh < 64) {
+                lhs_ub := pv_span_bound(&mut c, &facts, lo, shr_at, false);
+                if lhs_ub >= 0 { return (lhs_ub.u64() >> sh.u64()).i64(); }
+            }
+        }
+        mut mname := []u8();
+        mut a1_lo := 0;
+        mut a1_hi := 0;
+        mut a2_lo := 0;
+        mut a2_hi := 0;
+        dot := pv_split_method(&mut c, lo, hi, &mut mname, &mut a1_lo, &mut a1_hi, &mut a2_lo, &mut a2_hi);
+        if dot != 0 {
+            if same(mname, "clamp") && (a2_lo != 0) {
+                lo_t := pv_span_term(&mut c, a1_lo, a1_hi);
+                hi_t := pv_span_term(&mut c, a2_lo, a2_hi);
+                if (lo_t.len() != 0) && (hi_t.len() != 0) && pv_u64_term(&mut c, lo_t) && pv_u64_term(&mut c, hi_t)
+                    && pv_implies_c(&mut c, &facts, 1, lo_t, hi_t, 0) {
+                    hub := pv_span_bound(&mut c, &facts, a2_lo, a2_hi, false);
+                    if (0 <= hub) && (hub <= limit) { return hub; }
+                }
+            }
+            if same(mname, "min") && (a2_lo == 0) {
+                lub := pv_span_bound(&mut c, &facts, lo, dot, false);
+                rub := pv_span_bound(&mut c, &facts, a1_lo, a1_hi, false);
+                if (lub >= 0) && (rub >= 0) { return if lub < rub { lub } else { rub }; }
+                if lub >= 0 { return lub; }
+                if rub >= 0 { return rub; }
+            }
+        }
+    }
     mut total: i64 = 0;
     mut i := lo;
     while i < hi {
+        if kind_at(&mut c, i) == 40 {
+            mut d: i64 = 1;
+            mut j := i + 1;
+            while (j < hi) && (d > 0) {
+                kj := kind_at(&mut c, j);
+                if kj == 40 { d += 1; } else if kj == 41 { d -= 1; }
+                j += 1;
+            }
+            if d != 0 { return -1; }
+            mut sub := pv_span_bound(&mut c, &facts, i + 1, j - 1, exact);
+            i = j;
+            if !exact && (i + 1 < hi) && (kind_at(&mut c, i) == 38) && pv_digits(tok_text(&mut c, i + 1)) {
+                mask := pv_number(tok_text(&mut c, i + 1));
+                if (sub < 0) || (mask < sub) { sub = mask; }
+                i = i + 2;
+            }
+            if (sub < 0) || (sub > limit) { return -1; }
+            total = total + sub;
+            if total > limit { return -1; }
+            if i < hi {
+                if kind_at(&mut c, i) != 43 { return -1; }
+                i = i + 1;
+                if i >= hi { return -1; }
+            }
+            continue;
+        }
         mut used := 0;
         t := pv_term(&mut c, i, &mut used);
         if t.len() == 0 {
             return -1;
         }
         mut m := pv_span_term_bound(&facts, t, exact);
+        if !exact {
+            nub := pv_term_narrow_upper(&mut c, t);
+            if (nub >= 0) && ((m < 0) || (nub < m)) {
+                m = nub;
+            }
+        }
         i = i + used;
         // `t & L`: a mask is at most its literal, whatever `t` is (a table lookup `next[s & 511]`).
         if !exact && (i + 1 < hi) && (kind_at(&mut c, i) == 38) && pv_digits(tok_text(&mut c, i + 1)) {
@@ -59693,7 +61387,7 @@ fn array_index_proved(c: &mut C, lo: u64, hi: u64, n: u64, base: &[u8]) -> bool 
     }
     term := pv_span_term(&mut c, lo, hi);
     if term.len() == 0 {
-        return false;
+        return pv_lin_check_array_index(&mut c, n, lo, hi);
     }
     mut bound := []u8();
     decimal(&mut bound, n);
@@ -59703,9 +61397,11 @@ fn array_index_proved(c: &mut C, lo: u64, hi: u64, n: u64, base: &[u8]) -> bool 
     if base.len() != 0 {
         mut len_term := copy_bytes(base);
         push_bytes(&mut len_term, ".len");
-        return pv_holds_c(&mut c, &facts, 0, term, len_term, 0);
+        if pv_holds_c(&mut c, &facts, 0, term, len_term, 0) {
+            return true;
+        }
     }
-    return false;
+    return pv_lin_check_array_index(&mut c, n, lo, hi);
 }
 // `a[i]` on an array (or through `&[N]T`), after its `[`: the element's place, borrowed from the
 // array as an element of a vector is. A scalar read is its value.
@@ -76348,6 +78044,9 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
             saved_indexed := types::replace(&mut c.pv_indexed, []u64());
             saved_facts := types::replace(&mut c.pv_facts, []Atom());
             saved_marks := types::replace(&mut c.pv_marks, []u64());
+            saved_lin := types::replace(&mut c.pv_lin, []LinFact());
+            saved_lin_marks := types::replace(&mut c.pv_lin_marks, []u64());
+            saved_lin_pending := types::replace(&mut c.pv_lin_pending, []LinFact());
             saved_trmarks := types::replace(&mut c.pv_trmarks, []u64());
             saved_trail := types::replace(&mut c.pv_trail, []Atom());
             saved_pending := types::replace(&mut c.pv_pending, []Atom());
@@ -76377,6 +78076,9 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
             c.pv_indexed = saved_indexed;
             c.pv_facts = saved_facts;
             c.pv_marks = saved_marks;
+            c.pv_lin = saved_lin;
+            c.pv_lin_marks = saved_lin_marks;
+            c.pv_lin_pending = saved_lin_pending;
             c.pv_trmarks = saved_trmarks;
             c.pv_trail = saved_trail;
             c.pv_pending = saved_pending;
@@ -89487,7 +91189,7 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
         o(&mut c, "mulq %rcx\n");
     }
     // Only a proof can discharge the check. --verify-facts retests discharged checks.
-    proved := ((k == 43) || (k == 45) || (k == 42) || (k == 47) || (k == 37)) && (c.pv_arith_ok != 0);
+    proved := ((k == 43) || (k == 45) || (k == 42) || (k == 47) || (k == 37) || (k == 271) || (k == 272)) && (c.pv_arith_ok != 0);
     c.pv_arith_ok = 0;
     if (k == 43) || (k == 45) || (k == 42) {
         if proved {
@@ -89514,15 +91216,22 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
         o(&mut c, "orq %rcx,%rax\n");
     }
     if (k == 271) || (k == 272) {
-        limit := imm(&mut c, 63);
-        get(&mut c, right, "%rcx");
-        get(&mut c, limit, "%rax");
-        o(&mut c, "cmpq %rcx,%rax\n");
-        ok := label(&mut c);
-        jump(&mut c, "jnc", ok);
-        site_kind(&mut c, 2);
-        checked_abort(&mut c);
-        mark(&mut c, ok);
+        if !proved || (c.verify_facts != 0) {
+            limit := imm(&mut c, 63);
+            get(&mut c, right, "%rcx");
+            get(&mut c, limit, "%rax");
+            o(&mut c, "cmpq %rcx,%rax\n");
+            ok := label(&mut c);
+            jump(&mut c, "jnc", ok);
+            site_kind(&mut c, 2);
+            if proved {
+                fx_called(&mut c);
+                o(&mut c, "call rt_abort\n");
+            } else {
+                checked_abort(&mut c);
+            }
+            mark(&mut c, ok);
+        }
         get(&mut c, right, "%rcx");
         get(&mut c, left, "%rax");
         mut op := "shlq";
@@ -89597,9 +91306,17 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
         } else if k == 94 {
             mir_bridge::emit_binop(&mut c.mb, out_slot, mir::OP_XOR, t_u64, left, right, 0, 0);
         } else if k == 271 {
-            mir_bridge::emit_checked_shift(&mut c.mb, out_slot, mir::OP_SHL, t_u64, left, right, 64, 0);
+            if proved && (c.verify_facts == 0) {
+                mir_bridge::emit_binop(&mut c.mb, out_slot, mir::OP_SHL, t_u64, left, right, 0, 0);
+            } else {
+                mir_bridge::emit_checked_shift(&mut c.mb, out_slot, mir::OP_SHL, t_u64, left, right, 64, 0);
+            }
         } else if k == 272 {
-            mir_bridge::emit_checked_shift(&mut c.mb, out_slot, mir::OP_SHR, t_u64, left, right, 64, 0);
+            if proved && (c.verify_facts == 0) {
+                mir_bridge::emit_binop(&mut c.mb, out_slot, mir::OP_SHR, t_u64, left, right, 0, 0);
+            } else {
+                mir_bridge::emit_checked_shift(&mut c.mb, out_slot, mir::OP_SHR, t_u64, left, right, 64, 0);
+            }
         } else if (k == 47) || (k == 37) {
             if !proved || (c.verify_facts != 0) {
                 mir_bridge::emit_zero_check(&mut c.mb, right, t_u64, 0, 0);
@@ -90191,6 +91908,11 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
     mut off: i64 = 0;
     term := pv_span_term_off(&mut c, lo, hi, &mut off);
     if term.len() == 0 {
+        mut len_c := name.clone();
+        push_bytes(&mut len_c, ".len");
+        if pv_index_compound(&mut c, name, lo, hi) || pv_lin_check_index(&mut c, len_c, lo, hi) {
+            return vd_index(&mut c, bracket, lo, hi);
+        }
         return false;
     }
     mut facts := []Atom();
@@ -90216,7 +91938,7 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
     if contains_text(term, ".") {
         pv_field_facts(&mut c, term, &mut facts);
     }
-    if !pv_implies_c(&mut c, &facts, 0, term, len, 0 - off) {
+    if !pv_implies_c(&mut c, &facts, 0, term, len, 0 - off) && !pv_lin_check_index(&mut c, len, lo, hi) {
         return false;
     }
     return vd_index(&mut c, bracket, lo, hi);
@@ -90226,6 +91948,109 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
 // (an opaque sum the prover could not settle) becomes a term the validator will not accept.
 fn pv_vd_term(t: &[u8]) -> []u8 {
     return t.to_vec();
+}
+fn pv_index_compound(c: &mut C, name: &[u8], lo0: u64, hi0: u64) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi { return false; }
+    mut facts := []Atom();
+    pv_ir_read(&mut c, &mut facts);
+    mut len := copy_bytes(name);
+    push_bytes(&mut len, ".len");
+    if contains_text(name, ".") {
+        pv_field_facts(&mut c, len, &mut facts);
+    }
+    and_at := pv_find_top_op(&mut c, lo, hi, 38);
+    if and_at != 0 {
+        rt := pv_span_term(&mut c, and_at + 1, hi);
+        if (rt.len() != 0) && pv_u64_term(&mut c, rt) && pv_implies_c(&mut c, &facts, 0, rt, len, 0) {
+            return true;
+        }
+        lt := pv_span_term(&mut c, lo, and_at);
+        if (lt.len() != 0) && pv_u64_term(&mut c, lt) && pv_implies_c(&mut c, &facts, 0, lt, len, 0) {
+            return true;
+        }
+    }
+    rem_at := pv_find_top_op(&mut c, lo, hi, 37);
+    if rem_at != 0 {
+        dt := pv_span_term(&mut c, rem_at + 1, hi);
+        if (dt.len() != 0) && pv_u64_term(&mut c, dt) {
+            mut dpos := false;
+            if pv_digits(dt) { dpos = pv_number(dt) > 0; }
+            else { dpos = pv_implies_c(&mut c, &facts, 0, "0", dt, 0) || pv_implies_c(&mut c, &facts, 6, dt, "0", 0); }
+            if dpos && pv_implies_c(&mut c, &facts, 1, dt, len, 0) {
+                return true;
+            }
+        }
+    }
+    div_at := pv_find_top_op(&mut c, lo, hi, 47);
+    if div_at != 0 {
+        lt := pv_span_term(&mut c, lo, div_at);
+        dt := pv_span_term(&mut c, div_at + 1, hi);
+        if (lt.len() != 0) && pv_u64_term(&mut c, lt) && pv_digits(dt) {
+            d := pv_number(dt);
+            if d >= 1 {
+                if pv_implies_c(&mut c, &facts, 0, lt, len, 0) { return true; }
+                if (d >= 2) && pv_implies_c(&mut c, &facts, 1, lt, len, 0) && pv_implies_c(&mut c, &facts, 0, "0", len, 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    shr_at := pv_find_top_op(&mut c, lo, hi, 272);
+    if shr_at != 0 {
+        lt := pv_span_term(&mut c, lo, shr_at);
+        st := pv_span_term(&mut c, shr_at + 2, hi);
+        if (lt.len() != 0) && pv_u64_term(&mut c, lt) && pv_digits(st) {
+            sh := pv_number(st);
+            if (0 <= sh) && (sh < 64) {
+                if pv_implies_c(&mut c, &facts, 0, lt, len, 0) { return true; }
+                if (sh >= 1) && pv_implies_c(&mut c, &facts, 1, lt, len, 0) && pv_implies_c(&mut c, &facts, 0, "0", len, 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    mut mname := []u8();
+    mut a1_lo := 0;
+    mut a1_hi := 0;
+    mut a2_lo := 0;
+    mut a2_hi := 0;
+    dot := pv_split_method(&mut c, lo, hi, &mut mname, &mut a1_lo, &mut a1_hi, &mut a2_lo, &mut a2_hi);
+    if dot != 0 {
+        if same(mname, "saturating_sub") && (a2_lo == 0) {
+            lt := pv_span_term(&mut c, lo, dot);
+            kt := pv_span_term(&mut c, a1_lo, a1_hi);
+            if (lt.len() != 0) && pv_u64_term(&mut c, lt) {
+                if pv_implies_c(&mut c, &facts, 0, lt, len, 0) { return true; }
+                mut kpos := false;
+                if (kt.len() != 0) && pv_u64_term(&mut c, kt) {
+                    if pv_digits(kt) { kpos = pv_number(kt) >= 1; }
+                    else { kpos = pv_implies_c(&mut c, &facts, 0, "0", kt, 0); }
+                }
+                if kpos && pv_implies_c(&mut c, &facts, 1, lt, len, 0) && pv_implies_c(&mut c, &facts, 0, "0", len, 0) {
+                    return true;
+                }
+            }
+        }
+        if same(mname, "clamp") && (a2_lo != 0) {
+            lo_t := pv_span_term(&mut c, a1_lo, a1_hi);
+            hi_t := pv_span_term(&mut c, a2_lo, a2_hi);
+            if (lo_t.len() != 0) && (hi_t.len() != 0) && pv_u64_term(&mut c, lo_t) && pv_u64_term(&mut c, hi_t)
+                && pv_implies_c(&mut c, &facts, 1, lo_t, hi_t, 0)
+                && pv_implies_c(&mut c, &facts, 0, hi_t, len, 0) {
+                return true;
+            }
+        }
+        if same(mname, "min") && (a2_lo == 0) {
+            lt := pv_span_term(&mut c, lo, dot);
+            rt := pv_span_term(&mut c, a1_lo, a1_hi);
+            if (lt.len() != 0) && pv_u64_term(&mut c, lt) && pv_implies_c(&mut c, &facts, 0, lt, len, 0) { return true; }
+            if (rt.len() != 0) && pv_u64_term(&mut c, rt) && pv_implies_c(&mut c, &facts, 0, rt, len, 0) { return true; }
+        }
+    }
+    return false;
 }
 fn pv_index_interval(c: &mut C, name: &[u8], lo: u64, hi: u64) -> bool {
     mut facts := []Atom();
@@ -92165,6 +93990,8 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                                     pv_arith_proof(&mut c, k, lstart, rstart, rend);
                                                 } else if (k == 47) || (k == 37) {
                                                     c.pv_arith_ok = pv_nonzero_divisor(&mut c, rstart, rend).u64();
+                                                } else if ((k == 271) || (k == 272)) && (c.raw == 0) {
+                                                    c.pv_arith_ok = pv_shift_ok(&mut c, rstart, rend, 64).u64();
                                                 }
                                                 if ((k == 45) || (k == 43)) && (c.raw != 0) && (c.addr_arg != 0) {
                                                     raw_address_offset(&mut c, lstart, rstart, rend);
@@ -98660,7 +100487,12 @@ fn statement_body(c: &mut C) {
         if (c.raw == 0) && (c.last_empty_place != 0) && (v.t == c.last_empty_slot) {
             ownership::vec_len_set(&mut c.check, c.last_empty_place, 1);
         }
+        mut lconds := []LinFact();
+        pv_lin_parse_cmp(&mut c, cond_at, cond_end, false, false, &mut lconds);
+        mut lgains := []LinFact();
+        pv_lin_parse_cmp(&mut c, cond_at, cond_end, true, false, &mut lgains);
         pv_ir_pending(&mut c, &conds);
+        c.pv_lin_pending = lconds;
         c.tail_mode = mode;
         block(&mut c);
         yes := ownership::snapshot(&c.check);
@@ -98676,10 +100508,12 @@ fn statement_body(c: &mut C) {
                 // `else if`: the failed condition still holds while the next one is tested.
                 pv_ir_open(&mut c);
                 pv_ir_add_all(&mut c, &gains);
+                for li in lgains.len() { pv_lin_push(&mut c.pv_lin, &lgains[li]); }
                 statement(&mut c);
                 pv_ir_close(&mut c);
             } else {
                 pv_ir_pending(&mut c, &gains);
+                c.pv_lin_pending = pv_lin_copy_vec(&lgains);
                 block(&mut c);
             }
         } else {
@@ -98702,6 +100536,7 @@ fn statement_body(c: &mut C) {
         // enclosing block's `}` drops them, as it drops pv_clamp's.
         if (yt != 0) && !had_else {
             pv_ir_add_all(&mut c, &gains);
+            for li in lgains.len() { pv_lin_push(&mut c.pv_lin, &lgains[li]); }
         }
         return;
     }
@@ -109259,6 +111094,9 @@ pub fn main() -> u64 {
         pv_on: 0,
         pv_facts: []Atom(),
         pv_marks: []u64(),
+        pv_lin: []LinFact(),
+        pv_lin_marks: []u64(),
+        pv_lin_pending: []LinFact(),
         pv_trmarks: []u64(),
         pv_trail: []Atom(),
         pv_trown: []u64(),
@@ -109486,6 +111324,7 @@ pub fn main() -> u64 {
         lib_owner: [][]u8(),
         fx_any: 0,
         fx_cur: 0,
+        fx_entry_check: 0,
         fx_template: 0,
         fx_syms: [][]u8(),
         fx_sym_slots: []u64(),

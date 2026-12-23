@@ -410,3 +410,12 @@ lengths equal across the v/tmp swap - this needs a loop invariant: the body reas
 so today's loop kill drops their length facts at the head); sieve's `j += i` overflow (a
 loop-carried bound `j <= limit`, `i <= limit`).
 
+
+### Bounded linear integer arithmetic, row rule, and compound facts (Phase 7.2A–7.2B)
+
+When the O(V+E) difference-logic graph does not directly discharge an index or overflow check, both `compiler/native.grl` (`pv_lin_*`) and the independent token validator `compiler/validate.grl` (`vlin_*`) invoke a deterministic, fixed-budget linear integer refutation pass (`<= 32` variables, `<= 96` normalized rows, `<= 512` min-fill-in Fourier-Motzkin steps, overflow-checked `i64` coefficients within `[-2^60, 2^60]`, and arithmetic cap `2^50`):
+
+- **Multi-variable linear & constant-factor bounds:** `base + n <= v.len() && i < n` proves `base + i < v.len()` and `base + i` overflow-free; `2 * n <= v.len() && i < n` proves `2 * i + 1 < v.len()`.
+- **Product intervals & row rule:** Unsigned products `a * b` are tracked as canonical product variables `*a*b`. Bounded factors yield interval bounds (`R1`, e.g., `w <= 4096 && h <= 4096` => `w * h <= 16777216`), and pairs sharing a factor obey the row rule (`R2`: `r < rows` => `r * cols + cols <= rows * cols`, so `r * cols + c < rows * cols <= v.len()` both from function `requires` and struct field predicates like `data.len() >= ch * stride`).
+- **Allocation length cap & narrow/compound bounds:** Every sequence/slice `.len()` is bounded by `2^47` (`PV_ALLOC_MAX`); narrow unsigned types seed their exact upper bounds (`u8 <= 255`, `u16 <= 65535`, `u32 <= 4294967295`) through widening casts (`.u64()`/`.u32()`/`.u16()`). `.is_empty()`, checked shifts (`<<`/`>>`), multi-token non-zero divisors (`v.len()`, `r.f.len()`), masks (`&`), divisions (`/`), remainders (`%`), chained `.min()`, `.max()`, `.clamp()`, and `.saturating_sub()` all propagate bounds into both the difference graph and the linear solver.
+- **Entry-wrapper precondition effects:** Evaluating a function's own `requires` check in its unproved entry wrapper records panic traps on `fx_entry_panic` rather than the function's own body, so `$no_panic` functions with linear/product `requires` clauses are checked against their `.proved` bodies while unproved `$no_panic` callers are still rejected.
