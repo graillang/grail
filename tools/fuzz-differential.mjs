@@ -1685,7 +1685,7 @@ impl Bag {
     }
 }
 
-pub fn make_chip(n: u64) -> some Show + Copy + Send { Chip { n } }
+$no_alloc pub fn make_chip(n: u64) -> some Show + Copy + Send { Chip { n } }
 pub fn make_tracked(n: u64) -> some Show { Tracked { n } }
 `;
   const p = multiMod ? 'helper::' : '';
@@ -1694,7 +1694,7 @@ ${multiMod ? '' : helper.replace(/^module helper;\nuse iter;\n/, '')}
 $copy struct LocalChip { n: u64 }
 impl ${p}Show for LocalChip { fn val(&self) -> u64 { self.n } }
 $no_alloc fn make_local_na(n: u64) -> some ${p}Show + Copy { LocalChip { n } }
-$no_alloc fn hot_local(n: u64) -> u64 { c := make_local_na(n); c.val().wrap_add(c.val()) }
+$no_alloc fn hot_local(n: u64) -> u64 { c := make_local_na(n); x := ${p}make_chip(n); c.val().wrap_add(x.val()) }
 
 fn main() {
     b := ${p}Bag { lo: ${lo}, hi: ${hi} };
@@ -1713,6 +1713,112 @@ fn main() {
 `;
   return {
     family: 'phase4_s17_some_opaque',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+
+function genPhase5DerefSwapMapOps(rng, multiMod) {
+  const k1 = rng.int(1, 30);
+  const k2 = rng.int(1, 30);
+  const k3 = rng.int(1, 30);
+  const helper = `module helper;
+
+$derive(Eq, Hash)
+pub enum Code: u8 { A = 1, B = 2, C = 3, D = 4 }
+
+pub fn append_tag(s: &mut string, t: &str) {
+    s.* += t;
+}
+
+pub fn scale_ref(x: &mut u64, d: u64) {
+    x.* += d;
+    x.* *= 2;
+}
+
+pub fn gswap<T>(s: &mut [T], i: u64, j: u64) {
+    s.swap(i, j);
+}
+
+pub fn grev<T>(s: &mut [T]) {
+    s.reverse();
+}
+
+$no_alloc
+pub fn sum_lookup(m: &[string: u64], k: &str, mb: &[[]u8: u64], kb: &[u8]) -> u64 {
+    mut acc: u64 = 0;
+    if m.contains(k) {
+        acc += m[k];
+        if Some(vp) := m.get(k) {
+            acc += vp.*;
+        }
+    }
+    if Some(bp) := mb.get(kb) {
+        acc += bp.*;
+    }
+    acc
+}
+
+pub fn drain_until(m: [string: u64], stop: u64) -> u64 {
+    mut acc: u64 = 0;
+    for k, v in m {
+        acc += k.len() + v;
+        if v == stop {
+            break;
+        }
+    }
+    acc
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn main() {
+    mut b := Box::new("go".to_string());
+    b.* += "!";
+    ${p}append_tag(&mut b.*, "_ok");
+    mut n: u64 = ${k1};
+    ${p}scale_ref(&mut n, ${k2});
+
+    mut vu8: []u8 = [10, 20, 30, 40, 50];
+    (&mut vu8[1..4]).swap(0, 2);
+    (&mut vu8[1..4]).reverse();
+    mut vc: []${p}Code = [${p}Code::A, ${p}Code::B, ${p}Code::C, ${p}Code::D];
+    ${p}gswap(&mut vc[1..4], 0, 2);
+    ${p}grev(&mut vc[0..3]);
+    mut vs: []string = ["aa".to_string(), "bb".to_string(), "cc".to_string()];
+    ${p}gswap(&mut vs[..], 0, 2);
+    ${p}gswap(&mut vs[..], 1, 1);
+
+    mut nested: [string: [string: u64]] = ["a": ["b": ${k1}]];
+    nested["a"]["b"] = ${k2};
+    nested["a"]["b"] += ${k3};
+    ka := "a";
+    kb := "b";
+    mut nstr: [string: [string: string]] = ["a": ["b": "hi".to_string()]];
+    nstr["a"]["b"] += "!";
+
+    mut ms: [string: u64] = ["alpha": ${k1}, "beta": ${k2}, "gamma": ${k3}];
+    hay := "xxalphayy";
+    sub := &hay[2..7];
+    mut mb: [[]u8: u64] = [[1u8, 2, 3]: ${k3}];
+    buf: []u8 = [9, 1, 2, 3, 8];
+    lk := ${p}sum_lookup(&ms, sub, &mb, &buf[1..4]);
+    if Some(vp) := ms.get_mut(sub) {
+        vp.* += 5;
+    }
+    rem := ms.remove(sub) ?? 0;
+    drained := ${p}drain_until(ms, ${k2});
+
+    mut m3: [string: u64] = ["x": ${k1}, "y": ${k2}];
+    mut it := m3.into_iter();
+    first_some := it.next().is_some();
+
+    println(f"{b.*}:{n}:{vu8[1]},{vu8[3]}:{vc[0].u8()},{vc[3].u8()}:{vs[0]}:{nested[ka][kb]}:{nstr[ka][kb]}:{lk}:{rem}:{drained}:{first_some}");
+}
+`;
+  return {
+    family: 'phase5_deref_swap_map_ops',
     multiMod,
     files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
   };
@@ -1740,6 +1846,7 @@ const VALID_GENERATORS = [
   genPhase4S18ConstNum,
   genPhase4ContainersCustomDerive,
   genPhase4S17SomeOpaque,
+  genPhase5DerefSwapMapOps,
 ];
 
 function generateValid(seed, index) {
@@ -1760,7 +1867,10 @@ function generateInvalid(seed, index) {
   const k = rng.int(1, 50);
 
   if (cls === 'type') {
-    const variant = rng.int(0, 8);
+    const variant = rng.int(0, 9);
+    if (variant === 9) {
+      return { cls, kind: 'type_borrowed_key_mismatch', files: { 'main.grl': `fn main() { m: [string: u64] = ["a": ${k}]; _ := m.get(${k}u64); }\n` } };
+    }
     if (variant === 8) {
       return { cls, kind: 'type_s17_mismatched_return', files: { 'main.grl': `interface Show { fn val(&self) -> u64; }\nstruct A { n: u64 }\nstruct B { n: u64 }\nimpl Show for A { fn val(&self) -> u64 { self.n } }\nimpl Show for B { fn val(&self) -> u64 { self.n } }\nfn bad(c: bool) -> some Show { if c { A { n: ${k} } } else { B { n: 2 } } }\nfn main() { _ := bad(true); }\n` } };
     }
@@ -1829,7 +1939,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'borrow') {
-    const variant = rng.int(0, 7);
+    const variant = rng.int(0, 8);
+    if (variant === 8) {
+      return { cls, kind: 'borrow_map_consume_use_after_move', files: { 'main.grl': `fn main() { m: [string: u64] = ["a": ${k}]; for _, v in m { _ := v; } _ := m.len(); }\n` } };
+    }
     if (variant === 7) {
       return { cls, kind: 'borrow_fn_elision_outer_escape', files: { 'main.grl': `struct P { a: u64 }\nfn pick(p: &P, f: Fn(&P) -> &u64) -> &u64 { f(p) }\nfn main() { p := P { a: 1 }; mut out: &u64 = &p.a; { outer := ${k}u64; out = pick(&p, [&outer] |_x| &outer); } println(f"{out.*}"); }\n` } };
     }
