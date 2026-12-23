@@ -1420,6 +1420,10 @@ struct C {
     closure_input: u64,
     closure_elide_next: u64,
     in_box_type: u64,
+    last_pop_slot: u64,
+    last_pop_place: u64,
+    last_empty_slot: u64,
+    last_empty_place: u64,
     output_region: u64,
     receiver_region: u64,
     input_regions: []u64,
@@ -8619,6 +8623,11 @@ fn seed_storage(c: &mut C, storage: u64, ty: u64) {
         return;
     }
     caps := type_caps(&mut c, ty, 0);
+    if (caps.len() == 0) && contains_borrow(&mut c, ty, 0) {
+        source := external_place(&mut c, region, 0);
+        loan := lend(&mut c, source, 0);
+        bond_kind(&mut c, storage, loan, 1);
+    }
     for i in caps.len() {
         r := caps[i];
         source := external_place(&mut c, r, 0);
@@ -10964,7 +10973,7 @@ fn observe(c: &mut C, slot: u64) {
                 h := b.holder;
                 loan := b.loan;
                 guard := b.guard;
-                if (guard == 0) && ownership::ancestor(&c.check, h, place) {
+                if ((guard == 0) || (guard == 1)) && ownership::ancestor(&c.check, h, place) {
                     if loan_live(&mut c, loan) != 0 {
                         checked = 1;
                         if ownership::use_loan_read(&c.check, loan) != 0 {
@@ -10986,7 +10995,7 @@ fn observe(c: &mut C, slot: u64) {
                 while j != 0 {
                     loan := c.bonds[j - 1].loan;
                     guard := c.bonds[j - 1].guard;
-                    if guard == 0 {
+                    if (guard == 0) || (guard == 1) {
                         if loan_live(&mut c, loan) != 0 {
                             checked = 1;
                             if ownership::use_loan_read(&c.check, loan) != 0 {
@@ -11082,6 +11091,7 @@ fn alias_field(c: &mut C, slot: u64, ty: u64, base: u64, field: u64, via: u64) -
             );
         if contains_borrow(&mut c, ty, 0) || may_hide_borrow(&mut c, ty) {
             inherit_guards(&mut c, place);
+            seed_storage(&mut c, place, ty);
         }
         stored_source(&mut c, slot, ty);
     }
@@ -12136,10 +12146,14 @@ fn move_value(c: &mut C, v: Val) -> Val {
         }
     }
     old := place_of(&mut c, v.t);
+    old_vlen := if c.raw == 0 { ownership::vec_len_get(&c.check, old) } else { 0 };
     target := target_of(&mut c, v.t);
     move_out(&mut c, val(v.t, v.ty));
     own(&mut c, slot, v.ty);
     mut dst := place_of(&mut c, slot);
+    if (c.raw == 0) && (old_vlen != 0) && (dst != 0) {
+        ownership::vec_len_set(&mut c.check, dst, old_vlen);
+    }
     kind := ty_kind(&mut c, v.ty);
     if (kind == 12) && (c.fnval_slots.len() != 0) {
         target_sym := fnval_target(&c, v.t);
@@ -12158,6 +12172,8 @@ fn move_value(c: &mut C, v: Val) -> Val {
     }
     if ty_kind(&mut c, v.ty) == 7 {
         set_target(&mut c, slot, target, slot + 1);
+    } else if (ty_kind(&mut c, v.ty) == 38) && (target != 0) {
+        set_target(&mut c, slot, target, 0);
     }
     return val(slot, v.ty);
 }
@@ -28785,7 +28801,7 @@ fn parse_type_base(c: &mut C) -> u64 {
                 c.in_box_type = old_box;
                 c.no_union = old_union;
                 c.no_option = old_opt;
-                if (ty_kind(&mut c, inner) == 20) && (ty_env(&mut c, inner) == 0) {
+                if (ty_kind(&mut c, inner) == 20) && (ty_env(&mut c, inner) == 0) && ((ty_mode(&mut c, inner) & CLOSURE_BOXED) == 0) {
                     bout = boxed_closure_type(&mut c, inner);
                 } else {
                     bout = box_type(&mut c, inner);
@@ -29267,9 +29283,6 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
     if d == 0 {
         if same(first, "unit") {
             fail(&mut c, "the `unit` type was removed in 0.4.0: write `()`");
-        }
-        if same(first, "Box") {
-            fail(&mut c, "`Box<T>` was removed in 0.4.0: write `^T` (and `^value` to allocate)");
         }
         mut msg := copy_bytes("unknown type `");
         push_bytes(&mut msg, first);
@@ -34822,6 +34835,10 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         closure_input: s.closure_input,
         closure_elide_next: s.closure_elide_next,
         in_box_type: s.in_box_type,
+        last_pop_slot: 0,
+        last_pop_place: 0,
+        last_empty_slot: 0,
+        last_empty_place: 0,
         output_region: s.output_region,
         receiver_region: s.receiver_region,
         input_regions: []u64(),
@@ -58760,10 +58777,9 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: []u8) -> V
     mut bound := expr(&mut c, 0);
     bend := c.pos;
     index_guard_end(&mut c, guard);
-    bound = adopt_value(&mut c, bound, bstart, bend, 0);
     expect(&mut c, "]");
     refuse_span_index(&mut c, bound.ty);
-    require_type(&mut c, bound.ty, 0);
+    bound = adopt_unsigned_index(&mut c, bound, bstart, bend);
     if access >= 2 {
         if (ty_kind(&mut c, value.ty) == 7) && (ty_mode(&mut c, value.ty) == 0) {
             fail(&mut c, "writing an element needs a mutable array reference (&mut [N]T)");
@@ -59003,8 +59019,7 @@ fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
         bstart := c.pos;
         mut lo := expr(&mut c, 0);
         c.no_range = old_nr;
-        lo = adopt_value(&mut c, lo, bstart, c.pos, 0);
-        require_type(&mut c, lo.ty, 0);
+        lo = adopt_unsigned_index(&mut c, lo, bstart, c.pos);
         lo_slot = lo.t;
     }
     range_sep(&mut c);
@@ -59018,8 +59033,7 @@ fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
     } else {
         bstart := c.pos;
         mut hi := expr(&mut c, 0);
-        hi = adopt_value(&mut c, hi, bstart, c.pos, 0);
-        require_type(&mut c, hi.ty, 0);
+        hi = adopt_unsigned_index(&mut c, hi, bstart, c.pos);
         hi_slot = hi.t;
         if inclusive {
             hi_slot = inclusive_slice_end(&mut c, hi_slot);
@@ -69787,6 +69801,9 @@ fn require_handled(c: &mut C, ty: u64, place: u64, slot: u64) {
     if !obligation_left(&mut c, ty, place) {
         return;
     }
+    if (ty_kind(&mut c, base_type(&mut c, ty)) == 6) && (ownership::vec_len_get(&c.check, place) == 1) {
+        return;
+    }
     // A binding dropped at the end of its scope is named where it was bound.
     for i in c.locals.len() {
         at := c.locals[i].at;
@@ -75285,6 +75302,9 @@ fn box_borrow(c: &mut C, value: Val, write: u64) -> Val {
     }
     rty := reference_type(&mut c, inner, write);
     target := member_place(&mut c, root, 0, inner);
+    if (c.raw == 0) && (contains_borrow(&mut c, inner, 0) || may_hide_borrow(&mut c, inner)) {
+        inherit_guards(&mut c, target);
+    }
     return borrow_reference(&mut c, slot, rty, source, target, write);
 }
 // `Box::new(expr)`: heap-allocates a single `T` (inline words for framed `T`,
@@ -75307,7 +75327,7 @@ fn box_new_value_prec(c: &mut C, expected: u64, min_prec: u64) -> Val {
     start := c.pos;
     mut a := expr_expected(&mut c, min_prec, inner_exp);
     end := c.pos;
-    if (c.raw == 0) && ((ty_kind(&mut c, a.ty) == 20) || (boxed_closure && (ty_kind(&mut c, a.ty) == 12))) {
+    if (c.raw == 0) && (((ty_kind(&mut c, a.ty) == 20) && ((ty_mode(&mut c, a.ty) & CLOSURE_BOXED) == 0)) || (boxed_closure && (ty_kind(&mut c, a.ty) == 12))) {
         // `Box::new(closure)`: an erased closure owning its environment in a box (move_as boxes a framed one).
         if ty_kind(&mut c, a.ty) == 12 {
             unboxed := intern_args(&mut c, 20, ty_arg(&mut c, eff), ty_mode(&mut c, eff) & (18446744073709551615 - CLOSURE_BOXED), type_regions(&mut c, eff), type_args(&mut c, eff));
@@ -75333,6 +75353,7 @@ fn box_new_value_prec(c: &mut C, expected: u64, min_prec: u64) -> Val {
     ty := box_type(&mut c, held_ty);
     materialise(&mut c, a.t, held_ty);
     old_place := place_of(&mut c, a.t);
+    old_target := target_of(&mut c, a.t);
     mut ptr := 0;
     if framed(&mut c, held_ty) {
         ptr = frame_box(&mut c, a.t, held_ty);
@@ -75342,13 +75363,16 @@ fn box_new_value_prec(c: &mut C, expected: u64, min_prec: u64) -> Val {
         get(&mut c, a.t, "%rax");
         o(&mut c, "movq %rax,(%rcx)\n");
     }
-    if c.raw == 0 {
-        move_out(&mut c, a);
-    }
     own(&mut c, ptr, ty);
     if (c.raw == 0) && (contains_borrow(&mut c, held_ty, 0) || !concrete_type(&mut c, held_ty) || (may_hide_borrow(&mut c, held_ty) && holds_live_loan(&mut c, old_place))) {
         ptr_place := place_of(&mut c, ptr);
         return_bonds(&mut c, old_place, ptr_place, 1);
+    }
+    if (c.raw == 0) && (old_target != 0) && (ty_kind(&mut c, held_ty) == 7) && (ty_mode(&mut c, held_ty) != 0) {
+        set_target(&mut c, ptr, old_target, 0);
+    }
+    if c.raw == 0 {
+        move_out(&mut c, a);
     }
     return val(ptr, ty);
 }
@@ -75375,6 +75399,7 @@ fn box_method(c: &mut C, value: Val, name: &[u8]) -> Val {
 fn box_into_inner(c: &mut C, value: Val) -> Val {
     inner := ty_arg(&mut c, value.ty);
     old_place := place_of(&mut c, value.t);
+    old_target := target_of(&mut c, value.t);
     mut out := 0;
     if framed(&mut c, inner) {
         out = frame_copy(&mut c, value.t, inner);
@@ -75385,14 +75410,30 @@ fn box_into_inner(c: &mut C, value: Val) -> Val {
         out = save(&mut c);
     }
     invoke(&mut c, "rt_free", one(value.t));
-    if c.raw == 0 {
-        move_out(&mut c, value);
-    }
     own(&mut c, out, inner);
     if (c.raw == 0) && (contains_borrow(&mut c, inner, 0) || !concrete_type(&mut c, inner) || (may_hide_borrow(&mut c, inner) && holds_live_loan(&mut c, old_place))) {
         ik := ty_kind(&mut c, inner);
         out_place := place_of(&mut c, out);
-        return_bonds(&mut c, old_place, out_place, ((ik == 6) || (ik == 8) || (ik == 38)).u64());
+        if ik == 7 {
+            n_b := c.bonds.len();
+            for bi in n_b {
+                bh := c.bonds[bi].holder;
+                bl := c.bonds[bi].loan;
+                bg := c.bonds[bi].guard;
+                if (loan_live(&mut c, bl) != 0) && ownership::ancestor(&c.check, old_place, bh) {
+                    role := if bg == 3 { 3 } else { 0 };
+                    bond_kind(&mut c, out_place, bl, role);
+                }
+            }
+        } else {
+            return_bonds(&mut c, old_place, out_place, ((ik == 6) || (ik == 8) || (ik == 38)).u64());
+        }
+    }
+    if (c.raw == 0) && (old_target != 0) && (ty_kind(&mut c, inner) == 7) {
+        set_target(&mut c, out, old_target, out + 1);
+    }
+    if c.raw == 0 {
+        move_out(&mut c, value);
     }
     return val(out, inner);
 }
@@ -80706,6 +80747,7 @@ fn unified_loop(
     mut nomatch_entry := ownership::new();
     mut keep_wl := false;
     mut loop_miss_ok := false;
+    mut while_pop_place: u64 = 0;
     if has_pat {
         mut s := val(0, 0);
         if iter_owner.len() != 0 {
@@ -80716,6 +80758,15 @@ fn unified_loop(
             s = call(&mut c, iter_owner, "next");
         } else {
             s = expr(&mut c, 0);
+            if (c.raw == 0) && (c.last_pop_place != 0) && (s.t == c.last_pop_slot) {
+                wp := &pat_arena.pats[pat_id];
+                if (wp.kind == patterns::PAT_VARIANT) && ((wp.flags & 16) != 0) && same(wp.name, "Some") && (wp.kids.len() == 1) {
+                    subp := &pat_arena.pats[wp.kids[0]];
+                    if (subp.kind == patterns::PAT_BIND) || (subp.kind == patterns::PAT_WILD) {
+                        while_pop_place = c.last_pop_place;
+                    }
+                }
+            }
         }
         mut byref := 0;
         mut refmode := 0;
@@ -80793,6 +80844,9 @@ fn unified_loop(
         c.mir_cov -= 1;
         if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, v.t, false, end, 0); }
     }
+    if while_pop_place != 0 {
+        ownership::vec_len_clear(&mut c.check, while_pop_place);
+    }
     entry := ownership::snapshot(&c.check);
     c.terminated = 0;
     block(&mut c);
@@ -80831,6 +80885,9 @@ fn unified_loop(
         pop_resources(&mut c, loopmark);
         if terminated == 0 {
             ownership::merge(&mut c.check, &body_exit);
+        }
+        if while_pop_place != 0 {
+            ownership::vec_len_set(&mut c.check, while_pop_place, 1);
         }
     } else {
         if terminated != 0 {
@@ -80922,8 +80979,7 @@ fn text_get(c: &mut C, xt: u64, xty: u64) -> Val {
         bstart := c.pos;
         mut bound := expr(&mut c, 0);
         c.no_range = old_nr;
-        bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
-        require_type(&mut c, bound.ty, 0);
+        bound = adopt_unsigned_index(&mut c, bound, bstart, c.pos);
         c.mir_cov += 1;
         get(&mut c, bound.t, "%rax");
         lo = save(&mut c);
@@ -80941,8 +80997,7 @@ fn text_get(c: &mut C, xt: u64, xty: u64) -> Val {
     } else {
         bstart := c.pos;
         mut bound := expr(&mut c, 0);
-        bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
-        require_type(&mut c, bound.ty, 0);
+        bound = adopt_unsigned_index(&mut c, bound, bstart, c.pos);
         hi = bound.t;
     }
     expect(&mut c, ")");
@@ -83606,6 +83661,10 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         get(&mut c, n, "%rax");
         o(&mut c, "cmpq %rcx,%rax\nsete %al\nmovzbq %al,%rax\n");
         r := save(&mut c);
+        if (c.raw == 0) && (k == 6) && must_handle(&mut c, ty_arg(&mut c, xty)) {
+            c.last_empty_slot = r;
+            c.last_empty_place = place_of(&mut c, xt);
+        }
         release_temporary(&mut c, input);
         bt := bool_type(&mut c);
         return val(r, bt);
@@ -83764,11 +83823,19 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             return pop_option(&mut c, had, byte, rty);
         }
         root := place_of(&mut c, xt);
+        pop_prev_vl := if (c.raw == 0) && (k == 6) && must_handle(&mut c, ty) { ownership::vec_len_get(&c.check, root) } else { 0 };
         if c.raw == 0 {
             seed_storage(&mut c, root, xty);
         }
         capture_authority(&mut c, root);
         require_write(&mut c, xt);
+        if (c.raw == 0) && (k == 6) && must_handle(&mut c, ty) {
+            if pop_prev_vl == 1 {
+                ownership::vec_len_set(&mut c.check, root, 1);
+            } else if pop_prev_vl >= 2 {
+                ownership::vec_len_set(&mut c.check, root, pop_prev_vl - 1);
+            }
+        }
         if byte_elem(&mut c, ty) {
             if insist {
                 element := apply(&mut c, "rt_popb", one(xt));
@@ -83818,6 +83885,10 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             out := option_pop_in_place(&mut c, xt, width, ty);
             result := place_of(&mut c, out.t);
             return_bonds(&mut c, root, result, 1);
+            if (c.raw == 0) && must_handle(&mut c, ty) {
+                c.last_pop_slot = out.t;
+                c.last_pop_place = root;
+            }
             return out;
         }
         if width != 0 {
@@ -83826,6 +83897,10 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             out := pop_option(&mut c, had, word, ty);
             result := place_of(&mut c, out.t);
             return_bonds(&mut c, root, result, 1);
+            if (c.raw == 0) && must_handle(&mut c, ty) {
+                c.last_pop_slot = out.t;
+                c.last_pop_place = root;
+            }
             return out;
         }
         if insist {
@@ -83841,6 +83916,10 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         out := pop_option(&mut c, had, word, ty);
         result := place_of(&mut c, out.t);
         return_bonds(&mut c, root, result, 1);
+        if (c.raw == 0) && must_handle(&mut c, ty) {
+            c.last_pop_slot = out.t;
+            c.last_pop_place = root;
+        }
         return out;
     }
     if ((k == 3) || (k == 6) || (k == 27) || ((k == 5) && !is_str(&mut c, xty) && (ty_mode(&mut c, xty) != 0)))
@@ -84121,6 +84200,12 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             check_writeback(&mut c, target, expected, source);
         }
     }
+    push_root := place_of(&mut c, xt);
+    push_prev_vl := if (c.raw == 0) && (k == 6) && (spare || same(name, "push")) && must_handle(&mut c, ty_arg(&mut c, xty)) {
+        ownership::vec_len_get(&c.check, push_root)
+    } else {
+        0
+    };
     require_write(&mut c, xt);
     mut f := "rt_push";
     if k == 3 {
@@ -84172,6 +84257,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         invoke(&mut c, f.bytes(), two(xt, unit));
     }
     root := place_of(&mut c, xt);
+    if (c.raw == 0) && (push_prev_vl != 0) {
+        ownership::vec_len_set(&mut c.check, root, push_prev_vl + 1);
+    }
     return_bonds(&mut c, source, root, 1);
     return val(imm(&mut c, 0), 1);
 }
@@ -84193,6 +84281,7 @@ fn collection_body(
 ) -> Val {
     slot := apply(&mut c, "rt_new", []u64());
     own(&mut c, slot, ty);
+    mut elem_count: u64 = 0;
     if have || !eat(&mut c, "]") {
         mut first := 1;
         mut pending := have;
@@ -84308,6 +84397,7 @@ fn collection_body(
             }
             target := place_of(&mut c, slot);
             return_bonds(&mut c, source, target, 1);
+            elem_count += 1;
             first = 0;
             if eat(&mut c, "]") {
                 break;
@@ -84317,6 +84407,9 @@ fn collection_body(
                 break;
             }
         }
+    }
+    if (c.raw == 0) && (bytes == 0) && (ty_kind(&mut c, base_type(&mut c, ty)) == 6) && must_handle(&mut c, ty_arg(&mut c, base_type(&mut c, ty))) {
+        ownership::vec_len_set(&mut c.check, place_of(&mut c, slot), elem_count + 1);
     }
     return val(slot, ty);
 }
@@ -85305,6 +85398,9 @@ fn map_expression(c: &mut C, expected: u64) -> Val {
             expect(&mut c, ")");
             slot := apply(&mut c, "rt_new", []u64());
             own(&mut c, slot, vty);
+            if (c.raw == 0) && (ty_kind(&mut c, vty) == 6) && must_handle(&mut c, ty_arg(&mut c, vty)) {
+                ownership::vec_len_set(&mut c.check, place_of(&mut c, slot), 1);
+            }
             return val(slot, vty);
         }
         if is(&mut c, "::") && is_at(&mut c, c.pos + 1, "with_capacity") {
@@ -85316,6 +85412,9 @@ fn map_expression(c: &mut C, expected: u64) -> Val {
             require_type(&mut c, count.ty, 0);
             slot := apply(&mut c, "rt_new", []u64());
             own(&mut c, slot, vty);
+            if (c.raw == 0) && (ty_kind(&mut c, vty) == 6) && must_handle(&mut c, ty_arg(&mut c, vty)) {
+                ownership::vec_len_set(&mut c.check, place_of(&mut c, slot), 1);
+            }
             reserve_vector(&mut c, slot, vty, count.t, false);
             return val(slot, vty);
         }
@@ -85456,11 +85555,34 @@ fn map_expression(c: &mut C, expected: u64) -> Val {
 // and `bits(x)`). `value` is the operand, already read, and [vstart, vend) its tokens, so a literal
 // operand is checked or adopted as it was written (`300.u8()` is refused here). `target` is the
 // type's name, or `bits`; `wrapping` truncates to the low bits instead of checking the value.
+fn warn_redundant_conversion(c: &mut C, vstart: u64, vend: u64, ty: u64, target: &[u8]) {
+    if (c.raw != 0) || (c.validating != 0) || (c.tolerant != 0) || (c.par_me != 0)
+        || (c.bindings.len() != 0) || (c.file >= c.mod_base) || dr_generated(&c) {
+        return;
+    }
+    // Untyped numeric/char literals (e.g. `0.u64()`, `-1.i64()`, `1.0.f64()`) are not redundant conversions.
+    neg_lit := (kind_at(&mut c, vstart) == 45) && (kind_at(&mut c, vstart + 1) == 2) && (vstart + 2 == vend);
+    if ((c.lit_start == vstart) && (c.lit_end == vend)) || neg_lit || ((c.flit_start == vstart) && (c.flit_end == vend)) {
+        return;
+    }
+    // Distinct types / typed enums unwrap via `.u64()` etc.; only exact same scalar type is redundant.
+    mut msg := copy_bytes("redundant conversion: value already has type `");
+    push_bytes(&mut msg, source_type_name(&mut c, ty));
+    push_bytes(&mut msg, "`");
+    mut hfinal := copy_bytes("remove `.");
+    push_bytes(&mut hfinal, target);
+    push_bytes(&mut hfinal, "()`");
+    warn_at(&mut c, vend + 1, "W0007", msg, hfinal);
+    return;
+}
 fn scalar_convert(c: &mut C, value: Val, vstart: u64, vend: u64, target: &[u8], wrapping: bool) -> Val {
     if same(target, "f64") {
         source := value.ty;
         ty := float_type(&mut c);
         if is_float(&mut c, source) {
+            if !is_f32(&mut c, source) && (source == ty) {
+                warn_redundant_conversion(&mut c, vstart, vend, ty, target);
+            }
             return val(float_wide(&mut c, value.t, is_f32(&mut c, source)), ty);
         }
         if !integer(&mut c, source) {
@@ -85481,6 +85603,9 @@ fn scalar_convert(c: &mut C, value: Val, vstart: u64, vend: u64, target: &[u8], 
         adopted := adopt_float(&mut c, value, vstart, vend, ty);
         source := adopted.ty;
         if is_f32(&mut c, source) {
+            if value.ty == ty {
+                warn_redundant_conversion(&mut c, vstart, vend, ty, target);
+            }
             return val(adopted.t, ty);
         }
         if is_float(&mut c, source) {
@@ -85514,6 +85639,9 @@ fn scalar_convert(c: &mut C, value: Val, vstart: u64, vend: u64, target: &[u8], 
             }
         }
         if is_char(&mut c, value.ty) {
+            if value.ty == ty {
+                warn_redundant_conversion(&mut c, vstart, vend, ty, target);
+            }
             return val(value.t, ty);
         }
         if !integer(&mut c, value.ty) {
@@ -85575,6 +85703,9 @@ fn scalar_convert(c: &mut C, value: Val, vstart: u64, vend: u64, target: &[u8], 
         tv := imm(&mut c, to);
         slot := invoke(&mut c, "rt_int_from_f64", two(float_wide(&mut c, value.t, is_f32(&mut c, source)), tv));
         return val(slot, ty);
+    }
+    if !wrapping && (value.ty == ty) {
+        warn_redundant_conversion(&mut c, vstart, vend, ty, target);
     }
     from := int_code(&mut c, source);
     mut to := int_code(&mut c, ty);
@@ -86116,9 +86247,12 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             at := c.pos;
             advance(&mut c);
             v := value_param_value(&mut c, vp - 1);
+            was_unbound := c.ct_unbound;
             c.ct_unbound = 0;
             vty := c.type_bounds[vp - 1] / 8;
-            known_value(&mut c, at, v.value, vty);
+            if was_unbound == 0 {
+                known_value(&mut c, at, v.value, vty);
+            }
             return val(imm(&mut c, v.value), vty);
         }
     }
@@ -86427,6 +86561,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
                     if literal_fits(&mut c, ty, value, 0) == 0 {
                         fail(&mut c, literal_range_msg_v(&mut c, ty, value, 0));
                     }
+                    known_value(&mut c, p, value, ty);
                     return val(slot, ty);
                 }
             }
@@ -86546,6 +86681,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
                     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
                         mir_bridge::emit_const_int(&mut c.mb, ns, mir_ty(&mut c, ty), 0.wrap_sub(value), 0);
                     }
+                    known_value(&mut c, start, 0.wrap_sub(value), ty);
                     return val(ns, ty);
                 }
             }
@@ -87141,15 +87277,27 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             slot := local_id(&mut c, local - 1);
             ty := local_ty(&mut c, local - 1);
             mut callable := ty;
-            while ty_kind(&mut c, callable) == 7 {
+            while (ty_kind(&mut c, callable) == 7) || (ty_kind(&mut c, callable) == 38) {
                 callable = ty_arg(&mut c, callable);
             }
             if (ty_kind(&mut c, callable) == 12) || (ty_kind(&mut c, callable) == 20) || (ty_kind(&mut c, callable) == 25) {
                 mark_local_used(&mut c, local - 1);
-                if (ty_kind(&mut c, callable) == 20) && ((ty_mode(&mut c, callable) & 1) != 0) {
+                needs_mut := (ty_kind(&mut c, callable) == 20) && ((ty_mode(&mut c, callable) & 1) != 0);
+                if needs_mut {
                     mark_local_mutated(&mut c, local - 1);
                 }
-                return indirect_call(&mut c, val(slot, ty), 0);
+                mut callee := val(slot, ty);
+                while true {
+                    cur_k := ty_kind(&mut c, callee.ty);
+                    if cur_k == 38 {
+                        callee = box_borrow(&mut c, callee, needs_mut.u64());
+                    } else if (cur_k == 7) && (ty_kind(&mut c, ty_arg(&mut c, callee.ty)) == 38) {
+                        callee = box_borrow(&mut c, callee, needs_mut.u64());
+                    } else {
+                        break;
+                    }
+                }
+                return indirect_call(&mut c, callee, 0);
             }
         }
         // A value of a callable-bound type parameter (`f: F` with `F: FnMut(T) -> U`) in a generic
@@ -87300,9 +87448,12 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
     vp := value_param(&mut c, first);
     if vp != 0 {
         v := value_param_value(&mut c, vp - 1);
+        was_unbound := c.ct_unbound;
         c.ct_unbound = 0;
         vty := c.type_bounds[vp - 1] / 8;
-        known_value(&mut c, here_pos - 1, v.value, vty);
+        if was_unbound == 0 {
+            known_value(&mut c, here_pos - 1, v.value, vty);
+        }
         return val(imm(&mut c, v.value), vty);
     }
     function := find_func(&mut c, m, first);
@@ -88331,8 +88482,7 @@ fn vector_slice(c: &mut C, x: Val, input: u64, access: u64) -> Val {
         bstart := c.pos;
         mut bound := expr(&mut c, 0);
         c.no_range = old_nr;
-        bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
-        require_type(&mut c, bound.ty, 0);
+        bound = adopt_unsigned_index(&mut c, bound, bstart, c.pos);
         start = bound.t;
     }
     range_sep(&mut c);
@@ -88346,8 +88496,7 @@ fn vector_slice(c: &mut C, x: Val, input: u64, access: u64) -> Val {
     } else {
         bstart := c.pos;
         mut bound := expr(&mut c, 0);
-        bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
-        require_type(&mut c, bound.ty, 0);
+        bound = adopt_unsigned_index(&mut c, bound, bstart, c.pos);
         end = bound.t;
         if inclusive {
             end = inclusive_slice_end(&mut c, end);
@@ -88460,6 +88609,20 @@ fn element_index_ahead(c: &mut C) -> bool {
 // A `span_of` range carries the slice it was made from, so `s[r]` has nothing left for `s` to say
 // and would need the belong-to-this-slice check `Span` exists to remove (docs/design/range-values.md).
 // The spellings that mean something are `r.bytes()` and `s[a..b]`.
+// Accepts any unsigned integer (`u8`, `u16`, `u32`, `u64`) or untyped non-negative literal as an
+// index or slice bound, widening narrower unsigned integers zero-cost to `u64`. Signed integers
+// and all other types are still refused with E0004.
+fn adopt_unsigned_index(c: &mut C, bound: Val, bstart: u64, bend: u64) -> Val {
+    b := adopt_value(&mut c, bound, bstart, bend, 0);
+    if b.ty == 0 {
+        return b;
+    }
+    if is_type_id(b.ty) && (ty_kind(&mut c, b.ty) == 18) && (ty_mode(&mut c, b.ty) == 0) {
+        return val(b.t, 0);
+    }
+    require_type(&mut c, b.ty, 0);
+    return b;
+}
 fn refuse_span_index(c: &mut C, ty: u64) {
     mut base := ty;
     if ty_kind(&mut c, base) == 10 {
@@ -88987,16 +89150,13 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         mut bound := expr(&mut c, 0);
         bend := c.pos;
         index_guard_end(&mut c, guard);
-        if c.raw == 0 {
-            bound = adopt_value(&mut c, bound, bstart, bend, 0);
-        }
-        index := bound.t;
         expect(&mut c, "]");
         refuse_span_index(&mut c, bound.ty);
-        elem := ty_arg(&mut c, xty);
         if c.raw == 0 {
-            require_type(&mut c, bound.ty, 0);
+            bound = adopt_unsigned_index(&mut c, bound, bstart, bend);
         }
+        index := bound.t;
+        elem := ty_arg(&mut c, xty);
         if access == 2 {
             if (vk == 27) && (ty_mode(&mut c, xty) == 0) {
                 fail(&mut c, "writing an element needs a mutable slice (&mut [T])");
@@ -89150,8 +89310,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         guard := index_guard(&mut c, x.t, k == 5);
         mut bound := expr(&mut c, 0);
         index_guard_end(&mut c, guard);
-        bound = adopt_value(&mut c, bound, bstart, c.pos, 0);
-        require_type(&mut c, bound.ty, 0);
+        bound = adopt_unsigned_index(&mut c, bound, bstart, c.pos);
         expect(&mut c, "]");
         elem := int_type(&mut c, 8, 0);
         ty := reference_type(&mut c, elem, (access == 2).u64());
@@ -89178,13 +89337,10 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         bstart := c.pos;
         mut bound := expr(&mut c, 0);
         bend := c.pos;
-        if c.raw == 0 {
-            bound = adopt_value(&mut c, bound, bstart, bend, 0);
-        }
         expect(&mut c, "]");
         refuse_span_index(&mut c, bound.ty);
         if c.raw == 0 {
-            require_type(&mut c, bound.ty, 0);
+            bound = adopt_unsigned_index(&mut c, bound, bstart, bend);
         }
         mut f := "rt_atb";
         if pv_index_ok(&mut c, bracket, bstart, bend, input) {
@@ -89234,8 +89390,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         view_lo = bstart;
         view_hi = bend;
         if c.raw == 0 {
-            bound = adopt_value(&mut c, bound, bstart, bend, 0);
-            require_type(&mut c, bound.ty, 0);
+            bound = adopt_unsigned_index(&mut c, bound, bstart, bend);
         }
         c.mir_cov += 1;
         get(&mut c, bound.t, "%rax");
@@ -89259,8 +89414,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             mut bound := expr(&mut c, 0);
             bend := c.pos;
             if c.raw == 0 {
-                bound = adopt_value(&mut c, bound, bstart, bend, 0);
-                require_type(&mut c, bound.ty, 0);
+                bound = adopt_unsigned_index(&mut c, bound, bstart, bend);
             }
             end = bound.t;
             if inclusive {
@@ -89989,6 +90143,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 diag_help(&mut c, "write `a.pow(b)` instead of `a ** b`");
                                 fail(&mut c, "the `**` operator was removed: write `a.pow(b)`");
                             }
+                            op_pos := c.pos;
                             lknown := (c.kn_end == c.pos) && (c.kn_start == lstart);
                             lkv := c.kn_value;
                             llit_v := left_lit;
@@ -90274,8 +90429,9 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 rvalue := c.lit_value;
                                 rneg := c.lit_negative;
                                 if llit && rlit && (ty == 0) && (rty == 0) && (lneg == 0) && (rneg == 0) {
+                                    exp_signed := (expected != NO_TYPE) && is_type_id(expected) && (ty_kind(&mut c, expected) == 18) && (ty_mode(&mut c, expected) != 0);
                                     folded := fold_constant(k, lvalue, rvalue);
-                                    if folded[0] != 0 {
+                                    if !exp_signed && (folded[0] != 0) {
                                         value := folded[1];
                                         c.mir_cov += 1;
                                         o(&mut c, "movabsq $");
@@ -90296,6 +90452,16 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                         lvalue = value;
                                         lend = rend;
                                         continue;
+                                    }
+                                    if exp_signed && ((k == 43) || (k == 45) || (k == 42) || (k == 47) || (k == 37) || (k == 271) || (k == 272)) {
+                                        if (literal_fits(&mut c, expected, lvalue, 0) != 0) && (literal_fits(&mut c, expected, rvalue, 0) != 0) {
+                                            check_const_int_trap(&mut c, k, expected, expected, lvalue, rvalue, op_pos);
+                                            ty = expected;
+                                            rty = expected;
+                                        }
+                                    } else if folded[0] == 0 {
+                                        check_ty := if (expected != NO_TYPE) && fold_type(&mut c, expected) { expected } else { 0 };
+                                        check_const_int_trap(&mut c, k, check_ty, 0, lvalue, rvalue, op_pos);
                                     }
                                 }
                                 if (ty != rty) && literal_target(&mut c, ty) && rlit {
@@ -90380,30 +90546,33 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 }
                             }
                             // A constant expression over named constants and literals (`N - 1`,
-                            // `K / 1000`) is folded at its type, as two untyped literals are above;
-                            // one that would trap is left to trap where it is written.
-                            if (c.raw == 0) && (lknown || (llit_v && (lneg == 0))) && (rknown || rlitv) && (lknown || rknown)
+                            // `K / 1000`) is folded at its type; any trap visible at compile time
+                            // (underflow, overflow, shift >= width, div/rem by zero) is a compile error.
+                            if (c.raw == 0) && (lknown || llit_v) && (rknown || rlitv || ((c.lit_start == rstart) && (c.lit_end == rend)))
                                 && fold_type(&mut c, ty) && ((ty == rty) || (((k == 271) || (k == 272)) && fold_type(&mut c, rty))) {
                                 mut a := lkv;
                                 if !lknown {
-                                    a = lvalue;
+                                    a = if lneg != 0 { 0.wrap_sub(lvalue) } else { lvalue };
                                 }
                                 mut b := rkv;
                                 if !rknown {
-                                    b = rlv;
+                                    b = if c.lit_negative != 0 { 0.wrap_sub(c.lit_value) } else { rlv };
                                 }
-                                folded := fold_typed(&mut c, k, ty, a, b);
-                                if folded[0] != 0 {
-                                    t = imm(&mut c, folded[1]);
-                                    c.kn_start = lstart;
-                                    c.kn_end = rend;
-                                    c.kn_value = folded[1];
-                                    left_lit = false;
-                                    left_flit = false;
-                                    left_fexpr = false;
-                                    left_cf = false;
-                                    lend = rend;
-                                    continue;
+                                check_const_int_trap(&mut c, k, ty, rty, a, b, op_pos);
+                                if (lknown || (llit_v && (lneg == 0))) && (rknown || rlitv) && (lknown || rknown) {
+                                    folded := fold_typed(&mut c, k, ty, a, b);
+                                    if folded[0] != 0 {
+                                        t = imm(&mut c, folded[1]);
+                                        c.kn_start = lstart;
+                                        c.kn_end = rend;
+                                        c.kn_value = folded[1];
+                                        left_lit = false;
+                                        left_flit = false;
+                                        left_fexpr = false;
+                                        left_cf = false;
+                                        lend = rend;
+                                        continue;
+                                    }
                                 }
                             }
                             // References to text compare and concatenate like the text itself.
@@ -90623,18 +90792,64 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
     }
     if (c.raw == 0) && (min == 0) && (c.no_range == 0) && (kind(&mut c) == 46) && (next_kind(&mut c) == 46) {
         at_range := c.pos;
+        lo_lit := left_lit;
+        lo_val := lvalue;
+        lo_neg := lneg;
         advance(&mut c);
         advance(&mut c);
         inclusive := eat(&mut c, "=");
         rstart := c.pos;
         mut hi := expr(&mut c, 1);
-        lo_v := adopt_value(&mut c, val(t, ty), lstart, at_range, 0);
-        hi = adopt_value(&mut c, hi, rstart, c.pos, 0);
-        require_type(&mut c, lo_v.ty, 0);
-        require_type(&mut c, hi.ty, 0);
+        rend := c.pos;
+        hi_lit := (c.lit_start == rstart) && (c.lit_end == rend);
+        hi_neg := if hi_lit { c.lit_negative } else { 0 };
+        mut rty: u64 = 0;
+        if (ty != 0) && (ty_kind(&mut c, ty) == 18) {
+            rty = ty;
+        } else if (hi.ty != 0) && (ty_kind(&mut c, hi.ty) == 18) {
+            rty = hi.ty;
+        } else if (lo_lit && (lo_neg != 0)) || (hi_lit && (hi_neg != 0)) {
+            rty = int_type(&mut c, 64, 1);
+        } else {
+            rty = 0;
+        }
+        mut lo_v := val(t, ty);
+        if lo_lit && (rty != 0) {
+            if literal_fits(&mut c, rty, lo_val, lo_neg) == 0 {
+                fail_at(&mut c, lstart, literal_range_msg_v(&mut c, rty, lo_val, lo_neg));
+            }
+            lo_v = val(t, rty);
+        } else {
+            lo_v = adopt_value(&mut c, lo_v, lstart, at_range, rty);
+        }
+        hi = adopt_value(&mut c, hi, rstart, rend, rty);
+        require_type(&mut c, lo_v.ty, rty);
+        require_type(&mut c, hi.ty, rty);
         mut fname := "upto";
-        if inclusive {
-            fname = "upto_inclusive";
+        if rty == 0 {
+            if inclusive {
+                fname = "upto_inclusive";
+            }
+        } else {
+            rbits := ty_arg(&mut c, rty);
+            rsigned := ty_mode(&mut c, rty);
+            if (rsigned == 0) && (rbits == 8) {
+                fname = if inclusive { "upto_inclusive_u8" } else { "upto_u8" };
+            } else if (rsigned == 0) && (rbits == 16) {
+                fname = if inclusive { "upto_inclusive_u16" } else { "upto_u16" };
+            } else if (rsigned == 0) && (rbits == 32) {
+                fname = if inclusive { "upto_inclusive_u32" } else { "upto_u32" };
+            } else if (rsigned != 0) && (rbits == 8) {
+                fname = if inclusive { "upto_inclusive_i8" } else { "upto_i8" };
+            } else if (rsigned != 0) && (rbits == 16) {
+                fname = if inclusive { "upto_inclusive_i16" } else { "upto_i16" };
+            } else if (rsigned != 0) && (rbits == 32) {
+                fname = if inclusive { "upto_inclusive_i32" } else { "upto_i32" };
+            } else if (rsigned != 0) && (rbits == 64) {
+                fname = if inclusive { "upto_inclusive_i64" } else { "upto_i64" };
+            } else if inclusive {
+                fname = "upto_inclusive";
+            }
         }
         rf := find_func(&mut c, "iter", fname.bytes());
         if (rf == 0) && (c.raw == 0) {
@@ -92582,6 +92797,130 @@ fn known_value(c: &mut C, start: u64, value: u64, ty: u64) {
 // [1, value] when `a OP b` on two constants of the integer type `ty` gives the value the operation
 // computes at run time without trapping, else [0, 0]: an operation that would trap is left to trap
 // where it is written. Signed operands and results are folded only when non-negative.
+// Compile-time check for arithmetic and shift operations whose operands are both compile-time
+// constants: traps the compiler can already see (unsigned underflow, overflow, shift >= width,
+// division/remainder by zero, signed MIN / -1) are compile errors instead of deferred traps.
+fn check_const_int_trap(
+    c: &mut C,
+    k: u64,
+    ty: u64,
+    rty: u64,
+    a_bits: u64,
+    b_bits: u64,
+    op_pos: u64
+) {
+    if (c.raw != 0) || !fold_type(&mut c, ty) {
+        return;
+    }
+    if (k != 43) && (k != 45) && (k != 42) && (k != 47) && (k != 37) && (k != 271) && (k != 272) {
+        return;
+    }
+    mut bits: u64 = 64;
+    mut signed: u64 = 0;
+    if ty != 0 {
+        bits = ty_arg(&mut c, ty);
+        signed = ty_mode(&mut c, ty);
+    }
+    if (k == 271) || (k == 272) {
+        r_signed := (rty != 0) && is_type_id(rty) && (ty_kind(&mut c, rty) == 18) && (ty_mode(&mut c, rty) != 0);
+        if (r_signed && (b_bits.wrap_i64() < 0)) || (b_bits >= bits) {
+            mut msg := copy_bytes("compile-time shift count is out of range for `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "`");
+            fail_at(&mut c, op_pos, msg);
+        }
+        return;
+    }
+    if signed == 0 {
+        max := if bits == 64 { 18446744073709551615 } else { (1 << bits) - 1 };
+        if (k == 47) && (b_bits == 0) {
+            fail_at(&mut c, op_pos, "compile-time division by zero");
+        }
+        if (k == 37) && (b_bits == 0) {
+            fail_at(&mut c, op_pos, "compile-time remainder by zero");
+        }
+        if (k == 45) && (a_bits < b_bits) {
+            mut msg := copy_bytes("compile-time arithmetic overflow (unsigned underflow) in `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "` subtraction");
+            fail_at(&mut c, op_pos, msg);
+        }
+        if (k == 43) && (b_bits > (max - a_bits)) {
+            mut msg := copy_bytes("compile-time integer overflow in `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "` addition");
+            fail_at(&mut c, op_pos, msg);
+        }
+        if (k == 42) && (b_bits != 0) && (a_bits > (max / b_bits)) {
+            mut msg := copy_bytes("compile-time integer overflow in `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "` multiplication");
+            fail_at(&mut c, op_pos, msg);
+        }
+        return;
+    }
+    sa := a_bits.wrap_i64();
+    sb := b_bits.wrap_i64();
+    smax: i64 = if bits == 64 { 9223372036854775807 } else { (1i64 << (bits - 1)) - 1 };
+    smin: i64 = if bits == 64 { -9223372036854775807 - 1 } else { 0i64 - (1i64 << (bits - 1)) };
+    if (k == 47) || (k == 37) {
+        if sb == 0 {
+            if k == 47 {
+                fail_at(&mut c, op_pos, "compile-time division by zero");
+            } else {
+                fail_at(&mut c, op_pos, "compile-time remainder by zero");
+            }
+        }
+        if (sa == smin) && (sb == -1) {
+            mut msg := copy_bytes("compile-time integer overflow in `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "` division");
+            fail_at(&mut c, op_pos, msg);
+        }
+        return;
+    }
+    if k == 43 {
+        if ((sb > 0) && (sa > (smax - sb))) || ((sb < 0) && (sa < (smin - sb))) {
+            mut msg := copy_bytes("compile-time integer overflow in `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "` addition");
+            fail_at(&mut c, op_pos, msg);
+        }
+        return;
+    }
+    if k == 45 {
+        if ((sb < 0) && (sa > (smax + sb))) || ((sb > 0) && (sa < (smin + sb))) {
+            mut msg := copy_bytes("compile-time integer overflow in `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "` subtraction");
+            fail_at(&mut c, op_pos, msg);
+        }
+        return;
+    }
+    if k == 42 {
+        mut ov := false;
+        if (sa == 0) || (sb == 0) {
+            ov = false;
+        } else if ((sa == -1) && (sb == smin)) || ((sb == -1) && (sa == smin)) {
+            ov = true;
+        } else if (sa > 0) && (sb > 0) {
+            ov = sa > (smax / sb);
+        } else if (sa < 0) && (sb < 0) {
+            ov = sa < (smax / sb);
+        } else if (sa > 0) && (sb < 0) {
+            ov = sb < (smin / sa);
+        } else {
+            ov = sa < (smin / sb);
+        }
+        if ov {
+            mut msg := copy_bytes("compile-time integer overflow in `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "` multiplication");
+            fail_at(&mut c, op_pos, msg);
+        }
+    }
+    return;
+}
 fn fold_typed(c: &mut C, k: u64, ty: u64, a: u64, b: u64) -> []u64 {
     mut bits := 64;
     mut signed := 0;
@@ -96154,6 +96493,9 @@ fn statement_body(c: &mut C) {
         c.mir_cov -= 1;
         if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, v.t, false, no, 0); }
         before := ownership::snapshot(&c.check);
+        if (c.raw == 0) && (c.last_empty_place != 0) && (v.t == c.last_empty_slot) {
+            ownership::vec_len_set(&mut c.check, c.last_empty_place, 1);
+        }
         pv_ir_pending(&mut c, &conds);
         c.tail_mode = mode;
         block(&mut c);
@@ -106833,6 +107175,10 @@ pub fn main() -> u64 {
         closure_input: 0,
         closure_elide_next: 0,
         in_box_type: 0,
+        last_pop_slot: 0,
+        last_pop_place: 0,
+        last_empty_slot: 0,
+        last_empty_place: 0,
         output_region: 0,
         receiver_region: 0,
         input_regions: []u64(),

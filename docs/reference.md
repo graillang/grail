@@ -190,8 +190,10 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   zero allocation; nested map indexed assignment (`m["a"]["b"] = 2`, `m["a"]["b"] += 1`) and
   consuming map iteration (`for k, v in m`) work directly.
 - **Tuples:** `(A, B, ...)`, accessed by `.0`, `.1`, and destructured with `(a, b) := pair;`.
-- **Owned heap boxes:** `Box<T>`, allocated explicitly with `Box::new(expr)`. `b.*` copies the inner value when `T` is
-  `Copy`, or moves it out otherwise.
+- **Owned heap boxes:** `Box<T>`, allocated explicitly with `Box::new(expr)` — including nested
+  `Box<Box<Fn<..>>>` and borrowed payloads (`Box<&T>`, `Box<&mut T>`, `Box<(&T)?>`,
+  `Box<&mut dyn I>`) with full borrow-bond and escape checking. `b.*` copies the inner value when
+  `T` is `Copy`, or moves it out otherwise.
 - **Structs:** Named product types with private fields by default (`pub` exposes a field). Fields
   may declare default initializers (`height: u32 = 0`); these declared defaults are the single
   source of default values for a struct. `Config { width: 1920, .. }` fills omitted fields **only**
@@ -334,6 +336,9 @@ A **place** is a local binding, field (`r.field`), dereference (`p.*`), or index
   and boxes.
 - Projections read directly through intermediate records: indices are checked once and only the
   leaf value is loaded.
+- Any unsigned integer (`u8`, `u16`, `u32`, `u64`) can index a vector, slice, fixed array, or byte
+  view and bound a slice or range (`v[i]`, `s[lo..hi]`); signed integers remain rejected, and
+  converting a value to the type it already has (`x.u64()` on `u64`) emits `warning[W0007]`.
 - An index or slice expression that mutates, moves, or drops its own base (`v[f(&mut v)]`) is a
   borrow conflict; bind the index first.
 - Universal place helpers: `mem::replace(&mut x, new_val)` (replaces in place and returns the old value),
@@ -395,7 +400,9 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
 
 - All integer operators (`+`, `-`, `*`, `/`, `%`) and `.pow(exp)`, compound assignments, SIMD integer lanes,
   and narrowing casts (`x.u8()`, `x.i32()`, etc.) are **checked in every build profile** (dev and
-  release). Overflow, underflow, division/remainder by zero, and out-of-range conversions trap.
+  release). Overflow, underflow, division/remainder by zero, and out-of-range conversions trap at
+  run time; when both operands are compile-time constants (e.g. `3u64 - 5u64`, `1u64 << 64`,
+  `1 / 0`, `-128i8 / -1i8`, `BIG + BIG`), the trap is a compile error.
   `--overflow=wrap` is refused (E6133).
 - The compiler can prove a `u64` division or remainder safe from the divisor
   alone: a nonzero literal, `d: u64 requires d != 0`, or a still-valid guard
@@ -1509,7 +1516,9 @@ fn main() {
     `v.into_iter()` consumes the vector in O(1) (`$no_alloc`) and returns a concrete
     `iter::IntoIter<T>` tracking `[head..tail]` over the owned buffer without reversing upfront.
     No callback is boxed, even on early exit; unconsumed elements still belong to the iterator and
-    drop in forward order with it. Range values are concrete `iter::Range` iterators over `u64`
+    drop in forward order with it. Range values (`lo..hi`, `lo..=hi`) work for every integer type
+    (`u8`..`u64`, `i8`..`i64`) and negative bounds (`(-2..3)`), producing concrete `iter::Range*`
+    iterators (and `iter::Range` for `u64`)
     (including `u64::MAX` as an inclusive endpoint).
     On ranges and the iterators from `iter()`, `iter_mut()`, and `into_iter()`, `rev()` reverses
     direction in O(1) without allocating (`iter::Reversible`, `fn rev(self) -> Self`).

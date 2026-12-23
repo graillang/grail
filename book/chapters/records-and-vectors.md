@@ -44,6 +44,10 @@ exclusively, whatever its size (a byte of `[]u8` or a 4-byte `f32` included). No
 values stay borrowed rather than moving owned elements out of the vector. `slot.*` copies a numeric
 referent. After the reference's last use, growth may reallocate the vector.
 
+Any unsigned integer (`u8`, `u16`, `u32`, `u64`) can index a vector, slice, fixed array, or byte view,
+and bound a slice or range (`v[i]`, `s[lo..hi]`); signed integers are still rejected. Converting a value
+to the type it already has (e.g. `x.u64()` on a `u64`) emits `warning[W0007]`.
+
 An index followed by a field or another index is a *place*, not a copy of the element:
 `data[b].gets[j]` evaluates and checks `b`, then `j`, once each and left to right, and loads only the
 `u64` at the end, however large the record `data[b]` is. The element stays borrowed (shared) until

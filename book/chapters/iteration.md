@@ -29,10 +29,11 @@ Each adapter wraps its source and pulls items only as needed:
 
 {{example:iterator-adapters}}
 
-`(lo..hi)` counts, `v.into_iter()` moves the elements out of a vector, and `map`, `filter`, `take`,
-`enumerate` and `zip` wrap one iterator in another; `collect` pulls everything into a vector.
-A range value is a concrete `iter::Range` over `u64`, not a boxed closure. Any adapter chain
-can sit in a `for`.
+`(lo..hi)` and `(lo..=hi)` count over any integer type (`u8`..`u64`, `i8`..`i64`, including negative
+bounds such as `(-2..3)` and overflow-safe `MIN..=MAX` ranges), `v.into_iter()` moves the elements
+out of a vector, and `map`, `filter`, `take`, `enumerate` and `zip` wrap one iterator in another;
+`collect` pulls everything into a vector. A range value is a concrete `iter` range struct (`iter::Range`
+for `u64`, `iter::RangeI32` for `i32`, etc.), not a boxed closure. Any adapter chain can sit in a `for`.
 `iter::Iterator` supplies the adapters and consumers. Implement this interface for your type
 by defining `Item` and `next`. You can then pass it to generic code taking `I: iter::Iterator`. A chain reads left to right:
 `v.into_iter().filter(|x| x > 1).map(|x| x * 2).collect()`. Like `collect()`, `count()` and

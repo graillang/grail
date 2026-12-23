@@ -63,7 +63,12 @@ pub struct State {
     pub compact: u64,
     pub is_snap: u64,
     pub snap_places: u64,
-    pub snap_loans: u64
+    pub snap_loans: u64,
+    // Sparse exact-length tracking for vectors holding linear/must-handle elements:
+    // `vec_len_places[i]` is a place id and `vec_len_vals[i]` is `len + 1` (0 = unknown).
+    // Empty for all functions without linear/must-handle vectors.
+    pub vec_len_places: []u64,
+    pub vec_len_vals: []u64
 }
 
 fn get_status_word(words: &[u64], idx: u64) -> u64 {
@@ -186,7 +191,9 @@ pub fn new() -> State {
         compact: 0,
         is_snap: 0,
         snap_places: 0,
-        snap_loans: 0
+        snap_loans: 0,
+        vec_len_places: []u64(),
+        vec_len_vals: []u64()
     };
 }
 pub fn new_compact() -> State {
@@ -206,7 +213,9 @@ pub fn new_compact() -> State {
         compact: 1,
         is_snap: 0,
         snap_places: 0,
-        snap_loans: 0
+        snap_loans: 0,
+        vec_len_places: []u64(),
+        vec_len_vals: []u64()
     };
 }
 pub fn root(s: &mut State, copy: u64, initialized: u64) -> u64 {
@@ -531,6 +540,7 @@ pub fn initialize(s: &mut State, id: u64) -> u64 {
     }
     set_tree(&mut s, id, 1);
     fill_tree(&mut s, id);
+    vec_len_clear(&mut s, id);
     return 0;
 }
 // Negative errors are not represented by loan IDs: zero means borrow denied, with no mutation.
@@ -543,6 +553,9 @@ pub fn borrow_place(s: &mut State, id: u64, mode: u64) -> u64 {
     }
     if conflict(&s, id, mode) != 0 {
         return 0;
+    }
+    if mode != 0 {
+        vec_len_clear(&mut s, id);
     }
     s.loans.push(Loan { source: id, parent: 0, mode: mode, live: 1, group: 0 });
     set_bit_word(&mut s.loan_modes, s.loans.len() - 1, mode);
@@ -818,7 +831,9 @@ pub fn clone(s: &State) -> State {
         compact: s.compact,
         is_snap: 0,
         snap_places: 0,
-        snap_loans: 0
+        snap_loans: 0,
+        vec_len_places: s.vec_len_places.clone(),
+        vec_len_vals: s.vec_len_vals.clone()
     };
 }
 pub fn snapshot(s: &State) -> State {
@@ -839,7 +854,9 @@ pub fn snapshot(s: &State) -> State {
             compact: 1,
             is_snap: 1,
             snap_places: state_place_count(&s),
-            snap_loans: state_loan_count(&s)
+            snap_loans: state_loan_count(&s),
+            vec_len_places: s.vec_len_places.clone(),
+            vec_len_vals: s.vec_len_vals.clone()
         };
     }
     return clone(&s);
@@ -934,6 +951,7 @@ pub fn join(s: &mut State, other: &State) -> u64 {
     }
     s.live_list = merge_sorted_live(&a_live, &b_live, s.loans.len());
     s.live_ok = 1;
+    vec_len_merge(&mut s, &other);
     return 0;
 }
 // Restore an earlier control-flow point without reusing place IDs allocated in another arm.
@@ -1058,6 +1076,8 @@ pub fn restore(s: &mut State, saved: &State) {
     }
     s.live_list = fresh;
     s.live_ok = 1;
+    s.vec_len_places = saved.vec_len_places.clone();
+    s.vec_len_vals = saved.vec_len_vals.clone();
     return;
 }
 fn inherited_status_live(s: &State, saved: &State, n_saved: u64, id: u64) -> u64 {
@@ -1250,6 +1270,7 @@ pub fn merge(s: &mut State, saved: &State) {
         merged_live := merge_sorted_live(&s.live_list, &b_live, 0);
         s.live_list = merged_live;
         s.live_ok = 1;
+        vec_len_merge(&mut s, &saved);
         return;
     }
     // Live `s`: append any missing places/loans only when merging from a larger full state.
@@ -1402,6 +1423,7 @@ pub fn merge(s: &mut State, saved: &State) {
     }
     s.live_list = merge_sorted_live(&a_live, &b_live, s.loans.len());
     s.live_ok = 1;
+    vec_len_merge(&mut s, &saved);
     return;
 }
 // Whether place `id` is `root` or lies inside it (follows the parent chain; parents precede children).
@@ -1692,6 +1714,9 @@ pub fn reborrow_place(s: &mut State, parent: u64, target: u64, mode: u64) -> u64
     if pmode == 0 {
         authority = gp;
     }
+    if mode != 0 {
+        vec_len_clear(&mut s, target);
+    }
     s.loans.push(Loan { source: target, parent: authority, mode: mode, live: 1, group: s.group_now });
     set_bit_word(&mut s.loan_modes, s.loans.len() - 1, mode);
     live_made(&mut s);
@@ -1702,4 +1727,78 @@ pub fn can_cleanup(s: &State, id: u64) -> bool {
         return false;
     }
     return conflict(&s, id, 1) == 0;
+}
+
+// Sparse exact-length helpers for vectors holding linear/must-handle values.
+// Stored value is `len + 1` (so `1` means known empty, `0` means unknown).
+pub fn vec_len_get(s: &State, id: u64) -> u64 {
+    if id == 0 {
+        return 0;
+    }
+    for i in s.vec_len_places.len() {
+        if s.vec_len_places[i] == id {
+            return s.vec_len_vals[i];
+        }
+    }
+    return 0;
+}
+pub fn vec_len_set(s: &mut State, id: u64, encoded: u64) {
+    if id == 0 {
+        return;
+    }
+    for i in s.vec_len_places.len() {
+        if s.vec_len_places[i] == id {
+            s.vec_len_vals[i] = encoded;
+            return;
+        }
+    }
+    if encoded == 0 {
+        return;
+    }
+    s.vec_len_places.push(id);
+    s.vec_len_vals.push(encoded);
+    return;
+}
+pub fn vec_len_clear(s: &mut State, id: u64) {
+    if (id == 0) || (s.vec_len_places.len() == 0) {
+        return;
+    }
+    for i in s.vec_len_places.len() {
+        p := s.vec_len_places[i];
+        if (p == id) || ((s.is_snap == 0) && (p <= s.places.len()) && (id <= s.places.len()) && (ancestor(&s, id, p) || ancestor(&s, p, id))) {
+            s.vec_len_vals[i] = 0;
+        }
+    }
+    return;
+}
+pub fn vec_len_clear_all(s: &mut State) {
+    for i in s.vec_len_vals.len() {
+        s.vec_len_vals[i] = 0;
+    }
+    return;
+}
+pub fn vec_len_transfer(s: &mut State, src: u64, dst: u64) {
+    if (src == 0) || (dst == 0) || (src == dst) || (s.vec_len_places.len() == 0) {
+        return;
+    }
+    v := vec_len_get(&s, src);
+    if v != 0 {
+        vec_len_set(&mut s, dst, v);
+    }
+    return;
+}
+fn vec_len_merge(s: &mut State, other: &State) {
+    if s.vec_len_places.len() == 0 {
+        return;
+    }
+    for i in s.vec_len_places.len() {
+        v := s.vec_len_vals[i];
+        if v != 0 {
+            ov := vec_len_get(&other, s.vec_len_places[i]);
+            if ov != v {
+                s.vec_len_vals[i] = 0;
+            }
+        }
+    }
+    return;
 }

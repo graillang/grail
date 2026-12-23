@@ -555,7 +555,8 @@ impl Show for A { fn val(&self) -> u64 { self.n } }
 fn box_it<T: Show + Owned>(x: T) -> Box<dyn Show> { Box::new(x) }
 fn main() { b := box_it(A { n: 7 }); println(f"{b.val()}"); }`, { expect: 'ok', stdout: '7' });
     add(T, 'generic_int_lit_negative', `
-fn make<T>(a: T, b: T, f: Fn(T) -> T) -> T { f(a) + f(b) }
+use ops;
+fn make<T: ops::Add<Output = T>>(a: T, b: T, f: Fn(T) -> T) -> T { f(a) + f(b) }
 fn main() { x: i64 = make(-2, 8, |v| v); println(f"{x}"); }`, { expect: 'ok', stdout: '6' });
     add(T, 'concrete_impl_generic_struct', `
 struct Boxed<T> { v: T }

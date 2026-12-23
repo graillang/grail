@@ -122,8 +122,9 @@ standard-library methods on built-in types (`.trim()`, `.sort()`, `.iter()`, `.c
 lines that are only there for built-in methods are flagged with `W0004`.
 
 Unused local bindings emit `warning[W0005]` (prefix intentional bindings with `_`), and `mut`
-bindings or parameters that are never mutated emit `warning[W0006]` (run `grail explain W0005`
-or `grail explain W0006` for details).
+bindings or parameters that are never mutated emit `warning[W0006]`, and redundant scalar
+conversions to the type a value already has (e.g. `x.u64()` on a `u64`) emit `warning[W0007]`
+(run `grail explain W0005`, `grail explain W0006`, or `grail explain W0007` for details).
 
 Pass `--deny-warnings` to `grail build` / `grail check` (or set `GRAIL_DENY_WARNINGS=1`) to turn
 warnings into a non-zero exit in CI.
