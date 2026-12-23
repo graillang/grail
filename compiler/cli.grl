@@ -72,78 +72,9 @@ fn cat(x: &[u8], y: &[u8]) -> []u8 {
 }
 // JSON is text even when the source, filename or child log isn't. Preserve complete
 // Unicode scalars and spell each malformed byte separately rather than losing a run.
-fn scalar_width(text: &[u8], i: u64) -> u64 {
-    first := text[i];
-    if (first < 194) || (244 < first) { return 0; }
-    width := 2 + (first >= 224).u64() + (first >= 240).u64();
-    if text.len() - i < width { return 0; }
-    for k in width - 1 {
-        ch := text[i + k + 1];
-        if (ch < 128) || (191 < ch) { return 0; }
-    }
-    second := text[i + 1];
-    if ((first == 224) && (second < 160)) || ((first == 237) && (159 < second))
-        || ((first == 240) && (second < 144)) || ((first == 244) && (143 < second)) {
-        return 0;
-    }
-    return width;
-}
 // `text` as the inside of a JSON string: quotes, backslashes and control characters escaped, so a
 // record stays on one line whatever the source or the message holds. Both structured-diagnostic
 // writers use it - the compiler's per-diagnostic record and the driver's per-cycle object.
-pub fn json_text(out: &mut []u8, text: &[u8]) {
-    mut i := 0;
-    while i < text.len() {
-        ch := text[i];
-        if ch >= 128 {
-            width := scalar_width(text, i);
-            if width == 0 {
-                out.push(92);
-                out.push(92);
-                out.push(120);
-                out.push(hex_digit(ch.u64() / 16));
-                out.push(hex_digit(ch.u64() % 16));
-                i += 1;
-            } else {
-                for k in width { out.push(text[i + k]); }
-                i += width;
-            }
-            continue;
-        }
-        if (ch == 34) || (ch == 92) {
-            out.push(92);
-            out.push(ch);
-        } else {
-            if ch == 10 {
-                out.push(92);
-                out.push(110);
-            } else {
-                if ch == 9 {
-                    out.push(92);
-                    out.push(116);
-                } else {
-                    if ch == 13 {
-                        out.push(92);
-                        out.push(114);
-                    } else {
-                        if ch < 32 {
-                            out.push(92);
-                            out.push(117);
-                            out.push(48);
-                            out.push(48);
-                            out.push(hex_digit(ch.u64() / 16));
-                            out.push(hex_digit(ch.u64() % 16));
-                        } else {
-                            out.push(ch);
-                        }
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    return;
-}
 fn hex_digit(n: u64) -> u8 {
     if n < 10 {
         return 48 + n.u8();
@@ -2616,7 +2547,7 @@ fn resolved_key(store: &mut Cache, probe: &[[]u8], command: &[[]u8]) -> []u8 {
         push_bytes(&mut text, item(probe, i));
         text.push(10);
     }
-    return path_join(path_join(store.root, "inputs"), store_hash(text)[0..32]);
+    return path_join(path_join(store.root, "inputs"), native::store_hash(text)[0..32]);
 }
 // The directories a resolution of `command` reads, beside the files it settled on.
 fn resolved_dirs(command: &[[]u8], settled: &[[]u8]) -> [][]u8 {
@@ -2660,7 +2591,7 @@ fn info_uses_sig(info: &FileInfo) -> []u8 {
         push_bytes(&mut buf, info.uses[u]);
         buf.push(10);
     }
-    h := store_hash(buf);
+    h := native::store_hash(buf);
     return h[0..16].to_vec();
 }
 fn resolved_uses_sig(store: &mut Cache, path: &[u8]) -> []u8 {
@@ -2691,7 +2622,7 @@ fn resolved_dir_sig(dir: &[u8]) -> []u8 {
         buf.push(58);
         push_bytes(&mut buf, sorted[i]);
     }
-    h := store_hash(buf);
+    h := native::store_hash(buf);
     return h[0..16].to_vec();
 }
 fn resolved_inputs(store: &mut Cache, note: &[u8]) -> []u8 {
@@ -3078,7 +3009,7 @@ fn unit_key(
         }
     }
     push_bytes(&mut buf, assets);
-    return store_hash(buf);
+    return native::store_hash(buf);
 }
 // Put a module run's outputs back from the store: its object, the link inputs its own sources ask
 // for, and its interface. Any missing or damaged blob makes it a miss (nothing is half-restored that
@@ -3319,7 +3250,7 @@ fn unit_tok_key(
         }
     }
     push_bytes(&mut buf, assets);
-    return store_hash(buf);
+    return native::store_hash(buf);
 }
 fn unit_restore_check(store: &mut Cache, raw_key: &[u8], tok_key: &[u8], ifaces: &[u8], name: &[u8], needed: bool) -> bool {
     for kind in 2 {
@@ -3578,7 +3509,7 @@ fn record_unit_surfaces(
         if need_hashes {
             text := host::read_file(ipath);
             surface := native::iface_surface(text);
-            iface_hashes[g] = store_hash(surface);
+            iface_hashes[g] = native::store_hash(surface);
         }
     }
     if need_hashes {
@@ -3627,7 +3558,7 @@ fn apply_positions(clang: &[[]u8], inputs: &[[]u8], table: &mut []u64, base: &[u
         push_bytes(&mut coords, item(&level, k));
         coords.push(10);
     }
-    positions := store_hash(coords);
+    positions := native::store_hash(coords);
     for i in inputs.len() {
         mut read := [][]u8();
         mut write := [][]u8();
@@ -3646,12 +3577,12 @@ fn apply_positions(clang: &[[]u8], inputs: &[[]u8], table: &mut []u64, base: &[u
         stem := cat(cat(base, ".pos."), decimal(i));
         path := cat(stem, ".ll");
         object := cat(stem, ".o");
-        key := cat(positions, store_hash(read_if_present(item(&inputs, i))));
+        key := cat(positions, native::store_hash(read_if_present(item(&inputs, i))));
         stamp := cat(stem, ".stamp");
         old := read_if_present(stamp);
         if (old.len() == key.len() + 64) && starts(old, key) {
             bytes := read_if_present(object);
-            if valid_part_object(bytes) && eq(store_hash(bytes), old[key.len()..old.len()]) {
+            if valid_part_object(bytes) && eq(native::store_hash(bytes), old[key.len()..old.len()]) {
                 parts.push(object);
                 continue;
             }
@@ -3671,7 +3602,7 @@ fn apply_positions(clang: &[[]u8], inputs: &[[]u8], table: &mut []u64, base: &[u
         if host::command(write) != 0 {
             return [][]u8();
         }
-        digest := store_hash(read_if_present(object));
+        digest := native::store_hash(read_if_present(object));
         cache_checked_write(stamp, cat(key, digest));
         parts.push(object);
     }
@@ -3877,13 +3808,13 @@ fn llvm_compile_command(args: &[[]u8]) -> u64 {
             keyed.push(0);
         }
         push_bytes(&mut keyed, part_text);
-        key_stem := store_hash(keyed);
+        key_stem := native::store_hash(keyed);
         stored := path_join(parts_store, cat(key_stem, ".o"));
         stored_sha := path_join(parts_store, cat(key_stem, ".sha"));
         if host::exists(stored) != 0 {
             pbytes := read_if_present(stored);
             psha := read_if_present(stored_sha);
-            if valid_part_object(pbytes) && (psha.len() == 64) && eq(store_hash(pbytes), psha) {
+            if valid_part_object(pbytes) && (psha.len() == 64) && eq(native::store_hash(pbytes), psha) {
                 part_objects[k] = stored;
                 part_cached += 1;
                 continue;
@@ -4084,7 +4015,7 @@ fn llvm_compile_command(args: &[[]u8]) -> u64 {
             return 1;
         }
         dest := item(&destinations, q);
-        digest := store_hash(bytes);
+        digest := native::store_hash(bytes);
         // Part objects are validated by magic + SHA-256 on every read, so atomic temp+rename
         // without per-part fsync(2) is crash-safe and avoids dozens of flushes per module.
         if cache_checked_write(dest, bytes) {
@@ -4898,7 +4829,7 @@ fn per_module_build(
                     push_bytes(&mut pack_id, groups[g].files[f]);
                 }
                 compile.push(copy("--fn-pack"));
-                compile.push(cat("pk-", store_hash(pack_id)[0..32]));
+                compile.push(cat("pk-", native::store_hash(pack_id)[0..32]));
                 if (store.quiet != 0) || !show_cache_log(prog.verbose) {
                     compile.push(copy("--fn-cache-quiet"));
                 }
@@ -5947,20 +5878,6 @@ fn stage_assets(output: &[u8], assets: &Assets) -> []u8 {
     }
     return dir;
 }
-pub fn frozen_embed(path: &[u8]) -> ([]u8)? {
-    root := host::env("GRAIL_EMBED_ROOT");
-    if root.len() != 0 {
-        frozen := path_join(root, native::iface_digest(path));
-        if host::exists(frozen) == 0 {
-            return None;
-        }
-        return Some(host::read_file(frozen));
-    }
-    if host::exists(path) == 0 {
-        return None;
-    }
-    return Some(host::read_file(path));
-}
 fn cache_root(target: &[u8]) -> []u8 {
     return path_join(cache_base(), target);
 }
@@ -6331,15 +6248,6 @@ fn valid_executable_image(b: &[u8]) -> bool {
 //
 // The content digest of the store (blob names, source digests, record keys): native::fast_hash as
 // 64 hex digits.
-pub fn store_hash(data: &[u8]) -> []u8 {
-    raw := native::fast_hash(data);
-    mut out := []u8();
-    for i in raw.len() {
-        out.push(hex_digit(raw[i].u64() >> 4));
-        out.push(hex_digit(raw[i].u64() & 15));
-    }
-    return out;
-}
 // What the store knows about one file without reading it again: its digest, and for a source the
 // three things the driver reads sources for - the module it declares, the modules it `use`s and
 // whether it embeds a file. Filed under `fp/` by the file's identity (cache_file_info).
@@ -6442,7 +6350,7 @@ fn fp_path(c: &mut Cache, path: &[u8]) -> []u8 {
         name.push(0);
     }
     push_bytes(&mut name, path);
-    h := store_hash(name);
+    h := native::store_hash(name);
     return path_join(path_join(c.root, "fp"), h[0..32]);
 }
 fn push_unique(list: &mut [][]u8, item_bytes: &[u8]) {
@@ -6458,9 +6366,9 @@ fn push_unique(list: &mut [][]u8, item_bytes: &[u8]) {
     return;
 }
 fn info_of(text: &[u8], scan: bool) -> FileInfo {
-    mut info := FileInfo { digest: store_hash(text), tok_digest: []u8(), module: []u8(), uses: [][]u8(), embeds: [][]u8(), embed_untracked: false };
+    mut info := FileInfo { digest: native::store_hash(text), tok_digest: []u8(), module: []u8(), uses: [][]u8(), embeds: [][]u8(), embed_untracked: false };
     if scan {
-        info.tok_digest = store_hash(lexer::canonical_tokens(text));
+        info.tok_digest = native::store_hash(lexer::canonical_tokens(text));
         st := lexer::prescan(text);
         info.module = st.module;
         info.uses = st.uses;
@@ -6647,7 +6555,7 @@ fn cache_seen_flush(c: &mut Cache) {
         }
         read_ms := host::wall_ms();
         text := host::read_file(path);
-        if !read_settled(path, read_ms) || !eq(store_hash(text), c.seen[k].digest) {
+        if !read_settled(path, read_ms) || !eq(native::store_hash(text), c.seen[k].digest) {
             continue;
         }
         info := clone_file_info(&c.seen[k]);
@@ -6711,7 +6619,7 @@ fn cache_tool_id(c: &mut Cache, words_in: &[[]u8]) -> []u8 {
     if (words_in.len() >= 2) && eq(words_in[0], exe) && eq(words_in[1], "asm") {
         push_bytes(&mut text, "compiler ");
         push_bytes(&mut text, cache_digest_file(&mut c, exe));
-        return store_hash(text);
+        return native::store_hash(text);
     }
     mut note := []u8();
     if words_in.len() != 0 {
@@ -6722,7 +6630,7 @@ fn cache_tool_id(c: &mut Cache, words_in: &[[]u8]) -> []u8 {
             push_bytes(&mut key, resolved);
             key.push(10);
             push_bytes(&mut key, stamp);
-            note = path_join(path_join(c.root, "tool-id"), store_hash(key)[0..32]);
+            note = path_join(path_join(c.root, "tool-id"), native::store_hash(key)[0..32]);
             if host::exists(note) != 0 {
                 known := host::read_file(note);
                 if known.len() == 64 {
@@ -6748,7 +6656,7 @@ fn cache_tool_id(c: &mut Cache, words_in: &[[]u8]) -> []u8 {
         }
     }
     cache_release_tmp(tmp);
-    digest := store_hash(text);
+    digest := native::store_hash(text);
     if note.len() != 0 {
         cache_put_file(&mut c, note, digest);
     }
@@ -7459,7 +7367,7 @@ fn cache_blob_put(c: &mut Cache, path: &[u8]) -> []u8 {
     return cache_blob_put_bytes(&mut c, path, bytes);
 }
 fn cache_blob_put_bytes(c: &mut Cache, path: &[u8], bytes: &[u8]) -> []u8 {
-    digest := store_hash(bytes);
+    digest := native::store_hash(bytes);
     fp_note(&mut c, path, digest);
     // A blob that is already filed under this name is only reused if its bytes still hash to it: a
     // corrupted entry is quarantined and replaced, so corruption costs one rebuild.
@@ -7556,7 +7464,7 @@ fn cache_blob_restore(
         return 1;
     }
     bytes := read_if_present(blob);
-    if !eq(store_hash(bytes), digest) {
+    if !eq(native::store_hash(bytes), digest) {
         cache_quarantine_blob(&mut c, blob);
         return 1;
     }
@@ -7765,8 +7673,8 @@ fn cache_build_id(
             }
         }
     }
-    id.flags = store_hash(flagbuf);
-    id.roots = store_hash(rootsbuf);
+    id.flags = native::store_hash(flagbuf);
+    id.roots = native::store_hash(rootsbuf);
     exe := host::exe_path();
     id.compiler = cache_digest_file(&mut c, exe);
     // The assembler's identity: clang's `--version`, or for the internal assembler (`grail asm`) the
@@ -7813,7 +7721,7 @@ fn cache_program_key(
         push_bytes(&mut buf, item(&id.digests, i));
         buf.push(10);
     }
-    return store_hash(buf);
+    return native::store_hash(buf);
 }
 fn cache_module_key(
     c: &mut Cache,
@@ -7875,7 +7783,7 @@ fn cache_module_key(
             }
         }
     }
-    return store_hash(buf);
+    return native::store_hash(buf);
 }
 // The one line a cached build prints: what was reused, what was not, and what ran.
 fn cache_report(c: &mut Cache, relinked: u64, verbose: bool = false) {
@@ -7933,7 +7841,7 @@ fn cache_check_fast_key(c: &mut Cache, command: &[[]u8], asm: &[u8], target: &[u
         push_bytes(&mut buf, a);
         buf.push(10);
     }
-    return store_hash(buf);
+    return native::store_hash(buf);
 }
 fn cache_check_fast_hit(
     c: &mut Cache,
@@ -8011,7 +7919,7 @@ fn cache_check_fast_hit(
                 // Fast comment-only check: if the canonical token digest is identical,
                 // neither the code nor module/use/embed directives can have changed.
                 text := host::read_file(item_path);
-                tok := store_hash(lexer::canonical_tokens(text));
+                tok := native::store_hash(lexer::canonical_tokens(text));
                 if !eq(tok, row[b2 + 1..tab]) {
                     return 0;
                 }
@@ -8302,7 +8210,7 @@ fn cache_split(
         push_bytes(&mut linkbuf, cache_digest_file(&mut c, input));
         linkbuf.push(10);
     }
-    link_key := store_hash(linkbuf);
+    link_key := native::store_hash(linkbuf);
     image := cache_field(c.root, "lnk", link_key, "blob");
     mut linked: u64 = 0;
     mut final := copy(image);
@@ -10189,7 +10097,7 @@ fn report_json(mode: u64, cycle: u64, status: u64, elapsed: u64, diags: &[Diag],
     push_bytes(&mut line, decimal(elapsed));
     if mode == 2 {
         push_bytes(&mut line, ",\"output\":\"");
-        json_text(&mut line, out);
+        native::json_text(&mut line, out);
         push_bytes(&mut line, "\"");
     }
     push_bytes(&mut line, ",\"count\":");
@@ -11118,7 +11026,7 @@ fn test_key(o: &TestOptions, file: &[u8], flags: &[[]u8]) -> []u8 {
         push_bytes(&mut buf, g.code[m]);
         buf.push(10);
     }
-    return store_hash(buf);
+    return native::store_hash(buf);
 }
 // A test whose result can stand for the next run of the same program: no host input the compiler
 // can find, and no module whose behaviour depends on scheduling or the clock.
@@ -11418,9 +11326,9 @@ fn test_command(args: &[[]u8]) -> u64 {
 }
 fn test_start(o: &TestOptions, dir: &[u8], count: u64) {
     mut line := copy("{\"version\":1,\"event\":\"start\",\"command\":\"test\",\"run\":\"");
-    json_text(&mut line, dir);
+    native::json_text(&mut line, dir);
     push_bytes(&mut line, "\",\"target\":\"");
-    json_text(&mut line, o.target);
+    native::json_text(&mut line, o.target);
     push_bytes(&mut line, "\",\"selected\":");
     push_bytes(&mut line, decimal(count));
     if o.schedule.len() != 0 {
@@ -11437,9 +11345,9 @@ fn test_start(o: &TestOptions, dir: &[u8], count: u64) {
 }
 fn test_event(file: &[u8], evidence: &[u8], status: u64, log: &[u8]) {
     mut line := copy("{\"version\":1,\"event\":\"case\",\"id\":\"");
-    json_text(&mut line, file);
+    native::json_text(&mut line, file);
     push_bytes(&mut line, "\",\"evidence\":\"");
-    json_text(&mut line, evidence);
+    native::json_text(&mut line, evidence);
     push_bytes(&mut line, "\",\"status\":");
     if status > 255 {
         push_bytes(&mut line, "null");
@@ -11448,7 +11356,7 @@ fn test_event(file: &[u8], evidence: &[u8], status: u64, log: &[u8]) {
     }
     push_bytes(&mut line, ",\"output\":\"");
     if log.len() != 0 {
-        json_text(&mut line, read_if_present(log));
+        native::json_text(&mut line, read_if_present(log));
     }
     say2(line, "\"}");
 }
@@ -11648,13 +11556,13 @@ fn fmt_command(args: &[[]u8]) -> u64 {
         changed += 1;
         if o.json != 0 {
             mut row := copy("{\"version\":1,\"event\":\"edit\",\"file\":\"");
-            json_text(&mut row, f);
+            native::json_text(&mut row, f);
             push_bytes(&mut row, "\",\"source\":\"");
-            push_bytes(&mut row, store_hash(data));
+            push_bytes(&mut row, native::store_hash(data));
             push_bytes(&mut row, "\",\"start\":0,\"end\":");
             push_bytes(&mut row, decimal(data.len()));
             push_bytes(&mut row, ",\"text\":\"");
-            json_text(&mut row, out);
+            native::json_text(&mut row, out);
             say2(row, "\"}");
         } else if o.check != 0 {
             say2("would reformat ", f);
@@ -11690,9 +11598,9 @@ fn fmt_command(args: &[[]u8]) -> u64 {
 fn fmt_refuse(json: bool, file: &[u8], reason: &[u8]) {
     if json {
         mut row := copy("{\"version\":1,\"event\":\"refused\",\"file\":\"");
-        json_text(&mut row, file);
+        native::json_text(&mut row, file);
         push_bytes(&mut row, "\",\"reason\":\"");
-        json_text(&mut row, reason);
+        native::json_text(&mut row, reason);
         say2(row, "\"}");
     } else {
         mut line := copy("grail fmt: ");
@@ -13102,7 +13010,7 @@ fn edit_key(d: &EditDecl, ordinal: u64) -> []u8 {
         push_bytes(&mut buf, field);
     }
     cache_decimal(&mut buf, ordinal);
-    return store_hash(buf);
+    return native::store_hash(buf);
 }
 fn edit_decls(files: &[EditFile]) -> []EditDecl {
     mut out := []EditDecl();
@@ -13170,7 +13078,7 @@ fn edit_program(h: &Home, o: &Options, entry: &[u8], modules: &[[]u8], quiet: bo
                 path: path.clone(),
                 module: groups[g].name.clone(),
                 uses: uses,
-                version: store_hash(text),
+                version: native::store_hash(text),
                 text: text,
                 own: edit_own(&h, path)
             });
@@ -13187,7 +13095,7 @@ fn edit_root(files: &[EditFile]) -> []u8 {
         push_bytes(&mut buf, files[i].version);
         buf.push(10);
     }
-    return store_hash(buf);
+    return native::store_hash(buf);
 }
 // Where a path of the program lives in a staged copy: relative paths and paths under the working
 // directory move into `dir`; anything else (the standard library) stays where it is.
@@ -13383,7 +13291,7 @@ fn edit_test_affected(h: &Home, o: &Options, test: &[u8], module: &[u8], file: &
         for u in before[f].uses.len() {
             uses.push(before[f].uses[u].clone());
         }
-        after.push(EditFile { path: before[f].path.clone(), module: before[f].module.clone(), uses: uses, version: store_hash(body), text: body, own: before[f].own });
+        after.push(EditFile { path: before[f].path.clone(), module: before[f].module.clone(), uses: uses, version: native::store_hash(body), text: body, own: before[f].own });
     }
     if !reaches {
         return false;
@@ -13504,7 +13412,7 @@ fn edit_command(args: &[[]u8]) -> u64 {
     edit_field(&mut r, "target", o.target);
     mut toolchain := cat("grail ", pkg::grail_version());
     toolchain.push(32);
-    exe_id := store_hash(cat(host::exe_path(), file_stamp(host::exe_path())));
+    exe_id := native::store_hash(cat(host::exe_path(), file_stamp(host::exe_path())));
     push_bytes(&mut toolchain, exe_id[0..16]);
     edit_field(&mut r, "toolchain", toolchain);
     if !eq(base, root) {
@@ -13579,7 +13487,7 @@ fn edit_command(args: &[[]u8]) -> u64 {
         mut v := files[f].version.clone();
         if f == fi {
             t = text.clone();
-            v = store_hash(text);
+            v = native::store_hash(text);
         }
         mut uses := [][]u8();
         for u in files[f].uses.len() {
@@ -14038,7 +13946,7 @@ fn trace_range(text: &[u8], toks: &[lexer::Token], lo: u64, hi: u64, decls: &[Ed
         }
         t += 1;
     }
-    return TraceRange { digest: store_hash(canon), places: store_hash(places), names: names, cands: cands, out: out };
+    return TraceRange { digest: native::store_hash(canon), places: native::store_hash(places), names: names, cands: cands, out: out };
 }
 // Where a function's interface ends: its body's `{`, the first brace outside parentheses and
 // brackets after the `fn`. A generic function's body is instantiated by its readers, so all of a
@@ -14202,12 +14110,12 @@ fn trace_keys(tag: &[u8], env: &[u8], decls: &[EditDecl], owner: &[u64], bodies:
                         enc.push(10);
                     }
                 }
-                digest := store_hash(enc);
+                digest := native::store_hash(enc);
                 for s in members.len() {
                     m := members[s];
                     mut member := digest.clone();
                     cache_decimal(&mut member, s);
-                    keys[m] = store_hash(member);
+                    keys[m] = native::store_hash(member);
                     gkeys[m] = digest.clone();
                 }
             }
@@ -14380,13 +14288,13 @@ pub fn trace_graph(files: &[EditFile], env: &[u8]) -> TraceGraph {
             push_bytes(&mut buf, "owner ");
             push_bytes(&mut buf, iface.keys[owner[m] - 1]);
         }
-        impls.push(store_hash(buf));
+        impls.push(native::store_hash(buf));
         // The position identity: the file and every token's line and column.
         mut pos := copy("grail-position 1\n");
         push_bytes(&mut pos, files[dfile[m]].path);
         pos.push(10);
         push_bytes(&mut pos, places[m]);
-        poss.push(store_hash(pos));
+        poss.push(native::store_hash(pos));
         own.push(files[dfile[m]].own.u64());
     }
     return TraceGraph {
@@ -14462,7 +14370,7 @@ fn trace_env(files: &[EditFile]) -> []u8 {
     push_bytes(&mut buf, exe);
     buf.push(32);
     push_bytes(&mut buf, file_stamp(exe));
-    return store_hash(buf);
+    return native::store_hash(buf);
 }
 pub fn is_command(name: &[u8]) -> bool {
     return eq(name, "build")
@@ -14596,4 +14504,14 @@ pub fn run() -> u64 {
     }
     help();
     return 0;
+}
+
+pub fn main() -> u64 {
+    if 1 < host::argc() {
+        first := host::arg(1);
+        if is_command(first) {
+            return run();
+        }
+    }
+    return native::run_compiler();
 }

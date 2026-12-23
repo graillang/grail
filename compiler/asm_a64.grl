@@ -1,5 +1,5 @@
 module asm_a64;
-use asm_x86;
+use asm_core;
 
 // The AArch64 half of the internal assembler (docs/design/compile-speed.md, stage 4): the
 // instructions machine.grl's AArch64 lowering writes, encoded as LLVM's MC layer encodes them.
@@ -50,10 +50,10 @@ pub fn fx_adr21() -> u64 {
 
 // A register at the cursor: its number (31 for sp and the zero register) plus 32 times its class
 // (1 w, 2 x, 3 sp, 4 d, 5 s); 0 when there is none.
-fn reg(o: &mut asm_x86::A) -> u64 {
-    asm_x86::skip(&mut o);
+fn reg(o: &mut asm_core::A) -> u64 {
+    asm_core::skip(&mut o);
     a0 := o.at;
-    e := asm_x86::name_end(&mut o);
+    e := asm_core::name_end(&mut o);
     n := e - a0;
     if n < 2 {
         return 0;
@@ -105,16 +105,16 @@ fn reg(o: &mut asm_x86::A) -> u64 {
     return v + 32 * cls;
 }
 
-fn need_reg(o: &mut asm_x86::A) -> u64 {
+fn need_reg(o: &mut asm_core::A) -> u64 {
     r := reg(&mut o);
     if r == 0 {
-        asm_x86::fail(&mut o, "expected a register");
+        asm_core::fail(&mut o, "expected a register");
     }
     return r;
 }
 
-fn comma(o: &mut asm_x86::A) {
-    asm_x86::expect(&mut o, ',');
+fn comma(o: &mut asm_core::A) {
+    asm_core::expect(&mut o, ',');
 }
 
 fn rn(r: u64) -> u64 {
@@ -130,19 +130,19 @@ fn sf(r: u64) -> u64 {
     return 0;
 }
 
-fn word(o: &mut asm_x86::A, w: u64) {
-    asm_x86::emit_le(&mut o, w & 0xffffffff, 4);
+fn word(o: &mut asm_core::A, w: u64) {
+    asm_core::emit_le(&mut o, w & 0xffffffff, 4);
 }
 
 // A constant expression: numbers, `.set` symbols, unary minus and + - & | << >> with parentheses,
 // C's precedence. Every symbol must already be a constant.
-fn primary(o: &mut asm_x86::A) -> u64 {
-    asm_x86::skip(&mut o);
-    c := asm_x86::peek(&o);
+fn primary(o: &mut asm_core::A) -> u64 {
+    asm_core::skip(&mut o);
+    c := asm_core::peek(&o);
     if c == '(' {
         o.at += 1;
         v := expr_or(&mut o);
-        asm_x86::expect(&mut o, ')');
+        asm_core::expect(&mut o, ')');
         return v;
     }
     if c == '-' {
@@ -154,28 +154,28 @@ fn primary(o: &mut asm_x86::A) -> u64 {
         return primary(&mut o) ^ 0xffffffffffffffff;
     }
     if (c >= '0') && (c <= '9') {
-        return asm_x86::number(&mut o);
+        return asm_core::number(&mut o);
     }
     a0 := o.at;
-    e := asm_x86::name_end(&mut o);
+    e := asm_core::name_end(&mut o);
     if e == a0 {
-        asm_x86::fail(&mut o, "expected a constant");
+        asm_core::fail(&mut o, "expected a constant");
         return 0;
     }
-    sym := asm_x86::symbol(&mut o, a0, e);
+    sym := asm_core::symbol(&mut o, a0, e);
     o.at = e;
-    if o.sym_sec[sym] != asm_x86::abs_section() {
-        asm_x86::fail(&mut o, "a symbol in a constant that no `.set` gave a value yet");
+    if o.sym_sec[sym] != asm_core::abs_section() {
+        asm_core::fail(&mut o, "a symbol in a constant that no `.set` gave a value yet");
         return 0;
     }
     return o.sym_pos[sym];
 }
 
-fn expr_mul(o: &mut asm_x86::A) -> u64 {
+fn expr_mul(o: &mut asm_core::A) -> u64 {
     mut v := primary(&mut o);
     loop {
-        asm_x86::skip(&mut o);
-        c := asm_x86::peek(&o);
+        asm_core::skip(&mut o);
+        c := asm_core::peek(&o);
         if c == '*' {
             o.at += 1;
             v = v.wrap_mul(primary(&mut o));
@@ -183,7 +183,7 @@ fn expr_mul(o: &mut asm_x86::A) -> u64 {
             o.at += 1;
             d := primary(&mut o);
             if d == 0 {
-                asm_x86::fail(&mut o, "division by zero in a constant");
+                asm_core::fail(&mut o, "division by zero in a constant");
                 return 0;
             }
             // Signed, as the assembler's expressions are.
@@ -214,11 +214,11 @@ fn expr_mul(o: &mut asm_x86::A) -> u64 {
     }
 }
 
-fn expr_add(o: &mut asm_x86::A) -> u64 {
+fn expr_add(o: &mut asm_core::A) -> u64 {
     mut v := expr_mul(&mut o);
     loop {
-        asm_x86::skip(&mut o);
-        c := asm_x86::peek(&o);
+        asm_core::skip(&mut o);
+        c := asm_core::peek(&o);
         if c == '+' {
             o.at += 1;
             v = v.wrap_add(expr_mul(&mut o));
@@ -231,12 +231,12 @@ fn expr_add(o: &mut asm_x86::A) -> u64 {
     }
 }
 
-fn expr_shift(o: &mut asm_x86::A) -> u64 {
+fn expr_shift(o: &mut asm_core::A) -> u64 {
     mut v := expr_add(&mut o);
     loop {
-        asm_x86::skip(&mut o);
-        c := asm_x86::peek(&o);
-        if (c == '>') && (asm_x86::peek1(&o) == '>') {
+        asm_core::skip(&mut o);
+        c := asm_core::peek(&o);
+        if (c == '>') && (asm_core::peek1(&o) == '>') {
             o.at += 2;
             s := expr_add(&mut o);
             if s < 64 {
@@ -244,7 +244,7 @@ fn expr_shift(o: &mut asm_x86::A) -> u64 {
             } else {
                 v = 0;
             }
-        } else if (c == '<') && (asm_x86::peek1(&o) == '<') {
+        } else if (c == '<') && (asm_core::peek1(&o) == '<') {
             o.at += 2;
             s := expr_add(&mut o);
             if s < 64 {
@@ -258,11 +258,11 @@ fn expr_shift(o: &mut asm_x86::A) -> u64 {
     }
 }
 
-fn expr_and(o: &mut asm_x86::A) -> u64 {
+fn expr_and(o: &mut asm_core::A) -> u64 {
     mut v := expr_shift(&mut o);
     loop {
-        asm_x86::skip(&mut o);
-        if asm_x86::peek(&o) == '&' {
+        asm_core::skip(&mut o);
+        if asm_core::peek(&o) == '&' {
             o.at += 1;
             v = v & expr_shift(&mut o);
         } else {
@@ -271,11 +271,11 @@ fn expr_and(o: &mut asm_x86::A) -> u64 {
     }
 }
 
-pub fn expr_or(o: &mut asm_x86::A) -> u64 {
+pub fn expr_or(o: &mut asm_core::A) -> u64 {
     mut v := expr_and(&mut o);
     loop {
-        asm_x86::skip(&mut o);
-        if asm_x86::peek(&o) == '|' {
+        asm_core::skip(&mut o);
+        if asm_core::peek(&o) == '|' {
             o.at += 1;
             v = v | expr_and(&mut o);
         } else {
@@ -285,26 +285,26 @@ pub fn expr_or(o: &mut asm_x86::A) -> u64 {
 }
 
 // `#expr` (the `#` optional).
-fn imm(o: &mut asm_x86::A) -> u64 {
-    asm_x86::skip(&mut o);
-    if asm_x86::peek(&o) == '#' {
+fn imm(o: &mut asm_core::A) -> u64 {
+    asm_core::skip(&mut o);
+    if asm_core::peek(&o) == '#' {
         o.at += 1;
     }
     return expr_or(&mut o);
 }
 
 // `, lsl #n` after an operand, or 0.
-fn opt_lsl(o: &mut asm_x86::A) -> u64 {
-    asm_x86::skip(&mut o);
-    if asm_x86::peek(&o) != ',' {
+fn opt_lsl(o: &mut asm_core::A) -> u64 {
+    asm_core::skip(&mut o);
+    if asm_core::peek(&o) != ',' {
         return 0;
     }
     o.at += 1;
-    asm_x86::skip(&mut o);
+    asm_core::skip(&mut o);
     a0 := o.at;
-    e := asm_x86::name_end(&mut o);
-    if !asm_x86::at_src(&o, a0, e, "lsl") {
-        asm_x86::fail(&mut o, "expected `lsl`");
+    e := asm_core::name_end(&mut o);
+    if !asm_core::at_src(&o, a0, e, "lsl") {
+        asm_core::fail(&mut o, "expected `lsl`");
         return 0;
     }
     o.at = e;
@@ -312,7 +312,7 @@ fn opt_lsl(o: &mut asm_x86::A) -> u64 {
 }
 
 // A condition code name at the cursor (after `b.` or as cset's operand).
-fn cond(o: &mut asm_x86::A, a0: u64, e: u64) -> u64 {
+fn cond(o: &mut asm_core::A, a0: u64, e: u64) -> u64 {
     names := [][]u8[
         "eq".bytes().to_vec(),
         "ne".bytes().to_vec(),
@@ -331,46 +331,46 @@ fn cond(o: &mut asm_x86::A, a0: u64, e: u64) -> u64 {
         "al".bytes().to_vec()
     ];
     for i in names.len() {
-        if asm_x86::at_src(&o, a0, e, names[i]) {
+        if asm_core::at_src(&o, a0, e, names[i]) {
             return i;
         }
     }
-    if asm_x86::at_src(&o, a0, e, "cs") {
+    if asm_core::at_src(&o, a0, e, "cs") {
         return 2;
     }
-    if asm_x86::at_src(&o, a0, e, "cc") {
+    if asm_core::at_src(&o, a0, e, "cc") {
         return 3;
     }
-    asm_x86::fail(&mut o, "unknown condition");
+    asm_core::fail(&mut o, "unknown condition");
     return 0;
 }
 
 // A label operand: a fixup of `kind` at the instruction about to be emitted. `1f`/`1b` name the
 // next / previous numeric label 1.
-fn label_ref(o: &mut asm_x86::A, kind0: u64) {
+fn label_ref(o: &mut asm_core::A, kind0: u64) {
     mut kind := kind0;
-    asm_x86::skip(&mut o);
+    asm_core::skip(&mut o);
     a0 := o.at;
-    e := asm_x86::name_end(&mut o);
+    e := asm_core::name_end(&mut o);
     if e == a0 {
-        asm_x86::fail(&mut o, "expected a label");
+        asm_core::fail(&mut o, "expected a label");
         return;
     }
     mut sym := 0;
     last := o.src[e - 1];
-    if (e - a0 >= 2) && asm_x86::all_digits(&o, a0, e - 1) && ((last == 'f') || (last == 'b')) {
-        sym = asm_x86::numeric_ref(&mut o, a0, e - 1, last == 'f');
+    if (e - a0 >= 2) && asm_core::all_digits(&o, a0, e - 1) && ((last == 'f') || (last == 'b')) {
+        sym = asm_core::numeric_ref(&mut o, a0, e - 1, last == 'f');
     } else {
-        sym = asm_x86::symbol(&mut o, a0, e);
+        sym = asm_core::symbol(&mut o, a0, e);
     }
     o.at = e;
     kind = page_modifier(&mut o, kind);
     mut add := 0;
-    asm_x86::skip(&mut o);
-    if (asm_x86::peek(&o) == '+') || (asm_x86::peek(&o) == '-') {
-        neg := asm_x86::peek(&o) == '-';
+    asm_core::skip(&mut o);
+    if (asm_core::peek(&o) == '+') || (asm_core::peek(&o) == '-') {
+        neg := asm_core::peek(&o) == '-';
         o.at += 1;
-        n := asm_x86::number(&mut o);
+        n := asm_core::number(&mut o);
         if neg {
             add = 0.wrap_sub(n);
         } else {
@@ -378,62 +378,62 @@ fn label_ref(o: &mut asm_x86::A, kind0: u64) {
         }
     }
     kind = page_modifier(&mut o, kind);
-    asm_x86::fixup(&mut o, sym, kind, add);
+    asm_core::fixup(&mut o, sym, kind, add);
 }
 
 // Mach-O's `sym@PAGE` (the adrp page) and `sym@PAGEOFF` (the low 12 bits): the fixup kind.
-fn page_modifier(o: &mut asm_x86::A, kind: u64) -> u64 {
-    asm_x86::skip(&mut o);
-    if asm_x86::peek(&o) != '@' {
+fn page_modifier(o: &mut asm_core::A, kind: u64) -> u64 {
+    asm_core::skip(&mut o);
+    if asm_core::peek(&o) != '@' {
         return kind;
     }
     o.at += 1;
     a0 := o.at;
-    e := asm_x86::name_end(&mut o);
+    e := asm_core::name_end(&mut o);
     o.at = e;
-    if asm_x86::at_src(&o, a0, e, "PAGE") {
+    if asm_core::at_src(&o, a0, e, "PAGE") {
         return fx_adrp();
     }
-    if asm_x86::at_src(&o, a0, e, "PAGEOFF") {
+    if asm_core::at_src(&o, a0, e, "PAGEOFF") {
         return fx_lo12();
     }
-    if asm_x86::at_src(&o, a0, e, "GOTPAGE") {
+    if asm_core::at_src(&o, a0, e, "GOTPAGE") {
         return fx_got_page();
     }
-    if asm_x86::at_src(&o, a0, e, "GOTPAGEOFF") {
+    if asm_core::at_src(&o, a0, e, "GOTPAGEOFF") {
         return fx_got_lo12();
     }
-    if asm_x86::at_src(&o, a0, e, "TLVPPAGE") {
+    if asm_core::at_src(&o, a0, e, "TLVPPAGE") {
         return fx_tlv_page();
     }
-    if asm_x86::at_src(&o, a0, e, "TLVPPAGEOFF") {
+    if asm_core::at_src(&o, a0, e, "TLVPPAGEOFF") {
         return fx_tlv_lo12();
     }
-    asm_x86::fail(&mut o, "unsupported symbol modifier");
+    asm_core::fail(&mut o, "unsupported symbol modifier");
     return kind;
 }
 
 // `:lo12:sym` / `#:tprel_hi12:sym` style operands.
-fn modified(o: &mut asm_x86::A) -> u64 {
-    asm_x86::skip(&mut o);
-    if asm_x86::peek(&o) == '#' {
+fn modified(o: &mut asm_core::A) -> u64 {
+    asm_core::skip(&mut o);
+    if asm_core::peek(&o) == '#' {
         o.at += 1;
     }
-    asm_x86::expect(&mut o, ':');
+    asm_core::expect(&mut o, ':');
     a0 := o.at;
-    e := asm_x86::name_end(&mut o);
+    e := asm_core::name_end(&mut o);
     o.at = e;
-    asm_x86::expect(&mut o, ':');
-    if asm_x86::at_src(&o, a0, e, "lo12") {
+    asm_core::expect(&mut o, ':');
+    if asm_core::at_src(&o, a0, e, "lo12") {
         return fx_lo12();
     }
-    if asm_x86::at_src(&o, a0, e, "tprel_hi12") {
+    if asm_core::at_src(&o, a0, e, "tprel_hi12") {
         return fx_tprel_hi12();
     }
-    if asm_x86::at_src(&o, a0, e, "tprel_lo12_nc") {
+    if asm_core::at_src(&o, a0, e, "tprel_lo12_nc") {
         return fx_tprel_lo12();
     }
-    asm_x86::fail(&mut o, "unsupported relocation modifier");
+    asm_core::fail(&mut o, "unsupported relocation modifier");
     return 0;
 }
 
@@ -501,16 +501,16 @@ fn bitmask(v0: u64, size: u64) -> u64 {
 }
 
 // A memory operand: `[Xn]`, `[Xn,#imm]`, `[Xn,#imm]!` (mode 2) or `[Xn],#imm` (mode 3).
-fn mem(o: &mut asm_x86::A, base: &mut u64, off: &mut u64, mode: &mut u64) {
-    asm_x86::expect(&mut o, '[');
+fn mem(o: &mut asm_core::A, base: &mut u64, off: &mut u64, mode: &mut u64) {
+    asm_core::expect(&mut o, '[');
     base.* = need_reg(&mut o);
     off.* = 0;
     mode.* = 0;
-    asm_x86::skip(&mut o);
-    if asm_x86::peek(&o) == ',' {
+    asm_core::skip(&mut o);
+    if asm_core::peek(&o) == ',' {
         o.at += 1;
-        asm_x86::skip(&mut o);
-        c := asm_x86::peek(&o);
+        asm_core::skip(&mut o);
+        c := asm_core::peek(&o);
         if (o.macho != 0) && (c != '#') && (c != '-') && ((c < '0') || (c > '9')) {
             // Mach-O `[xN, sym@PAGEOFF]` (or @GOTPAGEOFF, @TLVPPAGEOFF): the offset is the linker's.
             label_ref(&mut o, fx_lo12());
@@ -520,19 +520,19 @@ fn mem(o: &mut asm_x86::A, base: &mut u64, off: &mut u64, mode: &mut u64) {
         }
         mode.* = 1;
     }
-    asm_x86::expect(&mut o, ']');
-    asm_x86::skip(&mut o);
-    if asm_x86::peek(&o) == '!' {
+    asm_core::expect(&mut o, ']');
+    asm_core::skip(&mut o);
+    if asm_core::peek(&o) == '!' {
         o.at += 1;
         mode.* = 2;
-    } else if asm_x86::peek(&o) == ',' {
+    } else if asm_core::peek(&o) == ',' {
         o.at += 1;
         off.* = imm(&mut o);
         mode.* = 3;
     }
 }
 
-fn three(o: &mut asm_x86::A, op: u64) -> u64 {
+fn three(o: &mut asm_core::A, op: u64) -> u64 {
     d := need_reg(&mut o);
     comma(&mut o);
     n := need_reg(&mut o);
@@ -542,7 +542,7 @@ fn three(o: &mut asm_x86::A, op: u64) -> u64 {
 }
 
 // add/sub/adds/subs: `op` is 0 add, 1 adds, 2 sub, 3 subs.
-fn addsub(o: &mut asm_x86::A, op0: u64, cmp: bool) {
+fn addsub(o: &mut asm_core::A, op0: u64, cmp: bool) {
     mut op := op0;
     mut d := 31 + 64;
     if !cmp {
@@ -551,28 +551,28 @@ fn addsub(o: &mut asm_x86::A, op0: u64, cmp: bool) {
     }
     n := need_reg(&mut o);
     comma(&mut o);
-    asm_x86::skip(&mut o);
+    asm_core::skip(&mut o);
     if cmp {
         d = 31 + 32 * (1 + sf(n));
     }
-    c := asm_x86::peek(&o);
-    if (c == ':') || ((c == '#') && (asm_x86::peek1(&o) == ':')) {
+    c := asm_core::peek(&o);
+    if (c == ':') || ((c == '#') && (asm_core::peek1(&o) == ':')) {
         kind := modified(&mut o);
         mut w := 0x11000000 | (op << 29) | (sf(d) << 31) | (rn(n) << 5) | rn(d);
         if kind == fx_tprel_hi12() {
             w = w | (1 << 22);
         }
         a0 := o.at;
-        e := asm_x86::name_end(&mut o);
-        sym := asm_x86::symbol(&mut o, a0, e);
+        e := asm_core::name_end(&mut o);
+        sym := asm_core::symbol(&mut o, a0, e);
         o.at = e;
         mut add := 0;
-        asm_x86::skip(&mut o);
-        if asm_x86::peek(&o) == '+' {
+        asm_core::skip(&mut o);
+        if asm_core::peek(&o) == '+' {
             o.at += 1;
-            add = asm_x86::number(&mut o);
+            add = asm_core::number(&mut o);
         }
-        asm_x86::fixup(&mut o, sym, kind, add);
+        asm_core::fixup(&mut o, sym, kind, add);
         word(&mut o, w);
         return;
     }
@@ -589,7 +589,7 @@ fn addsub(o: &mut asm_x86::A, op0: u64, cmp: bool) {
             sh = 12;
         }
         if v > 4095 {
-            asm_x86::fail(&mut o, "an add/sub immediate out of range");
+            asm_core::fail(&mut o, "an add/sub immediate out of range");
             return;
         }
         mut s := 0;
@@ -641,7 +641,7 @@ fn addsub(o: &mut asm_x86::A, op0: u64, cmp: bool) {
 }
 
 // Logical shifted register / immediate: opc 0 and, 1 orr, 2 eor, 3 ands.
-fn logical(o: &mut asm_x86::A, opc: u64, tst: bool) {
+fn logical(o: &mut asm_core::A, opc: u64, tst: bool) {
     mut d := 0;
     if !tst {
         d = need_reg(&mut o);
@@ -652,8 +652,8 @@ fn logical(o: &mut asm_x86::A, opc: u64, tst: bool) {
     if tst {
         d = 31 + 32 * (1 + sf(n));
     }
-    asm_x86::skip(&mut o);
-    if asm_x86::peek(&o) == '#' {
+    asm_core::skip(&mut o);
+    if asm_core::peek(&o) == '#' {
         v := imm(&mut o);
         mut size := 32;
         if sf(d) != 0 {
@@ -661,7 +661,7 @@ fn logical(o: &mut asm_x86::A, opc: u64, tst: bool) {
         }
         b := bitmask(v, size);
         if (b >> 63) != 0 {
-            asm_x86::fail(&mut o, "not a logical immediate");
+            asm_core::fail(&mut o, "not a logical immediate");
             return;
         }
         word(&mut o, 0x12000000 | (opc << 29) | (sf(d) << 31) | (b << 10) | (rn(n) << 5) | rn(d));
@@ -681,7 +681,7 @@ fn logical(o: &mut asm_x86::A, opc: u64, tst: bool) {
     );
 }
 
-fn movw(o: &mut asm_x86::A, opc: u64) {
+fn movw(o: &mut asm_core::A, opc: u64) {
     d := need_reg(&mut o);
     comma(&mut o);
     v := imm(&mut o);
@@ -692,11 +692,11 @@ fn movw(o: &mut asm_x86::A, opc: u64) {
     );
 }
 
-fn mov(o: &mut asm_x86::A) {
+fn mov(o: &mut asm_core::A) {
     d := need_reg(&mut o);
     comma(&mut o);
-    asm_x86::skip(&mut o);
-    if asm_x86::peek(&o) == '#' {
+    asm_core::skip(&mut o);
+    if asm_core::peek(&o) == '#' {
         v := imm(&mut o);
         mut mask: u64 = 0xffffffffffffffff;
         if sf(d) == 0 {
@@ -742,7 +742,7 @@ fn mov(o: &mut asm_x86::A) {
         }
         b := bitmask(v, size);
         if (b >> 63) != 0 {
-            asm_x86::fail(&mut o, "a mov immediate that needs more than one instruction");
+            asm_core::fail(&mut o, "a mov immediate that needs more than one instruction");
             return;
         }
         word(&mut o, 0x32000000 | (sf(d) << 31) | (b << 10) | (31 << 5) | rn(d));
@@ -751,7 +751,7 @@ fn mov(o: &mut asm_x86::A) {
     m := need_reg(&mut o);
     k := m >> 5;
     if (k == 4) || (k == 5) || ((d >> 5) == 4) || ((d >> 5) == 5) {
-        asm_x86::fail(&mut o, "mov between float registers: use fmov");
+        asm_core::fail(&mut o, "mov between float registers: use fmov");
         return;
     }
     if ((d >> 5) == 3) || (k == 3) {
@@ -762,7 +762,7 @@ fn mov(o: &mut asm_x86::A) {
 }
 
 // Loads and stores of a general register: size 3 (x), 2 (w), 0 (byte); load 1 or 0.
-fn ldst(o: &mut asm_x86::A, size0: u64, load0: u64) {
+fn ldst(o: &mut asm_core::A, size0: u64, load0: u64) {
     // load0: 0 store, 1 load, 2 load sign-extended (to 64 bits for an x register, 32 for w).
     mut load := load0;
     t := need_reg(&mut o);
@@ -837,7 +837,7 @@ fn ldst(o: &mut asm_x86::A, size0: u64, load0: u64) {
     );
 }
 
-fn pair(o: &mut asm_x86::A, load: u64) {
+fn pair(o: &mut asm_core::A, load: u64) {
     t1 := need_reg(&mut o);
     comma(&mut o);
     t2 := need_reg(&mut o);
@@ -899,8 +899,8 @@ fn pair(o: &mut asm_x86::A, load: u64) {
     );
 }
 
-fn simple(o: &asm_x86::A, a0: u64, e: u64, w: &[u8]) -> bool {
-    return asm_x86::at_src(&o, a0, e, w);
+fn simple(o: &asm_core::A, a0: u64, e: u64, w: &[u8]) -> bool {
+    return asm_core::at_src(&o, a0, e, w);
 }
 
 // Float data processing: `ty` 1 for d, 0 for s registers.
@@ -917,8 +917,8 @@ fn fty(r: u64) -> u64 {
 // operand is `vN.T[K]`. vector_operand returns 1 + N + 32 * code, the code holding the size
 // (0 b, 1 h, 2 s, 3 d) in bits 0-1, Q in bit 2, bit 3 for an element and its index from bit 8, and
 // bit 4 always (so a vector operand is never 0).
-fn vector_operand(o: &mut asm_x86::A) -> u64 {
-    asm_x86::skip(&mut o);
+fn vector_operand(o: &mut asm_core::A) -> u64 {
+    asm_core::skip(&mut o);
     a0 := o.at;
     if (a0 >= o.le) || (o.src[a0] != 'v') {
         return 0;
@@ -981,10 +981,10 @@ fn vector_operand(o: &mut asm_x86::A) -> u64 {
     o.at = i;
     return 1 + n + 32 * (16 | q | size);
 }
-fn need_vector(o: &mut asm_x86::A) -> u64 {
+fn need_vector(o: &mut asm_core::A) -> u64 {
     v := vector_operand(&mut o);
     if v == 0 {
-        asm_x86::fail(&mut o, "expected a vector register");
+        asm_core::fail(&mut o, "expected a vector register");
     }
     return v;
 }
@@ -1001,7 +1001,7 @@ fn vsize(v: u64) -> u64 {
     return varr(v) & 3;
 }
 // Whether the operand after the mnemonic is a vector register (the vector form of add, fadd, ...).
-fn vector_next(o: &mut asm_x86::A) -> bool {
+fn vector_next(o: &mut asm_core::A) -> bool {
     at := o.at;
     v := vector_operand(&mut o);
     o.at = at;
@@ -1009,7 +1009,7 @@ fn vector_next(o: &mut asm_x86::A) -> bool {
 }
 // `op Vd.T, Vn.T, Vm.T`. `kind`: 0 the size in bits 22-23 (integers), 1 the float sz bit 22 (4s 0,
 // 2d 1), 2 no size field (bitwise).
-fn vector_three(o: &mut asm_x86::A, base: u64, kind: u64) {
+fn vector_three(o: &mut asm_core::A, base: u64, kind: u64) {
     d := need_vector(&mut o);
     comma(&mut o);
     n := need_vector(&mut o);
@@ -1024,7 +1024,7 @@ fn vector_three(o: &mut asm_x86::A, base: u64, kind: u64) {
     word(&mut o, base | (vq(d) << 30) | sz | (vn(m) << 16) | (vn(n) << 5) | vn(d));
 }
 // `op Vd.T, Vn.T`, or with kind 3 an across-lanes result in a scalar register (`umaxv b0, v1.16b`).
-fn vector_two(o: &mut asm_x86::A, base: u64, kind: u64) {
+fn vector_two(o: &mut asm_core::A, base: u64, kind: u64) {
     mut dn := 0;
     if kind == 3 {
         r := need_reg(&mut o);
@@ -1045,7 +1045,7 @@ fn vector_two(o: &mut asm_x86::A, base: u64, kind: u64) {
 }
 // The vector instructions the native SIMD lowering writes, when the first operand is a vector
 // register; false otherwise (the scalar instruction of the same name encodes the line).
-fn vector_instruction(o: &mut asm_x86::A, a0: u64, e: u64) -> bool {
+fn vector_instruction(o: &mut asm_core::A, a0: u64, e: u64) -> bool {
     if !vector_next(&mut o) {
         return false;
     }
@@ -1112,7 +1112,7 @@ fn vector_instruction(o: &mut asm_x86::A, a0: u64, e: u64) -> bool {
     return false;
 }
 // The forms with a scalar first operand: `umaxv`/`uminv`, scalar `faddp`, `umov` from an element.
-fn vector_scalar_instruction(o: &mut asm_x86::A, a0: u64, e: u64) -> bool {
+fn vector_scalar_instruction(o: &mut asm_core::A, a0: u64, e: u64) -> bool {
     if simple(&o, a0, e, "umaxv") {
         vector_two(&mut o, 0x2e30a800, 3);
         return true;
@@ -1147,7 +1147,7 @@ fn vector_scalar_instruction(o: &mut asm_x86::A, a0: u64, e: u64) -> bool {
     return false;
 }
 
-pub fn instruction(o: &mut asm_x86::A, a0: u64, e: u64) {
+pub fn instruction(o: &mut asm_core::A, a0: u64, e: u64) {
     o.at = e;
     if vector_instruction(&mut o, a0, e) || vector_scalar_instruction(&mut o, a0, e) {
         return;
@@ -1209,18 +1209,18 @@ pub fn instruction(o: &mut asm_x86::A, a0: u64, e: u64) {
     } else if simple(&o, a0, e, "ldxr") {
         t := need_reg(&mut o);
         comma(&mut o);
-        asm_x86::expect(&mut o, '[');
+        asm_core::expect(&mut o, '[');
         n := need_reg(&mut o);
-        asm_x86::expect(&mut o, ']');
+        asm_core::expect(&mut o, ']');
         word(&mut o, 0x885f7c00 | (sf(t) << 30) | (rn(n) << 5) | rn(t));
     } else if simple(&o, a0, e, "stxr") {
         st := need_reg(&mut o);
         comma(&mut o);
         t := need_reg(&mut o);
         comma(&mut o);
-        asm_x86::expect(&mut o, '[');
+        asm_core::expect(&mut o, '[');
         n := need_reg(&mut o);
-        asm_x86::expect(&mut o, ']');
+        asm_core::expect(&mut o, ']');
         word(&mut o, 0x88007c00 | (sf(t) << 30) | (rn(st) << 16) | (rn(n) << 5) | rn(t));
     } else if simple(&o, a0, e, "ldp") {
         pair(&mut o, 1);
@@ -1260,9 +1260,9 @@ pub fn instruction(o: &mut asm_x86::A, a0: u64, e: u64) {
         comma(&mut o);
         mm := need_reg(&mut o);
         comma(&mut o);
-        asm_x86::skip(&mut o);
+        asm_core::skip(&mut o);
         c0 := o.at;
-        ce := asm_x86::name_end(&mut o);
+        ce := asm_core::name_end(&mut o);
         o.at = ce;
         cc := cond(&mut o, c0, ce);
         word(
@@ -1274,9 +1274,9 @@ pub fn instruction(o: &mut asm_x86::A, a0: u64, e: u64) {
     } else if simple(&o, a0, e, "cset") {
         d := need_reg(&mut o);
         comma(&mut o);
-        asm_x86::skip(&mut o);
+        asm_core::skip(&mut o);
         c0 := o.at;
-        ce := asm_x86::name_end(&mut o);
+        ce := asm_core::name_end(&mut o);
         o.at = ce;
         cc := cond(&mut o, c0, ce);
         word(&mut o, 0x1a9f07e0 | (sf(d) << 31) | ((cc ^ 1) << 12) | rn(d));
@@ -1309,8 +1309,8 @@ pub fn instruction(o: &mut asm_x86::A, a0: u64, e: u64) {
         comma(&mut o);
         n := need_reg(&mut o);
         comma(&mut o);
-        asm_x86::skip(&mut o);
-        if asm_x86::peek(&o) == '#' {
+        asm_core::skip(&mut o);
+        if asm_core::peek(&o) == '#' {
             s := imm(&mut o);
             mut bits := 32;
             if sf(d) != 0 {
@@ -1423,9 +1423,9 @@ pub fn instruction(o: &mut asm_x86::A, a0: u64, e: u64) {
         || simple(&o, a0, e, "ldaxr") {
         t := need_reg(&mut o);
         comma(&mut o);
-        asm_x86::expect(&mut o, '[');
+        asm_core::expect(&mut o, '[');
         n := need_reg(&mut o);
-        asm_x86::expect(&mut o, ']');
+        asm_core::expect(&mut o, ']');
         mut op := 0x88dffc00;
         if simple(&o, a0, e, "stlr") {
             op = 0x889ffc00;
@@ -1438,35 +1438,35 @@ pub fn instruction(o: &mut asm_x86::A, a0: u64, e: u64) {
         comma(&mut o);
         t := need_reg(&mut o);
         comma(&mut o);
-        asm_x86::expect(&mut o, '[');
+        asm_core::expect(&mut o, '[');
         n := need_reg(&mut o);
-        asm_x86::expect(&mut o, ']');
+        asm_core::expect(&mut o, ']');
         word(&mut o, 0x8800fc00 | (sf(t) << 30) | (rn(st) << 16) | (rn(n) << 5) | rn(t));
     } else if simple(&o, a0, e, "clrex") {
         word(&mut o, 0xd5033f5f);
     } else if simple(&o, a0, e, "dmb") {
-        asm_x86::skip(&mut o);
+        asm_core::skip(&mut o);
         b0 := o.at;
-        be := asm_x86::name_end(&mut o);
+        be := asm_core::name_end(&mut o);
         o.at = be;
-        if asm_x86::at_src(&o, b0, be, "ish") {
+        if asm_core::at_src(&o, b0, be, "ish") {
             word(&mut o, 0xd5033bbf);
-        } else if asm_x86::at_src(&o, b0, be, "ishld") {
+        } else if asm_core::at_src(&o, b0, be, "ishld") {
             word(&mut o, 0xd50339bf);
-        } else if asm_x86::at_src(&o, b0, be, "ishst") {
+        } else if asm_core::at_src(&o, b0, be, "ishst") {
             word(&mut o, 0xd5033abf);
         } else {
-            asm_x86::fail(&mut o, "unsupported barrier");
+            asm_core::fail(&mut o, "unsupported barrier");
         }
     } else if simple(&o, a0, e, "mrs") {
         t := need_reg(&mut o);
         comma(&mut o);
-        asm_x86::skip(&mut o);
-        o.at = asm_x86::name_end(&mut o);
+        asm_core::skip(&mut o);
+        o.at = asm_core::name_end(&mut o);
         word(&mut o, 0xd53bd040 | rn(t));
     } else if simple(&o, a0, e, "msr") {
-        asm_x86::skip(&mut o);
-        o.at = asm_x86::name_end(&mut o);
+        asm_core::skip(&mut o);
+        o.at = asm_core::name_end(&mut o);
         comma(&mut o);
         t := need_reg(&mut o);
         word(&mut o, 0xd51bd040 | rn(t));
@@ -1474,8 +1474,8 @@ pub fn instruction(o: &mut asm_x86::A, a0: u64, e: u64) {
         // `movi dN,#0` only: a floating-point register cleared (machine.grl lowers `xorps` so).
         d := need_reg(&mut o);
         comma(&mut o);
-        asm_x86::expect(&mut o, '#');
-        asm_x86::expect(&mut o, '0');
+        asm_core::expect(&mut o, '#');
+        asm_core::expect(&mut o, '0');
         word(&mut o, 0x2f00e400 | rn(d));
     } else if simple(&o, a0, e, "fmov") {
         d := need_reg(&mut o);
@@ -1557,6 +1557,6 @@ pub fn instruction(o: &mut asm_x86::A, a0: u64, e: u64) {
         }
         word(&mut o, op | (sf(d) << 31) | (fty(n) << 22) | (rn(n) << 5) | rn(d));
     } else {
-        asm_x86::fail(&mut o, "unsupported instruction");
+        asm_core::fail(&mut o, "unsupported instruction");
     }
 }

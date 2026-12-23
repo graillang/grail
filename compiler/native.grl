@@ -16,7 +16,7 @@ use ownership;
 use machine;
 use optimize;
 use llvm;
-use cli;
+use asm_core;
 use asm_x86;
 use interp;
 
@@ -1841,10 +1841,10 @@ struct C {
     reg_types: []u64,
     // The bodies applied from units, for the optimiser (ir::Known).
     known: ir::Known,
-    // The stream's instruction records (asm_x86::Rec), when the optimiser hands them over beside
+    // The stream's instruction records (asm_core::Rec), when the optimiser hands them over beside
     // its text (docs/design/in-memory-ir.md, S3): the x86-64 ELF object is encoded from them.
     // Empty: the text is assembled as it is.
-    recs: asm_x86::Rec,
+    recs: asm_core::Rec,
     // The module's body record (dr_load, dr_fast): what the last run of this module applied for each
     // body, so a body whose text did not move is applied again before its signature is read. `dr`
     // is the record read at the start of the bodies pass, `dw` the one this run writes.
@@ -2629,7 +2629,7 @@ fn assemble_object(c: &mut C, image: &[u8]) -> asm_x86::Result {
     // more than encoding it as it is read (syn4000: +9.5% cold, +38% after an edit).
     // GRAIL_ASM_BY_RECORDS=1 takes the rows the text reads as, so the record path (and its units)
     // can be checked on any build before the optimiser hands its own over.
-    mut rows := types::replace(&mut c.recs, asm_x86::rec_new());
+    mut rows := types::replace(&mut c.recs, asm_core::rec_new());
     if (rows.mn.len() == 0) && (host::env("GRAIL_ASM_BY_RECORDS").len() != 0) {
         rows = asm_x86::records_of(0, copy_bytes(image));
     }
@@ -13533,11 +13533,11 @@ fn diag_record_sev(
 ) {
     mut out := []u8();
     push_bytes(&mut out, "{\"version\":1,\"event\":\"diagnostic\",\"severity\":\"");
-    cli::json_text(&mut out, severity);
+    json_text(&mut out, severity);
     push_bytes(&mut out, "\",\"file\":\"");
-    cli::json_text(&mut out, path);
+    json_text(&mut out, path);
     push_bytes(&mut out, "\",\"source\":\"");
-    push_bytes(&mut out, cli::store_hash(diag_source(&c)));
+    push_bytes(&mut out, store_hash(diag_source(&c)));
     push_bytes(&mut out, "\",\"line\":");
     decimal(&mut out, here.line);
     push_bytes(&mut out, ",\"col\":");
@@ -13547,9 +13547,9 @@ fn diag_record_sev(
     push_bytes(&mut out, ",\"col_end\":");
     decimal(&mut out, here.column + span);
     push_bytes(&mut out, ",\"code\":\"");
-    cli::json_text(&mut out, code);
+    json_text(&mut out, code);
     push_bytes(&mut out, "\",\"message\":\"");
-    cli::json_text(&mut out, msg);
+    json_text(&mut out, msg);
     start := here.begin + here.column - 1;
     push_bytes(&mut out, "\",\"start\":");
     decimal(&mut out, start);
@@ -13566,19 +13566,19 @@ fn diag_record_sev(
         push_bytes(&mut out, ",\"end\":");
         decimal(&mut out, diag_offset(&c) + c.toks[at].end);
         push_bytes(&mut out, ",\"label\":\"");
-        cli::json_text(&mut out, labels[i].text);
+        json_text(&mut out, labels[i].text);
         push_bytes(&mut out, "\"}");
     }
     push_bytes(&mut out, "],\"help\":[");
     for i in helps.len() {
         if i != 0 { out.push(44); }
         out.push(34);
-        cli::json_text(&mut out, helps[i]);
+        json_text(&mut out, helps[i]);
         out.push(34);
     }
     push_bytes(&mut out, "],\"rendered\":\"");
     rendered := copy_bytes(c.out);
-    cli::json_text(&mut out, rendered);
+    json_text(&mut out, rendered);
     push_bytes(&mut out, "\"}\n");
     mut text := []u8();
     if host::exists(c.diag_json) != 0 {
@@ -38450,7 +38450,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         reg_blobs: copy_names(&s.reg_blobs),
         reg_types: copy_numbers(&s.reg_types),
         known: ir::no_known(),
-        recs: asm_x86::rec_new(),
+        recs: asm_core::rec_new(),
         dr_on: 0,
         dr_at: s.dr_at,
         dr_file: []u64(),
@@ -54992,7 +54992,7 @@ fn fx_published_line(c: &mut C, f: u64, label: &[u8], s: &FxSummary) -> []u8 {
 // JSON escaping around one string value.
 fn fx_json_str(out: &mut []u8, text: &[u8]) {
     out.push(34);
-    cli::json_text(&mut out, text);
+    json_text(&mut out, text);
     out.push(34);
     return;
 }
@@ -60429,7 +60429,7 @@ fn snapshot_embed(c: &mut C, rel: &[u8]) -> u64 {
     }
     if c.par_thr_ro != 0 { ct_refuse(&mut c); }
     idx := c.embed_paths.len();
-    if Some(bytes) := cli::frozen_embed(path) {
+    if Some(bytes) := frozen_embed(path) {
         digest := iface_digest(bytes);
         c.embed_hashes.push(digest);
         c.embed_data.push(bytes);
@@ -112089,7 +112089,118 @@ fn interpret(c: &mut C, count: u64) -> u64 {
     }
     return interp::run(tabled, files, args, env);
 }
-pub fn main() -> u64 {
+// Moved from cli.grl to break the native <-> cli import cycle (B0.1).
+fn json_scalar_width(text: &[u8], i: u64) -> u64 {
+    first := text[i];
+    if (first < 194) || (244 < first) { return 0; }
+    width := 2 + (first >= 224).u64() + (first >= 240).u64();
+    if text.len() - i < width { return 0; }
+    for k in width - 1 {
+        ch := text[i + k + 1];
+        if (ch < 128) || (191 < ch) { return 0; }
+    }
+    second := text[i + 1];
+    if ((first == 224) && (second < 160)) || ((first == 237) && (159 < second))
+        || ((first == 240) && (second < 144)) || ((first == 244) && (143 < second)) {
+        return 0;
+    }
+    return width;
+}
+fn json_hex_digit(n: u64) -> u8 {
+    if n < 10 {
+        return 48 + n.u8();
+    }
+    return 87 + n.u8();
+}
+pub fn json_text(out: &mut []u8, text: &[u8]) {
+    mut i := 0;
+    while i < text.len() {
+        ch := text[i];
+        if ch >= 128 {
+            width := json_scalar_width(text, i);
+            if width == 0 {
+                out.push(92);
+                out.push(92);
+                out.push(120);
+                out.push(json_hex_digit(ch.u64() / 16));
+                out.push(json_hex_digit(ch.u64() % 16));
+                i += 1;
+            } else {
+                for k in width { out.push(text[i + k]); }
+                i += width;
+            }
+            continue;
+        }
+        if (ch == 34) || (ch == 92) {
+            out.push(92);
+            out.push(ch);
+        } else {
+            if ch == 10 {
+                out.push(92);
+                out.push(110);
+            } else {
+                if ch == 9 {
+                    out.push(92);
+                    out.push(116);
+                } else {
+                    if ch == 13 {
+                        out.push(92);
+                        out.push(114);
+                    } else {
+                        if ch < 32 {
+                            out.push(92);
+                            out.push(117);
+                            out.push(48);
+                            out.push(48);
+                            out.push(json_hex_digit(ch.u64() / 16));
+                            out.push(json_hex_digit(ch.u64() % 16));
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return;
+}
+fn embed_path_join(dir: &[u8], name: &[u8]) -> []u8 {
+    if (dir.len() == 0) || same(dir, ".") {
+        return copy_bytes(name);
+    }
+    mut out := copy_bytes(dir);
+    last := dir[dir.len() - 1];
+    if (last != 47) && (last != 92) {
+        out.push(47);
+    }
+    push_bytes(&mut out, name);
+    return out;
+}
+pub fn store_hash(data: &[u8]) -> []u8 {
+    raw := fast_hash(data);
+    mut out := []u8();
+    for i in raw.len() {
+        out.push(json_hex_digit(raw[i].u64() >> 4));
+        out.push(json_hex_digit(raw[i].u64() & 15));
+    }
+    return out;
+}
+pub fn frozen_embed(path: &[u8]) -> ([]u8)? {
+    root := host::env("GRAIL_EMBED_ROOT");
+    if root.len() != 0 {
+        frozen := embed_path_join(root, iface_digest(path));
+        if host::exists(frozen) == 0 {
+            return None;
+        }
+        return Some(host::read_file(frozen));
+    }
+    if host::exists(path) == 0 {
+        return None;
+    }
+    return Some(host::read_file(path));
+}
+pub fn run_compiler() -> u64 {
     mut c := C {
         src: []u8(),
         toks: []lexer::Token(),
@@ -112844,7 +112955,7 @@ pub fn main() -> u64 {
         reg_blobs: [][]u8(),
         reg_types: []u64(),
         known: ir::no_known(),
-        recs: asm_x86::rec_new(),
+        recs: asm_core::rec_new(),
         dr_on: 0,
         dr_at: 0,
         dr_file: []u64(),
@@ -113042,12 +113153,6 @@ pub fn main() -> u64 {
     mut report_json := false;
     mut report_selector := []u8();
     mut offset := 0;
-    if 1 < argc {
-        first := host::arg(1);
-        if cli::is_command(first) {
-            return cli::run();
-        }
-    }
     while offset + 1 < argc {
         option := host::arg(offset + 1);
         if same(option, "--show-derives") {

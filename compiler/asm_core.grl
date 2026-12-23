@@ -1,0 +1,669 @@
+module asm_core;
+use types;
+
+// Shared internal assembler state, scanner, symbol table, and fixup recording
+// extracted from asm_x86.grl so asm_x86, asm_a64, and asm_rv64 form an acyclic DAG.
+pub const ABS: u64 = 0xfff1;
+pub const FX_A64_TPREL_HI12: u64 = 25;
+pub const FX_A64_TPREL_LO12: u64 = 26;
+
+pub struct Rec {
+    pub mn: []u64,
+    pub pre: []u64,
+    pub k0: []u64,
+    pub k1: []u64,
+    pub k2: []u64,
+    pub r0: []u64,
+    pub r1: []u64,
+    pub r2: []u64,
+    pub base: []u64,
+    pub index: []u64,
+    pub scale: []u64,
+    pub seg: []u64,
+    pub rip: []u64,
+    pub dhas: []u64,
+    pub dsym: []u64,
+    pub dlen: []u64,
+    pub dneg: []u64,
+    pub ddiv: []u64,
+    pub dadd: []u64,
+    pub dmod: []u64,
+    pub isym: []u64,
+    pub ilen: []u64,
+    pub ineg: []u64,
+    pub idiv: []u64,
+    pub iadd: []u64,
+    pub ls: []u64,
+    pub le: []u64,
+    // The symbol names the rows name, and the text rows' lines (each ending in a newline).
+    pub pool: []u8,
+    pub text: []u8
+}
+
+pub fn rec_new() -> Rec {
+    return Rec {
+        mn: []u64(),
+        pre: []u64(),
+        k0: []u64(),
+        k1: []u64(),
+        k2: []u64(),
+        r0: []u64(),
+        r1: []u64(),
+        r2: []u64(),
+        base: []u64(),
+        index: []u64(),
+        scale: []u64(),
+        seg: []u64(),
+        rip: []u64(),
+        dhas: []u64(),
+        dsym: []u64(),
+        dlen: []u64(),
+        dneg: []u64(),
+        ddiv: []u64(),
+        dadd: []u64(),
+        dmod: []u64(),
+        isym: []u64(),
+        ilen: []u64(),
+        ineg: []u64(),
+        idiv: []u64(),
+        iadd: []u64(),
+        ls: []u64(),
+        le: []u64(),
+        pool: []u8(),
+        text: []u8()
+    };
+}
+
+pub struct A {
+    // 0 x86-64, 1 AArch64, 2 RISC-V 64.
+    pub target: u64,
+    // 1 for a Windows (COFF) object: x86-64 code, COFF sections, symbols and relocations.
+    pub coff: u64,
+    // 1 for a macOS (Mach-O) object: sections named SEGMENT,SECTION, `L` temporaries, a section
+    // start symbol (ltmpN) per section, `.build_version`'s minimum OS version.
+    pub macho: u64,
+    pub macho_minos: u64,
+    // Mach-O compact unwind: the open frame's state (`cfi_open`, its CFA register - 31 sp, 29 fp -
+    // and offset, the saved registers and their CFA offsets) and, per closed frame, its start and
+    // end labels and encoding.
+    pub cfi_open: u64,
+    pub cfi_reg: u64,
+    pub cfi_off: u64,
+    pub cfi_saved: []u64,
+    pub cfi_at: []u64,
+    pub cfi_start_sym: u64,
+    pub cu_start: []u64,
+    pub cu_end: []u64,
+    pub cu_enc: []u64,
+    // `.def NAME` ... `.endef`: the symbol being described (index + 1), and each symbol's COFF
+    // storage class (0: from its binding) and type.
+    pub def_sym: u64,
+    // Windows unwind (`.seh_*`): per function its symbol, start, prologue end and end (text
+    // positions with the item counts before them), the frame register and offset, and its codes
+    // (offset in the prologue, operation, info, extra slot value, extra slots), plus .xdata.
+    pub seh_sym: []u64,
+    pub seh_pos: []u64,
+    pub seh_k: []u64,
+    pub seh_pro_pos: []u64,
+    pub seh_pro_k: []u64,
+    pub seh_end_pos: []u64,
+    pub seh_end_k: []u64,
+    pub seh_frame: []u64,
+    pub seh_first: []u64,
+    pub sc_pos: []u64,
+    pub sc_k: []u64,
+    pub sc_op: []u64,
+    pub sc_info: []u64,
+    pub sc_extra: []u64,
+    pub sc_slots: []u64,
+    pub xdata_sec: u64,
+    // CodeView: `.cv_file` names by number, the `.cv_loc` waiting for an instruction, and the rows
+    // (function, file, line, column, and a label at the instruction).
+    pub cv_name: [][]u8,
+    pub cv_pending: u64,
+    pub cv_func: u64,
+    pub cv_file: u64,
+    pub cv_line: u64,
+    pub cv_col: u64,
+    pub cvr_func: []u64,
+    pub cvr_file: []u64,
+    pub cvr_line: []u64,
+    pub cvr_col: []u64,
+    pub cvr_sym: []u64,
+    pub sym_class: []u64,
+    pub sym_ctype: []u64,
+    // RISC-V: how many `.Lpcrel_hiN` labels `lla` has made, the current section's mapping state
+    // (`map_state` holds the others' as LLVM's RISC-V streamer files them), and whether the
+    // switch under way is a `.popsection`.
+    pub pcrel_count: u64,
+    pub map_live: u64,
+    pub map_pop: u64,
+    // AArch64 mapping symbols: what each section last held ($x code, $d data; 0 nothing yet).
+    pub map_state: []u64,
+    // Numeric labels (`1:`, `1f`, `1b`): how many of each digit string were defined.
+    pub num_names: [][]u8,
+    pub num_count: []u64,
+    // The text, and which bytes may be part of a name.
+    pub src: []u8,
+    pub nc: []u8,
+    pub nh: u64,
+    pub nh_a: u64,
+    pub nh_e: u64,
+    // Mnemonics, directives and registers: FNV hash of the name to an id.
+    pub nt_hash: []u64,
+    pub nt_id: []u64,
+    // Symbols, and their table.
+    pub sym_name: [][]u8,
+    pub sym_hash: []u64,
+    pub sym_sec: []u64,
+    pub sym_pos: []u64,
+    pub sym_k: []u64,
+    pub sym_bind: []u64,
+    // ELF visibility (`.hidden` 2, `.protected` 3, `.internal` 1).
+    pub sym_vis: []u64,
+    // `.comm` sizes, and `.size NAME, .-NAME` - the symbol, and the label marking its end (the
+    // `.` at the directive), resolved after layout.
+    pub sym_size: []u64,
+    pub sz_sym: []u64,
+    pub sz_end: []u64,
+    pub sym_type: []u64,
+    pub sym_ref: []u64,
+    pub st_id: []u64,
+    pub st_count: u64,
+    // Sections. The current one's bytes live in `buf` while it is current.
+    pub sec_name: [][]u8,
+    pub sec_type: []u64,
+    pub sec_flags: []u64,
+    pub sec_align: []u64,
+    pub sec_data: [][]u8,
+    pub sec_size: []u64,
+    pub sec_sym: []u64,
+    pub sec_entsize: []u64,
+    pub cur: u64,
+    // The section before the last change, for `.previous`.
+    pub prev_sec: u64,
+    pub nobits: u64,
+    pub buf: []u8,
+    pub stack: []u64,
+    pub fx_sec: []u64,
+    pub fx_pos: []u64,
+    pub fx_k: []u64,
+    pub fx_kind: []u64,
+    pub fx_sym: []u64,
+    pub fx_add: []u64,
+    pub pt_sec: []u64,
+    pub pt_pos: []u64,
+    pub pt_width: []u64,
+    pub pt_sym: []u64,
+    pub pt_neg: []u64,
+    pub pt_div: []u64,
+    pub pt_add: []u64,
+    pub it_pos: []u64,
+    pub it_kind: []u64,
+    pub it_a: []u64,
+    pub it_b: []u64,
+    pub it_sym: []u64,
+    pub it_size: []u64,
+    pub it_neg: []u64,
+    pub it_div: []u64,
+    pub it_add: []u64,
+    // The line being read: its end, and a cursor.
+    pub at: u64,
+    pub le: u64,
+    pub line: u64,
+    // Where the line being read starts, so an error can quote it.
+    pub ls: u64,
+    // The last expression read: an optional symbol (index + 1) with a sign and a divisor, a
+    // constant, and a modifier (1: @tpoff).
+    pub ex_sym: u64,
+    pub ex_neg: u64,
+    pub ex_div: u64,
+    pub ex_add: u64,
+    pub ex_mod: u64,
+    // The operands of the instruction being read. Kinds: 1 register, 2 immediate, 3 memory, 4 a
+    // bare symbol (a call or jump target), 5 `*%reg`. A register is its number plus 32 times its
+    // class (1 byte, 2 word, 4 dword, 8 qword, 16 xmm).
+    pub nops: u64,
+    pub ok: []u64,
+    pub oreg: []u64,
+    pub m_base: u64,
+    pub m_index: u64,
+    pub m_scale: u64,
+    pub m_seg: u64,
+    pub m_rip: u64,
+    pub d_sym: u64,
+    pub d_neg: u64,
+    pub d_div: u64,
+    pub d_add: u64,
+    pub d_mod: u64,
+    pub d_has: u64,
+    pub im_sym: u64,
+    pub im_neg: u64,
+    pub im_div: u64,
+    pub im_add: u64,
+    // Lines seen before, with the bytes they encoded to: a line that names no symbol encodes the
+    // same wherever it stands, and the compiler writes the same few tens of thousands of such lines
+    // over and over. Open addressing on the line's hash; `lc_out` is where its bytes are in
+    // `lc_pool`.
+    pub lc_hash: []u64,
+    pub lc_hash2: []u64,
+    pub lc_len: []u64,
+    pub lc_out: []u64,
+    pub lc_olen: []u64,
+    pub lc_code: []u64,
+    pub lc_count: u64,
+    pub lc_pool: []u8,
+    // Line information (`.file`, `.loc`): the file table by number, the `.loc` waiting for the next
+    // instruction, and the rows - each at a text position (with the item count before it, like a
+    // label) - that .debug_line is written from after layout.
+    pub fl_name: [][]u8,
+    pub files_seen: u64,
+    pub loc_pending: u64,
+    pub loc_file: u64,
+    pub loc_line: u64,
+    pub loc_col: u64,
+    pub ln_pos: []u64,
+    pub ln_k: []u64,
+    pub ln_file: []u64,
+    pub ln_line: []u64,
+    pub ln_col: []u64,
+    // The second symbol of a difference (`A-B`), index + 1.
+    pub ex_sym2: u64,
+    pub fx_sym2: []u64,
+    pub fx_width: []u64,
+    // How many `atom.` lines this chunk expanded: each expansion's labels get a prefix of the
+    // chunk's hash and that count, so they are the same wherever the chunk is assembled.
+    pub atoms: u64,
+    // Function units (stage 4 S5): the symbols each chunk defines and changes, the chunk being
+    // read, and the units of the last build (`units_in`, by text hash) and of this one.
+    pub def_log: []u64,
+    pub attr_log: []u64,
+    // Every symbol a chunk names, in the order it first names it (`sym_seen` is the chunk serial
+    // that last logged it), so a replay creates them in the order a reading would.
+    pub mention_log: []u64,
+    pub sym_seen: []u64,
+    pub sym_slot: []u64,
+    pub chunk_serial: u64,
+    pub ck_nsym: u64,
+    pub ck_mention: u64,
+    pub chunk_end: u64,
+    pub ex_h1: u64,
+    pub ex_h2: u64,
+    pub chunk_on: u64,
+    pub chunk_ok: u64,
+    pub chunk_at: u64,
+    pub chunk_h1: u64,
+    pub chunk_h2: u64,
+    pub ck_nsec: u64,
+    pub ck_len: []u64,
+    pub ck_fx: u64,
+    pub ck_pt: u64,
+    pub ck_it: u64,
+    pub ck_ln: u64,
+    pub ck_sz: u64,
+    pub ck_def: u64,
+    pub ck_attr: u64,
+    pub units_in: []u8,
+    pub ui_h1: []u64,
+    pub ui_h2: []u64,
+    pub ui_len: []u64,
+    pub ui_at: []u64,
+    pub units_out: []u8,
+    pub units_on: u64,
+    pub replayed: u64,
+    pub encoded: u64,
+    // Instruction records (`Rec`): `capture` turns instruction lines into records (and every other
+    // line into a text row) instead of encoding them; the capture's prefix byte and label span.
+    pub capture: u64,
+    pub cap: Rec,
+    pub cap_pre: u64,
+    pub cap_instr: u64,
+    pub cap_label_a: u64,
+    pub cap_label_e: u64,
+    // Whether the line just read may be remembered: an instruction or numeric data, no label.
+    pub cacheable: u64,
+    pub err: []u8
+}
+
+pub fn fnv_src(o: &A, a0: u64, e: u64) -> u64 {
+    mut h: u64 = 0xcbf29ce484222325;
+    mut i := a0;
+    while i < e {
+        h = (h ^ o.src[i].u64()).wrap_mul(0x100000001b3);
+        i += 1;
+    }
+    return h;
+}
+
+pub fn at_src(o: &A, a0: u64, e: u64, w: &[u8]) -> bool {
+    if e - a0 != w.len() {
+        return false;
+    }
+    for i in w.len() {
+        if o.src[a0 + i] != w[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn num(out: &mut []u8, n: u64) {
+    if 9 < n {
+        num(&mut out, n / 10);
+    }
+    out.push(48 + n % 10);
+}
+
+pub fn fail(o: &mut A, what: &[u8]) {
+    if o.err.len() == 0 {
+        o.err.append("line ");
+        num(&mut o.err, o.line);
+        o.err.append(": ");
+        o.err.append(what);
+        o.err.append(": `");
+        a0 := o.ls;
+        e := o.le;
+        if (a0 <= e) && (e <= o.src.len()) {
+            o.err.append(o.src[a0..e]);
+        }
+        o.err.append("`");
+    }
+}
+
+pub fn same_name(o: &A, id: u64, a0: u64, e: u64) -> bool {
+    if o.sym_name[id].len() != e - a0 {
+        return false;
+    }
+    for i in e - a0 {
+        if o.sym_name[id][i] != o.src[a0 + i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn rehash(o: &mut A) {
+    size := o.st_id.len() * 2;
+    mut t := []u64[0; size];
+    mask := size - 1;
+    for id in o.sym_name.len() {
+        mut i := o.sym_hash[id] & mask;
+        while t[i] != 0 {
+            i = (i + 1) & mask;
+        }
+        t[i] = id + 1;
+    }
+    o.st_id = t;
+}
+
+pub fn new_symbol(o: &mut A, a0: u64, e: u64, h: u64) -> u64 {
+    id := o.sym_name.len();
+    mut n := []u8();
+    n.append(o.src[a0..e]);
+    o.sym_name.push(n);
+    o.sym_hash.push(h);
+    o.sym_sec.push(0);
+    o.sym_pos.push(0);
+    o.sym_k.push(0);
+    o.sym_bind.push(0);
+    o.sym_vis.push(0);
+    o.sym_class.push(0);
+    o.sym_ctype.push(0);
+    o.sym_size.push(0);
+    o.sym_type.push(0);
+    o.sym_ref.push(0);
+    o.sym_seen.push(0);
+    o.sym_slot.push(0);
+    return id;
+}
+
+pub fn symbol(o: &mut A, a0: u64, e: u64) -> u64 {
+    if (o.sym_name.len() + 1) * 2 > o.st_id.len() {
+        rehash(&mut o);
+    }
+    mut h := o.nh;
+    if (o.nh_a != a0) || (o.nh_e != e) {
+        h = fnv_src(&o, a0, e);
+    }
+    mask := o.st_id.len() - 1;
+    mut i := h & mask;
+    loop {
+        id := o.st_id[i];
+        if id == 0 {
+            break;
+        }
+        if (o.sym_hash[id - 1] == h) && same_name(&o, id - 1, a0, e) {
+            mention(&mut o, id - 1);
+            return id - 1;
+        }
+        i = (i + 1) & mask;
+    }
+    id := new_symbol(&mut o, a0, e, h);
+    o.st_id[i] = id + 1;
+    mention(&mut o, id);
+    return id;
+}
+
+pub fn pos(o: &A) -> u64 {
+    if o.nobits != 0 {
+        return o.sec_size[o.cur];
+    }
+    return o.buf.len();
+}
+
+pub fn skip(o: &mut A) {
+    mut i := o.at;
+    e := o.le;
+    while i < e {
+        c := o.src[i];
+        if (c != ' ') && (c != 9) {
+            break;
+        }
+        i += 1;
+    }
+    o.at = i;
+}
+
+pub fn peek(o: &A) -> u64 {
+    i := o.at;
+    if i < o.le {
+        return o.src[i].u64();
+    }
+    return 256;
+}
+
+pub fn peek1(o: &A) -> u64 {
+    i := o.at + 1;
+    if i < o.le {
+        return o.src[i].u64();
+    }
+    return 256;
+}
+
+pub fn name_end(o: &mut A) -> u64 {
+    mut i := o.at;
+    e := o.le;
+    mut h: u64 = 0xcbf29ce484222325;
+    while i < e {
+        c := o.src[i];
+        if o.nc[c.u64()] == 0 {
+            break;
+        }
+        h = (h ^ c.u64()).wrap_mul(0x100000001b3);
+        i += 1;
+    }
+    o.nh = h;
+    o.nh_a = o.at;
+    o.nh_e = i;
+    return i;
+}
+
+pub fn expect(o: &mut A, c: u64) {
+    skip(&mut o);
+    if (peek(&o) == c) {
+        o.at += 1;
+        return;
+    }
+    fail(&mut o, "unexpected text");
+}
+
+pub fn number(o: &mut A) -> u64 {
+    skip(&mut o);
+    mut neg := false;
+    if (peek(&o) == '-') {
+        neg = true;
+        o.at += 1;
+    }
+    mut v: u64 = 0;
+    start := o.at;
+    if (peek(&o) == '0') && ((peek1(&o) == 'x') || (peek1(&o) == 'X')) {
+        o.at += 2;
+        while o.at < o.le {
+            c := peek(&o);
+            if (c >= '0') && (c <= '9') {
+                v = v.wrap_mul(16).wrap_add(c - '0');
+            } else if (c >= 'a') && (c <= 'f') {
+                v = v.wrap_mul(16).wrap_add(c - 'a' + 10);
+            } else if (c >= 'A') && (c <= 'F') {
+                v = v.wrap_mul(16).wrap_add(c - 'A' + 10);
+            } else {
+                break;
+            }
+            o.at += 1;
+        }
+    } else {
+        mut i := o.at;
+        e := o.le;
+        while i < e {
+            c := o.src[i];
+            if (c < '0') || (c > '9') {
+                break;
+            }
+            v = v.wrap_mul(10).wrap_add(c.u64() - '0');
+            i += 1;
+        }
+        o.at = i;
+    }
+    if o.at == start {
+        fail(&mut o, "expected a number");
+    }
+    if neg {
+        return 0.wrap_sub(v);
+    }
+    return v;
+}
+
+pub fn emit_le(o: &mut A, v: u64, width: u64) {
+    for i in width {
+        o.buf.push((v >> (8 * i)) & 255);
+    }
+}
+
+pub fn mention(o: &mut A, sym: u64) {
+    if (o.chunk_on != 0) && (o.sym_seen[sym] != o.chunk_serial) {
+        o.sym_seen[sym] = o.chunk_serial;
+        o.sym_slot[sym] = o.mention_log.len() - o.ck_mention;
+        o.mention_log.push(sym);
+    }
+}
+
+pub fn note_attr(o: &mut A, sym: u64) {
+    if o.chunk_on != 0 {
+        o.attr_log.push(sym);
+    }
+}
+
+pub fn abs_section() -> u64 {
+    return ABS;
+}
+
+pub fn all_digits(o: &A, a0: u64, e: u64) -> bool {
+    if e <= a0 {
+        return false;
+    }
+    mut i := a0;
+    while i < e {
+        c := o.src[i];
+        if (c < '0') || (c > '9') {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn numeric_symbol(o: &mut A, digits: &[u8], n: u64) -> u64 {
+    mut name := ".Lnum.".bytes().to_vec();
+    if o.macho != 0 {
+        name = "Lnum.".bytes().to_vec();
+    }
+    name.append(digits);
+    name.push('.');
+    num(&mut name, n);
+    outer := types::replace(&mut o.src, name);
+    o.nh_a = 1;
+    o.nh_e = 0;
+    id := symbol(&mut o, 0, o.src.len());
+    o.src = outer;
+    o.nh_a = 1;
+    o.nh_e = 0;
+    return id;
+}
+
+pub fn numeric_slot(o: &mut A, a0: u64, e: u64) -> u64 {
+    for i in o.num_names.len() {
+        if at_src(&o, a0, e, o.num_names[i]) {
+            return i;
+        }
+    }
+    mut n := []u8();
+    n.append(o.src[a0..e]);
+    o.num_names.push(n);
+    o.num_count.push(0);
+    return o.num_names.len() - 1;
+}
+
+pub fn numeric_ref(o: &mut A, a0: u64, e: u64, forward: bool) -> u64 {
+    k := numeric_slot(&mut o, a0, e);
+    digits := o.num_names[k].clone();
+    mut n := o.num_count[k];
+    if forward {
+        n += 1;
+    }
+    return numeric_symbol(&mut o, digits, n);
+}
+
+pub fn fixup(o: &mut A, sym: u64, kind: u64, add: u64) {
+    o.fx_sec.push(o.cur);
+    o.fx_pos.push(o.buf.len());
+    o.fx_k.push(o.it_pos.len());
+    o.fx_kind.push(kind);
+    o.fx_sym.push(sym);
+    o.fx_sym2.push(0);
+    o.fx_width.push(4);
+    o.fx_add.push(add);
+    o.sym_ref[sym] = 1;
+    if (kind == FX_A64_TPREL_HI12) || (kind == FX_A64_TPREL_LO12) {
+        if o.sym_type[sym] == 0 {
+            o.sym_type[sym] = 6;
+            note_attr(&mut o, sym);
+        }
+    }
+}
+
+pub fn pcrel_label(o: &mut A) -> u64 {
+    mut name := ".Lpcrel_hi".bytes().to_vec();
+    num(&mut name, o.pcrel_count);
+    o.pcrel_count += 1;
+    outer := types::replace(&mut o.src, name);
+    o.nh_a = 1;
+    o.nh_e = 0;
+    id := symbol(&mut o, 0, o.src.len());
+    o.src = outer;
+    o.nh_a = 1;
+    o.nh_e = 0;
+    o.sym_sec[id] = o.cur + 1;
+    o.sym_pos[id] = pos(&o);
+    o.sym_k[id] = o.it_pos.len();
+    return id;
+}

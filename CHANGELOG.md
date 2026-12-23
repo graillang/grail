@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Blood Dialectic Tier 0 — B0.1 (acyclic compiler module graph & incremental dev builds):**
+  - Broke the two compiler import cycles (`native <-> cli` and `asm_x86 <-> asm_a64/asm_rv64`) by extracting shared assembler state and helpers (`Rec`, `A`, `ABS`, scanner/fixup routines) into `compiler/asm_core.grl`, moving `json_text`/`store_hash`/`frozen_embed` into `compiler/native.grl` (`module native;`, `pub fn run_compiler()`), and making `compiler/cli.grl` the entry module (`pub fn main()`).
+  - Updated `tools/native.mjs` to build the tree's compiler incrementally per module (`base build --module-root compiler --module-root lib -o ... compiler/cli.grl` with a seed-keyed `.work/native/inc-cache/`, keeping `GRAIL_WHOLE_COMPILER=1` as a fallback), cutting unchanged `grail check` over the compiler to `0.001 s` and 1-line `native.grl` edits to ~`1.07 s` check / `4.2 s` build (vs ~51 s whole-program), while keeping `interface-test.mjs` (35/35 interfaces, byte-identical assembly) and `test-selfhost.mjs` (stage 2 == stage 3) green.
+
 - **Prover (Phase 7 Wave 7.2C-2 + B0.5):**
   - Added clamped/finite float range tracking (`pv_float_eval` / `vfloat_eval`) across literals, `if x.is_finite()`, `if !x.is_finite() { return ...; }`, `x - x.floor()`, non-negative scaling, `(int_expr).f64()`, and `f64::clamp`, lowering proved float-to-integer conversions to branchless `rt_int_from_f64_ok` (native + LLVM) and eliding proved `f64::clamp` / linear call-site `requires` checks with full independent verification in `compiler/validate.grl`.
   - Made `math::exp`, `math::ln`, and float conversion/classification helpers in `compiler/runtime.grl` panic-free (`$no_panic`), and enabled constant-bound shift proofs for signed/narrow shifts (`int_binary`).
