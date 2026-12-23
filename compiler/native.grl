@@ -15581,39 +15581,57 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> []u8 {
             }
         }
     }
-    // `ROOT.F1[.F2...]`, `.len()`, and unsigned widening casts (`.u64()`/`.u32()`/`.u16()`),
-    // when the path is stable (pv_field_stable) or tracked by path kill rules (pv_field_tracked).
-    if (c.pv_pred_mode <= 1) && (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) != 40) {
+    // `ROOT.F1[.F2...]` (including indexed element field paths `ROOT[.F1...][idx].F2`), `.len()`,
+    // and unsigned widening casts (`.u64()`/`.u32()`/`.u16()`).
+    if (c.pv_pred_mode <= 1) && (((kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) != 40))
+        || ((kind_at(&mut c, at + 1) == 91) && ((kind_at(&mut c, at + 2) == 1) || (kind_at(&mut c, at + 2) == 2)) && (kind_at(&mut c, at + 3) == 93) && (kind_at(&mut c, at + 4) == 46) && (kind_at(&mut c, at + 5) == 1) && (kind_at(&mut c, at + 6) != 40))) {
         mut segs := [][]u8[t.clone()];
         mut cur := at + 1;
-        while (segs.len() < 7) && (kind_at(&mut c, cur) == 46) && (kind_at(&mut c, cur + 1) == 1) && (kind_at(&mut c, cur + 2) != 40) {
-            segs.push(tok_text(&mut c, cur + 1));
-            cur += 2;
-        }
-        mut rd: u64 = 0;
-        mut rfi: u64 = 0;
-        mut rfty: u64 = 0;
-        mut rstab := false;
-        mut rtrk := false;
-        if (c.pv_pred_mode == 1) || pv_resolve_path(&mut c, &segs, &mut rd, &mut rfi, &mut rfty, &mut rstab, &mut rtrk) {
-            mut out := segs[0].clone();
-            for si in 1..segs.len() {
-                out.push(46);
-                push_bytes(&mut out, segs[si]);
+        mut has_idx := false;
+        while segs.len() < 7 {
+            if (kind_at(&mut c, cur) == 46) && (kind_at(&mut c, cur + 1) == 1) && (kind_at(&mut c, cur + 2) != 40) {
+                segs.push(tok_text(&mut c, cur + 1));
+                cur += 2;
+            } else if !has_idx && (kind_at(&mut c, cur) == 91) && ((kind_at(&mut c, cur + 1) == 1) || (kind_at(&mut c, cur + 1) == 2)) && (kind_at(&mut c, cur + 2) == 93) && (kind_at(&mut c, cur + 3) == 46) && (kind_at(&mut c, cur + 4) == 1) && (kind_at(&mut c, cur + 5) != 40) {
+                idx_t := tok_text(&mut c, cur + 1);
+                if (kind_at(&mut c, cur + 1) == 1) && pv_keyword(idx_t) { break; }
+                last := segs.len() - 1;
+                segs[last].push(91);
+                push_bytes(&mut segs[last], idx_t);
+                segs[last].push(93);
+                has_idx = true;
+                cur += 3;
+            } else {
+                break;
             }
-            used.* = cur - at;
-            if (kind_at(&mut c, cur) == 46) && (kind_at(&mut c, cur + 1) == 1) && (kind_at(&mut c, cur + 2) == 40) && (kind_at(&mut c, cur + 3) == 41) {
-                if is_at(&mut c, cur + 1, "len") {
-                    push_bytes(&mut out, ".len");
-                    used.* = (cur + 4) - at;
-                } else {
-                    wbits := pv_widening_cast_bits(tok_text(&mut c, cur + 1));
-                    if (wbits != 0) && (pv_term_unsigned_bits(&mut c, out) != 0) && (pv_term_unsigned_bits(&mut c, out) <= wbits) {
+        }
+        if segs.len() >= 2 {
+            mut rd: u64 = 0;
+            mut rfi: u64 = 0;
+            mut rfty: u64 = 0;
+            mut rstab := false;
+            mut rtrk := false;
+            if (c.pv_pred_mode == 1) || pv_resolve_path(&mut c, &segs, &mut rd, &mut rfi, &mut rfty, &mut rstab, &mut rtrk) {
+                mut out := segs[0].clone();
+                for si in 1..segs.len() {
+                    out.push(46);
+                    push_bytes(&mut out, segs[si]);
+                }
+                used.* = cur - at;
+                if (kind_at(&mut c, cur) == 46) && (kind_at(&mut c, cur + 1) == 1) && (kind_at(&mut c, cur + 2) == 40) && (kind_at(&mut c, cur + 3) == 41) {
+                    if is_at(&mut c, cur + 1, "len") {
+                        push_bytes(&mut out, ".len");
                         used.* = (cur + 4) - at;
+                    } else {
+                        wbits := pv_widening_cast_bits(tok_text(&mut c, cur + 1));
+                        ub := pv_term_unsigned_bits(&mut c, out);
+                        if (wbits != 0) && (ub != 0) && (ub <= wbits) {
+                            used.* = (cur + 4) - at;
+                        }
                     }
                 }
+                return out;
             }
-            return out;
         }
     }
     // An integer static or constant is its value: a literal vertex, not a name.
@@ -15733,17 +15751,58 @@ fn pv_split_segs(path: &[u8]) -> [][]u8 {
     }
     return segs;
 }
+fn pv_seg_split_idx(seg: &[u8], base_out: &mut []u8) -> bool {
+    mut lb := seg.len();
+    for i in seg.len() {
+        if seg[i] == 91 { lb = i; break; }
+    }
+    if lb == seg.len() {
+        base_out.* = seg.to_vec();
+        return false;
+    }
+    if (lb == 0) || (seg[seg.len() - 1] != 93) {
+        base_out.* = []u8();
+        return false;
+    }
+    base_out.* = seg[..lb].to_vec();
+    return true;
+}
+fn pv_unwrap_seq_elem_ty(c: &mut C, ty0: u64, is_mut_out: &mut bool) -> u64 {
+    mut ty := ty0;
+    if is_type_id(ty) && (ty_kind(&mut c, ty) == 7) {
+        if ty_mode(&mut c, ty) != 0 { is_mut_out.* = true; }
+        ty = ty_arg(&mut c, ty);
+    }
+    ty = base_type(&mut c, ty);
+    if !is_type_id(ty) { return NO_TYPE; }
+    k := ty_kind(&mut c, ty);
+    if (k == 6) || (k == 27) || (k == 32) {
+        if (k == 27) && (ty_mode(&mut c, ty) != 0) { is_mut_out.* = true; }
+        return ty_arg(&mut c, ty);
+    }
+    return NO_TYPE;
+}
 fn pv_resolve_path(c: &mut C, segs: &[[]u8], out_decl: &mut u64, out_field_idx: &mut u64, out_fty: &mut u64, out_stable: &mut bool, out_tracked: &mut bool) -> bool {
     if (segs.len() < 2) || (segs.len() > 7) {
         return false;
     }
-    l := find_local(&mut c, segs[0]);
+    mut base0 := []u8();
+    idx0 := pv_seg_split_idx(segs[0], &mut base0);
+    if base0.len() == 0 { return false; }
+    l := find_local(&mut c, base0);
     if l == 0 {
         return false;
     }
     mut ty := local_ty(&mut c, l - 1);
     mut is_mut_path := c.locals[l - 1].mutable != 0;
+    if idx0 {
+        ty = pv_unwrap_seq_elem_ty(&mut c, ty, &mut is_mut_path);
+        if ty == NO_TYPE { return false; }
+    }
     for step in 1..segs.len() {
+        mut fbase := []u8();
+        has_idx := pv_seg_split_idx(segs[step], &mut fbase);
+        if fbase.len() == 0 { return false; }
         if is_type_id(ty) && (ty_kind(&mut c, ty) == 7) {
             if ty_mode(&mut c, ty) != 0 {
                 is_mut_path = true;
@@ -15758,12 +15817,13 @@ fn pv_resolve_path(c: &mut C, segs: &[[]u8], out_decl: &mut u64, out_field_idx: 
         if (d >= c.decls.len()) || (c.decls[d].is_enum != 0) || (c.decls[d].c_layout != 0) {
             return false;
         }
-        idx := field_index(&mut c, d, segs[step]);
+        idx := field_index(&mut c, d, fbase);
         if idx == 0 {
             return false;
         }
-        fty := field_type(&mut c, ty, idx - 1);
+        mut fty := field_type(&mut c, ty, idx - 1);
         if step + 1 == segs.len() {
+            if has_idx { return false; }
             fk := if is_type_id(fty) { ty_kind(&mut c, fty) } else { 999 };
             if !((fty == 0) || (fk == 18) || (fty == 2) || (fk == 6) || (fk == 27) || (fk == 32) || (fk == 21)) {
                 return false;
@@ -15775,6 +15835,10 @@ fn pv_resolve_path(c: &mut C, segs: &[[]u8], out_decl: &mut u64, out_field_idx: 
             out_tracked.* = is_mut_path;
             return true;
         }
+        if has_idx {
+            fty = pv_unwrap_seq_elem_ty(&mut c, fty, &mut is_mut_path);
+            if fty == NO_TYPE { return false; }
+        }
         ty = fty;
     }
     return false;
@@ -15784,12 +15848,23 @@ fn pv_resolve_record_path(c: &mut C, prefix_path: &[u8], out_decl: &mut u64, out
     if (segs.len() == 0) || (segs.len() > 6) {
         return false;
     }
-    l := find_local(&mut c, segs[0]);
+    mut base0 := []u8();
+    idx0 := pv_seg_split_idx(segs[0], &mut base0);
+    if base0.len() == 0 { return false; }
+    l := find_local(&mut c, base0);
     if l == 0 {
         return false;
     }
     mut ty := local_ty(&mut c, l - 1);
+    mut dummy_mut := false;
+    if idx0 {
+        ty = pv_unwrap_seq_elem_ty(&mut c, ty, &mut dummy_mut);
+        if ty == NO_TYPE { return false; }
+    }
     for step in 1..segs.len() {
+        mut fbase := []u8();
+        has_idx := pv_seg_split_idx(segs[step], &mut fbase);
+        if fbase.len() == 0 { return false; }
         if is_type_id(ty) && (ty_kind(&mut c, ty) == 7) {
             ty = ty_arg(&mut c, ty);
         }
@@ -15801,11 +15876,15 @@ fn pv_resolve_record_path(c: &mut C, prefix_path: &[u8], out_decl: &mut u64, out
         if (d >= c.decls.len()) || (c.decls[d].is_enum != 0) || (c.decls[d].c_layout != 0) {
             return false;
         }
-        idx := field_index(&mut c, d, segs[step]);
+        idx := field_index(&mut c, d, fbase);
         if idx == 0 {
             return false;
         }
         ty = field_type(&mut c, ty, idx - 1);
+        if has_idx {
+            ty = pv_unwrap_seq_elem_ty(&mut c, ty, &mut dummy_mut);
+            if ty == NO_TYPE { return false; }
+        }
     }
     if is_type_id(ty) && (ty_kind(&mut c, ty) == 7) {
         ty = ty_arg(&mut c, ty);
@@ -15842,6 +15921,29 @@ fn pv_path_kills(c: &mut C, lo: u64, hi: u64) {
                 nk := kind_at(&mut c, j);
                 if (nk == 61) || ((261 < nk) && (nk < 269)) {
                     pv_ir_wrote(&mut c, path);
+                } else if nk == 91 {
+                    mut bd: i64 = 1;
+                    mut p := j + 1;
+                    while (p < hi) && (bd > 0) {
+                        kp := kind_at(&mut c, p);
+                        if kp == 91 { bd += 1; } else if kp == 93 { bd -= 1; }
+                        p += 1;
+                    }
+                    if bd == 0 {
+                        mut q := p;
+                        while (q + 1 < hi) && (kind_at(&mut c, q) == 46) && (kind_at(&mut c, q + 1) == 1) && (kind_at(&mut c, q + 2) != 40) {
+                            q += 2;
+                        }
+                        qk := kind_at(&mut c, q);
+                        mut_elem := (qk == 61) || ((261 < qk) && (qk < 269))
+                            || ((i >= 2) && (kind_at(&mut c, i - 1) == 1) && is_at(&mut c, i - 1, "mut") && (kind_at(&mut c, i - 2) == 38))
+                            || ((qk == 46) && (kind_at(&mut c, q + 1) == 1) && (kind_at(&mut c, q + 2) == 40) && !pv_is_pure_scalar_method(tok_text(&mut c, q + 1)));
+                        if mut_elem {
+                            mut ep := path.clone();
+                            ep.push(91);
+                            pv_ir_wrote(&mut c, ep);
+                        }
+                    }
                 } else if (nk == 46) && (kind_at(&mut c, j + 1) == 1) && (kind_at(&mut c, j + 2) == 40) {
                     if !pv_path_builtin_pure(&mut c, path, tok_text(&mut c, j + 1)) {
                         pv_ir_wrote(&mut c, path);
@@ -16282,20 +16384,46 @@ fn pv_term_unsigned_bits(c: &mut C, t: &[u8]) -> u64 {
     }
     segs := pv_split_segs(t[..n]);
     if segs.len() == 0 { return 0; }
-    l := find_local(&mut c, segs[0]);
-    if l == 0 { return 0; }
-    mut ty := local_ty(&mut c, l - 1);
+    mut base0 := []u8();
+    idx0 := pv_seg_split_idx(segs[0], &mut base0);
+    if base0.len() == 0 { return 0; }
+    mut ty := NO_TYPE;
+    l := find_local(&mut c, base0);
+    if l != 0 {
+        ty = local_ty(&mut c, l - 1);
+    } else if (c.pv_pred_func != 0) && (c.pv_pred_func <= c.funcs.len()) {
+        pf_idx := c.pv_pred_func - 1;
+        for pi in c.funcs[pf_idx].pnames.len() {
+            if same(c.funcs[pf_idx].pnames[pi], base0) && (pi < c.funcs[pf_idx].count) {
+                ty = c.params[c.funcs[pf_idx].first + pi];
+                break;
+            }
+        }
+    }
+    if ty == NO_TYPE { return 0; }
+    mut dm := false;
+    if idx0 {
+        ty = pv_unwrap_seq_elem_ty(&mut c, ty, &mut dm);
+        if ty == NO_TYPE { return 0; }
+    }
     if segs.len() == 1 {
         return pv_unsigned_bits(&mut c, ty);
     }
     for step in 1..segs.len() {
+        mut fbase := []u8();
+        has_idx := pv_seg_split_idx(segs[step], &mut fbase);
+        if fbase.len() == 0 { return 0; }
         if is_type_id(ty) && (ty_kind(&mut c, ty) == 7) { ty = ty_arg(&mut c, ty); }
         ty = base_type(&mut c, ty);
         if !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) { return 0; }
         d := ty_arg(&mut c, ty);
-        idx := field_index(&mut c, d, segs[step]);
+        idx := field_index(&mut c, d, fbase);
         if idx == 0 { return 0; }
         ty = field_type(&mut c, ty, idx - 1);
+        if has_idx {
+            ty = pv_unwrap_seq_elem_ty(&mut c, ty, &mut dm);
+            if ty == NO_TYPE { return 0; }
+        }
     }
     return pv_unsigned_bits(&mut c, ty);
 }
@@ -16919,19 +17047,38 @@ fn pv_add(facts: &mut []Atom, rel: u64, a: &[u8], b: &[u8], k: i64) {
 // `name.field.len`, and an opaque term over any of those (`name+1`, `name.len-1`), whose value
 // changes when its base does.
 fn pv_mentions(term: &[u8], name: &[u8]) -> bool {
-    if term.len() < name.len() {
+    if name.len() == 0 {
         return false;
     }
-    for i in name.len() {
-        if term[i] != name[i] {
-            return false;
+    if term.len() >= name.len() {
+        mut pref := true;
+        for i in name.len() {
+            if term[i] != name[i] {
+                pref = false;
+                break;
+            }
+        }
+        if pref {
+            if (term.len() == name.len()) || (name[name.len() - 1] == 91) {
+                return true;
+            }
+            next := term[name.len()];
+            if (next == 46) || (next == 91) || (next == 43) || (next == 45) {
+                return true;
+            }
         }
     }
-    if term.len() == name.len() {
-        return true;
+    // Check bracketed index variable inside indexed field terms (`a.b[idx].f`): writing `idx` kills it!
+    for i in term.len() {
+        if term[i] == 91 {
+            mut j := i + 1;
+            while (j < term.len()) && (term[j] != 93) { j += 1; }
+            if (j < term.len()) && (j > i + 1) && same(term[(i + 1)..j], name) {
+                return true;
+            }
+        }
     }
-    next := term[name.len()];
-    return (next == 46) || (next == 43) || (next == 45);
+    return false;
 }
 // Drop every fact that mentions a name, its length or a field of it: a binding of the name shadows
 // what the facts said, and a write through it makes them false.
@@ -19394,7 +19541,8 @@ fn pv_lin_entails(c: &mut C, facts: &[Atom], lins: &[LinFact], aux_lins: &[LinFa
                 m1 := if (orient == 0) || (orient == 1) { prod_b[i] } else { prod_a[i] };
                 a2 := if (orient == 0) || (orient == 2) { prod_a[j] } else { prod_b[j] };
                 m2 := if (orient == 0) || (orient == 2) { prod_b[j] } else { prod_a[j] };
-                if (m1 != m2) || (a1 == a2) || (lo_b[m1] < 0) { continue; }
+                same_m := (m1 == m2) || (pv_implies_c(&mut c, &efacts, 1, vnames[m1], vnames[m2], 0) && pv_implies_c(&mut c, &efacts, 1, vnames[m2], vnames[m1], 0));
+                if !same_m || ((m1 == m2) && (a1 == a2)) || (lo_b[m1] < 0) { continue; }
                 if pv_implies_c(&mut c, &efacts, 0, vnames[a1], vnames[a2], 0) || pv_lin_rows_lt(&rows, nv, a1, a2) || ((hi_b[a1] < PV_LIN_MAX) && (lo_b[a2] > 0 - PV_LIN_MAX) && (hi_b[a1] < lo_b[a2])) {
                     mut cs := []i64();
                     for _ in nv { cs.push(0); }
@@ -21320,6 +21468,18 @@ fn pv_ir_value(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
                 decimal(&mut nb, nub.u64());
                 pv_add(&mut c.pv_facts, 1, name, nb, 0);
             }
+            if contains_text(base, ".") {
+                mut ff := []Atom();
+                pv_field_facts(&mut c, base, &mut ff);
+                for fi in ff.len() {
+                    fx := &ff[fi];
+                    if (fx.rel <= 2) && same(fx.a, base) && pv_digits(fx.b) {
+                        pv_add(&mut c.pv_facts, fx.rel, name, fx.b, fx.k);
+                    } else if (fx.rel <= 2) && same(fx.b, base) && pv_digits(fx.a) {
+                        pv_add(&mut c.pv_facts, fx.rel, fx.a, name, fx.k);
+                    }
+                }
+            }
         }
         return;
     }
@@ -22360,12 +22520,24 @@ fn pv_shift_ok(c: &mut C, lo0: u64, hi0: u64, bits: u64) -> bool {
     if !pv_ir_live(&c) {
         return false;
     }
-    term := pv_span_term(&mut c, lo, hi);
-    if (term.len() == 0) || !pv_u64_term(&mut c, term) {
+    mut tlo := lo;
+    mut thi := hi;
+    if (thi >= tlo + 5) && (kind_at(&mut c, thi - 4) == 46) && (kind_at(&mut c, thi - 3) == 1) && (kind_at(&mut c, thi - 2) == 40) && (kind_at(&mut c, thi - 1) == 41) {
+        cn := tok_text(&mut c, thi - 3);
+        if same(cn, "u8") || same(cn, "u16") || same(cn, "u32") || same(cn, "u64") {
+            thi -= 4;
+            pv_strip_parens(&mut c, &mut tlo, &mut thi);
+        }
+    }
+    term := pv_span_term(&mut c, tlo, thi);
+    if (term.len() == 0) || !pv_unsigned_term(&mut c, term) {
         return false;
     }
     mut facts := []Atom();
     pv_ir_read(&mut c, &mut facts);
+    if contains_text(term, ".") {
+        pv_field_facts(&mut c, term, &mut facts);
+    }
     limit := decimal_bytes(bits);
     if !pv_holds_c(&mut c, &facts, 0, term, limit, 0) {
         return false;
