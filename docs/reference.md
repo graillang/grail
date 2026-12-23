@@ -344,6 +344,7 @@ A **place** is a local binding, field (`r.field`), dereference (`p.*`), or index
 - An index or slice expression that mutates, moves, or drops its own base (`v[f(&mut v)]`) is a
   borrow conflict; bind the index first.
 - Universal place helpers: `mem::replace(&mut x, new_val)` (replaces in place and returns the old value),
+  `mem::take(&mut x)` (moves the value out and leaves the type's `Default`),
   `mem::swap(&mut a, &mut b)`, `x.drop()` (early drop), and `x.dbg()`. Method name `drop` is
   reserved from user inherent and interface shadowing (`impl Drop for T { fn drop(&mut self) }`
   remains the custom cleanup hook; free functions named `drop` remain ordinary identifiers; `replace` is an ordinary name).

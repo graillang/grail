@@ -294,7 +294,7 @@ Usefulness
 
 ### Phase 8: library and surface
 - [ ] `read_into(&mut [u8])` and positional reads on `fs::File` and `authority::ReadFile`.
-- [ ] `windows` and `chunks` on any slice, and `partition` (the last open items from the November audit).
+- [x] `windows` and `chunks` on any slice, and `partition` (the last open items from the November audit). (`p8_04`, `p8_05`, `p8_06`, native case `slice-windows-chunks-partition-take`)
 - [ ] Simulation attributes and Lean export move out of the core grammar.
 - [ ] Every keyword, sigil, attribute, effect and builtin is listed with its use, or its stated 1.0 commitment, or is removed. Start from the 24 features with no use in any app (`feature-usage.json`).
 

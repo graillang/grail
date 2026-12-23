@@ -241,7 +241,7 @@ must still wait goes in `task::shield(ms, f)`.
   indexing again.
 - **Live.** Give record fields declared defaults (`height: u32 = 0`) rather than repeating zeros at
   every construction site; `Config { width: 1920, .. }` fills only declared defaults.
-- **Live.** `mem::replace(&mut x, v)`, `opt.take()` and `mem::swap(&mut a, &mut b)` instead of hand-written
+- **Live.** `mem::replace(&mut x, v)`, `mem::take(&mut x)` for an empty replacement, `opt.take()` and `mem::swap(&mut a, &mut b)` instead of hand-written
   swaps. Don't call `.drop()` except to end a borrow or release a resource early.
 - **Live.** Use `$copy` on value structs, ordinary enums and distinct types meant for repeated by-value use. Otherwise they move. Primitives and numeric enums copy automatically; tuples, options and fixed arrays copy if their components do. Shared loans survive copying.
 - **Live.** A projection `a[i].f[j]` reads through the element: indices are checked once and only

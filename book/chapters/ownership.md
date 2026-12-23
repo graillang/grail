@@ -103,7 +103,7 @@ still names it: `n.* += 1`. Text compares through a reference as well; records a
 values only.
 
 `mem::replace(&mut place, new_value)` (or `mem::replace(reference, new_value)`) replaces the stored value
-and returns the old one instead of dropping it: use it to move an owned value out of a mutable reference. `mem::swap(&mut a, &mut b)` exchanges two places of the
+and returns the old one instead of dropping it: use it to move an owned value out of a mutable reference. `mem::take(&mut place)` does the same and leaves the type's `Default`, such as an empty vector or map. `mem::swap(&mut a, &mut b)` exchanges two places of the
 same type without copying or allocating; the two exclusive borrows must not overlap, so two
 elements of one vector are swapped with `v.swap(i, j)` instead.
 

@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Phase 8 library additions:**
+  - `s.windows(n)` and `s.chunks(n)` work on a slice of any element type and are lazy iterators over borrowed runs, so they no longer allocate. They replace the byte-only versions in `strings`, which returned a vector: write `.collect()` where an index or a length is needed, and `text.bytes()` before cutting a `str`. A size of 0 now fails `requires size > 0` instead of giving no runs.
+  - `it.partition(|x| ..)` splits an iterator into the items the test accepts and the rest, in order.
+  - `mem::take(&mut x)` moves a value out and leaves its type's `Default`. Maps implement `Default`.
+
 - **Phase 7 Round-2 general prover repairs (`4bf84d482`, `fe4d00851`, `56b6fc774`):**
   - Eliminated checked-arithmetic traps in `rt_array_rep` (`compiler/runtime.grl`) so fixed-array fills (`[0; N]`) preserve `$no_panic`.
   - Generalized pure scalar value methods (`wrap_*`, `saturating_*`, `checked_*`, `min`/`max`/`clamp`, casts, float math) in `pv_type_builtin_pure`, `pv_path_builtin_pure`, and `validate::is_pure_scalar_method` so loop bodies calling e.g. `r.wrap_mul(3)` keep loop bounds.

@@ -116,6 +116,7 @@ pub interface IterExt {
     fn position<G: FnMut(&Self::Item) -> bool>(self, test: G) -> u64?;
     fn nth(&mut self, n: u64) -> Self::Item?;
     fn last(self) -> Self::Item?;
+    fn partition<G: FnMut(&Self::Item) -> bool>(self, test: G) -> ([]Self::Item, []Self::Item);
 }
 impl<I: Iterator> IterExt for I {
     type Item = I::Item;
@@ -212,6 +213,22 @@ impl<I: Iterator> IterExt for I {
             out = Some(x);
         }
         out
+    }
+    // Every item, in order, in one of two vectors: those `test` accepts, then the rest.
+    fn partition<G: FnMut(&I::Item) -> bool>(self, test: G) -> ([]I::Item, []I::Item) {
+        mut src := self;
+        mut t := test;
+        mut yes: []I::Item = [];
+        mut no: []I::Item = [];
+        while Some(x) := src.next() {
+            (kept, item) := tested(&mut t, x);
+            if kept {
+                yes.push(item);
+            } else {
+                no.push(item);
+            }
+        }
+        (yes, no)
     }
 }
 
@@ -719,6 +736,52 @@ impl<$linear T> [T] {
     pub fn iter_mut<a>(&a mut self) -> SliceIterMut<a, T> {
         n := self.len();
         SliceIterMut { v: self, at: 0, end: n, backwards: false }
+    }
+    // Every run of `size` neighbouring elements, one step apart; none when the slice is shorter.
+    $no_alloc
+    pub fn windows<a>(&a self, size: u64 requires size > 0) -> Windows<a, T> {
+        Windows { rest: self, size }
+    }
+    // The slice cut into runs of `size` elements, in order; the last one may be shorter.
+    $no_alloc
+    pub fn chunks<a>(&a self, size: u64 requires size > 0) -> Chunks<a, T> {
+        Chunks { rest: self, size }
+    }
+}
+
+// What `s.windows(n)` returns.
+pub struct Windows<a, $linear T> {
+    rest: &a [T],
+    size: u64
+}
+impl<a, $linear T> Iterator for Windows<a, T> {
+    type Item = (&a [T]);
+    fn next(&mut self) -> (&a [T])? {
+        if self.rest.len() < self.size {
+            return None;
+        }
+        out := self.rest[..self.size];
+        self.rest = self.rest[1..];
+        Some(out)
+    }
+}
+
+// What `s.chunks(n)` returns.
+pub struct Chunks<a, $linear T> {
+    rest: &a [T],
+    size: u64
+}
+impl<a, $linear T> Iterator for Chunks<a, T> {
+    type Item = (&a [T]);
+    fn next(&mut self) -> (&a [T])? {
+        n := self.rest.len();
+        if n == 0 {
+            return None;
+        }
+        cut := if n < self.size { n } else { self.size };
+        out := self.rest[..cut];
+        self.rest = self.rest[cut..];
+        Some(out)
     }
 }
 impl<a, $linear T> Reversible for SliceIter<a, T> {

@@ -128,8 +128,8 @@ iterator: `text.chars().collect()` is the `[]char` when a vector is more conveni
 `text.slice_chars(lo, hi)` cuts at two of them: an offset that is not a boundary stops the
 program with a runtime error naming the call site, rather than handing back half a character.
 `out.push_char(c)` goes the other way, appending a `char`'s one
-to four bytes; `bytes.chunks(n)` and `bytes.windows(n)` are the runs and the sliding windows of a byte
-vector.
+to four bytes; `bytes.chunks(n)` and `bytes.windows(n)` iterate over the runs and the sliding windows of a
+slice of any element type, without allocating.
 
 Invalid input never stops a decode: it yields one U+FFFD for each **maximal subpart**, the longest
 prefix of a well-formed sequence plus the byte that broke it, which is Unicode's recommended

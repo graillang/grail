@@ -8,8 +8,8 @@
 Standard-library methods on built-in types (`[]T`, `&[T]`, `[N]T`, `string`, `&str`, `[]u8`, `&[u8]`, `[K: V]`, `T?`, `E!T`, `u8`..`u64`, `i8`..`i64`, `f32`, `f64`, `bool`, `char`, `Mutex<T>`, `RwLock<T>`, `Atomic<T>`, `Channel<T>`) are available via dot syntax without writing a `use` import:
 
 - `.clone()` (from `clone` / built-in)
-- `.iter()`, `.iter_mut()`, `.into_iter()` (from `iter`)
-- `.sort()`, `.sort_by()`, `.reverse()`, `.dedup()`, `.binary_search()`, `.chunks()`, `.windows()`, `.contains()`, `.retain()`, `.extend()`, etc. (from `vecs`)
+- `.iter()`, `.iter_mut()`, `.into_iter()`, `.chunks()`, `.windows()` (from `iter`)
+- `.sort()`, `.sort_by()`, `.reverse()`, `.dedup()`, `.binary_search()`, `.contains()`, `.retain()`, `.extend()`, etc. (from `vecs`)
 - `.trim()`, `.split()`, `.lines()`, `.starts_with()`, `.ends_with()`, `.replace()`, `.chars()`, `.to_lowercase()`, `.parse()`, etc. (from `strings`)
 - byte-slice helpers (from `bytes`)
 - `.sin()`, `.cos()`, `.sqrt()`, `.abs()`, `.floor()`, `.ceil()`, `.round()`, `.powf()`, `.clamp()`, etc. (from `math`)
