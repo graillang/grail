@@ -10,6 +10,7 @@ uses `let` or postfix `T[]`, run `tests/design-completion/p5_codemod.py` first):
 
 ```bash
 python3 tools/migrate-p2.py path/to/src
+python3 tools/migrate-p3.py path/to/src
 grail fmt path/to/src
 grail check path/to/src/main.grl
 ```
@@ -42,7 +43,7 @@ grail check path/to/src/main.grl
 5. **`authority::Root` split:** If migrating from pre-P1 code using `authority::Authority`, split into typed capabilities (`root.dir(...)`, `root.net()`, `root.process()`, `root.clock()`, `root.random()`).
 ## Phase 3 Automated Migration (`S3`, `S4`, `S13`, `S16`)
 
-Once Phase 3 (enums and unified patterns) is active, run the Phase 3 mechanical migrator:
+Run the Phase 3 mechanical migrator after `migrate-p2.py`:
 
 ```sh
 python3 tools/migrate-p3.py --dry-run --report-ambiguous src/
@@ -55,3 +56,16 @@ python3 tools/migrate-p3.py src/
 | **S4** | `match r { v: u64 => ..., e: fs::Error => ... }` | `match r { Ok(v) => ..., Err(e) => ... }` | Union error results `(E1 | E2)!T` use `Ok(v)` and `Err(a: E1)` / `Err(b: E2)`. |
 | **S13** | `Point { x, y } := p;` | `{ x, y } := p;` (optional shorthand) | Struct name may be omitted in any pattern whose type is known. |
 | **S16** | Manual slice indexing / `match` guards | `[first, ..rest]`, `10..`, `..5`, `Some(n) as whole` | Works uniformly across `match`, `if`, `while`, `:= else`, `for`, `:=`, and parameters. |
+
+## Phase 4 Operator Signatures (P4.2)
+
+All operator interfaces in `lib/ops.grl` (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`,
+`BitXor`, `Shl`, `Shr`, `Neg`, `Not`) now borrow their operands (`&self` and `rhs: &Rhs`), matching
+`ops::Eq` and `order::Ord`. Generic code bounded by `ops::Eq`, `order::Ord`, or
+`ops::Add<Output = T>` can compare and compute directly on `&T`, `&mut T`, slice elements `xs[i]`,
+fields, and `a.*` without requiring `T: Copy`.
+
+| Change | Before (0.9.x) | After (Phase 4) | Notes |
+|---|---|---|---|
+| **Operator impls** | `fn add(self, rhs: V2) -> V2` | `fn add(&self, rhs: &V2) -> V2` | Applies to `Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `Neg`, and `Not`. |
+| **Generic ops** | `ops::Eq::eq(&xs[i], &xs[j])`, `order::less(&a, &b)` | `xs[i] == xs[j]`, `a < b`, `a + b` | Direct operators borrow operands automatically. |
