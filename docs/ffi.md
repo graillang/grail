@@ -214,11 +214,19 @@ mutably borrowed elsewhere in the same expression.
 
 ### C strings
 
-`CStr` is a one-word `const char *`. It is produced by `unsafe value.cstr()` where `value`
-is a byte sequence or view containing exactly one NUL, at the end. The zero-copy cast checks
-this at runtime (an interior or missing NUL aborts); on a literal the same rule is checked
-at compile time (`"name\0".cstr()`). It is `unsafe` because the pointer has no lifetime tracking
-across the call: C may keep it, and the bytes stay owned by Grail.
+`CStr` is a one-word `const char *`. There are three ways to make one:
+
+- **A literal:** `"name".cstr()`. The compiler adds the NUL and puts the bytes in read-only storage, so
+  the pointer is good for the whole program. Writing the `\0` yourself is an error.
+- **Text made at run time:** `c := name.to_cstring()?`, then `c.cstr()`. `to_cstring` copies the text
+  into an owned `strings::CString` with the NUL added, or answers `NulError { at }` when the text has a
+  NUL inside. `c.cstr()` borrows `c`: moving, changing or dropping `c` while the pointer is in use is an
+  error.
+- **Bytes that already end in a NUL:** `unsafe bytes.cstr()`, with no copy. A missing or interior NUL
+  stops the program. The pointer borrows the bytes in the same way.
+
+The borrow ends with the last use Grail can see. If C keeps the pointer after the call returns, keep the
+`CString` alive yourself.
 
 `unsafe s.to_bytes()` goes the other way: it copies the bytes of a C string - one C returned
 (`SDL_GetError()`), or one Grail made - into a fresh `?[]u8()`, up to the NUL. A null `CStr` gives

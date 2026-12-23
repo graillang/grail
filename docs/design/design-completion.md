@@ -301,8 +301,8 @@ Usefulness
 - [ ] Every deliberate limit is written down with its reason: opaque return types, lending iterators, single-threaded interior mutability, allocator parameters, user-defined derives, macros.
 - [ ] Question for the owner, with a recommendation and evidence: whether sleeping should return a result that must be handled (Borg has 139 `.ignore()` calls). *(Everyday stdlib method imports resolved as S15 in Phase 2.)*
 - [ ] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S19 (`$safe extern "C" fn`) and S20 (`$test fn` in any source file run by `grail test`) (10/10 additions).
-- [ ] `.cstr()` on a literal is safe and adds its own terminator; text built at run time gets an owned, terminated type (10/10 additions).
-- [ ] `FixedVec<T, @N>` and `FixedString<@N>`, usable in `$no_alloc` code (10/10 additions).
+- [x] `.cstr()` on a literal is safe and adds its own terminator; text built at run time gets an owned, terminated type (10/10 additions). (`p8_09`, `p8_13`, `strings::CString`)
+- [x] `FixedVec<T, @N>` and `FixedString<@N>`, usable in `$no_alloc` code (10/10 additions). (`mem::FixedVec`, `mem::FixedString`; `p8_10`, `p8_11`, `p8_12`)
 - [x] A documented open, read in chunks, write and close example for files (`book/examples/file-chunks.grl`) (10/10 additions).
 - [ ] Audit `$deterministic` with the zero-app-use features (drop if 0 app users and no 1.0 commitment); update the deliberate-limits doc to remove user-defined derives (and opaque return types if S17 is approved) (10/10 additions).
 - [ ] Feature budget: the finished list is no longer than today's `design-completion-usage.json`; show the count at the end of each phase (10/10 additions).

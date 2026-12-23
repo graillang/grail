@@ -27,6 +27,29 @@ $copy pub struct Utf8Error {
     pub error_len: u64
 }
 
+// Text that cannot be a C string: a NUL byte at offset `at` would end it early.
+$derive(Error)
+$copy pub struct NulError {
+    pub at: u64
+}
+
+// Text made at run time, owned and ending in the one NUL byte C looks for: `name.to_cstring()?`.
+// `c.cstr()` is the `CStr` to pass; it borrows `c`, which must stay alive while C may read it.
+pub struct CString {
+    bytes: []u8
+}
+
+impl CString {
+    // The text's length, without the NUL.
+    pub fn len(&self) -> u64 {
+        self.bytes.len() - 1
+    }
+    // The text, without the NUL.
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes[..self.bytes.len() - 1]
+    }
+}
+
 // `bytes` as `&str`, checked once, with no allocation and no copy. A constructor-like validator:
 // it stays a free function (the consuming method form is `bytes.decode_utf8()`).
 pub fn validate<a>(bytes: &a [u8]) -> Utf8Error!(&a str) {
@@ -154,6 +177,18 @@ impl [u8] {
         }
     }
     // An owned `string` copy of the bytes when they are valid UTF-8 (checked once).
+    // An owned copy ending in a NUL byte, for C. A NUL already in the text is an error, not a cut.
+    pub fn to_cstring(&self) -> NulError!CString {
+        mut out := []u8::with_capacity(self.len() + 1);
+        for i in self.len() {
+            if self[i] == 0 {
+                return NulError { at: i };
+            }
+            out.push(self[i]);
+        }
+        out.push(0);
+        CString { bytes: out }
+    }
     pub fn to_string(&self) -> Error!string {
         text := self.to_str()?;
         text.to_string()

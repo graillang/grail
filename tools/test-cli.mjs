@@ -992,7 +992,7 @@ writeFileSync(join(clink, 'src/main.grl'), [
   'extern "C" lib "add.o" fn c_add3(a: i64, b: i64, c: i64) -> i64;',
   'fn main() {',
   '    unsafe {',
-  '        println(f"{strlen(\"seven!!\\0\".cstr()) + c_add3(1, 2, 3)}");',
+  '        println(f"{strlen(\"seven!!\".cstr()) + c_add3(1, 2, 3)}");',
   '    }',
   '}',
   '',

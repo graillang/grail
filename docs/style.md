@@ -416,8 +416,9 @@ boxed.push(Box::new(Square { side: 4 })); // the one allocation, visible
   or webs of `Rc`. Drop-free scratch data uses `bump::Region`. (`Arena` and `Bump` are gone.)
 - **Live.** Running out of the default heap is fatal and reported by name; running out of a fixed
   capacity is a result.
-- **Live.** `mem::Bounded<T, N>` holds up to `N` values inline, for small known bounds: `push`
-  answers `vecs::Full<T>!()` with the value when it is full.
+- **Live.** `mem::FixedVec<T, N>` holds up to `N` values inline, for small known bounds: `push`
+  answers `vecs::Full<T>!()` with the value when it is full. `mem::FixedString<N>` is the same for
+  text. Both work in `$no_alloc` code.
 
 ## Unsafe and FFI
 

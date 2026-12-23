@@ -634,6 +634,61 @@ fn main() {
   }
 
   // -------------------------------------------------------------------------
+  // Table 15: slice receivers x library methods x element kinds. Every sequence is a slice to a
+  // library method, wherever it lives.
+  // -------------------------------------------------------------------------
+  {
+    const T = 't15_slice_receivers_x_methods';
+    const elements = {
+      u64: ['u64', ['3', '1', '2'], x => `${x}`],
+      u8: ['u8', ['3', '1', '2'], x => `${x}`],
+      i32: ['i32', ['3', '1', '2'], x => `${x}`],
+      string: ['string', ['"3".to_string()', '"1".to_string()', '"2".to_string()'], x => `${x}`],
+    };
+    // [setup, receiver, may write]
+    const receivers = {
+      vector: (t, v) => [`mut s: []${t} = [${v}];`, 's', true],
+      array: (t, v) => [`mut s: [3]${t} = [${v}];`, 's', true],
+      slice: (t, v) => [`mut b: []${t} = [${v}]; s := &mut b[..];`, 's', true],
+      array_slice: (t, v) => [`mut b: [3]${t} = [${v}]; s := &mut b[..];`, 's', true],
+      vector_ref: (t, v) => [`mut b: []${t} = [${v}]; s := &mut b;`, 's', true],
+      array_ref: (t, v) => [`mut b: [3]${t} = [${v}]; s := &mut b;`, 's', true],
+      vector_field: (t, v) => [`mut h := HV { s: [${v}] };`, 'h.s', true],
+      array_field: (t, v) => [`mut h := HA { s: [${v}] };`, 'h.s', true],
+      shared_array_ref: (t, v) => [`b: [3]${t} = [${v}]; s := &b;`, 's', false],
+      vector_temporary: () => ['', 'mkv()', false],
+      array_temporary: () => ['', 'mka()', false],
+    };
+    // [statement given the receiver, expected line, needs a writable receiver]
+    const methods = {
+      sort: [r => `${r}.sort(); println(f"{${r}[0]}{${r}[1]}{${r}[2]}");`, '123', true],
+      sort_by: [r => `${r}.sort_by(|a, b| b < a); println(f"{${r}[0]}{${r}[1]}{${r}[2]}");`, '321', true],
+      reverse: [r => `${r}.reverse(); println(f"{${r}[0]}{${r}[1]}{${r}[2]}");`, '213', true],
+      iter: [r => `for x in ${r}.iter() { print(f"{x}"); } println("");`, '312', false],
+      max: [r => `if Some(x) := ${r}.max() { println(f"{x}"); }`, '3', false],
+      min_index: [r => `println(f"{${r}.min_index() ?? 9}");`, '1', false],
+      is_sorted: [r => `println(f"{${r}.is_sorted()}");`, 'false', false],
+      windows: [r => `for w in ${r}.windows(2) { print(f"{w[1]}"); } println("");`, '12', false],
+      chunks: [r => `println(f"{${r}.chunks(2).count()}");`, '2', false],
+      to_vec: [r => `v := ${r}.to_vec(); println(f"{v.len()}");`, '3', false],
+      first: [r => `if Some(x) := ${r}.first() { println(f"{x}"); }`, '3', false],
+      closure_read: [r => `f := || ${r}.is_sorted(); println(f"{f()}");`, 'false', false],
+    };
+    for (const [en, [t, values]] of Object.entries(elements)) {
+      for (const [rn, make] of Object.entries(receivers)) {
+        const [setup, receiver, writable] = make(t, values.join(', '));
+        for (const [mn, [use, stdout, writes]] of Object.entries(methods)) {
+          if (writes && rn.endsWith('temporary')) continue; // nothing left to look at
+          const source = `struct HV { s: []${t} }\nstruct HA { s: [3]${t} }\nfn mkv() -> []${t} { [${values.join(', ')}] }\nfn mka() -> [3]${t} { [${values.join(', ')}] }\nfn main() {\n    ${setup}\n    ${use(receiver)}\n}`;
+          add(T, `${en}_${rn}_${mn}`, source, writes && !writable
+            ? { expect: 'refused', reason: 'a shared reference cannot be written through' }
+            : { expect: 'ok', stdout });
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Table 9: borrowed types x containers, closures, iterators, results + 16 borrow attacks
   // -------------------------------------------------------------------------
   {

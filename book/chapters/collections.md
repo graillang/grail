@@ -52,10 +52,21 @@ vector intact on failure. `push_within(item)` never grows the buffer. It returns
 `vecs::Full<T>!()` with the original `value` in the error when there is no room. For
 example, `v.push_within(item).expect("reserved capacity")` insists the capacity you set aside is enough.
 
-`mem::Bounded<T, N>` holds up to `N` values inline, with no heap block. `push` returns
+`mem::FixedVec<T, N>` holds up to `N` values inline, with no heap block. `push` returns
 `vecs::Full<T>!()` with the value when all `N` slots are full, and `pop` returns `T?`. Only the
-first `len()` slots are initialized. `clear` and dropping release those values, last first. Each
-slot is a `mem::Uninit<T>`: storage the size of `T` that never drops a `T` itself.
+first `len()` slots are initialized. `v.as_slice()` and `v.as_mut_slice()` are those values as a slice,
+for indexing, loops and every slice method. `clear` and dropping release them, last first.
+
+`mem::FixedString<N>` holds up to `N` bytes of text the same way. `push_str` adds all of its argument or,
+when it does not fit, nothing (`mem::NoRoom!()`), and `s.as_str()` is the text. Both types work in
+`$no_alloc` functions:
+
+```grl
+$no_alloc fn label(out: &mut mem::FixedString<32>) -> mem::NoRoom!() {
+    out.push_str("track ")?;
+    out.push_str("one")
+}
+```
 
 The compiler and `core` provide basic vector operations, including `get`, `first` and `last`.
 Standard methods on built-in types — sorting (`sort`, `binary_search`), iteration (`iter`, `into_iter`),

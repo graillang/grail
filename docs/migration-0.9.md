@@ -83,3 +83,14 @@ fields, and `a.*` without requiring `T: Copy`.
 | **Compile-time traps** | Constant underflow/shift deferred to runtime | Rejected at compile time | Expressions like `3u64 - 5u64`, `1u64 << 64`, or `1 / 0` are compile errors. |
 | **Closures & threads** | `thread::spawn` / `pool::spawn` took `FnMut` | Take `FnOnce` | Linear and move-only values enter `thread::spawn`, `thread::scope`, `task_scope`, and `pool::spawn` directly; `&[T]`/`&str` default-capture by copy; `[&atomic]`/`[&ch]` allow interior-mutating `&self` methods. |
 | **Struct predicates & contracts** | Repeated per-function guards | Field `requires ...` + `s.* = S { ... }` + `$strict` methods | Multi-field struct predicates (including `data.len() >= channels * stride`), whole-record joint updates, clamped float-to-int with `requires x.is_finite()`, and independent IR fact validation. |
+
+## Phase 8 Library
+
+| Change | Before | After (Phase 8) | Notes |
+|---|---|---|---|
+| **C string literals** | `unsafe { "name\0".cstr() }` | `"name".cstr()` | The compiler adds the NUL; an explicit `\0` is an error. Making the pointer needs no `unsafe`; the C call still does. |
+| **C strings made at run time** | push a `0` byte, then `unsafe { bytes.cstr() }` | `c := text.to_cstring()?; c.cstr()` | `strings::CString` owns the bytes; the pointer borrows it. |
+| **Pointers to byte text** | `p := unsafe { bytes.cstr() }; bytes.push(1); use(p)` compiled | `error[E0008]` | A `CStr` kept in a new variable now holds its borrow, as `cptr()` already did. |
+| **Inline vectors** | `mem::Bounded<T, N>` | `mem::FixedVec<T, N>` | Adds `as_slice` / `as_mut_slice`. `mem::FixedString<N>` is new. |
+| **Byte order** | `s.load_u64(at)` | `s.load_u64_le(at)` | One family: `load_` / `store_`, `u16` / `u32` / `u64`, `_le` / `_be`. |
+| **Byte runs** | `bytes.chunks(n)`, `bytes.windows(n)` gave a vector | lazy iterators on any slice | Add `.collect()` where an index or a length is needed. |

@@ -72,12 +72,12 @@ try {
   const cPlain = join(dir, 'tests/impure_c.grl');
   writeFileSync(
     cPlain,
-    `extern "C" lib "c" fn access(p: CStr, mode: i32) -> i32;\nfn main() {\n    rc := unsafe { access("${flagPath}\\0".cstr(), 0) };\n    if rc != 0 { host::exit(1); }\n}\n`
+    `extern "C" lib "c" fn access(p: CStr, mode: i32) -> i32;\nfn main() {\n    rc := unsafe { access("${flagPath}\".cstr(), 0) };\n    if rc != 0 { host::exit(1); }\n}\n`
   );
   const cClaimed = join(dir, 'tests/impure_c_claimed.grl');
   writeFileSync(
     cClaimed,
-    `$no_host $deterministic extern "C" lib "c" fn access(p: CStr, mode: i32) -> i32;\nfn main() {\n    rc := unsafe { access("${flagPath}\\0".cstr(), 0) };\n    if rc != 0 { host::exit(1); }\n}\n`
+    `$no_host $deterministic extern "C" lib "c" fn access(p: CStr, mode: i32) -> i32;\nfn main() {\n    rc := unsafe { access("${flagPath}\".cstr(), 0) };\n    if rc != 0 { host::exit(1); }\n}\n`
   );
   for (const [id, file] of [['tests/impure_c.grl', cPlain], ['tests/impure_c_claimed.grl', cClaimed]]) {
     const rep = spawnSync(grail, ['check', '--report', 'reuse', file], { cwd: dir, env, encoding: 'utf8' });
@@ -157,7 +157,7 @@ try {
   writeFileSync(flagPath, 'ok');
   writeFileSync(
     cClaimed,
-    `use util;\n$no_host $deterministic extern "C" lib "c" fn access(p: CStr, mode: i32) -> i32;\nfn main() {\n    mut rc: i32 = 0;\n    unsafe { rc = access("${flagPath}\\0".cstr(), 0); }\n    if (util::twice(1) != 2) || (rc != 0) { host::exit(1); }\n}\n`
+    `use util;\n$no_host $deterministic extern "C" lib "c" fn access(p: CStr, mode: i32) -> i32;\nfn main() {\n    mut rc: i32 = 0;\n    unsafe { rc = access("${flagPath}\".cstr(), 0); }\n    if (util::twice(1) != 2) || (rc != 0) { host::exit(1); }\n}\n`
   );
   const listed = spawnSync(grail, ['edit', '--module-root', 'src', 'src/main.grl'], { cwd: dir, env, encoding: 'utf8' });
   assert.equal(listed.status, 0, listed.stdout + listed.stderr);

@@ -44,6 +44,8 @@ for f in sorted(root.rglob("*.grl")):
     out = p5_codemod.migrate_grail(src)
     # Fix &mut[]T -> &mut []T spacing edge case
     out = out.replace("&mut[]", "&mut []")
+    # Phase 8: a literal's cstr adds its own NUL; byte-order loads name their order.
+    out = out.replace('\\\\0".cstr()', '".cstr()').replace(".load_u64(", ".load_u64_le(")
     if out != src:
         f.write_text(out)
         changed += 1

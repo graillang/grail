@@ -138,7 +138,7 @@ constructors, accessors, and declared defaults with `..`), and extensible enums 
 |---|---|---|
 | **Auto-loaded prelude** | `core.grl`, `scalar.grl` | Automatically linked without `use`: `T?` combinators, `core::identity`, and inherent methods on integers, `char`, `f32`, and `f64`. |
 | **Language protocols & derives** | `clone.grl`, `debug.grl`, `default.grl`, `errs.grl`, `hash.grl`, `iter.grl`, `ops.grl`, `order.grl` | Core interfaces (`Clone`, `Debug`, `Default`, `Error`, `Hash`/`Hasher`/`CanonicalF64`/`CanonicalF32`, `Iter`/`Iterator`, operator traits `ops::*` including canonical `ops::Eq`, `Ord`). |
-| **Memory, allocators & collections** | `arena.grl`, `bitset.grl`, `btree.grl`, `bump.grl`, `concurrent_map.grl`, `hashmap.grl`, `mem.grl`, `pool.grl`, `rc.grl`, `vecs.grl` | `arena::Pool<T>`, `BitSet`, `BTreeMap`, `bump::Region`, `concurrent_map::Map`, `hashmap::Map` (`[K: V]`), `mem::{swap, Uninit, Bounded, Device, DeviceRegion}`, work-stealing `pool`, `Rc`/`Weak`/`Arc`, vector capacity/allocation errors. |
+| **Memory, allocators & collections** | `arena.grl`, `bitset.grl`, `btree.grl`, `bump.grl`, `concurrent_map.grl`, `hashmap.grl`, `mem.grl`, `pool.grl`, `rc.grl`, `vecs.grl` | `arena::Pool<T>`, `BitSet`, `BTreeMap`, `bump::Region`, `concurrent_map::Map`, `hashmap::Map` (`[K: V]`), `mem::{swap, Uninit, FixedVec, FixedString, Device, DeviceRegion}`, work-stealing `pool`, `Rc`/`Weak`/`Arc`, vector capacity/allocation errors. |
 | **Text, bytes & formats** | `bytes.grl`, `json.grl`, `span.grl`, `strings.grl`, `utf8.grl` | Byte search/copy, strict RFC 8259 JSON, `Span`, byte/text helpers and checked UTF-8 conversion gates (`from_bytes`, `strings::validate`, `slice_chars`). |
 | **Math, hashing & randomness** | `float.grl`, `math.grl`, `rand.grl`, `sha256.grl`, `xxhash.grl` | Correctly-rounded decimal float parsing, `math` (the public math API: fdlibm elementary math & reduction trees), OS CSPRNG & deterministic Xoshiro256** `Rng`, FIPS 180-4 SHA-256, XXH64/XXH3. |
 | **OS, filesystem, time & authority** | `authority.grl`, `env.grl`, `fs.grl`, `io.grl`, `process.grl`, `time.grl`, `tz.grl` | Statically typed capabilities (`Root`, `DirRead`, `DirWrite`, `Dir`, `Proc`, `Net`, `Env`), CLI args & env vars, filesystem & linear `File`, `io::Error`, subprocesses & linear `Child`, monotonic/wall clocks & `WaitError`, TZif/POSIX time zones. |
@@ -251,7 +251,7 @@ compatibility-relevant changes made while resolving its decisions. For source bu
 earlier compiler in this line, rebuild generated `.iface` files (current format 28), then:
 
 - Replace the retired byte forwarders with methods: `bytes::find_byte(s, from, b)` becomes
-  `s.find_byte(from, b)`, `bytes::load_u64(s, at)` becomes `s.load_u64(at)`, and
+  `s.find_byte(from, b)`, `bytes::load_u64(s, at)` becomes `s.load_u64_le(at)`, and
   `bytes::copy_back(&mut v, d, n)` becomes `v.copy_back(d, n)`.
 - Keep `$no_block FnOnce` on lock callbacks. A callback that transfers ownership is valid; one
   that leaves a blocking destructor for cleanup while the lock is held is rejected (`effect` or

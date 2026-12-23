@@ -1,6 +1,11 @@
 ## Unreleased
 
+- **Phase 8: C string pointers keep their borrow (memory safety).** A `CStr` bound to a new variable (`p := bytes.cstr()`) lost its loan, so the bytes could be changed, moved or dropped while C still held the pointer. That is now `error[E0008]`, as it already was for `cptr()`.
+- **Phase 8: fixed arrays have every slice method.** `[N]T` values, fields, references and temporaries answer the library methods of `[T]` (`sort`, `iter`, `max`, `windows`, `to_vec`, `join`, ...), where only `len`, `swap`, `reverse` and `contains` worked before. `sort`, `sort_by`, `sort_by_key`, `is_sorted`, `min_index`, `max_index`, `binary_search`, `min_by_key` and `max_by_key` moved from vectors to slices, so `&mut [T]` sorts too. `&mut self` methods of `[u8]` can be called on a byte vector directly. The new composition table `t15_slice_receivers_x_methods` checks 504 combinations.
 - **Phase 8 library additions:**
+  - `"name".cstr()` adds its own NUL byte and needs no `unsafe`; an explicit `\0` is an error. `text.to_cstring()` gives an owned `strings::CString`, or `NulError { at }` for text with a NUL inside.
+  - `mem::Bounded` is now `mem::FixedVec`, with `as_slice` and `as_mut_slice`. `mem::FixedString<N>` holds text inline. Both work in `$no_alloc` code.
+  - Byte slices read and write integers in either byte order: `load_u16_le`, `load_u32_be`, `store_u64_be` and so on, without allocating. `load_u64` is now `load_u64_le`.
   - `fs::File` and `authority::ReadFile` gain `read_into(&mut buffer)`, which fills the caller's bytes instead of returning a new vector, and `read_at(offset, &mut buffer)`, which leaves the file's position alone (`pread` on Linux and macOS, a restored file pointer on Windows). Both answer how many bytes arrived, 0 at the end of the file. They sit on the new `host::read_into` and `host::read_at`.
   - `s.windows(n)` and `s.chunks(n)` work on a slice of any element type and are lazy iterators over borrowed runs, so they no longer allocate. They replace the byte-only versions in `strings`, which returned a vector: write `.collect()` where an index or a length is needed, and `text.bytes()` before cutting a `str`. A size of 0 now fails `requires size > 0` instead of giving no runs.
   - `it.partition(|x| ..)` splits an iterator into the items the test accepts and the rest, in order.

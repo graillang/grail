@@ -28,6 +28,7 @@ const tableMeta = {
   t11_literals_defaults_x_contexts: ['Literals & Defaults x Contexts', 'Phase 5', 'Rule 2 / Rule 7'],
   t12_const_generics_x_unification: ['Value Generics x Unification', 'Phase 5', 'Rule 7'],
   t13_type_diff_x_meeting_sites: ['Type Difference x Meeting Sites', 'Phase 1', 'Rule 7'],
+  t15_slice_receivers_x_methods: ['Slice Receivers x Library Methods', 'Phase 8', 'Rule 7'],
   t14_nested_wrappers: ['Nested Wrapper Expected-Type Propagation', 'Phase 1', 'Rule 7'],
 };
 

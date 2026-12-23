@@ -13,7 +13,7 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
   never uses custom arenas.
 - **What to use instead:** Enforce zero heap allocation on hot paths with `$no_alloc`, pre-allocate
   buffers with `[]T::with_capacity(n)` / `push_within`, use `bump::Region` for arena/scratch
-  lifetimes, or use inline `mem::Bounded<T, @N>` / `FixedVec<T, @N>` / `FixedString<@N>`.
+  lifetimes, or use inline `mem::FixedVec<T, N>` / `mem::FixedString<N>`.
 
 ### 2. No procedural or text-substitution macros
 - **Why omitted:** Macros break fast separate compilation (`.iface` summaries), obscure source
@@ -78,7 +78,7 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
 
 ### 11. No `unsafe interface` or `c"..."` literal
 - **Why omitted:** `unsafe` marks unsafe operations at the call site rather than coloring
-  interfaces; `.cstr()` on string literals handles C NUL-terminated strings without adding a fourth
+  interfaces; `"text".cstr()` and `text.to_cstring()` handle C NUL-terminated strings without adding a fourth
   string-literal prefix alongside `"..."`, `b"..."`, and `f"..."`.
 
 ### 12. Limited opaque return types (`-> some Interface`, S17)
