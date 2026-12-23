@@ -6,21 +6,21 @@ Grail measures language completeness by compiling and running feature-pair compo
 through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Rule 7 and
 [Design Completion Plan](design/design-completion.md) Gate 1).
 
-- **Recorded baseline:** **1565 / 1684 (92.9%)** cells passing
+- **Recorded baseline:** **1615 / 1684 (95.9%)** cells passing
 - **Compiler crashes / ICEs:** **0** (distinct causes: [object Object])
-- **Remaining planned cells:** 119
+- **Remaining planned cells:** 69
 
 ## Summary by Table
 
 | Table | Feature Matrix | Target Phase | Design Rule | Pass | Fail | Crash/ICE | Pass Rate |
 |---|---|---|---|---:|---:|---:|---:|
 | `t01_patterns_x_positions` | Patterns x Positions | Phase 3 | Rule 7 | 69/69 | 0 | 0 | 100.0% |
-| `t02_variants_x_ops` | Enum Variants x Operations | Phase 3 | Rule 7 | 152/166 | 14 | 0 | 91.6% |
+| `t02_variants_x_ops` | Enum Variants x Operations | Phase 3 | Rule 7 | 165/166 | 1 | 0 | 99.4% |
 | `t03_conversions_x_positions` | Automatic Conversions x Positions | Phase 1 | Rule 2 / Rule 7 | 170/170 | 0 | 0 | 100.0% |
 | `t04_captures_x_nesting_x_consumers` | Captures x Nesting x Consumers | Phase 6 | Rule 6 | 60/76 | 16 | 0 | 78.9% |
 | `t05_effects_x_call_routes` | Checked Effects x Call Routes | Phase 4 | Rule 4 | 74/74 | 0 | 0 | 100.0% |
 | `t06_contracts_x_call_routes` | Contracts x Call Routes | Phase 7 | Rule 11 | 28/37 | 9 | 0 | 75.7% |
-| `t07_generics_x_ops_bounds_dyn` | Generics x Operators, Bounds & dyn | Phase 4 | Rule 7 | 174/212 | 38 | 0 | 82.1% |
+| `t07_generics_x_ops_bounds_dyn` | Generics x Operators, Bounds & dyn | Phase 4 | Rule 7 | 211/212 | 1 | 0 | 99.5% |
 | `t08_containers_x_elements` | Containers x Element Kinds | Phase 5 | Rule 7 | 77/92 | 15 | 0 | 83.7% |
 | `t09_borrows_x_contexts` | Borrows x Contexts | Phase 5 | Rule 1 | 188/206 | 18 | 0 | 91.3% |
 | `t10_errors_linear_x_control` | Errors & Linear Types x Control Flow | Phase 1 / 6 | Rule 1 / Rule 3 | 132/137 | 5 | 0 | 96.4% |
@@ -32,12 +32,12 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 ## Remaining Cells by Table
 
 - **`t01_patterns_x_positions`**: **69/69 (100% complete)**
-- **`t02_variants_x_ops`** (152/166, 14 remaining): `v_tuple_derive_eq`, `v_tuple_derive_clone`, `v_tuple_derive_debug`, `v_tuple_derive_hash`, `v_boxed_derive_eq`, `v_boxed_derive_debug`, `v_boxed_derive_hash`, `v_vector_derive_eq`, … (+6 more)
+- **`t02_variants_x_ops`** (165/166, 1 remaining): `v_result_in_vec`
 - **`t03_conversions_x_positions`**: **170/170 (100% complete)**
 - **`t04_captures_x_nesting_x_consumers`** (60/76, 16 remaining): `captured_value_x_use_linear_FnOnce_generic`, `captured_value_x_use_linear_boxed`, `captured_value_x_use_linear_direct`, `captured_value_x_use_linear_nested_lists`, `captured_value_x_use_linear_nested_no_list`, `captured_value_x_use_linear_pool_job`, `captured_value_x_use_linear_spawn_across`, `captured_value_x_use_linear_thread`, … (+8 more)
 - **`t05_effects_x_call_routes`**: **74/74 (100% complete)**
 - **`t06_contracts_x_call_routes`** (28/37, 9 remaining): `strict_impl_method`, `struct_len_predicate_allows_elem_write`, `battery_pv_arr256`, `battery_pv_byteidx`, `battery_pv_grid`, `battery_pv_half`, `battery_pv_half0`, `battery_pv_isempty`, … (+1 more)
-- **`t07_generics_x_ops_bounds_dyn`** (174/212, 38 remaining): `generic_int_lit_negative`, `derive_Eq_vec_u64`, `derive_Ord_vec_u64`, `derive_Hash_vec_u64`, `derive_Debug_vec_u64`, `derive_Eq_vec_str`, `derive_Ord_vec_str`, `derive_Hash_vec_str`, … (+30 more)
+- **`t07_generics_x_ops_bounds_dyn`** (211/212, 1 remaining): `generic_int_lit_negative`
 - **`t08_containers_x_elements`** (77/92, 15 remaining): `chk_array_dyn`, `chk_array_linear_consume`, `containers_x_element_kind_borrow_u64___1_T`, `containers_x_element_kind_boxed_dyn__1_T`, `containers_x_element_kind_boxed_fn__1_T`, `containers_x_element_kind_boxed_fn__T`, `containers_x_element_kind_linear__1_T`, `containers_x_element_kind_owned_string___1_T`, … (+7 more)
 - **`t09_borrows_x_contexts`** (188/206, 18 remaining): `mut_string_compound_append`, `b_ref_u64_fixed_array`, `b_mut_ref_u64_fixed_array`, `b_mut_ref_u64_box`, `b_opt_ref_u64_closure_cap`, `b_opt_ref_u64_box`, `b_view_struct_annot_local`, `b_view_struct_param`, … (+10 more)
 - **`t10_errors_linear_x_control`** (132/137, 5 remaining): `linear_vec_empty_after_pop`, `mu_ok_linear_closure_once`, `mu_ok_linear_struct_closure_once`, `mu_ok_linear_opt_closure_once`, `mu_ok_result_closure_once`
