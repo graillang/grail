@@ -166,5 +166,61 @@
     "expect": "run",
     "stdout": "10:20\n",
     "src": "struct Span { lo: u64, hi: u64 requires lo <= hi }\n$no_panic fn shift(s: &mut Span) {\n    s.* = Span { lo: 10, hi: 20 };\n}\nfn main() {\n    mut s := Span { lo: 1, hi: 5 };\n    shift(&mut s);\n    println(f\"{s.lo}:{s.hi}\");\n}\n"
+  },
+  {
+    "id": "p7_22_array_rep_and_pure_scalar_in_loop",
+    "req": "L228",
+    "title": "Fixed-array fill (rt_array_rep) and pure scalar value methods (r.wrap_mul) inside $no_panic nested loops",
+    "expect": "run",
+    "stdout": "12\n",
+    "src": "struct Grid { rows: u64, cols: u64, data: []u64 requires rows <= 16 && cols <= 16 && data.len() >= rows * cols }\n$no_panic fn fill(g: &mut Grid) -> u64 {\n    mut tmp: [8]u64 = [0; 8];\n    mut acc: u64 = 0;\n    for r in g.rows {\n        for c in g.cols {\n            w := r.wrap_mul(3);\n            g.data[r * g.cols + c] = w.wrap_add(tmp[0]);\n            acc = acc.wrap_add(1);\n        }\n    }\n    acc\n}\nfn main() { mut g := Grid { rows: 3, cols: 4, data: []u64[0,0,0,0,0,0,0,0,0,0,0,0] }; println(f\"{fill(&mut g)}\"); }\n"
+  },
+  {
+    "id": "p7_23_mut_assign_mask_and_u32_mul_u64",
+    "req": "L236",
+    "title": "Mutating assignment bounds (pos = (pos + 1) & 15) and exact u32.u64() * u32.u64() product proving",
+    "expect": "run",
+    "stdout": "60\n",
+    "src": "$no_panic fn step(ring: &[u64], a: u32, b: u32) -> u64 requires ring.len() >= 16 {\n    mut pos: u64 = 0;\n    mut acc: u64 = 0;\n    for _ in 4 {\n        pos = (pos.wrap_add(1)) & 15;\n        acc = acc.wrap_add(ring[pos]);\n    }\n    aa := a.u64();\n    bb := b.u64();\n    acc.wrap_add(aa * bb)\n}\nfn main() { r: [16]u64 = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]; println(f\"{step(&r[..], 5u32, 10u32)}\"); }\n"
+  },
+  {
+    "id": "p7_24_or_guard_with_non_aliasing_call",
+    "req": "L228",
+    "title": "Early-return || guard containing non-aliasing call preserves earlier negated disjuncts",
+    "expect": "run",
+    "stdout": "42\n",
+    "src": "$no_panic fn unit(v: f64) -> bool { v.is_finite() && v >= 0.0 && v <= 1.0 }\nstruct T { groups: []u64 }\n$no_panic fn pick(t: &mut T, group: u64, v: f64) -> u64 {\n    if group == 0 || group > t.groups.len() || !unit(v) { return 0; }\n    t.groups[group - 1]\n}\nfn main() { mut t := T { groups: []u64[42] }; println(f\"{pick(&mut t, 1, 0.5)}\"); }\n"
+  },
+  {
+    "id": "p7_25_nested_struct_const_and_elem_invariants",
+    "req": "L236",
+    "title": "Multi-segment field paths, module consts in struct requires, and element/field-borrow struct invariants",
+    "expect": "run",
+    "stdout": "7\n",
+    "src": "const FIRST: u64 = 5;\nconst MAX_SLOTS: u64 = 8;\n$copy struct Link { member: u64, param: u64 requires member >= FIRST && member < FIRST + MAX_SLOTS && param < 4 }\nstruct Slot { vals: []u64 requires vals.len() >= 4 }\nstruct Rack { slots: []Slot requires slots.len() >= 8 }\nstruct Track { links: []Link, rack: Rack }\n$no_panic fn apply(t: &mut Track) -> u64 {\n    mut sum: u64 = 0;\n    for i in t.links.len() {\n        lk := &t.links[i];\n        sl := &mut t.rack.slots[lk.member - FIRST];\n        sl.vals[lk.param] = 7;\n        sum = sum.wrap_add(sl.vals[lk.param]);\n    }\n    sum\n}\nfn main() {\n    mut slots := []Slot();\n    for _ in 8 { slots.push(Slot { vals: []u64[0, 0, 0, 0] }); }\n    mut t := Track { links: []Link[Link { member: 6, param: 2 }], rack: Rack { slots: slots } };\n    println(f\"{apply(&mut t)}\");\n}\n"
+  },
+  {
+    "id": "p7_26_indexed_field_row_rule_product_congruence_shift",
+    "req": "L228",
+    "title": "Indexed field terms a.b[idx].f, product congruence across equal aliases, and narrowed shift count 1u32 << l.u32()",
+    "expect": "run",
+    "stdout": "7:15\n",
+    "src": "struct Species { part_count: u32, lod_count: u32, off: u32, mask: u32 requires lod_count <= 31 && part_count <= 64 && off <= 1000 }\nstruct Store { species: []Species, lods: []u64 }\n$no_panic fn scan(st: &mut Store, sp_idx: u64) -> u64\n    requires sp_idx < st.species.len() && st.species[sp_idx].off.u64() + st.species[sp_idx].lod_count.u64() * st.species[sp_idx].part_count.u64() <= st.lods.len()\n{\n    p_cnt := st.species[sp_idx].part_count.u64();\n    l_cnt := st.species[sp_idx].lod_count.u64();\n    base := st.species[sp_idx].off.u64();\n    mut mask: u32 = 0;\n    mut sum: u64 = 0;\n    for l in l_cnt {\n        for pi in p_cnt {\n            sum = sum.wrap_add(st.lods[base + l * p_cnt + pi]);\n        }\n        mask |= (1u32 << l.u32());\n    }\n    st.species[sp_idx].mask = mask;\n    sum\n}\nfn main() {\n    mut st := Store { species: []Species[Species { part_count: 2u32, lod_count: 3u32, off: 1u32, mask: 0u32 }], lods: []u64[99, 1, 2, 3, 4, 5, 0] };\n    s := scan(&mut st, 0);\n    println(f\"{st.species[0].mask}:{s}\");\n}\n"
+  },
+  {
+    "id": "p7_27_requires_not_is_empty",
+    "req": "L236",
+    "title": "Function requires !xs.is_empty() proves xs.len() > 0 in $no_panic",
+    "expect": "run",
+    "stdout": "20\n",
+    "src": "$no_panic fn pick(xs: &[u64], k: u64) -> u64 requires !xs.is_empty() {\n    xs[k % xs.len()]\n}\nfn main() { v := []u64[10, 20, 30]; println(f\"{pick(&v, 4)}\"); }\n"
+  },
+  {
+    "id": "p7_28_chained_field_write_under_elem_pred",
+    "req": "L228",
+    "title": "Chained element field write st.items[i].val = x allowed under element-only struct predicate",
+    "expect": "run",
+    "stdout": "9\n",
+    "src": "struct Item { val: u32 }\nstruct Boxed { items: []Item requires items.len() >= 1 }\n$no_panic fn set0(b: &mut Boxed, v: u32) -> u32 {\n    b.items[0].val = v;\n    b.items[0].val\n}\nfn main() { mut b := Boxed { items: []Item[Item { val: 1u32 }] }; println(f\"{set0(&mut b, 9u32)}\"); }\n"
   }
 ]

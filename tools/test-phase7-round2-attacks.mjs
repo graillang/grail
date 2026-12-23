@@ -193,6 +193,55 @@ $no_panic fn bad(a: u32, b: u32, c: u32, d: u32) -> u64 {
 fn main() {}
 `,
   },
+  {
+    id: 'r2_atk_15_or_tail_mutates_earlier_disjunct',
+    title: 'later || disjunct mutating &mut t invalidates earlier group <= t.groups.len() fact',
+    src: `
+struct T { groups: []u64 }
+$no_panic fn shrink(t: &mut T) -> bool { t.groups = []u64(); true }
+$no_panic fn bad(t: &mut T, group: u64) -> u64 {
+    if group == 0 || group > t.groups.len() || !shrink(t) { return 0; }
+    t.groups[group - 1]
+}
+fn main() {}
+`,
+  },
+  {
+    id: 'r2_atk_16_indexed_field_aliasing_write',
+    title: 'indexed field write st.species[j].off = ... kills st.species[i].off facts when j may alias i',
+    src: `
+pub struct Species { pub off: u32, pub cnt: u32 requires off <= 100 && cnt <= 100 }
+pub struct Store { pub species: []Species, pub lods: []u64 }
+$no_panic fn bad(st: &mut Store, i: u64, j: u64) -> u64
+    requires i < st.species.len() && j < st.species.len() && st.species[i].off.u64() + st.species[i].cnt.u64() <= st.lods.len()
+{
+    st.species[j].off = 99u32;
+    o := st.species[i].off.u64();
+    c := st.species[i].cnt.u64();
+    if c == 0 { return 0; }
+    st.lods[o]
+}
+fn main() {}
+`,
+  },
+  {
+    id: 'r2_atk_17_indexed_field_idx_reassigned',
+    title: 'reassigning index i kills st.species[i].* facts from requires',
+    src: `
+pub struct Species { pub off: u32, pub cnt: u32 requires off <= 100 && cnt <= 100 }
+pub struct Store { pub species: []Species, pub lods: []u64 }
+$no_panic fn bad(st: &mut Store, mut i: u64, j: u64) -> u64
+    requires i < st.species.len() && j < st.species.len() && st.species[i].off.u64() + st.species[i].cnt.u64() <= st.lods.len()
+{
+    i = j;
+    o := st.species[i].off.u64();
+    c := st.species[i].cnt.u64();
+    if c == 0 { return 0; }
+    st.lods[o]
+}
+fn main() {}
+`,
+  },
 ];
 
 let passed = 0;
