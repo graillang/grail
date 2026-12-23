@@ -1263,6 +1263,69 @@ fn main() {
   };
 }
 
+function genPhase4SubwordStrides(rng, multiMod) {
+  const n1 = -rng.int(2, 50);
+  const n2 = rng.int(1, 50);
+  const s1 = -rng.int(100, 15000);
+  const s2 = rng.int(100, 15000);
+  const helper = `module helper;
+use ops;
+use order;
+
+$derive(Eq, Ord, Hash, Clone, Debug)
+pub enum Flag8: i8 { Lo = ${n1}, Zero = 0, Hi = ${n2} }
+
+$derive(Eq, Ord, Hash, Clone, Debug)
+pub enum Tag16: i16 { Neg = ${s1}, Zero = 0, Pos = ${s2} }
+
+pub fn slice_order<T: ops::Eq + order::Ord + Copy>(xs: &[T], lo: T, hi: T) -> bool {
+    (xs[0] == lo) && (xs[xs.len() - 1] == hi) && (xs[0] < xs[xs.len() - 1])
+}
+
+pub fn flip_ends<T: Copy>(xs: &mut [T]) {
+    t := xs[0];
+    xs[0] = xs[xs.len() - 1];
+    xs[xs.len() - 1] = t;
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use ops;
+use order;
+${multiMod ? '' : helper.replace(/^module helper;\nuse ops;\nuse order;\n/, '')}
+fn main() {
+    mut ai8: [3]i8 = [${n1}i8, 0i8, ${n2}i8];
+    mut vi8 := []i8[${n2}i8, ${n1}i8, 0i8];
+    vi8.sort();
+    o1 := ${p}slice_order(&ai8, ${n1}i8, ${n2}i8) && ${p}slice_order(&vi8, ${n1}i8, ${n2}i8);
+    ${p}flip_ends(&mut ai8);
+    s8 := &vi8[0..2];
+    r1 := match s8 { [a, b] => a.i64() + b.i64(), _ => -999 };
+
+    mut a16: [3]${p}Tag16 = [${p}Tag16::Neg, ${p}Tag16::Zero, ${p}Tag16::Pos];
+    o2 := ${p}slice_order(&a16, ${p}Tag16::Neg, ${p}Tag16::Pos);
+    r2 := match a16 { [first, ..rest] => (first == ${p}Tag16::Neg) && (rest[1] == ${p}Tag16::Pos) };
+
+    mut vf := []${p}Flag8[${p}Flag8::Hi, ${p}Flag8::Lo];
+    vf.insert(1, ${p}Flag8::Zero);
+    vf.sort();
+    vf2 := (&vf[1..3]).to_vec();
+    o3 := (vf2[0] == ${p}Flag8::Zero) && (vf2[1] == ${p}Flag8::Hi);
+
+    mut ac: [3]char = ['a', 'α', '🦀'];
+    o4 := ${p}slice_order(&ac, 'a', '🦀');
+    ${p}flip_ends(&mut ac);
+    mut ab: [3]bool = [false, true, false];
+    ${p}flip_ends(&mut ab);
+    println(f"{o1}:{ai8[0]}:{r1}:{o2}:{r2}:{o3}:{o4}:{ac[0] == '🦀'}:{ab[0]}");
+}
+`;
+  return {
+    family: 'phase4_subword_strides',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -1279,6 +1342,7 @@ const VALID_GENERATORS = [
   genPhase3UnifiedPatternsS16,
   genPhase4CopyBound,
   genPhase4GenericOps,
+  genPhase4SubwordStrides,
 ];
 
 function generateValid(seed, index) {
