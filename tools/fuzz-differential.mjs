@@ -2010,6 +2010,86 @@ fn main() {
   };
 }
 
+
+function genPhase5RangesUIndexLinVecBox(rng, multiMod) {
+  const k1 = rng.int(1, 20);
+  const k2 = rng.int(1, 20);
+  const k3 = rng.int(1, 20);
+  const helper = `module helper;
+
+$linear
+pub struct Tok { pub id: u64 }
+
+$no_alloc
+pub fn sum_i8_inclusive(lo: i8, hi: i8) -> i64 {
+    mut s := 0i64;
+    for x in lo..=hi { s += x.i64(); }
+    s
+}
+
+pub fn pick_u16(xs: &[u64], i: u16) -> u64 { xs[i] }
+
+pub fn drain_toks(mut v: []Tok) -> u64 {
+    if v.is_empty() { return 0; }
+    mut s := 0u64;
+    while Some(t) := v.pop() {
+        Tok { id } := t;
+        s += id;
+    }
+    s
+}
+
+pub fn call_boxed_fn(bb: &Box<Box<Fn<Owned>() -> u64>>) -> u64 {
+    bb.*()
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+struct H<a> { v: (&a u64)? }
+
+fn main() {
+    r1 := ${p}sum_i8_inclusive(-2, 3);
+    mut rev_sum := 0u64;
+    for x in (0u8..=3u8).rev() { rev_sum = rev_sum * 10 + x.u64(); }
+    mut max_cnt := 0u64;
+    for _ in 253u8..=255u8 { max_cnt += 1; }
+
+    mut xs: []u64 = [${k1}, ${k2}, ${k3}, 40, 50];
+    i8u: u8 = 1;
+    i16u: u16 = 2;
+    i32u: u32 = 3;
+    xs[i8u] += 5;
+    sl := &xs[i8u..i32u];
+    pk := ${p}pick_u16(&xs[..], i16u);
+    s := "abcdef";
+    sub := &s[i8u..i32u];
+
+    v0 := []${p}Tok();
+    _ := v0.len();
+    d1 := ${p}drain_toks([]${p}Tok[${p}Tok { id: ${k1} }, ${p}Tok { id: ${k2} }]);
+
+    x := ${k3}u64;
+    bx: Box<&u64> = Box::new(&x);
+    rx := bx.*;
+    mut y := ${k1}u64;
+    mut by: Box<&mut u64> = Box::new(&mut y);
+    ry := by.*;
+    ry.* += 7;
+    bb: Box<Box<Fn<Owned>() -> u64>> = Box::new(Box::new(|| ${k2}u64 + 10));
+    bf := ${p}call_boxed_fn(&bb);
+    h := H { v: Some(&x) };
+    hv := h.v.expect("h").*;
+
+    println(f"{r1}:{rev_sum}:{max_cnt}:{sl[0]},{sl[1]}:{pk}:{sub}:{d1}:{rx.*}:{y}:{bf}:{hv}");
+}
+`;
+  return {
+    family: 'phase5_ranges_uindex_linvec_box',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -2035,6 +2115,7 @@ const VALID_GENERATORS = [
   genPhase5DerefSwapMapOps,
   genPhase5ElidedViewParamBounds,
   genPhase5FixedArraysValGenerics,
+  genPhase5RangesUIndexLinVecBox,
 ];
 
 function generateValid(seed, index) {
@@ -2090,7 +2171,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'size') {
-    const variant = rng.int(0, 6);
+    const variant = rng.int(0, 7);
+    if (variant === 7) {
+      return { cls, kind: 'size_compile_time_shift_oob', files: { 'main.grl': `fn main() { _ := ${k}u8 << 8; }\n` } };
+    }
     if (variant === 6) {
       return { cls, kind: 'size_const_expr_arr_mismatch', files: { 'main.grl': `fn take_dbl<@N: u64>(a: &[N * 2]u64) -> u64 { a.len() }\nfn main() { bad: [5]u64 = [1, 2, 3, 4, ${k}]; _ := take_dbl<2>(&bad); }\n` } };
     }
@@ -2113,7 +2197,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'effect') {
-    const variant = rng.int(0, 5);
+    const variant = rng.int(0, 6);
+    if (variant === 6) {
+      return { cls, kind: 'must_use_linvec_sneak_mut_push', files: { 'main.grl': `$linear struct Tok { id: u64 }\nfn sneak(v: &mut []Tok) { v.push(Tok { id: ${k} }); }\nfn main() { mut v := []Tok(); sneak(&mut v); }\n` } };
+    }
     if (variant === 5) {
       return { cls, kind: 'effect_iface_inherited_alloc', files: { 'main.grl': `interface Stage { $no_alloc fn step(&self) -> u64; }\nstruct Bad {}\nimpl Stage for Bad { fn step(&self) -> u64 { s := "leak_${k}".to_string(); s.len() } }\nfn main() { b := Bad {}; _ := b.step(); }\n` } };
     }
