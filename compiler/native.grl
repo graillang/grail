@@ -1382,6 +1382,7 @@ struct C {
     // and belongs to no enclosing item, so it gets no lifetime parameter of the struct that holds it.
     closure_input: u64,
     closure_elide_next: u64,
+    in_box_type: u64,
     output_region: u64,
     receiver_region: u64,
     input_regions: []u64,
@@ -1631,6 +1632,7 @@ struct C {
     fx_pending_panic: u64,
     fx_pending_block: u64,
     fx_pending_det: u64,
+    fx_pending_ep_names: [][]u8,
     // Whether the body being recorded is trusted code (the runtime, a drop helper) and how many calls
     // it has recorded.
     fx_trusted: u64,
@@ -19576,6 +19578,7 @@ fn spec_is_copy(c: &mut C, ty: u64) -> bool {
     return (id != 0) && (id <= c.alias_copy.len()) && (c.alias_copy[id - 1] != 0);
 }
 const EFFECT_HAS_DEFAULT_BIT: u64 = 128;
+const EFFECT_CLAIMED_BIT: u64 = 65536;
 
 fn effect_atom_caps(name: &[u8]) -> u64 {
     // Returns 1024 + FX_CAP_* mask when recognized, or 0 when unknown.
@@ -24489,7 +24492,7 @@ fn substitute_effect_mode(c: &mut C, k: u64, mode: u64, map: &[u64]) -> u64 {
             if (mv != NO_TYPE) && is_type_id(mv) && (ty_kind(&mut c, mv) == 31) {
                 caps := ty_arg(&mut c, mv);
                 bound_mode = bound_mode | fx_cap_call_bits(caps);
-                if (k == 20) && (((bound_mode & CLOSURE_ONCE) == 0) || ((bound_mode & CLOSURE_DROP_EP) != 0)) {
+                if (k == 20) && (((bound_mode & (CLOSURE_ONCE + CLOSURE_BOXED)) == 0) || ((bound_mode & CLOSURE_DROP_EP) != 0)) {
                     bound_mode = bound_mode | fx_cap_drop_bits(caps);
                 }
             } else if (mv != NO_TYPE) && is_type_id(mv) && (ty_kind(&mut c, mv) == 9) {
@@ -27816,7 +27819,9 @@ fn parse_type_base(c: &mut C) -> u64 {
             } else {
                 old_union := types::replace(&mut c.no_union, 0);
                 old_opt := types::replace(&mut c.no_option, 0);
+                old_box := types::replace(&mut c.in_box_type, 1);
                 inner := parse_type(&mut c);
+                c.in_box_type = old_box;
                 c.no_union = old_union;
                 c.no_option = old_opt;
                 if (ty_kind(&mut c, inner) == 20) && (ty_env(&mut c, inner) == 0) {
@@ -27917,7 +27922,9 @@ fn parse_type_base(c: &mut C) -> u64 {
             if (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 31) {
                 caps := ty_arg(&mut c, bv);
                 pfx_call = pfx_call | fx_cap_call_bits(caps);
-                pfx_drop_closure = pfx_drop_closure | fx_cap_drop_bits(caps);
+                if c.in_box_type == 0 {
+                    pfx_drop_closure = pfx_drop_closure | fx_cap_drop_bits(caps);
+                }
             } else {
                 if ei >= 16 {
                     property_fail(&mut c, "effect", "effect parameter index exceeds 16 generic parameters");
@@ -31449,6 +31456,10 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
     // not this build's to prove, so the claims are trusted - assumed, not proved - and the callers'
     // proofs take them as the callee's facts (docs/design/effects.md, "Foreign declarations"). They
     // are consumed in every pass, so the next item does not inherit them.
+    if c.fx_pending_ep_names.len() != 0 {
+        c.fx_pending_ep_names = [][]u8();
+        fail(&mut c, "foreign declarations do not take effect parameters");
+    }
     caps := fx_claims_caps(types::replace(&mut c.fx_pending_alloc, 0), types::replace(&mut c.fx_pending_panic, 0), types::replace(&mut c.fx_pending_block, 0), types::replace(&mut c.fx_pending_det, 0));
     claimed_alloc := fx_caps_no_alloc(caps);
     claimed_panic := fx_caps_no_panic(caps);
@@ -33827,6 +33838,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         local_type: s.local_type,
         closure_input: s.closure_input,
         closure_elide_next: s.closure_elide_next,
+        in_box_type: s.in_box_type,
         output_region: s.output_region,
         receiver_region: s.receiver_region,
         input_regions: []u64(),
@@ -33984,6 +33996,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         fx_pending_panic: s.fx_pending_panic,
         fx_pending_block: s.fx_pending_block,
         fx_pending_det: s.fx_pending_det,
+        fx_pending_ep_names: copy_names(&s.fx_pending_ep_names),
         fx_trusted: s.fx_trusted,
         fx_calls: 0,
         fx_entry_panic: copy_numbers(&s.fx_entry_panic),
@@ -35315,7 +35328,8 @@ fn func(c: &mut C, pass: u64, public: u64) {
     if dep != 0 {
         c.in_deprecated = 1;
     }
-    // `$no_alloc`/`$no_panic`/`$deterministic`: the claims this body has to prove (docs/design/effects.md).
+    // `$no_alloc`/`$no_panic`/`$deterministic` (and optional `$E` effect-parameter claims).
+    pending_ep := types::replace(&mut c.fx_pending_ep_names, [][]u8());
     caps := fx_claims_caps(types::replace(&mut c.fx_pending_alloc, 0), types::replace(&mut c.fx_pending_panic, 0), types::replace(&mut c.fx_pending_block, 0), types::replace(&mut c.fx_pending_det, 0));
     claimed_alloc := fx_caps_no_alloc(caps);
     claimed_panic := fx_caps_no_panic(caps);
@@ -35355,6 +35369,13 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.parsing_input = 1;
     if (c.inherent != 0) || (c.current_impl != 0) {
         prepend_impl_params(&mut c);
+    }
+    for epi in pending_ep.len() {
+        ep := effect_param_index(&c, pending_ep[epi]);
+        if ep == 0 {
+            fail(&mut c, "effect attribute names no declared effect parameter on this function");
+        }
+        c.type_bounds[ep - 1] = c.type_bounds[ep - 1] | EFFECT_CLAIMED_BIT;
     }
     resolve_callable_bounds(&mut c);
     if same(name, "print") || same(name, "println") {
@@ -35607,13 +35628,23 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 + ((claimed_block >> 2) & 1) * DROP_NO_HOST
                 + (deterministic != 0).u64() * DROP_DET;
             if c.current_spec != 0 {
-                template := c.specs[c.current_spec - 1].template;
-                claims = claims | (c.funcs[template].no_alloc != 0).u64() * DROP_NO_ALLOC
-                    | (c.funcs[template].no_panic != 0).u64() * DROP_NO_PANIC
-                    | (c.funcs[template].no_block & 1) * DROP_NO_BLOCK
-                    | ((c.funcs[template].no_block >> 1) & 1) * DROP_NO_SUSPEND
-                    | ((c.funcs[template].no_block >> 2) & 1) * DROP_NO_HOST
-                    | (c.funcs[template].deterministic != 0).u64() * DROP_DET;
+                spec_idx := c.current_spec - 1;
+                template := c.specs[spec_idx].template;
+                mut sp_caps := fx_claims_caps(
+                    c.funcs[template].no_alloc,
+                    c.funcs[template].no_panic,
+                    c.funcs[template].no_block,
+                    c.funcs[template].deterministic
+                );
+                sp_args := type_args_for_spec(&mut c, spec_idx);
+                for ei in sp_args.len() {
+                    if (ei < c.funcs[template].bounds.len())
+                        && ((c.funcs[template].bounds[ei] & EFFECT_CLAIMED_BIT) != 0)
+                        && is_type_id(sp_args[ei]) && (ty_kind(&mut c, sp_args[ei]) == 31) {
+                        sp_caps = sp_caps | ty_arg(&mut c, sp_args[ei]);
+                    }
+                }
+                claims = claims | fx_cap_drop_bits(sp_caps);
             }
             // A parameter whose type states its own bounds is the wrapper naming what it uses
             // (`$no_alloc fn discard(f: Fn<drop($no_alloc)>() -> u64)` never calls `f`): the claim
@@ -36931,6 +36962,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
                 fail(&mut c, "an interface method takes effect attributes (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`) only");
             }
         }
+        iface_pending_ep := types::replace(&mut c.fx_pending_ep_names, [][]u8());
         iface_fx_caps := fx_claims_caps(
             types::replace(&mut c.fx_pending_alloc, 0),
             types::replace(&mut c.fx_pending_panic, 0),
@@ -36966,6 +36998,13 @@ fn interface_declaration(c: &mut C, pass: u64) {
                 c.type_bounds.push(own_bounds[k]);
                 c.type_interfaces.push(copy_numbers(&own_sets[k]));
             }
+        }
+        for epi in iface_pending_ep.len() {
+            ep := effect_param_index(&c, iface_pending_ep[epi]);
+            if ep == 0 {
+                fail(&mut c, "effect attribute names no declared effect parameter on this interface method");
+            }
+            c.type_bounds[ep - 1] = c.type_bounds[ep - 1] | EFFECT_CLAIMED_BIT;
         }
         resolve_callable_bounds(&mut c);
         module := private_module(".interface_", id);
@@ -38637,6 +38676,19 @@ fn implementation(c: &mut C, pass: u64) {
         if eat(&mut c, "unsafe") {
             c.pending_unsafe = 1;
         }
+        // Inherit the interface method's effect promises onto this impl method (both pass 2 and pass 3)
+        // so impl bodies are checked against the interface contract without requiring repetition.
+        if is(&mut c, "fn") && (kind_at(&mut c, c.pos + 1) == 1) {
+            mname := tok_text(&mut c, c.pos + 1);
+            abs_fn := find_func(&mut c, private_module(".interface_", contract), mname);
+            if abs_fn != 0 {
+                af := &c.funcs[abs_fn - 1];
+                if af.no_alloc != 0 { c.fx_pending_alloc = 1; c.fx_any = 1; }
+                if af.no_panic != 0 { c.fx_pending_panic = 1; c.fx_any = 1; }
+                if af.no_block != 0 { c.fx_pending_block = c.fx_pending_block | af.no_block; c.fx_any = 1; }
+                if af.deterministic != 0 { c.fx_pending_det = 1; c.fx_any = 1; }
+            }
+        }
         saved_tdep := c.in_deprecated;
         func(&mut c, pass, 0);
         c.in_deprecated = saved_tdep;
@@ -38905,7 +38957,8 @@ fn check_interfaces(c: &mut C) {
                 }
                 abs_fx := (abs_b & EFFECT_PARAM_BIT) != 0;
                 act_fx := (act_b & EFFECT_PARAM_BIT) != 0;
-                if (abs_fx != act_fx) || (abs_fx && (abs_b != act_b)) {
+                ep_mask := 18446744073709551615 ^ EFFECT_CLAIMED_BIT;
+                if (abs_fx != act_fx) || (abs_fx && ((abs_b & ep_mask) != (act_b & ep_mask))) {
                     g := &c.funcs[actual];
                     file := g.file;
                     pos := g.pos;
@@ -38913,6 +38966,10 @@ fn check_interfaces(c: &mut C) {
                     c.file = file;
                     c.pos = pos;
                     fail(&mut c, "method effect parameters do not match the interface");
+                }
+                if abs_fx && ((abs_b & EFFECT_CLAIMED_BIT) != 0) && (act_own_base + k < c.funcs[actual].bounds.len()) {
+                    c.funcs[actual].bounds[act_own_base + k] = c.funcs[actual].bounds[act_own_base + k] | EFFECT_CLAIMED_BIT;
+                    c.fx_any = 1;
                 }
                 marker := intern_args(&mut c, 9, 1000 + k, 0, []u64(), []u64());
                 arguments.push(marker);
@@ -38999,27 +39056,14 @@ fn check_interfaces(c: &mut C) {
                 c.funcs[abstract].deterministic
             );
             if abs_caps != 0 {
-                act_caps := fx_claims_caps(
-                    c.funcs[actual].no_alloc,
-                    c.funcs[actual].no_panic,
-                    c.funcs[actual].no_block,
-                    c.funcs[actual].deterministic
-                );
-                missing_caps := abs_caps & (abs_caps ^ act_caps);
-                if missing_caps != 0 {
-                    file := c.funcs[actual].file;
-                    pos := c.funcs[actual].pos;
-                    if file != 0 {
-                        load_file(&mut c, file);
-                        c.file = file;
-                        c.pos = pos;
-                    }
-                    mut msg := copy_bytes("interface implementation method `");
-                    push_bytes(&mut msg, c.funcs[actual].name);
-                    push_bytes(&mut msg, "` must declare the interface's effect promise: ");
-                    push_bytes(&mut msg, fx_spell_effect_caps(missing_caps));
-                    fail(&mut c, msg);
-                }
+                // Propagate interface method effect promises onto the implementing method so
+                // pass 3, specializations, callers, and `.iface` files all enforce them even when
+                // the `impl` appears before the `interface` or omits redundant attributes.
+                if fx_caps_no_alloc(abs_caps) != 0 { c.funcs[actual].no_alloc = 1; }
+                if fx_caps_no_panic(abs_caps) != 0 { c.funcs[actual].no_panic = 1; }
+                c.funcs[actual].no_block = c.funcs[actual].no_block | fx_caps_no_block_word(abs_caps);
+                if fx_caps_det(abs_caps) != 0 { c.funcs[actual].deterministic = 1; }
+                c.fx_any = 1;
             }
         }
     }
@@ -46818,7 +46862,68 @@ fn fx_attr_form(c: &mut C) -> u64 {
     if same(word, "bounded") {
         fail(&mut c, "`$bounded` was removed");
     }
+    if fx_ep_attr_ahead(&mut c, word) {
+        advance(&mut c);
+        advance(&mut c);
+        c.fx_pending_ep_names.push(word);
+        c.fx_any = 1;
+        return 1;
+    }
     return 0;
+}
+fn fx_ep_attr_ahead(c: &mut C, name: &[u8]) -> bool {
+    mut j := c.pos + 2;
+    mut steps := 0;
+    while (j < c.toks.len()) && (steps < 64) {
+        steps += 1;
+        if is_at(&mut c, j, "$") {
+            j += 1;
+            if (j < c.toks.len()) && (kind_at(&mut c, j) == 1) {
+                j += 1;
+                if (j < c.toks.len()) && is_at(&mut c, j, "(") {
+                    mut pd := 1;
+                    j += 1;
+                    while (j < c.toks.len()) && (pd != 0) {
+                        if is_at(&mut c, j, "(") { pd += 1; }
+                        else if is_at(&mut c, j, ")") { pd -= 1; }
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            return false;
+        }
+        if is_at(&mut c, j, "pub") || is_at(&mut c, j, "unsafe") {
+            j += 1;
+            continue;
+        }
+        break;
+    }
+    if !is_at(&mut c, j, "fn") {
+        return false;
+    }
+    j += 1;
+    if (j >= c.toks.len()) || (kind_at(&mut c, j) != 1) {
+        return false;
+    }
+    j += 1;
+    if (j >= c.toks.len()) || !is_at(&mut c, j, "<") {
+        return false;
+    }
+    mut depth := 1;
+    j += 1;
+    while (j < c.toks.len()) && (depth != 0) {
+        if is_at(&mut c, j, "<") {
+            depth += 1;
+        } else if is_at(&mut c, j, ">") {
+            depth -= 1;
+        } else if (depth == 1) && is_at(&mut c, j, "$") && (j + 1 < c.toks.len())
+            && (kind_at(&mut c, j + 1) == 1) && same(tok_text(&mut c, j + 1), name) {
+            return true;
+        }
+        j += 1;
+    }
+    return false;
 }
 // The record of one function symbol: index + 1, appending a fresh one when this is its first mention.
 // The record of a symbol already mentioned: index + 1, or 0.
@@ -47214,6 +47319,18 @@ fn fx_begin(c: &mut C, sym: &[u8], name: &[u8], file: u64, pos: u64, no_alloc: u
         c.fx_attr_det[k] = c.funcs[template].deterministic;
         if c.funcs[template].no_block != 0 {
             claim_block = claim_block | c.funcs[template].no_block;
+        }
+        sp_args := type_args_for_spec(&mut c, spec);
+        for ei in sp_args.len() {
+            if (ei < c.funcs[template].bounds.len())
+                && ((c.funcs[template].bounds[ei] & EFFECT_CLAIMED_BIT) != 0)
+                && is_type_id(sp_args[ei]) && (ty_kind(&mut c, sp_args[ei]) == 31) {
+                ecaps := ty_arg(&mut c, sp_args[ei]);
+                if fx_caps_no_alloc(ecaps) != 0 { claim_alloc = 1; }
+                if fx_caps_no_panic(ecaps) != 0 { claim_panic = 1; }
+                claim_block = claim_block | fx_caps_no_block_word(ecaps);
+                if fx_caps_det(ecaps) != 0 { c.fx_attr_det[k] = 1; }
+            }
         }
     }
     if claim_alloc != 0 {
@@ -50785,6 +50902,10 @@ fn toplevel_item(c: &mut C, pass: u64) {
         }
         if c.fx_pending_det != 0 {
             fail(&mut c, "`$deterministic` applies to a function");
+        }
+        if c.fx_pending_ep_names.len() != 0 {
+            c.fx_pending_ep_names = [][]u8();
+            fail(&mut c, "an effect-parameter attribute applies to a function");
         }
         if c.fx_pending_block != 0 {
             if (c.fx_pending_block & 4) != 0 {
@@ -58894,7 +59015,7 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         if (ei < effect_slots.len()) && (effect_slots[ei] != 0) && (map[ei] == NO_TYPE) {
             mut caps := 0;
             if (value_bounds[ei] & EFFECT_HAS_DEFAULT_BIT) != 0 {
-                caps = value_bounds[ei] >> 8;
+                caps = (value_bounds[ei] >> 8) & 255;
             }
             caps = caps | enc_caps;
             map[ei] = intern(&mut c, 31, caps);
@@ -102566,6 +102687,7 @@ pub fn main() -> u64 {
         local_type: 0,
         closure_input: 0,
         closure_elide_next: 0,
+        in_box_type: 0,
         output_region: 0,
         receiver_region: 0,
         input_regions: []u64(),
@@ -102723,6 +102845,7 @@ pub fn main() -> u64 {
         fx_pending_panic: 0,
         fx_pending_block: 0,
         fx_pending_det: 0,
+        fx_pending_ep_names: [][]u8(),
         fx_trusted: 0,
         fx_calls: 0,
         fx_entry_panic: []u64(),

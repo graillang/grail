@@ -1027,14 +1027,23 @@ needs a body. See [declarations versus facts](design/effects.md#interface-files)
 
 ### Effect Polymorphism on Callables
 
+- **Interface method effect promises:** An interface method may declare any of the six effect
+  attributes (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`).
+  Every `impl` method automatically inherits and is checked against its interface method's promises
+  (whether or not it repeats the attributes), and callers through `&dyn I`, `Box<dyn I>`, generic
+  `T: I`, and separate `.iface` modules rely on those promises directly.
 - **Effect parameters (`<$E>`):** Functions, methods, and interface methods may declare an effect
   parameter `<$E>` (or with a default constraint `<$E = $no_suspend>`) to parameterize a higher-order
-  operation over the effects its callback is allowed to perform:
-  - Write `$E` as a prefix effect on callable types (`f: $E FnOnce(&mut T) -> R`) and inside
-    `drop($E)` so callers do not need duplicated `*_may_suspend` variants (for example,
+  operation over the effects its callback is allowed to perform, and may attach `$E` directly to the
+  declaration itself (`$E fn run_box<$E>(f: &Box<$E Fn<Owned>(u64) -> u64>, x: u64) -> u64`):
+  - Write `$E` as a prefix effect on callable types (`f: $E FnOnce(&mut T) -> R`,
+    `f: &Box<$E Fn<Owned>(u64) -> u64>`) and inside `drop($E)` so callers do not need duplicated
+    `*_may_suspend` variants (for example,
     `Mutex::lock<$linear R: Owned, $E = $no_suspend>(&self, f: $no_block $E FnOnce(&mut T) -> R)`
     defaults to `$no_suspend` and accepts explicit `m.lock<$none>(|g| ...)` when suspension inside
     the callback is intended).
+  - Boxed callable types (`Box<$E Fn<Owned>(...)>`) only apply `$E` to cleanup effects when
+    `drop($E)` is written explicitly; unboxed `$E Fn(...)` continues to bound its temporary cleanup.
   - Effect arguments may be passed explicitly (`<$no_alloc>`, `<$no_suspend>`, `<$none>`) or
     inferred from the callback and caller's declared effect constraints.
 - An effect attribute on a function automatically bounds its unbounded callable parameters for both

@@ -32910,5 +32910,45 @@
     "source": "enum MyErr { Missing, Bad }\nenum Kind { Red, Blue }\nfn f(flag: bool) -> MyErr!Kind { if flag { .Red } else { .Missing } }\nfn main() {\n    a := match f(true) { Ok(.Red) => 1u64, Ok(.Blue) => 2, Err(_) => 0 };\n    b := match f(false) { Ok(_) => 0u64, Err(.Missing) => 2, Err(.Bad) => 3 };\n    cb: Fn() -> MyErr!Kind = || .Red;\n    c := match cb() { Ok(.Red) => 1u64, Ok(.Blue) => 2, Err(_) => 0 };\n    println(f\"{a}:{b}:{c}\");\n}\n",
     "stdout": "1:2:1\n",
     "note": "Phase 4 (P4.3): expected-type .Variant resolution finds the unique enum member in multi-enum E!T results and closure bodies."
+  },
+  {
+    "name": "p4-iface-effect-promises-all6-inherited",
+    "source": "interface Pure {\n    $no_alloc $no_panic $no_block $no_suspend $no_host $deterministic fn calc(&self, x: u64) -> u64;\n}\nstruct S { k: u64 }\nimpl Pure for S { fn calc(&self, x: u64) -> u64 { x.wrap_add(self.k) } }\n$no_alloc $no_panic $no_block $no_suspend $no_host $deterministic\nfn via_dyn(p: &dyn Pure, x: u64) -> u64 { p.calc(x) }\n$no_alloc $no_panic $no_block $no_suspend $no_host $deterministic\nfn via_gen<T: Pure>(p: &T, x: u64) -> u64 { p.calc(x) }\nfn main() {\n    s := S { k: 4 };\n    println(f\"{via_dyn(&s, 3)}:{via_gen(&s, 5)}\");\n}\n",
+    "stdout": "7:9\n",
+    "note": "Phase 4 (P4.4): all 6 interface method effect promises are inherited and checked on impls without redundant repetition, and honored through both &dyn and generics."
+  },
+  {
+    "name": "p4-iface-effect-impl-before-interface-violated-reject",
+    "source": "struct Bad {}\nimpl Stage for Bad { fn step(&self, x: u64) -> u64 { mut v := []u64(); v.push(x); v[0] } }\ninterface Stage { $no_alloc fn step(&self, x: u64) -> u64; }\nfn main() { b := Bad {}; _ := b.step(1); }\n",
+    "reject": true,
+    "diagnostic": "no_alloc",
+    "note": "Phase 4 (P4.4): an impl declared before its interface still inherits and enforces the interface method's effect promises."
+  },
+  {
+    "name": "p4-iface-effect-generic-impl-violated-reject",
+    "source": "interface Work { $no_alloc fn step(&self, x: u64) -> u64; }\nstruct Wrap<T> { v: T }\nimpl<T> Work for Wrap<T> { fn step(&self, x: u64) -> u64 { mut a := []u64(); a.push(x); a[0] } }\nfn main() { w := Wrap { v: 1u64 }; _ := w.step(7); }\n",
+    "reject": true,
+    "diagnostic": "no_alloc",
+    "note": "Phase 4 (P4.4): a generic impl method inherits and enforces the interface method's effect promises on every specialization."
+  },
+  {
+    "name": "p4-effect-param-boxed-closure-prefix",
+    "source": "$E fn run_box<$E>(f: &Box<$E Fn<Owned>(u64) -> u64>, x: u64) -> u64 { f(x) }\n$no_alloc fn check_na(f: &Box<$no_alloc Fn<Owned>(u64) -> u64>) -> u64 { run_box(f, 5) }\nfn main() {\n    b: Box<$no_alloc Fn<Owned>(u64) -> u64> = Box::new(|x: u64| -> u64 x * 2);\n    println(f\"{check_na(&b)}\");\n}\n",
+    "stdout": "10\n",
+    "note": "Phase 4 (P4.4): `$E fn run_box<$E>(f: &Box<$E Fn<Owned>(...)>)` checks `$E` on specialization without injecting spurious `drop($E)` onto `Box<Fn<Owned>>`."
+  },
+  {
+    "name": "p4-effect-param-prefix-body-violated-reject",
+    "source": "$E fn run_box<$E>(f: &Box<$E Fn<Owned>(u64) -> u64>, x: u64) -> u64 { mut v := []u64(); v.push(x); f(v[0]) }\n$no_alloc fn check_na(f: &Box<$no_alloc Fn<Owned>(u64) -> u64>) -> u64 { run_box(f, 5) }\nfn main() {\n    b: Box<$no_alloc Fn<Owned>(u64) -> u64> = Box::new(|x: u64| -> u64 x * 2);\n    _ := check_na(&b);\n}\n",
+    "reject": true,
+    "diagnostic": "no_alloc",
+    "note": "Phase 4 (P4.4): `$E fn run_box<$E>` rejects a body that violates the instantiated `$E` effect promise."
+  },
+  {
+    "name": "p4-iface-effect-param-prefix-violated-reject",
+    "source": "interface Runner { $E fn run<$E>(&self, f: $E Fn(u64) -> u64, x: u64) -> u64; }\nstruct Bad {}\nimpl Runner for Bad { fn run<$E>(&self, f: $E Fn(u64) -> u64, x: u64) -> u64 { mut a := []u64(); a.push(x); f(a[0]) } }\n$no_alloc fn go(b: &Bad) -> u64 { b.run(|x| x + 1, 2) }\nfn main() { b := Bad {}; _ := go(&b); }\n",
+    "reject": true,
+    "diagnostic": "no_alloc",
+    "note": "Phase 4 (P4.4): `$E fn run<$E>` on an interface method propagates the `$E` claim to impl methods and rejects violations on specialization."
   }
 ]
