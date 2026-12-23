@@ -841,6 +841,11 @@ struct C {
     // kind is already in %rdx, and the `call rt_abort` that follows is written as `call rt_trap`, so
     // the failure reports what failed instead of aborting silently.
     trap_next: u64,
+    // The comparison token of the `assert` being compiled whose sides its failure prints (0: none), and
+    // the two operands once they are evaluated.
+    assert_op: u64,
+    assert_left: Val,
+    assert_right: Val,
     mir_trap_kind: u64,
     // 1 with --verify-facts: the lifter checks every word a fact treats as an f32, and every word
     // it treats as a sequence header.
@@ -38666,6 +38671,9 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         f1_counts: []u64(),
         f1_ord: s.f1_ord,
         trap_next: s.trap_next,
+        assert_op: 0,
+        assert_left: val(0, NO_TYPE),
+        assert_right: val(0, NO_TYPE),
         mir_trap_kind: s.mir_trap_kind,
         verify_facts: s.verify_facts,
         boxed: []u64(),
@@ -72202,6 +72210,121 @@ fn print_value_inner(c: &mut C, input: Val, newline: u64, keep: u64) {
 }
 // `dbg(x)` and `x.dbg()`: print `[file:line] source = value` for the value of the tokens
 // [expr_start, expr_end), the line being that of token `at`, and give the value back unchanged.
+// The one comparison an `assert(a == b)` is made of, as its operator's token; 0 when the condition is
+// anything else (`a == b && ..`, a call, two comparisons). The cursor is at the condition.
+fn assert_comparison(c: &mut C) -> u64 {
+    if c.raw != 0 {
+        return 0;
+    }
+    mut depth := 0;
+    mut found := 0;
+    mut i := c.pos;
+    while i < c.toks.len() {
+        k := kind_at(&mut c, i);
+        if (k == 40) || (k == 91) || (k == 123) {
+            depth += 1;
+        } else if (k == 41) || (k == 93) || (k == 125) {
+            if depth == 0 {
+                return found;
+            }
+            depth -= 1;
+        } else if depth == 0 {
+            if is_comparison(k) {
+                if found != 0 {
+                    return 0;
+                }
+                found = i;
+            } else if (k == 273) || (k == 274) || (k == 44) {
+                return 0;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+// Whether a failed assertion can still show the operand in `toks[lo..hi]`: a number, bool or char is
+// a word of its own; text only where a name or a literal keeps it alive after the comparison.
+fn assert_shows(c: &mut C, v: Val, lo: u64, hi: u64) -> bool {
+    if (v.ty == NO_TYPE) || !is_type_id(v.ty) {
+        return false;
+    }
+    if scalar(&mut c, v.ty) {
+        k := ty_kind(&mut c, base_type(&mut c, v.ty));
+        return (k == 1) || (k == 18) || (k == 19) || (k == 21) || (k == 22);
+    }
+    ty := if ty_kind(&mut c, v.ty) == 7 { ty_arg(&mut c, v.ty) } else { v.ty };
+    if !text_receiver(&mut c, ty) {
+        return false;
+    }
+    for i in lo..hi {
+        k := kind_at(&mut c, i);
+        if (k != 1) && (k != 46) && (k != 3) {
+            return false;
+        }
+    }
+    return true;
+}
+// An operand that is a constant as written - a text literal, `.Ready`, `None`, `Some(1)` - is shown
+// as written.
+fn assert_constant(c: &mut C, lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        k := kind_at(&mut c, i);
+        if k == 1 {
+            first := tok_text(&mut c, i)[0];
+            if ((first >= 97) && (first <= 122)) && (kind_at(&mut c, i + 1) != 260) {
+                return false;
+            }
+        } else if (k != 2) && (k != 3) && (k != 4) && (k != 40) && (k != 41) && (k != 44) && (k != 45) && (k != 46) && (k != 260) {
+            return false;
+        }
+    }
+    return lo < hi;
+}
+// One side of a failed assertion, appended to `acc` under `label`; nothing when it cannot be shown.
+fn assert_side(c: &mut C, acc: u64, label: &[u8], v: Val, lo: u64, hi: u64) {
+    if assert_shows(&mut c, v, lo, hi) {
+        format_raw(&mut c, acc, label);
+        _ := format_arg(&mut c, acc, v);
+    } else if assert_constant(&mut c, lo, hi) {
+        format_raw(&mut c, acc, label);
+        written := c.src[c.toks[lo].start..c.toks[hi - 1].end].to_vec();
+        format_raw(&mut c, acc, written);
+    } else if (hi == lo + 1) && (kind_at(&mut c, lo) == 1) && is_type_id(v.ty) && (ty_kind(&mut c, v.ty) != 7) && is_local_slot(&mut c, v.t) {
+        // A local vector or array of numbers or text, or one whose type has `$derive(Debug)`.
+        k := ty_kind(&mut c, v.ty);
+        if ((k == 6) || (k == 27)) && (element_code(&mut c, v.ty) != 0) {
+            format_raw(&mut c, acc, label);
+            _ := format_arg(&mut c, acc, v);
+            format_raw(&mut c, acc, "\n");
+            return;
+        }
+        shown := debug_iface_value(&mut c, v.t, v.ty, v.ty);
+        if shown.ty == NO_TYPE {
+            return;
+        }
+        format_raw(&mut c, acc, label);
+        invoke(&mut c, "rt_fmt_seq", two(acc, shown.t));
+    } else {
+        return;
+    }
+    format_raw(&mut c, acc, "\n");
+}
+// The failing branch of `assert(a == b)` writes both sides before the report. The program is already
+// stopping here, so what the text takes is no effect of the function.
+fn assert_sides(c: &mut C, lo: u64, op: u64, hi: u64) {
+    if op == 0 {
+        return;
+    }
+    left := c.assert_left;
+    right := c.assert_right;
+    edges := c.fx_edge_from.len();
+    acc := invoke(&mut c, "rt_new", []u64());
+    assert_side(&mut c, acc, "  left: ", left, lo, op);
+    assert_side(&mut c, acc, " right: ", right, op + 1, hi);
+    fd := imm(&mut c, 2);
+    _ := invoke(&mut c, "rt_write_text", two(fd, acc));
+    fx_edges_truncate(&mut c, edges);
+}
 fn dbg_emit(c: &mut C, at: u64, expr_start: u64, expr_end: u64, v: Val) -> Val {
     mut prefix := copy_bytes("[");
     path := file_path(&mut c, c.file);
@@ -83209,7 +83332,11 @@ fn pat_build_shape(c: &mut C, sa: &mut patterns::ShapeArena, ty0: u64, depth: u6
     if (depth > max_depth) || (depth > 12) || (ty0 == NO_TYPE) || !is_type_id(ty0) {
         return patterns::push_shape(sa, patterns::shape_infinite());
     }
-    ty := base_type(&mut c, ty0);
+    // A pattern looks through a reference, so what it covers is the referent's shape.
+    mut ty := base_type(&mut c, ty0);
+    while ty_kind(&mut c, ty) == 7 {
+        ty = base_type(&mut c, ty_arg(&mut c, ty));
+    }
     if is_bool(&mut c, ty) {
         return patterns::push_shape(sa, patterns::shape_bool());
     }
@@ -83497,11 +83624,36 @@ fn pat_check_int_bounds(c: &mut C, ty: u64, mag: u64, neg: u64, is_char: u64, is
     return mag;
 }
 
+// The type a pattern of kind `pk` looks inside when its value of type `ty` is a reference: the
+// referent, at any depth (`(.X(s), .P)` on `(&A, &B)`, `Some(.X(s))` on `(&A)?`). A name, `_`, `as`
+// and `|` take the reference as it is, so theirs is `NO_TYPE`.
+fn pat_referent(c: &mut C, pk: u64, ty: u64) -> u64 {
+    if ty_kind(&mut c, ty) != 7 {
+        return NO_TYPE;
+    }
+    if (pk == patterns::PAT_VARIANT) || (pk == patterns::PAT_STRUCT) || (pk == patterns::PAT_TUPLE)
+        || (pk == patterns::PAT_BOOL) || (pk == patterns::PAT_INT) || (pk == patterns::PAT_RANGE)
+        || (pk == patterns::PAT_TEXT) || (pk == patterns::PAT_SLICE) {
+        return ty_arg(&mut c, ty);
+    }
+    return NO_TYPE;
+}
 fn pat_check(c: &mut C, a: &mut patterns::PatArena, pid: u64, ty0: u64, byref: u64, refmode: u64) {
     ty := base_type(&mut c, ty0);
     a.pats[pid].resolved_ty = ty0;
     pk := a.pats[pid].kind;
     at := a.pats[pid].at;
+    referent := pat_referent(&mut c, pk, ty);
+    if referent != NO_TYPE {
+        if (byref != 0) && (refmode == 0) && (ty_mode(&mut c, ty) != 0) {
+            diag_help(&mut c, "take the outer value by `&mut`, or bind this part to a name and match on it separately");
+            fail_at(&mut c, at, "this pattern would look through a `&mut` that is itself behind a shared reference");
+        }
+        // Through a shared reference, everything inside is shared.
+        mode := if (byref != 0) && (refmode == 0) { 0 } else { ty_mode(&mut c, ty) };
+        pat_check(&mut c, a, pid, referent, 1, mode);
+        return;
+    }
 
     if pk == patterns::PAT_WILD {
         return;
@@ -84283,6 +84435,9 @@ fn pat_check_obligations(c: &mut C, a: &patterns::PatArena, sa: &patterns::Shape
         return;
     }
     ty := base_type(&mut c, ty0);
+    if ty_kind(&mut c, ty) == 7 {
+        return; // borrowed: nothing here is the match's to handle
+    }
     p := &a.pats[pid];
     pk := p.kind;
 
@@ -84557,6 +84712,12 @@ fn pat_test(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0: u64, by
     if (pk == patterns::PAT_WILD) || (pk == patterns::PAT_BIND) {
         return;
     }
+    referent := pat_referent(&mut c, pk, ty);
+    if referent != NO_TYPE {
+        inside := ref_load(&mut c, slot, referent);
+        pat_test(&mut c, a, pid, inside, referent, 1, fail_lbl);
+        return;
+    }
     if pk == patterns::PAT_AS {
         pat_test(&mut c, a, p.kids[0], slot, ty, byref, fail_lbl);
         return;
@@ -84772,6 +84933,18 @@ fn pat_make_ref_slot(c: &mut C, owner_slot: u64, parent_place: u64, field_idx: u
     return borrow_reference(&mut c, addr_slot, refty, owner_slot, target, refmode);
 }
 
+// The bindings of a pattern that looks through the reference in `slot`, a part of what `owner_slot`
+// holds: the reference is copied out with its loans and its referent is bound by reference, as
+// `match` on a reference does at the top.
+fn pat_bind_referent(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0: u64, referent: u64, mode: u64, owner_slot: u64, out: &mut PatBinds) {
+    held_ty := if mode == 0 { reference_type(&mut c, referent, 0) } else { ty0 };
+    held := mir_word_copy(&mut c, slot, held_ty);
+    own(&mut c, held, held_ty);
+    projected_source(&mut c, place_of(&mut c, owner_slot), held, held_ty);
+    inside := deref(&mut c, val(held, held_ty));
+    pat_bind_ref(&mut c, a, pid, inside.t, 0, inside.ty, mode, inside.t, 0, out);
+}
+
 // Borrowed Phase 2 binding: used for `match &x`, `match &mut x`, slices, AND match guards!
 // NEVER moves, drops, or frees anything.
 fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slot: u64, ty0: u64, refmode: u64, owner_slot: u64, parent_place: u64, out: &mut PatBinds) {
@@ -84781,6 +84954,12 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
     cur_place := if parent_place != 0 { parent_place } else { place_of(&mut c, owner_slot) };
 
     if (pk == patterns::PAT_WILD) || (pk == patterns::PAT_BOOL) || (pk == patterns::PAT_INT) || (pk == patterns::PAT_RANGE) || (pk == patterns::PAT_TEXT) {
+        return;
+    }
+    referent := pat_referent(&mut c, pk, ty);
+    if referent != NO_TYPE {
+        mode := if refmode == 0 { 0 } else { ty_mode(&mut c, ty) };
+        pat_bind_referent(&mut c, a, pid, slot, ty0, referent, mode, owner_slot, out);
         return;
     }
     if pk == patterns::PAT_BIND {
@@ -85137,6 +85316,12 @@ fn pat_bind_owned(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0: u
         if !keep_copy {
             pat_defer_drop(&mut c, slot, ty, owner_slot);
         }
+        return;
+    }
+    referent := pat_referent(&mut c, pk, ty);
+    if referent != NO_TYPE {
+        mode := ty_mode(&mut c, ty);
+        pat_bind_referent(&mut c, a, pid, slot, ty0, referent, mode, owner_slot, out);
         return;
     }
     if pk == patterns::PAT_BIND {
@@ -85724,6 +85909,11 @@ fn unified_match(c: &mut C) {
             gmark := c.locals.len();
             gpayloads := c.resources.len();
             mut gbinds := pat_binds_new();
+            if (c.raw == 0) && (byref == 0) && (place_of(&mut c, xt) == 0) {
+                // A Copy value the `match` built itself (`match (s, e)`) has no place for the guard's
+                // bindings to borrow until it is given one.
+                _ := pointer_place(&mut c, xt, xty);
+            }
             pat_bind_ref(&mut c, &arena, pid, xt, 0, xty, 0, xt, 0, &mut gbinds);
             pat_install_binds(&mut c, &gbinds, arms[i].guard_lo);
             c.pos = arms[i].guard_lo;
@@ -96300,6 +96490,10 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 }
                             }
                             mut rty := right.ty;
+                            if (c.assert_op != 0) && (rstart == c.assert_op + 1) {
+                                c.assert_left = val(t, ty);
+                                c.assert_right = val(right.t, rty);
+                            }
                             // A typed enum is its discriminant: `==` and `!=` compare the words.
                             if (c.raw == 0) && ((k == 258) || (k == 259)) && (typed_enum(&mut c, ty) != NO_TYPE)
                                 && (typed_enum(&mut c, rty) != NO_TYPE) {
@@ -103296,7 +103490,11 @@ fn statement_body(c: &mut C) {
     if statement_builtin(&mut c, "assert") {
         expect(&mut c, "(");
         at_at := c.pos;
+        watched := types::replace(&mut c.assert_op, assert_comparison(&mut c));
+        c.assert_left = val(0, NO_TYPE);
+        c.assert_right = val(0, NO_TYPE);
         v := expr(&mut c, 0);
+        op := types::replace(&mut c.assert_op, watched);
         at_end := c.pos;
         if c.raw == 0 {
             strict_condition(&mut c, v.ty);
@@ -103305,6 +103503,7 @@ fn statement_body(c: &mut C) {
         expect(&mut c, ";");
         ok := label(&mut c);
         branch_if_nz(&mut c, v.t, true, ok);
+        assert_sides(&mut c, at_at, op, at_end);
         site_kind(&mut c, 12);
         abort_out(&mut c, true);
         mark(&mut c, ok);
@@ -113625,6 +113824,9 @@ pub fn run_compiler() -> u64 {
         f1_counts: []u64(),
         f1_ord: 0,
         trap_next: 0,
+        assert_op: 0,
+        assert_left: val(0, NO_TYPE),
+        assert_right: val(0, NO_TYPE),
         mir_trap_kind: 0,
         verify_facts: 0,
         boxed: []u64(),

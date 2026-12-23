@@ -2,7 +2,9 @@
 
 - **Phase 8: C string pointers keep their borrow (memory safety).** A `CStr` bound to a new variable (`p := bytes.cstr()`) lost its loan, so the bytes could be changed, moved or dropped while C still held the pointer. That is now `error[E0008]`, as it already was for `cptr()`.
 - **Phase 8: fixed arrays have every slice method.** `[N]T` values, fields, references and temporaries answer the library methods of `[T]` (`sort`, `iter`, `max`, `windows`, `to_vec`, `join`, ...), where only `len`, `swap`, `reverse` and `contains` worked before. `sort`, `sort_by`, `sort_by_key`, `is_sorted`, `min_index`, `max_index`, `binary_search`, `min_by_key` and `max_by_key` moved from vectors to slices, so `&mut [T]` sorts too. `&mut self` methods of `[u8]` can be called on a byte vector directly. The new composition table `t15_slice_receivers_x_methods` checks 504 combinations.
+- **Phase 8: patterns look through references at any depth.** `match (a, b)` on two references, `Some(.X(s))` on an optional reference, and literal, text, tuple and struct patterns below the top level all match the referent and bind by reference. A guard on a `match` over a tuple built in place no longer fails with `borrow target is not tracked`.
 - **Phase 8 diagnostics and polish:**
+  - A failed `assert(a == b)`, or any single comparison, prints both sides before the report.
   - An operator on a type parameter whose bounds lack it names the interface to add (`K: ops::Eq`), where it used to report `expected u64, found &K`.
   - The unbraced match-arm error names the statement you wrote instead of always showing `if`.
   - `for x in &s.items` counts as unable to fail in `$no_panic` code wherever the vector lives: the loop borrows it, so its length cannot change.

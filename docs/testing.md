@@ -4,6 +4,23 @@ Every suite runs from the repository root with Bun. The compiler is built on dem
 content under `.work/native/<hash>/`; the tools print the compiler path when `GRAIL_COMPILER` is not
 set.
 
+## Assertions
+
+`assert(condition);` stops the program when the condition is false. When the condition is one comparison,
+the failure prints both sides first:
+
+```
+  left: 41
+ right: 42
+error: assertion failed
+ --> tests/sum.grl:4:5
+```
+
+Numbers, `bool` and `char` always show. Text, vectors and values whose type has `$derive(Debug)` show when
+the operand is a name or a constant; the result of a call other than a number does not, because it may
+already be gone. An `assert` in `$no_alloc` code keeps that promise: the text is built only once the program
+is stopping.
+
 ## Generated properties and byte replay
 
 Use `property` from a project program. For example:
