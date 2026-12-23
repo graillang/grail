@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Blood Dialectic Tier 0 — B0.4 (close the `$linear enum` defining-module hole):**
+  - Restricted `$linear enum` variant construction (qualified, dot-shorthand, struct variants, generic enums, and `from_*`) and by-value / `&mut` variant matching across every pattern position (`match`, `if`, `while`, `:= else`, `for`, parameters, and nested patterns) to the enum's defining module (`linear_enum_foreign` in `compiler/native.grl`), while keeping `&` read-only matching legal everywhere and leaving plain enums/`Option`/`E!T` carrying linear payloads matchable everywhere (still checked for linear consumption via `E6202`).
+  - Added an explicit diagnostic rejecting `$linear enum` combined with a scalar integer representation (`: u8`, etc.) and added full 4-backend (`native`, `--release` LLVM, `--backend=mir-llvm`, `--check`) plus `.iface` separate-compilation tests in `tools/test-cli.mjs`; updated `docs/reference.md` and `book/chapters/enums-and-errors.md`.
+  - Fixed `pv_nonzero_divisor` to delegate virtual f-string holes (`println(f"{12 / n}")`) to the enclosing file via `vd_hole_source`, matching `pv_local_relation` and keeping `test-cli.mjs` contained-trap `W0003` + `--verify-facts` checks green.
+
 - **Blood Dialectic Tier 0 — B0.2 (compiler-computed `grail test --reuse`):**
   - Replaced the unsound module-name blacklist and advisory `--report inputs` text scraper in `compiler/cli.grl::test_closed` (used by `grail test --reuse` and `grail edit`) with a fail-closed whole-program compiler proof (`grail check --report reuse`, `fx_reuse_report` in `compiler/native.grl`) and bumped the reuse cache key format to `grail-test 2`.
   - Reuse is now allowed only when every function reachable from `main` (including `Drop` hooks) has a Grail body, `main` takes no external arguments, and nothing reachable uses `unsafe`, `static`, `Atomic`, raw float bits, suspending/concurrent runtime helpers, foreign `extern "C"` calls (even if declared `$no_host` or `$deterministic`), indirect/`dyn`/unknown calls, or `host::*` calls outside `exit`/console printing.

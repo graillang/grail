@@ -162,6 +162,12 @@ one still live at an early `return`, `?`, `break` or `continue`, and one inside 
 vector, option or box that is dropped are all refused. Moving a field out of a record discharges
 that field, so `b.result.ignore()` lets the rest of `b` drop normally.
 
+An enum declared `$linear enum` has its variants sealed to its defining module for construction,
+by-value matching, and `&mut` matching (across every pattern position); callers outside the module
+may still inspect it through `&`, pass it by value to the module's consuming functions, or wrap it
+in plain enums, `Option`, or `E!T` (which inherit linearity from the payload while staying
+matchable everywhere).
+
 A generic function may drop the values of its type parameters, so a result instantiates only a
 parameter declared `$linear T`, and that function's body is checked as if every `T` must be consumed
 (E6201):

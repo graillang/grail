@@ -2520,4 +2520,126 @@ fn main() { f(); }
   assert.equal(rLoc2.status, 0, `p71 local derive verify failed: ${rLoc2.stdout}${rLoc2.stderr}`);
   checks += 5;
 }
+// B0.4: `$linear enum` defining-module restriction across construction, by-value match,
+// and `&mut` match in every pattern position; `&` match and plain enums wrapping linear
+// payloads stay legal everywhere; verified across native, LLVM (--release), MIR-LLVM,
+// --check interpreter, and `.iface` separate compilation.
+{
+  const b04 = join(work, 'b04-linear-enum');
+  mkdirSync(b04, { recursive: true });
+  writeFileSync(join(b04, 'tok.grl'), [
+    'module tok;',
+    '$linear pub enum Ticket { Open(u64), Named { id: u64 }, Closed }',
+    '$linear pub enum State { Ready, Done }',
+    '$linear pub enum GenTok<T> { Val(T), Empty }',
+    'pub fn open(id: u64) -> Ticket { Ticket::Open(id) }',
+    'pub fn open_named(id: u64) -> Ticket { Ticket::Named { id: id } }',
+    'pub fn bump(t: &mut Ticket) {',
+    '    match t { .Open(x) => { x.* = x.* + 1; }, .Named { id } => { id.* = id.* + 10; }, .Closed => {} }',
+    '}',
+    'pub fn close(t: Ticket) -> u64 {',
+    '    match t { .Open(x) => x, .Named { id } => id, .Closed => 0 }',
+    '}',
+    'pub fn make_state() -> State { if Some(s) := State::from_u64(0) { return s; } return State::Ready; }',
+    'pub fn finish_state(s: State) -> u64 { match s { .Ready => 1, .Done => 2 } }',
+    'pub fn make_gen<T>(v: T) -> GenTok<T> { GenTok::Val(v) }',
+    'pub fn close_gen<T>(g: GenTok<T>, fallback: T) -> T { match g { .Val(v) => v, .Empty => fallback } }',
+  ].join('\n') + '\n');
+
+  const badCases = [
+    ['ctor_qual', 'use tok;\nfn main() { t := tok::Ticket::Open(1); _ := tok::close(t); }\n', 'can only be constructed in its defining module'],
+    ['ctor_dot', 'use tok;\nfn f() -> tok::Ticket { .Open(1) }\nfn main() { _ := tok::close(f()); }\n', 'can only be constructed in its defining module'],
+    ['ctor_struct_var', 'use tok;\nfn main() { t := tok::Ticket::Named { id: 1 }; _ := tok::close(t); }\n', 'can only be constructed in its defining module'],
+    ['ctor_from_int', 'use tok;\nfn main() { if Some(s) := tok::State::from_u64(0) { _ := tok::finish_state(s); } }\n', 'can only be constructed in its defining module'],
+    ['ctor_gen', 'use tok;\nfn main() { g := tok::GenTok::Val(7); _ := tok::close_gen(g, 0); }\n', 'can only be constructed in its defining module'],
+    ['match_val', 'use tok;\nfn main() { t := tok::open(1); _ := match t { .Open(x) => x, .Named { id } => id, .Closed => 0 }; }\n', 'can only be matched by value in its defining module'],
+    ['if_val', 'use tok;\nfn main() { t := tok::open(1); if .Open(x) := t { println(f"{x}"); } }\n', 'can only be matched by value in its defining module'],
+    ['else_val', 'use tok;\nfn main() { t := tok::open(1); .Open(x) := t else { return; }; println(f"{x}"); }\n', 'can only be matched by value in its defining module'],
+    ['nested_opt_val', 'use tok;\nfn main() { o: tok::Ticket? = Some(tok::open(1)); _ := match o { Some(.Open(x)) => x, _ => 0 }; }\n', 'can only be matched by value in its defining module'],
+    ['nested_tuple_val', 'use tok;\nfn main() { p := (tok::open(1), 2); _ := match p { (.Open(x), y) => x + y, _ => 0 }; }\n', 'can only be matched by value in its defining module'],
+    ['match_mut', 'use tok;\nfn main() { mut t := tok::open(1); match &mut t { .Open(x) => { x.* = 9; }, _ => {} } _ := tok::close(t); }\n', 'can only be matched through `&mut` in its defining module'],
+    ['param_mut', 'use tok;\nfn tamper(t: &mut tok::Ticket) { match t { .Open(x) => { x.* = 9; }, _ => {} } }\nfn main() { mut t := tok::open(1); tamper(&mut t); _ := tok::close(t); }\n', 'can only be matched through `&mut` in its defining module'],
+    ['if_mut', 'use tok;\nfn main() { mut t := tok::open(1); if .Open(x) := &mut t { x.* = 9; } _ := tok::close(t); }\n', 'can only be matched through `&mut` in its defining module'],
+    ['else_mut', 'use tok;\nfn main() { mut t := tok::open(1); .Open(x) := &mut t else { _ := tok::close(t); return; }; x.* = 9; _ := tok::close(t); }\n', 'can only be matched through `&mut` in its defining module'],
+    ['nested_opt_mut', 'use tok;\nfn main() { mut o: tok::Ticket? = Some(tok::open(1)); match &mut o { Some(.Open(x)) => { x.* = 9; }, _ => {} } if Some(t) := o { _ := tok::close(t); } }\n', 'can only be matched through `&mut` in its defining module'],
+    ['slice_mut', 'use tok;\nfn main() { mut xs := []tok::Ticket[tok::open(1)]; match &mut xs[..] { [.Open(x)] => { x.* = 9; }, _ => {} } while Some(t) := xs.pop() { _ := tok::close(t); } }\n', 'can only be matched through `&mut` in its defining module'],
+    ['plain_enum_still_linear', 'use tok;\nenum Wrap { Hold(tok::Ticket), Empty }\nfn main() { w := Wrap::Hold(tok::open(1)); }\n', 'E6202'],
+    ['typed_repr_linear', '$linear enum Bad: u8 { A = 0 }\nfn main() {}\n', 'cannot have a scalar integer representation'],
+  ];
+  for (const [name, src, want] of badCases) {
+    const f = join(b04, `${name}.grl`);
+    writeFileSync(f, src);
+    for (const [mode, args] of [
+      ['native', ['build', '--module-root', b04, '-o', join(b04, `${name}.nat`), f]],
+      ['llvm', ['build', '--release', '--module-root', b04, '-o', join(b04, `${name}.llvm`), f]],
+      ['mir-llvm', ['build', '--backend=mir-llvm', '--module-root', b04, '-o', join(b04, `${name}.mir`), f]],
+      ['check', ['run', '--check', '--module-root', b04, f]],
+    ]) {
+      const r = spawnSync(grail, args, { cwd: b04, encoding: 'utf8', timeout: 30_000 });
+      assert.notEqual(r.status, 0, `b04 ${name} (${mode}) must be refused`);
+      assert.ok((r.stdout + r.stderr).includes(want), `b04 ${name} (${mode}) diag mismatch: ${r.stdout}${r.stderr}`);
+    }
+    checks++;
+  }
+
+  const goodFile = join(b04, 'good.grl');
+  writeFileSync(goodFile, [
+    'use tok;',
+    'enum Wrap { Hold(tok::Ticket), Empty }',
+    'fn inspect_ref(t: &tok::Ticket) -> u64 { match t { .Open(x) => x, .Named { id } => id, .Closed => 0 } }',
+    'fn main() {',
+    '    mut t := tok::open(5);',
+    '    a := match &t { .Open(x) => x, _ => 0 };',
+    '    b := inspect_ref(&t);',
+    '    mut c := 0;',
+    '    if .Open(x) := &t { c = x; }',
+    '    tok::bump(&mut t);',
+    '    d := match t { whole => tok::close(whole) };',
+    '    mut n := tok::open_named(2);',
+    '    tok::bump(&mut n);',
+    '    e := tok::close(n);',
+    '    s := tok::make_state();',
+    '    sf := match &s { .Ready => 10, .Done => 20 };',
+    '    sv := tok::finish_state(s);',
+    '    g := tok::make_gen(33);',
+    '    gr := match &g { .Val(v) => v, .Empty => 0 };',
+    '    gv := tok::close_gen(g, 0);',
+    '    mut w := Wrap::Hold(tok::open(7));',
+    '    if .Hold(inner) := &mut w { tok::bump(inner); }',
+    '    wv := match w { .Hold(inner) => tok::close(inner), .Empty => 0 };',
+    '    mut o: tok::Ticket? = Some(tok::open(9));',
+    '    mut ov := 0;',
+    '    if Some(.Open(x)) := &o { ov = x; }',
+    '    if Some(inner) := &mut o { tok::bump(inner); }',
+    '    ov2 := match o { Some(inner) => tok::close(inner), None => 0 };',
+    '    mut r: u64!tok::Ticket = Ok(tok::open(4));',
+    '    if Ok(inner) := &mut r { tok::bump(inner); }',
+    '    rv := match r { Ok(inner) => tok::close(inner), Err(code) => code };',
+    '    println(f"{a} {b} {c} {d} {e} {sf} {sv} {gr} {gv} {wv} {ov} {ov2} {rv}");',
+    '}',
+  ].join('\n') + '\n');
+  const wantOut = '5 5 5 6 12 10 1 33 33 8 9 10 5\n';
+  for (const [mode, args] of [
+    ['native', ['run', '--module-root', b04, goodFile]],
+    ['llvm', ['run', '--release', '--module-root', b04, goodFile]],
+    ['mir-llvm', ['run', '--backend=mir-llvm', '--module-root', b04, goodFile]],
+    ['check', ['run', '--check', '--module-root', b04, goodFile]],
+  ]) {
+    const r = spawnSync(grail, args, { cwd: b04, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(r.status, 0, `b04 good (${mode}) failed: ${r.stdout}${r.stderr}`);
+    assert.equal(r.stdout, wantOut, `b04 good (${mode}) output mismatch`);
+    checks++;
+  }
+  const b04If = join(b04, 'ifaces');
+  const rEmit = spawnSync(grail, ['check', '--no-entry', '--emit-interface', b04If, join(b04, 'tok.grl')], { cwd: b04, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rEmit.status, 0, `b04 emit-interface failed: ${rEmit.stdout}${rEmit.stderr}`);
+  for (const name of ['ctor_qual', 'match_val', 'match_mut']) {
+    const rBadIf = spawnSync(grail, ['check', '--interface', b04If, join(b04, `${name}.grl`)], { cwd: b04, encoding: 'utf8', timeout: 30_000 });
+    assert.notEqual(rBadIf.status, 0, `b04 .iface ${name} must fail`);
+    assert.ok((rBadIf.stdout + rBadIf.stderr).includes('defining module'), rBadIf.stdout + rBadIf.stderr);
+  }
+  const rGoodIf = spawnSync(grail, ['check', '--interface', b04If, goodFile], { cwd: b04, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rGoodIf.status, 0, `b04 .iface good failed: ${rGoodIf.stdout}${rGoodIf.stderr}`);
+  checks += 4;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

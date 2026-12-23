@@ -21706,6 +21706,15 @@ fn pv_nonzero_divisor(c: &mut C, lo0: u64, hi0: u64) -> bool {
         return false;
     }
     if !vd_fits(&mut c) { return vd_count(&mut c, 2, false); }
+    if (lo == 2) && (diag_offset(&c) != 0) {
+        src := vd_hole_source(&mut c);
+        if src != 0 {
+            i := src - 1;
+            ok := validate::terms_ok(&c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, term, 6, "0", 0, false, c.contracts_mode == 0)
+                || validate::terms_ok(&c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, "0", 0, term, 0, false, c.contracts_mode == 0);
+            return vd_count(&mut c, 2, ok);
+        }
+    }
     valid := validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, term, 6, "0", 0, false, c.contracts_mode == 0)
         || validate::terms_ok(&c.toks, &c.src, &c.brace_match, lo, "0", 0, term, 0, false, c.contracts_mode == 0);
     return vd_count(&mut c, 2, valid);
@@ -33212,7 +33221,10 @@ fn decl(c: &mut C, pass: u64) {
     // `enum Mode: u8 { Opaque = 0, Alpha = 1 }`: a C-compatible typed enum, held as a scalar of the
     // named integer type that is its discriminant (grail-0.4.0-spec.md, 3).
     mut repr := NO_TYPE;
-    if (is_enum != 0) && (unsafe_decl == 0) && (linear == 0) && is(&mut c, ":") {
+    if (is_enum != 0) && (unsafe_decl == 0) && is(&mut c, ":") {
+        if linear != 0 {
+            fail(&mut c, "a `$linear` enum cannot have a scalar integer representation (typed enums are `Copy`)");
+        }
         advance(&mut c);
         at_repr := c.pos;
         rname := ident(&mut c);
@@ -64129,10 +64141,32 @@ fn enum_from_int(c: &mut C, d: u64, name: &[u8], from_ty: u64) -> Val {
     own(&mut c, slot, opt);
     return val(slot, opt);
 }
+fn linear_enum_foreign(c: &C, d: u64) -> bool {
+    if (c.raw != 0) || (c.decls[d].is_enum == 0) || (c.decls[d].is_linear == 0) {
+        return false;
+    }
+    home := c.decls[d].module[..];
+    if same(c.module, home) || same(c.module, "runtime") || same(home, "runtime") || ((home.len() != 0) && (home[0] == 46)) {
+        return false;
+    }
+    return true;
+}
 fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
     decl := &c.decls[d];
     if decl.is_enum == 0 {
         fail(&mut c, "variant constructor requires enum");
+    }
+    if linear_enum_foreign(&c, d) {
+        mut msg := copy_bytes("`$linear` enum `");
+        push_bytes(&mut msg, c.decls[d].name);
+        push_bytes(&mut msg, "` can only be constructed in its defining module `");
+        push_bytes(&mut msg, c.decls[d].module);
+        push_bytes(&mut msg, "`");
+        mut help := copy_bytes("call a constructor function in `");
+        push_bytes(&mut help, c.decls[d].module);
+        push_bytes(&mut help, "` instead");
+        diag_help(&mut c, help);
+        fail(&mut c, msg);
     }
     if (find_field_or_none(&mut c, d, name) == NO_TYPE) && is_fieldless_enum_decl(&c, d) && is(&mut c, "(") {
         fty := enum_from_int_ty(&mut c, name);
@@ -82651,6 +82685,22 @@ fn pat_check(c: &mut C, a: &mut patterns::PatArena, pid: u64, ty0: u64, byref: u
         vname := a.pats[pid].name.clone();
         is_opt := same(c.decls[d].module, ".option");
         is_res := is_result_union(&mut c, ty) || same(c.decls[d].module, ".result");
+        if !is_opt && !is_res && linear_enum_foreign(&c, d) && ((byref == 0) || (refmode != 0)) {
+            mut msg := copy_bytes("`$linear` enum `");
+            push_bytes(&mut msg, c.decls[d].name);
+            if byref == 0 {
+                push_bytes(&mut msg, "` can only be matched by value in its defining module `");
+            } else {
+                push_bytes(&mut msg, "` can only be matched through `&mut` in its defining module `");
+            }
+            push_bytes(&mut msg, c.decls[d].module);
+            push_bytes(&mut msg, "`");
+            mut help := copy_bytes("match through `&` to inspect it, or pass it to a consuming function in `");
+            push_bytes(&mut help, c.decls[d].module);
+            push_bytes(&mut help, "`");
+            diag_help(&mut c, help);
+            fail_at(&mut c, at, msg);
+        }
 
         // Handle Result `Ok(...)` / `Err(...)` (S4)
         if is_res && ((same(vname, "Ok") || same(vname, "Err")) && (((fl & patterns::PF_VAR_BUILTIN) != 0) || ((fl & patterns::PF_VAR_DOT) != 0))) {

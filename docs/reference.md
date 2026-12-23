@@ -795,7 +795,13 @@ impl Receipt {
 - Every normal control-flow path must consume a linear value by passing it on, returning it, or
   destructuring it (`{ id } := self;` or `match self { Receipt { id } => id }`); dropping it
   silently is a compile error (E6202).
-- A linear type cannot implement `Drop`, and an `error` type cannot be linear.
+- A linear type cannot implement `Drop`, and an `error` type cannot be linear. A `$linear enum`
+  cannot have a scalar integer representation (`: u8`, etc.) because typed enums are `Copy`.
+- An enum declared `$linear` may be constructed, matched by value, or matched through `&mut` only
+  in its defining module (in every pattern position: `match`, `if`, `while`, `:= else`, `for`,
+  parameters, and nested patterns). Matching through `&` stays legal everywhere, and plain enums,
+  `Option<T>`, and `E!T` keep inheriting linearity from linear payloads while remaining matchable
+  everywhere.
 - Generic parameters accept linear types only when declared `$linear T` (E6201).
 - Standard OS handles (`fs::File`, `socket::Stream`, `socket::Listener`, `socket::Datagram`,
   `tls::TlsStream`, `process::Child`) are linear and are consumed by `.close()` / `.wait()`.
