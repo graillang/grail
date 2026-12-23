@@ -427,28 +427,28 @@ block:
 handle Instance;
 
 $c struct Vec2 { x: f64, y: f64 }
-extern "C" fn c_length(vector: &Vec2) -> f64;
+extern "C" fn c_length(vector: CPtr) -> f64;
 extern "C" fn c_create(slot: &mut Instance) -> i32;
 
 fn main() -> u64 {
     v := Vec2 { x: 3.0, y: 4.0 };
     mut length: f64 = 0.0;
     unsafe {
-        length = c_length(&v);
+        length = c_length(v.cptr());
     }
     println(f"{length}");
     0
 }
 ```
 
-C structs cross parameters by pointer (`&R`, `&mut R`, `CPtr<R>`, or `CMutPtr<R>`), never by value.
+C structs cross parameters by pointer (`&mut R` for out-parameters, or `CPtr` / `CMutPtr` via `v.cptr()` / `v.cptr_mut()`), never by value.
 
 
 The rest of the surface is implemented and executed, and `docs/ffi.md` is the contract:
 
 - `extern "C"` declarations and exports: scalar, float and narrow-integer parameters and results,
   byte views and `CStr`, opaque handles, C-layout records by pointer and by value as results, the
-  address of a record as a value (`cptr`/`cptr_mut`), callbacks and `extern "C" fn` function pointers, and
+  address of a record as a value (`.cptr()`/`.cptr_mut()`), callbacks and `extern "C" fn` function pointers, and
   variadic C functions.
 - A handle can appear in another module's signature (`use sys_grail::File;`), and two handles of the
   same type compare with `==`/`!=` by identity; a handle has no arithmetic, ordering or size, and

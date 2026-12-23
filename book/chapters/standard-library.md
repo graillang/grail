@@ -282,7 +282,7 @@ fn main() {
     println(f"{md.size()}");
     println(f"{md.modified.unix_seconds() > 0}");
     for entry in fs::walk("out", fs::WalkOptions::new()).expect("list out") {
-        println(f"{entry.path()}");
+        println(f"{entry.path().to_text_lossy()}");
     }
     fs::remove_dir_all("out").expect("remove out");
 }
@@ -325,8 +325,8 @@ fn main() {
     argv.push("echo out; echo err 1>&2; exit 3".bytes().to_vec());
     captured := process::run(&argv).expect("start the command"); // stdout and stderr, separately, capped
     println(f"{captured.code()}"); // 3
-    println(f"{captured.out()}"); // out
-    println(f"{captured.err()}"); // err
+    println(f"{captured.out().to_text_lossy()}"); // out
+    println(f"{captured.err().to_text_lossy()}"); // err
     mut victim := [][]u8();
     victim.push("/bin/sh".bytes().to_vec());
     victim.push("-c".bytes().to_vec());
@@ -363,18 +363,18 @@ use time;
 fn main() {
     zone := tz::available("Europe/Berlin").expect("tzdata is installed"); // fails the task without tzdata
     println(f"{zone.offset_at(1767222000)}"); // 3600, CET
-    println(f"{zone.abbreviation_at(1780000000)}"); // CEST
+    println(f"{zone.abbreviation_at(1780000000).to_text_lossy()}"); // CEST
     println(f"{zone.to_local(1780000000).show()}"); // the wall clock there
     twice := tz::local(2026, 10, 25, 2, 30, 0); // the hour that happens twice
     match zone.from_local(&twice) {
-        Ambiguous(pair) => {
+        .Ambiguous(pair) => {
             println(f"{pair.earlier()}");
             println(f"{pair.later()}");
         },
-        Unique(instant) => {
+        .Unique(instant) => {
             println(f"{instant}");
         },
-        Skipped(gap) => {
+        .Skipped(gap) => {
             println(f"{gap.seconds()}");
         }
     }
