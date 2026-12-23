@@ -8799,6 +8799,7 @@ fn take_text(o: &mut Options, field: u64, word: &[u8]) {
         o.cpu = cpu_level(word);
     } else if field == F_REPORT {
         if eq(word, "inputs") || (starts(word, "inputs:") && (word.len() > 7))
+            || eq(word, "reuse")
             || eq(word, "effects") || (starts(word, "effects:") && (word.len() > 8)) {
             if o.check_report.len() != 0 {
                 say("grail: choose one check report");
@@ -8808,7 +8809,7 @@ fn take_text(o: &mut Options, field: u64, word: &[u8]) {
             return;
         }
         if !eq(word, "checks") {
-            say("grail: `--report` takes `checks`, `inputs[:FUNCTION]` or `effects[:FUNCTION]`");
+            say("grail: `--report` takes `checks`, `inputs[:FUNCTION]`, `reuse` or `effects[:FUNCTION]`");
             host::exit(2);
         }
         o.report_checks = 1;
@@ -9511,7 +9512,7 @@ fn check_command(given: &[[]u8]) -> u64 {
             say(cat(cat("grail: --report ", o.check_report), " needs a standalone whole-program check"));
             return 2;
         }
-        if starts(o.check_report, "inputs") {
+        if starts(o.check_report, "inputs") || eq(o.check_report, "reuse") {
             if (o.cache != 0) || (o.iface.len() != 0) || o.no_entry != 0 || (o.split != 0) || (o.json != 0) {
                 say(cat(cat("grail: --report ", o.check_report), " needs a standalone whole-program check"));
                 return 2;
@@ -11007,7 +11008,7 @@ fn test_key(o: &TestOptions, file: &[u8], flags: &[[]u8]) -> []u8 {
     if files.len() == 0 {
         return []u8();
     }
-    mut buf := copy("grail-test 1\n");
+    mut buf := copy("grail-test 2\n");
     push_bytes(&mut buf, o.target);
     buf.push(10);
     for i in flags.len() {
@@ -11028,19 +11029,16 @@ fn test_key(o: &TestOptions, file: &[u8], flags: &[[]u8]) -> []u8 {
     }
     return native::store_hash(buf);
 }
-// A test whose result can stand for the next run of the same program: no host input the compiler
-// can find, and no module whose behaviour depends on scheduling or the clock.
+// A test whose result can stand for the next run of the same program (B0.2): proved closed by
+// the compiler's whole-program `--report reuse` analysis (deterministic, single-threaded,
+// body-complete, no foreign C calls, no indirect/unknown/`dyn` calls, no tasks/atomics/statics/unsafe).
 fn test_closed(o: &TestOptions, file: &[u8], dir: &[u8]) -> bool {
-    mut rules := []u8();
-    files := test_program(&o, file, &mut rules);
-    for i in files.len() {
-        m := &files[i].module;
-        if eq(m, "thread") || eq(m, "pool") || eq(m, "chan") || eq(m, "process") || eq(m, "time") || eq(m, "sched") || eq(m, "task") || eq(m, "net") {
-            return false;
-        }
+    report := path_join(dir, "reuse-report");
+    mut argv := [][]u8[copy("sh"), copy("-c"), copy("out=\"$0\" && exec \"$@\" > \"$out\" 2>&1"), report.clone(), host::exe_path(), copy("check"), copy("--report"), copy("reuse")];
+    if o.package.len() != 0 {
+        argv.push(copy("--package"));
+        argv.push(copy(o.package));
     }
-    report := path_join(dir, "inputs-report");
-    mut argv := [][]u8[copy("sh"), copy("-c"), copy("out=\"$0\" && exec \"$@\" > \"$out\" 2>&1"), report.clone(), host::exe_path(), copy("check"), copy("--report"), copy("inputs")];
     for r in o.roots.len() {
         argv.push(copy("--module-root"));
         argv.push(item(&o.roots, r));
@@ -11049,26 +11047,7 @@ fn test_closed(o: &TestOptions, file: &[u8], dir: &[u8]) -> bool {
     status := host::command(argv);
     text := read_if_present(report);
     host::remove(report, 0);
-    if status != 0 {
-        return false;
-    }
-    // `main -> host::NAME` lines. Exiting and printing are what a test reports with, not inputs.
-    rows := lines(text);
-    for r in rows.len() {
-        row := item(&rows, r);
-        mut at: u64 = 0;
-        while (at + 8 <= row.len()) && !eq(row[at..at + 8], "-> host:") {
-            at += 1;
-        }
-        if at + 8 > row.len() {
-            continue;
-        }
-        name := tail_from(row, at + 9);
-        if !eq(name, "exit") && !eq(name, "print") && !eq(name, "print_num") {
-            return false;
-        }
-    }
-    return true;
+    return (status == 0) && eq(text, "reuse: allow\n");
 }
 fn test_record_dir() -> []u8 {
     return path_join(cache_base(), "tests");

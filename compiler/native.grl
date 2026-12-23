@@ -55377,6 +55377,135 @@ fn fx_inputs(c: &mut C, selector: &[u8]) {
         host::print("  no host inputs found\n");
     }
 }
+// Pure single-threaded deterministic runtime helpers safe for closed test reuse (B0.2).
+// Explicitly excludes foreign/C wrappers, task/thread/scheduler/sync/atomic/parallel/entropy/OS helpers.
+fn fx_reuse_runtime(s: &[u8]) -> bool {
+    if same(s, "rt_foreign_return") {
+        return false;
+    }
+    return fx_det_runtime(s) || fx_float_runtime(s)
+        || starts_with(s, "rt_print_")
+        || same(s, "rt_trap_site") || same(s, "rt_fail_message") || same(s, "rt_fail_text")
+        || same(s, "rt_fail_text_with") || same(s, "rt_message_error") || same(s, "rt_push_error_context")
+        || same(s, "rt_trace_error") || same(s, "rt_report_error") || same(s, "rt_free_error_text")
+        || same(s, "rt_grow") || same(s, "rt_grow_raw") || same(s, "rt_reserve") || same(s, "rt_reserveb")
+        || same(s, "rt_text") || same(s, "rt_string_lit") || same(s, "rt_concat") || same(s, "rt_concat_text")
+        || same(s, "rt_rec") || same(s, "rt_enum") || same(s, "rt_enum_inline") || same(s, "rt_enum_retag")
+        || same(s, "rt_pushw") || same(s, "rt_pushwk") || same(s, "rt_pushb_checked")
+        || same(s, "rt_bytes_truncate") || same(s, "rt_bytes_insert") || same(s, "rt_bytes_remove")
+        || same(s, "rt_bytes_swap") || same(s, "rt_bytes_contains") || same(s, "rt_bytes_from")
+        || same(s, "rt_str_slice_into") || same(s, "rt_str_get_into")
+        || same(s, "rt_vec_insert") || same(s, "rt_vec_insertb") || same(s, "rt_vec_insert2")
+        || same(s, "rt_vec_insert4") || same(s, "rt_vec_insertw") || same(s, "rt_vec_insertwk");
+}
+fn fx_reuse_deny(reason: &[u8]) {
+    host::print("reuse: deny ");
+    host::print(reason);
+    host::print("\n");
+}
+// Compiler-computed test-reuse purity proof (B0.2): fail-closed over all functions reachable
+// from `main`. Prints `reuse: allow\n` only when the whole reachable graph is deterministic,
+// single-threaded, body-complete, and free of foreign C calls (even if declared `$no_host` or
+// `$deterministic`), indirect/unknown/`dyn` calls, tasks/threads/atomics/statics/unsafe/host inputs.
+fn fx_reuse_report(c: &mut C) {
+    if c.entry == 0 {
+        fx_reuse_deny("no entry function");
+        return;
+    }
+    if c.funcs[c.entry - 1].count != 0 {
+        fx_reuse_deny("entry takes external parameters");
+        return;
+    }
+    (_, root) := fx_report_target(&mut c, "");
+    if (root == 0) || (c.fx_body[root - 1] == 0) {
+        fx_reuse_deny("entry body unavailable");
+        return;
+    }
+    n := c.fx_syms.len();
+    (first, next) := fx_report_edges(&c);
+    mut seen := []u64[0; n];
+    seen[root - 1] = 1;
+    mut queue := []u64[root - 1];
+    mut cursor := 0;
+    while cursor < queue.len() {
+        k := queue[cursor];
+        cursor += 1;
+        if c.fx_body[k] == 0 {
+            fx_reuse_deny("external or foreign callee without body");
+            return;
+        }
+        if c.fx_det[k] == DET_UNSAFE {
+            fx_reuse_deny("unsafe operation");
+            return;
+        }
+        if c.fx_det[k] == DET_STATIC {
+            fx_reuse_deny("static access");
+            return;
+        }
+        if c.fx_det[k] == DET_ATOMIC {
+            fx_reuse_deny("atomic operation");
+            return;
+        }
+        if c.fx_det[k] == DET_FLOAT_BITS {
+            fx_reuse_deny("raw float bits");
+            return;
+        }
+        if (c.fx_own_suspend[k] != 0) || (c.fx_suspend[k] != 0) {
+            fx_reuse_deny("suspends");
+            return;
+        }
+        if c.fx_host_ind[k] != 0 {
+            fx_reuse_deny("indirect host call");
+            return;
+        }
+        mut link := first[k];
+        while link != 0 {
+            e := link - 1;
+            link = next[e];
+            kind := c.fx_edge_kind[e];
+            to := c.fx_edge_to[e];
+            name := c.fx_edge_name[e][..];
+            off := ((name.len() != 0) && (name[0] == 95)).u64();
+            sname := name[off..];
+            if (kind & 128) != 0 {
+                fx_reuse_deny("foreign C call");
+                return;
+            }
+            if ((kind & 1) != 0) || (name.len() == 0) {
+                fx_reuse_deny("indirect or dynamic call");
+                return;
+            }
+            if starts_with(sname, "f_host_") {
+                op := sname[7..];
+                if !same(op, "exit") && !same(op, "print") && !same(op, "print_num") && !same(op, "newline") {
+                    fx_reuse_deny("host call");
+                    return;
+                }
+                continue;
+            }
+            if starts_with(sname, "rt_") {
+                if !fx_reuse_runtime(sname) {
+                    fx_reuse_deny("non-deterministic or concurrent runtime call");
+                    return;
+                }
+                continue;
+            }
+            if to == 0 {
+                fx_reuse_deny("unknown call");
+                return;
+            }
+            if c.fx_body[to - 1] == 0 {
+                fx_reuse_deny("external or foreign callee without body");
+                return;
+            }
+            if seen[to - 1] == 0 {
+                seen[to - 1] = 1;
+                queue.push(to - 1);
+            }
+        }
+    }
+    host::print("reuse: allow\n");
+}
 // Each conversion of a concrete environment into a bounded callable is checked
 // against the solved effects of that environment's cleanup.
 // The same witness used by fx_cleanup_report, as a sequence of edges.
@@ -113149,6 +113278,7 @@ pub fn run_compiler() -> u64 {
     host_fn(&mut c, "cwd", 2);
     argc := host::argc();
     mut report_inputs := false;
+    mut report_reuse := false;
     mut report_effects := false;
     mut report_json := false;
     mut report_selector := []u8();
@@ -113517,6 +113647,10 @@ pub fn run_compiler() -> u64 {
                                 if option.len() > 17 {
                                     report_selector = copy_bytes(option[17..]);
                                 }
+                                c.fx_any = 1;
+                                offset += 1;
+                            } else if same(option, "--report-reuse") {
+                                report_reuse = true;
                                 c.fx_any = 1;
                                 offset += 1;
                             } else if same(option, "--report-checks") {
@@ -114269,6 +114403,9 @@ pub fn run_compiler() -> u64 {
     }
     if report_inputs {
         fx_inputs(&mut c, report_selector);
+    }
+    if report_reuse {
+        fx_reuse_report(&mut c);
     }
     if report_effects {
         fx_effects(&mut c, report_selector, report_json);

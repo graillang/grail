@@ -205,7 +205,7 @@ instructions in `CHANGELOG.md`).
   `update`, `fetch`, and `tree` are the documented CLI surface. Primary flags (`-o`, `--target`,
   `--release`, `--lto`, `--fast`, `--debug`, `--no-debug-info`, `--shared`, `--staticlib`,
   `--check`, `--watch`, `--json`, `--diagnostics-json`, `--strict-refinements`,
-  `--deny-ambient-host`, `--report checks`, `--report inputs`, `--report effects`, `--schedule`, `--reload`, `--affected`, `--reuse`,
+  `--deny-ambient-host`, `--report checks`, `--report inputs`, `--report reuse`, `--report effects`, `--schedule`, `--reload`, `--affected`, `--reuse`,
   `--offline`) stabilize for `1.0`.
 - **Internal / diagnostic flags:** Compiler-testing and internal flags (such as `--verify-facts`,
   `--range-facts`, `--fn-cache*`, `--forge-*`, `--f1-what=*`, and raw assembly invocation mode

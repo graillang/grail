@@ -151,9 +151,13 @@ later runs reports a matching test as `reused:passed` (JSON evidence) or `... ok
 building and running it. The key covers the definition node trace of the test's whole program
 (including `env`: runtime, standard library and compiler), the target, the build flags and the
 package rules. A comment changes no node key and keeps the record. Undoing an edit returns to a key
-that already has a record. A test is closed when `grail check --report inputs` finds no host call
-except `exit` and printing, and its program uses no thread, pool, channel, process, clock, task or
-network module. Other tests, failures and build failures always run and are never filed. Without
+that already has a record. A test is closed only when the compiler's whole-program fail-closed purity proof
+(`grail check --report reuse`) outputs `reuse: allow`: every function reachable from `main`
+(including `Drop` hooks) has a Grail body, `main` takes no external parameters, and no reachable
+function performs unsafe operations, `static` reads, `Atomic` operations, raw float-bit reads,
+suspending/concurrent runtime calls, foreign C calls (even when marked `$no_host` or
+`$deterministic`), indirect/`dyn`/unknown calls, or `host::` calls other than `exit` and console
+printing. Other tests, failures and build failures always run and are never filed. Without
 `--reuse`, every test runs. `tools/test-reuse-test.mjs` covers each of these cases.
 
 Reuse is enabled only because the veto suite above passes. A test that reads something the node
