@@ -23,7 +23,7 @@ try {
     if (p.src) writeFileSync(file, p.src);
     let args;
     if (p.mode === 'test' || p.mode === 'test_contains') args = ['test', file];
-    else if (p.mode === 'check' || p.mode === 'reject') args = ['check', '--no-cache', file];
+    else if (p.mode === 'check' || p.mode === 'reject' || p.mode === 'reject_absent') args = ['check', '--no-cache', file];
     else if (p.mode === 'cli') args = p.args.map(a => a === '$FILE' ? file : a);
     else if (p.mode === 'build_no_warn') args = ['build', '--no-cache', ...(p.args || []), '-o', join(work, `${p.id}.bin`), file];
     else args = ['run', '--no-cache', file];
@@ -90,6 +90,9 @@ try {
     if (r.signal || (r.status !== 0 && r.status !== 1)) {
       crashes++;
       failures.push(`${p.id} [${p.req}]: CRASH status=${r.status} signal=${r.signal}`);
+    } else if (p.mode === 'reject_absent' && r.status === 1 && (p.absent || []).every(s => !both.includes(s))) {
+      passed++;
+      console.log(`  PASS  ${p.id} (${p.req}): ${p.title}`);
     } else if (p.mode === 'reject' && r.status === 1) {
       passed++;
       console.log(`  PASS  ${p.id} (${p.req}): ${p.title}`);
