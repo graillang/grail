@@ -2289,7 +2289,7 @@ $no_alloc $no_panic pub fn grid_fill_and_sum(g: &mut Grid, base: u64) -> u64 {
     mut total: u64 = 0;
     for r in g.rows {
         for c in g.cols {
-            v := base.wrap_add(r * 3).wrap_add(c);
+            v := base.wrap_add(r.wrap_mul(3)).wrap_add(c);
             g.data[r * g.cols + c] = v;
             total = total.wrap_add(g.data[r * g.cols + c]);
         }
@@ -2311,7 +2311,7 @@ $no_alloc $no_panic pub fn stride4_sum(xs: &[u64]) -> u64 {
     acc
 }
 
-$no_alloc $no_panic pub fn ring_and_last(xs: &[u64], ring: &[u64], step: u64) -> u64 requires xs.len() > 0 && ring.len() >= 8 {
+$no_alloc $no_panic pub fn ring_and_last(xs: &[u64], ring: &[u64], step: u64) -> u64 requires !xs.is_empty() && ring.len() >= 8 {
     a := xs[step % xs.len()];
     b := xs[xs.len().saturating_sub(1)];
     c := ring[(step & 7)];
