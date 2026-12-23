@@ -1326,6 +1326,89 @@ fn main() {
   };
 }
 
+function genPhase4GenericDynElision(rng, multiMod) {
+  const k1 = rng.int(1, 40);
+  const k2 = rng.int(1, 40);
+  const helper = `module helper;
+
+pub interface Meter {
+    fn bump(&mut self) -> u64;
+    fn read(&self) -> u64;
+}
+
+pub interface Source {
+    type Item;
+    fn next(&mut self) -> Self::Item;
+}
+
+pub struct Pair {
+    pub a: u64,
+    pub b: string,
+}
+
+pub fn box_meter<T: Meter + Owned>(x: T) -> Box<dyn Meter> { Box::new(x) }
+pub fn box_meter_send<T: Meter + Owned + Send>(x: T) -> Box<dyn<Send> Meter> { Box::new(x) }
+pub fn read_dyn<T: Meter>(x: &T) -> u64 { d: &dyn Meter = x; d.read() }
+pub fn bump_dyn<T: Meter>(x: &mut T) -> u64 { d: &mut dyn Meter = x; d.bump() }
+pub fn box_src<T: Source<Item = u64> + Owned>(s: T) -> Box<dyn Source<Item = u64>> { Box::new(s) }
+pub fn pick_a(p: &Pair, f: Fn(&Pair) -> &u64) -> &u64 { f(p) }
+pub fn pick_b(p: &Pair, f: Fn(&Pair) -> &str) -> &str { f(p) }
+pub fn apply_id<T, F: Fn(T) -> T>(x: T, f: F) -> T { f(x) }
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+$derive(Error)
+enum ParseErr { Empty, Bad(u64) }
+enum Parsed { Num(u64), Blank }
+
+struct Gauge { n: u64 }
+impl ${p}Meter for Gauge {
+    fn bump(&mut self) -> u64 { self.n += 1; self.n }
+    fn read(&self) -> u64 { self.n }
+}
+struct Stepper { cur: u64 }
+impl ${p}Source for Stepper {
+    type Item = u64;
+    fn next(&mut self) -> u64 { self.cur += ${k2}; self.cur }
+}
+
+fn parse_val(x: u64) -> ParseErr!Parsed {
+    if x == 0 { return Err(.Empty); }
+    if x == 1 { return Err(.Bad(${k1})); }
+    if x == 2 { return Ok(.Blank); }
+    Ok(.Num(x + ${k1}))
+}
+
+fn main() {
+    mut g := Gauge { n: ${k1} };
+    r1 := ${p}read_dyn(&g);
+    r2 := ${p}bump_dyn(&mut g);
+    mut bm := ${p}box_meter(g);
+    r3 := bm.bump();
+    bs := ${p}box_meter_send(Gauge { n: ${k2} });
+    r4 := task_scope([move bs] |sc| -> u64 {
+        h := sc.spawn([move bs] || bs.read());
+        h.join()
+    });
+    mut src := ${p}box_src(Stepper { cur: ${k1} });
+    r5 := src.next();
+    pr := ${p}Pair { a: ${k1 + k2}, b: "elide_${k1}".to_string() };
+    pa := ${p}pick_a(&pr, |x| &x.a);
+    pb := ${p}pick_b(&pr, |x| &x.b);
+    s := ${p}apply_id("ref_${k2}", |t| t);
+    p_res := match parse_val(3) { Ok(.Num(n)) => n, Ok(.Blank) => 0, Err(_) => 0 };
+    p_err := match parse_val(1) { Err(.Bad(c)) => c, Err(.Empty) => 0, Ok(_) => 0 };
+    println(f"{r1}:{r2}:{r3}:{r4}:{r5}:{pa.*}:{pb}:{s}:{p_res}:{p_err}");
+}
+`;
+  return {
+    family: 'phase4_generic_dyn_elision',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -1343,6 +1426,7 @@ const VALID_GENERATORS = [
   genPhase4CopyBound,
   genPhase4GenericOps,
   genPhase4SubwordStrides,
+  genPhase4GenericDynElision,
 ];
 
 function generateValid(seed, index) {
@@ -1423,7 +1507,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'borrow') {
-    const variant = rng.int(0, 6);
+    const variant = rng.int(0, 7);
+    if (variant === 7) {
+      return { cls, kind: 'borrow_fn_elision_outer_escape', files: { 'main.grl': `struct P { a: u64 }\nfn pick(p: &P, f: Fn(&P) -> &u64) -> &u64 { f(p) }\nfn main() { p := P { a: 1 }; mut out: &u64 = &p.a; { outer := ${k}u64; out = pick(&p, [&outer] |_x| &outer); } println(f"{out.*}"); }\n` } };
+    }
     if (variant === 0) {
       return { cls, kind: 'borrow_use_after_move', files: { 'main.grl': `fn main() { s := "s_${k}".to_string(); a := s; b := s; println(a); println(b); }\n` } };
     }
