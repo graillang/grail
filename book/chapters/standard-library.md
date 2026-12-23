@@ -73,10 +73,14 @@ other family, `Ip` is one address of either (`parse` picks the family by the pre
 `socket` is the public TCP/UDP API over both families and takes an `ip::Ip`; `net` is only the
 runtime's internal/advanced IPv4 transport below. `bind`'s third argument is the dual-stack switch
 (`IPV6_V6ONLY`), so a listener on `::` that refuses it accepts an IPv4 peer as `::ffff:127.0.0.1`.
-`accept`, `connect`, `read`, `read_all`, `write_all`,
-`peer` and `local` are the stream side; `bound_datagram`, `send_to` and `recv_packet` (a datagram and
-its sender) are the UDP side. Every socket is non-blocking and every wait is a poll in one-millisecond
-slices, so a waiting task suspends and the other tasks on the worker keep running. This module calls
+The TCP stream signatures are `socket::connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream`,
+`listener.accept(timeout_ms: u64) -> io::Error!Stream`, `stream.read(&mut buf, timeout_ms: u64) -> io::Error!u64`,
+`stream.read_all(timeout_ms: u64) -> io::Error![]u8`, `stream.write_all(data: &[u8]) -> io::Error!bool`
+(no `timeout_ms` parameter), `peer`, `local`, and linear `close(self) -> io::Error!()`; `bound_datagram`,
+`send_to` and `recv_packet` (a datagram and its sender) are the UDP side. Passing `timeout_ms == 0` to
+`connect`, `accept`, `read`, or `read_all` waits indefinitely (non-zero is a timeout in milliseconds).
+Every socket is non-blocking and every wait is a poll in one-millisecond slices, so a waiting task
+suspends and the other tasks on the worker keep running. This module calls
 the C library, so a program that uses it is linked against `-lc`: it builds where the host's libc is
 available, not in a static cross build.
 
@@ -266,7 +270,8 @@ library, which drives a memory BIO on Linux while the module waits with the runt
 certificate subject are available as `version()`, `alpn()` and `peer_subject()`.
 ## Files
 
-`fs` answers a value or an `fs::Error`, and the error names the path it happened on: a program says
+`fs` answers a value or an `fs::Error`, and the error names the path it happened on — `fs::read(path: &[u8]) -> fs::Error![]u8`
+reads raw bytes, `fs::read_text(path: &[u8]) -> fs::Error!string` validates UTF-8, and `fs::write` / `fs::write_atomic` write bytes: a program says
 `cannot read tree/one.txt: not found` because the failure carries both halves. Nothing in the module
 stops the program; `expect(reason)` is there when a caller decides a failure cannot be handled.
 
@@ -310,6 +315,15 @@ operating system's rule), and `copy` creates or truncates its destination and co
 only. A `File` handle is linear: `close(self)` consumes it and reports the platform's verdict, a second
 close is a use of a moved value, and a `File` left open at the end of its scope is a compile error
 (E6202) rather than a leaked descriptor. OS read and write failures (such as reading a directory or writing to a read-only descriptor or full disk) return their `io::Error` rather than looking like empty EOF or `ShortWrite`; `ShortWrite` is reserved for a partial write without an OS error.
+
+## Environment and command-line arguments
+
+`use env;` exposes the process's full argument vector and environment variables: `env::args() -> []string`
+returns `argv` with `args[0]` as the executable path and CLI arguments starting at `args[1]`, and
+`env::var(name: &str) -> string?` reads one environment variable (`None` when unset). `print` and
+`println` write directly to stdout via unbuffered `write(2)` (no explicit flush needed); for stderr
+output, use `authority::Root::stderr()` or return a typed error from `fn main() -> E!()` (which
+prints the error to stderr and exits non-zero).
 
 ## Processes
 

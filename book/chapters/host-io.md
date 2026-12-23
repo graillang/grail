@@ -5,7 +5,11 @@ argument. The manifest supplies `grail` when verifying this example.
 
 {{example:arguments}}
 
-The native entry shim rejects the wrong argument count with OS status 2. More general host
+The native entry shim rejects the wrong argument count with OS status 2. For variable numbers of
+arguments, use `env::args() -> []string` (`args[0]` is the executable path and CLI arguments start
+at `args[1]`) and `env::var(name: &str) -> string?`. `print` and `println` write directly to stdout
+(unbuffered); for stderr and non-zero exit status, return a typed error from `fn main() -> E!()`
+or use `authority::Root::stderr()` / `host::write_fd(2, bytes)`. More general host
 access is explicit through `host`. File byte buffers remain owned values:
 
 {{example:files}}
@@ -16,7 +20,9 @@ root. `&"note.txt"` is a readonly view of the literal. The low-level host interf
 error-handling library; for example, file-read failures abort in the current native runtime rather
 than returning a typed error union.
 
-For typed, recoverable file I/O, use `lib/fs` (`fs::open`, `fs::create`, `file.read(max)`,
+For typed, recoverable file I/O, use `lib/fs` (`fs::read(path: &[u8]) -> fs::Error![]u8` for raw
+bytes, `fs::read_text(path: &[u8]) -> fs::Error!string` for UTF-8 text, or streaming `fs::open`,
+`fs::create`, `file.read(max)`,
 `file.write(&chunk)`, and `file.close()`). Every operation returns `fs::Error!T`, and `fs::File`
 is a `$linear` handle that must be closed on every path so late OS close errors are never silently
 dropped:

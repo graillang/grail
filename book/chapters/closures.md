@@ -97,7 +97,9 @@ So a parameter that only calls what it is given takes `Fn(..)`; take `fn(..)` on
 function pointer is what you need.
 
 Closures have the type `Fn(params) -> result`, so they can be passed to functions, and returned
-or stored boxed as `Box<Fn(params) -> result>`. A closure borrows what it captures: `add_offset` reads `offset` where it lives, and a
+or stored boxed as `Box<Fn(params) -> result>`. Unlike `fn` declarations (where `-> ()` may be
+omitted), callable types always write their return type explicitly — including `-> ()` for
+unit-returning callbacks such as `FnMut(&K, &V) -> ()`. A closure borrows what it captures: `add_offset` reads `offset` where it lives, and a
 closure that writes a capture borrows it exclusively, so the caller sees the writes. The borrow
 lasts until the closure's last use, as a reference's does. A closure that must outlive what it
 uses - returned like `make_adder`'s, stored, or handed to a thread - takes the values with a
