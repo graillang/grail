@@ -213,6 +213,39 @@ it - `type Item: order::Ord;` lets generic code compare items with `<` - or the 
 with another item type is refused. An interface object names its associated types the same way,
 `dyn iter::Iterator<Item = u64>`.
 
+
+## Interface constants and numeric bounds
+
+An interface can declare associated constants alongside its methods (`const ZERO: Self;`), and each
+`impl` supplies a compile-time constant expression of that type (`const ZERO: u64 = 0;`). Generic
+code reads them as `T::ZERO`, concrete callers as `Type::ZERO`, and default interface methods as
+`Self::ZERO`. Super-interfaces can also carry capability bounds (`Copy`, `Owned`, `Send`, `Share`)
+and associated-type equalities (`ops::Add<Output = Self>`).
+
+The standard library builds `ops::Num` on `ops::*`, `order::Ord`, `Copy`, and the constants `ZERO`
+and `ONE` for all ten built-in number types (`u8`–`u64`, `i8`–`i64`, `f32`, `f64`). Vector and slice
+helpers `sum()` (returning `T::ZERO` on an empty slice), `min()`, and `max()` work generically over
+every number type:
+
+```grl
+use ops;
+
+$no_alloc $no_block
+fn mean_scaled<T: ops::Num>(xs: &[T]) -> T {
+    mut acc := T::ZERO;
+    for x in xs {
+        acc = acc + x;
+    }
+    acc + T::ONE
+}
+
+fn main() {
+    ints := []i64[-3, 10, 5];
+    floats := []f32[1.5f32, 2.5f32];
+    println(f"{mean_scaled(&ints)}:{ints.sum()}:{floats.sum() == 4.0f32}:{ints.min().expect("min").*}:{ints.max().expect("max").*}");
+}
+```
+
 ## Interface objects
 
 A generic function is compiled once per type it is used with. When the type is only known at run
