@@ -35,7 +35,7 @@ from pathlib import Path
 BARE_CONSTRUCTORS = {"Some", "None", "Ok", "Err"}
 
 ERR_TYPE_RE = re.compile(
-    r"(?:Error|Err|Failure|Fault|Refusal|Rejection|Denied|Timeout|Invalid|Overflow|"
+    r"(?:Error|Err|Failure|Fault|Refusal|Refused|Rejection|Denied|Timeout|Invalid|Overflow|"
     r"Abort|Problem|Closed|Disconnected|Poisoned|Canceled|Cancelled|Mismatch|Bad)\b"
 )
 ERR_NAME_SET = {
@@ -548,6 +548,11 @@ def self_test():
             "s4_ambiguous_not_guessed",
             'match x {\n    a: Foo => 1,\n    b: Bar => 2,\n}\n',
             'match x {\n    a: Foo => 1,\n    b: Bar => 2,\n}\n',
+        ),
+            (
+            "s4_single_refused_and_wild",
+            'match p.outgoing.try_send(payload) {\n    r: chan::Refused<[]u8> => { r.drop(); },\n    _ => { ok = true; },\n}\n',
+            'match p.outgoing.try_send(payload) {\n    Err(r) => { r.drop(); },\n    _ => { ok = true; },\n}\n',
         ),
     ]
     for name, inp, want in cases:
