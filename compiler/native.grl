@@ -14485,6 +14485,13 @@ fn validate_decl_predicates(c: &mut C) {
     saved_mod := c.module.clone();
     saved_file := c.file;
     saved_pos := c.pos;
+    saved_body_hi := c.body_hi;
+    saved_check := types::replace(&mut c.check, ownership::new());
+    saved_resources := types::replace(&mut c.resources, []Resource());
+    saved_bonds := types::replace(&mut c.bonds, []Bond());
+    resources_swapped(&mut c);
+    bonds_swapped(&mut c);
+    c.body_hi = 0;
     for d in c.decls.len() {
         if (c.decls[d].types != 0) || (c.decls[d].is_enum != 0) {
             continue;
@@ -14592,6 +14599,12 @@ fn validate_decl_predicates(c: &mut C) {
         c.file = saved_file;
     }
     c.pos = saved_pos;
+    c.body_hi = saved_body_hi;
+    c.check = saved_check;
+    c.resources = saved_resources;
+    c.bonds = saved_bonds;
+    resources_swapped(&mut c);
+    bonds_swapped(&mut c);
     return;
 }
 // ` = required by <fn> at <where>` - the line a failure names after the location.
@@ -19909,6 +19922,42 @@ fn pv_ir_wrote_keep_upper(c: &mut C, name: &[u8]) {
             c.pv_trown[i] = 18446744073709551615;
         }
     }
+    // Project transitive inequalities (`A - name <= c1` and `name - B <= c2` -> `A - B <= c1 + c2`)
+    // before dropping lower bounds on `name`.
+    mut in_a := [][]u8();
+    mut in_x := [][]u8();
+    mut in_c := []i64();
+    mut out_x := [][]u8();
+    mut out_b := [][]u8();
+    mut out_c := []i64();
+    for i in c.pv_facts.len() {
+        x := &c.pv_facts[i];
+        if (2 < x.rel) || (x.a.len() == 0) || (x.b.len() == 0) { continue; }
+        am := pv_mentions(x.a, name);
+        bm := pv_mentions(x.b, name);
+        if am == bm { continue; }
+        mut bad := 0;
+        mut w := x.k;
+        if x.rel == 0 {
+            w = pv_k_sum(w, 0.i64() - 1.i64(), &mut bad);
+        } else {
+            w = pv_k_sum(w, 0, &mut bad);
+        }
+        if bad != 0 { continue; }
+        if x.rel == 2 {
+            if am {
+                out_x.push(x.a.clone()); out_b.push(x.b.clone()); out_c.push(w);
+                in_a.push(x.b.clone()); in_x.push(x.a.clone()); in_c.push(0 - w);
+            } else {
+                in_a.push(x.a.clone()); in_x.push(x.b.clone()); in_c.push(w);
+                out_x.push(x.b.clone()); out_b.push(x.a.clone()); out_c.push(0 - w);
+            }
+        } else if am {
+            out_x.push(x.a.clone()); out_b.push(x.b.clone()); out_c.push(w);
+        } else {
+            in_a.push(x.a.clone()); in_x.push(x.b.clone()); in_c.push(w);
+        }
+    }
     mut keep := []Atom();
     mut below := []u64();
     mut kept := 0;
@@ -19926,6 +19975,21 @@ fn pv_ir_wrote_keep_upper(c: &mut C, name: &[u8]) {
         if m < below.len() { c.pv_marks[j] = below[m]; } else { c.pv_marks[j] = kept; }
     }
     c.pv_facts = keep;
+    mut emitted := 0;
+    for i in in_a.len() {
+        if emitted >= 16 { break; }
+        for j in out_b.len() {
+            if emitted >= 16 { break; }
+            if !same(in_x[i], out_x[j]) || same(in_a[i], out_b[j]) { continue; }
+            if pv_digits(in_a[i]) && pv_digits(out_b[j]) { continue; }
+            mut bad := 0;
+            sum := pv_k_sum(in_c[i], out_c[j], &mut bad);
+            if bad == 0 {
+                pv_add(&mut c.pv_facts, 1, in_a[i], out_b[j], sum);
+                emitted += 1;
+            }
+        }
+    }
 }
 fn pv_ir_wrote(c: &mut C, name: &[u8]) {
     if !pv_ir_live(&c) {
@@ -20059,14 +20123,32 @@ fn pv_ir_wrote(c: &mut C, name: &[u8]) {
 }
 // Semantic check for built-in pure postfix tests (`.len()` on built-in sequence/string/slice/array,
 // `.is_finite()` / `.is_nan()` on built-in floats). Never accepts a user struct's own methods by name.
+fn pv_is_pure_scalar_method(method: &[u8]) -> bool {
+    return same(method, "wrap_add") || same(method, "wrap_sub") || same(method, "wrap_mul")
+        || same(method, "saturating_add") || same(method, "saturating_sub") || same(method, "saturating_mul")
+        || same(method, "checked_add") || same(method, "checked_sub") || same(method, "checked_mul")
+        || same(method, "min") || same(method, "max") || same(method, "clamp")
+        || same(method, "abs") || same(method, "floor") || same(method, "ceil") || same(method, "trunc")
+        || same(method, "pow") || same(method, "rotate_left") || same(method, "rotate_right")
+        || same(method, "leading_zeros") || same(method, "trailing_zeros") || same(method, "count_ones")
+        || same(method, "u8") || same(method, "u16") || same(method, "u32") || same(method, "u64")
+        || same(method, "i8") || same(method, "i16") || same(method, "i32") || same(method, "i64")
+        || same(method, "f32") || same(method, "f64") || same(method, "canonical_bits") || same(method, "to_bits");
+}
+
 fn pv_type_builtin_pure(c: &mut C, ty: u64, method: &[u8]) -> bool {
     mut t := ty;
+    mut is_mut_ref := false;
     while is_type_id(t) && ((ty_kind(&mut c, t) == 7) || (ty_kind(&mut c, t) == 10)) {
         if ty_kind(&mut c, t) == 7 {
+            if ty_mode(&mut c, t) != 0 { is_mut_ref = true; }
             t = ty_arg(&mut c, t);
         } else {
             t = base_type(&mut c, t);
         }
+    }
+    if t == 0 {
+        return !is_mut_ref && pv_is_pure_scalar_method(method);
     }
     if !is_type_id(t) {
         return false;
@@ -20078,6 +20160,9 @@ fn pv_type_builtin_pure(c: &mut C, ty: u64, method: &[u8]) -> bool {
     if same(method, "is_finite") || same(method, "is_nan") {
         return k == 21;
     }
+    if !is_mut_ref && ((k == 0) || (k == 18) || (k == 21)) {
+        return pv_is_pure_scalar_method(method);
+    }
     return false;
 }
 fn pv_local_builtin_pure(c: &mut C, name: &[u8], method: &[u8]) -> bool {
@@ -20088,7 +20173,7 @@ fn pv_local_builtin_pure(c: &mut C, name: &[u8], method: &[u8]) -> bool {
     return pv_type_builtin_pure(&mut c, local_ty(&mut c, l - 1), method);
 }
 fn pv_path_builtin_pure(c: &mut C, path: &[u8], method: &[u8]) -> bool {
-    if !(same(method, "len") || same(method, "is_finite") || same(method, "is_nan")) {
+    if !(same(method, "len") || same(method, "is_empty") || same(method, "is_finite") || same(method, "is_nan") || pv_is_pure_scalar_method(method)) {
         return false;
     }
     mut segs := [][]u8();
@@ -20144,7 +20229,7 @@ fn pv_path_builtin_pure(c: &mut C, path: &[u8], method: &[u8]) -> bool {
 }
 // Walk backward from `dot_at` (within `[lo, dot_at)`) to resolve the receiver's type for a built-in pure test.
 fn pv_receiver_builtin_pure(c: &mut C, lo: u64, dot_at: u64, method: &[u8]) -> bool {
-    if !(same(method, "len") || same(method, "is_empty") || same(method, "is_finite") || same(method, "is_nan")) {
+    if !(same(method, "len") || same(method, "is_empty") || same(method, "is_finite") || same(method, "is_nan") || pv_is_pure_scalar_method(method)) {
         return false;
     }
     if dot_at <= lo {
@@ -21010,6 +21095,12 @@ fn pv_ir_value(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
     if off == 0 {
         if !same(name, base) {
             pv_add(&mut c.pv_facts, 2, name, base, 0);
+            nub := pv_term_narrow_upper(&mut c, base);
+            if nub >= 0 {
+                mut nb := []u8();
+                decimal(&mut nb, nub.u64());
+                pv_add(&mut c.pv_facts, 1, name, nb, 0);
+            }
         }
         return;
     }
@@ -21290,6 +21381,79 @@ fn pv_split_method(c: &mut C, lo0: u64, hi0: u64, method_out: &mut []u8, a1_lo: 
     }
     return open - 2;
 }
+fn pv_span_mentions_ident(c: &mut C, lo: u64, hi: u64, name: &[u8]) -> bool {
+    for t in lo..hi {
+        if (kind_at(&mut c, t) == 1) && same(tok_text(&mut c, t), name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn pv_bind_bounds_self(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
+    if !pv_ir_live(&c) { return; }
+    mut lo := lo0;
+    mut hi := hi0;
+    pv_strip_parens(&mut c, &mut lo, &mut hi);
+    if lo >= hi { return; }
+    nl := find_local(&mut c, name);
+    if (nl == 0) || (pv_unsigned_bits(&mut c, local_ty(&mut c, nl - 1)) == 0) {
+        return;
+    }
+    and_at := pv_find_top_op(&mut c, lo, hi, 38);
+    if and_at != 0 {
+        if !pv_span_mentions_ident(&mut c, and_at + 1, hi, name) {
+            rt := pv_span_term(&mut c, and_at + 1, hi);
+            if (rt.len() != 0) && pv_unsigned_term(&mut c, rt) && !same(rt, name) {
+                pv_add(&mut c.pv_facts, 1, name, rt, 0);
+            }
+        }
+        if !pv_span_mentions_ident(&mut c, lo, and_at, name) {
+            lt := pv_span_term(&mut c, lo, and_at);
+            if (lt.len() != 0) && pv_unsigned_term(&mut c, lt) && !same(lt, name) {
+                pv_add(&mut c.pv_facts, 1, name, lt, 0);
+            }
+        }
+        return;
+    }
+    rem_at := pv_find_top_op(&mut c, lo, hi, 37);
+    if rem_at != 0 {
+        if !pv_span_mentions_ident(&mut c, rem_at + 1, hi, name) {
+            rt := pv_span_term(&mut c, rem_at + 1, hi);
+            if (rt.len() != 0) && pv_unsigned_term(&mut c, rt) && !same(rt, name) {
+                pv_add(&mut c.pv_facts, 0, name, rt, 0);
+            }
+        }
+        return;
+    }
+    mut mname := []u8();
+    mut a1 := 0;
+    mut a2 := 0;
+    mut b1 := 0;
+    mut b2 := 0;
+    dot := pv_split_method(&mut c, lo, hi, &mut mname, &mut a1, &mut a2, &mut b1, &mut b2);
+    if dot != 0 {
+        if same(mname, "min") && (b1 == 0) && !pv_span_mentions_ident(&mut c, a1, a2, name) {
+            rt := pv_span_term(&mut c, a1, a2);
+            if (rt.len() != 0) && pv_unsigned_term(&mut c, rt) && !same(rt, name) {
+                pv_add(&mut c.pv_facts, 1, name, rt, 0);
+            }
+        } else if same(mname, "clamp") && (b1 != 0)
+            && !pv_span_mentions_ident(&mut c, a1, a2, name)
+            && !pv_span_mentions_ident(&mut c, b1, b2, name) {
+            lt := pv_span_term(&mut c, a1, a2);
+            ht := pv_span_term(&mut c, b1, b2);
+            mut facts := []Atom();
+            pv_ir_read(&mut c, &mut facts);
+            if (lt.len() != 0) && (ht.len() != 0) && pv_unsigned_term(&mut c, lt) && pv_unsigned_term(&mut c, ht)
+                && pv_holds_c(&mut c, &facts, 1, lt, ht, 0) {
+                if !same(lt, name) { pv_add(&mut c.pv_facts, 1, lt, name, 0); }
+                if !same(ht, name) { pv_add(&mut c.pv_facts, 1, name, ht, 0); }
+            }
+        }
+    }
+}
+
 fn pv_bind_bounds(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
     mut lo := lo0;
     mut hi := hi0;
@@ -22082,13 +22246,13 @@ fn pv_arith_claim(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
         pv_ir_read(&mut c, &mut ifacts);
         lmax := pv_index_max(&mut c, &ifacts, llo, lhi);
         rmax := pv_index_max(&mut c, &ifacts, rlo, rhi);
-        limit: i64 = 1099511627776;
-        // A sum of two values at most 2^40 is far from 2^63; a product needs its own bound: two
-        // operands at most 2^40 each can reach 2^80, so the product of the bounds must stay below
-        // 2^62.
+        limit: i64 = 4611686018427387904;
+        // Both operands are unsigned u64 (pv_arith_proof only fires when require_type == u64).
+        // A sum of two values <= 2^62 cannot exceed 2^63 < u64::MAX; a product fits whenever
+        // `lmax * rmax <= u64::MAX` (including `u32.u64() * u32.u64()` <= (2^32 - 1)^2 < u64::MAX).
         mut fits := (0 <= lmax) && (0 <= rmax) && (lmax <= limit) && (rmax <= limit);
         if fits && (k == 42) && (rmax != 0) {
-            fits = lmax <= 4611686018427387904 / rmax;
+            fits = lmax.u64() <= 18446744073709551615 / rmax.u64();
         }
         if fits {
             c.pv_arith_ok = 1;
@@ -63183,7 +63347,7 @@ fn pv_span_bound(c: &mut C, facts: &[Atom], lo0: u64, hi0: u64, exact: bool) -> 
             }
             i = i + 2;
         }
-        if (m < 0) || !pv_u64_term(&mut c, t) {
+        if (m < 0) || !pv_unsigned_term(&mut c, t) {
             return -1;
         }
         // `t / L`: at most the bound of `t` divided by the literal.
@@ -89503,9 +89667,11 @@ fn reference_borrow(c: &mut C, write: u64, expected: u64) -> Val {
         while (kind_at(&mut c, sq) == 46) && (kind_at(&mut c, sq + 1) == 1) {
             sq += 2;
         }
-        if (kind_at(&mut c, sq) == 91) && !element_index_ahead_at(&mut c, sq) {
+        if kind_at(&mut c, sq) == 91 {
             is_mut_slice_view = 1;
-            allow_len_slice = 1;
+            if !element_index_ahead_at(&mut c, sq) {
+                allow_len_slice = 1;
+            }
         }
     }
     if (write != 0) && (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) {
@@ -98522,8 +98688,10 @@ fn chained_field_assignment(c: &mut C) {
             preparse = 1;
         }
     }
+    old_el_cfa := types::replace(&mut c.pv_element, 1);
     head := place(&mut c, 1, 0);
     base := chain_walk(&mut c, head, final_run);
+    c.pv_element = old_el_cfa;
     // The field this store lands in, for its refinement: `r.f = v` owes f's predicate, and a chain
     // `a.b.f = v` owes the one of the record `f` is declared in. The chain's types are walked here so
     // the obligation names the right record, not the head's.
@@ -102911,7 +103079,9 @@ fn statement_body(c: &mut C) {
                 pv_ir_add_all(&mut c, &shifted);
             }
             // Then `x = e` states what a binding `x := e` states, when `e` does not read `x` (its
-            // old value is gone): `v = tmp` gives `v.len == tmp.len`.
+            // old value is gone): `v = tmp` gives `v.len == tmp.len`. When `e` does read `x` (such
+            // as `p = p.wrap_add(1) & 255`), self-independent range bounds (`& MASK`, `% d`,
+            // `.min(b)`, `.clamp(lo, hi)`) still hold of the new value.
             if (kind_at(&mut c, op_at) == 61) && (c.pv_on != 0) && (op_at + 2 < c.pos) {
                 mut reads := false;
                 for t in op_at + 1..c.pos - 1 {
@@ -102921,6 +103091,8 @@ fn statement_body(c: &mut C) {
                 }
                 if !reads {
                     pv_ir_value(&mut c, written, op_at + 1, c.pos - 1);
+                } else {
+                    pv_bind_bounds_self(&mut c, written, op_at + 1, c.pos - 1);
                 }
             }
         }
