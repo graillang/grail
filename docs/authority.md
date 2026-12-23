@@ -7,15 +7,15 @@ argument count check. Programs that need neither can still use `fn main()`.
 ```grl
 use authority;
 
-$no_host fn report(files: &authority::DirRead) {
+$no_host fn report(files: &authority::DirRead) -> u64 {
     data := files.read_file("q3.txt").expect("read report");
-    println(f"{data.len()}");
+    data.len()
 }
 
 fn main(root: authority::Root) {
     data := root.open("/data").expect("grant");
     reports := data.subdir("reports").expect("reports dir").read_only();
-    report(&reports);
+    println(f"{report(&reports)}");
 }
 ```
 
