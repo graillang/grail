@@ -1824,6 +1824,87 @@ fn main() {
   };
 }
 
+
+function genPhase5ElidedViewParamBounds(rng, multiMod) {
+  const k1 = rng.int(1, 25);
+  const k2 = rng.int(1, 25);
+  const k3 = rng.int(1, 25);
+  const helper = `module helper;
+use ops;
+use hashmap;
+use hash;
+
+$copy
+pub struct View<a> { pub text: &a str }
+$copy
+pub struct Slice<a, T> { pub data: &a [T] }
+
+pub fn show_v(v: View) -> &str { v.text }
+pub fn show_under(v: View<_>) -> &str { v.text }
+pub fn first_slice<T: Copy>(s: Slice<T>) -> T { s.data[0] }
+pub fn first_under<T: Copy>(s: Slice<_, T>) -> T { s.data[0] }
+pub fn scale_u64<T: ops::Mul<u64, Output = T>>(x: &T, k: u64) -> T { x.* * k }
+pub fn lookup_any<a, K: hash::Hash + ops::Eq, V, Q: hashmap::BorrowedKey<K>>(m: &a [K: V], q: Q) -> (&a V)? {
+    m.get(q)
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use ops;
+${multiMod ? '' : helper.replace(/^module helper;\nuse ops;\n/, '')}
+$copy struct Vec2 { x: u64, y: u64 }
+impl ops::Mul<u64> for Vec2 {
+    type Output = Vec2;
+    fn mul(&self, k: &u64) -> Vec2 { Vec2 { x: self.x * k.*, y: self.y * k.* } }
+}
+
+fn main() {
+    owned := "elided_ok".to_string();
+    mut sv := []&str();
+    sv.push(&owned[..]);
+    mut sm := [&str: u64]();
+    sm[&owned[..]] = ${k1};
+    raw: []u8 = [1, 2, 3];
+    mut bm := [&[u8]: u64]();
+    bm[&raw[..]] = ${k2};
+    mut vs := []${p}View();
+    vs.push(${p}View { text: sv[0] });
+    mut vm := [u64: ${p}View]();
+    vm[1] = vs[0];
+    vcopy := vm[1];
+    opt: ${p}View? = Some(vcopy);
+    t1 := ${p}show_v(vs[0]);
+    t2 := ${p}show_under(opt.expect("o"));
+
+    nums: []u64 = [${k1}, ${k2}, ${k3}];
+    sl := ${p}Slice { data: &nums[..] };
+    n1 := ${p}first_slice(sl);
+    n2 := ${p}first_under(sl);
+
+    sc := ${p}scale_u64(&Vec2 { x: ${k1}, y: ${k2} }, ${k3});
+    ms: [string: u64] = ["alpha": ${k1}, "beta": ${k2}];
+    mut mk := "alpha".to_string();
+    g1 := ${p}lookup_any(&ms, "alpha").expect("g1").*;
+    g2 := ${p}lookup_any(&ms, &mut mk).expect("g2").*;
+    mk += "!";
+    mb: [[]u8: u64] = [[1u8, 2, 3]: ${k3}];
+    mut rmut: []u8 = [1, 2, 3];
+    g3 := ${p}lookup_any(&mb, &mut rmut[..]).expect("g3").*;
+    rmut[0] = 9;
+
+    mut m8: [string: u8] = ["a": ${k1}, "b": 200];
+    m8["a"] += 5;
+    ka := "a";
+    kb := "b";
+    println(f"{t1}:{t2}:{sm[t1]}:{bm[&raw[..]]}:{n1},{n2}:{sc.x},{sc.y}:{g1},{g2},{g3}:{mk}:{m8[ka]},{m8[kb]}");
+}
+`;
+  return {
+    family: 'phase5_elided_view_param_bounds',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -1847,6 +1928,7 @@ const VALID_GENERATORS = [
   genPhase4ContainersCustomDerive,
   genPhase4S17SomeOpaque,
   genPhase5DerefSwapMapOps,
+  genPhase5ElidedViewParamBounds,
 ];
 
 function generateValid(seed, index) {
@@ -1867,7 +1949,10 @@ function generateInvalid(seed, index) {
   const k = rng.int(1, 50);
 
   if (cls === 'type') {
-    const variant = rng.int(0, 9);
+    const variant = rng.int(0, 10);
+    if (variant === 10) {
+      return { cls, kind: 'type_param_iface_bound_mismatch', files: { 'main.grl': `use ops;\nfn scale<T: ops::Mul<f32, Output = T>>(x: &T, k: f32) -> T { x.* * k }\nfn main() { n := ${k}u64; _ := scale(&n, 2.0f32); }\n` } };
+    }
     if (variant === 9) {
       return { cls, kind: 'type_borrowed_key_mismatch', files: { 'main.grl': `fn main() { m: [string: u64] = ["a": ${k}]; _ := m.get(${k}u64); }\n` } };
     }
@@ -1939,7 +2024,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'borrow') {
-    const variant = rng.int(0, 8);
+    const variant = rng.int(0, 9);
+    if (variant === 9) {
+      return { cls, kind: 'borrow_elided_view_escape', files: { 'main.grl': `$copy struct View<a> { text: &a str }\nfn bad(v: View) -> View { _ := v; s := "tmp_${k}".to_string(); View { text: &s[..] } }\nfn main() { _ := bad(View { text: "ok" }); }\n` } };
+    }
     if (variant === 8) {
       return { cls, kind: 'borrow_map_consume_use_after_move', files: { 'main.grl': `fn main() { m: [string: u64] = ["a": ${k}]; for _, v in m { _ := v; } _ := m.len(); }\n` } };
     }
