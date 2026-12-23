@@ -2263,6 +2263,96 @@ fn main() {
   };
 }
 
+function genPhase7ProverContractsStrict(rng, multiMod) {
+  const k1 = rng.int(1, 20);
+  const k2 = rng.int(1, 15);
+  const k3 = rng.int(2, 10);
+  const helper = `module helper;
+
+pub struct Grid {
+    pub rows: u64,
+    pub cols: u64,
+    pub data: []u64 requires rows <= 16 && cols <= 16 && data.len() >= rows * cols,
+}
+
+pub struct Span {
+    pub lo: u64,
+    pub hi: u64 requires lo <= hi,
+}
+
+$no_alloc $no_panic pub fn clamp_lut(x: f64, lut: &[u64]) -> u64 requires x.is_finite() && lut.len() >= 16 {
+    idx := x.clamp(0.0, 15.0).u64();
+    lut[idx]
+}
+
+$no_alloc $no_panic pub fn grid_fill_and_sum(g: &mut Grid, base: u64) -> u64 {
+    mut total: u64 = 0;
+    for r in g.rows {
+        for c in g.cols {
+            v := base.wrap_add(r * 3).wrap_add(c);
+            g.data[r * g.cols + c] = v;
+            total = total.wrap_add(g.data[r * g.cols + c]);
+        }
+    }
+    total
+}
+
+$no_alloc $no_panic pub fn stride4_sum(xs: &[u64]) -> u64 {
+    mut i: u64 = 0;
+    mut acc: u64 = 0;
+    while i + 4 <= xs.len() {
+        acc = acc.wrap_add(xs[i]).wrap_add(xs[i + 1]).wrap_add(xs[i + 2]).wrap_add(xs[i + 3]);
+        i += 4;
+    }
+    while i < xs.len() {
+        acc = acc.wrap_add(xs[i]);
+        i += 1;
+    }
+    acc
+}
+
+$no_alloc $no_panic pub fn ring_and_last(xs: &[u64], ring: &[u64], step: u64) -> u64 requires xs.len() > 0 && ring.len() >= 8 {
+    a := xs[step % xs.len()];
+    b := xs[xs.len().saturating_sub(1)];
+    c := ring[(step & 7)];
+    a.wrap_add(b).wrap_add(c)
+}
+
+$no_alloc $no_panic pub fn bump_span(s: &mut Span, lo: u64, hi: u64) requires lo <= hi {
+    s.* = Span { lo: lo, hi: hi };
+}
+
+impl Span {
+    $strict $no_alloc $no_panic pub fn width(&self) -> u64 {
+        self.hi - self.lo
+    }
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn main() {
+    mut g := ${p}Grid { rows: 3, cols: 4, data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+    s1 := ${p}grid_fill_and_sum(&mut g, ${k1});
+    sl := &mut g.data[..];
+    sl[0] = sl[0].wrap_add(1);
+    s2 := ${p}stride4_sum(&g.data[..]);
+    lut: [16]u64 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    s3 := ${p}clamp_lut(${k2}.5, &lut[..]);
+    ring: [8]u64 = [${k1}, ${k2}, ${k3}, 4, 5, 6, 7, 8];
+    s4 := ${p}ring_and_last(&g.data[..], &ring[..], ${k3});
+    mut sp := ${p}Span { lo: ${k1}, hi: ${k1 + k2} };
+    ${p}bump_span(&mut sp, ${k1 + 50}, ${k1 + 50 + k3});
+    w := sp.width();
+    println(f"{s1}:{s2}:{s3}:{s4}:{w}");
+}
+`;
+  return {
+    family: 'phase7_prover_contracts_strict',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -2291,6 +2381,7 @@ const VALID_GENERATORS = [
   genPhase5RangesUIndexLinVecBox,
   genPhase5CtfeLocalItemsLoopBorrow,
   genPhase6FnOnceLinearCaptures,
+  genPhase7ProverContractsStrict,
 ];
 
 function generateValid(seed, index) {
@@ -2378,7 +2469,13 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'effect') {
-    const variant = rng.int(0, 7);
+    const variant = rng.int(0, 9);
+    if (variant === 9) {
+      return { cls, kind: 'effect_no_panic_float_nan_clamp', files: { 'main.grl': `$no_panic fn f(x: f64) -> u64 { x.clamp(0.0, ${k}.0).u64() }\nfn main() { _ := f(1.0); }\n` } };
+    }
+    if (variant === 8) {
+      return { cls, kind: 'effect_no_panic_unproved_row', files: { 'main.grl': `$no_panic fn f(v: &[u64], i: u64, j: u64, m: u64) -> u64 requires m <= 16 && i < 4 && j < m { v[i * m + j] }\nfn main() { v: []u64 = [1, 2, 3, 4]; _ := f(&v[..], 0, 0, 1); }\n` } };
+    }
     if (variant === 7) {
       return { cls, kind: 'must_use_local_linear_struct', files: { 'main.grl': `fn main() { $linear struct LocalTok { id: u64 } t := LocalTok { id: ${k} }; _ := t.id; }\n` } };
     }
