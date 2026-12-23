@@ -1,5 +1,15 @@
 ## Unreleased
 
+- **Phase 4 (P4.7 / S17):** Implemented return-position opaque interface types (`-> some Interface`,
+  `-> some iter::Iterator<Item = T>`, `-> some Show + Copy + Send`) on functions and inherent methods,
+  reusing monomorphization and `.iface` generic body summaries with zero boxing or dynamic dispatch.
+  Enforces single concrete return type across all paths, full caller-side opacity (hiding concrete
+  fields, concrete type identity, unpromised interfaces, and unpromised `Copy`/`Send`/`Share`), and
+  explicit refusals in parameters, struct fields, interface methods, `extern` functions, nested types,
+  and recursive `-> some` functions. Also fixed `T::CONST` / `T::method()` inside closures in generic
+  functions, `Copy` local method receivers, and cross-module `$derive(mod::MyIface)` access to `Self`'s
+  private fields when derived in the struct's own module.
+
 - **Phase 4 (P4.6):** Implemented `ops::Eq`, `order::Ord`, `hash::Hash`, `clone::Clone`, and `debug::Debug` across all built-in containers (`Option`, `Result`, tuples, slices `&[T]`, vectors `[]T`, fixed arrays `[N]T`, `Box<T>`, `rc::Rc<T>`, `rc::Arc<T>`, plus `Eq`/`Clone`/`Debug` on `hashmap::Map<K, V>`) with direct operator (`==`/`<`) and importless `f"{...}"` formatting support, full `$derive(...)` matrix coverage (including `[N]T` with owned elements like `[2]string`), and explicit diagnostics for deliberate refusals (`Ord`/`Hash` on maps, `Hash` on floats). Added `$derive(MyIface)` / `$derive(mod::MyIface)` for any user interface whose methods all have default bodies (refusing interfaces with required methods or associated items), plus `f.type`, `Self { ... }` / `T { ... }`, and `@for f in fields(Self) { @f: ... }` generic record construction (verified with one derived `Wire` codec across 10 real app records in `tests/design-completion/phase4-codec-10.grl`). Also fixed P4.5 super-interface `: Copy` on `$copy struct` (`c.impls_known = 1` before `check_interfaces`), `&static` borrow provenance on generic `T::CONST`, and `E0004`/`E0014` codes on associated-constant diagnostics.
 - **Phase 4 (P4.5 / S18):** Added associated `const` items in interfaces (`const ZERO: Self;`) and `impl` blocks (`const ZERO: u64 = 0;`) with `T::CONST`, `Self::CONST`, and `Type::CONST` resolution, super-interface capability bounds (`Copy`/`Owned`/`Send`/`Share`) and associated-type equalities (`Add<Output = Self>`), `.iface` v29 serialization, `ops::Num` (`ZERO`/`ONE`) across all 10 built-in numeric types, and generic `vecs` `.sum()`/`.min()`/`.max()` on slices and vectors.
 - **Phase 4 (P4.3/P4.5 fixes)**: preserved callable environment lifetimes across `closure_hint` remapping (`thread::scope`), attached borrowed parameter regions in `isolated_body_type` so generic `fn pick<P, R>(p: &P, f: Fn(&P) -> &R) -> &R` elides cleanly, resolved `Err(.Variant)` directly against error-union members, and fixed Maranget exhaustiveness for `Err(x: E)` / `Err(_: E)` on multi-variant enum members in error unions.

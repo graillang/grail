@@ -33084,5 +33084,81 @@
     "source": "use rc;\n$derive(Eq, Debug) enum E { Eof }\nstruct R { xs: []u64, pos: u64, drops: rc::Arc<Atomic<u64>> }\ninterface Dec {\n    fn dec(r: &mut R) -> E!Self {\n        Ok(Self { @for f in fields(Self) { @f: Dec::dec<f.type>(r)? } })\n    }\n}\nimpl Dec for u64 {\n    fn dec(r: &mut R) -> E!u64 {\n        if r.pos >= r.xs.len() { return Err(E::Eof); }\n        v := r.xs[r.pos]; r.pos += 1; Ok(v)\n    }\n}\nstruct Guard { v: u64, c: rc::Arc<Atomic<u64>> }\nimpl Drop for Guard { fn drop(&mut self) { _ := self.c.get().fetch_add(1); } }\nimpl Dec for Guard {\n    fn dec(r: &mut R) -> E!Guard { Ok(Guard { v: Dec::dec<u64>(r)?, c: r.drops.clone() }) }\n}\n$derive(Dec) struct Pair { a: Guard, b: Guard, c: u64 }\nfn main() {\n    d := rc::Arc::new(Atomic::new(0));\n    mut r1 := R { xs: []u64[10, 20, 30], pos: 0, drops: d.clone() };\n    p := Dec::dec<Pair>(&mut r1).expect(\"ok\");\n    sum := p.a.v + p.b.v + p.c;\n    mut r2 := R { xs: []u64[1, 2], pos: 0, drops: d.clone() };\n    before := d.get().load();\n    bad := match Dec::dec<Pair>(&mut r2) { Ok(_) => false, Err(e) => e == E::Eof };\n    after := d.get().load();\n    println(f\"{sum}:{bad}:{after - before}\");\n}\n",
     "stdout": "60:true:2\n",
     "note": "Phase 4 (P4.6): generic Self { @for f in fields(Self) { @f: Dec::dec<f.type>(r)? } } builds structs generically and drops already-decoded fields on early `?`."
+  },
+  {
+    "name": "p4-s17-some-iterator-fold-collect-method-generic-chained",
+    "source": "use iter; use ops; struct Range { cur: u64, end: u64 } impl iter::Iterator for Range { type Item = u64; fn next(&mut self) -> u64? { if self.cur >= self.end { return None; } v := self.cur; self.cur += 1; Some(v) } } struct Maker { limit: u64 } impl Maker { fn evens(&self) -> some iter::Iterator<Item = u64> { Range { cur: 0, end: self.limit }.filter(|x| x % 2 == 0) } } fn make_chain(n: u64) -> some iter::Iterator<Item = u64> { evens_forward(n).map(|x| x + 1) } fn evens_forward(n: u64) -> some iter::Iterator<Item = u64> { m := Maker { limit: n }; m.evens() } fn scaled<T: ops::Num>(n: u64, k: T) -> some iter::Iterator<Item = T> { Range { cur: 0, end: n }.map([copy k] |x| { mut acc := T::ZERO; mut i: u64 = 0; while i < x { acc = acc + k; i += 1; } acc }) } fn main() { xs := make_chain(6).collect(); mut s: u64 = 0; for x in xs { s += x; } s1 := scaled<u64>(5, 3).fold(0u64, |a, b| a + b); s2 := scaled<i32>(4, 2i32).fold(0i32, |a, b| a + b); println(f\"{xs.len()}:{s}:{s1}:{s2}\"); }",
+    "stdout": "3:9:30:12\n"
+  },
+  {
+    "name": "p4-s17-some-multi-bound-copy-send",
+    "source": "interface Show { fn val(&self) -> u64; } interface Tag { fn tag(&self) -> u64; } $copy struct Num { n: u64 } impl Show for Num { fn val(&self) -> u64 { self.n } } impl Tag for Num { fn tag(&self) -> u64 { self.n + 100 } } fn make(x: u64) -> some Show + Tag + Copy + Send { Num { n: x } } fn use_copy<T: Show + Copy>(v: T) -> u64 { v.val() + v.val() } fn send_it<T: Show + Send>(v: T) -> u64 { v.val() } fn main() { v := make(7); a := use_copy(v); b := v.tag(); c := send_it(v); println(f\"{a}:{b}:{c}\"); }",
+    "stdout": "14:107:7\n"
+  },
+  {
+    "name": "p4-s17-reject-two-concrete-types",
+    "source": "interface Show { fn val(&self) -> u64; } struct A { x: u64 } struct B { y: u64 } impl Show for A { fn val(&self) -> u64 { self.x } } impl Show for B { fn val(&self) -> u64 { self.y } } fn pick(b: bool) -> some Show { if b { return A { x: 1 }; } B { y: 2 } } fn main() { println(f\"{pick(true).val()}\"); }",
+    "diagnostic": "all returns of a `-> some` function must have one concrete type",
+    "reject": true
+  },
+  {
+    "name": "p4-s17-reject-param-position",
+    "source": "interface Show { fn val(&self) -> u64; } fn f(x: some Show) -> u64 { x.val() } fn main() {}",
+    "diagnostic": "only allowed in the return type of a function or method",
+    "reject": true
+  },
+  {
+    "name": "p4-s17-reject-field-position",
+    "source": "interface Show { fn val(&self) -> u64; } struct Holder { item: some Show } fn main() {}",
+    "diagnostic": "only allowed in the return type of a function or method",
+    "reject": true
+  },
+  {
+    "name": "p4-s17-reject-interface-method",
+    "source": "interface Show { fn val(&self) -> u64; } interface Make { fn mk(&self) -> some Show; } fn main() {}",
+    "diagnostic": "only allowed in the return type of a function or method",
+    "reject": true
+  },
+  {
+    "name": "p4-s17-reject-nested-option",
+    "source": "interface Show { fn val(&self) -> u64; } fn f() -> (some Show)? { None } fn main() {}",
+    "diagnostic": "only allowed in the return type of a function or method",
+    "reject": true
+  },
+  {
+    "name": "p4-s17-reject-field-leak",
+    "source": "interface Show { fn val(&self) -> u64; } struct Secret { pub x: u64 } impl Show for Secret { fn val(&self) -> u64 { self.x } } fn mk() -> some Show { Secret { x: 7 } } fn main() { v := mk(); println(f\"{v.x}\"); }",
+    "diagnostic": "opaque return type `some Show` does not expose fields",
+    "reject": true
+  },
+  {
+    "name": "p4-s17-reject-concrete-type-leak",
+    "source": "interface Show { fn val(&self) -> u64; } struct Secret { x: u64 } impl Show for Secret { fn val(&self) -> u64 { self.x } } fn mk() -> some Show { Secret { x: 7 } } fn main() { s: Secret = mk(); println(f\"{s.val()}\"); }",
+    "diagnostic": "type mismatch",
+    "reject": true
+  },
+  {
+    "name": "p4-s17-reject-unpromised-copy-leak",
+    "source": "interface Show { fn val(&self) -> u64; } $copy struct Num { x: u64 } impl Show for Num { fn val(&self) -> u64 { self.x } } fn mk() -> some Show { Num { x: 7 } } fn need_copy<T: Show + Copy>(v: T) -> u64 { v.val() } fn main() { println(f\"{need_copy(mk())}\"); }",
+    "diagnostic": "Copy",
+    "reject": true
+  },
+  {
+    "name": "p4-s17-reject-unpromised-interface-leak",
+    "source": "interface Show { fn val(&self) -> u64; } interface Secret { fn secret(&self) -> u64; } struct Num { x: u64 } impl Show for Num { fn val(&self) -> u64 { self.x } } impl Secret for Num { fn secret(&self) -> u64 { self.x + 1 } } fn mk() -> some Show { Num { x: 7 } } fn main() { v := mk(); println(f\"{v.secret()}\"); }",
+    "diagnostic": "secret",
+    "reject": true
+  },
+  {
+    "name": "p4-s17-reject-recursive-some",
+    "source": "interface Show { fn val(&self) -> u64; } struct Num { x: u64 } impl Show for Num { fn val(&self) -> u64 { self.x } } fn rec(n: u64) -> some Show { if n == 0 { return Num { x: 0 }; } rec(n - 1) } fn main() { println(f\"{rec(1).val()}\"); }",
+    "diagnostic": "recursive `-> some`",
+    "reject": true
+  },
+  {
+    "name": "p4-s17-reject-wrong-assoc-type",
+    "source": "use iter; struct R { n: u64 } impl iter::Iterator for R { type Item = u64; fn next(&mut self) -> u64? { None } } fn bad() -> some iter::Iterator<Item = i32> { R { n: 0 } } fn main() { _ := bad(); }",
+    "diagnostic": "has associated type `Item = u64`, expected `i32`",
+    "reject": true
   }
 ]

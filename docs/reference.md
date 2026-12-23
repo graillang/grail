@@ -589,6 +589,19 @@ fn main() {
   (`&self` and `rhs: &Rhs`), so generic comparisons and arithmetic work directly on values,
   references, slice elements (`xs[i] < xs[j]`, `xs[i] + xs[j]`), borrowed fields, and `a.*`
   without copying; compound assignments (`+=`, etc.) follow automatically.
+- **Opaque return types (`-> some Interface`, S17):**
+  - A function or inherent method may hide its concrete return type behind `-> some Interface`
+    (with optional fixed associated types and extra bounds: `-> some iter::Iterator<Item = u64> + Send`,
+    `-> some Show + Copy`).
+  - Callers see only the declared interface(s), fixed associated types, blanket impls (e.g. `IterExt`),
+    and promised capabilities (`Copy`, `Send`, `Share`, `Owned`) — concrete fields, concrete type identity,
+    and unpromised interfaces/capabilities remain opaque.
+  - Strictly limited to top-level return position of functions and inherent methods: refused in
+    parameters, struct fields, interface methods, `extern` functions, and nested types (such as
+    `(some Show)?`). All `return` paths and the tail expression must agree on one concrete type, and
+    recursive `-> some` functions are rejected.
+  - Monomorphized directly with zero boxing or dynamic dispatch, reusing generic `.iface` body
+    summaries for cross-module calls.
 - **Dynamic dispatch:**
   - Borrowed interface objects `&dyn Shape` and `&mut dyn Shape` are fat pointers with no heap
     allocation.

@@ -332,8 +332,13 @@ other order.
   lists) or one shared body matters more than speed. Borrow it (`&dyn Shape`, `&mut dyn Shape`:
   no allocation) unless you must own it; an owned object is `Box<dyn Shape>`, built with `Box::new(value)` where
   the allocation is visible.
-- **Live.** Keep bounds to what the body uses. Derive the field-walking impls:
-  `$derive(Eq, Ord, Hash, Clone, Debug)`.
+- **Live.** Use `-> some Interface` on functions and inherent methods when returning a complex
+  concrete type (such as an iterator adapter chain) whose exact name callers do not need, keeping
+  static dispatch and zero allocation. Switch to `Box<dyn Interface>` only when branches return
+  different concrete types or when storing heterogeneous values in fields or containers.
+- **Live.** Keep bounds to what the body uses (`T: Copy`, `T: ops::Num`, etc.). Derive built-in
+  field-walking impls (`$derive(Eq, Ord, Hash, Clone, Debug)`) and all-default user interfaces
+  (`$derive(codec::Wire)`) instead of hand-writing boilerplate.
 
 ```grl
 fn total_area<T: Shape>(shapes: &[T]) -> u64 {
@@ -362,6 +367,9 @@ boxed.push(Box::new(Square { side: 4 })); // the one allocation, visible
   helper. Pass time and randomness in as values.
 - **Live.** `$no_panic` arithmetic either can't overflow from facts the prover has, or wraps
   explicitly.
+- **Live.** Put `$no_alloc` / `$no_panic` / `$no_block` / `$no_suspend` promises directly on
+  interface methods (or abstract over them with `<$E>`) so generic and `dyn` callers can rely on
+  the contract without duplicating methods.
 - **Live.** Suspension is an inferred effect, and `$no_suspend` is checked through calls and imports.
   A thread-affine handle must not be live across a possible suspension (E6139).
 - **Live.** Dropping a callback is charged separately from calling it: a captured

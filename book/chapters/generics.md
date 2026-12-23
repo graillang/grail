@@ -324,4 +324,45 @@ A borrowed object can cross into C: a shared `&dyn Shape` parameter of an `exter
 function otherwise means "C writes through this", and a C callee rewriting a pair is not part of the
 ABI.
 
+## Opaque Return Types (`-> some`)
+
+When a function returns a complex iterator chain or private helper type, you do not need to spell
+`iter::Map<iter::Filter<Counter, ...>, ...>` in the signature or heap-allocate a `Box<dyn Iterator>`:
+write `-> some Interface` instead.
+
+```grl
+use iter;
+
+struct Counter { cur: u64, end: u64 }
+impl iter::Iterator for Counter {
+    type Item = u64;
+    fn next(&mut self) -> u64? {
+        if self.cur >= self.end { return None; }
+        v := self.cur;
+        self.cur += 1;
+        Some(v)
+    }
+}
+
+fn evens(limit: u64) -> some iter::Iterator<Item = u64> {
+    Counter { cur: 0, end: limit }.filter(|x| x % 2 == 0)
+}
+
+fn main() {
+    total := evens(8).fold(0u64, |a, b| a + b);
+    println(f"{total}"); // 12
+}
+```
+
+The compiler resolves the single concrete type returned by `evens` at compile time, verifies that it
+implements `iter::Iterator<Item = u64>` (plus any `+ Copy`, `+ Send`, `+ Share`, `+ Owned`, or extra
+interface bounds written after `some`), and compiles the call with static dispatch and zero boxing.
+Callers can use only what the signature promises — concrete fields, the underlying type name, and
+unpromised interfaces or `Copy` remain hidden.
+
+`-> some` is deliberately limited to the return position of functions and inherent methods: it is
+refused in parameters, struct fields, interface methods, `extern` functions, and nested types, and
+every return path in the function must have the same concrete type. When different branches need to
+return different concrete types, return `Box<dyn Interface>` instead.
+
 **Try it:** instantiate identity with a string, then consume the returned string exactly once.

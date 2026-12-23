@@ -11,7 +11,9 @@ is checked to agree.
 | `let mut t = 0;` | `mut t := 0;` | |
 | `let x: u32 = 5;` | `x: u32 = 5;` | |
 | `fn f(a: u64) -> u64 { a }` | `fn f(a: u64) -> u64 { a }` | The last expression of a block, without `;`, is its value; `return` exits early. |
-| `trait Shape { fn area(&self) -> u64; }` | `interface Shape { fn area(&self) -> u64; }` | Receivers are `&self`, `&mut self`, `&a self` or `self`. |
+| `trait Shape { fn area(&self) -> u64; }` | `interface Shape { fn area(&self) -> u64; }` | Receivers are `&self`, `&mut self`, `&a self` or `self`. May include `const` items and `$no_*` method promises. |
+| `fn evens() -> impl Iterator<Item = u64>` | `fn evens() -> some iter::Iterator<Item = u64>` | Return position of functions and methods only; single concrete type, zero boxing, caller sees only declared bounds. |
+| `fn dup<T: Copy>(x: T)` | `fn dup<T: Copy>(x: T)` | `$copy struct W<T: Copy>` and `T: Copy` enforce bitwise-copyable types. |
 | `impl Shape for Rect` | `impl Shape for Rect` | |
 | `x.abs()`, `x.checked_add(y)`, `x.to_string()` | `x.abs()`, `x.checked_add(y)`, `x.to_string()` | Standard methods on built-in types (including `x.sin()`, `v.iter()`, `v.sort()`, `s.trim()`, `x.clone()`) need no `use`. |
 | `f64::from_bits(b)` | `f64::from_bits(b)` | |

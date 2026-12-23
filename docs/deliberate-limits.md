@@ -81,11 +81,15 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
   interfaces; `.cstr()` on string literals handles C NUL-terminated strings without adding a fourth
   string-literal prefix alongside `"..."`, `b"..."`, and `f"..."`.
 
-### 12. Limited opaque return types (`-> some Interface`, Phase 4 S17)
-- **Why bounded:** Return-position `-> some Interface` is deliberately restricted to a single
-  concrete return type on functions and methods — never in parameters, struct fields, or interface
-  methods — so it reuses monomorphization and `.iface` summaries without introducing existential
-  types.
+### 12. Limited opaque return types (`-> some Interface`, S17)
+- **Why bounded:** Return-position `-> some Interface` is deliberately restricted to top-level return
+  position of functions and inherent methods with a single concrete return type across all return
+  paths — never in parameters, struct fields, interface methods, `extern` functions, nested types
+  such as `(some Show)?`, or recursive functions — so it reuses monomorphization and `.iface`
+  generic body summaries without introducing existential types or a second compilation mechanism.
+- **What to use instead:** Use generic type parameters (`<T: Interface>`) for inputs, and
+  `Box<dyn Interface>` when branches return different concrete types or when storing heterogeneous
+  values in fields or collections.
 
 ### 13. Deliberate `$derive` and built-in container refusals
 - **Why refused:**
