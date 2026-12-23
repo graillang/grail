@@ -158,10 +158,17 @@ in a loop that may run twice, or a call through a reference or a record field is
 closure is called from a binding of its own. Its result cannot borrow what it captured, which is
 gone after the call. A closure that is never called drops its captures at the end of its scope.
 
-`FnOnce(T) -> R` is written like `Fn` and `FnMut`, also as a callable bound (`F: FnOnce() -> R`).
+`FnOnce(T) -> R` is written like `Fn` and `FnMut`, also as a callable bound (`F: FnOnce() -> R`),
+and like `fn`, any callable type whose result is `()` may omit `-> ()` (e.g. `FnMut(&u64)`).
 It is the widest of the three: a parameter of that type accepts any closure, since an `Fn` or
 `FnMut` closure can also be called just once. An `FnOnce` closure is refused where `Fn` or `FnMut`
-is asked for, because the callee may call it again.
+is asked for, because the callee may call it again. A closure that captures a `$linear` or
+must-handle `E!T` value and consumes it inside its body (by move, by-value `self` method call, or
+forwarding into an inner spawn) is `FnOnce` and may be called directly, passed to `task_scope`,
+passed to any direct `FnOnce` parameter whose body is proven to consume it on every path (including
+`thread::spawn`, `thread::Threads::spawn`, `thread::scope`, and `pool::spawn`), or forwarded across
+`task_scope` into `sc.spawn`. Erasing such a closure into `Box<FnOnce>`, a binding, or a callee
+that might drop it uncalled is refused with `E6202` / `E6200`.
 
 ## Boxed closures: `Box<Fn>`
 
@@ -237,14 +244,20 @@ len := [move bytes] || bytes.len();        // the closure owns bytes
 | `&mut x` | an exclusive borrow; the body reads and writes `x` itself | unusable |
 
 A borrow can name a field path: `[&v.a] || v.a.len()` borrows only `v.a`, so `v.b` stays
-writable while the closure lives, and `[&mut v.a, &v.b]` borrows the two fields separately. The body
-may use the binding only along the paths its list names.
+writable while the closure lives, and `[&mut v.a, &v.b]` borrows the two fields separately. When an
+implicit whole-struct closure borrow conflicts with accessing another field, `E0006` suggests the
+field capture (for example `[&mut st.a]`). The body may use the binding only along the paths its
+list names.
 
 A list names only the captures it changes: one the body uses that the list leaves out is borrowed,
-as with no list (`[move job] || job.run(n)` moves `job` and borrows `n`). `copy` needs a Copy value
-(it never clones); `&x` of a shared reference shares that reference, and an exclusive reference is
-listed with `move`. Writing a capture the list lends shared is refused, and so is `&mut x` of a
-binding declared without `mut`.
+as with no list (`[move job] || job.run(n)` moves `job` and borrows `n`). Shared references and
+slices (`&T`, `&[T]`, `&str`) default-capture by copy so the caller's binding remains usable
+(write `[move xs]` only to move explicitly). `copy` needs a Copy value (it never clones); `&x` of a
+shared reference shares that reference, and an exclusive reference is listed with `move`. Explicit
+shared captures `[&atomic]` and `[&ch]` permit interior-mutating `&self` methods (`Atomic::store`,
+`fetch_add`, `compare_exchange`, `Channel::close`, `Mutex::lock`, and any generic struct `&self`
+method) without demanding `&mut`. Writing a capture the list lends shared is refused, and so is
+`&mut x` of a binding declared without `mut`.
 
 An exclusive reference the body uses without a list entry moves into the closure when the function
 never uses it again. When it does, the closure reborrows it instead, shared if the body only reads
@@ -320,7 +333,7 @@ A lifetime may stand in the list too: `Fn<s>() -> u64` borrows only from `s`, an
 closure's borrows alive for as long as it lives. A bare `Fn(..)` parameter is lent for the call;
 a retained erased closure is written `Box<Fn<Owned>(..)>` or `Box<Fn<s>(..)>`.
 
-They combine (`FnMut<Owned, Send>() -> R` is what `pool::spawn` takes). They are checked where a
+They combine (`FnOnce<Owned, Send>() -> R` is what `pool::spawn` takes). They are checked where a
 closure expression meets the type - the captures are known there - and carried by the type from
 then on. A bare `Fn(..)` states none of them: it is not `Send` or `Share`, so a record with a
 `Box<Fn(..)>` field cannot cross a thread, and a parameter typed `Fn(..)` cannot be handed to one that
@@ -330,7 +343,7 @@ asks for `Fn<Send>`:
 struct Work {
     run: Box<Fn<Send>() -> u64>
 } // a Work may now be sent to a worker
-fn start<R: Send + Owned>(f: FnMut<Owned, Send>() -> R) -> Job<R> {
+fn start<R: Send + Owned>(f: FnOnce<Owned, Send>() -> R) -> Job<R> {
     parallel_spawn(f)
 }
 ```

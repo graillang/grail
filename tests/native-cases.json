@@ -5894,10 +5894,18 @@
     "diagnostic": "callback parameter `less` is kept past the call"
   },
   {
-    "name": "closure-captured-slice-moves-in",
+    "name": "closure-captured-slice-default-copies",
     "source": "fn main() {\n    v := []u64[5, 6];\n    s := v[0.. 2];\n    f := |x: u64| -> u64 { return s[x]; };\n    println(f\"{f(1)}\");\n    println(f\"{s.len()}\");\n}\n",
+    "stdout": "6\n2\n",
+    "status": 0,
+    "note": "Phase 6 Box 5: shared &[T] default-captures by copy so s remains usable"
+  },
+  {
+    "name": "closure-captured-slice-explicit-move-rejected",
+    "source": "fn main() {\n    v := []u64[5, 6];\n    s := v[0.. 2];\n    f := [move s] |x: u64| -> u64 { return s[x]; };\n    println(f\"{f(1)}\");\n    println(f\"{s.len()}\");\n}\n",
     "reject": true,
-    "diagnostic": "use of moved"
+    "diagnostic": "use of moved",
+    "note": "Phase 6 Box 5: explicit [move s] still moves the shared slice out of the caller"
   },
   {
     "name": "bounds-abort-index-equals-len",
@@ -33571,5 +33579,145 @@
     "stdout": "1050648\n",
     "status": 0,
     "note": "P5.5 canary regression fix: untyped bitwise | & ^ of literals adopts signed integer target types like i32"
+  },
+  {
+    "name": "p6-thread-spawn-fnonce-owned",
+    "source": "use thread;\nfn eat(s: string) -> u64 { s.len() }\nfn main() {\n    s := \"hello\".to_string();\n    t := thread::spawn(thread::config(), [move s] |_ctx| eat(s)).expect(\"spawn\");\n    println(f\"{t.join()}\");\n}\n",
+    "stdout": "5\n",
+    "status": 0,
+    "note": "Phase 6: thread::spawn takes FnOnce<Owned, Send>(&Ctx) -> R"
+  },
+  {
+    "name": "p6-thread-scope-fnonce-owned",
+    "source": "use thread;\nfn eat(s: string) -> u64 { s.len() }\nfn main() {\n    s1 := \"abc\".to_string();\n    s2 := \"defgh\".to_string();\n    n := thread::scope([move s1, move s2] |sp| -> u64 {\n        a := sp.spawn([move s1] || eat(s1));\n        b := sp.spawn([move s2] || eat(s2));\n        a.join() + b.join()\n    });\n    println(f\"{n}\");\n}\n",
+    "stdout": "8\n",
+    "status": 0,
+    "note": "Phase 6: thread::scope and Threads::spawn take FnOnce"
+  },
+  {
+    "name": "p6-pool-spawn-fnonce-owned-and-linear",
+    "source": "use pool;\n$linear struct Tok { id: u64 }\nfn close(t: Tok) -> u64 { { id } := t; id }\nfn eat(s: string) -> u64 { s.len() }\nfn main() {\n    s := \"hello\".to_string();\n    t := Tok { id: 37 };\n    j1 := pool::spawn([move s] || eat(s));\n    j2 := pool::spawn([move t] || close(t));\n    println(f\"{j1.join() + j2.join()}\");\n}\n",
+    "stdout": "42\n",
+    "status": 0,
+    "note": "Phase 6: pool::spawn takes FnOnce and accepts owned and $linear captures"
+  },
+  {
+    "name": "p6-linear-in-fnonce-direct-erased-and-forwarded",
+    "source": "$linear struct Tok { id: u64 }\nfn close(t: Tok) -> u64 { { id } := t; id }\nfn run_once(f: FnOnce() -> u64) -> u64 { f() }\nfn wrap(f: FnOnce() -> u64) -> u64 { run_once(f) }\nfn alias_run(f: FnOnce() -> u64) -> u64 { b := f; b() }\nfn main() {\n    t1 := Tok { id: 10 };\n    f := [move t1] || close(t1);\n    t2 := Tok { id: 20 };\n    t3 := Tok { id: 30 };\n    t4 := Tok { id: 40 };\n    t5 := Tok { id: 50 };\n    println(f\"{f()} {run_once([move t2] || close(t2))} {wrap([move t3] || close(t3))} {alias_run([move t4] || close(t4))} {run_later([move t5] || close(t5))}\");\n}\nfn run_later(f: FnOnce() -> u64) -> u64 { f() }\n",
+    "stdout": "10 20 30 40 50\n",
+    "status": 0,
+    "note": "Phase 6: $linear in direct, erased, forwarded, aliased, and forward-referenced FnOnce callees"
+  },
+  {
+    "name": "p6-linear-across-task-scope",
+    "source": "$linear struct Tok { id: u64 }\nfn close(t: Tok) -> u64 { { id } := t; id }\nfn main() {\n    t := Tok { id: 42 };\n    r := task_scope([move t] |sc| sc.spawn([move t] || close(t)).join());\n    println(f\"{r}\");\n}\n",
+    "stdout": "42\n",
+    "status": 0,
+    "note": "Phase 6: $linear value crosses task_scope into sc.spawn"
+  },
+  {
+    "name": "p6-accept-thread-linear-listener",
+    "source": "use thread;\n$linear struct Listener { id: u64, count: u64 }\nimpl Listener {\n    fn accept_all(self) -> u64 {\n        { id, count } := self;\n        _ := id;\n        count\n    }\n}\nfn main() {\n    l := Listener { id: 1, count: 99 };\n    t := thread::spawn(thread::config(), [move l] |_ctx| l.accept_all()).expect(\"spawn\");\n    println(f\"{t.join()}\");\n}\n",
+    "stdout": "99\n",
+    "status": 0,
+    "note": "Phase 6 / Gate 3: accept thread owns $linear Listener consumed via by-value self method"
+  },
+  {
+    "name": "p6-linear-fnonce-drop-reject",
+    "source": "$linear struct Tok { id: u64 }\nfn close(t: Tok) -> u64 { { id } := t; id }\nfn drop_once(f: FnOnce() -> u64) -> u64 { 0 }\nfn main() { t := Tok { id: 1 }; println(f\"{drop_once([move t] || close(t))}\"); }\n",
+    "reject": true,
+    "diagnostic": "E6202",
+    "note": "Phase 6 soundness: passing linear FnOnce to callee that drops it uncalled must fail E6202"
+  },
+  {
+    "name": "p6-linear-fnonce-maybe-reject",
+    "source": "$linear struct Tok { id: u64 }\nfn close(t: Tok) -> u64 { { id } := t; id }\nfn maybe_once(go: bool, f: FnOnce() -> u64) -> u64 { if go { f() } else { 0 } }\nfn main() { t := Tok { id: 1 }; println(f\"{maybe_once(false, [move t] || close(t))}\"); }\n",
+    "reject": true,
+    "diagnostic": "E6202",
+    "note": "Phase 6 soundness: passing linear FnOnce to callee that only calls it conditionally must fail E6202"
+  },
+  {
+    "name": "p6-linear-fnonce-early-ret-reject",
+    "source": "$linear struct Tok { id: u64 }\nfn close(t: Tok) -> u64 { { id } := t; id }\nfn early(go: bool, f: FnOnce() -> u64) -> u64 { if go { return 0; } f() }\nfn main() { t := Tok { id: 1 }; println(f\"{early(true, [move t] || close(t))}\"); }\n",
+    "reject": true,
+    "diagnostic": "E6202",
+    "note": "Phase 6 soundness: passing linear FnOnce to callee with early-return drop path must fail E6202"
+  },
+  {
+    "name": "p6-linear-fnonce-cond-fwd-reject",
+    "source": "$linear struct Tok { id: u64 }\nfn close(t: Tok) -> u64 { { id } := t; id }\nfn run_once(f: FnOnce() -> u64) -> u64 { f() }\nfn cond_fwd(go: bool, f: FnOnce() -> u64) -> u64 { if go { run_once(f) } else { 0 } }\nfn main() { t := Tok { id: 1 }; println(f\"{cond_fwd(false, [move t] || close(t))}\"); }\n",
+    "reject": true,
+    "diagnostic": "E6202",
+    "note": "Phase 6 soundness: conditional forwarding of linear FnOnce must fail E6202"
+  },
+  {
+    "name": "p6-linear-fnonce-uncalled-local-reject",
+    "source": "$linear struct Tok { id: u64 }\nfn close(t: Tok) -> u64 { { id } := t; id }\nfn main() { t := Tok { id: 1 }; _f := [move t] || close(t); }\n",
+    "reject": true,
+    "diagnostic": "E6202",
+    "note": "Phase 6 soundness: uncalled local linear FnOnce closure must fail E6202"
+  },
+  {
+    "name": "p6-e0006-field-capture-hint-named",
+    "source": "struct St { a: u64, b: u64 }\nfn main() {\n    mut st := St { a: 1, b: 2 };\n    mut f := || { st.a += 1; };\n    st.b += 1;\n    f();\n}\n",
+    "reject": true,
+    "diagnostic": "[&mut st.a]",
+    "note": "Phase 6: E0006 on whole-struct named closure borrow suggests [&mut st.a]"
+  },
+  {
+    "name": "p6-e0006-field-capture-hint-temp",
+    "source": "struct State { a: u64, b: u64 }\nfn run_cb<F: FnMut(u64) -> u64>(f: F, n: u64) -> u64 { f(n) }\nfn main() {\n    mut st := State { a: 1, b: 10 };\n    x := run_cb(|k| { st.a += k; st.a }, st.b);\n    println(f\"{x}\");\n}\n",
+    "reject": true,
+    "diagnostic": "[&mut st.a]",
+    "note": "Phase 6: E0006 on whole-struct inline temporary closure borrow suggests [&mut st.a]"
+  },
+  {
+    "name": "p6-shared-slice-str-default-capture",
+    "source": "fn f(xs: &[u64], s: &str) -> u64 {\n    g := |i: u64| xs[i] + s.len();\n    h := |i: u64| xs[i] * 2 + s.len();\n    xs.len() + s.len() + g(0) + h(1)\n}\nfn main() {\n    v := []u64[8, 9];\n    n := f(&v, \"hi\");\n    println(f\"{n}\");\n}\n",
+    "stdout": "34\n",
+    "status": 0,
+    "note": "Phase 6: shared &[T] and &str default-capture by copy without moving out of caller"
+  },
+  {
+    "name": "p6-shared-atomic-and-channel-capture",
+    "source": "use chan;\nfn main() {\n    counter := Atomic::new(10u64);\n    ch := chan::bounded<u64>(4);\n    task_scope([&counter, &ch] |sc| {\n        t := sc.spawn([&counter, &ch] || {\n            _ := counter.fetch_add(5);\n            counter.store(counter.load() + 3);\n            ch.close();\n        });\n        t.join();\n    });\n    println(f\"{counter.load()}\");\n}\n",
+    "stdout": "18\n",
+    "status": 0,
+    "note": "Phase 6: explicit [&atomic] and [&ch] allow interior-mutating &self methods on Atomic and generic structs"
+  },
+  {
+    "name": "p6-vec-str-closure-and-unit-fn",
+    "source": "fn run(f: FnMut(u64)) { f(0); f(1); }\nfn main() {\n    xs := []&str[\"ab\", \"cde\"];\n    mut n := 0u64;\n    run([&xs, &mut n] |i: u64| { n += xs[i].len(); });\n    println(f\"{n}\");\n}\n",
+    "stdout": "5\n",
+    "status": 0,
+    "note": "Phase 6 / Gate 5: capturing [&xs] of []&str inside closure and omitting -> () on FnMut(u64)"
+  },
+  {
+    "name": "p6-e0018-method-arity-excludes-self",
+    "source": "struct S {}\nimpl S { fn f(&self, a: u64) -> u64 { a } }\nfn main() { s := S {}; _ := s.f(1, 2); }\n",
+    "reject": true,
+    "diagnostic": "`f` takes 1, this call passes 2",
+    "note": "Gate 5 polish: E0018 method argument count excludes implicit self"
+  },
+  {
+    "name": "p5-5-local-derive-struct-enum",
+    "source": "use ops;\nuse order;\nfn main() {\n    $derive(Eq, Clone, Debug)\n    struct Pt { x: u64, y: u64 }\n    $derive(Eq, Ord, Hash, Clone, Debug)\n    enum K { A(u64), B }\n    a := Pt { x: 1, y: 2 };\n    b := a.clone();\n    x := K::A(1);\n    y := K::A(2);\n    println(f\"{a.x},{a.y} | {b.x},{b.y} | {a == b} | {x < y} {x == x.clone()} {x == y}\");\n}\n",
+    "stdout": "1,2 | 1,2 | true | true true false\n",
+    "status": 0,
+    "note": "P5.5 polish: $derive(...) on block-local struct and enum with full body-state save/restore"
+  },
+  {
+    "name": "p5-5-ctfe-array-index-assign",
+    "source": "fn make_tbl() -> [4]u64 {\n    mut a: [4]u64 = [0; 4];\n    for i in 4 { a[i] = i * 10 + 1; }\n    a[2] += 5;\n    a[3] -= 1;\n    a\n}\nconst TBL: [4]u64 = make_tbl();\nfn main() { println(f\"{TBL[0]},{TBL[1]},{TBL[2]},{TBL[3]}\"); }\n",
+    "stdout": "1,11,26,30\n",
+    "status": 0,
+    "note": "P5.5 polish: mutable fixed-array element assignment in CTFE function"
+  },
+  {
+    "name": "p5-5-loop-best-borrow-slice-view",
+    "source": "$copy struct View<a> { s: &a str }\nfn longest<a>(xs: &a [string]) -> View<a>? {\n    mut best: View<a>? = None;\n    for s in xs {\n        v := View { s: &s[..] };\n        if Some(b) := best {\n            if v.s.len() > b.s.len() { best = Some(v); }\n        } else {\n            best = Some(v);\n        }\n    }\n    best\n}\nfn main() {\n    v := []string[\"a\".to_string(), \"bbb\".to_string(), \"cc\".to_string()];\n    if Some(w) := longest(&v) { println(f\"{w.s}\"); }\n}\n",
+    "stdout": "bbb\n",
+    "status": 0,
+    "note": "P5.5 polish: loop best-borrow over &a [string] via &s[..] walks shared reborrow chain cleanly"
   }
 ]

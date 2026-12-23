@@ -12,7 +12,7 @@ shareable elements (`Share(T)`), as `&T` does. Moving owned data or an exclusive
 only `Send(T)`. Results must hold no
 borrows. The library's generic bounds are spelled `Send`, `Share` and `Owned`, and a closure
 parameter states the same bounds on its type: `v.par_map(f)` takes `f: Fn<Share>(T) -> U`,
-`pool::spawn` takes `f: FnMut<Owned, Send>() -> R` (see "Saying what a closure may capture" in the
+`pool::spawn` takes `f: FnOnce<Owned, Send>() -> R` (see "Saying what a closure may capture" in the
 closures chapter). A wrapper that takes a bare `Fn(..)` cannot pass it on to a worker: its type no
 longer shows the captures the worker would reach.
 
@@ -453,8 +453,10 @@ latency is the operating system's and yours, not the scheduler's. It reaches the
 
 Use `thread::scope` when a thread needs to borrow from its caller. The scope joins all its threads
 before returning. Call `join` on a `ScopedThread` to take its result. Only the `thread` module can
-create handles or change the scope's list of outstanding threads. A standalone `thread::spawn` needs
-owned, transferable captures: `thread::spawn(cfg, [move data] |ctx| ..)`. On macOS `spawn` returns
+create handles or change the scope's list of outstanding threads. `thread::spawn`, `Threads::spawn`, and `thread::scope` all take `FnOnce`, so a spawned thread
+can take ownership of and consume a `$linear` resource (such as a `socket::Listener`) directly with
+no raw descriptor escape hatch: `thread::spawn(cfg, [move listener] |_ctx| listener.accept_all())`.
+A standalone `thread::spawn` needs owned, transferable captures. On macOS `spawn` returns
 `Unsupported`: this runtime cannot start threads there.
 
 ## What this month added

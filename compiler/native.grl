@@ -717,6 +717,29 @@ struct LocalItem {
     name: []u8,
     module: []u8,
 }
+struct LocalDeriveFile {
+    file: u64,
+    module: []u8,
+    items: []LocalItem
+}
+struct OnceSummary {
+    sym: []u8,
+    invoked: u64,
+    dropped: u64
+}
+struct OnceEdge {
+    from_sym: []u8,
+    from_param: u64,
+    to_sym: []u8,
+    to_param: u64
+}
+struct OnceCheck {
+    file: u64,
+    pos: u64,
+    callee: []u8,
+    param: u64,
+    is_linear: u64
+}
 struct C {
     src: []u8,
     // The loaded file's tokens. Each knows where it starts (line, col), worked out once by the
@@ -1929,7 +1952,35 @@ struct C {
     // exit, out of the token order the analysis follows, so a holder in such a scope stays live.
     lv_defers: []u64,
     // The locals an index assignment's place names, while its right side compiles (pin_place_locals).
-    place_pins: []u64
+    place_pins: []u64,
+    // Virtual files emitted by `$derive(...)` on block-local structs/enums, compiled at top level in pass 3.
+    local_derive_files: []LocalDeriveFile,
+    // Soundness analysis for erased `FnOnce` parameters: per-function consumption summary,
+    // forwarding edges, deferred call-site erasure checks, and solved `.iface` masks.
+    once_slot_ids: []u64,
+    once_slot_params: []u64,
+    once_cur_sym: []u8,
+    once_dropped: u64,
+    once_invoked: u64,
+    once_had_param: u64,
+    once_transfer: u64,
+    once_summaries: []OnceSummary,
+    once_edges: []OnceEdge,
+    once_checks: []OnceCheck,
+    once_cl_idx: []u64,
+    once_cl_sym: [][]u8,
+    once_cl_param: []u64,
+    once_cl_field: []u64,
+    once_taint_sym: [][]u8,
+    once_taint_bits: []u64,
+    once_iface_sym: [][]u8,
+    once_iface_mask: []u64,
+    once_solved_sym: [][]u8,
+    once_solved_mask: []u64,
+    cb_once_allow: u64,
+    cb_once_param: u64,
+    cb_once_at: u64,
+    last_call_sym: []u8
 }
 
 fn same(x: &[u8], y: &[u8]) -> bool {
@@ -10223,14 +10274,19 @@ fn stored_source(c: &mut C, slot: u64, ty: u64) {
         }
         return;
     }
-    if region_of(&mut c, place) == 0 {
+    preg := region_of(&mut c, place);
+    if preg == 0 {
         return;
     }
     rs := type_regions(&mut c, ty);
-    if rs.len() != 1 {
+    mut r := 0;
+    if rs.len() == 1 {
+        r = rs[0];
+    } else if (rs.len() == 0) && (c.closure_env != 0) {
+        r = preg;
+    } else {
         fail(&mut c, "stored capture lifetime missing");
     }
-    r := rs[0];
     mode := ty_mode(&mut c, ty);
     target := add_external_capture(&mut c, place, r, mode);
     if k == 7 {
@@ -10611,23 +10667,50 @@ fn backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
         l := &c.check.loans[i];
         live := l.live;
         mode := l.mode;
-        source := l.source;
-        parent := l.parent;
         if live != 0 {
             mut stable := false;
             if mode == 0 {
-                for j in entry.loans.len() {
-                    old := &entry.loans[j];
-                    if (old.live != 0) && (old.mode == 0) && (old.source == source) && (old.parent == parent) {
-                        stable = true;
+                mut cur := i;
+                mut hops := 0;
+                while !stable && (hops <= c.check.loans.len()) {
+                    cl := &c.check.loans[cur];
+                    if cl.mode != 0 {
+                        break;
                     }
-                }
-                if (parent == 0) && !stable {
-                    for k in c.origins.len() {
-                        if c.origins[k].place == source {
+                    csrc := cl.source;
+                    cpar := cl.parent;
+                    for j in entry.loans.len() {
+                        old := &entry.loans[j];
+                        if (old.live != 0) && (old.mode == 0)
+                            && ((cpar == j + 1) || ((old.source == csrc) && (old.parent == cpar))) {
                             stable = true;
+                            break;
                         }
                     }
+                    if !stable && (cpar == 0) {
+                        for k in c.origins.len() {
+                            if ownership::ancestor(&c.check, c.origins[k].place, csrc) {
+                                mut has_excl := false;
+                                for j in entry.loans.len() {
+                                    old := &entry.loans[j];
+                                    if (old.live != 0) && (old.mode != 0)
+                                        && (ownership::ancestor(&c.check, old.source, csrc) || ownership::ancestor(&c.check, csrc, old.source)) {
+                                        has_excl = true;
+                                        break;
+                                    }
+                                }
+                                if !has_excl {
+                                    stable = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if stable || (cpar == 0) || (cpar > c.check.loans.len()) {
+                        break;
+                    }
+                    cur = cpar - 1;
+                    hops += 1;
                 }
             }
             if !stable {
@@ -11486,7 +11569,261 @@ fn drop_call_check(c: &mut C, ty: u64) {
 // knows which captures are left. At each exit, after moves and defers but before
 // closing the environment's place, charge those fields to invocation. No extra
 // runtime drop: holder_step records the same effect edge as the real drop glue.
+fn once_origin_get(c: &C, slot: u64) -> u64 {
+    mut i := c.once_slot_ids.len();
+    while i != 0 {
+        i -= 1;
+        if c.once_slot_ids[i] == slot {
+            return c.once_slot_params[i];
+        }
+    }
+    return 0;
+}
+fn once_origin_set(c: &mut C, slot: u64, param: u64) {
+    for i in c.once_slot_ids.len() {
+        if c.once_slot_ids[i] == slot {
+            c.once_slot_params[i] = param;
+            return;
+        }
+    }
+    if param != 0 {
+        c.once_slot_ids.push(slot);
+        c.once_slot_params.push(param);
+    }
+}
+fn once_mark_invoked(c: &mut C, slot: u64) {
+    p := once_origin_get(&c, slot);
+    if (p != 0) && (p <= 64) {
+        c.once_invoked = c.once_invoked | (1 << (p - 1));
+    }
+}
+fn once_mark_dropped(c: &mut C, slot: u64) {
+    p := once_origin_get(&c, slot);
+    if (p != 0) && (p <= 64) {
+        c.once_dropped = c.once_dropped | (1 << (p - 1));
+    }
+}
+fn once_taint_add(c: &mut C, sym: &[u8], bit: u64) {
+    for i in c.once_taint_sym.len() {
+        if same(c.once_taint_sym[i], sym) {
+            c.once_taint_bits[i] = c.once_taint_bits[i] | bit;
+            return;
+        }
+    }
+    c.once_taint_sym.push(copy_bytes(sym));
+    c.once_taint_bits.push(bit);
+}
+fn once_solved_mask(c: &C, sym: &[u8]) -> u64 {
+    for i in c.once_solved_sym.len() {
+        if same(c.once_solved_sym[i], sym) {
+            return c.once_solved_mask[i];
+        }
+    }
+    for i in c.once_iface_sym.len() {
+        if same(c.once_iface_sym[i], sym) {
+            return c.once_iface_mask[i];
+        }
+    }
+    return 0;
+}
+fn once_check_cl_exit(c: &mut C, root: u64) {
+    if c.closure_env == 0 {
+        return;
+    }
+    cl := c.closure_env - 1;
+    for ci in c.once_cl_idx.len() {
+        if c.once_cl_idx[ci] == cl {
+            k := c.once_cl_field[ci];
+            ty := field_type(&mut c, c.once_env_ty, k);
+            field := member_place(&mut c, root, k, ty);
+            if ownership::status(&c.check, field) != 2 {
+                p := c.once_cl_param[ci];
+                if (p != 0) && (p <= 64) {
+                    psym := c.once_cl_sym[ci].clone();
+                    once_taint_add(&mut c, psym, 1 << (p - 1));
+                }
+            }
+        }
+    }
+}
+fn once_solve(c: &mut C) {
+    mut n_sym := [][]u8();
+    mut n_param := []u64();
+    mut n_invoked := []u64();
+    mut n_dropped := []u64();
+    for i in c.once_iface_sym.len() {
+        m := c.once_iface_mask[i];
+        for p in 64 {
+            if ((m >> p) & 1) != 0 {
+                n_sym.push(c.once_iface_sym[i].clone());
+                n_param.push(p);
+                n_invoked.push(1);
+                n_dropped.push(0);
+            }
+        }
+    }
+    for i in c.once_summaries.len() {
+        s := &c.once_summaries[i];
+        sym := s.sym.clone();
+        inv := s.invoked;
+        mut drp := s.dropped;
+        for ti in c.once_taint_sym.len() {
+            if same(c.once_taint_sym[ti], sym) {
+                drp = drp | c.once_taint_bits[ti];
+            }
+        }
+        for p in 64 {
+            ib := (inv >> p) & 1;
+            db := (drp >> p) & 1;
+            if (ib != 0) || (db != 0) {
+                mut idx := n_sym.len();
+                for j in n_sym.len() {
+                    if (n_param[j] == p) && same(n_sym[j], sym) {
+                        idx = j;
+                        break;
+                    }
+                }
+                if idx == n_sym.len() {
+                    n_sym.push(sym.clone());
+                    n_param.push(p);
+                    n_invoked.push(ib);
+                    n_dropped.push(db);
+                } else {
+                    n_invoked[idx] = n_invoked[idx] | ib;
+                    n_dropped[idx] = n_dropped[idx] | db;
+                }
+            }
+        }
+    }
+    for i in c.once_edges.len() {
+        fs := c.once_edges[i].from_sym.clone();
+        fp := c.once_edges[i].from_param;
+        mut idx := n_sym.len();
+        for j in n_sym.len() {
+            if (n_param[j] == fp) && same(n_sym[j], fs) {
+                idx = j;
+                break;
+            }
+        }
+        if idx == n_sym.len() {
+            mut db := 0;
+            for ti in c.once_taint_sym.len() {
+                if same(c.once_taint_sym[ti], fs) {
+                    db = (c.once_taint_bits[ti] >> fp) & 1;
+                }
+            }
+            n_sym.push(fs);
+            n_param.push(fp);
+            n_invoked.push(0);
+            n_dropped.push(db);
+        }
+    }
+    mut e_from := []u64();
+    mut e_to := []u64();
+    mut has_out := []u64();
+    for _ in n_sym.len() {
+        has_out.push(0);
+    }
+    for i in c.once_edges.len() {
+        fs := &c.once_edges[i].from_sym;
+        fp := c.once_edges[i].from_param;
+        ts := &c.once_edges[i].to_sym;
+        tp := c.once_edges[i].to_param;
+        mut fi := NO_TYPE;
+        mut ti := NO_TYPE;
+        for j in n_sym.len() {
+            if (fi == NO_TYPE) && (n_param[j] == fp) && same(n_sym[j], fs) {
+                fi = j;
+            }
+            if (ti == NO_TYPE) && (n_param[j] == tp) && same(n_sym[j], ts) {
+                ti = j;
+            }
+        }
+        if fi != NO_TYPE {
+            has_out[fi] = 1;
+            e_from.push(fi);
+            e_to.push(ti);
+        }
+    }
+    mut good := []u64();
+    for _ in n_sym.len() {
+        good.push(0);
+    }
+    mut changed := true;
+    while changed {
+        changed = false;
+        for i in n_sym.len() {
+            if (good[i] != 0) || (n_dropped[i] != 0) {
+                continue;
+            }
+            if (n_invoked[i] == 0) && (has_out[i] == 0) {
+                continue;
+            }
+            mut all_ok := true;
+            for ei in e_from.len() {
+                if e_from[ei] == i {
+                    tgt := e_to[ei];
+                    if (tgt == NO_TYPE) || ((tgt != i) && (good[tgt] == 0)) {
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+            if all_ok {
+                mut reaches := n_invoked[i] != 0;
+                if !reaches {
+                    for ei in e_from.len() {
+                        if (e_from[ei] == i) && (e_to[ei] != NO_TYPE) && (e_to[ei] != i) && (good[e_to[ei]] != 0) {
+                            reaches = true;
+                            break;
+                        }
+                    }
+                }
+                if reaches {
+                    good[i] = 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+    c.once_solved_sym = [][]u8();
+    c.once_solved_mask = []u64();
+    for i in n_sym.len() {
+        if good[i] != 0 {
+            mut idx := c.once_solved_sym.len();
+            for j in c.once_solved_sym.len() {
+                if same(c.once_solved_sym[j], n_sym[i]) {
+                    idx = j;
+                    break;
+                }
+            }
+            if idx == c.once_solved_sym.len() {
+                c.once_solved_sym.push(n_sym[i].clone());
+                c.once_solved_mask.push(1 << n_param[i]);
+            } else {
+                c.once_solved_mask[idx] = c.once_solved_mask[idx] | (1 << n_param[i]);
+            }
+        }
+    }
+    for ci in c.once_checks.len() {
+        callee := c.once_checks[ci].callee.clone();
+        param := c.once_checks[ci].param;
+        is_lin := c.once_checks[ci].is_linear;
+        file := c.once_checks[ci].file;
+        pos := c.once_checks[ci].pos;
+        ok := (callee.len() != 0) && (param < 64) && (((once_solved_mask(&c, callee) >> param) & 1) != 0);
+        if !ok {
+            diag_help(&mut c, "this closure captures a result or linear value, and the callee may drop it without calling it");
+            if is_lin != 0 {
+                fail_in_file(&mut c, file, pos, "linear value must be consumed");
+            } else {
+                fail_in_file(&mut c, file, pos, "result must be handled");
+            }
+        }
+    }
+}
 fn once_exit_effects(c: &mut C, root: u64) {
+    once_check_cl_exit(&mut c, root);
     if (c.fx_cur == 0) || (c.closure_env == 0) {
         return;
     }
@@ -11521,7 +11858,12 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
     if flag == 0 {
         if base == 0 {
             if place != 0 {
-                require_handled(&mut c, ty, place, slot);
+                if !invoked {
+                    require_handled(&mut c, ty, place, slot);
+                    if ownership::status(&c.check, place) != 2 {
+                        once_mark_dropped(&mut c, slot);
+                    }
+                }
                 if (c.once_env == slot + 1) && (ty == c.once_env_ty) {
                     once_exit_effects(&mut c, place);
                 }
@@ -11536,8 +11878,14 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
         return;
     }
     // A result that is still owned here is about to be dropped: that is a discarded failure unless
-    // the program says `ignore()`.
-    require_handled(&mut c, ty, place, slot);
+    // the program says `ignore()`. A consuming `FnOnce` invocation already ran the closure body
+    // (which verified every captured linear/must-handle field).
+    if !invoked {
+        require_handled(&mut c, ty, place, slot);
+        if (place == 0) || (ownership::status(&c.check, place) != 2) {
+            once_mark_dropped(&mut c, slot);
+        }
+    }
     // A consuming invocation already paid for its residual environment. A dead
     // slot (including a result moved to the caller) cannot run its cleanup. A
     // skipped or maybe-moved value still owes the full proof. Keep runtime flags.
@@ -11719,6 +12067,9 @@ fn move_out(c: &mut C, v: Val) {
                 fail(&mut c, "a field cannot be moved out of a value that implements Drop");
             }
         }
+    }
+    if c.once_transfer == 0 {
+        once_mark_dropped(&mut c, v.t);
     }
     r := &c.resources[index - 1];
     flag := r.flag;
@@ -12171,8 +12522,14 @@ fn move_value(c: &mut C, v: Val) -> Val {
     old := place_of(&mut c, v.t);
     old_vlen := if c.raw == 0 { ownership::vec_len_get(&c.check, old) } else { 0 };
     target := target_of(&mut c, v.t);
+    mv_once := once_origin_get(&c, v.t);
+    old_ot := types::replace(&mut c.once_transfer, 1);
     move_out(&mut c, val(v.t, v.ty));
+    c.once_transfer = old_ot;
     own(&mut c, slot, v.ty);
+    if mv_once != 0 {
+        once_origin_set(&mut c, slot, mv_once);
+    }
     mut dst := place_of(&mut c, slot);
     if (c.raw == 0) && (old_vlen != 0) && (dst != 0) {
         ownership::vec_len_set(&mut c.check, dst, old_vlen);
@@ -20653,12 +21010,25 @@ fn closure_conversion(c: &mut C, actual: u64, expected: u64, erasing: bool, allo
     if closure_bounds_hold(&mut c, actual, want) {
         if erasing && (ty_env(&mut c, expected) == 0) && (ty_env(&mut c, actual) != 0)
             && ((am & CLOSURE_UNBUILT) == 0) && must_handle(&mut c, ty_env(&mut c, actual)) {
-            help := copy_bytes("this closure captures a result or linear value, which an erased callable type would drop unseen");
-            diag_help(&mut c, help);
-            if holds_linear(&mut c, ty_env(&mut c, actual)) {
-                fail(&mut c, "linear value must be consumed");
+            if (c.cb_once_allow != 0) && ((em & CLOSURE_ONCE) != 0) && ((am & CLOSURE_ONCE) != 0) && !allow_box {
+                if c.validating == 0 {
+                    fn_use(&mut c, FN_DECLARATION);
+                    c.once_checks.push(OnceCheck {
+                        file: c.file,
+                        pos: c.cb_once_at,
+                        callee: []u8(),
+                        param: c.cb_once_param - 1,
+                        is_linear: holds_linear(&mut c, ty_env(&mut c, actual)).u64(),
+                    });
+                }
+            } else {
+                help := copy_bytes("this closure captures a result or linear value, which an erased callable type would drop unseen");
+                diag_help(&mut c, help);
+                if holds_linear(&mut c, ty_env(&mut c, actual)) {
+                    fail(&mut c, "linear value must be consumed");
+                }
+                fail(&mut c, "result must be handled");
             }
-            fail(&mut c, "result must be handled");
         }
         if erasing && ((em & CLOSURE_AFFINE) == 0) && (ty_env(&mut c, expected) == 0)
             && ((am & CLOSURE_UNBUILT) == 0) && is_thread_affine(&mut c, actual) {
@@ -20682,11 +21052,25 @@ fn affine_erasure_check(c: &mut C, actual: u64, expected: u64) {
         && (ty_kind(&mut c, act) == 20) && (ty_env(&mut c, act) != 0)
         && ((ty_mode(&mut c, act) & CLOSURE_UNBUILT) == 0)
         && must_handle(&mut c, ty_env(&mut c, act)) {
-        diag_help(&mut c, "this closure captures a result or linear value, which an erased callable type would drop unseen");
-        if holds_linear(&mut c, ty_env(&mut c, act)) {
-            fail(&mut c, "linear value must be consumed");
+        if (c.cb_once_allow != 0) && ((ty_mode(&mut c, want) & CLOSURE_ONCE) != 0)
+            && ((ty_mode(&mut c, act) & CLOSURE_ONCE) != 0) && (ty_kind(&mut c, base_type(&mut c, expected)) != 38) {
+            if c.validating == 0 {
+                fn_use(&mut c, FN_DECLARATION);
+                c.once_checks.push(OnceCheck {
+                    file: c.file,
+                    pos: c.cb_once_at,
+                    callee: []u8(),
+                    param: c.cb_once_param - 1,
+                    is_linear: holds_linear(&mut c, ty_env(&mut c, act)).u64(),
+                });
+            }
+        } else {
+            diag_help(&mut c, "this closure captures a result or linear value, which an erased callable type would drop unseen");
+            if holds_linear(&mut c, ty_env(&mut c, act)) {
+                fail(&mut c, "linear value must be consumed");
+            }
+            fail(&mut c, "result must be handled");
         }
-        fail(&mut c, "result must be handled");
     }
     // A `Send` or `Share` bound refuses the capture by name already (an affine value is neither).
     if (ty_kind(&mut c, want) == 20) && (ty_env(&mut c, want) == 0)
@@ -22103,7 +22487,16 @@ fn find_interface(c: &C, module: &[u8], name: &[u8]) -> u64 {
 // compiler state (not in the source text) across passes and body workers.
 fn dr_generated(c: &C) -> bool {
     if (c.dr_hole != 0) && (c.file == c.dr_hole) { return true; }
-    return (c.file < c.dr_start.len()) && (c.dr_start[c.file] != 0) && (c.pos >= c.dr_start[c.file]);
+    if (c.file < c.dr_start.len()) && (c.dr_start[c.file] != 0) && (c.pos >= c.dr_start[c.file]) {
+        return true;
+    }
+    if 1000000 <= c.file {
+        vi := c.file - 1000000;
+        if (vi < c.virt_path.len()) && starts_with(c.virt_path[vi], "<local-derive:") {
+            return true;
+        }
+    }
+    return false;
 }
 fn import_index(c: &C, local: &[u8]) -> u64 {
     if c.file >= 1000000 {
@@ -29149,8 +29542,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         if 16 < params.len() {
             fail(&mut c, "closure type exceeds sixteen parameters");
         }
-        expect(&mut c, "->");
-        result := parse_type(&mut c);
+        result := if eat(&mut c, "->") { parse_type(&mut c) } else { 1 };
         c.parsing_input = saved_pi;
         c.input_regions = saved_ir;
         c.output_region = saved_or;
@@ -35254,6 +35646,31 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         lv_no_replay: 0,
         lv_defers: []u64(),
         place_pins: []u64(),
+        local_derive_files: []LocalDeriveFile(),
+        once_slot_ids: []u64(),
+        once_slot_params: []u64(),
+        once_cur_sym: []u8(),
+        once_dropped: 0,
+        once_invoked: 0,
+        once_had_param: 0,
+        once_transfer: 0,
+        once_summaries: []OnceSummary(),
+        once_edges: []OnceEdge(),
+        once_checks: []OnceCheck(),
+        once_cl_idx: []u64(),
+        once_cl_sym: [][]u8(),
+        once_cl_param: []u64(),
+        once_cl_field: []u64(),
+        once_taint_sym: [][]u8(),
+        once_taint_bits: []u64(),
+        once_iface_sym: [][]u8(),
+        once_iface_mask: []u64(),
+        once_solved_sym: [][]u8(),
+        once_solved_mask: []u64(),
+        cb_once_allow: 0,
+        cb_once_param: 0,
+        cb_once_at: 0,
+        last_call_sym: []u8(),
         par_thr: 1,
         par_thr_ro: 1,
         par_toks_owned: 0,
@@ -37525,6 +37942,24 @@ fn func(c: &mut C, pass: u64, public: u64) {
             init_parameter(&mut c, slot, ty);
         }
     }
+    c.once_slot_ids = []u64();
+    c.once_slot_params = []u64();
+    c.once_dropped = 0;
+    c.once_invoked = 0;
+    c.once_had_param = 0;
+    c.once_cur_sym = if c.validating == 0 { fx_label.clone() } else { []u8() };
+    if (c.raw == 0) && (c.validating == 0) {
+        for i in count {
+            if i < 64 {
+                pty := base_type(&mut c, c.locals[i].ty);
+                if (ty_kind(&mut c, pty) == 20) && ((ty_mode(&mut c, pty) & CLOSURE_ONCE) != 0) && (ty_env(&mut c, pty) == 0) {
+                    once_origin_set(&mut c, c.locals[i].id, i + 1);
+                    c.once_had_param = 1;
+                    fn_use(&mut c, FN_DECLARATION);
+                }
+            }
+        }
+    }
     // The parameter refinements hold here: the parameters are the arguments they were given and
     // their bookkeeping is done (a view's target is tracked), and the first statement has not been
     // reached, so a failure inside the check reports the call site rather than a line of this body.
@@ -37697,6 +38132,12 @@ fn func(c: &mut C, pass: u64, public: u64) {
         record_debug_func(&mut c, name, m, &site);
     }
     warn_remaining_locals(&mut c);
+    if (c.once_cur_sym.len() != 0) && ((c.once_had_param != 0) || (c.once_invoked != 0) || (c.once_dropped != 0)) {
+        c.once_summaries.push(OnceSummary { sym: c.once_cur_sym.clone(), invoked: c.once_invoked, dropped: c.once_dropped });
+    }
+    c.once_cur_sym = []u8();
+    c.once_slot_ids = []u64();
+    c.once_slot_params = []u64();
     fx_end(&mut c);
     if wrapped {
         ref_wrapper(&mut c, m, name, body_symbol, export, count, position, claimed_alloc, claimed_panic, claimed_block, entry_state, entry_bonds_len);
@@ -39280,14 +39721,14 @@ fn inherent_type_key(c: &mut C, ty: u64, pass: u64) -> u64 {
     if (k == 8) && !written_named(&mut c, ty) {
         module := module_copy(&mut c);
         home := c.decls[type_decl(&c, ty)].module.clone();
-        if !same(home, module) {
+        if !same(home, module) && !starts_with(home, ".local_") {
             fail(&mut c, "inherent impl needs a type of the same module");
         }
     } else if k == 39 {
         // `impl EntityId { .. }`: a distinct type is declared like a record, by its module.
         module := module_copy(&mut c);
         home := c.decls[distinct_decl(&c, ty)].module.clone();
-        if !same(home, module) {
+        if !same(home, module) && !starts_with(home, ".local_") {
             fail(&mut c, "inherent impl needs a type of the same module");
         }
     } else if !ct_std_file(&mut c, c.file) {
@@ -39612,7 +40053,7 @@ fn implementation(c: &mut C, pass: u64) {
         if (ty_kind(&mut c, ty) == 8) && !written_named(&mut c, ty) {
             decl_owner := ty_arg(&mut c, ty) + 1;
             home := c.decls[decl_owner - 1].module.clone();
-            if !same_crate(&c, home, module) {
+            if !same_crate(&c, home, module) && !starts_with(home, ".local_") {
                 fail(&mut c, "inherent impl needs a type of the same package");
             }
             args := type_args(&mut c, ty);
@@ -39826,7 +40267,7 @@ fn implementation(c: &mut C, pass: u64) {
             if kind == 39 {
                 decl = ty_mode(&mut c, ty);
             }
-            if same_crate(&c, c.decls[decl].module, owner) {
+            if same_crate(&c, c.decls[decl].module, owner) || starts_with(c.decls[decl].module, ".local_") {
                 permitted = 1;
             }
         }
@@ -42784,6 +43225,26 @@ fn ct_block(c: &mut C, tail: bool) -> CVal {
             ct_charge(&mut c, 16);
             c.ct.objects[obj].push(v);
             expect(&mut c, ")");
+        } else if eat(&mut c, "[") {
+            obj := c.ct.locals[local - 1].value;
+            ty := c.ct.locals[local - 1].ty;
+            elem := ct_element(&mut c, ty);
+            idx := ct_int(&mut c, ct_expr(&mut c, 0));
+            expect(&mut c, "]");
+            if !(idx < c.ct.objects[obj].len()) { ct_refuse(&mut c); }
+            plus := is(&mut c, "+=");
+            minus := is(&mut c, "-=");
+            if !plus && !minus && !is(&mut c, "=") { ct_refuse(&mut c); }
+            advance(&mut c);
+            mut v := ct_expr(&mut c, 0);
+            if plus || minus {
+                lhs := c.ct.objects[obj][idx];
+                if !integer(&mut c, elem) || !integer(&mut c, v.ty) { ct_refuse(&mut c); }
+                v = ct_int_op(&mut c, 45 - 2 * plus.u64(), lhs, v);
+            }
+            ct_charge(&mut c, 4);
+            result := ct_typed(&mut c, v, elem);
+            c.ct.objects[obj][idx] = result;
         } else {
             ty := c.ct.locals[local - 1].ty;
             lhs := c.ct.locals[local - 1].value;
@@ -62631,11 +63092,22 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                 if (flt_target != NO_TYPE) && is_f32(&mut c, flt_target) {
                     v = adopt_float(&mut c, v, astart, aend, flt_target);
                 }
+                f_once0 := (c.funcs[f - 1].ext == 0) && (c.funcs[f - 1].contract == 0)
+                    && (argi < 64) && (ty_kind(&mut c, formal) == 20)
+                    && ((ty_mode(&mut c, formal) & CLOSURE_ONCE) != 0)
+                    && ((ty_mode(&mut c, formal) & CLOSURE_BOXED) == 0)
+                    && (ty_env(&mut c, formal) == 0);
+                old_oa0 := types::replace(&mut c.cb_once_allow, f_once0.u64());
+                old_op0 := types::replace(&mut c.cb_once_param, argi + 1);
+                old_oat0 := types::replace(&mut c.cb_once_at, astart);
                 if types == 0 {
                     v = adopt_value(&mut c, v, astart, aend, formal);
                 } else if ptarget != NO_TYPE {
                     v = adopt_value(&mut c, v, astart, aend, ptarget);
                 }
+                c.cb_once_allow = old_oa0;
+                c.cb_once_param = old_op0;
+                c.cb_once_at = old_oat0;
             }
             if c.raw == 0 {
                 kind := ty_kind(&mut c, v.ty);
@@ -62650,7 +63122,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             index := argi;
             variadic := c.funcs[f - 1].ext == 3;
             if count < index + 1 && !variadic {
-                fail(&mut c, call_arity_msg(&mut c, name, count, index + 1));
+                want_n := if base <= count { count - base } else { count };
+                got_n := if base <= index + 1 { index + 1 - base } else { index + 1 };
+                fail(&mut c, call_arity_msg(&mut c, name, want_n, got_n));
             }
             if (count < index + 1) && variadic {
                 // A variadic argument: C default promotions; integers widen to 64 bits, floats to
@@ -62741,6 +63215,14 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                         deferred.push(c.flit_tok);
                         deferred.push(c.flit_neg);
                     } else {
+                        f_once := (c.raw == 0) && (c.funcs[f - 1].ext == 0) && (c.funcs[f - 1].contract == 0)
+                            && (argi < 64) && (ty_kind(&mut c, formal) == 20)
+                            && ((ty_mode(&mut c, formal) & CLOSURE_ONCE) != 0)
+                            && ((ty_mode(&mut c, formal) & CLOSURE_BOXED) == 0)
+                            && (ty_env(&mut c, formal) == 0);
+                        old_oa := types::replace(&mut c.cb_once_allow, f_once.u64());
+                        old_op := types::replace(&mut c.cb_once_param, argi + 1);
+                        old_oat := types::replace(&mut c.cb_once_at, astart);
                         if resolved != 0 {
                             expected := bind_types(&mut c, formal, &map);
                             v = adopt_value(&mut c, v, astart, aend, expected);
@@ -62752,6 +63234,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                             }
                             v = widen_to_fnmut_formal(&mut c, v, wf);
                         }
+                        c.cb_once_allow = old_oa;
+                        c.cb_once_param = old_op;
+                        c.cb_once_at = old_oat;
                         infer_type(&mut c, formal, v.ty, &mut map);
                         // A named function given for a closure-typed parameter: once its signature
                         // has fixed the type arguments, it becomes the closure value the parameter
@@ -62793,7 +63278,18 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                         }
                     }
                 } else {
+                    f_once1 := (c.funcs[f - 1].ext == 0) && (c.funcs[f - 1].contract == 0)
+                        && (argi < 64) && (ty_kind(&mut c, formal) == 20)
+                        && ((ty_mode(&mut c, formal) & CLOSURE_ONCE) != 0)
+                        && ((ty_mode(&mut c, formal) & CLOSURE_BOXED) == 0)
+                        && (ty_env(&mut c, formal) == 0);
+                    old_oa1 := types::replace(&mut c.cb_once_allow, f_once1.u64());
+                    old_op1 := types::replace(&mut c.cb_once_param, argi + 1);
+                    old_oat1 := types::replace(&mut c.cb_once_at, astart);
                     require_type(&mut c, v.ty, formal);
+                    c.cb_once_allow = old_oa1;
+                    c.cb_once_param = old_op1;
+                    c.cb_once_at = old_oat1;
                 }
             }
             argtypes[argi] = v.ty;
@@ -63173,7 +63669,18 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         c.flit_tok = deferred[base + 9];
         c.flit_neg = deferred[base + 10];
         expected := bind_types(&mut c, c.params[template_first + index], &map);
+        f_once := (c.raw == 0) && (c.funcs[f - 1].ext == 0) && (c.funcs[f - 1].contract == 0)
+            && (index < 64) && (ty_kind(&mut c, expected) == 20)
+            && ((ty_mode(&mut c, expected) & CLOSURE_ONCE) != 0)
+            && ((ty_mode(&mut c, expected) & CLOSURE_BOXED) == 0)
+            && (ty_env(&mut c, expected) == 0);
+        old_oa := types::replace(&mut c.cb_once_allow, f_once.u64());
+        old_op := types::replace(&mut c.cb_once_param, index + 1);
+        old_oat := types::replace(&mut c.cb_once_at, start);
         v := adopt_value(&mut c, val(args[index], argtypes[index]), start, end, expected);
+        c.cb_once_allow = old_oa;
+        c.cb_once_param = old_op;
+        c.cb_once_at = old_oat;
         slot := v.t;
         actual := v.ty;
         require_type(&mut c, actual, expected);
@@ -63193,7 +63700,13 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             proved = p;
         }
     }
-    return emit_resolved_call(&mut c, f, map, args, argtypes, sources, proved, call_at);
+    res := emit_resolved_call(&mut c, f, map, args, argtypes, sources, proved, call_at);
+    for oci in c.once_checks.len() {
+        if c.once_checks[oci].callee.len() == 0 {
+            c.once_checks[oci].callee = c.last_call_sym.clone();
+        }
+    }
+    return res;
 }
 // Checked emission for parsed calls and compiler-prepared collection operations.
 fn emit_resolved_call(
@@ -63379,10 +63892,23 @@ fn emit_resolved_call(
         }
         return ffi_emit_call(&mut c, &args, &argtypes, &formals, ret, ffi_symbol, 0, 0);
     }
+    mut once_callee := []u8();
+    if (dyn_entry == 0) && (ext == 0) {
+        once_callee = mangle_name(&mut c, destination, symbol);
+    }
+    c.last_call_sym = once_callee.clone();
     for i in args.len() {
         slot := args[i];
         ty := argtypes[i];
-        move_out(&mut c, val(slot, ty));
+        p_once := once_origin_get(&c, slot);
+        if (p_once != 0) && (c.once_cur_sym.len() != 0) && (once_callee.len() != 0) && (i < 64) {
+            c.once_edges.push(OnceEdge { from_sym: c.once_cur_sym.clone(), from_param: p_once - 1, to_sym: once_callee.clone(), to_param: i });
+            old_ot := types::replace(&mut c.once_transfer, 1);
+            move_out(&mut c, val(slot, ty));
+            c.once_transfer = old_ot;
+        } else {
+            move_out(&mut c, val(slot, ty));
+        }
     }
     mut sent := args.clone();
     dest := call_dest(&mut c, ret);
@@ -64925,6 +65451,8 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     call_bonds(&mut c, val(slot, resulttype), first, &sources, resulttype);
     if once {
         // What the body did not give away is dropped now, and the closure is gone.
+        once_mark_invoked(&mut c, input);
+        once_mark_invoked(&mut c, pointer);
         if call_loan != 0 {
             ownership::end_loan(&mut c.check, call_loan);
         }
@@ -68215,6 +68743,66 @@ fn label_local_decl(c: &mut C, raw_name: &[u8], suffix: &[u8]) -> bool {
     diag_label(&mut c, at, text);
     return true;
 }
+fn closure_field_capture_hint(c: &mut C, source: u64, subject: &[u8], excl: bool) -> []u8 {
+    if subject.len() == 0 {
+        return []u8();
+    }
+    sloc := local_named(&mut c, subject);
+    if sloc == 0 {
+        return []u8();
+    }
+    mut sty := base_type(&mut c, local_ty(&mut c, sloc - 1));
+    if ty_kind(&mut c, sty) == 7 {
+        sty = base_type(&mut c, ty_arg(&mut c, sty));
+    }
+    if ty_kind(&mut c, sty) != 8 {
+        return []u8();
+    }
+    d := ty_arg(&mut c, sty);
+    if (c.decls[d].is_enum != 0) || (c.decls[d].count == 0) {
+        return []u8();
+    }
+    ci := closure_borrowing(&mut c, source);
+    if ci == 0 {
+        return []u8();
+    }
+    cl := &c.closures[ci - 1];
+    if cl.file != c.file {
+        return []u8();
+    }
+    cstart := cl.start;
+    cend := closure_body_end(&mut c, cstart);
+    mut field := []u8();
+    mut i := cstart;
+    while i + 2 < cend {
+        if (kind_at(&mut c, i) == 1) && is_at(&mut c, i, subject)
+            && (kind_at(&mut c, i + 1) == 46) && (kind_at(&mut c, i + 2) == 1) {
+            cand := tok_text(&mut c, i + 2);
+            if kind_at(&mut c, i + 3) != 40 {
+                first := c.decls[d].first;
+                for fi in c.decls[d].count {
+                    if same(c.fields[first + fi].name, cand) {
+                        field = cand;
+                        break;
+                    }
+                }
+                if field.len() != 0 {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    if field.len() == 0 {
+        return []u8();
+    }
+    mut out := copy_bytes(if excl { "[&mut " } else { "[&" });
+    push_bytes(&mut out, subject);
+    out.push(46);
+    push_bytes(&mut out, field);
+    out.push(93);
+    return out;
+}
 fn borrow_context(c: &mut C, place: u64, action: &[u8]) {
     if (place == 0) || (c.raw != 0) {
         return;
@@ -68275,7 +68863,14 @@ fn borrow_context(c: &mut C, place: u64, action: &[u8]) {
                             } else {
                                 push_bytes(&mut help, " this value");
                             }
-                            push_bytes(&mut help, ", or borrow it again afterwards");
+                            fhint := closure_field_capture_hint(&mut c, source, subject, c.check.loans[i].mode != 0);
+                            if fhint.len() != 0 {
+                                push_bytes(&mut help, ", or capture only the field it uses (for example `");
+                                push_bytes(&mut help, fhint);
+                                push_bytes(&mut help, "`)");
+                            } else {
+                                push_bytes(&mut help, ", or borrow it again afterwards");
+                            }
                             diag_help(&mut c, help);
                             found = true;
                             if !drop_ctx {
@@ -68335,7 +68930,14 @@ fn borrow_context(c: &mut C, place: u64, action: &[u8]) {
                 } else {
                     push_bytes(&mut help, " this value");
                 }
-                push_bytes(&mut help, ", or split the borrows into separate statements");
+                fhint := closure_field_capture_hint(&mut c, source, subject, c.check.loans[i].mode != 0);
+                if fhint.len() != 0 {
+                    push_bytes(&mut help, ", or capture only the field it uses (for example `");
+                    push_bytes(&mut help, fhint);
+                    push_bytes(&mut help, "`)");
+                } else {
+                    push_bytes(&mut help, ", or split the borrows into separate statements");
+                }
                 diag_help(&mut c, help);
                 if !drop_ctx {
                     c.pos = borrow_tok(&mut c);
@@ -69443,7 +70045,11 @@ fn parallel_spawn_builtin(c: &mut C, callee: Val) -> Val {
         if c.raw == 0 {
             // The job owns the closure object from here: no frame drop for it, and the job's release
             // calls the object's own drop (the environment record's) once.
+            once_mark_invoked(&mut c, input);
+            once_mark_invoked(&mut c, function.t);
+            old_ot := types::replace(&mut c.once_transfer, 1);
             move_out(&mut c, function);
+            c.once_transfer = old_ot;
         }
         // The job record keeps the object and its frame holds the word the ABI reads
         // (rt_job_boxed): nothing is allocated for it.
@@ -69519,7 +70125,11 @@ fn thread_spawn_raw_builtin(c: &mut C, callee: Val) -> Val {
         get(&mut c, function.t, "%rax");
         object := save(&mut c);
         if c.raw == 0 {
+            once_mark_invoked(&mut c, input);
+            once_mark_invoked(&mut c, function.t);
+            old_ot := types::replace(&mut c.once_transfer, 1);
             move_out(&mut c, function);
+            c.once_transfer = old_ot;
         }
         box = apply(&mut c, "rt_job_box", one(object));
     }
@@ -69743,12 +70353,14 @@ fn task_scope_builtin(c: &mut C) -> Val {
     slot := save_result(&mut c, result);
     invoke(&mut c, "rt_scope_end", one(handle));
     if once {
+        once_mark_invoked(&mut c, input);
+        once_mark_invoked(&mut c, pointer);
         if call_loan != 0 {
             ownership::end_loan(&mut c.check, call_loan);
         }
         r := resource(&mut c, input);
         if r != 0 {
-            release(&mut c, r - 1);
+            release_resource(&mut c, r - 1, true);
         }
     } else {
         release_temporary(&mut c, input);
@@ -69865,7 +70477,11 @@ fn spawn_builtin(c: &mut C, scope: Val) -> Val {
         entry = save(&mut c);
         value = function.t;
         if c.raw == 0 {
+            once_mark_invoked(&mut c, input);
+            once_mark_invoked(&mut c, function.t);
+            old_ot := types::replace(&mut c.once_transfer, 1);
             move_out(&mut c, function);
+            c.once_transfer = old_ot;
         }
     }
     if (c.raw == 0) && framed(&mut c, result) {
@@ -71155,8 +71771,14 @@ fn move_as(c: &mut C, v: Val, ty: u64) -> Val {
         && !lent_frame(&c, v.t) {
         source := place_of(&mut c, v.t);
         boxed := frame_box(&mut c, v.t, v.ty);
+        ma_once := once_origin_get(&c, v.t);
+        old_ot := types::replace(&mut c.once_transfer, 1);
         move_out(&mut c, val(v.t, v.ty));
+        c.once_transfer = old_ot;
         own(&mut c, boxed, ty);
+        if ma_once != 0 {
+            once_origin_set(&mut c, boxed, ma_once);
+        }
         if source != 0 {
             transfer_bonds(&mut c, source, place_of(&mut c, boxed));
         }
@@ -71173,8 +71795,14 @@ fn move_as(c: &mut C, v: Val, ty: u64) -> Val {
         mir_bridge::emit_copy_slot(&mut c.mb, slot, v.t, mir_ty(&mut c, v.ty), 0);
     }
     old := place_of(&mut c, v.t);
+    ma_once2 := once_origin_get(&c, v.t);
+    old_ot2 := types::replace(&mut c.once_transfer, 1);
     move_out(&mut c, val(v.t, v.ty));
+    c.once_transfer = old_ot2;
     own(&mut c, slot, ty);
+    if ma_once2 != 0 {
+        once_origin_set(&mut c, slot, ma_once2);
+    }
     dst := place_of(&mut c, slot);
     if contains_borrow(&mut c, v.ty, 0) || may_hide_borrow(&mut c, v.ty) {
         // A change of callable signature does not turn a reference capture into an owned one.
@@ -72703,6 +73331,11 @@ fn capture_written_at(c: &mut C, i: u64, end: u64, ty: u64) -> bool {
             recv = base_type(&mut c, ty_arg(&mut c, bt));
         }
         k := ty_kind(&mut c, recv);
+        // Atomic<T> operations (`store`, `swap`, `fetch_*`, `compare_exchange`, `load`) mutate
+        // through interior mutability (`&self`), so a shared `[&atomic]` capture suffices.
+        if (k == 11) && !same(m, "into_inner") {
+            return false;
+        }
         // Declared inherent methods (`impl Struct`/`impl Enum`/`impl Distinct` and written-type
         // `impl u64`/`impl f64`/`impl [T]`/`impl str`): a `&self` receiver, or a by-value `self`
         // receiver on a `Copy` type, only reads the capture.
@@ -72775,8 +73408,15 @@ fn struct_method_access(c: &mut C, name: &[u8], recv: u64) -> u64 {
     }
     for i in c.funcs.len() {
         f := &c.funcs[i];
-        if (f.owner != 0) && !inherent_is_type_key(f.owner) && (f.owner < generic_impl_key(0)) && (f.count != 0) && same(f.name, name) {
-            if owner_id == f.owner - 1 {
+        f_owner := f.owner;
+        if (f_owner != 0) && !inherent_is_type_key(f_owner) && (f.count != 0) && same(f.name, name) {
+            matches_owner := if f_owner >= generic_impl_key(0) {
+                gty := base_type(&mut c, c.implementations[f_owner - generic_impl_key(0) - 1].ty);
+                (ty_kind(&mut c, gty) == 8) && (ty_arg(&mut c, gty) == owner_id)
+            } else {
+                owner_id == f_owner - 1
+            };
+            if matches_owner {
                 if !method_param_reads(&mut c, i, recv) {
                     return 2;
                 }
@@ -73648,6 +74288,60 @@ fn path_reference(c: &mut C, id: u64, ty: u64, fields: &[[]u8], write: u64, at: 
 // use of a value that moves (not Copy) as a whole - returned, bound, passed, stored, iterated - or
 // a call of a captured `FnOnce`. Reaching into it (`job.f`, `job[i]`, `job.len()`), borrowing it,
 // comparing it or matching on it keeps it.
+fn method_takes_by_value(c: &mut C, name: &[u8], recv: u64) -> bool {
+    k := ty_kind(&mut c, recv);
+    mut owner_id := ty_arg(&mut c, recv);
+    if k == 39 {
+        owner_id = ty_mode(&mut c, recv);
+    }
+    for i in c.funcs.len() {
+        f_owner := c.funcs[i].owner;
+        f_count := c.funcs[i].count;
+        f_first := c.funcs[i].first;
+        if (f_owner != 0) && !inherent_is_type_key(f_owner) && (f_count != 0) && same(c.funcs[i].name, name) {
+            matches_owner := if f_owner >= generic_impl_key(0) {
+                gty := base_type(&mut c, c.implementations[f_owner - generic_impl_key(0) - 1].ty);
+                (ty_kind(&mut c, gty) == 8) && (ty_arg(&mut c, gty) == owner_id)
+            } else {
+                owner_id == f_owner - 1
+            };
+            if matches_owner {
+                p0 := c.params[f_first];
+                if ty_kind(&mut c, p0) != 7 {
+                    return true;
+                }
+            }
+        }
+    }
+    if inherent_takes_by_value(&mut c, name, recv) {
+        return true;
+    }
+    if (k == 8) && (is_result_union(&mut c, recv) || is_option_storage(&mut c, recv)) {
+        if same(name, "expect") || same(name, "unwrap") || same(name, "ignore") || same(name, "unwrap_or")
+            || same(name, "ok_or") || same(name, "map") || same(name, "map_err") || same(name, "and_then")
+            || same(name, "or_else") || same(name, "into_ok") || same(name, "into_err") {
+            return true;
+        }
+    }
+    return false;
+}
+fn inherent_takes_by_value(c: &mut C, name: &[u8], ty: u64) -> bool {
+    if ty_kind(&mut c, ty) == 9 {
+        return false;
+    }
+    pair := inherent_candidates(&mut c, ty, ty, name, false);
+    mut m := pair.0;
+    if m == 0 {
+        m = pair.1;
+    }
+    if (m != 0) && (c.funcs[m - 1].count != 0) {
+        p0 := c.params[c.funcs[m - 1].first];
+        if ty_kind(&mut c, p0) != 7 {
+            return true;
+        }
+    }
+    return false;
+}
 fn capture_given_away(c: &mut C, name: &[u8], from: u64, to: u64, ty: u64) -> bool {
     once_callee := (ty_kind(&mut c, ty) == 20) && ((ty_mode(&mut c, ty) & CLOSURE_ONCE) != 0);
     // A reference, view or slice passed on by name is reborrowed, not given away.
@@ -73670,8 +74364,28 @@ fn capture_given_away(c: &mut C, name: &[u8], from: u64, to: u64, ty: u64) -> bo
             }
             continue;
         }
+        // A method call whose receiver is by-value `self` (e.g. `listener.accept_all()`,
+        // `box.into_inner()`, `res.expect(...)`) consumes the capture, making the closure `FnOnce`.
+        if nk == 46 {
+            if (i + 3 < to) && (kind_at(&mut c, i + 2) == 1) && ((kind_at(&mut c, i + 3) == 40) || (kind_at(&mut c, i + 3) == 60)) {
+                mname := tok_text(&mut c, i + 2);
+                bt := base_type(&mut c, ty);
+                bk := ty_kind(&mut c, bt);
+                if (bk == 38) && same(mname, "into_inner") {
+                    return true;
+                }
+                if (bk == 8) || (bk == 39) {
+                    if method_takes_by_value(&mut c, mname, bt) {
+                        return true;
+                    }
+                } else if inherent_takes_by_value(&mut c, mname, bt) {
+                    return true;
+                }
+            }
+            continue;
+        }
         // Reached into, compared, or written (`x = ..`, `x += ..`): kept.
-        if (nk == 46) || (nk == 91) || is_comparison(nk) || is_comparison(pk) || (nk == 61) || ((261 < nk) && (nk < 268)) {
+        if (nk == 91) || is_comparison(nk) || is_comparison(pk) || (nk == 61) || ((261 < nk) && (nk < 268)) {
             continue;
         }
         if (pk == 1) && is_at(&mut c, i - 1, "match") {
@@ -74366,7 +75080,9 @@ fn closure_literal(c: &mut C) -> Val {
                 capture_aggregate_regions(&mut c, id, &mut caps);
             }
             observe(&mut c, id);
-            if affine(&mut c, ty) {
+            vk := ty_kind(&mut c, ty);
+            shared_view := ((vk == 5) || (vk == 7) || (vk == 27)) && (ty_mode(&mut c, ty) == 0) && (how[j] != CAPTURE_MOVE);
+            if affine(&mut c, ty) && !shared_view {
                 held := move_value(&mut c, val(id, ty));
                 move_out(&mut c, held);
             }
@@ -74670,13 +75386,14 @@ fn closure_literal(c: &mut C) -> Val {
             // loans and the binding stays usable - two closures may capture one `r := &x`. An
             // exclusive reference moves, loans and all.
             sk := ty_kind(&mut c, ty);
-            // (A shared slice value owns its header, so it keeps moving: copying the word would
-            // free the header twice.)
+            // A shared reference or slice (`&T`, `&str`, `&[u8]`, `&[T]`) is copied into the
+            // environment (`frame_box` already owns a fresh copy of the 2-word slice pair), so the
+            // caller's binding stays usable unless explicitly listed with `move`.
             if capture_lent(how[j]) {
                 // The reference made for a borrowed capture: its loan is the field's alone.
                 transfer_bonds(&mut c, source, field_place);
                 release_lent_capture(&mut c, slot, lent_refs[j]);
-            } else if ((sk == 5) || (sk == 7) || (sk == 27)) && (ty_mode(&mut c, ty) == 0) && !needs_drop(&mut c, ty) {
+            } else if ((sk == 5) || (sk == 7) || (sk == 27)) && (ty_mode(&mut c, ty) == 0) && (how[j] != CAPTURE_MOVE) {
                 transfer_bonds(&mut c, source, field_place);
             } else {
                 transfer_bonds(&mut c, source, field_place);
@@ -74691,13 +75408,25 @@ fn closure_literal(c: &mut C) -> Val {
                 source := place_of(&mut c, slot);
                 transfer_bonds(&mut c, source, field_place);
             }
+            cap_once := once_origin_get(&c, slot);
             held := move_value(&mut c, val(slot, ty));
             if framed(&mut c, ty) {
                 rec_store(&mut c, obj, 2 + j, frame_box(&mut c, held.t, ty));
             } else {
                 rec_store(&mut c, obj, 2 + j, held.t);
             }
-            move_out(&mut c, held);
+            if (cap_once != 0) && ((mode & CLOSURE_ONCE) != 0) && (c.once_cur_sym.len() != 0) {
+                once_origin_set(&mut c, obj, cap_once);
+                c.once_cl_idx.push(index);
+                c.once_cl_sym.push(c.once_cur_sym.clone());
+                c.once_cl_param.push(cap_once);
+                c.once_cl_field.push(2 + j);
+                old_ot := types::replace(&mut c.once_transfer, 1);
+                move_out(&mut c, held);
+                c.once_transfer = old_ot;
+            } else {
+                move_out(&mut c, held);
+            }
         } else if framed(&mut c, ty) {
             // A plain value that owns nothing but is more than a word (a view, a small record): its
             // words go in a box of the environment's, as with an owning capture, so they outlive the
@@ -95679,8 +96408,10 @@ fn local_type_item(c: &mut C) {
     old_pub := types::replace(&mut c.decl_public, 0);
     old_lmod := types::replace(&mut c.local_item_mod, scope_mod.clone());
     old_dep := c.in_deprecated;
+    old_dr_tail := types::replace(&mut c.dr_tail, []u8());
+    old_dr_errors := types::replace(&mut c.dr_errors, []DrError());
     local_parse_type_attrs(&mut c);
-    need_pass3 := (c.copy_pending != 0) || (c.packed_pending != 0) || (c.derive_pending != 0);
+    need_pass3 := (c.copy_pending != 0) || (c.packed_pending != 0) || (c.derive_pending != 0) || (c.dr_custom_pending.len() != 0);
     decl(&mut c, 1);
     c.pos = start;
     local_parse_type_attrs(&mut c);
@@ -95701,7 +96432,141 @@ fn local_type_item(c: &mut C) {
     c.type_bounds = old_bounds;
     c.type_interfaces = old_ifaces;
     c.assoc_eqs = old_eqs;
-    c.local_items.push(LocalItem { kind: 3, name: name, module: scope_mod });
+    c.local_items.push(LocalItem { kind: 3, name: name.clone(), module: scope_mod.clone() });
+    if c.dr_errors.len() != 0 {
+        errs := types::replace(&mut c.dr_errors, []DrError());
+        for pending in errs {
+            dr_error_block(&mut c, pending.decl, pending.head);
+        }
+    }
+    local_dr := types::replace(&mut c.dr_tail, old_dr_tail);
+    c.dr_errors = old_dr_errors;
+    if local_dr.len() != 0 {
+        mut vpath := copy_bytes("<local-derive:");
+        push_bytes(&mut vpath, name);
+        push_bytes(&mut vpath, ">");
+        vidx := virtual_source(&mut c, vpath, local_dr);
+        saved_file := c.file;
+        saved_pos := c.pos;
+        saved_mod := c.module.clone();
+        saved_r2 := copy_names(&c.rnames);
+        saved_t2 := copy_names(&c.tnames);
+        saved_b2 := copy_numbers(&c.type_bounds);
+        saved_i2 := copy_constraints(&c.type_interfaces);
+        saved_e2 := copy_numbers(&c.assoc_eqs);
+        saved_res := c.result;
+        saved_ce := c.cur_name.clone();
+        saved_cf := c.cur_file;
+        saved_cp := c.cur_pos;
+        saved_bf := c.body_file;
+        saved_bp := c.body_pos;
+        saved_bm := c.body_module.clone();
+        saved_st := c.strict_here;
+        saved_in_r := copy_numbers(&c.input_regions);
+        saved_rr := c.receiver_region;
+        saved_or := c.output_region;
+        saved_pi := c.parsing_input;
+        saved_sr := c.allow_some_ret;
+        saved_pp := copy_preds(&c.cur_ppreds);
+        saved_rp := Pred { file: c.cur_rpred.file, lo: c.cur_rpred.lo, hi: c.cur_rpred.hi };
+        sv_locals := types::replace(&mut c.locals, []Local());
+        sv_debug_vars := types::replace(&mut c.debug_vars, []DebugVar());
+        sv_res := types::replace(&mut c.resources, []Resource());
+        sv_next := types::replace(&mut c.next, 0);
+        sv_fnval_slots := types::replace(&mut c.fnval_slots, []u64());
+        sv_fnval_syms := types::replace(&mut c.fnval_syms, [][]u8());
+        sv_facts_fn := types::replace(&mut c.facts_fn, []u8());
+        sv_fn_text_at := types::replace(&mut c.fn_text_at, 0);
+        sv_pending_words := types::replace(&mut c.pending_words, 0);
+        sv_f64_ops := types::replace(&mut c.f64_ops, 0);
+        sv_call_ord := types::replace(&mut c.call_ord, 0);
+        sv_f1_names := types::replace(&mut c.f1_names, [][]u8());
+        sv_f1_counts := types::replace(&mut c.f1_counts, []u64());
+        sv_scope_end := types::replace(&mut c.scope_end, 0);
+        sv_loop_start := types::replace(&mut c.loop_start, 0);
+        sv_loop_end := types::replace(&mut c.loop_end, 0);
+        sv_check := types::replace(&mut c.check, ownership::new_compact());
+        sv_members := types::replace(&mut c.members, []Member());
+        sv_terminated := types::replace(&mut c.terminated, 0);
+        sv_bonds := types::replace(&mut c.bonds, []Bond());
+        sv_pointers := types::replace(&mut c.pointers, []Pointer());
+        sv_loan_at := types::replace(&mut c.loan_at, []u64());
+        sv_move_at := types::replace(&mut c.move_at, []u64());
+        sv_origins := types::replace(&mut c.origins, []Origin());
+        sv_loop_frames := types::replace(&mut c.loop_frames, []LoopFrame());
+        sv_defers := types::replace(&mut c.defers, []Defer());
+        sv_in_defer := types::replace(&mut c.in_defer, 0);
+        sv_defer_loops := types::replace(&mut c.defer_loops, 0);
+        sv_pending_label := types::replace(&mut c.pending_label, []u8());
+        sv_pending_loop_expr := types::replace(&mut c.pending_loop_expr, 0);
+        sv_no_range := types::replace(&mut c.no_range, 0);
+        c.file = vidx;
+        load_file(&mut c, vidx);
+        c.pos = 0;
+        while kind(&mut c) != 0 {
+            toplevel_item(&mut c, 1);
+        }
+        c.pos = 0;
+        while kind(&mut c) != 0 {
+            toplevel_item(&mut c, 2);
+        }
+        c.local_derive_files.push(LocalDeriveFile { file: vidx, module: saved_mod.clone(), items: copy_local_items(&c.local_items) });
+        c.file = saved_file;
+        load_file(&mut c, saved_file);
+        c.pos = saved_pos;
+        c.module = saved_mod;
+        c.rnames = saved_r2;
+        c.tnames = saved_t2;
+        c.type_bounds = saved_b2;
+        c.type_interfaces = saved_i2;
+        c.assoc_eqs = saved_e2;
+        c.result = saved_res;
+        c.cur_name = saved_ce;
+        c.cur_file = saved_cf;
+        c.cur_pos = saved_cp;
+        c.body_file = saved_bf;
+        c.body_pos = saved_bp;
+        c.body_module = saved_bm;
+        c.strict_here = saved_st;
+        c.input_regions = saved_in_r;
+        c.receiver_region = saved_rr;
+        c.output_region = saved_or;
+        c.parsing_input = saved_pi;
+        c.allow_some_ret = saved_sr;
+        c.cur_ppreds = saved_pp;
+        c.cur_rpred = saved_rp;
+        c.locals = sv_locals;
+        c.debug_vars = sv_debug_vars;
+        c.resources = sv_res;
+        c.next = sv_next;
+        c.fnval_slots = sv_fnval_slots;
+        c.fnval_syms = sv_fnval_syms;
+        c.facts_fn = sv_facts_fn;
+        c.fn_text_at = sv_fn_text_at;
+        c.pending_words = sv_pending_words;
+        c.f64_ops = sv_f64_ops;
+        c.call_ord = sv_call_ord;
+        c.f1_names = sv_f1_names;
+        c.f1_counts = sv_f1_counts;
+        c.scope_end = sv_scope_end;
+        c.loop_start = sv_loop_start;
+        c.loop_end = sv_loop_end;
+        c.check = sv_check;
+        c.members = sv_members;
+        c.terminated = sv_terminated;
+        c.bonds = sv_bonds;
+        c.pointers = sv_pointers;
+        c.loan_at = sv_loan_at;
+        c.move_at = sv_move_at;
+        c.origins = sv_origins;
+        c.loop_frames = sv_loop_frames;
+        c.defers = sv_defers;
+        c.in_defer = sv_in_defer;
+        c.defer_loops = sv_defer_loops;
+        c.pending_label = sv_pending_label;
+        c.pending_loop_expr = sv_pending_loop_expr;
+        c.no_range = sv_no_range;
+    }
     return;
 }
 fn local_generic_fn(c: &mut C) {
@@ -100344,7 +101209,7 @@ pub fn source_digest(data: &[u8]) -> []u8 {
 // witnesses) beside its declared claims; the module facts record is gone (runtime.facts keeps it).
 // Version 28: execution bit 128 records an explicit panic on this stack even
 // when the owner that would be abandoned lives in a different module.
-const IFACE_VERSION: u64 = 29;
+const IFACE_VERSION: u64 = 30;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -102964,6 +103829,7 @@ fn iface_facts_bytes(c: &mut C, m: &[u8], listed: &[u64]) -> []u8 {
         }
         iface_ws(&mut entries, bt);
         iface_w1(&mut entries, c.fx_det[kk]);
+        iface_wv(&mut entries, once_solved_mask(&c, sym));
         parts.push(entries);
     }
     if parts.len() == 0 {
@@ -105171,6 +106037,7 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
         mut susp := iface_r1(&mut p);
         bt := iface_rs(&mut p);
         det := iface_r1(&mut p);
+        once_mask := iface_rv(&mut p);
         // The suspend byte carries affinity in bit 1 and host access flags (ambient=1, root-ctor=2) in bits 2..3.
         host_fx := (susp >> 2) & 3;
         execution := susp & (EXEC_AFFINE + EXEC_TRAP + EXEC_ABANDON + EXEC_PANIC_EXIT + EXEC_EXPLICIT);
@@ -105251,6 +106118,10 @@ fn iface_rec_facts(c: &mut C, p: &mut IR) {
                     tb = fx_sym(&mut c, bt);
                 }
                 c.fx_block_thru[k] = tb;
+            }
+            if once_mask != 0 {
+                c.once_iface_sym.push(sym.clone());
+                c.once_iface_mask.push(once_mask);
             }
         }
     }
@@ -107698,6 +108569,31 @@ pub fn main() -> u64 {
         lv_no_replay: 0,
         lv_defers: []u64(),
         place_pins: []u64(),
+        local_derive_files: []LocalDeriveFile(),
+        once_slot_ids: []u64(),
+        once_slot_params: []u64(),
+        once_cur_sym: []u8(),
+        once_dropped: 0,
+        once_invoked: 0,
+        once_had_param: 0,
+        once_transfer: 0,
+        once_summaries: []OnceSummary(),
+        once_edges: []OnceEdge(),
+        once_checks: []OnceCheck(),
+        once_cl_idx: []u64(),
+        once_cl_sym: [][]u8(),
+        once_cl_param: []u64(),
+        once_cl_field: []u64(),
+        once_taint_sym: [][]u8(),
+        once_taint_bits: []u64(),
+        once_iface_sym: [][]u8(),
+        once_iface_mask: []u64(),
+        once_solved_sym: [][]u8(),
+        once_solved_mask: []u64(),
+        cb_once_allow: 0,
+        cb_once_param: 0,
+        cb_once_at: 0,
+        last_call_sym: []u8(),
         exports: [][]u8(),
         export_hits: []u64(),
         specs: []Spec(),
@@ -109184,6 +110080,7 @@ pub fn main() -> u64 {
             c.impls_known = 1;
             check_interfaces(&mut c);
             validate_type_constraints(&mut c);
+            resolve_all_pending(&mut c);
             if c.iface_verify != 0 {
                 for j in c.iface_list.len() {
                     if !same(c.iface_list[j].module, "runtime") {
@@ -109191,7 +110088,6 @@ pub fn main() -> u64 {
                     }
                 }
             }
-            resolve_all_pending(&mut c);
             iface_emit_all(&mut c);
         }
         if (pass == 1) && (c.shift_decls != 0) {
@@ -109232,9 +110128,44 @@ pub fn main() -> u64 {
     // A closure body can instantiate a generic (`Some(x)` inside `|| ...`) and a specialisation can
     // create a closure, so the two are emitted to a fixpoint; request files are written once both
     // lists are complete.
+    mut ldf_done := 0;
+    while ldf_done < c.local_derive_files.len() {
+        ldf_file := c.local_derive_files[ldf_done].file;
+        ldf_mod := c.local_derive_files[ldf_done].module.clone();
+        ldf_items := copy_local_items(&c.local_derive_files[ldf_done].items);
+        ldf_done += 1;
+        saved_mod := c.module.clone();
+        saved_items := types::replace(&mut c.local_items, ldf_items);
+        c.module = ldf_mod;
+        c.file = ldf_file;
+        load_file(&mut c, ldf_file);
+        c.pos = 0;
+        while kind(&mut c) != 0 {
+            toplevel_item(&mut c, 3);
+        }
+        c.local_items = saved_items;
+        c.module = saved_mod;
+    }
     mut specs_done := c.specs.len();
     mut closures_done := emit_closures(&mut c, 0);
-    while (specs_done < c.specs.len()) || (closures_done < c.closures.len()) {
+    while (specs_done < c.specs.len()) || (closures_done < c.closures.len()) || (ldf_done < c.local_derive_files.len()) {
+        while ldf_done < c.local_derive_files.len() {
+            ldf_file := c.local_derive_files[ldf_done].file;
+            ldf_mod := c.local_derive_files[ldf_done].module.clone();
+            ldf_items := copy_local_items(&c.local_derive_files[ldf_done].items);
+            ldf_done += 1;
+            saved_mod := c.module.clone();
+            saved_items := types::replace(&mut c.local_items, ldf_items);
+            c.module = ldf_mod;
+            c.file = ldf_file;
+            load_file(&mut c, ldf_file);
+            c.pos = 0;
+            while kind(&mut c) != 0 {
+                toplevel_item(&mut c, 3);
+            }
+            c.local_items = saved_items;
+            c.module = saved_mod;
+        }
         specs_done = drain_specs(&mut c, specs_done);
         closures_done = emit_closures(&mut c, closures_done);
     }
@@ -109263,8 +110194,9 @@ pub fn main() -> u64 {
     // some types: one more settle emits what they named and leaves no symbol undefined.
     settle_drops(&mut c, specs_done, closures_done);
     fx_end(&mut c);
-    // Every body is emitted: the effect claims are settled over the whole call graph.
+    // Every body is emitted: settle erased FnOnce consumption and effect claims over the call graph.
     jobs::phase("drops-vtables");
+    once_solve(&mut c);
     fx_solve(&mut c);
     fx_execution_solve(&mut c);
     fx_cleanup_report(&mut c);

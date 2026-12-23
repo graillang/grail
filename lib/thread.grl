@@ -23,7 +23,7 @@ use time;
 // not run. The name is a label: the OS shows what it can (15 bytes on Linux) and the rest is cut.
 //
 // The closure crosses to another thread and may outlive the frame that spawned it, so the
-// signature says so: `FnMut<Owned, Send>` - its captures are transferable and none is a borrow -
+// signature says so: `FnOnce<Owned, Send>` - its captures are transferable and none is a borrow -
 // and an `R: Send + Owned` result. `Thread<R>` is therefore Owned by construction (closure-bounds
 // note 2.10): nothing it holds is a loan.
 //
@@ -126,8 +126,8 @@ impl<R> Drop for Thread<R> {
 
 // Start a thread running `f`. The closure and what it captured move to the thread; it is lent the
 // thread's `Ctx`.
-pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Owned, Send>(&Ctx) -> R) -> Error!Thread<R> {
-    mut body := f;
+pub fn spawn<R: Send + Owned>(cfg: Config, f: FnOnce<Owned, Send>(&Ctx) -> R) -> Error!Thread<R> {
+    body := f;
     stack_bytes := cfg.stack_bytes;
     label := cfg.name;
     pinned := cfg.affinity;
@@ -138,7 +138,7 @@ pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Owned, Send>(&Ctx) -> R) -> 
             me := host::thread_self();
             mut token: CtxToken;
             ctx := Ctx { token: token };
-            r := run_body<R>(&mut body, &ctx);
+            r := body(&ctx);
             unsafe {
                 // A detached thread has nobody to hand its result to: it is dropped here.
                 if host::thread_keep(me) != 0 {
@@ -174,11 +174,6 @@ pub fn spawn<R: Send + Owned>(cfg: Config, f: FnMut<Owned, Send>(&Ctx) -> R) -> 
     }
 }
 
-// A captured `FnMut` is called through an exclusive borrow of the capture: that borrow is the form
-// the compiler reads as "this closure writes what it captured".
-fn run_body<R>(body: (&mut FnMut<Owned, Send>(&Ctx) -> R), ctx: &Ctx) -> R {
-    body(ctx)
-}
 // The label, cut to the 15 bytes the record (and Linux) holds.
 fn put_name(rec: u64, label: string) {
     unsafe {
@@ -377,7 +372,7 @@ fn local_value<T>(ctx: &mut Ctx, cell: *mut T) -> &mut T {
 //     })
 //
 // A thread spawned in a scope may borrow what outlives the scope - the closure is
-// `FnMut<Send, s>`, and `s` is the scope's region - because `scope` does not return until every
+// `FnOnce<Send, s>`, and `s` is the scope's region - because `scope` does not return until every
 // thread it started has ended, joined or not. The checker keeps the rest true
 // (docs/design/closure-bounds.md 7.1): two spawns of one `&mut x` conflict, the body cannot touch
 // what a spawn borrowed until the scope ends, and a `ScopedThread<s, U>` cannot leave the body.
@@ -422,13 +417,13 @@ impl<s, U> Drop for ScopedThread<s, U> {
     }
 }
 impl<s> Threads<s> {
-    pub fn spawn<U: Send + Owned>(&mut self, f: FnMut<Send, s>() -> U) -> ScopedThread<s, U> {
-        mut body := f;
+    pub fn spawn<U: Send + Owned>(&mut self, f: FnOnce<Send, s>() -> U) -> ScopedThread<s, U> {
+        body := f;
         mut rec := 0;
         unsafe {
             rec = thread_spawn_raw([move body] || {
                 me := host::thread_self();
-                r := run_scoped<U>(&mut body);
+                r := body();
                 unsafe {
                     // A scoped thread is never detached: the result always waits for its handle.
                     host::thread_keep(me);
@@ -445,10 +440,7 @@ impl<s> Threads<s> {
         ScopedThread { record: rec, tie: [] }
     }
 }
-fn run_scoped<a, s, U>(body: (&a mut FnMut<Send, s>() -> U)) -> U {
-    body()
-}
-pub fn scope<s, $linear R: Owned>(body: FnMut<s>(&mut Threads<s>) -> R) -> R {
+pub fn scope<s, $linear R: Owned>(body: FnOnce<s>(&mut Threads<s>) -> R) -> R {
     mut t := Threads { records: []u64(), tie: [] };
     r := body(&mut t);
     // Every thread ends before this returns; the first untaken failure is raised after the last.

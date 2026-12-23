@@ -225,8 +225,9 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   - `fn(T) -> R` (plain function pointer; optional prefix invocation effects `$no_alloc fn(T) -> R`;
     `unsafe fn(T) -> R` for unsafe functions).
   - `extern "C" fn(T) -> R` (C ABI function pointer; up to 64 arguments; prefix `$no_alloc` / `$blocking` effects allowed).
-  - `Fn(T) -> R`, `FnMut(T) -> R`, `FnOnce(T) -> R` (erased closures, up to 16 parameters; boxed
-    owning closure is `Box<Fn(...) -> R>`, built explicitly with `Box::new(...)`).
+  - `Fn(T) -> R`, `FnMut(T) -> R`, `FnOnce(T) -> R` (erased closures, up to 16 parameters; `-> ()`
+    may be omitted when the result is unit; boxed owning closure is `Box<Fn(...) -> R>`, built
+    explicitly with `Box::new(...)`).
   - `&dyn I`, `&mut dyn I`, `Box<dyn I>` (interface objects; bare `dyn I` is rejected).
 - **Raw pointers, FFI, and concurrency primitives:** `*T`, `*mut T`, `CPtr`, `CMutPtr`, `CStr`,
   `handle H`, `Atomic<T>`, `Mutex<T>`, `Scope`, `Task<R>`, `Job<R>`, `TaskFailure`.
@@ -640,10 +641,22 @@ fn main() {
 
 - Syntax: `|x| expr`, `|x: u64, y: u64| -> u64 { ... }`, `|| expr`.
 - **Capture rules:** Closures borrow captured bindings by default (shared for reads, exclusive for
-  writes) and release loans at last use. Explicit capture lists control ownership and field-level
-  borrows: `[copy n, move buf, &rec.a, &mut rec.b] |x| ...`. Unlisted variables stay borrowed.
+  writes) and release loans at last use; shared references and slices (`&T`, `&[T]`, `&str`)
+  default-capture by copy without moving out of the caller. Explicit capture lists control ownership
+  and field-level borrows: `[copy n, move buf, &rec.a, &mut rec.b] |x| ...` (and `E0006` suggests a
+  field capture such as `[&mut st.a]` when an implicit whole-struct closure borrow conflicts with
+  another field). Explicit shared captures `[&atomic]` / `[&ch]` permit interior-mutating `&self`
+  methods on `Atomic<T>` and generic structs (`Channel`, `Mutex`, `RwLock`, etc.). Unlisted
+  variables stay borrowed.
 - **Callable kinds:** `Fn` (shared call), `FnMut` (exclusive call; called directly without needing
-  a `mut` rebinding), and `FnOnce` (consumes captured environment; called at most once).
+  a `mut` rebinding), and `FnOnce` (consumes captured environment; called at most once, including by
+  by-value `self` method calls). A closure capturing `$linear` or must-handle `E!T` values is
+  `FnOnce` when its body consumes them on every path; it may be invoked directly, passed to
+  `task_scope` (and forwarded across `task_scope` into `sc.spawn`), or passed to a direct `FnOnce`
+  parameter proven by interprocedural consumption analysis (recorded in `.iface` v30) to consume its
+  parameter on every path (including `thread::spawn`, `Threads::spawn`, `thread::scope`, and
+  `pool::spawn`). Uninvoked drops, `Box<FnOnce>`, and callees that may drop an `FnOnce` uncalled
+  remain rejected with `E6202` / `E6200`.
 - **Callable effects and properties:** invocation effects are written in front with `$`
   (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$deterministic`, `$no_host`, or an
   in-scope effect parameter `$E`), matching function declarations. Capabilities, at most one
@@ -1303,14 +1316,14 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
 - **Work-stealing pool (`lib/pool`):** `items.par_map(f)`, `items.into_par_chunks(grain, f)`,
   `xs.par_chunks_mut(grain, f)` (whose callback is `f(base, piece)`), `xs.par_chunks_reduce(...)`,
   `pool::run`, `pool::range`, `pool::reduce`, `pool::join`, `pool::zip2`..`pool::zip4`, and
-  `pool::spawn` / `Job<R>` (dropping an unjoined `Job<R>` waits). Splits depend only on length and
+  `pool::spawn(f: FnOnce<Owned, Send>() -> R) -> Job<R>` (dropping an unjoined `Job<R>` waits). Splits depend only on length and
   `grain` (never core count) and are verified deterministic inside `$deterministic` functions.
   `pool::with_class(class, f)` joins before returning and forwards even a must-consume result
   (`Send + Owned + linear`). A `Job<R>` handle has `join()`, `try_join() -> TaskFailure!R` and
   `is_finished()`; it instead needs a droppable `R` because dropping an unjoined handle waits and
   discards it (there is no `detach` on a job).
-- **Dedicated OS threads (`lib/thread`):** `thread::spawn(cfg, f) -> thread::Error!Thread<R>`
-  (joins on drop unless `.detach()`). `t.is_finished()` checks for return **or** contained
+- **Dedicated OS threads (`lib/thread`):** `thread::spawn(cfg, f: FnOnce<Owned, Send>(&Ctx) -> R) -> thread::Error!Thread<R>`
+  (joins on drop unless `.detach()`), accepting `$linear` captures such as `socket::Listener` directly. `t.is_finished()` checks for return **or** contained
   failure without waiting or consuming the handle. `t.try_join()` waits and takes `TaskFailure!R`.
   `thread::scope` / `ScopedThread<s, U>` (may borrow caller state) has the same `join`,
   `try_join` and `is_finished`; it has no `detach` because the scope owns the wait.

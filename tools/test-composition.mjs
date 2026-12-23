@@ -334,6 +334,8 @@ fn main() {
       ['captured_value_x_use_boxed_fn_thread', 'non-Send Box<Fn<Owned>> cannot transfer to OS thread'],
       ['captured_value_x_use_owned_consumed_boxed', 'multi-call Box<Fn<Owned>> cannot move out of a captured owned value (needs FnOnce)'],
       ['captured_value_x_use_owned_consumed_nested_no_list', 'inner closure cannot move out of a borrowed outer closure capture'],
+      ['captured_value_x_use_linear_boxed', 'multi-call Box<Fn<Owned>> cannot move out of or erase a captured linear value (soundness S10)'],
+      ['captured_value_x_use_linear_nested_no_list', 'inner closure cannot move out of an implicitly borrowed outer linear capture (list `[move v]`)'],
     ]);
     for (const e of m2) {
       let src = e.source;

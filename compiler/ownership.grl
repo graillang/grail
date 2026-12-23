@@ -1576,40 +1576,70 @@ pub fn backedge_shared(s: &State, entry: &State, immutable: &[u64]) -> u64 {
             id := s.live_list[si];
             current := &s.loans[id - 1];
             mode := current.mode;
-            source := current.source;
-            parent := current.parent;
             mut stable := false;
             if mode == 0 {
-                for ej in entry.live_list.len() {
-                    oid := entry.live_list[ej];
-                    mut omode: u64 = 0;
-                    mut osource: u64 = 0;
-                    mut oparent: u64 = 0;
-                    if entry.is_snap != 0 {
-                        old := &s.loans[oid - 1];
-                        omode = old.mode;
-                        osource = old.source;
-                        oparent = old.parent;
-                    } else {
-                        old := &entry.loans[oid - 1];
-                        omode = old.mode;
-                        osource = old.source;
-                        oparent = old.parent;
-                    }
-                    if (omode == 0) && (osource == source) && (oparent == parent) {
-                        stable = true;
+                mut cur := id - 1;
+                mut hops := 0;
+                while !stable && (hops <= s.loans.len()) {
+                    cl := &s.loans[cur];
+                    if cl.mode != 0 {
                         break;
                     }
-                }
-                if !stable && (parent == 0) && (source <= state_place_count(&entry)) {
-                    for k in immutable.len() {
-                        if immutable[k] == source { stable = true; }
+                    csrc := cl.source;
+                    cpar := cl.parent;
+                    for ej in entry.live_list.len() {
+                        oid := entry.live_list[ej];
+                        mut omode: u64 = 0;
+                        mut osource: u64 = 0;
+                        mut oparent: u64 = 0;
+                        if entry.is_snap != 0 {
+                            old := &s.loans[oid - 1];
+                            omode = old.mode;
+                            osource = old.source;
+                            oparent = old.parent;
+                        } else {
+                            old := &entry.loans[oid - 1];
+                            omode = old.mode;
+                            osource = old.source;
+                            oparent = old.parent;
+                        }
+                        if (omode == 0) && ((cpar == oid) || ((osource == csrc) && (oparent == cpar))) {
+                            stable = true;
+                            break;
+                        }
                     }
-                }
-                if !stable && (parent == 0) && (source != 0) && (source <= s.places.len()) {
-                    if (s.places[source - 1].parent == 0) && (s.places[source - 1].external != 0) {
-                        stable = true;
+                    if !stable && (cpar == 0) && (csrc <= state_place_count(&entry)) {
+                        for k in immutable.len() {
+                            if ancestor(&s, immutable[k], csrc) { stable = true; }
+                        }
                     }
+                    if !stable && (cpar == 0) && (csrc != 0) && (csrc <= s.places.len()) {
+                        mut rootp := csrc;
+                        mut phops := 0;
+                        while (s.places[rootp - 1].parent != 0) && (phops <= s.places.len()) {
+                            rootp = s.places[rootp - 1].parent;
+                            phops += 1;
+                        }
+                        if s.places[rootp - 1].external != 0 {
+                            mut has_excl := false;
+                            for ej in entry.live_list.len() {
+                                oid := entry.live_list[ej];
+                                old := if entry.is_snap != 0 { &s.loans[oid - 1] } else { &entry.loans[oid - 1] };
+                                if (old.mode != 0) && (ancestor(&s, old.source, csrc) || ancestor(&s, csrc, old.source)) {
+                                    has_excl = true;
+                                    break;
+                                }
+                            }
+                            if !has_excl {
+                                stable = true;
+                            }
+                        }
+                    }
+                    if stable || (cpar == 0) || (cpar > s.loans.len()) {
+                        break;
+                    }
+                    cur = cpar - 1;
+                    hops += 1;
                 }
             }
             if !stable {
