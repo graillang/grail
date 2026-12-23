@@ -19,7 +19,7 @@ const failures = [];
 
 try {
   for (const p of probes) {
-    const file = join(work, `${p.id}.grl`);
+    const file = join(work, `${p.id}.${p.ext || 'grl'}`);
     if (p.src) writeFileSync(file, p.src);
     let args;
     if (p.mode === 'test' || p.mode === 'test_contains') args = ['test', file];
@@ -78,7 +78,7 @@ try {
       if (r.signal) {
         crashes++;
         failures.push(`${p.id} [${p.req}]: CRASH signal=${r.signal}`);
-      } else if (r.status === (p.expectExit ?? 0) && (p.contains || []).every(s => both.includes(s))) {
+      } else if (r.status === (p.expectExit ?? 0) && (p.contains || []).every(s => both.includes(s)) && (p.absent || []).every(s => !both.includes(s))) {
         passed++;
         console.log(`  PASS  ${p.id} (${p.req}): ${p.title}`);
       } else {

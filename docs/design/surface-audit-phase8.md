@@ -37,7 +37,7 @@ Every baseline feature and extra attribute/effect with `0` uses across the 3 app
 | `$no_host` | Effect | 0 | 0 | **Keep** | 1.0 commitment (`--deny-ambient-host`, `test-authority` 127/127, Gate 3 `g3_06`). |
 | `$packed` | `$` attr | 0 | 0 | **Keep** | 1.0 systems/FFI layout commitment (wire headers & C packed structs; `test-ffi`, `bindgen`). |
 | `$thread_affine` | `$` attr | 0 | 0 | **Keep** | 1.0 concurrency safety commitment (marks OS-thread-bound types `!Send` / no suspend; `t04`, `p4-3`). |
-| `$deterministic` | Effect (L307) | 0 | 1 | **Keep (with owner check)** | 0 app uses, 1 `lib/` use (`lib/pool.grl`). Explicitly committed in `docs/stability.md` (`pool::reduce` determinism, `canonical_bits()`, replayable simulation; verified in `t05` 74/74 & 15+ native tests). Zero ongoing maintenance cost; recommend keeping unless owner prefers dropping unused 6th effect. |
+| `$deterministic` | Effect (L307) | 0 | 0 | **Keep (with owner check)** | 0 app uses, 0 `lib/` code uses (only a comment at `lib/pool.grl:48`). Explicitly committed in `docs/stability.md` (`pool::reduce` determinism, `canonical_bits()`, replayable simulation; verified in `t05` 74/74 & 15+ native tests). Zero ongoing maintenance cost; recommend keeping unless owner prefers dropping unused 6th effect. |
 | `$action`, `$invariant`, `$witness` + Lean export | Sim attrs | 0 | 0 | **Move out / Remove (Phase 8)** | Removed from core grammar per L298; replaced by `lib/property` + `lib/verify` (B1.5). |
 | `ensures` | Contract | 0 | 0 | **Proposed remove (stop rule)** | Phase 7 Round-1 (1/5) + Round-2 (1/5) blind draws triggered stop rule (`design-completion.md:293`); pending owner confirmation. |
 | `$strict` | `$` attr | 0 | 0 | **Proposed remove (stop rule)** | Paired with `ensures` under Phase 7 stop rule (`design-completion.md:293`); pending owner confirmation. |
@@ -71,7 +71,7 @@ All 16 are core control-flow, mutability, cleanup, literal, or safety primitives
 ### 3.4 `$` Declaration Attributes & Checked Effects
 - **Layout & ownership (8 — Keep):** `$c` (641 app uses), `$copy` (3,649), `$derive(...)` (503), `$linear` (50), `$align(N)` (1), `$packed` (0; 1.0 FFI), `$thread_affine` (0; 1.0 concurrency), `$blocking` (3 in `borg`).
 - **API evolution (2 — Keep):** `$non_exhaustive` (11 in `lib/`), `$deprecated` (4 in `lib/`).
-- **Checked effects (6 — Keep, `$deterministic` flagged for owner check):** `$no_alloc` (2,522 app / 259 `lib`), `$no_block` (548 / 246), `$no_panic` (41 / 29), `$no_suspend` (0 / 16), `$no_host` (0 / 0; `--deny-ambient-host`), `$deterministic` (0 / 1; `lib/pool.grl`).
+- **Checked effects (6 — Keep, `$deterministic` flagged for owner check):** `$no_alloc` (2,522 app / 259 `lib`), `$no_block` (548 / 246), `$no_panic` (41 / 29), `$no_suspend` (0 / 16), `$no_host` (0 / 0; `--deny-ambient-host`), `$deterministic` (0 / 0).
 - **Approved Phase 8 additions (2):** `$safe` (S19: `$safe extern "C" fn`), `$test` (S20: `$test fn`).
 - **Removed / Moving out (6):** `$pure` (removed P2), `$bounded` (removed P2), `$action` / `$invariant` / `$witness` (removed P8 L298), `$strict` (proposed remove, P7 stop rule).
 
