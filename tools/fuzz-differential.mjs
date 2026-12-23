@@ -1409,6 +1409,63 @@ fn main() {
   };
 }
 
+function genPhase4IfaceEffectsEp(rng, multiMod) {
+  const k1 = rng.int(1, 30);
+  const k2 = rng.int(1, 30);
+  const helper = `module helper;
+
+pub interface Stage {
+    $no_alloc $no_block $no_host fn step(&mut self, x: u64) -> u64;
+}
+
+pub interface Apply {
+    $E fn apply<$E>(&self, f: $E Fn(u64) -> u64, x: u64) -> u64;
+}
+
+$no_alloc $no_block $no_host
+pub fn run_dyn(s: &mut dyn Stage, x: u64) -> u64 { s.step(x) }
+
+$no_alloc $no_block $no_host
+pub fn run_gen<T: Stage>(s: &mut T, x: u64) -> u64 { s.step(x) }
+
+$E pub fn run_box<$E>(f: &Box<$E Fn<Owned>(u64) -> u64>, x: u64) -> u64 { f(x) }
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+struct Gain { mul: u64 }
+impl ${p}Stage for Gain {
+    fn step(&mut self, x: u64) -> u64 { x.wrap_mul(self.mul) }
+}
+
+struct Runner { add: u64 }
+impl ${p}Apply for Runner {
+    $E fn apply<$E>(&self, f: $E Fn(u64) -> u64, x: u64) -> u64 { f(x).wrap_add(self.add) }
+}
+
+$no_alloc $no_block $no_host
+fn hot(b: &Box<$no_alloc $no_block $no_host Fn<Owned>(u64) -> u64>) -> u64 {
+    mut g := Gain { mul: ${k1} };
+    r := Runner { add: ${k2} };
+    a := ${p}run_dyn(&mut g, 4);
+    c := ${p}run_gen(&mut g, 5);
+    d := ${p}run_box(b, 6);
+    e := r.apply(|v: u64| v.wrap_mul(2), 7);
+    a.wrap_add(c).wrap_add(d).wrap_add(e)
+}
+
+fn main() {
+    b: Box<$no_alloc $no_block $no_host Fn<Owned>(u64) -> u64> = Box::new(|v: u64| -> u64 v.wrap_add(${k1}));
+    println(f"{hot(&b)}");
+}
+`;
+  return {
+    family: 'phase4_iface_effects_ep',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -1427,6 +1484,7 @@ const VALID_GENERATORS = [
   genPhase4GenericOps,
   genPhase4SubwordStrides,
   genPhase4GenericDynElision,
+  genPhase4IfaceEffectsEp,
 ];
 
 function generateValid(seed, index) {
@@ -1490,7 +1548,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'effect') {
-    const variant = rng.int(0, 4);
+    const variant = rng.int(0, 5);
+    if (variant === 5) {
+      return { cls, kind: 'effect_iface_inherited_alloc', files: { 'main.grl': `interface Stage { $no_alloc fn step(&self) -> u64; }\nstruct Bad {}\nimpl Stage for Bad { fn step(&self) -> u64 { s := "leak_${k}".to_string(); s.len() } }\nfn main() { b := Bad {}; _ := b.step(); }\n` } };
+    }
     if (variant === 0) {
       return { cls, kind: 'effect_no_alloc', files: { 'main.grl': `$no_alloc fn f() -> u64 { s := "hi_${k}".to_string(); s.len() }\nfn main() { _ := f(); }\n` } };
     }
