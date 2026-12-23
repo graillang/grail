@@ -838,11 +838,11 @@ fn main() {
       {
         id: 'effect',
         decl: '',
-        want: 'Box<Fn<Owned, no_alloc>() -> u64>',
+        want: 'Box<$no_alloc Fn<Owned>() -> u64>',
         have: 'Box<Fn<Owned>() -> u64>',
         mkHave: 'mk_alloc_cl()',
         mkWant: 'mk_pure_cl()',
-        extraHelper: 'fn mk_alloc_cl() -> Box<Fn<Owned>() -> u64> { || { mut v: []u64 = []; v.push(1); v.len() } }\nfn mk_pure_cl() -> Box<Fn<Owned, no_alloc>() -> u64> { || 1 }',
+        extraHelper: 'fn mk_alloc_cl() -> Box<Fn<Owned>() -> u64> { Box::new(|| { mut v: []u64 = []; v.push(1); v.len() }) }\nfn mk_pure_cl() -> Box<$no_alloc Fn<Owned>() -> u64> { Box::new(|| 1) }',
         useVal: '_x()',
       },
     ];
@@ -975,7 +975,7 @@ fn main() {
     raw_opt := Some(f);
     bad_opt: (Box<Fn<Owned>() -> u64>)? = raw_opt;
     if Some(g) := bad_opt { println(f"{g()}"); }
-}`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside Option cannot unify with boxed ^Fn inside Option' });
+}`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside Option cannot unify with boxed Box<Fn> inside Option' });
     add(T, 'nw_refuse_raw_tuple_concrete_closure', `fn main() {
     k := 7;
     f := Box::new([copy k] || k);
@@ -983,13 +983,13 @@ fn main() {
     q: (Box<Fn<Owned>() -> u64>, u64) = p;
     (g, _) := q;
     println(f"{g()}");
-}`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside tuple cannot unify with boxed ^Fn inside tuple' });
+}`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside tuple cannot unify with boxed Box<Fn> inside tuple' });
     add(T, 'nw_refuse_raw_vec_concrete_closure', `fn main() {
     f := Box::new(|| 7);
     v := [f];
     w: []Box<Fn<Owned>() -> u64> = v;
     println(f"{w[0]()}");
-}`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside vector cannot unify with boxed ^Fn inside vector' });
+}`, { expect: 'refused', code: 'E0004', reason: 'concrete framed closure inside vector cannot unify with boxed Box<Fn> inside vector' });
     add(T, 'nw_refuse_unparen_abc_result', `struct A { n: u64 = 0 }
 struct B { n: u64 = 0 }
 fn mk() -> A!B!u64 { 7 }

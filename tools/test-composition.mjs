@@ -328,11 +328,11 @@ fn main() {
     const t04DeliberateRefusals = new Map([
       ['captured_value_x_use_shared_ref_T_pool_job', 'pool::spawn requires Owned closure; cannot capture local borrow'],
       ['captured_value_x_use_shared_ref_T_spawn_inside', 'task_scope spawn cannot borrow a body-local variable (may outlive scope body)'],
-      ['captured_value_x_use_boxed_fn_pool_job', 'non-Send ^Fn<Owned> cannot transfer to worker pool'],
-      ['captured_value_x_use_boxed_fn_spawn_inside', 'non-Send ^Fn<Owned> cannot transfer to spawned task'],
-      ['captured_value_x_use_boxed_fn_spawn_across', 'non-Send ^Fn<Owned> cannot transfer to spawned task'],
-      ['captured_value_x_use_boxed_fn_thread', 'non-Send ^Fn<Owned> cannot transfer to OS thread'],
-      ['captured_value_x_use_owned_consumed_boxed', 'multi-call ^Fn<Owned> cannot move out of a captured owned value (needs FnOnce)'],
+      ['captured_value_x_use_boxed_fn_pool_job', 'non-Send Box<Fn<Owned>> cannot transfer to worker pool'],
+      ['captured_value_x_use_boxed_fn_spawn_inside', 'non-Send Box<Fn<Owned>> cannot transfer to spawned task'],
+      ['captured_value_x_use_boxed_fn_spawn_across', 'non-Send Box<Fn<Owned>> cannot transfer to spawned task'],
+      ['captured_value_x_use_boxed_fn_thread', 'non-Send Box<Fn<Owned>> cannot transfer to OS thread'],
+      ['captured_value_x_use_owned_consumed_boxed', 'multi-call Box<Fn<Owned>> cannot move out of a captured owned value (needs FnOnce)'],
       ['captured_value_x_use_owned_consumed_nested_no_list', 'inner closure cannot move out of a borrowed outer closure capture'],
     ]);
     for (const e of m2) {
