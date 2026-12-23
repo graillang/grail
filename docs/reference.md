@@ -588,7 +588,10 @@ fn main() {
     allocation.
   - Owned interface objects are explicitly boxed: `Box<dyn Shape>`, constructed with `Box::new(value)`. Bare
     `dyn Shape` is rejected.
-  - Erasing a `$thread_affine` type requires `dyn<thread_affine> Shape` (E6140).
+  - Generic type parameters convert to interface objects directly: `T: Shape + Owned` boxes to `Box<dyn Shape>`
+    (with `Send`/`Share` and fixed associated types checked on the bounds, and `$linear` rejected by E6202),
+    `T: Shape` boxes to a borrowing `Box<dyn<s> Shape>`, and `&T` / `&mut T` coerce to `&dyn Shape` / `&mut dyn Shape`.
+  - Erasing a `$thread_affine` type requires `dyn<thread_affine> Shape` (E6140), checked on generic specializations too.
 
 ### Closures
 
@@ -610,6 +613,11 @@ fn main() {
   So `$no_alloc FnMut<Send, s, drop($no_block)>(&Ctx) -> R`, `Box<Fn<Owned>(u64) -> u64>`,
   `$no_alloc $no_host fn(i64, i64) -> i64`, and `$no_alloc extern "C" fn(i64) -> i64`. Raw function
   pointers state invocation effects only (no captures); `dyn` states capabilities and one lifetime.
+  - Callback types follow the same single-input lifetime elision rule as functions: `Fn(&P) -> &u64` ties
+    its output borrow to its single input reference (accepting closures such as `|q| &q.a` and named functions,
+    rejecting ambiguous multi-input elision like `Fn(&P, &P) -> &u64`, and refusing captured-outer or local escapes
+    with E0010). Generic callable bounds (`F: Fn(T) -> T`) also infer reference closure parameters (`|s| s` for
+    `T = &str`) with fresh lifetimes automatically.
   `grail fmt` rewrites property lists into canonical order. Duplicates and contradictions are
   refused (`FnMut<Share>`, `thread_affine` with `Send`/`Share`, `Owned` with a lifetime).
 - **Retention and boxing:**

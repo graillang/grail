@@ -53,6 +53,54 @@ use interp;
 // `== NO_TYPE`, and an accessor refuses a sentinel rather than indexing the table with it.
 const NO_TYPE: u64 = 18446744073709551615;
 const STATIC_REGION: u64 = 18446744073709551614;
+// Synthetic bound region IDs for elided lifetimes inside `Fn(..)` types (`CLOSURE_ELIDED_BASE + 1..`),
+// strictly above anonymous contract IDs (1_000_000) and below `STATIC_REGION`.
+const CLOSURE_ELIDED_BASE: u64 = 100000000;
+const CALLEE_REGION_BASE: u64 = 200000000;
+fn is_closure_elided_region(r: u64) -> bool {
+    return (CLOSURE_ELIDED_BASE < r) && (r < CALLEE_REGION_BASE);
+}
+fn finalize_non_elided_fn_param(c: &mut C, ty: u64, map: &mut []u64, alloc_fresh: bool) -> u64 {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return ty;
+    }
+    k := ty_kind(&mut c, ty);
+    mode := ty_mode(&mut c, ty);
+    mut arg := ty_arg(&mut c, ty);
+    if types::arg_is_type(k) && (k != types::TY_SPEC) {
+        arg = finalize_non_elided_fn_param(&mut c, arg, &mut map, alloc_fresh);
+    }
+    mut rs := type_regions(&mut c, ty);
+    for i in rs.len() {
+        r := rs[i];
+        if is_closure_elided_region(r) {
+            if alloc_fresh {
+                mut mapped := 0;
+                for j in map.len() / 2 {
+                    if map[j * 2] == r {
+                        mapped = map[j * 2 + 1];
+                        break;
+                    }
+                }
+                if mapped == 0 {
+                    mapped = fresh_lifetime(&mut c);
+                    note_input_region(&mut c, mapped);
+                    map.push(r);
+                    map.push(mapped);
+                }
+                rs[i] = mapped;
+            } else {
+                rs[i] = 0;
+            }
+        }
+    }
+    mut args := type_args(&mut c, ty);
+    for i in args.len() {
+        args[i] = finalize_non_elided_fn_param(&mut c, args[i], &mut map, alloc_fresh);
+    }
+    env := ty_env(&mut c, ty);
+    return intern_env(&mut c, k, arg, mode, rs, args, env);
+}
 // Two more values above the id space are pseudo-types, not ids: a compile-time target tag such as
 // `.windows` (ct_tag_ty), and a constant whose value a compile-time call has not produced yet
 // (ct_pending). Neither is ever an index into `c.types`.
@@ -1333,6 +1381,7 @@ struct C {
     // Parsing a closure type's parameter list: an elided reference there is an input of each call
     // and belongs to no enclosing item, so it gets no lifetime parameter of the struct that holds it.
     closure_input: u64,
+    closure_elide_next: u64,
     output_region: u64,
     receiver_region: u64,
     input_regions: []u64,
@@ -8184,18 +8233,23 @@ fn caps_walk(c: &mut C, ty: u64, trail: &mut []u64) -> []u64 {
     if types::is_callable(k) {
         // A function value's lifetimes are the ones its signature names: a closure whose type says
         // it returns `&a T` (or takes one) may carry borrows of `a`, which is what lets an adapter
-        // hand out references into the collection its closure captured.
+        // hand out references into the collection its closure captured. Regions bound inside this
+        // callable (`CLOSURE_ELIDED_BASE < r < STATIC_REGION`) are per-call, not free outer lifetimes.
         inner := caps_walk(&mut c, arg, &mut trail);
         for i in inner.len() {
             r := inner[i];
-            add_region(&mut rs, r);
+            if !is_closure_elided_region(r) {
+                add_region(&mut rs, r);
+            }
         }
         params := type_args(&mut c, ty);
         for p in params.len() {
             pinner := caps_walk(&mut c, params[p], &mut trail);
             for i in pinner.len() {
                 r := pinner[i];
-                add_region(&mut rs, r);
+                if !is_closure_elided_region(r) {
+                    add_region(&mut rs, r);
+                }
             }
         }
     }
@@ -20769,12 +20823,36 @@ fn fresh_input_bit(i: u64) -> u64 {
 fn bind_fresh_inputs(c: &mut C, bound: u64, outer: u64) -> u64 {
     params := type_args(&mut c, bound);
     mut mode := ty_mode(&mut c, bound);
+    mut rtrail := []u64();
+    res_caps := caps_walk(&mut c, ty_arg(&mut c, bound), &mut rtrail);
     for i in params.len() {
-        regions := type_regions(&mut c, params[i]);
+        mut ptrail := []u64();
+        regions := caps_walk(&mut c, params[i], &mut ptrail);
         for j in regions.len() {
             r := regions[j];
-            if (outer < r) && (r <= c.rnames.len()) && (c.rnames[r - 1][0] == 35) {
-                mode = mode | fresh_input_bit(i);
+            is_fresh := ((outer < r) && (r <= c.rnames.len()) && (c.rnames[r - 1][0] == 35))
+                || is_closure_elided_region(r);
+            if is_fresh {
+                mut tied := false;
+                for q in res_caps.len() {
+                    if res_caps[q] == r {
+                        tied = true;
+                    }
+                }
+                for p in params.len() {
+                    if (p != i) && !tied {
+                        mut otrail := []u64();
+                        ocaps := caps_walk(&mut c, params[p], &mut otrail);
+                        for q in ocaps.len() {
+                            if ocaps[q] == r {
+                                tied = true;
+                            }
+                        }
+                    }
+                }
+                if !tied {
+                    mode = mode | fresh_input_bit(i);
+                }
             }
         }
     }
@@ -23410,7 +23488,7 @@ fn substitute(c: &mut C, ty: u64, map: &[u64]) -> u64 {
     }
     for i in rs.len() {
         r := rs[i];
-        if r != 0 {
+        if (r != 0) && (r != STATIC_REGION) && (r <= CLOSURE_ELIDED_BASE) {
             if map.len() < r {
                 fail(&mut c, "unbound stored lifetime");
             }
@@ -23437,7 +23515,49 @@ fn dyn_box(c: &mut C, v: Val, expected: u64) -> Val {
     concrete := base_type(&mut c, v.ty);
     kind := ty_kind(&mut c, concrete);
     if (kind == 9) || (kind == 30) {
-        fail(&mut c, "a dyn value needs a concrete type, not a type parameter");
+        if (c.quiet == 0) && (c.validating == 0) {
+            fail(&mut c, "a dyn value needs a concrete type, not a type parameter");
+        }
+        if !satisfies_interface(&mut c, concrete, id) {
+            fail(&mut c, "this type does not implement the interface the dyn type names");
+        }
+        if must_handle(&mut c, concrete) {
+            mut help := copy_bytes("`");
+            push_bytes(&mut help, source_type_name(&mut c, concrete));
+            push_bytes(&mut help, "` holds a result or a linear value, which an interface object would drop unseen: handle it before boxing the value");
+            diag_help(&mut c, help);
+            if holds_linear(&mut c, concrete) {
+                fail(&mut c, "linear value must be consumed");
+            }
+            fail(&mut c, "result must be handled");
+        }
+        borrowing := type_regions(&mut c, expected).len() != 0;
+        if !borrowing && ((kind == 30) || ((ty_mode(&mut c, concrete) & 8) == 0)) {
+            fail(&mut c, "a dyn value from a type parameter needs an `Owned` bound: write `T: I + Owned` (or `Box<dyn<s> I>` to keep its borrow)");
+        }
+        dyn_bits := ty_mode(&mut c, expected);
+        if (dyn_bits & CLOSURE_SEND) != 0 {
+            require_capability_named(&mut c, concrete, 0, "value boxed as `dyn<Send>`");
+        }
+        if (dyn_bits & CLOSURE_SHARE) != 0 {
+            require_capability_named(&mut c, concrete, 1, "value boxed as `dyn<Share>`");
+        }
+        fixed := type_args(&mut c, expected);
+        for j in fixed.len() {
+            given := project(&mut c, concrete, id * 1024 + j);
+            if same_type(&mut c, given, fixed[j]) == 0 {
+                fail(&mut c, "this type's associated type is not the one the dyn type fixes");
+            }
+        }
+        source_place := place_of(&mut c, v.t);
+        observe(&mut c, v.t);
+        cell := fresh(&mut c);
+        move_out(&mut c, val(v.t, v.ty));
+        own(&mut c, cell, expected);
+        if borrowing {
+            return_bonds(&mut c, source_place, place_of(&mut c, cell), 1);
+        }
+        return val(cell, expected);
     }
     if find_implementation(&mut c, id, concrete) == 0 {
         fail(&mut c, "this type does not implement the interface the dyn type names");
@@ -23596,7 +23716,28 @@ fn borrow_dyn(c: &mut C, v: Val, expected: u64) -> Val {
     referent = base_type(&mut c, referent);
     kind := ty_kind(&mut c, referent);
     if (kind == 9) || (kind == 30) {
-        fail(&mut c, "a borrowed interface object needs a concrete type, not a type parameter");
+        if (c.quiet == 0) && (c.validating == 0) {
+            fail(&mut c, "a borrowed interface object needs a concrete type, not a type parameter");
+        }
+        if !satisfies_interface(&mut c, referent, id) {
+            fail(&mut c, "this type does not implement the interface the dyn type names");
+        }
+        dyn_bits := ty_mode(&mut c, dyn_ty);
+        if (dyn_bits & CLOSURE_SEND) != 0 {
+            require_capability_named(&mut c, referent, 0, "value borrowed as `&dyn<Send>`");
+        }
+        if (dyn_bits & CLOSURE_SHARE) != 0 {
+            require_capability_named(&mut c, referent, 1, "value borrowed as `&dyn<Share>`");
+        }
+        fixed := type_args(&mut c, dyn_ty);
+        for j in fixed.len() {
+            given := project(&mut c, referent, id * 1024 + j);
+            if same_type(&mut c, given, fixed[j]) == 0 {
+                fail(&mut c, "this type's associated type is not the one the dyn type fixes");
+            }
+        }
+        handle := borrow_dyn_handle(&mut c, v, expected);
+        return val(handle, expected);
     }
     if find_implementation(&mut c, id, referent) == 0 {
         fail(&mut c, "this type does not implement the interface the dyn type names");
@@ -24488,7 +24629,11 @@ fn types_equal_core(
                 return false;
             }
             for i in ar.len() {
-                if !bind_contract_region(&mut map, ar[i], er[i]) {
+                if (region_mode == 2) && is_closure_elided_region(er[i]) {
+                    if !bind_return_elided_region(&map, ar[i], er[i]) {
+                        return false;
+                    }
+                } else if !bind_contract_region(&mut map, ar[i], er[i]) {
                     return false;
                 }
             }
@@ -24576,7 +24721,11 @@ fn types_equal_core(
             return false;
         } else {
             for i in ar.len() {
-                if !bind_contract_region(&mut map, ar[i], er[i]) {
+                if (region_mode == 2) && is_closure_elided_region(er[i]) {
+                    if !bind_return_elided_region(&map, ar[i], er[i]) {
+                        return false;
+                    }
+                } else if !bind_contract_region(&mut map, ar[i], er[i]) {
                     return false;
                 }
             }
@@ -24738,6 +24887,17 @@ fn bind_return_anon_region(map: &mut []u64, from: u64) -> bool {
     map.push(from);
     map.push(1000000);
     return true;
+}
+fn bind_return_elided_region(map: &[u64], from: u64, to: u64) -> bool {
+    if from == STATIC_REGION {
+        return true;
+    }
+    for j in map.len() / 2 {
+        if map[j * 2] == from {
+            return map[j * 2 + 1] == to;
+        }
+    }
+    return false;
 }
 fn bind_contract_region(map: &mut []u64, from: u64, to: u64) -> bool {
     for j in map.len() / 2 {
@@ -27472,8 +27632,10 @@ fn parse_reference(c: &mut C) -> u64 {
         } else if c.parsing_input != 0 {
             r = fresh_lifetime(&mut c);
         } else if c.closure_input != 0 {
-            // A closure type's parameter: its lifetime is per call, so it names no region the type
-            // carries (a struct holding the closure would otherwise take it as a lifetime parameter).
+            // A closure type's parameter: its lifetime is per call (quantified inside `Fn(..)`),
+            // carrying a synthetic elided ID so `Fn(&P) -> &u64` links the result to the single input.
+            c.closure_elide_next += 1;
+            r = c.closure_elide_next;
         } else if c.output_region != 0 {
             r = c.output_region;
         } else if dyn_type_ahead(&mut c) {
@@ -27484,7 +27646,7 @@ fn parse_reference(c: &mut C) -> u64 {
             fail(&mut c, "elided output reference needs one input lifetime");
         }
     }
-    if (c.parsing_input != 0) && (r != STATIC_REGION) {
+    if ((c.parsing_input != 0) || (c.closure_input != 0)) && (r != 0) && (r != STATIC_REGION) {
         note_input_region(&mut c, r);
     }
     p = c.pos;
@@ -27689,6 +27851,10 @@ fn parse_type_base(c: &mut C) -> u64 {
         } else if c.parsing_input != 0 {
             r = fresh_lifetime(&mut c);
             note_input_region(&mut c, r);
+        } else if c.closure_input != 0 {
+            c.closure_elide_next += 1;
+            r = c.closure_elide_next;
+            note_input_region(&mut c, r);
         } else {
             if c.output_region == 0 {
                 diag_help(&mut c, "name the lifetime explicitly (for example `fn f<a>(x: &a T) -> &a U`), return an owned value, or use `&static T` for static data");
@@ -27875,14 +28041,15 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
             | pfx_bits;
         expect(&mut c, "(");
         mut params := []u64();
-        // A reference a closure's parameter takes is an input of each call: written where no
-        // parameter list is being read (a struct field, a local's type), its elided lifetime is
-        // a fresh one, as it is inside a function's parameter list.
-        mut entered := false;
-        if (c.parsing_input == 0) && (c.output_region == 0) && (c.closure_input == 0) {
-            c.closure_input = 1;
-            entered = true;
-        }
+        // A closure type introduces its own elision scope: elided input references get synthetic
+        // per-call IDs (`CLOSURE_ELIDED_BASE + 1..`), and a single input lifetime flows to an
+        // elided output reference (`Fn(&P) -> &u64`) without polluting the enclosing signature.
+        saved_pi := types::replace(&mut c.parsing_input, 0);
+        saved_ir := types::replace(&mut c.input_regions, []u64());
+        saved_or := types::replace(&mut c.output_region, 0);
+        saved_ci := types::replace(&mut c.closure_input, 1);
+        saved_lt := types::replace(&mut c.local_type, 0);
+        saved_ce := types::replace(&mut c.closure_elide_next, CLOSURE_ELIDED_BASE);
         if !eat(&mut c, ")") {
             while true {
                 ty := parse_type(&mut c);
@@ -27893,14 +28060,40 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
                 expect(&mut c, ",");
             }
         }
-        if entered {
-            c.closure_input = 0;
+        c.closure_input = 0;
+        if c.input_regions.len() == 1 {
+            c.output_region = c.input_regions[0];
+        } else if (c.input_regions.len() == 0) && (saved_lt != 0) {
+            c.local_type = saved_lt;
         }
         if 16 < params.len() {
             fail(&mut c, "closure type exceeds sixteen parameters");
         }
         expect(&mut c, "->");
         result := parse_type(&mut c);
+        c.parsing_input = saved_pi;
+        c.input_regions = saved_ir;
+        c.output_region = saved_or;
+        c.closure_input = saved_ci;
+        c.local_type = saved_lt;
+        c.closure_elide_next = saved_ce;
+        // Keep synthetic per-call elided regions only when the result actually ties to one
+        // (`Fn(&P) -> &u64`); otherwise preserve the enclosing elision rule (`fresh_lifetime` in
+        // function parameters / callable bounds, unnamed `0` in fields / local annotations).
+        mut res_trail := []u64();
+        res_caps := caps_walk(&mut c, result, &mut res_trail);
+        mut result_uses_elided := false;
+        for ri in res_caps.len() {
+            if is_closure_elided_region(res_caps[ri]) {
+                result_uses_elided = true;
+            }
+        }
+        if !result_uses_elided {
+            mut fmap := []u64();
+            for pi in params.len() {
+                params[pi] = finalize_non_elided_fn_param(&mut c, params[pi], &mut fmap, saved_pi != 0);
+            }
+        }
         return intern_args(&mut c, 20, result, fnmut + safety, closure_regions, params);
     }
     if same(first, "cfn") {
@@ -33633,6 +33826,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         parsing_input: s.parsing_input,
         local_type: s.local_type,
         closure_input: s.closure_input,
+        closure_elide_next: s.closure_elide_next,
         output_region: s.output_region,
         receiver_region: s.receiver_region,
         input_regions: []u64(),
@@ -61198,7 +61392,14 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
         }
     }
     result_caps := type_caps(&mut c, resulttype, 0);
-    if (kind == 20) && (result_caps.len() != 0) {
+    mut has_outer_result_cap := false;
+    for ri in result_caps.len() {
+        rc := result_caps[ri];
+        if (rc != 0) && !is_closure_elided_region(rc) && (rc != STATIC_REGION) {
+            has_outer_result_cap = true;
+        }
+    }
+    if (kind == 20) && has_outer_result_cap {
         // A closure that returns a reference returns one into what it captured: the result holds
         // the closure's own loans (an adapter yielding `&a T` out of the vector it borrowed).
         callee_place := place_of(&mut c, pointer);
@@ -69172,15 +69373,7 @@ fn bound_or_unknown(c: &mut C, ty: u64, map: &[u64]) -> u64 {
     if mentions_unbound(&mut c, ty, &map) {
         return NO_TYPE;
     }
-    bound := bind_types(&mut c, ty, &map);
-    // A type argument bound to a reference carries no lifetime, and a closure's reference
-    // parameter needs one of its own: leave it to the closure to write (`|k: (&a K)|`), so the
-    // message is the one that asks for the annotation.
-    bk := ty_kind(&mut c, bound);
-    if ((bk == 5) || (bk == 7) || (bk == 27)) && (type_regions(&mut c, bound).len() == 0) {
-        return NO_TYPE;
-    }
-    return bound;
+    return bind_types(&mut c, ty, &map);
 }
 fn mentions_unbound(c: &mut C, ty: u64, map: &[u64]) -> bool {
     k := ty_kind(&mut c, ty);
@@ -69812,6 +70005,49 @@ fn capture_list_close(c: &mut C, i: u64) -> u64 {
 fn fn_literal_at(c: &mut C, i: u64) -> bool {
     return (kind_at(&mut c, i) == 1) && (kind_at(&mut c, i + 1) == 40) && is_at(&mut c, i, "fn");
 }
+fn remap_closure_elided(c: &mut C, ty: u64, map: &mut []u64, alloc_fresh: bool, fallback: u64) -> u64 {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return ty;
+    }
+    k := ty_kind(&mut c, ty);
+    mode := ty_mode(&mut c, ty);
+    mut arg := ty_arg(&mut c, ty);
+    if types::arg_is_type(k) && (k != types::TY_SPEC) {
+        arg = remap_closure_elided(&mut c, arg, &mut map, alloc_fresh, fallback);
+    }
+    mut rs := type_regions(&mut c, ty);
+    for i in rs.len() {
+        r := rs[i];
+        if (r != 0) && (r != STATIC_REGION) {
+            mut mapped := 0;
+            for j in map.len() / 2 {
+                if map[j * 2] == r {
+                    mapped = map[j * 2 + 1];
+                    break;
+                }
+            }
+            if mapped == 0 {
+                if alloc_fresh {
+                    mapped = fresh_lifetime(&mut c);
+                    note_input_region(&mut c, mapped);
+                    map.push(r);
+                    map.push(mapped);
+                } else if is_closure_elided_region(r) && (fallback != 0) {
+                    mapped = fallback;
+                }
+            }
+            if mapped != 0 {
+                rs[i] = mapped;
+            }
+        }
+    }
+    mut args := type_args(&mut c, ty);
+    for i in args.len() {
+        args[i] = remap_closure_elided(&mut c, args[i], &mut map, alloc_fresh, fallback);
+    }
+    env := ty_env(&mut c, ty);
+    return intern_env(&mut c, k, arg, mode, rs, args, env);
+}
 fn closure_literal(c: &mut C) -> Val {
     // The whole argument of a lent parameter (lent_arg_at), decided again once the literal ends.
     lent_start := types::replace(&mut c.lent_arg_at, 0) == c.pos + 1;
@@ -69873,6 +70109,7 @@ fn closure_literal(c: &mut C) -> Val {
     mut params := []u64();
     mut param_regions := 0;
     mut single_input_region := 0;
+    mut elide_map := []u64();
     // A local `fn name(..) { .. }` (local_function) comes here at its `fn` with the name still to
     // read: only its parameter list is spelled differently from `|a: u64| -> u64 { .. }`, and its
     // body is a block, as a named function's is.
@@ -69942,7 +70179,7 @@ fn closure_literal(c: &mut C) -> Val {
                         c.pos = here - 1;
                         fail(&mut c, text);
                     }
-                    ty = hint_params[index];
+                    ty = remap_closure_elided(&mut c, hint_params[index], &mut elide_map, true, 0);
                     hk := ty_kind(&mut c, ty);
                     if ((hk == 5) || (hk == 7) || (hk == 27)) && (type_regions(&mut c, ty).len() == 0) {
                         hr := fresh_lifetime(&mut c);
@@ -69988,7 +70225,7 @@ fn closure_literal(c: &mut C) -> Val {
             fail(&mut c, "a function literal's body is a block");
         }
     } else if hinted && (hint_ret != NO_TYPE) {
-        ret = hint_ret;
+        ret = remap_closure_elided(&mut c, hint_ret, &mut elide_map, false, single_input_region);
         rk := ty_kind(&mut c, ret);
         if ((rk == 5) || (rk == 7) || (rk == 27)) && (type_regions(&mut c, ret).len() == 0) && (single_input_region != 0) {
             mut rrs := []u64();
@@ -82012,6 +82249,48 @@ fn primary_word(n: &[u8]) -> u64 {
 // `.Variant` where an enum is expected: the expected type names the enum. Where `T?` is expected,
 // `.Some(x)` and `.None` are the optional's own variants and any other name is a variant of `T`,
 // wrapped in `Some`. `.Variant == x` with nothing expected compares against the right operand's enum.
+fn unwrap_expected_enum_variant(c: &mut C, expected: u64, vname: &[u8], depth: u64) -> u64 {
+    if (depth > 16) || (expected == 0) || (expected == NO_TYPE) || !is_type_id(expected) {
+        return NO_TYPE;
+    }
+    t := base_type(&mut c, expected);
+    k := ty_kind(&mut c, t);
+    if (k == 8) && (c.decls[type_decl(&c, t)].is_enum != 0)
+        && !is_option_storage(&mut c, t) && !is_union(&mut c, t) {
+        d := &c.decls[type_decl(&c, t)];
+        for i in d.count {
+            if same(c.fields[d.first + i].name, vname) {
+                return expected;
+            }
+        }
+        return NO_TYPE;
+    }
+    if is_option_storage(&mut c, t) {
+        od := ty_arg(&mut c, t);
+        pty := field_type(&mut c, t, find_field(&mut c, od, "Some"));
+        return unwrap_expected_enum_variant(&mut c, pty, vname, depth + 1);
+    }
+    if is_union(&mut c, t) {
+        args := type_args(&mut c, t);
+        mut found := 0;
+        mut picked := NO_TYPE;
+        for i in args.len() {
+            m := args[i];
+            if (m == NO_TYPE) || !is_type_id(m) {
+                continue;
+            }
+            cand := unwrap_expected_enum_variant(&mut c, m, vname, depth + 1);
+            if cand != NO_TYPE {
+                found += 1;
+                picked = cand;
+            }
+        }
+        if found == 1 {
+            return picked;
+        }
+    }
+    return NO_TYPE;
+}
 fn dot_variant(c: &mut C, expected: u64) -> Val {
     dot_at := c.pos;
     advance(&mut c);
@@ -82026,7 +82305,10 @@ fn dot_variant(c: &mut C, expected: u64) -> Val {
                 return adopt_value(&mut c, v, dot_at, c.pos, expected);
             }
         }
-        en := unwrap_expected_target(&mut c, expected, EXPECT_ENUM, 0, 0);
+        mut en := unwrap_expected_target(&mut c, expected, EXPECT_ENUM, 0, 0);
+        if en == NO_TYPE {
+            en = unwrap_expected_enum_variant(&mut c, expected, name, 0);
+        }
         if en != NO_TYPE {
             if same_type(&mut c, en, expected) != 0 {
                 target = en;
@@ -102283,6 +102565,7 @@ pub fn main() -> u64 {
         parsing_input: 0,
         local_type: 0,
         closure_input: 0,
+        closure_elide_next: 0,
         output_region: 0,
         receiver_region: 0,
         input_regions: []u64(),

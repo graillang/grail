@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Phase 4 (P4.3):** Generic `T: I + Owned` now boxes to `Box<dyn I>` (checking `Owned`, `Send`/`Share`, fixed associated types, `$linear`, and `$thread_affine` on specialization) and `&T`/`&mut T` coerce to `&dyn I`/`&mut dyn I`; added single-input lifetime elision on callback types (`Fn(&P) -> &u64`) with full escape/capture soundness and `.iface` round-trip; unified generic callable reference inference (`fn apply<T, F: Fn(T) -> T>` with `T = &str`); extended `.Variant` expected-type resolution across multi-enum `E!T` unions.
 - **Phase 4 (P4.2c):** Unified 1-, 2-, and 4-byte subword vector/slice element strides with `[N]T` across `i8`, `u16`, `i16`, `bool`, `char`, and typed enums (`enum E: u8/i8/u16/i16/u32/i32`), fixing `&[N]T -> &[T]` stride mismatches, adding 2-byte runtime vector helpers and width-aware comparison/decode, and preserving x86-64 `sized_store` operand-load order for `f32` register promotion.
 - **Design-Completion Phase 4 (in progress):**
   - Added `T: Copy` capability bound (`E0014` on violation, contradictory `$linear T: Copy` rejected) and conditional `$copy struct W<T: Copy>` / `$copy enum E<T: Copy>` across scalars, records, fixed arrays, shared references, and cross-module `.iface` files.
