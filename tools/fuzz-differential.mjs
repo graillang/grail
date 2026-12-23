@@ -1650,6 +1650,74 @@ fn main() {
   };
 }
 
+function genPhase4S17SomeOpaque(rng, multiMod) {
+  const lo = rng.int(1, 15);
+  const hi = lo + rng.int(3, 8);
+  const k1 = rng.int(1, 40);
+  const k2 = rng.int(1, 40);
+  const helper = `module helper;
+use iter;
+
+pub interface Show { fn val(&self) -> u64; }
+
+struct CountUp { cur: u64, end: u64 }
+impl iter::Iterator for CountUp {
+    type Item = u64;
+    fn next(&mut self) -> u64? {
+        if self.cur >= self.end { return None; }
+        v := self.cur;
+        self.cur += 1;
+        Some(v)
+    }
+}
+
+$copy struct Chip { n: u64 }
+impl Show for Chip { fn val(&self) -> u64 { self.n } }
+
+struct Tracked { n: u64 }
+impl Drop for Tracked { fn drop(&mut self) { _ := self.n; } }
+impl Show for Tracked { fn val(&self) -> u64 { self.n } }
+
+pub struct Bag { pub lo: u64, pub hi: u64 }
+impl Bag {
+    pub fn range(&self) -> some iter::Iterator<Item = u64> {
+        CountUp { cur: self.lo, end: self.hi }
+    }
+}
+
+pub fn make_chip(n: u64) -> some Show + Copy + Send { Chip { n } }
+pub fn make_tracked(n: u64) -> some Show { Tracked { n } }
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use iter;
+${multiMod ? '' : helper.replace(/^module helper;\nuse iter;\n/, '')}
+$copy struct LocalChip { n: u64 }
+impl ${p}Show for LocalChip { fn val(&self) -> u64 { self.n } }
+$no_alloc fn make_local_na(n: u64) -> some ${p}Show + Copy { LocalChip { n } }
+$no_alloc fn hot_local(n: u64) -> u64 { c := make_local_na(n); c.val().wrap_add(c.val()) }
+
+fn main() {
+    b := ${p}Bag { lo: ${lo}, hi: ${hi} };
+    mut it := b.range();
+    mut s := 0u64;
+    while Some(v) := it.next() { s += v; }
+    c := ${p}make_chip(${k1});
+    sent := task_scope([copy c] |sc| -> u64 {
+        t := sc.spawn([copy c] || c.val());
+        t.join()
+    });
+    tr := ${p}make_tracked(${k2});
+    hl := hot_local(${k1});
+    println(f"{s}:{sent}:{c.val()}:{tr.val()}:{hl}");
+}
+`;
+  return {
+    family: 'phase4_s17_some_opaque',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -1671,6 +1739,7 @@ const VALID_GENERATORS = [
   genPhase4IfaceEffectsEp,
   genPhase4S18ConstNum,
   genPhase4ContainersCustomDerive,
+  genPhase4S17SomeOpaque,
 ];
 
 function generateValid(seed, index) {
@@ -1691,7 +1760,10 @@ function generateInvalid(seed, index) {
   const k = rng.int(1, 50);
 
   if (cls === 'type') {
-    const variant = rng.int(0, 7);
+    const variant = rng.int(0, 8);
+    if (variant === 8) {
+      return { cls, kind: 'type_s17_mismatched_return', files: { 'main.grl': `interface Show { fn val(&self) -> u64; }\nstruct A { n: u64 }\nstruct B { n: u64 }\nimpl Show for A { fn val(&self) -> u64 { self.n } }\nimpl Show for B { fn val(&self) -> u64 { self.n } }\nfn bad(c: bool) -> some Show { if c { A { n: ${k} } } else { B { n: 2 } } }\nfn main() { _ := bad(true); }\n` } };
+    }
     if (variant === 7) {
       return { cls, kind: 'type_super_copy_noncopy_impl', files: { 'main.grl': `interface Cheap: Copy { const TAG: u64; }\nstruct Heap { s: string }\nimpl Cheap for Heap { const TAG: u64 = ${k}; }\nfn main() {}\n` } };
     }
