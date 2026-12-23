@@ -5784,10 +5784,10 @@
     ]
   },
   {
-    "name": "map-iteration-reject-by-value",
-    "source": "use hashmap;\nfn main(){mut m:=hashmap::with_seed<u64,u64>(1,2);m.insert(1,10);for k,v in m{println(f\"{k.*}\");}}",
+    "name": "map-iteration-consume-moves-map",
+    "source": "use hashmap;\nfn main(){mut m:=hashmap::with_seed<u64,u64>(1,2);m.insert(1,10);for k,v in m{println(f\"{k} {v}\");}println(f\"{m.len()}\");}",
     "reject": true,
-    "diagnostic": "for k, v iterates a map by reference",
+    "diagnostic": "was moved",
     "modules": [
       "lib/hashmap.grl",
       "lib/hash.grl",
@@ -27111,16 +27111,15 @@
     "note": "a count has no elements to name: `for i, x` over one is refused"
   },
   {
-    "name": "v04-1d1-for-index-owned-map-refused",
-    "source": "fn main() {\n    mut m := [u64: u64]();\n    m[1] = 2;\n    for k, v in m {\n        println(f\"{k}\");\n    }\n}\n",
-    "reject": true,
-    "diagnostic": "for k, v iterates a map by reference",
+    "name": "v04-1d1-for-owned-map-consumes",
+    "source": "fn main() {\n    mut m := [u64: u64]();\n    m[1] = 2;\n    for k, v in m {\n        println(f\"{k} {v}\");\n    }\n}\n",
     "modules": [
       "lib/core.grl",
       "lib/hash.grl",
       "lib/hashmap.grl"
     ],
-    "note": "an owned map keeps its refusal: `for k, v` over a map still borrows it"
+    "note": "an owned map keeps its refusal: `for k, v` over a map still borrows it",
+    "stdout": "1 2\n"
   },
   {
     "name": "v04-1d1-coalesce-consumes-left",
@@ -33160,5 +33159,58 @@
     "source": "use iter; struct R { n: u64 } impl iter::Iterator for R { type Item = u64; fn next(&mut self) -> u64? { None } } fn bad() -> some iter::Iterator<Item = i32> { R { n: 0 } } fn main() { _ := bad(); }",
     "diagnostic": "has associated type `Item = u64`, expected `i32`",
     "reject": true
+  },
+  {
+    "name": "p5-1-deref-compound-all",
+    "source": "use ops;\nstruct Acc { v: u64 }\nimpl ops::Add<u64> for Acc { type Output = Acc; fn add(&self, r: &u64) -> Acc { Acc { v: self.v + r.* } } }\nfn add_str(s: &mut string, t: &str) { s.* += t; }\nfn add_num(x: &mut u64, d: u64) { x.* += d; x.* <<= 1u64; }\nfn add_acc(a: &mut Acc, d: u64) { a.* += d; }\nfn main() { mut s := \"hi\".to_string(); add_str(&mut s, \"!\"); mut n: u64 = 5; add_num(&mut n, 3); mut a := Acc { v: 10 }; add_acc(&mut a, 4); println(f\"{s} {n} {a.v}\"); }",
+    "stdout": "hi! 16 14\n",
+    "modules": [
+      "lib/ops.grl"
+    ]
+  },
+  {
+    "name": "p5-1-deref-compound-reject-readonly",
+    "source": "fn bad(s: &string) { s.* += \"x\"; }\nfn main() {}",
+    "reject": true,
+    "diagnostic": "cannot assign through a shared reference"
+  },
+  {
+    "name": "p5-1-mut-slice-swap-reverse",
+    "source": "fn rev_swap<T>(xs: &mut [T]) { xs.swap(0, 2); xs.reverse(); }\nfn main() { mut v := []u64[10, 20, 30]; rev_swap(&mut v[..]); mut b := b\"abc\".to_vec(); b[..].swap(0, 1); println(f\"{v[0]},{v[1]},{v[2]} {b[0]},{b[1]},{b[2]}\"); }",
+    "stdout": "10,20,30 98,97,99\n"
+  },
+  {
+    "name": "p5-1-immut-slice-swap-reject",
+    "source": "fn bad(xs: &[u64]) { xs.swap(0, 1); }\nfn main() {}",
+    "reject": true,
+    "diagnostic": "mutable slice"
+  },
+  {
+    "name": "p5-1-map-nested-assign-and-consume",
+    "source": "fn main() { mut m: [string: [string: u64]] = [:]; m[\"a\"] = [:]; m[\"a\"][\"b\"] = 2; m[\"a\"][\"b\"] += 5; mut ms: [string: string] = [:]; ms[\"g\"] = \"hi\".to_string(); ms[\"g\"] += \"!\"; mut sum: u64 = 0; for k, inner in m { for ik, iv in inner { sum += k.len() + ik.len() + iv; } } kg: &str = \"g\"; println(f\"{sum} {ms[kg]}\"); }",
+    "stdout": "9 hi!\n",
+    "modules": [
+      "lib/core.grl",
+      "lib/hash.grl",
+      "lib/hashmap.grl",
+      "lib/iter.grl",
+      "lib/ops.grl",
+      "lib/order.grl",
+      "lib/vecs.grl"
+    ]
+  },
+  {
+    "name": "p5-1-map-borrowed-keys-no-alloc",
+    "source": "$no_alloc fn check_str(m: &[string: u64], k: &str) -> u64 { if !m.contains(k) { return 0; } m.get(k).expect(\"hit\").* + m[k] }\n$no_alloc fn check_bytes(m: &[[]u8: u64], k: &[u8]) -> u64 { m.get(k).expect(\"b\").* + m[k] }\n$no_alloc fn check_slice(m: &[[]u64: u64], k: &[u64]) -> u64 { m.get(k).expect(\"v\").* + m[k] }\nfn main() { mut ms: [string: u64] = [:]; ms[\"k\"] = 7; k: &str = \"k\"; ms.get_mut(k).expect(\"m\").* += 3; mut mb := [[]u8: u64](); mb.insert(b\"ab\".to_vec(), 5); kb: &[u8] = b\"ab\"; mut mv := [[]u64: u64](); mv.insert([]u64[1, 2], 9); arr: [2]u64 = [1, 2]; kv: &[u64] = &arr[..]; mut own := \"k\".to_string(); rv := ms.get(&own).expect(\"rm\").*; a := check_str(&ms, k); b := check_bytes(&mb, kb); cc := check_slice(&mv, kv); rem := ms.remove(k).expect(\"r\"); has := ms.contains(k); println(f\"{a} {b} {cc} {rv} {rem} {has}\"); }",
+    "stdout": "20 10 18 10 10 false\n",
+    "modules": [
+      "lib/core.grl",
+      "lib/hash.grl",
+      "lib/hashmap.grl",
+      "lib/iter.grl",
+      "lib/ops.grl",
+      "lib/order.grl",
+      "lib/vecs.grl"
+    ]
   }
 ]

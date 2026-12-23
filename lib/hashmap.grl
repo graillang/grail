@@ -179,6 +179,93 @@ pub fn random_seed() -> u64 {
 pub fn map_len<a, K: hash::Hash + ops::Eq, V>(map: &a [K: V]) -> u64 {
     map.codes.len()
 }
+// Lookup key matching stored owned key `K` without allocating: `&K` (and `&mut K`) for every key
+// type, `&str` for `string`, `&[u8]` for `[]u8`, and `&[T]` for `[]T`.
+pub interface BorrowedKey {
+    type Key;
+    fn hash_key(&self, base: &hash::Hasher) -> u64;
+    fn matches_key(&self, stored: &Self::Key) -> bool;
+}
+impl<a, K: hash::Hash + ops::Eq> BorrowedKey for &a K {
+    type Key = K;
+    fn hash_key(&self, base: &hash::Hasher) -> u64 {
+        hash::hash_from(self.*, base)
+    }
+    fn matches_key(&self, stored: &K) -> bool {
+        stored == self.*
+    }
+}
+impl<a> BorrowedKey for &a str {
+    type Key = string;
+    fn hash_key(&self, base: &hash::Hasher) -> u64 {
+        hash::hash_from(self, base)
+    }
+    fn matches_key(&self, stored: &string) -> bool {
+        stored.bytes() == self.*.bytes()
+    }
+}
+impl<a> BorrowedKey for &a [u8] {
+    type Key = []u8;
+    fn hash_key(&self, base: &hash::Hasher) -> u64 {
+        hash::hash_from(self, base)
+    }
+    fn matches_key(&self, stored: &Self::Key) -> bool {
+        s := self.*;
+        if stored.len() != s.len() {
+            return false;
+        }
+        for i in stored.len() {
+            if stored[i] != s[i] {
+                return false;
+            }
+        }
+        true
+    }
+}
+impl<a, T: hash::Hash + ops::Eq> BorrowedKey for &a [T] {
+    type Key = []T;
+    fn hash_key(&self, base: &hash::Hasher) -> u64 {
+        hash::hash_from(self, base)
+    }
+    fn matches_key(&self, stored: &Self::Key) -> bool {
+        s := self.*;
+        if stored.len() != s.len() {
+            return false;
+        }
+        for i in stored.len() {
+            if stored[i] != s[i] {
+                return false;
+            }
+        }
+        true
+    }
+}
+fn locate_key<K: hash::Hash + ops::Eq, V, Q: BorrowedKey<Key = K>>(map: &[K: V], key: &Q, code: u64) -> u64 {
+    n := map.slots.len();
+    if n == 0 {
+        return 0;
+    }
+    mask := n - 1;
+    tag := code & LOW;
+    mut pos := tag & mask;
+    mut dist: u64 = 0;
+    loop {
+        w := map.slots[pos];
+        if w == 0 {
+            return n;
+        }
+        if (w >> 32) == tag {
+            if key.matches_key(&map.keys[(w & LOW).wrap_sub(1)]) {
+                return pos;
+            }
+        }
+        if (pos.wrap_sub(w >> 32) & mask) < dist {
+            return n;
+        }
+        pos = (pos + 1) & mask;
+        dist += 1;
+    }
+}
 // The slot holding key (whose hash is code), or slots.len() when absent.
 fn locate<K: hash::Hash + ops::Eq, V>(map: &[K: V], key: &K, code: u64) -> u64 {
     n := map.slots.len();
@@ -264,6 +351,48 @@ pub fn map_get_mut<a, b, K: hash::Hash + ops::Eq, V>(
 ) -> (&a mut V)? {
     map.get_mut(key)
 }
+pub fn map_get_key<a, b, K: hash::Hash + ops::Eq, V, Q: BorrowedKey<Key = K>>(map: &a [K: V], key: &b Q) -> (&a V)? {
+    pos := locate_key(map, key, key.hash_key(&map.base));
+    if pos < map.slots.len() {
+        return Some(&map.values[(map.slots[pos] & LOW) - 1]);
+    }
+    None
+}
+pub fn map_get_mut_key<a, b, K: hash::Hash + ops::Eq, V, Q: BorrowedKey<Key = K>>(
+    map: &a mut [K: V],
+    key: &b Q
+) -> (&a mut V)? {
+    h := key.hash_key(&map.base);
+    pos := locate_key(map, key, h);
+    if pos < map.slots.len() {
+        return Some(&mut map.values[(map.slots[pos] & LOW) - 1]);
+    }
+    None
+}
+pub struct MapIntoIter<K: hash::Hash + ops::Eq, V> {
+    keys: iter::IntoIter<K>,
+    values: iter::IntoIter<V>
+}
+impl<K: hash::Hash + ops::Eq, V> iter::Iterator for MapIntoIter<K, V> {
+    type Item = (K, V);
+    fn next(&mut self) -> (K, V)? {
+        k := self.keys.next() ?? return None;
+        v := self.values.next() ?? return None;
+        Some((k, v))
+    }
+}
+pub fn map_into_iter<K: hash::Hash + ops::Eq, V>(map: [K: V]) -> MapIntoIter<K, V> {
+    MapIntoIter { keys: map.keys.into_iter(), values: map.values.into_iter() }
+}
+pub fn map_into_has_next<a, K: hash::Hash + ops::Eq, V>(it: &a MapIntoIter<K, V>) -> bool {
+    !it.keys.is_empty()
+}
+pub fn map_into_next_key<a, K: hash::Hash + ops::Eq, V>(it: &a mut MapIntoIter<K, V>) -> K {
+    it.keys.next().expect("map_into_next_key")
+}
+pub fn map_into_next_value<a, K: hash::Hash + ops::Eq, V>(it: &a mut MapIntoIter<K, V>) -> V {
+    it.values.next().expect("map_into_next_value")
+}
 pub fn map_insert<a, K: hash::Hash + ops::Eq, V>(map: &a mut [K: V], key: K, value: V) -> V? {
     map.insert(key, value)
 }
@@ -287,18 +416,18 @@ impl<K: hash::Hash + ops::Eq, V> Map<K, V> {
         self.codes.len()
     }
     // The operations live here and the map_* functions call them: one call fewer on the hot path.
-    pub fn contains(&self, key: &K) -> bool {
-        hashmap::locate(&self, key, hash::hash_from(key, &self.base)) < self.slots.len()
+    pub fn contains<Q: BorrowedKey<Key = K>>(&self, key: Q) -> bool {
+        hashmap::locate_key(&self, &key, key.hash_key(&self.base)) < self.slots.len()
     }
-    pub fn get(&self, key: &K) -> (&V)? {
-        pos := hashmap::locate(&self, key, hash::hash_from(key, &self.base));
+    pub fn get<a, Q: BorrowedKey<Key = K>>(&a self, key: Q) -> (&a V)? {
+        pos := hashmap::locate_key(&self, &key, key.hash_key(&self.base));
         if pos < self.slots.len() {
             return Some(&self.values[(self.slots[pos] & hashmap::LOW) - 1]);
         }
         None
     }
-    pub fn get_mut(&mut self, key: &K) -> (&mut V)? {
-        pos := hashmap::locate(&self, key, hash::hash_from(key, &self.base));
+    pub fn get_mut<a, Q: BorrowedKey<Key = K>>(&a mut self, key: Q) -> (&a mut V)? {
+        pos := hashmap::locate_key(&self, &key, key.hash_key(&self.base));
         if pos < self.slots.len() {
             return Some(&mut self.values[(self.slots[pos] & hashmap::LOW) - 1]);
         }
@@ -326,8 +455,8 @@ impl<K: hash::Hash + ops::Eq, V> Map<K, V> {
         hashmap::place(&mut self.slots, ((code & hashmap::LOW) << 32) | (next + 1));
         None
     }
-    pub fn remove(&mut self, key: &K) -> V? {
-        pos := hashmap::locate(&self, key, hash::hash_from(key, &self.base));
+    pub fn remove<Q: BorrowedKey<Key = K>>(&mut self, key: Q) -> V? {
+        pos := hashmap::locate_key(&self, &key, key.hash_key(&self.base));
         if pos >= self.slots.len() {
             return None;
         }
@@ -409,6 +538,9 @@ impl<K: hash::Hash + ops::Eq, V> Map<K, V> {
     // Returns an Entry viewing the stored key-value pair at index.
     pub fn entry_at<a>(&a mut self, index: u64) -> Entry<a, K, V> {
         hashmap::entry_at(self, index)
+    }
+    pub fn into_iter(self) -> MapIntoIter<K, V> {
+        hashmap::map_into_iter(self)
     }
 }
 // A map clones its keys and values through their own `Clone`; the table, its slots and its seed are

@@ -177,8 +177,11 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   Construct with `[K: V]()`, `[K: V]::with_seed(k0, k1)`, literal `["a": 1, "b": 2]`, or empty
   `[:]` when the type is known. Custom keys implement `hash::Hash` and `ops::Eq` (so `$derive(Eq, Hash)` works directly as a map key). IEEE `f32`/`f64` do not implement `hash::Hash`; use `hash::CanonicalF64`/`hash::CanonicalF32` for canonical float keys. Writing a
   map type, literal or method brings `hashmap` in automatically, so `.insert`, `.get`, `.remove`,
-  `.contains`, `.len`, `.entry` and the rest need no `use hashmap;` line (an explicit one is
-  harmless).
+  `.contains`, `.len`, `.entry`, `.into_iter()` and the rest need no `use hashmap;` line (an
+  explicit one is harmless). `contains`, `get`, `get_mut`, `remove`, and `m[key]` accept borrowed
+  keys via `hashmap::BorrowedKey` (`&str` for `string`, `&[u8]` for `[]u8`, `&[T]` for `[]T`) with
+  zero allocation; nested map indexed assignment (`m["a"]["b"] = 2`, `m["a"]["b"] += 1`) and
+  consuming map iteration (`for k, v in m`) work directly.
 - **Tuples:** `(A, B, ...)`, accessed by `.0`, `.1`, and destructured with `(a, b) := pair;`.
 - **Owned heap boxes:** `Box<T>`, allocated explicitly with `Box::new(expr)`. `b.*` copies the inner value when `T` is
   `Copy`, or moves it out otherwise.
@@ -588,7 +591,10 @@ fn main() {
   built-in number types, powering generic `sum`, `min`, and `max` on slices and vectors) and `order::Ord`. Every operator method borrows its operands
   (`&self` and `rhs: &Rhs`), so generic comparisons and arithmetic work directly on values,
   references, slice elements (`xs[i] < xs[j]`, `xs[i] + xs[j]`), borrowed fields, and `a.*`
-  without copying; compound assignments (`+=`, etc.) follow automatically.
+  without copying; compound assignments (`+=`, etc.) follow automatically, including through
+  exclusive references (`r.* += rhs`, `s.* += "x"` on `&mut string`, and `a.* += rhs` via
+  `ops::*`). Mutable slices `&mut [T]` also support in-place `.swap(i, j)` and `.reverse()` for any
+  element type `T`.
 - **Opaque return types (`-> some Interface`, S17):**
   - A function or inherent method may hide its concrete return type behind `-> some Interface`
     (with optional fixed associated types and extra bounds: `-> some iter::Iterator<Item = u64> + Send`,

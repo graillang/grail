@@ -62,7 +62,9 @@ without copying it, and one that takes `&mut [f32]` changes exactly the elements
 A slice cannot change length, cannot outlive its vector, and while it lives the vector cannot grow or
 be written elsewhere; an exclusive slice excludes every other access. These checks happen at compile
 time, so passing `&mut samples[2..]` cannot alias a live reader the way a raw pointer and length could.
-A slice compares with `==` against any vector or slice of the same element type.
+A slice compares with `==` against any vector or slice of the same element type. A mutable slice
+`&mut [T]` supports in-place `swap(i, j)` and `reverse()` for any element type `T`, including
+generic `T`.
 A shared slice passed on by name stays usable, as a `&[T]` is copied in Rust: `total(rooms) +
 biggest(rooms)` lends the same elements twice. Through a `&mut []T`, several element reads may be
 live at once (`a := v[i]; b := v[j];`); a write waits until they end.

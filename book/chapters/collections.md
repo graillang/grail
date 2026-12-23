@@ -11,12 +11,15 @@ and `entry`. The colon is what makes it a map: `["a": 1]` is a map and `[1, 2]` 
 `map[key]` is a required-key place. Reading it aborts when the key is missing; `map[key] = value`
 inserts or replaces (upsert); `map[key] += value` updates an existing key and aborts like any
 missing read, so it is not an insert. The key expression is evaluated before the assigned value and
-exactly once. Assignment needs a mutable map, and indexed assignment currently updates a named map
-or a field path such as `holder.values["a"] = 1`; a temporary receiver or a nested target is
-rejected. `&map[key]` and `&mut map[key]` refer to the stored slot.
+exactly once. Assignment needs a mutable map, and indexed assignment updates a named map, a field path such as
+`holder.values["a"] = 1`, or a nested map target such as `m["a"]["b"] = 2` (and `m["a"]["b"] += 1`);
+a temporary receiver is rejected. `&map[key]` and `&mut map[key]` refer to the stored slot.
 
 Lookups that can miss use `contains` for presence and the optional forms `get`, `get_mut` and
-`entry`. They borrow the key, while `insert` takes ownership and returns the previous value as `V?`.
+`entry`. They borrow the key — and `contains`, `get`, `get_mut`, `remove`, and `map[key]` also
+accept borrowed forms via `hashmap::BorrowedKey` (`&str` for `string` keys, `&[u8]` for `[]u8`
+keys, and `&[T]` for `[]T` keys) without allocating — while `insert` takes ownership and returns
+the previous value as `V?`.
 `entry` returns `hashmap::MapEntry<a, K, V>` (`Occupied(entry)` with `.key` and `.value`, or
 `Vacant(_)`); it never inserts, and there is no `or_insert`. Insert with `map[key] = value`, update
 an existing entry through its `value` or `get_mut`, and move a non-copyable value out with `remove`,
@@ -28,8 +31,9 @@ Key borrows use `&key`; explicit mutable map arguments use `&mut map`.
 &mut map` visits the same pairs with writable values. Both hold one reference to the map for the
 length of the loop: the body cannot insert or remove (that needs the map exclusively), and only the
 `&mut` form can write, so a shared loop cannot change a value. `key` is a `&K` either way; `value` is
-a `&V` or a `&mut V`. Iterating an owned map (`for key, value in map`) is refused, because the loop
-only ever borrows the map: write `&map`. The loop counts positions, which is what `len`, `key_at`,
+a `&V` or a `&mut V`. `for key, value in map` (or `map.into_iter()`) consumes the map in insertion
+order, moving each owned `(K, V)` pair out and dropping any unvisited entries on early exit. The
+borrowed loops count positions, which is what `len`, `key_at`,
 `value_at` and `entry_at` expose, so
 `for i in map.len() { key := map.key_at(i); value := map.value_at(i); ... }` is the same loop written
 out.

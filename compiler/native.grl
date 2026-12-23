@@ -23249,6 +23249,9 @@ fn check_unused_lifetimes(c: &mut C) {
     return;
 }
 fn lifetime_parameters(c: &mut C) {
+    lifetime_parameters_mode(&mut c, false);
+}
+fn lifetime_parameters_mode(c: &mut C, with_impl: bool) {
     c.assoc_eqs = []u64();
     c.rnames = [][]u8();
     c.rnames_used = []u64();
@@ -23258,6 +23261,12 @@ fn lifetime_parameters(c: &mut C) {
     c.tnames = [][]u8();
     c.type_bounds = []u64();
     c.type_interfaces = [][]u64();
+    if with_impl && ((c.inherent != 0) || (c.current_impl != 0)) {
+        prepend_impl_params(&mut c);
+    }
+    own_t_start := c.tnames.len();
+    c.rnames_own_start = c.rnames.len();
+    c.rnames_own_end = c.rnames.len();
     if eat(&mut c, "<") {
         while true {
             // A value parameter (docs/design/comptime.md, C2): `<@k: u64>` in the generic list.
@@ -23276,7 +23285,7 @@ fn lifetime_parameters(c: &mut C) {
                     linear_param = 32;
                 } else {
                     n := ident(&mut c);
-                    for i in c.tnames.len() {
+                    for i in own_t_start..c.tnames.len() {
                         if same(c.tnames[i], n) {
                             fail(&mut c, "duplicate generic parameter");
                         }
@@ -23305,7 +23314,7 @@ fn lifetime_parameters(c: &mut C) {
             }
             if value_param {
                 n := ident(&mut c);
-                for i in c.tnames.len() {
+                for i in own_t_start..c.tnames.len() {
                     if same(c.tnames[i], n) {
                         fail(&mut c, "duplicate generic parameter");
                     }
@@ -23328,7 +23337,7 @@ fn lifetime_parameters(c: &mut C) {
             n := ident(&mut c);
             is_type := (64 < n[0]) && (n[0] < 91);
             if is_type {
-                for i in c.tnames.len() {
+                for i in own_t_start..c.tnames.len() {
                     t := &c.tnames[i];
                     if same(t, n) {
                         fail(&mut c, "duplicate type parameter");
@@ -23508,7 +23517,7 @@ fn lifetime_parameters(c: &mut C) {
                     }
                 }
             } else {
-                if c.tnames.len() != 0 {
+                if c.tnames.len() > own_t_start {
                     fail(&mut c, "lifetimes must precede type parameters");
                 }
                 if same(n, "static") {
@@ -23536,7 +23545,7 @@ fn lifetime_parameters(c: &mut C) {
                     push_bytes(&mut msg, "` is a keyword and cannot be declared as a lifetime parameter");
                     fail_at(&mut c, at_param, msg);
                 }
-                for i in c.rnames.len() {
+                for i in c.rnames_own_start..c.rnames.len() {
                     r := &c.rnames[i];
                     if same(r, n) {
                         fail_at(&mut c, at_param, "duplicate lifetime");
@@ -24424,8 +24433,8 @@ fn require_assoc_eqs(c: &mut C, index: u64, map: &[u64]) {
             mode := c.func_eqs[4 * e + 2];
             fixed := c.func_eqs[4 * e + 3];
             if param < map.len() {
-                given := project(&mut c, map[param], mode);
-                wanted := bind_types(&mut c, fixed, &map);
+                given := unalias_generic(&mut c, project(&mut c, map[param], mode), 0);
+                wanted := unalias_generic(&mut c, bind_types(&mut c, fixed, &map), 0);
                 if same_type(&mut c, given, wanted) == 0 {
                     mut message := []u8();
                     push_bytes(&mut message, "associated type mismatch: the bound requires `");
@@ -35748,14 +35757,11 @@ fn func(c: &mut C, pass: u64, public: u64) {
         inherent_protocol_refused(&mut c, c.inherent, name, position + 1);
     }
     at_generics := c.pos;
-    lifetime_parameters(&mut c);
+    lifetime_parameters_mode(&mut c, true);
     c.input_regions = []u64();
     c.receiver_region = 0;
     c.output_region = 0;
     c.parsing_input = 1;
-    if (c.inherent != 0) || (c.current_impl != 0) {
-        prepend_impl_params(&mut c);
-    }
     for epi in pending_ep.len() {
         ep := effect_param_index(&c, pending_ep[epi]);
         if ep == 0 {
@@ -61307,6 +61313,15 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                 if (want == NO_TYPE) && (phint != NO_TYPE) && !closure_at(&mut c, c.pos) {
                     want = phint;
                 }
+                if (want == NO_TYPE) && (argi == 1) && (c.raw == 0) && (kind(&mut c) == 38)
+                    && (map.len() >= 1) && (map[0] != NO_TYPE) && scalar(&mut c, map[0])
+                    && (same(c.funcs[f - 1].name, "get") || same(c.funcs[f - 1].name, "get_mut")
+                        || same(c.funcs[f - 1].name, "contains") || same(c.funcs[f - 1].name, "remove"))
+                    && (c.funcs[f - 1].owner != 0) && (c.funcs[f - 1].owner <= c.decls.len())
+                    && same(c.decls[c.funcs[f - 1].owner - 1].module, "hashmap")
+                    && same(c.decls[c.funcs[f - 1].owner - 1].name, "Map") {
+                    want = reference_type(&mut c, map[0], 0);
+                }
                 if (want == NO_TYPE) && (argi < count) && (c.raw == 0) && (kind(&mut c) == 1)
                     && ((kind_at(&mut c, c.pos + 1) == 44) || (kind_at(&mut c, c.pos + 1) == 41)
                         || (kind_at(&mut c, c.pos + 1) == 260)
@@ -82725,11 +82740,18 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         push_bytes(&mut msg, "`");
         fail_at(&mut c, dot_at + 1, msg);
     }
-    if k == 27 {
-        fail(&mut c, "a slice cannot change length; use the vector it borrows");
+    if (k == 27) || ((k == 5) && !is_str(&mut c, xty)) {
+        if !(same(name, "swap") || same(name, "reverse")) {
+            fail(&mut c, "a slice cannot change length; use the vector it borrows");
+        }
+        if ty_mode(&mut c, xty) == 0 {
+            fail(&mut c, "mutating elements requires a mutable slice (&mut [T])");
+        }
     }
     ref_refuse_field_receiver(&mut c, xt);
-    require_mutable_binding(&mut c, xt, 0);
+    if (k != 27) && (k != 5) {
+        require_mutable_binding(&mut c, xt, 0);
+    }
     if reserve {
         fallible := same(name, "try_grow_by");
         count := expr_expected(&mut c, 0, 0);
@@ -82864,7 +82886,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         return_bonds(&mut c, root, result, 1);
         return out;
     }
-    if ((k == 3) || (k == 6))
+    if ((k == 3) || (k == 6) || (k == 27) || ((k == 5) && !is_str(&mut c, xty) && (ty_mode(&mut c, xty) != 0)))
         && (
             same(name, "reverse")
                 || same(name, "swap")
@@ -82874,10 +82896,10 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 || same(name, "insert")
         ) {
         mut elem := int_type(&mut c, 8, 0);
-        if k == 6 {
+        if (k == 6) || (k == 27) {
             elem = ty_arg(&mut c, xty);
         }
-        is_byte := (k == 3) || byte_elem(&mut c, elem);
+        is_byte := (k == 3) || (k == 5) || byte_elem(&mut c, elem);
         code := narrow_code(&mut c, elem);
         width := flat_bytes(&mut c, elem);
         if same(name, "reverse") {
@@ -84205,12 +84227,11 @@ fn is_map_type(c: &mut C, ty: u64) -> bool {
     item := &c.decls[d];
     return same(item.module, "hashmap") && same(item.name, "Map");
 }
-fn map_call(c: &mut C, name: &[u8], ty: u64, values: []Val) -> Val {
+fn map_call_args(c: &mut C, name: &[u8], types: []u64, values: []Val) -> Val {
     f := find_func(&mut c, "hashmap", name);
     if f == 0 {
         fail(&mut c, "map operation needs its standard library helper");
     }
-    types := type_args(&mut c, ty);
     info := &c.funcs[f - 1];
     first := info.first;
     count := info.count;
@@ -84233,6 +84254,27 @@ fn map_call(c: &mut C, name: &[u8], ty: u64, values: []Val) -> Val {
         sources.push(held.t);
     }
     return emit_resolved_call(&mut c, f, types, args, actuals, sources, 0, c.pos);
+}
+fn map_borrowed_key_ok(c: &mut C, keyty: u64, actual: u64) -> bool {
+    if (ty_kind(&mut c, keyty) == 4) && is_str(&mut c, actual) {
+        return true;
+    }
+    if (ty_kind(&mut c, keyty) == 3) && (ty_kind(&mut c, actual) == 5) && !is_str(&mut c, actual) {
+        return true;
+    }
+    if (ty_kind(&mut c, keyty) == 6) && (ty_kind(&mut c, actual) == 27)
+        && (same_type(&mut c, ty_arg(&mut c, keyty), ty_arg(&mut c, actual)) != 0) {
+        return true;
+    }
+    if (ty_kind(&mut c, keyty) == 6) && byte_elem(&mut c, ty_arg(&mut c, keyty))
+        && (ty_kind(&mut c, actual) == 5) && !is_str(&mut c, actual) {
+        return true;
+    }
+    return false;
+}
+fn map_call(c: &mut C, name: &[u8], ty: u64, values: []Val) -> Val {
+    types := type_args(&mut c, ty);
+    return map_call_args(&mut c, name, types, values);
 }
 fn map_new(c: &mut C, ty: u64) -> Val {
     first := invoke(&mut c, "rt_random_seed", []u64());
@@ -87149,8 +87191,16 @@ fn map_read_place(c: &mut C, reference: Val) -> Val {
 }
 fn map_key(c: &mut C, keyty: u64) -> Val {
     start := c.pos;
-    mut key := expr_expected(&mut c, 0, keyty);
+    hint := if (ty_kind(&mut c, keyty) == 4) || (ty_kind(&mut c, keyty) == 6) || (ty_kind(&mut c, keyty) == 3) {
+        NO_TYPE
+    } else {
+        keyty
+    };
+    mut key := expr_expected(&mut c, 0, hint);
     end := c.pos;
+    if map_borrowed_key_ok(&mut c, keyty, key.ty) {
+        return key;
+    }
     if ty_kind(&mut c, key.ty) == 7 {
         inner := ty_arg(&mut c, key.ty);
         require_type(&mut c, inner, keyty);
@@ -87192,16 +87242,31 @@ fn map_index(c: &mut C, value: Val, mapty: u64, access: u64) -> Val {
     keyty := types[0];
     key := map_key(&mut c, keyty);
     expect(&mut c, "]");
-    keyformal := reference_type(&mut c, keyty, 0);
-    keyref := method_receiver(&mut c, key.t, key.ty, keyty, keyformal);
-    mut args := []Val();
-    args.push(receiver);
-    args.push(keyref);
-    mut name := "map_get";
-    if mode {
-        name = "map_get_mut";
+    mut optional := val(0, NO_TYPE);
+    if map_borrowed_key_ok(&mut c, keyty, key.ty) {
+        kref := place_slot(&mut c, key.t, key.ty, 0);
+        mut args := []Val();
+        args.push(receiver);
+        args.push(kref);
+        mut ktypes := type_args(&mut c, mapty);
+        ktypes.push(key.ty);
+        mut name := "map_get_key";
+        if mode {
+            name = "map_get_mut_key";
+        }
+        optional = map_call_args(&mut c, name.bytes(), ktypes, args);
+    } else {
+        keyformal := reference_type(&mut c, keyty, 0);
+        keyref := method_receiver(&mut c, key.t, key.ty, keyty, keyformal);
+        mut args := []Val();
+        args.push(receiver);
+        args.push(keyref);
+        mut name := "map_get";
+        if mode {
+            name = "map_get_mut";
+        }
+        optional = map_call(&mut c, name.bytes(), mapty, args);
     }
-    optional := map_call(&mut c, name.bytes(), mapty, args);
     result := propagate(&mut c, optional, 1);
     release_temporary(&mut c, key.t);
     if access != 0 {
@@ -91091,7 +91156,10 @@ fn compound_value(c: &mut C, op: u64, old: u64, v: Val, ty: u64) -> Val {
         return val(value, ty);
     }
     if ty_kind(&mut c, ty) == 18 {
-        if c.raw == 0 {
+        shift_ok := ((op == 271) || (op == 272))
+            && (((ty_kind(&mut c, base_type(&mut c, v.ty)) == 18) && (ty_mode(&mut c, base_type(&mut c, v.ty)) == 0))
+                || (base_type(&mut c, v.ty) == 0));
+        if (c.raw == 0) && !shift_ok {
             require_type(&mut c, v.ty, ty);
         }
         r := int_binary(&mut c, op, old, v.t, ty);
@@ -91177,25 +91245,40 @@ fn map_index_assignment(c: &mut C) {
     } else {
         value := map_key(&mut c, keyty);
         key = val(value.t, value.ty);
-        keyformal := reference_type(&mut c, keyty, 0);
-        keypin = method_receiver(&mut c, value.t, value.ty, keyty, keyformal);
         receiver := place_slot(&mut c, reservation.t, reservation.ty, 0);
-        keyref := place_slot(&mut c, keypin.t, keypin.ty, 0);
-        oldref = map_lookup(&mut c, mapty, receiver, keyref, 0);
-        if !(integer(&mut c, valuety) || is_float(&mut c, valuety)) {
+        if map_borrowed_key_ok(&mut c, keyty, value.ty) {
+            kcopy := place_slot(&mut c, key.t, key.ty, 0);
+            mut args := []Val();
+            args.push(receiver);
+            args.push(kcopy);
+            mut ktypes := type_args(&mut c, mapty);
+            ktypes.push(key.ty);
+            opt := map_call_args(&mut c, "map_get_key", ktypes, args);
+            oldref = propagate(&mut c, opt, 1);
+        } else {
+            keyformal := reference_type(&mut c, keyty, 0);
+            keypin = method_receiver(&mut c, value.t, value.ty, keyty, keyformal);
+            keyref := place_slot(&mut c, keypin.t, keypin.ty, 0);
+            oldref = map_lookup(&mut c, mapty, receiver, keyref, 0);
+        }
+        is_str_append := (operator == 262) && (ty_kind(&mut c, valuety) == 4);
+        if !is_str_append && !(integer(&mut c, valuety) || is_float(&mut c, valuety)) {
             fail(&mut c, "compound map assignment needs numeric values");
         }
-        get(&mut c, oldref.t, "%rax");
-        o(&mut c, "movq (%rax),%rax\n");
-        oldvalue = save(&mut c);
+        if !is_str_append {
+            get(&mut c, oldref.t, "%rax");
+            o(&mut c, "movq (%rax),%rax\n");
+            oldvalue = save(&mut c);
+        }
     }
     expect(&mut c, "]");
     advance(&mut c);
     temps := c.resources.len();
-    value := context_value(&mut c, valuety);
+    is_str_append_rhs := (operator == 262) && (ty_kind(&mut c, valuety) == 4);
+    value := if is_str_append_rhs { expr_expected(&mut c, 0, NO_TYPE) } else { context_value(&mut c, valuety) };
     expect(&mut c, ";");
     temp_end := c.resources.len();
-    mut held := move_value(&mut c, value);
+    mut held := if is_str_append_rhs { value } else { move_value(&mut c, value) };
     // Materialize the RHS before ending its expression-only loans. References retained in
     // held keep their loans alive and therefore still prevent an invalid map mutation.
     mut j := temp_end;
@@ -91227,12 +91310,44 @@ fn map_index_assignment(c: &mut C) {
             fail(&mut c, "the `**=` operator was removed: write `a = a.pow(b)`");
         }
         op := compound_operator(operator);
-        held = compound_value(&mut c, op, oldvalue, held, valuety);
-        keyref := place_slot(&mut c, keypin.t, keypin.ty, 0);
-        target := map_lookup(&mut c, mapty, receiver, keyref, 1);
-        old := exchange_into(&mut c, target, held);
-        release_slot(&mut c, old.t);
-        release_slot(&mut c, keypin.t);
+        mut target := val(0, NO_TYPE);
+        if map_borrowed_key_ok(&mut c, keyty, key.ty) {
+            kcopy2 := place_slot(&mut c, key.t, key.ty, 0);
+            mut args := []Val();
+            args.push(receiver);
+            args.push(kcopy2);
+            mut ktypes := type_args(&mut c, mapty);
+            ktypes.push(key.ty);
+            opt := map_call_args(&mut c, "map_get_mut_key", ktypes, args);
+            target = propagate(&mut c, opt, 1);
+        } else {
+            keyref := place_slot(&mut c, keypin.t, keypin.ty, 0);
+            target = map_lookup(&mut c, mapty, receiver, keyref, 1);
+        }
+        if is_str_append_rhs {
+            dst := ref_load(&mut c, target.t, valuety);
+            mut b := held;
+            if ty_kind(&mut c, b.ty) == 7 {
+                b = deref(&mut c, b);
+            }
+            bk := ty_kind(&mut c, b.ty);
+            if (bk != 4) && !is_str(&mut c, b.ty) {
+                fail(&mut c, "`s += t` appends text: `t` must be a `&str` or a `string`");
+            }
+            if bk == 4 {
+                invoke(&mut c, "rt_append", two(dst, b.t));
+            } else {
+                invoke(&mut c, "rt_append_text", two(dst, b.t));
+            }
+            release_temporary(&mut c, b.t);
+        } else {
+            held = compound_value(&mut c, op, oldvalue, held, valuety);
+            old := exchange_into(&mut c, target, held);
+            release_slot(&mut c, old.t);
+        }
+        if keypin.t != 0 {
+            release_slot(&mut c, keypin.t);
+        }
         release_temporary(&mut c, key.t);
     }
     return;
@@ -91621,6 +91736,8 @@ fn chain_field_type(c: &mut C, start: u64, op: u64) -> u64 {
             ty = array_elem(&mut c, ty);
         } else if (ty_kind(&mut c, ty) == 6) || (ty_kind(&mut c, ty) == 27) {
             ty = ty_arg(&mut c, ty);
+        } else if is_map_type(&mut c, ty) {
+            ty = type_args(&mut c, ty)[1];
         } else {
             return NO_TYPE;
         }
@@ -91798,6 +91915,8 @@ fn index_target_array(c: &mut C, start: u64, op: u64) -> u64 {
             ty = array_elem(&mut c, ty);
         } else if (ty_kind(&mut c, ty) == 6) || (ty_kind(&mut c, ty) == 27) {
             ty = ty_arg(&mut c, ty);
+        } else if is_map_type(&mut c, ty) {
+            ty = type_args(&mut c, ty)[1];
         } else {
             return NO_TYPE;
         }
@@ -91817,7 +91936,7 @@ fn index_target_array(c: &mut C, start: u64, op: u64) -> u64 {
         }
         p += 1;
     }
-    if is_array(&mut c, ty) {
+    if is_array(&mut c, ty) || is_map_type(&mut c, ty) {
         return ty;
     }
     return NO_TYPE;
@@ -91909,6 +92028,90 @@ fn index_assignment(c: &mut C) {
     mut op := 0;
     if operator != 61 {
         op = compound_operator(operator);
+    }
+    if (c.raw == 0) && is_map_type(&mut c, x.ty) {
+        mapty := x.ty;
+        mtypes := type_args(&mut c, mapty);
+        keyty := mtypes[0];
+        valuety := mtypes[1];
+        c.lit_start = ls;
+        c.lit_end = le;
+        c.lit_value = lv;
+        c.lit_negative = ln;
+        c.flit_start = fs;
+        c.flit_end = fe;
+        c.flit_tok = ft;
+        c.flit_neg = fneg;
+        v = adopt_value(&mut c, v, vstart, vend, valuety);
+        expect(&mut c, "[");
+        if operator == 61 {
+            kval := context_value(&mut c, keyty);
+            expect(&mut c, "]");
+            mheld := move_value(&mut c, v);
+            kheld := move_value(&mut c, kval);
+            mformal := reference_type(&mut c, mapty, 1);
+            recv := method_receiver(&mut c, base.t, base.ty, mapty, mformal);
+            mut args := []Val();
+            args.push(recv);
+            args.push(kheld);
+            args.push(mheld);
+            old := map_call(&mut c, "map_insert", mapty, args);
+            release_slot(&mut c, old.t);
+        } else {
+            kval := map_key(&mut c, keyty);
+            expect(&mut c, "]");
+            mformal := reference_type(&mut c, mapty, 1);
+            recv := method_receiver(&mut c, base.t, base.ty, mapty, mformal);
+            mut target := val(0, NO_TYPE);
+            if map_borrowed_key_ok(&mut c, keyty, kval.ty) {
+                kref := place_slot(&mut c, kval.t, kval.ty, 0);
+                mut args := []Val();
+                args.push(recv);
+                args.push(kref);
+                mut ktypes := type_args(&mut c, mapty);
+                ktypes.push(kval.ty);
+                opt := map_call_args(&mut c, "map_get_mut_key", ktypes, args);
+                target = propagate(&mut c, opt, 1);
+            } else {
+                kformal := reference_type(&mut c, keyty, 0);
+                kref := method_receiver(&mut c, kval.t, kval.ty, keyty, kformal);
+                target = map_lookup(&mut c, mapty, recv, kref, 1);
+            }
+            if (op == 43) && (ty_kind(&mut c, valuety) == 4) {
+                dst := ref_load(&mut c, target.t, valuety);
+                mut b := v;
+                if ty_kind(&mut c, b.ty) == 7 {
+                    b = deref(&mut c, b);
+                }
+                bk := ty_kind(&mut c, b.ty);
+                if (bk != 4) && !is_str(&mut c, b.ty) {
+                    fail(&mut c, "`s += t` appends text: `t` must be a `&str` or a `string`");
+                }
+                if bk == 4 {
+                    invoke(&mut c, "rt_append", two(dst, b.t));
+                } else {
+                    invoke(&mut c, "rt_append_text", two(dst, b.t));
+                }
+                release_temporary(&mut c, b.t);
+            } else if integer(&mut c, valuety) || is_float(&mut c, valuety) {
+                old := ref_load(&mut c, target.t, valuety);
+                nv := compound_value(&mut c, op, old, v, valuety);
+                old_val := exchange_into(&mut c, target, nv);
+                discard_value(&mut c, old_val);
+            } else {
+                nv := operator_call(&mut c, op, target, v);
+                if nv.ty == NO_TYPE {
+                    fail(&mut c, "compound map assignment needs numeric values or an operator interface");
+                }
+                old_val := exchange_into(&mut c, target, nv);
+                discard_value(&mut c, old_val);
+            }
+            release_slot(&mut c, target.t);
+            release_temporary(&mut c, kval.t);
+        }
+        c.pos = after;
+        c.pv_element = old_element;
+        return;
     }
     if (c.raw == 0) && user_index_type(&mut c, x.ty) {
         // `grid[i] = v` (or `grid[i] op= v` on a numeric element) on a type with `impl
@@ -93174,17 +93377,133 @@ fn record_member(c: &mut C, base: Val, name: &[u8]) -> Val {
 // grow the map, and only the exclusive form can write to a value.
 fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) {
     locals_base := c.locals.len();
-    // `&m`, `&mut m` and an already-borrowed map all iterate; an owned map would be moved, so it
-    // is refused with the fix written out.
+    // `&m` and `&mut m` borrow the map; an owned `m` consumes it into `MapIntoIter` so every
+    // iteration yields owned `(k, v)` and early `break`/`return`/`?` drops remaining entries.
+    mut owned_map := false;
     mut mapty := 0;
-    if (c.raw == 0) && (ty_kind(&mut c, map.ty) == 7) {
+    if (c.raw == 0) && is_map_type(&mut c, map.ty) {
+        owned_map = true;
+        mapty = map.ty;
+    } else if (c.raw == 0) && (ty_kind(&mut c, map.ty) == 7) {
         mapty = ty_arg(&mut c, map.ty);
     }
     if !is_map_type(&mut c, mapty) {
         fail(
             &mut c,
-            "for k, v iterates a map by reference: `for k, v in &m` reads the pairs, `for k, v in &mut m` updates the values"
+            "for k, v iterates a map (`for k, v in m`, `for k, v in &m`, or `for k, v in &mut m`)"
         );
+        return;
+    }
+    if owned_map {
+        pv_ir_open(&mut c);
+        mut init_args := []Val();
+        init_args.push(map);
+        it := map_call(&mut c, "map_into_iter", mapty, init_args);
+        bind(&mut c, copy_bytes("__map_it"), it.ty, it.t, 1);
+        mut open := c.pos;
+        while kind_at(&mut c, open) != 123 {
+            open = open + 1;
+        }
+        loopend := block_end(&mut c, open);
+        last := c.locals.len() - 1;
+        mut hidden := &mut c.locals[last];
+        hidden.last = loopend;
+        head := label(&mut c);
+        step := label(&mut c);
+        end := label(&mut c);
+        oldb := c.brk;
+        oldc := c.cont;
+        oldmark := c.loopmark;
+        oldstart := c.loop_start;
+        oldend := c.loop_end;
+        c.loop_start = c.pos;
+        c.loop_end = loopend;
+        loopmark := c.resources.len();
+        c.loopmark = loopmark;
+        oldloop := types::replace(&mut c.loopcheck, ownership::snapshot(&c.check));
+        oldbreak := types::replace(&mut c.breaks, ownership::new());
+        oldhas := c.hasbreak;
+        c.hasbreak = 0;
+        c.brk = end;
+        c.cont = step;
+        mlabel := types::replace(&mut c.pending_label, []u8());
+        c.pending_loop_expr = 0;
+        c.loop_frames.push(LoopFrame {
+            name: mlabel,
+            brk: end,
+            cont: step,
+            mark: loopmark,
+            defers: c.defers.len(),
+            loopcheck: ownership::snapshot(&c.check),
+            breaks: ownership::new(),
+            hasbreak: 0,
+            is_expr: 0,
+            val_slot: 0,
+            val_place: 0,
+            val_hint: NO_TYPE,
+            val_ty: NO_TYPE,
+            val_at: 0,
+            val_target: 0,
+            val_target_set: 0
+        });
+        mark(&mut c, head);
+        mut has_args := []Val();
+        has_args.push(place_slot(&mut c, it.t, it.ty, 0));
+        has := map_call(&mut c, "map_into_has_next", mapty, has_args);
+        branch_if_nz(&mut c, has.t, false, end);
+        iteration := c.locals.len();
+        entry := ownership::snapshot(&c.check);
+        mut kargs := []Val();
+        kargs.push(place_slot(&mut c, it.t, it.ty, 1));
+        kv_k := map_call(&mut c, "map_into_next_key", mapty, kargs);
+        bind(&mut c, name.to_vec(), kv_k.ty, kv_k.t, 0);
+        mut vargs := []Val();
+        vargs.push(place_slot(&mut c, it.t, it.ty, 1));
+        kv_v := map_call(&mut c, "map_into_next_value", mapty, vargs);
+        bind(&mut c, value_name.to_vec(), kv_v.ty, kv_v.t, 0);
+        c.terminated = 0;
+        pv_loop_kill(&mut c, open, loopend);
+        block(&mut c);
+        if c.terminated == 0 {
+            cleanup(&mut c, loopmark);
+        }
+        pop_resources(&mut c, loopmark);
+        if c.terminated == 0 {
+            if !backedge_ok(&mut c, &ownership::snapshot(&c.loopcheck)) {
+                fail_backedge(&mut c, "loop backedge consumes entry storage");
+            }
+        }
+        if c.terminated != 0 {
+            ownership::restore(&mut c.check, &entry);
+        } else {
+            ownership::merge(&mut c.check, &entry);
+        }
+        mark(&mut c, step);
+        jump(&mut c, "jmp", head);
+        mark(&mut c, end);
+        lf := c.loop_frames.pop() ?? panic("c.loop_frames is not empty");
+        c.hasbreak = lf.hasbreak;
+        if c.hasbreak != 0 {
+            ownership::merge(&mut c.check, &lf.breaks);
+        }
+        c.brk = oldb;
+        c.cont = oldc;
+        c.loopmark = oldmark;
+        c.loop_start = oldstart;
+        c.loop_end = oldend;
+        c.loopcheck = oldloop;
+        c.breaks = oldbreak;
+        c.hasbreak = oldhas;
+        c.terminated = 0;
+        while iteration < c.locals.len() {
+            c.locals.pop() ?? panic("c.locals is not empty");
+        }
+        cleanup(&mut c, loopbase);
+        pop_resources(&mut c, loopbase);
+        while locals_base < c.locals.len() {
+            c.locals.pop() ?? panic("c.locals is not empty");
+        }
+        pv_ir_close(&mut c);
         return;
     }
     // A fact scope of its own, as the other loops have: the pair bindings end with the loop.
@@ -94899,7 +95218,7 @@ fn statement_body(c: &mut C) {
         pv_ir_add_all(&mut c, &claimed);
         return;
     }
-    if c.raw == 0 {
+    if (c.raw == 0) && (kind(&mut c) != 281) {
         cop := compound_user_ahead(&mut c);
         if cop != 0 {
             compound_user_assignment(&mut c, cop);
@@ -94947,22 +95266,74 @@ fn statement_body(c: &mut C) {
         } else {
             if compound_assign_kind(op) {
                 advance(&mut c);
-                mut current := val(0, 0);
-                if is_box_deref {
-                    rd := box_borrow(&mut c, val(rt, rty), 0);
-                    current = deref_value(&mut c, rd);
-                } else {
-                    observe(&mut c, rt);
-                    if (c.raw == 0) && affine(&mut c, expected) && (ty_kind(&mut c, expected) != 7) {
-                        fail(&mut c, "cannot copy an owned value out of a reference; use `mem::replace(&mut r, v)`");
+                cop := compound_operator(op);
+                if (c.raw == 0) && (cop == 43) && (ty_kind(&mut c, expected) == 4) {
+                    mut wr := val(rt, rty);
+                    if is_box_deref {
+                        wr = box_borrow(&mut c, val(rt, rty), 1);
+                    } else if ty_mode(&mut c, rty) == 0 {
+                        fail(&mut c, "cannot assign through a shared reference");
+                    } else {
+                        require_write(&mut c, rt);
                     }
-                    cur_slot := ref_load(&mut c, rt, expected);
-                    current = val(cur_slot, expected);
+                    wrt := wr.t;
+                    string_append_assign(&mut c, 0, wrt, 1, expected);
+                    expect(&mut c, ";");
+                    release_temporary(&mut c, wrt);
+                    if is_box_deref {
+                        release_temporary(&mut c, rt);
+                    }
+                    return;
                 }
-                rstart := c.pos;
-                mut rhs := expr(&mut c, 0);
-                rhs = adopt_value(&mut c, rhs, rstart, c.pos, current.ty);
-                v = compound_value(&mut c, compound_operator(op), current.t, rhs, current.ty);
+                if (c.raw == 0) && !(integer(&mut c, expected) || is_float(&mut c, expected)) {
+                    mut lhs := val(rt, rty);
+                    if is_box_deref {
+                        lhs = box_borrow(&mut c, val(rt, rty), 0);
+                    } else {
+                        observe(&mut c, rt);
+                    }
+                    hint := operator_rhs_hint(&mut c, cop, expected);
+                    rstart := c.pos;
+                    c.op_borrow_rhs = if operator_names(cop).1.len() != 0 { 1 } else { 0 };
+                    mut rhs := expr_expected(&mut c, 0, hint);
+                    c.op_borrow_rhs = 0;
+                    rend := c.pos;
+                    if (hint != NO_TYPE) && (rhs.ty != hint) {
+                        rhs = adopt_value(&mut c, rhs, rstart, rend, hint);
+                    }
+                    v = operator_call(&mut c, cop, lhs, rhs);
+                    if is_box_deref {
+                        release_temporary(&mut c, lhs.t);
+                    }
+                    if v.ty == NO_TYPE {
+                        names := operator_names(cop);
+                        mut msg := copy_bytes("compound assignment needs `impl ");
+                        push_bytes(&mut msg, names.0);
+                        push_bytes(&mut msg, "::");
+                        push_bytes(&mut msg, names.1);
+                        push_bytes(&mut msg, "` for this type");
+                        fail(&mut c, msg);
+                    }
+                } else {
+                    mut current := val(0, 0);
+                    if is_box_deref {
+                        rd := box_borrow(&mut c, val(rt, rty), 0);
+                        current = deref_value(&mut c, rd);
+                    } else {
+                        observe(&mut c, rt);
+                        if (c.raw == 0) && affine(&mut c, expected) && (ty_kind(&mut c, expected) != 7) {
+                            fail(&mut c, "cannot copy an owned value out of a reference; use `mem::replace(&mut r, v)`");
+                        }
+                        cur_slot := ref_load(&mut c, rt, expected);
+                        current = val(cur_slot, expected);
+                    }
+                    rstart := c.pos;
+                    mut rhs := expr_expected(&mut c, 0, if (cop == 271) || (cop == 272) { NO_TYPE } else { current.ty });
+                    if (cop != 271) && (cop != 272) {
+                        rhs = adopt_value(&mut c, rhs, rstart, c.pos, current.ty);
+                    }
+                    v = compound_value(&mut c, cop, current.t, rhs, current.ty);
+                }
             } else {
                 fail(&mut c, "expected = after `r.*`");
             }
@@ -100414,7 +100785,7 @@ fn fx_summary_of(c: &mut C, index: u64) -> FxSummary {
     if contract != 0 {
         return fx_summary_bound(caps, FX_SUM_METHOD);
     }
-    if types != 0 {
+    if (types != 0) || (ty_kind(&mut c, c.funcs[index].ret) == 44) {
         return fx_summary_bound(caps, FX_SUM_TEMPLATE);
     }
     if (ext == 1) || (ext == 3) {

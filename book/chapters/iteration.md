@@ -1,6 +1,6 @@
 # Iteration
 
-`for x in v` walks a vector, `for k, v in &m` a map, and `for i in 0..n` a range. Any other type
+`for x in v` walks a vector, `for k, v in &m` (or consuming `for k, v in m`) a map, and `for i in 0..n` a range. Any other type
 becomes iterable by having one method: `fn next(&mut self) -> T?`. `for x in it` calls `next`
 until it returns `None`, binding each `Some` value to `x`.
 

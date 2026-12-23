@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Phase 5 (P5.1):** Implemented deref compound assignment through any exclusive reference (`s.* += "x"` on `&mut string`, numeric `x.* op= rhs`, and user `ops::*` `a.* += rhs`), in-place `&mut [T]::swap(i, j)` and `&mut [T]::reverse()` for concrete and generic mutable slices, nested map indexed assignment (`m["a"]["b"] = 2`, `m["a"]["b"] += 1`, `m["a"] += "!"`), consuming map iteration (`for k, v in m` and `m.into_iter()` with drop-safe early exit), and zero-allocation borrowed-key map lookups via `hashmap::BorrowedKey` (`&str` for `string`, `&[u8]` for `[]u8`, `&[T]` for `[]T`, and `&K` across `get`, `get_mut`, `contains`, `remove`, and `m[k]`). Also fixed `.iface` computed effect summaries for cross-module `$no_alloc pub fn ... -> some Interface` declarations.
+
 - **Phase 4 (P4.7 / S17):** Implemented return-position opaque interface types (`-> some Interface`,
   `-> some iter::Iterator<Item = T>`, `-> some Show + Copy + Send`) on functions and inherent methods,
   reusing monomorphization and `.iface` generic body summaries with zero boxing or dynamic dispatch.
