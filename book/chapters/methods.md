@@ -76,7 +76,7 @@ imports), and only what you ask for is generated:
 | `Clone` | `impl clone::Clone` | a field-wise copy through each field type's own `clone` |
 | `Debug` | `impl debug::Debug` and an inherent `show` | `Point { x: 1, y: 2 }`, `Circle(2)`, `Point` |
 
-`Debug` also gives the type the `show` method `println`, `print` and `format` already call, so
+`Debug` also gives the type the `show` method `println`, `print`, and f-strings already call, so
 `println(f"{p}")` prints the derived form. Text is quoted (`name: "ada"`) so a value cannot be
 mistaken for a word.
 
@@ -111,8 +111,12 @@ that takes part must derive the same thing. `$derive(Ord)` delegates each field 
 `f32`, `f64`, `bool`, `char`, text, bytes, and any type implementing `order::Ord`. Floating-point
 fields use the same total order as `order::Ord` (`NaN` sorts after every number and `-0.0 == +0.0`;
 see `docs/design/float-ord.md`).
-`$derive(Hash)` refuses `f64`, as Rust does: a float has no equality that hash and `Eq` could agree
-on.
+All standard built-in containers — `Option` (`T?`), `Result` (`E!T`), tuples, slices (`&[T]`),
+vectors (`[]T`), fixed arrays (`[N]T`, including owned elements such as `[3]string`), `Box<T>`,
+`Rc<T>`, and `Arc<T>` — implement `Eq`, `Ord`, `Hash`, `Clone`, and `Debug` whenever their parts
+do, and maps (`[K: V]`) implement `Eq`, `Clone`, and `Debug` (without `Ord` or `Hash`, because
+maps are unordered). `$derive(Hash)` refuses `f32`/`f64` (`NaN != NaN`, `-0.0 == +0.0`); wrap a
+float field in `hash::CanonicalF32` or `hash::CanonicalF64` when hashing floats intentionally.
 
 **Generics.** A generic type derives per specialisation: the generated header repeats the
 declaration's own parameters (its `Send`/`Share` classifications and interface bounds included) and
@@ -126,10 +130,37 @@ struct Pair<T> { first: T, second: T }
 gives you `Pair<u64>` and `Pair<string>` (and refuses `Pair<view>` where the derive needs an owned
 value), each checked where it is instantiated.
 
-The derives follow the standard library's own interfaces, so the modules they name have to be part of
-the build: `lib/ops.grl` for `Eq`, `lib/order.grl` for `Ord`, `lib/hash.grl` for `Hash`,
-`lib/clone.grl` for `Clone` and `lib/debug.grl` for `Debug`. A build that is missing one says which
-file to add.
+**Custom `$derive(MyIface)` and generic field construction.** `$derive` also accepts any visible
+interface (including qualified `mod::MyIface`) whose methods all have default bodies and no
+unimplemented associated types or constants. Inside a default method body, `@for f in fields(Self)`
+visits every field, `f.type` names that field's type in type position, and `Self { @for f in
+fields(Self) { @f: ... } }` constructs a record field by field — automatically dropping any
+already-constructed fields in reverse order if an early `?` fails:
+
+```grl
+interface Summary {
+    fn field_count(&self) -> u64 {
+        mut n := 0u64;
+        @for _ in fields(Self) {
+            n += 1;
+        }
+        n
+    }
+}
+
+$derive(Eq, Clone, Debug, Summary)
+struct Packet {
+    tags: [2]string,
+    nums: []u64,
+    note: string?,
+}
+
+fn main() {
+    p := Packet { tags: ["a".to_string(), "b".to_string()], nums: []u64[1, 2], note: Some("ok".to_string()) };
+    q := p.clone();
+    println(f"{p == q}:{p.field_count()}:{p.nums}");
+}
+```
 
 ## Printing your own types
 
@@ -137,11 +168,11 @@ A record prints without any help: `println(f"{p}")` writes its name and fields i
 `Point { x: 3, name: "a" }`, with text in quotes and nested records and vectors inside; a tuple
 prints as `(3, "a")`. That form is for looking at a value. To choose the text - or to print an enum,
 which has no default form - give the type a `show` method that returns a `string`, and `println`,
-`print` and `format` use it wherever the value appears.
+`print`, and f-strings (`f"{p}"`) use it wherever the value appears.
 
 {{example:showing}}
 
-`show` takes `self` by shared reference and builds text with `format`. Rust gets the same effect by
+`show` takes `self` by shared reference and builds text with an f-string. Rust gets the same effect by
 implementing the `Display` trait. Module-level `const` values (`ORIGIN_NAME`, `LIMIT`) are fixed at
 compile time and can be integers, `bool` or text. `'G'` is a byte character literal: it is the
 number 71, like Rust's `b'G'`.
