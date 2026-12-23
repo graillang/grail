@@ -1469,7 +1469,39 @@ fn rt_win_remap(old: u64, oldsize: u64, newsize: u64) -> u64 {
     rt_win_unmap(old);
     return fresh;
 }
+// ReadFile with an OVERLAPPED reads at its offset, but on a synchronous handle it also moves the
+// file pointer, so the pointer is put back. Reading at or past the end is end of file.
+fn rt_win_pread(handle: u64, buf: u64, len: u64, at: u64) -> u64 {
+    if (handle == 0) || (rt_win_entry(handle) != 0) {
+        return 0.wrap_sub(9);
+    }
+    scratch := rt_alloc(48);
+    if raw_win32(SetFilePointerEx, handle, 0, scratch, 1) == 0 {
+        rt_free(scratch);
+        return 0.wrap_sub(29); // ESPIPE: a pipe or a console has no positions
+    }
+    raw_store(scratch + 8, 0);
+    raw_store(scratch + 16, 0);
+    raw_store(scratch + 24, 0);
+    raw_store(scratch + 32, at);
+    raw_store(scratch + 40, 0);
+    mut n := 0;
+    if raw_win32(ReadFile, handle, buf, len, scratch + 8, scratch + 16) != 0 {
+        n = raw_load(scratch + 8) & 4294967295;
+    } else {
+        // ERROR_HANDLE_EOF
+        if (raw_win32(GetLastError) & 4294967295) != 38 {
+            n = rt_win_errno();
+        }
+    }
+    raw_win32(SetFilePointerEx, handle, raw_load(scratch), 0, 0);
+    rt_free(scratch);
+    return n;
+}
 fn rt_syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    if n == 17 {
+        return rt_win_pread(rt_win_handle(a), b, c, d);
+    }
     if n == 25 {
         return rt_win_remap(a, b, c);
     }

@@ -10764,6 +10764,63 @@ fn f_host_read_fd(fd: u64, asked: u64) -> u64 {
     }
     return out;
 }
+// One read into the caller's own bytes; suspends (green) while no data is available. The count, 0 on
+// end of file, on an empty buffer, or with the failure host::io_error or host::task_status names.
+fn f_host_read_into(fd: u64, out: u64) -> u64 {
+    rt_set_io_error(0);
+    max := rt_len(out);
+    if max == 0 {
+        return 0;
+    }
+    while true {
+        n := rt_io(rt_read_now, fd, raw_load(out), max);
+        if n == 0.wrap_sub(4) {
+            continue;
+        }
+        if n == 0.wrap_sub(11) {
+            if rt_wait_fd_until(fd, 1, 0) != 0 {
+                return 0;
+            }
+            continue;
+        }
+        if rt_error(n) {
+            rt_set_io_error(0.wrap_sub(n));
+            return 0;
+        }
+        return n;
+    }
+    return 0;
+}
+// The same from byte `at` of a file, leaving the file's own position where it was.
+fn f_host_read_at(fd: u64, at: u64, out: u64) -> u64 {
+    rt_set_io_error(0);
+    max := rt_len(out);
+    if max == 0 {
+        return 0;
+    }
+    while true {
+        task := rt_current() != 0;
+        if task {
+            rt_blocking_enter();
+        }
+        n := rt_pread_now(fd, raw_load(out), max, at);
+        if task {
+            rt_blocking_leave();
+        }
+        if n == 0.wrap_sub(4) {
+            continue;
+        }
+        if rt_error(n) {
+            rt_set_io_error(0.wrap_sub(n));
+            return 0;
+        }
+        return n;
+    }
+    return 0;
+}
+fn rt_pread_now(fd: u64, buf: u64, max: u64, at: u64) -> u64 {
+    return rt_syscall4(17, fd, buf, max, at);
+}
 // Writes everything (suspending while the pipe is full); returns bytes written.
 fn f_host_write_fd(fd: u64, data: u64) -> u64 {
     rt_set_io_error(0);

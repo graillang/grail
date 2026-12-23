@@ -23,7 +23,10 @@ than returning a typed error union.
 For typed, recoverable file I/O, use `lib/fs` (`fs::read(path: &[u8]) -> fs::Error![]u8` for raw
 bytes, `fs::read_text(path: &[u8]) -> fs::Error!string` for UTF-8 text, or streaming `fs::open`,
 `fs::create`, `file.read(max)`,
-`file.write(&chunk)`, and `file.close()`). Every operation returns `fs::Error!T`, and `fs::File`
+`file.read_into(&mut buffer)`, `file.read_at(offset, &mut buffer)`, `file.write(&chunk)`, and
+`file.close()`). `read_into` fills your buffer instead of returning a new vector, so one buffer serves
+a whole loop; it answers how many bytes arrived, and 0 at the end of the file. `read_at` reads from a
+given offset without moving the file's position. Every operation returns `fs::Error!T`, and `fs::File`
 is a `$linear` handle that must be closed on every path so late OS close errors are never silently
 dropped:
 

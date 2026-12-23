@@ -1,6 +1,7 @@
 ## Unreleased
 
 - **Phase 8 library additions:**
+  - `fs::File` and `authority::ReadFile` gain `read_into(&mut buffer)`, which fills the caller's bytes instead of returning a new vector, and `read_at(offset, &mut buffer)`, which leaves the file's position alone (`pread` on Linux and macOS, a restored file pointer on Windows). Both answer how many bytes arrived, 0 at the end of the file. They sit on the new `host::read_into` and `host::read_at`.
   - `s.windows(n)` and `s.chunks(n)` work on a slice of any element type and are lazy iterators over borrowed runs, so they no longer allocate. They replace the byte-only versions in `strings`, which returned a vector: write `.collect()` where an index or a length is needed, and `text.bytes()` before cutting a `str`. A size of 0 now fails `requires size > 0` instead of giving no runs.
   - `it.partition(|x| ..)` splits an iterator into the items the test accepts and the rest, in order.
   - `mem::take(&mut x)` moves a value out and leaves its type's `Default`. Maps implement `Default`.

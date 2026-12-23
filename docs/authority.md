@@ -37,7 +37,7 @@ a distinct nominal struct with private fields, so wrong-domain calls (such as
 - `root.clock() -> Clock`: monotonic (`now`, `elapsed_ns`, `elapsed_ms`), wall (`unix_seconds`, `now_timestamp`), and `sleep_ms`.
 - `root.random() -> Rand`: OS entropy (`bytes`, `fill`, `u64`, `u64_below`, `rng`).
 - `root.stdio() -> Stdio` (`stdin()`, `stdout()`, `stderr()`) and direct `root.stdin()` / `root.stdout()` / `root.stderr()`.
-- Streaming linear file handles: `DirRead::open_file` / `Dir::open_file` -> `Error!ReadFile` (`read`, `read_all`, `close`) and `DirWrite::create_file` / `Dir::create_file` -> `Error!WriteFile` (`write`, `sync_data`, `sync_all`, `close`).
+- Streaming linear file handles: `DirRead::open_file` / `Dir::open_file` -> `Error!ReadFile` (`read`, `read_into`, `read_at`, `read_all`, `close`) and `DirWrite::create_file` / `Dir::create_file` -> `Error!WriteFile` (`write`, `sync_data`, `sync_all`, `close`).
 
 Directory constructors return `authority::Error!DirRead` / `DirWrite` / `Dir`; an empty path is
 `EmptyRoot`, and a path escape is `Denied`, distinct from `Io(io::Error)` (`show()` describes the

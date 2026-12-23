@@ -293,7 +293,7 @@ Usefulness
 - [ ] If the pass mark or the ceiling is missed: stop, report to the owner, and propose freezing the prover and removing `ensures` and `$strict`.
 
 ### Phase 8: library and surface
-- [ ] `read_into(&mut [u8])` and positional reads on `fs::File` and `authority::ReadFile`.
+- [x] `read_into(&mut [u8])` and positional reads on `fs::File` and `authority::ReadFile`. (`p8_01`, `p8_02`, `p8_03`, native cases `file-read-into-and-at`, `task-read-into-pipe`)
 - [x] `windows` and `chunks` on any slice, and `partition` (the last open items from the November audit). (`p8_04`, `p8_05`, `p8_06`, native case `slice-windows-chunks-partition-take`)
 - [ ] Simulation attributes and Lean export move out of the core grammar.
 - [ ] Every keyword, sigil, attribute, effect and builtin is listed with its use, or its stated 1.0 commitment, or is removed. Start from the 24 features with no use in any app (`feature-usage.json`).
@@ -303,7 +303,7 @@ Usefulness
 - [ ] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S19 (`$safe extern "C" fn`) and S20 (`$test fn` in any source file run by `grail test`) (10/10 additions).
 - [ ] `.cstr()` on a literal is safe and adds its own terminator; text built at run time gets an owned, terminated type (10/10 additions).
 - [ ] `FixedVec<T, @N>` and `FixedString<@N>`, usable in `$no_alloc` code (10/10 additions).
-- [ ] A documented open, read in chunks, write and close example for files (10/10 additions).
+- [x] A documented open, read in chunks, write and close example for files (`book/examples/file-chunks.grl`) (10/10 additions).
 - [ ] Audit `$deterministic` with the zero-app-use features (drop if 0 app users and no 1.0 commitment); update the deliberate-limits doc to remove user-defined derives (and opaque return types if S17 is approved) (10/10 additions).
 - [ ] Feature budget: the finished list is no longer than today's `design-completion-usage.json`; show the count at the end of each phase (10/10 additions).
 - [ ] Gate 5 newcomer polish (from Phase 5 trial): clear `ops::Eq` diagnostic (or `Ord: ops::Eq` super-bound) for `==` on `K: order::Ord`; fix hardcoded `write Pat => { if ... }` on unbraced `Ok(_) => assert(false),`; make `grail check --report effects main.grl` (without `:FUNCTION`) report all declared-effect functions; allow recursive accumulator `&b mut [](&a K, &a V)` inside `for` loops without false backedge error; fix `grail bindgen` `<stdint.h>` pollution/`UINT64_MAX` signedness and `--help` exit code `0`; eliminate spurious `W0003` on `rt_seq_cmp` under `--trap-policy=contain`; add `$no_alloc` big-endian/little-endian integer read/write helpers in `lib/bytes.grl` or `lib/scalar.grl`.

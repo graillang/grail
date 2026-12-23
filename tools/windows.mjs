@@ -63,6 +63,7 @@ export const imports = {
     'SwitchToThread',
     'FlushProcessWriteBuffers',
     'FlushFileBuffers',
+    'SetFilePointerEx',
     'TerminateProcess',
     'VirtualAlloc',
     'VirtualFree',
