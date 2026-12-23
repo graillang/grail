@@ -295,10 +295,14 @@ cannot exist either: the field types that may carry a predicate have no user met
 the whole record stays allowed: every write through it is a field write (checked), a `&mut` of a
 refined field (refused), or a store of a whole `R`, which satisfies the predicates by induction.
 
-**What a reader may assume.** For a path the field-path rule already trusts (`pv_field_stable`: a
-binding that is not `mut`, of a record or a shared reference to one, and an integer or vector
-field), an obligation naming `r.f` or `r.f.len` gets the field's predicate with the field renamed
-to the path (`pv_field_facts`). A `mut` or `&mut` root gets nothing.
+**What a reader may assume.** Every valid record value satisfies its field predicates by induction,
+because every literal checks them, every direct field write or coupled field update (`s.{ a = x, b = y };`)
+checks them before storing, and `&mut r.f` is forbidden on refined fields (except element writes `r.data[i] = v`
+and `&mut [T]` views `&mut r.data[..]` when every predicate mentioning `data` only reads `data.len()` or
+`data.is_empty()`, neither of which an element write or slice view can change). Accordingly, `pv_field_facts`
+and `validate::field_facts` supply a struct's field predicates for both immutable (`pv_field_stable`) and
+mutable (`pv_field_tracked`: `mut r: R`, `r: &mut R`, `&mut self`) roots; non-invariant facts about mutable
+fields (such as `r.n > 10` from an `if` guard) remain killed by every write or `&mut` borrow of `r`.
 
 **Cost.** Nothing when no field is refined: every hook stops at `pred.hi == 0`.
 
@@ -313,13 +317,18 @@ of another type, is refused at the struct (`ref_field_pred_names`).
   local that happens to be called `lo` is never read.
 - **A write** of any field the predicate reads - `p.lo = v`, `p.lo op= v`, also when the predicate
   belongs to another field - owes it before the store, over the new value and the other fields as
-  the record holds them. Those have no term (the root is `mut`), so strict mode cannot prove a
-  single-field write and asks for a literal; plain code checks it at run time.
+  the record holds them. Coupled fields can be updated together with `p.{ lo = a, hi = b };`, which
+  evaluates all right-hand sides first, checks every touched field predicate once over the combined
+  new state (with untouched fields preserved), and only then commits the stores.
 - **No `&mut`** to any field a predicate reads (`ref_field_refined` asks every predicate of the
-  record), by the same routes as before.
-- **A reader** through a trusted root (a non-`mut` binding or a shared reference) gets every
-  predicate that reads the field, with each field it reads renamed to its path - and only when all
-  of those paths are trusted: `fn span(p: &P)` may pass `p.lo, p.hi` where `x <= y` is owed.
+  record), except element writes (`r.data[i] = v`) and `&mut [T]` slice views (`&mut r.data[..]`,
+  `&mut r.data` coerced to `&mut [T]`) when every predicate on the record that mentions `data`
+  only calls `.len()` or `.is_empty()`. Length-changing methods (`push`, `pop`, `clear`, `resize`)
+  and `&mut r.data` as `&mut []T` remain refused; whole-field replacement `r.data = v` re-checks.
+- **A reader** through any tracked root (`r: R`, `mut r: R`, `r: &R`, `r: &mut R`, `&self`, `&mut self`)
+  gets every predicate that reads the field, with each field (or `self.field`) renamed to its path.
+- **`$strict` on impl methods**: `$strict` is accepted on inherent and interface `impl` methods
+  as well as free functions, and proved `.proved` entries preserve the function's full effect summary.
 - **The interface** carries each field's predicate as text and the field list with the record, so
   an importer renames it the same way.
 

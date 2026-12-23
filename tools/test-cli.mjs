@@ -2465,4 +2465,59 @@ fn main() { f(); }
   assert.ok(rExpW4.stdout.includes('W0004: unused import'), rExpW4.stdout);
   checks += 3;
 }
+{
+  // Phase 7.1 (.iface v31): separate-compilation cross-module linear FnOnce once_mask + local $derive(Eq) --verify.
+  const p71Dir = join(work, 'p71-iface-v31');
+  mkdirSync(join(p71Dir, 'src'), { recursive: true });
+  writeFileSync(join(p71Dir, 'grail.toml'), '[package]\nname = "p71pkg"\nversion = "0.1.0"\n');
+  writeFileSync(join(p71Dir, 'src/libm.grl'), [
+    'module libm;',
+    'pub fn always_call(f: FnOnce() -> u64) -> u64 { f() }',
+    'pub fn maybe_drop(cond: bool, f: FnOnce() -> u64) -> u64 { if cond { return f(); } 0 }',
+  ].join('\n') + '\n');
+  writeFileSync(join(p71Dir, 'src/main.grl'), [
+    'module main;',
+    'use libm;',
+    '$linear struct Tok { v: u64 }',
+    'fn spend(t: Tok) -> u64 { Tok { v } := t; v }',
+    'fn main() {',
+    '    t := Tok { v: 7 };',
+    '    println(f"{libm::always_call([move t] || spend(t))}");',
+    '}',
+  ].join('\n') + '\n');
+  const rOk = spawnSync(grail, ['run'], { cwd: p71Dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rOk.status, 0, `p71 cross-module always_call failed: ${rOk.stdout}${rOk.stderr}`);
+  assert.equal(rOk.stdout, '7\n');
+  writeFileSync(join(p71Dir, 'src/main.grl'), [
+    'module main;',
+    'use libm;',
+    '$linear struct Tok { v: u64 }',
+    'fn spend(t: Tok) -> u64 { Tok { v } := t; v }',
+    'fn main() {',
+    '    t := Tok { v: 7 };',
+    '    println(f"{libm::maybe_drop(false, [move t] || spend(t))}");',
+    '}',
+  ].join('\n') + '\n');
+  const rBad = spawnSync(grail, ['check'], { cwd: p71Dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rBad.status, 0, 'p71 cross-module maybe_drop should fail E6202');
+  assert.ok((rBad.stdout + rBad.stderr).includes('E6202'), rBad.stdout + rBad.stderr);
+  const locDir = join(p71Dir, 'local-derive');
+  const locIf = join(locDir, 'ifaces');
+  mkdirSync(locDir, { recursive: true });
+  writeFileSync(join(locDir, 'm.grl'), [
+    'module m;',
+    'pub fn check() -> bool {',
+    '    $derive(Eq) struct LocalPt { x: u64 }',
+    '    a := LocalPt { x: 1 };',
+    '    b := LocalPt { x: 1 };',
+    '    a == b',
+    '}',
+    'fn main() { println(f"{check()}"); }',
+  ].join('\n') + '\n');
+  const rLoc1 = spawnSync(grail, ['check', '--interface', locIf, join(locDir, 'm.grl')], { cwd: locDir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rLoc1.status, 0, `p71 local derive emit failed: ${rLoc1.stdout}${rLoc1.stderr}`);
+  const rLoc2 = spawnSync(grail, ['check', '--interface', locIf, '--verify', join(locDir, 'm.grl')], { cwd: locDir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rLoc2.status, 0, `p71 local derive verify failed: ${rLoc2.stdout}${rLoc2.stderr}`);
+  checks += 5;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

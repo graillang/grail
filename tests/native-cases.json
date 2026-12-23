@@ -18102,10 +18102,6 @@
   {
     "name": "refinement-field-reader-mut-root",
     "source": "struct R {\n    n: u64 requires n > 5\n}\n$strict\nfn need(k: u64 requires k > 5) -> u64 {\n    return k;\n}\n$strict\nfn main() {\n    mut r := R { n: 9 };\n    println(f\"{need(r.n)}\");\n}\n",
-    "reject": true,
-    "diagnostic": [
-      "cannot prove the refinement `k > 5`"
-    ],
     "targets": [
       "x86_64",
       "aarch64",
@@ -18114,15 +18110,12 @@
     "backends": [
       "native"
     ],
-    "note": "a `mut` root gives no fact: the path is not one value for the binding's life"
+    "note": "Phase 7: struct invariants hold of every live R value, including `mut r: R` (while non-invariant facts remain killed on mutation)",
+    "stdout": "9\n"
   },
   {
     "name": "refinement-field-reader-mut-reference",
     "source": "struct R {\n    n: u64 requires n > 5\n}\n$strict\nfn need(k: u64 requires k > 5) -> u64 {\n    return k;\n}\n$strict\nfn get(r: &mut R) -> u64 {\n    return need(r.n);\n}\n$strict\nfn main() {\n    mut r := R { n: 9 };\n    println(f\"{get(&mut r)}\");\n}\n",
-    "reject": true,
-    "diagnostic": [
-      "cannot prove the refinement `k > 5`"
-    ],
     "targets": [
       "x86_64",
       "aarch64",
@@ -18131,7 +18124,8 @@
     "backends": [
       "native"
     ],
-    "note": "a `&mut` root gives no fact"
+    "note": "Phase 7: struct invariants hold of every live R value, including `r: &mut R` and `&mut self` methods",
+    "stdout": "9\n"
   },
   {
     "name": "thread-is-finished-return-and-trap",
@@ -33719,5 +33713,104 @@
     "stdout": "bbb\n",
     "status": 0,
     "note": "P5.5 polish: loop best-borrow over &a [string] via &s[..] walks shared reborrow chain cleanly"
+  },
+  {
+    "name": "refinement-field-reader-mut-stale-rejected",
+    "source": "struct R {\n    n: u64 requires n > 5,\n}\n$strict\nfn need10(k: u64 requires k > 10) -> u64 {\n    return k;\n}\nfn bump(r: &mut R) {\n    r.n = 6;\n}\n$strict\nfn bad(r: &mut R) -> u64 {\n    if r.n > 10 {\n        bump(r);\n        return need10(r.n);\n    }\n    return 11;\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": [
+      "cannot prove the refinement `k > 10`"
+    ],
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native"
+    ],
+    "note": "non-invariant branch facts on `&mut R` are still killed across mutations"
+  },
+  {
+    "name": "refinement-joint-field-update",
+    "source": "struct Span {\n    lo: u64,\n    hi: u64 requires lo <= hi,\n    tag: []u64,\n}\n$strict $no_panic\nfn shift(s: &mut Span, a: u64 requires a <= 100, b: u64 requires a <= b) {\n    s.{ lo = a, hi = b };\n}\nfn main() {\n    mut s := Span { lo: 1, hi: 5, tag: []u64[9] };\n    shift(&mut s, 30, 40);\n    println(f\"{s.lo}:{s.hi}:{s.tag[0]}\");\n}\n",
+    "stdout": "30:40:9\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native",
+      "llvm",
+      "mir-llvm"
+    ],
+    "note": "Phase 7: coupled multi-field update evaluates all RHS, checks cross-field predicates once, and preserves untouched owned fields"
+  },
+  {
+    "name": "refinement-joint-field-update-strict-reject",
+    "source": "struct Span {\n    lo: u64,\n    hi: u64 requires lo <= hi,\n}\n$strict\nfn bad(s: &mut Span, a: u64, b: u64) {\n    s.{ lo = a, hi = b };\n}\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": [
+      "cannot prove the refinement `lo <= hi`"
+    ],
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native"
+    ],
+    "note": "Phase 7: `$strict` rejects unproved coupled multi-field update"
+  },
+  {
+    "name": "refinement-joint-field-update-runtime-trap",
+    "source": "struct Span {\n    lo: u64,\n    hi: u64 requires lo <= hi,\n}\nfn shift(s: &mut Span, a: u64, b: u64) {\n    s.{ lo = a, hi = b };\n}\nfn main() {\n    mut s := Span { lo: 1, hi: 5 };\n    shift(&mut s, 20, 10);\n}\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native",
+      "llvm"
+    ],
+    "note": "Phase 7: coupled multi-field update traps cleanly at runtime when new state violates invariant",
+    "signal": "SIGABRT",
+    "stderr": [
+      "refinement violated: lo <= hi"
+    ]
+  },
+  {
+    "name": "refinement-vec-len-only-elem-write-and-slice",
+    "source": "struct Buf {\n    data: []u64 requires data.len() == 4,\n}\nimpl Buf {\n    $strict $no_panic\n    fn set(&mut self, i: u64 requires i < 4, v: u64) {\n        self.data[i] = v;\n    }\n    $strict $no_panic\n    fn slice_set(&mut self, i: u64 requires i < 4, v: u64) {\n        s := &mut self.data[..];\n        s[i] = v;\n    }\n}\nfn main() {\n    mut b := Buf { data: []u64[1, 2, 3, 4] };\n    b.set(2, 99);\n    b.slice_set(3, 88);\n    println(f\"{b.data[2]}:{b.data[3]}\");\n}\n",
+    "stdout": "99:88\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native",
+      "llvm",
+      "mir-llvm"
+    ],
+    "note": "Phase 7: .len()-only vector predicates allow `$strict $no_panic` element writes and `&mut [T]` full-slice views"
+  },
+  {
+    "name": "refinement-strict-impl-method",
+    "source": "struct Scale {\n    factor: u64 requires factor > 0,\n}\nimpl Scale {\n    $strict $no_panic\n    fn apply(&self, x: u64 requires x <= 1000) -> u64 {\n        if self.factor <= 1000 {\n            return x * self.factor;\n        }\n        return x;\n    }\n}\nfn main() {\n    s := Scale { factor: 3 };\n    println(f\"{s.apply(7)}\");\n}\n",
+    "stdout": "21\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native",
+      "llvm"
+    ],
+    "note": "Phase 7: `$strict` accepted on inherent impl methods"
   }
 ]

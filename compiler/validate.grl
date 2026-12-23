@@ -481,7 +481,15 @@ fn is_mut_ref_name(t: &[lexer::Token], src: &[u8], at: u64, name: &[u8]) -> bool
                     if kp == 40 { pd += 1; }
                     if kp == 41 { pd -= 1; }
                     if (pd == 1) && is_word(&t, &src, p, name) && (kind(&t, p + 1) == 58) && (kind(&t, p + 2) == 38) {
-                        if is_word(&t, &src, p + 3, "mut") || ((kind(&t, p + 3) == 1) && is_word(&t, &src, p + 4, "mut")) {
+                        mut mp := 0;
+                        if is_word(&t, &src, p + 3, "mut") { mp = p + 3; }
+                        else if (kind(&t, p + 3) == 1) && is_word(&t, &src, p + 4, "mut") { mp = p + 4; }
+                        if mp != 0 {
+                            // `&mut [T]` is a fixed-length slice: calls taking it can mutate elements, never `.len()`.
+                            // `&mut []T` is a mutable reference to a growable vector: calls CAN change `.len()`.
+                            if (kind(&t, mp + 1) == 91) && (kind(&t, mp + 2) != 93) {
+                                return false;
+                            }
                             return true;
                         }
                         return false;
@@ -492,12 +500,26 @@ fn is_mut_ref_name(t: &[lexer::Token], src: &[u8], at: u64, name: &[u8]) -> bool
             return false;
         }
         if is_word(&t, &src, i, name) && (kind(&t, i + 1) == 58) && (kind(&t, i + 2) == 38) {
-            if is_word(&t, &src, i + 3, "mut") || ((kind(&t, i + 3) == 1) && is_word(&t, &src, i + 4, "mut")) {
+            mut mp := 0;
+            if is_word(&t, &src, i + 3, "mut") { mp = i + 3; }
+            else if (kind(&t, i + 3) == 1) && is_word(&t, &src, i + 4, "mut") { mp = i + 4; }
+            if mp != 0 {
+                if (kind(&t, mp + 1) == 91) && (kind(&t, mp + 2) != 93) {
+                    return false;
+                }
                 return true;
             }
             return false;
         }
         if is_word(&t, &src, i, name) && (kind(&t, i + 1) == 261) && (kind(&t, i + 2) == 38) && is_word(&t, &src, i + 3, "mut") {
+            // `s := &mut base[..]` is a fixed-length slice, not a mutable reference to a growable vector.
+            mut e := i + 4;
+            while (e < t.len()) && (kind(&t, e) != 59) && (kind(&t, e) != 125) {
+                e += 1;
+            }
+            if (e > i + 4) && (kind(&t, e - 1) == 93) {
+                return false;
+            }
             return true;
         }
     }
@@ -2339,8 +2361,13 @@ fn facts_at(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, extra: &[Fa
         }
         if dup { continue; }
         seen.push(n.clone());
+        if (n.len() > 5) && (n[0] == 35) && same(n[..5], "#len:") && contracts {
+            field_facts(&t, &src, &braces, at, n[5..], &mut out);
+        }
         if (n.len() != 0) && (n[0] != 35) && (n[0] != 37) && (n[0] != 33) && (n[0] != 94) && (n[0] != 63) && (n[0] != 126) {
-            field_facts(&t, &src, &braces, at, n, &mut out);
+            if contracts {
+                field_facts(&t, &src, &braces, at, n, &mut out);
+            }
             if !is_signed_name(&t, &src, at, n) {
                 out.push(Fact { x: []u8(), y: n.clone(), c: 0, from: 0, whole_lo: 0, whole_hi: 0 });
             }
@@ -2393,6 +2420,29 @@ fn field_facts(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, n: &[u8]
                 ty = text(&t, &src, j);
             }
             break;
+        }
+    }
+    if (ty.len() == 0) && same(root, "self") {
+        // Inside `impl StructName { fn m(&self) ... }`: scan back to enclosing `impl`.
+        mut k := i;
+        while k > 0 {
+            k -= 1;
+            if is_word(&t, &src, k, "impl") {
+                mut j := k + 1;
+                if kind(&t, j) == 60 {
+                    mut ad: i64 = 1;
+                    j += 1;
+                    while (j < i) && (ad > 0) {
+                        if kind(&t, j) == 60 { ad += 1; }
+                        else if kind(&t, j) == 62 { ad -= 1; }
+                        j += 1;
+                    }
+                }
+                if (kind(&t, j) == 1) && (kind(&t, j + 1) != 260) {
+                    ty = text(&t, &src, j);
+                }
+                break;
+            }
         }
     }
     if ty.len() == 0 {
@@ -2450,6 +2500,9 @@ fn prefix(root: &[u8], name: &[u8]) -> []u8 {
         out.append("#len:");
         rest = name[5..].to_vec();
     }
+    if (rest.len() > 5) && same(rest[..5], "self.") {
+        rest = rest[5..].to_vec();
+    }
     out.append(root);
     out.push(46);
     out.append(rest);
@@ -2495,8 +2548,9 @@ pub fn index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, lo: u64
     mut side := []Fact();
     if !form(&t, &src, &braces, lo, hi, &mut name, &mut off, &mut side, at) {
         // The interval reading: the index's largest value below the length's least value.
-        none := [][]u8();
-        facts := facts_at(&t, &src, &braces, at, &side, &none, contracts);
+        mut want0 := [][]u8();
+        want0.push(base.clone());
+        facts := facts_at(&t, &src, &braces, at, &side, &want0, contracts);
         top := top(&t, &src, &braces, &facts, lo, hi);
         if (top < 0) || (top >= LIMIT) {
             return false;
@@ -2505,6 +2559,7 @@ pub fn index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, lo: u64
     }
     mut want := [][]u8();
     want.push(name.clone());
+    want.push(base.clone());
     facts := facts_at(&t, &src, &braces, at, &side, &want, contracts);
     goal := add(-1, 0 - off);
     if (goal > 0 - LIMIT) && (bound(&facts, name, len_of(base)) <= goal) {

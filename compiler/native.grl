@@ -665,7 +665,8 @@ struct FxSummary {
     det: u64,
     alloc_via: []u8,
     panic_via: []u8,
-    block_via: []u8
+    block_via: []u8,
+    once_mask: u64
 }
 // Declared before `C` because the typed-IR fact walker (docs/design/refinements.md) keeps a list of
 // them in the per-compile state: a fact is a comparison, a divisibility or a float class over named
@@ -1185,6 +1186,8 @@ struct C {
     receiver_lo: u64,
     receiver_hi: u64,
     in_predicate: u64,
+    in_field_pred: u64,
+    ref_len_borrow_ok: u64,
     call_self_hint: u64,
     method_targs_at: u64,
     // The next record() builds a tuple positionally.
@@ -13749,8 +13752,13 @@ fn ref_field_pred_names(c: &mut C, record: &[u8], fields: &[Field], lo: u64, hi:
     mut i := lo;
     while i < hi {
         if kind_at(&mut c, i) == 1 {
-            t2 := tok_text(&mut c, i);
-            after_dot := (i > lo) && (kind_at(&mut c, i - 1) == 46);
+            mut t2 := tok_text(&mut c, i);
+            mut after_dot := (i > lo) && (kind_at(&mut c, i - 1) == 46);
+            if !after_dot && same(t2, "self") && (i + 2 < hi) && (kind_at(&mut c, i + 1) == 46) && (kind_at(&mut c, i + 2) == 1) {
+                i += 2;
+                t2 = tok_text(&mut c, i);
+                after_dot = false;
+            }
             call := kind_at(&mut c, i + 1) == 40;
             word := same(t2, "true") || same(t2, "false");
             if !after_dot && !call && !word {
@@ -14190,7 +14198,10 @@ fn pred_value(c: &mut C, pred: Pred, names: &[[]u8], slots: &[u64], tys: &[u64])
     }
     c.pos = pred.lo;
     saved_in_pred := types::replace(&mut c.in_predicate, 1);
+    is_fpred := ((names.len() != 0) && !same(names[0], "result")).u64();
+    saved_in_fpred := types::replace(&mut c.in_field_pred, is_fpred);
     v := expr(&mut c, 0);
+    c.in_field_pred = saved_in_fpred;
     c.in_predicate = saved_in_pred;
     while mark < c.locals.len() {
         c.locals.pop() ?? panic("c.locals is not empty");
@@ -14614,6 +14625,11 @@ fn ref_check(c: &mut C, pred: Pred, names: &[[]u8], slots: &[u64], tys: &[u64], 
     o(&mut c, req_label);
     if at_entry != 0 {
         call_entry_out(&mut c, "(%rip),%rsi\ncall rt_refine\n");
+    } else if (proved != 0) && (c.verify_facts != 0) {
+        o(&mut c, "(%rip),%rsi\n");
+        fx_edge(&mut c, "rt_refine", 16);
+        fx_called(&mut c);
+        o(&mut c, "call rt_refine\n");
     } else {
         o(&mut c, "(%rip),%rsi\n");
         call_out(&mut c, "rt_refine");
@@ -14700,10 +14716,10 @@ fn ref_pred_count(c: &mut C) -> u64 {
 // this record: the caller's obligation), puts the arguments back and calls `<name>.proved`, whose
 // result it returns in `%rax`. Every unproved caller, a function value and a vtable reach it; a
 // proved call skips it. Words past the sixth arrive on the stack and are passed on the same way.
-fn ref_wrapper(c: &mut C, m: &[u8], name: &[u8], body_symbol: &[u8], export: u64, count: u64, position: u64, claimed_alloc: u64, claimed_panic: u64, claimed_block: u64, entry_state: ownership::State, entry_bonds_len: u64) {
+fn ref_wrapper(c: &mut C, m: &[u8], name: &[u8], body_symbol: &[u8], export: u64, count: u64, position: u64, claimed_alloc: u64, claimed_panic: u64, claimed_block: u64, entry_state: ownership::State, entry_bonds: []Bond, entry_members: []Member) {
     after := types::replace(&mut c.check, entry_state);
-    after_bonds := c.bonds.clone();
-    c.bonds.truncate(entry_bonds_len);
+    after_bonds := types::replace(&mut c.bonds, entry_bonds);
+    after_members := types::replace(&mut c.members, entry_members);
     bonds_swapped(&mut c);
     func_directive(&mut c, m, name, body_symbol, export);
     label_at := c.out.len();
@@ -14820,6 +14836,7 @@ fn ref_wrapper(c: &mut C, m: &[u8], name: &[u8], body_symbol: &[u8], export: u64
     fx_end(&mut c);
     c.check = after;
     c.bonds = after_bonds;
+    c.members = after_members;
     bonds_swapped(&mut c);
     if body_facts.len() != 0 {
         c.facts_fn = body_facts;
@@ -14847,6 +14864,72 @@ fn ref_field_refined(c: &mut C, d: u64, k: u64) -> bool {
         }
     }
     return false;
+}
+// Whether field `k` of record `d` is an owned vector (`[]T`) whose every refinement mention in `d`
+// reads only its length (`.len()` or `.is_empty()`). Element writes (`r.f[i] = v`) and `&mut [T]`
+// slice views cannot change the vector's length, so they preserve every `.len()` predicate.
+fn ref_field_len_only(c: &mut C, d: u64, k: u64) -> bool {
+    if (d >= c.decls.len()) || (k >= c.decls[d].count) {
+        return false;
+    }
+    fk := c.decls[d].first + k;
+    if fk >= c.fields.len() {
+        return false;
+    }
+    fty := base_type(&mut c, c.fields[fk].ty);
+    if ty_kind(&mut c, fty) != 6 {
+        return false;
+    }
+    if !ref_field_refined(&mut c, d, k) {
+        return false;
+    }
+    target := c.fields[fk].name.clone();
+    count := c.decls[d].count;
+    for j in count {
+        if !ref_pred_reads(&mut c, d, j, k) {
+            continue;
+        }
+        fj := c.decls[d].first + j;
+        pred := Pred { file: c.fields[fj].pred.file, lo: c.fields[fj].pred.lo, hi: c.fields[fj].pred.hi };
+        text := pred_text(&mut c, pred);
+        mut i := 0;
+        while i < text.len() {
+            ch := text[i];
+            start_word := ((96 < ch) && (ch < 123)) || ((64 < ch) && (ch < 91)) || (ch == 95);
+            if !start_word {
+                i += 1;
+                continue;
+            }
+            mut word := []u8();
+            mut e := i;
+            while e < text.len() {
+                x := text[e];
+                if ((96 < x) && (x < 123)) || ((64 < x) && (x < 91)) || (x == 95) || ((47 < x) && (x < 58)) {
+                    word.push(x);
+                    e += 1;
+                } else {
+                    break;
+                }
+            }
+            mut after_dot := (i > 0) && (text[i - 1] == 46);
+            if after_dot && (i >= 5) && same(text[i - 5..i], "self.") {
+                prev_id := (i > 5) && ((((96 < text[i - 6]) && (text[i - 6] < 123)) || ((64 < text[i - 6]) && (text[i - 6] < 91)) || (text[i - 6] == 95) || ((47 < text[i - 6]) && (text[i - 6] < 58))));
+                if !prev_id {
+                    after_dot = false;
+                }
+            }
+            if !after_dot && same(word, target) {
+                rest := text[e..];
+                is_len := (rest.len() >= 6) && same(rest[0..6], ".len()");
+                is_emp := (rest.len() >= 11) && same(rest[0..11], ".is_empty()");
+                if !is_len && !is_emp {
+                    return false;
+                }
+            }
+            i = e;
+        }
+    }
+    return true;
 }
 // The fields field `j`'s predicate reads, as field indices (its own included when it names itself).
 // Empty when the field has no predicate.
@@ -14882,7 +14965,13 @@ fn ref_pred_fields(c: &mut C, d: u64, j: u64) -> []u64 {
                 break;
             }
         }
-        after_dot := (i > 0) && (text[i - 1] == 46);
+        mut after_dot := (i > 0) && (text[i - 1] == 46);
+        if after_dot && (i >= 5) && same(text[i - 5..i], "self.") {
+            prev_id := (i > 5) && ((((96 < text[i - 6]) && (text[i - 6] < 123)) || ((64 < text[i - 6]) && (text[i - 6] < 91)) || (text[i - 6] == 95) || ((47 < text[i - 6]) && (text[i - 6] < 58))));
+            if !prev_id {
+                after_dot = false;
+            }
+        }
         if !after_dot {
             idx := field_index(&mut c, d, word);
             if idx != 0 {
@@ -15343,6 +15432,18 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> []u8 {
         used.* = 3;
         return copy_bytes("u64::MAX");
     }
+    // Inside a struct field predicate, `self.field` / `self.field.len()` refers to `field` / `field.len`.
+    if (c.pv_pred_mode != 0) && same(t, "self") && (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) {
+        f := tok_text(&mut c, at + 2);
+        if (kind_at(&mut c, at + 3) == 46) && (kind_at(&mut c, at + 4) == 1) && is_at(&mut c, at + 4, "len") && (kind_at(&mut c, at + 5) == 40) && (kind_at(&mut c, at + 6) == 41) {
+            used.* = 7;
+            mut out := f.clone();
+            push_bytes(&mut out, ".len");
+            return out;
+        }
+        used.* = 3;
+        return f;
+    }
     // `NAME.len()` is the length of a built-in sequence/string/slice/array, never a user struct method.
     if (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) == 40) && (kind_at(&mut c, at + 4) == 41) {
         if is_at(&mut c, at + 2, "len") {
@@ -15530,7 +15631,7 @@ fn pv_path_kills(c: &mut C, lo: u64, hi: u64) {
 // every write of a refined field checks its predicate (a literal, `r.f = v`, `r.f op= v`) and no
 // `&mut` to one exists, so a record the program holds satisfies it. `no_pred()` otherwise.
 fn pv_field_pred(c: &mut C, root: &[u8], field: &[u8]) -> Pred {
-    if !pv_field_stable(&mut c, root, field) {
+    if !pv_field_stable(&mut c, root, field) && !pv_field_tracked(&mut c, root, field) {
         return no_pred();
     }
     l := find_local(&mut c, root);
@@ -15579,7 +15680,7 @@ fn pv_field_facts(c: &mut C, term: &[u8], facts: &mut []Atom) {
     // The record `root` holds, when the path is one the field-path rule trusts.
     if pv_field_pred(&mut c, root, field).hi == 0 {
         // The field has no predicate of its own; another field's may still read it.
-        if !pv_field_stable(&mut c, root, field) {
+        if !pv_field_stable(&mut c, root, field) && !pv_field_tracked(&mut c, root, field) {
             return;
         }
     }
@@ -15609,7 +15710,7 @@ fn pv_field_facts(c: &mut C, term: &[u8], facts: &mut []Atom) {
         for q in fs.len() {
             m := fs[q];
             mname := c.fields[c.decls[d].first + m].name.clone();
-            if !pv_field_stable(&mut c, root, mname) {
+            if !pv_field_stable(&mut c, root, mname) && !pv_field_tracked(&mut c, root, mname) {
                 stable = 0;
             }
             mut path := root.clone();
@@ -17508,12 +17609,17 @@ fn pv_ir_called(c: &mut C, name: &[u8]) {
     if l != 0 {
         lt := local_ty(&mut c, l - 1);
         lk := ty_kind(&mut c, lt);
-        if !(((lk == 7) || (lk == 5) || (lk == 27)) && (ty_mode(&mut c, lt) != 0)) {
+        if (lk == 7) && (ty_mode(&mut c, lt) != 0) {
+            // A mutable reference (`&mut []T`, `&mut S`, `&mut u64`) handed to a call may have
+            // its value and length written through.
+            pv_ir_wrote(&mut c, name);
             return;
         }
-        // A mutable reference or view handed to a call is written through, its length included.
-        pv_ir_wrote(&mut c, name);
-        return;
+        if !(((lk == 5) || (lk == 27)) && (ty_mode(&mut c, lt) != 0)) {
+            return;
+        }
+        // A mutable slice (`&mut [T]` or `&mut [u8]`) cannot change its own `.len()` through a
+        // call, only its elements: fall through so `pv_len_of` facts survive.
     }
     mut keep := []u64();
     for i in c.pv_facts.len() {
@@ -18324,6 +18430,28 @@ fn pv_ir_statement(c: &mut C, lo: u64, hi: u64) {
     }
     pv_path_kills(&mut c, lo, hi);
     mut i := lo;
+    // For a binding (`[mut] x := rhs` or `[mut] x: T = rhs`), `x` is the freshly bound LHS, not an
+    // argument to any call inside `rhs`; start scanning at the RHS.
+    mut bscan := lo;
+    if (bscan < hi) && (kind_at(&mut c, bscan) == 1) && is_at(&mut c, bscan, "mut") {
+        bscan += 1;
+    }
+    if (bscan + 1 < hi) && (kind_at(&mut c, bscan) == 1) {
+        if kind_at(&mut c, bscan + 1) == 261 {
+            i = bscan + 2;
+        } else if kind_at(&mut c, bscan + 1) == 58 {
+            mut eq := bscan + 2;
+            mut td: i64 = 0;
+            while eq < hi {
+                tk := kind_at(&mut c, eq);
+                if (tk == 40) || (tk == 91) || (tk == 60) { td += 1; }
+                else if (tk == 41) || (tk == 93) || (tk == 62) { if td > 0 { td -= 1; } }
+                else if (td == 0) && (tk == 61) { i = eq + 1; break; }
+                else if (td == 0) && (tk == 59) { break; }
+                eq += 1;
+            }
+        }
+    }
     // A name written kills the facts that mention it; with none held there is nothing to kill. A
     // tracked root read through a path (`z.data[i]`, `z.at`) is not handed to the call: only the
     // paths pv_path_kills saw written lose their facts, and a bare `z` loses all of them.
@@ -18446,6 +18574,9 @@ fn pv_ir_value(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
                     if (rlo_s == rlo_e) && (rhi_s == rhi_e) {
                         // `v[..]`
                         pv_add(&mut c.pv_facts, 2, slen, blen, 0);
+                        mut extra := []Atom();
+                        pv_field_facts(&mut c, blen, &mut extra);
+                        pv_ir_add_all(&mut c, &extra);
                         return;
                     }
                     if rhi_s == rhi_e {
@@ -35157,6 +35288,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         receiver_lo: 0,
         receiver_hi: 0,
         in_predicate: 0,
+        in_field_pred: 0,
+        ref_len_borrow_ok: 0,
         call_self_hint: s.call_self_hint,
         method_targs_at: 0,
         positional: s.positional,
@@ -37965,10 +38098,12 @@ fn func(c: &mut C, pass: u64, public: u64) {
     // reached, so a failure inside the check reports the call site rather than a line of this body.
     // The wrapper checks the parameters as they are here, before the body moved any of them.
     mut entry_state := ownership::new();
-    mut entry_bonds_len: u64 = 0;
+    mut entry_bonds := []Bond();
+    mut entry_members := []Member();
     if wrapped {
         entry_state = ownership::clone(&c.check);
-        entry_bonds_len = c.bonds.len();
+        entry_bonds = c.bonds.clone();
+        entry_members = c.members.clone();
     } else {
         ref_params(&mut c);
     }
@@ -38140,7 +38275,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.once_slot_params = []u64();
     fx_end(&mut c);
     if wrapped {
-        ref_wrapper(&mut c, m, name, body_symbol, export, count, position, claimed_alloc, claimed_panic, claimed_block, entry_state, entry_bonds_len);
+        ref_wrapper(&mut c, m, name, body_symbol, export, count, position, claimed_alloc, claimed_panic, claimed_block, entry_state, entry_bonds, entry_members);
     }
     c.hints = []u64();
     c.unused_guards = []u64();
@@ -40145,8 +40280,8 @@ fn implementation(c: &mut C, pass: u64) {
                 if attr_legacy_ahead(&mut c) {
                     reject_legacy_attr(&mut c);
                 }
-                if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
-                    fail(&mut c, "a method in an impl block takes `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic` and `$deprecated` only");
+                if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) && (ref_strict_form(&mut c) == 0) {
+                    fail(&mut c, "a method in an impl block takes `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, `$strict` and `$deprecated` only");
                 }
             }
             public := parse_visibility(&mut c);
@@ -40402,8 +40537,8 @@ fn implementation(c: &mut C, pass: u64) {
             if attr_legacy_ahead(&mut c) {
                 reject_legacy_attr(&mut c);
             }
-            if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) {
-                fail(&mut c, "a method in an impl block takes `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic` and `$deprecated` only");
+            if (fx_attr_form(&mut c) == 0) && (dep_attr_form(&mut c) == 0) && (ref_strict_form(&mut c) == 0) {
+                fail(&mut c, "a method in an impl block takes `$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, `$strict` and `$deprecated` only");
             }
         }
         before := c.funcs.len();
@@ -50953,7 +51088,7 @@ fn fx_det_runtime(s: &[u8]) -> bool {
         || same(s, "rt_pop") || same(s, "rt_pop2") || same(s, "rt_pop4") || same(s, "rt_popb")
         || same(s, "rt_pop_quiet") || same(s, "rt_pop2_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
         || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copywa") || same(s, "rt_vec_copy2") || same(s, "rt_vec_copy4") || same(s, "rt_alloc_aligned") || same(s, "rt_flat_box_aligned") || same(s, "rt_grow_aligned") || same(s, "rt_pushwka") || same(s, "rt_pushwa") || same(s, "rt_vec_insertwka") || same(s, "rt_vec_insertwa") || same(s, "rt_reserve_aligned")
-        || same(s, "rt_slice") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_aslice_into")
+        || same(s, "rt_slice") || same(s, "rt_slice_into") || same(s, "rt_slice_into_ok") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_vslice_into_ok") || same(s, "rt_aslice_into") || same(s, "rt_aslice_into_ok")
         || same(s, "rt_fill") || same(s, "rt_fill2") || same(s, "rt_fill4") || same(s, "rt_fillb") || same(s, "rt_fillw")
         || same(s, "rt_slotu") || same(s, "rt_slot2u") || same(s, "rt_slot4u") || same(s, "rt_slotbu") || same(s, "rt_atbu") || same(s, "rt_at2u") || same(s, "rt_at4u")
         || same(s, "rt_xchg") || same(s, "rt_swap")
@@ -56898,7 +57033,10 @@ fn field_step(c: &mut C, base_in: Val, ty_in: u64, via_in: u64, packed_in: u64, 
                 c.ref_assign_rty = base.ty;
             } else {
                 if ref_field_refined(&mut c, d, k) {
-                    ref_field_loan_fail(&mut c, d, k);
+                    len_ok := ref_field_len_only(&mut c, d, k) && ((kind(&mut c) == 91) || (c.ref_len_borrow_ok != 0));
+                    if !len_ok {
+                        ref_field_loan_fail(&mut c, d, k);
+                    }
                 }
             }
         }
@@ -59786,8 +59924,7 @@ fn array_view(c: &mut C, xt: u64, xty: u64, mode: u64) -> Val {
     mut args := two(xt, imm(&mut c, 0));
     args.push(imm(&mut c, array_len(&mut c, xty)));
     args.push(imm(&mut c, array_elem_bytes(&mut c, elem)));
-    args.push(imm(&mut c, array_len(&mut c, xty)));
-    slot := view_into(&mut c, "rt_aslice_into", args);
+    slot := view_into(&mut c, "rt_aslice_into_ok", args);
     return array_view_value(&mut c, slot, xt, elem, mode);
 }
 fn array_view_value(c: &mut C, slot: u64, xt: u64, elem: u64, mode: u64) -> Val {
@@ -59831,9 +59968,11 @@ fn inclusive_slice_end(c: &mut C, bound: u64) -> u64 {
 fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
     guard := index_guard(&mut c, x.t, false);
     mut lo_slot := 0;
+    mut full_lo := false;
     refuse_slice_colon(&mut c);
     if dotdot_at(&mut c) {
         lo_slot = imm(&mut c, 0);
+        full_lo = true;
     } else {
         old_nr := types::replace(&mut c.no_range, 1);
         bstart := c.pos;
@@ -59845,11 +59984,13 @@ fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
     range_sep(&mut c);
     inclusive := eat(&mut c, "=");
     mut hi_slot := 0;
+    mut full_hi := false;
     if is(&mut c, "]") {
         if inclusive {
             fail(&mut c, "inclusive slice range `..=` needs an upper bound");
         }
         hi_slot = imm(&mut c, array_len(&mut c, x.ty));
+        full_hi = true;
     } else {
         bstart := c.pos;
         mut hi := expr(&mut c, 0);
@@ -59878,8 +60019,13 @@ fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
     mut args := two(x.t, lo.t);
     args.push(hi.t);
     args.push(imm(&mut c, array_elem_bytes(&mut c, elem)));
-    args.push(imm(&mut c, array_len(&mut c, x.ty)));
-    slot := view_into(&mut c, "rt_aslice_into", args);
+    mut slot := 0;
+    if full_lo && full_hi {
+        slot = view_into(&mut c, "rt_aslice_into_ok", args);
+    } else {
+        args.push(imm(&mut c, array_len(&mut c, x.ty)));
+        slot = view_into(&mut c, "rt_aslice_into", args);
+    }
     return array_view_value(&mut c, slot, x.t, elem, mode);
 }
 // A `&T`/`&mut T` argument or initializer whose referent is an array, where `&[T]`/`&mut [T]` (or a
@@ -82619,8 +82765,7 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
         mut args := two(address, imm(&mut c, 0));
         args.push(len_v.t);
         args.push(imm(&mut c, stride));
-        args.push(len_v.t);
-        slot := view_into(&mut c, "rt_aslice_into", args);
+        slot := view_into(&mut c, "rt_aslice_into_ok", args);
         release_temporary(&mut c, word);
         own(&mut c, slot, rty);
         holder := place_of(&mut c, slot);
@@ -85690,11 +85835,20 @@ fn reference_borrow(c: &mut C, write: u64, expected: u64) -> Val {
         }
     }
     mut v := val(0, 0);
+    mut allow_len_slice: u64 = 0;
+    if (write != 0) && (expected != NO_TYPE) && (expected != 0) && is_type_id(expected) {
+        ek2 := ty_kind(&mut c, expected);
+        if (ek2 == 27) || (ek2 == 5) {
+            allow_len_slice = 1;
+        }
+    }
+    old_len_ok := types::replace(&mut c.ref_len_borrow_ok, allow_len_slice);
     if through_view != 0 {
         v = primary(&mut c, NO_TYPE);
     } else {
         v = place(&mut c, write, 1);
     }
+    c.ref_len_borrow_ok = old_len_ok;
     // `&mut cs[i].data`, `&grid[y][x]`: the rest of the accessor chain is borrowed too.
     stop := borrow_chain_end(&mut c, c.pos);
     if stop != c.pos {
@@ -88559,6 +88713,21 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         }
         return call(&mut c, m, first);
     }
+    if (c.in_field_pred != 0) && same(first, "self") && (kind(&mut c) == 46) && (kind_at(&mut c, c.pos + 1) == 1) {
+        advance(&mut c);
+        sf := ident(&mut c);
+        sl := find_local(&mut c, sf);
+        if sl != 0 {
+            mark_local_used(&mut c, sl - 1);
+            sid := local_id(&mut c, sl - 1);
+            sty := local_ty(&mut c, sl - 1);
+            if kind(&mut c) != 46 {
+                observe(&mut c, sid);
+            }
+            sv := field_path(&mut c, sid, sty, 0);
+            return val(signed_word(&mut c, sv.t, sv.ty), sv.ty);
+        }
+    }
     mut l := find_local(&mut c, first);
     if (l != 0) && (c.narrowed.len() != 0) {
         origin := narrowed_origin(&mut c, l);
@@ -89682,9 +89851,11 @@ fn vector_slice(c: &mut C, x: Val, input: u64, access: u64) -> Val {
     }
     guard := index_guard(&mut c, xt, ty_kind(&mut c, xty) == 27);
     mut start := 0;
+    mut full_lo := false;
     refuse_slice_colon(&mut c);
     if dotdot_at(&mut c) {
         start = imm(&mut c, 0);
+        full_lo = true;
     } else {
         old_nr := types::replace(&mut c.no_range, 1);
         bstart := c.pos;
@@ -89696,11 +89867,13 @@ fn vector_slice(c: &mut C, x: Val, input: u64, access: u64) -> Val {
     range_sep(&mut c);
     inclusive := eat(&mut c, "=");
     mut end := 0;
+    mut full_hi := false;
     if is(&mut c, "]") {
         if inclusive {
             fail(&mut c, "inclusive slice range `..=` needs an upper bound");
         }
         end = apply(&mut c, "rt_len", one(xt));
+        full_hi = true;
     } else {
         bstart := c.pos;
         mut bound := expr(&mut c, 0);
@@ -89712,10 +89885,13 @@ fn vector_slice(c: &mut C, x: Val, input: u64, access: u64) -> Val {
     }
     expect(&mut c, "]");
     index_guard_end(&mut c, guard);
-    return slice_between(&mut c, xt, elem, start, end, write);
+    return slice_between_mode(&mut c, xt, elem, start, end, write, full_lo && full_hi);
 }
 // The typed slice of `xt`'s elements `start..end`, borrowing them (exclusively when `write`).
 fn slice_between(c: &mut C, xt: u64, elem: u64, start: u64, end: u64, write: bool) -> Val {
+    return slice_between_mode(&mut c, xt, elem, start, end, write, false);
+}
+fn slice_between_mode(c: &mut C, xt: u64, elem: u64, start: u64, end: u64, write: bool, unchecked: bool) -> Val {
     mut width := 8;
     if byte_elem(&mut c, elem) {
         width = 1;
@@ -89728,7 +89904,8 @@ fn slice_between(c: &mut C, xt: u64, elem: u64, start: u64, end: u64, write: boo
     mut args := two(xt, start);
     args.push(end);
     args.push(imm(&mut c, width));
-    result := view_into(&mut c, "rt_vslice_into", args);
+    slicer := if unchecked { "rt_vslice_into_ok" } else { "rt_vslice_into" };
+    result := view_into(&mut c, slicer.bytes(), args);
     sty := intern_full(&mut c, 27, elem, write.u64(), []u64());
     own(&mut c, result, sty);
     view_bonds(&mut c, result, xt, write.u64(), false);
@@ -90033,6 +90210,12 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
     }
     mut len := name.clone();
     push_bytes(&mut len, ".len");
+    if contains_text(name, ".") {
+        pv_field_facts(&mut c, len, &mut facts);
+    }
+    if contains_text(term, ".") {
+        pv_field_facts(&mut c, term, &mut facts);
+    }
     if !pv_implies_c(&mut c, &facts, 0, term, len, 0 - off) {
         return false;
     }
@@ -90047,6 +90230,11 @@ fn pv_vd_term(t: &[u8]) -> []u8 {
 fn pv_index_interval(c: &mut C, name: &[u8], lo: u64, hi: u64) -> bool {
     mut facts := []Atom();
     pv_ir_read(&mut c, &mut facts);
+    if contains_text(name, ".") {
+        mut flen := copy_bytes(name);
+        push_bytes(&mut flen, ".len");
+        pv_field_facts(&mut c, flen, &mut facts);
+    }
     top := pv_index_max(&mut c, &facts, lo, hi);
     if top < 0 {
         return false;
@@ -90584,11 +90772,13 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
     view_bonds(&mut c, slot, x.t, write, false);
     release_temporary(&mut c, input);
     mut start := 0;
+    mut full_lo := false;
     mut view_lo := 0;
     mut view_hi := 0;
     refuse_slice_colon(&mut c);
     if dotdot_at(&mut c) {
         start = imm(&mut c, 0);
+        full_lo = true;
     } else {
         old_nr := types::replace(&mut c.no_range, 1);
         bstart := c.pos;
@@ -90612,11 +90802,13 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
     if eat_dotdot(&mut c) {
         inclusive := eat(&mut c, "=");
         mut end := 0;
+        mut full_hi := false;
         if is(&mut c, "]") {
             if inclusive {
                 fail(&mut c, "inclusive slice range `..=` needs an upper bound");
             }
             end = apply(&mut c, "rt_len", one(slot));
+            full_hi = true;
         } else {
             bstart := c.pos;
             mut bound := expr(&mut c, 0);
@@ -90634,10 +90826,12 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         args.push(end);
         // `s[a..b]` on text (`&str` or `string`) is a `&str`, and traps when either end splits a
         // character. A byte range is `s.bytes()[a..b]`.
-        mut slicer := "rt_slice_into";
+        mut slicer := if full_lo && full_hi { "rt_slice_into_ok" } else { "rt_slice_into" };
         mut rvty := vty;
         if (c.raw == 0) && (is_str(&mut c, x.ty) || (ty_kind(&mut c, x.ty) == 4)) {
-            slicer = "rt_str_slice_into";
+            if !(full_lo && full_hi) {
+                slicer = "rt_str_slice_into";
+            }
             rvty = str_type(&mut c, 0, []u64());
         }
         result := view_into(&mut c, slicer.bytes(), args);
@@ -94983,6 +95177,230 @@ fn index_assignment(c: &mut C) {
     c.pv_element = old_element;
     return;
 }
+// Coupled multi-field update: `s.{ lo = 10, hi = 20 };` (or `a.b.{ ... };`).
+fn joint_field_update_ahead(c: &mut C) -> bool {
+    if kind(&mut c) != 1 {
+        return false;
+    }
+    mut e := c.pos + 1;
+    while (kind_at(&mut c, e) == 46) && (kind_at(&mut c, e + 1) == 1) {
+        e = e + 2;
+    }
+    return (kind_at(&mut c, e) == 46) && (kind_at(&mut c, e + 1) == 123);
+}
+fn joint_field_update(c: &mut C) {
+    stmt_start := c.pos;
+    name := ident(&mut c);
+    l := find_local(&mut c, name);
+    if l == 0 {
+        fail(&mut c, "undefined binding in joint field update");
+    }
+    mark_local_used(&mut c, l - 1);
+    mark_local_mutated(&mut c, l - 1);
+    id := local_id(&mut c, l - 1);
+    lty := local_ty(&mut c, l - 1);
+    mut root_path := name.clone();
+    mut cur_slot := id;
+    mut cur_ty := lty;
+    mut through_ref := false;
+    if ty_kind(&mut c, cur_ty) == 7 {
+        if ty_mode(&mut c, cur_ty) == 0 {
+            fail(&mut c, "joint field update requires a mutable binding or `&mut` reference");
+        }
+        through_ref = true;
+    } else if c.locals[l - 1].mutable == 0 {
+        fail(&mut c, "joint field update requires `mut`");
+    }
+    while (kind(&mut c) == 46) && (kind_at(&mut c, c.pos + 1) == 1) {
+        advance(&mut c);
+        step_at := c.pos;
+        step_name := ident(&mut c);
+        root_path.push(46);
+        push_bytes(&mut root_path, step_name);
+        a := field_step(&mut c, val(cur_slot, cur_ty), cur_ty, 0, 0, 0, step_name, step_at, 2, false);
+        cur_slot = a.t;
+        cur_ty = a.ty;
+        through_ref = true;
+    }
+    expect(&mut c, ".");
+    expect(&mut c, "{");
+    base_slot := cur_slot;
+    mut rty := cur_ty;
+    if ty_kind(&mut c, rty) == 7 {
+        if ty_mode(&mut c, rty) == 0 {
+            fail(&mut c, "joint field update requires `&mut`");
+        }
+        rty = ty_arg(&mut c, rty);
+    }
+    rty = base_type(&mut c, rty);
+    if ty_kind(&mut c, rty) != 8 {
+        fail(&mut c, "joint field update requires a struct value");
+    }
+    d := ty_arg(&mut c, rty);
+    if (d >= c.decls.len()) || (c.decls[d].is_enum != 0) || (c.decls[d].c_layout != 0) {
+        fail(&mut c, "joint field update requires a Grail struct");
+    }
+    mut upd_k := []u64();
+    mut upd_slot := []u64();
+    mut upd_ty := []u64();
+    mut upd_term := [][]u8();
+    mut upd_pos := []u64();
+    mut upd_name := [][]u8();
+    while !eat(&mut c, "}") {
+        fat := c.pos;
+        fname := ident(&mut c);
+        fi := field_index(&mut c, d, fname);
+        if fi == 0 {
+            mut msg := copy_bytes("unknown field `");
+            push_bytes(&mut msg, fname);
+            push_bytes(&mut msg, "` on `");
+            push_bytes(&mut msg, c.decls[d].name);
+            push_bytes(&mut msg, "`");
+            fail_at(&mut c, fat, msg);
+        }
+        fk := fi - 1;
+        for prev in upd_k.len() {
+            if upd_k[prev] == fk {
+                fail_at(&mut c, fat, "duplicate field in joint field update");
+            }
+        }
+        expect(&mut c, "=");
+        fty := field_type(&mut c, rty, fk);
+        vstart := c.pos;
+        mut v := expr_expected(&mut c, 0, fty);
+        vend := c.pos;
+        v = adopt_value(&mut c, v, vstart, vend, fty);
+        require_type(&mut c, v.ty, fty);
+        rterm := pv_span_term(&mut c, vstart, vend);
+        upd_k.push(fk);
+        upd_slot.push(v.t);
+        upd_ty.push(fty);
+        upd_term.push(rterm);
+        upd_pos.push(vstart);
+        upd_name.push(fname);
+        if !eat(&mut c, ",") {
+            expect(&mut c, "}");
+            break;
+        }
+    }
+    expect(&mut c, ";");
+    if upd_k.len() == 0 {
+        fail_at(&mut c, stmt_start, "joint field update must assign at least one field");
+    }
+    mut base_rec := base_slot;
+    if through_ref {
+        base_rec = ref_load(&mut c, base_slot, rty);
+    }
+    for ui in upd_k.len() {
+        ref_field(&mut c, d, upd_k[ui], upd_slot[ui], upd_term[ui], upd_pos[ui]);
+    }
+    fcount := c.decls[d].count;
+    for j in fcount {
+        if !ref_pred_cross(&mut c, d, j) {
+            continue;
+        }
+        mut touches := false;
+        for ui in upd_k.len() {
+            if ref_pred_reads(&mut c, d, j, upd_k[ui]) {
+                touches = true;
+                break;
+            }
+        }
+        if !touches {
+            continue;
+        }
+        fs := ref_pred_fields(&mut c, d, j);
+        mut by_slot := []u64();
+        mut by_term := [][]u8();
+        for _ in fcount {
+            by_slot.push(0);
+            by_term.push([]u8());
+        }
+        for q in fs.len() {
+            m := fs[q];
+            mut found_u := NO_TYPE;
+            for ui in upd_k.len() {
+                if upd_k[ui] == m {
+                    found_u = ui;
+                    break;
+                }
+            }
+            if found_u != NO_TYPE {
+                by_slot[m] = upd_slot[found_u];
+                by_term[m] = upd_term[found_u].clone();
+            } else {
+                by_slot[m] = field_load(&mut c, base_rec, rty, m, 0);
+                mut mpath := root_path.clone();
+                mpath.push(46);
+                push_bytes(&mut mpath, c.fields[c.decls[d].first + m].name);
+                by_term[m] = mpath;
+            }
+        }
+        ref_field_cross(&mut c, d, j, rty, &by_slot, &by_term, stmt_start, "the facts at this joint field update do not settle the struct predicate");
+    }
+    if c.raw == 0 {
+        if through_ref {
+            require_write(&mut c, cur_slot);
+        } else {
+            pl := place_of(&mut c, id);
+            if (pl != 0) && !ownership::can_cleanup(&c.check, pl) {
+                pointer_conflict(&mut c, pl, "assign to", 0);
+                borrow_context(&mut c, pl, "assign to");
+                fail(&mut c, "assignment conflicts with live borrow");
+            }
+        }
+    }
+    root_place := place_of(&mut c, base_slot);
+    for ui in upd_k.len() {
+        fk := upd_k[ui];
+        fty := upd_ty[ui];
+        vslot := upd_slot[ui];
+        if c.raw == 0 {
+            src_pl := place_of(&mut c, vslot);
+            dst_pl := member_place(&mut c, root_place, fk, fty);
+            check_writeback(&mut c, dst_pl, fty, src_pl);
+            require_handled(&mut c, fty, dst_pl, base_slot);
+            storage_bonds(&mut c, src_pl, dst_pl);
+            move_out(&mut c, val(vslot, fty));
+        }
+        faddr := field_load(&mut c, base_rec, rty, fk, 1);
+        if needs_drop(&mut c, fty) {
+            old_fv := field_load(&mut c, base_rec, rty, fk, 0);
+            drop_slot_typed(&mut c, old_fv, fty);
+        }
+        ref_store(&mut c, faddr, fty, vslot);
+    }
+    if c.pv_on != 0 {
+        for ui in upd_k.len() {
+            mut fpath := root_path.clone();
+            fpath.push(46);
+            push_bytes(&mut fpath, upd_name[ui]);
+            pv_ir_wrote(&mut c, fpath);
+        }
+        for ui in upd_k.len() {
+            rt := &upd_term[ui];
+            if rt.len() != 0 {
+                mut mentions_upd := false;
+                for uj in upd_k.len() {
+                    mut upath := root_path.clone();
+                    upath.push(46);
+                    push_bytes(&mut upath, upd_name[uj]);
+                    if pv_mentions(rt, upath) {
+                        mentions_upd = true;
+                        break;
+                    }
+                }
+                if !mentions_upd {
+                    mut fpath := root_path.clone();
+                    fpath.push(46);
+                    push_bytes(&mut fpath, upd_name[ui]);
+                    pv_add(&mut c.pv_facts, 2, fpath, rt, 0);
+                }
+            }
+        }
+    }
+    return;
+}
 fn assignment_ahead(c: &mut C) -> bool {
     if kind(&mut c) != 1 {
         return false;
@@ -98467,6 +98885,10 @@ fn statement_body(c: &mut C) {
         }
         return;
     }
+    if joint_field_update_ahead(&mut c) {
+        joint_field_update(&mut c);
+        return;
+    }
     if assignment_ahead(&mut c) {
         assign_start := c.pos;
         name := ident(&mut c);
@@ -101209,7 +101631,7 @@ pub fn source_digest(data: &[u8]) -> []u8 {
 // witnesses) beside its declared claims; the module facts record is gone (runtime.facts keeps it).
 // Version 28: execution bit 128 records an explicit panic on this stack even
 // when the owner that would be abandoned lives in a different module.
-const IFACE_VERSION: u64 = 30;
+const IFACE_VERSION: u64 = 31;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -103251,6 +103673,13 @@ fn iface_items(c: &mut C, m: &[u8]) -> []IItem {
     mut impl_names := [][]u8();
     for i in c.implementations.len() {
         if same(c.implementations[i].module, m) {
+            ity := c.implementations[i].ty;
+            if ty_kind(&mut c, ity) == 8 {
+                local_d := ty_arg(&mut c, ity);
+                if (local_d < c.decls.len()) && starts_with(c.decls[local_d].module, ".local_") {
+                    continue;
+                }
+            }
             impls.push(i);
             contract := c.implementations[i].contract;
             mut key := c.interfaces[contract - 1].module.clone();
@@ -103858,7 +104287,8 @@ fn fx_summary_unknown() -> FxSummary {
         det: DET_CALL,
         alloc_via: []u8(),
         panic_via: []u8(),
-        block_via: []u8()
+        block_via: []u8(),
+        once_mask: 0
     };
 }
 // The upper bound a declared set of caps promises: an effect the cap excludes is clear, anything
@@ -103882,7 +104312,8 @@ fn fx_summary_bound(caps: u64, status: u64) -> FxSummary {
         det: det,
         alloc_via: []u8(),
         panic_via: []u8(),
-        block_via: []u8()
+        block_via: []u8(),
+        once_mask: 0
     };
 }
 // One declaration's computed effect summary, the row an interface publishes beside it. A body
@@ -103975,7 +104406,8 @@ fn fx_summary_at(c: &mut C, kk: u64) -> FxSummary {
         det: det,
         alloc_via: av,
         panic_via: pv,
-        block_via: bv
+        block_via: bv,
+        once_mask: once_solved_mask(&c, c.fx_syms[kk])
     };
 }
 // The computed summary block of one function record: status, fact bits, host mask, execution
@@ -103992,6 +104424,7 @@ fn fx_summary_encode(s: &FxSummary) -> []u8 {
     iface_ws(&mut out, s.alloc_via);
     iface_ws(&mut out, s.panic_via);
     iface_ws(&mut out, s.block_via);
+    iface_wv(&mut out, s.once_mask);
     return out;
 }
 fn fx_summary_decode(bytes: &[u8], path: &[u8]) -> FxSummary {
@@ -104015,6 +104448,7 @@ fn fx_summary_decode(bytes: &[u8], path: &[u8]) -> FxSummary {
     av := iface_rs(&mut sp);
     pv := iface_rs(&mut sp);
     bv := iface_rs(&mut sp);
+    once_mask := iface_rv(&mut sp);
     if sp.at != sp.stop {
         iface_bad(&mut sp, "carries trailing bytes in its computed effects block");
     }
@@ -104030,7 +104464,8 @@ fn fx_summary_decode(bytes: &[u8], path: &[u8]) -> FxSummary {
         det: det,
         alloc_via: av,
         panic_via: pv,
-        block_via: bv
+        block_via: bv,
+        once_mask: once_mask
     };
 }
 // The cap promised by an effect bit list, for a diagnostic naming the broken promise.
@@ -104986,6 +105421,10 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         if (summary.execution & EXEC_AFFINE) != 0 {
             push_bytes(&mut p.rtext, " holds-affine-across-suspension");
         }
+        if summary.once_mask != 0 {
+            push_bytes(&mut p.rtext, " once-mask ");
+            decimal(&mut p.rtext, summary.once_mask);
+        }
         if body.len() != 0 {
             iface_rt_indent(&mut p, indent);
             push_bytes(&mut p.rtext, "body");
@@ -105224,6 +105663,10 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
                 tb = fx_sym(&mut c, summary.block_via);
             }
             c.fx_block_thru[kk] = tb;
+        }
+        if summary.once_mask != 0 {
+            c.once_iface_sym.push(sk.clone());
+            c.once_iface_mask.push(summary.once_mask);
         }
     }
     return;
@@ -108787,6 +109230,8 @@ pub fn main() -> u64 {
         receiver_lo: 0,
         receiver_hi: 0,
         in_predicate: 0,
+        in_field_pred: 0,
+        ref_len_borrow_ok: 0,
         call_self_hint: NO_TYPE,
         method_targs_at: 0,
         positional: 0,
