@@ -10,6 +10,8 @@ import { command, compileProgram as compileElf, execute, root } from './native.m
 import { compileProgram, headers, inspectImage, inspectObject, inspectRelocations, inspectUnwind, kernel32, linked, rawSection, runtimeImports, windowsAarch64, windowsTarget } from './windows.mjs';
 
 const elfTarget = 'x86_64';
+// The library, as the native corpus and `grail build` find it.
+const moduleRoot = ['--module-root', join(root, 'lib')];
 
 // Win32 entry points that take an ANSI path, an ANSI command line or an ANSI environment block.
 // The platform layer converts UTF-8 to UTF-16 at the FFI boundary instead, so none of these may
@@ -101,6 +103,7 @@ export async function check(compiler) {
     const built = compileProgram(compiler, inputs, directory, {
       name: test.name,
       shims: test.shim ? [test.shim[windowsTarget]] : [],
+      extra: [...moduleRoot, ...(test.flags ?? [])],
     });
     const assembly = readFileSync(built.assembly, 'utf8');
 
@@ -386,7 +389,7 @@ export async function check(compiler) {
       writeFileSync(source, test.source);
     }
     // The library modules the case names go with it, as they do for the Windows build above.
-    const elf = compileElf(compiler, [source, ...(test.libs ?? []).map(library => join(root, library))], directory, { target: elfTarget, name: test.name });
+    const elf = compileElf(compiler, [source, ...(test.libs ?? []).map(library => join(root, library))], directory, { target: elfTarget, name: test.name, extra: [...moduleRoot, ...(test.flags ?? [])] });
     const run = execute(elf, test.args ?? [], elfTarget, { cwd: directory, env: { ...process.env, ...(test.env ?? {}) } });
     assert.equal(run.status, test.status ?? 0, `${test.name}: linux exit ${run.status}: ${run.stderr}`);
     assert.equal(run.stdout.toString(), test.stdout, `${test.name}: linux stdout`);
