@@ -2090,6 +2090,106 @@ fn main() {
   };
 }
 
+
+function genPhase5CtfeLocalItemsLoopBorrow(rng, multiMod) {
+  const k1 = rng.int(1, 25);
+  const k2 = rng.int(1, 25);
+  const k3 = rng.int(1, 25);
+  const helper = `module helper;
+
+$copy
+pub struct Pt { pub x: f64, pub y: f32 }
+
+fn mk_arr() -> [3]u64 { [10, 20, 30] }
+fn mk_pt() -> Pt { Pt { x: 2.5, y: 1.25f32 } }
+fn mk_vec() -> []u64 {
+    mut v := []u64();
+    for i in 4 { v.push(i * i); }
+    v
+}
+
+pub static CARR: [3]u64 = mk_arr();
+pub static CPT: Pt = mk_pt();
+pub static SVEC: []u64 = mk_vec();
+pub static SF64: f64 = 4.5 + 1.5;
+
+$copy
+pub struct View<a> { pub s: &a str }
+
+pub fn best_match(xs: &[u64]) -> (&u64)? {
+    mut best: (&u64)? = None;
+    for x in xs {
+        match best {
+            Some(b) => { if x.* > b.* { best = Some(x); } },
+            None => { best = Some(x); },
+        }
+    }
+    best
+}
+
+pub fn longest_view<a>(xs: &a [&a str]) -> View<a>? {
+    mut best: View<a>? = None;
+    for s in xs {
+        v := View { s: s.* };
+        if Some(b) := best {
+            if v.s.len() > b.s.len() { best = Some(v); }
+        } else {
+            best = Some(v);
+        }
+    }
+    best
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use ops;
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+interface Meter { fn inc(&mut self) -> u64; }
+struct M { n: u64 }
+impl Meter for M { fn inc(&mut self) -> u64 { self.n += 1; self.n } }
+
+fn main() {
+    const LK: u64 = ${k1};
+    const LA: [2]u64 = [1, 2];
+    type Pair = (u64, u64);
+    $copy struct LocalPt { a: u64, b: u64 }
+    enum LTag: u8 { A = 1, B = 2 }
+    fn add_twice<T: ops::Add<Output = T>>(a: &T, b: &T) -> T {
+        first := a.* + b.*;
+        first + b.*
+    }
+    lp := LocalPt { a: LK, b: ${k2} };
+    pr: Pair = (lp.a, lp.b);
+    t2 := add_twice(&pr.0, &pr.1) + LA[1];
+    bv := {
+        const LK: u64 = ${k3};
+        struct Inner { v: u64 }
+        Inner { v: LK }.v
+    };
+
+    nums: []u64 = [${k1}, ${k2} + 50, ${k3}];
+    bm := ${p}best_match(&nums[..]).expect("bm").*;
+    words: []&str = ["hi", "longest_word", "mid"];
+    lw := ${p}longest_view(&words[..]).expect("lw").s;
+
+    x := ${k3}u64;
+    b1: Box<&u64> = Box::new(&x);
+    b2: Box<(&u64)?> = Box::new(Some(&x));
+    mut m := M { n: ${k1} };
+    mut b3: Box<&mut dyn Meter> = Box::new(&mut m);
+    v1 := b1.*.*;
+    v2 := b2.*.expect("v2").*;
+    v3 := b3.*.inc();
+
+    println(f"{${p}CARR[1]}:{${p}CPT.x},{${p}CPT.y}:{${p}SVEC[3]}:{${p}SF64}:{t2}:{bv}:{LTag::B.u8()}:{bm}:{lw}:{v1},{v2},{v3}");
+}
+`;
+  return {
+    family: 'phase5_ctfe_local_items_loop_borrow',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -2116,6 +2216,7 @@ const VALID_GENERATORS = [
   genPhase5ElidedViewParamBounds,
   genPhase5FixedArraysValGenerics,
   genPhase5RangesUIndexLinVecBox,
+  genPhase5CtfeLocalItemsLoopBorrow,
 ];
 
 function generateValid(seed, index) {
@@ -2197,7 +2298,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'effect') {
-    const variant = rng.int(0, 6);
+    const variant = rng.int(0, 7);
+    if (variant === 7) {
+      return { cls, kind: 'must_use_local_linear_struct', files: { 'main.grl': `fn main() { $linear struct LocalTok { id: u64 } t := LocalTok { id: ${k} }; _ := t.id; }\n` } };
+    }
     if (variant === 6) {
       return { cls, kind: 'must_use_linvec_sneak_mut_push', files: { 'main.grl': `$linear struct Tok { id: u64 }\nfn sneak(v: &mut []Tok) { v.push(Tok { id: ${k} }); }\nfn main() { mut v := []Tok(); sneak(&mut v); }\n` } };
     }
@@ -2220,7 +2324,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'borrow') {
-    const variant = rng.int(0, 9);
+    const variant = rng.int(0, 10);
+    if (variant === 10) {
+      return { cls, kind: 'borrow_loop_best_local_escape', files: { 'main.grl': `fn bad(xs: &[u64]) -> (&u64)? { mut best: (&u64)? = None; for x in xs { tmp := x.* + ${k}; best = Some(&tmp); } best }\nfn main() { xs: []u64 = [1, 2]; _ := bad(&xs[..]); }\n` } };
+    }
     if (variant === 9) {
       return { cls, kind: 'borrow_elided_view_escape', files: { 'main.grl': `$copy struct View<a> { text: &a str }\nfn bad(v: View) -> View { _ := v; s := "tmp_${k}".to_string(); View { text: &s[..] } }\nfn main() { _ := bad(View { text: "ok" }); }\n` } };
     }
