@@ -6,9 +6,9 @@ Grail measures language completeness by compiling and running feature-pair compo
 through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Rule 7 and
 [Design Completion Plan](design/design-completion.md) Gate 1).
 
-- **Recorded baseline:** **1675 / 1684 (99.5%)** cells passing
+- **Recorded baseline:** **1684 / 1684 (100.0%)** cells passing
 - **Compiler crashes / ICEs:** **0** (distinct causes: [object Object])
-- **Remaining planned cells:** 9
+- **Remaining planned cells:** 0
 
 ## Summary by Table
 
@@ -19,7 +19,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 | `t03_conversions_x_positions` | Automatic Conversions x Positions | Phase 1 | Rule 2 / Rule 7 | 170/170 | 0 | 0 | 100.0% |
 | `t04_captures_x_nesting_x_consumers` | Captures x Nesting x Consumers | Phase 6 | Rule 6 | 76/76 | 0 | 0 | 100.0% |
 | `t05_effects_x_call_routes` | Checked Effects x Call Routes | Phase 4 | Rule 4 | 74/74 | 0 | 0 | 100.0% |
-| `t06_contracts_x_call_routes` | Contracts x Call Routes | Phase 7 | Rule 11 | 28/37 | 9 | 0 | 75.7% |
+| `t06_contracts_x_call_routes` | Contracts x Call Routes | Phase 7 | Rule 11 | 37/37 | 0 | 0 | 100.0% |
 | `t07_generics_x_ops_bounds_dyn` | Generics x Operators, Bounds & dyn | Phase 4 | Rule 7 | 212/212 | 0 | 0 | 100.0% |
 | `t08_containers_x_elements` | Containers x Element Kinds | Phase 5 | Rule 7 | 92/92 | 0 | 0 | 100.0% |
 | `t09_borrows_x_contexts` | Borrows x Contexts | Phase 5 | Rule 1 | 206/206 | 0 | 0 | 100.0% |
@@ -36,7 +36,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 - **`t03_conversions_x_positions`**: **170/170 (100% complete)**
 - **`t04_captures_x_nesting_x_consumers`**: **76/76 (100% complete)**
 - **`t05_effects_x_call_routes`**: **74/74 (100% complete)**
-- **`t06_contracts_x_call_routes`** (28/37, 9 remaining): `strict_impl_method`, `struct_len_predicate_allows_elem_write`, `battery_pv_arr256`, `battery_pv_byteidx`, `battery_pv_grid`, `battery_pv_half`, `battery_pv_half0`, `battery_pv_isempty`, … (+1 more)
+- **`t06_contracts_x_call_routes`**: **37/37 (100% complete)**
 - **`t07_generics_x_ops_bounds_dyn`**: **212/212 (100% complete)**
 - **`t08_containers_x_elements`**: **92/92 (100% complete)**
 - **`t09_borrows_x_contexts`**: **206/206 (100% complete)**
