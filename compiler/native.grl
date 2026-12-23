@@ -342,6 +342,13 @@ struct Interface {
     assoc_bounds: [][]u64,
     // `interface B: A + C`: interfaces every implementation of this one also implements.
     supers: []u64,
+    // Capability bounds required by super-bounds (e.g. `interface Num: Copy + ...`).
+    super_bounds: u64,
+    // Associated-type equalities on super-interfaces (`Add<Output = Self>`): pairs (mode, fixed_ty).
+    super_eqs: []u64,
+    // S18 associated constants (`const ZERO: Self;`), parallel names and types.
+    const_names: [][]u8,
+    const_types: []u64,
     // `interface Add<Rhs = Self>`: the interface's own type parameters, type parameters 1.. of
     // every method (after Self), and each one's default (a type that may name Self), or NO_TYPE.
     params: [][]u8,
@@ -360,6 +367,11 @@ struct Implementation {
     // `type Item = u64;`: the associated types it gives, by name.
     assoc_names: [][]u8,
     assoc_types: []u64,
+    // S18 associated constants (`const ZERO: u64 = 0;`), parallel arrays.
+    const_names: [][]u8,
+    const_types: []u64,
+    const_values: []u64,
+    const_texts: [][]u8,
     // `impl ops::Mul<f32> for Vec3`: the interface's type arguments, defaults filled in.
     args: []u64
 }
@@ -1093,6 +1105,7 @@ struct C {
     // each NO_TYPE when not known yet.
     hint_params: []u64,
     hint_ret: u64,
+    hint_env_regs: []u64,
     // Whether closure_hint set a hint at all. Not a "is there a type" flag: every element of the
     // hint says NO_TYPE itself; this says whether a hint was given, which a hint that fixes nothing
     // does not tell apart from no hint.
@@ -19557,6 +19570,14 @@ const FX_CAP_DETERMINISTIC: u64 = 32;
 // and bits 8.. carry the default FX_CAP_* bitmask.
 const EFFECT_PARAM_BIT: u64 = 64;
 const COPY_BOUND_BIT: u64 = 256;
+fn all_super_bounds(c: &mut C, id: u64) -> u64 {
+    mut b := c.interfaces[id - 1].super_bounds;
+    supers := all_supers(&mut c, id);
+    for i in supers.len() {
+        b = b | c.interfaces[supers[i] - 1].super_bounds;
+    }
+    return b;
+}
 fn tparam_is_copy(c: &mut C, t: u64) -> bool {
     if (t == 0) || (t == NO_TYPE) || !is_type_id(t) {
         return false;
@@ -19565,7 +19586,21 @@ fn tparam_is_copy(c: &mut C, t: u64) -> bool {
         return false;
     }
     m := ty_mode(&mut c, t);
-    return ((m & (4 + EFFECT_PARAM_BIT)) == 0) && ((m & COPY_BOUND_BIT) != 0);
+    if ((m & (4 + EFFECT_PARAM_BIT)) == 0) && ((m & COPY_BOUND_BIT) != 0) {
+        return true;
+    }
+    if (m & (4 + EFFECT_PARAM_BIT)) != 0 {
+        return false;
+    }
+    proofs := type_args(&mut c, t);
+    for i in proofs.len() {
+        if ty_kind(&mut c, proofs[i]) == 15 {
+            if (all_super_bounds(&mut c, ty_arg(&mut c, proofs[i])) & COPY_BOUND_BIT) != 0 {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 fn spec_is_copy(c: &mut C, ty: u64) -> bool {
     if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
@@ -22198,6 +22233,10 @@ fn ensure_interface(c: &mut C, module: []u8, name: []u8) -> u64 {
                 assoc: [][]u8(),
                 assoc_bounds: [][]u64(),
                 supers: []u64(),
+                super_bounds: 0,
+                super_eqs: []u64(),
+                const_names: [][]u8(),
+                const_types: []u64(),
                 params: [][]u8(),
                 param_defaults: []u64(),
                 ref_file: c.file + 1,
@@ -23235,6 +23274,11 @@ fn lifetime_parameters(c: &mut C) {
                                 }
                             }
                             requirements.push(id);
+                            sb := all_super_bounds(&mut c, id);
+                            if ((sb & COPY_BOUND_BIT) != 0) && ((bounds & 32) != 0) {
+                                fail(&mut c, "a `$linear` type parameter cannot implement a `Copy` interface");
+                            }
+                            bounds = bounds | sb;
                             // `Source<Item = u64>`: the bound fixes associated types.
                             if eat(&mut c, "<") {
                                 while true {
@@ -24293,12 +24337,35 @@ fn project_args(c: &mut C, base: u64, mode: u64, args: []u64, given: u64) -> u64
             return fixed[mode % 1024];
         }
     }
-    // A bound of the current signature may fix it (`I: Iterator<Item = u64>`).
+    // A bound of the current signature may fix it (`I: Iterator<Item = u64>`),
+    // or a super-interface equality on one of its bounds (`interface Num: Add<Output = Self>`).
     if k == 9 {
         param := ty_arg(&mut c, b);
         for e in c.assoc_eqs.len() / 3 {
             if (c.assoc_eqs[3 * e] == param) && (c.assoc_eqs[3 * e + 1] == mode) {
                 return c.assoc_eqs[3 * e + 2];
+            }
+        }
+        proofs := type_args(&mut c, b);
+        self_map := []u64[b];
+        for pi in proofs.len() {
+            if ty_kind(&mut c, proofs[pi]) == 15 {
+                pid := ty_arg(&mut c, proofs[pi]);
+                eqs := copy_numbers(&c.interfaces[pid - 1].super_eqs);
+                for e in eqs.len() / 2 {
+                    if eqs[2 * e] == mode {
+                        return bind_types(&mut c, eqs[2 * e + 1], &self_map);
+                    }
+                }
+                sups := all_supers(&mut c, pid);
+                for si in sups.len() {
+                    seqs := copy_numbers(&c.interfaces[sups[si] - 1].super_eqs);
+                    for e in seqs.len() / 2 {
+                        if seqs[2 * e] == mode {
+                            return bind_types(&mut c, seqs[2 * e + 1], &self_map);
+                        }
+                    }
+                }
             }
         }
     }
@@ -26857,8 +26924,25 @@ fn result_role_expr(c: &mut C, is_ok: bool, expected: u64) -> Val {
     lo := if is_ok { 0 } else { s };
     hi := if is_ok { s } else { args.len() };
     mut inner_hint := NO_TYPE;
+    mut single_side := false;
     if hi - lo == 1 {
         inner_hint = args[lo];
+        single_side = true;
+    } else if (hi > lo) && is(&mut c, ".") && (kind_at(&mut c, c.pos + 1) == 1) {
+        vname := tok_text(&mut c, c.pos + 1);
+        mut vfound := 0;
+        mut vpicked := NO_TYPE;
+        for i in lo..hi {
+            cand := unwrap_expected_enum_variant(&mut c, args[i], vname, 0);
+            if cand != NO_TYPE {
+                vfound += 1;
+                vpicked = args[i];
+            }
+        }
+        if vfound == 1 {
+            inner_hint = vpicked;
+            single_side = true;
+        }
     }
     vstart := c.pos;
     mut v := expr_expected(&mut c, 0, inner_hint);
@@ -26867,7 +26951,7 @@ fn result_role_expr(c: &mut C, is_ok: bool, expected: u64) -> Val {
     if !is_ok && (c.raw == 0) && erased_result(&mut c, expected) && is_type_id(v.ty)
         && !is_union(&mut c, v.ty) && !is_erased_error(&mut c, v.ty) && implements_error(&mut c, v.ty) {
         v = box_error(&mut c, v);
-    } else if inner_hint != NO_TYPE {
+    } else if single_side {
         v = adopt_value(&mut c, v, vstart, vend, inner_hint);
     }
     mut found := 0;
@@ -33659,6 +33743,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         closure_spec: s.closure_spec,
         hint_params: []u64(),
         hint_ret: s.hint_ret,
+        hint_env_regs: []u64(),
         hint_set: s.hint_set,
         inherent: s.inherent,
         inherent_types: copy_numbers(&s.inherent_types),
@@ -36814,43 +36899,107 @@ fn interface_declaration(c: &mut C, pass: u64) {
         item.params = copy_names(&iparams);
         item.param_defaults = copy_numbers(&idefaults);
     }
-    // `interface B: A + C`.
+    // `interface B: Copy + A + Add<Output = Self>`.
     mut supers := []u64();
+    mut super_bounds: u64 = 0;
+    mut super_eqs := []u64();
     if eat(&mut c, ":") {
+        proof_s := intern(&mut c, 15, id);
+        proofs_s := []u64[proof_s];
+        self_for_sup := intern_args(&mut c, 9, 0, 0, []u64(), proofs_s);
+        old_sup_self := types::replace(&mut c.self_type, self_for_sup);
         while true {
             first := ident(&mut c);
-            mut sm := module_copy(&mut c);
-            mut sn := first.clone();
-            if is(&mut c, "::") {
-                qpath := extend_mod_path(&mut c, first);
-                expect(&mut c, "::");
-                sm = resolve_mod_name(&mut c, qpath);
-                sn = ident(&mut c);
+            mut sbit := 0;
+            if !is(&mut c, "::") {
+                if same(first, "Send") { sbit = 1; }
+                else if same(first, "Share") { sbit = 2; }
+                else if same(first, "Owned") { sbit = 8; }
+                else if same(first, "Plain") { sbit = 24; }
+                else if same(first, "Copy") { sbit = COPY_BOUND_BIT; }
+            }
+            if sbit != 0 {
+                super_bounds = super_bounds | sbit;
             } else {
-                imp := resolve_import_full(&mut c, sn);
-                if imp.found != 0 {
-                    sm = imp.module;
-                    sn = imp.name;
+                mut sm := module_copy(&mut c);
+                mut sn := first.clone();
+                if is(&mut c, "::") {
+                    qpath := extend_mod_path(&mut c, first);
+                    expect(&mut c, "::");
+                    sm = resolve_mod_name(&mut c, qpath);
+                    sn = ident(&mut c);
+                } else {
+                    imp := resolve_import_full(&mut c, sn);
+                    if imp.found != 0 {
+                        sm = imp.module;
+                        sn = imp.name;
+                    }
+                }
+                re_sup := resolve_reexport(&mut c, sm, sn);
+                if re_sup.found != 0 {
+                    sm = re_sup.module;
+                    sn = re_sup.name;
+                }
+                sup := ensure_interface(&mut c, sm, sn);
+                if sup == id {
+                    fail(&mut c, "an interface cannot extend itself");
+                }
+                supers.push(sup);
+                if eat(&mut c, "<") {
+                    if pass == 1 {
+                        mut d := 1;
+                        while (kind(&mut c) != 0) && (d != 0) {
+                            if is(&mut c, "<") { d += 1; }
+                            else if is(&mut c, ">") { d -= 1; }
+                            advance(&mut c);
+                        }
+                    } else {
+                        while true {
+                            aname := ident(&mut c);
+                            expect(&mut c, "=");
+                            fixed := if is(&mut c, "Self") {
+                                advance(&mut c);
+                                self_for_sup
+                            } else {
+                                parse_type(&mut c)
+                            };
+                            if pass == 2 {
+                                sassoc := copy_names(&c.interfaces[sup - 1].assoc);
+                                mut aidx := 18446744073709551615;
+                                for j in sassoc.len() {
+                                    if same(sassoc[j], aname) {
+                                        aidx = j;
+                                    }
+                                }
+                                if aidx == 18446744073709551615 {
+                                    fail(&mut c, "super-interface has no associated type of that name");
+                                }
+                                super_eqs.push(sup * 1024 + aidx);
+                                super_eqs.push(fixed);
+                            }
+                            if eat(&mut c, ">") {
+                                break;
+                            }
+                            expect(&mut c, ",");
+                        }
+                    }
                 }
             }
-            re_sup := resolve_reexport(&mut c, sm, sn);
-            if re_sup.found != 0 {
-                sm = re_sup.module;
-                sn = re_sup.name;
-            }
-            sup := ensure_interface(&mut c, sm, sn);
-            if sup == id {
-                fail(&mut c, "an interface cannot extend itself");
-            }
-            supers.push(sup);
             if !eat(&mut c, "+") {
                 break;
             }
         }
+        c.self_type = old_sup_self;
+    }
+    if pass == 2 {
+        item := &mut c.interfaces[id - 1];
+        item.super_bounds = super_bounds;
+        item.super_eqs = super_eqs.clone();
     }
     if pass == 1 {
         item := &mut c.interfaces[id - 1];
         item.supers = supers.clone();
+        item.super_bounds = super_bounds;
         item := &c.interfaces[id - 1];
         defined := item.defined;
         if defined != 0 {
@@ -36948,6 +37097,25 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     item.assoc_bounds[j] = bounds.clone();
                 }
             }
+            continue;
+        }
+        if eat(&mut c, "const") {
+            cname := ident(&mut c);
+            expect(&mut c, ":");
+            old_co := c.output_region;
+            c.output_region = STATIC_REGION;
+            cty := parse_type(&mut c);
+            c.output_region = old_co;
+            expect(&mut c, ";");
+            existing := copy_names(&c.interfaces[id - 1].const_names);
+            for j in existing.len() {
+                if same(existing[j], cname) {
+                    fail(&mut c, "duplicate associated constant in interface");
+                }
+            }
+            item := &mut c.interfaces[id - 1];
+            item.const_names.push(cname);
+            item.const_types.push(cty);
             continue;
         }
         header := c.pos;
@@ -38611,6 +38779,10 @@ fn implementation(c: &mut C, pass: u64) {
                     pos: impl_pos + 1,
                     assoc_names: [][]u8(),
                     assoc_types: []u64(),
+                    const_names: [][]u8(),
+                    const_types: []u64(),
+                    const_values: []u64(),
+                    const_texts: [][]u8(),
                     args: copy_numbers(&impl_args),
                 }
             );
@@ -38660,6 +38832,34 @@ fn implementation(c: &mut C, pass: u64) {
                 item := &mut c.implementations[id - 1];
                 item.assoc_names.push(assoc_name);
                 item.assoc_types.push(assoc_ty);
+            }
+            continue;
+        }
+        if eat(&mut c, "const") {
+            cname_at := c.pos;
+            cname := ident(&mut c);
+            expect(&mut c, ":");
+            old_co := c.output_region;
+            c.output_region = STATIC_REGION;
+            cty := parse_type(&mut c);
+            c.output_region = old_co;
+            expect(&mut c, "=");
+            if pass == 2 {
+                existing := copy_names(&c.implementations[id - 1].const_names);
+                for k in existing.len() {
+                    if same(existing[k], cname) {
+                        fail(&mut c, "duplicate associated constant in impl");
+                    }
+                }
+                ev := eval_const_rhs(&mut c, cty, cname, cname_at);
+                expect(&mut c, ";");
+                item := &mut c.implementations[id - 1];
+                item.const_names.push(cname);
+                item.const_types.push(cty);
+                item.const_values.push(ev.0);
+                item.const_texts.push(ev.1);
+            } else {
+                skip_const_stmt(&mut c);
             }
             continue;
         }
@@ -38841,6 +39041,103 @@ fn check_interfaces(c: &mut C) {
                     push_bytes(&mut message, "` requires implementing `");
                     push_bytes(&mut message, c.interfaces[supers[s] - 1].name);
                     push_bytes(&mut message, "` for the same type");
+                    load_file(&mut c, impl_file);
+                    c.file = impl_file;
+                    c.pos = impl_pos - 1;
+                    fail(&mut c, message);
+                }
+            }
+            sb := all_super_bounds(&mut c, contract);
+            if sb != 0 {
+                sb_map := []u64[ity];
+                sb_bounds := []u64[sb];
+                load_file(&mut c, impl_file);
+                c.file = impl_file;
+                c.pos = impl_pos - 1;
+                require_constraints(&mut c, &sb_map, &sb_bounds);
+            }
+            mut all_c := []u64[contract];
+            for s in supers.len() {
+                all_c.push(supers[s]);
+            }
+            self_map_ci := []u64[ity];
+            for ac in all_c.len() {
+                seqs := copy_numbers(&c.interfaces[all_c[ac] - 1].super_eqs);
+                for e in seqs.len() / 2 {
+                    given_eq := project(&mut c, ity, seqs[2 * e]);
+                    want_eq := bind_types(&mut c, seqs[2 * e + 1], &self_map_ci);
+                    if same_type(&mut c, given_eq, want_eq) == 0 {
+                        mut message := copy_bytes("implementing `");
+                        push_bytes(&mut message, c.interfaces[contract - 1].name);
+                        push_bytes(&mut message, "` requires associated type `");
+                        push_bytes(&mut message, source_type_name(&mut c, want_eq));
+                        push_bytes(&mut message, "`, found `");
+                        push_bytes(&mut message, source_type_name(&mut c, given_eq));
+                        push_bytes(&mut message, "`");
+                        load_file(&mut c, impl_file);
+                        c.file = impl_file;
+                        c.pos = impl_pos - 1;
+                        fail(&mut c, message);
+                    }
+                }
+            }
+            // Validate S18 associated constants declared by the interface and provided by the impl.
+            ic_names := copy_names(&c.interfaces[contract - 1].const_names);
+            ic_types := copy_numbers(&c.interfaces[contract - 1].const_types);
+            gc_names := copy_names(&c.implementations[i].const_names);
+            gc_types := copy_numbers(&c.implementations[i].const_types);
+            mut ci_args := []u64[ity];
+            iargs_ci := copy_numbers(&c.implementations[i].args);
+            for ia in iargs_ci.len() {
+                ci_args.push(iargs_ci[ia]);
+            }
+            for g in gc_names.len() {
+                mut known := false;
+                for a in ic_names.len() {
+                    if same(ic_names[a], gc_names[g]) {
+                        known = true;
+                        want_ct := bind_types(&mut c, ic_types[a], &ci_args);
+                        if same_type(&mut c, gc_types[g], want_ct) == 0 {
+                            mut message := copy_bytes("associated constant `");
+                            push_bytes(&mut message, gc_names[g]);
+                            push_bytes(&mut message, "` has type `");
+                            push_bytes(&mut message, source_type_name(&mut c, gc_types[g]));
+                            push_bytes(&mut message, "`, expected `");
+                            push_bytes(&mut message, source_type_name(&mut c, want_ct));
+                            push_bytes(&mut message, "`");
+                            load_file(&mut c, impl_file);
+                            c.file = impl_file;
+                            c.pos = impl_pos - 1;
+                            fail(&mut c, message);
+                        }
+                    }
+                }
+                if !known {
+                    mut message := copy_bytes("associated constant `");
+                    push_bytes(&mut message, gc_names[g]);
+                    push_bytes(&mut message, "` is not a member of the interface");
+                    load_file(&mut c, impl_file);
+                    c.file = impl_file;
+                    c.pos = impl_pos - 1;
+                    fail(&mut c, message);
+                }
+            }
+            for a in ic_names.len() {
+                mut present := false;
+                for g in gc_names.len() {
+                    if same(ic_names[a], gc_names[g]) {
+                        present = true;
+                    }
+                }
+                if !present {
+                    mut message := copy_bytes("missing associated constant `");
+                    push_bytes(&mut message, ic_names[a]);
+                    push_bytes(&mut message, "` (write: const ");
+                    push_bytes(&mut message, ic_names[a]);
+                    push_bytes(&mut message, ": ");
+                    want_ct := bind_types(&mut c, ic_types[a], &ci_args);
+                    push_bytes(&mut message, source_type_name(&mut c, want_ct));
+                    push_bytes(&mut message, " = ...;)");
                     load_file(&mut c, impl_file);
                     c.file = impl_file;
                     c.pos = impl_pos - 1;
@@ -42488,6 +42785,301 @@ fn constant_declaration(c: &mut C, pass: u64) {
 }
 // `start` is the token the name begins at (its module prefix, if any): an integer constant marks its
 // span as a known value (kn_start) for expr_rest to fold.
+fn eval_const_rhs(c: &mut C, ty: u64, name: &[u8], at_name: u64) -> (u64, []u8) {
+    if ct_is_const_aggregate(&mut c, ty) {
+        if !ct_aggregate_allowed(&mut c, ty, 0) {
+            mut msg := copy_bytes("this aggregate type cannot be a `const` (use `static ");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, ": ");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, " = ...;`)");
+            fail_at(&mut c, at_name, msg);
+        }
+        words := record_words(&mut c, base_type(&mut c, ty));
+        mut packed := []u8();
+        for _ in words * 8 {
+            packed.push(0);
+        }
+        ct_pack_into(&mut c, ty, &mut packed, 0, false);
+        return (words, packed);
+    }
+    negative := eat(&mut c, "-").u64();
+    here := c.pos;
+    k := kind(&mut c);
+    mut value := 0;
+    mut text := []u8();
+    if (ty != 0) && (ty != 3) && is_type_id(ty) && (ty_kind(&mut c, ty) == 39) {
+        if negative != 0 {
+            c.pos = here - 1;
+        }
+        v := ct_expr(&mut c, 0);
+        ct_value_fits(&mut c, v, ty, here);
+        value = v.value;
+    } else if is_float(&mut c, ty) {
+        if negative != 0 {
+            c.pos = here - 1;
+        }
+        old_fp := types::replace(&mut c.ct_fp, float_precision(&mut c, ty));
+        v := ct_expr(&mut c, 0);
+        c.ct_fp = old_fp;
+        if !ct_float_ty(&mut c, v.ty) {
+            c.pos = here;
+            fail(&mut c, "float constant needs a float value: write its operands as floats (`1.0`, not `1`)");
+        }
+        if same_type(&mut c, v.ty, ty) == 0 {
+            c.pos = here;
+            fail(&mut c, "the constant's type and its expression's differ: an `f32` constant folds at f32 precision, so its value cannot be an `f64` constant");
+        }
+        value = v.value;
+    } else if k == 5 {
+        fail(&mut c, "float constant needs type f64 or f32");
+    } else if (k == 2) && (negative != 0) && (kind_at(&mut c, here + 1) == 59) {
+        t := tok_text(&mut c, here);
+        value = literal_value(&mut c, t);
+        advance(&mut c);
+        if (ty != 0) && (ty_kind(&mut c, ty) != 18) {
+            fail(&mut c, "integer constant needs an integer type");
+        }
+        if literal_fits(&mut c, ty, value, negative) == 0 {
+            fail(&mut c, literal_range_msg_v(&mut c, ty, value, negative));
+        }
+        value = 0.wrap_sub(value);
+    } else if k != 3 {
+        if negative != 0 {
+            c.pos = here - 1;
+        }
+        v := ct_expr(&mut c, 0);
+        value = v.value;
+        if is_bool(&mut c, ty) {
+            if !is_bool(&mut c, v.ty) {
+                c.pos = here;
+                fail(&mut c, "bool constant needs a bool value");
+            }
+        } else if is_char(&mut c, ty) {
+            quoted := tok_text(&mut c, here);
+            ascii_literal := (quoted.len() != 0) && (quoted[0] == 39) && ((v.ty == 0) || integer(&mut c, v.ty));
+            if !is_char(&mut c, v.ty) && !ascii_literal {
+                c.pos = here;
+                fail(&mut c, "char constant needs a char value");
+            }
+        } else {
+            if (ty != 0) && (ty_kind(&mut c, ty) != 18) {
+                c.pos = here;
+                fail(&mut c, "constants must be integer, float, bool, char or text");
+            }
+            if (v.ty != 0) && (ty_kind(&mut c, v.ty) != 18) {
+                c.pos = here;
+                fail(&mut c, "integer constant needs an integer value");
+            }
+            mut magnitude := value;
+            mut below_zero := 0;
+            if ct_signed(&mut c, v.ty) && ((value >> 63) != 0) {
+                magnitude = 0.wrap_sub(value);
+                below_zero = 1;
+            }
+            if literal_fits(&mut c, ty, magnitude, below_zero) == 0 {
+                c.pos = here;
+                fail(&mut c, "constant value out of range for its type");
+            }
+        }
+    } else {
+        if negative != 0 {
+            fail(&mut c, "only integer constants can be negative");
+        }
+        is_static_text := is_str(&mut c, ty);
+        is_static_bytes := (ty_kind(&mut c, ty) == 5) && (ty_mode(&mut c, ty) == 0) && !is_static_text;
+        if (ty != 3) && !is_static_text && !is_static_bytes {
+            fail(&mut c, "text constant needs type `&str`, `&[u8]`, or `string`");
+        }
+        text = decode_literal(&mut c, here);
+        if is_static_text && !utf8_well_formed(&text) {
+            diag_help(&mut c, "write a byte string (`b\"...\"`) with type `&[u8]` for bytes that are not UTF-8");
+            fail(&mut c, "this string literal is not valid UTF-8, so it cannot be a `&str`");
+        }
+        advance(&mut c);
+    }
+    return (value, text);
+}
+fn emit_constant_payload(c: &mut C, ty: u64, result_ty: u64, value: u64, text: &[u8], start: u64) -> Val {
+    if (ty != 3) && (ty != 0) && (ct_seq_elem(&mut c, ty) != NO_TYPE) {
+        elem := ct_seq_elem(&mut c, ty);
+        l := label(&mut c);
+        rodata(&mut c);
+        o(&mut c, ".balign 8\n");
+        mark(&mut c, l);
+        for j in text.len() {
+            o(&mut c, ".byte ");
+            on(&mut c, text[j].u64());
+            c.out.push(10);
+        }
+        o(&mut c, ".byte 0\n.popsection\nleaq ");
+        lname(&mut c, l);
+        o(&mut c, "(%rip),%rax\n");
+        ptr := save(&mut c);
+        e := carray_elem_of(&mut c, elem);
+        mut args := []u64[ptr];
+        args.push(imm(&mut c, value));
+        for j in 4 {
+            args.push(imm(&mut c, e[j]));
+        }
+        t := invoke(&mut c, "rt_carray_load", args);
+        return own(&mut c, t, result_ty);
+    }
+    if ct_is_const_aggregate(&mut c, ty) {
+        l := label(&mut c);
+        rodata(&mut c);
+        o(&mut c, ".balign 8\n");
+        mark(&mut c, l);
+        for j in text.len() {
+            o(&mut c, ".byte ");
+            on(&mut c, text[j].u64());
+            c.out.push(10);
+        }
+        o(&mut c, ".popsection\nleaq ");
+        lname(&mut c, l);
+        o(&mut c, "(%rip),%rax\n");
+        ptr := save(&mut c);
+        words := record_words(&mut c, base_type(&mut c, ty));
+        dst := frame_alloc_fresh(&mut c, words, result_ty);
+        if 8 < words {
+            invoke(&mut c, "rt_copy_bytes", three(dst, ptr, imm(&mut c, words * 8)));
+        } else {
+            get(&mut c, ptr, "%rcx");
+            get(&mut c, dst, "%rdx");
+            for w in words {
+                o(&mut c, "movq ");
+                on(&mut c, w * 8);
+                o(&mut c, "(%rcx),%rax\nmovq %rax,");
+                on(&mut c, w * 8);
+                o(&mut c, "(%rdx)\n");
+            }
+        }
+        c.temps.push(dst);
+        return own(&mut c, dst, result_ty);
+    }
+    if (ty_kind(&mut c, ty) == 5) && (ty_mode(&mut c, ty) == 0) {
+        v := emit_static_bytes_view(&mut c, copy_bytes(text), is_str(&mut c, ty));
+        return val(v.t, result_ty);
+    }
+    if ty == 3 {
+        l := label(&mut c);
+        rodata(&mut c);
+        mark(&mut c, l);
+        for j in text.len() {
+            o(&mut c, ".byte ");
+            on(&mut c, text[j].u64());
+            c.out.push(10);
+        }
+        o(&mut c, ".byte 0\n.popsection\nleaq ");
+        lname(&mut c, l);
+        o(&mut c, "(%rip),%rax\n");
+        ptr := save(&mut c);
+        n := imm(&mut c, text.len());
+        mut f := "rt_string_lit";
+        if utf8_well_formed(&text) {
+            f = "rt_lit";
+        }
+        t := invoke(&mut c, f.bytes(), two(ptr, n));
+        return own(&mut c, t, result_ty);
+    }
+    if is_f32(&mut c, ty) {
+        s := imm(&mut c, f64_bits_to_f32_bits(value));
+        if affine(&mut c, result_ty) {
+            return own(&mut c, s, result_ty);
+        }
+        return val(s, result_ty);
+    }
+    known_value(&mut c, start, value, result_ty);
+    s := imm(&mut c, value);
+    if affine(&mut c, result_ty) {
+        return own(&mut c, s, result_ty);
+    }
+    return val(s, result_ty);
+}
+fn find_iface_const_idx(c: &C, contract: u64, name: &[u8]) -> u64 {
+    ic := &c.interfaces[contract - 1];
+    for j in ic.const_names.len() {
+        if same(ic.const_names[j], name) {
+            return j + 1;
+        }
+    }
+    return 0;
+}
+fn emit_iface_const_for_type(c: &mut C, contract: u64, target_ty: u64, name: &[u8], start: u64) -> Val {
+    ci := find_iface_const_idx(&c, contract, name);
+    if ci == 0 {
+        return val(0, NO_TYPE);
+    }
+    raw_cty := c.interfaces[contract - 1].const_types[ci - 1];
+    bmap := []u64[target_ty];
+    res_ty := bind_types(&mut c, raw_cty, &bmap);
+    bt := base_type(&mut c, target_ty);
+    bk := ty_kind(&mut c, bt);
+    if (bk == 9) || (bk == 30) {
+        // Generic template pass: emit placeholder of the bound constant type.
+        s := imm(&mut c, 0);
+        if affine(&mut c, res_ty) {
+            return own(&mut c, s, res_ty);
+        }
+        return val(s, res_ty);
+    }
+    imp_id := find_implementation(&mut c, contract, bt);
+    if imp_id == 0 {
+        return val(0, NO_TYPE);
+    }
+    nconst := c.implementations[imp_id - 1].const_names.len();
+    for j in nconst {
+        if same(c.implementations[imp_id - 1].const_names[j], name) {
+            cty := c.implementations[imp_id - 1].const_types[j];
+            cval := c.implementations[imp_id - 1].const_values[j];
+            ctext := c.implementations[imp_id - 1].const_texts[j].clone();
+            return emit_constant_payload(&mut c, cty, res_ty, cval, &ctext, start);
+        }
+    }
+    return val(0, NO_TYPE);
+}
+fn emit_concrete_assoc_const(c: &mut C, target_ty: u64, name: &[u8], start: u64) -> Val {
+    bt := base_type(&mut c, target_ty);
+    mut found_imp := 0;
+    mut found_idx := 0;
+    mut count := 0;
+    for i in c.implementations.len() {
+        if same_type(&mut c, c.implementations[i].ty, bt) != 0 {
+            for j in c.implementations[i].const_names.len() {
+                if same(c.implementations[i].const_names[j], name) {
+                    found_imp = i + 1;
+                    found_idx = j;
+                    count += 1;
+                }
+            }
+        }
+    }
+    if count == 0 {
+        return val(0, NO_TYPE);
+    }
+    if count > 1 {
+        fail(&mut c, "ambiguous associated constant: multiple interfaces define this constant for this type");
+    }
+    cty := c.implementations[found_imp - 1].const_types[found_idx];
+    cval := c.implementations[found_imp - 1].const_values[found_idx];
+    ctext := c.implementations[found_imp - 1].const_texts[found_idx].clone();
+    return emit_constant_payload(&mut c, cty, cty, cval, &ctext, start);
+}
+fn primitive_type_by_name(c: &mut C, name: &[u8]) -> u64 {
+    if same(name, "u64") { return 0; }
+    if same(name, "u8") { return int_type(&mut c, 8, 0); }
+    if same(name, "u16") { return int_type(&mut c, 16, 0); }
+    if same(name, "u32") { return int_type(&mut c, 32, 0); }
+    if same(name, "i8") { return int_type(&mut c, 8, 1); }
+    if same(name, "i16") { return int_type(&mut c, 16, 1); }
+    if same(name, "i32") { return int_type(&mut c, 32, 1); }
+    if same(name, "i64") { return int_type(&mut c, 64, 1); }
+    if same(name, "f32") { return f32_type(&mut c); }
+    if same(name, "f64") { return float_type(&mut c); }
+    if same(name, "bool") { return bool_type(&mut c); }
+    if same(name, "char") { return char_type(&mut c); }
+    return NO_TYPE;
+}
 fn constant_value(c: &mut C, module: &[u8], name: &[u8], start: u64) -> Val {
     mut mod_buf := copy_bytes(module);
     mut name_buf := copy_bytes(name);
@@ -66075,11 +66667,13 @@ fn task_scope_builtin(c: &mut C) -> Val {
         scope_ty := intern(&mut c, 14, 0);
         old_hp := types::replace(&mut c.hint_params, []u64[reference_type(&mut c, scope_ty, 0)]);
         old_hr := types::replace(&mut c.hint_ret, NO_TYPE);
+        old_her := types::replace(&mut c.hint_env_regs, []u64());
         old_hs := types::replace(&mut c.hint_set, 1);
         old_lent := types::replace(&mut c.lent_arg_at, c.pos + 1);
         callee = expr(&mut c, 0);
         c.hint_params = old_hp;
         c.hint_ret = old_hr;
+        c.hint_env_regs = old_her;
         c.hint_set = old_hs;
         c.lent_arg_at = old_lent;
     } else {
@@ -69484,6 +70078,7 @@ fn closure_hint(c: &mut C, expected: u64, map: &[u64]) {
     hr := bound_or_unknown(&mut c, ret, &map);
     c.hint_params = hp;
     c.hint_ret = hr;
+    c.hint_env_regs = type_regions(&mut c, eff);
     c.hint_set = 1;
     return;
 }
@@ -69673,7 +70268,11 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
         id := fresh(&mut c);
         bind(&mut c, cap_names[j].clone(), cap_types[j], id, cap_mut[j]);
     }
+    mut param_origins_limit := 0;
     for j in c.locals.len() {
+        if j == params.len() {
+            param_origins_limit = c.origins.len();
+        }
         mut l := &mut c.locals[j];
         l.last = end;
         slot := l.id;
@@ -69691,9 +70290,42 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
             init_parameter(&mut c, slot, ty);
         }
     }
+    if c.locals.len() == params.len() {
+        param_origins_limit = c.origins.len();
+    }
     c.pos = start;
     v := expr(&mut c, 0);
-    result := v.ty;
+    mut result := v.ty;
+    rk := ty_kind(&mut c, result);
+    if ((rk == 5) || (rk == 7) || (rk == 27)) && (type_regions(&mut c, result).len() == 0) && (param_origins_limit != 0) {
+        vplace := place_of(&mut c, v.t);
+        if vplace != 0 {
+            mut r_src := 0;
+            for bi in c.bonds.len() {
+                holder := c.bonds[bi].holder;
+                guard := c.bonds[bi].guard;
+                loan := c.bonds[bi].loan;
+                if (holder == vplace) && (guard == 0) && (loan_live(&mut c, loan) != 0) {
+                    src := c.check.loans[loan - 1].source;
+                    for oi in param_origins_limit {
+                        orig := &c.origins[oi];
+                        if (orig.region != 0) && ownership::ancestor(&c.check, orig.place, src) {
+                            r_src = orig.region;
+                            break;
+                        }
+                    }
+                    if r_src != 0 {
+                        break;
+                    }
+                }
+            }
+            if r_src != 0 {
+                mut rrs := []u64();
+                rrs.push(r_src);
+                result = intern_full(&mut c, rk, ty_arg(&mut c, result), ty_mode(&mut c, result), rrs);
+            }
+        }
+    }
     c.pos = enter;
     c.out.truncate(out_mark);
     mir_bridge::resume(&mut c.mb);
@@ -69800,6 +70432,7 @@ fn immediate_call_hint(c: &mut C) {
     }
     c.hint_params = types;
     c.hint_ret = 18446744073709551615;
+    c.hint_env_regs = []u64();
     c.hint_set = 1;
     return;
 }
@@ -70126,7 +70759,7 @@ fn capture_list_close(c: &mut C, i: u64) -> u64 {
 fn fn_literal_at(c: &mut C, i: u64) -> bool {
     return (kind_at(&mut c, i) == 1) && (kind_at(&mut c, i + 1) == 40) && is_at(&mut c, i, "fn");
 }
-fn remap_closure_elided(c: &mut C, ty: u64, map: &mut []u64, alloc_fresh: bool, fallback: u64) -> u64 {
+fn remap_closure_elided(c: &mut C, ty: u64, map: &mut []u64, env_regs: &[u64], alloc_fresh: bool, fallback: u64) -> u64 {
     if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
         return ty;
     }
@@ -70134,12 +70767,23 @@ fn remap_closure_elided(c: &mut C, ty: u64, map: &mut []u64, alloc_fresh: bool, 
     mode := ty_mode(&mut c, ty);
     mut arg := ty_arg(&mut c, ty);
     if types::arg_is_type(k) && (k != types::TY_SPEC) {
-        arg = remap_closure_elided(&mut c, arg, &mut map, alloc_fresh, fallback);
+        arg = remap_closure_elided(&mut c, arg, &mut map, &env_regs, alloc_fresh, fallback);
     }
     mut rs := type_regions(&mut c, ty);
     for i in rs.len() {
         r := rs[i];
         if (r != 0) && (r != STATIC_REGION) {
+            mut is_env := false;
+            for ei in env_regs.len() {
+                if env_regs[ei] == r {
+                    is_env = true;
+                    break;
+                }
+            }
+            if is_env {
+                rs[i] = 1;
+                continue;
+            }
             mut mapped := 0;
             for j in map.len() / 2 {
                 if map[j * 2] == r {
@@ -70164,7 +70808,7 @@ fn remap_closure_elided(c: &mut C, ty: u64, map: &mut []u64, alloc_fresh: bool, 
     }
     mut args := type_args(&mut c, ty);
     for i in args.len() {
-        args[i] = remap_closure_elided(&mut c, args[i], &mut map, alloc_fresh, fallback);
+        args[i] = remap_closure_elided(&mut c, args[i], &mut map, &env_regs, alloc_fresh, fallback);
     }
     env := ty_env(&mut c, ty);
     return intern_env(&mut c, k, arg, mode, rs, args, env);
@@ -70179,6 +70823,7 @@ fn closure_literal(c: &mut C) -> Val {
     hinted := types::replace(&mut c.hint_set, 0) != 0;
     hint_params := types::replace(&mut c.hint_params, []u64());
     hint_ret := types::replace(&mut c.hint_ret, NO_TYPE);
+    hint_env_regs := types::replace(&mut c.hint_env_regs, []u64());
     // `[copy n, move job, &p, &mut q]`: the captures, spelled out. A list is exhaustive.
     mut listed := [][]u8();
     mut listed_how := []u64();
@@ -70300,7 +70945,7 @@ fn closure_literal(c: &mut C) -> Val {
                         c.pos = here - 1;
                         fail(&mut c, text);
                     }
-                    ty = remap_closure_elided(&mut c, hint_params[index], &mut elide_map, true, 0);
+                    ty = remap_closure_elided(&mut c, hint_params[index], &mut elide_map, &hint_env_regs, true, 0);
                     hk := ty_kind(&mut c, ty);
                     if ((hk == 5) || (hk == 7) || (hk == 27)) && (type_regions(&mut c, ty).len() == 0) {
                         hr := fresh_lifetime(&mut c);
@@ -70346,7 +70991,7 @@ fn closure_literal(c: &mut C) -> Val {
             fail(&mut c, "a function literal's body is a block");
         }
     } else if hinted && (hint_ret != NO_TYPE) {
-        ret = remap_closure_elided(&mut c, hint_ret, &mut elide_map, false, single_input_region);
+        ret = remap_closure_elided(&mut c, hint_ret, &mut elide_map, &hint_env_regs, false, single_input_region);
         rk := ty_kind(&mut c, ret);
         if ((rk == 5) || (rk == 7) || (rk == 27)) && (type_regions(&mut c, ret).len() == 0) && (single_input_region != 0) {
             mut rrs := []u64();
@@ -75252,7 +75897,11 @@ fn pat_to_mpat(c: &mut C, a: &patterns::PatArena, sa: &patterns::ShapeArena, ma:
             return patterns::m_ctor(ma, tag, args);
         }
         if (ctor.child_shapes.len() == 1) && (p.kids.len() == 1) {
-            kid_m := pat_to_mpat(&mut c, a, sa, ma, p.kids[0], ctor.child_shapes[0]);
+            kid_m := if a.pats[p.kids[0]].kind == patterns::PAT_TYPE {
+                patterns::m_wild(ma)
+            } else {
+                pat_to_mpat(&mut c, a, sa, ma, p.kids[0], ctor.child_shapes[0])
+            };
             return patterns::m_ctor(ma, tag, []u64[kid_m]);
         }
         return patterns::m_ctor(ma, tag, []u64());
@@ -83457,6 +84106,13 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
                 }
                 return call(&mut c, owner, third);
             }
+            if !(is(&mut c, "(") || is(&mut c, "<")) {
+                nt := intern(&mut c, 8, d - 1);
+                ac := emit_concrete_assoc_const(&mut c, nt, third, here_pos - 1);
+                if ac.ty != NO_TYPE {
+                    return ac;
+                }
+            }
             return variant(&mut c, d - 1, third, NO_TYPE);
         }
         mut interface := resolve_interface_checked(&mut c, m, first);
@@ -83477,8 +84133,47 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             }
             return interface_call(&mut c, interface, second);
         }
-        // `Self::method(...)` inside `impl` blocks.
+        // `Self::method(...)` and `Self::CONST` inside `impl` and `interface` blocks.
         if (fsp == 4) && (c.self_type != NO_TYPE) {
+            if !(is(&mut c, "(") || is(&mut c, "<")) {
+                if c.current_impl != 0 {
+                    sc := c.implementations[c.current_impl - 1].contract;
+                    sv := emit_iface_const_for_type(&mut c, sc, c.self_type, second, here_pos - 1);
+                    if sv.ty != NO_TYPE {
+                        return sv;
+                    }
+                    ssups := all_supers(&mut c, sc);
+                    for ssi in ssups.len() {
+                        sv2 := emit_iface_const_for_type(&mut c, ssups[ssi], c.self_type, second, here_pos - 1);
+                        if sv2.ty != NO_TYPE {
+                            return sv2;
+                        }
+                    }
+                }
+                if ty_kind(&mut c, c.self_type) == 9 {
+                    sproofs := type_args(&mut c, c.self_type);
+                    for spi in sproofs.len() {
+                        if ty_kind(&mut c, sproofs[spi]) == 15 {
+                            sc := ty_arg(&mut c, sproofs[spi]);
+                            sv := emit_iface_const_for_type(&mut c, sc, c.self_type, second, here_pos - 1);
+                            if sv.ty != NO_TYPE {
+                                return sv;
+                            }
+                            ssups := all_supers(&mut c, sc);
+                            for ssi in ssups.len() {
+                                sv2 := emit_iface_const_for_type(&mut c, ssups[ssi], c.self_type, second, here_pos - 1);
+                                if sv2.ty != NO_TYPE {
+                                    return sv2;
+                                }
+                            }
+                        }
+                    }
+                }
+                sac := emit_concrete_assoc_const(&mut c, c.self_type, second, here_pos - 1);
+                if sac.ty != NO_TYPE {
+                    return sac;
+                }
+            }
             st := base_type(&mut c, c.self_type);
             if ty_kind(&mut c, st) == 8 {
                 sd := ty_arg(&mut c, st);
@@ -83520,12 +84215,24 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
                         cand := reqs[ri];
                         if (cand != 0) && (cand < CALLABLE_BOUND) {
                             cm := private_module(".interface_", cand);
+                            if !(is(&mut c, "(") || is(&mut c, "<")) {
+                                tc := emit_iface_const_for_type(&mut c, cand, tp_ty, second, here_pos - 1);
+                                if tc.ty != NO_TYPE {
+                                    return tc;
+                                }
+                            }
                             if find_func(&mut c, cm, second) != 0 {
                                 c.call_self_hint = tp_ty;
                                 return interface_call(&mut c, cand, second);
                             }
                             supers := all_supers(&mut c, cand);
                             for si in supers.len() {
+                                if !(is(&mut c, "(") || is(&mut c, "<")) {
+                                    tc2 := emit_iface_const_for_type(&mut c, supers[si], tp_ty, second, here_pos - 1);
+                                    if tc2.ty != NO_TYPE {
+                                        return tc2;
+                                    }
+                                }
                                 sm := private_module(".interface_", supers[si]);
                                 if find_func(&mut c, sm, second) != 0 {
                                     c.call_self_hint = tp_ty;
@@ -83577,6 +84284,13 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             }
         }
         if d != 0 {
+            if !(is(&mut c, "(") || is(&mut c, "<")) {
+                nt := intern(&mut c, 8, d - 1);
+                ac := emit_concrete_assoc_const(&mut c, nt, second, here_pos - 1);
+                if ac.ty != NO_TYPE {
+                    return ac;
+                }
+            }
             return variant(&mut c, d - 1, second, NO_TYPE);
         }
         mut r := find_decl(&mut c, qmod, second);
@@ -83596,6 +84310,13 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
             limit := int_limit(&mut c, qmod, second);
             if limit.found != 0 {
                 return val(imm(&mut c, limit.value), limit.ty);
+            }
+            pty := primitive_type_by_name(&mut c, qmod);
+            if pty != NO_TYPE {
+                pac := emit_concrete_assoc_const(&mut c, pty, second, here_pos - 1);
+                if pac.ty != NO_TYPE {
+                    return pac;
+                }
             }
             function := find_func(&mut c, qmod, second);
             if function != 0 {
@@ -95156,7 +95877,7 @@ pub fn source_digest(data: &[u8]) -> []u8 {
 // witnesses) beside its declared claims; the module facts record is gone (runtime.facts keeps it).
 // Version 28: execution bit 128 records an explicit panic on this stack even
 // when the owner that would be abandoned lives in a different module.
-const IFACE_VERSION: u64 = 28;
+const IFACE_VERSION: u64 = 29;
 const IFACE_TAG_MODULE: u64 = 1;
 const IFACE_TAG_TRAILER: u64 = 2;
 const IFACE_TAG_LINK: u64 = 3;
@@ -97120,6 +97841,39 @@ fn iface_items(c: &mut C, m: &[u8]) -> []IItem {
                 iface_type(&mut c, &mut body, &mut deps, d);
             }
         }
+        // v29: super-interface capability bounds, super-interface assoc equalities, and S18 const items.
+        iface_wv(&mut body, c.interfaces[index].super_bounds);
+        seqs := copy_numbers(&c.interfaces[index].super_eqs);
+        iface_wv(&mut body, seqs.len() / 2);
+        for j in seqs.len() / 2 {
+            s_mode := seqs[2 * j];
+            s_id := s_mode / 1024;
+            s_idx := s_mode % 1024;
+            s_ty := seqs[2 * j + 1];
+            iface_w_iface_ref(&mut c, &mut body, s_id);
+            deps.push(2);
+            deps.push(s_id);
+            iface_wv(&mut body, s_idx);
+            if (ty_kind(&mut c, s_ty) == 9) && (ty_arg(&mut c, s_ty) == 0) {
+                iface_wv(&mut body, 1);
+            } else {
+                iface_wv(&mut body, 2);
+                iface_type(&mut c, &mut body, &mut deps, s_ty);
+            }
+        }
+        icnames := copy_names(&c.interfaces[index].const_names);
+        ictypes := copy_numbers(&c.interfaces[index].const_types);
+        iface_wv(&mut body, icnames.len());
+        for j in icnames.len() {
+            iface_ws(&mut body, icnames[j]);
+            ct := ictypes[j];
+            if (ty_kind(&mut c, ct) == 9) && (ty_arg(&mut c, ct) == 0) {
+                iface_wv(&mut body, 1);
+            } else {
+                iface_wv(&mut body, 2);
+                iface_type(&mut c, &mut body, &mut deps, ct);
+            }
+        }
         n := items.len();
         items.push(
             IItem {
@@ -97198,6 +97952,18 @@ fn iface_items(c: &mut C, m: &[u8]) -> []IItem {
         iface_wv(&mut body, impl_args.len());
         for j in impl_args.len() {
             iface_type(&mut c, &mut body, &mut deps, impl_args[j]);
+        }
+        // v29: S18 associated constants provided by this impl.
+        cnames := copy_names(&c.implementations[index].const_names);
+        ctypes := copy_numbers(&c.implementations[index].const_types);
+        cvalues := copy_numbers(&c.implementations[index].const_values);
+        ctexts := copy_names(&c.implementations[index].const_texts);
+        iface_wv(&mut body, cnames.len());
+        for j in cnames.len() {
+            iface_ws(&mut body, cnames[j]);
+            iface_type(&mut c, &mut body, &mut deps, ctypes[j]);
+            iface_wv(&mut body, cvalues[j]);
+            iface_ws(&mut body, ctexts[j]);
         }
         n := items.len();
         items.push(
@@ -99362,11 +100128,67 @@ fn iface_rec_iface(c: &mut C, p: &mut IR, home: &[u8], source_index: u64, raw_fl
             ptypes.push(NO_TYPE);
         }
     }
+    super_bounds := iface_rv(&mut p);
+    nseqs := iface_rv(&mut p);
+    mut seq_sids := []u64();
+    mut seq_idxs := []u64();
+    mut seq_kinds := []u64();
+    mut seq_tys := []u64();
+    for _ in nseqs {
+        sm := iface_rs(&mut p);
+        sn := iface_rs(&mut p);
+        sidx := iface_rv(&mut p);
+        sk := iface_rv(&mut p);
+        if p.phase == 0 {
+            iface_rt_indent(&mut p, "  supereq ");
+            push_bytes(&mut p.rtext, sm);
+            push_bytes(&mut p.rtext, "::");
+            push_bytes(&mut p.rtext, sn);
+            p.rtext.push(35);
+            decimal(&mut p.rtext, sidx);
+            push_bytes(&mut p.rtext, " = ");
+            if sk == 1 { push_bytes(&mut p.rtext, "Self"); }
+        }
+        if p.phase == 2 {
+            seq_sids.push(iface_find_iface(&mut c, &mut p, sm, sn));
+        } else {
+            seq_sids.push(0);
+        }
+        seq_idxs.push(sidx);
+        seq_kinds.push(sk);
+        if sk == 2 {
+            seq_tys.push(iface_r_type(&mut p, &mut c));
+        } else {
+            seq_tys.push(NO_TYPE);
+        }
+    }
+    nc := iface_rv(&mut p);
+    mut icnames := [][]u8();
+    mut ickinds := []u64();
+    mut ictys := []u64();
+    for _ in nc {
+        cn := iface_rs(&mut p);
+        ck := iface_rv(&mut p);
+        if p.phase == 0 {
+            iface_rt_indent(&mut p, "  const ");
+            push_bytes(&mut p.rtext, cn);
+            push_bytes(&mut p.rtext, ": ");
+            if ck == 1 { push_bytes(&mut p.rtext, "Self"); }
+        }
+        icnames.push(cn);
+        ickinds.push(ck);
+        if ck == 2 {
+            ictys.push(iface_r_type(&mut p, &mut c));
+        } else {
+            ictys.push(NO_TYPE);
+        }
+    }
     mut id := 0;
     if p.phase == 1 {
         id = ensure_interface(&mut c, copy_bytes(module), copy_bytes(name));
         c.interfaces[id - 1].defined = 1;
         c.interfaces[id - 1].public = public;
+        c.interfaces[id - 1].super_bounds = super_bounds;
         c.interfaces[id - 1].params = copy_names(&pnames);
         // The associated types too: a bound read before the definition phase
         // (`T: ops::Add<Output = T>`) names them.
@@ -99405,6 +100227,30 @@ fn iface_rec_iface(c: &mut C, p: &mut IR, home: &[u8], source_index: u64, raw_fl
         id = iface_find_iface(&mut c, &mut p, module, name);
         c.interfaces[id - 1].defined = 1;
         c.interfaces[id - 1].public = public;
+        c.interfaces[id - 1].super_bounds = super_bounds;
+        proof_r := intern(&mut c, 15, id);
+        proofs_r := []u64[proof_r];
+        self_r := intern_args(&mut c, 9, 0, 0, []u64(), proofs_r);
+        mut seq_flat := []u64();
+        for i in nseqs {
+            seq_flat.push(seq_sids[i] * 1024 + seq_idxs[i]);
+            if seq_kinds[i] == 1 {
+                seq_flat.push(self_r);
+            } else {
+                seq_flat.push(seq_tys[i]);
+            }
+        }
+        c.interfaces[id - 1].super_eqs = seq_flat;
+        mut resolved_ictys := []u64();
+        for i in nc {
+            if ickinds[i] == 1 {
+                resolved_ictys.push(self_r);
+            } else {
+                resolved_ictys.push(ictys[i]);
+            }
+        }
+        c.interfaces[id - 1].const_names = copy_names(&icnames);
+        c.interfaces[id - 1].const_types = resolved_ictys;
         for i in supers.len() {
             known := copy_numbers(&c.interfaces[id - 1].supers);
             mut have := false;
@@ -99492,6 +100338,30 @@ fn iface_rec_impl(c: &mut C, p: &mut IR, home: &[u8], source_index: u64, raw_fla
         }
         impl_args.push(iface_r_type(&mut p, &mut c));
     }
+    nc := iface_rv(&mut p);
+    mut cnames := [][]u8();
+    mut ctypes := []u64();
+    mut cvalues := []u64();
+    mut ctexts := [][]u8();
+    for _ in nc {
+        cn := iface_rs(&mut p);
+        if p.phase == 0 {
+            iface_rt_indent(&mut p, "  const ");
+            push_bytes(&mut p.rtext, cn);
+            push_bytes(&mut p.rtext, ": ");
+        }
+        ct := iface_r_type(&mut p, &mut c);
+        cv := iface_rv(&mut p);
+        ctxt := iface_rs(&mut p);
+        if p.phase == 0 {
+            push_bytes(&mut p.rtext, " = ");
+            decimal(&mut p.rtext, cv);
+        }
+        cnames.push(cn);
+        ctypes.push(ct);
+        cvalues.push(cv);
+        ctexts.push(ctxt);
+    }
     if p.phase == 2 {
         id := iface_find_iface(&mut c, &mut p, contract_module, contract_name);
         c
@@ -99506,6 +100376,10 @@ fn iface_rec_impl(c: &mut C, p: &mut IR, home: &[u8], source_index: u64, raw_fla
                     pos: 0,
                     assoc_names: names,
                     assoc_types: types,
+                    const_names: cnames,
+                    const_types: ctypes,
+                    const_values: cvalues,
+                    const_texts: ctexts,
                     args: impl_args
                 }
             );
@@ -102507,6 +103381,7 @@ pub fn main() -> u64 {
         closure_spec: 0,
         hint_params: []u64(),
         hint_ret: NO_TYPE,
+        hint_env_regs: []u64(),
         hint_set: 0,
         inherent: 0,
         inherent_types: []u64(),

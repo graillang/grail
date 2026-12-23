@@ -577,9 +577,15 @@ fn main() {
   implement with `impl Interface for Type { ... }` (or `impl<T: Bound> Interface for Wrap<T>`).
 - **Coherence:** An `impl Interface for Type` must live in the package of either the interface or
   the implementing type; overlapping implementations are rejected.
-- **Operators:** Implement interfaces from `lib/ops` (`ops::Eq`, `ops::Add`, `ops::Sub`,
-  `ops::Mul`, `ops::Div`, `ops::Rem`, `ops::BitAnd`, `ops::BitOr`, `ops::BitXor`, `ops::Shl`,
-  `ops::Shr`, `ops::Neg`, `ops::Not`) and `order::Ord`. Every operator method borrows its operands
+- **Associated constants (S18) and super-interface bounds:** Interfaces may declare associated
+  constants (`const ZERO: Self;`, `const GAIN: u64;`) and super-interface capability bounds or
+  associated-type equalities (`interface Num: Copy + Eq + order::Ord + Add<Output = Self> + ...`).
+  Every `impl` supplies its constants (`const ZERO: u64 = 0;`); generic code reads `T::ZERO` or
+  `Self::ZERO`, concrete code reads `Type::CONST` or `u64::ZERO`, and both travel across `.iface` files.
+- **Operators and numeric interface:** Implement interfaces from `lib/ops` (`ops::Eq`, `ops::Add`,
+  `ops::Sub`, `ops::Mul`, `ops::Div`, `ops::Rem`, `ops::BitAnd`, `ops::BitOr`, `ops::BitXor`,
+  `ops::Shl`, `ops::Shr`, `ops::Neg`, `ops::Not`, and `ops::Num` with `ZERO` and `ONE` for all 10
+  built-in number types, powering generic `sum`, `min`, and `max` on slices and vectors) and `order::Ord`. Every operator method borrows its operands
   (`&self` and `rhs: &Rhs`), so generic comparisons and arithmetic work directly on values,
   references, slice elements (`xs[i] < xs[j]`, `xs[i] + xs[j]`), borrowed fields, and `a.*`
   without copying; compound assignments (`+=`, etc.) follow automatically.
