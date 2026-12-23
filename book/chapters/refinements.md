@@ -304,7 +304,7 @@ less: `$no_alloc fn discard(f: Fn<drop($no_alloc)>() -> u64)` accepts a closure 
 called, as long as its cleanup does not.
 
 Write the bounds yourself when storing a callable or passing one on:
-`$no_panic Fn<drop($no_alloc, $no_panic)>() -> u64`. The bounds are `$no_alloc`, `$no_panic`,
+`$no_panic Fn<drop($no_alloc $no_panic)>() -> u64`. The bounds are `$no_alloc`, `$no_panic`,
 `$no_block`, `$no_suspend`, `$no_host` and `$deterministic`. An erased callable whose type states no bound
 may do anything when called or dropped. A value of an unbounded type, such as `g := inc`, cannot
 become bounded later; name the function where the bounded type is expected. Freeing memory is not a failure for `$no_panic`; the allocator stops only if
@@ -328,3 +328,45 @@ refusal names it:
 ```
 error: `$no_alloc` function `fill<main::File>` performs a heap allocation: it calls fill<main::File> -> rt_push -> rt_push_slow -> rt_grow
 ```
+
+### Interface effect promises and effect parameters (`<$E>`)
+
+An interface method can state checked effect promises directly on its signature. Every `impl` of
+that interface automatically inherits those promises (whether or not the `impl` repeats them), and
+the compiler verifies each implementation's body against them across module (`.iface`) boundaries.
+Callers using concrete receivers, generics (`T: Stage`), or trait objects (`&mut dyn Stage`,
+`Box<dyn Stage>`) can then rely on those promises inside `$no_alloc` / `$no_block` / `$no_host`
+code:
+
+```grl
+interface Stage {
+    $no_alloc $no_block fn step(&mut self, x: u64) -> u64;
+}
+
+struct Gain { mul: u64 }
+
+impl Stage for Gain {
+    fn step(&mut self, x: u64) -> u64 { x.wrap_mul(self.mul) }
+}
+
+$E fn run_box<$E>(f: &Box<$E Fn<Owned>(u64) -> u64>, x: u64) -> u64 {
+    f(x)
+}
+
+$no_alloc $no_block
+fn process(s: &mut dyn Stage, f: &Box<$no_alloc $no_block Fn<Owned>(u64) -> u64>, x: u64) -> u64 {
+    run_box(f, s.step(x))
+}
+
+fn main() {
+    mut g := Gain { mul: 3 };
+    b: Box<$no_alloc $no_block Fn<Owned>(u64) -> u64> = Box::new(|v: u64| -> u64 v.wrap_add(1));
+    println(f"{process(&mut g, &b, 7)}");
+}
+```
+
+When a helper forwards a callback whose effect set depends on the caller, declare an effect
+parameter `<$E>` and place `$E` in front of `fn` (or an interface method) and the callback type:
+`$E fn run_box<$E>(f: &Box<$E Fn<Owned>(u64) -> u64>, x: u64) -> u64`. Calling `run_box` from a
+`$no_alloc` function binds `$E = $no_alloc`, checking both `run_box`'s own body and the passed
+callable against `$no_alloc` (and requiring `drop($E)` if `run_box` itself drops the boxed closure).
