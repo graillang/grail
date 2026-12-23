@@ -20917,10 +20917,10 @@
     "diagnostic": "type mismatch"
   },
   {
-    "name": "reject-array-reference-element",
-    "reject": true,
-    "source": "fn f<a>(x: &a u64) -> u64 {\n    v: [1]&a u64 = [x];\n    return 0;\n}\nfn main() {\n}\n",
-    "diagnostic": "an array element is a number, a C handle or pointer, a plain or extern record, or another array"
+    "name": "array-reference-element-ok",
+    "source": "fn f<a>(x: &a u64) -> u64 {\n    v: [1]&a u64 = [x];\n    return v[0].*;\n}\nfn main() {\n    n := 42u64;\n    println(f\"{f(&n)}\");\n}\n",
+    "note": "Phase 5 (P5.3): fixed arrays hold references and preserve borrow lifetimes",
+    "stdout": "42\n"
   },
   {
     "name": "array-record-fields-and-vectors",
@@ -33297,5 +33297,82 @@
     "modules": [
       "lib/ops.grl"
     ]
+  },
+  {
+    "name": "p5-3-multi-val-generic-mul-matrix",
+    "note": "Phase 5 (P5.3): multi-parameter value-generic interface impls unify interface args (`Matrix<K, C>`)",
+    "source": "use ops;\n$copy struct Matrix<@R: u64, @C: u64> {\n    data: [R][C]u64,\n}\nimpl<@R: u64, @K: u64, @C: u64> ops::Mul<Matrix<K, C>> for Matrix<R, K> {\n    type Output = Matrix<R, C>;\n    fn mul(&self, rhs: &Matrix<K, C>) -> Matrix<R, C> {\n        mut out: [R][C]u64 = [[0; C]; R];\n        for r in R {\n            for c in C {\n                mut acc := 0u64;\n                for k in K { acc += self.data[r][k] * rhs.data[k][c]; }\n                out[r][c] = acc;\n            }\n        }\n        Matrix { data: out }\n    }\n}\nfn main() {\n    a := Matrix<2, 2> { data: [[1, 2], [3, 4]] };\n    b := Matrix<2, 2> { data: [[5, 6], [7, 8]] };\n    m := a * b;\n    println(f\"{m.data[0][0]}:{m.data[0][1]}:{m.data[1][0]}:{m.data[1][1]}\");\n}\n",
+    "stdout": "19:22:43:50\n"
+  },
+  {
+    "name": "p5-3-const-expr-array-len",
+    "note": "Phase 5 (P5.3): constant expressions in fixed-array lengths and value-generic fields/functions",
+    "source": "struct Buf<@N: u64> {\n    data: [N * 2 + 1]u64,\n}\nfn dbl<@N: u64>() -> u64 {\n    a: [N * 2]u64 = [1; N * 2];\n    a.len()\n}\nfn main() {\n    b := Buf<3> { data: [1; 3 * 2 + 1] };\n    c: [1 << 3]u64 = [2; 8];\n    println(f\"{b.data.len()}:{dbl<4>()}:{c.len()}\");\n}\n",
+    "stdout": "7:8:8\n"
+  },
+  {
+    "name": "p5-3-fixed-array-refs-closures-dyn",
+    "note": "Phase 5 (P5.3): fixed arrays holding &T, &mut T, &str repeats, Box<Fn>, and Box<dyn>",
+    "source": "interface Meter { fn v(&self) -> u64; }\nstruct M { n: u64 }\nimpl Meter for M { fn v(&self) -> u64 { self.n } }\nfn main() {\n    a := 10u64;\n    b := 20u64;\n    refs: [2]&u64 = [&a, &b];\n    strs: [3]&str = [\"hi\"; 3];\n    fns: [2]Box<Fn<Owned>() -> u64> = [Box::new(|| 1u64), Box::new(|| 2u64)];\n    arr: [2]Box<dyn Meter> = [Box::new(M { n: 3 }), Box::new(M { n: 4 })];\n    mut x := 10u64;\n    mut y := 20u64;\n    mrefs: [2]&mut u64 = [&mut x, &mut y];\n    mut d := 1u64;\n    for r in mrefs { r.* += d; d += 1; }\n    s := refs[0].* + refs[1].* + fns[0]() + fns[1]() + arr[0].v() + arr[1].v();\n    println(f\"{s}:{strs[0]}:{strs[2]}:{x}:{y}\");\n}\n",
+    "stdout": "40:hi:hi:11:22\n"
+  },
+  {
+    "name": "p5-3-fixed-array-consume-partial-drop",
+    "note": "Phase 5 (P5.3): consuming `for x in a` drops remaining elements on break and early return without double-drop or leak",
+    "source": "struct Item { id: u64, s: string }\nimpl Drop for Item {\n    fn drop(&mut self) { print(f\"D{self.id} \"); }\n}\nfn run_ret() -> u64 {\n    a: [3]Item = [\n        Item { id: 100, s: \"a\".to_string() },\n        Item { id: 200, s: \"b\".to_string() },\n        Item { id: 300, s: \"c\".to_string() },\n    ];\n    for x in a { if x.id == 100 { return 1; } }\n    0\n}\nfn main() {\n    a1: [3]Item = [\n        Item { id: 1, s: \"a\".to_string() },\n        Item { id: 2, s: \"b\".to_string() },\n        Item { id: 3, s: \"c\".to_string() },\n    ];\n    for x in a1 { _ := x.id; }\n    print(\"|\");\n    a2: [3]Item = [\n        Item { id: 10, s: \"a\".to_string() },\n        Item { id: 20, s: \"b\".to_string() },\n        Item { id: 30, s: \"c\".to_string() },\n    ];\n    for x in a2 { if x.id == 10 { break; } }\n    print(\"|\");\n    _ := run_ret();\n    println(\"\");\n}\n",
+    "stdout": "D1 D2 D3 |D10 D20 D30 |D100 D200 D300 \n"
+  },
+  {
+    "name": "p5-3-fixed-array-consume-nested-and-result",
+    "note": "Phase 5 (P5.3): consuming `for` over nested boxed arrays, dyn/fn arrays, and E!T arrays",
+    "source": "enum E { Bad }\nfn main() {\n    m: [2][2]Box<u64> = [[Box::new(1), Box::new(2)], [Box::new(3), Box::new(4)]];\n    mut s := 0u64;\n    for row in m { for b in row { s += b.*; } }\n    rs: [2](E!u64) = [Ok(5), Ok(6)];\n    for r in rs {\n        match r {\n            Ok(v) => { s += v; },\n            Err(_) => {},\n        }\n    }\n    println(f\"{s}\");\n}\n",
+    "stdout": "21\n"
+  },
+  {
+    "name": "p5-3-fixed-array-linear-consume",
+    "note": "Phase 5 (P5.3): consuming `for t in a` over fixed array of $linear structs",
+    "source": "$linear struct Tok { id: u64 }\nfn consume(t: Tok) -> u64 { { id } := t; id }\nfn main() {\n    a: [3]Tok = [Tok { id: 4 }, Tok { id: 5 }, Tok { id: 6 }];\n    mut s := 0u64;\n    for t in a { s += consume(t); }\n    println(f\"{s}\");\n}\n",
+    "stdout": "15\n"
+  },
+  {
+    "name": "p5-3-fixed-array-linear-unhandled-reject",
+    "reject": true,
+    "note": "Phase 5 (P5.3): unhandled fixed array of $linear structs is rejected (E6202)",
+    "source": "$linear struct Tok { id: u64 }\nfn main() {\n    a: [2]Tok = [Tok { id: 1 }, Tok { id: 2 }];\n    _ := a[0].id;\n}\n",
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "p5-3-fixed-array-linear-early-return-reject",
+    "reject": true,
+    "note": "Phase 5 (P5.3): early return inside consuming `for` over $linear array is rejected (E6202)",
+    "source": "$linear struct Tok { id: u64 }\nfn consume(t: Tok) { { id } := t; _ := id; }\nfn f() -> u64 {\n    a: [2]Tok = [Tok { id: 1 }, Tok { id: 2 }];\n    for t in a { consume(t); return 1; }\n    0\n}\nfn main() { _ := f(); }\n",
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "p5-3-fixed-array-mut-ref-alias-reject",
+    "reject": true,
+    "note": "Phase 5 (P5.3): duplicating a `&mut T` into two slots of a fixed array is rejected (E0006)",
+    "source": "fn main() {\n    mut x := 1u64;\n    r := &mut x;\n    a: [2]&mut u64 = [r, r];\n    _ := a.len();\n}\n",
+    "diagnostic": "use of moved, borrowed or partially initialized value"
+  },
+  {
+    "name": "p5-3-fixed-array-borrow-escape-reject",
+    "reject": true,
+    "note": "Phase 5 (P5.3): returning a reference indexed out of a fixed array borrowing a local is rejected (E0010)",
+    "source": "fn bad(x: &u64) -> &u64 {\n    local := 9u64;\n    a: [2]&u64 = [x, &local];\n    a[0]\n}\nfn main() { v := 1u64; _ := bad(&v); }\n",
+    "diagnostic": "returned borrow escapes its declared input lifetime"
+  },
+  {
+    "name": "p5-3-option-and-then-map-borrow",
+    "note": "Phase 5 (P5.3 / Borg canary regression fix): Option::and_then and Option::map with borrowed element closures preserve input lifetime",
+    "source": "struct Boxed { s: string }\nimpl Boxed {\n    fn as_view(&self) -> (&str)? { Some(&self.s[..]) }\n}\nfn test_and_then(opt: (&Boxed)?) -> (&str)? {\n    opt.and_then(|x| x.as_view())\n}\nfn test_map(opt: (&Boxed)?) -> (&str)? {\n    opt.map(|x| &x.s[..])\n}\nfn main() {\n    b := Boxed { s: \"hi\".to_string() };\n    if Some(s1) := test_and_then(Some(&b)) {\n        if Some(s2) := test_map(Some(&b)) { println(f\"{s1}:{s2}\"); }\n    }\n}\n",
+    "stdout": "hi:hi\n"
+  },
+  {
+    "name": "p5-3-option-and-then-borrow-escape-reject",
+    "reject": true,
+    "note": "Phase 5 (P5.3 / Borg canary soundness): mismatched input lifetime in Option::and_then closure is still rejected (E0010)",
+    "source": "struct Boxed { s: string }\nimpl Boxed { fn as_view(&self) -> (&str)? { Some(&self.s[..]) } }\nfn bad<a, b>(_k: &a u64, opt: (&b Boxed)?) -> (&a str)? {\n    opt.and_then(|x| x.as_view())\n}\nfn main() { x := 1u64; _ := bad(&x, None); }\n",
+    "diagnostic": "returned borrow escapes its declared input lifetime"
   }
 ]

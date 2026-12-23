@@ -11483,11 +11483,13 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
     ty := r.ty;
     place := r.place;
     base := r.base;
+    via := r.via;
+    rfield := r.field;
     if flag == 0 {
         if base == 0 {
             if place != 0 {
+                require_handled(&mut c, ty, place, slot);
                 if (c.once_env == slot + 1) && (ty == c.once_env_ty) {
-                    require_handled(&mut c, ty, place, slot);
                     once_exit_effects(&mut c, place);
                 }
                 if ownership::cleanup(&mut c.check, place) != 0 {
@@ -11543,26 +11545,85 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
         mir_bridge::emit_const_int(&mut c.mb, flag - 1, t_u64, 0, 0);
     }
     if concrete_type(&mut c, ty) {
-        c.mir_cov += 1;
-        get(&mut c, slot, "%rdi");
-        mut dsym := []u8();
-        if framed(&mut c, ty) {
-            if frame_drops(&mut c, ty) {
-                dsym = drop_in_place_ref(&mut c, ty);
+        if (base == 0) && (via == PARTIAL_ARRAY_VIA) && (rfield != 0) && is_array(&mut c, ty) {
+            consumed_slot := rfield - 1;
+            elem := array_elem(&mut c, ty);
+            n := array_len(&mut c, ty);
+            w := array_elem_bytes(&mut c, elem);
+            mut edsym := []u8();
+            if framed(&mut c, elem) {
+                if frame_drops(&mut c, elem) {
+                    edsym = drop_in_place_ref(&mut c, elem);
+                }
+            } else if needs_drop(&mut c, elem) {
+                edsym = drop_ref_name(&mut c, elem);
+            }
+            if (edsym.len() != 0) && (n != 0) {
+                c.mir_cov += 1;
+                get(&mut c, consumed_slot, "%rax");
+                kslot := save(&mut c);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_copy_slot(&mut c.mb, kslot, consumed_slot, c.mb.mod_mir.types.t_u64, 0);
+                }
+                lhead := label(&mut c);
+                lend := label(&mut c);
+                mark(&mut c, lhead);
+                c.mir_cov += 1;
+                get(&mut c, kslot, "%rax");
+                o(&mut c, "cmpq $");
+                on(&mut c, n);
+                o(&mut c, ",%rax\n");
+                jump(&mut c, "jae", lend);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_cmp_imm_branch(&mut c.mb, mir::CC_GE, kslot, n, lend, 0);
+                }
+                elem_at := invoke(&mut c, "rt_aslotu", three(slot, kslot, imm(&mut c, w)));
+                mut arg_slot := elem_at;
+                if !is_array(&mut c, elem) && !array_record_elem(&mut c, elem) {
+                    arg_slot = array_load_elem(&mut c, elem_at, elem);
+                }
+                c.mir_cov += 1;
+                get(&mut c, arg_slot, "%rdi");
+                if covered {
+                    call_accounted_out(&mut c, edsym);
+                } else {
+                    drop_target_out(&mut c, elem, edsym);
+                }
+                o(&mut c, "incq ");
+                stack_slot(&mut c, kslot);
+                c.out.push(10);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_drop_call(&mut c.mb, arg_slot, edsym, 0);
+                    mir_bridge::emit_inc_slot(&mut c.mb, kslot, c.mb.mod_mir.types.t_u64, 0);
+                }
+                jump(&mut c, "jmp", lhead);
+                mark(&mut c, lend);
             }
         } else {
-            dsym = drop_ref_name(&mut c, ty);
-        }
-        if dsym.len() != 0 {
-            if covered {
-                call_accounted_out(&mut c, dsym);
+            c.mir_cov += 1;
+            get(&mut c, slot, "%rdi");
+            mut dsym := []u8();
+            if framed(&mut c, ty) {
+                if frame_drops(&mut c, ty) {
+                    dsym = drop_in_place_ref(&mut c, ty);
+                }
             } else {
-                drop_target_out(&mut c, ty, dsym);
+                dsym = drop_ref_name(&mut c, ty);
             }
-        }
-        c.mir_cov -= 1;
-        if (c.quiet == 0) && (dsym.len() != 0) && mir_bridge::in_func(&c.mb) {
-            mir_bridge::emit_drop_call(&mut c.mb, slot, dsym, 0);
+            if dsym.len() != 0 {
+                if covered {
+                    call_accounted_out(&mut c, dsym);
+                } else {
+                    drop_target_out(&mut c, ty, dsym);
+                }
+            }
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && (dsym.len() != 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_drop_call(&mut c.mb, slot, dsym, 0);
+            }
         }
     }
     mark(&mut c, done);
@@ -12009,16 +12070,24 @@ fn move_value(c: &mut C, v: Val) -> Val {
                 return val(cslot, v.ty);
             }
         }
-        // Shared-borrow Copy aggregates (`(&T)?`, `(&T, u64)`, `Span<a>`, `W<T: Copy>`, etc.) copy their frame
-        // words and duplicate their live shared loans onto the copy without moving the source.
-        if ((ty_kind(&mut c, v.ty) != 10) || spec_is_copy(&mut c, v.ty)) && is_borrow_copy_record(&mut c, v.ty) {
+        // Shared-borrow Copy aggregates (`(&T)?`, `(&T, u64)`, `Span<a>`, `W<T: Copy>`, `[N]&T`, `[N]&str`)
+        // copy their bytes and duplicate their live shared loans onto the copy without moving the source.
+        if ((ty_kind(&mut c, v.ty) != 10) || spec_is_copy(&mut c, v.ty))
+            && (is_borrow_copy_record(&mut c, v.ty)
+                || (is_array(&mut c, v.ty) && contains_borrow(&mut c, v.ty, 0) && type_is_borrow_copy(&mut c, v.ty, 0))) {
             sres := resource(&mut c, v.t);
             non_temp := is_local_slot(&mut c, v.t) || ((sres != 0) && (c.resources[sres - 1].base != 0));
             sold := place_of(&mut c, v.t);
             if non_temp && (sold != 0) {
                 observe(&mut c, v.t);
                 warn_large_implicit_copy(&mut c, v.ty);
-                cslot := if framed(&mut c, v.ty) { frame_copy(&mut c, v.t, v.ty) } else { mir_word_copy(&mut c, v.t, v.ty) };
+                cslot := if is_array(&mut c, v.ty) {
+                    array_fresh_copy(&mut c, v.t, v.ty)
+                } else if framed(&mut c, v.ty) {
+                    frame_copy(&mut c, v.t, v.ty)
+                } else {
+                    mir_word_copy(&mut c, v.t, v.ty)
+                };
                 own(&mut c, cslot, v.ty);
                 dst := place_of(&mut c, cslot);
                 if dst != 0 {
@@ -19552,6 +19621,17 @@ const CLOSURE_UNBUILT: u64 = 16;
 const CLOSURE_ONCE: u64 = 2048;
 // `^Fn(..) -> R`: an erased closure that owns its environment in a box of its own.
 const CLOSURE_BOXED: u64 = 4096;
+const PARTIAL_ARRAY_VIA: u64 = 18446744073709551614;
+const CONST_OP_ADD: u64 = 1;
+const CONST_OP_SUB: u64 = 2;
+const CONST_OP_MUL: u64 = 3;
+const CONST_OP_DIV: u64 = 4;
+const CONST_OP_REM: u64 = 5;
+const CONST_OP_SHL: u64 = 6;
+const CONST_OP_SHR: u64 = 7;
+const CONST_OP_BITAND: u64 = 8;
+const CONST_OP_BITOR: u64 = 9;
+const CONST_OP_BITXOR: u64 = 10;
 // `Fn<thread_affine>(..)` / `dyn<thread_affine> I`: the value behind the erased type may be bound to
 // its thread (thread_affine), so it is checked across suspension like a handle. Without it an erased
 // callable or `dyn` is not affine, and erasing an affine value into one is refused (E6140).
@@ -22642,7 +22722,7 @@ fn find_implementation_args(c: &mut C, contract: u64, ty: u64, args: []u64) -> u
     bucket_len := c.impl_by_contract[contract].len();
     for bi in bucket_len {
         i := c.impl_by_contract[contract][bi];
-        matched := impl_match(&mut c, i + 1, actual);
+        matched := impl_match_args(&mut c, i + 1, actual, &wanted);
         mut fits := matched.0;
         bindings := matched.1;
         if fits && (nparams != 0) {
@@ -22673,10 +22753,29 @@ fn find_implementation_args(c: &mut C, contract: u64, ty: u64, args: []u64) -> u
 // intern identically (`Box<T>` vs `Box<U>` with both parameters in slot zero),
 // generic implementations must bind their variables and check their bounds.
 fn impl_match(c: &mut C, id: u64, actual: u64) -> (bool, []u64) {
+    return impl_match_args(&mut c, id, actual, &[]u64());
+}
+fn impl_match_args(c: &mut C, id: u64, actual: u64, wanted: &[u64]) -> (bool, []u64) {
     pattern := c.implementations[id - 1].ty;
     r := impl_record(&mut c, generic_impl_key(id));
     if r == 0 {
-        return (same_type(&mut c, pattern, actual) != 0, []u64());
+        if same_type(&mut c, pattern, actual) == 0 {
+            return (false, []u64());
+        }
+        if wanted.len() != 0 {
+            iargs := copy_numbers(&c.implementations[id - 1].args);
+            if iargs.len() != wanted.len() {
+                return (false, []u64());
+            }
+            for k in wanted.len() {
+                g := unalias_generic(&mut c, iargs[k], 0);
+                wk := unalias_generic(&mut c, wanted[k], 0);
+                if same_type(&mut c, g, wk) == 0 {
+                    return (false, []u64());
+                }
+            }
+        }
+        return (true, []u64());
     }
     count := c.impl_params[r - 1].tnames.len();
     mut map := []u64();
@@ -22686,12 +22785,65 @@ fn impl_match(c: &mut C, id: u64, actual: u64) -> (bool, []u64) {
     if !type_matches(&mut c, pattern, actual, &mut map) {
         return (false, []u64());
     }
+    if wanted.len() != 0 {
+        iargs := copy_numbers(&c.implementations[id - 1].args);
+        if iargs.len() != wanted.len() {
+            return (false, []u64());
+        }
+        for k in wanted.len() {
+            g := iargs[k];
+            wk := unalias_generic(&mut c, wanted[k], 0);
+            if !type_matches(&mut c, g, wk, &mut map) {
+                gu := unalias_generic(&mut c, g, 0);
+                if (gu == g) || !type_matches(&mut c, gu, wk, &mut map) {
+                    return (false, []u64());
+                }
+            }
+        }
+    }
     sets := copy_constraints(&c.impl_params[r - 1].interfaces);
+    bounds := copy_numbers(&c.impl_params[r - 1].bounds);
     infer_from_callables(&mut c, &sets, &mut map);
     eqs := copy_numbers(&c.impl_params[r - 1].assoc_eqs);
     for i in count {
         if map[i] == NO_TYPE {
             return (false, []u64());
+        }
+        if i < bounds.len() {
+            mask := bounds[i];
+            if ((mask & EFFECT_PARAM_BIT) == 0) && ((mask & 4) == 0) {
+                bty := map[i];
+                if (mask & 1) != 0 {
+                    mut tr := []u64();
+                    if transfer_capability(&mut c, bty, 0, &mut tr, 0) == 0 {
+                        return (false, []u64());
+                    }
+                }
+                if (mask & 2) != 0 {
+                    mut tr := []u64();
+                    if transfer_capability(&mut c, bty, 1, &mut tr, 0) == 0 {
+                        return (false, []u64());
+                    }
+                }
+                if ((mask & 16) != 0) && !plain_storage(&mut c, bty) {
+                    return (false, []u64());
+                }
+                if (mask & COPY_BOUND_BIT) != 0 {
+                    mut ok_copy := type_is_borrow_copy(&mut c, bty, 0);
+                    if (ty_kind(&mut c, bty) == 10) && !spec_is_copy(&mut c, bty) {
+                        ok_copy = false;
+                    }
+                    if !ok_copy {
+                        return (false, []u64());
+                    }
+                }
+                if (mask & 8) != 0 {
+                    mut tr := []u64();
+                    if !owned_walk(&mut c, bty, &mut tr) {
+                        return (false, []u64());
+                    }
+                }
+            }
         }
         if i < sets.len() {
             for k in sets[i].len() {
@@ -22744,7 +22896,10 @@ fn type_matches(c: &mut C, pattern: u64, actual: u64, map: &mut []u64) -> bool {
             return true;
         }
         old := map[i];
-        return same_type(&mut c, old, actual) != 0;
+        if same_type(&mut c, old, actual) != 0 {
+            return true;
+        }
+        return same_type(&mut c, unalias_generic(&mut c, old, 0), unalias_generic(&mut c, actual, 0)) != 0;
     }
     // An exact composite still has to populate `map`. For closed leaves there
     // is nothing to bind and ordinary type equality is sufficient.
@@ -22757,6 +22912,25 @@ fn type_matches(c: &mut C, pattern: u64, actual: u64, map: &mut []u64) -> bool {
     }
     if pk == 31 {
         return ty_arg(&mut c, pattern) == ty_arg(&mut c, a);
+    }
+    if pk == 45 {
+        if ty_mode(&mut c, pattern) != ty_mode(&mut c, a) {
+            return false;
+        }
+        if !type_matches(&mut c, ty_arg(&mut c, pattern), ty_arg(&mut c, a), &mut map) {
+            return false;
+        }
+        pargs := type_args(&mut c, pattern);
+        aargs := type_args(&mut c, a);
+        if pargs.len() != aargs.len() {
+            return false;
+        }
+        for k in pargs.len() {
+            if !type_matches(&mut c, pargs[k], aargs[k], &mut map) {
+                return false;
+            }
+        }
+        return true;
     }
     if pk == 32 {
         if !type_matches(&mut c, ty_arg(&mut c, pattern), ty_arg(&mut c, a), &mut map) {
@@ -22802,13 +22976,27 @@ fn type_matches(c: &mut C, pattern: u64, actual: u64, map: &mut []u64) -> bool {
 // The symbol an interface method resolves to for `ty`: the method itself, or - in a generic
 // implementation - its specialisation for the bindings that make the implementation fit `ty`.
 fn interface_symbol(c: &mut C, contract: u64, ty: u64, actual: u64, own: &[u64]) -> []u8 {
+    return interface_symbol_args(&mut c, contract, ty, &[]u64(), actual, &own);
+}
+fn interface_symbol_args(c: &mut C, contract: u64, ty: u64, iargs: &[u64], actual: u64, own: &[u64]) -> []u8 {
     if c.funcs[actual].types == 0 {
         return c.funcs[actual].name.clone();
     }
-    implementation := find_implementation(&mut c, contract, ty);
+    implementation := find_implementation_args(&mut c, contract, ty, copy_numbers(&iargs));
     base := base_type(&mut c, ty);
+    mut wanted := []u64();
+    nparams := c.interfaces[contract - 1].params.len();
+    if nparams != 0 {
+        if iargs.len() == nparams {
+            for k in iargs.len() {
+                wanted.push(base_type(&mut c, iargs[k]));
+            }
+        } else {
+            wanted = iface_default_args(&mut c, contract, base);
+        }
+    }
     // The implementation's parameters (when it is generic), then the method's own.
-    mut bindings := impl_match(&mut c, implementation, base).1;
+    mut bindings := impl_match_args(&mut c, implementation, base, &wanted).1;
     for k in own.len() {
         bindings.push(own[k]);
     }
@@ -23742,7 +23930,150 @@ fn checked_value_argument(c: &mut C, expected: u64) -> u64 {
 }
 // A value argument of a record type (`8` in `Ring<u64, 8>`): a value parameter in scope stands
 // for its binding (or, in a template, for itself), anything else is a compile-time constant.
+fn const_expr_eval(c: &mut C, op: u64, a: u64, b: u64) -> u64 {
+    if op == CONST_OP_ADD {
+        out := a.wrap_add(b);
+        if out < a { fail(&mut c, "constant length expression overflows u64"); }
+        return out;
+    }
+    if op == CONST_OP_SUB {
+        if a < b { fail(&mut c, "constant length expression underflows u64"); }
+        return a - b;
+    }
+    if op == CONST_OP_MUL {
+        if (b != 0) && (a > 18446744073709551615 / b) {
+            fail(&mut c, "constant length expression overflows u64");
+        }
+        return a * b;
+    }
+    if op == CONST_OP_DIV {
+        if b == 0 { fail(&mut c, "constant length expression divides by zero"); }
+        return a / b;
+    }
+    if op == CONST_OP_REM {
+        if b == 0 { fail(&mut c, "constant length expression divides by zero"); }
+        return a % b;
+    }
+    if op == CONST_OP_SHL {
+        if b >= 64 { fail(&mut c, "constant length shift amount must be below 64"); }
+        return a << b;
+    }
+    if op == CONST_OP_SHR {
+        if b >= 64 { fail(&mut c, "constant length shift amount must be below 64"); }
+        return a >> b;
+    }
+    if op == CONST_OP_BITAND { return a & b; }
+    if op == CONST_OP_BITOR { return a | b; }
+    if op == CONST_OP_BITXOR { return a ^ b; }
+    fail(&mut c, "unsupported constant length operator");
+    return 0;
+}
+fn const_expr_make(c: &mut C, op: u64, left0: u64, right0: u64) -> u64 {
+    mut left := left0;
+    while (left != NO_TYPE) && is_type_id(left) && (ty_kind(&mut c, left) == 10) {
+        left = ty_arg(&mut c, left);
+    }
+    mut right := right0;
+    while (right != NO_TYPE) && is_type_id(right) && (ty_kind(&mut c, right) == 10) {
+        right = ty_arg(&mut c, right);
+    }
+    if (ty_kind(&mut c, left) == 31) && (ty_kind(&mut c, right) == 31) {
+        return intern(&mut c, 31, const_expr_eval(&mut c, op, ty_arg(&mut c, left), ty_arg(&mut c, right)));
+    }
+    return intern_args(&mut c, 45, left, op, []u64(), []u64[right]);
+}
+fn const_expr_op(k: u64) -> u64 {
+    if k == 43 { return CONST_OP_ADD; }
+    if k == 45 { return CONST_OP_SUB; }
+    if k == 42 { return CONST_OP_MUL; }
+    if k == 47 { return CONST_OP_DIV; }
+    if k == 37 { return CONST_OP_REM; }
+    if k == 271 { return CONST_OP_SHL; }
+    if k == 272 { return CONST_OP_SHR; }
+    if k == 38 { return CONST_OP_BITAND; }
+    if k == 124 { return CONST_OP_BITOR; }
+    if k == 94 { return CONST_OP_BITXOR; }
+    return 0;
+}
+fn const_expr_op_str(op: u64) -> string {
+    if op == CONST_OP_ADD { return "+"; }
+    if op == CONST_OP_SUB { return "-"; }
+    if op == CONST_OP_MUL { return "*"; }
+    if op == CONST_OP_DIV { return "/"; }
+    if op == CONST_OP_REM { return "%"; }
+    if op == CONST_OP_SHL { return "<<"; }
+    if op == CONST_OP_SHR { return ">>"; }
+    if op == CONST_OP_BITAND { return "&"; }
+    if op == CONST_OP_BITOR { return "|"; }
+    if op == CONST_OP_BITXOR { return "^"; }
+    return "?";
+}
+fn type_level_const_primary(c: &mut C, expected: u64) -> u64 {
+    if eat(&mut c, "(") {
+        inner := type_level_const_expr(&mut c, 0, expected, false);
+        expect(&mut c, ")");
+        return inner;
+    }
+    if kind(&mut c) == 1 {
+        name_text := tok_text(&mut c, c.pos);
+        vp := value_param(&mut c, name_text);
+        if vp != 0 {
+            if c.type_bounds[vp - 1] / 8 != expected {
+                fail(&mut c, "value parameter type does not match the declared argument type");
+            }
+            advance(&mut c);
+            i := vp - 1;
+            if c.bindings.len() != 0 {
+                mut bv := c.bindings[i];
+                while (bv != NO_TYPE) && is_type_id(bv) && (ty_kind(&mut c, bv) == 10) {
+                    bv = ty_arg(&mut c, bv);
+                }
+                return bv;
+            }
+            return intern_args(&mut c, 9, i, c.type_bounds[i], []u64(), []u64());
+        }
+    }
+    at := c.pos;
+    v := ct_primary(&mut c);
+    if v.ty == ct_tag_ty() {
+        fail(&mut c, "a value argument is an integer or a bool, not a target tag");
+    }
+    ct_value_fits(&mut c, v, expected, at);
+    return intern(&mut c, 31, v.value);
+}
+fn type_level_const_expr(c: &mut C, min: u64, expected: u64, stop_gt: bool) -> u64 {
+    mut left := type_level_const_primary(&mut c, expected);
+    while true {
+        mut k := kind(&mut c);
+        mut joined := false;
+        if (k == 60) || ((k == 62) && !stop_gt) {
+            here := c.pos;
+            if (kind_at(&mut c, here + 1) == k) && (c.toks[here].end == c.toks[here + 1].start) {
+                joined = true;
+                if k == 60 { k = 271; } else { k = 272; }
+            }
+        }
+        op := const_expr_op(k);
+        if op == 0 {
+            break;
+        }
+        p := prec(k);
+        if (p == 0) || (p <= min) {
+            break;
+        }
+        advance(&mut c);
+        if joined {
+            advance(&mut c);
+        }
+        right := type_level_const_expr(&mut c, p, expected, stop_gt);
+        left = const_expr_make(&mut c, op, left, right);
+    }
+    return left;
+}
 fn type_level_value(c: &mut C, expected: u64) -> u64 {
+    if !is_bool(&mut c, expected) && (expected == 0) {
+        return type_level_const_expr(&mut c, 0, expected, true);
+    }
     if kind(&mut c) == 1 {
         name_text := tok_text(&mut c, c.pos);
         vp := value_param(&mut c, name_text);
@@ -24792,7 +25123,7 @@ fn project_args(c: &mut C, base: u64, mode: u64, args: []u64, given: u64) -> u64
         }
         return intern_args(&mut c, 30, b, mode, []u64(), iargs);
     }
-    implementation := find_implementation_args(&mut c, contract, b, iargs);
+    implementation := find_implementation_args(&mut c, contract, b, copy_numbers(&iargs));
     if implementation == 0 {
         fail(&mut c, "missing interface implementation for an associated type");
     }
@@ -24800,7 +25131,7 @@ fn project_args(c: &mut C, base: u64, mode: u64, args: []u64, given: u64) -> u64
     item := &c.implementations[implementation - 1];
     names := copy_names(&item.assoc_names);
     types := copy_numbers(&item.assoc_types);
-    bindings := impl_match(&mut c, implementation, b).1;
+    bindings := impl_match_args(&mut c, implementation, b, &iargs).1;
     for j in names.len() {
         if same(names[j], name) {
             mut out := types[j];
@@ -24832,7 +25163,7 @@ fn ty_closed(c: &mut C, ty: u64) -> bool {
         }
     }
     k := ty_kind(&mut c, ty);
-    mut closed := (k != 9) && (k != 30) && (k != 32);
+    mut closed := (k != 9) && (k != 30) && (k != 32) && (k != 45);
     if closed && (k == 8) && is_union(&mut c, ty) {
         closed = false;
     }
@@ -24882,6 +25213,12 @@ fn bind_types(c: &mut C, ty: u64, map: &[u64]) -> u64 {
         }
         return project_args(&mut c, base, mode, bound_args, 1);
     }
+    if k == 45 {
+        left := bind_types(&mut c, arg, &map);
+        bargs := type_args(&mut c, ty);
+        right := bind_types(&mut c, bargs[0], &map);
+        return const_expr_make(&mut c, mode, left, right);
+    }
     if types::arg_is_type(k) && (k != types::TY_SPEC) {
         arg = bind_types(&mut c, arg, &map);
     }
@@ -24895,6 +25232,9 @@ fn bind_types(c: &mut C, ty: u64, map: &[u64]) -> u64 {
                 l = ty_arg(&mut c, l);
             }
             if (l != NO_TYPE) && is_type_id(l) && (ty_kind(&mut c, l) == 31) {
+                if ty_arg(&mut c, l) == 0 {
+                    fail(&mut c, "an array length is a positive integer constant");
+                }
                 return intern_args(&mut c, 32, arg, ty_arg(&mut c, l), []u64(), []u64());
             }
             return intern_args(&mut c, 32, arg, 0, []u64(), []u64[l]);
@@ -25224,8 +25564,8 @@ fn types_equal_core(
         }
         return types_equal_core(&mut c, aa, ea, region_mode, &mut map, depth + 1);
     }
-    // 9. Fixed arrays (`[N]T`: `mode` = length, `arg` = element type, `args` = parametric length).
-    if ak == 32 {
+    // 9. Fixed arrays (`[N]T`) and constant length expressions (`N * 2`).
+    if (ak == 32) || (ak == 45) {
         if ty_mode(&mut c, actual) != ty_mode(&mut c, expected) {
             return false;
         }
@@ -25578,7 +25918,7 @@ fn push_source_pointee(out: &mut []u8, c: &mut C, ty: u64, signatures: bool) {
     }
 }
 fn source_type_name(c: &mut C, ty: u64) -> []u8 {
-    return spell_type(&mut c, false, ty);
+    return spell_type(&mut c, true, ty);
 }
 // For a mismatch show what a nested closure accepts and returns, not a compiler
 // environment record. Selectors still need to distinguish two concrete closures.
@@ -25684,6 +26024,17 @@ fn spell_type(c: &mut C, signatures: bool, ty: u64) -> []u8 {
         decimal(&mut out, arg);
         return out;
     }
+    if k == 45 {
+        bargs := type_args(&mut c, ty);
+        push_bytes(&mut out, spell_type(&mut c, signatures, arg));
+        push_bytes(&mut out, " ");
+        push_bytes(&mut out, const_expr_op_str(ty_mode(&mut c, ty)).bytes());
+        push_bytes(&mut out, " ");
+        if bargs.len() != 0 {
+            push_bytes(&mut out, spell_type(&mut c, signatures, bargs[0]));
+        }
+        return out;
+    }
     if k == 39 {
         push_bytes(&mut out, c.decls[distinct_decl(&c, ty)].name);
         return out;
@@ -25752,8 +26103,13 @@ fn spell_type(c: &mut C, signatures: bool, ty: u64) -> []u8 {
     }
     if k == 32 {
         out.push(91);
-        if type_args(&mut c, ty).len() != 0 {
-            out.push(78);
+        largs := type_args(&mut c, ty);
+        if largs.len() != 0 {
+            if ty_kind(&mut c, largs[0]) == 45 {
+                push_bytes(&mut out, spell_type(&mut c, signatures, largs[0]));
+            } else {
+                out.push(78);
+            }
         } else {
             decimal(&mut out, ty_mode(&mut c, ty));
         }
@@ -27893,27 +28249,18 @@ fn bracket_separator(c: &mut C, p: u64) -> u64 {
 // one way, and `([4]f32)[]` / `[4](f32[])` say which is meant.
 fn fixed_array_type(c: &mut C) -> u64 {
     expect(&mut c, "[");
-    mut lenty := NO_TYPE;
+    mut lenty := type_level_const_expr(&mut c, 0, 0, false);
+    // A binding may arrive behind an indirection (kind 10), as value_param_value says.
+    while (lenty != NO_TYPE) && is_type_id(lenty) && (ty_kind(&mut c, lenty) == 10) {
+        lenty = ty_arg(&mut c, lenty);
+    }
     mut n := 0;
-    if (kind(&mut c) == 1) && (value_param(&mut c, tok_text(&mut c, c.pos)) != 0) && (kind_at(&mut c, c.pos + 1) == 93) {
-        lenty = type_level_value(&mut c, 0);
-        // A binding may arrive behind an indirection (kind 10), as value_param_value says.
-        while (lenty != NO_TYPE) && is_type_id(lenty) && (ty_kind(&mut c, lenty) == 10) {
-            lenty = ty_arg(&mut c, lenty);
-        }
-        if ty_kind(&mut c, lenty) == 31 {
-            n = ty_arg(&mut c, lenty);
-            if n == 0 {
-                fail(&mut c, "an array length is a positive integer constant");
-            }
-            lenty = NO_TYPE;
-        }
-    } else {
-        v := ct_expr(&mut c, 0);
-        if (v.ty != 0) || (v.value == 0) {
+    if ty_kind(&mut c, lenty) == 31 {
+        n = ty_arg(&mut c, lenty);
+        if n == 0 {
             fail(&mut c, "an array length is a positive integer constant");
         }
-        n = v.value;
+        lenty = NO_TYPE;
     }
     expect(&mut c, "]");
     mut elem := 0;
@@ -56400,6 +56747,109 @@ fn infer_callable_type(c: &mut C, formal: u64, actual: u64, map: &mut []u64) {
     }
     return;
 }
+fn collect_callable_param_regions(c: &mut C, expected0: u64, actual0: u64, is_closure: bool, rmap: &mut []u64) {
+    if (expected0 == 0) || (expected0 == NO_TYPE) || !is_type_id(expected0)
+        || (actual0 == 0) || (actual0 == NO_TYPE) || !is_type_id(actual0) {
+        return;
+    }
+    expected := base_type(&mut c, expected0);
+    actual := base_type(&mut c, actual0);
+    ek := ty_kind(&mut c, expected);
+    ak := ty_kind(&mut c, actual);
+    if ek != ak {
+        return;
+    }
+    ar := type_regions(&mut c, actual);
+    er := type_regions(&mut c, expected);
+    for j in ar.len() {
+        r := ar[j];
+        if (r == 0) || (r == STATIC_REGION) || (is_closure && (r == 1)) {
+            continue;
+        }
+        target := if j < er.len() { er[j] } else { NO_TYPE };
+        mut seen := false;
+        for m in rmap.len() / 2 {
+            if rmap[m * 2] == r {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            rmap.push(r);
+            rmap.push(target);
+        }
+    }
+    if types::arg_is_type(ek) && (ek != types::TY_SPEC) {
+        collect_callable_param_regions(&mut c, ty_arg(&mut c, expected), ty_arg(&mut c, actual), is_closure, &mut rmap);
+    }
+    ea := type_args(&mut c, expected);
+    aa := type_args(&mut c, actual);
+    if ea.len() == aa.len() {
+        for j in ea.len() {
+            collect_callable_param_regions(&mut c, ea[j], aa[j], is_closure, &mut rmap);
+        }
+    }
+}
+fn apply_callable_region_map(c: &mut C, ty: u64, rmap: &[u64]) -> u64 {
+    if (rmap.len() == 0) || (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return ty;
+    }
+    k := ty_kind(&mut c, ty);
+    mode := ty_mode(&mut c, ty);
+    mut arg := ty_arg(&mut c, ty);
+    mut changed := false;
+    if types::arg_is_type(k) && (k != types::TY_SPEC) {
+        narg := apply_callable_region_map(&mut c, arg, &rmap);
+        if narg != arg {
+            arg = narg;
+            changed = true;
+        }
+    }
+    rs_old := type_regions(&mut c, ty);
+    mut rs := []u64();
+    mut drop_single := false;
+    for i in rs_old.len() {
+        r := rs_old[i];
+        mut rep := r;
+        mut matched := false;
+        for m in rmap.len() / 2 {
+            if rmap[m * 2] == r {
+                rep = rmap[m * 2 + 1];
+                matched = true;
+                break;
+            }
+        }
+        if matched && (rep == NO_TYPE) {
+            changed = true;
+            if (rs_old.len() == 1) && ((k == 5) || (k == 7) || (k == 27)) {
+                drop_single = true;
+            } else {
+                rs.push(0);
+            }
+        } else {
+            if rep != r {
+                changed = true;
+            }
+            rs.push(rep);
+        }
+    }
+    if drop_single {
+        rs = []u64();
+    }
+    mut args := type_args(&mut c, ty);
+    for i in args.len() {
+        na := apply_callable_region_map(&mut c, args[i], &rmap);
+        if na != args[i] {
+            args[i] = na;
+            changed = true;
+        }
+    }
+    if !changed {
+        return ty;
+    }
+    env := ty_env(&mut c, ty);
+    return intern_env(&mut c, k, arg, mode, rs, args, env);
+}
 fn infer_callable(c: &mut C, bound: u64, actual: u64, map: &mut []u64) {
     bp := type_args(&mut c, bound);
     ap := type_args(&mut c, actual);
@@ -56409,8 +56859,20 @@ fn infer_callable(c: &mut C, bound: u64, actual: u64, map: &mut []u64) {
     for i in bp.len() {
         infer_callable_type(&mut c, bp[i], ap[i], &mut map);
     }
+    is_cl := ty_kind(&mut c, actual) == 20;
+    mut rmap := []u64();
+    for i in bp.len() {
+        eb := bound_or_unknown(&mut c, bp[i], &map);
+        if eb != NO_TYPE {
+            collect_callable_param_regions(&mut c, eb, ap[i], is_cl, &mut rmap);
+        }
+    }
     br := ty_arg(&mut c, bound);
-    infer_callable_type(&mut c, br, ty_arg(&mut c, actual), &mut map);
+    mut ar := ty_arg(&mut c, actual);
+    if rmap.len() != 0 {
+        ar = apply_callable_region_map(&mut c, ar, &rmap);
+    }
+    infer_callable_type(&mut c, br, ar, &mut map);
     return;
 }
 // Whether the token after an operand ends the expression it is in, so the operand's type is the
@@ -56799,10 +57261,22 @@ fn typed_binding_ahead_at(c: &mut C, name_pos: u64) -> bool {
     }
     mut i := name_pos + 2;
     mut depth := 0;
+    mut bdepth := 0;
     while true {
         k := kind_at(&mut c, i);
         if k == 0 {
             return false;
+        }
+        if (bdepth > 0) && ((k == 60) || (k == 62))
+            && (kind_at(&mut c, i + 1) == k)
+            && (c.toks[i].end == c.toks[i + 1].start) {
+            i += 2;
+            continue;
+        }
+        if k == 91 {
+            bdepth += 1;
+        } else if (k == 93) && (bdepth > 0) {
+            bdepth -= 1;
         }
         if (k == 60) || (k == 40) || (k == 91) {
             depth += 1;
@@ -57638,7 +58112,11 @@ fn array_elem_bytes(c: &mut C, alias: u64) -> u64 {
     }
     k := ty_kind(&mut c, ty);
     if k == 32 {
-        return array_elem_bytes(&mut c, ty_arg(&mut c, ty)) * ty_mode(&mut c, ty);
+        eb := array_elem_bytes(&mut c, ty_arg(&mut c, ty));
+        if array_parametric(&mut c, ty) {
+            return eb;
+        }
+        return eb * ty_mode(&mut c, ty);
     }
     if (k == 8) && (c.decls[type_decl(&c, ty)].repr != NO_TYPE) {
         arepr := c.decls[type_decl(&c, ty)].repr;
@@ -57672,9 +58150,20 @@ fn array_elem_bytes(c: &mut C, alias: u64) -> u64 {
     if k == 22 {
         return 4;
     }
-    // An owner - bytes, a string, a vector, a record that owns data, an enum or an option - is the
-    // one word that owns it.
-    if (k == 3) || (k == 4) || (k == 6) || (k == 8) || (k == 38) {
+    // An owner, reference, boxed callable/dyn object, function pointer, atomic, lock, task, job,
+    // raw pointer, erased error, unit, or type parameter (template placeholder): one word.
+    if (k == 2) || (k == 3) || (k == 4) || (k == 6) || (k == 7) || (k == 8) || (k == 9)
+        || (k == 11) || (k == 12) || (k == 13) || (k == 14) || (k == 16) || (k == 25)
+        || (k == 29) || (k == 33) || (k == 34) || (k == 37) || (k == 38) || (k == 44) {
+        return 8;
+    }
+    if k == 20 {
+        if (ty_mode(&mut c, ty) & CLOSURE_BOXED) != 0 {
+            return 8;
+        }
+        if ty_env(&mut c, ty) != 0 {
+            return value_bytes(&mut c, ty);
+        }
         return 8;
     }
     return 0;
@@ -57688,6 +58177,18 @@ fn array_owned(c: &mut C, ty: u64) -> bool {
 // an owner, a record, an array - is reached through its place.
 fn array_read_elem(c: &mut C, elem: u64) -> bool {
     if is_array(&mut c, elem) || array_record_elem(&mut c, elem) || needs_drop(&mut c, elem) {
+        return false;
+    }
+    ek_raw := ty_kind(&mut c, elem);
+    if ((ek_raw == 10) && !spec_is_copy(&mut c, elem)) || ((ek_raw == 9) && !tparam_is_copy(&mut c, elem)) {
+        return false;
+    }
+    ety := base_type(&mut c, elem);
+    ek := ty_kind(&mut c, ety);
+    if (ek == 7) && (ty_mode(&mut c, ety) != 0) {
+        return false;
+    }
+    if (ek == 11) || ((ek == 39) && (c.decls[distinct_decl(&c, ety)].is_copy == 0)) {
         return false;
     }
     return true;
@@ -57754,7 +58255,7 @@ fn affine_nodrop(c: &mut C, ty: u64) -> bool {
         return c.decls[distinct_decl(&c, ty)].is_copy == 0;
     }
     return (ty_kind(&mut c, ty) == 7) || is_borrow_copy_record(&mut c, ty)
-        || (array_moves(&mut c, ty) && !needs_drop(&mut c, ty));
+        || (is_array(&mut c, ty) && (array_moves(&mut c, ty) || contains_borrow(&mut c, ty, 0)) && !needs_drop(&mut c, ty));
 }
 // The frame of the function just compiled: larger than a page, the output gets stack probes, so the
 // frame is touched a page at a time from the top and can never step over a stack's guard page; larger
@@ -57799,7 +58300,10 @@ fn array_check(c: &mut C, ty: u64) {
 // its address. Word 0 is the last slot allocated (the lowest address), word j is `word0 - j`.
 fn array_storage(c: &mut C, ty: u64) -> u64 {
     array_check(&mut c, ty);
-    words := (array_bytes(&mut c, ty) + 7) / 8;
+    mut words := (array_bytes(&mut c, ty) + 7) / 8;
+    if words == 0 {
+        words = 1;
+    }
     align := type_align(&mut c, ty);
     if align > 8 {
         return frame_alloc_as_aligned(&mut c, words, align, 0);
@@ -57946,8 +58450,11 @@ fn array_store_elem(c: &mut C, addr: u64, elem: u64, value: Val) {
         caddr_store(&mut c, addr, base_type(&mut c, elem), value.t);
         return;
     }
-    if needs_drop(&mut c, elem) {
-        // The element's owner moves into the array.
+    eb := base_type(&mut c, elem);
+    ebk := ty_kind(&mut c, eb);
+    if needs_drop(&mut c, elem) || (ebk == 11) || ((ebk == 7) && (ty_mode(&mut c, eb) != 0))
+        || ((ebk == 39) && (c.decls[distinct_decl(&c, eb)].is_copy == 0)) {
+        // An owner or move-only element moves into the array.
         move_out(&mut c, val(value.t, value.ty));
     }
     c.mir_cov += 1;
@@ -57987,26 +58494,30 @@ fn array_literal(c: &mut C, ty: u64) -> Val {
         fail(&mut c, "an array starts full: give its elements, or one element repeated (`[0; N]`)");
     }
     mut count := 0;
-    mut elem_slots := []u64();
     track_borrows := (c.raw == 0) && contains_borrow(&mut c, elem, 0);
+    out_arr := own(&mut c, store, ty);
+    dst_place := if track_borrows { place_of(&mut c, store) } else { 0 };
     while true {
         estart := c.pos;
         mut v := expr_expected(&mut c, 0, elem);
         v = adopt_value(&mut c, v, estart, c.pos, elem);
         require_type(&mut c, v.ty, elem);
-        if track_borrows {
-            elem_slots.push(v.t);
-        }
         if (count == 0) && is(&mut c, ";") {
-            if !plain_copy_elem(&mut c, elem) && !uninit_storage(&mut c, elem) {
+            eb_rep := base_type(&mut c, elem);
+            ek_rep := ty_kind(&mut c, eb_rep);
+            shared_rep := (((ek_rep == 5) || (ek_rep == 7) || (ek_rep == 27) || (borrowed_object(&mut c, eb_rep) != 0))
+                && (ty_mode(&mut c, eb_rep) == 0)) || is_borrow_copy_record(&mut c, elem);
+            if !plain_copy_elem(&mut c, elem) && !uninit_storage(&mut c, elem) && !shared_rep {
                 fail(
                     &mut c,
                     "a repeated element must be a plain value: `[x; N]` writes N byte copies of one value, so an element that holds storage (a record, a string, a vector) would be shared by every element and dropped once per element; give the elements (`[a, b, c]`) or fill the array in a loop"
                 );
             }
             advance(&mut c);
+            old_unbound := types::replace(&mut c.ct_unbound, 0);
             r := ct_expr(&mut c, 0);
-            if ((r.ty != 0) || (r.value != n)) && !array_parametric(&mut c, ty) && (c.ct_unbound == 0) {
+            rep_unbound := types::replace(&mut c.ct_unbound, old_unbound);
+            if ((r.ty != 0) || (r.value != n)) && !array_parametric(&mut c, ty) && (rep_unbound == 0) {
                 mut msg := copy_bytes("this repeat makes ");
                 decimal(&mut msg, r.value);
                 push_bytes(&mut msg, " elements, and `");
@@ -58016,6 +58527,12 @@ fn array_literal(c: &mut C, ty: u64) -> Val {
                 fail(&mut c, msg);
             }
             expect(&mut c, "]");
+            if track_borrows && (dst_place != 0) {
+                sp := place_of(&mut c, v.t);
+                if sp != 0 {
+                    storage_bonds(&mut c, sp, dst_place);
+                }
+            }
             array_store_elem(&mut c, store, elem, v);
             if 1 < n {
                 mut args := one(store);
@@ -58024,11 +58541,13 @@ fn array_literal(c: &mut C, ty: u64) -> Val {
                 invoke(&mut c, "rt_array_rep", args);
             }
             c.array_fresh.push(store);
-            out_rep := own(&mut c, store, ty);
-            if track_borrows && (elem_slots.len() != 0) {
-                storage_bonds(&mut c, elem_slots[0], store);
+            return out_arr;
+        }
+        if track_borrows && (dst_place != 0) {
+            sp := place_of(&mut c, v.t);
+            if sp != 0 {
+                storage_bonds(&mut c, sp, dst_place);
             }
-            return out_rep;
         }
         if count < n {
             at := array_offset(&mut c, store, count * w);
@@ -58053,12 +58572,6 @@ fn array_literal(c: &mut C, ty: u64) -> Val {
         fail(&mut c, msg);
     }
     c.array_fresh.push(store);
-    out_arr := own(&mut c, store, ty);
-    if track_borrows {
-        for bi in elem_slots.len() {
-            storage_bonds(&mut c, elem_slots[bi], store);
-        }
-    }
     return out_arr;
 }
 // The largest value a `u64` term can have by the facts: the least literal bound `t < L` (`L - 1`) or
@@ -58299,8 +58812,19 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: []u8) -> V
     set_target(&mut c, slot, target, slot + 1);
     if (access == 0) && array_read_elem(&mut c, elem) {
         result := array_load_elem(&mut c, slot, elem);
+        if (c.raw == 0) && (contains_borrow(&mut c, elem, 0) || may_hide_borrow(&mut c, elem)) {
+            own(&mut c, result, elem);
+            projected_source(&mut c, root, result, elem);
+        }
         release_temporary(&mut c, slot);
         return val(result, elem);
+    }
+    if (access == 0) && !projection_ahead(&mut c) && is_borrow_copy_record(&mut c, elem) && framed(&mut c, elem) {
+        copied := frame_copy(&mut c, slot, elem);
+        own(&mut c, copied, elem);
+        projected_source(&mut c, root, copied, elem);
+        release_temporary(&mut c, slot);
+        return val(copied, elem);
     }
     if (access == 0) && !projection_ahead(&mut c) && (tparam_is_copy(&mut c, elem) || spec_is_copy(&mut c, elem)) {
         if is_copy_record(&mut c, elem) && framed(&mut c, elem) {
@@ -60126,7 +60650,8 @@ fn instance_edge(c: &mut C, slot: u64, callee: u64, index: u64, grows: bool) {
 fn type_payload(k: u64) -> bool {
     return (k == 6) || (k == 7) || (k == 10) || (k == 11) || (k == 12) || (k == 13)
         || (k == 16) || (k == 20) || (k == 25) || (k == 26) || (k == 27) || (k == 28) || (k == 29)
-        || (k == 30) || (k == 32) || (k == 34) || (k == 35) || (k == 36) || (k == 38) || (k == 39);
+        || (k == 30) || (k == 32) || (k == 34) || (k == 35) || (k == 36) || (k == 38) || (k == 39)
+        || (k == 45);
 }
 fn instance_argument(c: &mut C, ty: u64, callee: u64, index: u64, grows: bool) {
     k := ty_kind(&mut c, ty);
@@ -62415,9 +62940,9 @@ fn emit_resolved_call(
                         own.push(map[k]);
                     }
                 }
-                actual := resolve_interface_method_args(&mut c, contract, self, iargs, name);
+                actual := resolve_interface_method_args(&mut c, contract, self, copy_numbers(&iargs), name);
                 destination = c.funcs[actual].module.clone();
-                symbol = interface_symbol(&mut c, contract, self, actual, &own);
+                symbol = interface_symbol_args(&mut c, contract, self, &iargs, actual, &own);
             }
         }
     }
@@ -62704,9 +63229,9 @@ fn specialized_function_value(c: &mut C, index: u64, map: []u64) -> Val {
                 own.push(map[k]);
             }
         }
-        actual := resolve_interface_method_args(&mut c, contract, self, iargs, name);
+        actual := resolve_interface_method_args(&mut c, contract, self, copy_numbers(&iargs), name);
         module := c.funcs[actual].module.clone();
-        symbol := interface_symbol(&mut c, contract, self, actual, &own);
+        symbol := interface_symbol_args(&mut c, contract, self, &iargs, actual, &own);
         label := mangle_name(&mut c, module, symbol);
         slot := mir_func_addr(&mut c, label);
         return val(slot, ty);
@@ -72167,6 +72692,52 @@ fn mentions_unbound(c: &mut C, ty: u64, map: &[u64]) -> bool {
 // The type of a closure's expression body (at c.pos), found by compiling it once in isolation and
 // throwing the result away: the parameters are bound to their types and the enclosing locals the
 // body names to theirs, as emit_closures binds them; nothing it does survives.
+fn stamp_inferred_region(c: &mut C, ty: u64, r_src: u64, param_regs: &[u64]) -> u64 {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return ty;
+    }
+    k := ty_kind(&mut c, ty);
+    mode := ty_mode(&mut c, ty);
+    mut arg := ty_arg(&mut c, ty);
+    mut changed := false;
+    if types::arg_is_type(k) && (k != types::TY_SPEC) {
+        na := stamp_inferred_region(&mut c, arg, r_src, &param_regs);
+        if na != arg {
+            arg = na;
+            changed = true;
+        }
+    }
+    mut rs := type_regions(&mut c, ty);
+    if (k == 5) || (k == 7) || (k == 27) {
+        if rs.len() == 0 {
+            rs.push(r_src);
+            changed = true;
+        } else if (rs[0] == 0) || ((rs[0] != STATIC_REGION) && !numbers_contain(&param_regs, rs[0])) {
+            rs[0] = r_src;
+            changed = true;
+        }
+    } else if (k == 8) && (rs.len() != 0) {
+        for i in rs.len() {
+            if (rs[i] == 0) || ((rs[i] != STATIC_REGION) && !numbers_contain(&param_regs, rs[i])) {
+                rs[i] = r_src;
+                changed = true;
+            }
+        }
+    }
+    mut args := type_args(&mut c, ty);
+    for i in args.len() {
+        na := stamp_inferred_region(&mut c, args[i], r_src, &param_regs);
+        if na != args[i] {
+            args[i] = na;
+            changed = true;
+        }
+    }
+    if !changed {
+        return ty;
+    }
+    env := ty_env(&mut c, ty);
+    return intern_env(&mut c, k, arg, mode, rs, args, env);
+}
 fn closure_body_type(c: &mut C, names: &[[]u8], params: &[u64]) -> u64 {
     start := c.pos;
     found := isolated_body_type(&mut c, start, &names, &params);
@@ -72334,33 +72905,38 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
     c.pos = start;
     v := expr(&mut c, 0);
     mut result := v.ty;
-    rk := ty_kind(&mut c, result);
-    if ((rk == 5) || (rk == 7) || (rk == 27)) && (type_regions(&mut c, result).len() == 0) && (param_origins_limit != 0) {
+    if (param_origins_limit != 0) && contains_borrow(&mut c, result, 0) {
         vplace := place_of(&mut c, v.t);
         if vplace != 0 {
+            mut param_regs := []u64();
+            for oi in param_origins_limit {
+                pr := c.origins[oi].region;
+                if (pr != 0) && (pr != STATIC_REGION) {
+                    add_region(&mut param_regs, pr);
+                }
+            }
             mut r_src := 0;
+            mut ambig := false;
             for bi in c.bonds.len() {
                 holder := c.bonds[bi].holder;
-                guard := c.bonds[bi].guard;
                 loan := c.bonds[bi].loan;
-                if (holder == vplace) && (guard == 0) && (loan_live(&mut c, loan) != 0) {
+                if ownership::ancestor(&c.check, vplace, holder) && (loan_live(&mut c, loan) != 0) {
                     src := c.check.loans[loan - 1].source;
                     for oi in param_origins_limit {
                         orig := &c.origins[oi];
-                        if (orig.region != 0) && ownership::ancestor(&c.check, orig.place, src) {
-                            r_src = orig.region;
+                        if (orig.region != 0) && (orig.region != STATIC_REGION) && ownership::ancestor(&c.check, orig.place, src) {
+                            if (r_src != 0) && (r_src != orig.region) {
+                                ambig = true;
+                            } else {
+                                r_src = orig.region;
+                            }
                             break;
                         }
                     }
-                    if r_src != 0 {
-                        break;
-                    }
                 }
             }
-            if r_src != 0 {
-                mut rrs := []u64();
-                rrs.push(r_src);
-                result = intern_full(&mut c, rk, ty_arg(&mut c, result), ty_mode(&mut c, result), rrs);
+            if (r_src != 0) && !ambig {
+                result = stamp_inferred_region(&mut c, result, r_src, &param_regs);
             }
         }
     }
@@ -91652,7 +92228,6 @@ fn map_index_assignment(c: &mut C) {
             keyref := place_slot(&mut c, keypin.t, keypin.ty, 0);
             oldref = map_lookup(&mut c, mapty, receiver, keyref, 0);
         }
-        is_str_append := (operator == 262) && (ty_kind(&mut c, valuety) == 4);
         is_num := integer(&mut c, valuety) || is_float(&mut c, valuety);
         if is_num {
             oldvalue = ref_load(&mut c, oldref.t, valuety);
@@ -94851,6 +95426,7 @@ fn statement_body(c: &mut C) {
         mut bytewise := 0;
         // An array loop is an index loop to the constant N: no iterator, no length load.
         mut arrty := 0;
+        mut arr_consumed := 0;
         if (c.raw == 0) && (v.ty != 0) {
             x := deref(&mut c, val(v.t, v.ty));
             k := ty_kind(&mut c, x.ty);
@@ -94863,7 +95439,26 @@ fn statement_body(c: &mut C) {
                     byref = 1;
                     refmode = ty_mode(&mut c, v.ty);
                 } else if !array_read_elem(&mut c, elemty) {
-                    fail(&mut c, "for x in a over arrays, records or owners needs &a (each element is borrowed)");
+                    eb := base_type(&mut c, elemty);
+                    ebk := ty_kind(&mut c, eb);
+                    shared_arr_elem := (((ebk == 5) || (ebk == 27) || (borrowed_object(&mut c, eb) != 0))
+                        && (ty_mode(&mut c, eb) == 0)) || is_borrow_copy_record(&mut c, elemty);
+                    if shared_arr_elem {
+                        shared_copy = 1;
+                    } else {
+                        owned := move_value(&mut c, v);
+                        bind(&mut c, copy_bytes("__iterated"), owned.ty, owned.t, 0);
+                        hidden_local = c.locals.len();
+                        seq = owned.t;
+                        v = val(0, 0);
+                        consume = 1;
+                        arr_consumed = imm(&mut c, 0);
+                        ri := resource(&mut c, seq);
+                        if ri != 0 {
+                            c.resources[ri - 1].via = PARTIAL_ARRAY_VIA;
+                            c.resources[ri - 1].field = arr_consumed + 1;
+                        }
+                    }
                 }
             } else if (k == 3) || (k == 4) || (k == 5) {
                 iterable = 1;
@@ -95160,6 +95755,35 @@ fn statement_body(c: &mut C) {
                 bind_loan(&mut c, at, seq, root, refmode);
                 set_target(&mut c, at, target, at + 1);
                 bind(&mut c, name, rty, at, 0);
+            } else if consume != 0 {
+                mut element := 0;
+                if is_array(&mut c, elemty) {
+                    element = array_fresh_copy(&mut c, at, elemty);
+                } else if array_record_elem(&mut c, elemty) {
+                    if is_c_record(&mut c, elemty) != 0 {
+                        element = caddr_load(&mut c, at, base_type(&mut c, elemty));
+                    } else {
+                        element = frame_copy(&mut c, at, elemty);
+                    }
+                } else {
+                    element = array_load_elem(&mut c, at, elemty);
+                }
+                c.mir_cov += 1;
+                o(&mut c, "incq ");
+                stack_slot(&mut c, arr_consumed);
+                c.out.push(10);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_inc_slot(&mut c.mb, arr_consumed, c.mb.mod_mir.types.t_u64, 0);
+                }
+                own(&mut c, element, elemty);
+                projected_source(&mut c, place_of(&mut c, seq), element, elemty);
+                bind(&mut c, name, elemty, element, 0);
+            } else if shared_copy != 0 {
+                element := frame_copy(&mut c, at, elemty);
+                own(&mut c, element, elemty);
+                projected_source(&mut c, place_of(&mut c, seq), element, elemty);
+                bind(&mut c, name, elemty, element, 0);
             } else {
                 element := array_load_elem(&mut c, at, elemty);
                 if (c.raw == 0) && (contains_borrow(&mut c, elemty, 0) || may_hide_borrow(&mut c, elemty)) {
@@ -99026,9 +99650,8 @@ fn iface_w_type_now(c: &mut C, out: &mut []u8, deps: &mut []u64, ty: u64) {
     } else if k == 5 {
         // A view: mode and slots, then whether it is `&str` (format 16).
         iface_wv(&mut body, (arg != 0).u64());
-    } else if k == 32 {
-        // An array: its element, then its length's type argument when a value parameter gives the
-        // length (none when the length is the constant in the mode).
+    } else if (k == 32) || (k == 45) {
+        // An array or const-expr: its arg type, then its extra type args.
         iface_w_type(&mut c, &mut body, &mut deps, arg);
         iface_wv(&mut body, args.len());
         for i in args.len() {
@@ -99347,7 +99970,7 @@ fn iface_r_type(p: &mut IR, c: &mut C) -> u64 {
         } else {
             id = iface_intern_args(&mut p, &mut c, tag, inner, mode, rs, []u64());
         }
-    } else if tag == 32 {
+    } else if (tag == 32) || (tag == 45) {
         if p.phase == 0 {
             p.rtext.push(40);
             push_bytes(&mut p.rtext, iface_plain_word(tag));
@@ -104472,6 +105095,18 @@ fn iface_type_raw(out: &mut []u8, c: &mut C, ty: u64) {
         push_bytes(&mut out, ")");
         return;
     }
+    if k == 45 {
+        push_bytes(&mut out, "(const-expr");
+        iface_extra(&mut out, mode, &rs);
+        out.push(32);
+        iface_type_raw(&mut out, &mut c, arg);
+        for i in args.len() {
+            out.push(32);
+            iface_type_raw(&mut out, &mut c, args[i]);
+        }
+        out.push(41);
+        return;
+    }
     if (k == 1) || (k == 2) || (k == 3) || (k == 4) || (k == 14) || (k == 19) || (k == 22) || (k == 24) || (k == 37) {
         push_bytes(&mut out, iface_plain_word(k));
         return;
@@ -104726,6 +105361,9 @@ fn iface_plain_word(k: u64) -> string {
     }
     if k == 32 {
         return "array";
+    }
+    if k == 45 {
+        return "const-expr";
     }
     if k == 36 {
         return "simd";

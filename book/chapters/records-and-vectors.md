@@ -143,8 +143,9 @@ numbers.
   refined `i: u64 requires i < N`, a literal - has no check; a literal past the end is a compile
   error. Any other index is one compare against the constant `N`, and a failure stops the program
   with `index 7 out of bounds for length 4` and where.
-- **`a.len()`** is the constant `N`. `for x in &a` and `for x in &mut a` borrow each element, as for a
-  vector, and compile to a counted loop with no iterator.
+- **`a.len()`** is the constant `N`. `for x in &a` and `for x in &mut a` borrow each element, and
+  `for x in a` consumes the array by value (including owned, boxed, result, and `$linear` elements,
+  dropping unvisited elements on early `break` or `return`), compiling to a counted loop with no iterator.
 - **Copying.** A fixed-size array `[N]T` is `Copy` whenever `T` is `Copy`, regardless of length
   (an enclosing struct still needs `$copy`); `a.clone()` also makes an explicit copy.
   Assigning an array, `a = b` or `r.* = b`, copies the elements into `a`'s own storage. Shared
@@ -162,8 +163,9 @@ numbers.
 - **Where arrays live.** In locals, as fields of structs, tuples and generic records (inline, as a
   plain record's fields are), as `T?` options and `enum` / `E!T` variant payloads, and as the
   elements of a vector: `[][4]f32` stores its elements back to back, a C `float[n][4]`, with
-  `push`, `insert`, `remove`, `pop`, `pop().expect(..)`, indexing and iteration. Elements are numbers, C
-  handles and pointers, records, owners or arrays.
+  `push`, `insert`, `remove`, `pop`, `pop().expect(..)`, indexing and iteration. Elements can be any
+  value type: numbers, C handles and pointers, references (`&T`, `&mut T`, `&str`, `&[T]`), records,
+  owners, `Box<T>`, `Box<dyn I>`, `Box<Fn<..>>`, `$linear` types, or nested arrays.
 - **C structs.** An `$c struct` field `[N]T` is an array: `d.ids[3]` and `d.ids[3] = 7`
   work in place, `&d.name` is a `&[u8]`, `d.ids = [1, 2, 3, 4]` assigns it whole, and reading the
   whole field (`ids := d.ids`) copies it, as reading an embedded C struct does.
@@ -175,10 +177,13 @@ numbers.
   hold one owner per element. Such an array always moves, drops its elements when it ends,
   replaces an element by dropping the old one, and reading `a[i]` borrows the element. A literal
   gives every element; a repeat `[x; N]` of an owner is refused, as for vectors.
-- **Generic length.** A value parameter can be the length: `fn sum<@n: u64>(a: &[n]f32) -> f32`
-  is inferred from the argument (`sum(&v)` with `v: [3]f32` is `sum<3>`), given explicitly
-  (`zeros<4>()`), or a record's own (`struct Mat<@R: u64, @C: u64> { m: [R][C]f32 }`). Each
-  length is a specialisation of its own, so `n` is a constant inside the body.
+- **Generic and computed lengths.** A value parameter or constant expression over value parameters
+  can be the length: `fn sum<@n: u64>(a: &[n]f32) -> f32` is inferred from the argument (`sum(&v)`
+  with `v: [3]f32` is `sum<3>`), given explicitly (`zeros<4>()`), computed (`[N * 2]u64`,
+  `[N * 2 + 1]u64`, `[1 << 3]u64`, `[1; N * 2]`), or nested in a record (`struct Mat<@R: u64, @C: u64>
+  { m: [R][C]f32 }` with `[[0.0; C]; R]` and multi-parameter `impl<@R: u64, @K: u64, @C: u64>
+  ops::Mul<Mat<K, C>> for Mat<R, K>`). Each length is a specialisation of its own, so `n` is a
+  constant inside the body.
 - **Not yet.** A closure can borrow an array (`[&a] || a[3]`) but not copy or move it into its
   capture list, and an array cannot be a spawned task's transfer value yet
   (docs/design/fixed-arrays.md).

@@ -142,8 +142,15 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
 
 ### Compound, Collection, and Reference Types
 
-- **Fixed-size arrays:** `[N]T` (value-typed; literal `[a, b, c]` or repeat `[0.0; 4]`). The legacy
-  `[T; N]` type syntax is rejected.
+- **Fixed-size arrays:** `[N]T` (value-typed; literal `[a, b, c]` or repeat `[0.0; 4]`; `N` may be
+  a positive constant, a value parameter `@N: u64`, or a constant expression such as `[N * 2]T` or
+  `[1 << 3]T`; nested arrays `[R][C]T` and multi-parameter value-generic `impl`s such as
+  `impl<@R: u64, @K: u64, @C: u64> ops::Mul<Matrix<K, C>> for Matrix<R, K>` unify both receiver and
+  interface arguments). Fixed arrays hold any element kind (primitives, references `&T`/`&mut T`,
+  views `&str`/`&[T]`, records, owners, `Box<T>`, `Box<dyn I>`, `Box<Fn<..>>`, `$linear` values,
+  and nested arrays) and support consuming `for x in a` iteration (dropping remaining elements on
+  early `break`/`return`, and enforcing full consumption for `$linear` and `E!T` elements). The
+  legacy `[T; N]` type syntax is rejected.
 - **Slices:** `&[T]` (shared contiguous view) and `&mut [T]` (exclusive contiguous view). `&v`
   borrows a vector `[]T` as `&[T]`; `&mut v` borrows it as `&mut [T]`. Writing `&[]T` directly is a
   compile error (use `&[T]` instead; `&mut []T` remains legal when resizing a vector).
