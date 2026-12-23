@@ -43,10 +43,13 @@ rules settle it; every rule is pinned by automated tests in `tools/`.
    *Tests:* `tools/test-composition.mjs` (`t04`), `tools/test-native.mjs`.
 
 7. **Composition without special cases.**
-   Type equality is structural and fail-closed across wrappers, generics (`T: Copy`, `$copy W<T: Copy>`),
-   value generics, arrays, closures, and `dyn` objects. One unified two-phase pattern engine with
-   Maranget exhaustiveness covers every position (`match`, `if`, `while`, `:= else`, `for`, `:=`,
-   and irrefutable parameters) across unit, multi-payload tuple, and struct variants, slices, open
+   Type equality is structural and fail-closed across wrappers, generics (`T: Copy`, `$copy W<T: Copy>`,
+   borrowed `ops::*`, `ops::Num`, S18 interface `const`, S17 `-> some Interface`), value generics,
+   arrays, closures (`Fn(&P) -> &R` elision), and `dyn` objects (`T: I + Owned -> Box<dyn I>`).
+   All built-in containers implement `Eq`/`Ord`/`Hash`/`Clone`/`Debug` whenever their parts do, and
+   `$derive` accepts any all-default interface. One unified two-phase pattern engine with Maranget
+   exhaustiveness covers every position (`match`, `if`, `while`, `:= else`, `for`, `:=`, and
+   irrefutable parameters) across unit, multi-payload tuple, and struct variants, slices, open
    ranges, and `as` bindings.
    *Tests:* `tools/test-composition.mjs` (`t01`–`t14`), `tools/test-phase3-probes.mjs`, `tools/semantic-consistency-test.mjs`.
 

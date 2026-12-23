@@ -366,3 +366,46 @@ every return path in the function must have the same concrete type. When differe
 return different concrete types, return `Box<dyn Interface>` instead.
 
 **Try it:** instantiate identity with a string, then consume the returned string exactly once.
+
+## Opaque return types (`-> some Interface`)
+
+When a function or inherent method returns a concrete type whose exact name the caller does not
+need to know — such as a private iterator struct — write `-> some Interface` (optionally with
+associated-type equalities or capability bounds such as `-> some iter::Iterator<Item = u64>` or
+`-> some Show + Copy + Send`):
+
+```grl
+use iter;
+
+struct CountUp { cur: u64, end: u64 }
+impl iter::Iterator for CountUp {
+    type Item = u64;
+    fn next(&mut self) -> u64? {
+        if self.cur >= self.end { return None; }
+        v := self.cur;
+        self.cur += 1;
+        Some(v)
+    }
+}
+
+$no_alloc
+fn count_up(lo: u64, hi: u64) -> some iter::Iterator<Item = u64> {
+    CountUp { cur: lo, end: hi }
+}
+
+fn main() {
+    mut it := count_up(1, 5);
+    mut sum := 0u64;
+    while Some(v) := it.next() {
+        sum += v;
+    }
+    println(f"{sum}");
+}
+```
+
+Unlike `Box<dyn Interface>`, `-> some Interface` is zero-allocation and statically dispatched
+(monomorphized across `.iface` boundaries). Every return path in the function must produce the
+same concrete type, callers only see the declared interface and capability bounds (never the
+underlying struct's fields or inherent methods), and two distinct `-> some Interface` functions
+produce distinct opaque types. `some` is deliberately restricted to function and inherent-method
+return types — never parameters, struct fields, or interface methods.

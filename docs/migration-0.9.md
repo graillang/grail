@@ -69,3 +69,6 @@ fields, and `a.*` without requiring `T: Copy`.
 |---|---|---|---|
 | **Operator impls** | `fn add(self, rhs: V2) -> V2` | `fn add(&self, rhs: &V2) -> V2` | Applies to `Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `Neg`, and `Not`. |
 | **Generic ops** | `ops::Eq::eq(&xs[i], &xs[j])`, `order::less(&a, &b)` | `xs[i] == xs[j]`, `a < b`, `a + b` | Direct operators borrow operands automatically. |
+| **S18** | Manual helper methods for constants | `const ZERO: Self;` in interfaces & `impl` blocks | Read as `T::ZERO` / `Self::ZERO`; `ops::Num` provides `ZERO`, `ONE`, and generic `sum()`/`min()`/`max()`. |
+| **S17** | `Box<dyn Iterator<Item = T>>` for hidden return types | `-> some iter::Iterator<Item = T>` | Zero-allocation return-position opaque types on functions and inherent methods. |
+| **Container traits & `$derive`** | Hand-written `Eq`/`Debug` on container fields | Built-in `Eq`/`Ord`/`Hash`/`Clone`/`Debug` on containers + `$derive(MyIface)` | Covers `Option`, `Result`, tuples, slices, vecs, arrays, `Box`/`Rc`/`Arc`, `Map` (`Eq`/`Clone`/`Debug`), and all-default user interfaces. |

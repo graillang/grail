@@ -45,7 +45,7 @@ for (const f of baselineSet) {
 let landedAdditions = 0;
 let plannedDelta = 0;
 for (const a of budget.planned_approved_additions) {
-  if (a.status === 'active') landedAdditions += a.budget_delta;
+  if (a.status === 'active' || a.status === 'landed') landedAdditions += a.budget_delta;
   else if (a.status === 'planned') plannedDelta += a.budget_delta;
 }
 
