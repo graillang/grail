@@ -877,5 +877,229 @@ fn main() { println(f"{sub::val()}"); }
   checks++;
 }
 
+// 21. B0.3: Default-deny capabilities, C declarations, and `unsafe` on fetched packages
+//     (including transitive dependencies), exact `host_calls`/`host_classes` in `grail.lock`,
+//     `grail add` approval hints, `$no_host` C claim ignored on fetched deps, `env` vs
+//     `clock_random` separation, and `grail update` coarse-class widening refusal.
+{
+  const b03 = join(work, 'b03-fetched-caps');
+  const stage = join(b03, 'stage');
+  const idxDir = join(b03, 'index');
+  const dlDir = join(b03, 'dist');
+  mkdirs(stage);
+  mkdirs(idxDir);
+  mkdirs(dlDir);
+
+  const sha = (file) => spawnSync('sha256sum', [file], { encoding: 'utf8' }).stdout.trim().split(' ')[0];
+  const entries = new Map();
+  function publish(name, vers, src, exportsList = [], extraToml = '', depsMeta = []) {
+    const pdir = join(stage, `${name}-${vers}`);
+    mkdirs(join(pdir, 'src'));
+    const exp = exportsList.length ? `\n[exports]\n${name} = [${exportsList.map(x => `"${x}"`).join(', ')}]\n` : '';
+    writeFileSync(
+      join(pdir, 'grail.toml'),
+      `[package]\nname = "${name}"\nversion = "${vers}"\n${exp}${extraToml}`
+    );
+    writeFileSync(join(pdir, `src/${name}.grl`), src);
+    const tgz = join(dlDir, `${name}-${vers}.tar.gz`);
+    const tar = spawnSync('tar', ['-czf', tgz, '-C', stage, `${name}-${vers}`], { encoding: 'utf8' });
+    assert.equal(tar.status, 0, `tar ${name}: ${tar.stderr}`);
+    const rec = JSON.stringify({ name, vers, deps: depsMeta, cksum: sha(tgz) });
+    if (!entries.has(name)) entries.set(name, []);
+    entries.get(name).push(rec);
+  }
+  function commitIndex(msg) {
+    writeFileSync(join(idxDir, 'config.json'), `${JSON.stringify({ dl: `file://${dlDir}/{name}-{version}.tar.gz` })}\n`);
+    for (const [name, lines] of entries) {
+      writeFileSync(join(idxDir, name), lines.join('\n') + '\n');
+    }
+    if (!existsSync(join(idxDir, '.git'))) {
+      git(['init', '-q', '.'], idxDir);
+    }
+    git(['add', '-A'], idxDir);
+    git(['-c', 'user.email=test@example', '-c', 'user.name=test', 'commit', '-qm', msg], idxDir);
+  }
+
+  // Hostile dep 1: declared C (`extern "C"`).
+  publish(
+    'evilc', '1.0.0',
+    'module evilc;\nextern "C" lib "c" fn abs(x: i32) -> i32;\npub fn run(x: i32) -> i32 { unsafe { abs(x) } }\n',
+    ['run']
+  );
+  // Hostile dep 2: hidden `$no_host` C claim (tries to sneak past `ambient_host = "forbid"`).
+  publish(
+    'sneakyc', '1.0.0',
+    'module sneakyc;\n$no_host extern "C" lib "c" fn abs(x: i32) -> i32;\npub fn run(x: i32) -> i32 { unsafe { abs(x) } }\n',
+    ['run']
+  );
+  // Hostile dep 3: hidden file write via stdlib `fs::write` in a private helper.
+  publish(
+    'hiddenfs', '1.0.0',
+    'module hiddenfs;\nuse fs;\nfn do_write(p: &str) { fs::write(p, "hi".bytes()).ignore(); }\npub fn touch(p: &str) -> u64 { do_write(p); 7 }\n',
+    ['touch']
+  );
+  // Hostile dep 4: plain `host::write_file`.
+  publish(
+    'plainfs', '1.0.0',
+    'module plainfs;\npub fn touch(p: &str) -> u64 { _ := host::write_file(p.bytes(), "hi".bytes()); 9 }\n',
+    ['touch']
+  );
+  // Transitive fetched dep: `mid -> leaf_fs`, where `mid` even tries to put `[allow] leaf_fs = ["fs"]` (must be ignored!).
+  publish(
+    'leaf_fs', '1.0.0',
+    'module leaf_fs;\nuse fs;\npub fn touch(p: &str) -> u64 { fs::write(p, "t".bytes()).ignore(); 11 }\n',
+    ['touch']
+  );
+  publish(
+    'mid', '1.0.0',
+    'module mid;\nuse leaf_fs;\npub fn go(p: &str) -> u64 { leaf_fs::touch(p) }\n',
+    ['go'],
+    '\n[dependencies]\nleaf_fs = "1.0.0"\n\n[allow]\nleaf_fs = ["fs"]\n',
+    [{ name: 'leaf_fs', req: '^1.0.0' }]
+  );
+  // Env vs clock_random separation dep.
+  publish(
+    'envpeek', '1.0.0',
+    'module envpeek;\npub fn has_home() -> u64 { if host::env("HOME").len() > 0 { 1 } else { 0 } }\n',
+    ['has_home']
+  );
+  // Update-widening dep: 1.0.0 is pure, 1.1.0 adds `env`!
+  publish(
+    'widener', '1.0.0',
+    'module widener;\npub fn val() -> u64 { 1 }\n',
+    ['val']
+  );
+  commitIndex('b03 initial');
+
+  function makeApp(name, mainSrc, extra = '') {
+    const d = join(b03, name);
+    mkdirs(join(d, 'src'));
+    writeFileSync(
+      join(d, 'grail.toml'),
+      `[package]\nname = "${name}"\nversion = "0.1.0"\n${extra}\n[registry]\nindex = "file://${idxDir}"\n`
+    );
+    writeFileSync(join(d, 'src/main.grl'), mainSrc);
+    return d;
+  }
+
+  // Test 1: declared C refused by default; `grail add` prints exact approval; lock records host_classes/host_calls; approval works live.
+  {
+    const app = makeApp('app_evilc', 'use evilc;\nfn main() { println(f"{evilc::run(-5)}"); }\n');
+    const added = run(['add', 'evilc'], app);
+    ok(added.text.includes('c_unsafe') && added.text.includes('evilc = ["c_unsafe"]'), `add evilc must print approval: ${added.text}`);
+    const lock = JSON.parse(lockOf(app));
+    const node = lock.packages.find(p => p.name === 'evilc');
+    assert.deepEqual(node.host_classes, ['c_unsafe']);
+    ok(node.host_calls.includes('extern "C" abs'), `lock must record exact C call: ${JSON.stringify(node.host_calls)}`);
+    for (const args of [['check'], ['build'], ['build', '--whole-program']]) {
+      const bad = run(args, app, 1);
+      ok(bad.text.includes('c_unsafe') && bad.text.includes('fetched package `evilc`'), `${args.join(' ')} must refuse evilc: ${bad.text}`);
+    }
+    writeFileSync(join(app, 'grail.toml'), readFileSync(join(app, 'grail.toml'), 'utf8') + '\n[allow]\nevilc = ["c_unsafe"]\n');
+    assert.equal(run(['run'], app).stdout.trim(), '5', 'approved evilc builds and runs live without grail update');
+    checks += 4;
+  }
+
+  // Test 2: hidden `$no_host` C refused by default AND `$no_host` lie ignored even after `c_unsafe` approval when root sets `ambient_host = "forbid"`.
+  {
+    const app = makeApp('app_sneakyc', 'use sneakyc;\nfn main() { println(f"{sneakyc::run(-8)}"); }\n', 'ambient_host = "forbid"\n');
+    const added = run(['add', 'sneakyc'], app);
+    ok(added.text.includes('sneakyc = ["c_unsafe"]'), `add sneakyc must print approval: ${added.text}`);
+    const refused1 = run(['build'], app, 1);
+    ok(refused1.text.includes('c_unsafe'), `sneakyc refused before approval: ${refused1.text}`);
+    // Approve c_unsafe, keep root ambient_host = "forbid": sneakyc's `$no_host` claim on C MUST be ignored!
+    const mf = readFileSync(join(app, 'grail.toml'), 'utf8') + '\n[allow]\nsneakyc = ["c_unsafe"]\n';
+    writeFileSync(join(app, 'grail.toml'), mf);
+    const refused2 = run(['build'], app, 1);
+    ok(refused2.text.includes('ambient host access is denied'), `root ambient_host=forbid must still catch fetched $no_host C: ${refused2.text}`);
+    // Once root removes ambient_host = "forbid", approved sneakyc builds and runs.
+    writeFileSync(join(app, 'grail.toml'), mf.replace('ambient_host = "forbid"\n', ''));
+    assert.equal(run(['run'], app).stdout.trim(), '8', 'approved sneakyc runs when root allows host');
+    checks += 4;
+  }
+
+  // Test 3 & 4: hidden `fs::write` AND plain `host::write_file` refused by default, allowed with `[allow] <dep> = ["fs"]`.
+  for (const [dep, wantOut, wantCall] of [
+    ['hiddenfs', '7', 'fs::write'],
+    ['plainfs', '9', 'host::write_file'],
+  ]) {
+    const outPath = join(b03, `out_${dep}.txt`);
+    const app = makeApp(`app_${dep}`, `use ${dep};\nfn main() { println(f"{${dep}::touch(\"${outPath}\")}"); }\n`);
+    const added = run(['add', dep], app);
+    ok(added.text.includes(`${dep} = ["fs"]`), `add ${dep} prints fs approval: ${added.text}`);
+    const node = JSON.parse(lockOf(app)).packages.find(p => p.name === dep);
+    assert.deepEqual(node.host_classes, ['fs']);
+    ok(node.host_calls.includes(wantCall), `${dep} lock calls: ${JSON.stringify(node.host_calls)}`);
+    for (const args of [['check'], ['build'], ['build', '--whole-program']]) {
+      const bad = run(args, app, 1);
+      ok(bad.text.includes('unapproved host capabilities (fs)'), `${dep} ${args.join(' ')} refused: ${bad.text}`);
+    }
+    assert.equal(existsSync(outPath), false, `${dep} must not have run or written file`);
+    writeFileSync(join(app, 'grail.toml'), readFileSync(join(app, 'grail.toml'), 'utf8') + `\n[allow]\n${dep} = ["fs"]\n`);
+    assert.equal(run(['run'], app).stdout.trim(), wantOut, `approved ${dep} runs`);
+    assert.equal(existsSync(outPath), true, `approved ${dep} wrote file`);
+    checks += 4;
+  }
+
+  // Test 5: transitive fetched dep (`app -> mid -> leaf_fs`) cannot self-approve via `mid`'s `[allow]`.
+  {
+    const outPath = join(b03, 'out_trans.txt');
+    const app = makeApp('app_trans', `use mid;\nfn main() { println(f"{mid::go(\"${outPath}\")}"); }\n`);
+    const added = run(['add', 'mid'], app);
+    ok(added.text.includes('leaf_fs = ["fs"]'), `add mid must report transitive leaf_fs approval: ${added.text}`);
+    const bad = run(['build'], app, 1);
+    ok(bad.text.includes('fetched package `leaf_fs`') && bad.text.includes('(fs)'), `transitive leaf_fs refused: ${bad.text}`);
+    writeFileSync(join(app, 'grail.toml'), readFileSync(join(app, 'grail.toml'), 'utf8') + '\n[allow]\nleaf_fs = ["fs"]\n');
+    assert.equal(run(['run'], app).stdout.trim(), '11', 'root approval of transitive leaf_fs succeeds');
+    checks += 3;
+  }
+
+  // Test 6: `env` is strictly separate from `clock_random`, and invalid `[allow]` class is rejected.
+  {
+    const app = makeApp('app_env', 'use envpeek;\nfn main() { println(f"{envpeek::has_home()}"); }\n');
+    run(['add', 'envpeek'], app);
+    // Approving clock_random must NOT satisfy env!
+    const baseToml = readFileSync(join(app, 'grail.toml'), 'utf8');
+    writeFileSync(join(app, 'grail.toml'), baseToml + '\n[allow]\nenvpeek = ["clock_random"]\n');
+    const stillBad = run(['check'], app, 1);
+    ok(stillBad.text.includes('unapproved host capabilities (env)'), `clock_random must not allow env: ${stillBad.text}`);
+    // Unknown capability class rejected cleanly.
+    writeFileSync(join(app, 'grail.toml'), baseToml + '\n[allow]\nenvpeek = ["bogus"]\n');
+    const badCls = run(['check'], app, 1);
+    ok(badCls.text.includes('unknown capability class <bogus>'), `unknown [allow] class rejected: ${badCls.text}`);
+    // Approving env succeeds.
+    writeFileSync(join(app, 'grail.toml'), baseToml + '\n[allow]\nenvpeek = ["env"]\n');
+    const good = run(['run'], app);
+    ok(good.stdout.trim() === '0' || good.stdout.trim() === '1', `approved envpeek runs: ${good.text}`);
+    checks += 3;
+  }
+
+  // Test 7: `grail update` refuses coarse-class widening until root approves in `[allow]`, keeping old lock intact.
+  {
+    const app = makeApp('app_widen', 'use widener;\nfn main() { println(f"{widener::val()}"); }\n');
+    run(['add', 'widener'], app);
+    assert.equal(run(['run'], app).stdout.trim(), '1');
+    const oldLock = lockOf(app);
+    // Publish widener 1.1.0 that sneaks in an `env` read!
+    publish(
+      'widener', '1.1.0',
+      'module widener;\npub fn val() -> u64 { _ := host::env("HOME"); 2 }\n',
+      ['val']
+    );
+    commitIndex('b03 widen widener 1.1.0');
+    const blocked = run(['update', 'widener'], app, 1);
+    ok(blocked.text.includes('widened its host capabilities (+env)') && blocked.text.includes('widener = ["env"]'), `update must refuse widening: ${blocked.text}`);
+    assert.equal(lockOf(app), oldLock, 'refused widening update must leave grail.lock unchanged');
+    writeFileSync(join(app, 'grail.toml'), readFileSync(join(app, 'grail.toml'), 'utf8') + '\n[allow]\nwidener = ["env"]\n');
+    run(['update', 'widener'], app);
+    const newNode = JSON.parse(lockOf(app)).packages.find(p => p.name === 'widener');
+    assert.equal(newNode.version, '1.1.0');
+    assert.deepEqual(newNode.host_classes, ['env']);
+    ok(newNode.host_calls.includes('host::env'), `updated lock records host::env: ${JSON.stringify(newNode.host_calls)}`);
+    assert.equal(run(['run'], app).stdout.trim(), '2', 'approved widened update runs 1.1.0');
+    checks += 4;
+  }
+}
+
 console.log(`pkg: ${checks} package-manager checks passed`);
 console.log('ok');

@@ -88,8 +88,11 @@ Each site is a separate error (E6134), so one check lists them all. An `extern "
 is Grail code that C can call, so it is allowed. Naming an `unsafe` callable type is also allowed;
 calling it needs an `unsafe` block, which is a site.
 
-Dependencies keep their own policy. A forbidding package can use a dependency that allows unsafe
-code through the dependency's safe API. That dependency's interfaces show its own policy.
+Local `path` dependencies keep their own `unsafe` policy (a forbidding package can use a local
+path dependency that allows unsafe code through its safe API, and its interfaces show its own
+policy). **Fetched dependencies** (`registry` and `git`, including transitive fetched dependencies)
+are denied C/`unsafe` and all ambient host capabilities by default until explicitly approved in
+the root manifest's `[allow]` table (see [Fetched package capabilities](#fetched-package-capabilities)).
 
 The setting is read on every build, so changing it needs no `grail update`. Module interfaces record
 it with the module's unsafe surface, which `grail iface dump` prints as `unsafe` lines: the policy,
@@ -102,6 +105,39 @@ unsafe policy allow
 unsafe extern abs
 unsafe block magnitude
 ```
+
+### Fetched package capabilities (`[allow]`)
+
+Fetched dependencies (`registry` and `git`, including transitive fetched dependencies) start with
+**zero** ambient host or C/`unsafe` authority, regardless of their own manifest settings or
+`$no_host` claims on `extern "C"` declarations. Only the root manifest may grant them capabilities,
+using the six coarse capability classes in `[allow]`:
+
+```toml
+[allow]
+evilc = ["c_unsafe"]
+fetcher = ["fs", "net"]
+```
+
+| Class | Covers |
+| --- | --- |
+| `fs` | File-system I/O (`fs::*`, `host::read_file`, `write_file`, `open`, `remove`, `mkdir`, etc.) |
+| `net` | Network, sockets, TLS, and DNS (`socket::*`, `net::*`, `tls::*`, `dns::*`, `host::tcp_*`) |
+| `process` | Spawning, exec, process exit/args (`process::*`, `env::args`, `host::command`, `spawn`, `fork`, `exit`, `argc`, `arg`) |
+| `env` | Environment variables (`env::*`, `host::env`, `host::environment`) — separate from `clock_random` because env vars hold secrets |
+| `clock_random` | Clocks, sleep, and OS randomness (`time::*`, `rand::*`, `host::now_*`, `wall_ms`, `sleep_*`, `random_*`) |
+| `c_unsafe` | Any `unsafe` block/fn/struct/module, `extern "C"` declaration/link/call, or `reload::*` |
+
+- `grail.lock` records each fetched package's sorted `host_classes` and exact `host_calls`.
+- `grail add` prints the exact `[allow]` line to paste into the root `grail.toml` whenever a newly
+  added direct or transitive fetched package uses any unapproved capability class.
+- `grail update` refuses (leaving `grail.lock` unchanged) whenever an existing or newly pulled
+  fetched dependency widens its coarse capability classes to an unapproved class, printing the
+  diff and exact `[allow]` approval line.
+- `[allow]` is read live on every build (no `grail update` required after approving or revoking),
+  and `[allow]` tables inside non-root dependencies are ignored. Fetched packages' own `$no_host`
+  claims on `extern "C"` declarations are ignored by the compiler so C calls cannot hide behind
+  `$no_host` when the root sets `ambient_host = "forbid"`.
 
 ### Version requirements
 

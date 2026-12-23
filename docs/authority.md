@@ -174,7 +174,10 @@ skip tests or enforce capabilities.
   calls under `--deny-ambient-host` (use `--forbid-ambient-host` or `[package] ambient_host = "forbid"`
   to disallow `use host;` entirely). Ungated foreign calls and ambient console builtins
   (`print`/`println`) are checked transitively as host access; use `root.stdout()` / `root.stderr()`
-  under strict authority policies. An explicit `$no_host` foreign declaration is trusted.
+  under strict authority policies. An explicit `$no_host` foreign declaration is trusted in local packages, but **ignored** in
+  fetched (`registry`/`git`) dependencies (which are also denied `c_unsafe` and all six coarse
+  host classes by default unless approved in the root manifest's `[allow]` table; see
+  `docs/packages.md`).
 - **File checks are not atomic.** Gated operations and attenuation check path prefixes for
   symlinks using `fs::symlink_metadata`, including the grant root. This does not protect against
   hard links, failed metadata lookups or replacing a path between the check and the operation.

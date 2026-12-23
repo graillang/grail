@@ -1,6 +1,7 @@
 module pkg;
 use types;
 use host;
+use lexer;
 
 // The package manager: grail.toml manifests, a unification resolver, grail.lock, a
 // content-addressed store and a static git index as the registry. docs/design/package-manager.md
@@ -1946,6 +1947,10 @@ struct Dep {
     dev: u64,
     line: u64
 }
+struct AllowEntry {
+    pkg: []u8,
+    classes: [][]u8
+}
 struct Manifest {
     // `unsafe = "forbid"`: no unsafe site in this package's sources (docs/packages.md).
     unsafe_forbid: u64,
@@ -1959,6 +1964,7 @@ struct Manifest {
     is_workspace: u64,
     members: [][]u8,
     exports: [][]u8,
+    allows: []AllowEntry,
     name: []u8,
     version: []u8,
     grl_version: []u8,
@@ -1966,6 +1972,99 @@ struct Manifest {
     registry: []u8,
     deps: []Dep,
     text: []u8
+}
+fn valid_host_class(s: &[u8]) -> bool {
+    return eqb(s, "fs") || eqb(s, "net") || eqb(s, "process")
+        || eqb(s, "env") || eqb(s, "clock_random") || eqb(s, "c_unsafe");
+}
+fn copy_allows(src: &[AllowEntry]) -> []AllowEntry {
+    mut out := []AllowEntry();
+    for i in src.len() {
+        out.push(AllowEntry { pkg: copyb(src[i].pkg), classes: copy_paths(&src[i].classes) });
+    }
+    return out;
+}
+fn list_contains(xs: &[[]u8], v: &[u8]) -> bool {
+    for i in xs.len() {
+        if eqb(xs[i], v) {
+            return true;
+        }
+    }
+    return false;
+}
+fn push_unique_sorted(xs: &mut [][]u8, v: &[u8]) {
+    if list_contains(xs, v) {
+        return;
+    }
+    xs.push(copyb(v));
+    mut i := xs.len();
+    while i > 1 {
+        if bytes_cmp(xs[i - 2], xs[i - 1]) == 1 {
+            tmp := copyb(xs[i - 2]);
+            xs[i - 2] = copyb(xs[i - 1]);
+            xs[i - 1] = tmp;
+            i -= 1;
+        } else {
+            break;
+        }
+    }
+}
+fn manifest_allows_for(m: &Manifest, pkg: &[u8]) -> [][]u8 {
+    mut out := [][]u8();
+    for i in m.allows.len() {
+        if eqb(m.allows[i].pkg, pkg) {
+            for j in m.allows[i].classes.len() {
+                push_unique_sorted(&mut out, m.allows[i].classes[j]);
+            }
+        }
+    }
+    return out;
+}
+fn manifest_allows(m: &Manifest, pkg: &[u8], cls: &[u8]) -> bool {
+    for i in m.allows.len() {
+        if eqb(m.allows[i].pkg, pkg) && list_contains(&m.allows[i].classes, cls) {
+            return true;
+        }
+    }
+    return false;
+}
+fn parse_allow_table(doc: &TomlDoc) -> Err![]AllowEntry {
+    mut out := []AllowEntry();
+    ai := toml_table_index(doc, "allow");
+    if ai == NO_INDEX {
+        return out;
+    }
+    t := &doc.tables[ai];
+    for i in t.entries.len() {
+        e := &t.entries[i];
+        if !name_ok(e.key) {
+            return err(e.line, catb("[allow] invalid package name <", catb(e.key, ">")));
+        }
+        mut classes := [][]u8();
+        ev := &e.value;
+        match ev {
+            .TArr(items) => {
+                for j in items.len() {
+                    iv := &items[j];
+                    match iv {
+                        .TStr(s) => {
+                            if !valid_host_class(s) {
+                                return err(
+                                    e.line,
+                                    catb("[allow] unknown capability class <", catb(s, "> (expected fs, net, process, env, clock_random, or c_unsafe)"))
+                                );
+                            }
+                            push_unique_sorted(&mut classes, s);
+                        },
+                        _ => { return err(e.line, copyb("[allow] capability classes must be strings")); }
+                    }
+                }
+            },
+            _ => { return err(e.line, copyb("[allow] entries must be arrays of capability class strings")); }
+        }
+        out.push(AllowEntry { pkg: copyb(e.key), classes: classes });
+    }
+    return out;
 }
 fn dep_new(
     name: []u8,
@@ -2334,6 +2433,7 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
         if eqb(t.path, "package")
             || eqb(t.path, "workspace")
             || eqb(t.path, "exports")
+            || eqb(t.path, "allow")
             || eqb(t.path, "dependencies")
             || eqb(t.path, "dev-dependencies")
             || eqb(t.path, "registry") {
@@ -2418,6 +2518,7 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
                 }
             }
         }
+        wallows := parse_allow_table(&doc)?;
         return Manifest {
             unsafe_forbid: 0,
             trap_policy: 0,
@@ -2426,6 +2527,7 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
             is_workspace: 1,
             members: members,
             exports: [][]u8(),
+            allows: wallows,
             name: []u8(),
             version: []u8(),
             grl_version: []u8(),
@@ -2642,6 +2744,7 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
         }
     }
     exports := package_exports(&doc)?;
+    allows := parse_allow_table(&doc)?;
     return Manifest {
         unsafe_forbid: unsafe_forbid,
         trap_policy: trap_policy,
@@ -2650,6 +2753,7 @@ pub fn manifest_parse(text: &[u8]) -> Err!Manifest {
         is_workspace: is_workspace,
         members: members,
         exports: exports,
+        allows: allows,
         name: name,
         version: version,
         grl_version: grl_version,
@@ -4347,7 +4451,9 @@ struct LNode {
     checksum: []u8,
     dev: u64,
     dep_names: [][]u8,
-    dep_versions: [][]u8
+    dep_versions: [][]u8,
+    host_classes: [][]u8,
+    host_calls: [][]u8
 }
 struct Lock {
     root: []u8,
@@ -4368,6 +4474,8 @@ fn lnode_new(name: []u8, version: []u8, source: []u8) -> LNode {
         dev: 0,
         dep_names: [][]u8(),
         dep_versions: [][]u8(),
+        host_classes: [][]u8(),
+        host_calls: [][]u8(),
     };
 }
 fn lock_new(root: []u8) -> Lock {
@@ -4476,6 +4584,20 @@ pub fn lock_write(l: &a Lock) -> []u8 {
             dm.push(json_member("version", json_str(n.dep_versions[k])));
             deps.push(Json::JObj(dm));
         }
+        if n.host_classes.len() != 0 {
+            mut hcs := []Json();
+            for hi in n.host_classes.len() {
+                hcs.push(json_str(n.host_classes[hi]));
+            }
+            members.push(json_member("host_classes", Json::JArr(hcs)));
+        }
+        if n.host_calls.len() != 0 {
+            mut hcalls := []Json();
+            for hi in n.host_calls.len() {
+                hcalls.push(json_str(n.host_calls[hi]));
+            }
+            members.push(json_member("host_calls", Json::JArr(hcalls)));
+        }
         members.push(json_member("dependencies", Json::JArr(deps)));
         packages.push(Json::JObj(members));
     }
@@ -4499,6 +4621,12 @@ fn lock_copy(n: &LNode) -> LNode {
     for i in n.dep_names.len() {
         out.dep_names.push(copyb(n.dep_names[i]));
         out.dep_versions.push(copyb(n.dep_versions[i]));
+    }
+    for i in n.host_classes.len() {
+        out.host_classes.push(copyb(n.host_classes[i]));
+    }
+    for i in n.host_calls.len() {
+        out.host_calls.push(copyb(n.host_calls[i]));
     }
     return out;
 }
@@ -4557,6 +4685,20 @@ pub fn lock_parse(text: &[u8]) -> Err!Lock {
                 );
             }
             lock_add_dep(&mut node, dep_name, dep_version);
+        }
+        hclasses := jfield(&entry, "host_classes");
+        for j in jlen(&hclasses) {
+            s := jstr_of(&jat(&hclasses, j));
+            if s.len() != 0 {
+                push_unique_sorted(&mut node.host_classes, s);
+            }
+        }
+        hcalls := jfield(&entry, "host_calls");
+        for j in jlen(&hcalls) {
+            s := jstr_of(&jat(&hcalls, j));
+            if s.len() != 0 {
+                push_unique_sorted(&mut node.host_calls, s);
+            }
         }
         out.nodes.push(node);
     }
@@ -4815,6 +4957,7 @@ fn empty_manifest() -> Manifest {
         is_workspace: 0,
         members: [][]u8(),
         exports: [][]u8(),
+        allows: []AllowEntry(),
         name: []u8(),
         version: []u8(),
         grl_version: []u8(),
@@ -5018,6 +5161,7 @@ fn ws_synthetic_manifest(ws: &Workspace, wm: &Manifest) -> Manifest {
         is_workspace: wm.is_workspace,
         members: copy_paths(&wm.members),
         exports: copy_paths(&wm.exports),
+        allows: copy_allows(&wm.allows),
         name: name,
         version: version,
         grl_version: copyb(wm.grl_version),
@@ -5382,6 +5526,269 @@ fn source_name(kind: u64) -> []u8 {
 }
 // The graph as a lockfile: every chosen package, its source (with what pins it), the checksum of the
 // tree the build will compile, and the resolved edges (section 4).
+fn host_op_class(op: &[u8]) -> []u8 {
+    if eqb(op, "read_file") || eqb(op, "write_file") || eqb(op, "open") || eqb(op, "close")
+        || eqb(op, "read_fd") || eqb(op, "write_fd") || eqb(op, "exists") || eqb(op, "mkdir")
+        || eqb(op, "create_dir") || eqb(op, "list_dir") || eqb(op, "remove") || eqb(op, "stat")
+        || eqb(op, "flock") || eqb(op, "rename") || eqb(op, "symlink") || eqb(op, "chmod")
+        || eqb(op, "sync_fd") || eqb(op, "sync_dir") || eqb(op, "cwd") || eqb(op, "pipe")
+        || eqb(op, "ready") || eqb(op, "wait_fd_until") {
+        return copyb("fs");
+    }
+    if eqb(op, "tcp_connect") || eqb(op, "tcp_listen") || eqb(op, "tcp_bind")
+        || eqb(op, "tcp_port") || eqb(op, "tcp_accept") {
+        return copyb("net");
+    }
+    if eqb(op, "command") || eqb(op, "command_with") || eqb(op, "spawn") || eqb(op, "wait")
+        || eqb(op, "fork") || eqb(op, "alive") || eqb(op, "exit") || eqb(op, "exe_path")
+        || eqb(op, "argc") || eqb(op, "arg") {
+        return copyb("process");
+    }
+    if eqb(op, "env") || eqb(op, "environment") {
+        return copyb("env");
+    }
+    if eqb(op, "now_ms") || eqb(op, "now_us") || eqb(op, "now_ns") || eqb(op, "wall_ms")
+        || eqb(op, "sleep_ms") || eqb(op, "sleep_until_ms")
+        || eqb(op, "random_u64") || eqb(op, "random_bytes") {
+        return copyb("clock_random");
+    }
+    return []u8();
+}
+fn std_mod_call_class(mod_name: &[u8], item_name: &[u8]) -> []u8 {
+    if eqb(mod_name, "fs") { return copyb("fs"); }
+    if eqb(mod_name, "net") || eqb(mod_name, "socket") || eqb(mod_name, "tls") || eqb(mod_name, "dns") {
+        return copyb("net");
+    }
+    if eqb(mod_name, "process") { return copyb("process"); }
+    if eqb(mod_name, "env") {
+        if eqb(item_name, "args") { return copyb("process"); }
+        return copyb("env");
+    }
+    if eqb(mod_name, "time") || eqb(mod_name, "rand") { return copyb("clock_random"); }
+    if eqb(mod_name, "tz") { return copyb("fs"); }
+    if eqb(mod_name, "reload") { return copyb("c_unsafe"); }
+    return []u8();
+}
+fn tok_bytes(src: &[u8], tok: &lexer::Token) -> []u8 {
+    return head_from(src, tok.start, tok.end);
+}
+fn scan_pkg_capabilities(pkg_dir: &[u8], calls: &mut [][]u8, classes: &mut [][]u8) {
+    src_dir := path_join(pkg_dir, "src");
+    files := src_files(pkg_dir);
+    for fi in files.len() {
+        src := file_read(path_join(src_dir, files[fi]));
+        if src.len() == 0 {
+            continue;
+        }
+        toks := lexer::tokenize(&src);
+        mut alias_names := [][]u8();
+        mut alias_mods := [][]u8();
+        mut i: u64 = 0;
+        while i < toks.len() {
+            if toks[i].kind != 1 {
+                i += 1;
+                continue;
+            }
+            w := tok_bytes(&src, &toks[i]);
+            if eqb(w, "use") && (i + 1 < toks.len()) && (toks[i + 1].kind == 1) {
+                mod_tok := tok_bytes(&src, &toks[i + 1]);
+                if (i + 3 < toks.len()) && (toks[i + 2].kind == 1) && eqb(tok_bytes(&src, &toks[i + 2]), "as") && (toks[i + 3].kind == 1) {
+                    alias_names.push(tok_bytes(&src, &toks[i + 3]));
+                    alias_mods.push(mod_tok);
+                } else {
+                    alias_names.push(copyb(mod_tok));
+                    alias_mods.push(mod_tok);
+                }
+                i += 1;
+                continue;
+            }
+            if eqb(w, "extern") && (i + 1 < toks.len()) && (toks[i + 1].kind == 3) {
+                lit := tok_bytes(&src, &toks[i + 1]);
+                if eqb(lit, "\"C\"") {
+                    push_unique_sorted(classes, "c_unsafe");
+                    mut j := i + 2;
+                    mut recorded := false;
+                    while (j + 1 < toks.len()) && (j < i + 8) {
+                        if (toks[j].kind == 1) && eqb(tok_bytes(&src, &toks[j]), "fn") && (toks[j + 1].kind == 1) {
+                            push_unique_sorted(calls, catb("extern \"C\" ", tok_bytes(&src, &toks[j + 1])));
+                            recorded = true;
+                            break;
+                        }
+                        if (toks[j].kind == ';') || (toks[j].kind == '{') {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !recorded {
+                        push_unique_sorted(calls, "extern \"C\"");
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if eqb(w, "unsafe") && (i + 1 < toks.len()) {
+                nk := toks[i + 1].kind;
+                mut is_site := nk == '{';
+                if nk == 1 {
+                    nw := tok_bytes(&src, &toks[i + 1]);
+                    if eqb(nw, "fn") || eqb(nw, "struct") || eqb(nw, "enum") || eqb(nw, "module") {
+                        is_site = true;
+                    }
+                }
+                if is_site && ((i == 0) || ((toks[i - 1].kind != '.') && (toks[i - 1].kind != 260))) {
+                    push_unique_sorted(classes, "c_unsafe");
+                    push_unique_sorted(calls, "unsafe");
+                }
+                i += 1;
+                continue;
+            }
+            if (i + 2 < toks.len()) && (toks[i + 1].kind == 260) && (toks[i + 2].kind == 1) {
+                item_w := tok_bytes(&src, &toks[i + 2]);
+                if eqb(w, "host") {
+                    cls := host_op_class(item_w);
+                    if cls.len() != 0 {
+                        push_unique_sorted(classes, cls);
+                        push_unique_sorted(calls, catb("host::", item_w));
+                    }
+                    i += 3;
+                    continue;
+                }
+                mut resolved := copyb(w);
+                for ai in alias_names.len() {
+                    if eqb(alias_names[ai], w) {
+                        resolved = copyb(alias_mods[ai]);
+                        break;
+                    }
+                }
+                cls := std_mod_call_class(resolved, item_w);
+                if cls.len() != 0 {
+                    // Only count actual value/constructor/function calls (`mod::fn(...)` or `mod::Type::fn(...)`), not bare error types.
+                    mut has_call := false;
+                    if (i + 3 < toks.len()) && ((toks[i + 3].kind == '(') || (toks[i + 3].kind == '<')) {
+                        has_call = true;
+                    } else if (i + 5 < toks.len()) && (toks[i + 3].kind == 260) && (toks[i + 4].kind == 1) && ((toks[i + 5].kind == '(') || (toks[i + 5].kind == '<')) {
+                        has_call = true;
+                    }
+                    if has_call {
+                        push_unique_sorted(classes, cls);
+                        if (i + 5 < toks.len()) && (toks[i + 3].kind == 260) && (toks[i + 4].kind == 1) {
+                            push_unique_sorted(calls, cat3(resolved, "::", cat3(item_w, "::", tok_bytes(&src, &toks[i + 4]))));
+                        } else {
+                            push_unique_sorted(calls, cat3(resolved, "::", item_w));
+                        }
+                        if eqb(resolved, "tz") {
+                            push_unique_sorted(classes, "env");
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+}
+fn format_allow_line(pkg: &[u8], classes: &[[]u8]) -> []u8 {
+    mut line := copyb(pkg);
+    pushb(&mut line, " = [");
+    for i in classes.len() {
+        if i != 0 { pushb(&mut line, ", "); }
+        line.push('"');
+        pushb(&mut line, classes[i]);
+        line.push('"');
+    }
+    line.push(']');
+    return line;
+}
+fn join_csv(xs: &[[]u8]) -> []u8 {
+    mut out := []u8();
+    for i in xs.len() {
+        if i != 0 { pushb(&mut out, ", "); }
+        pushb(&mut out, xs[i]);
+    }
+    return out;
+}
+fn report_unapproved_caps(l: &Lock, m: &Manifest) {
+    for i in l.nodes.len() {
+        n := &l.nodes[i];
+        if eqb(n.source, "root") || eqb(n.source, "path") || (n.host_classes.len() == 0) {
+            continue;
+        }
+        mut missing := [][]u8();
+        mut merged := manifest_allows_for(m, n.name);
+        for c in n.host_classes.len() {
+            cls := n.host_classes[c][..];
+            if !manifest_allows(m, n.name, cls) {
+                push_unique_sorted(&mut missing, cls);
+                push_unique_sorted(&mut merged, cls);
+            }
+        }
+        if missing.len() == 0 {
+            continue;
+        }
+        mut head := cat3("note: fetched package `", n.name, "` ");
+        pushb(&mut head, n.version);
+        pushb(&mut head, " uses unapproved capabilities: ");
+        pushb(&mut head, join_csv(&missing));
+        say(head);
+        if n.host_calls.len() != 0 {
+            say(catb("  calls: ", join_csv(&n.host_calls)));
+        }
+        say("  approve in grail.toml if trusted:");
+        say("    [allow]");
+        say(catb("    ", format_allow_line(n.name, &merged)));
+    }
+}
+fn check_update_widening(old_l: &Lock, new_l: &Lock, m: &Manifest, err: &mut []u8) -> bool {
+    if old_l.nodes.len() == 0 {
+        return true;
+    }
+    mut msg := []u8();
+    for i in new_l.nodes.len() {
+        n := &new_l.nodes[i];
+        if eqb(n.source, "root") || eqb(n.source, "path") || (n.host_classes.len() == 0) {
+            continue;
+        }
+        mut prev := [][]u8();
+        for oi in old_l.nodes.len() {
+            if eqb(old_l.nodes[oi].name, n.name) {
+                for oc in old_l.nodes[oi].host_classes.len() {
+                    push_unique_sorted(&mut prev, old_l.nodes[oi].host_classes[oc]);
+                }
+            }
+        }
+        mut widened := [][]u8();
+        mut merged := manifest_allows_for(m, n.name);
+        for nc in n.host_classes.len() {
+            cls := n.host_classes[nc][..];
+            if !list_contains(&prev, cls) && !manifest_allows(m, n.name, cls) {
+                push_unique_sorted(&mut widened, cls);
+                push_unique_sorted(&mut merged, cls);
+            }
+        }
+        if widened.len() != 0 {
+            if msg.len() != 0 {
+                msg.push('\n');
+            }
+            pushb(&mut msg, "fetched package `");
+            pushb(&mut msg, n.name);
+            pushb(&mut msg, "` ");
+            pushb(&mut msg, n.version);
+            pushb(&mut msg, " widened its host capabilities (+");
+            pushb(&mut msg, join_csv(&widened));
+            pushb(&mut msg, ")");
+            if n.host_calls.len() != 0 {
+                pushb(&mut msg, "\n  calls: ");
+                pushb(&mut msg, join_csv(&n.host_calls));
+            }
+            pushb(&mut msg, "\n  approve in grail.toml and re-run `grail update`:\n    [allow]\n    ");
+            pushb(&mut msg, format_allow_line(n.name, &merged));
+        }
+    }
+    if msg.len() != 0 {
+        set_err(err, msg);
+        return false;
+    }
+    return true;
+}
 fn project_lock(
     dir: &[u8],
     m: &Manifest,
@@ -5456,6 +5863,9 @@ fn project_lock(
             return l;
         }
         node.manifest = manifest_key(&dep);
+        if (c.kind == KIND_REGISTRY) || (c.kind == KIND_GIT) {
+            scan_pkg_capabilities(source, &mut node.host_calls, &mut node.host_classes);
+        }
         for j in c.deps.len() {
             d := &c.deps[j];
             v := pick_version(&e, d.family);
@@ -5656,6 +6066,8 @@ struct Inst {
     trap_policy: u64,
     ambient_host_forbid: u64,
     inferred_public_effects: u64,
+    fetched: u64,
+    allows: [][]u8,
     tests: []u8
 }
 fn line_of(version: &[u8]) -> []u8 {
@@ -5725,6 +6137,12 @@ fn instance_rules(out: &mut Plan, insts: &[Inst], err: &mut []u8) -> bool {
         }
         if inst.inferred_public_effects != 0 {
             push_rule(&mut out.rules, inst.id, "public_effects", "inferred");
+        }
+        if inst.fetched != 0 {
+            push_rule(&mut out.rules, inst.id, "fetched", "1");
+            for ai in inst.allows.len() {
+                push_rule(&mut out.rules, inst.id, "allow", inst.allows[ai]);
+            }
         }
         mut names := [][]u8();
         mut idents := [][]u8();
@@ -5980,6 +6398,8 @@ pub fn plan_at(dir: []u8, dev: u64, err: &a mut []u8) -> Plan {
         mut trap_policy := 0;
         mut ambient_host_forbid := 0;
         mut inferred_public_effects := 0;
+        mut fetched := 0;
+        mut inst_allows := [][]u8();
         mut tests := []u8();
         if i == root {
             src = path_join(dir, "src");
@@ -6037,6 +6457,19 @@ pub fn plan_at(dir: []u8, dev: u64, err: &a mut []u8) -> Plan {
             trap_policy = dm.trap_policy;
             ambient_host_forbid = dm.ambient_host_forbid;
             inferred_public_effects = dm.inferred_public_effects;
+            if !eqb(n.source, "root") && !eqb(n.source, "path") {
+                fetched = 1;
+                a1 := manifest_allows_for(&m, n.name);
+                for ai in a1.len() {
+                    push_unique_sorted(&mut inst_allows, a1[ai]);
+                }
+                if in_ws {
+                    a2 := manifest_allows_for(&ws_synth, n.name);
+                    for ai in a2.len() {
+                        push_unique_sorted(&mut inst_allows, a2[ai]);
+                    }
+                }
+            }
         }
         // One name on two compatibility lines: both instances' modules get the line in their
         // identity, so `log` in line 1 and `log` in line 2 are distinct modules.
@@ -6062,7 +6495,7 @@ pub fn plan_at(dir: []u8, dev: u64, err: &a mut []u8) -> Plan {
         for k in files.len() {
             mods.push(module_decl_of(files[k]));
         }
-        insts.push(Inst { id: id, suffix: suffix, node: i, dir: src, files: files, mods: mods, deps: []u64(), exports: exports, forbid: forbid, trap_policy: trap_policy, ambient_host_forbid: ambient_host_forbid, inferred_public_effects: inferred_public_effects, tests: tests });
+        insts.push(Inst { id: id, suffix: suffix, node: i, dir: src, files: files, mods: mods, deps: []u64(), exports: exports, forbid: forbid, trap_policy: trap_policy, ambient_host_forbid: ambient_host_forbid, inferred_public_effects: inferred_public_effects, fetched: fetched, allows: inst_allows, tests: tests });
         at_node[i] = insts.len();
     }
     for x in insts.len() {
@@ -6353,8 +6786,12 @@ fn update_command(args: &[[]u8]) -> u64 {
         if err.len() != 0 {
             return fail(&mut err);
         }
+        if !check_update_widening(&locked, &l, &m, &mut err) {
+            return fail(&mut err);
+        }
         write_lock_at(dir, &l);
         report_locked(&l);
+        report_unapproved_caps(&l, &m);
         return 0;
     }
     for i in names.len() {
@@ -6387,8 +6824,12 @@ fn update_command(args: &[[]u8]) -> u64 {
         if err.len() != 0 {
             return fail(&mut err);
         }
+        if !check_update_widening(&locked, &l, &m, &mut err) {
+            return fail(&mut err);
+        }
         write_lock_at(dir, &l);
         report_locked(&l);
+        report_unapproved_caps(&l, &m);
     }
     return 0;
 }
@@ -6979,6 +7420,7 @@ fn add_command(args: &[[]u8]) -> u64 {
     out = catb(out, " ");
     out = catb(out, version);
     say(out);
+    report_unapproved_caps(&l, &edited);
     return 0;
 }
 // `grail remove NAME...` — drop the requirement and re-resolve from scratch, so packages only that

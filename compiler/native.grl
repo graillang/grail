@@ -30533,7 +30533,10 @@ fn usite_what(kind: u64) -> string {
     }
     return "an `unsafe module`";
 }
-// 1 allow, 2 forbid, 0 when the path belongs to no package of this build.
+fn is_fetched_owner(c: &C, owner: &[u8]) -> bool {
+    return (owner.len() != 0) && package_granted(&c, owner, ":fetched:", "1");
+}
+// 1 allow, 2 explicit `unsafe = "forbid"`, 3 fetched package default-deny `c_unsafe`, 0 no package.
 fn unsafe_policy_of(c: &C, path: &[u8]) -> u64 {
     owner := path_owner(&c, path);
     if owner.len() == 0 {
@@ -30541,6 +30544,9 @@ fn unsafe_policy_of(c: &C, path: &[u8]) -> u64 {
     }
     if package_granted(&c, owner, ":unsafe:", "forbid") {
         return 2;
+    }
+    if is_fetched_owner(&c, owner) && !package_granted(&c, owner, ":allow:", "c_unsafe") {
+        return 3;
     }
     return 1;
 }
@@ -30689,7 +30695,8 @@ fn unsafe_policy_check(c: &mut C) {
         return;
     }
     path := input_path(&c, c.file);
-    if unsafe_policy_of(&c, path) != 2 {
+    pol := unsafe_policy_of(&c, path);
+    if (pol != 2) && (pol != 3) {
         return;
     }
     owner := path_owner(&c, path);
@@ -30700,10 +30707,20 @@ fn unsafe_policy_check(c: &mut C) {
         }
         c.pos = c.usite_pos[s];
         mut msg := copy_bytes(usite_what(c.usite_kind[s]));
-        push_bytes(&mut msg, " in package `");
-        push_bytes(&mut msg, owner);
-        push_bytes(&mut msg, "`, which forbids unsafe code");
-        diag_help(&mut c, "the package's grail.toml sets `unsafe = \"forbid\"`: remove it, or move it to a dependency that allows unsafe code");
+        if pol == 3 {
+            push_bytes(&mut msg, " in fetched package `");
+            push_bytes(&mut msg, owner);
+            push_bytes(&mut msg, "`, which is denied C/`unsafe` by default");
+            mut help := copy_bytes("approve it in the root grail.toml if trusted: [allow] ");
+            push_bytes(&mut help, owner);
+            push_bytes(&mut help, " = [\"c_unsafe\"]");
+            diag_help(&mut c, help);
+        } else {
+            push_bytes(&mut msg, " in package `");
+            push_bytes(&mut msg, owner);
+            push_bytes(&mut msg, "`, which forbids unsafe code");
+            diag_help(&mut c, "the package's grail.toml sets `unsafe = \"forbid\"`: remove it, or move it to a dependency that allows unsafe code");
+        }
         c.diag_keep_going = 1;
         fail(&mut c, msg);
         c.diag_keep_going = 0;
@@ -52957,6 +52974,198 @@ fn fx_root(c: &mut C, k: u64, sym: &[u8]) {
 // here: the allocator's lock (a CAS spin), a futex wake, `sched_yield`, the clock, mmap and munmap.
 // Ambient OS authority primitives: filesystem, process, environment, network, raw descriptors and exit.
 // In-process runtime helpers (mutex, rwlock, thread, print, clock, random, backtrace) are excluded.
+const FX_HC_FS: u64 = 1;
+const FX_HC_NET: u64 = 2;
+const FX_HC_PROCESS: u64 = 4;
+const FX_HC_ENV: u64 = 8;
+const FX_HC_CLOCK_RANDOM: u64 = 16;
+const FX_HC_C_UNSAFE: u64 = 32;
+
+fn fx_host_class_root(name: &[u8]) -> u64 {
+    if same(name, "f_host_read_file") || same(name, "f_host_write_file") || same(name, "f_host_open")
+        || same(name, "f_host_exists") || same(name, "f_host_mkdir") || same(name, "f_host_create_dir")
+        || same(name, "f_host_list_dir") || same(name, "f_host_remove") || same(name, "f_host_stat")
+        || same(name, "f_host_rename") || same(name, "f_host_symlink") || same(name, "f_host_chmod")
+        || same(name, "f_host_flock") || same(name, "f_host_sync_fd") || same(name, "f_host_sync_dir")
+        || same(name, "f_host_cwd") || same(name, "f_host_pipe") || same(name, "f_host_read_fd")
+        || same(name, "f_host_write_fd") || same(name, "f_host_close") || same(name, "f_host_ready")
+        || same(name, "f_host_wait_fd_until") {
+        return FX_HC_FS;
+    }
+    if same(name, "f_host_tcp_connect") || same(name, "f_host_tcp_listen") || same(name, "f_host_tcp_bind")
+        || same(name, "f_host_tcp_port") || same(name, "f_host_tcp_accept") {
+        return FX_HC_NET;
+    }
+    if same(name, "f_host_command") || same(name, "f_host_command_with") || same(name, "f_host_spawn")
+        || same(name, "f_host_wait") || same(name, "f_host_alive") || same(name, "f_host_fork")
+        || same(name, "f_host_argc") || same(name, "f_host_arg") || same(name, "f_host_exit")
+        || same(name, "f_host_exe_path") {
+        return FX_HC_PROCESS;
+    }
+    if same(name, "f_host_env") || same(name, "f_host_environment") {
+        return FX_HC_ENV;
+    }
+    if same(name, "f_host_now_ms") || same(name, "f_host_now_us") || same(name, "f_host_now_ns")
+        || same(name, "f_host_wall_ms") || same(name, "f_host_sleep_ms") || same(name, "f_host_sleep_until_ms")
+        || same(name, "rt_sleep_for") || same(name, "rt_sleep_now") || same(name, "rt_sleep_plain")
+        || same(name, "f_host_random_u64") || same(name, "f_host_random_bytes") {
+        return FX_HC_CLOCK_RANDOM;
+    }
+    return 0;
+}
+fn fx_host_class_std_mod(mod_name: &[u8], sym: &[u8], fn_name: &[u8]) -> u64 {
+    if same(mod_name, "fs") || starts_with(sym, "f_2_fs_") { return FX_HC_FS; }
+    if same(mod_name, "net") || same(mod_name, "socket") || same(mod_name, "tls") || same(mod_name, "dns")
+        || starts_with(sym, "f_3_net_") || starts_with(sym, "f_6_socket_")
+        || starts_with(sym, "f_3_tls_") || starts_with(sym, "f_3_dns_") {
+        return FX_HC_NET;
+    }
+    if same(mod_name, "process") || starts_with(sym, "f_7_process_") { return FX_HC_PROCESS; }
+    if same(mod_name, "env") || starts_with(sym, "f_3_env_") {
+        if contains_text(fn_name, "args") || contains_text(sym, "args") {
+            return FX_HC_PROCESS;
+        }
+        return FX_HC_ENV;
+    }
+    if same(mod_name, "time") || same(mod_name, "rand")
+        || starts_with(sym, "f_4_time_") || starts_with(sym, "f_4_rand_") {
+        return FX_HC_CLOCK_RANDOM;
+    }
+    if same(mod_name, "tz") || starts_with(sym, "f_2_tz_") { return FX_HC_FS | FX_HC_ENV; }
+    if same(mod_name, "reload") || starts_with(sym, "f_6_reload_") { return FX_HC_C_UNSAFE; }
+    return 0;
+}
+fn fx_host_class_names(mask: u64, quoted: bool) -> []u8 {
+    mut out := []u8();
+    bits := []u64[FX_HC_FS, FX_HC_NET, FX_HC_PROCESS, FX_HC_ENV, FX_HC_CLOCK_RANDOM, FX_HC_C_UNSAFE];
+    names := [][]u8[
+        copy_bytes("fs"), copy_bytes("net"), copy_bytes("process"),
+        copy_bytes("env"), copy_bytes("clock_random"), copy_bytes("c_unsafe")
+    ];
+    mut n := 0;
+    for i in bits.len() {
+        if (mask & bits[i]) != 0 {
+            if n != 0 { push_bytes(&mut out, ", "); }
+            if quoted { out.push(34); }
+            push_bytes(&mut out, names[i]);
+            if quoted { out.push(34); }
+            n += 1;
+        }
+    }
+    return out;
+}
+fn fx_fetched_allowed_mask(c: &C, owner: &[u8]) -> u64 {
+    mut m := 0;
+    if package_granted(&c, owner, ":allow:", "fs") { m = m | FX_HC_FS; }
+    if package_granted(&c, owner, ":allow:", "net") { m = m | FX_HC_NET; }
+    if package_granted(&c, owner, ":allow:", "process") { m = m | FX_HC_PROCESS; }
+    if package_granted(&c, owner, ":allow:", "env") { m = m | FX_HC_ENV; }
+    if package_granted(&c, owner, ":allow:", "clock_random") { m = m | FX_HC_CLOCK_RANDOM; }
+    if package_granted(&c, owner, ":allow:", "c_unsafe") { m = m | FX_HC_C_UNSAFE; }
+    return m;
+}
+fn fx_check_fetched_caps(c: &mut C) {
+    mut any_fetched := false;
+    for g in c.package_grants.len() {
+        if contains_text(c.package_grants[g], ":fetched:1") {
+            any_fetched = true;
+            break;
+        }
+    }
+    if !any_fetched {
+        return;
+    }
+    n := c.fx_syms.len();
+    mut hc := []u64[0; n];
+    mut edge_of := []u64[0; n];
+    for e in c.fx_edge_from.len() {
+        from := c.fx_edge_from[e];
+        if (from >= n) || (c.fx_host_boundary[from] != 0) {
+            continue;
+        }
+        kind := c.fx_edge_kind[e];
+        to := c.fx_edge_to[e];
+        name := c.fx_edge_name[e][..];
+        off := ((name.len() != 0) && (name[0] == 95)).u64();
+        sname := name[off..];
+        mut add := fx_host_class_root(sname);
+        if (kind & 128) != 0 {
+            add = add | FX_HC_C_UNSAFE;
+        }
+        if (to != 0) && (to <= n) {
+            callee := to - 1;
+            if (c.fx_body[callee] == 0) && (fx_callee_host(&c, to) != 0) {
+                csym := c.fx_syms[callee][..];
+                coff := ((csym.len() != 0) && (csym[0] == 95)).u64();
+                add = add | fx_host_class_std_mod(c.fx_mod[callee], csym[coff..], c.fx_fn_name[callee]);
+            }
+        }
+        if (add != 0) && ((hc[from] & add) != add) {
+            hc[from] = hc[from] | add;
+            if edge_of[from] == 0 {
+                edge_of[from] = e + 1;
+            }
+        }
+    }
+    mut changed := true;
+    while changed {
+        changed = false;
+        for e in c.fx_edge_from.len() {
+            from := c.fx_edge_from[e];
+            to := c.fx_edge_to[e];
+            if (from >= n) || (to == 0) || (to > n) || (c.fx_host_boundary[from] != 0) {
+                continue;
+            }
+            add := hc[to - 1];
+            if (add != 0) && ((hc[from] & add) != add) {
+                hc[from] = hc[from] | add;
+                if edge_of[from] == 0 {
+                    edge_of[from] = e + 1;
+                }
+                changed = true;
+            }
+        }
+    }
+    for k in n {
+        if (c.fx_body[k] == 0) || (hc[k] == 0) {
+            continue;
+        }
+        owner := path_owner(&c, input_path(&c, c.fx_fn_file[k]));
+        if !is_fetched_owner(&c, owner) {
+            continue;
+        }
+        allowed := fx_fetched_allowed_mask(&c, owner);
+        denied := hc[k] & (63 ^ allowed);
+        if denied == 0 {
+            continue;
+        }
+        mut msg := copy_bytes("fetched package `");
+        push_bytes(&mut msg, owner);
+        push_bytes(&mut msg, "` uses unapproved host capabilities (");
+        push_bytes(&mut msg, fx_host_class_names(denied, false));
+        push_bytes(&mut msg, ") in `");
+        if c.fx_fn_name[k].len() != 0 {
+            push_bytes(&mut msg, c.fx_fn_name[k]);
+        } else {
+            push_bytes(&mut msg, c.fx_syms[k]);
+        }
+        push_bytes(&mut msg, "`: calls ");
+        push_bytes(&mut msg, fx_chain_host(&mut c, k, 8));
+        push_bytes(&mut msg, "\n = approve in root grail.toml if trusted: [allow] ");
+        push_bytes(&mut msg, owner);
+        push_bytes(&mut msg, " = [");
+        push_bytes(&mut msg, fx_host_class_names(allowed | denied, true));
+        push_bytes(&mut msg, "]");
+        mut at_file := c.fx_fn_file[k];
+        mut at_pos := c.fx_fn_pos[k];
+        if edge_of[k] != 0 {
+            he := edge_of[k] - 1;
+            at_file = c.fx_edge_file[he];
+            at_pos = c.fx_edge_pos[he];
+        }
+        fx_fail_in(&mut c, k, at_file, at_pos, msg);
+    }
+}
 fn fx_is_host_root(name: &[u8]) -> bool {
     if starts_with(name, "rt_print_")
         || same(name, "f_host_print")
@@ -53826,7 +54035,9 @@ fn fx_callee_host(c: &C, k: u64) -> u64 {
         return c.fx_host[kk];
     }
     if c.fx_attr_host[kk] != 0 {
-        return 0;
+        if (kk >= c.fx_fn_file.len()) || !is_fetched_owner(&c, path_owner(&c, input_path(&c, c.fx_fn_file[kk]))) {
+            return 0;
+        }
     }
     sym := c.fx_syms[kk][..];
     off := ((sym.len() != 0) && (sym[0] == 95)).u64();
@@ -54189,7 +54400,8 @@ fn fx_solve(c: &mut C) {
             if fx_is_host_root(name[off..]) {
                 ho = 1;
             }
-            if ((kind & 128) != 0) && !((to != 0) && (c.fx_body[to - 1] == 0) && (c.fx_attr_host[to - 1] != 0)) {
+            from_fetched := (from < c.fx_fn_file.len()) && is_fetched_owner(&c, path_owner(&c, input_path(&c, c.fx_fn_file[from])));
+            if ((kind & 128) != 0) && (from_fetched || !((to != 0) && (c.fx_body[to - 1] == 0) && (c.fx_attr_host[to - 1] != 0))) {
                 ho = 1;
             }
             if (to != 0) && cross_pkg {
@@ -56451,6 +56663,7 @@ fn fx_report(c: &mut C) {
         }
         fx_fail_in(&mut c, k, at_file, at_pos, msg);
     }
+    fx_check_fetched_caps(&mut c);
     for k in c.fx_syms.len() {
         if (k >= c.fx_attr_host.len()) || (c.fx_body[k] == 0) || (c.fx_attr_host[k] == 0) {
             continue;
