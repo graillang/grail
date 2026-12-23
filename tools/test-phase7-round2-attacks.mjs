@@ -242,6 +242,249 @@ $no_panic fn bad(st: &mut Store, mut i: u64, j: u64) -> u64
 fn main() {}
 `,
   },
+  {
+    id: "r2b_18_idx_field_alias_write_j",
+    title: "Alias write st.sp[j].base kills indexed-field fact on st.sp[i].base",
+    src: `
+struct Sp { base: u64, cnt: u64 }
+struct St { sp: []Sp, buf: []u64 }
+$no_panic fn f(st: &mut St, i: u64, j: u64) -> u64
+    requires i < st.sp.len() && j < st.sp.len() && st.sp[i].base < st.buf.len()
+{
+    st.sp[j].base = 999999;
+    st.buf[st.sp[i].base]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_19_idx_field_mut_ref_write",
+    title: "Mutable element borrow r := &mut st.sp[i]; r.base = ... kills st.sp[i].base",
+    src: `
+struct Sp { base: u64, cnt: u64 }
+struct St { sp: []Sp, buf: []u64 }
+$no_panic fn f(st: &mut St, i: u64) -> u64
+    requires i < st.sp.len() && st.sp[i].base < st.buf.len()
+{
+    {
+        r := &mut st.sp[i];
+        r.base = 999999;
+    }
+    st.buf[st.sp[i].base]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_20_idx_field_elem_overwrite",
+    title: "Whole-element overwrite st.sp[i] = Sp{...} kills st.sp[i].base",
+    src: `
+struct Sp { base: u64, cnt: u64 }
+struct St { sp: []Sp, buf: []u64 }
+$no_panic fn f(st: &mut St, i: u64) -> u64
+    requires i < st.sp.len() && st.sp[i].base < st.buf.len()
+{
+    st.sp[i] = Sp { base: 999999, cnt: 0 };
+    st.buf[st.sp[i].base]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_21_idx_field_seq_clear",
+    title: "Sequence clear st.sp.clear() kills st.sp[i].base",
+    src: `
+struct Sp { base: u64, cnt: u64 }
+struct St { sp: []Sp, buf: []u64 }
+$no_panic fn f(st: &mut St, i: u64) -> u64
+    requires i < st.sp.len() && st.sp[i].base < st.buf.len()
+{
+    st.sp.clear();
+    st.buf[st.sp[i].base]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_22_idx_field_helper_mut",
+    title: "Mutating helper wreck(st) kills st.sp[i].base",
+    src: `
+struct Sp { base: u64, cnt: u64 }
+struct St { sp: []Sp, buf: []u64 }
+$no_panic fn wreck(st: &mut St) {
+    if !st.sp.is_empty() { st.sp[0].base = 999999; }
+}
+$no_panic fn f(st: &mut St, i: u64) -> u64
+    requires i < st.sp.len() && st.sp[i].base < st.buf.len()
+{
+    wreck(st);
+    st.buf[st.sp[i].base]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_23_idx_mutated_before_use",
+    title: "Reassigning index idx = j kills indexed-field fact st.sp[idx].base",
+    src: `
+struct Sp { base: u64, cnt: u64 }
+struct St { sp: []Sp, buf: []u64 }
+$no_panic fn f(st: &St, mut idx: u64, j: u64) -> u64
+    requires idx < st.sp.len() && j < st.sp.len() && st.sp[idx].base < st.buf.len()
+{
+    idx = j;
+    st.buf[st.sp[idx].base]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_24_mul_congruence_mutated_alias",
+    title: "Reassigning m1 after m1 == m2 kills multiplier congruence",
+    src: `
+$no_panic fn f(buf: &[u64], mut m1: u64, m2: u64, n: u64, l: u64, pi: u64) -> u64
+    requires m1 == m2 && n <= 1024 && m2 <= 1024 && l < n && pi < m2 && n * m2 <= buf.len()
+{
+    m1 = 10000;
+    buf[l * m1 + pi]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_25_mul_congruence_missing_product_bound",
+    title: "Separate n <= len and m2 <= len without product bound rejected under multiplier congruence",
+    src: `
+$no_panic fn f(buf: &[u64], m1: u64, m2: u64, n: u64, l: u64, pi: u64) -> u64
+    requires m1 == m2 && l < n && pi < m1 && n <= buf.len() && m2 <= buf.len()
+{
+    buf[l * m1 + pi]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_26_row_rule_pi_le_not_lt",
+    title: "Row rule with pi <= m1 instead of pi < m1 rejected",
+    src: `
+$no_panic fn f(buf: &[u64], base: u64, m1: u64, m2: u64, n: u64, l: u64, pi: u64) -> u64
+    requires m1 == m2 && n <= 64 && m2 <= 64 && base <= 1024 && l < n && pi <= m1 && base + n * m2 <= buf.len()
+{
+    buf[base + l * m1 + pi]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_27_row_rule_missing_base_sum_bound",
+    title: "Separate base <= len and n*m2 <= len do not prove base + l*m1 + pi < len",
+    src: `
+$no_panic fn f(buf: &[u64], base: u64, m1: u64, m2: u64, n: u64, l: u64, pi: u64) -> u64
+    requires m1 == m2 && n <= 64 && m2 <= 64 && l < n && pi < m1 && base <= buf.len() && n * m2 <= buf.len()
+{
+    buf[base + l * m1 + pi]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_28_shift_u32_bound_64",
+    title: "1u32 << l.u32() with l < 64 (not < 32) rejected",
+    src: `
+$no_panic fn f(l: u64) -> u32
+    requires l < 64
+{
+    1u32 << l.u32()
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_29_shift_u32_signed_neg",
+    title: "1u32 << l.u32() on signed l: i64 without l >= 0 rejected",
+    src: `
+$no_panic fn f(l: i64) -> u32
+    requires l < 32
+{
+    1u32 << l.u32()
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_30_shift_u8_bound_16",
+    title: "1u8 << l.u8() with l < 16 (not < 8) rejected",
+    src: `
+$no_panic fn f(l: u64) -> u8
+    requires l < 16
+{
+    1u8 << l.u8()
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_31_shift_u32_le_32",
+    title: "1u32 << l.u32() with l <= 32 (off by one) rejected",
+    src: `
+$no_panic fn f(l: u64) -> u32
+    requires l <= 32
+{
+    1u32 << l.u32()
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_32_elem_struct_pred_break_direct",
+    title: "Direct element field write breaking struct requires triggers rt_refine",
+    src: `
+struct Item {
+    idx: u64 requires idx < 4,
+    arr: [4]u64,
+}
+$no_panic fn f(mut items: []Item, i: u64) -> u64
+    requires i < items.len()
+{
+    items[i].idx = 99;
+    items[i].arr[items[i].idx]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_33_elem_struct_pred_break_via_mut_ref",
+    title: "Mutable element borrow field write breaking struct requires triggers rt_refine",
+    src: `
+struct Item {
+    idx: u64 requires idx < 4,
+    arr: [4]u64,
+}
+$no_panic fn f(items: &mut [Item], i: u64) -> u64
+    requires i < items.len()
+{
+    it := &mut items[i];
+    it.idx = 99;
+    it.arr[it.idx]
+}
+fn main() {}
+`,
+  },
+  {
+    id: "r2b_34_or_guard_middle_mut_disjunct",
+    title: "Middle mutating disjunct in || guard kills earlier bounds fact",
+    src: `
+struct Boxed { v: []u64 }
+$no_panic fn shrink(b: &mut Boxed) -> bool { b.v.clear(); false }
+$no_panic fn ok(x: u64) -> bool { x < 10 }
+$no_panic fn f(b: &mut Boxed, i: u64, x: u64) -> u64 {
+    if i >= b.v.len() || shrink(b) || !ok(x) { return 0; }
+    b.v[i]
+}
+fn main() {}
+`,
+  },
+
 ];
 
 let passed = 0;
@@ -263,7 +506,12 @@ try {
     } else if (r.status === 0) {
       failures.push(`${a.id}: UNSOUND ACCEPT (${a.title})`);
     } else {
-      passed++;
+      const combined = (r.stdout || "") + "\n" + (r.stderr || "");
+      if (!combined.includes("E6221") && !combined.includes("cannot borrow the refined field")) {
+        failures.push(`${a.id}: rejected WITHOUT E6221 (possible syntax error): ${combined.trim().slice(0, 140)}`);
+      } else {
+        passed++;
+      }
     }
   }
 } finally {
