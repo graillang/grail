@@ -1,13 +1,16 @@
 # Writing Contracts in Grail (Worked Examples from Audio DSP)
 
-Grail checks integer overflow, division by zero, and slice/vector bounds in both dev and release
-builds. When a hot path — such as a real-time audio callback marked `$no_alloc $no_block $no_panic`
-— cannot afford runtime aborts or per-sample bounds checks, **contracts** (`requires`, `ensures`,
-struct predicates, and `$strict`) let the compiler's deterministic prover settle those checks at
-compile time and verify every removal with `--verify-facts`.
+Grail checks integer overflow, division by zero, float-to-integer bounds, and slice/vector bounds
+in both dev and release builds. When a hot path — such as a real-time audio callback marked
+`$no_alloc $no_block $no_panic` — cannot afford runtime aborts or per-sample bounds checks,
+**contracts** (`requires`, `ensures`, struct predicates, and `$strict`) let the compiler's
+deterministic in-compiler prover settle those checks at compile time and verify every removal with
+the independent validator (`--verify-facts` and `--verify-lin-cert`).
 
-This guide uses real kernels from the Mothership DAW (`dspbuf` planar audio buffers and `flowdsp`
-delay/oversampling filters) as worked examples.
+This guide uses the real audio kernels in `tests/design-completion/phase7-daw-12.grl` (extracted
+from Mothership's `dspbuf` and `flowdsp` modules) as worked examples. Across all 12 kernels,
+**12 contract lines** (1 struct predicate + 11 function `requires`) eliminate **all 262 dev / 84
+release checks** down to **0 / 0** and cut release runtime by **34%** (`1.52×–1.54×` faster).
 
 ## 1. Inspect residual checks first
 
@@ -19,99 +22,130 @@ grail build src/main.grl --release --report checks
 ```
 
 Each line prints `function`, `file:line:col`, and check kind (`index`, `overflow`, `divide`,
-`conversion`, `refinement`). Any check the prover settled disappears from the listing.
+`conversion`, `refinement`). Any check the prover settled disappears from the listing. When a
+`$no_panic` function fails to prove, `E6221` names the exact missing fact and the contract line
+that would supply it.
 
 ## 2. State structural invariants once on the struct
 
-A planar audio bus stores `channels * stride` contiguous samples in `data`, with `frames <= stride`:
+A planar audio bus stores `channels * stride` contiguous samples in `data`. Attach the invariant
+directly to the struct field declaration:
 
 ```grl
 pub struct PlanarBus {
-    pub data: []f64,
     pub channels: u64,
     pub stride: u64,
     pub frames: u64,
+    pub data: []f64 requires channels <= 64 && stride <= 65536 && data.len() >= channels * stride,
 }
 ```
 
-Without a contract, every function taking `b: &PlanarBus` has to re-check
-`b.data.len() >= b.channels * b.stride` (or guard the product against overflow) before indexing
-`b.data[ch * b.stride + i]`. With a struct invariant / precondition:
+Every function and method taking `b: &PlanarBus` or `b: &mut PlanarBus` automatically receives all
+three facts without repeating them:
+
+1. `ch < b.channels` and `i < b.stride` (from `for ch in b.channels` and `n := frames.min(b.stride)`).
+2. **Row rule:** `ch < channels` and `i < stride` implies `ch * stride + i < channels * stride <= data.len()` — **zero index checks inside the inner sample loop**.
+3. **Product interval bound:** `channels <= 64` and `stride <= 65536` implies `ch * stride + i` cannot overflow `u64` — **zero overflow checks**.
+4. **Element writes and mutable slices:** Because the predicate only constrains `data.len()`, mutating elements (`b.data[base + i] = 0.0`) and borrowing `&mut b.data[..]` are allowed directly without re-checking the predicate; replacing `b.data` or changing its length re-checks it automatically.
+
+## 3. Worked example: SIMD 4-wide planar loop (`dspbuf::clear`)
+
+Step-bounded `while` loops propagate `i + 4 <= n <= b.stride` into SIMD loads/stores:
 
 ```grl
-requires b.channels <= 64
-requires b.stride <= 65536
-requires b.channels * b.stride <= b.data.len()
+$no_alloc $no_panic $no_block pub fn clear(b: &mut PlanarBus, frames: u64) {
+    n := frames.min(b.stride);
+    b.frames = n;
+    if n == 0 || b.data.len() < b.channels * b.stride {
+        return;
+    }
+    z := f64x4::splat(0.0);
+    for ch in b.channels {
+        base := ch * b.stride;
+        mut i: u64 = 0;
+        while i + 4 <= n {
+            z.store(&mut b.data[..], base + i);
+            i += 4;
+        }
+        while i < n {
+            b.data[base + i] = 0.0;
+            i += 1;
+        }
+    }
+}
 ```
 
-three facts immediately follow inside every loop `for ch in b.channels` and `for i in n` (where
-`n := frames.min(b.stride)`):
-
-1. `ch < b.channels` and `i < b.stride`.
-2. By the row rule (`ch < channels` and `i < stride` implies `ch * stride + i < channels * stride`),
-   `ch * b.stride + i < b.data.len()` — **zero index checks inside the inner sample loop**.
-3. Since `channels <= 64` and `stride <= 65536`, `ch * b.stride + i` cannot overflow `u64` — **zero
-   overflow checks on index arithmetic**.
-
-## 3. Worked example: planar bus clear & dry/wet mix (`dspbuf`)
-
-In `dspbuf::mix_dry_wet(dst, dry, wet, frames, mix)`:
-
-- **Before contracts:** `--report checks` lists 26 residual checks (index checks on `dst.data`,
-  `dry.data`, `wet.data`, plus overflow checks on `ch * stride + i`).
-- **Preconditions needed (one per buffer shape):**
-  - `b.stride <= 65536 && b.channels <= 64` (rules out `ch * stride` overflow)
-  - `b.channels * b.stride <= b.data.len()` (proves every `ch * stride + i` in bounds)
-- **Result:** All inner-loop index and address-overflow checks are proved away at compile time; the
-  remaining function checks only the single entry precondition when called from unproved callers,
-  and calls from proved callers jump straight to the proved entry point with **zero checks**.
+- **Contract lines added to `clear`:** `0` (inherited entirely from `PlanarBus`'s 1 struct predicate).
+- **Result:** `0` dev checks, `0` release checks.
 
 ## 4. Worked example: power-of-two ring buffer (`flowdsp::ring_read_ch`)
 
 Audio delay lines index a circular buffer with a bitmask:
 
 ```grl
-ring[base + ((pos - delay) & mask)]
+$no_alloc $no_panic $no_block pub fn ring_read_ch(
+    ring: &[f64],
+    base: u64,
+    mask: u64,
+    pos: u64,
+    delay: u64
+) -> f64 requires mask <= 1048576 && base + mask < ring.len() {
+    ring[base + (pos.wrap_sub(delay) & mask)]
+}
 ```
 
-Here the prover needs two facts:
+Because `(x & mask) <= mask` holds for every `u64` `x`, `base + (pos.wrap_sub(delay) & mask) <= base + mask < ring.len()` settles both the addition overflow and the slice index check in a single line.
 
-1. **Bitmask upper bound:** for any `u64` `x`, `(x & mask) <= mask`.
-2. **Precondition on the ring slice:** `requires base + mask < ring.len()` (with `mask <= 1_048_576`
-   and `base <= ring.len()`).
+## 5. Worked example: clamped float-to-integer LUT (`flowdsp::shp_interp`)
 
-From those two lines, `base + ((pos - delay) & mask) <= base + mask < ring.len()`, proving every
-tap in a 4-point Hermite interpolator or 32-tap halfband FIR (`ring[base + ((n + k) & 31)]` with
-`requires base + 31 < ring.len()`) without a single runtime bounds check inside the filter.
-
-## 5. Worked example: monotonic write cursors and intentional wrapping
-
-Sometimes an arithmetic check is **not** a missing bound — it is a genuinely unbounded counter that
-wraps over long sessions (for example, a running sample clock `t.written += samples` or a monotonic
-tag counter). Do **not** invent a fake upper bound to silence an overflow check on a free-running
-counter; state the wrapping intent explicitly with `.wrap_add(...)`:
+Converting a float to `u64` traps on `NaN`, infinities, or negative values, and `f64::clamp(lo, hi)`
+preserves `NaN`. State finiteness explicitly:
 
 ```grl
-t.written = t.written.wrap_add(samples);
+$no_alloc $no_panic pub fn lut_sample(x: f64, lut: &[f64]) -> f64
+    requires x.is_finite() && lut.len() >= 1024 {
+    idx := x.clamp(0.0, 1023.0).u64();
+    lut[idx]
+}
+```
+
+Because `x.is_finite()` rules out `NaN` and `0.0 <= 1023.0`, `x.clamp(0.0, 1023.0)` is finite in
+`[0.0, 1023.0]`, `.u64()` cannot trap and produces `0 <= idx <= 1023 < lut.len()`.
+
+## 6. Linked struct fields & monotonic counters
+
+- **Joint update of linked fields:** If `struct Span { lo: u64, hi: u64 requires lo <= hi }`, assign
+  both fields together via whole-record replacement `s.* = Span { lo: 10, hi: 20 };` so the
+  predicate is checked once on the completed value instead of trapping halfway.
+- **Intentional wrapping counters:** Do **not** invent a fake upper bound to silence an overflow
+  check on a free-running sample clock or occurrence counter; write `.wrap_add(...)` explicitly:
+
+```grl
+n = n.wrap_add(1);
 ```
 
 This keeps `$no_panic` honest: every remaining `+` is proved not to overflow, and every wrapping
 counter is visible in source.
 
-## 6. Enforcing proofs with `$strict` and `$no_panic`
+## 7. Enforcing and verifying proofs
 
-- Put `$no_panic` on a kernel to guarantee that **no path** inside it can trap on overflow,
-  division by zero, or out-of-bounds indexing.
-- Put `$strict` on a function (or pass `--strict-refinements`) when calling contracted helpers so
-  any unproved obligation becomes a compile error instead of a runtime check at the call site.
-- Run `--verify-facts` in tests so the independent fact validator double-checks every emitted proof
-  fact against the lowered IR.
+- **`$no_panic`** guarantees no path inside the function can trap on overflow, division by zero,
+  float conversion, or out-of-bounds indexing.
+- **`$strict`** (on functions or methods, or `--strict-refinements` globally) turns any unproved
+  `requires` call obligation into a compile error instead of a runtime check. Proved entry points
+  (`.proved`) carry the callee's effects across `.iface` boundaries.
+- **Independent IR validator (`compiler/validate.grl`, always on):** Every compile independently
+  re-extracts premises from the lowered IR and verifies linear-arithmetic certificates via
+  overflow-checked non-negative Farkas multipliers (`--verify-lin-cert`, B1.1). Passing
+  `--verify-facts` additionally keeps runtime verification checks emitted so executing tests
+  catches any unsound proof dynamically.
 
-## 7. Checklist when a proof fails
+## 8. Checklist when a proof fails
 
-1. Run `grail build --report checks` to see the exact file:line:col and check kind (`index`,
-   `overflow`, `divide`).
-2. Check whether the value is bounded by a **caller invariant** (add `requires`), a **type/clamp
-   bound** (`.min(...)`, `.clamp(...)`, `& mask`), or **intentionally wraps** (`.wrap_add(...)`).
-3. Keep preconditions minimal: one line per structural invariant (buffer capacity, mask span,
-   non-zero divisor), never redundant assertions inside inner loops.
+1. Run `grail build --report checks` to see exact `file:line:col` and check kind (`index`,
+   `overflow`, `divide`, `conversion`, `refinement`).
+2. Decide whether the missing fact is a **struct invariant** (state once on the struct), a
+   **caller precondition** (add `requires`), a **value clamp/mask** (`.min(...)`, `.clamp(...)`,
+   `& mask`), or an **intentional wrapping counter** (`.wrap_add(...)`).
+3. Keep preconditions minimal — one line per real invariant, never redundant guards inside inner
+   loops.

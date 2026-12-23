@@ -72,3 +72,14 @@ fields, and `a.*` without requiring `T: Copy`.
 | **S18** | Manual helper methods for constants | `const ZERO: Self;` in interfaces & `impl` blocks | Read as `T::ZERO` / `Self::ZERO`; `ops::Num` provides `ZERO`, `ONE`, and generic `sum()`/`min()`/`max()`. |
 | **S17** | `Box<dyn Iterator<Item = T>>` for hidden return types | `-> some iter::Iterator<Item = T>` | Zero-allocation return-position opaque types on functions and inherent methods. |
 | **Container traits & `$derive`** | Hand-written `Eq`/`Debug` on container fields | Built-in `Eq`/`Ord`/`Hash`/`Clone`/`Debug` on containers + `$derive(MyIface)` | Covers `Option`, `Result`, tuples, slices, vecs, arrays, `Box`/`Rc`/`Arc`, `Map` (`Eq`/`Clone`/`Debug`), and all-default user interfaces. |
+
+## Phases 5–7 Additions and Cleanups
+
+| Change | Before (0.9.x) | After (Phases 5–7) | Notes |
+|---|---|---|---|
+| **Unsigned indexing & `W0007`** | `xs[i.u64()]` for `u8`/`u16`/`u32` indices | `xs[i]` | Unsigned integers adapt in slice/vec indexing and ranges; redundant casts emit `W0007`. |
+| **Borrowed-key map lookups** | `m.get(&k.to_string())` | `m.get(k)` | `BorrowedKey<K>` enables zero-alloc `&str` / `&[u8]` lookups in `[string: V]` / `[[]u8: V]`. |
+| **Maps & slices** | Manual swap / temp read-modify-write | `s.swap(i, j)`, `s.* += "x"`, `m["a"]["b"] = 2`, `for k, v in m` | In-place slice swap/reverse, deref compound assign, nested map assign, consuming map iteration. |
+| **Compile-time traps** | Constant underflow/shift deferred to runtime | Rejected at compile time | Expressions like `3u64 - 5u64`, `1u64 << 64`, or `1 / 0` are compile errors. |
+| **Closures & threads** | `thread::spawn` / `pool::spawn` took `FnMut` | Take `FnOnce` | Linear and move-only values enter `thread::spawn`, `thread::scope`, `task_scope`, and `pool::spawn` directly; `&[T]`/`&str` default-capture by copy; `[&atomic]`/`[&ch]` allow interior-mutating `&self` methods. |
+| **Struct predicates & contracts** | Repeated per-function guards | Field `requires ...` + `s.* = S { ... }` + `$strict` methods | Multi-field struct predicates (including `data.len() >= channels * stride`), whole-record joint updates, clamped float-to-int with `requires x.is_finite()`, and independent IR fact validation. |

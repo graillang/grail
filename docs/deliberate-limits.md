@@ -105,3 +105,14 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
 - **What to use instead:** Use `btree::BTreeMap` or sorted key/value slices for ordered/hashable maps;
   wrap floats with `hash::CanonicalF64` or `hash::CanonicalF32` when hashing; implement
   `default::Default` explicitly on enums; and provide default bodies on interfaces meant to be derived.
+
+### 14. Additional Refused Proposals (Blood Dialectic)
+Recorded explicitly in `docs/design/blood-dialectic/joint-decision.md` so future contributors do not reopen settled design boundaries:
+- **No algebraic effect handlers / DI (`needs` / `service` / `layer` / `provide`):** Explicit capability parameters (`authority::*`) plus checked negative effects (`$no_alloc`, `$no_block`, `$no_panic`, `$no_suspend`, `$no_host`) keep control flow and dependencies visible in function signatures.
+- **No body-inferred cross-module borrows:** Public signatures must remain self-contained so `.iface` separate compilation stays local and deterministic.
+- **No stateful per-function build store or prebuilt stdlib sysroot:** Keep compilation stateless from inputs + content-addressed `.work/` caches.
+- **No user-written `@deriver` AST macros or built-in `$derive(SoA)`:** Default-method interface `$derive(MyIface)` plus typed `@for` cover mechanical codegen without AST macros; SoA helpers stay explicit (`@for` cross-struct experiment in B2.2).
+- **No `Flags<E>` built-in:** `lib/bitset.grl` already provides `BitSet<E: Ordinal>`.
+- **No `--state-type` hot-reload flag:** `lib/reload` already handles versioned state migration explicitly.
+- **No runtime-only contracts or `@budget`:** Contracts (`requires`/`ensures`/struct predicates) participate in static verification and `--verify-facts`, never silent runtime-only assertions.
+- **No silent narrowing, unseeded default maps, cloning lookups, second-class closures, import-free dot-paths, or unaudited in-repo crypto/TLS/UI:** Keep conversions explicit, map hashing DoS-resistant, lookups zero-allocation (`BorrowedKey<K>`), closures first-class (`Box<Fn<...>>`), module imports explicit, and external security/UI dependencies cleanly bounded.
