@@ -844,6 +844,7 @@ struct C {
     alias_next: u64,
     alias_bounds: [][]u64,
     alias_copy: []u64,
+    op_borrow_rhs: u64,
     types: []Ty,
     decls: []Decl,
     aliases: []Alias,
@@ -21564,7 +21565,7 @@ fn require_constraints(c: &mut C, arguments: &[u64], bounds: &[u64]) {
             }
             if !ok_copy {
                 mut msg := copy_bytes("type does not satisfy Copy: `");
-                push_bytes(&mut msg, source_type_name(&mut c, ty));
+                push_bytes(&mut msg, spell_type(&mut c, true, ty));
                 push_bytes(&mut msg, "` is not Copy");
                 fail(&mut c, msg);
             }
@@ -23100,6 +23101,9 @@ fn lifetime_parameters(c: &mut C) {
                             bit = 24;
                         }
                         if same(constraint, "Copy") && !is(&mut c, "::") {
+                            if (bounds & 32) != 0 {
+                                fail(&mut c, "a `$linear` type parameter cannot also be `Copy`");
+                            }
                             bit = COPY_BOUND_BIT;
                         }
                         if same(constraint, "linear") && !is(&mut c, "::") {
@@ -33306,6 +33310,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         alias_next: s.alias_next,
         alias_bounds: copy_constraints(&s.alias_bounds),
         alias_copy: copy_numbers(&s.alias_copy),
+        op_borrow_rhs: 0,
         types: par_clone_tys(&s.types),
         decls: par_clone_decls(&s.decls),
         aliases: vec_borrow(&s.aliases),
@@ -82253,6 +82258,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
     }
     if k == 281 {
         // `r.*` (the lexer's postfix_deref puts this token in front of the chain it ends).
+        cur_obr := types::replace(&mut c.op_borrow_rhs, 0);
         advance(&mut c);
         r := expr(&mut c, 11);
         if ty_kind(&mut c, r.ty) == 34 {
@@ -82266,6 +82272,18 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
                 return box_into_inner(&mut c, r);
             }
             return deref_value(&mut c, box_borrow(&mut c, r, 0));
+        }
+        if (c.raw == 0) && (ty_kind(&mut c, r.ty) == 7) {
+            dt := ty_arg(&mut c, r.ty);
+            dtk := ty_kind(&mut c, dt);
+            if affine(&mut c, dt) && !tparam_is_copy(&mut c, dt) && !is_borrow_copy_record(&mut c, dt) && (dtk != 7) && (dtk != 5) && (dtk != 27) {
+                nk := kind(&mut c);
+                lhs_op := operator_names(nk).1.len() != 0;
+                rhs_op := (cur_obr != 0) && (nk != 46) && (nk != 91) && (nk != 40) && (prec(nk) <= cur_obr);
+                if lhs_op || rhs_op {
+                    return r;
+                }
+            }
         }
         return deref_value(&mut c, r);
     }
@@ -82533,7 +82551,9 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         if (c.raw == 0) && (expected != NO_TYPE) && ((expected == 0) || (ty_kind(&mut c, expected) == 18)) {
             inner = expected;
         }
+        c.op_borrow_rhs = 11;
         mut operand := expr_expected(&mut c, 11, inner);
+        c.op_borrow_rhs = 0;
         if (c.raw == 0) && (inner != NO_TYPE) && (operand.ty == 0) && (c.lit_start == op_start) && (c.lit_end == c.pos) {
             operand = adopt_value(&mut c, operand, op_start, c.pos, inner);
         }
@@ -82647,7 +82667,9 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         if (c.raw == 0) && (expected != NO_TYPE) && is_f32(&mut c, expected) {
             neg_exp = expected;
         }
+        c.op_borrow_rhs = 11;
         operand := expr_expected(&mut c, 11, neg_exp);
+        c.op_borrow_rhs = 0;
         // `-v` on a type with `impl ops::Neg`: the method call.
         over := unary_operator_call(&mut c, 45, val(operand.t, operand.ty));
         if over.ty != NO_TYPE {
@@ -85272,7 +85294,8 @@ fn operator_user_type(c: &mut C, ty: u64) -> bool {
 // The right operand type an operator on a `lty` left operand expects, when its type has exactly
 // one implementation of the operator's interface and it names one argument (`impl Mul<f32> for
 // Vec3`): `v * 2.0` then reads its literal as f32. NO_TYPE when there is no single answer.
-fn operator_rhs_hint(c: &mut C, k: u64, lty: u64) -> u64 {
+fn operator_rhs_hint(c: &mut C, k: u64, lty0: u64) -> u64 {
+    lty := if (lty0 != 0) && (lty0 != NO_TYPE) && is_type_id(lty0) && (ty_kind(&mut c, lty0) == 7) { ty_arg(&mut c, lty0) } else { lty0 };
     if !operator_user_type(&mut c, lty) {
         return NO_TYPE;
     }
@@ -85307,17 +85330,27 @@ fn operator_rhs_hint(c: &mut C, k: u64, lty: u64) -> u64 {
 }
 fn operator_call(c: &mut C, k: u64, left: Val, right: Val) -> Val {
     none := val(0, NO_TYPE);
-    mut lty := left.ty;
+    l_val_ty := if (left.ty != 0) && (left.ty != NO_TYPE) && is_type_id(left.ty) && (ty_kind(&mut c, left.ty) == 7) {
+        ty_arg(&mut c, left.ty)
+    } else {
+        left.ty
+    };
+    r_val_ty := if (right.ty != 0) && (right.ty != NO_TYPE) && is_type_id(right.ty) && (ty_kind(&mut c, right.ty) == 7) {
+        ty_arg(&mut c, right.ty)
+    } else {
+        right.ty
+    };
+    mut lty := l_val_ty;
     lk := ty_kind(&mut c, lty);
     if lk == 10 {
         lty = base_type(&mut c, lty);
     }
     k2 := ty_kind(&mut c, lty);
     // A specialised parameter (kind 10) wraps whatever its argument is, a number included: its
-    // operators go through the bound's implementation too. A built-in left operand with a user
-    // type on the right (`2.0 * v`) looks for `impl Mul<Vec3> for f32`.
-    left_user := operator_user_type(&mut c, left.ty);
-    right_user := operator_user_type(&mut c, right.ty);
+    // operators go through the bound's implementation too. References (`&T`, `&mut T`, slice elements,
+    // borrowed fields) peel to their referent so comparisons and arithmetic borrow their operands.
+    left_user := operator_user_type(&mut c, l_val_ty);
+    right_user := operator_user_type(&mut c, r_val_ty);
     if !left_user && !right_user {
         return none;
     }
@@ -85351,7 +85384,7 @@ fn operator_call(c: &mut C, k: u64, left: Val, right: Val) -> Val {
         return none;
     }
     np := c.interfaces[id - 1].params.len();
-    mut rarg := right.ty;
+    mut rarg := r_val_ty;
     if is_type_id(rarg) && (ty_kind(&mut c, rarg) == 10) {
         rarg = base_type(&mut c, rarg);
     }
@@ -85428,10 +85461,17 @@ fn operator_call(c: &mut C, k: u64, left: Val, right: Val) -> Val {
         bty = left.ty;
     }
     // By-reference parameters borrow the operands for the call; by-value ones take them.
-    if ty_kind(&mut c, formal) == 7 {
+    by_ref := ty_kind(&mut c, formal) == 7;
+    if by_ref {
+        if (c.raw == 0) && (ty_kind(&mut c, aty) != 7) && (resource(&mut c, at) == 0) {
+            copy_place(&mut c, at, aty);
+        }
         ra := place_slot(&mut c, at, aty, 0);
         at = ra.t;
         aty = ra.ty;
+        if (c.raw == 0) && (ty_kind(&mut c, bty) != 7) && (resource(&mut c, bt) == 0) {
+            copy_place(&mut c, bt, bty);
+        }
         rb := place_slot(&mut c, bt, bty, 0);
         bt = rb.t;
         bty = rb.ty;
@@ -85446,15 +85486,31 @@ fn operator_call(c: &mut C, k: u64, left: Val, right: Val) -> Val {
     types.push(bty);
     sources.push(bt);
     mut map := []u64();
-    map.push(left.ty);
+    map.push(l_val_ty);
     if np == 1 {
-        map.push(right.ty);
+        map.push(r_val_ty);
     }
     mut result := emit_resolved_call(&mut c, method, map, args, types, sources, 0, c.pos);
+    if by_ref {
+        release_temporary(&mut c, at);
+        release_temporary(&mut c, bt);
+        if ty_kind(&mut c, left.ty) == 7 {
+            release_temporary(&mut c, left.t);
+        }
+        if ty_kind(&mut c, right.ty) == 7 {
+            release_temporary(&mut c, right.t);
+        }
+    }
     if negate {
+        c.mir_cov += 1;
         get(&mut c, result.t, "%rax");
         o(&mut c, "xorq $1,%rax\n");
         slot := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            one_s := imm(&mut c, 1);
+            mir_bridge::emit_binop(&mut c.mb, slot, mir::OP_XOR, mir_ty(&mut c, result.ty), result.t, one_s, 0, 0);
+        }
         rty := result.ty;
         result = val(slot, rty);
     }
@@ -85464,7 +85520,12 @@ fn operator_call(c: &mut C, k: u64, left: Val, right: Val) -> Val {
 // numbers keep their built-in operators.
 fn unary_operator_call(c: &mut C, k: u64, operand: Val) -> Val {
     none := val(0, NO_TYPE);
-    if !operator_user_type(&mut c, operand.ty) {
+    op_val_ty := if (operand.ty != 0) && (operand.ty != NO_TYPE) && is_type_id(operand.ty) && (ty_kind(&mut c, operand.ty) == 7) {
+        ty_arg(&mut c, operand.ty)
+    } else {
+        operand.ty
+    };
+    if !operator_user_type(&mut c, op_val_ty) {
         return none;
     }
     mut iname := "Neg";
@@ -85477,7 +85538,7 @@ fn unary_operator_call(c: &mut C, k: u64, operand: Val) -> Val {
     if id == 0 {
         return none;
     }
-    lty := base_type(&mut c, operand.ty);
+    lty := base_type(&mut c, op_val_ty);
     lk := ty_kind(&mut c, lty);
     if (lk == 9) || (lk == 30) {
         if !satisfies_interface(&mut c, lty, id) {
@@ -85499,15 +85560,35 @@ fn unary_operator_call(c: &mut C, k: u64, operand: Val) -> Val {
     if method == 0 {
         return none;
     }
+    first := c.funcs[method - 1].first;
+    formal := c.params[first];
+    mut at := operand.t;
+    mut aty := operand.ty;
+    by_ref := ty_kind(&mut c, formal) == 7;
+    if by_ref {
+        if (c.raw == 0) && (ty_kind(&mut c, aty) != 7) && (resource(&mut c, at) == 0) {
+            copy_place(&mut c, at, aty);
+        }
+        ra := place_slot(&mut c, at, aty, 0);
+        at = ra.t;
+        aty = ra.ty;
+    }
     mut args := []u64();
     mut types := []u64();
     mut sources := []u64();
-    args.push(operand.t);
-    types.push(operand.ty);
-    sources.push(operand.t);
+    args.push(at);
+    types.push(aty);
+    sources.push(at);
     mut map := []u64();
-    map.push(operand.ty);
-    return emit_resolved_call(&mut c, method, map, args, types, sources, 0, c.pos);
+    map.push(op_val_ty);
+    res := emit_resolved_call(&mut c, method, map, args, types, sources, 0, c.pos);
+    if by_ref {
+        release_temporary(&mut c, at);
+        if ty_kind(&mut c, operand.ty) == 7 {
+            release_temporary(&mut c, operand.t);
+        }
+    }
+    return res;
 }
 fn expr(c: &mut C, min: u64) -> Val {
     return expr_expected(&mut c, min, NO_TYPE);
@@ -85616,6 +85697,7 @@ fn wants_owned_text(c: &mut C, ty: u64) -> bool {
     return wants_owned_text_rec(&mut c, ty, 0) == 1;
 }
 fn expr_expected(c: &mut C, min: u64, expected: u64) -> Val {
+    my_obr := types::replace(&mut c.op_borrow_rhs, 0);
     lstart := c.pos;
     // A literal where the type demands an owned `string` is copied into one; anywhere else it is a
     // `&'static str` (primary).
@@ -85656,7 +85738,9 @@ fn expr_expected(c: &mut C, min: u64, expected: u64) -> Val {
             expect(&mut c, ")");
         } else {
             old_hint := types::replace(&mut c.fnval_hint, expected);
+            c.op_borrow_rhs = my_obr;
             first = primary(&mut c, expected);
+            c.op_borrow_rhs = 0;
             c.fnval_hint = old_hint;
         }
     }
@@ -86014,7 +86098,9 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 left_lit = false;
                                 continue;
                             }
+                            c.op_borrow_rhs = if operator_names(k).1.len() != 0 { p } else { 0 };
                             mut right := expr_expected(&mut c, p + (k != 267).u64(), rexpected);
+                            c.op_borrow_rhs = 0;
                             rend := c.pos;
                             rknown := (c.kn_end == rend) && (c.kn_start == rstart);
                             rkv := c.kn_value;
@@ -86058,7 +86144,8 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 rt0 := right.t;
                                 // `2.0 * v` with `impl Mul<Vec3> for f32`: the bare literal on the left
                                 // is read as the f32 the implementation takes.
-                                if left_flit && is_float(&mut c, ty) && !is_f32(&mut c, ty) && operator_user_type(&mut c, rty) {
+                                rty_u := if (rty != 0) && (rty != NO_TYPE) && is_type_id(rty) && (ty_kind(&mut c, rty) == 7) { ty_arg(&mut c, rty) } else { rty };
+                                if left_flit && is_float(&mut c, ty) && !is_f32(&mut c, ty) && operator_user_type(&mut c, rty_u) {
                                     names := operator_names(k);
                                     fid := find_interface(&c, names.0, names.1);
                                     f32t := f32_type(&mut c);
@@ -101717,6 +101804,7 @@ pub fn main() -> u64 {
         alias_next: 1,
         alias_bounds: [][]u64(),
         alias_copy: []u64(),
+        op_borrow_rhs: 0,
         types: []Ty(),
         decls: []Decl(),
         aliases: []Alias(),

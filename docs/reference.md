@@ -561,8 +561,9 @@ fn main() {
   affine type variables before instantiation. Expanding polymorphic recursion is rejected (E6117).
 - Type/value arguments are inferred or written directly without turbofish: `identity<u64>(x)`,
   `scale<4>(10)`.
-- **Bounds:** interface bounds (`T: Shape`, `T: ops::Add<Output = T>`), capability bounds (`Send`,
-  `Share`, `Owned`, `Plain` for owned drop-free inline data such as `bump::Region` elements),
+- **Bounds:** interface bounds (`T: Shape`, `T: ops::Add<Output = T>`), capability bounds (`Copy`
+  for bitwise-copyable types including `$copy struct W<T: Copy>` and `$copy enum E<T: Copy>`,
+  `Send`, `Share`, `Owned`, `Plain` for owned drop-free inline data such as `bump::Region` elements),
   `Ordinal` (built-in interface for fieldless enums with at most 64 variants, exposing
   `.ordinal()`), callable bounds (`F: Fn(u64) -> u64`), effect parameters (`<$E>` or
   `<$E = $no_suspend>`, instantiated with an effect set such as `$no_suspend`, `$no_alloc`, or
@@ -578,7 +579,10 @@ fn main() {
   the implementing type; overlapping implementations are rejected.
 - **Operators:** Implement interfaces from `lib/ops` (`ops::Eq`, `ops::Add`, `ops::Sub`,
   `ops::Mul`, `ops::Div`, `ops::Rem`, `ops::BitAnd`, `ops::BitOr`, `ops::BitXor`, `ops::Shl`,
-  `ops::Shr`, `ops::Neg`, `ops::Not`); compound assignments (`+=`, etc.) follow automatically.
+  `ops::Shr`, `ops::Neg`, `ops::Not`) and `order::Ord`. Every operator method borrows its operands
+  (`&self` and `rhs: &Rhs`), so generic comparisons and arithmetic work directly on values,
+  references, slice elements (`xs[i] < xs[j]`, `xs[i] + xs[j]`), borrowed fields, and `a.*`
+  without copying; compound assignments (`+=`, etc.) follow automatically.
 - **Dynamic dispatch:**
   - Borrowed interface objects `&dyn Shape` and `&mut dyn Shape` are fat pointers with no heap
     allocation.

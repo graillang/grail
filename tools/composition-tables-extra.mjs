@@ -173,7 +173,7 @@ use order;
 use clone;
 use hash;
 $derive(Eq, Ord, Clone, Hash, Debug) struct P { n: u64 }
-impl ops::Add for P { type Output = P; fn add(self, o: P) -> P { P { n: self.n + o.n } } }
+impl ops::Add for P { type Output = P; fn add(&self, o: &P) -> P { P { n: self.n + o.n } } }
 struct W<T> { x: T, y: T }`;
 
     const cmpOps = [
@@ -711,7 +711,7 @@ fn main(root: authority::Root) {
 $copy struct M<@R: u64, @C: u64> { x: [R]i64 }
 impl<@R: u64, @K: u64, @C: u64> ops::Mul<M<K, C>> for M<R, K> {
     type Output = M<R, C>;
-    fn mul(self, _o: M<K, C>) -> M<R, C> { M<R, C> { x: self.x } }
+    fn mul(&self, _o: &M<K, C>) -> M<R, C> { M<R, C> { x: self.x } }
 }
 fn main() {
     a := M<2, 3> { x: [1, 2] };
@@ -723,7 +723,7 @@ fn main() {
 $copy struct M<@R: u64, @C: u64> { x: [R]i64 }
 impl<@R: u64, @K: u64, @C: u64> ops::Mul<M<K, C>> for M<R, K> {
     type Output = M<R, C>;
-    fn mul(self, _o: M<K, C>) -> M<R, C> { M<R, C> { x: self.x } }
+    fn mul(&self, _o: &M<K, C>) -> M<R, C> { M<R, C> { x: self.x } }
 }
 fn main() {
     a := M<2, 3> { x: [1, 2] };
