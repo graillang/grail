@@ -95532,6 +95532,25 @@ fn operator_call(c: &mut C, k: u64, left: Val, right: Val) -> Val {
         push_bytes(&mut msg, "` implementations give, and `== / !=` with its own type");
         fail(&mut c, msg);
     }
+    if (c.raw == 0) && ((k2 == 9) || (k2 == 30)) && ((id == 0) || !satisfies_interface(&mut c, lty, id)) {
+        // A type parameter has only the operators its bounds give it.
+        mut msg := copy_bytes("`");
+        push_bytes(&mut msg, source_type_name(&mut c, lty));
+        push_bytes(&mut msg, "` does not implement `");
+        push_bytes(&mut msg, module);
+        push_bytes(&mut msg, "::");
+        push_bytes(&mut msg, iname);
+        push_bytes(&mut msg, "`, which this operator needs");
+        mut help := copy_bytes("add the bound, for example `");
+        push_bytes(&mut help, source_type_name(&mut c, lty));
+        push_bytes(&mut help, ": ");
+        push_bytes(&mut help, module);
+        push_bytes(&mut help, "::");
+        push_bytes(&mut help, iname);
+        push_bytes(&mut help, "`; join several with `+`");
+        diag_help(&mut c, help);
+        fail(&mut c, msg);
+    }
     if id == 0 {
         return none;
     }
@@ -100314,10 +100333,12 @@ fn arm_body(c: &mut C) {
         return;
     }
     if arm_statement_word(&mut c) {
-        fail(
-            &mut c,
-            "this arm body is a statement, so it needs braces: write `Pat => { if ... }`"
-        );
+        at := c.pos;
+        word := tok_text(&mut c, at);
+        mut msg := copy_bytes("this arm body is a statement, so it needs braces: write `Pat => { ");
+        push_bytes(&mut msg, word);
+        push_bytes(&mut msg, if same(word, "assert") { "(...); }`" } else { " ... }`" });
+        fail(&mut c, msg);
     }
     if (c.arm_value == 0) && (c.arm_tail == 1) && (c.result != 1) {
         // An arm of the `match` that ends a body returns its value, as the arm block's tail would.
@@ -102831,7 +102852,10 @@ fn statement_body(c: &mut C) {
             proved := (consume == 0) && pv_whole_loop(&mut c, iter_at, iter_end, open, loopend);
             whole := proved && (c.verify_facts == 0);
             // A kept check tests the proof; it does not invalidate the effect.
-            c.fx_verified_index = (proved && (!whole || (code != 0) || (byref != 0))).u64();
+            // Borrowing the elements borrows the sequence for the whole loop, so its length cannot change
+            // and every index below it is in bounds, wherever the sequence lives (`&s.items`).
+            pinned := (c.raw == 0) && (byref != 0);
+            c.fx_verified_index = (pinned || (proved && (!whole || (code != 0)))).u64();
             if (code != 0) && (byref == 0) {
                 unit := invoke(&mut c, narrow_at_fn(code, false).bytes(), two(seq, i));
                 element := narrow_decode(&mut c, code, unit);

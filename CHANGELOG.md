@@ -2,6 +2,11 @@
 
 - **Phase 8: C string pointers keep their borrow (memory safety).** A `CStr` bound to a new variable (`p := bytes.cstr()`) lost its loan, so the bytes could be changed, moved or dropped while C still held the pointer. That is now `error[E0008]`, as it already was for `cptr()`.
 - **Phase 8: fixed arrays have every slice method.** `[N]T` values, fields, references and temporaries answer the library methods of `[T]` (`sort`, `iter`, `max`, `windows`, `to_vec`, `join`, ...), where only `len`, `swap`, `reverse` and `contains` worked before. `sort`, `sort_by`, `sort_by_key`, `is_sorted`, `min_index`, `max_index`, `binary_search`, `min_by_key` and `max_by_key` moved from vectors to slices, so `&mut [T]` sorts too. `&mut self` methods of `[u8]` can be called on a byte vector directly. The new composition table `t15_slice_receivers_x_methods` checks 504 combinations.
+- **Phase 8 diagnostics and polish:**
+  - An operator on a type parameter whose bounds lack it names the interface to add (`K: ops::Eq`), where it used to report `expected u64, found &K`.
+  - The unbraced match-arm error names the statement you wrote instead of always showing `if`.
+  - `for x in &s.items` counts as unable to fail in `$no_panic` code wherever the vector lives: the loop borrows it, so its length cannot change.
+  - `grail bindgen --help` exits 0.
 - **Phase 8 library additions:**
   - `"name".cstr()` adds its own NUL byte and needs no `unsafe`; an explicit `\0` is an error. `text.to_cstring()` gives an owned `strings::CString`, or `NulError { at }` for text with a NUL inside.
   - `mem::Bounded` is now `mem::FixedVec`, with `as_slice` and `as_mut_slice`. `mem::FixedString<N>` holds text inline. Both work in `$no_alloc` code.
