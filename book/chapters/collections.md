@@ -166,8 +166,8 @@ borrows them exclusively as `&mut [T]`. Either bound may be left out (`v[2..]`, 
 both are checked. Use `s.get(i)` if the element might be absent. Like `s.first()` and
 `s.last()`, it returns `Some(&element)` or `None` without allocating or panicking, on a slice
 or a vector. A slice has `len()`, indexing (`s[i]`, and `s[i] = x` through `&mut [T]`), `for x in s`
-loops, sub-slicing, `copy()` into a new vector and `{}`
-formatting; it cannot change length. `for x in s` borrows each element, as `for x in &v`
+loops, sub-slicing, `.to_vec()` into a new vector, `s.swap(i, j)` / `s.reverse()` on `&mut [T]`,
+and `f"{...}"` formatting; it cannot change length. `for x in s` borrows each element, as `for x in &v`
 does over a vector: `x` is a `&T` from a `&[T]` and a `&mut T` from a `&mut [T]`, so arithmetic
 reads `x.*` and `x.* += 1` writes the element. While a slice lives, its vector cannot grow or be written
 elsewhere, and a slice cannot outlive its vector. Functions take slices to work on any part of a
