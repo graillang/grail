@@ -60,6 +60,17 @@ try {
         }
       }
       if (ok) byPhase[p.phase].pass++;
+    } else if (p.expect === 'warn') {
+      const r = spawnSync(compiler, ['check', '--no-cache', ...modArgs, entry], { encoding: 'utf8', timeout: 30_000 });
+      const combined = `${r.stdout ?? ''}\n${r.stderr ?? ''}`;
+      if ((r.status !== 0 && r.status !== 1) || /runtime abort|SIGSEGV|Segmentation fault|\bICE\b/.test(combined)) {
+        crashes++;
+        failed.push(`CRASH [${p.phase}] ${p.name}: rc=${r.status} ${combined.trim().slice(0, 140)}`);
+      } else if (r.status === 0 && combined.toLowerCase().includes(p.want.toLowerCase())) {
+        byPhase[p.phase].pass++;
+      } else {
+        failed.push(`FAIL  [${p.phase}] ${p.name}: rc=${r.status} missing warning ${JSON.stringify(p.want)}: ${combined.trim().split('\n')[0].slice(0, 140)}`);
+      }
     } else {
       const r = spawnSync(compiler, ['check', '--no-cache', ...modArgs, entry], { encoding: 'utf8', timeout: 30_000 });
       const combined = `${r.stdout ?? ''}\n${r.stderr ?? ''}`;
