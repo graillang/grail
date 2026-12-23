@@ -389,6 +389,13 @@ write `r.map_err(|e| classify(e))` so the call is direct, or bind
 `f: $no_alloc fn(Ink) -> Page = classify;` and pass `f`. The compiler checks `classify` at
 the binding. A plain `fn(Ink) -> Page` does not carry the proof.
 
+A callback type with a single borrowed parameter and an elided return reference — such as
+`Fn(&Pair) -> &u64` or `Fn(&Pair) -> &str` — follows the same elision rule as a function: the
+returned borrow is tied to that single input reference, so callers can pass `|p| &p.a` directly
+while returning a local or a shorter-lived outer capture is rejected (`E0010`). When a callback
+takes two borrowed parameters (`Fn(&Pair, &Pair) -> &u64`), elision is ambiguous and requires an
+explicit lifetime.
+
 An elided reference in the bound's parameters is new on every call. Inferring a result
 `R` cannot tie it to that borrow: `F: Fn(&[u8]) -> R` rejects an identity callback. Use a
 named outer lifetime in `F: Fn(&a [u8]) -> &a [u8]` to express an actual tie. Freshness is

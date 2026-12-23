@@ -63,7 +63,12 @@ supplied the failing argument. The assertion is checked once per distinct specia
 
 An object-safe `dyn Shape` satisfies `Shape` behind a reference. For `show<T: Shape>(s: &T)` and
 `d: &dyn Shape`, `show(d)` and `show<dyn Shape>(d)` use one shared specialization. Calls through
-`s` use the object's method table. An unrelated bound is an error at the call.
+`s` use the object's method table. An unrelated bound is an error at the call. In the reverse
+direction, generic code can erase a bounded parameter into a trait object directly: `&T` and
+`&mut T` coerce to `&dyn Shape` and `&mut dyn Shape`, `T: Shape + Owned` boxes into
+`Box<dyn Shape>` via `Box::new(x)`, and `T: Shape + Owned + Send` boxes into
+`Box<dyn<Send> Shape>`. Fixed associated-type bounds (`T: Source<Item = u64> + Owned`) carry into
+`Box<dyn Source<Item = u64>>`, while missing `Owned`/`Send` bounds or `$linear` types are refused.
 
 Recursive calls can forward or permute parameters. A cycle that wraps a parameter in a larger
 type, such as `f<T>` calling `f<[]T>`, would require unbounded specialization. It is rejected even
