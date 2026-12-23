@@ -2722,6 +2722,8 @@ fn rt_push_spare(s: u64, unit: u64, width: u64) -> u64 {
     at := raw_load(s).wrap_add(n.wrap_mul(width));
     if width == 1 {
         raw_putbyte(at, unit);
+    } else if width == 2 {
+        rt_store_sized(at, unit, 2);
     } else if width == 4 {
         raw_store32(at, unit);
     } else {
@@ -3138,6 +3140,12 @@ fn rt_pop4_quiet(s: u64) -> u64 {
     }
     return rt_pop4(s);
 }
+fn rt_pop2_quiet(s: u64) -> u64 {
+    if raw_load(s.wrap_add(8)) == 0 {
+        return 0;
+    }
+    return rt_pop2(s);
+}
 // `Some(element)` when the collection had an element before the pop, `None` otherwise.
 fn rt_pop_option(had: u64, element: u64, some: u64, none: u64) -> u64 {
     if had == 0 {
@@ -3312,7 +3320,9 @@ fn rt_carray_load(src: u64, n: u64, size: u64, signed: u64, kind: u64, words: u6
     mut i := 0;
     while i < n {
         a := src + i * size;
-        if kind == 4 {
+        if kind == 5 {
+            rt_push2(out, rt_load_sized(a, 2, 0));
+        } else if kind == 4 {
             rt_push4(out, rt_load_sized(a, 4, 0));
         } else if kind == 3 {
             rt_pushb(out, raw_byte(a));
@@ -6556,13 +6566,19 @@ fn rt_job_map_leaf(d: u64, k: u64) -> u64 {
             item = raw_load(items + i * 8);
         } else if iw == 4 {
             item = raw_byte(items + i);
+        } else if iw == 5 {
+            item = rt_load_sized(items + i, 1, 1);
+        } else if iw == 6 {
+            item = rt_load_sized(items + i * 2, 2, 0);
+        } else if iw == 7 {
+            item = rt_load_sized(items + i * 2, 2, 1);
         } else if iw < 4 {
             item = raw_load32(items + i * 4);
             if (iw == 3) & ((item & 2147483648) != 0) {
                 item = item | 18446744069414584320;
             }
         } else {
-            item = items + i * (iw - 4);
+            item = items + i * (iw - 16);
         }
         mut r := 0;
         if env == 0 {
@@ -6572,12 +6588,14 @@ fn rt_job_map_leaf(d: u64, k: u64) -> u64 {
         }
         if rw == 0 {
             raw_store(out + i * 8, r);
-        } else if rw == 4 {
+        } else if (rw == 4) | (rw == 5) {
             raw_putbyte(out + i, r);
+        } else if (rw == 6) | (rw == 7) {
+            rt_store_sized(out + i * 2, r, 2);
         } else if rw < 4 {
             raw_store32(out + i * 4, r);
         } else {
-            rt_copy_bytes(out + i * (rw - 4), r, rw - 4);
+            rt_copy_bytes(out + i * (rw - 16), r, rw - 16);
             rt_free(r);
         }
         i += 1;
@@ -6704,13 +6722,14 @@ fn rt_parallel_zip(pairs: u64, count: u64, grain: u64, adapter: u64, f: u64, env
     rt_job_release(d);
     return 0;
 }
-// Compiler map_codec: 0 word; narrow_code 1 f32, 2 u32, 3 i32; 4 byte;
-// 4 + width for inline values passed by address and returned in a box.
+// Compiler map_codec: 0 word; narrow_code 1 f32, 2 u32/char/enum32, 3 i32;
+// 4 u8/bool/enum8, 5 i8, 6 u16/enum16, 7 i16; 16 + width for inline flat values.
 fn rt_map_stride(code: u64) -> u64 {
     if code == 0 { return 8; }
     if code < 4 { return 4; }
-    if code == 4 { return 1; }
-    return code - 4;
+    if (code == 4) | (code == 5) { return 1; }
+    if (code == 6) | (code == 7) { return 2; }
+    return code - 16;
 }
 // Results land in input order. Descriptor fields are 40-bit counts and
 // 24-bit codecs; prove both byte extents before packing, allocation or fork.
@@ -13244,7 +13263,8 @@ fn rt_fmt_value(acc: u64, v: u64, code: u64) -> u64 {
         rt_pushb(acc, 93);
         return 0;
     }
-    if (code & 4095) == 8 {
+    if ((code & 4095) == 8) | ((code & 4095) == 10) | ((code & 4095) == 11) {
+        tag := code & 4095;
         inner := code / 4096;
         n := rt_len(v);
         rt_pushb(acc, 91);
@@ -13254,7 +13274,13 @@ fn rt_fmt_value(acc: u64, v: u64, code: u64) -> u64 {
                 rt_pushb(acc, 44);
                 rt_pushb(acc, 32);
             }
-            rt_fmt_value(acc, rt_narrow_decode(rt_at4(v, i), inner), inner);
+            if tag == 10 {
+                rt_fmt_value(acc, rt_narrow_decode_w(rt_atb(v, i), inner, 1), inner);
+            } else if tag == 11 {
+                rt_fmt_value(acc, rt_narrow_decode_w(rt_at2(v, i), inner, 2), inner);
+            } else {
+                rt_fmt_value(acc, rt_narrow_decode(rt_at4(v, i), inner), inner);
+            }
             i += 1;
         }
         rt_pushb(acc, 93);
@@ -14094,6 +14120,151 @@ fn rt_vec_reverse4(s: u64) -> u64 {
     }
     return 0;
 }
+fn rt_push2(s: u64, v: u64) -> u64 {
+    n := raw_load(s.wrap_add(8));
+    if n == raw_load(s.wrap_add(16)) {
+        return rt_push2_slow(s, v);
+    }
+    rt_store_sized(raw_load(s).wrap_add(n.wrap_mul(2)), v, 2);
+    raw_store(s.wrap_add(8), n.wrap_add(1));
+    return 0;
+}
+fn rt_push2_slow(s: u64, v: u64) -> u64 {
+    n := raw_load(s.wrap_add(8));
+    cap := raw_load(s.wrap_add(16));
+    mut want := cap * 2;
+    if want == 0 {
+        want = 16;
+    }
+    if 576460752303423488 < want {
+        rt_abort();
+    }
+    capacity := rt_usable_bytes(want.wrap_mul(2)) >> 1;
+    ptr := rt_grow(raw_load(s), n.wrap_mul(2), capacity.wrap_mul(2));
+    raw_store(s, ptr);
+    raw_store(s.wrap_add(16), capacity);
+    rt_store_sized(ptr.wrap_add(n.wrap_mul(2)), v, 2);
+    raw_store(s.wrap_add(8), n.wrap_add(1));
+    return 0;
+}
+fn rt_fill2(s: u64, v: u64, n: u64) -> u64 {
+    if 576460752303423488 < n {
+        rt_abort();
+    }
+    fresh := raw_load(s) == 0;
+    if n != 0 {
+        ptr := rt_grow(raw_load(s), 0, n.wrap_mul(2));
+        raw_store(s, ptr);
+        raw_store(s.wrap_add(16), n);
+    }
+    mut i: u64 = 0;
+    if fresh & (v == 0) {
+        i = n;
+    }
+    while i < n {
+        rt_store_sized(raw_load(s).wrap_add(i.wrap_mul(2)), v, 2);
+        i += 1;
+    }
+    raw_store(s.wrap_add(8), n);
+    return 0;
+}
+fn rt_slot2u(s: u64, i: u64) -> u64 {
+    return raw_load(s).wrap_add(i.wrap_mul(2));
+}
+fn rt_slot2(s: u64, i: u64) -> u64 {
+    if (i < raw_load(s.wrap_add(8))) == 0 {
+        rt_fail(1, i, raw_load(s.wrap_add(8)));
+    }
+    return raw_load(s).wrap_add(i.wrap_mul(2));
+}
+fn rt_at2u(s: u64, i: u64) -> u64 {
+    return rt_load_sized(raw_load(s).wrap_add(i.wrap_mul(2)), 2, 0);
+}
+fn rt_at2(s: u64, i: u64) -> u64 {
+    return rt_load_sized(rt_slot2(s, i), 2, 0);
+}
+fn rt_set2(s: u64, i: u64, v: u64) -> u64 {
+    rt_store_sized(raw_load(s).wrap_add(i.wrap_mul(2)), v, 2);
+    return 0;
+}
+fn rt_pop2(s: u64) -> u64 {
+    n := raw_load(s.wrap_add(8));
+    if n == 0 {
+        rt_abort();
+    }
+    v := rt_load_sized(raw_load(s).wrap_add((n - 1).wrap_mul(2)), 2, 0);
+    raw_store(s.wrap_add(8), n - 1);
+    return v;
+}
+fn rt_vec_copy2(src: u64) -> u64 {
+    dst := rt_new();
+    n := raw_load(src + 8);
+    mut i := 0;
+    while i < n {
+        rt_push2(dst, rt_load_sized(raw_load(src) + i * 2, 2, 0));
+        i += 1;
+    }
+    return dst;
+}
+fn rt_vec_insert2(s: u64, index: u64, v: u64) -> u64 {
+    n := rt_len(s);
+    if n < index {
+        rt_abort();
+    }
+    rt_push2(s, 0);
+    mut i := n;
+    while index < i {
+        rt_set2(s, i, rt_at2(s, i - 1));
+        i -= 1;
+    }
+    rt_set2(s, index, v);
+    return 0;
+}
+fn rt_vec_remove2(s: u64, index: u64) -> u64 {
+    n := rt_len(s);
+    if (index < n) == 0 {
+        rt_abort();
+    }
+    v := rt_at2(s, index);
+    mut i := index;
+    while i + 1 < n {
+        rt_set2(s, i, rt_at2(s, i + 1));
+        i += 1;
+    }
+    rt_pop2(s);
+    return v;
+}
+fn rt_vec_swap2(s: u64, i: u64, j: u64) -> u64 {
+    n := rt_len(s);
+    if ((i < n) == 0) + ((j < n) == 0) {
+        rt_abort();
+    }
+    a := rt_at2(s, i);
+    rt_set2(s, i, rt_at2(s, j));
+    rt_set2(s, j, a);
+    return 0;
+}
+fn rt_vec_reverse2(s: u64) -> u64 {
+    n := rt_len(s);
+    mut i := 0;
+    while i < n / 2 {
+        rt_vec_swap2(s, i, n - 1 - i);
+        i += 1;
+    }
+    return 0;
+}
+fn rt_vec_contains2(s: u64, v: u64) -> u64 {
+    n := rt_len(s);
+    want := v & 65535;
+    mut i := 0;
+    while i < n {
+        if rt_at2(s, i) == want {
+            return 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
 // ---- flat vectors: elements of `w` bytes stored inline (docs/design/unboxed-values.md, 1b) ----
 // A vector of plain records or `extern "C"` records holds the elements' bytes, `w` each, after one
 // another; the header is the same {pointer, length, capacity}, counted in elements. A value taken out
@@ -14464,15 +14635,58 @@ fn rt_vec_contains4(s: u64, v: u64) -> u64 {
 // A 4-byte element as the word Grail holds, given its element code: f32 (7) unchanged, a signed
 // integer (int code bit 8) sign-extended, an unsigned one as is.
 fn rt_narrow_decode(unit: u64, code: u64) -> u64 {
+    return rt_narrow_decode_w(unit, code, 4);
+}
+fn rt_narrow_decode_w(unit: u64, code: u64, w: u64) -> u64 {
     if code == 7 {
         return unit;
     }
-    if (1023 < code) & (((code - 1024) & 256) != 0) {
-        if (unit & 2147483648) != 0 {
-            return unit | 18446744069414584320;
+    if 1023 < code {
+        if ((code - 1024) & 256) != 0 {
+            if (w == 1) & ((unit & 128) != 0) {
+                return unit | 18446744073709551360;
+            }
+            if (w == 2) & ((unit & 32768) != 0) {
+                return unit | 18446744073709486080;
+            }
+            if (w == 4) & ((unit & 2147483648) != 0) {
+                return unit | 18446744069414584320;
+            }
         }
     }
     return unit;
+}
+fn rt_vec_cmp_w(op: u64, a: u64, b: u64, w: u64, signed: u64) -> u64 {
+    n := rt_len(a);
+    m := rt_len(b);
+    ap := raw_load(a);
+    bp := raw_load(b);
+    mut i := 0;
+    mut order := 1;
+    while (i < n) & (i < m) {
+        x := rt_load_sized(ap.wrap_add(i.wrap_mul(w)), w, signed);
+        y := rt_load_sized(bp.wrap_add(i.wrap_mul(w)), w, signed);
+        if x != y {
+            mut lt := 0;
+            if signed != 0 {
+                lt = (x.wrap_add(9223372036854775808) < y.wrap_add(9223372036854775808));
+            } else {
+                lt = x < y;
+            }
+            if lt != 0 {
+                order = 0;
+            } else {
+                order = 2;
+            }
+            break;
+        }
+        i += 1;
+    }
+    if order == 1 {
+        if n < m { order = 0; }
+        if m < n { order = 2; }
+    }
+    return rt_order_result(op, order);
 }
 // Element-wise float equality of two vectors or slices (narrow: 4-byte f32 units).
 fn rt_vec_feq(a: u64, b: u64, narrow: u64) -> u64 {

@@ -25675,7 +25675,7 @@ fn split_at_mut_statement(c: &mut C) {
     } else if byte_elem(&mut c, elem) {
         width = 1;
     } else if narrow_code(&mut c, elem) != 0 {
-        width = 4;
+        width = narrow_bytes(narrow_code(&mut c, elem));
     }
     observe(&mut c, v.t);
     len := apply(&mut c, "rt_len", one(v.t));
@@ -29347,8 +29347,12 @@ fn header_what(c: &mut C, ty: u64) -> u64 {
     if byte_elem(&mut c, e) {
         return 4;
     }
-    if narrow_code(&mut c, e) != 0 {
-        return 3;
+    nc := narrow_code(&mut c, e);
+    if nc != 0 {
+        nb := narrow_bytes(nc);
+        if nb == 1 { return 4; }
+        if nb == 4 { return 3; }
+        return 0;
     }
     return 2;
 }
@@ -29363,8 +29367,9 @@ fn header_width(c: &mut C, ty: u64) -> u64 {
     if byte_elem(&mut c, e) {
         return 1;
     }
-    if narrow_code(&mut c, e) != 0 {
-        return 4;
+    nc := narrow_code(&mut c, e);
+    if nc != 0 {
+        return narrow_bytes(nc);
     }
     return 8;
 }
@@ -42565,6 +42570,9 @@ fn static_bake(c: &mut C, ty: u64, text: &[u8], at: &mut u64, is_label: &mut u64
                 if e[2] == 3 {
                     width = 1;
                 }
+                if e[2] == 5 {
+                    width = 2;
+                }
                 if e[2] == 4 {
                     width = 4;
                 }
@@ -42851,6 +42859,9 @@ fn static_emit(c: &mut C, i: u64, value: u64, text: &[u8]) {
         mut width := 8;
         if e[2] == 3 {
             width = 1;
+        }
+        if e[2] == 5 {
+            width = 2;
         }
         if e[2] == 4 {
             width = 4;
@@ -47451,7 +47462,7 @@ fn fx_named_entry(c: &mut C, fty: u64, slot: u64, kind: u64) {
 fn fx_template_runtime(name: &[u8]) -> bool {
     return same(name, "rt_new") || same(name, "rt_alloc_unzeroed") || same(name, "rt_alloc")
         || same(name, "rt_copy") || same(name, "rt_text") || same(name, "rt_concat") || same(name, "rt_concat_text")
-        || same(name, "rt_push") || same(name, "rt_push4") || starts_with(name, "rt_pushb") || starts_with(name, "rt_pushw")
+        || same(name, "rt_push") || same(name, "rt_push2") || same(name, "rt_push4") || starts_with(name, "rt_pushb") || starts_with(name, "rt_pushw")
         || same(name, "rt_task_fail") || starts_with(name, "rt_print_") || same(name, "f_host_print");
 }
 // One edge of the body being emitted. `name` empty is a call nothing names - an indirect one in user
@@ -47471,7 +47482,7 @@ fn fx_record_edge(c: &mut C, cur: u64, name: &[u8], proved: u64) {
         rn := name[off..];
         if same(rn, "rt_new") || same(rn, "rt_alloc") || same(rn, "rt_alloc_unzeroed")
             || same(rn, "rt_copy") || same(rn, "rt_text") || same(rn, "rt_concat") || same(rn, "rt_concat_text")
-            || same(rn, "rt_push") || same(rn, "rt_push4") || starts_with(rn, "rt_pushb") || starts_with(rn, "rt_pushw")
+            || same(rn, "rt_push") || same(rn, "rt_push2") || same(rn, "rt_push4") || starts_with(rn, "rt_pushb") || starts_with(rn, "rt_pushw")
             || starts_with(rn, "rt_vec_copy") || starts_with(rn, "rt_print_") || starts_with(rn, "f_host_")
             || same(rn, "rt_trace_error") || same(rn, "rt_task_fail") {
             fail(&mut c, "a refinement predicate cannot allocate or perform I/O");
@@ -47537,8 +47548,8 @@ fn fx_float_runtime(name: &[u8]) -> bool {
         || same(name, "rt_f64_ceil") || same(name, "rt_f64_round");
 }
 fn fx_index_accessor(name: &[u8]) -> bool {
-    return same(name, "rt_slot") || same(name, "rt_slot4") || same(name, "rt_slotb")
-        || same(name, "rt_at") || same(name, "rt_at4") || same(name, "rt_atb") || same(name, "rt_slotw")
+    return same(name, "rt_slot") || same(name, "rt_slot2") || same(name, "rt_slot4") || same(name, "rt_slotb")
+        || same(name, "rt_at") || same(name, "rt_at2") || same(name, "rt_at4") || same(name, "rt_atb") || same(name, "rt_slotw")
         || same(name, "rt_write");
 }
 // Keep the operation behind an implicit allocation or the target of an indirect call.
@@ -48025,21 +48036,21 @@ fn fx_det_runtime(s: &[u8]) -> bool {
     return same(s, "rt_trap") || same(s, "rt_refine") || same(s, "rt_abort")
         || same(s, "rt_fail") || same(s, "rt_error") || fx_index_accessor(s)
         || same(s, "rt_new") || same(s, "rt_seq_static") || same(s, "rt_drop_seq")
-        || same(s, "rt_pop") || same(s, "rt_pop4") || same(s, "rt_popb")
-        || same(s, "rt_pop_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
-        || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copywa") || same(s, "rt_vec_copy4") || same(s, "rt_alloc_aligned") || same(s, "rt_flat_box_aligned") || same(s, "rt_grow_aligned") || same(s, "rt_pushwka") || same(s, "rt_pushwa") || same(s, "rt_vec_insertwka") || same(s, "rt_vec_insertwa") || same(s, "rt_reserve_aligned")
+        || same(s, "rt_pop") || same(s, "rt_pop2") || same(s, "rt_pop4") || same(s, "rt_popb")
+        || same(s, "rt_pop_quiet") || same(s, "rt_pop2_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
+        || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copywa") || same(s, "rt_vec_copy2") || same(s, "rt_vec_copy4") || same(s, "rt_alloc_aligned") || same(s, "rt_flat_box_aligned") || same(s, "rt_grow_aligned") || same(s, "rt_pushwka") || same(s, "rt_pushwa") || same(s, "rt_vec_insertwka") || same(s, "rt_vec_insertwa") || same(s, "rt_reserve_aligned")
         || same(s, "rt_slice") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_aslice_into")
-        || same(s, "rt_fill") || same(s, "rt_fill4") || same(s, "rt_fillb") || same(s, "rt_fillw")
-        || same(s, "rt_slotu") || same(s, "rt_slot4u") || same(s, "rt_slotbu") || same(s, "rt_atbu") || same(s, "rt_at4u")
+        || same(s, "rt_fill") || same(s, "rt_fill2") || same(s, "rt_fill4") || same(s, "rt_fillb") || same(s, "rt_fillw")
+        || same(s, "rt_slotu") || same(s, "rt_slot2u") || same(s, "rt_slot4u") || same(s, "rt_slotbu") || same(s, "rt_atbu") || same(s, "rt_at2u") || same(s, "rt_at4u")
         || same(s, "rt_xchg") || same(s, "rt_swap")
         || same(s, "rt_len") || same(s, "rt_flat_box")
-        || same(s, "rt_vec_reverse") || same(s, "rt_vec_reverse4")
+        || same(s, "rt_vec_reverse") || same(s, "rt_vec_reverse2") || same(s, "rt_vec_reverse4")
         || same(s, "rt_vec_reversew") || same(s, "rt_bytes_reverse")
         || same(s, "rt_f64_from_int") || same(s, "rt_f64_op") || same(s, "rt_f32_op")
         || same(s, "rt_float_bits") || same(s, "rt_f32_canonical") || same(s, "rt_fma32") || same(s, "rt_fma64")
         || same(s, "rt_f64_round_ties_even")
         || same(s, "rt_f32_from_int") || same(s, "rt_f32_from_bits") || same(s, "rt_f32_round")
-        || same(s, "rt_push") || same(s, "rt_pushb") || same(s, "rt_push4")
+        || same(s, "rt_push") || same(s, "rt_pushb") || same(s, "rt_push2") || same(s, "rt_push4")
         || same(s, "rt_alloc") || same(s, "rt_alloc_unzeroed") || same(s, "rt_free") || same(s, "rt_view_free")
         // The foreign-call marker's return: scheduler bookkeeping around a C call, whose own
         // determinism is decided by the C function's declaration.
@@ -52989,9 +53000,16 @@ fn carray_elem_of(c: &mut C, elem: u64) -> []u64 {
     if (ty_kind(&mut c, elem) == 18) && (ty_arg(&mut c, elem) == 8) && (signed == 0) {
         kind = 3;
     }
-    if narrow_code(&mut c, elem) != 0 {
-        // f32/u32/i32 vectors hold 32-bit units laid out as C lays out the array.
-        kind = 4;
+    nc := narrow_code(&mut c, elem);
+    if nc != 0 {
+        nb := narrow_bytes(nc);
+        if nb == 1 {
+            kind = 3;
+        } else if nb == 2 {
+            kind = 5;
+        } else {
+            kind = 4;
+        }
     }
     if is_c_record(&mut c, elem) != 0 {
         kind = 2;
@@ -53130,8 +53148,8 @@ fn sized_store(c: &mut C, addr: u64, stored: u64, width: u64) {
         return;
     }
     c.mir_cov += 1;
-    get(&mut c, stored, "%rax");
     get(&mut c, addr, "%rcx");
+    get(&mut c, stored, "%rax");
     if width == 8 {
         o(&mut c, "movq %rax,(%rcx)\n");
     }
@@ -53351,20 +53369,118 @@ fn alias_byte_seq_match(c: &mut C, actual: u64, want: u64) -> bool {
     return false;
 }
 fn narrow_code(c: &mut C, alias: u64) -> u64 {
-    if c.raw != 0 {
+    if (c.raw != 0) || (alias == 0) || (alias == NO_TYPE) || !is_type_id(alias) {
+        return 0;
+    }
+    // `u8` (byte_elem) uses its own byte-vector path so []u8 / &[u8] stay bytes.
+    if byte_elem(&mut c, alias) {
         return 0;
     }
     // A specialization's type parameter is an alias of the concrete type.
-    elem := repr_ty(&mut c, base_type(&mut c, alias));
+    mut elem := repr_ty(&mut c, base_type(&mut c, alias));
+    te := typed_enum(&mut c, elem);
+    if te != NO_TYPE {
+        elem = repr_ty(&mut c, base_type(&mut c, te));
+    }
     if is_f32(&mut c, elem) {
         return 1;
     }
-    if (elem != 0) && (ty_kind(&mut c, elem) == 18) {
-        if ty_arg(&mut c, elem) == 32 {
-            return 2 + (ty_mode(&mut c, elem) & 1);
+    k := ty_kind(&mut c, elem);
+    if k == 22 {
+        return 2; // char: 4-byte unsigned
+    }
+    if k == 19 {
+        return 4; // bool: 1-byte unsigned
+    }
+    if (elem != 0) && (k == 18) {
+        bits := ty_arg(&mut c, elem);
+        sgn := if te != NO_TYPE { 0 } else { ty_mode(&mut c, elem) & 1 };
+        if bits == 32 {
+            return 2 + sgn; // 2 = u32/enum32, 3 = i32
+        }
+        if bits == 8 {
+            return 4 + sgn; // 4 = distinct u8 / enum8, 5 = i8
+        }
+        if bits == 16 {
+            return 6 + sgn; // 6 = u16/enum16, 7 = i16
         }
     }
     return 0;
+}
+fn narrow_bytes(code: u64) -> u64 {
+    if code == 0 { return 0; }
+    if code <= 3 { return 4; }
+    if code <= 5 { return 1; }
+    return 2;
+}
+fn narrow_signed(code: u64) -> u64 {
+    return ((code == 3) || (code == 5) || (code == 7)).u64();
+}
+fn narrow_slot_fn(code: u64, proved: bool) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return if proved { "rt_slotbu" } else { "rt_slotb" }; }
+    if w == 2 { return if proved { "rt_slot2u" } else { "rt_slot2" }; }
+    return if proved { "rt_slot4u" } else { "rt_slot4" };
+}
+fn narrow_at_fn(code: u64, proved: bool) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return if proved { "rt_atbu" } else { "rt_atb" }; }
+    if w == 2 { return if proved { "rt_at2u" } else { "rt_at2" }; }
+    return if proved { "rt_at4u" } else { "rt_at4" };
+}
+fn narrow_push_fn(code: u64) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return "rt_pushb"; }
+    if w == 2 { return "rt_push2"; }
+    return "rt_push4";
+}
+fn narrow_pop_fn(code: u64, quiet: bool) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return if quiet { "rt_popb_quiet" } else { "rt_popb" }; }
+    if w == 2 { return if quiet { "rt_pop2_quiet" } else { "rt_pop2" }; }
+    return if quiet { "rt_pop4_quiet" } else { "rt_pop4" };
+}
+fn narrow_fill_fn(code: u64) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return "rt_fillb"; }
+    if w == 2 { return "rt_fill2"; }
+    return "rt_fill4";
+}
+fn narrow_copy_fn(code: u64) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return "rt_copy"; }
+    if w == 2 { return "rt_vec_copy2"; }
+    return "rt_vec_copy4";
+}
+fn narrow_contains_fn(code: u64) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return "rt_bytes_contains"; }
+    if w == 2 { return "rt_vec_contains2"; }
+    return "rt_vec_contains4";
+}
+fn narrow_reverse_fn(code: u64) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return "rt_bytes_reverse"; }
+    if w == 2 { return "rt_vec_reverse2"; }
+    return "rt_vec_reverse4";
+}
+fn narrow_swap_fn(code: u64) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return "rt_bytes_swap"; }
+    if w == 2 { return "rt_vec_swap2"; }
+    return "rt_vec_swap4";
+}
+fn narrow_remove_fn(code: u64) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return "rt_bytes_remove"; }
+    if w == 2 { return "rt_vec_remove2"; }
+    return "rt_vec_remove4";
+}
+fn narrow_insert_fn(code: u64) -> &static str {
+    w := narrow_bytes(code);
+    if w == 1 { return "rt_bytes_insert"; }
+    if w == 2 { return "rt_vec_insert2"; }
+    return "rt_vec_insert4";
 }
 fn narrow_vector(c: &mut C, ty: u64) -> u64 {
     if c.raw != 0 {
@@ -53377,20 +53493,26 @@ fn narrow_vector(c: &mut C, ty: u64) -> u64 {
     elem := ty_arg(&mut c, vty);
     return narrow_code(&mut c, elem);
 }
-// Only signed i32 needs extension from a narrow vector unit.
+// Signed narrow vector units (i8, i16, i32) sign-extend to 64 bits.
 fn narrow_decode(c: &mut C, code: u64, unit: u64) -> u64 {
-    if code != 3 {
+    if (code != 3) && (code != 5) && (code != 7) {
         return unit;
     }
+    bits := narrow_bytes(code) * 8;
+    shift := 64 - bits;
     c.mir_cov += 1;
     get(&mut c, unit, "%rax");
-    o(&mut c, "shlq $32,%rax\nsarq $32,%rax\n");
+    o(&mut c, "shlq $");
+    on(&mut c, shift);
+    o(&mut c, ",%rax\nsarq $");
+    on(&mut c, shift);
+    o(&mut c, ",%rax\n");
     s := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        t32 := mir::ty_int(&mut c.mb.mod_mir.types, 32, true);
+        tn := mir::ty_int(&mut c.mb.mod_mir.types, bits, true);
         t64 := c.mb.mod_mir.types.t_u64;
-        mir_bridge::emit_cast(&mut c.mb, s, mir::OP_SEXT, t32, t64, unit, 0);
+        mir_bridge::emit_cast(&mut c.mb, s, mir::OP_SEXT, tn, t64, unit, 0);
     }
     return s;
 }
@@ -54997,9 +55119,13 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty: u64, depth: u64) -> u64 {
             return invoke(&mut c, "rt_seq_cmp", three(op, x, y));
         }
         ek := ty_kind(&mut c, e);
-        if (e == 0) || (ek == 18) || (ek == 19) || (ek == 22) {
-            if narrow_code(&mut c, e) != 0 {
-                return invoke(&mut c, "rt_vec_cmp4", three(op, x, y));
+        if (e == 0) || (ek == 18) || (ek == 19) || (ek == 22) || (typed_enum(&mut c, e) != NO_TYPE) {
+            nc := narrow_code(&mut c, e);
+            if nc != 0 {
+                mut cargs := three(op, x, y);
+                cargs.push(imm(&mut c, narrow_bytes(nc)));
+                cargs.push(imm(&mut c, narrow_signed(nc)));
+                return invoke(&mut c, "rt_vec_cmp_w", cargs);
             }
             return invoke(&mut c, "rt_vec_cmp", three(op, x, y));
         }
@@ -56174,8 +56300,9 @@ fn array_same_width(c: &mut C, elem: u64) -> bool {
     if byte_elem(&mut c, elem) {
         return true;
     }
-    if narrow_code(&mut c, elem) != 0 {
-        return w == 4;
+    nc := narrow_code(&mut c, elem);
+    if nc != 0 {
+        return w == narrow_bytes(nc);
     }
     return w == 8;
 }
@@ -60331,7 +60458,7 @@ fn parallel_zip_core(c: &mut C, grain: Val, callee: Val, slices: []Val, literal:
             } else if byte_elem(&mut c, elem) {
                 w = 1;
             } else if narrow_code(&mut c, elem) != 0 {
-                w = 4;
+                w = narrow_bytes(narrow_code(&mut c, elem));
             }
         }
         widths.push(w);
@@ -62858,8 +62985,11 @@ fn element_code(c: &mut C, ty: u64) -> u64 {
         if sub == 0 {
             return 0;
         }
-        if narrow_code(&mut c, inner) != 0 {
-            // 4-byte elements (f32[], u32[], i32[]).
+        nc := narrow_code(&mut c, inner);
+        if nc != 0 {
+            nb := narrow_bytes(nc);
+            if nb == 1 { return 4096 * sub + 10; }
+            if nb == 2 { return 4096 * sub + 11; }
             return 4096 * sub + 8;
         }
         ik := ty_kind(&mut c, base_type(&mut c, inner));
@@ -64871,7 +65001,7 @@ fn map_codec(c: &mut C, elem: u64) -> u64 {
     }
     size := flat_bytes(&mut c, elem);
     if size != 0 {
-        return 4 + size;
+        return 16 + size;
     }
     return narrow_code(&mut c, elem);
 }
@@ -65082,7 +65212,7 @@ fn parallel_split_builtin(c: &mut C, data: Val) -> Val {
         } else if byte_elem(&mut c, elem) {
             width = imm(&mut c, 1);
         } else if narrow_code(&mut c, elem) != 0 {
-            width = imm(&mut c, 4);
+            width = imm(&mut c, narrow_bytes(narrow_code(&mut c, elem)));
         }
     } else {
         // A byte view's elements are bytes: plain data, one byte apart.
@@ -75078,17 +75208,8 @@ fn pat_slice_elem(c: &mut C, slot: u64, ty0: u64, idx_slot: u64, const_idx: u64,
     }
     code := narrow_code(&mut c, elem);
     if code != 0 {
-        at := apply(&mut c, "rt_slot4u", two(slot, idx_slot));
-        c.mir_cov += 1;
-        get(&mut c, at, "%rax");
-        o(&mut c, "movl (%rax),%eax\n");
-        unit := save(&mut c);
-        c.mir_cov -= 1;
-        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-            mty := mir::ty_int(&mut c.mb.mod_mir.types, 32, code == 3);
-            mir_bridge::emit_deref_load(&mut c.mb, unit, at, mty, 0);
-        }
-        val_s := narrow_decode(&mut c, code, unit);
+        at := apply(&mut c, narrow_slot_fn(code, true).bytes(), two(slot, idx_slot));
+        val_s := sized_load(&mut c, at, narrow_bytes(code), narrow_signed(code));
         return (val_s, at);
     }
     fb := flat_bytes(&mut c, elem);
@@ -77509,10 +77630,12 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
             fail(&mut c, "type does not satisfy Plain: expected owned drop-free inline data");
         }
         is_byte := byte_elem(&mut c, pointee);
-        is_narrow := narrow_code(&mut c, pointee) != 0;
+        nc := narrow_code(&mut c, pointee);
+        nb := narrow_bytes(nc);
+        is_narrow := nb != 0;
         fb := flat_bytes(&mut c, pointee);
-        stride := if is_byte { 1 } else if is_narrow { 4 } else if fb != 0 { fb } else { 8 };
-        align := if is_byte { 1 } else if is_narrow { 4 } else if fb != 0 { ptr_align(&mut c, pointee) } else { 8 };
+        stride := if is_byte { 1 } else if nb != 0 { nb } else if fb != 0 { fb } else { 8 };
+        align := if is_byte { 1 } else if nb != 0 { nb } else if fb != 0 { ptr_align(&mut c, pointee) } else { 8 };
         if same(name, "slice_stride") {
             expect(&mut c, ")");
             release_temporary(&mut c, word);
@@ -79157,7 +79280,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             if byte_elem(&mut c, elem) {
                 slot = apply(&mut c, "rt_copy", one(xt));
             } else if narrow_code(&mut c, elem) != 0 {
-                slot = apply(&mut c, "rt_vec_copy4", one(xt));
+                slot = apply(&mut c, narrow_copy_fn(narrow_code(&mut c, elem)).bytes(), one(xt));
             } else if width != 0 {
                 ea := type_align(&mut c, elem);
                 if ea > 16 {
@@ -79187,7 +79310,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             if byte_elem(&mut c, elem) {
                 slot = apply(&mut c, "rt_copy", one(xt));
             } else if narrow_code(&mut c, elem) != 0 {
-                slot = apply(&mut c, "rt_vec_copy4", one(xt));
+                slot = apply(&mut c, narrow_copy_fn(narrow_code(&mut c, elem)).bytes(), one(xt));
             } else if width != 0 {
                 ea := type_align(&mut c, elem);
                 if ea > 16 {
@@ -79808,7 +79931,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         if byte_elem(&mut c, elem) {
             f = "rt_bytes_contains";
         } else if narrow_code(&mut c, elem) != 0 {
-            f = "rt_vec_contains4";
+            f = narrow_contains_fn(narrow_code(&mut c, elem));
         }
         r := invoke(&mut c, f.bytes(), two(xt, v.t));
         release_temporary(&mut c, input);
@@ -79936,13 +80059,13 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         code := narrow_code(&mut c, ty);
         if code != 0 {
             if insist {
-                unit := apply(&mut c, "rt_pop4", one(xt));
+                unit := apply(&mut c, narrow_pop_fn(code, false).bytes(), one(xt));
                 element := narrow_decode(&mut c, code, unit);
                 own(&mut c, element, ty);
                 return val(element, ty);
             }
             had := apply(&mut c, "rt_len", one(xt));
-            unit := apply(&mut c, "rt_pop4_quiet", one(xt));
+            unit := apply(&mut c, narrow_pop_fn(code, true).bytes(), one(xt));
             element := narrow_decode(&mut c, code, unit);
             return pop_option(&mut c, had, element, ty);
         }
@@ -80026,7 +80149,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             }
             mut f := "rt_vec_reverse";
             if code != 0 {
-                f = "rt_vec_reverse4";
+                f = narrow_reverse_fn(code);
             }
             invoke(&mut c, f.bytes(), one(xt));
             return val(imm(&mut c, 0), 1);
@@ -80051,7 +80174,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             }
             mut f := "rt_vec_swap";
             if code != 0 {
-                f = "rt_vec_swap4";
+                f = narrow_swap_fn(code);
             }
             invoke(&mut c, f.bytes(), three(xt, i.t, j.t));
             return val(imm(&mut c, 0), 1);
@@ -80118,7 +80241,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 return val(bval, elem);
             }
             if code != 0 {
-                unit := apply(&mut c, "rt_vec_remove4", two(xt, i.t));
+                unit := apply(&mut c, narrow_remove_fn(code).bytes(), two(xt, i.t));
                 element := narrow_decode(&mut c, code, unit);
                 own(&mut c, element, elem);
                 return val(element, elem);
@@ -80167,7 +80290,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         }
         if code != 0 {
             unit := bt;
-            invoke(&mut c, "rt_vec_insert4", three(xt, i.t, unit));
+            invoke(&mut c, narrow_insert_fn(code).bytes(), three(xt, i.t, unit));
             return val(imm(&mut c, 0), 1);
         }
         if width != 0 {
@@ -80289,7 +80412,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     }
     code := narrow_vector(&mut c, xty);
     if code != 0 {
-        f = "rt_push4";
+        f = narrow_push_fn(code);
     }
     source := place_of(&mut c, bt);
     move_out(&mut c, val(bt, b.ty));
@@ -80303,7 +80426,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 require_type(&mut c, b.ty, int_type(&mut c, 8, 0));
                 bytes = 1;
             } else if code != 0 {
-                bytes = 4;
+                bytes = narrow_bytes(code);
             }
             unit := bt;
             invoke(&mut c, "rt_push_spare", three(xt, unit, imm(&mut c, bytes)));
@@ -80414,7 +80537,7 @@ fn collection_body(
                 }
                 code := narrow_vector(&mut c, ty);
                 if code != 0 {
-                    fill = "rt_fill4";
+                    fill = narrow_fill_fn(code);
                 }
                 unit := v.t;
                 mut args := two(slot, unit);
@@ -80437,7 +80560,7 @@ fn collection_body(
             }
             code := narrow_vector(&mut c, ty);
             if code != 0 {
-                f = "rt_push4";
+                f = narrow_push_fn(code);
             }
             mut width := 0;
             if bytes == 0 {
@@ -81128,6 +81251,9 @@ fn promoted_literal(c: &mut C, cty: u64) -> Val {
         if e[2] == 3 {
             width = 1;
         }
+        if e[2] == 5 {
+            width = 2;
+        }
         if e[2] == 4 {
             width = 4;
         }
@@ -81188,8 +81314,9 @@ fn reserve_vector(c: &mut C, slot: u64, ty: u64, count: u64, fallible: bool) -> 
             stride = flat_bytes(&mut c, elem);
             if stride == 0 {
                 stride = 8;
-                if narrow_code(&mut c, elem) != 0 {
-                    stride = 4;
+                nc := narrow_code(&mut c, elem);
+                if nc != 0 {
+                    stride = narrow_bytes(nc);
                 }
             }
         }
@@ -84305,7 +84432,7 @@ fn slice_between(c: &mut C, xt: u64, elem: u64, start: u64, end: u64, write: boo
     if byte_elem(&mut c, elem) {
         width = 1;
     } else if narrow_code(&mut c, elem) != 0 {
-        width = 4;
+        width = narrow_bytes(narrow_code(&mut c, elem));
     }
     if flat_bytes(&mut c, elem) != 0 {
         width = flat_bytes(&mut c, elem);
@@ -84980,27 +85107,15 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             f = "rt_slotu";
         }
         if code != 0 {
-            f = "rt_slot4";
-            if proved {
-                f = "rt_slot4u";
-            }
+            f = narrow_slot_fn(code, proved);
         }
-        if (code != 0) && (access == 0) {
-            // A narrow element read: a 32-bit load, decoded to the word Grail holds.
+        if (code != 0) && (access == 0) && ((ty_kind(&mut c, elem) != 10) || spec_is_copy(&mut c, elem)) {
+            // A narrow element read: load at element width, decoded to the word Grail holds.
             at := apply(&mut c, f.bytes(), two(xt, index));
             site := vd_site(&mut c, bracket, bstart, bend);
             fact_seq_arg(&mut c, f.bytes(), xt, xty, site);
-            c.mir_cov += 1;
-            get(&mut c, at, "%rax");
-            o(&mut c, "movl (%rax),%eax\n");
-            unit := save(&mut c);
-            c.mir_cov -= 1;
-            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-                mty := mir::ty_int(&mut c.mb.mod_mir.types, 32, code == 3);
-                mir_bridge::emit_deref_load(&mut c.mb, unit, at, mty, 0);
-            }
+            element := sized_load(&mut c, at, narrow_bytes(code), narrow_signed(code));
             release_temporary(&mut c, input);
-            element := narrow_decode(&mut c, code, unit);
             return val(element, elem);
         }
         ty := reference_type(&mut c, elem, (access == 2).u64());
@@ -88941,16 +89056,7 @@ fn index_assignment(c: &mut C) {
                 old := ref_load(&mut c, r.t, elem);
                 v = compound_value(&mut c, op, old, v, elem);
             } else if code != 0 {
-                c.mir_cov += 1;
-                get(&mut c, r.t, "%rax");
-                o(&mut c, "movl (%rax),%eax\n");
-                unit := save(&mut c);
-                c.mir_cov -= 1;
-                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-                    mty := mir::ty_int(&mut c.mb.mod_mir.types, 32, code == 3);
-                    mir_bridge::emit_deref_load(&mut c.mb, unit, r.t, mty, 0);
-                }
-                old := narrow_decode(&mut c, code, unit);
+                old := sized_load(&mut c, r.t, narrow_bytes(code), narrow_signed(code));
                 v = compound_value(&mut c, op, old, v, elem);
             } else {
                 c.mir_cov += 1;
@@ -88975,16 +89081,7 @@ fn index_assignment(c: &mut C) {
                 require_type(&mut c, v.ty, elem);
             }
             require_write(&mut c, r.t);
-            unit := v.t;
-            c.mir_cov += 1;
-            get(&mut c, r.t, "%rcx");
-            get(&mut c, unit, "%rax");
-            o(&mut c, "movl %eax,(%rcx)\n");
-            c.mir_cov -= 1;
-            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-                mty := mir::ty_int(&mut c.mb.mod_mir.types, 32, false);
-                mir_bridge::emit_deref_store(&mut c.mb, r.t, unit, mty, 0);
-            }
+            sized_store(&mut c, r.t, v.t, narrow_bytes(code));
         } else {
             require_handled(&mut c, elem, 0, r.t);
             exchange_into(&mut c, r, v);
@@ -91390,14 +91487,14 @@ fn statement_body(c: &mut C) {
             // A kept check tests the proof; it does not invalidate the effect.
             c.fx_verified_index = (proved && (!whole || (code != 0) || (byref != 0))).u64();
             if (code != 0) && (byref == 0) {
-                unit := invoke(&mut c, "rt_at4", two(seq, i));
+                unit := invoke(&mut c, narrow_at_fn(code, false).bytes(), two(seq, i));
                 element := narrow_decode(&mut c, code, unit);
                 bind(&mut c, name, elemty, element, 0);
             } else {
                 if byref != 0 {
                     mut slotf := "rt_slot";
                     if code != 0 {
-                        slotf = "rt_slot4";
+                        slotf = narrow_slot_fn(code, false);
                     }
                     if bytewise != 0 {
                         slotf = "rt_slotb";

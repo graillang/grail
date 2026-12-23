@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Phase 4 (P4.2c):** Unified 1-, 2-, and 4-byte subword vector/slice element strides with `[N]T` across `i8`, `u16`, `i16`, `bool`, `char`, and typed enums (`enum E: u8/i8/u16/i16/u32/i32`), fixing `&[N]T -> &[T]` stride mismatches, adding 2-byte runtime vector helpers and width-aware comparison/decode, and preserving x86-64 `sized_store` operand-load order for `f32` register promotion.
 - **Design-Completion Phase 4 (in progress):**
   - Added `T: Copy` capability bound (`E0014` on violation, contradictory `$linear T: Copy` rejected) and conditional `$copy struct W<T: Copy>` / `$copy enum E<T: Copy>` across scalars, records, fixed arrays, shared references, and cross-module `.iface` files.
   - Changed `ops::Add`, `Sub`, `Mul`, `Div`, `Rem`, `BitAnd`, `BitOr`, `BitXor`, `Shl`, `Shr`, `Neg`, and `Not` to take `&self` and `rhs: &Rhs` (matching `ops::Eq` and `order::Ord`), updated operator lowering (including generic compound assignments `acc += x` and `a += b.*`) to borrow operands directly and hold a temporary shared borrow on the LHS across RHS evaluation (`E0008` on aliasing mutation/UAF), fixed `is_copy_record` / `subword` / `caddr_load` for narrow typed enums (`enum E: u8/i8`) in generic slices, fixed arrays, and `[E: V]` maps, and replaced all 16 `ops::Eq::eq` / `order::less` calls in `lib/`.
