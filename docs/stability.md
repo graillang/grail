@@ -102,7 +102,7 @@ error, never by silent drift):
 The following are **not** compatibility guarantees in `1.0` and may change in any release:
 
 - **No stable Grail-to-Grail ABI or plugin ABI:** Non-`$c` struct/enum layouts, vtable layouts,
-  internal calling conventions, `.iface` files (currently format 28), and compiler caches are
+  internal calling conventions, `.iface` files (currently format 29), and compiler caches are
   internal to a single compiler version. Packages are distributed as source and built with one
   pinned toolchain (see [docs/toolchains.md](toolchains.md)). Cross-binary boundaries use versioned
   C exports (`pub extern "C" as "name_v1"`).
