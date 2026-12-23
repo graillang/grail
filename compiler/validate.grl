@@ -348,8 +348,9 @@ fn form(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, name
             }
         }
     }
-    // `r.f` and `r.f.len()`: a field of a local, one step deep.
-    if (hi == lo + 3) && (kind(&t, lo) == 1) && (kind(&t, lo + 1) == 46) && (kind(&t, lo + 2) == 1) && ((lo == 0) || (kind(&t, lo - 1) != 46)) {
+    // `r.f` and `r.f.len()`: a field of a local, one step deep (allow `..` before `r.f` in `for ch in a..r.f`).
+    if (hi == lo + 3) && (kind(&t, lo) == 1) && (kind(&t, lo + 1) == 46) && (kind(&t, lo + 2) == 1)
+        && ((lo == 0) || (kind(&t, lo - 1) != 46) || ((lo >= 2) && (kind(&t, lo - 2) == 46))) {
         name.* = path(&t, &src, lo);
         off.* = 0;
         return true;
@@ -570,19 +571,57 @@ fn is_unsigned_name(t: &[lexer::Token], src: &[u8], at: u64, name: &[u8]) -> boo
     if narrow_bits(&t, &src, at, name) != 0 { return true; }
     return field_unsigned_bits(&t, &src, at, name) != 0;
 }
+fn vd_op_prec(k: u64) -> u64 {
+    if k == 274 { return 1; }
+    if k == 273 { return 2; }
+    if (k == 258) || (k == 259) || (k == 60) || (k == 62) || (k == 269) || (k == 270) || (k == 276) { return 3; }
+    if k == 124 { return 4; }
+    if k == 94 { return 5; }
+    if k == 38 { return 6; }
+    if (k == 271) || (k == 272) { return 7; }
+    if (k == 43) || (k == 45) { return 8; }
+    if (k == 42) || (k == 47) || (k == 37) { return 9; }
+    return 0;
+}
 fn vd_find_top_op(t: &[lexer::Token], lo: u64, hi: u64, op: u64) -> u64 {
+    want_p := vd_op_prec(op);
     mut d: i64 = 0;
     mut at := 0;
-    for i in lo..hi {
+    mut i := lo;
+    while i < hi {
         k := kind(&t, i);
-        if (k == 40) || (k == 91) || (k == 123) { d += 1; }
-        else if (k == 41) || (k == 93) || (k == 125) { if d == 0 { return 0; } d -= 1; }
-        else if (d == 0) && (op == 272) && (i > lo) && (i + 2 < hi) && (k == 62) && (kind(&t, i + 1) == 62) && (t[i].end == t[i + 1].start) {
-            at = i;
-        } else if (d == 0) && (op != 272) && (i > lo) && (i + 1 < hi) && (k == op) {
-            if (op == 38) && ((kind(&t, i - 1) == 38) || (kind(&t, i + 1) == 38)) { continue; }
-            at = i;
+        if (k == 40) || (k == 91) || (k == 123) { d += 1; i += 1; continue; }
+        if (k == 41) || (k == 93) || (k == 125) { if d == 0 { return 0; } d -= 1; i += 1; continue; }
+        if (d == 0) && (i > lo) {
+            mut eff_k := k;
+            mut step: u64 = 1;
+            if (i + 2 < hi) && (k == 62) && (kind(&t, i + 1) == 62) && (t[i].end == t[i + 1].start) {
+                eff_k = 272;
+                step = 2;
+            } else if (i + 2 < hi) && (k == 60) && (kind(&t, i + 1) == 60) && (t[i].end == t[i + 1].start) {
+                eff_k = 271;
+                step = 2;
+            }
+            prev_k := kind(&t, i - 1);
+            if ((eff_k == 38) || (eff_k == 45)) && (vd_op_prec(prev_k) != 0) {
+                i += step;
+                continue;
+            }
+            if (eff_k == 38) && ((prev_k == 38) || ((i + 1 < hi) && (kind(&t, i + 1) == 38))) {
+                i += step;
+                continue;
+            }
+            kp := vd_op_prec(eff_k);
+            if (kp != 0) && (want_p != 0) {
+                if kp < want_p { return 0; }
+                if kp == want_p {
+                    if (eff_k == op) && (i + step < hi) { at = i; } else { at = 0; }
+                }
+            }
+            i += step;
+            continue;
         }
+        i += 1;
     }
     return at;
 }
@@ -908,20 +947,179 @@ fn is_signed_name(t: &[lexer::Token], src: &[u8], at: u64, name: &[u8]) -> bool 
             if (kind(&t, rhs) == 281) && (kind(&t, rhs + 1) == 1) && (kind(&t, rhs + 2) == 59) {
                 return is_signed_name(&t, &src, i, text(&t, &src, rhs + 1));
             }
-            // `x := y + ...` where `y` is a known-unsigned identifier (not a function call `f(...)`)
-            if (kind(&t, rhs) == 1) && (kind(&t, rhs + 1) != 40) && !same(text(&t, &src, rhs), name) {
-                // Check for `.u64()` or `.i64()` / float casts on the rhs first
+            // `x := (expr) ...;` where RHS casts to unsigned (`.u64()`/...) or starts with an unsigned operand and has no float/signed tokens
+            if kind(&t, rhs) == 40 {
                 mut e := rhs;
+                mut saw_u := false;
+                mut saw_bad := false;
+                while (e < t.len()) && (e < rhs + 48) && (kind(&t, e) != 59) && (kind(&t, e) != 123) && (kind(&t, e) != 125) {
+                    if (kind(&t, e) == 5) || is_word(&t, &src, e, "i8") || is_word(&t, &src, e, "i16")
+                        || is_word(&t, &src, e, "i32") || is_word(&t, &src, e, "i64")
+                        || is_word(&t, &src, e, "f32") || is_word(&t, &src, e, "f64") {
+                        saw_bad = true;
+                        saw_u = false;
+                    }
+                    if is_word(&t, &src, e, "u64") || is_word(&t, &src, e, "u32") || is_word(&t, &src, e, "u16") || is_word(&t, &src, e, "u8") || is_word(&t, &src, e, "canonical_bits") || is_word(&t, &src, e, "to_bits") {
+                        saw_u = true;
+                        saw_bad = false;
+                    }
+                    e += 1;
+                }
+                if saw_u { return false; }
+                if !saw_bad {
+                    mut inner := rhs + 1;
+                    while (inner < t.len()) && (kind(&t, inner) == 40) { inner += 1; }
+                    if (kind(&t, inner) == 2) && (literal(&t, &src, inner) >= 0) { return false; }
+                    if is_word(&t, &src, inner, "if") {
+                        // `(if cond { e1 } else { e2 }) * ...`: unsigned if both arms are non-neg literals / unsigned and outer has no signed/float tokens.
+                        mut ie := inner + 1;
+                        mut id0: i64 = 0;
+                        mut ib1 := 0;
+                        while (ie < t.len()) && (ie < inner + 64) {
+                            kie := kind(&t, ie);
+                            if (kie == 40) || (kie == 91) { id0 += 1; }
+                            else if (kie == 41) || (kie == 93) { if id0 == 0 { break; } id0 -= 1; }
+                            else if (id0 == 0) && (kie == 123) { ib1 = ie; break; }
+                            ie += 1;
+                        }
+                        if (ib1 > inner + 1) && (ib1 + 1 < t.len()) {
+                            mut ib1e := ib1 + 1;
+                            mut ibd: i64 = 1;
+                            while (ib1e < t.len()) && (ibd > 0) {
+                                if kind(&t, ib1e) == 123 { ibd += 1; }
+                                else if kind(&t, ib1e) == 125 { ibd -= 1; }
+                                ib1e += 1;
+                            }
+                            if (ibd == 0) && is_word(&t, &src, ib1e, "else") && (kind(&t, ib1e + 1) == 123) {
+                                mut ib2e := ib1e + 2;
+                                ibd = 1;
+                                while (ib2e < t.len()) && (ibd > 0) {
+                                    if kind(&t, ib2e) == 123 { ibd += 1; }
+                                    else if kind(&t, ib2e) == 125 { ibd -= 1; }
+                                    ib2e += 1;
+                                }
+                                if ibd == 0 {
+                                    mut ia1_u := false;
+                                    if (ib1e - 1 == ib1 + 2) && (kind(&t, ib1 + 1) == 2) && (literal(&t, &src, ib1 + 1) >= 0) {
+                                        ia1_u = true;
+                                    } else if (ib1e - 1 == ib1 + 2) && (kind(&t, ib1 + 1) == 1) && !same(text(&t, &src, ib1 + 1), name) {
+                                        ia1_u = !is_signed_name(&t, &src, i, text(&t, &src, ib1 + 1));
+                                    }
+                                    mut ia2_u := false;
+                                    if (ib2e - 1 == ib1e + 3) && (kind(&t, ib1e + 2) == 2) && (literal(&t, &src, ib1e + 2) >= 0) {
+                                        ia2_u = true;
+                                    } else if (ib2e - 1 == ib1e + 3) && (kind(&t, ib1e + 2) == 1) && !same(text(&t, &src, ib1e + 2), name) {
+                                        ia2_u = !is_signed_name(&t, &src, i, text(&t, &src, ib1e + 2));
+                                    }
+                                    mut outer_bad := false;
+                                    mut oe := ib2e;
+                                    while (oe < t.len()) && (oe < ib2e + 32) && (kind(&t, oe) != 59) {
+                                        if (kind(&t, oe) == 5) || is_word(&t, &src, oe, "i8") || is_word(&t, &src, oe, "i16")
+                                            || is_word(&t, &src, oe, "i32") || is_word(&t, &src, oe, "i64")
+                                            || is_word(&t, &src, oe, "f32") || is_word(&t, &src, oe, "f64") {
+                                            outer_bad = true;
+                                            break;
+                                        }
+                                        oe += 1;
+                                    }
+                                    if ia1_u && ia2_u && !outer_bad { return false; }
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                    if (kind(&t, inner) == 1) && (kind(&t, inner + 1) != 40) && !same(text(&t, &src, inner), name) {
+                        if (kind(&t, inner + 1) == 46) && (kind(&t, inner + 2) == 1) && (kind(&t, inner + 3) != 40) {
+                            mut dotted := text(&t, &src, inner);
+                            dotted.push(46);
+                            dotted.append(text(&t, &src, inner + 2));
+                            return is_signed_name(&t, &src, i, dotted);
+                        }
+                        return is_signed_name(&t, &src, i, text(&t, &src, inner));
+                    }
+                }
+                return true;
+            }
+            // `x := if cond { e1 } else { e2 };` where both arms convert to / yield unsigned integers
+            if is_word(&t, &src, rhs, "if") {
+                mut e := rhs + 1;
+                mut d: i64 = 0;
+                mut b1 := 0;
+                while (e < t.len()) && (e < rhs + 64) {
+                    ke := kind(&t, e);
+                    if (ke == 40) || (ke == 91) { d += 1; }
+                    else if (ke == 41) || (ke == 93) { if d == 0 { break; } d -= 1; }
+                    else if (d == 0) && (ke == 123) { b1 = e; break; }
+                    e += 1;
+                }
+                if (b1 > rhs + 1) && (b1 + 1 < t.len()) {
+                    // Find matching `}` of b1 and `else { ... }`
+                    mut b1e := b1 + 1;
+                    mut bd: i64 = 1;
+                    while (b1e < t.len()) && (bd > 0) {
+                        if kind(&t, b1e) == 123 { bd += 1; }
+                        else if kind(&t, b1e) == 125 { bd -= 1; }
+                        b1e += 1;
+                    }
+                    if (bd == 0) && is_word(&t, &src, b1e, "else") && (kind(&t, b1e + 1) == 123) {
+                        mut b2e := b1e + 2;
+                        bd = 1;
+                        while (b2e < t.len()) && (bd > 0) {
+                            if kind(&t, b2e) == 123 { bd += 1; }
+                            else if kind(&t, b2e) == 125 { bd -= 1; }
+                            b2e += 1;
+                        }
+                        if (bd == 0) && (kind(&t, b2e) == 59) {
+                            // Check arm 1 has `.u64()`/`.u32()`/`.u16()`/`.u8()` (not followed by `.f64()`/`.f32()`/`i*`)
+                            mut a1_u := false;
+                            for k1 in (b1 + 1)..(b1e - 1) {
+                                if (kind(&t, k1) == 46) && (k1 + 2 < b1e - 1) && (kind(&t, k1 + 2) == 40) {
+                                    if is_word(&t, &src, k1 + 1, "u64") || is_word(&t, &src, k1 + 1, "u32")
+                                        || is_word(&t, &src, k1 + 1, "u16") || is_word(&t, &src, k1 + 1, "u8") {
+                                        a1_u = true;
+                                    } else if is_word(&t, &src, k1 + 1, "f64") || is_word(&t, &src, k1 + 1, "f32")
+                                        || is_word(&t, &src, k1 + 1, "i64") || is_word(&t, &src, k1 + 1, "i32")
+                                        || is_word(&t, &src, k1 + 1, "i16") || is_word(&t, &src, k1 + 1, "i8") {
+                                        a1_u = false;
+                                    }
+                                }
+                            }
+                            mut a2_u := false;
+                            if (b2e - 1 == b1e + 3) && (kind(&t, b1e + 2) == 2) && (literal(&t, &src, b1e + 2) >= 0) {
+                                a2_u = true;
+                            } else if (b2e - 1 == b1e + 3) && (kind(&t, b1e + 2) == 1) && !same(text(&t, &src, b1e + 2), name) {
+                                a2_u = !is_signed_name(&t, &src, i, text(&t, &src, b1e + 2));
+                            }
+                            if a1_u && a2_u { return false; }
+                        }
+                    }
+                }
+            }
+            // `x := y + ...` or `x := r.f` where `y` / `r.f` is unsigned (or cast via `.u64()`/`.u32()`/`.u16()`/`.u8()`)
+            if (kind(&t, rhs) == 1) && (kind(&t, rhs + 1) != 40) && !same(text(&t, &src, rhs), name) {
+                mut e := rhs;
+                mut saw_u := false;
+                mut saw_bad := false;
                 while (e < t.len()) && (e < rhs + 32) && (kind(&t, e) != 59) && (kind(&t, e) != 123) && (kind(&t, e) != 125) {
                     if (kind(&t, e) == 5) || is_word(&t, &src, e, "i8") || is_word(&t, &src, e, "i16")
                         || is_word(&t, &src, e, "i32") || is_word(&t, &src, e, "i64")
                         || is_word(&t, &src, e, "f32") || is_word(&t, &src, e, "f64") {
-                        return true;
+                        saw_bad = true;
+                        saw_u = false;
                     }
-                    if is_word(&t, &src, e, "u64") || is_word(&t, &src, e, "u32") || is_word(&t, &src, e, "u16") || is_word(&t, &src, e, "u8") {
-                        return false;
+                    if is_word(&t, &src, e, "u64") || is_word(&t, &src, e, "u32") || is_word(&t, &src, e, "u16") || is_word(&t, &src, e, "u8") || is_word(&t, &src, e, "canonical_bits") || is_word(&t, &src, e, "to_bits") {
+                        saw_u = true;
+                        saw_bad = false;
                     }
                     e += 1;
+                }
+                if saw_u { return false; }
+                if saw_bad { return true; }
+                if (kind(&t, rhs + 1) == 46) && (kind(&t, rhs + 2) == 1) && (kind(&t, rhs + 3) != 40) {
+                    mut dotted := text(&t, &src, rhs);
+                    dotted.push(46);
+                    dotted.append(text(&t, &src, rhs + 2));
+                    return is_signed_name(&t, &src, i, dotted);
                 }
                 return is_signed_name(&t, &src, i, text(&t, &src, rhs));
             }
@@ -1476,7 +1674,11 @@ fn writes_with(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: 
             empty := (kind(&t, i + 3) == 40) && (kind(&t, i + 4) == 41);
             cast := empty && !seq && (is_unsigned_type_tok(&t, &src, i + 2)
                 || is_word(&t, &src, i + 2, "i8") || is_word(&t, &src, i + 2, "i16")
-                || is_word(&t, &src, i + 2, "i32") || is_word(&t, &src, i + 2, "i64"));
+                || is_word(&t, &src, i + 2, "i32") || is_word(&t, &src, i + 2, "i64")
+                || is_word(&t, &src, i + 2, "f32") || is_word(&t, &src, i + 2, "f64")
+                || is_word(&t, &src, i + 2, "abs") || is_word(&t, &src, i + 2, "floor")
+                || is_word(&t, &src, i + 2, "ceil") || is_word(&t, &src, i + 2, "trunc")
+                || is_word(&t, &src, i + 2, "is_finite") || is_word(&t, &src, i + 2, "is_nan") || is_word(&t, &src, i + 2, "canonical_bits") || is_word(&t, &src, i + 2, "to_bits"));
             reads := cast || (empty && (is_word(&t, &src, i + 2, "len") || is_word(&t, &src, i + 2, "is_empty") || is_word(&t, &src, i + 2, "clone") || is_word(&t, &src, i + 2, "to_vec")));
             pushes := grows && seq && is_word(&t, &src, i + 2, "push") && (kind(&t, i + 3) == 40);
             if !reads && !pushes && (seq || (kind(&t, i + 3) == 40)) {
@@ -3453,7 +3655,390 @@ fn vlin_is_len(v: &[u8]) -> bool {
 fn vlin_is_unsigned(t: &[lexer::Token], src: &[u8], at: u64, v: &[u8]) -> bool {
     if v.len() == 0 { return false; }
     if (v[0] == 42) || (v[0] == 36) || (v[0] == 35) { return true; }
+    if at == 0 { return true; }
     return !is_signed_name(&t, &src, at, v);
+}
+fn vlin_rows_lt(rows: &[VLinRow], nv: u64, a: u64, b: u64) -> bool {
+    for ri in rows.len() {
+        if (rows[ri].coefs[a] == 1) && (rows[ri].coefs[b] == -1) && (rows[ri].rhs <= -1) {
+            mut other := false;
+            for j in nv {
+                if (j != a) && (j != b) && (rows[ri].coefs[j] != 0) { other = true; break; }
+            }
+            if !other { return true; }
+        }
+    }
+    return false;
+}
+struct VFloatBound {
+    lo: f64,
+    hi: f64,
+    has_hi_lin: bool,
+    hi_lin: VLinExpr,
+}
+fn vlin_expr_copy(e: &VLinExpr) -> VLinExpr {
+    mut vs := [][]u8();
+    mut cs := []i64();
+    for i in e.vars.len() { vs.push(e.vars[i].clone()); cs.push(e.coefs[i]); }
+    return VLinExpr { vars: vs, coefs: cs, konst: e.konst };
+}
+fn vfloat_parse_lit(s: &[u8], neg: bool, ok: &mut bool) -> f64 {
+    ok.* = false;
+    if s.len() == 0 { return 0.0; }
+    mut i := 0;
+    mut int_v: f64 = 0.0;
+    mut any_dig := false;
+    while (i < s.len()) && (s[i] >= 48) && (s[i] <= 57) {
+        int_v = int_v * 10.0 + (s[i] - 48).f64();
+        any_dig = true;
+        i += 1;
+    }
+    mut frac_v: f64 = 0.0;
+    mut frac_scale: f64 = 0.1;
+    if (i < s.len()) && (s[i] == 46) {
+        i += 1;
+        while (i < s.len()) && (s[i] >= 48) && (s[i] <= 57) {
+            frac_v = frac_v + (s[i] - 48).f64() * frac_scale;
+            frac_scale = frac_scale * 0.1;
+            any_dig = true;
+            i += 1;
+        }
+    }
+    if !any_dig { return 0.0; }
+    mut val: f64 = int_v + frac_v;
+    if (i < s.len()) && ((s[i] == 101) || (s[i] == 69)) {
+        i += 1;
+        mut eneg := false;
+        if (i < s.len()) && (s[i] == 45) { eneg = true; i += 1; }
+        else if (i < s.len()) && (s[i] == 43) { i += 1; }
+        mut exp: u64 = 0;
+        mut edig := false;
+        while (i < s.len()) && (s[i] >= 48) && (s[i] <= 57) {
+            if exp < 1000 { exp = exp * 10 + (s[i] - 48).u64(); }
+            edig = true;
+            i += 1;
+        }
+        if !edig || (exp > 20) { return 0.0; }
+        for _ in exp {
+            if eneg { val = val * 0.1; } else { val = val * 10.0; }
+        }
+    }
+    if i != s.len() { return 0.0; }
+    if neg { val = 0.0 - val; }
+    if (val != val) || (val < -1.0e15) || (val > 1.0e15) { return 0.0; }
+    ok.* = true;
+    return val;
+}
+fn vfloat_fits_int(fb: &VFloatBound, to_code: u64) -> bool {
+    bits := to_code & 255;
+    signed := ((to_code / 256) & 1) != 0;
+    if (fb.lo != fb.lo) || (fb.hi != fb.hi) || (fb.lo > fb.hi) { return false; }
+    if !signed {
+        if fb.lo < 0.0 { return false; }
+        if bits == 8 { return fb.hi <= 255.0; }
+        if bits == 16 { return fb.hi <= 65535.0; }
+        if bits == 32 { return fb.hi <= 4294967295.0; }
+        if bits == 64 { return fb.hi <= 1125899906842624.0; }
+        return false;
+    }
+    if bits == 8 { return (fb.lo >= -128.0) && (fb.hi <= 127.0); }
+    if bits == 16 { return (fb.lo >= -32768.0) && (fb.hi <= 32767.0); }
+    if bits == 32 { return (fb.lo >= -2147483648.0) && (fb.hi <= 2147483647.0); }
+    if bits == 64 { return (fb.lo >= -1125899906842624.0) && (fb.hi <= 1125899906842624.0); }
+    return false;
+}
+fn vfloat_is_finite(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, at: u64, extra_fin: &[u8], contracts: bool, depth: u64) -> bool {
+    mut lo := lo0;
+    mut hi := hi0;
+    strip(&t, &braces, &mut lo, &mut hi);
+    if lo >= hi { return false; }
+    if (hi == lo + 1) && (kind(&t, lo) == 1) {
+        nm := text(&t, &src, lo);
+        if (extra_fin.len() != 0) && same(nm, extra_fin) { return true; }
+        empty := []Fact();
+        want := [][]u8[nm.clone()];
+        facts := facts_at(&t, &src, &braces, at, &empty, &want, contracts);
+        for f in facts.len() {
+            if (facts[f].x.len() > 1) && (facts[f].x[0] == 33) {
+                u := facts[f].x[1..].to_vec();
+                if same(u, nm) || ((bound(&facts, nm, u) == 0) && (bound(&facts, u, nm) == 0)) {
+                    return true;
+                }
+            }
+        }
+    }
+    mut fb := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+    return vfloat_eval(&t, &src, &braces, lo, hi, at, extra_fin, contracts, &mut fb, depth + 1);
+}
+fn vfloat_eval(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, at: u64, extra_fin: &[u8], contracts: bool, out: &mut VFloatBound, depth: u64) -> bool {
+    if depth > 8 { return false; }
+    mut lo := lo0;
+    mut hi := hi0;
+    strip(&t, &braces, &mut lo, &mut hi);
+    if lo >= hi { return false; }
+    empty_e := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+    // 1. Float literal
+    if (hi == lo + 1) && (kind(&t, lo) == 5) {
+        mut ok := false;
+        v := vfloat_parse_lit(text(&t, &src, lo), false, &mut ok);
+        if !ok { return false; }
+        out.* = VFloatBound { lo: v, hi: v, has_hi_lin: false, hi_lin: empty_e };
+        return true;
+    }
+    if (hi == lo + 2) && (kind(&t, lo) == 45) && (kind(&t, lo + 1) == 5) {
+        mut ok := false;
+        v := vfloat_parse_lit(text(&t, &src, lo + 1), true, &mut ok);
+        if !ok { return false; }
+        out.* = VFloatBound { lo: v, hi: v, has_hi_lin: false, hi_lin: empty_e };
+        return true;
+    }
+    // 2. Local variable: find dominating binding in enclosing blocks and verify unmodified up to `at`
+    if (hi == lo + 1) && (kind(&t, lo) == 1) {
+        nm := text(&t, &src, lo);
+        mut chain := []u64();
+        mut o := enclosing(&t, at);
+        while (o != 0) && (chain.len() < 16) {
+            chain.push(o);
+            o = enclosing(&t, o);
+        }
+        for ci in chain.len() {
+            bo := chain[ci];
+            mut pos := at;
+            if ci > 0 { pos = chain[ci - 1]; }
+            mut s := bo + 1;
+            mut found_rhs_s := 0;
+            mut found_rhs_e := 0;
+            while s < pos {
+                ks := kind(&t, s);
+                if (ks == 123) && (s < braces.len()) && (braces[s] != 0) {
+                    s = braces[s];
+                    continue;
+                }
+                if (s == bo + 1) || (kind(&t, s - 1) == 59) || (kind(&t, s - 1) == 125) {
+                    mut ns := s;
+                    if is_word(&t, &src, ns, "mut") { ns += 1; }
+                    if (ns + 2 < pos) && is_word(&t, &src, ns, nm) {
+                        mut rs := 0;
+                        if kind(&t, ns + 1) == 261 { rs = ns + 2; }
+                        else if kind(&t, ns + 1) == 58 {
+                            mut q := ns + 2;
+                            while (q < pos) && (kind(&t, q) != 61) && (kind(&t, q) != 59) && (kind(&t, q) != 123) { q += 1; }
+                            if kind(&t, q) == 61 { rs = q + 1; }
+                        }
+                        if rs != 0 {
+                            mut re := rs;
+                            mut rd: i64 = 0;
+                            while (re < pos) && !((rd == 0) && (kind(&t, re) == 59)) {
+                                kr := kind(&t, re);
+                                if (kr == 40) || (kr == 91) || (kr == 123) { rd += 1; }
+                                if (kr == 41) || (kr == 93) || (kr == 125) { rd -= 1; }
+                                re += 1;
+                            }
+                            if (re < pos) && (kind(&t, re) == 59) {
+                                found_rhs_s = rs;
+                                found_rhs_e = re;
+                            }
+                        }
+                    }
+                }
+                s += 1;
+            }
+            if found_rhs_s != 0 {
+                if writes(&t, &src, &braces, nm, found_rhs_e + 1, at, false, false) { return false; }
+                mut fb := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+                if !vfloat_eval(&t, &src, &braces, found_rhs_s, found_rhs_e, found_rhs_s, "", contracts, &mut fb, depth + 1) {
+                    return false;
+                }
+                if fb.has_hi_lin {
+                    mut alive := true;
+                    for vi in fb.hi_lin.vars.len() {
+                        if vlin_var_written(&t, &src, &braces, fb.hi_lin.vars[vi], found_rhs_e + 1, at) {
+                            alive = false;
+                            break;
+                        }
+                    }
+                    if !alive {
+                        fb.has_hi_lin = false;
+                        fb.hi_lin = VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+                    }
+                }
+                out.* = fb;
+                return true;
+            }
+        }
+        return false;
+    }
+    // 3. `if cond { e1 } else { e2 }`
+    if is_word(&t, &src, lo, "if") && (kind(&t, hi - 1) == 125) {
+        mut b1_open := 0;
+        mut d0: i64 = 0;
+        for i in (lo + 1)..hi {
+            k := kind(&t, i);
+            if (k == 40) || (k == 91) { d0 += 1; }
+            else if (k == 41) || (k == 93) { if d0 == 0 { break; } d0 -= 1; }
+            else if (d0 == 0) && (k == 123) { b1_open = i; break; }
+        }
+        if (b1_open > lo + 1) && (b1_open < braces.len()) && (braces[b1_open] != 0) {
+            b1_end := braces[b1_open];
+            if (b1_end > b1_open) && (b1_end + 2 < hi) && is_word(&t, &src, b1_end, "else") && (kind(&t, b1_end + 1) == 123) {
+                b2_open := b1_end + 1;
+                if (b2_open < braces.len()) && (braces[b2_open] == hi) {
+                    b2_end := braces[b2_open];
+                    mut fin_var := extra_fin.to_vec();
+                    if (b1_open == lo + 6) && (kind(&t, lo + 1) == 1) && (kind(&t, lo + 2) == 46)
+                        && is_word(&t, &src, lo + 3, "is_finite") && (kind(&t, lo + 4) == 40) && (kind(&t, lo + 5) == 41) {
+                        fin_var = text(&t, &src, lo + 1);
+                    }
+                    mut fb1 := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+                    mut fb2 := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+                    if vfloat_eval(&t, &src, &braces, b1_open + 1, b1_end - 1, at, fin_var, contracts, &mut fb1, depth + 1)
+                        && vfloat_eval(&t, &src, &braces, b2_open + 1, b2_end - 1, at, extra_fin, contracts, &mut fb2, depth + 1) {
+                        jlo := if fb1.lo < fb2.lo { fb1.lo } else { fb2.lo };
+                        jhi := if fb1.hi > fb2.hi { fb1.hi } else { fb2.hi };
+                        mut hhl := false;
+                        mut hlin := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+                        empty_f := []Fact();
+                        empty_w := [][]u8();
+                        empty_l := []VLinFact();
+                        if fb1.has_hi_lin && !fb2.has_hi_lin && (fb2.hi >= 0.0) && (fb2.hi <= 1125899906842624.0) {
+                            mut b2_cap := fb2.hi.u64().i64();
+                            if b2_cap.f64() < fb2.hi { b2_cap += 1; }
+                            b2_e := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: b2_cap };
+                            mut ok := true;
+                            g := vlin_le(&b2_e, &fb1.hi_lin, false, 0, &mut ok);
+                            facts := facts_at(&t, &src, &braces, at, &empty_f, &empty_w, contracts);
+                            if ok && vlin_entails_mode(&t, &src, &braces, at, &facts, &empty_l, &g, contracts, false) {
+                                hhl = true;
+                                hlin = vlin_expr_copy(&fb1.hi_lin);
+                            }
+                        } else if fb2.has_hi_lin && !fb1.has_hi_lin && (fb1.hi >= 0.0) && (fb1.hi <= 1125899906842624.0) {
+                            mut b1_cap := fb1.hi.u64().i64();
+                            if b1_cap.f64() < fb1.hi { b1_cap += 1; }
+                            b1_e := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: b1_cap };
+                            mut ok := true;
+                            g := vlin_le(&b1_e, &fb2.hi_lin, false, 0, &mut ok);
+                            facts := facts_at(&t, &src, &braces, at, &empty_f, &empty_w, contracts);
+                            if ok && vlin_entails_mode(&t, &src, &braces, at, &facts, &empty_l, &g, contracts, false) {
+                                hhl = true;
+                                hlin = vlin_expr_copy(&fb2.hi_lin);
+                            }
+                        }
+                        out.* = VFloatBound { lo: jlo, hi: jhi, has_hi_lin: hhl, hi_lin: hlin };
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    // 4. `x - x.floor()` when `x` is finite => `[0.0, 1.0]`
+    sub_at := vd_find_top_op(&t, lo, hi, 45);
+    if (sub_at > lo) && (sub_at + 6 == hi) {
+        mut llo := lo;
+        mut lhi := sub_at;
+        strip(&t, &braces, &mut llo, &mut lhi);
+        if (lhi == llo + 1) && (kind(&t, llo) == 1)
+            && (kind(&t, sub_at + 1) == 1) && same(text(&t, &src, llo), text(&t, &src, sub_at + 1))
+            && (kind(&t, sub_at + 2) == 46) && is_word(&t, &src, sub_at + 3, "floor")
+            && (kind(&t, sub_at + 4) == 40) && (kind(&t, sub_at + 5) == 41) {
+            if vfloat_is_finite(&t, &src, &braces, llo, lhi, at, extra_fin, contracts, depth + 1) {
+                out.* = VFloatBound { lo: 0.0, hi: 1.0, has_hi_lin: false, hi_lin: empty_e };
+                return true;
+            }
+        }
+    }
+    // 5. Scaling `e1 * e2` (non-negative finite `<= 1048576.0`)
+    mul_at := vd_find_top_op(&t, lo, hi, 42);
+    if (mul_at > lo) && (mul_at + 1 < hi) {
+        mut fl := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+        mut fr := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+        if vfloat_eval(&t, &src, &braces, lo, mul_at, at, extra_fin, contracts, &mut fl, depth + 1)
+            && vfloat_eval(&t, &src, &braces, mul_at + 1, hi, at, extra_fin, contracts, &mut fr, depth + 1)
+            && (fl.lo >= 0.0) && (fr.lo >= 0.0) && (fl.hi <= 1048576.0) && (fr.hi <= 1048576.0) {
+            plo := fl.lo * fr.lo;
+            phi := fl.hi * fr.hi;
+            if (phi == phi) && (phi <= 1125899906842624.0) {
+                out.* = VFloatBound { lo: plo, hi: phi, has_hi_lin: false, hi_lin: empty_e };
+                return true;
+            }
+        }
+        return false;
+    }
+    // 6. Suffix methods: `(int_expr).f64()`, `x.clamp(lo_e, hi_e)`
+    if (hi >= lo + 5) && (kind(&t, hi - 1) == 41) {
+        mut pd: i64 = 0;
+        mut open_p := 0;
+        mut j := hi - 1;
+        while j > lo {
+            kj := kind(&t, j);
+            if kj == 41 { pd += 1; }
+            else if kj == 40 {
+                pd -= 1;
+                if pd == 0 { open_p = j; break; }
+            }
+            j -= 1;
+        }
+        if (open_p >= lo + 3) && (kind(&t, open_p - 1) == 1) && (kind(&t, open_p - 2) == 46) {
+            mname := text(&t, &src, open_p - 1);
+            recv_hi := open_p - 2;
+            if (same(mname, "f64") || same(mname, "f32")) && (open_p + 1 == hi - 1) {
+                mut aux := []VLinFact();
+                mut slack: u64 = 1;
+                mut ie := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+                if vlin_parse_mode(&t, &src, &braces, lo, recv_hi, at, 0, &mut ie, &mut aux, &mut slack, 0, false) {
+                    empty_f := []Fact();
+                    empty_w := [][]u8();
+                    facts := facts_at(&t, &src, &braces, at, &empty_f, &empty_w, contracts);
+                    zero := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+                    one := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 1 };
+                    cap := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: VLIN_ARITH_CAP };
+                    mut ok0 := true;
+                    g0 := vlin_le(&zero, &ie, false, 0, &mut ok0);
+                    mut okc := true;
+                    gc := vlin_le(&ie, &cap, false, 0, &mut okc);
+                    if ok0 && okc && vlin_entails_mode(&t, &src, &braces, at, &facts, &aux, &g0, contracts, false)
+                        && vlin_entails_mode(&t, &src, &braces, at, &facts, &aux, &gc, contracts, false) {
+                        mut fl_lo: f64 = 0.0;
+                        mut ok1 := true;
+                        g1 := vlin_le(&one, &ie, false, 0, &mut ok1);
+                        if ok1 && vlin_entails_mode(&t, &src, &braces, at, &facts, &aux, &g1, contracts, false) {
+                            fl_lo = 1.0;
+                        }
+                        out.* = VFloatBound { lo: fl_lo, hi: 1125899906842624.0, has_hi_lin: (aux.len() == 0), hi_lin: ie };
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if same(mname, "clamp") {
+                mut comma := 0;
+                mut cd: i64 = 0;
+                for ci in (open_p + 1)..(hi - 1) {
+                    ck := kind(&t, ci);
+                    if (ck == 40) || (ck == 91) || (ck == 123) { cd += 1; }
+                    else if (ck == 41) || (ck == 93) || (ck == 125) { cd -= 1; }
+                    else if (cd == 0) && (ck == 44) {
+                        if comma != 0 { return false; }
+                        comma = ci;
+                    }
+                }
+                if (comma > open_p + 1) && (comma + 1 < hi - 1) {
+                    if vfloat_is_finite(&t, &src, &braces, lo, recv_hi, at, extra_fin, contracts, depth + 1) {
+                        mut lb := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+                        mut hb := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+                        if vfloat_eval(&t, &src, &braces, open_p + 1, comma, at, extra_fin, contracts, &mut lb, depth + 1)
+                            && vfloat_eval(&t, &src, &braces, comma + 1, hi - 1, at, extra_fin, contracts, &mut hb, depth + 1)
+                            && (lb.hi <= hb.lo) {
+                            out.* = VFloatBound { lo: lb.lo, hi: hb.hi, has_hi_lin: hb.has_hi_lin, hi_lin: vlin_expr_copy(&hb.hi_lin) };
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    return false;
 }
 // Independent token-level linear/product/div/mask parser in validate.grl.
 // Check whether a single comparison span `[a, b)` matches `lhs op rhs` and extract its normalized single Fact.
@@ -3575,6 +4160,9 @@ fn vlin_find_disj_ub(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, co
     return false;
 }
 fn vlin_parse(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, at: u64, from: u64, out: &mut VLinExpr, aux: &mut []VLinFact, slack: &mut u64, depth: u64) -> bool {
+    return vlin_parse_mode(&t, &src, &braces, lo0, hi0, at, from, &mut out, &mut aux, &mut slack, depth, true);
+}
+fn vlin_parse_mode(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, at: u64, from: u64, out: &mut VLinExpr, aux: &mut []VLinFact, slack: &mut u64, depth: u64, allow_float: bool) -> bool {
     if depth > 12 { return false; }
     mut lo := lo0;
     mut hi := hi0;
@@ -3626,8 +4214,38 @@ fn vlin_parse(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64
                     }
                     // Case B: Constant upper-bound join `if cond { e1 } else { e2 }`
                     empty_f := []Fact();
-                    u1 := top(&t, &src, &braces, &empty_f, e1_lo, e1_hi);
-                    u2 := top(&t, &src, &braces, &empty_f, e2_lo, e2_hi);
+                    mut u1 := top(&t, &src, &braces, &empty_f, e1_lo, e1_hi);
+                    mut u2 := top(&t, &src, &braces, &empty_f, e2_lo, e2_hi);
+                    if u1 < 0 {
+                        mut aux1 := []VLinFact();
+                        mut sl1 := slack.*;
+                        mut le1 := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+                        if vlin_parse_mode(&t, &src, &braces, e1_lo, e1_hi, at, from, &mut le1, &mut aux1, &mut sl1, depth + 1, allow_float) {
+                            if (le1.vars.len() == 0) && (le1.konst >= 0) { u1 = le1.konst; }
+                            else if (le1.vars.len() == 1) && (le1.coefs[0] == 1) && (le1.konst == 0) {
+                                for ai in aux1.len() {
+                                    if (aux1[ai].vars.len() == 1) && same(aux1[ai].vars[0], le1.vars[0]) && (aux1[ai].coefs[0] == 1) && (aux1[ai].rhs >= 0) {
+                                        if (u1 < 0) || (aux1[ai].rhs < u1) { u1 = aux1[ai].rhs; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if u2 < 0 {
+                        mut aux2 := []VLinFact();
+                        mut sl2 := slack.*;
+                        mut le2 := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+                        if vlin_parse_mode(&t, &src, &braces, e2_lo, e2_hi, at, from, &mut le2, &mut aux2, &mut sl2, depth + 1, allow_float) {
+                            if (le2.vars.len() == 0) && (le2.konst >= 0) { u2 = le2.konst; }
+                            else if (le2.vars.len() == 1) && (le2.coefs[0] == 1) && (le2.konst == 0) {
+                                for ai in aux2.len() {
+                                    if (aux2[ai].vars.len() == 1) && same(aux2[ai].vars[0], le2.vars[0]) && (aux2[ai].coefs[0] == 1) && (aux2[ai].rhs >= 0) {
+                                        if (u2 < 0) || (aux2[ai].rhs < u2) { u2 = aux2[ai].rhs; }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (u1 >= 0) && (u2 >= 0) && (u1 <= VLIN_ALLOC) && (u2 <= VLIN_ALLOC) {
                         ub_v := if u1 > u2 { u1 } else { u2 };
                         sn := vlin_slack(99, &mut slack);
@@ -3777,6 +4395,40 @@ fn vlin_parse(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64
             }
             out.* = se;
             return true;
+        }
+    }
+    // 4b. Float-to-unsigned conversion `e.u64()` / `.u32()` / `.u16()` / `.u8()` with bounded float
+    if allow_float && (at != 0) && (hi >= lo + 5) && (kind(&t, hi - 1) == 41) && (kind(&t, hi - 2) == 40)
+        && (kind(&t, hi - 3) == 1) && (kind(&t, hi - 4) == 46) {
+        mn := text(&t, &src, hi - 3);
+        mut code: u64 = 0;
+        if same(mn, "u64") { code = 64; }
+        else if same(mn, "u32") { code = 32; }
+        else if same(mn, "u16") { code = 16; }
+        else if same(mn, "u8") { code = 8; }
+        if code != 0 {
+            mut fb := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+            if vfloat_eval(&t, &src, &braces, lo, hi - 4, lo, "", true, &mut fb, 0) && vfloat_fits_int(&fb, code) {
+                sn := vlin_slack(102, &mut slack);
+                se := VLinExpr { vars: [][]u8[sn.clone()], coefs: []i64[1], konst: 0 };
+                lo_i := fb.lo.u64().i64();
+                hi_i := fb.hi.u64().i64();
+                lo_e := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: lo_i };
+                hi_e := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: hi_i };
+                mut ok1 := true;
+                f1 := vlin_le(&lo_e, &se, false, from, &mut ok1);
+                if ok1 { vlin_push(&mut aux, &f1); }
+                mut ok2 := true;
+                f2 := vlin_le(&se, &hi_e, false, from, &mut ok2);
+                if ok2 { vlin_push(&mut aux, &f2); }
+                if fb.has_hi_lin {
+                    mut ok3 := true;
+                    f3 := vlin_le(&se, &fb.hi_lin, false, from, &mut ok3);
+                    if ok3 { vlin_push(&mut aux, &f3); }
+                }
+                out.* = se;
+                return true;
+            }
         }
     }
     // 5. Single atomic form: literal, local, `r.f`, `v.len()`, `r.f.len()`, `x.u64()`
@@ -3950,7 +4602,7 @@ fn vlin_field_facts(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, roo
                 e += 1;
             }
             mut raw := []VLinFact();
-            vlin_parse_cmp(&t, &src, &braces, f + 1, e, false, f, 0, &mut raw, &mut slack);
+            vlin_parse_cmp(&t, &src, &braces, f + 1, e, false, 0, 0, &mut raw, &mut slack);
             for ri in raw.len() {
                 mut nvs := [][]u8();
                 mut ncs := []i64();
@@ -3958,6 +4610,15 @@ fn vlin_field_facts(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, roo
                 for vi in raw[ri].vars.len() {
                     pv := vlin_prefix(root, raw[ri].vars[vi]);
                     if pv.len() == 0 { ok = false; break; }
+                    if pv[0] == 42 {
+                        mut pa := []u8();
+                        mut pb := []u8();
+                        if !vlin_split_prod(pv, &mut pa, &mut pb) || !vlin_is_unsigned(&t, &src, at, pa) || !vlin_is_unsigned(&t, &src, at, pb) {
+                            ok = false; break;
+                        }
+                    } else if !vlin_is_unsigned(&t, &src, at, pv) {
+                        ok = false; break;
+                    }
                     nvs.push(pv);
                     ncs.push(raw[ri].coefs[vi]);
                 }
@@ -3986,6 +4647,9 @@ fn vlin_var_written(t: &[lexer::Token], src: &[u8], braces: &[u64], v: &[u8], lo
     return writes(&t, &src, &braces, v, lo, hi, false, false);
 }
 fn vlin_gather(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, contracts: bool, out: &mut []VLinFact, slack: &mut u64) {
+    vlin_gather_mode(&t, &src, &braces, at, contracts, &mut out, &mut slack, true);
+}
+fn vlin_gather_mode(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, contracts: bool, out: &mut []VLinFact, slack: &mut u64, allow_float: bool) {
     mut raw := []VLinFact();
     mut loops := []u64();
     mut pos := at;
@@ -4035,7 +4699,7 @@ fn vlin_gather(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, contract
                             nm := text(&t, &src, ns);
                             mut baux := []VLinFact();
                             mut bexpr := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
-                            if !is_signed_name(&t, &src, e, nm) && vlin_parse(&t, &src, &braces, rhs_s, e, at, e + 1, &mut bexpr, &mut baux, &mut slack, 0) {
+                            if !is_signed_name(&t, &src, e, nm) && vlin_parse_mode(&t, &src, &braces, rhs_s, e, at, e + 1, &mut bexpr, &mut baux, &mut slack, 0, allow_float) {
                                 for ai in baux.len() { vlin_push(&mut raw, &baux[ai]); }
                                 ne := VLinExpr { vars: [][]u8[nm], coefs: []i64[1], konst: 0 };
                                 mut ok1 := true;
@@ -4179,10 +4843,13 @@ fn vlin_row_push(rows: &mut []VLinRow, r0: VLinRow) -> i64 {
     return 0;
 }
 fn vlin_entails(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &[Fact], aux_lins: &[VLinFact], goal: &VLinFact, contracts: bool) -> bool {
+    return vlin_entails_mode(&t, &src, &braces, at, &facts, &aux_lins, &goal, contracts, true);
+}
+fn vlin_entails_mode(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &[Fact], aux_lins: &[VLinFact], goal: &VLinFact, contracts: bool, allow_float: bool) -> bool {
     mut slack: u64 = 300;
     mut all_lins := []VLinFact();
     for i in aux_lins.len() { vlin_push(&mut all_lins, &aux_lins[i]); }
-    vlin_gather(&t, &src, &braces, at, contracts, &mut all_lins, &mut slack);
+    vlin_gather_mode(&t, &src, &braces, at, contracts, &mut all_lins, &mut slack, allow_float);
     mut vnames := [][]u8();
     for i in goal.vars.len() {
         if vlin_var_idx(&mut vnames, goal.vars[i]) < 0 { return false; }
@@ -4328,6 +4995,82 @@ fn vlin_entails(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: 
             else { lb := 0 - vlin_floor_div(rows[ri].rhs, 0 - cf); if lb > lo_b[idx] { lo_b[idx] = lb; } }
         }
     }
+    // Discrete `!=` lower-bound stepping: if unsigned `v >= k` and `^v != k`, then `v >= k + 1`.
+    for vi in nv {
+        if lo_b[vi] >= 0 {
+            mut stepped := true;
+            mut guard_s := 0;
+            while stepped && (guard_s < 8) {
+                stepped = false;
+                guard_s += 1;
+                for fi in efacts.len() {
+                    fx := &efacts[fi].x;
+                    fy := &efacts[fi].y;
+                    if (fx.len() > 1) && (fx[0] == 94) {
+                        u := fx[1..].to_vec();
+                        mut ne_k: i64 = -1;
+                        if same(u, vnames[vi]) && (fy.len() == 0) {
+                            ne_k = efacts[fi].c;
+                        } else if (u.len() == 0) && same(fy, vnames[vi]) {
+                            ne_k = 0 - efacts[fi].c;
+                        }
+                        if ne_k == lo_b[vi] {
+                            lo_b[vi] += 1;
+                            mut cs := []i64();
+                            for _ in nv { cs.push(0); }
+                            cs[vi] = -1;
+                            if vlin_row_push(&mut rows, VLinRow { coefs: cs, rhs: 0 - lo_b[vi] }) < 0 { return true; }
+                            stepped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Propagate 2-variable difference bounds (`u - v <= c`) into `lo_b`/`hi_b`.
+    for _ in 3 {
+        mut changed := false;
+        for ri in rows.len() {
+            mut nz := 0;
+            mut i1 := 0;
+            mut i2 := 0;
+            for j in nv {
+                if rows[ri].coefs[j] != 0 {
+                    if nz == 0 { i1 = j; } else if nz == 1 { i2 = j; }
+                    nz += 1;
+                }
+            }
+            if nz == 2 {
+                c1 := rows[ri].coefs[i1];
+                c2 := rows[ri].coefs[i2];
+                if (c1 == 1) && (c2 == -1) {
+                    if hi_b[i2] < VLIN_MAX {
+                        mut okb := true;
+                        cand := vlin_add(hi_b[i2], rows[ri].rhs, &mut okb);
+                        if okb && (cand < hi_b[i1]) { hi_b[i1] = cand; changed = true; }
+                    }
+                    if lo_b[i1] > 0 - VLIN_MAX {
+                        mut okb := true;
+                        cand := vlin_add(lo_b[i1], 0 - rows[ri].rhs, &mut okb);
+                        if okb && (cand > lo_b[i2]) { lo_b[i2] = cand; changed = true; }
+                    }
+                } else if (c1 == -1) && (c2 == 1) {
+                    if hi_b[i1] < VLIN_MAX {
+                        mut okb := true;
+                        cand := vlin_add(hi_b[i1], rows[ri].rhs, &mut okb);
+                        if okb && (cand < hi_b[i2]) { hi_b[i2] = cand; changed = true; }
+                    }
+                    if lo_b[i2] > 0 - VLIN_MAX {
+                        mut okb := true;
+                        cand := vlin_add(lo_b[i2], 0 - rows[ri].rhs, &mut okb);
+                        if okb && (cand > lo_b[i1]) { lo_b[i1] = cand; changed = true; }
+                    }
+                }
+            }
+        }
+        if !changed { break; }
+    }
     mut prod_idx := []u64();
     mut prod_a := []u64();
     mut prod_b := []u64();
@@ -4392,7 +5135,7 @@ fn vlin_entails(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: 
                 m2 := if (orient == 0) || (orient == 2) { prod_b[j] } else { prod_a[j] };
                 if (m1 != m2) || (a1 == a2) || (lo_b[m1] < 0) { continue; }
                 d12 := bound(&efacts, vnames[a1], vnames[a2]);
-                if (d12 <= -1) || ((hi_b[a1] < VLIN_MAX) && (lo_b[a2] > 0 - VLIN_MAX) && (hi_b[a1] < lo_b[a2])) {
+                if (d12 <= -1) || vlin_rows_lt(&rows, nv, a1, a2) || ((hi_b[a1] < VLIN_MAX) && (lo_b[a2] > 0 - VLIN_MAX) && (hi_b[a1] < lo_b[a2])) {
                     mut cs := []i64();
                     for _ in nv { cs.push(0); }
                     cs[p1] = 1; cs[m1] = 1; cs[p2] = -1;
@@ -4404,7 +5147,7 @@ fn vlin_entails(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: 
                     if vlin_row_push(&mut rows, VLinRow { coefs: cs, rhs: 0 }) < 0 { return true; }
                 }
                 d21 := bound(&efacts, vnames[a2], vnames[a1]);
-                if (d21 <= -1) || ((hi_b[a2] < VLIN_MAX) && (lo_b[a1] > 0 - VLIN_MAX) && (hi_b[a2] < lo_b[a1])) {
+                if (d21 <= -1) || vlin_rows_lt(&rows, nv, a2, a1) || ((hi_b[a2] < VLIN_MAX) && (lo_b[a1] > 0 - VLIN_MAX) && (hi_b[a2] < lo_b[a1])) {
                     mut cs := []i64();
                     for _ in nv { cs.push(0); }
                     cs[p2] = 1; cs[m1] = 1; cs[p1] = -1;
@@ -4603,14 +5346,16 @@ pub fn index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, lo: u64
     }
     // Or the index's largest value below the length's least value.
     mut top := off;
+    mut top_ok := true;
     if name.len() != 0 {
         ub := bound(&facts, name, "");
         if (ub >= LIMIT / 2) || (ub < 0) {
-            return false;
+            top_ok = false;
+        } else {
+            top = add(ub, off);
         }
-        top = add(ub, off);
     }
-    if (top >= 0) && (least_len(&facts, len_of(base)) > top) {
+    if top_ok && (top >= 0) && (least_len(&facts, len_of(base)) > top) {
         return true;
     }
     return vlin_index_ok(&t, &src, &braces, &facts, at, len_of(base), lo, hi, contracts);
@@ -5234,6 +5979,149 @@ pub fn terms_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, x: &[u8
     if rel == 2 {
         back := add(add(xo, 0 - yo), 0 - k);
         return (back < LIMIT) && (back > 0 - LIMIT) && (bound(&facts, yn, xn) <= back);
+    }
+    return true;
+}
+pub fn float_cast_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], lo: u64, hi: u64, to_code: u64, contracts: bool) -> bool {
+    mut fb := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+    return vfloat_eval(&t, &src, &braces, lo, hi, lo, "", contracts, &mut fb, 0) && vfloat_fits_int(&fb, to_code);
+}
+pub fn float_cmp_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, rel: u64, alo: u64, ahi: u64, blo: u64, bhi: u64, contracts: bool) -> bool {
+    mut fb1 := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+    mut fb2 := VFloatBound { lo: 0.0, hi: 0.0, has_hi_lin: false, hi_lin: VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 } };
+    if !vfloat_eval(&t, &src, &braces, alo, ahi, at, "", contracts, &mut fb1, 0)
+        || !vfloat_eval(&t, &src, &braces, blo, bhi, at, "", contracts, &mut fb2, 0) {
+        return false;
+    }
+    if rel == 0 { return fb1.hi < fb2.lo; }
+    if rel == 1 { return fb1.hi <= fb2.lo; }
+    return false;
+}
+fn vlin_parse_pred_strict(pt: &[lexer::Token], psrc: &[u8], pbraces: &[u64], plo0: u64, phi0: u64, out: &mut []VLinFact) -> bool {
+    mut lo := plo0;
+    mut hi := phi0;
+    strip(&pt, &pbraces, &mut lo, &mut hi);
+    if lo >= hi { return false; }
+    mut d: i64 = 0;
+    for i in lo..hi {
+        k := kind(&pt, i);
+        if (k == 40) || (k == 91) || (k == 123) { d += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) { if d == 0 { return false; } d -= 1; }
+        else if (d == 0) && (k == 274) { return false; }
+    }
+    mut slack: u64 = 100;
+    mut start := lo;
+    d = 0;
+    for i in lo..(hi + 1) {
+        mut k := 0;
+        if i < hi { k = kind(&pt, i); }
+        if (k == 40) || (k == 91) || (k == 123) { d += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) { d -= 1; }
+        if (i == hi) || ((d == 0) && (k == 273)) {
+            before := out.len();
+            vlin_parse_cmp(&pt, &psrc, &pbraces, start, i, false, 0, 0, &mut out, &mut slack);
+            if out.len() == before { return false; }
+            start = i + 1;
+        }
+    }
+    return out.len() != 0;
+}
+pub fn vlin_call_ok(
+    t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64,
+    spans: &[u64], pnames: &[[]u8],
+    pt: &[lexer::Token], psrc: &[u8], pbraces: &[u64], plo: u64, phi: u64,
+    contracts: bool
+) -> bool {
+    mut raw_lins := []VLinFact();
+    if !vlin_parse_pred_strict(&pt, &psrc, &pbraces, plo, phi, &mut raw_lins) { return false; }
+    count := pnames.len();
+    mut arg_has_lin := []bool();
+    mut arg_lin := []VLinExpr();
+    mut arg_has_len := []bool();
+    mut arg_len := []VLinExpr();
+    mut arg_aux := []VLinFact();
+    mut slack: u64 = 1;
+    empty_f0 := []Fact();
+    empty_w0 := [][]u8();
+    arg_facts := facts_at(&t, &src, &braces, at, &empty_f0, &empty_w0, contracts);
+    for i in count {
+        mut le := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+        mut has_le := false;
+        mut lene := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+        mut has_len := false;
+        if ((2 * i + 1) < spans.len()) && (spans[2 * i] < spans[2 * i + 1]) {
+            alo := spans[2 * i];
+            ahi := spans[2 * i + 1];
+            if vlin_parse(&t, &src, &braces, alo, ahi, at, 0, &mut le, &mut arg_aux, &mut slack, 0) {
+                simple_arg := (le.konst == 0) && ((le.vars.len() == 0) || ((le.vars.len() == 1) && (le.coefs[0] == 1) && (le.vars[0][0] != 35) && (le.vars[0][0] != 42)));
+                if simple_arg || ((le.vars.len() == 0) && (le.konst >= 0)) {
+                    has_le = true;
+                } else {
+                    z_e := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+                    cap_e := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: VLIN_ARITH_CAP };
+                    mut ok_lo := true;
+                    g_lo := vlin_le(&z_e, &le, false, 0, &mut ok_lo);
+                    mut ok_hi := true;
+                    g_hi := vlin_le(&le, &cap_e, false, 0, &mut ok_hi);
+                    if ok_lo && ok_hi
+                        && vlin_entails(&t, &src, &braces, at, &arg_facts, &arg_aux, &g_lo, contracts)
+                        && vlin_entails(&t, &src, &braces, at, &arg_facts, &arg_aux, &g_hi, contracts) {
+                        has_le = true;
+                    }
+                }
+            }
+            mut slo := alo;
+            if (slo < ahi) && (kind(&t, slo) == 38) {
+                slo += 1;
+                if (slo < ahi) && is_word(&t, &src, slo, "mut") { slo += 1; }
+            }
+            mut anm := []u8();
+            mut aoff: i64 = 0;
+            mut aside := []Fact();
+            if form(&t, &src, &braces, slo, ahi, &mut anm, &mut aoff, &mut aside, at) && (anm.len() != 0) && (aoff == 0) {
+                lene = VLinExpr { vars: [][]u8[len_of(anm)], coefs: []i64[1], konst: 0 };
+                has_len = true;
+            }
+        }
+        arg_has_lin.push(has_le);
+        arg_lin.push(le);
+        arg_has_len.push(has_len);
+        arg_len.push(lene);
+    }
+    empty_f := []Fact();
+    empty_w := [][]u8();
+    facts := facts_at(&t, &src, &braces, at, &empty_f, &empty_w, contracts);
+    for ri in raw_lins.len() {
+        rf := &raw_lins[ri];
+        mut sum := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
+        mut ok := true;
+        for vi in rf.vars.len() {
+            vn := rf.vars[vi];
+            cf := rf.coefs[vi];
+            mut matched := false;
+            is_len := vlin_is_len(vn);
+            base_vn := if is_len { vn[5..].to_vec() } else { vn.clone() };
+            for pi in count {
+                if same(pnames[pi], base_vn) {
+                    if is_len {
+                        if !arg_has_len[pi] { ok = false; break; }
+                        sum = vlin_combine(&sum, &arg_len[pi], cf, &mut ok);
+                    } else {
+                        if !arg_has_lin[pi] { ok = false; break; }
+                        sum = vlin_combine(&sum, &arg_lin[pi], cf, &mut ok);
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched || !ok { ok = false; break; }
+        }
+        if !ok { return false; }
+        rhs_e := VLinExpr { vars: [][]u8(), coefs: []i64(), konst: rf.rhs };
+        goal := vlin_le(&sum, &rhs_e, false, 0, &mut ok);
+        if !ok || !vlin_entails(&t, &src, &braces, at, &facts, &arg_aux, &goal, contracts) {
+            return false;
+        }
     }
     return true;
 }

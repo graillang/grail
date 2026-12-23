@@ -1,5 +1,11 @@
 ## Unreleased
 
+- **Prover (Phase 7 Wave 7.2C-2 + B0.5):**
+  - Added clamped/finite float range tracking (`pv_float_eval` / `vfloat_eval`) across literals, `if x.is_finite()`, `if !x.is_finite() { return ...; }`, `x - x.floor()`, non-negative scaling, `(int_expr).f64()`, and `f64::clamp`, lowering proved float-to-integer conversions to branchless `rt_int_from_f64_ok` (native + LLVM) and eliding proved `f64::clamp` / linear call-site `requires` checks with full independent verification in `compiler/validate.grl`.
+  - Made `math::exp`, `math::ln`, and float conversion/classification helpers in `compiler/runtime.grl` panic-free (`$no_panic`), and enabled constant-bound shift proofs for signed/narrow shifts (`int_binary`).
+  - Fixed operator-precedence soundness bugs in `pv_find_top_op` and `vd_find_top_op` (preventing `i / 2 + 1`, `1 + i % 4`, and `i / 2 * 3` from mis-matching higher-precedence operators) and enforced non-underflow/non-overflow bounds on compound arguments substituted into `requires`.
+  - Fixed and expanded `tests/design-completion/prover-attacks.json` / `tools/test-prover-attacks.mjs` (B0.5) to 38 adversarial prover attacks with pinned diagnostics, exact lines, and 21/21 `--forge-index-facts` + 2/2 valid-control checks.
+
 - **Phase 7.2C-1 (step/binary-search loop invariants, SIMD linear range proofs, disjunctive `if`-expression joins, and actionable `E6221` diagnostics):**
   - Extended speculative loop-invariant inference (`pv_loop_kill_spec` / `pv_spec_check` in `compiler/native.grl`) and independent verification (`step_loop_inv`, `bsearch_lower_at`, `writes_with` in `compiler/validate.grl`) to split equalities into directional bounds, preserve upper bounds across monotonic assignments (`hi = mid;`), recognize `mid := a + (b - a) / c` (`c >= 2`) bounds, and infer inductive `i <= B` bounds on `while i + K <= B { ... i += K; }` loops without `continue`.
   - Fixed two-token suffixed integer literals (`0u64`, `4u64`, etc.) in `pv_term`, `validate::form`, and `validate::step_loop_inv`, and added the allocation-length cap (`<= 2^47`) to `pv_nw` so `i <= v.len()` proves `i + K` non-wrapping.

@@ -12174,7 +12174,7 @@ fn rt_fmt_seq(acc: u64, s: u64) -> u64 {
 
 // ---- f64: IEEE binary64 values carried as their bit pattern in one word ----
 fn rt_f64_pow2(k: u64) -> u64 {
-    return (1023 + k).wrap_mul(4503599627370496);
+    return (1023.wrap_add(k)).wrap_mul(4503599627370496);
 } // 2^k for 0<=k<=1023
 fn rt_f64_neg(v: u64) -> u64 {
     return v ^ 9223372036854775808;
@@ -12236,7 +12236,7 @@ fn rt_f64_from_int(v: u64, code: u64) -> u64 {
     }
     mut q := v / 2;
     if (v & 1) & ((q & 1) == 0) {
-        q += 1;
+        q = q.wrap_add(1);
     } // halve with a sticky low bit so rounding stays exact
     half := raw_f64_from_i64(q);
     return raw_fadd(half, half);
@@ -12291,23 +12291,37 @@ fn rt_int_from_f64(v: u64, code: u64) -> u64 {
     }
     return raw_i64_from_f64(raw_fsub(v, big)).wrap_add(9223372036854775808);
 }
+// Unchecked truncating conversion when prover and validator both established that `v` is finite
+// and within the target integer type's range (no trap branch; safe for `$no_panic`).
+fn rt_int_from_f64_ok(v: u64, code: u64) -> u64 {
+    signed := (code / 256) & 1;
+    if signed != 0 {
+        return raw_i64_from_f64(v);
+    }
+    big := 4890909195324358656;
+    if raw_flt(v, big) {
+        return raw_i64_from_f64(v);
+    }
+    return raw_i64_from_f64(raw_fsub(v, big)).wrap_add(9223372036854775808);
+}
 // Rounding on the binary64 word, exact by construction (bits are cleared, never computed).
 // trunc: toward zero, keeping the sign (-0.5 -> -0.0); NaN, infinities and integral values return.
 fn rt_f64_trunc(v: u64) -> u64 {
-    e := (v >> 52) & 2047;
+    e := (v / 4503599627370496) & 2047;
     if 1074 < e {
         return v;
     }
     if e < 1023 {
         return v & 9223372036854775808;
     }
-    fraction := (1 << (1075 - e)) - 1;
-    return v & (18446744073709551615 - fraction);
+    shift := (1075.wrap_sub(e)) & 63;
+    fraction := (1 << shift).wrap_sub(1);
+    return v & (18446744073709551615 ^ fraction);
 }
 fn rt_f64_floor(v: u64) -> u64 {
     t := rt_f64_trunc(v);
     if raw_flt(v, t) {
-        return raw_fsub(t, rt_f64_pow2(0));
+        return raw_fsub(t, 4607182418800017408);
     }
     return t;
 }
@@ -12371,7 +12385,7 @@ fn rt_f64_max(a: u64, b: u64) -> u64 {
     return a;
 }
 fn rt_f64_is_finite(v: u64) -> u64 {
-    return ((v >> 52) & 2047) != 2047;
+    return (v & 9218868437227405312) != 9218868437227405312;
 }
 fn rt_f64_is_infinite(v: u64) -> u64 {
     return (v & 9223372036854775807) == 9218868437227405312;
@@ -12891,11 +12905,11 @@ fn rt_f32_from_int(v: u64, code: u64) -> u64 {
         if lost {
             x = x | 1;
         }
-        s += 1;
+        s = s.wrap_add(1);
     }
     mut f := raw_f64_from_i64(x);
     if (s != 0) & (x != 0) {
-        f = f + s * 4503599627370496;
+        f = f.wrap_add(s.wrap_mul(4503599627370496));
     }
     out := rt_f32_round(f);
     if negative {
