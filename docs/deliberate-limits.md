@@ -86,3 +86,18 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
   concrete return type on functions and methods — never in parameters, struct fields, or interface
   methods — so it reuses monomorphization and `.iface` summaries without introducing existential
   types.
+
+### 13. Deliberate `$derive` and built-in container refusals
+- **Why refused:**
+  - `order::Ord` and `hash::Hash` are refused on `hashmap::Map<K, V>` because hash maps are unordered
+    and have neither a total order nor a canonical hash order.
+  - `hash::Hash` is refused on `f32`/`f64` because IEEE floats violate hash/equality reflexivity
+    (`NaN != NaN` and `-0.0 == +0.0`).
+  - `default::Default` is refused on enums because declaration order does not define a canonical default
+    variant.
+  - `clone::Clone` is refused on borrowed views (`&T`, `&[T]`, `&str`) because a view owns no storage.
+  - `$derive(MyIface)` is refused when `MyIface` declares any method without a default body or any
+    associated type/constant.
+- **What to use instead:** Use `btree::BTreeMap` or sorted key/value slices for ordered/hashable maps;
+  wrap floats with `hash::CanonicalF64` or `hash::CanonicalF32` when hashing; implement
+  `default::Default` explicitly on enums; and provide default bodies on interfaces meant to be derived.

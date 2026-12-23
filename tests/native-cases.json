@@ -3248,9 +3248,10 @@
   },
   {
     "name": "structural-equality-unsupported-field",
-    "source": "struct B{v:[][]u8}fn main(){a:=B{v:[][]u8()};b:=B{v:[][]u8()};println(f\"{a==b}\");}",
+    "source": "struct B{f:Box<Fn<Owned>(u64)->u64>}fn main(){a:=B{f:Box::new(|x| x)};b:=B{f:Box::new(|x| x)};println(f\"{a==b}\");}",
     "reject": true,
-    "diagnostic": "== needs numbers, bool, char, floats, text, records or vectors and slices of scalars"
+    "diagnostic": "== needs",
+    "note": "Updated in P4.6: [][]u8 now supports structural ==; closures remain non-Eq."
   },
   {
     "name": "structural-equality-different-types",
@@ -33011,5 +33012,77 @@
     "source": "$derive(Error) enum E1 { A(u64), OnlyE1 }\n$derive(Error) enum E2 { B(u64), OnlyE2 }\nfn f(n: u64) -> (E1 | E2)!u64 { if n == 0 { return .OnlyE1; } 7 }\nfn main() {\n    _ := match f(0) { Err(_: E1) => 10, Ok(v) => v };\n}\n",
     "diagnostic": "E0011",
     "reject": true
+  },
+  {
+    "name": "p4-s18-super-copy-struct",
+    "source": "interface Cheap: Copy { const TAG: u64; }\n$copy struct Watts { w: u64 }\nimpl Cheap for Watts { const TAG: u64 = 1; }\nfn tag_of<T: Cheap>(x: T) -> u64 { _ := x; _ := x; T::TAG }\nfn main() { w := Watts { w: 7 }; println(f\"{Watts::TAG}:{tag_of(w)}:{w.w}\"); }\n",
+    "stdout": "1:1:7\n",
+    "note": "Phase 4 (P4.5 fix): $copy struct satisfies super-interface : Copy during check_interfaces."
+  },
+  {
+    "name": "p4-s18-const-static-str-provenance",
+    "source": "interface Named { const NAME: &static str; }\nstruct A {}\nimpl Named for A { const NAME: &static str = \"alpha\"; }\nfn show<T: Named>() -> &static str { T::NAME }\nfn main() { println(f\"{A::NAME}:{show<A>()}\"); }\n",
+    "stdout": "alpha:alpha\n",
+    "note": "Phase 4 (P4.5 fix): generic T::CONST of type &static str preserves static borrow provenance."
+  },
+  {
+    "name": "p4-s18-missing-assoc-const-e0014",
+    "source": "interface I { const N: u64; }\nstruct S {}\nimpl I for S {}\nfn main() {}\n",
+    "diagnostic": "E0014",
+    "reject": true
+  },
+  {
+    "name": "p4-s18-type-mismatch-assoc-const-e0004",
+    "source": "interface I { const N: u64; }\nstruct S {}\nimpl I for S { const N: bool = true; }\nfn main() {}\n",
+    "diagnostic": "E0004",
+    "reject": true
+  },
+  {
+    "name": "p4-builtin-containers-eq-ord-hash-debug-clone",
+    "source": "use clone;\nuse ops;\nuse order;\nuse hash;\nuse rc;\nfn dup<$linear T: clone::Clone>(x: &T) -> T { clone::Clone::clone(x) }\nfn main() {\n    o1: u64? = Some(1);\n    o2: u64? = None;\n    assert(o2 < o1);\n    r1: u64!string = Ok(\"a\".to_string());\n    r2: u64!string = Err(9);\n    assert(r1 < r2);\n    r1c := dup(&r1);\n    assert(r1 == r1c);\n    v1 := []u64[1, 2];\n    v2 := []u64[1, 3];\n    assert(v1 < v2);\n    a1: [2]u64 = [3, 4];\n    a2 := dup(&a1);\n    assert(a1 == a2);\n    b1 := Box::new(10u64);\n    b2 := Box::new(20u64);\n    assert(b1 < b2);\n    rc1 := rc::Rc::new(5u64);\n    rc2 := rc::Rc::new(6u64);\n    assert(rc1 < rc2);\n    ar1 := rc::Arc::new(7u64);\n    ar2 := rc::Arc::new(8u64);\n    assert(ar1 < ar2);\n    mut m := [(u64, string): u64]();\n    m.insert((1, \"k\".to_string()), 42);\n    mut m2 := [(u64, string): u64]();\n    m2.insert((1, \"k\".to_string()), 42);\n    assert(m == m2);\n    got := (m.get(&(1, \"k\".to_string())) ?? &0).*;\n    s := f\"{o1}|{r1}|{v1}|{a1}|{b1}|{(1u64, 2u64)}|{ar1}\";\n    assert(s.len() > 0);\n    r1.ignore(); r2.ignore(); r1c.ignore();\n    println(f\"{got}:{a2[1]}\");\n}\n",
+    "stdout": "42:4\n",
+    "note": "Phase 4 (P4.6): built-in containers support Eq, Ord, Hash, Clone, Debug, operators, map keys, and f-string formatting."
+  },
+  {
+    "name": "p4-derive-all-containers-and-owned-array",
+    "source": "use rc;\n$derive(Eq, Ord, Hash, Clone, Debug)\nstruct Full {\n    nums: []u64,\n    names: []string,\n    arr: [2]u64,\n    words: [2]string,\n    boxed: Box<u64>,\n    shared: rc::Arc<u64>,\n    opt: u64?,\n    sopt: string?,\n    pair: (u64, u64),\n    flag: bool,\n    ch: char,\n}\n$derive(Eq, Clone, Debug)\nstruct WithMap {\n    table: [string: u64],\n    val: f64,\n}\nfn main() {\n    a := Full { nums: []u64[1, 2], names: []string[\"a\".to_string()], arr: [3, 4], words: [\"x\".to_string(), \"y\".to_string()], boxed: Box::new(5), shared: rc::Arc::new(6), opt: Some(7), sopt: Some(\"z\".to_string()), pair: (8, 9), flag: true, ch: 'k' };\n    b := a.clone();\n    mut tbl := [Full: u64]();\n    tbl.insert(a.clone(), 99);\n    has := tbl.get(&b) != None;\n    mut mp := [string: u64]();\n    mp.insert(\"one\".to_string(), 1);\n    wm1 := WithMap { table: mp, val: 1.5 };\n    wm2 := wm1.clone();\n    println(f\"{a == b}:{has}:{wm1 == wm2}:{wm2.table.len()}\");\n}\n",
+    "stdout": "true:true:true:1\n",
+    "note": "Phase 4 (P4.6): $derive across all ordinary container field types including [2]string, Box, Arc, Option, tuples, and Map."
+  },
+  {
+    "name": "p4-derive-refuse-map-ord",
+    "source": "$derive(Ord)\nstruct S { m: [string: u64] }\nfn main() {}\n",
+    "diagnostic": "maps are unordered and have no total order",
+    "reject": true
+  },
+  {
+    "name": "p4-derive-refuse-map-hash",
+    "source": "$derive(Hash)\nstruct S { m: [string: u64] }\nfn main() {}\n",
+    "diagnostic": "maps are unordered and have no canonical hash",
+    "reject": true
+  },
+  {
+    "name": "p4-derive-refuse-float-hash",
+    "source": "$derive(Hash)\nstruct S { x: f64 }\nfn main() {}\n",
+    "diagnostic": "floats are not hashable",
+    "reject": true
+  },
+  {
+    "name": "p4-derive-custom-default-iface",
+    "source": "interface Tagged {\n    fn tag(&self) -> u64 { 42 }\n    fn double_tag(&self) -> u64 { self.tag() * 2 }\n}\n$derive(Eq, Tagged)\nstruct Item<T> { x: T }\nfn main() {\n    it := Item { x: 1u64 };\n    println(f\"{it.tag()}:{it.double_tag()}:{it == Item { x: 1u64 }}\");\n}\n",
+    "stdout": "42:84:true\n",
+    "note": "Phase 4 (P4.6): $derive accepts any user interface whose methods all have defaults, alongside built-in derives."
+  },
+  {
+    "name": "p4-derive-custom-missing-default-reject",
+    "source": "interface Incomplete {\n    fn required(&self) -> u64;\n    fn helper(&self) -> u64 { self.required() }\n}\n$derive(Incomplete)\nstruct S { x: u64 }\nfn main() { s := S { x: 1 }; _ := s.helper(); }\n",
+    "diagnostic": "has no default body",
+    "reject": true
+  },
+  {
+    "name": "p4-generic-field-construct-and-early-drop",
+    "source": "use rc;\n$derive(Eq, Debug) enum E { Eof }\nstruct R { xs: []u64, pos: u64, drops: rc::Arc<Atomic<u64>> }\ninterface Dec {\n    fn dec(r: &mut R) -> E!Self {\n        Ok(Self { @for f in fields(Self) { @f: Dec::dec<f.type>(r)? } })\n    }\n}\nimpl Dec for u64 {\n    fn dec(r: &mut R) -> E!u64 {\n        if r.pos >= r.xs.len() { return Err(E::Eof); }\n        v := r.xs[r.pos]; r.pos += 1; Ok(v)\n    }\n}\nstruct Guard { v: u64, c: rc::Arc<Atomic<u64>> }\nimpl Drop for Guard { fn drop(&mut self) { _ := self.c.get().fetch_add(1); } }\nimpl Dec for Guard {\n    fn dec(r: &mut R) -> E!Guard { Ok(Guard { v: Dec::dec<u64>(r)?, c: r.drops.clone() }) }\n}\n$derive(Dec) struct Pair { a: Guard, b: Guard, c: u64 }\nfn main() {\n    d := rc::Arc::new(Atomic::new(0));\n    mut r1 := R { xs: []u64[10, 20, 30], pos: 0, drops: d.clone() };\n    p := Dec::dec<Pair>(&mut r1).expect(\"ok\");\n    sum := p.a.v + p.b.v + p.c;\n    mut r2 := R { xs: []u64[1, 2], pos: 0, drops: d.clone() };\n    before := d.get().load();\n    bad := match Dec::dec<Pair>(&mut r2) { Ok(_) => false, Err(e) => e == E::Eof };\n    after := d.get().load();\n    println(f\"{sum}:{bad}:{after - before}\");\n}\n",
+    "stdout": "60:true:2\n",
+    "note": "Phase 4 (P4.6): generic Self { @for f in fields(Self) { @f: Dec::dec<f.type>(r)? } } builds structs generically and drops already-decoded fields on early `?`."
   }
 ]

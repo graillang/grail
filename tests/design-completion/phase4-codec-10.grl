@@ -1,193 +1,476 @@
-// Phase 4 L205 proof fixture (docs/design/design-completion.md:205):
-//   "$derive accepts any interface whose methods all have defaults, and generic code
-//    can build a value from its fields so decoding can be derived as well as encoding.
-//    Proof: an encoder and decoder written once, used on ten record types copied from the apps."
-//
-// 10 real record types copied from the three Grail apps:
-//   Mothership (DAW):    DspConfig (dspbuf.grl), PlanarBus (dspbuf.grl), FlowNode (flow.grl)
-//   Borg (Agent):        MuxFrame (net_mux.grl), LaneCredit (net_mux.grl), Uuid (borg_types.grl), SessionId (borg_types.grl)
-//   Abundance (Engine):  AbtexError (abtex.grl), GeoPage (abgeo.grl), TileKey (terrain_page_job.grl)
-//
-// Once Phase 4 L202 ($derive(Eq, Debug) on []T/[N]T) and L205 ($derive(Wire) + field-wise generic
-// decode) land, add `$derive(Wire)` to all 10 records and round-trip encode -> decode -> assert(a == b).
+// Phase 4 proof: one generic encoder/decoder (`interface Wire`) derived with `$derive(Wire)`
+// across 10 real record types copied from mothership, agent/borg, and abundance.
+module phase4_codec_10;
 
-// --- 1. Mothership: src/dsp_core/dspbuf.grl ---
-$copy $derive(Eq, Debug)
-pub struct DspConfig {
-    pub sample_rate: f64,
-    pub block_frames: u64,
-    pub channels: u64,
-}
+use ops;
+use debug;
+use rc;
 
-// --- 2. Mothership: src/dsp_core/dspbuf.grl ---
 $derive(Eq, Debug)
-pub struct PlanarBus {
-    pub channels: u64,
-    pub frames: u64,
-    pub stride: u64,
-    pub data: []f64,
+enum DecodeError {
+    UnexpectedEof,
+    InvalidBool,
+    InvalidUtf8,
 }
 
-// --- 3. Mothership: src/dsp_core/flow.grl (Node) ---
-$copy $derive(Eq, Debug)
-pub struct FlowNode {
-    pub id: u64,
-    pub kind: u64,
-    pub fast: bool,
-    pub bypassed: u64,
-    pub cluster: u64,
-}
-
-// --- 4. Borg: borg/src/net/net_mux.grl (Frame) ---
-$derive(Eq, Debug)
-pub struct MuxFrame {
-    pub lane: u8,
-    pub kind: u8,
-    pub stream_id: u16,
-    pub flags: u8,
-    pub payload: []u8,
-}
-
-// --- 5. Borg: borg/src/net/net_mux.grl ---
-$copy $derive(Eq, Debug)
-pub struct LaneCredit {
-    pub tx_window: u64,
-    pub rx_window: u64,
-    pub consumed: u64,
-}
-
-// --- 6. Borg: borg/src/core/borg_types.grl ---
-$copy $derive(Eq, Debug)
-pub struct Uuid {
-    pub bytes: [16]u8,
-}
-
-// --- 7. Borg: borg/src/core/borg_types.grl ---
-$copy $derive(Eq, Debug)
-pub struct SessionId {
-    pub uuid: Uuid,
-}
-
-// --- 8. Abundance: src/abtex.grl (Error) ---
-$derive(Eq, Debug)
-pub struct AbtexError {
-    pub what: string,
-}
-
-// --- 9. Abundance: src/abgeo.grl (Page) ---
-$copy $derive(Eq, Debug)
-pub struct GeoPage {
-    pub file_offset: u64,
-    pub byte_size: u64,
-    pub first_group: u64,
-    pub group_count: u64,
-    pub first_dependency: u64,
-    pub dependency_count: u64,
-    pub cluster_count: u64,
-    pub flags: u64,
-}
-
-// --- 10. Abundance: src/terrain_page_job.grl ---
-$copy $derive(Eq, Debug)
-pub struct TileKey {
-    pub x: i64,
-    pub y: i64,
-    pub level: i64,
-}
-
-pub struct Writer {
-    pub buf: []u8,
-}
-
-impl Writer {
-    pub fn new() -> Writer { Writer { buf: []u8() } }
-    pub fn put_u8(&mut self, v: u8) { self.buf.push(v); }
-    pub fn put_u16(&mut self, v: u16) {
-        self.buf.push((v & 255).u8());
-        self.buf.push(((v >> 8) & 255).u8());
-    }
-    pub fn put_u64(&mut self, v: u64) {
-        mut x := v;
-        for _ in 8 {
-            self.buf.push((x & 255).u8());
-            x = x >> 8;
-        }
-    }
-    pub fn put_i64(&mut self, v: i64) { self.put_u64(v.u64()); }
-    pub fn put_f64(&mut self, v: f64) { self.put_u64(v.to_bits()); }
-    pub fn put_bool(&mut self, v: bool) { self.buf.push(if v { 1u8 } else { 0u8 }); }
-    pub fn put_bytes(&mut self, b: &[u8]) {
-        self.put_u64(b.len());
-        self.buf.append(b);
-    }
-}
-
-pub struct Reader {
-    pub data: []u8,
-    pub pos: u64,
+struct Reader {
+    data: []u8,
+    pos: u64,
+    drops: rc::Arc<Atomic<u64>>,
 }
 
 impl Reader {
-    pub fn new(data: []u8) -> Reader { Reader { data, pos: 0 } }
-    pub fn get_u8(&mut self) -> u8? {
-        if self.pos >= self.data.len() { return None; }
-        v := self.data[self.pos];
+    fn new(data: []u8, drops: rc::Arc<Atomic<u64>>) -> Reader {
+        Reader { data, pos: 0, drops }
+    }
+    fn read_u8(&mut self) -> DecodeError!u8 {
+        if self.pos >= self.data.len() {
+            return Err(DecodeError::UnexpectedEof);
+        }
+        b := self.data[self.pos];
         self.pos += 1;
-        Some(v)
+        Ok(b)
     }
-    pub fn get_u16(&mut self) -> u16? {
-        lo := self.get_u8()?.u16();
-        hi := self.get_u8()?.u16();
-        Some(lo | (hi << 8))
-    }
-    pub fn get_u64(&mut self) -> u64? {
-        mut out := 0u64;
-        for i in 8u64 {
-            b := self.get_u8()?.u64();
-            out = out | (b << (i * 8));
+    fn read_u32(&mut self) -> DecodeError!u32 {
+        mut v: u32 = 0;
+        for i in 4 {
+            b := self.read_u8()?;
+            v = v | (b.u32() << (i.u32() * 8));
         }
-        Some(out)
+        Ok(v)
     }
-    pub fn get_i64(&mut self) -> i64? { Some(self.get_u64()?.i64()) }
-    pub fn get_f64(&mut self) -> f64? { Some(f64::from_bits(self.get_u64()?)) }
-    pub fn get_bool(&mut self) -> bool? { Some(self.get_u8()? != 0) }
-    pub fn get_bytes(&mut self) -> ([]u8)? {
-        n := self.get_u64()?;
-        if self.pos + n > self.data.len() { return None; }
-        out := self.data[self.pos..self.pos + n].to_vec();
-        self.pos += n;
-        Some(out)
+    fn read_u64(&mut self) -> DecodeError!u64 {
+        mut v: u64 = 0;
+        for i in 8 {
+            b := self.read_u8()?;
+            v = v | (b.u64() << (i * 8));
+        }
+        Ok(v)
     }
 }
 
-pub interface Wire {
-    fn encode(&self, w: &mut Writer) {
+fn write_u32(out: &mut []u8, v: u32) {
+    for i in 4 {
+        out.push(((v >> (i.u32() * 8)) & 255).u8());
+    }
+}
+
+fn write_u64(out: &mut []u8, v: u64) {
+    for i in 8 {
+        out.push(((v >> (i * 8)) & 255).u8());
+    }
+}
+
+interface Wire {
+    fn encode(&self, out: &mut []u8) {
         @for f in fields(Self) {
-            Wire::encode(&self.@f, w);
+            Wire::encode(&self.@f, out);
+        }
+    }
+    fn decode(r: &mut Reader) -> DecodeError!Self {
+        Ok(Self {
+            @for f in fields(Self) {
+                @f: Wire::decode<f.type>(r)?
+            }
+        })
+    }
+}
+
+impl Wire for u8 {
+    fn encode(&self, out: &mut []u8) {
+        out.push(self.*);
+    }
+    fn decode(r: &mut Reader) -> DecodeError!u8 {
+        r.read_u8()
+    }
+}
+
+impl Wire for u64 {
+    fn encode(&self, out: &mut []u8) {
+        write_u64(out, self.*);
+    }
+    fn decode(r: &mut Reader) -> DecodeError!u64 {
+        r.read_u64()
+    }
+}
+
+impl Wire for i64 {
+    fn encode(&self, out: &mut []u8) {
+        v := self.*;
+        if v < 0 {
+            out.push(1u8);
+            write_u64(out, (-(v + 1)).u64());
+        } else {
+            out.push(0u8);
+            write_u64(out, v.u64());
+        }
+    }
+    fn decode(r: &mut Reader) -> DecodeError!i64 {
+        neg := r.read_u8()?;
+        mag := r.read_u64()?;
+        if neg == 0 {
+            return Ok(mag.i64());
+        }
+        if neg == 1 {
+            return Ok(-(mag.i64()) - 1);
+        }
+        Err(DecodeError::InvalidBool)
+    }
+}
+
+impl Wire for bool {
+    fn encode(&self, out: &mut []u8) {
+        b: u8 = if self.* { 1 } else { 0 };
+        out.push(b);
+    }
+    fn decode(r: &mut Reader) -> DecodeError!bool {
+        b := r.read_u8()?;
+        if b == 0 {
+            return Ok(false);
+        }
+        if b == 1 {
+            return Ok(true);
+        }
+        Err(DecodeError::InvalidBool)
+    }
+}
+
+impl Wire for f32 {
+    fn encode(&self, out: &mut []u8) {
+        write_u32(out, self.*.to_bits());
+    }
+    fn decode(r: &mut Reader) -> DecodeError!f32 {
+        Ok(f32::from_bits(r.read_u32()?))
+    }
+}
+
+impl Wire for f64 {
+    fn encode(&self, out: &mut []u8) {
+        write_u64(out, self.*.to_bits());
+    }
+    fn decode(r: &mut Reader) -> DecodeError!f64 {
+        Ok(f64::from_bits(r.read_u64()?))
+    }
+}
+
+impl Wire for []u8 {
+    fn encode(&self, out: &mut []u8) {
+        write_u64(out, self.len());
+        for i in self.len() {
+            out.push(self[i]);
+        }
+    }
+    fn decode(r: &mut Reader) -> DecodeError![]u8 {
+        n := r.read_u64()?;
+        mut buf := []u8();
+        for _ in n {
+            buf.push(r.read_u8()?);
+        }
+        Ok(buf)
+    }
+}
+
+impl Wire for string {
+    fn encode(&self, out: &mut []u8) {
+        bs := self.bytes();
+        write_u64(out, bs.len());
+        for i in bs.len() {
+            out.push(bs[i]);
+        }
+    }
+    fn decode(r: &mut Reader) -> DecodeError!string {
+        buf := Wire::decode<[]u8>(r)?;
+        match buf.to_string() {
+            Ok(s) => Ok(s),
+            Err(_) => Err(DecodeError::InvalidUtf8),
         }
     }
 }
 
-impl Wire for u8 { fn encode(&self, w: &mut Writer) { w.put_u8(self.*); } }
-impl Wire for u16 { fn encode(&self, w: &mut Writer) { w.put_u16(self.*); } }
-impl Wire for u64 { fn encode(&self, w: &mut Writer) { w.put_u64(self.*); } }
-impl Wire for i64 { fn encode(&self, w: &mut Writer) { w.put_i64(self.*); } }
-impl Wire for f64 { fn encode(&self, w: &mut Writer) { w.put_f64(self.*); } }
-impl Wire for bool { fn encode(&self, w: &mut Writer) { w.put_bool(self.*); } }
-impl Wire for string { fn encode(&self, w: &mut Writer) { w.put_bytes(self.bytes()); } }
-impl Wire for []u8 { fn encode(&self, w: &mut Writer) { w.put_bytes(self); } }
-impl Wire for []f64 {
-    fn encode(&self, w: &mut Writer) {
-        w.put_u64(self.len());
-        for i in self.len() { w.put_f64(self[i]); }
+impl<T: Wire> Wire for []T {
+    fn encode(&self, out: &mut []u8) {
+        write_u64(out, self.len());
+        for i in self.len() {
+            Wire::encode(&self[i], out);
+        }
+    }
+    fn decode(r: &mut Reader) -> DecodeError![]T {
+        n := r.read_u64()?;
+        mut xs := []T();
+        for _ in n {
+            xs.push(Wire::decode<T>(r)?);
+        }
+        Ok(xs)
     }
 }
-impl Wire for [16]u8 {
-    fn encode(&self, w: &mut Writer) {
-        for i in 16 { w.put_u8(self[i]); }
+
+impl<T: Wire> Wire for T? {
+    fn encode(&self, out: &mut []u8) {
+        match self {
+            None => { out.push(0u8); },
+            Some(v) => {
+                out.push(1u8);
+                Wire::encode(v, out);
+            },
+        }
+    }
+    fn decode(r: &mut Reader) -> DecodeError!T? {
+        tag := r.read_u8()?;
+        if tag == 0 {
+            return Ok(None);
+        }
+        if tag == 1 {
+            return Ok(Some(Wire::decode<T>(r)?));
+        }
+        Err(DecodeError::InvalidBool)
+    }
+}
+
+// --- 10 real record types copied from mothership, agent/borg, and abundance ---
+
+// 1. mothership/src/app_native/api.grl
+$derive(Eq, Debug, Wire)
+struct Pressure {
+    track: u64,
+    key: u64,
+    value: f64,
+}
+
+// 2. mothership/src/app_native/audiobackend.grl
+$derive(Eq, Debug, Wire)
+struct ProbeReport {
+    selected: u64,
+    forced_dummy: bool,
+    pipewire_available: bool,
+    pipewire_version: string,
+    jack_available: bool,
+    jack_symbols: u64,
+    sdl3_available: bool,
+}
+
+// 3. mothership/src/app_native/audiobackend.grl
+$derive(Eq, Debug, Wire)
+struct PlanarBridge {
+    rem_l: []f32,
+    rem_r: []f32,
+    rem_read: u64,
+    rem_len: u64,
+    callbacks: u64,
+    total_frames: u64,
+}
+
+// 4. agent/borg/src/bin/borgd_main.grl
+$derive(Eq, Debug, Wire)
+struct Check {
+    name: string,
+    ok: bool,
+    required: bool,
+    detail: string,
+}
+
+// 5. agent/borg/src/bin/borg_main.grl
+$derive(Eq, Debug, Wire)
+struct OpenedClient {
+    client: u64,
+    host_id_hex: []u8,
+    pair_relay_url: []u8,
+    pair_host_id: []u8,
+    pair_root_sha: []u8,
+    pair_psk: []u8,
+    from_pair_uri: bool,
+    reason: []u8,
+}
+
+// 6. abundance/src/ab_dedicated_server.grl
+$derive(Eq, Debug, Wire)
+struct Account {
+    actor: u64,
+    digest: string,
+    name: string,
+}
+
+// 7. abundance/src/ab_dedicated_server.grl
+$derive(Eq, Debug, Wire)
+struct PendingSnapDecode {
+    peer_idx: u64,
+    need_kf: bool,
+    pkt: []u8,
+}
+
+// 8. abundance/src/ab_engine.grl
+$derive(Eq, Debug, Wire)
+struct VegRecordKey {
+    x: i64,
+    y: i64,
+    level: i64,
+}
+
+// 9. abundance/src/ab_engine.grl
+$derive(Eq, Debug, Wire)
+struct AvboitBlast {
+    x: f64,
+    y: f64,
+    z: f64,
+    radius_m: f32,
+    start_s: f64,
+    duration_s: f64,
+}
+
+// 10. abundance/src/ab_engine.grl (nested derived record + optional note)
+$derive(Eq, Debug, Wire)
+struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+$derive(Eq, Debug, Wire)
+struct SunState {
+    dir: Vec3,
+    illum: Vec3,
+    elev_deg: f64,
+    sidereal_deg: f64,
+    latitude_deg: f64,
+    tag: string?,
+}
+
+// Drop-counting field to verify early-`?` drops already-decoded owned fields cleanly.
+struct Tracked {
+    label: string,
+    counter: rc::Arc<Atomic<u64>>,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        _ := self.counter.get().fetch_add(1);
+    }
+}
+
+impl Wire for Tracked {
+    fn encode(&self, out: &mut []u8) {
+        Wire::encode(&self.label, out);
+    }
+    fn decode(r: &mut Reader) -> DecodeError!Tracked {
+        lbl := Wire::decode<string>(r)?;
+        Ok(Tracked { label: lbl, counter: r.drops.clone() })
+    }
+}
+
+$derive(Wire)
+struct PairTracked {
+    first: Tracked,
+    second: Tracked,
+    tail: u64,
+}
+
+fn roundtrip<T: Wire + ops::Eq>(v: &T, drops: &rc::Arc<Atomic<u64>>) -> bool {
+    mut buf := []u8();
+    Wire::encode(v, &mut buf);
+    mut r := Reader::new(buf, drops.clone());
+    match Wire::decode<T>(&mut r) {
+        Ok(got) => (r.pos == r.data.len()) && (got == v.*),
+        Err(_) => false,
     }
 }
 
 fn main() {
-    println("phase4-codec-10 fixture staged");
+    drops := rc::Arc::new(Atomic::new(0));
+    r1 := Pressure { track: 3, key: 60, value: 0.75 };
+    r2 := ProbeReport {
+        selected: 2,
+        forced_dummy: false,
+        pipewire_available: true,
+        pipewire_version: "1.2.6".to_string(),
+        jack_available: false,
+        jack_symbols: 0,
+        sdl3_available: true,
+    };
+    r3 := PlanarBridge {
+        rem_l: []f32[0.25f32, -0.5f32],
+        rem_r: []f32[0.75f32, 0.125f32],
+        rem_read: 1,
+        rem_len: 2,
+        callbacks: 99,
+        total_frames: 48000,
+    };
+    r4 := Check {
+        name: "daemon".to_string(),
+        ok: true,
+        required: true,
+        detail: "healthy".to_string(),
+    };
+    r5 := OpenedClient {
+        client: 42,
+        host_id_hex: "deadbeef".bytes().to_vec(),
+        pair_relay_url: "wss://relay".bytes().to_vec(),
+        pair_host_id: "h1".bytes().to_vec(),
+        pair_root_sha: "abc".bytes().to_vec(),
+        pair_psk: "psk".bytes().to_vec(),
+        from_pair_uri: true,
+        reason: "ok".bytes().to_vec(),
+    };
+    r6 := Account {
+        actor: 7,
+        digest: "sha256:abcd".to_string(),
+        name: "alice".to_string(),
+    };
+    r7 := PendingSnapDecode {
+        peer_idx: 5,
+        need_kf: true,
+        pkt: []u8[1, 2, 3, 4],
+    };
+    r8 := VegRecordKey { x: -12, y: 34, level: 2 };
+    r9 := AvboitBlast {
+        x: 10.5,
+        y: -2.25,
+        z: 3.0,
+        radius_m: 12.5f32,
+        start_s: 100.0,
+        duration_s: 4.5,
+    };
+    r10 := SunState {
+        dir: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        illum: Vec3 { x: 1.0, y: 0.9, z: 0.8 },
+        elev_deg: 45.0,
+        sidereal_deg: 180.5,
+        latitude_deg: 51.5,
+        tag: Some("noon".to_string()),
+    };
+
+    assert(roundtrip(&r1, &drops));
+    assert(roundtrip(&r2, &drops));
+    assert(roundtrip(&r3, &drops));
+    assert(roundtrip(&r4, &drops));
+    assert(roundtrip(&r5, &drops));
+    assert(roundtrip(&r6, &drops));
+    assert(roundtrip(&r7, &drops));
+    assert(roundtrip(&r8, &drops));
+    assert(roundtrip(&r9, &drops));
+    assert(roundtrip(&r10, &drops));
+
+    // Truncated stream test: `first` decodes, `second` decodes, `tail` hits EOF and returns Err.
+    // Both `first` and `second` must be dropped automatically on early `?`.
+    mut full := []u8();
+    {
+        pt := PairTracked {
+            first: Tracked { label: "one".to_string(), counter: drops.clone() },
+            second: Tracked { label: "two".to_string(), counter: drops.clone() },
+            tail: 777,
+        };
+        Wire::encode(&pt, &mut full);
+    }
+    before := drops.get().load();
+    // Cut off the final 4 bytes so `tail: u64` fails with UnexpectedEof after `first` & `second` succeed.
+    mut trunc := []u8();
+    for i in full.len() - 4 {
+        trunc.push(full[i]);
+    }
+    mut tr := Reader::new(trunc, drops.clone());
+    match Wire::decode<PairTracked>(&mut tr) {
+        Ok(_) => { assert(false); },
+        Err(e) => { assert(e == DecodeError::UnexpectedEof); },
+    }
+    after := drops.get().load();
+    assert(after == before + 2);
+    println("codec-10 ok");
 }

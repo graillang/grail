@@ -698,6 +698,13 @@ struct DrError {
     decl: u64,
     head: []u8
 }
+struct DrCustomCheck {
+    decl: u64,
+    contract: u64,
+    file: u64,
+    pos: u64,
+    iface_text: []u8
+}
 struct C {
     src: []u8,
     // The loaded file's tokens. Each knows where it starts (line, col), worked out once by the
@@ -1860,6 +1867,8 @@ struct C {
     // The expansions this file's declarations asked for in the pass being parsed (dr_parse_tail).
     dr_tail: []u8,
     dr_errors: []DrError,
+    dr_custom_pending: [][]u8,
+    dr_custom_checks: []DrCustomCheck,
     dr_trace: u64,
     // Edge-sensitive holder liveness (lv_table): the cached block table of the body being checked.
     lv_file: u64,
@@ -21620,9 +21629,52 @@ fn plain_storage(c: &mut C, alias: u64) -> bool {
     }
     return is_array(&mut c, ty) && !array_owned(&mut c, ty) && !contains_borrow(&mut c, ty, 0);
 }
+fn type_mentions_tparam_by_val(c: &mut C, ty: u64, idx: u64, depth: u64) -> bool {
+    if (depth > 16) || (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return false;
+    }
+    k := ty_kind(&mut c, ty);
+    if k == 7 {
+        return false;
+    }
+    if k == 9 {
+        return ty_arg(&mut c, ty) == idx;
+    }
+    if types::arg_is_type(k) && (k != types::TY_SPEC) {
+        if type_mentions_tparam_by_val(&mut c, ty_arg(&mut c, ty), idx, depth + 1) {
+            return true;
+        }
+    }
+    args := type_args(&mut c, ty);
+    for j in args.len() {
+        if type_mentions_tparam_by_val(&mut c, args[j], idx, depth + 1) {
+            return true;
+        }
+    }
+    return false;
+}
+fn iface_method_only_borrows_self(c: &mut C, index: u64) -> bool {
+    if (c.funcs[index].contract == 0) || (c.funcs[index].contract == c.drop_iface) {
+        return false;
+    }
+    first := c.funcs[index].first;
+    count := c.funcs[index].count;
+    if count == 0 {
+        return false;
+    }
+    for j in count {
+        if type_mentions_tparam_by_val(&mut c, c.params[first + j], 0, 0) {
+            return false;
+        }
+    }
+    return true;
+}
 // A generic body may drop a parameter unless it was checked with `linear`.
 fn require_droppable(c: &mut C, arguments: &[u64], index: u64) {
     for i in arguments.len() {
+        if (i == 0) && iface_method_only_borrows_self(&mut c, index) {
+            continue;
+        }
         if (i < c.funcs[index].bounds.len()) && ((c.funcs[index].bounds[i] & (36 + EFFECT_PARAM_BIT)) == 0) && must_handle(&mut c, arguments[i]) {
             mut help := copy_bytes("`");
             push_bytes(&mut help, source_type_name(&mut c, arguments[i]));
@@ -22650,6 +22702,24 @@ fn type_matches(c: &mut C, pattern: u64, actual: u64, map: &mut []u64) -> bool {
     a := base_type(&mut c, actual);
     if pk != ty_kind(&mut c, a) {
         return false;
+    }
+    if pk == 31 {
+        return ty_arg(&mut c, pattern) == ty_arg(&mut c, a);
+    }
+    if pk == 32 {
+        if !type_matches(&mut c, ty_arg(&mut c, pattern), ty_arg(&mut c, a), &mut map) {
+            return false;
+        }
+        pargs := type_args(&mut c, pattern);
+        if pargs.len() == 1 {
+            if array_parametric(&mut c, a) {
+                aargs := type_args(&mut c, a);
+                return (aargs.len() == 1) && type_matches(&mut c, pargs[0], aargs[0], &mut map);
+            }
+            cval := intern(&mut c, 31, ty_mode(&mut c, a));
+            return type_matches(&mut c, pargs[0], cval, &mut map);
+        }
+        return !array_parametric(&mut c, a) && (ty_mode(&mut c, pattern) == ty_mode(&mut c, a));
     }
     if (pk == 6) || (pk == 7) || (pk == 27) || (pk == 13) || (pk == 16) || (pk == 29) || (pk == 38) {
         if ty_mode(&mut c, pattern) != ty_mode(&mut c, a) {
@@ -27776,7 +27846,7 @@ fn parse_reference(c: &mut C) -> u64 {
     // `&Self` in an impl whose owner is a slice is the slice reference itself, exactly as `&self`
     // is (receiver_reference): `Self` there names `&[T]`, which is already a reference.
     k := ty_kind(&mut c, e);
-    if (e == c.self_type) && ((k == 27) || (k == 5)) {
+    if (c.current_impl == 0) && (e == c.self_type) && ((k == 27) || (k == 5)) {
         mut srs := []u64();
         srs.push(r);
         return intern_full(&mut c, k, ty_arg(&mut c, e), mode, srs);
@@ -28035,6 +28105,12 @@ fn base_named(c: &mut C, first: []u8, safety: u64) -> u64 {
     return base_named_fx(&mut c, first, safety, 0, 0, 0);
 }
 fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_closure: u64, pfx_drop_once: u64) -> u64 {
+    ctb := ct_loop_binding(&mut c, first);
+    if (ctb != 0) && is(&mut c, ".") && is_at(&mut c, c.pos + 1, "type") {
+        advance(&mut c);
+        advance(&mut c);
+        return field_type(&mut c, c.ct_loop_owners[ctb - 1], c.ct_loop_index[ctb - 1]);
+    }
     mut i := c.tnames.len();
     while i != 0 {
         i -= 1;
@@ -29046,6 +29122,7 @@ fn decl(c: &mut C, pass: u64) {
     // `$derive(...)` before this declaration: the derives belong to it, and the parameters a
     // generated implementation repeats are the ones it just read.
     derive_bits := types::replace(&mut c.derive_pending, 0);
+    custom_derives := types::replace(&mut c.dr_custom_pending, [][]u8());
     is_copy := types::replace(&mut c.copy_pending, 0);
     is_packed := types::replace(&mut c.packed_pending, 0);
     align_override := types::replace(&mut c.align_pending, 0);
@@ -29076,7 +29153,7 @@ fn decl(c: &mut C, pass: u64) {
     if (linear != 0) && (is_copy != 0) {
         fail(&mut c, "a linear type cannot be `$copy`");
     }
-    if derive_bits != 0 {
+    if (derive_bits != 0) || (custom_derives.len() != 0) {
         c.dr_rnames = copy_names(&c.rnames);
         c.dr_tnames = copy_names(&c.tnames);
         c.dr_bounds = copy_numbers(&c.type_bounds);
@@ -29484,6 +29561,10 @@ fn decl(c: &mut C, pass: u64) {
     if derive_bits != 0 {
         c.dr_pass = pass;
         dr_expand(&mut c, d - 1, derive_bits);
+    }
+    if custom_derives.len() != 0 {
+        c.dr_pass = pass;
+        dr_expand_custom(&mut c, d - 1, &custom_derives);
     }
     return;
 }
@@ -31404,7 +31485,7 @@ fn receiver_reference(c: &mut C, owner: u64, mode: u64, r: u64) -> u64 {
     mut rs := []u64();
     rs.push(r);
     k := ty_kind(&mut c, owner);
-    if (k == 27) || (k == 5) {
+    if (c.current_impl == 0) && ((k == 27) || (k == 5)) {
         return intern_full(&mut c, k, ty_arg(&mut c, owner), mode, rs);
     }
     return intern_full(&mut c, 7, owner, mode, rs);
@@ -34215,6 +34296,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         dr_pass: s.dr_pass,
         dr_tail: []u8(),
         dr_errors: []DrError(),
+        dr_custom_pending: [][]u8(),
+        dr_custom_checks: []DrCustomCheck(),
         dr_trace: s.dr_trace,
         lv_file: 0,
         lv_toks: 0,
@@ -38936,6 +39019,7 @@ fn resolve_interface_method_args(c: &mut C, contract: u64, ty: u64, args: []u64,
     return 0;
 }
 fn check_interfaces(c: &mut C) {
+    check_custom_derives(&mut c);
     for i in c.dyn_ifaces.len() {
         id := c.dyn_ifaces[i];
         if c.interfaces[id - 1].defined != 0 {
@@ -43018,6 +43102,17 @@ fn emit_iface_const_for_type(c: &mut C, contract: u64, target_ty: u64, name: &[u
     if (bk == 9) || (bk == 30) {
         // Generic template pass: emit placeholder of the bound constant type.
         s := imm(&mut c, 0);
+        if contains_borrow(&mut c, res_ty, 0) {
+            own(&mut c, s, res_ty);
+            if c.raw == 0 {
+                holder := place_of(&mut c, s);
+                static_src := add_external_capture(&mut c, holder, STATIC_REGION, 0);
+                if (ty_kind(&mut c, res_ty) == 7) && (target_of(&mut c, s) == 0) {
+                    set_target(&mut c, s, static_src, s + 1);
+                }
+            }
+            return val(s, res_ty);
+        }
         if affine(&mut c, res_ty) {
             return own(&mut c, s, res_ty);
         }
@@ -45865,46 +45960,61 @@ fn dr_attr_form(c: &mut C) -> u64 {
         return 0;
     }
     at := c.pos;
-    if c.derive_pending != 0 {
+    if (c.derive_pending != 0) || (c.dr_custom_pending.len() != 0) {
         fail(&mut c, "`$derive` is written once: list every derive inside it");
     }
     advance(&mut c);
     advance(&mut c);
     expect(&mut c, "(");
     mut bits := 0;
+    mut custom := [][]u8();
     while true {
         here := c.pos;
         if kind(&mut c) != 1 {
-            fail(&mut c, "`$derive` names derives: Eq, Ord, Hash, Clone, Debug, Default or Error");
+            fail(&mut c, "`$derive` names derives: Eq, Ord, Hash, Clone, Debug, Default, Error, or an interface with default methods");
         }
-        name := tok_text(&mut c, here);
-        if same(name, "Copy") {
+        mut full := copy_bytes(tok_text(&mut c, here));
+        advance(&mut c);
+        mut qualified := false;
+        while eat(&mut c, "::") {
+            qualified = true;
+            seg := ident(&mut c);
+            push_bytes(&mut full, "::");
+            push_bytes(&mut full, seg);
+        }
+        if !qualified && same(full, "Copy") {
             c.pos = here;
             fail(&mut c, "`$derive(Copy)` was removed in 0.4.0: write `$copy` instead");
         }
-        bit := dr_bit(name);
-        if bit == 0 {
-            mut msg := copy_bytes("unknown derive `");
-            push_bytes(&mut msg, name);
-            push_bytes(&mut msg, "`: the derives are Eq, Ord, Hash, Clone, Debug, Default and Error");
-            c.pos = here;
-            fail(&mut c, msg);
+        bit := if qualified { 0 } else { dr_bit(full) };
+        if bit != 0 {
+            if (bits & bit) != 0 {
+                mut msg := copy_bytes("derive `");
+                push_bytes(&mut msg, full);
+                push_bytes(&mut msg, "` is listed twice");
+                c.pos = here;
+                fail(&mut c, msg);
+            }
+            bits = bits | bit;
+        } else {
+            for ci in custom.len() {
+                if same(custom[ci], full) {
+                    mut msg := copy_bytes("derive `");
+                    push_bytes(&mut msg, full);
+                    push_bytes(&mut msg, "` is listed twice");
+                    c.pos = here;
+                    fail(&mut c, msg);
+                }
+            }
+            custom.push(full);
         }
-        if (bits & bit) != 0 {
-            mut msg := copy_bytes("derive `");
-            push_bytes(&mut msg, name);
-            push_bytes(&mut msg, "` is listed twice");
-            c.pos = here;
-            fail(&mut c, msg);
-        }
-        bits = bits | bit;
-        advance(&mut c);
         if eat(&mut c, ")") {
             break;
         }
         expect(&mut c, ",");
     }
     c.derive_pending = bits;
+    c.dr_custom_pending = custom;
     c.dr_pos = at;
     return 1;
 }
@@ -46062,11 +46172,11 @@ fn dr_bind(c: &mut C, out: &mut []u8, prefix: &[u8], index: u64) {
 // value, so the interface form takes its address.
 fn dr_eq_payload(c: &mut C, out: &mut []u8, pty: u64, left: &[u8], right: &[u8]) {
     k := ty_kind(&mut c, pty);
-    if (k == 8) || (k == 9) || (k == 10) {
+    if (k == 6) || (k == 8) || (k == 9) || (k == 10) || (k == 27) || (k == 32) || (k == 38) {
         push_bytes(&mut out, "ops::Eq::eq(");
-        push_bytes(&mut out, left);
+        dr_bind_ref(&mut c, &mut out, pty, left);
         push_bytes(&mut out, ", ");
-        push_bytes(&mut out, right);
+        dr_bind_ref(&mut c, &mut out, pty, right);
         push_bytes(&mut out, ")");
     } else {
         push_bytes(&mut out, left);
@@ -46303,12 +46413,33 @@ fn dr_clone_block(c: &mut C, out: &mut []u8, d: u64, name: &[u8], is_enum: u64, 
             }
             fty := dr_field_type(&mut c, d, i);
             push_bytes(&mut out, fname);
-            push_bytes(&mut out, ": self.");
-            push_bytes(&mut out, fname);
+            push_bytes(&mut out, ": ");
+            c_id := dr_interface(&mut c, "clone", "Clone");
             if (ty_kind(&mut c, fty) == 32) && !needs_drop(&mut c, fty) {
+                push_bytes(&mut out, "self.");
+                push_bytes(&mut out, fname);
                 push_bytes(&mut out, ".clone()");
-            } else if !((is_copy_record(&mut c, fty) || is_borrow_copy_record(&mut c, fty)) && (find_implementation(&mut c, dr_interface(&mut c, "clone", "Clone"), fty) == 0)) {
-                push_bytes(&mut out, ".clone()");
+            } else if (ty_kind(&mut c, fty) == 32) && concrete_type(&mut c, fty) && (array_len(&mut c, fty) != 0) {
+                alen := array_len(&mut c, fty);
+                push_bytes(&mut out, "[");
+                for ai in alen {
+                    if ai != 0 {
+                        push_bytes(&mut out, ", ");
+                    }
+                    push_bytes(&mut out, "clone::Clone::clone(&self.");
+                    push_bytes(&mut out, fname);
+                    push_bytes(&mut out, "[");
+                    decimal(&mut out, ai);
+                    push_bytes(&mut out, "])");
+                }
+                push_bytes(&mut out, "]");
+            } else if (is_copy_record(&mut c, fty) || is_borrow_copy_record(&mut c, fty)) && ((c_id == 0) || (find_implementation(&mut c, c_id, fty) == 0)) {
+                push_bytes(&mut out, "self.");
+                push_bytes(&mut out, fname);
+            } else {
+                push_bytes(&mut out, "clone::Clone::clone(&self.");
+                push_bytes(&mut out, fname);
+                push_bytes(&mut out, ")");
             }
         }
         push_bytes(&mut out, " };\n");
@@ -46861,12 +46992,32 @@ fn dr_check(c: &mut C, d: u64, bits: u64) {
             }
             if (bits & dr_ord()) != 0 {
                 if !dr_ord_ok(&mut c, cty, is_enum) {
-                    dr_fail(&mut c, name, dr_ord(), where_, fname, ftype, "it has no total order: order a field whose type does, or add `$derive(Ord)` to it");
+                    mut is_map := false;
+                    if ty_kind(&mut c, cty) == 8 {
+                        cd := ty_arg(&mut c, cty);
+                        is_map = same(c.decls[cd].module, "hashmap") && same(c.decls[cd].name, "Map");
+                    }
+                    if is_map {
+                        dr_fail(&mut c, name, dr_ord(), where_, fname, ftype, "maps are unordered and have no total order");
+                    } else {
+                        dr_fail(&mut c, name, dr_ord(), where_, fname, ftype, "it has no total order: order a field whose type does, or add `$derive(Ord)` to it");
+                    }
                 }
             }
             if (bits & dr_hash()) != 0 {
                 if !dr_hash_ok(&mut c, cty) {
-                    dr_fail(&mut c, name, dr_hash(), where_, fname, ftype, "it has no `hash::Hash` implementation: add `$derive(Hash)` to its type");
+                    mut is_map_h := false;
+                    if ty_kind(&mut c, cty) == 8 {
+                        cd_h := ty_arg(&mut c, cty);
+                        is_map_h = same(c.decls[cd_h].module, "hashmap") && same(c.decls[cd_h].name, "Map");
+                    }
+                    if ty_kind(&mut c, cty) == 21 {
+                        dr_fail(&mut c, name, dr_hash(), where_, fname, ftype, "floats are not hashable (`NaN != NaN`, `-0.0 == 0.0`): wrap with `hash::CanonicalF64` or `hash::CanonicalF32`");
+                    } else if is_map_h {
+                        dr_fail(&mut c, name, dr_hash(), where_, fname, ftype, "maps are unordered and have no canonical hash");
+                    } else {
+                        dr_fail(&mut c, name, dr_hash(), where_, fname, ftype, "it has no `hash::Hash` implementation: add `$derive(Hash)` to its type");
+                    }
                 }
             }
             if (bits & dr_clone()) != 0 {
@@ -46908,12 +47059,12 @@ fn dr_eq_ok(c: &mut C, ty: u64, payload: u64) -> bool {
     if (k == 9) || (k == 10) {
         return true;
     }
-    if (k == 8) {
-        if payload == 0 {
-            return true;
-        }
-        id := dr_interface(&mut c, "ops", "Eq");
-        return find_implementation(&mut c, id, ty) != 0;
+    id := dr_interface(&mut c, "ops", "Eq");
+    if (id != 0) && (find_implementation(&mut c, id, ty) != 0) {
+        return true;
+    }
+    if (k == 8) && (payload == 0) {
+        return true;
     }
     if (ty == 0) || (k == 3) || (k == 4) || (k == 18) || (k == 19) || (k == 21) || (k == 22) {
         return true;
@@ -46951,9 +47102,9 @@ fn dr_clone_ok(c: &mut C, ty: u64) -> bool {
     if (k == 9) || (k == 10) {
         return true;
     }
-    // A fixed array of plain values is cloned by `copy`, which needs no interface implementation.
-    if (k == 32) && !array_moves(&mut c, ty) {
-        return true;
+    // A fixed array is cloneable when its element type is cloneable.
+    if k == 32 {
+        return dr_clone_ok(&mut c, ty_arg(&mut c, ty));
     }
     if is_copy_record(&mut c, ty) || is_borrow_copy_record(&mut c, ty) {
         return true;
@@ -47309,6 +47460,138 @@ fn dr_expand(c: &mut C, d: u64, bits: u64) {
     }
     if out.len() > 1 {
         dr_emit(&mut c, name, out);
+    }
+}
+fn dr_resolve_custom_iface(c: &mut C, mod_here: &[u8], full: &[u8]) -> u64 {
+    mut split := NO_TYPE;
+    if full.len() >= 2 {
+        mut idx := full.len() - 1;
+        while idx > 0 {
+            if (full[idx - 1] == 58) && (full[idx] == 58) {
+                split = idx - 1;
+                break;
+            }
+            idx -= 1;
+        }
+    }
+    if split != NO_TYPE {
+        mut mpart := []u8();
+        for i in split { mpart.push(full[i]); }
+        mut npart := []u8();
+        mut j := split + 2;
+        while j < full.len() {
+            npart.push(full[j]);
+            j += 1;
+        }
+        qmod := resolve_mod_name(&mut c, mpart);
+        return resolve_interface_checked(&mut c, qmod, npart);
+    }
+    direct := resolve_interface_checked(&mut c, mod_here, full);
+    if direct != 0 {
+        return direct;
+    }
+    imp := resolve_import_full(&mut c, full);
+    if imp.found != 0 {
+        return resolve_interface_checked(&mut c, imp.module, imp.name);
+    }
+    return 0;
+}
+fn dr_expand_custom(c: &mut C, d: u64, names: &[[]u8]) {
+    name := c.decls[d].name.clone();
+    count := c.decls[d].count;
+    m := c.decls[d].module.clone();
+    mut used := []u64();
+    for i in c.dr_tnames.len() {
+        mut hit := 0;
+        for k in count {
+            fty := dr_field_type(&mut c, d, k);
+            if dr_uses(&mut c, fty, i, 0) {
+                hit = 1;
+            }
+        }
+        used.push(hit);
+    }
+    c.dr_used = used;
+    mut out := copy_bytes("\n");
+    for ni in names.len() {
+        cname := names[ni].clone();
+        mut already := false;
+        for ci in c.dr_custom_checks.len() {
+            if (c.dr_custom_checks[ci].decl == d) && same(c.dr_custom_checks[ci].iface_text, cname) {
+                already = true;
+                break;
+            }
+        }
+        if already {
+            continue;
+        }
+        id := dr_resolve_custom_iface(&mut c, m, cname);
+        if id == 0 {
+            mut msg := copy_bytes("unknown derive `");
+            push_bytes(&mut msg, cname);
+            push_bytes(&mut msg, "`: not a built-in derive (Eq, Ord, Hash, Clone, Debug, Default, Error) or an interface in scope");
+            c.pos = c.dr_pos;
+            fail(&mut c, msg);
+        }
+        interface_visible(&mut c, id);
+        c.dr_custom_checks.push(DrCustomCheck {
+            decl: d,
+            contract: id,
+            file: c.file,
+            pos: c.dr_pos,
+            iface_text: cname.clone(),
+        });
+        dr_header(&mut c, &mut out, name, cname, "");
+        push_bytes(&mut out, "}\n");
+    }
+    if out.len() > 1 {
+        dr_emit(&mut c, name, out);
+    }
+}
+fn check_custom_derives(c: &mut C) {
+    nc := c.dr_custom_checks.len();
+    for ci in nc {
+        contract := c.dr_custom_checks[ci].contract;
+        file := c.dr_custom_checks[ci].file;
+        pos := c.dr_custom_checks[ci].pos;
+        itext := c.dr_custom_checks[ci].iface_text.clone();
+        if (contract == 0) || (contract > c.interfaces.len()) || (c.interfaces[contract - 1].defined == 0) {
+            mut msg := copy_bytes("unknown derive `");
+            push_bytes(&mut msg, itext);
+            push_bytes(&mut msg, "`: not a built-in derive or a defined interface");
+            fail_in_file(&mut c, file, pos, msg);
+        }
+        if c.interfaces[contract - 1].assoc.len() != 0 {
+            aname := c.interfaces[contract - 1].assoc[0].clone();
+            mut msg := copy_bytes("cannot `$derive(");
+            push_bytes(&mut msg, itext);
+            push_bytes(&mut msg, ")`: interface declares associated type `");
+            push_bytes(&mut msg, aname);
+            push_bytes(&mut msg, "` with no default");
+            fail_in_file(&mut c, file, pos, msg);
+        }
+        if c.interfaces[contract - 1].const_names.len() != 0 {
+            cname := c.interfaces[contract - 1].const_names[0].clone();
+            mut msg := copy_bytes("cannot `$derive(");
+            push_bytes(&mut msg, itext);
+            push_bytes(&mut msg, ")`: interface declares associated constant `");
+            push_bytes(&mut msg, cname);
+            push_bytes(&mut msg, "` with no default");
+            fail_in_file(&mut c, file, pos, msg);
+        }
+        methods := copy_numbers(&c.interfaces[contract - 1].methods);
+        defaults := copy_numbers(&c.interfaces[contract - 1].defaults);
+        for mi in methods.len() {
+            if (mi >= defaults.len()) || (defaults[mi] == 0) {
+                mname := c.funcs[methods[mi]].name.clone();
+                mut msg := copy_bytes("cannot `$derive(");
+                push_bytes(&mut msg, itext);
+                push_bytes(&mut msg, ")`: method `");
+                push_bytes(&mut msg, mname);
+                push_bytes(&mut msg, "` has no default body");
+                fail_in_file(&mut c, file, pos, msg);
+            }
+        }
     }
 }
 fn dr_emit(c: &mut C, name: &[u8], out: []u8) {
@@ -51508,7 +51791,9 @@ fn toplevel_item(c: &mut C, pass: u64) {
         if c.pending_action != 0 {
             fail(&mut c, "`$action`, `$invariant`, and `$witness` apply to a function");
         }
-        if c.derive_pending != 0 {
+        if (c.derive_pending != 0) || (c.dr_custom_pending.len() != 0) {
+            c.derive_pending = 0;
+            c.dr_custom_pending = [][]u8();
             c.pos = c.dr_pos;
             fail(&mut c, "`$derive(...)` applies to a struct or an enum");
         }
@@ -55991,11 +56276,75 @@ fn typed_binding_ahead_at(c: &mut C, name_pos: u64) -> bool {
     return false;
 }
 // Returns a slot holding 1 when the two values of type ty are structurally equal.
-fn structural_eq(c: &mut C, x: u64, y: u64, ty: u64, depth: u64) -> u64 {
+fn seq_elem_load(c: &mut C, seq: u64, idx: u64, elem0: u64) -> u64 {
+    elem := base_type(&mut c, elem0);
+    if byte_elem(&mut c, elem) {
+        return invoke(&mut c, "rt_atbu", two(seq, idx));
+    }
+    code := narrow_code(&mut c, elem);
+    if code != 0 {
+        at := invoke(&mut c, narrow_slot_fn(code, true).bytes(), two(seq, idx));
+        return sized_load(&mut c, at, narrow_bytes(code), narrow_signed(code));
+    }
+    width := flat_bytes(&mut c, elem);
+    if width != 0 {
+        return flat_element(&mut c, seq, idx, width, true);
+    }
+    at := invoke(&mut c, "rt_slotu", two(seq, idx));
+    get(&mut c, at, "%rax");
+    o(&mut c, "movq (%rax),%rax\n");
+    return save(&mut c);
+}
+fn box_elem_load(c: &mut C, bx: u64, inner0: u64) -> u64 {
+    inner := base_type(&mut c, inner0);
+    if framed(&mut c, inner) {
+        return bx;
+    }
+    return ref_load(&mut c, bx, inner);
+}
+fn call_binop_iface_slots(c: &mut C, module: &[u8], iname: &[u8], mname: &[u8], x: u64, y: u64, ty: u64) -> u64 {
+    id := find_interface(&c, module, iname);
+    if id == 0 {
+        return NO_TYPE;
+    }
+    impl_id := find_implementation(&mut c, id, ty);
+    if (impl_id == 0) || (impl_id == c.current_impl) {
+        return NO_TYPE;
+    }
+    owner := private_module(".interface_", id);
+    method := find_func(&mut c, owner, mname);
+    if method == 0 {
+        return NO_TYPE;
+    }
+    if (c.raw == 0) && (resource(&mut c, x) == 0) {
+        copy_place(&mut c, x, ty);
+    }
+    ra := place_slot(&mut c, x, ty, 0);
+    if (c.raw == 0) && (resource(&mut c, y) == 0) {
+        copy_place(&mut c, y, ty);
+    }
+    rb := place_slot(&mut c, y, ty, 0);
+    args := []u64[ra.t, rb.t];
+    types := []u64[ra.ty, rb.ty];
+    sources := []u64[ra.t, rb.t];
+    map := []u64[ty];
+    res := emit_resolved_call(&mut c, method, map, args, types, sources, 0, c.pos);
+    release_temporary(&mut c, ra.t);
+    release_temporary(&mut c, rb.t);
+    return res.t;
+}
+fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
     if 16 < depth {
         fail(&mut c, "structural equality nests too deeply");
     }
+    ty := base_type(&mut c, ty0);
     k := ty_kind(&mut c, ty);
+    if k == 38 {
+        inner := base_type(&mut c, ty_arg(&mut c, ty));
+        a := box_elem_load(&mut c, x, inner);
+        b := box_elem_load(&mut c, y, inner);
+        return structural_eq(&mut c, a, b, inner, depth + 1);
+    }
     // A handle is one opaque word: equality is a word compare, and it is the only operator the
     // type has (no ordering, no arithmetic, no size). A field of handle type compares the same way.
     // A typed enum (`enum Mode: u8 { .. }`) is its discriminant word, not a boxed tag and payload.
@@ -56042,9 +56391,51 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty: u64, depth: u64) -> u64 {
             narrow := imm(&mut c, (code != 0).u64());
             return invoke(&mut c, "rt_vec_feq", three(x, y, narrow));
         }
+        // Generic element-wise equality for vectors/slices of non-scalar types (`[]string`, `[]Struct`, `[]T?`, ...).
+        lx := invoke(&mut c, "rt_len", one(x));
+        ly := invoke(&mut c, "rt_len", one(y));
+        res := imm(&mut c, 0);
+        done := label(&mut c);
+        get(&mut c, ly, "%rcx");
+        get(&mut c, lx, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\n");
+        jump(&mut c, "jne", done);
+        i := imm(&mut c, 0);
+        head := label(&mut c);
+        eq_ok := label(&mut c);
+        mark(&mut c, head);
+        get(&mut c, lx, "%rcx");
+        get(&mut c, i, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\n");
+        jump(&mut c, "jae", eq_ok);
+        a := seq_elem_load(&mut c, x, i, e);
+        b := seq_elem_load(&mut c, y, i, e);
+        sub := structural_eq(&mut c, a, b, e, depth + 1);
+        get(&mut c, sub, "%rax");
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jz", done);
+        get(&mut c, i, "%rax");
+        o(&mut c, "addq $1,%rax\nmovq %rax,");
+        stack_slot(&mut c, i);
+        o(&mut c, "\n");
+        jump(&mut c, "jmp", head);
+        mark(&mut c, eq_ok);
+        o(&mut c, "movq $1,");
+        stack_slot(&mut c, res);
+        o(&mut c, "\n");
+        mark(&mut c, done);
+        return res;
     }
     if k == 8 {
         d := ty_arg(&mut c, ty);
+        // Dispatch to an explicit `ops::Eq` implementation when loaded (e.g. `hashmap::Map`, `rc::Arc`, user impls).
+        if (depth > 0) || (same(c.decls[d].module, "hashmap") && same(c.decls[d].name, "Map"))
+            || (same(c.decls[d].module, "rc") && (same(c.decls[d].name, "Arc") || same(c.decls[d].name, "Rc"))) {
+            via_eq := call_binop_iface_slots(&mut c, "ops", "Eq", "eq", x, y, ty);
+            if via_eq != NO_TYPE {
+                return via_eq;
+            }
+        }
         decl := &c.decls[d];
         count := decl.count;
         enum_decl := decl.is_enum;
@@ -56121,8 +56512,315 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty: u64, depth: u64) -> u64 {
     }
     fail(
         &mut c,
-        "== needs numbers, bool, char, floats, text, records or vectors and slices of scalars"
+        "== needs values that support equality (numbers, bool, char, floats, text, records, or containers whose elements support equality)"
     );
+    return 0;
+}
+fn is_builtin_ord_type(c: &mut C, ty0: u64) -> bool {
+    ty := base_type(&mut c, ty0);
+    k := ty_kind(&mut c, ty);
+    if (k == 6) || (k == 27) || (k == 32) || (k == 38) {
+        return true;
+    }
+    if k == 8 {
+        d := ty_arg(&mut c, ty);
+        m := c.decls[d].module.clone();
+        if same(m, ".option") || same(m, ".tuple") || same(m, ".result") || is_result_union(&mut c, ty) {
+            return true;
+        }
+        if same(m, "hashmap") && same(c.decls[d].name, "Map") {
+            return true;
+        }
+    }
+    return false;
+}
+// Built-in lexicographic `<` for containers (`Option`, `Result`, tuples, `[]T`, `&[T]`, `[N]T`, `Box<T>`)
+// when `order::Ord` is not imported. `>` swaps operands, `<=`/`>=` negate.
+fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
+    if 16 < depth {
+        fail(&mut c, "structural ordering nests too deeply");
+    }
+    ty := base_type(&mut c, ty0);
+    k := ty_kind(&mut c, ty);
+    typed := (k == 8) && (typed_enum(&mut c, ty) != NO_TYPE);
+    if (ty == 0) || (k == 18) || (k == 19) || (k == 22) || typed {
+        mut is_signed := false;
+        if k == 18 {
+            is_signed = (ty_arg(&mut c, ty) & 128) != 0;
+        } else if typed {
+            rt := typed_enum(&mut c, ty);
+            if ty_kind(&mut c, rt) == 18 {
+                is_signed = (ty_arg(&mut c, rt) & 128) != 0;
+            }
+        }
+        get(&mut c, y, "%rcx");
+        get(&mut c, x, "%rax");
+        if is_signed {
+            o(&mut c, "cmpq %rcx,%rax\nsetl %al\nmovzbq %al,%rax\n");
+        } else {
+            o(&mut c, "cmpq %rcx,%rax\nsetb %al\nmovzbq %al,%rax\n");
+        }
+        return save(&mut c);
+    }
+    if k == 21 {
+        op := imm(&mut c, 60);
+        return float_cmp_call(&mut c, 60, op, x, y, is_f32(&mut c, ty));
+    }
+    if (k == 3) || (k == 4) || (k == 5) {
+        op := imm(&mut c, 60);
+        return invoke(&mut c, "rt_seq_cmp", three(op, x, y));
+    }
+    if k == 38 {
+        inner := base_type(&mut c, ty_arg(&mut c, ty));
+        a := box_elem_load(&mut c, x, inner);
+        b := box_elem_load(&mut c, y, inner);
+        return structural_lt(&mut c, a, b, inner, depth + 1);
+    }
+    if (k == 6) || (k == 27) {
+        e := base_type(&mut c, ty_arg(&mut c, ty));
+        op := imm(&mut c, 60);
+        if byte_elem(&mut c, e) {
+            return invoke(&mut c, "rt_seq_cmp", three(op, x, y));
+        }
+        ek := ty_kind(&mut c, e);
+        if (e == 0) || (ek == 18) || (ek == 19) || (ek == 22) || (typed_enum(&mut c, e) != NO_TYPE) {
+            nc := narrow_code(&mut c, e);
+            if nc != 0 {
+                mut cargs := three(op, x, y);
+                cargs.push(imm(&mut c, narrow_bytes(nc)));
+                cargs.push(imm(&mut c, narrow_signed(nc)));
+                return invoke(&mut c, "rt_vec_cmp_w", cargs);
+            }
+            return invoke(&mut c, "rt_vec_cmp", three(op, x, y));
+        }
+        lx := invoke(&mut c, "rt_len", one(x));
+        ly := invoke(&mut c, "rt_len", one(y));
+        res := imm(&mut c, 0);
+        i := imm(&mut c, 0);
+        head := label(&mut c);
+        len_cmp := label(&mut c);
+        ret_one := label(&mut c);
+        done := label(&mut c);
+        mark(&mut c, head);
+        get(&mut c, lx, "%rcx");
+        get(&mut c, i, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\n");
+        jump(&mut c, "jae", len_cmp);
+        get(&mut c, ly, "%rcx");
+        get(&mut c, i, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\n");
+        jump(&mut c, "jae", len_cmp);
+        a := seq_elem_load(&mut c, x, i, e);
+        b := seq_elem_load(&mut c, y, i, e);
+        lt1 := structural_lt(&mut c, a, b, e, depth + 1);
+        get(&mut c, lt1, "%rax");
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jnz", ret_one);
+        lt2 := structural_lt(&mut c, b, a, e, depth + 1);
+        get(&mut c, lt2, "%rax");
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jnz", done);
+        get(&mut c, i, "%rax");
+        o(&mut c, "addq $1,%rax\nmovq %rax,");
+        stack_slot(&mut c, i);
+        o(&mut c, "\n");
+        jump(&mut c, "jmp", head);
+        mark(&mut c, len_cmp);
+        get(&mut c, ly, "%rcx");
+        get(&mut c, lx, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\nsetb %al\nmovzbq %al,%rax\nmovq %rax,");
+        stack_slot(&mut c, res);
+        o(&mut c, "\n");
+        jump(&mut c, "jmp", done);
+        mark(&mut c, ret_one);
+        o(&mut c, "movq $1,");
+        stack_slot(&mut c, res);
+        o(&mut c, "\n");
+        mark(&mut c, done);
+        return res;
+    }
+    if k == 32 {
+        elem := array_elem(&mut c, ty);
+        w := array_elem_bytes(&mut c, elem);
+        n := array_len(&mut c, ty);
+        res := imm(&mut c, 0);
+        i := imm(&mut c, 0);
+        head := label(&mut c);
+        ret_one := label(&mut c);
+        done := label(&mut c);
+        mark(&mut c, head);
+        get(&mut c, i, "%rax");
+        o(&mut c, "cmpq $");
+        on(&mut c, n);
+        o(&mut c, ",%rax\n");
+        jump(&mut c, "jae", done);
+        ax := invoke(&mut c, "rt_aslotu", three(x, i, imm(&mut c, w)));
+        bx := invoke(&mut c, "rt_aslotu", three(y, i, imm(&mut c, w)));
+        mut a := ax;
+        mut b := bx;
+        if !is_array(&mut c, elem) && !array_record_elem(&mut c, elem) {
+            a = array_load_elem(&mut c, ax, elem);
+            b = array_load_elem(&mut c, bx, elem);
+        }
+        eb := base_type(&mut c, elem);
+        lt1 := structural_lt(&mut c, a, b, eb, depth + 1);
+        get(&mut c, lt1, "%rax");
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jnz", ret_one);
+        lt2 := structural_lt(&mut c, b, a, eb, depth + 1);
+        get(&mut c, lt2, "%rax");
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jnz", done);
+        get(&mut c, i, "%rax");
+        o(&mut c, "addq $1,%rax\nmovq %rax,");
+        stack_slot(&mut c, i);
+        o(&mut c, "\n");
+        jump(&mut c, "jmp", head);
+        mark(&mut c, ret_one);
+        o(&mut c, "movq $1,");
+        stack_slot(&mut c, res);
+        o(&mut c, "\n");
+        mark(&mut c, done);
+        return res;
+    }
+    if k == 8 {
+        d := ty_arg(&mut c, ty);
+        dmod := c.decls[d].module.clone();
+        if same(dmod, "hashmap") && same(c.decls[d].name, "Map") {
+            fail(&mut c, "maps are unordered and have no total order");
+        }
+        via_ord := call_binop_iface_slots(&mut c, "order", "Ord", "less", x, y, ty);
+        if via_ord != NO_TYPE {
+            return via_ord;
+        }
+        if same(dmod, ".tuple") {
+            count := c.decls[d].count;
+            res := imm(&mut c, 0);
+            ret_one := label(&mut c);
+            done := label(&mut c);
+            for i in count {
+                fty := field_type(&mut c, ty, i);
+                a := field_load(&mut c, x, ty, i, 0);
+                alias_field(&mut c, a, fty, x, i, 1);
+                observe(&mut c, a);
+                b := field_load(&mut c, y, ty, i, 0);
+                alias_field(&mut c, b, fty, y, i, 1);
+                observe(&mut c, b);
+                lt1 := structural_lt(&mut c, a, b, fty, depth + 1);
+                lt2 := structural_lt(&mut c, b, a, fty, depth + 1);
+                release_temporary(&mut c, a);
+                release_temporary(&mut c, b);
+                get(&mut c, lt1, "%rax");
+                o(&mut c, "testq %rax,%rax\n");
+                jump(&mut c, "jnz", ret_one);
+                get(&mut c, lt2, "%rax");
+                o(&mut c, "testq %rax,%rax\n");
+                jump(&mut c, "jnz", done);
+            }
+            jump(&mut c, "jmp", done);
+            mark(&mut c, ret_one);
+            o(&mut c, "movq $1,");
+            stack_slot(&mut c, res);
+            o(&mut c, "\n");
+            mark(&mut c, done);
+            return res;
+        }
+        if same(dmod, ".option") {
+            // Option: Some is tag 0, None is tag 1; ordering is None < Some(_).
+            res := imm(&mut c, 0);
+            same_tag := label(&mut c);
+            ret_one := label(&mut c);
+            done := label(&mut c);
+            ta := enum_tag_load(&mut c, x, ty);
+            tb := enum_tag_load(&mut c, y, ty);
+            get(&mut c, tb, "%rcx");
+            get(&mut c, ta, "%rax");
+            o(&mut c, "cmpq %rcx,%rax\n");
+            jump(&mut c, "je", same_tag);
+            // ta != tb: None(1) < Some(0) iff ta > tb.
+            jump(&mut c, "ja", ret_one);
+            jump(&mut c, "jmp", done);
+            mark(&mut c, same_tag);
+            get(&mut c, ta, "%rax");
+            o(&mut c, "testq %rax,%rax\n");
+            jump(&mut c, "jnz", done);
+            pty := field_type(&mut c, ty, 0);
+            a := payload_load(&mut c, x, ty, pty);
+            alias_field(&mut c, a, pty, x, 1, 1);
+            observe(&mut c, a);
+            b := payload_load(&mut c, y, ty, pty);
+            alias_field(&mut c, b, pty, y, 1, 1);
+            observe(&mut c, b);
+            sub := structural_lt(&mut c, a, b, pty, depth + 1);
+            release_temporary(&mut c, a);
+            release_temporary(&mut c, b);
+            get(&mut c, sub, "%rax");
+            o(&mut c, "movq %rax,");
+            stack_slot(&mut c, res);
+            o(&mut c, "\n");
+            jump(&mut c, "jmp", done);
+            mark(&mut c, ret_one);
+            o(&mut c, "movq $1,");
+            stack_slot(&mut c, res);
+            o(&mut c, "\n");
+            mark(&mut c, done);
+            return res;
+        }
+        if same(dmod, ".result") || is_result_union(&mut c, ty) {
+            count := c.decls[d].count;
+            res := imm(&mut c, 0);
+            same_tag := label(&mut c);
+            ret_one := label(&mut c);
+            done := label(&mut c);
+            ta := enum_tag_load(&mut c, x, ty);
+            tb := enum_tag_load(&mut c, y, ty);
+            get(&mut c, tb, "%rcx");
+            get(&mut c, ta, "%rax");
+            o(&mut c, "cmpq %rcx,%rax\n");
+            jump(&mut c, "je", same_tag);
+            jump(&mut c, "jb", ret_one);
+            jump(&mut c, "jmp", done);
+            mark(&mut c, same_tag);
+            for i in count {
+                pty := field_type(&mut c, ty, i);
+                next := label(&mut c);
+                o(&mut c, "movabsq $");
+                on(&mut c, i);
+                o(&mut c, ",%rcx\n");
+                get(&mut c, ta, "%rax");
+                o(&mut c, "cmpq %rcx,%rax\n");
+                jump(&mut c, "jne", next);
+                if pty != 1 {
+                    a := payload_load(&mut c, x, ty, pty);
+                    alias_field(&mut c, a, pty, x, 1, 1);
+                    observe(&mut c, a);
+                    b := payload_load(&mut c, y, ty, pty);
+                    alias_field(&mut c, b, pty, y, 1, 1);
+                    observe(&mut c, b);
+                    sub := structural_lt(&mut c, a, b, pty, depth + 1);
+                    release_temporary(&mut c, a);
+                    release_temporary(&mut c, b);
+                    get(&mut c, sub, "%rax");
+                    o(&mut c, "movq %rax,");
+                    stack_slot(&mut c, res);
+                    o(&mut c, "\n");
+                }
+                jump(&mut c, "jmp", done);
+                mark(&mut c, next);
+            }
+            jump(&mut c, "jmp", done);
+            mark(&mut c, ret_one);
+            o(&mut c, "movq $1,");
+            stack_slot(&mut c, res);
+            o(&mut c, "\n");
+            mark(&mut c, done);
+            return res;
+        }
+    }
+    mut msg := copy_bytes("`");
+    push_bytes(&mut msg, source_type_name(&mut c, ty));
+    push_bytes(&mut msg, "` has no ordering (`<`, `<=`, `>`, `>=`): implement `order::Ord` or add `$derive(Ord)`");
+    fail(&mut c, msg);
     return 0;
 }
 // A reference to bytes/string passed where a view (&a [u8]) is expected becomes a view of the same
@@ -57121,7 +57819,6 @@ fn array_text(c: &mut C, acc: u64, x: u64, ty: u64, depth: u64) {
     elem := array_elem(&mut c, ty);
     w := array_elem_bytes(&mut c, elem);
     n := array_len(&mut c, ty);
-    code := element_code(&mut c, elem);
     format_raw(&mut c, acc, "[");
     i := imm(&mut c, 0);
     head := label(&mut c);
@@ -57141,13 +57838,10 @@ fn array_text(c: &mut C, acc: u64, x: u64, ty: u64, depth: u64) {
     if is_array(&mut c, elem) {
         array_text(&mut c, acc, at, base_type(&mut c, elem), depth + 1);
     } else if array_record_elem(&mut c, elem) {
-        record_text(&mut c, acc, at, base_type(&mut c, elem), depth + 1);
+        format_nested_text(&mut c, acc, at, base_type(&mut c, elem), depth);
     } else {
         part := array_load_elem(&mut c, at, elem);
-        if code != 0 {
-            cv := imm(&mut c, code);
-            invoke(&mut c, "rt_fmt_value", three(acc, part, cv));
-        }
+        format_nested_text(&mut c, acc, part, base_type(&mut c, elem), depth);
     }
     get(&mut c, i, "%rax");
     o(&mut c, "addq $1,%rax\nmovq %rax,");
@@ -57518,6 +58212,129 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
     mut fill_at := lit_at;
     if !eat_kind(&mut c, close) {
         while true {
+            if !positional && is(&mut c, "@") && is_at(&mut c, c.pos + 1, "for") {
+                advance(&mut c);
+                advance(&mut c);
+                ct_var := ident(&mut c);
+                expect(&mut c, "in");
+                ct_which := ident(&mut c);
+                if !same(ct_which, "fields") {
+                    fail(&mut c, "`@for` inside a record literal iterates `fields(T)`");
+                }
+                expect(&mut c, "(");
+                ct_ty := parse_type(&mut c);
+                expect(&mut c, ")");
+                ct_open := c.pos;
+                if !is(&mut c, "{") {
+                    fail(&mut c, "expected `{` after `@for` in record literal");
+                }
+                ct_close := block_end(&mut c, ct_open);
+                mut ct_owner := ct_ty;
+                while (ct_owner != 0) && (ct_owner != NO_TYPE) && (ty_kind(&mut c, ct_owner) == 10) {
+                    ct_owner = ty_arg(&mut c, ct_owner);
+                }
+                if (ct_owner == NO_TYPE) || (ty_kind(&mut c, ct_owner) != 8) || (ty_arg(&mut c, ct_owner) != d) {
+                    fail(&mut c, "`@for` inside a record literal must iterate `fields(...)` of the record being constructed");
+                }
+                ct_charge(&mut c, count * (ct_close - ct_open));
+                mut lstart := c.loop_start;
+                mut lend := c.loop_end;
+                if lend == 0 {
+                    lstart = ct_open;
+                    lend = ct_close;
+                }
+                old_ls := types::replace(&mut c.loop_start, lstart);
+                old_le := types::replace(&mut c.loop_end, lend);
+                for fi in count {
+                    c.ct_loop_names.push(ct_var.clone());
+                    c.ct_loop_owners.push(ct_owner);
+                    c.ct_loop_index.push(fi);
+                    c.pos = ct_open + 1;
+                    check_field_access(&mut c, d, fi, ct_open, "set");
+                    expect(&mut c, "@");
+                    fb := ident(&mut c);
+                    if !same(fb, ct_var) {
+                        fail(&mut c, "expected reflected field name `@` matching the `@for` loop variable");
+                    }
+                    expect(&mut c, ":");
+                    astart := c.pos;
+                    field := field_ty(&mut c, d, fi);
+                    mut context := NO_TYPE;
+                    mut known := 1;
+                    for mi in map.len() {
+                        if map[mi] == NO_TYPE {
+                            known = 0;
+                        }
+                    }
+                    if known != 0 {
+                        context = bind_types(&mut c, field, &map);
+                    }
+                    field_mark := c.resources.len();
+                    mut v := expr_expected(&mut c, 0, context);
+                    if (c.raw == 0) && !contains_borrow(&mut c, v.ty, 0) {
+                        release_temporaries(&mut c, field_mark, v.t);
+                    }
+                    aend := c.pos;
+                    _ := eat(&mut c, ",");
+                    _ := eat(&mut c, ";");
+                    expect(&mut c, "}");
+                    for si in seen.len() {
+                        if seen[si] == fi {
+                            fail(&mut c, "duplicate record field");
+                        }
+                    }
+                    seen.push(fi);
+                    ft := field_ty(&mut c, d, fi);
+                    if literal_target(&mut c, ft) && (c.lit_start == astart) && (c.lit_end == aend) {
+                        if adopt_literal(&mut c, astart, aend, ft) {
+                            v = val(v.t, ft);
+                        }
+                    }
+                    infer_union_member(&mut c, ft, v.ty, &mut map);
+                    mut resolved := 1;
+                    for mi in map.len() {
+                        if map[mi] == NO_TYPE {
+                            resolved = 0;
+                        }
+                    }
+                    if resolved != 0 {
+                        expected_f := bind_types(&mut c, ft, &map);
+                        v = adopt_value(&mut c, v, astart, aend, expected_f);
+                    } else {
+                        if is_f32(&mut c, ft) {
+                            v = adopt_float(&mut c, v, astart, aend, ft);
+                        }
+                        v = hint_use(&mut c, v, astart, aend, ft);
+                    }
+                    saved_p := c.pos;
+                    c.pos = astart;
+                    infer_type(&mut c, ft, v.ty, &mut map);
+                    if resolved != 0 {
+                        require_type(&mut c, v.ty, bind_types(&mut c, ft, &map));
+                    }
+                    c.pos = saved_p;
+                    held := move_value(&mut c, v);
+                    sources.push(held.t);
+                    if c.decls[d].c_layout == 0 {
+                        fterm := pv_span_term(&mut c, astart, aend);
+                        lit_terms.push(fterm.clone());
+                        ref_field(&mut c, d, fi, held.t, fterm, astart);
+                    } else {
+                        lit_terms.push([]u8());
+                    }
+                    c.ct_loop_names.pop() ?? panic("c.ct_loop_names is not empty");
+                    c.ct_loop_owners.pop() ?? panic("c.ct_loop_owners is not empty");
+                    c.ct_loop_index.pop() ?? panic("c.ct_loop_index is not empty");
+                }
+                c.loop_start = old_ls;
+                c.loop_end = old_le;
+                c.pos = ct_close + 1;
+                _ := eat(&mut c, ",");
+                if eat_kind(&mut c, close) {
+                    break;
+                }
+                continue;
+            }
             if !positional && (kind(&mut c) == 46) && (next_kind(&mut c) == 46) {
                 fill_at = c.pos;
                 advance(&mut c);
@@ -63781,28 +64598,167 @@ fn print_refuse(c: &mut C, ty: u64) {
 // element is (text in quotes, nested vectors and records inside), or through its own `show`. False
 // when the type has no such form - an enum, an extern record, or a field of a type with none - and
 // then the caller's own refusal stands.
-fn record_text(c: &mut C, acc: u64, value: u64, ty: u64, depth: u64) -> bool {
-    if is_array(&mut c, ty) && (depth <= 8) {
+fn format_nested_text(c: &mut C, acc: u64, part: u64, fty0: u64, depth: u64) {
+    fty := base_type(&mut c, fty0);
+    code := element_code(&mut c, fty);
+    if code != 0 {
+        cv := imm(&mut c, code);
+        invoke(&mut c, "rt_fmt_value", three(acc, part, cv));
+        return;
+    }
+    shown := show_value(&mut c, part, fty, fty);
+    if shown.ty != NO_TYPE {
+        invoke(&mut c, "rt_fmt_seq", two(acc, shown.t));
+        release_temporary(&mut c, shown.t);
+        return;
+    }
+    record_text(&mut c, acc, part, fty, depth + 1);
+}
+fn nested_text_ok(c: &mut C, ty0: u64, depth: u64) -> bool {
+    ty := base_type(&mut c, ty0);
+    if element_code(&mut c, ty) != 0 {
+        return true;
+    }
+    if depth > 8 {
+        return false;
+    }
+    if ty_kind(&mut c, ty) == 8 {
+        d := ty_arg(&mut c, ty);
+        if find_func(&mut c, private_module(".inherent_", d), "show") != 0 {
+            return true;
+        }
+    }
+    did := find_interface(&c, "debug", "Debug");
+    if (did != 0) && (find_implementation(&mut c, did, ty) != 0) {
+        return true;
+    }
+    return record_text_ok(&mut c, ty, depth);
+}
+fn record_text(c: &mut C, acc: u64, value: u64, ty0: u64, depth: u64) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    ty := base_type(&mut c, ty0);
+    k := ty_kind(&mut c, ty);
+    if is_array(&mut c, ty) {
         if !record_text_ok(&mut c, ty, depth) {
             return false;
         }
-        array_text(&mut c, acc, value, base_type(&mut c, ty), depth);
+        array_text(&mut c, acc, value, ty, depth);
         return true;
     }
-    if (ty_kind(&mut c, ty) != 8) || (depth > 8) {
+    if k == 38 {
+        inner := base_type(&mut c, ty_arg(&mut c, ty));
+        if !nested_text_ok(&mut c, inner, depth + 1) {
+            return false;
+        }
+        part := box_elem_load(&mut c, value, inner);
+        format_nested_text(&mut c, acc, part, inner, depth);
+        return true;
+    }
+    if (k == 6) || (k == 27) {
+        elem := base_type(&mut c, ty_arg(&mut c, ty));
+        if !nested_text_ok(&mut c, elem, depth + 1) {
+            return false;
+        }
+        format_raw(&mut c, acc, "[");
+        lx := invoke(&mut c, "rt_len", one(value));
+        i := imm(&mut c, 0);
+        head := label(&mut c);
+        first_l := label(&mut c);
+        end := label(&mut c);
+        mark(&mut c, head);
+        get(&mut c, lx, "%rcx");
+        get(&mut c, i, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\n");
+        jump(&mut c, "jae", end);
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jz", first_l);
+        format_raw(&mut c, acc, ", ");
+        mark(&mut c, first_l);
+        part := seq_elem_load(&mut c, value, i, elem);
+        format_nested_text(&mut c, acc, part, elem, depth);
+        get(&mut c, i, "%rax");
+        o(&mut c, "addq $1,%rax\nmovq %rax,");
+        stack_slot(&mut c, i);
+        o(&mut c, "\n");
+        jump(&mut c, "jmp", head);
+        mark(&mut c, end);
+        format_raw(&mut c, acc, "]");
+        return true;
+    }
+    if k != 8 {
         return false;
     }
     d := ty_arg(&mut c, ty);
+    dmod := c.decls[d].module.clone();
+    if same(dmod, ".option") {
+        pty := field_type(&mut c, ty, 0);
+        if !nested_text_ok(&mut c, pty, depth + 1) {
+            return false;
+        }
+        ta := enum_tag_load(&mut c, value, ty);
+        none_l := label(&mut c);
+        done := label(&mut c);
+        get(&mut c, ta, "%rax");
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jnz", none_l);
+        format_raw(&mut c, acc, "Some(");
+        part := payload_load(&mut c, value, ty, pty);
+        format_nested_text(&mut c, acc, part, pty, depth);
+        format_raw(&mut c, acc, ")");
+        jump(&mut c, "jmp", done);
+        mark(&mut c, none_l);
+        format_raw(&mut c, acc, "None");
+        mark(&mut c, done);
+        return true;
+    }
+    if same(dmod, ".result") || is_result_union(&mut c, ty) {
+        count := c.decls[d].count;
+        for i in count {
+            pty := field_type(&mut c, ty, i);
+            if (pty != 1) && !nested_text_ok(&mut c, pty, depth + 1) {
+                return false;
+            }
+        }
+        succ := result_success_count(&mut c, ty);
+        ta := enum_tag_load(&mut c, value, ty);
+        done := label(&mut c);
+        for i in count {
+            pty := field_type(&mut c, ty, i);
+            next := label(&mut c);
+            o(&mut c, "movabsq $");
+            on(&mut c, i);
+            o(&mut c, ",%rcx\n");
+            get(&mut c, ta, "%rax");
+            o(&mut c, "cmpq %rcx,%rax\n");
+            jump(&mut c, "jne", next);
+            if i < succ {
+                format_raw(&mut c, acc, "Ok(");
+            } else {
+                format_raw(&mut c, acc, "Err(");
+            }
+            if pty != 1 {
+                part := payload_load(&mut c, value, ty, pty);
+                format_nested_text(&mut c, acc, part, pty, depth);
+            }
+            format_raw(&mut c, acc, ")");
+            jump(&mut c, "jmp", done);
+            mark(&mut c, next);
+        }
+        mark(&mut c, done);
+        return true;
+    }
     if (c.decls[d].is_enum != 0) || (c.decls[d].opaque != 0) || (c.decls[d].c_layout != 0) {
         return false;
     }
     count := c.decls[d].count;
     first := c.decls[d].first;
-    tuple := same(c.decls[d].module, ".tuple");
+    tuple := same(dmod, ".tuple");
     // Every field is checked before anything is emitted, so a refusal leaves no half-built text.
     for i in count {
         fty := field_type(&mut c, ty, i);
-        if (element_code(&mut c, fty) == 0) && !record_text_ok(&mut c, fty, depth + 1) {
+        if !nested_text_ok(&mut c, fty, depth + 1) {
             return false;
         }
     }
@@ -63828,13 +64784,7 @@ fn record_text(c: &mut C, acc: u64, value: u64, ty: u64, depth: u64) -> bool {
         }
         fty := field_type(&mut c, ty, i);
         part := field_load(&mut c, value, ty, i, 0);
-        code := element_code(&mut c, fty);
-        if code != 0 {
-            cv := imm(&mut c, code);
-            invoke(&mut c, "rt_fmt_value", three(acc, part, cv));
-        } else {
-            record_text(&mut c, acc, part, fty, depth + 1);
-        }
+        format_nested_text(&mut c, acc, part, fty, depth);
     }
     if tuple {
         format_raw(&mut c, acc, ")");
@@ -63844,22 +64794,42 @@ fn record_text(c: &mut C, acc: u64, value: u64, ty: u64, depth: u64) -> bool {
     return true;
 }
 // Whether `record_text` has a form for `ty` (the same walk, emitting nothing).
-fn record_text_ok(c: &mut C, ty: u64, depth: u64) -> bool {
-    if is_array(&mut c, ty) && (depth <= 8) {
-        elem := array_elem(&mut c, ty);
-        return (element_code(&mut c, elem) != 0) || record_text_ok(&mut c, elem, depth + 1);
+fn record_text_ok(c: &mut C, ty0: u64, depth: u64) -> bool {
+    if depth > 8 {
+        return false;
     }
-    if (ty_kind(&mut c, ty) != 8) || (depth > 8) {
+    ty := base_type(&mut c, ty0);
+    k := ty_kind(&mut c, ty);
+    if is_array(&mut c, ty) {
+        return nested_text_ok(&mut c, array_elem(&mut c, ty), depth + 1);
+    }
+    if (k == 38) || (k == 6) || (k == 27) {
+        return nested_text_ok(&mut c, ty_arg(&mut c, ty), depth + 1);
+    }
+    if k != 8 {
         return false;
     }
     d := ty_arg(&mut c, ty);
+    dmod := c.decls[d].module.clone();
+    if same(dmod, ".option") {
+        return nested_text_ok(&mut c, field_type(&mut c, ty, 0), depth + 1);
+    }
+    if same(dmod, ".result") || is_result_union(&mut c, ty) {
+        for i in c.decls[d].count {
+            pty := field_type(&mut c, ty, i);
+            if (pty != 1) && !nested_text_ok(&mut c, pty, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
     if (c.decls[d].is_enum != 0) || (c.decls[d].opaque != 0) || (c.decls[d].c_layout != 0) {
         return false;
     }
     count := c.decls[d].count;
     for i in count {
         fty := field_type(&mut c, ty, i);
-        if (element_code(&mut c, fty) == 0) && !record_text_ok(&mut c, fty, depth + 1) {
+        if !nested_text_ok(&mut c, fty, depth + 1) {
             return false;
         }
     }
@@ -63961,15 +64931,15 @@ fn format_arg(c: &mut C, acc: u64, input: Val) -> bool {
     }
     if (k == 6) || (k == 27) {
         code := element_code(&mut c, value.ty);
-        if code == 0 {
-            fail(
-                &mut c,
-                "format arguments must be u64, sized integers, bool, text, byte views or have show()"
-            );
+        if code != 0 {
+            cv := imm(&mut c, code);
+            invoke(&mut c, "rt_fmt_value", three(acc, value.t, cv));
+            k = 0;
+        } else if record_text(&mut c, acc, value.t, value.ty, 0) {
+            k = 0;
+        } else {
+            print_refuse(&mut c, value.ty);
         }
-        cv := imm(&mut c, code);
-        invoke(&mut c, "rt_fmt_value", three(acc, value.t, cv));
-        k = 0;
     }
     if k == 1 {
         invoke(&mut c, "rt_fmt_num", two(acc, value.t));
@@ -65820,6 +66790,29 @@ fn deref_value(c: &mut C, a: Val) -> Val {
             }
             release_temporary(&mut c, a.t);
             return val(slot, ty);
+        }
+        if is_array(&mut c, ty) && type_is_borrow_copy(&mut c, ty, 0) {
+            if !concrete_type(&mut c, ty) {
+                cslot := mir_word_copy(&mut c, n, ty);
+                if affine(&mut c, ty) {
+                    own(&mut c, cslot, ty);
+                }
+                release_temporary(&mut c, a.t);
+                return val(cslot, ty);
+            }
+            cslot := array_fresh_copy(&mut c, n, ty);
+            if contains_borrow(&mut c, ty, 0) {
+                own(&mut c, cslot, ty);
+                target := target_of(&mut c, a.t);
+                dst := place_of(&mut c, cslot);
+                if (target != 0) && (dst != 0) {
+                    copy_shared_bonds(&mut c, target, dst);
+                }
+            } else {
+                c.array_fresh.push(cslot);
+            }
+            release_temporary(&mut c, a.t);
+            return val(cslot, ty);
         }
         if tparam_is_copy(&mut c, ty) || (((ty_kind(&mut c, ty) != 10) || spec_is_copy(&mut c, ty)) && is_borrow_copy_record(&mut c, ty)) {
             cslot := if framed(&mut c, ty) { frame_copy(&mut c, n, ty) } else { mir_word_copy(&mut c, n, ty) };
@@ -74127,15 +75120,51 @@ fn error_message(c: &mut C, v: Val) -> Val {
     return call(&mut c, private_module(".impl_", impl_id), "message");
 }
 // Values whose type has an inherent `show(self: &a Self) -> string` print through it.
+fn debug_iface_value(c: &mut C, input: u64, inty: u64, xty0: u64) -> Val {
+    xty := base_type(&mut c, xty0);
+    k := ty_kind(&mut c, xty);
+    if (xty == 0) || (k == 1) || (k == 3) || (k == 4) || (k == 5) || (k == 18) || (k == 19) || (k == 21) || (k == 22) {
+        return val(0, NO_TYPE);
+    }
+    if ((k == 6) || (k == 27) || (k == 32)) && (element_code(&mut c, xty) != 0) {
+        return val(0, NO_TYPE);
+    }
+    id := find_interface(&c, "debug", "Debug");
+    if id == 0 {
+        return val(0, NO_TYPE);
+    }
+    impl_id := find_implementation(&mut c, id, xty);
+    if (impl_id == 0) || (impl_id == c.current_impl) {
+        return val(0, NO_TYPE);
+    }
+    owner := private_module(".interface_", id);
+    method := find_func(&mut c, owner, "debug");
+    if method == 0 {
+        return val(0, NO_TYPE);
+    }
+    at := input;
+    aty := inty;
+    if (c.raw == 0) && (ty_kind(&mut c, aty) != 7) && (resource(&mut c, at) == 0) {
+        copy_place(&mut c, at, aty);
+    }
+    ra := place_slot(&mut c, at, aty, 0);
+    args := []u64[ra.t];
+    types := []u64[ra.ty];
+    sources := []u64[ra.t];
+    map := []u64[xty];
+    res := emit_resolved_call(&mut c, method, map, args, types, sources, 0, c.pos);
+    release_temporary(&mut c, ra.t);
+    return res;
+}
 fn show_value(c: &mut C, input: u64, inty: u64, xty: u64) -> Val {
     if ty_kind(&mut c, xty) != 8 {
-        return val(0, NO_TYPE);
+        return debug_iface_value(&mut c, input, inty, xty);
     }
     d := ty_arg(&mut c, xty);
     owner := private_module(".inherent_", d);
     f := find_func(&mut c, owner, "show");
     if f == 0 {
-        return val(0, NO_TYPE);
+        return debug_iface_value(&mut c, input, inty, xty);
     }
     info := &c.funcs[f - 1];
     first := info.first;
@@ -84598,6 +85627,46 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         }
     }
     if is(&mut c, "{") {
+        if same(first, "Self") && (c.self_type != NO_TYPE) {
+            mut st := c.self_type;
+            if c.bindings.len() != 0 {
+                st = bind_types(&mut c, st, &copy_numbers(&c.bindings));
+            }
+            if ty_kind(&mut c, st) == 8 {
+                return record(&mut c, ty_arg(&mut c, st), st);
+            }
+            if ty_kind(&mut c, st) == 9 {
+                skip_braces(&mut c);
+                s := imm(&mut c, 0);
+                if affine(&mut c, st) {
+                    return own(&mut c, s, st);
+                }
+                return val(s, st);
+            }
+        }
+        mut ti_rec := c.tnames.len();
+        while ti_rec != 0 {
+            ti_rec -= 1;
+            if same(c.tnames[ti_rec], first) {
+                mut tpt := 0;
+                if ti_rec < c.bindings.len() {
+                    tpt = c.bindings[ti_rec];
+                } else {
+                    tpt = intern_args(&mut c, 9, ti_rec, c.type_bounds[ti_rec], []u64(), []u64());
+                }
+                if ty_kind(&mut c, tpt) == 8 {
+                    return record(&mut c, ty_arg(&mut c, tpt), tpt);
+                }
+                if ty_kind(&mut c, tpt) == 9 {
+                    skip_braces(&mut c);
+                    s := imm(&mut c, 0);
+                    if affine(&mut c, tpt) {
+                        return own(&mut c, s, tpt);
+                    }
+                    return val(s, tpt);
+                }
+            }
+        }
         la := find_alias(&mut c, m, first);
         if la != 0 {
             laty := c.aliases[la - 1].ty;
@@ -86538,6 +87607,16 @@ fn operator_user_type(c: &mut C, ty: u64) -> bool {
     k := ty_kind(&mut c, ty);
     return (k == 8) || (k == 9) || (k == 30) || (k == 39) || (k == 10);
 }
+fn operator_cmp_container(c: &mut C, k: u64, ty: u64) -> bool {
+    if (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return false;
+    }
+    if !((k == 258) || (k == 259) || (k == 60) || (k == 62) || (k == 269) || (k == 270)) {
+        return false;
+    }
+    tk := ty_kind(&mut c, base_type(&mut c, ty));
+    return (tk == 6) || (tk == 27) || (tk == 32) || (tk == 38);
+}
 // The right operand type an operator on a `lty` left operand expects, when its type has exactly
 // one implementation of the operator's interface and it names one argument (`impl Mul<f32> for
 // Vec3`): `v * 2.0` then reads its literal as f32. NO_TYPE when there is no single answer.
@@ -86596,8 +87675,8 @@ fn operator_call(c: &mut C, k: u64, left: Val, right: Val) -> Val {
     // A specialised parameter (kind 10) wraps whatever its argument is, a number included: its
     // operators go through the bound's implementation too. References (`&T`, `&mut T`, slice elements,
     // borrowed fields) peel to their referent so comparisons and arithmetic borrow their operands.
-    left_user := operator_user_type(&mut c, l_val_ty);
-    right_user := operator_user_type(&mut c, r_val_ty);
+    left_user := operator_user_type(&mut c, l_val_ty) || operator_cmp_container(&mut c, k, l_val_ty);
+    right_user := operator_user_type(&mut c, r_val_ty) || operator_cmp_container(&mut c, k, r_val_ty);
     if !left_user && !right_user {
         return none;
     }
@@ -86653,7 +87732,9 @@ fn operator_call(c: &mut C, k: u64, left: Val, right: Val) -> Val {
         if ((rk != 8) && (rk != 39)) || (find_implementation_args(&mut c, id, lty, iargs) == 0) {
             return none;
         }
-    } else if find_implementation_args(&mut c, id, lty, iargs) == 0 {
+    } else if ((operator_cmp_container(&mut c, k, l_val_ty) && (same_type(&mut c, lty, rarg) == 0))
+        || (find_implementation_args(&mut c, id, lty, copy_numbers(&iargs)) == 0)
+        || (find_implementation_args(&mut c, id, lty, iargs) == c.current_impl)) {
         // `a == b` on two values of one `distinct` type compares their representations: a
         // nominal type keeps its identity, not its arithmetic.
         if ((k == 258) || (k == 259)) && (k2 == 39) && (same_type(&mut c, lty, rarg) != 0)
@@ -87596,12 +88677,33 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                             // Handles take this path too: `==`/`!=` between two handles of the same
                             // type is the one operator the type has (see structural_eq).
                             if c.raw == 0
+                                && (k == 60 || k == 62 || k == 269 || k == 270)
+                                && is_builtin_ord_type(&mut c, ty)
+                                && (comparable_sequences(&mut c, ty, rty) != 0) {
+                                swap_lt := (k == 62) || (k == 269);
+                                neg_lt := (k == 269) || (k == 270);
+                                ltv := if swap_lt {
+                                    structural_lt(&mut c, right.t, snap, ty, 0)
+                                } else {
+                                    structural_lt(&mut c, snap, right.t, ty, 0)
+                                };
+                                t = ltv;
+                                if neg_lt {
+                                    zero := imm(&mut c, 0);
+                                    get(&mut c, zero, "%rcx");
+                                    get(&mut c, ltv, "%rax");
+                                    o(&mut c, "cmpq %rcx,%rax\nsete %al\nmovzbq %al,%rax\n");
+                                    t = save(&mut c);
+                                }
+                                ty = bool_type(&mut c);
+                            } else if c.raw == 0
                                 && (k == 258 || k == 259)
                                 && (ty_kind(&mut c, ty) == 8
                                     || ty_kind(&mut c, ty) == 6
                                     || ty_kind(&mut c, ty) == 27
                                     || ty_kind(&mut c, ty) == 23
-                                    || ty_kind(&mut c, ty) == 32)
+                                    || ty_kind(&mut c, ty) == 32
+                                    || ty_kind(&mut c, ty) == 38)
                                 && (comparable_sequences(&mut c, ty, rty) != 0) {
                                 // Structural equality of records (field by field) and of vectors and
                                 // slices (length, then element by element).
@@ -103196,6 +104298,8 @@ pub fn main() -> u64 {
         dr_pass: 0,
         dr_tail: []u8(),
         dr_errors: []DrError(),
+        dr_custom_pending: [][]u8(),
+        dr_custom_checks: []DrCustomCheck(),
         dr_trace: 0,
         lv_file: 0,
         lv_toks: 0,
@@ -104675,6 +105779,7 @@ pub fn main() -> u64 {
         if pass == 1 {
             default_methods(&mut c, 2);
             c.headers_complete = 1;
+            c.impls_known = 1;
             check_interfaces(&mut c);
             validate_type_constraints(&mut c);
             if c.iface_verify != 0 {

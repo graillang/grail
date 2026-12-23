@@ -650,6 +650,13 @@ Write `$derive(...)` once immediately before a `struct` or `enum`:
 | `Debug` | `impl debug::Debug` + inherent `show` | Used by `f"{x}"` / `println(f"{x}")`. Auto-loads `debug`. |
 | `Error` | `impl errs::Error` | No import needed. `message()` returns an owned string from `show()` if present, otherwise the type name or `Type::Variant`. |
 | `Default` | `impl default::Default` + inherent `default()` | Structs only. Uses declared field defaults, then each field type's `Default` for fields without one (§2); refused on enums. |
+| `MyIface` / `mod::MyIface` | `impl MyIface for T {}` | Any visible interface whose methods all have default bodies (and no required associated types or constants). Refused if any method lacks a default body. |
+
+Built-in containers (`Option`, `Result`, tuples, slices `&[T]`, vectors `[]T`, fixed arrays `[N]T`,
+`Box<T>`, `rc::Rc<T>`, `rc::Arc<T>`, and `hashmap::Map<K, V>`) format in `f"{x}"`, compare (`==`/`!=`),
+order (`<`/`<=`/`>`/`>=`), hash, and clone when their element types do, and `$derive(...)` works
+through them automatically. Deliberate refusals: `Ord` and `Hash` refuse `hashmap::Map<K, V>` (maps
+are unordered), and `Hash` refuses `f32`/`f64` (wrap with `hash::CanonicalF64` / `hash::CanonicalF32`).
 
 ```grl
 interface Shape {
@@ -1127,7 +1134,7 @@ budget (E6210).
 | `@(expr)` / `@call(...)` | Expression / `static` init | Evaluates an expression or direct call at compile time: `@(PAGE * 2)`, `@scale<3>(4)`, `static T: []u64 = @build();`. |
 | `@if cond { ... } else { ... }` | Top-level or statement | Conditional compilation; the untaken branch is skipped without type-checking. Supports `target.os` (`.linux`, `.windows`, `.macos`), `target.arch` (`.x86_64`, `.aarch64`, `.riscv64`), `target.pointer_bits`, constants, and value parameters. |
 | `@assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
-| `@for f in fields(T) { ... }` | Statement (inside fn) | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, and `x.@f` projects the typed field. |
+| `@for f in fields(T) { ... }` | Statement or struct literal | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, `f.type` its concrete type in type position, and `x.@f` projects the typed field. Inside `Self { ... }` or `T { ... }`, `@for f in fields(Self) { @f: expr }` constructs every field in order (dropping already-built fields automatically on early `?`). |
 | `@for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
 | `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.to_vec()` for an owned `[]u8`). |
 | `size_of<T>()`, `align_of<T>()`, `offset_of<T>(field)` | Expression | Target layout queries returning `u64`. |
