@@ -515,15 +515,11 @@ system library.
 - The Grail-written compiler is authoritative. Only generated assembly bootstraps are retained;
   the duplicate Rust seed and unchecked C compiler have been removed.
 
-## Not implemented yet
-
-- Indexed map assignment currently updates a named map or a field path only; a temporary receiver or
-  a nested target such as `nested["a"]["b"] = 1` is rejected.
-- Map iteration currently borrows the map, so `for key, value in map` over an owned map is refused:
-  write `&map` (or `&mut map` to update values).
-
-Final tail expressions without `;` return values from functions, blocks, `if` expressions, and
-`match` arms (and closures may capture structs or enums holding borrows directly).
+- Final tail expressions without `;` return values from functions, blocks, `if` expressions, and
+  `match` arms, and closures may capture structs or enums holding borrows directly.
+- Indexed map assignment updates named maps, field paths, and nested maps such as
+  `nested["a"]["b"] = 1`, and `for key, value in map` consumes a map by value (while `&map` and
+  `&mut map` borrow it).
 
 ## Where to go next
 
