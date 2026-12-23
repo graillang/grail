@@ -318,13 +318,14 @@ fn main() {
 ### Module-Level Bindings (`const`, `static`)
 
 - `const NAME: T = expr;` — typed compile-time constant (scalars, `bool`, `char`, floats, `&str`, `&[u8]`, `string`,
-  plain compile-time aggregates, or compile-time calls such as `const N: u64 = sum_to(10);`).
-  Order-independent across declarations and modules; value is substituted at each use.
+  plain compile-time arrays `[N]T`, structs, vectors `[]T`, or compile-time calls such as `const N: u64 = sum_to(10);`
+  and `const ARR: [3]u64 = make_arr();`). Order-independent at module level and also allowed inside function blocks.
   (Module-level inferred `NAME := expr;` was removed in 0.9.0.)
 - `static NAME: T = expr;` — one immutable read-only object at a single address (`static mut` does
-  not exist; use `Mutex<T>` or `Atomic<T>` for shared mutable state). Cannot be generic and cannot
-  hold borrows. Supports integers, scalar floats (`f32`/`f64`), `bool`, `string`, `distinct` scalars, vectors
-  (`[]u64[1, 2, 3]`), structs, and compile-time calls (`static TABLE: []u64 = @build();`).
+  not exist; use `Mutex<T>` or `Atomic<T>` for shared mutable state). Module-level only, cannot be generic, and cannot
+  hold borrows. Supports integers, floats (`f32`/`f64`), `bool`, `char`, `string`, `distinct` scalars, fixed arrays
+  (`[N]T`, including nested arrays and float arrays), structs (including float and array fields), vectors
+  (`[]u64[1, 2, 3]`, `[]f64[...]`, `[]P[...]`), and compile-time calls (`static TABLE: []u64 = build();` or `@build()`).
 
 ### Place Expressions and Projections
 
@@ -554,8 +555,11 @@ fn main() {
   arguments evaluate left-to-right, followed by omitted defaults in parameter order, contributing
   their effects and cleanup obligations to the call. Public parameter names and defaults are part of
   the module contract (flagged as breaking by `grail iface diff`).
-- **Local functions:** A `fn` declared inside a function body is a named closure: it may capture
-  outer bindings and call itself recursively (with an explicit return type).
+- **Local declarations:** A function or block body may declare block-scoped `const`, `type`, `struct`, `enum`
+  (with `$copy`, `$linear`, `$packed`, `$align`, `$c`, `$derive`, and typed enum representations), and local `fn`
+  items. A non-generic local `fn` is a named closure that may capture outer bindings and call itself recursively
+  (with an explicit return type). A generic local `fn name<...>(...)` (optionally with effect attributes such as
+  `$no_alloc`) is a local monomorphized template scoped to its enclosing block (it cannot carry a capture list).
 - **Inherent methods and S15 built-in resolution:** `impl MyType { pub fn method(&self) -> u64 { ... } }`. Receivers are
   `self`, `&self`, `&mut self`, `&a self`, or `&a mut self`. Only the standard library may write
   inherent `impl` blocks for built-in types; user code adds methods to built-in types through an

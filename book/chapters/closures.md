@@ -28,7 +28,9 @@ is refused with a help line that shows where it goes.
 
 A local function that calls itself may not write what it captured: each call would write the one
 environment the calls still running are using. Pass what it changes as a parameter instead. A local
-function has no type or lifetime parameters; a generic one is declared at the top level.
+function with type or lifetime parameters (`fn id<T>(x: T) -> T { x }`) is allowed too: it is scoped
+to its enclosing block (alongside local `const`, `type`, `struct`, and `enum` declarations) and,
+like a top-level generic function, does not capture outer locals.
 
 Top-level functions stay what they were: they capture nothing, and their signatures are written out
 in full, because they are the module's interface (and what the build cache compares).

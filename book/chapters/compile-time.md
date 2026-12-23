@@ -24,13 +24,13 @@ runs" is `@` (`@if`, `@for`, `@f(...)`).
   branch is skipped without being type-checked, so it may name functions that exist only on another
   platform. The same selection applies inside a compile-time call, before checking reachable effects.
   At module level it chooses declarations; inside a function, statements.
-- `comptime <expr>` folds one operand: `@(PAGE * 2)`.
-- `static TABLE: []u64 = @build();` runs `build` while compiling and keeps its result as one
-  read-only object the program borrows (see *Module values* in the modules chapter).
-- A record static may be written out: `static ORIGIN: P = P { x: 1, y: 2 };`, `static PTS: []P =
-  []P[P { x: 5, y: 6 }];`, its fields constant expressions (other constants included). It is computed
-  while compiling as an `@...` compile-time expression is. A record is a `static`, not a `const`: a constant is pasted into
-  each use, and the refusal says which to write.
+- `@(expr)` folds one operand at compile time: `@(PAGE * 2)`.
+- `const` and `static` both accept compile-time scalars, floats (`f32`/`f64`), `bool`, `char`, fixed arrays
+  (`[N]T`), structs, vectors (`[]T`), and direct compile-time calls (`const ARR: [3]u64 = make_arr();`,
+  `static TABLE: []u64 = build();` or `@build()`). A `const` is substituted at each use (and may also be
+  declared inside a function block); a `static` is baked once into read-only data at a single address
+  (see *Module values* in the modules chapter). Types with heap-allocated fields or runtime-only state
+  (such as `Mutex<T>`) cannot be baked as `const` or `static`.
 
 Constant expressions use literals, other constants, integer limits (`u32::MAX`), `size_of`, `align_of`, `target.os`,
 `target.arch` and `target.pointer_bits`, with the usual operators; arithmetic is checked, so an

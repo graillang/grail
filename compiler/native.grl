@@ -712,6 +712,11 @@ struct SomeCacheEntry {
     concrete: u64,
     opaque: u64
 }
+struct LocalItem {
+    kind: u64,
+    name: []u8,
+    module: []u8,
+}
 struct C {
     src: []u8,
     // The loaded file's tokens. Each knows where it starts (line, col), worked out once by the
@@ -1391,6 +1396,15 @@ struct C {
     // and the name itself when the body calls it (a recursive local function).
     local_fn: u64,
     local_self: []u8,
+    local_items: []LocalItem,
+    local_item_seq: u64,
+    local_item_mod: []u8,
+    local_scope_mod: []u8,
+    func_local_ids: []u64,
+    func_local_scopes: [][]LocalItem,
+    loop_unbonded_allow: u64,
+    loop_unbonded_hit: u64,
+    loop_fake_loans: []u64,
     sink: u64,
     sink_hint: u64,
     sink_hint_at: u64,
@@ -11064,7 +11078,16 @@ fn capture_authority(c: &mut C, place: u64) {
 // their types no longer name them (e.g. a boxed callback). A plain sibling does not.
 fn projected_source(c: &mut C, parent: u64, slot: u64, ty: u64) {
     if contains_borrow(&mut c, ty, 0) || may_hide_borrow(&mut c, ty) {
-        transfer_bonds(&mut c, parent, place_of(&mut c, slot));
+        dst := place_of(&mut c, slot);
+        before := c.bonds.len();
+        transfer_bonds(&mut c, parent, dst);
+        if (c.bonds.len() == before) && (dst != 0) && !has_bonds(&mut c, dst) && (c.loop_unbonded_allow != 0) && (parent != 0) && !has_bonds(&mut c, parent) {
+            c.loop_unbonded_hit = 1;
+            src := external_place(&mut c, STATIC_REGION, 0);
+            ln := lend(&mut c, src, ty_mode(&mut c, ty));
+            c.loop_fake_loans.push(ln);
+            bond_kind(&mut c, dst, ln, 1);
+        }
     }
     stored_source(&mut c, slot, ty);
     return;
@@ -12431,7 +12454,48 @@ fn position_text(c: &mut C, at: u64) -> []u8 {
     push_bytes(&mut out, decimal_bytes(col));
     return out;
 }
+fn copy_local_items(xs: &[LocalItem]) -> []LocalItem {
+    mut out := []LocalItem();
+    for i in xs.len() {
+        out.push(LocalItem { kind: xs[i].kind, name: xs[i].name.clone(), module: xs[i].module.clone() });
+    }
+    return out;
+}
+fn decl_module(c: &mut C) -> []u8 {
+    if c.local_item_mod.len() != 0 {
+        return c.local_item_mod.clone();
+    }
+    return module_copy(&mut c);
+}
+fn local_scope_module(c: &mut C) -> []u8 {
+    if c.local_scope_mod.len() == 0 {
+        c.local_item_seq += 1;
+        c.local_scope_mod = private_module(".local_", c.local_item_seq);
+    }
+    return c.local_scope_mod.clone();
+}
+fn local_item_lookup(c: &C, kind: u64, n: &[u8]) -> []u8 {
+    mut i := c.local_items.len();
+    while i != 0 {
+        i -= 1;
+        if (c.local_items[i].kind == kind) && same(c.local_items[i].name, n) {
+            return c.local_items[i].module.clone();
+        }
+    }
+    return []u8();
+}
 fn find_constant_direct(c: &mut C, m: &[u8], n: &[u8]) -> u64 {
+    if (c.local_items.len() != 0) && same(m, c.module) {
+        lm := local_item_lookup(&c, 1, n);
+        if lm.len() != 0 {
+            for i in c.constants.len() {
+                k := &c.constants[i];
+                if same(k.module, lm) && same(k.name, n) {
+                    return i + 1;
+                }
+            }
+        }
+    }
     for i in c.constants.len() {
         k := &c.constants[i];
         if same(k.module, m) && same(k.name, n) {
@@ -26508,6 +26572,17 @@ fn require_store_type(c: &mut C, actual: u64, expected: u64, raw_write: bool) {
 }
 // Type alias index + 1, or 0 (direct in `m` only, no visibility check).
 fn find_alias_direct(c: &mut C, m: &[u8], n: &[u8]) -> u64 {
+    if (c.local_items.len() != 0) && same(m, c.module) {
+        lm := local_item_lookup(&c, 2, n);
+        if lm.len() != 0 {
+            for i in c.aliases.len() {
+                a := &c.aliases[i];
+                if same(a.module, lm) && same(a.name, n) {
+                    return i + 1;
+                }
+            }
+        }
+    }
     for i in c.aliases.len() {
         a := &c.aliases[i];
         if same(a.module, m) && same(a.name, n) {
@@ -26539,6 +26614,12 @@ fn find_alias(c: &mut C, m: &[u8], n: &[u8]) -> u64 {
 }
 // Declaration index + 1, or 0.
 fn find_decl_internal(c: &mut C, m: &[u8], n: &[u8]) -> u64 {
+    if (c.local_items.len() != 0) && same(m, c.module) {
+        lm := local_item_lookup(&c, 3, n);
+        if lm.len() != 0 {
+            return find_decl_internal(&mut c, lm, n);
+        }
+    }
     decl_index_sync(&mut c);
     if c.decl_slots.len() != 0 {
         key := name_key(m, n);
@@ -26805,6 +26886,12 @@ fn find_decl(c: &mut C, m: &[u8], n: &[u8]) -> u64 {
     return 0;
 }
 fn find_func_direct(c: &mut C, m: &[u8], n: &[u8]) -> u64 {
+    if (c.local_items.len() != 0) && same(m, c.module) {
+        lm := local_item_lookup(&c, 4, n);
+        if lm.len() != 0 {
+            return find_func_direct(&mut c, lm, n);
+        }
+    }
     mut found := 0;
     func_index_sync(&mut c);
     if c.func_slots.len() != 0 {
@@ -27423,7 +27510,7 @@ fn require_visible_level(c: &mut C, home: &[u8], name: &[u8], level: u64) {
     if (c.vis_off != 0) || (level == 1) {
         return;
     }
-    if same(c.module, home) || same(c.module, "runtime") || same(home, "runtime") {
+    if same(c.module, home) || same(c.module, "runtime") || same(home, "runtime") || ((home.len() != 0) && (home[0] == 46)) {
         return;
     }
     here := module_copy(&mut c);
@@ -28263,6 +28350,9 @@ fn bracket_separator(c: &mut C, p: u64) -> u64 {
 // legacy `[T; N]` spells. `N` is a positive integer constant or a value parameter (`fn f<const n: u64>(a:
 // &[n]f32)`). The element is one type without a `[]` suffix: `[4]f32[]` is refused rather than read
 // one way, and `([4]f32)[]` / `[4](f32[])` say which is meant.
+fn array_type(c: &mut C, elem: u64, n: u64) -> u64 {
+    return intern_args(&mut c, 32, elem, n, []u64(), []u64());
+}
 fn fixed_array_type(c: &mut C) -> u64 {
     expect(&mut c, "[");
     mut lenty := type_level_const_expr(&mut c, 0, 0, false);
@@ -29379,6 +29469,10 @@ fn symbol_unit(c: &mut C, m: &[u8]) -> []u8 {
             out.push(36);
             mut key := []u8();
             type_key(&mut c, &mut key, ty);
+            for ai in c.implementations[n - 2].args.len() {
+                key.push(44);
+                type_key(&mut c, &mut key, c.implementations[n - 2].args[ai]);
+            }
             digest := iface_digest(&key);
             for i in 16 {
                 out.push(digest[i]);
@@ -29455,7 +29549,7 @@ fn alias_declaration(c: &mut C, pass: u64) {
     at_name := c.pos;
     name := ident(&mut c);
     declared := position_text(&mut c, at_name);
-    module := module_copy(&mut c);
+    module := decl_module(&mut c);
     expect(&mut c, "=");
     if pass == 1 {
         skip_alias_type(&mut c);
@@ -29963,7 +30057,7 @@ fn decl(c: &mut C, pass: u64) {
     if dep != 0 {
         c.in_deprecated = 1;
         if pass == 1 {
-            m_dep := module_copy(&mut c);
+            m_dep := decl_module(&mut c);
             record_deprecated(&mut c, 2, m_dep, m_dep, name, dep_note);
         }
     }
@@ -29984,21 +30078,21 @@ fn decl(c: &mut C, pass: u64) {
             if derive_bits != 0 {
                 // Every implementation in the build is known by the last pass, which is where a derive
                 // is checked: a field whose type cannot do what the derive needs names itself.
-                here := module_copy(&mut c);
+                here := decl_module(&mut c);
                 found := find_decl(&mut c, here, name);
                 if found != 0 {
                     dr_check(&mut c, found - 1, derive_bits);
                 }
             }
             if is_copy != 0 {
-                here2 := module_copy(&mut c);
+                here2 := decl_module(&mut c);
                 found2 := find_decl(&mut c, here2, name);
                 if found2 != 0 {
                     copy_attr_check(&mut c, found2 - 1);
                 }
             }
             if is_packed != 0 {
-                here3 := module_copy(&mut c);
+                here3 := decl_module(&mut c);
                 found3 := find_decl(&mut c, here3, name);
                 if found3 != 0 {
                     packed_attr_check(&mut c, found3 - 1);
@@ -30006,7 +30100,7 @@ fn decl(c: &mut C, pass: u64) {
             }
         }
         if pass == 1 {
-            m := module_copy(&mut c);
+            m := decl_module(&mut c);
             mut kind := copy_bytes("struct");
             if is_enum != 0 {
                 kind = copy_bytes("enum");
@@ -30050,7 +30144,7 @@ fn decl(c: &mut C, pass: u64) {
         eat(&mut c, ";");
         return;
     }
-    m := module_copy(&mut c);
+    m := decl_module(&mut c);
     d := find_decl(&mut c, m, name);
     mut pending := []Field();
     // Where each field was declared, so a duplicate can label the first one. Enums share this loop:
@@ -34814,6 +34908,15 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         narrowed: []u64(),
         local_fn: s.local_fn,
         local_self: []u8(),
+        local_items: []LocalItem(),
+        local_item_seq: 0,
+        local_item_mod: []u8(),
+        local_scope_mod: []u8(),
+        func_local_ids: []u64(),
+        func_local_scopes: [][]LocalItem(),
+        loop_unbonded_allow: 0,
+        loop_unbonded_hit: 0,
+        loop_fake_loans: []u64(),
         sink: s.sink,
         sink_hint: s.sink_hint,
         sink_hint_at: s.sink_hint_at,
@@ -36425,9 +36528,9 @@ fn func(c: &mut C, pass: u64, public: u64) {
         // Position + 1, so 0 still means "not in a body".
         c.body_pos = position + 1;
     }
-    mut m := module_copy(&mut c);
+    mut m := decl_module(&mut c);
     // A specialisation is requested by the module whose body instantiates the template.
-    mut asker := m.clone();
+    mut asker := module_copy(&mut c);
     if c.current_spec != 0 {
         // A specialisation the replayed body instantiates in turn is asked for by the same module
         // that asked for this one, and is emitted into its part (B1 stage 4).
@@ -40511,12 +40614,12 @@ fn ct_fail_overflow(c: &mut C, bits: u64, signed: u64) {
 fn ct_checked_mul(c: &mut C, a: u64, b: u64, bits: u64, signed: u64) -> u64 {
     if signed == 0 {
         if (a != 0) && (b > 18446744073709551615 / a) {
-            if c.ct_dead != 0 { return 0; }
+            if (c.ct_dead != 0) || (c.ct_unbound != 0) { return 0; }
             ct_fail_overflow(&mut c, bits, 0);
         }
         r := a * b;
         if !ct_fits_width(r, bits, 0) {
-            if c.ct_dead != 0 { return 0; }
+            if (c.ct_dead != 0) || (c.ct_unbound != 0) { return 0; }
             ct_fail_overflow(&mut c, bits, 0);
         }
         return r;
@@ -40526,18 +40629,18 @@ fn ct_checked_mul(c: &mut C, a: u64, b: u64, bits: u64, signed: u64) -> u64 {
     ma := if sa { 0.wrap_sub(a) } else { a };
     mb := if sb { 0.wrap_sub(b) } else { b };
     if (ma != 0) && (mb > 9223372036854775808 / ma) {
-        if c.ct_dead != 0 { return 0; }
+        if (c.ct_dead != 0) || (c.ct_unbound != 0) { return 0; }
         ct_fail_overflow(&mut c, bits, 1);
     }
     m := ma * mb;
     neg := sa != sb;
     if (m > 9223372036854775808) || ((m == 9223372036854775808) && !neg) {
-        if c.ct_dead != 0 { return 0; }
+        if (c.ct_dead != 0) || (c.ct_unbound != 0) { return 0; }
         ct_fail_overflow(&mut c, bits, 1);
     }
     out := if neg { 0.wrap_sub(m) } else { m };
     if !ct_fits_width(out, bits, 1) {
-        if c.ct_dead != 0 { return 0; }
+        if (c.ct_dead != 0) || (c.ct_unbound != 0) { return 0; }
         ct_fail_overflow(&mut c, bits, 1);
     }
     return out;
@@ -40600,13 +40703,13 @@ fn ct_int_op(c: &mut C, k: u64, left: CVal, right: CVal) -> CVal {
     if is_shift {
         a_sh := if signed != 0 { ct_signed_word(&mut c, a_raw, lt) } else { a_raw };
         if ct_signed(&mut c, rt) && ((b_raw >> 63) != 0) {
-            if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+            if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
             mut msg := copy_bytes("compile-time shift amount must be below ");
             decimal(&mut msg, bits);
             fail(&mut c, msg);
         }
         if b_raw >= bits {
-            if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+            if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
             mut msg := copy_bytes("compile-time shift amount must be below ");
             decimal(&mut msg, bits);
             fail(&mut c, msg);
@@ -40626,11 +40729,11 @@ fn ct_int_op(c: &mut C, k: u64, left: CVal, right: CVal) -> CVal {
     if signed != 0 {
         a = ct_signed_word(&mut c, a_raw, lt);
         b = ct_signed_word(&mut c, b_raw, rt);
-        if (!ct_fits_width(a, bits, 1) || !ct_fits_width(b, bits, 1)) && (c.ct_dead == 0) {
+        if (!ct_fits_width(a, bits, 1) || !ct_fits_width(b, bits, 1)) && (c.ct_dead == 0) && (c.ct_unbound == 0) {
             ct_fail_overflow(&mut c, bits, 1);
         }
     } else if bits < 64 {
-        if (!ct_fits_width(a, bits, 0) || !ct_fits_width(b, bits, 0)) && (c.ct_dead == 0) {
+        if (!ct_fits_width(a, bits, 0) || !ct_fits_width(b, bits, 0)) && (c.ct_dead == 0) && (c.ct_unbound == 0) {
             ct_fail_overflow(&mut c, bits, 0);
         }
     }
@@ -40649,14 +40752,14 @@ fn ct_int_op(c: &mut C, k: u64, left: CVal, right: CVal) -> CVal {
             sb := (b >> 63) != 0;
             out := a.wrap_add(b);
             if ((sa == sb) && (((out >> 63) != 0) != sa)) || !ct_fits_width(out, bits, 1) {
-                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
                 ct_fail_overflow(&mut c, bits, 1);
             }
             return ct_mk(out, res_ty, res_lit);
         }
         out := a.wrap_add(b);
         if (out < a) || !ct_fits_width(out, bits, 0) {
-            if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+            if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
             ct_fail_overflow(&mut c, bits, 0);
         }
         return ct_mk(out, res_ty, res_lit);
@@ -40667,13 +40770,13 @@ fn ct_int_op(c: &mut C, k: u64, left: CVal, right: CVal) -> CVal {
             sb := (b >> 63) != 0;
             out := a.wrap_sub(b);
             if ((sa != sb) && (((out >> 63) != 0) != sa)) || !ct_fits_width(out, bits, 1) {
-                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
                 ct_fail_overflow(&mut c, bits, 1);
             }
             return ct_mk(out, res_ty, res_lit);
         }
         if b > a {
-            if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+            if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
             fail(&mut c, "compile-time integer underflow: constants are unsigned");
         }
         return ct_mk(a - b, res_ty, res_lit);
@@ -40688,7 +40791,7 @@ fn ct_int_op(c: &mut C, k: u64, left: CVal, right: CVal) -> CVal {
             ma := if sa { 0.wrap_sub(a) } else { a };
             mb := if sb { 0.wrap_sub(b) } else { b };
             if mb == 0 {
-                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
                 fail(&mut c, "compile-time division by zero");
             }
             mut m: u64 = 0;
@@ -40701,18 +40804,18 @@ fn ct_int_op(c: &mut C, k: u64, left: CVal, right: CVal) -> CVal {
                 neg = sa;
             }
             if (m > 9223372036854775808) || ((m == 9223372036854775808) && !neg) {
-                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
                 ct_fail_overflow(&mut c, bits, 1);
             }
             out := if neg { 0.wrap_sub(m) } else { m };
             if (k == 47) && !ct_fits_width(out, bits, 1) {
-                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
                 ct_fail_overflow(&mut c, bits, 1);
             }
             return ct_mk(out, res_ty, res_lit);
         }
         if b == 0 {
-            if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+            if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
             fail(&mut c, "compile-time division by zero");
         }
         if k == 47 {
@@ -40723,11 +40826,11 @@ fn ct_int_op(c: &mut C, k: u64, left: CVal, right: CVal) -> CVal {
     if k == 267 {
         if signed != 0 {
             if (b >> 63) != 0 {
-                if c.ct_dead != 0 { return ct_mk(0, res_ty, res_lit); }
+                if (c.ct_dead != 0) || (c.ct_unbound != 0) { return ct_mk(0, res_ty, res_lit); }
                 fail(&mut c, "compile-time exponent cannot be negative");
             }
         }
-        if c.ct_dead != 0 {
+        if (c.ct_dead != 0) || (c.ct_unbound != 0) {
             return ct_mk(0, res_ty, res_lit);
         }
         // Checked exponentiation by squaring (matches `rt_pow` and `rt_int(267, ...)`).
@@ -40985,6 +41088,45 @@ fn ct_operand(c: &mut C) -> CVal {
             if !is(&mut c, "]") { expect(&mut c, ","); }
         }
         return ct_object(&mut c, vty, data);
+    }
+    if (k == 91) && (c.ct.active != 0) {
+        advance(&mut c);
+        mut data := []CVal();
+        if eat(&mut c, "]") {
+            return ct_object(&mut c, array_type(&mut c, 0, 0), data);
+        }
+        first := ct_expr(&mut c, 0);
+        if eat(&mut c, ";") {
+            cnt := ct_expr(&mut c, 0);
+            expect(&mut c, "]");
+            ety := first.ty;
+            for _ in cnt.value {
+                ct_charge(&mut c, 8);
+                data.push(first);
+            }
+            return ct_object(&mut c, array_type(&mut c, ety, data.len()), data);
+        }
+        mut raw := []CVal[first];
+        mut ety := if first.lit == 0 { first.ty } else { NO_TYPE };
+        while !eat(&mut c, "]") {
+            expect(&mut c, ",");
+            if eat(&mut c, "]") {
+                break;
+            }
+            ct_charge(&mut c, 16);
+            el := ct_expr(&mut c, 0);
+            if (ety == NO_TYPE) && (el.lit == 0) {
+                ety = el.ty;
+            }
+            raw.push(el);
+        }
+        if ety == NO_TYPE {
+            ety = first.ty;
+        }
+        for i in raw.len() {
+            data.push(ct_typed(&mut c, raw[i], ety));
+        }
+        return ct_object(&mut c, array_type(&mut c, ety, data.len()), data);
     }
     if (k == 1) && (c.ct.active != 0) {
         name := tok_text(&mut c, here);
@@ -41254,7 +41396,7 @@ fn ct_operand(c: &mut C) -> CVal {
             result := ct_call(&mut c);
             ct_close(&mut c);
             if (c.ct.active == 0) && !integer(&mut c, result.ty) && !is_bool(&mut c, result.ty) && !is_float(&mut c, result.ty) {
-                fail(&mut c, "bind a string or a table with `const NAME: T = f();` or `static NAME: T = @f();`");
+                fail(&mut c, "bind a string, array, record, or vector with `const NAME: T = f();` or `static NAME: T = f();`");
             }
             return result;
         }
@@ -41283,6 +41425,12 @@ fn ct_operand(c: &mut C) -> CVal {
         if re_ct.found != 0 {
             module = re_ct.module;
             name = re_ct.name;
+        }
+        if (c.local_items.len() != 0) && same(module, c.module) {
+            lm := local_item_lookup(&c, 1, name);
+            if lm.len() != 0 {
+                module = lm;
+            }
         }
         resolve_pending_named(&mut c, module, name);
         for i in c.constants.len() {
@@ -41921,7 +42069,8 @@ fn resolve_pending(c: &mut C, i: u64) {
     }
     file := c.constants[i].file;
     pos := c.constants[i].value;
-    saved := ct_enter(&mut c, file, pos, m);
+    enter_mod := if starts_with(m, ".local_") { module_copy(&mut c) } else { m };
+    saved := ct_enter(&mut c, file, pos, enter_mod);
     c.constants[i].value = 0;
     root := ct_root(&mut c, n);
     c.ct.roots.push(root);
@@ -41929,7 +42078,41 @@ fn resolve_pending(c: &mut C, i: u64) {
     // whether it is evaluated there, alone, or in the module that defines it.
     outer_fuel := c.ct.fuel;
     outer_active := types::replace(&mut c.ct.active, 0);
-    r := ct_freeze(&mut c, c.constants[i].want_ty);
+    want_ty := c.constants[i].want_ty;
+    if (want_ty != NO_TYPE) && ct_is_const_aggregate(&mut c, want_ty) {
+        if !ct_aggregate_allowed(&mut c, want_ty, 0) {
+            mut msg := copy_bytes("this aggregate type cannot be a `const` (use `static ");
+            push_bytes(&mut msg, n);
+            push_bytes(&mut msg, ": ");
+            push_bytes(&mut msg, source_type_name(&mut c, want_ty));
+            push_bytes(&mut msg, " = ...;`)");
+            fail(&mut c, msg);
+        }
+        ct_open(&mut c);
+        if is(&mut c, "@") {
+            advance(&mut c);
+        }
+        cv := ct_typed(&mut c, ct_expr(&mut c, 0), want_ty);
+        words := record_words(&mut c, base_type(&mut c, want_ty));
+        mut packed := []u8();
+        for _ in words * 8 {
+            packed.push(0);
+        }
+        ct_pack_cval_into(&mut c, cv, want_ty, &mut packed, 0, false);
+        ct_close(&mut c);
+        c.ct.active = outer_active;
+        c.ct.fuel = outer_fuel;
+        c.ct.roots.pop() ?? panic("c.ct.roots is not empty");
+        ct_leave(&mut c, saved);
+        c.constants[i].ty = want_ty;
+        c.constants[i].value = words;
+        c.constants[i].text = packed;
+        return;
+    }
+    if is(&mut c, "@") {
+        advance(&mut c);
+    }
+    r := ct_freeze(&mut c, want_ty);
     c.ct.active = outer_active;
     c.ct.fuel = outer_fuel;
     c.ct.roots.pop() ?? panic("c.ct.roots is not empty");
@@ -41937,9 +42120,11 @@ fn resolve_pending(c: &mut C, i: u64) {
     if static_structured(&mut c, r.ty) {
         mut msg := copy_bytes("`");
         push_bytes(&mut msg, n);
-        push_bytes(&mut msg, "` would be a record or a table of them, which a constant cannot hold: a constant is pasted into every use, a static is one object - write `static ");
+        push_bytes(&mut msg, "` holds heap-allocated elements, which a `const` cannot paste inline: write `static ");
         push_bytes(&mut msg, n);
-        push_bytes(&mut msg, ": T = comptime ");
+        push_bytes(&mut msg, ": ");
+        push_bytes(&mut msg, source_type_name(&mut c, r.ty));
+        push_bytes(&mut msg, " = ");
         push_bytes(&mut msg, text);
         push_bytes(&mut msg, ";`");
         fail(&mut c, msg);
@@ -41988,7 +42173,7 @@ fn ct_seq_elem(c: &mut C, ty: u64) -> u64 {
     }
     if (ty != 0) && (ty != 3) && (ty_kind(&mut c, ty) == 6) {
         elem := ty_arg(&mut c, ty);
-        if integer(&mut c, elem) && !is_bool(&mut c, elem) {
+        if integer(&mut c, elem) || is_float(&mut c, elem) || is_bool(&mut c, elem) || is_char(&mut c, elem) {
             return elem;
         }
     }
@@ -42300,6 +42485,35 @@ fn ct_typed(c: &mut C, v: CVal, ty: u64) -> CVal {
         ct_value_fits(&mut c, v, ty, site);
         return ct_val(word, ty);
     }
+    if is_float(&mut c, ty) && is_float(&mut c, v.ty) {
+        mut bits := v.value;
+        if is_f32(&mut c, ty) {
+            bits = f32_bits_to_f64_bits(f64_bits_to_f32_bits(bits));
+        }
+        return ct_val(bits, ty);
+    }
+    if is_array(&mut c, ty) && is_array(&mut c, v.ty) {
+        alen := array_len(&mut c, ty);
+        if alen == c.ct.objects[v.value].len() {
+            elem := array_elem(&mut c, ty);
+            mut coerced := []CVal();
+            for i in alen {
+                el := c.ct.objects[v.value][i];
+                coerced.push(ct_typed(&mut c, el, elem));
+            }
+            return ct_object(&mut c, ty, coerced);
+        }
+    }
+    if ((ty == 2) || (ty_kind(&mut c, ty) == 6)) && (is_array(&mut c, v.ty) || (v.ty == 2) || (ty_kind(&mut c, v.ty) == 6)) {
+        elem := ct_element(&mut c, ty);
+        n := c.ct.objects[v.value].len();
+        mut coerced := []CVal();
+        for i in n {
+            el := c.ct.objects[v.value][i];
+            coerced.push(ct_typed(&mut c, el, elem));
+        }
+        return ct_object(&mut c, ty, coerced);
+    }
     ct_refuse(&mut c);
     return ct_val(0, 0);
 }
@@ -42592,6 +42806,7 @@ fn ct_block(c: &mut C, tail: bool) -> CVal {
 }
 fn ct_element(c: &mut C, ty: u64) -> u64 {
     if (ty == 2) || (ty == 3) { return int_type(&mut c, 8, 0); }
+    if is_array(&mut c, ty) { return array_elem(&mut c, ty); }
     if ty_kind(&mut c, ty) != 6 { ct_refuse(&mut c); }
     return ty_arg(&mut c, ty);
 }
@@ -42704,12 +42919,12 @@ fn ct_project(c: &mut C, initial: CVal) -> CVal {
 }
 fn ct_pack(c: &mut C, v: CVal, out: &mut []u8) {
     ct_charge(&mut c, 8);
-    if integer(&mut c, v.ty) || is_bool(&mut c, v.ty) {
+    if integer(&mut c, v.ty) || is_bool(&mut c, v.ty) || is_float(&mut c, v.ty) || is_char(&mut c, v.ty) {
         for b in 8 { out.push(((v.value >> (8 * b)) & 255).u8()); }
         return;
     }
     count := c.ct.objects[v.value].len();
-    if ty_kind(&mut c, v.ty) != 8 {
+    if (ty_kind(&mut c, v.ty) != 8) && !is_array(&mut c, v.ty) {
         for b in 8 { out.push(((count >> (8 * b)) & 255).u8()); }
     }
     for i in count {
@@ -42719,13 +42934,16 @@ fn ct_pack(c: &mut C, v: CVal, out: &mut []u8) {
     }
 }
 fn ct_unpack(c: &mut C, ty: u64, bytes: &[u8], at: &mut u64) -> CVal {
-    if integer(&mut c, ty) || is_bool(&mut c, ty) {
+    if integer(&mut c, ty) || is_bool(&mut c, ty) || is_float(&mut c, ty) || is_char(&mut c, ty) {
         return ct_val(static_read_num(bytes, &mut at), ty);
     }
     mut count := 0;
     mut elem := 0;
     if ty_kind(&mut c, ty) == 8 {
         count = c.decls[type_decl(&c, ty)].count;
+    } else if is_array(&mut c, ty) {
+        count = array_len(&mut c, ty);
+        elem = array_elem(&mut c, ty);
     } else {
         count = static_read_num(bytes, &mut at);
         elem = ct_element(&mut c, ty);
@@ -42771,7 +42989,7 @@ fn ct_freeze(c: &mut C, want: u64) -> CTRes {
     mut word := v.value;
     mut bytes := []u8();
     if !static_baked_type(&mut c, ty) {
-        fail(&mut c, "a compile-time call must give an integer, a bool, a string, bytes, a vector or a plain record of those (a value the program can hold as data)");
+        fail(&mut c, "a compile-time call must give a scalar, float, string, bytes, fixed array, vector, or plain record of those");
     }
     if static_structured(&mut c, ty) {
         ct_pack(&mut c, v, &mut bytes);
@@ -42780,8 +42998,12 @@ fn ct_freeze(c: &mut C, want: u64) -> CTRes {
         word = c.ct.objects[v.value].len();
         elem := ct_element(&mut c, ty);
         width := ffi_field_size(&mut c, elem);
+        is_f32_el := is_f32(&mut c, elem);
         for i in word {
-            x := c.ct.objects[v.value][i].value;
+            mut x := c.ct.objects[v.value][i].value;
+            if is_f32_el {
+                x = f64_bits_to_f32_bits(x);
+            }
             for b in width { bytes.push(((x >> (8 * b)) & 255).u8()); }
         }
     }
@@ -43322,6 +43544,12 @@ fn ct_read_le(buf: &[u8], off: u64, width: u64) -> u64 {
 fn ct_lookup_aggregate_const(c: &mut C, module: &[u8], name: &[u8]) -> u64 {
     mut mod_buf := copy_bytes(module);
     mut name_buf := copy_bytes(name);
+    if (c.local_items.len() != 0) && same(mod_buf, c.module) {
+        lm := local_item_lookup(&c, 1, name_buf);
+        if lm.len() != 0 {
+            mod_buf = lm;
+        }
+    }
     if find_constant_direct(&mut c, mod_buf, name_buf) == 0 {
         re := resolve_reexport(&mut c, mod_buf, name_buf);
         if re.found != 0 {
@@ -43335,6 +43563,48 @@ fn ct_lookup_aggregate_const(c: &mut C, module: &[u8], name: &[u8]) -> u64 {
         }
     }
     return 0;
+}
+fn ct_pack_cval_into(c: &mut C, v: CVal, ty: u64, buf: &mut []u8, off: u64, in_array: bool) {
+    t := base_type(&mut c, ty);
+    if is_array(&mut c, t) {
+        elem := array_elem(&mut c, t);
+        alen := array_len(&mut c, t);
+        stride := array_elem_bytes(&mut c, elem);
+        for i in alen {
+            el := c.ct.objects[v.value][i];
+            ct_pack_cval_into(&mut c, el, elem, buf, off + i * stride, true);
+        }
+        return;
+    }
+    if ty_kind(&mut c, t) == 8 {
+        d := ty_arg(&mut c, t);
+        count := c.decls[d].count;
+        for j in count {
+            fty := field_type(&mut c, t, j);
+            foff := field_offset(&mut c, t, j);
+            fv := c.ct.objects[v.value][j];
+            ct_pack_cval_into(&mut c, fv, fty, buf, off + foff, false);
+        }
+        return;
+    }
+    if is_float(&mut c, t) {
+        if is_f32(&mut c, t) {
+            ct_write_le(buf, off, f64_bits_to_f32_bits(v.value), 4);
+        } else {
+            ct_write_le(buf, off, v.value, 8);
+        }
+        return;
+    }
+    if is_bool(&mut c, t) {
+        ct_write_le(buf, off, v.value, 1);
+        return;
+    }
+    mut w := narrow_width(&mut c, t);
+    if in_array {
+        w = array_elem_bytes(&mut c, t);
+    }
+    ct_write_le(buf, off, v.value, w);
+    return;
 }
 fn ct_pack_into(c: &mut C, ty: u64, buf: &mut []u8, off: u64, in_array: bool) {
     t := base_type(&mut c, ty);
@@ -43615,22 +43885,33 @@ fn constant_declaration(c: &mut C, pass: u64) {
     ty := parse_type(&mut c);
     c.output_region = old_const_out;
     expect(&mut c, "=");
-    module := module_copy(&mut c);
+    module := decl_module(&mut c);
     refuse_duplicate_constant(&mut c, module, name, at_name);
-    if ct_call_ahead(&mut c) && (distinct_call_ahead(&mut c, c.pos) == 0) {
+    if ((kind(&mut c) == 64) || ct_call_ahead(&mut c)) && (distinct_call_ahead(&mut c, c.pos) == 0) {
+        call_at := c.pos;
+        if kind(&mut c) == 64 {
+            advance(&mut c);
+        }
         mut fn_tok := c.pos;
         if kind_at(&mut c, fn_tok + 1) == 260 {
             fn_tok += 2;
         }
         fn_name := tok_text(&mut c, fn_tok);
-        if (fn_name.len() != 0) && (97 <= fn_name[0]) && (fn_name[0] <= 122) {
-            call_at := c.pos;
+        if (fn_name.len() != 0) && (97 <= fn_name[0]) && (fn_name[0] <= 122) && ct_call_ahead(&mut c) {
             call_text := ct_take_call_text(&mut c);
             expect(&mut c, ";");
             constant_public := c.decl_public;
             c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name, public: constant_public, ty: CT_PENDING, want_ty: ty, value: call_at, text: call_text });
             return;
         }
+        c.pos = call_at;
+    }
+    if (ty != 3) && (ty != 0) && (ct_seq_elem(&mut c, ty) != NO_TYPE) && (kind(&mut c) == 91) {
+        r := ct_freeze(&mut c, ty);
+        expect(&mut c, ";");
+        constant_public := c.decl_public;
+        c.constants.push(Constant { module: module, name: name, declared_at: declared, file: c.file, at: at_name, public: constant_public, ty: r.ty, want_ty: NO_TYPE, value: r.value, text: r.text });
+        return;
     }
     if ct_is_const_aggregate(&mut c, ty) {
         if !ct_aggregate_allowed(&mut c, ty, 0) {
@@ -44086,6 +44367,12 @@ fn primitive_type_by_name(c: &mut C, name: &[u8]) -> u64 {
 fn constant_value(c: &mut C, module: &[u8], name: &[u8], start: u64) -> Val {
     mut mod_buf := copy_bytes(module);
     mut name_buf := copy_bytes(name);
+    if (c.local_items.len() != 0) && same(mod_buf, c.module) {
+        lm := local_item_lookup(&c, 1, name_buf);
+        if lm.len() != 0 {
+            mod_buf = lm;
+        }
+    }
     if find_constant_direct(&mut c, mod_buf, name_buf) == 0 {
         re := resolve_reexport(&mut c, mod_buf, name_buf);
         if re.found != 0 {
@@ -44295,13 +44582,14 @@ fn static_baked_type_at(c: &mut C, ty: u64, depth: u64) -> bool {
     if ty_kind(&mut c, ty) == 39 {
         return (depth == 0) && static_distinct_word(&mut c, ty);
     }
-    if is_float(&mut c, ty) {
-        // Scalar floats are baked (the scalar slice); a float inside a record or a vector is
-        // depth > 0 here and stays in the lazy tier for now.
-        return depth == 0;
+    if is_float(&mut c, ty) || is_char(&mut c, ty) {
+        return true;
     }
     if integer(&mut c, ty) || is_bool(&mut c, ty) || (ty == 3) || (ty == 2) {
         return true;
+    }
+    if is_array(&mut c, ty) {
+        return static_baked_type_at(&mut c, array_elem(&mut c, ty), depth + 1);
     }
     k := ty_kind(&mut c, ty);
     if k == 6 {
@@ -44372,12 +44660,58 @@ fn static_seq_object(c: &mut C, bytes: &[u8], n: u64) -> u64 {
 }
 // Emit one baked value of type `ty` read from the flat form at `at`, nested objects first. Answers
 // the word the parent stores: the value itself, or (with `is_label` set) the label of its object.
+fn static_bake_array_elems(c: &mut C, ty: u64, text: &[u8], at: &mut u64, words: &mut []u64, kinds: &mut []u64) {
+    elem := array_elem(&mut c, ty);
+    eb := base_type(&mut c, elem);
+    alen := array_len(&mut c, ty);
+    stride := array_elem_bytes(&mut c, elem);
+    for _ in alen {
+        if is_array(&mut c, eb) {
+            static_bake_array_elems(&mut c, eb, text, &mut at, words, kinds);
+        } else if (ty_kind(&mut c, eb) == 8) && framable(&mut c, eb) {
+            static_bake_fields(&mut c, eb, text, &mut at, words, kinds);
+        } else {
+            mut flag := 0;
+            w := static_bake(&mut c, elem, text, &mut at, &mut flag);
+            words.push(w);
+            if (stride < 8) && (flag == 0) {
+                kinds.push(2 * stride);
+            } else {
+                kinds.push(flag);
+            }
+        }
+    }
+    return;
+}
 fn static_bake(c: &mut C, ty: u64, text: &[u8], at: &mut u64, is_label: &mut u64) -> u64 {
-    if integer(&mut c, ty) || is_bool(&mut c, ty) {
+    if integer(&mut c, ty) || is_bool(&mut c, ty) || is_char(&mut c, ty) {
         is_label.* = 0;
         return static_read_num(text, &mut at);
     }
+    if is_float(&mut c, ty) {
+        is_label.* = 0;
+        w := static_read_num(text, &mut at);
+        if is_f32(&mut c, ty) {
+            return f64_bits_to_f32_bits(w);
+        }
+        return w;
+    }
     is_label.* = 1;
+    if is_array(&mut c, ty) {
+        mut words := []u64();
+        mut kinds := []u64();
+        static_bake_array_elems(&mut c, ty, text, &mut at, &mut words, &mut kinds);
+        arr := label(&mut c);
+        o(&mut c, ".p2align 4\n");
+        mark(&mut c, arr);
+        for j in words.len() {
+            static_item(&mut c, words[j], kinds[j]);
+        }
+        if words.len() == 0 {
+            o(&mut c, ".quad 0\n");
+        }
+        return arr;
+    }
     if ty == 3 {
         n := static_read_num(text, &mut at);
         mut bytes := []u8();
@@ -44396,9 +44730,13 @@ fn static_bake(c: &mut C, ty: u64, text: &[u8], at: &mut u64, is_label: &mut u64
         }
         n := static_read_num(text, &mut at);
         mut bytes := []u8();
-        if integer(&mut c, elem) || is_bool(&mut c, elem) {
+        if integer(&mut c, elem) || is_bool(&mut c, elem) || is_float(&mut c, elem) || is_char(&mut c, elem) {
             mut width := 8;
-            if integer(&mut c, elem) && !is_bool(&mut c, elem) {
+            if is_f32(&mut c, elem) || is_char(&mut c, elem) {
+                width = 4;
+            } else if is_bool(&mut c, elem) {
+                width = 1;
+            } else if integer(&mut c, elem) {
                 e := carray_elem_of(&mut c, elem);
                 if e[2] == 3 {
                     width = 1;
@@ -44411,9 +44749,12 @@ fn static_bake(c: &mut C, ty: u64, text: &[u8], at: &mut u64, is_label: &mut u64
                 }
             }
             for _ in n {
-                w := static_read_num(text, &mut at);
+                mut w := static_read_num(text, &mut at);
+                if is_f32(&mut c, elem) {
+                    w = f64_bits_to_f32_bits(w);
+                }
                 for b in width {
-                    bytes.push((w >> (8 * b)) & 255);
+                    bytes.push(((w >> (8 * b)) & 255).u8());
                 }
             }
             return static_seq_object(&mut c, &bytes, n);
@@ -44422,10 +44763,14 @@ fn static_bake(c: &mut C, ty: u64, text: &[u8], at: &mut u64, is_label: &mut u64
         // vector of plain records holds its elements' words inline instead (flat_bytes).
         mut words := []u64();
         mut kinds := []u64();
-        flat := (ty_kind(&mut c, base_type(&mut c, elem)) == 8) && framable(&mut c, elem);
+        eb := base_type(&mut c, elem);
+        flat := (ty_kind(&mut c, eb) == 8) && framable(&mut c, elem);
+        flat_arr := is_array(&mut c, eb);
         for _ in n {
-            if flat {
-                static_bake_fields(&mut c, base_type(&mut c, elem), text, &mut at, &mut words, &mut kinds);
+            if flat_arr {
+                static_bake_array_elems(&mut c, eb, text, &mut at, &mut words, &mut kinds);
+            } else if flat {
+                static_bake_fields(&mut c, eb, text, &mut at, &mut words, &mut kinds);
             } else {
                 mut flag := 0;
                 w := static_bake(&mut c, elem, text, &mut at, &mut flag);
@@ -44487,9 +44832,13 @@ fn static_bake_fields(c: &mut C, ty: u64, text: &[u8], at: &mut u64, words: &mut
         mut fw := []u64();
         mut fk := []u64();
         mut fsz := 0;
-        if inline_field(&mut c, ty, j) {
-            static_bake_fields(&mut c, base_type(&mut c, fty), text, &mut at, &mut fw, &mut fk);
-            fsz = value_bytes(&mut c, base_type(&mut c, fty));
+        fb := base_type(&mut c, fty);
+        if is_array(&mut c, fb) {
+            static_bake_array_elems(&mut c, fb, text, &mut at, &mut fw, &mut fk);
+            fsz = value_bytes(&mut c, fb);
+        } else if inline_field(&mut c, ty, j) {
+            static_bake_fields(&mut c, fb, text, &mut at, &mut fw, &mut fk);
+            fsz = value_bytes(&mut c, fb);
         } else {
             mut flag := 0;
             w := static_bake(&mut c, fty, text, &mut at, &mut flag);
@@ -44581,7 +44930,7 @@ fn static_refuse(c: &mut C, at: u64, msg: &[u8]) {
     c.pos = at;
     fail(&mut c, msg);
 }
-// What a static may hold (S3): no borrow, a shareable type, and - until the lazy tier exists - a
+// What a static may hold (S3): no borrow, a shareable type, and a compile-time-bakable type
 // type the baked tier can compute.
 fn static_type_rules(c: &mut C, ty: u64, at: u64) {
     shown := source_type_name(&mut c, ty);
@@ -44601,19 +44950,10 @@ fn static_type_rules(c: &mut C, ty: u64, at: u64) {
         cap_denial_text(&mut c, &mut msg);
         static_refuse(&mut c, at, msg);
     }
-    if (ty_kind(&mut c, ty) == 8) && !static_baked_type(&mut c, ty) {
-        d := ty_arg(&mut c, ty);
-        if (c.decls[d].is_enum != 0) || (c.decls[d].types != 0) {
-            mut msg := copy_bytes("a static of type `");
-            push_bytes(&mut msg, shown);
-            push_bytes(&mut msg, "` is not built yet: the baked tier holds integers, bools, scalar floats, strings, and vectors and plain (non-generic) records of those; an enum, a generic record, or a record or vector holding a float is not one of them yet");
-            static_refuse(&mut c, at, msg);
-        }
-    }
     if !static_baked_type(&mut c, ty) {
         mut msg := copy_bytes("a static of type `");
         push_bytes(&mut msg, shown);
-        push_bytes(&mut msg, "` needs code run while the program runs (the lazy tier), which is not built yet: a static is an integer, a bool, a float, a string, or a vector or plain record of integers, bools and strings, computed while compiling");
+        push_bytes(&mut msg, "` cannot be computed at compile time: static values hold compile-time scalars, floats, strings, fixed arrays, vectors, and plain records of those");
         static_refuse(&mut c, at, msg);
     }
     return;
@@ -44974,7 +45314,7 @@ fn static_resolve(c: &mut C, i: u64) {
             static_refuse(&mut c, init, msg);
         }
         text = r.text;
-    } else if static_structured(&mut c, ty) && ((k == 1) || ((k == 91) && (next_kind(&mut c) == 93))) && !ct_call_ahead(&mut c) {
+    } else if static_structured(&mut c, ty) && ((k == 1) || (k == 91)) && !ct_call_ahead(&mut c) {
         r := ct_freeze(&mut c, ty);
         value = r.value;
         text = r.text;
@@ -45012,7 +45352,26 @@ fn static_resolve(c: &mut C, i: u64) {
         ct_value_fits(&mut c, v, ty, init);
         value = v.value;
     } else if ct_call_ahead(&mut c) {
-        fail(&mut c, "this call would run when the program runs: a static with a run-time initialiser is the lazy tier, which is not built yet; write `@f(...)` to compute it while compiling");
+        r := ct_freeze(&mut c, ty);
+        if (r.ty == ty) || (is_float(&mut c, ty) && is_float(&mut c, r.ty)) {
+            value = static_float_bits(&mut c, r.value, r.ty, ty);
+        } else if same_type(&mut c, r.ty, ty) != 0 {
+            value = r.value;
+        } else {
+            mut msg := copy_bytes("static `");
+            push_bytes(&mut msg, name);
+            push_bytes(&mut msg, "` is declared `");
+            push_bytes(&mut msg, source_type_name(&mut c, ty));
+            push_bytes(&mut msg, "`, and the compile-time call gives `");
+            push_bytes(&mut msg, source_type_name(&mut c, r.ty));
+            push_bytes(&mut msg, "`");
+            static_refuse(&mut c, init, msg);
+        }
+        text = r.text;
+    } else if (ct_seq_elem(&mut c, ty) != NO_TYPE) && (k == 91) && !static_vector_literal_ahead(&mut c) {
+        r := ct_freeze(&mut c, ty);
+        value = r.value;
+        text = r.text;
     } else if (ct_seq_elem(&mut c, ty) != NO_TYPE) && static_vector_literal_ahead(&mut c) {
         // `[]u64[1, 2, -3]` / `[]u64()`: a table of constant expressions.
         elem := ct_seq_elem(&mut c, ty);
@@ -60608,6 +60967,7 @@ fn replay_function(c: &mut C, template: u64) {
     home := f.home.clone();
     owner := f.owner;
     mut generic_impl := 0;
+    mut local_sym_mod := []u8();
     if inherent_is_type_key(owner) {
         // A method of a written-type inherent impl (`impl<T> T[]`): its body is written in the
         // impl's own module, and its `Self` is the impl's type with this instantiation's arguments.
@@ -60629,7 +60989,21 @@ fn replay_function(c: &mut C, template: u64) {
         c.inherent = owner;
         st := impl_self(&mut c, owner);
         c.self_type = st;
+    } else if starts_with(module, ".local_") {
+        local_sym_mod = module;
+        module = home;
     }
+    mut saved_li := []LocalItem();
+    mut restored_li := false;
+    for li_i in c.func_local_ids.len() {
+        if c.func_local_ids[li_i] == template {
+            saved_li = copy_local_items(&c.local_items);
+            c.local_items = copy_local_items(&c.func_local_scopes[li_i]);
+            restored_li = true;
+            break;
+        }
+    }
+    old_replay_lmod := types::replace(&mut c.local_item_mod, local_sym_mod);
     load_file(&mut c, file);
     c.file = file;
     c.pos = pos;
@@ -60637,6 +61011,10 @@ fn replay_function(c: &mut C, template: u64) {
     c.module = module;
     c.host_optin = host_opted(&c, c.module).u64();
     func(&mut c, 4, 0);
+    c.local_item_mod = old_replay_lmod;
+    if restored_li {
+        c.local_items = saved_li;
+    }
     c.inherent = 0;
     c.self_type = NO_TYPE;
     if generic_impl != 0 {
@@ -75287,7 +75665,10 @@ fn box_borrow(c: &mut C, value: Val, write: u64) -> Val {
         bx = deref(&mut c, val(vt, vty));
         root = target_of(&mut c, vt);
     } else {
-        if write != 0 {
+        inner0 := ty_arg(&mut c, bx.ty);
+        ik0 := ty_kind(&mut c, inner0);
+        inner_mut_cap := ((ik0 == 7) || (ik0 == 35) || (ik0 == 27) || (ik0 == 5)) && (ty_mode(&mut c, inner0) != 0);
+        if (write != 0) && !inner_mut_cap {
             require_mutable_binding(&mut c, vt, 0);
         }
         root = place_of(&mut c, vt);
@@ -75440,10 +75821,32 @@ fn box_into_inner(c: &mut C, value: Val) -> Val {
 // Whether calling `.name(...)` on a `Box<T>` through auto-Deref needs `&mut T` (write = 1) or `&T` (write = 0).
 fn box_method_needs_write(c: &mut C, box_ty: u64, name: &[u8]) -> u64 {
     mut inner := box_ty;
-    while ty_kind(&mut c, inner) == 38 {
+    while (ty_kind(&mut c, inner) == 38) || (ty_kind(&mut c, inner) == 7) || (ty_kind(&mut c, inner) == 35) {
         inner = ty_arg(&mut c, inner);
     }
     ik := ty_kind(&mut c, inner);
+    if ik == 33 {
+        cid := ty_arg(&mut c, inner);
+        mut ifaces := []u64();
+        if (cid != 0) && (cid <= c.interfaces.len()) {
+            ifaces.push(cid);
+            sups := all_supers(&mut c, cid);
+            for si in sups.len() { ifaces.push(sups[si]); }
+        }
+        for ii in ifaces.len() {
+            im := copy_numbers(&c.interfaces[ifaces[ii] - 1].methods);
+            for mi in im.len() {
+                fi := im[mi];
+                if (fi < c.funcs.len()) && same(c.funcs[fi].name, name) && (c.funcs[fi].count != 0) {
+                    formal := c.params[c.funcs[fi].first];
+                    if (ty_kind(&mut c, formal) == 7) && (ty_mode(&mut c, formal) != 0) {
+                        return 1;
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
     if ik == 8 {
         d := ty_arg(&mut c, inner);
         owner := private_module(".inherent_", d);
@@ -80849,7 +81252,7 @@ fn unified_loop(
     }
     entry := ownership::snapshot(&c.check);
     c.terminated = 0;
-    block(&mut c);
+    loop_block_checked(&mut c, &entry);
     kept := types::replace(&mut c.pv_spec_cands, old_spec_cands);
     mut restore := []Atom();
     if (c.pv_spec_open == open) && (c.retry == 0) && !pv_has_break(&mut c, open, loopend) {
@@ -82356,6 +82759,26 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         if same(name, "into_inner") || same(name, "as_ref") || same(name, "as_mut") {
             return box_method(&mut c, val(cur_t, cur_ty), name);
         }
+        if (ty_kind(&mut c, cur_ty) == 38) && ((same(name, "expect") && designated_outcome(&mut c, ty_arg(&mut c, x.ty)))
+            || (same(name, "context") && is_type_id(ty_arg(&mut c, x.ty)) && (is_option_storage(&mut c, ty_arg(&mut c, x.ty)) || is_result_union(&mut c, ty_arg(&mut c, x.ty))))) {
+            bd_inner := ty_arg(&mut c, x.ty);
+            bd_is_copy := type_is_borrow_copy(&mut c, bd_inner, 0) && ((ty_kind(&mut c, bd_inner) != 10) || spec_is_copy(&mut c, bd_inner));
+            unboxed := if (c.raw == 0) && affine(&mut c, bd_inner) && !bd_is_copy {
+                box_into_inner(&mut c, val(cur_t, cur_ty))
+            } else {
+                deref_value(&mut c, box_borrow(&mut c, val(cur_t, cur_ty), 0))
+            };
+            if same(name, "context") {
+                if (c.in_predicate != 0) && (c.raw == 0) {
+                    fail(&mut c, "a refinement predicate cannot call `.context()`");
+                }
+                return context_result(&mut c, unboxed);
+            }
+            if (c.in_predicate != 0) && (c.raw == 0) {
+                fail(&mut c, "a refinement predicate cannot call `.expect()`");
+            }
+            return propagate(&mut c, unboxed, 2);
+        }
         needs_w := box_method_needs_write(&mut c, x.ty, name);
         while ty_kind(&mut c, x.ty) == 38 {
             bv := box_borrow(&mut c, val(cur_t, cur_ty), needs_w);
@@ -82808,6 +83231,10 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             && !same(name, "ptr") && !same(name, "mut_ptr") && !starts_with(name, "wrap_a") && !starts_with(name, "wrap_s")
             && !starts_with(name, "wrap_m") && !starts_with(name, "wrap_p") && !starts_with(name, "checked_") {
             raw := typed_enum_value(&mut c, xt, xty);
+            if same(name, source_type_name(&mut c, raw.ty)) {
+                expect(&mut c, ")");
+                return raw;
+            }
             return scalar_method(&mut c, raw.t, raw.ty, name, lstart, dot_at, targ);
         }
         if written {
@@ -85556,8 +85983,9 @@ fn map_expression(c: &mut C, expected: u64) -> Val {
 // operand is checked or adopted as it was written (`300.u8()` is refused here). `target` is the
 // type's name, or `bits`; `wrapping` truncates to the low bits instead of checking the value.
 fn warn_redundant_conversion(c: &mut C, vstart: u64, vend: u64, ty: u64, target: &[u8]) {
+    real_file := if diag_offset(&c) != 0 { hole_site(&c).source } else { c.file };
     if (c.raw != 0) || (c.validating != 0) || (c.tolerant != 0) || (c.par_me != 0)
-        || (c.bindings.len() != 0) || (c.file >= c.mod_base) || dr_generated(&c) {
+        || (c.bindings.len() != 0) || (real_file >= c.mod_base) || dr_generated(&c) {
         return;
     }
     // Untyped numeric/char literals (e.g. `0.u64()`, `-1.i64()`, `1.0.f64()`) are not redundant conversions.
@@ -86287,6 +86715,39 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         }
         if (ty_kind(&mut c, r.ty) == 7) && (ty_kind(&mut c, ty_arg(&mut c, r.ty)) == 34) {
             return pointer_deref(&mut c, deref_value(&mut c, r));
+        }
+        if ty_kind(&mut c, r.ty) == 38 {
+            bi := ty_arg(&mut c, r.ty);
+            bik := ty_kind(&mut c, bi);
+            if bik == 38 {
+                bi_copy := type_is_borrow_copy(&mut c, bi, 0) && ((ty_kind(&mut c, bi) != 10) || spec_is_copy(&mut c, bi));
+                outer := if (c.raw == 0) && affine(&mut c, bi) && !bi_copy { box_into_inner(&mut c, r) } else { deref_value(&mut c, box_borrow(&mut c, r, 0)) };
+                bi2 := ty_arg(&mut c, outer.ty);
+                bi2_copy := type_is_borrow_copy(&mut c, bi2, 0) && ((ty_kind(&mut c, bi2) != 10) || spec_is_copy(&mut c, bi2));
+                if (c.raw == 0) && affine(&mut c, bi2) && !bi2_copy {
+                    return box_into_inner(&mut c, outer);
+                }
+                return deref_value(&mut c, box_borrow(&mut c, outer, 0));
+            }
+            if bik == 34 {
+                return pointer_deref(&mut c, deref_value(&mut c, box_borrow(&mut c, r, 0)));
+            }
+            if bik == 7 {
+                outer := box_borrow(&mut c, r, 0);
+                observe(&mut c, outer.t);
+                n := ref_load(&mut c, outer.t, bi);
+                release_temporary(&mut c, outer.t);
+                target := ty_arg(&mut c, bi);
+                if needs_drop(&mut c, target) {
+                    fail(&mut c, "cannot copy an owned value out of a reference; use `mem::replace(&mut r, v)`");
+                }
+                k2 := ty_kind(&mut c, target);
+                if (k2 == 5) || (k2 == 27) || (k2 == 7) {
+                    fail(&mut c, "`.*.*` copies a plain value; borrow views and references through one level");
+                }
+                m := ref_load(&mut c, n, target);
+                return val(m, target);
+            }
         }
         observe(&mut c, r.t);
         if ty_kind(&mut c, r.ty) != 7 {
@@ -88389,6 +88850,24 @@ fn map_index(c: &mut C, value: Val, mapty: u64, access: u64) -> Val {
         copy := save(&mut c);
         release_temporary(&mut c, read.t);
         return val(copy, read.ty);
+    }
+    if (c.raw == 0) && !projection_ahead(&mut c) && is_borrow_copy_record(&mut c, read.ty) && framed(&mut c, read.ty) {
+        observe(&mut c, read.t);
+        copied := frame_copy(&mut c, read.t, read.ty);
+        own(&mut c, copied, read.ty);
+        projected_source(&mut c, target_of(&mut c, result.t), copied, read.ty);
+        release_temporary(&mut c, read.t);
+        release_temporary(&mut c, result.t);
+        return val(copied, read.ty);
+    }
+    if (c.raw == 0) && !projection_ahead(&mut c) && is_copy_record(&mut c, read.ty) && framed(&mut c, read.ty) && !contains_borrow(&mut c, read.ty, 0) {
+        observe(&mut c, read.t);
+        copied := frame_copy(&mut c, read.t, read.ty);
+        release_temporary(&mut c, read.t);
+        release_temporary(&mut c, result.t);
+        c.temps.push(copied);
+        copy_place(&mut c, copied, read.ty);
+        return val(copied, read.ty);
     }
     return read;
 }
@@ -90971,6 +91450,36 @@ fn tail_open_brace(c: &mut C, p: u64) -> u64 {
 // The construct an item at `p` starts: 1 `if`, 2 `match`, 3 `{ }`, 4 `unsafe { }`, 5 a loop, 6 a
 // `@if`/`@for` compile-time form, or 0 for an item
 // that is not one.
+fn local_item_head_skip_attrs(c: &mut C, start: u64) -> u64 {
+    mut p := start;
+    while (kind_at(&mut c, p) == 36) && (kind_at(&mut c, p + 1) == 1) {
+        p += 2;
+        if kind_at(&mut c, p) == 40 {
+            cl := matching_paren(&mut c, p);
+            if cl == 0 {
+                return start;
+            }
+            p = cl + 1;
+        }
+    }
+    return p;
+}
+fn local_decl_ahead(c: &mut C, p: u64) -> bool {
+    if is_at(&mut c, p, "const") && (kind_at(&mut c, p + 1) == 1) {
+        return true;
+    }
+    if is_at(&mut c, p, "type") && (kind_at(&mut c, p + 1) == 1) && (kind_at(&mut c, p + 2) == 61) {
+        return true;
+    }
+    q := local_item_head_skip_attrs(&mut c, p);
+    if (is_at(&mut c, q, "struct") || is_at(&mut c, q, "enum")) && (kind_at(&mut c, q + 1) == 1) {
+        return true;
+    }
+    if (q != p) && is_at(&mut c, q, "fn") && (kind_at(&mut c, q + 1) == 1) {
+        return true;
+    }
+    return false;
+}
 fn tail_construct(c: &mut C, p: u64) -> u64 {
     k := kind_at(&mut c, p);
     if k == 123 {
@@ -90997,6 +91506,13 @@ fn tail_construct(c: &mut C, p: u64) -> u64 {
         }
         return 0;
     }
+    if k == 36 {
+        q := local_item_head_skip_attrs(&mut c, p);
+        if (is_at(&mut c, q, "struct") || is_at(&mut c, q, "enum") || is_at(&mut c, q, "fn")) && (kind_at(&mut c, q + 1) == 1) {
+            return 7;
+        }
+        return 0;
+    }
     if k != 1 {
         return 0;
     }
@@ -91012,9 +91528,9 @@ fn tail_construct(c: &mut C, p: u64) -> u64 {
     if is_at(&mut c, p, "while") || is_at(&mut c, p, "for") || is_at(&mut c, p, "loop") {
         return 5;
     }
-    // A local `fn name(..) { .. }`: an item that ends at its body's `}`, with no value; also with a
-    // capture list before it (`[copy k] fn name(..) { .. }`).
-    if is_at(&mut c, p, "fn") && (kind_at(&mut c, p + 1) == 1) {
+    // A local `fn name(..) { .. }`, `struct Name { .. }`, `enum Name { .. }` (optionally with `$attr`):
+    // an item that ends at its body's `}`, with no value; also `[copy k] fn name(..) { .. }`.
+    if (is_at(&mut c, p, "fn") || is_at(&mut c, p, "struct") || is_at(&mut c, p, "enum")) && (kind_at(&mut c, p + 1) == 1) {
         return 7;
     }
     // `defer { .. }` / `errdefer { .. }`: an item that ends at its block's `}`, with no value.
@@ -91028,6 +91544,9 @@ fn construct_close(c: &mut C, at: u64, what: u64) -> u64 {
     mut p := at;
     if (what == 7) && (kind_at(&mut c, p) == 91) {
         p = capture_list_close(&mut c, p) + 1;
+    }
+    if (what == 7) && (kind_at(&mut c, p) == 36) {
+        p = local_item_head_skip_attrs(&mut c, p);
     }
     mut open := p;
     if what == 4 {
@@ -91060,6 +91579,9 @@ fn item_end(c: &mut C, p: u64, limit: u64) -> u64 {
             // `{ a, b } := r;` destructures: a statement that ends at its `;`.
             nk := kind_at(&mut c, e + 1);
             if !((what == 3) && ((nk == 261) || (nk == 61))) {
+                if (what == 7) && (nk == 59) && (e + 1 < limit) {
+                    return e + 2;
+                }
                 return e + 1;
             }
         }
@@ -91088,7 +91610,7 @@ fn tail_item(c: &mut C, p: u64, limit: u64) -> bool {
 // Whether a last item that is not a construct is an expression: not a statement (a statement word,
 // a binding, an assignment), which keeps its `;` and is refused without it as before.
 fn tail_value_item(c: &mut C, p: u64, limit: u64) -> bool {
-    if (kind_at(&mut c, p) == 1) && statement_head(tok_text(&mut c, p)) {
+    if ((kind_at(&mut c, p) == 1) && statement_head(tok_text(&mut c, p))) || local_decl_ahead(&mut c, p) {
         return false;
     }
     // A sigil-led item is a statement, never a tail expression:
@@ -91736,6 +92258,8 @@ fn block(c: &mut C) {
     mark := c.locals.len();
     owners := c.resources.len();
     dmark := c.defers.len();
+    litem_mark := c.local_items.len();
+    old_lscope := types::replace(&mut c.local_scope_mod, []u8());
     while !is(&mut c, "}") {
         block_item(&mut c, mode, end);
     }
@@ -91753,8 +92277,107 @@ fn block(c: &mut C) {
     check_dead_defers(&mut c, dmark);
     pop_resources(&mut c, owners);
     pop_locals(&mut c, mark);
+    while c.local_items.len() > litem_mark {
+        c.local_items.pop() ?? panic("local_items is not empty");
+    }
+    c.local_scope_mod = old_lscope;
     pv_ir_close(&mut c);
     c.scope_end = oldend;
+    return;
+}
+fn loop_block_checked(c: &mut C, body_entry: &ownership::State) {
+    _ := body_entry;
+    iter_entry := ownership::snapshot(&c.check);
+    body_pos := c.pos;
+    old_allow := types::replace(&mut c.loop_unbonded_allow, 1);
+    old_hit := types::replace(&mut c.loop_unbonded_hit, 0);
+    old_fakes := types::replace(&mut c.loop_fake_loans, []u64());
+    bonds_before := c.bonds.len();
+    block(&mut c);
+    c.loop_unbonded_allow = old_allow;
+    hit := types::replace(&mut c.loop_unbonded_hit, old_hit);
+    fakes := types::replace(&mut c.loop_fake_loans, old_fakes);
+    if (hit == 0) || (c.raw != 0) {
+        return;
+    }
+    // Remove every pass-1 synthetic loan from `c.bonds` and deactivate it in `c.check` so it can
+    // never survive past the loop or mask a real lifetime/aliasing violation.
+    for fi in fakes.len() {
+        ownership::end_loan(&mut c.check, fakes[fi]);
+    }
+    if fakes.len() != 0 {
+        mut kept_bonds := []Bond();
+        for bi in c.bonds.len() {
+            b := c.bonds[bi];
+            if (bi >= bonds_before) && numbers_contain(&fakes, b.loan) {
+                continue;
+            }
+            kept_bonds.push(b);
+        }
+        c.bonds = kept_bonds;
+        bonds_swapped(&mut c);
+    }
+    if c.bonds.len() <= bonds_before {
+        return;
+    }
+    // Pass 1 added real loop-carried bonds (e.g. `best = Some(x)`): re-run a quiet pass-2
+    // ownership/borrow verification starting from `body_entry` merged with pass 1's live loans
+    // so any UAF (`best = Some(&local); return b`) or mutation conflict (`a = 2; ...; best = Some(&a)`)
+    // is checked strictly against the real loop-carried loans.
+    after_pos := c.pos;
+    after_term := c.terminated;
+    after_check := ownership::snapshot(&c.check);
+    out_mark := c.out.len();
+    facts_mark := llvm::facts_len(&c.facts);
+    closures_mark := c.closures.len();
+    specs_mark := c.specs.len();
+    fx_edge_mark := c.fx_edge_from.len();
+    fx_calls_mark := c.fx_calls;
+    fx_body_mark := c.fx_body_sym.len();
+    saved_quiet := types::replace(&mut c.quiet, 1);
+    saved_val := types::replace(&mut c.validating, 1);
+    saved_allow2 := types::replace(&mut c.loop_unbonded_allow, 0);
+    saved_hit2 := types::replace(&mut c.loop_unbonded_hit, 0);
+    saved_fakes2 := types::replace(&mut c.loop_fake_loans, []u64());
+    lf_idx := c.loop_frames.len();
+    mut sv_hb: u64 = 0;
+    mut sv_br := ownership::new();
+    if lf_idx != 0 {
+        sv_hb = c.loop_frames[lf_idx - 1].hasbreak;
+        sv_br = ownership::snapshot(&c.loop_frames[lf_idx - 1].breaks);
+    }
+    ownership::restore(&mut c.check, &iter_entry);
+    ownership::activate_loans(&mut c.check, &after_check);
+    c.terminated = 0;
+    c.pos = body_pos;
+    block(&mut c);
+    c.pos = after_pos;
+    c.terminated = after_term;
+    ownership::restore(&mut c.check, &after_check);
+    c.out.truncate(out_mark);
+    llvm::facts_truncate(&mut c.facts, facts_mark);
+    while c.closures.len() > closures_mark {
+        c.closures.pop() ?? panic("c.closures is not empty");
+    }
+    closure_index_sync(&mut c);
+    while c.specs.len() > specs_mark {
+        c.specs.pop() ?? panic("c.specs is not empty");
+    }
+    fx_edges_truncate(&mut c, fx_edge_mark);
+    c.fx_calls = fx_calls_mark;
+    while fx_body_mark < c.fx_body_sym.len() {
+        c.fx_body_sym.pop() ?? panic("fx_body_sym is not empty");
+        c.fx_body_calls.pop() ?? panic("fx_body_calls is not empty");
+    }
+    c.quiet = saved_quiet;
+    c.validating = saved_val;
+    c.loop_unbonded_allow = saved_allow2;
+    c.loop_unbonded_hit = saved_hit2;
+    c.loop_fake_loans = saved_fakes2;
+    if lf_idx != 0 {
+        c.loop_frames[lf_idx - 1].hasbreak = sv_hb;
+        c.loop_frames[lf_idx - 1].breaks = sv_br;
+    }
     return;
 }
 // Last-use ending may retire the lhs reference while parsing the rhs. Retain its
@@ -93484,6 +94107,14 @@ fn index_assignment(c: &mut C) {
             // The new owner goes in and the old one comes out, to be dropped with the statement.
             exchange_into(&mut c, r, v);
         } else {
+            if (c.raw == 0) && (contains_borrow(&mut c, elem, 0) || may_hide_borrow(&mut c, elem)) {
+                destination := target_of(&mut c, r.t);
+                frame_storage(&mut c, r.t, destination);
+                source := place_of(&mut c, v.t);
+                check_writeback(&mut c, destination, elem, source);
+                seed_storage(&mut c, destination, elem);
+                storage_bonds(&mut c, source, destination);
+            }
             array_store_elem(&mut c, r.t, elem, v);
         }
         c.pos = after;
@@ -94296,6 +94927,9 @@ fn arm_holds_statements(c: &mut C, open: u64, end: u64) -> bool {
     if kind_at(&mut c, open + 1) == 123 {
         return true;
     }
+    if local_decl_ahead(&mut c, open + 1) {
+        return true;
+    }
     if kind_at(&mut c, open + 1) == 1 {
         head := tok_text(&mut c, open + 1);
         if statement_head(head) {
@@ -94778,7 +95412,7 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
         bind(&mut c, value_name.to_vec(), kv_v.ty, kv_v.t, 0);
         c.terminated = 0;
         pv_loop_kill(&mut c, open, loopend);
-        block(&mut c);
+        loop_block_checked(&mut c, &entry);
         if c.terminated == 0 {
             cleanup(&mut c, loopmark);
         }
@@ -94911,7 +95545,7 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
     }
     c.terminated = 0;
     pv_loop_kill(&mut c, open, loopend);
-    block(&mut c);
+    loop_block_checked(&mut c, &entry);
     if c.terminated == 0 {
         cleanup(&mut c, loopmark);
     }
@@ -94989,6 +95623,226 @@ fn zero_record_binding(c: &mut C, name: []u8, ty: u64, mutable: u64) {
 // `fn name(params) -> R { body }` inside a body: the function literal `fn(params) -> R { body }`
 // bound to `name` - a closure like any other, so it may capture, with the same rules. Its body may
 // call it by name; nothing else could then fix its result type, so a recursive one writes it out.
+fn local_const_decl(c: &mut C) {
+    fn_use(&mut c, FN_DECLARATION);
+    scope_mod := local_scope_module(&mut c);
+    name := tok_text(&mut c, c.pos + 1);
+    old_pub := types::replace(&mut c.decl_public, 0);
+    old_rep := types::replace(&mut c.const_replay, 1);
+    old_lmod := types::replace(&mut c.local_item_mod, scope_mod.clone());
+    before := c.constants.len();
+    constant_declaration(&mut c, 2);
+    c.local_item_mod = old_lmod;
+    c.const_replay = old_rep;
+    c.decl_public = old_pub;
+    if (c.constants.len() > before) && (c.constants[c.constants.len() - 1].ty == CT_PENDING) {
+        resolve_pending(&mut c, c.constants.len() - 1);
+    }
+    c.local_items.push(LocalItem { kind: 1, name: name, module: scope_mod });
+    return;
+}
+fn local_type_decl(c: &mut C) {
+    fn_use(&mut c, FN_DECLARATION);
+    scope_mod := local_scope_module(&mut c);
+    start := c.pos;
+    name := tok_text(&mut c, start + 1);
+    old_pub := types::replace(&mut c.decl_public, 0);
+    old_lmod := types::replace(&mut c.local_item_mod, scope_mod.clone());
+    alias_declaration(&mut c, 1);
+    c.pos = start;
+    alias_declaration(&mut c, 2);
+    c.local_item_mod = old_lmod;
+    c.decl_public = old_pub;
+    c.local_items.push(LocalItem { kind: 2, name: name, module: scope_mod });
+    return;
+}
+fn local_parse_type_attrs(c: &mut C) {
+    while attr_sigil_here(&mut c) {
+        if (layout_attr_form(&mut c) != 0) || (dr_attr_form(&mut c) != 0) || (dep_attr_form(&mut c) != 0) {
+            continue;
+        }
+        fail(&mut c, "unexpected attribute on local struct or enum");
+    }
+    return;
+}
+fn local_type_item(c: &mut C) {
+    fn_use(&mut c, FN_DECLARATION);
+    scope_mod := local_scope_module(&mut c);
+    start := c.pos;
+    q := local_item_head_skip_attrs(&mut c, start);
+    name := tok_text(&mut c, q + 1);
+    old_rnames := copy_names(&c.rnames);
+    old_tnames := copy_names(&c.tnames);
+    old_bounds := copy_numbers(&c.type_bounds);
+    old_ifaces := copy_constraints(&c.type_interfaces);
+    old_eqs := copy_numbers(&c.assoc_eqs);
+    old_pub := types::replace(&mut c.decl_public, 0);
+    old_lmod := types::replace(&mut c.local_item_mod, scope_mod.clone());
+    old_dep := c.in_deprecated;
+    local_parse_type_attrs(&mut c);
+    need_pass3 := (c.copy_pending != 0) || (c.packed_pending != 0) || (c.derive_pending != 0);
+    decl(&mut c, 1);
+    c.pos = start;
+    local_parse_type_attrs(&mut c);
+    decl(&mut c, 2);
+    after := c.pos;
+    if need_pass3 {
+        c.pos = start;
+        local_parse_type_attrs(&mut c);
+        decl(&mut c, 3);
+        c.pos = after;
+    }
+    eat(&mut c, ";");
+    c.local_item_mod = old_lmod;
+    c.decl_public = old_pub;
+    c.in_deprecated = old_dep;
+    c.rnames = old_rnames;
+    c.tnames = old_tnames;
+    c.type_bounds = old_bounds;
+    c.type_interfaces = old_ifaces;
+    c.assoc_eqs = old_eqs;
+    c.local_items.push(LocalItem { kind: 3, name: name, module: scope_mod });
+    return;
+}
+fn local_generic_fn(c: &mut C) {
+    fn_use(&mut c, FN_DECLARATION);
+    scope_mod := local_scope_module(&mut c);
+    while attr_sigil_here(&mut c) {
+        if (fx_attr_form(&mut c) != 0) || (dep_attr_form(&mut c) != 0) {
+            continue;
+        }
+        fail(&mut c, "unexpected attribute on local generic function");
+    }
+    if !is(&mut c, "fn") || (kind_at(&mut c, c.pos + 1) != 1) {
+        fail(&mut c, "expected `fn` after function attributes");
+    }
+    name := tok_text(&mut c, c.pos + 1);
+    if kind_at(&mut c, c.pos + 2) != 60 {
+        fail(&mut c, "attributes before a local function apply to generic local functions (`fn f<T>(...)`)");
+    }
+    old_rnames := copy_names(&c.rnames);
+    old_tnames := copy_names(&c.tnames);
+    old_bounds := copy_numbers(&c.type_bounds);
+    old_ifaces := copy_constraints(&c.type_interfaces);
+    old_eqs := copy_numbers(&c.assoc_eqs);
+    old_pub := types::replace(&mut c.decl_public, 0);
+    old_lmod := types::replace(&mut c.local_item_mod, scope_mod.clone());
+    old_cur_name := c.cur_name.clone();
+    old_cur_file := c.cur_file;
+    old_cur_pos := c.cur_pos;
+    old_body_file := c.body_file;
+    old_body_pos := c.body_pos;
+    old_body_mod := c.body_module.clone();
+    old_strict := c.strict_here;
+    old_dep := c.in_deprecated;
+    old_result := c.result;
+    old_in_regs := copy_numbers(&c.input_regions);
+    old_recv_reg := c.receiver_region;
+    old_out_reg := c.output_region;
+    old_parse_in := c.parsing_input;
+    old_some_ret := c.allow_some_ret;
+    old_ppreds := copy_preds(&c.cur_ppreds);
+    old_rpred := Pred { file: c.cur_rpred.file, lo: c.cur_rpred.lo, hi: c.cur_rpred.hi };
+    sv_locals := types::replace(&mut c.locals, []Local());
+    sv_debug_vars := types::replace(&mut c.debug_vars, []DebugVar());
+    sv_resources := types::replace(&mut c.resources, []Resource());
+    sv_next := types::replace(&mut c.next, 0);
+    sv_fnval_slots := types::replace(&mut c.fnval_slots, []u64());
+    sv_fnval_syms := types::replace(&mut c.fnval_syms, [][]u8());
+    sv_facts_fn := types::replace(&mut c.facts_fn, []u8());
+    sv_fn_text_at := types::replace(&mut c.fn_text_at, 0);
+    sv_pending_words := types::replace(&mut c.pending_words, 0);
+    sv_f64_ops := types::replace(&mut c.f64_ops, 0);
+    sv_call_ord := types::replace(&mut c.call_ord, 0);
+    sv_f1_names := types::replace(&mut c.f1_names, [][]u8());
+    sv_f1_counts := types::replace(&mut c.f1_counts, []u64());
+    sv_scope_end := types::replace(&mut c.scope_end, 0);
+    sv_loop_start := types::replace(&mut c.loop_start, 0);
+    sv_loop_end := types::replace(&mut c.loop_end, 0);
+    sv_check := types::replace(&mut c.check, ownership::new_compact());
+    sv_members := types::replace(&mut c.members, []Member());
+    sv_terminated := types::replace(&mut c.terminated, 0);
+    sv_bonds := types::replace(&mut c.bonds, []Bond());
+    sv_pointers := types::replace(&mut c.pointers, []Pointer());
+    sv_loan_at := types::replace(&mut c.loan_at, []u64());
+    sv_move_at := types::replace(&mut c.move_at, []u64());
+    sv_origins := types::replace(&mut c.origins, []Origin());
+    sv_loop_frames := types::replace(&mut c.loop_frames, []LoopFrame());
+    sv_defers := types::replace(&mut c.defers, []Defer());
+    sv_in_defer := types::replace(&mut c.in_defer, 0);
+    sv_defer_loops := types::replace(&mut c.defer_loops, 0);
+    sv_pending_label := types::replace(&mut c.pending_label, []u8());
+    sv_pending_loop_expr := types::replace(&mut c.pending_loop_expr, 0);
+    sv_no_range := types::replace(&mut c.no_range, 0);
+    before := c.funcs.len();
+    func(&mut c, 2, 0);
+    c.locals = sv_locals;
+    c.debug_vars = sv_debug_vars;
+    c.resources = sv_resources;
+    resources_swapped(&mut c);
+    c.next = sv_next;
+    c.fnval_slots = sv_fnval_slots;
+    c.fnval_syms = sv_fnval_syms;
+    c.facts_fn = sv_facts_fn;
+    c.fn_text_at = sv_fn_text_at;
+    c.pending_words = sv_pending_words;
+    c.f64_ops = sv_f64_ops;
+    c.call_ord = sv_call_ord;
+    c.f1_names = sv_f1_names;
+    c.f1_counts = sv_f1_counts;
+    c.scope_end = sv_scope_end;
+    c.loop_start = sv_loop_start;
+    c.loop_end = sv_loop_end;
+    c.check = sv_check;
+    c.members = sv_members;
+    c.terminated = sv_terminated;
+    c.bonds = sv_bonds;
+    bonds_swapped(&mut c);
+    c.pointers = sv_pointers;
+    c.loan_at = sv_loan_at;
+    c.move_at = sv_move_at;
+    c.origins = sv_origins;
+    c.loop_frames = sv_loop_frames;
+    c.defers = sv_defers;
+    c.in_defer = sv_in_defer;
+    c.defer_loops = sv_defer_loops;
+    c.pending_label = sv_pending_label;
+    c.pending_loop_expr = sv_pending_loop_expr;
+    c.no_range = sv_no_range;
+    c.local_item_mod = old_lmod;
+    c.decl_public = old_pub;
+    c.rnames = old_rnames;
+    c.tnames = old_tnames;
+    c.type_bounds = old_bounds;
+    c.type_interfaces = old_ifaces;
+    c.assoc_eqs = old_eqs;
+    c.cur_name = old_cur_name;
+    c.cur_file = old_cur_file;
+    c.cur_pos = old_cur_pos;
+    c.body_file = old_body_file;
+    c.body_pos = old_body_pos;
+    c.body_module = old_body_mod;
+    c.strict_here = old_strict;
+    c.in_deprecated = old_dep;
+    c.result = old_result;
+    c.input_regions = old_in_regs;
+    c.receiver_region = old_recv_reg;
+    c.output_region = old_out_reg;
+    c.parsing_input = old_parse_in;
+    c.allow_some_ret = old_some_ret;
+    c.cur_ppreds = old_ppreds;
+    c.cur_rpred = old_rpred;
+    c.local_items.push(LocalItem { kind: 4, name: name, module: scope_mod });
+    if c.funcs.len() > before {
+        fidx := c.funcs.len() - 1;
+        c.func_local_ids.push(fidx);
+        c.func_local_scopes.push(copy_local_items(&c.local_items));
+        if c.flow_base.len() != 0 {
+            c.flow_base.push(0);
+        }
+    }
+    return;
+}
 fn local_function(c: &mut C) {
     list_at := c.pos;
     mut at := c.pos;
@@ -94998,9 +95852,13 @@ fn local_function(c: &mut C) {
     name_at := at + 1;
     name := tok_text(&mut c, name_at);
     if kind_at(&mut c, at + 2) == 60 {
-        c.pos = at + 2;
-        diag_help(&mut c, "declare it at the top level, or give its parameters concrete types");
-        fail(&mut c, "a local function cannot have type or lifetime parameters");
+        if list_at != at {
+            c.pos = list_at;
+            diag_help(&mut c, "pass outer values as parameters to a generic local function instead of capturing them");
+            fail(&mut c, "a generic local function cannot have a capture list");
+        }
+        local_generic_fn(&mut c);
+        return;
     }
     if kind_at(&mut c, at + 2) != 40 {
         c.pos = at + 2;
@@ -95391,6 +96249,29 @@ fn statement_body(c: &mut C) {
         q := capture_list_close(&mut c, c.pos);
         if (q != 0) && is_at(&mut c, q + 1, "fn") && (kind_at(&mut c, q + 2) == 1) {
             local_function(&mut c);
+            return;
+        }
+    }
+    if (c.raw == 0) && is(&mut c, "const") && (kind_at(&mut c, c.pos + 1) == 1) {
+        local_const_decl(&mut c);
+        return;
+    }
+    if (c.raw == 0) && is(&mut c, "type") && (kind_at(&mut c, c.pos + 1) == 1) && (kind_at(&mut c, c.pos + 2) == 61) {
+        local_type_decl(&mut c);
+        return;
+    }
+    if (c.raw == 0) && (is(&mut c, "struct") || is(&mut c, "enum")) && (kind_at(&mut c, c.pos + 1) == 1) {
+        local_type_item(&mut c);
+        return;
+    }
+    if (c.raw == 0) && attr_sigil_here(&mut c) {
+        q := local_item_head_skip_attrs(&mut c, c.pos);
+        if (is_at(&mut c, q, "struct") || is_at(&mut c, q, "enum")) && (kind_at(&mut c, q + 1) == 1) {
+            local_type_item(&mut c);
+            return;
+        }
+        if is_at(&mut c, q, "fn") && (kind_at(&mut c, q + 1) == 1) {
+            local_generic_fn(&mut c);
             return;
         }
     }
@@ -96360,7 +97241,7 @@ fn statement_body(c: &mut C) {
         pv_ir_statement(&mut c, iter_at, c.pos);
         pv_loop_kill(&mut c, open, loopend);
         pv_ir_pending(&mut c, &guard);
-        block(&mut c);
+        loop_block_checked(&mut c, &entry);
         pv_loop_facts(&mut c, &loop_at, head);
         if (byref + consume + shared_copy) != 0 {
             if c.terminated == 0 {
@@ -107154,6 +108035,15 @@ pub fn main() -> u64 {
         narrowed: []u64(),
         local_fn: 0,
         local_self: []u8(),
+        local_items: []LocalItem(),
+        local_item_seq: 0,
+        local_item_mod: []u8(),
+        local_scope_mod: []u8(),
+        func_local_ids: []u64(),
+        func_local_scopes: [][]LocalItem(),
+        loop_unbonded_allow: 0,
+        loop_unbonded_hit: 0,
+        loop_fake_loans: []u64(),
         sink: 0,
         sink_hint: NO_TYPE,
         sink_hint_at: 0,

@@ -1584,11 +1584,11 @@
     "note": "a folded NaN keeps its canonical payload bits in the baked object"
   },
   {
-    "name": "float-static-in-record-refused",
-    "source": "struct P { x: f64 }\nstatic P1: P = P { x: 1.5 };\nfn main() {}\n",
-    "reject": true,
-    "diagnostic": "needs code run while the program runs (the lazy tier)",
-    "note": "Round 2 float statics scalar slice: a float inside a record (or vector) is not baked yet and is refused as the lazy tier"
+    "name": "float-static-in-record",
+    "source": "struct P { x: f64, y: f32 }\nstatic P1: P = P { x: 1.5, y: 2.5f32 };\nfn main() { println(f\"{P1.x} {P1.y}\"); }\n",
+    "note": "P5.5: float fields inside a baked static record work across all backends",
+    "stdout": "1.5 2.5\n",
+    "status": 0
   },
   {
     "name": "interface-orphan-implementation",
@@ -7844,18 +7844,18 @@
     "note": "S3: a static's type must be shareable; an unaudited handle is thread-affine"
   },
   {
-    "name": "static-lazy-tier-not-built",
+    "name": "static-runtime-type-refused",
     "source": "static L: Mutex<u64> = Mutex::new(0);\nfn main() -> u64 {\n    return 0;\n}\n",
     "reject": true,
-    "diagnostic": "needs code run while the program runs (the lazy tier), which is not built yet",
-    "note": "a Mutex static needs the lazy tier, which waits for sync::Once (gaps12-sync)"
+    "diagnostic": "cannot be computed at compile time",
+    "note": "P5.5: Mutex static cannot be baked at compile time; no message mentions a lazy tier"
   },
   {
-    "name": "static-run-time-call-refused",
-    "source": "static T: []u64 = t();\nfn t() -> []u64 {\n    return []u64[1, 2];\n}\nfn main() -> u64 {\n    return 0;\n}\n",
-    "reject": true,
-    "diagnostic": "write `@f(...)` to compute it while compiling",
-    "note": "S4: the tier is chosen by spelling; a plain call is the lazy tier"
+    "name": "static-plain-ctfe-call",
+    "source": "static T: []u64 = t();\nfn t() -> []u64 {\n    return []u64[1, 2];\n}\nfn main() -> u64 {\n    println(f\"{T[0] + T[1]}\");\n    return 0;\n}\n",
+    "note": "P5.5: plain compile-time call initializers work on static without requiring @",
+    "stdout": "3\n",
+    "status": 0
   },
   {
     "name": "static-generic-refused",
@@ -7928,18 +7928,18 @@
     "note": "a record holding a thread-affine handle is not shareable, so it cannot be a static"
   },
   {
-    "name": "static-record-constant-refused",
-    "source": "struct P {\n    x: u64\n}\nconst ORIGIN: P = origin();\nfn origin() -> P {\n    return P { x: 1 };\n}\nfn main() -> u64 {\n    return 0;\n}\n",
-    "reject": true,
-    "diagnostic": "which a constant cannot hold",
-    "note": "a module binding that computes a record says to make it a static"
+    "name": "const-record-supported",
+    "source": "struct P { x: u64, y: u64 }\nconst P1: P = P { x: 1, y: 2 };\nfn main() { println(f\"{P1.x + P1.y}\"); }\n",
+    "note": "P5.5: plain compile-time records are valid as const as well as static",
+    "stdout": "3\n",
+    "status": 0
   },
   {
     "name": "static-enum-not-built",
     "source": "enum E {\n    A,\n    B(u64)\n}\nstatic X: E = @make();\nfn make() -> E {\n    return E::A;\n}\nfn main() -> u64 {\n    return 0;\n}\n",
     "reject": true,
-    "diagnostic": "is not one of them yet",
-    "note": "enums are data but not baked yet"
+    "diagnostic": "cannot be computed at compile time",
+    "note": "P5.5: tagged enum static gives clean compile-time error without 'yet'"
   },
   {
     "name": "static-prover-known-values",
@@ -24761,10 +24761,11 @@
     "note": "Each recursive call would write the environment the outer calls are still using."
   },
   {
-    "name": "local-fn-generic-rejected",
-    "source": "fn main() {\n    fn id<T>(x: T) -> T { x }\n}\n",
-    "reject": true,
-    "diagnostic": "a local function cannot have type or lifetime parameters"
+    "name": "local-fn-generic-ok",
+    "source": "fn main() {\n    fn id<T>(x: T) -> T { x }\n    s := id(\"ok\");\n    println(f\"{id(42u64)} {s}\");\n}\n",
+    "stdout": "42 ok\n",
+    "status": 0,
+    "note": "P5.5: generic functions inside a function body work cleanly"
   },
   {
     "name": "fn-literal-bar-equivalence",
@@ -33465,5 +33466,103 @@
     "reject": true,
     "diagnostic": "E0010",
     "note": "P5.4 soundness: returning a local borrow unpacked from Box<&mut T> must still fail E0010."
+  },
+  {
+    "name": "p5-5-ctfe-const-static-arrays-structs-floats",
+    "source": "$copy struct Pt { x: f64, y: f32 }\nfn make_pt() -> Pt { Pt { x: 1.5, y: 2.5f32 } }\nfn make_farr() -> [2]f64 { [1.5, 2.0] }\nfn make_fvec() -> []f64 { []f64[3.0, 3.5] }\nfn make_uarr() -> [3]u64 { [2, 5, 7] }\nconst CP: Pt = make_pt();\nconst CA: [2]f64 = make_farr();\nconst CV: []f64 = make_fvec();\nconst CU: [3]u64 = make_uarr();\nstatic SP: Pt = Pt { x: 1.5, y: 2.5f32 };\nstatic SA: [2]f64 = make_farr();\nstatic SV: []f64 = make_fvec();\nfn main() {\n    println(f\"{CP.x} {SP.y} {CA[0] + SA[1]} {CV[0] + SV[1]} {CU[0] + CU[1] + CU[2]}\");\n}\n",
+    "stdout": "1.5 2.5 3.5 6.5 14\n",
+    "status": 0,
+    "note": "P5.5: compile-time arrays, records, vectors, and floats as both const and static"
+  },
+  {
+    "name": "p5-5-local-items-all-forms-and-shadowing",
+    "source": "fn make3() -> [3]u64 { [2, 5, 7] }\nfn main() {\n    const BASE: u64 = 3;\n    const M: u64 = BASE * 2;\n    const ARR: [3]u64 = make3();\n    type Num = u64;\n    $copy struct Local { n: Num }\n    $copy enum Tag { A, B }\n    fn id<T>(x: T) -> T { x }\n    l := Local { n: 7 };\n    t := Tag::B;\n    a: [M]u64 = [1; M];\n    s := id(\"ok\");\n    v := {\n        const BASE: u64 = 5;\n        struct Local { m: u64 }\n        Local { m: BASE + 2 }.m\n    };\n    if .B := t {\n        println(f\"{BASE + l.n} {id(42u64)} {s} {v} {a.len()} {ARR[0] + ARR[1] + ARR[2]}\");\n    }\n}\n",
+    "stdout": "10 42 ok 7 6 14\n",
+    "status": 0,
+    "note": "P5.5: local const, type, struct, enum, and generic fn inside functions with block shadowing and value blocks"
+  },
+  {
+    "name": "p5-5-local-generic-fn-uses-local-struct",
+    "source": "fn main() {\n    $copy struct Boxed { n: u64 }\n    fn unwrap_or<T>(o: T?, fallback: T) -> T {\n        match o {\n            Some(v) => v,\n            None => fallback,\n        }\n    }\n    b := unwrap_or(Some(Boxed { n: 99 }), Boxed { n: 0 });\n    println(f\"{b.n}\");\n}\n",
+    "stdout": "99\n",
+    "status": 0,
+    "note": "P5.5: generic local function instantiated on a local struct"
+  },
+  {
+    "name": "p5-5-local-item-out-of-scope-rejected",
+    "source": "fn main() {\n    {\n        struct Secret { x: u64 }\n        _ := Secret { x: 1 };\n    }\n    _ := Secret { x: 2 };\n}\n",
+    "reject": true,
+    "diagnostic": "E0001",
+    "note": "P5.5: local struct does not leak outside its enclosing block"
+  },
+  {
+    "name": "p5-5-local-generic-fn-capture-list-rejected",
+    "source": "fn main() {\n    k := 1u64;\n    [copy k] fn id<T>(x: T) -> T { x }\n    _ := id(k);\n}\n",
+    "reject": true,
+    "diagnostic": "generic local function cannot have a capture list",
+    "note": "P5.5: generic local functions cannot capture outer locals"
+  },
+  {
+    "name": "p5-5-loop-best-borrow-return",
+    "source": "fn best_u64_match_some_first(xs: &[u64]) -> (&u64)? {\n    mut best: (&u64)? = None;\n    for x in xs {\n        match best {\n            Some(b) => { if x.* > b.* { best = Some(x); } },\n            None => { best = Some(x); },\n        }\n    }\n    best\n}\nfn best_u64_if(xs: &[u64]) -> (&u64)? {\n    mut best: (&u64)? = None;\n    for x in xs {\n        if Some(b) := best {\n            if x.* > b.* { best = Some(x); }\n        } else {\n            best = Some(x);\n        }\n    }\n    best\n}\nfn best_u64_while(xs: &[u64]) -> (&u64)? {\n    mut best: (&u64)? = None;\n    mut i := 0u64;\n    while i < xs.len() {\n        if Some(b) := best {\n            if xs[i] > b.* { best = Some(&xs[i]); }\n        } else {\n            best = Some(&xs[i]);\n        }\n        i += 1;\n    }\n    best\n}\nfn longest_match(xs: &[string]) -> (&str)? {\n    mut best: (&str)? = None;\n    for x in xs {\n        match best {\n            None => { best = Some(&x[..]); },\n            Some(b) => { if x.len() > b.len() { best = Some(&x[..]); } },\n        }\n    }\n    best\n}\nfn longest_if(xs: &[string]) -> (&str)? {\n    mut best: (&str)? = None;\n    for x in xs {\n        if Some(b) := best {\n            if x.len() > b.len() { best = Some(&x[..]); }\n        } else {\n            best = Some(&x[..]);\n        }\n    }\n    best\n}\n$copy struct View<a> { text: &a str }\nfn longest_view(xs: &[string]) -> View? {\n    mut best: View? = None;\n    for x in xs {\n        if Some(b) := best {\n            if x.len() > b.text.len() { best = Some(View { text: &x[..] }); }\n        } else {\n            best = Some(View { text: &x[..] });\n        }\n    }\n    best\n}\nfn main() {\n    v := []u64[3, 9, 5];\n    ss := []string[\"hi\".to_string(), \"longer\".to_string(), \"ok\".to_string()];\n    a := best_u64_match_some_first(&v).expect(\"a\").*;\n    b := best_u64_if(&v).expect(\"b\").*;\n    c := best_u64_while(&v).expect(\"c\").*;\n    d := longest_match(&ss).expect(\"d\");\n    e := longest_if(&ss).expect(\"e\");\n    g := longest_view(&ss).expect(\"g\").text;\n    println(f\"{a} {b} {c} {d} {e} {g}\");\n}\n",
+    "stdout": "9 9 9 longer longer longer\n",
+    "status": 0,
+    "note": "P5.5: returning best borrowed element tracked across a for loop"
+  },
+  {
+    "name": "p5-5-arr-elem-ref-assign-uaf-rejected",
+    "source": "fn main() {\n    base := \"base_str\".to_string();\n    mut arr: [2]&string = [&base, &base];\n    {\n        s := \"HEAP_STRING_TO_FREE\".to_string();\n        arr[1] = &s;\n    }\n    println(f\"{arr[1].len()}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "P5.3 P0 UAF fix: storing shorter-lived reference into fixed array element must fail borrow check"
+  },
+  {
+    "name": "p5-5-multi-arg-impl-symbol-mangle",
+    "source": "use ops;\n$copy struct Vec2 { x: f32, y: f32 }\nimpl ops::Mul<f32> for Vec2 {\n    type Output = Vec2;\n    fn mul(&self, k: &f32) -> Vec2 { Vec2 { x: self.x * k.*, y: self.y * k.* } }\n}\nimpl ops::Mul<Vec2> for Vec2 {\n    type Output = Vec2;\n    fn mul(&self, rhs: &Vec2) -> Vec2 { Vec2 { x: self.x * rhs.x, y: self.y * rhs.y } }\n}\nimpl ops::Mul<i64> for Vec2 {\n    type Output = Vec2;\n    fn mul(&self, k: &i64) -> Vec2 { f := k.*.f32(); Vec2 { x: self.x * f, y: self.y * f } }\n}\nfn scale<T: ops::Mul<f32, Output = T>>(x: &T, k: f32) -> T { x.* * k }\nfn main() {\n    a := Vec2 { x: 2.0f32, y: 3.0f32 };\n    b := Vec2 { x: 4.0f32, y: 5.0f32 };\n    s := scale(&a, 2.5f32);\n    p := a * b;\n    c := a * 3i64;\n    println(f\"{s.x},{s.y} {p.x},{p.y} {c.x},{c.y}\");\n}\n",
+    "stdout": "5,7.5 8,15 6,9\n",
+    "status": 0,
+    "note": "P5.2 fix: .impl$ mangling hashes interface type arguments to avoid symbol collision"
+  },
+  {
+    "name": "p5-5-map-index-copy-view-into-some",
+    "source": "$copy struct View<a> { text: &a str }\nfn main() {\n    owned := \"hello\".to_string();\n    mut vm := [u64: View]();\n    vm[1] = View { text: &owned[..] };\n    opt: View? = Some(vm[1]);\n    println(opt.expect(\"o\").text);\n}\n",
+    "stdout": "hello\n",
+    "status": 0,
+    "note": "P5.2 fix: copying $copy borrowing struct out of map index into Some(...)"
+  },
+  {
+    "name": "p5-5-map-index-copy-view-uaf-rejected",
+    "source": "$copy struct View<a> { text: &a str }\nfn main() {\n    mut opt: View? = None;\n    {\n        owned := \"hello\".to_string();\n        mut vm := [u64: View]();\n        vm[1] = View { text: &owned[..] };\n        opt = Some(vm[1]);\n    }\n    println(opt.expect(\"o\").text);\n}\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "P5.2 soundness: copying $copy borrowing struct out of map index preserves lifetime bond to owned source"
+  },
+  {
+    "name": "p5-5-const-expr-sub-valid-spec",
+    "source": "fn minus_one<@N: u64>() -> u64 {\n    a: [N - 1]u64 = [1; N - 1];\n    a.len()\n}\nfn main() {\n    println(f\"{minus_one<5>()}\");\n}\n",
+    "stdout": "4\n",
+    "status": 0,
+    "note": "P5.3 fix: [N - 1]u64 const-expr does not spuriously underflow during template validation"
+  },
+  {
+    "name": "p5-5-box-postfix-deref-chaining",
+    "source": "interface Meter { fn inc(&mut self); fn get(&self) -> u64; }\nstruct Cnt { n: u64 }\nimpl Meter for Cnt { fn inc(&mut self) { self.n += 1; } fn get(&self) -> u64 { self.n } }\nfn main() {\n    x := 42u64;\n    b1: Box<&u64> = Box::new(&x);\n    b2: Box<(&u64)?> = Box::new(Some(&x));\n    mut c := Cnt { n: 5 };\n    mut g := 0u64;\n    {\n        b3: Box<&mut dyn Meter> = Box::new(&mut c);\n        b3.*.inc();\n        g = b3.*.get();\n    }\n    v := b2.*.expect(\"v\").*;\n    println(f\"{b1.*.*} {v} {g} {c.n}\");\n}\n",
+    "stdout": "42 42 6 6\n",
+    "status": 0,
+    "note": "P5.4 polish: Box<&T> double deref b.*.*, Box<(&T)?> .expect(), and Box<&mut dyn I> .inc()/.get()"
+  },
+  {
+    "name": "p5-5-loop-best-return-local-uaf-rejected",
+    "source": "fn bad2(xs: &[u64]) -> &u64 {\n    local := 1u64;\n    mut best: (&u64)? = None;\n    for _ in xs {\n        if Some(b) := best { return b; }\n        best = Some(&local);\n    }\n    &xs[0]\n}\nfn main() { v := []u64[1, 2]; _ := bad2(&v); }\n",
+    "reject": true,
+    "diagnostic": "E0010",
+    "note": "P5.5 pass-2 loop borrow check: returning loop-carried local reference must fail E0010"
+  },
+  {
+    "name": "p5-5-loop-best-mutate-before-use-rejected",
+    "source": "fn main() {\n    mut a := 1u64;\n    mut best: (&u64)? = None;\n    for _ in 2 {\n        a = 2;\n        if Some(b) := best { println(f\"{b.*}\"); }\n        best = Some(&a);\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "E0008",
+    "note": "P5.5 pass-2 loop borrow check: mutating variable borrowed on previous iteration must fail E0008"
   }
 ]

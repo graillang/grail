@@ -1,7 +1,12 @@
-# Module values: `static`
+# Module values: `static` (Historical design note)
 
-Status: **stage 1 (the baked tier) built** on `gaps12-statics-impl` - see "Stage 1 as built" at the
-end; the lazy tier waits for `sync::Once` (`gaps12-sync`). Branch `gaps12-statics` (from `gaps10-view`). Nothing in the compiler
+> **Historical note:** This note records the original `gaps12-statics` design. As of Phase 5 (P5.5),
+> `const` and `static` both bake compile-time scalars, floats (`f32`/`f64`), `bool`, `char`, fixed arrays,
+> structs, vectors, and direct compile-time calls (`static T: []u64 = build();`), and no compiler
+> diagnostic refers to a "lazy tier".
+
+Original status: **stage 1 (the baked tier) built** on `gaps12-statics-impl` - see "Stage 1 as built" at the
+end; runtime-initialized statics were originally deferred to `sync::Once` (`gaps12-sync`). Branch `gaps12-statics` (from `gaps10-view`). Nothing in the compiler
 changes until the decisions below are taken. Line numbers are for this branch's
 `compiler/native.grl` (N), `compiler/runtime.grl` (R) and the probe files in
 `.work/statics-probes/` (not committed; their text is quoted where it matters).
@@ -25,12 +30,12 @@ changes until the decisions below are taken. Line numbers are for this branch's
 ### Decided by the director, 2026-11-16
 
 - **S1, S2, S3, S4, S5, S7, S8, S9:** as recommended.
-- **S6, changed:** the lazy tier is built on `sync::Once` from concurrency stage 3 (branch
+- **S6, changed:** runtime-initialized statics (originally dubbed the "lazy" path in this historical note) is built on `sync::Once` from concurrency stage 3 (branch
   `gaps12-sync`). An initialiser that fails sends the `Once` back to empty; the failing caller is
   contained like any task failure, and the next reader runs the initialiser again. A waiting reader
   parks through the same parking operation. Statics get `Once`'s semantics, not a process abort, and
   the runtime has one once-mechanism, not two. §3.3 and §3.5 below describe the superseded design
-  and are rewritten when the lazy tier is built. **The lazy tier is not built until `gaps12-sync`
+  and are rewritten when runtime-initialized statics (originally dubbed the "lazy" path in this historical note) is built. **Runtime-initialized statics (the original deferred path) is not built until `gaps12-sync`
   lands.**
 - **S10:** `const` semantics stay. "A string or table constant allocates or copies on every read"
   (probes 2, 3, 8) is a **named follow-up and a performance defect**, not only a design question:
@@ -406,7 +411,7 @@ Run with this branch's compiler (`grail run FILE --no-cache`):
   3) knows it. Pass 3 checks the type rules (no borrow; shareable through `transfer_capability`;
   a baked type: integer, `bool`, `string`, vector of integers or bytes), computes the value - the
   constant tier (`ct_expr`, with a negative literal for a signed type) or `comptime f(...)` through
-  `run_tier` - and emits it. A plain call is refused as the lazy tier; a float static is refused
+  `run_tier` - and emits it. A plain call is refused as runtime-initialized statics (originally dubbed the "lazy" path in this historical note); a float static is refused
   (use `const`).
 - **Storage.** In the declaring module's part (`part(unit_module(module))`), in `.rodata`
   (`__DATA,__const` on Mach-O): a scalar is the word at global symbol `s_<module>_<name>`; a string
