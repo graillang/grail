@@ -1466,6 +1466,72 @@ fn main() {
   };
 }
 
+function genPhase4S18ConstNum(rng, multiMod) {
+  const k1 = rng.int(1, 30);
+  const k2 = rng.int(1, 30);
+  const neg = -rng.int(1, 40);
+  const helper = `module helper;
+use ops;
+
+pub interface Scaled: ops::Add<Output = Self> {
+    const ZERO: Self;
+    const BIAS: i8;
+    const FACTOR: f32;
+    const ACTIVE: bool;
+    fn raw(&self) -> u64;
+    fn is_zero(&self) -> bool { self.raw() == Self::ZERO.raw() }
+}
+
+$no_alloc $no_block
+pub fn sum_num<T: ops::Num>(xs: &[T]) -> T {
+    mut acc := T::ZERO;
+    for x in xs { acc = acc + x; }
+    acc
+}
+
+pub fn fold_scaled<T: Scaled>(a: &T, b: &T) -> (T, i8, f32, bool) {
+    c := a + b + T::ZERO;
+    (c, T::BIAS, T::FACTOR, T::ACTIVE)
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use ops;
+${multiMod ? '' : helper.replace(/^module helper;\nuse ops;\n/, '')}
+$copy struct Units { v: u64 }
+impl ops::Add for Units {
+    type Output = Units;
+    fn add(&self, o: &Self) -> Self { Units { v: self.v + o.v } }
+}
+impl ${p}Scaled for Units {
+    const ZERO: Units = Units { v: 0 };
+    const BIAS: i8 = ${neg}i8;
+    const FACTOR: f32 = 0.5f32;
+    const ACTIVE: bool = true;
+    fn raw(&self) -> u64 { self.v }
+}
+
+fn main() {
+    vi8 := []i8[${neg}i8, ${k1}i8, 2i8];
+    vf32 := []f32[1.5f32, 2.5f32];
+    vu64 := []u64[${k1}u64, ${k2}u64];
+    s1 := ${p}sum_num(&vi8);
+    s2 := vf32.sum();
+    s3 := vu64.sum();
+    mn := vi8.min().expect("min").*;
+    mx := vi8.max().expect("max").*;
+    u_a := Units { v: ${k1} };
+    u_b := Units { v: ${k2} };
+    (u, bi, fc, act) := ${p}fold_scaled(&u_a, &u_b);
+    println(f"{s1}:{s2 == 4.0f32}:{s3}:{mn}:{mx}:{u.v}:{bi}:{fc == 0.5f32}:{act}:{Units::ZERO.is_zero()}:{u.is_zero()}:{u64::ONE}");
+}
+`;
+  return {
+    family: 'phase4_s18_const_num',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -1485,6 +1551,7 @@ const VALID_GENERATORS = [
   genPhase4SubwordStrides,
   genPhase4GenericDynElision,
   genPhase4IfaceEffectsEp,
+  genPhase4S18ConstNum,
 ];
 
 function generateValid(seed, index) {
@@ -1505,7 +1572,10 @@ function generateInvalid(seed, index) {
   const k = rng.int(1, 50);
 
   if (cls === 'type') {
-    const variant = rng.int(0, 6);
+    const variant = rng.int(0, 7);
+    if (variant === 7) {
+      return { cls, kind: 'type_super_copy_noncopy_impl', files: { 'main.grl': `interface Cheap: Copy { const TAG: u64; }\nstruct Heap { s: string }\nimpl Cheap for Heap { const TAG: u64 = ${k}; }\nfn main() {}\n` } };
+    }
     if (variant === 6) {
       return { cls, kind: 'type_copy_bound_noncopy', files: { 'main.grl': `fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\nfn main() { s := "nc_${k}".to_string(); _ := dup(s); }\n` } };
     }
