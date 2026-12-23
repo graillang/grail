@@ -13810,6 +13810,30 @@ fn ref_field_pred_names(c: &mut C, record: &[u8], fields: &[Field], lo: u64, hi:
                         ty = fields[j].ty;
                     }
                 }
+                if (found == 0) && (i + 2 < hi) && (kind_at(&mut c, i + 1) == 260) && (kind_at(&mut c, i + 2) == 1) {
+                    mod_n := resolve_mod_name(&mut c, t2);
+                    cname := tok_text(&mut c, i + 2);
+                    ck2 := find_constant(&mut c, mod_n, cname);
+                    if (ck2 != 0) && (c.constants[ck2 - 1].text.len() == 0) {
+                        cty2 := c.constants[ck2 - 1].ty;
+                        if ref_pred_type_ok(&mut c, cty2) {
+                            found = 1;
+                            ty = cty2;
+                            i += 2;
+                        }
+                    }
+                }
+                if found == 0 {
+                    m := module_copy(&mut c);
+                    ck := find_constant(&mut c, m, t2);
+                    if (ck != 0) && (c.constants[ck - 1].text.len() == 0) {
+                        cty := c.constants[ck - 1].ty;
+                        if ref_pred_type_ok(&mut c, cty) {
+                            found = 1;
+                            ty = cty;
+                        }
+                    }
+                }
                 if found == 0 {
                     mut msg := copy_bytes("a field predicate may name only fields of its record: `");
                     push_bytes(&mut msg, t2);
@@ -15557,23 +15581,35 @@ fn pv_term(c: &mut C, at: u64, used: &mut u64) -> []u8 {
             }
         }
     }
-    // `ROOT.FIELD` and `ROOT.FIELD.len()`, when nothing in this body can write the field: the term
-    // is the path, and it means one value for as long as the binding lives (pv_field_stable).
+    // `ROOT.F1[.F2...]`, `.len()`, and unsigned widening casts (`.u64()`/`.u32()`/`.u16()`),
+    // when the path is stable (pv_field_stable) or tracked by path kill rules (pv_field_tracked).
     if (c.pv_pred_mode <= 1) && (kind_at(&mut c, at + 1) == 46) && (kind_at(&mut c, at + 2) == 1) && (kind_at(&mut c, at + 3) != 40) {
-        f := tok_text(&mut c, at + 2);
-        if (c.pv_pred_mode == 1) || pv_field_stable(&mut c, t, f) || pv_field_tracked(&mut c, t, f) {
-            mut out := t.clone();
-            out.push(46);
-            push_bytes(&mut out, f);
-            used.* = 3;
-            if (kind_at(&mut c, at + 3) == 46) && (kind_at(&mut c, at + 4) == 1) && (kind_at(&mut c, at + 5) == 40) && (kind_at(&mut c, at + 6) == 41) {
-                if is_at(&mut c, at + 4, "len") {
+        mut segs := [][]u8[t.clone()];
+        mut cur := at + 1;
+        while (segs.len() < 7) && (kind_at(&mut c, cur) == 46) && (kind_at(&mut c, cur + 1) == 1) && (kind_at(&mut c, cur + 2) != 40) {
+            segs.push(tok_text(&mut c, cur + 1));
+            cur += 2;
+        }
+        mut rd: u64 = 0;
+        mut rfi: u64 = 0;
+        mut rfty: u64 = 0;
+        mut rstab := false;
+        mut rtrk := false;
+        if (c.pv_pred_mode == 1) || pv_resolve_path(&mut c, &segs, &mut rd, &mut rfi, &mut rfty, &mut rstab, &mut rtrk) {
+            mut out := segs[0].clone();
+            for si in 1..segs.len() {
+                out.push(46);
+                push_bytes(&mut out, segs[si]);
+            }
+            used.* = cur - at;
+            if (kind_at(&mut c, cur) == 46) && (kind_at(&mut c, cur + 1) == 1) && (kind_at(&mut c, cur + 2) == 40) && (kind_at(&mut c, cur + 3) == 41) {
+                if is_at(&mut c, cur + 1, "len") {
                     push_bytes(&mut out, ".len");
-                    used.* = 7;
+                    used.* = (cur + 4) - at;
                 } else {
-                    wbits := pv_widening_cast_bits(tok_text(&mut c, at + 4));
+                    wbits := pv_widening_cast_bits(tok_text(&mut c, cur + 1));
                     if (wbits != 0) && (pv_term_unsigned_bits(&mut c, out) != 0) && (pv_term_unsigned_bits(&mut c, out) <= wbits) {
-                        used.* = 7;
+                        used.* = (cur + 4) - at;
                     }
                 }
             }
@@ -15681,12 +15717,126 @@ fn pv_path_at(c: &mut C, at: u64, next: &mut u64) -> []u8 {
 // What a span does to tracked paths (pv_field_tracked), token by token: `p = ..`, `p op= ..` and a
 // mutating method `p.m(..)` end the facts of `p`; a method called on the root itself ends all of it.
 // Returns the names it handled, so the caller does not treat them as plain mentions.
+fn pv_split_segs(path: &[u8]) -> [][]u8 {
+    mut segs := [][]u8();
+    mut cur := []u8();
+    for i in path.len() {
+        if path[i] == 46 {
+            segs.push(cur);
+            cur = []u8();
+        } else {
+            cur.push(path[i]);
+        }
+    }
+    if cur.len() != 0 {
+        segs.push(cur);
+    }
+    return segs;
+}
+fn pv_resolve_path(c: &mut C, segs: &[[]u8], out_decl: &mut u64, out_field_idx: &mut u64, out_fty: &mut u64, out_stable: &mut bool, out_tracked: &mut bool) -> bool {
+    if (segs.len() < 2) || (segs.len() > 7) {
+        return false;
+    }
+    l := find_local(&mut c, segs[0]);
+    if l == 0 {
+        return false;
+    }
+    mut ty := local_ty(&mut c, l - 1);
+    mut is_mut_path := c.locals[l - 1].mutable != 0;
+    for step in 1..segs.len() {
+        if is_type_id(ty) && (ty_kind(&mut c, ty) == 7) {
+            if ty_mode(&mut c, ty) != 0 {
+                is_mut_path = true;
+            }
+            ty = ty_arg(&mut c, ty);
+        }
+        ty = base_type(&mut c, ty);
+        if !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) {
+            return false;
+        }
+        d := ty_arg(&mut c, ty);
+        if (d >= c.decls.len()) || (c.decls[d].is_enum != 0) || (c.decls[d].c_layout != 0) {
+            return false;
+        }
+        idx := field_index(&mut c, d, segs[step]);
+        if idx == 0 {
+            return false;
+        }
+        fty := field_type(&mut c, ty, idx - 1);
+        if step + 1 == segs.len() {
+            fk := if is_type_id(fty) { ty_kind(&mut c, fty) } else { 999 };
+            if !((fty == 0) || (fk == 18) || (fty == 2) || (fk == 6) || (fk == 27) || (fk == 32) || (fk == 21)) {
+                return false;
+            }
+            out_decl.* = d;
+            out_field_idx.* = idx - 1;
+            out_fty.* = fty;
+            out_stable.* = !is_mut_path;
+            out_tracked.* = is_mut_path;
+            return true;
+        }
+        ty = fty;
+    }
+    return false;
+}
+fn pv_resolve_record_path(c: &mut C, prefix_path: &[u8], out_decl: &mut u64, out_ty: &mut u64) -> bool {
+    segs := pv_split_segs(prefix_path);
+    if (segs.len() == 0) || (segs.len() > 6) {
+        return false;
+    }
+    l := find_local(&mut c, segs[0]);
+    if l == 0 {
+        return false;
+    }
+    mut ty := local_ty(&mut c, l - 1);
+    for step in 1..segs.len() {
+        if is_type_id(ty) && (ty_kind(&mut c, ty) == 7) {
+            ty = ty_arg(&mut c, ty);
+        }
+        ty = base_type(&mut c, ty);
+        if !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) {
+            return false;
+        }
+        d := ty_arg(&mut c, ty);
+        if (d >= c.decls.len()) || (c.decls[d].is_enum != 0) || (c.decls[d].c_layout != 0) {
+            return false;
+        }
+        idx := field_index(&mut c, d, segs[step]);
+        if idx == 0 {
+            return false;
+        }
+        ty = field_type(&mut c, ty, idx - 1);
+    }
+    if is_type_id(ty) && (ty_kind(&mut c, ty) == 7) {
+        ty = ty_arg(&mut c, ty);
+    }
+    ty = base_type(&mut c, ty);
+    if !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) {
+        return false;
+    }
+    d := ty_arg(&mut c, ty);
+    if (d >= c.decls.len()) || (c.decls[d].is_enum != 0) || (c.decls[d].c_layout != 0) {
+        return false;
+    }
+    out_decl.* = d;
+    out_ty.* = ty;
+    return true;
+}
+fn pv_root_is_mutable_rec(c: &mut C, root: &[u8]) -> bool {
+    l := find_local(&mut c, root);
+    if l == 0 { return false; }
+    lty := local_ty(&mut c, l - 1);
+    if is_type_id(lty) && (ty_kind(&mut c, lty) == 7) {
+        return ty_mode(&mut c, lty) != 0;
+    }
+    return c.locals[l - 1].mutable != 0;
+}
 fn pv_path_kills(c: &mut C, lo: u64, hi: u64) {
     mut i := lo;
     while i < hi {
         if (kind_at(&mut c, i) == 1) && !((i > 0) && (kind_at(&mut c, i - 1) == 46)) && (kind_at(&mut c, i + 1) == 46) {
             root := tok_text(&mut c, i);
-            if (kind_at(&mut c, i + 2) == 1) && pv_field_tracked(&mut c, root, tok_text(&mut c, i + 2)) {
+            if (kind_at(&mut c, i + 2) == 1) && (pv_field_tracked(&mut c, root, tok_text(&mut c, i + 2)) || pv_root_is_mutable_rec(&mut c, root)) {
                 mut j := 0;
                 path := pv_path_at(&mut c, i, &mut j);
                 nk := kind_at(&mut c, j);
@@ -15733,50 +15883,40 @@ fn pv_field_pred(c: &mut C, root: &[u8], field: &[u8]) -> Pred {
 // names, the field's predicate with the field renamed to the path, settled with the facts and added
 // to them. Only the roots pv_field_stable trusts qualify; a `mut` or `&mut` root gets nothing.
 fn pv_field_facts(c: &mut C, term: &[u8], facts: &mut []Atom) {
-    mut root := []u8();
-    mut field := []u8();
-    mut dots := 0;
     for i in term.len() {
-        ch := term[i];
-        if (ch == 43) || (ch == 45) {
-            return;
-        }
-        if ch == 46 {
-            dots += 1;
-        } else {
-            if dots == 0 {
-                root.push(ch);
-            }
-            if dots == 1 {
-                field.push(ch);
-            }
-        }
-    }
-    if (dots == 0) || (field.len() == 0) {
-        return;
-    }
-    // The record `root` holds, when the path is one the field-path rule trusts.
-    if pv_field_pred(&mut c, root, field).hi == 0 {
-        // The field has no predicate of its own; another field's may still read it.
-        if !pv_field_stable(&mut c, root, field) && !pv_field_tracked(&mut c, root, field) {
+        if (term[i] == 43) || (term[i] == 45) {
             return;
         }
     }
-    l := find_local(&mut c, root);
-    if l == 0 {
+    mut base_term := term.to_vec();
+    if (base_term.len() > 4) && (base_term[base_term.len() - 4] == 46) && (base_term[base_term.len() - 3] == 108) && (base_term[base_term.len() - 2] == 101) && (base_term[base_term.len() - 1] == 110) {
+        base_term = base_term[..(base_term.len() - 4)].to_vec();
+    }
+    segs := pv_split_segs(base_term);
+    if segs.len() < 2 {
         return;
     }
-    d := slot_record_decl(&mut c, local_ty(&mut c, l - 1));
-    if d == 18446744073709551615 {
+    mut rd: u64 = 0;
+    mut rfi: u64 = 0;
+    mut rfty: u64 = 0;
+    mut rstab := false;
+    mut rtrk := false;
+    if !pv_resolve_path(&mut c, &segs, &mut rd, &mut rfi, &mut rfty, &mut rstab, &mut rtrk) {
         return;
     }
-    k0 := field_index(&mut c, d, field);
-    if k0 == 0 {
-        return;
+    mut root := segs[0].clone();
+    for si in 1..(segs.len() - 1) {
+        root.push(46);
+        push_bytes(&mut root, segs[si]);
     }
+    field := segs[segs.len() - 1].clone();
+    d := rd;
+    k0 := rfi + 1;
     // Every predicate of the record that reads this field, with each field it reads renamed to its
-    // path under `root` - and only when every one of those paths is one value too.
+    // path under `root` - and only when every one of those paths is valid too.
     mut renamed := []Atom();
+    saved_mod := c.module.clone();
+    c.module = c.decls[d].module.clone();
     for j in c.decls[d].count {
         if !ref_pred_reads(&mut c, d, j, k0 - 1) {
             continue;
@@ -15788,7 +15928,15 @@ fn pv_field_facts(c: &mut C, term: &[u8], facts: &mut []Atom) {
         for q in fs.len() {
             m := fs[q];
             mname := c.fields[c.decls[d].first + m].name.clone();
-            if !pv_field_stable(&mut c, root, mname) && !pv_field_tracked(&mut c, root, mname) {
+            mut m_segs := [][]u8();
+            for si in (segs.len() - 1) { m_segs.push(segs[si].clone()); }
+            m_segs.push(mname.clone());
+            mut md: u64 = 0;
+            mut mfi: u64 = 0;
+            mut mfty: u64 = 0;
+            mut mstab := false;
+            mut mtrk := false;
+            if !pv_resolve_path(&mut c, &m_segs, &mut md, &mut mfi, &mut mfty, &mut mstab, &mut mtrk) {
                 stable = 0;
             }
             mut path := root.clone();
@@ -15829,6 +15977,7 @@ fn pv_field_facts(c: &mut C, term: &[u8], facts: &mut []Atom) {
             }
         }
     }
+    c.module = saved_mod;
     mut settled := []Atom();
     if pv_settle_all(&mut c, &renamed, &mut facts, &mut settled) {
         for j in settled.len() {
@@ -16131,29 +16280,24 @@ fn pv_term_unsigned_bits(c: &mut C, t: &[u8]) -> u64 {
     if (4 < n) && (t[n - 4] == 46) && (t[n - 3] == 108) && (t[n - 2] == 101) && (t[n - 1] == 110) {
         return 64;
     }
-    mut root := []u8();
-    mut field := []u8();
-    mut dotted := 0;
-    for i in n {
-        if (t[i] == 46) && (dotted == 0) {
-            dotted = 1;
-        } else {
-            if dotted == 0 { root.push(t[i]); } else { field.push(t[i]); }
-        }
-    }
-    l := find_local(&mut c, root);
+    segs := pv_split_segs(t[..n]);
+    if segs.len() == 0 { return 0; }
+    l := find_local(&mut c, segs[0]);
     if l == 0 { return 0; }
     mut ty := local_ty(&mut c, l - 1);
-    if dotted == 0 {
+    if segs.len() == 1 {
         return pv_unsigned_bits(&mut c, ty);
     }
-    if ty_kind(&mut c, ty) == 7 { ty = ty_arg(&mut c, ty); }
-    ty = base_type(&mut c, ty);
-    if ty_kind(&mut c, ty) != 8 { return 0; }
-    d := ty_arg(&mut c, ty);
-    idx := field_index(&mut c, d, field);
-    if idx == 0 { return 0; }
-    return pv_unsigned_bits(&mut c, field_type(&mut c, ty, idx - 1));
+    for step in 1..segs.len() {
+        if is_type_id(ty) && (ty_kind(&mut c, ty) == 7) { ty = ty_arg(&mut c, ty); }
+        ty = base_type(&mut c, ty);
+        if !is_type_id(ty) || (ty_kind(&mut c, ty) != 8) { return 0; }
+        d := ty_arg(&mut c, ty);
+        idx := field_index(&mut c, d, segs[step]);
+        if idx == 0 { return 0; }
+        ty = field_type(&mut c, ty, idx - 1);
+    }
+    return pv_unsigned_bits(&mut c, ty);
 }
 fn pv_term_narrow_upper(c: &mut C, t: &[u8]) -> i64 {
     b := pv_term_unsigned_bits(&mut c, t);
@@ -16866,9 +17010,66 @@ fn pv_negation_c(c: &mut C, atoms: &[Atom], out: &mut []Atom) {
 }
 // What the failure of a condition span `[lo, hi)` implies: handles De Morgan `!(A || B || ...)`
 // (extracting every readable negated disjunct) as well as single comparisons and `!(u == 0)`.
+fn pv_kill_raws_by_span(c: &mut C, raws: &mut []Atom, lo: u64, hi: u64) {
+    if raws.len() == 0 { return; }
+    mut killed := [][]u8();
+    if pv_span_calls_closure(&mut c, lo, hi) {
+        for ci in c.pv_caps.len() { killed.push(c.pv_caps[ci].clone()); }
+    }
+    for i in lo..hi {
+        if kind_at(&mut c, i) != 1 { continue; }
+        n := tok_text(&mut c, i);
+        // Any `&mut n`, assignment to `n`, non-pure method on `n`, or mention of a `&mut` local/param `n`
+        // (outside a pure `.len()`/`.is_empty()` test) kills earlier disjunct facts mentioning `n`.
+        mut hit := false;
+        if (i >= lo + 2) && (kind_at(&mut c, i - 1) == 1) && is_at(&mut c, i - 1, "mut") && (kind_at(&mut c, i - 2) == 38) {
+            hit = true;
+        }
+        if !hit && (i + 1 < hi) {
+            nk := kind_at(&mut c, i + 1);
+            if (nk == 61) || ((261 < nk) && (nk < 269)) {
+                hit = true;
+            } else if (nk == 46) && (i + 3 < hi) && (kind_at(&mut c, i + 3) == 40) {
+                if !pv_local_builtin_pure(&mut c, n, tok_text(&mut c, i + 2)) {
+                    hit = true;
+                }
+            }
+        }
+        if !hit && !((i > lo) && (kind_at(&mut c, i - 1) == 46)) {
+            l := find_local(&mut c, n);
+            if l != 0 {
+                lt := local_ty(&mut c, l - 1);
+                if is_type_id(lt) && (((ty_kind(&mut c, lt) == 7) && (ty_mode(&mut c, lt) != 0)) || ((ty_kind(&mut c, lt) == 27) && (ty_mode(&mut c, lt) != 0))) {
+                    // Mentioned `&mut` ref inside a disjunct that makes a call: kill conservatively unless pure `.len()`/`.is_empty()`.
+                    pure_len := (i + 4 < hi) && (kind_at(&mut c, i + 1) == 46) && (kind_at(&mut c, i + 3) == 40) && (kind_at(&mut c, i + 4) == 41)
+                        && (is_at(&mut c, i + 2, "len") || is_at(&mut c, i + 2, "is_empty"));
+                    if !pure_len {
+                        hit = true;
+                    }
+                }
+            }
+        }
+        if hit {
+            killed.push(n);
+        }
+    }
+    if killed.len() == 0 { return; }
+    mut kept := []Atom();
+    for ri in raws.len() {
+        mut drop := false;
+        for ki in killed.len() {
+            if pv_mentions(raws[ri].a, killed[ki]) || pv_mentions(raws[ri].b, killed[ki]) {
+                drop = true;
+                break;
+            }
+        }
+        if !drop { kept.push(copy_atom_value(&raws[ri])); }
+    }
+    raws.* = kept;
+}
 fn pv_ir_negate_span(c: &mut C, lo0: u64, hi0: u64) -> []Atom {
     mut out := []Atom();
-    if (lo0 >= hi0) || !pv_ir_live(&c) || pv_span_calls(&mut c, lo0, hi0) {
+    if (lo0 >= hi0) || !pv_ir_live(&c) {
         return out;
     }
     mut lo := lo0;
@@ -16919,12 +17120,17 @@ fn pv_ir_negate_span(c: &mut C, lo0: u64, hi0: u64) -> []Atom {
                 d2 -= 1;
             }
             if (j == hi) || ((d2 == 0) && (kj == 274)) {
-                // `!(A || B)` implies `!A` even if `B` is unreadable (e.g. a bool flag).
-                mut one := []Atom();
-                if pv_parse_negated(&mut c, start, j, &mut one) {
-                    for q in one.len() {
-                        if raws.len() < 32 {
-                            raws.push(copy_atom_value(&one[q]));
+                // `!(A || B)` implies `!A` even if `B` is unreadable or makes a call that cannot
+                // mutate A's terms; if `B` may write any term in earlier disjuncts, kill those facts.
+                if pv_span_calls(&mut c, start, j) {
+                    pv_kill_raws_by_span(&mut c, &mut raws, start, j);
+                } else {
+                    mut one := []Atom();
+                    if pv_parse_negated(&mut c, start, j, &mut one) {
+                        for q in one.len() {
+                            if raws.len() < 32 {
+                                raws.push(copy_atom_value(&one[q]));
+                            }
                         }
                     }
                 }
@@ -16939,6 +17145,9 @@ fn pv_ir_negate_span(c: &mut C, lo0: u64, hi0: u64) -> []Atom {
                 out = []Atom();
             }
         }
+        return out;
+    }
+    if pv_span_calls(&mut c, lo0, hi0) {
         return out;
     }
     if kind_at(&mut c, lo) == 33 {
@@ -18683,10 +18892,9 @@ fn pv_lin_rename_var(v: &[u8], names: &[[]u8], paths: &[[]u8]) -> []u8 {
     return pv_rename(v, &names, &paths);
 }
 fn pv_field_lin_facts(c: &mut C, root: &[u8], out: &mut []LinFact) {
-    l := find_local(&mut c, root);
-    if l == 0 { return; }
-    d := slot_record_decl(&mut c, local_ty(&mut c, l - 1));
-    if d == 18446744073709551615 { return; }
+    mut d: u64 = 0;
+    mut rty: u64 = 0;
+    if !pv_resolve_record_path(&mut c, root, &mut d, &mut rty) { return; }
     mut names := [][]u8();
     mut paths := [][]u8();
     for j in c.decls[d].count {
@@ -18699,6 +18907,8 @@ fn pv_field_lin_facts(c: &mut C, root: &[u8], out: &mut []LinFact) {
         names.push(fname);
         paths.push(p);
     }
+    saved_mod := c.module.clone();
+    c.module = c.decls[d].module.clone();
     for j in c.decls[d].count {
         f := c.decls[d].first + j;
         if (f >= c.fields.len()) || (c.fields[f].pred.hi == 0) { continue; }
@@ -18730,6 +18940,7 @@ fn pv_field_lin_facts(c: &mut C, root: &[u8], out: &mut []LinFact) {
             }
         }
     }
+    c.module = saved_mod;
 }
 fn pv_lin_var_idx(vnames: &mut [][]u8, v: &[u8]) -> i64 {
     for i in vnames.len() {
@@ -18875,12 +19086,16 @@ fn pv_lin_entails(c: &mut C, facts: &[Atom], lins: &[LinFact], aux_lins: &[LinFa
         }
         vn1 := vnames.len();
         for vi in vn1 {
-            mut dot := 0;
-            for k in vnames[vi].len() {
-                if vnames[vi][k] == 46 { dot = k; break; }
+            mut base_v := vnames[vi].clone();
+            if (base_v.len() > 4) && (base_v[base_v.len() - 4] == 46) && (base_v[base_v.len() - 3] == 108) && (base_v[base_v.len() - 2] == 101) && (base_v[base_v.len() - 1] == 110) {
+                base_v = base_v[..(base_v.len() - 4)].to_vec();
             }
-            if (dot > 0) && (vnames[vi][0] != 42) && (vnames[vi][0] != 35) {
-                root := vnames[vi][..dot].to_vec();
+            mut dot := 0;
+            for k in base_v.len() {
+                if base_v[k] == 46 { dot = k; }
+            }
+            if (dot > 0) && (base_v[0] != 42) && (base_v[0] != 35) {
+                root := base_v[..dot].to_vec();
                 mut dup := false;
                 for sr in seen_roots.len() { if same(seen_roots[sr], root) { dup = true; break; } }
                 if !dup {
@@ -20648,7 +20863,11 @@ fn pv_loop_kill(c: &mut C, open: u64, end: u64) {
                 // lengths or sibling fields.
                 if (kind_at(&mut c, i - 1) == 1) && (kind_at(&mut c, i - 2) == 38) {
                     if is_at(&mut c, i - 1, "mut") {
-                        slice_borrow := (nk == 91) || ((nk == 46) && (kind_at(&mut c, i + 2) == 1) && (kind_at(&mut c, i + 3) == 91));
+                        mut sb_p := i + 1;
+                        while (sb_p + 1 < end) && (kind_at(&mut c, sb_p) == 46) && (kind_at(&mut c, sb_p + 1) == 1) {
+                            sb_p += 2;
+                        }
+                        slice_borrow := kind_at(&mut c, sb_p) == 91;
                         if !slice_borrow {
                             hit = 1;
                         }
@@ -22292,6 +22511,12 @@ fn pv_arith_claim(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
     }
     mut facts := []Atom();
     pv_ir_read(&mut c, &mut facts);
+    if contains_text(left, ".") {
+        pv_field_facts(&mut c, left, &mut facts);
+    }
+    if contains_text(right, ".") {
+        pv_field_facts(&mut c, right, &mut facts);
+    }
     mut ok := false;
     if k == 45 {
         // MAX is symbolic, not an i64 graph weight. Every u64 fits below it.
@@ -94030,19 +94255,36 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
             return false;
         }
         if pk == 46 {
-            // `root.field[i]`: the base is a field path the facts can name, when its root is a
-            // local and the field stays one value (pv_field_stable) or is tracked by the path kill
-            // rules (pv_field_tracked). Only one step: `a.b.c[i]` is not read.
-            if (bracket < 3) || (kind_at(&mut c, bracket - 3) != 1) || ((bracket >= 4) && (kind_at(&mut c, bracket - 4) == 46)) {
+            // `root.f1[.f2...][i]`: multi-segment field path of a local.
+            mut rev := [][]u8[name.clone()];
+            mut cur := bracket - 2;
+            while (rev.len() < 7) && (cur >= 1) && (kind_at(&mut c, cur) == 46) && (kind_at(&mut c, cur - 1) == 1) {
+                rev.push(tok_text(&mut c, cur - 1));
+                if cur < 2 { cur = 0; break; }
+                cur -= 2;
+            }
+            if (cur < bracket) && (kind_at(&mut c, cur) == 46) {
                 return false;
             }
-            root := tok_text(&mut c, bracket - 3);
-            if !pv_field_stable(&mut c, root, name) && !pv_field_tracked(&mut c, root, name) {
+            mut segs := [][]u8();
+            mut ri := rev.len();
+            while ri > 0 {
+                ri -= 1;
+                segs.push(rev[ri].clone());
+            }
+            mut rd: u64 = 0;
+            mut rfi: u64 = 0;
+            mut rfty: u64 = 0;
+            mut rstab := false;
+            mut rtrk := false;
+            if !pv_resolve_path(&mut c, &segs, &mut rd, &mut rfi, &mut rfty, &mut rstab, &mut rtrk) {
                 return false;
             }
-            mut path := root.clone();
-            path.push(46);
-            push_bytes(&mut path, name);
+            mut path := segs[0].clone();
+            for si in 1..segs.len() {
+                path.push(46);
+                push_bytes(&mut path, segs[si]);
+            }
             name = path;
         }
     }
@@ -94069,6 +94311,14 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
     }
     mut facts := []Atom();
     pv_ir_read(&mut c, &mut facts);
+    mut len := name.clone();
+    push_bytes(&mut len, ".len");
+    if contains_text(name, ".") {
+        pv_field_facts(&mut c, len, &mut facts);
+    }
+    if contains_text(term, ".") {
+        pv_field_facts(&mut c, term, &mut facts);
+    }
     if off != 0 {
         if !pv_u64_term(&mut c, term) {
             return false;
@@ -94081,14 +94331,6 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
                 return false;
             }
         }
-    }
-    mut len := name.clone();
-    push_bytes(&mut len, ".len");
-    if contains_text(name, ".") {
-        pv_field_facts(&mut c, len, &mut facts);
-    }
-    if contains_text(term, ".") {
-        pv_field_facts(&mut c, term, &mut facts);
     }
     if !pv_implies_c(&mut c, &facts, 0, term, len, 0 - off) && !pv_lin_check_index(&mut c, len, lo, hi) {
         return false;
