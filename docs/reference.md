@@ -179,7 +179,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   map type, literal or method brings `hashmap` in automatically, so `.insert`, `.get`, `.remove`,
   `.contains`, `.len`, `.entry`, `.into_iter()` and the rest need no `use hashmap;` line (an
   explicit one is harmless). `contains`, `get`, `get_mut`, `remove`, and `m[key]` accept borrowed
-  keys via `hashmap::BorrowedKey` (`&str` for `string`, `&[u8]` for `[]u8`, `&[T]` for `[]T`) with
+  keys via `hashmap::BorrowedKey<K>` (`&str` for `string` and `&str`, `&[u8]` for `[]u8` and `&[u8]`, `&[T]` for `[]T` and `&[T]`, plus `&K` and auto-reborrowed `&mut K` / `&mut [T]`) with
   zero allocation; nested map indexed assignment (`m["a"]["b"] = 2`, `m["a"]["b"] += 1`) and
   consuming map iteration (`for k, v in m`) work directly.
 - **Tuples:** `(A, B, ...)`, accessed by `.0`, `.1`, and destructured with `(a, b) := pair;`.
@@ -564,7 +564,7 @@ fn main() {
   affine type variables before instantiation. Expanding polymorphic recursion is rejected (E6117).
 - Type/value arguments are inferred or written directly without turbofish: `identity<u64>(x)`,
   `scale<4>(10)`.
-- **Bounds:** interface bounds (`T: Shape`, `T: ops::Add<Output = T>`), capability bounds (`Copy`
+- **Bounds:** interface bounds (`T: Shape`, `T: ops::Add<Output = T>`, parameterized bounds `Q: hashmap::BorrowedKey<K>` and `T: ops::Mul<f32, Output = T>`), capability bounds (`Copy`
   for bitwise-copyable types including `$copy struct W<T: Copy>` and `$copy enum E<T: Copy>`,
   `Send`, `Share`, `Owned`, `Plain` for owned drop-free inline data such as `bump::Region` elements),
   `Ordinal` (built-in interface for fieldless enums with at most 64 variants, exposing

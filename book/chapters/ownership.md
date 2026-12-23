@@ -152,7 +152,10 @@ Changing the lifetime name does not repair this error. Return the owned buffer i
 storage supplied by the caller.
 
 Stored references are part of a nominal type, so struct and enum declarations still name the
-lifetimes they store: `struct Cursor<a> { source: &a [u8] }`. Function and method signatures do not.
+lifetimes they store: `struct Cursor<a> { source: &a [u8] }`. Function signatures, local bindings,
+and container constructors do not have to repeat them: `fn show(c: Cursor) -> &[u8]`,
+`c: Cursor = ...`, `c: Cursor<_> = ...`, `[]Cursor[...]`, `[]&str()`, and `[&str: u64]()` all
+elide lifetimes under the same rules as bare references.
 
 A lifetime name is not a heap allocation, a target identity, or a request to extend a value's life.
 Distinct mutable inputs remain distinct abstract targets even if they use one lifetime label.

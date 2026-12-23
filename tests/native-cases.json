@@ -33212,5 +33212,90 @@
       "lib/order.grl",
       "lib/vecs.grl"
     ]
+  },
+  {
+    "name": "p5-1-reject-deref-self-trim-uaf",
+    "source": "fn main() { mut s := \"0123456789abcdef\".to_string(); r := &mut s; r.* += r.trim(); }",
+    "reject": true,
+    "diagnostic": "write authority is suspended"
+  },
+  {
+    "name": "p5-1-reject-map-self-slice-uaf",
+    "source": "fn main() { mut m: [string: string] = [\"a\": \"0123456789abcdef\".to_string()]; m[\"a\"] += &m[\"a\"][..]; }",
+    "reject": true,
+    "diagnostic": "borrow conflicts",
+    "modules": [
+      "lib/core.grl",
+      "lib/hash.grl",
+      "lib/hashmap.grl",
+      "lib/iter.grl",
+      "lib/ops.grl",
+      "lib/order.grl",
+      "lib/vecs.grl"
+    ]
+  },
+  {
+    "name": "p5-1-reject-map-self-trim-uaf",
+    "source": "fn main() { mut m: [string: string] = [\"a\": \"0123456789abcdef\".to_string()]; m[\"a\"] += m[\"a\"].trim(); }",
+    "reject": true,
+    "diagnostic": "borrow conflicts",
+    "modules": [
+      "lib/core.grl",
+      "lib/hash.grl",
+      "lib/hashmap.grl",
+      "lib/iter.grl",
+      "lib/ops.grl",
+      "lib/order.grl",
+      "lib/vecs.grl"
+    ]
+  },
+  {
+    "name": "p5-1-map-narrow-and-ops-and-mut-borrowed-key",
+    "source": "use ops;\n$copy struct Vec2 { x: i64, y: i64 }\nimpl ops::Add for Vec2 { type Output = Vec2; fn add(&self, r: &Vec2) -> Vec2 { Vec2 { x: self.x + r.x, y: self.y + r.y } } }\nstruct Acc { n: u64 }\nimpl ops::Add for Acc { type Output = Acc; fn add(&self, r: &Acc) -> Acc { Acc { n: self.n + r.n } } }\nfn main() {\n    mut mi8: [string: i8] = [\"a\": -10]; mi8[\"a\"] += 3;\n    mut m8: [string: u8] = [\"a\": 10, \"b\": 200]; m8[\"a\"] += 5;\n    mut mv1: [string: Vec2] = [\"a\": Vec2 { x: 1, y: 2 }]; mv1[\"a\"] += Vec2 { x: 10, y: 20 };\n    mut mv2: [string: [string: Vec2]] = [:]; mv2[\"a\"] = [\"b\": Vec2 { x: 3, y: 4 }]; mv2[\"a\"][\"b\"] += Vec2 { x: 30, y: 40 };\n    mut ma1: [string: Acc] = [\"a\": Acc { n: 5 }]; ma1[\"a\"] += Acc { n: 6 };\n    mut ma2: [string: [string: Acc]] = [:]; ma2[\"a\"] = [\"b\": Acc { n: 7 }]; ma2[\"a\"][\"b\"] += Acc { n: 8 };\n    mut ms: [string: u64] = [\"k\": 99]; mut ks := \"k\".to_string(); r_ks := &mut ks; vs := ms.get(r_ks).expect(\"s\").*; r_ks.* += \"!\";\n    mut mb := [[]u8: u64](); mb.insert(b\"xy\".to_vec(), 88); mut bv := b\"xy\".to_vec(); vb := mb.get(&mut bv[..]).expect(\"b\").*;\n    mut mn := [[]u64: u64](); mn.insert([]u64[1, 2], 77); mut nv := []u64[1, 2]; vn := mn.get(&mut nv[..]).expect(\"n\").*;\n    ka: &str = \"a\"; kb: &str = \"b\";\n    println(f\"{mi8[ka]} {m8[ka]} {mv1[ka].x},{mv1[ka].y} {mv2[ka][kb].x},{mv2[ka][kb].y} {ma1[ka].n} {ma2[ka][kb].n} {vs} {ks} {vb} {vn}\");\n}",
+    "stdout": "-7 15 11,22 33,44 11 15 99 k! 88 77\n",
+    "modules": [
+      "lib/core.grl",
+      "lib/hash.grl",
+      "lib/hashmap.grl",
+      "lib/iter.grl",
+      "lib/ops.grl",
+      "lib/order.grl",
+      "lib/vecs.grl"
+    ]
+  },
+  {
+    "name": "p5-2-elided-view-and-borrowed-containers",
+    "source": "use ops;\nstruct View<a> { d: &a [u64] }\n$copy struct TextView<a> { text: &a str }\nstruct Slice<a, T> { data: &a [T] }\n$copy struct Vec2 { x: f32, y: f32 }\nimpl ops::Mul<f32> for Vec2 { type Output = Vec2; fn mul(&self, s: &f32) -> Vec2 { Vec2 { x: self.x * s.*, y: self.y * s.* } } }\nfn show_text(v: TextView) -> &str { v.text }\nfn read_view(v: View) -> u64 { v.d[0] }\nfn read_under(v: View<_>) -> u64 { v.d[0] }\nfn pass_view(v: View) -> View { v }\nfn read_slice(s: Slice<u64>) -> u64 { s.data[1] }\nfn scale_gen<T: ops::Mul<f32, Output = T>>(v: T, k: f32) -> T { v * k }\nfn main() {\n    xs := []u64[7, 8, 9];\n    v1: View = View { d: &xs[..] }; v2: View<_> = View { d: &xs[..] }; v3 := pass_view(View { d: &xs[..] });\n    sl: Slice<u64> = Slice { data: &xs[..] };\n    tvs := []TextView[TextView { text: \"hi\" }];\n    mut lv := []View(); lv.push(View { d: &xs[..] });\n    mut mv := [u64: View](); mv.insert(1, View { d: &xs[..] });\n    ov: View? = Some(View { d: &xs[..] });\n    mut sv := []&str(); sv.push(\"ok\");\n    mut ms := [&str: u64](); ms.insert(\"a\", 10); ms.insert(\"b\", 20);\n    va := ms.get(&\"a\").expect(\"a\").*; vb := ms.get(\"b\").expect(\"b\").*;\n    mut mbs := [&[u8]: u64](); mbs.insert(b\"xy\", 30); vxy := mbs.get(b\"xy\").expect(\"xy\").*;\n    mut sum: u64 = read_view(v1) + read_under(v2) + v3.d[1] + read_slice(sl);\n    if Some(p) := lv.pop() { sum += p.d[0]; }\n    if Some(r) := mv.remove(&1) { sum += r.d[0]; }\n    if Some(o) := ov { sum += o.d[0]; }\n    p2 := scale_gen(Vec2 { x: 2.0, y: 3.0 }, 4.0);\n    println(f\"{show_text(tvs[0])} {sv[0]} {sum} {va + vb + vxy} {p2.x.u64()},{p2.y.u64()}\");\n}",
+    "stdout": "hi ok 51 60 8,12\n",
+    "modules": [
+      "lib/core.grl",
+      "lib/hash.grl",
+      "lib/hashmap.grl",
+      "lib/iter.grl",
+      "lib/ops.grl",
+      "lib/order.grl",
+      "lib/vecs.grl"
+    ]
+  },
+  {
+    "name": "p5-2-reject-elided-view-escape-and-field",
+    "source": "struct View<a> { d: &a [u64] }\nfn bad() -> View { xs := [7u64]; View { d: &xs[..] } }\nfn main() { _ := bad(); }",
+    "reject": true,
+    "diagnostic": "elided output reference needs one input lifetime"
+  },
+  {
+    "name": "p5-2-reject-elided-view-in-struct-field",
+    "source": "struct View<a> { d: &a [u64] }\nstruct Bad<a> { v: View }\nfn main() {}",
+    "reject": true,
+    "diagnostic": "elided output reference needs one input lifetime"
+  },
+  {
+    "name": "p5-2-reject-param-iface-bound-mismatch",
+    "source": "use ops;\nfn f<T: ops::Mul<f32, Output = T>>(x: T) -> T { x * 2.0f32 }\nfn main() { _ := f(5u64); }",
+    "reject": true,
+    "diagnostic": "ops::Mul<f32>",
+    "modules": [
+      "lib/ops.grl"
+    ]
   }
 ]

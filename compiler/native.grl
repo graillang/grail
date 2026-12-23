@@ -22655,7 +22655,9 @@ fn find_implementation_args(c: &mut C, contract: u64, ty: u64, args: []u64) -> u
                 if bindings.len() != 0 {
                     g = bind_types(&mut c, g, &bindings);
                 }
-                if same_type(&mut c, g, wanted[k]) == 0 {
+                g = unalias_generic(&mut c, g, 0);
+                wk := unalias_generic(&mut c, wanted[k], 0);
+                if same_type(&mut c, g, wk) == 0 {
                     fits = false;
                 }
                 k += 1;
@@ -22686,6 +22688,7 @@ fn impl_match(c: &mut C, id: u64, actual: u64) -> (bool, []u64) {
     }
     sets := copy_constraints(&c.impl_params[r - 1].interfaces);
     infer_from_callables(&mut c, &sets, &mut map);
+    eqs := copy_numbers(&c.impl_params[r - 1].assoc_eqs);
     for i in count {
         if map[i] == NO_TYPE {
             return (false, []u64());
@@ -22693,17 +22696,32 @@ fn impl_match(c: &mut C, id: u64, actual: u64) -> (bool, []u64) {
         if i < sets.len() {
             for k in sets[i].len() {
                 bound := map[i];
-                if !meets_requirement(&mut c, bound, sets[i][k], &map) {
+                req := sets[i][k];
+                iargs := if req < CALLABLE_BOUND {
+                    bound_iface_args_in_slice(&mut c, &eqs, 3, 0, false, i, req, bound, &map, true)
+                } else {
+                    []u64()
+                };
+                if iargs.len() != 0 {
+                    if !satisfies_interface_args(&mut c, bound, req, iargs) {
+                        return (false, []u64());
+                    }
+                } else if !meets_requirement(&mut c, bound, req, &map) {
                     return (false, []u64());
                 }
             }
         }
     }
-    eqs := copy_numbers(&c.impl_params[r - 1].assoc_eqs);
     for e in eqs.len() / 3 {
         ep := eqs[3 * e];
-        if ep < map.len() {
-            given := project(&mut c, map[ep], eqs[3 * e + 1]);
+        mode := eqs[3 * e + 1];
+        if (ep < map.len()) && (mode % 1024 < IFACE_ARG_OFFSET) {
+            iargs := bound_iface_args_in_slice(&mut c, &eqs, 3, 0, false, ep, mode / 1024, map[ep], &map, true);
+            given := if iargs.len() != 0 {
+                project_args(&mut c, map[ep], mode, iargs, 1)
+            } else {
+                project(&mut c, map[ep], mode)
+            };
             wanted := bind_types(&mut c, eqs[3 * e + 2], &map);
             if same_type(&mut c, given, wanted) == 0 {
                 return (false, []u64());
@@ -23008,12 +23026,114 @@ fn satisfies_interface(c: &mut C, ty: u64, contract: u64) -> bool {
     }
     return find_implementation(&mut c, contract, actual) != 0;
 }
+const IFACE_ARG_OFFSET: u64 = 512;
+fn bound_iface_args_in_slice(c: &mut C, eqs: &[u64], stride: u64, filter_idx: u64, use_filter: bool, param: u64, contract: u64, self_ty: u64, map: &[u64], unalias: bool) -> []u64 {
+    if (contract == 0) || (contract > c.interfaces.len()) {
+        return []u64();
+    }
+    np := c.interfaces[contract - 1].params.len();
+    if np == 0 {
+        return []u64();
+    }
+    mut any := false;
+    mut raw := []u64();
+    for _ in np {
+        raw.push(NO_TYPE);
+    }
+    off := if stride == 4 { 1 } else { 0 };
+    for e in eqs.len() / stride {
+        base := stride * e;
+        if use_filter && (eqs[base] != filter_idx) {
+            continue;
+        }
+        if eqs[base + off] != param {
+            continue;
+        }
+        mode := eqs[base + off + 1];
+        if (mode / 1024 == contract) && (mode % 1024 >= IFACE_ARG_OFFSET) {
+            pidx := (mode % 1024) - IFACE_ARG_OFFSET;
+            if pidx < np {
+                raw[pidx] = eqs[base + off + 2];
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return []u64();
+    }
+    defaults := copy_numbers(&c.interfaces[contract - 1].param_defaults);
+    mut out := []u64();
+    for k in np {
+        mut t := raw[k];
+        if t == NO_TYPE {
+            if (k < defaults.len()) && (defaults[k] != NO_TYPE) {
+                smap := []u64[self_ty];
+                t = bind_types(&mut c, defaults[k], &smap);
+            } else {
+                return []u64();
+            }
+        } else if map.len() != 0 {
+            t = bind_types(&mut c, t, &map);
+        }
+        if unalias && (t != NO_TYPE) {
+            t = unalias_generic(&mut c, t, 0);
+        }
+        out.push(t);
+    }
+    return out;
+}
+fn satisfies_interface_args(c: &mut C, ty: u64, contract: u64, iargs: []u64) -> bool {
+    if iargs.len() == 0 {
+        return satisfies_interface(&mut c, ty, contract);
+    }
+    if c.headers_complete == 0 {
+        return true;
+    }
+    actual := base_type(&mut c, ty);
+    if ty_kind(&mut c, actual) == 9 {
+        if !satisfies_interface(&mut c, actual, contract) {
+            return false;
+        }
+        param := ty_arg(&mut c, actual);
+        ae := copy_numbers(&c.assoc_eqs);
+        got := bound_iface_args_in_slice(&mut c, &ae, 3, 0, false, param, contract, actual, &[]u64(), false);
+        if got.len() != iargs.len() {
+            return false;
+        }
+        for k in iargs.len() {
+            if same_type(&mut c, got[k], iargs[k]) == 0 {
+                return false;
+            }
+        }
+        return true;
+    }
+    return find_implementation_args(&mut c, contract, actual, iargs) != 0;
+}
 // A function's interface constraints for a call with type arguments `map`. A method of an interface
 // with parameters (`Mul<Rhs>`) needs Self to implement the interface *with the call's arguments*
 // (`impl Mul<f32> for Vec3`), which the plain per-argument check cannot say: that one is checked
 // here and left out of the sets.
 fn iface_method_constraints(c: &mut C, index: u64, map: &[u64]) -> [][]u64 {
     mut sets := function_constraints(&c, index);
+    // Bounds with explicit interface type arguments (`Q: BorrowedKey<K>`) are checked by
+    // `require_assoc_eqs` with those arguments instead of default-argument `satisfies_interface`.
+    if c.func_eqs.len() != 0 {
+        for e in c.func_eqs.len() / 4 {
+            if (c.func_eqs[4 * e] == index) && (c.func_eqs[4 * e + 2] % 1024 >= IFACE_ARG_OFFSET) {
+                ep := c.func_eqs[4 * e + 1];
+                ec := c.func_eqs[4 * e + 2] / 1024;
+                if ep < sets.len() {
+                    mut kept := []u64();
+                    for j in sets[ep].len() {
+                        if sets[ep][j] != ec {
+                            kept.push(sets[ep][j]);
+                        }
+                    }
+                    sets[ep] = kept;
+                }
+            }
+        }
+    }
     contract := c.funcs[index].contract;
     if (contract == 0) || (sets.len() == 0) {
         return sets;
@@ -23192,6 +23312,36 @@ fn region_id(c: &mut C) -> u64 {
     }
     fail(&mut c, "undeclared lifetime");
     return 0;
+}
+fn elided_region(c: &mut C) -> u64 {
+    mut r := 0;
+    if c.local_type != 0 {
+        return 0;
+    } else if c.parsing_input != 0 {
+        r = fresh_lifetime(&mut c);
+    } else if c.closure_input != 0 {
+        c.closure_elide_next += 1;
+        r = c.closure_elide_next;
+    } else if c.output_region != 0 {
+        r = c.output_region;
+    } else {
+        diag_help(&mut c, "name the lifetime explicitly (for example `fn f<a>(x: &a T) -> &a U`), return an owned value, or use `&static T` for static data");
+        fail(&mut c, "elided output reference needs one input lifetime");
+    }
+    if ((c.parsing_input != 0) || (c.closure_input != 0)) && (r != 0) && (r != STATIC_REGION) {
+        note_input_region(&mut c, r);
+    }
+    return r;
+}
+fn region_arg(c: &mut C) -> u64 {
+    if eat(&mut c, "_") {
+        return elided_region(&mut c);
+    }
+    if is(&mut c, "static") {
+        advance(&mut c);
+        return STATIC_REGION;
+    }
+    return region_id(&mut c);
 }
 fn is_effect_lifetime_name(name: &[u8]) -> bool {
     return same(name, "no_alloc") || same(name, "no_panic") || same(name, "no_block")
@@ -23450,33 +23600,49 @@ fn lifetime_parameters_mode(c: &mut C, with_impl: bool) {
                                 fail(&mut c, "a `$linear` type parameter cannot implement a `Copy` interface");
                             }
                             bounds = bounds | sb;
-                            // `Source<Item = u64>`: the bound fixes associated types.
+                            // `Source<Item = u64>` or `BorrowedKey<K>` or `Mul<f32, Output = T>`.
                             if eat(&mut c, "<") {
+                                mut pidx: u64 = 0;
+                                mut saw_assoc := false;
                                 while true {
-                                    assoc_name := ident(&mut c);
-                                    if !is(&mut c, "=") {
-                                        fail(&mut c, "a bound fixes an interface's associated types (`ops::Add<Output = T>`); its type parameters take their defaults");
-                                    }
-                                    expect(&mut c, "=");
-                                    fixed := parse_type(&mut c);
-                                    assoc := copy_names(&c.interfaces[id - 1].assoc);
-                                    mut index := 18446744073709551615;
-                                    for j in assoc.len() {
-                                        if same(assoc[j], assoc_name) {
-                                            index = j;
+                                    if (kind(&mut c) == 1) && is_at(&mut c, c.pos + 1, "=") {
+                                        saw_assoc = true;
+                                        assoc_name := ident(&mut c);
+                                        expect(&mut c, "=");
+                                        fixed := parse_type(&mut c);
+                                        assoc := copy_names(&c.interfaces[id - 1].assoc);
+                                        mut index := 18446744073709551615;
+                                        for j in assoc.len() {
+                                            if same(assoc[j], assoc_name) {
+                                                index = j;
+                                            }
                                         }
-                                    }
-                                    // Before every interface's first pass (a signature read while
-                                    // declarations are still being collected) the names are not known
-                                    // yet; the signature is read again once they are.
-                                    if (index == 18446744073709551615) && (c.interfaces[id - 1].defined != 0) {
-                                        fail(&mut c, "the interface has no associated type of that name");
-                                    }
-                                    if index != 18446744073709551615 {
+                                        // Before every interface's first pass (a signature read while
+                                        // declarations are still being collected) the names are not known
+                                        // yet; the signature is read again once they are.
+                                        if (index == 18446744073709551615) && (c.interfaces[id - 1].defined != 0) {
+                                            fail(&mut c, "the interface has no associated type of that name");
+                                        }
+                                        if index != 18446744073709551615 {
+                                            param := own_index;
+                                            c.assoc_eqs.push(param);
+                                            c.assoc_eqs.push(id * 1024 + index);
+                                            c.assoc_eqs.push(fixed);
+                                        }
+                                    } else {
+                                        if saw_assoc {
+                                            fail(&mut c, "interface type arguments must come before associated-type bindings (`Iface<Arg, Assoc = T>`)");
+                                        }
+                                        np := c.interfaces[id - 1].params.len();
+                                        if (c.interfaces[id - 1].defined != 0) && (pidx >= np) {
+                                            fail(&mut c, "too many type arguments for interface bound");
+                                        }
+                                        fixed := parse_type(&mut c);
                                         param := own_index;
                                         c.assoc_eqs.push(param);
-                                        c.assoc_eqs.push(id * 1024 + index);
+                                        c.assoc_eqs.push(id * 1024 + IFACE_ARG_OFFSET + pidx);
                                         c.assoc_eqs.push(fixed);
+                                        pidx += 1;
                                     }
                                     if eat(&mut c, ">") {
                                         break;
@@ -23619,26 +23785,56 @@ fn nominal_type(c: &mut C, d: u64) -> u64 {
     mut rs := []u64();
     mut args := []u64();
     if (count + types) != 0 {
-        expect(&mut c, "<");
-        for i in count + types {
-            if i != 0 {
-                expect(&mut c, ",");
+        if !is(&mut c, "<") && (types == 0) {
+            for _ in count {
+                rs.push(elided_region(&mut c));
             }
-            if i < count {
-                r := region_id(&mut c);
-                rs.push(r);
-            } else {
-                j := i - count;
-                record_bounds := declaration_bounds(&c, d);
-                if (j < record_bounds.len()) && ((record_bounds[j] & 4) != 0) {
-                    args.push(type_level_value(&mut c, record_bounds[j] / 8));
+        } else {
+            expect(&mut c, "<");
+            mut omitted_regions := false;
+            if (count != 0) && (types != 0) && !is(&mut c, "_") && !is(&mut c, "static") {
+                if kind(&mut c) != 1 {
+                    omitted_regions = true;
                 } else {
-                    t := parse_type(&mut c);
-                    args.push(t);
+                    cand := tok_text(&mut c, c.pos);
+                    mut is_r := false;
+                    for ri in c.rnames.len() {
+                        if same(&c.rnames[ri], cand) {
+                            is_r = true;
+                            break;
+                        }
+                    }
+                    if !is_r {
+                        omitted_regions = true;
+                    }
                 }
             }
+            if omitted_regions {
+                for _ in count {
+                    rs.push(elided_region(&mut c));
+                }
+            }
+            start_i := if omitted_regions { count } else { 0 };
+            for i in start_i..(count + types) {
+                if i != start_i {
+                    expect(&mut c, ",");
+                }
+                if i < count {
+                    r := region_arg(&mut c);
+                    rs.push(r);
+                } else {
+                    j := i - count;
+                    record_bounds := declaration_bounds(&c, d);
+                    if (j < record_bounds.len()) && ((record_bounds[j] & 4) != 0) {
+                        args.push(type_level_value(&mut c, record_bounds[j] / 8));
+                    } else {
+                        t := parse_type(&mut c);
+                        args.push(t);
+                    }
+                }
+            }
+            expect(&mut c, ">");
         }
-        expect(&mut c, ">");
     }
     require_constraints(&mut c, &args, &declaration_bounds(&c, d));
     require_interfaces(&mut c, &args, &declaration_constraints(&c, d));
@@ -24353,7 +24549,7 @@ fn assoc_type(c: &mut C, base: u64, name: &[u8]) -> u64 {
                     mode := c.assoc_eqs[3 * e + 1];
                     contract := mode / 1024;
                     j := mode % 1024;
-                    if (j < c.interfaces[contract - 1].assoc.len()) && same(c.interfaces[contract - 1].assoc[j], name) {
+                    if (j < IFACE_ARG_OFFSET) && (j < c.interfaces[contract - 1].assoc.len()) && same(c.interfaces[contract - 1].assoc[j], name) {
                         return c.assoc_eqs[3 * e + 2];
                     }
                 }
@@ -24427,13 +24623,57 @@ fn require_assoc_eqs(c: &mut C, index: u64, map: &[u64]) {
     if c.validating != 0 {
         return;
     }
-    for e in c.func_eqs.len() / 4 {
-        if c.func_eqs[4 * e] == index {
-            param := c.func_eqs[4 * e + 1];
-            mode := c.func_eqs[4 * e + 2];
-            fixed := c.func_eqs[4 * e + 3];
-            if param < map.len() {
-                given := unalias_generic(&mut c, project(&mut c, map[param], mode), 0);
+    feqs := copy_numbers(&c.func_eqs);
+    mut checked := []u64();
+    for e in feqs.len() / 4 {
+        if feqs[4 * e] == index {
+            param := feqs[4 * e + 1];
+            mode := feqs[4 * e + 2];
+            if (param < map.len()) && (mode % 1024 >= IFACE_ARG_OFFSET) {
+                contract := mode / 1024;
+                key := param * 65536 + contract;
+                if numbers_contain(&checked, key) {
+                    continue;
+                }
+                checked.push(key);
+                iargs := bound_iface_args_in_slice(&mut c, &feqs, 4, index, true, param, contract, map[param], &map, true);
+                if !satisfies_interface_args(&mut c, map[param], contract, copy_numbers(&iargs)) {
+                    mut msg := copy_bytes("type does not satisfy interface bound `");
+                    if contract <= c.interfaces.len() {
+                        push_bytes(&mut msg, c.interfaces[contract - 1].module);
+                        push_bytes(&mut msg, "::");
+                        push_bytes(&mut msg, c.interfaces[contract - 1].name);
+                    }
+                    if iargs.len() != 0 {
+                        push_bytes(&mut msg, "<");
+                        for k in iargs.len() {
+                            if k != 0 { push_bytes(&mut msg, ", "); }
+                            push_bytes(&mut msg, source_type_name(&mut c, iargs[k]));
+                        }
+                        push_bytes(&mut msg, ">");
+                    }
+                    push_bytes(&mut msg, "`: got `");
+                    push_bytes(&mut msg, source_type_name(&mut c, base_type(&mut c, map[param])));
+                    msg.push(96);
+                    fail(&mut c, msg);
+                }
+            }
+        }
+    }
+    for e in feqs.len() / 4 {
+        if feqs[4 * e] == index {
+            param := feqs[4 * e + 1];
+            mode := feqs[4 * e + 2];
+            fixed := feqs[4 * e + 3];
+            if (param < map.len()) && (mode % 1024 < IFACE_ARG_OFFSET) {
+                contract := mode / 1024;
+                iargs := bound_iface_args_in_slice(&mut c, &feqs, 4, index, true, param, contract, map[param], &map, true);
+                proj := if iargs.len() != 0 {
+                    project_args(&mut c, map[param], mode, iargs, 1)
+                } else {
+                    project(&mut c, map[param], mode)
+                };
+                given := unalias_generic(&mut c, proj, 0);
                 wanted := unalias_generic(&mut c, bind_types(&mut c, fixed, &map), 0);
                 if same_type(&mut c, given, wanted) == 0 {
                     mut message := []u8();
@@ -25527,6 +25767,9 @@ fn spell_type(c: &mut C, signatures: bool, ty: u64) -> []u8 {
         return out;
     }
     if (k == 27) || (k == 5) {
+        if ty_mode(&mut c, ty) != 0 {
+            push_bytes(&mut out, "&mut ");
+        }
         out.push(91);
         if k == 5 {
             push_bytes(&mut out, "u8");
@@ -38733,16 +38976,68 @@ fn prepend_impl_params(c: &mut C) {
 // Coherence is symmetric, unlike call-site matching. Distinct nominal heads
 // prove disjointness; parameters from either head can still be instantiated.
 // Bounds are not negative evidence: a future impl may satisfy them.
-fn heads_intersect(c: &mut C, x: u64, y: u64) -> bool {
-    left := base_type(&mut c, x);
-    right := base_type(&mut c, y);
+fn heads_has_param(c: &mut C, ty: u64) -> bool {
+    t := base_type(&mut c, ty);
+    k := ty_kind(&mut c, t);
+    if k == 9 {
+        return true;
+    }
+    if k == 8 {
+        ts := type_args(&mut c, t);
+        for i in ts.len() {
+            if heads_has_param(&mut c, ts[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (k == 6) || (k == 7) || (k == 27) || (k == 13) || (k == 14) || (k == 16) || (k == 29) || (k == 38) {
+        return heads_has_param(&mut c, ty_arg(&mut c, t));
+    }
+    return false;
+}
+fn heads_unify(c: &mut C, x: u64, y: u64, map_l: &mut []u64, map_r: &mut []u64) -> bool {
+    mut left := base_type(&mut c, x);
+    mut right := base_type(&mut c, y);
+    while (ty_kind(&mut c, left) == 9) && (ty_arg(&mut c, left) < map_l.len()) && (map_l[ty_arg(&mut c, left)] != NO_TYPE) {
+        left = base_type(&mut c, map_l[ty_arg(&mut c, left)]);
+    }
+    while (ty_kind(&mut c, right) == 9) && (ty_arg(&mut c, right) < map_r.len()) && (map_r[ty_arg(&mut c, right)] != NO_TYPE) {
+        right = base_type(&mut c, map_r[ty_arg(&mut c, right)]);
+    }
     kl := ty_kind(&mut c, left);
     kr := ty_kind(&mut c, right);
-    if (kl == 9) || (kr == 9) || (same_type(&mut c, left, right) != 0) {
+    if (kl == 9) && (kr == 9) {
+        return true;
+    }
+    if kl == 9 {
+        idx := ty_arg(&mut c, left);
+        while map_l.len() <= idx {
+            map_l.push(NO_TYPE);
+        }
+        if !heads_has_param(&mut c, right) {
+            map_l[idx] = right;
+        }
+        return true;
+    }
+    if kr == 9 {
+        idx := ty_arg(&mut c, right);
+        while map_r.len() <= idx {
+            map_r.push(NO_TYPE);
+        }
+        if !heads_has_param(&mut c, left) {
+            map_r[idx] = left;
+        }
+        return true;
+    }
+    if same_type(&mut c, left, right) != 0 {
         return true;
     }
     if kl != kr {
         return false;
+    }
+    if kl == 5 {
+        return is_str(&mut c, left) == is_str(&mut c, right);
     }
     if kl == 8 {
         if ty_arg(&mut c, left) != ty_arg(&mut c, right) {
@@ -38754,7 +39049,7 @@ fn heads_intersect(c: &mut C, x: u64, y: u64) -> bool {
             return false;
         }
         for i in l.len() {
-            if !heads_intersect(&mut c, l[i], r[i]) {
+            if !heads_unify(&mut c, l[i], r[i], &mut map_l, &mut map_r) {
                 return false;
             }
         }
@@ -38764,9 +39059,14 @@ fn heads_intersect(c: &mut C, x: u64, y: u64) -> bool {
         if ty_mode(&mut c, left) != ty_mode(&mut c, right) {
             return false;
         }
-        return heads_intersect(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right));
+        return heads_unify(&mut c, ty_arg(&mut c, left), ty_arg(&mut c, right), &mut map_l, &mut map_r);
     }
     return false;
+}
+fn heads_intersect(c: &mut C, x: u64, y: u64) -> bool {
+    mut ml := []u64();
+    mut mr := []u64();
+    return heads_unify(&mut c, x, y, &mut ml, &mut mr);
 }
 fn intersects_impl(c: &mut C, contract: u64, ty: u64, args: &[u64]) -> bool {
     impl_index_sync(&mut c);
@@ -38778,13 +39078,18 @@ fn intersects_impl(c: &mut C, contract: u64, ty: u64, args: &[u64]) -> bool {
         k := c.impl_by_contract[contract][i];
         other := c.implementations[k].ty;
         arity := c.implementations[k].args.len();
-        if (args.len() != arity) || !heads_intersect(&mut c, ty, other) {
+        if args.len() != arity {
+            continue;
+        }
+        mut ml := []u64();
+        mut mr := []u64();
+        if !heads_unify(&mut c, ty, other, &mut ml, &mut mr) {
             continue;
         }
         mut possible := true;
         for j in args.len() {
             a := c.implementations[k].args[j];
-            if !heads_intersect(&mut c, args[j], a) {
+            if !heads_unify(&mut c, args[j], a, &mut ml, &mut mr) {
                 possible = false;
                 break;
             }
@@ -59622,6 +59927,7 @@ fn special_key(c: &mut C, index: u64) -> []u8 {
     owner := symbol_unit(&mut c, module);
     iface_ws(&mut out, owner);
     sets := function_constraints(&c, template);
+    feqs_sn := copy_numbers(&c.func_eqs);
     for j in sets.len() {
         if sets[j].len() != 0 { keyed_closure = 1; }
     }
@@ -59640,7 +59946,12 @@ fn special_key(c: &mut C, index: u64) -> []u8 {
             if id < CALLABLE_BOUND {
                 out.push(1);
                 iface_w_iface_ref(&mut c, &mut out, id);
-                selected := find_implementation(&mut c, id, ty);
+                bargs := bound_iface_args_in_slice(&mut c, &feqs_sn, 4, template, true, i, id, ty, &args, true);
+                selected := if bargs.len() != 0 {
+                    find_implementation_args(&mut c, id, ty, bargs)
+                } else {
+                    find_implementation(&mut c, id, ty)
+                };
                 key_impl(&mut c, &mut out, selected);
             } else {
                 out.push(0);
@@ -61461,6 +61772,31 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             }
             if c.raw == 0 {
                 formal := c.params[template_first + index];
+                if (types != 0) && (ty_kind(&mut c, formal) == 9) && (ty_mode(&mut c, v.ty) != 0) {
+                    vk := ty_kind(&mut c, v.ty);
+                    if (vk == 7) || (vk == 5) || (vk == 27) {
+                        tp := ty_arg(&mut c, formal);
+                        mut has_bk := false;
+                        if tp < c.funcs[f - 1].constraints.len() {
+                            for ci in c.funcs[f - 1].constraints[tp].len() {
+                                cid := c.funcs[f - 1].constraints[tp][ci];
+                                if (cid < CALLABLE_BOUND) && (cid != 0) && (cid <= c.interfaces.len())
+                                    && same(c.interfaces[cid - 1].module, "hashmap") && same(c.interfaces[cid - 1].name, "BorrowedKey") {
+                                    has_bk = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if has_bk {
+                            if vk == 7 {
+                                v = place_slot(&mut c, v.t, v.ty, 0);
+                            } else {
+                                shared_vty := intern_full(&mut c, vk, ty_arg(&mut c, v.ty), 0, type_regions(&mut c, v.ty));
+                                v = reborrow_view_as(&mut c, v, shared_vty);
+                            }
+                        }
+                    }
+                }
                 if types != 0 {
                     infer_union_member(&mut c, formal, v.ty, &mut map);
                     mut resolved := 1;
@@ -61810,13 +62146,42 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
     }
     // A parameter only an associated-type equality names (`fn try_collect<E, T, I: Iterator<Item = E!T>>(it: I)`)
     // is fixed once `I` is known by matching `I::Item` against the bound's type pattern.
+    // If calling an interface method (`contract != 0`) with explicit interface type params
+    // on a bounded type parameter (`Q: BorrowedKey<K>`), fill any uninferred interface args from the bound.
+    if numbers_contain(&map, NO_TYPE) && (c.funcs[f - 1].contract != 0) && (map.len() != 0) && (map[0] != NO_TYPE) {
+        icon := c.funcs[f - 1].contract;
+        np := c.interfaces[icon - 1].params.len();
+        if (np != 0) && (map.len() >= np + 1) {
+            mut bargs := []u64();
+            if ty_kind(&mut c, map[0]) == 9 {
+                ae := copy_numbers(&c.assoc_eqs);
+                bargs = bound_iface_args_in_slice(&mut c, &ae, 3, 0, false, ty_arg(&mut c, map[0]), icon, map[0], &[]u64(), false);
+            } else if (ty_kind(&mut c, map[0]) == 10) && (c.current_spec != 0) {
+                tmpl := c.specs[c.current_spec - 1].template;
+                fe := copy_numbers(&c.func_eqs);
+                cur_b := copy_numbers(&c.bindings);
+                for bi in cur_b.len() {
+                    if cur_b[bi] == map[0] {
+                        bargs = bound_iface_args_in_slice(&mut c, &fe, 4, tmpl, true, bi, icon, map[0], &cur_b, false);
+                        break;
+                    }
+                }
+            }
+            for k in bargs.len() {
+                if (1 + k < map.len()) && (map[1 + k] == NO_TYPE) && (bargs[k] != NO_TYPE) {
+                    map[1 + k] = bargs[k];
+                }
+            }
+        }
+    }
     if numbers_contain(&map, NO_TYPE) && (c.func_eqs.len() != 0) {
         eqs := copy_numbers(&c.func_eqs);
         for e in eqs.len() / 4 {
             if eqs[4 * e] == f - 1 {
                 ep := eqs[4 * e + 1];
-                if (ep < map.len()) && (map[ep] != NO_TYPE) {
-                    given := project(&mut c, map[ep], eqs[4 * e + 2]);
+                mode := eqs[4 * e + 2];
+                if (ep < map.len()) && (map[ep] != NO_TYPE) && (mode % 1024 < IFACE_ARG_OFFSET) {
+                    given := project(&mut c, map[ep], mode);
                     if given != NO_TYPE {
                         infer_expected(&mut c, eqs[4 * e + 3], given, &mut map);
                     }
@@ -62308,7 +62673,7 @@ fn specialized_function_value(c: &mut C, index: u64, map: []u64) -> Val {
     require_droppable(&mut c, &map, index);
     instance_call(&mut c, index, &map);
     require_constraints(&mut c, &map, &function_bounds(&c, index));
-    require_interfaces(&mut c, &map, &function_constraints(&c, index));
+    require_interfaces(&mut c, &map, &iface_method_constraints(&mut c, index, &map));
     require_assoc_eqs(&mut c, index, &map);
     mut params := []u64();
     for i in count {
@@ -81427,7 +81792,23 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 }
             }
             if picked_contract != 0 {
-                mut impl_id := find_implementation(&mut c, picked_contract, concrete);
+                mut bound_iargs := []u64();
+                if c.current_spec != 0 {
+                    tmpl := c.specs[c.current_spec - 1].template;
+                    fe := copy_numbers(&c.func_eqs);
+                    cur_b := copy_numbers(&c.bindings);
+                    for bi in cur_b.len() {
+                        if cur_b[bi] == xty {
+                            bound_iargs = bound_iface_args_in_slice(&mut c, &fe, 4, tmpl, true, bi, picked_contract, concrete, &cur_b, true);
+                            break;
+                        }
+                    }
+                }
+                mut impl_id := if bound_iargs.len() != 0 {
+                    find_implementation_args(&mut c, picked_contract, concrete, bound_iargs)
+                } else {
+                    find_implementation(&mut c, picked_contract, concrete)
+                };
                 if impl_id == 0 {
                     impl_index_sync(&mut c);
                     if picked_contract < c.impl_by_contract.len() {
@@ -88143,6 +88524,16 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             copy_place(&mut c, copied, elem);
             return val(copied, elem);
         }
+        if (access == 0) && ((ty_kind(&mut c, elem) != 10) || spec_is_copy(&mut c, elem)) && is_borrow_copy_record(&mut c, elem) {
+            copied := if framed(&mut c, elem) { frame_copy(&mut c, slot, elem) } else { ref_load(&mut c, slot, elem) };
+            own(&mut c, copied, elem);
+            dst := place_of(&mut c, copied);
+            if (root != 0) && (dst != 0) {
+                copy_shared_bonds(&mut c, root, dst);
+            }
+            release_temporary(&mut c, slot);
+            return val(copied, elem);
+        }
         if (access == 0) && (tparam_is_copy(&mut c, elem) || spec_is_copy(&mut c, elem)) {
             if is_array(&mut c, base_type(&mut c, elem)) {
                 copied := array_fresh_copy(&mut c, slot, elem);
@@ -91262,31 +91653,30 @@ fn map_index_assignment(c: &mut C) {
             oldref = map_lookup(&mut c, mapty, receiver, keyref, 0);
         }
         is_str_append := (operator == 262) && (ty_kind(&mut c, valuety) == 4);
-        if !is_str_append && !(integer(&mut c, valuety) || is_float(&mut c, valuety)) {
-            fail(&mut c, "compound map assignment needs numeric values");
-        }
-        if !is_str_append {
-            get(&mut c, oldref.t, "%rax");
-            o(&mut c, "movq (%rax),%rax\n");
-            oldvalue = save(&mut c);
+        is_num := integer(&mut c, valuety) || is_float(&mut c, valuety);
+        if is_num {
+            oldvalue = ref_load(&mut c, oldref.t, valuety);
         }
     }
     expect(&mut c, "]");
     advance(&mut c);
     temps := c.resources.len();
     is_str_append_rhs := (operator == 262) && (ty_kind(&mut c, valuety) == 4);
-    value := if is_str_append_rhs { expr_expected(&mut c, 0, NO_TYPE) } else { context_value(&mut c, valuety) };
+    is_num_rhs := integer(&mut c, valuety) || is_float(&mut c, valuety);
+    is_user_op_rhs := (operator != 61) && !is_str_append_rhs && !is_num_rhs;
+    value := if is_str_append_rhs || is_user_op_rhs { expr_expected(&mut c, 0, NO_TYPE) } else { context_value(&mut c, valuety) };
     expect(&mut c, ";");
     temp_end := c.resources.len();
     mut held := if is_str_append_rhs { value } else { move_value(&mut c, value) };
     // Materialize the RHS before ending its expression-only loans. References retained in
-    // held keep their loans alive and therefore still prevent an invalid map mutation.
+    // held (including unmoved `&str` slices in `is_str_append_rhs`) keep their loans alive
+    // and therefore still prevent an aliasing map mutation (`m["a"] += m["a"].trim()`).
     mut j := temp_end;
     while temps < j {
         j -= 1;
         // stays: a vector element read is a loan, so it conflicts with the call's &mut.
         slot := c.resources[j].slot;
-        if !is_local_slot(&mut c, slot) {
+        if !is_local_slot(&mut c, slot) && (!is_str_append_rhs || (slot != held.t)) {
             release(&mut c, j);
         }
     }
@@ -91340,9 +91730,18 @@ fn map_index_assignment(c: &mut C) {
                 invoke(&mut c, "rt_append_text", two(dst, b.t));
             }
             release_temporary(&mut c, b.t);
-        } else {
+        } else if is_num_rhs {
             held = compound_value(&mut c, op, oldvalue, held, valuety);
             old := exchange_into(&mut c, target, held);
+            release_slot(&mut c, old.t);
+        } else {
+            lhs_ref := place_slot(&mut c, target.t, target.ty, 0);
+            nv := operator_call(&mut c, op, lhs_ref, held);
+            release_slot(&mut c, lhs_ref.t);
+            if nv.ty == NO_TYPE {
+                fail(&mut c, "compound map assignment needs numeric values or an operator interface");
+            }
+            old := exchange_into(&mut c, target, nv);
             release_slot(&mut c, old.t);
         }
         if keypin.t != 0 {
@@ -92099,7 +92498,9 @@ fn index_assignment(c: &mut C) {
                 old_val := exchange_into(&mut c, target, nv);
                 discard_value(&mut c, old_val);
             } else {
-                nv := operator_call(&mut c, op, target, v);
+                lhs_ref := place_slot(&mut c, target.t, target.ty, 0);
+                nv := operator_call(&mut c, op, lhs_ref, v);
+                release_slot(&mut c, lhs_ref.t);
                 if nv.ty == NO_TYPE {
                     fail(&mut c, "compound map assignment needs numeric values or an operator interface");
                 }
@@ -95648,6 +96049,8 @@ fn string_append_assign(c: &mut C, id: u64, target: u64, through: u64, expected:
     // already excludes other loans; a binding is checked here as `s.append(t)` would be.
     if through == 0 {
         require_write(&mut c, dst);
+    } else {
+        require_write(&mut c, target);
     }
     if bk == 4 {
         invoke(&mut c, "rt_append", two(dst, b.t));
