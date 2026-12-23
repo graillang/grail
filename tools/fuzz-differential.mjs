@@ -928,6 +928,9 @@ fn main() {
     fin := cell.stage.load();
     mut fin_n := 0u64;
     if fin == ${p}Stage::Done { fin_n = 7; }
+    arr_c: [3]${p}Code = [${p}Code::A, ${p}Code::B, ${p}Code::C];
+    arr_d: [3]${p}Delta = [${p}Delta::Lo, ${p}Delta::Mid, ${p}Delta::Hi];
+    if arr_c[1] == ${p}Code::B && arr_d[0] < arr_d[2] { score += 512; }
     na := ${p}decode_code_no_alloc(${a1}) + ${p}decode_code_no_alloc(${missU8});
     println(f"{score}:{v}:{stepped}:{fin_n}:{na}:{${p}Code::B}:{${p}Delta::Mid}:{${p}Stage::Active}");
 }
@@ -1172,6 +1175,94 @@ fn main() {
   };
 }
 
+function genPhase4GenericOps(rng, multiMod) {
+  const k1 = rng.int(1, 30);
+  const k2 = rng.int(31, 60);
+  const k3 = rng.int(2, 9);
+  const helper = `module helper;
+use ops;
+use order;
+
+pub fn cmp_all<T: ops::Eq + order::Ord>(a: &T, b: &T, xs: &[T]) -> bool {
+    (a == a) && (a != b) && (a < b) && (a <= b) && (b > a) && (b >= a)
+        && (a.* == xs[0]) && (xs[0] < xs[1]) && (xs[1] >= xs[0])
+}
+
+pub fn arith_chain<T: ops::Add<Output = T> + ops::Sub<Output = T> + ops::Mul<Output = T> + ops::Neg<Output = T>>(a: &T, b: &T, xs: &[T]) -> T {
+    s := (a + b) * (xs[1] - xs[0]);
+    -(s - a.*)
+}
+
+pub fn bit_mix<T: ops::BitAnd<Output = T> + ops::BitOr<Output = T> + ops::BitXor<Output = T> + ops::Not<Output = T>>(a: &T, b: &T) -> T {
+    (~a.* & b.*) | (a ^ b)
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use ops;
+use order;
+${multiMod ? '' : helper.replace(/^module helper;\nuse ops;\nuse order;\n/, '')}
+$derive(Eq, Ord)
+struct Meter {
+    val: i64,
+    label: string,
+}
+
+impl ops::Add for Meter {
+    type Output = Meter;
+    fn add(&self, o: &Self) -> Self {
+        Meter { val: self.val + o.val, label: f"{self.label}+{o.label}" }
+    }
+}
+impl ops::Sub for Meter {
+    type Output = Meter;
+    fn sub(&self, o: &Self) -> Self {
+        Meter { val: self.val - o.val, label: f"{self.label}-{o.label}" }
+    }
+}
+impl ops::Mul for Meter {
+    type Output = Meter;
+    fn mul(&self, o: &Self) -> Self {
+        Meter { val: self.val * o.val, label: f"{self.label}*{o.label}" }
+    }
+}
+impl ops::Neg for Meter {
+    type Output = Meter;
+    fn neg(&self) -> Self {
+        Meter { val: -self.val, label: f"-{self.label}" }
+    }
+}
+
+fn main() {
+    a := ${k1}i64;
+    b := ${k2}i64;
+    nums := []i64[${k1}i64, ${k2}i64];
+    c_int := ${p}cmp_all(&a, &b, &nums);
+    r_int := ${p}arith_chain(&a, &b, &nums);
+    x1 := ${k3}u64;
+    x2 := ${k1}u64;
+    rb := ${p}bit_mix(&x1, &x2);
+    sa := "alpha".to_string();
+    sb := "beta".to_string();
+    sv := []string["alpha".to_string(), "beta".to_string()];
+    c_str := ${p}cmp_all(&sa, &sb, &sv);
+    ma := Meter { val: ${k1}i64, label: "a".to_string() };
+    mb := Meter { val: ${k2}i64, label: "b".to_string() };
+    mv := []Meter[
+        Meter { val: ${k1}i64, label: "x".to_string() },
+        Meter { val: ${k2}i64, label: "y".to_string() },
+    ];
+    c_m := ${p}cmp_all(&ma, &mb, &mv);
+    r_m := ${p}arith_chain(&ma, &mb, &mv);
+    println(f"{c_int}:{r_int}:{rb}:{c_str}:{c_m}:{r_m.val}:{ma.label}:{mb.label}");
+}
+`;
+  return {
+    family: 'phase4_generic_ops',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
 const VALID_GENERATORS = [
   genArithmeticNarrowFloat,
   genEnumsResultsMatch,
@@ -1187,6 +1278,7 @@ const VALID_GENERATORS = [
   genPhase3MultiPayloadStructVariants,
   genPhase3UnifiedPatternsS16,
   genPhase4CopyBound,
+  genPhase4GenericOps,
 ];
 
 function generateValid(seed, index) {
@@ -1207,7 +1299,10 @@ function generateInvalid(seed, index) {
   const k = rng.int(1, 50);
 
   if (cls === 'type') {
-    const variant = rng.int(0, 5);
+    const variant = rng.int(0, 6);
+    if (variant === 6) {
+      return { cls, kind: 'type_copy_bound_noncopy', files: { 'main.grl': `fn dup<T: Copy>(x: T) -> (T, T) { (x, x) }\nfn main() { s := "nc_${k}".to_string(); _ := dup(s); }\n` } };
+    }
     if (variant === 0) {
       return { cls, kind: 'type_binding_mismatch', files: { 'main.grl': `fn main() { x: u64 = "bad_${k}"; _ := x; }\n` } };
     }
