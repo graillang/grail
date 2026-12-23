@@ -165,11 +165,13 @@ For a scalar on the left of an operator, use a type you own, as in `Scale { n: 2
 Implement an interface from `ops` and the operator works on your type (Rust's `std::ops`):
 `ops::Add<Rhs>`, `Sub`, `Mul`, `Div` and `Rem` give `+ - * / %`, `BitAnd`, `BitOr`, `BitXor`, `Shl`
 and `Shr` give `& | ^ << >>` (each naming its result with `type Output`), `Neg` and `Not` give unary
-`-` and `!`, and `Index<Idx>`/`IndexMut<Idx>` give `v[i]`. A compound assignment such as `p += q`
-is `p = p + q` on a type that implements `Add`, so it needs no interface of its own. `ops::Eq` gives
-`==` and `!=` (borrowing the operands), and `order::Ord`'s `less` gives `<`, `<=`, `>` and `>=`. A
-generic function bounded by one, `fn sum3<T: ops::Add>(a: T, b: T, c: T) -> T { return a + b + c; }`,
-takes records and the built-in numbers alike.
+`-` and `~`, and `Index<Idx>`/`IndexMut<Idx>` give `v[i]`. Every operator method borrows its
+operands (`&self` and `rhs: &Rhs`), matching `ops::Eq` (`==`, `!=`) and `order::Ord` (`<`, `<=`,
+`>`, `>=`), so generic code can compare or compute on `&T`, `&mut T`, slice elements `xs[i]`,
+fields, and `a.*` without requiring `T: Copy`. A compound assignment such as `p += q` is `p = p + q`
+on a type that implements `Add`, so it needs no interface of its own. A generic function bounded by
+one, `fn sum3<T: ops::Add<Output = T>>(a: &T, b: &T, c: &T) -> T { a + b + c }`, takes records and
+the built-in numbers alike.
 
 {{example:operator-overloading}}
 

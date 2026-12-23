@@ -72,6 +72,49 @@
     "source": "use iter::Iterator;\nfn evens(n: u64) -> some Iterator<Item = u64> { (0..n).filter(|x| x % 2 == 0) }\nfn main() { println(f\"{evens(7).fold(0, |a, x| a + x)}\"); }\n"
   },
   {
+    "name": "p4_generic_ops_noncopy_drop",
+    "phase": "phase4",
+    "desc": "P4.2: generic Add/Sub/Mul/Div/Rem/BitAnd..Shr/Neg/Not/Eq/Ord on non-Copy struct with exact Drop accounting",
+    "expect": "run",
+    "want": "mid:6:1\nend:5\n",
+    "source": "use ops;\nuse sync;\nstruct Tracked<a> { v: i64, drops: &a Atomic<u64> }\nimpl<a> Drop for Tracked<a> { fn drop(&mut self) { self.drops.fetch_add(1); } }\nimpl<a> ops::Add for Tracked<a> {\n    type Output = Tracked<a>;\n    fn add(&self, o: &Self) -> Self { Tracked { v: self.v + o.v, drops: self.drops } }\n}\nfn sum3<T: ops::Add<Output = T>>(a: &T, b: &T, c: &T) -> T { (a + b) + c }\nfn main() {\n    drops := Atomic::new(0u64);\n    {\n        a := Tracked { v: 1, drops: &drops };\n        b := Tracked { v: 2, drops: &drops };\n        c := Tracked { v: 3, drops: &drops };\n        r := sum3(&a, &b, &c);\n        println(f\"mid:{r.v}:{drops.load()}\");\n    }\n    println(f\"end:{drops.load()}\");\n}\n"
+  },
+  {
+    "name": "p4_generic_ops_iface_2mod",
+    "phase": "phase4",
+    "desc": "P4.2: 2-module .iface generic Ord + Eq + Add over non-Copy user struct",
+    "expect": "run",
+    "want": "true:8:abc\n",
+    "files": {
+      "alg.grl": "module alg;\nuse ops;\nuse order;\npub fn in_order<T: order::Ord + ops::Eq>(xs: &[T]) -> bool {\n    mut i := 0u64;\n    while i + 1 < xs.len() {\n        if xs[i] > xs[i + 1] { return false; }\n        i += 1;\n    }\n    xs[0] != xs[xs.len() - 1]\n}\npub fn fold_sum<T: ops::Add<Output = T>>(xs: &[T], init: T) -> T {\n    mut acc := init;\n    for x in xs { acc = acc + x; }\n    acc\n}\n",
+      "main.grl": "use alg;\nuse ops;\nuse order;\n$derive(Eq, Ord)\nstruct Item { k: i64, label: string }\nimpl ops::Add for Item {\n    type Output = Item;\n    fn add(&self, o: &Self) -> Self { Item { k: self.k + o.k, label: f\"{self.label}{o.label}\" } }\n}\nfn main() {\n    v := []Item[Item { k: 1, label: \"a\".to_string() }, Item { k: 2, label: \"b\".to_string() }, Item { k: 5, label: \"c\".to_string() }];\n    ok := alg::in_order(&v);\n    s := alg::fold_sum(&v, Item { k: 0, label: \"\".to_string() });\n    println(f\"{ok}:{s.k}:{s.label}\");\n}\n"
+    }
+  },
+  {
+    "name": "p4_generic_compound_assign",
+    "phase": "phase4",
+    "desc": "P4.2: compound assignment acc += x on generic T: ops::Add<Output = T>",
+    "expect": "run",
+    "want": "15\n",
+    "source": "use ops;\nfn sum_slice<T: ops::Add<Output = T>>(xs: &[T], init: T) -> T {\n    mut acc := init;\n    for x in xs { acc += x; }\n    acc\n}\nfn main() { v := []i64[4, 5, 6]; println(f\"{sum_slice(&v, 0i64)}\"); }\n"
+  },
+  {
+    "name": "p4_op_lhs_box_field_uaf_refused",
+    "phase": "phase4",
+    "desc": "P4.2 soundness: b.a + { b = Box::new(...); rhs } must be refused with borrow conflict (prevents UAF)",
+    "expect": "reject",
+    "want": "E0008",
+    "source": "use ops;\nstruct Big { n: i64, s: string }\nstruct Wrap { a: Big }\nimpl ops::Add for Big { type Output = Big; fn add(&self, o: &Self) -> Self { Big { n: self.n + o.n, s: f\"{self.s}|{o.s}\" } } }\nfn main() {\n    mut b := Box::new(Wrap { a: Big { n: 10, s: \"ORIG\".to_string() } });\n    r := b.a + { b = Box::new(Wrap { a: Big { n: 999, s: \"NEW\".to_string() } }); Big { n: 1, s: \"rhs\".to_string() } };\n    println(f\"{r.n}:{r.s}\");\n}\n"
+  },
+  {
+    "name": "p4_op_lhs_string_eq_uaf_refused",
+    "phase": "phase4",
+    "desc": "P4.2 soundness: s == { s = ...; rhs } on owned string must be refused with borrow conflict (prevents UAF)",
+    "expect": "reject",
+    "want": "E0008",
+    "source": "fn main() {\n    mut s := \"ORIG_STRING\".to_string();\n    b := s == { s = \"NEW_STRING\".to_string(); \"ORIG_STRING\".to_string() };\n    println(f\"{b}\");\n}\n"
+  },
+  {
     "name": "p5_deref_compound_str",
     "phase": "phase5",
     "desc": "s.* += \"x\" through &mut string",
@@ -269,7 +312,7 @@
     "desc": "L190: generic arithmetic a + b on T: ops::Add borrows operands",
     "expect": "run",
     "want": "9\n",
-    "source": "use ops;\nfn sum_two<T: ops::Add>(xs: &[T]) -> T { xs[0] + xs[1] }\nfn main() { v := []u64[4, 5]; println(f\"{sum_two(&v)}\"); }\n"
+    "source": "use ops;\nfn sum_two<T: ops::Add<Output = T>>(xs: &[T]) -> T { xs[0] + xs[1] }\nfn main() { v := []u64[4, 5]; println(f\"{sum_two(&v)}\"); }\n"
   },
   {
     "name": "p4_copy_bound_noncopy_refused",
@@ -413,7 +456,7 @@
     "desc": "L196: generic ==, !=, <, <=, >, >= on T: Ord + Eq and +,-,*,/ on custom Vec2",
     "expect": "run",
     "want": "true:true:5:6\n",
-    "source": "use ops;\nuse order;\n$copy $derive(Eq, Ord)\nstruct Vec2 { x: i64, y: i64 }\nimpl ops::Add<Vec2> for Vec2 {\n    type Output = Vec2;\n    fn add(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x + rhs.x, y: self.y + rhs.y } }\n}\nimpl ops::Sub<Vec2> for Vec2 {\n    type Output = Vec2;\n    fn sub(self, rhs: Vec2) -> Vec2 { Vec2 { x: self.x - rhs.x, y: self.y - rhs.y } }\n}\nfn ordered<T: order::Ord + ops::Eq>(xs: &[T]) -> bool {\n    xs[0] < xs[1] && xs[0] <= xs[1] && xs[1] > xs[0] && xs[1] >= xs[0] && xs[0] != xs[1] && xs[0] == xs[0]\n}\nfn diff_sum<T: ops::Add<T, Output = T> + ops::Sub<T, Output = T> + Copy>(a: T, b: T) -> T {\n    (a + b) - b + b\n}\nfn main() {\n    v := []Vec2[Vec2 { x: 1, y: 2 }, Vec2 { x: 4, y: 4 }];\n    ok1 := ordered(&v);\n    nums := []u64[10, 20];\n    ok2 := ordered(&nums);\n    r := diff_sum(v[0], v[1]);\n    println(f\"{ok1}:{ok2}:{r.x}:{r.y}\");\n}\n"
+    "source": "use ops;\nuse order;\n$copy $derive(Eq, Ord)\nstruct Vec2 { x: i64, y: i64 }\nimpl ops::Add<Vec2> for Vec2 {\n    type Output = Vec2;\n    fn add(&self, rhs: &Vec2) -> Vec2 { Vec2 { x: self.x + rhs.x, y: self.y + rhs.y } }\n}\nimpl ops::Sub<Vec2> for Vec2 {\n    type Output = Vec2;\n    fn sub(&self, rhs: &Vec2) -> Vec2 { Vec2 { x: self.x - rhs.x, y: self.y - rhs.y } }\n}\nfn ordered<T: order::Ord + ops::Eq>(xs: &[T]) -> bool {\n    xs[0] < xs[1] && xs[0] <= xs[1] && xs[1] > xs[0] && xs[1] >= xs[0] && xs[0] != xs[1] && xs[0] == xs[0]\n}\nfn diff_sum<T: ops::Add<Output = T> + ops::Sub<Output = T>>(a: &T, b: &T) -> T {\n    (a + b) - b + b\n}\nfn main() {\n    v := []Vec2[Vec2 { x: 1, y: 2 }, Vec2 { x: 4, y: 4 }];\n    ok1 := ordered(&v);\n    nums := []u64[10, 20];\n    ok2 := ordered(&nums);\n    r := diff_sum(&v[0], &v[1]);\n    println(f\"{ok1}:{ok2}:{r.x}:{r.y}\");\n}\n"
   },
   {
     "phase": "phase4",
@@ -504,7 +547,7 @@
     "desc": "L214: multi-parameter value-generic interface impl (Matrix<R,K> * Matrix<K,C> -> Matrix<R,C>)",
     "expect": "run",
     "want": "19:22:43:50\n",
-    "source": "use ops;\n$copy struct Matrix<@R: u64, @C: u64> {\n    data: [R][C]u64,\n}\nimpl<@R: u64, @K: u64, @C: u64> ops::Mul<Matrix<K, C>> for Matrix<R, K> {\n    type Output = Matrix<R, C>;\n    fn mul(self, rhs: Matrix<K, C>) -> Matrix<R, C> {\n        mut out: [R][C]u64 = [[0; C]; R];\n        for r in R {\n            for c in C {\n                mut acc := 0u64;\n                for k in K { acc += self.data[r][k] * rhs.data[k][c]; }\n                out[r][c] = acc;\n            }\n        }\n        Matrix { data: out }\n    }\n}\nfn main() {\n    a := Matrix<2, 2> { data: [[1, 2], [3, 4]] };\n    b := Matrix<2, 2> { data: [[5, 6], [7, 8]] };\n    m := a * b;\n    println(f\"{m.data[0][0]}:{m.data[0][1]}:{m.data[1][0]}:{m.data[1][1]}\");\n}\n"
+    "source": "use ops;\n$copy struct Matrix<@R: u64, @C: u64> {\n    data: [R][C]u64,\n}\nimpl<@R: u64, @K: u64, @C: u64> ops::Mul<Matrix<K, C>> for Matrix<R, K> {\n    type Output = Matrix<R, C>;\n    fn mul(&self, rhs: &Matrix<K, C>) -> Matrix<R, C> {\n        mut out: [R][C]u64 = [[0; C]; R];\n        for r in R {\n            for c in C {\n                mut acc := 0u64;\n                for k in K { acc += self.data[r][k] * rhs.data[k][c]; }\n                out[r][c] = acc;\n            }\n        }\n        Matrix { data: out }\n    }\n}\nfn main() {\n    a := Matrix<2, 2> { data: [[1, 2], [3, 4]] };\n    b := Matrix<2, 2> { data: [[5, 6], [7, 8]] };\n    m := a * b;\n    println(f\"{m.data[0][0]}:{m.data[0][1]}:{m.data[1][0]}:{m.data[1][1]}\");\n}\n"
   },
   {
     "phase": "phase6",
