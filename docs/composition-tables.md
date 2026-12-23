@@ -6,9 +6,9 @@ Grail measures language completeness by compiling and running feature-pair compo
 through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Rule 7 and
 [Design Completion Plan](design/design-completion.md) Gate 1).
 
-- **Recorded baseline:** **1655 / 1684 (98.3%)** cells passing
+- **Recorded baseline:** **1675 / 1684 (99.5%)** cells passing
 - **Compiler crashes / ICEs:** **0** (distinct causes: [object Object])
-- **Remaining planned cells:** 29
+- **Remaining planned cells:** 9
 
 ## Summary by Table
 
@@ -17,13 +17,13 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 | `t01_patterns_x_positions` | Patterns x Positions | Phase 3 | Rule 7 | 69/69 | 0 | 0 | 100.0% |
 | `t02_variants_x_ops` | Enum Variants x Operations | Phase 3 | Rule 7 | 166/166 | 0 | 0 | 100.0% |
 | `t03_conversions_x_positions` | Automatic Conversions x Positions | Phase 1 | Rule 2 / Rule 7 | 170/170 | 0 | 0 | 100.0% |
-| `t04_captures_x_nesting_x_consumers` | Captures x Nesting x Consumers | Phase 6 | Rule 6 | 60/76 | 16 | 0 | 78.9% |
+| `t04_captures_x_nesting_x_consumers` | Captures x Nesting x Consumers | Phase 6 | Rule 6 | 76/76 | 0 | 0 | 100.0% |
 | `t05_effects_x_call_routes` | Checked Effects x Call Routes | Phase 4 | Rule 4 | 74/74 | 0 | 0 | 100.0% |
 | `t06_contracts_x_call_routes` | Contracts x Call Routes | Phase 7 | Rule 11 | 28/37 | 9 | 0 | 75.7% |
 | `t07_generics_x_ops_bounds_dyn` | Generics x Operators, Bounds & dyn | Phase 4 | Rule 7 | 212/212 | 0 | 0 | 100.0% |
 | `t08_containers_x_elements` | Containers x Element Kinds | Phase 5 | Rule 7 | 92/92 | 0 | 0 | 100.0% |
 | `t09_borrows_x_contexts` | Borrows x Contexts | Phase 5 | Rule 1 | 206/206 | 0 | 0 | 100.0% |
-| `t10_errors_linear_x_control` | Errors & Linear Types x Control Flow | Phase 1 / 6 | Rule 1 / Rule 3 | 133/137 | 4 | 0 | 97.1% |
+| `t10_errors_linear_x_control` | Errors & Linear Types x Control Flow | Phase 1 / 6 | Rule 1 / Rule 3 | 137/137 | 0 | 0 | 100.0% |
 | `t11_literals_defaults_x_contexts` | Literals & Defaults x Contexts | Phase 5 | Rule 2 / Rule 7 | 152/152 | 0 | 0 | 100.0% |
 | `t12_const_generics_x_unification` | Value Generics x Unification | Phase 5 | Rule 7 | 80/80 | 0 | 0 | 100.0% |
 | `t13_type_diff_x_meeting_sites` | Type Difference x Meeting Sites | Phase 1 | Rule 7 | 124/124 | 0 | 0 | 100.0% |
@@ -34,13 +34,13 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 - **`t01_patterns_x_positions`**: **69/69 (100% complete)**
 - **`t02_variants_x_ops`**: **166/166 (100% complete)**
 - **`t03_conversions_x_positions`**: **170/170 (100% complete)**
-- **`t04_captures_x_nesting_x_consumers`** (60/76, 16 remaining): `captured_value_x_use_linear_FnOnce_generic`, `captured_value_x_use_linear_boxed`, `captured_value_x_use_linear_direct`, `captured_value_x_use_linear_nested_lists`, `captured_value_x_use_linear_nested_no_list`, `captured_value_x_use_linear_pool_job`, `captured_value_x_use_linear_spawn_across`, `captured_value_x_use_linear_thread`, … (+8 more)
+- **`t04_captures_x_nesting_x_consumers`**: **76/76 (100% complete)**
 - **`t05_effects_x_call_routes`**: **74/74 (100% complete)**
 - **`t06_contracts_x_call_routes`** (28/37, 9 remaining): `strict_impl_method`, `struct_len_predicate_allows_elem_write`, `battery_pv_arr256`, `battery_pv_byteidx`, `battery_pv_grid`, `battery_pv_half`, `battery_pv_half0`, `battery_pv_isempty`, … (+1 more)
 - **`t07_generics_x_ops_bounds_dyn`**: **212/212 (100% complete)**
 - **`t08_containers_x_elements`**: **92/92 (100% complete)**
 - **`t09_borrows_x_contexts`**: **206/206 (100% complete)**
-- **`t10_errors_linear_x_control`** (133/137, 4 remaining): `mu_ok_linear_closure_once`, `mu_ok_linear_struct_closure_once`, `mu_ok_linear_opt_closure_once`, `mu_ok_result_closure_once`
+- **`t10_errors_linear_x_control`**: **137/137 (100% complete)**
 - **`t11_literals_defaults_x_contexts`**: **152/152 (100% complete)**
 - **`t12_const_generics_x_unification`**: **80/80 (100% complete)**
 - **`t13_type_diff_x_meeting_sites`**: **124/124 (100% complete)**
