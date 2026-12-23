@@ -2100,7 +2100,7 @@ function genPhase5CtfeLocalItemsLoopBorrow(rng, multiMod) {
 $copy
 pub struct Pt { pub x: f64, pub y: f32 }
 
-fn mk_arr() -> [3]u64 { [10, 20, 30] }
+fn mk_arr() -> [3]u64 { mut a: [3]u64 = [0; 3]; for i in 3 { a[i] = (i + 1) * 10; } a }
 fn mk_pt() -> Pt { Pt { x: 2.5, y: 1.25f32 } }
 fn mk_vec() -> []u64 {
     mut v := []u64();
@@ -2108,8 +2108,8 @@ fn mk_vec() -> []u64 {
     v
 }
 
-pub static CARR: [3]u64 = mk_arr();
-pub static CPT: Pt = mk_pt();
+pub const CARR: [3]u64 = mk_arr();
+pub const CPT: Pt = mk_pt();
 pub static SVEC: []u64 = mk_vec();
 pub static SF64: f64 = 4.5 + 1.5;
 
@@ -2127,10 +2127,10 @@ pub fn best_match(xs: &[u64]) -> (&u64)? {
     best
 }
 
-pub fn longest_view<a>(xs: &a [&a str]) -> View<a>? {
+pub fn longest_view<a>(xs: &a [string]) -> View<a>? {
     mut best: View<a>? = None;
     for s in xs {
-        v := View { s: s.* };
+        v := View { s: &s[..] };
         if Some(b) := best {
             if v.s.len() > b.s.len() { best = Some(v); }
         } else {
@@ -2168,7 +2168,7 @@ fn main() {
 
     nums: []u64 = [${k1}, ${k2} + 50, ${k3}];
     bm := ${p}best_match(&nums[..]).expect("bm").*;
-    words: []&str = ["hi", "longest_word", "mid"];
+    words: []string = ["hi".to_string(), "longest_word".to_string(), "mid".to_string()];
     lw := ${p}longest_view(&words[..]).expect("lw").s;
 
     x := ${k3}u64;
@@ -2185,6 +2185,79 @@ fn main() {
 `;
   return {
     family: 'phase5_ctfe_local_items_loop_borrow',
+    multiMod,
+    files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
+  };
+}
+
+
+function genPhase6FnOnceLinearCaptures(rng, multiMod) {
+  const k1 = rng.int(1, 30);
+  const k2 = rng.int(1, 30);
+  const k3 = rng.int(1, 30);
+  const helper = `module helper;
+
+$linear
+pub struct Tok { pub id: u64 }
+impl Tok {
+    pub fn consume(self) -> u64 {
+        Tok { id } := self;
+        id
+    }
+}
+
+pub fn each_u64<F: FnMut(u64)>(xs: &[u64], mut f: F) {
+    for x in xs { f(x.*); }
+}
+`;
+  const p = multiMod ? 'helper::' : '';
+  const main = `${multiMod ? 'use helper;\n' : ''}use chan;
+${multiMod ? '' : helper.replace(/^module helper;\n/, '')}
+fn call_one(f: FnOnce() -> u64) -> u64 { f() }
+fn call_two_hop(f: FnOnce() -> u64) -> u64 { call_one(f) }
+
+fn main() {
+    t1 := ${p}Tok { id: ${k1} };
+    r1 := call_two_hop([move t1] || t1.consume());
+
+    t2 := ${p}Tok { id: ${k2} };
+    r2 := task_scope([move t2] |sc| -> u64 {
+        sc.spawn([move t2] || t2.consume()).join()
+    });
+
+    v: []u64 = [${k1}, ${k2}, ${k3}];
+    sl := &v[..];
+    s := "p6_ok";
+    f_sl := || sl[1] + s.len();
+    r3 := sl.len() + f_sl();
+
+    a := Atomic::new(${k1}u64);
+    ch: chan::Channel<u64> = chan::bounded(4);
+    m := Mutex::new(${k2}u64);
+    r4 := task_scope([&a, &ch, &m] |sc| -> u64 {
+        sc.spawn([&a, &ch, &m] || {
+            a.store(${k3});
+            _ := a.fetch_add(2);
+            ch.try_send(${k1} + ${k2}).ignore();
+            ch.close();
+            m.lock(|g| { g.* += 5; g.* })
+        }).join()
+    });
+    got := match ch.recv() { Ok(Some(x)) => x, Ok(None) => 0, Err(_) => 0 };
+
+    tags: []&str = ["a", "bb", "ccc"];
+    mut idx := 0u64;
+    mut tot := 0u64;
+    ${p}each_u64(&v[..], |n| {
+        tot += n + tags[idx].len();
+        idx += 1;
+    });
+
+    println(f"{r1}:{r2}:{r3}:{a.load()}:{got}:{r4}:{tot}");
+}
+`;
+  return {
+    family: 'phase6_fnonce_linear_captures',
     multiMod,
     files: multiMod ? { 'helper.grl': helper, 'main.grl': main } : { 'main.grl': main },
   };
@@ -2217,6 +2290,7 @@ const VALID_GENERATORS = [
   genPhase5FixedArraysValGenerics,
   genPhase5RangesUIndexLinVecBox,
   genPhase5CtfeLocalItemsLoopBorrow,
+  genPhase6FnOnceLinearCaptures,
 ];
 
 function generateValid(seed, index) {
@@ -2237,7 +2311,10 @@ function generateInvalid(seed, index) {
   const k = rng.int(1, 50);
 
   if (cls === 'type') {
-    const variant = rng.int(0, 10);
+    const variant = rng.int(0, 11);
+    if (variant === 11) {
+      return { cls, kind: 'borrow_slice_capture_mut_conflict', files: { 'main.grl': `fn main() { mut v: []u64 = [${k}, 2]; sl := &v[..]; f := || sl[0]; v.push(3); println(f"{f()}"); }\n` } };
+    }
     if (variant === 10) {
       return { cls, kind: 'type_param_iface_bound_mismatch', files: { 'main.grl': `use ops;\nfn scale<T: ops::Mul<f32, Output = T>>(x: &T, k: f32) -> T { x.* * k }\nfn main() { n := ${k}u64; _ := scale(&n, 2.0f32); }\n` } };
     }
@@ -2272,7 +2349,10 @@ function generateInvalid(seed, index) {
   }
 
   if (cls === 'size') {
-    const variant = rng.int(0, 7);
+    const variant = rng.int(0, 8);
+    if (variant === 8) {
+      return { cls, kind: 'must_use_once_loop_zero_iter', files: { 'main.grl': `$linear struct Tok { id: u64 }\nfn spend(t: Tok) -> u64 { Tok { id } := t; id }\nfn loop_call(n: u64, f: FnOnce() -> u64) -> u64 { mut s := 0u64; for _ in 0..n { s = f(); break; } s }\nfn main() { t := Tok { id: ${k} }; _ := loop_call(0, [move t] || spend(t)); }\n` } };
+    }
     if (variant === 7) {
       return { cls, kind: 'size_compile_time_shift_oob', files: { 'main.grl': `fn main() { _ := ${k}u8 << 8; }\n` } };
     }
