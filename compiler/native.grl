@@ -878,6 +878,9 @@ struct C {
     // --forge-index-facts: a test aid that treats every sequence index as proved in range, so the
     // checks --verify-facts keeps can be shown to fire on an access the proof got wrong.
     forge_index: u64,
+    // --forge-lin-mult=neg|overflow|missing / --verify-lin-cert (B1.1 controls)
+    forge_lin_mult: u64,
+    pv_lin_cert: validate::LinCert,
     // 1 while an element of a sequence is borrowed for an access (`v[i] = x`, `&mut v[i]`): the loan
     // is of the element, and nothing written through it can move the sequence's length.
     pv_element: u64,
@@ -2305,6 +2308,7 @@ fn build_brace_match(c: &mut C) {
             bmatch[open] = i + 1;
         }
     }
+    validate::append_index(&c.toks, &c.src, &mut bmatch);
     c.brace_match = bmatch;
     return;
 }
@@ -18494,7 +18498,28 @@ fn pv_lin_parse(c: &mut C, lo0: u64, hi0: u64, out: &mut LinExpr, aux: &mut []Li
         out.* = LinExpr { vars: [][]u8(), coefs: []i64(), konst: v };
         return true;
     }
-    if (c.pv_pred_mode == 0) && !pv_unsigned_term(&mut c, t) { return false; }
+    if c.pv_pred_mode == 0 {
+        if !pv_unsigned_term(&mut c, t) { return false; }
+    } else {
+        if pv_float_term(&mut c, t) { return false; }
+        is_len := (t.len() > 4) && same(t[(t.len() - 4)..], ".len");
+        if !is_len && (c.pv_pred_func != 0) && (c.pv_pred_func <= c.funcs.len()) {
+            pf_idx := c.pv_pred_func - 1;
+            mut dot := t.len();
+            for di in t.len() {
+                if t[di] == 46 { dot = di; break; }
+            }
+            if dot == t.len() {
+                for pi in c.funcs[pf_idx].pnames.len() {
+                    if same(c.funcs[pf_idx].pnames[pi], t) && (pi < c.funcs[pf_idx].count) {
+                        pty := c.params[c.funcs[pf_idx].first + pi];
+                        if is_float(&mut c, pty) { return false; }
+                        break;
+                    }
+                }
+            }
+        }
+    }
     out.* = LinExpr { vars: [][]u8[t], coefs: []i64[1], konst: 0 };
     return true;
 }
@@ -18757,6 +18782,64 @@ fn pv_lin_split_prod(v: &[u8], a_out: &mut []u8, b_out: &mut []u8) -> bool {
     a_out.* = v[1..sep].to_vec();
     b_out.* = v[(sep + 1)..].to_vec();
     return true;
+}
+fn pv_vd_lin_var(v: &[u8]) -> []u8 {
+    mut pa := []u8();
+    mut pb := []u8();
+    if pv_lin_split_prod(v, &mut pa, &mut pb) {
+        va := pv_vd_lin_var(pa);
+        vb := pv_vd_lin_var(pb);
+        return pv_lin_prod_name(va, vb);
+    }
+    if pv_lin_is_len_var(v) {
+        mut out := copy_bytes("#len:");
+        push_bytes(&mut out, v[..v.len() - 4]);
+        return out;
+    }
+    return copy_bytes(v);
+}
+fn pv_lin_record_cert(c: &mut C, vnames: &[[]u8], init_rows: &[LinRow], w: &[i64], exact: bool) {
+    if !exact {
+        c.pv_lin_cert = validate::lin_cert_empty();
+        return;
+    }
+    n_init := init_rows.len();
+    mut goal_m := w[n_init];
+    mut terms := []validate::LinCertTerm();
+    for k in n_init {
+        if w[k] <= 0 { continue; }
+        mut vs := [][]u8();
+        mut cs := []i64();
+        for j in vnames.len() {
+            if init_rows[k].coefs[j] != 0 {
+                vs.push(pv_vd_lin_var(vnames[j]));
+                cs.push(init_rows[k].coefs[j]);
+            }
+        }
+        terms.push(validate::LinCertTerm { vars: vs, coefs: cs, rhs: init_rows[k].rhs, mult: w[k] });
+    }
+    strict := c.forge_lin_mult != 0;
+    if c.forge_lin_mult == 1 {
+        // Forged negative multiplier control
+        if terms.len() != 0 {
+            terms[0].mult = 0 - terms[0].mult;
+        } else {
+            goal_m = -1;
+        }
+    } else if c.forge_lin_mult == 2 {
+        // Forged overflowing weighted-sum control
+        if terms.len() != 0 {
+            terms[0].mult = 4611686018427387904;
+        } else {
+            goal_m = 4611686018427387904;
+        }
+    } else if c.forge_lin_mult == 3 {
+        // Forged multiplier for a non-existent fact control
+        fvs := [][]u8[copy_bytes("__forged_missing_fact__")];
+        fcs := []i64[1];
+        terms.push(validate::LinCertTerm { vars: fvs, coefs: fcs, rhs: -1, mult: 1 });
+    }
+    c.pv_lin_cert = validate::LinCert { valid: true, strict: strict, goal_mult: goal_m, terms: terms };
 }
 fn pv_lin_entails(c: &mut C, facts: &[Atom], lins: &[LinFact], aux_lins: &[LinFact], goal: &LinFact) -> bool {
     mut vnames := [][]u8();
@@ -19115,6 +19198,7 @@ fn pv_lin_entails(c: &mut C, facts: &[Atom], lins: &[LinFact], aux_lins: &[LinFa
             }
         }
     }
+    c.pv_lin_cert = validate::lin_cert_empty();
     mut gcs := []i64();
     for _ in nv { gcs.push(0); }
     mut gok := true;
@@ -19125,7 +19209,67 @@ fn pv_lin_entails(c: &mut C, facts: &[Atom], lins: &[LinFact], aux_lins: &[LinFa
     }
     grhs := pv_lin_add(0 - goal.rhs, -1, &mut gok);
     if !gok { return false; }
-    if pv_lin_row_push(&mut rows, LinRow { coefs: gcs, rhs: grhs }) < 0 { return true; }
+
+    // Snapshot independently normalized premise rows and attach Farkas provenance weights (B1.1).
+    n_init := rows.len();
+    mut init_rows := []LinRow();
+    mut rw := [][]i64();
+    mut rscale := []i64();
+    mut rexact := []bool();
+    for ri in n_init {
+        init_rows.push(LinRow { coefs: rows[ri].coefs.clone(), rhs: rows[ri].rhs });
+        mut w := []i64[0; n_init + 1];
+        w[ri] = 1;
+        rw.push(w);
+        rscale.push(1);
+        rexact.push(true);
+    }
+    mut g_row := LinRow { coefs: gcs, rhs: grhs };
+    mut gw := []i64[0; n_init + 1];
+    gw[n_init] = 1;
+    mut gscale: i64 = 1;
+    mut gexact := true;
+    mut gg: i64 = 0;
+    for j in nv {
+        if g_row.coefs[j] != 0 {
+            gg = if gg == 0 { pv_lin_abs(g_row.coefs[j]) } else { pv_lin_gcd(gg, g_row.coefs[j]) };
+        }
+    }
+    if gg == 0 {
+        if g_row.rhs < 0 {
+            pv_lin_record_cert(&mut c, &vnames, &init_rows, &gw, true);
+            return true;
+        }
+    } else {
+        if gg > 1 {
+            if (g_row.rhs % gg) == 0 { gscale = gg; } else { gexact = false; }
+            for j in nv { g_row.coefs[j] = g_row.coefs[j] / gg; }
+            g_row.rhs = pv_lin_floor_div(g_row.rhs, gg);
+        }
+        mut g_dup := false;
+        for ri in rows.len() {
+            mut same_c := true;
+            for j in nv {
+                if rows[ri].coefs[j] != g_row.coefs[j] { same_c = false; break; }
+            }
+            if same_c {
+                g_dup = true;
+                if g_row.rhs < rows[ri].rhs {
+                    rows[ri].rhs = g_row.rhs;
+                    rw[ri] = gw.clone();
+                    rscale[ri] = gscale;
+                    rexact[ri] = gexact;
+                }
+                break;
+            }
+        }
+        if !g_dup && (rows.len() < 96) {
+            rows.push(g_row);
+            rw.push(gw);
+            rscale.push(gscale);
+            rexact.push(gexact);
+        }
+    }
 
     mut steps := 0;
     for _ in nv {
@@ -19142,12 +19286,21 @@ fn pv_lin_entails(c: &mut C, facts: &[Atom], lins: &[LinFact], aux_lins: &[LinFa
                 }
                 if ((pos > 0) && (neg == 0)) || ((neg > 0) && (pos == 0)) {
                     mut next := []LinRow();
+                    mut next_w := [][]i64();
+                    mut next_s := []i64();
+                    mut next_e := []bool();
                     for ri in rows.len() {
                         if rows[ri].coefs[v] == 0 {
                             next.push(LinRow { coefs: rows[ri].coefs.clone(), rhs: rows[ri].rhs });
+                            next_w.push(rw[ri].clone());
+                            next_s.push(rscale[ri]);
+                            next_e.push(rexact[ri]);
                         }
                     }
                     rows = next;
+                    rw = next_w;
+                    rscale = next_s;
+                    rexact = next_e;
                     pruned = true;
                 }
             }
@@ -19171,18 +19324,28 @@ fn pv_lin_entails(c: &mut C, facts: &[Atom], lins: &[LinFact], aux_lins: &[LinFa
         mut pos_rows := []u64();
         mut neg_rows := []u64();
         mut next := []LinRow();
+        mut next_w := [][]i64();
+        mut next_s := []i64();
+        mut next_e := []bool();
         for ri in rows.len() {
             if rows[ri].coefs[best_v] > 0 { pos_rows.push(ri); }
             else if rows[ri].coefs[best_v] < 0 { neg_rows.push(ri); }
-            else { next.push(LinRow { coefs: rows[ri].coefs.clone(), rhs: rows[ri].rhs }); }
+            else {
+                next.push(LinRow { coefs: rows[ri].coefs.clone(), rhs: rows[ri].rhs });
+                next_w.push(rw[ri].clone());
+                next_s.push(rscale[ri]);
+                next_e.push(rexact[ri]);
+            }
         }
         for pi in pos_rows.len() {
-            pr := &rows[pos_rows[pi]];
+            pri := pos_rows[pi];
+            pr := &rows[pri];
             cp := pr.coefs[best_v];
             for ni in neg_rows.len() {
                 steps += 1;
                 if steps > 512 { return false; }
-                nr := &rows[neg_rows[ni]];
+                nri := neg_rows[ni];
+                nr := &rows[nri];
                 cn := 0 - nr.coefs[best_v];
                 g := pv_lin_gcd(cp, cn);
                 mp := cn / g;
@@ -19198,14 +19361,90 @@ fn pv_lin_entails(c: &mut C, facts: &[Atom], lins: &[LinFact], aux_lins: &[LinFa
                 rb := pv_lin_mul(nr.rhs, mn, &mut rok);
                 nrhs := pv_lin_add(ra, rb, &mut rok);
                 if rok {
-                    if pv_lin_row_push(&mut next, LinRow { coefs: ncs, rhs: nrhs }) < 0 {
-                        ab_charge(&mut c, AB_PROOF, steps);
-                        return true;
+                    mut nexact := rexact[pri] && rexact[nri];
+                    mut nscale: i64 = 1;
+                    mut nw := []i64[0; n_init + 1];
+                    if nexact {
+                        mut wok := true;
+                        a_s := pv_lin_mul(mp, rscale[nri], &mut wok);
+                        b_s := pv_lin_mul(mn, rscale[pri], &mut wok);
+                        nscale = pv_lin_mul(rscale[pri], rscale[nri], &mut wok);
+                        for k in n_init + 1 {
+                            wa := pv_lin_mul(rw[pri][k], a_s, &mut wok);
+                            wb := pv_lin_mul(rw[nri][k], b_s, &mut wok);
+                            nw[k] = pv_lin_add(wa, wb, &mut wok);
+                        }
+                        if !wok {
+                            nexact = false;
+                        } else {
+                            mut gw_all := nscale;
+                            for k in n_init + 1 {
+                                if nw[k] != 0 {
+                                    gw_all = pv_lin_gcd(gw_all, nw[k]);
+                                }
+                            }
+                            if gw_all > 1 {
+                                nscale = nscale / gw_all;
+                                for k in n_init + 1 { nw[k] = nw[k] / gw_all; }
+                            }
+                        }
+                    }
+                    mut nr_row := LinRow { coefs: ncs, rhs: nrhs };
+                    mut rg: i64 = 0;
+                    for j in nv {
+                        if nr_row.coefs[j] != 0 {
+                            rg = if rg == 0 { pv_lin_abs(nr_row.coefs[j]) } else { pv_lin_gcd(rg, nr_row.coefs[j]) };
+                        }
+                    }
+                    if rg == 0 {
+                        if nr_row.rhs < 0 {
+                            pv_lin_record_cert(&mut c, &vnames, &init_rows, &nw, nexact);
+                            ab_charge(&mut c, AB_PROOF, steps);
+                            return true;
+                        }
+                    } else {
+                        if rg > 1 {
+                            if nexact && ((nr_row.rhs % rg) == 0) {
+                                mut sok := true;
+                                nscale = pv_lin_mul(nscale, rg, &mut sok);
+                                if !sok { nexact = false; }
+                            } else {
+                                nexact = false;
+                            }
+                            for j in nv { nr_row.coefs[j] = nr_row.coefs[j] / rg; }
+                            nr_row.rhs = pv_lin_floor_div(nr_row.rhs, rg);
+                        }
+                        mut dup := false;
+                        for ri in next.len() {
+                            mut same_c := true;
+                            for j in nv {
+                                if next[ri].coefs[j] != nr_row.coefs[j] { same_c = false; break; }
+                            }
+                            if same_c {
+                                dup = true;
+                                if nr_row.rhs < next[ri].rhs {
+                                    next[ri].rhs = nr_row.rhs;
+                                    next_w[ri] = nw.clone();
+                                    next_s[ri] = nscale;
+                                    next_e[ri] = nexact;
+                                }
+                                break;
+                            }
+                        }
+                        if !dup && (next.len() < 96) {
+                            next.push(nr_row);
+                            next_w.push(nw);
+                            next_s.push(nscale);
+                            next_e.push(nexact);
+                        }
                     }
                 }
             }
         }
         rows = next;
+        rw = next_w;
+        rscale = next_s;
+        rexact = next_e;
     }
     ab_charge(&mut c, AB_PROOF, steps);
     return false;
@@ -21816,13 +22055,14 @@ fn pv_arith_spans(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
             if (llo == 0) && (lhi == 1) && (rlo == 2) && (rhi == 3) && (diag_offset(&c) != 0) {
                 outer = vd_hole_source(&mut c);
             }
+            lcert := types::replace(&mut c.pv_lin_cert, validate::lin_cert_empty());
             if outer != 0 {
                 i := outer - 1;
                 vok = validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, c.contracts_mode == 0,
-                    &c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1);
+                    &c.file_cache_toks[i], &c.file_cache_src[i], &c.file_cache_braces[i], hole_site(&c).outer - 1, &lcert);
             } else {
                 vok = validate::arith_ok(&c.toks, &c.src, &c.brace_match, llo, k, llo, lhi, rlo, rhi, c.contracts_mode == 0,
-                    &c.toks, &c.src, &c.brace_match, llo);
+                    &c.toks, &c.src, &c.brace_match, llo, &lcert);
             }
         }
         c.pv_arith_ok = vd_count(&mut c, 2, vok).u64();
@@ -22134,15 +22374,16 @@ fn pv_call_lin_proved(c: &mut C, f: u64, count: u64, spans: &[u64], pred: Pred, 
             if pi < c.funcs[f - 1].pnames.len() { pnames.push(c.funcs[f - 1].pnames[pi].clone()); }
             else { pnames.push([]u8()); }
         }
+        lcert := types::replace(&mut c.pv_lin_cert, validate::lin_cert_empty());
         if pred.file == c.file {
             vok = validate::vlin_call_ok(&c.toks, &c.src, &c.brace_match, at, &spans, &pnames,
-                &c.toks, &c.src, &c.brace_match, pred.lo, pred.hi, c.contracts_mode == 0);
+                &c.toks, &c.src, &c.brace_match, pred.lo, pred.hi, c.contracts_mode == 0, &lcert);
         } else {
             slot := pv_file_cache_slot(&mut c, pred.file);
             if slot != 0 {
                 ci := slot - 1;
                 vok = validate::vlin_call_ok(&c.toks, &c.src, &c.brace_match, at, &spans, &pnames,
-                    &c.file_cache_toks[ci], &c.file_cache_src[ci], &c.file_cache_braces[ci], pred.lo, pred.hi, c.contracts_mode == 0);
+                    &c.file_cache_toks[ci], &c.file_cache_src[ci], &c.file_cache_braces[ci], pred.lo, pred.hi, c.contracts_mode == 0, &lcert);
             }
         }
     }
@@ -22836,6 +23077,7 @@ fn load_file(c: &mut C, index: u64) {
             fail(&mut c, "unexpected character");
         }
     }
+    validate::append_index(&c.toks, &c.src, &mut bmatch);
     c.brace_match = bmatch;
     c.file_loaded = index + 1;
     load_file_reset(&mut c);
@@ -33990,7 +34232,8 @@ fn vd_site(c: &mut C, bracket: u64, lo: u64, hi: u64) -> u64 {
         return 0;
     }
     c.vd_at = bracket;
-    vok := validate::index_ok(&c.toks, &c.src, &c.brace_match, bracket, lo, hi, c.contracts_mode == 0);
+    lcert := types::replace(&mut c.pv_lin_cert, validate::lin_cert_empty());
+    vok := validate::index_ok(&c.toks, &c.src, &c.brace_match, bracket, lo, hi, c.contracts_mode == 0, &lcert);
     return vd_count(&mut c, 6, vok).u64();
 }
 // Whether this compile records type facts: always, outside an `unsafe module` and validation. The
@@ -37866,6 +38109,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         quiet: s.quiet,
         f1_what: s.f1_what,
         forge_index: s.forge_index,
+        forge_lin_mult: s.forge_lin_mult,
+        pv_lin_cert: validate::lin_cert_empty(),
         pv_element: s.pv_element,
         proj_hold: 0,
         once_env: 0,
@@ -56525,7 +56770,7 @@ fn fx_report(c: &mut C) {
                     push_bytes(&mut msg, "\n = shift amount is not proved below the bit width; add `requires s < 64` or mask the shift");
                     hint_added = true;
                 } else if op == 45 {
-                    push_bytes(&mut msg, "\n = integer underflow is not ruled out; add a `requires` bound (`rhs <= lhs`), guard the operands, or handle `None` from `checked_sub`");
+                    push_bytes(&mut msg, "\n = integer overflow is not ruled out (underflow); add a `requires` bound (`rhs <= lhs`), guard the operands, or handle `None` from `checked_sub`");
                     hint_added = true;
                 } else if (op == 43) || (op == 42) {
                     checked := if op == 43 { copy_bytes("checked_add") } else { copy_bytes("checked_mul") };
@@ -80557,7 +80802,8 @@ fn simd_elements(c: &mut C, ty: u64, write: bool) -> u64 {
     mut proved := pv_simd_range(&mut c, start, src_end, idx, idx_end, lanes);
     if proved {
         c.vd_at = idx;
-        vok := vd_fits(&mut c) && validate::lanes_ok(&c.toks, &c.src, &c.brace_match, start, idx, lanes, c.contracts_mode == 0);
+        lcert := types::replace(&mut c.pv_lin_cert, validate::lin_cert_empty());
+        vok := vd_fits(&mut c) && validate::lanes_ok(&c.toks, &c.src, &c.brace_match, start, idx, lanes, c.contracts_mode == 0, &lcert);
         proved = vd_count(&mut c, 1, vok);
     }
     // Fixed arrays carry their length in the type, even for a field of a
@@ -80630,7 +80876,8 @@ fn simd_elements(c: &mut C, ty: u64, write: bool) -> u64 {
             mut site := 0;
             if (c.range_facts != 0) && (c.raw == 0) {
                 c.vd_at = idx;
-                vok := validate::lanes_ok(&c.toks, &c.src, &c.brace_match, start, idx, lanes, c.contracts_mode == 0);
+                lcert := types::replace(&mut c.pv_lin_cert, validate::lin_cert_empty());
+                vok := validate::lanes_ok(&c.toks, &c.src, &c.brace_match, start, idx, lanes, c.contracts_mode == 0, &lcert);
                 site = vd_count(&mut c, 6, vok).u64();
             }
             fact_seq_arg(&mut c, checked.bytes(), src.t, st, site);
@@ -93580,7 +93827,8 @@ fn vd_report(c: &mut C) {
 }
 fn vd_index(c: &mut C, bracket: u64, lo: u64, hi: u64) -> bool {
     c.vd_at = bracket;
-    vok := vd_fits(&mut c) && validate::index_ok(&c.toks, &c.src, &c.brace_match, bracket, lo, hi, c.contracts_mode == 0);
+    lcert := types::replace(&mut c.pv_lin_cert, validate::lin_cert_empty());
+    vok := vd_fits(&mut c) && validate::index_ok(&c.toks, &c.src, &c.brace_match, bracket, lo, hi, c.contracts_mode == 0, &lcert);
     return vd_count(&mut c, 0, vok);
 }
 fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
@@ -112645,6 +112893,8 @@ pub fn run_compiler() -> u64 {
         quiet: 0,
         f1_what: 0,
         forge_index: 0,
+        forge_lin_mult: 0,
+        pv_lin_cert: validate::lin_cert_empty(),
         pv_element: 0,
         proj_hold: 0,
         once_env: 0,
@@ -113921,6 +114171,18 @@ pub fn run_compiler() -> u64 {
                                 offset += 1;
                             } else if same(option, "--forge-index-facts") {
                                 c.forge_index = 1;
+                                offset += 1;
+                            } else if same(option, "--forge-lin-mult=neg") {
+                                c.forge_lin_mult = 1;
+                                offset += 1;
+                            } else if same(option, "--forge-lin-mult=overflow") {
+                                c.forge_lin_mult = 2;
+                                offset += 1;
+                            } else if same(option, "--forge-lin-mult=missing") {
+                                c.forge_lin_mult = 3;
+                                offset += 1;
+                            } else if same(option, "--verify-lin-cert") {
+                                c.forge_lin_mult = 4;
                                 offset += 1;
                             } else if starts_with(option, "--forge-indirect=") {
                                 // A test aid: SYMBOL's indirect-call facts say one word

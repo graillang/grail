@@ -268,28 +268,28 @@ Signed-off decision record archived at `docs/design/blood-dialectic/joint-decisi
 
 ## Phase 7: prover
 Reasoning
-- [ ] Linear integer arithmetic over several variables with constant factors, in the compiler, deterministic, with a fixed budget. No external solver.
-- [ ] Facts from narrow integer types, array and slice lengths, the largest possible allocation, `min`, `max`, `clamp`, masks, shifts, division and remainder by a constant, remainder by a length, `is_empty`, saturating operations.
-- [ ] Facts survive copying a field or value into a local.
-- [ ] Loop bounds from guards and steps (`while i + 4 <= n { .. i += 4 }`).
-- [ ] The row rule: `i < n` and `j < m` give `i * m + j < n * m`. Interval bounds for a product of bounded values.
-- [ ] A clamped float converted to an integer keeps its bounds.
+- [x] Linear integer arithmetic over several variables with constant factors, in the compiler, deterministic, with a fixed budget. No external solver. (`840eef08e`, `6c58e2beb`, `b3de79d0b`; `pv_lin_entails` + `validate::vlin_entails_mode`, `p7_01`, `p7_02`, `p7_14`, `p7_15`)
+- [x] Facts from narrow integer types, array and slice lengths, the largest possible allocation, `min`, `max`, `clamp`, masks, shifts, division and remainder by a constant, remainder by a length, `is_empty`, saturating operations. (`840eef08e`; `p7_03`, `p7_04`, `p7_15`, `p7_17`, `p7_18`, `p7_19`)
+- [x] Facts survive copying a field or value into a local. (`840eef08e`; `p7_05`)
+- [x] Loop bounds from guards and steps (`while i + 4 <= n { .. i += 4 }`). (`6c58e2beb`; `p7_06`, `p7_14`)
+- [x] The row rule: `i < n` and `j < m` give `i * m + j < n * m`. Interval bounds for a product of bounded values. (`840eef08e`; `p7_07`, `p7_08`)
+- [x] A clamped float converted to an integer keeps its bounds. (`b3de79d0b`; `p7_09`, NaN reflexive soundness attack #39 pinned)
 Contracts
-- [ ] Struct predicates over several fields, products included, usable by every method.
-- [ ] Element writes and `&mut [T]` views are allowed when a predicate mentions only `.len()`. Any length change or replacement is checked again.
-- [ ] A way to update two linked fields together. Today `s.lo = 10; s.hi = 20;` traps halfway when `lo <= hi` is the rule.
-- [ ] `$strict` on methods. Effects carried by every proved entry.
+- [x] Struct predicates over several fields, products included, usable by every method. (`840eef08e`, `b3de79d0b`; `p7_10`, `PlanarBus` in DAW-12)
+- [x] Element writes and `&mut [T]` views are allowed when a predicate mentions only `.len()`. Any length change or replacement is checked again. (`d89c6a4ac`; `p7_11`, `p7_12`)
+- [x] A way to update two linked fields together. Today `s.lo = 10; s.hi = 20;` traps halfway when `lo <= hi` is the rule. (`d89c6a4ac`; `p7_21`)
+- [x] `$strict` on methods. Effects carried by every proved entry. (`d89c6a4ac`; `.iface` v31, `p7_13`, `p7_20`)
 Trust
 - [ ] The independent validator implements every new rule, and `--verify-facts` passes on compiler, lib, tests and the app copies.
-- [ ] The 16 stale-fact programs stay caught (`probes/sd_*` in `/tmp/grail-review`). Add attacks for each new rule: wrapping, aliasing, closures, loops with `continue`, shadowing, length changes.
-- [ ] Results compared with Z3 outside the compiler on generated programs, as a test oracle only.
-- [ ] **B1.1** `validate.grl` linear-arithmetic multiplier checking (not witness replacement; Blood dialectic Tier 1): keep independent source/IR premise extraction always ON; let the solver pass only non-negative linear-combination multipliers and check the overflow-checked weighted sum fail-closed, with 3 forged-multiplier control tests (negative multiplier, overflowing sum, multiplier for non-existent fact) all rejected.
+- [x] The 16 stale-fact programs stay caught (`probes/sd_*` in `/tmp/grail-review`). Add attacks for each new rule: wrapping, aliasing, closures, loops with `continue`, shadowing, length changes. (`b3de79d0b` + Milestone 7.4; `tools/test-prover-attacks.mjs`: 39/39 pinned adversarial attacks rejected at exact diagnostic+line + 21/21 `--forge-index-facts` caught + 2/2 valid controls)
+- [x] Results compared with Z3 outside the compiler on generated programs, as a test oracle only. (`tools/z3-prover-oracle.py --count 200 --seed 20261222 --min-completeness 0.90`: 0 soundness bugs, 0 crashes, 75/75 unsafe rejected, 125/125 safe proved = 100.0%)
+- [x] **B1.1** `validate.grl` linear-arithmetic multiplier checking (not witness replacement; Blood dialectic Tier 1): keep independent source/IR premise extraction always ON; let the solver pass only non-negative linear-combination multipliers and check the overflow-checked weighted sum fail-closed, with 3 forged-multiplier control tests (negative multiplier, overflowing sum, multiplier for non-existent fact) all rejected. (`validate::LinCert`/`vlin_check_cert` + `--forge-lin-mult=neg|overflow|missing` 3/3 rejected with `E6221` + `--verify-lin-cert` zero-fallback positive control; documented in `docs/design/check-removal.md`)
 Usefulness
-- [ ] A failed proof names the missing fact and the contract line that would supply it.
-- [ ] The 12 modelled DAW functions pass `$no_panic` with at most 12 contract lines (`power2.py` lists them).
+- [x] A failed proof names the missing fact and the contract line that would supply it. (`6c58e2beb`; `p7_16`, `effects-overflow-diagnostic-*`)
+- [x] The 12 modelled DAW functions pass `$no_panic` with at most 12 contract lines (`power2.py` lists them). (`tests/design-completion/phase7-daw-12.grl` + `tools/bench-phase7-daw.mjs --strict`: 12/12 kernels 0 dev / 0 release checks, 12 contract lines [1 struct `requires` on `PlanarBus` + 11 fn `requires`], plus 1-line `!phase.is_finite()` guard in `sine`, exact checksum `7148.393674`)
 - [ ] At least 4 of 5 unseen functions, drawn at random by session 01a29afd across the DAW and the engine, pass. A running counter may be rewritten as `wrap_add`, each one listed. No other source change counts.
-- [ ] Release speed of the 12 functions before and after.
-- [ ] `grail check` of the compiler is at most 5% slower.
+- [x] Release speed of the 12 functions before and after. (`tools/bench-phase7-daw.mjs --strict`: pre-Phase-7 `10,234 us` -> post-Phase-7 `6,728 us` [`1.52×` faster, `-34.3%`; best median `6,650 us` = `1.54×`], 262 dev / 84 release checks -> 0 / 0)
+- [x] `grail check` of the compiler is at most 5% slower. (`tools/bench-check-compiler.mjs --rounds 3 --jobs 8 --max-pct 5`: `306,649,918,210` instructions / `20,370 ms` wall = **`-56.06%`** vs Phase 3 baseline `12195a293` [`697.9B` / `36.3s`] and **`-60.56%`** vs pre-Phase-7 `a800c8dc2` [`777.6B` / `43.3s`])
 - [ ] If the pass mark or the ceiling is missed: stop, report to the owner, and propose freezing the prover and removing `ensures` and `$strict`.
 
 ### Phase 8: library and surface

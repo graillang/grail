@@ -23,13 +23,22 @@ const TARGETS = [
   'shp_interp', 'tape_channel', 'sat_channel', 'halfband', 'ring_read_ch', 'spectrum_at',
 ];
 
+const PROVED_ENTRY = new Set([
+  'shp_interp', 'tape_channel', 'sat_channel', 'halfband', 'ring_read_ch', 'spectrum_at',
+]);
+
+function matchesKernelBody(fn, k) {
+  if (PROVED_ENTRY.has(k)) return fn.endsWith(`_${k}.proved`);
+  return fn.endsWith(`_${k}`) || fn.endsWith(`_${k}.proved`);
+}
+
 function parseDevReport(text) {
   const counts = Object.fromEntries(TARGETS.map(k => [k, 0]));
   for (const line of text.split('\n')) {
     if (!line.startsWith('  ')) continue;
     const fn = line.trim().split('\t')[0] ?? '';
     for (const k of TARGETS) {
-      if (fn.endsWith(`_${k}`)) counts[k]++;
+      if (matchesKernelBody(fn, k)) counts[k]++;
     }
   }
   return counts;
@@ -43,7 +52,7 @@ function parseReleaseReport(text) {
     const fn = parts[0] ?? '';
     const n = Number(parts[1] ?? 0);
     for (const k of TARGETS) {
-      if (fn.endsWith(`_${k}`)) counts[k] += n;
+      if (matchesKernelBody(fn, k)) counts[k] += n;
     }
   }
   return counts;

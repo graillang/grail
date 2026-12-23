@@ -136,8 +136,43 @@ and subexpressions do not get the outer environment.
 ## Interface for new facts
 
 A new prover fact that removes a check calls the validator at its removal site: `validate::index_ok`
-for an index, `validate::lanes_ok` for a SIMD range, `validate::arith_ok` for an operation, and
-`validate::terms_ok` for a relation between named terms. Count the call with `vd_count` and take the
-removal only if it returns true. If the validator does not recognise the new shape, add the rule to
-`compiler/validate.grl`, keep it local and syntactic, and add a forged negative test next to the
-existing ones.
+for an index, `validate::lanes_ok` for a SIMD range, `validate::arith_ok` for an operation,
+`validate::vlin_call_ok` for a linear call-site `requires` check, `validate::float_cast_ok` /
+`validate::float_cmp_ok` for clamped/finite float proofs, and `validate::terms_ok` for a relation
+between named terms. Count the call with `vd_count` and take the removal only if it returns true.
+If the validator does not recognise the new shape, add the rule to `compiler/validate.grl`, keep it
+local and syntactic, and add a forged negative test next to the existing ones.
+
+## Linear-arithmetic multiplier checking (B1.1)
+
+For bounded linear integer proofs (`pv_lin_entails` -> `validate::vlin_entails_mode`), the
+independent validator **always** re-extracts every premise independently from source/IR — it never
+trusts solver-supplied premises. Alongside the proof, `pv_lin_entails` records a compact Farkas
+multiplier certificate (`validate::LinCert`: `goal_mult` plus `(vars, coefs, rhs, mult)` terms for
+each premise row with a positive weight). `validate::vlin_check_cert` verifies the certificate
+fail-closed in $O(k)$ time before running Fourier-Motzkin:
+
+1. Every multiplier (`goal_mult` and every `term.mult`) must be non-negative (strictly positive on
+   terms).
+2. Every referenced term must structurally match a row in `validate.grl`'s own independently
+   extracted premise table (unknown variables or non-existent facts are rejected immediately).
+3. The overflow-checked weighted sum (`vlin_mul` / `vlin_add`, failing closed on any `i64`
+   overflow) over `goal_mult * (-goal)` plus each `term.mult * rows[matched]` must cancel every
+   variable coefficient to `0` with strictly negative right-hand side (`0 <= acc_rhs < 0`).
+
+`tools/test-prover-attacks.mjs` pins all three forged-multiplier controls
+(`--forge-lin-mult=neg`, `--forge-lin-mult=overflow`, `--forge-lin-mult=missing`, all rejected with
+`E6221`) alongside a zero-fallback positive control (`--verify-lin-cert`), in addition to 38 pinned
+adversarial attacks and 21 `--forge-index-facts` controls.
+
+### Independent per-file & per-settle indexing
+
+To stay within the Phase 7 compile-speed budget without weakening validator independence,
+`validate::append_index(&t, &src, &mut braces)` appends a flat `u64` scan index (top-level `fn`
+declarations carrying `ensures`, `struct` declarations and whether they carry `requires`, `const` /
+`static` declarations, and whether `as u64` appears) directly after `braces[0..t.len()]`, computed
+purely from raw tokens and source bytes. Inside `validate::settle`, `build_write_index` scans the
+enclosing range once to collect candidate write/binding/mut-borrow token positions so every fact's
+kill check binary-searches only candidate sites instead of rescanning the full function body. Both
+structures are owned entirely by `compiler/validate.grl` and transparently fall back to direct token
+scans when an unindexed `braces` slice is passed.

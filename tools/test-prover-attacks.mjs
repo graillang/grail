@@ -123,6 +123,47 @@ try {
       failures.push(`FORGE-CONTROL-FAIL ${ctrl.name}: rc=${rc.status} ${(rc.stdout + rc.stderr).trim().slice(0, 180)}`);
     }
   }
+
+  // B1.1: 3 forged linear-arithmetic multiplier controls + 1 strict positive control (`--verify-lin-cert`).
+  const multFile = join(work, 'b11_mult.grl');
+  writeFileSync(multFile, [
+    '$no_panic fn lin_idx(v: &[u64], i: u64, j: u64) -> u64',
+    '    requires i + j < v.len()',
+    '{',
+    '    v[i + j]',
+    '}',
+    '$no_panic fn row_idx(v: &[u64], i: u64, j: u64, rows: u64, cols: u64) -> u64',
+    '    requires i < rows && j < cols && rows * cols <= v.len()',
+    '{',
+    '    v[i * cols + j]',
+    '}',
+    'fn main() {',
+    '    xs := []u64[10, 20, 30, 40, 50, 60];',
+    '    println(f"{lin_idx(&xs, 1, 2)} {row_idx(&xs, 1, 2, 2, 3)}");',
+    '}',
+  ].join('\n') + '\n');
+  const runMult = (flag) => spawnSync(
+    compiler,
+    [
+      flag, '--target', 'x86_64',
+      '--std-root', join(root, 'lib'), join(work, `b11_${flag.replace(/[^a-z]/g, '_')}.s`), multFile,
+      join(root, 'lib/scalar.grl'),
+      join(root, 'compiler/runtime.grl'),
+      join(root, 'compiler/os-linux.grl'),
+    ],
+    { encoding: 'utf8', timeout: 30_000 }
+  );
+  const posMult = runMult('--verify-lin-cert');
+  if (posMult.status !== 0) {
+    failures.push(`B1.1 --verify-lin-cert positive control failed: ${(posMult.stdout + posMult.stderr).trim().slice(0, 180)}`);
+  }
+  for (const mode of ['neg', 'overflow', 'missing']) {
+    const rm = runMult(`--forge-lin-mult=${mode}`);
+    const out = `${rm.stdout ?? ''}${rm.stderr ?? ''}`;
+    if (rm.status === 0 || !out.includes('E6221')) {
+      failures.push(`B1.1 --forge-lin-mult=${mode} NOT rejected: rc=${rm.status} ${out.trim().slice(0, 180)}`);
+    }
+  }
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
@@ -132,5 +173,5 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log(
-  `prover-attacks: ${attacks.length}/${attacks.length} pinned adversarial attacks rejected at exact diagnostic+line (0 unsound accepts, 0 crashes; ${forgeChecked}/${forgeChecked} --forge-index-facts attacks caught + 2/2 valid controls passed)`
+  `prover-attacks: ${attacks.length}/${attacks.length} pinned adversarial attacks rejected at exact diagnostic+line (0 unsound accepts, 0 crashes; ${forgeChecked}/${forgeChecked} --forge-index-facts attacks caught + 2/2 valid controls passed; B1.1 3/3 forged-multiplier controls caught + --verify-lin-cert passed)`
 );
