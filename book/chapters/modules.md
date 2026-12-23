@@ -115,20 +115,22 @@ borrows that one.
   and passing it where an owned `[]u64` is expected is a type error (`found &[u64]`).
 - Its type must be shareable, because every thread can read it, and must not hold a borrow. A
   thread-affine handle or a reference is refused at the declaration.
-- A static may be a plain record, or a table of them, as long as every field is something a
-  static can hold: `static FLAGS: []Flag = @flags();` builds the table while compiling and the
-  program reads `FLAGS[i].name` without building anything.
+- A static may hold integers, floats (`f32`/`f64`), `bool`, `char`, `string`, fixed arrays (`[N]T`),
+  vectors (`[]T`), and plain records of those, initialized from literals or compile-time calls:
+  `static FLAGS: []Flag = flags();` (or `@flags()`) builds the table while compiling and the
+  program reads `FLAGS[i].name` without building anything at startup.
 - `pub static` exports it like a function. Another module reads `table::SQUARES`; its interface
   file carries the static's name and type, and the object code lives only in the module that
   declares it.
 
-Which one to use: `const` for numbers you compare against and fold into other constants
-(`@if`, `size_of`, array bounds); `static` for a table, a text or anything that should exist once.
-A `const` string or table is rebuilt at every read - a copy, an allocation - which a static is not.
+Which one to use: `const` for compile-time values you fold into other constants (`@if`, `size_of`,
+array bounds) or declare inside a function block; `static` for a table, a text, or a record that
+should exist once at a single read-only address. A `const` string or table is rebuilt at every read,
+which a static is not.
 
-Statics computed while the program runs (a `Mutex`, a `thread::Local`, a table built from the
-environment) are designed but not built yet; until then such a declaration is a compile error that
-says so (`docs/design/module-values.md`).
+Statics must be computable at compile time (there is no hidden pre-`main` or runtime initializer):
+runtime-initialized state such as a `Mutex`, a `thread::Local`, or data read from the environment is
+constructed explicitly at runtime rather than placed in a `static`.
 
 ## Building modules: the work a build can skip
 
