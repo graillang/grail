@@ -32799,5 +32799,45 @@
     "source": "fn bad<$linear T: Copy>(x: T) -> T { x }\nfn main() {}\n",
     "reject": true,
     "diagnostic": "a `$linear` type parameter cannot also be `Copy`"
+  },
+  {
+    "name": "p4-binop-lhs-uaf-box-field-reject",
+    "source": "use ops;\nstruct Big { n: i64, s: string }\nstruct Wrap { a: Big }\nimpl ops::Add for Big { type Output = Big; fn add(&self, o: &Self) -> Self { Big { n: self.n + o.n, s: f\"{self.s}|{o.s}\" } } }\nfn main() {\n    mut b := Box::new(Wrap { a: Big { n: 10, s: \"a\".to_string() } });\n    r := b.a + { b = Box::new(Wrap { a: Big { n: 99, s: \"b\".to_string() } }); Big { n: 1, s: \"c\".to_string() } };\n    println(f\"{r.n}:{r.s}\");\n}\n",
+    "reject": true,
+    "diagnostic": "conflicts with live borrow",
+    "note": "P4.2b: LHS of binary operator holds a shared borrow across RHS evaluation, rejecting Box-field UAF (E0008)"
+  },
+  {
+    "name": "p4-binop-lhs-uaf-string-eq-reject",
+    "source": "fn main() {\n    mut s := \"AAAA\".to_string();\n    b := s == { s = \"BBBB\".to_string(); \"AAAA\".to_string() };\n    println(f\"{b}\");\n}\n",
+    "reject": true,
+    "diagnostic": "conflicts with live borrow",
+    "note": "P4.2b: LHS string holds a shared borrow across RHS of `==`, rejecting use-after-free (E0008)"
+  },
+  {
+    "name": "p4-binop-lhs-uaf-struct-field-reject",
+    "source": "use ops;\nstruct Big { n: i64, s: string }\nstruct Wrap { a: Big }\nimpl ops::Add for Big { type Output = Big; fn add(&self, o: &Self) -> Self { Big { n: self.n + o.n, s: f\"{self.s}|{o.s}\" } } }\nfn main() {\n    mut w := Wrap { a: Big { n: 10, s: \"a\".to_string() } };\n    r := w.a + { w = Wrap { a: Big { n: 99, s: \"b\".to_string() } }; Big { n: 1, s: \"c\".to_string() } };\n    println(f\"{r.n}:{r.s}\");\n}\n",
+    "reject": true,
+    "diagnostic": "conflicts with live borrow",
+    "note": "P4.2b: LHS struct field holds a shared borrow across RHS evaluation, rejecting freed-field read (E0008)"
+  },
+  {
+    "name": "p4-binop-lhs-aliasing-local-reject",
+    "source": "use ops;\n$copy struct P { n: i64 }\nimpl ops::Add for P { type Output = P; fn add(&self, o: &Self) -> Self { P { n: self.n + o.n } } }\nfn take_mut(p: &mut P) -> P { p.n = 1000; P { n: 1 } }\nfn main() {\n    mut x := P { n: 10 };\n    r := x + take_mut(&mut x);\n    println(f\"{r.n}\");\n}\n",
+    "reject": true,
+    "diagnostic": "borrow conflicts with active access",
+    "note": "P4.2b: LHS of user operator holds a shared borrow across RHS evaluation, rejecting aliasing mutation (E0008)"
+  },
+  {
+    "name": "p4-generic-compound-assign-ops",
+    "source": "use ops;\nstruct Big { n: i64, s: string }\nimpl ops::Add for Big { type Output = Big; fn add(&self, o: &Self) -> Self { Big { n: self.n + o.n, s: f\"{self.s}+{o.s}\" } } }\nfn sum_all<T: ops::Add<Output = T>>(xs: &[T], init: T) -> T {\n    mut acc := init;\n    for x in xs {\n        acc += x;\n    }\n    acc\n}\nfn add_deref<T: ops::Add<Output = T>>(mut a: T, b: &T) -> T {\n    a += b.*;\n    a\n}\nfn main() {\n    nums := []i64[10, 20, 30];\n    s1 := sum_all(&nums, 5i64);\n    bs := []Big[Big { n: 1, s: \"a\".to_string() }, Big { n: 2, s: \"b\".to_string() }];\n    s2 := sum_all(&bs, Big { n: 0, s: \"0\".to_string() });\n    b3 := add_deref(Big { n: 10, s: \"x\".to_string() }, &bs[1]);\n    println(f\"{s1}|{s2.n}:{s2.s}|{b3.n}:{b3.s}\");\n}\n",
+    "stdout": "65|3:0+a+b|12:x+b\n",
+    "note": "P4.2b: compound assignment `acc += x` and `a += b.*` work on generic T: ops::Add<Output = T> for both scalars and non-Copy structs"
+  },
+  {
+    "name": "p4-typed-enum-generic-index-eq-ord-map",
+    "source": "use ops;\nuse order;\nuse hash;\n$derive(Eq, Ord, Hash)\nenum Code: u8 { A = 14, B = 41, C = 78 }\n$derive(Eq, Ord)\nenum Sign: i8 { Neg = -2, Zero = 0, Pos = 3 }\nstruct Boxed { c: Code }\nfn find_eq<T: ops::Eq>(xs: &[T], key: &T) -> bool { xs[0] == key }\nfn find_lt<T: order::Ord>(xs: &[T], key: &T) -> bool { xs[0] < key }\nfn copy_elem<T: Copy>(xs: &[T]) -> T { xs[0] }\nfn copy_arr<T: Copy>(a: [2]T) -> T { a[1] }\nfn main() {\n    v := []Code[Code::A, Code::C];\n    eq1 := find_eq(&v, &Code::A);\n    eq2 := find_eq(&v, &Code::B);\n    lt1 := find_lt(&v, &Code::C);\n    lt2 := find_lt(&v, &Code::A);\n    c1 := copy_elem(&v);\n    arr: [2]Code = [Code::A, Code::B];\n    c2 := copy_arr(arr);\n    mut sv := []Sign[Sign::Neg, Sign::Pos];\n    sv[0] = Sign::Pos;\n    sarr: [2]Sign = [Sign::Pos, Sign::Neg];\n    s2 := copy_arr(sarr);\n    seq := find_eq(&sv, &Sign::Pos);\n    slt := find_lt(&[]Sign[Sign::Neg], &Sign::Zero);\n    mut m := [Code: u64]();\n    m.insert(Code::A, 10);\n    m.insert(Code::C, 30);\n    mv := m.get(&Code::C).expect(\"hit\").*;\n    bs := []Boxed[Boxed { c: Code::B }];\n    bc := bs[0].c;\n    println(f\"{eq1}:{eq2}:{lt1}:{lt2}:{c1 == Code::A}:{c2 == Code::B}:{s2 == Sign::Neg}:{seq}:{slt}:{mv}:{bc == Code::B}\");\n}\n",
+    "stdout": "true:false:true:false:true:true:true:true:true:30:true\n",
+    "note": "P4.2b: generic slice/array indexing, ==, <, T: Copy, subword [N]TypedEnum, and [Code: V] HashMap on u8/i8 typed enums"
   }
 ]

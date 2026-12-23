@@ -7399,6 +7399,9 @@ fn is_copy_record(c: &mut C, ty: u64) -> bool {
     if (c.raw != 0) || (ty == 0) || !is_type_id(ty) {
         return false;
     }
+    if (ty_kind(&mut c, ty) == 10) && !spec_is_copy(&mut c, ty) {
+        return false;
+    }
     t := base_type(&mut c, ty);
     if ty_kind(&mut c, t) != 8 {
         return false;
@@ -53261,7 +53264,8 @@ fn caddr_load(c: &mut C, slot: u64, ty0: u64) -> u64 {
         ty = repr_ty(&mut c, base_type(&mut c, te));
     }
     mut signed := 0;
-    if ty_kind(&mut c, ty) == 18 {
+    // A typed enum's value word is always zero-extended (typed_enum_mask), even for a signed repr.
+    if (te == NO_TYPE) && (ty_kind(&mut c, ty) == 18) {
         signed = ty_mode(&mut c, ty);
     }
     mut size := caddr_width(&mut c, slot);
@@ -53753,7 +53757,7 @@ fn field_step(c: &mut C, base_in: Val, ty_in: u64, via_in: u64, packed_in: u64, 
     while ty_kind(&mut c, base.ty) == 38 {
         if address >= 2 {
             if (via != 0) && (ty_kind(&mut c, ty_in) == 7) && (ty_mode(&mut c, ty_in) == 0) {
-                fail(&mut c, "cannot mutate field through &^T");
+                fail(&mut c, "cannot mutate field through &Box<T>");
             }
             if via == 0 {
                 require_mutable_binding(&mut c, base.t, 0);
@@ -56018,7 +56022,7 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: []u8) -> V
         return val(result, elem);
     }
     if (access == 0) && !projection_ahead(&mut c) && (tparam_is_copy(&mut c, elem) || spec_is_copy(&mut c, elem)) {
-        if is_copy_record(&mut c, elem) {
+        if is_copy_record(&mut c, elem) && framed(&mut c, elem) {
             copied := frame_copy(&mut c, slot, elem);
             release_temporary(&mut c, slot);
             c.temps.push(copied);
@@ -80608,7 +80612,11 @@ fn subword(c: &mut C, alias: u64) -> bool {
     if (c.raw != 0) || (alias == 0) {
         return false;
     }
-    ty := repr_ty(&mut c, base_type(&mut c, alias));
+    mut ty := repr_ty(&mut c, base_type(&mut c, alias));
+    te := typed_enum(&mut c, ty);
+    if te != NO_TYPE {
+        ty = repr_ty(&mut c, base_type(&mut c, te));
+    }
     if is_f32(&mut c, ty) {
         return true;
     }
@@ -84716,7 +84724,7 @@ fn projection_leaf(c: &mut C, v: Val, hold1: u64, hold2: u64) -> Val {
             }
             out = val(pl, ty);
         }
-    } else if (ek != 7) && (is_copy_record(&mut c, ty) || is_array(&mut c, ty)) && !affine(&mut c, ty) {
+    } else if (ek != 7) && ((is_copy_record(&mut c, ty) && framed(&mut c, ty)) || is_array(&mut c, ty)) && !affine(&mut c, ty) {
         r := resource(&mut c, v.t);
         if (r != 0) && (c.resources[r - 1].base != 0) {
             observe(&mut c, v.t);
@@ -85039,7 +85047,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             c.proj_hold = slot + 1;
             return val(slot, ty);
         }
-        if (access == 0) && is_copy_record(&mut c, elem) {
+        if (access == 0) && is_copy_record(&mut c, elem) && framed(&mut c, elem) {
             copied := frame_copy(&mut c, slot, elem);
             release_temporary(&mut c, slot);
             c.temps.push(copied);
@@ -86098,9 +86106,13 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 left_lit = false;
                                 continue;
                             }
+                            lhs_lock := reserve_lhs(&mut c, t, ty, k);
                             c.op_borrow_rhs = if operator_names(k).1.len() != 0 { p } else { 0 };
                             mut right := expr_expected(&mut c, p + (k != 267).u64(), rexpected);
                             c.op_borrow_rhs = 0;
+                            if lhs_lock != 0 {
+                                release(&mut c, lhs_lock - 1);
+                            }
                             rend := c.pos;
                             rknown := (c.kn_end == rend) && (c.kn_start == rstart);
                             rkv := c.kn_value;
@@ -87515,6 +87527,54 @@ fn reserve_compound(c: &mut C, slot: u64, through: u64) -> u64 {
     bond(&mut c, holder, loan);
     return resource(&mut c, pin);
 }
+// Lock a binary operator's left operand with a temporary shared borrow while the right operand
+// evaluates, whenever the left operand's storage can be invalidated or aliased by evaluating the
+// right operand (non-Copy values, framed aggregates, or user-defined/generic operator operands).
+fn reserve_lhs(c: &mut C, slot: u64, ty: u64, k: u64) -> u64 {
+    if c.raw != 0 {
+        return 0;
+    }
+    r := resource(&mut c, slot);
+    if r == 0 {
+        return 0;
+    }
+    ty_u := if (ty != 0) && (ty != NO_TYPE) && is_type_id(ty) && (ty_kind(&mut c, ty) == 7) {
+        ty_arg(&mut c, ty)
+    } else {
+        ty
+    };
+    needs := affine(&mut c, ty) || framed(&mut c, ty)
+        || ((operator_names(k).1.len() != 0) && operator_user_type(&mut c, ty_u));
+    if !needs {
+        return 0;
+    }
+    place := place_of(&mut c, slot);
+    if (place == 0) || (ownership::status(&c.check, place) != 1) {
+        return 0;
+    }
+    mut authority := authority_of(&mut c, slot);
+    if (ty != 0) && (ty != NO_TYPE) && is_type_id(ty) && (ty_kind(&mut c, ty) == 7) {
+        // Lock the reference binding itself against reassignment; its referent is held by its loan.
+        authority = 0;
+    }
+    mut loan := 0;
+    if authority != 0 {
+        parent := authority_loan(&mut c, authority, place);
+        loan = relend_place(&mut c, parent, place, 0);
+    } else {
+        loan = lend(&mut c, place, 0);
+    }
+    if loan == 0 {
+        borrow_context(&mut c, place, "read");
+        fail(&mut c, "borrow conflicts with active access");
+    }
+    pin := imm(&mut c, 0);
+    pty := reference_type(&mut c, 0, 0);
+    own(&mut c, pin, pty);
+    holder := place_of(&mut c, pin);
+    bond(&mut c, holder, loan);
+    return resource(&mut c, pin);
+}
 // The token kind of a precomputed value (primary): never produced by the lexer, only appended to
 // the token stream by compound_user_assignment for the store it compiles.
 const PRE_VALUE_TOKEN: u64 = 980;
@@ -87659,7 +87719,7 @@ fn compound_user_ahead(c: &mut C) -> u64 {
     mut user := false;
     if (ty != NO_TYPE) && (ty != 0) && is_type_id(ty) {
         k := ty_kind(&mut c, ty);
-        user = (k == 8) || (k == 39) || (k == 9) || (k == 30);
+        user = (k == 8) || (k == 39) || (k == 9) || (k == 10) || (k == 30);
     }
     // `x <<= n` on a number has no assignment form of its own: it is compiled as `x = x << n`.
     if user || (opk == 279) || (opk == 280) {
@@ -87687,7 +87747,7 @@ fn compound_user_assignment(c: &mut C, op_pos: u64) {
         mut user := false;
         if (pty != NO_TYPE) && (pty != 0) && is_type_id(pty) {
             pk := ty_kind(&mut c, pty);
-            user = (pk == 8) || (pk == 39) || (pk == 9) || (pk == 30);
+            user = (pk == 8) || (pk == 39) || (pk == 9) || (pk == 10) || (pk == 30);
         }
         if !user {
             shift_assign_builtin(&mut c, start, op_pos);
@@ -87702,8 +87762,14 @@ fn compound_user_assignment(c: &mut C, op_pos: u64) {
     advance(&mut c);
     k := compound_operator(opk);
     hint := operator_rhs_hint(&mut c, k, old.ty);
+    lhs_lock := reserve_lhs(&mut c, old.t, old.ty, k);
     rstart := c.pos;
+    c.op_borrow_rhs = if operator_names(k).1.len() != 0 { 1 } else { 0 };
     mut right := expr_expected(&mut c, 0, hint);
+    c.op_borrow_rhs = 0;
+    if lhs_lock != 0 {
+        release(&mut c, lhs_lock - 1);
+    }
     rend := c.pos;
     if (hint != NO_TYPE) && (right.ty != hint) {
         if ((right.ty == 0) || is_ascii_char_lit(&mut c, right.ty, rstart, rend)) && (c.lit_start == rstart) && (c.lit_end == rend) && literal_target(&mut c, hint) {
