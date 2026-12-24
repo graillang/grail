@@ -1,5 +1,6 @@
 ## Unreleased
 
+- `--debug`: closure bodies and validating template checks no longer intern types into the DWARF type table (their locals never reach a `DebugFunc`), so a `--debug` build's type table is the same whether bodies are compiled fresh or replayed from the unit store (the last `--unit-identity` failure, `unboxed-inline-fields-debug`).
 - Units carry the body's FnOnce flow facts (a kind-11 registration: its once-summary, the calls that pass a FnOnce parameter on, and captures that taint one), so `once_solve` reaches the same answer on a replayed body as on a freshly compiled one (fnkey 22; fixes the spurious E6202 in `p6-linear-in-fnonce-direct-erased-and-forwarded` on a warm store).
 - A body that declares a generic local function is not a unit: the local function is a template declared by the body's own parse, and its specialisation request names a function a replay has not declared yet, so the body is compiled every run (the last `--unit-identity` failure, `local-fn-generic-ok`).
 - Units carry the `use` marks their body made (a kind-10 registration), so a replayed module still reports unused-import warnings (W0004) exactly as a fresh compile does; fnkey 21.
