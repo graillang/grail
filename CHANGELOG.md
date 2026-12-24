@@ -1,5 +1,9 @@
 ## Unreleased
 
+- Fix: a capture-list closure as a call argument (`f([move c] |s: &J, _id: u64, _k: u64| ...)`) is no longer misread as a named argument (capture list before `|` in call-argument scanning).
+- Fix: `type_caps` ignores the unnamed elided region 0 inside callable signatures (a record holding `Box<Fn<... (&T) ...>>` returned from a `Mutex::lock` closure no longer fails `FnOnce` result-capture check).
+- Fix: `may_hide_borrow`/`hide_walk` no longer treats capture-free Grail/`extern "C"` function pointers (kinds 12/25) as hiding borrows; only `dyn` objects can hide a borrow their type does not show.
+- `grail check` on scratch copies of Mothership (DAW), Borg and Abundance now passes, and `bun tools/canary-apps.mjs all --resync` builds all three (Mothership 45s, Borg 5 bins 78s, Abundance 277s) with the Phase 8 compiler and migrators.
 - Fix: `r.* = f"..."` / field assignment with an f-string RHS no longer fails with `write lacks checked source` (LHS binding pinned while the RHS hole runs).
 - Fix: reborrowing a slice keeps its slice type instead of narrowing to a byte view (`reborrow_view`).
 - `$copy` records and enums answer `.clone()` as an independent value copy (Copy implies Clone, as for primitives).
