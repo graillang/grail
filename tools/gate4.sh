@@ -21,7 +21,7 @@ export GRAIL_COMPILER="$FROZEN"
 TARGET=1000000
 TOTAL=0
 if [ -f "$DIR/total" ]; then TOTAL=$(cat "$DIR/total"); fi
-ROUND=0
+ROUND=$((TOTAL / 512))
 while [ "$TOTAL" -lt "$TARGET" ]; do
   ROUND=$((ROUND+1))
   SEED=$((700000 + ROUND))

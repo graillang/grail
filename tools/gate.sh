@@ -66,7 +66,7 @@ C=$(bun tools/native.mjs build) || exit 1
 [ -x "$C" ] || { echo "no compiler: $C" >&2; exit 1; }
 case "$C" in /*) ;; *) C=$PWD/$C;; esac
 export GRAIL_COMPILER=$C GRAIL_FFI_COMPILER=$C
-export GRAIL_SYSROOT_AARCH64=/usr/aarch64-linux-gnu GRAIL_SYSROOT_RISCV64=/usr/riscv64-linux-gnu
+export GRAIL_SYSROOT_AARCH64=${GRAIL_SYSROOT_AARCH64:-/usr/aarch64-linux-gnu} GRAIL_SYSROOT_RISCV64=${GRAIL_SYSROOT_RISCV64:-/usr/riscv64-linux-gnu}
 echo "$C" > "$G/compiler.txt"
 # The aarch64 legs run under the repository's own qemu-aarch64 (tools/qemu/build.sh; docs/testing.md,
 # "The aarch64 emulator"): stock qemu 11.1.3 lets an STLR pass a later LDAR on an x86 host, which
