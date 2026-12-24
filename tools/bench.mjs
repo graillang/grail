@@ -90,7 +90,15 @@ try {
     // or clang inlines the very call it measures).
     const ctext = readFileSync(join(root, 'bench', `${name}.c`), 'utf8');
     const extra = (ctext.match(/^\/\/ bench-cflags: (.*)$/m)?.[1] ?? '').split(' ').filter(Boolean);
-    run(['clang', '-O2', '-ffp-contract=off', ...extra, join(root, 'bench', `${name}.c`), ...(ffiArchive ? [ffiArchive] : []), '-o', cexe, '-lm']);
+    // A host without LLVM's OpenMP runtime (`libomp`) still has GCC's (`libgomp`), which clang
+    // links with `-fopenmp=libgomp`: use it rather than failing the leg for a missing library.
+    const cArgs = ['clang', '-O2', '-ffp-contract=off', ...extra, join(root, 'bench', `${name}.c`), ...(ffiArchive ? [ffiArchive] : []), '-o', cexe, '-lm'];
+    try {
+      run(cArgs);
+    } catch (error) {
+      if (!extra.includes('-fopenmp') || !String(error?.message ?? error).includes('-lomp')) throw error;
+      run(cArgs.map(a => (a === '-fopenmp' ? '-fopenmp=libgomp' : a)));
+    }
     let g, c, spread = '';
     if (rounds) {
       const gs = [], cs = [];

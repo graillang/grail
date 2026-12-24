@@ -54,7 +54,7 @@ pub fn combine${b}<T: Score${b}>(x: &T, bias: u64) -> u64 {
     const b0 = m % 4, b1 = (m + 1) % 4;
     const parts = [`module mid${m};\nuse base${b0};\nuse base${b1};\nuse hashmap;\n\n`];
     for (const i of mid[m]) {
-      parts.push(`pub struct Item${i} { id: u64, weight: u64 }\nimpl base${b0}::Score${b0} for Item${i} {\n    fn score(&self) -> u64 { (self.id * 7 + self.weight * 3) % 10000 }\n}\npub fn domain${i}(k: u64) -> u64 {\n    it := Item${i} { id: k + ${i}, weight: (k * 5 + ${i + 1}) % 1000 };\n    p := base${b1}::make_pair${b1}(it.id, it.weight);\n    mut acc := base${b0}::combine${b0}(&it, p.second);\n    if k % 3 == 0 {\n        mut tbl := [u64: u64]::with_seed(1, 2);\n        tbl[k] = acc;\n        tbl[k + 1] = p.first;\n        if let Some(v) = tbl.get(&k) { acc = acc + v.* % 1000; }\n    }\n    acc + p.first % 97\n}\n\n`);
+      parts.push(`pub struct Item${i} { id: u64, weight: u64 }\nimpl base${b0}::Score${b0} for Item${i} {\n    fn score(&self) -> u64 { (self.id * 7 + self.weight * 3) % 10000 }\n}\npub fn domain${i}(k: u64) -> u64 {\n    it := Item${i} { id: k + ${i}, weight: (k * 5 + ${i + 1}) % 1000 };\n    p := base${b1}::make_pair${b1}(it.id, it.weight);\n    mut acc := base${b0}::combine${b0}(&it, p.second);\n    if k % 3 == 0 {\n        mut tbl := [u64: u64]::with_seed(1, 2);\n        tbl[k] = acc;\n        tbl[k + 1] = p.first;\n        if Some(v) := tbl.get(&k) { acc = acc + v.* % 1000; }\n    }\n    acc + p.first % 97\n}\n\n`);
     }
     files[`src/mid${m}.grl`] = parts.join('');
   }
@@ -75,7 +75,7 @@ pub fn combine${b}<T: Score${b}>(x: &T, bias: u64) -> u64 {
   for (let t = 0; t < 8; t++) {
     for (const i of top[t]) main.push(`    total = total.wrap_add(top${t}::service${i}(${i + 1}));\n`);
   }
-  main.push(`    println(total);\n}\n`);
+  main.push(`    println(f"{total}");\n}\n`);
   files['src/main.grl'] = main.join('');
   files['grail.toml'] = `[package]\nname = "syn"\nversion = "0.1.0"\n`;
   return { files, editFile: 'src/mid4.grl', editTarget: mid[4][0], multi: true, kind: 'app' };
