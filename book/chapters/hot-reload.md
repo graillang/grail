@@ -15,6 +15,10 @@ grail run --reload game.grl -- --level 3
 The state is whatever you declare, and you write how it is saved and loaded. `lib/reload.grl` gives
 a session for one schema - a name and a version - and a typed encoding: every value is written with
 its kind, so a load that asks for the wrong kind is refused at that byte instead of reading garbage.
+`Writer` writes tagged `u64`, `i64`, `f64`, `bool`, `bytes`, `text` and `count` values (plus
+`payload()` for the bytes so far); `Reader` reads them back with `u64()`, `i64()`, `f64()`,
+`bool()`, `bytes()`, `text()` and `count()` (each returning `Error!T`) and answers `version()` and
+`at_end()`.
 
 ```grl
 use reload;
@@ -106,7 +110,7 @@ fn load(r: &mut reload::Reader) -> reload::Error!World {
     tick := r.u64()?;
     mut name := "unnamed".to_string();
     if r.version() >= 2 {
-        name = r.to_text_lossy()?;
+        name = r.text()?;
     }
     World { tick, name }
 }

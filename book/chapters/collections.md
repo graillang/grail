@@ -95,7 +95,7 @@ vector and returns a new one, so bind it back (`v = v.dedup()`) and do not use `
 `binary_search` all answer `None` on an empty vector or a miss, as do the iterator consumers
 `find`, `position` and `reduce`.
 
-Two asymmetries are deliberate rather than gaps, because the language's element rules are what
+These asymmetries are deliberate rather than gaps, because the language's element rules are what
 they are:
 
 - `[]u8` is byte text, a type of its own, and *not* a `[]T`: `bytes` has the byte operations

@@ -4,42 +4,51 @@ Grail is measured against the fastest existing language on each program, never a
 past numbers. The project sets itself four targets: release builds as fast as C built with
 `clang -O2`; development builds faster than Go's, Zig Debug's and Rust's dev profile; a compiler
 that checks and builds faster than Go, Zig and rustc, cold and after a one-function edit; and a
-scheduler that matches Rust's rayon and C++'s oneTBB. They are targets, not results. On the commit
-charted:
+scheduler that matches Rust's rayon and C++'s oneTBB. They are targets, not results. In the committed results files (each chart names its own commit
+and date):
 
 - **Compile speed — build:** Across the three 20-unit projects (`syn1000`, `syn4000` and the
   3-layer generic/interface/HashMap DAG `app2000`, 6 build rows at 4 jobs, every language producing
-  a linked debug executable), Grail leads at 1.10x (fastest on 3/6: all three edited builds),
-  ahead of C (clang) (1.43x), Go (1.65x, fastest on all 3 cold builds: 0.22 s, 0.61 s and 0.34 s),
-  C (gcc) (2.29x), Rust (2.87x, 20-crate workspace), C++ (5.01x) and Zig (6.55x, self-hosted x86-64
-  backend; fastest 1-process cold CPU time on `syn4000`, but 1.3x 4-job scaling and no on-disk
-  incremental cache outside `--watch`). Default `grail build` runs the native optimiser and writes
-  line tables; `grail build --fast` (`-O0`) skips the optimiser while keeping the incremental build
-  store (`syn4000` 0.43 s cold / 0.06 s edited), and `grail build --debug` also writes full
-  variable DWARF (`syn4000` 0.38 s cold).
+  a linked debug executable), C (clang) leads at 1.06x (fastest on 3/6), ahead of Go (1.44x,
+  fastest on the `syn1000` and `syn4000` cold builds: 0.25 s and 0.71 s), C (gcc) (1.74x), Grail
+  (1.87x, fastest on 1/6: the `syn1000` edited build), Rust (2.26x, 20-crate workspace), C++ (3.74x)
+  and Zig (4.91x, self-hosted x86-64 backend; fastest single-process cold CPU time on `syn4000`,
+  but about 1.3x 4-job scaling and no on-disk incremental cache outside `--watch`). Default
+  `grail build` runs the native optimiser and writes line tables; `grail build --fast` (`-O0`)
+  skips the optimiser while keeping the incremental build store (`syn4000` 0.43 s cold / 0.06 s
+  edited), and `grail build --debug` also writes full variable DWARF (`syn4000` 0.38 s cold).
 - **Compile speed — check:** Across the 6 compilers with a check-only command (Go is omitted
   because `go vet` compiles and runs static analysis; it stays in the detail tables below),
-  C (gcc) (`-fsyntax-only`, 1.00x, fastest on 6/6) and Grail (1.38x: 0.07 s cold / 0.01 s edited
-  on `syn1000`, 0.20 s / 0.02 s on `syn4000`, 0.17 s / 0.03 s on `app2000`) lead, ahead of
-  C (clang) (2.08x), Zig (6.14x), Rust (6.26x) and C++ (13.53x).
+  C (gcc) (`-fsyntax-only`, 1.00x, fastest on 6/6) leads, ahead of C (clang) (1.94x), Grail (4.32x:
+  0.34 s cold / 0.02 s edited on `syn1000`, 0.89 s / 0.06 s on `syn4000`, 0.82 s / 0.07 s on
+  `app2000`), Zig (5.87x), Rust (6.17x) and C++ (12.75x).
 - **Release builds:** Over the 18 comparable programs (`chan` is kept in the Engine chart below
-  because C, C++ and Zig lack a stdlib channel), Zig (1.10x, 9/18) and Grail (1.17x, 3/18:
-  `iterchain`, `xform_f32` and `xform_f64`) lead, ahead of C (1.21x, 4/18), C++ (1.24x, 3/18),
-  Rust (1.29x) and Go (2.40x). Grail's largest gaps are `sort` (1.72x C++'s `std::merge`, 1.06x
-  C's), `nbody` (1.65x Zig, at parity with C) and `ecs_par` at 8 workers (1.55x Zig, 1.24x C).
-- **Development builds:** Go's is ahead by 10% (1.18x against Grail-native's 1.30x over the 18
-  programs; Grail is faster than Go on `ecs`, `ecs_par`, `json` and `strings`). Grail's is faster
-  than Rust's dev profile (7.34x) on all 18 (and 19/19 with `chan`) and faster than Zig Debug
-  (3.56x) on 17 of 18 (all except `ffi_call`).
-- **Scheduler:** oneTBB is ahead (1.22x against Grail's 1.39x and rayon's 2.35x across the 12
-  scheduler rows, excluding the serial `fib(32)` baseline). Grail is fastest on `join` from main
-  (146 ns, 0.53x), `join` on a worker (132 ns, 0.61x) and `frame max` (1.11 ms, 0.77x), and within
-  3% of rayon on `frame p99` (0.60 ms; 0.58 ms at 24 workers).
+  because C, C++ and Zig lack a stdlib channel), Zig (1.09x, 9/18) leads, ahead of C (1.23x, 3/18),
+  C++ (1.26x, 3/18), Rust (1.31x), Grail (1.38x, 3/18: `sieve`, `json` and `xform_f64`) and Go
+  (2.34x). Grail's largest gaps are `iterchain` (6.64x Zig, 6.45x C), `ecs` (2.35x C), `bintrees`
+  (2.05x Zig), `text` (1.95x C++), `sort` (1.65x C++'s `std::merge`, 1.03x C) and `ecs_par` at 8
+  workers (1.55x Zig, 1.25x C).
+- **Development builds:** Go's is ahead (1.20x against Grail-native's 1.50x over the 18 programs;
+  Grail is faster than Go on `ffi_call`, `hashmap`, `json` and `ecs_par` at 8 workers). Grail's is
+  faster than Rust's dev profile (7.83x) on all 18 (and 19/19 with `chan`) and faster than Zig
+  Debug (3.80x) on 17 of 18 (all except `ffi_call`).
+- **Scheduler:** oneTBB is ahead (1.23x against Grail's 1.54x over the 12 scheduler rows in the
+  committed file, excluding the serial `fib(32)` baseline; the results file has no rayon column, so
+  the panel's Rust bar is empty). Grail is fastest on `join` from main (138 ns, 0.41x), `join` on a
+  worker (116 ns, 0.34x), `frame max` (1.04 ms, 0.61x) and `frame p99` (0.66 ms, 0.98x).
 
 Every chart below is drawn from a results file committed under `bench/results/`, so building the
 book runs no benchmark. Each chart is followed by its numbers, the machine and load they were taken
-on, the commit measured and the commands that reproduce them. `just bench-results` measures again
-and refreshes the files; the gate does the same as its last legs.
+on, the commit measured and the commands that reproduce them. The files were not all measured at
+one commit: `compile` and `engine` carry `e28470d20c4b`, `bench-rivals` and `sched-rivals`
+`2c3798c8ea99`, and `parallel` `c2df5f7992ad` on an older kernel (Linux 7.2.14); each chart's
+provenance names its own commit, date and kernel. `just bench-results` measures again and refreshes
+the files; the gate does the same as its last legs. The scheduler results file has no rayon column
+because the rayon twin did not build offline when it was measured, so the rayon comparisons this
+chapter previously quoted are not in the current data; regenerating that file with rayon available,
+and refreshing all the files at one commit with `just bench-results`, is still needed. The
+`--fast`/`--debug` timings in the compile-speed section are also not in the committed results files
+and need re-measuring.
 
 Every program has a twin in each language: the same algorithm and the same output, written the way
 that language is usually written, not hand-vectorised, and built the way its users build it. Every
@@ -52,8 +61,9 @@ than the others. Each chart says whether it shows CPU time from `getrusage` (the
 runs), wall time (for parallel scaling and the scheduler), or user-space instructions executed
 (from `perf_event_open`, which host load does not move).
 
-**Limits of these numbers.** Every figure comes from one machine (the CPU and kernel are under each
-chart), so a different processor may order the languages differently. The rival twins were written
+**Limits of these numbers.** Every figure comes from the same machine model (an AMD Ryzen 9 7900X
+with 24 CPUs; the kernel under each chart is Linux 7.3.7 except `parallel`'s 7.2.14), so a
+different processor may order the languages differently. The rival twins were written
 by the Grail project; they are meant to be idiomatic and are open to correction - each is in
 `bench/` or `bench/rivals/`. A best-of-several CPU time has no confidence interval: differences of a
 few percent between two columns are within run-to-run variation, and scheduler rows move between
@@ -87,14 +97,15 @@ Each panel names the file it reads, its figure and the languages it has no bar f
 - **Scheduler** reads the scheduler chart's 12 wall-time scheduler rows (the pure-serial `fib(32)`
   baseline stays in the table below and is excluded from the mean). Only three languages have a
   scheduler twin: Grail (its release LLVM build), Rust (rayon) and C++ (oneTBB built with
-  `clang++ -O2`). The importer row counts work done, so higher is better there and its multiple is
-  inverted.
+  `clang++ -O2`). The committed results file has no rayon column (the twin did not build offline
+  when measured), so the panel compares Grail with oneTBB and Rust has no bar. The importer row
+  counts work done, so higher is better there and its multiple is inverted.
 
 Each panel's means are taken over the rows every language in it was measured on, so no two bars
 average different work; a row some language lacks is left out and named under the panel's
-heading. In the release panel, Go's `ffi_call` crosses cgo (19x C), which is Go's real FFI cost;
-without `ffi_call` as well as `chan`, Go's release mean moves from 2.41x to 2.13x while the other
-five languages stay within 0.02x. In the compile-build panel, Grail's default development build
+heading. In the release panel, Go's `ffi_call` crosses cgo (about 20x C), which is Go's real FFI cost;
+without `ffi_call` as well as `chan`, Go's release mean moves from 2.34x to 2.06x while the other
+five languages stay within 0.03x. In the compile-build panel, Grail's default development build
 runs its native optimiser and writes line tables (see the compile-speed section for `grail build
 --debug`, which turns the optimiser off and writes full variable DWARF).
 
@@ -115,30 +126,31 @@ chart every row.
 The release build is Grail's LLVM backend: the compiler's own code lifted to LLVM IR and compiled
 with `clang -O2`. The historical measurements used wrapping arithmetic; new builds check it. `ffi_call` calls
 a separately compiled C function (`grail_bench_abs` in `bench/ffi_target.c`, archived without LTO)
-so no compiler can recognise a standard-library builtin and inline away the ABI boundary: Grail, C,
-C++, Rust and Zig all measure 0.99 to 1.00 ns per call.
+so no compiler can recognise a standard-library builtin and inline away the ABI boundary: C, C++,
+Rust and Zig all measure 0.94 ns per call against Grail's 1.15 ns.
 
 {{perf:bench-rivals#release}}
 
-**Where Grail is behind, and why**, read from the generated code of the commit charted:
+**Where Grail is behind, and why**, read from the generated code of the measured build:
 
-- **C++ is the fastest on `sort` (0.478 s against C's 0.775 s and Grail's 0.823 s).** `std::merge`
+- **C++ is the fastest on `sort` (0.478 s against C's 0.763 s and Grail's 0.788 s).** `std::merge`
   runs the merge loop in 62% of C's time on random keys, where a branch on each comparison is
-  mispredicted half the time. Against C, Grail's release build is 1.06x on `sort` and 1.12x on
-  `sieve` (where `sieve.cpp` uses `std::vector<uint8_t>`, matching the byte-per-flag arrays of C,
-  Rust, Zig and Grail).
+  mispredicted half the time. Against C, Grail's release build is 1.03x on `sort` and 0.98x on
+  `sieve` (faster than C; `sieve.cpp` uses `std::vector<uint8_t>`, matching the byte-per-flag
+  arrays of C, Rust, Zig and Grail).
 - **A vector owned by the function re-reads its header on every store.** `sieve` and `sort` keep
   their data in vectors created in the same function, and each store through one is followed by a
   reload of its length and data pointer and a bounds check, because the IR given to LLVM does not
   say that a store into the data cannot change the header. Release builds read a *slice's*
   descriptor once per loop, but not yet a vector's.
-- **Bounds checks that stay in the loop stop it being unrolled.** `matmul` is 1.05x C (1.07x Zig):
+- **Bounds checks that stay in the loop stop it being unrolled.** `matmul` is 1.01x C (1.02x Zig):
   its inner product no longer reloads anything, but index checks remain in the loop.
-- **`nbody` uses fixed-size arrays** (`[15]f64`) and matches C and C++ (0.092 s against 0.093 s);
-  the 1.65x distance is to Zig (0.056 s), which unrolls the pair loop over its arrays.
-- **`xform_f32` (2,000 passes, 0.129 s) and `xform_f64` (1,000 passes, 0.135 s)** are at parity
-  with C (1.00x and 0.99x). Where CPU time is at parity (`fnv`, `dot`), Grail still executes ~1.1x
-  to 1.5x the instructions of C: the serial dependency chain sets the pace.
+- **`nbody` uses fixed-size arrays** (`[15]f64`), and is faster than C and C++ (0.060 s against
+  0.091 s and 0.092 s); the 1.09x distance is to Zig (0.055 s), which unrolls the pair loop over
+  its arrays.
+- **`xform_f32` (2,000 passes, 0.131 s) and `xform_f64` (1,000 passes, 0.135 s)** are at or ahead
+  of C (1.00x and 0.98x). Where CPU time is at parity (`fnv`, `dot`), Grail still executes ~1.1x the
+  instructions of C: the serial dependency chain sets the pace.
 
 ## Development builds
 
@@ -148,21 +160,22 @@ quickly, as Go's compiler and Zig's debug backend do. Go has one build mode and 
 {{perf:bench-rivals#dev}}
 
 **Where it stands, and why.** Grail's development build takes less CPU time than Rust's dev profile
-on all 19 programs and than Zig Debug on 18 of 19 (Zig Debug is ahead only on `ffi_call`, 2.00 ns
-against 2.39 ns). Against Go it is ahead on `ecs` (0.77x), `ecs_par` (0.75x at 8 workers), `json` (0.88x) and `strings`
-(0.95x), and within 1.2x on `dot_f64`, `fnv`, `matmul`, `sort` and `hashmap`, while trailing
-furthest on `iterchain` (2.19x Go, down from 12.71x after targeted multi-round inlining flattened
-the adapter chain into `SliceIter::fold`) and `chan` (1.93x Go). A vector or slice a loop does not change keeps its
-data pointer and length in registers for the whole loop; an `f32` parameter is rounded once at entry
-and the loop stays in single precision; a merge loop branches directly on its conditions. What
-remains in the native backend's code:
+on all 19 programs and than Zig Debug on 18 of 19 (Zig Debug is ahead only on `ffi_call`, 1.90 ns
+against 2.27 ns). Against Go it is ahead on `ffi_call` (0.12x), `hashmap` (0.74x), `json` (0.67x)
+and `ecs_par` at 8 workers (0.75x), and within 1.2x on `fnv`, `bintrees`, `sieve`, `text` and
+`sort`, while trailing furthest on `dot_f32` (3.20x Go), `matmul` (2.95x), `ecs` (2.48x),
+`iterchain` (2.42x Go, down from 12.71x after targeted multi-round inlining flattened the adapter
+chain into `SliceIter::fold`) and `chan` (7.34x Go). A vector or slice a loop does not change keeps
+its data pointer and length in registers for the whole loop; an `f32` parameter is rounded once at
+entry and the loop stays in single precision; a merge loop branches directly on its conditions.
+What remains in the native backend's code:
 
 - every element access is still checked, and loops test at the top and jump back unconditionally,
   where Go's are laid out tight;
-- `nbody` (1.80x Go) keeps its bodies in a record and moves `f64` values between general and SSE
+- `nbody` (1.78x Go) keeps its bodies in a record and moves `f64` values between general and SSE
   registers on every step;
-- in `iterchain` (20 rounds over 10M values, 0.29 s against Go's 0.13 s, beating Zig Debug's
-  0.40 s and 7.8x faster than Rust dev's 2.26 s), targeted multi-round inlining now flattens the
+- in `iterchain` (20 rounds over 10M values, 0.29 s against Go's 0.12 s, beating Zig Debug's
+  0.40 s and 7.9x faster than Rust dev's 2.28 s), targeted multi-round inlining now flattens the
   entire adapter chain (`map` -> `filter` -> `fold`) into one call-free loop inside
   `SliceIter::fold`, with remaining cost in checked arithmetic and scalar division by 3
   (docs/design/dyn-and-callable-bounds.md 7.2).
@@ -198,27 +211,29 @@ Go and Zig, written the way each language is usually written:
 
 {{perf:engine#release}}
 
-**Where Grail stands**, read from the code of the commit charted. In release builds, `iterchain` (0.092 s against Zig's 0.095 s and C's/Rust's 0.096 s) and `chan`
-(0.086 s against Go's 0.088 s and 2.8x faster than Rust's crossbeam-channel at 0.240 s) are the
-fastest of the six; `hashmap` is 1.08x C (0.068 s against 0.063 s; C++'s `std::unordered_map`
-takes 0.198 s, 3.1x C), `json` is 1.08x C++ (0.152 s, faster than Zig, Rust's `serde_json` and
-C), `ecs` is 1.09x C (0.216 s against 0.199 s), and `strings` is 1.20x C++ (0.084 s, faster than
-Zig, Rust, C and Go). What remains:
+**Where Grail stands**, read from the code of the measured build. In release builds, `json` is the
+only engine program where Grail is fastest (0.107 s, ahead of Zig's 0.128 s, C++'s 0.151 s, Rust's
+`serde_json` at 0.171 s, C's 0.216 s and Go's 0.407 s). `hashmap` is 1.15x C (0.094 s against
+0.081 s; C++'s `std::unordered_map` takes 0.242 s, 3.0x C), `text` is 1.95x C++ (0.138 s against
+0.071 s; ahead of C, Rust and Go, behind Zig's 0.092 s), `ecs` is 2.35x C (0.491 s against
+0.209 s), and `chan` is 1.83x Go (0.155 s against 0.085 s). What remains:
 
-- **`chan` (0.086 s against Go's 0.088 s, 0.98x; 2.8x faster than Rust's crossbeam-channel at
-  0.240 s).** Grail's channel uses crossbeam-channel's stamped-slot ring (compare-exchange per
+- **`chan` (0.155 s against Go's 0.085 s, 1.83x; 3.0x faster than Rust's crossbeam-channel at
+  0.466 s).** Grail's channel uses crossbeam-channel's stamped-slot ring (compare-exchange per
   hand-off, spin, then yield, then park). Go runs both ends as goroutines on one scheduler and
   Grail on OS/pool threads, so the development build's CPU time, which counts the spinning side, is
-  1.93x Go's.
-- **`bintrees` (1.29x Zig; faster than C, C++, Rust and Go).** Allocating and freeing the nodes are
-  about three fifths of the run; Zig's release allocator executes the fewest instructions.
+  7.34x Go's.
+- **`bintrees` (2.05x Zig; slower than C and C++, faster than Rust and Go).** Allocating and freeing
+  the nodes are about three fifths of the run; Zig's release allocator executes the fewest
+  instructions.
 - **`hashmap`: insertion order costs one memory touch.** Grail's map keeps its entries in insertion
   order in a dense vector beside the probe table, like Python's `dict` and Zig's `ArrayHashMap`, so
   a lookup reads the slot and then the key, where C's open-addressed table keeps keys in the slots.
-- **`iterchain`:** in release builds the chain folds internally (`Map` and `Filter` override `fold`)
-  into one loop with no calls, the fastest of the six at baseline x86-64, though it stays scalar where
-  C's native-CPU build vectorises further (0.047 s).
-- **`dyncall` (1.50x Zig, 1.23x C)** is bound by the indirect interface call.
+- **`iterchain` (6.64x Zig, the largest engine gap).** In release builds the chain folds internally
+  (`Map` and `Filter` override `fold`) into one loop with no calls, but the measured build still
+  takes 0.565 s against Zig's 0.085 s and C's 0.088 s (11.22 G instructions against about 2.02 G),
+  and C's native-CPU build is faster still (0.038 s).
+- **`dyncall` (1.33x Zig, 1.10x C)** is bound by the indirect interface call.
 
 {{perf:engine#dev}}
 
@@ -311,34 +326,37 @@ below, while the overview panels average the 6 build rows and 6 check rows of `s
 **Where Grail stands.** On both the 104,000-line flat project (`syn4000`) and the 3-layer generic
 DAG (`app2000`):
 
-- **Incremental edits:** On `syn4000`, Grail leads every compiler on builds (**0.79 G / 0.10 s**
-  against C (clang)'s 0.84 G / 0.16 s, C (gcc)'s 2.34 G / 0.26 s, Rust's 2.44 G / 0.30 s, Go's
-  6.33 G / 0.34 s, C++'s 2.87 G / 0.47 s and Zig's 16.73 G / 1.71 s). On a mid-layer edit to
-  `mid4` in `app2000`, Grail leads every compiler (**0.64 G / 0.08 s**), ahead of C (clang)
-  (0.76 G / 0.14 s), Go (0.18 s), Rust (0.20 s), C (gcc) (0.23 s), C++ (0.36 s) and Zig (1.02 s).
-  On edited check, C (gcc) and Grail lead (`syn1000` **0.01 s** each, `syn4000` **0.02 s** each,
-  `app2000` 0.02 s vs **0.03 s**), ahead of C (clang) (0.02 s / 0.05 s / 0.04 s).
+- **Incremental builds:** On `syn4000`, C (clang) leads the edited build (**0.84 G / 0.16 s**),
+  with Grail second (2.24 G / 0.16 s, 0.165 s) ahead of C (gcc) (2.34 G / 0.27 s), Rust
+  (2.43 G / 0.34 s), Go (6.17 G / 0.41 s), C++ (2.87 G / 0.47 s) and Zig (16.73 G / 1.66 s). On a
+  mid-layer edit to `mid4` in `app2000`, C (clang) leads (**0.76 G / 0.13 s**), with Grail second
+  (2.03 G / 0.16 s), ahead of Rust (1.51 G / 0.20 s), Go (3.87 G / 0.20 s), C (gcc) (2.34 G /
+  0.24 s), C++ (2.16 G / 0.35 s) and Zig (10.28 G / 1.00 s). On edited check, C (gcc) leads
+  (`syn1000` **0.01 s**, `syn4000` **0.02 s**, `app2000` **0.02 s**), ahead of C (clang) (0.03 s /
+  0.04 s / 0.04 s), Grail (0.02 s / 0.06 s / 0.07 s), Rust (0.08 s / 0.19 s / 0.11 s), Zig
+  (0.18 s / 0.29 s / 0.22 s) and C++ (0.23 s / 0.27 s / 0.19 s).
 - **Cold checks:** C (gcc)'s `-fsyntax-only` leads cold checks (`syn1000` **0.07 s**, `syn4000`
-  **0.11 s**, `app2000` **0.07 s**), with Grail second (`syn1000` **0.07 s**, `syn4000` **0.20 s**,
-  `app2000` **0.17 s**), ahead of C (clang) (0.14 s / 0.24 s / 0.16 s), Zig (0.19 s / 0.30 s /
-  0.23 s), Rust (0.34 s / 0.89 s / 0.37 s) and C++ (1.41 s / 1.63 s / 0.67 s).
-- **Cold builds:** **Go has the fastest 4-job wall time on all three cold builds** (`syn1000`
-  **0.22 s**, `syn4000` **0.61 s**, `app2000` **0.34 s** — 2.5–3.2x faster than Rust's 0.71 s /
-  1.93 s / 0.85 s), followed closely by **Grail** (0.24 s / 0.77 s / 0.44 s) and C (clang) (0.30 s
-  / 0.82 s / 0.38 s), well ahead of C (gcc) (0.45 s / 1.51 s / 0.72 s), Rust (0.71 s / 1.93 s /
-  0.85 s), Zig (0.70 s / 1.66 s / 1.02 s) and C++ (1.80 s / 2.76 s / 1.09 s). Clang and GCC invert
-  between check and build: GCC `-fsyntax-only` is roughly twice as fast as Clang, while Clang
-  `-O0 -g` builds 1.5–1.9x faster than GCC. In single-process CPU time on `syn4000` cold, Zig
-  (2.19 s / 17.49 G) and Grail (2.25 s / 24.15 G) lead C (clang) (2.81 s / 16.20 G), Go (2.99 s),
-  C (gcc) (5.06 s) and Rust (5.70 s), though Zig scales only ~1.3x across 4 cores and recompiles
-  from scratch on one-shot CLI edits.
+  **0.12 s**, `app2000` **0.08 s**). The others on those three checks: C (clang) 0.14 s / 0.24 s
+  / 0.15 s, Zig 0.19 s / 0.31 s / 0.22 s, Rust 0.34 s / 0.96 s / 0.36 s, Grail 0.34 s / 0.89 s /
+  0.82 s and C++ 1.37 s / 1.62 s / 0.62 s.
+- **Cold builds:** Go has the fastest 4-job wall time on `syn1000` (**0.25 s**) and `syn4000`
+  (**0.71 s**), and C (clang) on `app2000` (**0.37 s**, ahead of Go's 0.39 s). The three cold
+  builds (`syn1000` / `syn4000` / `app2000`) are: Go 0.25 / 0.71 / 0.39 s, C (clang) 0.30 / 0.82
+  / 0.37 s, Zig 0.70 / 1.69 / 1.00 s, C (gcc) 0.44 / 1.54 / 0.73 s, Rust 0.71 / 2.00 / 0.82 s,
+  Grail 0.75 / 2.09 / 1.48 s and C++ 1.76 / 2.71 / 1.06 s. Clang and GCC invert between check and
+  build: GCC `-fsyntax-only` is roughly twice as fast as Clang, while Clang `-O0 -g` builds
+  1.5–1.9x faster than GCC. In single-process CPU time on `syn4000` cold, Zig (2.18 s / 17.49 G)
+  leads C (clang) (2.83 s / 16.20 G), Go (3.33 s), C (gcc) (5.26 s), Grail (5.84 s / 76.18 G) and
+  Rust (6.00 s), though Zig scales only ~1.3x across 4 cores and recompiles from scratch on
+  one-shot CLI edits.
 - **Fast-dev, debug and LTO trade-offs:** Default `grail build` runs the native optimiser and
-  writes line tables and function ranges (so dev binaries run 5x faster than Rust dev and 2.6x
-  faster than Zig Debug). `grail build --fast` (`-O0`) turns the optimiser off while keeping the
-  incremental build store — on `syn4000`, it builds cold in **0.43 s** (faster than Go's 0.61 s,
-  C (clang)'s 0.82 s and C (gcc)'s 1.51 s) and rebuilds after a one-function edit in **0.06 s**.
-  `grail build --debug` also skips the optimiser and emits full variable DWARF (**0.38 s** cold on
-  `syn4000`, though `--debug` does not yet reuse the incremental build store on edits). For
+  writes line tables and function ranges (so development binaries run 5.2x faster than Rust dev and
+  2.5x faster than Zig Debug). `grail build --fast` (`-O0`) turns the optimiser off while keeping
+  the incremental build store — on `syn4000`, it builds cold in **0.43 s** and rebuilds after a
+  one-function edit in **0.06 s** (these fast/debug timings are separate from the
+  `bench/results/compile.json` rows and need a fresh measurement to compare with the current cold
+  builds). `grail build --debug` also skips the optimiser and emits full variable DWARF (**0.38 s**
+  cold on `syn4000`, though `--debug` does not yet reuse the incremental build store on edits). For
   `--release` (LLVM), `--lto=off` skips ThinLTO when iterating on optimised builds.
 
 The chart is the release compiler of the commit named, built with ThinLTO and profile-guided
@@ -355,32 +373,32 @@ optimisation.
 Joins, spawns, `fib(32)` by nested join, and a simulated game frame loop: 32 systems as jobs, a
 parallel pass over a million elements, an I/O task and a background importer, against twins on
 rayon and on oneTBB (built with `clang++ -O2`, matching the LLVM backend of Rust and Grail-LLVM so
-serial `fib(32)` is comparable across all three). These are wall-clock times measured inside each
-program, the median of 9 rounds. The importer row counts how much work the importer got done, so
-higher is better there.
+serial `fib(32)` is comparable across all three). The committed results file has no rayon column
+(the rayon twin did not build offline when it was measured), so only oneTBB and Grail are charted
+here. These are wall-clock times measured inside each program, the median of 9 rounds. The
+importer row counts how much work the importer got done, so higher is better there.
 
 {{perf:sched-rivals#scheduler}}
 
-**Where Grail is ahead, and where it is behind.** Grail's release scheduler is the fastest of the
-three on `join` from the main thread (146 ns against oneTBB's 275 ns and rayon's 8,700 ns), `join`
-on a worker (132 ns against rayon's 215 ns and oneTBB's 292 ns) and `frame max` (1.11 ms against
-rayon's 1.45 ms and oneTBB's 1.76 ms), and is within 3% of rayon on `frame p99` (0.60 ms against
-0.59 ms; 0.58 ms at 24 workers, beating both). Its Frame class runs ahead of the importer, as
-oneTBB's high-priority arena does and as rayon, which has no priorities, cannot. A worker that goes
-idle is woken by name, so a burst of forks wakes one worker rather than one per fork. Behind:
+**Where Grail is ahead, and where it is behind.** Grail's release scheduler is ahead of oneTBB on
+`join` from the main thread (138 ns against oneTBB's 339 ns), `join` on a worker (116 ns against
+341 ns), `frame p99` (663 us against 675 us; 657 us at 24 workers) and `frame max` (1.04 ms against
+1.70 ms), and behind on the rest. Its Frame class runs ahead of the importer, as oneTBB's
+high-priority arena does; rayon, which has no priorities, is not in these results. A worker that
+goes idle is woken by name, so a burst of forks wakes one worker rather than one per fork. Behind:
 
-- **Nested `fib(32)` join (813 us from main / 793 us in a task against rayon's 439 / 339 us and
-  oneTBB's 496 / 403 us).** With `clang++ -O2`, serial `fib(32)` is close across all three
-  (4.10 ms Grail-LLVM, 3.62 ms rayon, 3.73 ms oneTBB), so the remaining ~2x gap on nested join is
-  real scheduler overhead: each Grail `join` currently makes heap allocations for its closures and
-  second result, whereas rayon and oneTBB place joined jobs on the caller's stack with zero heap
-  allocation.
-- **Spawn-and-wait (648 ns against oneTBB's 317 ns) and burst of 100k spawns (276 ns against
-  oneTBB's 201 ns, faster than rayon's 954 ns).** A task scope on the main thread spawns onto a
-  single deque, so 24 workers contend stealing one task at a time from that deque.
-- **I/O task worst lateness (481 us against rayon's 214 us and oneTBB's 221 us).**
-- **The importer gets fewer rounds by design (3,369 against oneTBB's 5,224).** At most a quarter of
-  the workers run Background work, where oneTBB lets its low-priority arena take every idle thread.
+- **Nested `fib(32)` join (2.19 ms from main / 1.16 ms in a task against oneTBB's 543 us / 424 us).**
+  With `clang++ -O2`, serial `fib(32)` is 6.30 ms in Grail-LLVM against oneTBB's 3.74 ms, so part
+  of the nested-join gap is the slower serial baseline and part is scheduler overhead: each Grail
+  `join` currently makes heap allocations for its closures and second result, whereas oneTBB places
+  joined jobs on the caller's stack with zero heap allocation.
+- **Spawn-and-wait (615 ns against oneTBB's 399 ns) and burst of 100k spawns (544 ns against
+  oneTBB's 211 ns).** A task scope on the main thread spawns onto a single deque, so 24 workers
+  contend stealing one task at a time from that deque.
+- **I/O task worst lateness (702 us against oneTBB's 258 us; 481 us at 24 workers).**
+- **The importer gets fewer rounds by design (4,973 against oneTBB's 5,305; 4,965 at 24 workers).**
+  At most a quarter of the workers run Background work, where oneTBB lets its low-priority arena
+  take every idle thread.
 
 {{perf:sched-rivals#provenance}}
 

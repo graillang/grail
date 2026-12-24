@@ -26,14 +26,17 @@ reads four bytes per input and writes eight per output. The pool checks both byt
 launching jobs. Reduction partials use the result type's storage, not the callback argument size.
 
 For `[]T`-shaped work, `lib/pool.grl` wraps it in methods on the data, named after rayon's:
-`items.par_map(f)` is the per-element form,
-`pool::run(count, f)` gives job `i` to `f(i)`, `data.into_par_chunks(grain, f)` consumes a vector
-and hands each job one contiguous owned piece of at most `grain` elements, `pool::range(n, grain, f)`
-calls `f(lo, hi)` per piece of `0..n`, `pool::reduce(n, grain, zero, leaf, merge)` folds the pieces'
-results in index order, and `pool::join(a, b)` forks `a` for any worker to take, runs `b` on the calling thread, and returns
-both owned results - if no worker took `a`, the caller runs it too, so a join costs little when
-there is nobody free to help. All of them state the same rule: everything a job's closure touches it owns, and
-results come back in input order whatever order the jobs finish in. And the pieces depend on the
+`items.par_map(f)` consumes the vector and returns the mapped vector, `pool::run(count, f)` gives
+job `i` to `f(i)`, `data.into_par_chunks(grain, f)` consumes a vector and hands each job one
+contiguous owned piece of at most `grain` elements, `pool::range(n, grain, f)` calls `f(lo, hi)` per
+piece of `0..n`, `pool::reduce(n, grain, zero, leaf, merge)` folds the pieces' results in index
+order, and `pool::join(a, b)` forks `a` for any worker to take, runs `b` on the calling thread, and
+returns both owned results as a `pool::Pair<A, B>` with fields `first` and `second` - if no worker
+took `a`, the caller runs it too, so a join costs little when there is nobody free to help. The
+structured calls here (`par_map`, `into_par_chunks`, `run`, `range`, `reduce`, `join`, `with_class`)
+join before returning, so their closures may borrow the caller's frame; only a job handle that can
+outlive its statement (`pool::spawn`, `parallel_spawn`, below) needs owned, transferable captures.
+Results come back in input order whatever order the jobs finish in. And the pieces depend on the
 length and the grain only, never on the number of cores, so a floating-point `reduce` prints the
 same bits on a laptop and on a 64-core server. When several pieces fail, the failure reported is the
 lowest-indexed piece's, whichever failed first.
@@ -120,9 +123,13 @@ sharing a handle between threads. Dropping a handle without waiting on it waits 
 result, so a job is never left running with no owner. Its result must therefore be droppable.
 
 To run a callback at a chosen priority and handle its result here, use
-`pool::with_class(pool::Class::Normal, || parse(input))`. The call joins before returning,
-so the closure may borrow input and return an owned, transferable `Fault!T`. The caller
-must still handle that result. `with_class` does not turn a trap into `Fault`.
+`pool::with_class(pool::Class::Normal, || parse(input))`. `pool::Class` is `Frame`, `Normal` or
+`Background` (frame work is taken first, and at most a quarter of the workers run Background jobs).
+The call joins before returning, so the closure may borrow `input` and returns an owned, transferable
+result `R` (including a result such as `E!T`, which the caller must still handle). It does not turn
+a trap into a value: under the default `--trap-policy=abort` a trap ends the process, and inside a
+task under `--trap-policy=contain` it is contained at the task's `try_join` like any other worker
+trap.
 
 {{example:pool-job-handle}}
 
@@ -217,8 +224,9 @@ them allocates or fails, and every one is allowed in a `$no_alloc $no_panic` fun
 - **LLVM backend:** `load atomic ... acquire`, `atomicrmw ... acq_rel` and `cmpxchg weak`, with the
   orderings the source asked for.
 
-Until records can hold values inline, an `Atomic<T>` is an 8-byte heap cell holding the value
-widened to 64 bits.
+An `Atomic<T>` is inline storage one word in size (no heap cell): a narrow element is stored
+extended to the 64-bit word, and `Atomic::new` does not allocate, which is why its operations are
+allowed in `$no_alloc $no_panic` functions.
 
 ### Litmus tests
 
@@ -376,14 +384,21 @@ tiers new tasks onto 16 KiB slab-packed stacks to scale to hundreds of thousands
 `handle.join()` is "this task must have succeeded": a task that fails a check - a bounds index, a
 checked overflow, a division by zero, `expect` on a missing option or a failed result, `assert` - or that calls
 `panic(text)` explicitly reports that failure at the join, and the process ends there as it
-always has. `handle.try_join()` is the containing form: it never aborts, and it returns the
-language's own result shape rather than a special error type.
+always has. Under the default `--trap-policy=abort`, worker traps abort the process instead of
+being contained, so `try_join()` is rejected at compile time (`'try_join' is unavailable under
+'--trap-policy=abort'`); build or run with `--trap-policy=contain` (or set
+`[package] trap_policy = "contain"` in `grail.toml`) to use it. Then `handle.try_join()` is the
+containing form: it never aborts, and it returns the language's own result shape rather than a
+special error type. The examples in this section use `--trap-policy=contain`.
 
 {{example:task-failure}}
 
 `TaskFailure!R` is the same structural union as `Error!string`, so `?` and `match` work on it
-unchanged, and `TaskFailure` carries the check's `kind`, its `message` and the `site` of the
-statement that failed. The failure never unwinds a frame - the task's stack is discarded whole, the
+unchanged, and `TaskFailure` carries the check's `kind` (a `u64` code), its `message` and the `site`
+of the statement that failed (both `[]u8`, the site spelled `file.grl:line:col`), plus
+`abandoned_stacks` and `poisoned_locks` counts. The byte fields do not format into text directly:
+use `f.message.to_text_lossy()` or `host::print(f.message)` (and likewise for `f.site`). The
+failure never unwinds a frame - the task's stack is discarded whole, the
 same rule as an abort, bounded to one task - so what the dead frames owned is not released: that
 leak is the accepted cost, and the exit-time allocation check reports it instead of aborting. Like every
 result, an outcome you never looked at is the failure path no one chose, so the compiler refuses to
@@ -400,8 +415,9 @@ waits for something else that never comes can still delay recovery indefinitely.
 
 **Containment is not cleanup.** For expected failures, return a typed error: a normal return
 runs cleanup. If you need to recover from a worker trap, keep resources that must be released in
-the joining scope. The [file cleanup example](../../examples/task_cleanup.grl) lends the worker
-`&fs::File` and closes the file on the surviving stack after `try_join` and scope exit. A failed
+the joining scope. The [file cleanup example](../../examples/task_cleanup.grl) (run with `--trap-policy=contain`)
+lends the worker `&fs::File` and closes the file on the surviving stack after `try_join` and scope
+exit. A failed
 task does not roll back its writes or release resources it owned. Keep any potentially blocking
 join and cleanup off a deadline-sensitive thread.
 
@@ -436,20 +452,26 @@ latency is the operating system's and yours, not the scheduler's. It reaches the
   of the closure: a trapped worker never reaches that assignment. A true answer covers both
   return and contained failure. Take the handle and call `t.try_join()` once to distinguish
   them. Polling does not wait; joining can still involve OS teardown.
-- **A failure is contained**, exactly like a task's: the thread's stack is discarded whole, the
-  thread ends, `try_join` returns the `TaskFailure` and `join` re-raises it. The runtime poisons a mutex
+- **A failure is contained**, exactly like a task's (and `try_join` likewise needs
+  `--trap-policy=contain`): the thread's stack is discarded whole, the thread ends, `try_join`
+  returns the `TaskFailure` and `join` re-raises it. The runtime poisons a mutex
   held by the failed thread and releases it after outstanding borrowers finish. Use `m.recover(f)`
   to repair the payload and clear the poison. On the main thread a
   failure still ends the process.
 - **`Config`** asks the OS for a stack size, a set of processors and a priority, and those are
-  contracts: when the OS refuses one, `spawn` returns a `thread::Error` saying which and why, and
-  the closure does not run. The name is a label: the OS shows what it can (15 bytes on Linux) and
-  the rest is cut. The closure always runs on a guard-paged stack of the size asked for (8 MiB by
-  default), and running off its end is the same named `stack overflow` a task reports.
+  contracts: when the OS refuses one, `spawn` returns a `thread::Error` and the closure does not
+  run. The error's fields are `what: thread::Refused` (`Stack`, `Affinity`, `Priority` or
+  `Unsupported`) and `code: u64` (the OS's errno); `e.message()` is only the type name `Error`, so
+  match `e.what` and print `e.code` to see which request failed and why. `stack_bytes` of 0 selects
+  8 MiB; a smaller request is rounded up to 16 KiB, the mapping is rounded to whole pages with one
+  guard page below it, and a request over 1 TiB is refused as `Stack` with code 12. The name is a
+  label: the OS shows what it can (15 bytes on Linux) and the rest is cut. The closure always runs
+  on a guard-paged stack of at least that size, and running off its end is the same named
+  `stack overflow` a task reports.
 - **`thread::Ctx`** is lent to the thread's closure, and `thread::with_current` lends the calling
   thread's (the main thread has one; a task or a pool job gets `None`). It can be neither sent nor
-  shared. To borrow a mutable `thread::Local<T>` value, use `thread::with_current_mut` to get
-  an exclusive `&mut Ctx`, then `local.with(ctx, |value| ...)`. A nested request for an exclusive
+  shared. To borrow a mutable `thread::Local<T>` value, use `thread::with_current_mut` (not
+  `with_current`) to get an exclusive `&mut Ctx`, then `local.with(ctx, |value| ...)`. A nested request for an exclusive
   context gets `None`, even during initialization. Only `thread::local(make)` creates keys;
   `same()` names the same key. Each thread makes its own value on first use and drops it at exit.
 - **`thread::sleep_until(instant)`** sleeps to a point on the monotonic clock rather than for a
@@ -459,7 +481,7 @@ Use `thread::scope` when a thread needs to borrow from its caller. The scope joi
 before returning. Call `join` on a `ScopedThread` to take its result. Only the `thread` module can
 create handles or change the scope's list of outstanding threads. `thread::spawn`, `Threads::spawn`, and `thread::scope` all take `FnOnce`, so a spawned thread
 can take ownership of and consume a `$linear` resource (such as a `socket::Listener`) directly with
-no raw descriptor escape hatch: `thread::spawn(cfg, [move listener] |_ctx| listener.accept_all())`.
+no raw descriptor escape hatch: `thread::spawn(cfg, [move listener] |_ctx| listener.close().expect("close"))`.
 A standalone `thread::spawn` needs owned, transferable captures. On macOS `spawn` returns
 `Unsupported`: this runtime cannot start threads there.
 
@@ -489,9 +511,10 @@ Three things, and one of them removed work rather than adding it.
   cannot ride into a job inside what looks like plain data, and the diagnostic names the capture that
   denied it.
 
-- **A task's failure became a value.** A green task that fails a check, or calls `panic(text)`,
-  is contained at its own top frame: the stack is discarded whole, no frame is unwound, and
-  `try_join` returns `TaskFailure!R` with the failure's kind, message and site. `join` keeps
+- **A task's failure became a value.** Under `--trap-policy=contain`, a green task that fails a
+  check, or calls `panic(text)`, is contained at its own top frame: the stack is discarded whole,
+  no frame is unwound, and `try_join` returns `TaskFailure!R` with the failure's kind, message and
+  site. `join` keeps
   "must have succeeded", `.ignore()` is the explicit discard, and the compiler refuses to drop an
   outcome that was never looked at. `docs/design/task-failure-containment.md`,
   decision B5a.
@@ -500,9 +523,9 @@ A job that waits - sleeps, reads a descriptor, joins a task - does not hold a wo
 way a task does and another worker's job runs meanwhile. A thread waiting in a join helps only with work its own
 forked job created, so joining while holding a `Mutex` is safe unless that work takes the same lock.
 
-A failure inside a parallel call is contained the same way: the other branches finish, the
-failure is raised again where the call joins, and inside a task `try_join` reports it with the
-statement that failed. From `main` it still ends the program, naming that statement.
+A failure inside a parallel call is contained the same way (with `--trap-policy=contain`): the
+other branches finish, the failure is raised again where the call joins, and inside a task
+`try_join` reports it with the statement that failed. From `main` it still ends the program, naming that statement.
 
 What it still does not do: there are no dependency edges between jobs, and a graph of asset jobs can still starve interactive
 work because there is one queue class.

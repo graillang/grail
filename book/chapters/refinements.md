@@ -73,24 +73,30 @@ fn total(v: &[u64]) -> u64 {
 ```
 
 Because a fact belongs to the block that stated it, a `match` arm's pattern is where its fact lives
-and nowhere else:
+and nowhere else. In this build the arm body must be a block (`{ ... }`) for the pattern's facts to
+reach it: a bare expression arm receives none (a known gap in the prover; braces are required):
 
 ```grl
 fn pick(n: u64) -> u64 {
     match n {
-        16 => take(n), // proved: this arm is the one about 16
-        _ => take(n), // checked: the 16-arm's fact is not this arm's
+        16 => { take(n) }, // proved: this arm is the one about 16
+        _ => { take(n) }, // checked: the 16-arm's fact is not this arm's
     }
 }
 ```
 
-A guard counts the same way - `_ if n % 16 == 0 => take(n)` states it in that arm's body - and
-binding a name again hides the facts about the outer value only while the new binding is in scope:
-`{ i := 9; ... }` proves nothing about `i` inside the block and proves `i < v.len()` again after it.
+A guard counts the same way - `_ if n % 16 == 0 => { take(n) }` states it in that arm's block body
+(the braces are required for the same reason) - and binding a name again hides the facts about the
+outer value only while the new binding is in scope: `{ i := 9; ... }` proves nothing about `i`
+inside the block and proves `i < v.len()` again after it.
 
 A `%` fact carries through divisibility (`align % 32 == 0` proves `align % 16 == 0`), a float class
-matches exactly (`t.is_finite()` proves `t.is_finite()`), and comparisons go through a small
-difference graph, so transitivity works: `i <= j` and `j < v.len()` prove `i < v.len()`.
+matches exactly on the name it was stated for or a literal argument (`t.is_finite()` proves
+`t.is_finite()`; a refined parameter and `needfin(1.5)` pass), and comparisons go through a small
+difference graph, so transitivity works: `i <= j` and `j < v.len()` prove `i < v.len()`. A float
+class recorded from a binding is a known gap: under `--strict-refinements`, `x := 1.5` followed by
+`needfin(x)` lists `x.is_finite()` among the facts yet still reports `cannot prove the refinement
+'x.is_finite()'`, so that call remains a run-time check.
 
 ### A field's predicate
 

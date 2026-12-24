@@ -123,10 +123,10 @@ use socket;
 use ip;
 
 fn main() {
-    any := ip::Ip::parse("0.0.0.0").expect("any IPv4 address");
-    server := socket::bound_datagram(&any, 0, false).expect("bind a UDP socket");
+    local := ip::Ip::parse("127.0.0.1").expect("loopback address");
+    server := socket::bound_datagram(&local, 0, false).expect("bind a UDP socket");
     client := socket::datagram(4).expect("open a UDP socket");
-    assert(client.send_to(&any, server.bound_port(), "ping".bytes()));
+    assert(client.send_to(&local, server.bound_port(), "ping".bytes()));
     mut buffer := []u8[0; 64];
     if Some(packet) := server.recv_packet(&mut buffer, 1000).expect("receive a datagram") {
         println(f"{packet.count} from {packet.from.format()}:{packet.port}");

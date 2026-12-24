@@ -270,14 +270,17 @@ same last-first order as `defer`s and locals, before anything registered or boun
 ### When close can fail
 
 If writing fails, close the file and return the write error. If writing succeeds, report a
-possible close error. The inner block makes those paths exclusive:
+possible close error. The inner block makes those paths exclusive (`file` is a `mut` parameter or
+local because `write` takes it exclusively):
 
 ```grl
-{
-    errdefer file.close().ignore();
-    file.write(data)?;
+fn save(mut file: fs::File, data: &[u8]) -> fs::Error!() {
+    {
+        errdefer file.close().ignore();
+        file.write(data)?;
+    }
+    file.close()
 }
-file.close()?;
 ```
 
 `close` consumes the file even when it fails. Moving the last line inside the block would
@@ -323,14 +326,15 @@ run can report all three errors. It must still handle a successful ticket.
 
 ### Which stack owns cleanup?
 
-A worker returning an error runs its `errdefer`, `defer` and `Drop` code. So does a worker
-that propagates cancellation with `task::check()?`. Both **return** to the scheduler: the
-outer `try_join()` succeeds and its value is the worker's result. Turning the error into a
+`try_join()` requires `--trap-policy=contain` (under the default `--trap-policy=abort` it is
+rejected at compile time). A worker returning an error runs its `errdefer`, `defer` and `Drop`
+code. So does a worker that propagates cancellation with `task::check()?`. Both **return** to the
+scheduler: the outer `try_join()` succeeds and its value is the worker's result. Turning the error into a
 panic with `expect` instead skips cleanup on the failed stack.
 
 When a task traps, `try_join()` gives the parent a `TaskFailure` without unwinding the child.
 Keep anything that must be released on a stack that will survive. In the
-[file example](../../examples/task_cleanup.grl), the parent opens and locks a linear `fs::File`
+[file example](../../examples/task_cleanup.grl) (run with `--trap-policy=contain`), the parent opens and locks a linear `fs::File`
 **before** `task_scope`, lends the worker `&fs::File`, then closes the file after the scope
 finishes. Even the `TaskFailure` arm is normal control flow for the parent: omitting the
 close there would be a compile error. A fresh open can take the lock, but the bytes written
