@@ -12,6 +12,81 @@ pub fn check() -> time::WaitError!() {
     return time::wait_answer(host::task_status());
 }
 
+// Runs two closures on separate tasks in one scope and returns both results.
+pub fn all<A: Send + Owned, B: Send + Owned>(a: FnOnce<Owned, Send>() -> A, b: FnOnce<Owned, Send>() -> B) -> (A, B) {
+    task_scope([move a, move b] |sc| {
+        t1 := sc.spawn([move a] || a());
+        t2 := sc.spawn([move b] || b());
+        (t1.join(), t2.join())
+    })
+}
+
+// Runs two closures on separate tasks and returns the result of whichever finishes first. The
+// other task is cancelled and abandoned; `A` must be droppable for that discarded result.
+pub fn race<A: Send + Owned>(a: FnOnce<Owned, Send>() -> A, b: FnOnce<Owned, Send>() -> A) -> A {
+    task_scope([move a, move b] |sc| -> A {
+        t1 := sc.spawn([move a] || a());
+        t2 := sc.spawn([move b] || b());
+        while !t1.is_finished() && !t2.is_finished() {
+            host::yield_now();
+        }
+        if t1.is_finished() {
+            r := t1.join();
+            sc.cancel();
+            t2.drop();
+            r
+        } else {
+            r := t2.join();
+            sc.cancel();
+            t1.drop();
+            r
+        }
+    })
+}
+
+// Runs two fallible closures on separate tasks and returns the first `Ok`, cancelling the other
+// task. When both answer `Err`, returns the error of whichever finished first.
+pub fn first_ok<A: Send + Owned, E: Send + Owned>(a: FnOnce<Owned, Send>() -> E!A, b: FnOnce<Owned, Send>() -> E!A) -> E!A {
+    task_scope([move a, move b] |sc| -> E!A {
+        t1 := sc.spawn([move a] || a());
+        t2 := sc.spawn([move b] || b());
+        while !t1.is_finished() && !t2.is_finished() {
+            host::yield_now();
+        }
+        if t1.is_finished() {
+            match t1.join() {
+                Ok(v) => {
+                    sc.cancel();
+                    match t2.join() {
+                        Ok(_) => {},
+                        Err(_) => {},
+                    }
+                    Ok(v)
+                }
+                Err(e1) => match t2.join() {
+                    Ok(v) => Ok(v),
+                    Err(_) => Err(e1),
+                },
+            }
+        } else {
+            match t2.join() {
+                Ok(v) => {
+                    sc.cancel();
+                    match t1.join() {
+                        Ok(_) => {},
+                        Err(_) => {},
+                    }
+                    Ok(v)
+                }
+                Err(e2) => match t1.join() {
+                    Ok(v) => Ok(v),
+                    Err(_) => Err(e2),
+                },
+            }
+        }
+    })
+}
+
 // Cleanup that must still wait. `f()` runs with its waits shielded from the cancellation and
 // deadlines of the scopes around it: they answer `TimedOut` once `milliseconds` have passed, and
 // only then. A scope opened inside `f` nests in the shield as usual. Off a task, and in a pool

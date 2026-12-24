@@ -84,7 +84,7 @@ One glyph, one job, by position:
 | Glyph | Job |
 |---|---|
 | `@` | Compile-time forms: `@if`, `@for`, `@assert(...)`, `@embed(...)`, `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f` (§9) |
-| `$` | Declaration attributes and checked effects: `$derive(...)`, `$c`, `$packed`, `$linear`, `$blocking`, `$no_alloc`, `$strict`, `$action` (§5, §8) |
+| `$` | Declaration attributes and checked effects: `$derive(...)`, `$c`, `$packed`, `$linear`, `$blocking`, `$no_alloc`, `$strict`, `$safe`, `$test` (§5, §8) |
 | `^` | Infix bitwise XOR (`^`, `^=`) |
 | `?` | Absence/failure in every position: `T?` absence, `x?` propagation, `x ?? y` coalescing (§7) |
 
@@ -1142,9 +1142,9 @@ needs a body. See [declarations versus facts](design/effects.md#interface-files)
 
 ### State-Machine Specification Annotations
 
-`$action`, `$invariant` (must return `bool`), and `$witness` (must return `bool`) attributes
-are accepted on `fn` declarations for native state-machine simulation (`grail sim`) and formal
-export (`grail verify --lean [--veil]`).
+The model annotations `$action`, `$invariant` and `$witness` belong to files read directly by
+`grail sim` and `grail verify --lean [--veil]` (which return `bool` for invariants and witnesses);
+they are not core Grail attributes, and `grail check`, `build` and `run` reject them.
 
 ```grl
 $strict $no_alloc $no_panic fn sum_first(v: &[u64], n: u64 requires n <= v.len()) -> u64 {
@@ -1183,9 +1183,9 @@ the subset (E6191), and each constant or compile-time expression has a fixed det
 budget (E6210).
 
 > **Syntax note:** `@` introduces compile-time forms (`@if`, `@for`, `@assert(...)`, `@embed(...)`,
-> `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f`). `$` is reserved for declaration attributes, effects
-> and simulation markers (`$c`, `$packed`, `$derive(...)`, `$align(N)`, `$linear`, `$blocking`, `$no_alloc`,
-> `$action`, ...). The legacy `comptime` keyword spellings, `<const N: T>` and `f.get(x)` were
+> `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f`). `$` is reserved for declaration attributes and
+> checked effects (`$c`, `$packed`, `$derive(...)`, `$align(N)`, `$linear`, `$blocking`, `$no_alloc`,
+> `$safe`, `$test`, ...). The legacy `comptime` keyword spellings, `<const N: T>` and `f.get(x)` were
 > removed during the `0.9` pre-1.0 consolidation with errors naming the `@` replacements.
 
 | Form | Scope | Meaning |
@@ -1319,6 +1319,11 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `io::Error::Cancelled`) rather than killing the stack. CPU loops poll `task::cancelled()` or
   `task::check()?`. Propagating cancellation runs normal error cleanup. Use `task::shield(ms, f)`
   for cleanup waits that need their own deadline; it does not protect against traps.
+- **Helpers over `task_scope` (`lib/task`):** `task::all(a, b) -> (A, B)` runs two
+  `FnOnce<Owned, Send>() -> _` closures on separate tasks and returns both results.
+  `task::race(a, b) -> A` returns whichever task finishes first and cancels/abandons the other (so
+  `A` must be droppable; must-handle results are rejected). `task::first_ok(a, b) -> E!A` returns
+  the first `Ok`, cancelling the other task, or the first `Err` when both fail.
 
 ### Data-Parallelism (`lib/pool`), OS Threads (`lib/thread`), `sync`, and `chan`
 
@@ -1627,7 +1632,7 @@ shapes = ["Circle", "area"]
 | `grail profile [--rate N] [--callers] [--out FILE] -- PROG` | Sampling profiler (Linux x86-64). |
 | `grail cache prune\|gc\|clear\|warm` | Manage the compiler build cache. |
 | `grail iface dump\|roundtrip\|diff FILE` | Inspect, round-trip or compare compiled `.iface` files (format 28). |
-| `grail sim FILE [--steps N] [--traces M] [--seed S]` | Native state-machine simulator for `action`/`invariant`/`witness` models. |
+| `grail sim FILE [--steps N] [--traces M] [--seed S]` | Native state-machine simulator for model files with `$action`/`$invariant`/`$witness` annotations (outside core grammar). |
 | `grail verify --lean [--veil] FILE [-o OUT.lean]` | Export state-machine model to Lean 4 / Veil. |
 | `grail new\|add\|remove\|update\|fetch\|tree` | Create projects and manage dependencies (`--offline` forbids network access on `add`, `update`, `fetch`). |
 

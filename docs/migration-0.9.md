@@ -94,3 +94,5 @@ fields, and `a.*` without requiring `T: Copy`.
 | **Inline vectors** | `mem::Bounded<T, N>` | `mem::FixedVec<T, N>` | Adds `as_slice` / `as_mut_slice`. `mem::FixedString<N>` is new. |
 | **Byte order** | `s.load_u64(at)` | `s.load_u64_le(at)` | One family: `load_` / `store_`, `u16` / `u32` / `u64`, `_le` / `_be`. |
 | **Byte runs** | `bytes.chunks(n)`, `bytes.windows(n)` gave a vector | lazy iterators on any slice | Add `.collect()` where an index or a length is needed. |
+
+| **Simulation model annotations** | `$action`/`$invariant`/`$witness` accepted by `grail check`/`build`/`run` | Core compiler rejects them; `grail sim` and `grail verify --lean` read them from model files | Moved out of core grammar in Phase 8. |

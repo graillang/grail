@@ -75,7 +75,9 @@ A trap inside the callback ends the process; to reduce a failure return its ID i
 
 ## Simulation
 
-`grail sim MODEL.grl --steps 50 --traces 500 --seed 1` samples a state machine. Both counts must
+`grail sim MODEL.grl --steps 30 --traces 500 --seed 1` samples a state machine. Model files use
+`$action`, `$invariant` and `$witness` annotations, which `grail sim` and `grail verify --lean`
+read directly from tokens (they are not core Grail attributes; `grail check`/`build`/`run` reject them). Both counts must
 be positive decimal integers and the worst-case check count (`traces × (steps + 1) × invariants`)
 and rate numerator (`traces × 1,000,000`) must fit in u64. Each trace checks the initial state;
 a model needs at least one invariant. A pass reports sampled checks, not an exhaustive proof.

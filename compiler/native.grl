@@ -1344,7 +1344,6 @@ struct C {
     // trap_policy_cli: 0 = unset (inherit root package), 1 = explicit CLI override.
     trap_policy: u64,
     trap_policy_cli: u64,
-    pending_action: u64,
     closure_mut_probe: u64,
     // The mode this body is compiled in: the declaration's `$strict`, or its template's when the
     // body is a specialisation or a replay.
@@ -31408,8 +31407,7 @@ fn attr_legacy_ahead(c: &mut C) -> bool {
         || is_at(&mut c, c.pos + 1, "no_block") || is_at(&mut c, c.pos + 1, "no_suspend")
         || is_at(&mut c, c.pos + 1, "no_host") || is_at(&mut c, c.pos + 1, "deterministic")
         || is_at(&mut c, c.pos + 1, "pure") || is_at(&mut c, c.pos + 1, "strict")
-        || is_at(&mut c, c.pos + 1, "bounded") || is_at(&mut c, c.pos + 1, "action")
-        || is_at(&mut c, c.pos + 1, "invariant") || is_at(&mut c, c.pos + 1, "witness");
+        || is_at(&mut c, c.pos + 1, "bounded");
 }
 fn reject_legacy_attr(c: &mut C) {
     name := tok_text(&mut c, c.pos + 1);
@@ -39007,7 +39005,6 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         contracts_mode: s.contracts_mode,
         trap_policy: s.trap_policy,
         trap_policy_cli: s.trap_policy_cli,
-        pending_action: s.pending_action,
         closure_mut_probe: 0,
         strict_here: s.strict_here,
         strict_arg: 0,
@@ -40639,8 +40636,6 @@ fn func(c: &mut C, pass: u64, public: u64) {
     mut dstart := 0;
     mut dend := 0;
     expect(&mut c, "fn");
-    // Consume `$action` (1), `$invariant` (2), and `$witness` (3) attributes.
-    decl_kind := types::replace(&mut c.pending_action, 0);
     // `unsafe fn`: consumed here, whatever pass this is, so the next item does not inherit it.
     unsafe_fn := types::replace(&mut c.pending_unsafe, 0);
     dep := types::replace(&mut c.dep_pending, 0);
@@ -41043,13 +41038,10 @@ fn func(c: &mut C, pass: u64, public: u64) {
     }
     main := (c.file == 2) && (c.current_impl == 0) && (c.inherent == 0) && same(name, "main");
     mut ret := 1;
-    if (decl_kind == 2) || (decl_kind == 3) {
-        ret = bool_type(&mut c);
-    }
     mut rpred := no_pred();
     if eat(&mut c, "->") {
         ret_at := c.pos;
-        c.allow_some_ret = ((export == 0) && (decl_kind == 0) && (c.current_impl == 0)).u64();
+        c.allow_some_ret = ((export == 0) && (c.current_impl == 0)).u64();
         ret = parse_type(&mut c);
         c.allow_some_ret = 0;
         if (pass == 4) && (ty_kind(&mut c, ret) == 44) {
@@ -41062,9 +41054,6 @@ fn func(c: &mut C, pass: u64, public: u64) {
         refuse_unboxed_erasure(&mut c, ret, true, ret_at, "a function's result");
         if is_array(&mut c, ret) && (export != 0) {
             fail(&mut c, "C cannot return an array by value: return a record that holds it, or fill a `&mut [N]T`");
-        }
-        if ((decl_kind == 2) || (decl_kind == 3)) && !is_bool(&mut c, ret) {
-            fail(&mut c, "`invariant` and `witness` declarations must return `bool`");
         }
     }
     // Function-signature contracts: zero or more `requires <bool_expr>` / `ensures <bool_expr>` clauses.
@@ -42397,9 +42386,6 @@ fn interface_declaration(c: &mut C, pass: u64) {
                 reject_legacy_attr(&mut c);
             }
             if fx_attr_form(&mut c) == 0 {
-                fail(&mut c, "an interface method takes effect attributes (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`) only");
-            }
-            if types::replace(&mut c.pending_action, 0) != 0 {
                 fail(&mut c, "an interface method takes effect attributes (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`) only");
             }
         }
@@ -53258,23 +53244,9 @@ fn fx_attr_form(c: &mut C) -> u64 {
         c.fx_any = 1;
         return 1;
     }
-    if same(word, "action") {
-        advance(&mut c);
-        advance(&mut c);
-        c.pending_action = 1;
-        return 1;
-    }
-    if same(word, "invariant") {
-        advance(&mut c);
-        advance(&mut c);
-        c.pending_action = 2;
-        return 1;
-    }
-    if same(word, "witness") {
-        advance(&mut c);
-        advance(&mut c);
-        c.pending_action = 3;
-        return 1;
+    if same(word, "action") || same(word, "invariant") || same(word, "witness") {
+        diag_help(&mut c, "they are model annotations read by `grail sim` and `grail verify --lean`; write a plain `fn` in code the compiler builds");
+        fail(&mut c, "`$action`, `$invariant`, and `$witness` are not core Grail attributes");
     }
     if same(word, "pure") {
         diag_help(&mut c, "write explicit effect attributes such as `$no_alloc $no_block $no_suspend $no_host $deterministic`");
@@ -57779,9 +57751,6 @@ fn toplevel_item(c: &mut C, pass: u64) {
                 fail(&mut c, "`$no_host` applies to a function");
             }
             fail(&mut c, "wait effect claims apply to a function");
-        }
-        if c.pending_action != 0 {
-            fail(&mut c, "`$action`, `$invariant`, and `$witness` apply to a function");
         }
         if (c.derive_pending != 0) || (c.dr_custom_pending.len() != 0) {
             c.derive_pending = 0;
@@ -114326,7 +114295,6 @@ pub fn run_compiler() -> u64 {
         contracts_mode: 0,
         trap_policy: 1,
         trap_policy_cli: 0,
-        pending_action: 0,
         closure_mut_probe: 0,
         strict_next: 0,
         strict_here: 0,

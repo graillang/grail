@@ -318,6 +318,10 @@ total := task_scope(|sc| -> u64 {
 });
 ```
 
+For two tasks, `task::all(a, b)` returns both results as a pair, `task::race(a, b)` returns the
+first to finish and cancels the other, and `task::first_ok(a, b)` returns the first successful
+`E!A` result (or the first error if both fail).
+
 Cancellation is an answer, never a discarded stack. Every wait in a task - `time::sleep_ms`, the
 `sync` waits, a channel's `send` and `recv`, a descriptor read or write - returns a result that
 says `time::WaitError::Cancelled` once a scope the task runs in is cancelled, and every later wait

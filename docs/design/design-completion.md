@@ -295,7 +295,7 @@ Usefulness
 ### Phase 8: library and surface
 - [x] `read_into(&mut [u8])` and positional reads on `fs::File` and `authority::ReadFile`. (`p8_01`, `p8_02`, `p8_03`, native cases `file-read-into-and-at`, `task-read-into-pipe`)
 - [x] `windows` and `chunks` on any slice, and `partition` (the last open items from the November audit). (`p8_04`, `p8_05`, `p8_06`, native case `slice-windows-chunks-partition-take`)
-- [ ] Simulation attributes and Lean export move out of the core grammar.
+- [x] Simulation attributes and Lean export move out of the core grammar. (`p8_14`; `compiler/native.grl` rejects `$action`/`$invariant`/`$witness`; `grail sim`/`grail verify --lean` use `compiler/verify.grl`)
 - [ ] Every keyword, sigil, attribute, effect and builtin is listed with its use, or its stated 1.0 commitment, or is removed. Start from the 24 features with no use in any app (`feature-usage.json`).
 
 - [ ] Every deliberate limit is written down with its reason: opaque return types, lending iterators, single-threaded interior mutability, allocator parameters, user-defined derives, macros.

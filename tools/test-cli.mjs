@@ -1609,7 +1609,10 @@ fn settlement_reachable(s: &Escrow) -> bool {
   assert.ok(formattedText.includes('ensures lo <= result && result <= hi'), 'fmt preserved ensures');
   assert.ok(formattedText.includes('$invariant') && formattedText.includes('fn credit_conserved'), 'fmt preserved invariant');
   assert.ok(formattedText.includes('$witness') && formattedText.includes('fn settlement_reachable'), 'fmt preserved witness');
-  checks++;
+  const chk = spawnSync(grail, ['check', escrowFile], { cwd: dir, encoding: 'utf8', env });
+  assert.notEqual(chk.status, 0, 'grail check must reject $action/$invariant/$witness (moved out of core grammar)');
+  assert.match(chk.stdout + chk.stderr, /not core Grail attributes/, chk.stdout + chk.stderr);
+  checks += 2;
 
   for (const option of ['--steps', '--traces']) {
     for (const n of ['0', 'typo', '-2', '18446744073709551616', '18446744073709551615']) {

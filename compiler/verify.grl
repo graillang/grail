@@ -167,6 +167,39 @@ fn slice_src(src: &[u8], lo: u64, hi: u64) -> []u8 {
     out
 }
 
+// Model source in `[lo, hi)` without `$action`, `$invariant`, `$witness` (or `@` forms): the
+// generated simulator harness is built by the core compiler, which does not accept those
+// annotations (docs/testing.md, "Simulation").
+fn sim_slice_stripped(src: &[u8], toks: &[lexer::Token], lo: u64, hi: u64) -> []u8 {
+    mut out := []u8();
+    mut at := lo;
+    mut j: u64 = 0;
+    while j + 1 < toks.len() {
+        t := &toks[j];
+        w := &toks[j + 1];
+        is_sim_attr := ((t.kind == 36) || (t.kind == 64)) && (w.kind == 1)
+            && (tok_is(src, toks, j + 1, "action") || tok_is(src, toks, j + 1, "invariant")
+                || tok_is(src, toks, j + 1, "witness"));
+        if is_sim_attr && (t.start >= lo) && (t.start < hi) && (w.end <= hi) {
+            if t.start > at {
+                put_raw(&mut out, slice_src(src, at, t.start));
+            }
+            at = w.end;
+        }
+        j += 1;
+    }
+    if at < hi {
+        put_raw(&mut out, slice_src(src, at, hi));
+    }
+    return out;
+}
+fn put_raw(out: &mut []u8, bytes: &[u8]) {
+    for i in bytes.len() {
+        out.push(bytes[i]);
+    }
+    return;
+}
+
 fn span_text(src: &[u8], toks: &[lexer::Token], lo: u64, hi: u64) -> []u8 {
     if (lo >= hi) || (hi > toks.len()) {
         return []u8();
@@ -924,19 +957,19 @@ pub fn generate_sim(
     // Copy original source, stripping `module ...;` if present and renaming `fn main` if present.
     mut cursor: u64 = 0;
     if (m.mod_end > m.mod_start) && (m.mod_end <= src.len()) {
-        put(&mut out, slice_src(src, 0, m.mod_start));
+        put(&mut out, sim_slice_stripped(src, &toks, 0, m.mod_start));
         cursor = m.mod_end;
     }
     if (m.has_main != 0) && (m.main_tok < toks.len()) {
         ms := toks[m.main_tok].start;
         me := toks[m.main_tok].end;
         if ms >= cursor {
-            put(&mut out, slice_src(src, cursor, ms));
+            put(&mut out, sim_slice_stripped(src, &toks, cursor, ms));
             put(&mut out, "__grail_sim_orig_main");
             cursor = me;
         }
     }
-    put(&mut out, slice_src(src, cursor, src.len()));
+    put(&mut out, sim_slice_stripped(src, &toks, cursor, src.len()));
     put(&mut out, "\n\n// ---- grail sim generated native harness ----\n");
 
     // Fast deterministic xorshift64* PRNG (wrapping arithmetic via bit ops, zero overflow traps)

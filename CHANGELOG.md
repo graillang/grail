@@ -1,7 +1,9 @@
 ## Unreleased
 
+- **Phase 8 (`lib/task`):** `task::all(a, b)` returns both results, `task::race(a, b)` returns the first to finish (cancelling/abandoning the other), and `task::first_ok(a, b)` returns the first `E!A` success or first error.
 - `grail bindgen`: exclude system-header pollution (such as `<stdint.h>` macros and `<unistd.h>` declarations), preserve unsigned 64-bit macro constants (`UINT64_MAX`), and treat unexpressible system structs referenced only behind pointers (such as `FILE *`) as opaque handles while still refusing by-value use.
 - `grail check --report effects FILE` (without `:FUNCTION`): report all owned declared-effect functions in addition to `pub` declarations.
+- **Phase 8: simulation attributes moved out of core grammar.** `$action`, `$invariant`, and `$witness` are no longer core Grail attributes and `grail check`/`build`/`run` reject them. Model files for `grail sim` and `grail verify --lean` continue to use them via `compiler/verify.grl`.
 
 - **Phase 8: C string pointers keep their borrow (memory safety).** A `CStr` bound to a new variable (`p := bytes.cstr()`) lost its loan, so the bytes could be changed, moved or dropped while C still held the pointer. That is now `error[E0008]`, as it already was for `cptr()`.
 - **Phase 8: fixed arrays have every slice method.** `[N]T` values, fields, references and temporaries answer the library methods of `[T]` (`sort`, `iter`, `max`, `windows`, `to_vec`, `join`, ...), where only `len`, `swap`, `reverse` and `contains` worked before. `sort`, `sort_by`, `sort_by_key`, `is_sorted`, `min_index`, `max_index`, `binary_search`, `min_by_key` and `max_by_key` moved from vectors to slices, so `&mut [T]` sorts too. `&mut self` methods of `[u8]` can be called on a byte vector directly. The new composition table `t15_slice_receivers_x_methods` checks 504 combinations.
