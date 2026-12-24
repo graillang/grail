@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Units carry the `use` marks their body made (a kind-10 registration), so a replayed module still reports unused-import warnings (W0004) exactly as a fresh compile does; fnkey 21.
 - A body that retries (`c.retry`) keeps the warning and virtual-source marks of its first attempt, so the unit filed for the recompiled body carries the warnings the attempt printed; the per-function cache replay of a module now reproduces every body warning (the `--unit-identity` diagnostic mismatches).
 - Diagnostic re-runs (`--skip-body`/`--reported` after a body error) no longer print warnings a second time: a warning's dedup key travels through `--reported` with the errors', so a fresh compile and a body-record replay give the same diagnostics (the remaining `--unit-identity` diagnostic mismatches).
 - Per-function unit cache: a unit now carries the warnings its body emitted (replayed when the body is applied, so a warm-store run prints the same diagnostics as a fresh one) and the virtual sources the body registered (`GFN4`, fnkey 20, so warm-store assembly names the same files); `tools/gate.sh` freezes the compiler it built for every leg (`GRAIL_TEST_COMPILER`). Together these fix 46 of 55 `--unit-identity` failures.

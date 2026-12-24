@@ -1956,6 +1956,10 @@ struct C {
     // attempt recorded (their keys are deduplicated, not re-printed).
     retry_warn_mark: u64,
     retry_virt_mark: u64,
+    // Use-site marks made while a body compiled (module, file, position, is_item), so a unit
+    // carries them and a replay restores them for the unused-import warning.
+    use_marks: []UseMark,
+    retry_use_mark: u64,
     reported_warnings: [][]u8,
     use_sites: []UseSite,
     auto_std_mods: [][]u8,
@@ -26775,6 +26779,7 @@ fn mark_use_module(c: &mut C, target: &[u8]) {
     for i in c.use_sites.len() {
         if (c.use_sites[i].is_item == 0) && same(c.use_sites[i].from_mod, here) && same(c.use_sites[i].target_mod, target) {
             c.use_sites[i].used = 1;
+            note_use_mark(&mut c, c.use_sites[i].file, c.use_sites[i].pos, 0);
         }
     }
     return;
@@ -26784,6 +26789,7 @@ fn mark_use_alias(c: &mut C, local: &[u8]) {
     for i in c.use_sites.len() {
         if (c.use_sites[i].is_item == 0) && same(c.use_sites[i].from_mod, here) && same(c.use_sites[i].local, local) {
             c.use_sites[i].used = 1;
+            note_use_mark(&mut c, c.use_sites[i].file, c.use_sites[i].pos, 0);
         }
     }
     return;
@@ -26793,6 +26799,7 @@ fn mark_use_local(c: &mut C, local: &[u8]) {
     for i in c.use_sites.len() {
         if (c.use_sites[i].is_item != 0) && same(c.use_sites[i].from_mod, here) && same(c.use_sites[i].local, local) {
             c.use_sites[i].used = 1;
+            note_use_mark(&mut c, c.use_sites[i].file, c.use_sites[i].pos, 1);
         }
     }
     return;
@@ -26811,6 +26818,7 @@ fn mark_use_interface(c: &mut C, iface: u64) {
     for i in c.use_sites.len() {
         if (c.use_sites[i].is_item != 0) && same(c.use_sites[i].from_mod, here) && same(c.use_sites[i].target_mod, ihome) {
             c.use_sites[i].used = 1;
+            note_use_mark(&mut c, c.use_sites[i].file, c.use_sites[i].pos, 1);
         }
     }
     for i in c.reexports.len() {
@@ -26819,6 +26827,20 @@ fn mark_use_interface(c: &mut C, iface: u64) {
             mark_use_module(&mut c, rmod);
         }
     }
+    return;
+}
+struct UseMark {
+    file: u64,
+    pos: u64,
+    is_item: u64
+}
+fn note_use_mark(c: &mut C, file: u64, pos: u64, is_item: u64) {
+    for i in c.use_marks.len() {
+        if (c.use_marks[i].file == file) && (c.use_marks[i].pos == pos) && (c.use_marks[i].is_item == is_item) {
+            return;
+        }
+    }
+    c.use_marks.push(UseMark { file: file, pos: pos, is_item: is_item });
     return;
 }
 fn record_use_site(c: &mut C, file: u64, pos: u64, from_mod: &[u8], target_mod: &[u8], local: &[u8], is_item: u64) {
@@ -26843,7 +26865,7 @@ fn record_use_site(c: &mut C, file: u64, pos: u64, from_mod: &[u8], target_mod: 
     return;
 }
 fn warn_unused_uses(c: &mut C) {
-    if (c.raw != 0) || (c.par_me != 0) || (c.par_ran != 0) || (c.fn_hits != 0) || (c.skip_bodies.len() != 0) {
+    if (c.raw != 0) || (c.par_me != 0) || (c.par_ran != 0) || (c.skip_bodies.len() != 0) {
         return;
     }
     for i in c.use_sites.len() {
@@ -37767,6 +37789,9 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> []FnReg {
                 types.push(fn_reg_type(&mut p, &mut c));
             }
             out.push(FnReg { kind: 2, template: template, types: types, data: []u8(), closures: []FnClosure(), debug: []DebugFunc() });
+        } else if kind == 10 {
+            data := iface_rs(&mut p);
+            out.push(FnReg { kind: 10, template: 0, types: []u64(), data: data, closures: []FnClosure(), debug: []DebugFunc() });
         } else if kind == 3 {
             data := iface_rs(&mut p);
             out.push(FnReg { kind: 3, template: 0, types: []u64(), data: data, closures: []FnClosure(), debug: []DebugFunc() });
@@ -37995,7 +38020,7 @@ fn fn_files_encode(c: &C, virt_mark: u64) -> []u8 {
     }
     return out;
 }
-fn fn_unit_of(c: &mut C, key: []u8, text_mark: u64, fact_mark: u64, warn_mark: u64, virt_mark: u64) -> fncache::Unit {
+fn fn_unit_of(c: &mut C, key: []u8, text_mark: u64, fact_mark: u64, warn_mark: u64, virt_mark: u64, use_mark: u64) -> fncache::Unit {
     warns := fn_warns_encode(&c, warn_mark);
     files := fn_files_encode(&c, virt_mark);
     // A check's unit has no text and no facts: a check writes neither, and a build refuses it.
@@ -38152,6 +38177,22 @@ fn fn_apply(c: &mut C, u: &fncache::Unit, regs: &[FnReg], line: u64, at: u64, cl
             drop_symbol_known(&mut c, types[0]);
         } else if kind == 8 {
             register_error_desc(&mut c, types[0]);
+        } else if kind == 10 {
+            mut r := fncache::Read { data: regs[i].data.clone(), at: 0, ok: 1 };
+            n := fncache::rv(&mut r);
+            for _ in n {
+                uf := fncache::rv(&mut r);
+                up := fncache::rv(&mut r);
+                ui := fncache::rv(&mut r);
+                if r.ok == 0 {
+                    break;
+                }
+                for si in c.use_sites.len() {
+                    if (c.use_sites[si].file == uf) && (c.use_sites[si].pos == up) && (c.use_sites[si].is_item == ui) {
+                        c.use_sites[si].used = 1;
+                    }
+                }
+            }
         } else if kind == 3 {
             fx_unit_replay(&mut c, regs[i].data, text_at, at, claim_alloc, claim_panic, claim_block);
         } else if kind == 9 {
@@ -38426,7 +38467,7 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     dep_surface := fn_dep_surface(&mut c, at, tok_end);
     place := fn_place(&mut c, at);
     mut key := []u8();
-    push_bytes(&mut key, "grail-fnkey 20\nunit ");
+    push_bytes(&mut key, "grail-fnkey 21\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -39966,6 +40007,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         warn_texts: [][]u8(),
         retry_warn_mark: 0,
         retry_virt_mark: 0,
+        use_marks: []UseMark(),
+        retry_use_mark: 0,
         reported_warnings: [][]u8(),
         use_sites: []UseSite(),
         auto_std_mods: [][]u8(),
@@ -42077,6 +42120,11 @@ fn func(c: &mut C, pass: u64, public: u64) {
         virt_mark = c.retry_virt_mark - 1;
         c.retry_virt_mark = 0;
     }
+    mut use_mark := c.use_marks.len();
+    if c.retry_use_mark != 0 {
+        use_mark = c.retry_use_mark - 1;
+        c.retry_use_mark = 0;
+    }
     mut body_symbol := []u8();
     push_bytes(&mut body_symbol, export_symbol);
     if (c.target == 3) && (export == 2) {
@@ -42488,6 +42536,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
         c.tolerant = 0;
         c.retry_warn_mark = warn_mark + 1;
         c.retry_virt_mark = virt_mark + 1;
+        c.retry_use_mark = use_mark + 1;
         if mir_opened { _ := mir_bridge::end_func(&mut c.mb, false); }
         c.attempts = c.attempts + 1;
         c.pos = position;
@@ -42584,7 +42633,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
             }
         }
         if unit_ok != 0 {
-            mut produced := fn_unit_of(&mut c, fn_key_text, text_mark, fact_mark, warn_mark, virt_mark);
+            mut produced := fn_unit_of(&mut c, fn_key_text, text_mark, fact_mark, warn_mark, virt_mark, use_mark);
             if closure_bytes.len() != 0 {
                 closure_bytes.append(produced.regs);
                 produced.regs = closure_bytes;
@@ -42598,6 +42647,17 @@ fn func(c: &mut C, pass: u64, public: u64) {
             if effect.len() != 0 {
                 produced.regs.push(3);
                 iface_ws(&mut produced.regs, effect);
+            }
+            if c.use_marks.len() > use_mark {
+                mut um := []u8();
+                iface_wv(&mut um, c.use_marks.len() - use_mark);
+                for ui in use_mark..c.use_marks.len() {
+                    iface_wv(&mut um, c.use_marks[ui].file);
+                    iface_wv(&mut um, c.use_marks[ui].pos);
+                    iface_wv(&mut um, c.use_marks[ui].is_item);
+                }
+                produced.regs.push(10);
+                iface_ws(&mut produced.regs, um);
             }
             if wrapped {
                 // The wrapper's record: its symbol is the body's without `.proved`.
@@ -81415,6 +81475,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         cl_text_mark := c.out.len();
         cl_warn_mark := c.warn_keys.len();
         cl_virt_mark := c.virt_path.len();
+        cl_use_mark := c.use_marks.len();
         // A closure of a specialisation is weak like the specialisation: func_directive states the
         // binding once, so a per-module object never sees `.globl` turn `.weak`.
         mut mark := 0;
@@ -81650,7 +81711,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
                 }
             }
             if unit_ok != 0 {
-                mut produced := fn_unit_of(&mut c, cl_key_text, cl_text_mark, cl_fact_mark, cl_warn_mark, cl_virt_mark);
+                mut produced := fn_unit_of(&mut c, cl_key_text, cl_text_mark, cl_fact_mark, cl_warn_mark, cl_virt_mark, cl_use_mark);
                 effect := fx_unit_record(&mut c, cl_fx, cl_text_mark, start, cl_edges);
                 if effect.len() != 0 {
                     produced.regs.push(3);
@@ -114785,6 +114846,8 @@ pub fn run_compiler() -> u64 {
         warn_texts: [][]u8(),
         retry_warn_mark: 0,
         retry_virt_mark: 0,
+        use_marks: []UseMark(),
+        retry_use_mark: 0,
         reported_warnings: [][]u8(),
         use_sites: []UseSite(),
         auto_std_mods: [][]u8(),
