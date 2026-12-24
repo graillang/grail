@@ -5,6 +5,7 @@ use io;
 use fs;
 use time;
 use rand;
+use rc;
 
 // Process startup supplies the only Root to `fn main(root: authority::Root)`.
 // Keep this a single private word (the entry stub in compiler/native.grl owns its layout).
@@ -55,7 +56,10 @@ pub struct Net {
 }
 
 pub struct Env {
-    seal: u64
+    seal: u64,
+    captured: bool,
+    vars: [][]u8,
+    argv: [][]u8
 }
 
 pub struct Clock {
@@ -70,20 +74,48 @@ pub struct Rand {
     rng: rand::Rng
 }
 
+// Bytes a captured stdin has not handed out yet.
+struct StdinBuf {
+    data: []u8,
+    at: u64
+}
+
+fn captured_input(data: &[u8]) -> rc::Arc<Mutex<StdinBuf>> {
+    mut bytes := []u8();
+    for b in data {
+        bytes.push(b);
+    }
+    rc::Arc::new(Mutex::new(StdinBuf { data: bytes, at: 0 }))
+}
+
+fn captured_sink() -> rc::Arc<Mutex<[]u8>> {
+    rc::Arc::new(Mutex::new([]u8()))
+}
+
 pub struct Stdio {
-    seal: u64
+    seal: u64,
+    captured: bool,
+    input: rc::Arc<Mutex<StdinBuf>>,
+    out: rc::Arc<Mutex<[]u8>>,
+    err: rc::Arc<Mutex<[]u8>>
 }
 
 pub struct Stdin {
-    seal: u64
+    seal: u64,
+    captured: bool,
+    input: rc::Arc<Mutex<StdinBuf>>
 }
 
 pub struct Stdout {
-    seal: u64
+    seal: u64,
+    captured: bool,
+    out: rc::Arc<Mutex<[]u8>>
 }
 
 pub struct Stderr {
-    seal: u64
+    seal: u64,
+    captured: bool,
+    err: rc::Arc<Mutex<[]u8>>
 }
 
 // Linear streaming file capabilities minted by DirRead/DirWrite/Dir after containment checks.
@@ -263,7 +295,7 @@ impl Root {
     }
 
     pub fn env(&self) -> Env {
-        Env { seal: self.seal }
+        Env { seal: self.seal, captured: false, vars: [][]u8(), argv: [][]u8() }
     }
 
     pub fn clock(&self) -> Clock {
@@ -275,19 +307,25 @@ impl Root {
     }
 
     pub fn stdio(&self) -> Stdio {
-        Stdio { seal: self.seal }
+        Stdio {
+            seal: self.seal,
+            captured: false,
+            input: captured_input(&[]u8()),
+            out: captured_sink(),
+            err: captured_sink()
+        }
     }
 
     pub fn stdin(&self) -> Stdin {
-        Stdin { seal: self.seal }
+        Stdin { seal: self.seal, captured: false, input: captured_input(&[]u8()) }
     }
 
     pub fn stdout(&self) -> Stdout {
-        Stdout { seal: self.seal }
+        Stdout { seal: self.seal, captured: false, out: captured_sink() }
     }
 
     pub fn stderr(&self) -> Stderr {
-        Stderr { seal: self.seal }
+        Stderr { seal: self.seal, captured: false, err: captured_sink() }
     }
 
     pub fn args(&self) -> [][]u8 {
@@ -468,21 +506,73 @@ impl WriteFile {
 }
 
 impl Env {
+    // A captured environment for tests: `entries` are complete `NAME=VALUE` items (what
+    // `environment()` returns) and `args` the command line. Every method answers from memory,
+    // reading neither the process environment nor its argument vector.
+    pub fn captured(entries: &[[]u8], args: &[[]u8]) -> Env {
+        mut vs := [][]u8();
+        for e in entries {
+            vs.push(e.clone());
+        }
+        mut av := [][]u8();
+        for a in args {
+            av.push(a.clone());
+        }
+        Env { seal: 0, captured: true, vars: vs, argv: av }
+    }
+
     pub fn env_var(&self, name: &[u8]) -> Error![]u8 {
-        host::env(name)
+        if !self.captured {
+            return host::env(name);
+        }
+        for i in self.vars.len() {
+            e := &self.vars[i];
+            if (e.len() > name.len()) && (e[name.len()] == b'=') {
+                mut matched := true;
+                for j in name.len() {
+                    if e[j] != name[j] {
+                        matched = false;
+                    }
+                }
+                if matched {
+                    return e[name.len() + 1..].to_vec();
+                }
+            }
+        }
+        []u8()
     }
 
     // Complete NAME=VALUE entries, for composing a child's environment.
     pub fn environment(&self) -> Error![][]u8 {
-        host::environment()
+        if !self.captured {
+            return host::environment();
+        }
+        mut out := [][]u8();
+        for i in self.vars.len() {
+            out.push(self.vars[i].clone());
+        }
+        out
     }
 
     pub fn args(&self) -> [][]u8 {
-        collect_args()
+        if !self.captured {
+            return collect_args();
+        }
+        mut out := [][]u8();
+        for i in self.argv.len() {
+            out.push(self.argv[i].clone());
+        }
+        out
     }
 
     pub fn arg(&self, index: u64) -> ([]u8)? {
-        get_arg(index)
+        if !self.captured {
+            return get_arg(index);
+        }
+        if index >= self.argv.len() {
+            return None;
+        }
+        Some(self.argv[index].clone())
     }
 }
 
@@ -626,46 +716,123 @@ impl MemFs {
 }
 
 impl Stdio {
+    // Captured standard streams for tests: `stdin` hands out `input`, and what is written to
+    // `stdout` and `stderr` is kept in memory for `captured_stdout()`/`captured_stderr()`. No
+    // descriptor is read or written.
+    pub fn captured(input: &[u8]) -> Stdio {
+        Stdio { seal: 0, captured: true, input: captured_input(input), out: captured_sink(), err: captured_sink() }
+    }
+
     pub fn stdin(&self) -> Stdin {
-        Stdin { seal: self.seal }
+        Stdin { seal: self.seal, captured: self.captured, input: self.input.clone() }
     }
 
     pub fn stdout(&self) -> Stdout {
-        Stdout { seal: self.seal }
+        Stdout { seal: self.seal, captured: self.captured, out: self.out.clone() }
     }
 
     pub fn stderr(&self) -> Stderr {
-        Stderr { seal: self.seal }
+        Stderr { seal: self.seal, captured: self.captured, err: self.err.clone() }
+    }
+
+    // Everything the captured `stdout`/`stderr` of this `Stdio` has received so far; empty on a
+    // real one.
+    pub fn captured_stdout(&self) -> []u8 {
+        if !self.captured {
+            return []u8();
+        }
+        self.out.get().lock(|b| b.clone())
+    }
+
+    pub fn captured_stderr(&self) -> []u8 {
+        if !self.captured {
+            return []u8();
+        }
+        self.err.get().lock(|b| b.clone())
     }
 }
 
 impl Stdin {
     pub fn read(&self, max: u64) -> Error![]u8 {
-        read_chunk_fd(0, max)
+        if !self.captured {
+            return read_chunk_fd(0, max);
+        }
+        self.input.get().lock(|s| {
+            mut out := []u8();
+            while (out.len() < max) && (s.at < s.data.len()) {
+                out.push(s.data[s.at]);
+                s.at += 1;
+            }
+            out
+        })
     }
 
     pub fn read_all(&self) -> Error![]u8 {
-        read_all_fd(0)
+        if !self.captured {
+            return read_all_fd(0);
+        }
+        self.input.get().lock(|s| {
+            mut out := []u8();
+            while s.at < s.data.len() {
+                out.push(s.data[s.at]);
+                s.at += 1;
+            }
+            out
+        })
     }
 }
 
 impl Stdout {
     pub fn write(&self, data: &[u8]) -> Error!() {
-        write_all_fd(1, data)
+        if !self.captured {
+            return write_all_fd(1, data);
+        }
+        self.out.get().lock(|b| {
+            for x in data {
+                b.push(x);
+            }
+        });
+        ()
     }
 
     pub fn writeln(&self, data: &[u8]) -> Error!() {
-        write_line_fd(1, data)
+        if !self.captured {
+            return write_line_fd(1, data);
+        }
+        self.out.get().lock(|b| {
+            for x in data {
+                b.push(x);
+            }
+            b.push(10);
+        });
+        ()
     }
 }
 
 impl Stderr {
     pub fn write(&self, data: &[u8]) -> Error!() {
-        write_all_fd(2, data)
+        if !self.captured {
+            return write_all_fd(2, data);
+        }
+        self.err.get().lock(|b| {
+            for x in data {
+                b.push(x);
+            }
+        });
+        ()
     }
 
     pub fn writeln(&self, data: &[u8]) -> Error!() {
-        write_line_fd(2, data)
+        if !self.captured {
+            return write_line_fd(2, data);
+        }
+        self.err.get().lock(|b| {
+            for x in data {
+                b.push(x);
+            }
+            b.push(10);
+        });
+        ()
     }
 }
 

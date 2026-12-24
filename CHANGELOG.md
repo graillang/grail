@@ -1,5 +1,6 @@
 ## Unreleased
 
+- `authority::Stdio::captured(input)` (in-memory stdin and captured stdout/stderr) and `authority::Env::captured(entries, args)` (in-memory `NAME=VALUE` environment and command line) join the deterministic test fakes; they keep every grant signature and work inside `$no_host` code.
 - `tools/canary-apps.mjs` accepts `--verify-facts` (or `CANARY_VERIFY_FACTS=1`) to run scratch-app checks/builds with the fact cross-check enabled.
 - Fix: `fn(&T) -> U` / `extern "C" fn` pointer types parse in their own elision scope like `Fn` types, so `fn(&u64) -> u64` works in a struct field and `fn(&P) -> &Q` ties a single input borrow to the result (multi-input output elision still refused).
 - Fix: closure refusals describe a compiler-generated lifetime in words (`a borrow made in this function`, `a borrow from the enclosing closure`) instead of printing `#1`/`env`, and type diagnostics omit generated lifetimes from callable/dyn spellings.
