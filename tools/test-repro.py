@@ -17,7 +17,7 @@ profiles = {'dev': [], 'debug': ['--debug'], 'off': ['--no-debug-info'],
 def build(d, flags, pwd):
     d.mkdir()
     (d / 'sim.grl').write_text('module sim;\npub fn tick(x: u64) -> u64 { x + 3 }\n')
-    (d / 'main.grl').write_text('use sim;\nfn main() { println(sim::tick(4)); }\n')
+    (d / 'main.grl').write_text('use sim;\nfn main() { println(f"{sim::tick(4)}"); }\n')
     env = dict(os.environ, GRAIL_HOME=str(ROOT), GRAIL_CACHE_DIR=str(d / 'cache'), PWD=str(pwd))
     subprocess.run([G, 'build', *flags, '--module-root', '.', 'main.grl', '-o', 'app'],
                    cwd=d, env=env, check=True, timeout=180)
