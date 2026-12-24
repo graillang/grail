@@ -149,21 +149,22 @@ use io;
 
 fn serve_one(listener: &socket::Listener) -> io::Error!() {
     mut stream := listener.accept(5000)?;
+    defer stream.close().ignore(); // linear: every exit closes the stream
     mut buf := []u8[0; 4096];
     n := stream.read(&mut buf, 5000)?;
     if n == 0 {
-        stream.close()?;
         return Ok(());
     }
     _ := stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?;
-    stream.close()
+    Ok(())
 }
 ```
 
 `accept(timeout_ms)` returns `io::Error!Stream` (`TimedOut` when no client arrived in time);
 `stream.read(&mut buf, timeout_ms) -> io::Error!u64` returns the bytes read, `0` at the peer's close;
 `stream.write_all(bytes) -> io::Error!bool` writes every byte; `stream.close() -> io::Error!()`
-consumes the linear handle. (For the authority-granted listener see `docs/authority.md`; its
+consumes the linear handle, so a `defer stream.close().ignore();` right after `accept` closes it on
+every exit path (the `?` operators included). (For the authority-granted listener see `docs/authority.md`; its
 `port()` returns `authority::Error!u64`.)
 
 A UDP exchange uses the same address type and timeouts:
