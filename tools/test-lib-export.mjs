@@ -156,6 +156,26 @@ int main(void) {
     }
   }
 
+  // AArch64 libraries leave the host's thread pointer alone (Android and ART own it) and reach
+  // their TLS word through a descriptor, which a dlopen'ed object may use; Android names errno's
+  // address differently from glibc.
+  for (const target of ['aarch64', 'android-aarch64']) {
+    const out = join(dir, `lib${target}.a`);
+    writeFileSync(join(dir, 'errno.grl'), `module main;
+extern "C" lib "c" as "__errno_location" fn c_errno() -> CPtr;
+pub extern "C" as "errno_v1" fn errno_word() -> i32 { return unsafe { c_errno().to_vec<i32>(1)[0] }; }
+`);
+    run(compiler, ['build', '--staticlib', '--target', target, '-o', out, join(dir, 'errno.grl')], { cwd: dir });
+    const code = run('llvm-objdump', ['-d', '--no-show-raw-insn', out]).stdout;
+    assert.ok(!/msr\s+TPIDR_EL0/i.test(code), `${target}: a library must not write the thread pointer`);
+    const rel = run('llvm-readelf', ['-r', out]).stdout;
+    assert.ok(rel.includes('R_AARCH64_TLSDESC_CALL') && !rel.includes('R_AARCH64_TLSLE'), `${target}: TLS descriptors only`);
+    const undefinedSyms = run('llvm-nm', ['-u', out]).stdout;
+    assert.equal(/\b__errno\b/.test(undefinedSyms), target === 'android-aarch64', `${target}: errno symbol`);
+  }
+  const program = spawnSync(compiler, ['build', '--target', 'android-aarch64', '-o', join(dir, 'x'), join(dir, 'mylib.grl')], { encoding: 'utf8' });
+  assert.notEqual(program.status, 0, 'android-aarch64 builds only static libraries');
+
   // Grail host executable linking both .so and .a (two independent Grail runtimes in one process)
   for (const [mode, lib] of [['dev', 'libdev.so'], ['rel', 'librel.so'], ['dev', 'libdev.a'], ['rel', 'librel.a']]) {
     const libPath = join(dir, lib);
