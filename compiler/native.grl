@@ -75442,7 +75442,7 @@ fn task_capture_source(c: &mut C, scope: u64, source: u64) -> bool {
     }
     return false;
 }
-fn task_capture_check(c: &mut C, scope: u64, slot: u64, ty: u64) {
+fn task_capture_check(c: &mut C, scope: u64, slot: u64, ty: u64, at: u64) {
     if (c.raw != 0) || (c.validating != 0) {
         return;
     }
@@ -75453,8 +75453,19 @@ fn task_capture_check(c: &mut C, scope: u64, slot: u64, ty: u64) {
         id := c.bonds[i].loan;
         if (loan_live(&mut c, id) != 0) && ownership::ancestor(&c.check, place, holder) {
             source := c.check.loans[id - 1].source;
-            if (c.check.loans[id - 1].mode != 0) || !task_capture_source(&mut c, scope, source) {
-                closure_capture_help(&mut c, closure_of_env(&mut c, ty_env(&mut c, ty)));
+            if (c.check.loans[id - 1].mode != 0) {
+                c.pos = at;
+                diag_help(&mut c, "a spawned task cannot hold an exclusive borrow: share an `Atomic`, a `Mutex`, or a channel with `&`, or move an owned value in");
+                fail(&mut c, "a task may only borrow shared captures of the enclosing task_scope body: copy or move body-local values instead");
+            }
+            if !task_capture_source(&mut c, scope, source) {
+                c.pos = at;
+                if (c.closure_env == 0) || (c.closures[c.closure_env - 1].task_body == 0) {
+                    diag_help(&mut c, "a helper taking `&Scope` cannot lend its parameters to spawned tasks: spawn from inside the `task_scope` body, or pass the value by `move` (an owned value, or a `&` capture of the body)");
+                } else {
+                    diag_help(&mut c, "the task borrows a reference that is not one of the `task_scope` body's own shared captures: list it as `&x` on the spawn closure where `x` is a shared capture of the body, or pass an owned value with `move`");
+                }
+                diag_help(&mut c, "to share a flag with a task, capture `&flag` (or an `Atomic`) where the body itself borrows `flag`; do not `move` a value the body still uses");
                 fail(&mut c, "a task may only borrow shared captures of the enclosing task_scope body: copy or move body-local values instead");
             }
             found = true;
@@ -75501,7 +75512,7 @@ fn spawn_builtin(c: &mut C, scope: Val) -> Val {
         fail(&mut c, "result must be handled");
     }
     if closure {
-        task_capture_check(&mut c, sref, function.t, fty);
+        task_capture_check(&mut c, sref, function.t, fty, entry_at);
     }
     if !closure && framed(&mut c, result) && (c.raw == 0) {
         expected := intern_args(&mut c, 20, result, 0, []u64(), []u64());
@@ -80519,9 +80530,19 @@ fn closure_literal(c: &mut C) -> Val {
             // words go in a box of the environment's, as with an owning capture, so they outlive the
             // frame they came from; the environment's drop frees the box (holder_drop).
             rec_store(&mut c, obj, 2 + j, frame_box(&mut c, slot, ty));
+            if (how[j] == CAPTURE_MOVE) && affine(&mut c, ty) {
+                move_out(&mut c, val(slot, ty));
+            }
         } else {
             copy := mir_word_copy(&mut c, slot, ty);
             rec_store(&mut c, obj, 2 + j, copy);
+            // A tracked value with no drop code and one word of storage (an `Atomic<T>`, a
+            // `distinct` scalar) is still moved, not copied: the move is what ends the binding,
+            // marks it consumed (so a loop backedge or a later read is refused) and keeps one
+            // atomic cell from being split into two.
+            if (how[j] == CAPTURE_MOVE) && affine(&mut c, ty) {
+                move_out(&mut c, val(slot, ty));
+            }
             // A C pointer captured by copy keeps its loans in the environment, so the closure is
             // what must not outlive the storage it points at.
             if (c.raw == 0) && (c.pointers.len() != 0) {

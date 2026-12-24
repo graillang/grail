@@ -171,6 +171,14 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
 - **Optional element access:** `s.get(i)`, `s.first()` and `s.last()` work on vectors and
   slices, including byte views. They return `(&T)?` without allocation or panic. The borrow
   cannot outlive the source. Use `s[i]` when an invalid index is a programming error.
+- **Byte-order helpers:** on `&[u8]` / `&mut [u8]`, `load_u16_le`/`_be`, `load_u32_le`/`_be`,
+  `load_u64_le`/`_be` read a fixed-width integer at a byte offset, and `store_u16_le`/`_be`,
+  `store_u32_le`/`_be`, `store_u64_le`/`_be` write one; each `requires` the length covers the
+  field (`2 <= len` and `at <= len - 2`, `4`, `8`), so a short buffer is refused at the call.
+  `text.lines()` returns `[]str` (a vector of lines, not an iterator).
+- **Empty slices:** no zero-length fixed arrays (`[0]T` is refused; a length is a positive
+  constant). For a non-allocating empty `&[u8]` use `b""` or a slice range `v[..0]`; `[]u8()` is an
+  empty owned vector.
 - **Strings:**
   - `&str` is a borrowed validated UTF-8 text view (`&mut str` does not exist). A `&str` passes
     where `&[u8]` is expected, never the reverse.

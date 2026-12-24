@@ -84,7 +84,7 @@ reader can wait for more). `bytes.to_str()` and `bytes.to_string()` validate thr
 `strings::Error` (`InvalidUtf8(offset)`) instead.
 
 Methods that change text return a new value and leave the original alone. The ones that cut it -
-`trim`, `split`, `lines`, `split_whitespace` - copy nothing: they return views of the text (Rust's
+`trim`, `split`, `split_whitespace` - copy nothing: they return views of the text (Rust's
 `&str` pieces), so `fields[1]` is the text after the `=` where it already is. On a `&str` or
 `string` the pieces are `&str` and `find`/`join` take and give text; on bytes they are `&[u8]`. The
 text has to outlive the views and cannot change while one is live; `split_owned` (or
@@ -116,6 +116,19 @@ bytes under `{}`; `{:x}`/`{:?}` work there too. For raw bytes on a file descript
 **Try it:** print `clean.len()` and `line.len()` to see what `trim` removed.
 
 Also try a non-ASCII greeting and compare its byte length with the number of visible letters.
+
+`text.lines()` returns a vector of `&str` lines (`[]str`), not an iterator: walk it with
+`for line in text.lines()` or index it, and `text.lines().len()` is the line count.
+
+An empty byte slice costs nothing: `v[..0]` is an empty slice of any existing vector, `b""` is an
+empty `&[u8]` literal and `""` an empty `&str`, and `[]u8()` is an owned empty vector. A fixed
+array's length must be a positive constant, so `[0]u8` does not exist.
+
+Byte-order helpers on any `&[u8]` / `&mut [u8]` read and write fixed-width integers in one call:
+`data.load_u16_le(at)`, `load_u16_be`, `load_u32_le`, `load_u32_be`, `load_u64_le`, `load_u64_be`,
+and `data.store_u16_le(at, value)` (and `_be`, `u32`, `u64`). Each carries a `requires` that the
+buffer covers the field (`2 <= len` and `at <= len - 2`, and so on), so a short buffer is refused
+where the call is written, with no manual bounds check: `n := data.load_u32_le(offset);`.
 
 ## UTF-8
 

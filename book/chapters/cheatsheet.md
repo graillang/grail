@@ -35,6 +35,7 @@ is checked to agree.
 | `*r`, `*r = v` | `r.*`, `r.* = v` | Dereference is postfix; `.field`, `.method()` and `[i]` see through references by themselves. |
 | `Box<T>`, `Box::new(v)` | `Box<T>`, `Box::new(v)` | An owned heap box; `b.*` moves the value out. |
 | `[f32; 4]` | `[4]f32` | A fixed-size array; the repeat literal stays `[0.0; 4]`. |
+| `&[]`, empty slice | `v[..0]`, `b""`, `""` | A fixed array length must be positive (`[0]u8` does not exist); `v[..0]` is an empty slice of any vector, `b""` an empty `&[u8]` literal. |
 | `#[repr(C)] struct` | `$c struct` | Also `$packed` and `$align(N)`. |
 | `#[repr(u8)] enum Mode { A = 0 }` | `enum Mode: u8 { A = 0 }` | `mode.u8()` reads the discriminant; `Mode::from_u8(x) -> Mode?` checks back; `Atomic<Mode>` works inline. |
 | `struct Id(u32);` | `distinct Id = u32;` | `Id(raw)` builds one and `.u32()` unwraps it. |
