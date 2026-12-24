@@ -52,6 +52,7 @@ for f in sorted(root.rglob("*.grl")):
     out = _re.sub(r'(?P<e>[A-Za-z_][A-Za-z0-9_.]*)\\.find_byte\\((?P<a>[^()]*)\\)\\s*==\\s*(?P=e)\\.len\\(\\)', r'\\g<e>.find_byte(\\g<a>) == None', out)
     out = _re.sub(r'(?P<e>[A-Za-z_][A-Za-z0-9_.]*)\\.find_byte\\((?P<a>[^()]*)\\)\\s*!=\\s*(?P=e)\\.len\\(\\)', r'\\g<e>.find_byte(\\g<a>) != None', out)
     out = out.replace("vkGetPhysicalDeviceQueueFamilyProperties(device, count, CPtr::null())", "vkGetPhysicalDeviceQueueFamilyProperties(device, count, CMutPtr::null())")
+    out = _re.sub(r'([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\\? \\[\\]', r'[](\\1?)', out)
     # Phase 8: raw pointers are thin; slices passed through u64 addresses carry an explicit length.
     if "from_exposed<[]planbox::PlanBox>(addr).as_ref()" in out:
         out = out.replace(
@@ -163,6 +164,7 @@ function stageMothership() {
 name = "mothership"
 version = "0.1.0"
 entry = "src/app_native/main.grl"
+trap_policy = "contain"
 
 [dependencies]
 grail-ui = { path = "deps/grail-ui" }
@@ -311,8 +313,8 @@ if (want.has('abundance')) {
   mkdirSync(outDir, { recursive: true });
   const inputs = parseAbundanceInputs().map(p => p.startsWith('abundance/') ? p.slice('abundance/'.length) : join(root, p));
   const cmd = checkOnly
-    ? ['check', '--overflow=checked', '--module-root', join(root, 'lib'), ...inputs]
-    : ['build', '--cache', ...(release ? ['--release'] : []), '--overflow=checked', '--module-root', join(root, 'lib'), '-o', join(outDir, 'ab-engine-grail'), ...inputs];
+    ? ['check', '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), ...inputs]
+    : ['build', '--cache', ...(release ? ['--release'] : []), '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), '-o', join(outDir, 'ab-engine-grail'), ...inputs];
   console.log(`[canary] abundance (${sha}, ${inputs.length} inputs): grail ${cmd[0]}`);
   const r = spawnSync(compiler, cmd, {
     cwd: dst,

@@ -1324,7 +1324,8 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   for cleanup waits that need their own deadline; it does not protect against traps.
 - **Helpers over `task_scope` (`lib/task`):** `task::all(a, b) -> (A, B)` runs two
   `FnOnce<Owned, Send>() -> _` closures on separate tasks and returns both results.
-  `task::race(a, b) -> A` returns whichever task finishes first and cancels/abandons the other (so
+  `task::race(a, b) -> A` returns whichever task finishes first and cancels the other at its next
+  wait or check (so
   `A` must be droppable; must-handle results are rejected. A non-cooperative loser that never waits
   or checks runs to completion while the scope waits for it). `task::first_ok(a, b) -> E!A` returns
   the first `Ok`, cancelling the other task, or the first `Err` when both fail.

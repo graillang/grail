@@ -1364,15 +1364,18 @@ def collect_local_types(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None
                     j += 1
                 rhs = detok(toks[rhs_s:j]).strip()
                 mcall = re.match(r'^(?:[A-Za-z_][A-Za-z0-9_]*::)*([A-Za-z_][A-Za-z0-9_]*)\s*\(', rhs) if rhs.endswith(")") else None
+                mqual = re.match(r'^((?:[A-Za-z_][A-Za-z0-9_]*::)+[A-Za-z_][A-Za-z0-9_]*)\s*\(', rhs) if rhs.endswith(")") else None
                 mmeth = re.search(r'\.([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*\)$', rhs) if rhs.endswith(")") else None
                 call_nm = mmeth.group(1) if mmeth is not None else (mcall.group(1) if mcall is not None else None)
+                qual_nm = mqual.group(1) if mqual is not None else None
+                call_in = lambda names: call_nm is not None and names and (call_nm in names or (qual_nm is not None and qual_nm in names))
                 if (
                     rhs.startswith("@embed(")
                     or re.search(r'\.bytes\(\)$', rhs)
                     or re.search(r'\.as_slice\(\)$', rhs)
                     or re.search(r'\.trim(?:_start|_end)?\(\)$', rhs)
                     or (rhs.endswith("]") and ".." in rhs and not rhs.endswith(".to_vec()") and not rhs.endswith(".to_string()"))
-                    or (call_nm is not None and fn_ret_slice and call_nm in fn_ret_slice)
+                    or (call_nm is not None and fn_ret_slice and call_in(fn_ret_slice))
                 ):
                     if not (rhs.startswith('"') or rhs.startswith('f"')):
                         slice_vars.add(toks[i].text)
@@ -1381,10 +1384,10 @@ def collect_local_types(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None
                     or rhs.startswith('f"')
                     or rhs.endswith(".to_string()")
                     or rhs.endswith(".to_text_lossy()")
-                    or (call_nm is not None and fn_ret_str and call_nm in fn_ret_str)
+                    or (call_nm is not None and fn_ret_str and call_in(fn_ret_str))
                 ):
                     str_vars.add(toks[i].text)
-                elif call_nm is not None and fn_ret_vec_of_slice and call_nm in fn_ret_vec_of_slice:
+                elif call_nm is not None and fn_ret_vec_of_slice and call_in(fn_ret_vec_of_slice):
                     vec_of_slice_vars.add(toks[i].text)
         if toks[i].kind == "IDENT" and toks[i].text == "for":
             v1 = next_sig(toks, i + 1)
@@ -1537,10 +1540,17 @@ def pass_s7_copy_text(toks: List[Tok], proj_ret_slice: Optional[Set[str]] = None
     fn_ret_slice: Set[str] = set(proj_ret_slice) if proj_ret_slice else set()
     fn_ret_str: Set[str] = set(proj_ret_str) if proj_ret_str else set()
     _full_src_s7 = detok(toks)
-    for _fm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:string|&(?:[a-z]+\s+)?str)\b", _full_src_s7):
-        str_fields.add(_fm.group(1))
+    # Only struct field declarations count; a local/parameter `path: &str` must not classify `e.path`.
+    for _sf in re.finditer(r"\bstruct\s+[A-Za-z_][A-Za-z0-9_]*(?:<[^{]*>)?\s*\{([^}]*)\}", _full_src_s7, re.S):
+        for _fm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:string|&(?:[a-z]+\s+)?str)\b", _sf.group(1)):
+            str_fields.add(_fm.group(1))
     for _cm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\.is_char_boundary\s*\(", _full_src_s7):
         str_fields.add(_cm.group(1))
+    # A name also declared as bytes is ambiguous between sizeofs; lossy `to_text_lossy()` is right for both.
+    _byte_decl = set()
+    for _bm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:\[\]u8|u8\[\]|&(?:[a-z]+\s+)?(?:mut\s+)?\[u8\])", _full_src_s7):
+        _byte_decl.add(_bm.group(1))
+    str_fields -= _byte_decl
     fn_ret_vec_of_slice: Set[str] = set(proj_ret_vec_of_slice) if proj_ret_vec_of_slice else set()
     for _rm in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b[^{;]*->\s*&(?:[a-z]+\s+)?(?:mut\s+)?(\[|str\b)", _full_src_s7):
         if _rm.group(2) == "[":
@@ -1697,9 +1707,16 @@ def pass_s7_copy_text(toks: List[Tok], proj_ret_slice: Optional[Set[str]] = None
                                     if lp_r > 0:
                                         fn_idx = prev_sig(out, lp_r - 1)
                                         if fn_idx >= 0 and out[fn_idx].kind == "IDENT":
-                                            if out[fn_idx].text in ("bytes", "as_slice", "as_bytes", "as_mut_slice", "embed", "trim", "trim_start", "trim_end", "view", "path") or out[fn_idx].text in fn_ret_slice:
+                                            # Build the qualified name for `module::fn(...)` receivers.
+                                            fn_name = out[fn_idx].text
+                                            sep_idx = prev_sig(out, fn_idx - 1)
+                                            if sep_idx >= 0 and out[sep_idx].text == "::":
+                                                mod_idx = prev_sig(out, sep_idx - 1)
+                                                if mod_idx >= 0 and out[mod_idx].kind == "IDENT":
+                                                    fn_name = f"{out[mod_idx].text}::{fn_name}"
+                                            if fn_name in ("bytes", "as_slice", "as_bytes", "as_mut_slice", "embed", "trim", "trim_start", "trim_end", "view", "path") or fn_name in fn_ret_slice or fn_name in fn_ret_vec_of_slice:
                                                 repl_method = "to_vec"
-                                            elif out[fn_idx].text in fn_ret_str:
+                                            elif fn_name in fn_ret_str:
                                                 repl_method = "bytes().to_vec"
                                 elif pt.kind == "IDENT":
                                     # Check it's a bare local (not `obj.field`!)
@@ -1916,12 +1933,20 @@ def pass_s10_replace(toks: List[Tok], compiler_mode: bool) -> Tuple[List[Tok], b
                             arg_mentions_root = bool(root_id) and any((t.kind == "IDENT" and t.text == root_id) or (t.kind == "FSTR" and re.search(rf"\b{re.escape(root_id)}\b", t.text)) for t in arg_toks)
                             # Preserve leading whitespace before rec_start
                             del out[rec_start:]
+                            ns = next_sig(toks, rp + 1)
+                            stmt_end = ns < n and toks[ns].text == ";"
+                            consumed_semi = False
                             if arg_mentions_root:
-                                out.extend(tokenize(f"{{ __p2_r := {detok(arg_toks)}; {fn_name}({dst_str}, __p2_r) }}"))
+                                if stmt_end:
+                                    # A statement block produces no value; consume its `;` (Grail has no empty statement).
+                                    out.extend(tokenize(f"{{ __p2_r := {detok(arg_toks)}; {fn_name}({dst_str}, __p2_r); }}"))
+                                    consumed_semi = True
+                                else:
+                                    out.extend(tokenize(f"{{ __p2_r := {detok(arg_toks)}; {fn_name}({dst_str}, __p2_r) }}"))
                             else:
                                 out.extend(tokenize(f"{fn_name}({dst_str}, {detok(arg_toks)})"))
                             used_mem = True
-                            i = rp + 1
+                            i = (ns + 1) if consumed_semi else (rp + 1)
                             continue
         out.append(toks[i])
         i += 1
@@ -2110,25 +2135,43 @@ def scan_project_return_types(files: List[Path]) -> Tuple[Set[str], Set[str], Se
     str_fns: Set[str] = set()
     vec_slice_fns: Set[str] = set()
     other_fns: Set[str] = set()
+    q_slice: Set[str] = set()
+    q_str: Set[str] = set()
+    q_vec_slice: Set[str] = set()
     sig_re = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b[^\n{;]*->\s*([^\n{;]+)")
     for fp in files:
         try:
             txt = fp.read_text(errors="ignore")
         except OSError:
             continue
+        mm = re.search(r"^[ \t]*(?:pub\s+)?module\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", txt, re.M)
+        mod = mm.group(1) if mm else None
         for m in sig_re.finditer(txt):
             name = m.group(1)
             ret = m.group(2).strip()
+            target = None
             if re.match(r"^&(?:[a-z]+\s+)?(?:mut\s+)?\[", ret) or re.match(r"^&(?:[a-z]+\s+)?[A-Za-z0-9_:]+\[\]", ret):
-                slice_fns.add(name)
+                target = "slice"
             elif re.match(r"^&(?:[a-z]+\s+)?str\b", ret):
-                str_fns.add(name)
+                target = "str"
             elif re.match(r"^\[\]\s*\(?\s*&(?:[a-z]+\s+)?(?:mut\s+)?\[", ret) or re.match(r"^\(&(?:[a-z]+\s+)?\[[^\]]+\]\)\[\]", ret):
+                target = "vec_slice"
+            if target == "slice":
+                slice_fns.add(name)
+                if mod:
+                    q_slice.add(f"{mod}::{name}")
+            elif target == "str":
+                str_fns.add(name)
+                if mod:
+                    q_str.add(f"{mod}::{name}")
+            elif target == "vec_slice":
                 vec_slice_fns.add(name)
+                if mod:
+                    q_vec_slice.add(f"{mod}::{name}")
             else:
                 other_fns.add(name)
     # Keep only unambiguous names (don't misclassify a method name that returns owned []T / string in another type!)
-    return slice_fns - other_fns - str_fns, str_fns - other_fns - slice_fns, vec_slice_fns - other_fns
+    return (slice_fns - other_fns - str_fns) | q_slice, (str_fns - other_fns - slice_fns) | q_str, (vec_slice_fns - other_fns) | q_vec_slice
 
 
 def migrate_source(src: str, compiler_mode: bool = False, skip_s5: bool = False, proj_ret: Optional[Tuple[Set[str], Set[str], Set[str]]] = None) -> str:

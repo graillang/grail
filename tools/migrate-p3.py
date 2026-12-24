@@ -410,6 +410,11 @@ def migrate_source(src: str, filename: str = "<input>"):
             if pat_start >= pat_end:
                 continue
 
+            # `() => ...`: the unit arm of an `E!()` result match -> `Ok(_)`.
+            if pat_end == pat_start + 2 and toks[ci[pat_start]][1] == "(" and toks[ci[pat_start + 1]][1] == ")":
+                typed_arms.append((pat_start, pat_end, "_", "()", toks[ci[pat_start]][2], toks[ci[pat_start + 1]][3]))
+                continue
+
             # Check if typed arm: `ident : Type...` (single `:` token right after ident)
             if (
                 pat_start + 2 < pat_end
@@ -523,6 +528,11 @@ def self_test():
             "s4_two_arm_wildcard_err",
             'match dir.write_file(p, b) {\n    _: () => {},\n    _: authority::Error => { return; },\n}\n',
             'match dir.write_file(p, b) {\n    Ok(_) => {},\n    Err(_) => { return; },\n}\n',
+        ),
+        (
+            "s4_two_arm_unit_literal",
+            'match w.file.close() {\n    () => {},\n    e: fs::Error => { ok = false; },\n}\n',
+            'match w.file.close() {\n    Ok(_) => {},\n    Err(e) => { ok = false; },\n}\n',
         ),
         (
             "s4_union_three_arm",
