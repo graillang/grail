@@ -205,7 +205,7 @@ fn main() {
   writeFileSync(join(dir, 'reserved.grl'), 'module main;\npub extern "C" as "rt_add" fn add(a: i64) -> i64 { return a; }\n');
   const reserved = spawnSync(compiler, ['build', '--shared', '-o', join(dir, 'bad.so'), join(dir, 'reserved.grl')], { encoding: 'utf8' });
   assert.notEqual(reserved.status, 0, 'a reserved C export prefix is refused');
-  assert.match(reserved.stdout + reserved.stderr, /valid non-reserved C identifier/);
+  assert.match(reserved.stdout + reserved.stderr, /valid C identifier that does not start with `rt_`, `f_`, or `grail_`/);
   writeFileSync(join(dir, 'twice.grl'), 'module main;\npub extern "C" as "same_v1" fn a() -> i64 { return 1; }\npub extern "C" as "same_v1" fn b() -> i64 { return 2; }\n');
   const twice = spawnSync(compiler, ['build', '--shared', '-o', join(dir, 'twice.so'), join(dir, 'twice.grl')], { encoding: 'utf8' });
   assert.notEqual(twice.status, 0, 'a duplicate C export is refused');
