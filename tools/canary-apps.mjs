@@ -46,6 +46,67 @@ for f in sorted(root.rglob("*.grl")):
     out = out.replace("&mut[]", "&mut []")
     # Phase 8: a literal's cstr adds its own NUL; byte-order loads name their order.
     out = out.replace('\\\\0".cstr()', '".cstr()').replace(".load_u64(", ".load_u64_le(")
+    # Phase 8: find_byte returns u64? (None when absent); CPtr::null() is CMutPtr::null()
+    # (a mutable C pointer coerces to a const one everywhere).
+    import re as _re
+    out = _re.sub(r'(?P<e>[A-Za-z_][A-Za-z0-9_.]*)\\.find_byte\\((?P<a>[^()]*)\\)\\s*==\\s*(?P=e)\\.len\\(\\)', r'\\g<e>.find_byte(\\g<a>) == None', out)
+    out = _re.sub(r'(?P<e>[A-Za-z_][A-Za-z0-9_.]*)\\.find_byte\\((?P<a>[^()]*)\\)\\s*!=\\s*(?P=e)\\.len\\(\\)', r'\\g<e>.find_byte(\\g<a>) != None', out)
+    out = out.replace("vkGetPhysicalDeviceQueueFamilyProperties(device, count, CPtr::null())", "vkGetPhysicalDeviceQueueFamilyProperties(device, count, CMutPtr::null())")
+    # Phase 8: raw pointers are thin; slices passed through u64 addresses carry an explicit length.
+    if "from_exposed<[]planbox::PlanBox>(addr).as_ref()" in out:
+        out = out.replace(
+'''fn borrow_boxes<a>(_anchor: &a SharedPool, addr: u64) -> &a []planbox::PlanBox {
+    unsafe { from_exposed<[]planbox::PlanBox>(addr).as_ref() }
+}''',
+'''fn borrow_boxes<a>(_anchor: &a SharedPool, addr: u64, len: u64) -> &a [planbox::PlanBox] {
+    unsafe { from_exposed<planbox::PlanBox>(addr).as_slice(len) }
+}''')
+        out = out.replace(
+'''fn borrow_buses_ref<a>(_anchor: &a SharedPool, addr: u64) -> &a []dspbuf::PlanarBus {
+    unsafe { from_exposed<[]dspbuf::PlanarBus>(addr).as_ref() }
+}''',
+'''fn borrow_buses_ref<a>(_anchor: &a SharedPool, addr: u64, len: u64) -> &a [dspbuf::PlanarBus] {
+    unsafe { from_exposed<dspbuf::PlanarBus>(addr).as_slice(len) }
+}''')
+        out = out.replace(
+'''fn borrow_buses_mut<a>(_anchor: &a SharedPool, addr: u64) -> &a mut []dspbuf::PlanarBus {
+    unsafe { from_exposed<[]dspbuf::PlanarBus>(addr).as_mut() }
+}''',
+'''fn borrow_buses_mut<a>(_anchor: &a SharedPool, addr: u64, len: u64) -> &a mut [dspbuf::PlanarBus] {
+    unsafe { from_exposed<dspbuf::PlanarBus>(addr).as_mut_slice(len) }
+}''')
+        out = out.replace('''    worker_tasks: Atomic<u64>
+}''', '''    worker_tasks: Atomic<u64>,
+    len_a: Atomic<u64>,
+    len_b: Atomic<u64>,
+    len_c: Atomic<u64>
+}''')
+        out = out.replace('''        worker_tasks: Atomic::new(0)
+    });''', '''        worker_tasks: Atomic::new(0),
+        len_a: Atomic::new(0),
+        len_b: Atomic::new(0),
+        len_c: Atomic::new(0)
+    });''')
+        out = out.replace('''        boxes := borrow_boxes(sh, sh.ctx_a.load_relaxed());
+        ins := borrow_buses_ref(sh, sh.ctx_b.load_relaxed());
+        outs := borrow_buses_mut(sh, sh.ctx_c.load_relaxed());''',
+'''        boxes := borrow_boxes(sh, sh.ctx_a.load_relaxed(), sh.len_a.load_relaxed());
+        ins := borrow_buses_ref(sh, sh.ctx_b.load_relaxed(), sh.len_b.load_relaxed());
+        outs := borrow_buses_mut(sh, sh.ctx_c.load_relaxed(), sh.len_c.load_relaxed());''')
+        out = out.replace('''    a := unsafe { boxes.ptr().expose() };
+    b := unsafe { in_buses.ptr().expose() };
+    c := unsafe { out_buses.ptr().expose() };
+    d := unsafe { (&items[0]).ptr().expose() };
+    dispatch_wave(pool, JOB_PLANBOXES, cnt, frames, a, b, c, d);''',
+'''    sh := pool.shared.get();
+    sh.len_a.store_relaxed(boxes.len());
+    sh.len_b.store_relaxed(in_buses.len());
+    sh.len_c.store_relaxed(out_buses.len());
+    a := unsafe { (&boxes[0]).ptr().expose() };
+    b := unsafe { (&in_buses[0]).ptr().expose() };
+    c := unsafe { (&mut out_buses[0]).ptr().expose() };
+    d := unsafe { (&items[0]).ptr().expose() };
+    dispatch_wave(pool, JOB_PLANBOXES, cnt, frames, a, b, c, d);''')
     if out != src:
         f.write_text(out)
         changed += 1
