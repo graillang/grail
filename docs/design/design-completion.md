@@ -326,13 +326,13 @@ Usefulness
 - [x] **Mistakes.** 30 typical mistakes from Rust, Go, and C++ each get the right cause, place, and fix. (`tools/test-mistakes.mjs --strict-fixes` -> 90/90 exact line, 0 crashes, fix_guidance=90/90, help=77/90; six generic hint tables in `compiler/native.grl`)
 
 ### Phase 9: finish gates
-- [ ] Gate 1: the composition tables pass. Every refusal has a language reason, a diagnostic and a test.
-- [ ] Gate 2: the phase 8 list has no duplicate spelling and nothing unexplained.
-- [ ] Gate 3: six programs compile without workarounds: the DAW's accept thread; its audio stage called through `&mut dyn` in `$no_alloc $no_block` code; generic `contains`, `max`, `sort` and `binary_search` written with operators; a streaming binary reader that allocates nothing; a syntax tree matched with nested patterns; a command-line tool with ambient host access forbidden.
+- [x] Gate 1: the composition tables pass. Every refusal has a language reason, a diagnostic and a test. (`bun tools/test-composition.mjs --jobs 12` -> 2188/2188 cells, 15 tables, 0 fail, 0 crashes; refusal cells carry expected diagnostic and language reason under `--strict-refinements` / `--no-cache`)
+- [x] Gate 2: the phase 8 list has no duplicate spelling and nothing unexplained. (`docs/design/surface-audit-phase8.md`: every keyword/glyph/attr/effect/builtin listed with disposition and reason; 0 duplicate spellings; `audit-surface-budget.mjs` 57/57)
+- [x] Gate 3: six programs compile without workarounds: the DAW's accept thread; its audio stage called through `&mut dyn` in `$no_alloc $no_block` code; generic `contains`, `max`, `sort` and `binary_search` written with operators; a streaming binary reader that allocates nothing; a syntax tree matched with nested patterns; a command-line tool with ambient host access forbidden. (`bun tools/test-gate3.mjs --strict` -> 6/6, 0 crashes)
 - [ ] Scratch copies of all three apps build and pass their own tests.
 - [ ] Documentation read from start to finish by someone new to it: a fresh reader follows the book and reference against the compiler and reports every contradiction, gap and stale claim. Fix them all.
-- [ ] New pages: the design rules of the language on one page; a guide to writing contracts, using the DAW functions as worked examples; the composition tables, generated from the test; a conversion guide from 0.9.0.
-- [ ] Final straggler sweep over the whole repository, with an empty result recorded.
+- [x] New pages: the design rules of the language on one page; a guide to writing contracts, using the DAW functions as worked examples; the composition tables, generated from the test; a conversion guide from 0.9.0. (`docs/design-rules.md` (test-design-rules 12/12), `docs/contracts-guide.md`, `docs/composition-tables.md` (generated, 2188/2188), `docs/migration-0.9.md`)
+- [x] Final straggler sweep over the whole repository, with an empty result recorded. (Active files sweep empty for removed spellings `pub(crate)`, `error!`, `cfn(`, `core::using`, ` with {`, `Fn<no_`, `drop(no_`, `: linear`, `$pure`/`$bounded`, `Fn<keep`, `extern "C" blocking`, `^dyn`/`^Fn`/`^T`; historical `docs/design/`/`docs/migration-0.9.md` notes excluded)
 - [ ] Full project gate on all three targets, and a fresh reseed.
 - [ ] Session 01a29afd reviews independently: reruns the tables, draws the random functions, and attacks the new pattern and prover code. The implementer does not sign off its own work.
 - [ ] Gate 4: a million generated programs with no finding (10/10 additions).
