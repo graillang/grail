@@ -945,6 +945,8 @@ struct C {
     // C symbols declared `$blocking extern "C"`, and the call being emitted's blocking mode:
     // 0 plain, 1 `blocking`, 2 bare (the declaration claims `$no_block`).
     ffi_blocking: [][]u8,
+    // Foreign functions declared `$safe extern "C"`, as `module::name`: a call needs no `unsafe`.
+    ffi_safe: [][]u8,
     ffi_call_mode: u64,
     // Slots holding the address of a narrow (non-8-byte or f32) C-layout record field, paired
     // with the field type: stores and compound loads through them use the field's width.
@@ -1937,6 +1939,12 @@ struct C {
     open_pending: u64,
     linear_pending: u64,
     blocking_pending: u64,
+    safe_pending: u64,
+    test_pending: u64,
+    // `--test-entry FILE TEXT`: the entry file's text with the `main` `grail test` wrote for its `$test fn`s,
+    // read in place of the file while errors still name the file. Empty in every other build.
+    entry_text: []u8,
+    entry_path: []u8,
     // Compiler warnings & `$deprecated` tracking.
     deny_warnings: u64,
     warning_count: u64,
@@ -23596,7 +23604,7 @@ fn load_file(c: &mut C, index: u64) {
                 host::print("\n");
                 host::exit(1);
             }
-            src = host::read_file(path);
+            src = source_bytes(&c, path);
         }
     }
     src_text := src;
@@ -36600,6 +36608,18 @@ fn receiver_shorthand(c: &mut C) -> (u64, u64) {
     note_input_region(&mut c, r);
     return (1, receiver_reference(&mut c, st, mode, r));
 }
+// Whether function `i` is a foreign one its declaration vouches for (`$safe extern "C" fn`).
+fn extern_is_safe(c: &C, i: u64) -> bool {
+    f := &c.funcs[i];
+    n := f.module.len();
+    for k in c.ffi_safe.len() {
+        key := &c.ffi_safe[k];
+        if (key.len() == n + 2 + f.name.len()) && same(key[..n], f.module) && same(key[n + 2..], f.name) {
+            return true;
+        }
+    }
+    return false;
+}
 fn extern_declaration(c: &mut C, pass: u64, public: u64) {
     position := c.pos;
     expect(&mut c, "extern");
@@ -36610,6 +36630,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
     mut inputs := [][]u8();
     mut symbol := []u8();
     blocking := types::replace(&mut c.blocking_pending, 0);
+    safe := types::replace(&mut c.safe_pending, 0);
     while true {
         if is(&mut c, "nonblocking") {
             fail(&mut c, "the `nonblocking` modifier on `extern \"C\"` was removed: write `$no_block` on the declaration");
@@ -36771,6 +36792,12 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
     m := module_copy(&mut c);
     if find_func(&mut c, m, name) != 0 {
         fail(&mut c, duplicate_msg(&mut c, name));
+    }
+    if safe != 0 {
+        mut key := m.clone();
+        push_bytes(&mut key, "::");
+        push_bytes(&mut key, name);
+        c.ffi_safe.push(key);
     }
     // An object or archive (`lib "shim.o"`) is linked in on every target; only a library name is a DLL.
     for i in inputs.len() {
@@ -38109,6 +38136,7 @@ fn fn_surface_now(c: &mut C) -> []u8 {
         c.fn_sym_idx.push(0);
     }
     iface_w_str_list(&mut out, &c.ffi_blocking);
+    iface_w_str_list(&mut out, &c.ffi_safe);
     for i in c.funcs.len() {
         mut record := []u8();
         iface_ws(&mut record, c.funcs[i].module);
@@ -38726,6 +38754,9 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         validating: 0,
         ffi_fixed: s.ffi_fixed,
         ffi_blocking: vec_borrow(&s.ffi_blocking),
+        ffi_safe: vec_borrow(&s.ffi_safe),
+        entry_text: vec_borrow(&s.entry_text),
+        entry_path: vec_borrow(&s.entry_path),
         ffi_call_mode: s.ffi_call_mode,
         caddr: []u64(),
         caddr_w: []u64(),
@@ -39360,6 +39391,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         affine_pending: s.affine_pending,
         linear_pending: s.linear_pending,
         blocking_pending: s.blocking_pending,
+        safe_pending: s.safe_pending,
+        test_pending: s.test_pending,
         open_pending: s.open_pending,
         deny_warnings: s.deny_warnings,
         warning_count: 0,
@@ -39459,6 +39492,9 @@ fn par_worker_detach(c: &mut C) {
         c.par_toks_owned = 0;
     }
     vec_unborrow(&mut c.ffi_blocking);
+    vec_unborrow(&mut c.ffi_safe);
+    vec_unborrow(&mut c.entry_text);
+    vec_unborrow(&mut c.entry_path);
     vec_unborrow(&mut c.aliases);
     vec_unborrow(&mut c.imports);
     vec_unborrow(&mut c.reexports);
@@ -50584,7 +50620,7 @@ fn resolve_modules(c: &mut C, offset: u64) {
         mut text := types::replace(&mut (&mut queue_text[k]), []u8());
         k += 1;
         if text.len() == 0 {
-            text = host::read_file(file);
+            text = source_bytes(&c, file);
         }
         h := lexer::prescan(text);
         if (fidx != 0) && (h.module.len() != 0) {
@@ -50787,6 +50823,13 @@ fn visit_file_order(names: &[[]u8], uses: &[[][]u8], state: &mut []u64, order: &
     order.push(i + 2);
     return;
 }
+// The bytes of source file `path`: what `--test-entry` gave for the entry file, else the file's.
+fn source_bytes(c: &C, path: &[u8]) -> []u8 {
+    if (c.entry_text.len() != 0) && same(path, c.entry_path) {
+        return c.entry_text.clone();
+    }
+    return host::read_file(path);
+}
 fn input_path(c: &C, index: u64) -> []u8 {
     if 1000000 <= index {
         return c.virt_path[index - 1000000].clone();
@@ -50811,7 +50854,7 @@ fn print_inputs(c: &mut C, count: u64) {
         } else if (c.mod_base <= i) && (i - c.mod_base < c.mod_file_names.len()) {
             name = c.mod_file_names[i - c.mod_base].clone();
         } else {
-            text := host::read_file(path);
+            text := source_bytes(&c, path);
             name = module_decl_of(text);
         }
         if name.len() == 0 {
@@ -51408,6 +51451,16 @@ fn layout_attr_form(c: &mut C) -> u64 {
             fail(&mut c, "`$blocking` is written once");
         }
         c.blocking_pending = 1;
+    } else if same(word, "test") {
+        if c.test_pending != 0 {
+            fail(&mut c, "`$test` is written once");
+        }
+        c.test_pending = 1;
+    } else if same(word, "safe") {
+        if c.safe_pending != 0 {
+            fail(&mut c, "`$safe` is written once");
+        }
+        c.safe_pending = 1;
     } else {
         return 0;
     }
@@ -57645,7 +57698,7 @@ fn toplevel_item(c: &mut C, pass: u64) {
                 c.strict_next = 1;
             }
         }
-        public := parse_visibility(&mut c);
+        mut public := parse_visibility(&mut c);
         if (kind(&mut c) == 1) && (next_kind(&mut c) == 261) {
             fail(&mut c, "module-level `NAME := expr;` was removed in 0.9.0: write `const NAME: T = expr;` (or `static NAME: T = expr;`)");
         }
@@ -57668,6 +57721,14 @@ fn toplevel_item(c: &mut C, pass: u64) {
         }
         // Every item takes `pub` or `pub(package)`; without it the item is private to this module.
         c.decl_public = public;
+        if types::replace(&mut c.test_pending, 0) != 0 {
+            test_declaration(&mut c, public);
+            // A test build's `main` calls the tests of every module.
+            if c.entry_path.len() != 0 {
+                public = 1;
+                c.decl_public = 1;
+            }
+        }
         // `unsafe fn` and `unsafe struct C<T>: transferable, shareable`: the hatch for one item. The
         // declaration that owns it consumes the flag; anything else that leaves it set is refused.
         item_unsafe := eat(&mut c, "unsafe").u64();
@@ -57726,6 +57787,10 @@ fn toplevel_item(c: &mut C, pass: u64) {
         if c.linear_pending != 0 {
             fail(&mut c, "`$linear` applies to a struct or an enum");
         }
+        if c.safe_pending != 0 {
+            diag_help(&mut c, "a Grail function is safe unless it is declared `unsafe fn`");
+            fail(&mut c, "`$safe` applies to an `extern \"C\"` declaration");
+        }
         if c.blocking_pending != 0 {
             fail(&mut c, "`$blocking` applies to an `extern \"C\"` declaration");
         }
@@ -57741,6 +57806,15 @@ fn toplevel_item(c: &mut C, pass: u64) {
         return;
     }
     return;
+}
+// `$test fn name() { .. }` (docs/testing.md): a function `grail test` calls, with the cursor at its `fn`.
+// Everywhere else it is an ordinary private function that nothing calls.
+fn test_declaration(c: &mut C, public: u64) {
+    plain := is(&mut c, "fn") && (kind_at(&mut c, c.pos + 1) == 1) && (kind_at(&mut c, c.pos + 2) == 40)
+        && (kind_at(&mut c, c.pos + 3) == 41) && (kind_at(&mut c, c.pos + 4) == 123);
+    if !plain || (public != 0) || is_at(&mut c, c.pos + 1, "main") {
+        fail(&mut c, "a test is `$test fn name() { .. }`: a private function with no parameters and no result");
+    }
 }
 // A declaration after its optional `pub`.
 fn declaration_item(c: &mut C, pass: u64, public: u64) {
@@ -68148,7 +68222,8 @@ fn emit_resolved_call(
     // moved, bonded or cleaned up by the call itself.
     if ext != 0 {
         // A call by name to a checked Grail callback (ext == 2) has a known body.
-        if (ext != 2) && (c.raw == 0) && (c.unsafe_depth == 0) {
+        if (ext != 2) && (c.raw == 0) && (c.unsafe_depth == 0) && !extern_is_safe(&c, index - 1) {
+            diag_help(&mut c, "if every call is sound whatever its arguments are, declare it `$safe extern \"C\" fn`");
             fail(&mut c, "extern C call requires an unsafe block");
         }
         // A C function whose declaration claims `$deterministic` is trusted to be one; any other
@@ -107860,7 +107935,11 @@ fn iface_enc_fn(c: &mut C, index: u64, deps: &mut []u64, text: &mut []u8) -> []u
         // Bit 9: calls to this C symbol are bare. It mirrors the declaration's `$no_block` claim,
         // kept so a reader that predates removing the old modifier still emits a bare call.
         if (no_block & 1) != 0 {
-            ext_word = ext | 512;
+            ext_word = ext_word | 512;
+        }
+        // Bit 12: `$safe extern "C"`, so a caller in another module needs no `unsafe` either.
+        if extern_is_safe(&c, index) {
+            ext_word = ext_word | 4096;
         }
     }
     if ext != 0 {
@@ -109990,6 +110069,18 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
             link := iface_rs(&mut p);
             ffi_rank(&mut c, link);
             links.push(link);
+        }
+    }
+    if (ext != 0) && ((ext_word & 4096) != 0) {
+        mut key := module.to_vec();
+        push_bytes(&mut key, "::");
+        push_bytes(&mut key, name);
+        mut known := false;
+        for k in c.ffi_safe.len() {
+            known = known || same(c.ffi_safe[k], key);
+        }
+        if !known {
+            c.ffi_safe.push(key);
         }
     }
     // `$blocking extern "C"` in the module that declared it (bit 8): calls from here hand off too.
@@ -113876,6 +113967,8 @@ pub fn run_compiler() -> u64 {
         affine_pending: 0,
         linear_pending: 0,
         blocking_pending: 0,
+        safe_pending: 0,
+        test_pending: 0,
         open_pending: 0,
         deny_warnings: 0,
         warning_count: 0,
@@ -113961,6 +114054,9 @@ pub fn run_compiler() -> u64 {
         validating: 0,
         ffi_fixed: 0,
         ffi_blocking: [][]u8(),
+        ffi_safe: [][]u8(),
+        entry_text: []u8(),
+        entry_path: []u8(),
         ffi_call_mode: 0,
         caddr: []u64(),
         caddr_w: []u64(),
@@ -114844,6 +114940,13 @@ pub fn run_compiler() -> u64 {
             c.iface_only.push(host::arg(offset + 2));
             c.iface_only_on = 1;
             offset += 2;
+        } else if same(option, "--test-entry") {
+            if argc < offset + 4 {
+                fail_option(&mut c, "--test-entry needs the entry file and the file with its text");
+            }
+            c.entry_path = host::arg(offset + 2);
+            c.entry_text = host::read_file(host::arg(offset + 3));
+            offset += 3;
         } else if same(option, "--shift-declarations") {
             // A test switch (`tools/test-native.mjs --unit-identity`): synthesise this many tuple
             // declarations before the first body, so every declaration a body synthesises gets a

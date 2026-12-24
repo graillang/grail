@@ -252,6 +252,8 @@ larger than 64 bytes emit `warning[W0002]`; borrow the array or use `a.clone()` 
 | `$copy` | `struct`, `enum`, `distinct` | Opts into a checked `Copy` contract. |
 | `$thread_affine` | `struct`, `enum` | Marks a type as bound to its OS thread (not `Send`; cannot be live across a task/job suspension, E6139). |
 | `$linear` | `struct`, `enum`, type parameter | Marks a must-consume linear type (`$linear struct T`) or linear-accepting type parameter (`<$linear T>`). |
+| `$safe` | `extern "C" fn` | The declaration vouches that every call is sound whatever its arguments are, so calling it needs no `unsafe`. |
+| `$test` | `fn` | A test: `$test fn name() { .. }`, private, with no parameters and no result. `grail test` runs it; every other build ignores it. |
 | `$non_exhaustive` | `pub enum` | External packages must include a `_` match arm, allowing new variants without breaking them. |
 | `$deprecated` / `$deprecated("reason")` | `fn`, method, `struct`, `enum`, `error`, `distinct`, `interface`, `impl`, `const`, `static` | Emits `warning[W0001]` at non-deprecated use sites (propagated across `.iface` files); enforced as an error with `--deny-warnings` or `GRAIL_DENY_WARNINGS=1`. |
 

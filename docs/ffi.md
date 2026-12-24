@@ -212,6 +212,24 @@ auto-borrows to the view exactly as it does for a Grail call. A view argument is
 for the duration of the call: C must not retain the pointer, and the same value cannot be
 mutably borrowed elsewhere in the same expression.
 
+### Safe declarations
+
+Calling a C function is `unsafe`, because Grail cannot see what it does. When every call is sound whatever
+the arguments are, say so once, on the declaration:
+
+```grl
+$safe extern "C" lib "c" fn labs(x: i64) -> i64;
+
+fn distance(a: i64, b: i64) -> i64 {
+    labs(a - b)
+}
+```
+
+`$safe` is a promise the compiler cannot check. Do not make it for a function that reads through a pointer,
+needs another call first, or may only run on one thread. It travels in interface files, so callers in other
+modules need no `unsafe` either. A package that declares any `extern "C"` function still needs its root
+manifest's approval (docs/packages.md).
+
 ### C strings
 
 `CStr` is a one-word `const char *`. There are three ways to make one:

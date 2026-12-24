@@ -300,7 +300,7 @@ Usefulness
 
 - [ ] Every deliberate limit is written down with its reason: opaque return types, lending iterators, single-threaded interior mutability, allocator parameters, user-defined derives, macros.
 - [ ] Question for the owner, with a recommendation and evidence: whether sleeping should return a result that must be handled (Borg has 139 `.ignore()` calls). *(Everyday stdlib method imports resolved as S15 in Phase 2.)*
-- [ ] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S19 (`$safe extern "C" fn`) and S20 (`$test fn` in any source file run by `grail test`) (10/10 additions).
+- [x] **[SYNTAX — approved by owner `"s16-s21 approved#"` 2026-12-22 13:19 UTC]** S19 (`$safe extern "C" fn`) and S20 (`$test fn` in any source file run by `grail test`) (10/10 additions).
 - [x] `.cstr()` on a literal is safe and adds its own terminator; text built at run time gets an owned, terminated type (10/10 additions). (`p8_09`, `p8_13`, `strings::CString`)
 - [x] `FixedVec<T, @N>` and `FixedString<@N>`, usable in `$no_alloc` code (10/10 additions). (`mem::FixedVec`, `mem::FixedString`; `p8_10`, `p8_11`, `p8_12`)
 - [x] A documented open, read in chunks, write and close example for files (`book/examples/file-chunks.grl`) (10/10 additions).
@@ -310,7 +310,7 @@ Usefulness
 
 ### Blood Dialectic — Tier 1 & Tier 2 (approved by owner 2026-12-23; `docs/design/blood-dialectic/joint-decision.md`)
 - [x] **B1.2** `assert a == b` (and comparison assertions) prints both sides on failure. (`p8_15`, native cases `assert-shows-sides-*`)
-- [ ] **B1.3** S20 (`$test fn`) built as one binary per package with trap isolation/restart so one trapping test doesn't abort the rest (60 tiny tests ~0.2 s instead of ~1.9 s).
+- [x] **B1.3** S20 (`$test fn`) built as one binary per package with trap isolation/restart so one trapping test doesn't abort the rest (60 tiny tests ~0.2 s instead of ~1.9 s).
 - [ ] **B1.4** `io::Read` / `io::Write` interfaces preserving `Cancelled` and `TimedOut`; make `lib/tls.grl` generic over `T: io::Read + io::Write` + DNS route on `authority`; fakeable in-memory backends inside `authority::` grant types (`MemFs`, fixed `Clock`, seeded `Random`, captured `Stdio`, `Env`) without changing signatures or duplicating I/O APIs.
 - [ ] **B1.5** Library-level property shrinking, replay tokens, and distinct verification verdicts (`proved`, `bounded`, `sampled`, `violated`, `unknown`) in `lib/property` / `lib/verify`, replacing core-grammar `$action`/`$invariant`/`$witness` removed in Phase 8.
 - [ ] **B1.6** One-page stdlib naming audit (`try_join`/`try_recv`, `bump::get`, `find_byte` length sentinel, `as_`/`to_`/`into_`/`from_`) + tested 1-page `docs/defaults.md` (every row backed by an automated test) + short compiled `grail guide` cards built into the CLI.

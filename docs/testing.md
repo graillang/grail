@@ -4,6 +4,35 @@ Every suite runs from the repository root with Bun. The compiler is built on dem
 content under `.work/native/<hash>/`; the tools print the compiler path when `GRAIL_COMPILER` is not
 set.
 
+## Tests beside the code
+
+`$test fn name() { .. }` in any source file is a test. It takes nothing, returns nothing, and passes when it
+returns. It can use the private items of its own module:
+
+```grl
+module math;
+
+fn halve(n: u64) -> u64 { n / 2 }
+
+$test fn halves_round_down() {
+    assert(halve(7) == 3);
+}
+```
+
+`grail test` runs every one it finds under `src/` and `tests/`, along with the programs in `tests/`. Each is
+reported as `FILE::NAME`, which is also what `--filter` matches:
+
+```
+test src/math.grl::halves_round_down ... ok
+```
+
+- The tests of a package's modules are built as one program. A file without a `module` line cannot be
+  imported, so its tests are a program of their own.
+- A test that stops the program (a failed `assert`, a trap, `host::exit`) is one failure. The program is
+  started again with the tests after it.
+- Tests of one program share its process, so a `static` keeps what an earlier test left in it.
+- A file in `tests/` that has `$test fn`s is not also run as a program.
+
 ## Assertions
 
 `assert(condition);` stops the program when the condition is false. When the condition is one comparison,

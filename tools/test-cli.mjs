@@ -380,6 +380,42 @@ const listed = run(['test', '--list'], demo).stdout;
 for (const name of ['tests/smoke.grl', 'tests/bad.grl', 'tests/second.grl']) assert.ok(listed.includes(name), `--list names ${name}: ${listed}`);
 assert.match(listed, /3 tests selected/);
 assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0 skipped 0/);
+// `$test fn` in any source file: private code is in reach, one program per package, and a test that
+// stops the program is one failure.
+{
+  const dir = join(work, 'beside');
+  run(['new', 'beside']);
+  rmSync(join(dir, 'tests'), { recursive: true, force: true });
+  writeFileSync(join(dir, 'src/math.grl'), 'module math;\nfn secret() -> u64 { 7 }\npub fn add(a: u64, b: u64) -> u64 { a + b }\n$test fn uses_private() { assert(secret() == 7); }\n$test fn boom() {\n    println("about to fail");\n    assert(add(1, 1) == 3);\n}\n$test fn after_boom() {}\n');
+  writeFileSync(join(dir, 'src/geo.grl'), 'module geo;\n$test $no_alloc fn quits() { host::exit(0); }\n$test fn last() {}\n');
+  writeFileSync(join(dir, 'src/main.grl'), 'use math;\nfn helper() -> u64 { 4 }\nfn main() { println(f"{math::add(1, 2)}"); }\n$test fn in_main() { assert(helper() == 4); }\n');
+  assert.match(run(['test', '--list'], dir).stdout, /src\/math\.grl::boom\n[^]*6 tests selected/);
+  const report = run(['test'], dir, false);
+  assert.equal(report.status, 1);
+  for (const line of ['src/math.grl::uses_private ... ok', 'src/math.grl::boom ... FAILED', 'src/math.grl::after_boom ... ok', 'src/geo.grl::quits ... FAILED', 'src/geo.grl::last ... ok', 'src/main.grl::in_main ... ok',
+    'about to fail', '  left: 2', ' right: 3', '--> src/math.grl:7:5', 'the test ended the program before it returned', 'passed 4 failed 2 skipped 0']) assert.ok(report.stdout.includes(line), `${line}: ${report.stdout}`);
+  assert.match(run(['test', '--filter', 'after_boom'], dir).stdout, /passed 1 failed 0 skipped 0/);
+  assert.match(run(['test', '--release', '--filter', 'in_main'], dir).stdout, /passed 1 failed 0 skipped 0/);
+  assert.match(run(['test', '--check', '--filter', 'math'], dir, false).stdout, /passed 2 failed 1 skipped 0/);
+  assert.match(run(['test', '--fail-fast', '--filter', 'geo'], dir, false).stdout, /last \.\.\. skipped \(fail-fast\)\npassed 0 failed 1 skipped 1/);
+  const events = run(['test', '--json', '--filter', 'geo'], dir, false).stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(events.map(e => e.evidence ?? e.event), ['start', 'executed:failed', 'executed:passed', 'terminal']);
+  // An ordinary build ignores them.
+  assert.equal(run(['run'], dir).stdout.trim(), '3');
+  checks += 21;
+}
+// `$safe extern "C" fn`, called from another module through its interface.
+{
+  const dir = join(work, 'safe-extern');
+  run(['new', 'safe-extern']);
+  writeFileSync(join(dir, 'src/c.grl'), 'module c;\n$safe pub extern "C" lib "c" fn labs(x: i64) -> i64;\npub extern "C" lib "c" as "labs" fn raw(x: i64) -> i64;\n');
+  writeFileSync(join(dir, 'src/main.grl'), 'use c;\nfn main() { println(f"{c::labs(-3)}"); }\n');
+  assert.equal(run(['run'], dir).stdout.trim(), '3');
+  assert.equal(run(['run'], dir).stdout.trim(), '3');
+  writeFileSync(join(dir, 'src/main.grl'), 'use c;\nfn main() { println(f"{c::raw(-3)}"); }\n');
+  assert.match(((r) => r.stdout + r.stderr)(run(['check'], dir, false)), /extern C call requires an unsafe block/);
+  checks += 3;
+}
 // Affected runs must retest open worlds, even with identical binaries.
 {
   const dir = join(work, 'affected');

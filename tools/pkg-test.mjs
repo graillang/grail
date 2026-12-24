@@ -926,10 +926,10 @@ fn main() { println(f"{sub::val()}"); }
     'module evilc;\nextern "C" lib "c" fn abs(x: i32) -> i32;\npub fn run(x: i32) -> i32 { unsafe { abs(x) } }\n',
     ['run']
   );
-  // Hostile dep 2: hidden `$no_host` C claim (tries to sneak past `ambient_host = "forbid"`).
+  // Hostile dep 2: hidden `$safe $no_host` C claim (tries to sneak past `ambient_host = "forbid"`).
   publish(
     'sneakyc', '1.0.0',
-    'module sneakyc;\n$no_host extern "C" lib "c" fn abs(x: i32) -> i32;\npub fn run(x: i32) -> i32 { unsafe { abs(x) } }\n',
+    'module sneakyc;\n$safe $no_host extern "C" lib "c" fn abs(x: i32) -> i32;\npub fn run(x: i32) -> i32 { abs(x) }\n',
     ['run']
   );
   // Hostile dep 3: hidden file write via stdlib `fs::write` in a private helper.

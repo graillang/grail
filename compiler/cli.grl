@@ -23,7 +23,9 @@ struct Home {
     // `NAME.grl`, and the first root that holds a module wins. They travel in `Home` so that the
     // resolution probe and the compile are built from one command and cannot disagree about the
     // list - that disagreement is what made the flag look ignored.
-    roots: [][]u8
+    roots: [][]u8,
+    // The entry text `grail test` wrote for a file's `$test fn`s (`--test-entry`); empty otherwise.
+    test_entry: []u8
 }
 
 fn eq(x: &[u8], y: &[u8]) -> bool {
@@ -759,11 +761,11 @@ fn home() -> Home {
     if env.len() != 0 {
         installed := path_join(env, "runtime.grl");
         if host::exists(installed) != 0 {
-            return Home { runtime: installed, std: path_join(env, "std") , roots: [][]u8() };
+            return Home { test_entry: []u8(), runtime: installed, std: path_join(env, "std") , roots: [][]u8() };
         }
         repo := path_join(env, "compiler/runtime.grl");
         if host::exists(repo) != 0 {
-            return Home { runtime: repo, std: path_join(env, "lib") , roots: [][]u8() };
+            return Home { test_entry: []u8(), runtime: repo, std: path_join(env, "lib") , roots: [][]u8() };
         }
     }
     exe := host::exe_path();
@@ -772,16 +774,16 @@ fn home() -> Home {
         installed := path_join(dir, "lib/grail/runtime.grl");
         if host::exists(installed) != 0 {
             prefix := path_join(dir, "lib/grail");
-            return Home { runtime: installed, std: path_join(prefix, "std") , roots: [][]u8() };
+            return Home { test_entry: []u8(), runtime: installed, std: path_join(prefix, "std") , roots: [][]u8() };
         }
         repo := path_join(dir, "compiler/runtime.grl");
         if host::exists(repo) != 0 {
-            return Home { runtime: repo, std: path_join(dir, "lib") , roots: [][]u8() };
+            return Home { test_entry: []u8(), runtime: repo, std: path_join(dir, "lib") , roots: [][]u8() };
         }
         dir = path_join(dir, "..");
     }
     say("grail: cannot find the Grail runtime; set GRAIL_HOME");
-    return Home { runtime: []u8(), std: []u8() , roots: [][]u8() };
+    return Home { test_entry: []u8(), runtime: []u8(), std: []u8() , roots: [][]u8() };
 }
 // The runtime and the x86-64 Linux platform module, as home() finds them: what a compile-time probe
 // is compiled with when the compile that asks for it reads them as interfaces (a module of a separate
@@ -1494,6 +1496,11 @@ fn build_argv(
     if h.std.len() != 0 {
         command.push(copy("--std-root"));
         command.push(copy(h.std));
+    }
+    if h.test_entry.len() != 0 {
+        command.push(copy("--test-entry"));
+        command.push(copy(entry));
+        command.push(copy(h.test_entry));
     }
     command.push(copy(asm));
     command.push(copy(entry));
@@ -10634,6 +10641,7 @@ struct TestOptions {
     // `--one FILE`: the mode `--jobs` uses to run exactly one test in a child process.
     one: []u8,
     slot: []u8,
+    interpret: [][]u8,
     fail_fast: u64,
     update: u64,
     jobs: u64,
@@ -10725,6 +10733,7 @@ fn test_options(args: &[[]u8]) -> TestOptions {
         trace: []u8(),
         replay: []u8(),
         one: []u8(),
+        interpret: [][]u8(),
         slot: []u8(),
         fail_fast: 0,
         update: 0,
@@ -10793,6 +10802,11 @@ fn test_options(args: &[[]u8]) -> TestOptions {
             o.one = item(&args, i);
             i += 1;
             o.slot = item(&args, i);
+        } else if eq(a, "--interpret") && (i + 3 < args.len()) {
+            // How a `--check` run of `$test fn`s starts its interpreter: the entry file, the text with
+            // the generated `main`, and the tests to run.
+            o.interpret = [][]u8[item(&args, i + 1), item(&args, i + 2), item(&args, i + 3)];
+            i += 3;
         } else if eq(a, "--fail-fast") {
             o.fail_fast = 1;
         } else if eq(a, "--update") {
@@ -10848,9 +10862,9 @@ fn test_options(args: &[[]u8]) -> TestOptions {
 }
 // The code-generation bits a test binary is built with: the same flags `grail build` takes, so a
 // test can pin debug-info or authority behaviour.
-fn test_bits(o: &TestOptions) -> u64 {
+fn test_bits(o: &TestOptions, cacheable: bool) -> u64 {
     // Use the same quiet build cache as `grail build` for repeated affected runs.
-    cached := o.affected && linux_target(o.target) && (o.debug == 0);
+    cached := cacheable && o.affected && linux_target(o.target) && (o.debug == 0);
     return cached.u64() * (64 + 4096) + o.debug * 2 + o.deny * 4 + o.no_sites * 256 + o.release * 8192 + o.no_debug * 131072
         + (o.lto == 2).u64() * 4194304;
 }
@@ -11052,6 +11066,325 @@ fn test_closed(o: &TestOptions, file: &[u8], dir: &[u8]) -> bool {
 fn test_record_dir() -> []u8 {
     return path_join(cache_base(), "tests");
 }
+// One `$test fn` (docs/testing.md, "Tests beside the code"): the file it is in, that file's module
+// (empty when the file has no `module` line) and its name.
+struct SourceTest {
+    file: []u8,
+    module: []u8,
+    name: []u8
+}
+fn source_test_id(t: &SourceTest) -> []u8 {
+    return cat(cat(t.file, "::"), t.name);
+}
+// Every `$test fn` of `file`, in order.
+fn source_tests(file: &[u8], out: &mut []SourceTest) {
+    text := read_if_present(file);
+    if !contains(text, "$test") {
+        return;
+    }
+    toks := lexer::tokenize(text);
+    module := lexer::prescan(text).module;
+    mut i := 0;
+    while i + 1 < toks.len() {
+        if (toks[i].kind == 36) && lexer::token_text_is(text, &toks[i + 1], "test") {
+            mut j := i + 2;
+            // Other attributes may stand between `$test` and `fn`.
+            while (j + 1 < toks.len()) && (toks[j].kind == 36) {
+                j += 2;
+            }
+            if (j + 1 < toks.len()) && lexer::token_text_is(text, &toks[j], "fn") {
+                name := text[toks[j + 1].start..toks[j + 1].end].to_vec();
+                out.push(SourceTest { file: file.to_vec(), module: module.clone(), name });
+                i = j;
+            }
+        }
+        i += 1;
+    }
+}
+fn source_tests_in(dir: &[u8], out: &mut []SourceTest) {
+    mut files := [][]u8();
+    collect(dir, &mut files);
+    for i in files.len() {
+        mut j := i;
+        while (j != 0) && bytes_less(files[j], files[j - 1]) {
+            files.swap(j, j - 1);
+            j -= 1;
+        }
+    }
+    for i in files.len() {
+        while starts(files[i], "./") {
+            files[i] = tail_from(files[i], 2);
+        }
+        source_tests(files[i], &mut out);
+    }
+}
+// The program that runs `tests`: the text of `entry` (empty for the tests of modules) with its own
+// `main` renamed at the same length, so every line and column stays, then a `main` that runs the tests
+// whose numbers its argument lists. A line that starts with byte 30 opens a test in the output and one
+// that starts with byte 29 closes it.
+fn source_test_program(entry: &[u8], tests: &[SourceTest]) -> []u8 {
+    mut out := []u8();
+    mut uses := [][]u8();
+    if entry.len() != 0 {
+        toks := lexer::tokenize(entry);
+        mut at := 0;
+        for i in toks.len() {
+            if (i != 0) && lexer::token_text_is(entry, &toks[i], "main") && lexer::token_text_is(entry, &toks[i - 1], "fn") {
+                push_bytes(&mut out, entry[at..toks[i].start]);
+                push_bytes(&mut out, "m_in");
+                at = toks[i].end;
+            }
+        }
+        push_bytes(&mut out, entry[at..]);
+        out.push(10);
+    }
+    for i in tests.len() {
+        module := &tests[i].module;
+        if module.len() == 0 {
+            continue;
+        }
+        mut known := false;
+        for u in uses.len() {
+            known = known || eq(uses[u], module);
+        }
+        if !known {
+            uses.push(module.clone());
+            push_bytes(&mut out, "use ");
+            push_bytes(&mut out, module);
+            push_bytes(&mut out, ";\n");
+        }
+    }
+    push_bytes(&mut out, "fn main(grail_tests: &[u8]) {\n    mut n := 0u64;\n    for i in grail_tests.len() {\n");
+    push_bytes(&mut out, "        if grail_tests[i] != 44 {\n            n = n * 10 + (grail_tests[i] - 48).u64();\n            continue;\n        }\n");
+    push_bytes(&mut out, "        println(f\"\\n\\x1e{n}\");\n");
+    for i in tests.len() {
+        push_bytes(&mut out, "        if n == ");
+        push_bytes(&mut out, decimal(i));
+        push_bytes(&mut out, " { ");
+        if tests[i].module.len() != 0 {
+            push_bytes(&mut out, tests[i].module);
+            push_bytes(&mut out, "::");
+        }
+        push_bytes(&mut out, tests[i].name);
+        push_bytes(&mut out, "(); }\n");
+    }
+    push_bytes(&mut out, "        println(f\"\\n\\x1d{n}\");\n        n = 0;\n    }\n}\n");
+    return out;
+}
+$copy struct TestCounts {
+    passed: u64,
+    failed: u64,
+    skipped: u64
+}
+fn source_test_report(o: &TestOptions, id: &[u8], evidence: &[u8], status: u64, log: &[u8], counts: &mut TestCounts) {
+    passed := ends(evidence, ":passed");
+    skipped := starts(evidence, "skipped");
+    if passed {
+        counts.passed += 1;
+    } else if skipped {
+        counts.skipped += 1;
+    } else {
+        counts.failed += 1;
+    }
+    if o.json {
+        test_event(id, evidence, status, log);
+        return;
+    }
+    host::print("test ");
+    host::print(id);
+    if passed {
+        say(" ... ok");
+    } else if skipped {
+        say(" ... skipped (fail-fast)");
+    } else {
+        say(" ... FAILED");
+        test_failure(id, status, log, "");
+    }
+}
+// Builds `tests` as one program and runs them all. A test that stops the program is one failure: the
+// program is started again with the tests after it.
+fn run_source_tests(o: &TestOptions, entry: &[u8], tests: &[SourceTest], base: &[u8], counts: &mut TestCounts) {
+    log := cat(base, ".log");
+    mut th := home();
+    for r in o.roots.len() {
+        th.roots.push(item(&o.roots, r));
+    }
+    mut modules := [][]u8();
+    mut rules := []u8();
+    mut planned := true;
+    if pkg::has_manifest() {
+        p := pkg::plan_for(o.package, 1);
+        rules = p.rules.clone();
+        planned = p.name.len() != 0;
+        for i in p.modules.len() {
+            modules.push(item(&p.modules, i));
+        }
+    }
+    for i in tests.len() {
+        add_file_dir_root(&mut th.roots, tests[i].file);
+    }
+    text := source_test_program(if entry.len() != 0 { read_if_present(entry) } else { []u8() }, tests);
+    th.test_entry = cat(base, ".grl");
+    host::write_file(th.test_entry, text);
+    source := if entry.len() != 0 { copy(entry) } else { th.test_entry.clone() };
+    out := cat(base, ".bin");
+    mut built := 1u64;
+    if planned && (o.check == 0) {
+        built = compile(h: &th, entry: source[..], rules: rules[..], modules: &modules, output: out[..], target: o.target[..], flags: test_bits(&o, false));
+    } else if planned {
+        built = 0;
+    }
+    if built != 0 {
+        // The compiler has already said why.
+        for i in tests.len() {
+            source_test_report(&o, source_test_id(&tests[i]), "build-failed", built, "", &mut counts);
+        }
+        return;
+    }
+    mut next := 0;
+    while next < tests.len() {
+        if (counts.failed != 0) && (o.fail_fast != 0) {
+            source_test_report(&o, source_test_id(&tests[next]), "skipped:fail-fast", 256, "", &mut counts);
+            next += 1;
+            continue;
+        }
+        mut list := []u8();
+        for i in next..tests.len() {
+            push_bytes(&mut list, decimal(i));
+            list.push(44);
+        }
+        mut argv := [][]u8();
+        if o.check != 0 {
+            argv.push(host::exe_path());
+            argv.push(copy("test"));
+            argv.push(copy("--interpret"));
+            argv.push(source.clone());
+            argv.push(th.test_entry.clone());
+            argv.push(list);
+            flags := test_build_flags(&o);
+            for i in flags.len() {
+                argv.push(item(&flags, i));
+            }
+        } else {
+            argv.push(if is_abs_path(out) { copy(out) } else { path_join(".", out) });
+            argv.push(list);
+        }
+        fd := host::open(log, 1);
+        pid := host::spawn(argv, test_environment(&o), fd, fd);
+        host::close(fd);
+        mut status := 256u64;
+        if pid <= 9223372036854775807 {
+            word := host::wait(pid);
+            if word <= 65535 {
+                status = if word % 128 != 0 { 128 + word % 128 } else { word / 256 };
+            }
+        }
+        // What each test printed, and the one that was running when the program stopped.
+        rows := lines(read_if_present(log));
+        mut said := []u8();
+        mut open := tests.len();
+        for i in rows.len() {
+            row := &rows[i];
+            if (row.len() != 0) && (row[0] == 30) {
+                open = next;
+                said = []u8();
+            } else if (row.len() != 0) && (row[0] == 29) && (open == next) {
+                source_test_report(&o, source_test_id(&tests[next]), "executed:passed", 0, source_test_log(base, said), &mut counts);
+                next += 1;
+                open = tests.len();
+            } else {
+                push_bytes(&mut said, row);
+                said.push(10);
+            }
+        }
+        if next < tests.len() {
+            if status == 0 {
+                push_bytes(&mut said, "the test ended the program before it returned\n");
+            }
+            source_test_report(&o, source_test_id(&tests[next]), "executed:failed", status, source_test_log(base, said), &mut counts);
+            next += 1;
+        }
+    }
+}
+// The child `run_source_tests` starts under `--check`.
+fn interpret_source_tests(o: &TestOptions) -> u64 {
+    mut th := home();
+    for r in o.roots.len() {
+        th.roots.push(item(&o.roots, r));
+    }
+    mut modules := [][]u8();
+    mut rules := []u8();
+    if pkg::has_manifest() {
+        p := pkg::plan_for(o.package, 1);
+        rules = p.rules.clone();
+        for i in p.modules.len() {
+            modules.push(item(&p.modules, i));
+        }
+    }
+    entry := item(&o.interpret, 0);
+    add_file_dir_root(&mut th.roots, entry);
+    th.test_entry = item(&o.interpret, 1);
+    list := [][]u8[item(&o.interpret, 2)];
+    return interpret_program(&th, entry, &modules, rules[..], o.target[..], test_bits(&o, false), &list);
+}
+// The selected `$test fn`s: the package's modules share one program. A file without a `module` line
+// cannot be imported, so the tests of each such file are a program with that file as its entry.
+fn run_picked(o: &TestOptions, picked: []SourceTest, dir: &[u8], counts: &mut TestCounts) {
+    mut entries := [][]u8();
+    mut groups := [][]SourceTest();
+    mut shared := []SourceTest();
+    for t in picked {
+        if t.module.len() != 0 {
+            shared.push(t);
+            continue;
+        }
+        mut at := 0;
+        while (at < entries.len()) && !eq(entries[at], t.file) {
+            at += 1;
+        }
+        if at == entries.len() {
+            entries.push(copy(t.file));
+            groups.push([]SourceTest());
+        }
+        groups[at].push(t);
+    }
+    if shared.len() != 0 {
+        entries.push([]u8());
+        groups.push(shared);
+    }
+    for i in groups.len() {
+        run_source_tests(&o, entries[i], &groups[i], path_join(dir, cat("tests-", decimal(i))), &mut counts);
+    }
+}
+fn source_test_log(base: &[u8], said: &[u8]) -> []u8 {
+    path := cat(base, ".out");
+    // The line break before a closing mark is the generated program's, not the test's.
+    mut n := said.len();
+    if (n > 1) && (said[n - 1] == 10) && (said[n - 2] == 10) {
+        n -= 1;
+    } else if (n == 1) && (said[0] == 10) {
+        n = 0;
+    }
+    host::write_file(path, said[..n]);
+    return path;
+}
+// This process's environment without inherited schedule settings, plus the ones the flags ask for.
+fn test_environment(o: &TestOptions) -> [][]u8 {
+    mut environment := [][]u8();
+    inherited := host::environment();
+    for i in inherited.len() {
+        if !starts(inherited[i], "GRAIL_TEST_SCHED_") {
+            environment.push(item(&inherited, i));
+        }
+    }
+    if o.schedule.len() != 0 {
+        environment.push(cat("GRAIL_TEST_SCHED_SEED=", o.schedule));
+        if o.steps.len() != 0 { environment.push(cat("GRAIL_TEST_SCHED_STEPS=", o.steps)); }
+        if o.trace.len() != 0 { environment.push(cat("GRAIL_TEST_SCHED_TRACE=", o.trace)); }
+        if o.replay.len() != 0 { environment.push(cat("GRAIL_TEST_SCHED_REPLAY=", o.replay)); }
+    }
+    return environment;
+}
 fn test_run_here(h: &Home, o: &TestOptions, file: &[u8]) -> TestResult {
     // In a project, a test sees the root's modules and every dependency's - its dev-dependencies
     // too, which no other build sees (docs/packages.md): the plan grail.lock already resolved.
@@ -11067,7 +11400,7 @@ fn test_run_here(h: &Home, o: &TestOptions, file: &[u8]) -> TestResult {
             modules.push(item(&p.modules, i));
         }
     }
-    mut th := Home {
+    mut th := Home { test_entry: []u8(),
         runtime: h.runtime.clone(),
         std: h.std.clone(),
         roots: [][]u8(),
@@ -11078,11 +11411,11 @@ fn test_run_here(h: &Home, o: &TestOptions, file: &[u8]) -> TestResult {
     add_file_dir_root(&mut th.roots, file);
     if o.check != 0 {
         // A checked run is an execution too: the interpreter runs the test's program to its exit.
-        status := interpret_program(&th, file, &modules, rules[..], o.target[..], test_bits(&o), &[][]u8());
+        status := interpret_program(&th, file, &modules, rules[..], o.target[..], test_bits(&o, true), &[][]u8());
         return TestResult { status: status, executed: status != 98 };
     }
     out := cat(o.slot, ".bin");
-    status := compile(h: &th, entry: file[..], rules: rules[..], modules: &modules, output: out[..], target: o.target[..], flags: test_bits(&o));
+    status := compile(h: &th, entry: file[..], rules: rules[..], modules: &modules, output: out[..], target: o.target[..], flags: test_bits(&o, true));
     if status != 0 {
         return TestResult { status: status, executed: false };
     }
@@ -11092,19 +11425,7 @@ fn test_run_here(h: &Home, o: &TestOptions, file: &[u8]) -> TestResult {
     } else {
         one.push(path_join(".", out));
     }
-    mut environment := [][]u8();
-    inherited := host::environment();
-    for i in inherited.len() {
-        if !starts(inherited[i], "GRAIL_TEST_SCHED_") {
-            environment.push(item(&inherited, i));
-        }
-    }
-    if o.schedule.len() != 0 {
-        environment.push(cat("GRAIL_TEST_SCHED_SEED=", o.schedule));
-        if o.steps.len() != 0 { environment.push(cat("GRAIL_TEST_SCHED_STEPS=", o.steps)); }
-        if o.trace.len() != 0 { environment.push(cat("GRAIL_TEST_SCHED_TRACE=", o.trace)); }
-        if o.replay.len() != 0 { environment.push(cat("GRAIL_TEST_SCHED_REPLAY=", o.replay)); }
-    }
+    environment := test_environment(&o);
     return TestResult { status: host::command_with(one, environment), executed: true };
 }
 fn test_one_mode(o: &TestOptions) -> u64 {
@@ -11165,6 +11486,9 @@ fn test_command(args: &[[]u8]) -> u64 {
     if o.one.len() != 0 {
         return test_one_mode(&o);
     }
+    if o.interpret.len() != 0 {
+        return interpret_source_tests(&o);
+    }
     if o.update != 0 {
         say("grail test: --update rewrites expectations in the regression corpus (tests/native-cases.json)");
         say("            a project test asserts inside its own program, so there is nothing to update here");
@@ -11185,6 +11509,11 @@ fn test_command(args: &[[]u8]) -> u64 {
             mem := &ws.members[mi];
             mut mfiles := [][]u8();
             collect(path_join(mem.dir, "tests"), &mut mfiles);
+            mut beside := []SourceTest();
+            source_tests_in(path_join(mem.dir, "src"), &mut beside);
+            if beside.len() != 0 {
+                mfiles.push(copy(beside[0].file));
+            }
             if mfiles.len() == 0 {
                 continue;
             }
@@ -11239,6 +11568,10 @@ fn test_command(args: &[[]u8]) -> u64 {
     } else {
         collect(path_join(root, "tests"), &mut files);
     }
+    mut beside := []SourceTest();
+    if o.paths.len() == 0 {
+        source_tests_in(path_join(root, "src"), &mut beside);
+    }
     // Freeze a sorted, deduplicated plan. Keep .. components (which can cross symlinks).
     mut order := []u64();
     for i in files.len() {
@@ -11246,7 +11579,12 @@ fn test_command(args: &[[]u8]) -> u64 {
             files[i] = tail_from(files[i], 2);
         }
         if !contains(files[i], o.filter) {
-            continue;
+            // The filter also names `$test fn`s, so a file that has some is read before it is dropped.
+            mut some := []SourceTest();
+            source_tests(files[i], &mut some);
+            if some.len() == 0 {
+                continue;
+            }
         }
         mut j := order.len();
         order.push(i);
@@ -11262,8 +11600,30 @@ fn test_command(args: &[[]u8]) -> u64 {
         if (i != 0) && eq(files[order[i]], files[order[i - 1]]) {
             continue;
         }
+        // A file with `$test fn`s is not a program of its own.
+        before := beside.len();
+        source_tests(files[order[i]], &mut beside);
+        if beside.len() != before {
+            continue;
+        }
         if (o.shard_count == 0) || (pos % o.shard_count == o.shard_index - 1) {
             selected.push(item(&files, order[i]));
+        }
+        pos += 1;
+    }
+    mut tests := []SourceTest();
+    while Some(t) := beside.pop() {
+        tests.push(t);
+    }
+    tests.reverse();
+    mut picked := []SourceTest();
+    for t in tests {
+        id := source_test_id(&t);
+        if !contains(id, o.filter) {
+            continue;
+        }
+        if (o.shard_count == 0) || (pos % o.shard_count == o.shard_index - 1) {
+            picked.push(t);
         }
         pos += 1;
     }
@@ -11271,19 +11631,22 @@ fn test_command(args: &[[]u8]) -> u64 {
         for i in selected.len() {
             say(item(&selected, i));
         }
+        for i in picked.len() {
+            say(source_test_id(&picked[i]));
+        }
         mut line := copy("");
-        push_bytes(&mut line, decimal(selected.len()));
+        push_bytes(&mut line, decimal(selected.len() + picked.len()));
         push_bytes(&mut line, " tests selected");
         say(line);
         return 0;
     }
-    if selected.len() == 0 {
-        say("grail test: no tests found (put programs in tests/)");
+    if selected.len() + picked.len() == 0 {
+        say("grail test: no tests found (write a `$test fn`, or put programs in tests/)");
         return 1;
     }
     tdir := path_join(pkg::target_root(), "target");
     host::mkdir(tdir);
-    if ((o.trace.len() != 0) || (o.replay.len() != 0)) && (selected.len() != 1) {
+    if ((o.trace.len() != 0) || (o.replay.len() != 0)) && (selected.len() + picked.len() != 1) {
         say("grail test: schedule trace and replay require exactly one case");
         return 1;
     }
@@ -11295,7 +11658,23 @@ fn test_command(args: &[[]u8]) -> u64 {
         say("error[E6101]: test work paths are not unique");
         return 1;
     }
-    status := run_plan(&o, &selected, dir);
+    if o.json {
+        test_start(&o, dir, selected.len() + picked.len());
+    }
+    mut counts := TestCounts { passed: 0, failed: 0, skipped: 0 };
+    mut status := 0u64;
+    if selected.len() != 0 {
+        status = run_plan(&o, &selected, dir, &mut counts);
+    }
+    if status <= 1 {
+        run_picked(&o, picked, dir, &mut counts);
+        if o.json {
+            test_terminal(counts.passed, counts.failed, counts.skipped);
+        } else {
+            test_summary(counts.passed, counts.failed, counts.skipped);
+        }
+        status = (counts.failed != 0).u64();
+    }
     entries := host::list_dir(dir);
     for i in entries.len() {
         host::remove(path_join(dir, entries[i]), 0);
@@ -11354,16 +11733,13 @@ fn test_terminal(passed: u64, failed: u64, skipped: u64) {
     push_bytes(&mut line, decimal(skipped));
     say2(line, "}");
 }
-fn run_plan(o: &TestOptions, selected: &[[]u8], dir: &[u8]) -> u64 {
+fn run_plan(o: &TestOptions, selected: &[[]u8], dir: &[u8], counts: &mut TestCounts) -> u64 {
     for i in selected.len() {
         fd := host::open(cat(test_slot(dir, i), ".log"), 3);
         if (fd > 9223372036854775807) || (host::close(fd) != 0) {
             say("error[E6101]: test work paths are not unique");
-            return 1;
+            return 2;
         }
-    }
-    if o.json {
-        test_start(&o, dir, selected.len());
     }
     flags := test_build_flags(&o);
     exe := host::exe_path();
@@ -11478,11 +11854,7 @@ fn run_plan(o: &TestOptions, selected: &[[]u8], dir: &[u8]) -> u64 {
             }
         }
     }
-    if o.json {
-        test_terminal(passed, failed, skipped);
-    } else {
-        test_summary(passed, failed, skipped);
-    }
+    counts.* = TestCounts { passed, failed, skipped };
     return (failed != 0).u64();
 }
 fn fmt_command(args: &[[]u8]) -> u64 {
@@ -13150,7 +13522,7 @@ fn edit_stage(files: &[EditFile], dir: &[u8], file: &[u8], text: &[u8]) -> bool 
 }
 // One check of a staged copy: interfaces under `dir/interfaces`, diagnostics as JSON records.
 fn edit_check(h: &Home, o: &Options, dir: &[u8]) -> u64 {
-    mut staged := Home { runtime: h.runtime.clone(), std: h.std.clone(), roots: [][]u8() };
+    mut staged := Home { test_entry: []u8(), runtime: h.runtime.clone(), std: h.std.clone(), roots: [][]u8() };
     for r in h.roots.len() {
         staged.roots.push(edit_staged(item(&h.roots, r), dir));
     }
