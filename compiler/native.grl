@@ -1551,6 +1551,7 @@ struct C {
     // `--target android-x86_64`: bionic refuses the initial-exec TLS an x86-64 library uses
     // elsewhere (see android_tls).
     android_x64: u64,
+    android: u64,
     // `--target ios-aarch64` (1) and `ios-simulator-aarch64` (2): macOS code with iOS's load command.
     ios: u64,
     lib_mode: u64,
@@ -39710,6 +39711,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         no_entry: s.no_entry,
         pic: s.pic,
         android_x64: s.android_x64,
+        android: s.android,
         ios: s.ios,
         lib_mode: s.lib_mode,
         c_exports: copy_names(&s.c_exports),
@@ -41319,7 +41321,8 @@ fn func(c: &mut C, pass: u64, public: u64) {
     export_symbol := c.pending_symbol.clone();
     // A library publishes only its explicit versioned list; an executable keeps every callback
     // visible to its own loader (dlsym of a callback in the main program).
-    publish := c.pending_publish || (c.lib_mode == 0);
+    // `--pic` alone is a library's module other than its root.
+    publish := c.pending_publish || ((c.lib_mode == 0) && (c.pic == 0));
     if c.current_impl != 0 {
         m = private_module(".impl_", c.current_impl);
     }
@@ -42070,6 +42073,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
             o(&mut c, ".globl ");
             o(&mut c, export_symbol);
             c.out.push(10);
+            hide_callback(&mut c, export_symbol, publish);
         }
         o(&mut c, export_symbol);
         o(&mut c, ":\npushq %rdi\npushq %rsi\nsubq $168,%rsp\n");
@@ -42116,6 +42120,9 @@ fn func(c: &mut C, pass: u64, public: u64) {
             o(&mut c, ".globl ");
             export_name(&mut c, m, name, export_symbol, export);
             c.out.push(10);
+            if export == 2 {
+                hide_callback(&mut c, export_symbol, publish);
+            }
         }
     }
     c.caddr = []u64();
@@ -45401,15 +45408,18 @@ fn value_param_value(c: &mut C, i: u64) -> CVal {
     }
     return ct_val(value, 0);
 }
-// The tags `target.os` and `target.arch` compare against.
+// The tags `target.os`, `target.arch` and `target.env` compare against.
 fn ct_tag(c: &mut C, name: &[u8]) -> u64 {
     if same(name, "linux") { return 1; }
     if same(name, "windows") { return 2; }
     if same(name, "macos") { return 3; }
+    if same(name, "host") { return 21; }
+    if same(name, "android") { return 22; }
+    if same(name, "ios") { return 23; }
     if same(name, "x86_64") { return 11; }
     if same(name, "aarch64") { return 12; }
     if same(name, "riscv64") { return 13; }
-    fail(&mut c, "unknown target tag: expected .linux, .windows, .macos, .x86_64, .aarch64 or .riscv64");
+    fail(&mut c, "unknown target tag: expected .linux, .windows, .macos, .x86_64, .aarch64, .riscv64, .host, .android or .ios");
     return 0;
 }
 fn ct_bool(c: &mut C, v: CVal, what: &[u8]) -> u64 {
@@ -46201,6 +46211,11 @@ fn ct_operand(c: &mut C) -> CVal {
                     a = 13;
                 }
                 return ct_val(a, ct_tag_ty());
+            }
+            if same(field, "env") {
+                // Android is `.linux` and iOS `.macos` to `target.os`: the kernel and the system
+                // calls are theirs. This is what an app must do differently.
+                return ct_val(if c.android != 0 { 22 } else if c.ios != 0 { 23 } else { 21 }, ct_tag_ty());
             }
             if same(field, "pointer_bits") {
                 return ct_val(64, 0);
@@ -105800,6 +105815,15 @@ fn drop_step_symbol(name: []u8) -> []u8 {
     }
     return out;
 }
+// A library's callback that is not in its export list still has an address to pass to C, reached
+// without a GOT entry.
+fn hide_callback(c: &mut C, symbol: &[u8], publish: bool) {
+    if (c.pic != 0) && (c.plat == 0) && !publish {
+        o(&mut c, ".hidden ");
+        o(&mut c, symbol);
+        c.out.push(10);
+    }
+}
 // Attach the user hook's receiver, not the enclosing holder's type: an
 // outer record may only call a destructor through one of its fields.
 fn drop_hook_call(c: &mut C, hook: &[u8], ty: u64) {
@@ -115241,6 +115265,7 @@ pub fn run_compiler() -> u64 {
         no_entry: 0,
         pic: 0,
         android_x64: 0,
+        android: 0,
         ios: 0,
         lib_mode: 0,
         c_exports: [][]u8(),
@@ -115912,9 +115937,11 @@ pub fn run_compiler() -> u64 {
             if same(target, "x86_64") || same(target, "android-x86_64") {
                 c.target = 0;
                 c.android_x64 = same(target, "android-x86_64").u64();
+                c.android = c.android_x64;
             } else {
                 if same(target, "aarch64") || same(target, "android-aarch64") {
                     c.target = 1;
+                    c.android = same(target, "android-aarch64").u64();
                 } else {
                     if same(target, "riscv64") {
                         c.target = 2;
@@ -116548,6 +116575,12 @@ pub fn run_compiler() -> u64 {
         } else {
             o(&mut c, "tpget\nmovq %rax,rt_state+184(%rip)\n");
         }
+        if c.target == 0 {
+            o(&mut c, ".weak environ\nmovq environ@GOTPCREL(%rip),%rax\n");
+        } else {
+            o(&mut c, ".weak environ\ngotaddr environ\n");
+        }
+        o(&mut c, "movq %rax,rt_state+2728(%rip)\n");
         o(&mut c, "cmpq $0,rt_state+184(%rip)\n");
         jump(&mut c, "je", init_done);
         if c.target == 0 {

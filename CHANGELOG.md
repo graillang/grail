@@ -2,7 +2,10 @@
 
 - Gate 5 trial-9 doc fixes: `docs/ffi.md` worked example of `&[u8]` binding a C `(const uint8_t *, size_t)` function (two argument words) and when to use `CPtr`/`cptr()`+`len()`; `book/chapters/host-io.md` recoverable `fs::read(args[1].bytes()) ?? return error(...)` example; `generics.md` + `deliberate-limits.md` §16 record that a generic type's own function does not infer its arguments from later use (E0021); cheat sheet notes `.ignore()` on ordinary results and that an early length check discharges the byte-order helpers' `requires`.
 - Gate 5 trial-8 fixes: `grail fmt` keeps a long `if` expression's condition on its header line and lays out both branches (and `else if` chains) as blocks instead of splitting at `>=`; `grail fmt --check` prints an aligned hunk (`-` original lines, `+` formatted lines, `first difference at line N`); `cannot infer function type argument` is now `error[E0021]` with the caret on the call and help `give the type's own arguments on the type: `Node<K>::leaf(...)``; docs: bindgen `CPtr`/`CMutPtr` note.
-- `--target android-aarch64 --staticlib` builds a Grail library for an Android app's native build
+- Fix: a library reads its host's environment (`host::env`, `process::var`, the scheduler's settings); it
+  dereferenced a null table.
+- Fix: a private `extern "C" fn` in a module other than a library's root was exported from the library.
+- `target.env` in compile-time conditions: `.android`, `.ios` or `.host`.
 - `--target ios-aarch64` and `ios-simulator-aarch64` with `--staticlib` build a Grail library for an
   iOS app (development code generation; `--release` is refused). Threads the app created are given a
   runtime record on first entry and lose it when they end.
