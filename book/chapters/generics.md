@@ -30,6 +30,11 @@ explicitly as `identity<u64>(42)`; a generic type's own function takes its type 
 type: `BTree<u64, string>::new()`. A type argument that no argument fixes comes from the type the
 call is expected to have: `m: [u64: u64] = hashmap::with_seed(5, 6);` makes both `u64`. But the body must remain valid for an unknown affine `T`:
 
+Inference for a generic type's own function does not look ahead at how the binding is used later:
+`mut right := Node::empty();` with `Node<K, V>` cannot infer `K` and `V` from a later `right.get(k)`
+and reports `error[E0021]: cannot infer function type argument` — write `Node<K, V>::empty()` (or
+`Node<u64, string>::empty()`).
+
 {{example:affine-generic}}
 
 Even specializing this function to `u64` does not make duplicating an unbounded `T` valid. When a

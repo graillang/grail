@@ -68,6 +68,23 @@ instead, with the Grail side re-slicing.
 Anything else — `string`, any other reference shape, plain (non-`$c`) structs, closures —
 is rejected with a diagnostic. The remaining gaps are listed under Limits.
 
+A `&[u8]` parameter passes the buffer as **two C argument words**: the data pointer first, then
+the length (`size_t`). So one `&[u8]` parameter binds a C function that takes `(const uint8_t *, size_t)`:
+
+```grail
+extern "C" lib "mini" fn mini_crc32(data: &[u8]) -> u32;
+
+// binds: uint32_t mini_crc32(const uint8_t *data, size_t data_len);
+fn crc(payload: &[u8]) -> u32 {
+    mini_crc32(payload)
+}
+```
+
+`&mut [u8]` works the same way for an output buffer (`uint8_t *out, size_t out_len`). A C function
+with only a pointer parameter (no length) takes `CPtr`/`CMutPtr`, and one with separate pointer and
+length parameters written out takes `CPtr` and a `u64` (pass `buf.cptr()` and `buf.len()`), which is
+the shape `grail bindgen` emits.
+
 ### Bare data pointers
 
 Many C APIs take a buffer as a lone pointer, with its size implied or passed elsewhere (keys,

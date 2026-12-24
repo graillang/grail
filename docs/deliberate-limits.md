@@ -120,3 +120,6 @@ Recorded explicitly in `docs/design/blood-dialectic/joint-decision.md` so future
 
 ### 15. Frame slots Are Not Reused Across Scopes
 Each temporary and binding in a function has its own stack slot, and a large value returned by value gets both a return slot and the destination binding's slot. Disjoint blocks in one function therefore do not share storage, so a function that calls a constructor returning a big value (for example a 132 KB record) sixty separate times allocates about 16 MB of frame and is refused as over the 8 MiB task stack (the `flow::new` path in Mothership). Until slot reuse is implemented, keep such records in a vector or static, or create them through a helper function so each call's frame is released on return. (`grail` still reports the frame size and points at the largest array, so the refusal is clear.)
+
+### 16. Generic Type-Argument Inference Is Not Look-Ahead
+A call to a generic type's own function (`Node::empty()` inside `impl<K, V> Node<K, V>`) must fix its type arguments at the call site from arguments, the expected type, or explicit `Node<K, V>::empty()` syntax; inference does not look ahead to how the binding is used on later lines. `error[E0021]` names the fix.

@@ -39,6 +39,27 @@ or `W: io::Write` can read and write files without duplicating buffer loops:
 
 {{example:file-chunks}}
 
+A small recoverable read, including a path from the command line (a `string` argument's bytes are
+the `&[u8]` path `fs::read` takes):
+
+```grl
+use fs;
+use env;
+
+fn main() -> !() {
+    args := env::args();
+    if args.len() < 2 {
+        return error("usage: show FILE");
+    }
+    data := fs::read(args[1].bytes()) ?? return error(f"cannot read {args[1]}");
+    println(f"{args[1]}: {data.len()} bytes");
+}
+```
+
+`fs::read` returns `fs::Error![]u8`; `?? return error(...)` prints `error: cannot read ...` to
+stderr and exits non-zero, and `fs::read_text(path) -> fs::Error!string` is the UTF-8 form.
+
+
 {{example:commands}}
 
 Commands receive an argument vector, not shell syntax. `host::command` consumes that vector and

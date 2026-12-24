@@ -55,3 +55,7 @@ is checked to agree.
 | `macro_rules!` | `@if`, `@for`, `@f(...)` calls | Compile-time code is ordinary Grail. |
 
 `grail fmt` lays code out at a 100-column limit (docs/style.md) and rewrites overlong lines on the next run (a long string or f-string literal is never split, so a line holding one may stay over 100 columns); `grail fmt --check` prints the first differing lines.
+
+`.ignore()` discards any must-handle result (`E!T`, `!T`, a task result) by name when the failure is deliberately not handled (`fs::remove_file(tmp).ignore();`); it is not only for tasks.
+
+An early length check satisfies the byte-order helpers' `requires`: `if data.len() < 4 { return None; }` lets `data.load_u32_le(at)` be proved in a `$no_panic` function.
