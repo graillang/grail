@@ -31,7 +31,7 @@ a distinct nominal struct with private fields, so wrong-domain calls (such as
 | `root.open_write(path)` | `Error!DirWrite` | `root`, `subdir`, `write_file`, `mkdir`, `remove_file` |
 | `root.open(path)` | `Error!Dir` | `root`, `subdir`, `read_only`, `write_only`, and all file methods |
 | `root.process()` | `Proc` | `spawn`, `spawn_with` |
-| `root.sockets()` | `Net` | `connect`, `listen` |
+| `root.sockets()` | `Net` | `connect`, `listen`, `resolve`, `connect_host` |
 | `root.env()` | `Env` | `env_var`, `environment` |
 - `root.args()` / `root.arg(i)` (and `env.args()` / `env.arg(i)`): process command-line arguments.
 - `root.clock() -> Clock`: monotonic (`now`, `elapsed_ns`, `elapsed_ms`), wall (`unix_seconds`, `now_timestamp`), and `sleep_ms`.
@@ -57,6 +57,12 @@ without failing.
 each handle with `handle.close()`, which consumes it and returns `Error!()`. No operation
 accepts a descriptor number. A helper given `&authority::Socket` can exchange bytes on that
 connection, not open another. A listener permits accepting new connections on that port.
+
+`net.resolve(name)` answers the IPv4 addresses `name` has, asking the nameservers `/etc/resolv.conf`
+lists over TCP connections the `Net` grant itself opens (DNS over TCP); an IPv4 literal answers
+itself, and no ambient `dns::` call is made. `net.connect_host(name, port)` resolves through
+`resolve` and connects to each address in order, so a program given only a `Net` can reach a host
+by name without touching the resolver directly.
 
 ## What containment means
 

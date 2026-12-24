@@ -6,6 +6,8 @@ use fs;
 use time;
 use rand;
 use rc;
+use ip;
+use dns;
 
 // Process startup supplies the only Root to `fn main(root: authority::Root)`.
 // Keep this a single private word (the entry stub in compiler/native.grl owns its layout).
@@ -854,6 +856,204 @@ impl Net {
 
     pub fn listen(&self, port: u64) -> Error!Listener {
         Listener { fd: host_answer(host::tcp_listen(port))? }
+    }
+
+    // The IPv4 addresses `name` has, asking the nameservers `/etc/resolv.conf` lists over TCP
+    // connections this `Net` grant opens (DNS over TCP, RFC 1035 section 4.2.2). A name that is
+    // already an IPv4 literal answers itself; a name that does not exist is `Io(NotFound)`. No
+    // ambient `dns::` call is made: holding no `Net` means no lookup.
+    pub fn resolve(&self, name: &[u8]) -> Error![]ip::Ipv4 {
+        if Some(literal) := ip::Ip::parse(name) {
+            match literal {
+                .V4(v4) => {
+                    mut one := []ip::Ipv4();
+                    one.push(v4);
+                    return one;
+                },
+                .V6(_) => {
+                    return Error::Io(io::Error::NotFound);
+                }
+            }
+        }
+        servers := dns_servers();
+        if servers.len() == 0 {
+            return Error::Io(io::Error::NotFound);
+        }
+        mut last: Error = Error::Io(io::Error::NotFound);
+        mut tried: u64 = 0;
+        while tried < servers.len() {
+            server := &servers[tried];
+            tried += 1;
+            id := host::random_u64() & 0xFFFF;
+            query := match dns::encode_query(id, name, dns::TYPE_A) {
+                Some(q) => q,
+                None => {
+                    return Error::Io(io::Error::Other(0));
+                }
+            };
+            reply := match dns_ask(self, server, &query) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    last = e;
+                    continue;
+                }
+            };
+            parsed := match dns::parse_response(&reply) {
+                Ok(r) => r,
+                Err(e) => {
+                    last = dns_failure(e);
+                    continue;
+                }
+            };
+            if parsed.id != id {
+                last = Error::Io(io::Error::Other(0));
+                continue;
+            }
+            if parsed.rcode == 3 {
+                return Error::Io(io::Error::NotFound);
+            }
+            if parsed.rcode != 0 {
+                last = Error::Io(io::Error::Other(parsed.rcode));
+                continue;
+            }
+            mut out := []ip::Ipv4();
+            for addr in parsed.addresses() {
+                match addr {
+                    .V4(v4) => {
+                        out.push(v4);
+                    },
+                    .V6(_) => (),
+                }
+            }
+            if out.len() == 0 {
+                last = Error::Io(io::Error::NotFound);
+                continue;
+            }
+            return out;
+        }
+        last
+    }
+
+    // Connects to `name` on `port`, resolving the name through `resolve` and trying each address
+    // in the order the nameserver answered. A name that is an IPv4 literal connects directly.
+    pub fn connect_host(&self, name: &[u8], port: u64) -> Error!Socket {
+        hosts := self.resolve(name)?;
+        if hosts.len() == 0 {
+            return Error::Io(io::Error::NotFound);
+        }
+        mut last: Error = Error::Io(io::Error::NotFound);
+        mut i: u64 = 0;
+        while i < hosts.len() {
+            text := hosts[i].format();
+            i += 1;
+            match self.connect(text.bytes(), port) {
+                Ok(sock) => {
+                    return sock;
+                },
+                Err(e) => {
+                    last = e;
+                }
+            }
+        }
+        last
+    }
+}
+
+// The IPv4 nameservers `/etc/resolv.conf` lists, in order.
+fn dns_servers() -> []ip::Ip {
+    mut servers := []ip::Ip();
+    data := fs::read("/etc/resolv.conf") ?? []u8();
+    for line in data.lines() {
+        trimmed := line.trim();
+        if (trimmed.len() > 10) && trimmed.starts_with("nameserver") {
+            if Some(addr) := ip::Ip::parse(trimmed[10..].trim()) {
+                match addr {
+                    .V4(v4) => {
+                        servers.push(ip::Ip::V4(v4));
+                    },
+                    .V6(_) => (),
+                }
+            }
+        }
+    }
+    servers
+}
+
+// One DNS message exchange over TCP with `server`: the two-byte length prefix of RFC 1035 section
+// 4.2.2 in both directions, over a connection `net` opened. The socket is closed on every path.
+fn dns_ask(net: &Net, server: &ip::Ip, query: &[u8]) -> Error![]u8 {
+    text := server.format();
+    mut sock := match net.connect(text.bytes(), 53) {
+        Ok(s) => s,
+        Err(e) => {
+            return e;
+        }
+    };
+    mut body := []u8();
+    {
+        errdefer sock.close().ignore();
+        mut framed := []u8::with_capacity(2 + query.len());
+        framed.push((query.len() >> 8).u8());
+        framed.push((query.len() & 0xFF).u8());
+        for b in query {
+            framed.push(b);
+        }
+        mut sent: u64 = 0;
+        while sent < framed.len() {
+            n := match sock.write(&framed[sent..]) {
+                Ok(k) => k,
+                Err(e) => {
+                    return e;
+                }
+            };
+            if n == 0 {
+                return Error::Io(io::Error::Other(0));
+            }
+            sent += n;
+        }
+        head := socket_read_exact(&sock, 2)?;
+        length := (head[0].u64() << 8) | head[1].u64();
+        if length == 0 {
+            return Error::Io(io::Error::Other(0));
+        }
+        body = socket_read_exact(&sock, length)?;
+    }
+    closed := sock.close();
+    match closed {
+        Ok(_) => (),
+        Err(e) => {
+            return e;
+        }
+    }
+    body
+}
+
+// `count` bytes from `sock`, however the peer splits them; a read of 0 ends the connection early.
+fn socket_read_exact(sock: &Socket, count: u64) -> Error![]u8 {
+    mut out := []u8::with_capacity(count);
+    while out.len() < count {
+        chunk := sock.read(count - out.len())?;
+        if chunk.len() == 0 {
+            return Error::Io(io::Error::Other(0));
+        }
+        for b in chunk {
+            out.push(b);
+        }
+    }
+    out
+}
+
+// A DNS failure as this module's error: a missing name or no nameserver is `NotFound`, the
+// classes keep their kind in `Io(Other(rcode))` where no `io::Error` variant fits.
+fn dns_failure(e: dns::Error) -> Error {
+    match e {
+        .NxDomain => Error::Io(io::Error::NotFound),
+        .NoNameServer => Error::Io(io::Error::NotFound),
+        .NoAddress => Error::Io(io::Error::NotFound),
+        .Timeout => Error::Io(io::Error::TimedOut),
+        .Cancelled => Error::Io(io::Error::Cancelled),
+        .ServerFailure(code) => Error::Io(io::Error::Other(code)),
+        _ => Error::Io(io::Error::Other(0)),
     }
 }
 

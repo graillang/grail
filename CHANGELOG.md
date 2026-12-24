@@ -1,5 +1,6 @@
 ## Unreleased
 
+- `authority::Net::resolve(name)` (IPv4 addresses via DNS over TCP connections the `Net` grant opens) and `Net::connect_host(name, port)` route host-name lookup through the authority grant; no ambient `dns::` call is made.
 - `lib/tls.grl` is generic over its byte transport: `TlsStream<t, T: io::Read + io::Write>` borrows `T`, `TlsClient::connect_over(&mut io, server_name)` starts TLS over any `io::Read + io::Write` (a `socket::Stream` or an in-memory one), `tls::dial(address, port)` opens the TCP socket (`TlsClient::connect` and `TlsStream::fd` were removed), and `close` releases the TLS session while the caller closes the transport.
 - `socket::Stream` implements `io::Read` and `io::Write` (blocking waits; `Cancelled`/`TimedOut` preserved), so it is a transport for generic I/O and TLS code.
 - `authority::Stdio::captured(input)` (in-memory stdin and captured stdout/stderr) and `authority::Env::captured(entries, args)` (in-memory `NAME=VALUE` environment and command line) join the deterministic test fakes; they keep every grant signature and work inside `$no_host` code.
