@@ -7,7 +7,7 @@ name is a *package*: a directory with a `grail.toml` manifest, a version, and mo
 [package]
 name = "demo"
 version = "0.1.0"
-grl-version = ">=0.1, <0.2"
+grl-version = ">=0.9, <0.10"
 
 [dependencies]
 logging = "1.2"
@@ -18,8 +18,9 @@ marks = { git = "https://example/marks.git", tag = "v2.0.0" }
 testkit = "0.4"
 ```
 
-`grail new` writes the `[package]` table for you. `grail add` writes the rest: it resolves the
-dependency, fetches it, and records both in `grail.lock`.
+`grail new` writes the `[package]` table for you (without the optional `grl-version` line).
+`grail add` writes the rest: it resolves the dependency, fetches it, and records both in
+`grail.lock`.
 
 ```sh
 grail add logging          # a registry package, at the highest version that fits "^1.2.0"
@@ -61,9 +62,11 @@ core = "=1.3.0"
 ## The lockfile
 
 `grail.lock` records the exact version of every package, where it came from (a registry entry, a
-directory, or a git commit), the checksum of the bytes that will be compiled, and the resolved
-edges between packages. It is written by `grail update` and by `grail add`, and it is the same
-bytes for the same resolution on every machine — so a lockfile diff shows exactly what changed.
+directory, or a git commit), a SHA-256 digest of each package's parsed manifest inputs, the tree
+checksum of each fetched registry or git package, and the resolved edges between packages. Path
+dependencies are recorded by path, with no tree checksum: their source files stay live. It is
+written by `grail update` and by `grail add`, and it is the same bytes for the same resolution on
+every machine — so a lockfile diff shows exactly what changed.
 
 `grail build`, `check`, `run` and `test` *read* the lock. They do not resolve, and they never use
 the network. Removing a dependency, changing its path, or editing a requirement (even if the
@@ -82,8 +85,9 @@ Fetched packages live in one content-addressed store, outside any project — `$
 else `$GRAIL_HOME/cache/pkg`, else `$XDG_CACHE_HOME/grail/pkg`, else `~/.cache/grail/pkg`. Two
 checkouts share it, and deleting it costs nothing but a download.
 
-The store is verified, not trusted: every build hashes each locked package's tree and compares it
-with the lock. A tree that no longer matches is refused, not compiled.
+The store is verified, not trusted: every build hashes each fetched package's tree and compares it
+with the lock's checksum. A tree that no longer matches is refused, not compiled. Path dependencies
+are not in the store and are read live.
 
 `--offline` keeps `add`, `update` and `fetch` away from the network. It still answers everything
 the store can answer, and it says exactly what it could not:
@@ -139,11 +143,13 @@ function declaration and foreign link request in the package's sources and tests
 own error, so you see all of them at once:
 
 ```
-[]error[E6134]: an `unsafe` block in package `parser`, which forbids unsafe code
+error[E6134]: an `unsafe` block in package `parser`, which forbids unsafe code
   --> src/main.grl:13:10
    |
 13 |     x := unsafe { raw() };
    |          ^^^^^^
+   |
+   = help: the package's grail.toml sets `unsafe = "forbid"`: remove it, or move it to a dependency that allows unsafe code
 ```
 
 The promise covers this package only. Its dependencies keep their own policies. A forbidding
@@ -159,8 +165,13 @@ sources and the entry file — the same explicit list `grail build` has always t
 
 Three checks happen there rather than in the compiler, because the package manager can say
 something more useful: a module name defined by two packages (it names both files), a package
-whose `grl-version` this compiler does not satisfy (it names both versions), and a package with no
-sources at all.
+whose `grl-version` this compiler does not satisfy (it names both versions), and a dependency with
+no `.grl` files under `src/` (`error: package NAME has no .grl files under src/`). The root project
+itself with no `src/main.grl` is not caught there: the compiler fails with
+`grail: cannot read input file src/main.grl`.
 
-`grail test` is the one build that sees the root's `[dev-dependencies]`. A dependency's
-dev-dependencies are never resolved: tests of a library are not part of using it.
+`grail test` is the one build that compiles the root's `[dev-dependencies]`. They are still part of
+the manifest, though: `grail update` resolves and locks them before it can write `grail.lock`, and
+every project command needs that lock, so an unresolvable dev-dependency blocks `grail build` and
+`grail check` too (`grail update` reports `error: no such directory for dependency <NAME>: PATH`).
+A dependency's dev-dependencies are never resolved: tests of a library are not part of using it.

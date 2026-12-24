@@ -130,41 +130,19 @@ data.
   the same reason: it is borrowed, never freed.
 - A `handle` is an opaque C token and still cannot be constructed: it comes from a declaration's
   out-parameter or from a record field a foreign call filled.
-- A C-layout record (`$c struct`) crosses parameters by pointer (`&R`, `&mut R`, `CPtr<R>`, or `CMutPtr<R>`).
-  A callback cannot write through a pointer it is given (there is no deref-assignment), and there is no pointer
-  arithmetic, so an array of dynamic length is a fixed-capacity record with its count checked
-  afterwards.
+- A C-layout record (`$c struct`) crosses parameters by value (`R`, whose C ABI is the address of
+  its fields), or by pointer (`&R`, `&mut R`, or the bare pointer types `CPtr`/`CMutPtr`, which take
+  no type arguments). A callback cannot write through a `CPtr`/`CMutPtr` it is given (there is no
+  dereference-assignment through those pointer types; raw `*mut T` pointers do support `p.* = v`),
+  and there is no pointer arithmetic, so an array of dynamic length is a fixed-capacity record with
+  its count checked afterwards.
 - A `CPtr` made by `cptr`/`cptr_mut` is a borrow of the record or bytes it points at. The
   borrow lasts as long as the pointer is live (in a binding, a record field or a closure), so the
   storage cannot be replaced, moved or dropped under it, and the pointer cannot be returned or kept
   past the storage's scope. The address of a temporary is refused outright. A `CPtr` that C *returns*
   is C's pointer and carries no borrow.
 
-## What this month added
-
-The FFI grew the two shapes every C API with create-info structs needs, and one fix that was a
-soundness bug.
-
-- **A pointer to a record Grail owns.** `unsafe r.cptr()` is that address as a `CPtr` and
-  `r.cptr_mut()` the same as a `CMutPtr`, so a struct that points at another struct -
-  `VkInstanceCreateInfo::pApplicationInfo`, `VkRenderPassCreateInfo::pAttachments` - is expressible
-  without laying bytes out by hand. The address is the one a record *parameter* already was, so the
-  two forms reach the same bytes; `cptr` is how a program *names* it, in a field, a binding or a
-  parameter typed `const void *`/`void *`. An embedded record's field is interior storage, so
-  `pairs.first.cptr()` is an element address and an array of structs needs no array type.
-- **Records C fills.** `p: &mut R` in a declaration is the C `R *`: the callee writes the struct in
-  place and the caller reads the typed fields afterwards. The slots start zeroed, so a field the
-  callee leaves alone reads 0 - but the binding has no value until something wrote it, which is what
-  keeps a zeroed handle from being read as one.
-- **Arrays of handles**, seeded by C through `&mut` or built by the program from handles it already
-  holds, which is how a submit or present call gets its handle array.
-- **A callback's record parameter is borrowed, not owned.** The parameter prologue used to mark every
-  parameter as an owning binding, so the epilogue ran drop glue on the address C handed over and the
-  process aborted inside the runtime's free path at exit - after `main` had printed everything and
-  returned 0. A callback's record parameter is the `const R *` the caller owns, so it is registered
-  as a borrow now and the fields stay readable under the ordinary rules.
-
-### Text at the operating-system boundary
+## Text at the operating-system boundary
 
 A Grail string is UTF-8 and Windows spells a path in UTF-16, so the platform layer converts in one
 place instead of at each call site. On Windows every file and process entry point takes UTF-8 and
@@ -210,13 +188,14 @@ record, and `grail bindgen` compares them with the C compiler's own `sizeof`/`of
 
 `__attribute__((packed))`, `__attribute__((aligned(N)))`, and `#pragma pack(1)` / `pack(push, 1)` / `pack(pop)` translate directly to `$packed $c struct` and `$align(N) $c struct`. What it refuses, it refuses by name: a bit-field, `#pragma pack(N)` with `N != 1`, `long double`,
 an anonymous union member - each with its `file:line`, because a binding that silently disagrees
-with C is worse than no binding. A file-scope variable or a function-like macro has no Grail
-spelling at all, so it is reported as a note and left out (`--strict` refuses those too).
+with C is worse than no binding. An object-like `#define` constant such as `#define G 7` becomes a
+Grail `const`; function-like macros are currently ignored with no output and no diagnostic, and are
+not mentioned in `--strict` either. A file-scope variable has no Grail spelling at all, so it is
+reported as a note and left out (`--strict` refuses it too).
 
-What still has no expression: pointer arithmetic (an array of dynamic length is a fixed-capacity
-record with its count checked afterwards). A C callback writes into the struct C hands it by taking
-and `p: &mut R` work on every ABI, Windows included. `docs/ffi.md` states each
-remaining limit with the diagnostic it produces.
+A C callback's `&mut R` parameter works on every ABI, Windows included. What still has no
+expression: pointer arithmetic (an array of dynamic length is a fixed-capacity record with its count
+checked afterwards). `docs/ffi.md` states each remaining limit with the diagnostic it produces.
 
 ## Link inputs, and per-target bindings
 

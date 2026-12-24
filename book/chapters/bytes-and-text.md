@@ -1,7 +1,8 @@
 # Bytes and text
 
 `[]u8` creates an empty owned growable byte sequence; `[]u8[10, 20, 30]` initializes one directly,
-and `[]u8[0; n]` makes `n` copies of one byte (a value above 255 stops the program).
+and `[]u8[0; n]` makes `n` copies of one byte (a value above 255 is a compile-time range error,
+E0015).
 `data.push(byte)` appends a byte, `data.pop()` takes the last byte off as an option (`data.pop().expect("reason")` when there must be one), and `data.len()` reports its
 length. Read an individual byte with `data[index]`.
 
@@ -32,8 +33,9 @@ different concepts.
 {{example:text}}
 
 `.append(...)` mutates owned storage, so `greeting` is an owned `string` declared with `mut`.
-`print` writes exactly the supplied byte buffer; `println` adds a newline. Both borrow their input
-for the call, so `greeting` remains usable afterward.
+`print` writes the supplied text to standard output; `println` adds a newline. Both take text
+(`&str` or `string`, or an f-string) and borrow their input for the call, so `greeting` remains
+usable afterward.
 
 A function that only reads text takes a `&str`, and one that reads raw bytes takes a `&[u8]`. A
 literal is already a `&str`, `&name` lends an owned `string` as one, and `b"..."` or `.bytes()` gives
@@ -73,11 +75,13 @@ view are all byte text, so `bytes.find(x)`, `text.find(x)` and `bytes[..].find(x
 
 {{example:text-methods}}
 
-Bytes become text at one checked gate. `strings::validate(bytes)` lends them back as a `&str` with
-no copy, and `bytes.decode_utf8()` turns an owned `[]u8` into a `string` that keeps the same
-storage. Either reports a `strings::Utf8Error`: `valid_up_to` bytes are text, then `error_len` bytes
-are one ill-formed sequence, or `error_len` is 0 when the input stops partway through a character
-(so a reader can wait for more). `decode` hands the bytes back with the error.
+Bytes become text through a checked gate. `strings::validate(bytes)` lends them back as a `&str`
+with no copy, reporting a `strings::Utf8Error`. `bytes.decode_utf8()` turns an owned `[]u8` into a
+`string` that keeps the same storage; its failure is `([]u8, strings::Utf8Error)`, so the bytes come
+back with the error. Both errors say where: `valid_up_to` bytes are text, then `error_len` bytes are
+one ill-formed sequence, or `error_len` is 0 when the input stops partway through a character (so a
+reader can wait for more). `bytes.to_str()` and `bytes.to_string()` validate through
+`strings::Error` (`InvalidUtf8(offset)`) instead.
 
 Methods that change text return a new value and leave the original alone. The ones that cut it -
 `trim`, `split`, `lines`, `split_whitespace` - copy nothing: they return views of the text (Rust's
@@ -102,10 +106,12 @@ f-string — `println(f"{x}")`). A plain literal whose braces spell a binding in
 braces by mistake; one whose braces name nothing (`println("{json}")`) is just text.
 
 Text sinks only ever receive text. Formatting into a `string` - an f-string, `format`, or
-`write_fmt` on a `string` - refuses a byte argument under a plain `{}`, because bytes are not text:
-choose `{b:x}` (two hex digits per byte), `{b:?}` (printable ASCII as it is, other bytes as `\xNN`),
-or `{b.to_text_lossy()}`. Byte sinks - `write_fmt` on a `[]u8`, and `println`/`print`, which write
-bytes to standard output - take the raw bytes under `{}`, and `{:x}`/`{:?}` work there too.
+`write_fmt` on a `string` - and `println`/`print`, which write text to standard output, refuse a
+byte argument under a plain `{}` (`error: bytes are not text: formatting them into text needs a
+policy`): choose `{b:x}` (two hex digits per byte), `{b:?}` (printable ASCII as it is, other bytes
+as `\xNN`), or `{b.to_text_lossy()}`. The byte sink is `write_fmt` on a `[]u8`, which takes the raw
+bytes under `{}`; `{:x}`/`{:?}` work there too. For raw bytes on a file descriptor, use
+`host::write_fd`.
 
 **Try it:** print `clean.len()` and `line.len()` to see what `trim` removed.
 
@@ -125,11 +131,14 @@ byte offset each character starts at. Both implement `iter::Iterator`, so they c
 `filter`, `take`, `count` and `collect` without allocating, like any other
 iterator: `text.chars().collect()` is the `[]char` when a vector is more convenient.
 `text.is_char_boundary(i)` answers whether an offset starts a character, and
-`text.slice_chars(lo, hi)` cuts at two of them: an offset that is not a boundary stops the
-program with a runtime error naming the call site, rather than handing back half a character.
-`out.push_char(c)` goes the other way, appending a `char`'s one
-to four bytes; `bytes.chunks(n)` and `bytes.windows(n)` iterate over the runs and the sliding windows of a
-slice of any element type, without allocating.
+`text.slice_chars(lo, hi)` cuts at two of them and returns `&[u8]` (the byte-slice method, not
+`&str`): an offset that is not a boundary stops the program with `assertion failed` in
+`lib/strings.grl` and a `called from` note naming the call site, rather than handing back half a
+character. `.to_str()` validates that byte view back to `&str`; `utf8::slice_chars(text, lo, hi)`
+(after `use utf8;`) copies the characters and returns `utf8::Error!string`, naming the offending
+offset (`NotCharBoundary`) instead of stopping. `out.push_char(c)` goes the other way, appending a
+`char`'s one to four bytes; `bytes.chunks(n)` and `bytes.windows(n)` iterate over the runs and the
+sliding windows of a slice of any element type, without allocating.
 
 Invalid input never stops a decode: it yields one U+FFFD for each **maximal subpart**, the longest
 prefix of a well-formed sequence plus the byte that broke it, which is Unicode's recommended
@@ -152,9 +161,9 @@ of a file, a socket's buffer, a piece of a packet. Handing those bytes to a func
 text still means deciding where they are checked. Grail keeps one owned text type, `string` with
 its borrowed view `&str`, and puts the checked conversion in `utf8`: `utf8::from_bytes(bytes) ->
 utf8::Error!string` copies and validates, `strings::validate(&bytes) -> strings::Utf8Error!(&str)` lends a
-checked view with no copy, and `utf8::slice_chars` checks character boundaries. `utf8::Error`
-and `strings::Utf8Error` name the first ill-formed byte offset, a non-boundary offset, or an
-unmappable ASCII case.
+checked view with no copy, and `utf8::slice_chars(text, lo, hi) -> utf8::Error!string` (after
+`use utf8;`) copies at character boundaries. `utf8::Error` and `strings::Utf8Error` name the first
+ill-formed byte offset, a non-boundary offset, or an unmappable ASCII case.
 
 Nothing downstream re-validates: a `string` or `&str` already carries the invariant, so a
 concatenation, a replacement of valid text by valid text or a character-boundary slice is valid

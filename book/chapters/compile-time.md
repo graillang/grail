@@ -29,8 +29,9 @@ runs" is `@` (`@if`, `@for`, `@f(...)`).
   (`[N]T`), structs, vectors (`[]T`), and direct compile-time calls (`const ARR: [3]u64 = make_arr();`,
   `static TABLE: []u64 = build();` or `@build()`). A `const` is substituted at each use (and may also be
   declared inside a function block); a `static` is baked once into read-only data at a single address
-  (see *Module values* in the modules chapter). Types with heap-allocated fields or runtime-only state
-  (such as `Mutex<T>`) cannot be baked as `const` or `static`.
+  (see *Module values* in the modules chapter). Vectors and plain records of bakeable values are
+  allowed. Types with non-bakeable state - `Box<T>`, maps (`[K: V]`), `Mutex<T>`, or thread handles -
+  cannot be baked as `const` or `static`.
 
 Constant expressions use literals, other constants, integer limits (`u32::MAX`), `size_of`, `align_of`, `target.os`,
 `target.arch` and `target.pointer_bits`, with the usual operators; arithmetic is checked, so an
@@ -84,10 +85,13 @@ fn show<T>(v: &T) {
 }
 ```
 
-`variants(E)` does the same over an enum's variants (`v.name`, `v.index`). `@embed("logo.png")` is
-a file's bytes, read while compiling and placed in the program as `[]u8`; the path is relative to the
-source file. The compiler hashes and snapshots the bytes once per path. A compile-time call
-and every runtime use read the same snapshot, including when body workers run in parallel.
+`@for v in variants(E) { ... }` does the same over an enum's variants (`v.name`, `v.index`); a plain
+`for v in variants(E)` is not recognised. `@embed("logo.png")` is a file's bytes, read while
+compiling and placed in the program as a `&static [u8]` view (zero-copy); the path is relative to
+the source file. `.to_vec()` makes an owned `[]u8` copy. `@embed` is available at run time only: it
+cannot be used in a `const`/`static` initialiser or a compile-time call. The compiler hashes and
+snapshots the bytes once per path, so every runtime use reads the same snapshot, including when
+body workers run in parallel.
 
 A record takes value parameters as functions do: `struct Ring<T, @N: u64>` makes `Ring<u64, 8>` and
 `Ring<u64, 16>` two types, and `fn capacity<T, @N: u64>(r: &Ring<T, N>) -> u64` reads `N` back from

@@ -1,15 +1,17 @@
 # Arguments, files and commands
 
 A `main` entry may take one readonly byte view, spelled `&[u8]`, for exactly one command-line
-argument. The manifest supplies `grail` when verifying this example.
+argument. The manifest supplies `café` when verifying this example.
 
 {{example:arguments}}
 
 The native entry shim rejects the wrong argument count with OS status 2. For variable numbers of
-arguments, use `env::args() -> []string` (`args[0]` is the executable path and CLI arguments start
-at `args[1]`) and `env::var(name: &str) -> string?`. `print` and `println` write directly to stdout
-(unbuffered); for stderr and non-zero exit status, return a typed error from `fn main() -> E!()`
-or use `authority::Root::stderr()` / `host::write_fd(2, bytes)`. More general host
+arguments, `use env;` imports the module (it is not in scope otherwise), then `env::args() ->
+[]string` (`args[0]` is the executable path and CLI arguments start at `args[1]`) and
+`env::var(name: &str) -> string?`. `print` and `println` write directly to stdout (unbuffered).
+For stderr and non-zero exit status, return a failure from `fn main() -> !()` (`main` may return
+`()`, `u64` or `!()` only; `return error("message")` prints the message to stderr and exits
+non-zero), or use `authority::Root::stderr()` / `host::write_fd(2, bytes)`. More general host
 access is explicit through `host`. File byte buffers remain owned values:
 
 {{example:files}}

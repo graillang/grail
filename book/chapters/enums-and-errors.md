@@ -26,8 +26,10 @@ like `.Left(s, n) | .Right(n, s) => ...`). `match` also works on text
 (`match cmd { "quit" | "exit" => ..., _ => ... }`), tuples (`match (a, b) { ... }`), slices
 (`match xs { [] => ..., [first, ..rest] => ... }`), and records.
 
-The same pattern grammar works uniformly in `match`, `if Pat :=`, `while Pat :=`, `Pat := expr else`,
-`for Pat in`, local `:=` bindings, and irrefutable function parameters. Any sub-pattern can nest
+The same pattern syntax is shared by `match`, `if Pat :=`, `while Pat :=`, `Pat := expr else`,
+`for Pat in`, local `:=` bindings, and function parameters; `for`, local `:=` and parameters require
+irrefutable patterns, while refutable patterns belong in `match` and the `if`/`while`/`else` forms
+(`for Some(x) in vals` is refused: `None` is not covered). Any sub-pattern can nest
 arbitrarily: `Some((a, b))`, `Some(Msg::Text(s))`, `.Click { x: 0, y }`, `Some(n) as whole`, or
 `Ok(Some(v))`. Matching runs in two phases — test every tag, literal, range, slice length, and
 guard first, and move or bind only once the whole arm commits — so a partial miss never moves an
@@ -108,8 +110,9 @@ intended as a result, write `F!S` at the producer and in the caller's result typ
 
 A union may contain records, vectors, maps and optional values. Type arguments compose:
 `io::Error![]u8`, `[K: V]?`, and `[](u64 | string)` are all ordinary types. Parentheses are
-needed when a union is an element type or the referent of a reference: `&T`, `&a T`, or
-`&a mut T`. An enum payload may itself be a union.
+needed when a union is an element type or the referent of a reference: `[](T | U)`, `&(T | U)`,
+`&a (T | U)`, or `&a mut (T | U)`. An `A` becomes an `A | B` before borrowing: `a: A | B = A { ... };`
+then `&a` (a `&A` does not coerce to `&(A | B)`). An enum payload may itself be a union.
 
 ```grl
 struct ParseError {
@@ -301,10 +304,12 @@ test leaves everything for the next arm. What happens once an arm is chosen depe
 - A constructor arm (`.Full(p)`, `.Full(_)`, `.Empty`, `.A | .B`, `Ok(n)` / `Err(e)` on a result) consumes the
   value when it is taken. A binder takes what it binds and lives until the end of the arm. A scalar
   binder copies its payload. Unbound parts drop as the arm ends, fields in declaration order.
-- A `_` arm takes nothing. The value stays with its owner and drops when the owner's scope ends.
-  That means `_` cannot handle a value that must be handled. If `_` could reach a result's failure
-  or a linear value, the arm is refused (E6200/E6202). Give each failure member its own arm, or call
-  `.ignore()` first. A `_` that can reach only successes or droppable variants consumes the value.
+  Mixing a constructor arm with `_` moves the scrutinee only on the constructor path, so it may not
+  be used afterwards (`b` may have been moved on another path, E0006).
+- A `_` arm takes nothing: `_` never moves the scrutinee, so the value stays with its owner and
+  drops when the owner's scope ends. That means `_` cannot handle a value that must be handled. If
+  `_` could reach a result's failure or a linear value, the arm is refused (E6200/E6202). Give each
+  failure member its own arm, or call `.ignore()` first.
 - A temporary scrutinee (`match make()`) lasts only through selecting the arm and taking its
   bindings. Whatever the arm does not bind drops before its body runs.
 - A missed `if Pat :=` or `Pat := expr else` leaves the value with its owner as well. When the variants
@@ -313,7 +318,7 @@ test leaves everything for the next arm. What happens once an arm is chosen depe
 
 ```grl
 match a { .Full(_) => println(f"{10}"), .Empty => {} } // prints 10, then drops a's payload
-match b { .Empty => {}, _ => println(f"{13}") }        // b stays; it drops at the end of the scope
+match b { .Empty => {}, _ => println(f"{13}") }        // b stays on the _ path; if .Empty runs it is moved
 ```
 
 ## Matching through a borrow

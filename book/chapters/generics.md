@@ -14,8 +14,9 @@ use order::Ord;
 fn sort<T: Ord>(items: []T)
 ```
 
-Without the import, the same bound is written `T: order::Ord`. A `use module::Name;` declaration
-imports one type or interface; `use module;` only names the module itself.
+A qualified path does not work until the module itself is named: after `use order;` the same bound
+can be written `T: order::Ord`. A `use module::Name;` declaration imports one type or interface;
+`use module;` only names the module itself.
 
 {{example:generic-types}}
 
@@ -324,11 +325,13 @@ A borrowed object can cross into C: a shared `&dyn Shape` parameter of an `exter
 function otherwise means "C writes through this", and a C callee rewriting a pair is not part of the
 ABI.
 
-## Opaque Return Types (`-> some`)
+## Opaque return types (`-> some Interface`)
 
-When a function returns a complex iterator chain or private helper type, you do not need to spell
+When a function or inherent method returns a concrete type whose exact name the caller does not
+need to know - a complex iterator chain or private helper type - you do not need to spell
 `iter::Map<iter::Filter<Counter, ...>, ...>` in the signature or heap-allocate a `Box<dyn Iterator>`:
-write `-> some Interface` instead.
+write `-> some Interface` instead (optionally with associated-type equalities or capability bounds
+such as `-> some iter::Iterator<Item = u64>` or `-> some Show + Copy + Send`).
 
 ```grl
 use iter;
@@ -356,9 +359,11 @@ fn main() {
 
 The compiler resolves the single concrete type returned by `evens` at compile time, verifies that it
 implements `iter::Iterator<Item = u64>` (plus any `+ Copy`, `+ Send`, `+ Share`, `+ Owned`, or extra
-interface bounds written after `some`), and compiles the call with static dispatch and zero boxing.
-Callers can use only what the signature promises — concrete fields, the underlying type name, and
-unpromised interfaces or `Copy` remain hidden.
+interface bounds written after `some`), and compiles the call with static dispatch, zero allocation
+and zero boxing; it is monomorphized across `.iface` boundaries. Callers can use only what the
+signature promises — concrete fields, the underlying type name, and unpromised interfaces or
+`Copy` remain hidden, and two distinct `-> some Interface` functions produce distinct opaque
+types.
 
 `-> some` is deliberately limited to the return position of functions and inherent methods: it is
 refused in parameters, struct fields, interface methods, `extern` functions, and nested types, and
@@ -367,45 +372,3 @@ return different concrete types, return `Box<dyn Interface>` instead.
 
 **Try it:** instantiate identity with a string, then consume the returned string exactly once.
 
-## Opaque return types (`-> some Interface`)
-
-When a function or inherent method returns a concrete type whose exact name the caller does not
-need to know — such as a private iterator struct — write `-> some Interface` (optionally with
-associated-type equalities or capability bounds such as `-> some iter::Iterator<Item = u64>` or
-`-> some Show + Copy + Send`):
-
-```grl
-use iter;
-
-struct CountUp { cur: u64, end: u64 }
-impl iter::Iterator for CountUp {
-    type Item = u64;
-    fn next(&mut self) -> u64? {
-        if self.cur >= self.end { return None; }
-        v := self.cur;
-        self.cur += 1;
-        Some(v)
-    }
-}
-
-$no_alloc
-fn count_up(lo: u64, hi: u64) -> some iter::Iterator<Item = u64> {
-    CountUp { cur: lo, end: hi }
-}
-
-fn main() {
-    mut it := count_up(1, 5);
-    mut sum := 0u64;
-    while Some(v) := it.next() {
-        sum += v;
-    }
-    println(f"{sum}");
-}
-```
-
-Unlike `Box<dyn Interface>`, `-> some Interface` is zero-allocation and statically dispatched
-(monomorphized across `.iface` boundaries). Every return path in the function must produce the
-same concrete type, callers only see the declared interface and capability bounds (never the
-underlying struct's fields or inherent methods), and two distinct `-> some Interface` functions
-produce distinct opaque types. `some` is deliberately restricted to function and inherent-method
-return types — never parameters, struct fields, or interface methods.

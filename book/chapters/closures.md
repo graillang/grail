@@ -178,15 +178,18 @@ return, store in a record field or keep in a vector when different closures shar
 one explicitly with `Box::new(...)`, which is where the allocation happens:
 
 ```grl
-fn adder(k: u64) -> Box<Fn(u64) -> u64> {
+fn adder(k: u64) -> Box<Fn<Owned>(u64) -> u64> {
     Box::new([copy k] |x| x + k)
 }
-struct Job { run: Box<FnMut() -> u64> }
+struct Job { run: Box<FnMut<Owned>() -> u64> }
 ```
 
-A boxed closure is called like any other and lent to an `Fn(..)` parameter as it is. An erased
-closure that is stored or returned is always boxed. A field, a result, a static or an element of
-type `Fn(..)` is refused (the `boxing` property diagnostic, E6220); write `Box<Fn(..)>` and construct it explicitly with `Box::new(...)` so every heap allocation is visible.
+A boxed closure in a binding is called like any other and lent to an `Fn(..)` parameter as it is.
+Stored in a record field it is called with parentheses around the field, `(j.run)()`, not `j.run()`
+(`error: record field is not callable`). An erased closure that is stored or returned is always
+boxed. A field, a result, a static or an element of type `Fn(..)` is refused (the `boxing` property
+diagnostic, E6220); write `Box<Fn(..)>` and construct it explicitly with `Box::new(...)` so every
+heap allocation is visible.
 
 A callback parameter (`f: Fn(..)`, or `f: F` with a callable bound) is lent for the call. The
 function may call it, bind it to a local (`mut call := f;`) and pass it on to another callable
@@ -201,17 +204,21 @@ struct Job { run: Box<FnMut<Owned>() -> u64> }
 fn job(f: Box<FnMut<Owned>() -> u64>) -> Job { Job { run: f } }
 ```
 
-A kept erased closure outlives the call, so its type says what it may borrow: `Box<Fn<Owned>(..)>`
-(nothing) or `Box<Fn<s>(..)>` (storage of lifetime `s`). Storing an unboxed erased closure or one
-whose lifetime is unspecified is refused with E6220.
+A kept erased closure outlives the call, so when it borrows, its type has to say what it may
+borrow: `Box<Fn<Owned>(..)>` (nothing) or `Box<Fn<s>(..)>` (storage of lifetime `s`). A bare
+`Box<Fn(..)>` is accepted when the closure owns what it captured (inferred `Owned` in practice),
+but returning or storing a closure that borrows an input or local through a bare `Box<Fn(..)>` is
+refused with `E0010: returned borrow escapes its declared input lifetime`. Unboxed `Fn(..)` fields
+and results are refused with E6220.
 
 ## Capturing a borrowed value
 
 A closure may also capture a reference or view — `&T`, `&[T]`, `&[u8]`, `&mut T` — and that is how
-a closure reads something that lives outside the value it is given. The reference moves into the
-closure, pointer and loan together, so the name it moved from cannot be used afterwards, and the
-closure may not outlive what it borrows: returning it, or storing it somewhere the borrow does not
-reach, is rejected.
+a closure reads something that lives outside the value it is given. A shared reference or slice is
+copied into the closure, so the binding it came from stays usable (as under *Capture lists* below);
+an exclusive reference moves in when the function never uses it again, and otherwise the closure
+reborrows it. A closure that borrows may not outlive what it borrows: returning it, or storing it
+somewhere the borrow does not reach, is rejected.
 
 ```grl
 groups := &b.groups;
@@ -288,11 +295,10 @@ Any function with a matching signature can be passed where a callback is expecte
 `tasks.sort_by(by_priority)` works too. `v.sort_by_key(k)` sorts by a computed `u64` key, and
 `v.insert_sorted(x)` / `v.binary_search(&x)` keep a vector as a sorted set.
 
-The stdlib callbacks that run on your thread, one call at a time — the vector methods `map`,
-`filter`, `filter_map`, `flat_map`, `fold`, `reduce`, `any`, `all`, `count`, `find`, `position`,
-`for_each`, `sort_by` and `sort_by_key`, the iterator adapters on `iter::Iterator`, an option's `map`
-and the second callback of `pool::join` — take `FnMut`, so a comparator or predicate may write what
-it captured, and the caller sees the writes:
+The stdlib callbacks that run on your thread, one call at a time — the vector methods `sort_by`
+and `sort_by_key`, the iterator adapters on `iter::Iterator`, an option's `map`, and the second
+callback of `pool::join` — take `FnMut`, so a comparator or predicate may write what it captured,
+and the caller sees the writes:
 
 ```grl
 mut compares := 0;
@@ -304,8 +310,11 @@ println(f"{compares}");
 ```
 
 The `pool` callbacks that run on workers (`par_map`, `into_par_chunks`, `par_chunks_mut`, `pool::run`, `pool::range`, `pool::reduce`) stay `Fn`:
-every worker shares one closure, so a closure that writes its captures is refused there with the
-`FnMut, not Fn` message.
+every worker shares one closure, so a closure that writes its captures is refused there:
+
+```text
+error: a callback shared by concurrent workers must not write a captured value: an FnMut closure would race on its own environment; use a Mutex or return an owned result
+```
 
 ## Saying what a closure may capture
 

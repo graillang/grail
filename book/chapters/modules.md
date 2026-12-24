@@ -77,12 +77,12 @@ fn square(x: u64) -> u64 {
 }
 ```
 
-Another module in the same package can call `shapes::area` and build a `shapes::Circle`, but `shapes::square(2)` is a
-compile error at the call:
+Another module in the same package can call `shapes::area` and build a `shapes::Circle`, but `shapes::square(2)` is
+refused at the call (the current diagnostic reports it as an unknown function in `shapes` rather
+than naming the privacy rule; declaring it `pub` in `shapes` removes the error):
 
 ```
-error: `square` is private to module `shapes`
-help: declare it `pub` in `shapes` to use it from `main`
+error[E0002]: unknown function `square` in `shapes`
 ```
 
 A `pub` record does not open its fields. Each field needs `pub` for external access or

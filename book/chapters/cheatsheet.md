@@ -21,7 +21,7 @@ is checked to agree.
 | `fn largest<T: Shape>(items: &[T])` | `fn largest<T: Shape>(items: &[T])` | `[]T` is a vector (`Vec<T>`); `&v` passes it where a slice is expected, and `for x in s` borrows each element. |
 | `vec![a, b]` | `[a, b]` or `[]Rect[a, b]` | The element type may lead the literal; `[]` alone needs an expected type. |
 | `Option<u64>`, `Some(x)`, `None` | `u64?`, `Some(x)`, `None` | `x.expect("reason")` insists, `?` propagates. |
-| `match t { Token::Num(n) => ..., }` | `match t { .Num(n) => ..., }` | `.Variant` (or `Enum::Var`); `Ok(v)`/`Err(e)` for results; `[h, ..rest]`, `..5`, `10..`, `Pat as x`, and unbraced `return`/`break`/`continue` work in all pattern positions. |
+| `match t { Token::Num(n) => ..., }` | `match t { .Num(n) => ..., }` | `.Variant` (or `Enum::Var`); `Ok(v)`/`Err(e)` for results; `[h, ..rest]` needs a slice or fixed array (write `xs[..]` for a vector); `..5`, `10..`, `Pat as x` work in refutable patterns (`match`, `if Pat :=`, `while Pat :=`, `Pat := expr else`); `return`/`break`/`continue` work unbraced as arm bodies. |
 | `(a, b)`, `let (q, r) = ...;` | `(a, b)`, `(q, r) := ...;` | |
 | `\|n\| n > 4` | `\|n\| n > 4` | Types are inferred from the call; comparisons see through references. `\|n\| n > 4` abbreviates `\|n\| { n > 4 }`. |
 | `fn helper(..)` nested (no captures), or a closure | `fn helper(..) -> R { .. }` inside a body | A local function is a closure with a name: it may capture, and it may call itself (its result type then written). |

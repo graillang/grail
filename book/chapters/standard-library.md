@@ -1,22 +1,26 @@
 # The standard library
 
-The library is a set of ordinary source files under `lib/`. A program names one with `use` and the
-file goes on the build command line like any other module, so nothing is loaded implicitly:
+The library is a set of ordinary source files under `lib/`. A program names one with `use`; the
+compiler resolves the standard modules from `GRAIL_HOME/lib` (a plain build needs no `lib/*.grl`
+paths on the command line), while `runtime`, `core` and `scalar` are supplied by the compiler
+automatically:
 
 ```sh
-grail build program.s main.grl lib/strings.grl lib/core.grl compiler/runtime.grl compiler/os-linux.grl
+grail build main.grl
 ```
 
 What a module exports is exactly what it marks `pub`; everything else belongs to that file. The
-three modules below are the ones a first program usually reaches for.
+modules below are the ones a first program usually reaches for.
 
 ## Strings
 
 `strings` works on byte text, and its operations are methods on the text itself: a `string`, a
 `[]u8` and a `&[u8]` view are all byte text, so `text.find(...)` reads the same whichever of them
 `text` is (a value receiver is viewed for the call, so nothing is copied). The ones that build text
-return an owned `string` (or `[]u8` that `.to_string()` validates back into a `string`). Searching answers with an index or
-with `None`, and parsing answers with `Some(value)` or `None` rather than stopping the program.
+return an owned `string`; on a byte vector, `.to_string()` checks UTF-8 and returns
+`strings::Error!string`, so handle the error (`?`, `match`, `expect`) or call `.to_text_lossy()`
+when replacement is acceptable. Searching answers with an index or with `None`, and parsing answers
+with `Some(value)` or `None` rather than stopping the program.
 
 ```grl
 fn main() {
@@ -76,8 +80,13 @@ runtime's internal/advanced IPv4 transport below. `bind`'s third argument is the
 The TCP stream signatures are `socket::connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream`,
 `listener.accept(timeout_ms: u64) -> io::Error!Stream`, `stream.read(&mut buf, timeout_ms: u64) -> io::Error!u64`,
 `stream.read_all(timeout_ms: u64) -> io::Error![]u8`, `stream.write_all(data: &[u8]) -> io::Error!bool`
-(no `timeout_ms` parameter), `peer`, `local`, and linear `close(self) -> io::Error!()`; `bound_datagram`,
-`send_to` and `recv_packet` (a datagram and its sender) are the UDP side. Passing `timeout_ms == 0` to
+(no `timeout_ms` parameter), `peer()`/`local() -> ip::Ip?`, and linear `close(self) -> io::Error!()`.
+The UDP side is `bound_datagram(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Datagram`
+(`bound_port()` reports the chosen port), `datagram(family: u64) -> io::Error!Datagram`,
+`Datagram::send_to(addr: &ip::Ip, port: u64, data: &[u8]) -> bool`, and
+`Datagram::recv_packet(buffer: &mut []u8, timeout_ms: u64) -> io::Error!Packet?`: it writes the
+received bytes into `buffer` and answers `Packet { count, from: ip::Ip, port }` or `None` on
+timeout (`recv_from` answers only `count`, 0 on timeout). Passing `timeout_ms == 0` to
 `connect`, `accept`, `read`, or `read_all` waits indefinitely (non-zero is a timeout in milliseconds).
 Every socket is non-blocking and every wait is a poll in one-millisecond slices, so a waiting task
 suspends and the other tasks on the worker keep running. This module calls
@@ -107,11 +116,33 @@ fn main() {
 }
 ```
 
+A UDP exchange uses the same address type and timeouts:
+
+```grl
+use socket;
+use ip;
+
+fn main() {
+    any := ip::Ip::parse("0.0.0.0").expect("any IPv4 address");
+    server := socket::bound_datagram(&any, 0, false).expect("bind a UDP socket");
+    client := socket::datagram(4).expect("open a UDP socket");
+    assert(client.send_to(&any, server.bound_port(), "ping".bytes()));
+    mut buffer := []u8[0; 64];
+    if Some(packet) := server.recv_packet(&mut buffer, 1000).expect("receive a datagram") {
+        println(f"{packet.count} from {packet.from.format()}:{packet.port}");
+        println(f"{buffer[0..packet.count].to_text_lossy()}");
+    }
+    client.close().expect("close client");
+    server.close().expect("close server");
+}
+```
+
 `dns` resolves a name the way the system does: it reads the `nameserver` lines of
 `/etc/resolv.conf`, asks for the A records over UDP and then the AAAA ones, moves on to the next
 nameserver when one times out, and repeats a truncated answer over TCP. `dns::Resolver::configured()` is that
-resolver with a one-second timeout; `dns::Resolver::with_servers` takes explicit ones, which is how a program
-points at a local stub. `resolve_all` answers the addresses in the order a default `getaddrinfo`
+resolver with a one-second timeout; `dns::Resolver::with_servers(servers, port, timeout_ms)` takes
+explicit servers (`[]ip::Ip`), the port to query and the timeout in milliseconds, which is how a
+program points at a local stub. `resolve_all` answers the addresses in the order a default `getaddrinfo`
 returns them - A first, then AAAA - and `resolve4`/`resolve6` answer one family; a name that does not
 exist is `dns::Error::NxDomain`, a silent server is `Error::Timeout`, and a mangled reply is
 `Error::Malformed`. A numeric address answers itself without a query.
@@ -327,8 +358,12 @@ close is a use of a moved value, and a `File` left open at the end of its scope 
 returns `argv` with `args[0]` as the executable path and CLI arguments starting at `args[1]`, and
 `env::var(name: &str) -> string?` reads one environment variable (`None` when unset). `print` and
 `println` write directly to stdout via unbuffered `write(2)` (no explicit flush needed); for stderr
-output, use `authority::Root::stderr()` or return a typed error from `fn main() -> E!()` (which
-prints the error to stderr and exits non-zero).
+output, take `root: authority::Root` as `main`'s parameter (startup supplies the only `Root`) and
+write with `root.stderr().write(...)`, which returns `authority::Error!()`, so propagate it from
+`fn main(root: authority::Root) -> !()` or handle it with `expect`/`ignore`. Alternatively,
+`fn main() -> !()` may return or propagate an error, which prints it to stderr and exits non-zero.
+`main` may return only `()`, `u64` or `!()`; a typed `E!()` return such as
+`fn main() -> fs::Error!()` is rejected.
 
 ## Processes
 
@@ -357,10 +392,14 @@ fn main() {
 
 `Status` is `Exited(code)` or `Signaled(signal)`, so a signal is not reported as 128 plus its number
 and cannot be confused with an exit code; `signal_name` spells the usual ones. `run` reads both pipes
-a step at a time, so a child that fills one while writing nothing to the other still finishes, and it
-keeps at most one mebibyte of each - `is_truncated` says when a stream was cut off, and a truncated
-child sees its reader go away. `spawn`/`spawn_with` start a child without capturing and
-`Child::wait` reaps it. A `Child` is linear: `wait` consumes it, so a child cannot be waited for
+a step at a time (so a child that fills one while writing nothing to the other still finishes) and
+is meant to keep at most one mebibyte of each, with `is_truncated` saying when a stream reached that
+limit. In this build, however, a child that writes more than the pipe buffer (about 64 KiB on Linux)
+fails: its writes to the non-blocking pipe return `EAGAIN` (`head: error writing 'standard output':
+Resource temporarily unavailable`), the child exits non-zero, and `run` returns only the bytes read
+before it stopped (65536 of a 2 MB child in a test) with `is_truncated` still false. Larger output
+is therefore not captured reliably until that runtime bug is fixed. `spawn`/`spawn_with` start a
+child without capturing and `Child::wait` reaps it. A `Child` is linear: `wait` consumes it, so a child cannot be waited for
 twice, and one that is never waited for (a zombie) is a compile error (E6202).
 
 The environment a child starts with is a value too: `process::environment()` captures what this
@@ -412,10 +451,15 @@ disagree.
 
 `string` is the one owned text type and `&str` its borrowed view: the language checks UTF-8 at
 every boundary, so text values never need a second validated wrapper type. `utf8` keeps the checked
-gates from arbitrary bytes (`utf8::from_bytes` returns owned `string` (with `utf8::Error`), `strings::validate` a
-borrowed `&str` (with `strings::Utf8Error`), both reporting the first ill-formed byte offset) and the
-character-level helpers that refuse instead of trapping or substituting (`utf8::slice_chars`,
-`utf8::to_upper`/`to_lower` for exact ASCII case mapping).
+gates from arbitrary bytes: `utf8::from_bytes` returns an owned `string` or `utf8::Error` whose
+`show()` names the offset (for example `not valid UTF-8 at byte 1`), and `strings::validate` returns
+a borrowed `&str` or `strings::Utf8Error` whose public fields `valid_up_to` and `error_len` give the
+first ill-formed byte offset and the length of the ill-formed subpart (0 when the input ends inside
+a sequence); its derived `message()` names only `Utf8Error`, so read the fields. The character-level
+helpers refuse instead of trapping or substituting: `utf8::slice_chars(text, lo, hi)` copies the
+characters at byte offsets `lo..hi`, both of which must be character boundaries (otherwise
+`Error::NotCharBoundary` names the offending offset), and `utf8::to_upper`/`to_lower` map ASCII
+exactly and refuse code points outside ASCII.
 
 ```grl
 use utf8;
@@ -423,7 +467,7 @@ use utf8;
 fn main() {
     text := utf8::from_bytes("caf\u{e9} \u{4e16}\u{754c}").expect("valid UTF-8"); // or the offset that refused
     println(f"{text.char_count()}");
-    left := utf8::slice_chars(&text, 0, 4).expect("four characters"); // character boundaries, checked
+    left := utf8::slice_chars(&text, 0, 5).expect("four characters"); // "café": byte offsets, both boundaries
     println(f"{left + text}");
     println(f"{text.bytes().len()}"); // the bytes, without a copy
     for c in text.chars() {

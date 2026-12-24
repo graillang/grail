@@ -3,7 +3,8 @@
 `[K: V]` is the map type. A literal is `[key: value, ...]`, and `[:]` is the empty literal when the
 context already fixes the key and value types. `[string: u64]()` creates a randomly seeded map, and
 `[string: u64]::with_seed(seed0, seed1)` fixes its seeds. The map keeps the order keys were first
-inserted, and its operations are methods: `len`, `contains`, `get`, `get_mut`, `insert`, `remove`
+inserted until a removal (which moves the last entry into the hole), and its operations are
+methods: `len`, `contains`, `get`, `get_mut`, `insert`, `remove`
 and `entry`. The colon is what makes it a map: `["a": 1]` is a map and `[1, 2]` is a vector.
 
 {{example:collections}}
@@ -13,17 +14,24 @@ inserts or replaces (upsert); `map[key] += value` updates an existing key and ab
 missing read, so it is not an insert. The key expression is evaluated before the assigned value and
 exactly once. Assignment needs a mutable map, and indexed assignment updates a named map, a field path such as
 `holder.values["a"] = 1`, or a nested map target such as `m["a"]["b"] = 2` (and `m["a"]["b"] += 1`);
-a temporary receiver is rejected. `&map[key]` and `&mut map[key]` refer to the stored slot.
+a temporary receiver is rejected (`get_map()["a"] = 2` is a parse error in this build, not an
+assignment). `&map[key]` and `&mut map[key]` refer to the stored slot.
 
 Lookups that can miss use `contains` for presence and the optional forms `get`, `get_mut` and
 `entry`. They borrow the key — and `contains`, `get`, `get_mut`, `remove`, and `map[key]` also
 accept borrowed forms via `hashmap::BorrowedKey` (`&str` for `string` keys, `&[u8]` for `[]u8`
 keys, and `&[T]` for `[]T` keys) without allocating — while `insert` takes ownership and returns
-the previous value as `V?`.
-`entry` returns `hashmap::MapEntry<a, K, V>` (`Occupied(entry)` with `.key` and `.value`, or
-`Vacant(_)`); it never inserts, and there is no `or_insert`. Insert with `map[key] = value`, update
-an existing entry through its `value` or `get_mut`, and move a non-copyable value out with `remove`,
-which returns `V?`.
+the previous value as `V?`. A custom key type needs `ops::Eq` and `hash::Hash`, imported with
+`use ops::Eq;` and `use hash::Hash;` (or `$derive(Eq, Hash)` on a record or enum whose fields
+implement them; `f32`/`f64` fields are refused, so wrap floats in `hash::CanonicalF32` or
+`hash::CanonicalF64`).
+`entry` returns `hashmap::MapEntry<a, K, V>`. `Occupied(entry)` has `key()`, `get()`, `get_mut()`,
+`into_mut()` and `insert(value)`, which replaces the value and returns the old one; `Vacant(entry)`
+has `key()`, `into_key()` and `insert(value)`. `MapEntry` itself has `or_insert(value)`,
+`or_insert_with(f)`, `or_default()`, `and_modify(f)`, `key()`, `is_occupied()`/`is_vacant()`,
+`get()`, `get_mut()` and `into_mut()`; the insert forms add the key only when it is absent and
+answer `&mut V`. Insert directly with `map[key] = value`, update an existing entry through
+`get_mut()` or `and_modify`, and move a non-copyable value out with `remove`, which returns `V?`.
 
 Key borrows use `&key`; explicit mutable map arguments use `&mut map`.
 
@@ -80,22 +88,25 @@ The lazy chain and consumer names are the `Iterator` family: `v.iter()` borrows 
 (see Iteration). The bulk operations in `vecs` include `sort`,
 `sort_by`, `sort_by_key`, `is_sorted`, `min`, `max`, `min_by_key`, `max_by_key`, `binary_search`,
 `insert_sorted`, `dedup` and, on a `[]u64`, `sum` - plus the built-in `push`, `pop`, `len`, `insert`,
-`remove`, `swap`, `reverse`, `truncate`, `clear`, `contains` and `is_empty`. Nothing aborts where
+`remove`, `swap`, `reverse`, `truncate`, `clear`, `contains` and `is_empty`. `dedup` consumes the
+vector and returns a new one, so bind it back (`v = v.dedup()`) and do not use `v` afterwards;
+`sort`, `sort_by`, `sort_by_key` and `insert_sorted` borrow it mutably, and the rest borrow it. Nothing aborts where
 `None` can answer: `get`, `first`, `last`, `min`, `max`, `min_by_key`, `max_by_key` and
 `binary_search` all answer `None` on an empty vector or a miss, as do the iterator consumers
 `find`, `position` and `reduce`.
 
-Three asymmetries are deliberate rather than gaps, because the language's element rules are what
+Two asymmetries are deliberate rather than gaps, because the language's element rules are what
 they are:
 
 - `[]u8` is byte text, a type of its own, and *not* a `[]T`: `bytes` has the byte operations
-  (`push_char`, `chunks`, `windows`, the text methods, `copy`), and sequences borrow through
-  `iter()` like any other vector.
-- `windows` and `chunks` are therefore byte-vector methods; a vector of records cannot hand out
-  borrowed runs, because a `&[T]` of them would be a second borrow of the vector per window.
+  (`push_char`, `find_byte`, the `load_`/`store_` helpers, the text methods, `copy_back`), and it
+  also uses the generic slice methods (`chunks`, `windows`, `iter`) like any other vector.
+- `chunks` and `windows` work on a slice of any element type, records included, handing out
+  borrowed `&[T]` runs of the same vector; while such a run lives, the vector cannot be grown or
+  mutated.
 - duplicating a vector of arbitrary elements requires `T: clone::Clone` (or `$derive(Clone)` on
-  your type); when `T` implements `Clone`, `v.clone()` duplicates the vector, and otherwise copy the
-  elements yourself into a new vector.
+  your type); when `T` implements `Clone`, `v.clone()` or `v.to_vec()` duplicates the vector, and
+  otherwise copy the elements yourself into a new vector.
 
 Vectors of numbers print directly, like Rust's `{:?}`.
 
@@ -158,8 +169,11 @@ nothing.
 whole sets. `BitSet::empty()` starts with none.
 
 `bump::Region::new(bytes)` reserves one thread-affine block, rounded up to whole words.
-`.alloc(v)` lends a mutable reference; `.alloc_slice(n, init)` makes an exclusive slice of
-`n` clones. The `try_` forms return `None` when full. A `Plain` bound requires owned,
+`.alloc(v)` lends a mutable reference; `.alloc_slice(n, init)` makes a `bump::RegionSlice<a, T>`
+of `n` clones of `init` (`.alloc_slice_with(n, f)` fills slot `i` with `f(i)`, and
+`.alloc_slice_copy(src)` copies a slice). A `RegionSlice` is not indexable with `[]`: read it
+through `as_slice()` / `as_mut_slice()`, or use `get(i)` / `get_mut(i)`, `first()`, `last()`,
+`len()` and `is_empty()`. The `try_` forms return `None` when full. A `Plain` bound requires owned,
 drop-free inline data, such as integers and records of numbers. Values occupy whole words
 without boxes or a drop log. For owners such as vectors, use `arena::Pool<T>` instead.
 

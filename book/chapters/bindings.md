@@ -8,7 +8,8 @@ Statements end with semicolons.
 {{example:bindings}}
 
 `answer += 2` is shorthand for adding to its current value. The next chapter covers the arithmetic
-and compound operators. `assert` aborts when its condition is zero; it accepts a `bool` or an integer.
+and compound operators. `assert` aborts when its condition is false; it accepts a `bool` only (write
+`assert(n != 0)` for an integer).
 
 ## Typed bindings
 
@@ -31,8 +32,10 @@ passed to a `u8` parameter is a `u8` there; the compiler checks that the literal
 use. A `mut` binding gets the type of its first sized use anywhere in the function: `sum += x` with
 an `i32` `x` makes `sum` an `i32`, and `mut count := 0; count += 1; show(count)` with
 `show(level: u8)` makes `count` a `u8` from the start, so `count += 1` is checked against 255.
-Using one binding as two different sized types is an error. Without any sized use, integer
-literals are `u64` and float literals are `f64`.
+An immutable binding initialized with a bare literal is re-checked to fit at each sized use
+(`y := 200` passes to both `u8` and `u16` parameters). A `mut` binding that is assigned or updated
+takes the single type of its first sized use; using it as another sized type is an error (`expected
+u16, found u8`). Without any sized use, integer literals are `u64` and float literals are `f64`.
 
 {{example:literal-inference}}
 
