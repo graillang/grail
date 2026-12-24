@@ -75,7 +75,8 @@ other family, `Ip` is one address of either (`parse` picks the family by the pre
 `Ipv6::scope`, `Scope::name`, `is_ipv4_mapped` and `ipv4_mapped` classify and unwrap it.
 
 `socket` is the public TCP/UDP API over both families and takes an `ip::Ip`; `net` is only the
-runtime's internal/advanced IPv4 transport below. A listener is made with
+runtime's internal/advanced IPv4 transport below.
+
 Which networking API to use: `socket` is the raw descriptor layer (servers that need timeouts and
 fine control: `socket::bind`, `listener.accept(timeout_ms)`, `stream.read(&mut buf, timeout_ms)`);
 `net` is the simpler library layer without timeouts (`net::read`, `net::accept`); `authority::Net`

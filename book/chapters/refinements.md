@@ -238,11 +238,9 @@ A refinement states what is true of a value. An effect attribute states what a f
 does, and the compiler proves it over everything the function can reach:
 
 ```grl
-$no_alloc
-fn sum(v: &[u64]) -> u64 { ... }        // no heap allocation, in it or in anything it calls
+$no_alloc fn sum(v: &[u64]) -> u64 { ... }        // no heap allocation, in it or in anything it calls
 
-$no_panic
-fn get(v: &[u64], i: u64 requires i < v.len()) -> u64 {
+$no_panic fn get(v: &[u64], i: u64 requires i < v.len()) -> u64 {
     return v[i];                          // no runtime check is left that could fail
 }
 

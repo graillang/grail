@@ -330,3 +330,14 @@ moved out. The borrow ends at the last use of those payload references, so an ar
 {{example:match-update}}
 
 **Try it:** swap which flag reaches `forward`, and use `match` to inspect both paths.
+
+Matching a result must handle the error arm explicitly; `_` does not discharge it. To react to one
+error and ignore the rest, match the variant and give `Err(_)` an empty body:
+
+```grl
+match read_packet(&bytes) {
+    Ok(packet) => handle(packet),
+    Err(.TooShort) => println("short frame"),
+    Err(_) => {},
+}
+```

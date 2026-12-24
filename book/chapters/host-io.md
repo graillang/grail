@@ -10,8 +10,12 @@ arguments, `use env;` imports the module (it is not in scope otherwise), then `e
 []string` (`args[0]` is the executable path and CLI arguments start at `args[1]`) and
 `env::var(name: &str) -> string?`. `print` and `println` write directly to stdout (unbuffered).
 For stderr and non-zero exit status, return a failure from `fn main() -> !()` (`main` may return
-`()`, `u64` or `!()` only; `return error("message")` prints the message to stderr and exits
-non-zero), or use `authority::Root::stderr()` / `host::write_fd(2, bytes)`. More general host
+`()`, `u64` or `!()` only; `return error("message")` prints `error: message` to stderr and exits
+non-zero, so do not repeat the `error: ` prefix yourself), or use `authority::Root::stderr()` / `host::write_fd(2, bytes)`. More general host
+An `fs::Error` prints in an f-string with its path already in the text (`/nonexist: not found`),
+so `println(f"{err}")` needs no extra path; its `kind()` is `NotFound`, `PermissionDenied` and the
+other `io::Error`-style variants.
+
 access is explicit through `host`. File byte buffers remain owned values:
 
 {{example:files}}

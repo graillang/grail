@@ -233,8 +233,7 @@ every number type:
 ```grl
 use ops;
 
-$no_alloc $no_block
-fn mean_scaled<T: ops::Num>(xs: &[T]) -> T {
+$no_alloc $no_block fn mean_scaled<T: ops::Num>(xs: &[T]) -> T {
     mut acc := T::ZERO;
     for x in xs {
         acc = acc + x;

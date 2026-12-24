@@ -52,3 +52,5 @@ is checked to agree.
 | `cargo build` | `grail build` | Both carry debug information by default. Grail's development build is optimised and carries line tables and function ranges; `grail build --fast` (`-O0`) skips the native optimiser for the quickest edit-build cycle, `grail build --debug` also describes variables, and `--no-debug-info` leaves debug info out. |
 | `cargo build --release` | `grail build --release` | Neither carries debug information. `--lto=thin` is default on Linux; `--lto=off` skips ThinLTO for faster release iteration. |
 | `macro_rules!` | `@if`, `@for`, `@f(...)` calls | Compile-time code is ordinary Grail. |
+
+`grail fmt` lays code out at a 100-column limit (docs/style.md) and rewrites overlong lines on the next run; `grail fmt --check` prints the first differing lines.
