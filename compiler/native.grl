@@ -37964,15 +37964,55 @@ fn fn_warns_encode(c: &C, warn_mark: u64) -> []u8 {
     }
     return out;
 }
-fn fn_unit_of(c: &mut C, key: []u8, text_mark: u64, fact_mark: u64, warn_mark: u64) -> fncache::Unit {
+fn fn_files_encode(c: &C, virt_mark: u64) -> []u8 {
+    mut out := []u8();
+    if c.virt_path.len() <= virt_mark {
+        return out;
+    }
+    iface_wv(&mut out, c.virt_path.len() - virt_mark);
+    for i in virt_mark..c.virt_path.len() {
+        iface_wv(&mut out, 1000000 + i);
+        iface_ws(&mut out, c.virt_path[i]);
+        iface_ws(&mut out, c.virt_text[i]);
+    }
+    return out;
+}
+fn fn_unit_of(c: &mut C, key: []u8, text_mark: u64, fact_mark: u64, warn_mark: u64, virt_mark: u64) -> fncache::Unit {
     warns := fn_warns_encode(&c, warn_mark);
+    files := fn_files_encode(&c, virt_mark);
     // A check's unit has no text and no facts: a check writes neither, and a build refuses it.
     if c.check_only != 0 {
-        return fncache::Unit { key: key, text: []u8(), facts: []u8(), regs: c.fn_regs.clone(), warns: warns };
+        return fncache::Unit { key: key, text: []u8(), facts: []u8(), regs: c.fn_regs.clone(), warns: warns, files: files };
     }
     mut text := []u8();
     text.append(c.out[text_mark..c.out.len()]);
-    return fncache::Unit { key: key, text: text, facts: fn_facts_encode(&c, fact_mark), regs: c.fn_regs.clone(), warns: warns };
+    return fncache::Unit { key: key, text: text, facts: fn_facts_encode(&c, fact_mark), regs: c.fn_regs.clone(), warns: warns, files: files };
+}
+fn fn_files_replay(c: &mut C, files: &[u8]) {
+    if files.len() == 0 {
+        return;
+    }
+    mut r := fncache::Read { data: files.to_vec(), at: 0, ok: 1 };
+    n := fncache::rv(&mut r);
+    for i in n {
+        old_index := fncache::rv(&mut r);
+        path := fncache::rs(&mut r);
+        text := fncache::rs(&mut r);
+        if r.ok == 0 {
+            return;
+        }
+        // A body compiled in this run already registered its virtual sources before the unit is
+        // applied back: when the same entry sits at the same index, leave it alone. A replay in
+        // another run registers it again, and the index the unit's positions carry comes back.
+        if old_index >= 1000000 {
+            vi := old_index - 1000000;
+            if (vi < c.virt_path.len()) && same(c.virt_path[vi], path) && same(c.virt_text[vi], text) {
+                continue;
+            }
+        }
+        _ := virtual_source(&mut c, path, text);
+    }
+    return;
 }
 // APPLY: put a unit into the run, as the next function of the current part. The function takes its
 // ordinal, states the line its positions count from, and then the unit is everything else: its
@@ -38008,6 +38048,7 @@ fn fn_warns_replay(c: &mut C, warns: &[u8]) {
 }
 fn fn_apply(c: &mut C, u: &fncache::Unit, regs: &[FnReg], line: u64, at: u64, claim_alloc: u64, claim_panic: u64, claim_block: u64) {
     fn_warns_replay(&mut c, u.warns);
+    fn_files_replay(&mut c, u.files);
     k := c.lunit;
     // A validating replay borrows its ordinal without spending it (scope_begin), and so does its unit.
     if (c.validating == 0) && (k != 0) && (k <= c.fnext.len()) {
@@ -38366,7 +38407,7 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     dep_surface := fn_dep_surface(&mut c, at, tok_end);
     place := fn_place(&mut c, at);
     mut key := []u8();
-    push_bytes(&mut key, "grail-fnkey 19\nunit ");
+    push_bytes(&mut key, "grail-fnkey 20\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -40675,7 +40716,7 @@ fn par_record_move(c: &mut C, at_off: u64, kind: u64, u: fncache::Unit) {
         if kind == 0 {
             c.par_items.push(ParItem { file: c.file, off: at_off, kind: 0, unit: fncache::none() });
         } else if c.check_only != 0 {
-            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key, text: []u8(), facts: []u8(), regs: u.regs, warns: u.warns } });
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key, text: []u8(), facts: []u8(), regs: u.regs, warns: u.warns, files: u.files } });
         } else {
             c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: u });
         }
@@ -40689,9 +40730,9 @@ fn par_record(c: &mut C, at_off: u64, kind: u64, u: &fncache::Unit) {
         if kind == 0 {
             c.par_items.push(ParItem { file: c.file, off: at_off, kind: 0, unit: fncache::none() });
         } else if c.check_only != 0 {
-            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key.clone(), text: []u8(), facts: []u8(), regs: u.regs.clone(), warns: u.warns.clone() } });
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key.clone(), text: []u8(), facts: []u8(), regs: u.regs.clone(), warns: u.warns.clone(), files: u.files.clone() } });
         } else {
-            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key.clone(), text: u.text.clone(), facts: u.facts.clone(), regs: u.regs.clone(), warns: u.warns.clone() } });
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key.clone(), text: u.text.clone(), facts: u.facts.clone(), regs: u.regs.clone(), warns: u.warns.clone(), files: u.files.clone() } });
         }
         return;
     }
@@ -40703,7 +40744,7 @@ fn par_record(c: &mut C, at_off: u64, kind: u64, u: &fncache::Unit) {
     } else if c.check_only != 0 {
         // A check run writes no assembly and runs no optimiser: what the parent needs of a checked
         // body is that it checked, and what it asks of the run - its registrations.
-        checked := fncache::Unit { key: u.key.clone(), text: []u8(), facts: []u8(), regs: u.regs.clone(), warns: u.warns.clone() };
+        checked := fncache::Unit { key: u.key.clone(), text: []u8(), facts: []u8(), regs: u.regs.clone(), warns: u.warns.clone(), files: u.files.clone() };
         iface_ws(&mut c.par_buf, fncache::encode(&checked));
     } else {
         iface_ws(&mut c.par_buf, fncache::encode(u));
@@ -40902,7 +40943,7 @@ fn dr_save(c: &mut C) {
     text.append(c.dw);
     mut name := copy_bytes("dr-");
     push_bytes(&mut name, fncache::hash(c.dr_key));
-    u := fncache::Unit { key: c.dr_key.clone(), text: text, facts: []u8(), regs: []u8(), warns: []u8() };
+    u := fncache::Unit { key: c.dr_key.clone(), text: text, facts: []u8(), regs: []u8(), warns: []u8(), files: []u8() };
     fn_save_unit(&mut c, name, &u);
     c.fn_used.push(name);
     return;
@@ -41081,7 +41122,7 @@ fn dr_fast(c: &mut C, position: u64, claim_alloc: u64, claim_panic: u64, claim_b
     }
     c.dr_at = k + 1;
     rbytes := c.dr_regs[k].clone();
-    mut u := fncache::Unit { key: c.dr_name[k].clone(), text: []u8(), facts: []u8(), regs: rbytes.clone(), warns: []u8() };
+    mut u := fncache::Unit { key: c.dr_name[k].clone(), text: []u8(), facts: []u8(), regs: rbytes.clone(), warns: []u8(), files: []u8() };
     if c.check_only == 0 {
         // A build needs the text: the unit itself, as filed (a check unit has none and is a miss).
         dname := c.dr_name[k].clone();
@@ -42006,6 +42047,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     // A unit's text starts here, after the line that says where the function is.
     text_mark := c.out.len();
     warn_mark := c.warn_keys.len();
+    virt_mark := c.virt_path.len();
     mut body_symbol := []u8();
     push_bytes(&mut body_symbol, export_symbol);
     if (c.target == 3) && (export == 2) {
@@ -42511,7 +42553,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
             }
         }
         if unit_ok != 0 {
-            mut produced := fn_unit_of(&mut c, fn_key_text, text_mark, fact_mark, warn_mark);
+            mut produced := fn_unit_of(&mut c, fn_key_text, text_mark, fact_mark, warn_mark, virt_mark);
             if closure_bytes.len() != 0 {
                 closure_bytes.append(produced.regs);
                 produced.regs = closure_bytes;
@@ -81341,6 +81383,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         fx_begin(&mut c, cl_fx, "closure", file, start, 0, 0, 0);
         cl_text_mark := c.out.len();
         cl_warn_mark := c.warn_keys.len();
+        cl_virt_mark := c.virt_path.len();
         // A closure of a specialisation is weak like the specialisation: func_directive states the
         // binding once, so a per-module object never sees `.globl` turn `.weak`.
         mut mark := 0;
@@ -81576,7 +81619,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
                 }
             }
             if unit_ok != 0 {
-                mut produced := fn_unit_of(&mut c, cl_key_text, cl_text_mark, cl_fact_mark, cl_warn_mark);
+                mut produced := fn_unit_of(&mut c, cl_key_text, cl_text_mark, cl_fact_mark, cl_warn_mark, cl_virt_mark);
                 effect := fx_unit_record(&mut c, cl_fx, cl_text_mark, start, cl_edges);
                 if effect.len() != 0 {
                     produced.regs.push(3);

@@ -18,7 +18,7 @@ use xxhash;
 //
 // The store is a directory of files whose names are content hashes. A file is
 //
-//     "GFN3" key:VAR text:VAR facts:VAR regs:VAR warns:VAR sum:VAR
+//     "GFN4" key:VAR text:VAR facts:VAR regs:VAR warns:VAR files:VAR sum:VAR
 //
 // where `S:VAR` is a LEB128 length followed by that many bytes; `facts` and `regs` are opaque here
 // (the emitter writes one framed record per fact and per registration), and `sum` is the hash of
@@ -41,11 +41,15 @@ pub struct Unit {
     pub regs: []u8,
     // The warnings the body's compilation emitted: framed (dedup key, rendered text) pairs. A run
     // that replays a body instead of compiling it prints them again, so the two runs say the same.
-    pub warns: []u8
+    pub warns: []u8,
+    // The virtual sources (interface-carried bodies, f-string holes) the body's compilation
+    // registered, framed (index, path, text) triples: a replay registers them again so the file
+    // indices the text's positions carry name the same files.
+    pub files: []u8
 }
 
 pub fn none() -> Unit {
-    return Unit { key: []u8(), text: []u8(), facts: []u8(), regs: []u8(), warns: []u8() };
+    return Unit { key: []u8(), text: []u8(), facts: []u8(), regs: []u8(), warns: []u8(), files: []u8() };
 }
 
 // The hash of what the emitter's decoders will read.
@@ -54,6 +58,7 @@ fn sum(u: &Unit) -> []u8 {
     all.append(u.facts);
     all.append(u.regs);
     all.append(u.warns);
+    all.append(u.files);
     return hash(all);
 }
 
@@ -167,17 +172,19 @@ pub fn encode_into(out: &mut []u8, scratch: &mut []u8, u: &Unit) {
     out.push(71);
     out.push(70);
     out.push(78);
-    out.push(51);
+    out.push(52);
     ws(&mut out, u.key);
     ws(&mut out, u.text);
     ws(&mut out, u.facts);
     ws(&mut out, u.regs);
     ws(&mut out, u.warns);
+    ws(&mut out, u.files);
     scratch.truncate(0);
     scratch.append(u.key);
     scratch.append(u.facts);
     scratch.append(u.regs);
     scratch.append(u.warns);
+    scratch.append(u.files);
     ws(&mut out, hash(scratch));
     return;
 }
@@ -196,7 +203,7 @@ fn decode_text(bytes: []u8, empty_text: u64) -> Unit {
     if bytes.len() < 5 {
         return none();
     }
-    if (bytes[0] != 71) || (bytes[1] != 70) || (bytes[2] != 78) || (bytes[3] != 51) {
+    if (bytes[0] != 71) || (bytes[1] != 70) || (bytes[2] != 78) || (bytes[3] != 52) {
         return none();
     }
     mut r := Read { data: bytes, at: 4, ok: 1 };
@@ -205,12 +212,13 @@ fn decode_text(bytes: []u8, empty_text: u64) -> Unit {
     facts := rs(&mut r);
     regs := rs(&mut r);
     warns := rs(&mut r);
+    files := rs(&mut r);
     check := rs(&mut r);
     // The bytes after the last field would be a record this compiler did not write.
     if (r.ok == 0) || (r.at != r.data.len()) || (key.len() == 0) || ((text.len() == 0) && (empty_text == 0)) {
         return none();
     }
-    u := Unit { key: key, text: text, facts: facts, regs: regs, warns: warns };
+    u := Unit { key: key, text: text, facts: facts, regs: regs, warns: warns, files: files };
     want := sum(&u);
     if want.len() != check.len() {
         return none();
