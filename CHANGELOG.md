@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Units carry the body's FnOnce flow facts (a kind-11 registration: its once-summary, the calls that pass a FnOnce parameter on, and captures that taint one), so `once_solve` reaches the same answer on a replayed body as on a freshly compiled one (fnkey 22; fixes the spurious E6202 in `p6-linear-in-fnonce-direct-erased-and-forwarded` on a warm store).
 - A body that declares a generic local function is not a unit: the local function is a template declared by the body's own parse, and its specialisation request names a function a replay has not declared yet, so the body is compiled every run (the last `--unit-identity` failure, `local-fn-generic-ok`).
 - Units carry the `use` marks their body made (a kind-10 registration), so a replayed module still reports unused-import warnings (W0004) exactly as a fresh compile does; fnkey 21.
 - A body that retries (`c.retry`) keeps the warning and virtual-source marks of its first attempt, so the unit filed for the recompiled body carries the warnings the attempt printed; the per-function cache replay of a module now reproduces every body warning (the `--unit-identity` diagnostic mismatches).

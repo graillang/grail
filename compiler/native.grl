@@ -37789,6 +37789,9 @@ fn fn_regs_decode(c: &mut C, data: &[u8], ok: &mut u64) -> []FnReg {
                 types.push(fn_reg_type(&mut p, &mut c));
             }
             out.push(FnReg { kind: 2, template: template, types: types, data: []u8(), closures: []FnClosure(), debug: []DebugFunc() });
+        } else if kind == 11 {
+            data := iface_rs(&mut p);
+            out.push(FnReg { kind: 11, template: 0, types: []u64(), data: data, closures: []FnClosure(), debug: []DebugFunc() });
         } else if kind == 10 {
             data := iface_rs(&mut p);
             out.push(FnReg { kind: 10, template: 0, types: []u64(), data: data, closures: []FnClosure(), debug: []DebugFunc() });
@@ -38177,6 +38180,38 @@ fn fn_apply(c: &mut C, u: &fncache::Unit, regs: &[FnReg], line: u64, at: u64, cl
             drop_symbol_known(&mut c, types[0]);
         } else if kind == 8 {
             register_error_desc(&mut c, types[0]);
+        } else if kind == 11 {
+            mut r := fncache::Read { data: regs[i].data.clone(), at: 0, ok: 1 };
+            ns := fncache::rv(&mut r);
+            for _ in ns {
+                osym := fncache::rs(&mut r);
+                oinv := fncache::rv(&mut r);
+                odrp := fncache::rv(&mut r);
+                if r.ok == 0 {
+                    break;
+                }
+                c.once_summaries.push(OnceSummary { sym: osym, invoked: oinv, dropped: odrp });
+            }
+            ne := fncache::rv(&mut r);
+            for _ in ne {
+                efs := fncache::rs(&mut r);
+                efp := fncache::rv(&mut r);
+                ets := fncache::rs(&mut r);
+                etp := fncache::rv(&mut r);
+                if r.ok == 0 {
+                    break;
+                }
+                c.once_edges.push(OnceEdge { from_sym: efs, from_param: efp, to_sym: ets, to_param: etp });
+            }
+            nt := fncache::rv(&mut r);
+            for _ in nt {
+                ts := fncache::rs(&mut r);
+                tb := fncache::rv(&mut r);
+                if r.ok == 0 {
+                    break;
+                }
+                once_taint_add(&mut c, ts, tb);
+            }
         } else if kind == 10 {
             mut r := fncache::Read { data: regs[i].data.clone(), at: 0, ok: 1 };
             n := fncache::rv(&mut r);
@@ -38467,7 +38502,7 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     dep_surface := fn_dep_surface(&mut c, at, tok_end);
     place := fn_place(&mut c, at);
     mut key := []u8();
-    push_bytes(&mut key, "grail-fnkey 21\nunit ");
+    push_bytes(&mut key, "grail-fnkey 22\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -42111,6 +42146,9 @@ fn func(c: &mut C, pass: u64, public: u64) {
     }
     // A unit's text starts here, after the line that says where the function is.
     text_mark := c.out.len();
+    once_sum_mark := c.once_summaries.len();
+    once_edge_mark := c.once_edges.len();
+    once_taint_mark := c.once_taint_sym.len();
     mut warn_mark := c.warn_keys.len();
     if c.retry_warn_mark != 0 {
         warn_mark = c.retry_warn_mark - 1;
@@ -42673,6 +42711,33 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 }
                 produced.regs.push(10);
                 iface_ws(&mut produced.regs, um);
+            }
+            if (c.once_summaries.len() > once_sum_mark) || (c.once_edges.len() > once_edge_mark) || (c.once_taint_sym.len() > once_taint_mark) {
+                // The body's FnOnce flow facts (once_solve reads them after every body): its own
+                // summary, the calls that hand a FnOnce parameter on, and the captures that taint
+                // one. A replay restores them so a warm store gives the same answer as a fresh run.
+                mut om := []u8();
+                mut ns := c.once_summaries.len() - once_sum_mark;
+                iface_wv(&mut om, ns);
+                for si in once_sum_mark..c.once_summaries.len() {
+                    iface_ws(&mut om, c.once_summaries[si].sym);
+                    iface_wv(&mut om, c.once_summaries[si].invoked);
+                    iface_wv(&mut om, c.once_summaries[si].dropped);
+                }
+                iface_wv(&mut om, c.once_edges.len() - once_edge_mark);
+                for ei in once_edge_mark..c.once_edges.len() {
+                    iface_ws(&mut om, c.once_edges[ei].from_sym);
+                    iface_wv(&mut om, c.once_edges[ei].from_param);
+                    iface_ws(&mut om, c.once_edges[ei].to_sym);
+                    iface_wv(&mut om, c.once_edges[ei].to_param);
+                }
+                iface_wv(&mut om, c.once_taint_sym.len() - once_taint_mark);
+                for ti in once_taint_mark..c.once_taint_sym.len() {
+                    iface_ws(&mut om, c.once_taint_sym[ti]);
+                    iface_wv(&mut om, c.once_taint_bits[ti]);
+                }
+                produced.regs.push(11);
+                iface_ws(&mut produced.regs, om);
             }
             if wrapped {
                 // The wrapper's record: its symbol is the body's without `.proved`.
