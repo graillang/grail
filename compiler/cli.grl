@@ -179,12 +179,16 @@ fn say2(s: &[u8], t: &[u8]) {
     host::print(t);
     host::print("\n");
 }
-$copy struct Progress {
+struct Progress {
     enabled: bool,
     verbose: bool,
     tty: bool,
     color: bool,
     bar_shown: bool,
+    // A buffered progress display holds its lines until the pass that produced them is known
+    // to stand (a per-module build round that turns out to need another round is dropped).
+    buffered: bool,
+    capture: []u8,
 }
 fn progress_quiet() -> bool {
     return eq(host::env("GRAIL_QUIET"), "1");
@@ -252,7 +256,19 @@ fn progress_init(enabled: bool, verbose: bool) -> Progress {
         tty: tty,
         color: progress_color(tty),
         bar_shown: false,
+        buffered: false,
+        capture: []u8(),
     };
+}
+// End a buffered progress pass: write its lines out when `keep`, else discard them.
+fn progress_finish(p: &mut Progress, keep: bool) {
+    if p.buffered && keep && (p.capture.len() != 0) {
+        host::write_fd(2, p.capture);
+    }
+    p.capture = []u8();
+    p.buffered = false;
+    p.bar_shown = false;
+    return;
 }
 fn push_ansi(out: &mut []u8, code: &[u8]) {
     out.push(27);
@@ -401,6 +417,10 @@ fn push_progress_bar(
     return;
 }
 fn progress_bar_clear(p: &mut Progress) {
+    if p.buffered {
+        p.bar_shown = false;
+        return;
+    }
     if p.bar_shown {
         mut buf := []u8();
         push_clear_line(&mut buf);
@@ -410,7 +430,7 @@ fn progress_bar_clear(p: &mut Progress) {
     return;
 }
 fn progress_bar_draw(p: &mut Progress, verb: &[u8], done: u64, total: u64, active: &[u8]) {
-    if !p.enabled || !p.tty {
+    if !p.enabled || !p.tty || p.buffered {
         return;
     }
     mut buf := []u8();
@@ -442,7 +462,13 @@ fn progress_emit_line(
         push_dim(&mut buf, secondary, p.color);
     }
     buf.push(10);
-    host::write_fd(2, buf);
+    if p.buffered {
+        for bi in buf.len() {
+            p.capture.push(buf[bi]);
+        }
+    } else {
+        host::write_fd(2, buf);
+    }
     p.bar_shown = false;
     return;
 }
@@ -479,13 +505,19 @@ fn progress_emit_step(
         push_dim(&mut buf, dim_suffix, p.color);
     }
     buf.push(10);
-    if p.tty {
+    if p.tty && !p.buffered {
         push_progress_bar(&mut buf, bar_verb, done, total, active, p.color);
         p.bar_shown = true;
     } else {
         p.bar_shown = false;
     }
-    host::write_fd(2, buf);
+    if p.buffered {
+        for bi in buf.len() {
+            p.capture.push(buf[bi]);
+        }
+    } else {
+        host::write_fd(2, buf);
+    }
     return;
 }
 fn format_duration(ms: u64) -> []u8 {
@@ -1896,7 +1928,9 @@ fn compile_mode(
             env.push(copy("GRAIL_QUIET=1"));
         }
         mut progress_mode: u64 = 0;
-        if !quiet_flag && (diag.len() == 0) {
+        // A per-module child build (`GRAIL_PROGRESS_CHILD=1`) reports its steps to the parent's
+        // progress display; printing its own `[i/N]` lines would restart the counters mid-build.
+        if !quiet_flag && (diag.len() == 0) && !eq(host::env("GRAIL_PROGRESS_CHILD"), "1") {
             if verbose_flag {
                 progress_mode = 2;
             } else if ((cache != 0) && (store.quiet == 0)) || (groups.len() > 2) {
@@ -4658,6 +4692,7 @@ fn per_module_build(
     mut need_std_hit := false;
     total := gcount;
     mut prog := progress_init(progress_mode != 0, progress_mode == 2);
+    prog.buffered = true;
     build_start := host::now_ms();
     mut cached_count: u64 = 0;
     mut started_compiles: u64 = 0;
@@ -4922,6 +4957,7 @@ fn per_module_build(
                 host::close(pair[0]);
                 progress_bar_clear(&mut prog);
                 say("grail: could not start a compiler run for a module");
+                progress_finish(&mut prog, true);
                 return 1;
             }
             state[g] = 1;
@@ -4971,6 +5007,7 @@ fn per_module_build(
                 host::close(pair[0]);
                 progress_bar_clear(&mut prog);
                 say("grail: could not start backend compilation for a module");
+                progress_finish(&mut prog, true);
                 return 1;
             }
             state[best] = 6;
@@ -5036,6 +5073,7 @@ fn per_module_build(
                         state[ag] = 3;
                     }
                     collect_need_std(dir, &groups, &statuses, out_need_from, out_need_to);
+                    progress_finish(&mut prog, false);
                     return 79;
                 }
                 if said.len() != 0 {
@@ -5098,6 +5136,7 @@ fn per_module_build(
                         host::close(pipes[ag]);
                         host::wait(pids[ag]);
                     }
+                    progress_finish(&mut prog, true);
                     return 1;
                 }
                 if cache != 0 {
@@ -5112,6 +5151,7 @@ fn per_module_build(
                         host::wait(pids[ag]);
                     }
                     say("grail: could not write a module's link inputs");
+                    progress_finish(&mut prog, true);
                     return 1;
                 }
                 if cache != 0 {
@@ -5149,6 +5189,7 @@ fn per_module_build(
             say(
                 "grail: internal scheduler stalled on a cyclic module graph"
             );
+            progress_finish(&mut prog, true);
             return 1;
         }
         // In a non-check build where a module already failed (possibly ahead of `rec_q[0]` via
@@ -5163,6 +5204,7 @@ fn per_module_build(
                 state[ag] = 3;
             }
             collect_need_std(dir, &groups, &statuses, out_need_from, out_need_to);
+            progress_finish(&mut prog, false);
             return 79;
         }
         if !checking && build_failed && ((state[rec_q[0]] == 0) || (state[rec_q[0]] == 5)) {
@@ -5182,6 +5224,7 @@ fn per_module_build(
                     break;
                 }
             }
+            progress_finish(&mut prog, true);
             return 1;
         }
         // Stage D: poll active running workers for early atomic `.iface` publication and completion;
@@ -5193,6 +5236,7 @@ fn per_module_build(
             }
             progress_bar_clear(&mut prog);
             say("grail: a module is ready and nothing is running to wait for");
+            progress_finish(&mut prog, true);
             return 1;
         }
         mut focus := active_running[0];
@@ -5375,6 +5419,7 @@ fn per_module_build(
             cache_report(&mut store, 2, prog.verbose);
             cache_auto_gc(&mut store);
         }
+        progress_finish(&mut prog, true);
         return (failed != 0).u64();
     }
     mut thin_cache := []u8();
@@ -5385,6 +5430,7 @@ fn per_module_build(
         progress_linking(&mut prog, output, total);
     }
     if link_objects(output, target, emulation, &objects, &link, thin_cache, lib_kind, &exports) != 0 {
+        progress_finish(&mut prog, true);
         return 1;
     }
     if prog.enabled {
@@ -5437,6 +5483,7 @@ fn per_module_build(
     if cache != 0 {
         cache_auto_gc(&mut store);
     }
+    progress_finish(&mut prog, true);
     return 0;
 }
 // A unit's link inputs, as `write_unit_links` left them.
@@ -11867,7 +11914,115 @@ fn run_plan(o: &TestOptions, selected: &[[]u8], dir: &[u8], counts: &mut TestCou
     counts.* = TestCounts { passed, failed, skipped };
     return (failed != 0).u64();
 }
+// First differing lines between the original and the formatted text, for `fmt --check`:
+// prints up to three differing lines with their 1-based line numbers, or the line where one text
+// runs out. Returns the line number of the first difference (0 when identical).
+fn fmt_show_diff(original: &[u8], formatted: &[u8]) -> u64 {
+    mut i := 0;
+    mut a := 0;
+    mut b := 0;
+    mut line := 1;
+    mut first := 0;
+    mut shown := 0;
+    while true {
+        mut ae := a;
+        while (ae < original.len()) && (original[ae] != 10) {
+            ae += 1;
+        }
+        mut be := b;
+        while (be < formatted.len()) && (formatted[be] != 10) {
+            be += 1;
+        }
+        a_done := (a >= original.len()) && (ae == a);
+        b_done := (b >= formatted.len()) && (be == b);
+        if a_done && b_done {
+            break;
+        }
+        la := original[a..ae];
+        lb := formatted[b..be];
+        mut same := (ae - a) == (be - b);
+        if same {
+            mut k := 0;
+            while (k < (ae - a)) && (la[k] == lb[k]) {
+                k += 1;
+            }
+            same = k == (ae - a);
+        }
+        if !same {
+            if first == 0 {
+                first = line;
+            }
+            if shown < 3 {
+                shown += 1;
+                mut head := copy("  line ");
+                push_bytes(&mut head, decimal(line));
+                mut tag := ": formatted:";
+                if b_done {
+                    tag = ": formatted text ends before the original";
+                }
+                say2(head, tag);
+                if !b_done {
+                    say2("    ", lb);
+                }
+                say2("  original:", "");
+                if !a_done {
+                    say2("    ", la);
+                }
+            }
+        }
+        if a_done && !b_done {
+            // original ended: formatted has extra lines
+            b = be + 1;
+            line += 1;
+            while b < formatted.len() {
+                mut be2 := b;
+                while (be2 < formatted.len()) && (formatted[be2] != 10) {
+                    be2 += 1;
+                }
+                if shown < 3 {
+                    shown += 1;
+                    mut head := copy("  line ");
+                    push_bytes(&mut head, decimal(line));
+                    say2(head, ": formatted has an extra line:");
+                    say2("    ", formatted[b..be2]);
+                }
+                b = be2 + 1;
+                line += 1;
+            }
+            break;
+        }
+        if b_done && !a_done {
+            a = ae + 1;
+            line += 1;
+            while a < original.len() {
+                mut ae2 := a;
+                while (ae2 < original.len()) && (original[ae2] != 10) {
+                    ae2 += 1;
+                }
+                if shown < 3 {
+                    shown += 1;
+                    mut head := copy("  line ");
+                    push_bytes(&mut head, decimal(line));
+                    say2(head, ": the original has a line the formatted text drops:");
+                    say2("    ", original[a..ae2]);
+                }
+                a = ae2 + 1;
+                line += 1;
+            }
+            break;
+        }
+        a = ae + 1;
+        b = be + 1;
+        line += 1;
+    }
+    return first;
+}
 fn fmt_command(args: &[[]u8]) -> u64 {
+    if (args.len() == 1) && (eq(item(&args, 0), "--help") || eq(item(&args, 0), "-h")) {
+        say("grail fmt [--check] [--migrate] [--json] [FILES or DIRS]");
+        say("  formats Grail sources in place; --check prints the first differing lines and exits 1 when a file would change");
+        return 0;
+    }
     o := options(&args);
     mut files := [][]u8();
     if o.paths.len() == 0 {
@@ -11927,6 +12082,7 @@ fn fmt_command(args: &[[]u8]) -> u64 {
             say2(row, "\"}");
         } else if o.check != 0 {
             say2("would reformat ", f);
+            _ := fmt_show_diff(data, out);
         } else {
             if !eq(data, read_if_present(f)) || !cache_atomic_write_mode(f, out, info[3] & 511, false) {
                 say2("grail fmt: cannot publish edit to ", f);
@@ -14930,6 +15086,15 @@ pub fn run() -> u64 {
     while i < host::argc() {
         args.push(host::arg(i));
         i += 1;
+    }
+    // `grail <command> --help` (or -h) prints the command list and exits 0 instead of being refused
+    // as an unknown option.
+    for k in args.len() {
+        a := item(&args, k);
+        if eq(a, "--help") || eq(a, "-h") {
+            help();
+            return 0;
+        }
     }
     if eq(name, "build") {
         mut o := options(&args);

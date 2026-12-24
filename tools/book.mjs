@@ -1,4 +1,4 @@
-import { buildCompiler, assemble, execute, hostTarget, targetName, triples } from './native.mjs';
+import { buildCompiler, assemble, execute, hostTarget, linkInputs, targetName, triples } from './native.mjs';
 import { readFileSync, mkdirSync, writeFileSync, copyFileSync, rmSync, readdirSync } from 'node:fs';
 import { resolve, dirname, relative, join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -159,7 +159,10 @@ export function verifyExample(example, compiler, suppliedArgs, target = hostTarg
   }
   if (!result.success) throw new Error(`${example.id}: compilation failed\n${result.stdout}${result.stderr}`);
   const objects = example.c ? [compileC(example.c, directory, target)] : [];
-  const exe = assemble(asm, join(directory, 'program'), target, objects);
+  // The compiler's `// grail-link:` notes (a C library a module declares, e.g. `lib "c"` behind
+  // std socket/authority) join the example's own C fixture objects on the link line.
+  const linkArgs = [...new Set([...linkInputs(readFileSync(asm, 'utf8'), directory), ...objects])];
+  const exe = assemble(asm, join(directory, 'program'), target, linkArgs);
   writeFixtures(directory, example.fixtures);
   const execution = execute(exe, suppliedArgs ?? example.args ?? [], target, { cwd: directory });
   if (execution.error) throw execution.error;

@@ -11324,7 +11324,7 @@ fn hint_foreign_expected(c: &mut C, want: &[u8], found: &[u8]) {
         diag_help(&mut c, "tuple structs are not Grail syntax; write `struct Pair { first: u64, second: u64 }` or `distinct Pair = u64;`");
         return;
     }
-    if same(want, ";") && same(found, "as") {
+    if (same(want, ";") || same(want, ")") || same(want, ",") || same(want, "]")) && same(found, "as") {
         diag_help(&mut c, "Grail has no `as` cast: write `.u64()`, `.i64()`, `.f64()` or another explicit conversion method");
         return;
     }
@@ -44707,6 +44707,27 @@ fn resolve_interface_method_args(c: &mut C, contract: u64, ty: u64, args: []u64,
     fail(&mut c, "missing interface method");
     return 0;
 }
+// The standard-library module that defines one standard interface, for diagnostic help when a
+// generic bound names it without importing the module (or without the qualified path).
+fn std_interface_module(name: &[u8]) -> []u8 {
+    if same(name, "Clone") { return copy_bytes("clone"); }
+    if same(name, "Debug") { return copy_bytes("debug"); }
+    if same(name, "Default") { return copy_bytes("default"); }
+    if same(name, "Error") { return copy_bytes("errs"); }
+    if same(name, "Hash") { return copy_bytes("hash"); }
+    if same(name, "Read") || same(name, "Write") { return copy_bytes("io"); }
+    if same(name, "Iterator") || same(name, "IterExt") || same(name, "Reversible") || same(name, "Totals") {
+        return copy_bytes("iter");
+    }
+    if same(name, "Ord") { return copy_bytes("order"); }
+    if same(name, "Eq") || same(name, "Add") || same(name, "Sub") || same(name, "Mul")
+        || same(name, "Div") || same(name, "Rem") || same(name, "BitAnd") || same(name, "BitOr")
+        || same(name, "BitXor") || same(name, "Shl") || same(name, "Shr") || same(name, "Neg")
+        || same(name, "Not") || same(name, "Index") || same(name, "IndexMut") || same(name, "Num") {
+        return copy_bytes("ops");
+    }
+    return copy_bytes("");
+}
 fn check_interfaces(c: &mut C) {
     check_custom_derives(&mut c);
     for i in c.dyn_ifaces.len() {
@@ -44726,6 +44747,55 @@ fn check_interfaces(c: &mut C) {
             mut msg := copy_bytes("unknown interface in generic bound: `");
             push_bytes(&mut msg, name);
             push_bytes(&mut msg, "`");
+            if rf != 0 {
+                c.pos = rp;
+            }
+            // Say where the interface lives when the module is reachable but not imported.
+            mut gmod := copy_bytes("");
+            mut gfound := 0;
+            for gi in c.interfaces.len() {
+                if c.interfaces[gi].defined != 0 && same(c.interfaces[gi].name, name) {
+                    if gmod.len() == 0 {
+                        gmod = c.interfaces[gi].module.clone();
+                    }
+                    gfound += 1;
+                }
+            }
+            if gfound != 0 {
+                mut h := copy_bytes("write `use ");
+                push_bytes(&mut h, gmod);
+                push_bytes(&mut h, ";`, or qualify the bound as `");
+                push_bytes(&mut h, gmod);
+                push_bytes(&mut h, "::");
+                push_bytes(&mut h, name);
+                push_bytes(&mut h, "`");
+                diag_help(&mut c, h);
+            } else if module_available(&c, name) {
+                mut h := copy_bytes("`");
+                push_bytes(&mut h, name);
+                push_bytes(&mut h, "` is a module: write `use ");
+                push_bytes(&mut h, name);
+                push_bytes(&mut h, ";` or name the interface's module, as in `order::Ord`");
+                diag_help(&mut c, h);
+            } else {
+                sm := std_interface_module(name);
+                if sm.len() != 0 {
+                    mut h := copy_bytes("the standard interface `");
+                    push_bytes(&mut h, name);
+                    push_bytes(&mut h, "` lives in `");
+                    push_bytes(&mut h, sm);
+                    push_bytes(&mut h, "`: write `use ");
+                    push_bytes(&mut h, sm);
+                    push_bytes(&mut h, ";` and bound with `");
+                    push_bytes(&mut h, name);
+                    push_bytes(&mut h, "`, or write `");
+                    push_bytes(&mut h, sm);
+                    push_bytes(&mut h, "::");
+                    push_bytes(&mut h, name);
+                    push_bytes(&mut h, "`");
+                    diag_help(&mut c, h);
+                }
+            }
             if rf != 0 {
                 fail_in_file(&mut c, rf - 1, rp, msg);
             }
@@ -84899,6 +84969,7 @@ fn pat_fail_obligation(c: &mut C, ty: u64, ob: u64, at: u64) {
     }
     c.pos = at;
     diag_help(&mut c, "handle the error with `Ok(v)` / `Err(e)`, `?`, or `.ignore()`");
+    diag_help(&mut c, "when matching a result, a `_` arm hides the error: write `Err(_) => {}` (or `Err(e) => ...`) to discharge it explicitly");
     fail(&mut c, "result must be handled");
 }
 
@@ -93431,6 +93502,16 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
                     missing_import(&mut c, qmod);
                 }
                 hint_foreign_type(&mut c, second);
+                if same(qmod, "std") && module_available(&c, second) {
+                    mut h := copy_bytes("`");
+                    push_bytes(&mut h, second);
+                    push_bytes(&mut h, "` is a standard-library module, not a type: write `use ");
+                    push_bytes(&mut h, second);
+                    push_bytes(&mut h, ";` and call `");
+                    push_bytes(&mut h, second);
+                    push_bytes(&mut h, "::...`");
+                    diag_help(&mut c, h);
+                }
                 mut msg := copy_bytes("unknown type `");
                 push_bytes(&mut msg, second);
                 push_bytes(&mut msg, "` in `");
