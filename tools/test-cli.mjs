@@ -74,6 +74,26 @@ run(['fmt', messy]);
 assert.equal(readFileSync(messy, 'utf8'), readFileSync(join(root, 'tests/fmt/messy.expected.grl'), 'utf8'), 'golden formatting');
 assert.equal(run(['fmt', '--check', messy]).status, 0); checks++;
 
+// Trial 8: a long `if` expression stays `if cond {` on its line with both branches as blocks (the
+// condition is not split at `>=`), and `fmt --check` prints the differing original/formatted hunk.
+{
+  const dir = join(work, 'fmt-if-expr');
+  mkdirSync(dir, { recursive: true });
+  const src = join(dir, 'main.grl');
+  writeFileSync(src, 'fn route(x: u64) -> u64 { x }\nfn respond(a: &str, b: &str) -> u64 { a.len().u64() + b.len().u64() }\nfn main() {\n    parts := []u64[1, 2];\n    reply := if parts.len() >= 2 { route(parts[0]) } else { respond("400 Bad Request", "a very long error message that pushes this line past the hundred column limit for sure yes") };\n    println(f"{reply}");\n}\n');
+  const chk = run(['fmt', '--check', 'main.grl'], dir, false);
+  assert.equal(chk.status, 1, 'unformatted file reported');
+  assert.match(chk.stdout, /first difference at line 1/);
+  assert.match(chk.stdout, /^  - fn route\(x: u64\) -> u64 \{ x \}$/m, 'diff shows the original line with -');
+  assert.match(chk.stdout, /^  \+ fn route\(x: u64\) -> u64 \{$/m, 'diff shows the formatted line with +');
+  run(['fmt', 'main.grl'], dir);
+  const text = readFileSync(src, 'utf8');
+  assert.match(text, /^    reply := if parts\.len\(\) >= 2 \{$/m, 'if header stays on one line with its condition');
+  assert.match(text, /^    \} else \{$/m, 'else branch is a block');
+  assert.equal(run(['fmt', '--check', 'main.grl'], dir).status, 0, 'second pass is a fixed point');
+  checks += 4;
+}
+
 // Local spelling changes are mechanical, imports are type-directed. Check both
 // the text and behavior on each pass. Never infer an import from `sort` alone.
 for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'), 'utf8'))) {

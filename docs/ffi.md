@@ -946,7 +946,11 @@ word, with the header's parameter names positional as `a0`, `a1`, ... unless the
 recognised). In Grail code prefer the typed views the language checks for you: `&[u8]` / `&mut [u8]`
 for buffers with a length word, `&T` / `&mut T` or `&[T]` for structs and arrays (pass a struct to a
 `CMutPtr` parameter as `(&mut value).cptr_mut()` inside `unsafe`, a byte slice as `slice.cptr()`),
-and `CPtr` / `CMutPtr` only for genuinely opaque C pointers. A parameter that is a plain `CPtr`
+and `CPtr` / `CMutPtr` only for genuinely opaque C pointers. A struct passed as a `CMutPtr` parameter (a pointer to a `$c struct`) can be read
+afterwards through the reference the call borrowed (`(&mut value).cptr_mut()` keeps `value` live and
+unchanged in layout); bindgen emits `CPtr`/`CMutPtr` for every pointer because it cannot know a
+header's intent, so hand-write the declaration with `&[u8]`/`&mut T` when you want the checked view
+(that is the form the FFI chapter teaches and the one to prefer in Grail code). A parameter that is a plain `CPtr`
 counts as one address word exactly as the header declares; a `&[u8]` passes as two words (pointer
 then length) in calls (not on callbacks / `extern "C" fn` types, where only the raw pointer is
 allowed).
