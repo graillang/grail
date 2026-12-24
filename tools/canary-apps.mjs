@@ -18,6 +18,9 @@ const resync = args.includes('--resync');
 const release = args.includes('--release');
 const checkOnly = args.includes('--check-only');
 const verifyFacts = args.includes('--verify-facts') || process.env.CANARY_VERIFY_FACTS === '1';
+// `--with-tests` also stages each app's `tests/` (converted like src) so scratch copies can run
+// their own test suites (design-completion.md L334).
+const withTests = args.includes('--with-tests') || process.env.CANARY_WITH_TESTS === '1';
 const vf = verifyFacts ? ['--verify-facts'] : [];
 const targets = args.filter(a => !a.startsWith('-'));
 const want = new Set(targets.length ? (targets.includes('all') ? ['mothership', 'borg', 'abundance'] : targets) : ['mothership', 'borg', 'abundance']);
@@ -351,6 +354,10 @@ function stageMothership() {
     rmSync(dst, { recursive: true, force: true });
     mkdirSync(dst, { recursive: true });
     cpSync(join(srcRepo, 'src'), join(dst, 'src'), { recursive: true });
+    if (withTests && existsSync(join(srcRepo, 'tests'))) {
+      cpSync(join(srcRepo, 'tests'), join(dst, 'tests'), { recursive: true });
+      runConvert(join(dst, 'tests'));
+    }
     for (const sub of ['assets', 'web']) {
       if (existsSync(join(srcRepo, sub))) symlinkSync(join(srcRepo, sub), join(dst, sub));
     }
@@ -389,6 +396,16 @@ function stageBorg() {
     cpSync(join(srcRepo, 'borg/src'), join(dst, 'src'), { recursive: true });
     if (existsSync(join(srcRepo, 'borg/ui'))) symlinkSync(join(srcRepo, 'borg/ui'), join(dst, 'ui'));
     runConvert(join(dst, 'src'));
+    if (withTests && existsSync(join(srcRepo, 'borg/tests'))) {
+      cpSync(join(srcRepo, 'borg/tests'), join(dst, 'tests'), { recursive: true });
+      // Borg's tests read shared fixtures from the repo root's tests/fixtures and start the Code
+      // Mode worker from python/; symlink both read-only as the src copy needs.
+      if (existsSync(join(srcRepo, 'tests/fixtures'))) symlinkSync(join(srcRepo, 'tests/fixtures'), join(dst, 'tests/fixtures'));
+      if (existsSync(join(srcRepo, 'python'))) symlinkSync(join(srcRepo, 'python'), join(dst, 'python'));
+      if (existsSync(join(srcRepo, 'tools'))) symlinkSync(join(srcRepo, 'tools'), join(dst, 'tools'));
+      if (existsSync(join(srcRepo, '.borg'))) symlinkSync(join(srcRepo, '.borg'), join(dst, '.borg'));
+      runConvert(join(dst, 'tests'));
+    }
     writeFileSync(stamp, sha + '\n');
   }
   return { dst, sha };
@@ -407,6 +424,10 @@ function stageAbundance() {
       if (existsSync(join(srcRepo, sub))) symlinkSync(join(srcRepo, sub), join(dst, sub));
     }
     runConvert(join(dst, 'src'));
+    if (withTests && existsSync(join(srcRepo, 'tests'))) {
+      cpSync(join(srcRepo, 'tests'), join(dst, 'tests'), { recursive: true });
+      runConvert(join(dst, 'tests'));
+    }
     writeFileSync(stamp, sha + '\n');
   }
   return { dst, sha };
