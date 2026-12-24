@@ -65,7 +65,7 @@ bun tools/ci.mjs preflight > "$G/preflight.log" 2>&1 || exit 1
 C=$(bun tools/native.mjs build) || exit 1
 [ -x "$C" ] || { echo "no compiler: $C" >&2; exit 1; }
 case "$C" in /*) ;; *) C=$PWD/$C;; esac
-export GRAIL_COMPILER=$C GRAIL_FFI_COMPILER=$C
+export GRAIL_COMPILER=$C GRAIL_FFI_COMPILER=$C GRAIL_TEST_COMPILER=$C
 export GRAIL_SYSROOT_AARCH64=${GRAIL_SYSROOT_AARCH64:-/usr/aarch64-linux-gnu} GRAIL_SYSROOT_RISCV64=${GRAIL_SYSROOT_RISCV64:-/usr/riscv64-linux-gnu}
 echo "$C" > "$G/compiler.txt"
 # The aarch64 legs run under the repository's own qemu-aarch64 (tools/qemu/build.sh; docs/testing.md,

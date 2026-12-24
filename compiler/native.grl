@@ -1947,6 +1947,10 @@ struct C {
     // Compiler warnings & `$deprecated` tracking.
     deny_warnings: u64,
     warning_count: u64,
+    // Every warning this run printed, as its dedup key and its rendered text: a unit carries the
+    // ones a body emitted, and `fn_apply` prints them again when the body is replayed.
+    warn_keys: [][]u8,
+    warn_texts: [][]u8,
     reported_warnings: [][]u8,
     use_sites: []UseSite,
     auto_std_mods: [][]u8,
@@ -13744,7 +13748,7 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
             return;
         }
     }
-    c.reported_warnings.push(key);
+    c.reported_warnings.push(key.clone());
     c.warning_count += 1;
     saved_out := types::take(&mut c.out);
     saved_quiet := types::replace(&mut c.quiet, 0);
@@ -13790,6 +13794,8 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
         }
         diag_record_sev(&mut c, "warning", path, here, token_width, code, msg, &[]DiagLabel(), &helps);
     } else {
+        c.warn_keys.push(key.clone());
+        c.warn_texts.push(c.out.clone());
         host::write_fd(2, c.out);
     }
     c.quiet = saved_quiet;
@@ -37946,21 +37952,62 @@ fn fn_reg_type(p: &mut IR, c: &mut C) -> u64 {
 // PRODUCE, the last step: what the body just emitted handed the run, as a unit. The text starts
 // after the body's `.gbase` line; the facts are the ones recorded since `fact_mark`; the
 // registrations are the ones `fn_reg_drop` and `fn_reg_spec` wrote down.
-fn fn_unit_of(c: &mut C, key: []u8, text_mark: u64, fact_mark: u64) -> fncache::Unit {
+fn fn_warns_encode(c: &C, warn_mark: u64) -> []u8 {
+    mut out := []u8();
+    if c.warn_keys.len() <= warn_mark {
+        return out;
+    }
+    iface_wv(&mut out, c.warn_keys.len() - warn_mark);
+    for i in warn_mark..c.warn_keys.len() {
+        iface_ws(&mut out, c.warn_keys[i]);
+        iface_ws(&mut out, c.warn_texts[i]);
+    }
+    return out;
+}
+fn fn_unit_of(c: &mut C, key: []u8, text_mark: u64, fact_mark: u64, warn_mark: u64) -> fncache::Unit {
+    warns := fn_warns_encode(&c, warn_mark);
     // A check's unit has no text and no facts: a check writes neither, and a build refuses it.
     if c.check_only != 0 {
-        return fncache::Unit { key: key, text: []u8(), facts: []u8(), regs: c.fn_regs.clone() };
+        return fncache::Unit { key: key, text: []u8(), facts: []u8(), regs: c.fn_regs.clone(), warns: warns };
     }
     mut text := []u8();
     text.append(c.out[text_mark..c.out.len()]);
-    return fncache::Unit { key: key, text: text, facts: fn_facts_encode(&c, fact_mark), regs: c.fn_regs.clone() };
+    return fncache::Unit { key: key, text: text, facts: fn_facts_encode(&c, fact_mark), regs: c.fn_regs.clone(), warns: warns };
 }
 // APPLY: put a unit into the run, as the next function of the current part. The function takes its
 // ordinal, states the line its positions count from, and then the unit is everything else: its
 // text, its facts, and its registrations made again through the calls a fresh emission makes
 // (drop_ref_name, specialize) - so the drop walk and the specialisation queue see the same requests
 // in the same order whether the body was compiled in this run or in an earlier one.
+fn fn_warns_replay(c: &mut C, warns: &[u8]) {
+    if warns.len() == 0 {
+        return;
+    }
+    mut r := fncache::Read { data: warns.to_vec(), at: 0, ok: 1 };
+    n := fncache::rv(&mut r);
+    for i in n {
+        key := fncache::rs(&mut r);
+        text := fncache::rs(&mut r);
+        if r.ok == 0 {
+            return;
+        }
+        mut seen := false;
+        for j in c.reported_warnings.len() {
+            if same(c.reported_warnings[j], key) {
+                seen = true;
+            }
+        }
+        if seen {
+            continue;
+        }
+        c.reported_warnings.push(key);
+        c.warning_count += 1;
+        host::write_fd(2, text);
+    }
+    return;
+}
 fn fn_apply(c: &mut C, u: &fncache::Unit, regs: &[FnReg], line: u64, at: u64, claim_alloc: u64, claim_panic: u64, claim_block: u64) {
+    fn_warns_replay(&mut c, u.warns);
     k := c.lunit;
     // A validating replay borrows its ordinal without spending it (scope_begin), and so does its unit.
     if (c.validating == 0) && (k != 0) && (k <= c.fnext.len()) {
@@ -38319,7 +38366,7 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
     dep_surface := fn_dep_surface(&mut c, at, tok_end);
     place := fn_place(&mut c, at);
     mut key := []u8();
-    push_bytes(&mut key, "grail-fnkey 18\nunit ");
+    push_bytes(&mut key, "grail-fnkey 19\nunit ");
     push_bytes(&mut key, unit);
     push_bytes(&mut key, "\nprefix ");
     push_bytes(&mut key, c.lpart);
@@ -39855,6 +39902,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         open_pending: s.open_pending,
         deny_warnings: s.deny_warnings,
         warning_count: 0,
+        warn_keys: [][]u8(),
+        warn_texts: [][]u8(),
         reported_warnings: [][]u8(),
         use_sites: []UseSite(),
         auto_std_mods: [][]u8(),
@@ -40626,7 +40675,7 @@ fn par_record_move(c: &mut C, at_off: u64, kind: u64, u: fncache::Unit) {
         if kind == 0 {
             c.par_items.push(ParItem { file: c.file, off: at_off, kind: 0, unit: fncache::none() });
         } else if c.check_only != 0 {
-            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key, text: []u8(), facts: []u8(), regs: u.regs } });
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key, text: []u8(), facts: []u8(), regs: u.regs, warns: u.warns } });
         } else {
             c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: u });
         }
@@ -40640,9 +40689,9 @@ fn par_record(c: &mut C, at_off: u64, kind: u64, u: &fncache::Unit) {
         if kind == 0 {
             c.par_items.push(ParItem { file: c.file, off: at_off, kind: 0, unit: fncache::none() });
         } else if c.check_only != 0 {
-            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key.clone(), text: []u8(), facts: []u8(), regs: u.regs.clone() } });
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key.clone(), text: []u8(), facts: []u8(), regs: u.regs.clone(), warns: u.warns.clone() } });
         } else {
-            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key.clone(), text: u.text.clone(), facts: u.facts.clone(), regs: u.regs.clone() } });
+            c.par_items.push(ParItem { file: c.file, off: at_off, kind: kind, unit: fncache::Unit { key: u.key.clone(), text: u.text.clone(), facts: u.facts.clone(), regs: u.regs.clone(), warns: u.warns.clone() } });
         }
         return;
     }
@@ -40654,7 +40703,7 @@ fn par_record(c: &mut C, at_off: u64, kind: u64, u: &fncache::Unit) {
     } else if c.check_only != 0 {
         // A check run writes no assembly and runs no optimiser: what the parent needs of a checked
         // body is that it checked, and what it asks of the run - its registrations.
-        checked := fncache::Unit { key: u.key.clone(), text: []u8(), facts: []u8(), regs: u.regs.clone() };
+        checked := fncache::Unit { key: u.key.clone(), text: []u8(), facts: []u8(), regs: u.regs.clone(), warns: u.warns.clone() };
         iface_ws(&mut c.par_buf, fncache::encode(&checked));
     } else {
         iface_ws(&mut c.par_buf, fncache::encode(u));
@@ -40853,7 +40902,7 @@ fn dr_save(c: &mut C) {
     text.append(c.dw);
     mut name := copy_bytes("dr-");
     push_bytes(&mut name, fncache::hash(c.dr_key));
-    u := fncache::Unit { key: c.dr_key.clone(), text: text, facts: []u8(), regs: []u8() };
+    u := fncache::Unit { key: c.dr_key.clone(), text: text, facts: []u8(), regs: []u8(), warns: []u8() };
     fn_save_unit(&mut c, name, &u);
     c.fn_used.push(name);
     return;
@@ -41032,7 +41081,7 @@ fn dr_fast(c: &mut C, position: u64, claim_alloc: u64, claim_panic: u64, claim_b
     }
     c.dr_at = k + 1;
     rbytes := c.dr_regs[k].clone();
-    mut u := fncache::Unit { key: c.dr_name[k].clone(), text: []u8(), facts: []u8(), regs: rbytes.clone() };
+    mut u := fncache::Unit { key: c.dr_name[k].clone(), text: []u8(), facts: []u8(), regs: rbytes.clone(), warns: []u8() };
     if c.check_only == 0 {
         // A build needs the text: the unit itself, as filed (a check unit has none and is a miss).
         dname := c.dr_name[k].clone();
@@ -41956,6 +42005,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     }
     // A unit's text starts here, after the line that says where the function is.
     text_mark := c.out.len();
+    warn_mark := c.warn_keys.len();
     mut body_symbol := []u8();
     push_bytes(&mut body_symbol, export_symbol);
     if (c.target == 3) && (export == 2) {
@@ -42461,7 +42511,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
             }
         }
         if unit_ok != 0 {
-            mut produced := fn_unit_of(&mut c, fn_key_text, text_mark, fact_mark);
+            mut produced := fn_unit_of(&mut c, fn_key_text, text_mark, fact_mark, warn_mark);
             if closure_bytes.len() != 0 {
                 closure_bytes.append(produced.regs);
                 produced.regs = closure_bytes;
@@ -81290,6 +81340,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         cl_edges := c.fx_edge_from.len();
         fx_begin(&mut c, cl_fx, "closure", file, start, 0, 0, 0);
         cl_text_mark := c.out.len();
+        cl_warn_mark := c.warn_keys.len();
         // A closure of a specialisation is weak like the specialisation: func_directive states the
         // binding once, so a per-module object never sees `.globl` turn `.weak`.
         mut mark := 0;
@@ -81525,7 +81576,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
                 }
             }
             if unit_ok != 0 {
-                mut produced := fn_unit_of(&mut c, cl_key_text, cl_text_mark, cl_fact_mark);
+                mut produced := fn_unit_of(&mut c, cl_key_text, cl_text_mark, cl_fact_mark, cl_warn_mark);
                 effect := fx_unit_record(&mut c, cl_fx, cl_text_mark, start, cl_edges);
                 if effect.len() != 0 {
                     produced.regs.push(3);
@@ -114656,6 +114707,8 @@ pub fn run_compiler() -> u64 {
         open_pending: 0,
         deny_warnings: 0,
         warning_count: 0,
+        warn_keys: [][]u8(),
+        warn_texts: [][]u8(),
         reported_warnings: [][]u8(),
         use_sites: []UseSite(),
         auto_std_mods: [][]u8(),
