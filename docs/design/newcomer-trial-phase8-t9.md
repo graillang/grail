@@ -18,8 +18,8 @@ call and "write `Node<K>::leaf(...)`".
 | **Total** | **4 / 4** | **2** | **2** | **0** | **0** | **4** |
 
 Trials 1-9: 14 / 9 / 8 / 7 / 5 / 7 / 4 / 5 / 4. **Not clean**, but two of four tasks are friction-free (the first
-clean http_server, and zero_alloc_codec for the second trial in a row), and for the third trial running there are no
-bugs and no poor messages.
+clean http_server, and zero_alloc_codec for the second trial in a row), and this trial has no bugs
+and no poor messages (trial 8 had one bug and two poor messages; trial 7 had one poor message).
 
 ## Items
 1. **limitation (generic_btree): `order::Ord` does not include `ops::Eq`** — owner decision (9th tester in a row).
