@@ -326,6 +326,22 @@ total := task_scope(|sc| -> u64 {
 });
 ```
 
+What a spawned task may capture is narrower than a plain closure's captures: an owned value moved
+in (`[move value]`), or a **shared borrow the `task_scope` body itself holds** (`[&flag]` where the
+body borrows `flag`). A task cannot hold a `&mut` borrow, cannot borrow a body-local value, and
+cannot borrow a reference parameter of a helper function that merely takes `&Scope`: spawn from
+inside the `task_scope` body instead. To share a flag with tasks, have the body borrow it and give
+the task `&flag`. When the body itself has an explicit capture list, list what tasks need there too,
+so the body can hand it on:
+
+```grl
+stop := Atomic::new(false);
+task_scope([move server, &stop] |sc| -> u64 {
+    sc.spawn([move server, &stop] || { server.serve(&stop); });
+    1
+});
+```
+
 For two tasks, `task::all(a, b)` returns both results as a pair, `task::race(a, b)` returns the
 first to finish and cancels the other (a task that never waits or checks is joined at scope exit), and `task::first_ok(a, b)` returns the first successful
 `E!A` result (or the first error if both fail).
