@@ -877,6 +877,16 @@ function spawnAsync(cmd, argv, opts) {
 async function runCell(compiler, workRoot, c) {
   const dir = join(workRoot, c.id.replace(/[^A-Za-z0-9_.-]+/g, '_'));
   mkdirSync(dir, { recursive: true });
+  try {
+    return await runCellBody(compiler, workRoot, c, dir);
+  } finally {
+    // Each cell's compiled binary is tens of kilobytes and the full run builds thousands; keeping
+    // them all until the end exhausts a per-user /tmp quota. Delete the cell directory as soon as it
+    // is graded (GRAIL_COMPOSITION_KEEP=1 keeps them for inspection).
+    if (process.env.GRAIL_COMPOSITION_KEEP !== '1') rmSync(dir, { recursive: true, force: true });
+  }
+}
+async function runCellBody(compiler, workRoot, c, dir) {
   const srcPath = join(dir, 'main.grl');
   const binPath = join(dir, 'prog');
   writeFileSync(srcPath, c.source + '\n');
