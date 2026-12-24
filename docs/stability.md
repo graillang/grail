@@ -251,7 +251,7 @@ compatibility-relevant changes made while resolving its decisions. For source bu
 earlier compiler in this line, rebuild generated `.iface` files (current format 28), then:
 
 - Replace the retired byte forwarders with methods: `bytes::find_byte(s, from, b)` becomes
-  `s.find_byte(from, b)`, `bytes::load_u64(s, at)` becomes `s.load_u64_le(at)`, and
+  `s.find_byte(from, b)` (returning `u64?`, `None` when absent), `bytes::load_u64(s, at)` becomes `s.load_u64_le(at)`, and
   `bytes::copy_back(&mut v, d, n)` becomes `v.copy_back(d, n)`.
 - Keep `$no_block FnOnce` on lock callbacks. A callback that transfers ownership is valid; one
   that leaves a blocking destructor for cleanup while the lock is held is rejected (`effect` or

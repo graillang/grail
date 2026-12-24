@@ -1,6 +1,7 @@
 module bump;
 use clone;
 use host;
+use vecs;
 
 // Only the cursor changes through shared access. It lives at block[0]; payload starts on
 // the next cache line. Raw storage makes the owner thread-affine. No per-value drop log.
@@ -291,12 +292,12 @@ impl Region {
             Some(v) => v,
             None => { return None; },
         };
-        if !v.try_extend_from_slice(src) {
-            return None;
+        match v.try_extend_from_slice(src) {
+            Ok(_) => {},
+            Err(_) => { return None; },
         }
         return Some(v);
     }
-
     pub fn vec_from<a, T: Plain>(&a self, src: &[T]) -> RegionVec<a, T> {
         return self.try_vec_from(src).expect("region: out of capacity for vec_from");
     }
@@ -409,46 +410,49 @@ impl<a, T: Plain> RegionSlice<a, T> {
             self.first.add(i * self.first.cast(T).plain_words()).cast(T)
         }
     }
-    pub fn get<b>(&b self, i: u64) -> &b T {
+    // Every element as a slice view of the region's storage.
+    pub fn as_slice<b>(&b self) -> &b [T] {
         unsafe {
-            self.at(i).plain_ref()
+            self.first.cast(T).as_slice(self.count)
         }
     }
-    pub fn get_mut<b>(&b mut self, i: u64) -> &b mut T {
+    pub fn as_mut_slice<b>(&b mut self) -> &b mut [T] {
         unsafe {
-            self.at(i).plain_mut()
+            self.first.cast(T).as_mut_slice(self.count)
         }
     }
-    pub fn try_get<b>(&b self, i: u64) -> (&b T)? {
+    pub fn get<b>(&b self, i: u64) -> (&b T)? {
         if self.count <= i {
             return None;
         }
-        Some(self.get(i))
+        s := self.as_slice();
+        Some(&s[i])
     }
-    pub fn try_get_mut<b>(&b mut self, i: u64) -> (&b mut T)? {
+    pub fn get_mut<b>(&b mut self, i: u64) -> (&b mut T)? {
         if self.count <= i {
             return None;
         }
-        Some(self.get_mut(i))
+        mut s := self.as_mut_slice();
+        Some(&mut s[i])
     }
     pub fn first<b>(&b self) -> (&b T)? {
-        self.try_get(0)
+        self.get(0)
     }
     pub fn last<b>(&b self) -> (&b T)? {
         if self.count == 0 {
             return None;
         }
-        self.try_get(self.count - 1)
+        self.get(self.count - 1)
     }
     pub fn first_mut<b>(&b mut self) -> (&b mut T)? {
-        self.try_get_mut(0)
+        self.get_mut(0)
     }
     pub fn last_mut<b>(&b mut self) -> (&b mut T)? {
         if self.count == 0 {
             return None;
         }
         idx := self.count - 1;
-        self.try_get_mut(idx)
+        self.get_mut(idx)
     }
 }
 
@@ -576,22 +580,23 @@ impl<a, T: Plain> RegionVec<a, T> {
         }
         return true;
     }
-    pub fn try_push(&mut self, value: T) -> bool {
+    pub fn try_push(&mut self, value: T) -> vecs::AllocError!() {
         if self.len == self.cap {
             need := self.len + 1;
             if !self.grow_to(need) {
-                return false;
+                return vecs::AllocError {};
             }
         }
         unsafe {
             self.data.add(self.len * self.stride).cast(T).write_slice_elem(value);
         }
         self.len += 1;
-        return true;
+        ()
     }
     pub fn push(&mut self, value: T) {
-        if !self.try_push(value) {
-            panic("region: out of capacity for vec push");
+        match self.try_push(value) {
+            Ok(_) => {},
+            Err(_) => panic("region: out of capacity for vec push"),
         }
     }
     pub fn pop(&mut self) -> T? {
@@ -603,14 +608,14 @@ impl<a, T: Plain> RegionVec<a, T> {
             return Some(self.data.add(self.len * self.stride).cast(T).read_slice_elem());
         }
     }
-    pub fn try_extend_from_slice(&mut self, src: &[T]) -> bool {
+    pub fn try_extend_from_slice(&mut self, src: &[T]) -> vecs::AllocError!() {
         n := src.len();
         if n == 0 {
-            return true;
+            return ();
         }
         need := self.len + n;
         if !self.grow_to(need) {
-            return false;
+            return vecs::AllocError {};
         }
         for i in n {
             unsafe {
@@ -618,11 +623,12 @@ impl<a, T: Plain> RegionVec<a, T> {
             }
         }
         self.len += n;
-        return true;
+        ()
     }
     pub fn extend_from_slice(&mut self, src: &[T]) {
-        if !self.try_extend_from_slice(src) {
-            panic("region: out of capacity for vec extend");
+        match self.try_extend_from_slice(src) {
+            Ok(_) => {},
+            Err(_) => panic("region: out of capacity for vec extend"),
         }
     }
     pub fn as_slice<b>(&b self) -> &b [T] {
@@ -644,22 +650,14 @@ impl<a, T: Plain> RegionVec<a, T> {
         p := unsafe { self.data.cast(T) };
         slice_mut_at(self.owner, p, self.len)
     }
-    pub fn get<b>(&b self, i: u64) -> &b T {
-        s := self.as_slice();
-        &s[i]
-    }
-    pub fn get_mut<b>(&b mut self, i: u64) -> &b mut T {
-        mut s := self.as_mut_slice();
-        &mut s[i]
-    }
-    pub fn try_get<b>(&b self, i: u64) -> (&b T)? {
+    pub fn get<b>(&b self, i: u64) -> (&b T)? {
         if self.len <= i {
             return None;
         }
         s := self.as_slice();
         Some(&s[i])
     }
-    pub fn try_get_mut<b>(&b mut self, i: u64) -> (&b mut T)? {
+    pub fn get_mut<b>(&b mut self, i: u64) -> (&b mut T)? {
         if self.len <= i {
             return None;
         }
@@ -667,12 +665,12 @@ impl<a, T: Plain> RegionVec<a, T> {
         Some(&mut s[i])
     }
     pub fn first<b>(&b self) -> (&b T)? {
-        self.try_get(0)
+        self.get(0)
     }
     pub fn last<b>(&b self) -> (&b T)? {
         if self.len == 0 {
             return None;
         }
-        self.try_get(self.len - 1)
+        self.get(self.len - 1)
     }
 }

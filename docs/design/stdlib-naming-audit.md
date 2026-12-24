@@ -41,3 +41,12 @@ Full audit of all **1,100 `pub fn` declarations** across all **58 `lib/*.grl` mo
   3. Case helpers split across three spellings: `strings::to_ascii_upper`/`lower`, `scalar::char::to_ascii_uppercase`/`lowercase`, and `utf8::to_upper`/`lower` — unify on `to_ascii_uppercase`/`to_ascii_lowercase` (or `to_ascii_upper`/`lower`).
   4. `hash.grl:549,581` defines `f64::to_bits` / `f32::to_bits` while `scalar.grl:897,923` defines `f64::from_bits` / `f32::from_bits` — move `to_bits` into `scalar.grl` beside `from_bits` so `f64::to_bits` is auto-loaded in the prelude.
   5. `fs.grl:229,882` has both `Path::to_bytes` and `to_path` returning `[]u8` — verify whether one is redundant.
+
+## 3. Landing Status (Phase 8, B1.6)
+
+Landed on `main`:
+- **A (`bump::get` / `try_push`):** `RegionSlice::get`/`get_mut` and `RegionVec::get`/`get_mut` now return `(&T)?` / `(&mut T)?` (matching every other container); `try_get`/`try_get_mut` removed; `RegionSlice` gained `as_slice`/`as_mut_slice`; `RegionVec::try_push`/`try_extend_from_slice` return `vecs::AllocError!()`.
+- **C (`bytes::find_byte`):** now `find_byte(&self, from: u64, b: u8) -> u64?` (`None` when absent), removing the length sentinel; all `compiler/`, `lib/` and test callers updated.
+- **D (`tz::Zone::from_local`):** renamed to `resolve_local` (returns `Resolution`, not a `Self` constructor); book and tests updated.
+- **B (`try_join` vs `try_recv`):** documented in `docs/defaults.md` D14 and `grail guide tasks` (`try_join` blocks and delivers `TaskFailure!R`; `try_recv`/`try_lock` are non-blocking).
+- `to_bits` on `f64`/`f32` is already a compiler builtin (not in `hash.grl`, which only defines `CanonicalF64::to_bits`/`CanonicalF32::to_bits`), so no move was needed.

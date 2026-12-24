@@ -368,7 +368,7 @@ own failure - it exits 127 - while `spawn` answers an error only when no child c
 
 `tz` reads the system's tzdata. A `TimeZone` is a value loaded from a TZif file, and every question
 about it is answered from that file: `offset_at`, `abbreviation_at`, `is_dst_at` and `to_local` take
-an instant, and `from_local` goes the other way.
+an instant, and `resolve_local` goes the other way.
 
 ```grl
 use tz;
@@ -380,7 +380,7 @@ fn main() {
     println(f"{zone.abbreviation_at(1780000000).to_text_lossy()}"); // CEST
     println(f"{zone.to_local(1780000000).show()}"); // the wall clock there
     twice := tz::local(2026, 10, 25, 2, 30, 0); // the hour that happens twice
-    match zone.from_local(&twice) {
+    match zone.resolve_local(&twice) {
         .Ambiguous(pair) => {
             println(f"{pair.earlier()}");
             println(f"{pair.later()}");
