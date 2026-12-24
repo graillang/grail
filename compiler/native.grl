@@ -13760,16 +13760,7 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
             return;
         }
     }
-    // A diagnostic re-run (`next_error`, `--reported`) already printed this warning: do not print
-    // or count it a second time.
-    for i in c.reported.len() {
-        if same(c.reported[i], key) {
-            c.reported_warnings.push(key);
-            return;
-        }
-    }
     c.reported_warnings.push(key.clone());
-    c.reported.push(key.clone());
     c.warning_count += 1;
     saved_out := types::take(&mut c.out);
     saved_quiet := types::replace(&mut c.quiet, 0);
@@ -14002,15 +13993,29 @@ fn next_error(c: &mut C, key: &[u8]) {
     run.push(copy_bytes("--skip-body"));
     run.push(at);
     if key.len() != 0 {
-        // Every key this run printed - errors and warnings alike - so the re-run does not print
-        // or count them again.
+        // Every diagnostic this run printed - the errors and the warnings - so the re-run does not
+        // print or count them again.
         for i in c.reported.len() {
             run.push(copy_bytes("--reported"));
             run.push(c.reported[i].clone());
         }
+        for i in c.reported_warnings.len() {
+            run.push(copy_bytes("--reported-warning"));
+            run.push(c.reported_warnings[i].clone());
+        }
     }
-    for i in host::argc() - 1 {
-        run.push(host::arg(i + 1));
+    mut ai := 1;
+    while ai < host::argc() {
+        arg := host::arg(ai);
+        // The keys this run inherited are re-sent from the lists above, once each: copying the
+        // parent's `--reported` flags too would multiply them on every re-run and inflate the
+        // summary count.
+        if same(arg, "--reported") || same(arg, "--reported-warning") {
+            ai += 2;
+            continue;
+        }
+        run.push(arg);
+        ai += 1;
     }
     host::command(run);
     return;
@@ -38125,7 +38130,6 @@ fn fn_warns_replay(c: &mut C, warns: &[u8]) {
         if seen {
             continue;
         }
-        c.reported.push(key.clone());
         c.reported_warnings.push(key);
         c.warning_count += 1;
         host::write_fd(2, text);
@@ -115920,6 +115924,14 @@ pub fn run_compiler() -> u64 {
                 fail_option(&mut c, "--reported needs a key");
             }
             c.reported.push(copy_bytes(host::arg(offset + 2)));
+            offset += 2;
+        } else if same(option, "--reported-warning") {
+            // Internal: a warning an earlier run of this same compile already printed, so a
+            // diagnostic re-run neither prints nor counts it a second time.
+            if argc < offset + 3 {
+                fail_option(&mut c, "--reported-warning needs a key");
+            }
+            c.reported_warnings.push(copy_bytes(host::arg(offset + 2)));
             offset += 2;
         } else if same(option, "--forbid-ambient-host") {
             c.forbid_ambient = 1;
