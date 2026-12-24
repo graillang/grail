@@ -1,5 +1,6 @@
 ## Unreleased
 
+- `tools/canary-apps.mjs` accepts `--verify-facts` (or `CANARY_VERIFY_FACTS=1`) to run scratch-app checks/builds with the fact cross-check enabled.
 - Fix: `fn(&T) -> U` / `extern "C" fn` pointer types parse in their own elision scope like `Fn` types, so `fn(&u64) -> u64` works in a struct field and `fn(&P) -> &Q` ties a single input borrow to the result (multi-input output elision still refused).
 - Fix: closure refusals describe a compiler-generated lifetime in words (`a borrow made in this function`, `a borrow from the enclosing closure`) instead of printing `#1`/`env`, and type diagnostics omit generated lifetimes from callable/dyn spellings.
 - Fix: closure-literal annotated parameters no longer share region IDs with the enclosing function's lifetimes (the temp namespace is padded above them and new lifetimes are merged back); an `Owned` closure capturing a `Mutex::lock` borrow is refused again (`this closure captures a borrow its type does not name`).

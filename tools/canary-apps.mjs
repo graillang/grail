@@ -17,6 +17,8 @@ const args = process.argv.slice(2);
 const resync = args.includes('--resync');
 const release = args.includes('--release');
 const checkOnly = args.includes('--check-only');
+const verifyFacts = args.includes('--verify-facts') || process.env.CANARY_VERIFY_FACTS === '1';
+const vf = verifyFacts ? ['--verify-facts'] : [];
 const targets = args.filter(a => !a.startsWith('-'));
 const want = new Set(targets.length ? (targets.includes('all') ? ['mothership', 'borg', 'abundance'] : targets) : ['mothership', 'borg', 'abundance']);
 
@@ -447,7 +449,7 @@ if (want.has('mothership')) {
   const { dst, sha } = stageMothership();
   const cacheDir = join(CANARY_ROOT, 'cache/mothership');
   mkdirSync(cacheDir, { recursive: true });
-  const cmd = [checkOnly ? 'check' : 'build', ...(checkOnly ? [] : ['--cache']), ...(release ? ['--release'] : [])];
+  const cmd = [checkOnly ? 'check' : 'build', ...(checkOnly ? [] : ['--cache']), ...(release ? ['--release'] : []), ...vf];
   console.log(`[canary] mothership (${sha}): grail ${cmd.join(' ')}`);
   const r = spawnSync(compiler, cmd, { cwd: dst, env: { ...baseEnv, GRAIL_CACHE_DIR: cacheDir }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const dt = ((Date.now() - t0) / 1000).toFixed(1);
@@ -481,8 +483,8 @@ if (want.has('borg')) {
   let borgOk = true;
   for (const [bname, entry] of bins) {
     const cmd = checkOnly
-      ? ['check', ...roots, join(dst, 'src/bin', entry)]
-      : ['build', '--cache', ...(release ? ['--release'] : []), ...roots, '-o', join(outDir, bname), join(dst, 'src/bin', entry)];
+      ? ['check', ...vf, ...roots, join(dst, 'src/bin', entry)]
+      : ['build', '--cache', ...(release ? ['--release'] : []), ...vf, ...roots, '-o', join(outDir, bname), join(dst, 'src/bin', entry)];
     const r = spawnSync(compiler, cmd, {
       cwd: dst,
       env: { ...baseEnv, GRAIL_CACHE_DIR: cacheDir, GRAIL_LINKER: '/home/shulgin/agent/borg/tools/borg-link.sh' },
@@ -511,8 +513,8 @@ if (want.has('abundance')) {
   mkdirSync(outDir, { recursive: true });
   const inputs = parseAbundanceInputs().map(p => p.startsWith('abundance/') ? p.slice('abundance/'.length) : join(root, p));
   const cmd = checkOnly
-    ? ['check', '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), ...inputs]
-    : ['build', '--cache', ...(release ? ['--release'] : []), '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), '-o', join(outDir, 'ab-engine-grail'), ...inputs];
+    ? ['check', ...vf, '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), ...inputs]
+    : ['build', '--cache', ...(release ? ['--release'] : []), ...vf, '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), '-o', join(outDir, 'ab-engine-grail'), ...inputs];
   console.log(`[canary] abundance (${sha}, ${inputs.length} inputs): grail ${cmd[0]}`);
   const r = spawnSync(compiler, cmd, {
     cwd: dst,
