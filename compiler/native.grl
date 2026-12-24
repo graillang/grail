@@ -23925,6 +23925,38 @@ fn load_file(c: &mut C, index: u64) {
                 return;
             }
         }
+        if 1000000 <= index {
+            // A virtual source (an f-string hole, a generic body an interface carried) made while
+            // this body compiles: its text lives in this C's own `virt_text`, so the worker
+            // tokenises it itself instead of reading the parent's file cache.
+            vpath := c.virt_path[index - 1000000].clone();
+            vsrc := c.virt_text[index - 1000000].clone();
+            vtoks := merge_shift_assign(lexer::tokenize(vsrc));
+            c.toks = vtoks;
+            c.src = vsrc;
+            mut vbmatch := []u64();
+            mut vbstack := []u64();
+            for i in c.toks.len() {
+                vbmatch.push(0);
+                k := c.toks[i].kind;
+                if k == 123 {
+                    vbstack.push(i);
+                } else if (k == 125) && (vbstack.len() != 0) {
+                    vopen := vbstack.pop() ?? panic("vbstack is not empty");
+                    vbmatch[vopen] = i + 1;
+                }
+                if k == 992 {
+                    c.file = index;
+                    c.pos = i;
+                    fail(&mut c, "source is not valid UTF-8");
+                }
+            }
+            c.brace_match = vbmatch;
+            c.par_toks_owned = 1;
+            c.file_loaded = index + 1;
+            load_file_reset(&mut c);
+            return;
+        }
         if c.par_me != 0 {
             assert(false);
         }
@@ -72240,7 +72272,40 @@ fn virtual_expr(c: &mut C, offset: u64, text: &[u8]) -> Val {
     saved_none_start := c.none_start;
     saved_none_end := c.none_end;
     saved_scope_end := c.scope_end;
-    load_file(&mut c, file);
+    // A body worker (read-only file cache) parses the hole from its own copy of the text: the
+    // hole's tokens are swapped in for the duration of the expression and the outer file's
+    // tokens are put back afterwards, so the worker never loads a file into the shared cache.
+    worker := c.par_thr_ro != 0;
+    mut outer_toks := []lexer::Token();
+    mut outer_src := []u8();
+    mut outer_bm := []u64();
+    mut outer_loaded := 0;
+    if worker {
+        outer_toks = types::take(&mut c.toks);
+        outer_src = types::take(&mut c.src);
+        outer_bm = types::take(&mut c.brace_match);
+        outer_loaded = types::replace(&mut c.file_loaded, 0);
+        hole_src := text.to_vec();
+        hole_toks := merge_shift_assign(lexer::tokenize(hole_src));
+        c.toks = hole_toks;
+        c.src = hole_src;
+        mut hbm := []u64();
+        mut hbs := []u64();
+        for i in c.toks.len() {
+            hbm.push(0);
+            k := c.toks[i].kind;
+            if k == 123 {
+                hbs.push(i);
+            } else if (k == 125) && (hbs.len() != 0) {
+                hb := hbs.pop() ?? panic("hbs is not empty");
+                hbm[hb] = i + 1;
+            }
+        }
+        validate::append_index(&c.toks, &c.src, &mut hbm);
+        c.brace_match = hbm;
+    } else {
+        load_file(&mut c, file);
+    }
     c.file = file;
     c.pos = 0;
     // Positions inside the hole are this virtual source's tokens: a temporary the hole binds (the
@@ -72252,7 +72317,14 @@ fn virtual_expr(c: &mut C, offset: u64, text: &[u8]) -> Val {
         fail(&mut c, "an f-string hole holds one expression");
     }
     c.scope_end = saved_scope_end;
-    load_file(&mut c, saved_file);
+    if worker {
+        c.toks = outer_toks;
+        c.src = outer_src;
+        c.brace_match = outer_bm;
+        c.file_loaded = outer_loaded;
+    } else {
+        load_file(&mut c, saved_file);
+    }
     c.file = saved_file;
     c.pos = saved_pos;
     c.cf_start = saved_cf_start;
