@@ -1,6 +1,6 @@
 # Grail language design — final report (Phase 9)
 
-*Written against `main` at the close of Phase 9 work; the checklist is `docs/design/design-completion.md` (162 of 174 boxes ticked, 12 open — see "Open items" below).*
+*Written against `main` at the close of Phase 9 work; the checklist is `docs/design/design-completion.md` (163 of 174 boxes ticked, 11 open — see "Open items" below).*
 
 ## 1. What changed
 
@@ -51,7 +51,7 @@ Strategies rejected on measurement or design grounds during Phase 9: cross-struc
 
 Also green at the close of Phase 9 work: native corpus 4195/0 (+24 skipped), composition 2188/2188, phase4/5 probes 43/43 + 34/34 (strict), prover attacks 39/39, round-2 attacks 34/34, mistakes 90/90, book examples 83/83, book snippets 143 blocks 0 failures, reference blocks 13/13, defaults 18/18, design-rules 12/12, lint 156 checks, lib-export PASS, selfhost fixpoint identical, canary apps `grail check` PASS (Mothership, Borg 5 bins, Abundance 611 inputs).
 
-## 4. Open items (12 boxes, each with why it is open)
+## 4. Open items (11 boxes after this report, each with why it is open)
 
 1. **L290 / L339 unseen functions and independent review** — the peer reviewer (`01a29afd`) re-ran the tables, probes, attacks and fuzzers at `912f781c1` (all pass) but declined to redraw the 5 random functions: Phase 7 Round 2 was the last permitted attempt and the stop rule is the owner's. A redraw is the peer's call if the owner asks.
 2. **L293 Phase 7 stop rule (owner)** — awaiting the owner's answer: freeze the prover at `be82c321b` and keep `requires`, `--verify-facts`, `--report checks`, `$no_panic`, B1.1 and the sound BCE/overflow prover, removing `ensures` and `$strict` (recommended: yes), or keep the full prover.
@@ -61,7 +61,6 @@ Also green at the close of Phase 9 work: native corpus 4195/0 (+24 skipped), com
 6. **L323 / L341 Gate 5** — two clean trials in a row: trial 5 will run after the trial-4 doc fixes (landed); cleanliness also needs the owner's `Ord: ops::Eq` decision (or the task brief accepting `K: order::Ord + ops::Eq`, also an owner decision).
 7. **L334 scratch app own tests** — builds and `grail check` pass for all three; own tests on the copies: Borg 31/31, Mothership 205/248 (38 of 43 failures reproduce on Mothership's own pinned toolchain; `flow`/`subgraphs` hit the frame-slot limit of §2 on `flow.grl:287`), Abundance 40-test sample 33/40 (remaining failures are upstream test-migration gaps: text subscript, `print` of text, `meshopt` test-only module, etc.).
 8. **L338 full project gate on all three targets + fresh reseed** — needs the patched `qemu-aarch64-static` (meson not installed), a `qemu-riscv64-static`, and the `/usr/aarch64-linux-gnu` + `/usr/riscv64-linux-gnu` glibc sysroots, none of which exist on this host. The x86_64 legs are individually green; the reseed needs the three staged targets under those emulators (`tools/reseed.sh`, `tools/gate.sh --reseed`).
-9. **L342 this report** — delivered; the remaining decisions below are the owner's.
 
 ## 5. Questions for the owner (with recommendations)
 
