@@ -33715,6 +33715,15 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         }
         expect(&mut c, "(");
         mut params := []u64();
+        // Its own elision scope, as for `Fn`: an elided reference parameter is per call and a
+        // single input lifetime ties an elided reference result (and never leaks `&u64` fields'
+        // lifetimes into the enclosing declaration).
+        saved_pi := types::replace(&mut c.parsing_input, 0);
+        saved_ir := types::take(&mut c.input_regions);
+        saved_or := types::replace(&mut c.output_region, 0);
+        saved_ci := types::replace(&mut c.closure_input, 1);
+        saved_lt := types::replace(&mut c.local_type, 0);
+        saved_ce := types::replace(&mut c.closure_elide_next, CLOSURE_ELIDED_BASE);
         if !eat(&mut c, ")") {
             while true {
                 mut ty := 0;
@@ -33734,6 +33743,12 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         if 64 < params.len() {
             fail(&mut c, "extern \"C\" fn type exceeds 64 arguments");
         }
+        c.closure_input = 0;
+        if c.input_regions.len() == 1 {
+            c.output_region = c.input_regions[0];
+        } else if (c.input_regions.len() == 0) && (saved_lt != 0) {
+            c.local_type = saved_lt;
+        }
         for i in params.len() {
             // `&mut R` of an extern record is the C `R *` a callback writes through (copy-in/copy-out
             // in the callback, the record's own address at a call); any other out-parameter is a
@@ -33752,6 +33767,26 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         }
         expect(&mut c, "->");
         result := parse_type(&mut c);
+        c.parsing_input = saved_pi;
+        c.input_regions = saved_ir;
+        c.output_region = saved_or;
+        c.closure_input = saved_ci;
+        c.local_type = saved_lt;
+        c.closure_elide_next = saved_ce;
+        mut res_trail := []u64();
+        res_caps := caps_walk(&mut c, result, &mut res_trail);
+        mut result_uses_elided := false;
+        for ri in res_caps.len() {
+            if is_closure_elided_region(res_caps[ri]) {
+                result_uses_elided = true;
+            }
+        }
+        if !result_uses_elided {
+            mut fmap := []u64();
+            for pi in params.len() {
+                params[pi] = finalize_non_elided_fn_param(&mut c, params[pi], &mut fmap, saved_pi != 0);
+            }
+        }
         return intern_args(&mut c, 25, result, cfn_bounds, []u64(), params);
     }
     if same(first, "fn") {
@@ -33763,6 +33798,15 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         }
         expect(&mut c, "(");
         mut params := []u64();
+        // Its own elision scope, as for `Fn`: an elided reference parameter is per call and a
+        // single input lifetime ties an elided reference result (and never leaks `&u64` fields'
+        // lifetimes into the enclosing declaration).
+        saved_pi := types::replace(&mut c.parsing_input, 0);
+        saved_ir := types::take(&mut c.input_regions);
+        saved_or := types::replace(&mut c.output_region, 0);
+        saved_ci := types::replace(&mut c.closure_input, 1);
+        saved_lt := types::replace(&mut c.local_type, 0);
+        saved_ce := types::replace(&mut c.closure_elide_next, CLOSURE_ELIDED_BASE);
         if !eat(&mut c, ")") {
             while true {
                 ty := parse_type(&mut c);
@@ -33773,8 +33817,34 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
                 expect(&mut c, ",");
             }
         }
+        c.closure_input = 0;
+        if c.input_regions.len() == 1 {
+            c.output_region = c.input_regions[0];
+        } else if (c.input_regions.len() == 0) && (saved_lt != 0) {
+            c.local_type = saved_lt;
+        }
         expect(&mut c, "->");
         result := parse_type(&mut c);
+        c.parsing_input = saved_pi;
+        c.input_regions = saved_ir;
+        c.output_region = saved_or;
+        c.closure_input = saved_ci;
+        c.local_type = saved_lt;
+        c.closure_elide_next = saved_ce;
+        mut res_trail := []u64();
+        res_caps := caps_walk(&mut c, result, &mut res_trail);
+        mut result_uses_elided := false;
+        for ri in res_caps.len() {
+            if is_closure_elided_region(res_caps[ri]) {
+                result_uses_elided = true;
+            }
+        }
+        if !result_uses_elided {
+            mut fmap := []u64();
+            for pi in params.len() {
+                params[pi] = finalize_non_elided_fn_param(&mut c, params[pi], &mut fmap, saved_pi != 0);
+            }
+        }
         return intern_args(&mut c, 12, result, safety + fn_bounds, []u64(), params);
     }
     named := int_name(first);

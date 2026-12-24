@@ -678,8 +678,11 @@ fn main() {
   - Callback types follow the same single-input lifetime elision rule as functions: `Fn(&P) -> &u64` ties
     its output borrow to its single input reference (accepting closures such as `|q| &q.a` and named functions,
     rejecting ambiguous multi-input elision like `Fn(&P, &P) -> &u64`, and refusing captured-outer or local escapes
-    with E0010). Generic callable bounds (`F: Fn(T) -> T`) also infer reference closure parameters (`|s| s` for
-    `T = &str`) with fresh lifetimes automatically.
+    with E0010). A raw function pointer type behaves the same way: `fn(&P) -> &u64` ties its output to its single
+    input reference, and an elided reference input in any position (such as a struct field) occupies the pointer
+    type's own per-call elision scope rather than the enclosing declaration's. Generic callable bounds
+    (`F: Fn(T) -> T`) also infer reference closure parameters (`|s| s` for `T = &str`) with fresh lifetimes
+    automatically.
   `grail fmt` rewrites property lists into canonical order. Duplicates and contradictions are
   refused (`FnMut<Share>`, `thread_affine` with `Send`/`Share`, `Owned` with a lifetime).
 - **Retention and boxing:**
