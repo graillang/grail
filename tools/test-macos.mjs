@@ -40,7 +40,7 @@ const libSystem = new Set([
   // private ulock entry points; they are real libSystem exports, so an object that calls them is
   // not importing something the link cannot resolve.
   '___ulock_wait', '___ulock_wake',
-  '_poll', '_read', '_readlink', '_rmdir', '_sched_yield', '_sysconf', '_unlink', '_wait4', '_write',
+  '_poll', '_pread', '_read', '_readlink', '_rmdir', '_sched_yield', '_sysconf', '_unlink', '_wait4', '_write',
   // Called by the runtime now that files, processes and the reactor exist (stdutil, reactor).
   '_dup2',
   // fdatasync's F_FULLFSYNC (fcntl 51) and the CSPRNG behind host::random_u64.

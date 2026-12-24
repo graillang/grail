@@ -956,7 +956,10 @@ The name must be a valid C identifier and cannot use the reserved `rt_`, `f_` or
 prefixes (version suffixes such as `_v1` are recommended by convention for versioned APIs, not forced). A `pub extern "C" fn` without `as`, a non-public callback and ordinary Grail functions stay
 local, although a private callback still has an address that can be passed to C. `--target aarch64` builds either
 kind and `--target android-aarch64` or `android-x86_64` a static library for an app's native build to link (NDK API 29 or
-later, for ELF TLS). An AArch64 library never writes `tpidr_el0`, which its host owns: foreign calls
+later, for ELF TLS). `--target ios-aarch64`
+and `ios-simulator-aarch64` build a static library for iOS 15 or later, without `--release`; the archive
+imports `__ulock_wait` and `__ulock_wake`, which are not public iOS API, so App Store review may refuse it.
+An AArch64 library never writes `tpidr_el0`, which its host owns: foreign calls
 switch nothing and the thread's record is an ELF TLS word reached through a TLS descriptor. Two definitions of one
 C symbol are an error. The export list governs both the shared object's version script and the
 static archive's global symbols; `tools/test-lib-export.mjs` checks the actual sets with `nm`.

@@ -1164,7 +1164,11 @@ fn is_x64_elf(target: &[u8]) -> bool {
 }
 // Mach-O targets compile the darwin module, which owns every libSystem call.
 fn is_macho(target: &[u8]) -> bool {
-    return eq(target, "macos-x86_64") || eq(target, "macos-aarch64");
+    return eq(target, "macos-x86_64") || eq(target, "macos-aarch64") || is_ios(target);
+}
+// iOS runs the macOS arm64 code; a device and the simulator differ in the object's load command.
+fn is_ios(target: &[u8]) -> bool {
+    return eq(target, "ios-aarch64") || eq(target, "ios-simulator-aarch64");
 }
 
 // ---- Windows (PE/COFF) linking ----------------------------------------------------------------
@@ -1650,11 +1654,11 @@ fn compile_mode(
         say("grail: --shared and --staticlib cannot be combined");
         return 1;
     }
-    if is_android(target) && (lib_kind != 2) {
-        say("grail: an Android target builds a static library for an app's native build to link: add --staticlib");
+    if (is_android(target) || is_ios(target)) && (lib_kind != 2) {
+        say("grail: a mobile target builds a static library for an app's native build to link: add --staticlib");
         return 1;
     }
-    if (lib_kind != 0) && !is_x64_elf(target) && !is_a64_elf(target) {
+    if (lib_kind != 0) && !is_x64_elf(target) && !is_a64_elf(target) && !is_ios(target) {
         say("grail: --shared and --staticlib are implemented for Linux x86_64 and aarch64");
         return 1;
     }
@@ -1732,8 +1736,11 @@ fn compile_mode(
         triple = copy("--target=x86_64-apple-macos11");
         macho = 1;
     }
-    if eq(target, "macos-aarch64") {
+    if eq(target, "macos-aarch64") || is_ios(target) {
         triple = copy("--target=arm64-apple-macos11");
+        if is_ios(target) {
+            triple = if eq(target, "ios-aarch64") { copy("--target=arm64-apple-ios15.0") } else { copy("--target=arm64-apple-ios15.0-simulator") };
+        }
         arch = copy("arm64");
         macho = 1;
     }
@@ -2234,6 +2241,21 @@ fn compile_mode(
         // (`--no-debug-info`), and /debug is what turns them into the PDB beside the image.
         lines := (release == 0) && ((flags / 131072) % 2 == 0) && eq(target, "windows-x86_64");
         return windows_link(asm, output, object, entry, debug | lines.u64(), eq(target, "windows-aarch64"), release);
+    }
+    if is_ios(target) {
+        host::remove(output, 0);
+        // libSystem's name for the address of errno.
+        errno_name := [][]u8[tool("GRAIL_OBJCOPY", "llvm-objcopy"), copy("--redefine-sym=__errno_location=___error"), copy(object)];
+        if host::command(errno_name) != 0 {
+            say("grail: renaming errno for iOS failed (needs llvm-objcopy)");
+            return 1;
+        }
+        ar := [][]u8[tool("GRAIL_AR", "llvm-ar"), copy("--format=darwin"), copy("rcs"), copy(output), copy(object)];
+        if host::command(ar) != 0 {
+            say("grail: archiving --staticlib failed (needs llvm-ar)");
+            return 1;
+        }
+        return 0;
     }
     if macho != 0 {
         // On a Mac the linker and SDK are the ones Xcode or its command-line tools install: Apple's
@@ -13310,7 +13332,7 @@ fn help() {
     say("grail - the Grail compiler and project tool\n");
     say("usage:");
     say(
-        "  grail build [FILE.grl] [--json] [-o OUT] [--target x86_64|aarch64|riscv64|windows-x86_64|windows-aarch64|macos-x86_64|macos-aarch64|android-aarch64|android-x86_64] [--release [--lto=thin|off]] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
+        "  grail build [FILE.grl] [--json] [-o OUT] [--target x86_64|aarch64|riscv64|windows-x86_64|windows-aarch64|macos-x86_64|macos-aarch64|android-aarch64|android-x86_64|ios-aarch64|ios-simulator-aarch64] [--release [--lto=thin|off]] [--debug|--no-debug-info] [--split] [--cache] [--overflow=wrap|checked] [--interface DIR [--verify]]"
     );
     say("  grail check [FILE.grl] [--json] [--deny-warnings]   type-check without building");
     say("  grail check --report effects[:FUNCTION] trace claims relying on inferred effects in dependencies");

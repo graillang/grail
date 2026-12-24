@@ -180,6 +180,14 @@ pub extern "C" as "errno_v1" fn errno_word() -> i32 { return unsafe { c_errno().
     const rel = run('llvm-readelf', ['-r', out]).stdout;
     assert.ok(rel.includes('R_X86_64_TLSGD') && !/R_X86_64_(GOTTPOFF|TPOFF)/.test(rel), 'android-x86_64: general dynamic TLS only');
   }
+  for (const [target, platform] of [['ios-aarch64', 'ios'], ['ios-simulator-aarch64', 'iossimulator']]) {
+    const out = join(dir, `lib${target}.a`);
+    run(compiler, ['build', '--staticlib', '--target', target, '-o', out, join(dir, 'mylib.grl')], { cwd: dir });
+    const syms = run('llvm-nm', ['-g', '--defined-only', out]).stdout.match(/ T _\w+/g).map(s => s.slice(4)).sort();
+    assert.deepEqual(syms, expectedSyms, `${target} exported symbols`);
+    const head = run('llvm-objdump', ['--macho', '--private-headers', out]).stdout;
+    assert.ok(new RegExp(`platform ${platform}\\b`).test(head) && head.includes('__mod_init_func'), `${target}: platform and initializer`);
+  }
   const program = spawnSync(compiler, ['build', '--target', 'android-aarch64', '-o', join(dir, 'x'), join(dir, 'mylib.grl')], { encoding: 'utf8' });
   assert.notEqual(program.status, 0, 'android-aarch64 builds only static libraries');
 
