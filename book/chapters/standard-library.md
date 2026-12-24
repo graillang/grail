@@ -145,6 +145,7 @@ A whole connection on a `socket::Listener` — accept, read the request, write t
 ```grl
 use socket;
 use ip;
+use io;
 
 fn serve_one(listener: &socket::Listener) -> io::Error!() {
     mut stream := listener.accept(5000)?;
