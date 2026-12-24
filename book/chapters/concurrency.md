@@ -319,7 +319,7 @@ total := task_scope(|sc| -> u64 {
 ```
 
 For two tasks, `task::all(a, b)` returns both results as a pair, `task::race(a, b)` returns the
-first to finish and cancels the other, and `task::first_ok(a, b)` returns the first successful
+first to finish and cancels the other (a task that never waits or checks is joined at scope exit), and `task::first_ok(a, b)` returns the first successful
 `E!A` result (or the first error if both fail).
 
 Cancellation is an answer, never a discarded stack. Every wait in a task - `time::sleep_ms`, the

@@ -1325,7 +1325,8 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
 - **Helpers over `task_scope` (`lib/task`):** `task::all(a, b) -> (A, B)` runs two
   `FnOnce<Owned, Send>() -> _` closures on separate tasks and returns both results.
   `task::race(a, b) -> A` returns whichever task finishes first and cancels/abandons the other (so
-  `A` must be droppable; must-handle results are rejected). `task::first_ok(a, b) -> E!A` returns
+  `A` must be droppable; must-handle results are rejected. A non-cooperative loser that never waits
+  or checks runs to completion while the scope waits for it). `task::first_ok(a, b) -> E!A` returns
   the first `Ok`, cancelling the other task, or the first `Err` when both fail.
 - **Byte streams (`io::Read` / `io::Write`, `lib/io`):** `fn read(&mut self, buffer: &mut [u8]) -> Error!u64`
   and `fn write(&mut self, data: &[u8]) -> Error!u64` / `write_all(&mut self, data: &[u8]) -> Error!()`.
@@ -1642,7 +1643,7 @@ shapes = ["Circle", "area"]
 | `grail edit FILE [flags]` | Conditional declaration edit with machine-readable change/test receipt. |
 | `grail bindgen HEADER.h -o OUT.grl` | Generate target-verified C bindings (`-I DIR`, `-l LIB`). |
 | `grail debug lines\|info BINARY` | Inspect emitted DWARF line rows or `.debug_info`. |
-| `grail profile [--rate N] [--callers] [--out FILE] -- PROG` | Sampling profiler (Linux x86-64). |
+| `grail profile [--rate N] [--callers] [--out FILE] [--compare BASELINE] -- PROG` | Sampling profiler (Linux x86-64); `--out` saves a report and `--compare` prints per-function sample deltas from one. |
 | `grail cache prune\|gc\|clear\|warm` | Manage the compiler build cache. |
 | `grail iface dump\|roundtrip\|diff FILE` | Inspect, round-trip or compare compiled `.iface` files (format 28). |
 | `grail sim FILE [--steps N] [--traces M] [--seed S]` | Native state-machine simulator for model files with `$action`/`$invariant`/`$witness` annotations (outside core grammar). |

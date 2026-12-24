@@ -12378,6 +12378,7 @@ fn profile_command(args: &[[]u8]) -> u64 {
     // the request, the samples and the runtime's handler are exactly what they were.
     mut callers := false;
     mut out_path := []u8();
+    mut compare_path := []u8();
     mut i: u64 = 0;
     while i < args.len() {
         a := item(&args, i);
@@ -12391,6 +12392,9 @@ fn profile_command(args: &[[]u8]) -> u64 {
         } else if eq(a, "--out") && (i + 1 < args.len()) {
             i += 1;
             out_path = item(&args, i);
+        } else if eq(a, "--compare") && (i + 1 < args.len()) {
+            i += 1;
+            compare_path = item(&args, i);
         } else if eq(a, "--callers") {
             callers = true;
         } else {
@@ -12404,7 +12408,7 @@ fn profile_command(args: &[[]u8]) -> u64 {
         i += 1;
     }
     if rest.len() == 0 {
-        say("usage: grail profile [--rate N] [--callers] [--out FILE] -- PROGRAM [ARGS]");
+        say("usage: grail profile [--rate N] [--callers] [--out FILE] [--compare BASELINE] -- PROGRAM [ARGS]");
         return 2;
     }
     if (rate == 0) || (1000000 < rate) {
@@ -12616,7 +12620,158 @@ fn profile_command(args: &[[]u8]) -> u64 {
             return 1;
         }
     }
+    if compare_path.len() != 0 {
+        if host::exists(compare_path) == 0 {
+            say(cat("grail profile: no baseline file: ", compare_path));
+            return 2;
+        }
+        base := host::read_file(compare_path);
+        host::print(profile_compare_text(base, out));
+    }
     return status;
+}
+
+// One function row of a `grail profile` report: name (`total`/`[unknown]` included), module column
+// (empty for `total`, `-` for `[unknown]`) and samples.
+struct ProfileEntry {
+    name: []u8,
+    module: []u8,
+    samples: u64
+}
+
+fn profile_same_entry(a: &ProfileEntry, b: &ProfileEntry) -> bool {
+    return eq(a.name, b.name) && eq(a.module, b.module);
+}
+
+// Parse the report's sample/share/function/module rows.
+fn profile_parse_rows(text: &[u8]) -> []ProfileEntry {
+    mut rows := []ProfileEntry();
+    mut a: u64 = 0;
+    n := text.len();
+    while a < n {
+        mut e := a;
+        while (e < n) && (text[e] != 10) {
+            e += 1;
+        }
+        line := text[a..e];
+        mut p: u64 = 0;
+        while (p < line.len()) && ((line[p] == 32) || (line[p] == 9)) {
+            p += 1;
+        }
+        mut q := p;
+        while (q < line.len()) && (48 <= line[q]) && (line[q] <= 57) {
+            q += 1;
+        }
+        if (q > p) && (q < line.len()) && (line[q] == 32) {
+            mut samples: u64 = 0;
+            for i in p..q {
+                samples = samples * 10 + (line[i] - 48).u64();
+            }
+            mut r := q;
+            while (r < line.len()) && (line[r] == 32) {
+                r += 1;
+            }
+            mut s := r;
+            while (s < line.len()) && (((48 <= line[s]) && (line[s] <= 57)) || (line[s] == 46)) {
+                s += 1;
+            }
+            if (s > r) && (s < line.len()) && (line[s] == 37) {
+                mut t := s + 1;
+                while (t < line.len()) && (line[t] == 32) {
+                    t += 1;
+                }
+                if t < line.len() {
+                    mut name_end := t;
+                    mut mod_start := line.len();
+                    while name_end < line.len() {
+                        if (line[name_end] == 32) && (name_end + 1 < line.len()) && (line[name_end + 1] == 32) {
+                            mod_start = name_end;
+                            while (mod_start < line.len()) && (line[mod_start] == 32) {
+                                mod_start += 1;
+                            }
+                            break;
+                        }
+                        name_end += 1;
+                    }
+                    mut name := []u8();
+                    for i in t..name_end {
+                        name.push(line[i]);
+                    }
+                    mut module := []u8();
+                    for i in mod_start..line.len() {
+                        module.push(line[i]);
+                    }
+                    if (name.len() != 0) && (eq(name, "total") || eq(name, "[unknown]") || (module.len() != 0)) {
+                        rows.push(ProfileEntry { name, module, samples });
+                    }
+                }
+            }
+        }
+        a = e + 1;
+    }
+    return rows;
+}
+
+fn profile_signed_delta(base: u64, now: u64) -> []u8 {
+    if now >= base {
+        return cat("+", decimal(now - base));
+    }
+    return cat("-", decimal(base - now));
+}
+
+fn profile_compare_text(base_text: &[u8], cur_text: &[u8]) -> []u8 {
+    base := profile_parse_rows(base_text);
+    cur := profile_parse_rows(cur_text);
+    mut out := []u8();
+    push_line(&mut out, "compare with baseline (sample deltas):");
+    push_line(&mut out, "  function                       base      now    delta");
+    for i in base.len() {
+        b := &base[i];
+        mut now: u64 = 0;
+        mut seen := false;
+        for j in cur.len() {
+            if profile_same_entry(b, &cur[j]) {
+                now = cur[j].samples;
+                seen = true;
+                break;
+            }
+        }
+        mut label := copy(b.name);
+        if (b.module.len() != 0) && !eq(b.module, "[unknown]") && (b.module.len() != 0) {
+            label = cat(cat(label, " ("), cat(b.module, ")"));
+        }
+        mut line := cat("  ", padded(label, 30));
+        line = cat(line, pad_left(decimal(b.samples), 6));
+        line = cat(line, " ");
+        line = cat(line, pad_left(if seen { decimal(now) } else { copy("-") }, 8));
+        line = cat(line, " ");
+        line = cat(line, pad_left(if seen { profile_signed_delta(b.samples, now) } else { copy("removed") }, 8));
+        push_line(&mut out, line);
+    }
+    for j in cur.len() {
+        c := &cur[j];
+        mut known := false;
+        for i in base.len() {
+            if profile_same_entry(&base[i], c) {
+                known = true;
+                break;
+            }
+        }
+        if !known {
+            mut label := copy(c.name);
+            if (c.module.len() != 0) && !eq(c.module, "[unknown]") && (c.module.len() != 0) {
+                label = cat(cat(label, " ("), cat(c.module, ")"));
+            }
+            mut line := cat("  ", padded(label, 30));
+            line = cat(line, pad_left(copy("-"), 6));
+            line = cat(line, " ");
+            line = cat(line, pad_left(decimal(c.samples), 8));
+            line = cat(line, " ");
+            line = cat(line, pad_left("new", 8));
+            push_line(&mut out, line);
+        }
+    }
+    return out;
 }
 
 // The caller view of a `--callers` profile: for every function, the samples in which it is anywhere
@@ -15260,7 +15415,7 @@ fn hdr_param(src: &[u8], toks: &[lexer::Token], lo: u64, hi: u64, idx: u64) -> [
                 hdr_push(&mut args, sub);
             }
             mut ret := []u8();
-            mut rlo := k + 1;
+            rlo := k + 1;
             if (rlo < hi) && hdr_is(src, toks, rlo, "->") {
                 hdr_push(&mut ret, hdr_ctype(src, toks, rlo + 1, hi));
             } else {

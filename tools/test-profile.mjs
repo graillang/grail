@@ -155,6 +155,14 @@ try {
   assert.ok(hot.share > 50, `the hot function share is only ${hot.share}%:\n${text}`);
   assert.match(text, /^\s+\d+\s+[\d.]+%\s+hot\s+main$/m, 'the hot row must be symbolised by module');
 
+  // --compare BASELINE: sample deltas against a saved report.
+  const compared = ok([compiler, 'profile', '--compare', report, '--rate', rate, '--', binary], { cwd: work, env }).stdout;
+  assert.match(compared, /compare with baseline \(sample deltas\):/, `missing compare section:\n${compared}`);
+  assert.match(compared, /^\s+hot \(main\)\s+\d+\s+\d+\s+[+-]\d+$/m, `missing hot delta row:\n${compared}`);
+  assert.match(compared, /^\s+total\s+\d+\s+\d+\s+[+-]\d+$/m, `missing total delta row:\n${compared}`);
+  const badCompare = spawnSync(compiler, ['profile', '--compare', join(work, 'missing.txt'), '--', binary], { cwd: work, env, encoding: 'utf8' });
+  assert.equal(badCompare.status, 2, 'a missing baseline must fail as usage');
+
   // --callers: each sample carries its return addresses, and the report says who called the hot
   // function and how much time each function holds with its callees.
   const withCallers = ok([compiler, 'profile', '--callers', '--rate', rate, '--', binary], { cwd: work, env }).stdout;

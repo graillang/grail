@@ -1,5 +1,8 @@
 ## Unreleased
 
+- `grail profile --compare BASELINE`: sample deltas per function against a saved `--out` report.
+- Trailing `;` after a statement-position `match` is accepted as an empty statement.
+- `lib/task.grl`: `task::race`/`task::first_ok` wait with `time::sleep_ms(1)` instead of busy-yielding and document that a cancelled loser stops at its next wait/check (the scope joins it).
 - **Phase 8 B1.6 stdlib naming audit applied:** `bump::RegionSlice`/`RegionVec::get`/`get_mut` return `(&T)?`/`(&mut T)?` (dropping `try_get*`, adding `as_slice`/`as_mut_slice` on `RegionSlice`), `try_push`/`try_extend_from_slice` return `vecs::AllocError!()`, `bytes::find_byte(from, b)` takes `b: u8` and returns `u64?`, `tz::Zone::from_local` renamed `resolve_local`. `docs/defaults.md` is tested 18/18 by `test-defaults.mjs`.
 - **Phase 8 diagnostic polish (L326):** generic foreign-syntax fix guidance (`compiler/native.grl` hint tables for Rust/Go/C++ type names, keywords, identifiers, calls, operators and numeric conflicts); `tools/test-mistakes.mjs --strict-fixes` passes with 90/90 fix guidance.
 - **Phase 8 (`types::take`, B2.1):** `compiler/types.grl` adds `types::take(&mut x)` backed by `types::Empty` (`u64`, `bool`, `string`, `[]T`, `[]u8`), converting 208 compiler `types::replace` vector-reset sites and 13 `lib/` sites to `mem::take` (with `mem::take` and map `Default` already landed).
