@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Fix: `r.* = f"..."` / field assignment with an f-string RHS no longer fails with `write lacks checked source` (LHS binding pinned while the RHS hole runs).
+- Fix: reborrowing a slice keeps its slice type instead of narrowing to a byte view (`reborrow_view`).
+- `$copy` records and enums answer `.clone()` as an independent value copy (Copy implies Clone, as for primitives).
 - `grail profile --compare BASELINE`: sample deltas per function against a saved `--out` report.
 - Trailing `;` after a statement-position `match` is accepted as an empty statement.
 - `lib/task.grl`: `task::race`/`task::first_ok` wait with `time::sleep_ms(1)` instead of busy-yielding and document that a cancelled loser stops at its next wait/check (the scope joins it).

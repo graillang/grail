@@ -88281,6 +88281,14 @@ fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u
         }
     }
     k := ty_kind(&mut c, xty);
+    // `$copy` records and enums clone as a value copy (Copy implies Clone, as for primitives).
+    if (c.raw == 0) && same(name, "clone") && (k == 8) {
+        d := ty_arg(&mut c, xty);
+        if (d != 0) && (d < c.decls.len()) && (c.decls[d].is_copy != 0) && (c.decls[d].drop == 0) {
+            expect(&mut c, ")");
+            return val(xt, xty);
+        }
+    }
     if (same(name, "cptr") || same(name, "cptr_mut")) && ((k == 3) || (k == 4) || (k == 5) || (k == 8)) {
         return cptr_method(&mut c, input, inty, xty, same(name, "cptr_mut"));
     }
@@ -89050,8 +89058,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             // Dispatched below via the specialized/written-type inherent impl path.
         } else if written_named(&mut c, xty) && (inherent_method_for(&mut c, xty, name) != 0) {
             written = true;
-        } else if late_universal_name(name) || (same(name, "cstr") && is_cstring(&mut c, xty)) {
-            // `rec.replace(v)`, `rec.cptr()`: a universal method, answered below.
+        } else if late_universal_name(name) || (same(name, "clone") && (c.decls[d].is_copy != 0) && (c.decls[d].drop == 0))
+            || (same(name, "cstr") && is_cstring(&mut c, xty)) {
+            // `rec.replace(v)`, `rec.cptr()`, `$copy.clone()`: a universal method, answered below.
         } else {
             if same(name, "rev") && (find_field_or_none(&mut c, d, name) == NO_TYPE) {
                 missing_reverse(&mut c, xty);
@@ -103954,6 +103963,7 @@ fn statement_body(c: &mut C) {
     if kind(&mut c) == 281 {
         // `r.* = v`: store through a mutable reference; the old value is dropped. `r.* op= v`
         // combines with the current (copyable) value first.
+        lhs_lo := c.pos;
         advance(&mut c);
         r := expr(&mut c, 11);
         rt := r.t;
@@ -103963,6 +103973,9 @@ fn statement_body(c: &mut C) {
             pointer_assignment(&mut c, r, op);
             return;
         }
+        // The right side compiles before the store: keep the reference binding live across it
+        // (an f-string hole's `virtual_expr` would otherwise expire it as if its last use passed).
+        lhs_pins := pin_place_locals(&mut c, lhs_lo, c.pos);
         is_box_deref := ty_kind(&mut c, rty) == 38;
         if !is_box_deref && (ty_kind(&mut c, rty) != 7) {
             fail(&mut c, "`.*` requires a typed reference or Box<T>");
@@ -103973,6 +103986,7 @@ fn statement_body(c: &mut C) {
         if op == 61 {
             advance(&mut c);
             v = expr_expected(&mut c, 0, expected);
+            c.place_pins = lhs_pins.clone();
         } else {
             if compound_assign_kind(op) {
                 advance(&mut c);
@@ -103988,6 +104002,7 @@ fn statement_body(c: &mut C) {
                     }
                     wrt := wr.t;
                     string_append_assign(&mut c, 0, wrt, 1, expected);
+                    c.place_pins = lhs_pins.clone();
                     expect(&mut c, ";");
                     release_temporary(&mut c, wrt);
                     if is_box_deref {
@@ -104008,6 +104023,7 @@ fn statement_body(c: &mut C) {
                     mut rhs := expr_expected(&mut c, 0, hint);
                     c.op_borrow_rhs = 0;
                     rend := c.pos;
+                    c.place_pins = lhs_pins.clone();
                     if (hint != NO_TYPE) && (rhs.ty != hint) {
                         rhs = adopt_value(&mut c, rhs, rstart, rend, hint);
                     }
@@ -104042,12 +104058,15 @@ fn statement_body(c: &mut C) {
                     if (cop != 271) && (cop != 272) {
                         rhs = adopt_value(&mut c, rhs, rstart, c.pos, current.ty);
                     }
+                    c.place_pins = lhs_pins.clone();
                     v = compound_value(&mut c, cop, current.t, rhs, current.ty);
                 }
             } else {
+                c.place_pins = lhs_pins.clone();
                 fail(&mut c, "expected = after `r.*`");
             }
         }
+        c.place_pins = lhs_pins.clone();
         vend := c.pos;
         expect(&mut c, ";");
         v = adopt_value(&mut c, v, vstart, vend, expected);

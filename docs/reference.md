@@ -702,7 +702,7 @@ Write `$derive(...)` once immediately before a `struct` or `enum`:
 | `Eq` | `impl ops::Eq` | Field-wise structural equality (auto-loads `ops`). |
 | `Ord` | `impl order::Ord` | Lexicographic ordering via `order::Ord::less`; enums order by variant declaration order then payload; includes `f32`/`f64` (total order: NaN sorts after every number, `-0.0 == +0.0`; [decision record](design/float-ord.md)), `bool`, and `char` (auto-loads `order`). |
 | `Hash` | `impl hash::Hash` | Field-wise hashing (auto-loads `hash`). |
-| `Clone` | `impl clone::Clone` | Deep copy, including vectors, strings, options, and maps (auto-loads `clone`). |
+| `Clone` | `impl clone::Clone` | Deep copy, including vectors, strings, options, and maps (auto-loads `clone`). `$copy` records and enums clone as a value copy without an impl. |
 | `Debug` | `impl debug::Debug` + inherent `show` | Used by `f"{x}"` / `println(f"{x}")`. Auto-loads `debug`. |
 | `Error` | `impl errs::Error` | No import needed. `message()` returns an owned string from `show()` if present, otherwise the type name or `Type::Variant`. |
 | `Default` | `impl default::Default` + inherent `default()` | Structs only. Uses declared field defaults, then each field type's `Default` for fields without one (§2); refused on enums. |

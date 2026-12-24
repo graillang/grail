@@ -37,8 +37,92 @@ import sys
 from pathlib import Path
 sys.path.insert(0, ${JSON.stringify(dirname(CODEMOD))})
 import p5_codemod
+def _cptr_sigs(d):
+    sigs = {}
+    for ff in d.rglob("*.grl"):
+        txt = ff.read_text(errors="replace")
+        pos = 0
+        while True:
+            k = txt.find("fn ", pos)
+            if k < 0:
+                break
+            pos = k + 3
+            while pos < len(txt) and txt[pos] == " ":
+                pos += 1
+            s = pos
+            while pos < len(txt) and (txt[pos].isalnum() or txt[pos] == "_"):
+                pos += 1
+            nm = txt[s:pos]
+            while pos < len(txt) and txt[pos] == " ":
+                pos += 1
+            if not nm or pos >= len(txt) or txt[pos] != "(":
+                continue
+            i0 = pos + 1
+            dep = 1
+            j0 = i0
+            while j0 < len(txt) and dep:
+                if txt[j0] == "(":
+                    dep += 1
+                elif txt[j0] == ")":
+                    dep -= 1
+                j0 += 1
+            ptext = txt[i0:j0 - 1]
+            parts = []
+            st = 0
+            dep2 = 0
+            for k0, ch in enumerate(ptext):
+                if ch in "<([{":
+                    dep2 += 1
+                elif ch in ">)]}":
+                    dep2 -= 1
+                elif ch == "," and dep2 == 0:
+                    parts.append(ptext[st:k0])
+                    st = k0 + 1
+            parts.append(ptext[st:])
+            tys = []
+            for p0 in parts:
+                p0 = p0.strip()
+                tys.append(p0.split(":", 1)[1].strip() if ":" in p0 else "")
+            if any("CMutPtr" in x for x in tys):
+                sigs.setdefault(nm, []).append(tys)
+    return sigs
+def _fix_cptr_call_args(txt, sigs):
+    res = []
+    stack = []
+    i0 = 0
+    n0 = len(txt)
+    while i0 < n0:
+        if txt.startswith("CPtr::null()", i0) and stack:
+            nm, argi = stack[-1]
+            tys = sigs.get(nm)
+            ok = False
+            if tys:
+                for ty0 in tys:
+                    if len(ty0) > argi and "CMutPtr" in ty0[argi]:
+                        ok = True
+            if ok:
+                res.append("CMutPtr::null()")
+                i0 += len("CPtr::null()")
+                continue
+        ch = txt[i0]
+        if ch == "(":
+            j0 = i0 - 1
+            while j0 >= 0 and txt[j0] in " \t":
+                j0 -= 1
+            k0 = j0
+            while k0 >= 0 and (txt[k0].isalnum() or txt[k0] == "_"):
+                k0 -= 1
+            stack.append([txt[k0 + 1:j0 + 1], 0])
+        elif ch == "," and stack:
+            stack[-1][1] += 1
+        elif ch == ")" and stack:
+            stack.pop()
+        res.append(ch)
+        i0 += 1
+    return "".join(res)
 root = Path(${JSON.stringify(dir)})
 changed = 0
+_sigs = _cptr_sigs(root)
 for f in sorted(root.rglob("*.grl")):
     src = f.read_text(errors="replace")
     out = p5_codemod.migrate_grail(src)
@@ -53,6 +137,8 @@ for f in sorted(root.rglob("*.grl")):
     out = _re.sub(r'(?P<e>[A-Za-z_][A-Za-z0-9_.]*)\\.find_byte\\((?P<a>[^()]*)\\)\\s*!=\\s*(?P=e)\\.len\\(\\)', r'\\g<e>.find_byte(\\g<a>) != None', out)
     out = out.replace("vkGetPhysicalDeviceQueueFamilyProperties(device, count, CPtr::null())", "vkGetPhysicalDeviceQueueFamilyProperties(device, count, CMutPtr::null())")
     out = _re.sub(r'([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\\? \\[\\]', r'[](\\1?)', out)
+    out = out.replace(": CMutPtr = CPtr::null()", ": CMutPtr = CMutPtr::null()")
+    out = out.replace("&& state.on_ground {", "&& state.on_ground != 0 {")
     # Phase 8: raw pointers are thin; slices passed through u64 addresses carry an explicit length.
     if "from_exposed<[]planbox::PlanBox>(addr).as_ref()" in out:
         out = out.replace(
@@ -108,6 +194,7 @@ for f in sorted(root.rglob("*.grl")):
     c := unsafe { (&mut out_buses[0]).ptr().expose() };
     d := unsafe { (&items[0]).ptr().expose() };
     dispatch_wave(pool, JOB_PLANBOXES, cnt, frames, a, b, c, d);''')
+    out = _fix_cptr_call_args(out, _sigs)
     if out != src:
         f.write_text(out)
         changed += 1
