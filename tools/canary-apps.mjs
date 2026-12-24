@@ -350,6 +350,16 @@ if _byte_fix:
   if ((rpost.stdout || '').trim()) console.log('  ' + rpost.stdout.trim());
 }
 
+// `--convert-dir DIR` applies the same conversion pipeline to any scratch directory (a staged copy
+// of an app's UI or another dependency) and exits, so tests needing converted extras can run.
+const convertDirIdx = args.indexOf('--convert-dir');
+if (convertDirIdx >= 0) {
+  const d = args[convertDirIdx + 1];
+  if (!d) { console.error('canary-apps: --convert-dir needs a directory'); process.exit(2); }
+  runConvert(d);
+  process.exit(0);
+}
+
 function findCachedPkg(revPrefix) {
   const base = '/home/shulgin/.cache/grail/toolchains';
   if (existsSync(base)) {

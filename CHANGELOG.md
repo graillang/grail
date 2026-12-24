@@ -1,5 +1,6 @@
 ## Unreleased
 
+- `tools/canary-apps.mjs --convert-dir DIR`: runs the same codemod pipeline on any scratch directory (a staged copy of an app's UI or a dependency), then exits.
 - `tools/canary-apps.mjs --with-tests` (or `CANARY_WITH_TESTS=1`): stages and migrates each app's own `tests/` into the scratch copy (Borg also gets read-only symlinks for its shared `tests/fixtures`, `python/` Code Mode worker, `tools/` mock servers and `.borg/` extensions; Abundance gets `data/`), and converts byte-view `f"{name}"` in tests to `.to_text_lossy()`.
 - `tools/header-sync.mjs ENTRY.grl EXISTING.h`: compares a hand-written C header with `grail build --emit-header` output at the ABI level (export names, return and parameter classes), refusing missing, extra and changed declarations; `tools/test-header-sync.mjs` covers all drift cases, and `borg_client.h` checks 48/48 exports against the migrated Borg client module.
 - `authority::Net::resolve(name)` (IPv4 addresses via DNS over TCP connections the `Net` grant opens) and `Net::connect_host(name, port)` route host-name lookup through the authority grant; no ambient `dns::` call is made.
