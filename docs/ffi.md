@@ -76,7 +76,7 @@ extern "C" lib "mini" fn mini_crc32(data: &[u8]) -> u32;
 
 // binds: uint32_t mini_crc32(const uint8_t *data, size_t data_len);
 fn crc(payload: &[u8]) -> u32 {
-    mini_crc32(payload)
+    unsafe { mini_crc32(payload) }
 }
 ```
 
