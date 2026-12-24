@@ -11388,6 +11388,11 @@ fn hint_no_method(c: &mut C, name: &[u8]) -> bool {
         diag_help(&mut c, "append bytes or elements with `.append(slice)` (it takes a slice, e.g. `data.append(&buf[..n])`); `push` adds one element");
         return true;
     }
+    if same(name, "to_be_bytes") || same(name, "to_le_bytes") || same(name, "to_ne_bytes")
+        || same(name, "from_be_bytes") || same(name, "from_le_bytes") || same(name, "from_ne_bytes") {
+        diag_help(&mut c, "there are no byte-array conversions: write a fixed-width integer into a byte slice with `buf.store_u32_be(at, x)` / `store_u32_le` (u16/u32/u64) and read one with `buf.load_u32_be(at)` / `load_u32_le`, on `&mut [u8]` / `&[u8]`");
+        return true;
+    }
     return false;
 }
 fn found_msg(c: &mut C) -> []u8 {
@@ -62023,13 +62028,23 @@ fn static_literal_view(c: &mut C, want: u64) -> Val {
     bytes := decode_literal(&mut c, c.pos);
     // `"lit"` where `&str` is expected is a static `&'static str`: the same read-only bytes, typed
     // as text once they are known to be UTF-8 (an escape may spell bytes that are not).
-    text := is_str(&mut c, want) && (kind(&mut c) == 3);
+    mut wt := want;
+    if is_type_id(wt) && (ty_kind(&mut c, wt) == 7) && (ty_mode(&mut c, wt) == 0) && is_str(&mut c, ty_arg(&mut c, wt)) {
+        wt = ty_arg(&mut c, wt);
+    }
+    text := is_str(&mut c, wt) && (kind(&mut c) == 3);
     if text && !utf8_well_formed(&bytes) {
         diag_help(&mut c, "write a byte string (`b\"...\"`) for bytes that are not text");
         fail(&mut c, "this string literal is not valid UTF-8, so it cannot be a `&str`");
     }
     advance(&mut c);
-    return emit_static_bytes_view(&mut c, bytes, text);
+    v := emit_static_bytes_view(&mut c, bytes, text);
+    if is_type_id(want) && (ty_kind(&mut c, want) == 7) {
+        // A literal for a reference-to-view type (`&(&str)`, what `get` yields for `[]&str`):
+        // a static view descriptor is one word, the same as that reference.
+        return val(v.t, want);
+    }
+    return v;
 }
 // Emits read-only bytes plus a static view descriptor and returns a `'static` `&[u8]` (or `&str`).
 fn emit_static_bytes_view(c: &mut C, bytes: []u8, text: bool) -> Val {
@@ -67531,6 +67546,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             missing_import(&mut c, m);
         }
         hint_foreign_call(&mut c, name);
+        if (same(name, "ok") || same(name, "err")) && is_result_union(&mut c, c.result) {
+            diag_help(&mut c, "a function returning `!()` or `!T` succeeds by reaching its end (`return ();` returns unit); there is no `ok(...)` wrapper: `return error(\"message\")` fails it and `Ok(v)` belongs to a value result `E!T`");
+        }
         mut msg := copy_bytes("unknown function `");
         push_bytes(&mut msg, name);
         push_bytes(&mut msg, "` in `");
@@ -77043,6 +77061,11 @@ fn matches_expected_goal(c: &mut C, ty: u64, goal: u64, extra: u64) -> bool {
     }
     if goal == EXPECT_STR_VIEW {
         if (k == 5) && (ty_mode(&mut c, t) == 0) {
+            return true;
+        }
+        // `&(&str)` (the reference `get` makes to a view element): a string literal is a static
+        // view with the same one-word descriptor, so it satisfies the reference-to-view type too.
+        if (k == 7) && (ty_mode(&mut c, t) == 0) && is_str(&mut c, ty_arg(&mut c, t)) {
             return true;
         }
         return (k == 27) && (ty_mode(&mut c, t) == 0) && byte_elem(&mut c, ty_arg(&mut c, t));

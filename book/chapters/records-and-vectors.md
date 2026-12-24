@@ -30,6 +30,22 @@ also lead the literal: `[]T` creates an empty vector, `[]u64[10, 20, 30]` initia
 no element, so it is accepted only where a vector type is expected. A `[` that follows an expression
 is still indexing: `v[0]`, `f()[0]`. Owned elements (strings, vectors, records
 that own data) cannot be repeated, since each copy would share one owner; build those with `push`.
+The vector (and slice) methods and their results:
+
+| Call | Result | Meaning |
+|---|---|---|
+| `v.len() -> u64`, `v.is_empty() -> bool` | counts | number of elements |
+| `v.push(x)` | nothing | append one element (may reallocate) |
+| `v.pop() -> T?` | `Some(x)` or `None` | remove the last element |
+| `v.insert(i, x)` | nothing | insert before index `i` (`i <= len`, else traps) |
+| `v.remove(i) -> T` | the removed element | remove at index `i` (`i < len`, else traps) |
+| `v.get(i) -> (&T)?`, `v.first()`, `v.last()` | option of a reference | `None` when out of range |
+| `v.get_mut(i) -> (&mut T)?` | option of an exclusive reference | for in-place writes |
+| `v.swap(i, j)`, `v.reverse()` | nothing | in place |
+| `v.clear()`, `v.truncate(n)` | nothing | shorten; `clear` drops all |
+| `v.contains(x) -> bool`, `v.sort()`, `v.binary_search(x) -> (u64)?` | | search / order (needs `Ord`) |
+| `v.append(other)` | nothing | append all of another slice or vector (`v.append(&buf[..n])`) |
+
 `values.push(value)` consumes an element, and `values.pop()` takes the last one off as an option:
 `Some(element)`, or `None` when the vector is empty, so `while Some(x) := values.pop() { ... }`
 empties it and `if Some(x) := values.pop()` handles both cases. `values.pop().expect("reason")`

@@ -37,6 +37,7 @@ is checked to agree.
 | `[f32; 4]` | `x: [4]f32 = [0.0; 4]` | A fixed-size array, only with the type written (`x: [64]u8 = [0; 64]` is a stack array); untyped `[0u8; 64]` or `[1, 2]` is a heap vector `[]T`. |
 | `&[]`, empty slice | `v[..0]`, `b""`, `""` | A fixed array length must be positive (`[0]u8` does not exist); `v[..0]` is an empty slice of any vector, `b""` an empty `&[u8]` literal. |
 | `#[repr(C)] struct` | `$c struct` | Also `$packed` and `$align(N)`. |
+| `x.to_be_bytes()`, `u32::from_le_bytes(b)` | `b.load_u32_be(0)`, `b.store_u32_be(0, x)` | Byte-order reads and writes on `&[u8]` / `&mut [u8]`: `load_`/`store_` with `u16`/`u32`/`u64` and `_le`/`_be`, at a byte offset with a bounds `requires` (2, 4 or 8 bytes). No allocation; `to_vec()`/`bytes` views compose. |
 | `#[repr(u8)] enum Mode { A = 0 }` | `enum Mode: u8 { A = 0 }` | `mode.u8()` reads the discriminant; `Mode::from_u8(x) -> Mode?` checks back; `Atomic<Mode>` works inline. |
 | `struct Id(u32);` | `distinct Id = u32;` | `Id(raw)` builds one and `.u32()` unwraps it. |
 | `S { x: 1, ..base }` / `..Default::default()` | `S { x: 1, ..base }` / `S { x: 1, .. }` | Copy remaining fields from `base`, or fill omitted fields from declared defaults. |

@@ -440,8 +440,7 @@ join and cleanup off a deadline-sensitive thread.
 An explicit `panic`, `todo` or `unreachable` while a worker owns a linear value is an
 error (E6203), including through a known helper. Scheduling a `defer` does not help:
 the stack it would run on is gone. An unproved runtime check, such as an index that
-might be out of bounds, gives W0003 instead. Use `--deny-warnings` to reject it or
-`s.get(i)` to handle a missing element. The compiler cannot trace every erased or
+might be out of bounds, gives W0003 instead **when the build contains traps** (`--trap-policy=contain`, or a build whose traps a parent recovery relies on); under the default `--trap-policy=abort` the warning is not issued because a trap ends the whole process and no surviving worker can observe the abandoned value. `--deny-warnings` rejects it where it applies; prefer `s.get(i)` to handle a missing element anyway. The compiler cannot trace every erased or
 mutable callback, so the parent-owner rule matters even without a diagnostic.
 
 General `async`/`await` syntax is not provided; the scope and task APIs are the current surface.
