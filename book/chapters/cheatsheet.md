@@ -34,7 +34,7 @@ is checked to agree.
 | `let mut x: u32 = 5;` | `mut x: u32 = 5;` | `name := e` infers, `name: T = e` states the type; bare `x = e` is always assignment. |
 | `*r`, `*r = v` | `r.*`, `r.* = v` | Dereference is postfix; `.field`, `.method()` and `[i]` see through references by themselves. |
 | `Box<T>`, `Box::new(v)` | `Box<T>`, `Box::new(v)` | An owned heap box; `b.*` moves the value out. |
-| `[f32; 4]` | `[4]f32` | A fixed-size array; the repeat literal stays `[0.0; 4]`. |
+| `[f32; 4]` | `x: [4]f32 = [0.0; 4]` | A fixed-size array, only with the type written (`x: [64]u8 = [0; 64]` is a stack array); untyped `[0u8; 64]` or `[1, 2]` is a heap vector `[]T`. |
 | `&[]`, empty slice | `v[..0]`, `b""`, `""` | A fixed array length must be positive (`[0]u8` does not exist); `v[..0]` is an empty slice of any vector, `b""` an empty `&[u8]` literal. |
 | `#[repr(C)] struct` | `$c struct` | Also `$packed` and `$align(N)`. |
 | `#[repr(u8)] enum Mode { A = 0 }` | `enum Mode: u8 { A = 0 }` | `mode.u8()` reads the discriminant; `Mode::from_u8(x) -> Mode?` checks back; `Atomic<Mode>` works inline. |
@@ -53,4 +53,4 @@ is checked to agree.
 | `cargo build --release` | `grail build --release` | Neither carries debug information. `--lto=thin` is default on Linux; `--lto=off` skips ThinLTO for faster release iteration. |
 | `macro_rules!` | `@if`, `@for`, `@f(...)` calls | Compile-time code is ordinary Grail. |
 
-`grail fmt` lays code out at a 100-column limit (docs/style.md) and rewrites overlong lines on the next run; `grail fmt --check` prints the first differing lines.
+`grail fmt` lays code out at a 100-column limit (docs/style.md) and rewrites overlong lines on the next run (a long string or f-string literal is never split, so a line holding one may stay over 100 columns); `grail fmt --check` prints the first differing lines.

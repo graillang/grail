@@ -28,7 +28,9 @@ read a byte with `s.bytes()[i]` or walk characters with `s.chars()`. A range of 
 `s.get(a..b)` is the same slice as an option, `None` where `s[a..b]` would stop. The bytes of a
 range are `s.bytes()[a..b]`.
 `greeting.append(text)`, or `greeting += text`, appends validated text; arbitrary byte sequences and text are deliberately
-different concepts.
+different concepts. On a byte vector, `data.append(&buf[..n])` (or `data.append(other)`) appends a
+byte slice of any length (and on a vector of records it appends another slice); `push` adds one
+element. There are no `extend`/`extend_from_slice` methods: `append` is the one spelling.
 
 {{example:text}}
 
@@ -67,7 +69,7 @@ Text values (`string`, `[]u8` and string literals) compare by content with `==` 
 `+`, and answer methods for everyday work: `contains`, `starts_with`, `ends_with`, `replace`,
 `to_upper`, `to_lower`, `is_empty` and `chars`. The rest are `strings` methods on the same text (resolved automatically on built-in text types
 without a `use strings;` import — `use strings;` is only needed for free functions like
-`strings::validate`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines`, `split_whitespace`,
+`strings::validate`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines` (returns `[]str`), `split_whitespace`,
 `find`, `parse_u64`, `parse_i64`, `parse_f64`, `is_utf8`, `utf8_error`, `char_count`,
 `is_char_boundary`, `slice_chars`, `char_indices`, `to_text_lossy`, with `chunks`, `windows` and
 `push_char` on a byte vector and `join(sep)` on a vector of parts. A byte vector, a `string` and a

@@ -605,6 +605,7 @@ fn main() {
 - Every generic instantiation is **monomorphized** (specialized); templates are checked with opaque
   affine type variables before instantiation. Expanding polymorphic recursion is rejected (E6117).
 - Type/value arguments are inferred or written directly without turbofish: `identity<u64>(x)`,
+  and on a generic type's own function `BTree<u64, string>::new()` (type and arguments before `::`);
   `scale<4>(10)`.
 - **Bounds:** interface bounds (`T: Shape`, `T: ops::Add<Output = T>`, parameterized bounds `Q: hashmap::BorrowedKey<K>` and `T: ops::Mul<f32, Output = T>`), capability bounds (`Copy`
   for bitwise-copyable types including `$copy struct W<T: Copy>` and `$copy enum E<T: Copy>`,
