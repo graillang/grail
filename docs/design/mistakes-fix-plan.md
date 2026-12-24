@@ -3,6 +3,8 @@
 **Baseline (`bun tools/test-mistakes.mjs --report-gaps`):** `90/90` rejected at the exact source line with `0` crashes (`30` Rust, `30` Go, `30` C++); `codes=46/90`, `help=10/90`, `fix_guidance=23/90`.
 **Goal:** Drive `bun tools/test-mistakes.mjs --strict-fixes` to **90/90** before Phase 9 closes by clustering the remaining 67 cases into six small, reusable compiler hint tables (~80 lines total in `compiler/native.grl`).
 
+**Status (landed):** `bun tools/test-mistakes.mjs --strict-fixes` passes: `90/90` rejected at exact line, `0` crashes, `codes=46/90`, `help=77/90`, `fix_guidance=90/90`; all six hint tables are implemented generically in `compiler/native.grl` (`hint_foreign_type`, `hint_foreign_call`, `hint_foreign_ident`, `hint_foreign_keyword` / `hint_foreign_expected`, `hint_foreign_not_name`, `hint_no_method`, `hint_type_mismatch`).
+
 ---
 
 ## 1. Unknown Type Name Hint Table (`E0003`, 14 cases)

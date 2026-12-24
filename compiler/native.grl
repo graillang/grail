@@ -11060,6 +11060,327 @@ fn fail_readonly(c: &mut C, place: u64, kind: &[u8]) {
 }
 // The ", found `X`" tail of a parse error: the token the parser actually stopped on, or the end of
 // the file. A parse error used to say only what it wanted ("expected ;"), never what it got.
+// ---- Foreign-syntax hints ---------------------------------------------------------------------
+// Short, generic fixes for common Rust/Go/C++ spellings (docs/design/design-completion.md L326).
+// Keyed only by the offending token or type name and parser context, never by a test or file.
+fn foreign_num_word(w: &[u8]) -> bool {
+    return same(w, "u8") || same(w, "u16") || same(w, "u32") || same(w, "u64")
+        || same(w, "i8") || same(w, "i16") || same(w, "i32") || same(w, "i64")
+        || same(w, "f32") || same(w, "f64");
+}
+fn foreign_text_word(w: &[u8]) -> bool {
+    return same(w, "str") || same(w, "string") || same(w, "&str") || same(w, "&string");
+}
+fn hint_type_mismatch(c: &mut C, want: u64, actual: u64) {
+    w := spell_type(&mut c, true, want);
+    a := spell_type(&mut c, true, actual);
+    if (foreign_text_word(&w) && foreign_num_word(&a)) || (foreign_num_word(&w) && foreign_text_word(&a)) {
+        diag_help(&mut c, "write `f\"{text}{number}\"` to mix text and a number, or convert explicitly with `.to_string()` / `.to_text_lossy()`");
+        return;
+    }
+    if foreign_num_word(&w) && foreign_num_word(&a) {
+        diag_help(&mut c, "write an explicit conversion (`.i64()`, `.u64()`, `.f64()`, ...); Grail does not widen or convert signedness implicitly");
+        return;
+    }
+    return;
+}
+fn hint_foreign_type(c: &mut C, name: &[u8]) -> bool {
+    if same(name, "Vec") || same(name, "vector") {
+        diag_help(&mut c, "write `[]T` for a vector");
+        return true;
+    }
+    if same(name, "String") {
+        diag_help(&mut c, "write `string` (or `str` for a borrowed text view)");
+        return true;
+    }
+    if same(name, "Option") {
+        diag_help(&mut c, "write `T?` with `Some(v)` / `None`");
+        return true;
+    }
+    if same(name, "Result") {
+        diag_help(&mut c, "write `E!T` with `Ok(v)` / `Err(e)` (or `!T`)");
+        return true;
+    }
+    if same(name, "usize") || same(name, "size_t") {
+        diag_help(&mut c, "write `u64`");
+        return true;
+    }
+    if same(name, "isize") || same(name, "ssize_t") {
+        diag_help(&mut c, "write `i64`");
+        return true;
+    }
+    if same(name, "map") {
+        diag_help(&mut c, "write `[K: V]` for a map type");
+        return true;
+    }
+    if same(name, "int") {
+        diag_help(&mut c, "write `i64` (or `u64`, `i32`, `u32`, ...)");
+        return true;
+    }
+    if same(name, "float64") || same(name, "double") {
+        diag_help(&mut c, "write `f64`");
+        return true;
+    }
+    if same(name, "float") || same(name, "float32") {
+        diag_help(&mut c, "write `f32`");
+        return true;
+    }
+    if same(name, "byte") {
+        diag_help(&mut c, "write `u8`");
+        return true;
+    }
+    if same(name, "uint64_t") {
+        diag_help(&mut c, "write `u64`");
+        return true;
+    }
+    if same(name, "uint32_t") {
+        diag_help(&mut c, "write `u32`");
+        return true;
+    }
+    if same(name, "uint16_t") {
+        diag_help(&mut c, "write `u16`");
+        return true;
+    }
+    if same(name, "uint8_t") {
+        diag_help(&mut c, "write `u8`");
+        return true;
+    }
+    if same(name, "int64_t") {
+        diag_help(&mut c, "write `i64`");
+        return true;
+    }
+    if same(name, "int32_t") {
+        diag_help(&mut c, "write `i32`");
+        return true;
+    }
+    if same(name, "int16_t") {
+        diag_help(&mut c, "write `i16`");
+        return true;
+    }
+    if same(name, "int8_t") {
+        diag_help(&mut c, "write `i8`");
+        return true;
+    }
+    if same(name, "void") {
+        diag_help(&mut c, "write `()` as the result type (or omit `-> ()`)");
+        return true;
+    }
+    return false;
+}
+fn hint_foreign_call(c: &mut C, name: &[u8]) -> bool {
+    if same(name, "make") {
+        diag_help(&mut c, "write `[]T()` or `[K: V]()` for an empty collection, or `[]T[1, 2, 3]` for values");
+        return true;
+    }
+    if same(name, "append") {
+        diag_help(&mut c, "use `v.push(x)` (no reassignment is needed)");
+        return true;
+    }
+    if same(name, "len") {
+        diag_help(&mut c, "use `x.len()`");
+        return true;
+    }
+    if same(name, "sizeof") {
+        diag_help(&mut c, "use `size_of<T>()` (and `align_of<T>()`, `offset_of<T>(field)`)");
+        return true;
+    }
+    if same(name, "cap") {
+        diag_help(&mut c, "use `x.capacity()`");
+        return true;
+    }
+    return false;
+}
+fn hint_foreign_ident(c: &mut C, name: &[u8]) -> bool {
+    if same(name, "var") || same(name, "auto") {
+        diag_help(&mut c, "write `x := value` (immutable) or `mut x := value` (mutable)");
+        return true;
+    }
+    if same(name, "nil") || same(name, "nullptr") || same(name, "NULL") || same(name, "null") {
+        diag_help(&mut c, "write `None` for an absent `T?`, or `CPtr::null()` for a null C pointer");
+        return true;
+    }
+    if same(name, "switch") {
+        diag_help(&mut c, "write `match x { ... }`");
+        return true;
+    }
+    if same(name, "go") {
+        diag_help(&mut c, "write `task_scope(|sc| { sc.spawn(|| ...) })` or `thread::spawn(...)`");
+        return true;
+    }
+    if same(name, "move") {
+        diag_help(&mut c, "write a capture list before the closure: `[move x] || ...`");
+        return true;
+    }
+    if same(name, "new") {
+        diag_help(&mut c, "write `Box::new(...)` or a struct literal `T { field: ... }`");
+        return true;
+    }
+    if same(name, "delete") {
+        diag_help(&mut c, "values drop automatically at scope exit; write `x.drop()` for early drop");
+        return true;
+    }
+    if same(name, "do") {
+        diag_help(&mut c, "write `loop { ... if !cond { break; } }`");
+        return true;
+    }
+    if same(name, "try") {
+        diag_help(&mut c, "write `E!T` with `?` for fallible operations (no try/catch blocks)");
+        return true;
+    }
+    if same(name, "catch") {
+        diag_help(&mut c, "handle the result with `match r { Ok(v) => ..., Err(e) => ... }` or `?`");
+        return true;
+    }
+    if same(name, "throw") {
+        diag_help(&mut c, "return `Err(e)` from an `E!T` result, or call `panic(...)` to abort");
+        return true;
+    }
+    if same(name, "static_cast") {
+        diag_help(&mut c, "write `.u64()`, `.i64()`, `.f64()`, `.f32()` or another explicit conversion method");
+        return true;
+    }
+    if same(name, "println") {
+        diag_help(&mut c, "write `println(f\"{value}\")` or `print(f\"{value}\")` (no `!` suffix)");
+        return true;
+    }
+    if same(name, "vec") {
+        diag_help(&mut c, "write a vector literal: `[]T[1, 2, 3]` or `[1, 2, 3]` when the type is known");
+        return true;
+    }
+    if foreign_num_word(name) || same(name, "bool") || same(name, "string") || same(name, "char") {
+        diag_help(&mut c, "type names are not values; write `name: T = value` (an array is `arr: [3]u64 = [1, 2, 3]`)");
+        return true;
+    }
+    return false;
+}
+fn hint_foreign_keyword(c: &mut C, widget: &[u8]) -> bool {
+    if same(widget, "trait") {
+        diag_help(&mut c, "write `interface` instead of `trait`");
+        return true;
+    }
+    if same(widget, "func") {
+        diag_help(&mut c, "write `fn` instead of `func`");
+        return true;
+    }
+    if same(widget, "package") {
+        diag_help(&mut c, "write `module NAME;` at the top of the file instead of `package`");
+        return true;
+    }
+    if same(widget, "import") {
+        diag_help(&mut c, "write `use module;` instead of `import`");
+        return true;
+    }
+    if same(widget, "class") {
+        diag_help(&mut c, "write `struct Name { ... }` instead of `class`");
+        return true;
+    }
+    if same(widget, "namespace") {
+        diag_help(&mut c, "write `module name;` in its own file instead of `namespace`");
+        return true;
+    }
+    if same(widget, "template") {
+        diag_help(&mut c, "write `fn name<T>(...)` for a generic function (or generic struct/enum declarations)");
+        return true;
+    }
+    if same(widget, "int") {
+        diag_help(&mut c, "write `fn` before the function name (and `i64`/`u64` for an integer type)");
+        return true;
+    }
+    return false;
+}
+fn hint_foreign_stmt_has(c: &mut C, word: &[u8]) -> bool {
+    mut i := c.pos;
+    while i > 0 {
+        i -= 1;
+        k := kind_at(&mut c, i);
+        if (k == 123) || (k == 125) || (k == 59) {
+            return false;
+        }
+        if (k == 1) && same_text(&mut c, i, word) {
+            return true;
+        }
+    }
+    return false;
+}
+fn same_text(c: &mut C, i: u64, word: &[u8]) -> bool {
+    return same(tok_text(&mut c, i), word);
+}
+fn hint_foreign_expected(c: &mut C, want: &[u8], found: &[u8]) {
+    if hint_foreign_keyword(&mut c, found) {
+        return;
+    }
+    if same(want, "fn") && same(found, "{") {
+        diag_help(&mut c, "declare each foreign function separately: `extern \"C\" fn name(...) -> R;` (no `{ ... }` block)");
+        return;
+    }
+    if same(want, "fn") && same(found, "u64") && (c.pos >= 3)
+        && (kind_at(&mut c, c.pos - 1) == 40) && (kind_at(&mut c, c.pos - 3) == 1)
+        && same_text(&mut c, c.pos - 3, "struct") {
+        diag_help(&mut c, "tuple structs are not Grail syntax; write `struct Pair { first: u64, second: u64 }` or `distinct Pair = u64;`");
+        return;
+    }
+    if same(want, ";") && same(found, "as") {
+        diag_help(&mut c, "Grail has no `as` cast: write `.u64()`, `.i64()`, `.f64()` or another explicit conversion method");
+        return;
+    }
+    if same(want, ";") && same(found, "->") {
+        diag_help(&mut c, "write `p.field` or `p.*` instead of `p->field`");
+        return;
+    }
+    if same(want, ";") && same(found, ",") {
+        diag_help(&mut c, "return a tuple instead: `return (a, b);`");
+        return;
+    }
+    if same(want, "in") && same(found, ":=") {
+        diag_help(&mut c, "write `for i in 0..n { ... }` or `for x in items { ... }` (no C three-part or `range` loop)");
+        return;
+    }
+    if same(want, "=") && same(found, "struct") {
+        diag_help(&mut c, "write `struct Point { x: u64, y: u64 }` directly (no `type NAME` prefix)");
+        return;
+    }
+    if same(want, ":") && (kind_at(&mut c, c.pos) == 1) && (c.pos >= 2)
+        && (kind_at(&mut c, c.pos - 1) == 1) && same_text(&mut c, c.pos - 2, "const") {
+        diag_help(&mut c, "write `const N: u64 = 5;` (name first, then `: Type`)");
+        return;
+    }
+    if same(want, "{") && same(found, ";") && (hint_foreign_stmt_has(&mut c, "if") || hint_foreign_stmt_has(&mut c, "while")) {
+        diag_help(&mut c, "bind the initializer before the `if`/`while`: `x := f(); if x > 0 { ... }`");
+        return;
+    }
+    return;
+}
+fn hint_foreign_not_name(c: &mut C) {
+    found := tok_text(&mut c, c.pos);
+    if same(found, "<") && (c.pos >= 1) && same_text(&mut c, c.pos - 1, "::") {
+        diag_help(&mut c, "write `id<u64>(1)` (no `::<T>` turbofish)");
+        return;
+    }
+    if same(found, "+") {
+        diag_help(&mut c, "write `x += 1` instead of `x++` or `++x`");
+        return;
+    }
+    if same(found, "-") {
+        diag_help(&mut c, "write `x -= 1` instead of `x--` or `--x`");
+        return;
+    }
+    if same(found, ";") && (c.pos >= 1) && same_text(&mut c, c.pos - 1, "-") {
+        diag_help(&mut c, "write `x -= 1` instead of `x--`");
+        return;
+    }
+    if same(found, "(") && (c.pos >= 1) && same_text(&mut c, c.pos - 1, "fn") {
+        diag_help(&mut c, "write `impl P { fn get(&self) -> u64 { ... } }` instead of `fn (p: &P) get()`");
+        return;
+    }
+    return;
+}
+fn hint_no_method(c: &mut C, name: &[u8]) -> bool {
+    if same(name, "unwrap") {
+        diag_help(&mut c, "write `?` to propagate, `?? fallback` for a default, or `.expect(\"message\")` to abort here");
+        return true;
+    }
+    return false;
+}
 fn found_msg(c: &mut C) -> []u8 {
     k := c.pos;
     mut out := []u8();
@@ -12659,6 +12980,7 @@ fn past_end(c: &mut C) {
     return;
 }
 fn not_a_name(c: &mut C) {
+    hint_foreign_not_name(&mut c);
     mut msg := copy_bytes("expected a name here");
     push_bytes(&mut msg, found_msg(&mut c));
     fail(&mut c, msg);
@@ -12670,6 +12992,8 @@ fn truth_not_a_name(c: &mut C) {
 }
 fn expected_token(c: &mut C, s: &[u8]) {
     want := s.to_vec();
+    found := tok_text(&mut c, c.pos);
+    hint_foreign_expected(&mut c, &want, &found);
     mut msg := copy_bytes("expected `");
     push_bytes(&mut msg, want);
     msg.push(96);
@@ -30690,6 +31014,7 @@ fn require_store_type(c: &mut C, actual: u64, expected: u64, raw_write: bool) {
         if raw_write {
             fail(&mut c, "raw write value does not match the pointee type");
         }
+        hint_type_mismatch(&mut c, want, actual);
         fail(&mut c, "type mismatch");
     }
     return;
@@ -33239,6 +33564,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         }
         d := find_decl(&mut c, qmod, n);
         if d == 0 {
+            hint_foreign_type(&mut c, n);
             mut msg := copy_bytes("unknown type `");
             push_bytes(&mut msg, qpath);
             push_bytes(&mut msg, "::");
@@ -33513,6 +33839,7 @@ fn base_named_fx(c: &mut C, first: []u8, safety: u64, pfx_call: u64, pfx_drop_cl
         if same(first, "unit") {
             fail(&mut c, "the `unit` type was removed in 0.4.0: write `()`");
         }
+        hint_foreign_type(&mut c, first);
         mut msg := copy_bytes("unknown type `");
         push_bytes(&mut msg, first);
         push_bytes(&mut msg, "`");
@@ -50453,6 +50780,12 @@ fn unresolved_module(c: &mut C, name: &[u8], from: &[u8], text: &[u8]) {
     diag_gutter(&mut c, width);
     c.out.push(10);
     diag_excerpt(&mut c, width, &here, name.len(), 94, "no module root holds this module");
+    if starts_with(name, "std::") {
+        for _ in width {
+            c.out.push(32);
+        }
+        push_bytes(&mut c.out, "= help: Grail standard modules are imported directly: write `use hashmap;` or another `lib/` module name (a `std::` path is not a Grail module)\n");
+    }
     host::print(c.out);
     host::exit(1);
     return;
@@ -66993,6 +67326,7 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         if !module_in_scope(&c, m) && module_available(&c, m) {
             missing_import(&mut c, m);
         }
+        hint_foreign_call(&mut c, name);
         mut msg := copy_bytes("unknown function `");
         push_bytes(&mut msg, name);
         push_bytes(&mut msg, "` in `");
@@ -83600,6 +83934,7 @@ fn pat_resolve_decl_for_variant(c: &mut C, mod_n: &[u8], enum_n: &[u8], at: u64)
     }
     if found == 0 {
         c.pos = at;
+        hint_foreign_type(&mut c, enum_n);
         mut msg := copy_bytes("unknown type `");
         if mod_n.len() != 0 {
             push_bytes(&mut msg, mod_n);
@@ -86959,6 +87294,7 @@ fn ptr_stride(c: &mut C, alias: u64) -> u64 {
 // needs an `unsafe` block. The type itself is spellable anywhere.
 fn raw_pointer_gate(c: &mut C, what: &[u8]) {
     if (c.raw == 0) && (c.unsafe_depth == 0) {
+        diag_help(&mut c, "use `&T` / `&mut T` borrows instead of raw pointers, or put the raw pointer operation inside `unsafe { ... }`");
         mut msg := copy_bytes("a raw pointer operation needs an unsafe block: ");
         push_bytes(&mut msg, what);
         fail(&mut c, msg);
@@ -88717,6 +89053,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 missing_reverse(&mut c, xty);
             }
             if c.decls[d].is_enum != 0 {
+                hint_no_method(&mut c, name);
                 mut msg := copy_bytes("`");
                 push_bytes(&mut msg, source_type_name(&mut c, xty));
                 push_bytes(&mut msg, "` has no method `");
@@ -89476,6 +89813,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             if same(name, "rev") {
                 missing_reverse(&mut c, xty);
             }
+            hint_no_method(&mut c, name);
             hint_unlinked_method(&mut c, xty, name);
             mut msg := copy_bytes("`");
             push_bytes(&mut msg, source_type_name(&mut c, xty));
@@ -89650,6 +89988,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 fail(&mut c, "text is not a slice of elements");
             }
         }
+        hint_no_method(&mut c, name);
         hint_unlinked_method(&mut c, xty, name);
         recv := source_type_name(&mut c, xty);
         mut msg := copy_bytes("`");
@@ -92940,6 +93279,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
                 if !module_in_scope(&c, qmod) && module_available(&c, qmod) {
                     missing_import(&mut c, qmod);
                 }
+                hint_foreign_type(&mut c, second);
                 mut msg := copy_bytes("unknown type `");
                 push_bytes(&mut msg, second);
                 push_bytes(&mut msg, "` in `");
@@ -93558,6 +93898,7 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
         push_bytes(&mut help, "`");
         diag_help(&mut c, help);
     }
+    hint_foreign_ident(&mut c, first);
     mut msg := copy_bytes("undefined name `");
     push_bytes(&mut msg, first);
     push_bytes(&mut msg, "`");

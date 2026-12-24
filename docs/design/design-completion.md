@@ -323,7 +323,7 @@ Usefulness
 - [ ] **Newcomer trials** after Phases 2, 5, and 8, run by session `01a29afd` with fresh testers (including HTTP server with graceful shutdown, generic B-tree, zero-alloc binary codec, and C-library CLI tool from Phase 5). Passes when two trials in a row have zero doc/limitation/bug/poor-message failures.
 - [ ] **Rewrites.** Two or three workaround-heavy modules from each app rewritten in the new style on scratch copies; report lines and `unsafe` blocks before and after.
 - [ ] **Specification.** Numbered rules, each linked to the tests that hold it; no rule without a test, and no table without a rule.
-- [ ] **Mistakes.** 30 typical mistakes from Rust, Go, and C++ each get the right cause, place, and fix.
+- [x] **Mistakes.** 30 typical mistakes from Rust, Go, and C++ each get the right cause, place, and fix. (`tools/test-mistakes.mjs --strict-fixes` -> 90/90 exact line, 0 crashes, fix_guidance=90/90, help=77/90; six generic hint tables in `compiler/native.grl`)
 
 ### Phase 9: finish gates
 - [ ] Gate 1: the composition tables pass. Every refusal has a language reason, a diagnostic and a test.
