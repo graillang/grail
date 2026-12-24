@@ -68,8 +68,11 @@ as         const      distinct   dyn        ensures    enum       extern
 fn         Fn         FnMut      FnOnce     handle     impl       interface
 lib        module     None       Owned      package    pub        requires
 self       Self       Send       Share      Some       static     struct
-type       use        where
+type       use
 ```
+
+`where` was removed before 1.0: the parser reports it as a removed spelling pointing at
+`requires`/`ensures` (parameters/fields) or inline generic bounds.
 
 Notes:
 - `print` and `println` are reserved prelude names and cannot be shadowed by top-level functions.

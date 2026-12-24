@@ -41,7 +41,7 @@ Every baseline feature and extra attribute/effect with `0` uses across the 3 app
 | `$action`, `$invariant`, `$witness` + Lean export | Sim attrs | 0 | 0 | **Move out / Remove (Phase 8)** | Removed from core grammar per L298; replaced by `lib/property` + `lib/verify` (B1.5). |
 | `ensures` | Contract | 0 | 0 | **Proposed remove (stop rule)** | Phase 7 Round-1 (1/5) + Round-2 (1/5) blind draws triggered stop rule (`design-completion.md:293`); pending owner confirmation. |
 | `$strict` | `$` attr | 0 | 0 | **Proposed remove (stop rule)** | Paired with `ensures` under Phase 7 stop rule (`design-completion.md:293`); pending owner confirmation. |
-| `where` | Contextual kw | 0 | 0 | **Audit / Remove if dead** | Listed in `docs/reference.md:71`; check whether any non-hint parser path still accepts `where` (superseded by `requires` / inline bounds). |
+| `where` | Contextual kw | 0 | 0 | **Removed (hint only)** | Parser only emits a removed-spelling hint pointing at `requires`/`ensures` or inline bounds; removed from active keyword list in `docs/reference.md`. |
 
 *(Note: `$blocking` is NOT zero-use — it has **3 real uses in `borg`** to mark blocking OS/FFI calls so `$no_block` catches them transitively -> **Keep**.)*
 
