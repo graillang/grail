@@ -32,7 +32,7 @@ grail check path/to/src/main.grl
 | **S14** | `'a'` defaults to `u8` | `'a'` defaults to `char` | Use `b'a'` for an explicit `u8` byte literal (ASCII `'a'` still adopts an explicit `u8` annotation). |
 | **S15** | `use strings;`, `use vecs;`, `use iter;`, `use math;`, `use bytes;`, `use clone;` | No `use` needed for built-in methods | Everyday stdlib methods resolve automatically on demand from the receiver's type. Unused `use` emits `W0004`. **Explicit `use` exceptions:** `pool`, `sha256`, `xxhash` (and qualified module calls like `hash::fnv1a64`). |
 | **S21** | `cfn(i64) -> i64`, `pub(crate)`, `error!T` | `extern "C" fn(i64) -> i64`, `pub(package)`, `!T` | Unified C function-pointer type, package visibility, and erased error type. `interface` stays `interface`. |
-| **Removals** | `Fn<keep>(...)`, `byval R`, `$pure`, `$bounded`, `core::using*` | `Box<Fn<...>>`, `CPtr`/`CMutPtr`/`&R`, explicit `$no_*` effects, `defer` | Removed duplicate/unused surface; every removed form emits a diagnostic naming its replacement. |
+| **Removals** | `Fn<keep>(...)`, `byval R`, `$pure`, `$bounded`, `core::using*` | `Box<Fn<...>>`, `$c struct` parameters by pointer (`r: R`, `&mut R` out slots, bare `CPtr`/`CMutPtr`), explicit `$no_*` effects, `defer` | Removed duplicate/unused surface; every removed form emits a diagnostic naming its replacement. |
 
 ## Edge cases to review after running `migrate-p2.py`
 
@@ -40,7 +40,7 @@ grail check path/to/src/main.grl
 2. **`.text()` on bytes vs user methods:** `&[u8]` / `[]u8` needs `.to_text_lossy()` (or fallible `.to_string()` returning `strings::Error!string`). If your own struct defines a `.text()` method, restore it where the codemod rewrote it.
 3. **`&[]T` inside comparator callbacks over `[][]T`:** For `names: [][]u8`, `names.sort_by(|a, b| ...)` passes `&[]u8` (a reference to each element vector) — omit the parameter type annotations (`|a, b|`) so the compiler infers the element reference directly.
 4. **Unused bindings and imports (`W0004`, `W0005`, `W0006`):** Remove redundant `use strings;` / `use vecs;` / `use iter;` / `use math;` lines (`W0004`), prefix intentionally ignored bindings with `_` (`W0005`), and drop `mut` on never-mutated bindings (`W0006`).
-5. **`authority::Root` split:** If migrating from pre-P1 code using `authority::Authority`, split into typed capabilities (`root.dir(...)`, `root.net()`, `root.process()`, `root.clock()`, `root.random()`).
+5. **`authority::Root` split:** If migrating from pre-P1 code using `authority::Authority`, split into typed capabilities (`root.open_read(...)` / `root.open_write(...)` / `root.open(...)`, `root.process()`, `root.sockets()`, `root.env()`, `root.clock()`, `root.random()`, `root.stdio()`).
 ## Phase 3 Automated Migration (`S3`, `S4`, `S13`, `S16`)
 
 Run the Phase 3 mechanical migrator after `migrate-p2.py`:
@@ -78,11 +78,23 @@ fields, and `a.*` without requiring `T: Copy`.
 | Change | Before (0.9.x) | After (Phases 5–7) | Notes |
 |---|---|---|---|
 | **Unsigned indexing & `W0007`** | `xs[i.u64()]` for `u8`/`u16`/`u32` indices | `xs[i]` | Unsigned integers adapt in slice/vec indexing and ranges; redundant casts emit `W0007`. |
-| **Borrowed-key map lookups** | `m.get(&k.to_string())` | `m.get(k)` | `BorrowedKey<K>` enables zero-alloc `&str` / `&[u8]` lookups in `[string: V]` / `[[]u8: V]`. |
+| **Borrowed-key map lookups** | `m.get(&k.to_string())` | `m.get(k)` | `k` is borrowed: `&str` for `[string: V]`, `&[u8]` for `[[]u8: V]`. `BorrowedKey<K>` enables zero-alloc lookups; an owned `string` key fails `E0014`. |
 | **Maps & slices** | Manual swap / temp read-modify-write | `s.swap(i, j)`, `s.* += "x"`, `m["a"]["b"] = 2`, `for k, v in m` | In-place slice swap/reverse, deref compound assign, nested map assign, consuming map iteration. |
 | **Compile-time traps** | Constant underflow/shift deferred to runtime | Rejected at compile time | Expressions like `3u64 - 5u64`, `1u64 << 64`, or `1 / 0` are compile errors. |
 | **Closures & threads** | `thread::spawn` / `pool::spawn` took `FnMut` | Take `FnOnce` | Linear and move-only values enter `thread::spawn`, `thread::scope`, `task_scope`, and `pool::spawn` directly; `&[T]`/`&str` default-capture by copy; `[&atomic]`/`[&ch]` allow interior-mutating `&self` methods. |
 | **Struct predicates & contracts** | Repeated per-function guards | Field `requires ...` + `s.* = S { ... }` + `$strict` methods | Multi-field struct predicates (including `data.len() >= channels * stride`), whole-record joint updates, clamped float-to-int with `requires x.is_finite()`, and independent IR fact validation. |
+
+`m.get(k)` returns `(&V)?` and takes a borrowed key: `&str` for `[string: V]`, `&[u8]` for
+`[[]u8: V]`. For example:
+
+```grl
+fn lookup(m: &[string: u64], k: &str) -> u64 {
+    m.get(k).expect("hit").*
+}
+```
+
+Passing an owned `string` variable (`m.get(owned)`) fails with `E0014: type does not satisfy
+interface bound hashmap::BorrowedKey<string>: got string`.
 
 ## Phase 8 Library
 

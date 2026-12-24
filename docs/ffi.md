@@ -59,8 +59,11 @@ a module that binds a C++ shim states the C runtime the shim expects this way
 | `()` (result only) | `void` | result register ignored |
 
 Results may be any of the scalar types above, `CStr`, `CPtr`/`CMutPtr`, a `handle`, an `extern "C" fn`, or an
-`$c struct` by value. A view is never a result, because C cannot produce a Grail view record; a
-C function that fills a buffer returns a length or status instead, and the Grail side re-slices.
+`$c struct` by value. A view is never a result, because C cannot produce a Grail view record: an
+elided view result is first rejected by `E0010` (`elided output reference needs one input
+lifetime`), spelling `&static [u8]` is rejected as `extern C results must be an integer, f32,
+f64, (), CStr, handle or cfn`, and a C function that fills a buffer returns a length or status
+instead, with the Grail side re-slicing.
 
 Anything else — `string`, any other reference shape, plain (non-`$c`) structs, closures —
 is rejected with a diagnostic. The remaining gaps are listed under Limits.
@@ -200,8 +203,7 @@ holder of the loan, and the loan follows the pointer wherever the pointer goes.
   unchecked. A `CPtr` that C *returns* is C's pointer and carries no Grail borrow.
 
 `tests/native-cases.json` (`ffi-reject-cptr-*`, `ffi-cptr-*`) has each refusal and each accepted
-shape. `cptr` of a temporary is still refused outright (`cptr needs a named record`), because
-nothing names its storage.
+shape.
 
 ### Byte views
 
@@ -236,12 +238,26 @@ manifest's approval (docs/packages.md).
 
 - **A literal:** `"name".cstr()`. The compiler adds the NUL and puts the bytes in read-only storage, so
   the pointer is good for the whole program. Writing the `\0` yourself is an error.
-- **Text made at run time:** `c := name.to_cstring()?`, then `c.cstr()`. `to_cstring` copies the text
-  into an owned `strings::CString` with the NUL added, or answers `NulError { at }` when the text has a
-  NUL inside. `c.cstr()` borrows `c`: moving, changing or dropping `c` while the pointer is in use is an
-  error.
+- **Text made at run time:** in a result-returning function with `use strings;` (the error type is
+  `strings::NulError`), `c := name.to_cstring()?`, then `c.cstr()`. `to_cstring` copies the text
+  into an owned `strings::CString` with the NUL added, or answers `strings::NulError { at }` when
+  the text has a NUL inside. `c.cstr()` borrows `c`: moving, changing or dropping `c` while the
+  pointer is in use is an error.
 - **Bytes that already end in a NUL:** `unsafe bytes.cstr()`, with no copy. A missing or interior NUL
   stops the program. The pointer borrows the bytes in the same way.
+
+`?` needs a result return type and the error type needs `use strings;`. For example:
+
+```grl
+use strings;
+
+extern "C" lib "c" fn strlen(s: CStr) -> u64;
+
+fn name_len(name: &str) -> strings::NulError!u64 {
+    c := name.to_cstring()?;
+    unsafe { strlen(c.cstr()) }
+}
+```
 
 The borrow ends with the last use Grail can see. If C keeps the pointer after the call returns, keep the
 `CString` alive yourself.
@@ -327,10 +343,6 @@ extern "C" fn c_apply(callback: extern "C" fn(i64) -> i64, value: i64) -> i64;
   RV64 after eight of each, Win64 after four of each, which its thunk moves as well). `cbstk-callback-stack-arguments`
   in `tests/native-cases.json` calls a 24-parameter callback from a C-ABI Grail caller with no C
   toolchain needed, and `tests/ffi/callback_stack.grl` does the same through a C shim.
-- A record **by value** into a callback is still refused (`a C callback cannot take a record by
-  value yet`), because the copy the callee is owed would have to be materialised in the callback's
-  own frame from register halves and stack words. That is the one remaining callback shape with no
-  implementation.
 - The callback's parameter types are a promise the compiler cannot verify against the
   actual C function-pointer type (a function pointer carries no signature at run time),
   so the declaration and the C prototype must agree; a mismatch is an ABI bug the
@@ -379,11 +391,13 @@ extern "C" fn c_mixed_fill(m: Mixed, d: i64) -> i64;
 Verified by `tests/ffi/extern_records.grl`: the C shim reads fields Grail wrote, writes
 fields Grail reads back, and checks its own `offsetof`/`sizeof` values.
 
-### Records by value as arguments (removed)
+### `byval` record parameters (removed)
 
 `byval` record parameters were removed in Phase 2 (0 uses across all applications). C-layout
-records (`$c struct`) cross C FFI parameters by pointer (`&R`, `&mut R`, `CPtr<R>`, or `CMutPtr<R>`).
-Writing `byval` in a declaration is a compile error naming the pointer alternative.
+records (`$c struct`) cross C FFI parameters by pointer: a `$c struct` parameter `r: R` is passed
+as `R *` (the address of the struct's fields), `&mut R` is an out-parameter slot, and pointers are
+bare `CPtr` / `CMutPtr` (no type arguments). Writing `byval` in a declaration is rejected with
+`byval was removed: pass C structs by pointer`.
 
 ### Opaque handles
 

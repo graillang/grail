@@ -15,7 +15,7 @@ $no_host fn report(files: &authority::DirRead) -> u64 {
 fn main(root: authority::Root) {
     data := root.open("/data").expect("grant");
     reports := data.subdir("reports").expect("reports dir").read_only();
-    println(f"{report(&reports)}");
+    root.stdout().writeln(f"{report(&reports)}".bytes()).expect("write");
 }
 ```
 
@@ -27,22 +27,23 @@ a distinct nominal struct with private fields, so wrong-domain calls (such as
 
 | Method on Root | Return type | Methods on that grant |
 | --- | --- | --- |
-| `root.open_read(path)` | `Error!DirRead` | `root`, `subdir`, `read_file`, `exists`, `list_dir` |
-| `root.open_write(path)` | `Error!DirWrite` | `root`, `subdir`, `write_file`, `mkdir`, `remove_file` |
-| `root.open(path)` | `Error!Dir` | `root`, `subdir`, `read_only`, `write_only`, and all file methods |
+| `root.open_read(path)` | `Error!DirRead` | `root`, `subdir`, `read_file`, `open_file`, `exists`, `list_dir` |
+| `root.open_write(path)` | `Error!DirWrite` | `root`, `subdir`, `write_file`, `create_file`, `mkdir`, `remove_file` |
+| `root.open(path)` | `Error!Dir` | `root`, `subdir`, `read_only`, `write_only`, `read_file`, `open_file`, `write_file`, `create_file`, `exists`, `list_dir`, `mkdir`, `remove_file` |
 | `root.process()` | `Proc` | `spawn`, `spawn_with` |
 | `root.sockets()` | `Net` | `connect`, `listen`, `resolve`, `connect_host` |
 | `root.env()` | `Env` | `env_var`, `environment` |
 - `root.args()` / `root.arg(i)` (and `env.args()` / `env.arg(i)`): process command-line arguments.
-- `root.clock() -> Clock`: monotonic (`now`, `elapsed_ns`, `elapsed_ms`), wall (`unix_seconds`, `now_timestamp`), and `sleep_ms`.
+- `root.clock() -> Clock`: monotonic (`now`, `now_ms`, `elapsed_ns`, `elapsed_ms`), wall (`unix_seconds`, `now_timestamp`), and `sleep_ms`.
 - `root.random() -> Rand`: OS entropy (`bytes`, `fill`, `u64`, `u64_below`, `rng`; `next_u64()` borrows the grant mutably).
-- **Deterministic fakes for tests:** `authority::MemFs::new()` holds an in-memory file map (`write_file(path: &str, data: &[u8])`, `read_file(path: &str) -> Error![]u8`, `exists`, `remove_file`); `authority::Clock::fixed(ms)` returns a fixed `now_ms()` and makes `sleep_ms` return at once; `authority::Rand::seeded(seed)` returns the same sequence from `next_u64()` without touching OS entropy; `authority::Stdio::captured(input: &[u8])` hands `input` out through `stdin()` and keeps what `stdout()`/`stderr()` are written in `captured_stdout()`/`captured_stderr()`; `authority::Env::captured(entries: &[[]u8], args: &[[]u8])` answers `env_var`, `environment`, `args` and `arg` from `NAME=VALUE` entries and the given command line. These live in `authority::` so tests keep the same error and grant types without changing existing signatures, and reading or writing none of them touches a descriptor, the process environment or the host argument vector.
+- **Deterministic fakes for tests:** `authority::MemFs::new()` holds an in-memory file map (`write_file(path: &str, data: &[u8])`, `read_file(path: &str) -> Error![]u8`, `exists`, `remove_file`); `authority::Clock::fixed(ms)` returns a fixed `now_ms()` and makes `sleep_ms` return at once; `authority::Rand::seeded(seed)` returns the same sequence from `next_u64()` without touching OS entropy; `authority::Stdio::captured(input: &[u8])` hands `input` out through `stdin()` and keeps what `stdout()`/`stderr()` are written in `captured_stdout()`/`captured_stderr()`; `authority::Env::captured(entries: &[[]u8], args: &[[]u8])` answers `env_var`, `environment`, `args` and `arg` from `NAME=VALUE` entries and the given command line (build the `[]u8` entries with `.to_vec()` and pass slices, e.g. `authority::Env::captured(&[b"A=1".to_vec()], &[b"prog".to_vec(), b"x".to_vec()])`; a list of unowned `b"..."` literals does not fit `[[]u8]`). These live in `authority::` so tests keep the same error and grant types without changing existing signatures, and reading or writing none of them touches a descriptor, the process environment or the host argument vector.
 - `root.stdio() -> Stdio` (`stdin()`, `stdout()`, `stderr()`) and direct `root.stdin()` / `root.stdout()` / `root.stderr()`.
 - Streaming linear file handles: `DirRead::open_file` / `Dir::open_file` -> `Error!ReadFile` (`read`, `read_into`, `read_at`, `read_all`, `close`) and `DirWrite::create_file` / `Dir::create_file` -> `Error!WriteFile` (`write`, `sync_data`, `sync_all`, `close`).
 
 Directory constructors return `authority::Error!DirRead` / `DirWrite` / `Dir`; an empty path is
 `EmptyRoot`, and a path escape is `Denied`, distinct from `Io(io::Error)` (`show()` describes the
-error). `Proc`, `Net`, and `Env` are returned directly.
+error). `Proc`, `Net`, `Env`, `Clock`, `Rand`, `Stdio` and the standard stream handles are returned
+directly.
 
 ## Delegating less authority
 
@@ -51,7 +52,8 @@ resolved path must stay contained inside `dir`, and the parent is unchanged. On 
 `dir.read_only() -> DirRead` and `dir.write_only() -> DirWrite` statically attenuate permission
 without failing.
 
-`net.listen(0)` returns a linear `Listener`; `listener.port()` reports the chosen port.
+`net.listen(0)` returns a linear `Listener`; `listener.port() -> Error!u64` reports the chosen
+port (unwrap it with `?` or `.expect(...)`).
 `listener.accept()` and `net.connect(address, port)` return a linear `Socket`. Use
 `socket.read(max)` and `socket.write(bytes)`. These operations return error unions. Close
 each handle with `handle.close()`, which consumes it and returns `Error!()`. No operation
@@ -92,20 +94,32 @@ from the working directory instead of the root.
 compile error:
 
 ```text
-$ grail --deny-ambient-host out.s main.grl
-main.grl:3:28: ambient host access is denied: add `use host;` to this module or call the gated
-authority:: functions (--deny-ambient-host) at byte 123 near '('
+$ cat main.grl
+fn main() { println("hi"); }
+$ grail check --deny-ambient-host main.grl
+error[E6221]: ambient host access is denied in `main`: calls main -> rt_print_seq
+ = add `use host;` to this module or call the gated authority:: functions (--deny-ambient-host)
+ --> main.grl:1:26
+  |
+1 | fn main() { println("hi"); }
+  |                          ^
 ```
 
 The opt-in is the module-level declaration the language already has: `use host;` (or
-`use host::read_file;`). A caller using `authority::` needs no direct opt-in. Under
-`--deny-ambient-host`, the compiler checks **transitively across the call graph**: a module without
-`use host;` cannot reach `host::` directly OR indirectly through ambient wrapper modules such as
-`fs::`, `env::`, or `process::` (the diagnostic names the full call chain).
+`use host::read_file;`). Calls through `authority::` need no direct opt-in, but other ambient calls
+such as `println` still count as host access; under strict policies use `root.stdout()` /
+`root.stderr()` as in the first example (or add `use host;`). Under `--deny-ambient-host`, the
+compiler checks **transitively across the call graph**: a module without `use host;` cannot reach
+`host::` directly OR indirectly through ambient wrapper modules such as `fs::`, `env::`, or
+`process::` (the diagnostic names the full call chain).
 
 ```text
-$ grail build --deny-ambient-host     # grail check and grail test forward it too
+$ grail build --deny-ambient-host     # `grail check` forwards it too
 ```
+
+`grail test` accepts and forwards the flag, but the generated test harness prints through ambient
+host output and currently fails `E6221` on its generated `main.grl` line (`calls main ->
+rt_print_raw`), so a project test run is not yet usable under `--deny-ambient-host`.
 
 For an un-opt-outable package or build policy, use `--forbid-ambient-host` or
 `[package] ambient_host = "forbid"` in `grail.toml`: unlike `--deny-ambient-host`, `use host;`

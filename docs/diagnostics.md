@@ -127,4 +127,7 @@ conversions to the type a value already has (e.g. `x.u64()` on a `u64`) emit `wa
 (run `grail explain W0005`, `grail explain W0006`, or `grail explain W0007` for details).
 
 Pass `--deny-warnings` to `grail build` / `grail check` (or set `GRAIL_DENY_WARNINGS=1`) to turn
-warnings into a non-zero exit in CI.
+warnings into a non-zero exit in CI. Cached checks can skip warnings: a module whose check is
+reused from the build cache replays no warnings, so a second `GRAIL_DENY_WARNINGS=1 grail check`
+of unchanged source with the same cache can exit 0 with no warning. Use a clean cache (for
+example `grail check --no-cache`) in CI when relying on `--deny-warnings`.

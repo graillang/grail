@@ -84,12 +84,39 @@ A trap inside the callback ends the process; to reduce a failure return its ID i
 
 ## Simulation
 
-`grail sim MODEL.grl --steps 30 --traces 500 --seed 1` samples a state machine. Model files use
-`$action`, `$invariant` and `$witness` annotations, which `grail sim` and `grail verify --lean`
-read directly from tokens (they are not core Grail attributes; `grail check`/`build`/`run` reject them). Both counts must
-be positive decimal integers and the worst-case check count (`traces × (steps + 1) × invariants`)
-and rate numerator (`traces × 1,000,000`) must fit in u64. Each trace checks the initial state;
-a model needs at least one invariant. A pass reports sampled checks, not an exhaustive proof.
+`grail sim MODEL.grl --steps 30 --traces 500 --seed 1` samples a state machine. Model files are
+outside the core grammar and use `$action`, `$invariant` and `$witness` annotations, which
+`grail sim` and `grail verify --lean` read directly from tokens (`grail check`/`build`/`run`
+reject them). A model defines `fn init() -> State`; each `$action fn` takes the state as its
+first parameter and at most four extra parameters and returns `bool` (`false` declines the
+step); `$invariant fn` and `$witness fn` take the state and return `bool`. A minimal model:
+
+```grl
+struct Counter { n: u64 }
+
+fn init() -> Counter { return Counter { n: 0 }; }
+
+$action
+fn inc(s: &mut Counter) -> bool {
+    if s.n >= 10 { return false; }
+    s.n = s.n + 1;
+    return true;
+}
+
+$invariant
+fn n_bounded(s: &Counter) -> bool { return s.n <= 10; }
+
+$witness
+fn reached_five(s: &Counter) -> bool { return s.n >= 5; }
+```
+
+`grail sim counter.grl --steps 30 --traces 500 --seed 1` prints `PASS invariant n_bounded`,
+`PASS witness reached_five (reached in 5 steps)` and a `summary:` line with sampled checks, trace
+steps and rate; `grail verify --lean counter.grl -o counter.lean` exports the same model. Both
+counts must be positive decimal integers and the worst-case check count (`traces × (steps + 1) ×
+invariants`) and rate numerator (`traces × 1,000,000`) must fit in u64. Each trace checks the
+initial state; a model needs at least one invariant. A pass reports sampled checks, not an
+exhaustive proof.
 
 ## Deterministic task schedules
 
@@ -141,6 +168,7 @@ did, so `grail test` is a gate in a script.
 | `--affected` | project only: rerun every case whose inputs are not closed (see below) |
 | `--update` | corpus only: rewrite the expectations of the selected cases that differ, and nothing else |
 | `--schedule SEED` | project only: run each test under the seeded single-worker scheduler ([deterministic task schedules](#deterministic-task-schedules)). Optional `--schedule-steps N`, and for exactly one selected case either `--schedule-trace PATH` or `--schedule-replay PATH`, neither with `--reuse` |
+| `--reuse` | project only: skip building and running a test whose exact program (definition trace, runtime/stdlib/compiler, target, flags and package rules) previously passed and is closed (no host inputs, threads, processes, clocks, unsafe/static/atomic, foreign or indirect calls), reporting `reused:passed` / `ok (reused)`; failures and open tests always run. Not with `--check`, `--schedule-trace` or `--schedule-replay`; see [test reuse](design/edit-receipts.md#test-reuse) |
 
 `grail test --json` outputs JSON Lines version 1 for execution. The `start` record names the run,
 target, selected count, selection policy and, under `--schedule`, `scheduleSeed`. Each `case` names its path (`id`), combined `output`,
@@ -304,6 +332,8 @@ stages at a time there. `tools/gate.sh --reseed` runs the same `stage`/`publish`
 are compiled by the seed, so they may use only what the seed knows. A new `raw_` intrinsic, builtin or
 syntax form therefore lands in two steps: first the compiler learns it (and nothing in
 `compiler/*.grl` uses it yet), then a routine reseed, then the runtime or the compiler switches to it.
+This is the one exception to reseeding only at publication points below: the source switch waits
+for that reseed.
 `raw_sites` (the site-table helper called by name) is in that state: it landed before its first use;
 `rt_sites_fill` moves to it from its `raw_call2` at the next reseed, deleting the named-edge special
 case for that call. For the same reason the compiler's own sources use only constant-tier statics
@@ -419,9 +449,12 @@ emulated targets; running it for every branch makes each merge cost an hour. The
 **Reseed at publication points only.** The published seed exists so a clone with no development
 compiler can build; development uses a tree-built compiler (`GRAIL_COMPILER`) and does not need a
 fresh seed. A stale seed makes `preflight` red, which is correct and expected between publications -
-reseed when you publish, not when you merge. A reseed regenerates three targets by self-compiling the
-compiler, and the aarch64/riscv64 halves run under qemu: budget ~90 minutes, and do not start one
-while agents are gating, because both want the same cores.
+reseed when you publish, not when you merge. The exception is the two-step new-intrinsic case above:
+when `compiler/` or `lib/xxhash.grl`/`lib/bytes.grl` needs a newly landed intrinsic, builtin or
+syntax form, reseed before that source switch (on its own branch, from main, as described above). A
+reseed regenerates three targets by self-compiling the compiler, and the aarch64/riscv64 halves run
+under qemu: budget ~90 minutes, and do not start one while agents are gating, because both want the
+same cores.
 
 **Cross-target legs belong in CI.** aarch64 and riscv64 under qemu are 40+ minutes each for the full
 corpus; a native arm64 runner does them in minutes. Run them locally when the target is what you are

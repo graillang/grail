@@ -19,9 +19,9 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
 - **Why omitted:** Macros break fast separate compilation (`.iface` summaries), obscure source
   spans and formatting (`grail fmt`), and duplicate compile-time features that already exist with
   typed semantics.
-- **What to use instead:** `@if` / `@for` / `@assert` / `@embed` / `@size_of` for typed compile-time
-  evaluation, `$derive(...)` (including interfaces whose methods all have defaults) for boilerplate
-  generation, and ordinary generic functions + closures.
+- **What to use instead:** `@if` / `@for` / `@assert` / `@embed` and `size_of<T>()` for typed
+  compile-time evaluation, `$derive(...)` (including interfaces whose methods all have defaults)
+  for boilerplate generation, and ordinary generic functions + closures.
 
 ### 3. No GATs or lending iterators
 - **Why omitted:** Generic associated types add higher-kinded lifetime unification to the type
@@ -73,8 +73,9 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
 ### 10. No automatic numeric widening (except unsigned slice indexing / range bounds)
 - **Why omitted:** Implicit conversions between integer widths or signedness hide truncation and
   sign-extension bugs.
-- **What to use instead:** Explicit scalar conversions (`.u64()`, `.i64()`, `.f64()`, `.checked_u16()`).
-  Only unsigned integers in slice indexing and range bounds adapt automatically.
+- **What to use instead:** Explicit scalar conversions (`.u64()`, `.i64()`, `.f64()`, `.u16()` —
+  narrowing casts such as `.u16()` are checked). Only unsigned integers in slice indexing and range
+  bounds adapt automatically.
 
 ### 11. No `unsafe interface` or `c"..."` literal
 - **Why omitted:** `unsafe` marks unsafe operations at the call site rather than coloring

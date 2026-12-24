@@ -22,7 +22,7 @@ and walk up parent directories until they find one, writing build output under `
 [package]
 name = "demo"                 # required; [a-z][a-z0-9_-]{0,63}
 version = "0.1.0"             # required; semver
-grl-version = ">=0.1, <0.2"   # optional; the compilers this package supports
+grl-version = ">=0.9, <1.0"   # optional; the compilers this package supports
 entry = "src/main.grl"        # optional; the default is src/main.grl
 unsafe = "forbid"             # optional; "allow" (the default) or "forbid": see Unsafe code
 trap_policy = "abort"         # optional; "abort" (the default, process-fatal worker traps) or "contain"
@@ -183,7 +183,9 @@ Yanked versions are hidden from new resolutions; a version already in the lock s
 
 The compiler checks `grl-version` on the root and each selected dependency, both when
 creating a lock and when using one. Changing a path dependency’s requirement takes effect on
-the next check. E6107 names the package, the required range and the running compiler.
+the next check. A root package's mismatch prints `error: package NAME needs grail RANGE, but this
+is grail VERSION`; a dependency mismatch during resolution (`grail update`) is preceded by
+`error[E6107]: dependency requires an incompatible Grail version`, with the same detail line.
 
 ## `grail.lock`
 

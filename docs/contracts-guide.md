@@ -5,12 +5,19 @@ in both dev and release builds. When a hot path — such as a real-time audio ca
 `$no_alloc $no_block $no_panic` — cannot afford runtime aborts or per-sample bounds checks,
 **contracts** (`requires`, `ensures`, struct predicates, and `$strict`) let the compiler's
 deterministic in-compiler prover settle those checks at compile time and verify every removal with
-the independent validator (`--verify-facts` and `--verify-lin-cert`).
+the independent validator (inspect it with `grail build --verify-facts`, which keeps runtime
+checks emitted).
 
-This guide uses the real audio kernels in `tests/design-completion/phase7-daw-12.grl` (extracted
-from Mothership's `dspbuf` and `flowdsp` modules) as worked examples. Across all 12 kernels,
-**12 contract lines** (1 struct predicate + 11 function `requires`) eliminate **all 262 dev / 84
-release checks** down to **0 / 0** and cut release runtime by **34%** (`1.52×–1.54×` faster).
+This guide uses audio kernels adapted from `tests/design-completion/phase7-daw-12.grl` (extracted
+from Mothership's `dspbuf` and `flowdsp` modules) as worked examples. Across the fixture's 12
+kernels, **12 contract lines** (1 struct predicate + 11 function `requires`) discharge most
+bounds and overflow checks. On the current compiler, `grail build ... --report checks` still
+reports residual checks: 403 in the program's own functions in dev (including 12 lines on the six
+`f_4_main_*` kernels, e.g. `f_4_main_shp_interp` has an `overflow` at 298:25 and a `refinement`,
+and `f_4_main_ring_read_ch` has three `overflow` entries at 364:25 plus a `refinement`), and 416
+after optimisation in release (including 10 checks across those six kernels). The checked-in
+baseline for comparison is 262 dev / 89 release checks in the 12 kernels; `bun
+tools/bench-phase7-daw.mjs` records the per-kernel counts and release timing.
 
 ## 1. Inspect residual checks first
 
@@ -21,10 +28,12 @@ grail build src/main.grl --report checks
 grail build src/main.grl --release --report checks
 ```
 
-Each line prints `function`, `file:line:col`, and check kind (`index`, `overflow`, `divide`,
-`conversion`, `refinement`). Any check the prover settled disappears from the listing. When a
-`$no_panic` function fails to prove, `E6221` names the exact missing fact and the contract line
-that would supply it.
+Each dev line prints `function`, `file:line:col` (or `(no location)` for a refinement), and
+check kind (`index`, `overflow`, `divide`, `conversion`, `refinement`, `check`, `other`, or
+`assertion`). With `--release`, each line is a per-function aggregate: `function`, total count,
+and comma-separated `kind count` pairs, with no location. Any check the prover settled disappears
+from the listing. When a `$no_panic` function fails to prove, `E6221` names the exact missing fact
+and the contract line that would supply it.
 
 ## 2. State structural invariants once on the struct
 
@@ -78,9 +87,11 @@ $no_alloc $no_panic $no_block pub fn clear(b: &mut PlanarBus, frames: u64) {
 - **Contract lines added to `clear`:** `0` (inherited entirely from `PlanarBus`'s 1 struct predicate).
 - **Result:** `0` dev checks, `0` release checks.
 
-## 4. Worked example: power-of-two ring buffer (`flowdsp::ring_read_ch`)
+## 4. Worked example: simplified power-of-two ring lookup
 
-Audio delay lines index a circular buffer with a bitmask:
+This simplified lookup follows the mask indexing of `flowdsp::ring_read_ch`; the fixture's real
+`ring_read_ch` is longer (six parameters including `delay_smp: f64` and `ch: u64`, with a larger
+`requires`). Audio delay lines index a circular buffer with a bitmask:
 
 ```grl
 $no_alloc $no_panic $no_block pub fn ring_read_ch(
@@ -96,10 +107,12 @@ $no_alloc $no_panic $no_block pub fn ring_read_ch(
 
 Because `(x & mask) <= mask` holds for every `u64` `x`, `base + (pos.wrap_sub(delay) & mask) <= base + mask < ring.len()` settles both the addition overflow and the slice index check in a single line.
 
-## 5. Worked example: clamped float-to-integer LUT (`flowdsp::shp_interp`)
+## 5. Worked example: clamped float-to-integer LUT (synthetic)
 
-Converting a float to `u64` traps on `NaN`, infinities, or negative values, and `f64::clamp(lo, hi)`
-preserves `NaN`. State finiteness explicitly:
+`phase7-daw-12.grl` has no `lut_sample`; its `shp_interp` is a 32-tap ring interpolation. This
+synthetic LUT lookup shows the clamping rule. Converting a float to `u64` traps on `NaN`,
+infinities, or negative values, and `f64::clamp(lo, hi)` preserves `NaN`. State finiteness
+explicitly:
 
 ```grl
 $no_alloc $no_panic pub fn lut_sample(x: f64, lut: &[f64]) -> f64
@@ -115,8 +128,9 @@ Because `x.is_finite()` rules out `NaN` and `0.0 <= 1023.0`, `x.clamp(0.0, 1023.
 ## 6. Linked struct fields & monotonic counters
 
 - **Joint update of linked fields:** If `struct Span { lo: u64, hi: u64 requires lo <= hi }`, assign
-  both fields together via whole-record replacement `s.* = Span { lo: 10, hi: 20 };` so the
-  predicate is checked once on the completed value instead of trapping halfway.
+  both fields together on a mutable reference (the `.*` place requires a typed reference or
+  `Box<T>`): `fn set(s: &mut Span) { s.* = Span { lo: 10, hi: 20 }; }`. The predicate is checked
+  once on the completed value instead of trapping halfway; a by-value `s` is rejected.
 - **Intentional wrapping counters:** Do **not** invent a fake upper bound to silence an overflow
   check on a free-running sample clock or occurrence counter; write `.wrap_add(...)` explicitly:
 
@@ -136,14 +150,17 @@ counter is visible in source.
   (`.proved`) carry the callee's effects across `.iface` boundaries.
 - **Independent IR validator (`compiler/validate.grl`, always on):** Every compile independently
   re-extracts premises from the lowered IR and verifies linear-arithmetic certificates via
-  overflow-checked non-negative Farkas multipliers (`--verify-lin-cert`, B1.1). Passing
-  `--verify-facts` additionally keeps runtime verification checks emitted so executing tests
-  catches any unsound proof dynamically.
+  overflow-checked non-negative Farkas multipliers (B1.1). Passing `--verify-facts` to
+  `grail build` / `grail check` additionally keeps runtime verification checks emitted so executing
+  tests catches any unsound proof dynamically. (`--verify-lin-cert` is not accepted by `grail
+  build` / `grail check`; it is a direct-compiler positive control used by
+  `tools/test-prover-attacks.mjs`.)
 
 ## 8. Checklist when a proof fails
 
 1. Run `grail build --report checks` to see exact `file:line:col` and check kind (`index`,
-   `overflow`, `divide`, `conversion`, `refinement`).
+   `overflow`, `divide`, `conversion`, `refinement`, `check`, `other`, `assertion`); add
+   `--release` for per-function totals.
 2. Decide whether the missing fact is a **struct invariant** (state once on the struct), a
    **caller precondition** (add `requires`), a **value clamp/mask** (`.min(...)`, `.clamp(...)`,
    `& mask`), or an **intentional wrapping counter** (`.wrap_add(...)`).
