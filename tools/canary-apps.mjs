@@ -322,7 +322,28 @@ for f in sorted(root.rglob("*.grl")):
     if out != src:
         f.write_text(out)
         changed += 1
+# Test files: f-string on a byte parameter or view (label: &[u8]) needs .to_text_lossy().
+_byte_fix = 0
+if root.name == 'tests':
+    import re as _re2
+    for f in sorted(root.glob("*.grl")):
+        src0 = f.read_text(errors="replace")
+        names = set()
+        for m in _re2.finditer(r'(\\w+)\\s*:\\s*&?(?:mut\\s+)?\\[\\]u8\\b', src0):
+            names.add(m.group(1))
+        for m in _re2.finditer(r'(\\w+)\\s*:\\s*&\\[u8\\]', src0):
+            names.add(m.group(1))
+        if not names:
+            continue
+        out0 = src0
+        for nm in names:
+            out0 = out0.replace('f"{' + nm + '}"', 'f"{' + nm + '.to_text_lossy()}"')
+        if out0 != src0:
+            f.write_text(out0)
+            _byte_fix += 1
 print(f"post-migrate fixes: {changed} .grl files under {root}")
+if _byte_fix:
+    print(f"  tests byte f-string fixes: {_byte_fix}")
 `.replace('DIRARG', JSON.stringify(dir));
   const rpost = spawnSync('python3', ['-c', postPy], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
   if (rpost.status !== 0) throw new Error(`post-migrate fixes failed on ${dir}:\n${rpost.stderr}\n${rpost.stdout}`);
