@@ -4894,6 +4894,20 @@ fn tls_bridge(c: &mut C) -> bool {
     return (c.plat == 0) && ((c.target == 0) || (c.target == 1) || (c.target == 2));
 }
 // %rax = the current thread pointer: a Grail record or a libc TCB, both self-pointing on x86-64.
+// Whether Grail code runs on the host's thread pointer, with the record in `rt_tls_record`: x86-64
+// Linux, where changing it is a system call, and an AArch64 library, whose host owns tpidr_el0
+// (Android reads its stack guard and ART its thread through it, signal handlers included).
+fn keeps_host_tp(c: &C) -> bool {
+    return (c.plat == 0) && ((c.target == 0) || ((c.target == 1) && (c.pic != 0)));
+}
+// %rax = this thread's record on AArch64 and RISC-V.
+fn record_read(c: &mut C) {
+    if keeps_host_tp(&c) {
+        o(&mut c, "tlsrecget\n");
+    } else {
+        o(&mut c, "tpget\n");
+    }
+}
 fn tp_read(c: &mut C) {
     if c.target == 0 {
         o(&mut c, "movq %fs:0,%rax\n");
@@ -4919,6 +4933,8 @@ fn tls_record_address(c: &mut C) {
         } else {
             o(&mut c, "movq %fs:0,%rax\nleaq rt_tls_record@tpoff(%rax),%rax\n");
         }
+    } else if keeps_host_tp(&c) {
+        o(&mut c, "tlsdescaddr\n");
     } else {
         o(&mut c, "tlsaddr\n");
     }
@@ -4994,7 +5010,7 @@ fn tls_thread_stubs(c: &mut C) {
     o(&mut c, "movq %rdi,-8(%rbp)\nmovq %rsi,-16(%rbp)\nmovq %rsi,-8(%rdi)\nmovl $1,%eax\nmovq %rax,(%rsi)\n");
     // AArch64 and RV64 run Grail on the record and switch to the TCB around pthread_create; x86-64
     // already runs on the TCB (raw_tp_get), so it switches nothing.
-    if c.target != 0 {
+    if !keeps_host_tp(&c) {
         tp_read(&mut c);
         o(&mut c, "movq %rax,-24(%rbp)\nmovq 56(%rax),%rsi\n");
         tp_write(&mut c);
@@ -5004,7 +5020,7 @@ fn tls_thread_stubs(c: &mut C) {
     jump(&mut c, "jne", failed);
     o(&mut c, "movq -32(%rbp),%rdi\ncall pthread_detach\n");
     mark(&mut c, failed);
-    if c.target != 0 {
+    if !keeps_host_tp(&c) {
         o(&mut c, "movq -24(%rbp),%rsi\n");
         tp_write(&mut c);
     }
@@ -5014,7 +5030,7 @@ fn tls_thread_stubs(c: &mut C) {
     o(&mut c, "movq -8(%rbp),%rcx\nmovq 8(%rcx),%rcx\nmovq %rax,56(%rcx)\n");
     tls_record_address(&mut c);
     o(&mut c, "movq -8(%rbp),%rcx\nmovq 8(%rcx),%rcx\nmovq %rcx,(%rax)\nmovq %rcx,%rdi\ncall rt_thread_main\n");
-    if c.target != 0 {
+    if !keeps_host_tp(&c) {
         o(&mut c, "movq -8(%rbp),%rcx\nmovq 8(%rcx),%rcx\nmovq 56(%rcx),%rsi\n");
         tp_write(&mut c);
     }
@@ -5071,8 +5087,8 @@ fn tls_capture(c: &mut C) {
 // Foreign call entry: when this thread has a libc TCB, `slot` keeps the record and the thread
 // pointer becomes the TCB; otherwise `slot` is 0 and nothing changes.
 fn tls_enter_foreign(c: &mut C, slot: u64) {
-    if c.target == 0 {
-        // x86-64: the thread pointer already is libc's TCB when there is one (raw_tp_get), so a
+    if keeps_host_tp(&c) {
+        // The thread pointer already is libc's TCB when there is one (raw_tp_get), so a
         // foreign call switches nothing and costs nothing beyond the call.
         return;
     }
@@ -5163,8 +5179,8 @@ fn tls_enter_callback(c: &mut C, slot: u64, adopt: u64, pin: u64) {
     stack_slot(&mut c, adopt);
     o(&mut c, ",%rsi\nmovq %rsi,(%rax)\n");
     mark(&mut c, have);
-    if c.target != 0 {
-        // x86-64 keeps libc's TCB as the thread pointer; the record is reached through
+    if !keeps_host_tp(&c) {
+        // Otherwise the host keeps libc's TCB as the thread pointer; the record is reached through
         // `rt_tls_record`, which the lines above made sure names one.
         tp_read(&mut c);
         o(&mut c, "movq %rax,");
@@ -5240,7 +5256,8 @@ fn ffi_marker_enter(c: &mut C, slot: u64) {
         // AArch64 and RV64 (Linux) run Grail code on the record (the thread pointer is switched
         // only for the call itself), and %rax is free before the arguments are loaded. Record word
         // 48 is the block's foreign-call pair, or 0 off a worker (rt_marker_cache).
-        o(&mut c, "tpget\nmovq 48(%rax),%rax\ntestq %rax,%rax\n");
+        record_read(&mut c);
+        o(&mut c, "movq 48(%rax),%rax\ntestq %rax,%rax\n");
         jump(&mut c, "je", done);
         o(&mut c, "incq (%rax)\n");
         mark(&mut c, none);
@@ -5314,7 +5331,7 @@ fn callback_pin(c: &mut C, op: &[u8]) {
         o(&mut c, "movq %fs:0,%rax\n");
         mark(&mut c, done);
     } else {
-        o(&mut c, "tpget\n");
+        record_read(&mut c);
     }
     o(&mut c, op);
     o(&mut c, " $1,120(%rax)\n");
@@ -5460,8 +5477,8 @@ fn callback_copy_back(c: &mut C) {
 }
 // Undo either entry: restore the thread pointer `slot` saved, if it saved one.
 fn tls_leave(c: &mut C, slot: u64) {
-    if c.target == 0 {
-        return; // x86-64 never switched (tls_enter_foreign, tls_enter_callback)
+    if keeps_host_tp(&c) {
+        return; // never switched (tls_enter_foreign, tls_enter_callback)
     }
     o(&mut c, "movq ");
     stack_slot(&mut c, slot);
@@ -71300,7 +71317,7 @@ fn raw_builtin(c: &mut C, id: u64) -> Val {
                     o(&mut c, "movq %fs:0,%rax\n");
                     mark(&mut c, done);
                 } else {
-                    o(&mut c, "tpget\n");
+                    record_read(&mut c);
                 }
             }
         }
@@ -71337,7 +71354,11 @@ fn raw_builtin(c: &mut C, id: u64) -> Val {
                 mark(&mut c, done);
             } else {
                 get(&mut c, args[0], "%rdi");
-                o(&mut c, "tpset\n");
+                if keeps_host_tp(&c) {
+                    o(&mut c, "tlsrecset\n");
+                } else {
+                    o(&mut c, "tpset\n");
+                }
             }
             }
         }
@@ -116451,6 +116472,7 @@ pub fn run_compiler() -> u64 {
             o(&mut c, ".section .init_array,\"aw\",@init_array\n.p2align 3\n.quad grail_lib_init\n");
             o(&mut c, ".section .fini_array,\"aw\",@fini_array\n.p2align 3\n.quad grail_lib_fini\n.text\n");
         } else {
+            o(&mut c, "leaq rt_host_thread(%rip),%rax\nmovq %rax,rt_state+3216(%rip)\n");
             mark(&mut c, init_key);
             mark(&mut c, init_fallback);
             mark(&mut c, init_done);
