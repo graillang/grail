@@ -8388,14 +8388,23 @@ fn type_walk_stamp(c: &C) -> u64 {
     return c.fields.len() * 16777216 + c.decls.len() * 4 + 2;
 }
 fn caps_walk(c: &mut C, ty: u64, trail: &mut []u64) -> []u64 {
-    mut rs := type_regions(&mut c, ty);
+    // Region 0 is the unnamed/elided lifetime (a `&T` inside a callable signature's own elision
+    // scope, mapped to 0 when not tied to a result): it names no borrow the type carries.
+    mut rs := []u64();
+    for r0 in type_regions(&mut c, ty) {
+        if r0 != 0 {
+            rs.push(r0);
+        }
+    }
     k := ty_kind(&mut c, ty);
     arg := ty_arg(&mut c, ty);
     if types::is_region_wrapper(k) {
         inner := caps_walk(&mut c, arg, &mut trail);
         for i in inner.len() {
             r := inner[i];
-            add_region(&mut rs, r);
+            if r != 0 {
+                add_region(&mut rs, r);
+            }
         }
     }
     if types::is_callable(k) {
@@ -8406,7 +8415,7 @@ fn caps_walk(c: &mut C, ty: u64, trail: &mut []u64) -> []u64 {
         inner := caps_walk(&mut c, arg, &mut trail);
         for i in inner.len() {
             r := inner[i];
-            if !is_closure_elided_region(r) {
+            if (r != 0) && !is_closure_elided_region(r) {
                 add_region(&mut rs, r);
             }
         }
@@ -8415,7 +8424,7 @@ fn caps_walk(c: &mut C, ty: u64, trail: &mut []u64) -> []u64 {
             pinner := caps_walk(&mut c, params[p], &mut trail);
             for i in pinner.len() {
                 r := pinner[i];
-                if !is_closure_elided_region(r) {
+                if (r != 0) && !is_closure_elided_region(r) {
                     add_region(&mut rs, r);
                 }
             }
@@ -8435,7 +8444,9 @@ fn caps_walk(c: &mut C, ty: u64, trail: &mut []u64) -> []u64 {
             inner := caps_walk(&mut c, f, &mut trail);
             for j in inner.len() {
                 r := inner[j];
-                add_region(&mut rs, r);
+                if r != 0 {
+                    add_region(&mut rs, r);
+                }
             }
         }
         trail.pop() ?? panic("trail is not empty");
@@ -12512,7 +12523,9 @@ fn hide_walk(c: &mut C, ty: u64, trail: &mut []u64) -> bool {
     if k == 20 {
         return (ty_env(&mut c, ty) != 0) || ((ty_mode(&mut c, ty) & CLOSURE_OWNED) == 0);
     }
-    if (k == 12) || (k == 25) || (k == 33) {
+    // Capture-free function pointers (Grail named functions and `extern "C" fn`, kinds 12/25)
+    // carry no captures; only an interface object can hide a borrow its type does not show.
+    if k == 33 {
         return true;
     }
     // A job handle owns the closure it runs, whatever its result type is: `Job<u64>` shows no borrow
@@ -14268,8 +14281,32 @@ fn contract_pred_scan(c: &mut C) -> Pred {
 fn closure_param_end(c: &mut C, open: u64, begin: u64) -> u64 {
     if open > begin {
         pk := kind_at(&mut c, open - 1);
-        if (pk == 2) || (pk == 3) || (pk == 4) || (pk == 5) || (pk == 6)
-            || (pk == 41) || (pk == 93) || (pk == 125) || (pk == 63) {
+        // `[move x, copy y] |params|`: a capture list at the start of the argument closes with `]`
+        // before the closure's `|`, which is not a bitwise or.
+        mut cap_list := false;
+        if (pk == 93) && (open >= begin + 3) {
+            mut b := open - 2;
+            mut dep := 0;
+            while b > begin {
+                kb := kind_at(&mut c, b);
+                if kb == 93 {
+                    dep += 1;
+                } else if kb == 91 {
+                    if dep == 0 {
+                        break;
+                    }
+                    dep -= 1;
+                }
+                b -= 1;
+            }
+            if (kind_at(&mut c, b) == 91) && (b == begin) && (b + 1 < open - 1) {
+                if is_at(&mut c, b + 1, "move") || is_at(&mut c, b + 1, "copy") {
+                    cap_list = true;
+                }
+            }
+        }
+        if !cap_list && ((pk == 2) || (pk == 3) || (pk == 4) || (pk == 5) || (pk == 6)
+            || (pk == 41) || (pk == 93) || (pk == 125) || (pk == 63)) {
             return 0;
         }
         if (pk == 42) && (open >= begin + 2) && (kind_at(&mut c, open - 2) == 46) {

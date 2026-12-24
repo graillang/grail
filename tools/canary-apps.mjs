@@ -211,6 +211,117 @@ print(f"converted {changed} .grl files under {root}")
   if (r3.status !== 0) throw new Error(`migrate-p3.py failed on ${dir}:\n${r3.stderr}\n${r3.stdout}`);
   const summary3 = (r3.stdout || '').trim().split('\n').slice(-1)[0];
   if (summary3) console.log('  ' + summary3);
+  const postPy = `import re as _re
+from pathlib import Path
+def _fix_hash_equal(out):
+    # Old impl hash::Equal for T { fn equal(l: &Self, r: &Self) -> bool { ... } }
+    # is impl ops::Eq for T { fn eq(&self, other: &Self) -> bool { ... } }.
+    pos = 0
+    while True:
+        k = out.find("impl hash::Equal for ", pos)
+        if k < 0:
+            break
+        b = out.find("{", k)
+        if b < 0:
+            break
+        dep = 1
+        j = b + 1
+        while j < len(out) and dep:
+            if out[j] == "{":
+                dep += 1
+            elif out[j] == "}":
+                dep -= 1
+            j += 1
+        block = out[k:j]
+        body_i = block.find("fn equal")
+        if body_i >= 0:
+            par = block.find("(", body_i)
+            par_close = block.find(")", par)
+            sig = block[par:par_close + 1]
+            parts = [p0.strip() for p0 in sig[1:-1].split(",")]
+            if len(parts) == 2 and ":" in parts[0] and ":" in parts[1]:
+                n1 = parts[0].split(":", 1)[0].strip()
+                n2 = parts[1].split(":", 1)[0].strip()
+                after = block[par_close + 1:]
+                brace_open = after.find("{")
+                if brace_open >= 0:
+                    body = after[brace_open:]
+                    import re as _re3
+                    body = _re3.sub(r"(?<![A-Za-z0-9_.])" + _re3.escape(n1) + r"(?![A-Za-z0-9_])", "self", body)
+                    body = _re3.sub(r"(?<![A-Za-z0-9_.])" + _re3.escape(n2) + r"(?![A-Za-z0-9_])", "other", body)
+                    block = block[:body_i] + "fn eq(&self, other: &Self) -> bool " + body
+        block = block.replace("impl hash::Equal for ", "impl ops::Eq for ", 1)
+        out = out[:k] + block + out[j:]
+        if "use ops;" not in out:
+            mm = out.find("module ")
+            if mm >= 0:
+                nl = out.find(chr(10), mm)
+                if nl >= 0:
+                    out = out[:nl + 1] + "use ops;" + chr(10) + out[nl + 1:]
+            else:
+                out = "use ops;" + chr(10) + out
+        pos = k + len(block)
+    return out
+def _fix_copy_names(out):
+    # Rename leftover user fn copy/copy(...)/.copy() to clone; fs::copy keeps its name.
+    out2 = out.replace("fs::copy(", "fs::@@FSCOPY@@(")
+    out2 = _re.sub("(?<![A-Za-z0-9_])copy[(]", "clone(", out2)
+    out2 = out2.replace("fs::@@FSCOPY@@(", "fs::copy(")
+    return out2
+
+def _fix_app_quirks(out):
+    # CMutPtr fields take CMutPtr::null().
+    for m in _re.finditer("([A-Za-z_][A-Za-z0-9_]*): CMutPtr", out):
+        fld = m.group(1)
+        out = out.replace("." + fld + " = CPtr::null()", "." + fld + " = CMutPtr::null()")
+        out = out.replace(fld + ": CPtr::null()", fld + ": CMutPtr::null()")
+    out = out.replace("cptr_mut(), CPtr::null()", "cptr_mut(), CMutPtr::null()")
+    # Legacy string-as-bytes / text-index / comparator / boxed-closure quirks in the frozen apps.
+    out = out.replace("out = text.clone();", "out = text.bytes().to_vec();")
+    out = out.replace("key := f.key.clone();", "key := f.key.bytes().to_vec();")
+    out = out.replace("full := rig.dna.raw_controls[i].clone();", "full := rig.dna.raw_controls[i].bytes().to_vec();")
+    out = out.replace("sort_by(|a: &[u8], b: &[u8]|", "sort_by(|a, b|")
+    out = out.replace("name: g.images[ri].name.clone(),", "name: g.images[ri].name.bytes().to_vec(),")
+    out = out.replace("mut lines := &no_lines;", "mut lines: &[json::Value] = &no_lines[..];")
+    out = out.replace("        body,\\n        opts,", "        body: Box::new(body),\\n        opts,")
+    out = out.replace("PartFn { f: wrapped }", "PartFn { f: Box::new(wrapped) }")
+    out = out.replace("Posted { body, opts, deps }", "Posted { body: Box::new(body), opts, deps }")
+    out = out.replace("a := first[splitmix(&mut s) % first.len()].clone();", "a := first[splitmix(&mut s) % first.len()].bytes().to_vec();")
+    out = out.replace("b := last[splitmix(&mut s) % last.len()].clone();", "b := last[splitmix(&mut s) % last.len()].bytes().to_vec();")
+    out = out.replace("nb := m.name_buffer.clone();", "nb := m.name_buffer.bytes().to_vec();")
+    out = out.replace("preset := key[6..key.len()].to_string();", "preset := key[6..key.len()].to_vec();")
+    out = out.replace("name: g.buffers[bi].name.clone(),", "name: g.buffers[bi].name.bytes().to_vec(),")
+    out = out.replace("key: member.key.clone(),", "key: member.key.bytes().to_vec(),")
+    out = out.replace("m.text = s.clone();", "m.text = s.bytes().to_vec();")
+    out = out.replace('print(f"{tag}");', "print(tag.to_text_lossy());")
+    out = out.replace('print(f"{&timing.name}");', "print(timing.name.to_text_lossy());")
+    out = out.replace('println(f"{err.message}");', "println(err.message.to_text_lossy());")
+    out = out.replace("with_kernels(kernels.to_vec())", "with_kernels(kernels.clone())")
+    out = out.replace("handler.* = Handler { name: n, usage: u, run };", "handler.* = Handler { name: n, usage: u, run: Box::new(run) };")
+    out = out.replace("p.handlers.push(Handler { name: n, usage: u, run });", "p.handlers.push(Handler { name: n, usage: u, run: Box::new(run) });")
+    out = out.replace("c.args.push(toks[k].clone());", "c.args.push(toks[k].to_vec());")
+    out = out.replace("drop($no_block)>", "drop($no_block $no_suspend)>")
+    out = out.replace("m: abundance_abgeo::Mesh => {", "Ok(m) => {")
+    out = out.replace("e: abundance_abgeo::Error => {", "Err(e) => {")
+    if "abundance_platform_window::create_with_fullscreen(" in out:
+        out = out.replace("Ok(w) => {", "w: abundance_platform_window::Window => {")
+        out = out.replace("Err(err) => {", "err: abundance_platform_window::CreateError => {")
+    return out
+root = Path(DIRARG)
+changed = 0
+for f in sorted(root.rglob("*.grl")):
+    src = f.read_text(errors="replace")
+    out = _fix_hash_equal(src)
+    out = _fix_copy_names(out)
+    out = _fix_app_quirks(out)
+    if out != src:
+        f.write_text(out)
+        changed += 1
+print(f"post-migrate fixes: {changed} .grl files under {root}")
+`.replace('DIRARG', JSON.stringify(dir));
+  const rpost = spawnSync('python3', ['-c', postPy], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  if (rpost.status !== 0) throw new Error(`post-migrate fixes failed on ${dir}:\n${rpost.stderr}\n${rpost.stdout}`);
+  if ((rpost.stdout || '').trim()) console.log('  ' + rpost.stdout.trim());
 }
 
 function findCachedPkg(revPrefix) {

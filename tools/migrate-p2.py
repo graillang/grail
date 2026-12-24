@@ -1380,7 +1380,7 @@ def collect_local_types(toks: List[Tok], fn_ret_slice: Optional[Set[str]] = None
                     if not (rhs.startswith('"') or rhs.startswith('f"')):
                         slice_vars.add(toks[i].text)
                 elif (
-                    rhs.startswith('"')
+                    (rhs.startswith('"') and not rhs.endswith('.copy()'))
                     or rhs.startswith('f"')
                     or rhs.endswith(".to_string()")
                     or rhs.endswith(".to_text_lossy()")
@@ -1540,6 +1540,39 @@ def pass_s7_copy_text(toks: List[Tok], proj_ret_slice: Optional[Set[str]] = None
     fn_ret_slice: Set[str] = set(proj_ret_slice) if proj_ret_slice else set()
     fn_ret_str: Set[str] = set(proj_ret_str) if proj_ret_str else set()
     _full_src_s7 = detok(toks)
+    def _var_decl_ret(base: str) -> str:
+        """Return 'string' | '&str' | 'slice' for a local `base := fn(...)` whose fn result is one."""
+        m = re.search(r'\b' + re.escape(base) + r'\s*:=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(', _full_src_s7)
+        if not m:
+            return ""
+        fnm = m.group(1)
+        fm = re.search(r'\bfn\s+' + re.escape(fnm) + r'\b[^{;]*->\s*([^\n{;]+)', _full_src_s7)
+        if not fm:
+            return ""
+        rt = fm.group(1).strip()
+        if "string" in rt:
+            return "string"
+        if "str" in rt:
+            return "&str"
+        if rt.startswith("&") and "[" in rt:
+            return "slice"
+        return ""
+    def _is_str_ref_type(vt: str) -> bool:
+        return bool(re.search(r'&\s*(?:[a-z]+\s+)?(?:mut\s+)?str\s*$', vt))
+    def _clone_repl_for_slice_base(bn: str) -> str:
+        vt = var_types.get(bn, "")
+        dr = _var_decl_ret(bn)
+        if vt == "" and bn in str_vars:
+            vt = "string"
+        if "string" in vt or dr == "string":
+            return "to_string"
+        if _is_str_ref_type(vt) or dr == "&str":
+            return "to_string"
+        if bn in slice_vars or (vt.startswith("&") and "[" in vt) or dr == "slice":
+            return "to_vec"
+        if vt.startswith("[]"):
+            return "to_vec"
+        return "to_vec"
     # Only struct field declarations count; a local/parameter `path: &str` must not classify `e.path`.
     for _sf in re.finditer(r"\bstruct\s+[A-Za-z_][A-Za-z0-9_]*(?:<[^{]*>)?\s*\{([^}]*)\}", _full_src_s7, re.S):
         for _fm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:string|&(?:[a-z]+\s+)?str)\b", _sf.group(1)):
@@ -1594,6 +1627,83 @@ def pass_s7_copy_text(toks: List[Tok], proj_ret_slice: Optional[Set[str]] = None
     while i < n:
         if toks[i].text == ".":
             m = next_sig(toks, i + 1)
+            if m < n and toks[m].kind == "IDENT" and toks[m].text == "clone":
+                var_types, slice_vars, str_vars = lookup_scope(fn_scopes, i, (g_var_types, g_slice_vars, g_str_vars))
+                lp_c = next_sig(toks, m + 1)
+                rp_c = next_sig(toks, lp_c + 1) if (lp_c < n and toks[lp_c].text == "(") else -1
+                if rp_c != -1 and rp_c < n and toks[rp_c].text == ")":
+                    p_c = prev_sig(out, len(out) - 1)
+                    mut_r = ""
+                    if p_c >= 0:
+                        pt_c = out[p_c]
+                        if pt_c.kind == "BSTR":
+                            mut_r = "to_vec"
+                        elif pt_c.kind in ("STR", "RAWSTR", "FSTR"):
+                            mut_r = "to_string"
+                        elif pt_c.kind == "IDENT":
+                            before_c = prev_sig(out, p_c - 1)
+                            if before_c < 0 or out[before_c].text != ".":
+                                vt_c = var_types.get(pt_c.text, "")
+                                if pt_c.text in slice_vars or (vt_c.startswith("&") and "[" in vt_c):
+                                    mut_r = "to_vec"
+                                elif _is_str_ref_type(vt_c):
+                                    mut_r = "to_string"
+                                else:
+                                    dr_c = _var_decl_ret(pt_c.text)
+                                    if dr_c in ("&str", "slice"):
+                                        mut_r = "to_string" if dr_c == "&str" else "to_vec"
+                        elif pt_c.text == "]":
+                            lb_c = -1
+                            db_c = 0
+                            k_c = p_c
+                            while k_c >= 0:
+                                if out[k_c].text == "]":
+                                    db_c += 1
+                                elif out[k_c].text == "[":
+                                    db_c -= 1
+                                    if db_c == 0:
+                                        lb_c = k_c
+                                        break
+                                k_c -= 1
+                            if lb_c > 0 and any(t.text == ".." for t in out[lb_c + 1:p_c]):
+                                base_c = prev_sig(out, lb_c - 1)
+                                if base_c >= 0 and out[base_c].kind == "IDENT":
+                                    mut_r = _clone_repl_for_slice_base(out[base_c].text)
+                        elif pt_c.text == ")":
+                            lp_r = -1
+                            dp = 0
+                            k_c = p_c
+                            while k_c >= 0:
+                                if out[k_c].text == ")":
+                                    dp += 1
+                                elif out[k_c].text == "(":
+                                    dp -= 1
+                                    if dp == 0:
+                                        lp_r = k_c
+                                        break
+                                k_c -= 1
+                            if lp_r > 0:
+                                fn_idx = prev_sig(out, lp_r - 1)
+                                if fn_idx >= 0 and out[fn_idx].kind == "IDENT":
+                                    fnm_c = out[fn_idx].text
+                                    fm_c = re.search(r'\bfn\s+' + re.escape(fnm_c) + r'\b[^{;]*->\s*([^\n{;]+)', _full_src_s7)
+                                    if fm_c:
+                                        rt_c = fm_c.group(1).strip()
+                                        if "string" in rt_c:
+                                            pass
+                                        elif "str" in rt_c:
+                                            mut_r = "to_string"
+                                        elif rt_c.startswith("&") and "[" in rt_c:
+                                            mut_r = "to_vec"
+                                        elif rt_c.startswith("[]"):
+                                            pass
+                    if mut_r != "":
+                        out.append(Tok("PUNCT", "."))
+                        out.extend(tokenize(mut_r))
+                        out.append(Tok("PUNCT", "("))
+                        out.append(Tok("PUNCT", ")"))
+                        i = rp_c + 1
+                        continue
             if m < n and toks[m].kind == "IDENT" and toks[m].text in ("copy", "text"):
                 lp = next_sig(toks, m + 1)
                 if lp < n and toks[lp].text == "(":
@@ -1692,7 +1802,11 @@ def pass_s7_copy_text(toks: List[Tok], proj_ret_slice: Optional[Set[str]] = None
                                             if db == 0: lb = k; break
                                         k -= 1
                                     if lb != -1 and any(t.text == ".." for t in out[lb + 1:p]):
-                                        repl_method = "to_vec"
+                                        base_i0 = prev_sig(out, lb - 1)
+                                        if base_i0 >= 0 and out[base_i0].kind == "IDENT":
+                                            repl_method = _clone_repl_for_slice_base(out[base_i0].text)
+                                        else:
+                                            repl_method = "to_vec"
                                 elif pt.text == ")":
                                     # Check `.bytes().copy()` / `.as_slice().copy()` / `.slice(...).copy()`
                                     lp_r = -1
@@ -1800,6 +1914,11 @@ def pass_s7_copy_text(toks: List[Tok], proj_ret_slice: Optional[Set[str]] = None
     return out
 
 
+RECEIVER_STOP_WORDS = {
+    "in", "return", "match", "if", "while", "for", "else", "mut", "move", "where",
+    "break", "continue", "as", "const", "static", "pub", "fn", "use", "type", "enum",
+    "struct", "impl", "interface", "loop", "unsafe", "defer", "errdefer",
+}
 def extract_receiver_start(out: List[Tok]) -> int:
     """Given `out` ending right before `.replace(v)`, find the start index in `out` of the receiver expression."""
     p = prev_sig(out, len(out) - 1)
@@ -1818,7 +1937,7 @@ def extract_receiver_start(out: List[Tok]) -> int:
                     if dp == 0: p = k; break
                 k -= 1
             p2 = prev_sig(out, p - 1)
-            if p2 >= 0 and (out[p2].kind == "IDENT" or out[p2].text in (")", "]")):
+            if p2 >= 0 and ((out[p2].kind == "IDENT" and out[p2].text not in RECEIVER_STOP_WORDS) or out[p2].text in (")", "]")):
                 p = p2
                 continue
             return p
@@ -1832,7 +1951,7 @@ def extract_receiver_start(out: List[Tok]) -> int:
                     if db == 0: p = k; break
                 k -= 1
             p2 = prev_sig(out, p - 1)
-            if p2 >= 0 and (out[p2].kind == "IDENT" or out[p2].text in (")", "]")):
+            if p2 >= 0 and ((out[p2].kind == "IDENT" and out[p2].text not in RECEIVER_STOP_WORDS) or out[p2].text in (")", "]")):
                 p = p2
                 continue
             return p
@@ -1925,10 +2044,13 @@ def pass_s10_replace(toks: List[Tok], compiler_mode: bool) -> Tuple[List[Tok], b
                             if sub_used:
                                 used_mem = True
                             # Decide `mem::replace(r, v)` vs `mem::replace(&mut x, v)`
+                            rec_text = detok(rec_toks).strip()
                             if len(rec_toks) == 1 and rec_toks[0].kind == "IDENT" and (is_mut_ref_at(i, rec_toks[0].text) or rec_toks[0].text == "self"):
                                 dst_str = rec_toks[0].text
+                            elif rec_text.startswith("(&mut ") and rec_text.endswith(")"):
+                                dst_str = rec_text[1:-1]
                             else:
-                                dst_str = "&mut " + detok(rec_toks)
+                                dst_str = "&mut " + rec_text
                             root_id = rec_toks[0].text if (rec_toks and rec_toks[0].kind == "IDENT") else ""
                             arg_mentions_root = bool(root_id) and any((t.kind == "IDENT" and t.text == root_id) or (t.kind == "FSTR" and re.search(rf"\b{re.escape(root_id)}\b", t.text)) for t in arg_toks)
                             # Preserve leading whitespace before rec_start
