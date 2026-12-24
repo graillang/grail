@@ -929,6 +929,10 @@ static archive's global symbols; `tools/test-lib-export.mjs` checks the actual s
 To change an exported prototype, add `step_v2` rather than editing `step_v1`.
 `grail build --emit-header FILE.grl` prints a C header declaring every `pub extern "C"`
 definition in the program (and `$c struct` typedefs it uses); pass `-o OUT.h` to write it to a file.
+`bun tools/header-sync.mjs [--module-root DIR]... ENTRY.grl EXISTING.h` compares an existing
+hand-written header against the emitted prototypes at the ABI level (export names, return and
+parameter classes, with pointers, `size_t` and array parameters counted as address words), and
+exits 1 on drift: a missing export, an extra declaration or a changed signature.
 
 ## Limits
 

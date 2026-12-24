@@ -1492,9 +1492,9 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
 - **Exporting C symbols** (`--shared` / `--staticlib`):
   `pub extern "C" as "step_v1" fn step(...) -> i32 { ... }`. `grail build --emit-header FILE.grl`
   prints a C header (prototypes plus `$c struct` typedefs) for every `pub extern "C" fn`
-  definition; pass `-o OUT.h` to write it to a file instead of stdout. `grail build --emit-header FILE.grl`
-  prints a C header (prototypes plus `$c struct` typedefs) for every `pub extern "C" fn`
-  definition; pass `-o OUT.h` to write it to a file instead of stdout. Exported library names must be valid C identifiers and must not begin with `rt_`, `f_`, or
+  definition; pass `-o OUT.h` to write it to a file instead of stdout.
+  `bun tools/header-sync.mjs ENTRY.grl EXISTING.h` checks a hand-written header against those
+  prototypes (names, return and parameter classes) and exits 1 on drift. Exported library names must be valid C identifiers and must not begin with `rt_`, `f_`, or
   `grail_` (suffixing with `_vN` such as `step_v1` is recommended by convention, not forced).
 - **Header import:** `grail bindgen HEADER.h -o OUT.grl` generates bindings verified against the
   target C compiler. See [docs/ffi.md](ffi.md) for the complete ABI contract and limits.

@@ -1,5 +1,6 @@
 ## Unreleased
 
+- `tools/header-sync.mjs ENTRY.grl EXISTING.h`: compares a hand-written C header with `grail build --emit-header` output at the ABI level (export names, return and parameter classes), refusing missing, extra and changed declarations; `tools/test-header-sync.mjs` covers all drift cases, and `borg_client.h` checks 48/48 exports against the migrated Borg client module.
 - `authority::Net::resolve(name)` (IPv4 addresses via DNS over TCP connections the `Net` grant opens) and `Net::connect_host(name, port)` route host-name lookup through the authority grant; no ambient `dns::` call is made.
 - `lib/tls.grl` is generic over its byte transport: `TlsStream<t, T: io::Read + io::Write>` borrows `T`, `TlsClient::connect_over(&mut io, server_name)` starts TLS over any `io::Read + io::Write` (a `socket::Stream` or an in-memory one), `tls::dial(address, port)` opens the TCP socket (`TlsClient::connect` and `TlsStream::fd` were removed), and `close` releases the TLS session while the caller closes the transport.
 - `socket::Stream` implements `io::Read` and `io::Write` (blocking waits; `Cancelled`/`TimedOut` preserved), so it is a transport for generic I/O and TLS code.
