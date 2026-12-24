@@ -77,3 +77,10 @@ consecutive trials with zero items. Trial 2 runs with new testers after the item
   (8 variants) stays refused.
 - L290 random functions: not redrawn. The Phase 7 Round-2 draw (1/5, `docs/design/phase7-unseen-draw.md`) was
   the last permitted attempt, and the stop rule is waiting on the owner; a third draw would be a retry.
+- Mothership `flow.grl:287` stack overflow (L334), reduced: a ~132 KB struct returned by value into a binding in
+  N disjoint blocks makes the frame grow ~264 KB per call (N=60 → 15,858,288 bytes, refused as over the 8 MiB
+  task stack; N=200 → 52,860,848), with or without `--release`. Each call gets its own return slot plus its own
+  binding slot, and dead block-scoped slots are never reused. Suggested fix: construct into the binding's slot and
+  share slots across disjoint scopes. Repro: `struct Graph { scope: u64 = 0, nodes: [128]u64 = [0; 128],
+  tape: [16384]f64 = [0.0; 16384] }`, `fn new(scope: u64) -> Graph { Graph { scope, .. } }`, then 60 copies of
+  `{ g := new(i); s = s.wrap_add(g.scope); }` in `main`.
