@@ -8388,45 +8388,41 @@ fn type_walk_stamp(c: &C) -> u64 {
     return c.fields.len() * 16777216 + c.decls.len() * 4 + 2;
 }
 fn caps_walk(c: &mut C, ty: u64, trail: &mut []u64) -> []u64 {
-    // Region 0 is the unnamed/elided lifetime (a `&T` inside a callable signature's own elision
-    // scope, mapped to 0 when not tied to a result): it names no borrow the type carries.
-    mut rs := []u64();
-    for r0 in type_regions(&mut c, ty) {
-        if r0 != 0 {
-            rs.push(r0);
-        }
-    }
+    mut rs := type_regions(&mut c, ty);
     k := ty_kind(&mut c, ty);
     arg := ty_arg(&mut c, ty);
     if types::is_region_wrapper(k) {
         inner := caps_walk(&mut c, arg, &mut trail);
         for i in inner.len() {
             r := inner[i];
-            if r != 0 {
-                add_region(&mut rs, r);
-            }
+            add_region(&mut rs, r);
         }
     }
     if types::is_callable(k) {
         // A function value's lifetimes are the ones its signature names: a closure whose type says
         // it returns `&a T` (or takes one) may carry borrows of `a`, which is what lets an adapter
         // hand out references into the collection its closure captured. Regions bound inside this
-        // callable (`CLOSURE_ELIDED_BASE < r < STATIC_REGION`) are per-call, not free outer lifetimes.
-        inner := caps_walk(&mut c, arg, &mut trail);
-        for i in inner.len() {
-            r := inner[i];
-            if (r != 0) && !is_closure_elided_region(r) {
-                add_region(&mut rs, r);
-            }
-        }
+        // callable (`CLOSURE_ELIDED_BASE < r < STATIC_REGION`) are per-call, not free outer
+        // lifetimes, and region 0 is the unnamed elided lifetime of a `&T` parameter or of an
+        // untied `&` result (`Fn((&u64), u64) -> u64`): it names no borrow the type carries.
+        mut params_caps := []u64();
         params := type_args(&mut c, ty);
         for p in params.len() {
             pinner := caps_walk(&mut c, params[p], &mut trail);
             for i in pinner.len() {
                 r := pinner[i];
-                if (r != 0) && !is_closure_elided_region(r) {
-                    add_region(&mut rs, r);
-                }
+                add_region(&mut params_caps, r);
+            }
+        }
+        arg_caps := caps_walk(&mut c, arg, &mut trail);
+        for i in arg_caps.len() {
+            r := arg_caps[i];
+            add_region(&mut params_caps, r);
+        }
+        for i in params_caps.len() {
+            r := params_caps[i];
+            if (r != 0) && !is_closure_elided_region(r) {
+                add_region(&mut rs, r);
             }
         }
     }
@@ -8444,9 +8440,7 @@ fn caps_walk(c: &mut C, ty: u64, trail: &mut []u64) -> []u64 {
             inner := caps_walk(&mut c, f, &mut trail);
             for j in inner.len() {
                 r := inner[j];
-                if r != 0 {
-                    add_region(&mut rs, r);
-                }
+                add_region(&mut rs, r);
             }
         }
         trail.pop() ?? panic("trail is not empty");
@@ -79533,9 +79527,15 @@ fn closure_literal(c: &mut C) -> Val {
         }
         if !closure_params_close(&mut c, fn_form) {
             // Parameters are typed in the closure's own lifetime namespace (`env` is region 1): each
-            // elided reference is a fresh input lifetime, borrowed anew on every call.
+            // elided reference is a fresh input lifetime, borrowed anew on every call. The
+            // namespace is padded to the enclosing function's count with unspellable names, so
+            // every fresh lifetime a parameter gets is numbered above the enclosing function's
+            // lifetimes and can never share a region id with them or with a later closure's.
             mut closure_names := [][]u8();
             closure_names.push(copy_bytes("env"));
+            while closure_names.len() < c.rnames.len() {
+                closure_names.push(copy_bytes("#pad"));
+            }
             outer_names := types::replace(&mut c.rnames, closure_names);
             outer_inputs := types::take(&mut c.input_regions);
             outer_parsing := types::replace(&mut c.parsing_input, 1);
@@ -79598,7 +79598,16 @@ fn closure_literal(c: &mut C) -> Val {
                 }
                 expect(&mut c, ",");
             }
-            inner := types::replace(&mut c.rnames, outer_names);
+            inner := types::replace(&mut c.rnames, copy_names(&outer_names));
+            // The temporary namespace numbered its fresh lifetimes above the enclosing function's
+            // names; keep the generated ones in the enclosing table too, so the next closure or
+            // fresh lifetime cannot be handed the same region id (`m.lock(|x| { xr := &x.*; |p:
+            // &u64| ... })`).
+            for mi in inner.len() {
+                if mi >= outer_names.len() {
+                    c.rnames.push(copy_bytes(&inner[mi]));
+                }
+            }
             param_regions = inner.len() - 1;
             if c.input_regions.len() == 1 {
                 single_input_region = c.input_regions[0];
