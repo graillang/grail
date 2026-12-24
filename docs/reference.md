@@ -1475,7 +1475,11 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
   `slot: &mut H` / `slot: &mut R`, `CPtr` / `CMutPtr` / `CStr`, byte views `&[u8]`, and `extern "C" fn(...) -> R`
   function pointers.
 - **Exporting C symbols** (`--shared` / `--staticlib`):
-  `pub extern "C" as "step_v1" fn step(...) -> i32 { ... }`. Exported library names must be valid C identifiers and must not begin with `rt_`, `f_`, or
+  `pub extern "C" as "step_v1" fn step(...) -> i32 { ... }`. `grail build --emit-header FILE.grl`
+  prints a C header (prototypes plus `$c struct` typedefs) for every `pub extern "C" fn`
+  definition; pass `-o OUT.h` to write it to a file instead of stdout. `grail build --emit-header FILE.grl`
+  prints a C header (prototypes plus `$c struct` typedefs) for every `pub extern "C" fn`
+  definition; pass `-o OUT.h` to write it to a file instead of stdout. Exported library names must be valid C identifiers and must not begin with `rt_`, `f_`, or
   `grail_` (suffixing with `_vN` such as `step_v1` is recommended by convention, not forced).
 - **Header import:** `grail bindgen HEADER.h -o OUT.grl` generates bindings verified against the
   target C compiler. See [docs/ffi.md](ffi.md) for the complete ABI contract and limits.
@@ -1626,6 +1630,7 @@ shapes = ["Circle", "area"]
 | `grail doc [--out DIR] [PATHS]` | Generate HTML module reference documentation and `index.json`. |
 | `grail lsp` | Start the Grail language server (`grail-lsp`) on stdio. |
 | `grail explain CODE` | Explain an error or warning code (for example `grail explain E0006` or `grail explain W0001`). |
+| `grail guide [CARD\|all]` | Short built-in reference cards for core Grail features (`basics`, `matching`, `closures`, `errors`, `tasks`, `effects`, `unsafe`, `testing`, `bytes`, `packages`, `interop`, or `all`). |
 | `grail edit FILE [flags]` | Conditional declaration edit with machine-readable change/test receipt. |
 | `grail bindgen HEADER.h -o OUT.grl` | Generate target-verified C bindings (`-I DIR`, `-l LIB`). |
 | `grail debug lines\|info BINARY` | Inspect emitted DWARF line rows or `.debug_info`. |

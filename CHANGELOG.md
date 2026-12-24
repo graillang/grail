@@ -1,5 +1,7 @@
 ## Unreleased
 
+- `grail guide [CARD|all]`: short built-in reference cards for core Grail features (`basics`, `matching`, `closures`, `errors`, `tasks`, `effects`, `unsafe`, `testing`, `bytes`, `packages`, `interop`, `all`).
+- `grail build --emit-header FILE.grl [-o OUT.h]`: emit C prototypes and `$c struct` typedefs for `pub extern "C" fn` definitions (stdout, or `OUT.h` with `-o`).
 - **Phase 8 (`lib/task`):** `task::all(a, b)` returns both results, `task::race(a, b)` returns the first to finish (cancelling/abandoning the other), and `task::first_ok(a, b)` returns the first `E!A` success or first error.
 - `grail bindgen`: exclude system-header pollution (such as `<stdint.h>` macros and `<unistd.h>` declarations), preserve unsigned 64-bit macro constants (`UINT64_MAX`), and treat unexpressible system structs referenced only behind pointers (such as `FILE *`) as opaque handles while still refusing by-value use.
 - `grail check --report effects FILE` (without `:FUNCTION`): report all owned declared-effect functions in addition to `pub` declarations.

@@ -8355,7 +8355,9 @@ struct Options {
     staticlib: u64,
     // 0 default (thin), 1 `--lto=thin`, 2 `--lto=off`.
     lto: u64,
-    fast: u64
+    fast: u64,
+    // `--emit-header`: emit C declarations for `pub extern "C"` exports to stdout (or `-o FILE`).
+    emit_header: u64
 }
 // The code-generation flag vector, in one place: it is what the compiler is told, and what the build
 // cache keys on. Bit 0 check only, 1 debug, 2 deny ambient host, 3 split, 6 cache,
@@ -8566,6 +8568,7 @@ const F_TRAP_CONTAIN: u64 = 64;
 const F_TRAP_ABORT: u64 = 65;
 const F_FORBID_AMBIENT: u64 = 66;
 const F_PACKAGE: u64 = 67;
+const F_EMIT_HEADER: u64 = 68;
 // The flag table: every word the driver reads. `--` and a positional path are not rows - the first
 // ends the driver's words and the second is an input - so `options` handles both around the lookup.
 fn flag_table() -> []Flag {
@@ -8629,7 +8632,8 @@ fn flag_table() -> []Flag {
         Flag { word: copy("--lto=thin"), kind: FLAG_SWITCH, field: F_LTO_THIN },
         Flag { word: copy("--lto=off"), kind: FLAG_SWITCH, field: F_LTO_OFF },
         Flag { word: copy("-p"), kind: FLAG_TEXT, field: F_PACKAGE },
-        Flag { word: copy("--package"), kind: FLAG_TEXT, field: F_PACKAGE }
+        Flag { word: copy("--package"), kind: FLAG_TEXT, field: F_PACKAGE },
+        Flag { word: copy("--emit-header"), kind: FLAG_SWITCH, field: F_EMIT_HEADER }
     ];
 }
 // The row for `word`, or `table.len()` when no row has it: a sentinel rather than an optional, so the
@@ -8779,6 +8783,8 @@ fn switch_on(o: &mut Options, field: u64) {
         o.shared = 1;
     } else if field == F_STATICLIB {
         o.staticlib = 1;
+    } else if field == F_EMIT_HEADER {
+        o.emit_header = 1;
     } else if field == F_LTO_THIN {
         o.lto = 1;
     } else if field == F_LTO_OFF {
@@ -8901,6 +8907,7 @@ fn options(args: &[[]u8]) -> Options {
         staticlib: 0,
         lto: 0,
         fast: 0,
+        emit_header: 0,
     };
     table := flag_table();
     mut i := 0;
@@ -9050,6 +9057,9 @@ fn build(args: &[[]u8], o: &mut Options) -> u64 {
     h := program_home(&o);
     if h.runtime.len() == 0 {
         return 1;
+    }
+    if o.emit_header != 0 {
+        return emit_header_command(&h, &o);
     }
     // A build goes through the store unless it was told not to or asks for something that is one
     // compiler run over the whole program by nature: a debug build, `--split`, `--whole-program`,
@@ -13019,6 +13029,7 @@ fn help() {
     say("  grail cache clear                  empty the build cache");
     say("  grail cache warm [--target T]      check and build the standard library into the cache");
     say("  grail explain CODE                 what an error code means (error[E0004])");
+    say("  grail guide [CARD|all]             short built-in cards for core Grail features");
     say("  grail doc [--out DIR] [FILES|DIRS] reference documentation: HTML per module + index.json");
     say("  grail lsp                         start the Grail language server on stdio");
     say("  grail bindgen HEADER.h -o OUT.grl  import a C header as extern \"C\" declarations [-I DIR] [-l LIB]");
@@ -14746,6 +14757,7 @@ pub fn is_command(name: &[u8]) -> bool {
         || eq(name, "reload-worker")
         || eq(name, "llvm-compile")
         || eq(name, "explain")
+        || eq(name, "guide")
         || eq(name, "asm")
         || eq(name, "doc")
         || eq(name, "lsp")
@@ -14833,6 +14845,9 @@ pub fn run() -> u64 {
         host::print(text);
         return 0;
     }
+    if eq(name, "guide") {
+        return guide_command(&args);
+    }
     if eq(name, "bindgen") {
         return bindgen::run(&args);
     }
@@ -14865,4 +14880,780 @@ pub fn main() -> u64 {
         }
     }
     return native::run_compiler();
+}
+
+// ---- `grail guide`: short built-in reference cards (B1.6) ------------------------------------
+
+fn guide_names() -> [][]u8 {
+    return [][]u8[
+        copy("basics"),
+        copy("matching"),
+        copy("closures"),
+        copy("errors"),
+        copy("tasks"),
+        copy("effects"),
+        copy("unsafe"),
+        copy("testing"),
+        copy("bytes"),
+        copy("packages"),
+        copy("interop")
+    ];
+}
+
+fn guide_one(want: &[u8]) -> bool {
+    if eq(want, "basics") {
+        say("basics: bindings, mut, values, vectors, structs, enums");
+        say("  x := 1;               immutable binding (u64 by default)");
+        say("  mut n := 0;           mutable binding: n += 1");
+        say("  typed: u64 = 1;       u8/u16/u32/u64, i8/i16/i32/i64, f32, f64, bool, string");
+        say("  v := []u64[1, 2, 3];  vector; v.push(4); v.sort(); v.iter();");
+        say("  struct P { x: u64, n: string }");
+        say("  p := P { x: 1, n: \"ok\".to_string() }; p.x");
+        say("  enum E { A(u64), B }  e := E::A(2);");
+        say("  if cond { .. } else { .. }; for i in 0..n { .. }; while cond { .. }");
+        return true;
+    }
+    if eq(want, "matching") {
+        say("matching: match, .Variant, Option, if-let, nested patterns");
+        say("  match e { .A(v) => v, .B => 0 }");
+        say("  match maybe { Some(x) => x, None => 0 }");
+        say("  if Some(x) := maybe { use(x) }");
+        say("  match pair { (Some(.A(x)), 0..=10) if x > 0 => x, _ => 0 }");
+        say("  Patterns look through references at any depth: match (a, b) on &A, &B works.");
+        say("  Every match must cover all cases or end with _.");
+        return true;
+    }
+    if eq(want, "closures") {
+        say("closures: |x| expr, captures, Fn/FnMut/FnOnce, Send/Share/Owned");
+        say("  f := |x: u64| -> u64 { x + k };       // captures &k by default when shared");
+        say("  [copy i] || work(i)                    // copy capture for tasks/threads");
+        say("  [move data] || consume(data)           // move capture");
+        say("  [&mut st] || st.n += 1                 // exclusive borrow capture");
+        say("  Fn<R> / FnMut<R> / FnOnce<R> take (args) -> R; bounds: FnOnce<Owned, Send>() -> R");
+        say("  Send: safe to move to another thread; Share: safe to read from several; Owned: no borrows.");
+        return true;
+    }
+    if eq(want, "errors") {
+        say("errors: T?, E!T, ?, ??, assert, defer/errdefer, Drop");
+        say("  maybe: u64? = None; if Some(x) := maybe { }");
+        say("  fn parse(s: &str) -> MyError!u64 { .. }");
+        say("  x := parse(text)?;   propagate error");
+        say("  v := maybe ?? 0;     unwrap-or-default");
+        say("  v := parse(t).expect(\"bad input\");");
+        say("  assert(a == b);      prints left and right values on failure");
+        say("  defer cleanup(); errdefer undo();");
+        say("  impl Drop for T { fn drop(&mut self) { .. } }");
+        return true;
+    }
+    if eq(want, "tasks") {
+        say("tasks: task_scope, spawn, join, cancel, task helpers");
+        say("  total := task_scope(|sc| -> u64 {");
+        say("      t := sc.spawn(|| work());");
+        say("      t.join()");
+        say("  });");
+        say("  sc.cancel();  task::cancelled();  task::check()?;");
+        say("  (a, b) := task::all(|| one(), || two());");
+        say("  first := task::race(|| slow(), || fast());");
+        say("  ok := task::first_ok(|| try_a(), || try_b());");
+        say("  task_scope(body, deadline_ms) gives the scope a deadline.");
+        return true;
+    }
+    if eq(want, "effects") {
+        say("effects: checked claims on declarations");
+        say("  $no_alloc   no heap allocation (calls only $no_alloc code)");
+        say("  $no_panic   no panic, failed check or abort in the function");
+        say("  $no_block   no blocking wait / no suspension? $no_block allows yields; $no_suspend forbids suspension");
+        say("  $no_suspend function never suspends a worker thread");
+        say("  $no_host    no ambient host calls (use explicit authority grant)");
+        say("  $deterministic  same inputs and host answers -> same result");
+        say("  $linear, $thread_affine, $safe, $test, $deprecated (\"reason\")");
+        say("  Check guarantees with `grail check --report effects` and `--verify-facts`.");
+        return true;
+    }
+    if eq(want, "unsafe") {
+        say("unsafe: blocks, C interop, raw pointers, C strings");
+        say("  unsafe { p.* = 1; }   unsafe fn f() { .. }");
+        say("  extern \"C\" lib \"c\" fn abs(n: i32) -> i32;   call inside unsafe { }");
+        say("  $safe extern \"C\" fn labs(x: i64) -> i64;    call safe, declaration promises it is sound");
+        say("  p := bytes.cptr(); p := bytes.cptr_mut();  // borrowed pointer checked by compiler");
+        say("  s := \"text\".cstr();                           // static NUL-terminated CStr, safe");
+        say("  b := s.to_cstring().expect(\"no NUL\"); p := b.cstr(); // owned CString");
+        say("  $c struct Vec2 { pub x: f32, pub y: f32 }  // C ABI layout");
+        return true;
+    }
+    if eq(want, "testing") {
+        say("testing: $test fn, grail test, assertions, deterministic schedules");
+        say("  $test fn adds_two() { assert(add(2, 2) == 4); }");
+        say("  grail test [FILES|DIRS] [--filter TEXT] [--fail-fast] [--json] [--list]");
+        say("  Tests in any source file are discovered under src/ and tests/.");
+        say("  assert(a == b) prints `left: ...` and `right: ...` on failure.");
+        say("  A failing/trapping test does not stop later tests; it is reported and the rest run.");
+        say("  grail test --schedule SEED ...   seeded deterministic task interleavings");
+        return true;
+    }
+    if eq(want, "bytes") {
+        say("bytes: byte vectors, views, slicing and endian helpers");
+        say("  data := b\"abc\"; v := []u8[1, 2, 3]; s := v[..].to_text_check()?;");
+        say("  v[1..3], v.windows(2), v.chunks(2), v.partition(|b| b == 0)");
+        say("  v.load_u16_le(at), v.load_u32_be(at), v.load_u64_le(at)");
+        say("  v.store_u16_be(at, value), v.store_u32_le(at, value), v.store_u64_be(at, value)");
+        say("  $no_alloc helpers: mem::FixedVec<T, N>, mem::FixedString<N>");
+        say("  mem::take(&mut v) moves the value out and leaves Default; mem::replace too.");
+        return true;
+    }
+    if eq(want, "packages") {
+        say("packages: projects, modules, dependencies");
+        say("  grail new NAME; grail add dep@1.0; grail update; grail fetch; grail tree");
+        say("  grail.toml declares package, dependencies and settings; grail.lock pins them.");
+        say("  module foo;  use foo;  // each non-entry file begins with module NAME;");
+        say("  pub exports to other modules; private items are module-local.");
+        say("  grail build / grail check / grail run in a package use src/main.grl or tests/.");
+        return true;
+    }
+    if eq(want, "interop") {
+        say("interop: C libraries and exported headers");
+        say("  extern \"C\" lib \"m\" fn f(x: i32) -> i32;     import a C function");
+        say("  pub extern \"C\" as \"step_v1\" fn step(&mut State) -> i32 { .. }");
+        say("  grail build --shared / --staticlib ...      export C ABI library");
+        say("  grail build --emit-header FILE.grl          print C header for pub extern \"C\" exports");
+        say("  grail bindgen header.h -o bindings.grl      generate checked bindings from a C header");
+        say("  $safe extern \"C\" fn ...;                   safe-to-call C declaration (your promise)");
+        return true;
+    }
+    return false;
+}
+
+fn guide_command(args: &[[]u8]) -> u64 {
+    if args.len() == 0 {
+        say("grail guide: short cards for core Grail features (full reference: docs/reference.md)");
+        say("  basics     bindings, mut, numbers, text, vectors, structs, enums");
+        say("  matching   match, .Variant, Option, if-Some, nested patterns");
+        say("  closures   |x| ..., captures [copy x] [move x] [&mut x], Fn/FnMut/FnOnce, Send/Share/Owned");
+        say("  errors     T?, E!T, ?, ??, assert, expect, defer/errdefer, Drop");
+        say("  tasks      task_scope, sc.spawn, join/try_join, cancel, task::all/race/first_ok");
+        say("  effects    $no_alloc, $no_panic, $no_block, $no_suspend, $no_host, $deterministic, $linear");
+        say("  unsafe     unsafe { }, extern \"C\", $safe extern \"C\" fn, CPtr/CMutPtr/CStr, to_cstring");
+        say("  testing    $test fn, grail test, assert prints both sides, --filter/--fail-fast/--json");
+        say("  bytes      []u8, b\"..\", windows/chunks/partition, load_/store_ u16/u32/u64 _le/_be");
+        say("  packages   grail new/add/update/fetch/tree, grail.toml, modules and use");
+        say("  interop    grail bindgen, --shared/--staticlib exports, --emit-header");
+        say("Run `grail guide <card>` for one card, or `grail guide all` for every card.");
+        return 0;
+    }
+    if args.len() != 1 {
+        say("usage: grail guide [CARD|all]");
+        return 1;
+    }
+    want := item(&args, 0);
+    if eq(want, "all") {
+        names := guide_names();
+        for i in names.len() {
+            if 0 < i {
+                host::print("\n");
+            }
+            _ := guide_one(item(&names, i));
+        }
+        return 0;
+    }
+    if guide_one(want) {
+        return 0;
+    }
+    say("grail guide: no such card (try `grail guide` or `grail guide all`)");
+    return 1;
+}
+
+// ---- `grail build --emit-header`: C header for `pub extern "C"` exports (B2.3) --------------
+
+fn hdr_push(out: &mut []u8, s: &[u8]) {
+    for i in s.len() {
+        out.push(s[i]);
+    }
+    return;
+}
+
+fn hdr_tok(src: &[u8], t: &lexer::Token) -> []u8 {
+    mut out := []u8();
+    mut i := t.start;
+    while (i < t.end) && (i < src.len()) {
+        out.push(src[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn hdr_is(src: &[u8], toks: &[lexer::Token], i: u64, word: &[u8]) -> bool {
+    if i >= toks.len() {
+        return false;
+    }
+    return lexer::token_text_is(src, &toks[i], word);
+}
+
+fn hdr_is_c_string(src: &[u8], toks: &[lexer::Token], i: u64) -> bool {
+    if i >= toks.len() {
+        return false;
+    }
+    t := &toks[i];
+    return (t.kind == 3) && ((t.end - t.start) == 3) && (src[t.start] == 34) && (src[t.start + 1] == 67)
+        && (src[t.start + 2] == 34);
+}
+
+fn hdr_unquote(src: &[u8], toks: &[lexer::Token], i: u64) -> []u8 {
+    mut out := []u8();
+    if i >= toks.len() {
+        return out;
+    }
+    t := &toks[i];
+    mut s := t.start;
+    mut e := t.end;
+    if (e > s + 1) && (src[s] == 34) && (src[e - 1] == 34) {
+        s += 1;
+        e -= 1;
+    }
+    while s < e {
+        out.push(src[s]);
+        s += 1;
+    }
+    return out;
+}
+
+// Convert one Grail type token range [lo, hi) to its C spelling.
+fn hdr_ctype(src: &[u8], toks: &[lexer::Token], lo: u64, hi: u64) -> []u8 {
+    if lo >= hi {
+        return copy("void");
+    }
+    if hdr_is(src, toks, lo, "&") {
+        mut at := lo + 1;
+        mut is_mut := false;
+        if (at < hi) && hdr_is(src, toks, at, "mut") {
+            is_mut = true;
+            at += 1;
+        }
+        mut out := []u8();
+        if !is_mut {
+            hdr_push(&mut out, "const ");
+        }
+        if (at + 1 < hi) && hdr_is(src, toks, at, "[") {
+            if hdr_is(src, toks, at + 1, "u8") {
+                hdr_push(&mut out, "uint8_t *");
+            } else {
+                hdr_push(&mut out, "void *");
+            }
+        } else {
+            hdr_push(&mut out, hdr_ctype(src, toks, at, hi));
+            hdr_push(&mut out, " *");
+        }
+        return out;
+    }
+    if hdr_is(src, toks, lo, "[") && (lo + 1 < hi) && hdr_is(src, toks, lo + 1, "]") {
+        inner := hdr_ctype(src, toks, lo + 2, hi);
+        mut out := []u8();
+        hdr_push(&mut out, inner);
+        hdr_push(&mut out, " *");
+        return out;
+    }
+    if ((hi - lo) == 2) && hdr_is(src, toks, lo, "(") && hdr_is(src, toks, lo + 1, ")") {
+        return copy("void");
+    }
+    if hdr_is(src, toks, lo, "extern") {
+        return copy("void *");
+    }
+    if (hi - lo) == 1 {
+        w := hdr_tok(src, &toks[lo]);
+        if eq(w, "u8") { return copy("uint8_t"); }
+        if eq(w, "u16") { return copy("uint16_t"); }
+        if eq(w, "u32") { return copy("uint32_t"); }
+        if eq(w, "u64") { return copy("uint64_t"); }
+        if eq(w, "i8") { return copy("int8_t"); }
+        if eq(w, "i16") { return copy("int16_t"); }
+        if eq(w, "i32") { return copy("int32_t"); }
+        if eq(w, "i64") { return copy("int64_t"); }
+        if eq(w, "f32") { return copy("float"); }
+        if eq(w, "f64") { return copy("double"); }
+        if eq(w, "bool") { return copy("bool"); }
+        if eq(w, "CStr") { return copy("const char *"); }
+        if eq(w, "CPtr") { return copy("const void *"); }
+        if eq(w, "CMutPtr") { return copy("void *"); }
+        return w;
+    }
+    // `T?` or pointer generic: fall back to pointer.
+    if hdr_is(src, toks, hi - 1, "?") || hdr_is(src, toks, lo, "CPtr") || hdr_is(src, toks, lo, "CMutPtr") {
+        if hdr_is(src, toks, lo, "CPtr") {
+            return copy("const void *");
+        }
+        return copy("void *");
+    }
+    // Generic `Name<...>` or qualified type: use the base identifier.
+    return hdr_tok(src, &toks[lo]);
+}
+
+// Convert one parameter range [lo, hi) to C, with name.
+fn hdr_param(src: &[u8], toks: &[lexer::Token], lo: u64, hi: u64, idx: u64) -> []u8 {
+    mut colon := hi;
+    mut depth := 0;
+    for j in lo..hi {
+        if hdr_is(src, toks, j, "(") || hdr_is(src, toks, j, "[") || hdr_is(src, toks, j, "<") {
+            depth += 1;
+        } else if ((hdr_is(src, toks, j, ")") || hdr_is(src, toks, j, "]") || hdr_is(src, toks, j, ">")) && (depth > 0)) {
+            depth -= 1;
+        } else if (depth == 0) && hdr_is(src, toks, j, ":") {
+            colon = j;
+            break;
+        }
+    }
+    mut pname := []u8();
+    mut tlo := lo;
+    if colon < hi {
+        for j in lo..colon {
+            if hdr_is(src, toks, j, "mut") {
+                continue;
+            }
+            hdr_push(&mut pname, hdr_tok(src, &toks[j]));
+        }
+        tlo = colon + 1;
+    }
+    if pname.len() == 0 {
+        hdr_push(&mut pname, "a");
+        hdr_push(&mut pname, "0");
+    }
+    mut out := []u8();
+    // Function pointer parameter: `extern "C" fn(...) -> R`
+    if (tlo < hi) && hdr_is(src, toks, tlo, "extern") {
+        mut j := tlo;
+        while (j < hi) && !hdr_is(src, toks, j, "(") {
+            j += 1;
+        }
+        if j < hi {
+            mut k := j;
+            mut d := 0;
+            while k < hi {
+                if hdr_is(src, toks, k, "(") {
+                    d += 1;
+                } else if hdr_is(src, toks, k, ")") {
+                    d -= 1;
+                    if d == 0 {
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            mut args := []u8();
+            mut a0 := j + 1;
+            mut ad := 0;
+            mut p := j + 1;
+            while p < k {
+                if hdr_is(src, toks, p, "(") || hdr_is(src, toks, p, "[") {
+                    ad += 1;
+                } else if (hdr_is(src, toks, p, ")") || hdr_is(src, toks, p, "]")) && (ad > 0) {
+                    ad -= 1;
+                } else if (ad == 0) && hdr_is(src, toks, p, ",") {
+                    if args.len() != 0 { hdr_push(&mut args, ", "); }
+                    sub := hdr_param(src, toks, a0, p, 0);
+                    // Drop the parameter name for function-pointer argument list if present.
+                    hdr_push(&mut args, sub);
+                    a0 = p + 1;
+                }
+                p += 1;
+            }
+            if a0 < k {
+                if args.len() != 0 { hdr_push(&mut args, ", "); }
+                sub := hdr_param(src, toks, a0, k, 0);
+                hdr_push(&mut args, sub);
+            }
+            mut ret := []u8();
+            mut rlo := k + 1;
+            if (rlo < hi) && hdr_is(src, toks, rlo, "->") {
+                hdr_push(&mut ret, hdr_ctype(src, toks, rlo + 1, hi));
+            } else {
+                hdr_push(&mut ret, "void");
+            }
+            hdr_push(&mut out, ret);
+            hdr_push(&mut out, " (*");
+            hdr_push(&mut out, pname);
+            hdr_push(&mut out, ")(");
+            hdr_push(&mut out, args);
+            hdr_push(&mut out, ")");
+            return out;
+        }
+    }
+    hdr_push(&mut out, hdr_ctype(src, toks, tlo, hi));
+    if pname.len() != 0 {
+        hdr_push(&mut out, " ");
+        hdr_push(&mut out, pname);
+    }
+    return out;
+}
+
+fn hdr_guard(name: &[u8]) -> []u8 {
+    mut out := copy("GRAIL_HEADER_");
+    for i in name.len() {
+        mut ch := name[i].u64();
+        if (97 <= ch) && (ch <= 122) {
+            ch -= 32;
+        }
+        if ((65 <= ch) && (ch <= 90)) || ((48 <= ch) && (ch <= 57)) {
+            out.push(ch.u8());
+        } else {
+            out.push(95);
+        }
+    }
+    return out;
+}
+
+fn hdr_add_file(files: &mut [][]u8, path: &[u8]) {
+    mut known := false;
+    for i in files.len() {
+        if eq(files[i], path) {
+            known = true;
+        }
+    }
+    if !known {
+        files.push(copy(path));
+    }
+    return;
+}
+
+fn hdr_field(src: &[u8], toks: &[lexer::Token], lo: u64, hi: u64, out: &mut []u8) {
+    mut a := lo;
+    while (a < hi) && hdr_is(src, toks, a, "pub") {
+        a += 1;
+    }
+    if a >= hi {
+        return;
+    }
+    mut colon := hi;
+    mut depth := 0;
+    for j in a..hi {
+        if hdr_is(src, toks, j, "(") || hdr_is(src, toks, j, "[") {
+            depth += 1;
+        } else if (hdr_is(src, toks, j, ")") || hdr_is(src, toks, j, "]")) && (depth > 0) {
+            depth -= 1;
+        } else if (depth == 0) && hdr_is(src, toks, j, ":") {
+            colon = j;
+            break;
+        }
+    }
+    if colon >= hi {
+        return;
+    }
+    mut name := []u8();
+    for j in a..colon {
+        if hdr_is(src, toks, j, "mut") {
+            continue;
+        }
+        hdr_push(&mut name, hdr_tok(src, &toks[j]));
+    }
+    if name.len() == 0 {
+        return;
+    }
+    hdr_push(out, "    ");
+    // Array field: `name: [N]T` -> `T name[N];`
+    tlo := colon + 1;
+    if (tlo + 2 < hi) && hdr_is(src, toks, tlo, "[") && hdr_is(src, toks, tlo + 2, "]") {
+        count := hdr_tok(src, &toks[tlo + 1]);
+        hdr_push(out, hdr_ctype(src, toks, tlo + 3, hi));
+        hdr_push(out, " ");
+        hdr_push(out, name);
+        hdr_push(out, "[");
+        hdr_push(out, count);
+        hdr_push(out, "];\n");
+        return;
+    }
+    hdr_push(out, hdr_ctype(src, toks, tlo, hi));
+    hdr_push(out, " ");
+    hdr_push(out, name);
+    hdr_push(out, ";\n");
+    return;
+}
+
+fn hdr_scan_structs(src: &[u8], toks: &[lexer::Token], out: &mut []u8, seen: &mut [][]u8) {
+    n := toks.len();
+    mut i: u64 = 0;
+    while i + 4 < n {
+        if hdr_is(src, toks, i, "$") && hdr_is(src, toks, i + 1, "c") && hdr_is(src, toks, i + 2, "struct") {
+            mut name_at := i + 3;
+            if hdr_is(src, toks, name_at, "pub") {
+                name_at += 1;
+            }
+            name := hdr_tok(src, &toks[name_at]);
+            if name.len() == 0 {
+                i += 1;
+                continue;
+            }
+            mut known := false;
+            for k in seen.len() {
+                if eq(seen[k], name) {
+                    known = true;
+                }
+            }
+            if known {
+                i += 4;
+                continue;
+            }
+            seen.push(name.clone());
+            mut j := name_at + 1;
+            while (j < n) && !hdr_is(src, toks, j, "{") && !hdr_is(src, toks, j, ";") {
+                j += 1;
+            }
+            hdr_push(out, "typedef struct ");
+            hdr_push(out, name);
+            hdr_push(out, " {\n");
+            if (j < n) && hdr_is(src, toks, j, "{") {
+                mut p := j + 1;
+                mut d: u64 = 0;
+                mut fl := p;
+                while p < n {
+                    if hdr_is(src, toks, p, "{") || hdr_is(src, toks, p, "(") || hdr_is(src, toks, p, "[") {
+                        d += 1;
+                    } else if hdr_is(src, toks, p, "}") || hdr_is(src, toks, p, ")") || hdr_is(src, toks, p, "]") {
+                        if (d == 0) && hdr_is(src, toks, p, "}") {
+                            if fl < p {
+                                hdr_field(src, toks, fl, p, out);
+                            }
+                            break;
+                        }
+                        if d > 0 {
+                            d -= 1;
+                        }
+                    } else if (d == 0) && hdr_is(src, toks, p, ",") {
+                        if fl < p {
+                            hdr_field(src, toks, fl, p, out);
+                        }
+                        fl = p + 1;
+                    }
+                    p += 1;
+                }
+            }
+            hdr_push(out, "} ");
+            hdr_push(out, name);
+            hdr_push(out, ";\n");
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
+    return;
+}
+
+fn hdr_scan_exports(src: &[u8], toks: &[lexer::Token], out: &mut []u8, seen: &mut [][]u8) {
+    n := toks.len();
+    mut i: u64 = 0;
+    while i + 5 < n {
+        if !hdr_is(src, toks, i, "pub") {
+            i += 1;
+            continue;
+        }
+        mut j := i + 1;
+        // Skip attributes after `pub` (`$no_alloc`, ...)
+        while (j + 1 < n) && hdr_is(src, toks, j, "$") {
+            j += 2;
+        }
+        if !((j + 1 < n) && hdr_is(src, toks, j, "extern") && hdr_is_c_string(src, toks, j + 1)) {
+            i += 1;
+            continue;
+        }
+        mut k := j + 2;
+        mut sym := []u8();
+        if (k + 1 < n) && hdr_is(src, toks, k, "as") {
+            sym = hdr_unquote(src, toks, k + 1);
+            k += 2;
+        }
+        if !((k + 1 < n) && hdr_is(src, toks, k, "fn")) {
+            i += 1;
+            continue;
+        }
+        name := hdr_tok(src, &toks[k + 1]);
+        if sym.len() == 0 {
+            sym = name.clone();
+        }
+        k += 2;
+        if !((k < n) && hdr_is(src, toks, k, "(")) {
+            i += 1;
+            continue;
+        }
+        // Find matching `)`
+        mut d: u64 = 1;
+        mut p := k + 1;
+        mut pclose := k;
+        while p < n {
+            if hdr_is(src, toks, p, "(") {
+                d += 1;
+            } else if hdr_is(src, toks, p, ")") {
+                d -= 1;
+                if d == 0 {
+                    pclose = p;
+                    break;
+                }
+            }
+            p += 1;
+        }
+        if pclose <= k {
+            i += 1;
+            continue;
+        }
+        // Parse parameters
+        mut params := []u8();
+        mut seg := k + 1;
+        mut pd: u64 = 0;
+        mut idx: u64 = 0;
+        mut q := k + 1;
+        while q <= pclose {
+            is_end := q == pclose;
+            if !is_end {
+                if hdr_is(src, toks, q, "(") || hdr_is(src, toks, q, "[") || hdr_is(src, toks, q, "<") {
+                    pd += 1;
+                } else if (hdr_is(src, toks, q, ")") || hdr_is(src, toks, q, "]") || hdr_is(src, toks, q, ">")) && (pd > 0) {
+                    pd -= 1;
+                }
+            }
+            if is_end || ((pd == 0) && hdr_is(src, toks, q, ",")) {
+                if seg < q {
+                    if params.len() != 0 {
+                        hdr_push(&mut params, ", ");
+                    }
+                    hdr_push(&mut params, hdr_param(src, toks, seg, q, idx));
+                    idx += 1;
+                }
+                seg = q + 1;
+            }
+            q += 1;
+        }
+        // Return type
+        mut ret := copy("void");
+        mut a := pclose + 1;
+        if (a < n) && hdr_is(src, toks, a, "->") {
+            rlo := a + 1;
+            mut rhi := rlo;
+            while (rhi < n) && !hdr_is(src, toks, rhi, "{") && !hdr_is(src, toks, rhi, "requires") && !hdr_is(src, toks, rhi, "where") && !hdr_is(src, toks, rhi, ";") && !hdr_is(src, toks, rhi, "=") {
+                rhi += 1;
+            }
+            ret = hdr_ctype(src, toks, rlo, rhi);
+            a = rhi;
+        }
+        // Definition `{` (not a `;` declaration)
+        mut is_def := false;
+        mut r := a;
+        while (r < n) && !hdr_is(src, toks, r, "{") && !hdr_is(src, toks, r, ";") {
+            r += 1;
+        }
+        if (r < n) && hdr_is(src, toks, r, "{") {
+            is_def = true;
+        }
+        if is_def && (sym.len() != 0) {
+            mut seen_sym := false;
+            for z in seen.len() {
+                if eq(seen[z], sym) {
+                    seen_sym = true;
+                }
+            }
+            if !seen_sym {
+                seen.push(sym.clone());
+                hdr_push(out, ret);
+                hdr_push(out, " ");
+                hdr_push(out, sym);
+                hdr_push(out, "(");
+                if params.len() != 0 {
+                    hdr_push(out, params);
+                } else {
+                    hdr_push(out, "void");
+                }
+                hdr_push(out, ");\n");
+            }
+        }
+        i = k;
+    }
+    return;
+}
+
+fn emit_header_command(h: &Home, o: &Options) -> u64 {
+    mut entry := copy(o.file);
+    if entry.len() == 0 {
+        for i in o.paths.len() {
+            p := item(&o.paths, i);
+            if ends(p, ".grl") {
+                entry = copy(p);
+                break;
+            }
+        }
+    }
+    if entry.len() == 0 && pkg::has_manifest() {
+        p := pkg::plan_for(o.package, 0);
+        if p.entry.len() != 0 {
+            entry = copy(p.entry);
+        }
+    }
+    if entry.len() == 0 {
+        say("grail build --emit-header: needs a FILE.grl or a package entry");
+        return 2;
+    }
+    st := check_pass(h, o, "");
+    if st != 0 {
+        return st;
+    }
+    mut files := [][]u8();
+    hdr_add_file(&mut files, entry);
+    for i in o.paths.len() {
+        p := item(&o.paths, i);
+        if ends(p, ".grl") {
+            hdr_add_file(&mut files, p);
+        }
+    }
+    if pkg::has_manifest() {
+        p := pkg::plan_for(o.package, 0);
+        if p.name.len() != 0 {
+            hdr_add_file(&mut files, p.entry);
+            for i in p.modules.len() {
+                hdr_add_file(&mut files, item(&p.modules, i));
+            }
+        }
+    }
+    mut structs := []u8();
+    mut protos := []u8();
+    mut seen_structs := [][]u8();
+    mut seen_fns := [][]u8();
+    for i in files.len() {
+        src := host::read_file(item(&files, i));
+        toks := lexer::tokenize(src);
+        hdr_scan_structs(src, &toks, &mut structs, &mut seen_structs);
+    }
+    for i in files.len() {
+        src := host::read_file(item(&files, i));
+        toks := lexer::tokenize(src);
+        hdr_scan_exports(src, &toks, &mut protos, &mut seen_fns);
+    }
+    mut out := []u8();
+    hdr_push(&mut out, "/* Generated by `grail build --emit-header` from ");
+    hdr_push(&mut out, basename(entry));
+    hdr_push(&mut out, ". */\n");
+    guard := hdr_guard(basename(entry));
+    hdr_push(&mut out, "#ifndef ");
+    hdr_push(&mut out, guard);
+    hdr_push(&mut out, "\n#define ");
+    hdr_push(&mut out, guard);
+    hdr_push(&mut out, "\n#include <stdint.h>\n#include <stdbool.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    if structs.len() != 0 {
+        hdr_push(&mut out, structs);
+        hdr_push(&mut out, "\n");
+    }
+    if protos.len() != 0 {
+        hdr_push(&mut out, protos);
+    } else {
+        hdr_push(&mut out, "/* no pub extern \"C\" exports found */\n");
+    }
+    hdr_push(&mut out, "\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* ");
+    hdr_push(&mut out, guard);
+    hdr_push(&mut out, " */\n");
+    if o.output.len() != 0 {
+        mut path := copy(o.output);
+        if !ends(path, ".h") && !ends(path, ".hpp") {
+            path = cat(path, ".h");
+        }
+        if host::write_file(path, out) != 0 {
+            say(cat("grail build --emit-header: could not write ", path));
+            return 1;
+        }
+        say(cat("grail: wrote ", path));
+        return 0;
+    }
+    host::print(out);
+    return 0;
 }

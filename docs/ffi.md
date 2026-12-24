@@ -927,6 +927,8 @@ local, although a private callback still has an address that can be passed to C.
 C symbol are an error. The export list governs both the shared object's version script and the
 static archive's global symbols; `tools/test-lib-export.mjs` checks the actual sets with `nm`.
 To change an exported prototype, add `step_v2` rather than editing `step_v1`.
+`grail build --emit-header FILE.grl` prints a C header declaring every `pub extern "C"`
+definition in the program (and `$c struct` typedefs it uses); pass `-o OUT.h` to write it to a file.
 
 ## Limits
 

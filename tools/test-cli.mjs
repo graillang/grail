@@ -416,6 +416,35 @@ assert.match(run(['test', '--filter', 'smoke'], demo).stdout, /passed 1 failed 0
   assert.match(((r) => r.stdout + r.stderr)(run(['check'], dir, false)), /extern C call requires an unsafe block/);
   checks += 3;
 }
+// `grail guide` cards and `grail build --emit-header`
+{
+  const g0 = spawnSync(grail, ['guide'], { encoding: 'utf8' });
+  assert.equal(g0.status, 0, `grail guide failed\n${g0.stdout}${g0.stderr}`);
+  assert.match(g0.stdout, /grail guide/);
+  assert.match(g0.stdout, /matching/);
+  const g1 = spawnSync(grail, ['guide', 'basics'], { encoding: 'utf8' });
+  assert.equal(g1.status, 0);
+  assert.match(g1.stdout, /basics:/);
+  const gall = spawnSync(grail, ['guide', 'all'], { encoding: 'utf8' });
+  assert.equal(gall.status, 0);
+  assert.match(gall.stdout, /interop:/);
+  const gbad = spawnSync(grail, ['guide', 'nope'], { encoding: 'utf8' });
+  assert.equal(gbad.status, 1);
+  const d2 = join(work, 'emit-header');
+  mkdirSync(d2, { recursive: true });
+  const hs = join(d2, 'api.grl');
+  writeFileSync(hs, '$c struct Pair { pub a: u64, pub b: u64 }\npub extern "C" as "sum_v1" fn sum(p: Pair) -> u64 { p.a + p.b }\npub extern "C" fn plain(x: i32) -> i32 { x }\nfn main() {}\n');
+  const eh = spawnSync(grail, ['build', '--emit-header', hs], { cwd: d2, encoding: 'utf8' });
+  assert.equal(eh.status, 0, `--emit-header failed\n${eh.stdout}${eh.stderr}`);
+  assert.match(eh.stdout, /uint64_t sum_v1\(Pair p\);/);
+  assert.match(eh.stdout, /int32_t plain\(int32_t x\);/);
+  assert.match(eh.stdout, /typedef struct Pair \{/);
+  const hout = join(d2, 'api.h');
+  const eh2 = spawnSync(grail, ['build', '--emit-header', '-o', hout, hs], { cwd: d2, encoding: 'utf8' });
+  assert.equal(eh2.status, 0, `--emit-header -o failed\n${eh2.stdout}${eh2.stderr}`);
+  assert.ok(readFileSync(hout, 'utf8').includes('sum_v1'));
+  checks += 10;
+}
 // Affected runs must retest open worlds, even with identical binaries.
 {
   const dir = join(work, 'affected');
