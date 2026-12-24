@@ -1,5 +1,6 @@
 ## Unreleased
 
+- A body that declares a generic local function is not a unit: the local function is a template declared by the body's own parse, and its specialisation request names a function a replay has not declared yet, so the body is compiled every run (the last `--unit-identity` failure, `local-fn-generic-ok`).
 - Units carry the `use` marks their body made (a kind-10 registration), so a replayed module still reports unused-import warnings (W0004) exactly as a fresh compile does; fnkey 21.
 - A body that retries (`c.retry`) keeps the warning and virtual-source marks of its first attempt, so the unit filed for the recompiled body carries the warnings the attempt printed; the per-function cache replay of a module now reproduces every body warning (the `--unit-identity` diagnostic mismatches).
 - Diagnostic re-runs (`--skip-body`/`--reported` after a body error) no longer print warnings a second time: a warning's dedup key travels through `--reported` with the errors', so a fresh compile and a body-record replay give the same diagnostics (the remaining `--unit-identity` diagnostic mismatches).
