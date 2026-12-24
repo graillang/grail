@@ -169,7 +169,8 @@ where the mask is set, else from `b`), and `m.any()`, `m.all()` and `m.not()` re
 compare and order as unsigned. `v.shuffle(3, 2, 1, 0)` rearranges lanes, and `v.shuffle2(w, 0, 4, 1,
 5)` picks from `v` followed by `w` (which is how a 4x4 transpose is written); the indices are
 literals. `.f32()` and `.i32()` convert lanes (`.i32()` truncates and checks; `.sat_trunc_i32()`
-saturates and turns NaN into zero). `.to_bits()`/`T::from_bits` reinterpret the lanes. `load_aligned` and `store_aligned` promise an
+saturates and turns NaN into zero). On float vectors (`f32x4`, `f32x8`, `f64x2`, `f64x4`),
+`.to_bits()` and `T::from_bits` reinterpret the lanes. `load_aligned` and `store_aligned` promise an
 address aligned to the vector's size, and a program that breaks the promise stops with the address
 rather than reading the wrong bytes.
 

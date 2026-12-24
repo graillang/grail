@@ -116,17 +116,18 @@ methods. It moves unless declared `$copy distinct EntityId = u32;`.
 
 ## A copy with some fields changed
 
-`Type { field: value, ..base }` is a new record of `Type`: the fields written take the new
-values and every other field is copied from `base`, which stays usable.
+`Type { field: value, ..base }` is a new record of `Type`: the fields written take the new values
+and the rest are filled from `base`.
 
 ```grail
-wide := Config { width: 1920, ..config };
+wide := Config { width: 1920, label: config.label.clone(), ..config };
 tall := Config { height: 2000, scale: 2.0, ..defaults() };
 ```
 
-The copied fields must be ones whose copy is the value - numbers, `bool`s and `$copy` records.
-A field that owns storage (a `string`, a vector) is written in the braces instead
-(`label: base.label.clone()`), so nothing is shared by accident.
+An omitted field whose copy is the value - a number, a `bool` or a `$copy` record - is copied, and
+`base` stays usable. If an omitted field owns storage (a `string`, a vector), `..base` moves the
+whole `base` into the new record, so `base` cannot be used afterwards; write that field in the
+braces instead (`label: config.label.clone()`) to keep `base` usable. Nothing is shared by accident.
 
 ## Fixed-size arrays
 
@@ -177,10 +178,11 @@ numbers.
   An argument copies if its elements are `Copy`; otherwise the array moves. Until results travel in registers, a returned array comes back through one short-lived
   heap block, so a hot inner function fills a `&mut [N]T` instead. `extern "C"` functions take
   and return arrays only as pointers, as C does.
-- **Owned elements.** `[3]string`, `[4][]u64`, `[2]T?` and arrays of records that own data
-  hold one owner per element. Such an array always moves, drops its elements when it ends,
-  replaces an element by dropping the old one, and reading `a[i]` borrows the element. A literal
-  gives every element; a repeat `[x; N]` of an owner is refused, as for vectors.
+- **Owned elements.** `[3]string`, `[4][]u64`, `[2](T?)` (the parentheses are needed: `[2]T?` is an
+  optional array) and arrays of records that own data hold one owner per element. Such an array
+  always moves, drops its elements when it ends, replaces an element by dropping the old one, and
+  reading `a[i]` borrows the element. A literal gives every element; a repeat `[x; N]` of an owner
+  is refused, as for vectors.
 - **Generic and computed lengths.** A value parameter or constant expression over value parameters
   can be the length: `fn sum<@n: u64>(a: &[n]f32) -> f32` is inferred from the argument (`sum(&v)`
   with `v: [3]f32` is `sum<3>`), given explicitly (`zeros<4>()`), computed (`[N * 2]u64`,
@@ -217,7 +219,9 @@ up to but not including 15, open ranges `..0` and `10..` cover unbounded ends, `
 binds both the matched part and the enclosing value (for `Copy` or borrowed values), and `_` handles
 everything else. Slice patterns (`[]`, `[only]`, `[first, ..rest]`, `[..init, last]`,
 `[first, ..mid, last]`) work in `match`, `if`, `while`, and `:= else` with full length
-exhaustiveness. A guard applies to the whole `|` pattern and runs at most once per arm. It can
+exhaustiveness. They match a slice (`&[T]` / `&mut [T]`) or a fixed array (`[N]T`), so write `v[..]`
+for a vector (`&v` is refused). On a shared slice the bound elements are copied plain values
+(`first`, not `first.*`). A guard applies to the whole `|` pattern and runs at most once per arm. It can
 fail, so only unguarded arms establish coverage. For example, after `true if ready => 1` you still
 need cases for both `true` and `false`, or a fallback. Integer and character arms are checked
 value by value: `..0 => .., 0 => .., 1.. => ..` covers `i64` and `..128 => .., 128.. => ..` covers
@@ -243,7 +247,7 @@ shared references and `match &mut order` as exclusive ones, so the arm reads or 
 place. Matching the record itself moves it instead, so owned fields are bound by move and the fields
 `..` leaves out are dropped with the record. Fields follow the enum payload rule: by value they
 move, through `&mut` every field is borrowed exclusively, a plain one too
-(`match &mut order { Order { count, .. } => count.* += 1 }`), and through `&` plain fields are
+(`match &mut order { Order { count, .. } => { count.* += 1; } }`), and through `&` plain fields are
 copied and the rest borrowed. Each field binding is its own borrow, live until its last use. A
 refined field cannot be bound through `&mut`, since a write through the binding would skip its
 predicate: leave it to `..` and assign it (`order.count = n`), which checks.

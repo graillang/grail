@@ -136,7 +136,8 @@ There is no automatic numeric output.
 
 Comments are `// ...` to the end of the line, or `/* ... */`, which may span lines or sit inside one
 (`add(a, /* left */ b)`). Block comments nest: every `/*` inside one needs its own `*/`, so a stretch
-of code that already holds a comment can be commented out whole.
+of code that already holds a comment can be commented out whole. An f-string's `{...}` hole cannot
+hold a comment (`f"{add(1, /* left */ 2)}"` is refused): compute the value in a binding first.
 
 ### Run it
 

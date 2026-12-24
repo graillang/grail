@@ -22,8 +22,10 @@ double := |a: u64| -> u64 { a * 2 };
 println(f"{apply(|a: u64| -> u64 { a + 1 }, 41)}");
 ```
 
-It is a closure: it copies or moves the values it uses into itself and reads them in its body, and
-one that writes what it captured is `FnMut` and is called exclusively. `|a: u64| a * 2` is its
+It is a closure: it implicitly borrows the values it uses (mutably when it writes them) and reads or
+writes them in its body; one that writes what it captured is `FnMut` and is called exclusively
+(`mut f := ...`). A capture list before the parameters (`[copy x]`, `[move x]`) opts into copying or
+moving values into the closure instead (see [Closures](closures.html)). `|a: u64| a * 2` is its
 abbreviation. Written inside a body with its name, `fn name(..) { .. }` declares a local function,
 which is that literal bound to `name`; it may capture, and it may call itself when its result type
 is written. Going from a literal to a local function to a top-level one adds a name and moves the

@@ -91,12 +91,14 @@ Numeric references do not require a heap allocation for the referent.
 
 `r.*` reads through a reference and `r.* = v` (or `r.* += v`) writes through a `&mut` one. Reading
 copies, so it works for numbers, bools, floats and other plain values; copying an owner out of a
-reference is rejected (swap it out with `.replace` instead), and an exclusive view cannot be copied either. Read-only
+reference is rejected (swap it out with `mem::replace` instead), and an exclusive view cannot be copied either. Read-only
 view descriptor copying retains checked provenance. `r.* = v` drops the old value.
 
 A comparison reads through a reference to a plain value by itself: with `n: &u64`, `n > 4`,
-`4 < n` and `n == m` (where `m` is a `u64`, a `&u64` or a `&&u64`) compare the numbers, so a
-predicate such as `filter(|n| n > 4)` needs no `*`. Arithmetic does the same, as in Rust: `n + 1`,
+`4 < n` and `n == m` compare the numbers when `m` is a `u64`, a `&u64` or an inferred `&&u64`
+(`rr := &r`), so a predicate such as `filter(|n| n > 4)` needs no `*`. An explicitly annotated
+`rr: &&u64 = &r` is not accepted in the comparison (the compiler reports `expected &&u64, found &u64`),
+so leave the reference's type inferred. Arithmetic does the same, as in Rust: `n + 1`,
 `map(|x| x * 2)` and `i + x` in `for (i, x) in xs.iter().enumerate()` read the number, and the result
 is a plain value. This holds for integers, floats, bools and chars. Assignment through a reference
 still names it: `n.* += 1`. Text compares through a reference as well; records and vectors compare as
@@ -125,8 +127,8 @@ elements, including a single byte of a `[]u8` or one `f32` inside an `[]f32`.
 A lifetime is an inferred relationship between references, not a list you declare on a function.
 Every elided input reference gets its own fresh lifetime. `&a T` and `&a mut T` name those
 relationships when one shared name is not the contract you want; `a` is bound by the signature, so
-there is no `<a>` parameter list. A read-only byte view is `&[u8]`; its mutable counterpart is
-`&mut [u8]`.
+no `<a>` parameter list is needed (an explicit one is accepted). A read-only byte view is `&[u8]`;
+its mutable counterpart is `&mut [u8]`.
 
 An elided output reference uses the receiver's lifetime for a method, and otherwise the lifetime of
 the sole input reference. When more than one input could flow to the result, write the relationship
@@ -182,7 +184,7 @@ can retain old guards longer than strictly necessary, and opaque local-frame wri
 retained owner witness. Opaque external writes without a recoverable invariant contract are
 rejected rather than accepted on the strength of an erased lifetime label.
 
-The mutable argument is `&mut current`: a typed reference to the stored view. `first[..]` and
-`second[..]` create the views that are exchanged through it.
+The mutable argument is `&mut current`: a typed reference to the stored reference. `&first` and
+`&second` are the references that are exchanged through it.
 
 **Try it:** add `second.push(3)` before reading `current`. The live stored view should prevent it.

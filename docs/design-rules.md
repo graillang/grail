@@ -31,9 +31,9 @@ rules settle it; every rule is pinned by automated tests in `tools/`.
    *Tests:* `tools/test-composition.mjs` (`t05`), `tools/interface-test.mjs`, `tools/test-cli.mjs`.
 
 5. **Ambient authority is separable from computation.**
-   Modules can opt into capability-gated OS access (`authority::Root` split into `Dir`, `Net`,
-   `Proc`, `Clock`, `Random`) and enforce `--deny-ambient-host` / `$no_host` statically across the
-   call graph.
+   Modules can opt into capability-gated OS access (`authority::Root` split into
+   `DirRead`/`DirWrite`/`Dir`, `Net`, `Proc`, `Env`, `Clock`, `Rand`, `Stdio`) and enforce
+   `--deny-ambient-host` / `$no_host` statically across the call graph.
    *Tests:* `tools/test-authority.mjs`, `tools/test-cli.mjs`.
 
 6. **Structured concurrency by default; closures name what they capture.**

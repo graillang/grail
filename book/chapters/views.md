@@ -5,7 +5,9 @@ view; `&[T]` is the same for any element type. The view has a descriptor but doe
 relationship to its owner. `view[start..end]` uses a half-open range: start is included and end is
 excluded.
 
-`owner[index]` reads a byte directly; indexing borrows its source readonly for the access.
+`owner[index]` reads a byte directly from a byte vector, array or view; indexing borrows its source
+readonly for the access. Text has no integer subscript (`s[0]` is refused): read a byte with
+`s.bytes()[i]`, iterate characters with `s.chars()`, or slice with `s[a..e]`.
 `owner[start..end]` creates a readonly borrowed view. Omitted bounds default to zero and the source
 length: `owner[..end]`, `owner[start..]`, and `owner[..]`. `..` is the one range spelling, the same as
 in a loop header (`for i in a..b`). Bounds and operands are evaluated once, left to right.
@@ -25,7 +27,7 @@ string literal passes as a `&string` (`greet("hi")`); every other position write
 ## Ranges that carry their slice
 
 `s[a..e]`, `s[a..]`, `s[..e]` and `s[..]` slice vectors, views, strings and fixed arrays alike. The
-older colon spelling (`s[a..e]`) is refused with the replacement, and `grail fmt` rewrites it.
+older colon spelling (`s[a:e]`) is refused with the replacement, and `grail fmt` rewrites it.
 
 A range that travels - to a helper, into a comparison, across a boundary - is a `span`:
 
@@ -41,16 +43,16 @@ fn main() {
     assert(r.len() == 2);
     assert(r.same_as(&name));
     assert(opens_with(r, &name));
-    over := span::span_of(&stored, 2, 9); // refused here: `stored` has no index 9
+    over := span::span_of(&stored, 2, 9); // empty: stored has no bytes 2..9
     assert(over.len() == 0);
 }
 ```
 
 The span holds the view it was made from, so its bytes come out of that view and nowhere else: a
-range its slice does not have is refused where the span is written (`1..0`, which names no bytes and
-slices nothing), and a range from another sequence cannot index this one - `s[r]` is a compile error,
-because the span already knows its slice. That is the difference from a bare pair of indices: a pair
-can be assembled from two different slices, and a span cannot.
+range its slice does not have (out of bounds, such as `2..9` on four bytes, or reversed, `3..1`) makes
+an empty span with `len() == 0`, and a range from another sequence cannot index this one - `s[r]` is
+a compile error, because the span already knows its slice. That is the difference from a bare pair of
+indices: a pair can be assembled from two different slices, and a span cannot.
 
 ## Slices of any vector
 

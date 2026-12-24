@@ -116,7 +116,8 @@ vectors (`[]T`), fixed arrays (`[N]T`, including owned elements such as `[3]stri
 `Rc<T>`, and `Arc<T>` — implement `Eq`, `Ord`, `Hash`, `Clone`, and `Debug` whenever their parts
 do, and maps (`[K: V]`) implement `Eq`, `Clone`, and `Debug` (without `Ord` or `Hash`, because
 maps are unordered). `$derive(Hash)` refuses `f32`/`f64` (`NaN != NaN`, `-0.0 == +0.0`); wrap a
-float field in `hash::CanonicalF32` or `hash::CanonicalF64` when hashing floats intentionally.
+float field in `hash::CanonicalF32` or `hash::CanonicalF64` (built with `hash::CanonicalF64::new(x)`)
+when hashing floats intentionally.
 
 **Generics.** A generic type derives per specialisation: the generated header repeats the
 declaration's own parameters (its `Send`/`Share` classifications and interface bounds included) and
@@ -167,14 +168,19 @@ fn main() {
 A record prints without any help: `println(f"{p}")` writes its name and fields in declaration order,
 `Point { x: 3, name: "a" }`, with text in quotes and nested records and vectors inside; a tuple
 prints as `(3, "a")`. That form is for looking at a value. To choose the text - or to print an enum,
-which has no default form - give the type a `show` method that returns a `string`, and `println`,
-`print`, and f-strings (`f"{p}"`) use it wherever the value appears.
+which has no default form - give the type a `show` method that returns a `string`, and f-strings
+(`f"{p}"`) use it directly, inside a record field and inside an `Option` (`Some((1, 2))`). `println`
+and `print` take text or an f-string, not a bare value (`println(p)` is refused; write
+`println(f"{p}")`). Printing a vector of records is the exception: it needs the element type to
+`$derive(Debug)`, which supplies its own default `show` and prints `[Point { x: 3, y: -4 }]` (so a
+hand-written `show` cannot be combined with it).
 
 {{example:showing}}
 
 `show` takes `self` by shared reference and builds text with an f-string. Rust gets the same effect by
 implementing the `Display` trait. Module-level `const` values (`ORIGIN_NAME`, `LIMIT`) are fixed at
-compile time and can be integers, `bool` or text. `'G'` is a byte character literal: it is the
-number 71, like Rust's `b'G'`.
+compile time and can be numbers, `bool`, text or fixed arrays. `'G'` is a `char` (it prints `G` and
+has `char` methods); `b'G'` is the byte literal `71`, and an ASCII `'G'` in a `u8` context becomes
+`71`.
 
 **Try it:** make `show` print `Point(3, -4)` instead of `(3, -4)`.

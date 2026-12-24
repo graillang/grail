@@ -86,7 +86,7 @@ One glyph, one job, by position:
 
 | Glyph | Job |
 |---|---|
-| `@` | Compile-time forms: `@if`, `@for`, `@assert(...)`, `@embed(...)`, `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f` (§9) |
+| `@` | Compile-time forms: `@if`, `@for`, `@assert(...)`, `@embed(...)`, `@(expr)`, `@f(...)`, `<@N: T>`, `x.@f` (§9) |
 | `$` | Declaration attributes and checked effects: `$derive(...)`, `$c`, `$packed`, `$linear`, `$blocking`, `$no_alloc`, `$strict`, `$safe`, `$test` (§5, §8) |
 | `^` | Infix bitwise XOR (`^`, `^=`) |
 | `?` | Absence/failure in every position: `T?` absence, `x?` propagation, `x ?? y` coalescing (§7) |
@@ -104,7 +104,7 @@ were removed during the `0.9` pre-1.0 consolidation; each fails with an error na
 | Byte char | `b'a'`, `b'\n'`, `b'\xFF'` | Typed `u8`. Single ASCII character or escape (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\xHH`). |
 | String | `"hello\n"`, `r"a\b"`, `r#"a"b"#` | Typed `&static str` (read-only validated UTF-8, zero heap allocation). Escapes in `"..."`: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x00`–`\x7F`, `\u{...}`. Raw strings `r"..."` / `r#"..."#` preserve bytes verbatim and must be valid UTF-8. Converts to owned `string` only when expected by type or via `.to_string()`. |
 | Byte string | `b"raw\xFF"`, `br"a\b"`, `br#"a"b"#` | Typed `&static [u8]` (zero heap allocation). Escapes include `\x00`–`\xFF`; `\u{...}` is rejected. Raw byte strings `br"..."` / `br#"..."#` disable escapes. |
-| f-string | `f"id={id}, hex={n:04x}"` | Produces an owned `string` (allocating on the heap), except inside `print(f"...")` / `println(f"...")`, which streams literal text and integer/`bool`/`char`/`&str` holes directly with zero heap allocation (accepted in `$no_alloc` code; floats and precision specifiers like `:.4` still allocate). `{...}` holes evaluate arbitrary expressions with optional format specifiers; `{{` and `}}` escape literal braces. Plain `"..."` strings never interpolate. Bytes in text require an explicit format policy (`{b:?}`, `{b:x}`, or `{b.to_text_lossy()}`). |
+| f-string | `f"id={id}, hex={n:04x}"` | Produces an owned `string` (allocating on the heap), except inside `print(f"...")` / `println(f"...")`, which streams literal text and integer/`bool`/`char`/`&str` holes directly with zero heap allocation (accepted in `$no_alloc` code; floats and precision specifiers like `:.4` still allocate). `{...}` holes evaluate expressions with optional format specifiers (bind `@embed(...)` to a local outside the hole; inside a hole its path currently fails to resolve); `{{` and `}}` escape literal braces. Plain `"..."` strings never interpolate. Bytes in text require an explicit format policy (`{b:?}`, `{b:x}`, or `{b.to_text_lossy()}`). |
 
 ```grl
 fn main() {
@@ -139,6 +139,10 @@ fn main() {
 Every integer type exposes built-in associated constants `T::MIN`, `T::MAX`, and `T::BITS` (for
 example `u64::MAX`, `i32::MIN`, `u8::BITS`).
 
+SIMD vectors construct with `T::new(...)`, `T::splat(x)`, `T::load(&slice[..], i)` / `::load_aligned(...)`,
+and `f32x4::from_bits(u32x4)`-style bit casts (an array literal is not a vector); read lanes with
+`.lane(i)`. Masks construct with `::splat(bool)` and provide `select`, `any`, `all`, and `not`.
+
 `lib/math.grl` provides elementary methods on `f32`/`f64` (resolved automatically on demand without
 `use math;`) and module constants/functions (`math::PI`, etc.) imported with `use math;`. `math_glibc` is a public Extra/Unstable reference implementation kept
 for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
@@ -155,8 +159,9 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   early `break`/`return`, and enforcing full consumption for `$linear` and `E!T` elements). The
   legacy `[T; N]` type syntax is rejected.
 - **Slices:** `&[T]` (shared contiguous view) and `&mut [T]` (exclusive contiguous view). `&v`
-  borrows a vector `[]T` as `&[T]`; `&mut v` borrows it as `&mut [T]`. Writing `&[]T` directly is a
-  compile error (use `&[T]` instead; `&mut []T` remains legal when resizing a vector).
+  borrows a vector `[]T` as `&[T]`; `&mut v` borrows it as `&mut [T]` (write `&mut v[..]` where a
+  slice view is needed, such as `split_at_mut`). Writing `&[]T` directly is a compile error (use
+  `&[T]` instead; `&mut []T` remains legal when resizing a vector).
 - **Vectors:** `[]T` (owned, heap-allocated growable array). Literals: `[]u64[1, 2, 3]`, `[1, 2, 3]`
   when the element type is inferred, repeat `[]T[v; n]`, or empty `[]T()` (or `[]` with an expected
   type). Prefix vectors compose cleanly with fixed arrays and boxes (`[][4]f32`, `[4][]f32`,
@@ -175,8 +180,9 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     fall on UTF-8 character boundaries; `s.get(a..b)` returns `(&str)?`.
     Generic slice methods do not apply to text. For example, `s.bytes().get(i)`
     borrows one byte, not a character. Explicit `impl [u8]` APIs still accept text.
-  - Validate external bytes once with `strings::validate(bytes)` (`&str`) or `vec.decode_utf8()`
-    (`string`), returning `strings::Utf8Error` on failure.
+  - Add `use strings;` for the qualified call and validate external bytes once with
+    `strings::validate(bytes)` (`Utf8Error!&str`) or `vec.decode_utf8()` (`string`, or `Err((bytes, e))`
+    returning the original byte buffer with `strings::Utf8Error` on failure).
   - `string` is the one owned UTF-8 text type (`&str` its borrowed view); there is no second
     wrapper type. `utf8` keeps checked byte-to-text gates and refusing character operations:
     `utf8::from_bytes(bytes) -> Error!string`, `utf8::slice_chars(text, lo, hi) -> Error!string`, and ASCII-only `utf8::to_upper`/`to_lower`
@@ -185,7 +191,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     bytes unchanged; `to_upper()`/`to_lower()` apply the built-in Unicode mapping.
 - **Maps:** `[K: V]` (backed by `hashmap::Map<K, V>`, compact insertion-ordered keyed SipHash map).
   Construct with `[K: V]()`, `[K: V]::with_seed(k0, k1)`, literal `["a": 1, "b": 2]`, or empty
-  `[:]` when the type is known. Custom keys implement `hash::Hash` and `ops::Eq` (so `$derive(Eq, Hash)` works directly as a map key). IEEE `f32`/`f64` do not implement `hash::Hash`; use `hash::CanonicalF64`/`hash::CanonicalF32` for canonical float keys. Writing a
+  `[:]` when the type is known. Custom keys implement `hash::Hash` and `ops::Eq` (so `$derive(Eq, Hash)` works directly as a map key). IEEE `f32`/`f64` do not implement `hash::Hash`; with `use hash;` use `hash::CanonicalF64::new(f)` / `hash::CanonicalF32::new(f)` for canonical float keys. Writing a
   map type, literal or method brings `hashmap` in automatically, so `.insert`, `.get`, `.remove`,
   `.contains`, `.len`, `.entry`, `.into_iter()` and the rest need no `use hashmap;` line (an
   explicit one is harmless). `contains`, `get`, `get_mut`, `remove`, and `m[key]` accept borrowed
@@ -227,7 +233,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
 - **Function pointers, closures, and `dyn`:**
   - `fn(T) -> R` (plain function pointer; optional prefix invocation effects `$no_alloc fn(T) -> R`;
     `unsafe fn(T) -> R` for unsafe functions).
-  - `extern "C" fn(T) -> R` (C ABI function pointer; up to 64 arguments; prefix `$no_alloc` / `$blocking` effects allowed).
+  - `extern "C" fn(T) -> R` (C ABI function pointer; up to 64 arguments; prefix `$no_alloc` / `$blocking` effects allowed; a value comes from C or `p.as_cfn<...>()` inside `unsafe`, not from an `extern "C"` declaration).
   - `Fn(T) -> R`, `FnMut(T) -> R`, `FnOnce(T) -> R` (erased closures, up to 16 parameters; `-> ()`
     may be omitted when the result is unit; boxed owning closure is `Box<Fn(...) -> R>`, built
     explicitly with `Box::new(...)`).
@@ -311,7 +317,7 @@ fn main() {
 | `mut x: T = expr;` | Mutable binding with explicit type. |
 | `(a, b) := pair;` | Tuple destructuring (`a, b := ...` without parentheses is rejected). |
 | `{ x, y } := rec;` | Record destructuring into local bindings. |
-| `(l, r) := split_at_mut(s, mid);` | Splits an exclusive slice into two disjoint `&mut [T]` halves. |
+| `(l, r) := split_at_mut(&mut v[..], mid);` | Splits an exclusive slice view into two disjoint `&mut [T]` halves (`&mut v` alone is rejected; pass `&mut v[..]` or `&mut v[a..b]`). |
 
 - Bare `x = expr;` is always assignment to an existing `mut` binding (E0005 if not `mut`).
 - Parameters are immutable by default; prefix a by-value parameter with `mut` (`mut x: T`,
@@ -323,15 +329,18 @@ fn main() {
 
 ### Module-Level Bindings (`const`, `static`)
 
-- `const NAME: T = expr;` — typed compile-time constant (scalars, `bool`, `char`, floats, `&str`, `&[u8]`, `string`,
+- `const NAME: T = expr;` — typed compile-time constant (scalars, `bool`, `char`, floats, `&str`, `string`,
   plain compile-time arrays `[N]T`, structs, vectors `[]T`, or compile-time calls such as `const N: u64 = sum_to(10);`
-  and `const ARR: [3]u64 = make_arr();`). Order-independent at module level and also allowed inside function blocks.
-  (Module-level inferred `NAME := expr;` was removed in 0.9.0.)
+  and `const ARR: [3]u64 = make_arr();`). `&[u8]` / `&static [u8]` byte-string literals are rejected here (bind one to a local or
+  return it from a helper `fn data() -> &static [u8] { b"..." }`). Initializers accept literals and direct calls
+  only; method calls such as `"hi".to_string()` or `(5u64).abs()` are rejected. Order-independent at module level
+  and also allowed inside function blocks. (Module-level inferred `NAME := expr;` was removed in 0.9.0.)
 - `static NAME: T = expr;` — one immutable read-only object at a single address (`static mut` does
   not exist; use `Mutex<T>` or `Atomic<T>` for shared mutable state). Module-level only, cannot be generic, and cannot
   hold borrows. Supports integers, floats (`f32`/`f64`), `bool`, `char`, `string`, `distinct` scalars, fixed arrays
   (`[N]T`, including nested arrays and float arrays), structs (including float and array fields), vectors
   (`[]u64[1, 2, 3]`, `[]f64[...]`, `[]P[...]`), and compile-time calls (`static TABLE: []u64 = build();` or `@build()`).
+  Initializers accept literals and direct calls only; method calls such as `"hi".to_string()` are rejected.
 
 ### Place Expressions and Projections
 
@@ -348,9 +357,9 @@ A **place** is a local binding, field (`r.field`), dereference (`p.*`), or index
   converting a value to the type it already has (`x.u64()` on `u64`) emits `warning[W0007]`.
 - An index or slice expression that mutates, moves, or drops its own base (`v[f(&mut v)]`) is a
   borrow conflict; bind the index first.
-- Universal place helpers: `mem::replace(&mut x, new_val)` (replaces in place and returns the old value),
-  `mem::take(&mut x)` (moves the value out and leaves the type's `Default`),
-  `mem::swap(&mut a, &mut b)`, `x.drop()` (early drop), and `x.dbg()`. Method name `drop` is
+- Universal place helpers (add `use mem;` to call the `mem::*` ones): `mem::replace(&mut x, new_val)`
+  (replaces in place and returns the old value), `mem::take(&mut x)` (moves the value out and leaves the
+  type's `Default`), `mem::swap(&mut a, &mut b)`, `x.drop()` (early drop), and `x.dbg()`. Method name `drop` is
   reserved from user inherent and interface shadowing (`impl Drop for T { fn drop(&mut self) }`
   remains the custom cleanup hook; free functions named `drop` remain ordinary identifiers; `replace` is an ordinary name).
 
@@ -654,12 +663,13 @@ fn main() {
   another field). Explicit shared captures `[&atomic]` / `[&ch]` permit interior-mutating `&self`
   methods on `Atomic<T>` and generic structs (`Channel`, `Mutex`, `RwLock`, etc.). Unlisted
   variables stay borrowed.
-- **Callable kinds:** `Fn` (shared call), `FnMut` (exclusive call; called directly without needing
-  a `mut` rebinding), and `FnOnce` (consumes captured environment; called at most once, including by
+- **Callable kinds:** `Fn` (shared call), `FnMut` (exclusive call; an `FnMut` parameter may be called
+  directly without a `mut` rebinding, while a local `FnMut` closure binding must be `mut`, e.g.
+  `mut f := |...| ...`), and `FnOnce` (consumes captured environment; called at most once, including by
   by-value `self` method calls). A closure capturing `$linear` or must-handle `E!T` values is
   `FnOnce` when its body consumes them on every path; it may be invoked directly, passed to
   `task_scope` (and forwarded across `task_scope` into `sc.spawn`), or passed to a direct `FnOnce`
-  parameter proven by interprocedural consumption analysis (recorded in `.iface` v30) to consume its
+  parameter proven by interprocedural consumption analysis (recorded in `.iface` v31) to consume its
   parameter on every path (including `thread::spawn`, `Threads::spawn`, `thread::scope`, and
   `pool::spawn`). Uninvoked drops, `Box<FnOnce>`, and callees that may drop an `FnOnce` uncalled
   remain rejected with `E6202` / `E6200`.
@@ -715,7 +725,7 @@ Built-in containers (`Option`, `Result`, tuples, slices `&[T]`, vectors `[]T`, f
 `Box<T>`, `rc::Rc<T>`, `rc::Arc<T>`, and `hashmap::Map<K, V>`) format in `f"{x}"`, compare (`==`/`!=`),
 order (`<`/`<=`/`>`/`>=`), hash, and clone when their element types do, and `$derive(...)` works
 through them automatically. Deliberate refusals: `Ord` and `Hash` refuse `hashmap::Map<K, V>` (maps
-are unordered), and `Hash` refuses `f32`/`f64` (wrap with `hash::CanonicalF64` / `hash::CanonicalF32`).
+are unordered), and `Hash` refuses `f32`/`f64` (wrap with `hash::CanonicalF64::new(x)` / `hash::CanonicalF32::new(x)`).
 
 ```grl
 interface Shape {
@@ -1018,18 +1028,20 @@ fn main() {
   `.is_nan()` across multi-hop variable aliases, transitive inequality survival across overwrites,
   wrap-safe constant self-updates (`i += 1`), inclusive/linear `for` ranges, `match` arms, and
   `assert`s. Proved calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep
-  their runtime check. Statically false constant arguments are always a compile error.
+  their runtime check. A call whose constant arguments violate a constant predicate (such as `f(0)`
+  for `requires x > 0`) is a compile error; length-dependent predicates on a borrowed slice view are
+  checked at run time unless the prover can fold the length.
 - **Uniform enforcement across call boundaries:** Refinement proofs, statically false constant
   rejection, and strict mode apply uniformly across free functions, inherent and `impl` methods,
   generic specializations, interface methods (static `<T: I>` and dynamic `dyn I`), and locally
   known function values. Interface methods may declare `requires` and `ensures` clauses; an `impl`
   method may weaken (omit) a `requires` precondition but never add or strengthen one, and must
   preserve any interface `ensures` postcondition.
-- **Strict mode:** `$strict` (on the next declaration) or CLI `--strict-refinements`
-  turns every unproved refinement obligation into a compile error, and forbids converting a refined
-  function to an unrefined function value (`fn(...)`) whose indirect calls cannot discharge its
-  `requires` contract. Combining `--strict-refinements` or `$strict` with `--contracts=assume` or
-  `--contracts=off` is rejected. (The module-wide `$strict;` spelling was removed in round 2; the
+- **Strict mode:** `$strict` (on the next declaration) turns every unproved refinement obligation
+  checked inside that declaration (calls it makes, field constructions it performs) into a compile
+  error, and forbids converting a refined function to an unrefined function value (`fn(...)`) there;
+  CLI `--strict-refinements` applies the same checks to the whole crate. Combining
+  `--strict-refinements` or `$strict` with `--contracts=assume` or `--contracts=off` is rejected. (The module-wide `$strict;` spelling was removed in round 2; the
   semicolon form fails naming both replacements.)
 - **Semantic predicate purity:** Refinement and contract predicates (`requires`, `ensures`, and
   struct field predicates, including on unused declarations) are type-checked and semantically
@@ -1042,7 +1054,7 @@ fn main() {
 ### Checked Effects
 
 Effects are always part of the published interface. The compiler computes the effect facts of every
-declared function and records them in `.iface` files (format 28) beside the declaration, with an
+declared function and records them in `.iface` files (format 31) beside the declaration, with an
 explicit status (`computed`, `assumed`, `template`, `interface-method`, or `unknown`). A caller's
 published facts therefore cannot silently change when a callee's body changes: changing an exported
 function's computed effect changes the interface surface and invalidates dependents. `grail check
@@ -1059,7 +1071,7 @@ hazards:
 | `panic` | May reach a failure entry (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`); a checked entry's refined-parameter check is tracked separately. |
 | `block` | May park/wait: locks that can park, sleeps, channel/task/thread joins, file/socket I/O, or a foreign call without `$no_block`. A failure entry does not propagate `block`. |
 | `suspend` | May move its green task through a scheduler switch (`host::yield_now`), or a wait that can park. |
-| `host` | May perform **unmediated ambient** OS/host access (`host::*`, `fs::*`, `env::*`, `process::*`, clocks, randomness); typed `authority::*` capabilities (`DirRead`, `DirWrite`, `Dir`, `Proc`, `Net`, `Env`) are explicitly mediated and permitted under `$no_host`. |
+| `host` | May perform **unmediated ambient** OS/host access (`host::*`, `fs::*`, `env::*`, `process::*`, clocks, randomness); typed `authority::*` capabilities (`DirRead`, `DirWrite`, `Dir`, `Proc`, `Net`, `Env`, `Clock`, `Rand`, `Stdio`) are explicitly mediated and permitted under `$no_host`. |
 | `deterministic` hazards | Non-replayable inputs: `static` state, `atomic`/synchronization, `unsafe` operations, non-canonical float bit inspection (`float_bits`), and unclaimed foreign or indirect calls. |
 
 An **effect attribute is only an upper-bound promise** checked against the computed facts; it is
@@ -1191,19 +1203,20 @@ the subset (E6191), and each constant or compile-time expression has a fixed det
 budget (E6210).
 
 > **Syntax note:** `@` introduces compile-time forms (`@if`, `@for`, `@assert(...)`, `@embed(...)`,
-> `@(expr)`, `@call(...)`, `<@N: T>`, `x.@f`). `$` is reserved for declaration attributes and
+> `@(expr)`, `@f(...)`, `<@N: T>`, `x.@f`). `$` is reserved for declaration attributes and
 > checked effects (`$c`, `$packed`, `$derive(...)`, `$align(N)`, `$linear`, `$blocking`, `$no_alloc`,
 > `$safe`, `$test`, ...). The legacy `comptime` keyword spellings, `<const N: T>` and `f.get(x)` were
 > removed during the `0.9` pre-1.0 consolidation with errors naming the `@` replacements.
 
 | Form | Scope | Meaning |
 |---|---|---|
-| `@(expr)` / `@call(...)` | Expression / `static` init | Evaluates an expression or direct call at compile time: `@(PAGE * 2)`, `@scale<3>(4)`, `static T: []u64 = @build();`. |
-| `@if cond { ... } else { ... }` | Top-level or statement | Conditional compilation; the untaken branch is skipped without type-checking. Supports `target.os` (`.linux`, `.windows`, `.macos`), `target.arch` (`.x86_64`, `.aarch64`, `.riscv64`), `target.pointer_bits`, constants, and value parameters. |
+| `@(expr)` | Expression only | Evaluates a compile-time expression in runtime expression position: `@(PAGE * 2)` (not accepted as a `const`/`static` initializer; write `@f(...)` there). |
+| `@f(...)` / `@f<T>(...)` | Expression, `const`/`static` init | Direct compile-time call: `@scale<3>(4)`, `const X: u64 = @mk();`, `static T: []u64 = @build();`. |
+| `@if cond { ... } else { ... }` | Top-level or statement | Conditional compilation; the untaken branch is skipped without type-checking. Supports comparisons such as `target.os == .linux` (`.linux`, `.windows`, `.macos`), `target.arch == .x86_64` (`.x86_64`, `.aarch64`, `.riscv64`), `target.pointer_bits == 64`, constants, and value parameters. |
 | `@assert(cond, "msg");` | Top-level or statement | Compile-time assertion failure (E0019) if `cond` is false. |
 | `@for f in fields(T) { ... }` | Statement or struct literal | Unrolls once per visible field of struct `T` in declaration order. `f.name` is the field name, `f.index` its `u64` position, `f.type` its concrete type in type position, and `x.@f` projects the typed field. Inside `Self { ... }` or `T { ... }`, `@for f in fields(Self) { @f: expr }` constructs every field in order (dropping already-built fields automatically on early `?`). |
 | `@for v in variants(E) { ... }` | Statement (inside fn) | Unrolls once per variant of enum `E` (`v.name`, `v.index`). |
-| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.to_vec()` for an owned `[]u8`). |
+| `@embed("rel/path")` | Expression | Embeds the file's bytes (relative to the source file, hashed snapshot) as a zero-copy `&static [u8]` (call `.to_vec()` for an owned `[]u8`). Works in function bodies only: a `const` initializer rejects it (E6191), a `static` cannot hold its borrow (or E6191 with `.to_vec()`), and inside an f-string hole its path fails to resolve; wrap it in `fn data() -> &static [u8] { @embed("rel/path") }` or bind it to a local. |
 | `size_of<T>()`, `align_of<T>()`, `offset_of<T>(field)` | Expression | Target layout queries returning `u64`. |
 | `<@N: u64>`, `<@B: bool>` | Function / struct generic list | Compile-time value generic parameters (integer or `bool`); each distinct value specializes separately. |
 
@@ -1351,25 +1364,31 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   (`Send + Owned + linear`). A `Job<R>` handle has `join()`, `try_join() -> TaskFailure!R` and
   `is_finished()`; it instead needs a droppable `R` because dropping an unjoined handle waits and
   discards it (there is no `detach` on a job).
-- **Dedicated OS threads (`lib/thread`):** `thread::spawn(cfg, f: FnOnce<Owned, Send>(&Ctx) -> R) -> thread::Error!Thread<R>`
+- **Dedicated OS threads (`lib/thread`):** `thread::spawn(cfg: thread::Config, f: FnOnce<Owned, Send>(&Ctx) -> R) -> thread::Error!Thread<R>`
   (joins on drop unless `.detach()`), accepting `$linear` captures such as `socket::Listener` directly. `t.is_finished()` checks for return **or** contained
   failure without waiting or consuming the handle. `t.try_join()` waits and takes `TaskFailure!R`.
   `thread::scope` / `ScopedThread<s, U>` (may borrow caller state) has the same `join`,
   `try_join` and `is_finished`; it has no `detach` because the scope owns the wait.
-  Also available: `thread::Local<T>` accessed via `thread::with_current` /
-  `with_current_mut` (unavailable to migrating tasks), and `thread::sleep_until(instant)`.
+  Also available with `use thread;`: `thread::config()` or `thread::Config { .. }` creates the `cfg`
+  value; `thread::local(make)` (a named `fn() -> T`, not a capturing closure) creates a
+  `thread::Local<T>` read with `local.with(ctx, |v| ...)` using the `&mut Ctx` from
+  `thread::with_current_mut` (`with_current`/`with_current_mut` return `None` inside migrating
+  tasks or pool jobs); and `thread::sleep_until(instant)`.
 - **Deadlines:** blocking waits that take an absolute deadline spell it `_until(deadline:
   time::Instant)` (`sync`/`chan` waits, `thread::sleep_until`); socket and network calls take a
   relative `timeout_ms: u64` instead. There is no third spelling.
 - **Synchronization (`Mutex<T>`, `Atomic<T>`, `lib/sync`, `lib/concurrent_map`):**
-  - `use sync;` supplies `m.lock(|v| ...)`, `try_lock`, `recover`, and `lock_until(deadline, f)`
-    on `Mutex<T>`. Use `sync::lock_pair(&a, &b, |x, y| ...)` for two distinct mutexes in address
+  - `m.lock(|v| ...)`, `try_lock`, `recover`, and `lock_until(deadline, f)` on `Mutex<T>` resolve
+    automatically without `use sync;` (a lone `use sync;` only binds the module and warns unused).
+    Use `sync::lock_pair(&a, &b, |x, y| ...)` (with `use sync;`) for two distinct mutexes in address
     order. A holder trap poisons the mutex (`is_poisoned()`); successful recovery clears the poison.
-  - `RwLock` provides `read`, `write`, `try_read`, `try_write`, `read_until`, `write_until` and
-    `recover` (all single-shot lock callbacks take `FnOnce`). `Condition.wait(&m, ready, then)` and
+  - Qualified items need `use sync;` (or `use sync::{RwLock, Condition, Once, ...}` for bare type
+    names). `sync::RwLock` provides `read`, `write`, `try_read`, `try_write`, `read_until`,
+    `write_until` and `recover` (all single-shot lock callbacks take `FnOnce`).
+    `sync::Condition::new()` creates a condition whose `wait(&m, ready, then)` and
     `wait_until(&m, deadline, ready, then)` recheck `ready` under the lock after waking, then run
-    `then` under that same lock. `Semaphore::acquire`, `acquire_until`, and `Once::get_or_init`
-    also take `FnOnce`.
+    `then` under that same lock. `sync::Semaphore::acquire`, `acquire_until`, and
+    `sync::Once::get_or_init` also take `FnOnce`.
     All default safe lock callbacks are checked `no_block, no_suspend` (E6220) and cannot leak the
     guarded borrow or suspend a green task while holding the lock. Each lock/wait operation is
     parameterized by a defaulted effect constraint `<..., $E = $no_suspend>` (`$no_block $E FnOnce`):
@@ -1379,7 +1398,8 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     A callback can return a result or a linear value. `lock` forwards it after unlocking;
     `try_lock` wraps it in an option and `lock_until` in a wait result. Neither wrapper
     discharges the obligation to handle the inner value.
-  - `sync` also provides `Latch`, `Barrier`, `Once` and `Semaphore`. The callback passed to
+  - `sync` also provides `sync::Latch`, `sync::Barrier`, `sync::Once` and `sync::Semaphore`
+    (`sync::Latch::new(n)` etc.; `sync::RwLock::new(value)`). The callback passed to
     `acquire(n, f)` or `acquire_until(n, deadline, f)` runs with permits and may block.
   - `concurrent_map::Map<K, V>::new()` or `::with_seed(s0, s1)` creates a sharded map; call
     `insert`, `remove`, `contains` and `len` on the map itself.
@@ -1438,9 +1458,11 @@ fn main() {
 
 Grail has four explicit `unsafe` markers:
 
-1. **`unsafe { ... }` block:** Required around unchecked operations — raw pointer dereference and
-   reads/writes, `x.cptr()` / `x.cptr_mut()` / `x.cstr()`, calling `unsafe fn`, calling `extern "C"`
-   functions, and calling `extern "C" fn` pointers (E0020, E6142). Borrow and move checking still run inside.
+1. **`unsafe { ... }` block:** Required around unchecked operations — taking raw pointers
+   (`(&x).ptr()`, `(&mut x).mut_ptr()`), allocating (`alloc(T, n)`, `alloc_uninit(T, n)`), raw pointer
+   dereference and reads/writes, `x.cptr()` / `x.cptr_mut()` / `x.cstr()`, calling `unsafe fn`,
+   calling `extern "C"` functions, and calling `extern "C" fn` pointers (E0020, E6142). Borrow and
+   move checking still run inside.
    Like a plain block, it yields its tail value (`count := unsafe { f() }`), with the unsafe depth
    raised for the block and restored after.
 2. **`unsafe fn` declaration:** Obliges callers everywhere, including through function values,
@@ -1458,8 +1480,9 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
 ### Raw Pointers and Provenance
 
 - Types: `*T` (read-only) and `*mut T` (writable).
-- Construction & strict provenance: `(&x).ptr()` (`*T`), `(&mut x).mut_ptr()` (`*mut T`) — both
-  retain the source reference's borrow/provenance until last use; `alloc(T, n)` / `alloc_uninit(T, n)`;
+- Construction & strict provenance (inside `unsafe`): `(&x).ptr()` (`*T`), `(&mut x).mut_ptr()`
+  (`*mut T`) — both retain the source reference's borrow/provenance until last use; `alloc(T, n)` /
+  `alloc_uninit(T, n)`;
   `p.addr()` observes the integer address **without** publishing provenance; `p.expose()` explicitly
   publishes provenance so `from_exposed<T>(addr)` may recover it; `p.with_addr(addr)` preserves `p`'s
   provenance at a new address without exposing it.
@@ -1477,25 +1500,30 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
 ### C Interop (`extern "C"`)
 
 - **Foreign declarations:**
-  `[$no_alloc ...] [pub] extern "C" [blocking] [lib "L"] [as "sym"] fn name(...) -> R;`
-  - `blocking` yields the scheduler worker to a spare thread immediately; default `extern "C"`
+  `[$no_alloc ...] [pub] $blocking extern "C" [lib "L"] [as "sym"] fn name(...) -> R;`
+  - `$blocking` yields the scheduler worker to a spare thread immediately; default `extern "C"`
     hands off after 10 ms; `$no_block` on the declaration emits a bare C call and contradicts
-    `blocking`.
+    `$blocking`.
   - Effect claims (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$deterministic`) on a
     foreign declaration are **trusted** (`assumed` in interfaces; refused under `unsafe = "forbid"`);
     `$no_block` also makes every call through the declaration bare.
   - Standalone link request: `extern "C" lib "m";`.
 - **Types across C:** integers, `f32`, `f64`, `bool`, `$c struct` (by pointer, by value result, or
-  by pointer `&R`/`&mut R`/`CPtr<R>`/`CMutPtr<R>`), opaque `handle H [: Send [, Share]];`, out-parameters
-  `slot: &mut H` / `slot: &mut R`, `CPtr` / `CMutPtr` / `CStr`, byte views `&[u8]`, and `extern "C" fn(...) -> R`
-  function pointers.
+  by pointer `&R`/`&mut R`/`CPtr`/`CMutPtr`), opaque `handle H [: Send [, Share]];`, out-parameters
+  `slot: &mut H` / `slot: &mut R`, `CPtr` / `CMutPtr` / `CStr` (bare, non-generic C pointers;
+  `CPtr::null()`, `.is_null()`, `.to_vec(n)`, and `.as_cfn<extern "C" fn(...) -> R>()` inside `unsafe`),
+  byte views `&[u8]`, and `extern "C" fn(...) -> R` function pointers (obtained from C or `p.as_cfn<...>()`,
+  not from an `extern "C"` declaration).
 - **Exporting C symbols** (`--shared` / `--staticlib`):
   `pub extern "C" as "step_v1" fn step(...) -> i32 { ... }`. `grail build --emit-header FILE.grl`
   prints a C header (prototypes plus `$c struct` typedefs) for every `pub extern "C" fn`
   definition; pass `-o OUT.h` to write it to a file instead of stdout.
   `bun tools/header-sync.mjs ENTRY.grl EXISTING.h` checks a hand-written header against those
-  prototypes (names, return and parameter classes) and exits 1 on drift. Exported library names must be valid C identifiers and must not begin with `rt_`, `f_`, or
-  `grail_` (suffixing with `_vN` such as `step_v1` is recommended by convention, not forced).
+  prototypes (names, return and parameter classes) and exits 1 on drift. Exported library names
+  should be valid C identifiers and should avoid the `rt_`, `f_`, and `grail_` prefixes (suffixing
+  with `_vN` such as `step_v1` is a convention, not enforced). The compiler currently does not
+  validate these names; reserved prefixes are accepted, and a name that is not a valid C identifier
+  fails later in the assembler.
 - **Header import:** `grail bindgen HEADER.h -o OUT.grl` generates bindings verified against the
   target C compiler. See [docs/ffi.md](ffi.md) for the complete ABI contract and limits.
 
@@ -1642,7 +1670,7 @@ shapes = ["Circle", "area"]
 | `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs under the memory-checking interpreter; `--reload` runs under the hot-reload supervisor). |
 | `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check`, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |
 | `grail fmt [--check] [--json] [PATHS]` | Layout-only formatter (100 columns, 4 spaces); `--json` previews edits without writing. |
-| `grail doc [--out DIR] [PATHS]` | Generate HTML module reference documentation and `index.json`. |
+| `grail doc [--out DIR] PATHS` | Generate HTML module reference documentation and `index.json` (`PATHS` is required, e.g. `src` or `src/main.grl`). |
 | `grail lsp` | Start the Grail language server (`grail-lsp`) on stdio. |
 | `grail explain CODE` | Explain an error or warning code (for example `grail explain E0006` or `grail explain W0001`). |
 | `grail guide [CARD\|all]` | Short built-in reference cards for core Grail features (`basics`, `matching`, `closures`, `errors`, `tasks`, `effects`, `unsafe`, `testing`, `bytes`, `packages`, `interop`, or `all`). |
@@ -1651,7 +1679,7 @@ shapes = ["Circle", "area"]
 | `grail debug lines\|info BINARY` | Inspect emitted DWARF line rows or `.debug_info`. |
 | `grail profile [--rate N] [--callers] [--out FILE] [--compare BASELINE] -- PROG` | Sampling profiler (Linux x86-64); `--out` saves a report and `--compare` prints per-function sample deltas from one. |
 | `grail cache prune\|gc\|clear\|warm` | Manage the compiler build cache. |
-| `grail iface dump\|roundtrip\|diff FILE` | Inspect, round-trip or compare compiled `.iface` files (format 28). |
+| `grail iface dump\|roundtrip\|diff FILE` | Inspect, round-trip or compare compiled `.iface` files (format 31). |
 | `grail sim FILE [--steps N] [--traces M] [--seed S]` | Native state-machine simulator for model files with `$action`/`$invariant`/`$witness` annotations (outside core grammar). |
 | `grail verify --lean [--veil] FILE [-o OUT.lean]` | Export state-machine model to Lean 4 / Veil. |
 | `grail new\|add\|remove\|update\|fetch\|tree` | Create projects and manage dependencies (`--offline` forbids network access on `add`, `update`, `fetch`). |

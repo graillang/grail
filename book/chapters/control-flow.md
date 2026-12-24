@@ -29,12 +29,12 @@ false. Both arms must have the same type, and when they do not the diagnostic na
 may instead be a block that always leaves the branch (`return`, `break`): it needs no value, so the
 other arm decides the type.
 
-Three shapes are refused by name rather than guessed at. An arm whose block ends in a statement
+Two shapes are refused by name rather than guessed at. An arm whose block ends in a statement
 (`{ x = 1; }`) and does not leave the branch has no value. An arm that writes (`{ x = 1 }`) is an
-assignment, not a value. And an arm whose value borrows - `x := if c { &a } else { &b };` - would
-have to name both loans in one result, so the reference stays inside its arm. An `if` that ends a
-function is not such a value: it returns from each arm, so `if c { &p.x } else { &q.y }` is a fine
-last expression for a function that returns `&a u64`.
+assignment, not a value. An arm whose value borrows - `x := if c { &a } else { &b };` - is accepted;
+the result borrow conservatively depends on both owners, so mutating either while the result is live
+is rejected. An `if` that ends a function works the same way: it returns from each arm, so
+`if c { &p.x } else { &q.y }` is a fine last expression for a function that returns `&a u64`.
 
 A block whose value nobody takes - a loop's body, an `if` used as a statement - may end in a `()`
 expression without `;` (`while i < n { step(i) }`), but not in a value: `{ ...; i }` there is refused
@@ -57,7 +57,7 @@ would consume the same outer value on repeated iterations is rejected.
 ## Looping over a vector
 
 `for value in values` moves owned elements out of the vector, one at a time; after the loop the
-vector has been consumed. A temporary works too: `for part in name.split(' ')`. `break`, `continue`
+vector has been consumed. A temporary works too: `for part in name.split(" ")`. `break`, `continue`
 and `return` drop any unconsumed elements and loop-local owners exactly once. Use `for value in
 &values` to borrow elements and keep the vector, or `for value in &mut values` to edit them.
 Numbers, bytes and other plain values are copied, so a numeric vector stays usable either way.
