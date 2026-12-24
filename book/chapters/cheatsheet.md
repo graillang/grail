@@ -43,7 +43,7 @@ is checked to agree.
 | `format!("id={id}")` | `f"id={id}"` | An owned `string`; `"text"` is a `&str` and `b"raw"` a `&[u8]`. |
 | `opt.unwrap_or(d)` | `opt ?? d` | The right side may diverge: `?? continue`, `?? return e`. |
 | `for (i, x) in v.iter().enumerate()` | `for i, x in &v` | The index is known to be in bounds. |
-| `std::mem::replace(&mut x, v)`, `std::mem::swap(&mut a, &mut b)`, `drop(x)` | `mem::replace(&mut x, v)`, `mem::swap(&mut a, &mut b)`, `x.drop()` | |
+| `std::mem::replace(&mut x, v)`, `std::mem::swap(&mut a, &mut b)`, `drop(x)` | `mem::replace(&mut x, v)`, `mem::swap(&mut a, &mut b)`, `x.drop()` | `mem::` functions need `use mem;` (they are free functions, not methods). |
 | `impl Add for V` | `impl ops::Add<V> for V` | `p += q` follows from `+`. |
 | scope guard (`Drop`) | `defer stmt;`, `errdefer stmt;` | Run at scope exit, last first; `errdefer` only on an error exit. |
 | `assert!(b != 0)` at run time | `b: u64 requires b != 0` | Proved at the call when it can be, checked otherwise. |

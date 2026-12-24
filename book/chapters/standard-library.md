@@ -75,8 +75,12 @@ other family, `Ip` is one address of either (`parse` picks the family by the pre
 `Ipv6::scope`, `Scope::name`, `is_ipv4_mapped` and `ipv4_mapped` classify and unwrap it.
 
 `socket` is the public TCP/UDP API over both families and takes an `ip::Ip`; `net` is only the
-runtime's internal/advanced IPv4 transport below. `bind`'s third argument is the dual-stack switch
-(`IPV6_V6ONLY`), so a listener on `::` that refuses it accepts an IPv4 peer as `::ffff:127.0.0.1`.
+runtime's internal/advanced IPv4 transport below. A listener is made with
+`socket::bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener`; port 0 asks the
+operating system for an unused port, and `listener.port() -> u64` reports the one it picked.
+`bind`'s third argument is the dual-stack switch (`IPV6_V6ONLY`), so a listener on `::` that refuses it
+accepts an IPv4 peer as `::ffff:127.0.0.1`. For an IPv4 address (`0.0.0.0`, `127.0.0.1`) the listener is
+IPv4-only and the argument has no effect: pass `false`.
 The TCP stream signatures are `socket::connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream`,
 `listener.accept(timeout_ms: u64) -> io::Error!Stream`, `stream.read(&mut buf, timeout_ms: u64) -> io::Error!u64`,
 `stream.read_all(timeout_ms: u64) -> io::Error![]u8`, `stream.write_all(data: &[u8]) -> io::Error!bool`
@@ -88,6 +92,10 @@ The UDP side is `bound_datagram(addr: &ip::Ip, port: u64, v6_only: bool) -> io::
 received bytes into `buffer` and answers `Packet { count, from: ip::Ip, port }` or `None` on
 timeout (`recv_from` answers only `count`, 0 on timeout). Passing `timeout_ms == 0` to
 `connect`, `accept`, `read`, or `read_all` waits indefinitely (non-zero is a timeout in milliseconds).
+When the time runs out, `connect`, `accept` and `read` answer `io::Error::TimedOut` (`read_all` returns
+what arrived so far); a wait the task's scope stopped answers `Cancelled` or `TimedOut`. A loop that
+must notice a shutdown request calls `accept` with a short timeout and treats `TimedOut` as "check
+the flag and try again".
 Every socket is non-blocking and every wait is a poll in one-millisecond slices, so a waiting task
 suspends and the other tasks on the worker keep running. This module calls
 the C library, so a program that uses it is linked against `-lc`: it builds where the host's libc is
@@ -195,7 +203,9 @@ convert a duration, and `unix_seconds` is seconds since the Unix epoch from the 
 ## Advanced transport (`net`)
 
 `net` is the runtime-internal/advanced IPv4-only TCP transport; new TCP/UDP code uses `socket`
-above. `connect` opens a stream and `read`, `read_all`, `write_all` and `close` use it; a listener
+above. Its calls have no timeouts, so its signatures differ from `socket`'s:
+`net::connect(host_ip: string, port: u64)`, `stream.read(&mut buffer)` and `listener.accept()`.
+`connect` opens a stream and `read`, `read_all`, `write_all` and `close` use it; a listener
 is made with `bind` and hands out one stream per `accept`. A refused or failed connection is an
 `io::Error`, so `?` propagates it and `show()` names the usual cases. Addresses are IPv4 dotted
 quads: there is no name lookup.

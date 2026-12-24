@@ -56,7 +56,7 @@ The value read is copied before the borrow starts. Any plain path works there, i
 computes (`bump(&mut c, c.pos + 1)`) or a call that only reads (`bump(&mut c, peek(&mut c))`). A
 borrow that lives through the call is still a conflict: `take(&mut c, &c.pos)` is refused.
 
-`mem::replace(&mut place, value)` replaces a stored value and returns the old one:
+`mem::replace(&mut place, value)` (after `use mem;`) replaces a stored value and returns the old one:
 `x := mem::replace(&mut p, v)` stores `v` in `p` and returns the old `p` without leaving `p` uninitialised.
 Borrowing `p` both mutably and by value in the same call is refused.
 
