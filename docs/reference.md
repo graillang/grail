@@ -813,7 +813,9 @@ impl Receipt {
   everywhere.
 - Generic parameters accept linear types only when declared `$linear T` (E6201).
 - Standard OS handles (`fs::File`, `socket::Stream`, `socket::Listener`, `socket::Datagram`,
-  `tls::TlsStream`, `process::Child`) are linear and are consumed by `.close()` / `.wait()`.
+  `tls::TlsStream<T>`, `process::Child`) are linear and are consumed by `.close()` / `.wait()`; a
+  `TlsStream<t, T: io::Read + io::Write>` borrows its byte transport (a socket or an in-memory
+  buffer), so `close` releases the TLS session and the caller closes its socket afterwards.
   `socket` is the public TCP/UDP API over IPv4 and IPv6; `net` is a runtime-internal/advanced
   IPv4-only transport kept for static-link builds (its `TcpStream`/`TcpListener` follow the same
   linear ownership rules).

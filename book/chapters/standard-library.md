@@ -230,7 +230,8 @@ fn main() -> u64 {
             mut client := ready;
             // The address is an IP literal (IPv4 or IPv6): the runtime has no name lookup. The
             // third argument is the name the certificate must carry, and it is what SNI sends.
-            mut s := client.connect("93.184.216.34", 443, "example.com").expect("TLS handshake");
+            mut sock := tls::dial("93.184.216.34", 443).expect("connect");
+            mut s := client.connect_over(&mut sock, "example.com").expect("TLS handshake");
             println(f"{s.version()}"); // TLSv1.3
             println(f"{s.alpn()}"); // h2
             mut request: string = "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n";
@@ -238,6 +239,7 @@ fn main() -> u64 {
             body := s.read_all().expect("read the response");
             println(f"{body.len() > 0}");
             s.close().expect("close the connection");
+            sock.close().expect("close the socket");
         },
         Err(error) => {
             println(f"{error.show()}");
@@ -249,8 +251,8 @@ fn main() -> u64 {
 
 Peer verification is not optional and has no switch: `tls::client` loads a trust store and **refuses
 to build a context whose store is empty** (`Error::NoTrustStore`) rather than one that verifies
-nothing, and the name or address passed to `connect` is always checked against the certificate. A
-private CA is trusted by naming it: `cfg.set_ca_file("ca.pem")`.
+nothing, and the name or address passed to `connect_over` is always checked against the certificate.
+A private CA is trusted by naming it: `cfg.set_ca_file("ca.pem")`.
 
 `Error` keeps four classes apart because callers act on them differently. `Verify` is a security
 result - the chain or the name was rejected - and is never retried. `Protocol` is a conversation
@@ -260,14 +262,17 @@ peer's connection ended without a `close_notify`: `read` returns `0` **only** fo
 
 One `TlsClient` holds one TLS context, and that is where the library's session cache lives: create
 one per process (per policy) and connections through it can resume, while a client per connection
-resumes nothing. A `TlsStream` owns the socket it was given - `connect_over` consumes a
-`socket::Stream`, so the same descriptor cannot be closed twice - and is linear itself: `close` sends
-`close_notify`, releases both and reports the socket's close. `shutdown` sends `close_notify` and leaves the socket open for reading.
+resumes nothing. A `TlsStream<t, T: io::Read + io::Write>` is generic over the byte transport it
+borrows: `tls::dial` opens the TCP socket `connect_over` wraps, or an in-memory `io::Read`/`io::Write`
+pair carries the same handshake in a test. The stream is linear: `close` sends `close_notify` and
+releases the TLS session, and the caller closes its socket afterwards, so the descriptor cannot be
+closed twice. `shutdown` sends `close_notify` and leaves the transport open for reading.
 
-A TLS stream suspends its task exactly like `socket::Stream`: the socket is never handed to the C
-library, which drives a memory BIO on Linux while the module waits with the runtime's own
-`host::read_fd`/`host::write_fd`. The negotiated version, the ALPN protocol and the peer's
-certificate subject are available as `version()`, `alpn()` and `peer_subject()`.
+A TLS stream suspends its task exactly like `socket::Stream`: the transport is never handed to the C
+library, which drives a memory BIO on Linux while the module reads and writes the transport through
+`io::Read`/`io::Write` (a socket waits with the runtime's own reactor). The negotiated version, the
+ALPN protocol and the peer's certificate subject are available as `version()`, `alpn()` and
+`peer_subject()`.
 ## Files
 
 `fs` answers a value or an `fs::Error`, and the error names the path it happened on — `fs::read(path: &[u8]) -> fs::Error![]u8`

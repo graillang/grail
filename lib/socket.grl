@@ -529,6 +529,61 @@ impl Stream {
     }
 }
 
+// A TCP connection as an `io::Read`/`io::Write` transport (waits for the peer, no timeout), so
+// generic code over any byte transport - `tls::TlsStream<T>`, a framed protocol - takes a socket
+// directly. Reading 0 is the peer's orderly close; a scope stop answers `Cancelled`/`TimedOut`.
+impl io::Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Error!u64 {
+        loop {
+            mut got: i64 = 0;
+            unsafe {
+                got = c_recvfrom(self.fd.i32(), buffer, 0, CMutPtr::null(), CMutPtr::null());
+            }
+            if got >= 0 {
+                return got.u64();
+            }
+            errno := errno_now();
+            if errno == EINTR {
+                continue;
+            }
+            if errno != EAGAIN {
+                return failure(errno);
+            }
+            ready(self.fd, READABLE, 0)?;
+        }
+    }
+}
+
+impl io::Write for Stream {
+    fn write(&mut self, data: &[u8]) -> io::Error!u64 {
+        if data.len() == 0 {
+            return 0;
+        }
+        written := host::write_fd(self.fd, data);
+        if written == 0 {
+            if Some(stop) := scope_stop() {
+                return stop;
+            }
+        }
+        written
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Error!() {
+        mut sent: u64 = 0;
+        while sent < data.len() {
+            n := self.write(data[sent..])?;
+            if n == 0 {
+                if Some(stop) := scope_stop() {
+                    return stop;
+                }
+                return io::Error::ShortWrite(sent);
+            }
+            sent += n;
+        }
+        ()
+    }
+}
+
 // A stream over `fd`, which the caller must own and hand over: a descriptor that something else also
 // closes would be released twice.
 pub unsafe fn stream_from_raw_fd(fd: u64) -> Stream {

@@ -28,20 +28,20 @@ pub fn with_client_cert(self, cert: string, key: string) -> TlsConfig
 
 pub struct TlsClient { ctx: u64 }                // one client context: session cache lives here
 pub fn TlsClient::new(config: &TlsConfig) -> TlsClient |? Error
-pub fn TlsClient::connect(self: (&TlsClient), host: string, port: u64) -> TlsStream |? Error
-pub fn TlsClient::connect_over(self: (&TlsClient), stream: socket::Stream, server_name: string) -> TlsStream |? Error
+pub fn tls::dial(address: string, port: u64) -> socket::Stream |? Error
+pub fn TlsClient::connect_over(self: (&TlsClient), io: (&mut T), server_name: string) -> TlsStream<T> |? Error
+    // T: io::Read + io::Write - a socket::Stream or an in-memory byte transport
 
-pub struct TlsStream { ... }                     // owns the socket it was handed
+pub struct TlsStream<t, T: io::Read + io::Write> { ... }   // borrows the transport it was handed
 pub fn read(self: (&mut TlsStream), buffer: (&mut u8[])) -> u64 |? Error
 pub fn read_all(self: (&mut TlsStream)) -> u8[] |? Error
 pub fn write(self: (&mut TlsStream), data: (&[u8])) -> u64 |? Error
 pub fn write_all(self: (&mut TlsStream), data: (&[u8])) -> u64 |? Error
 pub fn shutdown(self: (&mut TlsStream)) -> unit |? Error    // close_notify, socket stays open
-pub fn close(self: TlsStream)                                // close_notify + close the socket
+pub fn close(self: TlsStream)                                // close_notify + release the session (socket stays the caller's)
 pub fn version(self: (&TlsStream)) -> string
 pub fn alpn(self: (&TlsStream)) -> string
 pub fn peer_subject(self: (&TlsStream)) -> string
-pub fn fd(self: (&TlsStream)) -> u64
 
 pub enum Error { Verify(u64), Protocol(u64), Io(u64), NoTrustStore, Closed }
 ```
@@ -93,7 +93,7 @@ program that cannot verify anything.
 
 A TLS session cache is what makes resumption (and therefore a second connection to the same host
 that costs one round trip instead of two) possible. The cache is a property of the TLS *context*,
-not of a stream, so the API makes it one: `TlsClient` owns the context and `connect` borrows it.
+not of a stream, so the API makes it one: `TlsClient` owns the context and `connect_over` borrows it.
 That gives a rule a reader can hold on to:
 
 - one `TlsClient` per process (per configuration) - resumption works, memory is bounded by the
@@ -106,20 +106,22 @@ shared by several worker threads is safe; on macOS `SSLSessionCache` is per-proc
 the credential handle's cache is per-`SCHANNEL_CRED`. Grail's own rule is narrower than the C
 library's: `TlsClient` holds a `handle`, and a handle is thread-affine unless its declaration says
 otherwise, so passing one to a worker is refused until the audit is written. Concurrent connections
-from one `TlsClient` are fine - the second `connect` takes only `&TlsClient`.
+from one `TlsClient` are fine - the second `connect_over` takes only `&TlsClient`.
 
 ### Blocking on the reactor, non-blocking underneath
 
-The socket is never handed to the C library. The stream keeps *its* file descriptor and pumps the
-TLS state machine with memory BIOs (OpenSSL `BIO_s_mem`), so:
+The transport is never handed to the C library. The stream borrows it as `T: io::Read + io::Write`
+(a `socket::Stream` or an in-memory transport) and pumps the TLS state machine with memory BIOs
+(OpenSSL `BIO_s_mem`), so:
 
 - the C library never blocks, never calls `recv`, and never installs a signal handler;
 - `SSL_connect`/`SSL_read`/`SSL_write` return `WANT_READ`/`WANT_WRITE`, and the module answers by
-  flushing the output BIO to the socket (`host::write_fd`) and waiting for input (`host::read_fd`);
-- those two are the runtime's own blocking operations, which on Linux/BSD suspend the *task* on the
-  readiness reactor (epoll/kqueue) and on Windows hand the wait to an offload thread. A TLS stream
-  therefore behaves like `socket::Stream`: other tasks keep running while it waits, and the
-  scheduler thread is never held by a foreign call.
+  flushing the output BIO with `io::Write::write_all` and reading input with `io::Read::read`;
+- a socket's `io::Read`/`io::Write` implementations are the runtime's own blocking operations
+  (`host::read_fd`/`host::write_fd`), which on Linux/BSD suspend the *task* on the readiness
+  reactor (epoll/kqueue) and on Windows hand the wait to an offload thread. A TLS stream over a
+  socket therefore behaves like `socket::Stream`: other tasks keep running while it waits, and the
+  scheduler thread is never held by a foreign call. An in-memory transport needs neither.
 
 This is also why the module does not use `SSL_set_fd`: that path makes the C library do the
 blocking read itself, which would occupy a scheduler thread for the whole handshake.
@@ -129,12 +131,12 @@ blocking read itself, which would occupy a scheduler thread for the whole handsh
 `close_notify` is a TLS record that says "I am done sending, and nothing was truncated". It is part
 of the API, not an implementation detail:
 
-- `shutdown(&mut TlsStream)` sends `close_notify` and half-closes the write side of the socket; the
-  caller may still read. This is the polite order - say you are done, then drain the peer.
-- `close(TlsStream)` sends `close_notify` (if the stream is healthy), waits for nothing, closes the
-  socket and releases the session. It is the one call every stream must reach exactly once; a
-  stream that is merely dropped leaks its descriptor and its session until the process exits,
-  because Grail has no destructor.
+- `shutdown(&mut TlsStream)` sends `close_notify` and half-closes the write side of the connection;
+  the caller may still read. This is the polite order - say you are done, then drain the peer.
+- `close(TlsStream)` sends `close_notify` (if the stream is healthy), waits for nothing, and
+  releases the session; the transport is the caller's and is closed by the caller after the stream
+  is consumed. It is the one call every stream must reach exactly once; a stream that is merely
+  dropped leaks its session until the process exits, because Grail has no destructor.
 - `read` returns `Ok(0)` when the peer sent `close_notify`, and `Error::Closed` when the connection
   ended without one. A caller that treats both as "end of stream" loses the distinction, which is
   exactly the distinction TLS puts there.
@@ -301,12 +303,14 @@ probe := net::bind("127.0.0.1", 0).expect("bind succeeds");
 port := probe.port();
 probe.close().expect("release the probe port");
 host::command(command_argv("openssl s_server -accept <port> ... &"));   // or any server
-mut s = client.connect("127.0.0.1", port, "127.0.0.1").expect("connect succeeds");                 // handshake succeeds
+mut sock = tls::dial("127.0.0.1", port).expect("dial succeeds");
+mut s = client.connect_over(&mut sock, "127.0.0.1").expect("connect_over succeeds");   // handshake succeeds
 s.write_all(view("abcdefg\n")).expect("write_all succeeds");                                        // returns 8
 s.read(&mut buf);                                                        // never sees the echo
 
 // good: exactly the same, with a port this process never bound
-mut s = client.connect("127.0.0.1", 24571, "127.0.0.1").expect("connect succeeds");                // echo is returned
+mut sock = tls::dial("127.0.0.1", 24571).expect("dial succeeds");
+mut s = client.connect_over(&mut sock, "127.0.0.1").expect("connect_over succeeds");  // echo is returned
 ```
 
 Two controls narrow it. A listener in the *same* process on that reused port is fine (a task-based

@@ -12,10 +12,12 @@ use socket;
 // mut cfg := tls::config();
 // cfg.add_alpn("h2,http/1.1");
 // client := tls::client(&cfg)?;
-// mut s := client.connect("93.184.216.34", 443, "example.com")?;
+// mut sock := tls::dial("93.184.216.34", 443)?;
+// mut s := client.connect_over(&mut sock, "example.com")?;
 // s.write_all(view("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"))?;
 // body := s.read_all()?;
 // s.close()?;
+// sock.close()?;
 // ```
 //
 // The binding is the first half of this module and every `unsafe` block is in it: a caller sees
@@ -97,21 +99,16 @@ impl Error {
     }
 }
 
-// A socket read that returned nothing or a write that came up short: the end of the connection,
-// unless the task's scopes stopped the wait.
-fn closed_or_stopped() -> Error {
-    status := host::task_status();
-    if status == 3 {
-        return Error::TimedOut;
+// What a failed transport operation means to a TLS caller: a scope stop keeps its own class
+// (`Cancelled`/`TimedOut`), an operating-system error keeps its code, and anything else is the
+// peer's connection ending.
+fn transport_failure(error: io::Error) -> Error {
+    match error {
+        .Cancelled => Error::Cancelled,
+        .TimedOut => Error::TimedOut,
+        .Other(code) => Error::Io(code),
+        _ => Error::Closed,
     }
-    if status == 4 {
-        return Error::Cancelled;
-    }
-    code := host::io_error();
-    if code != 0 {
-        return Error::Io(code);
-    }
-    Error::Closed
 }
 
 // One client policy: trust anchors, the ALPN list, the version floor and an optional client
@@ -476,7 +473,7 @@ struct PlatformState {
         }
     }
 
-    fn session_new(ctx: u64, server_name: &[u8], fd: u64) -> Error!PlatformState {
+    fn session_new(ctx: u64, server_name: &[u8]) -> Error!PlatformState {
         mut ssl: u64 = 0;
         unsafe {
             ssl = SSL_new(ctx);
@@ -553,46 +550,6 @@ struct PlatformState {
         }
     }
 
-    fn handshake(state: &PlatformState, fd: u64) -> Error!() {
-        ssl := state.p0;
-        loop {
-            mut ret: i32 = 0;
-            unsafe {
-                ret = SSL_connect(ssl);
-            }
-            outcome := step(state, fd, ret)?;
-            if outcome == 1 {
-                return ();
-            }
-        }
-    }
-
-    // One step of the state machine: flush what the library produced, and when it wants more
-    // input, wait for the socket (the runtime suspends the task there). Returns 0 when the caller
-    // should go again and 1 when the operation completed.
-    fn step(state: &PlatformState, fd: u64, ret: i32) -> Error!u64 {
-        ssl := state.p0;
-        rbio := state.p1;
-        wbio := state.p2;
-        flush(wbio, fd)?;
-        if ret > 0 {
-            return 1;
-        }
-        mut code: i32 = 0;
-        unsafe {
-            code = SSL_get_error(ssl, ret);
-        }
-        if code == SSL_ERROR_WANT_READ {
-            fill(rbio, fd)?;
-            return 0;
-        }
-        if code == SSL_ERROR_WANT_WRITE {
-            fill(rbio, fd)?;
-            return 0;
-        }
-        fail(ssl, code)
-    }
-
     // A failed TLS call, classified. The verification result decides: it is X509_V_OK for a
     // protocol failure and non-zero for a rejected chain or name.
     fn fail(ssl: u64, code: i32) -> Error {
@@ -617,101 +574,6 @@ struct PlatformState {
             return Error::Closed;
         }
         Error::Protocol(code.u64())
-    }
-
-    fn read_some(state: &PlatformState, fd: u64, buffer: &mut []u8) -> Error!u64 {
-        ssl := state.p0;
-        loop {
-            mut ret: i32 = 0;
-            unsafe {
-                ret = SSL_read(ssl, buffer);
-            }
-            outcome := step(state, fd, ret)?;
-            if outcome == 1 {
-                return ret.u64();
-            }
-        }
-    }
-
-    fn write_some(state: &PlatformState, fd: u64, data: &[u8]) -> Error!u64 {
-        ssl := state.p0;
-        loop {
-            mut ret: i32 = 0;
-            unsafe {
-                ret = SSL_write(ssl, data);
-            }
-            outcome := step(state, fd, ret)?;
-            if outcome == 1 {
-                return ret.u64();
-            }
-        }
-    }
-
-    fn close_notify(state: &PlatformState, fd: u64) -> Error!() {
-        ssl := state.p0;
-        wbio := state.p2;
-        mut ret: i32 = 0;
-        unsafe {
-            ret = SSL_shutdown(ssl);
-        }
-        flush(wbio, fd)?;
-        if ret < 0 {
-            mut code: i32 = 0;
-            unsafe {
-                code = SSL_get_error(ssl, ret);
-            }
-            if code == SSL_ERROR_WANT_READ {
-                return ();
-            }
-            if code == SSL_ERROR_WANT_WRITE {
-                return ();
-            }
-            return fail(ssl, code);
-        }
-        ()
-    }
-
-    // Push everything the output BIO holds onto the socket.
-    fn flush(wbio: u64, fd: u64) -> Error!() {
-        loop {
-            mut pending: i64 = 0;
-            unsafe {
-                pending = BIO_ctrl(wbio, BIO_CTRL_PENDING, 0, CPtr::null());
-            }
-            if pending <= 0 {
-                return ();
-            }
-            mut buf := []u8[0; 4096];
-            mut got: i32 = 0;
-            unsafe {
-                got = BIO_read(wbio, &mut buf);
-            }
-            if got <= 0 {
-                return ();
-            }
-            chunk := head(&buf, got.u64());
-            written := host::write_fd(fd, chunk);
-            if written != chunk.len() {
-                return closed_or_stopped();
-            }
-        }
-    }
-
-    // Read from the socket into the input BIO, waiting (suspending this task) while the peer is not
-    // ready.
-    fn fill(rbio: u64, fd: u64) -> Error!() {
-        chunk := host::read_fd(fd, 16384);
-        if chunk.len() == 0 {
-            return closed_or_stopped();
-        }
-        mut wrote: i32 = 0;
-        unsafe {
-            wrote = BIO_write(rbio, chunk);
-        }
-        if wrote <= 0 {
-            return Error::Protocol(0);
-        }
-        ()
     }
 
     fn version_text(state: &PlatformState) -> []u8 {
@@ -813,56 +675,54 @@ pub fn client(config: &TlsConfig) -> Error!TlsClient {
     TlsClient { ctx: ctx }
 }
 
-// One TLS connection. It owns the socket it was handed and is linear: `close` releases both, and a
-// stream left unclosed is a compile error (E6202) rather than a leaked descriptor and session.
+// One TLS connection over a byte transport `T`. The transport is borrowed, not owned: the caller
+// closes its socket after the session is released, so a socket cannot be closed twice and any
+// `io::Read + io::Write` - a TCP stream or an in-memory pair - carries the handshake and record
+// layer. The stream is linear: `close` sends the close_notify and releases the TLS session, and a
+// stream left unclosed is a compile error (E6202) rather than a leaked session.
 handle TlsSessionToken: Send;
 
-pub $linear struct TlsStream {
+pub $linear struct TlsStream<t, $linear T: io::Read + io::Write> {
     tok: TlsSessionToken,
     state: PlatformState,
-    fd: u64,
+    io: &t mut T,
     sent_close: u64
 }
 
 impl TlsClient {
-    // Connects to `address` (an IPv4 or IPv6 literal; the runtime has no name lookup), starting TLS
-    // for `server_name`, which is what the certificate must name and what SNI carries. A DNS
-    // `server_name` is compared against the certificate's names; an address against its IP entries.
-    pub fn connect(&self, address: string, port: u64, server_name: string) -> Error!TlsStream {
-        addr := match ip::Ip::parse(address.bytes()) {
-            Some(found) => found,
-            None => {
-                return Error::Io(22);
-            },
-        };
-        match socket::connect(&addr, port, 0) {
-            Ok(stream) => self.connect_over(stream, server_name),
-            Err(error) => transport_error(error),
+    // Starts a TLS session over `io`, which the caller keeps; `server_name` is what the certificate
+    // must name and what SNI carries (a DNS name is compared against the certificate's names, an
+    // address against its IP entries).
+    pub fn connect_over<t, $linear T: io::Read + io::Write>(
+        &self,
+        io: &t mut T,
+        server_name: string
+    ) -> Error!TlsStream<t, T> {
+        state := session_new(self.ctx, server_name)?;
+        mut tok: TlsSessionToken;
+        mut st := TlsStream { tok: tok, state: state, io: io, sent_close: 0 };
+        match st.handshake() {
+            Ok(_) => st,
+            Err(error) => {
+                st.abandon();
+                error
+            }
         }
     }
+}
 
-    // The same handshake over a socket the caller already has. The stream takes ownership of it:
-    // the `socket::Stream` value is consumed here, so it cannot be closed twice.
-    pub fn connect_over(&self, stream: socket::Stream, server_name: string) -> Error!TlsStream {
-        fd := stream.into_raw_fd();
-        state := match session_new(self.ctx, server_name, fd) {
-            Ok(made) => made,
-            Err(error) => {
-                host::close(fd);
-                return error;
-            }
-        };
-        match handshake(&state, fd) {
-            Ok(_) => {
-                mut tok: TlsSessionToken;
-                return TlsStream { tok: tok, state: state, fd: fd, sent_close: 0 };
-            },
-            Err(error) => {
-                session_free(&state);
-                host::close(fd);
-                return error;
-            }
-        }
+// Connects to `address` (an IPv4 or IPv6 literal; the runtime has no name lookup) on `port` with no
+// timeout: the socket `TlsClient::connect_over` wraps.
+pub fn dial(address: string, port: u64) -> Error!socket::Stream {
+    addr := match ip::Ip::parse(address.bytes()) {
+        Some(found) => found,
+        None => {
+            return Error::Io(22);
+        },
+    };
+    match socket::connect(&addr, port, 0) {
+        Ok(stream) => stream,
+        Err(error) => transport_error(error),
     }
 }
 
@@ -874,12 +734,7 @@ fn transport_error(error: io::Error) -> Error {
     }
 }
 
-impl TlsStream {
-    // The underlying descriptor, for a `host::` call this module does not wrap.
-    pub fn fd(&self) -> u64 {
-        self.fd
-    }
-
+impl<t, $linear T: io::Read + io::Write> TlsStream<t, T> {
     // The negotiated protocol version, as the library names it ("TLSv1.3").
     pub fn version(&self) -> string {
         version_text(&self.state).to_text_lossy()
@@ -902,18 +757,16 @@ impl TlsStream {
         if buffer.len() == 0 {
             return 0;
         }
-        fd := self.fd;
-        read_some(&self.state, fd, buffer)
+        self.read_some(buffer)
     }
 
     // Every byte until the peer's close_notify; `Error::Closed` for a connection that ended without
     // one.
     pub fn read_all(&mut self) -> Error![]u8 {
-        fd := self.fd;
         mut out := []u8();
         loop {
             mut chunk := []u8[0; 4096];
-            count := read_some(&self.state, fd, &mut chunk)?;
+            count := self.read_some(&mut chunk)?;
             if count == 0 {
                 break;
             }
@@ -929,16 +782,14 @@ impl TlsStream {
         if data.len() == 0 {
             return 0;
         }
-        fd := self.fd;
-        write_some(&self.state, fd, data)
+        self.write_some(data)
     }
 
     // Every byte, looping while the record layer takes a prefix; returns the count.
     pub fn write_all(&mut self, data: &[u8]) -> Error!u64 {
-        fd := self.fd;
         mut offset: u64 = 0;
         while offset < data.len() {
-            part := write_some(&self.state, fd, data[offset..])?;
+            part := self.write_some(data[offset..])?;
             if part == 0 {
                 return Error::Closed;
             }
@@ -948,47 +799,202 @@ impl TlsStream {
     }
 
     // Sends a close_notify and flushes it: the connection is half-closed for writing and the peer's
-    // data may still be read. The socket stays open; `close` releases it.
+    // data may still be read. The transport stays open; `close` releases the TLS session.
     pub fn shutdown(&mut self) -> Error!() {
         if self.sent_close != 0 {
             return ();
         }
-        fd := self.fd;
-        close_notify(&self.state, fd)?;
+        self.close_notify()?;
         self.sent_close = 1;
         ()
     }
 
-    // Sends a close_notify (unless `shutdown` already did), releases the session and closes the
-    // socket, consuming the stream. The answer is the socket's close: a peer that has already gone
-    // does not make the close_notify's failure the caller's.
+    // Sends a close_notify (unless `shutdown` already did) and releases the TLS session, consuming
+    // the stream. The transport is the caller's and is not closed here. A peer that has already
+    // gone does not make the close_notify's failure the caller's.
     pub fn close(self) -> Error!() {
+        mut me := self;
+        if me.sent_close == 0 {
+            me.send_close_quietly();
+        }
+        me.abandon();
+        ()
+    }
+
+    // Releases the SSL state without a close_notify: a session that never completed its handshake
+    // still owes its caller the transport, which is not touched.
+    fn abandon(self) {
         match self {
-            TlsStream { state, fd, sent_close, .. } => {
-                if sent_close == 0 {
-                    send_close_quietly(&state, fd);
-                }
+            TlsStream { state, .. } => {
                 session_free(&state);
-                // close answers the errno itself, 0 when it succeeded.
-                code := host::close(fd);
-                if code != 0 {
-                    return Error::Io(code);
-                }
                 ()
             }
         }
     }
-}
 
-// `close` is the last thing a caller does with a stream and must not fail on a peer that has
-// already gone: the close_notify is attempted and the outcome does not change what is released.
-fn send_close_quietly(state: &PlatformState, fd: u64) {
-    match close_notify(state, fd) {
-        Ok(_) => {
-            return;
-        },
-        Err(_) => {
-            return;
+    fn handshake(&mut self) -> Error!() {
+        ssl := self.state.p0;
+        loop {
+            mut ret: i32 = 0;
+            unsafe {
+                ret = SSL_connect(ssl);
+            }
+            outcome := self.step(ret)?;
+            if outcome == 1 {
+                return ();
+            }
+        }
+    }
+
+    // One step of the state machine: flush what the library produced, and when it wants more
+    // input, read from the transport (which waits for the peer). Returns 0 when the caller should
+    // go again and 1 when the operation completed.
+    fn step(&mut self, ret: i32) -> Error!u64 {
+        ssl := self.state.p0;
+        rbio := self.state.p1;
+        wbio := self.state.p2;
+        self.flush(wbio)?;
+        if ret > 0 {
+            return 1;
+        }
+        mut code: i32 = 0;
+        unsafe {
+            code = SSL_get_error(ssl, ret);
+        }
+        if code == SSL_ERROR_WANT_READ {
+            self.fill(rbio)?;
+            return 0;
+        }
+        if code == SSL_ERROR_WANT_WRITE {
+            self.fill(rbio)?;
+            return 0;
+        }
+        fail(ssl, code)
+    }
+
+    fn read_some(&mut self, buffer: &mut []u8) -> Error!u64 {
+        ssl := self.state.p0;
+        loop {
+            mut ret: i32 = 0;
+            unsafe {
+                ret = SSL_read(ssl, buffer);
+            }
+            outcome := self.step(ret)?;
+            if outcome == 1 {
+                return ret.u64();
+            }
+        }
+    }
+
+    fn write_some(&mut self, data: &[u8]) -> Error!u64 {
+        ssl := self.state.p0;
+        loop {
+            mut ret: i32 = 0;
+            unsafe {
+                ret = SSL_write(ssl, data);
+            }
+            outcome := self.step(ret)?;
+            if outcome == 1 {
+                return ret.u64();
+            }
+        }
+    }
+
+    fn close_notify(&mut self) -> Error!() {
+        ssl := self.state.p0;
+        wbio := self.state.p2;
+        mut ret: i32 = 0;
+        unsafe {
+            ret = SSL_shutdown(ssl);
+        }
+        self.flush(wbio)?;
+        if ret < 0 {
+            mut code: i32 = 0;
+            unsafe {
+                code = SSL_get_error(ssl, ret);
+            }
+            if code == SSL_ERROR_WANT_READ {
+                return ();
+            }
+            if code == SSL_ERROR_WANT_WRITE {
+                return ();
+            }
+            return fail(ssl, code);
+        }
+        ()
+    }
+
+    // Push everything the output BIO holds onto the transport.
+    fn flush(&mut self, wbio: u64) -> Error!() {
+        loop {
+            mut pending: i64 = 0;
+            unsafe {
+                pending = BIO_ctrl(wbio, BIO_CTRL_PENDING, 0, CPtr::null());
+            }
+            if pending <= 0 {
+                return ();
+            }
+            mut buf := []u8[0; 4096];
+            mut got: i32 = 0;
+            unsafe {
+                got = BIO_read(wbio, &mut buf);
+            }
+            if got <= 0 {
+                return ();
+            }
+            chunk := head(&buf, got.u64());
+            match self.write_transport(chunk) {
+                Err(e) => {
+                    return transport_failure(e);
+                }
+                Ok(_) => (),
+            }
+        }
+    }
+
+    // Read from the transport into the input BIO, waiting (suspending this task for a socket)
+    // while the peer is not ready.
+    fn fill(&mut self, rbio: u64) -> Error!() {
+        mut buf := []u8[0; 16384];
+        got := match self.read_transport(&mut buf[..]) {
+            Err(e) => {
+                return transport_failure(e);
+            }
+            Ok(n) => n,
+        };
+        if got == 0 {
+            return Error::Closed;
+        }
+        mut wrote: i32 = 0;
+        unsafe {
+            wrote = BIO_write(rbio, buf[0..got]);
+        }
+        if wrote <= 0 {
+            return Error::Protocol(0);
+        }
+        ()
+    }
+
+    // The transport operations in separate calls: a `loop` body that borrows the transport field
+    // directly is refused at the backedge, while a method call's borrow ends with the call.
+    fn write_transport(&mut self, data: &[u8]) -> io::Error!() {
+        self.io.write_all(data)
+    }
+
+    fn read_transport(&mut self, buffer: &mut [u8]) -> io::Error!u64 {
+        self.io.read(buffer)
+    }
+
+    // `close` is the last thing a caller does with a stream and must not fail on a peer that has
+    // already gone: the close_notify is attempted and the outcome does not change what is released.
+    fn send_close_quietly(&mut self) {
+        match self.close_notify() {
+            Ok(_) => {
+                return;
+            },
+            Err(_) => {
+                return;
+            }
         }
     }
 }
