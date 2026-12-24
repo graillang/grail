@@ -41,7 +41,8 @@ const STALE_PATTERNS = [
   ['old_ref_vec_param', /:\s*&\[\][A-Za-z_]/],
   ['old_fn_add_byval', /\bfn\s+(?:add|sub|mul|div|rem|neg|not)\(\s*self\b/],
   ['old_dot_copy', /\.copy\(\)/],
-  ['old_dot_text', /\.text\(\)/],
+  // S7 removed `.text()` on bytes; `reload::Reader::text()` is a current API (r.text()).
+  ['old_dot_text', /(?<!\br)\.text\(\)/],
 ];
 
 const BARE_ARM = /^\s*([A-Z][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*=>/gm;
