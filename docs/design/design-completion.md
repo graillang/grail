@@ -337,7 +337,7 @@ Usefulness
 - [x] Final straggler sweep over the whole repository, with an empty result recorded. (Active files sweep empty for removed spellings `pub(crate)`, `error!`, `cfn(`, `core::using`, ` with {`, `Fn<no_`, `drop(no_`, `: linear`, `$pure`/`$bounded`, `Fn<keep`, `extern "C" blocking`, `^dyn`/`^Fn`/`^T`; historical `docs/design/`/`docs/migration-0.9.md` notes excluded)
 - [ ] Full project gate on all three targets, and a fresh reseed.
 - [ ] Session 01a29afd reviews independently: reruns the tables, draws the random functions, and attacks the new pattern and prover code. The implementer does not sign off its own work.
-- [ ] Gate 4: a million generated programs with no finding (10/10 additions).
+- [ ] Gate 4: a million generated programs with no finding (10/10 additions). *(In progress: a long runner `tools/gate4.sh` (launched with `systemd-run --user --unit=grail-gate4`) accumulates generated programs through `tools/fuzz-differential.mjs --modes all --batch 16` against the current compiler, 512 per round (256 valid + 256 invalid), writing `total` and `progress.txt` under `.work/gate4/` and stopping at the first failing round with its log kept. Measured ~5.4 programs/s all-mode on this host (round 1: 512 in 94 s), so 1,000,000 is about two days of wall clock — the box stays open until the counter reaches it; every earlier phase sample (Phase 1–9: 10/10, 28/28, 39/39, 520/520, 500/500, 168/168 + 56/56) had no finding.)*
 - [ ] Gate 5: two clean newcomer trials in a row (10/10 additions).
 - [ ] Final report to the owner: what changed, what was struck out and why, and the plan for moving the real apps.
 
