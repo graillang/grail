@@ -326,6 +326,12 @@ total := task_scope(|sc| -> u64 {
 });
 ```
 
+Stopping a server on a signal is designed around polling: the listener is a linear value owned by
+the scope body, so no other task can close it or wake a blocked `accept`. Give `accept` a short
+timeout (`listener.accept(50)`) and treat `io::Error::TimedOut` as "check the stop flag and retry";
+in-flight handlers run in their own spawned tasks and finish normally while the loop drains. A
+`task_scope` cancel would also cancel those handlers, which is why it is not the shutdown tool.
+
 What a spawned task may capture is narrower than a plain closure's captures: an owned value moved
 in (`[move value]`), or a **shared borrow the `task_scope` body itself holds** (`[&flag]` where the
 body borrows `flag`). A task cannot hold a `&mut` borrow, cannot borrow a body-local value, and

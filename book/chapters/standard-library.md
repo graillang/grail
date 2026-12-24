@@ -82,7 +82,8 @@ fine control: `socket::bind`, `listener.accept(timeout_ms)`, `stream.read(&mut b
 `net` is the simpler library layer without timeouts (`net::read`, `net::accept`); `authority::Net`
 is the capability-checked route (`root.sockets().listen(port) -> authority::Error!Listener`
 binds the same IPv4 listener on all interfaces as `socket::bind(0.0.0.0, port, false)` but records
-the authority grant). A server that must shut down gracefully uses `socket::Listener`.
+the authority grant; its `port() -> authority::Error!u64` is a different type from
+`socket::Listener::port() -> u64`). A server that must shut down gracefully uses `socket::Listener`.
 
 `stream.read(&mut buffer, timeout_ms)` reads at most `buffer.len()` bytes and returns the count:
 `0` means the peer closed the connection, and `TimedOut` when nothing arrived within the timeout
@@ -138,6 +139,31 @@ fn main() {
     }
 }
 ```
+
+A whole connection on a `socket::Listener` — accept, read the request, write the reply, close:
+
+```grl
+use socket;
+use ip;
+
+fn serve_one(listener: &socket::Listener) -> io::Error!() {
+    mut stream := listener.accept(5000)?;
+    mut buf := []u8[0; 4096];
+    n := stream.read(&mut buf, 5000)?;
+    if n == 0 {
+        stream.close()?;
+        return Ok(());
+    }
+    _ := stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?;
+    stream.close()
+}
+```
+
+`accept(timeout_ms)` returns `io::Error!Stream` (`TimedOut` when no client arrived in time);
+`stream.read(&mut buf, timeout_ms) -> io::Error!u64` returns the bytes read, `0` at the peer's close;
+`stream.write_all(bytes) -> io::Error!bool` writes every byte; `stream.close() -> io::Error!()`
+consumes the linear handle. (For the authority-granted listener see `docs/authority.md`; its
+`port()` returns `authority::Error!u64`.)
 
 A UDP exchange uses the same address type and timeouts:
 

@@ -52,8 +52,11 @@ resolved path must stay contained inside `dir`, and the parent is unchanged. On 
 `dir.read_only() -> DirRead` and `dir.write_only() -> DirWrite` statically attenuate permission
 without failing.
 
-`net.listen(0)` returns a linear `Listener`; `listener.port() -> Error!u64` reports the chosen
-port (unwrap it with `?` or `.expect(...)`).
+`net.listen(0)` returns a linear `authority::Listener` (a different type from `socket::Listener`:
+its `port() -> Error!u64` returns an error union, while `socket::Listener::port() -> u64` does not;
+the `authority::Listener` has no accept timeout). For a server with timeouts and graceful shutdown
+use `socket::Listener` (`socket::bind`, `accept(timeout_ms)`); use the authority `Listener` when the
+capability grant is what matters.
 `listener.accept()` and `net.connect(address, port)` return a linear `Socket`. Use
 `socket.read(max)` and `socket.write(bytes)`. These operations return error unions. Close
 each handle with `handle.close()`, which consumes it and returns `Error!()`. No operation
