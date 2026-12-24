@@ -262,8 +262,9 @@ match n {
 The expression form releases its temporaries at the end of the arm, exactly as the same expression
 with a semicolon inside the block form does, and the last arm before `}` may omit its comma.
 `return`, `break`, and `continue` are allowed directly as unbraced arm bodies (`None => return 0`,
-`2 => continue`, `4 => break`). Other statements (`while`, `for`, `loop`, `assert`, or an
-assignment) take braces: `_ => while c { ... }` is refused with that reason. A record literal needs
+`2 => continue`, `4 => break`). Other statements (`while`, `for`, `loop`, `assert`, an `if`
+condition, or an assignment) take braces: `_ => while c { ... }` and `Err(e) => if c { n += 1; }`
+are refused with that reason — write `Err(e) => { if c { n += 1; } }`. A record literal needs
 no parentheses in an arm: `_ => Point { x: 1, y: 2 }` is the literal, and
 `_ => { Point { x: 1, y: 2 }; }` is the block that builds and drops it.
 
