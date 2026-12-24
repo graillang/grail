@@ -76,6 +76,20 @@ other family, `Ip` is one address of either (`parse` picks the family by the pre
 
 `socket` is the public TCP/UDP API over both families and takes an `ip::Ip`; `net` is only the
 runtime's internal/advanced IPv4 transport below. A listener is made with
+Which networking API to use: `socket` is the raw descriptor layer (servers that need timeouts and
+fine control: `socket::bind`, `listener.accept(timeout_ms)`, `stream.read(&mut buf, timeout_ms)`);
+`net` is the simpler library layer without timeouts (`net::read`, `net::accept`); `authority::Net`
+is the capability-checked route (`root.sockets().listen(port) -> authority::Error!Listener`
+binds the same IPv4 listener on all interfaces as `socket::bind(0.0.0.0, port, false)` but records
+the authority grant). A server that must shut down gracefully uses `socket::Listener`.
+
+`stream.read(&mut buffer, timeout_ms)` reads at most `buffer.len()` bytes and returns the count:
+`0` means the peer closed the connection, and `TimedOut` when nothing arrived within the timeout
+(data that arrived is returned). `io::Error` is `NotFound`, `PermissionDenied`,
+`AlreadyExists`, `NotADirectory`, `IsADirectory`, `NotEmpty`, `InvalidUtf8(u64)`, `ShortWrite(u64)`,
+`Cancelled`, `TimedOut`, or `Other(u64)` (the errno): a server retries `TimedOut`/`Cancelled` when a
+shutdown flag is not set and treats `Other` as a broken connection.
+
 `socket::bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Listener`; port 0 asks the
 operating system for an unused port, and `listener.port() -> u64` reports the one it picked.
 `bind`'s third argument is the dual-stack switch (`IPV6_V6ONLY`), so a listener on `::` that refuses it

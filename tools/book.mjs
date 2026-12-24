@@ -256,6 +256,12 @@ export function main(args) {
         console.log(`✓ ${example.id}${example.diagnostic ? ' (expected rejection)' : ''}${!grailOnly ? ' + Rust' : ''}`);
       }
     }
+    if (command === 'check') {
+      // The example sources are formatted with `grail fmt`: a file that `grail fmt --check` would
+      // change fails the check, so a bulk edit cannot leave declarations run together.
+      const fmt = Bun.spawnSync([compiler, 'fmt', '--check', ...book.examples.map(e => sourcePath(e.entry))], { cwd: root, stdout: 'pipe', stderr: 'pipe' });
+      if (fmt.exitCode !== 0) throw new Error(`book examples are not formatted (run grail fmt book/examples/*.grl):\n${fmt.stdout.toString()}${fmt.stderr.toString()}`);
+    }
     if (command === 'check') console.log(`${selected.length} Grail examples${!grailOnly ? ` and ${selected.length} Rust comparisons` : ''} verified; stdout, file outputs and intentional rejections match.`);
   } else throw new Error('Usage: bun tools/book.mjs [open|build|check|run EXAMPLE [ARGS...]]');
 }

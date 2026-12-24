@@ -941,6 +941,16 @@ local, although a private callback still has an address that can be passed to C.
 C symbol are an error. The export list governs both the shared object's version script and the
 static archive's global symbols; `tools/test-lib-export.mjs` checks the actual sets with `nm`.
 To change an exported prototype, add `step_v2` rather than editing `step_v1`.
+`grail bindgen HEADER.h -o OUT.grl` maps a pointer parameter to `CPtr` / `CMutPtr` (one address
+word, with the header's parameter names positional as `a0`, `a1`, ... unless the declaration is
+recognised). In Grail code prefer the typed views the language checks for you: `&[u8]` / `&mut [u8]`
+for buffers with a length word, `&T` / `&mut T` or `&[T]` for structs and arrays (pass a struct to a
+`CMutPtr` parameter as `(&mut value).cptr_mut()` inside `unsafe`, a byte slice as `slice.cptr()`),
+and `CPtr` / `CMutPtr` only for genuinely opaque C pointers. A parameter that is a plain `CPtr`
+counts as one address word exactly as the header declares; a `&[u8]` passes as two words (pointer
+then length) in calls (not on callbacks / `extern "C" fn` types, where only the raw pointer is
+allowed).
+
 `grail build --emit-header FILE.grl` prints a C header declaring every `pub extern "C"`
 definition in the program (and `$c struct` typedefs it uses); pass `-o OUT.h` to write it to a file.
 `bun tools/header-sync.mjs [--module-root DIR]... ENTRY.grl EXISTING.h` compares an existing
