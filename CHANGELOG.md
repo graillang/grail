@@ -1,5 +1,8 @@
 ## Unreleased
 
+- `grail bindgen`: exclude system-header pollution (such as `<stdint.h>` macros and `<unistd.h>` declarations), preserve unsigned 64-bit macro constants (`UINT64_MAX`), and treat unexpressible system structs referenced only behind pointers (such as `FILE *`) as opaque handles while still refusing by-value use.
+- `grail check --report effects FILE` (without `:FUNCTION`): report all owned declared-effect functions in addition to `pub` declarations.
+
 - **Phase 8: C string pointers keep their borrow (memory safety).** A `CStr` bound to a new variable (`p := bytes.cstr()`) lost its loan, so the bytes could be changed, moved or dropped while C still held the pointer. That is now `error[E0008]`, as it already was for `cptr()`.
 - **Phase 8: fixed arrays have every slice method.** `[N]T` values, fields, references and temporaries answer the library methods of `[T]` (`sort`, `iter`, `max`, `windows`, `to_vec`, `join`, ...), where only `len`, `swap`, `reverse` and `contains` worked before. `sort`, `sort_by`, `sort_by_key`, `is_sorted`, `min_index`, `max_index`, `binary_search`, `min_by_key` and `max_by_key` moved from vectors to slices, so `&mut [T]` sorts too. `&mut self` methods of `[u8]` can be called on a byte vector directly. The new composition table `t15_slice_receivers_x_methods` checks 504 combinations.
 - **Phase 8: `$test fn name() { .. }` in any source file (S20).** `grail test` finds the tests under `src/` and `tests/`, builds a package's module tests as one program, and reports each as `FILE::NAME`. A test that stops the program is one failure; the tests after it still run. Sixty small tests build and run in about a third of a second.

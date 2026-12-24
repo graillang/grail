@@ -143,7 +143,8 @@ if (existsSync(zlibHeader)) {
   ok(/pub \$c struct z_stream \{/.test(text), 'z_stream is a C-layout record');
   ok(/pub extern "C" fn crc32\(a0: u64, a1: CPtr, a2: u32\) -> u64;/.test(text), 'crc32 is typed as zlib declares it');
   ok(/pub extern "C" fn inflateInit_\(a0: CMutPtr, a1: CStr, a2: i32\) -> i32;/.test(text), 'a `const char *` parameter is CStr');
-  ok((text.match(/^pub extern "C" fn /gm) ?? []).length > 100, 'a real header yields its whole function surface');
+  ok((text.match(/^pub extern "C" fn /gm) ?? []).length >= 80, 'a real header yields its whole function surface');
+  ok(!/^pub extern "C" fn (fork|getpid|read|write)\(/m.test(text), 'system headers included by <zlib.h> do not pollute the binding');
   cc(join(root, 'tests/bindgen/zlib_shim.c'), join(zlibDirectory, 'shim.o'));
   copyFileSync(join(root, 'tests/bindgen/zlib_test.grl'), join(zlibDirectory, 'zlib_test.grl'));
   const zlibProgram = compileProgram(compiler, [join(zlibDirectory, 'zlib_test.grl'), zlibBinding], zlibDirectory,
@@ -256,5 +257,37 @@ for (const decl of ['int x(int) __attribute__((ms_abi));', 'typedef int (__attri
 writeFileSync(api, 'int ok(int);\n');
 const failed = bindgen([api, '--print', '--cc', '/bin/false']);
 ok(failed.status === 1 && !failed.stdout.includes('pub extern'), 'no output if verification fails');
+
+// ---- 4. system headers: <stdint.h> noise excluded, UINT64_MAX stays u64, <stdio.h> FILE* stays opaque ----
+{
+  const sysDir = join(work, 'sysheaders');
+  mkdirSync(sysDir, { recursive: true });
+  const h = join(sysDir, 'api.h');
+  const out = join(sysDir, 'api.grl');
+  writeFileSync(h, [
+    '#include <stdint.h>',
+    '#include <stdio.h>',
+    '#include <time.h>',
+    '#define MY_LIMIT UINT64_MAX',
+    '#define MY_DEC 18446744073709551615',
+    '#define MY_NEG (-5)',
+    'uint64_t my_add(uint64_t a, uint64_t b);',
+    'void my_log(struct timespec *t, FILE *f);',
+    'struct my_box { struct tm at; int n; };',
+  ].join('\n') + '\n');
+  const res = bindgen([h, '-o', out, '--strict']);
+  ok(res.status === 0, `system-header api.h failed: ${res.stdout}${res.stderr}`);
+  const t = readFileSync(out, 'utf8');
+  ok(t.includes('pub const MY_LIMIT: u64 = 18446744073709551615;'), 'UINT64_MAX must keep unsigned u64');
+  ok(t.includes('pub const MY_DEC: u64 = 18446744073709551615;'), 'decimal > INT64_MAX must keep unsigned u64');
+  ok(t.includes('pub const MY_NEG: i64 = -5;'), 'negative macro stays i64');
+  ok(!t.includes('INT8_MIN') && !t.includes('UINT_FAST8_MAX'), '<stdint.h> macros must not pollute output');
+  ok(t.includes('pub $c struct timespec') && t.includes('pub $c struct tm') && t.includes('pub $c struct my_box'), 'referenced system structs emitted');
+  ok(/pub handle .*FILE/.test(t), 'unexpressible system struct used by pointer becomes opaque handle');
+  const badH = join(sysDir, 'bad_file.h');
+  writeFileSync(badH, '#include <stdio.h>\nstruct bad_box { FILE f; };\n');
+  const badRes = bindgen([badH, '-o', join(sysDir, 'bad_file.grl')]);
+  ok(badRes.status === 1 && /bit-field/.test(badRes.stdout + badRes.stderr), 'unexpressible system struct used by value must still be refused');
+}
 
 console.log(`bindgen: ${checks} checks passed`);

@@ -287,7 +287,9 @@ struct Rec {
     align: u64,
     anonymous: u64,
     packed: u64,
-    align_override: u64
+    align_override: u64,
+    file: u64,
+    bad_diag: []u8
 }
 struct Node {
     kind: u64,
@@ -305,7 +307,8 @@ struct TD {
 struct Tag {
     name: []u8,
     kind: u64,
-    ty: u64
+    ty: u64,
+    file: u64
 }
 struct Ctx {
     // options
@@ -320,6 +323,11 @@ struct Ctx {
     notes: []u8,
     // preprocessor
     files: [][]u8,
+    // files (indices into `files`) that belong to the C library or the compiler, not to the library
+    // being bound: their names are written only when a binding uses them
+    foreign: []u64,
+    // how many of `sysincs` the command line gave
+    own_sysincs: u64,
     toks: []RTok,
     macros: []Macro,
     seen: [][]u8,
@@ -344,6 +352,8 @@ struct Ctx {
     bad: u64,
     lenient: u64,
     macro_ok: u64,
+    // the width of the macro constant's value when it is an unsigned one: 32, 64, or 0 when signed
+    macro_unsigned: u64,
     variadic: u64,
     libs: [][]u8,
     fns: []CFnDecl,
@@ -361,6 +371,7 @@ struct Ctx {
     attr_align: u64
 }
 struct Const {
+    file: u64,
     name: []u8,
     value: i64
 }
@@ -394,6 +405,8 @@ fn bg_new_ctx() -> Ctx {
         diag: empty_diag,
         notes: empty_notes,
         files: [][]u8(),
+        foreign: []u64(),
+        own_sysincs: 0,
         toks: []RTok(),
         macros: macros,
         seen: [][]u8(),
@@ -414,6 +427,7 @@ fn bg_new_ctx() -> Ctx {
         bad: 0,
         lenient: 0,
         macro_ok: 0,
+        macro_unsigned: 0,
         variadic: 0,
         libs: [][]u8(),
         fns: []CFnDecl(),
@@ -449,6 +463,9 @@ fn bg_refuse(c: &mut Ctx, file: u64, line: u64, what: &[u8]) {
 }
 // A construct Grail cannot hold at all: reported and skipped, or refused under `--strict`.
 fn bg_skip(c: &mut Ctx, file: u64, line: u64, what: &[u8]) {
+    if bg_is_foreign(&mut c, file) {
+        return;
+    }
     if c.strict != 0 {
         bg_refuse(&mut c, file, line, bg_cat("not representable in Grail: ", what));
         return;
@@ -754,6 +771,7 @@ fn pp_include(c: &mut Ctx, text: &[u8], from: u64, file: u64, line: u64, depth: 
     if (i < text.len()) && (text[i].u64() == 60) {
         angled = 1;
     }
+    mut system := false;
     mut found := []u8();
     if angled == 0 {
         dir := bg_dirname(bg_file_name(&mut c, file));
@@ -776,6 +794,7 @@ fn pp_include(c: &mut Ctx, text: &[u8], from: u64, file: u64, line: u64, depth: 
             candidate := bg_join(c.sysincs[k], target);
             if host::exists(candidate) != 0 {
                 found = candidate;
+                system = k >= c.own_sysincs;
                 break;
             }
         }
@@ -786,6 +805,10 @@ fn pp_include(c: &mut Ctx, text: &[u8], from: u64, file: u64, line: u64, depth: 
     }
     if bg_include_seen(&mut c, found) {
         return;
+    }
+    if bg_is_foreign(&mut c, file) || (system && bg_outside_library(&mut c, found)) {
+        id := bg_file_id(&mut c, found);
+        c.foreign.push(id);
     }
     pp_file(&mut c, found, depth);
     return;
@@ -2654,6 +2677,115 @@ fn bg_new_node(c: &mut Ctx, kind: u64, inner: u64, name: &[u8], params: []u64, v
     });
     return c.nodes.len() - 1;
 }
+// The file of the token being parsed.
+fn ex_file(c: &mut Ctx) -> u64 {
+    if c.pos < c.toks.len() {
+        return c.toks[c.pos].file;
+    }
+    return 0;
+}
+fn bg_is_foreign(c: &mut Ctx, file: u64) -> bool {
+    for i in c.foreign.len() {
+        if c.foreign[i] == file {
+            return true;
+        }
+    }
+    return false;
+}
+// Whether the file `found`, included as `<...>` from a default system directory, is outside the library
+// the root header belongs to. A library's own headers sit beside its root header (`SDL3/SDL.h`
+// includes `<SDL3/SDL_video.h>`); a root directly in /usr/include says nothing about its neighbours.
+fn bg_outside_library(c: &mut Ctx, found: &[u8]) -> bool {
+    home := bg_dirname(c.files[0]);
+    for i in c.sysincs.len() {
+        if bg_eq(c.sysincs[i], home) {
+            return true;
+        }
+    }
+    mut under := home.clone();
+    under.push(47);
+    if found.len() <= under.len() {
+        return true;
+    }
+    for i in under.len() {
+        if found[i] != under[i] {
+            return true;
+        }
+    }
+    return false;
+}
+// The records a kept function or record mentions, marked in `used` (1 = pointer only, 2 = by value).
+fn bg_use_type(c: &mut Ctx, ty: u64, by_val: u64, seen: &mut []u64, used: &mut []u64) {
+    bit := if by_val != 0 { 2 } else { 1 };
+    if (seen[ty] & bit) != 0 {
+        return;
+    }
+    seen[ty] = seen[ty] | bit;
+    kind := c.types[ty].kind;
+    if kind == 3 {
+        r := c.types[ty].rec;
+        if by_val != 0 {
+            used[r] = 2;
+            if c.recs[r].bad_diag.len() != 0 {
+                c.failed = 1;
+                bg_put(&mut c.diag, c.recs[r].bad_diag);
+                return;
+            }
+        } else if used[r] == 0 {
+            used[r] = 1;
+        }
+        if c.recs[r].complete != 0 {
+            for i in c.recs[r].fields.len() {
+                inner := c.recs[r].fields[i].ty;
+                bg_use_type(&mut c, inner, 1, &mut seen, &mut used);
+            }
+        }
+    } else if kind == 5 {
+        inner := c.types[ty].elem;
+        bg_use_type(&mut c, inner, 0, &mut seen, &mut used);
+    } else if kind == 7 {
+        inner := c.types[ty].elem;
+        bg_use_type(&mut c, inner, 1, &mut seen, &mut used);
+    } else if kind == 6 {
+        ret := c.types[ty].ret;
+        bg_use_type(&mut c, ret, 1, &mut seen, &mut used);
+        for i in c.types[ty].params.len() {
+            inner := c.types[ty].params[i];
+            bg_use_type(&mut c, inner, 1, &mut seen, &mut used);
+        }
+    }
+}
+// Drops the functions of foreign files and returns which records to write.
+fn bg_select(c: &mut Ctx) -> []u64 {
+    mut used := []u64();
+    mut seen := []u64();
+    for _ in c.recs.len() {
+        used.push(0);
+    }
+    for _ in c.types.len() {
+        seen.push(0);
+    }
+    fns := types::replace(&mut c.fns, []CFnDecl());
+    for f in fns {
+        if bg_is_foreign(&mut c, f.file) {
+            continue;
+        }
+        bg_use_type(&mut c, f.ty, 1, &mut seen, &mut used);
+        c.fns.push(f);
+    }
+    for r in c.recs.len() {
+        file := c.recs[r].file;
+        if bg_is_foreign(&mut c, file) {
+            continue;
+        }
+        used[r] = 2;
+        for i in c.recs[r].fields.len() {
+            inner := c.recs[r].fields[i].ty;
+            bg_use_type(&mut c, inner, 1, &mut seen, &mut used);
+        }
+    }
+    return used;
+}
 fn bg_new_rec(c: &mut Ctx, tag: &[u8], unioned: u64) -> u64 {
     c.recs.push(Rec {
         name: []u8(),
@@ -2665,7 +2797,9 @@ fn bg_new_rec(c: &mut Ctx, tag: &[u8], unioned: u64) -> u64 {
         align: 1,
         anonymous: 0,
         packed: 0,
-        align_override: 0
+        align_override: 0,
+        file: ex_file(&mut c),
+        bad_diag: []u8()
     });
     return c.recs.len() - 1;
 }
@@ -3055,7 +3189,7 @@ fn bg_record_spec(c: &mut Ctx, unioned: u64) -> u64 {
             // A tagged struct is emitted under its tag even when no typedef names it.
             c.recs[rec].name = tag.clone();
             ty := bg_t_record(&mut c, rec);
-            c.tags.push(Tag { name: tag.clone(), kind: 0, ty: ty });
+            c.tags.push(Tag { name: tag.clone(), kind: 0, ty: ty, file: ex_file(&mut c) });
         }
     }
     if p_is(&mut c, "{") {
@@ -3063,18 +3197,49 @@ fn bg_record_spec(c: &mut Ctx, unioned: u64) -> u64 {
             bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "struct is defined twice");
         }
         c.recs[rec].unioned = unioned;
-        bg_members(&mut c, rec);
-        bg_skip_attrs(&mut c);
-        if c.attr_packed != 0 { rec_packed = 1; c.attr_packed = 0; }
-        if c.attr_align > rec_align { rec_align = c.attr_align; }
-        c.attr_align = 0;
-        if (rec_packed != 0) && (rec_align != 0) {
-            bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "a struct cannot have both packed and aligned attributes in a Grail $c struct");
+        rec_file := c.recs[rec].file;
+        foreign_rec := bg_is_foreign(&mut c, rec_file) || bg_is_foreign(&mut c, cur_file(&mut c));
+        if foreign_rec {
+            saved_failed := c.failed;
+            saved_diag := c.diag.clone();
+            c.failed = 0;
+            c.diag = []u8();
+            bg_members(&mut c, rec);
+            bg_skip_attrs(&mut c);
+            if c.attr_packed != 0 { rec_packed = 1; c.attr_packed = 0; }
+            if c.attr_align > rec_align { rec_align = c.attr_align; }
+            c.attr_align = 0;
+            if (rec_packed != 0) && (rec_align != 0) {
+                bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "a struct cannot have both packed and aligned attributes in a Grail $c struct");
+            }
+            if c.failed != 0 {
+                c.recs[rec].bad_diag = c.diag.clone();
+                c.recs[rec].fields = []Field();
+                c.recs[rec].complete = 0;
+                c.failed = saved_failed;
+                c.diag = saved_diag;
+            } else {
+                c.failed = saved_failed;
+                c.diag = saved_diag;
+                c.recs[rec].packed = rec_packed;
+                c.recs[rec].align_override = rec_align;
+                bg_layout(&mut c, rec);
+                c.recs[rec].complete = 1;
+            }
+        } else {
+            bg_members(&mut c, rec);
+            bg_skip_attrs(&mut c);
+            if c.attr_packed != 0 { rec_packed = 1; c.attr_packed = 0; }
+            if c.attr_align > rec_align { rec_align = c.attr_align; }
+            c.attr_align = 0;
+            if (rec_packed != 0) && (rec_align != 0) {
+                bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "a struct cannot have both packed and aligned attributes in a Grail $c struct");
+            }
+            c.recs[rec].packed = rec_packed;
+            c.recs[rec].align_override = rec_align;
+            bg_layout(&mut c, rec);
+            c.recs[rec].complete = 1;
         }
-        c.recs[rec].packed = rec_packed;
-        c.recs[rec].align_override = rec_align;
-        bg_layout(&mut c, rec);
-        c.recs[rec].complete = 1;
         if tag.len() != 0 {
             c.recs[rec].tag = tag.clone();
         }
@@ -3136,7 +3301,7 @@ fn bg_enum_spec(c: &mut Ctx) -> u64 {
             if next < widest_neg {
                 widest_neg = next;
             }
-            c.consts.push(Const { name: name, value: next });
+            c.consts.push(Const { file: ex_file(&mut c), name: name, value: next });
             next = next + 1;
             bg_skip_attrs(&mut c);
             if p_is(&mut c, ",") {
@@ -3170,7 +3335,7 @@ fn bg_enum_spec(c: &mut Ctx) -> u64 {
         c.types[ty].signed = 0;
     }
     if tag.len() != 0 {
-        c.tags.push(Tag { name: tag.clone(), kind: 1, ty: ty });
+        c.tags.push(Tag { name: tag.clone(), kind: 1, ty: ty, file: ex_file(&mut c) });
     }
     return ty;
 }
@@ -3540,9 +3705,9 @@ fn bg_emit_const(c: &mut Ctx, name: &[u8], value: i64, kind: &[u8]) {
     bg_put(&mut c.out, ";\n");
     return;
 }
-fn bg_emit_records(c: &mut Ctx) {
+fn bg_emit_records(c: &mut Ctx, used: &[u64]) {
     for r in c.recs.len() {
-        if c.recs[r].complete == 0 {
+        if (used[r] != 0) && (c.recs[r].complete == 0) {
             if c.recs[r].name.len() == 0 {
                 continue;
             }
@@ -3554,7 +3719,7 @@ fn bg_emit_records(c: &mut Ctx) {
         }
     }
     for r in c.recs.len() {
-        if c.recs[r].complete == 0 {
+        if (used[r] == 0) || (c.recs[r].complete == 0) {
             continue;
         }
         if c.recs[r].name.len() == 0 {
@@ -3751,14 +3916,31 @@ fn bg_parse_all(c: &mut Ctx) {
         before := c.pos;
         file := cur_file(&mut c);
         line := cur_line(&mut c);
+        foreign_decl := bg_is_foreign(&mut c, file);
         c.skip_decl = 0;
         base := bg_declspecs(&mut c);
+        if foreign_decl && (c.failed != 0) {
+            c.failed = 0;
+            c.diag = []u8();
+            p_skip_statement(&mut c);
+            if c.pos <= before {
+                c.pos = before + 1;
+            }
+            continue;
+        }
         if (base == 0) && (c.skip_decl != 0) {
             c.skip_decl = 0;
             p_skip_statement(&mut c);
             continue;
         }
         if base == 0 {
+            if foreign_decl {
+                p_skip_statement(&mut c);
+                if c.pos <= before {
+                    c.pos = before + 1;
+                }
+                continue;
+            }
             if c.failed == 0 {
                 mut msg := "declaration this importer does not understand, starting at `".bytes().to_vec();
                 msg = bg_cat(msg, p_text(&mut c));
@@ -3815,8 +3997,22 @@ fn bg_parse_all(c: &mut Ctx) {
             // A function definition ends with `}`; there is no trailing `;` to require.
             continue;
         }
+        if foreign_decl && (c.failed != 0) {
+            c.failed = 0;
+            c.diag = []u8();
+            p_skip_statement(&mut c);
+            if c.pos <= before {
+                c.pos = before + 1;
+            }
+            continue;
+        }
         if p_is(&mut c, ";") {
             c.pos += 1;
+        } else if foreign_decl {
+            p_skip_statement(&mut c);
+            if c.pos <= before {
+                c.pos = before + 1;
+            }
         } else {
             bg_refuse(&mut c, cur_file(&mut c), cur_line(&mut c), "expected `;` after a declaration");
             p_skip_statement(&mut c);
@@ -3826,6 +4022,56 @@ fn bg_parse_all(c: &mut Ctx) {
 }
 // A macro that is an integer constant: expanded and evaluated in isolation, so a header's flag
 // values (`Z_BEST_COMPRESSION`, `O_NONBLOCK`) become `pub const` in the binding.
+// 32 or 64 when a number token has an unsigned C type: a `u` suffix, or a value past `INT64_MAX`.
+fn bg_unsigned_width(text: &[u8]) -> u64 {
+    if (text.len() == 0) || (text[0] < 48) || (text[0] > 57) {
+        return 0;
+    }
+    mut unsigned := false;
+    mut long := false;
+    for i in text.len() {
+        unsigned = unsigned || (text[i] == 117) || (text[i] == 85);
+        long = long || (text[i] == 108) || (text[i] == 76);
+    }
+    mut digits := 0;
+    hex := (text.len() > 2) && ((text[1] == 120) || (text[1] == 88));
+    if hex {
+        mut i := 2;
+        while (i < text.len()) && (text[i] == 48) {
+            i += 1;
+        }
+        while (i < text.len()) && (bg_digit_value(text[i].u64()) < 16) {
+            digits += 1;
+            i += 1;
+        }
+        if (digits == 16) && (bg_digit_value(text[i - 16].u64()) > 7) {
+            return 64;
+        }
+    } else {
+        mut i := 0;
+        while (i < text.len()) && (text[i] == 48) {
+            i += 1;
+        }
+        mut val: u64 = 0;
+        mut over := false;
+        while (i < text.len()) && (text[i] >= 48) && (text[i] <= 57) {
+            d := (text[i] - 48).u64();
+            if val > 922337203685477580 || ((val == 922337203685477580) && (d > 7)) {
+                over = true;
+            } else {
+                val = val * 10 + d;
+            }
+            i += 1;
+        }
+        if over {
+            return 64;
+        }
+    }
+    if !unsigned {
+        return 0;
+    }
+    return if long || (digits > 8) { 64 } else { 32 };
+}
 fn bg_macro_constant(c: &mut Ctx, m: u64) -> i64 {
     if c.macros[m].func != 0 || c.macros[m].body.len() == 0 {
         c.bad = 1;
@@ -3858,6 +4104,10 @@ fn bg_macro_constant(c: &mut Ctx, m: u64) -> i64 {
         if c.toks[i].kind == 0 {
             good = 0;
         }
+        width := bg_unsigned_width(&c.toks[i].text);
+        if width > c.macro_unsigned {
+            c.macro_unsigned = width;
+        }
     }
     if c.failed != saved_failed {
         good = 0;
@@ -3873,7 +4123,7 @@ fn bg_macro_constant(c: &mut Ctx, m: u64) -> i64 {
     c.macro_ok = 1;
     return value;
 }
-fn bg_emit_all(c: &mut Ctx, header: &[u8]) {
+fn bg_emit_all(c: &mut Ctx, header: &[u8], used: &[u64]) {
     bg_put(&mut c.out, "module ");
     bg_put(&mut c.out, bg_safe(c.module));
     bg_put(&mut c.out, ";\n\n// Generated by `grail bindgen` from ");
@@ -3885,10 +4135,14 @@ fn bg_emit_all(c: &mut Ctx, header: &[u8]) {
     bg_put(&mut c.out, "// pointer is `extern \"C\" fn`. A struct passed by pointer is a CPtr or the $c struct itself.\n");
     bg_put(&mut c.out, "// Function-like macros and file-scope variables are not bindings (Grail has no\n");
     bg_put(&mut c.out, "// macros and no extern globals); run with --strict to refuse them instead.\n\n");
-    bg_emit_records(&mut c);
+    bg_emit_records(&mut c, used);
     if c.consts.len() != 0 {
         bg_put(&mut c.out, "\n");
         for i in c.consts.len() {
+            file := c.consts[i].file;
+            if bg_is_foreign(&mut c, file) {
+                continue;
+            }
             name := c.consts[i].name.clone();
             mut dup := 0;
             for j in c.const_names.len() {
@@ -3910,10 +4164,12 @@ fn bg_emit_all(c: &mut Ctx, header: &[u8]) {
     }
     mut macro_names := 0;
     for m in c.macros.len() {
-        if c.macros[m].builtin != 0 {
+        file := c.macros[m].file;
+        if (c.macros[m].builtin != 0) || bg_is_foreign(&mut c, file) {
             continue;
         }
         c.macro_ok = 0;
+        c.macro_unsigned = 0;
         value := bg_macro_constant(&mut c, m);
         if c.macro_ok == 0 {
             continue;
@@ -3932,7 +4188,16 @@ fn bg_emit_all(c: &mut Ctx, header: &[u8]) {
         if macro_names != 0 {
             // the blank line is written once, below
         }
-        bg_emit_const(&mut c, name, value, "i64");
+        if (value < 0) && (c.macro_unsigned != 0) {
+            bits := if c.macro_unsigned == 64 { value.wrap_u64() } else { value.wrap_u64() & 4294967295 };
+            bg_put(&mut c.out, "pub const ");
+            bg_put(&mut c.out, bg_safe(name));
+            bg_put(&mut c.out, ": u64 = ");
+            bg_put(&mut c.out, bg_dec(bits));
+            bg_put(&mut c.out, ";\n");
+        } else {
+            bg_emit_const(&mut c, name, value, "i64");
+        }
         macro_names += 1;
     }
     if c.fns.len() != 0 {
@@ -4089,7 +4354,7 @@ fn bg_compatible(c: &mut Ctx, expr: &[u8], ty: u64) {
     bg_put(&mut text, ")");
     bg_assert(&mut c, text, 1);
 }
-fn bg_checks(c: &mut Ctx) {
+fn bg_checks(c: &mut Ctx, used: &[u64]) {
     mut seen := []u64();
     for _ in c.types.len() {
         seen.push(0);
@@ -4097,6 +4362,10 @@ fn bg_checks(c: &mut Ctx) {
     bg_assert(&mut c, "sizeof(void *)", 8);
     bg_assert(&mut c, "sizeof(long)", 8 - 4 * c.model);
     for i in c.consts.len() {
+        file := c.consts[i].file;
+        if bg_is_foreign(&mut c, file) {
+            continue;
+        }
         bg_put(&mut c.proof, "_Static_assert((");
         bg_put(&mut c.proof, c.consts[i].name);
         bg_put(&mut c.proof, ") == ");
@@ -4104,6 +4373,10 @@ fn bg_checks(c: &mut Ctx) {
         bg_put(&mut c.proof, ", \"enumerator value\");\n");
     }
     for i in c.tags.len() {
+        tfile := c.tags[i].file;
+        if bg_is_foreign(&mut c, tfile) {
+            continue;
+        }
         if c.tags[i].kind == 1 {
             ty := c.tags[i].ty;
             name := bg_cat("enum ", c.tags[i].name);
@@ -4114,7 +4387,7 @@ fn bg_checks(c: &mut Ctx) {
         }
     }
     for r in c.recs.len() {
-        if c.recs[r].complete == 0 || c.recs[r].name.len() == 0 {
+        if (used[r] == 0) || c.recs[r].complete == 0 || c.recs[r].name.len() == 0 {
             continue;
         }
         name := bg_c_record(&mut c, r);
@@ -4477,6 +4750,7 @@ pub fn run(args: &[[]u8]) -> u64 {
     command.push("-include".bytes().to_vec());
     command.push(header.clone());
     // The default system include directories, searched after -I/-isystem, as a C compiler does.
+    c.own_sysincs = c.sysincs.len();
     bg_push_paths(&mut c.sysincs, "/usr/local/include");
     bg_push_paths(&mut c.sysincs, "/usr/include/x86_64-linux-gnu");
     bg_push_paths(&mut c.sysincs, "/usr/include");
@@ -4539,8 +4813,16 @@ pub fn run(args: &[[]u8]) -> u64 {
         return 1;
     }
     c.module = module_name.clone();
-    bg_emit_all(&mut c, header);
-    bg_checks(&mut c);
+    used := bg_select(&mut c);
+    if c.failed != 0 {
+        host::print(c.diag);
+        if c.notes.len() != 0 {
+            host::print(c.notes);
+        }
+        return 1;
+    }
+    bg_emit_all(&mut c, header, &used);
+    bg_checks(&mut c, &used);
     if contracts.len() != 0 && c.failed == 0 {
         bg_contracts(&mut c, contracts);
     }

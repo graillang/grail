@@ -946,6 +946,15 @@ fn main() {
   const broken = check(['--report', 'effects', 'api.grl']);
   assert.equal(broken.status, 1, `D7: the $no_alloc promise must break when the callee allocates\n${broken.stdout}${broken.stderr}`);
   assert.match(broken.stdout + broken.stderr, /`\$no_alloc` function `total` performs a heap allocation: it calls total -> helper -> rt_new/, broken.stdout + broken.stderr);
+  // Gate 5: `--report effects FILE` without `:FUNCTION` must report private declared-effect functions too.
+  {
+    const prog = join(dir, 'prog_fx.grl');
+    writeFileSync(prog, '$no_alloc fn helper(x: u64) -> u64 { x + 1 }\nfn main() { _ := helper(1); }\n');
+    const rep = cli(['check', '--no-cache', '--report', 'effects', prog]);
+    assert.equal(rep.status, 0, `Gate 5: --report effects on single file must succeed\n${rep.stdout}${rep.stderr}`);
+    assert.ok(!rep.stdout.includes('no declared effects on the selected functions'), rep.stdout);
+    assert.match(rep.stdout, /helper: computed alloc 0 .* promises no_alloc/, rep.stdout);
+  }
   // Building the program from source after the edit also refuses the promise.
   const rebuilt = cli(['build', '--module-root', '.', '-o', 'target/prog', 'main.grl']);
   assert.equal(rebuilt.status, 1, 'D7: the rebuild must refuse the broken promise');

@@ -405,6 +405,7 @@ also annotate private helpers. Each effect is separate: `$no_alloc` does not pro
   `{root, effect, declared, status, path, callers}`. An interface row with no local
   body is reported by its published facts and status (`unknown`, `template`, `assumed`,
   `interface-method`) rather than omitted.
+- On a program with no `pub` API (or declared-effect functions in `main`), `grail check --report effects FILE` includes all owned declared-effect functions automatically.
 - Narrow it with `grail check --report effects:api::downstream` (also accepts a private
   declaration or an emitted instance such as `'effects:api::relay<u64>'`). Bare names use
   the entry module. For a library, use `--no-entry` and qualify the selector.

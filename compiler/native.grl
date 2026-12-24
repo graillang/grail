@@ -55974,11 +55974,8 @@ fn fx_report_node(c: &mut C, f: u64, k: u64) -> []u8 {
 }
 // Whether a declaration is published in the root boundary: a public function of the root package
 // (a project) or of any non-standard-library module (a standalone file), never a generated helper.
-fn fx_published(c: &mut C, f: u64) -> bool {
+fn fx_owned_module(c: &mut C, f: u64) -> bool {
     if f >= c.funcs.len() {
-        return false;
-    }
-    if c.funcs[f].public == 0 {
         return false;
     }
     if c.funcs[f].raw != 0 {
@@ -55998,6 +55995,21 @@ fn fx_published(c: &mut C, f: u64) -> bool {
         return false;
     }
     return true;
+}
+fn fx_published(c: &mut C, f: u64) -> bool {
+    if f >= c.funcs.len() || (c.funcs[f].public == 0) {
+        return false;
+    }
+    return fx_owned_module(&mut c, f);
+}
+fn fx_owned_declared(c: &mut C, f: u64) -> bool {
+    if !fx_owned_module(&mut c, f) {
+        return false;
+    }
+    return fx_claims_caps(c.funcs[f].no_alloc, c.funcs[f].no_panic, c.funcs[f].no_block, c.funcs[f].deterministic) != 0;
+}
+fn fx_is_entry_declared(c: &mut C, f: u64) -> bool {
+    return fx_owned_declared(&mut c, f) && same(c.funcs[f].home, "main");
 }
 // The witness shown for a computed fact: a source-level name when this run emitted the callee, else
 // the linker symbol as recorded.
@@ -56222,6 +56234,15 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
     mut row := []u64[0; source.len() * bits.len()];
     mut paths := [][]u8();
     mut count := []u64();
+    mut any_pub_decl := false;
+    if sel.len() == 0 {
+        for f0 in c.funcs.len() {
+            if fx_published(&mut c, f0) {
+                any_pub_decl = true;
+                break;
+            }
+        }
+    }
     for root in source.len() {
         if (source[root] == 0) || ((sel.len() != 0) && (selected_decl != source[root])) { continue; }
         if (sel.len() != 0) && (c.funcs[source[root] - 1].types != 0) && (root + 1 != selected) { continue; }
@@ -56229,9 +56250,8 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
         if claims == 0 { continue; }
         f := source[root] - 1;
         if sel.len() == 0 {
-            if (c.funcs[f].public != 1) || ends_with(c.fx_syms[root], ".proved") { continue; }
-            owner := find_mod_crate(&c, c.funcs[f].home);
-            if same(owner, ".std") || ((c.package_root.len() != 0) && !same(owner, c.package_root)) { continue; }
+            if ends_with(c.fx_syms[root], ".proved") || !fx_owned_module(&mut c, f) { continue; }
+            if (c.funcs[f].public != 1) && !same(c.funcs[f].home, "main") && any_pub_decl { continue; }
         }
         roots += 1;
         home := fx_boundary(&c, f);
@@ -56310,7 +56330,7 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
     for f in c.funcs.len() {
         if sel.len() != 0 {
             if f + 1 != selected_decl { continue; }
-        } else if !fx_published(&mut c, f) {
+        } else if !fx_published(&mut c, f) && !fx_is_entry_declared(&mut c, f) && (any_pub_decl || !fx_owned_declared(&mut c, f)) {
             continue;
         }
         if published == 0 {
