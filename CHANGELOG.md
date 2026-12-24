@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Phase 8 (`io::Read` / `io::Write` and `authority` fakes, B1.4 progress):** `lib/io.grl` defines `io::Read` (`read(&mut self, &mut [u8]) -> Error!u64`) and `io::Write` (`write(&mut self, &[u8]) -> Error!u64`, `write_all -> Error!()`), preserving `Cancelled` / `TimedOut`; `fs::File` implements both. `authority::MemFs` (in-memory `write_file`/`read_file`/`exists`/`remove_file`), `authority::Clock::fixed(ms)` (+ `now_ms`), and `authority::Rand::seeded(seed)` (+ `next_u64`) provide deterministic test fakes without changing existing signatures.
+- **Phase 8 (`property::Verdict` / `property::check`, B1.5):** `lib/property.grl` adds `Verdict` (`Proved`, `Bounded`, `Sampled`, `Violated`, `Unknown`), `CheckResult` (`passed()`, `witness()`, `replay_token()`), `check(trials, seed, prop)` with shrinking, `check_bounded`, `check_all`, `replay_token` and `replay_check`.
 - `grail guide [CARD|all]`: short built-in reference cards for core Grail features (`basics`, `matching`, `closures`, `errors`, `tasks`, `effects`, `unsafe`, `testing`, `bytes`, `packages`, `interop`, `all`).
 - `grail build --emit-header FILE.grl [-o OUT.h]`: emit C prototypes and `$c struct` typedefs for `pub extern "C" fn` definitions (stdout, or `OUT.h` with `-o`).
 - **Phase 8 (`lib/task`):** `task::all(a, b)` returns both results, `task::race(a, b)` returns the first to finish (cancelling/abandoning the other), and `task::first_ok(a, b)` returns the first `E!A` success or first error.

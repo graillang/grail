@@ -65,6 +65,15 @@ fn main() { property::property("xor", 7, 1000, property::integer, identity); }
 trial and choice before failing. A zero budget fails. `integer` biases towards 0, 1 and u64 max.
 A passing sample is not a proof.
 
+`property::check(trials, seed, prop)` runs `trials` generated `u64` inputs and returns a
+`CheckResult` whose `Verdict` is one of `Proved`, `Bounded`, `Sampled`, `Violated` or `Unknown`:
+`passed()` is true for `Proved`, `Bounded` and `Sampled`; false for `Violated` and `Unknown`. On a
+failure `check` shrinks the value while `prop` still fails (`witness()`), and `replay_token()` is
+`seed:value`; `property::replay_check(token, prop)` re-runs that input. `check_bounded(limit, seed,
+prop)` exhausts `0..limit` (`Bounded`), and `check_all(&values, prop)` covers an explicit list
+(`Proved`). Distinct verdict variants make "sampled only" and "violated" visible in types, not
+messages.
+
 `property::fuzz(name, seed, trials, corpus, originalPath, reducedPath, check)` first tests the
 corpus bytes unchanged, then makes bounded seeded mutations. Return 0 for success or a stable
 nonzero failure-site ID. Use a deterministic callback and distinct writable output paths per

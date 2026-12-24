@@ -59,11 +59,15 @@ pub struct Env {
 }
 
 pub struct Clock {
-    seal: u64
+    seal: u64,
+    fixed_ms: u64,
+    is_fixed: bool
 }
 
 pub struct Rand {
-    seal: u64
+    seal: u64,
+    seeded: bool,
+    rng: rand::Rng
 }
 
 pub struct Stdio {
@@ -263,11 +267,11 @@ impl Root {
     }
 
     pub fn clock(&self) -> Clock {
-        Clock { seal: self.seal }
+        Clock { seal: self.seal, fixed_ms: 0, is_fixed: false }
     }
 
     pub fn random(&self) -> Rand {
-        Rand { seal: self.seal }
+        Rand { seal: self.seal, seeded: false, rng: rand::Rng::from_seed(0) }
     }
 
     pub fn stdio(&self) -> Stdio {
@@ -483,32 +487,87 @@ impl Env {
 }
 
 impl Clock {
+    // A deterministic fixed clock for tests: `now` is `milliseconds` on the monotonic scale, no OS
+    // clock is read, and sleeps return immediately instead of waiting.
+    pub fn fixed(milliseconds: u64) -> Clock {
+        Clock { seal: 0, fixed_ms: milliseconds, is_fixed: true }
+    }
+
     pub fn now(&self) -> time::Instant {
-        time::now()
+        if self.is_fixed {
+            time::at_ns(self.fixed_ms * 1_000_000)
+        } else {
+            time::now()
+        }
+    }
+
+    // Monotonic milliseconds (or the fixed test value).
+    pub fn now_ms(&self) -> u64 {
+        if self.is_fixed {
+            self.fixed_ms
+        } else {
+            host::now_ms()
+        }
     }
 
     pub fn elapsed_ns(&self, since: &time::Instant) -> u64 {
-        since.elapsed_ns()
+        if self.is_fixed {
+            0
+        } else {
+            since.elapsed_ns()
+        }
     }
 
     pub fn elapsed_ms(&self, since: &time::Instant) -> u64 {
-        since.elapsed_ms()
+        if self.is_fixed {
+            0
+        } else {
+            since.elapsed_ms()
+        }
     }
 
     pub fn unix_seconds(&self) -> u64 {
-        time::unix_seconds()
+        if self.is_fixed {
+            self.fixed_ms / 1000
+        } else {
+            time::unix_seconds()
+        }
     }
 
     pub fn now_timestamp(&self) -> time::Timestamp {
-        time::now_timestamp()
+        if self.is_fixed {
+            time::timestamp((self.fixed_ms / 1000).i64(), (self.fixed_ms % 1000) * 1_000_000)
+        } else {
+            time::now_timestamp()
+        }
     }
 
     pub fn sleep_ms(&self, milliseconds: u64) -> time::WaitError!() {
-        time::sleep_ms(milliseconds)
+        if self.is_fixed {
+            ()
+        } else {
+            time::sleep_ms(milliseconds)
+        }
     }
 }
 
 impl Rand {
+    // A deterministic in-memory generator seeded with `seed` for tests; it never reads the OS RNG.
+    // Each `seeded(seed)` value produces the same sequence from `next_u64`.
+    pub fn seeded(seed: u64) -> Rand {
+        Rand { seal: 0, seeded: true, rng: rand::Rng::from_seed(seed) }
+    }
+
+    // Next 64-bit value: from the seeded generator for a test fake, or from the OS RNG for a grant
+    // minted by `Root::random`.
+    pub fn next_u64(&mut self) -> u64 {
+        if self.seeded {
+            self.rng.next_u64()
+        } else {
+            rand::u64()
+        }
+    }
+
     pub fn bytes(&self, n: u64) -> []u8 {
         rand::bytes(n)
     }
@@ -527,6 +586,42 @@ impl Rand {
 
     pub fn rng(&self) -> rand::Rng {
         rand::Rng::from_os()
+    }
+}
+
+// An in-memory file system for tests: deterministic, no descriptors and no OS I/O. Paths are exact
+// keys; `write_file` replaces an entry and `read_file` clones its bytes (or answers `Io(NotFound)`).
+pub struct MemFs {
+    files: [string: []u8]
+}
+
+impl MemFs {
+    pub fn new() -> MemFs {
+        mut files: [string: []u8] = [:];
+        MemFs { files }
+    }
+
+    pub fn write_file(&mut self, path: &str, data: &[u8]) -> Error!() {
+        _ := self.files.insert(path.to_string(), data.to_vec());
+        ()
+    }
+
+    pub fn read_file(&self, path: &str) -> Error![]u8 {
+        match self.files.get(path) {
+            Some(data) => data.clone(),
+            None => Error::Io(io::Error::NotFound),
+        }
+    }
+
+    pub fn exists(&self, path: &str) -> Error!bool {
+        self.files.contains(path)
+    }
+
+    pub fn remove_file(&mut self, path: &str) -> Error!() {
+        match self.files.remove(path) {
+            Some(_) => (),
+            None => return Error::Io(io::Error::NotFound),
+        }
     }
 }
 

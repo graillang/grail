@@ -35,7 +35,8 @@ a distinct nominal struct with private fields, so wrong-domain calls (such as
 | `root.env()` | `Env` | `env_var`, `environment` |
 - `root.args()` / `root.arg(i)` (and `env.args()` / `env.arg(i)`): process command-line arguments.
 - `root.clock() -> Clock`: monotonic (`now`, `elapsed_ns`, `elapsed_ms`), wall (`unix_seconds`, `now_timestamp`), and `sleep_ms`.
-- `root.random() -> Rand`: OS entropy (`bytes`, `fill`, `u64`, `u64_below`, `rng`).
+- `root.random() -> Rand`: OS entropy (`bytes`, `fill`, `u64`, `u64_below`, `rng`; `next_u64()` borrows the grant mutably).
+- **Deterministic fakes for tests:** `authority::MemFs::new()` holds an in-memory file map (`write_file(path: &str, data: &[u8])`, `read_file(path: &str) -> Error![]u8`, `exists`, `remove_file`); `authority::Clock::fixed(ms)` returns a fixed `now_ms()` and makes `sleep_ms` return at once; `authority::Rand::seeded(seed)` returns the same sequence from `next_u64()` without touching OS entropy. These live in `authority::` so tests keep the same error and grant types without changing existing signatures.
 - `root.stdio() -> Stdio` (`stdin()`, `stdout()`, `stderr()`) and direct `root.stdin()` / `root.stdout()` / `root.stderr()`.
 - Streaming linear file handles: `DirRead::open_file` / `Dir::open_file` -> `Error!ReadFile` (`read`, `read_into`, `read_at`, `read_all`, `close`) and `DirWrite::create_file` / `Dir::create_file` -> `Error!WriteFile` (`write`, `sync_data`, `sync_all`, `close`).
 

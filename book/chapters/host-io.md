@@ -28,7 +28,8 @@ bytes, `fs::read_text(path: &[u8]) -> fs::Error!string` for UTF-8 text, or strea
 a whole loop; it answers how many bytes arrived, and 0 at the end of the file. `read_at` reads from a
 given offset without moving the file's position. Every operation returns `fs::Error!T`, and `fs::File`
 is a `$linear` handle that must be closed on every path so late OS close errors are never silently
-dropped:
+dropped. `fs::File` also implements `io::Read` and `io::Write`, so generic code over `R: io::Read`
+or `W: io::Write` can read and write files without duplicating buffer loops:
 
 {{example:file-chunks}}
 

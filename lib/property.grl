@@ -147,3 +147,196 @@ pub fn fuzz(
     print(": mutated trials ");
     println(f"{trials}");
 }
+
+// The five outcomes of a library verification run. `passed()` is true when no counterexample was
+// found; `Violated` and `Unknown` do not count as passing.
+$copy pub enum Verdict {
+    Proved,
+    Bounded,
+    Sampled,
+    Violated,
+    Unknown
+}
+
+impl Verdict {
+    pub fn passed(&self) -> bool {
+        match self {
+            .Proved => true,
+            .Bounded => true,
+            .Sampled => true,
+            .Violated => false,
+            .Unknown => false,
+        }
+    }
+    pub fn show(&self) -> string {
+        match self {
+            .Proved => "proved".to_string(),
+            .Bounded => "bounded".to_string(),
+            .Sampled => "sampled".to_string(),
+            .Violated => "violated".to_string(),
+            .Unknown => "unknown".to_string(),
+        }
+    }
+}
+
+// What `check`, `check_bounded`, `check_all` or `replay` answers: the verdict, the seed and trial
+// count run, the shrunk failing input when `Violated`, and a replay token for it.
+pub struct CheckResult {
+    pub verdict: Verdict,
+    pub seed: u64,
+    pub trials: u64,
+    pub witness: u64?,
+    pub token: string
+}
+
+impl CheckResult {
+    pub fn passed(&self) -> bool {
+        self.verdict.passed()
+    }
+    pub fn is_violated(&self) -> bool {
+        match self.verdict {
+            .Violated => true,
+            _ => false,
+        }
+    }
+    pub fn witness(&self) -> u64? {
+        self.witness
+    }
+    pub fn replay_token(&self) -> string {
+        self.token.clone()
+    }
+}
+
+// A compact replay token for a failing input: `seed:value`.
+pub fn replay_token(seed: u64, value: u64) -> string {
+    f"{seed}:{value}"
+}
+
+// Shrink a failing `u64` while the predicate still fails: prefer small values then right shifts.
+fn shrink_u64(input: u64, prop: Fn(u64) -> bool) -> u64 {
+    mut best := input;
+    mut step: u64 = 0;
+    while (step < 256) && (best != 0) {
+        step += 1;
+        mut candidate := best >> 1;
+        if (step % 4) == 0 { candidate = 0; }
+        if (step % 4) == 1 { candidate = 1; }
+        if (step % 4) == 2 { candidate = best - 1; }
+        if candidate < best {
+            if !prop(candidate) {
+                best = candidate;
+                continue;
+            }
+        }
+        if candidate >= best {
+            break;
+        }
+    }
+    best
+}
+
+// Sample `trials` generated `u64` inputs from `seed`. A counterexample shrinks to a small failing
+// input and is returned with its replay token; no failure is `Sampled` (not a proof).
+pub fn check(trials: u64, seed: u64, prop: Fn(u64) -> bool) -> CheckResult {
+    if trials == 0 {
+        return CheckResult { verdict: Verdict::Unknown, seed, trials: 0, witness: None, token: "" };
+    }
+    for i in trials {
+        bits := choice(b"u64", seed, i);
+        value := integer(bits);
+        if !prop(value) {
+            shrunk := shrink_u64(value, prop);
+            return CheckResult {
+                verdict: Verdict::Violated,
+                seed,
+                trials: i + 1,
+                witness: Some(shrunk),
+                token: replay_token(seed, shrunk)
+            };
+        }
+    }
+    CheckResult { verdict: Verdict::Sampled, seed, trials, witness: None, token: "" }
+}
+
+// Check every value in `0..limit`. Passing is `Bounded` (never a proof over all `u64`), failing is
+// `Violated` with the shrunk witness.
+pub fn check_bounded(limit: u64, seed: u64, prop: Fn(u64) -> bool) -> CheckResult {
+    for value in limit {
+        if !prop(value) {
+            shrunk := shrink_u64(value, prop);
+            return CheckResult {
+                verdict: Verdict::Violated,
+                seed,
+                trials: value + 1,
+                witness: Some(shrunk),
+                token: replay_token(seed, shrunk)
+            };
+        }
+    }
+    CheckResult { verdict: Verdict::Bounded, seed, trials: limit, witness: None, token: "" }
+}
+
+// Check an explicit finite list (`Proved` over that list, `Violated` with the first failing value).
+pub fn check_all(values: &[u64], prop: Fn(u64) -> bool) -> CheckResult {
+    for i in values.len() {
+        v := values[i];
+        if !prop(v) {
+            shrunk := shrink_u64(v, prop);
+            return CheckResult {
+                verdict: Verdict::Violated,
+                seed: 0,
+                trials: i + 1,
+                witness: Some(shrunk),
+                token: replay_token(0, shrunk)
+            };
+        }
+    }
+    CheckResult { verdict: Verdict::Proved, seed: 0, trials: values.len(), witness: None, token: "" }
+}
+
+// Re-run the input a `seed:value` replay token names (`replay_token`): `Violated` if the predicate fails,
+// `Sampled` if it now passes, `Unknown` if the token is malformed.
+pub fn replay_check(token: &str, prop: Fn(u64) -> bool) -> CheckResult {
+    bytes := token.bytes();
+    mut colon: u64 = 0;
+    mut found := false;
+    for i in bytes.len() {
+        if bytes[i] == 58 {
+            colon = i;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return CheckResult { verdict: Verdict::Unknown, seed: 0, trials: 0, witness: None, token: token.to_string() };
+    }
+    mut seed: u64 = 0;
+    mut val: u64 = 0;
+    mut ok := true;
+    if (colon == 0) || (colon + 1 == bytes.len()) {
+        ok = false;
+    }
+    if ok {
+        for i in colon {
+            b := bytes[i];
+            if (b < 48) || (b > 57) { ok = false; break; }
+            seed = seed.wrap_mul(10).wrap_add((b - 48).u64());
+        }
+    }
+    if ok {
+        for i in colon + 1..bytes.len() {
+            b := bytes[i];
+            if (b < 48) || (b > 57) { ok = false; break; }
+            val = val.wrap_mul(10).wrap_add((b - 48).u64());
+        }
+    }
+    if !ok {
+        return CheckResult { verdict: Verdict::Unknown, seed: 0, trials: 0, witness: None, token: token.to_string() };
+    }
+    if prop(val) {
+        CheckResult { verdict: Verdict::Sampled, seed, trials: 1, witness: None, token: token.to_string() }
+    } else {
+        CheckResult { verdict: Verdict::Violated, seed, trials: 1, witness: Some(val), token: token.to_string() }
+    }
+}
+

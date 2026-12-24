@@ -1324,6 +1324,11 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `task::race(a, b) -> A` returns whichever task finishes first and cancels/abandons the other (so
   `A` must be droppable; must-handle results are rejected). `task::first_ok(a, b) -> E!A` returns
   the first `Ok`, cancelling the other task, or the first `Err` when both fail.
+- **Byte streams (`io::Read` / `io::Write`, `lib/io`):** `fn read(&mut self, buffer: &mut [u8]) -> Error!u64`
+  and `fn write(&mut self, data: &[u8]) -> Error!u64` / `write_all(&mut self, data: &[u8]) -> Error!()`.
+  Errors keep `io::Error::Cancelled` and `TimedOut` distinct from end of file or a short read.
+  `fs::File` implements both traits (`impl io::Read for File`, `impl io::Write for File`), so a
+  generic `R: io::Read + W: io::Write` function works over files or in-memory fakes.
 
 ### Data-Parallelism (`lib/pool`), OS Threads (`lib/thread`), `sync`, and `chan`
 
