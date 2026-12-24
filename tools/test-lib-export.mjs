@@ -173,6 +173,13 @@ pub extern "C" as "errno_v1" fn errno_word() -> i32 { return unsafe { c_errno().
     const undefinedSyms = run('llvm-nm', ['-u', out]).stdout;
     assert.equal(/\b__errno\b/.test(undefinedSyms), target === 'android-aarch64', `${target}: errno symbol`);
   }
+  // Bionic refuses initial-exec TLS in a dlopen'ed x86-64 library: general dynamic, through one helper.
+  for (const flags of [[], ['--release']]) {
+    const out = join(dir, 'libandroid-x86_64.a');
+    run(compiler, ['build', '--staticlib', ...flags, '--target', 'android-x86_64', '-o', out, join(dir, 'mylib.grl')], { cwd: dir });
+    const rel = run('llvm-readelf', ['-r', out]).stdout;
+    assert.ok(rel.includes('R_X86_64_TLSGD') && !/R_X86_64_(GOTTPOFF|TPOFF)/.test(rel), 'android-x86_64: general dynamic TLS only');
+  }
   const program = spawnSync(compiler, ['build', '--target', 'android-aarch64', '-o', join(dir, 'x'), join(dir, 'mylib.grl')], { encoding: 'utf8' });
   assert.notEqual(program.status, 0, 'android-aarch64 builds only static libraries');
 

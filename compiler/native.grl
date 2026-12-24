@@ -1548,6 +1548,9 @@ struct C {
     iface_only_on: u64,
     no_entry: u64,
     pic: u64,
+    // `--target android-x86_64`: bionic refuses the initial-exec TLS an x86-64 library uses
+    // elsewhere (see android_tls).
+    android_x64: u64,
     lib_mode: u64,
     c_exports: [][]u8,
     iface_used: [][]u8,
@@ -2607,7 +2610,56 @@ fn write_parts(c: &mut C, path: &[u8], text: &[u8]) -> u64 {
 fn x86_atomics(c: &mut C, text: &[u8]) -> bool {
     return ((c.target == 0) || (c.target == 3)) && machine::has_atomics(text);
 }
-fn write_image(c: &mut C, path: &[u8], image: &[u8]) -> u64 {
+// Bionic rejects initial-exec TLS in a dlopen'ed library and has no x86-64 TLS descriptors, so an
+// `android-x86_64` library replaces each load of `rt_tls_record`'s offset, in assembly and in the
+// IR's inline assembly alike, with a call of rt_tls_offset (tls_offset_helper), which keeps every
+// register and the flags. The caller's red zone is stepped over.
+fn android_tls(c: &C, text: []u8) -> []u8 {
+    if c.android_x64 == 0 {
+        return text;
+    }
+    from := "movq rt_tls_record@gottpoff(%rip),".bytes();
+    mut out := []u8();
+    mut i := 0;
+    while i < text.len() {
+        if (text[i] == 109) && (i + from.len() <= text.len()) && same(text[i..i + from.len()], from) {
+            i += from.len();
+            // The destination register, up to the line's or the IR string's end.
+            at := i;
+            while (text[i] != 10) && (text[i] != 34) {
+                i += 1;
+            }
+            // Inside an IR string a new line is spelled `\0A`.
+            nl := if text[i] == 34 { "\\0A" } else { "\n" };
+            push_bytes(&mut out, "leaq -128(%rsp),%rsp");
+            push_bytes(&mut out, nl);
+            push_bytes(&mut out, "pushq %rax");
+            push_bytes(&mut out, nl);
+            push_bytes(&mut out, "call rt_tls_offset");
+            push_bytes(&mut out, nl);
+            push_bytes(&mut out, "xchgq %rax,(%rsp)");
+            push_bytes(&mut out, nl);
+            push_bytes(&mut out, "popq ");
+            push_bytes(&mut out, text[at..i]);
+            push_bytes(&mut out, nl);
+            push_bytes(&mut out, "leaq 128(%rsp),%rsp");
+        } else {
+            out.push(text[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+fn write_image(c: &mut C, path: &[u8], given: &[u8]) -> u64 {
+    if c.android_x64 != 0 {
+        kept := c.android_x64;
+        text := android_tls(&c, copy_bytes(given));
+        c.android_x64 = 0;
+        wrote := write_image(&mut c, path, text);
+        c.android_x64 = kept;
+        return wrote;
+    }
+    image := given;
     if c.split != 0 {
         return write_parts(&mut c, path, image);
     }
@@ -4939,6 +4991,11 @@ fn tls_record_address(c: &mut C) {
         o(&mut c, "tlsaddr\n");
     }
     return;
+}
+// rt_tls_offset() = `rt_tls_record`'s offset from this thread's %fs base, through the general
+// dynamic TLS call. It keeps every register but %rax, and the flags (0x9c pushfq, 0x9d popfq).
+fn tls_offset_helper(c: &mut C) {
+    o(&mut c, ".text\n.hidden rt_tls_offset\n.globl rt_tls_offset\nrt_tls_offset:\npushq %rbp\nmovq %rsp,%rbp\n.byte 0x9c\npushq %rcx\npushq %rdx\npushq %rsi\npushq %rdi\npushq %r8\npushq %r9\npushq %r10\npushq %r11\nsubq $264,%rsp\nandq $-16,%rsp\nmovups %xmm0,0(%rsp)\nmovups %xmm1,16(%rsp)\nmovups %xmm2,32(%rsp)\nmovups %xmm3,48(%rsp)\nmovups %xmm4,64(%rsp)\nmovups %xmm5,80(%rsp)\nmovups %xmm6,96(%rsp)\nmovups %xmm7,112(%rsp)\nmovups %xmm8,128(%rsp)\nmovups %xmm9,144(%rsp)\nmovups %xmm10,160(%rsp)\nmovups %xmm11,176(%rsp)\nmovups %xmm12,192(%rsp)\nmovups %xmm13,208(%rsp)\nmovups %xmm14,224(%rsp)\nmovups %xmm15,240(%rsp)\n.byte 0x66\nleaq rt_tls_record@tlsgd(%rip),%rdi\n.byte 0x66,0x66,0x48\ncall __tls_get_addr\nsubq %fs:0,%rax\nmovups 0(%rsp),%xmm0\nmovups 16(%rsp),%xmm1\nmovups 32(%rsp),%xmm2\nmovups 48(%rsp),%xmm3\nmovups 64(%rsp),%xmm4\nmovups 80(%rsp),%xmm5\nmovups 96(%rsp),%xmm6\nmovups 112(%rsp),%xmm7\nmovups 128(%rsp),%xmm8\nmovups 144(%rsp),%xmm9\nmovups 160(%rsp),%xmm10\nmovups 176(%rsp),%xmm11\nmovups 192(%rsp),%xmm12\nmovups 208(%rsp),%xmm13\nmovups 224(%rsp),%xmm14\nmovups 240(%rsp),%xmm15\nleaq -72(%rbp),%rsp\npopq %r11\npopq %r10\npopq %r9\npopq %r8\npopq %rdi\npopq %rsi\npopq %rdx\npopq %rcx\n.byte 0x9d\npopq %rbp\nret\n");
 }
 fn tls_load_record(c: &mut C, reg: &[u8]) {
     if c.pic != 0 {
@@ -39624,6 +39681,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         iface_only_on: s.iface_only_on,
         no_entry: s.no_entry,
         pic: s.pic,
+        android_x64: s.android_x64,
         lib_mode: s.lib_mode,
         c_exports: copy_names(&s.c_exports),
         iface_used: vec_borrow(&s.iface_used),
@@ -115153,6 +115211,7 @@ pub fn run_compiler() -> u64 {
         iface_only_on: 0,
         no_entry: 0,
         pic: 0,
+        android_x64: 0,
         lib_mode: 0,
         c_exports: [][]u8(),
         iface_used: [][]u8(),
@@ -115815,13 +115874,14 @@ pub fn run_compiler() -> u64 {
             if argc < offset + 3 {
                 fail_option(
                     &mut c,
-                    "--target needs x86_64, aarch64, riscv64, windows-x86_64, windows-aarch64, macos-x86_64, macos-aarch64 or android-aarch64"
+                    "--target needs x86_64, aarch64, riscv64, windows-x86_64, windows-aarch64, macos-x86_64, macos-aarch64, android-aarch64 or android-x86_64"
                 );
             }
             target := host::arg(offset + 2);
             c.plat = 0;
-            if same(target, "x86_64") {
+            if same(target, "x86_64") || same(target, "android-x86_64") {
                 c.target = 0;
+                c.android_x64 = same(target, "android-x86_64").u64();
             } else {
                 if same(target, "aarch64") || same(target, "android-aarch64") {
                     c.target = 1;
@@ -115845,7 +115905,7 @@ pub fn run_compiler() -> u64 {
                                     } else {
                                         fail_option(
                                             &mut c,
-                                            "unsupported target (expected x86_64, aarch64, riscv64, windows-x86_64, windows-aarch64, macos-x86_64, macos-aarch64 or android-aarch64)"
+                                            "unsupported target (expected x86_64, aarch64, riscv64, windows-x86_64, windows-aarch64, macos-x86_64, macos-aarch64, android-aarch64 or android-x86_64)"
                                         );
                                     }
                                 }
@@ -116483,6 +116543,9 @@ pub fn run_compiler() -> u64 {
             o(&mut c, "leave\nret\n.section .init_array,\"aw\",@init_array\n.p2align 3\n.quad grail_lib_init\n.text\n");
         }
         tls_bss(&mut c);
+        if c.android_x64 != 0 {
+            tls_offset_helper(&mut c);
+        }
     } else {
     e := c.entry;
     if e == 0 {
@@ -116994,7 +117057,9 @@ pub fn run_compiler() -> u64 {
             record_lifted_sigs(&mut c, &lowered.sig_names, &lowered.sig_codes);
             mut ir_path := copy_bytes(path);
             push_bytes(&mut ir_path, ".ll");
-            written := host::write_file(ir_path, with_cpu_level(&mut c, unique_pools(lowered.ir, path)));
+            leveled := with_cpu_level(&mut c, unique_pools(lowered.ir, path));
+            ir_text := android_tls(&c, leveled);
+            written := host::write_file(ir_path, ir_text);
             if written != 0 {
                 return written;
             }
@@ -117059,7 +117124,9 @@ pub fn run_compiler() -> u64 {
         record_lifted_sigs(&mut c, &lowered.sig_names, &lowered.sig_codes);
         mut ir_path := copy_bytes(path);
         push_bytes(&mut ir_path, ".ll");
-        written := host::write_file(ir_path, with_cpu_level(&mut c, unique_pools(lowered.ir, path)));
+        leveled := with_cpu_level(&mut c, unique_pools(lowered.ir, path));
+        ir_text := android_tls(&c, leveled);
+        written := host::write_file(ir_path, ir_text);
         if written != 0 {
             return written;
         }
