@@ -1,0 +1,508 @@
+// gsd: zero-libc parallel AVX2 search-and-replace CLI (`sd` / `sed` compatible).
+// Uses `lib/regex` (AVX2 rarest-pair + Slim Teddy + pre-multiplied FlatDfa + O(1) fixed captures
+// + linear-time Pike VM captures) and L3-warm wave-reused `pool::par_chunks_mut` chunking.
+module main;
+use env;
+use host;
+use fs;
+use pool;
+use sched;
+use regex;
+
+const AT_FDCWD_U64: u64 = 18446744073709551615;
+const PARALLEL_THRESHOLD: u64 = 1048576;
+const WAVE_CHUNK_BYTES: u64 = 262144;
+const SLAB_CAP_BYTES: u64 = 524288;
+
+struct SlabMut { addr: u64 }
+impl SlabMut {
+    fn as_mut_slice<a>(&a mut self, len: u64) -> &a mut [u8] {
+        unsafe { from_exposed<u8>(self.addr).as_mut_slice(len) }
+    }
+}
+
+fn alloc_slab(sz: u64) -> u64 {
+    if host::target() == 0 {
+        addr := unsafe { host::raw_syscall6(9, 0, sz, 3, 34, AT_FDCWD_U64, 0) };
+        if addr != 0 && addr <= 18446744073709547520 { return addr; }
+    }
+    0
+}
+
+fn free_slab(addr: u64, sz: u64) {
+    if addr != 0 && sz > 0 {
+        _ := unsafe { host::munmap(addr, sz) };
+    }
+}
+
+fn write_all_fd(fd: u64, data: &[u8]) -> bool {
+    mut off: u64 = 0;
+    n := data.len();
+    while off < n {
+        w := host::write_fd(fd, &data[off..n]);
+        if w == 0 || w > 18446744073709547520 {
+            return false;
+        }
+        off = off.wrap_add(w);
+    }
+    true
+}
+
+fn write_err(s: &[u8]) { _ := write_all_fd(2, s); }
+fn write_out(s: &[u8]) { _ := write_all_fd(1, s); }
+
+fn eq_b(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    mut i: u64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i.wrap_add(1);
+    }
+    true
+}
+
+fn parse_u64(s: &[u8]) -> (bool, u64) {
+    if s.len() == 0 { return (false, 0); }
+    mut v: u64 = 0;
+    for c in s {
+        if c < 48 || c > 57 { return (false, 0); }
+        v = v.wrap_mul(10).wrap_add((c - 48).u64());
+    }
+    (true, v)
+}
+
+fn append_u64(out: &mut []u8, mut v: u64) {
+    if v == 0 { out.push(48u8); return; }
+    mut buf: [24]u8 = [0; 24];
+    mut n: u64 = 0;
+    while v > 0 {
+        buf[n] = (48u64.wrap_add(v % 10)).u8();
+        v = v / 10;
+        n = n.wrap_add(1);
+    }
+    while n > 0 {
+        n = n.wrap_sub(1);
+        out.push(buf[n]);
+    }
+}
+
+fn blk32_ref(base: u64, off: u64) -> &static [32]u8 {
+    unsafe { from_exposed<[32]u8>(base.wrap_add(off)).as_ref() }
+}
+
+fn byte_at_raw(base: u64, off: u64) -> u8 {
+    unsafe { from_exposed<u8>(base.wrap_add(off)).read() }
+}
+
+fn slab_view(addr: u64, len: u64) -> &static [u8] {
+    unsafe { from_exposed<u8>(addr).as_slice(len) }
+}
+
+fn find_nl_fwd(buf: &[u8], from: u64) -> u64 {
+    n := buf.len();
+    base := buf.data_addr();
+    vnl := u8x32::splat(10u8);
+    mut i := from;
+    while i.wrap_add(32) <= n {
+        m := u8x32::load(blk32_ref(base, i), 0).eq(vnl).bitmask();
+        if m != 0 { return i.wrap_add(m.trailing_zeros().u64()); }
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        if byte_at_raw(base, i) == 10 { return i; }
+        i = i.wrap_add(1);
+    }
+    n
+}
+
+struct MappedInput {
+    ok: bool,
+    mapped: bool,
+    addr: u64,
+    len: u64,
+    owned: []u8
+}
+
+fn open_mapped(path: &[u8]) -> MappedInput {
+    fd := host::openat(AT_FDCWD_U64, path, 0);
+    if fd <= 18446744073709547520 {
+        mut st: [6]u64 = [0; 6];
+        fst := host::fstat_into(fd, &mut st[..]);
+        if fst == 0 && st[0] == 1 {
+            fsize := st[1];
+            if fsize == 0 {
+                _ := host::close(fd);
+                return MappedInput { ok: true, mapped: false, addr: 0, len: 0, owned: []u8() };
+            }
+            addr := unsafe { host::mmap_ro(fd, fsize) };
+            _ := host::close(fd);
+            if addr != 0 && addr <= 18446744073709547520 {
+                return MappedInput { ok: true, mapped: true, addr, len: fsize, owned: []u8() };
+            }
+        } else {
+            _ := host::close(fd);
+        }
+    }
+    match fs::read(path) {
+        Ok(b) => {
+            len := b.len();
+            MappedInput { ok: true, mapped: false, addr: 0, len, owned: b }
+        },
+        Err(_) => MappedInput { ok: false, mapped: false, addr: 0, len: 0, owned: []u8() }
+    }
+}
+
+fn close_mapped(inp: &MappedInput) {
+    if inp.mapped && inp.addr != 0 && inp.len > 0 {
+        _ := unsafe { host::munmap(inp.addr, inp.len) };
+    }
+}
+
+fn input_slice<a>(inp: &a MappedInput) -> &a [u8] {
+    if inp.mapped { slab_view(inp.addr, inp.len) } else { &inp.owned[..] }
+}
+
+fn make_tmp_path(orig: &[u8], salt: u64) -> []u8 {
+    mut p := []u8::with_capacity(orig.len().wrap_add(32));
+    p.append(orig);
+    p.append(b".gsd.tmp.");
+    append_u64(&mut p, salt);
+    p
+}
+
+// Padded to >128 bytes so concurrent workers NEVER suffer MESI cache-line false sharing!
+struct WaveSlot {
+    cs: u64,
+    ce: u64,
+    count: u64,
+    slab_addr: u64,
+    slab_cap: u64,
+    out_len: u64,
+    use_vec: bool,
+    out: []u8,
+    _pad: [64]u8
+}
+
+fn pick_workers(sz: u64, req: u64) -> u64 {
+    mut nw := if req > 0 { req } else {
+        c := host::cpus();
+        if c > 10 { 10 } else if c < 1 { 1 } else { c }
+    };
+    max_by_sz := sz / 262144;
+    if max_by_sz < nw { nw = max_by_sz; }
+    if nw < 1 { nw = 1; }
+    if nw > 24 { nw = 24; }
+    nw
+}
+
+// L3-warm wave-reused parallel replacement: allocates only `nw * ~512 KiB` once and reuses
+// the same buffers across waves, streaming output wave-by-wave to `out_fd` or atomic temp file.
+fn process_buffer(
+    buf: &[u8],
+    re: &regex::Regex,
+    tmpl: &regex::ReplaceTemplate,
+    max_repl: u64,
+    threads: u64,
+    in_place: bool,
+    orig_path: &[u8],
+    out_fd: u64
+) -> bool {
+    n := buf.len();
+    use_par := n >= PARALLEL_THRESHOLD && max_repl == 0 && re.is_chunk_safe() && threads != 1;
+
+    if !use_par {
+        mut out := []u8();
+        cnt := re.replace_all_into(buf, tmpl, max_repl, &mut out);
+        if in_place {
+            if cnt == 0 { return true; }
+            tmp_path := make_tmp_path(orig_path, host::now_ns());
+            tfd := host::open(&tmp_path[..], 1);
+            if tfd > 18446744073709547520 { return false; }
+            ok_w := write_all_fd(tfd, &out[..]);
+            _ := host::close(tfd);
+            if !ok_w {
+                fs::remove_file(&tmp_path[..]).ignore();
+                return false;
+            }
+            match fs::rename(&tmp_path[..], orig_path) {
+                Ok(_) => return true,
+                Err(_) => {
+                    fs::remove_file(&tmp_path[..]).ignore();
+                    return false;
+                }
+            }
+        }
+        if cnt == 0 {
+            return write_all_fd(out_fd, buf);
+        }
+        return write_all_fd(out_fd, &out[..]);
+    }
+
+    nw := pick_workers(n, threads);
+    mut scfg := sched::defaults();
+    scfg.workers = nw;
+    scfg.idle_spin_us = 200;
+    _ := sched::start(scfg);
+    mut slots := []WaveSlot::with_capacity(nw);
+    for _ in 0..nw {
+        sa := alloc_slab(SLAB_CAP_BYTES);
+        slots.push(WaveSlot {
+            cs: 0, ce: 0, count: 0,
+            slab_addr: sa,
+            slab_cap: if sa != 0 { SLAB_CAP_BYTES } else { 0 },
+            out_len: 0,
+            use_vec: false,
+            out: []u8(),
+            _pad: [0u8; 64]
+        });
+    }
+
+    mut dirty := false;
+    mut tmp_fd: u64 = AT_FDCWD_U64;
+    mut tmp_path := []u8();
+    mut write_ok := true;
+    mut wave_pos: u64 = 0;
+
+    while wave_pos < n && write_ok {
+        wave_start := wave_pos;
+        mut active: u64 = 0;
+        mut cur := wave_pos;
+        while active < nw && cur < n {
+            mut target := cur.wrap_add(WAVE_CHUNK_BYTES);
+            if target >= n {
+                target = n;
+            } else {
+                nl := find_nl_fwd(buf, target);
+                target = if nl < n { nl.wrap_add(1) } else { n };
+            }
+            slots[active].cs = cur;
+            slots[active].ce = target;
+            slots[active].count = 0;
+            slots[active].out_len = 0;
+            slots[active].use_vec = false;
+            active = active.wrap_add(1);
+            cur = target;
+        }
+        wave_pos = cur;
+
+        (&mut slots[0..active]).par_chunks_mut(1, |_idx: u64, piece: &mut [WaveSlot]| {
+            s := &mut piece[0];
+            cs := s.cs;
+            ce := s.ce;
+            if s.slab_addr != 0 {
+                mut sm := SlabMut { addr: s.slab_addr };
+                (cnt, wlen, ovf) := re.replace_all_into_slice(&buf[cs..ce], tmpl, 0, sm.as_mut_slice(s.slab_cap));
+                if !ovf {
+                    s.count = cnt;
+                    s.out_len = wlen;
+                    s.use_vec = false;
+                    return;
+                }
+            }
+            s.out.clear();
+            cnt2 := re.replace_all_into(&buf[cs..ce], tmpl, 0, &mut s.out);
+            s.count = cnt2;
+            s.use_vec = true;
+        });
+
+        if in_place {
+            if !dirty {
+                mut any_hit := false;
+                for si in 0..active {
+                    if slots[si].count > 0 { any_hit = true; break; }
+                }
+                if !any_hit { continue; }
+                tmp_path = make_tmp_path(orig_path, host::now_ns());
+                tmp_fd = host::open(&tmp_path[..], 1);
+                if tmp_fd > 18446744073709547520 { write_ok = false; break; }
+                dirty = true;
+                if wave_start > 0 {
+                    if !write_all_fd(tmp_fd, &buf[0..wave_start]) { write_ok = false; break; }
+                }
+            }
+            for si in 0..active {
+                if slots[si].count == 0 {
+                    if !write_all_fd(tmp_fd, &buf[slots[si].cs..slots[si].ce]) { write_ok = false; break; }
+                } else if !slots[si].use_vec {
+                    if !write_all_fd(tmp_fd, slab_view(slots[si].slab_addr, slots[si].out_len)) { write_ok = false; break; }
+                } else {
+                    if !write_all_fd(tmp_fd, &slots[si].out[..]) { write_ok = false; break; }
+                }
+            }
+        } else {
+            for si in 0..active {
+                if slots[si].count == 0 {
+                    if !write_all_fd(out_fd, &buf[slots[si].cs..slots[si].ce]) { write_ok = false; break; }
+                } else if !slots[si].use_vec {
+                    if !write_all_fd(out_fd, slab_view(slots[si].slab_addr, slots[si].out_len)) { write_ok = false; break; }
+                } else {
+                    if !write_all_fd(out_fd, &slots[si].out[..]) { write_ok = false; break; }
+                }
+            }
+        }
+    }
+
+    for si in 0..slots.len() {
+        free_slab(slots[si].slab_addr, slots[si].slab_cap);
+    }
+
+    if in_place && dirty {
+        _ := host::close(tmp_fd);
+        if !write_ok {
+            fs::remove_file(&tmp_path[..]).ignore();
+            return false;
+        }
+        match fs::rename(&tmp_path[..], orig_path) {
+            Ok(_) => return true,
+            Err(_) => {
+                fs::remove_file(&tmp_path[..]).ignore();
+                return false;
+            }
+        }
+    }
+    write_ok
+}
+
+fn process_file_path(
+    fpath: &[u8],
+    re: &regex::Regex,
+    tmpl: &regex::ReplaceTemplate,
+    max_repl: u64,
+    threads: u64,
+    in_place: bool,
+    out_fd: u64
+) -> bool {
+    inp := open_mapped(fpath);
+    if !inp.ok { return false; }
+    ok := process_buffer(input_slice(&inp), re, tmpl, max_repl, threads, in_place, fpath, out_fd);
+    close_mapped(&inp);
+    ok
+}
+
+fn read_all_stdin() -> []u8 {
+    mut data := []u8();
+    mut tmp: [65536]u8 = [0; 65536];
+    loop {
+        got := host::read_into(0, &mut tmp[..]);
+        if got == 0 || got > 18446744073709547520 { break; }
+        data.append(&tmp[0..got]);
+    }
+    data
+}
+
+fn print_help() {
+    write_out(b"gsd 0.1.0 - zero-libc parallel AVX2 search & replace (sd compatible)\n\nUsage: gsd [OPTIONS] FIND REPLACE [FILES...]\n\nOptions:\n  -p, --preview               output result to stdout without modifying files\n  -i, --in-place              edit files in-place atomically (default for file args)\n  -F, --fixed-strings         treat FIND and REPLACE as literal strings\n  -f, --flags <FLAGS>         regex flags: i (icase), c (case), m (multiline), e (single-line), s (dotall), w (word)\n  -n, --max-replacements <N>  limit replacements per input (0 = unlimited)\n  -j, --threads <N>           worker threads for large files (default: auto)\n  -V, --version               print version\n  -h, --help                  show this help\n");
+}
+
+fn main() {
+    args := env::args();
+    mut opts := regex::default_options();
+    mut preview := false;
+    mut max_repl: u64 = 0;
+    mut threads: u64 = 0;
+    mut pos_args := [][]u8();
+    mut end_opts := false;
+    mut i: u64 = 1;
+
+    while i < args.len() {
+        a := args[i].bytes();
+        if !end_opts && a.len() >= 2 && a[0] == 45 {
+            if eq_b(a, b"--") { end_opts = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"-h") || eq_b(a, b"--help") { print_help(); return; }
+            if eq_b(a, b"-V") || eq_b(a, b"--version") { write_out(b"gsd 0.1.0\n"); return; }
+            if eq_b(a, b"-p") || eq_b(a, b"--preview") || eq_b(a, b"--stdout") { preview = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"-i") || eq_b(a, b"--in-place") { preview = false; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"-F") || eq_b(a, b"--fixed-strings") || eq_b(a, b"-s") || eq_b(a, b"--string-mode") {
+                opts.literal = true;
+                i = i.wrap_add(1);
+                continue;
+            }
+            if eq_b(a, b"-f") || eq_b(a, b"--flags") {
+                i = i.wrap_add(1);
+                if i >= args.len() { write_err(b"gsd: -f requires a flag string\n"); host::exit(2); }
+                fl := args[i].bytes();
+                for fc in fl {
+                    if fc == 105 { opts.ignore_case = true; }
+                    else if fc == 99 { opts.ignore_case = false; }
+                    else if fc == 109 { opts.multi_line = true; }
+                    else if fc == 101 { opts.multi_line = false; }
+                    else if fc == 115 { opts.dot_all = true; }
+                    else if fc == 119 { opts.word_boundary = true; }
+                    else { write_err(b"gsd: unknown regex flag\n"); host::exit(2); }
+                }
+                i = i.wrap_add(1);
+                continue;
+            }
+            if eq_b(a, b"-n") || eq_b(a, b"--max-replacements") {
+                i = i.wrap_add(1);
+                if i >= args.len() { write_err(b"gsd: -n requires a number\n"); host::exit(2); }
+                (ok, v) := parse_u64(args[i].bytes());
+                if !ok { write_err(b"gsd: invalid -n value\n"); host::exit(2); }
+                max_repl = v;
+                i = i.wrap_add(1);
+                continue;
+            }
+            if eq_b(a, b"-j") || eq_b(a, b"--threads") {
+                i = i.wrap_add(1);
+                if i >= args.len() { write_err(b"gsd: -j requires a number\n"); host::exit(2); }
+                (ok, v) := parse_u64(args[i].bytes());
+                if !ok { write_err(b"gsd: invalid -j value\n"); host::exit(2); }
+                threads = v;
+                i = i.wrap_add(1);
+                continue;
+            }
+            write_err(b"gsd: unknown option\n");
+            host::exit(2);
+        }
+        pos_args.push(a.to_vec());
+        i = i.wrap_add(1);
+    }
+
+    if pos_args.len() < 2 {
+        write_err(b"gsd: expected FIND and REPLACE arguments\n");
+        host::exit(2);
+    }
+
+    re := match regex::Regex::compile(&pos_args[0][..], opts) {
+        Ok(r) => r,
+        Err(e) => {
+            write_err(b"gsd: invalid regex: ");
+            write_err(e.message.bytes());
+            write_err(b"\n");
+            host::exit(2);
+            return;
+        }
+    };
+    tmpl := regex::parse_replacement(&pos_args[1][..], opts.literal);
+
+    if pos_args.len() == 2 {
+        data := read_all_stdin();
+        if !process_buffer(&data[..], &re, &tmpl, max_repl, threads, false, b"", 1) {
+            write_err(b"gsd: write failed\n");
+            host::exit(1);
+        }
+        return;
+    }
+
+    mut had_err := false;
+    mut fi: u64 = 2;
+    while fi < pos_args.len() {
+        fpath := &pos_args[fi][..];
+        if eq_b(fpath, b"-") {
+            data := read_all_stdin();
+            if !process_buffer(&data[..], &re, &tmpl, max_repl, threads, false, b"", 1) {
+                write_err(b"gsd: write failed\n");
+                had_err = true;
+            }
+        } else {
+            if !process_file_path(fpath, &re, &tmpl, max_repl, threads, !preview, 1) {
+                write_err(b"gsd: failed processing file: ");
+                write_err(fpath);
+                write_err(b"\n");
+                had_err = true;
+            }
+        }
+        fi = fi.wrap_add(1);
+    }
+    if had_err { host::exit(1); }
+}
