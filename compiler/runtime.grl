@@ -1336,9 +1336,11 @@ fn rt_errno_pos(r: u64) -> u64 {
 //     local and cross-thread double-free detection with zero atomics on local alloc/free.
 //   - Lock-free MPSC `remote_free` stack (`slab + 24`) for cross-thread frees; empty slabs return
 //     60 KiB / 64 KiB back to the OS via `madvise(MADV_DONTNEED)`.
-//   - Large allocations (> 16 KiB): 64-byte aligned page mappings (`arena + 64` payload, header
-//     `{usable, state}` at `ptr - 16`) with 2-block reuse cache up to 2 MiB and `mremap` growth
-//     for >= 512 KiB.
+//   - Large allocations (> 16 KiB): 64-byte aligned page mappings (`arena + off` payload with
+//     16-way 256-byte cache-color staggering `off = 64 + ((color & 15) << 8)` inside the first
+//     4 KiB page to eliminate 4K-aliasing and THP cache-set conflicts across parallel arrays;
+//     header `{off, usable, state}` at `ptr - 24`) with bounded reuse cache up to 2 MiB and
+//     `mremap` growth for >= 512 KiB.
 //
 // Global allocator state inside `raw_state() + 256..1919`:
 //   256..455   st_active[25]    single-threaded active slab per class
@@ -1350,6 +1352,7 @@ fn rt_errno_pos(r: u64) -> u64 {
 //   1128       empty_count      count of slabs in empty_slabs
 //   1136       fresh_slab_ptr   bump pointer inside current 2 MiB superblock
 //   1144       fresh_slab_left  untouched 64 KiB slabs remaining in current superblock
+//   1152       large_color      16-way 256-byte cache-color counter for large mappings
 //   1160       meta_arenas      radix L1/L2 mappings unmapped at rt_shutdown
 //
 // 3-state futex lock (`0 = unlocked`, `1 = locked`, `2 = contended`): spins briefly then sleeps in
@@ -1504,11 +1507,11 @@ fn rt_usable_bytes(need: u64) -> u64 {
         return rt_class_size(rt_alloc_class(need));
     }
     mut mapsize: u64 = 32768;
-    want := need.wrap_add(64);
+    want := need.wrap_add(4096);
     while mapsize < want {
         mapsize = mapsize.wrap_add(mapsize);
     }
-    return mapsize.wrap_sub(64);
+    return mapsize.wrap_sub(4096);
 }
 fn rt_large_bin(mapsize: u64) -> u64 {
     mut s: u64 = 32768;
@@ -1747,9 +1750,12 @@ fn rt_zero(p: u64, n: u64) -> u64 {
     return 0;
 }
 
-// ---- Large allocations (> 16 KiB): 64-byte aligned arena mappings (`arena + 64` payload) -------
+// ---- Large allocations (> 16 KiB): 64-byte aligned, cache-color staggered arena mappings -------
+// Layout: arena+0 = next_arena, arena+8 = mapsize, arena+16 = cache_next (when in large_free),
+// ptr = arena + off where off = 64 + ((color & 15) << 8) in [64..3904] (always inside page 0),
+// ptr-24 = off, ptr-16 = usable (mapsize - off), ptr-8 = 1 (live large allocation).
 fn rt_own_arena(ptr: u64) -> u64 {
-    return ptr.wrap_sub(64);
+    return ptr.wrap_sub(raw_load(ptr.wrap_sub(24)));
 }
 fn rt_alloc_large_locked(n: u64, from: u64, clear: u64) -> u64 {
     if 1152921504606846976 < n {
@@ -1757,17 +1763,22 @@ fn rt_alloc_large_locked(n: u64, from: u64, clear: u64) -> u64 {
     }
     state := raw_state();
     mut mapsize: u64 = 32768;
-    want := n.wrap_add(64);
+    want := n.wrap_add(4096);
     while mapsize < want {
         mapsize = mapsize.wrap_add(mapsize);
     }
+    color := raw_load(state + 1152);
+    raw_store(state + 1152, color.wrap_add(1));
+    off := 64 + ((color & 15) << 8);
     lbin := rt_large_bin(mapsize);
     head := state + 856 + lbin * 8;
     cached := raw_load(head);
     if cached != 0 {
-        raw_store(head, raw_load(cached + 56));
-        raw_store(cached + 56, 1);
-        ptr := cached + 64;
+        raw_store(head, raw_load(cached + 16));
+        ptr := cached.wrap_add(off);
+        raw_store(ptr.wrap_sub(24), off);
+        raw_store(ptr.wrap_sub(16), mapsize.wrap_sub(off));
+        raw_store(ptr.wrap_sub(8), 1);
         if from < clear {
             rt_clear_range(ptr, from, clear);
         }
@@ -1784,16 +1795,19 @@ fn rt_alloc_large_locked(n: u64, from: u64, clear: u64) -> u64 {
     raw_store(arena, raw_load(state + 32));
     raw_store(arena + 8, mapsize);
     raw_store(state + 32, arena);
-    raw_store(arena + 48, mapsize.wrap_sub(64));
-    raw_store(arena + 56, 1);
+    ptr := arena.wrap_add(off);
+    raw_store(ptr.wrap_sub(24), off);
+    raw_store(ptr.wrap_sub(16), mapsize.wrap_sub(off));
+    raw_store(ptr.wrap_sub(8), 1);
     raw_atomic_fetch_add(state + 24, 1);
-    return arena + 64;
+    return ptr;
 }
 fn rt_free_large_locked(p: u64) -> u64 {
     state := raw_state();
-    arena := p.wrap_sub(64);
-    usable := raw_load(p.wrap_sub(16));
-    mapsize := usable.wrap_add(64);
+    off := raw_load(p.wrap_sub(24));
+    arena := p.wrap_sub(off);
+    mapsize := raw_load(arena + 8);
+    raw_store(p.wrap_sub(8), 0);
     if mapsize < 2097153 {
         lbin := rt_large_bin(mapsize);
         head := state + 856 + lbin * 8;
@@ -1802,14 +1816,14 @@ fn rt_free_large_locked(p: u64) -> u64 {
         mut cur := first;
         while cur != 0 {
             count = count.wrap_add(1);
-            cur = raw_load(cur + 56);
+            cur = raw_load(cur + 16);
         }
         mut limit: u64 = 8;
         if 262144 < mapsize {
             limit = 1;
         }
         if count < limit {
-            raw_store(arena + 56, first);
+            raw_store(arena + 16, first);
             raw_store(head, arena);
             raw_atomic_fetch_sub(state + 24, 1);
             return 0;
@@ -1823,10 +1837,9 @@ fn rt_free_large_locked(p: u64) -> u64 {
         }
         link = next;
     }
-    length := raw_load(arena + 8);
     raw_store(link, raw_load(arena));
     raw_atomic_fetch_sub(state + 24, 1);
-    err := rt_syscall_low(11, arena, length, 0);
+    err := rt_syscall_low(11, arena, mapsize, 0);
     if rt_error(err) {
         rt_abort();
     }
@@ -2570,16 +2583,17 @@ fn rt_grow(ptr: u64, used: u64, need: u64) -> u64 {
         }
         return ptr;
     }
-    old_map := usable.wrap_add(64);
+    off := raw_load(ptr.wrap_sub(24));
+    arena := ptr.wrap_sub(off);
+    old_map := raw_load(arena + 8);
     if (old_map < 524288) == 0 {
         mut new_map := old_map;
-        want := need.wrap_add(64);
+        want := need.wrap_add(4096);
         while new_map < want {
             new_map = new_map.wrap_add(new_map);
         }
         rt_allocator_lock();
         state := raw_state();
-        arena := ptr.wrap_sub(64);
         mut link := state + 32;
         while raw_load(link) != arena {
             next := raw_load(link);
@@ -2588,7 +2602,7 @@ fn rt_grow(ptr: u64, used: u64, need: u64) -> u64 {
             }
             link = next;
         }
-        moved := rt_syscall4(25, arena, raw_load(arena + 8), new_map, 1);
+        moved := rt_syscall4(25, arena, old_map, new_map, 1);
         if rt_error(moved) {
             rt_allocator_unlock();
             rt_oom(need);
@@ -2598,9 +2612,10 @@ fn rt_grow(ptr: u64, used: u64, need: u64) -> u64 {
         }
         raw_store(link, moved);
         raw_store(moved + 8, new_map);
-        raw_store(moved + 48, new_map.wrap_sub(64));
+        new_ptr := moved.wrap_add(off);
+        raw_store(new_ptr.wrap_sub(16), new_map.wrap_sub(off));
         rt_allocator_unlock();
-        return moved + 64;
+        return new_ptr;
     }
     mut fresh: u64 = 0;
     if raw_load(raw_state().wrap_add(3416)) == 0 {
@@ -2630,16 +2645,17 @@ fn rt_grow_raw(ptr: u64, used: u64, need: u64) -> u64 {
     if need <= usable {
         return ptr;
     }
-    old_map := usable.wrap_add(64);
+    off := raw_load(ptr.wrap_sub(24));
+    arena := ptr.wrap_sub(off);
+    old_map := raw_load(arena + 8);
     if (old_map < 524288) == 0 {
         mut new_map := old_map;
-        want := need.wrap_add(64);
+        want := need.wrap_add(4096);
         while new_map < want {
             new_map = new_map.wrap_add(new_map);
         }
         rt_allocator_lock();
         state := raw_state();
-        arena := ptr.wrap_sub(64);
         mut link := state + 32;
         while raw_load(link) != arena {
             next := raw_load(link);
@@ -2648,7 +2664,7 @@ fn rt_grow_raw(ptr: u64, used: u64, need: u64) -> u64 {
             }
             link = next;
         }
-        moved := rt_syscall4(25, arena, raw_load(arena + 8), new_map, 1);
+        moved := rt_syscall4(25, arena, old_map, new_map, 1);
         if rt_error(moved) {
             rt_allocator_unlock();
             rt_oom(need);
@@ -2658,9 +2674,10 @@ fn rt_grow_raw(ptr: u64, used: u64, need: u64) -> u64 {
         }
         raw_store(link, moved);
         raw_store(moved + 8, new_map);
-        raw_store(moved + 48, new_map.wrap_sub(64));
+        new_ptr := moved.wrap_add(off);
+        raw_store(new_ptr.wrap_sub(16), new_map.wrap_sub(off));
         rt_allocator_unlock();
-        return moved + 64;
+        return new_ptr;
     }
     fresh := rt_alloc_unzeroed(need);
     rt_copy_bytes(fresh, ptr, used);
