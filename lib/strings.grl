@@ -408,6 +408,87 @@ fn utf8_error_tail(s: &[u8], start: u64) -> Utf8Error {
     Utf8Error { valid_up_to: n, error_len: 0 }
 }
 
+fn block32_ptr<a>(_anchor: &a [u8], addr: u64) -> &a [32]u8 {
+    unsafe {
+        from_exposed<[32]u8>(addr).as_ref()
+    }
+}
+
+// Rewinds `at` (which must be >= 3 and follow a validated prefix) by 0..3 bytes to the start of any
+// incomplete multi-byte UTF-8 sequence ending at `at`.
+fn utf8_rewind_incomplete(s: &[u8], ptr: u64, at: u64) -> u64 {
+    unsafe {
+        if from_exposed<u8>(ptr.wrap_add(at.wrap_sub(1))).read() >= 0xC2 {
+            return at.wrap_sub(1);
+        }
+        if from_exposed<u8>(ptr.wrap_add(at.wrap_sub(2))).read() >= 0xE0 {
+            return at.wrap_sub(2);
+        }
+        if from_exposed<u8>(ptr.wrap_add(at.wrap_sub(3))).read() >= 0xF0 {
+            return at.wrap_sub(3);
+        }
+    }
+    at
+}
+
+// Leaf 32-byte SIMD RFC-3629 UTF-8 validator over `s[start..end]` (requires `start >= 3`,
+// `end <= s.len()`, and `s[0..start]` valid UTF-8 ending at a clean scalar boundary).
+// Returns `true` iff every lane in `[start .. start + ((end - start) & ~31))` satisfies RFC 3629
+// relative to its three preceding bytes (with any incomplete sequence in the last 1..3 bytes
+// handled by the caller via `utf8_rewind_incomplete`).
+// Uses only SSE2-packed `u8x32` ops (`and`/`or`/`xor`/`max`/`eq`/`ne`) so both LLVM AVX2 and
+// the native x86-64 backend emit packed vector instructions instead of scalar lane loops.
+fn utf8_simd_run(s: &[u8], ptr: u64, start: u64, end: u64) -> bool {
+    v80 := u8x32::splat(0x80);
+    v90 := u8x32::splat(0x90);
+    vA0 := u8x32::splat(0xA0);
+    vC0 := u8x32::splat(0xC0);
+    vC2 := u8x32::splat(0xC2);
+    vE0 := u8x32::splat(0xE0);
+    vED := u8x32::splat(0xED);
+    vF0 := u8x32::splat(0xF0);
+    vF4 := u8x32::splat(0xF4);
+    vF5 := u8x32::splat(0xF5);
+    vFE := u8x32::splat(0xFE);
+    mut err := m8x32::splat(false);
+    mut i := start;
+    while i.wrap_add(32) <= end {
+        c := u8x32::load(block32_ptr(s, ptr.wrap_add(i)), 0);
+        p1 := u8x32::load(block32_ptr(s, ptr.wrap_add(i.wrap_sub(1))), 0);
+        p2 := u8x32::load(block32_ptr(s, ptr.wrap_add(i.wrap_sub(2))), 0);
+        p3 := u8x32::load(block32_ptr(s, ptr.wrap_add(i.wrap_sub(3))), 0);
+        bad_byte := (c & vFE).eq(vC0) | c.max(vF5).eq(c);
+        expect_cont := p1.max(vC2).eq(p1) | p2.max(vE0).eq(p2) | p3.max(vF0).eq(p3);
+        is_cont := (c & vC0).eq(v80);
+        bad_cont := is_cont ^ expect_cont;
+        mA0 := c.max(vA0);
+        m90 := c.max(v90);
+        special := (p1.eq(vE0) & mA0.ne(c))
+            | (p1.eq(vED) & mA0.eq(c))
+            | (p1.eq(vF0) & m90.ne(c))
+            | (p1.eq(vF4) & m90.eq(c));
+        err = err | bad_byte | bad_cont | special;
+        i = i.wrap_add(32);
+    }
+    !err.any()
+}
+
+// Leaf 64-byte SIMD ASCII skip: advances from `start` while 64-byte blocks are all `< 0x80`.
+fn utf8_skip_ascii64(s: &[u8], ptr: u64, start: u64, n: u64) -> u64 {
+    v80 := u8x32::splat(0x80);
+    v0 := u8x32::splat(0);
+    mut i := start;
+    while i.wrap_add(64) <= n {
+        a := u8x32::load(block32_ptr(s, ptr.wrap_add(i)), 0);
+        b := u8x32::load(block32_ptr(s, ptr.wrap_add(i.wrap_add(32))), 0);
+        if !((a | b) & v80).eq(v0).all() {
+            return i;
+        }
+        i = i.wrap_add(64);
+    }
+    i
+}
+
 fn utf8_error_at(s: &[u8]) -> Utf8Error {
     n := s.len();
     if n < 4 {
@@ -417,33 +498,69 @@ fn utf8_error_at(s: &[u8]) -> Utf8Error {
     hi_mask: u64 = 0x8080_8080_8080_8080;
     hi4_mask: u64 = 0x8080_8080;
     mut i: u64 = 0;
-    unsafe {
-        while i.wrap_add(8) <= n {
-            mut w := from_exposed<u64>(ptr.wrap_add(i)).read_unaligned();
-            if (w & hi_mask) == 0 {
-                i = i.wrap_add(8);
-                if i.wrap_add(8) > n {
-                    break;
+    if n >= 64 {
+        i = utf8_skip_ascii64(s, ptr, 0, n);
+        if i == n {
+            return Utf8Error { valid_up_to: n, error_len: 0 };
+        }
+        // Ensure `i >= 3` at a clean scalar boundary before entering the SIMD lookback window.
+        unsafe {
+            while i < 3 {
+                u := from_exposed<u32>(ptr.wrap_add(i)).read_unaligned().u64();
+                m := UTF8_META[u & 0xFF];
+                b1 := (u >> 8) & 0xFF;
+                lo1 := (m >> 8) & 0xFF;
+                span1 := (m >> 16) & 0xFF;
+                top16 := u >> 16;
+                cmask := (m >> 24) & 0xFFFF;
+                cwant := (m >> 40) & 0xFFFF;
+                if ((b1.wrap_sub(lo1) & 0xFF) > span1) || ((top16 & cmask) != cwant) {
+                    return utf8_error_tail(s, i);
                 }
-                w = from_exposed<u64>(ptr.wrap_add(i)).read_unaligned();
-                if (w & hi_mask) == 0 {
-                    i = i.wrap_add(8);
-                    // Only promote to 32-byte stride after 16 consecutive ASCII bytes.
-                    while i.wrap_add(32) <= n {
-                        w0 := from_exposed<u64>(ptr.wrap_add(i)).read_unaligned();
-                        w1 := from_exposed<u64>(ptr.wrap_add(i.wrap_add(8))).read_unaligned();
-                        w2 := from_exposed<u64>(ptr.wrap_add(i.wrap_add(16))).read_unaligned();
-                        w3 := from_exposed<u64>(ptr.wrap_add(i.wrap_add(24))).read_unaligned();
-                        if ((w0 | w1 | w2 | w3) & hi_mask) != 0 {
-                            break;
-                        }
-                        i = i.wrap_add(32);
+                i = i.wrap_add(m & 7);
+            }
+        }
+        // Validate in doubling SIMD runs (256..16384 bytes) so mixed UTF-8 has near-zero branch
+        // overhead, pure ASCII re-enters `utf8_skip_ascii64`, and malformed inputs fail quickly.
+        mut run: u64 = 256;
+        while i.wrap_add(32) <= n {
+            avail := n.wrap_sub(i) & 0xFFFF_FFFF_FFFF_FFE0;
+            mut take := avail;
+            if take > run {
+                take = run;
+            }
+            if !utf8_simd_run(s, ptr, i, i.wrap_add(take)) {
+                return utf8_error_tail(s, utf8_rewind_incomplete(s, ptr, i));
+            }
+            i = i.wrap_add(take);
+            if run < 16384 {
+                run = run << 1;
+            }
+            // Probe for a 64-byte ASCII run once the current block finishes at a clean boundary.
+            if i.wrap_add(64) <= n {
+                rew := utf8_rewind_incomplete(s, ptr, i);
+                if rew == i {
+                    next := utf8_skip_ascii64(s, ptr, i, n);
+                    if next > i {
+                        i = next;
+                        run = 256;
                     }
-                    continue;
                 }
             }
-            // `w` contains at least one non-ASCII byte in [i .. i+8); consume all bytes up to i+8
-            // (or finish the scalar starting inside [i .. i+8)) with branchless UTF8_META.
+        }
+        i = utf8_rewind_incomplete(s, ptr, i);
+        if i < n {
+            return utf8_error_tail(s, i);
+        }
+        return Utf8Error { valid_up_to: n, error_len: 0 };
+    }
+    unsafe {
+        while i.wrap_add(8) <= n {
+            w := from_exposed<u64>(ptr.wrap_add(i)).read_unaligned();
+            if (w & hi_mask) == 0 {
+                i = i.wrap_add(8);
+                continue;
+            }
             if (w & hi4_mask) == 0 {
                 i = i.wrap_add(4);
             }
@@ -473,20 +590,69 @@ fn utf8_error_at(s: &[u8]) -> Utf8Error {
 // For a nonempty needle, len is an unambiguous miss. Keep offsets relative to the
 // original view so splitting need not build a new suffix view for each search.
 fn swar_lowest_byte(found: u64) -> u64 {
-    mut low := found & found.wrap_mul(0xFFFF_FFFF_FFFF_FFFF);
-    mut k: u64 = 0;
-    if 4294967296 <= low {
-        k = 4;
-        low = low >> 32;
+    found.trailing_zeros().u64() >> 3
+}
+
+// Leaf 32-byte SIMD two-byte guard scan: returns the first 32-byte window offset in `start..limit`
+// where some lane matches both `first` at `i+k` and `last` at `i+off+k`, or the first offset with
+// `i + 32 > limit`. Uses `&[32]u8` via `block32_ptr` for bootstrap-seed compatibility.
+fn scan_simd32(
+    text: &[u8],
+    data: u64,
+    start: u64,
+    limit: u64,
+    off: u64,
+    first: u8,
+    last: u8
+) -> u64 {
+    v0 := u8x32::splat(first);
+    v1 := u8x32::splat(last);
+    vz := u8x32::splat(0);
+    mut i := start;
+    while i.wrap_add(32) <= limit {
+        a := u8x32::load(block32_ptr(text, data.wrap_add(i)), 0);
+        b := u8x32::load(block32_ptr(text, data.wrap_add(i.wrap_add(off))), 0);
+        if ((a ^ v0) | (b ^ v1)).eq(vz).any() {
+            return i;
+        }
+        i = i.wrap_add(32);
     }
-    if 65536 <= low {
-        k = k.wrap_add(2);
-        low = low >> 16;
+    i
+}
+
+fn verify_hits_32(
+    data: u64,
+    ndata: u64,
+    i: u64,
+    off: u64,
+    mid_len: u64,
+    p0: u64,
+    p1: u64,
+    n: u64
+) -> u64 {
+    ones_neg: u64 = 0xFEFE_FEFE_FEFE_FEFF;
+    highs: u64 = 0x8080_8080_8080_8080;
+    all: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    unsafe {
+        d0 := data.wrap_add(i);
+        e0 := d0.wrap_add(off);
+        mut k: u64 = 0;
+        while k < 32 {
+            w := (from_exposed<u64>(d0.wrap_add(k)).read_unaligned() ^ p0) | (
+                from_exposed<u64>(e0.wrap_add(k)).read_unaligned() ^ p1
+            );
+            mut cur := w.wrap_add(ones_neg) & (w ^ all) & highs;
+            while cur != 0 {
+                hit := i.wrap_add(k).wrap_add(swar_lowest_byte(cur));
+                if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
+                    return hit;
+                }
+                cur = cur & cur.wrap_sub(1);
+            }
+            k = k.wrap_add(8);
+        }
     }
-    if 256 <= low {
-        k = k.wrap_add(1);
-    }
-    k
+    n
 }
 
 fn eq_bytes_raw(a: u64, b: u64, len: u64) -> bool {
@@ -552,59 +718,16 @@ fn find_from(text: &[u8], start: u64, needle: &[u8]) -> u64 {
         p1 := last.u64().wrap_mul(ones);
         mut i := start;
         while i.wrap_add(32) <= limit {
-            d0 := data.wrap_add(i);
-            e0 := d0.wrap_add(off);
-            w0 := (from_exposed<u64>(d0).read_unaligned() ^ p0) | (
-                from_exposed<u64>(e0).read_unaligned() ^ p1
-            );
-            f0 := w0.wrap_add(neg_ones) & (w0 ^ all) & highs;
-            w1 := (from_exposed<u64>(d0.wrap_add(8)).read_unaligned() ^ p0) | (
-                from_exposed<u64>(e0.wrap_add(8)).read_unaligned() ^ p1
-            );
-            f1 := w1.wrap_add(neg_ones) & (w1 ^ all) & highs;
-            w2 := (from_exposed<u64>(d0.wrap_add(16)).read_unaligned() ^ p0) | (
-                from_exposed<u64>(e0.wrap_add(16)).read_unaligned() ^ p1
-            );
-            f2 := w2.wrap_add(neg_ones) & (w2 ^ all) & highs;
-            w3 := (from_exposed<u64>(d0.wrap_add(24)).read_unaligned() ^ p0) | (
-                from_exposed<u64>(e0.wrap_add(24)).read_unaligned() ^ p1
-            );
-            f3 := w3.wrap_add(neg_ones) & (w3 ^ all) & highs;
-            if (f0 | f1 | f2 | f3) != 0 {
-                mut cur := f0;
-                while cur != 0 {
-                    hit := i.wrap_add(swar_lowest_byte(cur));
-                    if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
-                        return hit;
-                    }
-                    cur = cur & cur.wrap_sub(1);
-                }
-                cur = f1;
-                while cur != 0 {
-                    hit := i.wrap_add(8).wrap_add(swar_lowest_byte(cur));
-                    if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
-                        return hit;
-                    }
-                    cur = cur & cur.wrap_sub(1);
-                }
-                cur = f2;
-                while cur != 0 {
-                    hit := i.wrap_add(16).wrap_add(swar_lowest_byte(cur));
-                    if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
-                        return hit;
-                    }
-                    cur = cur & cur.wrap_sub(1);
-                }
-                cur = f3;
-                while cur != 0 {
-                    hit := i.wrap_add(24).wrap_add(swar_lowest_byte(cur));
-                    if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
-                        return hit;
-                    }
-                    cur = cur & cur.wrap_sub(1);
-                }
+            win := scan_simd32(text, data, i, limit, off, first, last);
+            if win.wrap_add(32) > limit {
+                i = win;
+                break;
             }
-            i = i.wrap_add(32);
+            hit := verify_hits_32(data, ndata, win, off, mid_len, p0, p1, n);
+            if hit < n {
+                return hit;
+            }
+            i = win.wrap_add(32);
         }
         while i.wrap_add(8) <= limit {
             d0 := data.wrap_add(i);
