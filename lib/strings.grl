@@ -307,31 +307,14 @@ impl [u8] {
                 return None;
             }
         }
-        first := self[i];
-        if ((first | 32) == b'i') || ((first | 32) == b'n') {
-            rest := self[i..n];
-            if strings::ascii_lower_is(rest, "inf") || strings::ascii_lower_is(rest, "infinity") {
-                return Some(float::from_bits_signed(float::INFINITY_BITS, negative));
-            }
-            if strings::ascii_lower_is(rest, "nan") {
-                return Some(float::from_bits_signed(QUIET_NAN_BITS, negative));
-            }
-            return None;
-        }
         int_start := i;
         mut w: u64 = 0;
-        mut sig_digits: u64 = 0;
         while i < n {
             d := self[i].wrap_sub(48);
             if d > 9 {
                 break;
             }
-            if (sig_digits != 0) || (d != 0) {
-                if sig_digits < 19 {
-                    w = w.wrap_mul(10).wrap_add(d.u64());
-                }
-                sig_digits = sig_digits.wrap_add(1);
-            }
+            w = w.wrap_mul(10).wrap_add(d.u64());
             i = i.wrap_add(1);
         }
         int_end := i;
@@ -345,17 +328,26 @@ impl [u8] {
                 if d > 9 {
                     break;
                 }
-                if (sig_digits != 0) || (d != 0) {
-                    if sig_digits < 19 {
-                        w = w.wrap_mul(10).wrap_add(d.u64());
-                    }
-                    sig_digits = sig_digits.wrap_add(1);
-                }
+                w = w.wrap_mul(10).wrap_add(d.u64());
                 i = i.wrap_add(1);
             }
             frac_end = i;
         }
-        if (int_end == int_start) && (frac_end == frac_start) {
+        int_len := int_end.wrap_sub(int_start);
+        frac_len := frac_end.wrap_sub(frac_start);
+        total_digits := int_len.wrap_add(frac_len);
+        if total_digits == 0 {
+            first := self[int_start];
+            if ((first | 32) == b'i') || ((first | 32) == b'n') {
+                rest := self[int_start..n];
+                if strings::ascii_lower_is(rest, "inf")
+                    || strings::ascii_lower_is(rest, "infinity") {
+                    return Some(float::from_bits_signed(float::INFINITY_BITS, negative));
+                }
+                if strings::ascii_lower_is(rest, "nan") {
+                    return Some(float::from_bits_signed(QUIET_NAN_BITS, negative));
+                }
+            }
             return None;
         }
         mut exponent: i64 = 0;
@@ -386,21 +378,16 @@ impl [u8] {
         if i != n {
             return None;
         }
-        // Single-pass Clinger exact fast path: <= 15 significant digits (w < 2^53) and |q| <= 22!
-        if sig_digits <= 15 {
+        // Single-pass exact fast path (Clinger + Eisel-Lemire): <= 19 total digits never overflows
+        // u64 (`10^19 - 1 < u64::MAX`), and `w` is exact even with leading zeros.
+        if total_digits <= 19 {
             if w == 0 {
                 return Some(if negative { -0.0 } else { 0.0 });
             }
-            frac_len := frac_end.wrap_sub(frac_start).wrap_i64();
-            q := exponent.wrap_sub(frac_len);
-            if (q >= -22) && (q <= 22) {
-                x := w.f64();
-                val := if q >= 0 {
-                    x * float::POW10_F64[q.u64()]
-                } else {
-                    x / float::POW10_F64[(0i64.wrap_sub(q)).u64()]
-                };
-                return Some(if negative { -val } else { val });
+            q := exponent.wrap_sub(frac_len.wrap_i64());
+            bits := float::fast_digits_to_bits(w, q);
+            if bits != float::FAST_ERROR {
+                return Some(float::from_bits_signed(bits, negative));
             }
         }
         magnitude := float::digits_to_bits(
