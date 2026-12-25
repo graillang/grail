@@ -161,10 +161,17 @@ for an `Atomic<u64>` (`atomic-element-is-part-of-the-type`).
 - `u8` lanes check at 8 bits, `sum` included. Only `wrap_add`, `wrap_sub`, `wrap_mul` and `wrap_sum` truncate.
 
 **Operations added.**
-- **Shuffles.** `v.shuffle(i0, .., iN-1)` makes lane j v's lane i_j. `v.shuffle2(w, ..)` indexes v
-  followed by w, so indices are below 2N. Indices are literals checked at compile time. In LLVM IR
-  they are one `shufflevector`, which clang turns into `shufps`, `unpcklps` and `movlhps` as the
-  pattern allows. Natively they are lane copies.
+- **Shuffles & byte slides.** `v.shuffle(i0, .., iN-1)` makes lane j v's lane i_j. `v.shuffle2(w, ..)`
+  indexes v followed by w, so indices are below 2N. `cur.slide_prev(prev, k)` shifts `cur` right by `k`
+  lanes pulling the top `k` lanes of `prev`, and `cur.alignr_128(prev, k)` (on `u8x16`/`u8x32`, `0 <= k <= 16`)
+  performs the same shift inside each 128-bit lane (`vpalignr`/`ext`). Indices and distances are literals
+  checked at compile time; all lower to `simd.shuffle` (`shufflevector` in LLVM IR).
+- **Byte swizzle, shifts, and horizontal sum.** On `u8x16`/`u8x32`, `lut.swizzle(idx)` performs an in-lane
+  128-bit byte LUT lookup where `(idx[j] & 0x80) != 0` yields `0` and otherwise `lut[(j/16)*16 + (idx[j] & 15)]`
+  (lowering to `vpshufb` on AVX2, `pshufb` on x86-64-v2, masked `tbl1` on AArch64 NEON, and portable IR on
+  baseline SSE2/RV64/wasm32), and `v.sad_zero()` sums each 8-byte group into `i64x2`/`i64x4` (`vpsadbw`/`psadbw`
+  on x86-64, `uaddlp`+`addp` on AArch64). On all integer vectors, `v.shl(k)` and `v.shr(k)` (`0 <= k < bits`)
+  perform lane-wise immediate shifts (logical on unsigned lanes, arithmetic on signed lanes).
 - **Conversions.**
   - `f32()` on i32 lanes gives the nearest f32.
   - `i32()` on f32 lanes truncates toward zero, trapping on NaN or overflow. `sat_trunc_i32()`

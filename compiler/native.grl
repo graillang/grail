@@ -82834,7 +82834,7 @@ fn simd_emit(c: &mut C, op: &[u8], shape_ty: u64, rty: u64, a: u64, b: u64, thir
     }
     line.push(32);
     push_bytes(&mut line, simd_shape(&mut c, shape_ty));
-    if same(op, "lane") {
+    if same(op, "lane") || same(op, "shl") || same(op, "shr") {
         line.push(32);
         decimal(&mut line, k);
     }
@@ -82892,24 +82892,28 @@ fn simd_check_aligned(c: &mut C, at: u64, align: u64) {
     mark(&mut c, ok);
     return;
 }
-// A literal lane index below `limit` at the cursor, read past.
-fn simd_index_literal(c: &mut C, limit: u64) -> u64 {
+// A non-negative integer literal strictly below `limit` at the cursor, read past.
+fn simd_const_literal(c: &mut C, limit: u64, kind_msg: &[u8], range_msg: &[u8]) -> u64 {
     if kind(&mut c) != 2 {
-        fail(&mut c, "a lane index is an integer literal");
+        fail(&mut c, kind_msg);
     }
     text := tok_text(&mut c, c.pos);
     mut k := 0;
     for i in text.len() {
         if (text[i] < 48) || (57 < text[i]) {
-            fail(&mut c, "a lane index is an integer literal");
+            fail(&mut c, kind_msg);
         }
         k = k * 10 + text[i].u64() - 48;
     }
     if limit <= k {
-        fail(&mut c, "the lane index is past the last lane it can name");
+        fail(&mut c, range_msg);
     }
     advance(&mut c);
     return k;
+}
+// A literal lane index below `limit` at the cursor, read past.
+fn simd_index_literal(c: &mut C, limit: u64) -> u64 {
+    return simd_const_literal(&mut c, limit, "a lane index is an integer literal", "the lane index is past the last lane it can name");
 }
 // The vector of the same lanes and width with another element: bits()/from_bits and conversions.
 fn simd_with_elem(c: &mut C, ty: u64, elem: u64) -> u64 {
@@ -83350,6 +83354,88 @@ fn simd_method(c: &mut C, value: Val, name: &[u8]) -> Val {
         o(&mut c, line);
         return val(dst, ty);
     }
+    if same(name, "slide_prev") && !mask {
+        // `cur.slide_prev(prev, k)`: shift `cur` right by `k` lanes, filling the low `k` lanes
+        // with the high `k` lanes of `prev` (0 <= k <= lanes). Lowers directly to `simd.shuffle`.
+        lanes := simd_lanes(&mut c, ty);
+        prev := simd_vector_arg(&mut c, ty);
+        expect(&mut c, ",");
+        k := simd_const_literal(&mut c, lanes + 1, "a slide distance is an integer literal", "the slide distance exceeds the vector's lane count");
+        expect(&mut c, ")");
+        dst := frame_alloc(&mut c, simd_words(&mut c, ty));
+        zero := imm(&mut c, 0);
+        get(&mut c, dst, "%rdi");
+        get(&mut c, prev, "%rsi");
+        get(&mut c, value.t, "%rdx");
+        get(&mut c, zero, "%rcx");
+        mut line := copy_bytes("simd.shuffle ");
+        push_bytes(&mut line, simd_shape(&mut c, ty));
+        line.push(32);
+        for i in lanes {
+            if i != 0 {
+                line.push(44);
+            }
+            decimal(&mut line, lanes - k + i);
+        }
+        line.push(10);
+        o(&mut c, line);
+        return val(dst, ty);
+    }
+    if same(name, "alignr_128") && !mask && !float && (simd_bits(&mut c, ty) == 8) {
+        // `cur.alignr_128(prev, k)`: in-lane 128-bit right shift by `k` bytes (0 <= k <= 16),
+        // pulling the top `k` bytes of each 128-bit lane from `prev` (matches `vpalignr`).
+        lanes := simd_lanes(&mut c, ty);
+        prev := simd_vector_arg(&mut c, ty);
+        expect(&mut c, ",");
+        k := simd_const_literal(&mut c, 17, "an alignr_128 distance is an integer literal", "an alignr_128 distance must be at most 16");
+        expect(&mut c, ")");
+        dst := frame_alloc(&mut c, simd_words(&mut c, ty));
+        zero := imm(&mut c, 0);
+        get(&mut c, dst, "%rdi");
+        get(&mut c, prev, "%rsi");
+        get(&mut c, value.t, "%rdx");
+        get(&mut c, zero, "%rcx");
+        mut line := copy_bytes("simd.shuffle ");
+        push_bytes(&mut line, simd_shape(&mut c, ty));
+        line.push(32);
+        halves := lanes / 16;
+        for h in halves {
+            for j in 16 {
+                if (h != 0) || (j != 0) {
+                    line.push(44);
+                }
+                if j < k {
+                    decimal(&mut line, h * 16 + (16 - k) + j);
+                } else {
+                    decimal(&mut line, lanes + h * 16 + (j - k));
+                }
+            }
+        }
+        line.push(10);
+        o(&mut c, line);
+        return val(dst, ty);
+    }
+    if same(name, "swizzle") && !mask && !float && (simd_bits(&mut c, ty) == 8) && (ty_mode(&mut c, elem) == 0) {
+        // `lut.swizzle(idx)`: in-lane 128-bit byte table lookup (`vpshufb` / NEON `tbl1`):
+        // lane j is 0 when `(idx[j] & 128) != 0`, else `lut[(j / 16) * 16 + (idx[j] & 15)]`.
+        idx := simd_vector_arg(&mut c, ty);
+        expect(&mut c, ")");
+        return val(simd_emit(&mut c, "swizzle", ty, ty, value.t, idx, SIMD_NONE, SIMD_NONE, 0, false), ty);
+    }
+    if (same(name, "shl") || same(name, "shr")) && !mask && !float {
+        // Lane-wise immediate shift (`0 <= k < bits`): `shl` shifts left; `shr` is logical on
+        // unsigned lanes and arithmetic on signed lanes.
+        k := simd_const_literal(&mut c, simd_bits(&mut c, ty), "a shift count is an integer literal", "the shift count must be below the lane width");
+        expect(&mut c, ")");
+        return val(simd_emit(&mut c, name, ty, ty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, k, false), ty);
+    }
+    if same(name, "sad_zero") && !mask && !float && (simd_bits(&mut c, ty) == 8) && (ty_mode(&mut c, elem) == 0) {
+        // Sum each contiguous 8-byte group into an `i64` lane (`u8x16 -> i64x2`, `u8x32 -> i64x4`),
+        // matching `psadbw`/`vpsadbw` against zero.
+        expect(&mut c, ")");
+        rty := intern_full(&mut c, 36, int_type(&mut c, 64, 1), simd_lanes(&mut c, ty) / 8, []u64());
+        return val(simd_emit(&mut c, "sad_zero", ty, rty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), rty);
+    }
     if same(name, "f32") && !mask && !float && (simd_bits(&mut c, ty) == 32) && (ty_mode(&mut c, elem) != 0) {
         // Each i32 lane to the nearest f32.
         expect(&mut c, ")");
@@ -83480,7 +83566,7 @@ fn simd_method(c: &mut C, value: Val, name: &[u8]) -> Val {
     if mask {
         push_bytes(&mut msg, "`; a mask's methods are select, any, all, not and bitmask");
     } else {
-        push_bytes(&mut msg, "`; its methods are sum, lane, store, store_aligned, shuffle, shuffle2, min, max, eq, ne, lt, le, gt and ge, with wrap_add, wrap_sub, wrap_mul and wrap_sum on integers, to_bits, canonical_bits and mul_add on floats, i32 and sat_trunc_i32 on f32 lanes and f32 on i32 lanes");
+        push_bytes(&mut msg, "`; its methods are sum, lane, store, store_aligned, shuffle, shuffle2, slide_prev, min, max, eq, ne, lt, le, gt and ge, with wrap_add, wrap_sub, wrap_mul, wrap_sum, shl and shr on integers, swizzle, alignr_128 and sad_zero on u8 vectors, to_bits, canonical_bits and mul_add on floats, i32 and sat_trunc_i32 on f32 lanes and f32 on i32 lanes");
     }
     fail(&mut c, msg);
     return val(0, 0);

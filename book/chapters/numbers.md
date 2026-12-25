@@ -166,9 +166,13 @@ where the mask is set, else from `b`), and `m.any()`, `m.all()` and `m.not()` re
 `m32x4::splat(true)` makes one directly. `a < b` on vectors is an error that says to use the method.
 
 `u8x16`, `u8x32`, `u32x4` and `i64x2` hold bytes, unsigned words and 64-bit integers; unsigned lanes
-compare and order as unsigned. `v.shuffle(3, 2, 1, 0)` rearranges lanes, and `v.shuffle2(w, 0, 4, 1,
-5)` picks from `v` followed by `w` (which is how a 4x4 transpose is written); the indices are
-literals. `.f32()` and `.i32()` convert lanes (`.i32()` truncates and checks; `.sat_trunc_i32()`
+compare and order as unsigned. `v.shuffle(3, 2, 1, 0)` rearranges lanes, `v.shuffle2(w, 0, 4, 1,
+5)` picks from `v` followed by `w` (which is how a 4x4 transpose is written), `cur.slide_prev(prev, k)`
+shifts right by `k` lanes pulling from `prev`, and `cur.alignr_128(prev, k)` does the same within each
+128-bit lane on `u8x16`/`u8x32`; the indices and distances are literals. Integer vectors also provide
+immediate lane shifts `v.shl(k)` and `v.shr(k)` (logical on unsigned lanes, arithmetic on signed lanes),
+and `u8x16`/`u8x32` provide `lut.swizzle(idx)` (in-lane 128-bit byte table lookup with bit-7 zeroing,
+matching `vpshufb`/`tbl`) and `v.sad_zero()` (8-byte horizontal sums returning `i64x2`/`i64x4`). `.f32()` and `.i32()` convert lanes (`.i32()` truncates and checks; `.sat_trunc_i32()`
 saturates and turns NaN into zero). On float vectors (`f32x4`, `f32x8`, `f64x2`, `f64x4`),
 `.to_bits()` and `T::from_bits` reinterpret the lanes. `load_aligned` and `store_aligned` promise an
 address aligned to the vector's size, and a program that breaks the promise stops with the address

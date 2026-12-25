@@ -1442,7 +1442,8 @@ fn simd_ops() -> [][]u8 {
         copy_text("copy"), copy_text("any"), copy_text("all"), copy_text("insert"),
         copy_text("topair"), copy_text("frompair"), copy_text("shuffle"),
         copy_text("tof32"), copy_text("toi32"), copy_text("copya"), copy_text("copyd"),
-        copy_text("fma"), copy_text("cvarg"), copy_text("cvret"), copy_text("bitmask")
+        copy_text("fma"), copy_text("cvarg"), copy_text("cvret"), copy_text("bitmask"),
+        copy_text("swizzle"), copy_text("shl"), copy_text("shr"), copy_text("sad_zero")
     ];
 }
 fn simd_number(s: &[u8]) -> u64 {
@@ -3605,6 +3606,90 @@ pub fn simd_expand(o: &mut Out, s: &Simd) {
         for i in n * eb / 8 {
             simd_ldi(&mut o, 0, 1, i * 8, 64);
             simd_sti(&mut o, 0, i * 8, 64);
+        }
+        return;
+    }
+    if op == 36 {
+        // swizzle: in-lane 128-bit byte LUT lookup (vpshufb semantics).
+        for j in n {
+            base := (j / 16) * 16;
+            done := fresh(&mut o);
+            simd_ldx(&mut o, 1, 2, j, 8, true);
+            if o.target == 1 {
+                put(&mut o, "movz x9,#0\ncmp x10,#128\nb.ge ");
+                simd_label(&mut o, done);
+                put(&mut o, "\nand x10,x10,#15\nadd x10,x1,x10\nldrb w9,[x10,#");
+                u64(&mut o, base);
+                put(&mut o, "]\n");
+            } else if o.target == 2 {
+                put(&mut o, "li t0,0\nli t2,128\nbge t1,t2,");
+                simd_label(&mut o, done);
+                put(&mut o, "\nandi t1,t1,15\nadd t1,a1,t1\nlbu t0,");
+                u64(&mut o, base);
+                put(&mut o, "(t1)\n");
+            } else {
+                put(&mut o, "xorq %rax,%rax\ncmpq $128,%rcx\njge ");
+                simd_label(&mut o, done);
+                put(&mut o, "\nandq $15,%rcx\naddq %rsi,%rcx\nmovzbq ");
+                u64(&mut o, base);
+                put(&mut o, "(%rcx),%rax\n");
+            }
+            simd_mark(&mut o, done);
+            simd_sti(&mut o, 0, j, 8);
+        }
+        return;
+    }
+    if (op == 37) || (op == 38) {
+        // Lane-wise immediate shift: shl (37), logical shr on unsigned / arithmetic shr on signed (38).
+        for i in n {
+            simd_ldx(&mut o, 0, 1, i * eb, bits, (op == 37) || uns);
+            if s.k != 0 {
+                if o.target == 1 {
+                    if op == 37 {
+                        put(&mut o, "lsl x9,x9,#");
+                    } else if uns {
+                        put(&mut o, "lsr x9,x9,#");
+                    } else {
+                        put(&mut o, "asr x9,x9,#");
+                    }
+                    u64(&mut o, s.k);
+                    put(&mut o, "\n");
+                } else if o.target == 2 {
+                    if op == 37 {
+                        put(&mut o, "slli t0,t0,");
+                    } else if uns {
+                        put(&mut o, "srli t0,t0,");
+                    } else {
+                        put(&mut o, "srai t0,t0,");
+                    }
+                    u64(&mut o, s.k);
+                    put(&mut o, "\n");
+                } else {
+                    if op == 37 {
+                        put(&mut o, "shlq $");
+                    } else if uns {
+                        put(&mut o, "shrq $");
+                    } else {
+                        put(&mut o, "sarq $");
+                    }
+                    u64(&mut o, s.k);
+                    put(&mut o, ",%rax\n");
+                }
+            }
+            simd_sti(&mut o, 0, i * eb, bits);
+        }
+        return;
+    }
+    if op == 39 {
+        // sad_zero: sum each contiguous 8-byte group into a 64-bit integer lane.
+        groups := n / 8;
+        for g in groups {
+            simd_ldx(&mut o, 0, 1, g * 8, 8, true);
+            for j in 7 {
+                simd_ldx(&mut o, 1, 1, g * 8 + j + 1, 8, true);
+                simd_ibin(&mut o, 1);
+            }
+            simd_sti(&mut o, 0, g * 8, 64);
         }
         return;
     }

@@ -676,6 +676,7 @@ struct L {
     // since the entry or the last call (xmm_read).
     xpend: u64,
     xstale: u64,
+    cpu: u64,
     has_round: u64,
     emit_funcs: u64,
     shared_names: [][]u8,
@@ -6207,6 +6208,18 @@ fn simd_indices(from: u64, count: u64) -> []u8 {
     put(&mut t, ">");
     return t;
 }
+fn simd_stride_indices(from: u64, step: u64, count: u64) -> []u8 {
+    mut t := copy("<");
+    for i in count {
+        if i != 0 {
+            put(&mut t, ", ");
+        }
+        put(&mut t, "i32 ");
+        num(&mut t, from + i * step);
+    }
+    put(&mut t, ">");
+    return t;
+}
 // A lane value (an element of type `e`) as the word %rax holds: a zero-extended f32, an f64's
 // bits, an i32 sign-extended.
 fn simd_word(l: &mut L, s: &machine::Simd, e: &[u8]) {
@@ -6651,6 +6664,176 @@ fn lift_simd(l: &mut L, line: &[u8]) {
         put(&mut t, vt);
         v := def(&mut l, t, &[][]u8[w]);
         simd_store(&mut l, vt, v, pd, &s);
+        return;
+    }
+    if op == 36 {
+        // swizzle: in-lane 128-bit byte LUT lookup (vpshufb semantics).
+        pa := address(&mut l, "(%rsi)");
+        pb := address(&mut l, "(%rdx)");
+        b := simd_load(&mut l, vt, pb, &s);
+        if (l.target == 0) && (n == 32) && (l.cpu >= 2) {
+            a := simd_load(&mut l, vt, pa, &s);
+            r := def(&mut l, "call <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8> {}, <32 x i8> {})", &[][]u8[a, b]);
+            simd_store(&mut l, vt, r, pd, &s);
+            return;
+        }
+        if (l.target == 0) && (l.cpu >= 1) {
+            a := simd_load(&mut l, vt, pa, &s);
+            if n == 16 {
+                r := def(&mut l, "call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> {}, <16 x i8> {})", &[][]u8[a, b]);
+                simd_store(&mut l, vt, r, pd, &s);
+                return;
+            }
+            lo_idx := simd_indices(0, 16);
+            hi_idx := simd_indices(16, 16);
+            mut sh_lo := copy("shufflevector <32 x i8> {}, <32 x i8> poison, <16 x i32> ");
+            put(&mut sh_lo, lo_idx);
+            mut sh_hi := copy("shufflevector <32 x i8> {}, <32 x i8> poison, <16 x i32> ");
+            put(&mut sh_hi, hi_idx);
+            a0 := def(&mut l, copy(sh_lo), &[][]u8[copy(a)]);
+            a1 := def(&mut l, copy(sh_hi), &[][]u8[a]);
+            b0 := def(&mut l, sh_lo, &[][]u8[copy(b)]);
+            b1 := def(&mut l, sh_hi, &[][]u8[b]);
+            r0 := def(&mut l, "call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> {}, <16 x i8> {})", &[][]u8[a0, b0]);
+            r1 := def(&mut l, "call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> {}, <16 x i8> {})", &[][]u8[a1, b1]);
+            mut join := copy("shufflevector <16 x i8> {}, <16 x i8> {}, <32 x i32> ");
+            put(&mut join, simd_indices(0, 32));
+            r := def(&mut l, join, &[][]u8[r0, r1]);
+            simd_store(&mut l, vt, r, pd, &s);
+            return;
+        }
+        if l.target == 1 {
+            // AArch64 NEON tbl1 zeroes indices >= 16, whereas vpshufb ignores bits 4..6 and
+            // zeroes only when bit 7 is set. Masking with 0x8F makes tbl1 bit-exact with vpshufb.
+            a := simd_load(&mut l, vt, pa, &s);
+            bn := simd_op2(&mut l, "and", vt, b, simd_splat_const(n, "i8", "143"));
+            if n == 16 {
+                r := def(&mut l, "call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> {}, <16 x i8> {})", &[][]u8[a, bn]);
+                simd_store(&mut l, vt, r, pd, &s);
+                return;
+            }
+            lo_idx := simd_indices(0, 16);
+            hi_idx := simd_indices(16, 16);
+            mut sh_lo := copy("shufflevector <32 x i8> {}, <32 x i8> poison, <16 x i32> ");
+            put(&mut sh_lo, lo_idx);
+            mut sh_hi := copy("shufflevector <32 x i8> {}, <32 x i8> poison, <16 x i32> ");
+            put(&mut sh_hi, hi_idx);
+            a0 := def(&mut l, copy(sh_lo), &[][]u8[copy(a)]);
+            a1 := def(&mut l, copy(sh_hi), &[][]u8[a]);
+            b0 := def(&mut l, sh_lo, &[][]u8[copy(bn)]);
+            b1 := def(&mut l, sh_hi, &[][]u8[bn]);
+            r0 := def(&mut l, "call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> {}, <16 x i8> {})", &[][]u8[a0, b0]);
+            r1 := def(&mut l, "call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> {}, <16 x i8> {})", &[][]u8[a1, b1]);
+            mut join := copy("shufflevector <16 x i8> {}, <16 x i8> {}, <32 x i32> ");
+            put(&mut join, simd_indices(0, 32));
+            r := def(&mut l, join, &[][]u8[r0, r1]);
+            simd_store(&mut l, vt, r, pd, &s);
+            return;
+        }
+        // Portable fallback (baseline SSE2 x86-64, RV64GC, wasm32).
+        mut acc := copy("poison");
+        for j in n {
+            mut ext := copy("extractelement ");
+            put(&mut ext, vt);
+            put(&mut ext, " {}, i32 ");
+            num(&mut ext, j);
+            iv := def(&mut l, ext, &[][]u8[copy(b)]);
+            neg := def(&mut l, "icmp slt i8 {}, 0", &[][]u8[copy(iv)]);
+            low := def(&mut l, "and i8 {}, 15", &[][]u8[iv]);
+            mut off := def(&mut l, "zext i8 {} to i64", &[][]u8[low]);
+            if j >= 16 {
+                off = def(&mut l, "add nuw nsw i64 {}, 16", &[][]u8[off]);
+            }
+            ep := def(&mut l, "getelementptr inbounds i8, ptr {}, i64 {}", &[][]u8[copy(pa), off]);
+            lv := def(&mut l, "load i8, ptr {}, align 1", &[][]u8[ep]);
+            fv := def(&mut l, "select i1 {}, i8 0, i8 {}", &[][]u8[neg, lv]);
+            mut ins := copy("insertelement ");
+            put(&mut ins, vt);
+            put(&mut ins, " {}, i8 {}, i32 ");
+            num(&mut ins, j);
+            acc = def(&mut l, ins, &[][]u8[acc, fv]);
+        }
+        simd_store(&mut l, vt, acc, pd, &s);
+        return;
+    }
+    if (op == 37) || (op == 38) {
+        pa := address(&mut l, "(%rsi)");
+        a := simd_load(&mut l, vi, pa, &s);
+        mut ks := []u8();
+        num(&mut ks, s.k);
+        amt := simd_splat_const(n, ie, ks);
+        mut instr := "shl";
+        if op == 38 {
+            if s.elem == 4 {
+                instr = "lshr";
+            } else {
+                instr = "ashr";
+            }
+        }
+        r := simd_op2(&mut l, instr.bytes(), vi, a, amt);
+        simd_store(&mut l, vi, r, pd, &s);
+        return;
+    }
+    if op == 39 {
+        // sad_zero: sum each contiguous 8-byte group into an i64 lane.
+        pa := address(&mut l, "(%rsi)");
+        a := simd_load(&mut l, vt, pa, &s);
+        groups := n / 8;
+        rt := simd_vec(groups, "i64");
+        mut r := []u8();
+        if (l.target == 0) && (n == 32) && (l.cpu >= 2) {
+            r = def(&mut l, "call <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8> {}, <32 x i8> zeroinitializer)", &[][]u8[a]);
+        } else if l.target == 0 {
+            if n == 16 {
+                r = def(&mut l, "call <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8> {}, <16 x i8> zeroinitializer)", &[][]u8[a]);
+            } else {
+                mut sh_lo := copy("shufflevector <32 x i8> {}, <32 x i8> poison, <16 x i32> ");
+                put(&mut sh_lo, simd_indices(0, 16));
+                mut sh_hi := copy("shufflevector <32 x i8> {}, <32 x i8> poison, <16 x i32> ");
+                put(&mut sh_hi, simd_indices(16, 16));
+                a0 := def(&mut l, sh_lo, &[][]u8[copy(a)]);
+                a1 := def(&mut l, sh_hi, &[][]u8[a]);
+                r0 := def(&mut l, "call <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8> {}, <16 x i8> zeroinitializer)", &[][]u8[a0]);
+                r1 := def(&mut l, "call <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8> {}, <16 x i8> zeroinitializer)", &[][]u8[a1]);
+                r = def(&mut l, "shufflevector <2 x i64> {}, <2 x i64> {}, <4 x i32> <i32 0, i32 1, i32 2, i32 3>", &[][]u8[r0, r1]);
+            }
+        } else {
+            mut zt := copy("zext ");
+            put(&mut zt, vt);
+            put(&mut zt, " {} to ");
+            put(&mut zt, simd_vec(n, "i16"));
+            mut v := def(&mut l, zt, &[][]u8[a]);
+            mut m := n;
+            for _step in 3 {
+                h := m / 2;
+                mvt := simd_vec(m, "i16");
+                hvt := simd_vec(h, "i16");
+                mut sh := copy("shufflevector ");
+                put(&mut sh, mvt);
+                put(&mut sh, " {}, ");
+                put(&mut sh, mvt);
+                put(&mut sh, " poison, ");
+                put(&mut sh, simd_vec(h, "i32"));
+                put(&mut sh, " ");
+                mut ev_t := copy(sh);
+                put(&mut ev_t, simd_stride_indices(0, 2, h));
+                mut od_t := copy(sh);
+                put(&mut od_t, simd_stride_indices(1, 2, h));
+                ev := def(&mut l, ev_t, &[][]u8[copy(v)]);
+                od := def(&mut l, od_t, &[][]u8[v]);
+                v = simd_op2(&mut l, "add", hvt, ev, od);
+                m = h;
+            }
+            mut ft := copy("zext ");
+            put(&mut ft, simd_vec(groups, "i16"));
+            put(&mut ft, " {} to ");
+            put(&mut ft, rt);
+            r = def(&mut l, ft, &[][]u8[v]);
+        }
+        mut st := copy("store ");
+        put(&mut st, rt);
+        put(&mut st, " {}, ptr {}, align 8");
+        emit(&mut l, st, &[][]u8[r, pd]);
         return;
     }
     pa := address(&mut l, "(%rsi)");
@@ -15925,7 +16108,7 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
             }
         }
     }
-    mut l := L { target: target, ir: []u8(), body: []u8(), fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: [][]u8(), addrs: [][]u8(), split: 0, refs: [][]u8(), lifted: [][]u8(), flags: 0, frame: 0, pairs: []u64(), pair_widths: []u64(), pair_written: []u64(), pair_idx: []u64(), fslots: []u64(), fslot_set: []u64(), fops: []u64(), fordinal: 0, verify: verify, hslots: []u64(), hwhat: []u64(), hwidth: []u64(), hslot_idx: []u64(), hesc_slots: []u64(), eon: []u64(), edata: [][]u8(), elen: [][]u8(), edptr: [][]u8(), vk: []u64(), vo: []u64(), vo2: []i64(), hcall: []u64(), hcallwhat: []u64(), hstable: []u64(), hesc: []u64(), cnames: [][]u8(), ccount: []u64(), sibwhat: 0, sibwidth: 0, sd: []u8(), sl: []u8(), fname: []u8(), sibnames: [][]u8(), sibbodies: [][]u8(), eblk: []u64(), elo: []u64(), ehi: []u64(), blk: 0, body_blk: 0, r11sym: []u8(), sitepath: []u8(), siteline: 0, sitecol: 0, fn_sitepath: []u8(), fn_siteline: 0, fn_sitecol: 0, sitedefs: []u8(), sitecount: 0, rdiconst: []u8(), sc_gen: []u64(), sc_pos: []u64(), sc_vals: [][]u8(), sc_epoch: 1, lastload: []u8(), lastconst: []u8(), regconst: [][]u8[[]u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8()], rc_mask: 0, kmap: map_new(16), kvals: [][]u8(), ebase: []u64(), eptrs: set_new(16), hptrs: set_new(16), evals: set_new(16), eslot: []u64(), eslot_epoch: 1, dnames: [][]u8(), dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: []u64(), sl_lines: []u64(), proof: []u64(), rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: [][]u8(), pvptr: [][]u8(), pvoff: []i64(), asmap: map_new(16), asx: [][]u8(), rdxcallee: []u8(), curline: []u8(), sigerr: []u8(), wrong: [][]u8(), area: [][]u8(), areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: []u8(), has_gcap: 0, outer: [][]u8(), outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: [][]u8(), grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: [][]u8(), shared_masks: []u64(), rval: [][]u8(), rvalid: 0, rdirty: 0, rlow8: [][]u8(), rlow8_pend: 0, r_alloca: 0, xval: [][]u8(), xvalid: 0, xdirty: 0, x_alloca: 0, fval: [][]u8(), fvalid: 0, fdirty: 0, f_alloca: 0, fkind: 0, fx: []u8(), fy: []u8(), fr: []u8(), fcached: 0, fn_written: 0, lbl_blk: map_new(16), blk_live_in: []u64(), blk_single_pred: []u64(), snap_idx: []u64(), snaps: []SsaSnap(), flag_after: []u64(), slot_mode: []u64(), sval: [][]u8(), svalid_gen: []u64(), sdirty_gen: []u64(), sdirty_list: []u64(), sgen: 1 };
+    mut l := L { target: target, ir: []u8(), body: []u8(), fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: [][]u8(), addrs: [][]u8(), split: 0, refs: [][]u8(), lifted: [][]u8(), flags: 0, frame: 0, pairs: []u64(), pair_widths: []u64(), pair_written: []u64(), pair_idx: []u64(), fslots: []u64(), fslot_set: []u64(), fops: []u64(), fordinal: 0, verify: verify, hslots: []u64(), hwhat: []u64(), hwidth: []u64(), hslot_idx: []u64(), hesc_slots: []u64(), eon: []u64(), edata: [][]u8(), elen: [][]u8(), edptr: [][]u8(), vk: []u64(), vo: []u64(), vo2: []i64(), hcall: []u64(), hcallwhat: []u64(), hstable: []u64(), hesc: []u64(), cnames: [][]u8(), ccount: []u64(), sibwhat: 0, sibwidth: 0, sd: []u8(), sl: []u8(), fname: []u8(), sibnames: [][]u8(), sibbodies: [][]u8(), eblk: []u64(), elo: []u64(), ehi: []u64(), blk: 0, body_blk: 0, r11sym: []u8(), sitepath: []u8(), siteline: 0, sitecol: 0, fn_sitepath: []u8(), fn_siteline: 0, fn_sitecol: 0, sitedefs: []u8(), sitecount: 0, rdiconst: []u8(), sc_gen: []u64(), sc_pos: []u64(), sc_vals: [][]u8(), sc_epoch: 1, lastload: []u8(), lastconst: []u8(), regconst: [][]u8[[]u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8()], rc_mask: 0, kmap: map_new(16), kvals: [][]u8(), ebase: []u64(), eptrs: set_new(16), hptrs: set_new(16), evals: set_new(16), eslot: []u64(), eslot_epoch: 1, dnames: [][]u8(), dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: []u64(), sl_lines: []u64(), proof: []u64(), rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: [][]u8(), pvptr: [][]u8(), pvoff: []i64(), asmap: map_new(16), asx: [][]u8(), rdxcallee: []u8(), curline: []u8(), sigerr: []u8(), wrong: [][]u8(), area: [][]u8(), areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: []u8(), has_gcap: 0, outer: [][]u8(), outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: [][]u8(), grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, cpu: cpu, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: [][]u8(), shared_masks: []u64(), rval: [][]u8(), rvalid: 0, rdirty: 0, rlow8: [][]u8(), rlow8_pend: 0, r_alloca: 0, xval: [][]u8(), xvalid: 0, xdirty: 0, x_alloca: 0, fval: [][]u8(), fvalid: 0, fdirty: 0, f_alloca: 0, fkind: 0, fx: []u8(), fy: []u8(), fr: []u8(), fcached: 0, fn_written: 0, lbl_blk: map_new(16), blk_live_in: []u64(), blk_single_pred: []u64(), snap_idx: []u64(), snaps: []SsaSnap(), flag_after: []u64(), slot_mode: []u64(), sval: [][]u8(), svalid_gen: []u64(), sdirty_gen: []u64(), sdirty_list: []u64(), sgen: 1 };
     if ranges != 0 {
         for i in facts.items.len() {
             q := &facts.items[i];
@@ -16362,6 +16545,21 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
     }
     if (target == 0) && has(functions, "rt_sha256_ni_loop") {
         emit_shani_helpers(&mut ir, cpu >= 1);
+    }
+    if has(functions, "@llvm.x86.avx2.pshuf.b") {
+        put(&mut ir, "declare <32 x i8> @llvm.x86.avx2.pshuf.b(<32 x i8>, <32 x i8>)\n");
+    }
+    if has(functions, "@llvm.x86.ssse3.pshuf.b.128") {
+        put(&mut ir, "declare <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8>, <16 x i8>)\n");
+    }
+    if has(functions, "@llvm.x86.avx2.psad.bw") {
+        put(&mut ir, "declare <4 x i64> @llvm.x86.avx2.psad.bw(<32 x i8>, <32 x i8>)\n");
+    }
+    if has(functions, "@llvm.x86.sse2.psad.bw") {
+        put(&mut ir, "declare <2 x i64> @llvm.x86.sse2.psad.bw(<16 x i8>, <16 x i8>)\n");
+    }
+    if has(functions, "@llvm.aarch64.neon.tbl1.v16i8") {
+        put(&mut ir, "declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8>, <16 x i8>)\n");
     }
     // Lifted functions native code does not name are internal (inlinable and removable).
     mut thunks := []u8();
