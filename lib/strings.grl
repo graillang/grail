@@ -612,7 +612,7 @@ impl [u8] {
     // `split` with each piece copied out.
     pub fn split_owned(&self, sep: &[u8]) -> [][]u8 {
         parts := self.split(sep);
-        mut out := [][]u8();
+        mut out := [][]u8::with_capacity(parts.len());
         for i in parts.len() {
             out.push(parts[i].to_vec());
         }
@@ -734,30 +734,83 @@ impl str {
     // An empty separator matches every scalar boundary, including both ends. The byte
     // splitter instead matches every byte boundary, including inside multibyte scalars.
     pub fn split(&self, sep: &str) -> []&str {
-        mut out := []&a str();
-        if sep.len() == 0 {
-            bytes := self.bytes();
+        bytes := self.bytes();
+        n := bytes.len();
+        sepb := sep.bytes();
+        if sepb.len() == 1 {
+            sb := sepb[0];
+            cap := if n >= 256 { n >> 5 } else { 4u64 };
+            mut out := []&a str();
+            out.reserve(cap);
+            mut start: u64 = 0;
+            if n < 8 {
+                for i in n {
+                    if bytes[i] == sb {
+                        out.push(text_slice(bytes[start..i]));
+                        start = i.wrap_add(1);
+                    }
+                }
+                out.push(text_slice(bytes[start..n]));
+                return out;
+            }
+            ones: u64 = 0x0101_0101_0101_0101;
+            highs: u64 = 0x8080_8080_8080_8080;
+            all_ones: u64 = 0xffff_ffff_ffff_ffff;
+            pattern := sb.u64().wrap_mul(ones);
+            data := bytes.data_addr();
+            mut i: u64 = 0;
+            while i.wrap_add(8) <= n {
+                w := unsafe { from_exposed<u64>(data.wrap_add(i)).read_unaligned() } ^ pattern;
+                mut found := w.wrap_sub(ones) & (w ^ all_ones) & highs;
+                while found != 0 {
+                    tz := found.trailing_zeros().u64();
+                    at := i.wrap_add(tz >> 3);
+                    out.push(text_slice(bytes[start..at]));
+                    start = at.wrap_add(1);
+                    found = found & found.wrap_sub(1);
+                }
+                i = i.wrap_add(8);
+            }
+            while i < n {
+                if bytes[i] == sb {
+                    out.push(text_slice(bytes[start..i]));
+                    start = i.wrap_add(1);
+                }
+                i = i.wrap_add(1);
+            }
+            out.push(text_slice(bytes[start..n]));
+            return out;
+        }
+        if sepb.len() == 0 {
+            mut out := []&a str();
+            out.reserve(n.wrap_add(2));
             out.push(self[..0]);
-            mut at := 0;
-            while at < bytes.len() {
-                end := at + utf8_width(bytes[at]);
+            mut at: u64 = 0;
+            while at < n {
+                end := at.wrap_add(utf8_width(bytes[at]));
                 out.push(self[at..end]);
                 at = end;
             }
             out.push(self[at..]);
             return out;
         }
-        // A nonempty UTF-8 pattern can only match at scalar boundaries.
-        parts := self.bytes().split(sep.bytes());
-        for i in parts.len() {
-            out.push(text_slice(parts[i]));
+        // A nonempty multi-byte UTF-8 pattern can only match at scalar boundaries.
+        mut out := []&a str();
+        out.reserve(4);
+        mut start: u64 = 0;
+        loop {
+            at := find_from(bytes, start, sepb);
+            out.push(text_slice(bytes[start..at]));
+            if at == n {
+                return out;
+            }
+            start = at.wrap_add(sepb.len());
         }
-        out
     }
     // `split` with each piece copied into a `string` of its own.
     pub fn split_owned(&self, sep: &str) -> []string {
         parts := self.split(sep);
-        mut out := []string();
+        mut out := []string::with_capacity(parts.len());
         for i in parts.len() {
             out.push(parts[i].to_string());
         }
@@ -765,19 +818,87 @@ impl str {
     }
     // The lines (`\n`, with a `\r` before it dropped), as views.
     pub fn lines(&self) -> []&str {
-        parts := self.bytes().lines();
+        bytes := self.bytes();
+        n := bytes.len();
+        if n == 0 {
+            return []&a str();
+        }
+        cap := if n >= 256 { n >> 5 } else { 4u64 };
         mut out := []&a str();
-        for i in parts.len() {
-            out.push(text_slice(parts[i]));
+        out.reserve(cap);
+        mut start: u64 = 0;
+        if n < 8 {
+            for i in n {
+                if bytes[i] == 10 {
+                    mut end := i;
+                    if (end > start) && (bytes[end.wrap_sub(1)] == b'\r') {
+                        end = end.wrap_sub(1);
+                    }
+                    out.push(text_slice(bytes[start..end]));
+                    start = i.wrap_add(1);
+                }
+            }
+            if start < n {
+                out.push(text_slice(bytes[start..n]));
+            }
+            return out;
+        }
+        ones: u64 = 0x0101_0101_0101_0101;
+        highs: u64 = 0x8080_8080_8080_8080;
+        all_ones: u64 = 0xffff_ffff_ffff_ffff;
+        pattern: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+        data := bytes.data_addr();
+        mut i: u64 = 0;
+        while i.wrap_add(8) <= n {
+            w := unsafe { from_exposed<u64>(data.wrap_add(i)).read_unaligned() } ^ pattern;
+            mut found := w.wrap_sub(ones) & (w ^ all_ones) & highs;
+            while found != 0 {
+                tz := found.trailing_zeros().u64();
+                at := i.wrap_add(tz >> 3);
+                mut end := at;
+                if (end > start) && (bytes[end.wrap_sub(1)] == b'\r') {
+                    end = end.wrap_sub(1);
+                }
+                out.push(text_slice(bytes[start..end]));
+                start = at.wrap_add(1);
+                found = found & found.wrap_sub(1);
+            }
+            i = i.wrap_add(8);
+        }
+        while i < n {
+            if bytes[i] == 10 {
+                mut end := i;
+                if (end > start) && (bytes[end.wrap_sub(1)] == b'\r') {
+                    end = end.wrap_sub(1);
+                }
+                out.push(text_slice(bytes[start..end]));
+                start = i.wrap_add(1);
+            }
+            i = i.wrap_add(1);
+        }
+        if start < n {
+            out.push(text_slice(bytes[start..n]));
         }
         out
     }
     // The runs between ASCII whitespace, as views.
     pub fn split_whitespace(&self) -> []&str {
-        parts := self.bytes().split_whitespace();
+        bytes := self.bytes();
+        n := bytes.len();
         mut out := []&a str();
-        for i in parts.len() {
-            out.push(text_slice(parts[i]));
+        out.reserve(4);
+        mut start: u64 = 0;
+        for i in n {
+            b := bytes[i];
+            if (b <= 32) && ((b == 32) || (b == 9) || (b == 10) || (b == 13)) {
+                if i > start {
+                    out.push(text_slice(bytes[start..i]));
+                }
+                start = i.wrap_add(1);
+            }
+        }
+        if n > start {
+            out.push(text_slice(bytes[start..n]));
         }
         out
     }
@@ -826,13 +947,20 @@ impl str {
 // bit set, so only ASCII letters change and the encoding of every other scalar is preserved.
 fn ascii_case(data: &[u8], upper: bool) -> string {
     mut out := data.to_vec();
-    for i in out.len() {
-        b := out[i];
-        if upper && (b'a' <= b) && (b <= b'z') {
-            out[i] = b - 32;
+    n := out.len();
+    if upper {
+        for i in n {
+            b := out[i];
+            if b.wrap_sub(b'a') <= 25 {
+                out[i] = b.wrap_sub(32);
+            }
         }
-        if !upper && (b'A' <= b) && (b <= b'Z') {
-            out[i] = b + 32;
+    } else {
+        for i in n {
+            b := out[i];
+            if b.wrap_sub(b'A') <= 25 {
+                out[i] = b.wrap_add(32);
+            }
         }
     }
     unsafe {
@@ -904,7 +1032,7 @@ impl [string] {
         for i in n {
             total += self[i].bytes().len();
         }
-        mut out := []u8[0; total];
+        out := []u8[0; total];
         dst := out.data_addr();
         mut pos: u64 = 0;
         for i in n {
@@ -944,7 +1072,7 @@ impl<a> [&a str] {
         for i in n {
             total += self[i].bytes().len();
         }
-        mut out := []u8[0; total];
+        out := []u8[0; total];
         dst := out.data_addr();
         mut pos: u64 = 0;
         for i in n {
@@ -983,7 +1111,7 @@ impl [[]u8] {
         for i in n {
             total += self[i].len();
         }
-        mut out := []u8[0; total];
+        out := []u8[0; total];
         dst := out.data_addr();
         mut pos: u64 = 0;
         for i in n {
@@ -1020,7 +1148,7 @@ impl<a> [&a [u8]] {
         for i in n {
             total += self[i].len();
         }
-        mut out := []u8[0; total];
+        out := []u8[0; total];
         dst := out.data_addr();
         mut pos: u64 = 0;
         for i in n {
