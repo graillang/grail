@@ -2848,7 +2848,11 @@ fn rt_grow_seq_raw(s: u64, old: u64, used: u64, need: u64) -> u64 {
     return rt_grow_raw(old, used, need);
 }
 fn rt_new() -> u64 {
-    return rt_alloc(24);
+    p := rt_alloc_unzeroed(24);
+    raw_store(p, 0);
+    raw_store(p.wrap_add(8), 0);
+    raw_store(p.wrap_add(16), 0);
+    return p;
 }
 // Single-allocation vector constructor for `[]T::with_capacity(cap)` when element alignment <= 8.
 // Slab-sized buffers (`cap * stride <= 16360`, fitting in `<= 16 KiB` with the 24-byte header)
@@ -2856,7 +2860,7 @@ fn rt_new() -> u64 {
 // Larger buffers keep a separate backing block so `mremap` can grow them in place.
 fn rt_new_cap(cap: u64, stride: u64) -> u64 {
     if cap == 0 {
-        return rt_alloc(24);
+        return rt_new();
     }
     limit := 1152921504606846976 / stride;
     if limit < cap {
@@ -3918,7 +3922,16 @@ fn rt_enum(tag: u64, payload: u64) -> u64 {
 fn rt_enum_inline(tag: u64, src: u64, bytes: u64) -> u64 {
     p := rt_alloc_unzeroed(8 + bytes);
     raw_store(p, tag);
-    rt_copy_bytes(p + 8, src, bytes);
+    if bytes == 16 {
+        raw_store(p.wrap_add(8), raw_load(src));
+        raw_store(p.wrap_add(16), raw_load(src.wrap_add(8)));
+        return p;
+    }
+    if bytes == 8 {
+        raw_store(p.wrap_add(8), raw_load(src));
+        return p;
+    }
+    rt_copy_bytes(p.wrap_add(8), src, bytes);
     return p;
 }
 // rt_pop_option for an option that holds the element inline: the element's box is freed.
@@ -13912,6 +13925,32 @@ fn rt_push_char(acc: u64, b: u64) -> u64 {
 }
 
 // Byte-lexicographic comparison of two byte sequences / strings / views (op as in rt_int).
+// Byte-slice equality for `n > 16`: 32-byte word loop on native, lowered to a 128-byte `<4 x i64>`
+// SIMD loop in the LLVM backend.
+fn rt_bytes_eq_wide(p: u64, q: u64, n: u64) -> u64 {
+    mut i: u64 = 0;
+    while i.wrap_add(32) <= n {
+        d0 := raw_load(p.wrap_add(i)) ^ raw_load(q.wrap_add(i));
+        d1 := raw_load(p.wrap_add(i.wrap_add(8))) ^ raw_load(q.wrap_add(i.wrap_add(8)));
+        d2 := raw_load(p.wrap_add(i.wrap_add(16))) ^ raw_load(q.wrap_add(i.wrap_add(16)));
+        d3 := raw_load(p.wrap_add(i.wrap_add(24))) ^ raw_load(q.wrap_add(i.wrap_add(24)));
+        if (d0 | d1 | d2 | d3) != 0 {
+            return 0;
+        }
+        i = i.wrap_add(32);
+    }
+    while i.wrap_add(8) <= n {
+        if raw_load(p.wrap_add(i)) != raw_load(q.wrap_add(i)) {
+            return 0;
+        }
+        i = i.wrap_add(8);
+    }
+    off := n.wrap_sub(8);
+    if raw_load(p.wrap_add(off)) != raw_load(q.wrap_add(off)) {
+        return 0;
+    }
+    return 1;
+}
 fn rt_seq_cmp(op: u64, a: u64, b: u64) -> u64 {
     n := raw_load(a.wrap_add(8));
     m := raw_load(b.wrap_add(8));
@@ -13946,33 +13985,7 @@ fn rt_seq_cmp(op: u64, a: u64, b: u64) -> u64 {
                 eq = 0;
             }
         } else {
-            mut i: u64 = 0;
-            while i.wrap_add(32) <= n {
-                d0 := raw_load(p.wrap_add(i)) ^ raw_load(q.wrap_add(i));
-                d1 := raw_load(p.wrap_add(i.wrap_add(8))) ^ raw_load(q.wrap_add(i.wrap_add(8)));
-                d2 := raw_load(p.wrap_add(i.wrap_add(16))) ^ raw_load(q.wrap_add(i.wrap_add(16)));
-                d3 := raw_load(p.wrap_add(i.wrap_add(24))) ^ raw_load(q.wrap_add(i.wrap_add(24)));
-                if (d0 | d1 | d2 | d3) != 0 {
-                    eq = 0;
-                    break;
-                }
-                i = i.wrap_add(32);
-            }
-            if eq != 0 {
-                while i.wrap_add(8) <= n {
-                    if raw_load(p.wrap_add(i)) != raw_load(q.wrap_add(i)) {
-                        eq = 0;
-                        break;
-                    }
-                    i = i.wrap_add(8);
-                }
-                if eq != 0 {
-                    off := n.wrap_sub(8);
-                    if raw_load(p.wrap_add(off)) != raw_load(q.wrap_add(off)) {
-                        eq = 0;
-                    }
-                }
-            }
+            eq = rt_bytes_eq_wide(p, q, n);
         }
         if op == 258 {
             return eq;
