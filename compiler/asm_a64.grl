@@ -44,6 +44,19 @@ pub fn fx_tlv_page() -> u64 {
 pub fn fx_tlv_lo12() -> u64 {
     return 31;
 }
+// ELF TLS descriptors: the adrp page, the resolver's load, its argument, and the call marker.
+pub fn fx_tlsdesc_page() -> u64 {
+    return 32;
+}
+pub fn fx_tlsdesc_ld() -> u64 {
+    return 33;
+}
+pub fn fx_tlsdesc_add() -> u64 {
+    return 34;
+}
+pub fn fx_tlsdesc_call() -> u64 {
+    return 35;
+}
 pub fn fx_adr21() -> u64 {
     return 27;
 }
@@ -433,6 +446,18 @@ fn modified(o: &mut asm_core::A) -> u64 {
     if asm_core::at_src(&o, a0, e, "tprel_lo12_nc") {
         return fx_tprel_lo12();
     }
+    if asm_core::at_src(&o, a0, e, "got") {
+        return fx_got_page();
+    }
+    if asm_core::at_src(&o, a0, e, "got_lo12") {
+        return fx_got_lo12();
+    }
+    if asm_core::at_src(&o, a0, e, "tlsdesc") {
+        return fx_tlsdesc_page();
+    }
+    if asm_core::at_src(&o, a0, e, "tlsdesc_lo12") {
+        return fx_tlsdesc_add();
+    }
     asm_core::fail(&mut o, "unsupported relocation modifier");
     return 0;
 }
@@ -511,7 +536,17 @@ fn mem(o: &mut asm_core::A, base: &mut u64, off: &mut u64, mode: &mut u64) {
         o.at += 1;
         asm_core::skip(&mut o);
         c := asm_core::peek(&o);
-        if (o.macho != 0) && (c != '#') && (c != '-') && ((c < '0') || (c > '9')) {
+        if c == ':' {
+            // `[xN,:tlsdesc_lo12:sym]`: the TLS descriptor's resolver; `:got_lo12:` a GOT entry.
+            mut kind := modified(&mut o);
+            if kind == fx_tlsdesc_add() {
+                kind = fx_tlsdesc_ld();
+            } else if kind != fx_got_lo12() {
+                asm_core::fail(&mut o, "unsupported relocation modifier on a load");
+            }
+            label_ref(&mut o, kind);
+            off.* = 0;
+        } else if (o.macho != 0) && (c != '#') && (c != '-') && ((c < '0') || (c > '9')) {
             // Mach-O `[xN, sym@PAGEOFF]` (or @GOTPAGEOFF, @TLVPPAGEOFF): the offset is the linker's.
             label_ref(&mut o, fx_lo12());
             off.* = 0;
@@ -1405,7 +1440,12 @@ pub fn instruction(o: &mut asm_core::A, a0: u64, e: u64) {
     } else if simple(&o, a0, e, "adrp") {
         d := need_reg(&mut o);
         comma(&mut o);
-        label_ref(&mut o, fx_adrp());
+        asm_core::skip(&mut o);
+        mut page := fx_adrp();
+        if asm_core::peek(&o) == ':' {
+            page = modified(&mut o);
+        }
+        label_ref(&mut o, page);
         word(&mut o, 0x90000000 | rn(d));
     } else if simple(&o, a0, e, "adr") {
         d := need_reg(&mut o);

@@ -24,6 +24,8 @@ function run(cmd, args, opts = {}) {
 const dir = mkdtempSync(join(tmpdir(), 'grail-lib-export-'));
 try {
   writeFileSync(join(dir, 'helper.grl'), `module helper;
+extern "C" fn not_exported(x: i64) -> i64 { return x + 1; }
+pub fn through_callback(x: i64) -> i64 { f := not_exported; return unsafe { f(x) } - 1; }
 pub fn greet(name: &[u8]) -> string {
     mut s := "hello, ".to_string();
     s.append(&name.to_text_lossy());
@@ -34,6 +36,7 @@ pub fn greet(name: &[u8]) -> string {
 
   writeFileSync(join(dir, 'mylib.grl'), `module main;
 use helper;
+use host;
 
 extern "C" lib "c" fn memcpy(dst: CMutPtr, src: CPtr, n: u64) -> CMutPtr;
 
@@ -50,7 +53,7 @@ pub extern "C" fn not_listed(x: i64) -> i64 { return x; }
 
 pub extern "C" as "lib_add_v1" fn lib_add(a: i64, b: i64) -> i64 {
     f := private_cb;
-    return unsafe { f(a) } + b;
+    return helper::through_callback(unsafe { f(a) }) + b;
 }
 
 pub extern "C" as "lib_sum8_v1" fn lib_sum8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
@@ -71,6 +74,11 @@ pub extern "C" as "lib_format_v1" fn lib_format(name: CPtr, name_len: u64, out: 
     return bs.len();
 }
 
+pub extern "C" as "lib_env_v1" fn lib_env() -> i64 {
+    v := host::env("GRAIL_LIB_TEST");
+    return if v == b"set by the host" { 1 } else if v.len() == 0 { 0 } else { -1 };
+}
+
 pub extern "C" as "lib_swap_v1" fn lib_swap(p: &mut Pair) -> i64 {
     tmp := p.a;
     p.a = p.b;
@@ -83,6 +91,7 @@ pub extern "C" as "lib_swap_v1" fn lib_swap(p: &mut Pair) -> i64 {
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct { int64_t a; int64_t b; } Pair;
@@ -90,6 +99,7 @@ extern int64_t lib_add_v1(int64_t a, int64_t b);
 extern int64_t lib_sum8_v1(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h);
 extern uint64_t lib_format_v1(const char *name, uint64_t name_len, char *out, uint64_t out_cap);
 extern int64_t lib_swap_v1(Pair *p);
+extern int64_t lib_env_v1(void);
 
 static void *worker(void *arg) {
     int64_t tid = (int64_t)(intptr_t)arg;
@@ -109,6 +119,9 @@ static void *worker(void *arg) {
 }
 
 int main(void) {
+    assert(lib_env_v1() == 0);
+    setenv("GRAIL_LIB_TEST", "set by the host", 1);
+    assert(lib_env_v1() == 1);
     worker((void *)(intptr_t)0);
     pthread_t th[8];
     for (int i = 0; i < 8; i++) assert(pthread_create(&th[i], NULL, worker, (void *)(intptr_t)(i + 1)) == 0);
@@ -121,7 +134,7 @@ int main(void) {
 }
 `);
 
-  const expectedSyms = ['lib_add_v1', 'lib_format_v1', 'lib_sum8_v1', 'lib_swap_v1'];
+  const expectedSyms = ['lib_add_v1', 'lib_env_v1', 'lib_format_v1', 'lib_sum8_v1', 'lib_swap_v1'];
   const buildCases = [
     ['libdev_w.so', ['build', '--shared', '--no-cache', '--module-root', dir, '-o', join(dir, 'libdev_w.so'), join(dir, 'mylib.grl')]],
     ['libdev.so',   ['build', '--shared', '--module-root', dir, '-o', join(dir, 'libdev.so'), join(dir, 'mylib.grl')]],
@@ -155,6 +168,45 @@ int main(void) {
       assert.equal(res.stdout.trim(), 'C_STRESS_OK', `C PIE caller against ${name}`);
     }
   }
+
+  // AArch64 libraries leave the host's thread pointer alone (Android and ART own it) and reach
+  // their TLS word through a descriptor, which a dlopen'ed object may use; Android names errno's
+  // address differently from glibc.
+  for (const target of ['aarch64', 'android-aarch64']) {
+    const out = join(dir, `lib${target}.a`);
+    writeFileSync(join(dir, 'errno.grl'), `module main;
+extern "C" lib "c" as "__errno_location" fn c_errno() -> CPtr;
+pub extern "C" as "errno_v1" fn errno_word() -> i32 { return unsafe { c_errno().to_vec<i32>(1)[0] }; }
+@if target.env == .android { pub extern "C" as "env_android_v1" fn env_android() -> i32 { return 1; } }
+@if (target.env == .host) && (target.os == .linux) { pub extern "C" as "env_host_v1" fn env_host() -> i32 { return 1; } }
+`);
+    run(compiler, ['build', '--staticlib', '--target', target, '-o', out, join(dir, 'errno.grl')], { cwd: dir });
+    const code = run('llvm-objdump', ['-d', '--no-show-raw-insn', out]).stdout;
+    assert.ok(!/msr\s+TPIDR_EL0/i.test(code), `${target}: a library must not write the thread pointer`);
+    const rel = run('llvm-readelf', ['-r', out]).stdout;
+    assert.ok(rel.includes('R_AARCH64_TLSDESC_CALL') && !rel.includes('R_AARCH64_TLSLE'), `${target}: TLS descriptors only`);
+    const env = run('llvm-nm', ['-g', '--defined-only', out]).stdout.match(/env_\w+/g);
+    assert.deepEqual(env, [target === 'android-aarch64' ? 'env_android_v1' : 'env_host_v1'], `${target}: target.env`);
+    const undefinedSyms = run('llvm-nm', ['-u', out]).stdout;
+    assert.equal(/\b__errno\b/.test(undefinedSyms), target === 'android-aarch64', `${target}: errno symbol`);
+  }
+  // Bionic refuses initial-exec TLS in a dlopen'ed x86-64 library: general dynamic, through one helper.
+  for (const flags of [[], ['--release']]) {
+    const out = join(dir, 'libandroid-x86_64.a');
+    run(compiler, ['build', '--staticlib', ...flags, '--target', 'android-x86_64', '-o', out, join(dir, 'mylib.grl')], { cwd: dir });
+    const rel = run('llvm-readelf', ['-r', out]).stdout;
+    assert.ok(rel.includes('R_X86_64_TLSGD') && !/R_X86_64_(GOTTPOFF|TPOFF)/.test(rel), 'android-x86_64: general dynamic TLS only');
+  }
+  for (const [target, platform] of [['ios-aarch64', 'ios'], ['ios-simulator-aarch64', 'iossimulator']]) {
+    const out = join(dir, `lib${target}.a`);
+    run(compiler, ['build', '--staticlib', '--target', target, '-o', out, join(dir, 'mylib.grl')], { cwd: dir });
+    const syms = run('llvm-nm', ['-g', '--defined-only', out]).stdout.match(/ T _\w+/g).map(s => s.slice(4)).sort();
+    assert.deepEqual(syms, expectedSyms, `${target} exported symbols`);
+    const head = run('llvm-objdump', ['--macho', '--private-headers', out]).stdout;
+    assert.ok(new RegExp(`platform ${platform}\\b`).test(head) && head.includes('__mod_init_func'), `${target}: platform and initializer`);
+  }
+  const program = spawnSync(compiler, ['build', '--target', 'android-aarch64', '-o', join(dir, 'x'), join(dir, 'mylib.grl')], { encoding: 'utf8' });
+  assert.notEqual(program.status, 0, 'android-aarch64 builds only static libraries');
 
   // Grail host executable linking both .so and .a (two independent Grail runtimes in one process)
   for (const [mode, lib] of [['dev', 'libdev.so'], ['rel', 'librel.so'], ['dev', 'libdev.a'], ['rel', 'librel.a']]) {

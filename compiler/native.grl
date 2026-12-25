@@ -1551,6 +1551,12 @@ struct C {
     iface_only_on: u64,
     no_entry: u64,
     pic: u64,
+    // `--target android-x86_64`: bionic refuses the initial-exec TLS an x86-64 library uses
+    // elsewhere (see android_tls).
+    android_x64: u64,
+    android: u64,
+    // `--target ios-aarch64` (1) and `ios-simulator-aarch64` (2): macOS code with iOS's load command.
+    ios: u64,
     lib_mode: u64,
     c_exports: [][]u8,
     iface_used: [][]u8,
@@ -2623,7 +2629,56 @@ fn write_parts(c: &mut C, path: &[u8], text: &[u8]) -> u64 {
 fn x86_atomics(c: &mut C, text: &[u8]) -> bool {
     return ((c.target == 0) || (c.target == 3)) && machine::has_atomics(text);
 }
-fn write_image(c: &mut C, path: &[u8], image: &[u8]) -> u64 {
+// Bionic rejects initial-exec TLS in a dlopen'ed library and has no x86-64 TLS descriptors, so an
+// `android-x86_64` library replaces each load of `rt_tls_record`'s offset, in assembly and in the
+// IR's inline assembly alike, with a call of rt_tls_offset (tls_offset_helper), which keeps every
+// register and the flags. The caller's red zone is stepped over.
+fn android_tls(c: &C, text: []u8) -> []u8 {
+    if c.android_x64 == 0 {
+        return text;
+    }
+    from := "movq rt_tls_record@gottpoff(%rip),".bytes();
+    mut out := []u8();
+    mut i := 0;
+    while i < text.len() {
+        if (text[i] == 109) && (i + from.len() <= text.len()) && same(text[i..i + from.len()], from) {
+            i += from.len();
+            // The destination register, up to the line's or the IR string's end.
+            at := i;
+            while (text[i] != 10) && (text[i] != 34) {
+                i += 1;
+            }
+            // Inside an IR string a new line is spelled `\0A`.
+            nl := if text[i] == 34 { "\\0A" } else { "\n" };
+            push_bytes(&mut out, "leaq -128(%rsp),%rsp");
+            push_bytes(&mut out, nl);
+            push_bytes(&mut out, "pushq %rax");
+            push_bytes(&mut out, nl);
+            push_bytes(&mut out, "call rt_tls_offset");
+            push_bytes(&mut out, nl);
+            push_bytes(&mut out, "xchgq %rax,(%rsp)");
+            push_bytes(&mut out, nl);
+            push_bytes(&mut out, "popq ");
+            push_bytes(&mut out, text[at..i]);
+            push_bytes(&mut out, nl);
+            push_bytes(&mut out, "leaq 128(%rsp),%rsp");
+        } else {
+            out.push(text[i]);
+            i += 1;
+        }
+    }
+    return out;
+}
+fn write_image(c: &mut C, path: &[u8], given: &[u8]) -> u64 {
+    if c.android_x64 != 0 {
+        kept := c.android_x64;
+        text := android_tls(&c, copy_bytes(given));
+        c.android_x64 = 0;
+        wrote := write_image(&mut c, path, text);
+        c.android_x64 = kept;
+        return wrote;
+    }
+    image := given;
     if c.split != 0 {
         return write_parts(&mut c, path, image);
     }
@@ -4906,6 +4961,32 @@ fn darwinify(input: &[u8]) -> []u8 {
     }
     return out;
 }
+// A Mach-O library is one object: only its C exports stay global, so two Grail libraries in one app
+// keep separate runtimes.
+fn darwin_exports_only(c: &C, text: &[u8]) -> []u8 {
+    mut out := []u8();
+    mut start := 0;
+    for i in text.len() {
+        if text[i] == 10 {
+            line := text[start..i];
+            mut keep := true;
+            if (line.len() > 8) && same(line[0..7], ".globl ") {
+                keep = false;
+                for x in c.c_exports.len() {
+                    if (line[7] == 95) && same(line[8..line.len()], c.c_exports[x]) {
+                        keep = true;
+                    }
+                }
+            }
+            if keep {
+                push_bytes(&mut out, line);
+                out.push(10);
+            }
+            start = i + 1;
+        }
+    }
+    return out;
+}
 // The token text already holds the quotes; symbol names never need escapes.
 fn symbol_literal(c: &mut C) -> []u8 {
     if kind(&mut c) != 3 {
@@ -4956,6 +5037,20 @@ fn tls_bridge(c: &mut C) -> bool {
     return (c.plat == 0) && ((c.target == 0) || (c.target == 1) || (c.target == 2));
 }
 // %rax = the current thread pointer: a Grail record or a libc TCB, both self-pointing on x86-64.
+// Whether Grail code runs on the host's thread pointer, with the record in `rt_tls_record`: x86-64
+// Linux, where changing it is a system call, and an AArch64 library, whose host owns tpidr_el0
+// (Android reads its stack guard and ART its thread through it, signal handlers included).
+fn keeps_host_tp(c: &C) -> bool {
+    return (c.plat == 0) && ((c.target == 0) || ((c.target == 1) && (c.pic != 0)));
+}
+// %rax = this thread's record on AArch64 and RISC-V.
+fn record_read(c: &mut C) {
+    if keeps_host_tp(&c) {
+        o(&mut c, "tlsrecget\n");
+    } else {
+        o(&mut c, "tpget\n");
+    }
+}
 fn tp_read(c: &mut C) {
     if c.target == 0 {
         o(&mut c, "movq %fs:0,%rax\n");
@@ -4981,10 +5076,17 @@ fn tls_record_address(c: &mut C) {
         } else {
             o(&mut c, "movq %fs:0,%rax\nleaq rt_tls_record@tpoff(%rax),%rax\n");
         }
+    } else if keeps_host_tp(&c) {
+        o(&mut c, "tlsdescaddr\n");
     } else {
         o(&mut c, "tlsaddr\n");
     }
     return;
+}
+// rt_tls_offset() = `rt_tls_record`'s offset from this thread's %fs base, through the general
+// dynamic TLS call. It keeps every register but %rax, and the flags (0x9c pushfq, 0x9d popfq).
+fn tls_offset_helper(c: &mut C) {
+    o(&mut c, ".text\n.hidden rt_tls_offset\n.globl rt_tls_offset\nrt_tls_offset:\npushq %rbp\nmovq %rsp,%rbp\n.byte 0x9c\npushq %rcx\npushq %rdx\npushq %rsi\npushq %rdi\npushq %r8\npushq %r9\npushq %r10\npushq %r11\nsubq $264,%rsp\nandq $-16,%rsp\nmovups %xmm0,0(%rsp)\nmovups %xmm1,16(%rsp)\nmovups %xmm2,32(%rsp)\nmovups %xmm3,48(%rsp)\nmovups %xmm4,64(%rsp)\nmovups %xmm5,80(%rsp)\nmovups %xmm6,96(%rsp)\nmovups %xmm7,112(%rsp)\nmovups %xmm8,128(%rsp)\nmovups %xmm9,144(%rsp)\nmovups %xmm10,160(%rsp)\nmovups %xmm11,176(%rsp)\nmovups %xmm12,192(%rsp)\nmovups %xmm13,208(%rsp)\nmovups %xmm14,224(%rsp)\nmovups %xmm15,240(%rsp)\n.byte 0x66\nleaq rt_tls_record@tlsgd(%rip),%rdi\n.byte 0x66,0x66,0x48\ncall __tls_get_addr\nsubq %fs:0,%rax\nmovups 0(%rsp),%xmm0\nmovups 16(%rsp),%xmm1\nmovups 32(%rsp),%xmm2\nmovups 48(%rsp),%xmm3\nmovups 64(%rsp),%xmm4\nmovups 80(%rsp),%xmm5\nmovups 96(%rsp),%xmm6\nmovups 112(%rsp),%xmm7\nmovups 128(%rsp),%xmm8\nmovups 144(%rsp),%xmm9\nmovups 160(%rsp),%xmm10\nmovups 176(%rsp),%xmm11\nmovups 192(%rsp),%xmm12\nmovups 208(%rsp),%xmm13\nmovups 224(%rsp),%xmm14\nmovups 240(%rsp),%xmm15\nleaq -72(%rbp),%rsp\npopq %r11\npopq %r10\npopq %r9\npopq %r8\npopq %rdi\npopq %rsi\npopq %rdx\npopq %rcx\n.byte 0x9d\npopq %rbp\nret\n");
 }
 fn tls_load_record(c: &mut C, reg: &[u8]) {
     if c.pic != 0 {
@@ -5050,13 +5152,15 @@ fn tls_thread_stubs(c: &mut C) {
     o(&mut c, ".weak pthread_create\n.weak pthread_detach\n");
     if (c.pic != 0) && (c.target == 0) {
         o(&mut c, ".weak pthread_key_create\n.weak pthread_setspecific\n.weak pthread_key_delete\n");
+    }
+    if c.pic != 0 {
         o(&mut c, ".hidden rt_host_thread\n");
     }
     o(&mut c, ".globl rt_host_thread\nrt_host_thread:\npushq %rbp\nmovq %rsp,%rbp\nsubq $48,%rsp\n");
     o(&mut c, "movq %rdi,-8(%rbp)\nmovq %rsi,-16(%rbp)\nmovq %rsi,-8(%rdi)\nmovl $1,%eax\nmovq %rax,(%rsi)\n");
     // AArch64 and RV64 run Grail on the record and switch to the TCB around pthread_create; x86-64
     // already runs on the TCB (raw_tp_get), so it switches nothing.
-    if c.target != 0 {
+    if !keeps_host_tp(&c) {
         tp_read(&mut c);
         o(&mut c, "movq %rax,-24(%rbp)\nmovq 56(%rax),%rsi\n");
         tp_write(&mut c);
@@ -5066,7 +5170,7 @@ fn tls_thread_stubs(c: &mut C) {
     jump(&mut c, "jne", failed);
     o(&mut c, "movq -32(%rbp),%rdi\ncall pthread_detach\n");
     mark(&mut c, failed);
-    if c.target != 0 {
+    if !keeps_host_tp(&c) {
         o(&mut c, "movq -24(%rbp),%rsi\n");
         tp_write(&mut c);
     }
@@ -5076,7 +5180,7 @@ fn tls_thread_stubs(c: &mut C) {
     o(&mut c, "movq -8(%rbp),%rcx\nmovq 8(%rcx),%rcx\nmovq %rax,56(%rcx)\n");
     tls_record_address(&mut c);
     o(&mut c, "movq -8(%rbp),%rcx\nmovq 8(%rcx),%rcx\nmovq %rcx,(%rax)\nmovq %rcx,%rdi\ncall rt_thread_main\n");
-    if c.target != 0 {
+    if !keeps_host_tp(&c) {
         o(&mut c, "movq -8(%rbp),%rcx\nmovq 8(%rcx),%rcx\nmovq 56(%rcx),%rsi\n");
         tp_write(&mut c);
     }
@@ -5133,8 +5237,8 @@ fn tls_capture(c: &mut C) {
 // Foreign call entry: when this thread has a libc TCB, `slot` keeps the record and the thread
 // pointer becomes the TCB; otherwise `slot` is 0 and nothing changes.
 fn tls_enter_foreign(c: &mut C, slot: u64) {
-    if c.target == 0 {
-        // x86-64: the thread pointer already is libc's TCB when there is one (raw_tp_get), so a
+    if keeps_host_tp(&c) {
+        // The thread pointer already is libc's TCB when there is one (raw_tp_get), so a
         // foreign call switches nothing and costs nothing beyond the call.
         return;
     }
@@ -5225,8 +5329,8 @@ fn tls_enter_callback(c: &mut C, slot: u64, adopt: u64, pin: u64) {
     stack_slot(&mut c, adopt);
     o(&mut c, ",%rsi\nmovq %rsi,(%rax)\n");
     mark(&mut c, have);
-    if c.target != 0 {
-        // x86-64 keeps libc's TCB as the thread pointer; the record is reached through
+    if !keeps_host_tp(&c) {
+        // Otherwise the host keeps libc's TCB as the thread pointer; the record is reached through
         // `rt_tls_record`, which the lines above made sure names one.
         tp_read(&mut c);
         o(&mut c, "movq %rax,");
@@ -5302,7 +5406,8 @@ fn ffi_marker_enter(c: &mut C, slot: u64) {
         // AArch64 and RV64 (Linux) run Grail code on the record (the thread pointer is switched
         // only for the call itself), and %rax is free before the arguments are loaded. Record word
         // 48 is the block's foreign-call pair, or 0 off a worker (rt_marker_cache).
-        o(&mut c, "tpget\nmovq 48(%rax),%rax\ntestq %rax,%rax\n");
+        record_read(&mut c);
+        o(&mut c, "movq 48(%rax),%rax\ntestq %rax,%rax\n");
         jump(&mut c, "je", done);
         o(&mut c, "incq (%rax)\n");
         mark(&mut c, none);
@@ -5376,7 +5481,7 @@ fn callback_pin(c: &mut C, op: &[u8]) {
         o(&mut c, "movq %fs:0,%rax\n");
         mark(&mut c, done);
     } else {
-        o(&mut c, "tpget\n");
+        record_read(&mut c);
     }
     o(&mut c, op);
     o(&mut c, " $1,120(%rax)\n");
@@ -5522,8 +5627,8 @@ fn callback_copy_back(c: &mut C) {
 }
 // Undo either entry: restore the thread pointer `slot` saved, if it saved one.
 fn tls_leave(c: &mut C, slot: u64) {
-    if c.target == 0 {
-        return; // x86-64 never switched (tls_enter_foreign, tls_enter_callback)
+    if keeps_host_tp(&c) {
+        return; // never switched (tls_enter_foreign, tls_enter_callback)
     }
     o(&mut c, "movq ");
     stack_slot(&mut c, slot);
@@ -40064,6 +40169,9 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         iface_only_on: s.iface_only_on,
         no_entry: s.no_entry,
         pic: s.pic,
+        android_x64: s.android_x64,
+        android: s.android,
+        ios: s.ios,
         lib_mode: s.lib_mode,
         c_exports: copy_names(&s.c_exports),
         iface_used: vec_borrow(&s.iface_used),
@@ -41679,7 +41787,8 @@ fn func(c: &mut C, pass: u64, public: u64) {
     export_symbol := c.pending_symbol.clone();
     // A library publishes only its explicit versioned list; an executable keeps every callback
     // visible to its own loader (dlsym of a callback in the main program).
-    publish := c.pending_publish || (c.lib_mode == 0);
+    // `--pic` alone is a library's module other than its root.
+    publish := c.pending_publish || ((c.lib_mode == 0) && (c.pic == 0));
     if c.current_impl != 0 {
         m = private_module(".impl_", c.current_impl);
     }
@@ -42448,6 +42557,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
             o(&mut c, ".globl ");
             o(&mut c, export_symbol);
             c.out.push(10);
+            hide_callback(&mut c, export_symbol, publish);
         }
         o(&mut c, export_symbol);
         o(&mut c, ":\npushq %rdi\npushq %rsi\nsubq $168,%rsp\n");
@@ -42494,6 +42604,9 @@ fn func(c: &mut C, pass: u64, public: u64) {
             o(&mut c, ".globl ");
             export_name(&mut c, m, name, export_symbol, export);
             c.out.push(10);
+            if export == 2 {
+                hide_callback(&mut c, export_symbol, publish);
+            }
         }
     }
     c.caddr = []u64();
@@ -45846,15 +45959,18 @@ fn value_param_value(c: &mut C, i: u64) -> CVal {
     }
     return ct_val(value, 0);
 }
-// The tags `target.os` and `target.arch` compare against.
+// The tags `target.os`, `target.arch` and `target.env` compare against.
 fn ct_tag(c: &mut C, name: &[u8]) -> u64 {
     if same(name, "linux") { return 1; }
     if same(name, "windows") { return 2; }
     if same(name, "macos") { return 3; }
+    if same(name, "host") { return 21; }
+    if same(name, "android") { return 22; }
+    if same(name, "ios") { return 23; }
     if same(name, "x86_64") { return 11; }
     if same(name, "aarch64") { return 12; }
     if same(name, "riscv64") { return 13; }
-    fail(&mut c, "unknown target tag: expected .linux, .windows, .macos, .x86_64, .aarch64 or .riscv64");
+    fail(&mut c, "unknown target tag: expected .linux, .windows, .macos, .x86_64, .aarch64, .riscv64, .host, .android or .ios");
     return 0;
 }
 fn ct_bool(c: &mut C, v: CVal, what: &[u8]) -> u64 {
@@ -46646,6 +46762,11 @@ fn ct_operand(c: &mut C) -> CVal {
                     a = 13;
                 }
                 return ct_val(a, ct_tag_ty());
+            }
+            if same(field, "env") {
+                // Android is `.linux` and iOS `.macos` to `target.os`: the kernel and the system
+                // calls are theirs. This is what an app must do differently.
+                return ct_val(if c.android != 0 { 22 } else if c.ios != 0 { 23 } else { 21 }, ct_tag_ty());
             }
             if same(field, "pointer_bits") {
                 return ct_val(64, 0);
@@ -71965,7 +72086,7 @@ fn raw_builtin(c: &mut C, id: u64) -> Val {
                     o(&mut c, "movq %fs:0,%rax\n");
                     mark(&mut c, done);
                 } else {
-                    o(&mut c, "tpget\n");
+                    record_read(&mut c);
                 }
             }
         }
@@ -72002,7 +72123,11 @@ fn raw_builtin(c: &mut C, id: u64) -> Val {
                 mark(&mut c, done);
             } else {
                 get(&mut c, args[0], "%rdi");
-                o(&mut c, "tpset\n");
+                if keeps_host_tp(&c) {
+                    o(&mut c, "tlsrecset\n");
+                } else {
+                    o(&mut c, "tpset\n");
+                }
             }
             }
         }
@@ -106485,6 +106610,15 @@ fn drop_step_symbol(name: []u8) -> []u8 {
     }
     return out;
 }
+// A library's callback that is not in its export list still has an address to pass to C, reached
+// without a GOT entry.
+fn hide_callback(c: &mut C, symbol: &[u8], publish: bool) {
+    if (c.pic != 0) && (c.plat == 0) && !publish {
+        o(&mut c, ".hidden ");
+        o(&mut c, symbol);
+        c.out.push(10);
+    }
+}
 // Attach the user hook's receiver, not the enclosing holder's type: an
 // outer record may only call a destructor through one of its fields.
 fn drop_hook_call(c: &mut C, hook: &[u8], ty: u64) {
@@ -115932,6 +116066,9 @@ pub fn run_compiler() -> u64 {
         iface_only_on: 0,
         no_entry: 0,
         pic: 0,
+        android_x64: 0,
+        android: 0,
+        ios: 0,
         lib_mode: 0,
         c_exports: [][]u8(),
         iface_used: [][]u8(),
@@ -116602,16 +116739,19 @@ pub fn run_compiler() -> u64 {
             if argc < offset + 3 {
                 fail_option(
                     &mut c,
-                    "--target needs x86_64, aarch64, riscv64, windows-x86_64, windows-aarch64, macos-x86_64 or macos-aarch64"
+                    "--target needs x86_64, aarch64, riscv64, windows-x86_64, windows-aarch64, macos-x86_64, macos-aarch64, android-aarch64, android-x86_64, ios-aarch64 or ios-simulator-aarch64"
                 );
             }
             target := host::arg(offset + 2);
             c.plat = 0;
-            if same(target, "x86_64") {
+            if same(target, "x86_64") || same(target, "android-x86_64") {
                 c.target = 0;
+                c.android_x64 = same(target, "android-x86_64").u64();
+                c.android = c.android_x64;
             } else {
-                if same(target, "aarch64") {
+                if same(target, "aarch64") || same(target, "android-aarch64") {
                     c.target = 1;
+                    c.android = same(target, "android-aarch64").u64();
                 } else {
                     if same(target, "riscv64") {
                         c.target = 2;
@@ -116626,13 +116766,14 @@ pub fn run_compiler() -> u64 {
                                     c.target = 0;
                                     c.plat = 1;
                                 } else {
-                                    if same(target, "macos-aarch64") {
+                                    if same(target, "macos-aarch64") || same(target, "ios-aarch64") || same(target, "ios-simulator-aarch64") {
                                         c.target = 1;
                                         c.plat = 1;
+                                        c.ios = if same(target, "ios-aarch64") { 1 } else if same(target, "ios-simulator-aarch64") { 2 } else { 0 };
                                     } else {
                                         fail_option(
                                             &mut c,
-                                            "unsupported target (expected x86_64, aarch64, riscv64, windows-x86_64, windows-aarch64, macos-x86_64 or macos-aarch64)"
+                                            "unsupported target (expected x86_64, aarch64, riscv64, windows-x86_64, windows-aarch64, macos-x86_64, macos-aarch64, android-aarch64, android-x86_64, ios-aarch64 or ios-simulator-aarch64)"
                                         );
                                     }
                                 }
@@ -116939,7 +117080,12 @@ pub fn run_compiler() -> u64 {
     for pass in 3 {
         if pass == 1 {
             if c.plat == 1 {
-                o(&mut c, ".build_version macos, 11, 0\n");
+                if c.ios == 0 {
+                    o(&mut c, ".build_version macos, 11, 0\n");
+                } else {
+                    // A simulator object's comes from clang's target triple.
+                    o(&mut c, if c.ios == 1 { ".build_version ios, 15, 0\n" } else { "" });
+                }
             }
             if c.debug != 0 {
                 cwd := host::cwd();
@@ -117201,6 +117347,17 @@ pub fn run_compiler() -> u64 {
         // `_start` and one `rt_state` however many objects a build has. The stack note still has to
         // be here, or the linker is entitled to warn about an executable stack.
         o(&mut c, ".section .note.GNU-stack,\"\",@progbits\n");
+    } else if (c.lib_mode != 0) && (c.plat == 1) {
+        // A static library for an app: the initializer Mach-O runs at load arms the runtime
+        // (rt_darwin_lib_init), and any thread that then enters it gets a record (rt_darwin_get).
+        o(&mut c, ".text\n.p2align 4\n_grail_lib_init:\npushq %rbp\nmovq %rsp,%rbp\nmovl $1,%eax\nmovq %rax,_rt_state+3416(%rip)\n");
+        if sites_on(&c) {
+            o(&mut c, "leaq rt_sites(%rip),%rax\nmovq %rax,_rt_state+3400(%rip)\n");
+        }
+        if c.trap_policy == 0 {
+            o(&mut c, "movl $1,%eax\nmovq %rax,_rt_state+3880(%rip)\n");
+        }
+        o(&mut c, "call _rt_darwin_lib_init\npopq %rbp\nret\n.section __DATA,__mod_init_func,mod_init_funcs\n.p2align 3\n.quad _grail_lib_init\n.section __DATA,__bss\n.p2align 4\n_rt_state:\n.space 4096\n");
     } else if c.lib_mode != 0 {
         // C-ABI shared/static library root: no `_start` or `main`, instead emit `.init_array`
         // constructor and `.fini_array` destructor that enable multi-thread allocator locking,
@@ -117225,6 +117382,12 @@ pub fn run_compiler() -> u64 {
         } else {
             o(&mut c, "tpget\nmovq %rax,rt_state+184(%rip)\n");
         }
+        if c.target == 0 {
+            o(&mut c, ".weak environ\nmovq environ@GOTPCREL(%rip),%rax\n");
+        } else {
+            o(&mut c, ".weak environ\ngotaddr environ\n");
+        }
+        o(&mut c, "movq %rax,rt_state+2728(%rip)\n");
         o(&mut c, "cmpq $0,rt_state+184(%rip)\n");
         jump(&mut c, "je", init_done);
         if c.target == 0 {
@@ -117258,6 +117421,7 @@ pub fn run_compiler() -> u64 {
             o(&mut c, ".section .init_array,\"aw\",@init_array\n.p2align 3\n.quad grail_lib_init\n");
             o(&mut c, ".section .fini_array,\"aw\",@fini_array\n.p2align 3\n.quad grail_lib_fini\n.text\n");
         } else {
+            o(&mut c, "leaq rt_host_thread(%rip),%rax\nmovq %rax,rt_state+3216(%rip)\n");
             mark(&mut c, init_key);
             mark(&mut c, init_fallback);
             mark(&mut c, init_done);
@@ -117266,6 +117430,9 @@ pub fn run_compiler() -> u64 {
             o(&mut c, "leave\nret\n.section .init_array,\"aw\",@init_array\n.p2align 3\n.quad grail_lib_init\n.text\n");
         }
         tls_bss(&mut c);
+        if c.android_x64 != 0 {
+            tls_offset_helper(&mut c);
+        }
     } else {
     e := c.entry;
     if e == 0 {
@@ -117655,7 +117822,7 @@ pub fn run_compiler() -> u64 {
     }
     if c.plat == 1 {
         prefixed := darwinify(out);
-        out = prefixed;
+        out = if c.lib_mode != 0 { darwin_exports_only(&c, prefixed) } else { prefixed };
     }
     path := host::arg(1 + offset);
     target := c.target;
@@ -117777,7 +117944,9 @@ pub fn run_compiler() -> u64 {
             record_lifted_sigs(&mut c, &lowered.sig_names, &lowered.sig_codes);
             mut ir_path := copy_bytes(path);
             push_bytes(&mut ir_path, ".ll");
-            written := host::write_file(ir_path, with_cpu_level(&mut c, unique_pools(lowered.ir, path)));
+            leveled := with_cpu_level(&mut c, unique_pools(lowered.ir, path));
+            ir_text := android_tls(&c, leveled);
+            written := host::write_file(ir_path, ir_text);
             if written != 0 {
                 return written;
             }
@@ -117842,7 +118011,9 @@ pub fn run_compiler() -> u64 {
         record_lifted_sigs(&mut c, &lowered.sig_names, &lowered.sig_codes);
         mut ir_path := copy_bytes(path);
         push_bytes(&mut ir_path, ".ll");
-        written := host::write_file(ir_path, with_cpu_level(&mut c, unique_pools(lowered.ir, path)));
+        leveled := with_cpu_level(&mut c, unique_pools(lowered.ir, path));
+        ir_text := android_tls(&c, leveled);
+        written := host::write_file(ir_path, ir_text);
         if written != 0 {
             return written;
         }

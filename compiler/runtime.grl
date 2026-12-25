@@ -354,7 +354,7 @@ fn rt_sites_offer() -> u64 {
 // The decimal value of GRAIL_RT_SITES_OFFER, or 0. It reads envp directly,
 // because the offer is asked on a failure path, where the runtime is not allowed to allocate.
 fn rt_sites_offer_env() -> u64 {
-    envp := raw_load(raw_state() + 16);
+    envp := rt_environ();
     if envp == 0 {
         return 0;
     }
@@ -4348,7 +4348,7 @@ fn f_host_newline() -> u64 {
 fn rt_exec_paths(file: u64) -> u64 {
     paths := rt_new();
     rt_push(paths, file);
-    env := raw_load(raw_state() + 16);
+    env := rt_environ();
     mut i := 0;
     mut slash := 0;
     while raw_byte(file + i) != 0 {
@@ -4435,7 +4435,19 @@ fn rt_exec_paths(file: u64) -> u64 {
 // The inherited environment: a NUL-terminated table of "NAME=VALUE" strings. The kernel supplies it
 // on Linux and macOS; rt_os_init copies it from GetEnvironmentStringsA on Windows.
 fn rt_environ() -> u64 {
-    return raw_load(raw_state() + 16);
+    // A library has no entry stub: it reads its host's `environ`, which setenv may move. The word at
+    // 3384 is always 0, the empty table of a host without one.
+    cell := raw_load(raw_state() + 2728);
+    mut table := 0;
+    if cell != 0 {
+        table = raw_load(cell);
+    } else {
+        table = raw_load(raw_state() + 16);
+    }
+    if table == 0 {
+        return raw_state() + 3384;
+    }
+    return table;
 }
 // The caller's entries as the NUL-terminated table execve and CreateProcess take. Returns 0 when an
 // entry is not "NAME=VALUE" with a non-empty name: execve would silently start the child with no
@@ -6782,10 +6794,12 @@ fn rt_thread_join(handle: u64) -> u64 {
 //   2704         Darwin pthread key           rt_darwin_set              darwin
 //   2712         Linux page size              rt_os_page_init            stack-guard
 //   2720         storage identity counter     f_host_storage_id          pool and region
+//   2728         a library host's &environ  grail_lib_init (native.grl) library-env
 //   2736..2992   memory report scratch        rt_memory_report           allocator
 //   3000..3120   global green-stack pool      rt_state_stack_pool        pooled-stacks
 //   3200         jobs block (ring, records)   rt_state_jobs              one-scheduler
 //   3216         glibc thread bridge          rt_state_host_thread       ffi-threads
+//   3384         always 0: no environment  rt_environ                 library-env
 //   3392         Windows thread bridge        os-windows: rt_win_bridge  --
 //   3400         call-site table helper       _start; rt_sites_fill      runtime-errors
 //   3408         site descriptor capacity     rt_state_sites_offer       rth-sites
@@ -7461,7 +7475,7 @@ fn rt_env_prefix(p: u64, prefix: u64) -> u64 {
 fn rt_env_is(name: u64, value: u64) -> u64 {
     n := rt_len(name);
     v := rt_len(value);
-    mut ep := raw_load(raw_state() + 16);
+    mut ep := rt_environ();
     while raw_load(ep) != 0 {
         p := raw_load(ep);
         if rt_env_prefix(p, name) {
@@ -7744,7 +7758,7 @@ fn rt_foreign_lost(symbol: u64) -> u64 {
 // Allocation-free, like rt_env_is: it is read while the scheduler is being made.
 fn rt_env_number(name: u64) -> u64 {
     width := rt_len(name);
-    mut ep := raw_load(raw_state() + 16);
+    mut ep := rt_environ();
     while raw_load(ep) != 0 {
         entry := raw_load(ep);
         if rt_env_prefix(entry, name) {
@@ -11409,7 +11423,7 @@ fn rt_bytes_from(p: u64, n: u64) -> u64 {
 }
 fn f_host_env(name: u64) -> u64 {
     n := rt_len(name);
-    mut ep := raw_load(raw_state() + 16);
+    mut ep := rt_environ();
     while raw_load(ep) != 0 {
         p := raw_load(ep);
         if rt_env_prefix(p, name) {
@@ -16030,7 +16044,7 @@ fn rt_test_outside() -> u64 {
 }
 fn rt_test_requested() -> u64 {
     name := b"GRAIL_TEST_SCHED_SEED=";
-    mut ep := raw_load(raw_state() + 16);
+    mut ep := rt_environ();
     while raw_load(ep) != 0 {
         entry := raw_load(ep);
         if rt_env_prefix(entry, name) {
