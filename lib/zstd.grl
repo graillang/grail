@@ -17,12 +17,6 @@ struct Fse {
     log: u64
 }
 
-// Packed Huffman entry: `(bits << 8) | symbol` (bits <= 11, symbol <= 255).
-struct Huf {
-    table: []u16,
-    max: u64
-}
-
 struct Dec {
     out: []u8,
     lit: []u8,
@@ -30,10 +24,20 @@ struct Dec {
     rep0: u64,
     rep1: u64,
     rep2: u64,
-    huf: Huf,
-    ll: Fse,
-    of: Fse,
-    ml: Fse,
+    huf_tbl1: []u16,
+    huf_tbl2: []u32,
+    huf_max: u64,
+    huf_tbl2_ready: bool,
+    ll_log: u64,
+    of_log: u64,
+    ml_log: u64,
+    ll_ok: bool,
+    of_ok: bool,
+    ml_ok: bool,
+    seq_tbl: []u64,
+    fse_sym: []u64,
+    fse_next: []u64,
+    norm_buf: []i64,
     bad: bool
 }
 
@@ -48,10 +52,6 @@ fn vec_data_addr<T>(v: &[T]) -> u64 {
 
 fn empty_fse() -> Fse {
     Fse { table: []u64(), log: 0 }
-}
-
-fn empty_huf() -> Huf {
-    Huf { table: []u16(), max: 0 }
 }
 
 fn highbit(v: u64) -> u64 {
@@ -287,138 +287,320 @@ fn build_fse<b, c>(norm: &b [i64], d: &c mut Dec) -> Fse {
     Fse { table: table, log: log }
 }
 
-fn predefined(kind: u64) -> []i64 {
-    if kind == 0 {
-        return []i64[
-            4,
-            3,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            1,
-            1,
-            1,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            2,
-            3,
-            2,
-            1,
-            1,
-            1,
-            1,
-            1,
-            -1,
-            -1,
-            -1,
-            -1,
-            6
-        ];
+static PREDEF_LL: [37]i64 = [
+    4i64,
+    3i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    1i64,
+    1i64,
+    1i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    3i64,
+    2i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    -1i64,
+    -1i64,
+    -1i64,
+    -1i64,
+    6i64
+];
+static PREDEF_OF: [30]i64 = [
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    2i64,
+    2i64,
+    2i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    -1i64,
+    -1i64,
+    -1i64,
+    -1i64,
+    -1i64,
+    5i64
+];
+static PREDEF_ML: [54]i64 = [
+    1i64,
+    4i64,
+    3i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    2i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    1i64,
+    -1i64,
+    -1i64,
+    -1i64,
+    -1i64,
+    -1i64,
+    -1i64,
+    -1i64,
+    6i64
+];
+
+// Reads normalized counts into reusable `d.norm_buf` (zero heap allocation after first block).
+fn read_counts_into<a, b, c>(
+    data: &a [u8],
+    at: &b mut u64,
+    max_log: u64,
+    max_symbol: u64,
+    d: &c mut Dec
+) {
+    d.norm_buf.truncate(0);
+    mut bit := at.* * 8;
+    log := fbits(data, bit, 4) + 5;
+    bit += 4;
+    if log > max_log {
+        d.bad = true;
+        return;
     }
-    if kind == 1 {
-        return []i64[
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            2,
-            2,
-            2,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            -1,
-            -1,
-            -1,
-            -1,
-            -1,
-            5
-        ];
+    mut remaining: i64 = (1 << log).i64() + 1;
+    mut threshold: u64 = 1 << log;
+    mut nbits := log + 1;
+    mut symbol: u64 = 0;
+    mut previous0 := false;
+    while (remaining > 1) && (symbol <= max_symbol) {
+        if previous0 {
+            mut n0 := symbol;
+            while fbits(data, bit, 2) == 3 {
+                n0 += 3;
+                bit += 2;
+            }
+            n0 += fbits(data, bit, 2);
+            bit += 2;
+            while symbol < n0 {
+                d.norm_buf.push(0);
+                symbol += 1;
+            }
+            if symbol > max_symbol {
+                break;
+            }
+        }
+        max := (2 * threshold - 1).i64() - remaining;
+        low := fbits(data, bit, nbits - 1);
+        mut count: i64 = 0;
+        if low.i64() < max {
+            count = low.i64();
+            bit += nbits - 1;
+        } else {
+            mut c := fbits(data, bit, nbits);
+            if c >= threshold {
+                c = (c.i64() - max).u64();
+            }
+            count = c.i64();
+            bit += nbits;
+        }
+        count -= 1;
+        if count < 0 {
+            remaining += count;
+        } else {
+            remaining -= count;
+        }
+        d.norm_buf.push(count);
+        symbol += 1;
+        previous0 = count == 0;
+        while (remaining < threshold.i64()) && (threshold > 1) {
+            nbits -= 1;
+            threshold = threshold >> 1;
+        }
     }
-    []i64[
-        1,
-        4,
-        3,
-        2,
-        2,
-        2,
-        2,
-        2,
-        2,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        -1,
-        6
-    ]
+    if (remaining != 1) || (symbol > max_symbol + 1) {
+        d.bad = true;
+    }
+    at.* = (bit + 7) / 8;
+    d.norm_buf.push(log.i64());
+}
+
+// Single-pass zero-alloc sequence FSE table builder: spreads symbols using `d.fse_sym`/`d.fse_next`,
+// validates symbols, fuses LL_INFO/ML_INFO/OF bases & bit-63 flags, and writes straight into
+// `d.seq_tbl[dst_off .. dst_off + size]`.
+fn build_seq_fse_into<b, c>(norm: &b [i64], kind: u64, d: &c mut Dec) -> u64 {
+    log := norm[norm.len() - 1].u64();
+    nsym := norm.len() - 1;
+    size: u64 = 1 << log;
+    if d.fse_sym.len() < 512 {
+        d.fse_sym = []u64[0; 512];
+    }
+    if d.fse_next.len() < 64 {
+        d.fse_next = []u64[0; 64];
+    }
+    if d.seq_tbl.len() < 1280 {
+        d.seq_tbl = []u64[0; 1280];
+    }
+    sym_ptr := vec_data_addr(&d.fse_sym);
+    nxt_ptr := vec_data_addr(&d.fse_next);
+    tbl_ptr := vec_data_addr(&d.seq_tbl);
+    mut high := size - 1;
+    for s in nsym {
+        v := norm[s];
+        if v == -1 {
+            unsafe {
+                from_exposed<u64>(sym_ptr.wrap_add(high << 3)).write_unaligned(s);
+            }
+            if high == 0 {
+                d.bad = true;
+                return 0;
+            }
+            high -= 1;
+            unsafe {
+                from_exposed<u64>(nxt_ptr.wrap_add(s << 3)).write_unaligned(1);
+            }
+        } else {
+            unsafe {
+                from_exposed<u64>(nxt_ptr.wrap_add(s << 3)).write_unaligned(v.u64());
+            }
+        }
+    }
+    step := (size >> 1) + (size >> 3) + 3;
+    mask := size - 1;
+    mut position: u64 = 0;
+    for s in nsym {
+        v := norm[s];
+        if v > 0 {
+            for _ in v.u64() {
+                unsafe {
+                    from_exposed<u64>(sym_ptr.wrap_add(position << 3)).write_unaligned(s);
+                }
+                position = (position + step) & mask;
+                while position > high {
+                    position = (position + step) & mask;
+                }
+            }
+        }
+    }
+    if position != 0 {
+        d.bad = true;
+        return 0;
+    }
+    dst_off: u64 = if kind == 0 { 0 } else if kind == 1 { 1024 } else { 512 };
+    dst_ptr := tbl_ptr.wrap_add(dst_off << 3);
+    for u in size {
+        s := unsafe { from_exposed<u64>(sym_ptr.wrap_add(u << 3)).read_unaligned() };
+        state := unsafe { from_exposed<u64>(nxt_ptr.wrap_add(s << 3)).read_unaligned() };
+        unsafe {
+            from_exposed<u64>(nxt_ptr.wrap_add(s << 3)).write_unaligned(state.wrap_add(1));
+        }
+        nb := log.wrap_sub(highbit(state));
+        base := (state << nb).wrap_sub(size);
+        if base.wrap_add(1u64 << nb) > size {
+            d.bad = true;
+            return 0;
+        }
+        hi := (base << 48) | (nb << 40);
+        mut pk: u64 = 0;
+        if kind == 0 {
+            if s > 35 {
+                d.bad = true;
+                return 0;
+            }
+            inf := LL_INFO[s].u64();
+            eb := inf & 255;
+            vbase := inf >> 8;
+            flag := if eb != 0 { 1u64 << 63 } else { 0u64 };
+            pk = flag | hi | (eb << 32) | vbase;
+        } else if kind == 1 {
+            if s > 31 {
+                d.bad = true;
+                return 0;
+            }
+            pk = if s >= 2 {
+                hi | (s << 32) | ((1u64 << s).wrap_sub(3))
+            } else {
+                (1u64 << 63) | hi | (s << 32) | (1u64 << s)
+            };
+        } else {
+            if s > 52 {
+                d.bad = true;
+                return 0;
+            }
+            inf := ML_INFO[s].u64();
+            eb := inf & 255;
+            vbase := inf >> 8;
+            flag := if (eb != 0) || (vbase > 32) { 1u64 << 63 } else { 0u64 };
+            pk = flag | hi | (eb << 32) | vbase;
+        }
+        unsafe {
+            from_exposed<u64>(dst_ptr.wrap_add(u << 3)).write_unaligned(pk);
+        }
+    }
+    log
 }
 
 // ---- Huffman literals ----
@@ -427,11 +609,10 @@ fn predefined(kind: u64) -> []i64 {
 
 // ---- Huffman ----
 
-fn read_huffman<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec) -> Huf {
-    none := empty_huf();
+fn read_huffman<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec) {
     if at.* >= end {
         d.bad = true;
-        return none;
+        return;
     }
     header := data[at.*].u64();
     at.* = at.* + 1;
@@ -441,7 +622,7 @@ fn read_huffman<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec)
         bytes := (n + 1) / 2;
         if at.* + bytes > end {
             d.bad = true;
-            return none;
+            return;
         }
         for i in n {
             b := data[at.* + i / 2].u64();
@@ -456,21 +637,21 @@ fn read_huffman<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec)
         stop := at.* + header;
         if stop > end {
             d.bad = true;
-            return none;
+            return;
         }
         mut p := at.*;
         norm := read_counts(data, &mut p, 6, 255, &mut d);
         if d.bad {
-            return none;
+            return;
         }
         table := build_fse(&norm, &mut d);
         if d.bad || (p >= stop) {
             d.bad = true;
-            return none;
+            return;
         }
         mut r := rev_open(data, p, stop - p, &mut d);
         if d.bad {
-            return none;
+            return;
         }
         mut s1 := rev_read(data, &mut r, table.log);
         mut s2 := rev_read(data, &mut r, table.log);
@@ -480,6 +661,9 @@ fn read_huffman<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec)
             s1 = (e1 >> 16) + rev_read(data, &mut r, (e1 >> 8) & 255);
             if r.pos < 0 {
                 weights.push(table.table[s2] & 255);
+                break;
+            }
+            if weights.len() >= 255 {
                 break;
             }
             e2 := table.table[s2];
@@ -492,12 +676,15 @@ fn read_huffman<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec)
         }
         at.* = stop;
     }
-    // The last weight is implied: it completes the total to a power of two.
+    if weights.len() == 0 {
+        d.bad = true;
+        return;
+    }
     mut total: u64 = 0;
     for i in weights.len() {
         if weights[i] > 11 {
             d.bad = true;
-            return none;
+            return;
         }
         if weights[i] > 0 {
             total += 1 << (weights[i] - 1);
@@ -505,22 +692,23 @@ fn read_huffman<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec)
     }
     if total == 0 {
         d.bad = true;
-        return none;
+        return;
     }
     max := highbit(total) + 1;
     rest := (1 << max) - total;
     if (rest & (rest - 1)) != 0 {
         d.bad = true;
-        return none;
+        return;
     }
     weights.push(highbit(rest) + 1);
     if max > 11 {
         d.bad = true;
-        return none;
+        return;
     }
-    // Symbols take 2^(w-1) consecutive entries, by increasing weight, then symbol.
-    size: u64 = 1 << max;
-    mut table := []u16[0u16; size];
+    if d.huf_tbl1.len() < 2048 {
+        d.huf_tbl1 = []u16[0u16; 2048];
+    }
+    t1_ptr := vec_data_addr(&d.huf_tbl1);
     mut position: u64 = 0;
     for w in 12 {
         if (w == 0) || (w > max) {
@@ -530,15 +718,77 @@ fn read_huffman<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec)
         for s in weights.len() {
             if weights[s] == w {
                 span: u64 = 1 << (w - 1);
-                entry := ((bits << 8) | s).u16();
+                entry := ((bits << 8) | s).wrap_u16();
                 for k in span {
-                    table[position + k] = entry;
+                    unsafe {
+                        from_exposed<u16>(
+                            t1_ptr.wrap_add((position.wrap_add(k)) << 1)
+                        ).write_unaligned(entry);
+                    }
                 }
                 position += span;
             }
         }
     }
-    Huf { table: table, max: max }
+    d.huf_max = max;
+    d.huf_tbl2_ready = false;
+}
+
+// Lazily populates the reusable 16 KiB 12-bit 2-symbol table `d.huf_tbl2` from `d.huf_tbl1`.
+fn build_huf_table2<c>(d: &c mut Dec) {
+    if d.huf_tbl2.len() < 4096 {
+        d.huf_tbl2 = []u32[0u32; 4096];
+    }
+    max := d.huf_max;
+    s1 := 12u64.wrap_sub(max);
+    n1: u64 = 1u64 << max;
+    span: u64 = 1u64 << s1;
+    t1_ptr := vec_data_addr(&d.huf_tbl1);
+    t2_ptr := vec_data_addr(&d.huf_tbl2);
+    min_nb := unsafe {
+        from_exposed<u16>(t1_ptr.wrap_add((n1.wrap_sub(1)) << 1)).read_unaligned()
+    }.u64() >> 8;
+    max_pair_nb := 12u64.wrap_sub(min_nb);
+    mut i: u64 = 0;
+    while i < n1 {
+        e1 := unsafe { from_exposed<u16>(t1_ptr.wrap_add(i << 1)).read_unaligned() }.u64();
+        nb1 := e1 >> 8;
+        sym1 := e1 & 255;
+        base_idx := i << s1;
+        if nb1 > max_pair_nb {
+            e1_only := (nb1 | (8 << 8) | (sym1 << 16)).wrap_u32();
+            mut j: u64 = 0;
+            while j < span {
+                unsafe {
+                    from_exposed<u32>(t2_ptr.wrap_add((base_idx | j) << 2)).write_unaligned(
+                        e1_only
+                    );
+                }
+                j = j.wrap_add(1);
+            }
+        } else {
+            mut j: u64 = 0;
+            while j < span {
+                idx := base_idx | j;
+                idx2 := (idx << nb1) & 4095;
+                e2 := unsafe {
+                    from_exposed<u16>(t1_ptr.wrap_add((idx2 >> s1) << 1)).read_unaligned()
+                }.u64();
+                tot := nb1.wrap_add(e2 >> 8);
+                entry2 := if tot <= 12 {
+                    tot | (16 << 8) | (sym1 << 16) | ((e2 & 255) << 24)
+                } else {
+                    nb1 | (8 << 8) | (sym1 << 16)
+                };
+                unsafe {
+                    from_exposed<u32>(t2_ptr.wrap_add(idx << 2)).write_unaligned(entry2.wrap_u32());
+                }
+                j = j.wrap_add(1);
+            }
+        }
+        i = i.wrap_add(1);
+    }
+    d.huf_tbl2_ready = true;
 }
 
 // Fast bulk copy of `src[src_off..src_off + count]` onto the end of `dst`.
@@ -574,7 +824,8 @@ fn huffman_stream<a, b, c>(
     start: u64,
     len: u64,
     count: u64,
-    huf: &b Huf,
+    huf_tbl: &b [u16],
+    max: u64,
     out: &c mut []u8
 ) -> bool {
     if (len == 0) || (start + len > data.len()) {
@@ -586,8 +837,7 @@ fn huffman_stream<a, b, c>(
     }
     base_ptr := data.data_addr() + start;
     mut pos: i64 = ((len - 1) * 8 + highbit(last)).i64();
-    max := huf.max;
-    huf_ptr := vec_data_addr(&huf.table);
+    huf_ptr := vec_data_addr(huf_tbl);
 
     old_len := out.len();
     out.reserve(count + 8);
@@ -629,7 +879,7 @@ fn huffman_stream<a, b, c>(
     mut r := Rev { start: start, len: len, base_ptr: base_ptr, pos: pos, base: -128, word: 0 };
     while produced < count {
         idx := rev_peek(data, &mut r, max);
-        e := huf.table[idx].u64();
+        e := huf_tbl[idx].u64();
         unsafe {
             from_exposed<u8>(out_ptr + produced).write((e & 255).u8());
         }
@@ -644,7 +894,7 @@ fn huffman_stream<a, b, c>(
 }
 
 // Decodes four Huffman backward streams in lockstep (4x ILP) directly into `out`.
-fn huffman_4streams<a, b, c>(
+fn huffman_4streams<a, b, c, d>(
     data: &a [u8],
     q: u64,
     s1: u64,
@@ -653,8 +903,11 @@ fn huffman_4streams<a, b, c>(
     s4: u64,
     part: u64,
     n4: u64,
-    huf: &b Huf,
-    out: &c mut []u8
+    huf_tbl1: &b [u16],
+    huf_tbl2: &c [u32],
+    max: u64,
+    use_2sym: bool,
+    out: &d mut []u8
 ) -> bool {
     if (s1 == 0) || (s2 == 0) || (s3 == 0) || (s4 == 0) {
         return false;
@@ -682,8 +935,6 @@ fn huffman_4streams<a, b, c>(
     mut p3: u64 = (s3 - 1) * 8 + highbit(l3);
     mut p4: u64 = (s4 - 1) * 8 + highbit(l4);
 
-    max := huf.max;
-    huf_ptr := vec_data_addr(&huf.table);
     regen := 3 * part + n4;
     old_len := out.len();
     out.reserve(regen + 16);
@@ -695,88 +946,356 @@ fn huffman_4streams<a, b, c>(
     o3 := o2 + part;
     o4 := o3 + part;
 
-    mut k: u64 = 0;
-    limit := if n4 < part { n4 } else { part };
-    top_sh := 64u64.wrap_sub(max);
-    // Fast interleaved loop: 4 symbols from each of the 4 streams per iteration (16 bytes/iter!)
-    // using left-aligned bit containers so every lookup is a single `bits >> top_sh` with no mask.
-    while (k.wrap_add(4) <= limit) && (p1 >= 64) && (p2 >= 64) && (p3 >= 64) && (p4 >= 64) {
-        f1 := (p1.wrap_sub(1) >> 3).wrap_sub(7);
-        f2 := (p2.wrap_sub(1) >> 3).wrap_sub(7);
-        f3 := (p3.wrap_sub(1) >> 3).wrap_sub(7);
-        f4 := (p4.wrap_sub(1) >> 3).wrap_sub(7);
-        w1 := unsafe { from_exposed<u64>(bp1.wrap_add(f1)).read_unaligned() };
-        w2 := unsafe { from_exposed<u64>(bp2.wrap_add(f2)).read_unaligned() };
-        w3 := unsafe { from_exposed<u64>(bp3.wrap_add(f3)).read_unaligned() };
-        w4 := unsafe { from_exposed<u64>(bp4.wrap_add(f4)).read_unaligned() };
-        mut b1 := w1 << ((f1 << 3).wrap_add(64).wrap_sub(p1) & 63);
-        mut b2 := w2 << ((f2 << 3).wrap_add(64).wrap_sub(p2) & 63);
-        mut b3 := w3 << ((f3 << 3).wrap_add(64).wrap_sub(p3) & 63);
-        mut b4 := w4 << ((f4 << 3).wrap_add(64).wrap_sub(p4) & 63);
+    mut k1: u64 = 0;
+    mut k2: u64 = 0;
+    mut k3: u64 = 0;
+    mut k4: u64 = 0;
+    if use_2sym
+        && (part >= 8)
+        && (n4 >= 8)
+        && (p1 >= 121)
+        && (p2 >= 121)
+        && (p3 >= 121)
+        && (p4 >= 121) {
+        t2_ptr := vec_data_addr(huf_tbl2);
+        lim_p := part.wrap_sub(8);
+        lim_4 := n4.wrap_sub(8);
+        lo1 := bp1.wrap_add(8);
+        lo2 := bp2.wrap_add(8);
+        lo3 := bp3.wrap_add(8);
+        lo4 := bp4.wrap_add(8);
+        mut ptr1 := bp1.wrap_add(p1.wrap_sub(57) >> 3);
+        mut ptr2 := bp2.wrap_add(p2.wrap_sub(57) >> 3);
+        mut ptr3 := bp3.wrap_add(p3.wrap_sub(57) >> 3);
+        mut ptr4 := bp4.wrap_add(p4.wrap_sub(57) >> 3);
+        mut b1 := (unsafe { from_exposed<u64>(ptr1).read_unaligned() } | 1u64) << (
+            0u64.wrap_sub(p1) & 7
+        );
+        mut b2 := (unsafe { from_exposed<u64>(ptr2).read_unaligned() } | 1u64) << (
+            0u64.wrap_sub(p2) & 7
+        );
+        mut b3 := (unsafe { from_exposed<u64>(ptr3).read_unaligned() } | 1u64) << (
+            0u64.wrap_sub(p3) & 7
+        );
+        mut b4 := (unsafe { from_exposed<u64>(ptr4).read_unaligned() } | 1u64) << (
+            0u64.wrap_sub(p4) & 7
+        );
 
-        // Step 0 across all 4 streams
-        a0 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b1 >> top_sh) << 1)).read() }.u64();
-        b0 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b2 >> top_sh) << 1)).read() }.u64();
-        c0 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b3 >> top_sh) << 1)).read() }.u64();
-        d0 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b4 >> top_sh) << 1)).read() }.u64();
-        na0 := a0 >> 8;
-        nb0 := b0 >> 8;
-        nc0 := c0 >> 8;
-        nd0 := d0 >> 8;
-        b1 = b1 << (na0 & 63);
-        b2 = b2 << (nb0 & 63);
-        b3 = b3 << (nc0 & 63);
-        b4 = b4 << (nd0 & 63);
+        while (k1 <= lim_p)
+            && (k2 <= lim_p)
+            && (k3 <= lim_p)
+            && (k4 <= lim_4)
+            && (ptr1 >= lo1)
+            && (ptr2 >= lo2)
+            && (ptr3 >= lo3)
+            && (ptr4 >= lo4) {
+            mut e1 := unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b1 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b1 = b1 << (e1 & 63);
+            mut w1 := e1 >> 16;
+            mut f1 := (e1 >> 8) & 31;
+            mut e2 := unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b2 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b2 = b2 << (e2 & 63);
+            mut w2 := e2 >> 16;
+            mut f2 := (e2 >> 8) & 31;
 
-        // Step 1
-        a1 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b1 >> top_sh) << 1)).read() }.u64();
-        b1s := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b2 >> top_sh) << 1)).read() }.u64();
-        c1 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b3 >> top_sh) << 1)).read() }.u64();
-        d1 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b4 >> top_sh) << 1)).read() }.u64();
-        na1 := a1 >> 8;
-        nb1 := b1s >> 8;
-        nc1 := c1 >> 8;
-        nd1 := d1 >> 8;
-        b1 = b1 << (na1 & 63);
-        b2 = b2 << (nb1 & 63);
-        b3 = b3 << (nc1 & 63);
-        b4 = b4 << (nd1 & 63);
+            e1 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b1 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b1 = b1 << (e1 & 63);
+            w1 = w1 | ((e1 >> 16) << (f1 & 63));
+            f1 = f1.wrap_add((e1 >> 8) & 31);
+            e2 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b2 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b2 = b2 << (e2 & 63);
+            w2 = w2 | ((e2 >> 16) << (f2 & 63));
+            f2 = f2.wrap_add((e2 >> 8) & 31);
 
-        // Step 2
-        a2 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b1 >> top_sh) << 1)).read() }.u64();
-        b2s := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b2 >> top_sh) << 1)).read() }.u64();
-        c2 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b3 >> top_sh) << 1)).read() }.u64();
-        d2 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b4 >> top_sh) << 1)).read() }.u64();
-        na2 := a2 >> 8;
-        nb2 := b2s >> 8;
-        nc2 := c2 >> 8;
-        nd2 := d2 >> 8;
-        b1 = b1 << (na2 & 63);
-        b2 = b2 << (nb2 & 63);
-        b3 = b3 << (nc2 & 63);
-        b4 = b4 << (nd2 & 63);
+            e1 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b1 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b1 = b1 << (e1 & 63);
+            w1 = w1 | ((e1 >> 16) << (f1 & 63));
+            f1 = f1.wrap_add((e1 >> 8) & 31);
+            e2 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b2 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b2 = b2 << (e2 & 63);
+            w2 = w2 | ((e2 >> 16) << (f2 & 63));
+            f2 = f2.wrap_add((e2 >> 8) & 31);
 
-        // Step 3
-        a3 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b1 >> top_sh) << 1)).read() }.u64();
-        b3s := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b2 >> top_sh) << 1)).read() }.u64();
-        c3 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b3 >> top_sh) << 1)).read() }.u64();
-        d3 := unsafe { from_exposed<u16>(huf_ptr.wrap_add((b4 >> top_sh) << 1)).read() }.u64();
+            e1 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b1 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b1 = b1 << (e1 & 63);
+            w1 = w1 | ((e1 >> 16) << (f1 & 63));
+            f1 = f1.wrap_add((e1 >> 8) & 31);
+            e2 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b2 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b2 = b2 << (e2 & 63);
+            w2 = w2 | ((e2 >> 16) << (f2 & 63));
+            f2 = f2.wrap_add((e2 >> 8) & 31);
 
-        pk1 := (a0 & 255) | ((a1 & 255) << 8) | ((a2 & 255) << 16) | ((a3 & 255) << 24);
-        pk2 := (b0 & 255) | ((b1s & 255) << 8) | ((b2s & 255) << 16) | ((b3s & 255) << 24);
-        pk3 := (c0 & 255) | ((c1 & 255) << 8) | ((c2 & 255) << 16) | ((c3 & 255) << 24);
-        pk4 := (d0 & 255) | ((d1 & 255) << 8) | ((d2 & 255) << 16) | ((d3 & 255) << 24);
-        unsafe {
-            from_exposed<u32>(o1.wrap_add(k)).write_unaligned(pk1.u32());
-            from_exposed<u32>(o2.wrap_add(k)).write_unaligned(pk2.u32());
-            from_exposed<u32>(o3.wrap_add(k)).write_unaligned(pk3.u32());
-            from_exposed<u32>(o4.wrap_add(k)).write_unaligned(pk4.u32());
+            unsafe {
+                from_exposed<u64>(o1.wrap_add(k1)).write_unaligned(w1);
+                from_exposed<u64>(o2.wrap_add(k2)).write_unaligned(w2);
+            }
+            k1 = k1.wrap_add(f1 >> 3);
+            k2 = k2.wrap_add(f2 >> 3);
+            c1 := b1.trailing_zeros().u64();
+            c2 := b2.trailing_zeros().u64();
+            ptr1 = ptr1.wrap_sub(c1 >> 3);
+            ptr2 = ptr2.wrap_sub(c2 >> 3);
+            b1 = (unsafe { from_exposed<u64>(ptr1).read_unaligned() } | 1u64) << (c1 & 7);
+            b2 = (unsafe { from_exposed<u64>(ptr2).read_unaligned() } | 1u64) << (c2 & 7);
+
+            e1 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b3 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b3 = b3 << (e1 & 63);
+            w1 = e1 >> 16;
+            f1 = (e1 >> 8) & 31;
+            e2 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b4 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b4 = b4 << (e2 & 63);
+            w2 = e2 >> 16;
+            f2 = (e2 >> 8) & 31;
+
+            e1 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b3 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b3 = b3 << (e1 & 63);
+            w1 = w1 | ((e1 >> 16) << (f1 & 63));
+            f1 = f1.wrap_add((e1 >> 8) & 31);
+            e2 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b4 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b4 = b4 << (e2 & 63);
+            w2 = w2 | ((e2 >> 16) << (f2 & 63));
+            f2 = f2.wrap_add((e2 >> 8) & 31);
+
+            e1 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b3 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b3 = b3 << (e1 & 63);
+            w1 = w1 | ((e1 >> 16) << (f1 & 63));
+            f1 = f1.wrap_add((e1 >> 8) & 31);
+            e2 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b4 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b4 = b4 << (e2 & 63);
+            w2 = w2 | ((e2 >> 16) << (f2 & 63));
+            f2 = f2.wrap_add((e2 >> 8) & 31);
+
+            e1 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b3 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b3 = b3 << (e1 & 63);
+            w1 = w1 | ((e1 >> 16) << (f1 & 63));
+            f1 = f1.wrap_add((e1 >> 8) & 31);
+            e2 = unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b4 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b4 = b4 << (e2 & 63);
+            w2 = w2 | ((e2 >> 16) << (f2 & 63));
+            f2 = f2.wrap_add((e2 >> 8) & 31);
+
+            unsafe {
+                from_exposed<u64>(o3.wrap_add(k3)).write_unaligned(w1);
+                from_exposed<u64>(o4.wrap_add(k4)).write_unaligned(w2);
+            }
+            k3 = k3.wrap_add(f1 >> 3);
+            k4 = k4.wrap_add(f2 >> 3);
+            c3 := b3.trailing_zeros().u64();
+            c4 := b4.trailing_zeros().u64();
+            ptr3 = ptr3.wrap_sub(c3 >> 3);
+            ptr4 = ptr4.wrap_sub(c4 >> 3);
+            b3 = (unsafe { from_exposed<u64>(ptr3).read_unaligned() } | 1u64) << (c3 & 7);
+            b4 = (unsafe { from_exposed<u64>(ptr4).read_unaligned() } | 1u64) << (c4 & 7);
         }
-        p1 = p1.wrap_sub(na0.wrap_add(na1).wrap_add(na2).wrap_add(a3 >> 8));
-        p2 = p2.wrap_sub(nb0.wrap_add(nb1).wrap_add(nb2).wrap_add(b3s >> 8));
-        p3 = p3.wrap_sub(nc0.wrap_add(nc1).wrap_add(nc2).wrap_add(c3 >> 8));
-        p4 = p4.wrap_sub(nd0.wrap_add(nd1).wrap_add(nd2).wrap_add(d3 >> 8));
-        k = k.wrap_add(4);
+
+        while (k1 <= lim_p) && (ptr1 >= lo1) {
+            e1 := unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b1 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b1 = b1 << (e1 & 63);
+            nb := (e1 >> 8) & 31;
+            unsafe {
+                from_exposed<u16>(o1.wrap_add(k1)).write_unaligned((e1 >> 16).wrap_u16());
+            }
+            k1 = k1.wrap_add(nb >> 3);
+            c1 := b1.trailing_zeros().u64();
+            ptr1 = ptr1.wrap_sub(c1 >> 3);
+            b1 = (unsafe { from_exposed<u64>(ptr1).read_unaligned() } | 1u64) << (c1 & 7);
+        }
+        while (k2 <= lim_p) && (ptr2 >= lo2) {
+            e2 := unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b2 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b2 = b2 << (e2 & 63);
+            nb := (e2 >> 8) & 31;
+            unsafe {
+                from_exposed<u16>(o2.wrap_add(k2)).write_unaligned((e2 >> 16).wrap_u16());
+            }
+            k2 = k2.wrap_add(nb >> 3);
+            c2 := b2.trailing_zeros().u64();
+            ptr2 = ptr2.wrap_sub(c2 >> 3);
+            b2 = (unsafe { from_exposed<u64>(ptr2).read_unaligned() } | 1u64) << (c2 & 7);
+        }
+        while (k3 <= lim_p) && (ptr3 >= lo3) {
+            e3 := unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b3 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b3 = b3 << (e3 & 63);
+            nb := (e3 >> 8) & 31;
+            unsafe {
+                from_exposed<u16>(o3.wrap_add(k3)).write_unaligned((e3 >> 16).wrap_u16());
+            }
+            k3 = k3.wrap_add(nb >> 3);
+            c3 := b3.trailing_zeros().u64();
+            ptr3 = ptr3.wrap_sub(c3 >> 3);
+            b3 = (unsafe { from_exposed<u64>(ptr3).read_unaligned() } | 1u64) << (c3 & 7);
+        }
+        while (k4 <= lim_4) && (ptr4 >= lo4) {
+            e4 := unsafe {
+                from_exposed<u32>(t2_ptr.wrap_add((b4 >> 52) << 2)).read_unaligned()
+            }.u64();
+            b4 = b4 << (e4 & 63);
+            nb := (e4 >> 8) & 31;
+            unsafe {
+                from_exposed<u16>(o4.wrap_add(k4)).write_unaligned((e4 >> 16).wrap_u16());
+            }
+            k4 = k4.wrap_add(nb >> 3);
+            c4 := b4.trailing_zeros().u64();
+            ptr4 = ptr4.wrap_sub(c4 >> 3);
+            b4 = (unsafe { from_exposed<u64>(ptr4).read_unaligned() } | 1u64) << (c4 & 7);
+        }
+
+        p1 = (ptr1.wrap_sub(bp1) << 3).wrap_add(64u64.wrap_sub(b1.trailing_zeros().u64()));
+        p2 = (ptr2.wrap_sub(bp2) << 3).wrap_add(64u64.wrap_sub(b2.trailing_zeros().u64()));
+        p3 = (ptr3.wrap_sub(bp3) << 3).wrap_add(64u64.wrap_sub(b3.trailing_zeros().u64()));
+        p4 = (ptr4.wrap_sub(bp4) << 3).wrap_add(64u64.wrap_sub(b4.trailing_zeros().u64()));
+    } else {
+        huf_ptr := vec_data_addr(huf_tbl1);
+        mut k: u64 = 0;
+        limit := if n4 < part { n4 } else { part };
+        top_sh := 64u64.wrap_sub(max);
+        while (k.wrap_add(4) <= limit) && (p1 >= 64) && (p2 >= 64) && (p3 >= 64) && (p4 >= 64) {
+            f1 := p1.wrap_sub(57) >> 3;
+            f2 := p2.wrap_sub(57) >> 3;
+            f3 := p3.wrap_sub(57) >> 3;
+            f4 := p4.wrap_sub(57) >> 3;
+            w1 := unsafe { from_exposed<u64>(bp1.wrap_add(f1)).read_unaligned() };
+            w2 := unsafe { from_exposed<u64>(bp2.wrap_add(f2)).read_unaligned() };
+            w3 := unsafe { from_exposed<u64>(bp3.wrap_add(f3)).read_unaligned() };
+            w4 := unsafe { from_exposed<u64>(bp4.wrap_add(f4)).read_unaligned() };
+            mut b1 := w1 << (0u64.wrap_sub(p1) & 7);
+            mut b2 := w2 << (0u64.wrap_sub(p2) & 7);
+            mut b3 := w3 << (0u64.wrap_sub(p3) & 7);
+            mut b4 := w4 << (0u64.wrap_sub(p4) & 7);
+
+            a0 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b1 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            b0 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b2 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            c0 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b3 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            d0 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b4 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            na0 := a0 >> 8;
+            nb0 := b0 >> 8;
+            nc0 := c0 >> 8;
+            nd0 := d0 >> 8;
+            b1 = b1 << (na0 & 63);
+            b2 = b2 << (nb0 & 63);
+            b3 = b3 << (nc0 & 63);
+            b4 = b4 << (nd0 & 63);
+
+            a1 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b1 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            b1s := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b2 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            c1 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b3 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            d1 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b4 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            na1 := a1 >> 8;
+            nb1 := b1s >> 8;
+            nc1 := c1 >> 8;
+            nd1 := d1 >> 8;
+            b1 = b1 << (na1 & 63);
+            b2 = b2 << (nb1 & 63);
+            b3 = b3 << (nc1 & 63);
+            b4 = b4 << (nd1 & 63);
+
+            a2 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b1 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            b2s := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b2 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            c2 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b3 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            d2 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b4 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            na2 := a2 >> 8;
+            nb2 := b2s >> 8;
+            nc2 := c2 >> 8;
+            nd2 := d2 >> 8;
+            b1 = b1 << (na2 & 63);
+            b2 = b2 << (nb2 & 63);
+            b3 = b3 << (nc2 & 63);
+            b4 = b4 << (nd2 & 63);
+
+            a3 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b1 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            b3s := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b2 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            c3 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b3 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+            d3 := unsafe {
+                from_exposed<u16>(huf_ptr.wrap_add((b4 >> top_sh) << 1)).read_unaligned()
+            }.u64();
+
+            pk1 := (a0 & 255) | ((a1 & 255) << 8) | ((a2 & 255) << 16) | ((a3 & 255) << 24);
+            pk2 := (b0 & 255) | ((b1s & 255) << 8) | ((b2s & 255) << 16) | ((b3s & 255) << 24);
+            pk3 := (c0 & 255) | ((c1 & 255) << 8) | ((c2 & 255) << 16) | ((c3 & 255) << 24);
+            pk4 := (d0 & 255) | ((d1 & 255) << 8) | ((d2 & 255) << 16) | ((d3 & 255) << 24);
+            unsafe {
+                from_exposed<u32>(o1.wrap_add(k)).write_unaligned(pk1.wrap_u32());
+                from_exposed<u32>(o2.wrap_add(k)).write_unaligned(pk2.wrap_u32());
+                from_exposed<u32>(o3.wrap_add(k)).write_unaligned(pk3.wrap_u32());
+                from_exposed<u32>(o4.wrap_add(k)).write_unaligned(pk4.wrap_u32());
+            }
+            p1 = p1.wrap_sub(na0.wrap_add(na1).wrap_add(na2).wrap_add(a3 >> 8));
+            p2 = p2.wrap_sub(nb0.wrap_add(nb1).wrap_add(nb2).wrap_add(b3s >> 8));
+            p3 = p3.wrap_sub(nc0.wrap_add(nc1).wrap_add(nc2).wrap_add(c3 >> 8));
+            p4 = p4.wrap_sub(nd0.wrap_add(nd1).wrap_add(nd2).wrap_add(d3 >> 8));
+            k = k.wrap_add(4);
+        }
+        k1 = k;
+        k2 = k;
+        k3 = k;
+        k4 = k;
     }
 
     // Finish each stream's remaining tail into its exact output slice.
@@ -784,38 +1303,34 @@ fn huffman_4streams<a, b, c>(
     mut rv2 := Rev { start: q2, len: s2, base_ptr: bp2, pos: p2.i64(), base: -128, word: 0 };
     mut rv3 := Rev { start: q3, len: s3, base_ptr: bp3, pos: p3.i64(), base: -128, word: 0 };
     mut rv4 := Rev { start: q4, len: s4, base_ptr: bp4, pos: p4.i64(), base: -128, word: 0 };
-    mut k1 := k;
     while k1 < part {
-        e := huf.table[rev_peek(data, &mut rv1, max)].u64();
+        e := huf_tbl1[rev_peek(data, &mut rv1, max)].u64();
         unsafe {
-            from_exposed<u8>(o1.wrap_add(k1)).write((e & 255).u8());
+            from_exposed<u8>(o1.wrap_add(k1)).write((e & 255).wrap_u8());
         }
         rv1.pos = rv1.pos - (e >> 8).i64();
         k1 += 1;
     }
-    mut k2 := k;
     while k2 < part {
-        e := huf.table[rev_peek(data, &mut rv2, max)].u64();
+        e := huf_tbl1[rev_peek(data, &mut rv2, max)].u64();
         unsafe {
-            from_exposed<u8>(o2.wrap_add(k2)).write((e & 255).u8());
+            from_exposed<u8>(o2.wrap_add(k2)).write((e & 255).wrap_u8());
         }
         rv2.pos = rv2.pos - (e >> 8).i64();
         k2 += 1;
     }
-    mut k3 := k;
     while k3 < part {
-        e := huf.table[rev_peek(data, &mut rv3, max)].u64();
+        e := huf_tbl1[rev_peek(data, &mut rv3, max)].u64();
         unsafe {
-            from_exposed<u8>(o3.wrap_add(k3)).write((e & 255).u8());
+            from_exposed<u8>(o3.wrap_add(k3)).write((e & 255).wrap_u8());
         }
         rv3.pos = rv3.pos - (e >> 8).i64();
         k3 += 1;
     }
-    mut k4 := k;
     while k4 < n4 {
-        e := huf.table[rev_peek(data, &mut rv4, max)].u64();
+        e := huf_tbl1[rev_peek(data, &mut rv4, max)].u64();
         unsafe {
-            from_exposed<u8>(o4.wrap_add(k4)).write((e & 255).u8());
+            from_exposed<u8>(o4.wrap_add(k4)).write((e & 255).wrap_u8());
         }
         rv4.pos = rv4.pos - (e >> 8).i64();
         k4 += 1;
@@ -827,7 +1342,6 @@ fn huffman_4streams<a, b, c>(
     (rv1.pos == 0) && (rv2.pos == 0) && (rv3.pos == 0) && (rv4.pos == 0)
 }
 
-// Decodes the literals section at data[at..end] into `d.lit` and advances `at`.
 fn literals<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec) {
     d.lit.truncate(0);
     if at.* >= end {
@@ -902,19 +1416,19 @@ fn literals<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec) {
     }
     mut p := at.*;
     if kind == 2 {
-        d.huf = read_huffman(data, &mut p, stop, &mut d);
+        read_huffman(data, &mut p, stop, &mut d);
         if d.bad {
             return;
         }
     } else {
-        if d.huf.max == 0 {
+        if d.huf_max == 0 {
             d.bad = true;
             return;
         }
     }
-    d.lit.reserve(regen + 16);
+    d.lit.reserve(regen + 32);
     if streams == 1 {
-        if !huffman_stream(data, p, stop - p, regen, &d.huf, &mut d.lit) {
+        if !huffman_stream(data, p, stop - p, regen, &d.huf_tbl1, d.huf_max, &mut d.lit) {
             d.bad = true;
             return;
         }
@@ -937,7 +1451,26 @@ fn literals<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec) {
             d.bad = true;
             return;
         }
-        if !huffman_4streams(data, q, s1, s2, s3, s4, part, regen - 3 * part, &d.huf, &mut d.lit) {
+        rem_s := stop - q;
+        if (!d.huf_tbl2_ready) && (regen >= 12288) && (rem_s * 16 <= regen * 11) {
+            build_huf_table2(&mut d);
+        }
+        use_2sym := d.huf_tbl2_ready && (regen >= 2048);
+        if !huffman_4streams(
+            data,
+            q,
+            s1,
+            s2,
+            s3,
+            s4,
+            part,
+            regen - 3 * part,
+            &d.huf_tbl1,
+            &d.huf_tbl2,
+            d.huf_max,
+            use_2sym,
+            &mut d.lit
+        ) {
             d.bad = true;
             return;
         }
@@ -1053,13 +1586,7 @@ fn load_sequence_table<a, b, c>(
     d: &c mut Dec
 ) {
     if mode == 3 {
-        let_ok := if kind == 0 {
-            d.ll.table.len() != 0
-        } else if kind == 1 {
-            d.of.table.len() != 0
-        } else {
-            d.ml.table.len() != 0
-        };
+        let_ok := if kind == 0 { d.ll_ok } else if kind == 1 { d.of_ok } else { d.ml_ok };
         if !let_ok {
             d.bad = true;
         }
@@ -1074,10 +1601,15 @@ fn load_sequence_table<a, b, c>(
     if kind == 2 {
         max_symbol = 52;
     }
-    mut tbl := empty_fse();
+    mut log: u64 = 0;
     if mode == 0 {
-        norm := predefined(kind);
-        tbl = build_fse(&norm, &mut d);
+        if kind == 0 {
+            log = build_seq_fse_into(PREDEF_LL[..], 0, &mut d);
+        } else if kind == 1 {
+            log = build_seq_fse_into(PREDEF_OF[..], 1, &mut d);
+        } else {
+            log = build_seq_fse_into(PREDEF_ML[..], 2, &mut d);
+        }
     } else if mode == 1 {
         if at.* >= end {
             d.bad = true;
@@ -1089,86 +1621,244 @@ fn load_sequence_table<a, b, c>(
             d.bad = true;
             return;
         }
-        tbl = Fse { table: []u64[s], log: 0 };
+        if d.seq_tbl.len() < 1280 {
+            d.seq_tbl = []u64[0; 1280];
+        }
+        if kind == 0 {
+            inf := LL_INFO[s].u64();
+            eb := inf & 255;
+            vbase := inf >> 8;
+            flag := if eb != 0 { 1u64 << 63 } else { 0u64 };
+            d.seq_tbl[0] = flag | (eb << 32) | vbase;
+        } else if kind == 1 {
+            d.seq_tbl[1024] = if s >= 2 {
+                (s << 32) | ((1u64 << s).wrap_sub(3))
+            } else {
+                (1u64 << 63) | (s << 32) | (1u64 << s)
+            };
+        } else {
+            inf := ML_INFO[s].u64();
+            eb := inf & 255;
+            vbase := inf >> 8;
+            flag := if (eb != 0) || (vbase > 32) { 1u64 << 63 } else { 0u64 };
+            d.seq_tbl[512] = flag | (eb << 32) | vbase;
+        }
+        log = 0;
     } else {
-        norm := read_counts(data, &mut at, max_log, max_symbol, &mut d);
+        read_counts_into(data, &mut at, max_log, max_symbol, &mut d);
         if d.bad || (at.* > end) {
             d.bad = true;
             return;
         }
-        tbl = build_fse(&norm, &mut d);
+        norm := mem::take(&mut d.norm_buf);
+        log = build_seq_fse_into(&norm, kind, &mut d);
+        d.norm_buf = norm;
     }
     if d.bad {
         return;
     }
-    // Fuse LL_INFO / ML_INFO directly into the u64 FSE entries and pre-validate symbols once per block.
     if kind == 0 {
-        for i in tbl.table.len() {
-            e := tbl.table[i];
-            sym := e & 255;
-            if sym > 35 {
-                d.bad = true;
-                return;
-            }
-            inf := LL_INFO[sym].u64();
-            tbl.table[i] = ((inf >> 8) << 32) | (e & 0xffffff00u64) | (inf & 255);
-        }
-        d.ll = tbl;
+        d.ll_log = log;
+        d.ll_ok = true;
     } else if kind == 1 {
-        for i in tbl.table.len() {
-            sym := tbl.table[i] & 255;
-            if sym > 31 {
-                d.bad = true;
-                return;
-            }
-        }
-        d.of = tbl;
+        d.of_log = log;
+        d.of_ok = true;
     } else {
-        for i in tbl.table.len() {
-            e := tbl.table[i];
-            sym := e & 255;
-            if sym > 52 {
-                d.bad = true;
-                return;
-            }
-            inf := ML_INFO[sym].u64();
-            tbl.table[i] = ((inf >> 8) << 32) | (e & 0xffffff00u64) | (inf & 255);
-        }
-        d.ml = tbl;
+        d.ml_log = log;
+        d.ml_ok = true;
     }
 }
 
 struct SeqFastState {
     sll: u64,
-    sof: u64,
-    sml: u64,
     rep0: u64,
+    sml: u64,
     rep1: u64,
+    sof: u64,
     rep2: u64,
     used: u64,
     out_len: u64,
     upos: u64,
     n: u64,
+    last_fast: u64,
+    base_ptr: u64,
+    ptr_floor: u64,
+    lit_ptr: u64,
+    lit_len: u64,
+    lit_safe: u64,
+    out_ptr: u64,
+    out_limit: u64,
+    out_safe: u64,
+    frame_p: u64,
     bad: bool
 }
 
-// Pure-leaf fast sequence loop: uses a persistent `(ptr, bc)` backward bit-reader (`bc` in 0..7)
-// and a specialized zero-extra-bits fast path (`((ell | eml) & 255) == 0`, which guarantees
-// `ll <= 15`, `ml <= 34`, and total sequence bits `<= 57`, so one 64-bit load handles the entire
-// sequence and copies are branchless fixed-width). Caller pre-reserves >= 128 KiB + 64B slack.
-fn run_sequences_fast(
-    st: &mut SeqFastState,
-    nseq: u64,
-    ll_ptr: u64,
-    of_ptr: u64,
-    ml_ptr: u64,
-    base_ptr: u64,
-    lit_ptr: u64,
-    lit_len: u64,
-    out_ptr: u64,
-    out_limit: u64,
-    frame_start: u64
-) {
+fn z_ref16<a>(_a: &a SeqFastState, addr: u64) -> &a [16]u8 {
+    unsafe {
+        from_exposed<[16]u8>(addr).as_ref()
+    }
+}
+fn z_mut16<a>(_a: &a mut SeqFastState, addr: u64) -> &a mut [16]u8 {
+    unsafe {
+        from_exposed<[16]u8>(addr).as_mut()
+    }
+}
+fn z_ref32<a>(_a: &a SeqFastState, addr: u64) -> &a [32]u8 {
+    unsafe {
+        from_exposed<[32]u8>(addr).as_ref()
+    }
+}
+fn z_mut32<a>(_a: &a mut SeqFastState, addr: u64) -> &a mut [32]u8 {
+    unsafe {
+        from_exposed<[32]u8>(addr).as_mut()
+    }
+}
+
+// Pure-leaf fast sequence loop: handles every zero-extra-bits sequence with `ll <= 15` and
+// `ml <= 32` (`(ell | eml) < 0x8000000000000000u64`), using a single 10 KiB packed FSE table (`tbl_ptr`),
+// parallel BMI2 bit extraction directly from `w`, branchless repeat-offset cmov, dominating
+// headroom checks (`lit_p <= lit_safe`, `out_p <= out_safe`), and unconditional fixed-width
+// SIMD copies. Breaks to `run_sequence_general` on any long sequence (`(ell | eml) >= 0x8000000000000000u64`)
+// so the general path's loops never pollute this function's register allocation.
+fn run_sequences_fast(st: &mut SeqFastState, tbl_ptr: u64) {
+    mut sll := st.sll;
+    mut sof := st.sof;
+    mut sml := st.sml;
+    mut rep0 := st.rep0;
+    mut rep1 := st.rep1;
+    mut rep2 := st.rep2;
+    mut rem := st.last_fast.wrap_sub(st.n);
+    first0 := (st.upos.wrap_sub(1) >> 3).wrap_sub(7);
+    mut ptr := st.base_ptr.wrap_add(first0);
+    mut bc := (first0 << 3).wrap_add(64).wrap_sub(st.upos);
+    mut lit_p := st.lit_ptr.wrap_add(st.used);
+    mut out_p := st.out_ptr.wrap_add(st.out_len);
+    ptr_floor := st.ptr_floor;
+    lit_safe := st.lit_safe;
+    out_safe := st.out_safe;
+    frame_p := st.frame_p;
+
+    while (rem != 0) && (ptr >= ptr_floor) && (lit_p <= lit_safe) && (out_p <= out_safe) {
+        ell := unsafe { from_exposed<u64>(tbl_ptr.wrap_add(sll << 3)).read_unaligned() };
+        eml := unsafe {
+            from_exposed<u64>(tbl_ptr.wrap_add(4096).wrap_add(sml << 3)).read_unaligned()
+        };
+        if (ell | eml) >= 0x8000000000000000u64 {
+            break;
+        }
+        eof := unsafe {
+            from_exposed<u64>(tbl_ptr.wrap_add(8192).wrap_add(sof << 3)).read_unaligned()
+        };
+        w := unsafe { from_exposed<u64>(ptr).read_unaligned() };
+
+        // Start 16-byte literal copy immediately (ll <= 15, lit_p <= lit_safe, out_p <= out_safe).
+        lv := u8x16::load(z_ref16(st, lit_p), 0);
+        lv.store(z_mut16(st, out_p), 0);
+
+        ll := ell & 15;
+        ml := eml & 63;
+        ofc := (eof >> 32) & 31;
+        rb1 := 0u64.wrap_sub(bc.wrap_add(ofc));
+        of_ext := (w >> (rb1 & 63)) & ((1u64 << ofc).wrap_sub(1));
+
+        // Parallel FSE state updates directly from `w` via neg-free `rb2..rb4` (max bc4 <= 64).
+        ll_nb := (ell >> 40) & 15;
+        ml_nb := (eml >> 40) & 15;
+        of_nb := (eof >> 40) & 15;
+        rb2 := rb1.wrap_sub(ll_nb);
+        rb3 := rb2.wrap_sub(ml_nb);
+        rb4 := rb3.wrap_sub(of_nb);
+        sll = (ell >> 48).wrap_add((w >> (rb2 & 63)) & ((1u64 << ll_nb).wrap_sub(1)));
+        sml = (eml >> 48).wrap_add((w >> (rb3 & 63)) & ((1u64 << ml_nb).wrap_sub(1)));
+        sof = ((eof >> 48) & 255).wrap_add((w >> (rb4 & 63)) & ((1u64 << of_nb).wrap_sub(1)));
+        bc4 := 0u64.wrap_sub(rb4);
+        ptr = ptr.wrap_sub(bc4 >> 3);
+        bc = bc4 & 7;
+
+        mut offset: u64 = 0;
+        if eof < 0x8000000000000000u64 {
+            offset = (eof & 0xffffffff).wrap_add(of_ext);
+            rep2 = rep1;
+            rep1 = rep0;
+            rep0 = offset;
+        } else {
+            off_v := (eof & 3).wrap_add(of_ext);
+            code := off_v.wrap_add(if ll == 0 { 1 } else { 0 });
+            d12 := if code == 1 { rep0 } else { rep1 };
+            d34 := if code == 3 { rep2 } else { rep0.wrap_sub(1) };
+            le2 := code <= 2;
+            offset = if le2 { d12 } else { d34 };
+            rep2 = if le2 { rep2 } else { rep1 };
+            rep1 = if code == 1 { rep1 } else { rep0 };
+            rep0 = offset;
+        }
+
+        lit_p = lit_p.wrap_add(ll);
+        out_p = out_p.wrap_add(ll);
+        have := out_p.wrap_sub(frame_p);
+        if offset.wrap_sub(1) >= have {
+            st.bad = true;
+            break;
+        }
+
+        // ml <= 32: unconditional 32B wild copy (64B tail slack guaranteed).
+        src := out_p.wrap_sub(offset);
+        if offset >= 32 {
+            mv := u8x32::load(z_ref32(st, src), 0);
+            mv.store(z_mut32(st, out_p), 0);
+        } else if offset >= 16 {
+            mv0 := u8x16::load(z_ref16(st, src), 0);
+            mv0.store(z_mut16(st, out_p), 0);
+            mv1 := u8x16::load(z_ref16(st, src.wrap_add(16)), 0);
+            mv1.store(z_mut16(st, out_p.wrap_add(16)), 0);
+        } else if offset >= 8 {
+            unsafe {
+                from_exposed<u64>(out_p).write_unaligned(from_exposed<u64>(src).read_unaligned());
+                from_exposed<u64>(out_p.wrap_add(8)).write_unaligned(
+                    from_exposed<u64>(src.wrap_add(8)).read_unaligned()
+                );
+                from_exposed<u64>(out_p.wrap_add(16)).write_unaligned(
+                    from_exposed<u64>(src.wrap_add(16)).read_unaligned()
+                );
+                from_exposed<u64>(out_p.wrap_add(24)).write_unaligned(
+                    from_exposed<u64>(src.wrap_add(24)).read_unaligned()
+                );
+            }
+        } else if offset == 1 {
+            b := unsafe { from_exposed<u8>(src).read() };
+            v := u8x16::splat(b);
+            v.store(z_mut16(st, out_p), 0);
+            v.store(z_mut16(st, out_p.wrap_add(16)), 0);
+        } else {
+            mut i: u64 = 0;
+            while i < ml {
+                unsafe {
+                    from_exposed<u8>(out_p.wrap_add(i)).write(
+                        from_exposed<u8>(src.wrap_add(i)).read()
+                    );
+                }
+                i = i.wrap_add(1);
+            }
+        }
+        out_p = out_p.wrap_add(ml);
+        rem = rem.wrap_sub(1);
+    }
+
+    st.sll = sll;
+    st.sof = sof;
+    st.sml = sml;
+    st.rep0 = rep0;
+    st.rep1 = rep1;
+    st.rep2 = rep2;
+    st.used = lit_p.wrap_sub(st.lit_ptr);
+    st.out_len = out_p.wrap_sub(st.out_ptr);
+    st.upos = (ptr.wrap_sub(st.base_ptr) << 3).wrap_add(64u64.wrap_sub(bc));
+    st.n = st.last_fast.wrap_sub(rem);
+}
+
+// Out-of-line general sequence loop: handles long sequences (`ll_eb > 0`, `ml_eb > 0`, or
+// `ml > 32`) and returns as soon as the next sequence is eligible for `run_sequences_fast`.
+fn run_sequence_general(st: &mut SeqFastState, tbl_ptr: u64) {
     mut sll := st.sll;
     mut sof := st.sof;
     mut sml := st.sml;
@@ -1178,240 +1868,88 @@ fn run_sequences_fast(
     mut used := st.used;
     mut out_len := st.out_len;
     mut n := st.n;
-    last_fast := nseq.wrap_sub(1);
+    last_fast := st.last_fast;
+    base_ptr := st.base_ptr;
+    ptr_floor := st.ptr_floor;
+    lit_ptr := st.lit_ptr;
+    lit_len := st.lit_len;
+    out_ptr := st.out_ptr;
+    out_limit := st.out_limit;
+    frame_start := st.frame_p.wrap_sub(out_ptr);
     first0 := (st.upos.wrap_sub(1) >> 3).wrap_sub(7);
     mut ptr := base_ptr.wrap_add(first0);
     mut bc := (first0 << 3).wrap_add(64).wrap_sub(st.upos);
-    ptr_floor := base_ptr.wrap_add(16);
+    mut ran_one := false;
 
     while (n < last_fast) && (ptr >= ptr_floor) {
-        ell := unsafe { from_exposed<u64>(ll_ptr.wrap_add(sll << 3)).read() };
-        eof := unsafe { from_exposed<u64>(of_ptr.wrap_add(sof << 3)).read() };
-        eml := unsafe { from_exposed<u64>(ml_ptr.wrap_add(sml << 3)).read() };
-        w := unsafe { from_exposed<u64>(ptr).read_unaligned() };
-        mut bits := w << (bc & 63);
-        ofc := eof & 255;
-
-        if ((ell | eml) & 255) == 0 {
-            // Fast path: ll_eb == 0 (ll <= 15) and ml_eb == 0 (ml <= 34).
-            // Total bits needed: ofc (<=31) + ll_nb (<=9) + ml_nb (<=9) + of_nb (<=8) <= 57 <= 64 - bc.
-            ll := ell >> 32;
-            ml := eml >> 32;
-            of_bit := 1u64 << (ofc & 63);
-            offset_value := of_bit.wrap_add((bits >> 1) >> (63u64.wrap_sub(ofc) & 63));
-            bits = bits << (ofc & 63);
-
-            ll_nb := (ell >> 8) & 255;
-            ml_nb := (eml >> 8) & 255;
-            of_nb := (eof >> 8) & 255;
-            sll = ((ell >> 16) & 65535).wrap_add((bits >> 1) >> (63u64.wrap_sub(ll_nb) & 63));
-            bits = bits << (ll_nb & 63);
-            sml = ((eml >> 16) & 65535).wrap_add((bits >> 1) >> (63u64.wrap_sub(ml_nb) & 63));
-            bits = bits << (ml_nb & 63);
-            sof = ((eof >> 16) & 65535).wrap_add((bits >> 1) >> (63u64.wrap_sub(of_nb) & 63));
-            bc_tot := bc.wrap_add(ofc).wrap_add(ll_nb).wrap_add(ml_nb).wrap_add(of_nb);
-            ptr = ptr.wrap_sub(bc_tot >> 3);
-            bc = bc_tot & 7;
-
-            mut offset: u64 = 0;
-            if offset_value > 3 {
-                offset = offset_value.wrap_sub(3);
-                rep2 = rep1;
-                rep1 = rep0;
-                rep0 = offset;
-            } else {
-                mut index := offset_value;
-                if ll == 0 {
-                    index = index.wrap_add(1);
-                }
-                if index == 1 {
-                    offset = rep0;
-                } else if index == 2 {
-                    offset = rep1;
-                    rep1 = rep0;
-                    rep0 = offset;
-                } else {
-                    if index == 3 {
-                        offset = rep2;
-                    } else {
-                        if rep0 < 2 {
-                            st.out_len = out_len;
-                            st.bad = true;
-                            return;
-                        }
-                        offset = rep0.wrap_sub(1);
-                    }
-                    rep2 = rep1;
-                    rep1 = rep0;
-                    rep0 = offset;
-                }
-            }
-
-            if used.wrap_add(ll) > lit_len {
-                st.out_len = out_len;
-                st.bad = true;
-                return;
-            }
-            next_out := out_len.wrap_add(ll).wrap_add(ml);
-            if next_out > out_limit {
-                st.out_len = out_len;
-                st.bad = true;
-                return;
-            }
-
-            // ll <= 15: single unconditional 16-byte copy, zero loop.
-            unsafe {
-                dst := out_ptr.wrap_add(out_len);
-                src := lit_ptr.wrap_add(used);
-                from_exposed<u64>(dst).write_unaligned(from_exposed<u64>(src).read_unaligned());
-                from_exposed<u64>(dst.wrap_add(8)).write_unaligned(
-                    from_exposed<u64>(src.wrap_add(8)).read_unaligned()
-                );
-            }
-            used = used.wrap_add(ll);
-            out_len = out_len.wrap_add(ll);
-
-            have := out_len.wrap_sub(frame_start);
-            if (offset == 0) || (offset > have) {
-                st.out_len = out_len;
-                st.bad = true;
-                return;
-            }
-            // ml <= 34: branchless fixed-width copy when offset >= 16 (64B tail slack guaranteed).
-            unsafe {
-                dst := out_ptr.wrap_add(out_len);
-                src := dst.wrap_sub(offset);
-                if offset >= 16 {
-                    from_exposed<u64>(dst).write_unaligned(from_exposed<u64>(src).read_unaligned());
-                    from_exposed<u64>(dst.wrap_add(8)).write_unaligned(
-                        from_exposed<u64>(src.wrap_add(8)).read_unaligned()
-                    );
-                    if ml > 16 {
-                        from_exposed<u64>(dst.wrap_add(16)).write_unaligned(
-                            from_exposed<u64>(src.wrap_add(16)).read_unaligned()
-                        );
-                        from_exposed<u64>(dst.wrap_add(24)).write_unaligned(
-                            from_exposed<u64>(src.wrap_add(24)).read_unaligned()
-                        );
-                        if ml > 32 {
-                            from_exposed<u64>(dst.wrap_add(32)).write_unaligned(
-                                from_exposed<u64>(src.wrap_add(32)).read_unaligned()
-                            );
-                        }
-                    }
-                } else if offset >= 8 {
-                    from_exposed<u64>(dst).write_unaligned(from_exposed<u64>(src).read_unaligned());
-                    if ml > 8 {
-                        from_exposed<u64>(dst.wrap_add(8)).write_unaligned(
-                            from_exposed<u64>(src.wrap_add(8)).read_unaligned()
-                        );
-                        if ml > 16 {
-                            mut i: u64 = 16;
-                            while i < ml {
-                                from_exposed<u64>(dst.wrap_add(i)).write_unaligned(
-                                    from_exposed<u64>(src.wrap_add(i)).read_unaligned()
-                                );
-                                i = i.wrap_add(8);
-                            }
-                        }
-                    }
-                } else if offset == 1 {
-                    b := from_exposed<u8>(src).read().u64();
-                    wfill := b.wrap_mul(0x0101010101010101u64);
-                    from_exposed<u64>(dst).write_unaligned(wfill);
-                    from_exposed<u64>(dst.wrap_add(8)).write_unaligned(wfill);
-                    if ml > 16 {
-                        from_exposed<u64>(dst.wrap_add(16)).write_unaligned(wfill);
-                        from_exposed<u64>(dst.wrap_add(24)).write_unaligned(wfill);
-                        from_exposed<u64>(dst.wrap_add(32)).write_unaligned(wfill);
-                    }
-                } else {
-                    mut i: u64 = 0;
-                    while i < ml {
-                        from_exposed<u8>(dst.wrap_add(i)).write(
-                            from_exposed<u8>(src.wrap_add(i)).read()
-                        );
-                        i = i.wrap_add(1);
-                    }
-                }
-            }
-            out_len = next_out;
-            n = n.wrap_add(1);
-            continue;
+        ell := unsafe { from_exposed<u64>(tbl_ptr.wrap_add(sll << 3)).read_unaligned() };
+        eml := unsafe {
+            from_exposed<u64>(tbl_ptr.wrap_add(4096).wrap_add(sml << 3)).read_unaligned()
+        };
+        if ran_one && ((ell | eml) < 0x8000000000000000u64) {
+            break;
         }
+        ran_one = true;
+        eof := unsafe {
+            from_exposed<u64>(tbl_ptr.wrap_add(8192).wrap_add(sof << 3)).read_unaligned()
+        };
+        mut w := unsafe { from_exposed<u64>(ptr).read_unaligned() };
 
-        // General path: ll_eb > 0 or ml_eb > 0.
-        ml_eb := eml & 255;
-        ll_eb := ell & 255;
-        ml_base := eml >> 32;
-        ll_base := ell >> 32;
+        ofc := (eof >> 32) & 31;
+        ml_eb := (eml >> 32) & 31;
+        ll_eb := (ell >> 32) & 31;
+        ml_base := eml & 0xffffffff;
+        ll_base := ell & 0xffffffff;
 
-        of_bit := 1u64 << (ofc & 63);
-        offset_value := of_bit.wrap_add((bits >> 1) >> (63u64.wrap_sub(ofc) & 63));
-        bits = bits << (ofc & 63);
-        mut bc_cur := bc.wrap_add(ofc);
-
+        bc1 := bc.wrap_add(ofc);
+        of_ext := (w >> (0u64.wrap_sub(bc1) & 63)) & ((1u64 << ofc).wrap_sub(1));
+        mut bc_cur := bc1;
         need_eb := ml_eb.wrap_add(ll_eb);
         if bc_cur.wrap_add(need_eb) > 64 {
             ptr = ptr.wrap_sub(bc_cur >> 3);
             bc_cur = bc_cur & 7;
-            bits = unsafe { from_exposed<u64>(ptr).read_unaligned() } << (bc_cur & 63);
+            w = unsafe { from_exposed<u64>(ptr).read_unaligned() };
         }
-        ml := ml_base.wrap_add((bits >> 1) >> (63u64.wrap_sub(ml_eb) & 63));
-        bits = bits << (ml_eb & 63);
-        ll := ll_base.wrap_add((bits >> 1) >> (63u64.wrap_sub(ll_eb) & 63));
-        bits = bits << (ll_eb & 63);
-        bc_cur = bc_cur.wrap_add(need_eb);
+        bc2 := bc_cur.wrap_add(ml_eb);
+        ml := ml_base.wrap_add((w >> (0u64.wrap_sub(bc2) & 63)) & ((1u64 << ml_eb).wrap_sub(1)));
+        bc3 := bc2.wrap_add(ll_eb);
+        ll := ll_base.wrap_add((w >> (0u64.wrap_sub(bc3) & 63)) & ((1u64 << ll_eb).wrap_sub(1)));
+        bc_cur = bc3;
 
-        ll_nb := (ell >> 8) & 255;
-        ml_nb := (eml >> 8) & 255;
-        of_nb := (eof >> 8) & 255;
+        ll_nb := (ell >> 40) & 15;
+        ml_nb := (eml >> 40) & 15;
+        of_nb := (eof >> 40) & 15;
         if bc_cur > 38 {
             ptr = ptr.wrap_sub(bc_cur >> 3);
             bc_cur = bc_cur & 7;
-            bits = unsafe { from_exposed<u64>(ptr).read_unaligned() } << (bc_cur & 63);
+            w = unsafe { from_exposed<u64>(ptr).read_unaligned() };
         }
-        sll = ((ell >> 16) & 65535).wrap_add((bits >> 1) >> (63u64.wrap_sub(ll_nb) & 63));
-        bits = bits << (ll_nb & 63);
-        sml = ((eml >> 16) & 65535).wrap_add((bits >> 1) >> (63u64.wrap_sub(ml_nb) & 63));
-        bits = bits << (ml_nb & 63);
-        sof = ((eof >> 16) & 65535).wrap_add((bits >> 1) >> (63u64.wrap_sub(of_nb) & 63));
-        bc_tot := bc_cur.wrap_add(ll_nb).wrap_add(ml_nb).wrap_add(of_nb);
-        ptr = ptr.wrap_sub(bc_tot >> 3);
-        bc = bc_tot & 7;
+        rbl := 0u64.wrap_sub(bc_cur.wrap_add(ll_nb));
+        rbm := rbl.wrap_sub(ml_nb);
+        rbo := rbm.wrap_sub(of_nb);
+        sll = ((ell >> 48) & 511).wrap_add((w >> (rbl & 63)) & ((1u64 << ll_nb).wrap_sub(1)));
+        sml = ((eml >> 48) & 511).wrap_add((w >> (rbm & 63)) & ((1u64 << ml_nb).wrap_sub(1)));
+        sof = ((eof >> 48) & 255).wrap_add((w >> (rbo & 63)) & ((1u64 << of_nb).wrap_sub(1)));
+        bco := 0u64.wrap_sub(rbo);
+        ptr = ptr.wrap_sub(bco >> 3);
+        bc = bco & 7;
 
         mut offset: u64 = 0;
-        if offset_value > 3 {
-            offset = offset_value.wrap_sub(3);
+        if eof < 0x8000000000000000u64 {
+            offset = (eof & 0xffffffff).wrap_add(of_ext);
             rep2 = rep1;
             rep1 = rep0;
             rep0 = offset;
         } else {
-            mut index := offset_value;
-            if ll == 0 {
-                index = index.wrap_add(1);
-            }
-            if index == 1 {
-                offset = rep0;
-            } else if index == 2 {
-                offset = rep1;
-                rep1 = rep0;
-                rep0 = offset;
-            } else {
-                if index == 3 {
-                    offset = rep2;
-                } else {
-                    if rep0 < 2 {
-                        st.out_len = out_len;
-                        st.bad = true;
-                        return;
-                    }
-                    offset = rep0.wrap_sub(1);
-                }
-                rep2 = rep1;
-                rep1 = rep0;
-                rep0 = offset;
-            }
+            off_v := (eof & 3).wrap_add(of_ext);
+            code := off_v.wrap_add(if ll == 0 { 1 } else { 0 });
+            d12 := if code == 1 { rep0 } else { rep1 };
+            d34 := if code == 3 { rep2 } else { rep0.wrap_sub(1) };
+            le2 := code <= 2;
+            offset = if le2 { d12 } else { d34 };
+            rep2 = if le2 { rep2 } else { rep1 };
+            rep1 = if code == 1 { rep1 } else { rep0 };
+            rep0 = offset;
         }
 
         if used.wrap_add(ll) > lit_len {
@@ -1426,22 +1964,16 @@ fn run_sequences_fast(
             return;
         }
 
-        unsafe {
+        {
             dst := out_ptr.wrap_add(out_len);
             src := lit_ptr.wrap_add(used);
-            from_exposed<u64>(dst).write_unaligned(from_exposed<u64>(src).read_unaligned());
-            from_exposed<u64>(dst.wrap_add(8)).write_unaligned(
-                from_exposed<u64>(src.wrap_add(8)).read_unaligned()
-            );
+            lv := u8x16::load(z_ref16(st, src), 0);
+            lv.store(z_mut16(st, dst), 0);
             if ll > 16 {
                 mut i: u64 = 16;
                 while i < ll {
-                    from_exposed<u64>(dst.wrap_add(i)).write_unaligned(
-                        from_exposed<u64>(src.wrap_add(i)).read_unaligned()
-                    );
-                    from_exposed<u64>(dst.wrap_add(i.wrap_add(8))).write_unaligned(
-                        from_exposed<u64>(src.wrap_add(i.wrap_add(8))).read_unaligned()
-                    );
+                    lv := u8x16::load(z_ref16(st, src.wrap_add(i)), 0);
+                    lv.store(z_mut16(st, dst.wrap_add(i)), 0);
                     i = i.wrap_add(16);
                 }
             }
@@ -1450,7 +1982,7 @@ fn run_sequences_fast(
         out_len = out_len.wrap_add(ll);
 
         have := out_len.wrap_sub(frame_start);
-        if (offset == 0) || (offset > have) {
+        if offset.wrap_sub(1) >= have {
             st.out_len = out_len;
             st.bad = true;
             return;
@@ -1458,22 +1990,19 @@ fn run_sequences_fast(
         unsafe {
             dst := out_ptr.wrap_add(out_len);
             src := dst.wrap_sub(offset);
-            if offset >= 16 {
-                from_exposed<u64>(dst).write_unaligned(from_exposed<u64>(src).read_unaligned());
-                from_exposed<u64>(dst.wrap_add(8)).write_unaligned(
-                    from_exposed<u64>(src.wrap_add(8)).read_unaligned()
-                );
-                if ml > 16 {
-                    mut i: u64 = 16;
-                    while i < ml {
-                        from_exposed<u64>(dst.wrap_add(i)).write_unaligned(
-                            from_exposed<u64>(src.wrap_add(i)).read_unaligned()
-                        );
-                        from_exposed<u64>(dst.wrap_add(i.wrap_add(8))).write_unaligned(
-                            from_exposed<u64>(src.wrap_add(i.wrap_add(8))).read_unaligned()
-                        );
-                        i = i.wrap_add(16);
-                    }
+            if offset >= 32 {
+                mut i: u64 = 0;
+                while i < ml {
+                    mv := u8x32::load(z_ref32(st, src.wrap_add(i)), 0);
+                    mv.store(z_mut32(st, dst.wrap_add(i)), 0);
+                    i = i.wrap_add(32);
+                }
+            } else if offset >= 16 {
+                mut i: u64 = 0;
+                while i < ml {
+                    lv := u8x16::load(z_ref16(st, src.wrap_add(i)), 0);
+                    lv.store(z_mut16(st, dst.wrap_add(i)), 0);
+                    i = i.wrap_add(16);
                 }
             } else if offset >= 8 {
                 mut i: u64 = 0;
@@ -1484,12 +2013,12 @@ fn run_sequences_fast(
                     i = i.wrap_add(8);
                 }
             } else if offset == 1 {
-                b := from_exposed<u8>(src).read().u64();
-                wfill := b.wrap_mul(0x0101010101010101u64);
+                b := from_exposed<u8>(src).read();
+                v := u8x16::splat(b);
                 mut i: u64 = 0;
                 while i < ml {
-                    from_exposed<u64>(dst.wrap_add(i)).write_unaligned(wfill);
-                    i = i.wrap_add(8);
+                    v.store(z_mut16(st, dst.wrap_add(i)), 0);
+                    i = i.wrap_add(16);
                 }
             } else {
                 mut i: u64 = 0;
@@ -1571,17 +2100,18 @@ fn compressed_block<a, b>(data: &a [u8], start: u64, end: u64, d: &b mut Dec) {
     if d.bad {
         return;
     }
-    mut sll := rev_read(data, &mut r, d.ll.log);
-    mut sof := rev_read(data, &mut r, d.of.log);
-    mut sml := rev_read(data, &mut r, d.ml.log);
+    mut sll := rev_read(data, &mut r, d.ll_log);
+    mut sof := rev_read(data, &mut r, d.of_log);
+    mut sml := rev_read(data, &mut r, d.ml_log);
 
-    ll_ptr := vec_data_addr(&d.ll.table);
-    of_ptr := vec_data_addr(&d.of.table);
-    ml_ptr := vec_data_addr(&d.ml.table);
+    tbl_ptr := vec_data_addr(&d.seq_tbl);
+    ll_ptr := tbl_ptr;
+    ml_ptr := tbl_ptr.wrap_add(4096);
+    of_ptr := tbl_ptr.wrap_add(8192);
 
     lit_len := d.lit.len();
-    if d.lit.capacity() < lit_len.wrap_add(16) {
-        d.lit.reserve(16);
+    if d.lit.capacity() < lit_len.wrap_add(32) {
+        d.lit.reserve(32);
     }
     lit_ptr := d.lit.data_addr();
     frame_start := d.frame_start;
@@ -1607,7 +2137,10 @@ fn compressed_block<a, b>(data: &a [u8], start: u64, end: u64, d: &b mut Dec) {
     mut neg_pos: bool = r.pos < 0;
     mut n: u64 = 0;
 
-    if (!neg_pos) && (nseq > 1) && (upos >= 128) {
+    if (!neg_pos) && (nseq > 1) && (upos >= 192) {
+        out_limit := out_cap.wrap_sub(64);
+        lit_safe := if lit_len >= 16 { lit_ptr.wrap_add(lit_len.wrap_sub(16)) } else { 0 };
+        out_safe := if out_limit >= 48 { out_ptr.wrap_add(out_limit.wrap_sub(48)) } else { 0 };
         mut fst := SeqFastState {
             sll: sll,
             sof: sof,
@@ -1619,21 +2152,39 @@ fn compressed_block<a, b>(data: &a [u8], start: u64, end: u64, d: &b mut Dec) {
             out_len: out_len,
             upos: upos,
             n: n,
+            last_fast: nseq.wrap_sub(1),
+            base_ptr: base_ptr,
+            ptr_floor: base_ptr.wrap_add(16),
+            lit_ptr: lit_ptr,
+            lit_len: lit_len,
+            lit_safe: lit_safe,
+            out_ptr: out_ptr,
+            out_limit: out_limit,
+            out_safe: out_safe,
+            frame_p: out_ptr.wrap_add(frame_start),
             bad: false,
         };
-        run_sequences_fast(
-            &mut fst,
-            nseq,
-            ll_ptr,
-            of_ptr,
-            ml_ptr,
-            base_ptr,
-            lit_ptr,
-            lit_len,
-            out_ptr,
-            out_cap.wrap_sub(64),
-            frame_start
-        );
+        while (fst.n < fst.last_fast) && (fst.upos >= 192) {
+            prev_n := fst.n;
+            if (lit_safe != 0)
+                && (out_safe != 0)
+                && (lit_ptr.wrap_add(fst.used) <= lit_safe)
+                && (out_ptr.wrap_add(fst.out_len) <= out_safe) {
+                run_sequences_fast(&mut fst, tbl_ptr);
+                if fst.bad {
+                    break;
+                }
+            }
+            if (fst.n < fst.last_fast) && (fst.upos >= 192) {
+                run_sequence_general(&mut fst, tbl_ptr);
+                if fst.bad {
+                    break;
+                }
+            }
+            if fst.n == prev_n {
+                break;
+            }
+        }
         sll = fst.sll;
         sof = fst.sof;
         sml = fst.sml;
@@ -1659,11 +2210,11 @@ fn compressed_block<a, b>(data: &a [u8], start: u64, end: u64, d: &b mut Dec) {
         ell := unsafe { from_exposed<u64>(ll_ptr.wrap_add(sll << 3)).read() };
         eof := unsafe { from_exposed<u64>(of_ptr.wrap_add(sof << 3)).read() };
         eml := unsafe { from_exposed<u64>(ml_ptr.wrap_add(sml << 3)).read() };
-        ofc := eof & 255;
-        ml_eb := eml & 255;
-        ll_eb := ell & 255;
-        ml_base := eml >> 32;
-        ll_base := ell >> 32;
+        ofc := (eof >> 32) & 31;
+        ml_eb := (eml >> 32) & 31;
+        ll_eb := (ell >> 32) & 31;
+        ml_base := eml & 0xffffffff;
+        ll_base := ell & 0xffffffff;
 
         if !neg_pos {
             r.pos = upos.i64();
@@ -1793,12 +2344,12 @@ fn compressed_block<a, b>(data: &a [u8], start: u64, end: u64, d: &b mut Dec) {
 
         n = n.wrap_add(1);
         if n < nseq {
-            ll_nb := (ell >> 8) & 255;
-            ml_nb := (eml >> 8) & 255;
-            of_nb := (eof >> 8) & 255;
-            ll_fb := (ell >> 16) & 65535;
-            ml_fb := (eml >> 16) & 65535;
-            of_fb := (eof >> 16) & 65535;
+            ll_nb := (ell >> 40) & 15;
+            ml_nb := (eml >> 40) & 15;
+            of_nb := (eof >> 40) & 15;
+            ll_fb := (ell >> 48) & 511;
+            ml_fb := (eml >> 48) & 511;
+            of_fb := (eof >> 48) & 255;
             if !neg_pos {
                 r.pos = upos.i64();
             }
@@ -1894,10 +2445,11 @@ fn frame<a, b>(data: &a [u8], at: u64, d: &b mut Dec) -> u64 {
     d.rep0 = 1;
     d.rep1 = 4;
     d.rep2 = 8;
-    d.huf = empty_huf();
-    d.ll = empty_fse();
-    d.of = empty_fse();
-    d.ml = empty_fse();
+    d.huf_max = 0;
+    d.huf_tbl2_ready = false;
+    d.ll_ok = false;
+    d.of_ok = false;
+    d.ml_ok = false;
     while true {
         if p + 3 > data.len() {
             d.bad = true;
@@ -2074,10 +2626,20 @@ pub fn decompress<a>(data: &a [u8]) -> ([]u8)? {
         rep0: 1,
         rep1: 4,
         rep2: 8,
-        huf: empty_huf(),
-        ll: empty_fse(),
-        of: empty_fse(),
-        ml: empty_fse(),
+        huf_tbl1: []u16(),
+        huf_tbl2: []u32(),
+        huf_max: 0,
+        huf_tbl2_ready: false,
+        ll_log: 0,
+        of_log: 0,
+        ml_log: 0,
+        ll_ok: false,
+        of_ok: false,
+        ml_ok: false,
+        seq_tbl: []u64(),
+        fse_sym: []u64(),
+        fse_next: []u64(),
+        norm_buf: []i64(),
         bad: false,
     };
     mut p: u64 = 0;
