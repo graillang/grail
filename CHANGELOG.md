@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Agent-Tools Ecosystem M1 (`apps/gwc`, `apps/gbench`, `bench/results/tools-rivals.json`): shipped zero-libc AVX2 + parallel-`pread` `gwc` (exact byte-for-byte parity vs GNU `wc` and Blood `bwc`, beating both across `-l`, `-w`, `-m`, `-c`, and `-lwc`) and `gbench` (interleaved ABBA + streaming BLAKE3 parity + Linux `perf_event_open` PMU + JSON output), plus committed rival baselines in `bench/results/tools-rivals.json`.
 - Runtime, SIMD arrays & fast OS primitives (Agent-Tools M1 foundation):
   - `compiler/runtime.grl`: lazy `rt_reactor` initialization (`rt_ensure_reactor`) + coalesced single-`mmap` scheduler/worker/job blocks cut 8-worker pool startup (`noop_pool8`) from `1.03 ms` to `0.603 ms` median (`0.405 ms` min); made `f_host_write_fd` zero-copy (eliminating `rt_pack` allocation + `memcpy`) and `f_host_read_fd` scratch unzeroed.
   - `compiler/native.grl`: fixed `[N]SimdVec` array element storage and `&SimdVec` dereference by including `is_simd` in `array_record_elem`, `array_store_elem`, `array_index`, and `direct()` (corrected `simd-vectors-in-registers`'s previously corrupted `15115.625` golden to its exact `6262.25` value on both Native and LLVM).

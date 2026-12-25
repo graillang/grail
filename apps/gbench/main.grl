@@ -1,0 +1,395 @@
+// gbench: Paired ABBA CLI benchmark & BLAKE3 output/exit-code parity harness in pure Grail.
+// Compares Grail tools head-to-head against both upstream originals and Blood AVX2 ports.
+module main;
+use env;
+use host;
+use fs;
+use blake3;
+
+struct Candidate {
+    name: string,
+    argv: []string,
+    exit_code: i64,
+    stdout_bytes: u64,
+    digest: string,
+    times_ns: []u64,
+    cycles: u64,
+    insns: u64
+}
+
+fn split_cmd(cmd: &[u8]) -> []string {
+    mut out := []string();
+    mut i: u64 = 0;
+    n := cmd.len();
+    while i < n {
+        while i < n && (cmd[i] == 32 || cmd[i] == 9) {
+            i = i.wrap_add(1);
+        }
+        if i >= n { break; }
+        mut tok := []u8();
+        if cmd[i] == 39 || cmd[i] == 34 {
+            q := cmd[i];
+            i = i.wrap_add(1);
+            while i < n && cmd[i] != q {
+                tok.push(cmd[i]);
+                i = i.wrap_add(1);
+            }
+            if i < n { i = i.wrap_add(1); }
+        } else {
+            while i < n && cmd[i] != 32 && cmd[i] != 9 {
+                tok.push(cmd[i]);
+                i = i.wrap_add(1);
+            }
+        }
+        if Ok(s) := tok.to_string() {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn parse_u64(b: &[u8], fallback: u64) -> u64 {
+    if b.len() == 0 { return fallback; }
+    mut v: u64 = 0;
+    for ch in b {
+        if ch < 48 || ch > 57 { return fallback; }
+        v = v.wrap_mul(10).wrap_add((ch - 48).u64());
+    }
+    v
+}
+
+// Stream child stdout directly through BLAKE3 (64 KiB buffer, unlimited output size, zero truncation).
+fn run_capture(argv: &[string], devnull_fd: u64) -> (i64, u64, string) {
+    mut raw_args := [][]u8();
+    for a in argv {
+        raw_args.push(a.bytes().to_vec());
+    }
+    env_vars := host::environment();
+    fds := host::pipe();
+    if fds.len() < 2 {
+        return (-1, 0, "PIPE_ERR".to_string());
+    }
+    rfd := fds[0];
+    wfd := fds[1];
+    pid := host::spawn(raw_args, env_vars, wfd, devnull_fd);
+    _ := host::close(wfd);
+    if pid > 18446744073709547520 {
+        _ := host::close(rfd);
+        return (-1, 0, "SPAWN_ERR".to_string());
+    }
+    mut hasher := blake3::Hasher::new();
+    mut buf: [65536]u8 = [0; 65536];
+    mut total_bytes: u64 = 0;
+    loop {
+        got := host::read_into(rfd, &mut buf[..]);
+        if got == 0 { break; }
+        hasher.update(&buf[0..got]);
+        total_bytes = total_bytes.wrap_add(got);
+    }
+    _ := host::close(rfd);
+    w := host::wait(pid);
+    (w.i64(), total_bytes, hasher.finalize_hex())
+}
+
+// Fast spawn directly to /dev/null for unbiased timing (no pipe copy overhead!).
+fn run_timed_ns(argv: &[string], devnull_fd: u64) -> (u64, i64) {
+    mut raw_args := [][]u8();
+    for a in argv {
+        raw_args.push(a.bytes().to_vec());
+    }
+    env_vars := host::environment();
+    t0 := host::now_ns();
+    pid := host::spawn(raw_args, env_vars, devnull_fd, devnull_fd);
+    mut code: i64 = -1;
+    if pid < 18446744073709547520 {
+        w := host::wait(pid);
+        code = w.i64();
+    }
+    t1 := host::now_ns();
+    (t1.wrap_sub(t0), code)
+}
+
+// Optional Linux x86-64 perf_event_open (SYS 298) for child-inherited hardware cycles/instructions.
+fn open_perf_hw(config: u64) -> u64 {
+    if host::target() != 0 {
+        return 18446744073709551615;
+    }
+    // struct perf_event_attr (128 bytes): type=0 (HW), size=128, config=config,
+    // bitfield at +40: disabled(1) | inherit(2) = 3.
+    mut attr: [128]u8 = [0; 128];
+    addr := unsafe { (&mut attr[0]).mut_ptr().expose() };
+    unsafe {
+        from_exposed<u32>(addr.wrap_add(0)).write_unaligned(0u32);   // PERF_TYPE_HARDWARE
+        from_exposed<u32>(addr.wrap_add(4)).write_unaligned(128u32); // size
+        from_exposed<u64>(addr.wrap_add(8)).write_unaligned(config);
+        from_exposed<u64>(addr.wrap_add(40)).write_unaligned(3u64);  // disabled | inherit
+    }
+    fd := unsafe { host::raw_syscall6(298, addr, 0, 18446744073709551615, 18446744073709551615, 8, 0) };
+    if fd > 18446744073709547520 {
+        return 18446744073709551615;
+    }
+    fd
+}
+
+fn measure_perf_hw(argv: &[string], devnull_fd: u64) -> (u64, u64) {
+    fd_cyc := open_perf_hw(0); // PERF_COUNT_HW_CPU_CYCLES
+    fd_ins := open_perf_hw(1); // PERF_COUNT_HW_INSTRUCTIONS
+    if fd_cyc > 1000000000 && fd_ins > 1000000000 {
+        return (0, 0);
+    }
+    // PERF_EVENT_IOC_RESET = 0x2403 (9219), PERF_EVENT_IOC_ENABLE = 0x2400 (9216), DISABLE = 0x2401 (9217)
+    // x86-64 SYS_ioctl = 16
+    if fd_cyc < 1000000000 {
+        _ := unsafe { host::raw_syscall6(16, fd_cyc, 9219, 0, 0, 0, 0) };
+        _ := unsafe { host::raw_syscall6(16, fd_cyc, 9216, 0, 0, 0, 0) };
+    }
+    if fd_ins < 1000000000 {
+        _ := unsafe { host::raw_syscall6(16, fd_ins, 9219, 0, 0, 0, 0) };
+        _ := unsafe { host::raw_syscall6(16, fd_ins, 9216, 0, 0, 0, 0) };
+    }
+    _ := run_timed_ns(argv, devnull_fd);
+    mut cyc: u64 = 0;
+    mut ins: u64 = 0;
+    mut rbuf: [8]u8 = [0; 8];
+    if fd_cyc < 1000000000 {
+        _ := unsafe { host::raw_syscall6(16, fd_cyc, 9217, 0, 0, 0, 0) };
+        if host::read_into(fd_cyc, &mut rbuf[..]) == 8 {
+            cyc = unsafe { from_exposed<u64>(rbuf[..].data_addr()).read_unaligned() };
+        }
+        _ := host::close(fd_cyc);
+    }
+    if fd_ins < 1000000000 {
+        _ := unsafe { host::raw_syscall6(16, fd_ins, 9217, 0, 0, 0, 0) };
+        if host::read_into(fd_ins, &mut rbuf[..]) == 8 {
+            ins = unsafe { from_exposed<u64>(rbuf[..].data_addr()).read_unaligned() };
+        }
+        _ := host::close(fd_ins);
+    }
+    (cyc, ins)
+}
+
+fn ns_to_ms_str(ns: u64) -> string {
+    whole := ns / 1000000;
+    frac := (ns % 1000000) / 1000;
+    if frac < 10 {
+        f"{whole}.00{frac}"
+    } else if frac < 100 {
+        f"{whole}.0{frac}"
+    } else {
+        f"{whole}.{frac}"
+    }
+}
+
+fn ratio_str(a_ns: u64, b_ns: u64) -> string {
+    if b_ns == 0 { return "0.00x".to_string(); }
+    x100 := a_ns.wrap_mul(100) / b_ns;
+    whole := x100 / 100;
+    frac := x100 % 100;
+    if frac < 10 {
+        f"{whole}.0{frac}x"
+    } else {
+        f"{whole}.{frac}x"
+    }
+}
+
+fn json_escape(s: &[u8]) -> string {
+    mut out := []u8();
+    for b in s {
+        if b == 34 { out.push(92); out.push(34); }
+        else if b == 92 { out.push(92); out.push(92); }
+        else if b == 10 { out.push(92); out.push(110); }
+        else if b == 13 { out.push(92); out.push(114); }
+        else if b == 9 { out.push(92); out.push(116); }
+        else { out.push(b); }
+    }
+    out.to_string().expect("utf8")
+}
+
+fn main() -> u64 {
+    args := env::args();
+    mut runs: u64 = 11;
+    mut warmup: u64 = 3;
+    mut check_parity := false;
+    mut do_perf := false;
+    mut json_out := "".to_string();
+    mut suite_name := "bench".to_string();
+    mut cands := []Candidate();
+
+    mut ai: u64 = 1;
+    mut end_opts := false;
+    while ai < args.len() {
+        a := args[ai].bytes();
+        if !end_opts && a == b"--" {
+            end_opts = true;
+        } else if !end_opts && a == b"--runs" && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            runs = parse_u64(args[ai].bytes(), 11);
+        } else if !end_opts && a == b"--warmup" && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            warmup = parse_u64(args[ai].bytes(), 3);
+        } else if !end_opts && a == b"--parity" {
+            check_parity = true;
+        } else if !end_opts && a == b"--perf" {
+            do_perf = true;
+        } else if !end_opts && a == b"--json" && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            json_out = args[ai].clone();
+        } else if !end_opts && a == b"--suite" && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            suite_name = args[ai].clone();
+        } else if !end_opts && (a == b"--help" || a == b"-h") {
+            println("usage: gbench [--runs N] [--warmup N] [--parity] [--perf] [--suite NAME] [--json FILE] NAME=CMD ...");
+            return 0;
+        } else {
+            // Split NAME=CMD
+            mut eq_pos := a.len();
+            for j in a.len() {
+                if a[j] == 61 {
+                    eq_pos = j;
+                    break;
+                }
+            }
+            name := if eq_pos < a.len() {
+                a[0..eq_pos].to_vec().to_string().expect("utf8")
+            } else {
+                f"cmd{cands.len()}"
+            };
+            cmd_bytes := if eq_pos < a.len() { &a[eq_pos + 1..a.len()] } else { a };
+            argv := split_cmd(cmd_bytes);
+            if argv.len() > 0 {
+                cands.push(Candidate {
+                    name,
+                    argv,
+                    exit_code: 0,
+                    stdout_bytes: 0,
+                    digest: "".to_string(),
+                    times_ns: []u64(),
+                    cycles: 0,
+                    insns: 0
+                });
+            }
+        }
+        ai = ai.wrap_add(1);
+    }
+
+    if cands.len() == 0 {
+        println("gbench: no candidates provided (pass NAME=CMD ...)");
+        return 2;
+    }
+
+    // Open /dev/null for timing runs.
+    devnull := host::open(b"/dev/null", 1);
+    if devnull > 18446744073709547520 {
+        println("gbench: cannot open /dev/null");
+        return 1;
+    }
+
+    // 1. Optional mandatory BLAKE3 output + exit-code parity verification.
+    mut parity_ok := true;
+    if check_parity {
+        for ci in cands.len() {
+            (code, sz, dig) := run_capture(&cands[ci].argv[..], devnull);
+            cands[ci].exit_code = code;
+            cands[ci].stdout_bytes = sz;
+            cands[ci].digest = dig;
+        }
+        base_code := cands[0].exit_code;
+        base_sz := cands[0].stdout_bytes;
+        base_dig := cands[0].digest.clone();
+        for ci in 1..cands.len() {
+            if cands[ci].exit_code != base_code
+                || cands[ci].stdout_bytes != base_sz
+                || cands[ci].digest != base_dig {
+                parity_ok = false;
+                println(f"PARITY MISMATCH: {cands[ci].name} (exit={cands[ci].exit_code}, bytes={cands[ci].stdout_bytes}, b3={cands[ci].digest}) != {cands[0].name} (exit={base_code}, bytes={base_sz}, b3={base_dig})");
+            }
+        }
+    }
+
+    // 2. Warmup runs.
+    for _ in warmup {
+        for ci in cands.len() {
+            _ := run_timed_ns(&cands[ci].argv[..], devnull);
+        }
+    }
+
+    // 3. Interleaved ABBA timed runs.
+    nc := cands.len();
+    for r in runs {
+        if (r & 1) == 0 {
+            for ci in nc {
+                (dt, code) := run_timed_ns(&cands[ci].argv[..], devnull);
+                cands[ci].times_ns.push(dt);
+                if !check_parity { cands[ci].exit_code = code; }
+            }
+        } else {
+            mut rev := nc;
+            while rev > 0 {
+                rev = rev.wrap_sub(1);
+                (dt, code) := run_timed_ns(&cands[rev].argv[..], devnull);
+                cands[rev].times_ns.push(dt);
+                if !check_parity { cands[rev].exit_code = code; }
+            }
+        }
+    }
+
+    // 4. Optional hardware PMU cycle/instruction counts.
+    if do_perf {
+        for ci in nc {
+            (cyc, ins) := measure_perf_hw(&cands[ci].argv[..], devnull);
+            cands[ci].cycles = cyc;
+            cands[ci].insns = ins;
+        }
+    }
+    _ := host::close(devnull);
+
+    // 5. Sort timings & report table.
+    mut medians := []u64();
+    mut mins := []u64();
+    mut p90s := []u64();
+    for ci in nc {
+        cands[ci].times_ns[..].sort();
+        n := cands[ci].times_ns.len();
+        medians.push(cands[ci].times_ns[n / 2]);
+        mins.push(cands[ci].times_ns[0]);
+        p90_idx := if n > 1 { (n.wrap_mul(9)) / 10 } else { 0 };
+        p90s.push(cands[ci].times_ns[if p90_idx >= n { n - 1 } else { p90_idx }]);
+    }
+
+    parity_str := if check_parity { if parity_ok { "EXACT" } else { "MISMATCH" } } else { "off" };
+    println(f"=== gbench: {suite_name} (runs={runs}, warmup={warmup}, parity={parity_str}) ===");
+    for ci in nc {
+        med_s := ns_to_ms_str(medians[ci]);
+        min_s := ns_to_ms_str(mins[ci]);
+        p90_s := ns_to_ms_str(p90s[ci]);
+        r0 := ratio_str(medians[0], medians[ci]);
+        mut extra := "".to_string();
+        if nc >= 3 && ci >= 2 {
+            r1 := ratio_str(medians[1], medians[ci]);
+            extra = f" | vs {cands[1].name}: {r1}";
+        }
+        mut pmu := "".to_string();
+        if do_perf && cands[ci].cycles > 0 {
+            pmu = f" | cyc={cands[ci].cycles} ins={cands[ci].insns}";
+        }
+        println(f"  {cands[ci].name}: median={med_s} ms (min={min_s}, p90={p90_s}) | vs {cands[0].name}: {r0}{extra}{pmu}");
+    }
+
+    // 6. Optional JSON report.
+    if json_out.len() > 0 {
+        p_bool := if parity_ok { "true" } else { "false" };
+        s_esc := json_escape(suite_name.bytes());
+        mut j := f"{{\n  \"suite\": \"{s_esc}\",\n  \"runs\": {runs},\n  \"warmup\": {warmup},\n  \"parity_ok\": {p_bool},\n  \"candidates\": [\n";
+        for ci in nc {
+            comma := if ci + 1 < nc { "," } else { "" };
+            j += f"    {{\"name\": \"{json_escape(cands[ci].name.bytes())}\", \"exit_code\": {cands[ci].exit_code}, \"stdout_bytes\": {cands[ci].stdout_bytes}, \"blake3\": \"{cands[ci].digest}\", \"median_ms\": {ns_to_ms_str(medians[ci])}, \"min_ms\": {ns_to_ms_str(mins[ci])}, \"p90_ms\": {ns_to_ms_str(p90s[ci])}, \"cycles\": {cands[ci].cycles}, \"insns\": {cands[ci].insns}}}{comma}\n";
+        }
+        j += "  ]\n}\n";
+        fs::write(json_out.bytes(), j.bytes()).expect("write json");
+    }
+
+    if check_parity && !parity_ok {
+        return 1;
+    }
+    0
+}

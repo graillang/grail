@@ -1,0 +1,562 @@
+// gwc: High-performance AVX2 + parallel-pread `wc` replacement in pure Grail (zero libc).
+// Matches GNU `wc` and Blood `bwc` byte-for-byte across -l, -w, -c, -m, -L, multi-file, and stdin.
+module main;
+use env;
+use host;
+use thread;
+
+const AT_FDCWD_U64: u64 = 18446744073709551615;
+const PAR_THRESHOLD: u64 = 2097152; // 2 MiB
+const STRIPE_BYTES: u64 = 262144;   // 256 KiB L2-resident pread stripe
+
+struct Counts {
+    lines: u64,
+    words: u64,
+    bytes: u64,
+    chars: u64,
+    max_line: u64,
+    first_ws: bool,
+    last_ws: bool
+}
+
+fn zero_counts() -> Counts {
+    Counts { lines: 0, words: 0, bytes: 0, chars: 0, max_line: 0, first_ws: true, last_ws: true }
+}
+
+fn blk32(base: u64, off: u64) -> &static [32]u8 {
+    unsafe { from_exposed<[32]u8>(base.wrap_add(off)).as_ref() }
+}
+
+fn byte_at(base: u64, off: u64) -> u8 {
+    unsafe { from_exposed<u8>(base.wrap_add(off)).read() }
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+// 128-byte unrolled AVX2 newline counter (>30 GiB/s per core).
+fn count_lines_simd(base: u64, n: u64) -> u64 {
+    vnl := u8x32::splat(10);
+    mut i: u64 = 0;
+    mut total: u64 = 0;
+    while i.wrap_add(128) <= n {
+        m0 := u8x32::load(blk32(base, i), 0).eq(vnl).bitmask();
+        m1 := u8x32::load(blk32(base, i.wrap_add(32)), 0).eq(vnl).bitmask();
+        m2 := u8x32::load(blk32(base, i.wrap_add(64)), 0).eq(vnl).bitmask();
+        m3 := u8x32::load(blk32(base, i.wrap_add(96)), 0).eq(vnl).bitmask();
+        total = total.wrap_add(
+            m0.count_ones().u64()
+                .wrap_add(m1.count_ones().u64())
+                .wrap_add(m2.count_ones().u64())
+                .wrap_add(m3.count_ones().u64())
+        );
+        i = i.wrap_add(128);
+    }
+    while i.wrap_add(32) <= n {
+        m := u8x32::load(blk32(base, i), 0).eq(vnl).bitmask();
+        total = total.wrap_add(m.count_ones().u64());
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        if byte_at(base, i) == 10 {
+            total = total.wrap_add(1);
+        }
+        i = i.wrap_add(1);
+    }
+    total
+}
+
+// 64-byte unrolled AVX2 whitespace-transition word (+ optional line) counter.
+// `prev_ws` is 1 if the preceding byte was whitespace (1 at start of file), 0 otherwise.
+fn count_words_lines_simd(base: u64, n: u64, want_lines: bool, prev_ws: &mut u64, out_lines: &mut u64) -> u64 {
+    vsp := u8x32::splat(32);
+    v9 := u8x32::splat(9);
+    v5 := u8x32::splat(5);
+    vnl := u8x32::splat(10);
+    mut i: u64 = 0;
+    mut words: u64 = 0;
+    mut lines: u64 = 0;
+    mut pws := prev_ws.*;
+    while i.wrap_add(64) <= n {
+        x0 := u8x32::load(blk32(base, i), 0);
+        x1 := u8x32::load(blk32(base, i.wrap_add(32)), 0);
+        if want_lines {
+            nl0 := x0.eq(vnl).bitmask();
+            nl1 := x1.eq(vnl).bitmask();
+            lines = lines.wrap_add(nl0.count_ones().u64().wrap_add(nl1.count_ones().u64()));
+        }
+        m0 := (x0.eq(vsp) | x0.wrap_sub(v9).lt(v5)).bitmask();
+        m1 := (x1.eq(vsp) | x1.wrap_sub(v9).lt(v5)).bitmask();
+        ws64 := m0 | (m1 << 32);
+        starts := (~ws64) & ((ws64 << 1) | pws);
+        words = words.wrap_add(starts.count_ones().u64());
+        pws = ws64 >> 63;
+        i = i.wrap_add(64);
+    }
+    while i < n {
+        b := byte_at(base, i);
+        if want_lines && b == 10 {
+            lines = lines.wrap_add(1);
+        }
+        ws: u64 = if is_ascii_ws(b) { 1 } else { 0 };
+        if ws == 0 && pws != 0 {
+            words = words.wrap_add(1);
+        }
+        pws = ws;
+        i = i.wrap_add(1);
+    }
+    prev_ws.* = pws;
+    out_lines.* = out_lines.*.wrap_add(lines);
+    words
+}
+
+// 128-byte unrolled AVX2 UTF-8 character counter (counts non-continuation bytes: (b & 0xC0) != 0x80).
+fn count_chars_simd(base: u64, n: u64) -> u64 {
+    vc0 := u8x32::splat(0xC0);
+    v80 := u8x32::splat(0x80);
+    mut i: u64 = 0;
+    mut cont: u64 = 0;
+    while i.wrap_add(128) <= n {
+        m0 := (u8x32::load(blk32(base, i), 0) & vc0).eq(v80).bitmask();
+        m1 := (u8x32::load(blk32(base, i.wrap_add(32)), 0) & vc0).eq(v80).bitmask();
+        m2 := (u8x32::load(blk32(base, i.wrap_add(64)), 0) & vc0).eq(v80).bitmask();
+        m3 := (u8x32::load(blk32(base, i.wrap_add(96)), 0) & vc0).eq(v80).bitmask();
+        cont = cont.wrap_add(
+            m0.count_ones().u64()
+                .wrap_add(m1.count_ones().u64())
+                .wrap_add(m2.count_ones().u64())
+                .wrap_add(m3.count_ones().u64())
+        );
+        i = i.wrap_add(128);
+    }
+    while i.wrap_add(32) <= n {
+        m := (u8x32::load(blk32(base, i), 0) & vc0).eq(v80).bitmask();
+        cont = cont.wrap_add(m.count_ones().u64());
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        if (byte_at(base, i) & 0xC0) == 0x80 {
+            cont = cont.wrap_add(1);
+        }
+        i = i.wrap_add(1);
+    }
+    n.wrap_sub(cont)
+}
+
+fn scan_max_line(base: u64, n: u64, cur_col: &mut u64, max_col: &mut u64) {
+    mut col := cur_col.*;
+    mut best := max_col.*;
+    mut i: u64 = 0;
+    while i < n {
+        b := byte_at(base, i);
+        if b == 10 {
+            if col > best { best = col; }
+            col = 0;
+        } else if b == 9 {
+            col = (col.wrap_add(8)) & 18446744073709551608;
+        } else if b >= 32 && b < 127 {
+            col = col.wrap_add(1);
+        } else if (b & 0xC0) != 0x80 && b >= 128 {
+            col = col.wrap_add(1);
+        }
+        i = i.wrap_add(1);
+    }
+    if col > best { best = col; }
+    cur_col.* = col;
+    max_col.* = best;
+}
+
+fn alloc_scratch(sz: u64) -> u64 {
+    // MAP_PRIVATE | MAP_ANONYMOUS = 0x22 (34), PROT_READ | PROT_WRITE = 3
+    addr := unsafe { host::raw_syscall6(9, 0, sz, 3, 34, 18446744073709551615, 0) };
+    if addr != 0 && addr <= 18446744073709547520 {
+        return addr;
+    }
+    0
+}
+
+fn free_scratch(addr: u64, sz: u64) {
+    if addr != 0 {
+        _ := unsafe { host::munmap(addr, sz) };
+    }
+}
+
+fn scan_pread_chunk(
+    fd: u64,
+    start: u64,
+    end: u64,
+    want_l: bool,
+    want_w: bool,
+    want_m: bool
+) -> [6]u64 {
+    mut raw_addr := alloc_scratch(STRIPE_BYTES);
+    mut fallback := []u8();
+    if raw_addr == 0 {
+        fallback = [0u8; 262144].to_vec();
+        raw_addr = fallback[..].data_addr();
+    }
+    mut pos := start;
+    mut loc_l: u64 = 0;
+    mut loc_w: u64 = 0;
+    mut loc_c: u64 = 0;
+    mut pws: u64 = 1;
+    mut first_ws: u64 = 1;
+    mut saw_any: u64 = 0;
+    while pos < end {
+        rem := end.wrap_sub(pos);
+        ask := if rem < STRIPE_BYTES { rem } else { STRIPE_BYTES };
+        // Direct pread64 syscall (17 on x86-64) when raw_addr is anonymous mmap; else host::read_at.
+        got := if host::target() == 0 {
+            r := unsafe { host::raw_syscall6(17, fd, raw_addr, ask, pos, 0, 0) };
+            if r > 18446744073709547520 { 0 } else { r }
+        } else {
+            host::read_at(fd, pos, &mut fallback[0..ask])
+        };
+        if got == 0 { break; }
+        if saw_any == 0 {
+            first_ws = if is_ascii_ws(byte_at(raw_addr, 0)) { 1 } else { 0 };
+            saw_any = 1;
+        }
+        if want_w {
+            loc_w = loc_w.wrap_add(count_words_lines_simd(raw_addr, got, want_l, &mut pws, &mut loc_l));
+        } else if want_l {
+            loc_l = loc_l.wrap_add(count_lines_simd(raw_addr, got));
+        }
+        if want_m {
+            loc_c = loc_c.wrap_add(count_chars_simd(raw_addr, got));
+        }
+        pos = pos.wrap_add(got);
+    }
+    if fallback.len() == 0 {
+        free_scratch(raw_addr, STRIPE_BYTES);
+    }
+    [loc_l, loc_w, loc_c, first_ws, pws, saw_any]
+}
+
+fn count_parallel_pread(fd: u64, size: u64, want_l: bool, want_w: bool, want_m: bool) -> Counts {
+    mut nthreads := host::cpus();
+    if nthreads > 8 { nthreads = 8; }
+    if nthreads < 2 { nthreads = 2; }
+    chunk_sz := (size.wrap_add(nthreads).wrap_sub(1)) / nthreads;
+    aligned_chunk := (chunk_sz.wrap_add(63)) & 18446744073709551552;
+
+    mut seg_res: [48]u64 = [0; 48]; // up to 8 threads x 6 words
+    seg_addr := unsafe { (&mut seg_res[0]).mut_ptr().expose() };
+
+    thread::scope(|sc| {
+        mut hs := []thread::ScopedThread<_, ()>();
+        mut tid: u64 = 1;
+        while tid < nthreads {
+            start := tid.wrap_mul(aligned_chunk);
+            if start >= size {
+                break;
+            }
+            mut end := start.wrap_add(aligned_chunk);
+            if end > size || tid == nthreads - 1 {
+                end = size;
+            }
+            fd_v := fd;
+            wl_v := want_l;
+            ww_v := want_w;
+            wm_v := want_m;
+            sa_v := seg_addr;
+            t_v := tid;
+            h := sc.spawn([move t_v, move start, move end, move fd_v, move wl_v, move ww_v, move wm_v, move sa_v] || {
+                r := scan_pread_chunk(fd_v, start, end, wl_v, ww_v, wm_v);
+                base := sa_v.wrap_add(t_v.wrap_mul(48));
+                unsafe {
+                    for k in 6u64 {
+                        from_exposed<u64>(base.wrap_add(k.wrap_mul(8))).write(r[k]);
+                    }
+                }
+            });
+            hs.push(h);
+            tid = tid.wrap_add(1);
+        }
+        // Main thread immediately scans chunk 0 while worker threads wake up!
+        end0 := if aligned_chunk < size { aligned_chunk } else { size };
+        r0 := scan_pread_chunk(fd, 0, end0, want_l, want_w, want_m);
+        unsafe {
+            for k in 6u64 {
+                from_exposed<u64>(seg_addr.wrap_add(k.wrap_mul(8))).write(r0[k]);
+            }
+        }
+        while Some(h) := hs.pop() {
+            h.join();
+        }
+    });
+
+    mut total := zero_counts();
+    total.bytes = size;
+    mut prev_ended_ws: u64 = 1;
+    for tid in nthreads {
+        off := tid.wrap_mul(6);
+        if seg_res[off + 5] == 0 {
+            continue;
+        }
+        total.lines = total.lines.wrap_add(seg_res[off]);
+        total.words = total.words.wrap_add(seg_res[off + 1]);
+        total.chars = total.chars.wrap_add(seg_res[off + 2]);
+        if want_w && prev_ended_ws == 0 && seg_res[off + 3] == 0 {
+            total.words = total.words.wrap_sub(1);
+        }
+        prev_ended_ws = seg_res[off + 4];
+    }
+    total
+}
+
+fn count_stream_fd(fd: u64, want_l: bool, want_w: bool, want_m: bool, want_L: bool) -> Counts {
+    mut buf: [65536]u8 = [0; 65536];
+    mut total := zero_counts();
+    mut pws: u64 = 1;
+    mut cur_col: u64 = 0;
+    mut max_col: u64 = 0;
+    loop {
+        got := host::read_into(fd, &mut buf[..]);
+        if got == 0 { break; }
+        total.bytes = total.bytes.wrap_add(got);
+        base := buf[..].data_addr();
+        if want_w {
+            total.words = total.words.wrap_add(count_words_lines_simd(base, got, want_l, &mut pws, &mut total.lines));
+        } else if want_l {
+            total.lines = total.lines.wrap_add(count_lines_simd(base, got));
+        }
+        if want_m {
+            total.chars = total.chars.wrap_add(count_chars_simd(base, got));
+        }
+        if want_L {
+            scan_max_line(base, got, &mut cur_col, &mut max_col);
+        }
+    }
+    total.max_line = max_col;
+    total
+}
+
+fn count_file(path: &[u8], want_l: bool, want_w: bool, want_c: bool, want_m: bool, want_L: bool) -> Counts? {
+    if path.len() == 1 && path[0] == 45 {
+        return Some(count_stream_fd(0, want_l, want_w, want_m, want_L));
+    }
+    fd := host::openat(AT_FDCWD_U64, path, 0);
+    if fd > 18446744073709547520 {
+        return None;
+    }
+    mut st: [6]u64 = [0; 6];
+    rc := host::fstat_into(fd, &mut st[..]);
+    is_reg := rc == 0 && st[0] == 1;
+    size := if rc == 0 { st[1] } else { 0 };
+
+    // Pure -c on a regular file: zero reads!
+    if is_reg && want_c && !want_l && !want_w && !want_m && !want_L {
+        _ := host::close(fd);
+        mut c := zero_counts();
+        c.bytes = size;
+        return Some(c);
+    }
+
+    res := if is_reg && !want_L && size >= PAR_THRESHOLD {
+        count_parallel_pread(fd, size, want_l, want_w, want_m)
+    } else {
+        count_stream_fd(fd, want_l, want_w, want_m, want_L)
+    };
+    _ := host::close(fd);
+    Some(res)
+}
+
+fn num_digits(mut n: u64) -> u64 {
+    if n == 0 { return 1; }
+    mut d: u64 = 0;
+    while n > 0 {
+        d = d.wrap_add(1);
+        n = n / 10;
+    }
+    d
+}
+
+fn push_u64_padded(out: &mut []u8, mut n: u64, width: u64) {
+    mut tmp: [24]u8 = [0; 24];
+    mut len: u64 = 0;
+    if n == 0 {
+        tmp[0] = 48;
+        len = 1;
+    } else {
+        while n > 0 {
+            tmp[len] = (48u64.wrap_add(n % 10)).u8();
+            n = n / 10;
+            len = len.wrap_add(1);
+        }
+    }
+    mut pad := if width > len { width.wrap_sub(len) } else { 0 };
+    while pad > 0 {
+        out.push(32);
+        pad = pad.wrap_sub(1);
+    }
+    while len > 0 {
+        len = len.wrap_sub(1);
+        out.push(tmp[len]);
+    }
+}
+
+fn format_row(
+    out: &mut []u8,
+    c: &Counts,
+    width: u64,
+    want_l: bool,
+    want_w: bool,
+    want_m: bool,
+    want_c: bool,
+    want_L: bool,
+    name: &[u8]
+) {
+    mut first := true;
+    if want_l {
+        push_u64_padded(out, c.lines, width);
+        first = false;
+    }
+    if want_w {
+        if !first { out.push(32); }
+        push_u64_padded(out, c.words, width);
+        first = false;
+    }
+    if want_m {
+        if !first { out.push(32); }
+        push_u64_padded(out, c.chars, width);
+        first = false;
+    }
+    if want_c {
+        if !first { out.push(32); }
+        push_u64_padded(out, c.bytes, width);
+        first = false;
+    }
+    if want_L {
+        if !first { out.push(32); }
+        push_u64_padded(out, c.max_line, width);
+    }
+    if name.len() > 0 {
+        out.push(32);
+        for b in name {
+            out.push(b);
+        }
+    }
+    out.push(10);
+}
+
+fn main() -> u64 {
+    args := env::args();
+    mut want_l := false;
+    mut want_w := false;
+    mut want_c := false;
+    mut want_m := false;
+    mut want_L := false;
+    mut files := []string();
+    mut end_opts := false;
+
+    mut ai: u64 = 1;
+    while ai < args.len() {
+        a := args[ai].bytes();
+        if !end_opts && a.len() == 2 && a[0] == 45 && a[1] == 45 {
+            end_opts = true;
+        } else if !end_opts && a.len() >= 2 && a[0] == 45 && a[1] == 45 {
+            if a == b"--lines" { want_l = true; }
+            else if a == b"--words" { want_w = true; }
+            else if a == b"--bytes" { want_c = true; }
+            else if a == b"--chars" { want_m = true; }
+            else if a == b"--max-line-length" { want_L = true; }
+            else if a == b"--version" {
+                _ := host::write_fd(1, b"gwc 0.1.0 (Grail AVX2)\n");
+                return 0;
+            } else if a == b"--help" {
+                _ := host::write_fd(1, b"usage: gwc [-lwcLm] [FILE...]\n");
+                return 0;
+            }
+        } else if !end_opts && a.len() >= 2 && a[0] == 45 {
+            mut j: u64 = 1;
+            while j < a.len() {
+                ch := a[j];
+                if ch == 108 { want_l = true; }
+                else if ch == 119 { want_w = true; }
+                else if ch == 99 { want_c = true; }
+                else if ch == 109 { want_m = true; }
+                else if ch == 76 { want_L = true; }
+                j = j.wrap_add(1);
+            }
+        } else {
+            files.push(args[ai].clone());
+        }
+        ai = ai.wrap_add(1);
+    }
+
+    if !want_l && !want_w && !want_c && !want_m && !want_L {
+        want_l = true;
+        want_w = true;
+        want_c = true;
+    }
+
+    mut cols: u64 = 0;
+    if want_l { cols = cols.wrap_add(1); }
+    if want_w { cols = cols.wrap_add(1); }
+    if want_c { cols = cols.wrap_add(1); }
+    if want_m { cols = cols.wrap_add(1); }
+    if want_L { cols = cols.wrap_add(1); }
+
+    mut out := []u8::with_capacity(256);
+
+    if files.len() == 0 {
+        c := count_stream_fd(0, want_l, want_w, want_m, want_L);
+        width: u64 = if cols == 1 { 1 } else { 7 };
+        format_row(&mut out, &c, width, want_l, want_w, want_m, want_c, want_L, b"");
+        _ := host::write_fd(1, &out[..]);
+        return 0;
+    }
+
+    mut results := []Counts();
+    mut ok_flags := []bool();
+    mut tot := zero_counts();
+    mut exit_code: u64 = 0;
+    mut max_file_size: u64 = 0;
+
+    for fi in files.len() {
+        p := files[fi].bytes();
+        if Some(c) := count_file(p, want_l, want_w, want_c, want_m, want_L) {
+            tot.lines = tot.lines.wrap_add(c.lines);
+            tot.words = tot.words.wrap_add(c.words);
+            tot.bytes = tot.bytes.wrap_add(c.bytes);
+            tot.chars = tot.chars.wrap_add(c.chars);
+            if c.max_line > tot.max_line { tot.max_line = c.max_line; }
+            if c.bytes > max_file_size { max_file_size = c.bytes; }
+            results.push(c);
+            ok_flags.push(true);
+        } else {
+            mut msg := []u8();
+            for b in b"gwc: " { msg.push(b); }
+            for b in p { msg.push(b); }
+            for b in b": cannot open\n" { msg.push(b); }
+            _ := host::write_fd(2, &msg[..]);
+            results.push(zero_counts());
+            ok_flags.push(false);
+            exit_code = 1;
+        }
+    }
+
+    // GNU wc width rule: 1 when single file + single column; else digits of total bytes/max printed.
+    mut width: u64 = 1;
+    if files.len() > 1 || cols > 1 {
+        mut max_v := tot.bytes;
+        if tot.lines > max_v { max_v = tot.lines; }
+        if tot.words > max_v { max_v = tot.words; }
+        if tot.chars > max_v { max_v = tot.chars; }
+        if tot.max_line > max_v { max_v = tot.max_line; }
+        width = num_digits(max_v);
+    }
+
+    for fi in files.len() {
+        if ok_flags[fi] {
+            format_row(&mut out, &results[fi], width, want_l, want_w, want_m, want_c, want_L, files[fi].bytes());
+        }
+    }
+    if files.len() > 1 {
+        format_row(&mut out, &tot, width, want_l, want_w, want_m, want_c, want_L, b"total");
+    }
+    _ := host::write_fd(1, &out[..]);
+    exit_code
+}
