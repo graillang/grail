@@ -118,7 +118,6 @@ fn main() {
   expectReject('strict-generic', 'fn g<T>(x: T, n: u64 requires n > 0) -> u64 { n }\nfn main() { println(f"{g<u64>(1, 0)}"); }\n', 'refinement', ['--strict-refinements']);
   expectReject('strict-indirect', 'fn f(n: u64 requires n > 0) -> u64 { n }\nfn main() { cb := f; println(f"{cb(1)}"); }\n', 'cannot convert refined function', ['--strict-refinements']);
   expectReject('strict-pool-method', 'use pool;\nfn main() { mut d := []u64[1, 2]; d.par_chunks_mut(0, |b: u64, s: &mut [u64]| { s[0] = b; }); }\n', 'refinement', ['--strict-refinements']);
-  expectReject('strict-assume-conflict', 'fn main() {}\n', 'strict-refinements', ['--strict-refinements', '--contracts=assume']);
   expectReject('strict-off-conflict', 'fn main() {}\n', 'strict-refinements', ['--strict-refinements', '--contracts=off']);
   expectReject('pred-impure-len', 'struct Bad { v: u64 }\nimpl Bad { fn len(&self) -> u64 { println("side"); self.v } }\nfn f(b: &Bad requires b.len() > 0) -> u64 { 1 }\nfn main() { b := Bad { v: 1 }; println(f"{f(&b)}"); }\n', 'refinement');
 

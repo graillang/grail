@@ -319,7 +319,7 @@ ok('noalias + lifted rt_push* run produces exact output',
   JSON.stringify(run([noaliasPush.exe]).stdout));
 
 // ---- 0.2.0 contracts: requires/ensures -> FACT_ASSUME -> @llvm.assume(i1) & bounds elimination ----
-const contractsVerify = build('contracts-verify', 'contracts_assume.grl', { backend: 'llvm', verifyFacts: true, rangeFacts: true });
+const contractsVerify = build('contracts-verify', 'contracts_off.grl', { backend: 'llvm', verifyFacts: true, rangeFacts: true });
 const cvIr = readFileSync(contractsVerify.ll, 'utf8');
 ok('contracts: declares @llvm.assume(i1) and records FACT_ASSUME entries',
   cvIr.includes('declare void @llvm.assume(i1)')
@@ -335,7 +335,7 @@ ok('contracts: verified run prints exact output',
   run([contractsVerify.exe]).stdout === '15\n33\n44\n',
   JSON.stringify(run([contractsVerify.exe]).stdout));
 
-const contractsRel = build('contracts-rel', 'contracts_assume.grl', { backend: 'llvm', rangeFacts: true });
+const contractsRel = build('contracts-rel', 'contracts_off.grl', { backend: 'llvm', rangeFacts: true });
 const crIr = readFileSync(contractsRel.ll, 'utf8');
 const crReadChecked = defined(crIr, 'f_4_main_read_checked.proved');
 const crReadWrapped = defined(crIr, 'f_4_main_read_wrapped.proved');
@@ -348,14 +348,14 @@ ok('contracts: release run prints exact output',
   run([contractsRel.exe]).stdout === '15\n33\n44\n',
   JSON.stringify(run([contractsRel.exe]).stdout));
 
-const contractsAssume = build('contracts-assume', 'contracts_assume.grl', { backend: 'llvm', rangeFacts: true, extra: ['--contracts=assume'] });
-const caIr = readFileSync(contractsAssume.ll, 'utf8');
-ok('contracts: --contracts=assume skips rt_refine checks while emitting @llvm.assume',
-  !/call [^\n]*@"rt_refine"/.test(caIr)
-  && /call void @llvm\.assume\(i1 %t\d+\)/.test(defined(caIr, 'f_4_main_safe_idx')));
-ok('contracts: --contracts=assume run prints exact output',
-  run([contractsAssume.exe]).stdout === '15\n33\n44\n',
-  JSON.stringify(run([contractsAssume.exe]).stdout));
+const contractsOff = build('contracts-off', 'contracts_off.grl', { backend: 'llvm', rangeFacts: true, extra: ['--contracts=off'] });
+const coIr = readFileSync(contractsOff.ll, 'utf8');
+ok('contracts: --contracts=off skips rt_refine checks and emits no @llvm.assume',
+  !/call [^\n]*@"rt_refine"/.test(coIr)
+  && !/call void @llvm\.assume/.test(coIr));
+ok('contracts: --contracts=off run prints exact output',
+  run([contractsOff.exe]).stdout === '15\n33\n44\n',
+  JSON.stringify(run([contractsOff.exe]).stdout));
 
 // The two full-unroll requests belong on the pair latches, not on the
 // enclosing time loop or either of the other counted loops. Test pre-opt IR:

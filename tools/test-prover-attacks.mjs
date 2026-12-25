@@ -87,7 +87,8 @@ try {
           failures.push(`FORGE-BYPASS ${a.name}: validate.grl did not keep ${a.expect_kind} at line ${a.expect_line} under --forge-index-facts (rc=${rf.status})`);
         }
       } else {
-        if (rf.status === 0 || !fout.includes('error[E6221]') || !fout.includes('rt_slot')) {
+        const wantSym = a.expect_diag || 'rt_slot';
+        if (rf.status === 0 || !fout.includes('error[E6221]') || !fout.includes(wantSym)) {
           failures.push(`FORGE-BYPASS ${a.name}: validate.grl accepted forged index proof (rc=${rf.status}) ${fout.trim().slice(0, 180)}`);
         }
       }

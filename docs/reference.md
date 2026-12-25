@@ -1052,7 +1052,7 @@ fn main() {
   checked inside that declaration (calls it makes, field constructions it performs) into a compile
   error, and forbids converting a refined function to an unrefined function value (`fn(...)`) there;
   CLI `--strict-refinements` applies the same checks to the whole crate. Combining
-  `--strict-refinements` or `$strict` with `--contracts=assume` or `--contracts=off` is rejected. (The module-wide `$strict;` spelling was removed in round 2; the
+  `--strict-refinements` or `$strict` with `--contracts=off` is rejected. (The module-wide `$strict;` spelling was removed in round 2; the
   semicolon form fails naming both replacements.)
 - **Semantic predicate purity:** Refinement and contract predicates (`requires`, `ensures`, and
   struct field predicates, including on unused declarations) are type-checked and semantically

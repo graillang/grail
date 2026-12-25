@@ -712,7 +712,7 @@ checks += 12;
   assert.ok(fs.readdirSync(outA).filter(name => name.endsWith('.html')).length >= 25, 'one page per module');
   for (const name of fs.readdirSync(outA)) if (name.endsWith('.html') || name === 'index.json')
     assert.equal(fs.readFileSync(join(outA, name), 'utf8'), fs.readFileSync(join(outB, name), 'utf8'), `documentation is deterministic: ${name}`);
-  assert.match(fs.readFileSync(join(outA, 'hashmap.html'), 'utf8'), /href="hashmap\.html#fn-key_at"/, 'a doc body links a uniquely named declaration');
+  assert.match(fs.readFileSync(join(outA, 'authority.html'), 'utf8'), /href="authority\.html#fn-resolve"/, 'a doc body links a uniquely named declaration');
   assert.match(fs.readFileSync(join(outA, 'index.html'), 'utf8'), /data-name="hashmap Map"/, 'the index carries the search data');
   checks += 7;
 }
@@ -1751,9 +1751,11 @@ fn settlement_reachable(s: &Escrow) -> bool {
   assert.equal(off.status, 0, off.stdout + off.stderr);
   assert.ok(!off.stderr.includes('Checking '), `--contracts=off must not be verbose: ${off.stderr}`);
   assert.equal(spawnSync(join(dir, 'app-off'), [], { encoding: 'utf8' }).stdout, '0\n');
+  const chk = spawnSync(grail, ['build', 'main.grl', '-o', 'app-check', '--contracts=check'], { cwd: dir, encoding: 'utf8', env });
+  assert.equal(chk.status, 0, chk.stdout + chk.stderr);
+  assert.match(chk.stderr, /    Finished app-check in /, `--contracts=check must not be quiet: ${chk.stderr}`);
   const assume = spawnSync(grail, ['build', 'main.grl', '-o', 'app-assume', '--contracts=assume'], { cwd: dir, encoding: 'utf8', env });
-  assert.equal(assume.status, 0, assume.stdout + assume.stderr);
-  assert.match(assume.stderr, /    Finished app-assume in /, `--contracts=assume must not be quiet: ${assume.stderr}`);
+  assert.notEqual(assume.status, 0, `--contracts=assume must be rejected: ${assume.stdout + assume.stderr}`);
   checks++;
 }
 // Cargo-style ANSI progress, GRAIL_COLOR / NO_COLOR controls, and pkg.grl missing-manifest diagnostic.

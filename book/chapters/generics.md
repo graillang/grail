@@ -182,10 +182,10 @@ operands (`&self` and `rhs: &Rhs`), matching `ops::Eq` (`==`, `!=`) and `order::
 `>`, `>=`), so generic code can compare or compute on `&T`, `&mut T`, slice elements `xs[i]`,
 fields, and `a.*` without requiring `T: Copy`. `order::Ord` requires `ops::Eq` (`interface Ord: ops::Eq`), so a `K: order::Ord` bound gives
 you `==` and `!=` as well as `<`, `<=`, `>`, and `>=` (and `$derive(Ord)` derives `Eq`
-automatically). Note that for `f32`/`f64`, `==` follows IEEE-754 (`NaN != NaN`) while
-`Ord::cmp` defines IEEE total order (`totalOrder`), so generic `Ord`-keyed trees or maps
-that must handle `NaN` keys should compare with `cmp(a, b) == order::Ordering::Equal` or
-reject `NaN` keys on entry. A compound assignment such as `p += q` is `p = p + q`
+automatically). For `f32` and `f64`,
+`==` follows IEEE 754, so `NaN != NaN`, while `Ord` gives every value a place: `NaN` sorts last and
+`-0.0` equals `+0.0`. An ordered tree or map that accepts `NaN` keys should test for the same key with
+`!order::less(a, b) && !order::less(b, a)`, or refuse `NaN` on entry. A compound assignment such as `p += q` is `p = p + q`
 on a type that implements `Add`, so it needs no interface of its own. A generic function bounded by
 one, `fn sum3<T: ops::Add<Output = T>>(a: &T, b: &T, c: &T) -> T { a + b + c }`, takes records and
 the built-in numbers alike.
