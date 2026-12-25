@@ -40,19 +40,15 @@ impl Region {
         if MAX_ALIGN < align {
             return u64::MAX;
         }
-        a := if align == 0 { 1 } else { align };
+        a := if align == 0 { 1u64 } else { align };
         used := self.used();
-        rem := used & (a - 1);
-        pad := if rem == 0 { 0 } else { a - rem };
-        if (self.cap - used) < pad {
-            return u64::MAX;
-        }
-        aligned := used + pad;
-        if (self.cap - aligned) < bytes {
+        mask := a.wrap_sub(1);
+        aligned := (used.wrap_add(mask)) & ~mask;
+        if (aligned < used) || (self.cap < aligned) || (self.cap.wrap_sub(aligned) < bytes) {
             return u64::MAX;
         }
         unsafe {
-            self.block.write(aligned + bytes);
+            self.block.write(aligned.wrap_add(bytes));
         }
         return aligned;
     }
@@ -84,30 +80,57 @@ impl Region {
 
     // Reserve the whole run before any callback (which can itself allocate). Check before
     // multiplying. Empty runs use the end address and can never be dereferenced.
+    fn take_one(&self, stride: u64, align: u64) -> u64 {
+        if MAX_ALIGN < align {
+            return u64::MAX;
+        }
+        a := if align < 8 { 8u64 } else { align };
+        used := self.used();
+        mask := a.wrap_sub(1);
+        aligned := (used.wrap_add(mask)) & ~mask;
+        bytes := stride << 3;
+        if (aligned < used) || (self.cap < aligned) || (self.cap.wrap_sub(aligned) < bytes) {
+            return u64::MAX;
+        }
+        unsafe {
+            self.block.write(aligned.wrap_add(bytes));
+        }
+        return aligned >> 3;
+    }
+
     fn take(&self, count: u64, stride: u64, align: u64) -> u64 {
         if MAX_ALIGN < align {
             return u64::MAX;
         }
-        a := if align < 8 { 8 } else { align };
+        a := if align < 8 { 8u64 } else { align };
         used := self.used();
-        rem := used & (a - 1);
-        pad := if rem == 0 { 0 } else { a - rem };
-        if (self.cap - used) < pad {
+        mask := a.wrap_sub(1);
+        aligned := (used.wrap_add(mask)) & ~mask;
+        if (aligned < used) || (self.cap < aligned) {
             return u64::MAX;
         }
-        aligned := used + pad;
-        if (self.cap - aligned) / 8 / stride < count {
+        avail_words := (self.cap.wrap_sub(aligned)) >> 3;
+        if count == 1 {
+            if avail_words < stride {
+                return u64::MAX;
+            }
+            unsafe {
+                self.block.write(aligned.wrap_add(stride << 3));
+            }
+            return aligned >> 3;
+        }
+        if (avail_words / stride) < count {
             return u64::MAX;
         }
         unsafe {
-            self.block.write(aligned + count * stride * 8);
+            self.block.write(aligned.wrap_add((count.wrap_mul(stride)) << 3));
         }
-        return aligned / 8;
+        return aligned >> 3;
     }
 
     pub fn try_alloc<a, T: Plain>(&a self, v: T) -> (&a mut T)? {
         unsafe {
-            at := self.take(1, self.base.cast(T).plain_words(), self.base.cast(T).plain_align());
+            at := self.take_one(self.base.cast(T).plain_words(), self.base.cast(T).plain_align());
             if at == u64::MAX {
                 return None;
             }
@@ -242,7 +265,9 @@ impl Region {
     pub fn try_alloc_str<a>(&a self, s: &str) -> (&a str)? {
         copied := match self.try_alloc_bytes(s.bytes()) {
             Some(b) => b,
-            None => { return None; },
+            None => {
+                return None;
+            },
         };
         unsafe {
             return Some(copied.to_str_unchecked());
@@ -290,11 +315,15 @@ impl Region {
     pub fn try_vec_from<a, T: Plain>(&a self, src: &[T]) -> (RegionVec<a, T>)? {
         mut v := match try_vec<T>(self, src.len()) {
             Some(v) => v,
-            None => { return None; },
+            None => {
+                return None;
+            },
         };
         match v.try_extend_from_slice(src) {
             Ok(_) => {},
-            Err(_) => { return None; },
+            Err(_) => {
+                return None;
+            },
         }
         return Some(v);
     }
@@ -477,14 +506,16 @@ pub fn try_vec<a, T: Plain>(region: &a Region, capacity: u64) -> (RegionVec<a, T
             return None;
         }
         if capacity == 0 {
-            return Some(RegionVec<a, T> {
-                owner: region,
-                data: region.base.cast(u8),
-                len: 0,
-                cap: 0,
-                stride: stride,
-                align: align,
-            });
+            return Some(
+                RegionVec<a, T> {
+                    owner: region,
+                    data: region.base.cast(u8),
+                    len: 0,
+                    cap: 0,
+                    stride: stride,
+                    align: align,
+                }
+            );
         }
         if (region.cap / stride) < capacity {
             return None;
@@ -493,14 +524,16 @@ pub fn try_vec<a, T: Plain>(region: &a Region, capacity: u64) -> (RegionVec<a, T
         if off == u64::MAX {
             return None;
         }
-        return Some(RegionVec<a, T> {
-            owner: region,
-            data: region.base.cast(u8).add(off),
-            len: 0,
-            cap: capacity,
-            stride: stride,
-            align: align,
-        });
+        return Some(
+            RegionVec<a, T> {
+                owner: region,
+                data: region.base.cast(u8).add(off),
+                len: 0,
+                cap: capacity,
+                stride: stride,
+                align: align,
+            }
+        );
     }
 }
 
@@ -543,7 +576,8 @@ impl<a, T: Plain> RegionVec<a, T> {
         }
         new_bytes := next_cap * self.stride;
         data_addr := unsafe { self.data.addr() };
-        if (self.cap != 0) && self.owner.try_grow_in_place(data_addr, self.cap * self.stride, new_bytes) {
+        if (self.cap != 0)
+            && self.owner.try_grow_in_place(data_addr, self.cap * self.stride, new_bytes) {
             self.cap = next_cap;
             return true;
         }
@@ -619,7 +653,11 @@ impl<a, T: Plain> RegionVec<a, T> {
         }
         for i in n {
             unsafe {
-                self.data.add((self.len + i) * self.stride).cast(T).write_slice_elem((&src[i]).ptr().read());
+                self
+                    .data
+                    .add((self.len + i) * self.stride)
+                    .cast(T)
+                    .write_slice_elem((&src[i]).ptr().read());
             }
         }
         self.len += n;
