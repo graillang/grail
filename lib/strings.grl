@@ -545,19 +545,43 @@ impl [u8] {
         mut out := []&a [u8]::with_capacity(4);
         n := self.len();
         mut start: u64 = 0;
-        // Eight bytes per step to each separator (find_byte).
-        loop {
-            match self.find_byte(start, sep) {
-                Some(at) => {
-                    out.push(self[start..at]);
-                    start = at + 1;
-                }
-                None => {
-                    out.push(self[start..n]);
-                    return out;
+        if n < 8 {
+            for i in n {
+                if self[i] == sep {
+                    out.push(self[start..i]);
+                    start = i.wrap_add(1);
                 }
             }
+            out.push(self[start..n]);
+            return out;
         }
+        ones: u64 = 0x0101_0101_0101_0101;
+        highs: u64 = 0x8080_8080_8080_8080;
+        all_ones: u64 = 0xffff_ffff_ffff_ffff;
+        pattern := sep.u64().wrap_mul(ones);
+        data := self.data_addr();
+        mut i: u64 = 0;
+        while i.wrap_add(8) <= n {
+            w := unsafe { from_exposed<u64>(data.wrap_add(i)).read_unaligned() } ^ pattern;
+            mut found := w.wrap_sub(ones) & (w ^ all_ones) & highs;
+            while found != 0 {
+                tz := found.trailing_zeros().u64();
+                at := i.wrap_add(tz >> 3);
+                out.push(self[start..at]);
+                start = at.wrap_add(1);
+                found = found & found.wrap_sub(1);
+            }
+            i = i.wrap_add(8);
+        }
+        while i < n {
+            if self[i] == sep {
+                out.push(self[start..i]);
+                start = i.wrap_add(1);
+            }
+            i = i.wrap_add(1);
+        }
+        out.push(self[start..n]);
+        out
     }
     // The pieces between occurrences of the pattern `sep`, in order: n separators give n + 1
     // pieces, empty ones included ("a::b::::c".split("::") gives ["a", "b", "", "c"]).
@@ -615,24 +639,64 @@ impl [u8] {
     // The lines, split at '\n' with the carriage return of a CRLF pair dropped. The last line has
     // no trailing newline; text that ends in a newline does not produce a final empty line.
     pub fn lines(&self) -> []&[u8] {
-        mut out := []&a [u8]();
         n := self.len();
+        if n == 0 {
+            return []&a [u8]();
+        }
+        cap := if n >= 256 { n >> 5 } else { 4u64 };
+        mut out := []&a [u8]::with_capacity(cap);
         mut start: u64 = 0;
-        while start < n {
-            match self.find_byte(start, 10) { // '\n'
-                Some(at) => {
-                    mut end := at;
-                    if (end > start) && (self[end - 1] == b'\r') {
-                        end -= 1;
+        if n < 8 {
+            for i in n {
+                if self[i] == 10 {
+                    mut end := i;
+                    if (end > start) && (self[end.wrap_sub(1)] == b'\r') {
+                        end = end.wrap_sub(1);
                     }
                     out.push(self[start..end]);
-                    start = at + 1;
-                }
-                None => {
-                    out.push(self[start..n]);
-                    return out;
+                    start = i.wrap_add(1);
                 }
             }
+            if start < n {
+                out.push(self[start..n]);
+            }
+            return out;
+        }
+        ones: u64 = 0x0101_0101_0101_0101;
+        highs: u64 = 0x8080_8080_8080_8080;
+        all_ones: u64 = 0xffff_ffff_ffff_ffff;
+        pattern: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+        data := self.data_addr();
+        mut i: u64 = 0;
+        while i.wrap_add(8) <= n {
+            w := unsafe { from_exposed<u64>(data.wrap_add(i)).read_unaligned() } ^ pattern;
+            mut found := w.wrap_sub(ones) & (w ^ all_ones) & highs;
+            while found != 0 {
+                tz := found.trailing_zeros().u64();
+                at := i.wrap_add(tz >> 3);
+                mut end := at;
+                if (end > start) && (self[end.wrap_sub(1)] == b'\r') {
+                    end = end.wrap_sub(1);
+                }
+                out.push(self[start..end]);
+                start = at.wrap_add(1);
+                found = found & found.wrap_sub(1);
+            }
+            i = i.wrap_add(8);
+        }
+        while i < n {
+            if self[i] == 10 {
+                mut end := i;
+                if (end > start) && (self[end.wrap_sub(1)] == b'\r') {
+                    end = end.wrap_sub(1);
+                }
+                out.push(self[start..end]);
+                start = i.wrap_add(1);
+            }
+            i = i.wrap_add(1);
+        }
+        if start < n {
+            out.push(self[start..n]);
         }
         out
     }
