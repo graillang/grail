@@ -22,6 +22,10 @@ const verifyFacts = args.includes('--verify-facts') || process.env.CANARY_VERIFY
 // their own test suites (design-completion.md L334).
 const withTests = args.includes('--with-tests') || process.env.CANARY_WITH_TESTS === '1';
 const vf = verifyFacts ? ['--verify-facts'] : [];
+// `--report-checks` builds without the cache and saves each app's remaining checks in .work/canary/checks/.
+const reportChecks = args.includes('--report-checks');
+if (reportChecks) vf.push('--report', 'checks');
+const cacheFlag = reportChecks ? [] : ['--cache'];
 const targets = args.filter(a => !a.startsWith('-'));
 const want = new Set(targets.length ? (targets.includes('all') ? ['mothership', 'borg', 'abundance'] : targets) : ['mothership', 'borg', 'abundance']);
 
@@ -30,6 +34,11 @@ const CODEMOD = join(root, 'tests/design-completion/p5_codemod.py');
 const MIGRATE_P2 = join(root, 'tools/migrate-p2.py');
 const MIGRATE_P3 = join(root, 'tools/migrate-p3.py');
 mkdirSync(CANARY_ROOT, { recursive: true });
+function saveChecks(name, r) {
+  if (!reportChecks) return;
+  mkdirSync(join(CANARY_ROOT, 'checks'), { recursive: true });
+  writeFileSync(join(CANARY_ROOT, 'checks', `${name}.txt`), r.stdout + '\n' + r.stderr);
+}
 
 function gitHead(repo) {
   const r = spawnSync('git', ['-C', repo, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' });
@@ -521,11 +530,12 @@ if (want.has('mothership')) {
   const { dst, sha } = stageMothership();
   const cacheDir = join(CANARY_ROOT, 'cache/mothership');
   mkdirSync(cacheDir, { recursive: true });
-  const cmd = [checkOnly ? 'check' : 'build', ...(checkOnly ? [] : ['--cache']), ...(release ? ['--release'] : []), ...vf];
+  const cmd = [checkOnly ? 'check' : 'build', ...(checkOnly ? [] : cacheFlag), ...(release ? ['--release'] : []), ...vf];
   console.log(`[canary] mothership (${sha}): grail ${cmd.join(' ')}`);
   const r = spawnSync(compiler, cmd, { cwd: dst, env: { ...baseEnv, GRAIL_CACHE_DIR: cacheDir }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const dt = ((Date.now() - t0) / 1000).toFixed(1);
   if (r.status === 0) {
+    saveChecks('mothership', r);
     console.log(`  PASS mothership (${sha}) in ${dt}s`);
     summary.push({ app: 'mothership', sha, ok: true, s: dt });
   } else {
@@ -556,7 +566,7 @@ if (want.has('borg')) {
   for (const [bname, entry] of bins) {
     const cmd = checkOnly
       ? ['check', ...vf, ...roots, join(dst, 'src/bin', entry)]
-      : ['build', '--cache', ...(release ? ['--release'] : []), ...vf, ...roots, '-o', join(outDir, bname), join(dst, 'src/bin', entry)];
+      : ['build', ...cacheFlag, ...(release ? ['--release'] : []), ...vf, ...roots, '-o', join(outDir, bname), join(dst, 'src/bin', entry)];
     const r = spawnSync(compiler, cmd, {
       cwd: dst,
       env: { ...baseEnv, GRAIL_CACHE_DIR: cacheDir, GRAIL_LINKER: '/home/shulgin/agent/borg/tools/borg-link.sh' },
@@ -569,6 +579,7 @@ if (want.has('borg')) {
       console.error(`  FAIL borg/${bname} (${sha}) rc=${r.status}:\n${formatFailure(r.stderr + '\n' + r.stdout)}`);
       break;
     }
+    saveChecks(bname, r);
     console.log(`  ok borg/${bname}`);
   }
   const dt = ((Date.now() - t0) / 1000).toFixed(1);
@@ -586,7 +597,7 @@ if (want.has('abundance')) {
   const inputs = parseAbundanceInputs().map(p => p.startsWith('abundance/') ? p.slice('abundance/'.length) : join(root, p));
   const cmd = checkOnly
     ? ['check', ...vf, '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), ...inputs]
-    : ['build', '--cache', ...(release ? ['--release'] : []), ...vf, '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), '-o', join(outDir, 'ab-engine-grail'), ...inputs];
+    : ['build', ...cacheFlag, ...(release ? ['--release'] : []), ...vf, '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), '-o', join(outDir, 'ab-engine-grail'), ...inputs];
   console.log(`[canary] abundance (${sha}, ${inputs.length} inputs): grail ${cmd[0]}`);
   const r = spawnSync(compiler, cmd, {
     cwd: dst,
@@ -596,6 +607,7 @@ if (want.has('abundance')) {
   });
   const dt = ((Date.now() - t0) / 1000).toFixed(1);
   if (r.status === 0) {
+    saveChecks('abundance', r);
     console.log(`  PASS abundance (${sha}) in ${dt}s`);
     summary.push({ app: 'abundance', sha, ok: true, s: dt });
   } else {
