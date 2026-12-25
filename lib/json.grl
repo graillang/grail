@@ -2052,13 +2052,13 @@ fn write_u64_big(out: &mut []u8, mag: u64) {
 // Zero-allocation decimal integer writer directly into `out`.
 fn write_i64(out: &mut []u8, number: i64) {
     unsafe {
-        header := (&out).ptr().cast(u64).read();
-        len := from_exposed<u64>(header.wrap_add(8)).read();
-        cap := from_exposed<u64>(header.wrap_add(16)).read();
+        header := (&out).ptr().cast(*mut u64).read();
+        len := header.add(1).read();
+        cap := header.add(2).read();
         if cap.wrap_sub(len) < 21 {
             out.reserve(21);
         }
-        data := from_exposed<u64>(header).read();
+        data := header.cast(*mut u8).read().expose();
         mut dst := data.wrap_add(len);
         mut mag: u64 = 0;
         if number < 0 {
@@ -2070,7 +2070,7 @@ fn write_i64(out: &mut []u8, number: i64) {
         }
         if mag < 10 {
             from_exposed<u8>(dst).write(mag.wrap_u8().wrap_add(48));
-            from_exposed<u64>(header.wrap_add(8)).write(dst.wrap_add(1).wrap_sub(data));
+            header.add(1).write(dst.wrap_add(1).wrap_sub(data));
             return;
         }
         d2 := DIGITS2.data_addr();
@@ -2078,7 +2078,7 @@ fn write_i64(out: &mut []u8, number: i64) {
             from_exposed<u16>(dst).write_unaligned(
                 from_exposed<u16>(d2.wrap_add(mag.wrap_mul(2))).read_unaligned()
             );
-            from_exposed<u64>(header.wrap_add(8)).write(dst.wrap_add(2).wrap_sub(data));
+            header.add(1).write(dst.wrap_add(2).wrap_sub(data));
             return;
         }
         if mag < 10000 {
@@ -2096,7 +2096,7 @@ fn write_i64(out: &mut []u8, number: i64) {
             from_exposed<u16>(dst).write_unaligned(
                 from_exposed<u16>(d2.wrap_add(lo.wrap_mul(2))).read_unaligned()
             );
-            from_exposed<u64>(header.wrap_add(8)).write(dst.wrap_add(2).wrap_sub(data));
+            header.add(1).write(dst.wrap_add(2).wrap_sub(data));
             return;
         }
         if mag < 1000000 {
@@ -2119,11 +2119,11 @@ fn write_i64(out: &mut []u8, number: i64) {
             from_exposed<u16>(dst.wrap_add(2)).write_unaligned(
                 from_exposed<u16>(d2.wrap_add(lo.wrap_mul(2))).read_unaligned()
             );
-            from_exposed<u64>(header.wrap_add(8)).write(dst.wrap_add(4).wrap_sub(data));
+            header.add(1).write(dst.wrap_add(4).wrap_sub(data));
             return;
         }
         // Flush sign if written, then fall back to write_u64_big for >= 10^6.
-        from_exposed<u64>(header.wrap_add(8)).write(dst.wrap_sub(data));
+        header.add(1).write(dst.wrap_sub(data));
         write_u64_big(out, mag);
     }
 }
@@ -2161,31 +2161,31 @@ fn write_value_compact(out: &mut []u8, value: &Value) {
     match value {
         .Null => {
             unsafe {
-                header := (&out).ptr().cast(u64).read();
-                len := from_exposed<u64>(header.wrap_add(8)).read();
-                if from_exposed<u64>(header.wrap_add(16)).read().wrap_sub(len) < 4 {
+                header := (&out).ptr().cast(*mut u64).read();
+                len := header.add(1).read();
+                if header.add(2).read().wrap_sub(len) < 4 {
                     out.reserve(4);
                 }
-                data := from_exposed<u64>(header).read();
+                data := header.cast(*mut u8).read().expose();
                 from_exposed<u32>(data.wrap_add(len)).write_unaligned(0x6c6c_756eu32);
-                from_exposed<u64>(header.wrap_add(8)).write(len.wrap_add(4));
+                header.add(1).write(len.wrap_add(4));
             }
         },
         .Bool(flag) => {
             unsafe {
-                header := (&out).ptr().cast(u64).read();
-                len := from_exposed<u64>(header.wrap_add(8)).read();
-                if from_exposed<u64>(header.wrap_add(16)).read().wrap_sub(len) < 5 {
+                header := (&out).ptr().cast(*mut u64).read();
+                len := header.add(1).read();
+                if header.add(2).read().wrap_sub(len) < 5 {
                     out.reserve(5);
                 }
-                dst := from_exposed<u64>(header).read().wrap_add(len);
+                dst := header.cast(*mut u8).read().expose().wrap_add(len);
                 if flag {
                     from_exposed<u32>(dst).write_unaligned(0x6575_7274u32);
-                    from_exposed<u64>(header.wrap_add(8)).write(len.wrap_add(4));
+                    header.add(1).write(len.wrap_add(4));
                 } else {
                     from_exposed<u32>(dst).write_unaligned(0x736c_6166u32);
                     from_exposed<u8>(dst.wrap_add(4)).write(b'e');
-                    from_exposed<u64>(header.wrap_add(8)).write(len.wrap_add(5));
+                    header.add(1).write(len.wrap_add(5));
                 }
             }
         },
@@ -2300,12 +2300,12 @@ fn write_string_raw(out: &mut []u8, text: &[u8], trailing_colon: bool) {
             if i == n {
                 extra: u64 = if trailing_colon { 3 } else { 2 };
                 need := n.wrap_add(extra);
-                header := (&out).ptr().cast(u64).read();
-                len := from_exposed<u64>(header.wrap_add(8)).read();
-                if from_exposed<u64>(header.wrap_add(16)).read().wrap_sub(len) < need {
+                header := (&out).ptr().cast(*mut u64).read();
+                len := header.add(1).read();
+                if header.add(2).read().wrap_sub(len) < need {
                     out.reserve(need);
                 }
-                data := from_exposed<u64>(header).read();
+                data := header.cast(*mut u8).read().expose();
                 dst := data.wrap_add(len);
                 from_exposed<u8>(dst).write(b'"');
                 cdst := dst.wrap_add(1);
@@ -2343,24 +2343,24 @@ fn write_string_raw(out: &mut []u8, text: &[u8], trailing_colon: bool) {
                 if trailing_colon {
                     from_exposed<u8>(cdst.wrap_add(n.wrap_add(1))).write(b':');
                 }
-                from_exposed<u64>(header.wrap_add(8)).write(len.wrap_add(need));
+                header.add(1).write(len.wrap_add(need));
                 return;
             }
         }
     } else {
         unsafe {
             extra: u64 = if trailing_colon { 3 } else { 2 };
-            header := (&out).ptr().cast(u64).read();
-            len := from_exposed<u64>(header.wrap_add(8)).read();
-            if from_exposed<u64>(header.wrap_add(16)).read().wrap_sub(len) < extra {
+            header := (&out).ptr().cast(*mut u64).read();
+            len := header.add(1).read();
+            if header.add(2).read().wrap_sub(len) < extra {
                 out.reserve(extra);
             }
-            dst := from_exposed<u64>(header).read().wrap_add(len);
+            dst := header.cast(*mut u8).read().expose().wrap_add(len);
             from_exposed<u16>(dst).write_unaligned(0x2222u16);
             if trailing_colon {
                 from_exposed<u8>(dst.wrap_add(2)).write(b':');
             }
-            from_exposed<u64>(header.wrap_add(8)).write(len.wrap_add(extra));
+            header.add(1).write(len.wrap_add(extra));
             return;
         }
     }

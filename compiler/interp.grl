@@ -1487,8 +1487,9 @@ struct M {
     rtag: [][]u32,
     // 1 once block k's address was explicitly published by `.expose()` (strict provenance).
     aexposed: []u8,
-    // Stack addresses explicitly published by `.expose()`.
+    // Stack addresses explicitly published by `.expose()` and their frame upper bounds.
     exp_stack: []u64,
+    exp_stack_end: []u64,
     // Growth in flight: the call depth it returns to, the block it was given, the size it asked for.
     rpend: []u64,
     // A free that went through to the allocator, by the call depth it returns to.
@@ -1547,7 +1548,7 @@ fn new_machine() -> M {
         rb: []u64(), rm: [][]u64(), rsz: []u64(), rlo: []u64(), hit: 0, sorted: []u64(), stack_r: NONE, mmap_next: MMAP, stop: 0, code: 0, why: []u8(), calls: []u64(), seed: 88172645463325252, slept: 0,
         check: false, abase: []u64(), asize: []u64(), alive: []u64(), asite: []u64(), afree: []u64(), rown: [][]u32(), pend: []u64(),
         quarantine: []u64(), draining: false, leak_check: false, hook: []u8(), free_fn: NONE,
-        rt: []u64(), xtl: []u64(), xth: []u64(), rtag: [][]u32(), aexposed: []u8(), exp_stack: []u64(), rpend: []u64(), fpend: []u64(),
+        rt: []u64(), xtl: []u64(), xth: []u64(), rtag: [][]u32(), aexposed: []u8(), exp_stack: []u64(), exp_stack_end: []u64(), rpend: []u64(), fpend: []u64(),
         lblock: []u64(), lparent: []u64(), lbase: []u64(), lsize: []u64(), lmut: []u64(), lalive: []u64(), lsite: []u64(), lend: []u64(),
         bleases: [][]u64(), lcode: 0,
         ths: []Th(), cur: 0, slice: 4096, next_tid: 4242, fds: []Fd(), t0_mono: 0, t0_wall: 0, jumped: 0, nsys: 0, nswitch: 0,
@@ -3927,11 +3928,22 @@ fn step(m: &mut M, p: &Prog) {
                 if (b != 0) && (b <= m.aexposed.len()) {
                     m.aexposed[b - 1] = 1;
                 } else if (m.stack_r != NONE) && (a >= m.rb[m.stack_r]) && (a < m.rb[m.stack_r].wrap_add(m.rsz[m.stack_r])) {
+                    mut lim := a.wrap_add(4096);
+                    if (m.r[5] > lim) && (m.r[5].wrap_sub(a) <= STACK_SIZE) {
+                        lim = m.r[5];
+                    }
                     mut seen := false;
                     for si in m.exp_stack.len() {
-                        if m.exp_stack[si] == a { seen = true; break; }
+                        if m.exp_stack[si] == a {
+                            if lim > m.exp_stack_end[si] { m.exp_stack_end[si] = lim; }
+                            seen = true;
+                            break;
+                        }
                     }
-                    if !seen { m.exp_stack.push(a); }
+                    if !seen {
+                        m.exp_stack.push(a);
+                        m.exp_stack_end.push(lim);
+                    }
                 } else if a != 0 {
                     r := region(&mut m, a, 1);
                     if (r != NONE) && (m.rown[r].len() != 0) {
@@ -3962,7 +3974,7 @@ fn step(m: &mut M, p: &Prog) {
                     mut ok := false;
                     for si in m.exp_stack.len() {
                         e := m.exp_stack[si];
-                        if (a >= e) && (a - e < 4096) { ok = true; break; }
+                        if (a >= e) && (a < m.exp_stack_end[si]) { ok = true; break; }
                     }
                     if !ok {
                         put_t(&mut m, &p, j, 8, a, UNEXPOSED);
@@ -4479,7 +4491,7 @@ pub fn run(text: []u8, files: [][]u8, args: [][]u8, env: [][]u8) -> u64 {
     m.pc = p.hval[start];
     m.hook = []u8[0; p.op.len() + 1];
     allocs := ["rt_alloc", "rt_alloc_shared", "rt_alloc_shared_slow", "rt_alloc_shared_from", "rt_alloc_unlocked", "rt_alloc_slow", "rt_alloc_take", "rt_alloc_unzeroed", "rt_alloc_unzeroed_shared", "rt_alloc_unzeroed_slow"];
-    frees := ["rt_free", "rt_free_shared", "rt_free_own", "rt_free_unlocked", "rt_free_slow", "rt_free_shared_slow"];
+    frees := ["rt_free", "rt_free_shared", "rt_free_own", "rt_free_unlocked", "rt_free_slow", "rt_free_shared_slow", "rt_free_slab_st", "rt_free_any_slow"];
     for k in allocs.len() {
         x := sym_slot(&p, allocs[k]);
         if p.hkind[x] == 1 {
