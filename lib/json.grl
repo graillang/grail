@@ -49,11 +49,25 @@ $copy pub struct Options {
     pub max_depth: u64 = 128,
     pub allow_duplicate_keys: bool = false
 }
+const ERR_NONE: u64 = 0;
+const ERR_UNEXPECTED_END: u64 = 1;
+const ERR_UNEXPECTED_BYTE: u64 = 2;
+const ERR_INVALID_NUMBER: u64 = 3;
+const ERR_NUMBER_OUT_OF_RANGE: u64 = 4;
+const ERR_INVALID_ESCAPE: u64 = 5;
+const ERR_LONE_SURROGATE: u64 = 6;
+const ERR_CONTROL_CHARACTER: u64 = 7;
+const ERR_INVALID_UTF8: u64 = 8;
+const ERR_DUPLICATE_KEY: u64 = 9;
+const ERR_TOO_DEEP: u64 = 10;
+
 struct Cursor {
     pos: u64,
     depth: u64,
     max_depth: u64,
-    allow_duplicate_keys: bool
+    allow_duplicate_keys: bool,
+    err_kind: u64,
+    err_offset: u64,
 }
 
 // The defaults: depth 128, duplicate keys refused. The same as `Options { .. }`.
@@ -69,8 +83,13 @@ pub fn parse_with(text: &[u8], options: Options) -> Error!Value {
         depth: 0u64,
         max_depth: options.max_depth,
         allow_duplicate_keys: options.allow_duplicate_keys,
+        err_kind: ERR_NONE,
+        err_offset: 0u64,
     };
-    value := parse_value(&text, &mut cur)?;
+    value := parse_value(&text, &mut cur);
+    if cur.err_kind != ERR_NONE {
+        return cursor_error(&cur);
+    }
     if (cur.pos < text.len()) && (text[cur.pos] <= 32) {
         skip_ws(&text, &mut cur);
     }
@@ -103,15 +122,48 @@ impl Error {
     }
 }
 
-fn make_error(kind: ErrorKind, offset: u64) -> Error {
-    Error { kind, offset }
+fn set_err(cur: &mut Cursor, kind: u64, offset: u64) {
+    cur.err_kind = kind;
+    cur.err_offset = offset;
 }
-// The error for a missing or wrong byte at `at`: end of input or an unexpected byte.
-fn wrong(text: &[u8], at: u64) -> Error {
+fn fail_val(cur: &mut Cursor, kind: u64, offset: u64) -> Value {
+    cur.err_kind = kind;
+    cur.err_offset = offset;
+    Value::Null
+}
+fn fail_str(cur: &mut Cursor, kind: u64, offset: u64) -> string {
+    cur.err_kind = kind;
+    cur.err_offset = offset;
+    "".to_string()
+}
+fn set_wrong(text: &[u8], cur: &mut Cursor, at: u64) {
     if at >= text.len() {
-        return make_error(ErrorKind::UnexpectedEnd, text.len());
+        cur.err_kind = ERR_UNEXPECTED_END;
+        cur.err_offset = text.len();
+    } else {
+        cur.err_kind = ERR_UNEXPECTED_BYTE;
+        cur.err_offset = at;
     }
-    make_error(ErrorKind::UnexpectedByte, at)
+}
+fn fail_wrong(text: &[u8], cur: &mut Cursor, at: u64) -> Value {
+    set_wrong(text, cur, at);
+    Value::Null
+}
+fn cursor_error(cur: &Cursor) -> Error {
+    kind := match cur.err_kind {
+        1 => ErrorKind::UnexpectedEnd,
+        2 => ErrorKind::UnexpectedByte,
+        3 => ErrorKind::InvalidNumber,
+        4 => ErrorKind::NumberOutOfRange,
+        5 => ErrorKind::InvalidEscape,
+        6 => ErrorKind::LoneSurrogate,
+        7 => ErrorKind::ControlCharacter,
+        8 => ErrorKind::InvalidUtf8,
+        9 => ErrorKind::DuplicateKey,
+        10 => ErrorKind::TooDeep,
+        _ => ErrorKind::TrailingData,
+    };
+    Error { kind, offset: cur.err_offset }
 }
 // Callers test the next byte first (whitespace is <= 32), so a document without spaces costs no
 // call per token.
@@ -851,29 +903,29 @@ fn skip_ws(text: &[u8], cur: &mut Cursor) {
     }
     cur.pos = p;
 }
-fn literal_true(text: &[u8], cur: &mut Cursor) -> Error!() {
+fn literal_true(text: &[u8], cur: &mut Cursor) -> bool {
     p := cur.pos;
     if p.wrap_add(4) <= text.len() {
         w := unsafe { from_exposed<u32>(text.data_addr().wrap_add(p)).read_unaligned() };
         if w == 0x6575_7274u32 {
             cur.pos = p.wrap_add(4);
-            return ();
+            return true;
         }
     }
     literal(text, cur, "true")
 }
-fn literal_null(text: &[u8], cur: &mut Cursor) -> Error!() {
+fn literal_null(text: &[u8], cur: &mut Cursor) -> bool {
     p := cur.pos;
     if p.wrap_add(4) <= text.len() {
         w := unsafe { from_exposed<u32>(text.data_addr().wrap_add(p)).read_unaligned() };
         if w == 0x6c6c_756eu32 {
             cur.pos = p.wrap_add(4);
-            return ();
+            return true;
         }
     }
     literal(text, cur, "null")
 }
-fn literal_false(text: &[u8], cur: &mut Cursor) -> Error!() {
+fn literal_false(text: &[u8], cur: &mut Cursor) -> bool {
     p := cur.pos;
     if p.wrap_add(5) <= text.len() {
         base := text.data_addr().wrap_add(p);
@@ -881,72 +933,105 @@ fn literal_false(text: &[u8], cur: &mut Cursor) -> Error!() {
         b4 := text[p.wrap_add(4)];
         if (w == 0x736c_6166u32) && (b4 == b'e') {
             cur.pos = p.wrap_add(5);
-            return ();
+            return true;
         }
     }
     literal(text, cur, "false")
 }
-fn literal(text: &[u8], cur: &mut Cursor, word: &[u8]) -> Error!() {
+fn literal(text: &[u8], cur: &mut Cursor, word: &[u8]) -> bool {
     for i in word.len() {
-        at := cur.pos + i;
+        at := cur.pos.wrap_add(i);
         if at >= text.len() {
-            return wrong(&text, at);
+            set_wrong(text, cur, at);
+            return false;
         }
         if text[at] != word[i] {
-            return wrong(&text, at);
+            set_wrong(text, cur, at);
+            return false;
         }
     }
-    cur.pos += word.len();
-    ()
+    cur.pos = cur.pos.wrap_add(word.len());
+    true
 }
-fn parse_value(text: &[u8], cur: &mut Cursor) -> Error!Value {
+fn parse_value(text: &[u8], cur: &mut Cursor) -> Value {
     n := text.len();
     mut p := cur.pos;
     if p >= n {
-        return make_error(ErrorKind::UnexpectedEnd, p);
+        return fail_val(cur, ERR_UNEXPECTED_END, p);
     }
     unsafe {
         data := text.data_addr();
         mut b := from_exposed<u8>(data.wrap_add(p)).read();
         if b <= 32 {
-            skip_ws(&text, &mut cur);
+            skip_ws(text, cur);
             p = cur.pos;
             if p >= n {
-                return make_error(ErrorKind::UnexpectedEnd, p);
+                return fail_val(cur, ERR_UNEXPECTED_END, p);
             }
             b = from_exposed<u8>(data.wrap_add(p)).read();
         }
         if b == b'"' {
-            s := parse_string(&text, &mut cur)?;
+            s := parse_string(text, cur);
+            if cur.err_kind != ERR_NONE {
+                return Value::Null;
+            }
             return Value::Str(s);
         }
         if (b.wrap_sub(48) <= 9) || (b == b'-') {
-            return parse_number(&text, &mut cur);
+            return parse_number(text, cur);
         }
         if b == b'{' {
-            return parse_object(&text, &mut cur);
+            return parse_object(text, cur);
         }
         if b == b'[' {
-            return parse_array(&text, &mut cur);
+            return parse_array(text, cur);
         }
         if b == b't' {
-            literal_true(&text, &mut cur)?;
+            if !literal_true(text, cur) {
+                return Value::Null;
+            }
             return Value::Bool(true);
         }
         if b == b'f' {
-            literal_false(&text, &mut cur)?;
+            if !literal_false(text, cur) {
+                return Value::Null;
+            }
             return Value::Bool(false);
         }
         if b == b'n' {
-            literal_null(&text, &mut cur)?;
+            if !literal_null(text, cur) {
+                return Value::Null;
+            }
             return Value::Null;
         }
-        return make_error(ErrorKind::UnexpectedByte, p);
+        return fail_val(cur, ERR_UNEXPECTED_BYTE, p);
     }
 }
-fn parse_array(text: &[u8], cur: &mut Cursor) -> Error!Value {
+fn list_reserve_hint(items: &mut []Value, arr_start: u64, pos: u64, rem: u64) {
+    consumed := pos.wrap_sub(arr_start);
+    if consumed > 0 {
+        raw := if rem < 0x0010_0000_0000_0000 {
+            rem.wrap_mul(8) / consumed
+        } else {
+            rem / (consumed / 8 + 1)
+        };
+        mut want := raw.wrap_add(raw >> 4).wrap_add(8);
+        cap := rem >> 3;
+        if want > cap {
+            want = cap;
+        }
+        if want > 65536 {
+            want = 65536;
+        }
+        if want > 8 {
+            items.reserve(want);
+        }
+    }
+}
+fn parse_array(text: &[u8], cur: &mut Cursor) -> Value {
     if cur.depth >= cur.max_depth {
-        return make_error(ErrorKind::TooDeep, cur.pos);
+        err_at := cur.pos;
+        return fail_val(cur, ERR_TOO_DEEP, err_at);
     }
     cur.depth = cur.depth.wrap_add(1);
     cur.pos = cur.pos.wrap_add(1);
@@ -954,27 +1039,37 @@ fn parse_array(text: &[u8], cur: &mut Cursor) -> Error!Value {
     data := text.data_addr();
     unsafe {
         if (cur.pos < n) && (from_exposed<u8>(data.wrap_add(cur.pos)).read() <= 32) {
-            skip_ws(&text, &mut cur);
+            skip_ws(text, cur);
         }
         if (cur.pos < n) && (from_exposed<u8>(data.wrap_add(cur.pos)).read() == b']') {
             cur.pos = cur.pos.wrap_add(1);
             cur.depth = cur.depth.wrap_sub(1);
             return Value::Array([]Value());
         }
+        arr_start := cur.pos;
         mut items := []Value::with_capacity(4);
         loop {
-            item := parse_value(&text, &mut cur)?;
+            item := parse_value(text, cur);
+            if cur.err_kind != ERR_NONE {
+                return Value::Null;
+            }
             items.push(item);
+            if items.len() == 8 {
+                rem := n.wrap_sub(cur.pos);
+                if rem >= 256 {
+                    list_reserve_hint(&mut items, arr_start, cur.pos, rem);
+                }
+            }
             mut p := cur.pos;
             if p >= n {
-                return make_error(ErrorKind::UnexpectedEnd, p);
+                return fail_val(cur, ERR_UNEXPECTED_END, p);
             }
             mut c := from_exposed<u8>(data.wrap_add(p)).read();
             if c <= 32 {
-                skip_ws(&text, &mut cur);
+                skip_ws(text, cur);
                 p = cur.pos;
                 if p >= n {
-                    return make_error(ErrorKind::UnexpectedEnd, p);
+                    return fail_val(cur, ERR_UNEXPECTED_END, p);
                 }
                 c = from_exposed<u8>(data.wrap_add(p)).read();
             }
@@ -983,77 +1078,41 @@ fn parse_array(text: &[u8], cur: &mut Cursor) -> Error!Value {
                 break;
             }
             if c != b',' {
-                return make_error(ErrorKind::UnexpectedByte, p);
+                return fail_val(cur, ERR_UNEXPECTED_BYTE, p);
             }
         }
         cur.depth = cur.depth.wrap_sub(1);
         return Value::Array(items);
     }
 }
-// Parses `"key" : value` after optional whitespace; used on the large-object fallback path.
-fn parse_member(text: &[u8], cur: &mut Cursor) -> Error!Member {
-    n := text.len();
-    if (cur.pos < n) && (text[cur.pos] <= 32) {
-        skip_ws(&text, &mut cur);
+// Objects up to this many members check duplicates by bloom-filtered scan; larger ones switch to a map.
+const SCAN_LIMIT: u64 = 32;
+// Cold path when a key's 64-bit bloom bit is already set in a small object.
+fn insert_or_dup<a, d>(
+    members: &a mut []Member,
+    key: string,
+    value: Value,
+    at: u64,
+    cur: &d mut Cursor
+) -> bool {
+    mlen := members.len();
+    for i in mlen {
+        if members[i].key == key {
+            if !cur.allow_duplicate_keys {
+                set_err(cur, ERR_DUPLICATE_KEY, at);
+                return false;
+            }
+            members[i].value = value;
+            return true;
+        }
     }
-    if (cur.pos >= n) || (text[cur.pos] != '"') {
-        return wrong(&text, cur.pos);
-    }
-    key := parse_string(&text, &mut cur)?;
-    if (cur.pos < n) && (text[cur.pos] <= 32) {
-        skip_ws(&text, &mut cur);
-    }
-    if (cur.pos >= n) || (text[cur.pos] != ':') {
-        return wrong(&text, cur.pos);
-    }
-    cur.pos = cur.pos.wrap_add(1);
-    value := parse_value(&text, &mut cur)?;
-    Member { key: key, value: value }
-}
-// After a member: true when another follows (`,`), false at `}`.
-fn member_separator(text: &[u8], cur: &mut Cursor) -> Error!bool {
-    n := text.len();
-    if (cur.pos < n) && (text[cur.pos] <= 32) {
-        skip_ws(&text, &mut cur);
-    }
-    if cur.pos >= n {
-        return make_error(ErrorKind::UnexpectedEnd, cur.pos);
-    }
-    c := text[cur.pos];
-    cur.pos = cur.pos.wrap_add(1);
-    if c == '}' {
-        return false;
-    }
-    if c != ',' {
-        return make_error(ErrorKind::UnexpectedByte, cur.pos.wrap_sub(1));
-    }
+    members.push(Member { key: key, value: value });
     true
 }
-// Objects up to this many members check duplicates by scanning; larger ones switch to a map.
-const SCAN_LIMIT: u64 = 32;
-fn add_member<a, d>(
-    members: &a mut []Member,
-    member: Member,
-    at: u64,
-    index: u64,
-    cur: &d Cursor
-) -> Error!() {
-    if index == members.len() {
-        members.push(member);
-        return ();
-    }
-    if !cur.allow_duplicate_keys {
-        return make_error(ErrorKind::DuplicateKey, at);
-    }
-    // The last value wins: the replaced value is dropped by the store, and the duplicate's own
-    // key (kept only for its position) goes with `member` when this returns.
-    slot := &mut members[index];
-    slot.value = member.value;
-    ()
-}
-fn parse_object(text: &[u8], cur: &mut Cursor) -> Error!Value {
+fn parse_object(text: &[u8], cur: &mut Cursor) -> Value {
     if cur.depth >= cur.max_depth {
-        return make_error(ErrorKind::TooDeep, cur.pos);
+        err_at := cur.pos;
+        return fail_val(cur, ERR_TOO_DEEP, err_at);
     }
     cur.depth = cur.depth.wrap_add(1);
     cur.pos = cur.pos.wrap_add(1);
@@ -1061,7 +1120,7 @@ fn parse_object(text: &[u8], cur: &mut Cursor) -> Error!Value {
     data := text.data_addr();
     unsafe {
         if (cur.pos < n) && (from_exposed<u8>(data.wrap_add(cur.pos)).read() <= 32) {
-            skip_ws(&text, &mut cur);
+            skip_ws(text, cur);
         }
         if (cur.pos < n) && (from_exposed<u8>(data.wrap_add(cur.pos)).read() == b'}') {
             cur.pos = cur.pos.wrap_add(1);
@@ -1069,71 +1128,56 @@ fn parse_object(text: &[u8], cur: &mut Cursor) -> Error!Value {
             return Value::Object([]Member());
         }
         mut members := []Member::with_capacity(6);
+        mut key_sig: u64 = 0;
         loop {
             mut p := cur.pos;
             if (p < n) && (from_exposed<u8>(data.wrap_add(p)).read() <= 32) {
-                skip_ws(&text, &mut cur);
+                skip_ws(text, cur);
                 p = cur.pos;
             }
             at := p;
             if (p >= n) || (from_exposed<u8>(data.wrap_add(p)).read() != b'"') {
-                return wrong(&text, p);
+                return fail_wrong(text, cur, p);
             }
-            key := parse_string(&text, &mut cur)?;
+            key := parse_string(text, cur);
+            if cur.err_kind != ERR_NONE {
+                return Value::Null;
+            }
             p = cur.pos;
             if (p < n) && (from_exposed<u8>(data.wrap_add(p)).read() <= 32) {
-                skip_ws(&text, &mut cur);
+                skip_ws(text, cur);
                 p = cur.pos;
             }
             if (p >= n) || (from_exposed<u8>(data.wrap_add(p)).read() != b':') {
-                return wrong(&text, p);
+                return fail_wrong(text, cur, p);
             }
             cur.pos = p.wrap_add(1);
-            value := parse_value(&text, &mut cur)?;
-            // Inline duplicate-key scan for small objects (< SCAN_LIMIT)
-            mlen := members.len();
-            mut dup := mlen;
-            if mlen > 0 {
-                kb := key.bytes();
-                klen := kb.len();
-                if klen == 0 {
-                    for i in mlen {
-                        if members[i].key.bytes().len() == 0 {
-                            dup = i;
-                            break;
-                        }
-                    }
-                } else {
-                    k0 := from_exposed<u8>(kb.data_addr()).read();
-                    for i in mlen {
-                        mb := members[i].key.bytes();
-                        if (mb.len() == klen)
-                            && (from_exposed<u8>(mb.data_addr()).read() == k0)
-                            && (members[i].key == key) {
-                            dup = i;
-                            break;
-                        }
-                    }
-                }
+            value := parse_value(text, cur);
+            if cur.err_kind != ERR_NONE {
+                return Value::Null;
             }
-            if dup == mlen {
-                members.push(Member { key: key, value: value });
-            } else {
-                if !cur.allow_duplicate_keys {
-                    return make_error(ErrorKind::DuplicateKey, at);
+            kb := key.bytes();
+            klen := kb.len();
+            k0: u64 = if klen == 0 { 0 } else { from_exposed<u8>(kb.data_addr()).read().u64() };
+            bit := 1u64 << (klen.wrap_mul(31).wrap_add(k0) & 63);
+            if (key_sig & bit) != 0 {
+                if !insert_or_dup(&mut members, key, value, at, cur) {
+                    return Value::Null;
                 }
-                members[dup].value = value;
+            } else {
+                key_sig = key_sig | bit;
+                members.push(Member { key: key, value: value });
             }
             p = cur.pos;
             if p >= n {
-                return make_error(ErrorKind::UnexpectedEnd, p);
+                return fail_val(cur, ERR_UNEXPECTED_END, p);
             }
             mut c := from_exposed<u8>(data.wrap_add(p)).read();
             if c <= 32 {
-                skip_ws(&text, &mut cur);
+                skip_ws(text, cur);
                 p = cur.pos;
                 if p >= n {
-                    return make_error(ErrorKind::UnexpectedEnd, p);
+                    return fail_val(cur, ERR_UNEXPECTED_END, p);
                 }
                 c = from_exposed<u8>(data.wrap_add(p)).read();
             }
@@ -1143,40 +1187,81 @@ fn parse_object(text: &[u8], cur: &mut Cursor) -> Error!Value {
                 return Value::Object(members);
             }
             if c != b',' {
-                return make_error(ErrorKind::UnexpectedByte, p);
+                return fail_val(cur, ERR_UNEXPECTED_BYTE, p);
             }
             if members.len() >= SCAN_LIMIT {
                 break;
             }
         }
-        // Large object: index keys in a map so duplicate checks stay linear overall.
-        mut keys := [string: u64]();
-        for i in members.len() {
-            m := &members[i];
-            keys.insert(m.key.to_string(), i);
-        }
-        loop {
-            if (cur.pos < n) && (from_exposed<u8>(data.wrap_add(cur.pos)).read() <= 32) {
-                skip_ws(&text, &mut cur);
-            }
-            at := cur.pos;
-            member := parse_member(&text, &mut cur)?;
-            mut index := members.len();
-            if Some(found) := keys.get(&member.key) {
-                index = found.*;
-            }
-            if index == members.len() {
-                keys.insert(member.key.to_string(), index);
-            }
-            add_member(&mut members, member, at, index, &cur)?;
-            more := member_separator(&text, &mut cur)?;
-            if !more {
-                break;
-            }
-        }
-        cur.depth = cur.depth.wrap_sub(1);
-        return Value::Object(members);
+        return parse_object_large(text, cur, members);
     }
+}
+
+fn parse_object_large(text: &[u8], cur: &mut Cursor, mut members: []Member) -> Value {
+    n := text.len();
+    data := text.data_addr();
+    mut keys := [string: u64]();
+    for i in members.len() {
+        m := &members[i];
+        keys.insert(m.key.to_string(), i);
+    }
+    loop {
+        if (cur.pos < n) && (unsafe { from_exposed<u8>(data.wrap_add(cur.pos)).read() } <= 32) {
+            skip_ws(text, cur);
+        }
+        at := cur.pos;
+        if (cur.pos >= n) || (text[cur.pos] != '"') {
+            err_at := cur.pos;
+            return fail_wrong(text, cur, err_at);
+        }
+        key := parse_string(text, cur);
+        if cur.err_kind != ERR_NONE {
+            return Value::Null;
+        }
+        if (cur.pos < n) && (text[cur.pos] <= 32) {
+            skip_ws(text, cur);
+        }
+        if (cur.pos >= n) || (text[cur.pos] != ':') {
+            err_at := cur.pos;
+            return fail_wrong(text, cur, err_at);
+        }
+        cur.pos = cur.pos.wrap_add(1);
+        value := parse_value(text, cur);
+        if cur.err_kind != ERR_NONE {
+            return Value::Null;
+        }
+        mut index := members.len();
+        if Some(found) := keys.get(&key) {
+            index = found.*;
+        }
+        if index == members.len() {
+            keys.insert(key.to_string(), index);
+            members.push(Member { key: key, value: value });
+        } else {
+            if !cur.allow_duplicate_keys {
+                return fail_val(cur, ERR_DUPLICATE_KEY, at);
+            }
+            members[index].value = value;
+        }
+        if (cur.pos < n) && (text[cur.pos] <= 32) {
+            skip_ws(text, cur);
+        }
+        if cur.pos >= n {
+            err_at := cur.pos;
+            return fail_val(cur, ERR_UNEXPECTED_END, err_at);
+        }
+        c := text[cur.pos];
+        cur.pos = cur.pos.wrap_add(1);
+        if c == '}' {
+            break;
+        }
+        if c != ',' {
+            err_at := cur.pos.wrap_sub(1);
+            return fail_val(cur, ERR_UNEXPECTED_BYTE, err_at);
+        }
+    }
+    cur.depth = cur.depth.wrap_sub(1);
+    Value::Object(members)
 }
 
 fn hex_digit(b: u64) -> u64 {
@@ -1191,97 +1276,91 @@ fn hex_digit(b: u64) -> u64 {
     }
     16
 }
-// Four hex digits at text[at:at+4] for the \u escape that starts at `escape`.
-fn hex4(text: &[u8], at: u64, escape: u64) -> Error!u64 {
-    mut v: u64 = 0;
-    for i in 4 {
-        if at + i >= text.len() {
-            return make_error(ErrorKind::UnexpectedEnd, text.len());
-        }
-        d := hex_digit(text[at + i].u64());
-        if d == 16 {
-            return make_error(ErrorKind::InvalidEscape, escape);
-        }
-        v = v * 16 + d;
+fn hex4(text: &[u8], cur: &mut Cursor, at: u64, escape: u64) -> u64 {
+    if at.wrap_add(4) > text.len() {
+        set_err(cur, ERR_UNEXPECTED_END, text.len());
+        return 0;
     }
-    v
+    mut value: u64 = 0;
+    for i in 4 {
+        d := hex_digit(text[at.wrap_add(i)].u64());
+        if d == 16 {
+            set_err(cur, ERR_INVALID_ESCAPE, escape);
+            return 0;
+        }
+        value = (value << 4) | d;
+    }
+    value
 }
 fn push_utf8(out: &mut []u8, v: u64) {
-    if v < 128 {
-        out.push(v);
+    if v < 0x80 {
+        out.push(v.wrap_u8());
         return;
     }
-    if v < 2048 {
-        out.push(192 + v / 64);
-        out.push(128 + v % 64);
+    if v < 0x800 {
+        out.push((0xC0 | (v >> 6)).wrap_u8());
+        out.push((0x80 | (v & 0x3F)).wrap_u8());
         return;
     }
-    if v < 65536 {
-        out.push(224 + v / 4096);
-        out.push(128 + (v / 64) % 64);
-        out.push(128 + v % 64);
+    if v < 0x10000 {
+        out.push((0xE0 | (v >> 12)).wrap_u8());
+        out.push((0x80 | ((v >> 6) & 0x3F)).wrap_u8());
+        out.push((0x80 | (v & 0x3F)).wrap_u8());
         return;
     }
-    out.push(240 + v / 262144);
-    out.push(128 + (v / 4096) % 64);
-    out.push(128 + (v / 64) % 64);
-    out.push(128 + v % 64);
+    out.push((0xF0 | (v >> 18)).wrap_u8());
+    out.push((0x80 | ((v >> 12) & 0x3F)).wrap_u8());
+    out.push((0x80 | ((v >> 6) & 0x3F)).wrap_u8());
+    out.push((0x80 | (v & 0x3F)).wrap_u8());
 }
 fn continuation(b: u64) -> bool {
-    (b >= 128) && (b <= 191)
+    (b >= 0x80) && (b <= 0xBF)
 }
-// Width of the well-formed UTF-8 sequence starting at text[i] (a byte >= 0x80), or 0.
 fn utf8_width(text: &[u8], i: u64) -> u64 {
-    n := text.len();
-    b := text[i];
-    if (b >= 194) && (b <= 223) {
-        if (i + 1 < n) && continuation(text[i + 1].u64()) {
-            return 2;
-        }
-        return 0;
-    }
-    if (b >= 224) && (b <= 239) {
-        if i + 2 >= n {
+    b0 := text[i].u64();
+    if (b0 >= 0xC2) && (b0 <= 0xDF) {
+        if (i + 1 >= text.len()) || !continuation(text[i + 1].u64()) {
             return 0;
         }
-        c1 := text[i + 1];
-        mut low: u64 = 128;
-        mut high: u64 = 191;
-        if b == 224 {
-            low = 160;
-        }
-        if b == 237 {
-            high = 159;
-        }
-        if (c1.u64() >= low) && (c1.u64() <= high) && continuation(text[i + 2].u64()) {
-            return 3;
-        }
-        return 0;
+        return 2;
     }
-    if (b >= 240) && (b <= 244) {
-        if i + 3 >= n {
+    if (b0 >= 0xE0) && (b0 <= 0xEF) {
+        if i + 2 >= text.len() {
             return 0;
         }
-        c1 := text[i + 1].u64();
-        mut low: u64 = 128;
-        mut high: u64 = 191;
-        if b == 240 {
-            low = 144;
+        b1 := text[i + 1].u64();
+        b2 := text[i + 2].u64();
+        if !continuation(b1) || !continuation(b2) {
+            return 0;
         }
-        if b == 244 {
-            high = 143;
+        if (b0 == 0xE0) && (b1 < 0xA0) {
+            return 0;
         }
-        if (c1 >= low)
-            && (c1 <= high)
-            && continuation(text[i + 2].u64())
-            && continuation(text[i + 3].u64()) {
-            return 4;
+        if (b0 == 0xED) && (b1 >= 0xA0) {
+            return 0;
         }
-        return 0;
+        return 3;
+    }
+    if (b0 >= 0xF0) && (b0 <= 0xF4) {
+        if i + 3 >= text.len() {
+            return 0;
+        }
+        b1 := text[i + 1].u64();
+        b2 := text[i + 2].u64();
+        b3 := text[i + 3].u64();
+        if !continuation(b1) || !continuation(b2) || !continuation(b3) {
+            return 0;
+        }
+        if (b0 == 0xF0) && (b1 < 0x90) {
+            return 0;
+        }
+        if (b0 == 0xF4) && (b1 > 0x8F) {
+            return 0;
+        }
+        return 4;
     }
     0
 }
-// The byte a one-character escape stands for, or 256 when e is not one (or is `u`).
 fn simple_escape(e: u64) -> u64 {
     if (e == '"') || (e == '\\') || (e == '/') {
         return e;
@@ -1303,14 +1382,85 @@ fn simple_escape(e: u64) -> u64 {
     }
     256
 }
-fn parse_string(text: &[u8], cur: &mut Cursor) -> Error!string {
+fn parse_string_slow(text: &[u8], cur: &mut Cursor, start: u64, mut i: u64) -> string {
+    n := text.len();
+    mut out := []u8::with_capacity(i.wrap_sub(start).wrap_add(16));
+    out.append(text[start..i]);
+    loop {
+        if i >= n {
+            return fail_str(cur, ERR_UNEXPECTED_END, n);
+        }
+        b := text[i];
+        if b == '"' {
+            cur.pos = i.wrap_add(1);
+            return unsafe { out.into_text_unchecked() };
+        }
+        if b < 32 {
+            return fail_str(cur, ERR_CONTROL_CHARACTER, i);
+        }
+        if b < 128 {
+            if b != '\\' {
+                out.push(b);
+                i = i.wrap_add(1);
+                continue;
+            }
+            escape := i;
+            if i.wrap_add(1) >= n {
+                return fail_str(cur, ERR_UNEXPECTED_END, n);
+            }
+            e := text[i.wrap_add(1)];
+            i = i.wrap_add(2);
+            simple := simple_escape(e.u64());
+            if simple < 256 {
+                out.push(simple.wrap_u8());
+                continue;
+            }
+            if e != 'u' {
+                return fail_str(cur, ERR_INVALID_ESCAPE, escape);
+            }
+            mut code := hex4(text, cur, i, escape);
+            if cur.err_kind != ERR_NONE {
+                return "".to_string();
+            }
+            i = i.wrap_add(4);
+            if (code >= 0xDC00) && (code <= 0xDFFF) {
+                return fail_str(cur, ERR_LONE_SURROGATE, escape);
+            }
+            if (code >= 0xD800) && (code <= 0xDBFF) {
+                if (i.wrap_add(1) >= n) || (text[i] != '\\') || (text[i.wrap_add(1)] != 'u') {
+                    return fail_str(cur, ERR_LONE_SURROGATE, escape);
+                }
+                low := hex4(text, cur, i.wrap_add(2), i);
+                if cur.err_kind != ERR_NONE {
+                    return "".to_string();
+                }
+                if (low < 0xDC00) || (low > 0xDFFF) {
+                    return fail_str(cur, ERR_LONE_SURROGATE, escape);
+                }
+                code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00);
+                i = i.wrap_add(6);
+            }
+            push_utf8(&mut out, code);
+            continue;
+        }
+        width := utf8_width(text, i);
+        if width == 0 {
+            return fail_str(cur, ERR_INVALID_UTF8, i);
+        }
+        for k in width {
+            out.push(text[i.wrap_add(k)]);
+        }
+        i = i.wrap_add(width);
+    }
+}
+
+fn parse_string(text: &[u8], cur: &mut Cursor) -> string {
     n := text.len();
     mut i := cur.pos.wrap_add(1);
     start := i;
     if i < n {
         unsafe {
             data := text.data_addr();
-            // Most strings are plain ASCII with no escape: 1 table check per byte, no slice reloads.
             while i < n {
                 b := from_exposed<u8>(data.wrap_add(i)).read();
                 if PLAIN_STR[b.u64()] == 0 {
@@ -1324,81 +1474,16 @@ fn parse_string(text: &[u8], cur: &mut Cursor) -> Error!string {
             }
         }
     }
-    mut out := []u8::with_capacity(i.wrap_sub(start).wrap_add(16));
-    out.append(text[start..i]);
-    loop {
-        if i >= n {
-            return make_error(ErrorKind::UnexpectedEnd, n);
-        }
-        b := text[i];
-        if b == '"' {
-            cur.pos = i.wrap_add(1);
-            return unsafe { out.into_text_unchecked() };
-        }
-        if b < 32 {
-            return make_error(ErrorKind::ControlCharacter, i);
-        }
-        if b < 128 {
-            if b != '\\' {
-                out.push(b);
-                i = i.wrap_add(1);
-                continue;
-            }
-            escape := i;
-            if i.wrap_add(1) >= n {
-                return make_error(ErrorKind::UnexpectedEnd, n);
-            }
-            e := text[i.wrap_add(1)];
-            i = i.wrap_add(2);
-            simple := simple_escape(e.u64());
-            if simple < 256 {
-                out.push(simple.wrap_u8());
-                continue;
-            }
-            if e != 'u' {
-                return make_error(ErrorKind::InvalidEscape, escape);
-            }
-            mut code := hex4(&text, i, escape)?;
-            i = i.wrap_add(4);
-            if (code >= 0xDC00) && (code <= 0xDFFF) {
-                return make_error(ErrorKind::LoneSurrogate, escape);
-            }
-            if (code >= 0xD800) && (code <= 0xDBFF) {
-                if (i.wrap_add(1) >= n) || (text[i] != '\\') || (text[i.wrap_add(1)] != 'u') {
-                    return make_error(ErrorKind::LoneSurrogate, escape);
-                }
-                low := hex4(&text, i.wrap_add(2), i)?;
-                if (low < 0xDC00) || (low > 0xDFFF) {
-                    return make_error(ErrorKind::LoneSurrogate, escape);
-                }
-                code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00);
-                i = i.wrap_add(6);
-            }
-            push_utf8(&mut out, code);
-            continue;
-        }
-        width := utf8_width(&text, i);
-        if width == 0 {
-            return make_error(ErrorKind::InvalidUtf8, i);
-        }
-        for k in width {
-            out.push(text[i.wrap_add(k)]);
-        }
-        i = i.wrap_add(width);
-    }
+    parse_string_slow(text, cur, start, i)
 }
 
-fn is_digit(text: &[u8], i: u64) -> bool {
-    (i < text.len()) && (text[i].wrap_sub(48) <= 9)
-}
-// Error for a required digit at i: end of input or an invalid number.
-fn want_digit(text: &[u8], i: u64) -> Error {
+fn fail_want_digit(text: &[u8], cur: &mut Cursor, i: u64) -> Value {
     if i >= text.len() {
-        return make_error(ErrorKind::UnexpectedEnd, i);
+        return fail_val(cur, ERR_UNEXPECTED_END, i);
     }
-    make_error(ErrorKind::InvalidNumber, i)
+    fail_val(cur, ERR_INVALID_NUMBER, i)
 }
-fn parse_number(text: &[u8], cur: &mut Cursor) -> Error!Value {
+fn parse_number(text: &[u8], cur: &mut Cursor) -> Value {
     n := text.len();
     start := cur.pos;
     mut i := start;
@@ -1410,17 +1495,17 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> Error!Value {
         }
         int_start := i;
         if i >= n {
-            return make_error(ErrorKind::UnexpectedEnd, i);
+            return fail_val(cur, ERR_UNEXPECTED_END, i);
         }
         d0 := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
         if d0 > 9 {
-            return make_error(ErrorKind::InvalidNumber, i);
+            return fail_val(cur, ERR_INVALID_NUMBER, i);
         }
         mut magnitude: u64 = d0.u64();
         i = i.wrap_add(1);
         if d0 == 0 {
             if (i < n) && (from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48) <= 9) {
-                return make_error(ErrorKind::InvalidNumber, i);
+                return fail_val(cur, ERR_INVALID_NUMBER, i);
             }
         } else {
             while i < n {
@@ -1452,21 +1537,59 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> Error!Value {
                     return Value::Int(magnitude.wrap_i64());
                 }
             }
-            bits := float::digits_to_bits(text[int_start..int_end], text[int_end..int_end], 0);
-            if bits == float::INFINITY_BITS {
-                return make_error(ErrorKind::NumberOutOfRange, start);
-            }
-            mut sign: u64 = 0;
-            if negative {
-                sign = 9223372036854775808;
-            }
-            return Value::Float(f64::from_bits(bits | sign));
+            return parse_number_big_int(text, cur, start, int_start, int_end, negative);
         }
+        return parse_number_float(
+            text,
+            cur,
+            start,
+            int_start,
+            int_end,
+            negative,
+            magnitude,
+            next_b
+        );
+    }
+}
+
+fn parse_number_big_int(
+    text: &[u8],
+    cur: &mut Cursor,
+    start: u64,
+    int_start: u64,
+    int_end: u64,
+    negative: bool
+) -> Value {
+    bits := float::digits_to_bits(text[int_start..int_end], text[int_end..int_end], 0);
+    if bits == float::INFINITY_BITS {
+        return fail_val(cur, ERR_NUMBER_OUT_OF_RANGE, start);
+    }
+    mut sign: u64 = 0;
+    if negative {
+        sign = 9223372036854775808;
+    }
+    Value::Float(f64::from_bits(bits | sign))
+}
+
+fn parse_number_float(
+    text: &[u8],
+    cur: &mut Cursor,
+    start: u64,
+    int_start: u64,
+    int_end: u64,
+    negative: bool,
+    mut magnitude: u64,
+    next_b: u8
+) -> Value {
+    n := text.len();
+    data := text.data_addr();
+    mut i := int_end;
+    unsafe {
         mut frac_end := i;
         if next_b == b'.' {
             i = i.wrap_add(1);
             if (i >= n) || (from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48) > 9) {
-                return want_digit(&text, i);
+                return fail_want_digit(text, cur, i);
             }
             while i < n {
                 d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
@@ -1492,7 +1615,7 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> Error!Value {
                     }
                 }
                 if (i >= n) || (from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48) > 9) {
-                    return want_digit(&text, i);
+                    return fail_want_digit(text, cur, i);
                 }
                 while i < n {
                     d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
@@ -1535,7 +1658,7 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> Error!Value {
             );
         }
         if bits == float::INFINITY_BITS {
-            return make_error(ErrorKind::NumberOutOfRange, start);
+            return fail_val(cur, ERR_NUMBER_OUT_OF_RANGE, start);
         }
         mut sign: u64 = 0;
         if negative {
@@ -1581,8 +1704,8 @@ fn write_u64_big(out: &mut []u8, mag: u64) {
 fn write_i64(out: &mut []u8, number: i64) {
     unsafe {
         header := (&out).ptr().cast(u64).read();
-        len := from_exposed<u64>(header + 8).read();
-        cap := from_exposed<u64>(header + 16).read();
+        len := from_exposed<u64>(header.wrap_add(8)).read();
+        cap := from_exposed<u64>(header.wrap_add(16)).read();
         if cap.wrap_sub(len) < 21 {
             out.reserve(21);
         }
@@ -1598,32 +1721,33 @@ fn write_i64(out: &mut []u8, number: i64) {
         }
         if mag < 10 {
             from_exposed<u8>(dst).write(mag.wrap_u8().wrap_add(48));
-            from_exposed<u64>(header + 8).write(dst.wrap_add(1).wrap_sub(data));
+            from_exposed<u64>(header.wrap_add(8)).write(dst.wrap_add(1).wrap_sub(data));
             return;
         }
+        d2 := DIGITS2.data_addr();
         if mag < 100 {
-            idx := mag.wrap_mul(2);
-            from_exposed<u8>(dst).write(DIGITS2[idx]);
-            from_exposed<u8>(dst.wrap_add(1)).write(DIGITS2[idx.wrap_add(1)]);
-            from_exposed<u64>(header + 8).write(dst.wrap_add(2).wrap_sub(data));
+            from_exposed<u16>(dst).write_unaligned(
+                from_exposed<u16>(d2.wrap_add(mag.wrap_mul(2))).read_unaligned()
+            );
+            from_exposed<u64>(header.wrap_add(8)).write(dst.wrap_add(2).wrap_sub(data));
             return;
         }
         if mag < 10000 {
             hi := mag / 100;
             lo := mag.wrap_sub(hi.wrap_mul(100));
             if hi >= 10 {
-                hidx := hi.wrap_mul(2);
-                from_exposed<u8>(dst).write(DIGITS2[hidx]);
-                from_exposed<u8>(dst.wrap_add(1)).write(DIGITS2[hidx.wrap_add(1)]);
+                from_exposed<u16>(dst).write_unaligned(
+                    from_exposed<u16>(d2.wrap_add(hi.wrap_mul(2))).read_unaligned()
+                );
                 dst = dst.wrap_add(2);
             } else {
                 from_exposed<u8>(dst).write(hi.wrap_u8().wrap_add(48));
                 dst = dst.wrap_add(1);
             }
-            lidx := lo.wrap_mul(2);
-            from_exposed<u8>(dst).write(DIGITS2[lidx]);
-            from_exposed<u8>(dst.wrap_add(1)).write(DIGITS2[lidx.wrap_add(1)]);
-            from_exposed<u64>(header + 8).write(dst.wrap_add(2).wrap_sub(data));
+            from_exposed<u16>(dst).write_unaligned(
+                from_exposed<u16>(d2.wrap_add(lo.wrap_mul(2))).read_unaligned()
+            );
+            from_exposed<u64>(header.wrap_add(8)).write(dst.wrap_add(2).wrap_sub(data));
             return;
         }
         if mag < 1000000 {
@@ -1632,25 +1756,25 @@ fn write_i64(out: &mut []u8, number: i64) {
             mid := rem / 100;
             lo := rem.wrap_sub(mid.wrap_mul(100));
             if hi >= 10 {
-                hidx := hi.wrap_mul(2);
-                from_exposed<u8>(dst).write(DIGITS2[hidx]);
-                from_exposed<u8>(dst.wrap_add(1)).write(DIGITS2[hidx.wrap_add(1)]);
+                from_exposed<u16>(dst).write_unaligned(
+                    from_exposed<u16>(d2.wrap_add(hi.wrap_mul(2))).read_unaligned()
+                );
                 dst = dst.wrap_add(2);
             } else {
                 from_exposed<u8>(dst).write(hi.wrap_u8().wrap_add(48));
                 dst = dst.wrap_add(1);
             }
-            midx := mid.wrap_mul(2);
-            from_exposed<u8>(dst).write(DIGITS2[midx]);
-            from_exposed<u8>(dst.wrap_add(1)).write(DIGITS2[midx.wrap_add(1)]);
-            lidx := lo.wrap_mul(2);
-            from_exposed<u8>(dst.wrap_add(2)).write(DIGITS2[lidx]);
-            from_exposed<u8>(dst.wrap_add(3)).write(DIGITS2[lidx.wrap_add(1)]);
-            from_exposed<u64>(header + 8).write(dst.wrap_add(4).wrap_sub(data));
+            from_exposed<u16>(dst).write_unaligned(
+                from_exposed<u16>(d2.wrap_add(mid.wrap_mul(2))).read_unaligned()
+            );
+            from_exposed<u16>(dst.wrap_add(2)).write_unaligned(
+                from_exposed<u16>(d2.wrap_add(lo.wrap_mul(2))).read_unaligned()
+            );
+            from_exposed<u64>(header.wrap_add(8)).write(dst.wrap_add(4).wrap_sub(data));
             return;
         }
         // Flush sign if written, then fall back to write_u64_big for >= 10^6.
-        from_exposed<u64>(header + 8).write(dst.wrap_sub(data));
+        from_exposed<u64>(header.wrap_add(8)).write(dst.wrap_sub(data));
         write_u64_big(out, mag);
     }
 }
@@ -1689,30 +1813,30 @@ fn write_value_compact(out: &mut []u8, value: &Value) {
         .Null => {
             unsafe {
                 header := (&out).ptr().cast(u64).read();
-                len := from_exposed<u64>(header + 8).read();
-                if from_exposed<u64>(header + 16).read().wrap_sub(len) < 4 {
+                len := from_exposed<u64>(header.wrap_add(8)).read();
+                if from_exposed<u64>(header.wrap_add(16)).read().wrap_sub(len) < 4 {
                     out.reserve(4);
                 }
                 data := from_exposed<u64>(header).read();
                 from_exposed<u32>(data.wrap_add(len)).write_unaligned(0x6c6c_756eu32);
-                from_exposed<u64>(header + 8).write(len.wrap_add(4));
+                from_exposed<u64>(header.wrap_add(8)).write(len.wrap_add(4));
             }
         },
         .Bool(flag) => {
             unsafe {
                 header := (&out).ptr().cast(u64).read();
-                len := from_exposed<u64>(header + 8).read();
-                if from_exposed<u64>(header + 16).read().wrap_sub(len) < 5 {
+                len := from_exposed<u64>(header.wrap_add(8)).read();
+                if from_exposed<u64>(header.wrap_add(16)).read().wrap_sub(len) < 5 {
                     out.reserve(5);
                 }
                 dst := from_exposed<u64>(header).read().wrap_add(len);
                 if flag {
                     from_exposed<u32>(dst).write_unaligned(0x6575_7274u32);
-                    from_exposed<u64>(header + 8).write(len.wrap_add(4));
+                    from_exposed<u64>(header.wrap_add(8)).write(len.wrap_add(4));
                 } else {
                     from_exposed<u32>(dst).write_unaligned(0x736c_6166u32);
                     from_exposed<u8>(dst.wrap_add(4)).write(b'e');
-                    from_exposed<u64>(header + 8).write(len.wrap_add(5));
+                    from_exposed<u64>(header.wrap_add(8)).write(len.wrap_add(5));
                 }
             }
         },
@@ -1828,8 +1952,8 @@ fn write_string_raw(out: &mut []u8, text: &[u8], trailing_colon: bool) {
                 extra: u64 = if trailing_colon { 3 } else { 2 };
                 need := n.wrap_add(extra);
                 header := (&out).ptr().cast(u64).read();
-                len := from_exposed<u64>(header + 8).read();
-                if from_exposed<u64>(header + 16).read().wrap_sub(len) < need {
+                len := from_exposed<u64>(header.wrap_add(8)).read();
+                if from_exposed<u64>(header.wrap_add(16)).read().wrap_sub(len) < need {
                     out.reserve(need);
                 }
                 data := from_exposed<u64>(header).read();
@@ -1870,7 +1994,7 @@ fn write_string_raw(out: &mut []u8, text: &[u8], trailing_colon: bool) {
                 if trailing_colon {
                     from_exposed<u8>(cdst.wrap_add(n.wrap_add(1))).write(b':');
                 }
-                from_exposed<u64>(header + 8).write(len.wrap_add(need));
+                from_exposed<u64>(header.wrap_add(8)).write(len.wrap_add(need));
                 return;
             }
         }
@@ -1878,8 +2002,8 @@ fn write_string_raw(out: &mut []u8, text: &[u8], trailing_colon: bool) {
         unsafe {
             extra: u64 = if trailing_colon { 3 } else { 2 };
             header := (&out).ptr().cast(u64).read();
-            len := from_exposed<u64>(header + 8).read();
-            if from_exposed<u64>(header + 16).read().wrap_sub(len) < extra {
+            len := from_exposed<u64>(header.wrap_add(8)).read();
+            if from_exposed<u64>(header.wrap_add(16)).read().wrap_sub(len) < extra {
                 out.reserve(extra);
             }
             dst := from_exposed<u64>(header).read().wrap_add(len);
@@ -1887,10 +2011,15 @@ fn write_string_raw(out: &mut []u8, text: &[u8], trailing_colon: bool) {
             if trailing_colon {
                 from_exposed<u8>(dst.wrap_add(2)).write(b':');
             }
-            from_exposed<u64>(header + 8).write(len.wrap_add(extra));
+            from_exposed<u64>(header.wrap_add(8)).write(len.wrap_add(extra));
             return;
         }
     }
+    write_string_escaped(out, text, i, trailing_colon);
+}
+
+fn write_string_escaped(out: &mut []u8, text: &[u8], mut i: u64, trailing_colon: bool) {
+    n := text.len();
     out.push(b'"');
     if i > 0 {
         out.append(&text[0..i]);
