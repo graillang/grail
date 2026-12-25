@@ -1,5 +1,6 @@
 ## Unreleased
 
+- `compiler/llvm.grl`: replace the byte-by-byte weak `memset`/`memcpy`/`memmove` stubs with portable overlapping-load + 64-byte `<4 x i64>` vector IR, and lower `rt_zero` and scalar `rt_array_rep` inline to `@llvm.memset`/vectorizable loops (eliminating duplicate `[0; N]` stack-array zero-fills).
 - `lib/zstd.grl` & `lib/bytes.grl`: packed `[]u16` Huffman and fused `[]u64` FSE tables, 4-stream interleaved 64-bit Huffman decode, branchless single-reload sequence bit extraction, pre-reserved output and reused literal scratch buffer, and `copy_back` using `reserve` (~3.9x fewer instructions / ~3.6–4.0x faster on 4 MiB Zstd decompression across native and LLVM-v3).
 - `lib/sha256.grl`: store SHA-256 state in inline `[8]u32`/`[64]u8` arrays with `static` `u32` round constants, zero-check `compress_block`, and 8-round unrolled inline rotates (~2.8x faster / 2.6x fewer instructions on 16 MiB LLVM-v3; ~3.8x faster on native; `$no_alloc` `Sha256::new`/`update`).
 - Diagnostic re-runs pass warnings through a separate `--reported-warning` key and no longer copy the parent's `--reported` flags (which multiplied them on every re-run and inflated `aborting due to N previous errors`); warnings no longer count as errors in the summary.
