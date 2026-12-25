@@ -987,18 +987,34 @@ fn parse_value(text: &[u8], cur: &mut Cursor) -> Value {
             return parse_array(text, cur);
         }
         if b == b't' {
+            if (p.wrap_add(4) <= n)
+                && (from_exposed<u32>(data.wrap_add(p)).read_unaligned() == 0x65757274u32) {
+                cur.pos = p.wrap_add(4);
+                return Value::Bool(true);
+            }
             if !literal_true(text, cur) {
                 return Value::Null;
             }
             return Value::Bool(true);
         }
         if b == b'f' {
+            if (p.wrap_add(5) <= n)
+                && (from_exposed<u32>(data.wrap_add(p)).read_unaligned() == 0x736c6166u32)
+                && (from_exposed<u8>(data.wrap_add(p.wrap_add(4))).read() == b'e') {
+                cur.pos = p.wrap_add(5);
+                return Value::Bool(false);
+            }
             if !literal_false(text, cur) {
                 return Value::Null;
             }
             return Value::Bool(false);
         }
         if b == b'n' {
+            if (p.wrap_add(4) <= n)
+                && (from_exposed<u32>(data.wrap_add(p)).read_unaligned() == 0x6c6c756eu32) {
+                cur.pos = p.wrap_add(4);
+                return Value::Null;
+            }
             if !literal_null(text, cur) {
                 return Value::Null;
             }
@@ -1507,14 +1523,41 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> Value {
             if (i < n) && (from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48) <= 9) {
                 return fail_val(cur, ERR_INVALID_NUMBER, i);
             }
-        } else {
-            while i < n {
-                d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
-                if d > 9 {
-                    break;
+        } else if (i < n) && (from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48) <= 9) {
+            if int_start.wrap_add(8) <= n {
+                w := from_exposed<u64>(data.wrap_add(int_start)).read_unaligned();
+                sub := w.wrap_sub(0x3030_3030_3030_3030);
+                nd := (sub | sub.wrap_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
+                k := if nd == 0 { 8u64 } else { nd.trailing_zeros().u64() >> 3 };
+                sh := (8u64.wrap_sub(k)) << 3;
+                mut x := sub << (sh & 63);
+                x = (x & 0x00ff_00ff_00ff_00ff)
+                    .wrap_mul(10)
+                    .wrap_add((x >> 8) & 0x00ff_00ff_00ff_00ff);
+                x = (x & 0x0000_ffff_0000_ffff)
+                    .wrap_mul(100)
+                    .wrap_add((x >> 16) & 0x0000_ffff_0000_ffff);
+                magnitude = (x & 0xffff_ffff).wrap_mul(10000).wrap_add(x >> 32);
+                i = int_start.wrap_add(k);
+                if k == 8 {
+                    while i < n {
+                        d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
+                        if d > 9 {
+                            break;
+                        }
+                        magnitude = magnitude.wrap_mul(10).wrap_add(d.u64());
+                        i = i.wrap_add(1);
+                    }
                 }
-                magnitude = magnitude.wrap_mul(10).wrap_add(d.u64());
-                i = i.wrap_add(1);
+            } else {
+                while i < n {
+                    d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
+                    if d > 9 {
+                        break;
+                    }
+                    magnitude = magnitude.wrap_mul(10).wrap_add(d.u64());
+                    i = i.wrap_add(1);
+                }
             }
         }
         int_end := i;
