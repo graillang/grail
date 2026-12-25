@@ -1371,6 +1371,7 @@ fn literals<a, b, c>(data: &a [u8], at: &b mut u64, end: u64, d: &c mut Dec) {
                 d.bad = true;
                 return;
             }
+            d.lit.reserve(size.wrap_add(16));
             append_bytes_fast(&mut d.lit, data, at.*, size);
             at.* = at.* + size;
         } else {
@@ -1731,165 +1732,162 @@ fn run_sequences_fast(st: &mut SeqFastState, tbl_ptr: u64) {
     first0 := (st.upos.wrap_sub(1) >> 3).wrap_sub(7);
     mut ptr := st.base_ptr.wrap_add(first0);
     mut bc := (first0 << 3).wrap_add(64).wrap_sub(st.upos);
-    mut lit_p := st.lit_ptr.wrap_add(st.used);
-    mut out_p := st.out_ptr.wrap_add(st.out_len);
+    lit_base := st.lit_ptr;
+    lit_end := lit_base.wrap_add(st.lit_len);
+    mut lit_p := lit_base.wrap_add(st.used);
+    out_base := st.out_ptr;
+    out_end := out_base.wrap_add(st.out_limit);
+    mut out_p := out_base.wrap_add(st.out_len);
     ptr_floor := st.ptr_floor;
     lit_safe := st.lit_safe;
     out_safe := st.out_safe;
     frame_p := st.frame_p;
 
-    while (rem != 0) && (ptr >= ptr_floor) && (lit_p <= lit_safe) && (out_p <= out_safe) {
-        ell := unsafe { from_exposed<u64>(tbl_ptr.wrap_add(sll << 3)).read_unaligned() };
-        eml := unsafe {
-            from_exposed<u64>(tbl_ptr.wrap_add(4096).wrap_add(sml << 3)).read_unaligned()
-        };
-        if (ell | eml) >= 0x8000000000000000u64 {
-            break;
-        }
-        eof := unsafe {
-            from_exposed<u64>(tbl_ptr.wrap_add(8192).wrap_add(sof << 3)).read_unaligned()
-        };
-        w := unsafe { from_exposed<u64>(ptr).read_unaligned() };
-
-        // Start 16-byte literal copy immediately (ll <= 15, lit_p <= lit_safe, out_p <= out_safe).
-        lv := u8x16::load(z_ref16(st, lit_p), 0);
-        lv.store(z_mut16(st, out_p), 0);
-
-        ll := ell & 15;
-        ml := eml & 63;
-        ofc := (eof >> 32) & 31;
-        rb1 := 0u64.wrap_sub(bc.wrap_add(ofc));
-        of_ext := (w >> (rb1 & 63)) & ((1u64 << ofc).wrap_sub(1));
-
-        // Parallel FSE state updates directly from `w` via neg-free `rb2..rb4` (max bc4 <= 64).
-        ll_nb := (ell >> 40) & 15;
-        ml_nb := (eml >> 40) & 15;
-        of_nb := (eof >> 40) & 15;
-        rb2 := rb1.wrap_sub(ll_nb);
-        rb3 := rb2.wrap_sub(ml_nb);
-        rb4 := rb3.wrap_sub(of_nb);
-        sll = (ell >> 48).wrap_add((w >> (rb2 & 63)) & ((1u64 << ll_nb).wrap_sub(1)));
-        sml = (eml >> 48).wrap_add((w >> (rb3 & 63)) & ((1u64 << ml_nb).wrap_sub(1)));
-        sof = ((eof >> 48) & 255).wrap_add((w >> (rb4 & 63)) & ((1u64 << of_nb).wrap_sub(1)));
-        bc4 := 0u64.wrap_sub(rb4);
-        ptr = ptr.wrap_sub(bc4 >> 3);
-        bc = bc4 & 7;
-
-        mut offset: u64 = 0;
-        if eof < 0x8000000000000000u64 {
-            offset = (eof & 0xffffffff).wrap_add(of_ext);
-            rep2 = rep1;
-            rep1 = rep0;
-            rep0 = offset;
-        } else {
-            off_v := (eof & 3).wrap_add(of_ext);
-            code := off_v.wrap_add(if ll == 0 { 1 } else { 0 });
-            d12 := if code == 1 { rep0 } else { rep1 };
-            d34 := if code == 3 { rep2 } else { rep0.wrap_sub(1) };
-            le2 := code <= 2;
-            offset = if le2 { d12 } else { d34 };
-            rep2 = if le2 { rep2 } else { rep1 };
-            rep1 = if code == 1 { rep1 } else { rep0 };
-            rep0 = offset;
-        }
-
-        lit_p = lit_p.wrap_add(ll);
-        out_p = out_p.wrap_add(ll);
-        have := out_p.wrap_sub(frame_p);
-        if offset.wrap_sub(1) >= have {
-            st.bad = true;
-            break;
-        }
-
-        // ml <= 32: unconditional 32B wild copy (64B tail slack guaranteed).
-        src := out_p.wrap_sub(offset);
-        if offset >= 32 {
-            mv := u8x32::load(z_ref32(st, src), 0);
-            mv.store(z_mut32(st, out_p), 0);
-        } else if offset >= 16 {
-            mv0 := u8x16::load(z_ref16(st, src), 0);
-            mv0.store(z_mut16(st, out_p), 0);
-            mv1 := u8x16::load(z_ref16(st, src.wrap_add(16)), 0);
-            mv1.store(z_mut16(st, out_p.wrap_add(16)), 0);
-        } else if offset >= 8 {
-            unsafe {
-                from_exposed<u64>(out_p).write_unaligned(from_exposed<u64>(src).read_unaligned());
-                from_exposed<u64>(out_p.wrap_add(8)).write_unaligned(
-                    from_exposed<u64>(src.wrap_add(8)).read_unaligned()
-                );
-                from_exposed<u64>(out_p.wrap_add(16)).write_unaligned(
-                    from_exposed<u64>(src.wrap_add(16)).read_unaligned()
-                );
-                from_exposed<u64>(out_p.wrap_add(24)).write_unaligned(
-                    from_exposed<u64>(src.wrap_add(24)).read_unaligned()
-                );
+    while (rem != 0) && (ptr >= ptr_floor) {
+        if (lit_safe != 0) && (out_safe != 0) && (lit_p <= lit_safe) && (out_p <= out_safe) {
+            // Every fast sequence consumes <= 8 bitstream bytes, <= 15 literal bytes, and <= 47
+            // output bytes (<= 64). Compute a guaranteed-safe batch count so the inner loop needs
+            // zero pointer-limit checks or live limit registers.
+            mut batch := ptr.wrap_sub(ptr_floor) >> 3;
+            lit_b := lit_safe.wrap_sub(lit_p) >> 4;
+            if lit_b < batch {
+                batch = lit_b;
             }
-        } else if offset == 1 {
-            b := unsafe { from_exposed<u8>(src).read() };
-            v := u8x16::splat(b);
-            v.store(z_mut16(st, out_p), 0);
-            v.store(z_mut16(st, out_p.wrap_add(16)), 0);
-        } else {
-            mut i: u64 = 0;
-            while i < ml {
-                unsafe {
-                    from_exposed<u8>(out_p.wrap_add(i)).write(
-                        from_exposed<u8>(src.wrap_add(i)).read()
-                    );
+            out_b := out_safe.wrap_sub(out_p) >> 6;
+            if out_b < batch {
+                batch = out_b;
+            }
+            if rem < batch {
+                batch = rem;
+            }
+            if batch == 0 {
+                batch = 1;
+            }
+            rem = rem.wrap_sub(batch);
+            mut hit_slow := false;
+            while batch != 0 {
+                ell := unsafe { from_exposed<u64>(tbl_ptr.wrap_add(sll << 3)).read_unaligned() };
+                eml := unsafe {
+                    from_exposed<u64>(tbl_ptr.wrap_add(4096).wrap_add(sml << 3)).read_unaligned()
+                };
+                if (ell | eml) >= 0x8000000000000000u64 {
+                    rem = rem.wrap_add(batch);
+                    hit_slow = true;
+                    break;
                 }
-                i = i.wrap_add(1);
+                eof := unsafe {
+                    from_exposed<u64>(tbl_ptr.wrap_add(8192).wrap_add(sof << 3)).read_unaligned()
+                };
+                w := unsafe { from_exposed<u64>(ptr).read_unaligned() };
+
+                // Start 16-byte literal copy immediately (ll <= 15, headroom guaranteed by batch).
+                lv := u8x16::load(z_ref16(st, lit_p), 0);
+                lv.store(z_mut16(st, out_p), 0);
+
+                // Bits 8..31 are 0 for all fast entries (ll <= 15, ml <= 32), so `& 255` lowers
+                // to a single zero-extending byte move (`movzbl`).
+                ll := ell & 255;
+                lit_p = lit_p.wrap_add(ll);
+                out_p = out_p.wrap_add(ll);
+                ml := eml & 255;
+                ofc := (eof >> 32) & 31;
+                rb1 := 0u64.wrap_sub(bc.wrap_add(ofc));
+                of_ext := (w >> (rb1 & 63)) & ((1u64 << ofc).wrap_sub(1));
+
+                // Parallel FSE state updates directly from `w` via neg-free `rb2..rb4` (max <= 64).
+                ll_nb := (ell >> 40) & 15;
+                ml_nb := (eml >> 40) & 15;
+                of_nb := (eof >> 40) & 15;
+                rb2 := rb1.wrap_sub(ll_nb);
+                rb3 := rb2.wrap_sub(ml_nb);
+                rb4 := rb3.wrap_sub(of_nb);
+                sll = (ell >> 48).wrap_add((w >> (rb2 & 63)) & ((1u64 << ll_nb).wrap_sub(1)));
+                sml = (eml >> 48).wrap_add((w >> (rb3 & 63)) & ((1u64 << ml_nb).wrap_sub(1)));
+                sof = ((eof >> 48) & 255).wrap_add(
+                    (w >> (rb4 & 63)) & ((1u64 << of_nb).wrap_sub(1))
+                );
+                bc4 := 0u64.wrap_sub(rb4);
+                ptr = ptr.wrap_sub(bc4 >> 3);
+                bc = bc4 & 7;
+
+                mut offset: u64 = 0;
+                if eof < 0x8000000000000000u64 {
+                    offset = (eof & 0xffffffff).wrap_add(of_ext);
+                    rep2 = rep1;
+                    rep1 = rep0;
+                    rep0 = offset;
+                } else {
+                    off_v := (eof & 3).wrap_add(of_ext);
+                    code := off_v.wrap_add(if ll == 0 { 1 } else { 0 });
+                    d12 := if code == 1 { rep0 } else { rep1 };
+                    d34 := if code == 3 { rep2 } else { rep0.wrap_sub(1) };
+                    le2 := code <= 2;
+                    offset = if le2 { d12 } else { d34 };
+                    rep2 = if le2 { rep2 } else { rep1 };
+                    rep1 = if code == 1 { rep1 } else { rep0 };
+                    rep0 = offset;
+                }
+
+                have := out_p.wrap_sub(frame_p);
+                if offset.wrap_sub(1) >= have {
+                    st.bad = true;
+                    rem = rem.wrap_add(batch);
+                    break;
+                }
+
+                // ml <= 32: unconditional 32B wild copy (64B tail slack guaranteed).
+                src := out_p.wrap_sub(offset);
+                if offset >= 32 {
+                    mv := u8x32::load(z_ref32(st, src), 0);
+                    mv.store(z_mut32(st, out_p), 0);
+                } else if offset >= 16 {
+                    m0 := u8x16::load(z_ref16(st, src), 0);
+                    m0.store(z_mut16(st, out_p), 0);
+                    m1 := u8x16::load(z_ref16(st, src.wrap_add(16)), 0);
+                    m1.store(z_mut16(st, out_p.wrap_add(16)), 0);
+                } else if offset >= 8 {
+                    unsafe {
+                        w0 := from_exposed<u64>(src).read_unaligned();
+                        from_exposed<u64>(out_p).write_unaligned(w0);
+                        w1 := from_exposed<u64>(src.wrap_add(8)).read_unaligned();
+                        from_exposed<u64>(out_p.wrap_add(8)).write_unaligned(w1);
+                        w2 := from_exposed<u64>(src.wrap_add(16)).read_unaligned();
+                        from_exposed<u64>(out_p.wrap_add(16)).write_unaligned(w2);
+                        w3 := from_exposed<u64>(src.wrap_add(24)).read_unaligned();
+                        from_exposed<u64>(out_p.wrap_add(24)).write_unaligned(w3);
+                    }
+                } else if offset == 1 {
+                    b := unsafe { from_exposed<u8>(src).read() };
+                    mv := u8x32::splat(b);
+                    mv.store(z_mut32(st, out_p), 0);
+                } else {
+                    mut k: u64 = 0;
+                    while k < ml {
+                        unsafe {
+                            from_exposed<u8>(out_p.wrap_add(k)).write(
+                                from_exposed<u8>(src.wrap_add(k)).read()
+                            );
+                        }
+                        k = k.wrap_add(1);
+                    }
+                }
+                out_p = out_p.wrap_add(ml);
+                batch = batch.wrap_sub(1);
+            }
+            if st.bad {
+                break;
+            }
+            if !hit_slow {
+                continue;
             }
         }
-        out_p = out_p.wrap_add(ml);
-        rem = rem.wrap_sub(1);
-    }
 
-    st.sll = sll;
-    st.sof = sof;
-    st.sml = sml;
-    st.rep0 = rep0;
-    st.rep1 = rep1;
-    st.rep2 = rep2;
-    st.used = lit_p.wrap_sub(st.lit_ptr);
-    st.out_len = out_p.wrap_sub(st.out_ptr);
-    st.upos = (ptr.wrap_sub(st.base_ptr) << 3).wrap_add(64u64.wrap_sub(bc));
-    st.n = st.last_fast.wrap_sub(rem);
-}
-
-// Out-of-line general sequence loop: handles long sequences (`ll_eb > 0`, `ml_eb > 0`, or
-// `ml > 32`) and returns as soon as the next sequence is eligible for `run_sequences_fast`.
-fn run_sequence_general(st: &mut SeqFastState, tbl_ptr: u64) {
-    mut sll := st.sll;
-    mut sof := st.sof;
-    mut sml := st.sml;
-    mut rep0 := st.rep0;
-    mut rep1 := st.rep1;
-    mut rep2 := st.rep2;
-    mut used := st.used;
-    mut out_len := st.out_len;
-    mut n := st.n;
-    last_fast := st.last_fast;
-    base_ptr := st.base_ptr;
-    ptr_floor := st.ptr_floor;
-    lit_ptr := st.lit_ptr;
-    lit_len := st.lit_len;
-    out_ptr := st.out_ptr;
-    out_limit := st.out_limit;
-    frame_start := st.frame_p.wrap_sub(out_ptr);
-    first0 := (st.upos.wrap_sub(1) >> 3).wrap_sub(7);
-    mut ptr := base_ptr.wrap_add(first0);
-    mut bc := (first0 << 3).wrap_add(64).wrap_sub(st.upos);
-    mut ran_one := false;
-
-    while (n < last_fast) && (ptr >= ptr_floor) {
+        // Inline general sequence (handles ll_eb > 0, ml_eb > 0, ml > 32, or near-buffer-end)
+        // without returning to compressed_block or saving/reloading SeqFastState.
         ell := unsafe { from_exposed<u64>(tbl_ptr.wrap_add(sll << 3)).read_unaligned() };
         eml := unsafe {
             from_exposed<u64>(tbl_ptr.wrap_add(4096).wrap_add(sml << 3)).read_unaligned()
         };
-        if ran_one && ((ell | eml) < 0x8000000000000000u64) {
-            break;
-        }
-        ran_one = true;
         eof := unsafe {
             from_exposed<u64>(tbl_ptr.wrap_add(8192).wrap_add(sof << 3)).read_unaligned()
         };
@@ -1952,97 +1950,92 @@ fn run_sequence_general(st: &mut SeqFastState, tbl_ptr: u64) {
             rep0 = offset;
         }
 
-        if used.wrap_add(ll) > lit_len {
-            st.out_len = out_len;
+        if ll > lit_end.wrap_sub(lit_p) {
             st.bad = true;
-            return;
+            break;
         }
-        next_out := out_len.wrap_add(ll).wrap_add(ml);
-        if next_out > out_limit {
-            st.out_len = out_len;
+        if ll.wrap_add(ml) > out_end.wrap_sub(out_p) {
             st.bad = true;
-            return;
+            break;
         }
-
-        {
-            dst := out_ptr.wrap_add(out_len);
-            src := lit_ptr.wrap_add(used);
-            lv := u8x16::load(z_ref16(st, src), 0);
-            lv.store(z_mut16(st, dst), 0);
-            if ll > 16 {
-                mut i: u64 = 16;
-                while i < ll {
-                    lv := u8x16::load(z_ref16(st, src.wrap_add(i)), 0);
-                    lv.store(z_mut16(st, dst.wrap_add(i)), 0);
-                    i = i.wrap_add(16);
-                }
-            }
-        }
-        used = used.wrap_add(ll);
-        out_len = out_len.wrap_add(ll);
-
-        have := out_len.wrap_sub(frame_start);
-        if offset.wrap_sub(1) >= have {
-            st.out_len = out_len;
-            st.bad = true;
-            return;
-        }
-        unsafe {
-            dst := out_ptr.wrap_add(out_len);
-            src := dst.wrap_sub(offset);
-            if offset >= 32 {
-                mut i: u64 = 0;
-                while i < ml {
-                    mv := u8x32::load(z_ref32(st, src.wrap_add(i)), 0);
-                    mv.store(z_mut32(st, dst.wrap_add(i)), 0);
-                    i = i.wrap_add(32);
-                }
-            } else if offset >= 16 {
-                mut i: u64 = 0;
-                while i < ml {
-                    lv := u8x16::load(z_ref16(st, src.wrap_add(i)), 0);
-                    lv.store(z_mut16(st, dst.wrap_add(i)), 0);
-                    i = i.wrap_add(16);
-                }
-            } else if offset >= 8 {
-                mut i: u64 = 0;
-                while i < ml {
-                    from_exposed<u64>(dst.wrap_add(i)).write_unaligned(
-                        from_exposed<u64>(src.wrap_add(i)).read_unaligned()
-                    );
-                    i = i.wrap_add(8);
-                }
-            } else if offset == 1 {
-                b := from_exposed<u8>(src).read();
-                v := u8x16::splat(b);
-                mut i: u64 = 0;
-                while i < ml {
-                    v.store(z_mut16(st, dst.wrap_add(i)), 0);
-                    i = i.wrap_add(16);
-                }
+        if ll > 0 {
+            if ll <= 16 {
+                lv := u8x16::load(z_ref16(st, lit_p), 0);
+                lv.store(z_mut16(st, out_p), 0);
             } else {
-                mut i: u64 = 0;
-                while i < ml {
-                    from_exposed<u8>(dst.wrap_add(i)).write(
-                        from_exposed<u8>(src.wrap_add(i)).read()
-                    );
-                    i = i.wrap_add(1);
+                mut ci: u64 = 0;
+                while ci < ll {
+                    lv := u8x16::load(z_ref16(st, lit_p.wrap_add(ci)), 0);
+                    lv.store(z_mut16(st, out_p.wrap_add(ci)), 0);
+                    ci = ci.wrap_add(16);
                 }
             }
+            lit_p = lit_p.wrap_add(ll);
+            out_p = out_p.wrap_add(ll);
         }
-        out_len = next_out;
-        n = n.wrap_add(1);
+        have := out_p.wrap_sub(frame_p);
+        if offset.wrap_sub(1) >= have {
+            st.bad = true;
+            break;
+        }
+        src := out_p.wrap_sub(offset);
+        if offset >= 32 {
+            mut ci: u64 = 0;
+            while ci < ml {
+                mv := u8x32::load(z_ref32(st, src.wrap_add(ci)), 0);
+                mv.store(z_mut32(st, out_p.wrap_add(ci)), 0);
+                ci = ci.wrap_add(32);
+            }
+        } else if offset >= 16 {
+            mut ci: u64 = 0;
+            while ci < ml {
+                lv := u8x16::load(z_ref16(st, src.wrap_add(ci)), 0);
+                lv.store(z_mut16(st, out_p.wrap_add(ci)), 0);
+                ci = ci.wrap_add(16);
+            }
+        } else if offset >= 8 {
+            mut ci: u64 = 0;
+            while ci < ml {
+                unsafe {
+                    from_exposed<u64>(out_p.wrap_add(ci)).write_unaligned(
+                        from_exposed<u64>(src.wrap_add(ci)).read_unaligned()
+                    );
+                }
+                ci = ci.wrap_add(8);
+            }
+        } else if offset == 1 {
+            b := unsafe { from_exposed<u8>(src).read() };
+            mv := u8x32::splat(b);
+            mut ci: u64 = 0;
+            while ci < ml {
+                mv.store(z_mut32(st, out_p.wrap_add(ci)), 0);
+                ci = ci.wrap_add(32);
+            }
+        } else {
+            mut ci: u64 = 0;
+            while ci < ml {
+                unsafe {
+                    from_exposed<u8>(out_p.wrap_add(ci)).write(
+                        from_exposed<u8>(src.wrap_add(ci)).read()
+                    );
+                }
+                ci = ci.wrap_add(1);
+            }
+        }
+        out_p = out_p.wrap_add(ml);
+        rem = rem.wrap_sub(1);
     }
+
     st.sll = sll;
     st.sof = sof;
     st.sml = sml;
     st.rep0 = rep0;
     st.rep1 = rep1;
     st.rep2 = rep2;
-    st.used = used;
-    st.out_len = out_len;
-    st.upos = (ptr.wrap_sub(base_ptr) << 3).wrap_add(64u64.wrap_sub(bc));
-    st.n = n;
+    st.used = lit_p.wrap_sub(lit_base);
+    st.out_len = out_p.wrap_sub(out_base);
+    st.upos = (ptr.wrap_sub(st.base_ptr) << 3).wrap_add(64u64.wrap_sub(bc));
+    st.n = st.last_fast.wrap_sub(rem);
 }
 
 fn compressed_block<a, b>(data: &a [u8], start: u64, end: u64, d: &b mut Dec) {
@@ -2164,27 +2157,7 @@ fn compressed_block<a, b>(data: &a [u8], start: u64, end: u64, d: &b mut Dec) {
             frame_p: out_ptr.wrap_add(frame_start),
             bad: false,
         };
-        while (fst.n < fst.last_fast) && (fst.upos >= 192) {
-            prev_n := fst.n;
-            if (lit_safe != 0)
-                && (out_safe != 0)
-                && (lit_ptr.wrap_add(fst.used) <= lit_safe)
-                && (out_ptr.wrap_add(fst.out_len) <= out_safe) {
-                run_sequences_fast(&mut fst, tbl_ptr);
-                if fst.bad {
-                    break;
-                }
-            }
-            if (fst.n < fst.last_fast) && (fst.upos >= 192) {
-                run_sequence_general(&mut fst, tbl_ptr);
-                if fst.bad {
-                    break;
-                }
-            }
-            if fst.n == prev_n {
-                break;
-            }
-        }
+        run_sequences_fast(&mut fst, tbl_ptr);
         sll = fst.sll;
         sof = fst.sof;
         sml = fst.sml;
