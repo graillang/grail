@@ -326,15 +326,50 @@ total := task_scope(|sc| -> u64 {
 });
 ```
 
-Stopping a server on a signal is designed around polling: the listener is a linear value owned by
-the scope body, so no other task can close it or wake a blocked `accept`. Give `accept` a short
-timeout (`listener.accept(50)`) and treat `io::Error::TimedOut` as "check the stop flag and retry";
-in-flight handlers run in their own spawned tasks and finish normally while the loop drains. Move the
-listener into the `task_scope` body and call `listener.close().ignore()` right after the accept loop
-breaks (before `task_scope` waits for in-flight handlers to finish), rather than deferring `close()`
-outside `task_scope` — otherwise the kernel keeps accepting new TCP connections into its backlog
-while handlers drain. A `task_scope` cancel would also cancel those handlers, which is why it is not
-the shutdown tool.
+The simplest way to stop a server on a signal is to poll: give `accept` a short timeout
+(`listener.accept(50)`) and treat `io::Error::TimedOut` as "check the stop flag and retry". In-flight
+handlers run in their own spawned tasks and finish normally while the loop drains. Move the listener
+into the `task_scope` body and call `listener.close().ignore()` right after the accept loop breaks,
+before `task_scope` waits for the handlers; otherwise the kernel keeps accepting new connections into
+its backlog while they drain.
+
+To stop at once instead, accept inside a nested `task_scope`. Cancelling that inner scope wakes the
+blocked `accept` without touching the handlers, which belong to the outer one. The inner task returns
+the connection through `join`, because a channel cannot carry a `$linear` value:
+
+```grail
+fn serve(srv: socket::Listener, stop: &chan::Channel<bool>) {
+    task_scope([move srv, copy stop] |handlers| {
+        mut open := true;
+        while open {
+            ready: chan::Channel<bool> = chan::bounded(1);
+            got := task_scope([&srv, copy stop, &ready, &mut open] |accepting| -> io::Error!socket::Stream {
+                t := accepting.spawn([&srv, &ready] || {
+                    r := srv.accept(0);
+                    ready.send(true).ignore();
+                    r
+                });
+                match chan::select2(&ready, stop, None) {
+                    Ok(.First(_)) => {},
+                    Ok(.Second(_)) => { open = false; accepting.cancel(); }
+                    Ok(.Closed) => { open = false; accepting.cancel(); }
+                    Err(_) => { open = false; accepting.cancel(); }
+                }
+                t.join()
+            });
+            match got {
+                Ok(s) => { handlers.spawn([move s] || { handle(s); }); }
+                Err(_) => {},
+            }
+        }
+        srv.close().ignore();
+    });
+}
+```
+
+`handle` is the program's own function, and `stop` is a channel the shutdown signal sends to. Either
+way, give handler reads a timeout: one idle client otherwise holds shutdown open until it disconnects.
+To enforce a deadline, cancel the outer scope when the grace period ends.
 
 What a spawned task may capture is narrower than a plain closure's captures: an owned value moved
 in (`[move value]`), or a **shared borrow the `task_scope` body itself holds** (`[&flag]` where the

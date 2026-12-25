@@ -10,6 +10,7 @@ is checked to agree.
 | `let x = 5;` | `x := 5;` | Immutable by default in both. |
 | `let mut t = 0;` | `mut t := 0;` | |
 | `let x: u32 = 5;` | `x: u32 = 5;` | |
+| `const N: u64 = 20;` | `const N: u64 = 20;` | The only way to name a value at module level; `N: u64 = 20;` works inside a function. |
 | `fn f(a: u64) -> u64 { a }` | `fn f(a: u64) -> u64 { a }` | The last expression of a block, without `;`, is its value; `return` exits early. |
 | `trait Shape { fn area(&self) -> u64; }` | `interface Shape { fn area(&self) -> u64; }` | Receivers are `&self`, `&mut self`, `&a self` or `self`. May include `const` items and `$no_*` method promises. |
 | `fn evens() -> impl Iterator<Item = u64>` | `fn evens() -> some iter::Iterator<Item = u64>` | Return position of functions and methods only; single concrete type, zero boxing, caller sees only declared bounds. |

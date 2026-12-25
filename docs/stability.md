@@ -106,6 +106,8 @@ The following are **not** compatibility guarantees in `1.0` and may change in an
   internal to a single compiler version. Packages are distributed as source and built with one
   pinned toolchain (see [docs/toolchains.md](toolchains.md)). Cross-binary boundaries use versioned
   C exports (`pub extern "C" as "name_v1"`).
+- **Built-in container layout:** The size, alignment and layout of `string`, `[]T`, `Box<T>` and maps,
+  and of any non-`$c` struct that holds them, can change in any release.
 - **Task and thread interleaving order:** Portable programs rely on structured join/scope/sync
   contracts, never on scheduler interleaving order. Use `grail test --schedule SEED` for
   deterministic task tests or `$deterministic` with `pool` data-parallel operations.

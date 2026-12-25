@@ -314,6 +314,14 @@ def _fix_app_quirks(out):
     out = out.replace("c.args.push(toks[k].clone());", "c.args.push(toks[k].to_vec());")
     out = out.replace("out.push(part.clone());", "out.push(part.to_vec());")
     out = _re.sub(r"((?:time::|clk\\.|clock\\.)sleep_ms\\([^()]*\\))\\.ignore\\(\\)", r"\\1", out)
+    out = _re.sub(r"\\bsleep_ms(\\([^()]*\\) \\?\\?)", r"sleep_cancellable_ms\\1", out)
+    out = out.replace("_ := self.store.upsert_device(&device_record(&self.devices[di], &self.keys.root_pub));", "self.store.upsert_device(&device_record(&self.devices[di], &self.keys.root_pub)).ignore();")
+    # Ord requires Eq: give each hand-written order the equality it implies.
+    eqs = [t for t in _re.findall(r"(?m)^impl order::Ord for (\\w+) \\{", out) if not _re.search(r"Eq for " + t + r"\\b", out)]
+    for t in eqs:
+        out = out.rstrip("\\n") + "\\n\\nimpl ops::Eq for " + t + " {\\n    fn eq(&self, other: &Self) -> bool { !order::less(self, other) && !order::less(other, self) }\\n}\\n"
+    if eqs and not _re.search(r"(?m)^use ops;", out):
+        out = _re.sub(r"(?m)^use order;", "use order;\\nuse ops;", out, count=1)
     out = out.replace("drop($no_block)>", "drop($no_block $no_suspend)>")
     out = out.replace("m: abundance_abgeo::Mesh => {", "Ok(m) => {")
     out = out.replace("e: abundance_abgeo::Error => {", "Err(e) => {")
@@ -488,6 +496,7 @@ function parseAbundanceInputs() {
 }
 
 function formatFailure(text) {
+  text = text.split('\n').filter(l => !l.startsWith('grail: fn-cache:')).join('\n');
   const lines = text.split('\n');
   const picked = [];
   let errs = 0;

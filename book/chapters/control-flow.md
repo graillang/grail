@@ -46,7 +46,9 @@ with the help to end it with `;`.
 `a..=b` includes `b`. Both are counted loops, not an iterator protocol, over any integer type: with
 `n: i64`, `for i in 0..n` counts in `i64` (a literal end takes the other end's type), and a negative
 count runs no iterations. `while` repeats while its condition is `bool`.
-`break` and `continue` apply to the innermost loop.
+`loop { ... }` repeats until a `break` or `return`, and `break value;` makes the loop an expression with
+that value. Write `loop` rather than `while true`: a function whose body ends in a `loop` without a
+`break` needs no value after it. `break` and `continue` apply to the innermost loop.
 
 {{example:loops}}
 

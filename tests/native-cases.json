@@ -24635,7 +24635,7 @@
     "source": "fn f(a: u64) -> u64 {\n    a + 1;\n}\nfn main() { println(f\"{f(1)}\"); }\n",
     "reject": true,
     "diagnostic": [
-      "function may fall through without a value: it returns `u64`",
+      "function `f` may fall through without a value: it returns `u64`",
       "remove this `;`: a block's last expression, written without `;`, is its value"
     ]
   },
@@ -24644,7 +24644,7 @@
     "source": "fn f(a: u64) -> u64 {\n    println(f\"{a}\");\n}\nfn main() { println(f\"{f(1)}\"); }\n",
     "reject": true,
     "diagnostic": [
-      "function may fall through without a value: it returns `u64`",
+      "function `f` may fall through without a value: it returns `u64`",
       "end the body with its value (an expression without `;`), or `return` one"
     ]
   },
@@ -34510,5 +34510,204 @@
     "note": "Tasks started while 4,096 others were alive ran on unguarded 16 KiB stacks, so a deeper one overwrote its neighbour.",
     "source": "use time;\nfn work(id: u64) -> u64 {\n    time::sleep_ms(300);\n    mut first := 0;\n    if id % 16 == 0 {\n        mut v := []u64();\n        for i in 1000 { v.push((i * 7919) % 1000); }\n        v.sort();\n        first = v[0] + 1;\n    }\n    time::sleep_ms(300);\n    first\n}\nfn main() {\n    total := task_scope(|sc| -> u64 {\n        mut jobs := []Task<u64>();\n        for i in 6000 { jobs.push(sc.spawn([copy i] || work(i))); }\n        mut sum := 0;\n        while Some(job) := jobs.pop() { sum += job.join(); }\n        sum\n    });\n    println(f\"sorted {total} vectors\");\n}\n",
     "stdout": "sorted 375 vectors\n"
+  },
+  {
+    "name": "t12-missing-result-names-function-and-loop",
+    "source": "fn f(n: u64) -> u64 {\n    mut i := 0;\n    while true {\n        if i * i >= n { return i; }\n        i += 1;\n    }\n}\n\nfn main() { println(f\"{f(10)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "function `f` may fall through",
+      "7:1",
+      "write `loop { .. }` instead of `while true"
+    ]
+  },
+  {
+    "name": "t12-module-constant-needs-const",
+    "source": "POLL_MS: u64 = 20;\nfn main() { println(f\"{POLL_MS}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "expected `fn`, found `POLL_MS`",
+      "const NAME: T = value;"
+    ]
+  },
+  {
+    "name": "backedge-attack-push-then-field-tuple",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "struct It<a> { stack: [](&a u64, u64) }\nfn f(v: &mut []u64) -> u64 {\n    mut it := It { stack: [] };\n    for i in 200 { v.push(i); it.stack.push((&v[0], i)); }\n    it.stack[0].0.*\n}\nfn main() { mut v := []u64[7]; println(f\"{f(&mut v)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*v` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-push-then-hold",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "fn f(v: &mut []u64) -> u64 {\n    mut hold := []&u64();\n    for i in 200 { v.push(i); hold.push(&v[0]); }\n    hold[0].*\n}\nfn main() { mut v := []u64[7]; println(f\"{f(&mut v)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*v` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-push-then-tuple",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "fn f(v: &mut []u64) -> u64 {\n    mut hold := [](&u64, u64)();\n    for i in 200 { v.push(i); hold.push((&v[0], i)); }\n    hold[0].0.*\n}\nfn main() { mut v := []u64[7]; println(f\"{f(&mut v)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*v` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-box-param",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "struct N { v: []u64 }\nfn f(b: &mut Box<N>) -> u64 { mut hold := [](&u64, u64)(); for i in 200 { b.v.push(i); hold.push((&b.v[0], i)); } hold[0].0.* }\nfn main() { mut b := Box::new(N { v: []u64[7] }); println(f\"{f(&mut b)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*b` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-closure-capture",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "fn main() { mut v := []u64[7];\n    mut g := [&mut v] || -> u64 { mut hold := [](&u64, u64)(); for i in 200 { v.push(i); hold.push((&v[0], i)); } hold[0].0.* };\n    println(f\"{g()}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-closure-param",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "fn main() { mut v := []u64[7];\n    g := |w: &mut []u64| -> u64 { mut hold := [](&u64, u64)(); for i in 200 { w.push(i); hold.push((&w[0], i)); } hold[0].0.* };\n    println(f\"{g(&mut v)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*w` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-enum-overwrite",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "enum E { A([]u64), B }\nfn f(e: &mut E) -> u64 { mut hold := [](&u64, u64)(); for i in 50 { e.* = E::A([]u64[i]); match e { .A(w) => hold.push((&w[0], i)), .B => {} } } hold[0].0.* }\nfn main() { mut e := E::B; println(f\"{f(&mut e)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*e` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-field-store-escape",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "struct It<a> { stack: [](&a u64, u64) }\nimpl<a> It<a> { fn f(&mut self, v: &a mut []u64) { for i in 200 { v.push(i); self.stack.push((&v[0], i)); } } }\nfn main() { mut v := []u64[7]; mut it := It { stack: [] }; it.f(&mut v); println(f\"{it.stack[0].0.*}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*v` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-local-dies",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "struct It<a> { stack: [](&a u64, u64) }\nimpl<a> It<a> { fn f(&mut self) { for i in 3 { x := i; self.stack.push((&x, i)); } } }\nfn main() { mut it := It { stack: [] }; it.f(); println(f\"{it.stack[0].0.*}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "captured writeback violates invariant lifetime"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-match-binding",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "enum E { A([]u64), B }\nfn f(e: &mut E) -> u64 { match e { .A(w) => { mut hold := [](&u64, u64)(); for i in 200 { w.push(i); hold.push((&w[0], i)); } hold[0].0.* }, .B => 0 } }\nfn main() { mut e := E::A([]u64[7]); println(f\"{f(&mut e)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*w` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-move-capture",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "fn main() { v := []u64[7];\n    mut g := [move v] || -> u64 { mut hold := [](&u64, u64)(); for i in 200 { v.push(i); hold.push((&v[0], i)); } hold[0].0.* };\n    println(f\"{g()}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-owned-param",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "fn f(mut v: []u64) -> u64 { mut hold := [](&u64, u64)(); for i in 200 { v.push(i); hold.push((&v[0], i)); } hold[0].0.* }\nfn main() { println(f\"{f([]u64[7])}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `v` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-reborrow-local",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "fn f(v: &mut []u64) -> u64 { mut hold := [](&u64, u64)(); w := &mut v.*; for i in 200 { w.push(i); hold.push((&w[0], i)); } hold[0].0.* }\nfn main() { mut v := []u64[7]; println(f\"{f(&mut v)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*w` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-returned-ref",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "fn first(v: &mut []u64) -> &u64 { &v[0] }\nfn f(v: &mut []u64) -> u64 { mut hold := [](&u64, u64)(); for i in 200 { v.push(i); hold.push((first(v), i)); } hold[0].0.* }\nfn main() { mut v := []u64[7]; println(f\"{f(&mut v)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*v` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-self-alias",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "struct It<a> { stack: [](&a u64, u64), own: []u64 }\nimpl<a> It<a> { fn f(&a mut self) { for i in 200 { self.own.push(i); self.stack.push((&self.own[0], i)); } } }\nfn main() { mut it := It { stack: [], own: []u64[7] }; it.f(); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*self` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-stack-clear-while-viewed",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "struct It<a> { stack: [](&a u64, u64) }\nimpl<a> It<a> { fn f(&mut self, r: &a u64) -> u64 {\n    mut views := [](&(&a u64, u64), u64)();\n    for i in 200 { self.stack.push((r, i)); views.push((&self.stack[0], i)); } views[0].0.1 } }\nfn main() { x := 1u64; mut it := It { stack: [] }; println(f\"{it.f(&x)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*self` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-struct-holds-mut",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "struct W<a> { r: &a mut []u64 }\nfn f<a>(w: &mut W<a>) -> u64 { mut hold := [](&u64, u64)(); for i in 200 { w.r.push(i); hold.push((&w.r[0], i)); } hold[0].0.* }\nfn main() { mut v := []u64[7]; mut w := W { r: &mut v }; println(f\"{f(&mut w)}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow of `*w` made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-struct-owned-holds-mut",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "struct W<a> { r: &a mut []u64 }\nfn f<a>(w: W<a>) -> u64 { mut hold := [](&u64, u64)(); for i in 200 { w.r.push(i); hold.push((&w.r[0], i)); } hold[0].0.* }\nfn main() { mut v := []u64[7]; println(f\"{f(W { r: &mut v })}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "loop backedge consumes entry storage: a borrow made in the loop is still held when it repeats, and the next iteration would conflict with it"
+    ]
+  },
+  {
+    "name": "backedge-attack-r2-wrong-lifetime",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "struct It<a> { stack: [](&a u64, u64) }\nimpl<a> It<a> { fn f(&mut self, r: &u64) { for i in 3 { self.stack.push((r, i)); } } }\nfn main() { mut it := It { stack: [] }; { x := 5u64; it.f(&x); } println(f\"{it.stack[0].0.*}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "captured writeback violates invariant lifetime"
+    ]
+  },
+  {
+    "name": "backedge-attack-r3-caller-mutates-after",
+    "note": "Must stay refused: shared pushes across a loop backedge (lv_backedge_ok).",
+    "source": "struct It<a> { stack: [](&a u64, u64) }\nimpl<a> It<a> { fn f(&mut self, v: &a [u64]) { for i in 3 { self.stack.push((&v[0], i)); } } }\nfn main() { mut v := []u64[5]; mut it := It { stack: [] }; it.f(&v[..]); v.push(1); println(f\"{it.stack[0].0.*}\"); }",
+    "reject": true,
+    "diagnostic": [
+      "mutation conflicts with live borrow"
+    ]
   }
 ]
