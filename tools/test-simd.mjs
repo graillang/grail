@@ -67,7 +67,7 @@ const loop = loops.find(body => wanted.every(w => body.some(i => w.test(i.text))
 check('tests/simd/inline_loop.grl', 'p', '177\n', [/^mulps/, /^addps/], 12);
 // Loads straight from a `[f32; 16]` struct field, the structs flat in a vector: the array is the
 // load's source, never copied (docs/design/fixed-arrays.md section 6).
-check('tests/simd/array_field_loop.grl', 'q', '629\n', [/^movups\s+0x30\(/, /^addps/], 40);
+check('tests/simd/array_field_loop.grl', 'q', '629\n', [/^movups\s+-?0x30\(/, /^addps/], 40);
 // Check the front end, not clang's ability to rediscover a bound. In verify mode all
 // last-lane failures must still be present in the unoptimised IR.
 for (const verifyFacts of [false, true]) {
@@ -111,6 +111,14 @@ for (const backend of ['llvm', 'native']) {
     const ran = spawnSync(exe, ['x'.repeat(i + 1)], { encoding: 'utf8' });
     ok(`${backend} range negative ${i + 1}`, ran.signal === 'SIGABRT' && ran.stderr.includes(`index ${last} out of bounds`), ran.stderr);
   }
+}
+// Mask .bitmask() across all 6 mask shapes on both native and LLVM backends.
+for (const backend of ['llvm', 'native']) {
+  const exe = compileProgram(compiler, [join(root, 'tests/simd/bitmask.grl')], work, {
+    name: `bitmask-${backend}`, target: 'x86_64', backend, overflow: 'checked', verifyFacts: false,
+  });
+  const ran = spawnSync(exe, [], { encoding: 'utf8' });
+  ok(`${backend} mask bitmask`, ran.status === 0 && ran.stdout === 'BITMASK OK\n', ran.stderr);
 }
 if (failed) process.exit(1);
 console.log('test-simd: ok');

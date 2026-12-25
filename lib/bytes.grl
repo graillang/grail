@@ -1,10 +1,11 @@
 module bytes;
 
-// Byte search over byte text, eight bytes per step, and the LZ77 match copy.
+// Byte search over byte text, thirty-two bytes per step (4x8B SWAR), unaligned byte-order
+// loads/stores, and the LZ77 match copy.
 //
 // A line scanner - the optimiser's, the site table's, the assembler's reader - spends most of its
-// time finding the next newline. One checked index per byte is several instructions a byte; here a
-// word of eight bytes is read at once and tested for the byte with the has-zero-byte identity:
+// time finding the next newline. One checked index per byte is several instructions a byte; here
+// words of eight bytes are read at once and tested for the byte with the has-zero-byte identity:
 // with `w` the word XOR the byte repeated eight times, `(w - 0x01..01) & !w & 0x80..80` is non-zero
 // exactly when some byte of `w` is zero, and the lowest flagged byte is the first match. The tail
 // shorter than a word is the text's last word, read again and shifted. Unaligned word reads are
@@ -17,20 +18,58 @@ const ALL: u64 = 18446744073709551615;
 
 // The index of the lowest byte whose high bit is set in `found` (which has one set).
 fn lowest_byte(found: u64) -> u64 {
-    mut low := found & found.wrap_mul(ALL);
-    mut k := 0;
-    if 4294967296 <= low {
-        k = 4;
-        low = low >> 32;
+    found.trailing_zeros().u64() >> 3
+}
+
+fn block32_ptr<a>(_anchor: &a [u8], addr: u64) -> &a [32]u8 {
+    unsafe {
+        from_exposed<[32]u8>(addr).as_ref()
     }
-    if 65536 <= low {
-        k += 2;
-        low = low >> 16;
+}
+
+// Leaf 64-byte unrolled SIMD scan for `b` in `s[start..n]`: returns the 32-byte window containing
+// the first match, or the start of the remaining `< 32`-byte tail when no match precedes it.
+fn scan_byte64(s: &[u8], data: u64, start: u64, n: u64, b: u8) -> u64 {
+    vpat := u8x32::splat(b);
+    mut i := start;
+    while i.wrap_add(64) <= n {
+        a0 := data.wrap_add(i);
+        m0 := u8x32::load(block32_ptr(s, a0), 0).eq(vpat);
+        m1 := u8x32::load(block32_ptr(s, a0.wrap_add(32)), 0).eq(vpat);
+        if (m0 | m1).any() {
+            if m0.any() {
+                return i;
+            }
+            return i.wrap_add(32);
+        }
+        i = i.wrap_add(64);
     }
-    if 256 <= low {
-        k += 1;
+    if i.wrap_add(32) <= n {
+        if u8x32::load(block32_ptr(s, data.wrap_add(i)), 0).eq(vpat).any() {
+            return i;
+        }
+        i = i.wrap_add(32);
     }
-    k
+    i
+}
+
+fn bswap16(v: u16) -> u16 {
+    (v >> 8) | (v << 8)
+}
+
+fn bswap32(v: u32) -> u32 {
+    ((v & 0x0000_00FF) << 24) | ((v & 0x0000_FF00) << 8) | ((v >> 8) & 0x0000_FF00) | (v >> 24)
+}
+
+fn bswap64(v: u64) -> u64 {
+    ((v & 0x0000_0000_0000_00FF) << 56)
+        | ((v & 0x0000_0000_0000_FF00) << 40)
+        | ((v & 0x0000_0000_00FF_0000) << 24)
+        | ((v & 0x0000_0000_FF00_0000) << 8)
+        | ((v >> 8) & 0x0000_0000_FF00_0000)
+        | ((v >> 24) & 0x0000_0000_00FF_0000)
+        | ((v >> 40) & 0x0000_0000_0000_FF00)
+        | (v >> 56)
 }
 
 // Legacy alias for `s.data_addr()`; the method is the postfix spelling. The address of the first
@@ -54,31 +93,35 @@ impl [u8] {
                 if self[i] == b {
                     return Some(i);
                 }
-                i += 1;
+                i = i.wrap_add(1);
             }
             return None;
         }
         unsafe {
             data := self.data_addr();
-            pattern := b.u64() * ONES;
+            pattern := b.u64().wrap_mul(ONES);
             mut i := from;
-            while i + 8 <= n {
-                w := from_exposed<u64>(data + i).read_unaligned() ^ pattern;
+            if i.wrap_add(32) <= n {
+                i = scan_byte64(self, data, i, n, b);
+            }
+            while i.wrap_add(8) <= n {
+                w := from_exposed<u64>(data.wrap_add(i)).read_unaligned() ^ pattern;
                 found := w.wrap_add(NEG_ONES) & (w ^ ALL) & HIGHS;
                 if found != 0 {
-                    return Some(i + lowest_byte(found));
+                    return Some(i.wrap_add(lowest_byte(found)));
                 }
-                i += 8;
+                i = i.wrap_add(8);
             }
             if i < n {
                 // The last eight bytes, shifted so the first unread one is the low byte; the bytes
                 // shifted in are not the text's and are masked off (a false hit carries only upward,
                 // so the lowest true one is exact).
-                shift := (i - (n - 8)) * 8;
-                w := (from_exposed<u64>(data + n - 8).read_unaligned() >> shift) ^ pattern;
+                shift := (i.wrap_sub(n.wrap_sub(8))) << 3;
+                w := (from_exposed<u64>(data.wrap_add(n.wrap_sub(8))).read_unaligned() >> shift)
+                    ^ pattern;
                 found := w.wrap_add(NEG_ONES) & (w ^ ALL) & (HIGHS >> shift);
                 if found != 0 {
-                    return Some(i + lowest_byte(found));
+                    return Some(i.wrap_add(lowest_byte(found)));
                 }
             }
             return None;
@@ -89,65 +132,70 @@ impl [u8] {
     // most file formats), `be` big-endian (network protocols). `load_` reads and `store_` writes;
     // every byte must be inside the slice, and `at` needs no alignment.
     pub fn load_u16_le(&self, at: u64) -> u16 requires (2 <= self.len()) && (at <= self.len() - 2) {
-        self[at].u16() | (self[at + 1].u16() << 8)
+        unsafe {
+            return from_exposed<u16>(self.data_addr().wrap_add(at)).read_unaligned();
+        }
     }
     pub fn load_u16_be(&self, at: u64) -> u16 requires (2 <= self.len()) && (at <= self.len() - 2) {
-        (self[at].u16() << 8) | self[at + 1].u16()
+        unsafe {
+            return bswap16(from_exposed<u16>(self.data_addr().wrap_add(at)).read_unaligned());
+        }
     }
-    pub fn store_u16_le(&mut self, at: u64, value: u16) requires (2 <= self.len()) && (at <= self.len() - 2) {
-        self[at] = value.wrap_u8();
-        self[at + 1] = (value >> 8).wrap_u8();
+    pub fn store_u16_le(&mut self, at: u64, value: u16) requires (2 <= self.len())
+        && (at <= self.len() - 2) {
+        unsafe {
+            from_exposed<u16>(self.data_addr().wrap_add(at)).write_unaligned(value);
+        }
     }
-    pub fn store_u16_be(&mut self, at: u64, value: u16) requires (2 <= self.len()) && (at <= self.len() - 2) {
-        self[at] = (value >> 8).wrap_u8();
-        self[at + 1] = value.wrap_u8();
+    pub fn store_u16_be(&mut self, at: u64, value: u16) requires (2 <= self.len())
+        && (at <= self.len() - 2) {
+        unsafe {
+            from_exposed<u16>(self.data_addr().wrap_add(at)).write_unaligned(bswap16(value));
+        }
     }
     pub fn load_u32_le(&self, at: u64) -> u32 requires (4 <= self.len()) && (at <= self.len() - 4) {
-        self[at].u32() | (self[at + 1].u32() << 8) | (self[at + 2].u32() << 16) | (self[at + 3].u32() << 24)
+        unsafe {
+            return from_exposed<u32>(self.data_addr().wrap_add(at)).read_unaligned();
+        }
     }
     pub fn load_u32_be(&self, at: u64) -> u32 requires (4 <= self.len()) && (at <= self.len() - 4) {
-        (self[at].u32() << 24) | (self[at + 1].u32() << 16) | (self[at + 2].u32() << 8) | self[at + 3].u32()
+        unsafe {
+            return bswap32(from_exposed<u32>(self.data_addr().wrap_add(at)).read_unaligned());
+        }
     }
-    pub fn store_u32_le(&mut self, at: u64, value: u32) requires (4 <= self.len()) && (at <= self.len() - 4) {
-        self[at] = value.wrap_u8();
-        self[at + 1] = (value >> 8).wrap_u8();
-        self[at + 2] = (value >> 16).wrap_u8();
-        self[at + 3] = (value >> 24).wrap_u8();
+    pub fn store_u32_le(&mut self, at: u64, value: u32) requires (4 <= self.len())
+        && (at <= self.len() - 4) {
+        unsafe {
+            from_exposed<u32>(self.data_addr().wrap_add(at)).write_unaligned(value);
+        }
     }
-    pub fn store_u32_be(&mut self, at: u64, value: u32) requires (4 <= self.len()) && (at <= self.len() - 4) {
-        self[at] = (value >> 24).wrap_u8();
-        self[at + 1] = (value >> 16).wrap_u8();
-        self[at + 2] = (value >> 8).wrap_u8();
-        self[at + 3] = value.wrap_u8();
+    pub fn store_u32_be(&mut self, at: u64, value: u32) requires (4 <= self.len())
+        && (at <= self.len() - 4) {
+        unsafe {
+            from_exposed<u32>(self.data_addr().wrap_add(at)).write_unaligned(bswap32(value));
+        }
     }
     pub fn load_u64_le(&self, at: u64) -> u64 requires (8 <= self.len()) && (at <= self.len() - 8) {
         unsafe {
-            data := self.data_addr();
-            return from_exposed<u64>(data + at).read_unaligned();
+            return from_exposed<u64>(self.data_addr().wrap_add(at)).read_unaligned();
         }
     }
     pub fn load_u64_be(&self, at: u64) -> u64 requires (8 <= self.len()) && (at <= self.len() - 8) {
-        (self[at].u64() << 56) | (self[at + 1].u64() << 48) | (self[at + 2].u64() << 40) | (self[at + 3].u64() << 32) | (self[at + 4].u64() << 24) | (self[at + 5].u64() << 16) | (self[at + 6].u64() << 8) | self[at + 7].u64()
+        unsafe {
+            return bswap64(from_exposed<u64>(self.data_addr().wrap_add(at)).read_unaligned());
+        }
     }
-    pub fn store_u64_le(&mut self, at: u64, value: u64) requires (8 <= self.len()) && (at <= self.len() - 8) {
-        self[at] = value.wrap_u8();
-        self[at + 1] = (value >> 8).wrap_u8();
-        self[at + 2] = (value >> 16).wrap_u8();
-        self[at + 3] = (value >> 24).wrap_u8();
-        self[at + 4] = (value >> 32).wrap_u8();
-        self[at + 5] = (value >> 40).wrap_u8();
-        self[at + 6] = (value >> 48).wrap_u8();
-        self[at + 7] = (value >> 56).wrap_u8();
+    pub fn store_u64_le(&mut self, at: u64, value: u64) requires (8 <= self.len())
+        && (at <= self.len() - 8) {
+        unsafe {
+            from_exposed<u64>(self.data_addr().wrap_add(at)).write_unaligned(value);
+        }
     }
-    pub fn store_u64_be(&mut self, at: u64, value: u64) requires (8 <= self.len()) && (at <= self.len() - 8) {
-        self[at] = (value >> 56).wrap_u8();
-        self[at + 1] = (value >> 48).wrap_u8();
-        self[at + 2] = (value >> 40).wrap_u8();
-        self[at + 3] = (value >> 32).wrap_u8();
-        self[at + 4] = (value >> 24).wrap_u8();
-        self[at + 5] = (value >> 16).wrap_u8();
-        self[at + 6] = (value >> 8).wrap_u8();
-        self[at + 7] = value.wrap_u8();
+    pub fn store_u64_be(&mut self, at: u64, value: u64) requires (8 <= self.len())
+        && (at <= self.len() - 8) {
+        unsafe {
+            from_exposed<u64>(self.data_addr().wrap_add(at)).write_unaligned(bswap64(value));
+        }
     }
 
     pub fn data_addr(&self) -> u64 {
@@ -166,7 +214,8 @@ impl []u8 {
     // Appends `length` bytes to the vector, copied from `distance` bytes back from its end: the match copy of
     // LZ77 decoders (inflate, zstd). The copy may overlap what it writes, as those formats require
     // (`distance` 1 repeats the last byte). Eight bytes at a time when the source runs at least a word
-    // behind the destination, so every word it reads is already written; byte by byte otherwise.
+    // behind the destination, with repeated-word fills for small periods (1, 2, 4) and period-doubling
+    // for 3/5/6/7.
     // False, appending nothing, when `distance` is 0 or reaches before the start of the vector.
     pub fn copy_back(&mut self, distance: u64, length: u64) -> bool {
         n := self.len();
@@ -181,25 +230,64 @@ impl []u8 {
         unsafe {
             header := (&self).ptr().cast(u64).read();
             if from_exposed<u64>(header + 16).read() < need {
-                pad := []u8[0; need - n];
-                self.append(pad);
-                self.truncate(n);
+                self.reserve(length + 8);
             }
             data := from_exposed<u64>(header).read();
-            dst := data + n;
-            src := dst - distance;
+            dst := data.wrap_add(n);
+            src := dst.wrap_sub(distance);
             if distance >= 8 {
                 mut i: u64 = 0;
                 while i < length {
-                    from_exposed<u64>(dst + i).write_unaligned(from_exposed<u64>(src + i).read_unaligned());
-                    i += 8;
+                    from_exposed<u64>(dst.wrap_add(i)).write_unaligned(
+                        from_exposed<u64>(src.wrap_add(i)).read_unaligned()
+                    );
+                    i = i.wrap_add(8);
+                }
+            } else if distance == 1 {
+                pat := from_exposed<u8>(src).read().u64().wrap_mul(ONES);
+                mut i: u64 = 0;
+                while i < length {
+                    from_exposed<u64>(dst.wrap_add(i)).write_unaligned(pat);
+                    i = i.wrap_add(8);
+                }
+            } else if distance == 2 {
+                pat := from_exposed<u16>(src)
+                    .read_unaligned()
+                    .u64()
+                    .wrap_mul(0x0001_0001_0001_0001);
+                mut i: u64 = 0;
+                while i < length {
+                    from_exposed<u64>(dst.wrap_add(i)).write_unaligned(pat);
+                    i = i.wrap_add(8);
+                }
+            } else if distance == 4 {
+                w4 := from_exposed<u32>(src).read_unaligned().u64();
+                pat := w4 | (w4 << 32);
+                mut i: u64 = 0;
+                while i < length {
+                    from_exposed<u64>(dst.wrap_add(i)).write_unaligned(pat);
+                    i = i.wrap_add(8);
                 }
             } else {
-                for i in length {
-                    from_exposed<u8>(dst + i).write(from_exposed<u8>(src + i).read());
+                // distance in {3, 5, 6, 7}: prime a period `p` (multiple of distance, >= 8), then
+                // copy 8 bytes at a time from `p` bytes back without write-over-read hazards.
+                period := if distance == 3 { 9u64 } else { distance << 1 };
+                prime := if length < period { length } else { period };
+                mut i: u64 = 0;
+                while i < prime {
+                    from_exposed<u8>(dst.wrap_add(i)).write(
+                        from_exposed<u8>(src.wrap_add(i)).read()
+                    );
+                    i = i.wrap_add(1);
+                }
+                while i < length {
+                    from_exposed<u64>(dst.wrap_add(i)).write_unaligned(
+                        from_exposed<u64>(dst.wrap_add(i.wrap_sub(period))).read_unaligned()
+                    );
+                    i = i.wrap_add(8);
                 }
             }
-            from_exposed<u64>(header + 8).write(n + length);
+            from_exposed<u64>(header + 8).write(n.wrap_add(length));
         }
         true
     }

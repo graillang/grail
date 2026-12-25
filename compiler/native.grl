@@ -5922,6 +5922,8 @@ fn drop_slot_typed(c: &mut C, slot: u64, ty: u64) {
                 dsym := drop_in_place_ref(&mut c, ty);
                 mir_bridge::emit_drop_call(&mut c.mb, slot, dsym, 0);
             }
+        } else if is_leaf_seq_drop(&mut c, ty) {
+            mir_bridge::emit_drop_call(&mut c.mb, slot, copy_bytes("rt_drop_seq"), 0);
         } else {
             dsym := drop_ref_name(&mut c, ty);
             mir_bridge::emit_drop_call(&mut c.mb, slot, dsym, 0);
@@ -7049,7 +7051,8 @@ fn signature_fact(c: &mut C, declared: u64) {
         }
         if (i < 6) && (i < c.locals.len()) {
             pty := c.locals[i].ty;
-            if ty_kind(&mut c, pty) == 7 {
+            pk := ty_kind(&mut c, pty);
+            if (pk == 7) || (pk == 5) || (pk == 27) {
                 refs = refs | (1 << i);
                 if ty_mode(&mut c, pty) == 1 {
                     refs = refs | (1 << (i + 6));
@@ -7415,9 +7418,9 @@ fn int_cast(c: &mut C, v: u64, from: u64, to: u64, proved: bool) -> u64 {
     on(&mut c, to);
     o(&mut c, ",%rdx\n");
     if proved {
-        call_accounted_out(&mut c, "rt_int_cast"); // verification only
+        call_accounted_out(&mut c, "rt_int_cast_fail"); // verification only
     } else {
-        call_out(&mut c, "rt_int_cast");
+        call_out(&mut c, "rt_int_cast_fail");
     }
     // Do NOT emit mark_label into MIR for the internal cast label (emit_checked_int_cast creates its own ok_bb/fail_bb).
     lname(&mut c, ok);
@@ -11941,6 +11944,37 @@ fn drop_target_out(c: &mut C, ty: u64, sym: &[u8]) {
         call_out(&mut c, sym);
     }
 }
+// True when dropping `ty` only calls `rt_drop_seq` (a heap sequence/string/bytes with no user
+// `Drop` hook and trivial elements), so direct drop sites can call `rt_drop_seq` directly instead
+// of going through unlifted `.D`/`.S` worklist wrappers.
+fn is_leaf_seq_drop(c: &mut C, ty: u64) -> bool {
+    if !concrete_type(&mut c, ty) || framed(&mut c, ty) {
+        return false;
+    }
+    if drop_hook_symbol(&mut c, ty).len() != 0 {
+        return false;
+    }
+    base := base_type(&mut c, closure_record(&mut c, ty));
+    if (base != ty) && (drop_hook_symbol(&mut c, base).len() != 0) {
+        return false;
+    }
+    kind := ty_kind(&mut c, base);
+    if (kind == 3) || (kind == 4) {
+        return true;
+    }
+    if kind == 6 {
+        arg := ty_arg(&mut c, base);
+        fw := flat_bytes(&mut c, arg);
+        if (fw != 0) && frame_drops(&mut c, arg) {
+            return false;
+        }
+        if needs_drop(&mut c, arg) && (fw == 0) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
 // A call to a type's drop helper: the `Drop` reached through the compiler's glue is a real edge.
 fn drop_call_out(c: &mut C, ty: u64) {
     // A framed record's words belong to a frame or to the place that holds them: nothing to free.
@@ -11954,12 +11988,19 @@ fn drop_call_out(c: &mut C, ty: u64) {
         drop_target_out(&mut c, ty, drop_in_place_ref(&mut c, ty));
         return;
     }
+    if is_leaf_seq_drop(&mut c, ty) {
+        drop_target_out(&mut c, ty, "rt_drop_seq");
+        return;
+    }
     name := drop_ref_name(&mut c, ty);
     drop_target_out(&mut c, ty, name);
     return;
 }
 fn drop_call_check(c: &mut C, ty: u64) {
     if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
+        return;
+    }
+    if is_leaf_seq_drop(&mut c, ty) {
         return;
     }
     mut target := closure_record(&mut c, ty);
@@ -12345,6 +12386,8 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
                 if frame_drops(&mut c, elem) {
                     edsym = drop_in_place_ref(&mut c, elem);
                 }
+            } else if is_leaf_seq_drop(&mut c, elem) {
+                edsym = copy_bytes("rt_drop_seq");
             } else if needs_drop(&mut c, elem) {
                 edsym = drop_ref_name(&mut c, elem);
             }
@@ -12400,6 +12443,8 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
                 if frame_drops(&mut c, ty) {
                     dsym = drop_in_place_ref(&mut c, ty);
                 }
+            } else if is_leaf_seq_drop(&mut c, ty) {
+                dsym = copy_bytes("rt_drop_seq");
             } else {
                 dsym = drop_ref_name(&mut c, ty);
             }
@@ -22276,6 +22321,103 @@ fn pv_bind_bounds(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
     }
     mut facts := []Atom();
     pv_ir_read(&mut c, &mut facts);
+    // `x := if cond { e1 } else { e2 }` where cond/e1/e2 are pure and both arms share an upper bound `y`.
+    if is_at(&mut c, lo, "if") {
+        mut b1 := lo + 1;
+        mut dep: i64 = 0;
+        while (b1 < hi) && !((dep == 0) && (kind_at(&mut c, b1) == 123)) {
+            kb := kind_at(&mut c, b1);
+            if (kb == 40) || (kb == 91) || (kb == 123) { dep += 1; }
+            else if (kb == 41) || (kb == 93) || (kb == 125) { dep -= 1; }
+            b1 += 1;
+        }
+        if (b1 > lo + 1) && (b1 < hi) {
+            b1e := block_end(&mut c, b1);
+            if (b1e + 2 < hi) && is_at(&mut c, b1e + 1, "else") && (kind_at(&mut c, b1e + 2) == 123) {
+                b2 := b1e + 2;
+                b2e := block_end(&mut c, b2);
+                if (b2e + 1 == hi) && (b1 + 1 < b1e) && (b2 + 1 < b2e) {
+                    mut pure_ok := !pv_span_mutates(&mut c, lo + 1, b1) && !pv_span_calls(&mut c, lo + 1, b1)
+                        && !pv_span_mutates(&mut c, b1 + 1, b1e) && !pv_span_calls(&mut c, b1 + 1, b1e)
+                        && !pv_span_mutates(&mut c, b2 + 1, b2e) && !pv_span_calls(&mut c, b2 + 1, b2e);
+                    if pure_ok {
+                        for tk in (b1 + 1)..b1e {
+                            k1 := kind_at(&mut c, tk);
+                            if (k1 == 59) || (k1 == 123) || (k1 == 125) { pure_ok = false; break; }
+                        }
+                    }
+                    if pure_ok {
+                        for tk in (b2 + 1)..b2e {
+                            k2 := kind_at(&mut c, tk);
+                            if (k2 == 59) || (k2 == 123) || (k2 == 125) { pure_ok = false; break; }
+                        }
+                    }
+                    if pure_ok {
+                        mut o1: i64 = 0;
+                        mut o2: i64 = 0;
+                        n1 := pv_span_term_off(&mut c, b1 + 1, b1e, &mut o1);
+                        n2 := pv_span_term_off(&mut c, b2 + 1, b2e, &mut o2);
+                        if (n1.len() != 0) && (n2.len() != 0) && (o1 >= 0) && (o2 >= 0)
+                            && !same(n1, name) && !same(n2, name)
+                            && (pv_unsigned_term(&mut c, n1) || pv_digits(n1))
+                            && (pv_unsigned_term(&mut c, n2) || pv_digits(n2)) {
+                            mut tf := []Atom();
+                            mut ef := []Atom();
+                            for fi in facts.len() {
+                                tf.push(Atom { rel: facts[fi].rel, a: facts[fi].a.clone(), b: facts[fi].b.clone(), k: facts[fi].k, ao: facts[fi].ao, bo: facts[fi].bo });
+                                ef.push(Atom { rel: facts[fi].rel, a: facts[fi].a.clone(), b: facts[fi].b.clone(), k: facts[fi].k, ao: facts[fi].ao, bo: facts[fi].bo });
+                            }
+                            mut raws := []Atom();
+                            pv_atoms_partial(&mut c, lo + 1, b1, &mut raws);
+                            for ri in raws.len() {
+                                mut settled := []Atom();
+                                if pv_settle(&mut c, &facts, &raws[ri], &mut settled) {
+                                    for si in settled.len() {
+                                        sa := settled[si].a.clone();
+                                        sb := settled[si].b.clone();
+                                        pv_add(&mut tf, settled[si].rel, sa, sb, settled[si].k);
+                                    }
+                                }
+                            }
+                            mut nraws := []Atom();
+                            if pv_parse_negated(&mut c, lo + 1, b1, &mut nraws) {
+                                for ri in nraws.len() {
+                                    mut settled := []Atom();
+                                    if pv_settle(&mut c, &facts, &nraws[ri], &mut settled) {
+                                        for si in settled.len() {
+                                            sa := settled[si].a.clone();
+                                            sb := settled[si].b.clone();
+                                            pv_add(&mut ef, settled[si].rel, sa, sb, settled[si].k);
+                                        }
+                                    }
+                                }
+                            }
+                            mut cands := [][]u8();
+                            for fi in tf.len() {
+                                if tf[fi].rel <= 2 {
+                                    cb := tf[fi].b.clone();
+                                    if (cb.len() != 0) && !same(cb, name) && !pv_float_term(&mut c, cb) && pv_unsigned_term(&mut c, cb) {
+                                        mut seen := false;
+                                        for ci in cands.len() { if same(cands[ci], cb) { seen = true; break; } }
+                                        if !seen && (cands.len() < 24) { cands.push(cb); }
+                                    }
+                                }
+                            }
+                            for ci in cands.len() {
+                                y := cands[ci].clone();
+                                if pv_implies_c(&mut c, &tf, 0, n1, y, 0 - o1) && pv_implies_c(&mut c, &ef, 0, n2, y, 0 - o2) {
+                                    pv_add(&mut c.pv_facts, 0, name, y, 0);
+                                } else if pv_implies_c(&mut c, &tf, 1, n1, y, 0 - o1) && pv_implies_c(&mut c, &ef, 1, n2, y, 0 - o2) {
+                                    pv_add(&mut c.pv_facts, 1, name, y, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     and_at := pv_find_top_op(&mut c, lo, hi, 38);
     if and_at != 0 {
         rt := pv_span_term(&mut c, and_at + 1, hi);
@@ -55203,7 +55345,7 @@ fn fx_named_entry(c: &mut C, fty: u64, slot: u64, kind: u64) {
 // call the runtime independently of those decisions. In particular `rt_rec`, `rt_enum`
 // and checks that a concrete proof can eliminate are not evidence against a template.
 fn fx_template_runtime(name: &[u8]) -> bool {
-    return same(name, "rt_new") || same(name, "rt_alloc_unzeroed") || same(name, "rt_alloc")
+    return same(name, "rt_new") || same(name, "rt_fmt_new") || same(name, "rt_alloc_unzeroed") || same(name, "rt_alloc")
         || same(name, "rt_copy") || same(name, "rt_text") || same(name, "rt_concat") || same(name, "rt_concat_text")
         || same(name, "rt_push") || same(name, "rt_push2") || same(name, "rt_push4") || starts_with(name, "rt_pushb") || starts_with(name, "rt_pushw")
         || same(name, "rt_task_fail") || starts_with(name, "rt_print_") || same(name, "f_host_print");
@@ -55227,7 +55369,7 @@ fn fx_record_edge(c: &mut C, cur: u64, name: &[u8], proved: u64) {
     if (c.in_predicate != 0) && ((proved & FX_PRED_CALLEE) == 0) && (c.raw == 0) {
         off := ((name.len() != 0) && (name[0] == 95)).u64();
         rn := name[off..];
-        if same(rn, "rt_new") || same(rn, "rt_alloc") || same(rn, "rt_alloc_unzeroed")
+        if same(rn, "rt_new") || same(rn, "rt_fmt_new") || same(rn, "rt_alloc") || same(rn, "rt_alloc_unzeroed")
             || same(rn, "rt_copy") || same(rn, "rt_text") || same(rn, "rt_concat") || same(rn, "rt_concat_text")
             || same(rn, "rt_push") || same(rn, "rt_push2") || same(rn, "rt_push4") || starts_with(rn, "rt_pushb") || starts_with(rn, "rt_pushw")
             || starts_with(rn, "rt_vec_copy") || starts_with(rn, "rt_print_") || starts_with(rn, "f_host_")
@@ -55788,13 +55930,13 @@ fn fx_det_dispatch(s: &[u8]) -> bool {
 fn fx_det_runtime(s: &[u8]) -> bool {
     return same(s, "rt_trap") || same(s, "rt_refine") || same(s, "rt_abort")
         || same(s, "rt_fail") || same(s, "rt_error") || fx_index_accessor(s)
-        || same(s, "rt_new") || same(s, "rt_seq_static") || same(s, "rt_drop_seq")
+        || same(s, "rt_new") || same(s, "rt_new_cap") || same(s, "rt_fmt_new") || same(s, "rt_seq_static") || same(s, "rt_drop_seq")
         || same(s, "rt_pop") || same(s, "rt_pop2") || same(s, "rt_pop4") || same(s, "rt_popb")
         || same(s, "rt_pop_quiet") || same(s, "rt_pop2_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
         || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copywa") || same(s, "rt_vec_copy2") || same(s, "rt_vec_copy4") || same(s, "rt_alloc_aligned") || same(s, "rt_flat_box_aligned") || same(s, "rt_grow_aligned") || same(s, "rt_pushwka") || same(s, "rt_pushwa") || same(s, "rt_vec_insertwka") || same(s, "rt_vec_insertwa") || same(s, "rt_reserve_aligned")
         || same(s, "rt_slice") || same(s, "rt_slice_into") || same(s, "rt_slice_into_ok") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_vslice_into_ok") || same(s, "rt_aslice_into") || same(s, "rt_aslice_into_ok")
         || same(s, "rt_fill") || same(s, "rt_fill2") || same(s, "rt_fill4") || same(s, "rt_fillb") || same(s, "rt_fillw")
-        || same(s, "rt_slotu") || same(s, "rt_slot2u") || same(s, "rt_slot4u") || same(s, "rt_slotbu") || same(s, "rt_atbu") || same(s, "rt_at2u") || same(s, "rt_at4u")
+        || same(s, "rt_slotu") || same(s, "rt_slot2u") || same(s, "rt_slot4u") || same(s, "rt_slotbu") || same(s, "rt_slotwu") || same(s, "rt_atbu") || same(s, "rt_at2u") || same(s, "rt_at4u")
         || same(s, "rt_xchg") || same(s, "rt_swap")
         || same(s, "rt_len") || same(s, "rt_flat_box")
         || same(s, "rt_vec_reverse") || same(s, "rt_vec_reverse2") || same(s, "rt_vec_reverse4")
@@ -59213,6 +59355,9 @@ fn flat_bytes(c: &mut C, elem: u64) -> u64 {
 fn flat_element(c: &mut C, seq: u64, index: u64, width: u64, unchecked: bool) -> u64 {
     if !unchecked {
         return invoke(&mut c, "rt_slotw", three(seq, index, imm(&mut c, width)));
+    }
+    if wants_facts(&c) {
+        return invoke(&mut c, "rt_slotwu", three(seq, index, imm(&mut c, width)));
     }
     c.mir_cov += 1;
     get(&mut c, index, "%rcx");
@@ -71937,7 +72082,7 @@ fn fstring_into(c: &mut C, acc: u64) -> bool {
     return raw;
 }
 fn fstring_text(c: &mut C) -> Val {
-    acc := invoke(&mut c, "rt_new", []u64());
+    acc := invoke(&mut c, "rt_fmt_new", []u64());
     raw := fstring_into(&mut c, acc);
     if raw {
         invoke(&mut c, "rt_utf8", one(acc));
@@ -82718,8 +82863,9 @@ fn simd_elements(c: &mut C, ty: u64, write: bool) -> u64 {
         }
         st = inner;
     }
-    if ty_kind(&mut c, st) == 27 {
-        if ty_arg(&mut c, st) != elem {
+    if (ty_kind(&mut c, st) == 27) || ((ty_kind(&mut c, st) == 5) && !is_str(&mut c, st)) {
+        slice_elem := if ty_kind(&mut c, st) == 27 { ty_arg(&mut c, st) } else { int_type(&mut c, 8, 0) };
+        if slice_elem != elem {
             fail(&mut c, "the slice's element type is not the vector's");
         }
         if write && (ty_mode(&mut c, st) == 0) {
@@ -82732,6 +82878,9 @@ fn simd_elements(c: &mut C, ty: u64, write: bool) -> u64 {
         if width == 4 {
             checked = "rt_slot4";
             unchecked = "rt_slot4u";
+        } else if width == 1 {
+            checked = "rt_slotb";
+            unchecked = "rt_slotbu";
         }
         if !proved {
             c.fx_verified_index = vf_simd_proved;
@@ -83020,6 +83169,11 @@ fn simd_method(c: &mut C, value: Val, name: &[u8]) -> Val {
         expect(&mut c, ")");
         return val(simd_emit(&mut c, name, ty, bool_type(&mut c), value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), bool_type(&mut c));
     }
+    if mask && same(name, "bitmask") {
+        expect(&mut c, ")");
+        u64_ty := int_type(&mut c, 64, 0);
+        return val(simd_emit(&mut c, "bitmask", ty, u64_ty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), u64_ty);
+    }
     if mask && same(name, "not") {
         expect(&mut c, ")");
         return val(simd_emit(&mut c, "not", ty, ty, value.t, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, false), ty);
@@ -83029,7 +83183,7 @@ fn simd_method(c: &mut C, value: Val, name: &[u8]) -> Val {
     push_bytes(&mut msg, "` has no method `");
     push_bytes(&mut msg, name);
     if mask {
-        push_bytes(&mut msg, "`; a mask's methods are select, any, all and not");
+        push_bytes(&mut msg, "`; a mask's methods are select, any, all, not and bitmask");
     } else {
         push_bytes(&mut msg, "`; its methods are sum, lane, store, store_aligned, shuffle, shuffle2, min, max, eq, ne, lt, le, gt and ge, with wrap_add, wrap_sub, wrap_mul and wrap_sum on integers, to_bits, canonical_bits and mul_add on floats, i32 and sat_trunc_i32 on f32 lanes and f32 on i32 lanes");
     }
@@ -90699,7 +90853,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     }
     // Every remaining method mutates its receiver; an unknown name is reported as such before the
     // receiver's mutability is checked.
-    reserve := ((k == 3) || (k == 6)) && (same(name, "reserve") || same(name, "try_grow_by"));
+    reserve := ((k == 3) || (k == 4) || (k == 6)) && (same(name, "reserve") || same(name, "try_grow_by"));
     spare := ((k == 3) || (k == 6)) && same(name, "push_spare");
     known := reserve || spare || same(name, "pop")
         || same(name, "clear")
@@ -90907,6 +91061,12 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         }
         return out;
     }
+    if (k == 4) && same(name, "clear") {
+        expect(&mut c, ")");
+        require_write(&mut c, xt);
+        invoke(&mut c, "rt_bytes_truncate", two(xt, imm(&mut c, 0)));
+        return val(imm(&mut c, 0), 1);
+    }
     if ((k == 3) || (k == 6) || (k == 27) || ((k == 5) && !is_str(&mut c, xty) && (ty_mode(&mut c, xty) != 0)))
         && (
             same(name, "reverse")
@@ -91107,8 +91267,10 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     mut pushed := NO_TYPE;
     if (k == 6) && (c.raw == 0) && (spare || same(name, "push")) {
         pushed = ty_arg(&mut c, xty);
-    } else if ((k == 3) || (k == 4)) && (c.raw == 0) && same(name, "append") {
+    } else if (k == 3) && (c.raw == 0) && same(name, "append") {
         pushed = view_type_of(&mut c);
+    } else if (k == 4) && (c.raw == 0) && same(name, "append") {
+        pushed = str_type(&mut c, 0, []u64());
     }
     mut b := expr_expected(&mut c, 0, pushed);
     pend := c.pos;
@@ -91150,9 +91312,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             }
         }
         require_write(&mut c, xt);
-        if (k == 3) || ((c.raw == 0) && (ty_kind(&mut c, b.ty) == 4)) {
-            // Bytes onto a byte vector, or a string (already UTF-8) onto a string: one reservation
-            // and one copy, where a loop of `push` is a call and a capacity test per byte.
+        if (k == 3) || ((c.raw == 0) && ((ty_kind(&mut c, b.ty) == 4) || is_str(&mut c, b.ty))) {
+            // Bytes onto a byte vector, or a string / `&str` (already UTF-8) onto a string: one
+            // reservation and one copy, where a loop of `push` is a call and a capacity test per byte.
             invoke(&mut c, "rt_append", two(xt, bt));
         } else {
             invoke(&mut c, "rt_append_text", two(xt, bt));
@@ -92423,12 +92585,37 @@ fn map_expression(c: &mut C, expected: u64) -> Val {
             count := expr_expected(&mut c, 0, 0);
             expect(&mut c, ")");
             require_type(&mut c, count.ty, 0);
-            slot := apply(&mut c, "rt_new", []u64());
-            own(&mut c, slot, vty);
-            if (c.raw == 0) && (ty_kind(&mut c, vty) == 6) && must_handle(&mut c, ty_arg(&mut c, vty)) {
-                ownership::vec_len_set(&mut c.check, place_of(&mut c, slot), 1);
+            mut stride: u64 = 1;
+            mut ea: u64 = 1;
+            if ty_kind(&mut c, vty) == 6 {
+                elem := ty_arg(&mut c, vty);
+                ea = type_align(&mut c, elem);
+                if !byte_elem(&mut c, elem) {
+                    stride = flat_bytes(&mut c, elem);
+                    if stride == 0 {
+                        stride = 8;
+                        nc := narrow_code(&mut c, elem);
+                        if nc != 0 {
+                            stride = narrow_bytes(nc);
+                        }
+                    }
+                }
             }
-            reserve_vector(&mut c, slot, vty, count.t, false);
+            mut slot: u64 = 0;
+            if ea <= 8 {
+                slot = apply(&mut c, "rt_new_cap", two(count.t, imm(&mut c, stride)));
+                own(&mut c, slot, vty);
+                if (c.raw == 0) && (ty_kind(&mut c, vty) == 6) && must_handle(&mut c, ty_arg(&mut c, vty)) {
+                    ownership::vec_len_set(&mut c.check, place_of(&mut c, slot), 1);
+                }
+            } else {
+                slot = apply(&mut c, "rt_new", []u64());
+                own(&mut c, slot, vty);
+                if (c.raw == 0) && (ty_kind(&mut c, vty) == 6) && must_handle(&mut c, ty_arg(&mut c, vty)) {
+                    ownership::vec_len_set(&mut c.check, place_of(&mut c, slot), 1);
+                }
+                reserve_vector(&mut c, slot, vty, count.t, false);
+            }
             return val(slot, vty);
         }
         fail(&mut c, "vector literal needs `()` for empty (e.g. `[]u8()`), `[...]` for elements, or `::with_capacity(n)`");

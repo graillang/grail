@@ -551,6 +551,7 @@ struct L {
     // across the element stores of a loop.
     ebase: []u64,
     eptrs: Set,
+    hptrs: Set,
     // The SSA values that are element addresses, and the frame slots that hold one (by slot index,
     // valid within the current block): an address saved to a slot and read back is still one.
     evals: Set,
@@ -656,6 +657,7 @@ struct L {
     ffimem: Set,
     // Allocas the entry block needs that the body made known late (a byval copy's buffer).
     entryextra: []u8,
+    has_gcap: u64,
     // The outgoing area under a nested one (area_instruction).
     outer: [][]u8,
     outeropen: u64,
@@ -1090,9 +1092,57 @@ fn emit(l: &mut L, tmpl: &[u8], args: &[[]u8]) {
     l.body.push(10);
     return;
 }
+// Allocator internals must never receive TBAA tags (structural soundness invariant alongside
+// `rt_free noinline` and `noalias` allocation returns).
+fn is_allocator_internal(name: &[u8]) -> bool {
+    return starts(name, "rt_alloc")
+        || starts(name, "rt_free")
+        || starts(name, "rt_slab_")
+        || starts(name, "rt_grow")
+        || starts(name, "rt_large_")
+        || starts(name, "rt_tcache_")
+        || starts(name, "rt_allocator_");
+}
+// Cold fallback helpers named `*_slow` (including monomorphised `*_slow$<hash>`): kept
+// `noinline cold` so LLVM BlockFrequencyInfo weights fast-path branches toward the inline path.
+fn is_cold_slow(name: &[u8]) -> bool {
+    mut end := name.len();
+    for i in name.len() {
+        if name[i] == 36 {
+            end = i;
+            break;
+        }
+    }
+    return (end >= 5) && eq(name[end - 5..end], "_slow");
+}
+// Runtime allocation entry points that always return a fresh, unaliased heap block (or null/abort).
+fn is_alloc_ret(name: &[u8]) -> bool {
+    return eq(name, "rt_new")
+        || eq(name, "rt_new_cap")
+        || eq(name, "rt_fmt_new")
+        || eq(name, "rt_alloc")
+        || eq(name, "rt_alloc_unzeroed")
+        || eq(name, "rt_alloc_unlocked")
+        || eq(name, "rt_alloc_shared")
+        || eq(name, "rt_alloc_unzeroed_shared")
+        || eq(name, "rt_copy")
+        || eq(name, "rt_vec_copy")
+        || eq(name, "rt_vec_copy4")
+        || eq(name, "rt_vec_copyw")
+        || eq(name, "rt_rec")
+        || eq(name, "rt_enum")
+        || eq(name, "rt_enum_inline");
+}
+fn ensure_gcap(l: &mut L) {
+    if l.has_gcap == 0 {
+        l.has_gcap = 1;
+        put(&mut l.entryextra, "  %gcap = alloca i64, align 8\n");
+    }
+    return;
+}
 // A load or store whose pointer is an element pointer (`eptrs`) gets the `element` TBAA tag.
 fn tag_element(l: &mut L, from: u64) {
-    if l.eptrs.count == 0 {
+    if ((l.eptrs.count == 0) && (l.hptrs.count == 0)) || is_allocator_internal(l.fname) {
         return;
     }
     line := l.body[from..l.body.len()];
@@ -1117,6 +1167,8 @@ fn tag_element(l: &mut L, from: u64) {
     }
     if set_has(&l.eptrs, line[at..e]) {
         l.body.append(", !tbaa !3");
+    } else if set_has(&l.hptrs, line[at..e]) {
+        l.body.append(", !tbaa !1");
     }
     return;
 }
@@ -2047,7 +2099,15 @@ fn address(l: &mut L, op: &[u8]) -> []u8 {
         if pk != 0 {
             ptr := l.pvptr[pk - 1].clone();
             poff := l.pvoff[pk - 1] + d;
+            bi := reg_index(base);
+            is_elem := (inner.len() == 1) && (poff >= 0) && (bi < l.ebase.len()) && (l.ebase[bi] != 0);
+            is_hdr := !is_elem && (inner.len() == 1) && ((poff == 0) || (poff == 8)) && (chain_kind(&l, bi + 1) == 1) && (chain_off(&l, bi + 1) == 0);
             if (inner.len() == 1) && (poff == 0) {
+                if is_elem {
+                    set_add(&mut l.eptrs, ptr);
+                } else if is_hdr {
+                    set_add(&mut l.hptrs, ptr);
+                }
                 return ptr;
             }
             mut off := copy("");
@@ -2062,7 +2122,13 @@ fn address(l: &mut L, op: &[u8]) -> []u8 {
                 scaled := def(&mut l, "mul i64 {}, {}", &[][]u8[index, scale]);
                 total = def(&mut l, "add i64 {}, {}", &[][]u8[scaled, total]);
             }
-            return def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[ptr, total]);
+            res := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[ptr, total]);
+            if is_elem {
+                set_add(&mut l.eptrs, res);
+            } else if is_hdr {
+                set_add(&mut l.hptrs, res);
+            }
+            return res;
         }
     }
     mut acc := []u8();
@@ -2086,18 +2152,24 @@ fn address(l: &mut L, op: &[u8]) -> []u8 {
     // vtable folds to the method (devirtualisation).
     if (d != 0) && (inner.len() < 2) && !eq(base, "rbp") {
         q := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[acc]);
-        return def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[q, dt]);
+        g := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[q, dt]);
+        if (d == 8) && (chain_kind(&l, reg_index(base) + 1) == 1) && (chain_off(&l, reg_index(base) + 1) == 0) {
+            set_add(&mut l.hptrs, g);
+        }
+        return g;
     }
     if d != 0 {
         acc = def(&mut l, "add i64 {}, {}", &[][]u8[acc, dt]);
     }
     p := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[acc]);
     // `(%reg)` with no index or offset, where reg holds an element address: the access is to
-    // element storage.
+    // element storage; where reg holds a verified F1 header pointer, offset 0 is the header `data` field.
     if (inner.len() == 1) && (d == 0) && !eq(base, "rbp") {
         bi := reg_index(base);
         if (bi < l.ebase.len()) && (l.ebase[bi] != 0) {
             set_add(&mut l.eptrs, p);
+        } else if (chain_kind(&l, bi + 1) == 1) && (chain_off(&l, bi + 1) == 0) {
+            set_add(&mut l.hptrs, p);
         }
     }
     return p;
@@ -2162,12 +2234,20 @@ fn rt_call_text(l: &mut L, name: &[u8], args: &[[]u8]) -> ([]u8, u64) {
     }
     l.calls.push(copy(name));
     mut text := copy("call ");
-    put(&mut text, result_type(res));
+    if (res == 1) && is_alloc_ret(name) {
+        put(&mut text, "noalias ptr");
+    } else {
+        put(&mut text, result_type(res));
+    }
     put(&mut text, " @\"");
     put(&mut text, name);
     put(&mut text, "\"(");
     put(&mut text, list);
-    put(&mut text, ")");
+    if never_returns(name) {
+        put(&mut text, ") #0");
+    } else {
+        put(&mut text, ")");
+    }
     return (text, res);
 }
 // The first result word, or empty if the caller must use its fallback.
@@ -2175,7 +2255,11 @@ fn rt_call_word(l: &mut L, name: &[u8], args: &[[]u8]) -> []u8 {
     (text, res) := rt_call_text(&mut l, name, &args);
     if res == 0 { return []u8(); }
     if res == 1 {
-        return def(&mut l, text, &[][]u8());
+        v := def(&mut l, text, &[][]u8());
+        if is_alloc_ret(name) {
+            return def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[v]);
+        }
+        return v;
     }
     pair := def(&mut l, text, &[][]u8());
     mut ex := copy("extractvalue ");
@@ -2999,6 +3083,33 @@ fn header_slot_width(l: &L, k: u64) -> u64 {
 }
 // The slot an eight-byte frame operand addresses exactly, plus one, when that slot carries an
 // accepted F1 header fact; 0 otherwise.
+// If `op` is `(%reg)` where `%reg` has frame-slot provenance pointing at `%s.<k>` (offset 0)
+// and slot `k` carries an accepted F1 header fact, return `k + 1`; else 0.
+fn prov_header_slot(l: &L, op: &[u8]) -> u64 {
+    if (l.split == 0) || (l.hslots.len() == 0) || (op.len() < 4) || (op[0] != 40) || (op[op.len() - 1] != 41) || (op[1] != 37) {
+        return 0;
+    }
+    inner := sub(op, 2, op.len() - 1);
+    if has(inner, ",") || eq(inner, "rbp") {
+        return 0;
+    }
+    pk := prov_find(&l, reg_name(inner));
+    if (pk == 0) || (l.pvoff[pk - 1] != 0) {
+        return 0;
+    }
+    ptr := l.pvptr[pk - 1][..];
+    if !starts(ptr, "%s.") {
+        return 0;
+    }
+    k := parse_int(sub(ptr, 3, ptr.len()));
+    if (k.ok == 0) || (k.v < 0) {
+        return 0;
+    }
+    if header_slot_kind(&l, k.v.u64()) == 0 {
+        return 0;
+    }
+    return k.v.u64() + 1;
+}
 fn header_operand(l: &L, op: &[u8]) -> u64 {
     if (l.split == 0) || (l.hslots.len() == 0) || !ends(op, "(%rbp)") {
         return 0;
@@ -3382,7 +3493,7 @@ fn header_readonly(name: &[u8]) -> bool {
     if eq(name, "rt_slot") || eq(name, "rt_slotu") || eq(name, "rt_slot4") || eq(name, "rt_slot4u") {
         return true;
     }
-    if eq(name, "rt_slotb") || eq(name, "rt_slotbu") || eq(name, "rt_slotw") || eq(name, "rt_len") {
+    if eq(name, "rt_slotb") || eq(name, "rt_slotbu") || eq(name, "rt_slotw") || eq(name, "rt_slotwu") || eq(name, "rt_len") {
         return true;
     }
     if eq(name, "rt_slice") || eq(name, "rt_vslice") || eq(name, "rt_write") {
@@ -3774,6 +3885,25 @@ fn reg_slot_ptr(l: &mut L, reg: &[u8]) -> []u8 {
     }
     return def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(l.pvptr[k - 1][..]), off]);
 }
+// Pointer for call argument `idx`: the captured B1 slot provenance from before `prov_reset`, or
+// `inttoptr` of the integer word when the argument had no tracked provenance.
+fn arg_ptr(l: &mut L, idx: u64) -> []u8 {
+    if (idx < l.argptrs.len()) && (l.argptrs[idx].len() != 0) {
+        return copy(l.argptrs[idx]);
+    }
+    w := get_reg(&mut l, arg_reg(idx));
+    return def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[w]);
+}
+// Whether an inline runtime lowering reads `l.argptrs` to preserve local-slot provenance.
+fn rt_uses_argptrs(target: &[u8]) -> bool {
+    return eq(target, "rt_len") || eq(target, "rt_write") || eq(target, "rt_swap")
+        || eq(target, "rt_aslot") || eq(target, "rt_aslotu") || eq(target, "rt_enum_inline")
+        || eq(target, "rt_load_sized") || eq(target, "rt_store_sized") || eq(target, "rt_pushwk")
+        || eq(target, "rt_slice_into") || eq(target, "rt_slice_into_ok")
+        || eq(target, "rt_vslice_into") || eq(target, "rt_vslice_into_ok")
+        || eq(target, "rt_aslice_into") || eq(target, "rt_aslice_into_ok")
+        || starts(target, "rt_slot") || starts(target, "rt_at") || starts(target, "rt_pop");
+}
 // A call's argument list whose reference words are `ptr`: the slot pointer captured for the
 // register when it has one (lower_call), an `inttoptr` of the word otherwise.
 fn call_args_refs(l: &mut L, n: u64, refs: u64) -> []u8 {
@@ -3827,7 +3957,8 @@ fn never_returns(target: &[u8]) -> bool {
     return eq(target, "rt_fail") || eq(target, "rt_trap") || eq(target, "rt_refine")
         || eq(target, "rt_task_fail") || eq(target, "rt_fail_text") || eq(target, "rt_report_die")
         || eq(target, "rt_abort_final") || eq(target, "rt_abort_park") || eq(target, "rt_hard_exit")
-        || eq(target, "rt_stack_overflow") || eq(target, "rt_stack_overflow_at");
+        || eq(target, "rt_stack_overflow") || eq(target, "rt_stack_overflow_at")
+        || eq(target, "rt_int_cast_fail");
 }
 // The accessors that return an element's address: `rt_slot` and `rt_slot4` check the index against
 // `len` first, the `u` forms were handed a proven index.
@@ -3873,46 +4004,87 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         }
         mut pwidth: u64 = 8;
         mut slow_fn := copy("rt_push_slow");
+        mut grow_fn := copy("rt_grow_push8_slow");
         if eq(target, "rt_push4") {
             pwidth = 4;
             slow_fn = copy("rt_push4_slow");
+            grow_fn = copy("rt_grow_push4_slow");
         } else if eq(target, "rt_pushb") || eq(target, "rt_pushb_checked") {
             pwidth = 1;
             slow_fn = copy("rt_pushb_slow");
+            grow_fn = copy("rt_grow_pushb_slow");
         }
         h := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(s)]);
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(h)]);
         cp := def(&mut l, "getelementptr i8, ptr {}, i64 16", &[][]u8[copy(h)]);
         n := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(lp)]);
-        cap := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[cp]);
-        full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), cap]);
-        fast := fresh_block(&mut l);
-        slow := fresh_block(&mut l);
-        done := fresh_block(&mut l);
-        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
-        begin_block(&mut l, fast);
-        d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
-        if pwidth == 8 {
-            off := def(&mut l, "mul i64 {}, 8", &[][]u8[copy(n)]);
-            ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[copy(v), ep]);
-        } else if pwidth == 4 {
-            off := def(&mut l, "mul i64 {}, 4", &[][]u8[copy(n)]);
-            ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-            v32 := def(&mut l, "trunc i64 {} to i32", &[][]u8[copy(v)]);
-            emit(&mut l, "store i32 {}, ptr {}, align 4, !tbaa !3", &[][]u8[v32, ep]);
+        cap := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(cp)]);
+        if set_get(&l.sigs, grow_fn) != 0 {
+            ensure_gcap(&mut l);
+            d0 := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[copy(h)]);
+            full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), copy(cap)]);
+            fast := fresh_block(&mut l);
+            slow := fresh_block(&mut l);
+            done := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
+            begin_block(&mut l, fast);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, slow);
+            d0i := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(d0)]);
+            gcapi := def(&mut l, "ptrtoint ptr %gcap to i64", &[][]u8());
+            h24 := def(&mut l, "getelementptr i8, ptr {}, i64 24", &[][]u8[copy(h)]);
+            isinl := def(&mut l, "icmp eq ptr {}, {}", &[][]u8[copy(d0), h24]);
+            inlz := def(&mut l, "zext i1 {} to i64", &[][]u8[isinl]);
+            ndi := rt_call_word(&mut l, grow_fn, &[][]u8[d0i, copy(n), cap, inlz, gcapi]);
+            nd := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[ndi]);
+            ncap := def(&mut l, "load i64, ptr %gcap, align 8", &[][]u8());
+            emit(&mut l, "store ptr {}, ptr {}, align 8, !tbaa !1", &[][]u8[copy(nd), h]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[ncap, cp]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, done);
+            d := def(&mut l, "phi ptr [ {}, %{} ], [ {}, %{} ]", &[][]u8[d0, fast, nd, slow]);
+            if pwidth == 8 {
+                ep := emit_elem_gep(&mut l, d, n, 8, false);
+                emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[v, ep]);
+            } else if pwidth == 4 {
+                ep := emit_elem_gep(&mut l, d, n, 4, false);
+                v32 := def(&mut l, "trunc i64 {} to i32", &[][]u8[v]);
+                emit(&mut l, "store i32 {}, ptr {}, align 4, !tbaa !3", &[][]u8[v32, ep]);
+            } else {
+                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(n)]);
+                v8 := def(&mut l, "trunc i64 {} to i8", &[][]u8[v]);
+                emit(&mut l, "store i8 {}, ptr {}, align 1, !tbaa !3", &[][]u8[v8, ep]);
+            }
+            n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
         } else {
-            ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(n)]);
-            v8 := def(&mut l, "trunc i64 {} to i8", &[][]u8[copy(v)]);
-            emit(&mut l, "store i8 {}, ptr {}, align 1, !tbaa !3", &[][]u8[v8, ep]);
+            full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), cap]);
+            fast := fresh_block(&mut l);
+            slow := fresh_block(&mut l);
+            done := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
+            begin_block(&mut l, fast);
+            d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
+            if pwidth == 8 {
+                ep := emit_elem_gep(&mut l, d, n, 8, false);
+                emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[copy(v), ep]);
+            } else if pwidth == 4 {
+                ep := emit_elem_gep(&mut l, d, n, 4, false);
+                v32 := def(&mut l, "trunc i64 {} to i32", &[][]u8[copy(v)]);
+                emit(&mut l, "store i32 {}, ptr {}, align 4, !tbaa !3", &[][]u8[v32, ep]);
+            } else {
+                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(n)]);
+                v8 := def(&mut l, "trunc i64 {} to i8", &[][]u8[copy(v)]);
+                emit(&mut l, "store i8 {}, ptr {}, align 1, !tbaa !3", &[][]u8[v8, ep]);
+            }
+            n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, slow);
+            rt_call_void(&mut l, slow_fn, &[][]u8[s, v]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, done);
         }
-        n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
-        emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
-        emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
-        begin_block(&mut l, slow);
-        rt_call_void(&mut l, slow_fn, &[][]u8[s, v]);
-        emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
-        begin_block(&mut l, done);
         set_reg(&mut l, "rax", "0");
         set_reg(&mut l, "rdx", "0");
         set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
@@ -3922,49 +4094,99 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
     }
     if eq(target, "rt_pushwk") {
         s := get_reg(&mut l, "rdi");
-        src := get_reg(&mut l, "rsi");
         w := get_reg(&mut l, "rdx");
         h := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(s)]);
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(h)]);
         cp := def(&mut l, "getelementptr i8, ptr {}, i64 16", &[][]u8[copy(h)]);
         n := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(lp)]);
-        cap := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[cp]);
-        full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), cap]);
-        fast := fresh_block(&mut l);
-        slow := fresh_block(&mut l);
-        done := fresh_block(&mut l);
-        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
-        begin_block(&mut l, fast);
-        d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
-        off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(n), copy(w)]);
-        ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-        sp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(src)]);
-        wi := parse_int(w);
-        if (wi.ok != 0) && (wi.v >= 8) && (wi.v <= 64) && ((wi.v.u64() & 7) == 0) {
-            mut k: u64 = 0;
-            while k < wi.v.u64() {
-                mut si := copy(sp);
-                mut di := copy(ep);
-                if k != 0 {
-                    mut ks := []u8();
-                    num(&mut ks, k);
-                    si = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(sp), copy(ks)]);
-                    di = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(ep), ks]);
+        cap := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(cp)]);
+        if set_get(&l.sigs, "rt_grow_pushwk_slow") != 0 {
+            ensure_gcap(&mut l);
+            d0 := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[copy(h)]);
+            full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), copy(cap)]);
+            fast := fresh_block(&mut l);
+            slow := fresh_block(&mut l);
+            done := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
+            begin_block(&mut l, fast);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, slow);
+            d0i := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(d0)]);
+            gcapi := def(&mut l, "ptrtoint ptr %gcap to i64", &[][]u8());
+            h24 := def(&mut l, "getelementptr i8, ptr {}, i64 24", &[][]u8[copy(h)]);
+            isinl := def(&mut l, "icmp eq ptr {}, {}", &[][]u8[copy(d0), h24]);
+            inlz := def(&mut l, "zext i1 {} to i64", &[][]u8[isinl]);
+            ndi := rt_call_word(&mut l, "rt_grow_pushwk_slow", &[][]u8[d0i, copy(n), cap, copy(w), inlz, gcapi]);
+            nd := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[ndi]);
+            ncap := def(&mut l, "load i64, ptr %gcap, align 8", &[][]u8());
+            emit(&mut l, "store ptr {}, ptr {}, align 8, !tbaa !1", &[][]u8[copy(nd), h]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[ncap, cp]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, done);
+            d := def(&mut l, "phi ptr [ {}, %{} ], [ {}, %{} ]", &[][]u8[d0, fast, nd, slow]);
+            off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(n), copy(w)]);
+            ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+            sp := arg_ptr(&mut l, 1);
+            wi := parse_int(w);
+            if (wi.ok != 0) && (wi.v >= 8) && (wi.v <= 64) && ((wi.v.u64() & 7) == 0) {
+                mut k: u64 = 0;
+                while k < wi.v.u64() {
+                    mut si := copy(sp);
+                    mut di := copy(ep);
+                    if k != 0 {
+                        mut ks := []u8();
+                        num(&mut ks, k);
+                        si = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(sp), copy(ks)]);
+                        di = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(ep), ks]);
+                    }
+                    word := def(&mut l, "load i64, ptr {}, align 1", &[][]u8[si]);
+                    emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[word, di]);
+                    k += 8;
                 }
-                word := def(&mut l, "load i64, ptr {}, align 1", &[][]u8[si]);
-                emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[word, di]);
-                k += 8;
+            } else {
+                emit(&mut l, "call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)", &[][]u8[ep, sp, w]);
             }
+            n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
         } else {
-            emit(&mut l, "call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)", &[][]u8[ep, sp, copy(w)]);
+            src := get_reg(&mut l, "rsi");
+            full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), cap]);
+            fast := fresh_block(&mut l);
+            slow := fresh_block(&mut l);
+            done := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
+            begin_block(&mut l, fast);
+            d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
+            off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(n), copy(w)]);
+            ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+            sp := arg_ptr(&mut l, 1);
+            wi := parse_int(w);
+            if (wi.ok != 0) && (wi.v >= 8) && (wi.v <= 64) && ((wi.v.u64() & 7) == 0) {
+                mut k: u64 = 0;
+                while k < wi.v.u64() {
+                    mut si := copy(sp);
+                    mut di := copy(ep);
+                    if k != 0 {
+                        mut ks := []u8();
+                        num(&mut ks, k);
+                        si = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(sp), copy(ks)]);
+                        di = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(ep), ks]);
+                    }
+                    word := def(&mut l, "load i64, ptr {}, align 1", &[][]u8[si]);
+                    emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[word, di]);
+                    k += 8;
+                }
+            } else {
+                emit(&mut l, "call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)", &[][]u8[ep, sp, copy(w)]);
+            }
+            n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, slow);
+            rt_call_void(&mut l, "rt_pushwk_slow", &[][]u8[s, src, w]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, done);
         }
-        n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
-        emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
-        emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
-        begin_block(&mut l, slow);
-        rt_call_void(&mut l, "rt_pushwk_slow", &[][]u8[s, src, w]);
-        emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
-        begin_block(&mut l, done);
         set_reg(&mut l, "rax", "0");
         set_reg(&mut l, "rdx", "0");
         set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
@@ -3985,6 +4207,312 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
         clear_args(&mut l);
         return true;
+    }
+    if eq(target, "rt_append") && (l.verify == 0) && (set_get(&l.sigs, "rt_grow_append_slow") != 0) {
+        dst := get_reg(&mut l, "rdi");
+        src := get_reg(&mut l, "rsi");
+        ensure_gcap(&mut l);
+        sh := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[src]);
+        slp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(sh)]);
+        n := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[slp]);
+        nz := def(&mut l, "icmp ne i64 {}, 0", &[][]u8[copy(n)]);
+        do_app := fresh_block(&mut l);
+        done := fresh_block(&mut l);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[nz, copy(do_app), copy(done)]);
+        begin_block(&mut l, do_app);
+        dh := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[dst]);
+        dlp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(dh)]);
+        dcp := def(&mut l, "getelementptr i8, ptr {}, i64 16", &[][]u8[copy(dh)]);
+        have := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(dlp)]);
+        cap := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(dcp)]);
+        d0 := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[copy(dh)]);
+        need := def(&mut l, "add i64 {}, {}", &[][]u8[copy(have), copy(n)]);
+        ov := def(&mut l, "icmp ult i64 {}, {}", &[][]u8[copy(need), copy(have)]);
+        ov_blk := fresh_block(&mut l);
+        ok_blk := fresh_block(&mut l);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[ov, copy(ov_blk), copy(ok_blk)]);
+        begin_block(&mut l, ov_blk);
+        emit(&mut l, "call void @\"rt_abort.cold\"()", &[][]u8());
+        emit(&mut l, "unreachable", &[][]u8());
+        begin_block(&mut l, ok_blk);
+        need_grow := def(&mut l, "icmp ult i64 {}, {}", &[][]u8[copy(cap), copy(need)]);
+        fast := fresh_block(&mut l);
+        slow := fresh_block(&mut l);
+        cpy := fresh_block(&mut l);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[need_grow, copy(slow), copy(fast)]);
+        begin_block(&mut l, fast);
+        emit(&mut l, "br label %{}", &[][]u8[copy(cpy)]);
+        begin_block(&mut l, slow);
+        d0i := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(d0)]);
+        gcapi := def(&mut l, "ptrtoint ptr %gcap to i64", &[][]u8());
+        dh24 := def(&mut l, "getelementptr i8, ptr {}, i64 24", &[][]u8[copy(dh)]);
+        isinl := def(&mut l, "icmp eq ptr {}, {}", &[][]u8[copy(d0), dh24]);
+        inlz := def(&mut l, "zext i1 {} to i64", &[][]u8[isinl]);
+        ndi := rt_call_word(&mut l, "rt_grow_append_slow", &[][]u8[d0i, copy(have), cap, copy(need), inlz, gcapi]);
+        nd := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[ndi]);
+        ncap := def(&mut l, "load i64, ptr %gcap, align 8", &[][]u8());
+        emit(&mut l, "store ptr {}, ptr {}, align 8, !tbaa !1", &[][]u8[copy(nd), dh]);
+        emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[ncap, dcp]);
+        emit(&mut l, "br label %{}", &[][]u8[copy(cpy)]);
+        begin_block(&mut l, cpy);
+        d := def(&mut l, "phi ptr [ {}, %{} ], [ {}, %{} ]", &[][]u8[d0, fast, nd, slow]);
+        sp := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[sh]);
+        dp := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, have]);
+        emit(&mut l, "call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)", &[][]u8[dp, sp, n]);
+        emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[need, dlp]);
+        emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+        begin_block(&mut l, done);
+        set_reg(&mut l, "rax", "0");
+        set_reg(&mut l, "rdx", "0");
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    if (l.target == 0) && (l.verify == 0) && eq(target, "f_6_sha256_compress_blocks_hw") {
+        hp := get_reg(&mut l, "rdi");
+        dp := get_reg(&mut l, "rsi");
+        nb := get_reg(&mut l, "rdx");
+        has_hw := def(&mut l, "call i64 @\"rt_cpu_has_shani\"()", &[][]u8());
+        ok_hw := def(&mut l, "icmp ne i64 {}, 0", &[][]u8[has_hw]);
+        yes_b := fresh_block(&mut l);
+        no_b := fresh_block(&mut l);
+        done_b := fresh_block(&mut l);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[ok_hw, copy(yes_b), copy(no_b)]);
+        begin_block(&mut l, yes_b);
+        hptr := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[hp]);
+        dptr := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[dp]);
+        emit(&mut l, "call void @\"rt_sha256_ni_loop\"(ptr {}, ptr {}, i64 {})", &[][]u8[hptr, dptr, nb]);
+        emit(&mut l, "br label %{}", &[][]u8[copy(done_b)]);
+        begin_block(&mut l, no_b);
+        emit(&mut l, "br label %{}", &[][]u8[copy(done_b)]);
+        begin_block(&mut l, done_b);
+        res := def(&mut l, "phi i64 [ 1, %{} ], [ 0, %{} ]", &[][]u8[yes_b, no_b]);
+        set_reg(&mut l, "rax", res);
+        set_reg(&mut l, "rdx", "0");
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    if eq(target, "f_6_scalar_count_ones_in") {
+        w := get_reg(&mut l, "rdi");
+        r := def(&mut l, "call i64 @llvm.ctpop.i64(i64 {})", &[][]u8[w]);
+        set_reg(&mut l, "rax", r);
+        set_reg(&mut l, "rdx", "0");
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    if eq(target, "f_6_scalar_leading_zeros_in") {
+        w := get_reg(&mut l, "rdi");
+        width := get_reg(&mut l, "rsi");
+        lz := def(&mut l, "call i64 @llvm.ctlz.i64(i64 {}, i1 false)", &[][]u8[copy(w)]);
+        adj := def(&mut l, "sub i64 64, {}", &[][]u8[copy(width)]);
+        subr := def(&mut l, "sub i64 {}, {}", &[][]u8[lz, adj]);
+        isz := def(&mut l, "icmp eq i64 {}, 0", &[][]u8[w]);
+        r := def(&mut l, "select i1 {}, i64 {}, i64 {}", &[][]u8[isz, width, subr]);
+        set_reg(&mut l, "rax", r);
+        set_reg(&mut l, "rdx", "0");
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    if eq(target, "f_6_scalar_trailing_zeros_in") {
+        w := get_reg(&mut l, "rdi");
+        width := get_reg(&mut l, "rsi");
+        tz := def(&mut l, "call i64 @llvm.cttz.i64(i64 {}, i1 false)", &[][]u8[copy(w)]);
+        isz := def(&mut l, "icmp eq i64 {}, 0", &[][]u8[w]);
+        r := def(&mut l, "select i1 {}, i64 {}, i64 {}", &[][]u8[isz, width, tz]);
+        set_reg(&mut l, "rax", r);
+        set_reg(&mut l, "rdx", "0");
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    if eq(target, "rt_bytes_eq_wide") && (l.verify == 0) {
+        pa := get_reg(&mut l, "rdi");
+        qa := get_reg(&mut l, "rsi");
+        n := get_reg(&mut l, "rdx");
+        pp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[pa]);
+        qp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[qa]);
+        b128_chk := fresh_block(&mut l);
+        b128_pre := fresh_block(&mut l);
+        b128_loop := fresh_block(&mut l);
+        b128_next := fresh_block(&mut l);
+        b32_chk := fresh_block(&mut l);
+        b32_loop := fresh_block(&mut l);
+        b32_next := fresh_block(&mut l);
+        b32_tail := fresh_block(&mut l);
+        b16_tail := fresh_block(&mut l);
+        bfail := fresh_block(&mut l);
+        bok := fresh_block(&mut l);
+        bdone := fresh_block(&mut l);
+        ge32 := def(&mut l, "icmp uge i64 {}, 32", &[][]u8[copy(n)]);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[ge32, copy(b128_chk), copy(b16_tail)]);
+        // 17..31 bytes: 2 overlapping 16-byte <2 x i64> compares at 0 and n - 16.
+        begin_block(&mut l, b16_tail);
+        off16 := def(&mut l, "sub i64 {}, 16", &[][]u8[copy(n)]);
+        a16_0 := def(&mut l, "load <2 x i64>, ptr {}, align 1", &[][]u8[copy(pp)]);
+        b16_0 := def(&mut l, "load <2 x i64>, ptr {}, align 1", &[][]u8[copy(qp)]);
+        x16_0 := def(&mut l, "xor <2 x i64> {}, {}", &[][]u8[a16_0, b16_0]);
+        p16_1 := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(pp), copy(off16)]);
+        q16_1 := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(qp), off16]);
+        a16_1 := def(&mut l, "load <2 x i64>, ptr {}, align 1", &[][]u8[p16_1]);
+        b16_1 := def(&mut l, "load <2 x i64>, ptr {}, align 1", &[][]u8[q16_1]);
+        x16_1 := def(&mut l, "xor <2 x i64> {}, {}", &[][]u8[a16_1, b16_1]);
+        o16 := def(&mut l, "or <2 x i64> {}, {}", &[][]u8[x16_0, x16_1]);
+        bc16 := def(&mut l, "bitcast <2 x i64> {} to i128", &[][]u8[o16]);
+        nz16 := def(&mut l, "icmp ne i128 {}, 0", &[][]u8[bc16]);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[nz16, copy(bfail), copy(bok)]);
+        // >= 32 bytes: 128-byte 4x<4 x i64> loop, then 32-byte <4 x i64> loop, then overlapping tail at n - 32.
+        begin_block(&mut l, b128_chk);
+        ge128 := def(&mut l, "icmp uge i64 {}, 128", &[][]u8[copy(n)]);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[ge128, copy(b128_pre), copy(b32_chk)]);
+        begin_block(&mut l, b128_pre);
+        lim128 := def(&mut l, "sub i64 {}, 128", &[][]u8[copy(n)]);
+        emit(&mut l, "br label %{}", &[][]u8[copy(b128_loop)]);
+        begin_block(&mut l, b128_loop);
+        i128_p := tmp(&mut l);
+        i128_n := tmp(&mut l);
+        emit(&mut l, "{} = phi i64 [ 0, %{} ], [ {}, %{} ]", &[][]u8[copy(i128_p), copy(b128_pre), copy(i128_n), copy(b128_next)]);
+        lp0 := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(pp), copy(i128_p)]);
+        lq0 := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(qp), copy(i128_p)]);
+        va0 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[copy(lp0)]);
+        vb0 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[copy(lq0)]);
+        vx0 := def(&mut l, "xor <4 x i64> {}, {}", &[][]u8[va0, vb0]);
+        lp1 := def(&mut l, "getelementptr i8, ptr {}, i64 32", &[][]u8[copy(lp0)]);
+        lq1 := def(&mut l, "getelementptr i8, ptr {}, i64 32", &[][]u8[copy(lq0)]);
+        va1 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[lp1]);
+        vb1 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[lq1]);
+        vx1 := def(&mut l, "xor <4 x i64> {}, {}", &[][]u8[va1, vb1]);
+        lp2 := def(&mut l, "getelementptr i8, ptr {}, i64 64", &[][]u8[copy(lp0)]);
+        lq2 := def(&mut l, "getelementptr i8, ptr {}, i64 64", &[][]u8[copy(lq0)]);
+        va2 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[lp2]);
+        vb2 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[lq2]);
+        vx2 := def(&mut l, "xor <4 x i64> {}, {}", &[][]u8[va2, vb2]);
+        lp3 := def(&mut l, "getelementptr i8, ptr {}, i64 96", &[][]u8[lp0]);
+        lq3 := def(&mut l, "getelementptr i8, ptr {}, i64 96", &[][]u8[lq0]);
+        va3 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[lp3]);
+        vb3 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[lq3]);
+        vx3 := def(&mut l, "xor <4 x i64> {}, {}", &[][]u8[va3, vb3]);
+        vo0 := def(&mut l, "or <4 x i64> {}, {}", &[][]u8[vx0, vx1]);
+        vo1 := def(&mut l, "or <4 x i64> {}, {}", &[][]u8[vx2, vx3]);
+        vo2 := def(&mut l, "or <4 x i64> {}, {}", &[][]u8[vo0, vo1]);
+        vbc := def(&mut l, "bitcast <4 x i64> {} to i256", &[][]u8[vo2]);
+        vnz := def(&mut l, "icmp ne i256 {}, 0", &[][]u8[vbc]);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[vnz, copy(bfail), copy(b128_next)]);
+        begin_block(&mut l, b128_next);
+        emit(&mut l, "{} = add nuw i64 {}, 128", &[][]u8[copy(i128_n), i128_p]);
+        more128 := def(&mut l, "icmp ule i64 {}, {}", &[][]u8[copy(i128_n), lim128]);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[more128, copy(b128_loop), copy(b32_chk)]);
+        begin_block(&mut l, b32_chk);
+        i32_init := def(&mut l, "phi i64 [ 0, %{} ], [ {}, %{} ]", &[][]u8[copy(b128_chk), copy(i128_n), copy(b128_next)]);
+        lim32 := def(&mut l, "sub i64 {}, 32", &[][]u8[copy(n)]);
+        has32 := def(&mut l, "icmp ule i64 {}, {}", &[][]u8[copy(i32_init), copy(lim32)]);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[has32, copy(b32_loop), copy(b32_tail)]);
+        begin_block(&mut l, b32_loop);
+        i32_p := tmp(&mut l);
+        i32_n := tmp(&mut l);
+        emit(&mut l, "{} = phi i64 [ {}, %{} ], [ {}, %{} ]", &[][]u8[copy(i32_p), i32_init, copy(b32_chk), copy(i32_n), copy(b32_next)]);
+        sp0 := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(pp), copy(i32_p)]);
+        sq0 := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(qp), copy(i32_p)]);
+        sa0 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[sp0]);
+        sb0 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[sq0]);
+        sx0 := def(&mut l, "xor <4 x i64> {}, {}", &[][]u8[sa0, sb0]);
+        sbc := def(&mut l, "bitcast <4 x i64> {} to i256", &[][]u8[sx0]);
+        snz := def(&mut l, "icmp ne i256 {}, 0", &[][]u8[sbc]);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[snz, copy(bfail), copy(b32_next)]);
+        begin_block(&mut l, b32_next);
+        emit(&mut l, "{} = add nuw i64 {}, 32", &[][]u8[copy(i32_n), i32_p]);
+        more32 := def(&mut l, "icmp ule i64 {}, {}", &[][]u8[copy(i32_n), copy(lim32)]);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[more32, copy(b32_loop), copy(b32_tail)]);
+        begin_block(&mut l, b32_tail);
+        tp0 := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[pp, copy(lim32)]);
+        tq0 := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[qp, lim32]);
+        ta0 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[tp0]);
+        tb0 := def(&mut l, "load <4 x i64>, ptr {}, align 1", &[][]u8[tq0]);
+        tx0 := def(&mut l, "xor <4 x i64> {}, {}", &[][]u8[ta0, tb0]);
+        tbc := def(&mut l, "bitcast <4 x i64> {} to i256", &[][]u8[tx0]);
+        tnz := def(&mut l, "icmp ne i256 {}, 0", &[][]u8[tbc]);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[tnz, copy(bfail), copy(bok)]);
+        begin_block(&mut l, bfail);
+        emit(&mut l, "br label %{}", &[][]u8[copy(bdone)]);
+        begin_block(&mut l, bok);
+        emit(&mut l, "br label %{}", &[][]u8[copy(bdone)]);
+        begin_block(&mut l, bdone);
+        res := def(&mut l, "phi i64 [ 0, %{} ], [ 1, %{} ]", &[][]u8[bfail, bok]);
+        set_reg(&mut l, "rax", res);
+        set_reg(&mut l, "rdx", "0");
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    if eq(target, "rt_zero") && (l.verify == 0) {
+        dst := get_reg(&mut l, "rdi");
+        cnt := get_reg(&mut l, "rsi");
+        dp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[dst]);
+        emit(&mut l, "call void @llvm.memset.p0.i64(ptr {}, i8 0, i64 {}, i1 false)", &[][]u8[dp, cnt]);
+        set_reg(&mut l, "rax", "0");
+        set_reg(&mut l, "rdx", "0");
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    if eq(target, "rt_array_rep") && (l.verify == 0) {
+        w := get_reg(&mut l, "rsi");
+        wi := parse_int(w);
+        if (wi.ok != 0) && ((wi.v == 1) || (wi.v == 2) || (wi.v == 4) || (wi.v == 8)) {
+            dst := get_reg(&mut l, "rdi");
+            cnt := get_reg(&mut l, "rdx");
+            dp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[dst]);
+            if wi.v == 1 {
+                val := def(&mut l, "load i8, ptr {}, align 1", &[][]u8[copy(dp)]);
+                emit(&mut l, "call void @llvm.memset.p0.i64(ptr {}, i8 {}, i64 {}, i1 false)", &[][]u8[dp, val, cnt]);
+            } else {
+                mut ty := copy("i64");
+                if wi.v == 2 {
+                    ty = copy("i16");
+                } else if wi.v == 4 {
+                    ty = copy("i32");
+                }
+                val := def(&mut l, "load {}, ptr {}, align 1", &[][]u8[copy(ty), copy(dp)]);
+                isz := def(&mut l, "icmp eq {} {}, 0", &[][]u8[copy(ty), copy(val)]);
+                bzero := fresh_block(&mut l);
+                bpre := fresh_block(&mut l);
+                bloop := fresh_block(&mut l);
+                bdone := fresh_block(&mut l);
+                emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[isz, copy(bzero), copy(bpre)]);
+                begin_block(&mut l, bzero);
+                tot := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(cnt), copy(w)]);
+                emit(&mut l, "call void @llvm.memset.p0.i64(ptr {}, i8 0, i64 {}, i1 false)", &[][]u8[copy(dp), tot]);
+                emit(&mut l, "br label %{}", &[][]u8[copy(bdone)]);
+                begin_block(&mut l, bpre);
+                gt1 := def(&mut l, "icmp ugt i64 {}, 1", &[][]u8[copy(cnt)]);
+                emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[gt1, copy(bloop), copy(bdone)]);
+                begin_block(&mut l, bloop);
+                iv := tmp(&mut l);
+                iv1 := tmp(&mut l);
+                emit(&mut l, "{} = phi i64 [ 1, %{} ], [ {}, %{} ]", &[][]u8[copy(iv), copy(bpre), copy(iv1), copy(bloop)]);
+                ep := def(&mut l, "getelementptr {}, ptr {}, i64 {}", &[][]u8[copy(ty), dp, copy(iv)]);
+                emit(&mut l, "store {} {}, ptr {}, align 1", &[][]u8[ty, val, ep]);
+                emit(&mut l, "{} = add i64 {}, 1", &[][]u8[copy(iv1), iv]);
+                more := def(&mut l, "icmp ult i64 {}, {}", &[][]u8[iv1, cnt]);
+                emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[more, bloop, copy(bdone)]);
+                begin_block(&mut l, bdone);
+            }
+            set_reg(&mut l, "rax", "0");
+            set_reg(&mut l, "rdx", "0");
+            set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+            set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+            clear_args(&mut l);
+            return true;
+        }
     }
     if eq(target, "rt_xchg") && (l.verify == 0) {
         pv := get_reg(&mut l, "rdi");
@@ -4007,8 +4535,7 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
     }
     // `v.len()`: the header's length word, tagged as a header load.
     if eq(target, "rt_len") && (l.verify == 0) {
-        s := get_reg(&mut l, "rdi");
-        h := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[s]);
+        h := arg_ptr(&mut l, 0);
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[h]);
         n := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[lp]);
         set_reg(&mut l, "rax", n);
@@ -4017,25 +4544,184 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         clear_args(&mut l);
         return true;
     }
-    if eq(target, "rt_pop") && (l.verify == 0) {
+    // `bytes[i] = v`: inline bounds + byte-range check and byte store, keeping header provenance.
+    if eq(target, "rt_write") && (l.verify == 0) {
+        h := arg_ptr(&mut l, 0);
+        i := get_reg(&mut l, "rsi");
+        v := get_reg(&mut l, "rdx");
+        lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(h)]);
+        len := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[lp]);
+        ok := def(&mut l, "icmp ult i64 {}, {}", &[][]u8[copy(i), copy(len)]);
+        good := fresh_block(&mut l);
+        wrong := fresh_block(&mut l);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[ok, copy(good), copy(wrong)]);
+        begin_block(&mut l, wrong);
+        site_hint(&mut l);
+        rt_call_void(&mut l, "rt_fail", &[][]u8[copy("1"), copy(i), len]);
+        emit(&mut l, "unreachable", &[][]u8());
+        begin_block(&mut l, good);
+        vok := def(&mut l, "icmp ule i64 {}, 255", &[][]u8[copy(v)]);
+        vgood := fresh_block(&mut l);
+        vwrong := fresh_block(&mut l);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[vok, copy(vgood), copy(vwrong)]);
+        begin_block(&mut l, vwrong);
+        site_hint(&mut l);
+        rt_call_void(&mut l, "rt_fail", &[][]u8[copy("9"), copy(v), copy("0")]);
+        emit(&mut l, "unreachable", &[][]u8());
+        begin_block(&mut l, vgood);
+        d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
+        p := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, i]);
+        b := def(&mut l, "trunc i64 {} to i8", &[][]u8[v]);
+        emit(&mut l, "store i8 {}, ptr {}, align 1, !tbaa !3", &[][]u8[b, p]);
+        set_reg(&mut l, "rax", "0");
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    // Inline view-pair construction (`&v[a..b]`, `&mut v[..]`, `&arr[a..b]`): preserves `s`/`dst`
+    // pointer provenance so SROA keeps local slice descriptors in SSA registers instead of
+    // escaping them via `ptrtoint` to an out-of-line runtime helper.
+    if (l.verify == 0) && (eq(target, "rt_slice_into_ok") || eq(target, "rt_vslice_into_ok")
+        || eq(target, "rt_aslice_into_ok") || eq(target, "rt_slice_into")
+        || eq(target, "rt_vslice_into") || eq(target, "rt_aslice_into")) {
+        is_aslice := eq(target, "rt_aslice_into") || eq(target, "rt_aslice_into_ok");
+        is_checked := eq(target, "rt_slice_into") || eq(target, "rt_vslice_into") || eq(target, "rt_aslice_into");
+        has_w := !eq(target, "rt_slice_into") && !eq(target, "rt_slice_into_ok");
+        a := get_reg(&mut l, "rsi");
+        b := get_reg(&mut l, "rdx");
+        mut w := []u8();
+        if has_w {
+            w = get_reg(&mut l, "rcx");
+        }
+        mut dst_idx: u64 = 3;
+        if eq(target, "rt_vslice_into") || eq(target, "rt_vslice_into_ok") || eq(target, "rt_aslice_into_ok") {
+            dst_idx = 4;
+        } else if eq(target, "rt_aslice_into") {
+            dst_idx = 5;
+        }
+        sh := arg_ptr(&mut l, 0);
+        if is_checked {
+            mut len := []u8();
+            if is_aslice {
+                len = get_reg(&mut l, "r8");
+            } else {
+                lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(sh)]);
+                len = def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[lp]);
+            }
+            bad1 := def(&mut l, "icmp ult i64 {}, {}", &[][]u8[copy(b), copy(a)]);
+            bad2 := def(&mut l, "icmp ult i64 {}, {}", &[][]u8[len, copy(b)]);
+            bad := def(&mut l, "or i1 {}, {}", &[][]u8[bad1, bad2]);
+            good := fresh_block(&mut l);
+            wrong := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[bad, copy(wrong), copy(good)]);
+            begin_block(&mut l, wrong);
+            site_hint(&mut l);
+            rt_call_void(&mut l, "rt_fail", &[][]u8[copy("7"), copy(a), copy(b)]);
+            emit(&mut l, "unreachable", &[][]u8());
+            begin_block(&mut l, good);
+        }
+        mut data_p := []u8();
+        if is_aslice {
+            data_p = sh;
+        } else {
+            data_p = def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[sh]);
+        }
+        mut boff := copy(a);
+        if has_w {
+            boff = def(&mut l, "mul i64 {}, {}", &[][]u8[copy(a), w]);
+        }
+        p := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[data_p, boff]);
+        nlen := def(&mut l, "sub i64 {}, {}", &[][]u8[b, a]);
+        dst_p := arg_ptr(&mut l, dst_idx);
+        emit(&mut l, "store ptr {}, ptr {}, align 8", &[][]u8[p, copy(dst_p)]);
+        dst8 := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(dst_p)]);
+        emit(&mut l, "store i64 {}, ptr {}, align 8", &[][]u8[nlen, dst8]);
+        set_reg(&mut l, "rax", get_reg(&mut l, arg_reg(dst_idx)));
+        prov_set(&mut l, "rax", dst_p, 0);
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    if (l.verify == 0) && (eq(target, "rt_pop") || eq(target, "rt_pop4") || eq(target, "rt_pop2") || eq(target, "rt_popb")
+        || eq(target, "rt_pop_quiet") || eq(target, "rt_pop4_quiet") || eq(target, "rt_pop2_quiet") || eq(target, "rt_popb_quiet")) {
+        quiet := ends(target, "_quiet");
+        mut pwidth: u64 = 8;
+        if eq(target, "rt_pop4") || eq(target, "rt_pop4_quiet") {
+            pwidth = 4;
+        } else if eq(target, "rt_pop2") || eq(target, "rt_pop2_quiet") {
+            pwidth = 2;
+        } else if eq(target, "rt_popb") || eq(target, "rt_popb_quiet") {
+            pwidth = 1;
+        }
         s := get_reg(&mut l, "rdi");
         h := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[s]);
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(h)]);
         n := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(lp)]);
         empty := def(&mut l, "icmp eq i64 {}, 0", &[][]u8[copy(n)]);
         good := fresh_block(&mut l);
+        if quiet {
+            empty_b := fresh_block(&mut l);
+            done_b := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[empty, copy(empty_b), copy(good)]);
+            begin_block(&mut l, empty_b);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done_b)]);
+            begin_block(&mut l, good);
+            last := def(&mut l, "sub i64 {}, 1", &[][]u8[copy(n)]);
+            d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
+            ep := emit_elem_gep(&mut l, d, last, pwidth, false);
+            mut v := []u8();
+            if pwidth == 8 {
+                v = def(&mut l, "load i64, ptr {}, align 8, !tbaa !3", &[][]u8[ep]);
+            } else if pwidth == 4 {
+                raw32 := def(&mut l, "load i32, ptr {}, align 4, !tbaa !3", &[][]u8[ep]);
+                v = def(&mut l, "zext i32 {} to i64", &[][]u8[raw32]);
+            } else if pwidth == 2 {
+                raw16 := def(&mut l, "load i16, ptr {}, align 2, !tbaa !3", &[][]u8[ep]);
+                v = def(&mut l, "zext i16 {} to i64", &[][]u8[raw16]);
+            } else {
+                raw8 := def(&mut l, "load i8, ptr {}, align 1, !tbaa !3", &[][]u8[ep]);
+                v = def(&mut l, "zext i8 {} to i64", &[][]u8[raw8]);
+            }
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[last, lp]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done_b)]);
+            begin_block(&mut l, done_b);
+            res := def(&mut l, "phi i64 [ 0, %{} ], [ {}, %{} ]", &[][]u8[empty_b, v, good]);
+            set_reg(&mut l, "rax", res);
+            set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+            set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+            clear_args(&mut l);
+            return true;
+        }
         wrong := fresh_block(&mut l);
         emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[empty, copy(wrong), copy(good)]);
         begin_block(&mut l, wrong);
         site_hint(&mut l);
-        rt_call_void(&mut l, "rt_fail", &[][]u8[copy("8"), copy("0"), copy("0")]);
+        if pwidth == 8 {
+            rt_call_void(&mut l, "rt_fail", &[][]u8[copy("8"), copy("0"), copy("0")]);
+        } else {
+            l.calls.push(copy("rt_abort"));
+            emit(&mut l, "call {i64, i64} @\"rt_abort\"(i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)", &[][]u8());
+        }
         emit(&mut l, "unreachable", &[][]u8());
         begin_block(&mut l, good);
         last := def(&mut l, "sub i64 {}, 1", &[][]u8[copy(n)]);
         d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
-        off := def(&mut l, "mul i64 {}, 8", &[][]u8[copy(last)]);
-        ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-        v := def(&mut l, "load i64, ptr {}, align 8, !tbaa !3", &[][]u8[ep]);
+        ep := emit_elem_gep(&mut l, d, last, pwidth, false);
+        mut v := []u8();
+        if pwidth == 8 {
+            v = def(&mut l, "load i64, ptr {}, align 8, !tbaa !3", &[][]u8[ep]);
+        } else if pwidth == 4 {
+            raw32 := def(&mut l, "load i32, ptr {}, align 4, !tbaa !3", &[][]u8[ep]);
+            v = def(&mut l, "zext i32 {} to i64", &[][]u8[raw32]);
+        } else if pwidth == 2 {
+            raw16 := def(&mut l, "load i16, ptr {}, align 2, !tbaa !3", &[][]u8[ep]);
+            v = def(&mut l, "zext i16 {} to i64", &[][]u8[raw16]);
+        } else {
+            raw8 := def(&mut l, "load i8, ptr {}, align 1, !tbaa !3", &[][]u8[ep]);
+            v = def(&mut l, "zext i8 {} to i64", &[][]u8[raw8]);
+        }
         emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[last, lp]);
         set_reg(&mut l, "rax", v);
         set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
@@ -4089,6 +4775,10 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         checked = true;
         dynamic_w = true;
     }
+    if eq(target, "rt_slotwu") {
+        width = 1;
+        dynamic_w = true;
+    }
     if width == 0 {
         return false;
     }
@@ -4114,13 +4804,12 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         }
         return false;
     }
-    s := get_reg(&mut l, "rdi");
     i := get_reg(&mut l, "rsi");
     mut dynw := []u8();
     if dynamic_w {
         dynw = get_reg(&mut l, "rdx");
     }
-    h := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[s]);
+    h := arg_ptr(&mut l, 0);
     // The header's fields as read at the head of a stable loop region this access is inside, else
     // read here.
     kid := reg_index("rdi") + 1;
@@ -4155,24 +4844,28 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
     } else {
         d = def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
     }
-    mut off := []u8();
+    mut p := []u8();
     if dynamic_w {
-        off = def(&mut l, "mul i64 {}, {}", &[][]u8[copy(i), dynw]);
-    } else if width == 1 {
-        off = copy(i);
+        cw := const_sized_width(dynw);
+        if cw != 0 {
+            p = emit_elem_gep(&mut l, d, i, cw, false);
+        } else {
+            off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(i), dynw]);
+            p = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+        }
     } else {
-        off = def(&mut l, "mul i64 {}, {}", &[][]u8[copy(i), copy_width(width)]);
+        p = emit_elem_gep(&mut l, d, i, width, false);
     }
-    p := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
     if value != 0 {
         ty := width_type(value);
         v := def(&mut l, "load {}, ptr {}, align 1, !tbaa !3", &[][]u8[copy(ty), p]);
         z := def(&mut l, "zext {} {} to i64", &[][]u8[ty, v]);
         set_reg(&mut l, "rax", z);
     } else {
-        r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[p]);
+        r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(p)]);
         set_add(&mut l.evals, r);
         set_reg(&mut l, "rax", r);
+        prov_set(&mut l, "rax", p, 0);
     }
     set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
     set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
@@ -4289,6 +4982,26 @@ fn verify_current(l: &mut L, k: u64) {
     verify_or_abort(&mut l, same);
     return;
 }
+fn emit_elem_gep(l: &mut L, base: &[u8], idx: &[u8], width: u64, is_inbounds: bool) -> []u8 {
+    mut ib := copy("");
+    if is_inbounds {
+        ib = copy("inbounds ");
+    }
+    if width == 8 {
+        return def(&mut l, "getelementptr {}i64, ptr {}, i64 {}", &[][]u8[ib, copy(base), copy(idx)]);
+    }
+    if width == 4 {
+        return def(&mut l, "getelementptr {}i32, ptr {}, i64 {}", &[][]u8[ib, copy(base), copy(idx)]);
+    }
+    if width == 2 {
+        return def(&mut l, "getelementptr {}i16, ptr {}, i64 {}", &[][]u8[ib, copy(base), copy(idx)]);
+    }
+    if width == 1 {
+        return def(&mut l, "getelementptr {}i8, ptr {}, i64 {}", &[][]u8[ib, copy(base), copy(idx)]);
+    }
+    off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(idx), copy_width(width)]);
+    return def(&mut l, "getelementptr {}i8, ptr {}, i64 {}", &[][]u8[ib, copy(base), off]);
+}
 fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
     i := get_reg(&mut l, "rsi");
     if l.verify != 0 {
@@ -4306,11 +5019,12 @@ fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
         emit(&mut l, "unreachable", &[][]u8());
         begin_block(&mut l, good);
     }
-    off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(i), copy_width(width)]);
-    p := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(l.edptr[k][..]), off]);
-    r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[p]);
+    base := copy(l.edptr[k][..]);
+    p := emit_elem_gep(&mut l, base, i, width, false);
+    r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(p)]);
     set_add(&mut l.evals, r);
     set_reg(&mut l, "rax", r);
+    prov_set(&mut l, "rax", p, 0);
     set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
     set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
     clear_args(&mut l);
@@ -4321,7 +5035,6 @@ fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
 // would; the address is a `getelementptr` on the array's own pointer, so it keeps the provenance
 // of the frame aggregate or record the array lives in and LLVM can keep elements in registers.
 fn array_element(l: &mut L, target: &[u8]) {
-    base := get_reg(&mut l, "rdi");
     i := get_reg(&mut l, "rsi");
     mut w := get_reg(&mut l, "rdx");
     if eq(target, "rt_aslot") {
@@ -4337,11 +5050,18 @@ fn array_element(l: &mut L, target: &[u8]) {
         emit(&mut l, "unreachable", &[][]u8());
         begin_block(&mut l, good);
     }
-    p := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[base]);
-    off := def(&mut l, "mul i64 {}, {}", &[][]u8[i, w]);
-    e := def(&mut l, "getelementptr inbounds i8, ptr {}, i64 {}", &[][]u8[p, off]);
-    r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[e]);
+    p := arg_ptr(&mut l, 0);
+    cw := const_sized_width(w);
+    mut e := []u8();
+    if cw != 0 {
+        e = emit_elem_gep(&mut l, p, i, cw, true);
+    } else {
+        off := def(&mut l, "mul i64 {}, {}", &[][]u8[i, w]);
+        e = def(&mut l, "getelementptr inbounds i8, ptr {}, i64 {}", &[][]u8[p, off]);
+    }
+    r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(e)]);
     set_reg(&mut l, "rax", r);
+    prov_set(&mut l, "rax", e, 0);
     set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
     set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
     clear_args(&mut l);
@@ -4413,7 +5133,7 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
     // The slot pointers the argument registers hold (B1 provenance), read before the reset: a
     // reference argument is passed as that pointer, not as an integer (fact_signature's `refs`).
     mut ptrs := [][]u8();
-    if ref_mask(&l, target) != 0 {
+    if (l.pvreg.len() != 0) && ((ref_mask(&l, target) != 0) || rt_uses_argptrs(target)) {
         for i in 6 {
             ptrs.push(reg_slot_ptr(&mut l, arg_reg(i)));
         }
@@ -4632,7 +5352,7 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
             if p.len() != 0 {
                 pp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(p)]);
                 emit(&mut l, "store i64 {}, ptr {}, align 8", &[][]u8[tag, copy(pp)]);
-                sp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[src]);
+                sp := arg_ptr(&mut l, 1);
                 for k in n / 8 {
                     mut so := []u8();
                     num(&mut so, 8 * k);
@@ -5139,10 +5859,19 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
     }
     mut c := []u8();
     put(&mut c, "call ");
-    put(&mut c, result_type(rwords));
+    alloc_ret := (rwords == 1) && is_alloc_ret(target);
+    if alloc_ret {
+        put(&mut c, "noalias ptr");
+    } else {
+        put(&mut c, result_type(rwords));
+    }
     put(&mut c, " @\"");
     put(&mut c, target);
-    put(&mut c, "\"({})");
+    if never_returns(target) {
+        put(&mut c, "\"({}) #0");
+    } else {
+        put(&mut c, "\"({})");
+    }
     pair := def(&mut l, c, &[][]u8[args]);
     if never_returns(target) {
         // A failed check reports and never comes back: it ends the process, or abandons this
@@ -5154,7 +5883,11 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
         return;
     }
     if rwords == 1 {
-        set_reg(&mut l, "rax", pair);
+        mut out_rax := pair;
+        if alloc_ret {
+            out_rax = def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[out_rax]);
+        }
+        set_reg(&mut l, "rax", out_rax);
         set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
         set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
         clear_args(&mut l);
@@ -5253,9 +5986,8 @@ fn lower_indirect_call(l: &mut L, reg: &[u8], facts: &Facts, loaded: u64) {
 // reading whatever is at the address.
 fn unchecked_access(l: &mut L, which: u64) {
     w := rg_width(which);
-    h := get_reg(&mut l, "rdi");
     i := get_reg(&mut l, "rsi");
-    hp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(h)]);
+    hp := arg_ptr(&mut l, 0);
     d := def(&mut l, "load i64, ptr {}, align 8", &[][]u8[copy(hp)]);
     if l.verify != 0 {
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(hp)]);
@@ -5888,6 +6620,14 @@ fn lift_simd(l: &mut L, line: &[u8]) {
     put(&mut t, " {} to i");
     num(&mut t, n);
     bitsv := def(&mut l, t, &[][]u8[c]);
+    if op == 35 {
+        mut zt := copy("zext i");
+        num(&mut zt, n);
+        put(&mut zt, " {} to i64");
+        z := def(&mut l, zt, &[][]u8[bitsv]);
+        set_reg(&mut l, "rax", z);
+        return;
+    }
     mut u := copy("icmp ");
     if op == 22 {
         put(&mut u, "ne i");
@@ -6105,7 +6845,7 @@ fn instruction(l: &mut L, line: &[u8], facts: &Facts, unroll: bool = false) {
             set_reg(&mut l, "rdx", "0");
         }
         set_reg(&mut l, "rcx", "0");
-        if (s.op != 19) && (s.op != 20) && (s.op != 22) && (s.op != 23) && (s.op != 25) {
+        if (s.op != 19) && (s.op != 20) && (s.op != 22) && (s.op != 23) && (s.op != 25) && (s.op != 35) {
             set_reg(&mut l, "rax", "0");
         }
         return;
@@ -6202,9 +6942,17 @@ fn instruction(l: &mut L, line: &[u8], facts: &Facts, unroll: bool = false) {
             bad(&mut l);
             return;
         }
-        sk := op_chain_kind(&l, o[0]);
-        ss := op_chain_slot(&l, o[0]);
-        so := op_chain_off(&l, o[0]);
+        mut sk := op_chain_kind(&l, o[0]);
+        mut ss := op_chain_slot(&l, o[0]);
+        mut so := op_chain_off(&l, o[0]);
+        if sk == 0 {
+            phk := prov_header_slot(&l, o[0]);
+            if phk != 0 {
+                sk = 1;
+                ss = phk - 1;
+                so = 0;
+            }
+        }
         v := value(&mut l, o[0], 64);
         hk := header_operand(&l, o[1]);
         srcr := reg_operand(o[0]);
@@ -6621,7 +7369,12 @@ fn instruction(l: &mut L, line: &[u8], facts: &Facts, unroll: bool = false) {
     if eq(op, "ret") {
         a := get_reg(&mut l, "rax");
         if l.retw == 1 {
-            emit(&mut l, "ret i64 {}", &[][]u8[a]);
+            if is_alloc_ret(l.fname) {
+                rp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[a]);
+                emit(&mut l, "ret ptr {}", &[][]u8[rp]);
+            } else {
+                emit(&mut l, "ret i64 {}", &[][]u8[a]);
+            }
             ends_terminator(&mut l);
             return;
         }
@@ -8044,24 +8797,58 @@ fn address_slots(l: &mut L, instrs: &[[]u8]) {
     mut ymap := map_new(32);
     // Bitmask of argument registers (0..5) written or clobbered by a call before instruction `m`.
     mut written_args: u64 = 0;
+    // Intra-block frame-address tracking per 64-bit GP register (`leaq X(%rbp), %r` followed by
+    // descriptor init stores and then `movq %r, Y(%rbp)` keeps `X(%rbp)` in `reg_addr[ri]`).
+    mut reg_addr := [][]u8();
+    for _ in 16 {
+        reg_addr.push([]u8());
+    }
     for m in instrs.len() {
         line := instrs[m][..];
+        if (line.len() > 0) && (line[line.len() - 1] == 58) {
+            for r in 16 {
+                if reg_addr[r].len() != 0 {
+                    reg_addr[r] = []u8();
+                }
+            }
+            continue;
+        }
         mut sp := 0;
         while (sp < line.len()) && (line[sp] != 32) {
             sp += 1;
         }
         if starts(line, "call") {
             written_args = 63;
+            for r in 16 {
+                if reg_addr[r].len() != 0 {
+                    reg_addr[r] = []u8();
+                }
+            }
             if sp >= line.len() {
                 continue;
             }
         }
         if sp >= line.len() {
+            if eq(line, "cqto") || eq(line, "cdq") || eq(line, "ret") || eq(line, "retq") {
+                for r in 16 {
+                    if reg_addr[r].len() != 0 {
+                        reg_addr[r] = []u8();
+                    }
+                }
+            }
             continue;
         }
         op := sub(line, 0, sp);
         o := operands(sub(line, sp + 1, line.len()));
         if o.len() == 0 {
+            continue;
+        }
+        if starts(op, "j") {
+            for r in 16 {
+                if reg_addr[r].len() != 0 {
+                    reg_addr[r] = []u8();
+                }
+            }
             continue;
         }
         // The address of a slot taken: it may be written through the pointer.
@@ -8073,16 +8860,12 @@ fn address_slots(l: &mut L, instrs: &[[]u8]) {
         if has(last, "(%rbp)") {
             // A write to slot `last`: the address-store form, or anything else.
             mut x := []u8();
-            if eq(op, "movq") && (o.len() == 2) && (m > 0) && (o[0].len() > 1) && (o[0][0] == 37) {
-                prev := instrs[m - 1][..];
-                mut psp := 0;
-                while (psp < prev.len()) && (prev[psp] != 32) {
-                    psp += 1;
-                }
-                if (psp < prev.len()) && eq(sub(prev, 0, psp), "leaq") {
-                    po := operands(sub(prev, psp + 1, prev.len()));
-                    if (po.len() == 2) && eq(po[1], o[0]) && has(po[0], "(%rbp)") {
-                        x = po[0].clone();
+            if eq(op, "movq") && (o.len() == 2) && (o[0].len() > 1) && (o[0][0] == 37) {
+                sr := reg_operand(o[0]);
+                if sr.len() != 0 {
+                    sri := reg_index(sr);
+                    if (sri < 16) && (reg_addr[sri].len() != 0) {
+                        x = reg_addr[sri].clone();
                     }
                 }
             }
@@ -8111,7 +8894,52 @@ fn address_slots(l: &mut L, instrs: &[[]u8]) {
                 }
             }
         }
-        if (last.len() > 1) && (last[0] == 37) {
+        // Update per-register frame-address tracking.
+        if eq(op, "leaq") && (o.len() == 2) && has(o[0], "(%rbp)") {
+            dr := reg_operand(o[1]);
+            if dr.len() != 0 {
+                dri := reg_index(dr);
+                if dri < 16 {
+                    reg_addr[dri] = o[0].clone();
+                }
+            }
+        } else if eq(op, "movq") && (o.len() == 2) && (o[0].len() > 1) && (o[0][0] == 37) && (last.len() > 1) && (last[0] == 37) {
+            sr := reg_operand(o[0]);
+            dr := reg_operand(last);
+            if (sr.len() != 0) && (dr.len() != 0) {
+                sri := reg_index(sr);
+                dri := reg_index(dr);
+                if (sri < 16) && (dri < 16) {
+                    reg_addr[dri] = reg_addr[sri].clone();
+                }
+            }
+        } else if eq(op, "cmpq") || eq(op, "cmpl") || eq(op, "cmpw") || eq(op, "cmpb") || eq(op, "testq") || eq(op, "testl") || eq(op, "testb") || eq(op, "pushq") {
+            // Flag-setting / stack-pushing ops do not overwrite GP registers.
+        } else {
+            if (last.len() > 1) && (last[0] == 37) {
+                dn := reg_name(sub(last, 1, last.len()));
+                if dn.len() != 0 {
+                    dri := reg_index(dn);
+                    if dri < 16 {
+                        reg_addr[dri] = []u8();
+                    }
+                }
+            }
+            if starts(op, "xchg") || starts(op, "cmpxchg") || eq(op, "idivq") || eq(op, "divq") || ((eq(op, "imulq") || eq(op, "mulq")) && (o.len() == 1)) {
+                reg_addr[0] = []u8();
+                reg_addr[3] = []u8();
+                if (o.len() == 2) && (o[0].len() > 1) && (o[0][0] == 37) {
+                    sn := reg_name(sub(o[0], 1, o[0].len()));
+                    if sn.len() != 0 {
+                        sri := reg_index(sn);
+                        if sri < 16 {
+                            reg_addr[sri] = []u8();
+                        }
+                    }
+                }
+            }
+        }
+        if (last.len() > 1) && (last[0] == 37) && !eq(op, "cmpq") && !eq(op, "cmpl") && !eq(op, "cmpw") && !eq(op, "cmpb") && !eq(op, "testq") && !eq(op, "testl") && !eq(op, "testb") && !eq(op, "pushq") {
             dk := arg_index(reg_name(sub(last, 1, last.len())));
             if dk < 6 {
                 written_args = written_args | (1 << dk);
@@ -9347,6 +10175,7 @@ fn lower_function(l: &mut L, lines: &[[]u8], f: &Func, facts: &Facts) {
     l.body = []u8();
     l.ebase = []u64[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     l.eptrs = set_new(64);
+    l.hptrs = set_new(32);
     l.sitepath = []u8();
     l.fn_sitepath = []u8();
     l.fn_siteline = 0;
@@ -9374,6 +10203,8 @@ fn lower_function(l: &mut L, lines: &[[]u8], f: &Func, facts: &Facts) {
     l.hslots = []u64();
     l.hwhat = []u64();
     l.hwidth = []u64();
+    l.hslot_idx = []u64();
+    l.hesc_slots = []u64();
     l.eon = []u64();
     l.edata = [][]u8();
     l.elen = [][]u8();
@@ -9409,6 +10240,7 @@ fn lower_function(l: &mut L, lines: &[[]u8], f: &Func, facts: &Facts) {
     l.curline = []u8();
     l.area = [][]u8();
     l.entryextra = []u8();
+    l.has_gcap = 0;
     l.outer = [][]u8();
     l.outeropen = 0;
     l.areaopen = 0;
@@ -10008,9 +10840,6 @@ fn merge_failures(body: &[u8]) -> []u8 {
             merge[k] = 1;
         }
     }
-    if c_callee.len() == 0 {
-        return copy(body);
-    }
     mut drop := []u64[0; n];
     mut jump := []u64[0; n];
     // A failure that is not merged keeps its block, with the unread words zeroed.
@@ -10023,6 +10852,121 @@ fn merge_failures(body: &[u8]) -> []u8 {
         } else {
             alone[c_call[x]] = x + 1;
         }
+    }
+    // Also zero unread operands on traps without a `grail.site.` store (e.g. closures) so
+    // hot-loop values are not spilled to the stack solely for a cold failure call.
+    mut siteless_any := false;
+    for j in n {
+        if (alone[j] != 0) || (drop[j] != 0) || (j + 1 >= n) || !starts(lines[j + 1], "unreachable") {
+            continue;
+        }
+        mut call := copy(lines[j]);
+        if starts(call, "%") {
+            mut eqat := 0;
+            while (eqat + 2 < call.len()) && !occurs_at(call, eqat, " = ") {
+                eqat += 1;
+            }
+            if eqat + 2 >= call.len() {
+                continue;
+            }
+            call = sub(call, eqat + 3, call.len());
+        }
+        mut which := 2;
+        mut ret_ty := []u8();
+        for k in 2 {
+            mut head2 := copy("call {i64, i64} @\"");
+            put(&mut head2, callees[k]);
+            put(&mut head2, "\"");
+            put(&mut head2, "(");
+            if starts(call, head2) {
+                which = k;
+                ret_ty = copy("{i64, i64}");
+            }
+            mut head1 := copy("call i64 @\"");
+            put(&mut head1, callees[k]);
+            put(&mut head1, "\"");
+            put(&mut head1, "(");
+            if starts(call, head1) {
+                which = k;
+                ret_ty = copy("i64");
+            }
+        }
+        if which == 2 {
+            continue;
+        }
+        mut lp := 0;
+        while (lp < call.len()) && (call[lp] != 40) {
+            lp += 1;
+        }
+        mut rp := lp;
+        while (rp < call.len()) && (call[rp] != 41) {
+            rp += 1;
+        }
+        if rp >= call.len() {
+            continue;
+        }
+        inner := sub(call, lp + 1, rp);
+        if has(inner, "(") {
+            continue;
+        }
+        mut args := [][]u8();
+        mut ok := true;
+        mut st := 0;
+        for q in inner.len() + 1 {
+            if (q == inner.len()) || ((inner[q] == 44) && (q + 1 < inner.len()) && (inner[q + 1] == 32)) {
+                a := sub(inner, st, q);
+                if !starts(a, "i64 ") {
+                    ok = false;
+                }
+                args.push(sub(a, 4, a.len()));
+                st = q + 2;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        mut kind_at := 2;
+        if which == 1 {
+            kind_at = 0;
+        }
+        mut used := 7;
+        if kind_at < args.len() {
+            kind := decimal_const(args[kind_at]);
+            if (kind == 2) || (kind == 3) || (kind == 4) || (kind == 5) || (kind == 6) || (kind == 8) || (kind == 11) || (kind == 12) || (kind == 13) || (kind == 17) || (kind == 18) {
+                used = 1 << kind_at;
+            }
+        }
+        mut changed := false;
+        for w in args.len() {
+            if (((used >> w) & 1) == 0) && !eq(args[w], "0") {
+                args[w] = copy("0");
+                changed = true;
+            }
+        }
+        if !changed {
+            continue;
+        }
+        mut dbg := []u8();
+        mut d := rp;
+        while (d + 6 < call.len()) && !occurs_at(call, d, ", !dbg") {
+            d += 1;
+        }
+        if d + 6 < call.len() {
+            dbg = sub(call, d, call.len());
+        }
+        c_callee.push(which);
+        c_store.push(j);
+        c_call.push(j);
+        c_label.push([]u8());
+        c_site.push([]u8());
+        c_args.push(args);
+        c_dbg.push(dbg);
+        c_ret.push(ret_ty);
+        alone[j] = c_callee.len();
+        siteless_any = true;
+    }
+    if (c_callee.len() == 0) && !siteless_any {
+        return copy(body);
     }
     mut out := []u8();
     for i in n {
@@ -10043,7 +10987,7 @@ fn merge_failures(body: &[u8]) -> []u8 {
                 put(&mut out, "i64 ");
                 put(&mut out, c_args[x][w]);
             }
-            put(&mut out, ")");
+            put(&mut out, ") #0");
             put(&mut out, c_dbg[x]);
             out.push(10);
             continue;
@@ -10133,7 +11077,7 @@ fn merge_failures(body: &[u8]) -> []u8 {
             put(&mut out, ".");
             num(&mut out, w);
         }
-        put(&mut out, ")");
+        put(&mut out, ") #0");
         put(&mut out, c_dbg[first]);
         put(&mut out, "\nunreachable");
         put(&mut out, c_dbg[first]);
@@ -11959,7 +12903,7 @@ fn rg_frame_op(op: &[u8]) -> bool {
 }
 // The only calls a fill loop's body may make: ones that cannot shrink or rebind a vector.
 fn rg_fill_call_ok(target: &[u8]) -> bool {
-    return eq(target, "rt_abort") || eq(target, "rt_int_cast") || eq(target, "rt_f32_from_int")
+    return eq(target, "rt_abort") || eq(target, "rt_int_cast") || eq(target, "rt_int_cast_fail") || eq(target, "rt_f32_from_int")
         || eq(target, "rt_f64_op") || eq(target, "rt_f32_round") || eq(target, "rt_len")
         || starts(target, "rt_at") || starts(target, "rt_slot") || starts(target, "rt_push");
 }
@@ -12843,6 +13787,7 @@ fn header(out: &mut []u8) {
     put(&mut out, "attributes #1 = { nounwind \"no-builtins\" }\n");
     put(&mut out, "attributes #2 = { \"target-features\"=\"-outline-atomics\" }\n");
     put(&mut out, "attributes #3 = { \"target-features\"=\"+m,+a,+f,+d\" }\n");
+    put(&mut out, "attributes #4 = { cold noinline nounwind }\n");
     put(&mut out, "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n");
     put(&mut out, "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n");
     put(&mut out, "declare void @llvm.assume(i1)\n");
@@ -12854,6 +13799,9 @@ fn header(out: &mut []u8) {
     put(&mut out, "declare double @llvm.ceil.f64(double)\n");
     put(&mut out, "declare double @llvm.trunc.f64(double)\n");
     put(&mut out, "declare double @llvm.round.f64(double)\n");
+    put(&mut out, "declare i64 @llvm.ctpop.i64(i64)\n");
+    put(&mut out, "declare i64 @llvm.ctlz.i64(i64, i1)\n");
+    put(&mut out, "declare i64 @llvm.cttz.i64(i64, i1)\n");
     simd_overflow_decls(&mut out, "i8", true, 32);
     simd_overflow_decls(&mut out, "i32", true, 8);
     simd_overflow_decls(&mut out, "i32", false, 8);
@@ -12865,9 +13813,517 @@ fn header(out: &mut []u8) {
     put(&mut out, "declare <4 x double> @llvm.fma.v4f64(<4 x double>, <4 x double>, <4 x double>)\n");
     put(&mut out, "define internal void @\"rt_abort.cold\"() noreturn cold noinline nounwind \"frame-pointer\"=\"non-leaf\" {\n  call {i64, i64} @\"rt_abort\"(i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)\n  unreachable\n}\n");
     // LLVM may turn copy and fill loops into these calls; Grail programs have no libc.
-    put(&mut out, "define weak ptr @\"memset\"(ptr %d, i32 %c, i64 %n) #1 {\nentry:\n  %b = trunc i32 %c to i8\n  br label %loop\nloop:\n  %i = phi i64 [0, %entry], [%i1, %body]\n  %done = icmp eq i64 %i, %n\n  br i1 %done, label %exit, label %body\nbody:\n  %p = getelementptr i8, ptr %d, i64 %i\n  store i8 %b, ptr %p\n  %i1 = add i64 %i, 1\n  br label %loop\nexit:\n  ret ptr %d\n}\n");
-    put(&mut out, "define weak ptr @\"memcpy\"(ptr noalias %d, ptr noalias %s, i64 %n) #1 {\nentry:\n  br label %loop\nloop:\n  %i = phi i64 [0, %entry], [%i1, %body]\n  %done = icmp eq i64 %i, %n\n  br i1 %done, label %exit, label %body\nbody:\n  %q = getelementptr i8, ptr %s, i64 %i\n  %v = load i8, ptr %q\n  %p = getelementptr i8, ptr %d, i64 %i\n  store i8 %v, ptr %p\n  %i1 = add i64 %i, 1\n  br label %loop\nexit:\n  ret ptr %d\n}\n");
-    put(&mut out, "define weak ptr @\"memmove\"(ptr %d, ptr %s, i64 %n) #1 {\nentry:\n  %fwd = icmp ult ptr %d, %s\n  br i1 %fwd, label %f, label %b\nf:\n  %i = phi i64 [0, %entry], [%i1, %fb]\n  %fdone = icmp eq i64 %i, %n\n  br i1 %fdone, label %exit, label %fb\nfb:\n  %fq = getelementptr i8, ptr %s, i64 %i\n  %fv = load i8, ptr %fq\n  %fp = getelementptr i8, ptr %d, i64 %i\n  store i8 %fv, ptr %fp\n  %i1 = add i64 %i, 1\n  br label %f\nb:\n  %j = phi i64 [%n, %entry], [%j1, %bb]\n  %bdone = icmp eq i64 %j, 0\n  br i1 %bdone, label %exit, label %bb\nbb:\n  %j1 = sub i64 %j, 1\n  %bq = getelementptr i8, ptr %s, i64 %j1\n  %bv = load i8, ptr %bq\n  %bp = getelementptr i8, ptr %d, i64 %j1\n  store i8 %bv, ptr %bp\n  br label %b\nexit:\n  ret ptr %d\n}\n");
+    // Overlapping loads/stores handle small lengths branchlessly; 64-byte vector loops
+    // (`<4 x i64>`, `align 1`) compile to AVX2/SSE2/NEON/RV64 wide ops under `no-builtins`.
+    put(&mut out, "define weak ptr @\"memset\"(ptr %d, i32 %c, i64 %n) #1 {\n");
+    put(&mut out, "entry:\n");
+    put(&mut out, "  %z = icmp eq i64 %n, 0\n");
+    put(&mut out, "  br i1 %z, label %exit, label %nz\n");
+    put(&mut out, "nz:\n");
+    put(&mut out, "  %b = trunc i32 %c to i8\n");
+    put(&mut out, "  %lt4 = icmp ult i64 %n, 4\n");
+    put(&mut out, "  br i1 %lt4, label %s1_3, label %ge4\n");
+    put(&mut out, "s1_3:\n");
+    put(&mut out, "  store i8 %b, ptr %d, align 1\n");
+    put(&mut out, "  %mid = lshr i64 %n, 1\n");
+    put(&mut out, "  %pm = getelementptr i8, ptr %d, i64 %mid\n");
+    put(&mut out, "  store i8 %b, ptr %pm, align 1\n");
+    put(&mut out, "  %n1 = sub i64 %n, 1\n");
+    put(&mut out, "  %pe = getelementptr i8, ptr %d, i64 %n1\n");
+    put(&mut out, "  store i8 %b, ptr %pe, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "ge4:\n");
+    put(&mut out, "  %bz = zext i8 %b to i64\n");
+    put(&mut out, "  %w64 = mul i64 %bz, 72340172838076673\n");
+    put(&mut out, "  %le8 = icmp ule i64 %n, 8\n");
+    put(&mut out, "  br i1 %le8, label %s4_8, label %gt8\n");
+    put(&mut out, "s4_8:\n");
+    put(&mut out, "  %w32 = trunc i64 %w64 to i32\n");
+    put(&mut out, "  store i32 %w32, ptr %d, align 1\n");
+    put(&mut out, "  %n4 = sub i64 %n, 4\n");
+    put(&mut out, "  %p4 = getelementptr i8, ptr %d, i64 %n4\n");
+    put(&mut out, "  store i32 %w32, ptr %p4, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "gt8:\n");
+    put(&mut out, "  %le16 = icmp ule i64 %n, 16\n");
+    put(&mut out, "  br i1 %le16, label %s9_16, label %gt16\n");
+    put(&mut out, "s9_16:\n");
+    put(&mut out, "  store i64 %w64, ptr %d, align 1\n");
+    put(&mut out, "  %n8 = sub i64 %n, 8\n");
+    put(&mut out, "  %p8 = getelementptr i8, ptr %d, i64 %n8\n");
+    put(&mut out, "  store i64 %w64, ptr %p8, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "gt16:\n");
+    put(&mut out, "  %v2a = insertelement <2 x i64> poison, i64 %w64, i64 0\n");
+    put(&mut out, "  %v2 = shufflevector <2 x i64> %v2a, <2 x i64> poison, <2 x i32> zeroinitializer\n");
+    put(&mut out, "  %le32 = icmp ule i64 %n, 32\n");
+    put(&mut out, "  br i1 %le32, label %s17_32, label %gt32\n");
+    put(&mut out, "s17_32:\n");
+    put(&mut out, "  store <2 x i64> %v2, ptr %d, align 1\n");
+    put(&mut out, "  %n16 = sub i64 %n, 16\n");
+    put(&mut out, "  %p16 = getelementptr i8, ptr %d, i64 %n16\n");
+    put(&mut out, "  store <2 x i64> %v2, ptr %p16, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "gt32:\n");
+    put(&mut out, "  %v4a = insertelement <4 x i64> poison, i64 %w64, i64 0\n");
+    put(&mut out, "  %v4 = shufflevector <4 x i64> %v4a, <4 x i64> poison, <4 x i32> zeroinitializer\n");
+    put(&mut out, "  %le64 = icmp ule i64 %n, 64\n");
+    put(&mut out, "  br i1 %le64, label %s33_64, label %big\n");
+    put(&mut out, "s33_64:\n");
+    put(&mut out, "  store <4 x i64> %v4, ptr %d, align 1\n");
+    put(&mut out, "  %n32 = sub i64 %n, 32\n");
+    put(&mut out, "  %p32 = getelementptr i8, ptr %d, i64 %n32\n");
+    put(&mut out, "  store <4 x i64> %v4, ptr %p32, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "big:\n");
+    put(&mut out, "  %lim = sub i64 %n, 64\n");
+    put(&mut out, "  br label %loop\n");
+    put(&mut out, "loop:\n");
+    put(&mut out, "  %i = phi i64 [0, %big], [%i1, %loop]\n");
+    put(&mut out, "  %pa = getelementptr i8, ptr %d, i64 %i\n");
+    put(&mut out, "  store <4 x i64> %v4, ptr %pa, align 1\n");
+    put(&mut out, "  %pb = getelementptr i8, ptr %pa, i64 32\n");
+    put(&mut out, "  store <4 x i64> %v4, ptr %pb, align 1\n");
+    put(&mut out, "  %i1 = add i64 %i, 64\n");
+    put(&mut out, "  %more = icmp ult i64 %i1, %lim\n");
+    put(&mut out, "  br i1 %more, label %loop, label %tail\n");
+    put(&mut out, "tail:\n");
+    put(&mut out, "  %t0 = getelementptr i8, ptr %d, i64 %lim\n");
+    put(&mut out, "  store <4 x i64> %v4, ptr %t0, align 1\n");
+    put(&mut out, "  %t1 = getelementptr i8, ptr %t0, i64 32\n");
+    put(&mut out, "  store <4 x i64> %v4, ptr %t1, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "exit:\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "}\n");
+    put(&mut out, "define weak ptr @\"memcpy\"(ptr noalias %d, ptr noalias %s, i64 %n) #1 {\n");
+    put(&mut out, "entry:\n");
+    put(&mut out, "  %z = icmp eq i64 %n, 0\n");
+    put(&mut out, "  br i1 %z, label %exit, label %nz\n");
+    put(&mut out, "nz:\n");
+    put(&mut out, "  %lt4 = icmp ult i64 %n, 4\n");
+    put(&mut out, "  br i1 %lt4, label %s1_3, label %ge4\n");
+    put(&mut out, "s1_3:\n");
+    put(&mut out, "  %b0 = load i8, ptr %s, align 1\n");
+    put(&mut out, "  %mid = lshr i64 %n, 1\n");
+    put(&mut out, "  %sm = getelementptr i8, ptr %s, i64 %mid\n");
+    put(&mut out, "  %bm = load i8, ptr %sm, align 1\n");
+    put(&mut out, "  %n1 = sub i64 %n, 1\n");
+    put(&mut out, "  %se = getelementptr i8, ptr %s, i64 %n1\n");
+    put(&mut out, "  %be = load i8, ptr %se, align 1\n");
+    put(&mut out, "  store i8 %b0, ptr %d, align 1\n");
+    put(&mut out, "  %dm = getelementptr i8, ptr %d, i64 %mid\n");
+    put(&mut out, "  store i8 %bm, ptr %dm, align 1\n");
+    put(&mut out, "  %de = getelementptr i8, ptr %d, i64 %n1\n");
+    put(&mut out, "  store i8 %be, ptr %de, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "ge4:\n");
+    put(&mut out, "  %le8 = icmp ule i64 %n, 8\n");
+    put(&mut out, "  br i1 %le8, label %s4_8, label %gt8\n");
+    put(&mut out, "s4_8:\n");
+    put(&mut out, "  %w0 = load i32, ptr %s, align 1\n");
+    put(&mut out, "  %n4 = sub i64 %n, 4\n");
+    put(&mut out, "  %s4 = getelementptr i8, ptr %s, i64 %n4\n");
+    put(&mut out, "  %w1 = load i32, ptr %s4, align 1\n");
+    put(&mut out, "  store i32 %w0, ptr %d, align 1\n");
+    put(&mut out, "  %d4 = getelementptr i8, ptr %d, i64 %n4\n");
+    put(&mut out, "  store i32 %w1, ptr %d4, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "gt8:\n");
+    put(&mut out, "  %le16 = icmp ule i64 %n, 16\n");
+    put(&mut out, "  br i1 %le16, label %s9_16, label %gt16\n");
+    put(&mut out, "s9_16:\n");
+    put(&mut out, "  %q0 = load i64, ptr %s, align 1\n");
+    put(&mut out, "  %n8 = sub i64 %n, 8\n");
+    put(&mut out, "  %s8 = getelementptr i8, ptr %s, i64 %n8\n");
+    put(&mut out, "  %q1 = load i64, ptr %s8, align 1\n");
+    put(&mut out, "  store i64 %q0, ptr %d, align 1\n");
+    put(&mut out, "  %d8 = getelementptr i8, ptr %d, i64 %n8\n");
+    put(&mut out, "  store i64 %q1, ptr %d8, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "gt16:\n");
+    put(&mut out, "  %le32 = icmp ule i64 %n, 32\n");
+    put(&mut out, "  br i1 %le32, label %s17_32, label %gt32\n");
+    put(&mut out, "s17_32:\n");
+    put(&mut out, "  %x0 = load <2 x i64>, ptr %s, align 1\n");
+    put(&mut out, "  %n16 = sub i64 %n, 16\n");
+    put(&mut out, "  %s16 = getelementptr i8, ptr %s, i64 %n16\n");
+    put(&mut out, "  %x1 = load <2 x i64>, ptr %s16, align 1\n");
+    put(&mut out, "  store <2 x i64> %x0, ptr %d, align 1\n");
+    put(&mut out, "  %d16 = getelementptr i8, ptr %d, i64 %n16\n");
+    put(&mut out, "  store <2 x i64> %x1, ptr %d16, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "gt32:\n");
+    put(&mut out, "  %le64 = icmp ule i64 %n, 64\n");
+    put(&mut out, "  br i1 %le64, label %s33_64, label %big\n");
+    put(&mut out, "s33_64:\n");
+    put(&mut out, "  %y0 = load <4 x i64>, ptr %s, align 1\n");
+    put(&mut out, "  %n32 = sub i64 %n, 32\n");
+    put(&mut out, "  %s32 = getelementptr i8, ptr %s, i64 %n32\n");
+    put(&mut out, "  %y1 = load <4 x i64>, ptr %s32, align 1\n");
+    put(&mut out, "  store <4 x i64> %y0, ptr %d, align 1\n");
+    put(&mut out, "  %d32 = getelementptr i8, ptr %d, i64 %n32\n");
+    put(&mut out, "  store <4 x i64> %y1, ptr %d32, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "big:\n");
+    put(&mut out, "  %lim = sub i64 %n, 64\n");
+    put(&mut out, "  br label %loop\n");
+    put(&mut out, "loop:\n");
+    put(&mut out, "  %i = phi i64 [0, %big], [%i1, %loop]\n");
+    put(&mut out, "  %sa = getelementptr i8, ptr %s, i64 %i\n");
+    put(&mut out, "  %v0 = load <4 x i64>, ptr %sa, align 1\n");
+    put(&mut out, "  %sb = getelementptr i8, ptr %sa, i64 32\n");
+    put(&mut out, "  %v1 = load <4 x i64>, ptr %sb, align 1\n");
+    put(&mut out, "  %da = getelementptr i8, ptr %d, i64 %i\n");
+    put(&mut out, "  store <4 x i64> %v0, ptr %da, align 1\n");
+    put(&mut out, "  %db = getelementptr i8, ptr %da, i64 32\n");
+    put(&mut out, "  store <4 x i64> %v1, ptr %db, align 1\n");
+    put(&mut out, "  %i1 = add i64 %i, 64\n");
+    put(&mut out, "  %more = icmp ult i64 %i1, %lim\n");
+    put(&mut out, "  br i1 %more, label %loop, label %tail\n");
+    put(&mut out, "tail:\n");
+    put(&mut out, "  %st0 = getelementptr i8, ptr %s, i64 %lim\n");
+    put(&mut out, "  %tv0 = load <4 x i64>, ptr %st0, align 1\n");
+    put(&mut out, "  %st1 = getelementptr i8, ptr %st0, i64 32\n");
+    put(&mut out, "  %tv1 = load <4 x i64>, ptr %st1, align 1\n");
+    put(&mut out, "  %dt0 = getelementptr i8, ptr %d, i64 %lim\n");
+    put(&mut out, "  store <4 x i64> %tv0, ptr %dt0, align 1\n");
+    put(&mut out, "  %dt1 = getelementptr i8, ptr %dt0, i64 32\n");
+    put(&mut out, "  store <4 x i64> %tv1, ptr %dt1, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "exit:\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "}\n");
+    put(&mut out, "define weak ptr @\"memmove\"(ptr %d, ptr %s, i64 %n) #1 {\n");
+    put(&mut out, "entry:\n");
+    put(&mut out, "  %z = icmp eq i64 %n, 0\n");
+    put(&mut out, "  br i1 %z, label %exit, label %nz\n");
+    put(&mut out, "nz:\n");
+    put(&mut out, "  %lt4 = icmp ult i64 %n, 4\n");
+    put(&mut out, "  br i1 %lt4, label %s1_3, label %ge4\n");
+    put(&mut out, "s1_3:\n");
+    put(&mut out, "  %b0 = load i8, ptr %s, align 1\n");
+    put(&mut out, "  %mid = lshr i64 %n, 1\n");
+    put(&mut out, "  %sm = getelementptr i8, ptr %s, i64 %mid\n");
+    put(&mut out, "  %bm = load i8, ptr %sm, align 1\n");
+    put(&mut out, "  %n1 = sub i64 %n, 1\n");
+    put(&mut out, "  %se = getelementptr i8, ptr %s, i64 %n1\n");
+    put(&mut out, "  %be = load i8, ptr %se, align 1\n");
+    put(&mut out, "  store i8 %b0, ptr %d, align 1\n");
+    put(&mut out, "  %dm = getelementptr i8, ptr %d, i64 %mid\n");
+    put(&mut out, "  store i8 %bm, ptr %dm, align 1\n");
+    put(&mut out, "  %de = getelementptr i8, ptr %d, i64 %n1\n");
+    put(&mut out, "  store i8 %be, ptr %de, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "ge4:\n");
+    put(&mut out, "  %le8 = icmp ule i64 %n, 8\n");
+    put(&mut out, "  br i1 %le8, label %s4_8, label %gt8\n");
+    put(&mut out, "s4_8:\n");
+    put(&mut out, "  %w0 = load i32, ptr %s, align 1\n");
+    put(&mut out, "  %n4 = sub i64 %n, 4\n");
+    put(&mut out, "  %s4 = getelementptr i8, ptr %s, i64 %n4\n");
+    put(&mut out, "  %w1 = load i32, ptr %s4, align 1\n");
+    put(&mut out, "  store i32 %w0, ptr %d, align 1\n");
+    put(&mut out, "  %d4 = getelementptr i8, ptr %d, i64 %n4\n");
+    put(&mut out, "  store i32 %w1, ptr %d4, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "gt8:\n");
+    put(&mut out, "  %le16 = icmp ule i64 %n, 16\n");
+    put(&mut out, "  br i1 %le16, label %s9_16, label %gt16\n");
+    put(&mut out, "s9_16:\n");
+    put(&mut out, "  %q0 = load i64, ptr %s, align 1\n");
+    put(&mut out, "  %n8 = sub i64 %n, 8\n");
+    put(&mut out, "  %s8 = getelementptr i8, ptr %s, i64 %n8\n");
+    put(&mut out, "  %q1 = load i64, ptr %s8, align 1\n");
+    put(&mut out, "  store i64 %q0, ptr %d, align 1\n");
+    put(&mut out, "  %d8 = getelementptr i8, ptr %d, i64 %n8\n");
+    put(&mut out, "  store i64 %q1, ptr %d8, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "gt16:\n");
+    put(&mut out, "  %le32 = icmp ule i64 %n, 32\n");
+    put(&mut out, "  br i1 %le32, label %s17_32, label %gt32\n");
+    put(&mut out, "s17_32:\n");
+    put(&mut out, "  %x0 = load <2 x i64>, ptr %s, align 1\n");
+    put(&mut out, "  %n16 = sub i64 %n, 16\n");
+    put(&mut out, "  %s16 = getelementptr i8, ptr %s, i64 %n16\n");
+    put(&mut out, "  %x1 = load <2 x i64>, ptr %s16, align 1\n");
+    put(&mut out, "  store <2 x i64> %x0, ptr %d, align 1\n");
+    put(&mut out, "  %d16 = getelementptr i8, ptr %d, i64 %n16\n");
+    put(&mut out, "  store <2 x i64> %x1, ptr %d16, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "gt32:\n");
+    put(&mut out, "  %le64 = icmp ule i64 %n, 64\n");
+    put(&mut out, "  br i1 %le64, label %s33_64, label %big\n");
+    put(&mut out, "s33_64:\n");
+    put(&mut out, "  %y0 = load <4 x i64>, ptr %s, align 1\n");
+    put(&mut out, "  %n32 = sub i64 %n, 32\n");
+    put(&mut out, "  %s32 = getelementptr i8, ptr %s, i64 %n32\n");
+    put(&mut out, "  %y1 = load <4 x i64>, ptr %s32, align 1\n");
+    put(&mut out, "  store <4 x i64> %y0, ptr %d, align 1\n");
+    put(&mut out, "  %d32 = getelementptr i8, ptr %d, i64 %n32\n");
+    put(&mut out, "  store <4 x i64> %y1, ptr %d32, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "big:\n");
+    put(&mut out, "  %di = ptrtoint ptr %d to i64\n");
+    put(&mut out, "  %si = ptrtoint ptr %s to i64\n");
+    put(&mut out, "  %diff = sub i64 %di, %si\n");
+    put(&mut out, "  %same = icmp eq i64 %diff, 0\n");
+    put(&mut out, "  br i1 %same, label %exit, label %chk\n");
+    put(&mut out, "chk:\n");
+    put(&mut out, "  %bwd = icmp ult i64 %diff, %n\n");
+    put(&mut out, "  br i1 %bwd, label %bwd_init, label %fwd_init\n");
+    put(&mut out, "fwd_init:\n");
+    put(&mut out, "  %flim = sub i64 %n, 64\n");
+    put(&mut out, "  %fst0 = getelementptr i8, ptr %s, i64 %flim\n");
+    put(&mut out, "  %ftv0 = load <4 x i64>, ptr %fst0, align 1\n");
+    put(&mut out, "  %fst1 = getelementptr i8, ptr %fst0, i64 32\n");
+    put(&mut out, "  %ftv1 = load <4 x i64>, ptr %fst1, align 1\n");
+    put(&mut out, "  br label %floop\n");
+    put(&mut out, "floop:\n");
+    put(&mut out, "  %fi = phi i64 [0, %fwd_init], [%fi1, %floop]\n");
+    put(&mut out, "  %fsa = getelementptr i8, ptr %s, i64 %fi\n");
+    put(&mut out, "  %fv0 = load <4 x i64>, ptr %fsa, align 1\n");
+    put(&mut out, "  %fsb = getelementptr i8, ptr %fsa, i64 32\n");
+    put(&mut out, "  %fv1 = load <4 x i64>, ptr %fsb, align 1\n");
+    put(&mut out, "  %fda = getelementptr i8, ptr %d, i64 %fi\n");
+    put(&mut out, "  store <4 x i64> %fv0, ptr %fda, align 1\n");
+    put(&mut out, "  %fdb = getelementptr i8, ptr %fda, i64 32\n");
+    put(&mut out, "  store <4 x i64> %fv1, ptr %fdb, align 1\n");
+    put(&mut out, "  %fi1 = add i64 %fi, 64\n");
+    put(&mut out, "  %fmore = icmp ult i64 %fi1, %flim\n");
+    put(&mut out, "  br i1 %fmore, label %floop, label %ftail\n");
+    put(&mut out, "ftail:\n");
+    put(&mut out, "  %fdt0 = getelementptr i8, ptr %d, i64 %flim\n");
+    put(&mut out, "  store <4 x i64> %ftv0, ptr %fdt0, align 1\n");
+    put(&mut out, "  %fdt1 = getelementptr i8, ptr %fdt0, i64 32\n");
+    put(&mut out, "  store <4 x i64> %ftv1, ptr %fdt1, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "bwd_init:\n");
+    put(&mut out, "  %bh0 = load <4 x i64>, ptr %s, align 1\n");
+    put(&mut out, "  %bs1 = getelementptr i8, ptr %s, i64 32\n");
+    put(&mut out, "  %bh1 = load <4 x i64>, ptr %bs1, align 1\n");
+    put(&mut out, "  br label %bloop\n");
+    put(&mut out, "bloop:\n");
+    put(&mut out, "  %bj = phi i64 [%n, %bwd_init], [%bj1, %bloop]\n");
+    put(&mut out, "  %bj1 = sub i64 %bj, 64\n");
+    put(&mut out, "  %bsa = getelementptr i8, ptr %s, i64 %bj1\n");
+    put(&mut out, "  %bv0 = load <4 x i64>, ptr %bsa, align 1\n");
+    put(&mut out, "  %bsb = getelementptr i8, ptr %bsa, i64 32\n");
+    put(&mut out, "  %bv1 = load <4 x i64>, ptr %bsb, align 1\n");
+    put(&mut out, "  %bda = getelementptr i8, ptr %d, i64 %bj1\n");
+    put(&mut out, "  store <4 x i64> %bv0, ptr %bda, align 1\n");
+    put(&mut out, "  %bdb = getelementptr i8, ptr %bda, i64 32\n");
+    put(&mut out, "  store <4 x i64> %bv1, ptr %bdb, align 1\n");
+    put(&mut out, "  %bmore = icmp ugt i64 %bj1, 64\n");
+    put(&mut out, "  br i1 %bmore, label %bloop, label %btail\n");
+    put(&mut out, "btail:\n");
+    put(&mut out, "  store <4 x i64> %bh0, ptr %d, align 1\n");
+    put(&mut out, "  %bd1 = getelementptr i8, ptr %d, i64 32\n");
+    put(&mut out, "  store <4 x i64> %bh1, ptr %bd1, align 1\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "exit:\n");
+    put(&mut out, "  ret ptr %d\n");
+    put(&mut out, "}\n");
+    return;
+}
+// Runtime CPUID-gated x86-64 SHA-NI block compressor (emitted only when `sha256` is lifted).
+fn emit_shani_helpers(out: &mut []u8, has_avx: bool) {
+    put(&mut out, "declare <4 x i32> @llvm.x86.sha256rnds2(<4 x i32>, <4 x i32>, <4 x i32>)\n");
+    put(&mut out, "declare <4 x i32> @llvm.x86.sha256msg1(<4 x i32>, <4 x i32>)\n");
+    put(&mut out, "declare <4 x i32> @llvm.x86.sha256msg2(<4 x i32>, <4 x i32>)\n");
+    put(&mut out, "declare <4 x i32> @llvm.bswap.v4i32(<4 x i32>)\n");
+    put(&mut out, "@\"rt_shani_cache\" = weak hidden global i64 0, align 8\n");
+    put(&mut out, "define weak i64 @\"rt_cpu_has_shani\"() noinline {\n");
+    put(&mut out, "entry:\n");
+    put(&mut out, "  %c = load i64, ptr @\"rt_shani_cache\", align 8\n");
+    put(&mut out, "  %known = icmp ne i64 %c, 0\n");
+    put(&mut out, "  br i1 %known, label %ret_cached, label %probe\n");
+    put(&mut out, "ret_cached:\n");
+    put(&mut out, "  %okc = icmp eq i64 %c, 2\n");
+    put(&mut out, "  %rc = zext i1 %okc to i64\n");
+    put(&mut out, "  ret i64 %rc\n");
+    put(&mut out, "probe:\n");
+    put(&mut out, "  %l0 = call { i32, i32, i32, i32 } asm \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 0, i32 0)\n");
+    put(&mut out, "  %maxl = extractvalue { i32, i32, i32, i32 } %l0, 0\n");
+    put(&mut out, "  %has7 = icmp uge i32 %maxl, 7\n");
+    put(&mut out, "  br i1 %has7, label %chk1, label %no\n");
+    put(&mut out, "chk1:\n");
+    put(&mut out, "  %l1 = call { i32, i32, i32, i32 } asm \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 1, i32 0)\n");
+    put(&mut out, "  %c1 = extractvalue { i32, i32, i32, i32 } %l1, 2\n");
+    put(&mut out, "  %sse41 = and i32 %c1, 524288\n");
+    put(&mut out, "  %hsse = icmp ne i32 %sse41, 0\n");
+    put(&mut out, "  br i1 %hsse, label %chk7, label %no\n");
+    put(&mut out, "chk7:\n");
+    put(&mut out, "  %l7 = call { i32, i32, i32, i32 } asm \"cpuid\", \"={ax},={bx},={cx},={dx},{ax},{cx}\"(i32 7, i32 0)\n");
+    put(&mut out, "  %b7 = extractvalue { i32, i32, i32, i32 } %l7, 1\n");
+    put(&mut out, "  %sha = and i32 %b7, 536870912\n");
+    put(&mut out, "  %hsha = icmp ne i32 %sha, 0\n");
+    put(&mut out, "  br i1 %hsha, label %yes, label %no\n");
+    put(&mut out, "yes:\n");
+    put(&mut out, "  store i64 2, ptr @\"rt_shani_cache\", align 8\n");
+    put(&mut out, "  ret i64 1\n");
+    put(&mut out, "no:\n");
+    put(&mut out, "  store i64 1, ptr @\"rt_shani_cache\", align 8\n");
+    put(&mut out, "  ret i64 0\n");
+    put(&mut out, "}\n");
+    if has_avx {
+        put(&mut out, "define weak void @\"rt_sha256_ni_loop\"(ptr %st, ptr %data, i64 %nblocks) noinline \"target-features\"=\"+avx,+sha\" {\n");
+    } else {
+        put(&mut out, "define weak void @\"rt_sha256_ni_loop\"(ptr %st, ptr %data, i64 %nblocks) noinline \"target-features\"=\"+sse4.1,+sha\" {\n");
+    }
+    put(&mut out, "entry:\n");
+    put(&mut out, "  %zero = icmp eq i64 %nblocks, 0\n");
+    put(&mut out, "  br i1 %zero, label %done, label %prep\n");
+    put(&mut out, "prep:\n");
+    put(&mut out, "  %v0 = load <4 x i32>, ptr %st, align 4\n");
+    put(&mut out, "  %st4 = getelementptr i8, ptr %st, i64 16\n");
+    put(&mut out, "  %v1 = load <4 x i32>, ptr %st4, align 4\n");
+    put(&mut out, "  %abef0 = shufflevector <4 x i32> %v0, <4 x i32> %v1, <4 x i32> <i32 5, i32 4, i32 1, i32 0>\n");
+    put(&mut out, "  %cdgh0 = shufflevector <4 x i32> %v0, <4 x i32> %v1, <4 x i32> <i32 7, i32 6, i32 3, i32 2>\n");
+    put(&mut out, "  br label %loop\n");
+    put(&mut out, "loop:\n");
+    put(&mut out, "  %idx = phi i64 [ 0, %prep ], [ %idx1, %loop ]\n");
+    put(&mut out, "  %p = phi ptr [ %data, %prep ], [ %p1, %loop ]\n");
+    put(&mut out, "  %abef_s = phi <4 x i32> [ %abef0, %prep ], [ %abef_n, %loop ]\n");
+    put(&mut out, "  %cdgh_s = phi <4 x i32> [ %cdgh0, %prep ], [ %cdgh_n, %loop ]\n");
+    put(&mut out, "  %r0 = load <4 x i32>, ptr %p, align 1\n");
+    put(&mut out, "  %m0_0 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r0)\n");
+    put(&mut out, "  %p_1 = getelementptr i8, ptr %p, i64 16\n");
+    put(&mut out, "  %r1 = load <4 x i32>, ptr %p_1, align 1\n");
+    put(&mut out, "  %m1_0 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r1)\n");
+    put(&mut out, "  %p_2 = getelementptr i8, ptr %p, i64 32\n");
+    put(&mut out, "  %r2 = load <4 x i32>, ptr %p_2, align 1\n");
+    put(&mut out, "  %m2_0 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r2)\n");
+    put(&mut out, "  %p_3 = getelementptr i8, ptr %p, i64 48\n");
+    put(&mut out, "  %r3 = load <4 x i32>, ptr %p_3, align 1\n");
+    put(&mut out, "  %m3_0 = call <4 x i32> @llvm.bswap.v4i32(<4 x i32> %r3)\n");
+    put(&mut out, "  %wk_1 = add <4 x i32> %m0_0, <i32 1116352408, i32 1899447441, i32 -1245643825, i32 -373957723>\n");
+    put(&mut out, "  %st_2 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %cdgh_s, <4 x i32> %abef_s, <4 x i32> %wk_1)\n");
+    put(&mut out, "  %wkhi_3 = shufflevector <4 x i32> %wk_1, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_4 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %abef_s, <4 x i32> %st_2, <4 x i32> %wkhi_3)\n");
+    put(&mut out, "  %wk_5 = add <4 x i32> %m1_0, <i32 961987163, i32 1508970993, i32 -1841331548, i32 -1424204075>\n");
+    put(&mut out, "  %st_6 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_2, <4 x i32> %st_4, <4 x i32> %wk_5)\n");
+    put(&mut out, "  %wkhi_7 = shufflevector <4 x i32> %wk_5, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_8 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_4, <4 x i32> %st_6, <4 x i32> %wkhi_7)\n");
+    put(&mut out, "  %wk_9 = add <4 x i32> %m2_0, <i32 -670586216, i32 310598401, i32 607225278, i32 1426881987>\n");
+    put(&mut out, "  %st_10 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_6, <4 x i32> %st_8, <4 x i32> %wk_9)\n");
+    put(&mut out, "  %wkhi_11 = shufflevector <4 x i32> %wk_9, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_12 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_8, <4 x i32> %st_10, <4 x i32> %wkhi_11)\n");
+    put(&mut out, "  %wk_13 = add <4 x i32> %m3_0, <i32 1925078388, i32 -2132889090, i32 -1680079193, i32 -1046744716>\n");
+    put(&mut out, "  %st_14 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_10, <4 x i32> %st_12, <4 x i32> %wk_13)\n");
+    put(&mut out, "  %wkhi_15 = shufflevector <4 x i32> %wk_13, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_16 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_12, <4 x i32> %st_14, <4 x i32> %wkhi_15)\n");
+    put(&mut out, "  %ms1_17 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %m0_0, <4 x i32> %m1_0)\n");
+    put(&mut out, "  %pal_18 = shufflevector <4 x i32> %m2_0, <4 x i32> %m3_0, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_19 = add <4 x i32> %ms1_17, %pal_18\n");
+    put(&mut out, "  %ms2_20 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_19, <4 x i32> %m3_0)\n");
+    put(&mut out, "  %wk_21 = add <4 x i32> %ms2_20, <i32 -459576895, i32 -272742522, i32 264347078, i32 604807628>\n");
+    put(&mut out, "  %st_22 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_14, <4 x i32> %st_16, <4 x i32> %wk_21)\n");
+    put(&mut out, "  %wkhi_23 = shufflevector <4 x i32> %wk_21, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_24 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_16, <4 x i32> %st_22, <4 x i32> %wkhi_23)\n");
+    put(&mut out, "  %ms1_25 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %m1_0, <4 x i32> %m2_0)\n");
+    put(&mut out, "  %pal_26 = shufflevector <4 x i32> %m3_0, <4 x i32> %ms2_20, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_27 = add <4 x i32> %ms1_25, %pal_26\n");
+    put(&mut out, "  %ms2_28 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_27, <4 x i32> %ms2_20)\n");
+    put(&mut out, "  %wk_29 = add <4 x i32> %ms2_28, <i32 770255983, i32 1249150122, i32 1555081692, i32 1996064986>\n");
+    put(&mut out, "  %st_30 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_22, <4 x i32> %st_24, <4 x i32> %wk_29)\n");
+    put(&mut out, "  %wkhi_31 = shufflevector <4 x i32> %wk_29, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_32 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_24, <4 x i32> %st_30, <4 x i32> %wkhi_31)\n");
+    put(&mut out, "  %ms1_33 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %m2_0, <4 x i32> %m3_0)\n");
+    put(&mut out, "  %pal_34 = shufflevector <4 x i32> %ms2_20, <4 x i32> %ms2_28, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_35 = add <4 x i32> %ms1_33, %pal_34\n");
+    put(&mut out, "  %ms2_36 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_35, <4 x i32> %ms2_28)\n");
+    put(&mut out, "  %wk_37 = add <4 x i32> %ms2_36, <i32 -1740746414, i32 -1473132947, i32 -1341970488, i32 -1084653625>\n");
+    put(&mut out, "  %st_38 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_30, <4 x i32> %st_32, <4 x i32> %wk_37)\n");
+    put(&mut out, "  %wkhi_39 = shufflevector <4 x i32> %wk_37, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_40 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_32, <4 x i32> %st_38, <4 x i32> %wkhi_39)\n");
+    put(&mut out, "  %ms1_41 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %m3_0, <4 x i32> %ms2_20)\n");
+    put(&mut out, "  %pal_42 = shufflevector <4 x i32> %ms2_28, <4 x i32> %ms2_36, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_43 = add <4 x i32> %ms1_41, %pal_42\n");
+    put(&mut out, "  %ms2_44 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_43, <4 x i32> %ms2_36)\n");
+    put(&mut out, "  %wk_45 = add <4 x i32> %ms2_44, <i32 -958395405, i32 -710438585, i32 113926993, i32 338241895>\n");
+    put(&mut out, "  %st_46 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_38, <4 x i32> %st_40, <4 x i32> %wk_45)\n");
+    put(&mut out, "  %wkhi_47 = shufflevector <4 x i32> %wk_45, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_48 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_40, <4 x i32> %st_46, <4 x i32> %wkhi_47)\n");
+    put(&mut out, "  %ms1_49 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %ms2_20, <4 x i32> %ms2_28)\n");
+    put(&mut out, "  %pal_50 = shufflevector <4 x i32> %ms2_36, <4 x i32> %ms2_44, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_51 = add <4 x i32> %ms1_49, %pal_50\n");
+    put(&mut out, "  %ms2_52 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_51, <4 x i32> %ms2_44)\n");
+    put(&mut out, "  %wk_53 = add <4 x i32> %ms2_52, <i32 666307205, i32 773529912, i32 1294757372, i32 1396182291>\n");
+    put(&mut out, "  %st_54 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_46, <4 x i32> %st_48, <4 x i32> %wk_53)\n");
+    put(&mut out, "  %wkhi_55 = shufflevector <4 x i32> %wk_53, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_56 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_48, <4 x i32> %st_54, <4 x i32> %wkhi_55)\n");
+    put(&mut out, "  %ms1_57 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %ms2_28, <4 x i32> %ms2_36)\n");
+    put(&mut out, "  %pal_58 = shufflevector <4 x i32> %ms2_44, <4 x i32> %ms2_52, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_59 = add <4 x i32> %ms1_57, %pal_58\n");
+    put(&mut out, "  %ms2_60 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_59, <4 x i32> %ms2_52)\n");
+    put(&mut out, "  %wk_61 = add <4 x i32> %ms2_60, <i32 1695183700, i32 1986661051, i32 -2117940946, i32 -1838011259>\n");
+    put(&mut out, "  %st_62 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_54, <4 x i32> %st_56, <4 x i32> %wk_61)\n");
+    put(&mut out, "  %wkhi_63 = shufflevector <4 x i32> %wk_61, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_64 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_56, <4 x i32> %st_62, <4 x i32> %wkhi_63)\n");
+    put(&mut out, "  %ms1_65 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %ms2_36, <4 x i32> %ms2_44)\n");
+    put(&mut out, "  %pal_66 = shufflevector <4 x i32> %ms2_52, <4 x i32> %ms2_60, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_67 = add <4 x i32> %ms1_65, %pal_66\n");
+    put(&mut out, "  %ms2_68 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_67, <4 x i32> %ms2_60)\n");
+    put(&mut out, "  %wk_69 = add <4 x i32> %ms2_68, <i32 -1564481375, i32 -1474664885, i32 -1035236496, i32 -949202525>\n");
+    put(&mut out, "  %st_70 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_62, <4 x i32> %st_64, <4 x i32> %wk_69)\n");
+    put(&mut out, "  %wkhi_71 = shufflevector <4 x i32> %wk_69, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_72 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_64, <4 x i32> %st_70, <4 x i32> %wkhi_71)\n");
+    put(&mut out, "  %ms1_73 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %ms2_44, <4 x i32> %ms2_52)\n");
+    put(&mut out, "  %pal_74 = shufflevector <4 x i32> %ms2_60, <4 x i32> %ms2_68, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_75 = add <4 x i32> %ms1_73, %pal_74\n");
+    put(&mut out, "  %ms2_76 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_75, <4 x i32> %ms2_68)\n");
+    put(&mut out, "  %wk_77 = add <4 x i32> %ms2_76, <i32 -778901479, i32 -694614492, i32 -200395387, i32 275423344>\n");
+    put(&mut out, "  %st_78 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_70, <4 x i32> %st_72, <4 x i32> %wk_77)\n");
+    put(&mut out, "  %wkhi_79 = shufflevector <4 x i32> %wk_77, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_80 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_72, <4 x i32> %st_78, <4 x i32> %wkhi_79)\n");
+    put(&mut out, "  %ms1_81 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %ms2_52, <4 x i32> %ms2_60)\n");
+    put(&mut out, "  %pal_82 = shufflevector <4 x i32> %ms2_68, <4 x i32> %ms2_76, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_83 = add <4 x i32> %ms1_81, %pal_82\n");
+    put(&mut out, "  %ms2_84 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_83, <4 x i32> %ms2_76)\n");
+    put(&mut out, "  %wk_85 = add <4 x i32> %ms2_84, <i32 430227734, i32 506948616, i32 659060556, i32 883997877>\n");
+    put(&mut out, "  %st_86 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_78, <4 x i32> %st_80, <4 x i32> %wk_85)\n");
+    put(&mut out, "  %wkhi_87 = shufflevector <4 x i32> %wk_85, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_88 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_80, <4 x i32> %st_86, <4 x i32> %wkhi_87)\n");
+    put(&mut out, "  %ms1_89 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %ms2_60, <4 x i32> %ms2_68)\n");
+    put(&mut out, "  %pal_90 = shufflevector <4 x i32> %ms2_76, <4 x i32> %ms2_84, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_91 = add <4 x i32> %ms1_89, %pal_90\n");
+    put(&mut out, "  %ms2_92 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_91, <4 x i32> %ms2_84)\n");
+    put(&mut out, "  %wk_93 = add <4 x i32> %ms2_92, <i32 958139571, i32 1322822218, i32 1537002063, i32 1747873779>\n");
+    put(&mut out, "  %st_94 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_86, <4 x i32> %st_88, <4 x i32> %wk_93)\n");
+    put(&mut out, "  %wkhi_95 = shufflevector <4 x i32> %wk_93, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_96 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_88, <4 x i32> %st_94, <4 x i32> %wkhi_95)\n");
+    put(&mut out, "  %ms1_97 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %ms2_68, <4 x i32> %ms2_76)\n");
+    put(&mut out, "  %pal_98 = shufflevector <4 x i32> %ms2_84, <4 x i32> %ms2_92, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_99 = add <4 x i32> %ms1_97, %pal_98\n");
+    put(&mut out, "  %ms2_100 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_99, <4 x i32> %ms2_92)\n");
+    put(&mut out, "  %wk_101 = add <4 x i32> %ms2_100, <i32 1955562222, i32 2024104815, i32 -2067236844, i32 -1933114872>\n");
+    put(&mut out, "  %st_102 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_94, <4 x i32> %st_96, <4 x i32> %wk_101)\n");
+    put(&mut out, "  %wkhi_103 = shufflevector <4 x i32> %wk_101, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_104 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_96, <4 x i32> %st_102, <4 x i32> %wkhi_103)\n");
+    put(&mut out, "  %ms1_105 = call <4 x i32> @llvm.x86.sha256msg1(<4 x i32> %ms2_76, <4 x i32> %ms2_84)\n");
+    put(&mut out, "  %pal_106 = shufflevector <4 x i32> %ms2_92, <4 x i32> %ms2_100, <4 x i32> <i32 1, i32 2, i32 3, i32 4>\n");
+    put(&mut out, "  %add_107 = add <4 x i32> %ms1_105, %pal_106\n");
+    put(&mut out, "  %ms2_108 = call <4 x i32> @llvm.x86.sha256msg2(<4 x i32> %add_107, <4 x i32> %ms2_100)\n");
+    put(&mut out, "  %wk_109 = add <4 x i32> %ms2_108, <i32 -1866530822, i32 -1538233109, i32 -1090935817, i32 -965641998>\n");
+    put(&mut out, "  %st_110 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_102, <4 x i32> %st_104, <4 x i32> %wk_109)\n");
+    put(&mut out, "  %wkhi_111 = shufflevector <4 x i32> %wk_109, <4 x i32> poison, <4 x i32> <i32 2, i32 3, i32 0, i32 1>\n");
+    put(&mut out, "  %st_112 = call <4 x i32> @llvm.x86.sha256rnds2(<4 x i32> %st_104, <4 x i32> %st_110, <4 x i32> %wkhi_111)\n");
+    put(&mut out, "  %abef_n = add <4 x i32> %st_112, %abef_s\n");
+    put(&mut out, "  %cdgh_n = add <4 x i32> %st_110, %cdgh_s\n");
+    put(&mut out, "  %p1 = getelementptr i8, ptr %p, i64 64\n");
+    put(&mut out, "  %idx1 = add i64 %idx, 1\n");
+    put(&mut out, "  %more = icmp ult i64 %idx1, %nblocks\n");
+    put(&mut out, "  br i1 %more, label %loop, label %store\n");
+    put(&mut out, "store:\n");
+    put(&mut out, "  %out0 = shufflevector <4 x i32> %abef_n, <4 x i32> %cdgh_n, <4 x i32> <i32 3, i32 2, i32 7, i32 6>\n");
+    put(&mut out, "  %out1 = shufflevector <4 x i32> %abef_n, <4 x i32> %cdgh_n, <4 x i32> <i32 1, i32 0, i32 5, i32 4>\n");
+    put(&mut out, "  store <4 x i32> %out0, ptr %st, align 4\n");
+    put(&mut out, "  store <4 x i32> %out1, ptr %st4, align 4\n");
+    put(&mut out, "  br label %done\n");
+    put(&mut out, "done:\n");
+    put(&mut out, "  ret void\n");
+    put(&mut out, "}\n");
     return;
 }
 fn pool_name(label: &[u8]) -> []u8 {
@@ -13992,8 +15448,15 @@ fn lower_range(l: &mut L, lines: &[[]u8], funcs: &[Func], lo: u64, hi: u64, fact
                 put(&mut p.functions, l.fn_sitepath);
                 p.functions.push(10);
             }
+            if is_allocator_internal(f.name) && has(l.body, "!tbaa") {
+                panic("allocator internal emitted !tbaa metadata");
+            }
             put(&mut p.functions, "define ");
-            put(&mut p.functions, result_type(l.retw));
+            if (l.retw == 1) && is_alloc_ret(f.name) {
+                put(&mut p.functions, "noalias ptr");
+            } else {
+                put(&mut p.functions, result_type(l.retw));
+            }
             put(&mut p.functions, " @\"");
             put(&mut p.functions, f.name);
             // A frame over a page is probed as the native backend's is (optimize::probe_frames).
@@ -14013,18 +15476,19 @@ fn lower_range(l: &mut L, lines: &[[]u8], funcs: &[Func], lo: u64, hi: u64, fact
                 }
                 tci += 1;
             }
-            if eq(f.name, "rt_alloc_shared") || eq(f.name, "rt_alloc_unzeroed_shared") || eq(f.name, "rt_free_shared") || eq(f.name, "rt_alloc_shared_from") || eq(f.name, "rt_alloc_shared_slow") || eq(f.name, "rt_free_shared_slow") {
+            // `rt_free` / `rt_free_unlocked` stay `noinline` so LLVM never sees a freed pointer
+            // recycled in the same function alongside `noalias` alloc returns + header/element TBAA.
+            if eq(f.name, "rt_alloc_shared") || eq(f.name, "rt_alloc_unzeroed_shared") || eq(f.name, "rt_free_shared") || eq(f.name, "rt_alloc_shared_from") || eq(f.name, "rt_alloc_shared_slow") || eq(f.name, "rt_free_shared_slow") || eq(f.name, "rt_free") || eq(f.name, "rt_free_unlocked") || eq(f.name, "rt_free_slab_st") {
                 put(&mut p.functions, " noinline");
-            } else if starts(f.name, "rt_") && ends(f.name, "_slow") {
+            } else if is_cold_slow(f.name) {
                 put(&mut p.functions, " noinline cold");
             } else if captures_trace {
                 // Keep backtrace-capturing functions and their direct callers as real stack frames
                 // under clang -O2 so `.traced()` and `host::backtrace()` report the site frame.
                 put(&mut p.functions, " noinline");
-            } else if eq(f.name, "rt_alloc") || eq(f.name, "rt_alloc_unzeroed") || eq(f.name, "rt_alloc_unlocked") || eq(f.name, "rt_free") {
+            } else if eq(f.name, "rt_alloc") || eq(f.name, "rt_alloc_unzeroed") || eq(f.name, "rt_alloc_unlocked") {
                 // With their fall-backs out of line, the one-thread fast paths are a dozen
-                // instructions: inlined where a program allocates and frees, they spare a call and
-                // a return per operation (bench/bintrees: 45M of each).
+                // instructions: inlined where a program allocates, they spare a call and return.
                 put(&mut p.functions, " inlinehint");
             }
             atomics_inline(&mut p.functions, l.target);
@@ -14405,7 +15869,7 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
             }
         }
     }
-    mut l := L { target: target, ir: []u8(), body: []u8(), fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: [][]u8(), addrs: [][]u8(), split: 0, refs: [][]u8(), lifted: [][]u8(), flags: 0, frame: 0, pairs: []u64(), pair_widths: []u64(), pair_written: []u64(), pair_idx: []u64(), fslots: []u64(), fslot_set: []u64(), fops: []u64(), fordinal: 0, verify: verify, hslots: []u64(), hwhat: []u64(), hwidth: []u64(), hslot_idx: []u64(), hesc_slots: []u64(), eon: []u64(), edata: [][]u8(), elen: [][]u8(), edptr: [][]u8(), vk: []u64(), vo: []u64(), vo2: []i64(), hcall: []u64(), hcallwhat: []u64(), hstable: []u64(), hesc: []u64(), cnames: [][]u8(), ccount: []u64(), sibwhat: 0, sibwidth: 0, sd: []u8(), sl: []u8(), fname: []u8(), sibnames: [][]u8(), sibbodies: [][]u8(), eblk: []u64(), elo: []u64(), ehi: []u64(), blk: 0, body_blk: 0, r11sym: []u8(), sitepath: []u8(), siteline: 0, sitecol: 0, fn_sitepath: []u8(), fn_siteline: 0, fn_sitecol: 0, sitedefs: []u8(), sitecount: 0, rdiconst: []u8(), sc_gen: []u64(), sc_pos: []u64(), sc_vals: [][]u8(), sc_epoch: 1, lastload: []u8(), lastconst: []u8(), regconst: [][]u8[[]u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8()], rc_mask: 0, kmap: map_new(16), kvals: [][]u8(), ebase: []u64(), eptrs: set_new(16), evals: set_new(16), eslot: []u64(), eslot_epoch: 1, dnames: [][]u8(), dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: []u64(), sl_lines: []u64(), proof: []u64(), rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: [][]u8(), pvptr: [][]u8(), pvoff: []i64(), asmap: map_new(16), asx: [][]u8(), rdxcallee: []u8(), curline: []u8(), sigerr: []u8(), wrong: [][]u8(), area: [][]u8(), areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: []u8(), outer: [][]u8(), outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: [][]u8(), grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: [][]u8(), shared_masks: []u64(), rval: [][]u8(), rvalid: 0, rdirty: 0, rlow8: [][]u8(), rlow8_pend: 0, r_alloca: 0, xval: [][]u8(), xvalid: 0, xdirty: 0, x_alloca: 0, fval: [][]u8(), fvalid: 0, fdirty: 0, f_alloca: 0, fkind: 0, fx: []u8(), fy: []u8(), fr: []u8(), fcached: 0, fn_written: 0, lbl_blk: map_new(16), blk_live_in: []u64(), blk_single_pred: []u64(), snap_idx: []u64(), snaps: []SsaSnap(), flag_after: []u64(), slot_mode: []u64(), sval: [][]u8(), svalid_gen: []u64(), sdirty_gen: []u64(), sdirty_list: []u64(), sgen: 1 };
+    mut l := L { target: target, ir: []u8(), body: []u8(), fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: [][]u8(), addrs: [][]u8(), split: 0, refs: [][]u8(), lifted: [][]u8(), flags: 0, frame: 0, pairs: []u64(), pair_widths: []u64(), pair_written: []u64(), pair_idx: []u64(), fslots: []u64(), fslot_set: []u64(), fops: []u64(), fordinal: 0, verify: verify, hslots: []u64(), hwhat: []u64(), hwidth: []u64(), hslot_idx: []u64(), hesc_slots: []u64(), eon: []u64(), edata: [][]u8(), elen: [][]u8(), edptr: [][]u8(), vk: []u64(), vo: []u64(), vo2: []i64(), hcall: []u64(), hcallwhat: []u64(), hstable: []u64(), hesc: []u64(), cnames: [][]u8(), ccount: []u64(), sibwhat: 0, sibwidth: 0, sd: []u8(), sl: []u8(), fname: []u8(), sibnames: [][]u8(), sibbodies: [][]u8(), eblk: []u64(), elo: []u64(), ehi: []u64(), blk: 0, body_blk: 0, r11sym: []u8(), sitepath: []u8(), siteline: 0, sitecol: 0, fn_sitepath: []u8(), fn_siteline: 0, fn_sitecol: 0, sitedefs: []u8(), sitecount: 0, rdiconst: []u8(), sc_gen: []u64(), sc_pos: []u64(), sc_vals: [][]u8(), sc_epoch: 1, lastload: []u8(), lastconst: []u8(), regconst: [][]u8[[]u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8()], rc_mask: 0, kmap: map_new(16), kvals: [][]u8(), ebase: []u64(), eptrs: set_new(16), hptrs: set_new(16), evals: set_new(16), eslot: []u64(), eslot_epoch: 1, dnames: [][]u8(), dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: []u64(), sl_lines: []u64(), proof: []u64(), rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: [][]u8(), pvptr: [][]u8(), pvoff: []i64(), asmap: map_new(16), asx: [][]u8(), rdxcallee: []u8(), curline: []u8(), sigerr: []u8(), wrong: [][]u8(), area: [][]u8(), areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: []u8(), has_gcap: 0, outer: [][]u8(), outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: [][]u8(), grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: [][]u8(), shared_masks: []u64(), rval: [][]u8(), rvalid: 0, rdirty: 0, rlow8: [][]u8(), rlow8_pend: 0, r_alloca: 0, xval: [][]u8(), xvalid: 0, xdirty: 0, x_alloca: 0, fval: [][]u8(), fvalid: 0, fdirty: 0, f_alloca: 0, fkind: 0, fx: []u8(), fy: []u8(), fr: []u8(), fcached: 0, fn_written: 0, lbl_blk: map_new(16), blk_live_in: []u64(), blk_single_pred: []u64(), snap_idx: []u64(), snaps: []SsaSnap(), flag_after: []u64(), slot_mode: []u64(), sval: [][]u8(), svalid_gen: []u64(), sdirty_gen: []u64(), sdirty_list: []u64(), sgen: 1 };
     if ranges != 0 {
         for i in facts.items.len() {
             q := &facts.items[i];
@@ -14629,6 +16093,105 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
             }
         }
     }
+    // Lift short Linux ELF static byte/string views (`emit_static_bytes_view`, <= 256 bytes) from
+    // `data` into LLVM `internal constant` globals with `hidden alias` symbols at offset +16 (so
+    // `-8(ptr) == 2` is preserved for `rt_seq_static` while LLVM sees exact literal lengths & bytes
+    // and folds `rt_append`/`memmove` into inline stores).
+    mut skip_data := []u8();
+    if has(triple, "linux") && (data.len() >= 11) {
+        mut refset := set_new(l.refs.len() * 2 + 16);
+        for ri in l.refs.len() {
+            rr := l.refs[ri][..];
+            if is_local_label(rr) && !set_has(&callset, rr) && !set_has(&lifted, rr) {
+                set_add(&mut refset, rr);
+            }
+        }
+        if refset.count != 0 {
+            skip_data = []u8[0; data.len()];
+            mut di: u64 = 0;
+            while di + 10 < data.len() {
+                if eq(data[di], ".p2align 4") && eq(data[di + 1], ".quad 0") && eq(data[di + 2], ".quad 2") {
+                    dlbl := label_of(data[di + 3]);
+                    if (dlbl.len() != 0) && is_local_label(dlbl) && (dlbl.len() + 1 == data[di + 3].len()) {
+                        mut k := di + 4;
+                        while (k < data.len()) && (k - (di + 4) <= 257) && starts(data[k], ".byte ") {
+                            k += 1;
+                        }
+                        nb := k - (di + 4);
+                        if (nb >= 1) && (nb <= 257) && eq(data[k - 1], ".byte 0") && (k + 5 < data.len()) {
+                            if eq(data[k], ".p2align 4") && eq(data[k + 1], ".quad 0") && eq(data[k + 2], ".quad 2") {
+                                slbl := label_of(data[k + 3]);
+                                if (slbl.len() != 0) && is_local_label(slbl) && (slbl.len() + 1 == data[k + 3].len())
+                                    && starts(data[k + 4], ".quad ") && eq(sub(data[k + 4], 6, data[k + 4].len()), dlbl)
+                                    && starts(data[k + 5], ".quad ") {
+                                    nlen_p := parse_int(sub(data[k + 5], 6, data[k + 5].len()));
+                                    if (nlen_p.ok != 0) && (nlen_p.v >= 0) && (nlen_p.v.u64() == nb - 1)
+                                        && (set_has(&refset, slbl) || set_has(&refset, dlbl))
+                                        && !set_has(&exported, slbl) && !set_has(&exported, dlbl) {
+                                        // Parse byte values and verify all fit in 0..255
+                                        mut bvals := []u8::with_capacity(nb);
+                                        mut bok := true;
+                                        for bi in nb {
+                                            bl := data[di + 4 + bi][..];
+                                            bp := parse_int(sub(bl, 6, bl.len()));
+                                            if (bp.ok == 0) || (bp.v < 0) || (bp.v > 255) {
+                                                bok = false;
+                                                break;
+                                            }
+                                            bvals.push(bp.v.u8());
+                                        }
+                                        if bok {
+                                            dpn := pool_name(dlbl);
+                                            spn := pool_name(slbl);
+                                            // @"grail.pool.D.raw" = internal constant { i64, i64, [nb x i8] } { i64 0, i64 2, [nb x i8] c"..." }, align 16
+                                            put(&mut ir, "@\"");
+                                            put(&mut ir, dpn);
+                                            put(&mut ir, ".raw\" = private unnamed_addr constant { i64, i64, [");
+                                            num(&mut ir, nb);
+                                            put(&mut ir, " x i8] } { i64 0, i64 2, [");
+                                            num(&mut ir, nb);
+                                            put(&mut ir, " x i8] c\"");
+                                            for bi in nb {
+                                                bv := bvals[bi].u64();
+                                                ir.push(92);
+                                                ir.push(hex_digit(bv >> 4));
+                                                ir.push(hex_digit(bv & 15));
+                                            }
+                                            put(&mut ir, "\" }, align 16\n@\"");
+                                            put(&mut ir, dpn);
+                                            put(&mut ir, "\" = weak_odr hidden alias i8, getelementptr inbounds (i8, ptr @\"");
+                                            put(&mut ir, dpn);
+                                            put(&mut ir, ".raw\", i64 16)\n@\"");
+                                            put(&mut ir, spn);
+                                            put(&mut ir, ".raw\" = private unnamed_addr constant { i64, i64, ptr, i64 } { i64 0, i64 2, ptr @\"");
+                                            put(&mut ir, dpn);
+                                            put(&mut ir, "\", i64 ");
+                                            num(&mut ir, nb - 1);
+                                            put(&mut ir, " }, align 16\n@\"");
+                                            put(&mut ir, spn);
+                                            put(&mut ir, "\" = weak_odr hidden alias i8, getelementptr inbounds (i8, ptr @\"");
+                                            put(&mut ir, spn);
+                                            put(&mut ir, ".raw\", i64 16)\n");
+                                            set_add(&mut exported, dlbl);
+                                            set_add(&mut exported, slbl);
+                                            mut sj := di;
+                                            while sj < k + 6 {
+                                                skip_data[sj] = 1;
+                                                sj += 1;
+                                            }
+                                            di = k + 6;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                di += 1;
+            }
+        }
+    }
     mut slot_symbols := [][]u8();
     for i in l.refs.len() {
         r := l.refs[i][..];
@@ -14669,7 +16232,11 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
                 continue;
             }
             put(&mut ir, "declare ");
-            put(&mut ir, result_type(dw));
+            if (dw == 1) && is_alloc_ret(r) {
+                put(&mut ir, "noalias ptr");
+            } else {
+                put(&mut ir, result_type(dw));
+            }
             put(&mut ir, " @\"");
             put(&mut ir, name);
             if target != 0 {
@@ -14691,7 +16258,13 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
                     put(&mut ir, "i64");
                 }
             }
-            put(&mut ir, ")\n");
+            if never_returns(r) {
+                put(&mut ir, ") #0\n");
+            } else if is_cold_slow(r) {
+                put(&mut ir, ") #4\n");
+            } else {
+                put(&mut ir, ")\n");
+            }
         } else {
             // A vtable (`.V<hash>`, weak in the native data) is defined here too, with its slots, so
             // LLVM sees the method a known vtable's slot holds and can call it directly and inline
@@ -14730,6 +16303,9 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
         put(&mut ir, "@\"");
         put(&mut ir, sym);
         put(&mut ir, "\" = external hidden global i8\n");
+    }
+    if (target == 0) && has(functions, "rt_sha256_ni_loop") {
+        emit_shani_helpers(&mut ir, cpu >= 1);
     }
     // Lifted functions native code does not name are internal (inlinable and removable).
     mut thunks := []u8();
@@ -15165,6 +16741,9 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
         put(&mut native, ".text\n");
     }
     for i in data.len() {
+        if (i < skip_data.len()) && (skip_data[i] != 0) {
+            continue;
+        }
         line := data[i][..];
         if starts(line, ".type ") && set_has(&lifted, type_name(line)) {
             continue;

@@ -1,243 +1,1377 @@
 module sha256;
 
-use mem;
 // SHA-256 (FIPS 180-4). Incremental: `mut s := sha256::Sha256::new(); s.update(&a); s.update(&b);
-// digest:=s.finish();` or one-shot `data.sha256_digest()` (32 bytes) and
-// `data.sha256_hex_digest()` (64 lowercase hex characters). Words are u32 values held in u64.
+// digest := s.finish();` or one-shot `data.sha256_digest()` (32 bytes) and
+// `data.sha256_hex_digest()` (64 lowercase hex characters).
 pub struct Sha256 {
-    pub h: []u64,
-    pub k: []u64,
-    pub w: []u64,
-    pub buf: []u8,
-    pub total: u64
-}
-
-const MASK: u64 = 4294967295;
-
-fn round_constants() -> []u64 {
-    []u64[
-        0x428a2f98,
-        0x71374491,
-        0xb5c0fbcf,
-        0xe9b5dba5,
-        0x3956c25b,
-        0x59f111f1,
-        0x923f82a4,
-        0xab1c5ed5,
-        0xd807aa98,
-        0x12835b01,
-        0x243185be,
-        0x550c7dc3,
-        0x72be5d74,
-        0x80deb1fe,
-        0x9bdc06a7,
-        0xc19bf174,
-        0xe49b69c1,
-        0xefbe4786,
-        0x0fc19dc6,
-        0x240ca1cc,
-        0x2de92c6f,
-        0x4a7484aa,
-        0x5cb0a9dc,
-        0x76f988da,
-        0x983e5152,
-        0xa831c66d,
-        0xb00327c8,
-        0xbf597fc7,
-        0xc6e00bf3,
-        0xd5a79147,
-        0x06ca6351,
-        0x14292967,
-        0x27b70a85,
-        0x2e1b2138,
-        0x4d2c6dfc,
-        0x53380d13,
-        0x650a7354,
-        0x766a0abb,
-        0x81c2c92e,
-        0x92722c85,
-        0xa2bfe8a1,
-        0xa81a664b,
-        0xc24b8b70,
-        0xc76c51a3,
-        0xd192e819,
-        0xd6990624,
-        0xf40e3585,
-        0x106aa070,
-        0x19a4c116,
-        0x1e376c08,
-        0x2748774c,
-        0x34b0bcb5,
-        0x391c0cb3,
-        0x4ed8aa4a,
-        0x5b9cca4f,
-        0x682e6ff3,
-        0x748f82ee,
-        0x78a5636f,
-        0x84c87814,
-        0x8cc70208,
-        0x90befffa,
-        0xa4506ceb,
-        0xbef9a3f7,
-        0xc67178f2
-    ]
+    h: [8]u32,
+    buf: [64]u8,
+    buf_len: u64,
+    total: u64
 }
 
 impl Sha256 {
-    pub fn new() -> Sha256 {
-        mut w := []u64();
-        for _ in 64 {
-            w.push(0u64);
-        }
+    $no_alloc $no_block pub fn new() -> Sha256 {
         Sha256 {
-            h: []u64[
-                0x6a09e667,
-                0xbb67ae85,
-                0x3c6ef372,
-                0xa54ff53a,
-                0x510e527f,
-                0x9b05688c,
-                0x1f83d9ab,
-                0x5be0cd19
+            h: [
+                0x6a09e667u32,
+                0xbb67ae85u32,
+                0x3c6ef372u32,
+                0xa54ff53au32,
+                0x510e527fu32,
+                0x9b05688cu32,
+                0x1f83d9abu32,
+                0x5be0cd19u32,
             ],
-            k: round_constants(),
-            w: w,
-            buf: []u8(),
+            buf: [0u8; 64],
+            buf_len: 0u64,
             total: 0u64,
         }
     }
 }
-fn rotr(x: u64, n: u64) -> u64 {
-    ((x >> n) | (x << (32 - n))) & MASK
+
+$no_alloc $no_block fn load_be32_raw(addr: u64) -> u32 {
+    v := unsafe { from_exposed<u32>(addr).read_unaligned() };
+    ((v & 0x0000_00FFu32) << 24u32)
+        | ((v & 0x0000_FF00u32) << 8u32)
+        | ((v >> 8u32) & 0x0000_FF00u32)
+        | (v >> 24u32)
 }
-// Compresses the 64-byte block data[at:at+64] into the chaining state.
-fn compress(state: &mut Sha256, data: &[u8], at: u64) {
-    for t in 16 {
-        o := at + t * 4;
-        state.w[t] = (data[o].u64() << 24)
-            | (data[o + 1].u64() << 16)
-            | (data[o + 2].u64() << 8)
-            | data[o + 3].u64();
-    }
-    for t in 16..64 {
-        x := state.w[t - 15];
-        y := state.w[t - 2];
-        s0 := rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3);
-        s1 := rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10);
-        state.w[t] = (state.w[t - 16] + s0 + state.w[t - 7] + s1) & MASK;
-    }
-    mut a := state.h[0];
-    mut b := state.h[1];
-    mut c := state.h[2];
-    mut d := state.h[3];
-    mut e := state.h[4];
-    mut f := state.h[5];
-    mut g := state.h[6];
-    mut h := state.h[7];
-    for t in 64 {
-        s1 := rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        ch := (e & f) ^ ((e ^ MASK) & g);
-        t1 := h + s1 + ch + state.k[t] + state.w[t];
-        s0 := rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        maj := (a & b) ^ (a & c) ^ (b & c);
-        h = g;
-        g = f;
-        f = e;
-        e = (d + t1) & MASK;
-        d = c;
-        c = b;
-        b = a;
-        a = (t1 + s0 + maj) & MASK;
-    }
-    state.h[0] = (state.h[0] + a) & MASK;
-    state.h[1] = (state.h[1] + b) & MASK;
-    state.h[2] = (state.h[2] + c) & MASK;
-    state.h[3] = (state.h[3] + d) & MASK;
-    state.h[4] = (state.h[4] + e) & MASK;
-    state.h[5] = (state.h[5] + f) & MASK;
-    state.h[6] = (state.h[6] + g) & MASK;
-    state.h[7] = (state.h[7] + h) & MASK;
+
+// Runtime-dispatched hardware SHA-NI hook: portable/native targets return `false` and run the
+// scalar compressor below; the LLVM x86-64 backend replaces calls with a CPUID-gated SHA-NI loop.
+$no_alloc $no_block fn compress_blocks_hw(h: &mut [8]u32, base_ptr: u64, nblocks: u64) -> bool {
+    return false;
 }
-// Tops up the pending partial block from data, compressing it once full; returns bytes used.
-fn fill(state: &mut Sha256, data: &[u8]) -> u64 {
-    mut i: u64 = 0;
-    while (i < data.len()) && (state.buf.len() < 64) {
-        state.buf.push(data[i]);
-        i += 1;
+
+// Compresses `nblocks` contiguous 64-byte blocks starting at `base_ptr` into `state.h`.
+// Caller guarantees `base_ptr .. base_ptr + nblocks * 64` is readable.
+$no_alloc $no_block fn compress_blocks(state: &mut Sha256, base_ptr: u64, nblocks: u64) {
+    if compress_blocks_hw(&mut state.h, base_ptr, nblocks) {
+        return;
     }
-    if state.buf.len() == 64 {
-        block := mem::take(&mut state.buf);
-        compress(&mut state, &block, 0);
+    M: u64 = 0xFFFF_FFFF;
+    mut h0 := state.h[0].u64();
+    mut h1 := state.h[1].u64();
+    mut h2 := state.h[2].u64();
+    mut h3 := state.h[3].u64();
+    mut h4 := state.h[4].u64();
+    mut h5 := state.h[5].u64();
+    mut h6 := state.h[6].u64();
+    mut h7 := state.h[7].u64();
+    mut w: [16]u32 = [0u32; 16];
+    mut p := base_ptr;
+    end := base_ptr.wrap_add(nblocks.wrap_mul(64));
+    while p < end {
+        w[0] = load_be32_raw(p);
+        w[1] = load_be32_raw(p.wrap_add(4));
+        w[2] = load_be32_raw(p.wrap_add(8));
+        w[3] = load_be32_raw(p.wrap_add(12));
+        w[4] = load_be32_raw(p.wrap_add(16));
+        w[5] = load_be32_raw(p.wrap_add(20));
+        w[6] = load_be32_raw(p.wrap_add(24));
+        w[7] = load_be32_raw(p.wrap_add(28));
+        w[8] = load_be32_raw(p.wrap_add(32));
+        w[9] = load_be32_raw(p.wrap_add(36));
+        w[10] = load_be32_raw(p.wrap_add(40));
+        w[11] = load_be32_raw(p.wrap_add(44));
+        w[12] = load_be32_raw(p.wrap_add(48));
+        w[13] = load_be32_raw(p.wrap_add(52));
+        w[14] = load_be32_raw(p.wrap_add(56));
+        w[15] = load_be32_raw(p.wrap_add(60));
+        mut a := h0;
+        mut b := h1;
+        mut c := h2;
+        mut d := h3;
+        mut e := h4;
+        mut f := h5;
+        mut g := h6;
+        mut h := h7;
+
+        {
+            s1 := (((e >> 6) | (e << 26)) & M) ^ (((e >> 11) | (e << 21)) & M) ^ (
+                ((e >> 25) | (e << 7)) & M
+            );
+            ch := (g ^ (e & (f ^ g))) & M;
+            t1 := h.wrap_add(s1).wrap_add(ch).wrap_add(0x428a2f98u64).wrap_add(w[0].u64()) & M;
+            s0 := (((a >> 2) | (a << 30)) & M) ^ (((a >> 13) | (a << 19)) & M) ^ (
+                ((a >> 22) | (a << 10)) & M
+            );
+            maj := ((a & b) | (c & (a | b))) & M;
+            d = d.wrap_add(t1) & M;
+            h = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((d >> 6) | (d << 26)) & M) ^ (((d >> 11) | (d << 21)) & M) ^ (
+                ((d >> 25) | (d << 7)) & M
+            );
+            ch := (f ^ (d & (e ^ f))) & M;
+            t1 := g.wrap_add(s1).wrap_add(ch).wrap_add(0x71374491u64).wrap_add(w[1].u64()) & M;
+            s0 := (((h >> 2) | (h << 30)) & M) ^ (((h >> 13) | (h << 19)) & M) ^ (
+                ((h >> 22) | (h << 10)) & M
+            );
+            maj := ((h & a) | (b & (h | a))) & M;
+            c = c.wrap_add(t1) & M;
+            g = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((c >> 6) | (c << 26)) & M) ^ (((c >> 11) | (c << 21)) & M) ^ (
+                ((c >> 25) | (c << 7)) & M
+            );
+            ch := (e ^ (c & (d ^ e))) & M;
+            t1 := f.wrap_add(s1).wrap_add(ch).wrap_add(0xb5c0fbcfu64).wrap_add(w[2].u64()) & M;
+            s0 := (((g >> 2) | (g << 30)) & M) ^ (((g >> 13) | (g << 19)) & M) ^ (
+                ((g >> 22) | (g << 10)) & M
+            );
+            maj := ((g & h) | (a & (g | h))) & M;
+            b = b.wrap_add(t1) & M;
+            f = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((b >> 6) | (b << 26)) & M) ^ (((b >> 11) | (b << 21)) & M) ^ (
+                ((b >> 25) | (b << 7)) & M
+            );
+            ch := (d ^ (b & (c ^ d))) & M;
+            t1 := e.wrap_add(s1).wrap_add(ch).wrap_add(0xe9b5dba5u64).wrap_add(w[3].u64()) & M;
+            s0 := (((f >> 2) | (f << 30)) & M) ^ (((f >> 13) | (f << 19)) & M) ^ (
+                ((f >> 22) | (f << 10)) & M
+            );
+            maj := ((f & g) | (h & (f | g))) & M;
+            a = a.wrap_add(t1) & M;
+            e = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((a >> 6) | (a << 26)) & M) ^ (((a >> 11) | (a << 21)) & M) ^ (
+                ((a >> 25) | (a << 7)) & M
+            );
+            ch := (c ^ (a & (b ^ c))) & M;
+            t1 := d.wrap_add(s1).wrap_add(ch).wrap_add(0x3956c25bu64).wrap_add(w[4].u64()) & M;
+            s0 := (((e >> 2) | (e << 30)) & M) ^ (((e >> 13) | (e << 19)) & M) ^ (
+                ((e >> 22) | (e << 10)) & M
+            );
+            maj := ((e & f) | (g & (e | f))) & M;
+            h = h.wrap_add(t1) & M;
+            d = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((h >> 6) | (h << 26)) & M) ^ (((h >> 11) | (h << 21)) & M) ^ (
+                ((h >> 25) | (h << 7)) & M
+            );
+            ch := (b ^ (h & (a ^ b))) & M;
+            t1 := c.wrap_add(s1).wrap_add(ch).wrap_add(0x59f111f1u64).wrap_add(w[5].u64()) & M;
+            s0 := (((d >> 2) | (d << 30)) & M) ^ (((d >> 13) | (d << 19)) & M) ^ (
+                ((d >> 22) | (d << 10)) & M
+            );
+            maj := ((d & e) | (f & (d | e))) & M;
+            g = g.wrap_add(t1) & M;
+            c = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((g >> 6) | (g << 26)) & M) ^ (((g >> 11) | (g << 21)) & M) ^ (
+                ((g >> 25) | (g << 7)) & M
+            );
+            ch := (a ^ (g & (h ^ a))) & M;
+            t1 := b.wrap_add(s1).wrap_add(ch).wrap_add(0x923f82a4u64).wrap_add(w[6].u64()) & M;
+            s0 := (((c >> 2) | (c << 30)) & M) ^ (((c >> 13) | (c << 19)) & M) ^ (
+                ((c >> 22) | (c << 10)) & M
+            );
+            maj := ((c & d) | (e & (c | d))) & M;
+            f = f.wrap_add(t1) & M;
+            b = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((f >> 6) | (f << 26)) & M) ^ (((f >> 11) | (f << 21)) & M) ^ (
+                ((f >> 25) | (f << 7)) & M
+            );
+            ch := (h ^ (f & (g ^ h))) & M;
+            t1 := a.wrap_add(s1).wrap_add(ch).wrap_add(0xab1c5ed5u64).wrap_add(w[7].u64()) & M;
+            s0 := (((b >> 2) | (b << 30)) & M) ^ (((b >> 13) | (b << 19)) & M) ^ (
+                ((b >> 22) | (b << 10)) & M
+            );
+            maj := ((b & c) | (d & (b | c))) & M;
+            e = e.wrap_add(t1) & M;
+            a = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((e >> 6) | (e << 26)) & M) ^ (((e >> 11) | (e << 21)) & M) ^ (
+                ((e >> 25) | (e << 7)) & M
+            );
+            ch := (g ^ (e & (f ^ g))) & M;
+            t1 := h.wrap_add(s1).wrap_add(ch).wrap_add(0xd807aa98u64).wrap_add(w[8].u64()) & M;
+            s0 := (((a >> 2) | (a << 30)) & M) ^ (((a >> 13) | (a << 19)) & M) ^ (
+                ((a >> 22) | (a << 10)) & M
+            );
+            maj := ((a & b) | (c & (a | b))) & M;
+            d = d.wrap_add(t1) & M;
+            h = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((d >> 6) | (d << 26)) & M) ^ (((d >> 11) | (d << 21)) & M) ^ (
+                ((d >> 25) | (d << 7)) & M
+            );
+            ch := (f ^ (d & (e ^ f))) & M;
+            t1 := g.wrap_add(s1).wrap_add(ch).wrap_add(0x12835b01u64).wrap_add(w[9].u64()) & M;
+            s0 := (((h >> 2) | (h << 30)) & M) ^ (((h >> 13) | (h << 19)) & M) ^ (
+                ((h >> 22) | (h << 10)) & M
+            );
+            maj := ((h & a) | (b & (h | a))) & M;
+            c = c.wrap_add(t1) & M;
+            g = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((c >> 6) | (c << 26)) & M) ^ (((c >> 11) | (c << 21)) & M) ^ (
+                ((c >> 25) | (c << 7)) & M
+            );
+            ch := (e ^ (c & (d ^ e))) & M;
+            t1 := f.wrap_add(s1).wrap_add(ch).wrap_add(0x243185beu64).wrap_add(w[10].u64()) & M;
+            s0 := (((g >> 2) | (g << 30)) & M) ^ (((g >> 13) | (g << 19)) & M) ^ (
+                ((g >> 22) | (g << 10)) & M
+            );
+            maj := ((g & h) | (a & (g | h))) & M;
+            b = b.wrap_add(t1) & M;
+            f = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((b >> 6) | (b << 26)) & M) ^ (((b >> 11) | (b << 21)) & M) ^ (
+                ((b >> 25) | (b << 7)) & M
+            );
+            ch := (d ^ (b & (c ^ d))) & M;
+            t1 := e.wrap_add(s1).wrap_add(ch).wrap_add(0x550c7dc3u64).wrap_add(w[11].u64()) & M;
+            s0 := (((f >> 2) | (f << 30)) & M) ^ (((f >> 13) | (f << 19)) & M) ^ (
+                ((f >> 22) | (f << 10)) & M
+            );
+            maj := ((f & g) | (h & (f | g))) & M;
+            a = a.wrap_add(t1) & M;
+            e = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((a >> 6) | (a << 26)) & M) ^ (((a >> 11) | (a << 21)) & M) ^ (
+                ((a >> 25) | (a << 7)) & M
+            );
+            ch := (c ^ (a & (b ^ c))) & M;
+            t1 := d.wrap_add(s1).wrap_add(ch).wrap_add(0x72be5d74u64).wrap_add(w[12].u64()) & M;
+            s0 := (((e >> 2) | (e << 30)) & M) ^ (((e >> 13) | (e << 19)) & M) ^ (
+                ((e >> 22) | (e << 10)) & M
+            );
+            maj := ((e & f) | (g & (e | f))) & M;
+            h = h.wrap_add(t1) & M;
+            d = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((h >> 6) | (h << 26)) & M) ^ (((h >> 11) | (h << 21)) & M) ^ (
+                ((h >> 25) | (h << 7)) & M
+            );
+            ch := (b ^ (h & (a ^ b))) & M;
+            t1 := c.wrap_add(s1).wrap_add(ch).wrap_add(0x80deb1feu64).wrap_add(w[13].u64()) & M;
+            s0 := (((d >> 2) | (d << 30)) & M) ^ (((d >> 13) | (d << 19)) & M) ^ (
+                ((d >> 22) | (d << 10)) & M
+            );
+            maj := ((d & e) | (f & (d | e))) & M;
+            g = g.wrap_add(t1) & M;
+            c = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((g >> 6) | (g << 26)) & M) ^ (((g >> 11) | (g << 21)) & M) ^ (
+                ((g >> 25) | (g << 7)) & M
+            );
+            ch := (a ^ (g & (h ^ a))) & M;
+            t1 := b.wrap_add(s1).wrap_add(ch).wrap_add(0x9bdc06a7u64).wrap_add(w[14].u64()) & M;
+            s0 := (((c >> 2) | (c << 30)) & M) ^ (((c >> 13) | (c << 19)) & M) ^ (
+                ((c >> 22) | (c << 10)) & M
+            );
+            maj := ((c & d) | (e & (c | d))) & M;
+            f = f.wrap_add(t1) & M;
+            b = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            s1 := (((f >> 6) | (f << 26)) & M) ^ (((f >> 11) | (f << 21)) & M) ^ (
+                ((f >> 25) | (f << 7)) & M
+            );
+            ch := (h ^ (f & (g ^ h))) & M;
+            t1 := a.wrap_add(s1).wrap_add(ch).wrap_add(0xc19bf174u64).wrap_add(w[15].u64()) & M;
+            s0 := (((b >> 2) | (b << 30)) & M) ^ (((b >> 13) | (b << 19)) & M) ^ (
+                ((b >> 22) | (b << 10)) & M
+            );
+            maj := ((b & c) | (d & (b | c))) & M;
+            e = e.wrap_add(t1) & M;
+            a = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[1].u64();
+            y := w[14].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[0] = (w[0].u64().wrap_add(s0).wrap_add(w[9].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((e >> 6) | (e << 26)) & M) ^ (((e >> 11) | (e << 21)) & M) ^ (
+                ((e >> 25) | (e << 7)) & M
+            );
+            ch := (g ^ (e & (f ^ g))) & M;
+            t1 := h.wrap_add(s1).wrap_add(ch).wrap_add(0xe49b69c1u64).wrap_add(w[0].u64()) & M;
+            s0 := (((a >> 2) | (a << 30)) & M) ^ (((a >> 13) | (a << 19)) & M) ^ (
+                ((a >> 22) | (a << 10)) & M
+            );
+            maj := ((a & b) | (c & (a | b))) & M;
+            d = d.wrap_add(t1) & M;
+            h = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[2].u64();
+            y := w[15].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[1] = (w[1].u64().wrap_add(s0).wrap_add(w[10].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((d >> 6) | (d << 26)) & M) ^ (((d >> 11) | (d << 21)) & M) ^ (
+                ((d >> 25) | (d << 7)) & M
+            );
+            ch := (f ^ (d & (e ^ f))) & M;
+            t1 := g.wrap_add(s1).wrap_add(ch).wrap_add(0xefbe4786u64).wrap_add(w[1].u64()) & M;
+            s0 := (((h >> 2) | (h << 30)) & M) ^ (((h >> 13) | (h << 19)) & M) ^ (
+                ((h >> 22) | (h << 10)) & M
+            );
+            maj := ((h & a) | (b & (h | a))) & M;
+            c = c.wrap_add(t1) & M;
+            g = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[3].u64();
+            y := w[0].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[2] = (w[2].u64().wrap_add(s0).wrap_add(w[11].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((c >> 6) | (c << 26)) & M) ^ (((c >> 11) | (c << 21)) & M) ^ (
+                ((c >> 25) | (c << 7)) & M
+            );
+            ch := (e ^ (c & (d ^ e))) & M;
+            t1 := f.wrap_add(s1).wrap_add(ch).wrap_add(0x0fc19dc6u64).wrap_add(w[2].u64()) & M;
+            s0 := (((g >> 2) | (g << 30)) & M) ^ (((g >> 13) | (g << 19)) & M) ^ (
+                ((g >> 22) | (g << 10)) & M
+            );
+            maj := ((g & h) | (a & (g | h))) & M;
+            b = b.wrap_add(t1) & M;
+            f = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[4].u64();
+            y := w[1].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[3] = (w[3].u64().wrap_add(s0).wrap_add(w[12].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((b >> 6) | (b << 26)) & M) ^ (((b >> 11) | (b << 21)) & M) ^ (
+                ((b >> 25) | (b << 7)) & M
+            );
+            ch := (d ^ (b & (c ^ d))) & M;
+            t1 := e.wrap_add(s1).wrap_add(ch).wrap_add(0x240ca1ccu64).wrap_add(w[3].u64()) & M;
+            s0 := (((f >> 2) | (f << 30)) & M) ^ (((f >> 13) | (f << 19)) & M) ^ (
+                ((f >> 22) | (f << 10)) & M
+            );
+            maj := ((f & g) | (h & (f | g))) & M;
+            a = a.wrap_add(t1) & M;
+            e = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[5].u64();
+            y := w[2].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[4] = (w[4].u64().wrap_add(s0).wrap_add(w[13].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((a >> 6) | (a << 26)) & M) ^ (((a >> 11) | (a << 21)) & M) ^ (
+                ((a >> 25) | (a << 7)) & M
+            );
+            ch := (c ^ (a & (b ^ c))) & M;
+            t1 := d.wrap_add(s1).wrap_add(ch).wrap_add(0x2de92c6fu64).wrap_add(w[4].u64()) & M;
+            s0 := (((e >> 2) | (e << 30)) & M) ^ (((e >> 13) | (e << 19)) & M) ^ (
+                ((e >> 22) | (e << 10)) & M
+            );
+            maj := ((e & f) | (g & (e | f))) & M;
+            h = h.wrap_add(t1) & M;
+            d = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[6].u64();
+            y := w[3].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[5] = (w[5].u64().wrap_add(s0).wrap_add(w[14].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((h >> 6) | (h << 26)) & M) ^ (((h >> 11) | (h << 21)) & M) ^ (
+                ((h >> 25) | (h << 7)) & M
+            );
+            ch := (b ^ (h & (a ^ b))) & M;
+            t1 := c.wrap_add(s1).wrap_add(ch).wrap_add(0x4a7484aau64).wrap_add(w[5].u64()) & M;
+            s0 := (((d >> 2) | (d << 30)) & M) ^ (((d >> 13) | (d << 19)) & M) ^ (
+                ((d >> 22) | (d << 10)) & M
+            );
+            maj := ((d & e) | (f & (d | e))) & M;
+            g = g.wrap_add(t1) & M;
+            c = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[7].u64();
+            y := w[4].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[6] = (w[6].u64().wrap_add(s0).wrap_add(w[15].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((g >> 6) | (g << 26)) & M) ^ (((g >> 11) | (g << 21)) & M) ^ (
+                ((g >> 25) | (g << 7)) & M
+            );
+            ch := (a ^ (g & (h ^ a))) & M;
+            t1 := b.wrap_add(s1).wrap_add(ch).wrap_add(0x5cb0a9dcu64).wrap_add(w[6].u64()) & M;
+            s0 := (((c >> 2) | (c << 30)) & M) ^ (((c >> 13) | (c << 19)) & M) ^ (
+                ((c >> 22) | (c << 10)) & M
+            );
+            maj := ((c & d) | (e & (c | d))) & M;
+            f = f.wrap_add(t1) & M;
+            b = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[8].u64();
+            y := w[5].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[7] = (w[7].u64().wrap_add(s0).wrap_add(w[0].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((f >> 6) | (f << 26)) & M) ^ (((f >> 11) | (f << 21)) & M) ^ (
+                ((f >> 25) | (f << 7)) & M
+            );
+            ch := (h ^ (f & (g ^ h))) & M;
+            t1 := a.wrap_add(s1).wrap_add(ch).wrap_add(0x76f988dau64).wrap_add(w[7].u64()) & M;
+            s0 := (((b >> 2) | (b << 30)) & M) ^ (((b >> 13) | (b << 19)) & M) ^ (
+                ((b >> 22) | (b << 10)) & M
+            );
+            maj := ((b & c) | (d & (b | c))) & M;
+            e = e.wrap_add(t1) & M;
+            a = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[9].u64();
+            y := w[6].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[8] = (w[8].u64().wrap_add(s0).wrap_add(w[1].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((e >> 6) | (e << 26)) & M) ^ (((e >> 11) | (e << 21)) & M) ^ (
+                ((e >> 25) | (e << 7)) & M
+            );
+            ch := (g ^ (e & (f ^ g))) & M;
+            t1 := h.wrap_add(s1).wrap_add(ch).wrap_add(0x983e5152u64).wrap_add(w[8].u64()) & M;
+            s0 := (((a >> 2) | (a << 30)) & M) ^ (((a >> 13) | (a << 19)) & M) ^ (
+                ((a >> 22) | (a << 10)) & M
+            );
+            maj := ((a & b) | (c & (a | b))) & M;
+            d = d.wrap_add(t1) & M;
+            h = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[10].u64();
+            y := w[7].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[9] = (w[9].u64().wrap_add(s0).wrap_add(w[2].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((d >> 6) | (d << 26)) & M) ^ (((d >> 11) | (d << 21)) & M) ^ (
+                ((d >> 25) | (d << 7)) & M
+            );
+            ch := (f ^ (d & (e ^ f))) & M;
+            t1 := g.wrap_add(s1).wrap_add(ch).wrap_add(0xa831c66du64).wrap_add(w[9].u64()) & M;
+            s0 := (((h >> 2) | (h << 30)) & M) ^ (((h >> 13) | (h << 19)) & M) ^ (
+                ((h >> 22) | (h << 10)) & M
+            );
+            maj := ((h & a) | (b & (h | a))) & M;
+            c = c.wrap_add(t1) & M;
+            g = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[11].u64();
+            y := w[8].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[10] = (w[10].u64().wrap_add(s0).wrap_add(w[3].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((c >> 6) | (c << 26)) & M) ^ (((c >> 11) | (c << 21)) & M) ^ (
+                ((c >> 25) | (c << 7)) & M
+            );
+            ch := (e ^ (c & (d ^ e))) & M;
+            t1 := f.wrap_add(s1).wrap_add(ch).wrap_add(0xb00327c8u64).wrap_add(w[10].u64()) & M;
+            s0 := (((g >> 2) | (g << 30)) & M) ^ (((g >> 13) | (g << 19)) & M) ^ (
+                ((g >> 22) | (g << 10)) & M
+            );
+            maj := ((g & h) | (a & (g | h))) & M;
+            b = b.wrap_add(t1) & M;
+            f = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[12].u64();
+            y := w[9].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[11] = (w[11].u64().wrap_add(s0).wrap_add(w[4].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((b >> 6) | (b << 26)) & M) ^ (((b >> 11) | (b << 21)) & M) ^ (
+                ((b >> 25) | (b << 7)) & M
+            );
+            ch := (d ^ (b & (c ^ d))) & M;
+            t1 := e.wrap_add(s1).wrap_add(ch).wrap_add(0xbf597fc7u64).wrap_add(w[11].u64()) & M;
+            s0 := (((f >> 2) | (f << 30)) & M) ^ (((f >> 13) | (f << 19)) & M) ^ (
+                ((f >> 22) | (f << 10)) & M
+            );
+            maj := ((f & g) | (h & (f | g))) & M;
+            a = a.wrap_add(t1) & M;
+            e = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[13].u64();
+            y := w[10].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[12] = (w[12].u64().wrap_add(s0).wrap_add(w[5].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((a >> 6) | (a << 26)) & M) ^ (((a >> 11) | (a << 21)) & M) ^ (
+                ((a >> 25) | (a << 7)) & M
+            );
+            ch := (c ^ (a & (b ^ c))) & M;
+            t1 := d.wrap_add(s1).wrap_add(ch).wrap_add(0xc6e00bf3u64).wrap_add(w[12].u64()) & M;
+            s0 := (((e >> 2) | (e << 30)) & M) ^ (((e >> 13) | (e << 19)) & M) ^ (
+                ((e >> 22) | (e << 10)) & M
+            );
+            maj := ((e & f) | (g & (e | f))) & M;
+            h = h.wrap_add(t1) & M;
+            d = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[14].u64();
+            y := w[11].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[13] = (w[13].u64().wrap_add(s0).wrap_add(w[6].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((h >> 6) | (h << 26)) & M) ^ (((h >> 11) | (h << 21)) & M) ^ (
+                ((h >> 25) | (h << 7)) & M
+            );
+            ch := (b ^ (h & (a ^ b))) & M;
+            t1 := c.wrap_add(s1).wrap_add(ch).wrap_add(0xd5a79147u64).wrap_add(w[13].u64()) & M;
+            s0 := (((d >> 2) | (d << 30)) & M) ^ (((d >> 13) | (d << 19)) & M) ^ (
+                ((d >> 22) | (d << 10)) & M
+            );
+            maj := ((d & e) | (f & (d | e))) & M;
+            g = g.wrap_add(t1) & M;
+            c = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[15].u64();
+            y := w[12].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[14] = (w[14].u64().wrap_add(s0).wrap_add(w[7].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((g >> 6) | (g << 26)) & M) ^ (((g >> 11) | (g << 21)) & M) ^ (
+                ((g >> 25) | (g << 7)) & M
+            );
+            ch := (a ^ (g & (h ^ a))) & M;
+            t1 := b.wrap_add(s1).wrap_add(ch).wrap_add(0x06ca6351u64).wrap_add(w[14].u64()) & M;
+            s0 := (((c >> 2) | (c << 30)) & M) ^ (((c >> 13) | (c << 19)) & M) ^ (
+                ((c >> 22) | (c << 10)) & M
+            );
+            maj := ((c & d) | (e & (c | d))) & M;
+            f = f.wrap_add(t1) & M;
+            b = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[0].u64();
+            y := w[13].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[15] = (w[15].u64().wrap_add(s0).wrap_add(w[8].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((f >> 6) | (f << 26)) & M) ^ (((f >> 11) | (f << 21)) & M) ^ (
+                ((f >> 25) | (f << 7)) & M
+            );
+            ch := (h ^ (f & (g ^ h))) & M;
+            t1 := a.wrap_add(s1).wrap_add(ch).wrap_add(0x14292967u64).wrap_add(w[15].u64()) & M;
+            s0 := (((b >> 2) | (b << 30)) & M) ^ (((b >> 13) | (b << 19)) & M) ^ (
+                ((b >> 22) | (b << 10)) & M
+            );
+            maj := ((b & c) | (d & (b | c))) & M;
+            e = e.wrap_add(t1) & M;
+            a = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[1].u64();
+            y := w[14].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[0] = (w[0].u64().wrap_add(s0).wrap_add(w[9].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((e >> 6) | (e << 26)) & M) ^ (((e >> 11) | (e << 21)) & M) ^ (
+                ((e >> 25) | (e << 7)) & M
+            );
+            ch := (g ^ (e & (f ^ g))) & M;
+            t1 := h.wrap_add(s1).wrap_add(ch).wrap_add(0x27b70a85u64).wrap_add(w[0].u64()) & M;
+            s0 := (((a >> 2) | (a << 30)) & M) ^ (((a >> 13) | (a << 19)) & M) ^ (
+                ((a >> 22) | (a << 10)) & M
+            );
+            maj := ((a & b) | (c & (a | b))) & M;
+            d = d.wrap_add(t1) & M;
+            h = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[2].u64();
+            y := w[15].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[1] = (w[1].u64().wrap_add(s0).wrap_add(w[10].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((d >> 6) | (d << 26)) & M) ^ (((d >> 11) | (d << 21)) & M) ^ (
+                ((d >> 25) | (d << 7)) & M
+            );
+            ch := (f ^ (d & (e ^ f))) & M;
+            t1 := g.wrap_add(s1).wrap_add(ch).wrap_add(0x2e1b2138u64).wrap_add(w[1].u64()) & M;
+            s0 := (((h >> 2) | (h << 30)) & M) ^ (((h >> 13) | (h << 19)) & M) ^ (
+                ((h >> 22) | (h << 10)) & M
+            );
+            maj := ((h & a) | (b & (h | a))) & M;
+            c = c.wrap_add(t1) & M;
+            g = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[3].u64();
+            y := w[0].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[2] = (w[2].u64().wrap_add(s0).wrap_add(w[11].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((c >> 6) | (c << 26)) & M) ^ (((c >> 11) | (c << 21)) & M) ^ (
+                ((c >> 25) | (c << 7)) & M
+            );
+            ch := (e ^ (c & (d ^ e))) & M;
+            t1 := f.wrap_add(s1).wrap_add(ch).wrap_add(0x4d2c6dfcu64).wrap_add(w[2].u64()) & M;
+            s0 := (((g >> 2) | (g << 30)) & M) ^ (((g >> 13) | (g << 19)) & M) ^ (
+                ((g >> 22) | (g << 10)) & M
+            );
+            maj := ((g & h) | (a & (g | h))) & M;
+            b = b.wrap_add(t1) & M;
+            f = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[4].u64();
+            y := w[1].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[3] = (w[3].u64().wrap_add(s0).wrap_add(w[12].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((b >> 6) | (b << 26)) & M) ^ (((b >> 11) | (b << 21)) & M) ^ (
+                ((b >> 25) | (b << 7)) & M
+            );
+            ch := (d ^ (b & (c ^ d))) & M;
+            t1 := e.wrap_add(s1).wrap_add(ch).wrap_add(0x53380d13u64).wrap_add(w[3].u64()) & M;
+            s0 := (((f >> 2) | (f << 30)) & M) ^ (((f >> 13) | (f << 19)) & M) ^ (
+                ((f >> 22) | (f << 10)) & M
+            );
+            maj := ((f & g) | (h & (f | g))) & M;
+            a = a.wrap_add(t1) & M;
+            e = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[5].u64();
+            y := w[2].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[4] = (w[4].u64().wrap_add(s0).wrap_add(w[13].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((a >> 6) | (a << 26)) & M) ^ (((a >> 11) | (a << 21)) & M) ^ (
+                ((a >> 25) | (a << 7)) & M
+            );
+            ch := (c ^ (a & (b ^ c))) & M;
+            t1 := d.wrap_add(s1).wrap_add(ch).wrap_add(0x650a7354u64).wrap_add(w[4].u64()) & M;
+            s0 := (((e >> 2) | (e << 30)) & M) ^ (((e >> 13) | (e << 19)) & M) ^ (
+                ((e >> 22) | (e << 10)) & M
+            );
+            maj := ((e & f) | (g & (e | f))) & M;
+            h = h.wrap_add(t1) & M;
+            d = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[6].u64();
+            y := w[3].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[5] = (w[5].u64().wrap_add(s0).wrap_add(w[14].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((h >> 6) | (h << 26)) & M) ^ (((h >> 11) | (h << 21)) & M) ^ (
+                ((h >> 25) | (h << 7)) & M
+            );
+            ch := (b ^ (h & (a ^ b))) & M;
+            t1 := c.wrap_add(s1).wrap_add(ch).wrap_add(0x766a0abbu64).wrap_add(w[5].u64()) & M;
+            s0 := (((d >> 2) | (d << 30)) & M) ^ (((d >> 13) | (d << 19)) & M) ^ (
+                ((d >> 22) | (d << 10)) & M
+            );
+            maj := ((d & e) | (f & (d | e))) & M;
+            g = g.wrap_add(t1) & M;
+            c = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[7].u64();
+            y := w[4].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[6] = (w[6].u64().wrap_add(s0).wrap_add(w[15].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((g >> 6) | (g << 26)) & M) ^ (((g >> 11) | (g << 21)) & M) ^ (
+                ((g >> 25) | (g << 7)) & M
+            );
+            ch := (a ^ (g & (h ^ a))) & M;
+            t1 := b.wrap_add(s1).wrap_add(ch).wrap_add(0x81c2c92eu64).wrap_add(w[6].u64()) & M;
+            s0 := (((c >> 2) | (c << 30)) & M) ^ (((c >> 13) | (c << 19)) & M) ^ (
+                ((c >> 22) | (c << 10)) & M
+            );
+            maj := ((c & d) | (e & (c | d))) & M;
+            f = f.wrap_add(t1) & M;
+            b = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[8].u64();
+            y := w[5].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[7] = (w[7].u64().wrap_add(s0).wrap_add(w[0].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((f >> 6) | (f << 26)) & M) ^ (((f >> 11) | (f << 21)) & M) ^ (
+                ((f >> 25) | (f << 7)) & M
+            );
+            ch := (h ^ (f & (g ^ h))) & M;
+            t1 := a.wrap_add(s1).wrap_add(ch).wrap_add(0x92722c85u64).wrap_add(w[7].u64()) & M;
+            s0 := (((b >> 2) | (b << 30)) & M) ^ (((b >> 13) | (b << 19)) & M) ^ (
+                ((b >> 22) | (b << 10)) & M
+            );
+            maj := ((b & c) | (d & (b | c))) & M;
+            e = e.wrap_add(t1) & M;
+            a = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[9].u64();
+            y := w[6].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[8] = (w[8].u64().wrap_add(s0).wrap_add(w[1].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((e >> 6) | (e << 26)) & M) ^ (((e >> 11) | (e << 21)) & M) ^ (
+                ((e >> 25) | (e << 7)) & M
+            );
+            ch := (g ^ (e & (f ^ g))) & M;
+            t1 := h.wrap_add(s1).wrap_add(ch).wrap_add(0xa2bfe8a1u64).wrap_add(w[8].u64()) & M;
+            s0 := (((a >> 2) | (a << 30)) & M) ^ (((a >> 13) | (a << 19)) & M) ^ (
+                ((a >> 22) | (a << 10)) & M
+            );
+            maj := ((a & b) | (c & (a | b))) & M;
+            d = d.wrap_add(t1) & M;
+            h = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[10].u64();
+            y := w[7].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[9] = (w[9].u64().wrap_add(s0).wrap_add(w[2].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((d >> 6) | (d << 26)) & M) ^ (((d >> 11) | (d << 21)) & M) ^ (
+                ((d >> 25) | (d << 7)) & M
+            );
+            ch := (f ^ (d & (e ^ f))) & M;
+            t1 := g.wrap_add(s1).wrap_add(ch).wrap_add(0xa81a664bu64).wrap_add(w[9].u64()) & M;
+            s0 := (((h >> 2) | (h << 30)) & M) ^ (((h >> 13) | (h << 19)) & M) ^ (
+                ((h >> 22) | (h << 10)) & M
+            );
+            maj := ((h & a) | (b & (h | a))) & M;
+            c = c.wrap_add(t1) & M;
+            g = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[11].u64();
+            y := w[8].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[10] = (w[10].u64().wrap_add(s0).wrap_add(w[3].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((c >> 6) | (c << 26)) & M) ^ (((c >> 11) | (c << 21)) & M) ^ (
+                ((c >> 25) | (c << 7)) & M
+            );
+            ch := (e ^ (c & (d ^ e))) & M;
+            t1 := f.wrap_add(s1).wrap_add(ch).wrap_add(0xc24b8b70u64).wrap_add(w[10].u64()) & M;
+            s0 := (((g >> 2) | (g << 30)) & M) ^ (((g >> 13) | (g << 19)) & M) ^ (
+                ((g >> 22) | (g << 10)) & M
+            );
+            maj := ((g & h) | (a & (g | h))) & M;
+            b = b.wrap_add(t1) & M;
+            f = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[12].u64();
+            y := w[9].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[11] = (w[11].u64().wrap_add(s0).wrap_add(w[4].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((b >> 6) | (b << 26)) & M) ^ (((b >> 11) | (b << 21)) & M) ^ (
+                ((b >> 25) | (b << 7)) & M
+            );
+            ch := (d ^ (b & (c ^ d))) & M;
+            t1 := e.wrap_add(s1).wrap_add(ch).wrap_add(0xc76c51a3u64).wrap_add(w[11].u64()) & M;
+            s0 := (((f >> 2) | (f << 30)) & M) ^ (((f >> 13) | (f << 19)) & M) ^ (
+                ((f >> 22) | (f << 10)) & M
+            );
+            maj := ((f & g) | (h & (f | g))) & M;
+            a = a.wrap_add(t1) & M;
+            e = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[13].u64();
+            y := w[10].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[12] = (w[12].u64().wrap_add(s0).wrap_add(w[5].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((a >> 6) | (a << 26)) & M) ^ (((a >> 11) | (a << 21)) & M) ^ (
+                ((a >> 25) | (a << 7)) & M
+            );
+            ch := (c ^ (a & (b ^ c))) & M;
+            t1 := d.wrap_add(s1).wrap_add(ch).wrap_add(0xd192e819u64).wrap_add(w[12].u64()) & M;
+            s0 := (((e >> 2) | (e << 30)) & M) ^ (((e >> 13) | (e << 19)) & M) ^ (
+                ((e >> 22) | (e << 10)) & M
+            );
+            maj := ((e & f) | (g & (e | f))) & M;
+            h = h.wrap_add(t1) & M;
+            d = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[14].u64();
+            y := w[11].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[13] = (w[13].u64().wrap_add(s0).wrap_add(w[6].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((h >> 6) | (h << 26)) & M) ^ (((h >> 11) | (h << 21)) & M) ^ (
+                ((h >> 25) | (h << 7)) & M
+            );
+            ch := (b ^ (h & (a ^ b))) & M;
+            t1 := c.wrap_add(s1).wrap_add(ch).wrap_add(0xd6990624u64).wrap_add(w[13].u64()) & M;
+            s0 := (((d >> 2) | (d << 30)) & M) ^ (((d >> 13) | (d << 19)) & M) ^ (
+                ((d >> 22) | (d << 10)) & M
+            );
+            maj := ((d & e) | (f & (d | e))) & M;
+            g = g.wrap_add(t1) & M;
+            c = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[15].u64();
+            y := w[12].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[14] = (w[14].u64().wrap_add(s0).wrap_add(w[7].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((g >> 6) | (g << 26)) & M) ^ (((g >> 11) | (g << 21)) & M) ^ (
+                ((g >> 25) | (g << 7)) & M
+            );
+            ch := (a ^ (g & (h ^ a))) & M;
+            t1 := b.wrap_add(s1).wrap_add(ch).wrap_add(0xf40e3585u64).wrap_add(w[14].u64()) & M;
+            s0 := (((c >> 2) | (c << 30)) & M) ^ (((c >> 13) | (c << 19)) & M) ^ (
+                ((c >> 22) | (c << 10)) & M
+            );
+            maj := ((c & d) | (e & (c | d))) & M;
+            f = f.wrap_add(t1) & M;
+            b = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[0].u64();
+            y := w[13].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[15] = (w[15].u64().wrap_add(s0).wrap_add(w[8].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((f >> 6) | (f << 26)) & M) ^ (((f >> 11) | (f << 21)) & M) ^ (
+                ((f >> 25) | (f << 7)) & M
+            );
+            ch := (h ^ (f & (g ^ h))) & M;
+            t1 := a.wrap_add(s1).wrap_add(ch).wrap_add(0x106aa070u64).wrap_add(w[15].u64()) & M;
+            s0 := (((b >> 2) | (b << 30)) & M) ^ (((b >> 13) | (b << 19)) & M) ^ (
+                ((b >> 22) | (b << 10)) & M
+            );
+            maj := ((b & c) | (d & (b | c))) & M;
+            e = e.wrap_add(t1) & M;
+            a = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[1].u64();
+            y := w[14].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[0] = (w[0].u64().wrap_add(s0).wrap_add(w[9].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((e >> 6) | (e << 26)) & M) ^ (((e >> 11) | (e << 21)) & M) ^ (
+                ((e >> 25) | (e << 7)) & M
+            );
+            ch := (g ^ (e & (f ^ g))) & M;
+            t1 := h.wrap_add(s1).wrap_add(ch).wrap_add(0x19a4c116u64).wrap_add(w[0].u64()) & M;
+            s0 := (((a >> 2) | (a << 30)) & M) ^ (((a >> 13) | (a << 19)) & M) ^ (
+                ((a >> 22) | (a << 10)) & M
+            );
+            maj := ((a & b) | (c & (a | b))) & M;
+            d = d.wrap_add(t1) & M;
+            h = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[2].u64();
+            y := w[15].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[1] = (w[1].u64().wrap_add(s0).wrap_add(w[10].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((d >> 6) | (d << 26)) & M) ^ (((d >> 11) | (d << 21)) & M) ^ (
+                ((d >> 25) | (d << 7)) & M
+            );
+            ch := (f ^ (d & (e ^ f))) & M;
+            t1 := g.wrap_add(s1).wrap_add(ch).wrap_add(0x1e376c08u64).wrap_add(w[1].u64()) & M;
+            s0 := (((h >> 2) | (h << 30)) & M) ^ (((h >> 13) | (h << 19)) & M) ^ (
+                ((h >> 22) | (h << 10)) & M
+            );
+            maj := ((h & a) | (b & (h | a))) & M;
+            c = c.wrap_add(t1) & M;
+            g = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[3].u64();
+            y := w[0].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[2] = (w[2].u64().wrap_add(s0).wrap_add(w[11].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((c >> 6) | (c << 26)) & M) ^ (((c >> 11) | (c << 21)) & M) ^ (
+                ((c >> 25) | (c << 7)) & M
+            );
+            ch := (e ^ (c & (d ^ e))) & M;
+            t1 := f.wrap_add(s1).wrap_add(ch).wrap_add(0x2748774cu64).wrap_add(w[2].u64()) & M;
+            s0 := (((g >> 2) | (g << 30)) & M) ^ (((g >> 13) | (g << 19)) & M) ^ (
+                ((g >> 22) | (g << 10)) & M
+            );
+            maj := ((g & h) | (a & (g | h))) & M;
+            b = b.wrap_add(t1) & M;
+            f = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[4].u64();
+            y := w[1].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[3] = (w[3].u64().wrap_add(s0).wrap_add(w[12].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((b >> 6) | (b << 26)) & M) ^ (((b >> 11) | (b << 21)) & M) ^ (
+                ((b >> 25) | (b << 7)) & M
+            );
+            ch := (d ^ (b & (c ^ d))) & M;
+            t1 := e.wrap_add(s1).wrap_add(ch).wrap_add(0x34b0bcb5u64).wrap_add(w[3].u64()) & M;
+            s0 := (((f >> 2) | (f << 30)) & M) ^ (((f >> 13) | (f << 19)) & M) ^ (
+                ((f >> 22) | (f << 10)) & M
+            );
+            maj := ((f & g) | (h & (f | g))) & M;
+            a = a.wrap_add(t1) & M;
+            e = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[5].u64();
+            y := w[2].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[4] = (w[4].u64().wrap_add(s0).wrap_add(w[13].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((a >> 6) | (a << 26)) & M) ^ (((a >> 11) | (a << 21)) & M) ^ (
+                ((a >> 25) | (a << 7)) & M
+            );
+            ch := (c ^ (a & (b ^ c))) & M;
+            t1 := d.wrap_add(s1).wrap_add(ch).wrap_add(0x391c0cb3u64).wrap_add(w[4].u64()) & M;
+            s0 := (((e >> 2) | (e << 30)) & M) ^ (((e >> 13) | (e << 19)) & M) ^ (
+                ((e >> 22) | (e << 10)) & M
+            );
+            maj := ((e & f) | (g & (e | f))) & M;
+            h = h.wrap_add(t1) & M;
+            d = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[6].u64();
+            y := w[3].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[5] = (w[5].u64().wrap_add(s0).wrap_add(w[14].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((h >> 6) | (h << 26)) & M) ^ (((h >> 11) | (h << 21)) & M) ^ (
+                ((h >> 25) | (h << 7)) & M
+            );
+            ch := (b ^ (h & (a ^ b))) & M;
+            t1 := c.wrap_add(s1).wrap_add(ch).wrap_add(0x4ed8aa4au64).wrap_add(w[5].u64()) & M;
+            s0 := (((d >> 2) | (d << 30)) & M) ^ (((d >> 13) | (d << 19)) & M) ^ (
+                ((d >> 22) | (d << 10)) & M
+            );
+            maj := ((d & e) | (f & (d | e))) & M;
+            g = g.wrap_add(t1) & M;
+            c = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[7].u64();
+            y := w[4].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[6] = (w[6].u64().wrap_add(s0).wrap_add(w[15].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((g >> 6) | (g << 26)) & M) ^ (((g >> 11) | (g << 21)) & M) ^ (
+                ((g >> 25) | (g << 7)) & M
+            );
+            ch := (a ^ (g & (h ^ a))) & M;
+            t1 := b.wrap_add(s1).wrap_add(ch).wrap_add(0x5b9cca4fu64).wrap_add(w[6].u64()) & M;
+            s0 := (((c >> 2) | (c << 30)) & M) ^ (((c >> 13) | (c << 19)) & M) ^ (
+                ((c >> 22) | (c << 10)) & M
+            );
+            maj := ((c & d) | (e & (c | d))) & M;
+            f = f.wrap_add(t1) & M;
+            b = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[8].u64();
+            y := w[5].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[7] = (w[7].u64().wrap_add(s0).wrap_add(w[0].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((f >> 6) | (f << 26)) & M) ^ (((f >> 11) | (f << 21)) & M) ^ (
+                ((f >> 25) | (f << 7)) & M
+            );
+            ch := (h ^ (f & (g ^ h))) & M;
+            t1 := a.wrap_add(s1).wrap_add(ch).wrap_add(0x682e6ff3u64).wrap_add(w[7].u64()) & M;
+            s0 := (((b >> 2) | (b << 30)) & M) ^ (((b >> 13) | (b << 19)) & M) ^ (
+                ((b >> 22) | (b << 10)) & M
+            );
+            maj := ((b & c) | (d & (b | c))) & M;
+            e = e.wrap_add(t1) & M;
+            a = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[9].u64();
+            y := w[6].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[8] = (w[8].u64().wrap_add(s0).wrap_add(w[1].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((e >> 6) | (e << 26)) & M) ^ (((e >> 11) | (e << 21)) & M) ^ (
+                ((e >> 25) | (e << 7)) & M
+            );
+            ch := (g ^ (e & (f ^ g))) & M;
+            t1 := h.wrap_add(s1).wrap_add(ch).wrap_add(0x748f82eeu64).wrap_add(w[8].u64()) & M;
+            s0 := (((a >> 2) | (a << 30)) & M) ^ (((a >> 13) | (a << 19)) & M) ^ (
+                ((a >> 22) | (a << 10)) & M
+            );
+            maj := ((a & b) | (c & (a | b))) & M;
+            d = d.wrap_add(t1) & M;
+            h = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[10].u64();
+            y := w[7].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[9] = (w[9].u64().wrap_add(s0).wrap_add(w[2].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((d >> 6) | (d << 26)) & M) ^ (((d >> 11) | (d << 21)) & M) ^ (
+                ((d >> 25) | (d << 7)) & M
+            );
+            ch := (f ^ (d & (e ^ f))) & M;
+            t1 := g.wrap_add(s1).wrap_add(ch).wrap_add(0x78a5636fu64).wrap_add(w[9].u64()) & M;
+            s0 := (((h >> 2) | (h << 30)) & M) ^ (((h >> 13) | (h << 19)) & M) ^ (
+                ((h >> 22) | (h << 10)) & M
+            );
+            maj := ((h & a) | (b & (h | a))) & M;
+            c = c.wrap_add(t1) & M;
+            g = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[11].u64();
+            y := w[8].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[10] = (w[10].u64().wrap_add(s0).wrap_add(w[3].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((c >> 6) | (c << 26)) & M) ^ (((c >> 11) | (c << 21)) & M) ^ (
+                ((c >> 25) | (c << 7)) & M
+            );
+            ch := (e ^ (c & (d ^ e))) & M;
+            t1 := f.wrap_add(s1).wrap_add(ch).wrap_add(0x84c87814u64).wrap_add(w[10].u64()) & M;
+            s0 := (((g >> 2) | (g << 30)) & M) ^ (((g >> 13) | (g << 19)) & M) ^ (
+                ((g >> 22) | (g << 10)) & M
+            );
+            maj := ((g & h) | (a & (g | h))) & M;
+            b = b.wrap_add(t1) & M;
+            f = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[12].u64();
+            y := w[9].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[11] = (w[11].u64().wrap_add(s0).wrap_add(w[4].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((b >> 6) | (b << 26)) & M) ^ (((b >> 11) | (b << 21)) & M) ^ (
+                ((b >> 25) | (b << 7)) & M
+            );
+            ch := (d ^ (b & (c ^ d))) & M;
+            t1 := e.wrap_add(s1).wrap_add(ch).wrap_add(0x8cc70208u64).wrap_add(w[11].u64()) & M;
+            s0 := (((f >> 2) | (f << 30)) & M) ^ (((f >> 13) | (f << 19)) & M) ^ (
+                ((f >> 22) | (f << 10)) & M
+            );
+            maj := ((f & g) | (h & (f | g))) & M;
+            a = a.wrap_add(t1) & M;
+            e = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[13].u64();
+            y := w[10].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[12] = (w[12].u64().wrap_add(s0).wrap_add(w[5].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((a >> 6) | (a << 26)) & M) ^ (((a >> 11) | (a << 21)) & M) ^ (
+                ((a >> 25) | (a << 7)) & M
+            );
+            ch := (c ^ (a & (b ^ c))) & M;
+            t1 := d.wrap_add(s1).wrap_add(ch).wrap_add(0x90befffau64).wrap_add(w[12].u64()) & M;
+            s0 := (((e >> 2) | (e << 30)) & M) ^ (((e >> 13) | (e << 19)) & M) ^ (
+                ((e >> 22) | (e << 10)) & M
+            );
+            maj := ((e & f) | (g & (e | f))) & M;
+            h = h.wrap_add(t1) & M;
+            d = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[14].u64();
+            y := w[11].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[13] = (w[13].u64().wrap_add(s0).wrap_add(w[6].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((h >> 6) | (h << 26)) & M) ^ (((h >> 11) | (h << 21)) & M) ^ (
+                ((h >> 25) | (h << 7)) & M
+            );
+            ch := (b ^ (h & (a ^ b))) & M;
+            t1 := c.wrap_add(s1).wrap_add(ch).wrap_add(0xa4506cebu64).wrap_add(w[13].u64()) & M;
+            s0 := (((d >> 2) | (d << 30)) & M) ^ (((d >> 13) | (d << 19)) & M) ^ (
+                ((d >> 22) | (d << 10)) & M
+            );
+            maj := ((d & e) | (f & (d | e))) & M;
+            g = g.wrap_add(t1) & M;
+            c = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[15].u64();
+            y := w[12].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[14] = (w[14].u64().wrap_add(s0).wrap_add(w[7].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((g >> 6) | (g << 26)) & M) ^ (((g >> 11) | (g << 21)) & M) ^ (
+                ((g >> 25) | (g << 7)) & M
+            );
+            ch := (a ^ (g & (h ^ a))) & M;
+            t1 := b.wrap_add(s1).wrap_add(ch).wrap_add(0xbef9a3f7u64).wrap_add(w[14].u64()) & M;
+            s0 := (((c >> 2) | (c << 30)) & M) ^ (((c >> 13) | (c << 19)) & M) ^ (
+                ((c >> 22) | (c << 10)) & M
+            );
+            maj := ((c & d) | (e & (c | d))) & M;
+            f = f.wrap_add(t1) & M;
+            b = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        {
+            x := w[0].u64();
+            y := w[13].u64();
+            s0 := (((x >> 7) | (x << 25)) & M) ^ (((x >> 18) | (x << 14)) & M) ^ (x >> 3);
+            s1 := (((y >> 17) | (y << 15)) & M) ^ (((y >> 19) | (y << 13)) & M) ^ (y >> 10);
+            w[15] = (w[15].u64().wrap_add(s0).wrap_add(w[8].u64()).wrap_add(s1) & M).wrap_u32();
+        }
+        {
+            s1 := (((f >> 6) | (f << 26)) & M) ^ (((f >> 11) | (f << 21)) & M) ^ (
+                ((f >> 25) | (f << 7)) & M
+            );
+            ch := (h ^ (f & (g ^ h))) & M;
+            t1 := a.wrap_add(s1).wrap_add(ch).wrap_add(0xc67178f2u64).wrap_add(w[15].u64()) & M;
+            s0 := (((b >> 2) | (b << 30)) & M) ^ (((b >> 13) | (b << 19)) & M) ^ (
+                ((b >> 22) | (b << 10)) & M
+            );
+            maj := ((b & c) | (d & (b | c))) & M;
+            e = e.wrap_add(t1) & M;
+            a = t1.wrap_add(s0).wrap_add(maj) & M;
+        }
+        h0 = h0.wrap_add(a) & M;
+        h1 = h1.wrap_add(b) & M;
+        h2 = h2.wrap_add(c) & M;
+        h3 = h3.wrap_add(d) & M;
+        h4 = h4.wrap_add(e) & M;
+        h5 = h5.wrap_add(f) & M;
+        h6 = h6.wrap_add(g) & M;
+        h7 = h7.wrap_add(h) & M;
+        p = p.wrap_add(64);
     }
-    i
+    state.h[0] = h0.wrap_u32();
+    state.h[1] = h1.wrap_u32();
+    state.h[2] = h2.wrap_u32();
+    state.h[3] = h3.wrap_u32();
+    state.h[4] = h4.wrap_u32();
+    state.h[5] = h5.wrap_u32();
+    state.h[6] = h6.wrap_u32();
+    state.h[7] = h7.wrap_u32();
 }
+
 impl Sha256 {
-    // Absorbs more message bytes; any split of the message gives the same digest.
-    pub fn update(&mut self, data: &[u8]) {
+    // Feeds `data` into the running hash. Equivalent to concatenating the slices before hashing
+    // bytes; any split of the message gives the same digest.
+    $no_alloc $no_block pub fn update(&mut self, data: &[u8]) {
         n := data.len();
         self.total = self.total.wrap_add(n);
         mut i: u64 = 0;
-        if self.buf.len() != 0 {
-            i = fill(&mut self, &data);
+        if self.buf_len != 0 {
+            mut bl := self.buf_len;
+            while (i < n) && (bl < 64) {
+                self.buf[bl] = data[i];
+                bl += 1;
+                i += 1;
+            }
+            self.buf_len = bl;
+            if bl == 64 {
+                block := self.buf;
+                self.buf_len = 0;
+                compress_blocks(&mut self, (&block[..]).data_addr(), 1);
+            }
         }
-        while i + 64 <= n {
-            compress(&mut self, &data, i);
-            i += 64;
+        rem := n.wrap_sub(i);
+        nblocks := rem >> 6;
+        if nblocks != 0 {
+            compress_blocks(&mut self, data.data_addr().wrap_add(i), nblocks);
+            i = i.wrap_add(nblocks << 6);
         }
-        while i < n {
-            self.buf.push(data[i]);
+        mut bl := self.buf_len;
+        while (i < n) && (bl < 64) {
+            self.buf[bl] = data[i];
+            bl += 1;
             i += 1;
         }
+        self.buf_len = bl;
     }
+
     // Pads the message and returns the 32-byte digest.
     pub fn finish(self) -> []u8 {
         mut state := self;
         bit_length := state.total.wrap_mul(8);
-        mut tail := mem::take(&mut state.buf);
-        tail.push(128u64);
-        while tail.len() % 64 != 56 {
-            tail.push(0u64);
+        mut tail: [128]u8 = [0u8; 128];
+        mut tlen := state.buf_len;
+        if tlen > 64 {
+            tlen = 64;
         }
+        for i in tlen {
+            tail[i] = state.buf[i];
+        }
+        tail[tlen] = 128u8;
+        tlen += 1;
+        pad_end: u64 = if tlen <= 56 { 56 } else { 120 };
         for i in 8 {
-            tail.push((bit_length >> (56 - i * 8)) & 255);
+            tail[pad_end + i] = ((bit_length >> (56 - i * 8)) & 255).u8();
         }
-        mut at: u64 = 0;
-        while at < tail.len() {
-            compress(&mut state, &tail, at);
-            at += 64;
-        }
+        tail_blocks: u64 = if pad_end == 120 { 2 } else { 1 };
+        compress_blocks(&mut state, (&tail[..]).data_addr(), tail_blocks);
         mut out := []u8();
+        out.reserve(32);
         for i in 8 {
             word := state.h[i];
-            out.push(word >> 24);
-            out.push((word >> 16) & 255);
-            out.push((word >> 8) & 255);
-            out.push(word & 255);
+            out.push((word >> 24u32).u8());
+            out.push(((word >> 16u32) & 255u32).u8());
+            out.push(((word >> 8u32) & 255u32).u8());
+            out.push((word & 255u32).u8());
         }
         out
     }
 }
+
 // SHA-256 of a whole byte view: 32 bytes.
 fn digest_bytes(data: &[u8]) -> []u8 {
     mut state := Sha256::new();
     state.update(data);
     state.finish()
 }
+
 // Lowercase hexadecimal spelling of any bytes (two characters per byte).
 pub fn hex(bytes: &[u8]) -> string {
     digits := "0123456789abcdef";
     mut out := []u8();
+    out.reserve(bytes.len() * 2);
     for b in bytes {
         out.push(digits.bytes()[(b >> 4).u64()]);
         out.push(digits.bytes()[(b & 15).u64()]);
     }
-    unsafe { out[..].to_str_unchecked().to_string() }
+    unsafe {
+        out[..].to_str_unchecked().to_string()
+    }
 }
+
 // SHA-256 of a byte view as 64 lowercase hex characters.
 fn hex_digest_bytes(data: &[u8]) -> string {
     d := digest_bytes(data);
     hex(&d)
 }
+
 impl [u8] {
     // SHA-256 of this byte view: 32 bytes.
     pub fn sha256_digest(&self) -> []u8 {
@@ -248,6 +1382,7 @@ impl [u8] {
         hex_digest_bytes(self)
     }
 }
+
 // Legacy aliases for `data.sha256_digest()` and `data.sha256_hex_digest()`.
 $deprecated("use data.sha256_digest()")
 pub fn digest(data: &[u8]) -> []u8 {

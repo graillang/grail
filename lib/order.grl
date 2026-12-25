@@ -96,35 +96,65 @@ impl Ord for f32 {
 }
 
 // Byte-wise (for UTF-8 text this is code point order); a shorter prefix sorts first.
+fn bswap64(x: u64) -> u64 {
+    ((x & 0x0000_0000_0000_00ff) << 56)
+        | ((x & 0x0000_0000_0000_ff00) << 40)
+        | ((x & 0x0000_0000_00ff_0000) << 24)
+        | ((x & 0x0000_0000_ff00_0000) << 8)
+        | ((x >> 8) & 0x0000_0000_ff00_0000)
+        | ((x >> 24) & 0x0000_0000_00ff_0000)
+        | ((x >> 40) & 0x0000_0000_0000_ff00)
+        | ((x >> 56) & 0x0000_0000_0000_00ff)
+}
+
+fn bswap32(x: u32) -> u32 {
+    ((x & 0x0000_00ff) << 24) | ((x & 0x0000_ff00) << 8) | ((x >> 8) & 0x0000_ff00) | (
+        (x >> 24) & 0x0000_00ff
+    )
+}
+
+fn bytes_less_words(l: &[u8], r: &[u8]) -> bool {
+    n := if l.len() < r.len() { l.len() } else { r.len() };
+    lp := l.data_addr();
+    rp := r.data_addr();
+    if lp == rp {
+        return l.len() < r.len();
+    }
+    mut i: u64 = 0;
+    while i.wrap_add(8) <= n {
+        a := unsafe { from_exposed<u64>(lp.wrap_add(i)).read_unaligned() };
+        b := unsafe { from_exposed<u64>(rp.wrap_add(i)).read_unaligned() };
+        if a != b {
+            return bswap64(a) < bswap64(b);
+        }
+        i = i.wrap_add(8);
+    }
+    if i.wrap_add(4) <= n {
+        a4 := unsafe { from_exposed<u32>(lp.wrap_add(i)).read_unaligned() };
+        b4 := unsafe { from_exposed<u32>(rp.wrap_add(i)).read_unaligned() };
+        if a4 != b4 {
+            return bswap32(a4) < bswap32(b4);
+        }
+        i = i.wrap_add(4);
+    }
+    while i < n {
+        if l[i] != r[i] {
+            return l[i] < r[i];
+        }
+        i = i.wrap_add(1);
+    }
+    l.len() < r.len()
+}
+
 impl Ord for []u8 {
     fn less(left: &Self, right: &Self) -> bool {
-        mut n := left.len();
-        if right.len() < n {
-            n = right.len();
-        }
-        for i in n {
-            if left[i] != right[i] {
-                return left[i] < right[i];
-            }
-        }
-        left.len() < right.len()
+        bytes_less_words(left, right)
     }
 }
 
 impl Ord for string {
     fn less(left: &Self, right: &Self) -> bool {
-        l := left.bytes();
-        r := right.bytes();
-        mut n := l.len();
-        if r.len() < n {
-            n = r.len();
-        }
-        for i in n {
-            if l[i] != r[i] {
-                return l[i] < r[i];
-            }
-        }
-        l.len() < r.len()
+        bytes_less_words(left.bytes(), right.bytes())
     }
 }
 
@@ -180,7 +210,7 @@ impl<a> Ord for &a str {
         left.* < right.*
     }
 }
-impl<T: Ord, @N: u64> Ord for [N]T {
+impl<T: Ord, @N: u64> Ord for [N] T {
     fn less(left: &Self, right: &Self) -> bool {
         for i in N {
             if Ord::less(&left[i], &right[i]) {
@@ -223,66 +253,146 @@ impl<E: Ord, T: Ord> Ord for E!T {
 }
 impl<T0: Ord, T1: Ord> Ord for (T0, T1) {
     fn less(left: &Self, right: &Self) -> bool {
-        if Ord::less(&left.0, &right.0) { return true; }
-        if Ord::less(&right.0, &left.0) { return false; }
-        if Ord::less(&left.1, &right.1) { return true; }
-        if Ord::less(&right.1, &left.1) { return false; }
+        if Ord::less(&left.0, &right.0) {
+            return true;
+        }
+        if Ord::less(&right.0, &left.0) {
+            return false;
+        }
+        if Ord::less(&left.1, &right.1) {
+            return true;
+        }
+        if Ord::less(&right.1, &left.1) {
+            return false;
+        }
         false
     }
 }
 impl<T0: Ord, T1: Ord, T2: Ord> Ord for (T0, T1, T2) {
     fn less(left: &Self, right: &Self) -> bool {
-        if Ord::less(&left.0, &right.0) { return true; }
-        if Ord::less(&right.0, &left.0) { return false; }
-        if Ord::less(&left.1, &right.1) { return true; }
-        if Ord::less(&right.1, &left.1) { return false; }
-        if Ord::less(&left.2, &right.2) { return true; }
-        if Ord::less(&right.2, &left.2) { return false; }
+        if Ord::less(&left.0, &right.0) {
+            return true;
+        }
+        if Ord::less(&right.0, &left.0) {
+            return false;
+        }
+        if Ord::less(&left.1, &right.1) {
+            return true;
+        }
+        if Ord::less(&right.1, &left.1) {
+            return false;
+        }
+        if Ord::less(&left.2, &right.2) {
+            return true;
+        }
+        if Ord::less(&right.2, &left.2) {
+            return false;
+        }
         false
     }
 }
 impl<T0: Ord, T1: Ord, T2: Ord, T3: Ord> Ord for (T0, T1, T2, T3) {
     fn less(left: &Self, right: &Self) -> bool {
-        if Ord::less(&left.0, &right.0) { return true; }
-        if Ord::less(&right.0, &left.0) { return false; }
-        if Ord::less(&left.1, &right.1) { return true; }
-        if Ord::less(&right.1, &left.1) { return false; }
-        if Ord::less(&left.2, &right.2) { return true; }
-        if Ord::less(&right.2, &left.2) { return false; }
-        if Ord::less(&left.3, &right.3) { return true; }
-        if Ord::less(&right.3, &left.3) { return false; }
+        if Ord::less(&left.0, &right.0) {
+            return true;
+        }
+        if Ord::less(&right.0, &left.0) {
+            return false;
+        }
+        if Ord::less(&left.1, &right.1) {
+            return true;
+        }
+        if Ord::less(&right.1, &left.1) {
+            return false;
+        }
+        if Ord::less(&left.2, &right.2) {
+            return true;
+        }
+        if Ord::less(&right.2, &left.2) {
+            return false;
+        }
+        if Ord::less(&left.3, &right.3) {
+            return true;
+        }
+        if Ord::less(&right.3, &left.3) {
+            return false;
+        }
         false
     }
 }
 impl<T0: Ord, T1: Ord, T2: Ord, T3: Ord, T4: Ord> Ord for (T0, T1, T2, T3, T4) {
     fn less(left: &Self, right: &Self) -> bool {
-        if Ord::less(&left.0, &right.0) { return true; }
-        if Ord::less(&right.0, &left.0) { return false; }
-        if Ord::less(&left.1, &right.1) { return true; }
-        if Ord::less(&right.1, &left.1) { return false; }
-        if Ord::less(&left.2, &right.2) { return true; }
-        if Ord::less(&right.2, &left.2) { return false; }
-        if Ord::less(&left.3, &right.3) { return true; }
-        if Ord::less(&right.3, &left.3) { return false; }
-        if Ord::less(&left.4, &right.4) { return true; }
-        if Ord::less(&right.4, &left.4) { return false; }
+        if Ord::less(&left.0, &right.0) {
+            return true;
+        }
+        if Ord::less(&right.0, &left.0) {
+            return false;
+        }
+        if Ord::less(&left.1, &right.1) {
+            return true;
+        }
+        if Ord::less(&right.1, &left.1) {
+            return false;
+        }
+        if Ord::less(&left.2, &right.2) {
+            return true;
+        }
+        if Ord::less(&right.2, &left.2) {
+            return false;
+        }
+        if Ord::less(&left.3, &right.3) {
+            return true;
+        }
+        if Ord::less(&right.3, &left.3) {
+            return false;
+        }
+        if Ord::less(&left.4, &right.4) {
+            return true;
+        }
+        if Ord::less(&right.4, &left.4) {
+            return false;
+        }
         false
     }
 }
 impl<T0: Ord, T1: Ord, T2: Ord, T3: Ord, T4: Ord, T5: Ord> Ord for (T0, T1, T2, T3, T4, T5) {
     fn less(left: &Self, right: &Self) -> bool {
-        if Ord::less(&left.0, &right.0) { return true; }
-        if Ord::less(&right.0, &left.0) { return false; }
-        if Ord::less(&left.1, &right.1) { return true; }
-        if Ord::less(&right.1, &left.1) { return false; }
-        if Ord::less(&left.2, &right.2) { return true; }
-        if Ord::less(&right.2, &left.2) { return false; }
-        if Ord::less(&left.3, &right.3) { return true; }
-        if Ord::less(&right.3, &left.3) { return false; }
-        if Ord::less(&left.4, &right.4) { return true; }
-        if Ord::less(&right.4, &left.4) { return false; }
-        if Ord::less(&left.5, &right.5) { return true; }
-        if Ord::less(&right.5, &left.5) { return false; }
+        if Ord::less(&left.0, &right.0) {
+            return true;
+        }
+        if Ord::less(&right.0, &left.0) {
+            return false;
+        }
+        if Ord::less(&left.1, &right.1) {
+            return true;
+        }
+        if Ord::less(&right.1, &left.1) {
+            return false;
+        }
+        if Ord::less(&left.2, &right.2) {
+            return true;
+        }
+        if Ord::less(&right.2, &left.2) {
+            return false;
+        }
+        if Ord::less(&left.3, &right.3) {
+            return true;
+        }
+        if Ord::less(&right.3, &left.3) {
+            return false;
+        }
+        if Ord::less(&left.4, &right.4) {
+            return true;
+        }
+        if Ord::less(&right.4, &left.4) {
+            return false;
+        }
+        if Ord::less(&left.5, &right.5) {
+            return true;
+        }
+        if Ord::less(&right.5, &left.5) {
+            return false;
+        }
         false
     }
 }

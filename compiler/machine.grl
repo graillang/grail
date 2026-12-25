@@ -1442,7 +1442,7 @@ fn simd_ops() -> [][]u8 {
         copy_text("copy"), copy_text("any"), copy_text("all"), copy_text("insert"),
         copy_text("topair"), copy_text("frompair"), copy_text("shuffle"),
         copy_text("tof32"), copy_text("toi32"), copy_text("copya"), copy_text("copyd"),
-        copy_text("fma"), copy_text("cvarg"), copy_text("cvret")
+        copy_text("fma"), copy_text("cvarg"), copy_text("cvret"), copy_text("bitmask")
     ];
 }
 fn simd_number(s: &[u8]) -> u64 {
@@ -2706,7 +2706,7 @@ fn simd_x86_packed(o: &mut Out, s: &Simd) -> bool {
         }
         return true;
     }
-    if (op == 22) || (op == 23) {
+    if (op == 22) || (op == 23) || (op == 35) {
         per := s.lanes / chunks;
         for c in chunks {
             simd_movups(&mut o, "%rsi", 16 * c, "%xmm0", true);
@@ -2727,7 +2727,7 @@ fn simd_x86_packed(o: &mut Out, s: &Simd) -> bool {
         }
         if op == 22 {
             put(&mut o, "testq %rax,%rax\nsetne %al\nmovzbq %al,%rax\n");
-        } else {
+        } else if op == 23 {
             // All lanes set: the bits plus one are 2^lanes, and nothing less is.
             put(&mut o, "addq $1,%rax\nshrq $");
             u64(&mut o, s.lanes);
@@ -3442,6 +3442,41 @@ pub fn simd_expand(o: &mut Out, s: &Simd) {
         }
         return;
     }
+    if op == 35 {
+        // Mask bitmask: bit i is 1 iff lane i is set (all-ones), 0 otherwise; high bits zero.
+        if o.target == 1 {
+            put(&mut o, "movz x9,#0\n");
+        } else if o.target == 2 {
+            put(&mut o, "li t0,0\n");
+        } else {
+            put(&mut o, "xorq %rax,%rax\n");
+        }
+        for i in n {
+            simd_ldx(&mut o, 1, 1, i * eb, bits, true);
+            if o.target == 1 {
+                put(&mut o, "lsl x10,x10,#63\nlsr x10,x10,#");
+                u64(&mut o, 63 - i);
+                put(&mut o, "\norr x9,x9,x10\n");
+            } else if o.target == 2 {
+                put(&mut o, "andi t1,t1,1\n");
+                if i != 0 {
+                    put(&mut o, "slli t1,t1,");
+                    u64(&mut o, i);
+                    put(&mut o, "\n");
+                }
+                put(&mut o, "or t0,t0,t1\n");
+            } else {
+                put(&mut o, "andq $1,%rcx\n");
+                if i != 0 {
+                    put(&mut o, "shlq $");
+                    u64(&mut o, i);
+                    put(&mut o, ",%rcx\n");
+                }
+                put(&mut o, "orq %rcx,%rax\n");
+            }
+        }
+        return;
+    }
     if op == 25 {
         if o.target == 1 {
             put(&mut o, "ldr x2,[x1,#8]\nldr x9,[x1,#0]\n");
@@ -3595,7 +3630,7 @@ pub fn simd_x86_access(line: &[u8]) -> u64 {
     if s.op == 18 {
         m = m | 768;
     }
-    if (s.op == 20) || (s.op == 22) || (s.op == 23) {
+    if (s.op == 20) || (s.op == 22) || (s.op == 23) || (s.op == 35) {
         m = m | 512;
     }
     return m;
