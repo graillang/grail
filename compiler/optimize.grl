@@ -8844,9 +8844,23 @@ fn lea_slot_operands(o: &mut ir::Body, s: &[u8], last: u64) {
     // Slots whose own address is taken anywhere in the body cannot safely carry another slot's
     // address across arbitrary memory stores.
     mut addr_taken := []u64[0; ns + 1];
+    mut lrefs := []u64[0; last];
+    mut has_indirect_jmp := false;
     for i in last {
-        if (o.del[i] == 0) && (o.op[i] == 3) && (o.k0[i] == 2) && (o.v0[i] / 8 < addr_taken.len()) {
+        if o.del[i] != 0 {
+            continue;
+        }
+        op_i := o.op[i];
+        if (op_i == 3) && (o.k0[i] == 2) && (o.v0[i] / 8 < addr_taken.len()) {
             ir::put(&mut addr_taken, o.v0[i] / 8, 1);
+        }
+        if (op_i == 16) && (o.k0[i] != 4) {
+            has_indirect_jmp = true;
+        } else if (op_i == 16) || ((16 < op_i) && (op_i < 25)) {
+            t := jump_target(&o, i);
+            if t < last {
+                ir::put(&mut lrefs, t, lrefs[t] + 1);
+            }
         }
     }
     // Reuse one generation-stamped array across every `leaq` in the body instead of allocating
@@ -8868,6 +8882,69 @@ fn lea_slot_operands(o: &mut ir::Body, s: &[u8], last: u64) {
                 continue;
             }
             op := o.op[j];
+            // A single-predecessor cold non-returning trap block (`jcc .L; ...; call rt_trap; .L:`):
+            // rewrite reads through `held` inside the cold block (keeping a local copy of `held`)
+            // and continue past `.L:` with the pre-branch state intact, since `.L:` is reached only
+            // by the jump and the cold block never returns or writes memory.
+            if !has_indirect_jmp && (16 < op) && (op < 25) && (o.k0[j] == 4) {
+                t := jump_target(&o, j);
+                if (j < t) && (t < last) && (o.lab[t] != 0) && (lrefs[t] == 1) {
+                    mut cold_ok := true;
+                    mut last_cold := last;
+                    mut k := j + 1;
+                    while k < t {
+                        if (o.del[k] == 0) && (o.op[k] != 101) {
+                            kop := o.op[k];
+                            if (o.lab[k] != 0) || (kop == 0) || (kop == 100) || (kop == 16) || ((16 < kop) && (kop < 25)) || (o.k1[k] == 2) || (o.k1[k] == 4) {
+                                cold_ok = false;
+                                break;
+                            }
+                            if (kop == 15) && !never_returns(&o, s, k) {
+                                cold_ok = false;
+                                break;
+                            }
+                            last_cold = k;
+                        }
+                        k += 1;
+                    }
+                    if cold_ok && (last_cold < t) && (o.op[last_cold] == 15) && never_returns(&o, s, last_cold) {
+                        mut cold_held := held;
+                        mut ck := j + 1;
+                        while (ck < t) && (cold_held != 0) {
+                            if (o.del[ck] == 0) && (o.op[ck] != 101) {
+                                cop := o.op[ck];
+                                for side in 2 {
+                                    mut knd := o.k0[ck];
+                                    mut ca := o.s0[ck];
+                                    mut ce := o.e0[ck];
+                                    mut cm := o.m0[ck];
+                                    if side != 0 {
+                                        knd = o.k1[ck];
+                                        ca = o.s1[ck];
+                                        ce = o.e1[ck];
+                                        cm = o.m1[ck];
+                                    }
+                                    if (knd == 4) && ((cm & cold_held) == cm) && (cm != 0) {
+                                        d := through_slot_base(s, ca, ce);
+                                        if (d < slot) && ((slot - d) % 8 == 0) {
+                                            set_operand(&mut o, ck, side, 2, slot - d);
+                                        }
+                                    }
+                                }
+                                c_copied := (cop == 1) && (o.k0[ck] == 1) && (o.k1[ck] == 1) && ((cold_held & ir::bit(o.v0[ck])) != 0);
+                                c_loaded := (cop == 1) && (o.k0[ck] == 2) && (o.k1[ck] == 1) && (o.v0[ck] / 8 < held_slot.len()) && (held_slot[o.v0[ck] / 8] == gen);
+                                cold_held = cold_held & (18446744073709551615 ^ ir::writes(&o, ck));
+                                if c_copied || c_loaded {
+                                    cold_held = cold_held | ir::bit(o.v1[ck]);
+                                }
+                            }
+                            ck += 1;
+                        }
+                        j = t + 1;
+                        continue;
+                    }
+                }
+            }
             if (o.lab[j] != 0) || (op == 0) || (op == 100) || (op == 15) || ir::is_jump(op) {
                 break;
             }
@@ -9006,8 +9083,11 @@ fn own_label(text: &[u8], i: u64, e: u64, num: &mut u64) -> u64 {
     return d2 - 1;
 }
 // A bounds check the site table recognises by its shape (`cmpq 8(%rdi),%rsi`, `jb`, `call rt_abort`:
-// native.grl, site_table) is marked `.gkind 1` before a round optimises it again, which may spell
-// its registers otherwise; the report still says which index was out of bounds.
+// native.grl, site_table) is lowered to an explicit `rt_trap` kind 64 before a round optimises it
+// again. Later passes (`lea_slot_operands`, `dead_defs`, `const_branches`) may rewrite `8(%rdi)`
+// into a frame slot or register and drop `%rdi` (which made `.gkind 1` dereference garbage in
+// `rt_trap`); loading `8(%rdi)` into `%rdi` on the cold trap path keeps both the length and `%rsi`
+// live through every subsequent pass.
 fn mark_bounds_checks(text: &[u8]) -> []u8 {
     mut out := []u8();
     n := text.len();
@@ -9022,8 +9102,8 @@ fn mark_bounds_checks(text: &[u8]) -> []u8 {
         directive := (e > a) && (text[a] == 46);
         if (e - a == 13) && (text[a] == 99) && ir::at(text, a, "call rt_abort") && (p1e > p1a + 3) && ir::at(text, p1a, "jb ") && (p2e - p2a == 17) && ir::at(text, p2a, "cmpq 8(%rdi),%rsi") {
             out.append(text[pend..a]);
-            app(&mut out, ".gkind 1\n");
-            pend = a;
+            app(&mut out, "movq 8(%rdi),%rdi\nmovq $64,%rdx\ncall rt_trap");
+            pend = e;
         }
         if !directive && (e > a) {
             p2a = p1a;
@@ -9400,7 +9480,6 @@ fn targeted_splice_body(
     tr_cross_known: &mut []u64,
     b_lines: &mut []u64,
     dummy_marks: &mut []u64,
-    has_sites: bool,
     check_owner: u64,
     round: u64,
     deferred: &mut bool
@@ -9449,9 +9528,7 @@ fn targeted_splice_body(
         return []u8();
     }
     mut spliced_body := drop_jumps_to_next(numbered);
-    if has_sites {
-        spliced_body = mark_bounds_checks(spliced_body);
-    }
+    spliced_body = mark_bounds_checks(spliced_body);
     return spliced_body;
 }
 // Targeted multi-round inlining (dyn-and-callable-bounds.md 7): only bodies that actually call a
@@ -9492,7 +9569,6 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
     mut cur_unit := []u8();
     mut cur_uprefix := []u8();
     mut cur_gbase: u64 = 0;
-    mut has_sites := false;
     mut inside := 0;
     mut opened := 0;
     mut cur_sym := []u8();
@@ -9568,7 +9644,6 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                     cur_uprefix = []u8();
                 }
             } else if (e - pos >= 8) && (s[pos] == 46) && (s[pos + 1] == 103) && ir::at(s, pos, ".gbase ") {
-                has_sites = true;
                 mut gb := 0;
                 mut gi := pos + 7;
                 while gi < e {
@@ -9740,7 +9815,7 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                             &mut o, s, b, &rb_unit, &rb_uprefix, &rb_lo, &rb_hi, &rb_spliced,
                             &prefixes, &mut nums, &mut tops, &mut nhead, &mut nnext, &mut nowner, &mut nshared,
                             &mut tr_cross, &mut tr_cross_known, &mut b_lines, &mut dummy_marks,
-                            has_sites, b + 1, round, &mut deferred
+                            b + 1, round, &mut deferred
                         );
                         if deferred {
                             put_word(&mut packed, 2);
@@ -9877,7 +9952,7 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                             &mut o, s, b, &rb_unit, &rb_uprefix, &rb_lo, &rb_hi, &rb_spliced,
                             &prefixes, &mut nums, &mut tops, &mut nhead, &mut nnext, &mut nowner, &mut nshared,
                             &mut tr_cross, &mut tr_cross_known, &mut b_lines, &mut dummy_marks,
-                            has_sites, 0, round, &mut def_flag
+                            0, round, &mut def_flag
                         );
                         sub.name = rb_sym[b].clone();
                         sub.unit = rb_unit[b].clone();
@@ -9958,7 +10033,7 @@ fn targeted_rounds(o: &mut ir::Body, s: &[u8], facts: &llvm::Facts, ix: &ir::Fac
                     &mut o, s, b, &rb_unit, &rb_uprefix, &rb_lo, &rb_hi, &rb_spliced,
                     &prefixes, &mut nums, &mut tops, &mut nhead, &mut nnext, &mut nowner, &mut nshared,
                     &mut tr_cross, &mut tr_cross_known, &mut b_lines, &mut dummy_marks,
-                    has_sites, 0, round, &mut def_flag
+                    0, round, &mut def_flag
                 );
                 sub.name = rb_sym[b].clone();
                 sub.unit = rb_unit[b].clone();

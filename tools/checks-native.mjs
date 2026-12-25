@@ -27,7 +27,7 @@ function count(text) {
     for (const match of body.matchAll(/\bcall (rt_[a-z0-9_]+)\b/g)) {
       if (CHECKED.has(match[1])) accessors += 1;
     }
-    inlined += (body.match(/movq \$1,%rdx\ncall rt_trap/g) ?? []).length;
+    inlined += (body.match(/movq \$(?:1|64),%rdx\ncall rt_trap/g) ?? []).length;
   }
   return { accessors, inlined, total: accessors + inlined };
 }
