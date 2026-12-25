@@ -55203,7 +55203,7 @@ fn fx_named_entry(c: &mut C, fty: u64, slot: u64, kind: u64) {
 // call the runtime independently of those decisions. In particular `rt_rec`, `rt_enum`
 // and checks that a concrete proof can eliminate are not evidence against a template.
 fn fx_template_runtime(name: &[u8]) -> bool {
-    return same(name, "rt_new") || same(name, "rt_alloc_unzeroed") || same(name, "rt_alloc")
+    return same(name, "rt_new") || same(name, "rt_fmt_new") || same(name, "rt_alloc_unzeroed") || same(name, "rt_alloc")
         || same(name, "rt_copy") || same(name, "rt_text") || same(name, "rt_concat") || same(name, "rt_concat_text")
         || same(name, "rt_push") || same(name, "rt_push2") || same(name, "rt_push4") || starts_with(name, "rt_pushb") || starts_with(name, "rt_pushw")
         || same(name, "rt_task_fail") || starts_with(name, "rt_print_") || same(name, "f_host_print");
@@ -55227,7 +55227,7 @@ fn fx_record_edge(c: &mut C, cur: u64, name: &[u8], proved: u64) {
     if (c.in_predicate != 0) && ((proved & FX_PRED_CALLEE) == 0) && (c.raw == 0) {
         off := ((name.len() != 0) && (name[0] == 95)).u64();
         rn := name[off..];
-        if same(rn, "rt_new") || same(rn, "rt_alloc") || same(rn, "rt_alloc_unzeroed")
+        if same(rn, "rt_new") || same(rn, "rt_fmt_new") || same(rn, "rt_alloc") || same(rn, "rt_alloc_unzeroed")
             || same(rn, "rt_copy") || same(rn, "rt_text") || same(rn, "rt_concat") || same(rn, "rt_concat_text")
             || same(rn, "rt_push") || same(rn, "rt_push2") || same(rn, "rt_push4") || starts_with(rn, "rt_pushb") || starts_with(rn, "rt_pushw")
             || starts_with(rn, "rt_vec_copy") || starts_with(rn, "rt_print_") || starts_with(rn, "f_host_")
@@ -55788,7 +55788,7 @@ fn fx_det_dispatch(s: &[u8]) -> bool {
 fn fx_det_runtime(s: &[u8]) -> bool {
     return same(s, "rt_trap") || same(s, "rt_refine") || same(s, "rt_abort")
         || same(s, "rt_fail") || same(s, "rt_error") || fx_index_accessor(s)
-        || same(s, "rt_new") || same(s, "rt_seq_static") || same(s, "rt_drop_seq")
+        || same(s, "rt_new") || same(s, "rt_fmt_new") || same(s, "rt_seq_static") || same(s, "rt_drop_seq")
         || same(s, "rt_pop") || same(s, "rt_pop2") || same(s, "rt_pop4") || same(s, "rt_popb")
         || same(s, "rt_pop_quiet") || same(s, "rt_pop2_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
         || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copywa") || same(s, "rt_vec_copy2") || same(s, "rt_vec_copy4") || same(s, "rt_alloc_aligned") || same(s, "rt_flat_box_aligned") || same(s, "rt_grow_aligned") || same(s, "rt_pushwka") || same(s, "rt_pushwa") || same(s, "rt_vec_insertwka") || same(s, "rt_vec_insertwa") || same(s, "rt_reserve_aligned")
@@ -71873,7 +71873,7 @@ fn fstring_into(c: &mut C, acc: u64) -> bool {
     return raw;
 }
 fn fstring_text(c: &mut C) -> Val {
-    acc := invoke(&mut c, "rt_new", []u64());
+    acc := invoke(&mut c, "rt_fmt_new", []u64());
     raw := fstring_into(&mut c, acc);
     if raw {
         invoke(&mut c, "rt_utf8", one(acc));
@@ -90634,7 +90634,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     }
     // Every remaining method mutates its receiver; an unknown name is reported as such before the
     // receiver's mutability is checked.
-    reserve := ((k == 3) || (k == 6)) && (same(name, "reserve") || same(name, "try_grow_by"));
+    reserve := ((k == 3) || (k == 4) || (k == 6)) && (same(name, "reserve") || same(name, "try_grow_by"));
     spare := ((k == 3) || (k == 6)) && same(name, "push_spare");
     known := reserve || spare || same(name, "pop")
         || same(name, "clear")
@@ -90841,6 +90841,12 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             c.last_pop_place = root;
         }
         return out;
+    }
+    if (k == 4) && same(name, "clear") {
+        expect(&mut c, ")");
+        require_write(&mut c, xt);
+        invoke(&mut c, "rt_bytes_truncate", two(xt, imm(&mut c, 0)));
+        return val(imm(&mut c, 0), 1);
     }
     if ((k == 3) || (k == 6) || (k == 27) || ((k == 5) && !is_str(&mut c, xty) && (ty_mode(&mut c, xty) != 0)))
         && (
@@ -91085,9 +91091,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             }
         }
         require_write(&mut c, xt);
-        if (k == 3) || ((c.raw == 0) && (ty_kind(&mut c, b.ty) == 4)) {
-            // Bytes onto a byte vector, or a string (already UTF-8) onto a string: one reservation
-            // and one copy, where a loop of `push` is a call and a capacity test per byte.
+        if (k == 3) || ((c.raw == 0) && ((ty_kind(&mut c, b.ty) == 4) || is_str(&mut c, b.ty))) {
+            // Bytes onto a byte vector, or a string / `&str` (already UTF-8) onto a string: one
+            // reservation and one copy, where a loop of `push` is a call and a capacity test per byte.
             invoke(&mut c, "rt_append", two(xt, bt));
         } else {
             invoke(&mut c, "rt_append_text", two(xt, bt));

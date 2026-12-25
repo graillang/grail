@@ -1105,6 +1105,7 @@ fn is_allocator_internal(name: &[u8]) -> bool {
 // Runtime allocation entry points that always return a fresh, unaliased heap block (or null/abort).
 fn is_alloc_ret(name: &[u8]) -> bool {
     return eq(name, "rt_new")
+        || eq(name, "rt_fmt_new")
         || eq(name, "rt_alloc")
         || eq(name, "rt_alloc_unzeroed")
         || eq(name, "rt_alloc_unlocked")
@@ -10225,9 +10226,6 @@ fn merge_failures(body: &[u8]) -> []u8 {
             merge[k] = 1;
         }
     }
-    if c_callee.len() == 0 {
-        return copy(body);
-    }
     mut drop := []u64[0; n];
     mut jump := []u64[0; n];
     // A failure that is not merged keeps its block, with the unread words zeroed.
@@ -10240,6 +10238,121 @@ fn merge_failures(body: &[u8]) -> []u8 {
         } else {
             alone[c_call[x]] = x + 1;
         }
+    }
+    // Also zero unread operands on traps without a `grail.site.` store (e.g. closures) so
+    // hot-loop values are not spilled to the stack solely for a cold failure call.
+    mut siteless_any := false;
+    for j in n {
+        if (alone[j] != 0) || (drop[j] != 0) || (j + 1 >= n) || !starts(lines[j + 1], "unreachable") {
+            continue;
+        }
+        mut call := copy(lines[j]);
+        if starts(call, "%") {
+            mut eqat := 0;
+            while (eqat + 2 < call.len()) && !occurs_at(call, eqat, " = ") {
+                eqat += 1;
+            }
+            if eqat + 2 >= call.len() {
+                continue;
+            }
+            call = sub(call, eqat + 3, call.len());
+        }
+        mut which := 2;
+        mut ret_ty := []u8();
+        for k in 2 {
+            mut head2 := copy("call {i64, i64} @\"");
+            put(&mut head2, callees[k]);
+            put(&mut head2, "\"");
+            put(&mut head2, "(");
+            if starts(call, head2) {
+                which = k;
+                ret_ty = copy("{i64, i64}");
+            }
+            mut head1 := copy("call i64 @\"");
+            put(&mut head1, callees[k]);
+            put(&mut head1, "\"");
+            put(&mut head1, "(");
+            if starts(call, head1) {
+                which = k;
+                ret_ty = copy("i64");
+            }
+        }
+        if which == 2 {
+            continue;
+        }
+        mut lp := 0;
+        while (lp < call.len()) && (call[lp] != 40) {
+            lp += 1;
+        }
+        mut rp := lp;
+        while (rp < call.len()) && (call[rp] != 41) {
+            rp += 1;
+        }
+        if rp >= call.len() {
+            continue;
+        }
+        inner := sub(call, lp + 1, rp);
+        if has(inner, "(") {
+            continue;
+        }
+        mut args := [][]u8();
+        mut ok := true;
+        mut st := 0;
+        for q in inner.len() + 1 {
+            if (q == inner.len()) || ((inner[q] == 44) && (q + 1 < inner.len()) && (inner[q + 1] == 32)) {
+                a := sub(inner, st, q);
+                if !starts(a, "i64 ") {
+                    ok = false;
+                }
+                args.push(sub(a, 4, a.len()));
+                st = q + 2;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        mut kind_at := 2;
+        if which == 1 {
+            kind_at = 0;
+        }
+        mut used := 7;
+        if kind_at < args.len() {
+            kind := decimal_const(args[kind_at]);
+            if (kind == 2) || (kind == 3) || (kind == 4) || (kind == 5) || (kind == 6) || (kind == 8) || (kind == 11) || (kind == 12) || (kind == 13) || (kind == 17) || (kind == 18) {
+                used = 1 << kind_at;
+            }
+        }
+        mut changed := false;
+        for w in args.len() {
+            if (((used >> w) & 1) == 0) && !eq(args[w], "0") {
+                args[w] = copy("0");
+                changed = true;
+            }
+        }
+        if !changed {
+            continue;
+        }
+        mut dbg := []u8();
+        mut d := rp;
+        while (d + 6 < call.len()) && !occurs_at(call, d, ", !dbg") {
+            d += 1;
+        }
+        if d + 6 < call.len() {
+            dbg = sub(call, d, call.len());
+        }
+        c_callee.push(which);
+        c_store.push(j);
+        c_call.push(j);
+        c_label.push([]u8());
+        c_site.push([]u8());
+        c_args.push(args);
+        c_dbg.push(dbg);
+        c_ret.push(ret_ty);
+        alone[j] = c_callee.len();
+        siteless_any = true;
+    }
+    if (c_callee.len() == 0) && !siteless_any {
+        return copy(body);
     }
     mut out := []u8();
     for i in n {
