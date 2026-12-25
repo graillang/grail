@@ -68580,11 +68580,29 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                         lend = (callable_formal(&mut c, f - 1, formal_ty) != NO_TYPE).u64();
                     }
                 }
-                old_lend := types::replace(&mut c.cb_lend, lend);
-                held := move_value(&mut c, v);
-                c.cb_lend = old_lend;
-                sources[argi] = held.t;
-                args[argi] = held.t;
+                mut is_mem_replace_val := (c.raw == 0) && (c.validating == 0) && (c.fx_template == 0)
+                    && (argi == 1) && (foreign == 0) && (c.funcs[f - 1].contract == 0)
+                    && (c.funcs[f - 1].count == 2) && (c.funcs[f - 1].types != 0)
+                    && same(c.funcs[f - 1].module, "mem") && same(c.funcs[f - 1].name, "replace")
+                    && (once_origin_get(&c, v.t) == 0);
+                if is_mem_replace_val {
+                    is_mem_replace_val = (framed(&mut c, v.ty) || is_array(&mut c, v.ty))
+                        && (borrowed_object(&mut c, v.ty) == 0) && !is_simd(&mut c, v.ty)
+                        && !is_copy_record(&mut c, v.ty) && !is_borrow_copy_record(&mut c, v.ty)
+                        && !(is_array(&mut c, v.ty) && !affine(&mut c, v.ty))
+                        && !tparam_is_copy(&mut c, v.ty);
+                }
+                if is_mem_replace_val {
+                    refuse_unmarked_retention(&mut c, v.t);
+                    sources[argi] = v.t;
+                    args[argi] = v.t;
+                } else {
+                    old_lend := types::replace(&mut c.cb_lend, lend);
+                    held := move_value(&mut c, v);
+                    c.cb_lend = old_lend;
+                    sources[argi] = held.t;
+                    args[argi] = held.t;
+                }
             }
             if order.len() != 0 {
                 if c.pos != ranges[2 * order[slot_k] + 1] {
@@ -69026,6 +69044,52 @@ fn emit_resolved_call(
     if types != 0 {
         ret = bind_types(&mut c, template_ret, &map);
         signature_ret = ret;
+        if (c.raw == 0) && (c.validating == 0) && (c.fx_template == 0)
+            && (ext == 0) && (contract == 0) && (args.len() == 2)
+            && same(m, "mem") && same(name, "replace")
+            && (ty_kind(&mut c, argtypes[0]) == 7) && (ty_mode(&mut c, argtypes[0]) == 1)
+            && (ty_kind(&mut c, ret) != 9)
+            && (borrowed_object(&mut c, ret) == 0) && !is_simd(&mut c, ret) {
+            r_inner := ty_arg(&mut c, argtypes[0]);
+            if same_type(&mut c, r_inner, ret) != 0 {
+                first = c.params.len();
+                for i in count {
+                    c.params.push(bind_types(&mut c, c.params[template_first + i], &map));
+                }
+                res := exchange_into(&mut c, val(args[0], argtypes[0]), val(args[1], argtypes[1]));
+                move_out(&mut c, val(args[0], argtypes[0]));
+                captured_bonds(&mut c, res, f - 1, c.funcs[f - 1].first, &map, &sources, &argtypes);
+                call_bonds(&mut c, res, first, &sources, signature_ret);
+                return res;
+            }
+        }
+        if (c.raw == 0) && (c.validating == 0) && (c.fx_template == 0)
+            && (ext == 0) && (contract == 0) && (args.len() == 2)
+            && same(m, "mem") && same(name, "swap")
+            && (ty_kind(&mut c, argtypes[0]) == 7) && (ty_mode(&mut c, argtypes[0]) == 1)
+            && (ty_kind(&mut c, argtypes[1]) == 7) && (ty_mode(&mut c, argtypes[1]) == 1) {
+            sty := ty_arg(&mut c, argtypes[0]);
+            sty1 := ty_arg(&mut c, argtypes[1]);
+            if (ty_kind(&mut c, sty) != 9)
+                && direct(&mut c, sty)
+                && (borrowed_object(&mut c, sty) == 0) && !is_simd(&mut c, sty)
+                && (same_type(&mut c, sty, sty1) != 0)
+                && !contains_borrow(&mut c, sty, 0) && !may_hide_borrow(&mut c, sty) {
+                require_write(&mut c, args[0]);
+                require_write(&mut c, args[1]);
+                d0 := target_of(&mut c, args[0]);
+                d1 := target_of(&mut c, args[1]);
+                seed_storage(&mut c, d0, sty);
+                seed_storage(&mut c, d1, sty);
+                swap_records(&mut c, args[0], args[1], sty);
+                move_out(&mut c, val(args[0], argtypes[0]));
+                move_out(&mut c, val(args[1], argtypes[1]));
+                release_temporary(&mut c, args[0]);
+                release_temporary(&mut c, args[1]);
+                close_loans(&mut c);
+                return val(imm(&mut c, 0), ret);
+            }
+        }
         if (c.validating == 0) && (contract == 0) {
             c.pos = call_at;
             if ty_kind(&mut c, ret) == 44 {
@@ -73491,7 +73555,8 @@ fn exchange_into(c: &mut C, a: Val, b: Val) -> Val {
         // value's storage, which now holds the old words, is what comes back. Copy a live Copy
         // variable first so swapping does not overwrite the caller's variable in place.
         mut swap_b := b.t;
-        if b_shared_copy || b_plain_copy {
+        tk := ty_kind(&mut c, base_type(&mut c, ty));
+        if b_shared_copy || b_plain_copy || (tk == 5) || (tk == 27) {
             swap_b = frame_copy(&mut c, b.t, ty);
         }
         swap_records(&mut c, a.t, swap_b, ty);
