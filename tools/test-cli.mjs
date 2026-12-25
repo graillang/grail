@@ -2217,6 +2217,26 @@ fn main() { f(); }
   assert.equal(envDenied.status, 1, envDenied.stdout + envDenied.stderr);
   checks++;
 
+  // Wave 0.4: warning-module caching replays exact warnings on fast-check hit and unit hit,
+  // and repeated `--deny-warnings` checks never bypass via fn-cache body-record replay (`dr_try`).
+  const wCacheDir = join(dir, 'warn-cache');
+  const wEnv = { ...env, GRAIL_CACHE_DIR: wCacheDir };
+  const wCold = spawnSync(grail, ['check', '--cache'], { cwd: dir, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(wCold.status, 0, wCold.stdout + wCold.stderr);
+  const wColdWarns = (wCold.stderr.match(/warning\[W0001\]:/g) ?? []).length;
+  assert.equal(wColdWarns, 7, wCold.stderr);
+  const wHit = spawnSync(grail, ['check', '--cache'], { cwd: dir, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(wHit.status, 0, wHit.stdout + wHit.stderr);
+  assert.equal((wHit.stderr.match(/warning\[W0001\]:/g) ?? []).length, 7, 'fast-check cache hit must replay all 7 warnings: ' + wHit.stderr);
+  assert.ok(!wHit.stderr.includes('grail: fn-cache:'), 'cached warning replay must not include stale fn-cache trace lines');
+  const wDeny1 = spawnSync(grail, ['check', '--cache', '--deny-warnings'], { cwd: dir, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(wDeny1.status, 1, 'first cached --deny-warnings must fail: ' + wDeny1.stdout + wDeny1.stderr);
+  const wDeny2 = spawnSync(grail, ['check', '--cache', '--deny-warnings'], { cwd: dir, encoding: 'utf8', env: wEnv, timeout: 60_000 });
+  assert.equal(wDeny2.status, 1, 'second cached --deny-warnings must still fail (dr_try replay): ' + wDeny2.stdout + wDeny2.stderr);
+  const wEnvDeny = spawnSync(grail, ['check', '--cache'], { cwd: dir, encoding: 'utf8', env: { ...wEnv, GRAIL_DENY_WARNINGS: '1' }, timeout: 60_000 });
+  assert.equal(wEnvDeny.status, 1, 'GRAIL_DENY_WARNINGS=1 with warm warning cache must fail');
+  checks += 5;
+
   // grail run keeps stdout clean (warnings go to stderr).
   const ran = spawnSync(grail, ['run'], { cwd: dir, encoding: 'utf8', env, timeout: 60_000 });
   assert.equal(ran.status, 0, ran.stdout + ran.stderr);

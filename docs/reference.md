@@ -1307,7 +1307,7 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   from outside the scope. It cannot borrow a body-local value, even if you plan to join it:
   the body returns before the scope finishes waiting. Use `[copy i] || work(i)` for a loop index
   or `[move data] || process(data)` to transfer ownership.
-- Every spawn handle (`Task<R>`, `pool::Job<R>`, `thread::Thread<R>`, `thread::ScopedThread<s, U>`)
+- Every spawn handle (`Task<R>`, `Job<R>`, `thread::Thread<R>`, `thread::ScopedThread<s, U>`)
   shares one protocol: `join(self) -> R` waits and re-raises a failure; `try_join(self) ->
   TaskFailure!R` waits and returns the failure as the value (must-handle, E6200); `is_finished(&self)
   -> bool` is a non-consuming, non-blocking completion poll (normal return and contained failure

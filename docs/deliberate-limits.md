@@ -35,7 +35,7 @@ Where code attempts a refused feature, the compiler rejects it with a targeted d
 - **Why omitted:** Runtime borrow-panicking wrappers (`RefCell`) hide aliasing errors until
   production and encourage shared-mutable object graphs that resist `$no_panic` and parallelization.
 - **What to use instead:** Pass `&mut` explicitly, capture disjoint fields (`[&mut st.a]`), store
-  indices/handles in a dense table or arena, or use `Atomic<T>` / `sync::Mutex<T>` where genuine
+  indices/handles in a dense table or arena, or use `Atomic<T>` / `Mutex<T>` (with `use sync;`) where genuine
   shared mutation is required.
 
 ### 5. No SMT solver inside the compiler

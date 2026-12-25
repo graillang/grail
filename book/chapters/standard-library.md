@@ -79,7 +79,7 @@ runtime's internal/advanced IPv4 transport below.
 
 Which networking API to use: `socket` is the raw descriptor layer (servers that need timeouts and
 fine control: `socket::bind`, `listener.accept(timeout_ms)`, `stream.read(&mut buf, timeout_ms)`);
-`net` is the simpler library layer without timeouts (`net::read`, `net::accept`); `authority::Net`
+`net` is the simpler library layer without timeouts (`net::connect`, `net::bind`, `stream.read`, `listener.accept`); `authority::Net`
 is the capability-checked route (`root.sockets().listen(port) -> authority::Error!Listener`
 binds the same IPv4 listener on all interfaces as `socket::bind(0.0.0.0, port, false)` but records
 the authority grant; its `port() -> authority::Error!u64` is a different type from

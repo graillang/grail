@@ -42455,8 +42455,10 @@ fn func(c: &mut C, pass: u64, public: u64) {
                             fn_save_unit(&mut c, hit_name, &hit);
                         }
                         fn_pack_keep(&mut c, hit_name, &hit);
-                        hit_regs := hit.regs.clone();
-                        dr_note(&mut c, position, end, hit_ord, unit, hit_name, hit_regs);
+                        if (hit.warns.len() == 0) && (hit.files.len() == 0) {
+                            hit_regs := hit.regs.clone();
+                            dr_note(&mut c, position, end, hit_ord, unit, hit_name, hit_regs);
+                        }
                         if par_outcome == 1 {
                             c.fn_filed = c.fn_filed + 1;
                         } else {
@@ -43187,9 +43189,11 @@ fn func(c: &mut C, pass: u64, public: u64) {
             }
             made_ord := scope_next(&c);
             fn_apply(&mut c, &produced, &regs, fn_line, position, claimed_alloc, claimed_panic, claimed_block);
-            made_name := fn_key_name.clone();
-            made_regs := produced.regs.clone();
-            dr_note(&mut c, position, end, made_ord, unit, made_name, made_regs);
+            if (produced.warns.len() == 0) && (produced.files.len() == 0) {
+                made_name := fn_key_name.clone();
+                made_regs := produced.regs.clone();
+                dr_note(&mut c, position, end, made_ord, unit, made_name, made_regs);
+            }
         } else {
             c.fn_kept = c.fn_kept + 1;
         }
@@ -104428,6 +104432,7 @@ fn statement_body(c: &mut C) {
         mut shared_copy := 0;
         mut hidden_local := 0;
         mut bytewise := 0;
+        mut is_slice := 0;
         // An array loop is an index loop to the constant N: no iterator, no length load.
         mut arrty := 0;
         mut arr_consumed := 0;
@@ -104467,6 +104472,21 @@ fn statement_body(c: &mut C) {
             } else if (k == 3) || (k == 4) || (k == 5) {
                 iterable = 1;
                 seq = x.t;
+                if k == 5 {
+                    is_slice = 1;
+                    if ty_kind(&mut c, v.ty) != 7 {
+                        snap := view_of(&mut c, x.t);
+                        own(&mut c, snap, x.ty);
+                        smode := ty_mode(&mut c, x.ty);
+                        sold := place_of(&mut c, x.t);
+                        if (sold != 0) && has_bonds(&mut c, sold) {
+                            view_bonds(&mut c, snap, x.t, smode, false);
+                        } else if (sold != 0) && (smode != 0) {
+                            bind_loan(&mut c, snap, x.t, sold, 1);
+                        }
+                        seq = snap;
+                    }
+                }
                 bytewise = 1;
                 if c.raw == 0 {
                     elemty = int_type(&mut c, 8, 0);
@@ -104528,6 +104548,21 @@ fn statement_body(c: &mut C) {
                     }
                     if consume == 0 {
                         seq = x.t;
+                        if k == 27 {
+                            is_slice = 1;
+                            if ty_kind(&mut c, v.ty) != 7 {
+                                snap := view_of(&mut c, x.t);
+                                own(&mut c, snap, x.ty);
+                                smode := ty_mode(&mut c, x.ty);
+                                sold := place_of(&mut c, x.t);
+                                if (sold != 0) && has_bonds(&mut c, sold) {
+                                    view_bonds(&mut c, snap, x.t, smode, false);
+                                } else if (sold != 0) && (smode != 0) {
+                                    bind_loan(&mut c, snap, x.t, sold, 1);
+                                }
+                                seq = snap;
+                            }
+                        }
                     }
                     iterable = 1;
                 } else if ty_kind(&mut c, v.ty) != 18 {
@@ -104801,29 +104836,30 @@ fn statement_body(c: &mut C) {
             observe(&mut c, seq);
             code := narrow_code(&mut c, elemty);
             proved := (consume == 0) && pv_whole_loop(&mut c, iter_at, iter_end, open, loopend);
-            whole := proved && (c.verify_facts == 0);
-            // A kept check tests the proof; it does not invalidate the effect.
-            // Borrowing the elements borrows the sequence for the whole loop, so its length cannot change
-            // and every index below it is in bounds, wherever the sequence lives (`&s.items`).
-            pinned := (c.raw == 0) && (byref != 0);
-            c.fx_verified_index = (pinned || (proved && (!whole || (code != 0)))).u64();
+            // Borrowing the elements (`byref != 0`) or iterating a snapshotted slice (`is_slice != 0`)
+            // pins a fixed-length sequence for the whole loop: its length cannot change and every index
+            // below `e` is in bounds, wherever the sequence lives (`&s.items`, `&[T]`, `&[u8]`, `&str`).
+            // Under `--verify-facts`, keep runtime checks live while preserving `$no_panic` verification.
+            pinned := (c.raw == 0) && ((byref != 0) || (is_slice != 0));
+            whole := (proved || pinned) && (c.verify_facts == 0);
+            c.fx_verified_index = ((pinned || proved) && !whole).u64();
             if (code != 0) && (byref == 0) {
-                unit := invoke(&mut c, narrow_at_fn(code, false).bytes(), two(seq, i));
+                unit := invoke(&mut c, narrow_at_fn(code, whole).bytes(), two(seq, i));
                 element := narrow_decode(&mut c, code, unit);
                 bind(&mut c, name, elemty, element, 0);
             } else {
                 if byref != 0 {
-                    mut slotf := "rt_slot";
+                    mut slotf := if whole { "rt_slotu" } else { "rt_slot" };
                     if code != 0 {
-                        slotf = narrow_slot_fn(code, false);
+                        slotf = narrow_slot_fn(code, whole);
                     }
                     if bytewise != 0 {
-                        slotf = "rt_slotb";
+                        slotf = if whole { "rt_slotbu" } else { "rt_slotb" };
                     }
                     width := flat_bytes(&mut c, elemty);
                     mut index := 0;
                     if width != 0 {
-                        index = flat_element(&mut c, seq, i, width, false);
+                        index = flat_element(&mut c, seq, i, width, whole);
                     } else {
                         index = apply(&mut c, slotf.bytes(), two(seq, i));
                     }
@@ -104900,6 +104936,7 @@ fn statement_body(c: &mut C) {
                     bind(&mut c, name, elemty, element, 0);
                 }
             }
+            c.fx_verified_index = 0;
         } else {
             bind(&mut c, name, range_ty, i, 0);
         }

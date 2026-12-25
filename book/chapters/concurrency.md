@@ -505,7 +505,7 @@ a lock, a sleep, a read - blocks it in the kernel instead of parking a task. Tha
 latency is the operating system's and yours, not the scheduler's. It reaches the scheduler the way
 `main` does, by opening a `task_scope` or calling into `pool`.
 
-- **Joined by default.** `Thread<R>` is move-only and its drop joins, as a `pool::Job<R>`'s drop
+- **Joined by default.** `Thread<R>` is move-only and its drop joins, as a `Job<R>`'s drop (returned by `pool::spawn`)
   waits. `t.join()` takes the owned result; `t.detach()` is the one way to let a
   thread outlive its handle, and a detached thread still running when `main` returns does not keep
   the process alive (the exit-time allocation check is not made in that case - the thread's
