@@ -500,6 +500,305 @@ fn permute<T>(items: &mut [T], order: &mut [u64]) {
 
 // --- Fast in-place radix / counting sorts for concrete integer slices ---
 
+fn ins_u64_raw(base: u64, lo: u64, hi: u64) {
+    unsafe {
+        mut i := lo.wrap_add(1);
+        while i < hi {
+            v := from_exposed<u64>(base.wrap_add(i << 3)).read();
+            prev := from_exposed<u64>(base.wrap_add(i.wrap_sub(1) << 3)).read();
+            if v < prev {
+                from_exposed<u64>(base.wrap_add(i << 3)).write(prev);
+                mut j := i.wrap_sub(1);
+                while j > lo {
+                    pv := from_exposed<u64>(base.wrap_add(j.wrap_sub(1) << 3)).read();
+                    if v < pv {
+                        from_exposed<u64>(base.wrap_add(j << 3)).write(pv);
+                        j = j.wrap_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                from_exposed<u64>(base.wrap_add(j << 3)).write(v);
+            }
+            i = i.wrap_add(1);
+        }
+    }
+}
+
+fn finish_u64_bucket4(src: u64, dst: u64, off: u64, c: u64) {
+    unsafe {
+        if c == 1 {
+            from_exposed<u64>(dst.wrap_add(off << 3)).write_unaligned(
+                from_exposed<u64>(src.wrap_add(off << 3)).read_unaligned()
+            );
+            return;
+        }
+        if c == 2 {
+            a := from_exposed<u64>(src.wrap_add(off << 3)).read_unaligned();
+            b := from_exposed<u64>(src.wrap_add(off.wrap_add(1) << 3)).read_unaligned();
+            from_exposed<u64>(dst.wrap_add(off << 3)).write_unaligned(if a < b { a } else { b });
+            from_exposed<u64>(dst.wrap_add(off.wrap_add(1) << 3)).write_unaligned(
+                if a < b { b } else { a }
+            );
+            return;
+        }
+        if c == 3 {
+            a := from_exposed<u64>(src.wrap_add(off << 3)).read_unaligned();
+            b := from_exposed<u64>(src.wrap_add(off.wrap_add(1) << 3)).read_unaligned();
+            cv := from_exposed<u64>(src.wrap_add(off.wrap_add(2) << 3)).read_unaligned();
+            lo1 := if a < b { a } else { b };
+            hi1 := if a < b { b } else { a };
+            lo2 := if hi1 < cv { hi1 } else { cv };
+            hi2 := if hi1 < cv { cv } else { hi1 };
+            lo3 := if lo1 < lo2 { lo1 } else { lo2 };
+            hi3 := if lo1 < lo2 { lo2 } else { lo1 };
+            from_exposed<u64>(dst.wrap_add(off << 3)).write_unaligned(lo3);
+            from_exposed<u64>(dst.wrap_add(off.wrap_add(1) << 3)).write_unaligned(hi3);
+            from_exposed<u64>(dst.wrap_add(off.wrap_add(2) << 3)).write_unaligned(hi2);
+            return;
+        }
+        // c == 4: 5-CAS branchless sorting network directly from src -> dst
+        x0 := from_exposed<u64>(src.wrap_add(off << 3)).read_unaligned();
+        x1 := from_exposed<u64>(src.wrap_add(off.wrap_add(1) << 3)).read_unaligned();
+        x2 := from_exposed<u64>(src.wrap_add(off.wrap_add(2) << 3)).read_unaligned();
+        x3 := from_exposed<u64>(src.wrap_add(off.wrap_add(3) << 3)).read_unaligned();
+        a0 := if x0 < x1 { x0 } else { x1 };
+        b0 := if x0 < x1 { x1 } else { x0 };
+        c0 := if x2 < x3 { x2 } else { x3 };
+        d0 := if x2 < x3 { x3 } else { x2 };
+        r0 := if a0 < c0 { a0 } else { c0 };
+        m1 := if a0 < c0 { c0 } else { a0 };
+        m2 := if b0 < d0 { b0 } else { d0 };
+        r3 := if b0 < d0 { d0 } else { b0 };
+        r1 := if m1 < m2 { m1 } else { m2 };
+        r2 := if m1 < m2 { m2 } else { m1 };
+        from_exposed<u64>(dst.wrap_add(off << 3)).write_unaligned(r0);
+        from_exposed<u64>(dst.wrap_add(off.wrap_add(1) << 3)).write_unaligned(r1);
+        from_exposed<u64>(dst.wrap_add(off.wrap_add(2) << 3)).write_unaligned(r2);
+        from_exposed<u64>(dst.wrap_add(off.wrap_add(3) << 3)).write_unaligned(r3);
+    }
+}
+
+fn sort_u64_msd_buf(base: u64, lo: u64, hi: u64, rem_bits: u64, tbase: u64) {
+    n := hi.wrap_sub(lo);
+    if n <= 32 {
+        ins_u64_raw(base, lo, hi);
+        return;
+    }
+    mut rb := rem_bits;
+    mut cnt: [256]u16 = [0u16; 256];
+    mut shift: u64 = 0;
+    mut zeroed := true;
+    unsafe {
+        while true {
+            if rb == 0 {
+                return;
+            }
+            shift = if rb >= 8 { rb.wrap_sub(8) } else { 0 };
+            if !zeroed {
+                for b in 256 {
+                    cnt[b] = 0u16;
+                }
+            }
+            zeroed = false;
+            v0 := from_exposed<u64>(base.wrap_add(lo << 3)).read_unaligned();
+            d0 := (v0 >> shift) & 255;
+            mut i := lo;
+            while i < hi {
+                d := (from_exposed<u64>(base.wrap_add(i << 3)).read_unaligned() >> shift) & 255;
+                cnt[d] = cnt[d].wrap_add(1u16);
+                i = i.wrap_add(1);
+            }
+            if cnt[d0].u64() != n {
+                break;
+            }
+            mut diff: u64 = 0;
+            mut k := lo;
+            while k < hi {
+                diff = diff | (from_exposed<u64>(base.wrap_add(k << 3)).read_unaligned() ^ v0);
+                k = k.wrap_add(1);
+            }
+            if diff == 0 {
+                return;
+            }
+            rb = 64u64.wrap_sub(diff.leading_zeros().u64());
+        }
+        mut pos: [256]u16 = [0u16; 256];
+        mut sum: u16 = 0u16;
+        for b in 256 {
+            pos[b] = sum;
+            sum = sum.wrap_add(cnt[b]);
+        }
+        mut i := lo;
+        while i < hi {
+            v := from_exposed<u64>(base.wrap_add(i << 3)).read_unaligned();
+            d := (v >> shift) & 255;
+            idx := pos[d];
+            pos[d] = idx.wrap_add(1u16);
+            from_exposed<u64>(tbase.wrap_add(idx.u64() << 3)).write_unaligned(v);
+            i = i.wrap_add(1);
+        }
+        dst_base := base.wrap_add(lo << 3);
+        if shift == 0 {
+            mut k: u64 = 0;
+            while k < n {
+                from_exposed<u64>(dst_base.wrap_add(k << 3)).write_unaligned(
+                    from_exposed<u64>(tbase.wrap_add(k << 3)).read_unaligned()
+                );
+                k = k.wrap_add(1);
+            }
+            return;
+        }
+        mut off: u64 = 0;
+        for b in 256 {
+            c := cnt[b].u64();
+            if c > 0 {
+                if c <= 4 {
+                    finish_u64_bucket4(tbase, dst_base, off, c);
+                } else {
+                    mut k := off;
+                    end := off.wrap_add(c);
+                    while k < end {
+                        from_exposed<u64>(dst_base.wrap_add(k << 3)).write_unaligned(
+                            from_exposed<u64>(tbase.wrap_add(k << 3)).read_unaligned()
+                        );
+                        k = k.wrap_add(1);
+                    }
+                    if c <= 32 {
+                        ins_u64_raw(base, lo.wrap_add(off), lo.wrap_add(end));
+                    } else {
+                        sort_u64_msd_buf(base, lo.wrap_add(off), lo.wrap_add(end), shift, tbase);
+                    }
+                }
+                off = off.wrap_add(c);
+            }
+        }
+    }
+}
+
+// Two-pass 20-bit (10+10) out-of-place LSD radix on the top 20 active bits (ping-pong
+// base -> tmp -> base with zero memcpy, 4 KiB total histogram state in L1), followed by
+// one linear insertion-sort pass when every top-10-bit bucket has <= 32 items (~0 mispredicts).
+// Falls back to `sort_u64_msd_buf` on skewed buckets > 32, or skips constant top bits.
+fn sort_u64_msd11_buf(base: u64, n: u64, rem_bits: u64, tbase: u64) {
+    if rem_bits <= 10 {
+        sort_u64_msd_buf(base, 0, n, rem_bits, tbase);
+        return;
+    }
+    mut rb := rem_bits;
+    unsafe {
+        // Quick 3-sample check for constant high bits (e.g. small integers with zero top bits).
+        v0 := from_exposed<u64>(base).read_unaligned();
+        vm := from_exposed<u64>(base.wrap_add((n >> 1) << 3)).read_unaligned();
+        ve := from_exposed<u64>(base.wrap_add(n.wrap_sub(1) << 3)).read_unaligned();
+        s0 := rb.wrap_sub(10);
+        d0 := (v0 >> s0) & 1023;
+        if (((vm >> s0) & 1023) == d0) && (((ve >> s0) & 1023) == d0) {
+            mut diff: u64 = 0;
+            mut k: u64 = 0;
+            while k < n {
+                diff = diff | (from_exposed<u64>(base.wrap_add(k << 3)).read_unaligned() ^ v0);
+                k = k.wrap_add(1);
+            }
+            if diff == 0 {
+                return;
+            }
+            rb = 64u64.wrap_sub(diff.leading_zeros().u64());
+            if rb <= 10 {
+                sort_u64_msd_buf(base, 0, n, rb, tbase);
+                return;
+            }
+        }
+        shi := rb.wrap_sub(10);
+        slo := if rb >= 20 { rb.wrap_sub(20) } else { 0 };
+        mut clo: [1024]u16 = [0u16; 1024];
+        mut chi: [1024]u16 = [0u16; 1024];
+        mut i: u64 = 0;
+        while i < n {
+            v := from_exposed<u64>(base.wrap_add(i << 3)).read_unaligned();
+            dlo := (v >> slo) & 1023;
+            dhi := (v >> shi) & 1023;
+            clo[dlo] = clo[dlo].wrap_add(1u16);
+            chi[dhi] = chi[dhi].wrap_add(1u16);
+            i = i.wrap_add(1);
+        }
+        mut sum_lo: u16 = 0u16;
+        mut sum_hi: u16 = 0u16;
+        mut max_hi: u16 = 0u16;
+        for b in 1024 {
+            cl := clo[b];
+            clo[b] = sum_lo;
+            sum_lo = sum_lo.wrap_add(cl);
+            ch := chi[b];
+            chi[b] = sum_hi;
+            sum_hi = sum_hi.wrap_add(ch);
+            if ch > max_hi {
+                max_hi = ch;
+            }
+        }
+        // Pass 1: scatter base -> tmp by bits [slo .. slo+10)
+        i = 0;
+        while i < n {
+            v := from_exposed<u64>(base.wrap_add(i << 3)).read_unaligned();
+            d := (v >> slo) & 1023;
+            idx := clo[d];
+            clo[d] = idx.wrap_add(1u16);
+            from_exposed<u64>(tbase.wrap_add(idx.u64() << 3)).write_unaligned(v);
+            i = i.wrap_add(1);
+        }
+        // Pass 2: scatter tmp -> base by bits [shi .. shi+10) — back in place, zero memcpy!
+        // After Pass 2, chi[b] holds the exclusive end index of top-10-bit bucket b.
+        i = 0;
+        while i < n {
+            v := from_exposed<u64>(tbase.wrap_add(i << 3)).read_unaligned();
+            d := (v >> shi) & 1023;
+            idx := chi[d];
+            chi[d] = idx.wrap_add(1u16);
+            from_exposed<u64>(base.wrap_add(idx.u64() << 3)).write_unaligned(v);
+            i = i.wrap_add(1);
+        }
+        if slo == 0 {
+            return;
+        }
+        if max_hi.u64() <= 32 {
+            // Every top-10-bit bucket has <= 32 items and is already ordered by top 20 bits:
+            // one linear insertion pass finishes all 64 bits with ~0 branch mispredicts.
+            ins_u64_raw(base, 0, n);
+            return;
+        }
+        // Skewed input: finish each top-10-bit bucket using its exclusive end chi[b].
+        mut off: u64 = 0;
+        for b in 1024 {
+            end := chi[b].u64();
+            c := end.wrap_sub(off);
+            if c > 1 {
+                if c <= 32 {
+                    ins_u64_raw(base, off, end);
+                } else {
+                    sort_u64_msd_buf(base, off, end, shi, tbase);
+                }
+            }
+            off = end;
+        }
+    }
+}
+
+fn sort_u64_buf512(base: u64, n: u64, rem_bits: u64) {
+    mut tmp: [512]u64 = [0; 512];
+    tbase := unsafe { (&mut tmp[0]).ptr().addr() };
+    sort_u64_msd_buf(base, 0, n, rem_bits, tbase);
+}
+
+fn sort_u64_buf4096(base: u64, n: u64, rem_bits: u64) {
+    mut tmp: [4096]u64 = [0; 4096];
+    tbase := unsafe { (&mut tmp[0]).ptr().addr() };
+    if n > 1024 {
+        sort_u64_msd11_buf(base, n, rem_bits, tbase);
+    } else {
+        sort_u64_msd_buf(base, 0, n, rem_bits, tbase);
+    }
+}
+
 fn ins_u64(s: &mut [u64]) {
     n := s.len();
     mut i: u64 = 1;
@@ -862,10 +1161,12 @@ fn msd_u64_large(s: &mut [u64], rem_bits: u64) {
         if c > 1 {
             hi := off.wrap_add(c);
             if hi <= n {
-                if c <= 64 {
-                    ins_u64(&mut s[off..hi]);
+                if c <= 48 {
+                    ins_u64_raw(unsafe { (&mut s[off]).ptr().addr() }, 0, c);
                 } else if c <= 512 {
-                    msd_u64_8(&mut s[off..hi], shift);
+                    sort_u64_buf512(unsafe { (&mut s[off]).ptr().addr() }, c, shift);
+                } else if c <= 4096 {
+                    sort_u64_buf4096(unsafe { (&mut s[off]).ptr().addr() }, c, shift);
                 } else if c <= 65535 {
                     msd_u64_11(&mut s[off..hi], shift);
                 } else {
@@ -883,10 +1184,13 @@ impl [u64] {
         if n <= 1 {
             return;
         }
-        if n <= 64 {
-            ins_u64(self);
+        base := unsafe { (&mut self[0]).ptr().addr() };
+        if n <= 48 {
+            ins_u64_raw(base, 0, n);
         } else if n <= 512 {
-            msd_u64_8(self, 64);
+            sort_u64_buf512(base, n, 64);
+        } else if n <= 4096 {
+            sort_u64_buf4096(base, n, 64);
         } else if n <= 65535 {
             msd_u64_11(self, 64);
         } else {
@@ -1110,14 +1414,39 @@ fn msd_i64_large(s: &mut [i64], rem_bits: u64) {
     }
 }
 
+fn sort_i64_via_u64(base: u64, n: u64) {
+    sign: u64 = 1u64 << 63;
+    unsafe {
+        mut i: u64 = 0;
+        while i < n {
+            ptr := from_exposed<u64>(base.wrap_add(i << 3));
+            ptr.write_unaligned(ptr.read_unaligned() ^ sign);
+            i = i.wrap_add(1);
+        }
+        if n <= 512 {
+            sort_u64_buf512(base, n, 64);
+        } else {
+            sort_u64_buf4096(base, n, 64);
+        }
+        i = 0;
+        while i < n {
+            ptr := from_exposed<u64>(base.wrap_add(i << 3));
+            ptr.write_unaligned(ptr.read_unaligned() ^ sign);
+            i = i.wrap_add(1);
+        }
+    }
+}
+
 impl [i64] {
     pub fn sort(&mut self) {
         n := self.len();
         if n <= 1 {
             return;
         }
-        if n <= 64 {
+        if n <= 48 {
             ins_i64(self);
+        } else if n <= 4096 {
+            sort_i64_via_u64(unsafe { (&mut self[0]).ptr().addr() }, n);
         } else if n <= 65535 {
             msd_i64_8(self, 64);
         } else {
@@ -1751,5 +2080,487 @@ impl<T: clone::Clone> [T] {
             out.push(clone::Clone::clone(&self[i]));
         }
         out
+    }
+}
+
+// --- Stable stack-buffered MSD radix sort for string slices ---
+// Each `string` element is an 8-byte header pointer `{ data: u64, len: u64, cap: u64 }`.
+// Out-of-place scatter + strict `<` insertion sort preserves equal-element order with zero
+// heap allocations for slices up to 4096 elements.
+
+fn str_hdr_byte(hdr: u64, depth: u64) -> u64 {
+    unsafe {
+        len := from_exposed<u64>(hdr.wrap_add(8)).read();
+        if depth < len {
+            data := from_exposed<u64>(hdr).read();
+            return from_exposed<u8>(data.wrap_add(depth)).read().u64().wrap_add(1);
+        }
+        0
+    }
+}
+
+fn str_hdr_lt_from(a_hdr: u64, b_hdr: u64, depth: u64) -> bool {
+    unsafe {
+        alen := from_exposed<u64>(a_hdr.wrap_add(8)).read();
+        blen := from_exposed<u64>(b_hdr.wrap_add(8)).read();
+        min_len := if alen < blen { alen } else { blen };
+        mut k := depth;
+        if k < min_len {
+            ap := from_exposed<u64>(a_hdr).read();
+            bp := from_exposed<u64>(b_hdr).read();
+            while k.wrap_add(8) <= min_len {
+                wa := from_exposed<u64>(ap.wrap_add(k)).read_unaligned();
+                wb := from_exposed<u64>(bp.wrap_add(k)).read_unaligned();
+                if wa != wb {
+                    shift := (wa ^ wb).trailing_zeros().u64() & 56;
+                    return ((wa >> shift) & 255) < ((wb >> shift) & 255);
+                }
+                k = k.wrap_add(8);
+            }
+            while k < min_len {
+                ca := from_exposed<u8>(ap.wrap_add(k)).read();
+                cb := from_exposed<u8>(bp.wrap_add(k)).read();
+                if ca != cb {
+                    return ca < cb;
+                }
+                k = k.wrap_add(1);
+            }
+        }
+        alen < blen
+    }
+}
+
+fn ins_str_raw(base: u64, lo: u64, hi: u64, depth: u64) {
+    unsafe {
+        mut i := lo.wrap_add(1);
+        while i < hi {
+            v := from_exposed<u64>(base.wrap_add(i << 3)).read();
+            prev := from_exposed<u64>(base.wrap_add(i.wrap_sub(1) << 3)).read();
+            if str_hdr_lt_from(v, prev, depth) {
+                from_exposed<u64>(base.wrap_add(i << 3)).write(prev);
+                mut j := i.wrap_sub(1);
+                while j > lo {
+                    pv := from_exposed<u64>(base.wrap_add(j.wrap_sub(1) << 3)).read();
+                    if str_hdr_lt_from(v, pv, depth) {
+                        from_exposed<u64>(base.wrap_add(j << 3)).write(pv);
+                        j = j.wrap_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                from_exposed<u64>(base.wrap_add(j << 3)).write(v);
+            }
+            i = i.wrap_add(1);
+        }
+    }
+}
+
+fn sort_str_merge_raw(base: u64, lo: u64, hi: u64, depth: u64, tbase: u64) {
+    n := hi.wrap_sub(lo);
+    if n <= 32 {
+        ins_str_raw(base, lo, hi, depth);
+        return;
+    }
+    unsafe {
+        mut run: u64 = 0;
+        while run < n {
+            mut end := run.wrap_add(16);
+            if end > n {
+                end = n;
+            }
+            ins_str_raw(base, lo.wrap_add(run), lo.wrap_add(end), depth);
+            run = end;
+        }
+        sbase := base.wrap_add(lo << 3);
+        mut src := sbase;
+        mut dst := tbase;
+        mut width: u64 = 16;
+        while width < n {
+            mut p: u64 = 0;
+            while p < n {
+                mid := p.wrap_add(width);
+                if mid >= n {
+                    mut k := p;
+                    while k < n {
+                        from_exposed<u64>(dst.wrap_add(k << 3)).write(
+                            from_exposed<u64>(src.wrap_add(k << 3)).read()
+                        );
+                        k = k.wrap_add(1);
+                    }
+                    break;
+                }
+                mut rend := mid.wrap_add(width);
+                if rend > n {
+                    rend = n;
+                }
+                a_mid := from_exposed<u64>(src.wrap_add(mid << 3)).read();
+                a_prev := from_exposed<u64>(src.wrap_add(mid.wrap_sub(1) << 3)).read();
+                if !str_hdr_lt_from(a_mid, a_prev, depth) {
+                    mut k := p;
+                    while k < rend {
+                        from_exposed<u64>(dst.wrap_add(k << 3)).write(
+                            from_exposed<u64>(src.wrap_add(k << 3)).read()
+                        );
+                        k = k.wrap_add(1);
+                    }
+                } else {
+                    mut i := p;
+                    mut j := mid;
+                    mut k := p;
+                    while (i < mid) && (j < rend) {
+                        vi := from_exposed<u64>(src.wrap_add(i << 3)).read();
+                        vj := from_exposed<u64>(src.wrap_add(j << 3)).read();
+                        if str_hdr_lt_from(vj, vi, depth) {
+                            from_exposed<u64>(dst.wrap_add(k << 3)).write(vj);
+                            j = j.wrap_add(1);
+                        } else {
+                            from_exposed<u64>(dst.wrap_add(k << 3)).write(vi);
+                            i = i.wrap_add(1);
+                        }
+                        k = k.wrap_add(1);
+                    }
+                    while i < mid {
+                        from_exposed<u64>(dst.wrap_add(k << 3)).write(
+                            from_exposed<u64>(src.wrap_add(i << 3)).read()
+                        );
+                        i = i.wrap_add(1);
+                        k = k.wrap_add(1);
+                    }
+                    while j < rend {
+                        from_exposed<u64>(dst.wrap_add(k << 3)).write(
+                            from_exposed<u64>(src.wrap_add(j << 3)).read()
+                        );
+                        j = j.wrap_add(1);
+                        k = k.wrap_add(1);
+                    }
+                }
+                p = rend;
+            }
+            sw := src;
+            src = dst;
+            dst = sw;
+            width = width.wrap_mul(2);
+        }
+        if src != sbase {
+            mut k: u64 = 0;
+            while k < n {
+                from_exposed<u64>(sbase.wrap_add(k << 3)).write(
+                    from_exposed<u64>(src.wrap_add(k << 3)).read()
+                );
+                k = k.wrap_add(1);
+            }
+        }
+    }
+}
+
+fn sort_str_msd_buf(base: u64, lo: u64, hi: u64, depth0: u64, tbase: u64) {
+    n := hi.wrap_sub(lo);
+    if n <= 32 {
+        ins_str_raw(base, lo, hi, depth0);
+        return;
+    }
+    mut depth := depth0;
+    unsafe {
+        // Fast 8-byte common-prefix jump before falling back to 1-byte skip.
+        h_lo := from_exposed<u64>(base.wrap_add(lo << 3)).read_unaligned();
+        h_mid := from_exposed<u64>(base.wrap_add(lo.wrap_add(n >> 1) << 3)).read_unaligned();
+        h_hi := from_exposed<u64>(base.wrap_add(hi.wrap_sub(1) << 3)).read_unaligned();
+        while depth < 64 {
+            l0 := from_exposed<u64>(h_lo.wrap_add(8)).read_unaligned();
+            lm := from_exposed<u64>(h_mid.wrap_add(8)).read_unaligned();
+            lh := from_exposed<u64>(h_hi.wrap_add(8)).read_unaligned();
+            d8 := depth.wrap_add(8);
+            if (l0 >= d8) && (lm >= d8) && (lh >= d8) {
+                w0 := from_exposed<u64>(
+                    from_exposed<u64>(h_lo).read_unaligned().wrap_add(depth)
+                ).read_unaligned();
+                wm := from_exposed<u64>(
+                    from_exposed<u64>(h_mid).read_unaligned().wrap_add(depth)
+                ).read_unaligned();
+                wh := from_exposed<u64>(
+                    from_exposed<u64>(h_hi).read_unaligned().wrap_add(depth)
+                ).read_unaligned();
+                diff := (w0 ^ wm) | (w0 ^ wh);
+                if diff == 0 {
+                    mut all8 := true;
+                    mut i := lo.wrap_add(1);
+                    while i < hi {
+                        h := from_exposed<u64>(base.wrap_add(i << 3)).read_unaligned();
+                        if (from_exposed<u64>(h.wrap_add(8)).read_unaligned() < d8)
+                            || (
+                                from_exposed<u64>(
+                                    from_exposed<u64>(h).read_unaligned().wrap_add(depth)
+                                ).read_unaligned()
+                                    != w0
+                            ) {
+                            all8 = false;
+                            break;
+                        }
+                        i = i.wrap_add(1);
+                    }
+                    if all8 {
+                        depth = d8;
+                        continue;
+                    }
+                } else {
+                    match_bytes := diff.trailing_zeros().u64() >> 3;
+                    if match_bytes >= 2 {
+                        mask := (1u64 << (match_bytes << 3)).wrap_sub(1);
+                        want := w0 & mask;
+                        need := depth.wrap_add(match_bytes);
+                        mut allm := true;
+                        mut i := lo.wrap_add(1);
+                        while i < hi {
+                            h := from_exposed<u64>(base.wrap_add(i << 3)).read_unaligned();
+                            hl := from_exposed<u64>(h.wrap_add(8)).read_unaligned();
+                            if (hl < d8)
+                                || (
+                                    (
+                                        from_exposed<u64>(
+                                            from_exposed<u64>(h).read_unaligned().wrap_add(depth)
+                                        ).read_unaligned()
+                                            & mask
+                                    )
+                                        != want
+                                ) {
+                                allm = false;
+                                break;
+                            }
+                            i = i.wrap_add(1);
+                        }
+                        if allm {
+                            depth = need;
+                            break;
+                        }
+                    } else if match_bytes == 0 {
+                        break;
+                    }
+                }
+            }
+            b0 := str_hdr_byte(h_lo, depth);
+            bm := str_hdr_byte(h_mid, depth);
+            be := str_hdr_byte(h_hi, depth);
+            if (b0 != bm) || (b0 != be) {
+                break;
+            }
+            mut all_same := true;
+            mut i := lo.wrap_add(1);
+            while i < hi {
+                if str_hdr_byte(from_exposed<u64>(base.wrap_add(i << 3)).read_unaligned(), depth)
+                    != b0 {
+                    all_same = false;
+                    break;
+                }
+                i = i.wrap_add(1);
+            }
+            if !all_same {
+                break;
+            }
+            if b0 == 0 {
+                return;
+            }
+            depth = depth.wrap_add(1);
+        }
+        if depth >= 64 {
+            sort_str_merge_raw(base, lo, hi, depth, tbase);
+            return;
+        }
+        mut cnt: [257]u16 = [0u16; 257];
+        mut min_b: u64 = 256;
+        mut max_b: u64 = 0;
+        mut i := lo;
+        while i < hi {
+            b := str_hdr_byte(from_exposed<u64>(base.wrap_add(i << 3)).read_unaligned(), depth);
+            cnt[b] = cnt[b].wrap_add(1u16);
+            if b < min_b {
+                min_b = b;
+            }
+            if b > max_b {
+                max_b = b;
+            }
+            i = i.wrap_add(1);
+        }
+        mut pos: [257]u16 = [0u16; 257];
+        mut sum: u16 = 0u16;
+        mut bi := min_b;
+        while bi <= max_b {
+            pos[bi] = sum;
+            sum = sum.wrap_add(cnt[bi]);
+            bi = bi.wrap_add(1);
+        }
+        i = lo;
+        while i < hi {
+            hdr := from_exposed<u64>(base.wrap_add(i << 3)).read_unaligned();
+            b := str_hdr_byte(hdr, depth);
+            idx := pos[b];
+            pos[b] = idx.wrap_add(1u16);
+            from_exposed<u64>(tbase.wrap_add(idx.u64() << 3)).write_unaligned(hdr);
+            i = i.wrap_add(1);
+        }
+        sbase := base.wrap_add(lo << 3);
+        mut k: u64 = 0;
+        while k < n {
+            from_exposed<u64>(sbase.wrap_add(k << 3)).write_unaligned(
+                from_exposed<u64>(tbase.wrap_add(k << 3)).read_unaligned()
+            );
+            k = k.wrap_add(1);
+        }
+        next_depth := depth.wrap_add(1);
+        mut off := lo;
+        mut start_b := min_b;
+        if start_b == 0 {
+            off = lo.wrap_add(cnt[0].u64());
+            start_b = 1;
+        }
+        bi = start_b;
+        while bi <= max_b {
+            c := cnt[bi].u64();
+            if c == 2 {
+                h0 := from_exposed<u64>(base.wrap_add(off << 3)).read_unaligned();
+                h1 := from_exposed<u64>(base.wrap_add(off.wrap_add(1) << 3)).read_unaligned();
+                if str_hdr_lt_from(h1, h0, next_depth) {
+                    from_exposed<u64>(base.wrap_add(off << 3)).write_unaligned(h1);
+                    from_exposed<u64>(base.wrap_add(off.wrap_add(1) << 3)).write_unaligned(h0);
+                }
+            } else if c > 2 {
+                end := off.wrap_add(c);
+                if c <= 32 {
+                    ins_str_raw(base, off, end, next_depth);
+                } else {
+                    sort_str_msd_buf(base, off, end, next_depth, tbase);
+                }
+            }
+            off = off.wrap_add(c);
+            bi = bi.wrap_add(1);
+        }
+    }
+}
+
+fn sort_str_msd_large(base: u64, lo: u64, hi: u64, depth0: u64, tbase: u64) {
+    n := hi.wrap_sub(lo);
+    if n <= 4096 {
+        sort_str_msd_buf(base, lo, hi, depth0, tbase);
+        return;
+    }
+    mut depth := depth0;
+    unsafe {
+        while depth < 64 {
+            b0 := str_hdr_byte(from_exposed<u64>(base.wrap_add(lo << 3)).read(), depth);
+            bm := str_hdr_byte(
+                from_exposed<u64>(base.wrap_add(lo.wrap_add(n >> 1) << 3)).read(),
+                depth
+            );
+            be := str_hdr_byte(from_exposed<u64>(base.wrap_add(hi.wrap_sub(1) << 3)).read(), depth);
+            if (b0 != bm) || (b0 != be) {
+                break;
+            }
+            mut all_same := true;
+            mut i := lo.wrap_add(1);
+            while i < hi {
+                if str_hdr_byte(from_exposed<u64>(base.wrap_add(i << 3)).read(), depth) != b0 {
+                    all_same = false;
+                    break;
+                }
+                i = i.wrap_add(1);
+            }
+            if !all_same {
+                break;
+            }
+            if b0 == 0 {
+                return;
+            }
+            depth = depth.wrap_add(1);
+        }
+        if depth >= 64 {
+            sort_str_merge_raw(base, lo, hi, depth, tbase);
+            return;
+        }
+        mut cnt: [257]u64 = [0; 257];
+        cbase := (&mut cnt[0]).ptr().addr();
+        mut i := lo;
+        while i < hi {
+            b := str_hdr_byte(from_exposed<u64>(base.wrap_add(i << 3)).read(), depth);
+            slot := from_exposed<u64>(cbase.wrap_add(b << 3));
+            slot.write(slot.read().wrap_add(1));
+            i = i.wrap_add(1);
+        }
+        mut pos: [257]u64 = [0; 257];
+        pbase := (&mut pos[0]).ptr().addr();
+        mut sum: u64 = 0;
+        for b in 257 {
+            from_exposed<u64>(pbase.wrap_add(b << 3)).write(sum);
+            sum = sum.wrap_add(from_exposed<u64>(cbase.wrap_add(b << 3)).read());
+        }
+        i = lo;
+        while i < hi {
+            hdr := from_exposed<u64>(base.wrap_add(i << 3)).read();
+            b := str_hdr_byte(hdr, depth);
+            pslot := from_exposed<u64>(pbase.wrap_add(b << 3));
+            idx := pslot.read();
+            pslot.write(idx.wrap_add(1));
+            from_exposed<u64>(tbase.wrap_add(idx << 3)).write(hdr);
+            i = i.wrap_add(1);
+        }
+        sbase := base.wrap_add(lo << 3);
+        mut k: u64 = 0;
+        while k < n {
+            from_exposed<u64>(sbase.wrap_add(k << 3)).write(
+                from_exposed<u64>(tbase.wrap_add(k << 3)).read()
+            );
+            k = k.wrap_add(1);
+        }
+        next_depth := depth.wrap_add(1);
+        mut off := lo.wrap_add(from_exposed<u64>(cbase).read());
+        for b in 1u64..257u64 {
+            c := from_exposed<u64>(cbase.wrap_add(b << 3)).read();
+            if c > 1 {
+                end := off.wrap_add(c);
+                if c <= 32 {
+                    ins_str_raw(base, off, end, next_depth);
+                } else if c <= 4096 {
+                    sort_str_msd_buf(base, off, end, next_depth, tbase);
+                } else {
+                    sort_str_msd_large(base, off, end, next_depth, tbase);
+                }
+            }
+            off = off.wrap_add(c);
+        }
+    }
+}
+
+fn sort_str_buf512(base: u64, n: u64) {
+    mut tmp: [512]u64 = [0; 512];
+    tbase := unsafe { (&mut tmp[0]).ptr().addr() };
+    sort_str_msd_buf(base, 0, n, 0, tbase);
+}
+
+fn sort_str_buf4096(base: u64, n: u64) {
+    mut tmp: [4096]u64 = [0; 4096];
+    tbase := unsafe { (&mut tmp[0]).ptr().addr() };
+    sort_str_msd_buf(base, 0, n, 0, tbase);
+}
+
+fn sort_str_heap(base: u64, n: u64) {
+    mut tmp := []u64[0; n];
+    tbase := unsafe { (&mut tmp[0]).ptr().addr() };
+    sort_str_msd_large(base, 0, n, 0, tbase);
+}
+
+impl [string] {
+    pub fn sort(&mut self) {
+        n := self.len();
+        if n <= 1 {
+            return;
+        }
+        base := unsafe { (&mut self[0]).ptr().addr() };
+        if n <= 32 {
+            ins_str_raw(base, 0, n, 0);
+        } else if n <= 512 {
+            sort_str_buf512(base, n);
+        } else if n <= 4096 {
+            sort_str_buf4096(base, n);
+        } else {
+            sort_str_heap(base, n);
+        }
     }
 }
