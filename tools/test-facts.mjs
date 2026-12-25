@@ -130,7 +130,7 @@ ok('the sibling states the header is 24 bytes at eight-byte alignment',
 // its two vectors are loop-stable, read once at the loop head, and checked there under
 // --verify-facts.
 ok('a fact-carrying element address is a getelementptr on the hoisted data pointer',
-  /= load ptr, ptr %t\d+, align 8/.test(f1ir) && /getelementptr i8, ptr %t\d+, i64 %t\d+\n%t\d+ = ptrtoint ptr/.test(f1ir));
+  /= load ptr, ptr %t\d+, align 8/.test(f1ir) && /getelementptr i(?:8|16|32|64), ptr %t\d+, i64 %t\d+\n%t\d+ = ptrtoint ptr/.test(f1ir));
 ok('the header loads are `align 8`', /load i64, ptr %t\d+, align 8/.test(f1ir));
 // A vector may still grow, so the lowering claims nothing about its header being invariant: the
 // hoist is the two loads it emits itself, not a promise to LLVM.
@@ -159,7 +159,7 @@ const stableRun = run([stable.exe]);
 ok('slice loops print the reference values', stableRun.stdout === stableWant, JSON.stringify(stableRun.stdout));
 const stableIr = readFileSync(stable.ll, 'utf8');
 ok('a slice element address is a getelementptr on the hoisted data pointer',
-  /= load ptr, ptr %t\d+, align 8/.test(stableIr) && /getelementptr i8, ptr %t\d+, i64 %t\d+/.test(stableIr));
+  /= load ptr, ptr %t\d+, align 8/.test(stableIr) && /getelementptr i(?:8|16|32|64), ptr %t\d+, i64 %t\d+/.test(stableIr));
 const stableChecked = build('seq-stable-verify', 'seq_stable.grl', { backend: 'llvm', verifyFacts: true });
 const stableCheckedRun = run([stableChecked.exe]);
 ok('slice facts hold under --verify-facts', stableCheckedRun.status === 0 && stableCheckedRun.stdout === stableWant,

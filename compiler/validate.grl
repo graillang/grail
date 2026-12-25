@@ -2932,6 +2932,101 @@ fn binding(t: &[lexer::Token], src: &[u8], braces: &[u64], s0: u64, pos: u64, fa
     mut rlo := e;
     mut rhi := end;
     strip(&t, &braces, &mut rlo, &mut rhi);
+    // `x := if cond { e1 } else { e2 }` where cond/e1/e2 are pure and both arms share an upper bound `y`.
+    if is_word(&t, &src, rlo, "if") {
+        mut b1 := rlo + 1;
+        mut dep: i64 = 0;
+        while (b1 < rhi) && !((dep == 0) && (kind(&t, b1) == 123)) {
+            kb := kind(&t, b1);
+            if (kb == 40) || (kb == 91) || (kb == 123) { dep += 1; }
+            else if (kb == 41) || (kb == 93) || (kb == 125) { dep -= 1; }
+            b1 += 1;
+        }
+        if (b1 > rlo + 1) && (b1 < rhi) && (b1 < braces.len()) && (braces[b1] != 0) {
+            b1e := braces[b1];
+            if (b1e + 1 < rhi) && is_word(&t, &src, b1e, "else") && (kind(&t, b1e + 1) == 123) {
+                b2 := b1e + 1;
+                if (b2 < braces.len()) && (braces[b2] == rhi) && (b1 + 1 < b1e - 1) && (b2 + 1 < rhi - 1) {
+                    // Reject any mutation, call (other than `.len()`), or nested block/statement.
+                    mut pure_ok := true;
+                    for tk in (rlo + 1)..b1 {
+                        kt := kind(&t, tk);
+                        if (kt == 59) || (kt == 123) || (kt == 125) || (kt == 61)
+                            || ((kt >= 261) && (kt <= 268))
+                            || ((kt == 38) && is_word(&t, &src, tk + 1, "mut")) {
+                            pure_ok = false; break;
+                        }
+                        if (kt == 40) && (tk > rlo + 1) && (kind(&t, tk - 1) == 1) {
+                            is_len := (tk >= 3) && (kind(&t, tk - 2) == 46) && is_word(&t, &src, tk - 1, "len") && (tk + 1 < b1) && (kind(&t, tk + 1) == 41);
+                            if !is_len { pure_ok = false; break; }
+                        }
+                    }
+                    if pure_ok {
+                        for tk in (b1 + 1)..(b1e - 1) {
+                            kt := kind(&t, tk);
+                            if (kt == 59) || (kt == 123) || (kt == 125) || (kt == 61) || ((kt >= 261) && (kt <= 268)) || ((kt == 40) && (tk > b1 + 1) && (kind(&t, tk - 1) == 1)) {
+                                pure_ok = false; break;
+                            }
+                        }
+                    }
+                    if pure_ok {
+                        for tk in (b2 + 1)..(rhi - 1) {
+                            kt := kind(&t, tk);
+                            if (kt == 59) || (kt == 123) || (kt == 125) || (kt == 61) || ((kt >= 261) && (kt <= 268)) || ((kt == 40) && (tk > b2 + 1) && (kind(&t, tk - 1) == 1)) {
+                                pure_ok = false; break;
+                            }
+                        }
+                    }
+                    if pure_ok {
+                        mut n1 := []u8();
+                        mut o1: i64 = 0;
+                        mut s1 := []Fact();
+                        mut n2 := []u8();
+                        mut o2: i64 = 0;
+                        mut s2 := []Fact();
+                        if form(&t, &src, &braces, b1 + 1, b1e - 1, &mut n1, &mut o1, &mut s1, end)
+                            && form(&t, &src, &braces, b2 + 1, rhi - 1, &mut n2, &mut o2, &mut s2, end)
+                            && (o1 >= 0) && (o2 >= 0)
+                            && !same(n1, name) && !same(n2, name)
+                            && ((n1.len() == 0) || (!is_signed_name(&t, &src, &braces, end, n1) && !is_float_name(&t, &src, end, n1)))
+                            && ((n2.len() == 0) || (!is_signed_name(&t, &src, &braces, end, n2) && !is_float_name(&t, &src, end, n2))) {
+                            mut tf := []Fact();
+                            mut ef := []Fact();
+                            for fi in facts.len() {
+                                tf.push(Fact { x: facts[fi].x.clone(), y: facts[fi].y.clone(), c: facts[fi].c, from: facts[fi].from, whole_lo: facts[fi].whole_lo, whole_hi: facts[fi].whole_hi });
+                                ef.push(Fact { x: facts[fi].x.clone(), y: facts[fi].y.clone(), c: facts[fi].c, from: facts[fi].from, whole_lo: facts[fi].whole_lo, whole_hi: facts[fi].whole_hi });
+                            }
+                            condition(&t, &src, &braces, rlo + 1, b1, false, &mut tf, end);
+                            condition(&t, &src, &braces, rlo + 1, b1, true, &mut ef, end);
+                            mut cands := [][]u8();
+                            for fi in tf.len() {
+                                cy := tf[fi].y.clone();
+                                if (cy.len() != 0) && (cy[0] != 37) && (cy[0] != 33) && (cy[0] != 94) && (cy[0] != 63)
+                                    && !same(cy, name) && !is_signed_name(&t, &src, &braces, end, cy) && !is_float_name(&t, &src, end, cy) {
+                                    mut seen := false;
+                                    for ci in cands.len() { if same(cands[ci], cy) { seen = true; break; } }
+                                    if !seen && (cands.len() < 24) { cands.push(cy); }
+                                }
+                            }
+                            mut added := false;
+                            for ci in cands.len() {
+                                y := cands[ci].clone();
+                                u1 := add(bound(&tf, n1, y), o1);
+                                u2 := add(bound(&ef, n2, y), o2);
+                                mut um := u1;
+                                if u2 > um { um = u2; }
+                                if um <= 0 {
+                                    facts.push(Fact { x: name.clone(), y: y.clone(), c: um, from: end, whole_lo: 0, whole_hi: 0 });
+                                    added = true;
+                                }
+                            }
+                            if added { return true; }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // `x := a & m` -> `x <= m`, `x <= a`
     b_and := vd_find_top_op(&t, rlo, rhi, 38);
     if b_and != 0 {

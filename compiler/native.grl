@@ -22321,6 +22321,103 @@ fn pv_bind_bounds(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
     }
     mut facts := []Atom();
     pv_ir_read(&mut c, &mut facts);
+    // `x := if cond { e1 } else { e2 }` where cond/e1/e2 are pure and both arms share an upper bound `y`.
+    if is_at(&mut c, lo, "if") {
+        mut b1 := lo + 1;
+        mut dep: i64 = 0;
+        while (b1 < hi) && !((dep == 0) && (kind_at(&mut c, b1) == 123)) {
+            kb := kind_at(&mut c, b1);
+            if (kb == 40) || (kb == 91) || (kb == 123) { dep += 1; }
+            else if (kb == 41) || (kb == 93) || (kb == 125) { dep -= 1; }
+            b1 += 1;
+        }
+        if (b1 > lo + 1) && (b1 < hi) {
+            b1e := block_end(&mut c, b1);
+            if (b1e + 2 < hi) && is_at(&mut c, b1e + 1, "else") && (kind_at(&mut c, b1e + 2) == 123) {
+                b2 := b1e + 2;
+                b2e := block_end(&mut c, b2);
+                if (b2e + 1 == hi) && (b1 + 1 < b1e) && (b2 + 1 < b2e) {
+                    mut pure_ok := !pv_span_mutates(&mut c, lo + 1, b1) && !pv_span_calls(&mut c, lo + 1, b1)
+                        && !pv_span_mutates(&mut c, b1 + 1, b1e) && !pv_span_calls(&mut c, b1 + 1, b1e)
+                        && !pv_span_mutates(&mut c, b2 + 1, b2e) && !pv_span_calls(&mut c, b2 + 1, b2e);
+                    if pure_ok {
+                        for tk in (b1 + 1)..b1e {
+                            k1 := kind_at(&mut c, tk);
+                            if (k1 == 59) || (k1 == 123) || (k1 == 125) { pure_ok = false; break; }
+                        }
+                    }
+                    if pure_ok {
+                        for tk in (b2 + 1)..b2e {
+                            k2 := kind_at(&mut c, tk);
+                            if (k2 == 59) || (k2 == 123) || (k2 == 125) { pure_ok = false; break; }
+                        }
+                    }
+                    if pure_ok {
+                        mut o1: i64 = 0;
+                        mut o2: i64 = 0;
+                        n1 := pv_span_term_off(&mut c, b1 + 1, b1e, &mut o1);
+                        n2 := pv_span_term_off(&mut c, b2 + 1, b2e, &mut o2);
+                        if (n1.len() != 0) && (n2.len() != 0) && (o1 >= 0) && (o2 >= 0)
+                            && !same(n1, name) && !same(n2, name)
+                            && (pv_unsigned_term(&mut c, n1) || pv_digits(n1))
+                            && (pv_unsigned_term(&mut c, n2) || pv_digits(n2)) {
+                            mut tf := []Atom();
+                            mut ef := []Atom();
+                            for fi in facts.len() {
+                                tf.push(Atom { rel: facts[fi].rel, a: facts[fi].a.clone(), b: facts[fi].b.clone(), k: facts[fi].k, ao: facts[fi].ao, bo: facts[fi].bo });
+                                ef.push(Atom { rel: facts[fi].rel, a: facts[fi].a.clone(), b: facts[fi].b.clone(), k: facts[fi].k, ao: facts[fi].ao, bo: facts[fi].bo });
+                            }
+                            mut raws := []Atom();
+                            pv_atoms_partial(&mut c, lo + 1, b1, &mut raws);
+                            for ri in raws.len() {
+                                mut settled := []Atom();
+                                if pv_settle(&mut c, &facts, &raws[ri], &mut settled) {
+                                    for si in settled.len() {
+                                        sa := settled[si].a.clone();
+                                        sb := settled[si].b.clone();
+                                        pv_add(&mut tf, settled[si].rel, sa, sb, settled[si].k);
+                                    }
+                                }
+                            }
+                            mut nraws := []Atom();
+                            if pv_parse_negated(&mut c, lo + 1, b1, &mut nraws) {
+                                for ri in nraws.len() {
+                                    mut settled := []Atom();
+                                    if pv_settle(&mut c, &facts, &nraws[ri], &mut settled) {
+                                        for si in settled.len() {
+                                            sa := settled[si].a.clone();
+                                            sb := settled[si].b.clone();
+                                            pv_add(&mut ef, settled[si].rel, sa, sb, settled[si].k);
+                                        }
+                                    }
+                                }
+                            }
+                            mut cands := [][]u8();
+                            for fi in tf.len() {
+                                if tf[fi].rel <= 2 {
+                                    cb := tf[fi].b.clone();
+                                    if (cb.len() != 0) && !same(cb, name) && !pv_float_term(&mut c, cb) && pv_unsigned_term(&mut c, cb) {
+                                        mut seen := false;
+                                        for ci in cands.len() { if same(cands[ci], cb) { seen = true; break; } }
+                                        if !seen && (cands.len() < 24) { cands.push(cb); }
+                                    }
+                                }
+                            }
+                            for ci in cands.len() {
+                                y := cands[ci].clone();
+                                if pv_implies_c(&mut c, &tf, 0, n1, y, 0 - o1) && pv_implies_c(&mut c, &ef, 0, n2, y, 0 - o2) {
+                                    pv_add(&mut c.pv_facts, 0, name, y, 0);
+                                } else if pv_implies_c(&mut c, &tf, 1, n1, y, 0 - o1) && pv_implies_c(&mut c, &ef, 1, n2, y, 0 - o2) {
+                                    pv_add(&mut c.pv_facts, 1, name, y, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     and_at := pv_find_top_op(&mut c, lo, hi, 38);
     if and_at != 0 {
         rt := pv_span_term(&mut c, and_at + 1, hi);

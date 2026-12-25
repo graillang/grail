@@ -4044,12 +4044,10 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
             begin_block(&mut l, done);
             d := def(&mut l, "phi ptr [ {}, %{} ], [ {}, %{} ]", &[][]u8[d0, fast, nd, slow]);
             if pwidth == 8 {
-                off := def(&mut l, "mul i64 {}, 8", &[][]u8[copy(n)]);
-                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+                ep := emit_elem_gep(&mut l, d, n, 8, false);
                 emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[v, ep]);
             } else if pwidth == 4 {
-                off := def(&mut l, "mul i64 {}, 4", &[][]u8[copy(n)]);
-                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+                ep := emit_elem_gep(&mut l, d, n, 4, false);
                 v32 := def(&mut l, "trunc i64 {} to i32", &[][]u8[v]);
                 emit(&mut l, "store i32 {}, ptr {}, align 4, !tbaa !3", &[][]u8[v32, ep]);
             } else {
@@ -4068,12 +4066,10 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
             begin_block(&mut l, fast);
             d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
             if pwidth == 8 {
-                off := def(&mut l, "mul i64 {}, 8", &[][]u8[copy(n)]);
-                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+                ep := emit_elem_gep(&mut l, d, n, 8, false);
                 emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[copy(v), ep]);
             } else if pwidth == 4 {
-                off := def(&mut l, "mul i64 {}, 4", &[][]u8[copy(n)]);
-                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+                ep := emit_elem_gep(&mut l, d, n, 4, false);
                 v32 := def(&mut l, "trunc i64 {} to i32", &[][]u8[copy(v)]);
                 emit(&mut l, "store i32 {}, ptr {}, align 4, !tbaa !3", &[][]u8[v32, ep]);
             } else {
@@ -4674,15 +4670,7 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
             begin_block(&mut l, good);
             last := def(&mut l, "sub i64 {}, 1", &[][]u8[copy(n)]);
             d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
-            mut ep := []u8();
-            if pwidth == 1 {
-                ep = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(last)]);
-            } else {
-                mut ws := copy("8");
-                if pwidth == 4 { ws = copy("4"); } else if pwidth == 2 { ws = copy("2"); }
-                off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(last), ws]);
-                ep = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-            }
+            ep := emit_elem_gep(&mut l, d, last, pwidth, false);
             mut v := []u8();
             if pwidth == 8 {
                 v = def(&mut l, "load i64, ptr {}, align 8, !tbaa !3", &[][]u8[ep]);
@@ -4720,15 +4708,7 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         begin_block(&mut l, good);
         last := def(&mut l, "sub i64 {}, 1", &[][]u8[copy(n)]);
         d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
-        mut ep := []u8();
-        if pwidth == 1 {
-            ep = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(last)]);
-        } else {
-            mut ws := copy("8");
-            if pwidth == 4 { ws = copy("4"); } else if pwidth == 2 { ws = copy("2"); }
-            off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(last), ws]);
-            ep = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-        }
+        ep := emit_elem_gep(&mut l, d, last, pwidth, false);
         mut v := []u8();
         if pwidth == 8 {
             v = def(&mut l, "load i64, ptr {}, align 8, !tbaa !3", &[][]u8[ep]);
@@ -4864,15 +4844,18 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
     } else {
         d = def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
     }
-    mut off := []u8();
+    mut p := []u8();
     if dynamic_w {
-        off = def(&mut l, "mul i64 {}, {}", &[][]u8[copy(i), dynw]);
-    } else if width == 1 {
-        off = copy(i);
+        cw := const_sized_width(dynw);
+        if cw != 0 {
+            p = emit_elem_gep(&mut l, d, i, cw, false);
+        } else {
+            off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(i), dynw]);
+            p = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+        }
     } else {
-        off = def(&mut l, "mul i64 {}, {}", &[][]u8[copy(i), copy_width(width)]);
+        p = emit_elem_gep(&mut l, d, i, width, false);
     }
-    p := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
     if value != 0 {
         ty := width_type(value);
         v := def(&mut l, "load {}, ptr {}, align 1, !tbaa !3", &[][]u8[copy(ty), p]);
@@ -4999,6 +4982,26 @@ fn verify_current(l: &mut L, k: u64) {
     verify_or_abort(&mut l, same);
     return;
 }
+fn emit_elem_gep(l: &mut L, base: &[u8], idx: &[u8], width: u64, is_inbounds: bool) -> []u8 {
+    mut ib := copy("");
+    if is_inbounds {
+        ib = copy("inbounds ");
+    }
+    if width == 8 {
+        return def(&mut l, "getelementptr {}i64, ptr {}, i64 {}", &[][]u8[ib, copy(base), copy(idx)]);
+    }
+    if width == 4 {
+        return def(&mut l, "getelementptr {}i32, ptr {}, i64 {}", &[][]u8[ib, copy(base), copy(idx)]);
+    }
+    if width == 2 {
+        return def(&mut l, "getelementptr {}i16, ptr {}, i64 {}", &[][]u8[ib, copy(base), copy(idx)]);
+    }
+    if width == 1 {
+        return def(&mut l, "getelementptr {}i8, ptr {}, i64 {}", &[][]u8[ib, copy(base), copy(idx)]);
+    }
+    off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(idx), copy_width(width)]);
+    return def(&mut l, "getelementptr {}i8, ptr {}, i64 {}", &[][]u8[ib, copy(base), off]);
+}
 fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
     i := get_reg(&mut l, "rsi");
     if l.verify != 0 {
@@ -5016,8 +5019,8 @@ fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
         emit(&mut l, "unreachable", &[][]u8());
         begin_block(&mut l, good);
     }
-    off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(i), copy_width(width)]);
-    p := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(l.edptr[k][..]), off]);
+    base := copy(l.edptr[k][..]);
+    p := emit_elem_gep(&mut l, base, i, width, false);
     r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(p)]);
     set_add(&mut l.evals, r);
     set_reg(&mut l, "rax", r);
@@ -5048,8 +5051,14 @@ fn array_element(l: &mut L, target: &[u8]) {
         begin_block(&mut l, good);
     }
     p := arg_ptr(&mut l, 0);
-    off := def(&mut l, "mul i64 {}, {}", &[][]u8[i, w]);
-    e := def(&mut l, "getelementptr inbounds i8, ptr {}, i64 {}", &[][]u8[p, off]);
+    cw := const_sized_width(w);
+    mut e := []u8();
+    if cw != 0 {
+        e = emit_elem_gep(&mut l, p, i, cw, true);
+    } else {
+        off := def(&mut l, "mul i64 {}, {}", &[][]u8[i, w]);
+        e = def(&mut l, "getelementptr inbounds i8, ptr {}, i64 {}", &[][]u8[p, off]);
+    }
     r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(e)]);
     set_reg(&mut l, "rax", r);
     prov_set(&mut l, "rax", e, 0);
