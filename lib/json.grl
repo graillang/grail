@@ -1065,7 +1065,16 @@ fn parse_array(text: &[u8], cur: &mut Cursor) -> Value {
         arr_start := cur.pos;
         mut items := []Value::with_capacity(4);
         loop {
-            item := parse_value(text, cur);
+            mut ap := cur.pos;
+            if (ap < n) && (from_exposed<u8>(data.wrap_add(ap)).read() <= 32) {
+                skip_ws(text, cur);
+                ap = cur.pos;
+            }
+            item := if (ap < n) && (from_exposed<u8>(data.wrap_add(ap)).read() == b'{') {
+                parse_object(text, cur)
+            } else {
+                parse_value(text, cur)
+            };
             if cur.err_kind != ERR_NONE {
                 return Value::Null;
             }
@@ -1155,27 +1164,99 @@ fn parse_object(text: &[u8], cur: &mut Cursor) -> Value {
             if (p >= n) || (from_exposed<u8>(data.wrap_add(p)).read() != b'"') {
                 return fail_wrong(text, cur, p);
             }
-            key := parse_string(text, cur);
-            if cur.err_kind != ERR_NONE {
-                return Value::Null;
+            kstart := p.wrap_add(1);
+            mut ki := kstart;
+            while ki < n {
+                kb := from_exposed<u8>(data.wrap_add(ki)).read();
+                if PLAIN_STR[kb.u64()] == 0 {
+                    break;
+                }
+                ki = ki.wrap_add(1);
             }
-            p = cur.pos;
+            mut bit: u64 = 0;
+            key := if (ki < n) && (from_exposed<u8>(data.wrap_add(ki)).read() == b'"') {
+                klen := ki.wrap_sub(kstart);
+                k0: u64 = if klen == 0 {
+                    0
+                } else {
+                    from_exposed<u8>(data.wrap_add(kstart)).read().u64()
+                };
+                bit = 1u64 << (klen.wrap_mul(31).wrap_add(k0) & 63);
+                p = ki.wrap_add(1);
+                text[kstart..ki].to_str_unchecked().to_string()
+            } else {
+                cur.pos = at;
+                ks := parse_string_slow(text, cur, kstart, ki);
+                if cur.err_kind != ERR_NONE {
+                    return Value::Null;
+                }
+                p = cur.pos;
+                kbs := ks.bytes();
+                klen := kbs.len();
+                k0: u64 = if klen == 0 {
+                    0
+                } else {
+                    from_exposed<u8>(kbs.data_addr()).read().u64()
+                };
+                bit = 1u64 << (klen.wrap_mul(31).wrap_add(k0) & 63);
+                ks
+            };
             if (p < n) && (from_exposed<u8>(data.wrap_add(p)).read() <= 32) {
+                cur.pos = p;
                 skip_ws(text, cur);
                 p = cur.pos;
             }
             if (p >= n) || (from_exposed<u8>(data.wrap_add(p)).read() != b':') {
                 return fail_wrong(text, cur, p);
             }
-            cur.pos = p.wrap_add(1);
-            value := parse_value(text, cur);
-            if cur.err_kind != ERR_NONE {
-                return Value::Null;
+            p = p.wrap_add(1);
+            if (p < n) && (from_exposed<u8>(data.wrap_add(p)).read() <= 32) {
+                cur.pos = p;
+                skip_ws(text, cur);
+                p = cur.pos;
             }
-            kb := key.bytes();
-            klen := kb.len();
-            k0: u64 = if klen == 0 { 0 } else { from_exposed<u8>(kb.data_addr()).read().u64() };
-            bit := 1u64 << (klen.wrap_mul(31).wrap_add(k0) & 63);
+            if p >= n {
+                return fail_val(cur, ERR_UNEXPECTED_END, p);
+            }
+            vb := from_exposed<u8>(data.wrap_add(p)).read();
+            value := if vb == b'"' {
+                cur.pos = p;
+                sv := parse_string(text, cur);
+                if cur.err_kind != ERR_NONE {
+                    return Value::Null;
+                }
+                Value::Str(sv)
+            } else if (vb.wrap_sub(48) <= 9) || (vb == b'-') {
+                cur.pos = p;
+                nv := parse_number(text, cur);
+                if cur.err_kind != ERR_NONE {
+                    return Value::Null;
+                }
+                nv
+            } else if (vb == b't')
+                && (p.wrap_add(4) <= n)
+                && (from_exposed<u32>(data.wrap_add(p)).read_unaligned() == 0x65757274u32) {
+                cur.pos = p.wrap_add(4);
+                Value::Bool(true)
+            } else if (vb == b'f')
+                && (p.wrap_add(5) <= n)
+                && (from_exposed<u32>(data.wrap_add(p)).read_unaligned() == 0x736c6166u32)
+                && (from_exposed<u8>(data.wrap_add(p.wrap_add(4))).read() == b'e') {
+                cur.pos = p.wrap_add(5);
+                Value::Bool(false)
+            } else if (vb == b'n')
+                && (p.wrap_add(4) <= n)
+                && (from_exposed<u32>(data.wrap_add(p)).read_unaligned() == 0x6c6c756eu32) {
+                cur.pos = p.wrap_add(4);
+                Value::Null
+            } else {
+                cur.pos = p;
+                ov := parse_value(text, cur);
+                if cur.err_kind != ERR_NONE {
+                    return Value::Null;
+                }
+                ov
+            };
             if (key_sig & bit) != 0 {
                 if !insert_or_dup(&mut members, key, value, at, cur) {
                     return Value::Null;
@@ -1477,6 +1558,29 @@ fn parse_string(text: &[u8], cur: &mut Cursor) -> string {
     if i < n {
         unsafe {
             data := text.data_addr();
+            ones: u64 = 0x0101_0101_0101_0101;
+            highs: u64 = 0x8080_8080_8080_8080;
+            all: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+            while i.wrap_add(8) <= n {
+                w := from_exposed<u64>(data.wrap_add(i)).read_unaligned();
+                xq := w ^ 0x2222_2222_2222_2222;
+                xb := w ^ 0x5C5C_5C5C_5C5C_5C5C;
+                stop := (
+                    w.wrap_sub(0x2020_2020_2020_2020) | w | (xq.wrap_sub(ones) & (xq ^ all)) | (
+                        xb.wrap_sub(ones) & (xb ^ all)
+                    )
+                )
+                    & highs;
+                if stop != 0 {
+                    i = i.wrap_add(stop.trailing_zeros().u64() >> 3);
+                    if from_exposed<u8>(data.wrap_add(i)).read() == b'"' {
+                        cur.pos = i.wrap_add(1);
+                        return text[start..i].to_str_unchecked().to_string();
+                    }
+                    return parse_string_slow(text, cur, start, i);
+                }
+                i = i.wrap_add(8);
+            }
             while i < n {
                 b := from_exposed<u8>(data.wrap_add(i)).read();
                 if PLAIN_STR[b.u64()] == 0 {
@@ -1499,6 +1603,12 @@ fn fail_want_digit(text: &[u8], cur: &mut Cursor, i: u64) -> Value {
     }
     fail_val(cur, ERR_INVALID_NUMBER, i)
 }
+fn json_swar8_dec(d: u64) -> u64 {
+    t1 := d.wrap_mul(2561) >> 8;
+    t2 := (t1 & 0x00FF_00FF_00FF_00FF).wrap_mul(6553601) >> 16;
+    (t2 & 0x0000_FFFF_0000_FFFF).wrap_mul(42949672960001) >> 32
+}
+
 fn parse_number(text: &[u8], cur: &mut Cursor) -> Value {
     n := text.len();
     start := cur.pos;
@@ -1510,6 +1620,89 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> Value {
             i = i.wrap_add(1);
         }
         int_start := i;
+        if int_start.wrap_add(8) <= n {
+            w := from_exposed<u64>(data.wrap_add(int_start)).read_unaligned();
+            sub := w ^ 0x3030_3030_3030_3030;
+            nd := (sub | sub.wrap_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
+            d0 := (sub & 0xFF).wrap_u8();
+            if d0 > 9 {
+                return fail_val(cur, ERR_INVALID_NUMBER, int_start);
+            }
+            if nd != 0 {
+                k := nd.trailing_zeros().u64() >> 3;
+                if (d0 == 0) && (k > 1) {
+                    return fail_val(cur, ERR_INVALID_NUMBER, int_start.wrap_add(1));
+                }
+                next_b := ((w >> (k << 3)) & 0xFF).wrap_u8();
+                sh := (8u64.wrap_sub(k)) << 3;
+                magnitude := json_swar8_dec(sub << sh);
+                i = int_start.wrap_add(k);
+                if (next_b != b'.') && ((next_b | 32) != b'e') {
+                    cur.pos = i;
+                    if negative {
+                        if magnitude != 0 {
+                            return Value::Int(0i64.wrap_sub(magnitude.wrap_i64()));
+                        }
+                        return Value::Float(-0.0);
+                    }
+                    return Value::Int(magnitude.wrap_i64());
+                }
+                return parse_number_float(
+                    text,
+                    cur,
+                    start,
+                    int_start,
+                    i,
+                    negative,
+                    magnitude,
+                    next_b
+                );
+            }
+            // All 8 bytes are ASCII digits.
+            if d0 == 0 {
+                return fail_val(cur, ERR_INVALID_NUMBER, int_start.wrap_add(1));
+            }
+            mut magnitude := json_swar8_dec(sub);
+            i = int_start.wrap_add(8);
+            mut next_b: u8 = 0;
+            if i < n {
+                nb := from_exposed<u8>(data.wrap_add(i)).read();
+                if nb.wrap_sub(48) <= 9 {
+                    magnitude = magnitude.wrap_mul(10).wrap_add(nb.wrap_sub(48).u64());
+                    i = i.wrap_add(1);
+                    while i < n {
+                        d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
+                        if d > 9 {
+                            break;
+                        }
+                        magnitude = magnitude.wrap_mul(10).wrap_add(d.u64());
+                        i = i.wrap_add(1);
+                    }
+                    if i < n {
+                        next_b = from_exposed<u8>(data.wrap_add(i)).read();
+                    }
+                } else {
+                    next_b = nb;
+                }
+            }
+            if (next_b != b'.') && ((next_b | 32) != b'e') {
+                cur.pos = i;
+                if i.wrap_sub(int_start) <= 19 {
+                    if negative {
+                        if magnitude == 9223372036854775808 {
+                            return Value::Int(i64::MIN);
+                        }
+                        if (magnitude != 0) && (magnitude < 9223372036854775808) {
+                            return Value::Int(0i64.wrap_sub(magnitude.wrap_i64()));
+                        }
+                    } else if magnitude < 9223372036854775808 {
+                        return Value::Int(magnitude.wrap_i64());
+                    }
+                }
+                return parse_number_big_int(text, cur, start, int_start, i, negative);
+            }
+            return parse_number_float(text, cur, start, int_start, i, negative, magnitude, next_b);
+        }
         if i >= n {
             return fail_val(cur, ERR_UNEXPECTED_END, i);
         }
@@ -1523,41 +1716,14 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> Value {
             if (i < n) && (from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48) <= 9) {
                 return fail_val(cur, ERR_INVALID_NUMBER, i);
             }
-        } else if (i < n) && (from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48) <= 9) {
-            if int_start.wrap_add(8) <= n {
-                w := from_exposed<u64>(data.wrap_add(int_start)).read_unaligned();
-                sub := w.wrap_sub(0x3030_3030_3030_3030);
-                nd := (sub | sub.wrap_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
-                k := if nd == 0 { 8u64 } else { nd.trailing_zeros().u64() >> 3 };
-                sh := (8u64.wrap_sub(k)) << 3;
-                mut x := sub << (sh & 63);
-                x = (x & 0x00ff_00ff_00ff_00ff)
-                    .wrap_mul(10)
-                    .wrap_add((x >> 8) & 0x00ff_00ff_00ff_00ff);
-                x = (x & 0x0000_ffff_0000_ffff)
-                    .wrap_mul(100)
-                    .wrap_add((x >> 16) & 0x0000_ffff_0000_ffff);
-                magnitude = (x & 0xffff_ffff).wrap_mul(10000).wrap_add(x >> 32);
-                i = int_start.wrap_add(k);
-                if k == 8 {
-                    while i < n {
-                        d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
-                        if d > 9 {
-                            break;
-                        }
-                        magnitude = magnitude.wrap_mul(10).wrap_add(d.u64());
-                        i = i.wrap_add(1);
-                    }
+        } else {
+            while i < n {
+                d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
+                if d > 9 {
+                    break;
                 }
-            } else {
-                while i < n {
-                    d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
-                    if d > 9 {
-                        break;
-                    }
-                    magnitude = magnitude.wrap_mul(10).wrap_add(d.u64());
-                    i = i.wrap_add(1);
-                }
+                magnitude = magnitude.wrap_mul(10).wrap_add(d.u64());
+                i = i.wrap_add(1);
             }
         }
         int_end := i;
@@ -1565,22 +1731,15 @@ fn parse_number(text: &[u8], cur: &mut Cursor) -> Value {
         if i < n {
             next_b = from_exposed<u8>(data.wrap_add(i)).read();
         }
-        // Fast path for plain integers (the overwhelming majority of JSON numbers): single pass!
-        if (next_b != b'.') && (next_b != b'e') && (next_b != b'E') {
+        if (next_b != b'.') && ((next_b | 32) != b'e') {
             cur.pos = i;
-            if int_end.wrap_sub(int_start) <= 19 {
-                if negative {
-                    if magnitude == 9223372036854775808 {
-                        return Value::Int(i64::MIN);
-                    }
-                    if (magnitude != 0) && (magnitude < 9223372036854775808) {
-                        return Value::Int(0i64.wrap_sub(magnitude.wrap_i64()));
-                    }
-                } else if magnitude < 9223372036854775808 {
-                    return Value::Int(magnitude.wrap_i64());
+            if negative {
+                if magnitude != 0 {
+                    return Value::Int(0i64.wrap_sub(magnitude.wrap_i64()));
                 }
+                return Value::Float(-0.0);
             }
-            return parse_number_big_int(text, cur, start, int_start, int_end, negative);
+            return Value::Int(magnitude.wrap_i64());
         }
         return parse_number_float(
             text,
