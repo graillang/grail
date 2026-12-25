@@ -71,15 +71,16 @@ impl<a, K: hash::Hash + ops::Eq, V> VacantEntry<a, K, V> {
         capacity := m.slots.len();
         if (next + 1) * 2 > capacity {
             if capacity == 0 {
-                hashmap::rebuild(m, 8);
+                hashmap::rebuild(m, 16);
             } else {
                 hashmap::rebuild(m, capacity * 2);
             }
         }
-        m.codes.push(code);
+        tag := (code & hashmap::LOW).u32();
+        m.codes.push(tag);
         m.keys.push(k);
         m.values.push(value);
-        hashmap::place(&mut m.slots, ((code & hashmap::LOW) << 32) | (next + 1));
+        hashmap::place(&mut m.slots, (tag.u64() << 32) | (next + 1));
         &mut m.values[next]
     }
 }
@@ -150,7 +151,7 @@ impl<a, K: hash::Hash + ops::Eq, V: default::Default> MapEntry<a, K, V> {
     }
 }
 pub struct Map<K: hash::Hash + ops::Eq, V> {
-    codes: []u64,
+    codes: []u32,
     keys: []K,
     values: []V,
     slots: []u64,
@@ -161,7 +162,7 @@ pub struct Map<K: hash::Hash + ops::Eq, V> {
 const LOW: u64 = 0xFFFFFFFF;
 pub fn with_seed<K: hash::Hash + ops::Eq, V>(seed0: u64, seed1: u64) -> [K: V] {
     Map {
-        codes: []u64(),
+        codes: []u32(),
         keys: []K(),
         values: []V(),
         slots: []u64(),
@@ -223,16 +224,7 @@ impl<a> BorrowedKey<[]u8> for &a [u8] {
         hash::hash_from(self, base)
     }
     fn matches_key(&self, stored: &[[]u8]) -> bool {
-        s := self.*;
-        if stored[0].len() != s.len() {
-            return false;
-        }
-        for i in s.len() {
-            if stored[0][i] != s[i] {
-                return false;
-            }
-        }
-        true
+        stored[0][..] == self.*
     }
 }
 impl<a, b> BorrowedKey<&a [u8]> for &b [u8] {
@@ -240,17 +232,7 @@ impl<a, b> BorrowedKey<&a [u8]> for &b [u8] {
         hash::hash_from(self, base)
     }
     fn matches_key(&self, stored: &[&a [u8]]) -> bool {
-        a_s := stored[0];
-        b_s := self.*;
-        if a_s.len() != b_s.len() {
-            return false;
-        }
-        for i in a_s.len() {
-            if a_s[i] != b_s[i] {
-                return false;
-            }
-        }
-        true
+        stored[0] == self.*
     }
 }
 impl<a, T: hash::Hash + ops::Eq> BorrowedKey<[]T> for &a [T] {
@@ -288,17 +270,48 @@ impl<a, b, T: hash::Hash + ops::Eq> BorrowedKey<&a [T]> for &b [T] {
         true
     }
 }
-fn locate_key<K: hash::Hash + ops::Eq, V, Q: BorrowedKey<K>>(map: &[K: V], key: &Q, code: u64) -> u64 {
-    n := map.slots.len();
+// Entry index of key (whose hash is code), or `map.codes.len()` when absent.
+fn locate_key_idx<K: hash::Hash + ops::Eq, V, Q: BorrowedKey<K>>(map: &[K: V], key: &Q, code: u64) -> u64 {
+    slots := &map.slots[..];
+    n := slots.len();
+    miss := map.codes.len();
     if n == 0 {
-        return 0;
+        return miss;
     }
-    mask := n - 1;
+    mask := n.wrap_sub(1);
     tag := code & LOW;
     mut pos := tag & mask;
     mut dist: u64 = 0;
     loop {
-        w := map.slots[pos];
+        w := slots[pos];
+        if w == 0 {
+            return miss;
+        }
+        if (w >> 32) == tag {
+            idx := (w & LOW).wrap_sub(1);
+            if key.matches_key(&map.keys[idx..idx + 1]) {
+                return idx;
+            }
+        }
+        if (pos.wrap_sub(w >> 32) & mask) < dist {
+            return miss;
+        }
+        pos = pos.wrap_add(1) & mask;
+        dist = dist.wrap_add(1);
+    }
+}
+fn locate_key<K: hash::Hash + ops::Eq, V, Q: BorrowedKey<K>>(map: &[K: V], key: &Q, code: u64) -> u64 {
+    slots := &map.slots[..];
+    n := slots.len();
+    if n == 0 {
+        return 0;
+    }
+    mask := n.wrap_sub(1);
+    tag := code & LOW;
+    mut pos := tag & mask;
+    mut dist: u64 = 0;
+    loop {
+        w := slots[pos];
         if w == 0 {
             return n;
         }
@@ -311,30 +324,27 @@ fn locate_key<K: hash::Hash + ops::Eq, V, Q: BorrowedKey<K>>(map: &[K: V], key: 
         if (pos.wrap_sub(w >> 32) & mask) < dist {
             return n;
         }
-        pos = (pos + 1) & mask;
-        dist += 1;
+        pos = pos.wrap_add(1) & mask;
+        dist = dist.wrap_add(1);
     }
 }
 // The slot holding key (whose hash is code), or slots.len() when absent.
 fn locate<K: hash::Hash + ops::Eq, V>(map: &[K: V], key: &K, code: u64) -> u64 {
-    n := map.slots.len();
+    slots := &map.slots[..];
+    n := slots.len();
     if n == 0 {
         return 0;
     }
-    mask := n - 1;
+    mask := n.wrap_sub(1);
     tag := code & LOW;
     mut pos := tag & mask;
     mut dist: u64 = 0;
     loop {
-        w := map.slots[pos];
+        w := slots[pos];
         if w == 0 {
             return n;
         }
         if (w >> 32) == tag {
-            // The low word is the entry's index plus one, never 0 in an occupied slot; if it were,
-            // `wrap_sub` gives u64::MAX and the bounds check on `keys` fails, exactly where the
-            // checked subtraction would have. One check instead of two keeps `locate` small
-            // enough to inline into `get`, `insert`, `remove` and `contains` (release, -12%).
             if map.keys[(w & LOW).wrap_sub(1)] == key {
                 return pos;
             }
@@ -342,14 +352,15 @@ fn locate<K: hash::Hash + ops::Eq, V>(map: &[K: V], key: &K, code: u64) -> u64 {
         if (pos.wrap_sub(w >> 32) & mask) < dist {
             return n;
         }
-        pos = (pos + 1) & mask;
-        dist += 1;
+        pos = pos.wrap_add(1) & mask;
+        dist = dist.wrap_add(1);
     }
 }
 // Robin Hood placement of a word that is not in the table: it takes the slot of any resident
 // nearer its own home than the word is to its home, and that resident moves on.
-fn place(slots: &mut []u64, word: u64) {
-    mask := slots.len() - 1;
+fn place(slots_vec: &mut []u64, word: u64) {
+    slots := &mut slots_vec[..];
+    mask := slots.len().wrap_sub(1);
     mut w := word;
     mut pos := (w >> 32) & mask;
     mut dist: u64 = 0;
@@ -365,14 +376,43 @@ fn place(slots: &mut []u64, word: u64) {
             w = current;
             dist = theirs;
         }
-        pos = (pos + 1) & mask;
-        dist += 1;
+        pos = pos.wrap_add(1) & mask;
+        dist = dist.wrap_add(1);
     }
 }
 fn rebuild<K: hash::Hash + ops::Eq, V>(map: &mut [K: V], capacity: u64) {
+    max_entries := capacity >> 1;
+    have := map.codes.len();
+    if max_entries > have {
+        add := max_entries.wrap_sub(have);
+        map.codes.reserve(add);
+        map.keys.reserve(add);
+        map.values.reserve(add);
+    }
     map.slots = []u64[0; capacity];
-    for i in map.codes.len() {
-        place(&mut map.slots, ((map.codes[i] & LOW) << 32) | (i + 1));
+    slots := &mut map.slots[..];
+    codes := &map.codes[..];
+    mask := capacity.wrap_sub(1);
+    for i in codes.len() {
+        tag := codes[i].u64();
+        mut w := (tag << 32) | i.wrap_add(1);
+        mut pos := tag & mask;
+        mut dist: u64 = 0;
+        loop {
+            current := slots[pos];
+            if current == 0 {
+                slots[pos] = w;
+                break;
+            }
+            theirs := pos.wrap_sub(current >> 32) & mask;
+            if theirs < dist {
+                slots[pos] = w;
+                w = current;
+                dist = theirs;
+            }
+            pos = pos.wrap_add(1) & mask;
+            dist = dist.wrap_add(1);
+        }
     }
 }
 // Empty slot pos, pulling the run after it back one step until a slot that is already home or empty.
@@ -401,9 +441,9 @@ pub fn map_get_mut<a, b, K: hash::Hash + ops::Eq, V>(
     map.get_mut(key)
 }
 pub fn map_get_key<a, b, K: hash::Hash + ops::Eq, V, Q: BorrowedKey<K>>(map: &a [K: V], key: &b Q) -> (&a V)? {
-    pos := locate_key(map, key, key.hash_key(&map.base));
-    if pos < map.slots.len() {
-        return Some(&map.values[(map.slots[pos] & LOW) - 1]);
+    idx := locate_key_idx(map, key, key.hash_key(&map.base));
+    if idx < map.values.len() {
+        return Some(&map.values[idx]);
     }
     None
 }
@@ -412,9 +452,9 @@ pub fn map_get_mut_key<a, b, K: hash::Hash + ops::Eq, V, Q: BorrowedKey<K>>(
     key: &b Q
 ) -> (&a mut V)? {
     h := key.hash_key(&map.base);
-    pos := locate_key(map, key, h);
-    if pos < map.slots.len() {
-        return Some(&mut map.values[(map.slots[pos] & LOW) - 1]);
+    idx := locate_key_idx(map, key, h);
+    if idx < map.values.len() {
+        return Some(&mut map.values[idx]);
     }
     None
 }
@@ -466,42 +506,83 @@ impl<K: hash::Hash + ops::Eq, V> Map<K, V> {
     }
     // The operations live here and the map_* functions call them: one call fewer on the hot path.
     pub fn contains<Q: BorrowedKey<K>>(&self, key: Q) -> bool {
-        hashmap::locate_key(&self, &key, key.hash_key(&self.base)) < self.slots.len()
+        hashmap::locate_key_idx(&self, &key, key.hash_key(&self.base)) < self.codes.len()
     }
     pub fn get<a, Q: BorrowedKey<K>>(&a self, key: Q) -> (&a V)? {
-        pos := hashmap::locate_key(&self, &key, key.hash_key(&self.base));
-        if pos < self.slots.len() {
-            return Some(&self.values[(self.slots[pos] & hashmap::LOW) - 1]);
+        idx := hashmap::locate_key_idx(&self, &key, key.hash_key(&self.base));
+        if idx < self.values.len() {
+            return Some(&self.values[idx]);
         }
         None
     }
     pub fn get_mut<a, Q: BorrowedKey<K>>(&a mut self, key: Q) -> (&a mut V)? {
-        pos := hashmap::locate_key(&self, &key, key.hash_key(&self.base));
-        if pos < self.slots.len() {
-            return Some(&mut self.values[(self.slots[pos] & hashmap::LOW) - 1]);
+        idx := hashmap::locate_key_idx(&self, &key, key.hash_key(&self.base));
+        if idx < self.values.len() {
+            return Some(&mut self.values[idx]);
         }
         None
     }
     pub fn insert(&mut self, key: K, value: V) -> V? {
         code := hash::hash_from(&key, &self.base);
-        pos := hashmap::locate(&self, &key, code);
-        if pos < self.slots.len() {
-            old := mem::replace(&mut self.values[(self.slots[pos] & hashmap::LOW) - 1], value);
-            return Some(old);
-        }
+        tag := code & hashmap::LOW;
         next := self.codes.len();
-        capacity := self.slots.len();
-        if (next + 1) * 2 > capacity {
-            if capacity == 0 {
-                hashmap::rebuild(self, 8);
-            } else {
-                hashmap::rebuild(self, capacity * 2);
+        word := (tag << 32) | next.wrap_add(1);
+        n := self.slots.len();
+        if n != 0 {
+            mask := n.wrap_sub(1);
+            mut pos := tag & mask;
+            mut dist: u64 = 0;
+            slots := &mut self.slots[..];
+            loop {
+                w := slots[pos];
+                if w == 0 {
+                    break;
+                }
+                if (w >> 32) == tag {
+                    idx := (w & hashmap::LOW).wrap_sub(1);
+                    if self.keys[idx] == key {
+                        old := mem::replace(&mut self.values[idx], value);
+                        return Some(old);
+                    }
+                }
+                if (pos.wrap_sub(w >> 32) & mask) < dist {
+                    break;
+                }
+                pos = pos.wrap_add(1) & mask;
+                dist = dist.wrap_add(1);
+            }
+            if (next.wrap_add(1) << 1) <= n {
+                mut w := word;
+                loop {
+                    current := slots[pos];
+                    if current == 0 {
+                        slots[pos] = w;
+                        break;
+                    }
+                    theirs := pos.wrap_sub(current >> 32) & mask;
+                    if theirs < dist {
+                        slots[pos] = w;
+                        w = current;
+                        dist = theirs;
+                    }
+                    pos = pos.wrap_add(1) & mask;
+                    dist = dist.wrap_add(1);
+                }
+                self.codes.push(tag.u32());
+                self.keys.push(key);
+                self.values.push(value);
+                return None;
             }
         }
-        self.codes.push(code);
+        if n == 0 {
+            hashmap::rebuild(self, 16);
+        } else {
+            hashmap::rebuild(self, n << 1);
+        }
+        self.codes.push(tag.u32());
         self.keys.push(key);
         self.values.push(value);
-        hashmap::place(&mut self.slots, ((code & hashmap::LOW) << 32) | (next + 1));
+        hashmap::place(&mut self.slots, word);
         None
     }
     pub fn remove<Q: BorrowedKey<K>>(&mut self, key: Q) -> V? {
@@ -520,7 +601,7 @@ impl<K: hash::Hash + ops::Eq, V> Map<K, V> {
         }
         // The last entry moves into the hole: its slot now names index.
         mask := self.slots.len() - 1;
-        mut at := code & mask;
+        mut at := code.u64() & mask;
         while (self.slots[at] & hashmap::LOW) != last + 1 {
             at = (at + 1) & mask;
         }
