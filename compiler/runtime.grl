@@ -2378,7 +2378,10 @@ fn rt_free_slab_st(p: u64) -> u64 {
     live := state.wrap_add(24);
     raw_store(live, raw_load(live).wrap_sub(1));
     flags := raw_load(slab.wrap_add(96));
-    if ((flags & 2) == 0) & ((used == 0) | ((flags & 1) == 0)) {
+    if (used != 0) && ((flags & 1) != 0) {
+        return 0;
+    }
+    if (flags & 2) == 0 {
         return rt_slab_state_change_st(slab, used);
     }
     return 0;
@@ -12347,71 +12350,73 @@ fn rt_fmt_raw(acc: u64, p: u64, n: u64) -> u64 {
 }
 // The decimal digits of v, written straight onto the end of acc: one reservation, no buffer, the
 // length found by binary reduction and 8 / 4 digits written at a time by SWAR parallel halving.
+// Pack 4 zero-padded ASCII decimal digits of `v` (`0 <= v < 10_000`) into low 32 bits (LE).
+fn rt_swar_pack4(v: u64) -> u64 {
+    c := v.wrap_mul(5243) >> 19;
+    p := (v << 16).wrap_sub(c.wrap_mul(6553599));
+    t := (p.wrap_mul(103) >> 10) & 983055;
+    return (p << 8).wrap_sub(t.wrap_mul(2559)).wrap_add(808464432);
+}
+// Pack 8 zero-padded ASCII decimal digits of `v` (`0 <= v < 100_000_000`) into a u64 (LE).
+fn rt_swar_pack8(v: u64) -> u64 {
+    hi := v / 10000;
+    lo := v.wrap_sub(hi.wrap_mul(10000));
+    q := hi | (lo << 32);
+    c := (q.wrap_mul(5243) >> 19) & 545460846719;
+    p := (q << 16).wrap_sub(c.wrap_mul(6553599));
+    t := (p.wrap_mul(103) >> 10) & 4222189076152335;
+    return (p << 8).wrap_sub(t.wrap_mul(2559)).wrap_add(3472328296227680304);
+}
+// Count leading zero bytes (0..7) in a non-zero u64 without branches.
+fn rt_skip_zero_bytes8(nz: u64) -> u64 {
+    s4 := ((nz & 4294967295) == 0) << 2;
+    x1 := nz >> (s4 << 3);
+    s2 := ((x1 & 65535) == 0) << 1;
+    x2 := x1 >> (s2 << 3);
+    s1 := (x2 & 255) == 0;
+    return s4 | s2 | s1;
+}
+// Single-pass branchless SWAR u64 decimal formatter (zero digit-count loop, zero per-digit branch).
 fn rt_fmt_num(acc: u64, v: u64) -> u64 {
-    mut n: u64 = 1;
-    mut q := v;
-    if 99999999 < q {
-        n = n.wrap_add(8);
-        q = q / 100000000;
-    }
-    if 99999999 < q {
-        n = n.wrap_add(8);
-        q = q / 100000000;
-    }
-    if 9999 < q {
-        n = n.wrap_add(4);
-        q = q / 10000;
-    }
-    if 99 < q {
-        n = n.wrap_add(2);
-        q = q / 100;
-    }
-    if 9 < q {
-        n = n.wrap_add(1);
-    }
     have := raw_load(acc.wrap_add(8));
-    end := have.wrap_add(n);
-    if raw_load(acc.wrap_add(16)) < end {
-        rt_reserveb(acc, end);
+    need := have.wrap_add(20);
+    if raw_load(acc.wrap_add(16)) < need {
+        rt_reserveb(acc, need);
     }
-    mut at := raw_load(acc).wrap_add(end);
-    mut r := v;
-    mut rem := n;
-    while 7 < rem {
-        hi := r / 100000000;
-        x := r.wrap_sub(hi.wrap_mul(100000000));
-        a := x / 10000;
-        b := x.wrap_sub(a.wrap_mul(10000));
-        w := a | (b << 32);
-        c := (w.wrap_mul(10486) >> 20) & 545460846719;
-        y := c | (w.wrap_sub(c.wrap_mul(100)) << 16);
-        d := (y.wrap_mul(103) >> 10) & 4222189076152335;
-        z := d | (y.wrap_sub(d.wrap_mul(10)) << 8);
-        at = at.wrap_sub(8);
-        raw_store(at, z | 3472328296227680304);
-        rem = rem.wrap_sub(8);
-        r = hi;
+    dst := raw_load(acc).wrap_add(have);
+    if v < 100000000 {
+        w := rt_swar_pack8(v);
+        nz := (w ^ 3472328296227680304) | 72057594037927936;
+        skip := rt_skip_zero_bytes8(nz);
+        raw_store(dst, w >> (skip << 3));
+        raw_store(acc.wrap_add(8), have.wrap_add(8.wrap_sub(skip)));
+        return 0;
     }
-    if 3 < rem {
-        hi := r / 10000;
-        x := r.wrap_sub(hi.wrap_mul(10000));
-        c := x.wrap_mul(10486) >> 20;
-        y := c | (x.wrap_sub(c.wrap_mul(100)) << 16);
-        d := (y.wrap_mul(103) >> 10) & 983055;
-        z := d | (y.wrap_sub(d.wrap_mul(10)) << 8);
-        at = at.wrap_sub(4);
-        raw_store32(at, z | 808464432);
-        rem = rem.wrap_sub(4);
-        r = hi;
+    if v < 10000000000000000 {
+        hi := v / 100000000;
+        lo := v.wrap_sub(hi.wrap_mul(100000000));
+        wh := rt_swar_pack8(hi);
+        wl := rt_swar_pack8(lo);
+        skip := rt_skip_zero_bytes8(wh ^ 3472328296227680304);
+        hlen := 8.wrap_sub(skip);
+        raw_store(dst, wh >> (skip << 3));
+        raw_store(dst.wrap_add(hlen), wl);
+        raw_store(acc.wrap_add(8), have.wrap_add(hlen.wrap_add(8)));
+        return 0;
     }
-    while rem != 0 {
-        t := r / 10;
-        at = at.wrap_sub(1);
-        raw_putbyte(at, 48.wrap_add(r.wrap_sub(t.wrap_mul(10))));
-        r = t;
-        rem = rem.wrap_sub(1);
-    }
-    raw_store(acc.wrap_add(8), end);
+    q := v / 100000000;
+    lo := v.wrap_sub(q.wrap_mul(100000000));
+    hi4 := q / 100000000;
+    mid := q.wrap_sub(hi4.wrap_mul(100000000));
+    w0 := rt_swar_pack4(hi4);
+    w1 := rt_swar_pack8(mid);
+    w2 := rt_swar_pack8(lo);
+    skip := (hi4 < 1000) + (hi4 < 100) + (hi4 < 10);
+    hlen := 4.wrap_sub(skip);
+    raw_store32(dst, w0 >> (skip << 3));
+    raw_store(dst.wrap_add(hlen), w1);
+    raw_store(dst.wrap_add(hlen.wrap_add(8)), w2);
+    raw_store(acc.wrap_add(8), have.wrap_add(hlen.wrap_add(16)));
     return 0;
 }
 // `{:x}` / `{:X}` / `{:b}` / `{:o}`: v in `base` (16, 2 or 8). The low byte of `flags` is the value's
