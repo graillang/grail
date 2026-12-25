@@ -67,7 +67,7 @@ const loop = loops.find(body => wanted.every(w => body.some(i => w.test(i.text))
 check('tests/simd/inline_loop.grl', 'p', '177\n', [/^mulps/, /^addps/], 12);
 // Loads straight from a `[f32; 16]` struct field, the structs flat in a vector: the array is the
 // load's source, never copied (docs/design/fixed-arrays.md section 6).
-check('tests/simd/array_field_loop.grl', 'q', '629\n', [/^movups\s+0x30\(/, /^addps/], 40);
+check('tests/simd/array_field_loop.grl', 'q', '629\n', [/^movups\s+-?0x30\(/, /^addps/], 40);
 // Check the front end, not clang's ability to rediscover a bound. In verify mode all
 // last-lane failures must still be present in the unoptimised IR.
 for (const verifyFacts of [false, true]) {

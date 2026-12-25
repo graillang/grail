@@ -260,7 +260,7 @@ const PROOFS = {
   fnv: [
     ['bounds: len(data) == n from the fill loop (rt_atb)', r => r.fn === 'rt_atb'],
     ['overflow: the xorshift shifts and the hash multiply', (r, live) => r.kind === 'overflow' && /^f_main/.test(r.fn)],
-    ['other: u64(data[i]) (rt_int_cast)', r => r.fn === 'rt_int_cast'],
+    ['other: u64(data[i]) (rt_int_cast)', r => r.fn === 'rt_int_cast' || r.fn === 'rt_int_cast_fail'],
   ],
   sieve: [
     ['bounds: len(composite) == n + 1, loops bounded by n', (r, live) => (r.fn === 'rt_atb' || r.fn === 'rt_write') && live.has(r.fn)],

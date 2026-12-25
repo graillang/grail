@@ -551,6 +551,7 @@ struct L {
     // across the element stores of a loop.
     ebase: []u64,
     eptrs: Set,
+    hptrs: Set,
     // The SSA values that are element addresses, and the frame slots that hold one (by slot index,
     // valid within the current block): an address saved to a slot and read back is still one.
     evals: Set,
@@ -1128,7 +1129,7 @@ fn ensure_gcap(l: &mut L) {
 }
 // A load or store whose pointer is an element pointer (`eptrs`) gets the `element` TBAA tag.
 fn tag_element(l: &mut L, from: u64) {
-    if (l.eptrs.count == 0) || is_allocator_internal(l.fname) {
+    if ((l.eptrs.count == 0) && (l.hptrs.count == 0)) || is_allocator_internal(l.fname) {
         return;
     }
     line := l.body[from..l.body.len()];
@@ -1153,6 +1154,8 @@ fn tag_element(l: &mut L, from: u64) {
     }
     if set_has(&l.eptrs, line[at..e]) {
         l.body.append(", !tbaa !3");
+    } else if set_has(&l.hptrs, line[at..e]) {
+        l.body.append(", !tbaa !1");
     }
     return;
 }
@@ -2083,7 +2086,15 @@ fn address(l: &mut L, op: &[u8]) -> []u8 {
         if pk != 0 {
             ptr := l.pvptr[pk - 1].clone();
             poff := l.pvoff[pk - 1] + d;
+            bi := reg_index(base);
+            is_elem := (inner.len() == 1) && (poff >= 0) && (bi < l.ebase.len()) && (l.ebase[bi] != 0);
+            is_hdr := !is_elem && (inner.len() == 1) && ((poff == 0) || (poff == 8)) && (chain_kind(&l, bi + 1) == 1) && (chain_off(&l, bi + 1) == 0);
             if (inner.len() == 1) && (poff == 0) {
+                if is_elem {
+                    set_add(&mut l.eptrs, ptr);
+                } else if is_hdr {
+                    set_add(&mut l.hptrs, ptr);
+                }
                 return ptr;
             }
             mut off := copy("");
@@ -2098,7 +2109,13 @@ fn address(l: &mut L, op: &[u8]) -> []u8 {
                 scaled := def(&mut l, "mul i64 {}, {}", &[][]u8[index, scale]);
                 total = def(&mut l, "add i64 {}, {}", &[][]u8[scaled, total]);
             }
-            return def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[ptr, total]);
+            res := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[ptr, total]);
+            if is_elem {
+                set_add(&mut l.eptrs, res);
+            } else if is_hdr {
+                set_add(&mut l.hptrs, res);
+            }
+            return res;
         }
     }
     mut acc := []u8();
@@ -2122,18 +2139,24 @@ fn address(l: &mut L, op: &[u8]) -> []u8 {
     // vtable folds to the method (devirtualisation).
     if (d != 0) && (inner.len() < 2) && !eq(base, "rbp") {
         q := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[acc]);
-        return def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[q, dt]);
+        g := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[q, dt]);
+        if (d == 8) && (chain_kind(&l, reg_index(base) + 1) == 1) && (chain_off(&l, reg_index(base) + 1) == 0) {
+            set_add(&mut l.hptrs, g);
+        }
+        return g;
     }
     if d != 0 {
         acc = def(&mut l, "add i64 {}, {}", &[][]u8[acc, dt]);
     }
     p := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[acc]);
     // `(%reg)` with no index or offset, where reg holds an element address: the access is to
-    // element storage.
+    // element storage; where reg holds a verified F1 header pointer, offset 0 is the header `data` field.
     if (inner.len() == 1) && (d == 0) && !eq(base, "rbp") {
         bi := reg_index(base);
         if (bi < l.ebase.len()) && (l.ebase[bi] != 0) {
             set_add(&mut l.eptrs, p);
+        } else if (chain_kind(&l, bi + 1) == 1) && (chain_off(&l, bi + 1) == 0) {
+            set_add(&mut l.hptrs, p);
         }
     }
     return p;
@@ -2207,7 +2230,11 @@ fn rt_call_text(l: &mut L, name: &[u8], args: &[[]u8]) -> ([]u8, u64) {
     put(&mut text, name);
     put(&mut text, "\"(");
     put(&mut text, list);
-    put(&mut text, ")");
+    if never_returns(name) {
+        put(&mut text, ") #0");
+    } else {
+        put(&mut text, ")");
+    }
     return (text, res);
 }
 // The first result word, or empty if the caller must use its fallback.
@@ -3043,6 +3070,33 @@ fn header_slot_width(l: &L, k: u64) -> u64 {
 }
 // The slot an eight-byte frame operand addresses exactly, plus one, when that slot carries an
 // accepted F1 header fact; 0 otherwise.
+// If `op` is `(%reg)` where `%reg` has frame-slot provenance pointing at `%s.<k>` (offset 0)
+// and slot `k` carries an accepted F1 header fact, return `k + 1`; else 0.
+fn prov_header_slot(l: &L, op: &[u8]) -> u64 {
+    if (l.split == 0) || (l.hslots.len() == 0) || (op.len() < 4) || (op[0] != 40) || (op[op.len() - 1] != 41) || (op[1] != 37) {
+        return 0;
+    }
+    inner := sub(op, 2, op.len() - 1);
+    if has(inner, ",") || eq(inner, "rbp") {
+        return 0;
+    }
+    pk := prov_find(&l, reg_name(inner));
+    if (pk == 0) || (l.pvoff[pk - 1] != 0) {
+        return 0;
+    }
+    ptr := l.pvptr[pk - 1][..];
+    if !starts(ptr, "%s.") {
+        return 0;
+    }
+    k := parse_int(sub(ptr, 3, ptr.len()));
+    if (k.ok == 0) || (k.v < 0) {
+        return 0;
+    }
+    if header_slot_kind(&l, k.v.u64()) == 0 {
+        return 0;
+    }
+    return k.v.u64() + 1;
+}
 fn header_operand(l: &L, op: &[u8]) -> u64 {
     if (l.split == 0) || (l.hslots.len() == 0) || !ends(op, "(%rbp)") {
         return 0;
@@ -3426,7 +3480,7 @@ fn header_readonly(name: &[u8]) -> bool {
     if eq(name, "rt_slot") || eq(name, "rt_slotu") || eq(name, "rt_slot4") || eq(name, "rt_slot4u") {
         return true;
     }
-    if eq(name, "rt_slotb") || eq(name, "rt_slotbu") || eq(name, "rt_slotw") || eq(name, "rt_len") {
+    if eq(name, "rt_slotb") || eq(name, "rt_slotbu") || eq(name, "rt_slotw") || eq(name, "rt_slotwu") || eq(name, "rt_len") {
         return true;
     }
     if eq(name, "rt_slice") || eq(name, "rt_vslice") || eq(name, "rt_write") {
@@ -3871,7 +3925,8 @@ fn never_returns(target: &[u8]) -> bool {
     return eq(target, "rt_fail") || eq(target, "rt_trap") || eq(target, "rt_refine")
         || eq(target, "rt_task_fail") || eq(target, "rt_fail_text") || eq(target, "rt_report_die")
         || eq(target, "rt_abort_final") || eq(target, "rt_abort_park") || eq(target, "rt_hard_exit")
-        || eq(target, "rt_stack_overflow") || eq(target, "rt_stack_overflow_at");
+        || eq(target, "rt_stack_overflow") || eq(target, "rt_stack_overflow_at")
+        || eq(target, "rt_int_cast_fail");
 }
 // The accessors that return an element's address: `rt_slot` and `rt_slot4` check the index against
 // `len` first, the `u` forms were handed a proven index.
@@ -4492,6 +4547,10 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         checked = true;
         dynamic_w = true;
     }
+    if eq(target, "rt_slotwu") {
+        width = 1;
+        dynamic_w = true;
+    }
     if width == 0 {
         return false;
     }
@@ -4573,9 +4632,10 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         z := def(&mut l, "zext {} {} to i64", &[][]u8[ty, v]);
         set_reg(&mut l, "rax", z);
     } else {
-        r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[p]);
+        r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(p)]);
         set_add(&mut l.evals, r);
         set_reg(&mut l, "rax", r);
+        prov_set(&mut l, "rax", p, 0);
     }
     set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
     set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
@@ -4711,9 +4771,10 @@ fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
     }
     off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(i), copy_width(width)]);
     p := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(l.edptr[k][..]), off]);
-    r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[p]);
+    r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(p)]);
     set_add(&mut l.evals, r);
     set_reg(&mut l, "rax", r);
+    prov_set(&mut l, "rax", p, 0);
     set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
     set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
     clear_args(&mut l);
@@ -4743,8 +4804,9 @@ fn array_element(l: &mut L, target: &[u8]) {
     p := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[base]);
     off := def(&mut l, "mul i64 {}, {}", &[][]u8[i, w]);
     e := def(&mut l, "getelementptr inbounds i8, ptr {}, i64 {}", &[][]u8[p, off]);
-    r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[e]);
+    r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(e)]);
     set_reg(&mut l, "rax", r);
+    prov_set(&mut l, "rax", e, 0);
     set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
     set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
     clear_args(&mut l);
@@ -5550,7 +5612,11 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
     }
     put(&mut c, " @\"");
     put(&mut c, target);
-    put(&mut c, "\"({})");
+    if never_returns(target) {
+        put(&mut c, "\"({}) #0");
+    } else {
+        put(&mut c, "\"({})");
+    }
     pair := def(&mut l, c, &[][]u8[args]);
     if never_returns(target) {
         // A failed check reports and never comes back: it ends the process, or abandons this
@@ -6622,9 +6688,17 @@ fn instruction(l: &mut L, line: &[u8], facts: &Facts, unroll: bool = false) {
             bad(&mut l);
             return;
         }
-        sk := op_chain_kind(&l, o[0]);
-        ss := op_chain_slot(&l, o[0]);
-        so := op_chain_off(&l, o[0]);
+        mut sk := op_chain_kind(&l, o[0]);
+        mut ss := op_chain_slot(&l, o[0]);
+        mut so := op_chain_off(&l, o[0]);
+        if sk == 0 {
+            phk := prov_header_slot(&l, o[0]);
+            if phk != 0 {
+                sk = 1;
+                ss = phk - 1;
+                so = 0;
+            }
+        }
         v := value(&mut l, o[0], 64);
         hk := header_operand(&l, o[1]);
         srcr := reg_operand(o[0]);
@@ -8469,24 +8543,58 @@ fn address_slots(l: &mut L, instrs: &[[]u8]) {
     mut ymap := map_new(32);
     // Bitmask of argument registers (0..5) written or clobbered by a call before instruction `m`.
     mut written_args: u64 = 0;
+    // Intra-block frame-address tracking per 64-bit GP register (`leaq X(%rbp), %r` followed by
+    // descriptor init stores and then `movq %r, Y(%rbp)` keeps `X(%rbp)` in `reg_addr[ri]`).
+    mut reg_addr := [][]u8();
+    for _ in 16 {
+        reg_addr.push([]u8());
+    }
     for m in instrs.len() {
         line := instrs[m][..];
+        if (line.len() > 0) && (line[line.len() - 1] == 58) {
+            for r in 16 {
+                if reg_addr[r].len() != 0 {
+                    reg_addr[r] = []u8();
+                }
+            }
+            continue;
+        }
         mut sp := 0;
         while (sp < line.len()) && (line[sp] != 32) {
             sp += 1;
         }
         if starts(line, "call") {
             written_args = 63;
+            for r in 16 {
+                if reg_addr[r].len() != 0 {
+                    reg_addr[r] = []u8();
+                }
+            }
             if sp >= line.len() {
                 continue;
             }
         }
         if sp >= line.len() {
+            if eq(line, "cqto") || eq(line, "cdq") || eq(line, "ret") || eq(line, "retq") {
+                for r in 16 {
+                    if reg_addr[r].len() != 0 {
+                        reg_addr[r] = []u8();
+                    }
+                }
+            }
             continue;
         }
         op := sub(line, 0, sp);
         o := operands(sub(line, sp + 1, line.len()));
         if o.len() == 0 {
+            continue;
+        }
+        if starts(op, "j") {
+            for r in 16 {
+                if reg_addr[r].len() != 0 {
+                    reg_addr[r] = []u8();
+                }
+            }
             continue;
         }
         // The address of a slot taken: it may be written through the pointer.
@@ -8498,16 +8606,12 @@ fn address_slots(l: &mut L, instrs: &[[]u8]) {
         if has(last, "(%rbp)") {
             // A write to slot `last`: the address-store form, or anything else.
             mut x := []u8();
-            if eq(op, "movq") && (o.len() == 2) && (m > 0) && (o[0].len() > 1) && (o[0][0] == 37) {
-                prev := instrs[m - 1][..];
-                mut psp := 0;
-                while (psp < prev.len()) && (prev[psp] != 32) {
-                    psp += 1;
-                }
-                if (psp < prev.len()) && eq(sub(prev, 0, psp), "leaq") {
-                    po := operands(sub(prev, psp + 1, prev.len()));
-                    if (po.len() == 2) && eq(po[1], o[0]) && has(po[0], "(%rbp)") {
-                        x = po[0].clone();
+            if eq(op, "movq") && (o.len() == 2) && (o[0].len() > 1) && (o[0][0] == 37) {
+                sr := reg_operand(o[0]);
+                if sr.len() != 0 {
+                    sri := reg_index(sr);
+                    if (sri < 16) && (reg_addr[sri].len() != 0) {
+                        x = reg_addr[sri].clone();
                     }
                 }
             }
@@ -8536,7 +8640,52 @@ fn address_slots(l: &mut L, instrs: &[[]u8]) {
                 }
             }
         }
-        if (last.len() > 1) && (last[0] == 37) {
+        // Update per-register frame-address tracking.
+        if eq(op, "leaq") && (o.len() == 2) && has(o[0], "(%rbp)") {
+            dr := reg_operand(o[1]);
+            if dr.len() != 0 {
+                dri := reg_index(dr);
+                if dri < 16 {
+                    reg_addr[dri] = o[0].clone();
+                }
+            }
+        } else if eq(op, "movq") && (o.len() == 2) && (o[0].len() > 1) && (o[0][0] == 37) && (last.len() > 1) && (last[0] == 37) {
+            sr := reg_operand(o[0]);
+            dr := reg_operand(last);
+            if (sr.len() != 0) && (dr.len() != 0) {
+                sri := reg_index(sr);
+                dri := reg_index(dr);
+                if (sri < 16) && (dri < 16) {
+                    reg_addr[dri] = reg_addr[sri].clone();
+                }
+            }
+        } else if eq(op, "cmpq") || eq(op, "cmpl") || eq(op, "cmpw") || eq(op, "cmpb") || eq(op, "testq") || eq(op, "testl") || eq(op, "testb") || eq(op, "pushq") {
+            // Flag-setting / stack-pushing ops do not overwrite GP registers.
+        } else {
+            if (last.len() > 1) && (last[0] == 37) {
+                dn := reg_name(sub(last, 1, last.len()));
+                if dn.len() != 0 {
+                    dri := reg_index(dn);
+                    if dri < 16 {
+                        reg_addr[dri] = []u8();
+                    }
+                }
+            }
+            if starts(op, "xchg") || starts(op, "cmpxchg") || eq(op, "idivq") || eq(op, "divq") || ((eq(op, "imulq") || eq(op, "mulq")) && (o.len() == 1)) {
+                reg_addr[0] = []u8();
+                reg_addr[3] = []u8();
+                if (o.len() == 2) && (o[0].len() > 1) && (o[0][0] == 37) {
+                    sn := reg_name(sub(o[0], 1, o[0].len()));
+                    if sn.len() != 0 {
+                        sri := reg_index(sn);
+                        if sri < 16 {
+                            reg_addr[sri] = []u8();
+                        }
+                    }
+                }
+            }
+        }
+        if (last.len() > 1) && (last[0] == 37) && !eq(op, "cmpq") && !eq(op, "cmpl") && !eq(op, "cmpw") && !eq(op, "cmpb") && !eq(op, "testq") && !eq(op, "testl") && !eq(op, "testb") && !eq(op, "pushq") {
             dk := arg_index(reg_name(sub(last, 1, last.len())));
             if dk < 6 {
                 written_args = written_args | (1 << dk);
@@ -9772,6 +9921,7 @@ fn lower_function(l: &mut L, lines: &[[]u8], f: &Func, facts: &Facts) {
     l.body = []u8();
     l.ebase = []u64[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     l.eptrs = set_new(64);
+    l.hptrs = set_new(32);
     l.sitepath = []u8();
     l.fn_sitepath = []u8();
     l.fn_siteline = 0;
@@ -9799,6 +9949,8 @@ fn lower_function(l: &mut L, lines: &[[]u8], f: &Func, facts: &Facts) {
     l.hslots = []u64();
     l.hwhat = []u64();
     l.hwidth = []u64();
+    l.hslot_idx = []u64();
+    l.hesc_slots = []u64();
     l.eon = []u64();
     l.edata = [][]u8();
     l.elen = [][]u8();
@@ -10581,7 +10733,7 @@ fn merge_failures(body: &[u8]) -> []u8 {
                 put(&mut out, "i64 ");
                 put(&mut out, c_args[x][w]);
             }
-            put(&mut out, ")");
+            put(&mut out, ") #0");
             put(&mut out, c_dbg[x]);
             out.push(10);
             continue;
@@ -10671,7 +10823,7 @@ fn merge_failures(body: &[u8]) -> []u8 {
             put(&mut out, ".");
             num(&mut out, w);
         }
-        put(&mut out, ")");
+        put(&mut out, ") #0");
         put(&mut out, c_dbg[first]);
         put(&mut out, "\nunreachable");
         put(&mut out, c_dbg[first]);
@@ -12497,7 +12649,7 @@ fn rg_frame_op(op: &[u8]) -> bool {
 }
 // The only calls a fill loop's body may make: ones that cannot shrink or rebind a vector.
 fn rg_fill_call_ok(target: &[u8]) -> bool {
-    return eq(target, "rt_abort") || eq(target, "rt_int_cast") || eq(target, "rt_f32_from_int")
+    return eq(target, "rt_abort") || eq(target, "rt_int_cast") || eq(target, "rt_int_cast_fail") || eq(target, "rt_f32_from_int")
         || eq(target, "rt_f64_op") || eq(target, "rt_f32_round") || eq(target, "rt_len")
         || starts(target, "rt_at") || starts(target, "rt_slot") || starts(target, "rt_push");
 }
@@ -15462,7 +15614,7 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
             }
         }
     }
-    mut l := L { target: target, ir: []u8(), body: []u8(), fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: [][]u8(), addrs: [][]u8(), split: 0, refs: [][]u8(), lifted: [][]u8(), flags: 0, frame: 0, pairs: []u64(), pair_widths: []u64(), pair_written: []u64(), pair_idx: []u64(), fslots: []u64(), fslot_set: []u64(), fops: []u64(), fordinal: 0, verify: verify, hslots: []u64(), hwhat: []u64(), hwidth: []u64(), hslot_idx: []u64(), hesc_slots: []u64(), eon: []u64(), edata: [][]u8(), elen: [][]u8(), edptr: [][]u8(), vk: []u64(), vo: []u64(), vo2: []i64(), hcall: []u64(), hcallwhat: []u64(), hstable: []u64(), hesc: []u64(), cnames: [][]u8(), ccount: []u64(), sibwhat: 0, sibwidth: 0, sd: []u8(), sl: []u8(), fname: []u8(), sibnames: [][]u8(), sibbodies: [][]u8(), eblk: []u64(), elo: []u64(), ehi: []u64(), blk: 0, body_blk: 0, r11sym: []u8(), sitepath: []u8(), siteline: 0, sitecol: 0, fn_sitepath: []u8(), fn_siteline: 0, fn_sitecol: 0, sitedefs: []u8(), sitecount: 0, rdiconst: []u8(), sc_gen: []u64(), sc_pos: []u64(), sc_vals: [][]u8(), sc_epoch: 1, lastload: []u8(), lastconst: []u8(), regconst: [][]u8[[]u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8()], rc_mask: 0, kmap: map_new(16), kvals: [][]u8(), ebase: []u64(), eptrs: set_new(16), evals: set_new(16), eslot: []u64(), eslot_epoch: 1, dnames: [][]u8(), dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: []u64(), sl_lines: []u64(), proof: []u64(), rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: [][]u8(), pvptr: [][]u8(), pvoff: []i64(), asmap: map_new(16), asx: [][]u8(), rdxcallee: []u8(), curline: []u8(), sigerr: []u8(), wrong: [][]u8(), area: [][]u8(), areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: []u8(), has_gcap: 0, outer: [][]u8(), outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: [][]u8(), grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: [][]u8(), shared_masks: []u64(), rval: [][]u8(), rvalid: 0, rdirty: 0, rlow8: [][]u8(), rlow8_pend: 0, r_alloca: 0, xval: [][]u8(), xvalid: 0, xdirty: 0, x_alloca: 0, fval: [][]u8(), fvalid: 0, fdirty: 0, f_alloca: 0, fkind: 0, fx: []u8(), fy: []u8(), fr: []u8(), fcached: 0, fn_written: 0, lbl_blk: map_new(16), blk_live_in: []u64(), blk_single_pred: []u64(), snap_idx: []u64(), snaps: []SsaSnap(), flag_after: []u64(), slot_mode: []u64(), sval: [][]u8(), svalid_gen: []u64(), sdirty_gen: []u64(), sdirty_list: []u64(), sgen: 1 };
+    mut l := L { target: target, ir: []u8(), body: []u8(), fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: [][]u8(), addrs: [][]u8(), split: 0, refs: [][]u8(), lifted: [][]u8(), flags: 0, frame: 0, pairs: []u64(), pair_widths: []u64(), pair_written: []u64(), pair_idx: []u64(), fslots: []u64(), fslot_set: []u64(), fops: []u64(), fordinal: 0, verify: verify, hslots: []u64(), hwhat: []u64(), hwidth: []u64(), hslot_idx: []u64(), hesc_slots: []u64(), eon: []u64(), edata: [][]u8(), elen: [][]u8(), edptr: [][]u8(), vk: []u64(), vo: []u64(), vo2: []i64(), hcall: []u64(), hcallwhat: []u64(), hstable: []u64(), hesc: []u64(), cnames: [][]u8(), ccount: []u64(), sibwhat: 0, sibwidth: 0, sd: []u8(), sl: []u8(), fname: []u8(), sibnames: [][]u8(), sibbodies: [][]u8(), eblk: []u64(), elo: []u64(), ehi: []u64(), blk: 0, body_blk: 0, r11sym: []u8(), sitepath: []u8(), siteline: 0, sitecol: 0, fn_sitepath: []u8(), fn_siteline: 0, fn_sitecol: 0, sitedefs: []u8(), sitecount: 0, rdiconst: []u8(), sc_gen: []u64(), sc_pos: []u64(), sc_vals: [][]u8(), sc_epoch: 1, lastload: []u8(), lastconst: []u8(), regconst: [][]u8[[]u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8()], rc_mask: 0, kmap: map_new(16), kvals: [][]u8(), ebase: []u64(), eptrs: set_new(16), hptrs: set_new(16), evals: set_new(16), eslot: []u64(), eslot_epoch: 1, dnames: [][]u8(), dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: []u64(), sl_lines: []u64(), proof: []u64(), rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: [][]u8(), pvptr: [][]u8(), pvoff: []i64(), asmap: map_new(16), asx: [][]u8(), rdxcallee: []u8(), curline: []u8(), sigerr: []u8(), wrong: [][]u8(), area: [][]u8(), areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: []u8(), has_gcap: 0, outer: [][]u8(), outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: [][]u8(), grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: [][]u8(), shared_masks: []u64(), rval: [][]u8(), rvalid: 0, rdirty: 0, rlow8: [][]u8(), rlow8_pend: 0, r_alloca: 0, xval: [][]u8(), xvalid: 0, xdirty: 0, x_alloca: 0, fval: [][]u8(), fvalid: 0, fdirty: 0, f_alloca: 0, fkind: 0, fx: []u8(), fy: []u8(), fr: []u8(), fcached: 0, fn_written: 0, lbl_blk: map_new(16), blk_live_in: []u64(), blk_single_pred: []u64(), snap_idx: []u64(), snaps: []SsaSnap(), flag_after: []u64(), slot_mode: []u64(), sval: [][]u8(), svalid_gen: []u64(), sdirty_gen: []u64(), sdirty_list: []u64(), sgen: 1 };
     if ranges != 0 {
         for i in facts.items.len() {
             q := &facts.items[i];
@@ -15851,7 +16003,11 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
                     put(&mut ir, "i64");
                 }
             }
-            put(&mut ir, ")\n");
+            if never_returns(r) {
+                put(&mut ir, ") #0\n");
+            } else {
+                put(&mut ir, ")\n");
+            }
         } else {
             // A vtable (`.V<hash>`, weak in the native data) is defined here too, with its slots, so
             // LLVM sees the method a known vtable's slot holds and can call it directly and inline
