@@ -28,7 +28,7 @@ while [ "$TOTAL" -lt "$TARGET" ]; do
   BASE=$((ROUND * 256))
   LOG="$DIR/logs/round_$ROUND.log"
   RES="$DIR/logs/round_$ROUND.json"
-  bun tools/fuzz-differential.mjs --count 256 --invalid 256 --jobs "${GATE4_JOBS:-16}" --seed "$SEED" --start-index "$BASE" --modes all --batch 16 --json "$RES" > "$LOG" 2>&1
+  bun tools/fuzz-differential.mjs --grail "$FROZEN" --count 256 --invalid 256 --jobs "${GATE4_JOBS:-16}" --seed "$SEED" --start-index "$BASE" --modes all --batch 16 --json "$RES" > "$LOG" 2>&1
   RC=$?
   if [ $RC -ne 0 ]; then
     echo "FAIL round=$ROUND seed=$SEED start=$BASE rc=$RC total=$TOTAL $(date -u +%FT%TZ)" >> "$DIR/progress.txt"
