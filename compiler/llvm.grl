@@ -1103,6 +1103,18 @@ fn is_allocator_internal(name: &[u8]) -> bool {
         || starts(name, "rt_tcache_")
         || starts(name, "rt_allocator_");
 }
+// Cold fallback helpers named `*_slow` (including monomorphised `*_slow$<hash>`): kept
+// `noinline cold` so LLVM BlockFrequencyInfo weights fast-path branches toward the inline path.
+fn is_cold_slow(name: &[u8]) -> bool {
+    mut end := name.len();
+    for i in name.len() {
+        if name[i] == 36 {
+            end = i;
+            break;
+        }
+    }
+    return (end >= 5) && eq(name[end - 5..end], "_slow");
+}
 // Runtime allocation entry points that always return a fresh, unaliased heap block (or null/abort).
 fn is_alloc_ret(name: &[u8]) -> bool {
     return eq(name, "rt_new")
@@ -3873,6 +3885,25 @@ fn reg_slot_ptr(l: &mut L, reg: &[u8]) -> []u8 {
     }
     return def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(l.pvptr[k - 1][..]), off]);
 }
+// Pointer for call argument `idx`: the captured B1 slot provenance from before `prov_reset`, or
+// `inttoptr` of the integer word when the argument had no tracked provenance.
+fn arg_ptr(l: &mut L, idx: u64) -> []u8 {
+    if (idx < l.argptrs.len()) && (l.argptrs[idx].len() != 0) {
+        return copy(l.argptrs[idx]);
+    }
+    w := get_reg(&mut l, arg_reg(idx));
+    return def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[w]);
+}
+// Whether an inline runtime lowering reads `l.argptrs` to preserve local-slot provenance.
+fn rt_uses_argptrs(target: &[u8]) -> bool {
+    return eq(target, "rt_len") || eq(target, "rt_write") || eq(target, "rt_swap")
+        || eq(target, "rt_aslot") || eq(target, "rt_aslotu") || eq(target, "rt_enum_inline")
+        || eq(target, "rt_load_sized") || eq(target, "rt_store_sized") || eq(target, "rt_pushwk")
+        || eq(target, "rt_slice_into") || eq(target, "rt_slice_into_ok")
+        || eq(target, "rt_vslice_into") || eq(target, "rt_vslice_into_ok")
+        || eq(target, "rt_aslice_into") || eq(target, "rt_aslice_into_ok")
+        || starts(target, "rt_slot") || starts(target, "rt_at") || starts(target, "rt_pop");
+}
 // A call's argument list whose reference words are `ptr`: the slot pointer captured for the
 // register when it has one (lower_call), an `inttoptr` of the word otherwise.
 fn call_args_refs(l: &mut L, n: u64, refs: u64) -> []u8 {
@@ -4067,7 +4098,6 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
     }
     if eq(target, "rt_pushwk") {
         s := get_reg(&mut l, "rdi");
-        src := get_reg(&mut l, "rsi");
         w := get_reg(&mut l, "rdx");
         h := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(s)]);
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(h)]);
@@ -4100,7 +4130,7 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
             d := def(&mut l, "phi ptr [ {}, %{} ], [ {}, %{} ]", &[][]u8[d0, fast, nd, slow]);
             off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(n), copy(w)]);
             ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-            sp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[src]);
+            sp := arg_ptr(&mut l, 1);
             wi := parse_int(w);
             if (wi.ok != 0) && (wi.v >= 8) && (wi.v <= 64) && ((wi.v.u64() & 7) == 0) {
                 mut k: u64 = 0;
@@ -4123,6 +4153,7 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
             n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
             emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
         } else {
+            src := get_reg(&mut l, "rsi");
             full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), cap]);
             fast := fresh_block(&mut l);
             slow := fresh_block(&mut l);
@@ -4132,7 +4163,7 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
             d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
             off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(n), copy(w)]);
             ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-            sp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(src)]);
+            sp := arg_ptr(&mut l, 1);
             wi := parse_int(w);
             if (wi.ok != 0) && (wi.v >= 8) && (wi.v <= 64) && ((wi.v.u64() & 7) == 0) {
                 mut k: u64 = 0;
@@ -4389,11 +4420,110 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
     }
     // `v.len()`: the header's length word, tagged as a header load.
     if eq(target, "rt_len") && (l.verify == 0) {
-        s := get_reg(&mut l, "rdi");
-        h := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[s]);
+        h := arg_ptr(&mut l, 0);
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[h]);
         n := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[lp]);
         set_reg(&mut l, "rax", n);
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    // `bytes[i] = v`: inline bounds + byte-range check and byte store, keeping header provenance.
+    if eq(target, "rt_write") && (l.verify == 0) {
+        h := arg_ptr(&mut l, 0);
+        i := get_reg(&mut l, "rsi");
+        v := get_reg(&mut l, "rdx");
+        lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(h)]);
+        len := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[lp]);
+        ok := def(&mut l, "icmp ult i64 {}, {}", &[][]u8[copy(i), copy(len)]);
+        good := fresh_block(&mut l);
+        wrong := fresh_block(&mut l);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[ok, copy(good), copy(wrong)]);
+        begin_block(&mut l, wrong);
+        site_hint(&mut l);
+        rt_call_void(&mut l, "rt_fail", &[][]u8[copy("1"), copy(i), len]);
+        emit(&mut l, "unreachable", &[][]u8());
+        begin_block(&mut l, good);
+        vok := def(&mut l, "icmp ule i64 {}, 255", &[][]u8[copy(v)]);
+        vgood := fresh_block(&mut l);
+        vwrong := fresh_block(&mut l);
+        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[vok, copy(vgood), copy(vwrong)]);
+        begin_block(&mut l, vwrong);
+        site_hint(&mut l);
+        rt_call_void(&mut l, "rt_fail", &[][]u8[copy("9"), copy(v), copy("0")]);
+        emit(&mut l, "unreachable", &[][]u8());
+        begin_block(&mut l, vgood);
+        d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
+        p := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, i]);
+        b := def(&mut l, "trunc i64 {} to i8", &[][]u8[v]);
+        emit(&mut l, "store i8 {}, ptr {}, align 1, !tbaa !3", &[][]u8[b, p]);
+        set_reg(&mut l, "rax", "0");
+        set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+        set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+        clear_args(&mut l);
+        return true;
+    }
+    // Inline view-pair construction (`&v[a..b]`, `&mut v[..]`, `&arr[a..b]`): preserves `s`/`dst`
+    // pointer provenance so SROA keeps local slice descriptors in SSA registers instead of
+    // escaping them via `ptrtoint` to an out-of-line runtime helper.
+    if (l.verify == 0) && (eq(target, "rt_slice_into_ok") || eq(target, "rt_vslice_into_ok")
+        || eq(target, "rt_aslice_into_ok") || eq(target, "rt_slice_into")
+        || eq(target, "rt_vslice_into") || eq(target, "rt_aslice_into")) {
+        is_aslice := eq(target, "rt_aslice_into") || eq(target, "rt_aslice_into_ok");
+        is_checked := eq(target, "rt_slice_into") || eq(target, "rt_vslice_into") || eq(target, "rt_aslice_into");
+        has_w := !eq(target, "rt_slice_into") && !eq(target, "rt_slice_into_ok");
+        a := get_reg(&mut l, "rsi");
+        b := get_reg(&mut l, "rdx");
+        mut w := []u8();
+        if has_w {
+            w = get_reg(&mut l, "rcx");
+        }
+        mut dst_idx: u64 = 3;
+        if eq(target, "rt_vslice_into") || eq(target, "rt_vslice_into_ok") || eq(target, "rt_aslice_into_ok") {
+            dst_idx = 4;
+        } else if eq(target, "rt_aslice_into") {
+            dst_idx = 5;
+        }
+        sh := arg_ptr(&mut l, 0);
+        if is_checked {
+            mut len := []u8();
+            if is_aslice {
+                len = get_reg(&mut l, "r8");
+            } else {
+                lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(sh)]);
+                len = def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[lp]);
+            }
+            bad1 := def(&mut l, "icmp ult i64 {}, {}", &[][]u8[copy(b), copy(a)]);
+            bad2 := def(&mut l, "icmp ult i64 {}, {}", &[][]u8[len, copy(b)]);
+            bad := def(&mut l, "or i1 {}, {}", &[][]u8[bad1, bad2]);
+            good := fresh_block(&mut l);
+            wrong := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[bad, copy(wrong), copy(good)]);
+            begin_block(&mut l, wrong);
+            site_hint(&mut l);
+            rt_call_void(&mut l, "rt_fail", &[][]u8[copy("7"), copy(a), copy(b)]);
+            emit(&mut l, "unreachable", &[][]u8());
+            begin_block(&mut l, good);
+        }
+        mut data_p := []u8();
+        if is_aslice {
+            data_p = sh;
+        } else {
+            data_p = def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[sh]);
+        }
+        mut boff := copy(a);
+        if has_w {
+            boff = def(&mut l, "mul i64 {}, {}", &[][]u8[copy(a), w]);
+        }
+        p := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[data_p, boff]);
+        nlen := def(&mut l, "sub i64 {}, {}", &[][]u8[b, a]);
+        dst_p := arg_ptr(&mut l, dst_idx);
+        emit(&mut l, "store ptr {}, ptr {}, align 8", &[][]u8[p, copy(dst_p)]);
+        dst8 := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(dst_p)]);
+        emit(&mut l, "store i64 {}, ptr {}, align 8", &[][]u8[nlen, dst8]);
+        set_reg(&mut l, "rax", get_reg(&mut l, arg_reg(dst_idx)));
+        prov_set(&mut l, "rax", dst_p, 0);
         set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
         set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
         clear_args(&mut l);
@@ -4575,13 +4705,12 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         }
         return false;
     }
-    s := get_reg(&mut l, "rdi");
     i := get_reg(&mut l, "rsi");
     mut dynw := []u8();
     if dynamic_w {
         dynw = get_reg(&mut l, "rdx");
     }
-    h := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[s]);
+    h := arg_ptr(&mut l, 0);
     // The header's fields as read at the head of a stable loop region this access is inside, else
     // read here.
     kid := reg_index("rdi") + 1;
@@ -4784,7 +4913,6 @@ fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
 // would; the address is a `getelementptr` on the array's own pointer, so it keeps the provenance
 // of the frame aggregate or record the array lives in and LLVM can keep elements in registers.
 fn array_element(l: &mut L, target: &[u8]) {
-    base := get_reg(&mut l, "rdi");
     i := get_reg(&mut l, "rsi");
     mut w := get_reg(&mut l, "rdx");
     if eq(target, "rt_aslot") {
@@ -4800,7 +4928,7 @@ fn array_element(l: &mut L, target: &[u8]) {
         emit(&mut l, "unreachable", &[][]u8());
         begin_block(&mut l, good);
     }
-    p := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[base]);
+    p := arg_ptr(&mut l, 0);
     off := def(&mut l, "mul i64 {}, {}", &[][]u8[i, w]);
     e := def(&mut l, "getelementptr inbounds i8, ptr {}, i64 {}", &[][]u8[p, off]);
     r := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(e)]);
@@ -4877,7 +5005,7 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
     // The slot pointers the argument registers hold (B1 provenance), read before the reset: a
     // reference argument is passed as that pointer, not as an integer (fact_signature's `refs`).
     mut ptrs := [][]u8();
-    if ref_mask(&l, target) != 0 {
+    if (l.pvreg.len() != 0) && ((ref_mask(&l, target) != 0) || rt_uses_argptrs(target)) {
         for i in 6 {
             ptrs.push(reg_slot_ptr(&mut l, arg_reg(i)));
         }
@@ -5096,7 +5224,7 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
             if p.len() != 0 {
                 pp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(p)]);
                 emit(&mut l, "store i64 {}, ptr {}, align 8", &[][]u8[tag, copy(pp)]);
-                sp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[src]);
+                sp := arg_ptr(&mut l, 1);
                 for k in n / 8 {
                     mut so := []u8();
                     num(&mut so, 8 * k);
@@ -5730,9 +5858,8 @@ fn lower_indirect_call(l: &mut L, reg: &[u8], facts: &Facts, loaded: u64) {
 // reading whatever is at the address.
 fn unchecked_access(l: &mut L, which: u64) {
     w := rg_width(which);
-    h := get_reg(&mut l, "rdi");
     i := get_reg(&mut l, "rsi");
-    hp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(h)]);
+    hp := arg_ptr(&mut l, 0);
     d := def(&mut l, "load i64, ptr {}, align 8", &[][]u8[copy(hp)]);
     if l.verify != 0 {
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(hp)]);
@@ -13532,6 +13659,7 @@ fn header(out: &mut []u8) {
     put(&mut out, "attributes #1 = { nounwind \"no-builtins\" }\n");
     put(&mut out, "attributes #2 = { \"target-features\"=\"-outline-atomics\" }\n");
     put(&mut out, "attributes #3 = { \"target-features\"=\"+m,+a,+f,+d\" }\n");
+    put(&mut out, "attributes #4 = { cold noinline nounwind }\n");
     put(&mut out, "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n");
     put(&mut out, "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n");
     put(&mut out, "declare void @llvm.assume(i1)\n");
@@ -15224,7 +15352,7 @@ fn lower_range(l: &mut L, lines: &[[]u8], funcs: &[Func], lo: u64, hi: u64, fact
             // recycled in the same function alongside `noalias` alloc returns + header/element TBAA.
             if eq(f.name, "rt_alloc_shared") || eq(f.name, "rt_alloc_unzeroed_shared") || eq(f.name, "rt_free_shared") || eq(f.name, "rt_alloc_shared_from") || eq(f.name, "rt_alloc_shared_slow") || eq(f.name, "rt_free_shared_slow") || eq(f.name, "rt_free") || eq(f.name, "rt_free_unlocked") || eq(f.name, "rt_free_slab_st") {
                 put(&mut p.functions, " noinline");
-            } else if starts(f.name, "rt_") && ends(f.name, "_slow") {
+            } else if is_cold_slow(f.name) {
                 put(&mut p.functions, " noinline cold");
             } else if captures_trace {
                 // Keep backtrace-capturing functions and their direct callers as real stack frames
@@ -16004,6 +16132,8 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
             }
             if never_returns(r) {
                 put(&mut ir, ") #0\n");
+            } else if is_cold_slow(r) {
+                put(&mut ir, ") #4\n");
             } else {
                 put(&mut ir, ")\n");
             }

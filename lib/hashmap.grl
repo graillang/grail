@@ -148,7 +148,12 @@ const EMPTY: u8 = 0x80u8;
 const DELETED: u8 = 0xFEu8;
 const NO_SLOT: u64 = 0xFFFFFFFFFFFFFFFF;
 
+const MAX_CAP: u64 = 0x100000000;
+
 fn max_load(cap: u64) -> u64 {
+    if cap >= MAX_CAP {
+        return 0xE0000000;
+    }
     if cap < 65536 {
         return cap.wrap_sub(cap >> 2);
     }
@@ -167,6 +172,9 @@ fn next_cap(cap: u64, have: u64) -> u64 {
     }
     if cap < 32768 {
         return cap << 2;
+    }
+    if cap >= MAX_CAP {
+        return MAX_CAP;
     }
     cap << 1
 }
@@ -278,32 +286,56 @@ impl<a, b, T: hash::Hash + ops::Eq> BorrowedKey<&a [T]> for &b [T] {
     }
 }
 
-// Overflow probe (groups 1..) when the home group had no matching key and no EMPTY slot.
-fn locate_key_idx_overflow<K: hash::Hash + ops::Eq, V, Q: BorrowedKey<K>>(
+// Slow probe when the home group had multiple `h2` matches or no EMPTY slot.
+fn locate_key_idx_slow<K: hash::Hash + ops::Eq, V, Q: BorrowedKey<K>>(
     map: &[K: V],
     key: &Q,
     tag: u64,
     g0: u64,
-    gmask: u64
+    gmask: u64,
+    m_rem: u64
 ) -> u64 {
     ctrl := &map.ctrl[..];
+    idxs := &map.idx[..];
     cap := ctrl.len();
+    if (cap < 16) || (cap != idxs.len()) {
+        return NO_SLOT;
+    }
+    lim := cap - 16;
     v_h2 := u8x16::splat((tag >> 25).u8());
     v_empty := u8x16::splat(EMPTY);
+    if m_rem != 0 {
+        base0 := g0 << 4;
+        if base0 > lim {
+            return NO_SLOT;
+        }
+        mut rem := m_rem;
+        while rem != 0 {
+            slot := base0 + (rem.trailing_zeros().u64() & 15);
+            ei := idxs[slot].u64();
+            if key.matches_key(&map.keys[..], ei) {
+                return ei;
+            }
+            rem = rem & rem.wrap_sub(1);
+        }
+        if u8x16::load(ctrl, base0).eq(v_empty).bitmask() != 0 {
+            return NO_SLOT;
+        }
+    }
     mut g := g0;
     mut step: u64 = 0;
     loop {
         step = step.wrap_add(1);
         g = g.wrap_add(step) & gmask;
         base := g << 4;
-        if base + 16 > cap {
+        if base > lim {
             return NO_SLOT;
         }
         grp := u8x16::load(ctrl, base);
         mut m := grp.eq(v_h2).bitmask();
         while m != 0 {
-            slot := base.wrap_add(m.trailing_zeros().u64() & 15);
-            ei := map.idx[slot].u64();
+            slot := base + (m.trailing_zeros().u64() & 15);
+            ei := idxs[slot].u64();
             if key.matches_key(&map.keys[..], ei) {
                 return ei;
             }
@@ -316,34 +348,39 @@ fn locate_key_idx_overflow<K: hash::Hash + ops::Eq, V, Q: BorrowedKey<K>>(
 }
 
 // Entry index of key (whose hash is code), or `NO_SLOT` when absent.
-// Loopless home-group fast path (resolves ~99% of lookups in one 16-lane probe, small enough to inline).
+// Straight-line, loopless home-group fast path (resolves ~99% of lookups in one 16-lane probe,
+// small enough for LLVM to inline into Map::get / Map::get_mut).
 fn locate_key_idx<K: hash::Hash + ops::Eq, V, Q: BorrowedKey<K>>(map: &[K: V], key: &Q, code: u64) -> u64 {
     ctrl := &map.ctrl[..];
+    idxs := &map.idx[..];
     cap := ctrl.len();
-    if cap < 16 {
+    if (cap < 16) || (cap != idxs.len()) {
         return NO_SLOT;
     }
     gmask := (cap >> 4).wrap_sub(1);
     tag := code & LOW32;
     g := tag & gmask;
     base := g << 4;
-    if base + 16 > cap {
+    if base > cap - 16 {
         return NO_SLOT;
     }
     grp := u8x16::load(ctrl, base);
-    mut m := grp.eq(u8x16::splat((tag >> 25).u8())).bitmask();
-    while m != 0 {
-        slot := base.wrap_add(m.trailing_zeros().u64() & 15);
-        ei := map.idx[slot].u64();
+    m := grp.eq(u8x16::splat((tag >> 25).u8())).bitmask();
+    if m != 0 {
+        slot := base + (m.trailing_zeros().u64() & 15);
+        ei := idxs[slot].u64();
         if key.matches_key(&map.keys[..], ei) {
             return ei;
         }
-        m = m & m.wrap_sub(1);
+        rem := m & m.wrap_sub(1);
+        if rem != 0 {
+            return locate_key_idx_slow(map, key, tag, g, gmask, rem);
+        }
     }
     if grp.eq(u8x16::splat(EMPTY)).bitmask() != 0 {
         return NO_SLOT;
     }
-    locate_key_idx_overflow(map, key, tag, g, gmask)
+    locate_key_idx_slow(map, key, tag, g, gmask, 0)
 }
 
 // Returns `(slot << 1) | has_empty` for key, or `NO_SLOT` when absent.
@@ -450,6 +487,29 @@ fn place_fresh<K: hash::Hash + ops::Eq, V>(map: &mut [K: V], tag: u64, entry_idx
         map.idx[target] = entry_idx;
         map.growth_left = map.growth_left.wrap_sub(1);
     }
+}
+
+// Cold single-collision h2 filter (~8.6% of inserts at 75% load): returns true when the single
+// matching h2 tag in the home group has a different 32-bit hash code (so the key is definitely
+// absent and the caller can stay on the fast home-group insert path).
+fn h2_miss_slow(idxs: &[u32], codes: &[u32], base: u64, m: u64, tag: u64) -> bool {
+    if (m & m.wrap_sub(1)) != 0 {
+        return false;
+    }
+    cslot := base + (m.trailing_zeros().u64() & 15);
+    if cslot >= idxs.len() {
+        return false;
+    }
+    ei := idxs[cslot].u64();
+    (ei < codes.len()) && (codes[ei].u64() != tag)
+}
+
+// Append `(tag, key, value)` to the dense entry arrays. Kept as its own helper so `Map::insert`
+// stays under LLVM's hot-loop inline threshold, after which LLVM inlines `push_entry` into the loop too.
+fn push_entry<K: hash::Hash + ops::Eq, V>(map: &mut [K: V], tag32: u32, key: K, value: V) {
+    map.codes.push(tag32);
+    map.keys.push(key);
+    map.values.push(value);
 }
 
 fn insert_slow<K: hash::Hash + ops::Eq, V>(map: &mut [K: V], tag: u64, key: K, value: V) -> V? {
@@ -734,29 +794,34 @@ impl<K: hash::Hash + ops::Eq, V> Map<K, V> {
     pub fn insert(&mut self, key: K, value: V) -> V? {
         code := hash::hash_from(&key, &self.base);
         tag := code & hashmap::LOW32;
+        mut placed := false;
         if self.growth_left > 0 {
-            cap := self.ctrl.len();
-            if cap >= 16 {
+            ctrl := &mut self.ctrl[..];
+            idxs := &mut self.idx[..];
+            cap := ctrl.len();
+            if (cap >= 16) && (cap == idxs.len()) {
                 h2 := (tag >> 25).u8();
                 base := (tag & (cap >> 4).wrap_sub(1)) << 4;
-                if base + 16 <= cap {
-                    grp := u8x16::load(&self.ctrl[..], base);
-                    if grp.eq(u8x16::splat(h2)).bitmask() == 0 {
+                if base <= cap - 16 {
+                    grp := u8x16::load(ctrl, base);
+                    m := grp.eq(u8x16::splat(h2)).bitmask();
+                    if (m == 0) || hashmap::h2_miss_slow(idxs, &self.codes[..], base, m, tag) {
                         empty := grp.eq(u8x16::splat(hashmap::EMPTY)).bitmask();
                         if empty != 0 {
-                            slot := base.wrap_add(empty.trailing_zeros().u64() & 15);
-                            next := self.codes.len();
+                            slot := base + (empty.trailing_zeros().u64() & 15);
                             self.growth_left = self.growth_left.wrap_sub(1);
-                            self.ctrl[slot] = h2;
-                            self.idx[slot] = next.u32();
-                            self.codes.push(tag.u32());
-                            self.keys.push(key);
-                            self.values.push(value);
-                            return None;
+                            next := self.codes.len();
+                            ctrl[slot] = h2;
+                            idxs[slot] = (next & hashmap::LOW32).u32();
+                            placed = true;
                         }
                     }
                 }
             }
+        }
+        if placed {
+            hashmap::push_entry(self, tag.u32(), key, value);
+            return None;
         }
         hashmap::insert_slow(self, tag, key, value)
     }
