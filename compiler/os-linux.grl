@@ -36,6 +36,9 @@ fn rt_syscall(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 3 {
         return raw_syscall(57, a, b, c);
     }
+    if n == 5 {
+        return raw_syscall(80, a, b, c);
+    }
     if n == 11 {
         return raw_syscall(215, a, b, c);
     }
@@ -201,6 +204,9 @@ fn rt_syscall4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     }
     if n == 131 {
         return raw_syscall4(132, a, b, c, d);
+    }
+    if n == 257 {
+        return raw_syscall4(56, a, b, c, d); // openat
     }
     if n == 262 {
         return raw_syscall4(79, a, b, c, d); // newfstatat
@@ -1853,4 +1859,127 @@ fn rt_pipe_push(buf: u64, out: u64) -> u64 {
     rt_push(out, word & 4294967295);
     rt_push(out, word / 4294967296);
     return 0;
+}
+fn rt_os_syscall6_stub() -> u64 {
+    if raw_target() != 0 {
+        return 0;
+    }
+    slot := rt_state_syscall6_stub();
+    cur := raw_atomic_load(slot);
+    if cur > 2 {
+        return cur;
+    }
+    if cur == 2 {
+        return 0;
+    }
+    if raw_atomic_cas(slot, 0, 1) == 0 {
+        s := rt_os_uring_stub_init();
+        if s == 0 {
+            raw_atomic_store(slot, 2);
+            return 0;
+        }
+        raw_atomic_store(slot, s);
+        return s;
+    }
+    while raw_atomic_load(slot) == 1 {
+        rt_syscall_low(24, 0, 0, 0);
+    }
+    cur2 := raw_atomic_load(slot);
+    if cur2 > 2 {
+        return cur2;
+    }
+    return 0;
+}
+fn rt_os_syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    stub := rt_os_syscall6_stub();
+    if stub == 0 {
+        return 0.wrap_sub(38);
+    }
+    buf := rt_alloc_unzeroed(56);
+    raw_store(buf + 0, nr);
+    raw_store(buf + 8, a0);
+    raw_store(buf + 16, a1);
+    raw_store(buf + 24, a2);
+    raw_store(buf + 32, a3);
+    raw_store(buf + 40, a4);
+    raw_store(buf + 48, a5);
+    r := raw_call2(stub, buf, 0);
+    rt_free(buf);
+    return r;
+}
+fn rt_os_openat(dir_fd: u64, path: u64, flags: u64) -> u64 {
+    mut dfd := dir_fd;
+    if dfd == 0.wrap_sub(1) {
+        dfd = 0.wrap_sub(100); // AT_FDCWD
+    }
+    mut os_flags := 524288; // O_RDONLY | O_CLOEXEC
+    if (flags & 1) != 0 {
+        if raw_target() == 1 {
+            os_flags = os_flags | 16384; // AArch64 O_DIRECTORY
+        } else {
+            os_flags = os_flags | 65536; // x86-64 / RV64 O_DIRECTORY
+        }
+    }
+    if (flags & 2) != 0 {
+        if raw_target() == 1 {
+            os_flags = os_flags | 65536; // AArch64 O_NOFOLLOW
+        } else {
+            os_flags = os_flags | 131072; // x86-64 / RV64 O_NOFOLLOW
+        }
+    }
+    return rt_syscall4(257, dfd, path, os_flags, 0);
+}
+fn rt_os_getdents(dir_fd: u64, buf: u64, max: u64) -> u64 {
+    return rt_syscall(217, dir_fd, buf, max);
+}
+fn rt_os_stat_fill6(buf: u64, out: u64) -> u64 {
+    mut mode := 0;
+    if raw_target() == 0 {
+        mode = raw_load(buf + 24) & 65535;
+    } else {
+        mode = raw_load(buf + 16) & 65535;
+    }
+    raw_store(out + 0, rt_stat_kind(mode));
+    raw_store(out + 8, raw_load(buf + 48));
+    raw_store(out + 16, raw_load(buf + 88));
+    raw_store(out + 24, raw_load(buf + 96));
+    raw_store(out + 32, raw_load(buf + 8));
+    raw_store(out + 40, raw_load(buf));
+    return 0;
+}
+fn rt_os_fstat_into(fd: u64, out: u64) -> u64 {
+    buf := rt_alloc_unzeroed(160);
+    r := rt_syscall(5, fd, buf, 0);
+    if rt_error(r) {
+        rt_free(buf);
+        return 0.wrap_sub(r);
+    }
+    rt_os_stat_fill6(buf, out);
+    rt_free(buf);
+    return 0;
+}
+fn rt_os_fstatat_into(dir_fd: u64, path: u64, follow: u64, out: u64) -> u64 {
+    mut dfd := dir_fd;
+    if dfd == 0.wrap_sub(1) {
+        dfd = 0.wrap_sub(100);
+    }
+    mut flags := 256; // AT_SYMLINK_NOFOLLOW
+    if follow != 0 {
+        flags = 0;
+    }
+    buf := rt_alloc_unzeroed(160);
+    r := rt_syscall4(262, dfd, path, buf, flags);
+    if rt_error(r) {
+        rt_free(buf);
+        return 0.wrap_sub(r);
+    }
+    rt_os_stat_fill6(buf, out);
+    rt_free(buf);
+    return 0;
+}
+fn rt_os_mmap_ro(fd: u64, len: u64) -> u64 {
+    return rt_os_syscall6(9, 0, len, 1, 2, fd, 0);
+}
+fn rt_os_munmap(addr: u64, len: u64) -> u64 {
+    return rt_syscall(11, addr, len, 0);
 }

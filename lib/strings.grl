@@ -2814,3 +2814,215 @@ fn blank(b: u8) -> bool {
 const I64_MIN_MAGNITUDE: u64 = i64::MAX.u64() + 1;
 // The quiet NaN `parse_f64` gives for "nan".
 const QUIET_NAN_BITS: u64 = 0x7FF8000000000000;
+
+// ---- AVX2 SIMD byte search & counting helpers on `[u8]` ----------------------------------------
+fn b32_at<a>(_anchor: &a [u8], addr: u64) -> &a [32]u8 {
+    unsafe { from_exposed<[32]u8>(addr).as_ref() }
+}
+
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b | 32
+    } else {
+        b
+    }
+}
+
+fn eq_icase_raw(a_addr: u64, b_addr: u64, len: u64) -> bool {
+    mut i: u64 = 0;
+    unsafe {
+        while i < len {
+            ca := from_exposed<u8>(a_addr.wrap_add(i)).read();
+            cb := from_exposed<u8>(b_addr.wrap_add(i)).read();
+            if ascii_lower_byte(ca) != ascii_lower_byte(cb) {
+                return false;
+            }
+            i = i.wrap_add(1);
+        }
+    }
+    true
+}
+
+impl [u8] {
+    // Where byte `b` last occurs in the view, or `None` when it does not (64-byte SIMD bitmask).
+    pub fn rfind_byte(&self, b: u8) -> u64? {
+        n := self.len();
+        if n == 0 {
+            return None;
+        }
+        unsafe {
+            data := self.data_addr();
+            vpat := u8x32::splat(b);
+            mut end := n;
+            while end >= 64 {
+                base := end.wrap_sub(64);
+                a0 := data.wrap_add(base);
+                m1 := u8x32::load(b32_at(self, a0.wrap_add(32)), 0).eq(vpat).bitmask();
+                m0 := u8x32::load(b32_at(self, a0), 0).eq(vpat).bitmask();
+                if (m0 | m1) != 0 {
+                    if m1 != 0 {
+                        return Some(base.wrap_add(32).wrap_add(63u64.wrap_sub(m1.leading_zeros().u64())));
+                    }
+                    return Some(base.wrap_add(63u64.wrap_sub(m0.leading_zeros().u64())));
+                }
+                end = base;
+            }
+            if end >= 32 {
+                base := end.wrap_sub(32);
+                m := u8x32::load(b32_at(self, data.wrap_add(base)), 0).eq(vpat).bitmask();
+                if m != 0 {
+                    return Some(base.wrap_add(63u64.wrap_sub(m.leading_zeros().u64())));
+                }
+                end = base;
+            }
+            while end > 0 {
+                end = end.wrap_sub(1);
+                if from_exposed<u8>(data.wrap_add(end)).read() == b {
+                    return Some(end);
+                }
+            }
+            None
+        }
+    }
+
+    // Count occurrences of byte `b` in the view (128-byte unrolled SIMD bitmask + popcnt).
+    pub fn count_byte(&self, b: u8) -> u64 {
+        n := self.len();
+        if n == 0 {
+            return 0;
+        }
+        unsafe {
+            data := self.data_addr();
+            vpat := u8x32::splat(b);
+            mut i: u64 = 0;
+            mut total: u64 = 0;
+            while i.wrap_add(128) <= n {
+                a := data.wrap_add(i);
+                m0 := u8x32::load(b32_at(self, a), 0).eq(vpat).bitmask();
+                m1 := u8x32::load(b32_at(self, a.wrap_add(32)), 0).eq(vpat).bitmask();
+                m2 := u8x32::load(b32_at(self, a.wrap_add(64)), 0).eq(vpat).bitmask();
+                m3 := u8x32::load(b32_at(self, a.wrap_add(96)), 0).eq(vpat).bitmask();
+                total = total.wrap_add(
+                    m0.count_ones().u64()
+                        .wrap_add(m1.count_ones().u64())
+                        .wrap_add(m2.count_ones().u64())
+                        .wrap_add(m3.count_ones().u64())
+                );
+                i = i.wrap_add(128);
+            }
+            while i.wrap_add(32) <= n {
+                m := u8x32::load(b32_at(self, data.wrap_add(i)), 0).eq(vpat).bitmask();
+                total = total.wrap_add(m.count_ones().u64());
+                i = i.wrap_add(32);
+            }
+            while i < n {
+                if from_exposed<u8>(data.wrap_add(i)).read() == b {
+                    total = total.wrap_add(1);
+                }
+                i = i.wrap_add(1);
+            }
+            total
+        }
+    }
+
+    // First index at or after `from` where either byte `a` or byte `b` occurs.
+    pub fn find_byte2(&self, from: u64, a: u8, b: u8) -> u64? {
+        n := self.len();
+        if n <= from {
+            return None;
+        }
+        unsafe {
+            data := self.data_addr();
+            va := u8x32::splat(a);
+            vb := u8x32::splat(b);
+            mut i := from;
+            while i.wrap_add(64) <= n {
+                p := data.wrap_add(i);
+                x0 := u8x32::load(b32_at(self, p), 0);
+                x1 := u8x32::load(b32_at(self, p.wrap_add(32)), 0);
+                m0 := (x0.eq(va) | x0.eq(vb)).bitmask();
+                m1 := (x1.eq(va) | x1.eq(vb)).bitmask();
+                if (m0 | m1) != 0 {
+                    if m0 != 0 {
+                        return Some(i.wrap_add(m0.trailing_zeros().u64()));
+                    }
+                    return Some(i.wrap_add(32).wrap_add(m1.trailing_zeros().u64()));
+                }
+                i = i.wrap_add(64);
+            }
+            while i.wrap_add(32) <= n {
+                x := u8x32::load(b32_at(self, data.wrap_add(i)), 0);
+                m := (x.eq(va) | x.eq(vb)).bitmask();
+                if m != 0 {
+                    return Some(i.wrap_add(m.trailing_zeros().u64()));
+                }
+                i = i.wrap_add(32);
+            }
+            while i < n {
+                c := from_exposed<u8>(data.wrap_add(i)).read();
+                if c == a || c == b {
+                    return Some(i);
+                }
+                i = i.wrap_add(1);
+            }
+            None
+        }
+    }
+
+    // ASCII case-insensitive substring search from byte offset `from` (SIMD masked-pair filter).
+    pub fn find_icase(&self, from: u64, needle: &[u8]) -> u64? {
+        n := self.len();
+        m := needle.len();
+        if m == 0 {
+            if from <= n {
+                return Some(from);
+            }
+            return None;
+        }
+        if from > n || n.wrap_sub(from) < m {
+            return None;
+        }
+        b0 := ascii_lower_byte(needle[0]);
+        mask0: u8 = if b0 >= 97 && b0 <= 122 { 32 } else { 0 };
+        b1 := ascii_lower_byte(needle[m - 1]);
+        mask1: u8 = if b1 >= 97 && b1 <= 122 { 32 } else { 0 };
+        off := m - 1;
+        limit := n - off;
+        unsafe {
+            data := self.data_addr();
+            ndata := needle.data_addr();
+            v0 := u8x32::splat(b0);
+            vm0 := u8x32::splat(mask0);
+            v1 := u8x32::splat(b1);
+            vm1 := u8x32::splat(mask1);
+            mut i := from;
+            while i.wrap_add(32) <= limit {
+                a0 := data.wrap_add(i);
+                x0 := u8x32::load(b32_at(self, a0), 0) | vm0;
+                x1 := u8x32::load(b32_at(self, a0.wrap_add(off)), 0) | vm1;
+                mut bits := (x0.eq(v0) & x1.eq(v1)).bitmask();
+                while bits != 0 {
+                    tz := bits.trailing_zeros().u64();
+                    pos := i.wrap_add(tz);
+                    if m <= 2 || eq_icase_raw(data.wrap_add(pos), ndata, m) {
+                        return Some(pos);
+                    }
+                    bits = bits & (bits.wrap_sub(1));
+                }
+                i = i.wrap_add(32);
+            }
+            while i < limit {
+                c0 := from_exposed<u8>(data.wrap_add(i)).read();
+                c1 := from_exposed<u8>(data.wrap_add(i.wrap_add(off))).read();
+                if (c0 | mask0) == b0 && (c1 | mask1) == b1 {
+                    if m <= 2 || eq_icase_raw(data.wrap_add(i), ndata, m) {
+                        return Some(i);
+                    }
+                }
+                i = i.wrap_add(1);
+            }
+            None
+        }
+    }
+}

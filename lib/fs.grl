@@ -700,6 +700,10 @@ impl File {
     pub fn fd(&self) -> u64 {
         self.fd
     }
+    // Zero-allocation fstat on this open file descriptor.
+    pub fn stat(&self) -> Error!StatInfo {
+        fstat_fd_path(self.fd, self.path)
+    }
     // Up to `max` bytes. An empty answer is end-of-file; an OS read failure or a wait stopped
     // by the task's scopes (`Cancelled`, `TimedOut`) returns `Error`.
     pub fn read(&mut self, max: u64) -> Error![]u8 {
@@ -1194,3 +1198,170 @@ impl io::Write for File {
     }
 }
 
+
+// ---- zero-allocation stat, DirFd, and raw getdents64 scanning -----------------------------------
+
+// Compact metadata returned by `fstat_fd`, `fstatat_info`, and `DirFd::stat_at` without heap allocation.
+$copy pub struct StatInfo {
+    pub kind: Kind,
+    pub size: u64,
+    pub mtime_sec: u64,
+    pub mtime_nsec: u64,
+    pub ino: u64,
+    pub dev: u64
+}
+
+fn stat_info_from_raw(raw: &[u64]) -> StatInfo {
+    StatInfo {
+        kind: kind_of(raw[0]),
+        size: raw[1],
+        mtime_sec: raw[2],
+        mtime_nsec: raw[3],
+        ino: raw[4],
+        dev: raw[5]
+    }
+}
+
+fn fstat_fd_path(fd: u64, path: &[u8]) -> Error!StatInfo {
+    mut raw := [0u64; 6];
+    code := host::fstat_into(fd, &mut raw[..]);
+    if code != 0 {
+        return Error { path: path.to_vec(), kind: io::from_errno(code) };
+    }
+    stat_info_from_raw(&raw[..])
+}
+
+// Zero-allocation `fstat` on an open file descriptor.
+pub fn fstat_fd(fd: u64) -> Error!StatInfo {
+    fstat_fd_path(fd, b"")
+}
+
+// Zero-allocation `fstatat` relative to `dir_fd` (`0u64.wrap_sub(1)` for current working directory).
+pub fn fstatat_info(dir_fd: u64, path: &[u8], follow: bool) -> Error!StatInfo {
+    mut raw := [0u64; 6];
+    code := host::fstatat_into(dir_fd, path, if follow { 1 } else { 0 }, &mut raw[..]);
+    if code != 0 {
+        return Error { path: path.to_vec(), kind: io::from_errno(code) };
+    }
+    stat_info_from_raw(&raw[..])
+}
+
+// Linux `getdents64` entry type codes (`d_type`).
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_BLK: u8 = 6;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
+
+// One borrowed directory entry parsed zero-copy from a `DirFd::read_dents` slab.
+pub struct Dirent<a> {
+    pub ino: u64,
+    pub d_type: u8,
+    pub name: &a [u8]
+}
+
+// Parse the next Linux `linux_dirent64` record from `buf` starting at `pos.*`, advancing `pos.*`.
+pub fn next_dirent<a>(buf: &a [u8], pos: &mut u64) -> Dirent<a>? {
+    n := buf.len();
+    p := pos.*;
+    if p.wrap_add(19) >= n {
+        return None;
+    }
+    unsafe {
+        base := buf.data_addr();
+        ino := from_exposed<u64>(base.wrap_add(p)).read_unaligned();
+        reclen := from_exposed<u16>(base.wrap_add(p.wrap_add(16))).read_unaligned().u64();
+        if reclen < 20 || p.wrap_add(reclen) > n {
+            pos.* = n;
+            return None;
+        }
+        d_type := from_exposed<u8>(base.wrap_add(p.wrap_add(18))).read();
+        name_start := p.wrap_add(19);
+        rec_end := p.wrap_add(reclen);
+        mut name_end := name_start;
+        while name_end < rec_end && from_exposed<u8>(base.wrap_add(name_end)).read() != 0 {
+            name_end = name_end.wrap_add(1);
+        }
+        pos.* = rec_end;
+        Some(Dirent {
+            ino,
+            d_type,
+            name: &buf[name_start..name_end]
+        })
+    }
+}
+
+// Linear handle to an open directory descriptor for zero-allocation `openat` + `getdents64` walks.
+$linear pub struct DirFd {
+    fd: u64
+}
+
+const AT_FDCWD_SENTINEL: u64 = 18446744073709551615;
+
+impl DirFd {
+    pub fn open(path: &[u8]) -> Error!DirFd {
+        fd := opened(path, host::openat(AT_FDCWD_SENTINEL, path, 1))?;
+        DirFd { fd }
+    }
+
+    pub fn open_nofollow(path: &[u8]) -> Error!DirFd {
+        fd := opened(path, host::openat(AT_FDCWD_SENTINEL, path, 3))?;
+        DirFd { fd }
+    }
+
+    pub fn open_at(parent: &DirFd, name: &[u8]) -> Error!DirFd {
+        fd := opened(name, host::openat(parent.fd, name, 1))?;
+        DirFd { fd }
+    }
+
+    pub fn open_at_nofollow(parent: &DirFd, name: &[u8]) -> Error!DirFd {
+        fd := opened(name, host::openat(parent.fd, name, 3))?;
+        DirFd { fd }
+    }
+
+    pub fn open_file(&self, name: &[u8]) -> Error!File {
+        fd := opened(name, host::openat(self.fd, name, 0))?;
+        File { fd, path: name.to_vec() }
+    }
+
+    pub fn open_file_nofollow(&self, name: &[u8]) -> Error!File {
+        fd := opened(name, host::openat(self.fd, name, 2))?;
+        File { fd, path: name.to_vec() }
+    }
+
+    // Raw openat returning the integer fd directly (no path Vec allocation on hot paths).
+    pub fn open_raw(&self, name: &[u8], flags: u64) -> Error!u64 {
+        opened(name, host::openat(self.fd, name, flags))
+    }
+
+    pub fn stat_at(&self, name: &[u8], follow: bool) -> Error!StatInfo {
+        fstatat_info(self.fd, name, follow)
+    }
+
+    // Fill `buf` with raw Linux `getdents64` records; returns 0 on end-of-directory.
+    pub fn read_dents(&self, buf: &mut [u8]) -> Error!u64 {
+        n := host::getdents(self.fd, buf);
+        if n == 0 {
+            if Some(e) := last_io_error(b"") {
+                return e;
+            }
+        }
+        n
+    }
+
+    pub fn raw_fd(&self) -> u64 {
+        self.fd
+    }
+
+    pub fn close(self) -> Error!() {
+        DirFd { fd } := self;
+        code := host::close(fd);
+        if code != 0 {
+            return Error { path: []u8(), kind: io::from_errno(code) };
+        }
+        ()
+    }
+}

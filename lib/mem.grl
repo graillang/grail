@@ -3,6 +3,8 @@
 module mem;
 use vecs;
 use default;
+use host;
+use io;
 
 // Moves `val` into `dst` and returns the previous value without copying, dropping, or allocating:
 // `old := mem::replace(&mut x, next)`. Works for linear and affine values alike.
@@ -270,5 +272,88 @@ impl<T> DeviceRegion<T> {
             return None;
         }
         Some(unsafe { Device<T> { addr: from_exposed<T>(self.addr).add(index).expose() } })
+    }
+}
+
+// ---- read-only file memory mapping --------------------------------------------------------------
+
+// Linear handle to a read-only private memory mapping (`MAP_PRIVATE | PROT_READ`).
+// Call `close(self)` to unmap; zero-length mappings hold `addr == 0, len == 0` without calling `mmap`.
+$linear pub struct Mmap {
+    addr: u64,
+    len: u64
+}
+
+impl Mmap {
+    // Map `len` bytes starting at offset 0 of open descriptor `fd`.
+    pub fn from_fd(fd: u64, len: u64) -> io::Error!Mmap {
+        if len == 0 {
+            return Mmap { addr: 0, len: 0 };
+        }
+        addr := unsafe { host::mmap_ro(fd, len) };
+        if addr == 0 {
+            if Some(e) := io::last_error() {
+                return e;
+            }
+            return io::Error::Other(0);
+        }
+        Mmap { addr, len }
+    }
+
+    // Open `path`, stat its size, map it read-only, and close the descriptor immediately.
+    pub fn open(path: &[u8]) -> io::Error!Mmap {
+        raw := host::openat(18446744073709551615, path, 0);
+        if raw > 18446744073709547520 {
+            return io::from_errno(0u64.wrap_sub(raw));
+        }
+        mut st := [0u64; 6];
+        rc := host::fstat_into(raw, &mut st[..]);
+        if rc != 0 {
+            _ := host::close(raw);
+            return io::from_errno(rc);
+        }
+        res := Mmap::from_fd(raw, st[1]);
+        _ := host::close(raw);
+        res
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn addr(&self) -> u64 {
+        self.addr
+    }
+
+    pub fn as_bytes<a>(&a self) -> &a [u8] {
+        if self.len == 0 {
+            return b"";
+        }
+        unsafe {
+            from_exposed<u8>(self.addr).as_slice(self.len)
+        }
+    }
+
+    // Hint sequential access (`MADV_SEQUENTIAL = 2`) on Linux x86-64.
+    pub fn advise_sequential(&self) {
+        if self.len != 0 && host::target() == 0 {
+            _ := unsafe { host::raw_syscall6(28, self.addr, self.len, 2, 0, 0, 0) };
+        }
+    }
+
+    pub fn close(self) -> io::Error!() {
+        Mmap { addr, len } := self;
+        if len == 0 || addr == 0 {
+            return ();
+        }
+        code := unsafe { host::munmap(addr, len) };
+        if code != 0 {
+            return io::from_errno(code);
+        }
+        ()
     }
 }

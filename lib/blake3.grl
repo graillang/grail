@@ -1,0 +1,472 @@
+// Pure-Grail BLAKE3 cryptographic hash (256-bit default output) with 8-way SIMD (u32x8)
+// multi-chunk compression for high-throughput parity and content hashing.
+module blake3;
+
+const IV0: u32 = 0x6A09E667;
+const IV1: u32 = 0xBB67AE85;
+const IV2: u32 = 0x3C6EF372;
+const IV3: u32 = 0xA54FF53A;
+const IV4: u32 = 0x510E527F;
+const IV5: u32 = 0x9B05688C;
+const IV6: u32 = 0x1F83D9AB;
+const IV7: u32 = 0x5BE0CD19;
+
+const CHUNK_START: u32 = 1;
+const CHUNK_END: u32 = 2;
+const PARENT: u32 = 4;
+const ROOT: u32 = 8;
+
+const BLOCK_LEN: u64 = 64;
+const CHUNK_LEN: u64 = 1024;
+
+fn rotr32_16(x: u32) -> u32 { (x >> 16) | (x << 16) }
+fn rotr32_12(x: u32) -> u32 { (x >> 12) | (x << 20) }
+fn rotr32_8(x: u32) -> u32 { (x >> 8) | (x << 24) }
+fn rotr32_7(x: u32) -> u32 { (x >> 7) | (x << 25) }
+
+fn vrot16(x: u32x8) -> u32x8 { x.shr(16) | x.shl(16) }
+fn vrot12(x: u32x8) -> u32x8 { x.shr(12) | x.shl(20) }
+fn vrot8(x: u32x8) -> u32x8 { x.shr(8) | x.shl(24) }
+fn vrot7(x: u32x8) -> u32x8 { x.shr(7) | x.shl(25) }
+
+fn load_u32_le_raw(addr: u64) -> u32 {
+    unsafe { from_exposed<u32>(addr).read_unaligned() }
+}
+
+fn store_u32_le_raw(addr: u64, v: u32) {
+    unsafe { from_exposed<u32>(addr).write_unaligned(v); }
+}
+
+fn g(s: &mut [16]u32, a: u64, b: u64, c: u64, d: u64, mx: u32, my: u32) {
+    mut sa := s[a].wrap_add(s[b]).wrap_add(mx);
+    mut sd := rotr32_16(s[d] ^ sa);
+    mut sc := s[c].wrap_add(sd);
+    mut sb := rotr32_12(s[b] ^ sc);
+    sa = sa.wrap_add(sb).wrap_add(my);
+    sd = rotr32_8(sd ^ sa);
+    sc = sc.wrap_add(sd);
+    sb = rotr32_7(sb ^ sc);
+    s[a] = sa;
+    s[b] = sb;
+    s[c] = sc;
+    s[d] = sd;
+}
+
+fn round_scalar(s: &mut [16]u32, m: &[16]u32) {
+    g(s, 0, 4, 8, 12, m[0], m[1]);
+    g(s, 1, 5, 9, 13, m[2], m[3]);
+    g(s, 2, 6, 10, 14, m[4], m[5]);
+    g(s, 3, 7, 11, 15, m[6], m[7]);
+    g(s, 0, 5, 10, 15, m[8], m[9]);
+    g(s, 1, 6, 11, 12, m[10], m[11]);
+    g(s, 2, 7, 8, 13, m[12], m[13]);
+    g(s, 3, 4, 9, 14, m[14], m[15]);
+}
+
+fn permute_scalar(m: &mut [16]u32) {
+    t: [16]u32 = [
+        m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13],
+        m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8]
+    ];
+    for i in 16u64 {
+        m[i] = t[i];
+    }
+}
+
+fn compress_scalar(
+    cv: &[8]u32,
+    block_words: &[16]u32,
+    counter: u64,
+    block_len: u32,
+    flags: u32
+) -> [16]u32 {
+    mut s: [16]u32 = [
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        IV0, IV1, IV2, IV3,
+        (counter & 0xFFFFFFFF).u32(),
+        (counter >> 32).u32(),
+        block_len,
+        flags
+    ];
+    mut m: [16]u32 = [
+        block_words[0], block_words[1], block_words[2], block_words[3],
+        block_words[4], block_words[5], block_words[6], block_words[7],
+        block_words[8], block_words[9], block_words[10], block_words[11],
+        block_words[12], block_words[13], block_words[14], block_words[15]
+    ];
+    round_scalar(&mut s, &m); permute_scalar(&mut m);
+    round_scalar(&mut s, &m); permute_scalar(&mut m);
+    round_scalar(&mut s, &m); permute_scalar(&mut m);
+    round_scalar(&mut s, &m); permute_scalar(&mut m);
+    round_scalar(&mut s, &m); permute_scalar(&mut m);
+    round_scalar(&mut s, &m); permute_scalar(&mut m);
+    round_scalar(&mut s, &m);
+    for i in 8u64 {
+        s[i] = s[i] ^ s[i + 8];
+        s[i + 8] = s[i + 8] ^ cv[i];
+    }
+    s
+}
+
+fn first_8(out: &[16]u32) -> [8]u32 {
+    [out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]]
+}
+
+fn parent_cv(left: &[8]u32, right: &[8]u32) -> [8]u32 {
+    bw: [16]u32 = [
+        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
+        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7]
+    ];
+    iv: [8]u32 = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7];
+    out := compress_scalar(&iv, &bw, 0, 64, PARENT);
+    first_8(&out)
+}
+
+fn words_to_bytes32(w: &[8]u32) -> [32]u8 {
+    out: [32]u8 = [0; 32];
+    base := out[..].data_addr();
+    for i in 8u64 {
+        store_u32_le_raw(base.wrap_add(i.wrap_mul(4)), w[i]);
+    }
+    out
+}
+
+fn load_block_words_raw(addr: u64) -> [16]u32 {
+    mut w: [16]u32 = [0; 16];
+    for i in 16u64 {
+        w[i] = load_u32_le_raw(addr.wrap_add(i.wrap_mul(4)));
+    }
+    w
+}
+
+fn load_partial_block_words(data: &[u8], off: u64, len: u64) -> [16]u32 {
+    buf: [64]u8 = [0; 64];
+    base := data.data_addr();
+    dst := buf[..].data_addr();
+    mut i: u64 = 0;
+    unsafe {
+        while i < len {
+            from_exposed<u8>(dst.wrap_add(i)).write(from_exposed<u8>(base.wrap_add(off.wrap_add(i))).read());
+            i = i.wrap_add(1);
+        }
+    }
+    load_block_words_raw(dst)
+}
+
+fn hash_full_chunk_scalar(base: u64, chunk_counter: u64, root_flag: u32) -> [8]u32 {
+    mut cv: [8]u32 = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7];
+    mut b: u64 = 0;
+    while b < 16 {
+        mut fl: u32 = 0;
+        if b == 0 { fl = fl | CHUNK_START; }
+        if b == 15 { fl = fl | CHUNK_END | root_flag; }
+        bw := load_block_words_raw(base.wrap_add(b.wrap_mul(64)));
+        out := compress_scalar(&cv, &bw, chunk_counter, 64, fl);
+        cv = first_8(&out);
+        b = b.wrap_add(1);
+    }
+    cv
+}
+
+fn g8(s: &mut [16]u32x8, a: u64, b: u64, c: u64, d: u64, mx: u32x8, my: u32x8) {
+    mut sa := s[a].wrap_add(s[b]).wrap_add(mx);
+    mut sd := vrot16(s[d] ^ sa);
+    mut sc := s[c].wrap_add(sd);
+    mut sb := vrot12(s[b] ^ sc);
+    sa = sa.wrap_add(sb).wrap_add(my);
+    sd = vrot8(sd ^ sa);
+    sc = sc.wrap_add(sd);
+    sb = vrot7(sb ^ sc);
+    s[a] = sa;
+    s[b] = sb;
+    s[c] = sc;
+    s[d] = sd;
+}
+
+fn round_x8(s: &mut [16]u32x8, m: &[16]u32x8) {
+    g8(s, 0, 4, 8, 12, m[0], m[1]);
+    g8(s, 1, 5, 9, 13, m[2], m[3]);
+    g8(s, 2, 6, 10, 14, m[4], m[5]);
+    g8(s, 3, 7, 11, 15, m[6], m[7]);
+    g8(s, 0, 5, 10, 15, m[8], m[9]);
+    g8(s, 1, 6, 11, 12, m[10], m[11]);
+    g8(s, 2, 7, 8, 13, m[12], m[13]);
+    g8(s, 3, 4, 9, 14, m[14], m[15]);
+}
+
+// 8-way SIMD (u32x8) parallel compression of 8 contiguous full 1024-byte chunks (8,192 bytes).
+// Writes 8 * 8 = 64 u32 words into `out_cvs` (chunk k occupies [k*8 .. k*8+8]).
+fn hash_8_chunks_simd(base: u64, start_counter: u64, out_cvs: &mut [64]u32) {
+    mut cv: [8]u32x8 = [
+        u32x8::splat(IV0), u32x8::splat(IV1), u32x8::splat(IV2), u32x8::splat(IV3),
+        u32x8::splat(IV4), u32x8::splat(IV5), u32x8::splat(IV6), u32x8::splat(IV7)
+    ];
+    mut ctr_lo_arr: [8]u32 = [0; 8];
+    mut ctr_hi_arr: [8]u32 = [0; 8];
+    for lane in 8u64 {
+        c := start_counter.wrap_add(lane);
+        ctr_lo_arr[lane] = (c & 0xFFFFFFFF).u32();
+        ctr_hi_arr[lane] = (c >> 32).u32();
+    }
+    ctr_lo := u32x8::load(&ctr_lo_arr[..], 0);
+    ctr_hi := u32x8::load(&ctr_hi_arr[..], 0);
+    v_iv0 := u32x8::splat(IV0);
+    v_iv1 := u32x8::splat(IV1);
+    v_iv2 := u32x8::splat(IV2);
+    v_iv3 := u32x8::splat(IV3);
+    v_blen := u32x8::splat(64);
+
+    mut m_arr: [8]u32 = [0; 8];
+    mut m: [16]u32x8 = [u32x8::splat(0); 16];
+
+    mut blk: u64 = 0;
+    while blk < 16 {
+        mut fl: u32 = 0;
+        if blk == 0 { fl = fl | CHUNK_START; }
+        if blk == 15 { fl = fl | CHUNK_END; }
+        v_fl := u32x8::splat(fl);
+        blk_off := blk.wrap_mul(64);
+        mut w: u64 = 0;
+        while w < 16 {
+            woff := blk_off.wrap_add(w.wrap_mul(4));
+            m_arr[0] = load_u32_le_raw(base.wrap_add(woff));
+            m_arr[1] = load_u32_le_raw(base.wrap_add(1024u64.wrap_add(woff)));
+            m_arr[2] = load_u32_le_raw(base.wrap_add(2048u64.wrap_add(woff)));
+            m_arr[3] = load_u32_le_raw(base.wrap_add(3072u64.wrap_add(woff)));
+            m_arr[4] = load_u32_le_raw(base.wrap_add(4096u64.wrap_add(woff)));
+            m_arr[5] = load_u32_le_raw(base.wrap_add(5120u64.wrap_add(woff)));
+            m_arr[6] = load_u32_le_raw(base.wrap_add(6144u64.wrap_add(woff)));
+            m_arr[7] = load_u32_le_raw(base.wrap_add(7168u64.wrap_add(woff)));
+            m[w] = u32x8::load(&m_arr[..], 0);
+            w = w.wrap_add(1);
+        }
+
+        mut s: [16]u32x8 = [
+            cv[0], cv[1], cv[2], cv[3],
+            cv[4], cv[5], cv[6], cv[7],
+            v_iv0, v_iv1, v_iv2, v_iv3,
+            ctr_lo, ctr_hi, v_blen, v_fl
+        ];
+        round_x8(&mut s, &m);
+        p1: [16]u32x8 = [m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13], m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8]];
+        round_x8(&mut s, &p1);
+        p2: [16]u32x8 = [p1[2], p1[6], p1[3], p1[10], p1[7], p1[0], p1[4], p1[13], p1[1], p1[11], p1[12], p1[5], p1[9], p1[14], p1[15], p1[8]];
+        round_x8(&mut s, &p2);
+        p3: [16]u32x8 = [p2[2], p2[6], p2[3], p2[10], p2[7], p2[0], p2[4], p2[13], p2[1], p2[11], p2[12], p2[5], p2[9], p2[14], p2[15], p2[8]];
+        round_x8(&mut s, &p3);
+        p4: [16]u32x8 = [p3[2], p3[6], p3[3], p3[10], p3[7], p3[0], p3[4], p3[13], p3[1], p3[11], p3[12], p3[5], p3[9], p3[14], p3[15], p3[8]];
+        round_x8(&mut s, &p4);
+        p5: [16]u32x8 = [p4[2], p4[6], p4[3], p4[10], p4[7], p4[0], p4[4], p4[13], p4[1], p4[11], p4[12], p4[5], p4[9], p4[14], p4[15], p4[8]];
+        round_x8(&mut s, &p5);
+        p6: [16]u32x8 = [p5[2], p5[6], p5[3], p5[10], p5[7], p5[0], p5[4], p5[13], p5[1], p5[11], p5[12], p5[5], p5[9], p5[14], p5[15], p5[8]];
+        round_x8(&mut s, &p6);
+
+        for i in 8u64 {
+            cv[i] = s[i] ^ s[i + 8];
+        }
+        blk = blk.wrap_add(1);
+    }
+
+    mut tmp: [8]u32 = [0; 8];
+    for w in 8u64 {
+        cv[w].store(&mut tmp[..], 0);
+        for lane in 8u64 {
+            out_cvs[lane.wrap_mul(8).wrap_add(w)] = tmp[lane];
+        }
+    }
+}
+
+pub struct Hasher {
+    cv_stack: [432]u32,
+    cv_stack_len: u64,
+    chunk_cv: [8]u32,
+    chunk_counter: u64,
+    buf: [64]u8,
+    buf_len: u64,
+    blocks_compressed: u64
+}
+
+impl Hasher {
+    pub fn new() -> Hasher {
+        Hasher {
+            cv_stack: [0; 432],
+            cv_stack_len: 0,
+            chunk_cv: [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7],
+            chunk_counter: 0,
+            buf: [0; 64],
+            buf_len: 0,
+            blocks_compressed: 0
+        }
+    }
+
+    fn stack_get(&self, idx: u64) -> [8]u32 {
+        b := idx.wrap_mul(8);
+        [
+            self.cv_stack[b], self.cv_stack[b + 1], self.cv_stack[b + 2], self.cv_stack[b + 3],
+            self.cv_stack[b + 4], self.cv_stack[b + 5], self.cv_stack[b + 6], self.cv_stack[b + 7]
+        ]
+    }
+
+    fn stack_set(&mut self, idx: u64, cv: &[8]u32) {
+        b := idx.wrap_mul(8);
+        for i in 8u64 {
+            self.cv_stack[b + i] = cv[i];
+        }
+    }
+
+    fn push_cv(&mut self, mut new_cv: [8]u32, mut total_chunks: u64) {
+        while (total_chunks & 1) == 0 {
+            self.cv_stack_len = self.cv_stack_len.wrap_sub(1);
+            left := self.stack_get(self.cv_stack_len);
+            new_cv = parent_cv(&left, &new_cv);
+            total_chunks = total_chunks >> 1;
+        }
+        self.stack_set(self.cv_stack_len, &new_cv);
+        self.cv_stack_len = self.cv_stack_len.wrap_add(1);
+    }
+
+    fn add_chunk_cv(&mut self, new_cv: [8]u32, total_chunks: u64) {
+        self.push_cv(new_cv, total_chunks);
+    }
+
+    fn chunk_len(&self) -> u64 {
+        self.blocks_compressed.wrap_mul(64).wrap_add(self.buf_len)
+    }
+
+    fn flush_current_chunk(&mut self) {
+        mut fl: u32 = CHUNK_END;
+        if self.blocks_compressed == 0 {
+            fl = fl | CHUNK_START;
+        }
+        bw := load_partial_block_words(&self.buf[..], 0, self.buf_len);
+        out := compress_scalar(&self.chunk_cv, &bw, self.chunk_counter, self.buf_len.u32(), fl);
+        cv := first_8(&out);
+        self.chunk_counter = self.chunk_counter.wrap_add(1);
+        self.add_chunk_cv(cv, self.chunk_counter);
+        self.chunk_cv = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7];
+        self.buf_len = 0;
+        self.blocks_compressed = 0;
+    }
+
+    fn drain_aligned_chunks(&mut self, base: u64, n: u64, off: &mut u64) {
+        mut cvs: [64]u32 = [0; 64];
+        while n.wrap_sub(off.*) > 8192 {
+            hash_8_chunks_simd(base.wrap_add(off.*), self.chunk_counter, &mut cvs);
+            for k in 8u64 {
+                b := k.wrap_mul(8);
+                cv: [8]u32 = [
+                    cvs[b], cvs[b + 1], cvs[b + 2], cvs[b + 3],
+                    cvs[b + 4], cvs[b + 5], cvs[b + 6], cvs[b + 7]
+                ];
+                self.chunk_counter = self.chunk_counter.wrap_add(1);
+                self.add_chunk_cv(cv, self.chunk_counter);
+            }
+            off.* = off.*.wrap_add(8192);
+        }
+        while n.wrap_sub(off.*) > CHUNK_LEN {
+            cv := hash_full_chunk_scalar(base.wrap_add(off.*), self.chunk_counter, 0);
+            self.chunk_counter = self.chunk_counter.wrap_add(1);
+            self.add_chunk_cv(cv, self.chunk_counter);
+            off.* = off.*.wrap_add(CHUNK_LEN);
+        }
+    }
+
+    pub fn update(&mut self, input: &[u8]) {
+        n := input.len();
+        if n == 0 {
+            return;
+        }
+        base := input.data_addr();
+        mut off: u64 = 0;
+
+        if self.chunk_len() == 0 {
+            self.drain_aligned_chunks(base, n, &mut off);
+        }
+
+        while off < n {
+            if self.chunk_len() == CHUNK_LEN {
+                self.flush_current_chunk();
+                self.drain_aligned_chunks(base, n, &mut off);
+            }
+            if self.buf_len == BLOCK_LEN {
+                mut fl: u32 = 0;
+                if self.blocks_compressed == 0 {
+                    fl = CHUNK_START;
+                }
+                bw := load_block_words_raw(self.buf[..].data_addr());
+                out := compress_scalar(&self.chunk_cv, &bw, self.chunk_counter, 64, fl);
+                self.chunk_cv = first_8(&out);
+                self.blocks_compressed = self.blocks_compressed.wrap_add(1);
+                self.buf_len = 0;
+            }
+            want := BLOCK_LEN.wrap_sub(self.buf_len);
+            rem := n.wrap_sub(off);
+            take := if rem < want { rem } else { want };
+            dst := self.buf[..].data_addr();
+            unsafe {
+                mut i: u64 = 0;
+                while i < take {
+                    from_exposed<u8>(dst.wrap_add(self.buf_len.wrap_add(i))).write(
+                        from_exposed<u8>(base.wrap_add(off.wrap_add(i))).read()
+                    );
+                    i = i.wrap_add(1);
+                }
+            }
+            self.buf_len = self.buf_len.wrap_add(take);
+            off = off.wrap_add(take);
+        }
+    }
+
+    pub fn finalize(&self) -> [32]u8 {
+        mut fl: u32 = CHUNK_END;
+        if self.blocks_compressed == 0 {
+            fl = fl | CHUNK_START;
+        }
+        bw := load_partial_block_words(&self.buf[..], 0, self.buf_len);
+        if self.cv_stack_len == 0 {
+            out := compress_scalar(&self.chunk_cv, &bw, self.chunk_counter, self.buf_len.u32(), fl | ROOT);
+            return words_to_bytes32(&first_8(&out));
+        }
+        mut cv := first_8(&compress_scalar(&self.chunk_cv, &bw, self.chunk_counter, self.buf_len.u32(), fl));
+        mut remaining := self.cv_stack_len;
+        while remaining > 1 {
+            remaining = remaining.wrap_sub(1);
+            left := self.stack_get(remaining);
+            cv = parent_cv(&left, &cv);
+        }
+        left0 := self.stack_get(0);
+        root_bw: [16]u32 = [
+            left0[0], left0[1], left0[2], left0[3], left0[4], left0[5], left0[6], left0[7],
+            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7]
+        ];
+        iv: [8]u32 = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7];
+        root_out := compress_scalar(&iv, &root_bw, 0, 64, PARENT | ROOT);
+        words_to_bytes32(&first_8(&root_out))
+    }
+
+    pub fn finalize_hex(&self) -> string {
+        to_hex(&self.finalize())
+    }
+}
+
+pub fn hash(data: &[u8]) -> [32]u8 {
+    mut h := Hasher::new();
+    h.update(data);
+    h.finalize()
+}
+
+pub fn to_hex(digest: &[32]u8) -> string {
+    hex := b"0123456789abcdef";
+    mut out := []u8::with_capacity(64);
+    for i in 32u64 {
+        b := digest[i].u64();
+        out.push(hex[b >> 4]);
+        out.push(hex[b & 15]);
+    }
+    out.to_string().expect("ascii hex")
+}
+
+pub fn hash_hex(data: &[u8]) -> string {
+    to_hex(&hash(data))
+}

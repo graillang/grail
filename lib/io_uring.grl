@@ -1,0 +1,281 @@
+// Pure-Grail Linux userland io_uring batch ring (zero libc, x86-64 Linux).
+// Supports batched/linked openat + read + close SQEs for parallel directory walkers and scanners.
+module io_uring;
+use host;
+use io;
+
+const SYS_MMAP: u64 = 9;
+const SYS_IO_URING_SETUP: u64 = 425;
+const SYS_IO_URING_ENTER: u64 = 426;
+
+const IORING_OFF_SQ_RING: u64 = 0;
+const IORING_OFF_SQES: u64 = 268435456; // 0x10000000
+const IORING_ENTER_GETEVENTS: u64 = 1;
+const IORING_FEAT_SINGLE_MMAP: u64 = 1;
+
+pub const IOSQE_IO_LINK: u8 = 4;
+pub const IOSQE_IO_HARDLINK: u8 = 8;
+pub const IORING_OP_NOP: u8 = 0;
+pub const IORING_OP_OPENAT: u8 = 18;
+pub const IORING_OP_CLOSE: u8 = 19;
+pub const IORING_OP_READ: u8 = 22;
+
+$copy pub struct Cqe {
+    pub user_data: u64,
+    pub res: i32,
+    pub flags: u32
+}
+
+$linear pub struct Ring {
+    fd: u64,
+    ring_ptr: u64,
+    ring_sz: u64,
+    sqes_ptr: u64,
+    sqes_sz: u64,
+    sq_head_ptr: u64,
+    sq_tail_ptr: u64,
+    sq_mask: u32,
+    sq_entries: u32,
+    sq_array_ptr: u64,
+    cq_head_ptr: u64,
+    cq_tail_ptr: u64,
+    cq_mask: u32,
+    cqes_ptr: u64,
+    pending: u32
+}
+
+fn load_u32(addr: u64) -> u32 {
+    unsafe { from_exposed<u32>(addr).read_volatile() }
+}
+
+fn store_u32(addr: u64, v: u32) {
+    unsafe { from_exposed<u32>(addr).write_volatile(v); }
+}
+
+fn load_i32(addr: u64) -> i32 {
+    unsafe { from_exposed<i32>(addr).read_volatile() }
+}
+
+fn store_i32(addr: u64, v: i32) {
+    unsafe { from_exposed<i32>(addr).write_unaligned(v); }
+}
+
+fn store_u64(addr: u64, v: u64) {
+    unsafe { from_exposed<u64>(addr).write_unaligned(v); }
+}
+
+fn store_u8(addr: u64, v: u8) {
+    unsafe { from_exposed<u8>(addr).write(v); }
+}
+
+impl Ring {
+    pub fn open(entries: u32) -> io::Error!Ring {
+        if host::target() != 0 {
+            return io::from_errno(38);
+        }
+        params: [120]u8 = [0; 120];
+        paddr := params[..].data_addr();
+        rfd := unsafe { host::raw_syscall6(SYS_IO_URING_SETUP, entries.u64(), paddr, 0, 0, 0, 0) };
+        if rfd > 18446744073709547520 {
+            return io::from_errno(0u64.wrap_sub(rfd));
+        }
+        features := load_u32(paddr.wrap_add(20)).u64();
+        if (features & IORING_FEAT_SINGLE_MMAP) == 0 {
+            _ := host::close(rfd);
+            return io::from_errno(38);
+        }
+        sq_entries := load_u32(paddr.wrap_add(0));
+        cq_entries := load_u32(paddr.wrap_add(4));
+        sq_off_head := load_u32(paddr.wrap_add(40)).u64();
+        sq_off_tail := load_u32(paddr.wrap_add(44)).u64();
+        sq_off_mask := load_u32(paddr.wrap_add(48)).u64();
+        sq_off_array := load_u32(paddr.wrap_add(64)).u64();
+        cq_off_head := load_u32(paddr.wrap_add(80)).u64();
+        cq_off_tail := load_u32(paddr.wrap_add(84)).u64();
+        cq_off_mask := load_u32(paddr.wrap_add(88)).u64();
+        cq_off_cqes := load_u32(paddr.wrap_add(100)).u64();
+
+        sq_sz := sq_off_array.wrap_add(sq_entries.u64().wrap_mul(4));
+        cq_sz := cq_off_cqes.wrap_add(cq_entries.u64().wrap_mul(16));
+        ring_sz := if sq_sz > cq_sz { sq_sz } else { cq_sz };
+
+        ring_ptr := unsafe {
+            host::raw_syscall6(SYS_MMAP, 0, ring_sz, 3, 32769, rfd, IORING_OFF_SQ_RING)
+        };
+        if ring_ptr > 18446744073709547520 {
+            _ := host::close(rfd);
+            return io::from_errno(0u64.wrap_sub(ring_ptr));
+        }
+        sqes_sz := sq_entries.u64().wrap_mul(64);
+        sqes_ptr := unsafe {
+            host::raw_syscall6(SYS_MMAP, 0, sqes_sz, 3, 32769, rfd, IORING_OFF_SQES)
+        };
+        if sqes_ptr > 18446744073709547520 {
+            _ := unsafe { host::munmap(ring_ptr, ring_sz) };
+            _ := host::close(rfd);
+            return io::from_errno(0u64.wrap_sub(sqes_ptr));
+        }
+        sq_mask := load_u32(ring_ptr.wrap_add(sq_off_mask));
+        cq_mask := load_u32(ring_ptr.wrap_add(cq_off_mask));
+        Ring {
+            fd: rfd,
+            ring_ptr,
+            ring_sz,
+            sqes_ptr,
+            sqes_sz,
+            sq_head_ptr: ring_ptr.wrap_add(sq_off_head),
+            sq_tail_ptr: ring_ptr.wrap_add(sq_off_tail),
+            sq_mask,
+            sq_entries,
+            sq_array_ptr: ring_ptr.wrap_add(sq_off_array),
+            cq_head_ptr: ring_ptr.wrap_add(cq_off_head),
+            cq_tail_ptr: ring_ptr.wrap_add(cq_off_tail),
+            cq_mask,
+            cqes_ptr: ring_ptr.wrap_add(cq_off_cqes),
+            pending: 0
+        }
+    }
+
+    pub fn sq_space(&self) -> u32 {
+        head := load_u32(self.sq_head_ptr);
+        tail := load_u32(self.sq_tail_ptr);
+        used := tail.wrap_sub(head);
+        if used >= self.sq_entries {
+            0
+        } else {
+            self.sq_entries.wrap_sub(used)
+        }
+    }
+
+    fn alloc_sqe(&mut self) -> u64 {
+        head := load_u32(self.sq_head_ptr);
+        tail := load_u32(self.sq_tail_ptr);
+        if tail.wrap_sub(head) >= self.sq_entries {
+            return 0;
+        }
+        idx := tail & self.sq_mask;
+        sqe := self.sqes_ptr.wrap_add(idx.u64().wrap_mul(64));
+        mut z: u64 = 0;
+        while z < 64 {
+            store_u64(sqe.wrap_add(z), 0);
+            z = z.wrap_add(8);
+        }
+        store_u32(self.sq_array_ptr.wrap_add(idx.u64().wrap_mul(4)), idx);
+        store_u32(self.sq_tail_ptr, tail.wrap_add(1));
+        self.pending = self.pending.wrap_add(1);
+        sqe
+    }
+
+    pub fn prep_nop(&mut self, user_data: u64) -> bool {
+        sqe := self.alloc_sqe();
+        if sqe == 0 {
+            return false;
+        }
+        store_u8(sqe, IORING_OP_NOP);
+        store_u64(sqe.wrap_add(32), user_data);
+        true
+    }
+
+    pub unsafe fn prep_openat(
+        &mut self,
+        dir_fd: i32,
+        path_cstr_addr: u64,
+        open_flags: u32,
+        user_data: u64,
+        sqe_flags: u8
+    ) -> bool {
+        sqe := self.alloc_sqe();
+        if sqe == 0 {
+            return false;
+        }
+        store_u8(sqe, IORING_OP_OPENAT);
+        store_u8(sqe.wrap_add(1), sqe_flags);
+        store_i32(sqe.wrap_add(4), dir_fd);
+        store_u64(sqe.wrap_add(16), path_cstr_addr);
+        store_u32(sqe.wrap_add(28), open_flags);
+        store_u64(sqe.wrap_add(32), user_data);
+        true
+    }
+
+    pub unsafe fn prep_read(
+        &mut self,
+        fd: i32,
+        buf_addr: u64,
+        len: u32,
+        offset: u64,
+        user_data: u64,
+        sqe_flags: u8
+    ) -> bool {
+        sqe := self.alloc_sqe();
+        if sqe == 0 {
+            return false;
+        }
+        store_u8(sqe, IORING_OP_READ);
+        store_u8(sqe.wrap_add(1), sqe_flags);
+        store_i32(sqe.wrap_add(4), fd);
+        store_u64(sqe.wrap_add(8), offset);
+        store_u64(sqe.wrap_add(16), buf_addr);
+        store_u32(sqe.wrap_add(24), len);
+        store_u64(sqe.wrap_add(32), user_data);
+        true
+    }
+
+    pub fn prep_close(&mut self, fd: i32, user_data: u64) -> bool {
+        sqe := self.alloc_sqe();
+        if sqe == 0 {
+            return false;
+        }
+        store_u8(sqe, IORING_OP_CLOSE);
+        store_i32(sqe.wrap_add(4), fd);
+        store_u64(sqe.wrap_add(32), user_data);
+        true
+    }
+
+    pub fn submit_and_wait(&mut self, min_complete: u32) -> io::Error!u32 {
+        to_submit := self.pending;
+        flags := if min_complete > 0 { IORING_ENTER_GETEVENTS } else { 0 };
+        loop {
+            r := unsafe {
+                host::raw_syscall6(
+                    SYS_IO_URING_ENTER,
+                    self.fd,
+                    to_submit.u64(),
+                    min_complete.u64(),
+                    flags,
+                    0,
+                    0
+                )
+            };
+            if r == 0u64.wrap_sub(4) {
+                continue;
+            }
+            if r > 18446744073709547520 {
+                return io::from_errno(0u64.wrap_sub(r));
+            }
+            self.pending = 0;
+            return r.u32();
+        }
+    }
+
+    pub fn pop_cqe(&mut self) -> Cqe? {
+        head := load_u32(self.cq_head_ptr);
+        tail := load_u32(self.cq_tail_ptr);
+        if head == tail {
+            return None;
+        }
+        idx := head & self.cq_mask;
+        cqe := self.cqes_ptr.wrap_add(idx.u64().wrap_mul(16));
+        ud := unsafe { from_exposed<u64>(cqe).read_unaligned() };
+        res := load_i32(cqe.wrap_add(8));
+        flags := load_u32(cqe.wrap_add(12));
+        store_u32(self.cq_head_ptr, head.wrap_add(1));
+        Some(Cqe { user_data: ud, res, flags })
+    }
+
+    pub fn close(self) {
+        Ring { fd, ring_ptr, ring_sz, sqes_ptr, sqes_sz, .. } := self;
+        _ := unsafe { host::munmap(sqes_ptr, sqes_sz) };
+        _ := unsafe { host::munmap(ring_ptr, ring_sz) };
+        _ := host::close(fd);
+    }
+}

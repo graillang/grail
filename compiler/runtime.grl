@@ -6815,6 +6815,7 @@ fn rt_thread_join(handle: u64) -> u64 {
 //   3600..3840   stack-fault report scratch  rt_stack_report_words      main-stack-overflow
 //   3840..3856   Windows I/O scratch          os-windows                 --
 //   3856..3880   completion-port outputs     rt_os_reactor_loop         Windows
+//   3896         Linux 6-arg syscall stub    rt_state_syscall6_stub     fast-fs
 //
 // Not a claim: thread-record word 48 (raw_state() + 176 for the main thread). os-windows keeps the
 // per-thread WaitOnAddress expected value there; on Linux it is the running block's foreign-call pair
@@ -6855,6 +6856,9 @@ fn rt_state_sites_offer() -> u64 {
 // pthread_create; 0 everywhere else, and then the runtime clones its own threads.
 fn rt_state_host_thread() -> u64 {
     return raw_state() + 3216;
+}
+fn rt_state_syscall6_stub() -> u64 {
+    return raw_state() + 3896;
 }
 // ---- structured parallel calls ----------------------------------------------------------------
 // Map descriptor (a job record used as storage, state word 32 left DONE so a stale queue entry can
@@ -7496,7 +7500,7 @@ fn rt_env_is(name: u64, value: u64) -> u64 {
 
 // Scheduler block (raw_state()+72, raw_map: infrastructure, not counted as user allocation):
 //  32 worker count  40 reactor handle  48 fence descriptor  56 reactor batch epoch
-//  64 blocking-call warning flag  72 worker array
+//  64 blocking-call warning flag  72 worker array  80 reactor init state (0 uninit, 1 opening, 2 ready)
 // 104 timer lock  112 timer count  120 timer capacity
 // 128 timer entries (Linux: a min-heap; Windows: one entry per pending sleep)  136 holder of the external slot (0 none);
 // the worker array has one block more than the worker count, the external slot's
@@ -7549,14 +7553,11 @@ fn rt_sched() -> u64 {
         return s;
     }
     if raw_atomic_cas(state + 80, 0, 1) == 0 {
-        made := raw_map(4096);
+        // One contiguous mapping for the scheduler block (4096), task ring (65536), yield ring
+        // (65536) and worker pointer array (4096; max 65 * 8 = 520 bytes) to avoid 4 separate mmaps.
+        made := raw_map(139264);
         if rt_error(made) {
             rt_abort();
-        }
-        if rt_os_reactor() != 0 {
-            // A platform whose reactor cannot be created is not fatal: tasks still run, and the
-            // operations that wanted it fall back to the offload path (rt_os_timer/rt_os_ready).
-            raw_store(made + 40, rt_os_reactor_open(made));
         }
         mut workers := rt_env_number(b"GRAIL_WORKERS=");
         if workers == 0 {
@@ -7573,18 +7574,15 @@ fn rt_sched() -> u64 {
         }
         raw_store(made + 32, workers);
         ring := rt_task_ring(made);
-        raw_store(ring + 80, raw_map(65536));
+        raw_store(ring + 80, made + 4096);
         raw_store(ring + 88, 8192);
         yields := rt_yield_ring(made);
-        raw_store(yields + 80, raw_map(65536));
+        raw_store(yields + 80, made + 69632);
         raw_store(yields + 88, 8192);
         // One block more than there are workers: the external slot (rt_external_take), which a
         // thread that is not a worker - main, a render thread - holds while it is inside a
         // parallel call, so its forks go on a deque of their own instead of the locked ring.
-        array := raw_map((workers + 1) * 8);
-        if rt_error(array) {
-            rt_abort();
-        }
+        array := made + 135168;
         raw_store(made + 72, array);
         mut i := 0;
         while i <= workers {
@@ -7603,6 +7601,29 @@ fn rt_sched() -> u64 {
     }
     return raw_atomic_load(state + 72);
 }
+// Lazily initialize the platform readiness/timer reactor and start its thread on the first
+// timer or suspending-fd wait so pure compute/CLI pools pay zero reactor setup cost.
+fn rt_ensure_reactor(s: u64) -> u64 {
+    if rt_os_reactor() == 0 {
+        return 0;
+    }
+    if raw_atomic_load(s + 80) == 2 {
+        return raw_load(s + 40);
+    }
+    if raw_atomic_cas(s + 80, 0, 1) == 0 {
+        h := rt_os_reactor_open(s);
+        raw_store(s + 40, h);
+        if h != 0 {
+            rt_thread_spawn_detached(rt_reactor, s);
+        }
+        raw_atomic_store(s + 80, 2);
+        return h;
+    }
+    while raw_atomic_load(s + 80) != 2 {
+        rt_syscall_low(24, 0, 0, 0);
+    }
+    return raw_load(s + 40);
+}
 fn rt_sched_start(s: u64) -> u64 {
     array := raw_load(s + 72);
     workers := raw_load(s + 32);
@@ -7610,9 +7631,6 @@ fn rt_sched_start(s: u64) -> u64 {
     while i < workers {
         rt_thread_spawn_detached(rt_worker_thread, raw_load(array + i * 8));
         i += 1;
-    }
-    if raw_load(s + 40) != 0 {
-        rt_thread_spawn_detached(rt_reactor, s);
     }
     if raw_load(s + 320) == 0 {
         rt_thread_spawn_detached(rt_sysmon, s); // tests must not gain a spare worker
@@ -7789,15 +7807,17 @@ fn rt_deque_capacity() -> u64 {
     return 131072;
 }
 fn rt_sched_worker_new(s: u64, index: u64) -> u64 {
-    w := raw_map(4096);
+    // One contiguous anonymous mapping per worker (demand-paged: untouched deque pages cost zero
+    // physical RAM) instead of 5 separate mmap syscalls per worker.
+    cap := rt_deque_capacity();
+    jcap := rt_job_deque_capacity();
+    jbytes := jcap * 16;
+    total := 4096 + cap * 8 + jbytes * 3;
+    w := raw_map(total);
     if rt_error(w) {
         rt_abort();
     }
-    cap := rt_deque_capacity();
-    buf := raw_map(cap * 8);
-    if rt_error(buf) {
-        rt_abort();
-    }
+    buf := w + 4096;
     raw_store(w, buf);
     raw_store(w + 24, cap - 1);
     raw_store(w + 32, s);
@@ -7816,25 +7836,18 @@ fn rt_sched_worker_new(s: u64, index: u64) -> u64 {
     // The foreign-call counter this block's owner counts in and out (word 320 names it; ffi_marker_*
     // in native.grl, rt_sysmon). It starts as word 304.
     raw_store(w + 320, w + 304);
-    jobs := raw_map(rt_job_deque_capacity() * 16);
-    if rt_error(jobs) {
-        rt_abort();
-    }
-    raw_store(w + 128, jobs);
-    raw_store(w + 152, rt_job_deque_capacity() - 1);
-    raw_store(w + 208, rt_job_deque_capacity());
-    // The Frame and Background deques, laid out like the Normal one (2x space for parallel roots).
+    jbase := buf + cap * 8;
+    raw_store(w + 128, jbase + jbytes);
+    raw_store(w + 152, jcap - 1);
+    raw_store(w + 208, jcap);
+    // The Frame (c=0) and Background (c=2) deques, laid out like the Normal (c=1) one.
     mut c := 0;
     while c < 3 {
         if c != 1 {
             d := rt_job_deque(w, c);
-            buf := raw_map(rt_job_deque_capacity() * 16);
-            if rt_error(buf) {
-                rt_abort();
-            }
-            raw_store(d, buf);
-            raw_store(d + 24, rt_job_deque_capacity() - 1);
-            raw_store(d + 80, rt_job_deque_capacity());
+            raw_store(d, jbase + c * jbytes);
+            raw_store(d + 24, jcap - 1);
+            raw_store(d + 80, jcap);
         }
         c += 1;
     }
@@ -8597,14 +8610,14 @@ fn rt_job_deque_capacity() -> u64 {
     return 8192;
 }
 fn rt_jobs_create(workers: u64) -> u64 {
-    j := raw_map(4096);
+    j := raw_map(200704);
     if rt_error(j) {
         rt_abort();
     }
     mut c := 0;
     while c < 3 {
         ring := rt_job_ring_at(j, c);
-        raw_store(ring + 80, raw_map(65536));
+        raw_store(ring + 80, j + 4096 + c * 65536);
         raw_store(ring + 88, 8192);
         c += 1;
     }
@@ -10542,8 +10555,8 @@ fn rt_reactor_fence() -> u64 {
     if s == 0 {
         return 0;
     }
-    if raw_load(s + 40) == 0 {
-        return 0; // the platform had no reactor to start
+    if (raw_atomic_load(s + 80) != 2) || (raw_load(s + 40) == 0) {
+        return 0; // reactor was never started or platform had none
     }
     epoch := raw_atomic_load(s + 56);
     rt_os_reactor_fence(s);
@@ -10787,7 +10800,7 @@ fn rt_fd_unlink(e: u64, dir: u64, node: u64) -> u64 {
 // may have waited on calls it before close(2) (f_host_close).
 fn rt_fd_forget(fd: u64) -> u64 {
     s := raw_atomic_load(raw_state() + 72);
-    if (s == 0) || (raw_load(s + 40) == 0) {
+    if (s == 0) || (raw_atomic_load(s + 80) != 2) || (raw_load(s + 40) == 0) {
         return 0;
     }
     e := rt_fd_peek(s, fd);
@@ -10830,7 +10843,7 @@ fn rt_wait_fd_until(fd: u64, events: u64, deadline_ns: u64) -> u64 {
         }
     }
     s := rt_sched();
-    if (rt_os_ready() == 0) || (raw_load(s + 40) == 0) {
+    if (rt_os_ready() == 0) || (rt_ensure_reactor(s) == 0) {
         // No readiness source (Windows' completion port, or a reactor that could not be made).
         return rt_offload(rt_os_poll_fd, fd, events, deadline_ns);
     }
@@ -11039,7 +11052,7 @@ fn f_host_read_fd(fd: u64, asked: u64) -> u64 {
         rt_reserveb(out, max);
         buf = raw_load(out);
     } else {
-        buf = rt_alloc(max);
+        buf = rt_alloc_unzeroed(max);
     }
     while true {
         n := rt_io(rt_read_now, fd, buf, max);
@@ -11135,13 +11148,14 @@ fn rt_pread_now(fd: u64, buf: u64, max: u64, at: u64) -> u64 {
     return rt_syscall4(17, fd, buf, max, at);
 }
 // Writes everything (suspending while the pipe is full); returns bytes written.
+// Zero-copy: `data` is already a contiguous byte slice `{ptr, len}`.
 fn f_host_write_fd(fd: u64, data: u64) -> u64 {
     rt_set_io_error(0);
-    packed := rt_pack(data);
+    ptr := raw_load(data);
     length := rt_len(data);
     mut done := 0;
     while done < length {
-        n := rt_io(rt_write_now, fd, packed + done, length - done);
+        n := rt_io(rt_write_now, fd, ptr + done, length - done);
         if n == 0.wrap_sub(4) {
             continue;
         }
@@ -11162,9 +11176,78 @@ fn f_host_write_fd(fd: u64, data: u64) -> u64 {
             done += n;
         }
     }
-    rt_free(packed);
     rt_view_free(data);
     return done;
+}
+// Fast low-level OS file/directory/mmap/syscall6 entry points (portable across OS layers).
+// `dir_fd == ~0` means AT_FDCWD; `flags`: bit 0 = O_DIRECTORY, bit 1 = O_NOFOLLOW.
+fn f_host_openat(dir_fd: u64, path: u64, flags: u64) -> u64 {
+    name := rt_cstr(path);
+    rt_view_free(path);
+    if name == 0 {
+        return 0.wrap_sub(22);
+    }
+    fd := rt_os_openat(dir_fd, name, flags);
+    rt_free(name);
+    return fd;
+}
+fn f_host_getdents(dir_fd: u64, out: u64) -> u64 {
+    rt_set_io_error(0);
+    max := rt_len(out);
+    if max == 0 {
+        return 0;
+    }
+    n := rt_os_getdents(dir_fd, raw_load(out), max);
+    if rt_error(n) {
+        rt_set_io_error(0.wrap_sub(n));
+        return 0;
+    }
+    return n;
+}
+fn f_host_fstat_into(fd: u64, out: u64) -> u64 {
+    if rt_len(out) < 6 {
+        return 22;
+    }
+    return rt_os_fstat_into(fd, raw_load(out));
+}
+fn f_host_fstatat_into(dir_fd: u64, path: u64, follow: u64, out: u64) -> u64 {
+    name := rt_cstr(path);
+    rt_view_free(path);
+    if name == 0 {
+        return 22;
+    }
+    if rt_len(out) < 6 {
+        rt_free(name);
+        return 22;
+    }
+    r := rt_os_fstatat_into(dir_fd, name, follow, raw_load(out));
+    rt_free(name);
+    return r;
+}
+fn f_host_mmap_ro(fd: u64, len: u64) -> u64 {
+    rt_set_io_error(0);
+    if len == 0 {
+        return 0;
+    }
+    r := rt_os_mmap_ro(fd, len);
+    if rt_error(r) {
+        rt_set_io_error(0.wrap_sub(r));
+        return 0;
+    }
+    return r;
+}
+fn f_host_munmap(addr: u64, len: u64) -> u64 {
+    if (addr == 0) || (len == 0) {
+        return 0;
+    }
+    r := rt_os_munmap(addr, len);
+    if rt_error(r) {
+        return 0.wrap_sub(r);
+    }
+    return 0;
+}
+fn f_host_raw_syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    return rt_os_syscall6(nr, a0, a1, a2, a3, a4, a5);
 }
 // Track user-created TCP socket descriptors in infrastructure pages (raw_state() + 3224 lock,
 // + 3232 head of linked 4096-byte pages: word 0 = next page, word 1 = count <= 510, words 2.. = fds)
@@ -16189,6 +16272,9 @@ fn rt_timer_arm(s: u64, t: u64, ms: u64) -> u64 {
         raw_store(rt_test_node(s, t) + 24, raw_load(s + 336) + ms);
         return 0;
     }
+    if rt_ensure_reactor(s) == 0 {
+        return 1;
+    }
     return rt_os_timer(s, t, ms);
 }
 fn rt_timer_done(s: u64, t: u64) -> u64 {
@@ -16197,6 +16283,9 @@ fn rt_timer_done(s: u64, t: u64) -> u64 {
         if node != 0 {
             raw_store(node + 24, 0);
         }
+        return 0;
+    }
+    if (raw_atomic_load(s + 80) != 2) || (raw_load(s + 40) == 0) {
         return 0;
     }
     return rt_os_timer_done(s, t);

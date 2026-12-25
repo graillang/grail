@@ -55065,6 +55065,9 @@ fn fx_host_class_root(name: &[u8]) -> u64 {
         || same(name, "f_host_flock") || same(name, "f_host_sync_fd") || same(name, "f_host_sync_dir")
         || same(name, "f_host_cwd") || same(name, "f_host_pipe") || same(name, "f_host_read_fd")
         || same(name, "f_host_read_into") || same(name, "f_host_read_at")
+        || same(name, "f_host_openat") || same(name, "f_host_getdents")
+        || same(name, "f_host_fstat_into") || same(name, "f_host_fstatat_into")
+        || same(name, "f_host_mmap_ro") || same(name, "f_host_munmap") || same(name, "f_host_raw_syscall6")
         || same(name, "f_host_write_fd") || same(name, "f_host_close") || same(name, "f_host_ready")
         || same(name, "f_host_wait_fd_until") {
         return FX_HC_FS;
@@ -55265,6 +55268,9 @@ fn fx_is_host_root(name: &[u8]) -> bool {
         copy_bytes("f_host_tcp_port"), copy_bytes("f_host_tcp_accept"),
         copy_bytes("f_host_pipe"), copy_bytes("f_host_read_fd"), copy_bytes("f_host_write_fd"),
         copy_bytes("f_host_read_into"), copy_bytes("f_host_read_at"),
+        copy_bytes("f_host_openat"), copy_bytes("f_host_getdents"),
+        copy_bytes("f_host_fstat_into"), copy_bytes("f_host_fstatat_into"),
+        copy_bytes("f_host_mmap_ro"), copy_bytes("f_host_munmap"), copy_bytes("f_host_raw_syscall6"),
         copy_bytes("f_host_close"), copy_bytes("f_host_ready"), copy_bytes("f_host_wait_fd_until"),
         copy_bytes("f_host_now_ms"), copy_bytes("f_host_now_us"), copy_bytes("f_host_now_ns"), copy_bytes("f_host_wall_ms"),
         copy_bytes("f_host_sleep_ms"), copy_bytes("f_host_sleep_until_ms"),
@@ -55287,7 +55293,10 @@ fn fx_is_block_root(name: &[u8]) -> bool {
         copy_bytes("rt_read_now"), copy_bytes("rt_pread_now"), copy_bytes("rt_write_now"), copy_bytes("rt_write_all"),
         copy_bytes("rt_write_std"),
         copy_bytes("rt_read_file_blocking"), copy_bytes("rt_write_file_blocking"),
-        copy_bytes("f_host_open"), copy_bytes("f_host_close"), copy_bytes("f_host_list_dir"),
+        copy_bytes("f_host_open"), copy_bytes("f_host_openat"), copy_bytes("f_host_close"),
+        copy_bytes("f_host_list_dir"), copy_bytes("f_host_getdents"),
+        copy_bytes("f_host_fstat_into"), copy_bytes("f_host_fstatat_into"),
+        copy_bytes("f_host_mmap_ro"), copy_bytes("f_host_raw_syscall6"),
         copy_bytes("f_host_mkdir"), copy_bytes("f_host_create_dir"), copy_bytes("f_host_remove"),
         // Path lookup and metadata changes can wait on the filesystem. flock's
         // operation word is dynamic, so it may request a blocking lock.
@@ -64527,7 +64536,7 @@ fn array_record_elem(c: &mut C, elem: u64) -> bool {
         return false;
     }
     k := ty_kind(&mut c, ty);
-    if (k == 5) || (k == 27) || (borrowed_object(&mut c, ty) != 0) {
+    if (k == 5) || (k == 27) || (borrowed_object(&mut c, ty) != 0) || is_simd(&mut c, ty) {
         return true;
     }
     return (k == 8) && ((is_c_record(&mut c, ty) != 0) || framable(&mut c, ty));
@@ -64762,7 +64771,7 @@ fn array_store_elem(c: &mut C, addr: u64, elem: u64, value: Val) {
     if array_record_elem(&mut c, elem) {
         // Shared views (`&str`, `&[T]`) are copied as 16-byte pairs without moving the source binding.
         ek := ty_kind(&mut c, base_type(&mut c, elem));
-        if !(((ek == 5) || (ek == 27) || (borrowed_object(&mut c, elem) != 0)) && (ty_mode(&mut c, elem) == 0)) {
+        if !(((ek == 5) || (ek == 27) || (borrowed_object(&mut c, elem) != 0)) && (ty_mode(&mut c, elem) == 0)) && !is_simd(&mut c, elem) {
             move_out(&mut c, val(value.t, value.ty));
         }
         if is_c_record(&mut c, elem) != 0 {
@@ -65262,6 +65271,13 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: []u8, brac
         }
         release_temporary(&mut c, slot);
         return val(result, elem);
+    }
+    if (access == 0) && !projection_ahead(&mut c) && is_simd(&mut c, elem) {
+        copied := frame_copy(&mut c, slot, elem);
+        release_temporary(&mut c, slot);
+        c.temps.push(copied);
+        copy_place(&mut c, copied, elem);
+        return val(copied, elem);
     }
     if (access == 0) && !projection_ahead(&mut c) && is_borrow_copy_record(&mut c, elem) && framed(&mut c, elem) {
         copied := frame_copy(&mut c, slot, elem);
@@ -92143,8 +92159,8 @@ fn direct(c: &mut C, alias: u64) -> bool {
     }
     ty := base_type(&mut c, alias);
     if borrowed_object(&mut c, ty) != 0 { return true; }
-    // An array value is the address of its bytes, as a record's is; so is a view's (its pair).
-    if (ty_kind(&mut c, ty) == 32) || (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) {
+    // An array value is the address of its bytes, as a record's is; so is a view's (its pair) or SIMD vector's.
+    if (ty_kind(&mut c, ty) == 32) || (ty_kind(&mut c, ty) == 5) || (ty_kind(&mut c, ty) == 27) || is_simd(&mut c, ty) {
         return true;
     }
     if ty_kind(&mut c, ty) != 8 {
@@ -106531,13 +106547,37 @@ fn host_fn(c: &mut C, name: &[u8], ret: u64) {
         c.params.push(0);
         c.params.push(0);
     }
-    // read_into(fd, buffer) and read_at(fd, offset, buffer): how many bytes arrived in the buffer.
-    if same(name, "read_into") || same(name, "read_at") {
+    // read_into(fd, buffer), getdents(fd, buffer) and read_at(fd, offset, buffer).
+    if same(name, "read_into") || same(name, "read_at") || same(name, "getdents") {
         c.params.push(0);
         if same(name, "read_at") {
             c.params.push(0);
         }
         c.params.push(intern_full(&mut c, 5, 0, 1, []u64()));
+    }
+    if same(name, "openat") {
+        c.params.push(0);
+        c.params.push(4);
+        c.params.push(0);
+    }
+    if same(name, "fstat_into") {
+        c.params.push(0);
+        c.params.push(intern_full(&mut c, 27, 0, 1, []u64()));
+    }
+    if same(name, "fstatat_into") {
+        c.params.push(0);
+        c.params.push(4);
+        c.params.push(0);
+        c.params.push(intern_full(&mut c, 27, 0, 1, []u64()));
+    }
+    if same(name, "mmap_ro") || same(name, "munmap") {
+        c.params.push(0);
+        c.params.push(0);
+    }
+    if same(name, "raw_syscall6") {
+        for _ in 7 {
+            c.params.push(0);
+        }
     }
     if same(name, "env")
         || same(name, "exists")
@@ -116587,6 +116627,13 @@ pub fn run_compiler() -> u64 {
     host_fn(&mut c, "sync_fd", 0);
     host_fn(&mut c, "sync_dir", 0);
     host_fn(&mut c, "cwd", 2);
+    host_fn(&mut c, "openat", 0);
+    host_fn(&mut c, "getdents", 0);
+    host_fn(&mut c, "fstat_into", 0);
+    host_fn(&mut c, "fstatat_into", 0);
+    host_fn_unsafe(&mut c, "mmap_ro", 0);
+    host_fn_unsafe(&mut c, "munmap", 0);
+    host_fn_unsafe(&mut c, "raw_syscall6", 0);
     argc := host::argc();
     mut report_inputs := false;
     mut report_reuse := false;
