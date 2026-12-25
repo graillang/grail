@@ -1286,13 +1286,27 @@ fn swar4_non_dec(d: u32) -> u32 {
 }
 
 fn swar4_dec(d: u32) -> u64 {
-    t1 := d.wrap_mul(2561u32) >> 8;
-    ((t1 & 0x00FF_00FFu32).wrap_mul(6553601u32) >> 16).u64()
+    t1 := (d.u64().wrap_mul(2561) >> 8) & 0x00FF_00FF;
+    (t1.wrap_mul(6553601) >> 16) & 0xFFFF
 }
 
-fn parse_u64_long(data: u64, n: u64) -> u64? {
-    mut i: u64 = 0;
+fn parse_u64_slow(data: u64, n: u64) -> u64? {
     unsafe {
+        if n == 20 {
+            d0 := from_exposed<u64>(data).read_unaligned() ^ 0x3030_3030_3030_3030;
+            d1 := from_exposed<u64>(data.wrap_add(8)).read_unaligned() ^ 0x3030_3030_3030_3030;
+            d2 := from_exposed<u32>(data.wrap_add(16)).read_unaligned() ^ 0x3030_3030u32;
+            if (swar8_non_dec(d0) | swar8_non_dec(d1) | swar8_non_dec(d2.u64())) != 0 {
+                return None;
+            }
+            hi16 := swar8_dec(d0).wrap_mul(100000000).wrap_add(swar8_dec(d1));
+            lo := swar4_dec(d2);
+            if (hi16 > 1844_6744_0737_0955) || ((hi16 == 1844_6744_0737_0955) && (lo > 1615)) {
+                return None;
+            }
+            return Some(hi16.wrap_mul(10000).wrap_add(lo));
+        }
+        mut i: u64 = 0;
         while (i < n) && (from_exposed<u8>(data.wrap_add(i)).read() == b'0') {
             i = i.wrap_add(1);
         }
@@ -1316,68 +1330,12 @@ fn parse_u64_long(data: u64, n: u64) -> u64? {
     }
 }
 
-fn parse_u64_wide(data: u64, n: u64) -> u64? {
-    unsafe {
-        d0 := from_exposed<u64>(data).read_unaligned() ^ 0x3030_3030_3030_3030;
-        if swar8_non_dec(d0) != 0 {
-            return None;
-        }
-        n0 := swar8_dec(d0);
-        if n <= 16 {
-            tail := n.wrap_sub(8);
-            d1 := from_exposed<u64>(data.wrap_add(tail)).read_unaligned() ^ 0x3030_3030_3030_3030;
-            m1 := d1 & DEC_SWAR_TBL[tail.wrap_add(9)];
-            if swar8_non_dec(m1) != 0 {
-                return None;
-            }
-            return Some(n0.wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar8_dec(m1)));
-        }
-        d1 := from_exposed<u64>(data.wrap_add(8)).read_unaligned() ^ 0x3030_3030_3030_3030;
-        if swar8_non_dec(d1) != 0 {
-            return None;
-        }
-        hi16 := n0.wrap_mul(100000000).wrap_add(swar8_dec(d1));
-        tail := n.wrap_sub(16);
-        d2 := from_exposed<u32>(data.wrap_add(n.wrap_sub(4))).read_unaligned() ^ 0x3030_3030u32;
-        m2 := d2 & DEC_SWAR_TBL[tail.wrap_add(18)].wrap_u32();
-        if swar4_non_dec(m2) != 0 {
-            return None;
-        }
-        lo := swar4_dec(m2);
-        if (n == 20)
-            && ((hi16 > 1844_6744_0737_0955) || ((hi16 == 1844_6744_0737_0955) && (lo > 1615))) {
-            return None;
-        }
-        Some(hi16.wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(lo))
-    }
-}
-
-fn parse_u64_mid(data: u64, n: u64) -> u64? {
-    unsafe {
-        if n.wrap_sub(4) <= 3 {
-            d0 := from_exposed<u32>(data).read_unaligned() ^ 0x3030_3030u32;
-            if swar4_non_dec(d0) != 0 {
-                return None;
-            }
-            n0 := swar4_dec(d0);
-            tail := n.wrap_sub(4);
-            d1 := from_exposed<u32>(data.wrap_add(tail)).read_unaligned() ^ 0x3030_3030u32;
-            m1 := d1 & DEC_SWAR_TBL[tail.wrap_add(18)].wrap_u32();
-            if swar4_non_dec(m1) != 0 {
-                return None;
-            }
-            return Some(n0.wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar4_dec(m1)));
-        }
-        if n == 0 {
-            return None;
-        }
-        parse_u64_long(data, n)
-    }
-}
-
 fn parse_u64_raw(data: u64, n: u64) -> u64? {
     unsafe {
-        if n.wrap_sub(1) < 3 {
+        if n < 4 {
+            if n == 0 {
+                return None;
+            }
             c0 := from_exposed<u8>(data).read().wrap_sub(48);
             c1 := from_exposed<u8>(data.wrap_add(n >> 1)).read().wrap_sub(48);
             c2 := from_exposed<u8>(data.wrap_add(n.wrap_sub(1))).read().wrap_sub(48);
@@ -1393,10 +1351,44 @@ fn parse_u64_raw(data: u64, n: u64) -> u64? {
             }
             return Some(v);
         }
-        if n.wrap_sub(8) <= 12 {
-            return parse_u64_wide(data, n);
+        if n < 8 {
+            tail := n.wrap_sub(4);
+            d0 := from_exposed<u32>(data).read_unaligned() ^ 0x3030_3030u32;
+            d1 := from_exposed<u32>(data.wrap_add(tail)).read_unaligned() ^ 0x3030_3030u32;
+            m1 := d1 & DEC_SWAR_TBL[tail.wrap_add(18)].wrap_u32();
+            w := d0.u64() | (m1.u64() << 32);
+            if swar8_non_dec(w) != 0 {
+                return None;
+            }
+            t1 := w.wrap_mul(2561) >> 8;
+            t2 := (t1 & 0x00FF_00FF_00FF_00FF).wrap_mul(6553601) >> 16;
+            return Some((t2 & 0xFFFF).wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(t2 >> 32));
         }
-        parse_u64_mid(data, n)
+        if n <= 16 {
+            tail := n.wrap_sub(8);
+            d0 := from_exposed<u64>(data).read_unaligned() ^ 0x3030_3030_3030_3030;
+            d1 := from_exposed<u64>(data.wrap_add(tail)).read_unaligned() ^ 0x3030_3030_3030_3030;
+            m1 := d1 & DEC_SWAR_TBL[tail.wrap_add(9)];
+            if (swar8_non_dec(d0) | swar8_non_dec(m1)) != 0 {
+                return None;
+            }
+            return Some(swar8_dec(d0).wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar8_dec(m1)));
+        }
+        if n <= 19 {
+            tail := n.wrap_sub(16);
+            d0 := from_exposed<u64>(data).read_unaligned() ^ 0x3030_3030_3030_3030;
+            d1 := from_exposed<u64>(data.wrap_add(8)).read_unaligned() ^ 0x3030_3030_3030_3030;
+            m2 := (
+                from_exposed<u32>(data.wrap_add(n.wrap_sub(4))).read_unaligned() ^ 0x3030_3030u32
+            )
+                & DEC_SWAR_TBL[tail.wrap_add(18)].wrap_u32();
+            if (swar8_non_dec(d0) | swar8_non_dec(d1) | swar8_non_dec(m2.u64())) != 0 {
+                return None;
+            }
+            hi16 := swar8_dec(d0).wrap_mul(100000000).wrap_add(swar8_dec(d1));
+            return Some(hi16.wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar4_dec(m2)));
+        }
+        parse_u64_slow(data, n)
     }
 }
 
@@ -1450,11 +1442,7 @@ impl [u8] {
     }
     // Decimal digits only; None for empty input, other characters or overflow.
     pub fn parse_u64(&self) -> u64? {
-        n := self.len();
-        if n == 0 {
-            return None;
-        }
-        parse_u64_raw(self.data_addr(), n)
+        parse_u64_raw(self.data_addr(), self.len())
     }
     // A decimal floating-point number, correctly rounded to the nearest double (ties to even), as
     // Rust's `str::parse::<f64>` reads it: an optional sign, then digits with an optional `.` (at
