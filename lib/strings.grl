@@ -765,6 +765,172 @@ fn text_slice<a>(view: &a [u8]) -> &a str {
     }
 }
 
+// [0..9]: 10^k for k=0..8; [9..18]: 8-byte LE tail masks for k=0..8; [18..23]: 4-byte LE tail masks for k=0..4.
+static DEC_SWAR_TBL: [23]u64 = [
+    1,
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    0x0000_0000_0000_0000,
+    0xFF00_0000_0000_0000,
+    0xFFFF_0000_0000_0000,
+    0xFFFF_FF00_0000_0000,
+    0xFFFF_FFFF_0000_0000,
+    0xFFFF_FFFF_FF00_0000,
+    0xFFFF_FFFF_FFFF_0000,
+    0xFFFF_FFFF_FFFF_FF00,
+    0xFFFF_FFFF_FFFF_FFFF,
+    0x0000_0000,
+    0xFF00_0000,
+    0xFFFF_0000,
+    0xFFFF_FF00,
+    0xFFFF_FFFF
+];
+
+fn swar8_non_dec(d: u64) -> u64 {
+    (d.wrap_add(0x7676_7676_7676_7676) | d) & 0x8080_8080_8080_8080
+}
+
+fn swar8_dec(d: u64) -> u64 {
+    t1 := d.wrap_mul(2561) >> 8;
+    t2 := (t1 & 0x00FF_00FF_00FF_00FF).wrap_mul(6553601) >> 16;
+    (t2 & 0x0000_FFFF_0000_FFFF).wrap_mul(42949672960001) >> 32
+}
+
+fn swar4_non_dec(d: u32) -> u32 {
+    (d.wrap_add(0x7676_7676u32) | d) & 0x8080_8080u32
+}
+
+fn swar4_dec(d: u32) -> u64 {
+    t1 := d.wrap_mul(2561u32) >> 8;
+    ((t1 & 0x00FF_00FFu32).wrap_mul(6553601u32) >> 16).u64()
+}
+
+fn parse_u64_long(data: u64, n: u64) -> u64? {
+    mut i: u64 = 0;
+    unsafe {
+        while (i < n) && (from_exposed<u8>(data.wrap_add(i)).read() == b'0') {
+            i = i.wrap_add(1);
+        }
+        if i == n {
+            return Some(0);
+        }
+        rem := n.wrap_sub(i);
+        if rem > 20 {
+            return None;
+        }
+        mut value: u64 = 0;
+        while i < n {
+            d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
+            if d > 9 {
+                return None;
+            }
+            value = value.checked_mul(10)?.checked_add(d.u64())?;
+            i = i.wrap_add(1);
+        }
+        Some(value)
+    }
+}
+
+fn parse_u64_wide(data: u64, n: u64) -> u64? {
+    unsafe {
+        d0 := from_exposed<u64>(data).read_unaligned() ^ 0x3030_3030_3030_3030;
+        if swar8_non_dec(d0) != 0 {
+            return None;
+        }
+        n0 := swar8_dec(d0);
+        if n <= 16 {
+            tail := n.wrap_sub(8);
+            d1 := from_exposed<u64>(data.wrap_add(tail)).read_unaligned() ^ 0x3030_3030_3030_3030;
+            m1 := d1 & DEC_SWAR_TBL[tail.wrap_add(9)];
+            if swar8_non_dec(m1) != 0 {
+                return None;
+            }
+            return Some(n0.wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar8_dec(m1)));
+        }
+        d1 := from_exposed<u64>(data.wrap_add(8)).read_unaligned() ^ 0x3030_3030_3030_3030;
+        if swar8_non_dec(d1) != 0 {
+            return None;
+        }
+        hi16 := n0.wrap_mul(100000000).wrap_add(swar8_dec(d1));
+        tail := n.wrap_sub(16);
+        d2 := from_exposed<u32>(data.wrap_add(n.wrap_sub(4))).read_unaligned() ^ 0x3030_3030u32;
+        m2 := d2 & DEC_SWAR_TBL[tail.wrap_add(18)].wrap_u32();
+        if swar4_non_dec(m2) != 0 {
+            return None;
+        }
+        lo := swar4_dec(m2);
+        if (n == 20)
+            && ((hi16 > 1844_6744_0737_0955) || ((hi16 == 1844_6744_0737_0955) && (lo > 1615))) {
+            return None;
+        }
+        Some(hi16.wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(lo))
+    }
+}
+
+fn parse_u64_mid(data: u64, n: u64) -> u64? {
+    unsafe {
+        if n.wrap_sub(4) <= 3 {
+            d0 := from_exposed<u32>(data).read_unaligned() ^ 0x3030_3030u32;
+            if swar4_non_dec(d0) != 0 {
+                return None;
+            }
+            n0 := swar4_dec(d0);
+            tail := n.wrap_sub(4);
+            d1 := from_exposed<u32>(data.wrap_add(tail)).read_unaligned() ^ 0x3030_3030u32;
+            m1 := d1 & DEC_SWAR_TBL[tail.wrap_add(18)].wrap_u32();
+            if swar4_non_dec(m1) != 0 {
+                return None;
+            }
+            return Some(n0.wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar4_dec(m1)));
+        }
+        if n == 0 {
+            return None;
+        }
+        parse_u64_long(data, n)
+    }
+}
+
+fn parse_u64_raw(data: u64, n: u64) -> u64? {
+    unsafe {
+        if n.wrap_sub(1) < 3 {
+            c0 := from_exposed<u8>(data).read().wrap_sub(48);
+            c1 := from_exposed<u8>(data.wrap_add(n >> 1)).read().wrap_sub(48);
+            c2 := from_exposed<u8>(data.wrap_add(n.wrap_sub(1))).read().wrap_sub(48);
+            if (c0 > 9) || (c1 > 9) || (c2 > 9) {
+                return None;
+            }
+            mut v: u64 = c0.u64();
+            if n == 3 {
+                v = v.wrap_mul(10).wrap_add(c1.u64());
+            }
+            if n >= 2 {
+                v = v.wrap_mul(10).wrap_add(c2.u64());
+            }
+            return Some(v);
+        }
+        if n.wrap_sub(8) <= 12 {
+            return parse_u64_wide(data, n);
+        }
+        parse_u64_mid(data, n)
+    }
+}
+
+fn parse_f64_special(rest: &[u8], negative: bool) -> f64? {
+    if strings::ascii_lower_is(rest, "inf") || strings::ascii_lower_is(rest, "infinity") {
+        return Some(float::from_bits_signed(float::INFINITY_BITS, negative));
+    }
+    if strings::ascii_lower_is(rest, "nan") {
+        return Some(float::from_bits_signed(QUIET_NAN_BITS, negative));
+    }
+    None
+}
+
 impl [u8] {
     // The bytes as `&str`, with no copy, when they are valid UTF-8; else where they stop being so.
     pub fn to_str(&self) -> Error!&str {
@@ -809,28 +975,7 @@ impl [u8] {
         if n == 0 {
             return None;
         }
-        if n <= 19 {
-            mut value: u64 = 0;
-            mut i: u64 = 0;
-            while i < n {
-                d := self[i].wrap_sub(48);
-                if d > 9 {
-                    return None;
-                }
-                value = value.wrap_mul(10).wrap_add(d.u64());
-                i = i.wrap_add(1);
-            }
-            return Some(value);
-        }
-        mut value: u64 = 0;
-        for b in self {
-            d := b.wrap_sub(48);
-            if d > 9 {
-                return None;
-            }
-            value = value.checked_mul(10)?.checked_add(d.u64())?;
-        }
-        Some(value)
+        parse_u64_raw(self.data_addr(), n)
     }
     // A decimal floating-point number, correctly rounded to the nearest double (ties to even), as
     // Rust's `str::parse::<f64>` reads it: an optional sign, then digits with an optional `.` (at
@@ -843,105 +988,124 @@ impl [u8] {
         if n == 0 {
             return None;
         }
+        data := self.data_addr();
         mut i: u64 = 0;
         mut negative := false;
-        b0 := self[0];
-        if (b0 == b'+') || (b0 == b'-') {
-            negative = b0 == b'-';
-            i = 1;
-            if i == n {
-                return None;
+        unsafe {
+            b0 := from_exposed<u8>(data).read();
+            if (b0 == b'+') || (b0 == b'-') {
+                negative = b0 == b'-';
+                i = 1;
+                if i == n {
+                    return None;
+                }
             }
-        }
-        int_start := i;
-        mut w: u64 = 0;
-        while i < n {
-            d := self[i].wrap_sub(48);
-            if d > 9 {
-                break;
+            int_start := i;
+            mut w: u64 = 0;
+            while n.wrap_sub(i) >= 8 {
+                d8 := from_exposed<u64>(data.wrap_add(i)).read_unaligned() ^ 0x3030_3030_3030_3030;
+                if swar8_non_dec(d8) != 0 {
+                    break;
+                }
+                w = w.wrap_mul(100000000).wrap_add(swar8_dec(d8));
+                i = i.wrap_add(8);
             }
-            w = w.wrap_mul(10).wrap_add(d.u64());
-            i = i.wrap_add(1);
-        }
-        int_end := i;
-        mut frac_start := i;
-        mut frac_end := i;
-        if (i < n) && (self[i] == b'.') {
-            i = i.wrap_add(1);
-            frac_start = i;
             while i < n {
-                d := self[i].wrap_sub(48);
+                d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
                 if d > 9 {
                     break;
                 }
                 w = w.wrap_mul(10).wrap_add(d.u64());
                 i = i.wrap_add(1);
             }
-            frac_end = i;
-        }
-        int_len := int_end.wrap_sub(int_start);
-        frac_len := frac_end.wrap_sub(frac_start);
-        total_digits := int_len.wrap_add(frac_len);
-        if total_digits == 0 {
-            first := self[int_start];
-            if ((first | 32) == b'i') || ((first | 32) == b'n') {
-                rest := self[int_start..n];
-                if strings::ascii_lower_is(rest, "inf")
-                    || strings::ascii_lower_is(rest, "infinity") {
-                    return Some(float::from_bits_signed(float::INFINITY_BITS, negative));
-                }
-                if strings::ascii_lower_is(rest, "nan") {
-                    return Some(float::from_bits_signed(QUIET_NAN_BITS, negative));
-                }
-            }
-            return None;
-        }
-        mut exponent: i64 = 0;
-        if (i < n) && ((self[i] == b'e') || (self[i] == b'E')) {
-            i = i.wrap_add(1);
-            mut exp_negative := false;
-            if (i < n) && ((self[i] == b'+') || (self[i] == b'-')) {
-                exp_negative = self[i] == b'-';
+            int_end := i;
+            mut frac_start := i;
+            mut frac_end := i;
+            if (i < n) && (from_exposed<u8>(data.wrap_add(i)).read() == b'.') {
                 i = i.wrap_add(1);
+                frac_start = i;
+                while n.wrap_sub(i) >= 8 {
+                    d8 := from_exposed<u64>(data.wrap_add(i)).read_unaligned()
+                        ^ 0x3030_3030_3030_3030;
+                    if swar8_non_dec(d8) != 0 {
+                        break;
+                    }
+                    w = w.wrap_mul(100000000).wrap_add(swar8_dec(d8));
+                    i = i.wrap_add(8);
+                }
+                while i < n {
+                    d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
+                    if d > 9 {
+                        break;
+                    }
+                    w = w.wrap_mul(10).wrap_add(d.u64());
+                    i = i.wrap_add(1);
+                }
+                frac_end = i;
             }
-            if (i == n) || (self[i].wrap_sub(48) > 9) {
+            int_len := int_end.wrap_sub(int_start);
+            frac_len := frac_end.wrap_sub(frac_start);
+            total_digits := int_len.wrap_add(frac_len);
+            if total_digits == 0 {
+                first := from_exposed<u8>(data.wrap_add(int_start)).read();
+                if ((first | 32) == b'i') || ((first | 32) == b'n') {
+                    return parse_f64_special(self[int_start..n], negative);
+                }
                 return None;
             }
-            while i < n {
-                d := self[i].wrap_sub(48);
-                if d > 9 {
-                    break;
+            mut exponent: i64 = 0;
+            if i < n {
+                eb := from_exposed<u8>(data.wrap_add(i)).read();
+                if (eb == b'e') || (eb == b'E') {
+                    i = i.wrap_add(1);
+                    mut exp_negative := false;
+                    if i < n {
+                        sb := from_exposed<u8>(data.wrap_add(i)).read();
+                        if (sb == b'+') || (sb == b'-') {
+                            exp_negative = sb == b'-';
+                            i = i.wrap_add(1);
+                        }
+                    }
+                    if (i == n) || (from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48) > 9) {
+                        return None;
+                    }
+                    while i < n {
+                        d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
+                        if d > 9 {
+                            break;
+                        }
+                        if exponent < 1000000000000i64 {
+                            exponent = exponent.wrap_mul(10).wrap_add(d.u64().wrap_i64());
+                        }
+                        i = i.wrap_add(1);
+                    }
+                    if exp_negative {
+                        exponent = 0i64.wrap_sub(exponent);
+                    }
                 }
-                if exponent < 1000000000000i64 {
-                    exponent = exponent.wrap_mul(10).wrap_add(d.u64().wrap_i64());
+            }
+            if i != n {
+                return None;
+            }
+            // Single-pass exact fast path (Clinger + Eisel-Lemire): <= 19 total digits never overflows
+            // u64 (`10^19 - 1 < u64::MAX`), and `w` is exact even with leading zeros.
+            if total_digits <= 19 {
+                if w == 0 {
+                    return Some(if negative { -0.0 } else { 0.0 });
                 }
-                i = i.wrap_add(1);
+                q := exponent.wrap_sub(frac_len.wrap_i64());
+                bits := float::fast_digits_to_bits(w, q);
+                if bits != float::FAST_ERROR {
+                    return Some(float::from_bits_signed(bits, negative));
+                }
             }
-            if exp_negative {
-                exponent = 0i64.wrap_sub(exponent);
-            }
+            magnitude := float::digits_to_bits(
+                self[int_start..int_end],
+                self[frac_start..frac_end],
+                exponent
+            );
+            Some(float::from_bits_signed(magnitude, negative))
         }
-        if i != n {
-            return None;
-        }
-        // Single-pass exact fast path (Clinger + Eisel-Lemire): <= 19 total digits never overflows
-        // u64 (`10^19 - 1 < u64::MAX`), and `w` is exact even with leading zeros.
-        if total_digits <= 19 {
-            if w == 0 {
-                return Some(if negative { -0.0 } else { 0.0 });
-            }
-            q := exponent.wrap_sub(frac_len.wrap_i64());
-            bits := float::fast_digits_to_bits(w, q);
-            if bits != float::FAST_ERROR {
-                return Some(float::from_bits_signed(bits, negative));
-            }
-        }
-        magnitude := float::digits_to_bits(
-            self[int_start..int_end],
-            self[frac_start..frac_end],
-            exponent
-        );
-        Some(float::from_bits_signed(magnitude, negative))
     }
     // An optional '-' or '+', then decimal digits; None for bad input or a value outside i64.
     pub fn parse_i64(&self) -> i64? {
@@ -949,50 +1113,27 @@ impl [u8] {
         if n == 0 {
             return None;
         }
-        negative := self[0] == b'-';
-        start := if negative || (self[0] == b'+') { 1u64 } else { 0u64 };
+        data := self.data_addr();
+        b0 := unsafe { from_exposed<u8>(data).read() };
+        negative := b0 == b'-';
+        start := if negative || (b0 == b'+') { 1u64 } else { 0u64 };
         if start == n {
             return None;
         }
-        digits := n.wrap_sub(start);
-        if digits <= 18 {
-            mut magnitude: u64 = 0;
-            mut i := start;
-            while i < n {
-                d := self[i].wrap_sub(48);
-                if d > 9 {
+        if Some(mag) := parse_u64_raw(data.wrap_add(start), n.wrap_sub(start)) {
+            if negative {
+                limit: u64 = 9223372036854775808;
+                if mag > limit {
                     return None;
                 }
-                magnitude = magnitude.wrap_mul(10).wrap_add(d.u64());
-                i = i.wrap_add(1);
+                return Some(0i64.wrap_sub(mag.wrap_i64()));
             }
-            if negative {
-                return Some(0i64.wrap_sub(magnitude.wrap_i64()));
-            }
-            return Some(magnitude.wrap_i64());
-        }
-        mut magnitude: u64 = 0;
-        for i in start..n {
-            d := self[i].wrap_sub(48);
-            if d > 9 {
+            if mag > 9223372036854775807 {
                 return None;
             }
-            magnitude = magnitude.checked_mul(10)?.checked_add(d.u64())?;
+            return Some(mag.wrap_i64());
         }
-        if negative {
-            limit: u64 = 9223372036854775808;
-            if magnitude > limit {
-                return None;
-            }
-            if magnitude == limit {
-                return Some(-9223372036854775808);
-            }
-            return Some(-magnitude.i64());
-        }
-        if magnitude > 9223372036854775807 {
-            return None;
-        }
-        Some(magnitude.i64())
+        None
     }
     // ---- UTF-8 ---------------------------------------------------------------------------------
     // Grail text is bytes; these read them as UTF-8 and follow Rust's `str` API: the same strict
