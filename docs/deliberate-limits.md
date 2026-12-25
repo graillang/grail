@@ -123,3 +123,7 @@ Each temporary and binding in a function has its own stack slot, and a large val
 
 ### 16. Generic Type-Argument Inference Is Not Look-Ahead
 A call to a generic type's own function (`Node::empty()` inside `impl<K, V> Node<K, V>`) must fix its type arguments at the call site from arguments, the expected type, or explicit `Node<K, V>::empty()` syntax; inference does not look ahead to how the binding is used on later lines. `error[E0021]` names the fix.
+
+### 17. Mutable Cursor Descent in a Loop
+Reassigning a `&mut` binding to a child borrowed through itself inside a loop (`mut node := root; while ... { node = &mut node.kids[0]; }`) is refused at the loop backedge (`E0008`), because the single-pass borrow checker does not track reborrowing a mutable cursor through itself across iterations (shared `&T` cursor descent `node = &node.kids[0]` is accepted).
+- **What to use instead:** Recurse on `&mut Node` (one stack frame per tree level — O(log N) for balanced trees) or maintain an index path (`[]u64`) and navigate from the root on mutation.

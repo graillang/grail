@@ -3986,14 +3986,60 @@ fn site_path(c: &C, index: u64) -> []u8 {
 }
 // Keep execution independent of the shell's PWD. Source names under a known
 // root are logical paths; external absolute inputs retain their identity.
+fn norm_dots_path(path: &[u8]) -> []u8 {
+    mut has_dot := false;
+    for i in path.len() {
+        if (path[i] == 46) && (i + 1 < path.len()) && (path[i + 1] == 46) {
+            has_dot = true;
+            break;
+        }
+    }
+    if !has_dot {
+        return path.to_vec();
+    }
+    abs := (path.len() != 0) && (path[0] == 47);
+    mut segs := [][]u8();
+    mut i := if abs { 1u64 } else { 0u64 };
+    while i < path.len() {
+        mut j := i;
+        while (j < path.len()) && (path[j] != 47) {
+            j += 1;
+        }
+        seg := path[i..j];
+        if (seg.len() == 0) || ((seg.len() == 1) && (seg[0] == 46)) {
+            // skip empty / `.`
+        } else if (seg.len() == 2) && (seg[0] == 46) && (seg[1] == 46) {
+            if (segs.len() != 0) && !same(segs[segs.len() - 1], "..") {
+                _ := segs.pop();
+            } else if !abs {
+                segs.push(seg.to_vec());
+            }
+        } else {
+            segs.push(seg.to_vec());
+        }
+        i = j + 1;
+    }
+    mut out := []u8();
+    if abs {
+        out.push(47);
+    }
+    for k in segs.len() {
+        if k != 0 {
+            out.push(47);
+        }
+        push_bytes(&mut out, segs[k]);
+    }
+    return out;
+}
 fn site_relative(path: &[u8], cwd: &[u8], home: &[u8]) -> []u8 {
-    if (cwd.len() < path.len()) && path_starts_with_dir(path, cwd) {
-        return path[cwd.len() + 1..path.len()].to_vec();
+    clean := norm_dots_path(path);
+    if (cwd.len() < clean.len()) && path_starts_with_dir(clean, cwd) {
+        return clean[cwd.len() + 1..clean.len()].to_vec();
     }
-    if (home.len() < path.len()) && path_starts_with_dir(path, home) {
-        return path[home.len() + 1..path.len()].to_vec();
+    if (home.len() < clean.len()) && path_starts_with_dir(clean, home) {
+        return clean[home.len() + 1..clean.len()].to_vec();
     }
-    return path.to_vec();
+    return clean;
 }
 // Opens a range: the address an entry names, and the floor a frame's return address is looked up
 // against.
@@ -10668,6 +10714,36 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
             // lives, so a shared loan of it meets no write in the loop.
             continue;
         }
+        if (mode == 0) && (source <= c.check.places.len()) {
+            mut rootp := source;
+            mut phops := 0;
+            while (c.check.places[rootp - 1].parent != 0) && (phops <= c.check.places.len()) {
+                rootp = c.check.places[rootp - 1].parent;
+                phops += 1;
+            }
+            if c.check.places[rootp - 1].external != 0 {
+                mut has_excl := false;
+                for bi in before.len() {
+                    ol := &c.check.loans[before[bi] - 1];
+                    if (ol.mode != 0) && (ownership::ancestor(&c.check, ol.source, source) || ownership::ancestor(&c.check, source, ol.source)) {
+                        has_excl = true;
+                        break;
+                    }
+                }
+                if !has_excl {
+                    for ni in now.len() {
+                        nl := &c.check.loans[now[ni] - 1];
+                        if (nl.mode != 0) && (ownership::ancestor(&c.check, nl.source, source) || ownership::ancestor(&c.check, source, nl.source)) {
+                            has_excl = true;
+                            break;
+                        }
+                    }
+                }
+                if !has_excl {
+                    continue;
+                }
+            }
+        }
         sl := lv_place_local(&mut c, source);
         if (sl == 0) || (sl == NO_TYPE) {
             return false;
@@ -10984,6 +11060,12 @@ fn fail_unusable(c: &mut C, place: u64) {
             mut help := copy_bytes("write it (`");
             push_bytes(&mut help, name);
             push_bytes(&mut help, " = ...`) before reading it");
+            if (is(&mut c, ".") && is_at(&mut c, c.pos + 1, "cptr_mut"))
+                || (is_at(&mut c, c.pos + 1, ".") && is_at(&mut c, c.pos + 2, "cptr_mut")) {
+                push_bytes(&mut help, "; for an uninitialized C out-parameter, write `(&mut ");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, ").cptr_mut()`");
+            }
             diag_help(&mut c, help);
         } else {
             mat := lookup_move_at(&c, place);
@@ -55422,7 +55504,16 @@ fn fx_record_edge(c: &mut C, cur: u64, name: &[u8], proved: u64) {
     }
     c.fx_edge_kind.push(kind);
     f := c.file;
-    p := c.pos;
+    mut p := c.pos;
+    if (p > 0) && (p < c.toks.len()) {
+        pk := kind_at(&mut c, p);
+        if (pk == 59) || (pk == 44) || (pk == 41) || (pk == 125) || (pk == 93) {
+            p -= 1;
+            if (p >= 2) && (kind_at(&mut c, p) == 41) && (kind_at(&mut c, p - 1) == 40) && (kind_at(&mut c, p - 2) == 1) {
+                p -= 2;
+            }
+        }
+    }
     c.fx_edge_file.push(f);
     c.fx_edge_pos.push(p);
     c.fx_edge_why.push([]u8());
@@ -58258,6 +58349,8 @@ fn fx_report(c: &mut C) {
                 if (c.fx_edge_why[edge - 1].len() != 0) && ((c.fx_edge_kind[edge - 1] & (FX_EDGE_CLEANUP + FX_EDGE_INVOKE + FX_DROP_HOOK)) == 0) {
                     push_bytes(&mut msg, "\n = ");
                     push_bytes(&mut msg, c.fx_edge_why[edge - 1]);
+                } else if note.len() == 0 {
+                    diag_help(&mut c, "avoid heap-allocating calls inside `$no_alloc` (use slices `&str`/`&[T]`, fixed stack arrays `[N]T`, or pre-allocated buffers)");
                 }
             }
         } else {
@@ -63452,7 +63545,7 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
     }
     ty := base_type(&mut c, ty0);
     k := ty_kind(&mut c, ty);
-    if k == 38 {
+    if (k == 38) || (k == 7) {
         inner := base_type(&mut c, ty_arg(&mut c, ty));
         a := box_elem_load(&mut c, x, inner);
         b := box_elem_load(&mut c, y, inner);
@@ -74299,8 +74392,25 @@ fn fail_backedge(c: &mut C, what: &[u8]) {
     if place == 0 {
         // Nothing the loop entered with was consumed: a borrow made in the body is still held when
         // the body repeats, and the next iteration's accesses were not checked against it.
-        push_bytes(&mut msg, ": a borrow made in the loop is still held when it repeats, and the next iteration would conflict with it");
-        help = copy_bytes("end the borrow before the loop repeats, or replace the whole holder (`h = ...`) before writing what it borrowed");
+        mut bname := []u8();
+        mut j := c.check.loans.len();
+        while (j > 0) && (bname.len() == 0) {
+            j -= 1;
+            if c.check.loans[j].live != 0 {
+                sn := place_name(&mut c, c.check.loans[j].source);
+                if sn.len() != 0 {
+                    bname = sn;
+                }
+            }
+        }
+        if bname.len() != 0 {
+            push_bytes(&mut msg, ": a borrow of `");
+            push_bytes(&mut msg, bname);
+            push_bytes(&mut msg, "` made in the loop is still held when it repeats, and the next iteration would conflict with it");
+        } else {
+            push_bytes(&mut msg, ": a borrow made in the loop is still held when it repeats, and the next iteration would conflict with it");
+        }
+        help = copy_bytes("end the borrow before the loop repeats; for mutable cursor descent (`node = &mut node.child`), use recursion or an index path instead of reassigning `&mut` in a loop");
     } else if name.len() == 0 {
         push_bytes(&mut msg, ": a value the loop enters with is moved in the body, so a second iteration would use a moved value");
         help = copy_bytes("copy it (`x.clone()`), borrow it (`&x`), or move it before the loop");
@@ -95376,6 +95486,10 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
         }
     }
     rstart := c.pos;
+    if is(&mut c, "|") && (ty_kind(&mut c, ok_ty) != 20) && (ty_kind(&mut c, ok_ty) != 12) {
+        diag_help(&mut c, "`??` discards the error and takes a fallback expression; use `match` to inspect the error, or `.context(...)` / `?` to wrap and propagate it");
+        fail_at(&mut c, rstart, "`??` does not pass the error to a closure");
+    }
     if eat(&mut c, "return") {
         return_exit(&mut c, 3);
     } else if is(&mut c, "break") || is(&mut c, "continue") {
@@ -101857,6 +101971,9 @@ fn arm_statement_word(c: &mut C) -> bool {
 // and a body that continues as a statement (`=> x = 1;`) is not an expression arm.
 fn arm_body(c: &mut C) {
     at := c.pos;
+    if !is(&mut c, "{") {
+        emit_loc(&mut c);
+    }
     if is(&mut c, "{") {
         if c.arm_value == 0 {
             // A statement `match`'s arm ends as the `match` does: returned from when the `match`
@@ -103739,6 +103856,13 @@ fn statement_body(c: &mut C) {
     if (kind(&mut c) == 1) && (kind_at(&mut c, c.pos + 1) == 44) && (kind_at(&mut c, c.pos + 2) == 1) && unparenthesized_tuple_ahead(&mut c) {
         fail(&mut c, "an unparenthesized `a, b := ...` was removed in 0.4.0: write `(a, b) := ...`");
     }
+    if is(&mut c, "(") && tuple_ahead(&mut c) {
+        close_p := paren_close(&mut c);
+        if (close_p + 1 < c.toks.len()) && (kind_at(&mut c, close_p + 1) == 61) {
+            diag_help(&mut c, "tuple destructuring only works on new bindings (`:=`), not reassignment (`=`); bind to a temporary (`t := ...; a = t.0; b = t.1;`) or rebind with `(a, b) := ...`");
+            fail_at(&mut c, close_p + 1, "cannot assign to a tuple pattern with `=`");
+        }
+    }
     if is(&mut c, "mut")
         || next_kind(&mut c) == 261
         || ((kind(&mut c) == 1)
@@ -103766,6 +103890,8 @@ fn statement_body(c: &mut C) {
                 mut v := expr_expected(&mut c, 0, ty);
                 vend := c.pos;
                 expect(&mut c, ";");
+                after_tb := c.pos;
+                c.pos = vstart;
                 v = adopt_value(&mut c, v, vstart, vend, ty);
                 v = array_to_slice(&mut c, v, ty);
                 if (borrowed_object(&mut c, ty) != 0) && (borrowed_object(&mut c, v.ty) == 0) {
@@ -103776,8 +103902,6 @@ fn statement_body(c: &mut C) {
                 }
                 lent := lent_rebinding(&mut c, vstart, vend);
                 old_lend := types::replace(&mut c.cb_lend, lent.u64() | c.cb_lend);
-                after_tb := c.pos;
-                c.pos = vstart;
                 held := bind_value(&mut c, v, ty);
                 c.pos = after_tb;
                 c.cb_lend = old_lend;

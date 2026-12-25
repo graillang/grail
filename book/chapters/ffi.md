@@ -201,11 +201,10 @@ checked afterwards). `docs/ffi.md` states each remaining limit with the diagnost
 
 `lib "name"` is the compiler's statement of what the image needs: a bare name becomes `-lNAME`, a
 relative `.o`/`.a`/`.so` resolves beside the declaring source, and a flag passes through. The
-request is made when the declaration is **parsed**, not when it is called, and an unreferenced
-function is still emitted - so a binding placed in a module that is compiled into every program puts
-its library on every link line, whether the program uses it or not. A binding that should be
-optional belongs in a module the program imports only when it wants it (`lib/tls.grl` is the worked
-example: `use tls;` is what puts OpenSSL on the link line).
+requirement travels with the declaration's signature in `.iface` files, and the link input is
+requested only when a **call** to that declaration is emitted — so declaring an unused foreign
+function does not pull its library onto the link line, while calling it (directly or through a
+library such as `use tls;`) emits the required `// grail-link:` input automatically.
 
 One program is built for one target, but a module is compiled for every target the program is
 built for, so a binding that names a platform library needs a static branch:

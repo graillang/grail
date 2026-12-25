@@ -226,8 +226,9 @@ bounded number of times, so a hostile message is `Error::Malformed` rather than 
 `time::now()` reads the monotonic clock. Only differences of an `Instant` mean anything; the wall
 clock is a separate call, for a stamp or a date. Both clocks read in milliseconds, so elapsed time
 is exact to one millisecond, and `sleep_ms` suspends the calling task rather than a worker thread,
-so other tasks keep running. It answers `time::WaitError` (`Cancelled`, `TimedOut`) when the task's
-scope is cancelled or past its deadline, and that result must be handled.
+so other tasks keep running. `time::sleep_ms(ms)` returns `()` directly (waking early if the task's
+scope is cancelled); use `time::sleep_cancellable_ms(ms) -> time::WaitError!()` when you want to
+branch explicitly on `WaitError::Cancelled` or `WaitError::TimedOut`.
 
 ```grl
 use time;

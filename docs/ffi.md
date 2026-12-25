@@ -880,7 +880,7 @@ The mapping is the one in "Supported types":
 | `float`, `double` | `f32`, `f64` | |
 | `T *` (not `char`) | `CPtr` / `CMutPtr` | const pointee → `CPtr`; the type is a one-word C pointer |
 | `const char *` | `CStr` | `char *` (non-const) is `CMutPtr`: it may be an output buffer |
-| `R *`, `struct R *` | `CPtr` | `r.cptr()` supplies a record's address, `CPtr::null()` a null |
+| `R *`, `struct R *` | `CMutPtr` | `(&mut r).cptr_mut()` supplies a mutable record's address, `CMutPtr::null()` a null; `const R *` maps to `CPtr` (`r.cptr()`) |
 | `R f(...)` | `-> R` | a record result by value, classified per ABI |
 | `R (*)(...)` | `extern "C" fn(...) -> ...` | in a parameter or result; a record *field* of that type is `CMutPtr` (a field cannot hold an `extern "C" fn`) |
 | `struct { ... }` | `$c struct` | C size, alignment, offsets and padding |

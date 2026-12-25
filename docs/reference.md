@@ -786,7 +786,9 @@ fn main() {
   (`&T`) or one exclusive borrow (`&mut T`), never both (E0008). Mutation through `&T` is refused
   (E0009).
 - **Per-path loan lifetimes:** Loans end at their last use and on control-flow paths that cannot
-  reach their holder again. Loops may replace a holder whole between iterations.
+  reach their holder again. Loops may replace a holder whole between iterations when the new borrow
+  does not mutably reborrow through the replaced `&mut` holder (shared `&T` cursor descent works;
+  mutable `&mut` cursor descent uses recursion or index paths — see `docs/deliberate-limits.md` §17).
 - **Disjoint borrows:** Distinct struct fields may be borrowed independently; `split_at_mut`
   produces disjoint `&mut [T]` borrows of a slice.
 - A destructor (`Drop`) counts as a use of any borrow stored inside the value being dropped.

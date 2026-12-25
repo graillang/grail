@@ -254,6 +254,11 @@ that the prover did not remove. The refusal names that chain:
 error: `$no_alloc` function `grow` performs a heap allocation: it calls grow -> rt_push -> rt_push_slow -> rt_grow
 ```
 
+A read-only constant byte/vector literal whose elements are all compile-time constants and that is
+never mutated (such as `[]u8[1, 2]` or `b"hello"`) lives in static read-only storage and is accepted
+in `$no_alloc` code; an untyped runtime literal `[x, y]` or any mutable/growing `[]T` allocates on
+the heap (use a fixed stack array `x: [N]T = [..]` instead).
+
 A refined parameter's check belongs to the caller. A `$no_panic` function that calls `get` with an
 index it has proved in bounds reaches `get`'s proved entry and passes; one that has not is refused,
 because the call goes through the check. The same rule applies to callbacks. A plain
