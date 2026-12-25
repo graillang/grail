@@ -2099,6 +2099,53 @@ fn str_hdr_byte(hdr: u64, depth: u64) -> u64 {
     }
 }
 
+fn bswap32_str(v: u32) -> u32 {
+    ((v & 0x0000_00FF) << 24) | ((v & 0x0000_FF00) << 8) | ((v >> 8) & 0x0000_FF00) | (v >> 24)
+}
+
+fn bswap64_str(v: u64) -> u64 {
+    ((v & 0x0000_0000_0000_00FF) << 56)
+        | ((v & 0x0000_0000_0000_FF00) << 40)
+        | ((v & 0x0000_0000_00FF_0000) << 24)
+        | ((v & 0x0000_0000_FF00_0000) << 8)
+        | ((v >> 8) & 0x0000_0000_FF00_0000)
+        | ((v >> 24) & 0x0000_0000_00FF_0000)
+        | ((v >> 40) & 0x0000_0000_0000_FF00)
+        | (v >> 56)
+}
+
+// Big-endian 8-byte suffix key starting at `depth`, zero-padded on the right.
+// If key(a) != key(b), key(a) < key(b) iff a < b (even with embedded NUL bytes).
+fn str_hdr_key8(hdr: u64, depth: u64) -> u64 {
+    unsafe {
+        len := from_exposed<u64>(hdr.wrap_add(8)).read();
+        if len <= depth {
+            return 0;
+        }
+        rem := len.wrap_sub(depth);
+        p := from_exposed<u64>(hdr).read().wrap_add(depth);
+        if rem >= 8 {
+            return bswap64_str(from_exposed<u64>(p).read_unaligned());
+        }
+        if rem >= 4 {
+            hi := bswap32_str(from_exposed<u32>(p).read_unaligned()).u64();
+            lo := bswap32_str(
+                from_exposed<u32>(p.wrap_add(rem.wrap_sub(4))).read_unaligned()
+            ).u64();
+            sh := (8u64.wrap_sub(rem)) << 3;
+            return (hi << 32) | ((lo << sh) & 0xFFFF_FFFF);
+        }
+        mut k := from_exposed<u8>(p).read().u64() << 56;
+        if rem >= 2 {
+            k = k | (from_exposed<u8>(p.wrap_add(1)).read().u64() << 48);
+            if rem == 3 {
+                k = k | (from_exposed<u8>(p.wrap_add(2)).read().u64() << 40);
+            }
+        }
+        k
+    }
+}
+
 fn str_hdr_lt_from(a_hdr: u64, b_hdr: u64, depth: u64) -> bool {
     unsafe {
         alen := from_exposed<u64>(a_hdr.wrap_add(8)).read();
@@ -2117,6 +2164,15 @@ fn str_hdr_lt_from(a_hdr: u64, b_hdr: u64, depth: u64) -> bool {
                 }
                 k = k.wrap_add(8);
             }
+            if k.wrap_add(4) <= min_len {
+                wa := from_exposed<u32>(ap.wrap_add(k)).read_unaligned();
+                wb := from_exposed<u32>(bp.wrap_add(k)).read_unaligned();
+                if wa != wb {
+                    shift := (wa ^ wb).trailing_zeros() & 24u32;
+                    return ((wa >> shift) & 255u32) < ((wb >> shift) & 255u32);
+                }
+                k = k.wrap_add(4);
+            }
             while k < min_len {
                 ca := from_exposed<u8>(ap.wrap_add(k)).read();
                 cb := from_exposed<u8>(bp.wrap_add(k)).read();
@@ -2127,6 +2183,51 @@ fn str_hdr_lt_from(a_hdr: u64, b_hdr: u64, depth: u64) -> bool {
             }
         }
         alen < blen
+    }
+}
+
+// Key-cached insertion sort using caller's scratch `kbase` (`hi - lo` u64 slots): extracts each
+// string's 8-byte big-endian suffix key once in O(n) and sorts by u64 comparison in the O(n^2)
+// inner loop, only dereferencing string headers on exact 8-byte key ties.
+fn ins_str_keyed(base: u64, lo: u64, hi: u64, depth: u64, kbase: u64) {
+    n := hi.wrap_sub(lo);
+    if n <= 1 {
+        return;
+    }
+    sbase := base.wrap_add(lo << 3);
+    unsafe {
+        mut k: u64 = 0;
+        while k < n {
+            hdr := from_exposed<u64>(sbase.wrap_add(k << 3)).read();
+            from_exposed<u64>(kbase.wrap_add(k << 3)).write(str_hdr_key8(hdr, depth));
+            k = k.wrap_add(1);
+        }
+        mut i: u64 = 1;
+        while i < n {
+            kv := from_exposed<u64>(kbase.wrap_add(i << 3)).read();
+            kp := from_exposed<u64>(kbase.wrap_add(i.wrap_sub(1) << 3)).read();
+            v := from_exposed<u64>(sbase.wrap_add(i << 3)).read();
+            prev := from_exposed<u64>(sbase.wrap_add(i.wrap_sub(1) << 3)).read();
+            if (kv < kp) || ((kv == kp) && str_hdr_lt_from(v, prev, depth)) {
+                from_exposed<u64>(kbase.wrap_add(i << 3)).write(kp);
+                from_exposed<u64>(sbase.wrap_add(i << 3)).write(prev);
+                mut j := i.wrap_sub(1);
+                while j > 0 {
+                    pk := from_exposed<u64>(kbase.wrap_add(j.wrap_sub(1) << 3)).read();
+                    pv := from_exposed<u64>(sbase.wrap_add(j.wrap_sub(1) << 3)).read();
+                    if (kv < pk) || ((kv == pk) && str_hdr_lt_from(v, pv, depth)) {
+                        from_exposed<u64>(kbase.wrap_add(j << 3)).write(pk);
+                        from_exposed<u64>(sbase.wrap_add(j << 3)).write(pv);
+                        j = j.wrap_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                from_exposed<u64>(kbase.wrap_add(j << 3)).write(kv);
+                from_exposed<u64>(sbase.wrap_add(j << 3)).write(v);
+            }
+            i = i.wrap_add(1);
+        }
     }
 }
 
@@ -2158,7 +2259,7 @@ fn ins_str_raw(base: u64, lo: u64, hi: u64, depth: u64) {
 fn sort_str_merge_raw(base: u64, lo: u64, hi: u64, depth: u64, tbase: u64) {
     n := hi.wrap_sub(lo);
     if n <= 32 {
-        ins_str_raw(base, lo, hi, depth);
+        ins_str_keyed(base, lo, hi, depth, tbase);
         return;
     }
     unsafe {
@@ -2168,7 +2269,7 @@ fn sort_str_merge_raw(base: u64, lo: u64, hi: u64, depth: u64, tbase: u64) {
             if end > n {
                 end = n;
             }
-            ins_str_raw(base, lo.wrap_add(run), lo.wrap_add(end), depth);
+            ins_str_keyed(base, lo.wrap_add(run), lo.wrap_add(end), depth, tbase);
             run = end;
         }
         sbase := base.wrap_add(lo << 3);
@@ -2256,7 +2357,7 @@ fn sort_str_merge_raw(base: u64, lo: u64, hi: u64, depth: u64, tbase: u64) {
 fn sort_str_msd_buf(base: u64, lo: u64, hi: u64, depth0: u64, tbase: u64) {
     n := hi.wrap_sub(lo);
     if n <= 32 {
-        ins_str_raw(base, lo, hi, depth0);
+        ins_str_keyed(base, lo, hi, depth0, tbase);
         return;
     }
     mut depth := depth0;
@@ -2365,13 +2466,13 @@ fn sort_str_msd_buf(base: u64, lo: u64, hi: u64, depth0: u64, tbase: u64) {
             sort_str_merge_raw(base, lo, hi, depth, tbase);
             return;
         }
-        mut cnt: [257]u16 = [0u16; 257];
+        mut pos: [257]u16 = [0u16; 257];
         mut min_b: u64 = 256;
         mut max_b: u64 = 0;
         mut i := lo;
         while i < hi {
             b := str_hdr_byte(from_exposed<u64>(base.wrap_add(i << 3)).read_unaligned(), depth);
-            cnt[b] = cnt[b].wrap_add(1u16);
+            pos[b] = pos[b].wrap_add(1u16);
             if b < min_b {
                 min_b = b;
             }
@@ -2380,12 +2481,12 @@ fn sort_str_msd_buf(base: u64, lo: u64, hi: u64, depth0: u64, tbase: u64) {
             }
             i = i.wrap_add(1);
         }
-        mut pos: [257]u16 = [0u16; 257];
         mut sum: u16 = 0u16;
         mut bi := min_b;
         while bi <= max_b {
+            c := pos[bi];
             pos[bi] = sum;
-            sum = sum.wrap_add(cnt[bi]);
+            sum = sum.wrap_add(c);
             bi = bi.wrap_add(1);
         }
         i = lo;
@@ -2406,15 +2507,17 @@ fn sort_str_msd_buf(base: u64, lo: u64, hi: u64, depth0: u64, tbase: u64) {
             k = k.wrap_add(1);
         }
         next_depth := depth.wrap_add(1);
-        mut off := lo;
+        mut off_rel: u64 = 0;
         mut start_b := min_b;
         if start_b == 0 {
-            off = lo.wrap_add(cnt[0].u64());
+            off_rel = pos[0].u64();
             start_b = 1;
         }
         bi = start_b;
         while bi <= max_b {
-            c := cnt[bi].u64();
+            end_rel := pos[bi].u64();
+            c := end_rel.wrap_sub(off_rel);
+            off := lo.wrap_add(off_rel);
             if c == 2 {
                 h0 := from_exposed<u64>(base.wrap_add(off << 3)).read_unaligned();
                 h1 := from_exposed<u64>(base.wrap_add(off.wrap_add(1) << 3)).read_unaligned();
@@ -2423,14 +2526,14 @@ fn sort_str_msd_buf(base: u64, lo: u64, hi: u64, depth0: u64, tbase: u64) {
                     from_exposed<u64>(base.wrap_add(off.wrap_add(1) << 3)).write_unaligned(h0);
                 }
             } else if c > 2 {
-                end := off.wrap_add(c);
+                end := lo.wrap_add(end_rel);
                 if c <= 32 {
-                    ins_str_raw(base, off, end, next_depth);
+                    ins_str_keyed(base, off, end, next_depth, tbase);
                 } else {
                     sort_str_msd_buf(base, off, end, next_depth, tbase);
                 }
             }
-            off = off.wrap_add(c);
+            off_rel = end_rel;
             bi = bi.wrap_add(1);
         }
     }
@@ -2516,7 +2619,7 @@ fn sort_str_msd_large(base: u64, lo: u64, hi: u64, depth0: u64, tbase: u64) {
             if c > 1 {
                 end := off.wrap_add(c);
                 if c <= 32 {
-                    ins_str_raw(base, off, end, next_depth);
+                    ins_str_keyed(base, off, end, next_depth, tbase);
                 } else if c <= 4096 {
                     sort_str_msd_buf(base, off, end, next_depth, tbase);
                 } else {
