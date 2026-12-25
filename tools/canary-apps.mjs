@@ -144,6 +144,13 @@ for f in sorted(root.rglob("*.grl")):
     out = _re.sub(r'([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)\\? \\[\\]', r'[](\\1?)', out)
     out = out.replace(": CMutPtr = CPtr::null()", ": CMutPtr = CMutPtr::null()")
     out = out.replace("&& state.on_ground {", "&& state.on_ground != 0 {")
+    out = out.replace("s.on_ground = false;", "s.on_ground = 0;")
+    out = out.replace("exited.on_ground = true;", "exited.on_ground = 1;")
+    out = out.replace("mut upper := transport.clone();", "mut upper := transport.bytes().to_vec();")
+    out = out.replace("mut bad_char := transport.clone();", "mut bad_char := transport.bytes().to_vec();")
+    out = out.replace("payload: abundance_airdrop::export_saved(&realm.airdrops).clone(),", "payload: abundance_airdrop::export_saved(&realm.airdrops).bytes().to_vec(),")
+    if "impl PackageError {" in out:
+        out = out.replace('            None => "ok",', '            .None => "ok",')
     # Phase 8: raw pointers are thin; slices passed through u64 addresses carry an explicit length.
     if "from_exposed<[]planbox::PlanBox>(addr).as_ref()" in out:
         out = out.replace(
@@ -338,6 +345,8 @@ if root.name == 'tests':
         out0 = src0
         for nm in names:
             out0 = out0.replace('f"{' + nm + '}"', 'f"{' + nm + '.to_text_lossy()}"')
+            out0 = out0.replace('print(' + nm + ');', 'print(' + nm + '.to_text_lossy());')
+            out0 = out0.replace('println(' + nm + ');', 'println(' + nm + '.to_text_lossy());')
         if out0 != src0:
             f.write_text(out0)
             _byte_fix += 1
