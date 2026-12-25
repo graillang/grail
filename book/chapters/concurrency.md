@@ -352,7 +352,7 @@ For two tasks, `task::all(a, b)` returns both results as a pair, `task::race(a, 
 first to finish and cancels the other (a task that never waits or checks is joined at scope exit), and `task::first_ok(a, b)` returns the first successful
 `E!A` result (or the first error if both fail).
 
-Cancellation is an answer, never a discarded stack. Every wait in a task - `time::sleep_ms`, the
+Cancellation is an answer, never a discarded stack. Every cancellable wait in a task - `time::sleep_cancellable_ms`, the
 `sync` waits, a channel's `send` and `recv`, a descriptor read or write - returns a result that
 says `time::WaitError::Cancelled` once a scope the task runs in is cancelled, and every later wait
 answers the same at once. `?` hands the answer up; the task returns normally, so its values are
@@ -363,7 +363,7 @@ report `false` and success, and waits never answer early.
 
 ```grl
 fn fetch(n: u64) -> u64 {
-    match time::sleep_ms(5000) {
+    match time::sleep_cancellable_ms(5000) {
         Err(_) => return 0, // cancelled: return what we have
         Ok(_) => n,
     }

@@ -234,7 +234,7 @@ use time;
 
 fn main() {
     started := time::now();
-    time::sleep_ms(20).expect("the main thread is never cancelled");
+    time::sleep_ms(20);
     println(f"{started.elapsed_ms() >= 15}");
     println(f"{time::unix_seconds() > 1600000000}");
 }

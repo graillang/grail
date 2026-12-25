@@ -1344,7 +1344,7 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   reason about every path condition, mutable callback, or erased call. It reports a witness,
   not an exhaustive list or a proof of leak freedom. Code that needs reliable cleanup
   should keep ownership outside the recoverable operation even with a clean check.
-- **Cancellation:** `scope.cancel()` cancels all tasks in the scope. Waits (`time::sleep_ms`,
+- **Cancellation:** `scope.cancel()` cancels all tasks in the scope. Cancellable waits (`time::sleep_cancellable_ms`,
   `sync` waits, `chan`, I/O) return `time::WaitError::Cancelled` / `TimedOut` (or
   `io::Error::Cancelled`) rather than killing the stack. CPU loops poll `task::cancelled()` or
   `task::check()?`. Propagating cancellation runs normal error cleanup. Use `task::shield(ms, f)`
