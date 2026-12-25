@@ -3490,7 +3490,7 @@ fn written_once(l: &L, instrs: &[[]u8], k: u64) -> bool {
 // Whether a call writes the header it is given. Everything outside this set that receives a header
 // word may grow, fill, truncate, pop, insert or clear it, and invalidates the established fields.
 fn header_readonly(name: &[u8]) -> bool {
-    if eq(name, "rt_slot") || eq(name, "rt_slotu") || eq(name, "rt_slot4") || eq(name, "rt_slot4u") {
+    if eq(name, "rt_slot") || eq(name, "rt_slotu") || eq(name, "rt_slot4") || eq(name, "rt_slot4u") || eq(name, "rt_slot2") || eq(name, "rt_slot2u") {
         return true;
     }
     if eq(name, "rt_slotb") || eq(name, "rt_slotbu") || eq(name, "rt_slotw") || eq(name, "rt_slotwu") || eq(name, "rt_len") {
@@ -3499,7 +3499,7 @@ fn header_readonly(name: &[u8]) -> bool {
     if eq(name, "rt_slice") || eq(name, "rt_vslice") || eq(name, "rt_write") {
         return true;
     }
-    if eq(name, "rt_at") || eq(name, "rt_at4") || eq(name, "rt_atb") || eq(name, "rt_atbu") {
+    if eq(name, "rt_at") || eq(name, "rt_at4") || eq(name, "rt_at4u") || eq(name, "rt_at2") || eq(name, "rt_at2u") || eq(name, "rt_atb") || eq(name, "rt_atbu") {
         return true;
     }
     return false;
@@ -3964,7 +3964,7 @@ fn never_returns(target: &[u8]) -> bool {
 // `len` first, the `u` forms were handed a proven index.
 fn address_accessor(name: &[u8]) -> bool {
     return eq(name, "rt_slot") || eq(name, "rt_slotu") || eq(name, "rt_slot4") || eq(name, "rt_slot4u")
-        || eq(name, "rt_slotb") || eq(name, "rt_slotbu");
+        || eq(name, "rt_slot2") || eq(name, "rt_slot2u") || eq(name, "rt_slotb") || eq(name, "rt_slotbu");
 }
 // An element address from the fields an F1 fact hoisted: the bounds check against the hoisted `len`
 // (failing exactly as the accessor would - `rt_slot` reports the index, `rt_slot4` aborts), then a
@@ -3987,7 +3987,7 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
     // `len == cap` check, element store (`!tbaa !3`) and `len += 1` (`!tbaa !1`), calling the cold
     // `rt_push*_slow` helper only when the buffer must grow. Because the header and element buffer
     // carry distinct TBAA tags, LLVM can keep `data`/`len`/`cap` in registers across hot push loops.
-    if eq(target, "rt_push") || eq(target, "rt_push4") || eq(target, "rt_pushb") || eq(target, "rt_pushb_checked") {
+    if eq(target, "rt_push") || eq(target, "rt_push4") || eq(target, "rt_push2") || eq(target, "rt_pushb") || eq(target, "rt_pushb_checked") {
         s := get_reg(&mut l, "rdi");
         v := get_reg(&mut l, "rsi");
         if eq(target, "rt_pushb_checked") {
@@ -4009,6 +4009,10 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
             pwidth = 4;
             slow_fn = copy("rt_push4_slow");
             grow_fn = copy("rt_grow_push4_slow");
+        } else if eq(target, "rt_push2") {
+            pwidth = 2;
+            slow_fn = copy("rt_push2_slow");
+            grow_fn = copy("rt_grow_push2_slow");
         } else if eq(target, "rt_pushb") || eq(target, "rt_pushb_checked") {
             pwidth = 1;
             slow_fn = copy("rt_pushb_slow");
@@ -4050,6 +4054,10 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
                 ep := emit_elem_gep(&mut l, d, n, 4, false);
                 v32 := def(&mut l, "trunc i64 {} to i32", &[][]u8[v]);
                 emit(&mut l, "store i32 {}, ptr {}, align 4, !tbaa !3", &[][]u8[v32, ep]);
+            } else if pwidth == 2 {
+                ep := emit_elem_gep(&mut l, d, n, 2, false);
+                v16 := def(&mut l, "trunc i64 {} to i16", &[][]u8[v]);
+                emit(&mut l, "store i16 {}, ptr {}, align 2, !tbaa !3", &[][]u8[v16, ep]);
             } else {
                 ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(n)]);
                 v8 := def(&mut l, "trunc i64 {} to i8", &[][]u8[v]);
@@ -4072,6 +4080,10 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
                 ep := emit_elem_gep(&mut l, d, n, 4, false);
                 v32 := def(&mut l, "trunc i64 {} to i32", &[][]u8[copy(v)]);
                 emit(&mut l, "store i32 {}, ptr {}, align 4, !tbaa !3", &[][]u8[v32, ep]);
+            } else if pwidth == 2 {
+                ep := emit_elem_gep(&mut l, d, n, 2, false);
+                v16 := def(&mut l, "trunc i64 {} to i16", &[][]u8[copy(v)]);
+                emit(&mut l, "store i16 {}, ptr {}, align 2, !tbaa !3", &[][]u8[v16, ep]);
             } else {
                 ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(n)]);
                 v8 := def(&mut l, "trunc i64 {} to i8", &[][]u8[copy(v)]);
@@ -4754,6 +4766,26 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         checked = true;
         value = 32;
     }
+    if eq(target, "rt_at4u") {
+        width = 4;
+        value = 32;
+    }
+    if eq(target, "rt_slot2") {
+        width = 2;
+        checked = true;
+    }
+    if eq(target, "rt_slot2u") {
+        width = 2;
+    }
+    if eq(target, "rt_at2") {
+        width = 2;
+        checked = true;
+        value = 16;
+    }
+    if eq(target, "rt_at2u") {
+        width = 2;
+        value = 16;
+    }
     if eq(target, "rt_slotbu") {
         width = 1;
     }
@@ -5007,7 +5039,7 @@ fn element_address(l: &mut L, target: &[u8], k: u64, width: u64) {
     if l.verify != 0 {
         verify_current(&mut l, k);
     }
-    if eq(target, "rt_slot") || eq(target, "rt_slot4") || eq(target, "rt_slotb") {
+    if eq(target, "rt_slot") || eq(target, "rt_slot4") || eq(target, "rt_slot2") || eq(target, "rt_slotb") {
         ok := def(&mut l, "icmp ult i64 {}, {}", &[][]u8[copy(i), copy(l.elen[k][..])]);
         good := fresh_block(&mut l);
         wrong := fresh_block(&mut l);
@@ -5520,7 +5552,10 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
         if cw != 0 {
             a := get_reg(&mut l, "rdi");
             s := get_reg(&mut l, "rdx");
-            p := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[a]);
+            p := arg_ptr(&mut l, 0);
+            if (l.evals.count != 0) && set_has(&l.evals, a) {
+                set_add(&mut l.eptrs, p);
+            }
             r := emit_load_width(&mut l, p, cw, s, sc);
             set_reg(&mut l, "rax", r);
             set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
@@ -5532,7 +5567,10 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
         a := get_reg(&mut l, "rdi");
         w := get_reg(&mut l, "rsi");
         s := get_reg(&mut l, "rdx");
-        p := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(a)]);
+        p := arg_ptr(&mut l, 0);
+        if (l.evals.count != 0) && set_has(&l.evals, a) {
+            set_add(&mut l.eptrs, p);
+        }
         b1 := fresh_block(&mut l);
         b2 := fresh_block(&mut l);
         b4 := fresh_block(&mut l);
@@ -5616,11 +5654,14 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
         a := get_reg(&mut l, "rdi");
         v := get_reg(&mut l, "rsi");
         w := get_reg(&mut l, "rdx");
+        p := arg_ptr(&mut l, 0);
+        if (l.evals.count != 0) && set_has(&l.evals, a) {
+            set_add(&mut l.eptrs, p);
+        }
         clear_slot_const(&mut l);
         l.lastload = []u8();
         l.rc_mask = 0;
         invalidate_args(&mut l, target);
-        p := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(a)]);
         if cw != 0 {
             emit_store_width(&mut l, p, v, cw);
             set_reg(&mut l, "rax", "0");
