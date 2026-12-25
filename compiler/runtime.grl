@@ -2839,6 +2839,21 @@ fn rt_push_slow(s: u64, v: u64) -> u64 {
     raw_store(s.wrap_add(8), n + 1);
     return 0;
 }
+// By-value growth for lifted `rt_push` loops: takes `(old_ptr, n, cap)` by value and writes the
+// new capacity into a caller stack slot (`cap_out`), so the vector header never escapes the loop.
+fn rt_grow_push8_slow(old: u64, n: u64, cap: u64, cap_out: u64) -> u64 {
+    mut want := cap * 2;
+    if want == 0 {
+        want = 6;
+    }
+    if 144115188075855872 < want {
+        rt_abort();
+    }
+    capacity := rt_usable_bytes(want.wrap_mul(8)) >> 3;
+    ptr := rt_grow_raw(old, n.wrap_mul(8), capacity.wrap_mul(8));
+    raw_store(cap_out, capacity);
+    return ptr;
+}
 // Byte sequences (bytes, string, views) store one byte per element; vectors store words.
 // `T[v; n]`: n copies of a plain word value, reserved once.
 // `T[v; n]` for a word-sized T. An allocation comes back cleared (rt_alloc_take: a reused block is
@@ -2931,6 +2946,30 @@ fn rt_pushb_slow(s: u64, v: u64) -> u64 {
     raw_putbyte(raw_load(s).wrap_add(n), v & 255);
     raw_store(s.wrap_add(8), n + 1);
     return 0;
+}
+// By-value growth for lifted `rt_pushb` loops; `is_inline != 0` handles `rt_copy`/`rt_lit` headers
+// whose initial bytes live at `header + 24`.
+fn rt_grow_pushb_slow(old: u64, n: u64, cap: u64, is_inline: u64, cap_out: u64) -> u64 {
+    mut want := cap * 2;
+    if want < 16 {
+        want = 16;
+    }
+    if want < n.wrap_add(1) {
+        want = n.wrap_add(1);
+    }
+    if 1152921504606846976 < want {
+        rt_abort();
+    }
+    capacity := rt_usable_bytes(want);
+    mut ptr := 0;
+    if is_inline != 0 {
+        ptr = rt_alloc_unzeroed(capacity);
+        rt_copy_bytes(ptr, old, n);
+    } else {
+        ptr = rt_grow_raw(old, n, capacity);
+    }
+    raw_store(cap_out, capacity);
+    return ptr;
 }
 // `bytes.push(v)` from user code: stops the program when v does not fit a byte.
 fn rt_pushb_checked(s: u64, v: u64) -> u64 {
@@ -14237,6 +14276,19 @@ fn rt_push4_slow(s: u64, v: u64) -> u64 {
     raw_store(s.wrap_add(8), n + 1);
     return 0;
 }
+fn rt_grow_push4_slow(old: u64, n: u64, cap: u64, cap_out: u64) -> u64 {
+    mut want := cap * 2;
+    if want == 0 {
+        want = 12;
+    }
+    if 288230376151711744 < want {
+        rt_abort();
+    }
+    capacity := rt_usable_bytes(want.wrap_mul(4)) >> 2;
+    ptr := rt_grow_raw(old, n.wrap_mul(4), capacity.wrap_mul(4));
+    raw_store(cap_out, capacity);
+    return ptr;
+}
 // `T[v; n]` for a 4-byte T; zero into a new buffer is skipped as in rt_fill.
 fn rt_fill4(s: u64, v: u64, n: u64) -> u64 {
     if 288230376151711744 < n {
@@ -14292,11 +14344,14 @@ fn rt_pop4(s: u64) -> u64 {
 }
 fn rt_vec_copy4(src: u64) -> u64 {
     dst := rt_new();
-    n := raw_load(src + 8);
-    mut i := 0;
-    while i < n {
-        rt_push4(dst, raw_load32(raw_load(src) + i * 4));
-        i = i + 1;
+    n := raw_load(src.wrap_add(8));
+    if n != 0 {
+        bytes := n.wrap_mul(4);
+        ptr := rt_alloc_unzeroed(bytes);
+        rt_copy_bytes(ptr, raw_load(src), bytes);
+        raw_store(dst, ptr);
+        raw_store(dst.wrap_add(8), n);
+        raw_store(dst.wrap_add(16), rt_usable_bytes(bytes) >> 2);
     }
     return dst;
 }
@@ -14745,6 +14800,19 @@ fn rt_pushwk_slow(s: u64, src: u64, w: u64) -> u64 {
     }
     raw_store(s.wrap_add(8), n.wrap_add(1));
     return 0;
+}
+fn rt_grow_pushwk_slow(old: u64, n: u64, cap: u64, w: u64, cap_out: u64) -> u64 {
+    mut want := cap * 2;
+    if want == 0 {
+        want = 8;
+    }
+    if (1099511627776 < want) + (1048576 < w) {
+        rt_abort();
+    }
+    capacity := rt_usable_bytes(want.wrap_mul(w)) / w;
+    ptr := rt_grow_raw(old, n.wrap_mul(w), capacity.wrap_mul(w));
+    raw_store(cap_out, capacity);
+    return ptr;
 }
 fn rt_vec_insertwk(s: u64, index: u64, src: u64, w: u64) -> u64 {
     n := rt_len(s);

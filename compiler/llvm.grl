@@ -656,6 +656,7 @@ struct L {
     ffimem: Set,
     // Allocas the entry block needs that the body made known late (a byval copy's buffer).
     entryextra: []u8,
+    has_gcap: u64,
     // The outgoing area under a nested one (area_instruction).
     outer: [][]u8,
     outeropen: u64,
@@ -1090,9 +1091,43 @@ fn emit(l: &mut L, tmpl: &[u8], args: &[[]u8]) {
     l.body.push(10);
     return;
 }
+// Allocator internals must never receive TBAA tags (structural soundness invariant alongside
+// `rt_free noinline` and `noalias` allocation returns).
+fn is_allocator_internal(name: &[u8]) -> bool {
+    return starts(name, "rt_alloc")
+        || starts(name, "rt_free")
+        || starts(name, "rt_slab_")
+        || starts(name, "rt_grow")
+        || starts(name, "rt_large_")
+        || starts(name, "rt_tcache_")
+        || starts(name, "rt_allocator_");
+}
+// Runtime allocation entry points that always return a fresh, unaliased heap block (or null/abort).
+fn is_alloc_ret(name: &[u8]) -> bool {
+    return eq(name, "rt_new")
+        || eq(name, "rt_alloc")
+        || eq(name, "rt_alloc_unzeroed")
+        || eq(name, "rt_alloc_unlocked")
+        || eq(name, "rt_alloc_shared")
+        || eq(name, "rt_alloc_unzeroed_shared")
+        || eq(name, "rt_copy")
+        || eq(name, "rt_vec_copy")
+        || eq(name, "rt_vec_copy4")
+        || eq(name, "rt_vec_copyw")
+        || eq(name, "rt_rec")
+        || eq(name, "rt_enum")
+        || eq(name, "rt_enum_inline");
+}
+fn ensure_gcap(l: &mut L) {
+    if l.has_gcap == 0 {
+        l.has_gcap = 1;
+        put(&mut l.entryextra, "  %gcap = alloca i64, align 8\n");
+    }
+    return;
+}
 // A load or store whose pointer is an element pointer (`eptrs`) gets the `element` TBAA tag.
 fn tag_element(l: &mut L, from: u64) {
-    if l.eptrs.count == 0 {
+    if (l.eptrs.count == 0) || is_allocator_internal(l.fname) {
         return;
     }
     line := l.body[from..l.body.len()];
@@ -2162,7 +2197,11 @@ fn rt_call_text(l: &mut L, name: &[u8], args: &[[]u8]) -> ([]u8, u64) {
     }
     l.calls.push(copy(name));
     mut text := copy("call ");
-    put(&mut text, result_type(res));
+    if (res == 1) && is_alloc_ret(name) {
+        put(&mut text, "noalias ptr");
+    } else {
+        put(&mut text, result_type(res));
+    }
     put(&mut text, " @\"");
     put(&mut text, name);
     put(&mut text, "\"(");
@@ -2175,7 +2214,11 @@ fn rt_call_word(l: &mut L, name: &[u8], args: &[[]u8]) -> []u8 {
     (text, res) := rt_call_text(&mut l, name, &args);
     if res == 0 { return []u8(); }
     if res == 1 {
-        return def(&mut l, text, &[][]u8());
+        v := def(&mut l, text, &[][]u8());
+        if is_alloc_ret(name) {
+            return def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[v]);
+        }
+        return v;
     }
     pair := def(&mut l, text, &[][]u8());
     mut ex := copy("extractvalue ");
@@ -3873,46 +3916,96 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         }
         mut pwidth: u64 = 8;
         mut slow_fn := copy("rt_push_slow");
+        mut grow_fn := copy("rt_grow_push8_slow");
         if eq(target, "rt_push4") {
             pwidth = 4;
             slow_fn = copy("rt_push4_slow");
+            grow_fn = copy("rt_grow_push4_slow");
         } else if eq(target, "rt_pushb") || eq(target, "rt_pushb_checked") {
             pwidth = 1;
             slow_fn = copy("rt_pushb_slow");
+            grow_fn = copy("rt_grow_pushb_slow");
         }
         h := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(s)]);
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(h)]);
         cp := def(&mut l, "getelementptr i8, ptr {}, i64 16", &[][]u8[copy(h)]);
         n := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(lp)]);
-        cap := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[cp]);
-        full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), cap]);
-        fast := fresh_block(&mut l);
-        slow := fresh_block(&mut l);
-        done := fresh_block(&mut l);
-        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
-        begin_block(&mut l, fast);
-        d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
-        if pwidth == 8 {
-            off := def(&mut l, "mul i64 {}, 8", &[][]u8[copy(n)]);
-            ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[copy(v), ep]);
-        } else if pwidth == 4 {
-            off := def(&mut l, "mul i64 {}, 4", &[][]u8[copy(n)]);
-            ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-            v32 := def(&mut l, "trunc i64 {} to i32", &[][]u8[copy(v)]);
-            emit(&mut l, "store i32 {}, ptr {}, align 4, !tbaa !3", &[][]u8[v32, ep]);
+        cap := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(cp)]);
+        if set_get(&l.sigs, grow_fn) != 0 {
+            ensure_gcap(&mut l);
+            d0 := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[copy(h)]);
+            full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), copy(cap)]);
+            fast := fresh_block(&mut l);
+            slow := fresh_block(&mut l);
+            done := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
+            begin_block(&mut l, fast);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, slow);
+            d0i := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(d0)]);
+            gcapi := def(&mut l, "ptrtoint ptr %gcap to i64", &[][]u8());
+            mut ndi := []u8();
+            if pwidth == 1 {
+                h24 := def(&mut l, "getelementptr i8, ptr {}, i64 24", &[][]u8[copy(h)]);
+                isinl := def(&mut l, "icmp eq ptr {}, {}", &[][]u8[copy(d0), h24]);
+                inlz := def(&mut l, "zext i1 {} to i64", &[][]u8[isinl]);
+                ndi = rt_call_word(&mut l, grow_fn, &[][]u8[d0i, copy(n), cap, inlz, gcapi]);
+            } else {
+                ndi = rt_call_word(&mut l, grow_fn, &[][]u8[d0i, copy(n), cap, gcapi]);
+            }
+            nd := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[ndi]);
+            ncap := def(&mut l, "load i64, ptr %gcap, align 8", &[][]u8());
+            emit(&mut l, "store ptr {}, ptr {}, align 8, !tbaa !1", &[][]u8[copy(nd), h]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[ncap, cp]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, done);
+            d := def(&mut l, "phi ptr [ {}, %{} ], [ {}, %{} ]", &[][]u8[d0, fast, nd, slow]);
+            if pwidth == 8 {
+                off := def(&mut l, "mul i64 {}, 8", &[][]u8[copy(n)]);
+                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+                emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[v, ep]);
+            } else if pwidth == 4 {
+                off := def(&mut l, "mul i64 {}, 4", &[][]u8[copy(n)]);
+                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+                v32 := def(&mut l, "trunc i64 {} to i32", &[][]u8[v]);
+                emit(&mut l, "store i32 {}, ptr {}, align 4, !tbaa !3", &[][]u8[v32, ep]);
+            } else {
+                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(n)]);
+                v8 := def(&mut l, "trunc i64 {} to i8", &[][]u8[v]);
+                emit(&mut l, "store i8 {}, ptr {}, align 1, !tbaa !3", &[][]u8[v8, ep]);
+            }
+            n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
         } else {
-            ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(n)]);
-            v8 := def(&mut l, "trunc i64 {} to i8", &[][]u8[copy(v)]);
-            emit(&mut l, "store i8 {}, ptr {}, align 1, !tbaa !3", &[][]u8[v8, ep]);
+            full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), cap]);
+            fast := fresh_block(&mut l);
+            slow := fresh_block(&mut l);
+            done := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
+            begin_block(&mut l, fast);
+            d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
+            if pwidth == 8 {
+                off := def(&mut l, "mul i64 {}, 8", &[][]u8[copy(n)]);
+                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+                emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[copy(v), ep]);
+            } else if pwidth == 4 {
+                off := def(&mut l, "mul i64 {}, 4", &[][]u8[copy(n)]);
+                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+                v32 := def(&mut l, "trunc i64 {} to i32", &[][]u8[copy(v)]);
+                emit(&mut l, "store i32 {}, ptr {}, align 4, !tbaa !3", &[][]u8[v32, ep]);
+            } else {
+                ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(n)]);
+                v8 := def(&mut l, "trunc i64 {} to i8", &[][]u8[copy(v)]);
+                emit(&mut l, "store i8 {}, ptr {}, align 1, !tbaa !3", &[][]u8[v8, ep]);
+            }
+            n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, slow);
+            rt_call_void(&mut l, slow_fn, &[][]u8[s, v]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, done);
         }
-        n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
-        emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
-        emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
-        begin_block(&mut l, slow);
-        rt_call_void(&mut l, slow_fn, &[][]u8[s, v]);
-        emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
-        begin_block(&mut l, done);
         set_reg(&mut l, "rax", "0");
         set_reg(&mut l, "rdx", "0");
         set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
@@ -3928,43 +4021,90 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(h)]);
         cp := def(&mut l, "getelementptr i8, ptr {}, i64 16", &[][]u8[copy(h)]);
         n := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(lp)]);
-        cap := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[cp]);
-        full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), cap]);
-        fast := fresh_block(&mut l);
-        slow := fresh_block(&mut l);
-        done := fresh_block(&mut l);
-        emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
-        begin_block(&mut l, fast);
-        d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
-        off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(n), copy(w)]);
-        ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-        sp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(src)]);
-        wi := parse_int(w);
-        if (wi.ok != 0) && (wi.v >= 8) && (wi.v <= 64) && ((wi.v.u64() & 7) == 0) {
-            mut k: u64 = 0;
-            while k < wi.v.u64() {
-                mut si := copy(sp);
-                mut di := copy(ep);
-                if k != 0 {
-                    mut ks := []u8();
-                    num(&mut ks, k);
-                    si = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(sp), copy(ks)]);
-                    di = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(ep), ks]);
+        cap := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(cp)]);
+        if set_get(&l.sigs, "rt_grow_pushwk_slow") != 0 {
+            ensure_gcap(&mut l);
+            d0 := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[copy(h)]);
+            full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), copy(cap)]);
+            fast := fresh_block(&mut l);
+            slow := fresh_block(&mut l);
+            done := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
+            begin_block(&mut l, fast);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, slow);
+            d0i := def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[copy(d0)]);
+            gcapi := def(&mut l, "ptrtoint ptr %gcap to i64", &[][]u8());
+            ndi := rt_call_word(&mut l, "rt_grow_pushwk_slow", &[][]u8[d0i, copy(n), cap, copy(w), gcapi]);
+            nd := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[ndi]);
+            ncap := def(&mut l, "load i64, ptr %gcap, align 8", &[][]u8());
+            emit(&mut l, "store ptr {}, ptr {}, align 8, !tbaa !1", &[][]u8[copy(nd), h]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[ncap, cp]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, done);
+            d := def(&mut l, "phi ptr [ {}, %{} ], [ {}, %{} ]", &[][]u8[d0, fast, nd, slow]);
+            off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(n), copy(w)]);
+            ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+            sp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[src]);
+            wi := parse_int(w);
+            if (wi.ok != 0) && (wi.v >= 8) && (wi.v <= 64) && ((wi.v.u64() & 7) == 0) {
+                mut k: u64 = 0;
+                while k < wi.v.u64() {
+                    mut si := copy(sp);
+                    mut di := copy(ep);
+                    if k != 0 {
+                        mut ks := []u8();
+                        num(&mut ks, k);
+                        si = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(sp), copy(ks)]);
+                        di = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(ep), ks]);
+                    }
+                    word := def(&mut l, "load i64, ptr {}, align 1", &[][]u8[si]);
+                    emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[word, di]);
+                    k += 8;
                 }
-                word := def(&mut l, "load i64, ptr {}, align 1", &[][]u8[si]);
-                emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[word, di]);
-                k += 8;
+            } else {
+                emit(&mut l, "call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)", &[][]u8[ep, sp, w]);
             }
+            n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
         } else {
-            emit(&mut l, "call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)", &[][]u8[ep, sp, copy(w)]);
+            full := def(&mut l, "icmp eq i64 {}, {}", &[][]u8[copy(n), cap]);
+            fast := fresh_block(&mut l);
+            slow := fresh_block(&mut l);
+            done := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[full, copy(slow), copy(fast)]);
+            begin_block(&mut l, fast);
+            d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
+            off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(n), copy(w)]);
+            ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+            sp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[copy(src)]);
+            wi := parse_int(w);
+            if (wi.ok != 0) && (wi.v >= 8) && (wi.v <= 64) && ((wi.v.u64() & 7) == 0) {
+                mut k: u64 = 0;
+                while k < wi.v.u64() {
+                    mut si := copy(sp);
+                    mut di := copy(ep);
+                    if k != 0 {
+                        mut ks := []u8();
+                        num(&mut ks, k);
+                        si = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(sp), copy(ks)]);
+                        di = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[copy(ep), ks]);
+                    }
+                    word := def(&mut l, "load i64, ptr {}, align 1", &[][]u8[si]);
+                    emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !3", &[][]u8[word, di]);
+                    k += 8;
+                }
+            } else {
+                emit(&mut l, "call void @llvm.memmove.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)", &[][]u8[ep, sp, copy(w)]);
+            }
+            n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, slow);
+            rt_call_void(&mut l, "rt_pushwk_slow", &[][]u8[s, src, w]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
+            begin_block(&mut l, done);
         }
-        n1 := def(&mut l, "add i64 {}, 1", &[][]u8[n]);
-        emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[n1, lp]);
-        emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
-        begin_block(&mut l, slow);
-        rt_call_void(&mut l, "rt_pushwk_slow", &[][]u8[s, src, w]);
-        emit(&mut l, "br label %{}", &[][]u8[copy(done)]);
-        begin_block(&mut l, done);
         set_reg(&mut l, "rax", "0");
         set_reg(&mut l, "rdx", "0");
         set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
@@ -5201,7 +5341,12 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
     }
     mut c := []u8();
     put(&mut c, "call ");
-    put(&mut c, result_type(rwords));
+    alloc_ret := (rwords == 1) && is_alloc_ret(target);
+    if alloc_ret {
+        put(&mut c, "noalias ptr");
+    } else {
+        put(&mut c, result_type(rwords));
+    }
     put(&mut c, " @\"");
     put(&mut c, target);
     put(&mut c, "\"({})");
@@ -5216,7 +5361,11 @@ fn lower_call(l: &mut L, target: &[u8], facts: &Facts) {
         return;
     }
     if rwords == 1 {
-        set_reg(&mut l, "rax", pair);
+        mut out_rax := pair;
+        if alloc_ret {
+            out_rax = def(&mut l, "ptrtoint ptr {} to i64", &[][]u8[out_rax]);
+        }
+        set_reg(&mut l, "rax", out_rax);
         set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
         set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
         clear_args(&mut l);
@@ -6683,7 +6832,12 @@ fn instruction(l: &mut L, line: &[u8], facts: &Facts, unroll: bool = false) {
     if eq(op, "ret") {
         a := get_reg(&mut l, "rax");
         if l.retw == 1 {
-            emit(&mut l, "ret i64 {}", &[][]u8[a]);
+            if is_alloc_ret(l.fname) {
+                rp := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[a]);
+                emit(&mut l, "ret ptr {}", &[][]u8[rp]);
+            } else {
+                emit(&mut l, "ret i64 {}", &[][]u8[a]);
+            }
             ends_terminator(&mut l);
             return;
         }
@@ -9471,6 +9625,7 @@ fn lower_function(l: &mut L, lines: &[[]u8], f: &Func, facts: &Facts) {
     l.curline = []u8();
     l.area = [][]u8();
     l.entryextra = []u8();
+    l.has_gcap = 0;
     l.outer = [][]u8();
     l.outeropen = 0;
     l.areaopen = 0;
@@ -14362,8 +14517,15 @@ fn lower_range(l: &mut L, lines: &[[]u8], funcs: &[Func], lo: u64, hi: u64, fact
                 put(&mut p.functions, l.fn_sitepath);
                 p.functions.push(10);
             }
+            if is_allocator_internal(f.name) && has(l.body, "!tbaa") {
+                panic("allocator internal emitted !tbaa metadata");
+            }
             put(&mut p.functions, "define ");
-            put(&mut p.functions, result_type(l.retw));
+            if (l.retw == 1) && is_alloc_ret(f.name) {
+                put(&mut p.functions, "noalias ptr");
+            } else {
+                put(&mut p.functions, result_type(l.retw));
+            }
             put(&mut p.functions, " @\"");
             put(&mut p.functions, f.name);
             // A frame over a page is probed as the native backend's is (optimize::probe_frames).
@@ -14383,7 +14545,9 @@ fn lower_range(l: &mut L, lines: &[[]u8], funcs: &[Func], lo: u64, hi: u64, fact
                 }
                 tci += 1;
             }
-            if eq(f.name, "rt_alloc_shared") || eq(f.name, "rt_alloc_unzeroed_shared") || eq(f.name, "rt_free_shared") || eq(f.name, "rt_alloc_shared_from") || eq(f.name, "rt_alloc_shared_slow") || eq(f.name, "rt_free_shared_slow") {
+            // `rt_free` / `rt_free_unlocked` stay `noinline` so LLVM never sees a freed pointer
+            // recycled in the same function alongside `noalias` alloc returns + header/element TBAA.
+            if eq(f.name, "rt_alloc_shared") || eq(f.name, "rt_alloc_unzeroed_shared") || eq(f.name, "rt_free_shared") || eq(f.name, "rt_alloc_shared_from") || eq(f.name, "rt_alloc_shared_slow") || eq(f.name, "rt_free_shared_slow") || eq(f.name, "rt_free") || eq(f.name, "rt_free_unlocked") {
                 put(&mut p.functions, " noinline");
             } else if starts(f.name, "rt_") && ends(f.name, "_slow") {
                 put(&mut p.functions, " noinline cold");
@@ -14391,10 +14555,9 @@ fn lower_range(l: &mut L, lines: &[[]u8], funcs: &[Func], lo: u64, hi: u64, fact
                 // Keep backtrace-capturing functions and their direct callers as real stack frames
                 // under clang -O2 so `.traced()` and `host::backtrace()` report the site frame.
                 put(&mut p.functions, " noinline");
-            } else if eq(f.name, "rt_alloc") || eq(f.name, "rt_alloc_unzeroed") || eq(f.name, "rt_alloc_unlocked") || eq(f.name, "rt_free") {
+            } else if eq(f.name, "rt_alloc") || eq(f.name, "rt_alloc_unzeroed") || eq(f.name, "rt_alloc_unlocked") {
                 // With their fall-backs out of line, the one-thread fast paths are a dozen
-                // instructions: inlined where a program allocates and frees, they spare a call and
-                // a return per operation (bench/bintrees: 45M of each).
+                // instructions: inlined where a program allocates, they spare a call and return.
                 put(&mut p.functions, " inlinehint");
             }
             atomics_inline(&mut p.functions, l.target);
@@ -14775,7 +14938,7 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
             }
         }
     }
-    mut l := L { target: target, ir: []u8(), body: []u8(), fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: [][]u8(), addrs: [][]u8(), split: 0, refs: [][]u8(), lifted: [][]u8(), flags: 0, frame: 0, pairs: []u64(), pair_widths: []u64(), pair_written: []u64(), pair_idx: []u64(), fslots: []u64(), fslot_set: []u64(), fops: []u64(), fordinal: 0, verify: verify, hslots: []u64(), hwhat: []u64(), hwidth: []u64(), hslot_idx: []u64(), hesc_slots: []u64(), eon: []u64(), edata: [][]u8(), elen: [][]u8(), edptr: [][]u8(), vk: []u64(), vo: []u64(), vo2: []i64(), hcall: []u64(), hcallwhat: []u64(), hstable: []u64(), hesc: []u64(), cnames: [][]u8(), ccount: []u64(), sibwhat: 0, sibwidth: 0, sd: []u8(), sl: []u8(), fname: []u8(), sibnames: [][]u8(), sibbodies: [][]u8(), eblk: []u64(), elo: []u64(), ehi: []u64(), blk: 0, body_blk: 0, r11sym: []u8(), sitepath: []u8(), siteline: 0, sitecol: 0, fn_sitepath: []u8(), fn_siteline: 0, fn_sitecol: 0, sitedefs: []u8(), sitecount: 0, rdiconst: []u8(), sc_gen: []u64(), sc_pos: []u64(), sc_vals: [][]u8(), sc_epoch: 1, lastload: []u8(), lastconst: []u8(), regconst: [][]u8[[]u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8()], rc_mask: 0, kmap: map_new(16), kvals: [][]u8(), ebase: []u64(), eptrs: set_new(16), evals: set_new(16), eslot: []u64(), eslot_epoch: 1, dnames: [][]u8(), dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: []u64(), sl_lines: []u64(), proof: []u64(), rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: [][]u8(), pvptr: [][]u8(), pvoff: []i64(), asmap: map_new(16), asx: [][]u8(), rdxcallee: []u8(), curline: []u8(), sigerr: []u8(), wrong: [][]u8(), area: [][]u8(), areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: []u8(), outer: [][]u8(), outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: [][]u8(), grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: [][]u8(), shared_masks: []u64(), rval: [][]u8(), rvalid: 0, rdirty: 0, rlow8: [][]u8(), rlow8_pend: 0, r_alloca: 0, xval: [][]u8(), xvalid: 0, xdirty: 0, x_alloca: 0, fval: [][]u8(), fvalid: 0, fdirty: 0, f_alloca: 0, fkind: 0, fx: []u8(), fy: []u8(), fr: []u8(), fcached: 0, fn_written: 0, lbl_blk: map_new(16), blk_live_in: []u64(), blk_single_pred: []u64(), snap_idx: []u64(), snaps: []SsaSnap(), flag_after: []u64(), slot_mode: []u64(), sval: [][]u8(), svalid_gen: []u64(), sdirty_gen: []u64(), sdirty_list: []u64(), sgen: 1 };
+    mut l := L { target: target, ir: []u8(), body: []u8(), fail: 0, t: 0, dead: 0, term: 0, labels: set_new(16), calls: [][]u8(), addrs: [][]u8(), split: 0, refs: [][]u8(), lifted: [][]u8(), flags: 0, frame: 0, pairs: []u64(), pair_widths: []u64(), pair_written: []u64(), pair_idx: []u64(), fslots: []u64(), fslot_set: []u64(), fops: []u64(), fordinal: 0, verify: verify, hslots: []u64(), hwhat: []u64(), hwidth: []u64(), hslot_idx: []u64(), hesc_slots: []u64(), eon: []u64(), edata: [][]u8(), elen: [][]u8(), edptr: [][]u8(), vk: []u64(), vo: []u64(), vo2: []i64(), hcall: []u64(), hcallwhat: []u64(), hstable: []u64(), hesc: []u64(), cnames: [][]u8(), ccount: []u64(), sibwhat: 0, sibwidth: 0, sd: []u8(), sl: []u8(), fname: []u8(), sibnames: [][]u8(), sibbodies: [][]u8(), eblk: []u64(), elo: []u64(), ehi: []u64(), blk: 0, body_blk: 0, r11sym: []u8(), sitepath: []u8(), siteline: 0, sitecol: 0, fn_sitepath: []u8(), fn_siteline: 0, fn_sitecol: 0, sitedefs: []u8(), sitecount: 0, rdiconst: []u8(), sc_gen: []u64(), sc_pos: []u64(), sc_vals: [][]u8(), sc_epoch: 1, lastload: []u8(), lastconst: []u8(), regconst: [][]u8[[]u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8(), []u8()], rc_mask: 0, kmap: map_new(16), kvals: [][]u8(), ebase: []u64(), eptrs: set_new(16), evals: set_new(16), eslot: []u64(), eslot_epoch: 1, dnames: [][]u8(), dmap: map_new(16), hmap: map_new(16), cmap: map_new(16), sl_start: []u64(), sl_lines: []u64(), proof: []u64(), rline: 0, ranges: ranges, sigs: set_new(16), nargs: 6, retw: 2, rdxdead: 0, pvreg: [][]u8(), pvptr: [][]u8(), pvoff: []i64(), asmap: map_new(16), asx: [][]u8(), rdxcallee: []u8(), curline: []u8(), sigerr: []u8(), wrong: [][]u8(), area: [][]u8(), areaopen: 0, argwritten: 0, ffis: set_new(16), ffimem: set_new(16), entryextra: []u8(), has_gcap: 0, outer: [][]u8(), outeropen: 0, why: host::env("GRAIL_LLVM_WHY"), refsigs: set_new(16), takenset: set_new(16), ownrefs: 0, argptrs: [][]u8(), grail_bodies: set_new(16), xpend: 0, xstale: 18446744073709551615, has_round: ((target == 1) || ((target == 0) && (cpu >= 1))).u64(), emit_funcs: emit_funcs, shared_names: [][]u8(), shared_masks: []u64(), rval: [][]u8(), rvalid: 0, rdirty: 0, rlow8: [][]u8(), rlow8_pend: 0, r_alloca: 0, xval: [][]u8(), xvalid: 0, xdirty: 0, x_alloca: 0, fval: [][]u8(), fvalid: 0, fdirty: 0, f_alloca: 0, fkind: 0, fx: []u8(), fy: []u8(), fr: []u8(), fcached: 0, fn_written: 0, lbl_blk: map_new(16), blk_live_in: []u64(), blk_single_pred: []u64(), snap_idx: []u64(), snaps: []SsaSnap(), flag_after: []u64(), slot_mode: []u64(), sval: [][]u8(), svalid_gen: []u64(), sdirty_gen: []u64(), sdirty_list: []u64(), sgen: 1 };
     if ranges != 0 {
         for i in facts.items.len() {
             q := &facts.items[i];
@@ -15039,7 +15202,11 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
                 continue;
             }
             put(&mut ir, "declare ");
-            put(&mut ir, result_type(dw));
+            if (dw == 1) && is_alloc_ret(r) {
+                put(&mut ir, "noalias ptr");
+            } else {
+                put(&mut ir, result_type(dw));
+            }
             put(&mut ir, " @\"");
             put(&mut ir, name);
             if target != 0 {
