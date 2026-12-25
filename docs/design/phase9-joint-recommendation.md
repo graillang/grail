@@ -4,6 +4,16 @@
 independently (the implementing session, and `claude-opus-5-6` at `max`), then compared notes with test
 results and the public discussion of effects in hand. They agree on everything below.
 
+## Owner direction, 2026-12-25: rework before freezing
+
+> "are you sure it's worth giving up rather than trying to rework it so it can be as useful as what we envisioned?"
+>
+> "there is no rush to launch 1.0 man id rather take the time to actually make a language that can really shine"
+
+This supersedes rows 2 and 3 below: `ensures` stays, the prover is not frozen, and L290 stays open. The
+work starts by classifying every check left in the three apps by the fact that would remove it; the
+rework is chosen from that. The other rows are still undecided.
+
 ## Needs the owner
 
 | # | Question | Recommendation |
