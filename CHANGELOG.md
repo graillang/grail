@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Agent-Tools M3-B (`lib/json_stream`, `apps/gjson`):** shipped zero-libc parallel AVX2 streaming JSON query tool (`gjson`, 1.2 MiB static ELF) with full `jq` filter AST/evaluator, automatic `RecordPlan` projection pushdown, line-aligned NDJSON `pread64` stripes, and exact 3-state parallel top-level JSON array partitioning (`events50m` `-r .level` `10.01 ms`: 54.9× `jq` / 5.47× Blood `bjq`; `events50m` `select+obj` `15.50 ms`: 56.4× `jq` / 5.12× Blood `bjq`; `array15m` `select+id` `7.61 ms`: 42.0× `jq` / 3.18× Blood `bjq`; 100% exact SHA-256 parity).
 - Agent-Tools Ecosystem M2-B (`lib/regex.grl`, `lib/grep.grl`, `apps/ggrep/main.grl`, `lib/dirwalk.grl` `FileBatch` sharding):
   - `lib/regex.grl`: zero-libc, ReDoS-proof hybrid regex engine (AVX2 rarest-pair + ASCII `-i` masked-pair, AVX2 Slim Teddy `u8x32::swizzle` with 64B common-prefix fast path, mandatory prefilter extractor with `HIR_REPEAT` expansion, immutable flat byte-class DFA + prefix-anchored `dfa_find_end`, and stack-allocated zero-alloc Thompson/Pike NFA).
   - `lib/dirwalk.grl`: added `inline_budget` and automatic work-stealable `FileBatch` sharding so huge flat directories (e.g. 1,505 files in one dir) fan out across all worker cores.

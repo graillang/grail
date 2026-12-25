@@ -1,0 +1,4903 @@
+// High-performance streaming JSON query engine (`jq`-compatible) in pure Grail (zero libc).
+// Powers BOTH `apps/gjson` CLI and in-process JSON/NDJSON queries inside Borg.
+//
+// Architecture:
+// - Full recursive-descent `jq` filter parser (flat arena AST) + general Value evaluator
+//   supporting pipes, commas, field/index/slice/iterator, object/array constructors,
+//   arithmetic, comparisons, boolean ops, `//`, `if/elif/else/end`, `try/catch`,
+//   string interpolation `"\(...)"`, and 45+ standard builtins.
+// - Automatic `RecordPlan` projection-pushdown compiler: detects record-independent
+//   filters (`-r .level`, `select(.status >= 400) | {id, level, ms}`,
+//   `.[] | select(.status >= 500) | .id`, etc.) with zero hardcoded field names.
+// - Zero-alloc single-pass depth-1 object scanner using AVX2 32-byte quote/escape
+//   and structural scanning (`u8x32::eq` + `.bitmask()`), preserving duplicate-key
+//   semantics and falling back seamlessly to the general evaluator on non-object records.
+// - Parallel execution across 8 P-cores via `pool::run`:
+//   * NDJSON streams: line-aligned 512 KiB `pread64` slabs (L2-resident, zero mmap_lock).
+//   * Top-level JSON arrays (`[...]`): exact 3-state (outside / in-str / escaped)
+//     parallel AVX2 quote+depth boundary resolution + depth-1 comma ownership partitioning
+//     (works on both pretty-printed AND minified single-line JSON arrays with escaped quotes).
+module json_stream;
+use host;
+use fs;
+use pool;
+use float;
+
+const AT_FDCWD_U64: u64 = 18446744073709551615;
+const SLAB_BYTES: u64 = 524288;
+const PARALLEL_THRESHOLD: u64 = 262144;
+const MAX_FAST_FIELDS: u64 = 16;
+
+$copy pub struct FormatOptions {
+    pub raw_output: bool,
+    pub raw_output0: bool,
+    pub join_output: bool,
+    pub compact: bool,
+    pub sort_keys: bool,
+    pub ascii_output: bool,
+    pub slurp: bool,
+    pub raw_input: bool,
+    pub null_input: bool,
+    pub exit_status: bool,
+    pub indent: i64,
+    pub threads: u64
+}
+
+pub fn default_options() -> FormatOptions {
+    FormatOptions {
+        raw_output: false,
+        raw_output0: false,
+        join_output: false,
+        compact: false,
+        sort_keys: false,
+        ascii_output: false,
+        slurp: false,
+        raw_input: false,
+        null_input: false,
+        exit_status: false,
+        indent: 2,
+        threads: 0
+    }
+}
+
+pub struct Error {
+    pub message: string,
+    pub pos: u64
+}
+
+$copy pub struct EvalOutcome {
+    pub emitted_any: bool,
+    pub last_truthy: bool
+}
+
+
+fn bytes_to_str(s: &[u8]) -> string {
+    match s.to_string() {
+        Ok(st) => st,
+        Err(_) => {
+            mut clean := []u8();
+            for b in s {
+                if b < 128 { clean.push(b); } else { clean.push(63u8); }
+            }
+            clean[..].to_string() ?? "".to_string()
+        }
+    }
+}
+
+fn mk_err(msg: string, pos: u64) -> Error {
+    Error { message: msg, pos }
+}
+
+// ================================================================================================
+// 1. Zero-Libc OS I/O & AVX2 Low-Level Helpers
+// ================================================================================================
+
+fn alloc_anon(sz: u64) -> u64 {
+    if host::target() == 0 {
+        addr := unsafe { host::raw_syscall6(9, 0, sz, 3, 34, AT_FDCWD_U64, 0) };
+        if addr != 0 && addr <= 18446744073709547520 {
+            return addr;
+        }
+    }
+    0
+}
+
+fn free_anon(addr: u64, sz: u64) {
+    if addr != 0 && host::target() == 0 {
+        _ := unsafe { host::munmap(addr, sz) };
+    }
+}
+
+fn pread_linux(fd: u64, dst: u64, count: u64, offset: u64) -> u64 {
+    mut done: u64 = 0;
+    while done < count {
+        n := unsafe { host::raw_syscall6(17, fd, dst.wrap_add(done), count.wrap_sub(done), offset.wrap_add(done), 0, 0) };
+        if n == 0 || n > 18446744073709547520 {
+            break;
+        }
+        done = done.wrap_add(n);
+    }
+    done
+}
+
+pub fn write_all_fd(fd: u64, data: &[u8]) {
+    if data.len() == 0 {
+        return;
+    }
+    mut off: u64 = 0;
+    while off < data.len() {
+        n := host::write_fd(fd, &data[off..]);
+        if n == 0 || n > 18446744073709547520 {
+            break;
+        }
+        off = off.wrap_add(n);
+    }
+}
+
+fn slab_view(addr: u64, len: u64) -> &static [u8] {
+    unsafe { from_exposed<u8>(addr).as_slice(len) }
+}
+
+fn zero_raw(addr: u64, off: u64, count: u64) {
+    mut i: u64 = 0;
+    while i < count {
+        unsafe { from_exposed<u8>(addr.wrap_add(off).wrap_add(i)).write(0u8); }
+        i = i.wrap_add(1);
+    }
+}
+
+fn byte_at_raw(addr: u64, off: u64) -> u8 {
+    unsafe { from_exposed<u8>(addr.wrap_add(off)).read() }
+}
+
+fn blk32_slice(buf: &[u8], off: u64) -> &[32]u8 {
+    unsafe { from_exposed<[32]u8>(buf.data_addr().wrap_add(off)).as_ref() }
+}
+
+// Fast AVX2 scan for next `"` (34) or `\` (92) starting at `pos`. Returns `buf.len()` if none.
+fn find_quote_or_esc(buf: &[u8], start: u64) -> u64 {
+    n := buf.len();
+    mut i := start;
+    vq := u8x32::splat(34u8);
+    vb := u8x32::splat(92u8);
+    while i.wrap_add(32) <= n {
+        v := u8x32::load(blk32_slice(buf, i), 0);
+        m := (v.eq(vq) | v.eq(vb)).bitmask();
+        if m != 0 {
+            return i.wrap_add(m.trailing_zeros().u64());
+        }
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        c := buf[i];
+        if c == 34 || c == 92 {
+            return i;
+        }
+        i = i.wrap_add(1);
+    }
+    n
+}
+
+// Fast AVX2 scan for next `\n` (10) starting at `start`. Returns `buf.len()` if none.
+fn find_nl(buf: &[u8], start: u64) -> u64 {
+    n := buf.len();
+    mut i := start;
+    vnl := u8x32::splat(10u8);
+    while i.wrap_add(32) <= n {
+        m := u8x32::load(blk32_slice(buf, i), 0).eq(vnl).bitmask();
+        if m != 0 {
+            return i.wrap_add(m.trailing_zeros().u64());
+        }
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        if buf[i] == 10 {
+            return i;
+        }
+        i = i.wrap_add(1);
+    }
+    n
+}
+
+fn is_ws(c: u8) -> bool {
+    c == 32 || c == 10 || c == 13 || c == 9
+}
+
+fn skip_ws(buf: &[u8], start: u64) -> u64 {
+    n := buf.len();
+    mut i := start;
+    while i < n && is_ws(buf[i]) {
+        i = i.wrap_add(1);
+    }
+    i
+}
+
+// Skip from opening `"` at `pos` to one byte past closing `"`.
+// Sets `had_esc` via return `(end_pos, had_esc)`. Returns `(0, false)` if unterminated.
+fn skip_json_string(buf: &[u8], pos: u64) -> (u64, bool) {
+    n := buf.len();
+    mut i := pos.wrap_add(1);
+    mut had_esc := false;
+    vq := u8x32::splat(34u8);
+    vb := u8x32::splat(92u8);
+    while i.wrap_add(32) <= n {
+        v := u8x32::load(blk32_slice(buf, i), 0);
+        m := (v.eq(vq) | v.eq(vb)).bitmask();
+        if m != 0 {
+            hit := i.wrap_add(m.trailing_zeros().u64());
+            if buf[hit] == 34 {
+                return (hit.wrap_add(1), had_esc);
+            }
+            had_esc = true;
+            i = hit.wrap_add(2);
+        } else {
+            i = i.wrap_add(32);
+        }
+    }
+    while i < n {
+        c := buf[i];
+        if c == 34 { return (i.wrap_add(1), had_esc); }
+        if c == 92 { had_esc = true; i = i.wrap_add(2); }
+        else { i = i.wrap_add(1); }
+    }
+    (0, had_esc)
+}
+
+// Skip balanced JSON container `{...}` or `[...]` starting at `pos` using AVX2 structural scanning.
+// Returns one byte past the matching closing brace/bracket, or `0` on EOF/error.
+fn skip_json_container(buf: &[u8], pos: u64) -> u64 {
+    n := buf.len();
+    mut i := pos.wrap_add(1);
+    mut depth: u64 = 1;
+    vq := u8x32::splat(34u8);
+    vob := u8x32::splat(123u8);
+    vcb := u8x32::splat(125u8);
+    vos := u8x32::splat(91u8);
+    vcs := u8x32::splat(93u8);
+    while i < n {
+        if i.wrap_add(32) <= n {
+            v := u8x32::load(blk32_slice(buf, i), 0);
+            mut m := (v.eq(vq) | v.eq(vob) | v.eq(vcb) | v.eq(vos) | v.eq(vcs)).bitmask();
+            if m == 0 {
+                i = i.wrap_add(32);
+                continue;
+            }
+            mut jumped := false;
+            while m != 0 {
+                tz := m.trailing_zeros().u64();
+                p := i.wrap_add(tz);
+                m = m & m.wrap_sub(1);
+                c := buf[p];
+                if c == 34 {
+                    (se, _) := skip_json_string(buf, p);
+                    if se == 0 { return 0; }
+                    i = se;
+                    jumped = true;
+                    break;
+                } else if c == 123 || c == 91 {
+                    depth = depth.wrap_add(1);
+                } else {
+                    depth = depth.wrap_sub(1);
+                    if depth == 0 {
+                        return p.wrap_add(1);
+                    }
+                }
+            }
+            if !jumped {
+                i = i.wrap_add(32);
+            }
+        } else {
+            c := buf[i];
+            if c == 34 {
+                (se, _) := skip_json_string(buf, i);
+                if se == 0 { return 0; }
+                i = se;
+            } else if c == 123 || c == 91 {
+                depth = depth.wrap_add(1);
+                i = i.wrap_add(1);
+            } else if c == 125 || c == 93 {
+                depth = depth.wrap_sub(1);
+                i = i.wrap_add(1);
+                if depth == 0 {
+                    return i;
+                }
+            } else {
+                i = i.wrap_add(1);
+            }
+        }
+    }
+    0
+}
+
+fn is_num_char(c: u8) -> bool {
+    (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 46 || c == 101 || c == 69
+}
+
+fn skip_json_value(buf: &[u8], pos: u64) -> u64 {
+    n := buf.len();
+    if pos >= n { return 0; }
+    c := buf[pos];
+    if c == 34 {
+        (se, _) := skip_json_string(buf, pos);
+        return se;
+    }
+    if c == 123 || c == 91 {
+        return skip_json_container(buf, pos);
+    }
+    if c == 116 {
+        if pos.wrap_add(4) <= n && buf[pos.wrap_add(1)] == 114 && buf[pos.wrap_add(2)] == 117 && buf[pos.wrap_add(3)] == 101 {
+            return pos.wrap_add(4);
+        }
+        return 0;
+    }
+    if c == 102 {
+        if pos.wrap_add(5) <= n && buf[pos.wrap_add(1)] == 97 && buf[pos.wrap_add(2)] == 108 && buf[pos.wrap_add(3)] == 115 && buf[pos.wrap_add(4)] == 101 {
+            return pos.wrap_add(5);
+        }
+        return 0;
+    }
+    if c == 110 {
+        if pos.wrap_add(4) <= n && buf[pos.wrap_add(1)] == 117 && buf[pos.wrap_add(2)] == 108 && buf[pos.wrap_add(3)] == 108 {
+            return pos.wrap_add(4);
+        }
+        return 0;
+    }
+    if (c >= 48 && c <= 57) || c == 45 {
+        mut i := pos.wrap_add(1);
+        while i < n && is_num_char(buf[i]) {
+            i = i.wrap_add(1);
+        }
+        return i;
+    }
+    0
+}
+
+// ================================================================================================
+// 2. Number / String / Formatting Helpers
+// ================================================================================================
+
+fn append_u64(out: &mut []u8, v_in: u64) {
+    if v_in == 0 {
+        out.push(48u8);
+        return;
+    }
+    mut tmp: [24]u8 = [0; 24];
+    mut n: u64 = 0;
+    mut v := v_in;
+    while v > 0 {
+        tmp[n] = (48u64.wrap_add(v % 10)).u8();
+        v = v / 10;
+        n = n.wrap_add(1);
+    }
+    while n > 0 {
+        n = n.wrap_sub(1);
+        out.push(tmp[n]);
+    }
+}
+
+fn append_i64(out: &mut []u8, v: i64) {
+    if v < 0 {
+        out.push(45u8);
+        if v == -9223372036854775808 {
+            out.append(b"9223372036854775808");
+            return;
+        }
+        append_u64(out, (0 - v).u64());
+    } else {
+        append_u64(out, v.u64());
+    }
+}
+
+fn parse_number_slice(s: &[u8]) -> (bool, i64, f64, bool) {
+    // Returns (ok, ival, fval, is_int)
+    n := s.len();
+    if n == 0 { return (false, 0, 0.0, false); }
+    mut i: u64 = 0;
+    mut neg := false;
+    if s[0] == 45 {
+        neg = true;
+        i = 1;
+        if i >= n { return (false, 0, 0.0, false); }
+    }
+    // Check fast integer path
+    int_start := i;
+    mut acc: u64 = 0;
+    mut overflow := false;
+    while i < n && s[i] >= 48 && s[i] <= 57 {
+        d := (s[i] - 48).u64();
+        if acc > 922337203685477580 {
+            overflow = true;
+        } else {
+            acc = acc.wrap_mul(10).wrap_add(d);
+            if (!neg && acc > 9223372036854775807) || (neg && acc > 9223372036854775808) {
+                overflow = true;
+            }
+        }
+        i = i.wrap_add(1);
+    }
+    int_end := i;
+    if int_end == int_start {
+        return (false, 0, 0.0, false);
+    }
+    if i == n && !overflow {
+        iv := if neg {
+            if acc == 9223372036854775808 { -9223372036854775808 } else { 0 - acc.i64() }
+        } else {
+            acc.i64()
+        };
+        return (true, iv, iv.f64(), true);
+    }
+    // Fractional & exponent
+    mut frac_start := i;
+    mut frac_end := i;
+    if i < n && s[i] == 46 {
+        i = i.wrap_add(1);
+        frac_start = i;
+        while i < n && s[i] >= 48 && s[i] <= 57 {
+            i = i.wrap_add(1);
+        }
+        frac_end = i;
+        if frac_end == frac_start {
+            return (false, 0, 0.0, false);
+        }
+    }
+    mut exp_val: i64 = 0;
+    if i < n && (s[i] == 101 || s[i] == 69) {
+        i = i.wrap_add(1);
+        mut eneg := false;
+        if i < n && (s[i] == 45 || s[i] == 43) {
+            eneg = s[i] == 45;
+            i = i.wrap_add(1);
+        }
+        es := i;
+        while i < n && s[i] >= 48 && s[i] <= 57 {
+            if exp_val < 100000 {
+                exp_val = exp_val * 10 + (s[i] - 48).i64();
+            }
+            i = i.wrap_add(1);
+        }
+        if i == es { return (false, 0, 0.0, false); }
+        if eneg { exp_val = 0 - exp_val; }
+    }
+    if i != n { return (false, 0, 0.0, false); }
+    bits := float::digits_to_bits(&s[int_start..int_end], &s[frac_start..frac_end], exp_val);
+    fv := float::from_bits_signed(bits, neg);
+    (true, fv.i64(), fv, false)
+}
+
+fn hex_val(c: u8) -> u64 {
+    if c >= 48 && c <= 57 { return (c - 48).u64(); }
+    if c >= 97 && c <= 102 { return (c - 87).u64(); }
+    if c >= 65 && c <= 70 { return (c - 55).u64(); }
+    255
+}
+
+fn parse_hex4(s: &[u8], pos: u64) -> u64 {
+    if pos.wrap_add(4) > s.len() { return 100000; }
+    h0 := hex_val(s[pos]);
+    h1 := hex_val(s[pos.wrap_add(1)]);
+    h2 := hex_val(s[pos.wrap_add(2)]);
+    h3 := hex_val(s[pos.wrap_add(3)]);
+    if h0 == 255 || h1 == 255 || h2 == 255 || h3 == 255 { return 100000; }
+    (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+}
+
+fn push_utf8(out: &mut []u8, cp: u64) {
+    if cp < 128 {
+        out.push(cp.u8());
+    } else if cp < 2048 {
+        out.push((192 | (cp >> 6)).u8());
+        out.push((128 | (cp & 63)).u8());
+    } else if cp < 65536 {
+        out.push((224 | (cp >> 12)).u8());
+        out.push((128 | ((cp >> 6) & 63)).u8());
+        out.push((128 | (cp & 63)).u8());
+    } else {
+        out.push((240 | (cp >> 18)).u8());
+        out.push((128 | ((cp >> 12) & 63)).u8());
+        out.push((128 | ((cp >> 6) & 63)).u8());
+        out.push((128 | (cp & 63)).u8());
+    }
+}
+
+// Unescape JSON string content `inner` (without surrounding quotes) into `out`.
+fn unescape_json_string(inner: &[u8], out: &mut []u8) -> bool {
+    n := inner.len();
+    mut i: u64 = 0;
+    while i < n {
+        mut run := i;
+        while run < n && inner[run] != 92 {
+            run = run.wrap_add(1);
+        }
+        if run > i {
+            out.append(&inner[i..run]);
+        }
+        if run >= n {
+            break;
+        }
+        i = run.wrap_add(1);
+        if i >= n { return false; }
+        esc := inner[i];
+        i = i.wrap_add(1);
+        if esc == 34 { out.push(34u8); }
+        else if esc == 92 { out.push(92u8); }
+        else if esc == 47 { out.push(47u8); }
+        else if esc == 98 { out.push(8u8); }
+        else if esc == 102 { out.push(12u8); }
+        else if esc == 110 { out.push(10u8); }
+        else if esc == 114 { out.push(13u8); }
+        else if esc == 116 { out.push(9u8); }
+        else if esc == 117 {
+            cp := parse_hex4(inner, i);
+            if cp >= 65536 { return false; }
+            i = i.wrap_add(4);
+            if cp >= 55296 && cp <= 56319 && i.wrap_add(6) <= n && inner[i] == 92 && inner[i.wrap_add(1)] == 117 {
+                lo := parse_hex4(inner, i.wrap_add(2));
+                if lo >= 56320 && lo <= 57343 {
+                    i = i.wrap_add(6);
+                    full := 65536u64.wrap_add((cp.wrap_sub(55296) << 10)).wrap_add(lo.wrap_sub(56320));
+                    push_utf8(out, full);
+                    continue;
+                }
+            }
+            push_utf8(out, cp);
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn hex_digit_lower(v: u64) -> u8 {
+    if v < 10 { (48u64.wrap_add(v)).u8() } else { (87u64.wrap_add(v)).u8() }
+}
+
+fn append_u_escape(out: &mut []u8, cp: u64) {
+    out.push(92u8);
+    out.push(117u8);
+    out.push(hex_digit_lower((cp >> 12) & 15));
+    out.push(hex_digit_lower((cp >> 8) & 15));
+    out.push(hex_digit_lower((cp >> 4) & 15));
+    out.push(hex_digit_lower(cp & 15));
+}
+
+// Fast AVX2 JSON string escaper (wraps with `"`...`"`).
+fn append_json_string(out: &mut []u8, s: &[u8], ascii_only: bool) {
+    out.push(34u8);
+    n := s.len();
+    mut i: u64 = 0;
+    vq := u8x32::splat(34u8);
+    vb := u8x32::splat(92u8);
+    vc := u8x32::splat(32u8);
+    vh := u8x32::splat(128u8);
+    while i < n {
+        start := i;
+        while i.wrap_add(32) <= n {
+            v := u8x32::load(blk32_slice(s, i), 0);
+            mut bad := v.eq(vq) | v.eq(vb) | v.lt(vc);
+            if ascii_only {
+                bad = bad | v.ge(vh);
+            }
+            m := bad.bitmask();
+            if m != 0 {
+                i = i.wrap_add(m.trailing_zeros().u64());
+                break;
+            }
+            i = i.wrap_add(32);
+        }
+        if i.wrap_add(32) > n {
+            while i < n {
+                c := s[i];
+                if c == 34 || c == 92 || c < 32 || (ascii_only && c >= 128) {
+                    break;
+                }
+                i = i.wrap_add(1);
+            }
+        }
+        if i > start {
+            out.append(&s[start..i]);
+        }
+        if i >= n { break; }
+        c := s[i];
+        if c == 34 { out.append(b"\\\""); i = i.wrap_add(1); }
+        else if c == 92 { out.append(b"\\\\"); i = i.wrap_add(1); }
+        else if c == 8 { out.append(b"\\b"); i = i.wrap_add(1); }
+        else if c == 12 { out.append(b"\\f"); i = i.wrap_add(1); }
+        else if c == 10 { out.append(b"\\n"); i = i.wrap_add(1); }
+        else if c == 13 { out.append(b"\\r"); i = i.wrap_add(1); }
+        else if c == 9 { out.append(b"\\t"); i = i.wrap_add(1); }
+        else if c < 32 {
+            append_u_escape(out, c.u64());
+            i = i.wrap_add(1);
+        } else {
+            // Non-ASCII UTF-8 codepoint under `-a`
+            mut cp: u64 = c.u64();
+            mut step: u64 = 1;
+            if c >= 192 && c < 224 && i.wrap_add(1) < n {
+                cp = ((c & 31).u64() << 6) | (s[i.wrap_add(1)] & 63).u64();
+                step = 2;
+            } else if c >= 224 && c < 240 && i.wrap_add(2) < n {
+                cp = ((c & 15).u64() << 12) | ((s[i.wrap_add(1)] & 63).u64() << 6) | (s[i.wrap_add(2)] & 63).u64();
+                step = 3;
+            } else if c >= 240 && i.wrap_add(3) < n {
+                cp = ((c & 7).u64() << 18) | ((s[i.wrap_add(1)] & 63).u64() << 12) | ((s[i.wrap_add(2)] & 63).u64() << 6) | (s[i.wrap_add(3)] & 63).u64();
+                step = 4;
+            }
+            if cp < 65536 {
+                append_u_escape(out, cp);
+            } else {
+                sub := cp.wrap_sub(65536);
+                append_u_escape(out, 55296u64.wrap_add(sub >> 10));
+                append_u_escape(out, 56320u64.wrap_add(sub & 1023));
+            }
+            i = i.wrap_add(step);
+        }
+    }
+    out.push(34u8);
+}
+
+fn append_indent(out: &mut []u8, depth: u64, indent: i64) {
+    if indent < 0 {
+        mut d: u64 = 0;
+        while d < depth {
+            out.push(9u8);
+            d = d.wrap_add(1);
+        }
+    } else {
+        total := depth.wrap_mul(indent.u64());
+        mut k: u64 = 0;
+        while k < total {
+            out.push(32u8);
+            k = k.wrap_add(1);
+        }
+    }
+}
+
+fn format_f64_jq(v: f64, out: &mut []u8) {
+    if v != v {
+        out.append(b"null");
+        return;
+    }
+    // Check exact integer in safe f64 range
+    if v >= -9007199254740992.0 && v <= 9007199254740992.0 {
+        iv := v.i64();
+        if iv.f64() == v {
+            append_i64(out, iv);
+            return;
+        }
+    }
+    s := f"{v}";
+    out.append(s.bytes());
+}
+
+// ================================================================================================
+// 3. Owned JVal, General Parser & Formatter
+// ================================================================================================
+
+pub struct JMember {
+    pub key: string,
+    pub val: JVal
+}
+
+pub enum JVal {
+    Null,
+    Bool(bool),
+    Num(string, f64, i64, bool),
+    Str(string),
+    Arr([]JVal),
+    Obj([]JMember)
+}
+
+fn jval_int(v: i64) -> JVal {
+    mut b := []u8();
+    append_i64(&mut b, v);
+    JVal::Num(bytes_to_str(&b[..]), v.f64(), v, true)
+}
+
+fn jval_float(v: f64) -> JVal {
+    if v != v { return JVal::Null; }
+    if v >= -9007199254740992.0 && v <= 9007199254740992.0 {
+        iv := v.i64();
+        if iv.f64() == v {
+            return jval_int(iv);
+        }
+    }
+    mut b := []u8();
+    format_f64_jq(v, &mut b);
+    JVal::Num(bytes_to_str(&b[..]), v, v.i64(), false)
+}
+
+fn jval_clone(v: &JVal) -> JVal {
+    match v {
+        .Null => JVal::Null,
+        .Bool(b) => JVal::Bool(b),
+        .Num(raw, fv, iv, is_i) => JVal::Num(raw.clone(), fv, iv, is_i),
+        .Str(s) => JVal::Str(s.clone()),
+        .Arr(items) => {
+            mut out := []JVal();
+            for it in &items[..] {
+                out.push(jval_clone(it));
+            }
+            JVal::Arr(out)
+        },
+        .Obj(ms) => {
+            mut out := []JMember();
+            for m in &ms[..] {
+                out.push(JMember { key: m.key.clone(), val: jval_clone(&m.val) });
+            }
+            JVal::Obj(out)
+        }
+    }
+}
+
+fn jval_truthy(v: &JVal) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        _ => true
+    }
+}
+
+fn jval_type_rank(v: &JVal) -> u64 {
+    match v {
+        .Null => 0,
+        .Bool(b) => if b { 2 } else { 1 },
+        .Num(_, _, _, _) => 3,
+        .Str(_) => 4,
+        .Arr(_) => 5,
+        .Obj(_) => 6
+    }
+}
+
+fn bytes_cmp(a: &[u8], b: &[u8]) -> i64 {
+    ml := if a.len() < b.len() { a.len() } else { b.len() };
+    mut i: u64 = 0;
+    while i < ml {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 };
+        }
+        i = i.wrap_add(1);
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    mut i: u64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i.wrap_add(1);
+    }
+    true
+}
+
+fn jval_cmp(a: &JVal, b: &JVal) -> i64 {
+    ra := jval_type_rank(a);
+    rb := jval_type_rank(b);
+    if ra != rb {
+        return if ra < rb { -1 } else { 1 };
+    }
+    match a {
+        .Null => 0,
+        .Bool(_) => 0,
+        .Num(_, fa, ia, isa) => match b {
+            .Num(_, fb, ib, isb) => {
+                if isa && isb {
+                    if ia < ib { -1 } else if ia > ib { 1 } else { 0 }
+                } else {
+                    if fa < fb { -1 } else if fa > fb { 1 } else { 0 }
+                }
+            },
+            _ => 0
+        },
+        .Str(sa) => match b {
+            .Str(sb) => bytes_cmp(sa.bytes(), sb.bytes()),
+            _ => 0
+        },
+        .Arr(aa) => match b {
+            .Arr(ab) => {
+                ml := if aa.len() < ab.len() { aa.len() } else { ab.len() };
+                mut i: u64 = 0;
+                while i < ml {
+                    c := jval_cmp(&aa[i], &ab[i]);
+                    if c != 0 { return c; }
+                    i = i.wrap_add(1);
+                }
+                if aa.len() < ab.len() { -1 } else if aa.len() > ab.len() { 1 } else { 0 }
+            },
+            _ => 0
+        },
+        .Obj(oa) => match b {
+            .Obj(ob) => {
+                // jq compares sorted keys first, then corresponding values
+                mut ka := []u64();
+                for i in 0..oa.len() { ka.push(i); }
+                sort_member_indices(oa, &mut ka[..]);
+                mut kb := []u64();
+                for i in 0..ob.len() { kb.push(i); }
+                sort_member_indices(ob, &mut kb[..]);
+                ml := if ka.len() < kb.len() { ka.len() } else { kb.len() };
+                mut i: u64 = 0;
+                while i < ml {
+                    ck := bytes_cmp(oa[ka[i]].key.bytes(), ob[kb[i]].key.bytes());
+                    if ck != 0 { return ck; }
+                    i = i.wrap_add(1);
+                }
+                if ka.len() != kb.len() {
+                    return if ka.len() < kb.len() { -1 } else { 1 };
+                }
+                i = 0;
+                while i < ml {
+                    cv := jval_cmp(&oa[ka[i]].val, &ob[kb[i]].val);
+                    if cv != 0 { return cv; }
+                    i = i.wrap_add(1);
+                }
+                0
+            },
+            _ => 0
+        }
+    }
+}
+
+fn sort_member_indices(ms: &[JMember], idx: &mut [u64]) {
+    // Iterative insertion/shell sort (stable enough since keys are unique in parsed objects)
+    n := idx.len();
+    mut gap := n / 2;
+    while gap > 0 {
+        mut i := gap;
+        while i < n {
+            cur := idx[i];
+            mut j := i;
+            while j >= gap && bytes_cmp(ms[idx[j.wrap_sub(gap)]].key.bytes(), ms[cur].key.bytes()) > 0 {
+                idx[j] = idx[j.wrap_sub(gap)];
+                j = j.wrap_sub(gap);
+            }
+            idx[j] = cur;
+            i = i.wrap_add(1);
+        }
+        gap = gap / 2;
+    }
+}
+
+fn obj_set(ms: &mut []JMember, key: string, val: JVal) {
+    mut i: u64 = 0;
+    while i < ms.len() {
+        if bytes_eq(ms[i].key.bytes(), key.bytes()) {
+            ms[i].val = val;
+            return;
+        }
+        i = i.wrap_add(1);
+    }
+    ms.push(JMember { key, val });
+}
+
+fn obj_get(ms: &[JMember], key: &[u8]) -> u64 {
+    mut i: u64 = 0;
+    while i < ms.len() {
+        if bytes_eq(ms[i].key.bytes(), key) {
+            return i;
+        }
+        i = i.wrap_add(1);
+    }
+    ms.len()
+}
+
+fn parse_jstring(buf: &[u8], pos: u64) -> Error!(string, u64) {
+    (se, had_esc) := skip_json_string(buf, pos);
+    if se == 0 {
+        return mk_err("unterminated JSON string".to_string(), pos);
+    }
+    inner := &buf[pos.wrap_add(1)..se.wrap_sub(1)];
+    if !had_esc {
+        return Ok((bytes_to_str(inner), se));
+    }
+    mut tmp := []u8();
+    if !unescape_json_string(inner, &mut tmp) {
+        return mk_err("invalid JSON string escape".to_string(), pos);
+    }
+    Ok((bytes_to_str(&tmp[..]), se))
+}
+
+fn parse_jval(buf: &[u8], start: u64, depth: u64) -> Error!(JVal, u64) {
+    if depth > 512 {
+        return mk_err("JSON nesting too deep".to_string(), start);
+    }
+    p := skip_ws(buf, start);
+    n := buf.len();
+    if p >= n {
+        return mk_err("unexpected end of JSON input".to_string(), p);
+    }
+    c := buf[p];
+    if c == 34 {
+        (s, next) := parse_jstring(buf, p)?;
+        return Ok((JVal::Str(s), next));
+    }
+    if c == 123 {
+        mut i := skip_ws(buf, p.wrap_add(1));
+        mut ms := []JMember();
+        if i < n && buf[i] == 125 {
+            return Ok((JVal::Obj(ms), i.wrap_add(1)));
+        }
+        while i < n {
+            if buf[i] != 34 {
+                return mk_err("expected object key string".to_string(), i);
+            }
+            (k, after_k) := parse_jstring(buf, i)?;
+            j := skip_ws(buf, after_k);
+            if j >= n || buf[j] != 58 {
+                return mk_err("expected ':' after object key".to_string(), j);
+            }
+            (v, after_v) := parse_jval(buf, j.wrap_add(1), depth.wrap_add(1))?;
+            obj_set(&mut ms, k, v);
+            i = skip_ws(buf, after_v);
+            if i >= n { return mk_err("unterminated JSON object".to_string(), i); }
+            if buf[i] == 125 {
+                return Ok((JVal::Obj(ms), i.wrap_add(1)));
+            }
+            if buf[i] != 44 {
+                return mk_err("expected ',' or '}' in JSON object".to_string(), i);
+            }
+            i = skip_ws(buf, i.wrap_add(1));
+        }
+        return mk_err("unterminated JSON object".to_string(), i);
+    }
+    if c == 91 {
+        mut i := skip_ws(buf, p.wrap_add(1));
+        mut items := []JVal();
+        if i < n && buf[i] == 93 {
+            return Ok((JVal::Arr(items), i.wrap_add(1)));
+        }
+        while i < n {
+            (v, after_v) := parse_jval(buf, i, depth.wrap_add(1))?;
+            items.push(v);
+            i = skip_ws(buf, after_v);
+            if i >= n { return mk_err("unterminated JSON array".to_string(), i); }
+            if buf[i] == 93 {
+                return Ok((JVal::Arr(items), i.wrap_add(1)));
+            }
+            if buf[i] != 44 {
+                return mk_err("expected ',' or ']' in JSON array".to_string(), i);
+            }
+            i = skip_ws(buf, i.wrap_add(1));
+        }
+        return mk_err("unterminated JSON array".to_string(), i);
+    }
+    if c == 116 {
+        if p.wrap_add(4) <= n && buf[p.wrap_add(1)] == 114 && buf[p.wrap_add(2)] == 117 && buf[p.wrap_add(3)] == 101 {
+            return Ok((JVal::Bool(true), p.wrap_add(4)));
+        }
+        return mk_err("invalid token".to_string(), p);
+    }
+    if c == 102 {
+        if p.wrap_add(5) <= n && buf[p.wrap_add(1)] == 97 && buf[p.wrap_add(2)] == 108 && buf[p.wrap_add(3)] == 115 && buf[p.wrap_add(4)] == 101 {
+            return Ok((JVal::Bool(false), p.wrap_add(5)));
+        }
+        return mk_err("invalid token".to_string(), p);
+    }
+    if c == 110 {
+        if p.wrap_add(4) <= n && buf[p.wrap_add(1)] == 117 && buf[p.wrap_add(2)] == 108 && buf[p.wrap_add(3)] == 108 {
+            return Ok((JVal::Null, p.wrap_add(4)));
+        }
+        return mk_err("invalid token".to_string(), p);
+    }
+    if (c >= 48 && c <= 57) || c == 45 {
+        mut e := p.wrap_add(1);
+        while e < n && is_num_char(buf[e]) {
+            e = e.wrap_add(1);
+        }
+        raw := &buf[p..e];
+        (ok, iv, fv, is_i) := parse_number_slice(raw);
+        if !ok {
+            return mk_err("invalid JSON number".to_string(), p);
+        }
+        return Ok((JVal::Num(bytes_to_str(raw), fv, iv, is_i), e));
+    }
+    mk_err("unexpected character in JSON".to_string(), p)
+}
+
+fn format_jval(v: &JVal, opts: FormatOptions, depth: u64, out: &mut []u8) {
+    match v {
+        .Null => out.append(b"null"),
+        .Bool(b) => { if b { out.append(b"true"); } else { out.append(b"false"); } },
+        .Num(raw, fv, iv, is_i) => {
+            if raw.bytes().len() > 0 {
+                out.append(raw.bytes());
+            } else if is_i {
+                append_i64(out, iv);
+            } else {
+                format_f64_jq(fv, out);
+            }
+        },
+        .Str(s) => append_json_string(out, s.bytes(), opts.ascii_output),
+        .Arr(items) => {
+            if items.len() == 0 {
+                out.append(b"[]");
+                return;
+            }
+            if opts.compact {
+                out.push(91u8);
+                mut i: u64 = 0;
+                while i < items.len() {
+                    if i > 0 { out.push(44u8); }
+                    format_jval(&items[i], opts, depth.wrap_add(1), out);
+                    i = i.wrap_add(1);
+                }
+                out.push(93u8);
+            } else {
+                out.append(b"[\n");
+                mut i: u64 = 0;
+                while i < items.len() {
+                    if i > 0 { out.append(b",\n"); }
+                    append_indent(out, depth.wrap_add(1), opts.indent);
+                    format_jval(&items[i], opts, depth.wrap_add(1), out);
+                    i = i.wrap_add(1);
+                }
+                out.push(10u8);
+                append_indent(out, depth, opts.indent);
+                out.push(93u8);
+            }
+        },
+        .Obj(ms) => {
+            if ms.len() == 0 {
+                out.append(b"{}");
+                return;
+            }
+            mut order := []u64();
+            for i in 0..ms.len() { order.push(i); }
+            if opts.sort_keys {
+                sort_member_indices(ms, &mut order[..]);
+            }
+            if opts.compact {
+                out.push(123u8);
+                mut i: u64 = 0;
+                while i < order.len() {
+                    if i > 0 { out.push(44u8); }
+                    m := &ms[order[i]];
+                    append_json_string(out, m.key.bytes(), opts.ascii_output);
+                    out.push(58u8);
+                    format_jval(&m.val, opts, depth.wrap_add(1), out);
+                    i = i.wrap_add(1);
+                }
+                out.push(125u8);
+            } else {
+                out.append(b"{\n");
+                mut i: u64 = 0;
+                while i < order.len() {
+                    if i > 0 { out.append(b",\n"); }
+                    m := &ms[order[i]];
+                    append_indent(out, depth.wrap_add(1), opts.indent);
+                    append_json_string(out, m.key.bytes(), opts.ascii_output);
+                    out.append(b": ");
+                    format_jval(&m.val, opts, depth.wrap_add(1), out);
+                    i = i.wrap_add(1);
+                }
+                out.push(10u8);
+                append_indent(out, depth, opts.indent);
+                out.push(125u8);
+            }
+        }
+    }
+}
+
+fn emit_top_jval(v: &JVal, opts: FormatOptions, out: &mut []u8) {
+    raw_mode := opts.raw_output || opts.raw_output0 || opts.join_output;
+    if raw_mode {
+        match v {
+            .Str(s) => out.append(s.bytes()),
+            _ => format_jval(v, opts, 0, out)
+        }
+    } else {
+        format_jval(v, opts, 0, out);
+    }
+    if opts.raw_output0 {
+        out.push(0u8);
+    } else if !opts.join_output {
+        out.push(10u8);
+    }
+}
+
+// ================================================================================================
+// 4. `jq` Filter AST, Lexer & Recursive-Descent Parser
+// ================================================================================================
+
+const EX_IDENTITY: u64 = 0;
+const EX_RECURSE: u64 = 1;
+const EX_NULL: u64 = 2;
+const EX_BOOL: u64 = 3;
+const EX_INT: u64 = 4;
+const EX_FLOAT: u64 = 5;
+const EX_STR: u64 = 6;
+const EX_FIELD: u64 = 7;     // base=a, s=name, flag=optional
+const EX_INDEX: u64 = 8;     // base=a, idx=b, flag=optional
+const EX_ITER: u64 = 9;      // base=a, flag=optional
+const EX_SLICE: u64 = 10;    // base=a, lo=b, hi=c (NONE_EXPR if omitted), flag=optional
+const EX_PIPE: u64 = 11;     // a | b
+const EX_COMMA: u64 = 12;    // a , b
+const EX_BINOP: u64 = 13;    // op=sub, a, b
+const EX_UNOP: u64 = 14;     // op=sub (0=neg, 1=not), a
+const EX_ALT: u64 = 15;      // a // b
+const EX_ARR: u64 = 16;      // body=a (NONE_EXPR if empty)
+const EX_OBJ: u64 = 17;      // obj_entries list
+const EX_IF: u64 = 18;       // cond=a, then=b, else=c
+const EX_TRY: u64 = 19;      // body=a, catch=b (NONE_EXPR -> empty)
+const EX_CALL: u64 = 20;     // name=s, args=children
+const EX_INTERP: u64 = 21;   // alternating literal/expr parts in children
+
+const NONE_EXPR: u64 = 18446744073709551615;
+
+// Binary ops
+const OP_EQ: u64 = 1;
+const OP_NE: u64 = 2;
+const OP_LT: u64 = 3;
+const OP_LE: u64 = 4;
+const OP_GT: u64 = 5;
+const OP_GE: u64 = 6;
+const OP_ADD: u64 = 7;
+const OP_SUB: u64 = 8;
+const OP_MUL: u64 = 9;
+const OP_DIV: u64 = 10;
+const OP_MOD: u64 = 11;
+const OP_AND: u64 = 12;
+const OP_OR: u64 = 13;
+
+struct ObjEntry {
+    key_static: bool,
+    key_str: string,
+    key_expr: u64,
+    val_expr: u64
+}
+
+struct Expr {
+    kind: u64,
+    sub: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    flag: bool,
+    ival: i64,
+    fval: f64,
+    sval: string,
+    children: []u64,
+    entries: []ObjEntry
+}
+
+fn empty_expr(kind: u64) -> Expr {
+    Expr {
+        kind,
+        sub: 0,
+        a: NONE_EXPR,
+        b: NONE_EXPR,
+        c: NONE_EXPR,
+        flag: false,
+        ival: 0,
+        fval: 0.0,
+        sval: "".to_string(),
+        children: []u64(),
+        entries: []ObjEntry()
+    }
+}
+
+// Compiled streaming `RecordPlan` for parallel AVX2 execution
+const PLAN_NONE: u64 = 0;
+const PLAN_IDENTITY: u64 = 1;
+const PLAN_FIELD: u64 = 2;
+const PLAN_OBJECT: u64 = 3;
+const PLAN_ARRAY: u64 = 4;
+
+const LIT_NULL: u64 = 0;
+const LIT_BOOL: u64 = 1;
+const LIT_INT: u64 = 2;
+const LIT_FLOAT: u64 = 3;
+const LIT_STR: u64 = 4;
+
+struct FastPred {
+    field_slot: u64,
+    op: u64,       // OP_EQ..OP_GE, or 0=TRUTHY, 99=NOT_TRUTHY
+    lit_kind: u64,
+    lit_bool: bool,
+    lit_int: i64,
+    lit_float: f64,
+    lit_str: []u8
+}
+
+struct FastOutSpec {
+    out_key: []u8,       // key name (for PLAN_OBJECT)
+    is_field: bool,
+    field_slot: u64,
+    lit_json: []u8
+}
+
+struct FieldSpec {
+    name: []u8,
+    b0: u8,
+    blast: u8
+}
+
+struct RecordPlan {
+    mode: u64,
+    unwrap_top_array: bool,
+    fields: []FieldSpec,
+    preds: []FastPred,
+    out_field_slot: u64,
+    out_specs: []FastOutSpec
+}
+
+pub struct Query {
+    nodes: []Expr,
+    root: u64,
+    plan: RecordPlan
+}
+
+// Lexer
+const TK_EOF: u64 = 0;
+const TK_DOT: u64 = 1;
+const TK_DOTDOT: u64 = 2;
+const TK_PIPE: u64 = 3;
+const TK_COMMA: u64 = 4;
+const TK_SEMI: u64 = 5;
+const TK_COLON: u64 = 6;
+const TK_QMARK: u64 = 7;
+const TK_LPAREN: u64 = 8;
+const TK_RPAREN: u64 = 9;
+const TK_LBRACK: u64 = 10;
+const TK_RBRACK: u64 = 11;
+const TK_LBRACE: u64 = 12;
+const TK_RBRACE: u64 = 13;
+const TK_EQ: u64 = 14;
+const TK_NE: u64 = 15;
+const TK_LT: u64 = 16;
+const TK_LE: u64 = 17;
+const TK_GT: u64 = 18;
+const TK_GE: u64 = 19;
+const TK_PLUS: u64 = 20;
+const TK_MINUS: u64 = 21;
+const TK_STAR: u64 = 22;
+const TK_SLASH: u64 = 23;
+const TK_PERCENT: u64 = 24;
+const TK_ALT: u64 = 25;
+const TK_IDENT: u64 = 26;
+const TK_NUM: u64 = 27;
+const TK_STR: u64 = 28;
+const TK_RAW_STR: u64 = 29; // contains `\(...)` interpolation
+
+struct Token {
+    kind: u64,
+    start: u64,
+    end: u64,
+    text: string
+}
+
+fn is_ident_start(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= 48 && c <= 57)
+}
+
+fn tokenize(src: &[u8]) -> Error![]Token {
+    mut toks := []Token();
+    n := src.len();
+    mut i: u64 = 0;
+    while i < n {
+        c := src[i];
+        if is_ws(c) {
+            i = i.wrap_add(1);
+            continue;
+        }
+        if c == 35 {
+            // `#` comment to newline
+            while i < n && src[i] != 10 { i = i.wrap_add(1); }
+            continue;
+        }
+        start := i;
+        if c == 46 {
+            if i.wrap_add(1) < n && src[i.wrap_add(1)] == 46 {
+                toks.push(Token { kind: TK_DOTDOT, start, end: i.wrap_add(2), text: "..".to_string() });
+                i = i.wrap_add(2);
+            } else {
+                toks.push(Token { kind: TK_DOT, start, end: i.wrap_add(1), text: ".".to_string() });
+                i = i.wrap_add(1);
+            }
+        } else if c == 124 {
+            toks.push(Token { kind: TK_PIPE, start, end: i.wrap_add(1), text: "|".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 44 {
+            toks.push(Token { kind: TK_COMMA, start, end: i.wrap_add(1), text: ",".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 59 {
+            toks.push(Token { kind: TK_SEMI, start, end: i.wrap_add(1), text: ";".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 58 {
+            toks.push(Token { kind: TK_COLON, start, end: i.wrap_add(1), text: ":".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 63 {
+            toks.push(Token { kind: TK_QMARK, start, end: i.wrap_add(1), text: "?".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 40 {
+            toks.push(Token { kind: TK_LPAREN, start, end: i.wrap_add(1), text: "(".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 41 {
+            toks.push(Token { kind: TK_RPAREN, start, end: i.wrap_add(1), text: ")".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 91 {
+            toks.push(Token { kind: TK_LBRACK, start, end: i.wrap_add(1), text: "[".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 93 {
+            toks.push(Token { kind: TK_RBRACK, start, end: i.wrap_add(1), text: "]".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 123 {
+            toks.push(Token { kind: TK_LBRACE, start, end: i.wrap_add(1), text: "{".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 125 {
+            toks.push(Token { kind: TK_RBRACE, start, end: i.wrap_add(1), text: "}".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 43 {
+            toks.push(Token { kind: TK_PLUS, start, end: i.wrap_add(1), text: "+".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 45 {
+            toks.push(Token { kind: TK_MINUS, start, end: i.wrap_add(1), text: "-".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 42 {
+            toks.push(Token { kind: TK_STAR, start, end: i.wrap_add(1), text: "*".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 37 {
+            toks.push(Token { kind: TK_PERCENT, start, end: i.wrap_add(1), text: "%".to_string() });
+            i = i.wrap_add(1);
+        } else if c == 47 {
+            if i.wrap_add(1) < n && src[i.wrap_add(1)] == 47 {
+                toks.push(Token { kind: TK_ALT, start, end: i.wrap_add(2), text: "//".to_string() });
+                i = i.wrap_add(2);
+            } else {
+                toks.push(Token { kind: TK_SLASH, start, end: i.wrap_add(1), text: "/".to_string() });
+                i = i.wrap_add(1);
+            }
+        } else if c == 61 {
+            if i.wrap_add(1) < n && src[i.wrap_add(1)] == 61 {
+                toks.push(Token { kind: TK_EQ, start, end: i.wrap_add(2), text: "==".to_string() });
+                i = i.wrap_add(2);
+            } else {
+                return mk_err("unexpected '=' (use '==' for equality)".to_string(), start);
+            }
+        } else if c == 33 {
+            if i.wrap_add(1) < n && src[i.wrap_add(1)] == 61 {
+                toks.push(Token { kind: TK_NE, start, end: i.wrap_add(2), text: "!=".to_string() });
+                i = i.wrap_add(2);
+            } else {
+                return mk_err("unexpected '!' (use 'not' or '!=')".to_string(), start);
+            }
+        } else if c == 60 {
+            if i.wrap_add(1) < n && src[i.wrap_add(1)] == 61 {
+                toks.push(Token { kind: TK_LE, start, end: i.wrap_add(2), text: "<=".to_string() });
+                i = i.wrap_add(2);
+            } else {
+                toks.push(Token { kind: TK_LT, start, end: i.wrap_add(1), text: "<".to_string() });
+                i = i.wrap_add(1);
+            }
+        } else if c == 62 {
+            if i.wrap_add(1) < n && src[i.wrap_add(1)] == 61 {
+                toks.push(Token { kind: TK_GE, start, end: i.wrap_add(2), text: ">=".to_string() });
+                i = i.wrap_add(2);
+            } else {
+                toks.push(Token { kind: TK_GT, start, end: i.wrap_add(1), text: ">".to_string() });
+                i = i.wrap_add(1);
+            }
+        } else if c == 34 {
+            // String literal (may contain `\(expr)` interpolation)
+            mut j := i.wrap_add(1);
+            mut has_interp := false;
+            mut paren_depth: u64 = 0;
+            mut closed := false;
+            while j < n {
+                ch := src[j];
+                if paren_depth == 0 {
+                    if ch == 34 {
+                        j = j.wrap_add(1);
+                        closed = true;
+                        break;
+                    }
+                    if ch == 92 {
+                        if j.wrap_add(1) < n && src[j.wrap_add(1)] == 40 {
+                            has_interp = true;
+                            paren_depth = 1;
+                            j = j.wrap_add(2);
+                            continue;
+                        }
+                        j = j.wrap_add(2);
+                        continue;
+                    }
+                    j = j.wrap_add(1);
+                } else {
+                    if ch == 34 {
+                        (se, _) := skip_json_string(src, j);
+                        if se == 0 { return mk_err("unterminated string inside interpolation".to_string(), j); }
+                        j = se;
+                        continue;
+                    }
+                    if ch == 40 { paren_depth = paren_depth.wrap_add(1); }
+                    else if ch == 41 { paren_depth = paren_depth.wrap_sub(1); }
+                    j = j.wrap_add(1);
+                }
+            }
+            if !closed {
+                return mk_err("unterminated filter string literal".to_string(), start);
+            }
+            raw_inner := &src[start.wrap_add(1)..j.wrap_sub(1)];
+            if has_interp {
+                toks.push(Token { kind: TK_RAW_STR, start, end: j, text: bytes_to_str(raw_inner) });
+            } else {
+                mut unesc := []u8();
+                if !unescape_json_string(raw_inner, &mut unesc) {
+                    return mk_err("invalid string escape in filter".to_string(), start);
+                }
+                toks.push(Token { kind: TK_STR, start, end: j, text: bytes_to_str(&unesc[..]) });
+            }
+            i = j;
+        } else if c >= 48 && c <= 57 {
+            mut j := i.wrap_add(1);
+            while j < n && src[j] >= 48 && src[j] <= 57 { j = j.wrap_add(1); }
+            if j < n && src[j] == 46 && j.wrap_add(1) < n && src[j.wrap_add(1)] >= 48 && src[j.wrap_add(1)] <= 57 {
+                j = j.wrap_add(1);
+                while j < n && src[j] >= 48 && src[j] <= 57 { j = j.wrap_add(1); }
+            }
+            if j < n && (src[j] == 101 || src[j] == 69) {
+                j = j.wrap_add(1);
+                if j < n && (src[j] == 43 || src[j] == 45) { j = j.wrap_add(1); }
+                while j < n && src[j] >= 48 && src[j] <= 57 { j = j.wrap_add(1); }
+            }
+            toks.push(Token { kind: TK_NUM, start, end: j, text: bytes_to_str(&src[start..j]) });
+            i = j;
+        } else if is_ident_start(c) {
+            mut j := i.wrap_add(1);
+            while j < n && is_ident_cont(src[j]) { j = j.wrap_add(1); }
+            toks.push(Token { kind: TK_IDENT, start, end: j, text: bytes_to_str(&src[start..j]) });
+            i = j;
+        } else {
+            return mk_err(f"unexpected character in filter at offset {start}", start);
+        }
+    }
+    toks.push(Token { kind: TK_EOF, start: n, end: n, text: "".to_string() });
+    Ok(toks)
+}
+
+struct Parser {
+    toks: []Token,
+    pos: u64,
+    nodes: []Expr
+}
+
+impl Parser {
+    fn peek_kind(&self) -> u64 {
+        self.toks[self.pos].kind
+    }
+
+    fn peek_text(&self) -> &[u8] {
+        self.toks[self.pos].text.bytes()
+    }
+
+    fn peek_pos(&self) -> u64 {
+        self.toks[self.pos].start
+    }
+
+    fn is_kw(&self, kw: &[u8]) -> bool {
+        self.toks[self.pos].kind == TK_IDENT && bytes_eq(self.toks[self.pos].text.bytes(), kw)
+    }
+
+    fn push_node(&mut self, e: Expr) -> u64 {
+        id := self.nodes.len();
+        self.nodes.push(e);
+        id
+    }
+
+    fn parse_pipe(&mut self) -> Error!u64 {
+        mut lhs := self.parse_comma()?;
+        while self.peek_kind() == TK_PIPE {
+            self.pos = self.pos.wrap_add(1);
+            rhs := self.parse_comma()?;
+            mut e := empty_expr(EX_PIPE);
+            e.a = lhs;
+            e.b = rhs;
+            lhs = self.push_node(e);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_comma(&mut self) -> Error!u64 {
+        mut lhs := self.parse_alt()?;
+        while self.peek_kind() == TK_COMMA {
+            self.pos = self.pos.wrap_add(1);
+            rhs := self.parse_alt()?;
+            mut e := empty_expr(EX_COMMA);
+            e.a = lhs;
+            e.b = rhs;
+            lhs = self.push_node(e);
+        }
+        Ok(lhs)
+    }
+
+    // No-comma entry point for object/array/call arguments
+    fn parse_no_comma(&mut self) -> Error!u64 {
+        mut lhs := self.parse_alt()?;
+        while self.peek_kind() == TK_PIPE {
+            self.pos = self.pos.wrap_add(1);
+            rhs := self.parse_alt()?;
+            mut e := empty_expr(EX_PIPE);
+            e.a = lhs;
+            e.b = rhs;
+            lhs = self.push_node(e);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_alt(&mut self) -> Error!u64 {
+        mut lhs := self.parse_or()?;
+        while self.peek_kind() == TK_ALT {
+            self.pos = self.pos.wrap_add(1);
+            rhs := self.parse_or()?;
+            mut e := empty_expr(EX_ALT);
+            e.a = lhs;
+            e.b = rhs;
+            lhs = self.push_node(e);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_or(&mut self) -> Error!u64 {
+        mut lhs := self.parse_and()?;
+        while self.is_kw(b"or") {
+            self.pos = self.pos.wrap_add(1);
+            rhs := self.parse_and()?;
+            mut e := empty_expr(EX_BINOP);
+            e.sub = OP_OR;
+            e.a = lhs;
+            e.b = rhs;
+            lhs = self.push_node(e);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Error!u64 {
+        mut lhs := self.parse_cmp()?;
+        while self.is_kw(b"and") {
+            self.pos = self.pos.wrap_add(1);
+            rhs := self.parse_cmp()?;
+            mut e := empty_expr(EX_BINOP);
+            e.sub = OP_AND;
+            e.a = lhs;
+            e.b = rhs;
+            lhs = self.push_node(e);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_cmp(&mut self) -> Error!u64 {
+        mut lhs := self.parse_add()?;
+        loop {
+            k := self.peek_kind();
+            op := if k == TK_EQ { OP_EQ }
+                else if k == TK_NE { OP_NE }
+                else if k == TK_LT { OP_LT }
+                else if k == TK_LE { OP_LE }
+                else if k == TK_GT { OP_GT }
+                else if k == TK_GE { OP_GE }
+                else { 0 };
+            if op == 0 { break; }
+            self.pos = self.pos.wrap_add(1);
+            rhs := self.parse_add()?;
+            mut e := empty_expr(EX_BINOP);
+            e.sub = op;
+            e.a = lhs;
+            e.b = rhs;
+            lhs = self.push_node(e);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_add(&mut self) -> Error!u64 {
+        mut lhs := self.parse_mul()?;
+        loop {
+            k := self.peek_kind();
+            op := if k == TK_PLUS { OP_ADD } else if k == TK_MINUS { OP_SUB } else { 0 };
+            if op == 0 { break; }
+            self.pos = self.pos.wrap_add(1);
+            rhs := self.parse_mul()?;
+            mut e := empty_expr(EX_BINOP);
+            e.sub = op;
+            e.a = lhs;
+            e.b = rhs;
+            lhs = self.push_node(e);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Error!u64 {
+        mut lhs := self.parse_unary()?;
+        loop {
+            k := self.peek_kind();
+            op := if k == TK_STAR { OP_MUL } else if k == TK_SLASH { OP_DIV } else if k == TK_PERCENT { OP_MOD } else { 0 };
+            if op == 0 { break; }
+            self.pos = self.pos.wrap_add(1);
+            rhs := self.parse_unary()?;
+            mut e := empty_expr(EX_BINOP);
+            e.sub = op;
+            e.a = lhs;
+            e.b = rhs;
+            lhs = self.push_node(e);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Error!u64 {
+        if self.peek_kind() == TK_MINUS {
+            self.pos = self.pos.wrap_add(1);
+            sub := self.parse_unary()?;
+            mut e := empty_expr(EX_UNOP);
+            e.sub = 0;
+            e.a = sub;
+            return Ok(self.push_node(e));
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Error!u64 {
+        mut cur := self.parse_primary()?;
+        loop {
+            k := self.peek_kind();
+            if k == TK_DOT {
+                // `.foo` or `."foo"` after a base expression
+                nxt := self.toks[self.pos.wrap_add(1)].kind;
+                if nxt == TK_IDENT || nxt == TK_STR {
+                    self.pos = self.pos.wrap_add(1);
+                    name := self.toks[self.pos].text.clone();
+                    self.pos = self.pos.wrap_add(1);
+                    mut opt := false;
+                    if self.peek_kind() == TK_QMARK {
+                        opt = true;
+                        self.pos = self.pos.wrap_add(1);
+                    }
+                    mut e := empty_expr(EX_FIELD);
+                    e.a = cur;
+                    e.sval = name;
+                    e.flag = opt;
+                    cur = self.push_node(e);
+                    continue;
+                }
+                break;
+            } else if k == TK_LBRACK {
+                cur = self.parse_bracket_suffix(cur)?;
+                continue;
+            } else if k == TK_QMARK {
+                self.pos = self.pos.wrap_add(1);
+                mut e := empty_expr(EX_TRY);
+                e.a = cur;
+                e.b = NONE_EXPR;
+                cur = self.push_node(e);
+                continue;
+            }
+            break;
+        }
+        Ok(cur)
+    }
+
+    fn parse_bracket_suffix(&mut self, base: u64) -> Error!u64 {
+        // Expect `[`
+        self.pos = self.pos.wrap_add(1);
+        if self.peek_kind() == TK_RBRACK {
+            self.pos = self.pos.wrap_add(1);
+            mut opt := false;
+            if self.peek_kind() == TK_QMARK {
+                opt = true;
+                self.pos = self.pos.wrap_add(1);
+            }
+            mut e := empty_expr(EX_ITER);
+            e.a = base;
+            e.flag = opt;
+            return Ok(self.push_node(e));
+        }
+        if self.peek_kind() == TK_COLON {
+            self.pos = self.pos.wrap_add(1);
+            hi := if self.peek_kind() == TK_RBRACK { NONE_EXPR } else { self.parse_pipe()? };
+            if self.peek_kind() != TK_RBRACK {
+                return mk_err("expected ']' in slice".to_string(), self.peek_pos());
+            }
+            self.pos = self.pos.wrap_add(1);
+            mut opt := false;
+            if self.peek_kind() == TK_QMARK {
+                opt = true;
+                self.pos = self.pos.wrap_add(1);
+            }
+            mut e := empty_expr(EX_SLICE);
+            e.a = base;
+            e.b = NONE_EXPR;
+            e.c = hi;
+            e.flag = opt;
+            return Ok(self.push_node(e));
+        }
+        first := self.parse_pipe()?;
+        if self.peek_kind() == TK_COLON {
+            self.pos = self.pos.wrap_add(1);
+            hi := if self.peek_kind() == TK_RBRACK { NONE_EXPR } else { self.parse_pipe()? };
+            if self.peek_kind() != TK_RBRACK {
+                return mk_err("expected ']' in slice".to_string(), self.peek_pos());
+            }
+            self.pos = self.pos.wrap_add(1);
+            mut opt := false;
+            if self.peek_kind() == TK_QMARK {
+                opt = true;
+                self.pos = self.pos.wrap_add(1);
+            }
+            mut e := empty_expr(EX_SLICE);
+            e.a = base;
+            e.b = first;
+            e.c = hi;
+            e.flag = opt;
+            return Ok(self.push_node(e));
+        }
+        if self.peek_kind() != TK_RBRACK {
+            return mk_err("expected ']' after index".to_string(), self.peek_pos());
+        }
+        self.pos = self.pos.wrap_add(1);
+        mut opt := false;
+        if self.peek_kind() == TK_QMARK {
+            opt = true;
+            self.pos = self.pos.wrap_add(1);
+        }
+        mut e := empty_expr(EX_INDEX);
+        e.a = base;
+        e.b = first;
+        e.flag = opt;
+        Ok(self.push_node(e))
+    }
+
+    fn parse_interp_string(&mut self, raw: &[u8], base_pos: u64) -> Error!u64 {
+        mut parts := []u64();
+        n := raw.len();
+        mut i: u64 = 0;
+        mut lit_start: u64 = 0;
+        while i < n {
+            if raw[i] == 92 && i.wrap_add(1) < n && raw[i.wrap_add(1)] == 40 {
+                if i > lit_start {
+                    mut unesc := []u8();
+                    if !unescape_json_string(&raw[lit_start..i], &mut unesc) {
+                        return mk_err("invalid string escape".to_string(), base_pos.wrap_add(lit_start));
+                    }
+                    mut le := empty_expr(EX_STR);
+                    le.sval = bytes_to_str(&unesc[..]);
+                    parts.push(self.push_node(le));
+                }
+                // Find matching `)`
+                mut j := i.wrap_add(2);
+                mut pd: u64 = 1;
+                while j < n && pd > 0 {
+                    if raw[j] == 34 {
+                        (se, _) := skip_json_string(raw, j);
+                        if se == 0 { return mk_err("unterminated string in interpolation".to_string(), base_pos.wrap_add(j)); }
+                        j = se;
+                        continue;
+                    }
+                    if raw[j] == 40 { pd = pd.wrap_add(1); }
+                    else if raw[j] == 41 { pd = pd.wrap_sub(1); }
+                    j = j.wrap_add(1);
+                }
+                sub_src := &raw[i.wrap_add(2)..j.wrap_sub(1)];
+                sub_toks := tokenize(sub_src)?;
+                sub_root := self.parse_sub_tokens(&sub_toks[..])?;
+                parts.push(sub_root);
+                i = j;
+                lit_start = j;
+                continue;
+            }
+            if raw[i] == 92 && i.wrap_add(1) < n {
+                i = i.wrap_add(2);
+            } else {
+                i = i.wrap_add(1);
+            }
+        }
+        if n > lit_start {
+            mut unesc := []u8();
+            if !unescape_json_string(&raw[lit_start..n], &mut unesc) {
+                return mk_err("invalid string escape".to_string(), base_pos.wrap_add(lit_start));
+            }
+            mut le := empty_expr(EX_STR);
+            le.sval = bytes_to_str(&unesc[..]);
+            parts.push(self.push_node(le));
+        }
+        mut e := empty_expr(EX_INTERP);
+        e.children = parts;
+        Ok(self.push_node(e))
+    }
+
+    fn parse_sub_tokens(&mut self, sub_toks: &[Token]) -> Error!u64 {
+        saved_toks := self.toks.len();
+        _ := saved_toks;
+        mut copied := []Token();
+        for t in sub_toks {
+            copied.push(Token { kind: t.kind, start: t.start, end: t.end, text: t.text.clone() });
+        }
+        mut orig_toks := []Token();
+        mut i: u64 = 0;
+        while i < self.toks.len() {
+            orig_toks.push(Token { kind: self.toks[i].kind, start: self.toks[i].start, end: self.toks[i].end, text: self.toks[i].text.clone() });
+            i = i.wrap_add(1);
+        }
+        orig_pos := self.pos;
+        self.toks = copied;
+        self.pos = 0;
+        res := self.parse_pipe();
+        self.toks = orig_toks;
+        self.pos = orig_pos;
+        res
+    }
+
+    fn parse_primary(&mut self) -> Error!u64 {
+        k := self.peek_kind();
+        if k == TK_DOT {
+            self.pos = self.pos.wrap_add(1);
+            id_node := self.push_node(empty_expr(EX_IDENTITY));
+            nk := self.peek_kind();
+            if nk == TK_IDENT || nk == TK_STR {
+                name := self.toks[self.pos].text.clone();
+                self.pos = self.pos.wrap_add(1);
+                mut opt := false;
+                if self.peek_kind() == TK_QMARK {
+                    opt = true;
+                    self.pos = self.pos.wrap_add(1);
+                }
+                mut e := empty_expr(EX_FIELD);
+                e.a = id_node;
+                e.sval = name;
+                e.flag = opt;
+                return Ok(self.push_node(e));
+            }
+            return Ok(id_node);
+        }
+        if k == TK_DOTDOT {
+            self.pos = self.pos.wrap_add(1);
+            return Ok(self.push_node(empty_expr(EX_RECURSE)));
+        }
+        if k == TK_LPAREN {
+            self.pos = self.pos.wrap_add(1);
+            inner := self.parse_pipe()?;
+            if self.peek_kind() != TK_RPAREN {
+                return mk_err("expected ')'".to_string(), self.peek_pos());
+            }
+            self.pos = self.pos.wrap_add(1);
+            return Ok(inner);
+        }
+        if k == TK_LBRACK {
+            self.pos = self.pos.wrap_add(1);
+            mut e := empty_expr(EX_ARR);
+            if self.peek_kind() == TK_RBRACK {
+                self.pos = self.pos.wrap_add(1);
+                e.a = NONE_EXPR;
+                return Ok(self.push_node(e));
+            }
+            body := self.parse_pipe()?;
+            if self.peek_kind() != TK_RBRACK {
+                return mk_err("expected ']'".to_string(), self.peek_pos());
+            }
+            self.pos = self.pos.wrap_add(1);
+            e.a = body;
+            return Ok(self.push_node(e));
+        }
+        if k == TK_LBRACE {
+            return self.parse_obj_ctor();
+        }
+        if k == TK_STR {
+            mut e := empty_expr(EX_STR);
+            e.sval = self.toks[self.pos].text.clone();
+            self.pos = self.pos.wrap_add(1);
+            return Ok(self.push_node(e));
+        }
+        if k == TK_RAW_STR {
+            raw := self.toks[self.pos].text.clone();
+            bp := self.toks[self.pos].start;
+            self.pos = self.pos.wrap_add(1);
+            return self.parse_interp_string(raw.bytes(), bp);
+        }
+        if k == TK_NUM {
+            raw := self.toks[self.pos].text.clone();
+            bp := self.toks[self.pos].start;
+            self.pos = self.pos.wrap_add(1);
+            (ok, iv, fv, is_i) := parse_number_slice(raw.bytes());
+            if !ok {
+                return mk_err("invalid number literal".to_string(), bp);
+            }
+            if is_i {
+                mut e := empty_expr(EX_INT);
+                e.ival = iv;
+                e.fval = fv;
+                e.sval = raw;
+                return Ok(self.push_node(e));
+            }
+            mut e := empty_expr(EX_FLOAT);
+            e.fval = fv;
+            e.sval = raw;
+            return Ok(self.push_node(e));
+        }
+        if k == TK_IDENT {
+            name := self.toks[self.pos].text.clone();
+            nb := name.bytes();
+            if bytes_eq(nb, b"null") {
+                self.pos = self.pos.wrap_add(1);
+                return Ok(self.push_node(empty_expr(EX_NULL)));
+            }
+            if bytes_eq(nb, b"true") {
+                self.pos = self.pos.wrap_add(1);
+                mut e := empty_expr(EX_BOOL);
+                e.flag = true;
+                return Ok(self.push_node(e));
+            }
+            if bytes_eq(nb, b"false") {
+                self.pos = self.pos.wrap_add(1);
+                mut e := empty_expr(EX_BOOL);
+                e.flag = false;
+                return Ok(self.push_node(e));
+            }
+            if bytes_eq(nb, b"if") {
+                return self.parse_if();
+            }
+            if bytes_eq(nb, b"try") {
+                self.pos = self.pos.wrap_add(1);
+                body := self.parse_unary()?;
+                mut handler := NONE_EXPR;
+                if self.is_kw(b"catch") {
+                    self.pos = self.pos.wrap_add(1);
+                    handler = self.parse_unary()?;
+                }
+                mut e := empty_expr(EX_TRY);
+                e.a = body;
+                e.b = handler;
+                return Ok(self.push_node(e));
+            }
+            self.pos = self.pos.wrap_add(1);
+            mut args := []u64();
+            if self.peek_kind() == TK_LPAREN {
+                self.pos = self.pos.wrap_add(1);
+                if self.peek_kind() != TK_RPAREN {
+                    args.push(self.parse_pipe()?);
+                    while self.peek_kind() == TK_SEMI {
+                        self.pos = self.pos.wrap_add(1);
+                        args.push(self.parse_pipe()?);
+                    }
+                }
+                if self.peek_kind() != TK_RPAREN {
+                    return mk_err("expected ')' after function arguments".to_string(), self.peek_pos());
+                }
+                self.pos = self.pos.wrap_add(1);
+            }
+            mut e := empty_expr(EX_CALL);
+            e.sval = name;
+            e.children = args;
+            return Ok(self.push_node(e));
+        }
+        mk_err(f"unexpected token in filter at offset {self.peek_pos()}", self.peek_pos())
+    }
+
+    fn parse_if(&mut self) -> Error!u64 {
+        // Consume `if` or `elif`
+        self.pos = self.pos.wrap_add(1);
+        cond := self.parse_pipe()?;
+        if !self.is_kw(b"then") {
+            return mk_err("expected 'then' in if expression".to_string(), self.peek_pos());
+        }
+        self.pos = self.pos.wrap_add(1);
+        then_br := self.parse_pipe()?;
+        else_br := if self.is_kw(b"elif") {
+            self.parse_if()?
+        } else if self.is_kw(b"else") {
+            self.pos = self.pos.wrap_add(1);
+            eb := self.parse_pipe()?;
+            if !self.is_kw(b"end") {
+                return mk_err("expected 'end' to close if expression".to_string(), self.peek_pos());
+            }
+            self.pos = self.pos.wrap_add(1);
+            eb
+        } else if self.is_kw(b"end") {
+            self.pos = self.pos.wrap_add(1);
+            self.push_node(empty_expr(EX_IDENTITY))
+        } else {
+            return mk_err("expected 'elif', 'else', or 'end'".to_string(), self.peek_pos());
+        };
+        mut e := empty_expr(EX_IF);
+        e.a = cond;
+        e.b = then_br;
+        e.c = else_br;
+        Ok(self.push_node(e))
+    }
+
+    fn parse_obj_ctor(&mut self) -> Error!u64 {
+        self.pos = self.pos.wrap_add(1); // consume `{`
+        mut entries := []ObjEntry();
+        if self.peek_kind() == TK_RBRACE {
+            self.pos = self.pos.wrap_add(1);
+            mut e := empty_expr(EX_OBJ);
+            e.entries = entries;
+            return Ok(self.push_node(e));
+        }
+        loop {
+            k := self.peek_kind();
+            if k == TK_LPAREN {
+                self.pos = self.pos.wrap_add(1);
+                ke := self.parse_pipe()?;
+                if self.peek_kind() != TK_RPAREN {
+                    return mk_err("expected ')' in dynamic object key".to_string(), self.peek_pos());
+                }
+                self.pos = self.pos.wrap_add(1);
+                if self.peek_kind() != TK_COLON {
+                    return mk_err("expected ':' after dynamic object key".to_string(), self.peek_pos());
+                }
+                self.pos = self.pos.wrap_add(1);
+                ve := self.parse_no_comma()?;
+                entries.push(ObjEntry { key_static: false, key_str: "".to_string(), key_expr: ke, val_expr: ve });
+            } else if k == TK_IDENT || k == TK_STR {
+                kname := self.toks[self.pos].text.clone();
+                self.pos = self.pos.wrap_add(1);
+                if self.peek_kind() == TK_COLON {
+                    self.pos = self.pos.wrap_add(1);
+                    ve := self.parse_no_comma()?;
+                    entries.push(ObjEntry { key_static: true, key_str: kname, key_expr: NONE_EXPR, val_expr: ve });
+                } else {
+                    // Shorthand `{id}` == `{"id": .id}`
+                    id_n := self.push_node(empty_expr(EX_IDENTITY));
+                    mut fe := empty_expr(EX_FIELD);
+                    fe.a = id_n;
+                    fe.sval = kname.clone();
+                    ve := self.push_node(fe);
+                    entries.push(ObjEntry { key_static: true, key_str: kname, key_expr: NONE_EXPR, val_expr: ve });
+                }
+            } else {
+                return mk_err("expected object key in object constructor".to_string(), self.peek_pos());
+            }
+            if self.peek_kind() == TK_COMMA {
+                self.pos = self.pos.wrap_add(1);
+                if self.peek_kind() == TK_RBRACE { break; }
+                continue;
+            }
+            break;
+        }
+        if self.peek_kind() != TK_RBRACE {
+            return mk_err("expected '}' to close object constructor".to_string(), self.peek_pos());
+        }
+        self.pos = self.pos.wrap_add(1);
+        mut e := empty_expr(EX_OBJ);
+        e.entries = entries;
+        Ok(self.push_node(e))
+    }
+}
+
+// ================================================================================================
+// 5. RecordPlan Compiler (Automatic Projection-Pushdown Detection)
+// ================================================================================================
+
+fn empty_plan() -> RecordPlan {
+    RecordPlan {
+        mode: PLAN_NONE,
+        unwrap_top_array: false,
+        fields: []FieldSpec(),
+        preds: []FastPred(),
+        out_field_slot: 0,
+        out_specs: []FastOutSpec()
+    }
+}
+
+fn plan_intern_field(fields: &mut []FieldSpec, name: &[u8]) -> u64 {
+    mut i: u64 = 0;
+    while i < fields.len() {
+        if bytes_eq(&fields[i].name[..], name) {
+            return i;
+        }
+        i = i.wrap_add(1);
+    }
+    if fields.len() >= MAX_FAST_FIELDS || name.len() == 0 {
+        return MAX_FAST_FIELDS;
+    }
+    id := fields.len();
+    fields.push(FieldSpec {
+        name: name.to_vec(),
+        b0: name[0],
+        blast: name[name.len().wrap_sub(1)]
+    });
+    id
+}
+
+fn is_top_field(nodes: &[Expr], id: u64) -> bool {
+    e := &nodes[id];
+    e.kind == EX_FIELD && e.a != NONE_EXPR && nodes[e.a].kind == EX_IDENTITY
+}
+
+fn is_top_iter(nodes: &[Expr], id: u64) -> bool {
+    e := &nodes[id];
+    e.kind == EX_ITER && e.a != NONE_EXPR && nodes[e.a].kind == EX_IDENTITY
+}
+
+fn flatten_pipe(nodes: &[Expr], id: u64, stages: &mut []u64) {
+    e := &nodes[id];
+    if e.kind == EX_PIPE {
+        flatten_pipe(nodes, e.a, stages);
+        flatten_pipe(nodes, e.b, stages);
+    } else {
+        stages.push(id);
+    }
+}
+
+fn flip_cmp_op(op: u64) -> u64 {
+    if op == OP_LT { OP_GT }
+    else if op == OP_LE { OP_GE }
+    else if op == OP_GT { OP_LT }
+    else if op == OP_GE { OP_LE }
+    else { op }
+}
+
+fn extract_fast_lit(nodes: &[Expr], id: u64) -> (bool, u64, bool, i64, f64, []u8) {
+    e := &nodes[id];
+    if e.kind == EX_NULL { return (true, LIT_NULL, false, 0, 0.0, []u8()); }
+    if e.kind == EX_BOOL { return (true, LIT_BOOL, e.flag, 0, 0.0, []u8()); }
+    if e.kind == EX_INT { return (true, LIT_INT, false, e.ival, e.fval, []u8()); }
+    if e.kind == EX_FLOAT { return (true, LIT_FLOAT, false, 0, e.fval, []u8()); }
+    if e.kind == EX_STR { return (true, LIT_STR, false, 0, 0.0, e.sval.bytes().to_vec()); }
+    if e.kind == EX_UNOP && e.sub == 0 {
+        inner := &nodes[e.a];
+        if inner.kind == EX_INT {
+            nv := 0 - inner.ival;
+            return (true, LIT_INT, false, nv, nv.f64(), []u8());
+        }
+        if inner.kind == EX_FLOAT {
+            return (true, LIT_FLOAT, false, 0, 0.0 - inner.fval, []u8());
+        }
+    }
+    (false, 0, false, 0, 0.0, []u8())
+}
+
+fn compile_fast_pred(nodes: &[Expr], id: u64, fields: &mut []FieldSpec, preds: &mut []FastPred) -> bool {
+    e := &nodes[id];
+    if e.kind == EX_BINOP && e.sub == OP_AND {
+        return compile_fast_pred(nodes, e.a, fields, preds) && compile_fast_pred(nodes, e.b, fields, preds);
+    }
+    if e.kind == EX_BINOP && e.sub >= OP_EQ && e.sub <= OP_GE {
+        if is_top_field(nodes, e.a) {
+            (ok, lk, lb, li, lf, ls) := extract_fast_lit(nodes, e.b);
+            if !ok { return false; }
+            slot := plan_intern_field(fields, nodes[e.a].sval.bytes());
+            if slot >= MAX_FAST_FIELDS { return false; }
+            preds.push(FastPred { field_slot: slot, op: e.sub, lit_kind: lk, lit_bool: lb, lit_int: li, lit_float: lf, lit_str: ls });
+            return true;
+        }
+        if is_top_field(nodes, e.b) {
+            (ok, lk, lb, li, lf, ls) := extract_fast_lit(nodes, e.a);
+            if !ok { return false; }
+            slot := plan_intern_field(fields, nodes[e.b].sval.bytes());
+            if slot >= MAX_FAST_FIELDS { return false; }
+            preds.push(FastPred { field_slot: slot, op: flip_cmp_op(e.sub), lit_kind: lk, lit_bool: lb, lit_int: li, lit_float: lf, lit_str: ls });
+            return true;
+        }
+        return false;
+    }
+    if is_top_field(nodes, id) {
+        slot := plan_intern_field(fields, e.sval.bytes());
+        if slot >= MAX_FAST_FIELDS { return false; }
+        preds.push(FastPred { field_slot: slot, op: 0, lit_kind: LIT_NULL, lit_bool: false, lit_int: 0, lit_float: 0.0, lit_str: []u8() });
+        return true;
+    }
+    false
+}
+
+fn lit_to_json(lk: u64, lb: bool, li: i64, lf: f64, ls: &[u8]) -> []u8 {
+    mut out := []u8();
+    if lk == LIT_NULL { out.append(b"null"); }
+    else if lk == LIT_BOOL { if lb { out.append(b"true"); } else { out.append(b"false"); } }
+    else if lk == LIT_INT { append_i64(&mut out, li); }
+    else if lk == LIT_FLOAT { format_f64_jq(lf, &mut out); }
+    else if lk == LIT_STR { append_json_string(&mut out, ls, false); }
+    out
+}
+
+fn compile_record_plan(nodes: &[Expr], root: u64) -> RecordPlan {
+    mut stages := []u64();
+    flatten_pipe(nodes, root, &mut stages);
+    if stages.len() == 0 { return empty_plan(); }
+
+    mut start_idx: u64 = 0;
+    mut unwrap_arr := false;
+    if is_top_iter(nodes, stages[0]) {
+        unwrap_arr = true;
+        start_idx = 1;
+    }
+
+    mut fields := []FieldSpec();
+    mut preds := []FastPred();
+
+    if start_idx == stages.len() {
+        // Pure `.[]`
+        return RecordPlan {
+            mode: PLAN_IDENTITY,
+            unwrap_top_array: true,
+            fields,
+            preds,
+            out_field_slot: 0,
+            out_specs: []FastOutSpec()
+        };
+    }
+
+    // All stages before last must be `select(...)` or `.`
+    last_idx := stages.len().wrap_sub(1);
+    mut si := start_idx;
+    while si < last_idx {
+        st := &nodes[stages[si]];
+        if st.kind == EX_IDENTITY {
+            si = si.wrap_add(1);
+            continue;
+        }
+        if st.kind == EX_CALL && bytes_eq(st.sval.bytes(), b"select") && st.children.len() == 1 {
+            if !compile_fast_pred(nodes, st.children[0], &mut fields, &mut preds) {
+                return empty_plan();
+            }
+            si = si.wrap_add(1);
+            continue;
+        }
+        return empty_plan();
+    }
+
+    // Final stage
+    last := &nodes[stages[last_idx]];
+    if last.kind == EX_IDENTITY {
+        return RecordPlan {
+            mode: PLAN_IDENTITY,
+            unwrap_top_array: unwrap_arr,
+            fields,
+            preds,
+            out_field_slot: 0,
+            out_specs: []FastOutSpec()
+        };
+    }
+    if last.kind == EX_CALL && bytes_eq(last.sval.bytes(), b"select") && last.children.len() == 1 {
+        if !compile_fast_pred(nodes, last.children[0], &mut fields, &mut preds) {
+            return empty_plan();
+        }
+        return RecordPlan {
+            mode: PLAN_IDENTITY,
+            unwrap_top_array: unwrap_arr,
+            fields,
+            preds,
+            out_field_slot: 0,
+            out_specs: []FastOutSpec()
+        };
+    }
+    if is_top_field(nodes, stages[last_idx]) {
+        slot := plan_intern_field(&mut fields, last.sval.bytes());
+        if slot >= MAX_FAST_FIELDS { return empty_plan(); }
+        return RecordPlan {
+            mode: PLAN_FIELD,
+            unwrap_top_array: unwrap_arr,
+            fields,
+            preds,
+            out_field_slot: slot,
+            out_specs: []FastOutSpec()
+        };
+    }
+    if last.kind == EX_OBJ {
+        mut specs := []FastOutSpec();
+        for ent in &last.entries[..] {
+            if !ent.key_static { return empty_plan(); }
+            if is_top_field(nodes, ent.val_expr) {
+                slot := plan_intern_field(&mut fields, nodes[ent.val_expr].sval.bytes());
+                if slot >= MAX_FAST_FIELDS { return empty_plan(); }
+                specs.push(FastOutSpec {
+                    out_key: ent.key_str.bytes().to_vec(),
+                    is_field: true,
+                    field_slot: slot,
+                    lit_json: []u8()
+                });
+            } else {
+                (ok, lk, lb, li, lf, ls) := extract_fast_lit(nodes, ent.val_expr);
+                if !ok { return empty_plan(); }
+                specs.push(FastOutSpec {
+                    out_key: ent.key_str.bytes().to_vec(),
+                    is_field: false,
+                    field_slot: 0,
+                    lit_json: lit_to_json(lk, lb, li, lf, &ls[..])
+                });
+            }
+        }
+        return RecordPlan {
+            mode: PLAN_OBJECT,
+            unwrap_top_array: unwrap_arr,
+            fields,
+            preds,
+            out_field_slot: 0,
+            out_specs: specs
+        };
+    }
+    if last.kind == EX_ARR && last.a != NONE_EXPR {
+        // Check comma list of simple top fields / literals `[.a, .b]`
+        mut elems := []u64();
+        flatten_comma(nodes, last.a, &mut elems);
+        mut specs := []FastOutSpec();
+        for eid in &elems[..] {
+            if is_top_field(nodes, eid.*) {
+                slot := plan_intern_field(&mut fields, nodes[eid.*].sval.bytes());
+                if slot >= MAX_FAST_FIELDS { return empty_plan(); }
+                specs.push(FastOutSpec {
+                    out_key: []u8(),
+                    is_field: true,
+                    field_slot: slot,
+                    lit_json: []u8()
+                });
+            } else {
+                (ok, lk, lb, li, lf, ls) := extract_fast_lit(nodes, eid.*);
+                if !ok { return empty_plan(); }
+                specs.push(FastOutSpec {
+                    out_key: []u8(),
+                    is_field: false,
+                    field_slot: 0,
+                    lit_json: lit_to_json(lk, lb, li, lf, &ls[..])
+                });
+            }
+        }
+        return RecordPlan {
+            mode: PLAN_ARRAY,
+            unwrap_top_array: unwrap_arr,
+            fields,
+            preds,
+            out_field_slot: 0,
+            out_specs: specs
+        };
+    }
+    empty_plan()
+}
+
+fn flatten_comma(nodes: &[Expr], id: u64, out: &mut []u64) {
+    e := &nodes[id];
+    if e.kind == EX_COMMA {
+        flatten_comma(nodes, e.a, out);
+        flatten_comma(nodes, e.b, out);
+    } else {
+        out.push(id);
+    }
+}
+
+pub fn compile(filter: &[u8]) -> Error!Query {
+    toks := tokenize(filter)?;
+    mut p := Parser { toks, pos: 0, nodes: []Expr() };
+    root := p.parse_pipe()?;
+    if p.peek_kind() != TK_EOF {
+        return mk_err(f"unexpected trailing token at offset {p.peek_pos()}", p.peek_pos());
+    }
+    plan := compile_record_plan(&p.nodes[..], root);
+    Ok(Query { nodes: p.nodes, root, plan })
+}
+
+// ================================================================================================
+// 6. General `jq` AST Evaluator
+// ================================================================================================
+
+fn eval_single_or_null(q: &Query, id: u64, input: &JVal) -> Error!JVal {
+    mut tmp := []JVal();
+    eval_expr(q, id, input, &mut tmp)?;
+    if tmp.len() == 0 {
+        return Ok(JVal::Null);
+    }
+    Ok(jval_clone(&tmp[0]))
+}
+
+fn jval_tostring(v: &JVal) -> string {
+    match v {
+        .Str(s) => s.clone(),
+        _ => {
+            mut b := []u8();
+            mut opts := default_options();
+            opts.compact = true;
+            format_jval(v, opts, 0, &mut b);
+            bytes_to_str(&b[..])
+        }
+    }
+}
+
+fn jval_add(a: &JVal, b: &JVal) -> Error!JVal {
+    match a {
+        .Null => Ok(jval_clone(b)),
+        .Num(_, fa, ia, isa) => match b {
+            .Null => Ok(jval_clone(a)),
+            .Num(_, fb, ib, isb) => {
+                if isa && isb {
+                    Ok(jval_int(ia.wrap_add(ib)))
+                } else {
+                    Ok(jval_float(fa + fb))
+                }
+            },
+            _ => mk_err("cannot add number and non-number".to_string(), 0)
+        },
+        .Str(sa) => match b {
+            .Null => Ok(jval_clone(a)),
+            .Str(sb) => {
+                mut out := sa.bytes().to_vec();
+                out.append(sb.bytes());
+                Ok(JVal::Str(bytes_to_str(&out[..])))
+            },
+            _ => mk_err("cannot add string and non-string".to_string(), 0)
+        },
+        .Arr(aa) => match b {
+            .Null => Ok(jval_clone(a)),
+            .Arr(ab) => {
+                mut out := []JVal();
+                for x in &aa[..] { out.push(jval_clone(x)); }
+                for x in &ab[..] { out.push(jval_clone(x)); }
+                Ok(JVal::Arr(out))
+            },
+            _ => mk_err("cannot add array and non-array".to_string(), 0)
+        },
+        .Obj(oa) => match b {
+            .Null => Ok(jval_clone(a)),
+            .Obj(ob) => {
+                mut out := []JMember();
+                for m in &oa[..] { out.push(JMember { key: m.key.clone(), val: jval_clone(&m.val) }); }
+                for m in &ob[..] { obj_set(&mut out, m.key.clone(), jval_clone(&m.val)); }
+                Ok(JVal::Obj(out))
+            },
+            _ => mk_err("cannot add object and non-object".to_string(), 0)
+        },
+        _ => match b {
+            .Null => Ok(jval_clone(a)),
+            _ => mk_err("incompatible types for '+'".to_string(), 0)
+        }
+    }
+}
+
+fn jval_sub(a: &JVal, b: &JVal) -> Error!JVal {
+    match a {
+        .Num(_, fa, ia, isa) => match b {
+            .Num(_, fb, ib, isb) => {
+                if isa && isb { Ok(jval_int(ia.wrap_sub(ib))) }
+                else { Ok(jval_float(fa - fb)) }
+            },
+            _ => mk_err("incompatible types for '-'".to_string(), 0)
+        },
+        .Arr(aa) => match b {
+            .Arr(ab) => {
+                mut out := []JVal();
+                for x in &aa[..] {
+                    mut found := false;
+                    for y in &ab[..] {
+                        if jval_cmp(x, y) == 0 { found = true; break; }
+                    }
+                    if !found { out.push(jval_clone(x)); }
+                }
+                Ok(JVal::Arr(out))
+            },
+            _ => mk_err("incompatible types for '-'".to_string(), 0)
+        },
+        _ => mk_err("incompatible types for '-'".to_string(), 0)
+    }
+}
+
+fn jval_mul(a: &JVal, b: &JVal) -> Error!JVal {
+    match a {
+        .Num(_, fa, ia, isa) => match b {
+            .Num(_, fb, ib, isb) => {
+                if isa && isb { Ok(jval_int(ia.wrap_mul(ib))) }
+                else { Ok(jval_float(fa * fb)) }
+            },
+            _ => mk_err("incompatible types for '*'".to_string(), 0)
+        },
+        .Str(sa) => match b {
+            .Num(_, _, ib, _) => {
+                if ib <= 0 { return Ok(JVal::Null); }
+                mut out := []u8();
+                mut k: i64 = 0;
+                while k < ib { out.append(sa.bytes()); k += 1; }
+                Ok(JVal::Str(bytes_to_str(&out[..])))
+            },
+            _ => mk_err("incompatible types for '*'".to_string(), 0)
+        },
+        _ => mk_err("incompatible types for '*'".to_string(), 0)
+    }
+}
+
+fn jval_div(a: &JVal, b: &JVal) -> Error!JVal {
+    match a {
+        .Num(_, fa, _, _) => match b {
+            .Num(_, fb, _, _) => {
+                if fb == 0.0 { return mk_err("division by zero".to_string(), 0); }
+                Ok(jval_float(fa / fb))
+            },
+            _ => mk_err("incompatible types for '/'".to_string(), 0)
+        },
+        .Str(sa) => match b {
+            .Str(sep) => Ok(split_jstr(sa.bytes(), sep.bytes())),
+            _ => mk_err("incompatible types for '/'".to_string(), 0)
+        },
+        _ => mk_err("incompatible types for '/'".to_string(), 0)
+    }
+}
+
+fn jval_mod(a: &JVal, b: &JVal) -> Error!JVal {
+    match a {
+        .Num(_, _, ia, _) => match b {
+            .Num(_, _, ib, _) => {
+                if ib == 0 { return mk_err("modulo by zero".to_string(), 0); }
+                Ok(jval_int(ia % ib))
+            },
+            _ => mk_err("incompatible types for '%'".to_string(), 0)
+        },
+        _ => mk_err("incompatible types for '%'".to_string(), 0)
+    }
+}
+
+fn split_jstr(s: &[u8], sep: &[u8]) -> JVal {
+    mut out := []JVal();
+    if sep.len() == 0 {
+        mut i: u64 = 0;
+        while i < s.len() {
+            out.push(JVal::Str(bytes_to_str(&s[i..i.wrap_add(1)])));
+            i = i.wrap_add(1);
+        }
+        return JVal::Arr(out);
+    }
+    mut start: u64 = 0;
+    mut i: u64 = 0;
+    while i.wrap_add(sep.len()) <= s.len() {
+        if bytes_eq(&s[i..i.wrap_add(sep.len())], sep) {
+            out.push(JVal::Str(bytes_to_str(&s[start..i])));
+            i = i.wrap_add(sep.len());
+            start = i;
+        } else {
+            i = i.wrap_add(1);
+        }
+    }
+    out.push(JVal::Str(bytes_to_str(&s[start..])));
+    JVal::Arr(out)
+}
+
+fn slice_contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 { return true; }
+    if needle.len() > hay.len() { return false; }
+    mut i: u64 = 0;
+    lim := hay.len().wrap_sub(needle.len());
+    while i <= lim {
+        if bytes_eq(&hay[i..i.wrap_add(needle.len())], needle) {
+            return true;
+        }
+        i = i.wrap_add(1);
+    }
+    false
+}
+
+fn jval_contains(a: &JVal, b: &JVal) -> bool {
+    match a {
+        .Str(sa) => match b {
+            .Str(sb) => slice_contains_bytes(sa.bytes(), sb.bytes()),
+            _ => false
+        },
+        .Arr(aa) => match b {
+            .Arr(ab) => {
+                for y in &ab[..] {
+                    mut ok := false;
+                    for x in &aa[..] {
+                        if jval_contains(x, y) { ok = true; break; }
+                    }
+                    if !ok { return false; }
+                }
+                true
+            },
+            _ => false
+        },
+        .Obj(oa) => match b {
+            .Obj(ob) => {
+                for mb in &ob[..] {
+                    idx := obj_get(oa, mb.key.bytes());
+                    if idx >= oa.len() || !jval_contains(&oa[idx].val, &mb.val) {
+                        return false;
+                    }
+                }
+                true
+            },
+            _ => false
+        },
+        _ => jval_cmp(a, b) == 0
+    }
+}
+
+fn push_recurse(v: &JVal, out: &mut []JVal) {
+    out.push(jval_clone(v));
+    match v {
+        .Arr(items) => {
+            for it in &items[..] { push_recurse(it, out); }
+        },
+        .Obj(ms) => {
+            for m in &ms[..] { push_recurse(&m.val, out); }
+        },
+        _ => {}
+    }
+}
+
+fn flatten_arr(items: &[JVal], depth: i64, out: &mut []JVal) {
+    for it in items {
+        if depth != 0 {
+            match it {
+                .Arr(sub) => {
+                    next_d := if depth < 0 { -1 } else { depth - 1 };
+                    flatten_arr(&sub[..], next_d, out);
+                },
+                _ => out.push(jval_clone(it))
+            }
+        } else {
+            out.push(jval_clone(it));
+        }
+    }
+}
+
+fn sort_jval_indices(keys: &[JVal], idx: &mut [u64]) {
+    n := idx.len();
+    mut gap := n / 2;
+    while gap > 0 {
+        mut i := gap;
+        while i < n {
+            cur := idx[i];
+            mut j := i;
+            while j >= gap && jval_cmp(&keys[idx[j.wrap_sub(gap)]], &keys[cur]) > 0 {
+                idx[j] = idx[j.wrap_sub(gap)];
+                j = j.wrap_sub(gap);
+            }
+            idx[j] = cur;
+            i = i.wrap_add(1);
+        }
+        gap = gap / 2;
+    }
+}
+
+fn utf8_char_len(s: &[u8]) -> u64 {
+    mut cnt: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        if (s[i] & 192) != 128 {
+            cnt = cnt.wrap_add(1);
+        }
+        i = i.wrap_add(1);
+    }
+    cnt
+}
+
+fn eval_call(q: &Query, e: &Expr, input: &JVal, out: &mut []JVal) -> Error!() {
+    name := e.sval.bytes();
+    argc := e.children.len();
+    if bytes_eq(name, b"empty") {
+        return Ok(());
+    }
+    if bytes_eq(name, b"not") {
+        out.push(JVal::Bool(!jval_truthy(input)));
+        return Ok(());
+    }
+    if bytes_eq(name, b"select") && argc == 1 {
+        mut cv := []JVal();
+        eval_expr(q, e.children[0], input, &mut cv)?;
+        for c in &cv[..] {
+            if jval_truthy(c) {
+                out.push(jval_clone(input));
+            }
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"map") && argc == 1 {
+        match input {
+            .Arr(items) => {
+                mut res := []JVal();
+                for it in &items[..] {
+                    eval_expr(q, e.children[0], it, &mut res)?;
+                }
+                out.push(JVal::Arr(res));
+                return Ok(());
+            },
+            .Obj(ms) => {
+                mut res := []JVal();
+                for m in &ms[..] {
+                    eval_expr(q, e.children[0], &m.val, &mut res)?;
+                }
+                out.push(JVal::Arr(res));
+                return Ok(());
+            },
+            _ => return mk_err("cannot iterate over scalar in map()".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"length") {
+        match input {
+            .Null => out.push(jval_int(0)),
+            .Str(s) => out.push(jval_int(utf8_char_len(s.bytes()).i64())),
+            .Arr(items) => out.push(jval_int(items.len().i64())),
+            .Obj(ms) => out.push(jval_int(ms.len().i64())),
+            .Num(_, fv, iv, is_i) => {
+                if is_i {
+                    out.push(jval_int(if iv < 0 { 0 - iv } else { iv }));
+                } else {
+                    out.push(jval_float(if fv < 0.0 { 0.0 - fv } else { fv }));
+                }
+            },
+            _ => return mk_err("boolean has no length".to_string(), 0)
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"utf8bytelength") {
+        match input {
+            .Str(s) => out.push(jval_int(s.bytes().len().i64())),
+            _ => return mk_err("utf8bytelength requires a string".to_string(), 0)
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"type") {
+        t := match input {
+            .Null => "null",
+            .Bool(_) => "boolean",
+            .Num(_, _, _, _) => "number",
+            .Str(_) => "string",
+            .Arr(_) => "array",
+            .Obj(_) => "object"
+        };
+        out.push(JVal::Str(t.to_string()));
+        return Ok(());
+    }
+    if bytes_eq(name, b"keys") || bytes_eq(name, b"keys_unsorted") {
+        sorted := bytes_eq(name, b"keys");
+        match input {
+            .Obj(ms) => {
+                mut idx := []u64();
+                for i in 0..ms.len() { idx.push(i); }
+                if sorted { sort_member_indices(ms, &mut idx[..]); }
+                mut ks := []JVal();
+                for k in &idx[..] { ks.push(JVal::Str(ms[k.*].key.clone())); }
+                out.push(JVal::Arr(ks));
+                return Ok(());
+            },
+            .Arr(items) => {
+                mut ks := []JVal();
+                for i in 0..items.len() { ks.push(jval_int(i.i64())); }
+                out.push(JVal::Arr(ks));
+                return Ok(());
+            },
+            _ => return mk_err("keys requires object or array".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"values") {
+        match input {
+            .Null => {},
+            _ => out.push(jval_clone(input))
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"has") && argc == 1 {
+        mut ks := []JVal();
+        eval_expr(q, e.children[0], input, &mut ks)?;
+        for kv in &ks[..] {
+            hit := match input {
+                .Obj(ms) => match kv {
+                    .Str(k) => obj_get(ms, k.bytes()) < ms.len(),
+                    _ => false
+                },
+                .Arr(items) => match kv {
+                    .Num(_, _, iv, _) => iv >= 0 && iv.u64() < items.len(),
+                    _ => false
+                },
+                _ => false
+            };
+            out.push(JVal::Bool(hit));
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"in") && argc == 1 {
+        mut cs := []JVal();
+        eval_expr(q, e.children[0], input, &mut cs)?;
+        for cv in &cs[..] {
+            hit := match cv {
+                .Obj(ms) => match input {
+                    .Str(k) => obj_get(ms, k.bytes()) < ms.len(),
+                    _ => false
+                },
+                .Arr(items) => match input {
+                    .Num(_, _, iv, _) => iv >= 0 && iv.u64() < items.len(),
+                    _ => false
+                },
+                _ => false
+            };
+            out.push(JVal::Bool(hit));
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"contains") && argc == 1 {
+        mut bs := []JVal();
+        eval_expr(q, e.children[0], input, &mut bs)?;
+        for bv in &bs[..] {
+            out.push(JVal::Bool(jval_contains(input, bv)));
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"startswith") && argc == 1 {
+        mut bs := []JVal();
+        eval_expr(q, e.children[0], input, &mut bs)?;
+        match input {
+            .Str(sa) => {
+                for bv in &bs[..] {
+                    match bv {
+                        .Str(sb) => {
+                            ok := sa.bytes().len() >= sb.bytes().len() && bytes_eq(&sa.bytes()[..sb.bytes().len()], sb.bytes());
+                            out.push(JVal::Bool(ok));
+                        },
+                        _ => return mk_err("startswith requires string".to_string(), 0)
+                    }
+                }
+                return Ok(());
+            },
+            _ => return mk_err("startswith requires string".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"endswith") && argc == 1 {
+        mut bs := []JVal();
+        eval_expr(q, e.children[0], input, &mut bs)?;
+        match input {
+            .Str(sa) => {
+                for bv in &bs[..] {
+                    match bv {
+                        .Str(sb) => {
+                            al := sa.bytes().len();
+                            bl := sb.bytes().len();
+                            ok := al >= bl && bytes_eq(&sa.bytes()[al.wrap_sub(bl)..], sb.bytes());
+                            out.push(JVal::Bool(ok));
+                        },
+                        _ => return mk_err("endswith requires string".to_string(), 0)
+                    }
+                }
+                return Ok(());
+            },
+            _ => return mk_err("endswith requires string".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"ltrimstr") && argc == 1 {
+        bv := eval_single_or_null(q, e.children[0], input)?;
+        match input {
+            .Str(sa) => {
+                match &bv {
+                    .Str(sb) => {
+                        if sa.bytes().len() >= sb.bytes().len() && bytes_eq(&sa.bytes()[..sb.bytes().len()], sb.bytes()) {
+                            out.push(JVal::Str(bytes_to_str(&sa.bytes()[sb.bytes().len()..])));
+                        } else {
+                            out.push(JVal::Str(sa.clone()));
+                        }
+                    },
+                    _ => out.push(jval_clone(input))
+                }
+            },
+            _ => out.push(jval_clone(input))
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"rtrimstr") && argc == 1 {
+        bv := eval_single_or_null(q, e.children[0], input)?;
+        match input {
+            .Str(sa) => {
+                match &bv {
+                    .Str(sb) => {
+                        al := sa.bytes().len();
+                        bl := sb.bytes().len();
+                        if al >= bl && bytes_eq(&sa.bytes()[al.wrap_sub(bl)..], sb.bytes()) {
+                            out.push(JVal::Str(bytes_to_str(&sa.bytes()[..al.wrap_sub(bl)])));
+                        } else {
+                            out.push(JVal::Str(sa.clone()));
+                        }
+                    },
+                    _ => out.push(jval_clone(input))
+                }
+            },
+            _ => out.push(jval_clone(input))
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"split") && argc == 1 {
+        bv := eval_single_or_null(q, e.children[0], input)?;
+        match input {
+            .Str(sa) => {
+                match &bv {
+                    .Str(sep) => out.push(split_jstr(sa.bytes(), sep.bytes())),
+                    _ => return mk_err("split requires string separator".to_string(), 0)
+                }
+            },
+            _ => return mk_err("split requires string input".to_string(), 0)
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"join") && argc == 1 {
+        bv := eval_single_or_null(q, e.children[0], input)?;
+        sep := match &bv {
+            .Str(s) => s.bytes().to_vec(),
+            _ => return mk_err("join requires string separator".to_string(), 0)
+        };
+        match input {
+            .Arr(items) => {
+                mut buf := []u8();
+                mut i: u64 = 0;
+                while i < items.len() {
+                    if i > 0 { buf.append(&sep[..]); }
+                    match &items[i] {
+                        .Null => {},
+                        .Str(s) => buf.append(s.bytes()),
+                        .Bool(b) => { if b { buf.append(b"true"); } else { buf.append(b"false"); } },
+                        .Num(_, _, _, _) => {
+                            ts := jval_tostring(&items[i]);
+                            buf.append(ts.bytes());
+                        },
+                        _ => return mk_err("cannot join non-scalar".to_string(), 0)
+                    }
+                    i = i.wrap_add(1);
+                }
+                out.push(JVal::Str(bytes_to_str(&buf[..])));
+                return Ok(());
+            },
+            _ => return mk_err("join requires array input".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"ascii_downcase") || bytes_eq(name, b"ascii_upcase") {
+        down := bytes_eq(name, b"ascii_downcase");
+        match input {
+            .Str(s) => {
+                mut buf := s.bytes().to_vec();
+                mut i: u64 = 0;
+                while i < buf.len() {
+                    c := buf[i];
+                    if down && c >= 65 && c <= 90 { buf[i] = c + 32; }
+                    else if !down && c >= 97 && c <= 122 { buf[i] = c - 32; }
+                    i = i.wrap_add(1);
+                }
+                out.push(JVal::Str(bytes_to_str(&buf[..])));
+                return Ok(());
+            },
+            _ => return mk_err("ascii case conversion requires string".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"tostring") {
+        out.push(JVal::Str(jval_tostring(input)));
+        return Ok(());
+    }
+    if bytes_eq(name, b"tonumber") {
+        match input {
+            .Num(_, _, _, _) => out.push(jval_clone(input)),
+            .Str(s) => {
+                (ok, iv, fv, is_i) := parse_number_slice(s.bytes());
+                if !ok { return mk_err("cannot convert string to number".to_string(), 0); }
+                out.push(JVal::Num(s.clone(), fv, iv, is_i));
+            },
+            _ => return mk_err("cannot convert value to number".to_string(), 0)
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"first") {
+        if argc == 1 {
+            mut vs := []JVal();
+            eval_expr(q, e.children[0], input, &mut vs)?;
+            if vs.len() > 0 { out.push(jval_clone(&vs[0])); }
+            return Ok(());
+        }
+        match input {
+            .Arr(items) => {
+                if items.len() > 0 { out.push(jval_clone(&items[0])); }
+                else { out.push(JVal::Null); }
+                return Ok(());
+            },
+            _ => return mk_err("first requires array".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"last") {
+        if argc == 1 {
+            mut vs := []JVal();
+            eval_expr(q, e.children[0], input, &mut vs)?;
+            if vs.len() > 0 { out.push(jval_clone(&vs[vs.len().wrap_sub(1)])); }
+            return Ok(());
+        }
+        match input {
+            .Arr(items) => {
+                if items.len() > 0 { out.push(jval_clone(&items[items.len().wrap_sub(1)])); }
+                else { out.push(JVal::Null); }
+                return Ok(());
+            },
+            _ => return mk_err("last requires array".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"add") {
+        match input {
+            .Arr(items) => {
+                if items.len() == 0 {
+                    out.push(JVal::Null);
+                    return Ok(());
+                }
+                mut acc := jval_clone(&items[0]);
+                mut i: u64 = 1;
+                while i < items.len() {
+                    acc = jval_add(&acc, &items[i])?;
+                    i = i.wrap_add(1);
+                }
+                out.push(acc);
+                return Ok(());
+            },
+            _ => return mk_err("add requires array".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"min") || bytes_eq(name, b"max") {
+        want_max := bytes_eq(name, b"max");
+        match input {
+            .Arr(items) => {
+                if items.len() == 0 { out.push(JVal::Null); return Ok(()); }
+                mut best: u64 = 0;
+                mut i: u64 = 1;
+                while i < items.len() {
+                    c := jval_cmp(&items[i], &items[best]);
+                    if (want_max && c > 0) || (!want_max && c < 0) { best = i; }
+                    i = i.wrap_add(1);
+                }
+                out.push(jval_clone(&items[best]));
+                return Ok(());
+            },
+            _ => return mk_err("min/max requires array".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"reverse") {
+        match input {
+            .Arr(items) => {
+                mut res := []JVal();
+                mut i := items.len();
+                while i > 0 {
+                    i = i.wrap_sub(1);
+                    res.push(jval_clone(&items[i]));
+                }
+                out.push(JVal::Arr(res));
+                return Ok(());
+            },
+            _ => return mk_err("reverse requires array".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"flatten") {
+        depth := if argc == 1 {
+            dv := eval_single_or_null(q, e.children[0], input)?;
+            match &dv { .Num(_, _, iv, _) => iv, _ => -1 }
+        } else { -1 };
+        match input {
+            .Arr(items) => {
+                mut res := []JVal();
+                flatten_arr(&items[..], depth, &mut res);
+                out.push(JVal::Arr(res));
+                return Ok(());
+            },
+            _ => return mk_err("flatten requires array".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"sort") || bytes_eq(name, b"unique") || bytes_eq(name, b"sort_by") || bytes_eq(name, b"unique_by") || bytes_eq(name, b"group_by") {
+        match input {
+            .Arr(items) => {
+                has_key := (bytes_eq(name, b"sort_by") || bytes_eq(name, b"unique_by") || bytes_eq(name, b"group_by")) && argc == 1;
+                mut keys := []JVal();
+                mut idx := []u64();
+                for i in 0..items.len() {
+                    idx.push(i);
+                    if has_key {
+                        mut ks := []JVal();
+                        eval_expr(q, e.children[0], &items[i], &mut ks)?;
+                        keys.push(JVal::Arr(ks));
+                    } else {
+                        keys.push(jval_clone(&items[i]));
+                    }
+                }
+                sort_jval_indices(&keys[..], &mut idx[..]);
+                if bytes_eq(name, b"group_by") {
+                    mut groups := []JVal();
+                    mut i: u64 = 0;
+                    while i < idx.len() {
+                        mut g := []JVal();
+                        g.push(jval_clone(&items[idx[i]]));
+                        mut j := i.wrap_add(1);
+                        while j < idx.len() && jval_cmp(&keys[idx[i]], &keys[idx[j]]) == 0 {
+                            g.push(jval_clone(&items[idx[j]]));
+                            j = j.wrap_add(1);
+                        }
+                        groups.push(JVal::Arr(g));
+                        i = j;
+                    }
+                    out.push(JVal::Arr(groups));
+                    return Ok(());
+                }
+                dedup := bytes_eq(name, b"unique") || bytes_eq(name, b"unique_by");
+                mut res := []JVal();
+                mut i: u64 = 0;
+                while i < idx.len() {
+                    if !dedup || i == 0 || jval_cmp(&keys[idx[i]], &keys[idx[i.wrap_sub(1)]]) != 0 {
+                        res.push(jval_clone(&items[idx[i]]));
+                    }
+                    i = i.wrap_add(1);
+                }
+                out.push(JVal::Arr(res));
+                return Ok(());
+            },
+            _ => return mk_err("sort/unique/group_by requires array".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"to_entries") {
+        match input {
+            .Obj(ms) => {
+                mut res := []JVal();
+                for m in &ms[..] {
+                    mut em := []JMember();
+                    em.push(JMember { key: "key".to_string(), val: JVal::Str(m.key.clone()) });
+                    em.push(JMember { key: "value".to_string(), val: jval_clone(&m.val) });
+                    res.push(JVal::Obj(em));
+                }
+                out.push(JVal::Arr(res));
+                return Ok(());
+            },
+            _ => return mk_err("to_entries requires object".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"from_entries") {
+        match input {
+            .Arr(items) => {
+                mut ms := []JMember();
+                for it in &items[..] {
+                    match it {
+                        .Obj(om) => {
+                            mut ki := obj_get(om, b"key");
+                            if ki >= om.len() { ki = obj_get(om, b"name"); }
+                            if ki >= om.len() { ki = obj_get(om, b"k"); }
+                            if ki >= om.len() { return mk_err("from_entries element missing key".to_string(), 0); }
+                            kstr := jval_tostring(&om[ki].val);
+                            mut vi := obj_get(om, b"value");
+                            if vi >= om.len() { vi = obj_get(om, b"v"); }
+                            vval := if vi < om.len() { jval_clone(&om[vi].val) } else { JVal::Null };
+                            obj_set(&mut ms, kstr, vval);
+                        },
+                        _ => return mk_err("from_entries requires array of objects".to_string(), 0)
+                    }
+                }
+                out.push(JVal::Obj(ms));
+                return Ok(());
+            },
+            _ => return mk_err("from_entries requires array".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"with_entries") && argc == 1 {
+        match input {
+            .Obj(ms) => {
+                mut res := []JMember();
+                for m in &ms[..] {
+                    mut em := []JMember();
+                    em.push(JMember { key: "key".to_string(), val: JVal::Str(m.key.clone()) });
+                    em.push(JMember { key: "value".to_string(), val: jval_clone(&m.val) });
+                    entry_val := JVal::Obj(em);
+                    mut mapped := []JVal();
+                    eval_expr(q, e.children[0], &entry_val, &mut mapped)?;
+                    for mv in &mapped[..] {
+                        match mv {
+                            .Obj(om) => {
+                                mut ki := obj_get(om, b"key");
+                                if ki >= om.len() { ki = obj_get(om, b"name"); }
+                                if ki < om.len() {
+                                    vi := obj_get(om, b"value");
+                                    vv := if vi < om.len() { jval_clone(&om[vi].val) } else { JVal::Null };
+                                    obj_set(&mut res, jval_tostring(&om[ki].val), vv);
+                                }
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+                out.push(JVal::Obj(res));
+                return Ok(());
+            },
+            _ => return mk_err("with_entries requires object".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"any") || bytes_eq(name, b"all") {
+        is_all := bytes_eq(name, b"all");
+        match input {
+            .Arr(items) => {
+                mut res := is_all;
+                for it in &items[..] {
+                    mut ok := false;
+                    if argc == 1 {
+                        mut cv := []JVal();
+                        eval_expr(q, e.children[0], it, &mut cv)?;
+                        for c in &cv[..] { if jval_truthy(c) { ok = true; break; } }
+                    } else {
+                        ok = jval_truthy(it);
+                    }
+                    if is_all && !ok { res = false; break; }
+                    if !is_all && ok { res = true; break; }
+                }
+                out.push(JVal::Bool(res));
+                return Ok(());
+            },
+            _ => return mk_err("any/all requires array".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"range") && (argc == 1 || argc == 2) {
+        mut lo: i64 = 0;
+        mut hi: i64 = 0;
+        if argc == 1 {
+            hv := eval_single_or_null(q, e.children[0], input)?;
+            match &hv { .Num(_, _, iv, _) => { hi = iv; }, _ => {} }
+        } else {
+            lv := eval_single_or_null(q, e.children[0], input)?;
+            hv := eval_single_or_null(q, e.children[1], input)?;
+            match &lv { .Num(_, _, iv, _) => { lo = iv; }, _ => {} }
+            match &hv { .Num(_, _, iv, _) => { hi = iv; }, _ => {} }
+        }
+        mut i := lo;
+        while i < hi {
+            out.push(jval_int(i));
+            i += 1;
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"limit") && argc == 2 {
+        nv := eval_single_or_null(q, e.children[0], input)?;
+        lim := match &nv { .Num(_, _, iv, _) => if iv < 0 { 0u64 } else { iv.u64() }, _ => 0u64 };
+        mut tmp := []JVal();
+        eval_expr(q, e.children[1], input, &mut tmp)?;
+        take := if lim < tmp.len() { lim } else { tmp.len() };
+        mut i: u64 = 0;
+        while i < take {
+            out.push(jval_clone(&tmp[i]));
+            i = i.wrap_add(1);
+        }
+        return Ok(());
+    }
+    if bytes_eq(name, b"del") && argc == 1 {
+        pe := &q.nodes[e.children[0]];
+        if pe.kind == EX_FIELD && pe.a != NONE_EXPR && q.nodes[pe.a].kind == EX_IDENTITY {
+            match input {
+                .Obj(ms) => {
+                    mut res := []JMember();
+                    for m in &ms[..] {
+                        if !bytes_eq(m.key.bytes(), pe.sval.bytes()) {
+                            res.push(JMember { key: m.key.clone(), val: jval_clone(&m.val) });
+                        }
+                    }
+                    out.push(JVal::Obj(res));
+                    return Ok(());
+                },
+                _ => { out.push(jval_clone(input)); return Ok(()); }
+            }
+        }
+        out.push(jval_clone(input));
+        return Ok(());
+    }
+    if bytes_eq(name, b"numbers") { match input { .Num(_, _, _, _) => out.push(jval_clone(input)), _ => {} }; return Ok(()); }
+    if bytes_eq(name, b"strings") { match input { .Str(_) => out.push(jval_clone(input)), _ => {} }; return Ok(()); }
+    if bytes_eq(name, b"booleans") { match input { .Bool(_) => out.push(jval_clone(input)), _ => {} }; return Ok(()); }
+    if bytes_eq(name, b"nulls") { match input { .Null => out.push(JVal::Null), _ => {} }; return Ok(()); }
+    if bytes_eq(name, b"arrays") { match input { .Arr(_) => out.push(jval_clone(input)), _ => {} }; return Ok(()); }
+    if bytes_eq(name, b"objects") { match input { .Obj(_) => out.push(jval_clone(input)), _ => {} }; return Ok(()); }
+    if bytes_eq(name, b"iterables") {
+        match input { .Arr(_) => out.push(jval_clone(input)), .Obj(_) => out.push(jval_clone(input)), _ => {} }
+        return Ok(());
+    }
+    if bytes_eq(name, b"scalars") {
+        match input { .Arr(_) => {}, .Obj(_) => {}, _ => out.push(jval_clone(input)) }
+        return Ok(());
+    }
+    if bytes_eq(name, b"abs") || bytes_eq(name, b"fabs") {
+        match input {
+            .Num(_, fv, iv, is_i) => {
+                if is_i { out.push(jval_int(if iv < 0 { 0 - iv } else { iv })); }
+                else { out.push(jval_float(if fv < 0.0 { 0.0 - fv } else { fv })); }
+                return Ok(());
+            },
+            _ => return mk_err("abs requires number".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"floor") {
+        match input {
+            .Num(_, fv, iv, is_i) => {
+                if is_i { out.push(jval_int(iv)); }
+                else {
+                    t := fv.i64();
+                    fl := if t.f64() > fv { t - 1 } else { t };
+                    out.push(jval_int(fl));
+                }
+                return Ok(());
+            },
+            _ => return mk_err("floor requires number".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"ceil") {
+        match input {
+            .Num(_, fv, iv, is_i) => {
+                if is_i { out.push(jval_int(iv)); }
+                else {
+                    t := fv.i64();
+                    cl := if t.f64() < fv { t + 1 } else { t };
+                    out.push(jval_int(cl));
+                }
+                return Ok(());
+            },
+            _ => return mk_err("ceil requires number".to_string(), 0)
+        }
+    }
+    if bytes_eq(name, b"error") {
+        if argc == 1 {
+            mv := eval_single_or_null(q, e.children[0], input)?;
+            return mk_err(jval_tostring(&mv), 0);
+        }
+        return mk_err(jval_tostring(input), 0);
+    }
+    mk_err(f"unknown function '{e.sval}'/{argc}", 0)
+}
+
+fn eval_expr(q: &Query, id: u64, input: &JVal, out: &mut []JVal) -> Error!() {
+    e := &q.nodes[id];
+    k := e.kind;
+    if k == EX_IDENTITY {
+        out.push(jval_clone(input));
+        return Ok(());
+    }
+    if k == EX_RECURSE {
+        push_recurse(input, out);
+        return Ok(());
+    }
+    if k == EX_NULL {
+        out.push(JVal::Null);
+        return Ok(());
+    }
+    if k == EX_BOOL {
+        out.push(JVal::Bool(e.flag));
+        return Ok(());
+    }
+    if k == EX_INT {
+        out.push(JVal::Num(e.sval.clone(), e.fval, e.ival, true));
+        return Ok(());
+    }
+    if k == EX_FLOAT {
+        out.push(JVal::Num(e.sval.clone(), e.fval, e.ival, false));
+        return Ok(());
+    }
+    if k == EX_STR {
+        out.push(JVal::Str(e.sval.clone()));
+        return Ok(());
+    }
+    if k == EX_PIPE {
+        mut mid := []JVal();
+        eval_expr(q, e.a, input, &mut mid)?;
+        for v in &mid[..] {
+            eval_expr(q, e.b, v, out)?;
+        }
+        return Ok(());
+    }
+    if k == EX_COMMA {
+        eval_expr(q, e.a, input, out)?;
+        eval_expr(q, e.b, input, out)?;
+        return Ok(());
+    }
+    if k == EX_FIELD {
+        mut bases := []JVal();
+        eval_expr(q, e.a, input, &mut bases)?;
+        for bv in &bases[..] {
+            match bv {
+                .Obj(ms) => {
+                    idx := obj_get(ms, e.sval.bytes());
+                    if idx < ms.len() { out.push(jval_clone(&ms[idx].val)); }
+                    else { out.push(JVal::Null); }
+                },
+                .Null => out.push(JVal::Null),
+                _ => {
+                    if !e.flag {
+                        return mk_err(f"cannot index non-object with '.{e.sval}'", 0);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    if k == EX_ITER {
+        mut bases := []JVal();
+        eval_expr(q, e.a, input, &mut bases)?;
+        for bv in &bases[..] {
+            match bv {
+                .Arr(items) => {
+                    for it in &items[..] { out.push(jval_clone(it)); }
+                },
+                .Obj(ms) => {
+                    for m in &ms[..] { out.push(jval_clone(&m.val)); }
+                },
+                _ => {
+                    if !e.flag {
+                        return mk_err("cannot iterate over scalar".to_string(), 0);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    if k == EX_INDEX {
+        mut bases := []JVal();
+        eval_expr(q, e.a, input, &mut bases)?;
+        mut idxs := []JVal();
+        eval_expr(q, e.b, input, &mut idxs)?;
+        for bv in &bases[..] {
+            for iv in &idxs[..] {
+                match bv {
+                    .Arr(items) => {
+                        match iv {
+                            .Num(_, _, n, _) => {
+                                len_i := items.len().i64();
+                                pos := if n < 0 { len_i + n } else { n };
+                                if pos >= 0 && pos < len_i { out.push(jval_clone(&items[pos.u64()])); }
+                                else { out.push(JVal::Null); }
+                            },
+                            _ => {
+                                if !e.flag { return mk_err("cannot index array with non-number".to_string(), 0); }
+                            }
+                        }
+                    },
+                    .Obj(ms) => {
+                        match iv {
+                            .Str(key) => {
+                                idx := obj_get(ms, key.bytes());
+                                if idx < ms.len() { out.push(jval_clone(&ms[idx].val)); }
+                                else { out.push(JVal::Null); }
+                            },
+                            _ => {
+                                if !e.flag { return mk_err("cannot index object with non-string".to_string(), 0); }
+                            }
+                        }
+                    },
+                    .Null => out.push(JVal::Null),
+                    _ => {
+                        if !e.flag { return mk_err("cannot index scalar".to_string(), 0); }
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    if k == EX_SLICE {
+        mut bases := []JVal();
+        eval_expr(q, e.a, input, &mut bases)?;
+        lo_v := if e.b != NONE_EXPR { eval_single_or_null(q, e.b, input)? } else { JVal::Null };
+        hi_v := if e.c != NONE_EXPR { eval_single_or_null(q, e.c, input)? } else { JVal::Null };
+        for bv in &bases[..] {
+            match bv {
+                .Arr(items) => {
+                    len_i := items.len().i64();
+                    mut lo: i64 = match &lo_v { .Num(_, _, n, _) => if n < 0 { len_i + n } else { n }, _ => 0 };
+                    mut hi: i64 = match &hi_v { .Num(_, _, n, _) => if n < 0 { len_i + n } else { n }, _ => len_i };
+                    if lo < 0 { lo = 0; }
+                    if hi > len_i { hi = len_i; }
+                    mut res := []JVal();
+                    mut i := lo;
+                    while i < hi {
+                        res.push(jval_clone(&items[i.u64()]));
+                        i += 1;
+                    }
+                    out.push(JVal::Arr(res));
+                },
+                .Str(s) => {
+                    sb := s.bytes();
+                    len_i := sb.len().i64();
+                    mut lo: i64 = match &lo_v { .Num(_, _, n, _) => if n < 0 { len_i + n } else { n }, _ => 0 };
+                    mut hi: i64 = match &hi_v { .Num(_, _, n, _) => if n < 0 { len_i + n } else { n }, _ => len_i };
+                    if lo < 0 { lo = 0; }
+                    if hi > len_i { hi = len_i; }
+                    if lo >= hi {
+                        out.push(JVal::Str("".to_string()));
+                    } else {
+                        out.push(JVal::Str(bytes_to_str(&sb[lo.u64()..hi.u64()])));
+                    }
+                },
+                .Null => out.push(JVal::Null),
+                _ => { if !e.flag { return mk_err("cannot slice scalar".to_string(), 0); } }
+            }
+        }
+        return Ok(());
+    }
+    if k == EX_ARR {
+        mut items := []JVal();
+        if e.a != NONE_EXPR {
+            eval_expr(q, e.a, input, &mut items)?;
+        }
+        out.push(JVal::Arr(items));
+        return Ok(());
+    }
+    if k == EX_OBJ {
+        mut ms := []JMember();
+        for ent in &e.entries[..] {
+            kstr := if ent.key_static {
+                ent.key_str.clone()
+            } else {
+                kv := eval_single_or_null(q, ent.key_expr, input)?;
+                jval_tostring(&kv)
+            };
+            vv := eval_single_or_null(q, ent.val_expr, input)?;
+            obj_set(&mut ms, kstr, vv);
+        }
+        out.push(JVal::Obj(ms));
+        return Ok(());
+    }
+    if k == EX_UNOP {
+        mut vs := []JVal();
+        eval_expr(q, e.a, input, &mut vs)?;
+        for v in &vs[..] {
+            if e.sub == 0 {
+                match v {
+                    .Num(_, fv, iv, is_i) => {
+                        if is_i { out.push(jval_int(0 - iv)); }
+                        else { out.push(jval_float(0.0 - fv)); }
+                    },
+                    _ => return mk_err("cannot negate non-number".to_string(), 0)
+                }
+            } else {
+                out.push(JVal::Bool(!jval_truthy(v)));
+            }
+        }
+        return Ok(());
+    }
+    if k == EX_ALT {
+        mut ls := []JVal();
+        eval_expr(q, e.a, input, &mut ls)?;
+        mut any_truthy := false;
+        for v in &ls[..] {
+            if jval_truthy(v) {
+                any_truthy = true;
+                out.push(jval_clone(v));
+            }
+        }
+        if !any_truthy {
+            eval_expr(q, e.b, input, out)?;
+        }
+        return Ok(());
+    }
+    if k == EX_BINOP {
+        if e.sub == OP_AND {
+            mut ls := []JVal();
+            eval_expr(q, e.a, input, &mut ls)?;
+            for lv in &ls[..] {
+                if !jval_truthy(lv) {
+                    out.push(JVal::Bool(false));
+                } else {
+                    mut rs := []JVal();
+                    eval_expr(q, e.b, input, &mut rs)?;
+                    for rv in &rs[..] { out.push(JVal::Bool(jval_truthy(rv))); }
+                }
+            }
+            return Ok(());
+        }
+        if e.sub == OP_OR {
+            mut ls := []JVal();
+            eval_expr(q, e.a, input, &mut ls)?;
+            for lv in &ls[..] {
+                if jval_truthy(lv) {
+                    out.push(JVal::Bool(true));
+                } else {
+                    mut rs := []JVal();
+                    eval_expr(q, e.b, input, &mut rs)?;
+                    for rv in &rs[..] { out.push(JVal::Bool(jval_truthy(rv))); }
+                }
+            }
+            return Ok(());
+        }
+        mut ls := []JVal();
+        eval_expr(q, e.a, input, &mut ls)?;
+        mut rs := []JVal();
+        eval_expr(q, e.b, input, &mut rs)?;
+        for lv in &ls[..] {
+            for rv in &rs[..] {
+                if e.sub == OP_EQ { out.push(JVal::Bool(jval_cmp(lv, rv) == 0)); }
+                else if e.sub == OP_NE { out.push(JVal::Bool(jval_cmp(lv, rv) != 0)); }
+                else if e.sub == OP_LT { out.push(JVal::Bool(jval_cmp(lv, rv) < 0)); }
+                else if e.sub == OP_LE { out.push(JVal::Bool(jval_cmp(lv, rv) <= 0)); }
+                else if e.sub == OP_GT { out.push(JVal::Bool(jval_cmp(lv, rv) > 0)); }
+                else if e.sub == OP_GE { out.push(JVal::Bool(jval_cmp(lv, rv) >= 0)); }
+                else if e.sub == OP_ADD { out.push(jval_add(lv, rv)?); }
+                else if e.sub == OP_SUB { out.push(jval_sub(lv, rv)?); }
+                else if e.sub == OP_MUL { out.push(jval_mul(lv, rv)?); }
+                else if e.sub == OP_DIV { out.push(jval_div(lv, rv)?); }
+                else if e.sub == OP_MOD { out.push(jval_mod(lv, rv)?); }
+            }
+        }
+        return Ok(());
+    }
+    if k == EX_IF {
+        mut cs := []JVal();
+        eval_expr(q, e.a, input, &mut cs)?;
+        for cv in &cs[..] {
+            if jval_truthy(cv) {
+                eval_expr(q, e.b, input, out)?;
+            } else {
+                eval_expr(q, e.c, input, out)?;
+            }
+        }
+        return Ok(());
+    }
+    if k == EX_TRY {
+        mut tmp := []JVal();
+        match eval_expr(q, e.a, input, &mut tmp) {
+            Ok(_) => {
+                for v in &tmp[..] { out.push(jval_clone(v)); }
+            },
+            Err(err) => {
+                if e.b != NONE_EXPR {
+                    ev := JVal::Str(err.message);
+                    eval_expr(q, e.b, &ev, out)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    if k == EX_INTERP {
+        mut buf := []u8();
+        for pid in &e.children[..] {
+            pv := eval_single_or_null(q, pid.*, input)?;
+            ts := jval_tostring(&pv);
+            buf.append(ts.bytes());
+        }
+        out.push(JVal::Str(bytes_to_str(&buf[..])));
+        return Ok(());
+    }
+    if k == EX_CALL {
+        return eval_call(q, e, input, out);
+    }
+    Ok(())
+}
+
+// ================================================================================================
+// 7. Fast AVX2 Single-Pass Depth-1 Projection-Pushdown Engine (`RecordPlan`)
+// ================================================================================================
+
+// Value kinds captured by fast depth-1 scanner
+const VK_MISSING: u8 = 0;
+const VK_STR: u8 = 1;
+const VK_NUM: u8 = 2;
+const VK_TRUE: u8 = 3;
+const VK_FALSE: u8 = 4;
+const VK_NULL: u8 = 5;
+const VK_CONTAINER: u8 = 6;
+
+fn eval_fast_pred(
+    pred: &FastPred,
+    buf: &[u8],
+    vk: u8,
+    vs: u64,
+    ve: u64,
+    had_esc: bool,
+    ival: i64,
+    is_int: bool
+) -> bool {
+    if pred.op == 0 {
+        return vk != VK_MISSING && vk != VK_NULL && vk != VK_FALSE;
+    }
+    if pred.op == 99 {
+        return vk == VK_MISSING || vk == VK_NULL || vk == VK_FALSE;
+    }
+    // Missing field acts as `null`
+    eff_k := if vk == VK_MISSING { VK_NULL } else { vk };
+    if pred.lit_kind == LIT_INT && eff_k == VK_NUM {
+        if is_int {
+            if pred.op == OP_EQ { return ival == pred.lit_int; }
+            if pred.op == OP_NE { return ival != pred.lit_int; }
+            if pred.op == OP_LT { return ival < pred.lit_int; }
+            if pred.op == OP_LE { return ival <= pred.lit_int; }
+            if pred.op == OP_GT { return ival > pred.lit_int; }
+            if pred.op == OP_GE { return ival >= pred.lit_int; }
+            return false;
+        }
+        (_, _, fv, _) := parse_number_slice(&buf[vs..ve]);
+        if pred.op == OP_EQ { return fv == pred.lit_float; }
+        if pred.op == OP_NE { return fv != pred.lit_float; }
+        if pred.op == OP_LT { return fv < pred.lit_float; }
+        if pred.op == OP_LE { return fv <= pred.lit_float; }
+        if pred.op == OP_GT { return fv > pred.lit_float; }
+        if pred.op == OP_GE { return fv >= pred.lit_float; }
+        return false;
+    }
+    if pred.lit_kind == LIT_FLOAT && eff_k == VK_NUM {
+        fv := if is_int { ival.f64() } else { parse_number_slice(&buf[vs..ve]).2 };
+        if pred.op == OP_EQ { return fv == pred.lit_float; }
+        if pred.op == OP_NE { return fv != pred.lit_float; }
+        if pred.op == OP_LT { return fv < pred.lit_float; }
+        if pred.op == OP_LE { return fv <= pred.lit_float; }
+        if pred.op == OP_GT { return fv > pred.lit_float; }
+        if pred.op == OP_GE { return fv >= pred.lit_float; }
+        return false;
+    }
+    if pred.lit_kind == LIT_STR && eff_k == VK_STR {
+        inner := &buf[vs.wrap_add(1)..ve.wrap_sub(1)];
+        cmp := if !had_esc {
+            bytes_cmp(inner, &pred.lit_str[..])
+        } else {
+            mut tmp := []u8();
+            _ := unescape_json_string(inner, &mut tmp);
+            bytes_cmp(&tmp[..], &pred.lit_str[..])
+        };
+        if pred.op == OP_EQ { return cmp == 0; }
+        if pred.op == OP_NE { return cmp != 0; }
+        if pred.op == OP_LT { return cmp < 0; }
+        if pred.op == OP_LE { return cmp <= 0; }
+        if pred.op == OP_GT { return cmp > 0; }
+        if pred.op == OP_GE { return cmp >= 0; }
+        return false;
+    }
+    if pred.lit_kind == LIT_BOOL && (eff_k == VK_TRUE || eff_k == VK_FALSE) {
+        bv := eff_k == VK_TRUE;
+        c := if bv == pred.lit_bool { 0 } else if !bv && pred.lit_bool { -1 } else { 1 };
+        if pred.op == OP_EQ { return c == 0; }
+        if pred.op == OP_NE { return c != 0; }
+        if pred.op == OP_LT { return c < 0; }
+        if pred.op == OP_LE { return c <= 0; }
+        if pred.op == OP_GT { return c > 0; }
+        if pred.op == OP_GE { return c >= 0; }
+        return false;
+    }
+    if pred.lit_kind == LIT_NULL && eff_k == VK_NULL {
+        return pred.op == OP_EQ || pred.op == OP_LE || pred.op == OP_GE;
+    }
+    // Cross-type rank ordering (matches jq: null < false < true < num < str < arr < obj)
+    ra := if eff_k == VK_NULL { 0u64 }
+        else if eff_k == VK_FALSE { 1u64 }
+        else if eff_k == VK_TRUE { 2u64 }
+        else if eff_k == VK_NUM { 3u64 }
+        else if eff_k == VK_STR { 4u64 }
+        else { if buf[vs] == 91 { 5u64 } else { 6u64 } };
+    rb := if pred.lit_kind == LIT_NULL { 0u64 }
+        else if pred.lit_kind == LIT_BOOL { if pred.lit_bool { 2u64 } else { 1u64 } }
+        else if pred.lit_kind == LIT_INT || pred.lit_kind == LIT_FLOAT { 3u64 }
+        else { 4u64 };
+    if pred.op == OP_EQ { return false; }
+    if pred.op == OP_NE { return true; }
+    if pred.op == OP_LT || pred.op == OP_LE { return ra < rb; }
+    ra > rb
+}
+
+fn emit_raw_span_value(
+    buf: &[u8],
+    vk: u8,
+    vs: u64,
+    ve: u64,
+    had_esc: bool,
+    opts: FormatOptions,
+    depth: u64,
+    out: &mut []u8
+) {
+    if vk == VK_MISSING || vk == VK_NULL {
+        out.append(b"null");
+        return;
+    }
+    if vk == VK_NUM || vk == VK_TRUE || vk == VK_FALSE {
+        out.append(&buf[vs..ve]);
+        return;
+    }
+    if vk == VK_STR {
+        if !opts.ascii_output {
+            out.append(&buf[vs..ve]);
+            return;
+        }
+        mut tmp := []u8();
+        inner := &buf[vs.wrap_add(1)..ve.wrap_sub(1)];
+        if had_esc {
+            _ := unescape_json_string(inner, &mut tmp);
+            append_json_string(out, &tmp[..], true);
+        } else {
+            append_json_string(out, inner, true);
+        }
+        return;
+    }
+    // Container: raw slice if compact & !sort_keys & !ascii_output, else parse & format
+    if opts.compact && !opts.sort_keys && !opts.ascii_output {
+        // Parse & format to guarantee exact compact spacing if input had whitespace
+        match parse_jval(buf, vs, 0) {
+            Ok((jv, _)) => format_jval(&jv, opts, depth, out),
+            Err(_) => out.append(&buf[vs..ve])
+        }
+    } else {
+        match parse_jval(buf, vs, 0) {
+            Ok((jv, _)) => format_jval(&jv, opts, depth, out),
+            Err(_) => out.append(&buf[vs..ve])
+        }
+    }
+}
+
+fn match_field_slot(fields: &[FieldSpec], key: &[u8]) -> u64 {
+    kl := key.len();
+    if kl == 0 { return 255; }
+    b0 := key[0];
+    bl := key[kl.wrap_sub(1)];
+    mut i: u64 = 0;
+    while i < fields.len() {
+        f := &fields[i];
+        if f.name.len() == kl && f.b0 == b0 && f.blast == bl {
+            mut eq := true;
+            mut k: u64 = 1;
+            while k.wrap_add(1) < kl {
+                if f.name[k] != key[k] { eq = false; break; }
+                k = k.wrap_add(1);
+            }
+            if eq { return i; }
+        }
+        i = i.wrap_add(1);
+    }
+    255
+}
+
+// Fast single-pass depth-1 object evaluator over `buf[rec_s..limit]`.
+// Returns `(next_pos, emitted_any, last_truthy)`. Returns `next_pos == 0` if record is not a simple
+// JSON object (caller should fall back to general parser/evaluator).
+struct FastScratch {
+    vk: [16]u8,
+    vs: [16]u64,
+    ve: [16]u64,
+    vesc: [16]bool,
+    vival: [16]i64,
+    visint: [16]bool
+}
+
+fn new_fast_scratch() -> FastScratch {
+    FastScratch {
+        vk: [0; 16],
+        vs: [0; 16],
+        ve: [0; 16],
+        vesc: [false; 16],
+        vival: [0; 16],
+        visint: [false; 16]
+    }
+}
+
+struct PreparedOut {
+    order: []u64,
+    prefixes: [][]u8,
+    suffix: []u8
+}
+
+fn prepare_out(plan: &RecordPlan, opts: FormatOptions) -> PreparedOut {
+    order := build_obj_order(plan, opts.sort_keys);
+    mut prefixes := [][]u8();
+    mut suffix := []u8();
+    ns := plan.out_specs.len();
+    if plan.mode == PLAN_OBJECT && ns > 0 {
+        mut i: u64 = 0;
+        while i < ns {
+            mut pref := []u8();
+            sp := &plan.out_specs[order[i]];
+            if opts.compact {
+                if i == 0 { pref.push(123u8); } else { pref.push(44u8); }
+                append_json_string(&mut pref, &sp.out_key[..], opts.ascii_output);
+                pref.push(58u8);
+            } else {
+                if i == 0 { pref.append(b"{\n"); } else { pref.append(b",\n"); }
+                append_indent(&mut pref, 1, opts.indent);
+                append_json_string(&mut pref, &sp.out_key[..], opts.ascii_output);
+                pref.append(b": ");
+            }
+            prefixes.push(pref);
+            i = i.wrap_add(1);
+        }
+        if !opts.compact { suffix.push(10u8); }
+        suffix.push(125u8);
+        if opts.raw_output0 { suffix.push(0u8); }
+        else if !opts.join_output { suffix.push(10u8); }
+    } else if plan.mode == PLAN_ARRAY && ns > 0 {
+        mut i: u64 = 0;
+        while i < ns {
+            mut pref := []u8();
+            if opts.compact {
+                if i == 0 { pref.push(91u8); } else { pref.push(44u8); }
+            } else {
+                if i == 0 { pref.append(b"[\n"); } else { pref.append(b",\n"); }
+                append_indent(&mut pref, 1, opts.indent);
+            }
+            prefixes.push(pref);
+            i = i.wrap_add(1);
+        }
+        if !opts.compact { suffix.push(10u8); }
+        suffix.push(93u8);
+        if opts.raw_output0 { suffix.push(0u8); }
+        else if !opts.join_output { suffix.push(10u8); }
+    }
+    PreparedOut { order, prefixes, suffix }
+}
+
+fn eval_record_fast(
+    plan: &RecordPlan,
+    buf: &[u8],
+    rec_s: u64,
+    limit: u64,
+    opts: FormatOptions,
+    prep: &PreparedOut,
+    sc: &mut FastScratch,
+    out: &mut []u8
+) -> (u64, bool, bool) {
+    mut p := skip_ws(buf, rec_s);
+    if p >= limit || buf[p] != 123 {
+        return (0, false, false);
+    }
+    obj_start := p;
+    p = p.wrap_add(1);
+
+    nfields := plan.fields.len();
+    mut fi: u64 = 0;
+    while fi < nfields {
+        sc.vk[fi] = 0;
+        fi = fi.wrap_add(1);
+    }
+
+    // Fast path: if `nfields == 0` (e.g. `.[]` identity), just skip container
+    if nfields == 0 {
+        end_p := skip_json_container(buf, obj_start);
+        if end_p == 0 || end_p > limit { return (0, false, false); }
+        if opts.compact && !opts.sort_keys && !opts.ascii_output {
+            // Check if input is already compact? Just re-format cleanly via parse_jval
+            match parse_jval(buf, obj_start, 0) {
+                Ok((jv, _)) => {
+                    emit_top_jval(&jv, opts, out);
+                    return (end_p, true, true);
+                },
+                Err(_) => return (0, false, false)
+            }
+        }
+        match parse_jval(buf, obj_start, 0) {
+            Ok((jv, _)) => {
+                emit_top_jval(&jv, opts, out);
+                return (end_p, true, true);
+            },
+            Err(_) => return (0, false, false)
+        }
+    }
+
+    // Scan depth-1 key-value pairs
+    mut obj_end: u64 = 0;
+    loop {
+        if p < limit && buf[p] <= 32 { while p < limit && is_ws(buf[p]) { p = p.wrap_add(1); } }
+        if p >= limit { return (0, false, false); }
+        if buf[p] == 125 {
+            obj_end = p.wrap_add(1);
+            break;
+        }
+        if buf[p] != 34 { return (0, false, false); }
+
+        // Parse key string (fast byte scan; keys are almost always short unescaped ASCII)
+        ks := p.wrap_add(1);
+        mut kp := ks;
+        mut k_esc := false;
+        while kp < limit {
+            kc := buf[kp];
+            if kc == 34 { break; }
+            if kc == 92 {
+                k_esc = true;
+                kp = kp.wrap_add(2);
+                continue;
+            }
+            kp = kp.wrap_add(1);
+        }
+        if kp >= limit { return (0, false, false); }
+        ke := kp;
+        p = ke.wrap_add(1);
+
+        slot := if !k_esc {
+            match_field_slot(&plan.fields[..], &buf[ks..ke])
+        } else {
+            mut ktmp := []u8();
+            _ := unescape_json_string(&buf[ks..ke], &mut ktmp);
+            match_field_slot(&plan.fields[..], &ktmp[..])
+        };
+
+        if p < limit && buf[p] <= 32 { while p < limit && is_ws(buf[p]) { p = p.wrap_add(1); } }
+        if p >= limit || buf[p] != 58 { return (0, false, false); }
+        p = p.wrap_add(1);
+        if p < limit && buf[p] <= 32 { while p < limit && is_ws(buf[p]) { p = p.wrap_add(1); } }
+        if p >= limit { return (0, false, false); }
+
+        val_start := p;
+        vc := buf[p];
+        mut kind: u8 = VK_NULL;
+        mut val_end: u64 = 0;
+        mut had_esc := false;
+        mut iv: i64 = 0;
+        mut is_i := false;
+
+        if vc == 34 {
+            (se, esc) := skip_json_string(buf, p);
+            if se == 0 || se > limit { return (0, false, false); }
+            kind = VK_STR;
+            val_end = se;
+            had_esc = esc;
+        } else if (vc >= 48 && vc <= 57) || vc == 45 {
+            kind = VK_NUM;
+            if slot < MAX_FAST_FIELDS {
+                // Fast inline integer accumulator while scanning!
+                mut j := p;
+                mut neg := false;
+                if vc == 45 { neg = true; j = j.wrap_add(1); }
+                mut acc: u64 = 0;
+                mut pure_int := true;
+                ds := j;
+                while j < limit {
+                    dc := buf[j];
+                    if dc >= 48 && dc <= 57 {
+                        if acc <= 922337203685477580 {
+                            acc = acc.wrap_mul(10).wrap_add((dc - 48).u64());
+                        } else {
+                            pure_int = false;
+                        }
+                        j = j.wrap_add(1);
+                    } else if dc == 46 || dc == 101 || dc == 69 || dc == 43 || dc == 45 {
+                        pure_int = false;
+                        j = j.wrap_add(1);
+                    } else {
+                        break;
+                    }
+                }
+                if j == ds { return (0, false, false); }
+                val_end = j;
+                if pure_int && ((!neg && acc <= 9223372036854775807) || (neg && acc <= 9223372036854775808)) {
+                    is_i = true;
+                    iv = if neg {
+                        if acc == 9223372036854775808 { -9223372036854775808 } else { 0 - acc.i64() }
+                    } else {
+                        acc.i64()
+                    };
+                }
+            } else {
+                mut j := p.wrap_add(1);
+                while j < limit && is_num_char(buf[j]) { j = j.wrap_add(1); }
+                val_end = j;
+            }
+        } else if vc == 116 {
+            if p.wrap_add(4) > limit { return (0, false, false); }
+            kind = VK_TRUE;
+            val_end = p.wrap_add(4);
+        } else if vc == 102 {
+            if p.wrap_add(5) > limit { return (0, false, false); }
+            kind = VK_FALSE;
+            val_end = p.wrap_add(5);
+        } else if vc == 110 {
+            if p.wrap_add(4) > limit { return (0, false, false); }
+            kind = VK_NULL;
+            val_end = p.wrap_add(4);
+        } else if vc == 123 || vc == 91 {
+            se := skip_json_container(buf, p);
+            if se == 0 || se > limit { return (0, false, false); }
+            kind = VK_CONTAINER;
+            val_end = se;
+        } else {
+            return (0, false, false);
+        }
+
+        if slot < MAX_FAST_FIELDS {
+            sc.vk[slot] = kind;
+            sc.vs[slot] = val_start;
+            sc.ve[slot] = val_end;
+            sc.vesc[slot] = had_esc;
+            sc.vival[slot] = iv;
+            sc.visint[slot] = is_i;
+        }
+
+        p = val_end;
+        if p < limit && buf[p] <= 32 { while p < limit && is_ws(buf[p]) { p = p.wrap_add(1); } }
+        if p >= limit { return (0, false, false); }
+        if buf[p] == 44 {
+            p = p.wrap_add(1);
+            continue;
+        }
+        if buf[p] == 125 {
+            obj_end = p.wrap_add(1);
+            break;
+        }
+        return (0, false, false);
+    }
+
+    // Evaluate all predicates
+    mut pi: u64 = 0;
+    while pi < plan.preds.len() {
+        pr := &plan.preds[pi];
+        sl := pr.field_slot;
+        if !eval_fast_pred(pr, buf, sc.vk[sl], sc.vs[sl], sc.ve[sl], sc.vesc[sl], sc.vival[sl], sc.visint[sl]) {
+            return (obj_end, false, false);
+        }
+        pi = pi.wrap_add(1);
+    }
+
+    // Emit projected output
+    raw_mode := opts.raw_output || opts.raw_output0 || opts.join_output;
+    if plan.mode == PLAN_FIELD {
+        sl := plan.out_field_slot;
+        k := sc.vk[sl];
+        if raw_mode && k == VK_STR {
+            inner := &buf[sc.vs[sl].wrap_add(1)..sc.ve[sl].wrap_sub(1)];
+            if !sc.vesc[sl] {
+                out.append(inner);
+            } else {
+                _ := unescape_json_string(inner, out);
+            }
+        } else {
+            emit_raw_span_value(buf, k, sc.vs[sl], sc.ve[sl], sc.vesc[sl], opts, 0, out);
+        }
+        if opts.raw_output0 { out.push(0u8); }
+        else if !opts.join_output { out.push(10u8); }
+        truthy := k != VK_MISSING && k != VK_NULL && k != VK_FALSE;
+        return (obj_end, true, truthy);
+    }
+    if plan.mode == PLAN_OBJECT {
+        ns := plan.out_specs.len();
+        if ns == 0 {
+            out.append(b"{}");
+            if opts.raw_output0 { out.push(0u8); }
+            else if !opts.join_output { out.push(10u8); }
+        } else {
+            mut i: u64 = 0;
+            while i < ns {
+                out.append(&prep.prefixes[i][..]);
+                sp := &plan.out_specs[prep.order[i]];
+                if sp.is_field {
+                    sl := sp.field_slot;
+                    emit_raw_span_value(buf, sc.vk[sl], sc.vs[sl], sc.ve[sl], sc.vesc[sl], opts, 1, out);
+                } else {
+                    out.append(&sp.lit_json[..]);
+                }
+                i = i.wrap_add(1);
+            }
+            out.append(&prep.suffix[..]);
+        }
+        return (obj_end, true, true);
+    }
+    if plan.mode == PLAN_ARRAY {
+        ns := plan.out_specs.len();
+        if ns == 0 {
+            out.append(b"[]");
+            if opts.raw_output0 { out.push(0u8); }
+            else if !opts.join_output { out.push(10u8); }
+        } else {
+            mut i: u64 = 0;
+            while i < ns {
+                out.append(&prep.prefixes[i][..]);
+                sp := &plan.out_specs[i];
+                if sp.is_field {
+                    sl := sp.field_slot;
+                    emit_raw_span_value(buf, sc.vk[sl], sc.vs[sl], sc.ve[sl], sc.vesc[sl], opts, 1, out);
+                } else {
+                    out.append(&sp.lit_json[..]);
+                }
+                i = i.wrap_add(1);
+            }
+            out.append(&prep.suffix[..]);
+        }
+        return (obj_end, true, true);
+    }
+    // PLAN_IDENTITY
+    match parse_jval(buf, obj_start, 0) {
+        Ok((jv, _)) => {
+            emit_top_jval(&jv, opts, out);
+            (obj_end, true, true)
+        },
+        Err(_) => (0, false, false)
+    }
+}
+
+fn build_obj_order(plan: &RecordPlan, sort_keys: bool) -> []u64 {
+    ns := plan.out_specs.len();
+    mut order := []u64();
+    for i in 0..ns { order.push(i); }
+    if sort_keys && plan.mode == PLAN_OBJECT && ns > 1 {
+        mut gap := ns / 2;
+        while gap > 0 {
+            mut i := gap;
+            while i < ns {
+                cur := order[i];
+                mut j := i;
+                while j >= gap && bytes_cmp(&plan.out_specs[order[j.wrap_sub(gap)]].out_key[..], &plan.out_specs[cur].out_key[..]) > 0 {
+                    order[j] = order[j.wrap_sub(gap)];
+                    j = j.wrap_sub(gap);
+                }
+                order[j] = cur;
+                i = i.wrap_add(1);
+            }
+            gap = gap / 2;
+        }
+    }
+    order
+}
+
+// ================================================================================================
+// 8. Parallel Drivers (NDJSON Stripes + Exact 3-State Top-Level JSON Array Partitioning)
+// ================================================================================================
+
+struct WorkerOut {
+    out: []u8,
+    emitted: bool,
+    last_truthy: bool,
+    had_err: bool,
+    err_msg: string,
+    err_pos: u64
+}
+
+fn process_ndjson_slice(
+    q: &Query,
+    buf: &[u8],
+    opts: FormatOptions,
+    prep: &PreparedOut,
+    sc: &mut FastScratch,
+    out: &mut []u8
+) -> Error!EvalOutcome {
+    n := buf.len();
+    mut pos: u64 = 0;
+    mut emitted := false;
+    mut last_truthy := false;
+    while pos < n {
+        p := skip_ws(buf, pos);
+        if p >= n { break; }
+        if q.plan.mode != PLAN_NONE && !q.plan.unwrap_top_array && buf[p] == 123 {
+            (next_p, em, tr) := eval_record_fast(&q.plan, buf, p, n, opts, prep, sc, out);
+            if next_p != 0 {
+                if em {
+                    emitted = true;
+                    last_truthy = tr;
+                }
+                pos = next_p;
+                continue;
+            }
+        }
+        (jv, next_p) := parse_jval(buf, p, 0)?;
+        mut res := []JVal();
+        eval_expr(q, q.root, &jv, &mut res)?;
+        for rv in &res[..] {
+            emit_top_jval(rv, opts, out);
+            emitted = true;
+            last_truthy = jval_truthy(rv);
+        }
+        pos = next_p;
+    }
+    Ok(EvalOutcome { emitted_any: emitted, last_truthy })
+}
+
+fn pick_workers(fsize: u64, req: u64) -> u64 {
+    mut nw := if req > 0 { req } else {
+        c := host::cpus();
+        cap := if fsize >= 2097152 { 16u64 } else { 8u64 };
+        if c > cap { cap } else if c < 1 { 1 } else { c }
+    };
+    max_by_size := fsize / 65536;
+    if max_by_size < nw { nw = max_by_size; }
+    if nw < 1 { nw = 1; }
+    if nw > 16 { nw = 16; }
+    nw
+}
+
+fn eval_ndjson_file_parallel(
+    q: &Query,
+    fd: u64,
+    fsize: u64,
+    opts: FormatOptions,
+    write_to_fd: bool,
+    out_fd: u64,
+    out: &mut []u8
+) -> Error!EvalOutcome {
+    nw := pick_workers(fsize, opts.threads);
+    // Compute exact line-aligned split boundaries via tiny 64 KiB boundary probes
+    mut bounds := []u64();
+    bounds.push(0u64);
+    probe := [0u8; 4096];
+    mut t: u64 = 1;
+    while t < nw {
+        raw_b := (fsize / nw).wrap_mul(t);
+        prev := bounds[bounds.len().wrap_sub(1)];
+        mut b := if raw_b > prev { raw_b } else { prev };
+        // Scan forward to next `\n`
+        while b < fsize {
+            want := if fsize.wrap_sub(b) < 4096 { fsize.wrap_sub(b) } else { 4096 };
+            got := pread_linux(fd, probe.data_addr(), want, b);
+            if got == 0 { b = fsize; break; }
+            nl := find_nl(&probe[..got], 0);
+            if nl < got {
+                b = b.wrap_add(nl).wrap_add(1);
+                break;
+            }
+            b = b.wrap_add(got);
+        }
+        bounds.push(b);
+        t = t.wrap_add(1);
+    }
+    bounds.push(fsize);
+
+    prep := prepare_out(&q.plan, opts);
+
+    results := pool::run(nw, |tid: u64| -> WorkerOut {
+        s := bounds[tid];
+        e := bounds[tid.wrap_add(1)];
+        if s >= e {
+            return WorkerOut { out: []u8(), emitted: false, last_truthy: false, had_err: false, err_msg: "".to_string(), err_pos: 0 };
+        }
+        slab := alloc_anon(SLAB_BYTES.wrap_add(64));
+        mut local_out := []u8();
+        mut sc := new_fast_scratch();
+        mut emitted := false;
+        mut last_truthy := false;
+        mut off := s;
+        while off < e {
+            want := if e.wrap_sub(off) < SLAB_BYTES { e.wrap_sub(off) } else { SLAB_BYTES };
+            got := if slab != 0 { pread_linux(fd, slab, want, off) } else { 0 };
+            if got == 0 { break; }
+            mut chunk_len := got;
+            if off.wrap_add(got) < e {
+                mut bi := got;
+                mut found_nl := false;
+                while bi > 0 {
+                    bi = bi.wrap_sub(1);
+                    if byte_at_raw(slab, bi) == 10 {
+                        chunk_len = bi.wrap_add(1);
+                        found_nl = true;
+                        break;
+                    }
+                }
+                if !found_nl {
+                    // Single line > SLAB_BYTES: read into a growable Vec until `\n` or `e`
+                    mut big := []u8();
+                    big.append(slab_view(slab, got));
+                    mut p2 := off.wrap_add(got);
+                    while p2 < e {
+                        w2 := if e.wrap_sub(p2) < SLAB_BYTES { e.wrap_sub(p2) } else { SLAB_BYTES };
+                        g2 := pread_linux(fd, slab, w2, p2);
+                        if g2 == 0 { break; }
+                        sl2 := slab_view(slab, g2);
+                        nl := find_nl(sl2, 0);
+                        if nl < g2 {
+                            big.append(&sl2[..nl.wrap_add(1)]);
+                            p2 = p2.wrap_add(nl).wrap_add(1);
+                            break;
+                        }
+                        big.append(sl2);
+                        p2 = p2.wrap_add(g2);
+                    }
+                    match process_ndjson_slice(q, &big[..], opts, &prep, &mut sc, &mut local_out) {
+                        Ok(st) => {
+                            if st.emitted_any { emitted = true; last_truthy = st.last_truthy; }
+                        },
+                        Err(er) => {
+                            free_anon(slab, SLAB_BYTES.wrap_add(64));
+                            return WorkerOut { out: []u8(), emitted: false, last_truthy: false, had_err: true, err_msg: er.message, err_pos: off.wrap_add(er.pos) };
+                        }
+                    }
+                    off = p2;
+                    continue;
+                }
+            }
+            zero_raw(slab, chunk_len, 32);
+            sl := slab_view(slab, chunk_len);
+            match process_ndjson_slice(q, sl, opts, &prep, &mut sc, &mut local_out) {
+                Ok(st) => {
+                    if st.emitted_any { emitted = true; last_truthy = st.last_truthy; }
+                },
+                Err(er) => {
+                    free_anon(slab, SLAB_BYTES.wrap_add(64));
+                    return WorkerOut { out: []u8(), emitted: false, last_truthy: false, had_err: true, err_msg: er.message, err_pos: off.wrap_add(er.pos) };
+                }
+            }
+            off = off.wrap_add(chunk_len);
+        }
+        free_anon(slab, SLAB_BYTES.wrap_add(64));
+        WorkerOut { out: local_out, emitted, last_truthy, had_err: false, err_msg: "".to_string(), err_pos: 0 }
+    });
+
+    mut emitted_any := false;
+    mut last_truthy := false;
+    for r in &results[..] {
+        if r.had_err {
+            return mk_err(r.err_msg.clone(), r.err_pos);
+        }
+        if r.emitted {
+            emitted_any = true;
+            last_truthy = r.last_truthy;
+        }
+        if r.out.len() > 0 {
+            if write_to_fd {
+                write_all_fd(out_fd, &r.out[..]);
+            } else {
+                out.append(&r.out[..]);
+            }
+        }
+    }
+    Ok(EvalOutcome { emitted_any, last_truthy })
+}
+
+// Phase-1 3-state transition summary for chunk `[s, e)` of a JSON array.
+// States: 0 = outside string, 1 = inside string (normal), 2 = inside string (immediately after `\`).
+$copy struct ChunkSummary {
+    exit_st: [3]u8,
+    delta_d: [3]i64
+}
+
+fn scan_chunk_3state(buf: &[u8], s: u64, e: u64) -> ChunkSummary {
+    mut st: [3]u8 = [0, 1, 2];
+    mut dd: [3]i64 = [0, 0, 0];
+
+    vq := u8x32::splat(34u8);
+    vb := u8x32::splat(92u8);
+    vob := u8x32::splat(123u8);
+    vcb := u8x32::splat(125u8);
+    vos := u8x32::splat(91u8);
+    vcs := u8x32::splat(93u8);
+
+    mut i := s;
+    while i < e {
+        // Fast skip of 32-byte blocks containing NONE of `"`, `\`, `{`, `}`, `[`, `]`
+        if i.wrap_add(32) <= e {
+            v := u8x32::load(blk32_slice(buf, i), 0);
+            mut m := (v.eq(vq) | v.eq(vb) | v.eq(vob) | v.eq(vcb) | v.eq(vos) | v.eq(vcs)).bitmask();
+            if m == 0 {
+                // Non-backslash byte clears escaped state `2 -> 1`
+                if st[0] == 2 { st[0] = 1; }
+                if st[1] == 2 { st[1] = 1; }
+                if st[2] == 2 { st[2] = 1; }
+                i = i.wrap_add(32);
+                continue;
+            }
+            mut prev_pos := i;
+            while m != 0 {
+                tz := m.trailing_zeros().u64();
+                p := i.wrap_add(tz);
+                m = m & m.wrap_sub(1);
+                // If there was at least 1 ordinary byte before `p`, clear any pending escape
+                if p > prev_pos {
+                    if st[0] == 2 { st[0] = 1; }
+                    if st[1] == 2 { st[1] = 1; }
+                    if st[2] == 2 { st[2] = 1; }
+                }
+                c := buf[p];
+                // Advance all 3 initial-state tracks
+                mut k: u64 = 0;
+                while k < 3 {
+                    sk := st[k];
+                    if sk == 0 {
+                        if c == 34 { st[k] = 1; }
+                        else if c == 123 || c == 91 { dd[k] = dd[k] + 1; }
+                        else if c == 125 || c == 93 { dd[k] = dd[k] - 1; }
+                    } else if sk == 1 {
+                        if c == 34 { st[k] = 0; }
+                        else if c == 92 { st[k] = 2; }
+                    } else {
+                        st[k] = 1;
+                    }
+                    k = k.wrap_add(1);
+                }
+                prev_pos = p.wrap_add(1);
+            }
+            // Any ordinary bytes after last structural bit clear escape state
+            if prev_pos < i.wrap_add(32) {
+                if st[0] == 2 { st[0] = 1; }
+                if st[1] == 2 { st[1] = 1; }
+                if st[2] == 2 { st[2] = 1; }
+            }
+            i = i.wrap_add(32);
+        } else {
+            c := buf[i];
+            mut k: u64 = 0;
+            while k < 3 {
+                sk := st[k];
+                if sk == 0 {
+                    if c == 34 { st[k] = 1; }
+                    else if c == 123 || c == 91 { dd[k] = dd[k] + 1; }
+                    else if c == 125 || c == 93 { dd[k] = dd[k] - 1; }
+                } else if sk == 1 {
+                    if c == 34 { st[k] = 0; }
+                    else if c == 92 { st[k] = 2; }
+                } else {
+                    st[k] = 1;
+                }
+                k = k.wrap_add(1);
+            }
+            i = i.wrap_add(1);
+        }
+    }
+    ChunkSummary { exit_st: st, delta_d: dd }
+}
+
+// Find first depth-1 `,` (comma outside strings at depth == 1) in `[s, e)` given exact entry `(st0, d0)`.
+// Returns offset of that `,`, or `e` if none exists in `[s, e)`.
+fn find_first_depth1_comma(buf: &[u8], s: u64, e: u64, st0: u8, d0: i64) -> u64 {
+    mut st := st0;
+    mut d := d0;
+    vq := u8x32::splat(34u8);
+    vb := u8x32::splat(92u8);
+    vob := u8x32::splat(123u8);
+    vcb := u8x32::splat(125u8);
+    vos := u8x32::splat(91u8);
+    vcs := u8x32::splat(93u8);
+    vcm := u8x32::splat(44u8);
+
+    mut i := s;
+    while i < e {
+        if i.wrap_add(32) <= e {
+            v := u8x32::load(blk32_slice(buf, i), 0);
+            mut m := (v.eq(vq) | v.eq(vb) | v.eq(vob) | v.eq(vcb) | v.eq(vos) | v.eq(vcs) | v.eq(vcm)).bitmask();
+            if m == 0 {
+                if st == 2 { st = 1; }
+                i = i.wrap_add(32);
+                continue;
+            }
+            mut prev := i;
+            while m != 0 {
+                tz := m.trailing_zeros().u64();
+                p := i.wrap_add(tz);
+                m = m & m.wrap_sub(1);
+                if p > prev && st == 2 { st = 1; }
+                c := buf[p];
+                if st == 0 {
+                    if c == 44 && d == 1 { return p; }
+                    if c == 34 { st = 1; }
+                    else if c == 123 || c == 91 { d = d + 1; }
+                    else if c == 125 || c == 93 { d = d - 1; }
+                } else if st == 1 {
+                    if c == 34 { st = 0; }
+                    else if c == 92 { st = 2; }
+                } else {
+                    st = 1;
+                }
+                prev = p.wrap_add(1);
+            }
+            if prev < i.wrap_add(32) && st == 2 { st = 1; }
+            i = i.wrap_add(32);
+        } else {
+            c := buf[i];
+            if st == 0 {
+                if c == 44 && d == 1 { return i; }
+                if c == 34 { st = 1; }
+                else if c == 123 || c == 91 { d = d + 1; }
+                else if c == 125 || c == 93 { d = d - 1; }
+            } else if st == 1 {
+                if c == 34 { st = 0; }
+                else if c == 92 { st = 2; }
+            } else {
+                st = 1;
+            }
+            i = i.wrap_add(1);
+        }
+    }
+    e
+}
+
+fn eval_array_file_parallel(
+    q: &Query,
+    fd: u64,
+    fsize: u64,
+    opts: FormatOptions,
+    write_to_fd: bool,
+    out_fd: u64,
+    out: &mut []u8
+) -> Error!EvalOutcome {
+    nw := pick_workers(fsize, opts.threads);
+    buf_sz := fsize.wrap_add(64);
+    raw := alloc_anon(buf_sz);
+    if raw == 0 {
+        // Fallback to single-threaded fs read
+        return mk_err("failed to allocate buffer".to_string(), 0);
+    }
+    zero_raw(raw, fsize, 64);
+
+    // Phase 1: parallel `pread64` + exact 3-state AVX2 summary per chunk
+    summaries := pool::run(nw, |tid: u64| -> ChunkSummary {
+        s := (fsize / nw).wrap_mul(tid);
+        e := if tid.wrap_add(1) == nw { fsize } else { (fsize / nw).wrap_mul(tid.wrap_add(1)) };
+        _ := pread_linux(fd, raw.wrap_add(s), e.wrap_sub(s), s);
+        if tid.wrap_add(1) == nw {
+            return ChunkSummary { exit_st: [0, 1, 2], delta_d: [0, 0, 0] };
+        }
+        full := slab_view(raw, fsize);
+        scan_chunk_3state(full, s, e)
+    });
+
+    // Combine exact entry `(state, depth)` for every chunk `0..nw-1`
+    mut enter_st := []u8();
+    mut enter_d := []i64();
+    mut cur_st: u8 = 0;
+    mut cur_d: i64 = 0;
+    for tid in 0..nw {
+        enter_st.push(cur_st);
+        enter_d.push(cur_d);
+        sm := summaries[tid];
+        cur_d = cur_d + sm.delta_d[cur_st.u64()];
+        cur_st = sm.exit_st[cur_st.u64()];
+    }
+
+    prep := prepare_out(&q.plan, opts);
+
+    // Phase 2: every worker owns elements whose preceding depth-1 comma is in `[s, e)` (plus E_0 for tid == 0)
+    results := pool::run(nw, |tid: u64| -> WorkerOut {
+        full := slab_view(raw, fsize);
+        s := (fsize / nw).wrap_mul(tid);
+        e := if tid.wrap_add(1) == nw { fsize } else { (fsize / nw).wrap_mul(tid.wrap_add(1)) };
+        mut local_out := []u8();
+        mut sc := new_fast_scratch();
+        mut emitted := false;
+        mut last_truthy := false;
+
+        mut p: u64 = 0;
+        if tid == 0 {
+            p = skip_ws(full, 0);
+            if p >= fsize || full[p] != 91 {
+                return WorkerOut { out: []u8(), emitted: false, last_truthy: false, had_err: true, err_msg: "expected '['".to_string(), err_pos: p };
+            }
+            p = skip_ws(full, p.wrap_add(1));
+            if p >= fsize || full[p] == 93 {
+                return WorkerOut { out: []u8(), emitted: false, last_truthy: false, had_err: false, err_msg: "".to_string(), err_pos: 0 };
+            }
+        } else {
+            comma := find_first_depth1_comma(full, s, e, enter_st[tid], enter_d[tid]);
+            if comma >= e {
+                return WorkerOut { out: []u8(), emitted: false, last_truthy: false, had_err: false, err_msg: "".to_string(), err_pos: 0 };
+            }
+            p = skip_ws(full, comma.wrap_add(1));
+        }
+
+        loop {
+            if p >= fsize || full[p] == 93 { break; }
+            mut next_p: u64 = 0;
+            if full[p] == 123 {
+                (np, em, tr) := eval_record_fast(&q.plan, full, p, fsize, opts, &prep, &mut sc, &mut local_out);
+                if np != 0 {
+                    if em { emitted = true; last_truthy = tr; }
+                    next_p = np;
+                }
+            }
+            if next_p == 0 {
+                // Non-object array element fallback: evaluate the post-`.[]` tail on this element
+                match parse_jval(full, p, 0) {
+                    Ok((jv, np)) => {
+                        // Wrap in single-element array and run full query, or evaluate tail
+                        mut arr_wrap := []JVal();
+                        arr_wrap.push(jv);
+                        wrapped := JVal::Arr(arr_wrap);
+                        mut res := []JVal();
+                        match eval_expr(q, q.root, &wrapped, &mut res) {
+                            Ok(_) => {
+                                for rv in &res[..] {
+                                    emit_top_jval(rv, opts, &mut local_out);
+                                    emitted = true;
+                                    last_truthy = jval_truthy(rv);
+                                }
+                                next_p = np;
+                            },
+                            Err(er) => {
+                                return WorkerOut { out: []u8(), emitted: false, last_truthy: false, had_err: true, err_msg: er.message, err_pos: p };
+                            }
+                        }
+                    },
+                    Err(er) => {
+                        return WorkerOut { out: []u8(), emitted: false, last_truthy: false, had_err: true, err_msg: er.message, err_pos: er.pos };
+                    }
+                }
+            }
+            p = skip_ws(full, next_p);
+            if p >= e || p >= fsize || full[p] != 44 {
+                break;
+            }
+            p = skip_ws(full, p.wrap_add(1));
+        }
+
+        WorkerOut { out: local_out, emitted, last_truthy, had_err: false, err_msg: "".to_string(), err_pos: 0 }
+    });
+
+    free_anon(raw, buf_sz);
+
+    mut emitted_any := false;
+    mut last_truthy := false;
+    for r in &results[..] {
+        if r.had_err {
+            return mk_err(r.err_msg.clone(), r.err_pos);
+        }
+        if r.emitted {
+            emitted_any = true;
+            last_truthy = r.last_truthy;
+        }
+        if r.out.len() > 0 {
+            if write_to_fd {
+                write_all_fd(out_fd, &r.out[..]);
+            } else {
+                out.append(&r.out[..]);
+            }
+        }
+    }
+    Ok(EvalOutcome { emitted_any, last_truthy })
+}
+
+// ================================================================================================
+// 9. Public Entry Points (`eval_bytes`, `eval_file`, `eval_fd`)
+// ================================================================================================
+
+pub fn eval_bytes(q: &Query, data: &[u8], opts: FormatOptions, out: &mut []u8) -> Error!EvalOutcome {
+    if opts.null_input {
+        mut res := []JVal();
+        eval_expr(q, q.root, &JVal::Null, &mut res)?;
+        mut emitted := false;
+        mut last_truthy := false;
+        for rv in &res[..] {
+            emit_top_jval(rv, opts, out);
+            emitted = true;
+            last_truthy = jval_truthy(rv);
+        }
+        return Ok(EvalOutcome { emitted_any: emitted, last_truthy });
+    }
+    if opts.raw_input {
+        if opts.slurp {
+            v := JVal::Str(bytes_to_str(data));
+            mut res := []JVal();
+            eval_expr(q, q.root, &v, &mut res)?;
+            mut emitted := false;
+            mut last_truthy := false;
+            for rv in &res[..] {
+                emit_top_jval(rv, opts, out);
+                emitted = true;
+                last_truthy = jval_truthy(rv);
+            }
+            return Ok(EvalOutcome { emitted_any: emitted, last_truthy });
+        }
+        mut emitted := false;
+        mut last_truthy := false;
+        mut pos: u64 = 0;
+        while pos < data.len() {
+            nl := find_nl(data, pos);
+            mut end := nl;
+            if end > pos && data[end.wrap_sub(1)] == 13 {
+                end = end.wrap_sub(1);
+            }
+            v := JVal::Str(bytes_to_str(&data[pos..end]));
+            mut res := []JVal();
+            eval_expr(q, q.root, &v, &mut res)?;
+            for rv in &res[..] {
+                emit_top_jval(rv, opts, out);
+                emitted = true;
+                last_truthy = jval_truthy(rv);
+            }
+            pos = if nl < data.len() { nl.wrap_add(1) } else { data.len() };
+        }
+        return Ok(EvalOutcome { emitted_any: emitted, last_truthy });
+    }
+    if opts.slurp {
+        mut all := []JVal();
+        mut pos: u64 = 0;
+        while pos < data.len() {
+            p := skip_ws(data, pos);
+            if p >= data.len() { break; }
+            (jv, np) := parse_jval(data, p, 0)?;
+            all.push(jv);
+            pos = np;
+        }
+        arr := JVal::Arr(all);
+        mut res := []JVal();
+        eval_expr(q, q.root, &arr, &mut res)?;
+        mut emitted := false;
+        mut last_truthy := false;
+        for rv in &res[..] {
+            emit_top_jval(rv, opts, out);
+            emitted = true;
+            last_truthy = jval_truthy(rv);
+        }
+        return Ok(EvalOutcome { emitted_any: emitted, last_truthy });
+    }
+
+    prep := prepare_out(&q.plan, opts);
+
+    mut sc := new_fast_scratch();
+    // Fast path for single-threaded in-memory top-level array with RecordPlan
+    p0 := skip_ws(data, 0);
+    if q.plan.mode != PLAN_NONE && q.plan.unwrap_top_array && p0 < data.len() && data[p0] == 91 {
+        mut p := skip_ws(data, p0.wrap_add(1));
+        mut emitted := false;
+        mut last_truthy := false;
+        while p < data.len() && data[p] != 93 {
+            mut next_p: u64 = 0;
+            if data[p] == 123 {
+                (np, em, tr) := eval_record_fast(&q.plan, data, p, data.len(), opts, &prep, &mut sc, out);
+                if np != 0 {
+                    if em { emitted = true; last_truthy = tr; }
+                    next_p = np;
+                }
+            }
+            if next_p == 0 {
+                (jv, np) := parse_jval(data, p, 0)?;
+                mut arr_wrap := []JVal();
+                arr_wrap.push(jv);
+                wrapped := JVal::Arr(arr_wrap);
+                mut res := []JVal();
+                eval_expr(q, q.root, &wrapped, &mut res)?;
+                for rv in &res[..] {
+                    emit_top_jval(rv, opts, out);
+                    emitted = true;
+                    last_truthy = jval_truthy(rv);
+                }
+                next_p = np;
+            }
+            p = skip_ws(data, next_p);
+            if p < data.len() && data[p] == 44 {
+                p = skip_ws(data, p.wrap_add(1));
+            } else {
+                break;
+            }
+        }
+        return Ok(EvalOutcome { emitted_any: emitted, last_truthy });
+    }
+
+    process_ndjson_slice(q, data, opts, &prep, &mut sc, out)
+}
+
+pub fn eval_file(
+    q: &Query,
+    path: &[u8],
+    opts: FormatOptions,
+    write_to_fd: bool,
+    out_fd: u64,
+    out: &mut []u8
+) -> Error!EvalOutcome {
+    if opts.null_input {
+        mut buf := []u8();
+        st := eval_bytes(q, b"", opts, &mut buf)?;
+        if write_to_fd { write_all_fd(out_fd, &buf[..]); } else { out.append(&buf[..]); }
+        return Ok(st);
+    }
+    if host::target() == 0 && !opts.slurp && !opts.raw_input && q.plan.mode != PLAN_NONE && opts.threads != 1 {
+        fd := host::openat(AT_FDCWD_U64, path, 0);
+        if fd <= 18446744073709547520 {
+            mut st: [6]u64 = [0; 6];
+            fst := host::fstat_into(fd, &mut st[..]);
+            if fst == 0 && st[0] == 1 && st[1] >= PARALLEL_THRESHOLD {
+                fsize := st[1];
+                head := [0u8; 64];
+                hg := pread_linux(fd, head.data_addr(), 64, 0);
+                p0 := skip_ws(&head[..hg], 0);
+                first_b := if p0 < hg { head[p0] } else { 0u8 };
+                if q.plan.unwrap_top_array && first_b == 91 {
+                    res := eval_array_file_parallel(q, fd, fsize, opts, write_to_fd, out_fd, out);
+                    _ := host::close(fd);
+                    return res;
+                }
+                if !q.plan.unwrap_top_array && first_b == 123 {
+                    res := eval_ndjson_file_parallel(q, fd, fsize, opts, write_to_fd, out_fd, out);
+                    _ := host::close(fd);
+                    return res;
+                }
+            }
+            _ := host::close(fd);
+        }
+    }
+    // General fallback (cross-platform or small file or complex query)
+    data := match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return mk_err(f"cannot read file: {bytes_to_str(path)}", 0)
+    };
+    mut local := []u8();
+    st := eval_bytes(q, &data[..], opts, &mut local)?;
+    if write_to_fd {
+        write_all_fd(out_fd, &local[..]);
+    } else {
+        out.append(&local[..]);
+    }
+    Ok(st)
+}
+
+pub fn eval_fd(
+    q: &Query,
+    fd: u64,
+    opts: FormatOptions,
+    write_to_fd: bool,
+    out_fd: u64,
+    out: &mut []u8
+) -> Error!EvalOutcome {
+    if opts.null_input {
+        mut local := []u8();
+        st := eval_bytes(q, b"", opts, &mut local)?;
+        if write_to_fd { write_all_fd(out_fd, &local[..]); } else { out.append(&local[..]); }
+        return Ok(st);
+    }
+    mut data := []u8();
+    mut tmp := [0u8; 65536];
+    loop {
+        n := host::read_into(fd, &mut tmp[..]);
+        if n == 0 || n > 18446744073709547520 {
+            break;
+        }
+        data.append(&tmp[..n]);
+    }
+    mut local := []u8();
+    st := eval_bytes(q, &data[..], opts, &mut local)?;
+    if write_to_fd {
+        write_all_fd(out_fd, &local[..]);
+    } else {
+        out.append(&local[..]);
+    }
+    Ok(st)
+}

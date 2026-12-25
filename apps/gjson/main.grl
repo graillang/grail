@@ -1,0 +1,218 @@
+// gjson: zero-libc parallel AVX2 streaming JSON query tool (`jq`-compatible).
+module main;
+use env;
+use fs;
+use host;
+use json_stream;
+
+fn write_err(s: &[u8]) {
+    json_stream::write_all_fd(2, s);
+}
+
+fn write_out(s: &[u8]) {
+    json_stream::write_all_fd(1, s);
+}
+
+fn eq_b(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    mut i: u64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i.wrap_add(1);
+    }
+    true
+}
+
+fn parse_u64_arg(s: &[u8]) -> (bool, u64) {
+    if s.len() == 0 { return (false, 0); }
+    mut v: u64 = 0;
+    mut i: u64 = 0;
+    while i < s.len() {
+        c := s[i];
+        if c < 48 || c > 57 { return (false, 0); }
+        v = v.wrap_mul(10).wrap_add((c - 48).u64());
+        i = i.wrap_add(1);
+    }
+    (true, v)
+}
+
+fn print_help() {
+    write_out(b"gjson 0.1.0 - zero-libc parallel AVX2 streaming JSON query tool (jq-compatible)\n\nUsage: gjson [options] [--] FILTER [FILE...]\n\nOptions:\n  -c, --compact-output   compact instead of pretty-printed output\n  -r, --raw-output       output raw strings, not JSON texts\n      --raw-output0      like -r, NUL-delimited\n  -j, --join-output      like -r, no newline after each output\n  -a, --ascii-output     escape non-ASCII characters\n  -S, --sort-keys        sort keys of objects on output\n  -s, --slurp            read entire input stream into a large array\n  -R, --raw-input        read each line as a string instead of JSON\n  -n, --null-input       use null as the single input value\n  -e, --exit-status      set exit status code based on output\n  -M, --monochrome-output disable color output\n  -f, --from-file FILE   read filter from FILE\n      --tab              use tabs for indentation\n      --indent N         use N spaces for indentation (0..7, default 2)\n      --threads N        worker thread count (default: auto up to 8)\n  -V, --version          print version\n  -h, --help             show this help\n");
+}
+
+fn main() {
+    args := env::args();
+    mut opts := json_stream::default_options();
+    mut filter_set := false;
+    mut filter := []u8();
+    mut files := [][]u8();
+    mut end_opts := false;
+    mut i: u64 = 1;
+
+    while i < args.len() {
+        a := args[i].bytes();
+        if !end_opts && a.len() >= 2 && a[0] == 45 {
+            if eq_b(a, b"--") {
+                end_opts = true;
+                i = i.wrap_add(1);
+                continue;
+            }
+            if eq_b(a, b"-h") || eq_b(a, b"--help") {
+                print_help();
+                return;
+            }
+            if eq_b(a, b"-V") || eq_b(a, b"--version") {
+                write_out(b"gjson 0.1.0\n");
+                return;
+            }
+            if eq_b(a, b"--compact-output") { opts.compact = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--raw-output") { opts.raw_output = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--raw-output0") { opts.raw_output0 = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--join-output") { opts.join_output = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--ascii-output") { opts.ascii_output = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--sort-keys") { opts.sort_keys = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--slurp") { opts.slurp = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--raw-input") { opts.raw_input = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--null-input") { opts.null_input = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--exit-status") { opts.exit_status = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--monochrome-output") || eq_b(a, b"--color-output") || eq_b(a, b"--unbuffered") || eq_b(a, b"--binary") {
+                i = i.wrap_add(1);
+                continue;
+            }
+            if eq_b(a, b"--tab") { opts.indent = -1; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--indent") {
+                i = i.wrap_add(1);
+                if i >= args.len() { write_err(b"gjson: --indent requires a value\n"); host::exit(2); }
+                (ok, v) := parse_u64_arg(args[i].bytes());
+                if !ok || v > 7 { write_err(b"gjson: invalid --indent value\n"); host::exit(2); }
+                opts.indent = v.i64();
+                i = i.wrap_add(1);
+                continue;
+            }
+            if eq_b(a, b"--threads") {
+                i = i.wrap_add(1);
+                if i >= args.len() { write_err(b"gjson: --threads requires a value\n"); host::exit(2); }
+                (ok, v) := parse_u64_arg(args[i].bytes());
+                if !ok { write_err(b"gjson: invalid --threads value\n"); host::exit(2); }
+                opts.threads = v;
+                i = i.wrap_add(1);
+                continue;
+            }
+            if eq_b(a, b"-f") || eq_b(a, b"--from-file") {
+                i = i.wrap_add(1);
+                if i >= args.len() { write_err(b"gjson: -f requires a filename\n"); host::exit(2); }
+                match fs::read(args[i].bytes()) {
+                    Ok(fb) => { filter = fb; filter_set = true; },
+                    Err(_) => { write_err(b"gjson: cannot read filter file\n"); host::exit(2); }
+                }
+                i = i.wrap_add(1);
+                continue;
+            }
+            // Bundled short flags like `-rc`, `-rS`, `-cM`
+            if a[1] != 45 {
+                mut k: u64 = 1;
+                while k < a.len() {
+                    ch := a[k];
+                    if ch == 99 { opts.compact = true; }
+                    else if ch == 114 { opts.raw_output = true; }
+                    else if ch == 106 { opts.join_output = true; }
+                    else if ch == 97 { opts.ascii_output = true; }
+                    else if ch == 83 { opts.sort_keys = true; }
+                    else if ch == 115 { opts.slurp = true; }
+                    else if ch == 82 { opts.raw_input = true; }
+                    else if ch == 110 { opts.null_input = true; }
+                    else if ch == 101 { opts.exit_status = true; }
+                    else if ch == 77 || ch == 67 || ch == 98 { }
+                    else if ch == 104 { print_help(); return; }
+                    else if ch == 86 { write_out(b"gjson 0.1.0\n"); return; }
+                    else {
+                        write_err(b"gjson: unknown option\n");
+                        host::exit(2);
+                    }
+                    k = k.wrap_add(1);
+                }
+                i = i.wrap_add(1);
+                continue;
+            }
+            write_err(b"gjson: unknown option\n");
+            host::exit(2);
+        }
+        if !filter_set {
+            filter = a.to_vec();
+            filter_set = true;
+        } else {
+            files.push(a.to_vec());
+        }
+        i = i.wrap_add(1);
+    }
+
+    if !filter_set {
+        filter = b".".to_vec();
+    }
+
+    q := match json_stream::compile(&filter[..]) {
+        Ok(cq) => cq,
+        Err(e) => {
+            msg := f"gjson: filter error: {e.message}\n";
+            write_err(msg.bytes());
+            host::exit(3);
+            return;
+        }
+    };
+
+    mut scratch := []u8();
+    mut any_emitted := false;
+    mut last_truthy := false;
+
+    if opts.null_input || files.len() == 0 {
+        res := if opts.null_input {
+            json_stream::eval_bytes(&q, b"", opts, &mut scratch)
+        } else {
+            json_stream::eval_fd(&q, 0, opts, true, 1, &mut scratch)
+        };
+        match res {
+            Ok(st) => {
+                if opts.null_input && scratch.len() > 0 {
+                    json_stream::write_all_fd(1, &scratch[..]);
+                }
+                any_emitted = st.emitted_any;
+                last_truthy = st.last_truthy;
+            },
+            Err(e) => {
+                msg := f"gjson: {e.message}\n";
+                write_err(msg.bytes());
+                host::exit(5);
+            }
+        }
+    } else {
+        for fp in &files[..] {
+            res := if eq_b(&fp[..], b"-") {
+                json_stream::eval_fd(&q, 0, opts, true, 1, &mut scratch)
+            } else {
+                json_stream::eval_file(&q, &fp[..], opts, true, 1, &mut scratch)
+            };
+            match res {
+                Ok(st) => {
+                    if st.emitted_any {
+                        any_emitted = true;
+                        last_truthy = st.last_truthy;
+                    }
+                },
+                Err(e) => {
+                    msg := f"gjson: {e.message}\n";
+                    write_err(msg.bytes());
+                    host::exit(5);
+                }
+            }
+        }
+    }
+
+    if opts.exit_status {
+        if !any_emitted {
+            host::exit(4);
+        }
+        if !last_truthy {
+            host::exit(1);
+        }
+    }
+}
