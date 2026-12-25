@@ -29926,8 +29926,8 @@
     "stdout": ""
   },
   {
-    "name": "phase2a-pooled-small-stacks-and-timer-scale",
-    "source": "use host;\n\nfn sleeper(x: u64, _ctx: u64) -> u64 {\n    host::sleep_ms(30);\n    return x + 1;\n}\n\nfn body(sc: &Scope, n: u64) -> u64 {\n    mut hs := []Task<u64>();\n    for i in n {\n        hs.push(sc.spawn([copy i, copy n] || sleeper(i, n)));\n    }\n    host::sleep_ms(10);\n    maps := host::read_file(\"/proc/self/maps\");\n    mut vmas: u64 = 0;\n    for b in maps {\n        if b == 10u8 {\n            vmas += 1;\n        }\n    }\n    // 12,000 concurrent tasks would create >24,000 VMAs under 1-mmap+guard per stack;\n    // with automatic 16 KiB slab-packed stack arenas above 4,096 live stacks, VMAs stay <= 9,500.\n    if vmas > 9500 {\n        return 0;\n    }\n    mut sum: u64 = 0;\n    while hs.len() != 0 {\n        sum += hs.pop().expect(\"nonempty\").join();\n    }\n    return sum;\n}\n\nfn main() -> u64 {\n    s := task_scope(|sc| body(sc, 12000));\n    // 12000 * 12001 / 2 = 72006000\n    if s != 72006000 {\n        return 1;\n    }\n    return 0;\n}\n",
+    "name": "phase2a-12000-live-tasks-and-timer-scale",
+    "source": "use host;\n\nfn sleeper(x: u64, _ctx: u64) -> u64 {\n    host::sleep_ms(30);\n    return x + 1;\n}\n\nfn body(sc: &Scope, n: u64) -> u64 {\n    mut hs := []Task<u64>();\n    for i in n {\n        hs.push(sc.spawn([copy i, copy n] || sleeper(i, n)));\n    }\n    host::sleep_ms(10);\n    mut sum: u64 = 0;\n    while hs.len() != 0 {\n        sum += hs.pop().expect(\"nonempty\").join();\n    }\n    return sum;\n}\n\nfn main() -> u64 {\n    s := task_scope(|sc| body(sc, 12000));\n    // 12000 * 12001 / 2 = 72006000\n    if s != 72006000 {\n        return 1;\n    }\n    return 0;\n}\n",
     "targets": [
       "x86_64"
     ],
@@ -34504,5 +34504,11 @@
     ],
     "source": "$no_panic fn sum(a: &[4]u64) -> u64 {\n    mut total: u64 = 0;\n    for i in a.len() {\n        total = total.wrap_add(a[i]);\n    }\n    total\n}\nfn main() {\n    a: [4]u64 = [10, 20, 30, 40];\n    println(f\"{sum(&a)}\");\n}\n",
     "stdout": "100\n"
+  },
+  {
+    "name": "task-stacks-stay-guarded-past-4096-live-tasks",
+    "note": "Tasks started while 4,096 others were alive ran on unguarded 16 KiB stacks, so a deeper one overwrote its neighbour.",
+    "source": "use time;\nfn work(id: u64) -> u64 {\n    time::sleep_ms(300);\n    mut first := 0;\n    if id % 16 == 0 {\n        mut v := []u64();\n        for i in 1000 { v.push((i * 7919) % 1000); }\n        v.sort();\n        first = v[0] + 1;\n    }\n    time::sleep_ms(300);\n    first\n}\nfn main() {\n    total := task_scope(|sc| -> u64 {\n        mut jobs := []Task<u64>();\n        for i in 6000 { jobs.push(sc.spawn([copy i] || work(i))); }\n        mut sum := 0;\n        while Some(job) := jobs.pop() { sum += job.join(); }\n        sum\n    });\n    println(f\"sorted {total} vectors\");\n}\n",
+    "stdout": "sorted 375 vectors\n"
   }
 ]

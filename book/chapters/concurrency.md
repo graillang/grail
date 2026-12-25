@@ -401,9 +401,11 @@ interleaving the host produced. For a reproducible order in a test, see
 [deterministic task schedules](../../docs/testing.md#deterministic-task-schedules).
 
 By default a task's stack is a guarded 8 MiB reservation that commits only the pages it touches,
-and recursing past the bottom of it reports `error: stack overflow` (exit status 134). Above 4,096
-concurrent guarded stacks (or on `ENOMEM` / `GRAIL_SMALL_STACKS=1`), the scheduler automatically
-tiers new tasks onto 16 KiB slab-packed stacks to scale to hundreds of thousands of tasks.
+and recursing past the bottom of it reports `error: stack overflow` (exit status 134). Every
+task's stack has its own guard page, however many tasks are alive. On Linux a guarded stack takes two
+memory mappings, so the common `vm.max_map_count` of 65,530 allows about 32,000 live tasks; raise that
+setting for more. A `spawn` the system has no room for ends the program with `error: cannot start
+another task` (exit status 71).
 
 ### A failed task is a value
 
