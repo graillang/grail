@@ -294,13 +294,21 @@ impl [u8] {
     // else, including surrounding whitespace.
     pub fn parse_f64(&self) -> f64? {
         n := self.len();
+        if n == 0 {
+            return None;
+        }
         mut i: u64 = 0;
         mut negative := false;
-        if (n != 0) && ((self[0] == b'+') || (self[0] == b'-')) {
-            negative = self[0] == b'-';
+        b0 := self[0];
+        if (b0 == b'+') || (b0 == b'-') {
+            negative = b0 == b'-';
             i = 1;
+            if i == n {
+                return None;
+            }
         }
-        if (i < n) && (((self[i] | 32) == b'i') || ((self[i] | 32) == b'n')) {
+        first := self[i];
+        if ((first | 32) == b'i') || ((first | 32) == b'n') {
             rest := self[i..n];
             if strings::ascii_lower_is(rest, "inf") || strings::ascii_lower_is(rest, "infinity") {
                 return Some(float::from_bits_signed(float::INFINITY_BITS, negative));
@@ -311,17 +319,39 @@ impl [u8] {
             return None;
         }
         int_start := i;
-        while (i < n) && (self[i] >= b'0') && (self[i] <= b'9') {
-            i += 1;
+        mut w: u64 = 0;
+        mut sig_digits: u64 = 0;
+        while i < n {
+            d := self[i].wrap_sub(48);
+            if d > 9 {
+                break;
+            }
+            if (sig_digits != 0) || (d != 0) {
+                if sig_digits < 19 {
+                    w = w.wrap_mul(10).wrap_add(d.u64());
+                }
+                sig_digits = sig_digits.wrap_add(1);
+            }
+            i = i.wrap_add(1);
         }
         int_end := i;
         mut frac_start := i;
         mut frac_end := i;
         if (i < n) && (self[i] == b'.') {
-            i += 1;
+            i = i.wrap_add(1);
             frac_start = i;
-            while (i < n) && (self[i] >= b'0') && (self[i] <= b'9') {
-                i += 1;
+            while i < n {
+                d := self[i].wrap_sub(48);
+                if d > 9 {
+                    break;
+                }
+                if (sig_digits != 0) || (d != 0) {
+                    if sig_digits < 19 {
+                        w = w.wrap_mul(10).wrap_add(d.u64());
+                    }
+                    sig_digits = sig_digits.wrap_add(1);
+                }
+                i = i.wrap_add(1);
             }
             frac_end = i;
         }
@@ -330,28 +360,48 @@ impl [u8] {
         }
         mut exponent: i64 = 0;
         if (i < n) && ((self[i] == b'e') || (self[i] == b'E')) {
-            i += 1;
+            i = i.wrap_add(1);
             mut exp_negative := false;
             if (i < n) && ((self[i] == b'+') || (self[i] == b'-')) {
                 exp_negative = self[i] == b'-';
-                i += 1;
+                i = i.wrap_add(1);
             }
-            if (i == n) || (self[i] < b'0') || (self[i] > b'9') {
+            if (i == n) || (self[i].wrap_sub(48) > 9) {
                 return None;
             }
-            // Saturate: anything this large is out of range or zero whatever the digits.
-            while (i < n) && (self[i] >= b'0') && (self[i] <= b'9') {
-                if exponent < 1000000000000i64 {
-                    exponent = exponent * 10 + (self[i] - b'0').i64();
+            while i < n {
+                d := self[i].wrap_sub(48);
+                if d > 9 {
+                    break;
                 }
-                i += 1;
+                if exponent < 1000000000000i64 {
+                    exponent = exponent.wrap_mul(10).wrap_add(d.u64().wrap_i64());
+                }
+                i = i.wrap_add(1);
             }
             if exp_negative {
-                exponent = -exponent;
+                exponent = 0i64.wrap_sub(exponent);
             }
         }
         if i != n {
             return None;
+        }
+        // Single-pass Clinger exact fast path: <= 15 significant digits (w < 2^53) and |q| <= 22!
+        if sig_digits <= 15 {
+            if w == 0 {
+                return Some(if negative { -0.0 } else { 0.0 });
+            }
+            frac_len := frac_end.wrap_sub(frac_start).wrap_i64();
+            q := exponent.wrap_sub(frac_len);
+            if (q >= -22) && (q <= 22) {
+                x := w.f64();
+                val := if q >= 0 {
+                    x * float::POW10_F64[q.u64()]
+                } else {
+                    x / float::POW10_F64[(0i64.wrap_sub(q)).u64()]
+                };
+                return Some(if negative { -val } else { val });
+            }
         }
         magnitude := float::digits_to_bits(
             self[int_start..int_end],
@@ -492,7 +542,7 @@ impl [u8] {
     // The pieces between occurrences of the single byte `sep`, in order: n separators give n + 1
     // pieces, empty ones included ("a,,b" gives "a", "", "b"; "" gives one empty piece).
     pub fn split_byte(&self, sep: u8) -> []&[u8] {
-        mut out := []&a [u8]();
+        mut out := []&a [u8]::with_capacity(4);
         n := self.len();
         mut start: u64 = 0;
         // Eight bytes per step to each separator (find_byte).
