@@ -126,37 +126,20 @@ pub fn fast_digits_to_bits(w: u64, q: i64) -> u64 {
 // Eisel-Lemire for w * 10^q, w != 0: the bits, or ERROR when the truncated product cannot decide
 // the rounding (the caller falls back). Daniel Lemire, "Number Parsing at a Gigabyte per Second"
 // (2021), as Rust's core::num::dec2flt::lemire and fast_float implement it.
-pub fn lemire(q: i64, w_in: u64) -> u64 {
-    q_off := q.wrap_add(342i64).wrap_u64();
-    if q_off > 650 {
-        return if q < 0 { 0 } else { INFINITY_BITS };
+pub fn lemire_stage2_slow(w: u64, index: u64, lo: u64, hi: u64) -> (u64, u64) {
+    lo5 := POW5[index.wrap_add(1)];
+    second := mul128(w, lo5);
+    sum := lo.wrap_add(second.1);
+    mut new_hi := hi;
+    if sum < lo {
+        new_hi = new_hi.wrap_add(1);
     }
-    lz := w_in.leading_zeros().u64();
-    w := w_in << lz;
-    index := q_off << 1;
-    hi5 := POW5[index];
-    first := mul128(w, hi5);
-    mut lo := first.0;
-    mut hi := first.1;
-    // Precision 55: the low 9 bits of hi below the 55 kept ones.
-    if (hi & 0x1FF) == 0x1FF {
-        lo5 := POW5[index.wrap_add(1)];
-        second := mul128(w, lo5);
-        sum := lo.wrap_add(second.1);
-        if sum < lo {
-            hi = hi.wrap_add(1);
-        }
-        lo = sum;
-    }
-    if lo == u64::MAX {
-        if (q < -27) || (q > 55) {
-            return ERROR;
-        }
-    }
-    upperbit := hi >> 63;
+    (sum, new_hi)
+}
+
+pub fn lemire_edge_slow(q: i64, hi: u64, lo: u64, upperbit: u64, lz: u64) -> u64 {
     shift := upperbit.wrap_add(9);
     mut mantissa := hi >> shift;
-    // floor(q * log2(10)) + 63, then the biased exponent.
     mut power2 := power(q).wrap_add(upperbit.wrap_i64()).wrap_sub(lz.wrap_i64()).wrap_add(1023);
     if power2 <= 0 {
         neg_shift := 1i64.wrap_sub(power2);
@@ -185,6 +168,48 @@ pub fn lemire(q: i64, w_in: u64) -> u64 {
         return INFINITY_BITS;
     }
     (power2.wrap_u64() << 52) | mantissa
+}
+
+pub fn lemire(q: i64, w_in: u64) -> u64 {
+    q_off := q.wrap_add(342i64).wrap_u64();
+    if q_off > 650 {
+        return if q < 0 { 0 } else { INFINITY_BITS };
+    }
+    lz := w_in.leading_zeros().u64();
+    w := w_in << lz;
+    index := q_off << 1;
+    hi5 := POW5[index];
+    first := mul128(w, hi5);
+    mut lo := first.0;
+    mut hi := first.1;
+    // Precision 55: the low 9 bits of hi below the 55 kept ones.
+    if (hi & 0x1FF) == 0x1FF {
+        s2 := lemire_stage2_slow(w, index, lo, hi);
+        lo = s2.0;
+        hi = s2.1;
+        if (lo == u64::MAX) && ((hi & 0x1FF) == 0x1FF) {
+            if (q < -27) || (q > 55) {
+                return ERROR;
+            }
+        }
+    }
+    upperbit := hi >> 63;
+    // floor(q * log2(10)) + 1085 = ((217706 * q + (1085 << 16)) >> 16) for q in -342..=308.
+    be_m1 := ((q.wrap_mul(217706).wrap_add(71106560)) >> 16)
+        .wrap_u64()
+        .wrap_add(upperbit)
+        .wrap_sub(lz);
+    if be_m1 >= 2046 {
+        return lemire_edge_slow(q, hi, lo, upperbit, lz);
+    }
+    shift := upperbit.wrap_add(9);
+    m54 := hi >> shift;
+    if (lo <= 1) && ((m54 & 3) == 1) && ((m54 << shift) == hi) {
+        return lemire_edge_slow(q, hi, lo, upperbit, lz);
+    }
+    // Adding (m54 + 1) >> 1 (in [2^52, 2^53]) to (be_m1 << 52) carries cleanly into exponent
+    // (including 2046 -> 2047 = INFINITY_BITS on round-up overflow).
+    (be_m1 << 52).wrap_add(m54.wrap_add(1) >> 1)
 }
 fn power(q: i64) -> i64 {
     ((q.wrap_mul(217706)) >> 16).wrap_add(63)
@@ -231,7 +256,7 @@ fn slow_path(int_digits: &[u8], frac_digits: &[u8], exponent: i64) -> u64 {
 // 5^q for q in -342..=308, each normalized to 128 bits (top bit set) and truncated: fast_float's
 // table, as 32 hex digits per power (high word first). Text, because a static vector needs a
 // compile-time call; a lookup decodes the two words it needs.
-static POW5: [1302]u64 = [
+pub static POW5: [1302]u64 = [
     0xeef453d6923bd65a,
     0x113faa2906a13b3f,
     0x9558b4661b6565f8,

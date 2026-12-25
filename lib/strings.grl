@@ -1369,6 +1369,136 @@ fn parse_u64_raw(data: u64, n: u64) -> u64? {
     }
 }
 
+fn parse_f64_slow(bytes: &[u8], i0: u64, sign_bit: u64) -> f64? {
+    n := bytes.len();
+    data := bytes.data_addr();
+    is_minus := sign_bit != 0;
+    unsafe {
+        mut i := i0;
+        int_start := i;
+        mut w: u64 = 0;
+        mut sig: u64 = 0;
+        mut q_adj: i64 = 0;
+        mut frac_consumed: i64 = 0;
+        mut truncated := false;
+        while (i < n) && (from_exposed<u8>(data.wrap_add(i)).read() == b'0') {
+            i = i.wrap_add(1);
+        }
+        while i < n {
+            d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
+            if d > 9 {
+                break;
+            }
+            if sig < 19 {
+                w = w.wrap_mul(10).wrap_add(d.u64());
+                sig = sig.wrap_add(1);
+            } else {
+                q_adj = q_adj.wrap_add(1i64);
+                if d != 0 {
+                    truncated = true;
+                }
+            }
+            i = i.wrap_add(1);
+        }
+        int_end := i;
+        mut frac_start := i;
+        mut frac_end := i;
+        if (i < n) && (from_exposed<u8>(data.wrap_add(i)).read() == b'.') {
+            i = i.wrap_add(1);
+            frac_start = i;
+            if sig == 0 {
+                while (i < n) && (from_exposed<u8>(data.wrap_add(i)).read() == b'0') {
+                    i = i.wrap_add(1);
+                }
+                frac_consumed = (i.wrap_sub(frac_start)).wrap_i64();
+            }
+            while i < n {
+                d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
+                if d > 9 {
+                    break;
+                }
+                if sig < 19 {
+                    w = w.wrap_mul(10).wrap_add(d.u64());
+                    sig = sig.wrap_add(1);
+                    frac_consumed = frac_consumed.wrap_add(1i64);
+                } else if d != 0 {
+                    truncated = true;
+                }
+                i = i.wrap_add(1);
+            }
+            frac_end = i;
+        }
+        int_len := int_end.wrap_sub(int_start);
+        frac_len := frac_end.wrap_sub(frac_start);
+        if int_len.wrap_add(frac_len) == 0 {
+            first := from_exposed<u8>(data.wrap_add(int_start)).read();
+            if ((first | 32) == b'i') || ((first | 32) == b'n') {
+                return parse_f64_special(bytes[int_start..n], is_minus);
+            }
+            return None;
+        }
+        mut exponent: i64 = 0;
+        if i < n {
+            eb := from_exposed<u8>(data.wrap_add(i)).read();
+            if (eb | 32) == b'e' {
+                i = i.wrap_add(1);
+                mut exp_negative := false;
+                if i < n {
+                    sb := from_exposed<u8>(data.wrap_add(i)).read();
+                    if (sb == b'+') || (sb == b'-') {
+                        exp_negative = sb == b'-';
+                        i = i.wrap_add(1);
+                    }
+                }
+                if (i == n) || (from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48) > 9) {
+                    return None;
+                }
+                while i < n {
+                    d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
+                    if d > 9 {
+                        break;
+                    }
+                    if exponent < 1000000000000i64 {
+                        exponent = exponent.wrap_mul(10).wrap_add(d.u64().wrap_i64());
+                    }
+                    i = i.wrap_add(1);
+                }
+                if exp_negative {
+                    exponent = 0i64.wrap_sub(exponent);
+                }
+            }
+        }
+        if i != n {
+            return None;
+        }
+        if !truncated {
+            if w == 0 {
+                return Some(f64::from_bits(sign_bit));
+            }
+            q := exponent.wrap_add(q_adj).wrap_sub(frac_consumed);
+            if (w <= 9007199254740991) && (q.wrap_add(22i64).wrap_u64() <= 44) {
+                x := w.wrap_i64().f64();
+                val := if q >= 0i64 {
+                    x * F64_POW10[q.wrap_u64()]
+                } else {
+                    x / F64_POW10[(0i64.wrap_sub(q)).wrap_u64()]
+                };
+                return Some(f64::from_bits(val.to_bits() | sign_bit));
+            }
+            bits := float::lemire(q, w);
+            if bits != float::FAST_ERROR {
+                return Some(f64::from_bits(bits | sign_bit));
+            }
+        }
+        magnitude := float::digits_to_bits(
+            bytes[int_start..int_end],
+            bytes[frac_start..frac_end],
+            exponent
+        );
+        Some(float::from_bits_signed(magnitude, is_minus))
+    }
+}
+
 fn parse_f64_special(rest: &[u8], negative: bool) -> f64? {
     if strings::ascii_lower_is(rest, "inf") || strings::ascii_lower_is(rest, "infinity") {
         return Some(float::from_bits_signed(float::INFINITY_BITS, negative));
@@ -1436,270 +1566,353 @@ impl [u8] {
         unsafe {
             b0 := from_exposed<u8>(data).read();
             is_minus := b0 == b'-';
-            is_sign := is_minus || (b0 == b'+');
-            mut i: u64 = if is_sign { 1 } else { 0 };
+            i: u64 = if is_minus || (b0 == b'+') { 1 } else { 0 };
             if i == n {
                 return None;
             }
-            sign_bit: u64 = if is_minus { 1u64 << 63 } else { 0 };
-            int_start := i;
+            sign_bit: u64 = (if is_minus { 1u64 } else { 0u64 }) << 63;
             rem0 := n.wrap_sub(i);
-            // Fast pure-integer path for 4..7 byte strings (e.g. `793785`, `-900506`): two overlapping u32 SWAR reads.
-            if rem0.wrap_sub(4) <= 3 {
-                d0 := from_exposed<u32>(data.wrap_add(i)).read_unaligned() ^ 0x3030_3030u32;
-                if swar4_non_dec(d0) == 0 {
-                    tail := rem0.wrap_sub(4);
-                    d1 := from_exposed<u32>(data.wrap_add(i.wrap_add(tail))).read_unaligned()
-                        ^ 0x3030_3030u32;
-                    mask4 := DEC_SWAR_TBL[tail.wrap_add(18)].wrap_u32();
-                    m1 := d1 & mask4;
-                    if swar4_non_dec(m1) == 0 {
-                        p10 := DEC_SWAR_TBL[tail];
-                        iv := swar4_dec(d0).wrap_mul(p10).wrap_add(swar4_dec(m1));
-                        return Some(f64::from_bits(iv.wrap_i64().f64().to_bits() | sign_bit));
-                    }
-                }
-            }
-            mut int_end := i;
-            mut frac_start := i;
-            mut frac_end := i;
-            mut w: u64 = 0;
-            mut sig: u64 = 0;
-            mut q_adj: i64 = 0;
-            mut frac_consumed: i64 = 0;
-            mut truncated := false;
-            mut has_dot := false;
-            // Fast 1-digit + '.' check (covers 0.000... and scientific d.fff...e... without failing 8B SWAR).
-            if (rem0 >= 2) && (from_exposed<u8>(data.wrap_add(i.wrap_add(1))).read() == b'.') {
-                d0 := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
-                if d0 <= 9 {
-                    w = d0.u64();
-                    sig = if d0 != 0 { 1 } else { 0 };
-                    int_end = i.wrap_add(1);
-                    i = i.wrap_add(2);
-                    frac_start = i;
-                    has_dot = true;
-                }
-            }
-            if !has_dot {
-                if from_exposed<u8>(data.wrap_add(i)).read() == b'0' {
-                    i = i.wrap_add(1);
-                    while (i < n) && (from_exposed<u8>(data.wrap_add(i)).read() == b'0') {
-                        i = i.wrap_add(1);
-                    }
-                }
-                while n.wrap_sub(i) >= 8 {
-                    d8 := from_exposed<u64>(data.wrap_add(i)).read_unaligned()
-                        ^ 0x3030_3030_3030_3030;
-                    nz := swar8_non_dec(d8);
-                    if nz == 0 {
-                        if sig <= 11 {
-                            w = w.wrap_mul(100000000).wrap_add(swar8_dec(d8));
-                            sig = sig.wrap_add(8);
-                            i = i.wrap_add(8);
-                            continue;
-                        }
-                        break;
-                    }
-                    k := nz.trailing_zeros().u64() >> 3;
-                    if (k > 0) && (sig.wrap_add(k) <= 19) {
-                        sh := (8u64.wrap_sub(k)) << 3;
-                        p10 := DEC_SWAR_TBL[k];
-                        w = w.wrap_mul(p10).wrap_add(swar8_dec(d8 << sh));
-                        sig = sig.wrap_add(k);
-                        i = i.wrap_add(k);
-                    }
-                    break;
-                }
-                if (n.wrap_sub(i) >= 4) && (sig <= 15) {
-                    d4 := from_exposed<u32>(data.wrap_add(i)).read_unaligned() ^ 0x3030_3030u32;
-                    nz4 := swar4_non_dec(d4);
-                    if nz4 == 0 {
-                        w = w.wrap_mul(10000).wrap_add(swar4_dec(d4));
-                        sig = sig.wrap_add(4);
-                        i = i.wrap_add(4);
-                    } else {
-                        k := (nz4.trailing_zeros() >> 3).u64();
-                        if (k > 0) && (sig.wrap_add(k) <= 19) {
-                            sh := (4u32.wrap_sub(k.wrap_u32())) << 3u32;
-                            p10 := DEC_SWAR_TBL[k];
-                            w = w.wrap_mul(p10).wrap_add(swar4_dec(d4 << sh));
-                            sig = sig.wrap_add(k);
-                            i = i.wrap_add(k);
-                        }
-                    }
-                }
-                while i < n {
-                    d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
-                    if d > 9 {
-                        break;
-                    }
-                    if sig < 19 {
-                        w = w.wrap_mul(10).wrap_add(d.u64());
-                        sig = sig.wrap_add(1);
-                    } else {
-                        q_adj = q_adj.wrap_add(1i64);
-                        if d != 0 {
-                            truncated = true;
-                        }
-                    }
-                    i = i.wrap_add(1);
-                }
-                int_end = i;
-                frac_start = i;
-                frac_end = i;
-                if (i < n) && (from_exposed<u8>(data.wrap_add(i)).read() == b'.') {
-                    i = i.wrap_add(1);
-                    frac_start = i;
-                    has_dot = true;
-                }
-            }
-            if has_dot {
-                if sig == 0 {
-                    mut hit_nz := false;
-                    while n.wrap_sub(i) >= 8 {
-                        z8 := from_exposed<u64>(data.wrap_add(i)).read_unaligned()
+            if rem0 >= 16 {
+                d0 := from_exposed<u64>(data.wrap_add(i)).read_unaligned() ^ 0x3030_3030_3030_3030;
+                mut w: u64 = 0;
+                mut q: i64 = 0;
+                mut ok := false;
+                if (d0 & 0xFF00) == 0x1e00 {
+                    d_int := d0 & 255;
+                    if d_int == 0 {
+                        // 0.xxxx (rem0 >= 16 => rem_f >= 14): branchless 0..15 leading-zero skip
+                        // and unified 8..19 significant-digit SWAR parse.
+                        frac_start := i.wrap_add(2);
+                        rem_f := rem0.wrap_sub(2);
+                        z0 := from_exposed<u64>(data.wrap_add(frac_start)).read_unaligned()
                             ^ 0x3030_3030_3030_3030;
-                        if z8 == 0 {
-                            i = i.wrap_add(8);
-                            continue;
+                        z1_off := if rem_f >= 16 { frac_start.wrap_add(8) } else { frac_start };
+                        z1 := from_exposed<u64>(data.wrap_add(z1_off)).read_unaligned()
+                            ^ 0x3030_3030_3030_3030;
+                        nz0 := z0 != 0;
+                        z_sel := if nz0 { z0 } else { z1 };
+                        lz_off := if nz0 { 0u64 } else { 8u64 };
+                        if (nz0 || (rem_f >= 16)) && (z_sel != 0) {
+                            sig_start := frac_start
+                                .wrap_add(lz_off)
+                                .wrap_add(z_sel.trailing_zeros().u64() >> 3);
+                            rem_sig := n.wrap_sub(sig_start);
+                            if rem_sig.wrap_sub(8) <= 11 {
+                                rem_after0 := rem_sig.wrap_sub(8);
+                                k1 := if rem_after0 > 8 { 8u64 } else { rem_after0 };
+                                k2 := rem_after0.wrap_sub(k1) & 3;
+                                s0 := from_exposed<u64>(data.wrap_add(sig_start)).read_unaligned()
+                                    ^ 0x3030_3030_3030_3030;
+                                s1 := (
+                                    from_exposed<u64>(
+                                        data.wrap_add(sig_start.wrap_add(k1))
+                                    ).read_unaligned()
+                                        ^ 0x3030_3030_3030_3030
+                                )
+                                    & DEC_SWAR_TBL[k1 + 9];
+                                s2 := (
+                                    from_exposed<u32>(data.wrap_add(n.wrap_sub(4))).read_unaligned()
+                                        ^ 0x3030_3030u32
+                                )
+                                    & DEC_SWAR_TBL[k2 + 18].wrap_u32();
+                                if (swar8_non_dec(s0) | swar8_non_dec(s1) | swar4_non_dec(s2).u64())
+                                    == 0 {
+                                    w = (
+                                        swar8_dec(s0)
+                                            .wrap_mul(DEC_SWAR_TBL[k1])
+                                            .wrap_add(swar8_dec(s1))
+                                    )
+                                        .wrap_mul(DEC_SWAR_TBL[k2])
+                                        .wrap_add(swar4_dec(s2));
+                                    q = 0i64.wrap_sub(rem_f.wrap_i64());
+                                    ok = true;
+                                }
+                            }
                         }
-                        i = i.wrap_add(z8.trailing_zeros().u64() >> 3);
-                        hit_nz = true;
-                        break;
-                    }
-                    if !hit_nz {
-                        while (i < n) && (from_exposed<u8>(data.wrap_add(i)).read() == b'0') {
-                            i = i.wrap_add(1);
+                    } else if d_int <= 9 {
+                        // Scientific d.ffff...e±dd (8..16 frac digits, 4-byte exponent):
+                        // branchless 2-load SWAR mantissa + 4-byte u32 exponent decode.
+                        e4 := from_exposed<u32>(data.wrap_add(n.wrap_sub(4))).read_unaligned();
+                        eb0 := e4 & 255u32;
+                        esgn := (e4 >> 8u32) & 255u32;
+                        ed0 := ((e4 >> 16u32) & 255u32).wrap_sub(48u32);
+                        ed1 := (e4 >> 24u32).wrap_sub(48u32);
+                        frac_len := rem0.wrap_sub(6);
+                        k1 := frac_len.wrap_sub(8);
+                        if ((eb0 | 32u32) == 101u32)
+                            && ((esgn == 45u32) || (esgn == 43u32))
+                            && (ed0 <= 9u32)
+                            && (ed1 <= 9u32)
+                            && (k1 <= 8) {
+                            m_end := n.wrap_sub(4);
+                            s0 := from_exposed<u64>(data.wrap_add(i.wrap_add(2))).read_unaligned()
+                                ^ 0x3030_3030_3030_3030;
+                            s1 := (
+                                from_exposed<u64>(data.wrap_add(m_end.wrap_sub(8))).read_unaligned()
+                                    ^ 0x3030_3030_3030_3030
+                            )
+                                & DEC_SWAR_TBL[k1 + 9];
+                            if (swar8_non_dec(s0) | swar8_non_dec(s1)) == 0 {
+                                w = (d_int.wrap_mul(100000000).wrap_add(swar8_dec(s0)))
+                                    .wrap_mul(DEC_SWAR_TBL[k1])
+                                    .wrap_add(swar8_dec(s1));
+                                eval := (ed0.wrap_mul(10u32).wrap_add(ed1)).u64().wrap_i64();
+                                exp_val := if esgn == 45u32 { 0i64.wrap_sub(eval) } else { eval };
+                                q = exp_val.wrap_sub(frac_len.wrap_i64());
+                                ok = true;
+                            }
+                        } else if rem0 <= 20 {
+                            bad0 := swar8_non_dec(d0);
+                            if (bad0 & 0xFFFF_FFFF_FFFF_0000) == 0 {
+                                tail := rem0.wrap_sub(16) & 7;
+                                d1 := from_exposed<u64>(
+                                    data.wrap_add(i.wrap_add(8))
+                                ).read_unaligned()
+                                    ^ 0x3030_3030_3030_3030;
+                                d2 := (
+                                    from_exposed<u64>(data.wrap_add(n.wrap_sub(8))).read_unaligned()
+                                        ^ 0x3030_3030_3030_3030
+                                )
+                                    & DEC_SWAR_TBL[tail + 9];
+                                if (swar8_non_dec(d1) | swar8_non_dec(d2)) == 0 {
+                                    packed0 := (d_int << 8) | (d0 & 0xFFFF_FFFF_FFFF_0000);
+                                    w = (
+                                        swar8_dec(packed0)
+                                            .wrap_mul(100000000)
+                                            .wrap_add(swar8_dec(d1))
+                                    )
+                                        .wrap_mul(DEC_SWAR_TBL[tail])
+                                        .wrap_add(swar8_dec(d2));
+                                    q = 0i64.wrap_sub(rem0.wrap_sub(2).wrap_i64());
+                                    ok = true;
+                                }
+                            }
                         }
                     }
-                    frac_consumed = (i.wrap_sub(frac_start)).wrap_i64();
-                }
-                while n.wrap_sub(i) >= 8 {
-                    d8 := from_exposed<u64>(data.wrap_add(i)).read_unaligned()
+                } else if rem0 <= 20 {
+                    // Unified branchless dot-in-d0 (lanes 0..7) OR dot-in-d1 (lanes 8..15) OR
+                    // dot-at-16 OR 16..18-digit pure integer.
+                    bad0 := swar8_non_dec(d0);
+                    d1 := from_exposed<u64>(data.wrap_add(i.wrap_add(8))).read_unaligned()
                         ^ 0x3030_3030_3030_3030;
-                    nz := swar8_non_dec(d8);
-                    if nz == 0 {
-                        if sig <= 11 {
-                            w = w.wrap_mul(100000000).wrap_add(swar8_dec(d8));
-                            sig = sig.wrap_add(8);
-                            frac_consumed = frac_consumed.wrap_add(8i64);
-                            i = i.wrap_add(8);
-                            continue;
+                    bad1 := swar8_non_dec(d1);
+                    if (bad0 | bad1) != 0 {
+                        in0 := bad0 != 0;
+                        dw := if in0 { d0 } else { d1 };
+                        bw := if in0 { bad0 } else { bad1 };
+                        other_bad := if in0 { bad1 } else { 0u64 };
+                        tz := bw.trailing_zeros().u64() & 56;
+                        hi_mask := 0xFFFF_FFFF_FFFF_FF00 << tz;
+                        if (((dw >> tz) & 255) == 0x1e) && (((bw & hi_mask) | other_bad) == 0) {
+                            tail := rem0.wrap_sub(16);
+                            if tail <= 4 {
+                                d2 := (
+                                    from_exposed<u32>(data.wrap_add(n.wrap_sub(4))).read_unaligned()
+                                        ^ 0x3030_3030u32
+                                )
+                                    & DEC_SWAR_TBL[tail + 18].wrap_u32();
+                                if swar4_non_dec(d2) == 0 {
+                                    packed := ((dw & ((1u64 << tz).wrap_sub(1))) << 8) | (
+                                        dw & hi_mask
+                                    );
+                                    w0_word := if in0 { packed } else { d0 };
+                                    w1_word := if in0 { d1 } else { packed };
+                                    mul_w0 := if in0 { 100000000u64 } else { 10000000u64 };
+                                    dot_pos := (tz >> 3).wrap_add(if in0 { 0u64 } else { 8u64 });
+                                    w15 := swar8_dec(w0_word)
+                                        .wrap_mul(mul_w0)
+                                        .wrap_add(swar8_dec(w1_word));
+                                    w = w15.wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar4_dec(d2));
+                                    q = 0i64.wrap_sub(
+                                        (rem0.wrap_sub(1).wrap_sub(dot_pos)).wrap_i64()
+                                    );
+                                    ok = true;
+                                }
+                            }
                         }
-                        break;
+                    } else if (rem0 >= 17)
+                        && (from_exposed<u8>(data.wrap_add(i.wrap_add(16))).read() == b'.') {
+                        tail_f := rem0.wrap_sub(17) & 3;
+                        d2 := (
+                            from_exposed<u32>(data.wrap_add(n.wrap_sub(4))).read_unaligned()
+                                ^ 0x3030_3030u32
+                        )
+                            & DEC_SWAR_TBL[tail_f + 18].wrap_u32();
+                        if swar4_non_dec(d2) == 0 {
+                            w16 := swar8_dec(d0).wrap_mul(100000000).wrap_add(swar8_dec(d1));
+                            w = w16.wrap_mul(DEC_SWAR_TBL[tail_f]).wrap_add(swar4_dec(d2));
+                            q = 0i64.wrap_sub(tail_f.wrap_i64());
+                            ok = true;
+                        }
+                    } else if rem0 <= 18 {
+                        tail := rem0.wrap_sub(16) & 7;
+                        d2 := (
+                            from_exposed<u64>(data.wrap_add(n.wrap_sub(8))).read_unaligned()
+                                ^ 0x3030_3030_3030_3030
+                        )
+                            & DEC_SWAR_TBL[tail + 9];
+                        if swar8_non_dec(d2) == 0 {
+                            wi := (swar8_dec(d0).wrap_mul(100000000).wrap_add(swar8_dec(d1)))
+                                .wrap_mul(DEC_SWAR_TBL[tail])
+                                .wrap_add(swar8_dec(d2));
+                            return Some(f64::from_bits(wi.wrap_i64().f64().to_bits() | sign_bit));
+                        }
                     }
-                    k := nz.trailing_zeros().u64() >> 3;
-                    if (k > 0) && (sig.wrap_add(k) <= 19) {
-                        sh := (8u64.wrap_sub(k)) << 3;
-                        p10 := DEC_SWAR_TBL[k];
-                        w = w.wrap_mul(p10).wrap_add(swar8_dec(d8 << sh));
-                        sig = sig.wrap_add(k);
-                        frac_consumed = frac_consumed.wrap_add(k.wrap_i64());
-                        i = i.wrap_add(k);
-                    }
-                    break;
                 }
-                rem := n.wrap_sub(i);
-                if (rem > 0) && (rem < 8) && (n >= 8) && (sig.wrap_add(rem) <= 19) {
-                    mask := DEC_SWAR_TBL[rem.wrap_add(9)];
-                    d8 := (
+                if ok {
+                    if w == 0 {
+                        return Some(f64::from_bits(sign_bit));
+                    }
+                    q_off := q.wrap_add(342i64).wrap_u64();
+                    if q_off <= 650 {
+                        lz := w.leading_zeros().u64();
+                        wn := w << lz;
+                        index := q_off << 1;
+                        hi5 := float::POW5[index];
+                        a0 := wn & 0xFFFFFFFF;
+                        a1 := wn >> 32;
+                        b0_5 := hi5 & 0xFFFFFFFF;
+                        b1_5 := hi5 >> 32;
+                        p00 := a0.wrap_mul(b0_5);
+                        p01 := a0.wrap_mul(b1_5);
+                        p10 := a1.wrap_mul(b0_5);
+                        p11 := a1.wrap_mul(b1_5);
+                        mid := (p00 >> 32).wrap_add(p01 & 0xFFFFFFFF).wrap_add(p10 & 0xFFFFFFFF);
+                        mut lo := wn.wrap_mul(hi5);
+                        mut hi := p11.wrap_add(p01 >> 32).wrap_add(p10 >> 32).wrap_add(mid >> 32);
+                        mut lemire_ok := true;
+                        if (hi & 0x1FF) == 0x1FF {
+                            s2 := float::lemire_stage2_slow(wn, index, lo, hi);
+                            lo = s2.0;
+                            hi = s2.1;
+                            if (lo == u64::MAX)
+                                && ((hi & 0x1FF) == 0x1FF)
+                                && ((q < -27) || (q > 55)) {
+                                lemire_ok = false;
+                            }
+                        }
+                        if lemire_ok {
+                            upperbit := hi >> 63;
+                            be_m1 := ((q.wrap_mul(217706).wrap_add(71106560)) >> 16)
+                                .wrap_u64()
+                                .wrap_add(upperbit)
+                                .wrap_sub(lz);
+                            if be_m1 >= 2046 {
+                                eb := float::lemire_edge_slow(q, hi, lo, upperbit, lz);
+                                return Some(f64::from_bits(eb | sign_bit));
+                            }
+                            shift := upperbit.wrap_add(9);
+                            m54 := hi >> shift;
+                            if (lo <= 1) && ((m54 & 3) == 1) && ((m54 << shift) == hi) {
+                                eb := float::lemire_edge_slow(q, hi, lo, upperbit, lz);
+                                return Some(f64::from_bits(eb | sign_bit));
+                            }
+                            bits := (be_m1 << 52).wrap_add(m54.wrap_add(1) >> 1);
+                            return Some(f64::from_bits(bits | sign_bit));
+                        }
+                    } else {
+                        return Some(
+                            f64::from_bits(
+                                sign_bit | (if q < 0 { 0 } else { float::INFINITY_BITS })
+                            )
+                        );
+                    }
+                }
+            } else if rem0 >= 8 {
+                // 8..15 bytes: single-pass dot-stripping SWAR + overlapping tail SWAR.
+                // At most 14 digits (< 2^53) and <= 14 frac digits, so Clinger division is exact.
+                d0 := from_exposed<u64>(data.wrap_add(i)).read_unaligned() ^ 0x3030_3030_3030_3030;
+                bad0 := swar8_non_dec(d0);
+                if rem0 == 8 {
+                    if bad0 == 0 {
+                        return Some(
+                            f64::from_bits(swar8_dec(d0).wrap_i64().f64().to_bits() | sign_bit)
+                        );
+                    }
+                    tz := bad0.trailing_zeros().u64() & 56;
+                    hi_mask := 0xFFFF_FFFF_FFFF_FF00 << tz;
+                    if (((d0 >> tz) & 255) == 0x1e) && ((bad0 & hi_mask) == 0) {
+                        packed0 := ((d0 & ((1u64 << tz).wrap_sub(1))) << 8) | (d0 & hi_mask);
+                        frac := 7u64.wrap_sub(tz >> 3);
+                        mag := swar8_dec(packed0).wrap_i64().f64() / F64_POW10[frac & 7];
+                        return Some(f64::from_bits(mag.to_bits() | sign_bit));
+                    }
+                } else if rem0 <= 12 {
+                    tail := rem0.wrap_sub(8);
+                    d1 := (
+                        from_exposed<u32>(data.wrap_add(n.wrap_sub(4))).read_unaligned()
+                            ^ 0x3030_3030u32
+                    )
+                        & DEC_SWAR_TBL[tail + 18].wrap_u32();
+                    if bad0 != 0 {
+                        tz := bad0.trailing_zeros().u64() & 56;
+                        hi_mask := 0xFFFF_FFFF_FFFF_FF00 << tz;
+                        if (((d0 >> tz) & 255) == 0x1e)
+                            && (((bad0 & hi_mask) | swar4_non_dec(d1).u64()) == 0) {
+                            packed0 := ((d0 & ((1u64 << tz).wrap_sub(1))) << 8) | (d0 & hi_mask);
+                            w := swar8_dec(packed0)
+                                .wrap_mul(DEC_SWAR_TBL[tail])
+                                .wrap_add(swar4_dec(d1));
+                            frac := rem0.wrap_sub(1).wrap_sub(tz >> 3);
+                            mag := w.wrap_i64().f64() / F64_POW10[frac & 15];
+                            return Some(f64::from_bits(mag.to_bits() | sign_bit));
+                        }
+                    } else if swar4_non_dec(d1) == 0 {
+                        w := swar8_dec(d0).wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar4_dec(d1));
+                        return Some(f64::from_bits(w.wrap_i64().f64().to_bits() | sign_bit));
+                    }
+                } else {
+                    tail := rem0.wrap_sub(8) & 7;
+                    d1 := (
                         from_exposed<u64>(data.wrap_add(n.wrap_sub(8))).read_unaligned()
                             ^ 0x3030_3030_3030_3030
                     )
-                        & mask;
-                    if swar8_non_dec(d8) == 0 {
-                        p10 := DEC_SWAR_TBL[rem];
-                        w = w.wrap_mul(p10).wrap_add(swar8_dec(d8));
-                        sig = sig.wrap_add(rem);
-                        frac_consumed = frac_consumed.wrap_add(rem.wrap_i64());
-                        i = n;
-                    }
-                }
-                while i < n {
-                    d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
-                    if d > 9 {
-                        break;
-                    }
-                    if sig < 19 {
-                        w = w.wrap_mul(10).wrap_add(d.u64());
-                        sig = sig.wrap_add(1);
-                        frac_consumed = frac_consumed.wrap_add(1i64);
-                    } else if d != 0 {
-                        truncated = true;
-                    }
-                    i = i.wrap_add(1);
-                }
-                frac_end = i;
-            }
-            int_len := int_end.wrap_sub(int_start);
-            frac_len := frac_end.wrap_sub(frac_start);
-            if int_len.wrap_add(frac_len) == 0 {
-                first := from_exposed<u8>(data.wrap_add(int_start)).read();
-                if ((first | 32) == b'i') || ((first | 32) == b'n') {
-                    return parse_f64_special(self[int_start..n], is_minus);
-                }
-                return None;
-            }
-            mut exponent: i64 = 0;
-            if i < n {
-                eb := from_exposed<u8>(data.wrap_add(i)).read();
-                if (eb | 32) == b'e' {
-                    i = i.wrap_add(1);
-                    mut exp_negative := false;
-                    if i < n {
-                        sb := from_exposed<u8>(data.wrap_add(i)).read();
-                        if (sb == b'+') || (sb == b'-') {
-                            exp_negative = sb == b'-';
-                            i = i.wrap_add(1);
+                        & DEC_SWAR_TBL[tail + 9];
+                    if bad0 != 0 {
+                        tz := bad0.trailing_zeros().u64() & 56;
+                        hi_mask := 0xFFFF_FFFF_FFFF_FF00 << tz;
+                        if (((d0 >> tz) & 255) == 0x1e)
+                            && (((bad0 & hi_mask) | swar8_non_dec(d1)) == 0) {
+                            packed0 := ((d0 & ((1u64 << tz).wrap_sub(1))) << 8) | (d0 & hi_mask);
+                            w := swar8_dec(packed0)
+                                .wrap_mul(DEC_SWAR_TBL[tail])
+                                .wrap_add(swar8_dec(d1));
+                            frac := rem0.wrap_sub(1).wrap_sub(tz >> 3);
+                            mag := w.wrap_i64().f64() / F64_POW10[frac & 15];
+                            return Some(f64::from_bits(mag.to_bits() | sign_bit));
                         }
+                    } else if swar8_non_dec(d1) == 0 {
+                        w := swar8_dec(d0).wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar8_dec(d1));
+                        return Some(f64::from_bits(w.wrap_i64().f64().to_bits() | sign_bit));
                     }
-                    if (i == n) || (from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48) > 9) {
-                        return None;
-                    }
-                    while i < n {
-                        d := from_exposed<u8>(data.wrap_add(i)).read().wrap_sub(48);
-                        if d > 9 {
-                            break;
-                        }
-                        if exponent < 1000000000000i64 {
-                            exponent = exponent.wrap_mul(10).wrap_add(d.u64().wrap_i64());
-                        }
-                        i = i.wrap_add(1);
-                    }
-                    if exp_negative {
-                        exponent = 0i64.wrap_sub(exponent);
-                    }
+                }
+            } else if rem0 >= 4 {
+                // 4..7 bytes: pack two overlapping u32 loads into one right-aligned u64 SWAR word.
+                sh := (8u64.wrap_sub(rem0)) << 3;
+                dlo := (
+                    from_exposed<u32>(data.wrap_add(i)).read_unaligned().u64() ^ 0x3030_3030
+                ) << sh;
+                dhi := (
+                    from_exposed<u32>(data.wrap_add(n.wrap_sub(4))).read_unaligned().u64()
+                        ^ 0x3030_3030
+                ) << 32;
+                d8 := (dlo & 0x0000_0000_FFFF_FFFF) | dhi;
+                bad := swar8_non_dec(d8);
+                if bad == 0 {
+                    return Some(
+                        f64::from_bits(swar8_dec(d8).wrap_i64().f64().to_bits() | sign_bit)
+                    );
+                }
+                tz := bad.trailing_zeros().u64() & 56;
+                hi_mask := 0xFFFF_FFFF_FFFF_FF00 << tz;
+                if (((d8 >> tz) & 255) == 0x1e) && ((bad & hi_mask) == 0) {
+                    packed := ((d8 & ((1u64 << tz).wrap_sub(1))) << 8) | (d8 & hi_mask);
+                    frac := 7u64.wrap_sub(tz >> 3);
+                    mag := swar8_dec(packed).wrap_i64().f64() / F64_POW10[frac & 7];
+                    return Some(f64::from_bits(mag.to_bits() | sign_bit));
                 }
             }
-            if i != n {
-                return None;
-            }
-            if !truncated {
-                if w == 0 {
-                    return Some(f64::from_bits(sign_bit));
-                }
-                q := exponent.wrap_add(q_adj).wrap_sub(frac_consumed);
-                if (w <= 9007199254740991) && (q.wrap_add(22i64).wrap_u64() <= 44) {
-                    x := w.wrap_i64().f64();
-                    val := if q >= 0i64 {
-                        x * F64_POW10[q.wrap_u64()]
-                    } else {
-                        x / F64_POW10[(0i64.wrap_sub(q)).wrap_u64()]
-                    };
-                    return Some(f64::from_bits(val.to_bits() | sign_bit));
-                }
-                bits := float::lemire(q, w);
-                if bits != float::FAST_ERROR {
-                    return Some(f64::from_bits(bits | sign_bit));
-                }
-            }
-            magnitude := float::digits_to_bits(
-                self[int_start..int_end],
-                self[frac_start..frac_end],
-                exponent
-            );
-            Some(float::from_bits_signed(magnitude, is_minus))
+            parse_f64_slow(self, i, sign_bit)
         }
     }
     // An optional '-' or '+', then decimal digits; None for bad input or a value outside i64.
