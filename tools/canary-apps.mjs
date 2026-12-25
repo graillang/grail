@@ -312,6 +312,7 @@ def _fix_app_quirks(out):
     out = out.replace("handler.* = Handler { name: n, usage: u, run };", "handler.* = Handler { name: n, usage: u, run: Box::new(run) };")
     out = out.replace("p.handlers.push(Handler { name: n, usage: u, run });", "p.handlers.push(Handler { name: n, usage: u, run: Box::new(run) });")
     out = out.replace("c.args.push(toks[k].clone());", "c.args.push(toks[k].to_vec());")
+    out = out.replace("out.push(part.clone());", "out.push(part.to_vec());")
     out = out.replace("drop($no_block)>", "drop($no_block $no_suspend)>")
     out = out.replace("m: abundance_abgeo::Mesh => {", "Ok(m) => {")
     out = out.replace("e: abundance_abgeo::Error => {", "Err(e) => {")
