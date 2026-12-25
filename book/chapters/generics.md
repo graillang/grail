@@ -180,9 +180,9 @@ and `Shr` give `& | ^ << >>` (each naming its result with `type Output`), `Neg` 
 `-` and `~`, and `Index<Idx>`/`IndexMut<Idx>` give `v[i]`. Every operator method borrows its
 operands (`&self` and `rhs: &Rhs`), matching `ops::Eq` (`==`, `!=`) and `order::Ord` (`<`, `<=`,
 `>`, `>=`), so generic code can compare or compute on `&T`, `&mut T`, slice elements `xs[i]`,
-fields, and `a.*` without requiring `T: Copy`. The two are separate interfaces: `order::Ord` does
-not imply `ops::Eq`, so a generic function that compares with `==` as well as `<` bounds both
-(`K: order::Ord + ops::Eq`). A compound assignment such as `p += q` is `p = p + q`
+fields, and `a.*` without requiring `T: Copy`. `order::Ord` requires `ops::Eq` (`interface Ord: ops::Eq`), so a `K: order::Ord` bound gives
+you `==` and `!=` as well as `<`, `<=`, `>`, and `>=` (and `$derive(Ord)` derives `Eq`
+automatically). A compound assignment such as `p += q` is `p = p + q`
 on a type that implements `Add`, so it needs no interface of its own. A generic function bounded by
 one, `fn sum3<T: ops::Add<Output = T>>(a: &T, b: &T, c: &T) -> T { a + b + c }`, takes records and
 the built-in numbers alike.
