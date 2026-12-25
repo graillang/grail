@@ -112,5 +112,13 @@ for (const backend of ['llvm', 'native']) {
     ok(`${backend} range negative ${i + 1}`, ran.signal === 'SIGABRT' && ran.stderr.includes(`index ${last} out of bounds`), ran.stderr);
   }
 }
+// Mask .bitmask() across all 6 mask shapes on both native and LLVM backends.
+for (const backend of ['llvm', 'native']) {
+  const exe = compileProgram(compiler, [join(root, 'tests/simd/bitmask.grl')], work, {
+    name: `bitmask-${backend}`, target: 'x86_64', backend, overflow: 'checked', verifyFacts: false,
+  });
+  const ran = spawnSync(exe, [], { encoding: 'utf8' });
+  ok(`${backend} mask bitmask`, ran.status === 0 && ran.stdout === 'BITMASK OK\n', ran.stderr);
+}
 if (failed) process.exit(1);
 console.log('test-simd: ok');
