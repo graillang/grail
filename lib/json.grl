@@ -1134,55 +1134,109 @@ fn insert_or_dup<a, d>(
     members.push(Member { key: key, value: value });
     true
 }
+fn json_plain_stop8(w: u64) -> u64 {
+    ones: u64 = 0x0101_0101_0101_0101;
+    xq := w ^ 0x2222_2222_2222_2222;
+    xb := w ^ 0x5C5C_5C5C_5C5C_5C5C;
+    (w.wrap_sub(0x2020_2020_2020_2020) | w | xq.wrap_sub(ones) | xb.wrap_sub(ones))
+        & 0x8080_8080_8080_8080
+}
+
 fn parse_object(text: &[u8], cur: &mut Cursor) -> Value {
     if cur.depth >= cur.max_depth {
         err_at := cur.pos;
         return fail_val(cur, ERR_TOO_DEEP, err_at);
     }
     cur.depth = cur.depth.wrap_add(1);
-    cur.pos = cur.pos.wrap_add(1);
     n := text.len();
     data := text.data_addr();
+    mut p := cur.pos.wrap_add(1);
     unsafe {
-        if (cur.pos < n) && (from_exposed<u8>(data.wrap_add(cur.pos)).read() <= 32) {
-            skip_ws(text, cur);
+        if p >= n {
+            return fail_wrong(text, cur, p);
         }
-        if (cur.pos < n) && (from_exposed<u8>(data.wrap_add(cur.pos)).read() == b'}') {
-            cur.pos = cur.pos.wrap_add(1);
+        mut first_b := from_exposed<u8>(data.wrap_add(p)).read();
+        if first_b <= 32 {
+            cur.pos = p;
+            skip_ws(text, cur);
+            p = cur.pos;
+            if p >= n {
+                return fail_wrong(text, cur, p);
+            }
+            first_b = from_exposed<u8>(data.wrap_add(p)).read();
+        }
+        if first_b == b'}' {
+            cur.pos = p.wrap_add(1);
             cur.depth = cur.depth.wrap_sub(1);
             return Value::Object([]Member());
         }
         mut members := []Member::with_capacity(6);
         mut key_sig: u64 = 0;
+        mut kb0 := first_b;
         loop {
-            mut p := cur.pos;
-            if (p < n) && (from_exposed<u8>(data.wrap_add(p)).read() <= 32) {
-                skip_ws(text, cur);
-                p = cur.pos;
-            }
             at := p;
-            if (p >= n) || (from_exposed<u8>(data.wrap_add(p)).read() != b'"') {
+            if kb0 != b'"' {
                 return fail_wrong(text, cur, p);
             }
             kstart := p.wrap_add(1);
-            mut ki := kstart;
-            while ki < n {
-                kb := from_exposed<u8>(data.wrap_add(ki)).read();
-                if PLAIN_STR[kb.u64()] == 0 {
-                    break;
-                }
-                ki = ki.wrap_add(1);
-            }
             mut bit: u64 = 0;
-            key := if (ki < n) && (from_exposed<u8>(data.wrap_add(ki)).read() == b'"') {
-                klen := ki.wrap_sub(kstart);
-                k0: u64 = if klen == 0 {
-                    0
+            mut got_colon := false;
+            mut key_ok := false;
+            mut ki := kstart;
+            mut k0_fast: u64 = 0;
+            if kstart.wrap_add(8) <= n {
+                kw := from_exposed<u64>(data.wrap_add(kstart)).read_unaligned();
+                kstop := json_plain_stop8(kw);
+                if kstop != 0 {
+                    step := kstop.trailing_zeros().u64() >> 3;
+                    ki = kstart.wrap_add(step);
+                    if ((kw >> (step << 3)) & 255) == 34 {
+                        key_ok = true;
+                        k0_fast = if step == 0 { 0 } else { kw & 255 };
+                        if (step <= 6) && (((kw >> (step.wrap_add(1) << 3)) & 255) == 58) {
+                            got_colon = true;
+                            p = ki.wrap_add(2);
+                        } else {
+                            p = ki.wrap_add(1);
+                        }
+                    }
                 } else {
-                    from_exposed<u8>(data.wrap_add(kstart)).read().u64()
-                };
-                bit = 1u64 << (klen.wrap_mul(31).wrap_add(k0) & 63);
-                p = ki.wrap_add(1);
+                    ki = kstart.wrap_add(8);
+                    while ki < n {
+                        kb := from_exposed<u8>(data.wrap_add(ki)).read();
+                        if PLAIN_STR[kb.u64()] == 0 {
+                            break;
+                        }
+                        ki = ki.wrap_add(1);
+                    }
+                    if (ki < n) && (from_exposed<u8>(data.wrap_add(ki)).read() == b'"') {
+                        key_ok = true;
+                        k0_fast = kw & 255;
+                        p = ki.wrap_add(1);
+                    }
+                }
+            } else {
+                while ki < n {
+                    kb := from_exposed<u8>(data.wrap_add(ki)).read();
+                    if PLAIN_STR[kb.u64()] == 0 {
+                        break;
+                    }
+                    ki = ki.wrap_add(1);
+                }
+                if (ki < n) && (from_exposed<u8>(data.wrap_add(ki)).read() == b'"') {
+                    key_ok = true;
+                    klen_s := ki.wrap_sub(kstart);
+                    k0_fast = if klen_s == 0 {
+                        0
+                    } else {
+                        from_exposed<u8>(data.wrap_add(kstart)).read().u64()
+                    };
+                    p = ki.wrap_add(1);
+                }
+            }
+            key := if key_ok {
+                klen := ki.wrap_sub(kstart);
+                bit = 1u64 << (klen.wrap_mul(31).wrap_add(k0_fast) & 63);
                 text[kstart..ki].to_str_unchecked().to_string()
             } else {
                 cur.pos = at;
@@ -1201,53 +1255,139 @@ fn parse_object(text: &[u8], cur: &mut Cursor) -> Value {
                 bit = 1u64 << (klen.wrap_mul(31).wrap_add(k0) & 63);
                 ks
             };
-            if (p < n) && (from_exposed<u8>(data.wrap_add(p)).read() <= 32) {
-                cur.pos = p;
-                skip_ws(text, cur);
-                p = cur.pos;
-            }
-            if (p >= n) || (from_exposed<u8>(data.wrap_add(p)).read() != b':') {
-                return fail_wrong(text, cur, p);
-            }
-            p = p.wrap_add(1);
-            if (p < n) && (from_exposed<u8>(data.wrap_add(p)).read() <= 32) {
-                cur.pos = p;
-                skip_ws(text, cur);
-                p = cur.pos;
+            if !got_colon {
+                if p >= n {
+                    return fail_wrong(text, cur, p);
+                }
+                mut cb := from_exposed<u8>(data.wrap_add(p)).read();
+                if cb <= 32 {
+                    cur.pos = p;
+                    skip_ws(text, cur);
+                    p = cur.pos;
+                    if p >= n {
+                        return fail_wrong(text, cur, p);
+                    }
+                    cb = from_exposed<u8>(data.wrap_add(p)).read();
+                }
+                if cb != b':' {
+                    return fail_wrong(text, cur, p);
+                }
+                p = p.wrap_add(1);
             }
             if p >= n {
                 return fail_val(cur, ERR_UNEXPECTED_END, p);
             }
-            vb := from_exposed<u8>(data.wrap_add(p)).read();
-            value := if vb == b'"' {
+            mut vb := from_exposed<u8>(data.wrap_add(p)).read();
+            if vb <= 32 {
                 cur.pos = p;
-                sv := parse_string(text, cur);
-                if cur.err_kind != ERR_NONE {
-                    return Value::Null;
+                skip_ws(text, cur);
+                p = cur.pos;
+                if p >= n {
+                    return fail_val(cur, ERR_UNEXPECTED_END, p);
                 }
-                Value::Str(sv)
-            } else if (vb.wrap_sub(48) <= 9) || (vb == b'-') {
+                vb = from_exposed<u8>(data.wrap_add(p)).read();
+            }
+            value := if vb == b'"' {
+                sstart := p.wrap_add(1);
+                mut si := sstart;
+                mut str_fast := false;
+                if sstart.wrap_add(16) <= n {
+                    sw0 := from_exposed<u64>(data.wrap_add(sstart)).read_unaligned();
+                    st0 := json_plain_stop8(sw0);
+                    if st0 != 0 {
+                        step := st0.trailing_zeros().u64() >> 3;
+                        if ((sw0 >> (step << 3)) & 255) == 34 {
+                            si = sstart.wrap_add(step);
+                            str_fast = true;
+                        }
+                    } else {
+                        sw1 := from_exposed<u64>(
+                            data.wrap_add(sstart.wrap_add(8))
+                        ).read_unaligned();
+                        st1 := json_plain_stop8(sw1);
+                        if st1 != 0 {
+                            step := st1.trailing_zeros().u64() >> 3;
+                            if ((sw1 >> (step << 3)) & 255) == 34 {
+                                si = sstart.wrap_add(8).wrap_add(step);
+                                str_fast = true;
+                            }
+                        }
+                    }
+                }
+                if str_fast {
+                    p = si.wrap_add(1);
+                    Value::Str(text[sstart..si].to_str_unchecked().to_string())
+                } else {
+                    cur.pos = p;
+                    sv := parse_string(text, cur);
+                    if cur.err_kind != ERR_NONE {
+                        return Value::Null;
+                    }
+                    p = cur.pos;
+                    Value::Str(sv)
+                }
+            } else if (vb.wrap_sub(49) < 9) && (p.wrap_add(8) <= n) {
+                nw := from_exposed<u64>(data.wrap_add(p)).read_unaligned();
+                sub := nw ^ 0x3030_3030_3030_3030;
+                nd := (sub | sub.wrap_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
+                if nd != 0 {
+                    k := nd.trailing_zeros().u64() >> 3;
+                    nb := ((nw >> (k << 3)) & 255).wrap_u8();
+                    if (nb != b'.') && ((nb | 32) != b'e') {
+                        sh := (8u64.wrap_sub(k)) << 3;
+                        p = p.wrap_add(k);
+                        Value::Int(json_swar8_dec(sub << sh).wrap_i64())
+                    } else {
+                        cur.pos = p;
+                        nv := parse_number(text, cur);
+                        if cur.err_kind != ERR_NONE {
+                            return Value::Null;
+                        }
+                        p = cur.pos;
+                        nv
+                    }
+                } else {
+                    nb: u8 = if p.wrap_add(8) < n {
+                        from_exposed<u8>(data.wrap_add(p.wrap_add(8))).read()
+                    } else {
+                        0
+                    };
+                    if (nb.wrap_sub(48) > 9) && (nb != b'.') && ((nb | 32) != b'e') {
+                        p = p.wrap_add(8);
+                        Value::Int(json_swar8_dec(sub).wrap_i64())
+                    } else {
+                        cur.pos = p;
+                        nv := parse_number(text, cur);
+                        if cur.err_kind != ERR_NONE {
+                            return Value::Null;
+                        }
+                        p = cur.pos;
+                        nv
+                    }
+                }
+            } else if (vb == b'0') || (vb == b'-') || (vb.wrap_sub(49) < 9) {
                 cur.pos = p;
                 nv := parse_number(text, cur);
                 if cur.err_kind != ERR_NONE {
                     return Value::Null;
                 }
+                p = cur.pos;
                 nv
             } else if (vb == b't')
                 && (p.wrap_add(4) <= n)
                 && (from_exposed<u32>(data.wrap_add(p)).read_unaligned() == 0x65757274u32) {
-                cur.pos = p.wrap_add(4);
+                p = p.wrap_add(4);
                 Value::Bool(true)
             } else if (vb == b'f')
                 && (p.wrap_add(5) <= n)
                 && (from_exposed<u32>(data.wrap_add(p)).read_unaligned() == 0x736c6166u32)
                 && (from_exposed<u8>(data.wrap_add(p.wrap_add(4))).read() == b'e') {
-                cur.pos = p.wrap_add(5);
+                p = p.wrap_add(5);
                 Value::Bool(false)
             } else if (vb == b'n')
                 && (p.wrap_add(4) <= n)
                 && (from_exposed<u32>(data.wrap_add(p)).read_unaligned() == 0x6c6c756eu32) {
-                cur.pos = p.wrap_add(4);
+                p = p.wrap_add(4);
                 Value::Null
             } else {
                 cur.pos = p;
@@ -1255,6 +1395,7 @@ fn parse_object(text: &[u8], cur: &mut Cursor) -> Value {
                 if cur.err_kind != ERR_NONE {
                     return Value::Null;
                 }
+                p = cur.pos;
                 ov
             };
             if (key_sig & bit) != 0 {
@@ -1265,12 +1406,12 @@ fn parse_object(text: &[u8], cur: &mut Cursor) -> Value {
                 key_sig = key_sig | bit;
                 members.push(Member { key: key, value: value });
             }
-            p = cur.pos;
             if p >= n {
                 return fail_val(cur, ERR_UNEXPECTED_END, p);
             }
             mut c := from_exposed<u8>(data.wrap_add(p)).read();
             if c <= 32 {
+                cur.pos = p;
                 skip_ws(text, cur);
                 p = cur.pos;
                 if p >= n {
@@ -1278,16 +1419,31 @@ fn parse_object(text: &[u8], cur: &mut Cursor) -> Value {
                 }
                 c = from_exposed<u8>(data.wrap_add(p)).read();
             }
-            cur.pos = p.wrap_add(1);
+            p = p.wrap_add(1);
             if c == b'}' {
+                cur.pos = p;
                 cur.depth = cur.depth.wrap_sub(1);
                 return Value::Object(members);
             }
             if c != b',' {
-                return fail_val(cur, ERR_UNEXPECTED_BYTE, p);
+                return fail_val(cur, ERR_UNEXPECTED_BYTE, p.wrap_sub(1));
             }
             if members.len() >= SCAN_LIMIT {
+                cur.pos = p;
                 break;
+            }
+            if p >= n {
+                return fail_wrong(text, cur, p);
+            }
+            kb0 = from_exposed<u8>(data.wrap_add(p)).read();
+            if kb0 <= 32 {
+                cur.pos = p;
+                skip_ws(text, cur);
+                p = cur.pos;
+                if p >= n {
+                    return fail_wrong(text, cur, p);
+                }
+                kb0 = from_exposed<u8>(data.wrap_add(p)).read();
             }
         }
         return parse_object_large(text, cur, members);
@@ -1558,22 +1714,13 @@ fn parse_string(text: &[u8], cur: &mut Cursor) -> string {
     if i < n {
         unsafe {
             data := text.data_addr();
-            ones: u64 = 0x0101_0101_0101_0101;
-            highs: u64 = 0x8080_8080_8080_8080;
-            all: u64 = 0xFFFF_FFFF_FFFF_FFFF;
             while i.wrap_add(8) <= n {
                 w := from_exposed<u64>(data.wrap_add(i)).read_unaligned();
-                xq := w ^ 0x2222_2222_2222_2222;
-                xb := w ^ 0x5C5C_5C5C_5C5C_5C5C;
-                stop := (
-                    w.wrap_sub(0x2020_2020_2020_2020) | w | (xq.wrap_sub(ones) & (xq ^ all)) | (
-                        xb.wrap_sub(ones) & (xb ^ all)
-                    )
-                )
-                    & highs;
+                stop := json_plain_stop8(w);
                 if stop != 0 {
-                    i = i.wrap_add(stop.trailing_zeros().u64() >> 3);
-                    if from_exposed<u8>(data.wrap_add(i)).read() == b'"' {
+                    step := stop.trailing_zeros().u64() >> 3;
+                    i = i.wrap_add(step);
+                    if ((w >> (step << 3)) & 255) == 34 {
                         cur.pos = i.wrap_add(1);
                         return text[start..i].to_str_unchecked().to_string();
                     }
