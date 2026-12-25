@@ -42,7 +42,7 @@ fn is_ascii_alpha(b: u8) -> bool {
 }
 
 fn is_word_byte(b: u8) -> bool {
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
 }
 
 // Higher score = rarer byte in code/logs (better SIMD filter selectivity).
@@ -148,7 +148,8 @@ fn bset_word() -> ByteSet {
     mut r := bset_range(bset_empty(), 48, 57, false);
     r = bset_range(r, 65, 90, false);
     r = bset_range(r, 97, 122, false);
-    bset_set(r, 95)
+    r = bset_set(r, 95);
+    bset_range(r, 128, 255, false)
 }
 
 fn bset_space() -> ByteSet {
@@ -448,10 +449,33 @@ impl<a> Parser<a> {
             if ec == 66 { self.pos = self.pos.wrap_add(1); return self.make_anchor(ANC_NWORD); }
             if ec == 65 { self.pos = self.pos.wrap_add(1); return self.make_anchor(ANC_BOT); }
             if ec == 122 || ec == 90 { self.pos = self.pos.wrap_add(1); return self.make_anchor(ANC_EOT); }
+            if ec == 112 || ec == 80 { return self.fail("unsupported Unicode property escape \\p"); }
             if Some(b) := self.parse_escape_byte() {
                 return self.make_byte(b, self.icase);
             }
             return self.make_empty();
+        }
+        if c == 42 || c == 43 || c == 63 {
+            return self.fail("nothing to repeat");
+        }
+        // Group multi-byte UTF-8 codepoint into a single atom so `é?` or `雪+` repeats the full codepoint!
+        if c >= 192 {
+            mut ulen: u64 = 1;
+            if c >= 240 { ulen = 4; }
+            else if c >= 224 { ulen = 3; }
+            else { ulen = 2; }
+            if self.pos.wrap_add(ulen) <= self.src.len() {
+                mut parts := []u64();
+                for k in 0..ulen {
+                    b := self.src[self.pos.wrap_add(k)];
+                    parts.push(self.make_byte(b, false));
+                }
+                self.pos = self.pos.wrap_add(ulen);
+                return self.push(HirNode {
+                    kind: HIR_CONCAT, byte_val: 0, icase: false, greedy: true, anchor: 0,
+                    bset: bset_empty(), rep_min: 0, rep_max: 0, child: 0, items: parts
+                });
+            }
         }
         self.pos = self.pos.wrap_add(1);
         self.make_byte(c, self.icase)
