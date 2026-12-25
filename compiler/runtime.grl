@@ -1654,7 +1654,7 @@ fn rt_slab_give_empty_locked(slab: u64) -> u64 {
     raw_store(slab + 48, 0);
     raw_store(slab + 96, 0);
     ec := raw_load(state + 1128);
-    if 3 < ec {
+    if 255 < ec {
         // Return 60 KiB of the 64 KiB slab back to the OS; first 4 KiB page holds the intrusive link.
         rt_syscall_low(28, slab.wrap_add(4096), 61440, 4);
     }
@@ -1731,6 +1731,15 @@ fn rt_clear_range(p: u64, from: u64, to: u64) -> u64 {
 }
 fn rt_zero(p: u64, n: u64) -> u64 {
     mut i: u64 = 0;
+    words := n & 18446744073709551608;
+    while i < words {
+        raw_store(p.wrap_add(i), 0);
+        i = i.wrap_add(8);
+    }
+    if i.wrap_add(4) <= n {
+        raw_store32(p.wrap_add(i), 0);
+        i = i.wrap_add(4);
+    }
     while i < n {
         raw_putbyte(p.wrap_add(i), 0);
         i = i.wrap_add(1);
@@ -1769,6 +1778,9 @@ fn rt_alloc_large_locked(n: u64, from: u64, clear: u64) -> u64 {
     if rt_error(arena) {
         return 0;
     }
+    if 4194303 < mapsize {
+        rt_syscall_low(28, arena, mapsize, 14);
+    }
     raw_store(arena, raw_load(state + 32));
     raw_store(arena + 8, mapsize);
     raw_store(state + 32, arena);
@@ -1792,7 +1804,7 @@ fn rt_free_large_locked(p: u64) -> u64 {
             count = count.wrap_add(1);
             cur = raw_load(cur + 56);
         }
-        mut limit: u64 = 2;
+        mut limit: u64 = 8;
         if 262144 < mapsize {
             limit = 1;
         }
@@ -2546,6 +2558,9 @@ fn rt_grow(ptr: u64, used: u64, need: u64) -> u64 {
             rt_allocator_unlock();
             rt_oom(need);
         }
+        if 4194303 < new_map {
+            rt_syscall_low(28, moved, new_map, 14);
+        }
         raw_store(link, moved);
         raw_store(moved + 8, new_map);
         raw_store(moved + 48, new_map.wrap_sub(64));
@@ -2602,6 +2617,9 @@ fn rt_grow_raw(ptr: u64, used: u64, need: u64) -> u64 {
         if rt_error(moved) {
             rt_allocator_unlock();
             rt_oom(need);
+        }
+        if 4194303 < new_map {
+            rt_syscall_low(28, moved, new_map, 14);
         }
         raw_store(link, moved);
         raw_store(moved + 8, new_map);
@@ -12094,34 +12112,72 @@ fn rt_fmt_raw(acc: u64, p: u64, n: u64) -> u64 {
     return 0;
 }
 // The decimal digits of v, written straight onto the end of acc: one reservation, no buffer, the
-// length found by comparison and two digits per division.
+// length found by binary reduction and 8 / 4 digits written at a time by SWAR parallel halving.
 fn rt_fmt_num(acc: u64, v: u64) -> u64 {
-    mut n := 1;
-    mut p := 10;
-    while (n < 20) & (p - 1 < v) {
-        n += 1;
-        if n < 20 {
-            p = p * 10;
-        }
+    mut n: u64 = 1;
+    mut q := v;
+    if 99999999 < q {
+        n = n.wrap_add(8);
+        q = q / 100000000;
     }
-    have := raw_load(acc + 8);
-    rt_reserveb(acc, have + n);
-    base := raw_load(acc) + have;
+    if 99999999 < q {
+        n = n.wrap_add(8);
+        q = q / 100000000;
+    }
+    if 9999 < q {
+        n = n.wrap_add(4);
+        q = q / 10000;
+    }
+    if 99 < q {
+        n = n.wrap_add(2);
+        q = q / 100;
+    }
+    if 9 < q {
+        n = n.wrap_add(1);
+    }
+    have := raw_load(acc.wrap_add(8));
+    end := have.wrap_add(n);
+    if raw_load(acc.wrap_add(16)) < end {
+        rt_reserveb(acc, end);
+    }
+    mut at := raw_load(acc).wrap_add(end);
     mut r := v;
-    mut k := n;
-    while 1 < k {
-        q := r / 100;
-        d := r - q * 100;
-        t := d / 10;
-        raw_putbyte(base + k - 1, 48 + d - t * 10);
-        raw_putbyte(base + k - 2, 48 + t);
-        r = q;
-        k -= 2;
+    mut rem := n;
+    while 7 < rem {
+        hi := r / 100000000;
+        x := r.wrap_sub(hi.wrap_mul(100000000));
+        a := x / 10000;
+        b := x.wrap_sub(a.wrap_mul(10000));
+        w := a | (b << 32);
+        c := (w.wrap_mul(10486) >> 20) & 545460846719;
+        y := c | (w.wrap_sub(c.wrap_mul(100)) << 16);
+        d := (y.wrap_mul(103) >> 10) & 4222189076152335;
+        z := d | (y.wrap_sub(d.wrap_mul(10)) << 8);
+        at = at.wrap_sub(8);
+        raw_store(at, z | 3472328296227680304);
+        rem = rem.wrap_sub(8);
+        r = hi;
     }
-    if k == 1 {
-        raw_putbyte(base, 48 + r);
+    if 3 < rem {
+        hi := r / 10000;
+        x := r.wrap_sub(hi.wrap_mul(10000));
+        c := x.wrap_mul(10486) >> 20;
+        y := c | (x.wrap_sub(c.wrap_mul(100)) << 16);
+        d := (y.wrap_mul(103) >> 10) & 983055;
+        z := d | (y.wrap_sub(d.wrap_mul(10)) << 8);
+        at = at.wrap_sub(4);
+        raw_store32(at, z | 808464432);
+        rem = rem.wrap_sub(4);
+        r = hi;
     }
-    raw_store(acc + 8, have + n);
+    while rem != 0 {
+        t := r / 10;
+        at = at.wrap_sub(1);
+        raw_putbyte(at, 48.wrap_add(r.wrap_sub(t.wrap_mul(10))));
+        r = t;
+        rem = rem.wrap_sub(1);
+    }
+    raw_store(acc.wrap_add(8), end);
     return 0;
 }
 // `{:x}` / `{:X}` / `{:b}` / `{:o}`: v in `base` (16, 2 or 8). The low byte of `flags` is the value's
@@ -13692,13 +13748,104 @@ fn rt_push_char(acc: u64, b: u64) -> u64 {
 
 // Byte-lexicographic comparison of two byte sequences / strings / views (op as in rt_int).
 fn rt_seq_cmp(op: u64, a: u64, b: u64) -> u64 {
-    n := rt_len(a);
-    m := rt_len(b);
-    mut i := 0;
+    n := raw_load(a.wrap_add(8));
+    m := raw_load(b.wrap_add(8));
+    is_eq := (op == 258) | (op == 259);
+    if is_eq {
+        if n != m {
+            return op == 259;
+        }
+        if n == 0 {
+            return op == 258;
+        }
+        p := raw_load(a);
+        q := raw_load(b);
+        if p == q {
+            return op == 258;
+        }
+        mut eq: u64 = 1;
+        if n < 4 {
+            mid := n >> 1;
+            last := n.wrap_sub(1);
+            if (raw_byte(p) != raw_byte(q)) | (raw_byte(p.wrap_add(mid)) != raw_byte(q.wrap_add(mid))) | (raw_byte(p.wrap_add(last)) != raw_byte(q.wrap_add(last))) {
+                eq = 0;
+            }
+        } else if n <= 8 {
+            off := n.wrap_sub(4);
+            if (raw_load32(p) != raw_load32(q)) | (raw_load32(p.wrap_add(off)) != raw_load32(q.wrap_add(off))) {
+                eq = 0;
+            }
+        } else if n <= 16 {
+            off := n.wrap_sub(8);
+            if (raw_load(p) != raw_load(q)) | (raw_load(p.wrap_add(off)) != raw_load(q.wrap_add(off))) {
+                eq = 0;
+            }
+        } else {
+            mut i: u64 = 0;
+            while i.wrap_add(32) <= n {
+                d0 := raw_load(p.wrap_add(i)) ^ raw_load(q.wrap_add(i));
+                d1 := raw_load(p.wrap_add(i.wrap_add(8))) ^ raw_load(q.wrap_add(i.wrap_add(8)));
+                d2 := raw_load(p.wrap_add(i.wrap_add(16))) ^ raw_load(q.wrap_add(i.wrap_add(16)));
+                d3 := raw_load(p.wrap_add(i.wrap_add(24))) ^ raw_load(q.wrap_add(i.wrap_add(24)));
+                if (d0 | d1 | d2 | d3) != 0 {
+                    eq = 0;
+                    break;
+                }
+                i = i.wrap_add(32);
+            }
+            if eq != 0 {
+                while i.wrap_add(8) <= n {
+                    if raw_load(p.wrap_add(i)) != raw_load(q.wrap_add(i)) {
+                        eq = 0;
+                        break;
+                    }
+                    i = i.wrap_add(8);
+                }
+                if eq != 0 {
+                    off := n.wrap_sub(8);
+                    if raw_load(p.wrap_add(off)) != raw_load(q.wrap_add(off)) {
+                        eq = 0;
+                    }
+                }
+            }
+        }
+        if op == 258 {
+            return eq;
+        }
+        return eq == 0;
+    }
+    p := raw_load(a);
+    q := raw_load(b);
+    mut k := n;
+    if m < n {
+        k = m;
+    }
+    mut i: u64 = 0;
+    while i.wrap_add(32) <= k {
+        d0 := raw_load(p.wrap_add(i)) ^ raw_load(q.wrap_add(i));
+        d1 := raw_load(p.wrap_add(i.wrap_add(8))) ^ raw_load(q.wrap_add(i.wrap_add(8)));
+        d2 := raw_load(p.wrap_add(i.wrap_add(16))) ^ raw_load(q.wrap_add(i.wrap_add(16)));
+        d3 := raw_load(p.wrap_add(i.wrap_add(24))) ^ raw_load(q.wrap_add(i.wrap_add(24)));
+        if (d0 | d1 | d2 | d3) != 0 {
+            break;
+        }
+        i = i.wrap_add(32);
+    }
+    while i.wrap_add(8) <= k {
+        if raw_load(p.wrap_add(i)) != raw_load(q.wrap_add(i)) {
+            break;
+        }
+        i = i.wrap_add(8);
+    }
+    if i.wrap_add(4) <= k {
+        if raw_load32(p.wrap_add(i)) == raw_load32(q.wrap_add(i)) {
+            i = i.wrap_add(4);
+        }
+    }
     mut order := 1; // 0 less, 1 equal, 2 greater
-    while (i < n) & (i < m) {
-        x := rt_atb(a, i);
-        y := rt_atb(b, i);
+    while i < k {
+        x := raw_byte(p.wrap_add(i));
+        y := raw_byte(q.wrap_add(i));
         if x != y {
             if x < y {
                 order = 0;
@@ -13707,7 +13854,7 @@ fn rt_seq_cmp(op: u64, a: u64, b: u64) -> u64 {
             }
             break;
         }
-        i += 1;
+        i = i.wrap_add(1);
     }
     if order == 1 {
         if n < m {
@@ -13716,12 +13863,6 @@ fn rt_seq_cmp(op: u64, a: u64, b: u64) -> u64 {
         if m < n {
             order = 2;
         }
-    }
-    if op == 258 {
-        return order == 1;
-    }
-    if op == 259 {
-        return order != 1;
     }
     if op == 60 {
         return order == 0;
