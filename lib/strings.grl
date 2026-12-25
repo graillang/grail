@@ -647,6 +647,285 @@ fn swar_lowest_byte(found: u64) -> u64 {
     found.trailing_zeros().u64() >> 3
 }
 
+struct MaskBuf32 {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+fn mask_buf_mut<a>(_anchor: &a mut MaskBuf32, addr: u64) -> &a mut [32]u8 {
+    unsafe {
+        from_exposed<[32]u8>(addr).as_mut()
+    }
+}
+
+fn find_simd_u32(
+    text: &[u8],
+    start: u64,
+    limit: u64,
+    packed_meta: u64,
+    w0: u32,
+    w1: u32
+) -> u64 {
+    first := (packed_meta & 0xFF).wrap_u8();
+    mid := ((packed_meta >> 8) & 0xFF).wrap_u8();
+    last := ((packed_meta >> 16) & 0xFF).wrap_u8();
+    mid_off := (packed_meta >> 24) & 0xFF;
+    off := (packed_meta >> 32) & 0xFF;
+    tail := (packed_meta >> 40) & 0xFF;
+    vf := u8x32::splat(first);
+    vm := u8x32::splat(mid);
+    vl := u8x32::splat(last);
+    v01 := u8x32::splat(1);
+    v00 := u8x32::splat(0);
+    data := text.data_addr();
+    dm_base := data.wrap_add(mid_off);
+    de_base := data.wrap_add(off);
+    mut i := start;
+    mut mb := MaskBuf32 { a: 0, b: 0, c: 0, d: 0 };
+    unsafe {
+        mp := (&mut mb.a).ptr().expose();
+        while i.wrap_add(64) <= limit {
+            a0 := data.wrap_add(i);
+            m0 := dm_base.wrap_add(i);
+            e0 := de_base.wrap_add(i);
+            h0 := u8x32::load(block32_ptr(text, a0), 0).eq(vf)
+                & u8x32::load(block32_ptr(text, m0), 0).eq(vm)
+                & u8x32::load(block32_ptr(text, e0), 0).eq(vl);
+            h1 := u8x32::load(block32_ptr(text, a0.wrap_add(32)), 0).eq(vf)
+                & u8x32::load(block32_ptr(text, m0.wrap_add(32)), 0).eq(vm)
+                & u8x32::load(block32_ptr(text, e0.wrap_add(32)), 0).eq(vl);
+            if (h0 | h1).any() {
+                h0_any := h0.any();
+                win := i.wrap_add(if h0_any { 0 } else { 32 });
+                s0 := m8x32::splat(h0_any);
+                s0
+                    .select(h0.select(v01, v00), h1.select(v01, v00))
+                    .store(mask_buf_mut(&mut mb, mp), 0);
+                f0 := from_exposed<u64>(mp).read_unaligned();
+                f1 := from_exposed<u64>(mp.wrap_add(8)).read_unaligned();
+                f2 := from_exposed<u64>(mp.wrap_add(16)).read_unaligned();
+                f3 := from_exposed<u64>(mp.wrap_add(24)).read_unaligned();
+                k01: u64 = if f0 != 0 { 0 } else { 8 };
+                fm01: u64 = if f0 != 0 { f0 } else { f1 };
+                k23: u64 = if f2 != 0 { 16 } else { 24 };
+                fm23: u64 = if f2 != 0 { f2 } else { f3 };
+                first_m: u64 = if fm01 != 0 { fm01 } else { fm23 };
+                first_k: u64 = if fm01 != 0 { k01 } else { k23 };
+                hit0 := win.wrap_add(first_k).wrap_add(first_m.trailing_zeros().u64() >> 3);
+                hp0 := data.wrap_add(hit0);
+                if (
+                    (from_exposed<u32>(hp0).read_unaligned() ^ w0) | (
+                        from_exposed<u32>(hp0.wrap_add(tail)).read_unaligned() ^ w1
+                    )
+                )
+                    == 0 {
+                    return hit0;
+                }
+                mut k := first_k;
+                mut cur := first_m & first_m.wrap_sub(1);
+                while true {
+                    while cur != 0 {
+                        hit := win.wrap_add(k).wrap_add(cur.trailing_zeros().u64() >> 3);
+                        hp := data.wrap_add(hit);
+                        if (
+                            (from_exposed<u32>(hp).read_unaligned() ^ w0) | (
+                                from_exposed<u32>(hp.wrap_add(tail)).read_unaligned() ^ w1
+                            )
+                        )
+                            == 0 {
+                            return hit;
+                        }
+                        cur = cur & cur.wrap_sub(1);
+                    }
+                    k = k.wrap_add(8);
+                    if k >= 32 {
+                        break;
+                    }
+                    cur = if k == 8 { f1 } else if k == 16 { f2 } else { f3 };
+                }
+                i = win.wrap_add(32);
+                continue;
+            }
+            i = i.wrap_add(64);
+        }
+        while i.wrap_add(32) <= limit {
+            hm := u8x32::load(block32_ptr(text, data.wrap_add(i)), 0).eq(vf)
+                & u8x32::load(block32_ptr(text, dm_base.wrap_add(i)), 0).eq(vm)
+                & u8x32::load(block32_ptr(text, de_base.wrap_add(i)), 0).eq(vl);
+            if hm.any() {
+                hm.select(v01, v00).store(mask_buf_mut(&mut mb, mp), 0);
+                mut k: u64 = 0;
+                while k < 32 {
+                    mut cur := from_exposed<u64>(mp.wrap_add(k)).read_unaligned();
+                    while cur != 0 {
+                        hit := i.wrap_add(k).wrap_add(cur.trailing_zeros().u64() >> 3);
+                        hp := data.wrap_add(hit);
+                        if (
+                            (from_exposed<u32>(hp).read_unaligned() ^ w0) | (
+                                from_exposed<u32>(hp.wrap_add(tail)).read_unaligned() ^ w1
+                            )
+                        )
+                            == 0 {
+                            return hit;
+                        }
+                        cur = cur & cur.wrap_sub(1);
+                    }
+                    k = k.wrap_add(8);
+                }
+            }
+            i = i.wrap_add(32);
+        }
+        while i < limit {
+            hp := data.wrap_add(i);
+            if (
+                (from_exposed<u32>(hp).read_unaligned() ^ w0) | (
+                    from_exposed<u32>(hp.wrap_add(tail)).read_unaligned() ^ w1
+                )
+            )
+                == 0 {
+                return i;
+            }
+            i = i.wrap_add(1);
+        }
+    }
+    text.len()
+}
+
+fn find_simd_u64(
+    text: &[u8],
+    start: u64,
+    limit: u64,
+    packed_meta: u64,
+    w0: u64,
+    w1: u64
+) -> u64 {
+    first := (packed_meta & 0xFF).wrap_u8();
+    mid := ((packed_meta >> 8) & 0xFF).wrap_u8();
+    last := ((packed_meta >> 16) & 0xFF).wrap_u8();
+    mid_off := (packed_meta >> 24) & 0xFF;
+    off := (packed_meta >> 32) & 0xFF;
+    tail := (packed_meta >> 40) & 0xFF;
+    vf := u8x32::splat(first);
+    vm := u8x32::splat(mid);
+    vl := u8x32::splat(last);
+    v01 := u8x32::splat(1);
+    v00 := u8x32::splat(0);
+    data := text.data_addr();
+    dm_base := data.wrap_add(mid_off);
+    de_base := data.wrap_add(off);
+    mut i := start;
+    mut mb := MaskBuf32 { a: 0, b: 0, c: 0, d: 0 };
+    unsafe {
+        mp := (&mut mb.a).ptr().expose();
+        while i.wrap_add(64) <= limit {
+            a0 := data.wrap_add(i);
+            m0 := dm_base.wrap_add(i);
+            e0 := de_base.wrap_add(i);
+            h0 := u8x32::load(block32_ptr(text, a0), 0).eq(vf)
+                & u8x32::load(block32_ptr(text, m0), 0).eq(vm)
+                & u8x32::load(block32_ptr(text, e0), 0).eq(vl);
+            h1 := u8x32::load(block32_ptr(text, a0.wrap_add(32)), 0).eq(vf)
+                & u8x32::load(block32_ptr(text, m0.wrap_add(32)), 0).eq(vm)
+                & u8x32::load(block32_ptr(text, e0.wrap_add(32)), 0).eq(vl);
+            if (h0 | h1).any() {
+                h0_any := h0.any();
+                win := i.wrap_add(if h0_any { 0 } else { 32 });
+                s0 := m8x32::splat(h0_any);
+                s0
+                    .select(h0.select(v01, v00), h1.select(v01, v00))
+                    .store(mask_buf_mut(&mut mb, mp), 0);
+                f0 := from_exposed<u64>(mp).read_unaligned();
+                f1 := from_exposed<u64>(mp.wrap_add(8)).read_unaligned();
+                f2 := from_exposed<u64>(mp.wrap_add(16)).read_unaligned();
+                f3 := from_exposed<u64>(mp.wrap_add(24)).read_unaligned();
+                k01: u64 = if f0 != 0 { 0 } else { 8 };
+                fm01: u64 = if f0 != 0 { f0 } else { f1 };
+                k23: u64 = if f2 != 0 { 16 } else { 24 };
+                fm23: u64 = if f2 != 0 { f2 } else { f3 };
+                first_m: u64 = if fm01 != 0 { fm01 } else { fm23 };
+                first_k: u64 = if fm01 != 0 { k01 } else { k23 };
+                hit0 := win.wrap_add(first_k).wrap_add(first_m.trailing_zeros().u64() >> 3);
+                hp0 := data.wrap_add(hit0);
+                if (
+                    (from_exposed<u64>(hp0).read_unaligned() ^ w0) | (
+                        from_exposed<u64>(hp0.wrap_add(tail)).read_unaligned() ^ w1
+                    )
+                )
+                    == 0 {
+                    return hit0;
+                }
+                mut k := first_k;
+                mut cur := first_m & first_m.wrap_sub(1);
+                while true {
+                    while cur != 0 {
+                        hit := win.wrap_add(k).wrap_add(cur.trailing_zeros().u64() >> 3);
+                        hp := data.wrap_add(hit);
+                        if (
+                            (from_exposed<u64>(hp).read_unaligned() ^ w0) | (
+                                from_exposed<u64>(hp.wrap_add(tail)).read_unaligned() ^ w1
+                            )
+                        )
+                            == 0 {
+                            return hit;
+                        }
+                        cur = cur & cur.wrap_sub(1);
+                    }
+                    k = k.wrap_add(8);
+                    if k >= 32 {
+                        break;
+                    }
+                    cur = if k == 8 { f1 } else if k == 16 { f2 } else { f3 };
+                }
+                i = win.wrap_add(32);
+                continue;
+            }
+            i = i.wrap_add(64);
+        }
+        while i.wrap_add(32) <= limit {
+            hm := u8x32::load(block32_ptr(text, data.wrap_add(i)), 0).eq(vf)
+                & u8x32::load(block32_ptr(text, dm_base.wrap_add(i)), 0).eq(vm)
+                & u8x32::load(block32_ptr(text, de_base.wrap_add(i)), 0).eq(vl);
+            if hm.any() {
+                hm.select(v01, v00).store(mask_buf_mut(&mut mb, mp), 0);
+                mut k: u64 = 0;
+                while k < 32 {
+                    mut cur := from_exposed<u64>(mp.wrap_add(k)).read_unaligned();
+                    while cur != 0 {
+                        hit := i.wrap_add(k).wrap_add(cur.trailing_zeros().u64() >> 3);
+                        hp := data.wrap_add(hit);
+                        if (
+                            (from_exposed<u64>(hp).read_unaligned() ^ w0) | (
+                                from_exposed<u64>(hp.wrap_add(tail)).read_unaligned() ^ w1
+                            )
+                        )
+                            == 0 {
+                            return hit;
+                        }
+                        cur = cur & cur.wrap_sub(1);
+                    }
+                    k = k.wrap_add(8);
+                }
+            }
+            i = i.wrap_add(32);
+        }
+        while i < limit {
+            hp := data.wrap_add(i);
+            if (
+                (from_exposed<u64>(hp).read_unaligned() ^ w0) | (
+                    from_exposed<u64>(hp.wrap_add(tail)).read_unaligned() ^ w1
+                )
+            )
+                == 0 {
+                return i;
+            }
+            i = i.wrap_add(1);
+        }
+    }
+    text.len()
+}
+
 // Leaf 64-byte SIMD two-byte guard scan (for 2-byte needles).
 fn scan_simd64_2(
     text: &[u8],
@@ -688,46 +967,52 @@ fn scan_simd64_2(
     i
 }
 
-// Leaf 64-byte SIMD three-byte guard scan (for needles >= 3 bytes): checking first, mid, and last
-// cuts false-positive verification windows ~26x on ASCII corpora and halves branch checks.
-fn scan_simd64_3(
+// Leaf 128-byte SIMD three-byte guard scan (for 3-byte or >8-byte needles).
+fn scan_simd128_3(
     text: &[u8],
-    data: u64,
     start: u64,
     limit: u64,
     mid_off: u64,
     off: u64,
-    first: u8,
-    mid: u8,
-    last: u8
+    packed_bytes: u64
 ) -> u64 {
-    vf := u8x32::splat(first);
-    vm := u8x32::splat(mid);
-    vl := u8x32::splat(last);
+    vf := u8x32::splat((packed_bytes & 0xFF).wrap_u8());
+    vm := u8x32::splat(((packed_bytes >> 8) & 0xFF).wrap_u8());
+    vl := u8x32::splat(((packed_bytes >> 16) & 0xFF).wrap_u8());
+    data := text.data_addr();
+    dm := data.wrap_add(mid_off);
+    de := data.wrap_add(off);
     mut i := start;
-    while i.wrap_add(64) <= limit {
-        p0 := data.wrap_add(i);
-        h0 := u8x32::load(block32_ptr(text, p0), 0).eq(vf)
-            & u8x32::load(block32_ptr(text, p0.wrap_add(mid_off)), 0).eq(vm)
-            & u8x32::load(block32_ptr(text, p0.wrap_add(off)), 0).eq(vl);
-        p1 := p0.wrap_add(32);
-        h1 := u8x32::load(block32_ptr(text, p1), 0).eq(vf)
-            & u8x32::load(block32_ptr(text, p1.wrap_add(mid_off)), 0).eq(vm)
-            & u8x32::load(block32_ptr(text, p1.wrap_add(off)), 0).eq(vl);
-        if (h0 | h1).any() {
-            if h0.any() {
-                return i;
-            }
-            return i.wrap_add(32);
+    while i.wrap_add(128) <= limit {
+        a0 := data.wrap_add(i);
+        m0 := dm.wrap_add(i);
+        e0 := de.wrap_add(i);
+        h0 := u8x32::load(block32_ptr(text, a0), 0).eq(vf)
+            & u8x32::load(block32_ptr(text, m0), 0).eq(vm)
+            & u8x32::load(block32_ptr(text, e0), 0).eq(vl);
+        h1 := u8x32::load(block32_ptr(text, a0.wrap_add(32)), 0).eq(vf)
+            & u8x32::load(block32_ptr(text, m0.wrap_add(32)), 0).eq(vm)
+            & u8x32::load(block32_ptr(text, e0.wrap_add(32)), 0).eq(vl);
+        h2 := u8x32::load(block32_ptr(text, a0.wrap_add(64)), 0).eq(vf)
+            & u8x32::load(block32_ptr(text, m0.wrap_add(64)), 0).eq(vm)
+            & u8x32::load(block32_ptr(text, e0.wrap_add(64)), 0).eq(vl);
+        h3 := u8x32::load(block32_ptr(text, a0.wrap_add(96)), 0).eq(vf)
+            & u8x32::load(block32_ptr(text, m0.wrap_add(96)), 0).eq(vm)
+            & u8x32::load(block32_ptr(text, e0.wrap_add(96)), 0).eq(vl);
+        m01 := h0 | h1;
+        if (m01 | (h2 | h3)).any() {
+            off01: u64 = if h0.any() { 0 } else { 32 };
+            off23: u64 = if h2.any() { 64 } else { 96 };
+            return i.wrap_add(if m01.any() { off01 } else { off23 });
         }
-        i = i.wrap_add(64);
+        i = i.wrap_add(128);
     }
-    if i.wrap_add(32) <= limit {
-        p0 := data.wrap_add(i);
+    while i.wrap_add(32) <= limit {
+        a0 := data.wrap_add(i);
         if (
-            u8x32::load(block32_ptr(text, p0), 0).eq(vf)
-                & u8x32::load(block32_ptr(text, p0.wrap_add(mid_off)), 0).eq(vm)
-                & u8x32::load(block32_ptr(text, p0.wrap_add(off)), 0).eq(vl)
+            u8x32::load(block32_ptr(text, a0), 0).eq(vf)
+                & u8x32::load(block32_ptr(text, dm.wrap_add(i)), 0).eq(vm)
+                & u8x32::load(block32_ptr(text, de.wrap_add(i)), 0).eq(vl)
         ).any() {
             return i;
         }
@@ -827,6 +1112,36 @@ fn find_from(text: &[u8], start: u64, needle: &[u8]) -> u64 {
     mid_off := m >> 1;
     mid := needle[mid_off];
     limit := n.wrap_sub(off);
+    if (m >= 4) && (m <= 8) {
+        tail := m.wrap_sub(4);
+        packed := first.u64()
+            | (mid.u64() << 8)
+            | (last.u64() << 16)
+            | (mid_off << 24)
+            | (off << 32)
+            | (tail << 40);
+        unsafe {
+            ndata := needle.data_addr();
+            w0 := from_exposed<u32>(ndata).read_unaligned();
+            w1 := from_exposed<u32>(ndata.wrap_add(tail)).read_unaligned();
+            return find_simd_u32(text, start, limit, packed, w0, w1);
+        }
+    }
+    if (m >= 9) && (m <= 16) {
+        tail := m.wrap_sub(8);
+        packed := first.u64()
+            | (mid.u64() << 8)
+            | (last.u64() << 16)
+            | (mid_off << 24)
+            | (off << 32)
+            | (tail << 40);
+        unsafe {
+            ndata := needle.data_addr();
+            w0 := from_exposed<u64>(ndata).read_unaligned();
+            w1 := from_exposed<u64>(ndata.wrap_add(tail)).read_unaligned();
+            return find_simd_u64(text, start, limit, packed, w0, w1);
+        }
+    }
     mid_len := m.wrap_sub(2);
     unsafe {
         data := text.data_addr();
@@ -840,8 +1155,9 @@ fn find_from(text: &[u8], start: u64, needle: &[u8]) -> u64 {
         p1 := last.u64().wrap_mul(ones);
         mut i := start;
         if m >= 3 {
+            packed_b := first.u64() | (mid.u64() << 8) | (last.u64() << 16);
             while i.wrap_add(32) <= limit {
-                win := scan_simd64_3(text, data, i, limit, mid_off, off, first, mid, last);
+                win := scan_simd128_3(text, i, limit, mid_off, off, packed_b);
                 if win.wrap_add(32) > limit {
                     i = win;
                     break;
