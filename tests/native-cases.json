@@ -34786,5 +34786,47 @@
     "flags": [
       "--trap-policy=contain"
     ]
+  },
+  {
+    "name": "w03a-process-large-pipe-and-truncation",
+    "note": "Wave 0.3a: child stdout >64 KiB succeeds without EAGAIN/stall and >capture_limit closes read end immediately (EPIPE, no hang)",
+    "source": "use process;\nfn main() {\n    // 1. > 64 KiB (200 KiB) child stdout through host::pipe() must not abort with EAGAIN or stall\n    o1 := process::Command::new(\"/bin/sh\").arg(\"-c\").arg(\"head -c 204800 /dev/zero | tr '\\\\0' 'A'\").output().expect(\"o1\");\n    if !o1.status().is_success() || o1.stdout.len() != 204800 || o1.truncated {\n        panic(f\"bad o1 len={o1.stdout.len()} trunc={o1.truncated}\");\n    }\n    // 2. Output exceeding capture_limit closes read end immediately so child exits with EPIPE (no hang)\n    o2 := process::Command::new(\"/bin/sh\").arg(\"-c\").arg(\"head -c 524288 /dev/zero | tr '\\\\0' 'B'\").capture_limit(32768).output().expect(\"o2\");\n    if o2.stdout.len() != 32768 || !o2.truncated {\n        panic(f\"bad o2 len={o2.stdout.len()} trunc={o2.truncated}\");\n    }\n    println(\"ok\");\n}\n",
+    "stdout": "ok\n",
+    "libs": [
+      "process",
+      "io",
+      "strings",
+      "vecs",
+      "ops",
+      "order",
+      "iter",
+      "float",
+      "errs",
+      "clone",
+      "bytes",
+      "scalar",
+      "core"
+    ],
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "w03a-spawn-inherited-nonblock-preserved",
+    "note": "Wave 0.3a: host::spawn with out_fd == 1 clears O_NONBLOCK only on redirected pipes and never mutates inherited non-blocking stdout",
+    "source": "use host;\nextern \"C\" lib \"c\" fn fcntl(fd: i32, cmd: i32, ...) -> i32;\nextern \"C\" lib \"c\" fn dup(fd: i32) -> i32;\nextern \"C\" lib \"c\" fn dup2(oldfd: i32, newfd: i32) -> i32;\nfn main() {\n    F_GETFL: i32 = 3;\n    O_NONBLOCK: i32 = 2048;\n    saved := unsafe { dup(1) };\n    p := host::pipe();\n    // p[1] has O_NONBLOCK set by host::pipe(); install it as fd 1 so child inherits non-blocking stdout.\n    _ := unsafe { dup2(p[1].i32(), 1) };\n    before := unsafe { fcntl(1, F_GETFL) };\n    argv := [][]u8[b\"/bin/true\".to_vec()];\n    id := host::spawn(argv, [][]u8(), 1, 2);\n    _ := host::wait(id);\n    after := unsafe { fcntl(1, F_GETFL) };\n    _ := unsafe { dup2(saved, 1) };\n    host::close(saved.u64());\n    host::close(p[0]);\n    host::close(p[1]);\n    println(f\"before={(before & O_NONBLOCK) != 0} after={(after & O_NONBLOCK) != 0}\");\n}\n",
+    "stdout": "before=true after=true\n",
+    "targets": [
+      "x86_64"
+    ]
+  },
+  {
+    "name": "w03a-sysmon-lazy-retake",
+    "note": "Wave 0.3a: lazy rt_os_retake_barrier registration in rt_sysmon handles an undeclared blocking C call while work is queued",
+    "source": "extern \"C\" lib \"c\" fn usleep(usec: u32) -> i32;\nfn body(sc: &Scope) -> u64 {\n    h1 := sc.spawn(|| -> u64 {\n        _ := unsafe { usleep(25000) };\n        10\n    });\n    mut hs := []Task<u64>();\n    for i in 8 {\n        hs.push(sc.spawn([move i] || i + 1));\n    }\n    mut s: u64 = h1.join();\n    for h in hs { s += h.join(); }\n    s\n}\nfn main() {\n    println(f\"{task_scope(body)}\");\n}\n",
+    "stdout": "46\n",
+    "targets": [
+      "x86_64"
+    ]
   }
 ]

@@ -127,6 +127,10 @@ fn rt_syscall(n: u64, a: u64, b: u64, c: u64) -> u64 {
     if n == 62 {
         return raw_syscall(129, a, b, c);
     }
+    // fcntl(2): 72 on x86-64, 25 on the generic table (aarch64 and riscv64).
+    if n == 72 {
+        return raw_syscall(25, a, b, c);
+    }
     // flock(2): 73 on x86-64, 32 on the generic table (aarch64 and riscv64).
     if n == 73 {
         return raw_syscall(32, a, b, c);
@@ -1751,9 +1755,19 @@ fn rt_spawn_redirect(paths: u64, argv: u64, envp: u64, out_fd: u64, err_fd: u64)
     if child == 0 {
         if out_fd != 1 {
             rt_syscall(292, out_fd, 1, 0); // dup3(out_fd, 1, 0)
+            // Clear O_NONBLOCK (2048) only on redirected pipe ends handed to the child, never on
+            // an inherited stdout whose open file description is shared with the parent.
+            fl := rt_syscall(72, 1, 3, 0); // fcntl(1, F_GETFL)
+            if !rt_error(fl) && ((fl & 2048) != 0) {
+                rt_syscall(72, 1, 4, fl & 18446744073709549567); // fcntl(1, F_SETFL, fl & ~O_NONBLOCK)
+            }
         }
         if err_fd != 2 {
             rt_syscall(292, err_fd, 2, 0);
+            fl := rt_syscall(72, 2, 3, 0);
+            if !rt_error(fl) && ((fl & 2048) != 0) {
+                rt_syscall(72, 2, 4, fl & 18446744073709549567);
+            }
         }
         n := rt_len(paths);
         mut i := 0;

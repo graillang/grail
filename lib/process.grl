@@ -369,29 +369,33 @@ impl Output {
     }
 }
 
-// One step of a capture, answering MORE (nothing ready, or keep reading), END at end-of-file, FULL
-// when `limit` is reached, or FAILED when the read failed.
-fn step(out: &mut []u8, fd: u64, limit: u64) -> u64 {
-    ready := host::ready(fd, 5);
+// One non-blocking read step of a capture, answering MORE (nothing ready, or keep reading), END at
+// end-of-file, FULL when `limit` is exceeded, or FAILED when the read failed.
+fn step(out: &mut []u8, fd: u64, limit: u64, got_data: &mut bool) -> u64 {
+    ready := host::ready(fd, 0);
     if io::errno_of(ready).is_some() {
         return FAILED;
     }
     if ready == 0 {
         return MORE;
     }
-    chunk := host::read_fd(fd, 8192);
+    chunk := host::read_fd(fd, 65536);
     if chunk.len() == 0 {
         if io::last_error().is_some() {
             return FAILED;
         }
         return END;
     }
-    for b in &chunk {
-        if out.len() >= limit {
-            return FULL;
-        }
-        out.push(b);
+    got_data.* = true;
+    if out.len() >= limit {
+        return FULL;
     }
+    room := limit - out.len();
+    if chunk.len() > room {
+        out.append(chunk[..room]);
+        return FULL;
+    }
+    out.append(chunk[..]);
     MORE
 }
 
@@ -401,8 +405,9 @@ const FULL: u64 = 2;
 const FAILED: u64 = 3;
 
 // Starts `argv`, reads both of its output streams until it ends, and reaps it: at most `limit` bytes
-// are kept of each stream. Both pipes are read a step at a time, so a child that fills one while
-// writing nothing to the other still finishes.
+// are kept of each stream. Both pipes are drained non-blocking before sleeping so a noisy stream
+// never stalls waiting on a quiet sibling, and a read end is closed immediately on FULL so a child
+// past `limit` receives EPIPE instead of blocking forever.
 pub fn run_with(argv: &[[]u8], env: &Environment, limit: u64) -> Error!Output {
     if argv.len() == 0 {
         return bad_argv(argv);
@@ -423,26 +428,50 @@ pub fn run_with(argv: &[[]u8], env: &Environment, limit: u64) -> Error!Output {
     mut read_err := true;
     mut truncated := false;
     mut io_fail: io::Error? = None;
+    mut prefer_err := false;
     while read_out || read_err {
+        mut progressed := false;
         if read_out {
-            code := step(&mut out, out_pair[0], limit);
+            mut got := false;
+            code := step(&mut out, out_pair[0], limit, &mut got);
             if code == FAILED && io_fail.is_none() {
                 io_fail = Some(io::last_error() ?? io::Error::Other(5));
             }
-            read_out = code == MORE;
+            if code != MORE {
+                host::close(out_pair[0]);
+                read_out = false;
+                progressed = true;
+            } else if got {
+                progressed = true;
+                prefer_err = false;
+            }
             truncated = truncated || (code == FULL);
         }
         if read_err {
-            code := step(&mut err, err_pair[0], limit);
+            mut got := false;
+            code := step(&mut err, err_pair[0], limit, &mut got);
             if code == FAILED && io_fail.is_none() {
                 io_fail = Some(io::last_error() ?? io::Error::Other(5));
             }
-            read_err = code == MORE;
+            if code != MORE {
+                host::close(err_pair[0]);
+                read_err = false;
+                progressed = true;
+            } else if got {
+                progressed = true;
+                prefer_err = true;
+            }
             truncated = truncated || (code == FULL);
         }
+        if !progressed && (read_out || read_err) {
+            wait_ms: u64 = if read_out && read_err { 1 } else { 50 };
+            wait_fd := if !read_out || (read_err && prefer_err) { err_pair[0] } else { out_pair[0] };
+            _ := host::ready(wait_fd, wait_ms);
+            if read_out && read_err {
+                prefer_err = !prefer_err;
+            }
+        }
     }
-    host::close(out_pair[0]);
-    host::close(err_pair[0]);
     word := host::wait(id);
     if Some(err_kind) := io_fail {
         return Error { program: argv[0].clone(), kind: err_kind };

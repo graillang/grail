@@ -7635,8 +7635,10 @@ fn rt_sysmon(s: u64) -> u64 {
     workers := raw_load(s + 32);
     array := raw_load(s + 72);
     // Without a process-wide barrier (a kernel before membarrier) an undeclared call is never taken
-    // back: the thread's plain marker cannot be read safely.
-    ready := rt_os_retake_barrier(1);
+    // back: the thread's plain marker cannot be read safely. Register lazily (2 = unregistered) so
+    // short-lived thread-pool CLIs do not pay an RCU grace period at startup unless a worker actually
+    // stalls in an undeclared foreign call while work is queued.
+    mut ready: u64 = 2;
     while true {
         rt_syscall(35, j + 488, 0, 0);
         mut i := 0;
@@ -7651,6 +7653,10 @@ fn rt_sysmon(s: u64) -> u64 {
             }
             raw_store(w + 328, v);
             if (2 <= raw_load(w + 336)) && (rt_work_queued(s) != 0) {
+                if ready == 2 {
+                    ready = rt_os_retake_barrier(1);
+                }
+                if ready == 1 {
                 raw_atomic_store(pair + 8, 1);
                 rt_full_fence();
                 rt_os_retake_barrier(0);
@@ -7670,6 +7676,7 @@ fn rt_sysmon(s: u64) -> u64 {
                     raw_store(w + 328, 0);
                     raw_store(w + 336, 0);
                     rt_block_give(w);
+                }
                 }
             }
             i += 1;
