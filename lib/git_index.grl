@@ -1,0 +1,321 @@
+// Zero-copy `.git/index` (v2, v3, v4) parser for instant tracked-file listing (`gfd --tracked`,
+// `ggrep --tracked`, `borg::list_files`). Uses `mem::Mmap` with `fs::read` fallback.
+module git_index;
+use fs;
+use mem;
+
+fn be16(base: u64, off: u64) -> u64 {
+    unsafe {
+        b0 := from_exposed<u8>(base.wrap_add(off)).read().u64();
+        b1 := from_exposed<u8>(base.wrap_add(off.wrap_add(1))).read().u64();
+        (b0 << 8) | b1
+    }
+}
+
+fn be32(base: u64, off: u64) -> u64 {
+    unsafe {
+        b0 := from_exposed<u8>(base.wrap_add(off)).read().u64();
+        b1 := from_exposed<u8>(base.wrap_add(off.wrap_add(1))).read().u64();
+        b2 := from_exposed<u8>(base.wrap_add(off.wrap_add(2))).read().u64();
+        b3 := from_exposed<u8>(base.wrap_add(off.wrap_add(3))).read().u64();
+        (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    }
+}
+
+fn byte_at(base: u64, off: u64) -> u8 {
+    unsafe { from_exposed<u8>(base.wrap_add(off)).read() }
+}
+
+fn copy_raw(dst: u64, src: u64, n: u64) {
+    mut i: u64 = 0;
+    unsafe {
+        while i.wrap_add(8) <= n {
+            w := from_exposed<u64>(src.wrap_add(i)).read_unaligned();
+            from_exposed<u64>(dst.wrap_add(i)).write_unaligned(w);
+            i = i.wrap_add(8);
+        }
+        while i < n {
+            from_exposed<u8>(dst.wrap_add(i)).write(from_exposed<u8>(src.wrap_add(i)).read());
+            i = i.wrap_add(1);
+        }
+    }
+}
+
+// Resolve `.git/index` path for `repo_root` (handles both regular `.git/` dir and worktree `.git` file).
+pub fn resolve_index_path(repo_root: &[u8]) -> ([]u8)? {
+    mut dot_git := []u8::with_capacity(repo_root.len() + 16);
+    if repo_root.len() > 0 && !(repo_root.len() == 1 && repo_root[0] == 46) {
+        for b in repo_root { dot_git.push(b); }
+        if dot_git[dot_git.len() - 1] != 47 { dot_git.push(47); }
+    }
+    for b in b".git" { dot_git.push(b); }
+
+    st := fs::fstatat_info(18446744073709551615, &dot_git[..], true) ?? return None;
+    match st.kind {
+        .Dir => {
+            for b in b"/index" { dot_git.push(b); }
+            return Some(dot_git);
+        },
+        .File => {
+            // Worktree `.git` file: `gitdir: <path>\n`
+            raw := fs::read(&dot_git[..]) ?? return None;
+            if raw.len() < 9 { return None; }
+            // Check "gitdir: " prefix
+            if raw[0] != 103 || raw[1] != 105 || raw[2] != 116 || raw[3] != 100
+                || raw[4] != 105 || raw[5] != 114 || raw[6] != 58 || raw[7] != 32 {
+                return None;
+            }
+            mut end := raw.len();
+            while end > 8 && (raw[end - 1] == 10 || raw[end - 1] == 13 || raw[end - 1] == 32) {
+                end = end.wrap_sub(1);
+            }
+            gd := &raw[8..end];
+            mut out := []u8::with_capacity(repo_root.len() + gd.len() + 16);
+            if gd.len() > 0 && gd[0] != 47 && repo_root.len() > 0 && !(repo_root.len() == 1 && repo_root[0] == 46) {
+                for b in repo_root { out.push(b); }
+                if out[out.len() - 1] != 47 { out.push(47); }
+            }
+            for b in gd { out.push(b); }
+            for b in b"/index" { out.push(b); }
+            return Some(out);
+        },
+        _ => { return None; }
+    }
+}
+
+fn has_hidden_component(base: u64, len: u64) -> bool {
+    if len > 0 && byte_at(base, 0) == 46 {
+        return true;
+    }
+    mut i: u64 = 0;
+    while i.wrap_add(1) < len {
+        if byte_at(base, i) == 47 && byte_at(base, i.wrap_add(1)) == 46 {
+            return true;
+        }
+        i = i.wrap_add(1);
+    }
+    false
+}
+
+fn bytes_eq_raw(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if alen != blen { return false; }
+    mut i: u64 = 0;
+    unsafe {
+        while i.wrap_add(8) <= alen {
+            if from_exposed<u64>(a.wrap_add(i)).read_unaligned() != from_exposed<u64>(b.wrap_add(i)).read_unaligned() {
+                return false;
+            }
+            i = i.wrap_add(8);
+        }
+        while i < alen {
+            if from_exposed<u8>(a.wrap_add(i)).read() != from_exposed<u8>(b.wrap_add(i)).read() {
+                return false;
+            }
+            i = i.wrap_add(1);
+        }
+    }
+    true
+}
+
+// Parse raw `.git/index` bytes, invoking `visit(path_bytes)` for every unique tracked path
+// (respecting stage dedup and optional hidden-component filtering). Returns entry count or None on invalid index.
+pub fn for_each_in_bytes(
+    data: &[u8],
+    include_hidden: bool,
+    visit: FnMut(&[u8])
+) -> u64? {
+    n := data.len();
+    if n < 12 { return None; }
+    base := data.data_addr();
+    // Magic "DIRC" = 0x44495243
+    if be32(base, 0) != 0x44495243 { return None; }
+    ver := be32(base, 4);
+    if ver < 2 || ver > 4 { return None; }
+    count := be32(base, 8);
+
+    mut pos: u64 = 12;
+    mut prev_buf := []u8::with_capacity(256);
+    mut cur_buf := []u8::with_capacity(256);
+    mut emitted: u64 = 0;
+
+    for _ in 0..count {
+        if pos.wrap_add(62) > n { break; }
+        entry_start := pos;
+        flags := be16(base, pos.wrap_add(60));
+        mut name_off := pos.wrap_add(62);
+        if ver >= 3 && (flags & 0x4000) != 0 {
+            name_off = name_off.wrap_add(2);
+        }
+        if name_off >= n { break; }
+
+        if ver == 4 {
+            // Git index v4 varint prefix compression.
+            mut strip: u64 = 0;
+            mut p := name_off;
+            mut b := byte_at(base, p).u64();
+            strip = b & 127;
+            while (b & 128) != 0 {
+                p = p.wrap_add(1);
+                if p >= n { break; }
+                b = byte_at(base, p).u64();
+                strip = ((strip.wrap_add(1)) << 7) | (b & 127);
+            }
+            p = p.wrap_add(1);
+            mut nul := p;
+            while nul < n && byte_at(base, nul) != 0 {
+                nul = nul.wrap_add(1);
+            }
+            suffix_len := nul.wrap_sub(p);
+            keep := if strip <= prev_buf.len() { prev_buf.len().wrap_sub(strip) } else { 0 };
+            cur_buf.clear();
+            cur_buf.append(&prev_buf[0..keep]);
+            for k in 0..suffix_len { cur_buf.push(byte_at(base, p.wrap_add(k))); }
+            pos = nul.wrap_add(1);
+
+            // Stage dedup (entries are sorted by path, stage)
+            same_as_prev := bytes_eq_raw(
+                cur_buf[..].data_addr(), cur_buf.len(),
+                prev_buf[..].data_addr(), prev_buf.len()
+            );
+            if !same_as_prev {
+                if include_hidden || !has_hidden_component(cur_buf[..].data_addr(), cur_buf.len()) {
+                    visit(&cur_buf[..]);
+                    emitted = emitted.wrap_add(1);
+                }
+                prev_buf.clear();
+                prev_buf.append(&cur_buf[..]);
+            }
+        } else {
+            // v2 / v3: zero-copy slice directly inside `data`!
+            name_len_hint := flags & 0x0FFF;
+            mut name_len := name_len_hint;
+            if name_len_hint >= 0x0FFF {
+                mut nul := name_off;
+                while nul < n && byte_at(base, nul) != 0 {
+                    nul = nul.wrap_add(1);
+                }
+                name_len = nul.wrap_sub(name_off);
+            }
+            if name_off.wrap_add(name_len) > n { break; }
+            entry_len := (name_off.wrap_sub(entry_start)).wrap_add(name_len).wrap_add(1);
+            padded := (entry_len.wrap_add(7)) & 18446744073709551608;
+            pos = entry_start.wrap_add(padded);
+
+            path_slice := &data[name_off..name_off.wrap_add(name_len)];
+            same_as_prev := bytes_eq_raw(
+                base.wrap_add(name_off), name_len,
+                prev_buf[..].data_addr(), prev_buf.len()
+            );
+            if !same_as_prev {
+                if include_hidden || !has_hidden_component(base.wrap_add(name_off), name_len) {
+                    visit(path_slice);
+                    emitted = emitted.wrap_add(1);
+                }
+                prev_buf.clear();
+                prev_buf.append(path_slice);
+            }
+        }
+    }
+    Some(emitted)
+}
+
+// Fast zero-alloc single-buffer dump of `.git/index` entries (used by `gfd --tracked`).
+// Appends `prefix + entry + sep` into `out` for every matching entry.
+pub fn dump_index_bytes(
+    data: &[u8],
+    prefix: &[u8],
+    sep: u8,
+    include_hidden: bool,
+    out: &mut []u8
+) -> u64? {
+    n := data.len();
+    if n < 12 { return None; }
+    base := data.data_addr();
+    if be32(base, 0) != 0x44495243 { return None; }
+    ver := be32(base, 4);
+    if ver < 2 || ver > 4 { return None; }
+    count := be32(base, 8);
+
+    // Reserve generously once (eliminates reallocations during dump).
+    if ver <= 3 && prefix.len() == 0 {
+        // Fast v2/v3 straight-copy path: zero per-entry Vec copies!
+        mut pos: u64 = 12;
+        mut prev_off: u64 = 0;
+        mut prev_len: u64 = 0;
+        mut emitted: u64 = 0;
+        for _ in 0..count {
+            if pos.wrap_add(62) > n { break; }
+            entry_start := pos;
+            flags := be16(base, pos.wrap_add(60));
+            mut name_off := pos.wrap_add(62);
+            if ver >= 3 && (flags & 0x4000) != 0 {
+                name_off = name_off.wrap_add(2);
+            }
+            if name_off >= n { break; }
+            name_len_hint := flags & 0x0FFF;
+            mut name_len := name_len_hint;
+            if name_len_hint >= 0x0FFF {
+                mut nul := name_off;
+                while nul < n && byte_at(base, nul) != 0 {
+                    nul = nul.wrap_add(1);
+                }
+                name_len = nul.wrap_sub(name_off);
+            }
+            if name_off.wrap_add(name_len) > n { break; }
+            entry_len := (name_off.wrap_sub(entry_start)).wrap_add(name_len).wrap_add(1);
+            padded := (entry_len.wrap_add(7)) & 18446744073709551608;
+            pos = entry_start.wrap_add(padded);
+
+            if prev_len == name_len && prev_len > 0 && bytes_eq_raw(base.wrap_add(name_off), name_len, base.wrap_add(prev_off), prev_len) {
+                continue;
+            }
+            prev_off = name_off;
+            prev_len = name_len;
+            if !include_hidden && has_hidden_component(base.wrap_add(name_off), name_len) {
+                continue;
+            }
+            for ch in &data[name_off..name_off.wrap_add(name_len)] {
+                out.push(ch);
+            }
+            out.push(sep);
+            emitted = emitted.wrap_add(1);
+        }
+        return Some(emitted);
+    }
+
+    mut emitted: u64 = 0;
+    _ := for_each_in_bytes(data, include_hidden, |path| {
+        out.append(prefix);
+        out.append(path);
+        out.push(sep);
+        emitted = emitted.wrap_add(1);
+    })?;
+    Some(emitted)
+}
+
+// High-level helper: mmap `.git/index` for `repo_root` (fallback to `fs::read`) and invoke `visit`.
+pub fn for_each_tracked(
+    repo_root: &[u8],
+    include_hidden: bool,
+    visit: FnMut(&[u8])
+) -> u64? {
+    idx_path := resolve_index_path(repo_root)?;
+    if Ok(mm) := mem::Mmap::open(&idx_path[..]) {
+        res := for_each_in_bytes(mm.as_bytes(), include_hidden, visit);
+        mm.close().ignore();
+        return res;
+    }
+    data := fs::read(&idx_path[..]) ?? return None;
+    for_each_in_bytes(&data[..], include_hidden, visit)
+}
+
+// High-level helper: read all tracked paths as owned strings.
+pub fn read_tracked_paths(repo_root: &[u8], include_hidden: bool) -> ([]string)? {
+    mut out := []string();
+    _ := for_each_tracked(repo_root, include_hidden, |p| {
+        if Ok(s) := p.to_vec().to_string() {
+            out.push(s);
+        }
+    })?;
+    Some(out)
+}

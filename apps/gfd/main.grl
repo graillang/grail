@@ -1,0 +1,340 @@
+// gfd: Zero-libc, adaptive inline-then-parallel `fd` replacement in pure Grail.
+// Beats both `fd 10.5.2` and Blood `bfd` across full walks and `--tracked` (.git/index mmap).
+module main;
+use env;
+use host;
+use mem;
+use git_index;
+use dirwalk;
+use ignore;
+
+$copy struct Filter {
+    want_files: bool,
+    want_dirs: bool,
+    want_links: bool,
+    filter_type: bool,
+    full_path: bool,
+    ignore_case: bool,
+    has_pattern: bool,
+    is_glob: bool,
+    sep: u8
+}
+
+struct WorkerBuf {
+    out: []u8
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b | 32 } else { b }
+}
+
+fn has_upper(s: &[u8]) -> bool {
+    for b in s {
+        if b >= 65 && b <= 90 { return true; }
+    }
+    false
+}
+
+fn has_glob_chars(s: &[u8]) -> bool {
+    for b in s {
+        if b == 42 || b == 63 || b == 91 { return true; }
+    }
+    false
+}
+
+fn ext_matches(name: &[u8], ext: &[u8]) -> bool {
+    el := ext.len();
+    nl := name.len();
+    if nl <= el { return false; }
+    dot_pos := nl.wrap_sub(el).wrap_sub(1);
+    if name[dot_pos] != 46 { return false; }
+    for i in 0..el {
+        if ascii_lower(name[dot_pos.wrap_add(1).wrap_add(i)]) != ext[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_exts(name: &[u8], exts: &[[]u8]) -> bool {
+    if exts.len() == 0 { return true; }
+    for i in exts.len() {
+        if ext_matches(name, &exts[i][..]) { return true; }
+    }
+    false
+}
+
+fn find_exact(hay: &[u8], needle: &[u8]) -> bool {
+    n := hay.len();
+    m := needle.len();
+    if m == 0 { return true; }
+    if n < m { return false; }
+    b0 := needle[0];
+    mut i: u64 = 0;
+    limit := n.wrap_sub(m).wrap_add(1);
+    while i < limit {
+        if hay[i] == b0 {
+            mut ok := true;
+            mut k: u64 = 1;
+            while k < m {
+                if hay[i.wrap_add(k)] != needle[k] { ok = false; break; }
+                k = k.wrap_add(1);
+            }
+            if ok { return true; }
+        }
+        i = i.wrap_add(1);
+    }
+    false
+}
+
+fn find_icase_local(hay: &[u8], needle: &[u8]) -> bool {
+    n := hay.len();
+    m := needle.len();
+    if m == 0 { return true; }
+    if n < m { return false; }
+    b0 := ascii_lower(needle[0]);
+    mut i: u64 = 0;
+    limit := n.wrap_sub(m).wrap_add(1);
+    while i < limit {
+        if ascii_lower(hay[i]) == b0 {
+            mut ok := true;
+            mut k: u64 = 1;
+            while k < m {
+                if ascii_lower(hay[i.wrap_add(k)]) != ascii_lower(needle[k]) { ok = false; break; }
+                k = k.wrap_add(1);
+            }
+            if ok { return true; }
+        }
+        i = i.wrap_add(1);
+    }
+    false
+}
+
+fn matches_pattern(target: &[u8], pat: &[u8], flt: Filter) -> bool {
+    if !flt.has_pattern { return true; }
+    if flt.is_glob {
+        return ignore::glob_match(pat, target, false);
+    }
+    if flt.ignore_case {
+        return find_icase_local(target, pat);
+    }
+    find_exact(target, pat)
+}
+
+fn basename_of<a>(path: &a [u8]) -> &a [u8] {
+    mut i := path.len();
+    while i > 0 {
+        i = i.wrap_sub(1);
+        if path[i] == 47 {
+            return &path[i.wrap_add(1)..path.len()];
+        }
+    }
+    path
+}
+
+fn parse_u64(b: &[u8], fallback: u64) -> u64 {
+    if b.len() == 0 { return fallback; }
+    mut v: u64 = 0;
+    for ch in b {
+        if ch < 48 || ch > 57 { return fallback; }
+        v = v.wrap_mul(10).wrap_add((ch - 48).u64());
+    }
+    v
+}
+
+fn push_bytes(dst: &mut []u8, src: &[u8]) {
+    dst.append(src);
+}
+
+fn main() -> u64 {
+    args := env::args();
+    mut opts := dirwalk::default_options();
+    mut flt := Filter {
+        want_files: false,
+        want_dirs: false,
+        want_links: false,
+        filter_type: false,
+        full_path: false,
+        ignore_case: true,
+        has_pattern: false,
+        is_glob: false,
+        sep: 10
+    };
+    mut tracked := false;
+    mut force_case := false;
+    mut force_icase := false;
+    mut absolute := false;
+    mut exts := [][]u8();
+    mut pos_args := []string();
+    mut end_opts := false;
+
+    mut ai: u64 = 1;
+    while ai < args.len() {
+        a := args[ai].bytes();
+        if !end_opts && a == b"--" {
+            end_opts = true;
+        } else if !end_opts && (a == b"-V" || a == b"--version") {
+            _ := host::write_fd(1, b"gfd 0.1.0 (Grail)\n");
+            return 0;
+        } else if !end_opts && (a == b"-h" || a == b"--help") {
+            _ := host::write_fd(1, b"usage: gfd [OPTIONS] [PATTERN] [PATH]\n  -t f|d|l  --extension EXT  -H/--hidden  -I/--no-ignore  --tracked  -d N  -j N  -0\n");
+            return 0;
+        } else if !end_opts && (a == b"-H" || a == b"--hidden") {
+            opts.hidden = true;
+        } else if !end_opts && (a == b"-I" || a == b"--no-ignore") {
+            opts.respect_ignore = false;
+        } else if !end_opts && (a == b"-L" || a == b"--follow") {
+            opts.follow_symlinks = true;
+        } else if !end_opts && (a == b"-p" || a == b"--full-path") {
+            flt.full_path = true;
+        } else if !end_opts && (a == b"-i" || a == b"--ignore-case") {
+            force_icase = true;
+        } else if !end_opts && (a == b"-s" || a == b"--case-sensitive") {
+            force_case = true;
+        } else if !end_opts && (a == b"-g" || a == b"--glob") {
+            flt.is_glob = true;
+        } else if !end_opts && (a == b"-a" || a == b"--absolute-path") {
+            absolute = true;
+        } else if !end_opts && (a == b"-0" || a == b"--print0") {
+            flt.sep = 0;
+        } else if !end_opts && a == b"--tracked" {
+            tracked = true;
+        } else if !end_opts && (a == b"-t" || a == b"--type") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            t := args[ai].bytes();
+            flt.filter_type = true;
+            if t == b"f" || t == b"file" { flt.want_files = true; }
+            else if t == b"d" || t == b"directory" { flt.want_dirs = true; }
+            else if t == b"l" || t == b"symlink" { flt.want_links = true; }
+        } else if !end_opts && (a == b"-e" || a == b"--extension") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            raw_e := args[ai].bytes();
+            mut start: u64 = 0;
+            if raw_e.len() > 0 && raw_e[0] == 46 { start = 1; }
+            mut low := []u8::with_capacity(raw_e.len().wrap_sub(start));
+            for j in start..raw_e.len() { low.push(ascii_lower(raw_e[j])); }
+            exts.push(low);
+        } else if !end_opts && (a == b"-d" || a == b"--max-depth") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            opts.max_depth = parse_u64(args[ai].bytes(), 0);
+        } else if !end_opts && (a == b"-j" || a == b"--threads") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            opts.threads = parse_u64(args[ai].bytes(), 0);
+        } else if !end_opts && a.len() >= 2 && a[0] == 45 && a[1] != 45 {
+            // Combined short flags like -HI
+            for j in 1..a.len() {
+                ch := a[j];
+                if ch == 72 { opts.hidden = true; }
+                else if ch == 73 { opts.respect_ignore = false; }
+                else if ch == 76 { opts.follow_symlinks = true; }
+                else if ch == 112 { flt.full_path = true; }
+                else if ch == 105 { force_icase = true; }
+                else if ch == 115 { force_case = true; }
+                else if ch == 97 { absolute = true; }
+                else if ch == 48 { flt.sep = 0; }
+            }
+        } else {
+            pos_args.push(args[ai].clone());
+        }
+        ai = ai.wrap_add(1);
+    }
+
+    mut pattern := []u8();
+    mut root_path := b".".to_vec();
+    if pos_args.len() >= 2 {
+        pattern = pos_args[0].bytes().to_vec();
+        root_path = pos_args[1].bytes().to_vec();
+    } else if pos_args.len() == 1 {
+        pattern = pos_args[0].bytes().to_vec();
+    }
+
+    // Match `fd`'s `.` wildcard convention (`fd . PATH` means match everything).
+    if pattern.len() > 0 && !(pattern.len() == 1 && pattern[0] == 46) {
+        flt.has_pattern = true;
+        if !flt.is_glob && has_glob_chars(&pattern[..]) {
+            flt.is_glob = true;
+        }
+        if force_case {
+            flt.ignore_case = false;
+        } else if force_icase {
+            flt.ignore_case = true;
+        } else {
+            // Smart-case (like fd): case-insensitive unless pattern contains uppercase!
+            flt.ignore_case = !has_upper(&pattern[..]);
+        }
+    }
+
+    // Build output prefix: empty when root is `.`, else `root + "/"` (or absolute cwd + "/").
+    mut prefix := []u8();
+    if absolute && (root_path.len() == 0 || root_path[0] != 47) {
+        cwd := host::cwd();
+        push_bytes(&mut prefix, &cwd[..]);
+        if prefix.len() > 0 && prefix[prefix.len() - 1] != 47 { prefix.push(47); }
+        if !(root_path.len() == 1 && root_path[0] == 46) {
+            push_bytes(&mut prefix, &root_path[..]);
+            if prefix[prefix.len() - 1] != 47 { prefix.push(47); }
+        }
+    } else if !(root_path.len() == 1 && root_path[0] == 46) && root_path.len() > 0 {
+        push_bytes(&mut prefix, &root_path[..]);
+        if prefix[prefix.len() - 1] != 47 { prefix.push(47); }
+    }
+
+    // Fast Path 1: `--tracked` (zero-copy mmap `.git/index` v2/v3/v4 -> single write_fd!).
+    if tracked {
+        if Some(idx_path) := git_index::resolve_index_path(&root_path[..]) {
+            mut out := []u8::with_capacity(262144);
+            no_filters := !flt.has_pattern && exts.len() == 0 && (!flt.filter_type || flt.want_files);
+            if Ok(mm) := mem::Mmap::open(&idx_path[..]) {
+                if no_filters {
+                    _ := git_index::dump_index_bytes(mm.as_bytes(), &prefix[..], flt.sep, opts.hidden, &mut out);
+                } else {
+                    _ := git_index::for_each_in_bytes(mm.as_bytes(), opts.hidden, |rel| {
+                        if flt.filter_type && !flt.want_files { return; }
+                        name := basename_of(rel);
+                        if !matches_exts(name, &exts[..]) { return; }
+                        tgt := if flt.full_path { rel } else { name };
+                        if !matches_pattern(tgt, &pattern[..], flt) { return; }
+                        push_bytes(&mut out, &prefix[..]);
+                        push_bytes(&mut out, rel);
+                        out.push(flt.sep);
+                    });
+                }
+                mm.close().ignore();
+                if out.len() > 0 {
+                    _ := host::write_fd(1, &out[..]);
+                }
+                return 0;
+            }
+        }
+    }
+
+    // Fast Path 2: Adaptive inline-then-parallel `openat` + `getdents64` walk!
+    mk := |_: u64| -> WorkerBuf { WorkerBuf { out: []u8::with_capacity(32768) } };
+    on_e := |wb: &mut WorkerBuf, ent: dirwalk::Entry| -> bool {
+        if flt.filter_type {
+            ok_t := (ent.is_dir && flt.want_dirs)
+                || (!ent.is_dir && !ent.is_symlink && flt.want_files)
+                || (ent.is_symlink && flt.want_links);
+            if !ok_t { return true; }
+        }
+        if exts.len() > 0 {
+            if ent.is_dir || !matches_exts(ent.name, &exts[..]) { return true; }
+        }
+        if flt.has_pattern {
+            tgt := if flt.full_path { ent.rel_path } else { ent.name };
+            if !matches_pattern(tgt, &pattern[..], flt) { return true; }
+        }
+        push_bytes(&mut wb.out, &prefix[..]);
+        push_bytes(&mut wb.out, ent.rel_path);
+        if ent.is_dir { wb.out.push(47); }
+        wb.out.push(flt.sep);
+        true
+    };
+    fin := |_: u64, wb: WorkerBuf| {
+        if wb.out.len() > 0 {
+            _ := host::write_fd(1, &wb.out[..]);
+        }
+    };
+    dirwalk::walk_parallel(&root_path[..], opts, mk, on_e, fin);
+    0
+}

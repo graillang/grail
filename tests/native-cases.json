@@ -35067,5 +35067,41 @@
     ],
     "source": "use fs;\nuse mem;\nuse io_uring;\nfn main() {\n    dir := fs::DirFd::open(b\".\").expect(\"open dot\");\n    mut dbuf: [8192]u8 = [0; 8192];\n    got := dir.read_dents(&mut dbuf[..]).expect(\"getdents\");\n    assert(got > 0);\n    mut pos: u64 = 0;\n    mut count: u64 = 0;\n    while Some(_) := fs::next_dirent(&dbuf[0..got], &mut pos) {\n        count = count.wrap_add(1);\n    }\n    assert(count >= 2);\n    dir.close().expect(\"close dir\");\n    mut ring := io_uring::Ring::open(16).expect(\"uring open\");\n    assert(ring.prep_nop(99));\n    _ := ring.submit_and_wait(1).expect(\"submit\");\n    cqe := ring.pop_cqe().expect(\"cqe\");\n    assert(cqe.user_data == 99 && cqe.res == 0);\n    ring.close();\n    println(\"ok\");\n}\n",
     "stdout": "ok\n"
+  },
+  {
+    "name": "m2-syscall6-io-error-no-collision",
+    "libs": [
+      "host",
+      "fs"
+    ],
+    "source": "module main;\nuse host;\nuse fs;\nfn main() -> u64 {\n    if host::target() != 0 {\n        println(\"ok\");\n        return 0;\n    }\n    p1 := unsafe { host::raw_syscall6(39, 0, 0, 0, 0, 0, 0) };\n    fs::read(b\"/nonexistent_grail_rt_state_probe_path\").ignore();\n    p2 := unsafe { host::raw_syscall6(39, 0, 0, 0, 0, 0, 0) };\n    assert(p1 > 0 && p1 == p2);\n    println(\"ok\");\n    0\n}\n",
+    "stdout": "ok\n"
+  },
+  {
+    "name": "m2-ignore-chain",
+    "libs": [
+      "ignore",
+      "fs",
+      "host",
+      "rc"
+    ],
+    "source": "module main;\nuse ignore;\nfn main() -> u64 {\n    ig0 := ignore::IgnoreChain::empty();\n    ig1 := ig0.push_bytes(0, b\"*.log\\nbuild/\\n/root.tmp\\n!keep.log\\n\");\n    assert(ig1.match_status(b\"a.log\", b\"a.log\", false) == ignore::MATCH_IGNORED);\n    assert(ig1.match_status(b\"keep.log\", b\"keep.log\", false) == ignore::MATCH_WHITELISTED);\n    assert(ig1.match_status(b\"sub/build\", b\"build\", true) == ignore::MATCH_IGNORED);\n    assert(ig1.match_status(b\"sub/build\", b\"build\", false) == ignore::MATCH_NEUTRAL);\n    assert(ig1.match_status(b\"root.tmp\", b\"root.tmp\", false) == ignore::MATCH_IGNORED);\n    assert(ig1.match_status(b\"sub/root.tmp\", b\"root.tmp\", false) == ignore::MATCH_NEUTRAL);\n\n    ig2 := ig1.push_bytes(4, b\"*\\n!.gitignore\\n\");\n    assert(ig2.match_status(b\"sub/foo.rs\", b\"foo.rs\", false) == ignore::MATCH_IGNORED);\n    assert(ig2.match_status(b\"sub/.gitignore\", b\".gitignore\", false) == ignore::MATCH_WHITELISTED);\n    ig2c := ig2.clone_chain();\n    assert(ig2c.has_negated());\n    assert(ig2c.is_ignored(b\"sub/bar\", b\"bar\", false));\n    println(\"ok\");\n    0\n}\n",
+    "stdout": "ok\n"
+  },
+  {
+    "name": "m2-dirwalk-git-index",
+    "libs": [
+      "git_index",
+      "dirwalk",
+      "ignore",
+      "fs",
+      "mem",
+      "host",
+      "pool",
+      "sched",
+      "rc"
+    ],
+    "source": "module main;\nuse git_index;\nuse dirwalk;\n\nfn push_be32(out: &mut []u8, v: u64) {\n    out.push(((v >> 24) & 255).u8());\n    out.push(((v >> 16) & 255).u8());\n    out.push(((v >> 8) & 255).u8());\n    out.push((v & 255).u8());\n}\n\nfn push_entry_v2(out: &mut []u8, name: &[u8]) {\n    start := out.len();\n    for _ in 0..60 { out.push(0u8); }\n    n := name.len();\n    out.push(((n >> 8) & 15).u8());\n    out.push((n & 255).u8());\n    out.append(name);\n    out.push(0u8);\n    while ((out.len() - start) & 7) != 0 { out.push(0u8); }\n}\n\nfn main() -> u64 {\n    mut idx := []u8();\n    idx.append(b\"DIRC\");\n    push_be32(&mut idx, 2);\n    push_be32(&mut idx, 3);\n    push_entry_v2(&mut idx, b\".hidden\");\n    push_entry_v2(&mut idx, b\"a/foo.grl\");\n    push_entry_v2(&mut idx, b\"b/bar.grl\");\n\n    mut out := []u8();\n    n_vis := git_index::dump_index_bytes(&idx[..], b\"\", 10, false, &mut out);\n    assert(n_vis == Some(2u64));\n    assert(&out[..] == b\"a/foo.grl\\nb/bar.grl\\n\");\n\n    mut out_h := []u8();\n    n_all := git_index::dump_index_bytes(&idx[..], b\"\", 10, true, &mut out_h);\n    assert(n_all == Some(3u64));\n    assert(&out_h[..] == b\".hidden\\na/foo.grl\\nb/bar.grl\\n\");\n\n    opts := dirwalk::default_options();\n    assert(opts.respect_ignore && !opts.hidden);\n    println(\"ok\");\n    0\n}\n",
+    "stdout": "ok\n"
   }
 ]

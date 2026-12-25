@@ -1,0 +1,511 @@
+// Adaptive inline-then-parallel `openat` + `getdents64` directory walker with zero-lstat `d_type`,
+// immutable Arc-chained `.gitignore`/`.ignore` filtering, worker-local LIFO queues, and live `dir_fd` visitor.
+// Monomorphized over visitor closures so LLVM inlines filtering directly into the `getdents64` loop.
+module dirwalk;
+use host;
+use fs;
+use ignore;
+use pool;
+use sched;
+
+const AT_FDCWD_U64: u64 = 18446744073709551615;
+const SLAB_BYTES: u64 = 32768;
+
+$copy pub struct Options {
+    pub hidden: bool,
+    pub respect_ignore: bool,
+    pub follow_symlinks: bool,
+    pub max_depth: u64, // 0 = unlimited
+    pub threads: u64    // 0 = auto (up to 8 P-cores)
+}
+
+pub fn default_options() -> Options {
+    Options {
+        hidden: false,
+        respect_ignore: true,
+        follow_symlinks: false,
+        max_depth: 0,
+        threads: 0
+    }
+}
+
+pub struct Entry<a> {
+    pub dir_fd: u64,
+    pub rel_path: &a [u8],
+    pub name: &a [u8],
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub depth: u64
+}
+
+struct DirTask {
+    rel: []u8,
+    depth: u64,
+    ig: ignore::IgnoreChain
+}
+
+struct SharedQueue {
+    tasks: []DirTask,
+    active: u64,
+    done: bool
+}
+
+struct InitPack<W> {
+    queues: [][]DirTask,
+    workers: []W
+}
+
+fn alloc_slab() -> u64 {
+    if host::target() == 0 {
+        addr := unsafe { host::raw_syscall6(9, 0, SLAB_BYTES, 3, 34, AT_FDCWD_U64, 0) };
+        if addr != 0 && addr <= 18446744073709547520 {
+            return addr;
+        }
+    }
+    0
+}
+
+struct SlabRef {
+    addr: u64
+}
+
+impl SlabRef {
+    fn as_slice<a>(&a self, len: u64) -> &a [u8] {
+        unsafe { from_exposed<u8>(self.addr).as_slice(len) }
+    }
+    fn as_mut_slice<a>(&a mut self, len: u64) -> &a mut [u8] {
+        unsafe { from_exposed<u8>(self.addr).as_mut_slice(len) }
+    }
+}
+
+fn slab_view(addr: u64, len: u64) -> &static [u8] {
+    unsafe { from_exposed<u8>(addr).as_slice(len) }
+}
+
+
+
+fn free_slab(addr: u64) {
+    if addr != 0 {
+        _ := unsafe { host::munmap(addr, SLAB_BYTES) };
+    }
+}
+
+fn is_dot_or_dotdot(name: &[u8]) -> bool {
+    n := name.len();
+    if n == 1 && name[0] == 46 { return true; }
+    if n == 2 && name[0] == 46 && name[1] == 46 { return true; }
+    false
+}
+
+fn is_dot_git(name: &[u8]) -> bool {
+    name.len() == 4 && name[0] == 46 && name[1] == 103 && name[2] == 105 && name[3] == 116
+}
+
+fn is_gitignore_name(name: &[u8]) -> bool {
+    name.len() == 10 && name[0] == 46 && name[1] == 103 && name[2] == 105 && name[3] == 116
+        && name[4] == 105 && name[5] == 103 && name[6] == 110 && name[7] == 111
+        && name[8] == 114 && name[9] == 101
+}
+
+fn is_ignore_name(name: &[u8]) -> bool {
+    name.len() == 7 && name[0] == 46 && name[1] == 105 && name[2] == 103 && name[3] == 110
+        && name[4] == 111 && name[5] == 114 && name[6] == 101
+}
+
+fn open_dir_path(root: &[u8], rel: &[u8], follow: bool, path_buf: &mut []u8) -> u64 {
+    path_buf.clear();
+    root_is_dot := root.len() == 0 || (root.len() == 1 && root[0] == 46);
+    if !root_is_dot {
+        path_buf.append(root);
+        if rel.len() > 0 {
+            if path_buf[path_buf.len().wrap_sub(1)] != 47 { path_buf.push(47); }
+            path_buf.append(rel);
+        }
+    } else if rel.len() > 0 {
+        path_buf.append(rel);
+    } else {
+        path_buf.push(46);
+    }
+    flags: u64 = if follow { 1 } else { 3 };
+    host::openat(AT_FDCWD_U64, &path_buf[..], flags)
+}
+
+fn scan_one_dir<W: Owned, V: Fn(&mut W, Entry) -> bool>(
+    root: &[u8],
+    task: &DirTask,
+    opts: Options,
+    slab_addr: u64,
+    fallback_slab: &mut []u8,
+    path_buf: &mut []u8,
+    rel_buf: &mut []u8,
+    out_subdirs: &mut []DirTask,
+    stop: &Atomic<bool>,
+    w: &mut W,
+    on_entry: &V
+) -> bool {
+    if stop.load() { return false; }
+
+    dfd := open_dir_path(root, &task.rel[..], opts.follow_symlinks || task.depth == 0, path_buf);
+    if dfd > 18446744073709547520 {
+        return true;
+    }
+
+    mut extra_bytes := []u8();
+    mut first_len: u64 = 0;
+    mut saw_gitignore := false;
+    mut saw_ignore := false;
+    mut multi_slab := false;
+
+    loop {
+        got := if slab_addr != 0 && !multi_slab {
+            mut sr := SlabRef { addr: slab_addr };
+            host::getdents(dfd, sr.as_mut_slice(SLAB_BYTES))
+        } else if !multi_slab {
+            host::getdents(dfd, &mut fallback_slab[..])
+        } else {
+            mut tmp: [32768]u8 = [0; 32768];
+            g := host::getdents(dfd, &mut tmp[..]);
+            if g > 0 {
+                extra_bytes.append(&tmp[0..g]);
+            }
+            g
+        };
+
+        if got == 0 {
+            break;
+        }
+        if !multi_slab {
+            first_len = got;
+            if opts.respect_ignore {
+                slab_slice := if slab_addr != 0 {
+                    slab_view(slab_addr, first_len)
+                } else {
+                    &fallback_slab[0..first_len]
+                };
+                mut pos: u64 = 0;
+                while Some(ent) := fs::next_dirent(slab_slice, &mut pos) {
+                    if ent.name.len() == 10 && is_gitignore_name(ent.name) {
+                        saw_gitignore = true;
+                    } else if ent.name.len() == 7 && is_ignore_name(ent.name) {
+                        saw_ignore = true;
+                    }
+                }
+            }
+            if got >= SLAB_BYTES.wrap_sub(512) {
+                multi_slab = true;
+                if slab_addr != 0 {
+                    extra_bytes.append(slab_view(slab_addr, first_len));
+                } else {
+                    extra_bytes.append(&fallback_slab[0..first_len]);
+                }
+            } else {
+                break;
+            }
+        } else if opts.respect_ignore {
+            tail := &extra_bytes[extra_bytes.len().wrap_sub(got)..extra_bytes.len()];
+            mut pos: u64 = 0;
+            while Some(ent) := fs::next_dirent(tail, &mut pos) {
+                if ent.name.len() == 10 && is_gitignore_name(ent.name) {
+                    saw_gitignore = true;
+                } else if ent.name.len() == 7 && is_ignore_name(ent.name) {
+                    saw_ignore = true;
+                }
+            }
+        }
+    }
+
+    mut cur_ig := task.ig.clone_chain();
+    if opts.respect_ignore && (saw_gitignore || saw_ignore) {
+        prefix_len := if task.rel.len() == 0 { 0 } else { task.rel.len().wrap_add(1) };
+        if saw_gitignore {
+            cur_ig = cur_ig.push_from_dirfd(prefix_len, dfd, b".gitignore");
+        }
+        if saw_ignore {
+            cur_ig = cur_ig.push_from_dirfd(prefix_len, dfd, b".ignore");
+        }
+    }
+    has_ig := opts.respect_ignore && !cur_ig.is_empty();
+    has_neg := has_ig && cur_ig.has_negated();
+
+    entries_buf := if multi_slab {
+        &extra_bytes[..]
+    } else if slab_addr != 0 {
+        slab_view(slab_addr, first_len)
+    } else {
+        &fallback_slab[0..first_len]
+    };
+
+    base_rel_len := task.rel.len();
+    rel_buf.clear();
+    if base_rel_len > 0 {
+        rel_buf.append(&task.rel[..]);
+        rel_buf.push(47);
+    }
+    rel_prefix_len := rel_buf.len();
+    next_depth := task.depth.wrap_add(1);
+    can_descend := opts.max_depth == 0 || next_depth < opts.max_depth;
+
+    mut pos: u64 = 0;
+    mut keep_going := true;
+    while Some(ent) := fs::next_dirent(entries_buf, &mut pos) {
+        name := ent.name;
+        if is_dot_or_dotdot(name) {
+            continue;
+        }
+        if is_dot_git(name) && (!opts.hidden || opts.respect_ignore) {
+            continue;
+        }
+        is_dot := name.len() > 0 && name[0] == 46;
+        if !opts.hidden && is_dot && !has_neg {
+            continue;
+        }
+
+        mut d_type := ent.d_type;
+        mut is_symlink := d_type == fs::DT_LNK;
+        if d_type == fs::DT_UNKNOWN || (is_symlink && opts.follow_symlinks) {
+            mut st: [6]u64 = [0; 6];
+            if host::fstatat_into(dfd, name, if opts.follow_symlinks { 1 } else { 0 }, &mut st[..]) == 0 {
+                if st[0] == 2 { d_type = fs::DT_DIR; }
+                else if st[0] == 1 { d_type = fs::DT_REG; }
+                else if st[0] == 3 { d_type = fs::DT_LNK; is_symlink = true; }
+            }
+        }
+        is_dir := d_type == fs::DT_DIR;
+
+        rel_buf.truncate(rel_prefix_len);
+        rel_buf.append(name);
+
+        if has_ig {
+            st := cur_ig.match_status(&rel_buf[..], name, is_dir);
+            if st == ignore::MATCH_IGNORED {
+                continue;
+            }
+            if !opts.hidden && is_dot && st != ignore::MATCH_WHITELISTED {
+                continue;
+            }
+        } else if !opts.hidden && is_dot {
+            continue;
+        }
+
+        if !on_entry(w, Entry {
+            dir_fd: dfd,
+            rel_path: &rel_buf[..],
+            name,
+            is_dir,
+            is_symlink,
+            depth: next_depth
+        }) {
+            stop.store(true);
+            keep_going = false;
+            break;
+        }
+
+        if is_dir && can_descend {
+            out_subdirs.push(DirTask {
+                rel: rel_buf.to_vec(),
+                depth: next_depth,
+                ig: cur_ig.clone_chain()
+            });
+        }
+    }
+
+    _ := host::close(dfd);
+    keep_going
+}
+
+fn run_worker_loop<W: Owned, V: Fn(&mut W, Entry) -> bool>(
+    root: &[u8],
+    opts: Options,
+    global_q: &Mutex<SharedQueue>,
+    idle: &Atomic<u64>,
+    stop: &Atomic<bool>,
+    mut q: []DirTask,
+    w: &mut W,
+    on_entry: &V
+) {
+    slab := alloc_slab();
+    mut fb := if slab == 0 { [0u8; 32768].to_vec() } else { []u8() };
+    mut pbuf := []u8::with_capacity(512);
+    mut rbuf := []u8::with_capacity(512);
+    mut is_active := true;
+
+    loop {
+        if stop.load() { break; }
+        if Some(task) := q.pop() {
+            if q.len() >= 3 && idle.load() > 0 {
+                global_q.lock(|gq| {
+                    donate_n := q.len() / 2;
+                    for _ in 0..donate_n {
+                        if Some(dt) := q.pop() { gq.tasks.push(dt); }
+                    }
+                });
+            }
+            if !scan_one_dir(
+                root, &task, opts,
+                slab, &mut fb, &mut pbuf, &mut rbuf,
+                &mut q, stop, w, on_entry
+            ) {
+                break;
+            }
+        } else {
+            mut done_now := false;
+            mut got_work := false;
+            global_q.lock(|gq| {
+                if gq.tasks.len() > 0 {
+                    mut take := gq.tasks.len() / 2;
+                    if take == 0 { take = 1; }
+                    if take > 8 { take = 8; }
+                    for _ in 0..take {
+                        if Some(dt) := gq.tasks.pop() { q.push(dt); }
+                    }
+                    if !is_active {
+                        gq.active = gq.active.wrap_add(1);
+                        is_active = true;
+                        _ := idle.fetch_sub(1);
+                    }
+                    got_work = true;
+                } else {
+                    if is_active {
+                        is_active = false;
+                        idle.fetch_add(1);
+                        gq.active = gq.active.wrap_sub(1);
+                        if gq.active == 0 {
+                            gq.done = true;
+                        }
+                    }
+                    done_now = gq.done;
+                }
+            });
+            if got_work { continue; }
+            if done_now || stop.load() { break; }
+            host::yield_now();
+        }
+    }
+    free_slab(slab);
+}
+
+pub fn walk_parallel<
+    W: Send + Owned,
+    M: Fn<Share>(u64) -> W,
+    V: Fn<Share>(&mut W, Entry) -> bool,
+    C: FnMut(u64, W)
+>(
+    root: &[u8],
+    opts: Options,
+    make_worker: M,
+    on_entry: V,
+    mut finish_worker: C
+) {
+    mut nthreads := opts.threads;
+    if nthreads == 0 {
+        nthreads = host::cpus();
+        if nthreads > 8 { nthreads = 8; }
+    }
+    if nthreads < 1 { nthreads = 1; }
+
+    mut root_ig := ignore::IgnoreChain::empty();
+    if opts.respect_ignore {
+        root_ig = root_ig.load_git_exclude(root);
+    }
+
+    mut w0 := make_worker(0);
+    slab0 := alloc_slab();
+    mut fb0 := if slab0 == 0 { [0u8; 32768].to_vec() } else { []u8() };
+    mut path_buf0 := []u8::with_capacity(512);
+    mut rel_buf0 := []u8::with_capacity(512);
+    mut stack0 := []DirTask();
+    stack0.push(DirTask { rel: []u8(), depth: 0, ig: root_ig });
+    stop := Atomic::new(false);
+
+    inline_budget: u64 = if nthreads == 1 { 18446744073709551615 } else { 24 };
+    mut scanned: u64 = 0;
+    while scanned < inline_budget {
+        if Some(task) := stack0.pop() {
+            if !scan_one_dir(
+                root, &task, opts,
+                slab0, &mut fb0, &mut path_buf0, &mut rel_buf0,
+                &mut stack0, &stop, &mut w0, &on_entry
+            ) {
+                break;
+            }
+            scanned = scanned.wrap_add(1);
+            if nthreads > 1 && scanned >= 2 && stack0.len() >= 24 {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if stack0.len() < 6 || nthreads <= 1 || stop.load() {
+        while Some(task) := stack0.pop() {
+            if !scan_one_dir(
+                root, &task, opts,
+                slab0, &mut fb0, &mut path_buf0, &mut rel_buf0,
+                &mut stack0, &stop, &mut w0, &on_entry
+            ) {
+                break;
+            }
+        }
+        free_slab(slab0);
+        finish_worker(0, w0);
+        return;
+    }
+    free_slab(slab0);
+
+    mut nw := nthreads;
+    if stack0.len() < nw { nw = stack0.len(); }
+
+    mut scfg := sched::defaults();
+    scfg.workers = nw;
+    _ := sched::start(scfg);
+
+    global_q := Mutex::new(SharedQueue { tasks: []DirTask(), active: nw, done: false });
+    idle := Atomic::new(0u64);
+
+    mut init_queues := [][]DirTask();
+    for _ in nw { init_queues.push([]DirTask()); }
+    mut rr: u64 = 0;
+    while Some(t) := stack0.pop() {
+        init_queues[rr % nw].push(t);
+        rr = rr.wrap_add(1);
+    }
+
+    mut workers := []W();
+    for tid in 1..nw {
+        workers.push(make_worker(tid));
+    }
+    workers.push(w0);
+
+    pack := Mutex::new(InitPack {
+        queues: init_queues,
+        workers
+    });
+
+    done_ws := Mutex::new([]W());
+    _ := pool::run(nw, |_| -> u64 {
+        (my_q, mut my_w) := pack.lock(|p| {
+            (p.queues.pop().expect("q"), p.workers.pop().expect("w"))
+        });
+        run_worker_loop(root, opts, &global_q, &idle, &stop, my_q, &mut my_w, &on_entry);
+        mut slot: W? = Some(my_w);
+        done_ws.lock(|dw| {
+            if Some(w) := slot.take() {
+                dw.push(w);
+            }
+        });
+        0
+    });
+
+    mut final_ws := []W();
+    done_ws.lock(|dw| {
+        while Some(w) := dw.pop() {
+            final_ws.push(w);
+        }
+    });
+    mut wid: u64 = 0;
+    while Some(w) := final_ws.pop() {
+        finish_worker(wid, w);
+        wid = wid.wrap_add(1);
+    }
+}

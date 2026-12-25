@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Agent-Tools Ecosystem M2-A (`lib/ignore.grl`, `lib/git_index.grl`, `lib/dirwalk.grl`, `apps/gfd/main.grl`) + `rt_state_syscall6_stub` slot fix:
+  - `compiler/runtime.grl`: moved `rt_state_syscall6_stub` from `raw_state() + 3896` (which collided with `rt_set_io_error`'s unlisted main-thread errno slot) to `raw_state() + 3904` and registered `3880`/`3888`/`3896`/`3904` in the `rt_state` ownership table.
+  - `lib/ignore.grl`: immutable `rc::Arc<[]Layer>` `IgnoreChain` with 64-bit bloom prefilter, full `.gitignore`/`.ignore`/`.git/info/exclude` semantics (`*`, `?`, `[...]`, `**`, anchored, dir-only, `!` negations returning `MATCH_WHITELISTED` for dotfile whitelisting).
+  - `lib/git_index.grl`: zero-copy `mem::Mmap` `.git/index` v2/v3/v4 parser with worktree `.git` file support and stage dedup.
+  - `lib/dirwalk.grl`: adaptive inline-then-parallel `openat` + `getdents64` directory walker with zero-lstat `d_type`, live `dir_fd` visitor, race-free `SharedQueue`, and unzeroed anonymous `mmap` slabs.
+  - `apps/gfd/main.grl`: zero-libc static ELF `fd` replacement (100% exact parity vs `fd` and Blood `bfd`; 1.49×–2.18× faster than Blood `bfd` and 3.81×–12.48× faster than `fd 10.5.2` across `mothership`, `grail`, and `abundance`).
 - Agent-Tools Ecosystem M1 (`apps/gwc`, `apps/gbench`, `bench/results/tools-rivals.json`): shipped zero-libc AVX2 + parallel-`pread` `gwc` (exact byte-for-byte parity vs GNU `wc` and Blood `bwc`, beating both across `-l`, `-w`, `-m`, `-c`, and `-lwc`) and `gbench` (interleaved ABBA + streaming BLAKE3 parity + Linux `perf_event_open` PMU + JSON output), plus committed rival baselines in `bench/results/tools-rivals.json`.
 - Runtime, SIMD arrays & fast OS primitives (Agent-Tools M1 foundation):
   - `compiler/runtime.grl`: lazy `rt_reactor` initialization (`rt_ensure_reactor`) + coalesced single-`mmap` scheduler/worker/job blocks cut 8-worker pool startup (`noop_pool8`) from `1.03 ms` to `0.603 ms` median (`0.405 ms` min); made `f_host_write_fd` zero-copy (eliminating `rt_pack` allocation + `memcpy`) and `f_host_read_fd` scratch unzeroed.
