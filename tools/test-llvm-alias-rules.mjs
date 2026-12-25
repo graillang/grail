@@ -54,11 +54,11 @@ try {
     assert(d.includes(' noinline'), `${name} must be noinline: ${d}`);
     assert(!d.includes(' inlinehint'), `${name} must not be inlinehint: ${d}`);
   }
-  for (const name of ['rt_new', 'rt_alloc', 'rt_alloc_unzeroed', 'rt_copy', 'rt_rec']) {
+  for (const name of ['rt_new', 'rt_new_cap', 'rt_alloc', 'rt_alloc_unzeroed', 'rt_copy', 'rt_rec']) {
     const d = defs.get(name) || '';
     assert(d.includes(' noalias ptr '), `${name} must return noalias ptr: ${d}`);
   }
-  for (const name of ['rt_grow_push8_slow', 'rt_grow_pushb_slow']) {
+  for (const name of ['rt_grow_push8_slow', 'rt_grow_push4_slow', 'rt_grow_pushb_slow', 'rt_grow_pushwk_slow']) {
     const d = defs.get(name) || '';
     assert(d.includes(' noinline cold'), `${name} must be noinline cold: ${d}`);
     assert(!d.includes('noalias'), `${name} must not have noalias return (mremap can reuse): ${d}`);

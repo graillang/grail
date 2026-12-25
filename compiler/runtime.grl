@@ -2835,8 +2835,73 @@ fn rt_reserve(s: u64, additional: u64, stride: u64, fallible: u64) -> u64 {
     raw_store(s + 16, rt_usable_bytes(need) / stride);
     return 1;
 }
+// Grow a sequence's backing buffer while safely detaching inline-backed headers (`old == s + 24`).
+fn rt_grow_seq_raw(s: u64, old: u64, used: u64, need: u64) -> u64 {
+    if old == s.wrap_add(24) {
+        ptr := rt_alloc_unzeroed(need);
+        rt_copy_bytes(ptr, old, used);
+        return ptr;
+    }
+    return rt_grow_raw(old, used, need);
+}
 fn rt_new() -> u64 {
     return rt_alloc(24);
+}
+// Single-allocation vector constructor for `[]T::with_capacity(cap)` when element alignment <= 8.
+// Slab-sized buffers (`cap * stride <= 16360`, fitting in `<= 16 KiB` with the 24-byte header)
+// fuse header + inline data at `s + 24` (1 alloc, 1 free; detached cleanly on growth).
+// Larger buffers keep a separate backing block so `mremap` can grow them in place.
+fn rt_new_cap(cap: u64, stride: u64) -> u64 {
+    if cap == 0 {
+        return rt_alloc(24);
+    }
+    limit := 1152921504606846976 / stride;
+    if limit < cap {
+        rt_oom(18446744073709551615);
+    }
+    need := cap.wrap_mul(stride);
+    if need <= 16360 {
+        total := rt_usable_bytes(need.wrap_add(24));
+        s := rt_alloc_unzeroed(total);
+        raw_store(s, s.wrap_add(24));
+        raw_store(s.wrap_add(8), 0);
+        rem := total.wrap_sub(24);
+        mut actual := cap;
+        if stride == 1 {
+            actual = rem;
+        } else if stride == 8 {
+            actual = rem >> 3;
+        } else if stride == 4 {
+            actual = rem >> 2;
+        } else if stride == 2 {
+            actual = rem >> 1;
+        } else if stride == 32 {
+            actual = rem >> 5;
+        }
+        raw_store(s.wrap_add(16), actual);
+        return s;
+    }
+    s := rt_alloc_unzeroed(24);
+    total := rt_usable_bytes(need);
+    data := rt_alloc_unzeroed(total);
+    raw_store(s, data);
+    raw_store(s.wrap_add(8), 0);
+    mut actual := cap;
+    if stride == 1 {
+        actual = total;
+    } else if stride == 8 {
+        actual = total >> 3;
+    } else if stride == 4 {
+        actual = total >> 2;
+    } else if stride == 2 {
+        actual = total >> 1;
+    } else if stride == 32 {
+        actual = total >> 5;
+    } else {
+        actual = total / stride;
+    }
+    raw_store(s.wrap_add(16), actual);
+    return s;
 }
 // Single-allocation inline accumulator for f-strings: 24-byte header + 40 inline bytes in one 64B slab.
 fn rt_fmt_new() -> u64 {
@@ -2871,7 +2936,7 @@ fn rt_push_slow(s: u64, v: u64) -> u64 {
             rt_abort();
         }
         capacity := rt_usable_bytes(want.wrap_mul(8)) >> 3;
-        ptr := rt_grow_raw(raw_load(s), n.wrap_mul(8), capacity.wrap_mul(8));
+        ptr := rt_grow_seq_raw(s, raw_load(s), n.wrap_mul(8), capacity.wrap_mul(8));
         raw_store(s, ptr);
         raw_store(s.wrap_add(16), capacity);
     }
@@ -2881,7 +2946,7 @@ fn rt_push_slow(s: u64, v: u64) -> u64 {
 }
 // By-value growth for lifted `rt_push` loops: takes `(old_ptr, n, cap)` by value and writes the
 // new capacity into a caller stack slot (`cap_out`), so the vector header never escapes the loop.
-fn rt_grow_push8_slow(old: u64, n: u64, cap: u64, cap_out: u64) -> u64 {
+fn rt_grow_push8_slow(old: u64, n: u64, cap: u64, is_inline: u64, cap_out: u64) -> u64 {
     mut want := cap * 2;
     if want == 0 {
         want = 6;
@@ -2890,7 +2955,15 @@ fn rt_grow_push8_slow(old: u64, n: u64, cap: u64, cap_out: u64) -> u64 {
         rt_abort();
     }
     capacity := rt_usable_bytes(want.wrap_mul(8)) >> 3;
-    ptr := rt_grow_raw(old, n.wrap_mul(8), capacity.wrap_mul(8));
+    used := n.wrap_mul(8);
+    need := capacity.wrap_mul(8);
+    mut ptr := 0;
+    if is_inline != 0 {
+        ptr = rt_alloc_unzeroed(need);
+        rt_copy_bytes(ptr, old, used);
+    } else {
+        ptr = rt_grow_raw(old, used, need);
+    }
     raw_store(cap_out, capacity);
     return ptr;
 }
@@ -2918,7 +2991,7 @@ fn rt_fill(s: u64, v: u64, n: u64) -> u64 {
         return 0;
     }
     mut ptr: u64 = 0;
-    if old == 0 {
+    if (old == 0) || (old == s.wrap_add(24)) {
         ptr = rt_alloc_unzeroed(total);
     } else {
         ptr = rt_grow_raw(old, 0, total);
@@ -2943,7 +3016,13 @@ fn rt_fillw(s: u64, src: u64, width: u64, n: u64) -> u64 {
         rt_abort();
     }
     total := width.wrap_mul(n);
-    ptr := rt_grow(raw_load(s), 0, total);
+    old := raw_load(s);
+    mut ptr := 0;
+    if old == s.wrap_add(24) {
+        ptr = rt_alloc(total);
+    } else {
+        ptr = rt_grow(old, 0, total);
+    }
     raw_store(s, ptr);
     raw_store(s.wrap_add(16), n);
     mut i: u64 = 0;
@@ -3769,16 +3848,26 @@ fn rt_copy(src: u64) -> u64 {
 // A copy of a vector of plain words (elements that need no drop): one buffer copied in one call
 // without pre-zeroing bytes that rt_copy_bytes immediately overwrites.
 fn rt_vec_copy(src: u64) -> u64 {
-    dst := rt_new();
     n := raw_load(src.wrap_add(8));
-    if n != 0 {
-        bytes := n.wrap_mul(8);
-        ptr := rt_alloc_unzeroed(bytes);
-        rt_copy_bytes(ptr, raw_load(src), bytes);
-        raw_store(dst, ptr);
-        raw_store(dst.wrap_add(8), n);
-        raw_store(dst.wrap_add(16), rt_usable_bytes(bytes) >> 3);
+    if n == 0 {
+        return rt_new();
     }
+    bytes := n.wrap_mul(8);
+    if bytes <= 16360 {
+        total := rt_usable_bytes(bytes.wrap_add(24));
+        dst := rt_alloc_unzeroed(total);
+        raw_store(dst, dst.wrap_add(24));
+        raw_store(dst.wrap_add(8), n);
+        raw_store(dst.wrap_add(16), total.wrap_sub(24) >> 3);
+        rt_copy_bytes(dst.wrap_add(24), raw_load(src), bytes);
+        return dst;
+    }
+    dst := rt_alloc_unzeroed(24);
+    ptr := rt_alloc_unzeroed(bytes);
+    rt_copy_bytes(ptr, raw_load(src), bytes);
+    raw_store(dst, ptr);
+    raw_store(dst.wrap_add(8), n);
+    raw_store(dst.wrap_add(16), rt_usable_bytes(bytes) >> 3);
     return dst;
 }
 // A copy of a vector (or slice) of plain inline elements of width `w` bytes.
@@ -14302,14 +14391,14 @@ fn rt_push4_slow(s: u64, v: u64) -> u64 {
         rt_abort();
     }
     capacity := rt_usable_bytes(want.wrap_mul(4)) >> 2;
-    ptr := rt_grow_raw(raw_load(s), n.wrap_mul(4), capacity.wrap_mul(4));
+    ptr := rt_grow_seq_raw(s, raw_load(s), n.wrap_mul(4), capacity.wrap_mul(4));
     raw_store(s, ptr);
     raw_store(s.wrap_add(16), capacity);
     raw_store32(ptr.wrap_add(n.wrap_mul(4)), v);
     raw_store(s.wrap_add(8), n + 1);
     return 0;
 }
-fn rt_grow_push4_slow(old: u64, n: u64, cap: u64, cap_out: u64) -> u64 {
+fn rt_grow_push4_slow(old: u64, n: u64, cap: u64, is_inline: u64, cap_out: u64) -> u64 {
     mut want := cap * 2;
     if want == 0 {
         want = 12;
@@ -14318,7 +14407,15 @@ fn rt_grow_push4_slow(old: u64, n: u64, cap: u64, cap_out: u64) -> u64 {
         rt_abort();
     }
     capacity := rt_usable_bytes(want.wrap_mul(4)) >> 2;
-    ptr := rt_grow_raw(old, n.wrap_mul(4), capacity.wrap_mul(4));
+    used := n.wrap_mul(4);
+    need := capacity.wrap_mul(4);
+    mut ptr := 0;
+    if is_inline != 0 {
+        ptr = rt_alloc_unzeroed(need);
+        rt_copy_bytes(ptr, old, used);
+    } else {
+        ptr = rt_grow_raw(old, used, need);
+    }
     raw_store(cap_out, capacity);
     return ptr;
 }
@@ -14341,7 +14438,7 @@ fn rt_fill4(s: u64, v: u64, n: u64) -> u64 {
         return 0;
     }
     mut ptr: u64 = 0;
-    if old == 0 {
+    if (old == 0) || (old == s.wrap_add(24)) {
         ptr = rt_alloc_unzeroed(total);
     } else {
         ptr = rt_grow_raw(old, 0, total);
@@ -14394,16 +14491,26 @@ fn rt_pop4(s: u64) -> u64 {
     return v;
 }
 fn rt_vec_copy4(src: u64) -> u64 {
-    dst := rt_new();
     n := raw_load(src.wrap_add(8));
-    if n != 0 {
-        bytes := n.wrap_mul(4);
-        ptr := rt_alloc_unzeroed(bytes);
-        rt_copy_bytes(ptr, raw_load(src), bytes);
-        raw_store(dst, ptr);
-        raw_store(dst.wrap_add(8), n);
-        raw_store(dst.wrap_add(16), rt_usable_bytes(bytes) >> 2);
+    if n == 0 {
+        return rt_new();
     }
+    bytes := n.wrap_mul(4);
+    if bytes <= 16360 {
+        total := rt_usable_bytes(bytes.wrap_add(24));
+        dst := rt_alloc_unzeroed(total);
+        raw_store(dst, dst.wrap_add(24));
+        raw_store(dst.wrap_add(8), n);
+        raw_store(dst.wrap_add(16), total.wrap_sub(24) >> 2);
+        rt_copy_bytes(dst.wrap_add(24), raw_load(src), bytes);
+        return dst;
+    }
+    dst := rt_alloc_unzeroed(24);
+    ptr := rt_alloc_unzeroed(bytes);
+    rt_copy_bytes(ptr, raw_load(src), bytes);
+    raw_store(dst, ptr);
+    raw_store(dst.wrap_add(8), n);
+    raw_store(dst.wrap_add(16), rt_usable_bytes(bytes) >> 2);
     return dst;
 }
 fn rt_vec_insert4(s: u64, index: u64, v: u64) -> u64 {
@@ -14473,7 +14580,7 @@ fn rt_push2_slow(s: u64, v: u64) -> u64 {
         rt_abort();
     }
     capacity := rt_usable_bytes(want.wrap_mul(2)) >> 1;
-    ptr := rt_grow(raw_load(s), n.wrap_mul(2), capacity.wrap_mul(2));
+    ptr := rt_grow_seq_raw(s, raw_load(s), n.wrap_mul(2), capacity.wrap_mul(2));
     raw_store(s, ptr);
     raw_store(s.wrap_add(16), capacity);
     rt_store_sized(ptr.wrap_add(n.wrap_mul(2)), v, 2);
@@ -14498,7 +14605,7 @@ fn rt_fill2(s: u64, v: u64, n: u64) -> u64 {
         return 0;
     }
     mut ptr: u64 = 0;
-    if old == 0 {
+    if (old == 0) || (old == s.wrap_add(24)) {
         ptr = rt_alloc_unzeroed(total);
     } else {
         ptr = rt_grow_raw(old, 0, total);
@@ -14549,13 +14656,26 @@ fn rt_pop2(s: u64) -> u64 {
     return v;
 }
 fn rt_vec_copy2(src: u64) -> u64 {
-    dst := rt_new();
-    n := raw_load(src + 8);
-    mut i := 0;
-    while i < n {
-        rt_push2(dst, rt_load_sized(raw_load(src) + i * 2, 2, 0));
-        i += 1;
+    n := raw_load(src.wrap_add(8));
+    if n == 0 {
+        return rt_new();
     }
+    bytes := n.wrap_mul(2);
+    if bytes <= 16360 {
+        total := rt_usable_bytes(bytes.wrap_add(24));
+        dst := rt_alloc_unzeroed(total);
+        raw_store(dst, dst.wrap_add(24));
+        raw_store(dst.wrap_add(8), n);
+        raw_store(dst.wrap_add(16), total.wrap_sub(24) >> 1);
+        rt_copy_bytes(dst.wrap_add(24), raw_load(src), bytes);
+        return dst;
+    }
+    dst := rt_alloc_unzeroed(24);
+    ptr := rt_alloc_unzeroed(bytes);
+    rt_copy_bytes(ptr, raw_load(src), bytes);
+    raw_store(dst, ptr);
+    raw_store(dst.wrap_add(8), n);
+    raw_store(dst.wrap_add(16), rt_usable_bytes(bytes) >> 1);
     return dst;
 }
 fn rt_vec_insert2(s: u64, index: u64, v: u64) -> u64 {
@@ -14857,7 +14977,7 @@ fn rt_pushwk_slow(s: u64, src: u64, w: u64) -> u64 {
             rt_abort();
         }
         capacity := rt_usable_bytes(want.wrap_mul(w)) / w;
-        ptr := rt_grow_raw(raw_load(s), n.wrap_mul(w), capacity.wrap_mul(w));
+        ptr := rt_grow_seq_raw(s, raw_load(s), n.wrap_mul(w), capacity.wrap_mul(w));
         raw_store(s, ptr);
         raw_store(s.wrap_add(16), capacity);
     }
@@ -14874,7 +14994,7 @@ fn rt_pushwk_slow(s: u64, src: u64, w: u64) -> u64 {
     raw_store(s.wrap_add(8), n.wrap_add(1));
     return 0;
 }
-fn rt_grow_pushwk_slow(old: u64, n: u64, cap: u64, w: u64, cap_out: u64) -> u64 {
+fn rt_grow_pushwk_slow(old: u64, n: u64, cap: u64, w: u64, is_inline: u64, cap_out: u64) -> u64 {
     mut want := cap * 2;
     if want == 0 {
         want = 8;
@@ -14883,7 +15003,15 @@ fn rt_grow_pushwk_slow(old: u64, n: u64, cap: u64, w: u64, cap_out: u64) -> u64 
         rt_abort();
     }
     capacity := rt_usable_bytes(want.wrap_mul(w)) / w;
-    ptr := rt_grow_raw(old, n.wrap_mul(w), capacity.wrap_mul(w));
+    used := n.wrap_mul(w);
+    need := capacity.wrap_mul(w);
+    mut ptr := 0;
+    if is_inline != 0 {
+        ptr = rt_alloc_unzeroed(need);
+        rt_copy_bytes(ptr, old, used);
+    } else {
+        ptr = rt_grow_raw(old, used, need);
+    }
     raw_store(cap_out, capacity);
     return ptr;
 }

@@ -55833,7 +55833,7 @@ fn fx_det_dispatch(s: &[u8]) -> bool {
 fn fx_det_runtime(s: &[u8]) -> bool {
     return same(s, "rt_trap") || same(s, "rt_refine") || same(s, "rt_abort")
         || same(s, "rt_fail") || same(s, "rt_error") || fx_index_accessor(s)
-        || same(s, "rt_new") || same(s, "rt_fmt_new") || same(s, "rt_seq_static") || same(s, "rt_drop_seq")
+        || same(s, "rt_new") || same(s, "rt_new_cap") || same(s, "rt_fmt_new") || same(s, "rt_seq_static") || same(s, "rt_drop_seq")
         || same(s, "rt_pop") || same(s, "rt_pop2") || same(s, "rt_pop4") || same(s, "rt_popb")
         || same(s, "rt_pop_quiet") || same(s, "rt_pop2_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
         || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copywa") || same(s, "rt_vec_copy2") || same(s, "rt_vec_copy4") || same(s, "rt_alloc_aligned") || same(s, "rt_flat_box_aligned") || same(s, "rt_grow_aligned") || same(s, "rt_pushwka") || same(s, "rt_pushwa") || same(s, "rt_vec_insertwka") || same(s, "rt_vec_insertwa") || same(s, "rt_reserve_aligned")
@@ -92423,12 +92423,37 @@ fn map_expression(c: &mut C, expected: u64) -> Val {
             count := expr_expected(&mut c, 0, 0);
             expect(&mut c, ")");
             require_type(&mut c, count.ty, 0);
-            slot := apply(&mut c, "rt_new", []u64());
-            own(&mut c, slot, vty);
-            if (c.raw == 0) && (ty_kind(&mut c, vty) == 6) && must_handle(&mut c, ty_arg(&mut c, vty)) {
-                ownership::vec_len_set(&mut c.check, place_of(&mut c, slot), 1);
+            mut stride: u64 = 1;
+            mut ea: u64 = 1;
+            if ty_kind(&mut c, vty) == 6 {
+                elem := ty_arg(&mut c, vty);
+                ea = type_align(&mut c, elem);
+                if !byte_elem(&mut c, elem) {
+                    stride = flat_bytes(&mut c, elem);
+                    if stride == 0 {
+                        stride = 8;
+                        nc := narrow_code(&mut c, elem);
+                        if nc != 0 {
+                            stride = narrow_bytes(nc);
+                        }
+                    }
+                }
             }
-            reserve_vector(&mut c, slot, vty, count.t, false);
+            mut slot: u64 = 0;
+            if ea <= 8 {
+                slot = apply(&mut c, "rt_new_cap", two(count.t, imm(&mut c, stride)));
+                own(&mut c, slot, vty);
+                if (c.raw == 0) && (ty_kind(&mut c, vty) == 6) && must_handle(&mut c, ty_arg(&mut c, vty)) {
+                    ownership::vec_len_set(&mut c.check, place_of(&mut c, slot), 1);
+                }
+            } else {
+                slot = apply(&mut c, "rt_new", []u64());
+                own(&mut c, slot, vty);
+                if (c.raw == 0) && (ty_kind(&mut c, vty) == 6) && must_handle(&mut c, ty_arg(&mut c, vty)) {
+                    ownership::vec_len_set(&mut c.check, place_of(&mut c, slot), 1);
+                }
+                reserve_vector(&mut c, slot, vty, count.t, false);
+            }
             return val(slot, vty);
         }
         fail(&mut c, "vector literal needs `()` for empty (e.g. `[]u8()`), `[...]` for elements, or `::with_capacity(n)`");
