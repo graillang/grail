@@ -303,11 +303,11 @@ const npFill = defined(npIr, 'f_4_main_fill_all');
 ok('noalias: exclusive &mut params get `ptr noalias`, shared `&` gets plain `ptr`',
   /^define internal i64 @"f_4_main_update_pair"\(ptr noalias %a0, ptr %a1, ptr noalias %a2\)/m.test(npIr),
   npIr.match(/^define.*f_4_main_update_pair.*$/m)?.[0]);
-ok('lifted rt_push*: fast paths use TBAA tags and fall back to cold _slow helpers',
+ok('lifted rt_push*: fast paths use TBAA tags and fall back to cold by-value _slow helpers',
   !/call [^\n]*@"rt_push(4|b)?"\(/.test(npFill)
-  && /@"rt_push_slow"/.test(npFill)
-  && /@"rt_push4_slow"/.test(npFill)
-  && /@"rt_pushb_slow"/.test(npFill)
+  && /@"rt_grow_push8_slow"/.test(npFill)
+  && /@"rt_grow_push4_slow"/.test(npFill)
+  && /@"rt_grow_pushb_slow"/.test(npFill)
   && /!tbaa !1/.test(npFill)
   && /!tbaa !3/.test(npFill));
 ok('debug metadata: LLVM module emits !DICompileUnit, !DISubprogram, and !DILocation',
