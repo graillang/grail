@@ -183,29 +183,163 @@ fn utf8_error_at(s: &[u8]) -> Utf8Error {
 
 // For a nonempty needle, len is an unambiguous miss. Keep offsets relative to the
 // original view so splitting need not build a new suffix view for each search.
+fn swar_lowest_byte(found: u64) -> u64 {
+    mut low := found & found.wrap_mul(0xFFFF_FFFF_FFFF_FFFF);
+    mut k: u64 = 0;
+    if 4294967296 <= low {
+        k = 4;
+        low = low >> 32;
+    }
+    if 65536 <= low {
+        k = k.wrap_add(2);
+        low = low >> 16;
+    }
+    if 256 <= low {
+        k = k.wrap_add(1);
+    }
+    k
+}
+
+fn eq_bytes_raw(a: u64, b: u64, len: u64) -> bool {
+    unsafe {
+        if len >= 8 {
+            mut j: u64 = 0;
+            while j.wrap_add(8) <= len {
+                if from_exposed<u64>(a.wrap_add(j)).read_unaligned()
+                    != from_exposed<u64>(b.wrap_add(j)).read_unaligned() {
+                    return false;
+                }
+                j = j.wrap_add(8);
+            }
+            return from_exposed<u64>(a.wrap_add(len.wrap_sub(8))).read_unaligned()
+                == from_exposed<u64>(b.wrap_add(len.wrap_sub(8))).read_unaligned();
+        }
+        if len >= 4 {
+            if from_exposed<u32>(a).read_unaligned() != from_exposed<u32>(b).read_unaligned() {
+                return false;
+            }
+            return from_exposed<u32>(a.wrap_add(len.wrap_sub(4))).read_unaligned()
+                == from_exposed<u32>(b.wrap_add(len.wrap_sub(4))).read_unaligned();
+        }
+        if len >= 2 {
+            if from_exposed<u16>(a).read_unaligned() != from_exposed<u16>(b).read_unaligned() {
+                return false;
+            }
+            return from_exposed<u16>(a.wrap_add(len.wrap_sub(2))).read_unaligned()
+                == from_exposed<u16>(b.wrap_add(len.wrap_sub(2))).read_unaligned();
+        }
+        if len == 1 {
+            return from_exposed<u8>(a).read() == from_exposed<u8>(b).read();
+        }
+        true
+    }
+}
+
 fn find_from(text: &[u8], start: u64, needle: &[u8]) -> u64 {
     n := text.len();
     m := needle.len();
+    if (m == 0) || (start > n) || (m > n.wrap_sub(start)) {
+        return n;
+    }
     first := needle[0];
-    mut i := start;
-    while m <= n - i {
-        hit := match text.find_byte(i, first) {
+    if m == 1 {
+        return match text.find_byte(start, first) {
             Some(v) => v,
-            None => {
-                return n;
-            },
+            None => n,
         };
-        if m > n - hit {
-            return n;
+    }
+    off := m.wrap_sub(1);
+    last := needle[off];
+    limit := n.wrap_sub(off);
+    mid_len := m.wrap_sub(2);
+    unsafe {
+        data := text.data_addr();
+        ndata := needle.data_addr();
+        ones: u64 = 0x0101_0101_0101_0101;
+        neg_ones: u64 = 0xFEFE_FEFE_FEFE_FEFF;
+        highs: u64 = 0x8080_8080_8080_8080;
+        all: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+        p0 := first.u64().wrap_mul(ones);
+        p1 := last.u64().wrap_mul(ones);
+        mut i := start;
+        while i.wrap_add(32) <= limit {
+            d0 := data.wrap_add(i);
+            e0 := d0.wrap_add(off);
+            w0 := (from_exposed<u64>(d0).read_unaligned() ^ p0) | (
+                from_exposed<u64>(e0).read_unaligned() ^ p1
+            );
+            f0 := w0.wrap_add(neg_ones) & (w0 ^ all) & highs;
+            w1 := (from_exposed<u64>(d0.wrap_add(8)).read_unaligned() ^ p0) | (
+                from_exposed<u64>(e0.wrap_add(8)).read_unaligned() ^ p1
+            );
+            f1 := w1.wrap_add(neg_ones) & (w1 ^ all) & highs;
+            w2 := (from_exposed<u64>(d0.wrap_add(16)).read_unaligned() ^ p0) | (
+                from_exposed<u64>(e0.wrap_add(16)).read_unaligned() ^ p1
+            );
+            f2 := w2.wrap_add(neg_ones) & (w2 ^ all) & highs;
+            w3 := (from_exposed<u64>(d0.wrap_add(24)).read_unaligned() ^ p0) | (
+                from_exposed<u64>(e0.wrap_add(24)).read_unaligned() ^ p1
+            );
+            f3 := w3.wrap_add(neg_ones) & (w3 ^ all) & highs;
+            if (f0 | f1 | f2 | f3) != 0 {
+                mut cur := f0;
+                while cur != 0 {
+                    hit := i.wrap_add(swar_lowest_byte(cur));
+                    if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
+                        return hit;
+                    }
+                    cur = cur & cur.wrap_sub(1);
+                }
+                cur = f1;
+                while cur != 0 {
+                    hit := i.wrap_add(8).wrap_add(swar_lowest_byte(cur));
+                    if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
+                        return hit;
+                    }
+                    cur = cur & cur.wrap_sub(1);
+                }
+                cur = f2;
+                while cur != 0 {
+                    hit := i.wrap_add(16).wrap_add(swar_lowest_byte(cur));
+                    if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
+                        return hit;
+                    }
+                    cur = cur & cur.wrap_sub(1);
+                }
+                cur = f3;
+                while cur != 0 {
+                    hit := i.wrap_add(24).wrap_add(swar_lowest_byte(cur));
+                    if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
+                        return hit;
+                    }
+                    cur = cur & cur.wrap_sub(1);
+                }
+            }
+            i = i.wrap_add(32);
         }
-        mut j: u64 = 1;
-        while (j < m) && (text[hit + j] == needle[j]) {
-            j += 1;
+        while i.wrap_add(8) <= limit {
+            d0 := data.wrap_add(i);
+            w0 := (from_exposed<u64>(d0).read_unaligned() ^ p0) | (
+                from_exposed<u64>(d0.wrap_add(off)).read_unaligned() ^ p1
+            );
+            mut cur := w0.wrap_add(neg_ones) & (w0 ^ all) & highs;
+            while cur != 0 {
+                hit := i.wrap_add(swar_lowest_byte(cur));
+                if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
+                    return hit;
+                }
+                cur = cur & cur.wrap_sub(1);
+            }
+            i = i.wrap_add(8);
         }
-        if j == m {
-            return hit;
+        while i < limit {
+            if (from_exposed<u8>(data.wrap_add(i)).read() == first)
+                && (from_exposed<u8>(data.wrap_add(i.wrap_add(off))).read() == last)
+                && eq_bytes_raw(data.wrap_add(i).wrap_add(1), ndata.wrap_add(1), mid_len) {
+                return i;
+            }
+            i = i.wrap_add(1);
         }
-        i = hit + 1;
     }
     n
 }
