@@ -79,56 +79,104 @@ impl []u8 {
 // The first ill-formed position (`valid_up_to == len` when there is none) and its maximal subpart.
 fn utf8_error_at(s: &[u8]) -> Utf8Error {
     n := s.len();
-    mut i := 0;
+    ptr := s.data_addr();
+    hi_mask: u64 = 0x8080_8080_8080_8080;
+    mut i: u64 = 0;
     while i < n {
-        b := s[i].u64();
-        if b < 128 {
-            i += 1;
-            continue;
+        // Fast SWAR ASCII skip: 32 bytes then 8 bytes per step
+        while i.wrap_add(32) <= n {
+            w0 := unsafe { from_exposed<u64>(ptr.wrap_add(i)).read_unaligned() };
+            w1 := unsafe { from_exposed<u64>(ptr.wrap_add(i.wrap_add(8))).read_unaligned() };
+            w2 := unsafe { from_exposed<u64>(ptr.wrap_add(i.wrap_add(16))).read_unaligned() };
+            w3 := unsafe { from_exposed<u64>(ptr.wrap_add(i.wrap_add(24))).read_unaligned() };
+            if ((w0 | w1 | w2 | w3) & hi_mask) != 0 {
+                break;
+            }
+            i = i.wrap_add(32);
         }
-        mut need := 0;
-        mut lo: u64 = 128;
-        mut hi: u64 = 191;
-        if (194 <= b) && (b <= 223) {
-            need = 1;
-        } else if (224 <= b) && (b <= 239) {
-            need = 2;
-            if b == 224 {
-                lo = 160;
+        while i.wrap_add(8) <= n {
+            w := unsafe { from_exposed<u64>(ptr.wrap_add(i)).read_unaligned() };
+            if (w & hi_mask) != 0 {
+                break;
             }
-            if b == 237 {
-                hi = 159;
-            }
-        } else if (240 <= b) && (b <= 244) {
-            need = 3;
-            if b == 240 {
-                lo = 144;
-            }
-            if b == 244 {
-                hi = 143;
-            }
-        } else {
-            return Utf8Error { valid_up_to: i, error_len: 1 };
+            i = i.wrap_add(8);
         }
-        mut k := 0;
-        while k < need {
-            at := i + 1 + k;
-            if at >= n {
-                return Utf8Error { valid_up_to: i, error_len: 0 };
+        while i < n {
+            b := s[i].u64();
+            if b < 128 {
+                i = i.wrap_add(1);
+                continue;
             }
-            next := s[at].u64();
-            mut low: u64 = 128;
-            mut high: u64 = 191;
-            if k == 0 {
-                low = lo;
-                high = hi;
+            if b <= 223 {
+                if b < 194 {
+                    return Utf8Error { valid_up_to: i, error_len: 1 };
+                }
+                i1 := i.wrap_add(1);
+                if i1 >= n {
+                    return Utf8Error { valid_up_to: i, error_len: 0 };
+                }
+                if (s[i1] & 0xc0) != 0x80 {
+                    return Utf8Error { valid_up_to: i, error_len: 1 };
+                }
+                i = i.wrap_add(2);
+                if i < n && s[i] < 128 {
+                    break;
+                }
+            } else if b <= 239 {
+                i1 := i.wrap_add(1);
+                if i1 >= n {
+                    return Utf8Error { valid_up_to: i, error_len: 0 };
+                }
+                b1 := s[i1].u64();
+                lo := if b == 224 { 160u64 } else { 128u64 };
+                hi := if b == 237 { 159u64 } else { 191u64 };
+                if b1 < lo || b1 > hi {
+                    return Utf8Error { valid_up_to: i, error_len: 1 };
+                }
+                i2 := i.wrap_add(2);
+                if i2 >= n {
+                    return Utf8Error { valid_up_to: i, error_len: 0 };
+                }
+                if (s[i2] & 0xc0) != 0x80 {
+                    return Utf8Error { valid_up_to: i, error_len: 2 };
+                }
+                i = i.wrap_add(3);
+                if i < n && s[i] < 128 {
+                    break;
+                }
+            } else if b <= 244 {
+                i1 := i.wrap_add(1);
+                if i1 >= n {
+                    return Utf8Error { valid_up_to: i, error_len: 0 };
+                }
+                b1 := s[i1].u64();
+                lo := if b == 240 { 144u64 } else { 128u64 };
+                hi := if b == 244 { 143u64 } else { 191u64 };
+                if b1 < lo || b1 > hi {
+                    return Utf8Error { valid_up_to: i, error_len: 1 };
+                }
+                i2 := i.wrap_add(2);
+                if i2 >= n {
+                    return Utf8Error { valid_up_to: i, error_len: 0 };
+                }
+                if (s[i2] & 0xc0) != 0x80 {
+                    return Utf8Error { valid_up_to: i, error_len: 2 };
+                }
+                i3 := i.wrap_add(3);
+                if i3 >= n {
+                    return Utf8Error { valid_up_to: i, error_len: 0 };
+                }
+                if (s[i3] & 0xc0) != 0x80 {
+                    return Utf8Error { valid_up_to: i, error_len: 3 };
+                }
+                i = i.wrap_add(4);
+                if i < n && s[i] < 128 {
+                    break;
+                }
+            } else {
+                return Utf8Error { valid_up_to: i, error_len: 1 };
             }
-            if (next < low) || (high < next) {
-                return Utf8Error { valid_up_to: i, error_len: k + 1 };
-            }
-            k += 1;
         }
-        i += need + 1;
     }
     Utf8Error { valid_up_to: n, error_len: 0 }
 }
@@ -143,7 +191,9 @@ fn find_from(text: &[u8], start: u64, needle: &[u8]) -> u64 {
     while m <= n - i {
         hit := match text.find_byte(i, first) {
             Some(v) => v,
-            None => { return n; },
+            None => {
+                return n;
+            },
         };
         if m > n - hit {
             return n;
@@ -209,19 +259,33 @@ impl [u8] {
     }
     // Decimal digits only; None for empty input, other characters or overflow.
     pub fn parse_u64(&self) -> u64? {
-        if self.len() == 0 {
+        n := self.len();
+        if n == 0 {
             return None;
+        }
+        if n <= 19 {
+            mut value: u64 = 0;
+            mut i: u64 = 0;
+            while i < n {
+                d := self[i].wrap_sub(48);
+                if d > 9 {
+                    return None;
+                }
+                value = value.wrap_mul(10).wrap_add(d.u64());
+                i = i.wrap_add(1);
+            }
+            return Some(value);
         }
         mut value: u64 = 0;
         for b in self {
-            if (b < b'0') || (b > b'9') {
+            d := b.wrap_sub(48);
+            if d > 9 {
                 return None;
             }
-            value = value.checked_mul(10)?.checked_add((b - b'0').u64())?;
+            value = value.checked_mul(10)?.checked_add(d.u64())?;
         }
         Some(value)
     }
-
     // A decimal floating-point number, correctly rounded to the nearest double (ties to even), as
     // Rust's `str::parse::<f64>` reads it: an optional sign, then digits with an optional `.` (at
     // least one digit on one side of it), then an optional exponent `e`/`E` with an optional sign
@@ -298,38 +362,55 @@ impl [u8] {
     }
     // An optional '-' or '+', then decimal digits; None for bad input or a value outside i64.
     pub fn parse_i64(&self) -> i64? {
-        if self.len() == 0 {
+        n := self.len();
+        if n == 0 {
             return None;
         }
         negative := self[0] == b'-';
-        start := if negative || (self[0] == b'+') { 1 } else { 0 };
-        if start == self.len() {
+        start := if negative || (self[0] == b'+') { 1u64 } else { 0u64 };
+        if start == n {
             return None;
         }
-        mut magnitude: u64 = 0;
-        for i in start..self.len() {
-            b := self[i];
-            if (b < b'0') || (b > b'9') {
-                return None;
+        digits := n.wrap_sub(start);
+        if digits <= 18 {
+            mut magnitude: u64 = 0;
+            mut i := start;
+            while i < n {
+                d := self[i].wrap_sub(48);
+                if d > 9 {
+                    return None;
+                }
+                magnitude = magnitude.wrap_mul(10).wrap_add(d.u64());
+                i = i.wrap_add(1);
             }
-            magnitude = magnitude.checked_mul(10)?.checked_add((b - b'0').u64())?;
+            if negative {
+                return Some(0i64.wrap_sub(magnitude.wrap_i64()));
+            }
+            return Some(magnitude.wrap_i64());
         }
-        // i64 holds -2^63 ..= 2^63 - 1.
-        if negative {
-            if magnitude > I64_MIN_MAGNITUDE {
+        mut magnitude: u64 = 0;
+        for i in start..n {
+            d := self[i].wrap_sub(48);
+            if d > 9 {
                 return None;
             }
-            if magnitude == I64_MIN_MAGNITUDE {
-                return Some(i64::MIN);
+            magnitude = magnitude.checked_mul(10)?.checked_add(d.u64())?;
+        }
+        if negative {
+            limit: u64 = 9223372036854775808;
+            if magnitude > limit {
+                return None;
+            }
+            if magnitude == limit {
+                return Some(-9223372036854775808);
             }
             return Some(-magnitude.i64());
         }
-        if magnitude >= I64_MIN_MAGNITUDE {
+        if magnitude > 9223372036854775807 {
             return None;
         }
         Some(magnitude.i64())
     }
-
     // ---- UTF-8 ---------------------------------------------------------------------------------
     // Grail text is bytes; these read them as UTF-8 and follow Rust's `str` API: the same strict
     // validation (overlong forms, surrogates, scalars above U+10FFFF and truncated sequences are
@@ -340,8 +421,7 @@ impl [u8] {
     // Every code point in order, lazily and zero-copy: `for c in s.chars()`, `s.chars().count()`,
     // `s.chars().map(...)`, `s.chars().take(...)`, `s.chars().collect()`. Borrows the text without
     // allocating; invalid sequences decode to U+FFFD by maximal subpart.
-    $no_alloc $no_panic $no_block
-    pub fn chars<a>(&a self) -> Chars<a> {
+    $no_alloc $no_panic $no_block pub fn chars<a>(&a self) -> Chars<a> {
         Chars { text: self, at: 0 }
     }
 
@@ -382,15 +462,12 @@ impl [u8] {
     }
     // The bytes of the characters at [lo, hi): both offsets must be character boundaries, else the
     // program stops with a runtime error naming the call site.
-    pub fn slice_chars(&self, lo: u64, hi: u64) -> &[u8]
-        requires lo <= hi && hi <= self.len()
-    {
+    pub fn slice_chars(&self, lo: u64, hi: u64) -> &[u8] requires lo <= hi && hi <= self.len() {
         assert(self.is_char_boundary(lo) && self.is_char_boundary(hi));
         self[lo..hi]
     }
     // Every code point with the byte offset it starts at, lazily and zero-copy.
-    $no_alloc $no_panic $no_block
-    pub fn char_indices<a>(&a self) -> CharIndices<a> {
+    $no_alloc $no_panic $no_block pub fn char_indices<a>(&a self) -> CharIndices<a> {
         CharIndices { text: self, at: 0 }
     }
     // `self` as owned string text, with one U+FFFD for each maximal ill-formed subpart. This is the
@@ -649,17 +726,85 @@ fn ascii_case(data: &[u8], upper: bool) -> string {
     }
 }
 
+fn copy_bytes_fast(dst_addr: u64, src: &[u8]) {
+    n := src.len();
+    if n == 0 {
+        return;
+    }
+    sp := src.data_addr();
+    if n >= 8 {
+        mut i: u64 = 0;
+        lim := n.wrap_sub(8);
+        while i < lim {
+            w := unsafe { from_exposed<u64>(sp.wrap_add(i)).read_unaligned() };
+            unsafe {
+                from_exposed<u64>(dst_addr.wrap_add(i)).write_unaligned(w);
+            }
+            i = i.wrap_add(8);
+        }
+        wend := unsafe { from_exposed<u64>(sp.wrap_add(lim)).read_unaligned() };
+        unsafe {
+            from_exposed<u64>(dst_addr.wrap_add(lim)).write_unaligned(wend);
+        }
+        return;
+    }
+    if n >= 4 {
+        w0 := unsafe { from_exposed<u32>(sp).read_unaligned() };
+        lim4 := n.wrap_sub(4);
+        w1 := unsafe { from_exposed<u32>(sp.wrap_add(lim4)).read_unaligned() };
+        unsafe {
+            from_exposed<u32>(dst_addr).write_unaligned(w0);
+            from_exposed<u32>(dst_addr.wrap_add(lim4)).write_unaligned(w1);
+        }
+        return;
+    }
+    if n >= 2 {
+        h0 := unsafe { from_exposed<u16>(sp).read_unaligned() };
+        lim2 := n.wrap_sub(2);
+        h1 := unsafe { from_exposed<u16>(sp.wrap_add(lim2)).read_unaligned() };
+        unsafe {
+            from_exposed<u16>(dst_addr).write_unaligned(h0);
+            from_exposed<u16>(dst_addr.wrap_add(lim2)).write_unaligned(h1);
+        }
+        return;
+    }
+    b0 := unsafe { from_exposed<u8>(sp).read() };
+    unsafe {
+        from_exposed<u8>(dst_addr).write(b0);
+    }
+}
+
 impl [string] {
     // The texts with `separator` between them: text joined with text is text, so no check.
     pub fn join(&self, separator: &str) -> string {
-        mut out := "".to_string();
-        for i in self.len() {
-            if i > 0 {
-                out += separator;
-            }
-            out += &self[i];
+        n := self.len();
+        if n == 0 {
+            return "".to_string();
         }
-        out
+        if n == 1 {
+            return self[0].to_string();
+        }
+        sep := separator.bytes();
+        sep_len := sep.len();
+        mut total: u64 = sep_len * (n - 1);
+        for i in n {
+            total += self[i].bytes().len();
+        }
+        mut out := []u8[0; total];
+        dst := out.data_addr();
+        mut pos: u64 = 0;
+        for i in n {
+            if i > 0 && sep_len > 0 {
+                copy_bytes_fast(dst.wrap_add(pos), sep);
+                pos = pos.wrap_add(sep_len);
+            }
+            part := self[i].bytes();
+            copy_bytes_fast(dst.wrap_add(pos), part);
+            pos = pos.wrap_add(part.len());
+        }
+        unsafe {
+            out.into_text_unchecked()
+        }
     }
 }
 
@@ -672,14 +817,34 @@ impl []string {
 // The same for pieces that are text views (what `split`, `lines` and `split_whitespace` give on text).
 impl<a> [&a str] {
     pub fn join(&self, separator: &str) -> string {
-        mut out := "".to_string();
-        for i in self.len() {
-            if i > 0 {
-                out += separator;
-            }
-            out += self[i];
+        n := self.len();
+        if n == 0 {
+            return "".to_string();
         }
-        out
+        if n == 1 {
+            return self[0].to_string();
+        }
+        sep := separator.bytes();
+        sep_len := sep.len();
+        mut total: u64 = sep_len * (n - 1);
+        for i in n {
+            total += self[i].bytes().len();
+        }
+        mut out := []u8[0; total];
+        dst := out.data_addr();
+        mut pos: u64 = 0;
+        for i in n {
+            if i > 0 && sep_len > 0 {
+                copy_bytes_fast(dst.wrap_add(pos), sep);
+                pos = pos.wrap_add(sep_len);
+            }
+            part := self[i].bytes();
+            copy_bytes_fast(dst.wrap_add(pos), part);
+            pos = pos.wrap_add(part.len());
+        }
+        unsafe {
+            out.into_text_unchecked()
+        }
     }
 }
 
@@ -692,12 +857,29 @@ impl<a> []&a str {
 // Joining byte parts, with a separator between them.
 impl [[]u8] {
     pub fn join(&self, separator: &[u8]) -> []u8 {
-        mut out := []u8();
-        for i in self.len() {
-            if i > 0 {
-                out.append(separator);
+        n := self.len();
+        if n == 0 {
+            return []u8();
+        }
+        if n == 1 {
+            return self[0].to_vec();
+        }
+        sep_len := separator.len();
+        mut total: u64 = sep_len * (n - 1);
+        for i in n {
+            total += self[i].len();
+        }
+        mut out := []u8[0; total];
+        dst := out.data_addr();
+        mut pos: u64 = 0;
+        for i in n {
+            if i > 0 && sep_len > 0 {
+                copy_bytes_fast(dst.wrap_add(pos), separator);
+                pos = pos.wrap_add(sep_len);
             }
-            out.append(&self[i]);
+            part := &self[i];
+            copy_bytes_fast(dst.wrap_add(pos), part);
+            pos = pos.wrap_add(part.len());
         }
         out
     }
@@ -712,12 +894,29 @@ impl [][]u8 {
 // The same for pieces that are views (what `split`, `lines` and `split_whitespace` give).
 impl<a> [&a [u8]] {
     pub fn join(&self, separator: &[u8]) -> []u8 {
-        mut out := []u8();
-        for i in self.len() {
-            if i > 0 {
-                out.append(separator);
+        n := self.len();
+        if n == 0 {
+            return []u8();
+        }
+        if n == 1 {
+            return self[0].to_vec();
+        }
+        sep_len := separator.len();
+        mut total: u64 = sep_len * (n - 1);
+        for i in n {
+            total += self[i].len();
+        }
+        mut out := []u8[0; total];
+        dst := out.data_addr();
+        mut pos: u64 = 0;
+        for i in n {
+            if i > 0 && sep_len > 0 {
+                copy_bytes_fast(dst.wrap_add(pos), separator);
+                pos = pos.wrap_add(sep_len);
             }
-            out.append(self[i]);
+            part := self[i];
+            copy_bytes_fast(dst.wrap_add(pos), part);
+            pos = pos.wrap_add(part.len());
         }
         out
     }
@@ -736,8 +935,7 @@ pub struct Chars<a> {
 }
 impl<a> iter::Iterator for Chars<a> {
     type Item = char;
-    $no_alloc $no_block
-    fn next(&mut self) -> char? {
+    $no_alloc $no_block fn next(&mut self) -> char? {
         if self.at >= self.text.len() {
             return None;
         }
@@ -754,8 +952,7 @@ pub struct CharIndices<a> {
 }
 impl<a> iter::Iterator for CharIndices<a> {
     type Item = (u64, char);
-    $no_alloc $no_block
-    fn next(&mut self) -> (u64, char)? {
+    $no_alloc $no_block fn next(&mut self) -> (u64, char)? {
         if self.at >= self.text.len() {
             return None;
         }
