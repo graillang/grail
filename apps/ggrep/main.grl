@@ -1,0 +1,287 @@
+// ggrep: Zero-libc AVX2 + parallel ripgrep/bgrep replacement in pure Grail.
+// Powered by `lib/regex` (AVX2 rarest-pair, AVX2 Slim Teddy, flat DFA, linear Thompson NFA),
+// `lib/dirwalk` (live `dir_fd` openat + getdents64), and `lib/grep` (parallel pread64, parallel --sort=path,
+// AVX2 JSON escaper, --max-total early-stop, and opt-in mmap'd trigram --cache).
+module main;
+use env;
+use host;
+use regex;
+use grep;
+
+fn parse_u64(b: &[u8], fallback: u64) -> u64 {
+    if b.len() == 0 { return fallback; }
+    mut v: u64 = 0;
+    for ch in b {
+        if ch < 48 || ch > 57 { return fallback; }
+        v = v.wrap_mul(10).wrap_add((ch - 48).u64());
+    }
+    v
+}
+
+fn has_upper(s: &[u8]) -> bool {
+    for ch in s { if ch >= 65 && ch <= 90 { return true; } }
+    false
+}
+
+fn add_type_globs(tname: &[u8], globs: &mut []grep::GlobRule) {
+    if tname == b"grail" || tname == b"grl" {
+        globs.push(grep::GlobRule { pat: b"*.grl".to_vec(), negated: false });
+    } else if tname == b"rust" || tname == b"rs" {
+        globs.push(grep::GlobRule { pat: b"*.rs".to_vec(), negated: false });
+    } else if tname == b"py" || tname == b"python" {
+        globs.push(grep::GlobRule { pat: b"*.py".to_vec(), negated: false });
+    } else if tname == b"js" {
+        globs.push(grep::GlobRule { pat: b"*.js".to_vec(), negated: false });
+        globs.push(grep::GlobRule { pat: b"*.mjs".to_vec(), negated: false });
+        globs.push(grep::GlobRule { pat: b"*.cjs".to_vec(), negated: false });
+    } else if tname == b"ts" {
+        globs.push(grep::GlobRule { pat: b"*.ts".to_vec(), negated: false });
+        globs.push(grep::GlobRule { pat: b"*.tsx".to_vec(), negated: false });
+    } else if tname == b"c" {
+        globs.push(grep::GlobRule { pat: b"*.c".to_vec(), negated: false });
+        globs.push(grep::GlobRule { pat: b"*.h".to_vec(), negated: false });
+    } else if tname == b"cpp" {
+        globs.push(grep::GlobRule { pat: b"*.cpp".to_vec(), negated: false });
+        globs.push(grep::GlobRule { pat: b"*.hpp".to_vec(), negated: false });
+        globs.push(grep::GlobRule { pat: b"*.cc".to_vec(), negated: false });
+    } else if tname == b"go" {
+        globs.push(grep::GlobRule { pat: b"*.go".to_vec(), negated: false });
+    } else if tname == b"md" || tname == b"markdown" {
+        globs.push(grep::GlobRule { pat: b"*.md".to_vec(), negated: false });
+    } else if tname == b"json" {
+        globs.push(grep::GlobRule { pat: b"*.json".to_vec(), negated: false });
+    }
+}
+
+fn push_glob_arg(raw: &[u8], globs: &mut []grep::GlobRule) {
+    if raw.len() == 0 { return; }
+    if raw[0] == 33 { // '!'
+        globs.push(grep::GlobRule { pat: raw[1..raw.len()].to_vec(), negated: true });
+    } else {
+        globs.push(grep::GlobRule { pat: raw.to_vec(), negated: false });
+    }
+}
+
+fn print_help() {
+    msg := b"ggrep 0.1.0 - zero-libc AVX2 parallel grep in Grail\nusage: ggrep [OPTIONS] PATTERN [PATH ...]\n  -F, --fixed-strings     literal pattern\n  -i, --ignore-case       case-insensitive search\n  -s, --case-sensitive    case-sensitive search\n  -S, --smart-case        case-insensitive if pattern is all lowercase\n  -w, --word-regexp       match whole words only\n  -v, --invert-match      select non-matching lines\n  -n, --line-number       show 1-based line numbers\n  -N, --no-line-number    hide line numbers\n  -c, --count             print count of matching lines per file\n  -l, --files-with-matches print only matching file paths\n  -o, --only-matching     print only matched substrings\n  -m, --max-count N       stop after N matches per file\n      --max-total N       stop globally after N total matches\n      --sort=path         sort output by file path (parallel!)\n      --json              emit ripgrep-compatible JSONL output\n      --cache             use mmap'd 512-bit trigram cache\n  -g, --glob GLOB         include/exclude files matching GLOB (! to exclude)\n  -t, --type TYPE         filter by file type (grail, rust, py, js, ts, c, cpp, go, md, json)\n  -e, --regexp PAT        add pattern (repeatable)\n  -H / -h                 force with / without filename\n  -., --hidden            search hidden files and directories\n      --no-ignore         do not respect .gitignore/.ignore\n  -L, --follow            follow symlinks\n  -a, --text              search binary files\n  -j, --threads N         worker thread count (default: auto <= 8)\n  -q, --quiet             suppress output; exit 0 on first match\n";
+    grep::write_all_fd(1, msg);
+}
+
+fn stat_kind(path: &[u8]) -> u64 {
+    fd := host::openat(18446744073709551615, path, 0);
+    if fd > 18446744073709547520 { return 0; }
+    mut st: [6]u64 = [0; 6];
+    ok := host::fstat_into(fd, &mut st[..]);
+    _ := host::close(fd);
+    if ok != 0 { return 0; }
+    st[0] // 1 = reg, 2 = dir
+}
+
+fn main() -> u64 {
+    args := env::args();
+    mut opts := grep::default_options();
+    mut rx_opts := regex::default_options();
+    mut smart_case := false;
+    mut force_with_fn := false;
+    mut force_no_fn := false;
+    mut patterns := [][]u8();
+    mut paths := [][]u8();
+    mut globs := []grep::GlobRule();
+    mut end_flags := false;
+
+    mut ai: u64 = 1;
+    while ai < args.len() {
+        a := args[ai].bytes();
+        if !end_flags && a.len() >= 2 && a[0] == 45 {
+            if a == b"--" { end_flags = true; ai = ai.wrap_add(1); continue; }
+            if a == b"--help" { print_help(); return 0; }
+            if a == b"--version" || a == b"-V" {
+                grep::write_all_fd(1, b"ggrep 0.1.0 (grail-avx2)\n");
+                return 0;
+            }
+            if a == b"-F" || a == b"--fixed-strings" { rx_opts.literal = true; }
+            else if a == b"-i" || a == b"--ignore-case" { rx_opts.ignore_case = true; smart_case = false; }
+            else if a == b"-s" || a == b"--case-sensitive" { rx_opts.ignore_case = false; smart_case = false; }
+            else if a == b"-S" || a == b"--smart-case" { smart_case = true; }
+            else if a == b"-w" || a == b"--word-regexp" { rx_opts.word_boundary = true; }
+            else if a == b"-v" || a == b"--invert-match" { opts.invert_match = true; }
+            else if a == b"-n" || a == b"--line-number" { opts.line_number = true; }
+            else if a == b"-N" || a == b"--no-line-number" { opts.line_number = false; }
+            else if a == b"-c" || a == b"--count" { opts.count_only = true; }
+            else if a == b"-l" || a == b"--files-with-matches" { opts.files_with_matches = true; }
+            else if a == b"-o" || a == b"--only-matching" { opts.only_matching = true; }
+            else if a == b"-H" || a == b"--with-filename" { force_with_fn = true; force_no_fn = false; }
+            else if a == b"-h" || a == b"--no-filename" { force_no_fn = true; force_with_fn = false; }
+            else if a == b"-." || a == b"--hidden" { opts.walk.hidden = true; }
+            else if a == b"--no-ignore" { opts.walk.respect_ignore = false; }
+            else if a == b"-u" { opts.walk.respect_ignore = false; }
+            else if a == b"-uu" { opts.walk.respect_ignore = false; opts.walk.hidden = true; }
+            else if a == b"-uuu" { opts.walk.respect_ignore = false; opts.walk.hidden = true; opts.search_binary = true; }
+            else if a == b"-L" || a == b"--follow" { opts.walk.follow_symlinks = true; }
+            else if a == b"-a" || a == b"--text" { opts.search_binary = true; }
+            else if a == b"-q" || a == b"--quiet" { opts.quiet = true; }
+            else if a == b"--json" { opts.json_output = true; }
+            else if a == b"--cache" { opts.use_cache = true; }
+            else if a == b"--sort=path" || a == b"--sort=PATH" { opts.sort_path = true; }
+            else if a == b"--sort" {
+                ai = ai.wrap_add(1);
+                if ai < args.len() && args[ai].bytes() == b"path" { opts.sort_path = true; }
+            }
+            else if a == b"--no-heading" || a == b"--color=never" || a == b"--color" {
+                if a == b"--color" { ai = ai.wrap_add(1); }
+            }
+            else if a == b"-e" || a == b"--regexp" {
+                ai = ai.wrap_add(1);
+                if ai < args.len() { patterns.push(args[ai].bytes().to_vec()); }
+            }
+            else if a == b"-g" || a == b"--glob" {
+                ai = ai.wrap_add(1);
+                if ai < args.len() { push_glob_arg(args[ai].bytes(), &mut globs); }
+            }
+            else if a == b"-t" || a == b"--type" {
+                ai = ai.wrap_add(1);
+                if ai < args.len() { add_type_globs(args[ai].bytes(), &mut globs); }
+            }
+            else if a == b"-m" || a == b"--max-count" {
+                ai = ai.wrap_add(1);
+                if ai < args.len() { opts.max_count = parse_u64(args[ai].bytes(), 0); }
+            }
+            else if a == b"--max-total" {
+                ai = ai.wrap_add(1);
+                if ai < args.len() { opts.max_total = parse_u64(args[ai].bytes(), 0); }
+            }
+            else if a == b"-j" || a == b"--threads" {
+                ai = ai.wrap_add(1);
+                if ai < args.len() { opts.threads = parse_u64(args[ai].bytes(), 0); }
+            }
+            else if a.len() >= 3 && a[0] == 45 && a[1] == 106 { // -j1 / -j8
+                opts.threads = parse_u64(&a[2..a.len()], 0);
+            }
+            else if a.len() >= 3 && a[0] == 45 && a[1] != 45 {
+                // Bundled short flags like `-iF`, `-cn`, `-inF`
+                for fi in 1..a.len() {
+                    fc := a[fi];
+                    if fc == 70 { rx_opts.literal = true; }
+                    else if fc == 105 { rx_opts.ignore_case = true; smart_case = false; }
+                    else if fc == 115 { rx_opts.ignore_case = false; smart_case = false; }
+                    else if fc == 83 { smart_case = true; }
+                    else if fc == 119 { rx_opts.word_boundary = true; }
+                    else if fc == 118 { opts.invert_match = true; }
+                    else if fc == 110 { opts.line_number = true; }
+                    else if fc == 78 { opts.line_number = false; }
+                    else if fc == 99 { opts.count_only = true; }
+                    else if fc == 108 { opts.files_with_matches = true; }
+                    else if fc == 111 { opts.only_matching = true; }
+                    else if fc == 72 { force_with_fn = true; force_no_fn = false; }
+                    else if fc == 104 { force_no_fn = true; force_with_fn = false; }
+                    else if fc == 46 { opts.walk.hidden = true; }
+                    else if fc == 76 { opts.walk.follow_symlinks = true; }
+                    else if fc == 97 { opts.search_binary = true; }
+                    else if fc == 113 { opts.quiet = true; }
+                }
+            }
+            ai = ai.wrap_add(1);
+            continue;
+        }
+        if patterns.len() == 0 {
+            patterns.push(a.to_vec());
+        } else {
+            paths.push(a.to_vec());
+        }
+        ai = ai.wrap_add(1);
+    }
+
+    if patterns.len() == 0 {
+        grep::write_all_fd(2, b"ggrep: missing pattern (use --help)\n");
+        return 2;
+    }
+
+    // Combine multiple `-e` patterns with `|`
+    mut combined := []u8();
+    if patterns.len() == 1 {
+        combined = patterns[0].to_vec();
+    } else {
+        if rx_opts.literal {
+            // Escape regex metacharacters when combining multiple -F -e patterns
+            rx_opts.literal = false;
+            for pi in 0..patterns.len() {
+                if pi > 0 { combined.push(124u8); }
+                for ch in &patterns[pi][..] {
+                    if ch == 46 || ch == 42 || ch == 43 || ch == 63 || ch == 40 || ch == 41
+                        || ch == 91 || ch == 93 || ch == 123 || ch == 125 || ch == 124
+                        || ch == 94 || ch == 36 || ch == 92
+                    {
+                        combined.push(92u8);
+                    }
+                    combined.push(ch);
+                }
+            }
+        } else {
+            for pi in 0..patterns.len() {
+                if pi > 0 { combined.push(124u8); }
+                combined.append(b"(?:");
+                combined.append(&patterns[pi][..]);
+                combined.push(41u8);
+            }
+        }
+    }
+
+    if smart_case && !has_upper(&combined[..]) {
+        rx_opts.ignore_case = true;
+    }
+
+    rx := match regex::Regex::compile(&combined[..], rx_opts) {
+        Ok(r) => r,
+        Err(e) => {
+            grep::write_all_fd(2, b"ggrep: regex error: ");
+            grep::write_all_fd(2, e.message.bytes());
+            grep::write_all_fd(2, b"\n");
+            return 2;
+        }
+    };
+
+    implicit_cwd := paths.len() == 0;
+    if implicit_cwd {
+        paths.push(b".".to_vec());
+    }
+
+    mut total_matches: u64 = 0;
+    multi_path := paths.len() > 1;
+    mut unused_buf := []u8();
+
+    for pi in 0..paths.len() {
+        p := &paths[pi][..];
+        kind := stat_kind(p);
+        if kind == 2 {
+            // Directory search
+            opts.show_filename = if force_no_fn { false } else { true };
+            mut prefix := []u8();
+            if !implicit_cwd {
+                prefix.append(p);
+                if prefix.len() > 0 && prefix[prefix.len().wrap_sub(1)] != 47 {
+                    prefix.push(47u8);
+                }
+            }
+            s := grep::search_dir(p, &prefix[..], &rx, &globs[..], opts, true, 1, &mut unused_buf);
+            total_matches = total_matches.wrap_add(s.matched_lines);
+        } else if kind == 1 {
+            // Single file search
+            opts.show_filename = if force_with_fn { true } else if force_no_fn { false } else { multi_path };
+            mut out := []u8();
+            s := grep::search_file(p, p, &rx, opts, &mut out);
+            if opts.json_output && !opts.quiet {
+                grep::append_json_summary(&mut out, s, out.len());
+            }
+            if out.len() > 0 {
+                grep::write_all_fd(1, &out[..]);
+            }
+            total_matches = total_matches.wrap_add(s.matched_lines);
+        } else {
+            grep::write_all_fd(2, b"ggrep: cannot open path: ");
+            grep::write_all_fd(2, p);
+            grep::write_all_fd(2, b"\n");
+        }
+    }
+
+    if total_matches > 0 { 0 } else { 1 }
+}

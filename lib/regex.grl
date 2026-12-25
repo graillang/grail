@@ -1,0 +1,2432 @@
+// High-performance hybrid SIMD + flat-DFA + Thompson-NFA regular expression engine in pure Grail.
+// Zero libc, linear-time (immune to ReDoS), immutable `Send + Share` compiled `Regex` for lock-free
+// multi-threaded search across `apps/ggrep`, `lib/grep`, and in-process Borg search/history tools.
+//
+// Execution tiers (chosen automatically at compile time):
+//   1. PLAN_LITERAL : AVX2 rarest-pair (and ASCII `-i` masked-pair) 64B-unrolled scanner
+//   2. PLAN_TEDDY   : AVX2 Slim Teddy (`u8x32::swizzle` vpshufb, 1..3B fingerprint, <= 8 buckets)
+//   3. PLAN_DFA     : Optional AVX2 literal/Teddy mandatory prefilter + immutable flat byte-class DFA
+//   4. PLAN_NFA     : Optional AVX2 prefilter + linear-time Thompson/Pike NFA (for `\b`/`\B` or >512 DFA states)
+module regex;
+
+pub struct RegexError {
+    pub message: string
+}
+
+$copy pub struct Options {
+    pub ignore_case: bool,
+    pub multi_line: bool,
+    pub dot_all: bool,
+    pub literal: bool,
+    pub word_boundary: bool
+}
+
+pub fn default_options() -> Options {
+    Options {
+        ignore_case: false,
+        multi_line: true,
+        dot_all: false,
+        literal: false,
+        word_boundary: false
+    }
+}
+
+// ---- Byte helpers & ASCII rarity table ---------------------------------------------------------
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b | 32 } else { b }
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+// Higher score = rarer byte in code/logs (better SIMD filter selectivity).
+fn byte_rarity(b: u8) -> u64 {
+    if b == 32 || b == 10 || b == 9 || b == 13 { return 1; }
+    if b == 101 || b == 116 || b == 97 || b == 111 || b == 105 || b == 110 || b == 115 || b == 114 { return 2; }
+    if b == 69 || b == 84 || b == 65 || b == 79 || b == 73 || b == 78 || b == 83 || b == 82 { return 5; }
+    if b >= 97 && b <= 122 {
+        if b == 113 || b == 122 || b == 120 || b == 106 { return 12; }
+        if b == 107 || b == 118 || b == 119 || b == 121 || b == 98 { return 7; }
+        return 4;
+    }
+    if b >= 65 && b <= 90 { return 9; }
+    if b >= 48 && b <= 57 { return 8; }
+    if b == 95 || b == 46 || b == 47 || b == 45 || b == 58 { return 6; }
+    if b == 61 || b == 40 || b == 41 || b == 123 || b == 125 || b == 91 || b == 93 { return 10; }
+    14
+}
+
+fn block32_ref(base: u64, off: u64) -> &static [32]u8 {
+    unsafe { from_exposed<[32]u8>(base.wrap_add(off)).as_ref() }
+}
+
+fn load32_raw(base: u64, off: u64) -> u8x32 {
+    u8x32::load(block32_ref(base, off), 0)
+}
+
+fn byte_at_raw(base: u64, off: u64) -> u8 {
+    unsafe { from_exposed<u8>(base.wrap_add(off)).read() }
+}
+
+// ---- Character class bitset ([4]u64 = 256 bits) ------------------------------------------------
+
+$copy struct ByteSet {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64
+}
+
+fn bset_empty() -> ByteSet {
+    ByteSet { w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+fn bset_full() -> ByteSet {
+    m: u64 = 18446744073709551615;
+    ByteSet { w0: m, w1: m, w2: m, w3: m }
+}
+
+fn bset_set(bs: ByteSet, b: u8) -> ByteSet {
+    u := b.u64();
+    bit := 1u64 << (u & 63);
+    q := u >> 6;
+    mut r := bs;
+    if q == 0 { r.w0 = r.w0 | bit; }
+    else if q == 1 { r.w1 = r.w1 | bit; }
+    else if q == 2 { r.w2 = r.w2 | bit; }
+    else { r.w3 = r.w3 | bit; }
+    r
+}
+
+fn bset_set_icase(bs: ByteSet, b: u8, icase: bool) -> ByteSet {
+    mut r := bset_set(bs, b);
+    if icase {
+        if b >= 65 && b <= 90 { r = bset_set(r, b | 32); }
+        else if b >= 97 && b <= 122 { r = bset_set(r, b & 223); }
+    }
+    r
+}
+
+fn bset_has(bs: ByteSet, b: u8) -> bool {
+    u := b.u64();
+    bit := 1u64 << (u & 63);
+    q := u >> 6;
+    if q == 0 { (bs.w0 & bit) != 0 }
+    else if q == 1 { (bs.w1 & bit) != 0 }
+    else if q == 2 { (bs.w2 & bit) != 0 }
+    else { (bs.w3 & bit) != 0 }
+}
+
+fn bset_or(a: ByteSet, b: ByteSet) -> ByteSet {
+    ByteSet { w0: a.w0 | b.w0, w1: a.w1 | b.w1, w2: a.w2 | b.w2, w3: a.w3 | b.w3 }
+}
+
+fn bset_not(a: ByteSet) -> ByteSet {
+    ByteSet { w0: ~a.w0, w1: ~a.w1, w2: ~a.w2, w3: ~a.w3 }
+}
+
+fn bset_range(bs: ByteSet, lo: u8, hi: u8, icase: bool) -> ByteSet {
+    mut r := bs;
+    mut c := lo.u64();
+    end := hi.u64();
+    while c <= end {
+        r = bset_set_icase(r, c.u8(), icase);
+        c = c.wrap_add(1);
+    }
+    r
+}
+
+fn bset_digits() -> ByteSet { bset_range(bset_empty(), 48, 57, false) }
+
+fn bset_word() -> ByteSet {
+    mut r := bset_range(bset_empty(), 48, 57, false);
+    r = bset_range(r, 65, 90, false);
+    r = bset_range(r, 97, 122, false);
+    bset_set(r, 95)
+}
+
+fn bset_space() -> ByteSet {
+    mut r := bset_set(bset_empty(), 32);
+    r = bset_set(r, 9);
+    r = bset_set(r, 10);
+    r = bset_set(r, 11);
+    r = bset_set(r, 12);
+    bset_set(r, 13)
+}
+
+fn bset_count(bs: ByteSet) -> u64 {
+    bs.w0.count_ones().u64()
+        .wrap_add(bs.w1.count_ones().u64())
+        .wrap_add(bs.w2.count_ones().u64())
+        .wrap_add(bs.w3.count_ones().u64())
+}
+
+// ---- HIR AST (Arena-backed) --------------------------------------------------------------------
+
+const HIR_EMPTY: u8 = 0;
+const HIR_BYTE: u8 = 1;
+const HIR_CLASS: u8 = 2;
+const HIR_ANCHOR: u8 = 3;
+const HIR_CONCAT: u8 = 4;
+const HIR_ALT: u8 = 5;
+const HIR_REPEAT: u8 = 6;
+
+const ANC_BOL: u8 = 1;   // ^ (start of line in multiline, else start of text)
+const ANC_EOL: u8 = 2;   // $ (end of line in multiline, else end of text)
+const ANC_BOT: u8 = 3;   // \A
+const ANC_EOT: u8 = 4;   // \z
+const ANC_WORD: u8 = 5;  // \b
+const ANC_NWORD: u8 = 6; // \B
+
+struct HirNode {
+    kind: u8,
+    byte_val: u8,
+    icase: bool,
+    greedy: bool,
+    anchor: u8,
+    bset: ByteSet,
+    rep_min: u64,
+    rep_max: u64, // 18446744073709551615 = unbounded
+    child: u64,
+    items: []u64
+}
+
+const INF_MAX: u64 = 18446744073709551615;
+
+struct Parser<a> {
+    src: &a [u8],
+    pos: u64,
+    nodes: []HirNode,
+    icase: bool,
+    multi_line: bool,
+    dot_all: bool,
+    err: string?
+}
+
+fn hex_val(b: u8) -> u64? {
+    if b >= 48 && b <= 57 { return Some((b - 48).u64()); }
+    if b >= 65 && b <= 70 { return Some((b - 55).u64()); }
+    if b >= 97 && b <= 102 { return Some((b - 87).u64()); }
+    None
+}
+
+impl<a> Parser<a> {
+    fn push(&mut self, n: HirNode) -> u64 {
+        id := self.nodes.len();
+        self.nodes.push(n);
+        id
+    }
+
+    fn make_empty(&mut self) -> u64 {
+        self.push(HirNode {
+            kind: HIR_EMPTY, byte_val: 0, icase: false, greedy: true, anchor: 0,
+            bset: bset_empty(), rep_min: 0, rep_max: 0, child: 0, items: []u64()
+        })
+    }
+
+    fn make_byte(&mut self, b: u8, ic: bool) -> u64 {
+        self.push(HirNode {
+            kind: HIR_BYTE, byte_val: if ic { ascii_lower(b) } else { b },
+            icase: ic && is_ascii_alpha(b), greedy: true, anchor: 0,
+            bset: bset_empty(), rep_min: 0, rep_max: 0, child: 0, items: []u64()
+        })
+    }
+
+    fn make_class(&mut self, bs: ByteSet) -> u64 {
+        self.push(HirNode {
+            kind: HIR_CLASS, byte_val: 0, icase: false, greedy: true, anchor: 0,
+            bset: bs, rep_min: 0, rep_max: 0, child: 0, items: []u64()
+        })
+    }
+
+    fn make_anchor(&mut self, a: u8) -> u64 {
+        self.push(HirNode {
+            kind: HIR_ANCHOR, byte_val: 0, icase: false, greedy: true, anchor: a,
+            bset: bset_empty(), rep_min: 0, rep_max: 0, child: 0, items: []u64()
+        })
+    }
+
+    fn fail(&mut self, msg: string) -> u64 {
+        if self.err.is_none() { self.err = Some(msg); }
+        self.make_empty()
+    }
+
+    fn peek(&self) -> u8? {
+        if self.pos < self.src.len() { Some(self.src[self.pos]) } else { None }
+    }
+
+    fn parse_escape_byte(&mut self) -> u8? {
+        if self.pos >= self.src.len() {
+            _ := self.fail("trailing backslash in regex");
+            return None;
+        }
+        c := self.src[self.pos];
+        self.pos = self.pos.wrap_add(1);
+        if c == 110 { return Some(10); }      // \n
+        if c == 114 { return Some(13); }      // \r
+        if c == 116 { return Some(9); }       // \t
+        if c == 102 { return Some(12); }      // \f
+        if c == 118 { return Some(11); }      // \v
+        if c == 48 { return Some(0); }        // \0
+        if c == 120 {                         // \xHH
+            if self.pos.wrap_add(2) <= self.src.len() {
+                if Some(h1) := hex_val(self.src[self.pos]) {
+                    if Some(h2) := hex_val(self.src[self.pos.wrap_add(1)]) {
+                        self.pos = self.pos.wrap_add(2);
+                        return Some(((h1 << 4) | h2).u8());
+                    }
+                }
+            }
+            _ := self.fail("invalid \\xHH hex escape");
+            return None;
+        }
+        Some(c)
+    }
+
+    fn parse_class(&mut self) -> u64 {
+        // Consumed '[' already
+        mut neg := false;
+        if self.pos < self.src.len() && self.src[self.pos] == 94 { // '^'
+            neg = true;
+            self.pos = self.pos.wrap_add(1);
+        }
+        mut bs := bset_empty();
+        mut first := true;
+        while self.pos < self.src.len() {
+            c := self.src[self.pos];
+            if c == 93 && !first { // ']'
+                self.pos = self.pos.wrap_add(1);
+                if neg { bs = bset_not(bs); }
+                return self.make_class(bs);
+            }
+            first = false;
+            mut single: u8? = None;
+            if c == 92 { // '\'
+                self.pos = self.pos.wrap_add(1);
+                if self.pos >= self.src.len() {
+                    return self.fail("unclosed character class");
+                }
+                ec := self.src[self.pos];
+                if ec == 100 { self.pos = self.pos.wrap_add(1); bs = bset_or(bs, bset_digits()); continue; }
+                if ec == 68 { self.pos = self.pos.wrap_add(1); bs = bset_or(bs, bset_not(bset_digits())); continue; }
+                if ec == 119 { self.pos = self.pos.wrap_add(1); bs = bset_or(bs, bset_word()); continue; }
+                if ec == 87 { self.pos = self.pos.wrap_add(1); bs = bset_or(bs, bset_not(bset_word())); continue; }
+                if ec == 115 { self.pos = self.pos.wrap_add(1); bs = bset_or(bs, bset_space()); continue; }
+                if ec == 83 { self.pos = self.pos.wrap_add(1); bs = bset_or(bs, bset_not(bset_space())); continue; }
+                single = self.parse_escape_byte();
+            } else {
+                self.pos = self.pos.wrap_add(1);
+                single = Some(c);
+            }
+
+            if Some(lo) := single {
+                // Check range lo-hi
+                if self.pos.wrap_add(1) < self.src.len() && self.src[self.pos] == 45 && self.src[self.pos.wrap_add(1)] != 93 {
+                    self.pos = self.pos.wrap_add(1); // skip '-'
+                    hi_opt := if self.src[self.pos] == 92 {
+                        self.pos = self.pos.wrap_add(1);
+                        self.parse_escape_byte()
+                    } else {
+                        hb := self.src[self.pos];
+                        self.pos = self.pos.wrap_add(1);
+                        Some(hb)
+                    };
+                    if Some(hi) := hi_opt {
+                        if lo <= hi {
+                            bs = bset_range(bs, lo, hi, self.icase);
+                        } else {
+                            return self.fail("invalid character class range");
+                        }
+                    }
+                } else {
+                    bs = bset_set_icase(bs, lo, self.icase);
+                }
+            }
+        }
+        self.fail("unclosed character class '['")
+    }
+
+    fn parse_group(&mut self) -> u64 {
+        // Consumed '(' already
+        saved_ic := self.icase;
+        saved_ml := self.multi_line;
+        saved_da := self.dot_all;
+        mut scoped := false;
+
+        if self.pos < self.src.len() && self.src[self.pos] == 63 { // '?'
+            self.pos = self.pos.wrap_add(1);
+            if self.pos < self.src.len() && self.src[self.pos] == 58 { // '(?:'
+                self.pos = self.pos.wrap_add(1);
+            } else {
+                // Inline flags (?ims-ims) or (?ims:...)
+                mut neg := false;
+                mut any_flag := false;
+                while self.pos < self.src.len() {
+                    fc := self.src[self.pos];
+                    if fc == 45 { neg = true; self.pos = self.pos.wrap_add(1); }
+                    else if fc == 105 { self.icase = !neg; any_flag = true; self.pos = self.pos.wrap_add(1); }
+                    else if fc == 109 { self.multi_line = !neg; any_flag = true; self.pos = self.pos.wrap_add(1); }
+                    else if fc == 115 { self.dot_all = !neg; any_flag = true; self.pos = self.pos.wrap_add(1); }
+                    else if fc == 117 || fc == 85 { any_flag = true; self.pos = self.pos.wrap_add(1); }
+                    else if fc == 58 { // ':'
+                        scoped = true;
+                        self.pos = self.pos.wrap_add(1);
+                        break;
+                    } else if fc == 41 { // ')'
+                        self.pos = self.pos.wrap_add(1);
+                        if !any_flag { return self.fail("empty inline flag group"); }
+                        return self.make_empty();
+                    } else {
+                        return self.fail("unsupported group prefix");
+                    }
+                }
+            }
+        }
+
+        inner := self.parse_alt();
+        if scoped {
+            self.icase = saved_ic;
+            self.multi_line = saved_ml;
+            self.dot_all = saved_da;
+        }
+        if self.pos >= self.src.len() || self.src[self.pos] != 41 {
+            return self.fail("unclosed group '('");
+        }
+        self.pos = self.pos.wrap_add(1);
+        inner
+    }
+
+    fn parse_atom(&mut self) -> u64 {
+        if self.pos >= self.src.len() {
+            return self.make_empty();
+        }
+        c := self.src[self.pos];
+        if c == 40 { // '('
+            self.pos = self.pos.wrap_add(1);
+            return self.parse_group();
+        }
+        if c == 91 { // '['
+            self.pos = self.pos.wrap_add(1);
+            return self.parse_class();
+        }
+        if c == 46 { // '.'
+            self.pos = self.pos.wrap_add(1);
+            mut bs := bset_full();
+            if !self.dot_all {
+                // Clear '\n' (bit 10)
+                bs.w0 = bs.w0 & ~(1u64 << 10);
+            }
+            return self.make_class(bs);
+        }
+        if c == 94 { // '^'
+            self.pos = self.pos.wrap_add(1);
+            return self.make_anchor(if self.multi_line { ANC_BOL } else { ANC_BOT });
+        }
+        if c == 36 { // '$'
+            self.pos = self.pos.wrap_add(1);
+            return self.make_anchor(if self.multi_line { ANC_EOL } else { ANC_EOT });
+        }
+        if c == 92 { // '\'
+            self.pos = self.pos.wrap_add(1);
+            if self.pos >= self.src.len() {
+                return self.fail("trailing backslash");
+            }
+            ec := self.src[self.pos];
+            if ec == 100 { self.pos = self.pos.wrap_add(1); return self.make_class(bset_digits()); }
+            if ec == 68 { self.pos = self.pos.wrap_add(1); return self.make_class(bset_not(bset_digits())); }
+            if ec == 119 { self.pos = self.pos.wrap_add(1); return self.make_class(bset_word()); }
+            if ec == 87 { self.pos = self.pos.wrap_add(1); return self.make_class(bset_not(bset_word())); }
+            if ec == 115 { self.pos = self.pos.wrap_add(1); return self.make_class(bset_space()); }
+            if ec == 83 { self.pos = self.pos.wrap_add(1); return self.make_class(bset_not(bset_space())); }
+            if ec == 98 { self.pos = self.pos.wrap_add(1); return self.make_anchor(ANC_WORD); }
+            if ec == 66 { self.pos = self.pos.wrap_add(1); return self.make_anchor(ANC_NWORD); }
+            if ec == 65 { self.pos = self.pos.wrap_add(1); return self.make_anchor(ANC_BOT); }
+            if ec == 122 || ec == 90 { self.pos = self.pos.wrap_add(1); return self.make_anchor(ANC_EOT); }
+            if Some(b) := self.parse_escape_byte() {
+                return self.make_byte(b, self.icase);
+            }
+            return self.make_empty();
+        }
+        self.pos = self.pos.wrap_add(1);
+        self.make_byte(c, self.icase)
+    }
+
+    fn parse_repeat(&mut self) -> u64 {
+        mut node := self.parse_atom();
+        loop {
+            if self.pos >= self.src.len() { break; }
+            c := self.src[self.pos];
+            if c == 42 || c == 43 || c == 63 { // '*', '+', '?'
+                self.pos = self.pos.wrap_add(1);
+                mut greedy := true;
+                if self.pos < self.src.len() && self.src[self.pos] == 63 {
+                    greedy = false;
+                    self.pos = self.pos.wrap_add(1);
+                }
+                rmin: u64 = if c == 43 { 1 } else { 0 };
+                rmax: u64 = if c == 63 { 1 } else { INF_MAX };
+                node = self.push(HirNode {
+                    kind: HIR_REPEAT, byte_val: 0, icase: false, greedy, anchor: 0,
+                    bset: bset_empty(), rep_min: rmin, rep_max: rmax, child: node, items: []u64()
+                });
+            } else if c == 123 { // '{m,n}'
+                save := self.pos;
+                self.pos = self.pos.wrap_add(1);
+                mut n1: u64 = 0;
+                mut d1: u64 = 0;
+                while self.pos < self.src.len() && self.src[self.pos] >= 48 && self.src[self.pos] <= 57 {
+                    n1 = n1.wrap_mul(10).wrap_add((self.src[self.pos] - 48).u64());
+                    d1 = d1.wrap_add(1);
+                    self.pos = self.pos.wrap_add(1);
+                }
+                if d1 == 0 {
+                    self.pos = save;
+                    break;
+                }
+                mut rmax := n1;
+                if self.pos < self.src.len() && self.src[self.pos] == 44 { // ','
+                    self.pos = self.pos.wrap_add(1);
+                    if self.pos < self.src.len() && self.src[self.pos] == 125 {
+                        rmax = INF_MAX;
+                    } else {
+                        mut n2: u64 = 0;
+                        mut d2: u64 = 0;
+                        while self.pos < self.src.len() && self.src[self.pos] >= 48 && self.src[self.pos] <= 57 {
+                            n2 = n2.wrap_mul(10).wrap_add((self.src[self.pos] - 48).u64());
+                            d2 = d2.wrap_add(1);
+                            self.pos = self.pos.wrap_add(1);
+                        }
+                        if d2 == 0 { self.pos = save; break; }
+                        rmax = n2;
+                    }
+                }
+                if self.pos >= self.src.len() || self.src[self.pos] != 125 {
+                    self.pos = save;
+                    break;
+                }
+                self.pos = self.pos.wrap_add(1);
+                if rmax != INF_MAX && rmax < n1 {
+                    return self.fail("invalid repetition range {m,n}");
+                }
+                if n1 > 256 || (rmax != INF_MAX && rmax > 256) {
+                    return self.fail("repetition count exceeds 256");
+                }
+                mut greedy := true;
+                if self.pos < self.src.len() && self.src[self.pos] == 63 {
+                    greedy = false;
+                    self.pos = self.pos.wrap_add(1);
+                }
+                node = self.push(HirNode {
+                    kind: HIR_REPEAT, byte_val: 0, icase: false, greedy, anchor: 0,
+                    bset: bset_empty(), rep_min: n1, rep_max: rmax, child: node, items: []u64()
+                });
+            } else {
+                break;
+            }
+        }
+        node
+    }
+
+    fn parse_concat(&mut self) -> u64 {
+        mut items := []u64();
+        while self.pos < self.src.len() {
+            c := self.src[self.pos];
+            if c == 124 || c == 41 { break; } // '|' or ')'
+            id := self.parse_repeat();
+            if self.err.is_some() { return id; }
+            if self.nodes[id].kind != HIR_EMPTY {
+                items.push(id);
+            }
+        }
+        if items.len() == 0 { return self.make_empty(); }
+        if items.len() == 1 { return items[0]; }
+        self.push(HirNode {
+            kind: HIR_CONCAT, byte_val: 0, icase: false, greedy: true, anchor: 0,
+            bset: bset_empty(), rep_min: 0, rep_max: 0, child: 0, items
+        })
+    }
+
+    fn parse_alt(&mut self) -> u64 {
+        mut alts := []u64();
+        alts.push(self.parse_concat());
+        while self.pos < self.src.len() && self.src[self.pos] == 124 { // '|'
+            self.pos = self.pos.wrap_add(1);
+            alts.push(self.parse_concat());
+            if self.err.is_some() { return alts[0]; }
+        }
+        if alts.len() == 1 { return alts[0]; }
+        self.push(HirNode {
+            kind: HIR_ALT, byte_val: 0, icase: false, greedy: true, anchor: 0,
+            bset: bset_empty(), rep_min: 0, rep_max: 0, child: 0, items: alts
+        })
+    }
+}
+
+// ---- Exact Literal / Finite Multi-Literal Extractor --------------------------------------------
+
+struct LitSet {
+    exact: bool,
+    icase: bool,
+    pats: [][]u8
+}
+
+fn expand_literals(nodes: &[HirNode], id: u64, max_pats: u64) -> LitSet {
+    n := &nodes[id];
+    if n.kind == HIR_EMPTY {
+        mut ps := [][]u8();
+        ps.push([]u8());
+        return LitSet { exact: true, icase: false, pats: ps };
+    }
+    if n.kind == HIR_BYTE {
+        mut p := []u8();
+        p.push(n.byte_val);
+        mut ps := [][]u8();
+        ps.push(p);
+        return LitSet { exact: true, icase: n.icase, pats: ps };
+    }
+    if n.kind == HIR_CLASS {
+        cnt := bset_count(n.bset);
+        if cnt > 0 && cnt <= 8 && cnt <= max_pats {
+            mut ps := [][]u8();
+            mut b: u64 = 0;
+            while b < 256 {
+                if bset_has(n.bset, b.u8()) {
+                    mut p := []u8();
+                    p.push(b.u8());
+                    ps.push(p);
+                }
+                b = b.wrap_add(1);
+            }
+            return LitSet { exact: true, icase: false, pats: ps };
+        }
+        return LitSet { exact: false, icase: false, pats: [][]u8() };
+    }
+    if n.kind == HIR_CONCAT {
+        mut cur := [][]u8();
+        cur.push([]u8());
+        mut any_ic := false;
+        mut all_ic := true;
+        mut saw_alpha := false;
+        for ci in 0..n.items.len() {
+            cid := n.items[ci];
+            sub := expand_literals(nodes, cid, max_pats);
+            if !sub.exact || sub.pats.len() == 0 {
+                return LitSet { exact: false, icase: false, pats: [][]u8() };
+            }
+            if sub.icase { any_ic = true; saw_alpha = true; }
+            else {
+                for sp in &sub.pats[..] {
+                    for ci2 in 0..sp.len() {
+                        ch := sp[ci2];
+                        if is_ascii_alpha(ch) { saw_alpha = true; all_ic = false; }
+                    }
+                }
+            }
+            if cur.len().wrap_mul(sub.pats.len()) > max_pats {
+                return LitSet { exact: false, icase: false, pats: [][]u8() };
+            }
+            mut next := [][]u8();
+            for a in &cur[..] {
+                for b in &sub.pats[..] {
+                    mut comb := []u8::with_capacity(a.len().wrap_add(b.len()));
+                    comb.append(&a[..]);
+                    comb.append(&b[..]);
+                    next.push(comb);
+                }
+            }
+            cur = next;
+        }
+        // Only treat as exact uniform icase if all alpha bytes share the same case-sensitivity.
+        if any_ic && saw_alpha && !all_ic {
+            return LitSet { exact: false, icase: false, pats: [][]u8() };
+        }
+        return LitSet { exact: true, icase: any_ic, pats: cur };
+    }
+    if n.kind == HIR_ALT {
+        mut out := [][]u8();
+        mut any_ic := false;
+        mut all_ic := true;
+        mut saw_alpha := false;
+        for ci in 0..n.items.len() {
+            cid := n.items[ci];
+            sub := expand_literals(nodes, cid, max_pats);
+            if !sub.exact || sub.pats.len() == 0 {
+                return LitSet { exact: false, icase: false, pats: [][]u8() };
+            }
+            if sub.icase { any_ic = true; saw_alpha = true; }
+            else {
+                for sp in &sub.pats[..] {
+                    for ci2 in 0..sp.len() {
+                        ch := sp[ci2];
+                        if is_ascii_alpha(ch) { saw_alpha = true; all_ic = false; }
+                    }
+                }
+            }
+            if out.len().wrap_add(sub.pats.len()) > max_pats {
+                return LitSet { exact: false, icase: false, pats: [][]u8() };
+            }
+            for sp in sub.pats {
+                out.push(sp);
+            }
+        }
+        if any_ic && saw_alpha && !all_ic {
+            return LitSet { exact: false, icase: false, pats: [][]u8() };
+        }
+        return LitSet { exact: true, icase: any_ic, pats: out };
+    }
+    LitSet { exact: false, icase: false, pats: [][]u8() }
+}
+
+// ---- AVX2 Rarest-Pair Literal Prefilter / Matcher ----------------------------------------------
+
+struct LitPlan {
+    needle: []u8,
+    icase: bool,
+    pos1: u64,
+    pos2: u64,
+    b1: u8,
+    m1: u8,
+    b2: u8,
+    m2: u8
+}
+
+fn build_lit_plan(raw: &[u8], icase: bool) -> LitPlan {
+    n := raw.len();
+    mut needle := []u8::with_capacity(n);
+    for ch in raw {
+        needle.push(if icase { ascii_lower(ch) } else { ch });
+    }
+    mut p1: u64 = 0;
+    mut p2: u64 = 0;
+    if n >= 2 {
+        mut best1: u64 = 0;
+        mut best2: u64 = 0;
+        for i in 0..n {
+            sc := byte_rarity(needle[i]);
+            if sc > best1 {
+                best2 = best1;
+                p2 = p1;
+                best1 = sc;
+                p1 = i;
+            } else if sc > best2 || (p2 == p1 && i != p1) {
+                best2 = sc;
+                p2 = i;
+            }
+        }
+        if p1 == p2 { p2 = n.wrap_sub(1); }
+    }
+    c1 := if n > 0 { needle[p1] } else { 0u8 };
+    c2 := if n > 0 { needle[p2] } else { 0u8 };
+    m1: u8 = if icase && is_ascii_alpha(c1) { 32u8 } else { 0u8 };
+    m2: u8 = if icase && is_ascii_alpha(c2) { 32u8 } else { 0u8 };
+    LitPlan {
+        needle,
+        icase,
+        pos1: p1,
+        pos2: p2,
+        b1: c1 | m1,
+        m1,
+        b2: c2 | m2,
+        m2
+    }
+}
+
+fn lit_verify(plan: &LitPlan, base: u64, at: u64) -> bool {
+    m := plan.needle.len();
+    if !plan.icase {
+        mut k: u64 = 0;
+        while k < m {
+            if byte_at_raw(base, at.wrap_add(k)) != plan.needle[k] { return false; }
+            k = k.wrap_add(1);
+        }
+        return true;
+    }
+    mut k: u64 = 0;
+    while k < m {
+        if ascii_lower(byte_at_raw(base, at.wrap_add(k))) != plan.needle[k] { return false; }
+        k = k.wrap_add(1);
+    }
+    true
+}
+
+// Fast AVX2 rarest-pair / masked-pair search returning first byte offset >= `from`.
+fn lit_find(plan: &LitPlan, hay: &[u8], from: u64) -> u64? {
+    n := hay.len();
+    m := plan.needle.len();
+    if m == 0 { return if from <= n { Some(from) } else { None }; }
+    if from.wrap_add(m) > n { return None; }
+    base := hay.data_addr();
+    last_start := n.wrap_sub(m);
+
+    if m == 1 {
+        vb := u8x32::splat(plan.b1);
+        vm := u8x32::splat(plan.m1);
+        mut i := from;
+        if plan.m1 == 0 {
+            while i.wrap_add(64) <= n {
+                k0 := load32_raw(base, i).eq(vb).bitmask();
+                k1 := load32_raw(base, i.wrap_add(32)).eq(vb).bitmask();
+                if (k0 | k1) != 0 {
+                    if k0 != 0 { return Some(i.wrap_add(k0.trailing_zeros().u64())); }
+                    return Some(i.wrap_add(32).wrap_add(k1.trailing_zeros().u64()));
+                }
+                i = i.wrap_add(64);
+            }
+            while i.wrap_add(32) <= n {
+                k := load32_raw(base, i).eq(vb).bitmask();
+                if k != 0 { return Some(i.wrap_add(k.trailing_zeros().u64())); }
+                i = i.wrap_add(32);
+            }
+            while i < n {
+                if byte_at_raw(base, i) == plan.b1 { return Some(i); }
+                i = i.wrap_add(1);
+            }
+        } else {
+            while i.wrap_add(32) <= n {
+                k := (load32_raw(base, i) | vm).eq(vb).bitmask();
+                if k != 0 { return Some(i.wrap_add(k.trailing_zeros().u64())); }
+                i = i.wrap_add(32);
+            }
+            while i < n {
+                if (byte_at_raw(base, i) | plan.m1) == plan.b1 { return Some(i); }
+                i = i.wrap_add(1);
+            }
+        }
+        return None;
+    }
+
+    vb1 := u8x32::splat(plan.b1);
+    vb2 := u8x32::splat(plan.b2);
+    p1 := plan.pos1;
+    p2 := plan.pos2;
+    max_p := if p1 > p2 { p1 } else { p2 };
+    simd_limit := if n >= max_p.wrap_add(32) { n.wrap_sub(max_p).wrap_sub(32) } else { 0 };
+    mut i := from;
+
+    if !plan.icase {
+        // 64B-unrolled AVX2 rarest-pair loop!
+        while i.wrap_add(32) <= simd_limit {
+            eq0 := load32_raw(base, i.wrap_add(p1)).eq(vb1) & load32_raw(base, i.wrap_add(p2)).eq(vb2);
+            eq1 := load32_raw(base, i.wrap_add(32).wrap_add(p1)).eq(vb1)
+                 & load32_raw(base, i.wrap_add(32).wrap_add(p2)).eq(vb2);
+            mut mk0 := eq0.bitmask();
+            mut mk1 := eq1.bitmask();
+            if (mk0 | mk1) != 0 {
+                while mk0 != 0 {
+                    tz := mk0.trailing_zeros().u64();
+                    cand := i.wrap_add(tz);
+                    if cand <= last_start && (m == 2 || lit_verify(plan, base, cand)) {
+                        return Some(cand);
+                    }
+                    mk0 = mk0 & mk0.wrap_sub(1);
+                }
+                while mk1 != 0 {
+                    tz := mk1.trailing_zeros().u64();
+                    cand := i.wrap_add(32).wrap_add(tz);
+                    if cand <= last_start && (m == 2 || lit_verify(plan, base, cand)) {
+                        return Some(cand);
+                    }
+                    mk1 = mk1 & mk1.wrap_sub(1);
+                }
+            }
+            i = i.wrap_add(64);
+        }
+        while i <= simd_limit && n >= max_p.wrap_add(32) {
+            mut mk := (load32_raw(base, i.wrap_add(p1)).eq(vb1)
+                     & load32_raw(base, i.wrap_add(p2)).eq(vb2)).bitmask();
+            while mk != 0 {
+                tz := mk.trailing_zeros().u64();
+                cand := i.wrap_add(tz);
+                if cand <= last_start && (m == 2 || lit_verify(plan, base, cand)) {
+                    return Some(cand);
+                }
+                mk = mk & mk.wrap_sub(1);
+            }
+            i = i.wrap_add(32);
+        }
+    } else {
+        vm1 := u8x32::splat(plan.m1);
+        vm2 := u8x32::splat(plan.m2);
+        while i <= simd_limit && n >= max_p.wrap_add(32) {
+            v1 := load32_raw(base, i.wrap_add(p1)) | vm1;
+            v2 := load32_raw(base, i.wrap_add(p2)) | vm2;
+            mut mk := (v1.eq(vb1) & v2.eq(vb2)).bitmask();
+            while mk != 0 {
+                tz := mk.trailing_zeros().u64();
+                cand := i.wrap_add(tz);
+                if cand <= last_start && (m == 2 || lit_verify(plan, base, cand)) {
+                    return Some(cand);
+                }
+                mk = mk & mk.wrap_sub(1);
+            }
+            i = i.wrap_add(32);
+        }
+    }
+
+    while i <= last_start {
+        if (byte_at_raw(base, i.wrap_add(p1)) | plan.m1) == plan.b1
+            && (byte_at_raw(base, i.wrap_add(p2)) | plan.m2) == plan.b2
+            && lit_verify(plan, base, i)
+        {
+            return Some(i);
+        }
+        i = i.wrap_add(1);
+    }
+    None
+}
+
+// ---- AVX2 Slim Teddy Multi-Literal Scanner (u8x32::swizzle / vpshufb) --------------------------
+
+struct TeddyPlan {
+    pats: [][]u8,
+    bucket_pats: [][]u64, // 8 buckets of pattern indices
+    icase: bool,
+    fp_len: u64,          // 1, 2, or 3
+    min_len: u64,
+    cprefix_len: u64,     // length of shared prefix across all pats (>=2 enables ultra-fast LitPlan prefilter!)
+    cprefix: LitPlan,
+    lo0: [32]u8,
+    hi0: [32]u8,
+    lo1: [32]u8,
+    hi1: [32]u8,
+    lo2: [32]u8,
+    hi2: [32]u8
+}
+
+fn teddy_add_byte(lo: &mut [32]u8, hi: &mut [32]u8, b: u8, bit: u8, icase: bool) {
+    ln := (b & 15).u64();
+    hn := (b >> 4).u64();
+    lo[ln] = lo[ln] | bit;
+    lo[ln.wrap_add(16)] = lo[ln.wrap_add(16)] | bit;
+    hi[hn] = hi[hn] | bit;
+    hi[hn.wrap_add(16)] = hi[hn.wrap_add(16)] | bit;
+    if icase && is_ascii_alpha(b) {
+        alt := b ^ 32;
+        ln2 := (alt & 15).u64();
+        hn2 := (alt >> 4).u64();
+        lo[ln2] = lo[ln2] | bit;
+        lo[ln2.wrap_add(16)] = lo[ln2.wrap_add(16)] | bit;
+        hi[hn2] = hi[hn2] | bit;
+        hi[hn2.wrap_add(16)] = hi[hn2.wrap_add(16)] | bit;
+    }
+}
+
+fn build_teddy_plan(raw_pats: [][]u8, icase: bool) -> TeddyPlan {
+    mut pats := [][]u8();
+    mut min_len: u64 = INF_MAX;
+    for rp in &raw_pats[..] {
+        mut p := []u8::with_capacity(rp.len());
+        for ci2 in 0..rp.len() {
+            ch := rp[ci2];
+            p.push(if icase { ascii_lower(ch) } else { ch });
+        }
+        if p.len() < min_len { min_len = p.len(); }
+        pats.push(p);
+    }
+    if min_len == INF_MAX { min_len = 0; }
+    mut fp_len := min_len;
+    if fp_len > 3 { fp_len = 3; }
+
+    mut bucket_pats := [][]u64();
+    for _ in 0..8 { bucket_pats.push([]u64()); }
+
+    mut lo0: [32]u8 = [0; 32];
+    mut hi0: [32]u8 = [0; 32];
+    mut lo1: [32]u8 = [0; 32];
+    mut hi1: [32]u8 = [0; 32];
+    mut lo2: [32]u8 = [0; 32];
+    mut hi2: [32]u8 = [0; 32];
+
+    for pi in 0..pats.len() {
+        bkt := pi & 7;
+        bit := (1u64 << bkt).u8();
+        bucket_pats[bkt].push(pi);
+        if fp_len >= 1 {
+            teddy_add_byte(&mut lo0, &mut hi0, pats[pi][0], bit, icase);
+        }
+        if fp_len >= 2 {
+            teddy_add_byte(&mut lo1, &mut hi1, pats[pi][1], bit, icase);
+        }
+        if fp_len >= 3 {
+            teddy_add_byte(&mut lo2, &mut hi2, pats[pi][2], bit, icase);
+        }
+    }
+
+    // Detect common prefix across all patterns (e.g. `abcmesh|abgeo|abtex|abmat` shares `ab`!)
+    mut cpl: u64 = 0;
+    if pats.len() >= 2 && min_len >= 2 {
+        mut k: u64 = 0;
+        while k < min_len {
+            ch0 := pats[0][k];
+            mut same := true;
+            for pi in 1..pats.len() {
+                if pats[pi][k] != ch0 { same = false; break; }
+            }
+            if !same { break; }
+            k = k.wrap_add(1);
+        }
+        cpl = k;
+    }
+    cprefix := if cpl >= 2 { build_lit_plan(&pats[0][0..cpl], icase) } else { build_lit_plan(b"", false) };
+    TeddyPlan { pats, bucket_pats, icase, fp_len, min_len, cprefix_len: cpl, cprefix, lo0, hi0, lo1, hi1, lo2, hi2 }
+}
+
+fn teddy_verify_at(tp: &TeddyPlan, base: u64, n: u64, at: u64, bmask: u8) -> u64? {
+    // Returns matched pattern length (picking first pattern in bucket order for leftmost-first parity).
+    mut best_pat: u64 = INF_MAX;
+    mut best_len: u64 = 0;
+    mut bkt: u64 = 0;
+    mut m := bmask.u64();
+    while m != 0 {
+        tz := m.trailing_zeros().u64();
+        bkt = tz;
+        m = m & m.wrap_sub(1);
+        for bi in 0..tp.bucket_pats[bkt].len() {
+            pi := tp.bucket_pats[bkt][bi];
+            if pi >= best_pat { continue; }
+            pat := &tp.pats[pi];
+            pl := pat.len();
+            if at.wrap_add(pl) > n { continue; }
+            mut ok := true;
+            if !tp.icase {
+                mut k: u64 = 0;
+                while k < pl {
+                    if byte_at_raw(base, at.wrap_add(k)) != pat[k] { ok = false; break; }
+                    k = k.wrap_add(1);
+                }
+            } else {
+                mut k: u64 = 0;
+                while k < pl {
+                    if ascii_lower(byte_at_raw(base, at.wrap_add(k))) != pat[k] { ok = false; break; }
+                    k = k.wrap_add(1);
+                }
+            }
+            if ok {
+                best_pat = pi;
+                best_len = pl;
+            }
+        }
+    }
+    if best_pat != INF_MAX { Some(best_len) } else { None }
+}
+
+fn teddy_find(tp: &TeddyPlan, hay: &[u8], from: u64) -> (u64, u64)? {
+    n := hay.len();
+    if tp.min_len == 0 { return if from <= n { Some((from, from)) } else { None }; }
+    if from.wrap_add(tp.min_len) > n { return None; }
+    base := hay.data_addr();
+
+    // Common-prefix fast path (64B-unrolled 2-byte AVX2 scan instead of 6x vpshufb!):
+    if tp.cprefix_len >= 2 {
+        mut at := from;
+        while Some(hit) := lit_find(&tp.cprefix, hay, at) {
+            if hit.wrap_add(tp.min_len) > n { return None; }
+            // Check all patterns (typically 2..8 pats!)
+            for pi in 0..tp.pats.len() {
+                pat := &tp.pats[pi];
+                pl := pat.len();
+                if hit.wrap_add(pl) > n { continue; }
+                mut ok := true;
+                mut k := tp.cprefix_len;
+                if !tp.icase {
+                    while k < pl {
+                        if byte_at_raw(base, hit.wrap_add(k)) != pat[k] { ok = false; break; }
+                        k = k.wrap_add(1);
+                    }
+                } else {
+                    while k < pl {
+                        if ascii_lower(byte_at_raw(base, hit.wrap_add(k))) != pat[k] { ok = false; break; }
+                        k = k.wrap_add(1);
+                    }
+                }
+                if ok { return Some((hit, hit.wrap_add(pl))); }
+            }
+            at = hit.wrap_add(1);
+        }
+        return None;
+    }
+
+    vlo0 := u8x32::load(&tp.lo0[..], 0);
+    vhi0 := u8x32::load(&tp.hi0[..], 0);
+    vlo1 := u8x32::load(&tp.lo1[..], 0);
+    vhi1 := u8x32::load(&tp.hi1[..], 0);
+    vlo2 := u8x32::load(&tp.lo2[..], 0);
+    vhi2 := u8x32::load(&tp.hi2[..], 0);
+    v0f := u8x32::splat(15u8);
+    vzero := u8x32::splat(0u8);
+
+    fp := tp.fp_len;
+    simd_end := if n >= fp.wrap_add(31) { n.wrap_sub(fp).wrap_sub(31) } else { 0 };
+    mut i := from;
+    mut cand_arr: [32]u8 = [0; 32];
+
+    while i < simd_end {
+        c0 := load32_raw(base, i);
+        mut cand := vlo0.swizzle(c0 & v0f) & vhi0.swizzle(c0.shr(4));
+        if fp >= 2 {
+            c1 := load32_raw(base, i.wrap_add(1));
+            cand = cand & vlo1.swizzle(c1 & v0f) & vhi1.swizzle(c1.shr(4));
+        }
+        if fp >= 3 {
+            c2 := load32_raw(base, i.wrap_add(2));
+            cand = cand & vlo2.swizzle(c2 & v0f) & vhi2.swizzle(c2.shr(4));
+        }
+        mut nz := cand.ne(vzero).bitmask();
+        if nz != 0 {
+            cand.store(&mut cand_arr[..], 0);
+            while nz != 0 {
+                tz := nz.trailing_zeros().u64();
+                at := i.wrap_add(tz);
+                if Some(mlen) := teddy_verify_at(tp, base, n, at, cand_arr[tz]) {
+                    return Some((at, at.wrap_add(mlen)));
+                }
+                nz = nz & nz.wrap_sub(1);
+            }
+        }
+        i = i.wrap_add(32);
+    }
+
+    last := n.wrap_sub(tp.min_len);
+    while i <= last {
+        b0 := byte_at_raw(base, i);
+        mut cm := tp.lo0[(b0 & 15).u64()] & tp.hi0[(b0 >> 4).u64()];
+        if cm != 0 && fp >= 2 {
+            b1 := byte_at_raw(base, i.wrap_add(1));
+            cm = cm & tp.lo1[(b1 & 15).u64()] & tp.hi1[(b1 >> 4).u64()];
+        }
+        if cm != 0 && fp >= 3 {
+            b2 := byte_at_raw(base, i.wrap_add(2));
+            cm = cm & tp.lo2[(b2 & 15).u64()] & tp.hi2[(b2 >> 4).u64()];
+        }
+        if cm != 0 {
+            if Some(mlen) := teddy_verify_at(tp, base, n, i, cm) {
+                return Some((i, i.wrap_add(mlen)));
+            }
+        }
+        i = i.wrap_add(1);
+    }
+    None
+}
+
+// ---- Thompson NFA Compiler & Executor (Zero-ReDoS, Leftmost-First) -----------------------------
+
+const NFA_MATCH: u8 = 0;
+const NFA_BYTE: u8 = 1;
+const NFA_CLASS: u8 = 2;
+const NFA_SPLIT: u8 = 3;
+const NFA_ANCHOR: u8 = 4;
+
+struct NfaState {
+    kind: u8,
+    b: u8,
+    icase: bool,
+    anchor: u8,
+    bset: ByteSet,
+    out1: u64,
+    out2: u64
+}
+
+struct Nfa {
+    states: []NfaState,
+    start: u64,
+    has_anchors: bool,
+    has_word_boundary: bool,
+    anchored_bol: bool
+}
+
+fn compile_hir_to_nfa(nodes: &[HirNode], root: u64, wrap_word: bool) -> Nfa {
+    mut st := []NfaState();
+    mut has_anc := false;
+    mut has_wb := false;
+
+    // Emit recursive fragment returning (entry, exit_list) using a simple explicit helper.
+    // We append an explicit NFA_MATCH at the end.
+    (entry, exits) := emit_frag(nodes, root, &mut st, &mut has_anc, &mut has_wb);
+    mut final_entry := entry;
+    mut final_exits := exits;
+
+    if wrap_word {
+        has_anc = true;
+        has_wb = true;
+        wb1 := st.len();
+        st.push(NfaState { kind: NFA_ANCHOR, b: 0, icase: false, anchor: ANC_WORD, bset: bset_empty(), out1: final_entry, out2: 0 });
+        wb2 := st.len();
+        st.push(NfaState { kind: NFA_ANCHOR, b: 0, icase: false, anchor: ANC_WORD, bset: bset_empty(), out1: INF_MAX, out2: 0 });
+        patch_exits(&mut st, &final_exits[..], wb2);
+        final_entry = wb1;
+        final_exits = []u64();
+        final_exits.push(wb2);
+    }
+
+    match_id := st.len();
+    st.push(NfaState { kind: NFA_MATCH, b: 0, icase: false, anchor: 0, bset: bset_empty(), out1: 0, out2: 0 });
+    patch_exits(&mut st, &final_exits[..], match_id);
+
+    anchored_bol := st[final_entry].kind == NFA_ANCHOR && (st[final_entry].anchor == ANC_BOL || st[final_entry].anchor == ANC_BOT);
+    Nfa { states: st, start: final_entry, has_anchors: has_anc, has_word_boundary: has_wb, anchored_bol }
+}
+
+fn patch_exits(st: &mut []NfaState, exits: &[u64], target: u64) {
+    for ei in 0..exits.len() {
+        raw := exits[ei];
+        idx := raw >> 1;
+        is_out2 := (raw & 1) != 0;
+        if is_out2 { st[idx].out2 = target; }
+        else { st[idx].out1 = target; }
+    }
+}
+
+fn emit_frag(nodes: &[HirNode], id: u64, st: &mut []NfaState, has_anc: &mut bool, has_wb: &mut bool) -> (u64, []u64) {
+    n := &nodes[id];
+    if n.kind == HIR_EMPTY {
+        // Split to self? No: single epsilon node via NFA_ANCHOR with anchor=0 (always true epsilon)
+        s := st.len();
+        st.push(NfaState { kind: NFA_ANCHOR, b: 0, icase: false, anchor: 0, bset: bset_empty(), out1: INF_MAX, out2: 0 });
+        mut ex := []u64();
+        ex.push(s << 1);
+        return (s, ex);
+    }
+    if n.kind == HIR_BYTE {
+        s := st.len();
+        st.push(NfaState { kind: NFA_BYTE, b: n.byte_val, icase: n.icase, anchor: 0, bset: bset_empty(), out1: INF_MAX, out2: 0 });
+        mut ex := []u64();
+        ex.push(s << 1);
+        return (s, ex);
+    }
+    if n.kind == HIR_CLASS {
+        s := st.len();
+        st.push(NfaState { kind: NFA_CLASS, b: 0, icase: false, anchor: 0, bset: n.bset, out1: INF_MAX, out2: 0 });
+        mut ex := []u64();
+        ex.push(s << 1);
+        return (s, ex);
+    }
+    if n.kind == HIR_ANCHOR {
+        has_anc.* = true;
+        if n.anchor == ANC_WORD || n.anchor == ANC_NWORD { has_wb.* = true; }
+        s := st.len();
+        st.push(NfaState { kind: NFA_ANCHOR, b: 0, icase: false, anchor: n.anchor, bset: bset_empty(), out1: INF_MAX, out2: 0 });
+        mut ex := []u64();
+        ex.push(s << 1);
+        return (s, ex);
+    }
+    if n.kind == HIR_CONCAT {
+        if n.items.len() == 0 {
+            s := st.len();
+            st.push(NfaState { kind: NFA_ANCHOR, b: 0, icase: false, anchor: 0, bset: bset_empty(), out1: INF_MAX, out2: 0 });
+            mut ex := []u64();
+            ex.push(s << 1);
+            return (s, ex);
+        }
+        (first_e, mut prev_ex) := emit_frag(nodes, n.items[0], st, has_anc, has_wb);
+        for k in 1..n.items.len() {
+            (ne, nex) := emit_frag(nodes, n.items[k], st, has_anc, has_wb);
+            patch_exits(st, &prev_ex[..], ne);
+            prev_ex = nex;
+        }
+        return (first_e, prev_ex);
+    }
+    if n.kind == HIR_ALT {
+        (mut cur_e, mut cur_ex) := emit_frag(nodes, n.items[0], st, has_anc, has_wb);
+        for k in 1..n.items.len() {
+            (re, rex) := emit_frag(nodes, n.items[k], st, has_anc, has_wb);
+            sp := st.len();
+            st.push(NfaState { kind: NFA_SPLIT, b: 0, icase: false, anchor: 0, bset: bset_empty(), out1: cur_e, out2: re });
+            cur_e = sp;
+            for x in rex { cur_ex.push(x); }
+        }
+        return (cur_e, cur_ex);
+    }
+    // HIR_REPEAT: expand rep_min required copies + optional/star tail
+    mut entry: u64 = INF_MAX;
+    mut cur_ex := []u64();
+    for _ in 0..n.rep_min {
+        (ce, cex) := emit_frag(nodes, n.child, st, has_anc, has_wb);
+        if entry == INF_MAX {
+            entry = ce;
+            cur_ex = cex;
+        } else {
+            patch_exits(st, &cur_ex[..], ce);
+            cur_ex = cex;
+        }
+    }
+    if n.rep_max == INF_MAX {
+        // Zero-or-more copy of child
+        (ce, cex) := emit_frag(nodes, n.child, st, has_anc, has_wb);
+        sp := st.len();
+        if n.greedy {
+            st.push(NfaState { kind: NFA_SPLIT, b: 0, icase: false, anchor: 0, bset: bset_empty(), out1: ce, out2: INF_MAX });
+        } else {
+            st.push(NfaState { kind: NFA_SPLIT, b: 0, icase: false, anchor: 0, bset: bset_empty(), out1: INF_MAX, out2: ce });
+        }
+        patch_exits(st, &cex[..], sp);
+        mut sp_ex := []u64();
+        sp_ex.push(if n.greedy { (sp << 1) | 1 } else { sp << 1 });
+        if entry == INF_MAX {
+            return (sp, sp_ex);
+        }
+        patch_exits(st, &cur_ex[..], sp);
+        return (entry, sp_ex);
+    }
+    extra := n.rep_max.wrap_sub(n.rep_min);
+    for _ in 0..extra {
+        (ce, cex) := emit_frag(nodes, n.child, st, has_anc, has_wb);
+        sp := st.len();
+        if n.greedy {
+            st.push(NfaState { kind: NFA_SPLIT, b: 0, icase: false, anchor: 0, bset: bset_empty(), out1: ce, out2: INF_MAX });
+        } else {
+            st.push(NfaState { kind: NFA_SPLIT, b: 0, icase: false, anchor: 0, bset: bset_empty(), out1: INF_MAX, out2: ce });
+        }
+        mut opt_ex := cex;
+        opt_ex.push(if n.greedy { (sp << 1) | 1 } else { sp << 1 });
+        if entry == INF_MAX {
+            entry = sp;
+            cur_ex = opt_ex;
+        } else {
+            patch_exits(st, &cur_ex[..], sp);
+            cur_ex = opt_ex;
+        }
+    }
+    if entry == INF_MAX {
+        s := st.len();
+        st.push(NfaState { kind: NFA_ANCHOR, b: 0, icase: false, anchor: 0, bset: bset_empty(), out1: INF_MAX, out2: 0 });
+        mut ex := []u64();
+        ex.push(s << 1);
+        return (s, ex);
+    }
+    (entry, cur_ex)
+}
+
+fn anchor_ok(anc: u8, text: &[u8], pos: u64) -> bool {
+    if anc == 0 { return true; }
+    n := text.len();
+    if anc == ANC_BOT { return pos == 0; }
+    if anc == ANC_EOT { return pos == n; }
+    if anc == ANC_BOL { return pos == 0 || text[pos.wrap_sub(1)] == 10; }
+    if anc == ANC_EOL { return pos == n || text[pos] == 10; }
+    prev_w := pos > 0 && is_word_byte(text[pos.wrap_sub(1)]);
+    next_w := pos < n && is_word_byte(text[pos]);
+    if anc == ANC_WORD { return prev_w != next_w; }
+    prev_w == next_w
+}
+
+fn state_matches_byte(s: &NfaState, b: u8) -> bool {
+    if s.kind == NFA_BYTE {
+        if s.icase { ascii_lower(b) == s.b } else { b == s.b }
+    } else if s.kind == NFA_CLASS {
+        bset_has(s.bset, b)
+    } else {
+        false
+    }
+}
+
+fn nfa_add_eps_fast(
+    nfa: &Nfa,
+    text: &[u8],
+    pos: u64,
+    sid: u64,
+    start_pos: u64,
+    list: &mut [u64],
+    list_len: &mut u64,
+    starts: &mut [u64],
+    seen: &mut [u64],
+    stk: &mut [u64],
+    gen: u64
+) {
+    mut sp: u64 = 1;
+    stk[0] = sid;
+    ns := nfa.states.len();
+    stk_cap := stk.len();
+    while sp > 0 {
+        sp = sp.wrap_sub(1);
+        cur := stk[sp];
+        if cur >= ns || seen[cur] == gen { continue; }
+        seen[cur] = gen;
+        st := &nfa.states[cur];
+        if st.kind == NFA_SPLIT {
+            if sp.wrap_add(2) <= stk_cap {
+                stk[sp] = st.out2;
+                stk[sp.wrap_add(1)] = st.out1;
+                sp = sp.wrap_add(2);
+            }
+        } else if st.kind == NFA_ANCHOR {
+            if anchor_ok(st.anchor, text, pos) && sp < stk_cap {
+                stk[sp] = st.out1;
+                sp = sp.wrap_add(1);
+            }
+        } else {
+            l := list_len.*;
+            if l < list.len() {
+                list[l] = cur;
+                list_len.* = l.wrap_add(1);
+            }
+            starts[cur] = start_pos;
+        }
+    }
+}
+
+fn nfa_find_slices(
+    nfa: &Nfa,
+    text: &[u8],
+    from: u64,
+    cur: &mut [u64],
+    nxt: &mut [u64],
+    cur_st: &mut [u64],
+    nxt_st: &mut [u64],
+    seen: &mut [u64],
+    stk: &mut [u64]
+) -> (u64, u64)? {
+    n := text.len();
+    mut cur_len: u64 = 0;
+    mut nxt_len: u64 = 0;
+    mut gen: u64 = 1;
+    mut matched := false;
+    mut best_s: u64 = 0;
+    mut best_e: u64 = 0;
+    mut use_a := true;
+    mut pos := from;
+
+    loop {
+        if use_a {
+            if !matched {
+                if !nfa.anchored_bol || pos == 0 || text[pos.wrap_sub(1)] == 10 {
+                    nfa_add_eps_fast(nfa, text, pos, nfa.start, pos, cur, &mut cur_len, cur_st, seen, stk, gen);
+                }
+            }
+            mut cutoff := cur_len;
+            for ci in 0..cur_len {
+                sid := cur[ci];
+                if nfa.states[sid].kind == NFA_MATCH {
+                    matched = true;
+                    best_s = cur_st[sid];
+                    best_e = pos;
+                    cutoff = ci;
+                    break;
+                }
+            }
+            if pos >= n || (matched && cutoff == 0) { break; }
+            b := text[pos];
+            gen = gen.wrap_add(1);
+            nxt_len = 0;
+            for ci in 0..cutoff {
+                sid := cur[ci];
+                st := &nfa.states[sid];
+                if state_matches_byte(st, b) {
+                    nfa_add_eps_fast(nfa, text, pos.wrap_add(1), st.out1, cur_st[sid], nxt, &mut nxt_len, nxt_st, seen, stk, gen);
+                }
+            }
+            use_a = false;
+        } else {
+            if !matched {
+                if !nfa.anchored_bol || pos == 0 || text[pos.wrap_sub(1)] == 10 {
+                    nfa_add_eps_fast(nfa, text, pos, nfa.start, pos, nxt, &mut nxt_len, nxt_st, seen, stk, gen);
+                }
+            }
+            mut cutoff := nxt_len;
+            for ci in 0..nxt_len {
+                sid := nxt[ci];
+                if nfa.states[sid].kind == NFA_MATCH {
+                    matched = true;
+                    best_s = nxt_st[sid];
+                    best_e = pos;
+                    cutoff = ci;
+                    break;
+                }
+            }
+            if pos >= n || (matched && cutoff == 0) { break; }
+            b := text[pos];
+            gen = gen.wrap_add(1);
+            cur_len = 0;
+            for ci in 0..cutoff {
+                sid := nxt[ci];
+                st := &nfa.states[sid];
+                if state_matches_byte(st, b) {
+                    nfa_add_eps_fast(nfa, text, pos.wrap_add(1), st.out1, nxt_st[sid], cur, &mut cur_len, cur_st, seen, stk, gen);
+                }
+            }
+            use_a = true;
+        }
+        pos = pos.wrap_add(1);
+    }
+    if matched { Some((best_s, best_e)) } else { None }
+}
+
+// Linear-time Pike/Thompson leftmost-first search on `text[from..]` (ZERO heap allocations for <= 128 states!).
+fn nfa_find(nfa: &Nfa, text: &[u8], from: u64) -> (u64, u64)? {
+    ns := nfa.states.len();
+    n := text.len();
+    if from > n { return None; }
+    if ns <= 128 {
+        mut cur: [128]u64 = [0; 128];
+        mut nxt: [128]u64 = [0; 128];
+        mut cur_st: [128]u64 = [0; 128];
+        mut nxt_st: [128]u64 = [0; 128];
+        mut seen: [128]u64 = [0; 128];
+        mut stk: [256]u64 = [0; 256];
+        return nfa_find_slices(nfa, text, from, &mut cur[..], &mut nxt[..], &mut cur_st[..], &mut nxt_st[..], &mut seen[..], &mut stk[..]);
+    }
+    mut cur := []u64::with_capacity(ns);
+    mut nxt := []u64::with_capacity(ns);
+    mut cur_st := []u64::with_capacity(ns);
+    mut nxt_st := []u64::with_capacity(ns);
+    mut seen := []u64::with_capacity(ns);
+    mut stk := []u64::with_capacity(ns.wrap_mul(2));
+    for _ in 0..ns { cur.push(0); nxt.push(0); cur_st.push(0); nxt_st.push(0); seen.push(0); stk.push(0); stk.push(0); }
+    nfa_find_slices(nfa, text, from, &mut cur[..], &mut nxt[..], &mut cur_st[..], &mut nxt_st[..], &mut seen[..], &mut stk[..])
+}
+
+fn nfa_is_match(nfa: &Nfa, text: &[u8]) -> bool {
+    nfa_find(nfa, text, 0).is_some()
+}
+
+// ---- Immutable Compiled Flat Byte-Class DFA (<= 512 states, ~2 cycles/byte!) -------------------
+
+struct FlatDfa {
+    valid: bool,
+    ncls: u64,
+    cls: [256]u8,
+    trans: []u16,        // state * ncls + c -> next_state (0 = dead)
+    accept: []u8,        // 1 if accepting anywhere, 2 if accepting at EOL/EOF
+    start_bol: u16,      // start state at beginning of line (pos == 0)
+    start_mid: u16,      // start state after any non-newline byte (if unanchored, self-loops start)
+    anchored_bol: bool
+}
+
+fn dfa_empty() -> FlatDfa {
+    FlatDfa {
+        valid: false,
+        ncls: 0,
+        cls: [0; 256],
+        trans: []u16(),
+        accept: []u8(),
+        start_bol: 0,
+        start_mid: 0,
+        anchored_bol: false
+    }
+}
+
+fn eps_closure_bits(nfa: &Nfa, seeds: &[u64], at_bol: bool, at_eol: bool) -> (u64, u64, bool) {
+    // Supports NFAs with <= 128 states via (lo: u64, hi: u64) bitset.
+    mut lo: u64 = 0;
+    mut hi: u64 = 0;
+    mut stk := []u64();
+    for si in 0..seeds.len() { stk.push(seeds[si]); }
+    mut is_acc := false;
+    while Some(cur) := stk.pop() {
+        if cur >= 128 || cur >= nfa.states.len() { continue; }
+        bit := 1u64 << (cur & 63);
+        if cur < 64 {
+            if (lo & bit) != 0 { continue; }
+            lo = lo | bit;
+        } else {
+            if (hi & bit) != 0 { continue; }
+            hi = hi | bit;
+        }
+        st := &nfa.states[cur];
+        if st.kind == NFA_MATCH {
+            is_acc = true;
+        } else if st.kind == NFA_SPLIT {
+            stk.push(st.out1);
+            stk.push(st.out2);
+        } else if st.kind == NFA_ANCHOR {
+            a := st.anchor;
+            ok := a == 0
+                || ((a == ANC_BOL || a == ANC_BOT) && at_bol)
+                || ((a == ANC_EOL || a == ANC_EOT) && at_eol);
+            if ok { stk.push(st.out1); }
+        }
+    }
+    (lo, hi, is_acc)
+}
+
+fn build_flat_dfa(nfa: &Nfa, force_anchored: bool) -> FlatDfa {
+    // Build only for line-level NFAs without \b/\B and with <= 128 NFA states.
+    if nfa.has_word_boundary || nfa.states.len() > 128 {
+        return dfa_empty();
+    }
+    // Check if any internal non-edge anchors exist that would complicate pure byte transitions:
+    // Allow BOL/BOT at entry and EOL/EOT at exit (checked via accept==2!).
+    // Compute byte equivalence classes: two bytes share a class iff identical NFA transitions.
+    mut cls: [256]u8 = [0; 256];
+    mut rep_bytes := []u8();
+    mut sig_lo := []u64();
+    mut sig_hi := []u64();
+
+    for b_u64 in 0..256 {
+        b := b_u64.u8();
+        mut slo: u64 = 0;
+        mut shi: u64 = 0;
+        for si in 0..nfa.states.len() {
+            if state_matches_byte(&nfa.states[si], b) {
+                if si < 64 { slo = slo | (1u64 << si); }
+                else { shi = shi | (1u64 << (si - 64)); }
+            }
+        }
+        mut found: u64 = INF_MAX;
+        for ci in 0..rep_bytes.len() {
+            if sig_lo[ci] == slo && sig_hi[ci] == shi {
+                found = ci;
+                break;
+            }
+        }
+        if found == INF_MAX {
+            cid := rep_bytes.len();
+            if cid >= 64 { return dfa_empty(); }
+            rep_bytes.push(b);
+            sig_lo.push(slo);
+            sig_hi.push(shi);
+            cls[b_u64] = cid.u8();
+        } else {
+            cls[b_u64] = found.u8();
+        }
+    }
+
+    ncls := rep_bytes.len();
+    mut keys_lo := []u64();
+    mut keys_hi := []u64();
+    mut accept := []u8();
+    mut trans := []u16();
+
+    // State 0 = dead state (0, 0)
+    keys_lo.push(0);
+    keys_hi.push(0);
+    accept.push(0);
+    for _ in 0..ncls { trans.push(0u16); }
+
+    // Initial unanchored/anchored BOL state
+    mut seed0 := []u64();
+    seed0.push(nfa.start);
+    (s0_lo, s0_hi, s0_acc) := eps_closure_bits(nfa, &seed0[..], true, false);
+    (_, _, s0_eol) := eps_closure_bits(nfa, &seed0[..], true, true);
+
+    keys_lo.push(s0_lo);
+    keys_hi.push(s0_hi);
+    accept.push(if s0_acc { 1u8 } else if s0_eol { 2u8 } else { 0u8 });
+    for _ in 0..ncls { trans.push(0u16); }
+    start_bol: u16 = 1;
+
+    // Unanchored mid-line start seeds (for self-restarting after each byte when !anchored_bol)
+    (mid_lo, mid_hi, _) := eps_closure_bits(nfa, &seed0[..], false, false);
+
+    mut qi: u64 = 1;
+    while qi < keys_lo.len() {
+        if keys_lo.len() > 512 { return dfa_empty(); }
+        qlo := keys_lo[qi];
+        qhi := keys_hi[qi];
+
+        for ci in 0..ncls {
+            // Collect next NFA states reachable from (qlo, qhi) on rep_bytes[ci]
+            mut next_seeds := []u64();
+            if !nfa.anchored_bol && !force_anchored {
+                next_seeds.push(nfa.start);
+            }
+            mut m0 := qlo & sig_lo[ci];
+            while m0 != 0 {
+                tz := m0.trailing_zeros().u64();
+                next_seeds.push(nfa.states[tz].out1);
+                m0 = m0 & m0.wrap_sub(1);
+            }
+            mut m1 := qhi & sig_hi[ci];
+            while m1 != 0 {
+                tz := m1.trailing_zeros().u64();
+                next_seeds.push(nfa.states[tz.wrap_add(64)].out1);
+                m1 = m1 & m1.wrap_sub(1);
+            }
+            (nlo, nhi, nacc) := eps_closure_bits(nfa, &next_seeds[..], false, false);
+            mut eol_acc := false;
+            if !nacc {
+                e_res := eps_closure_bits(nfa, &next_seeds[..], false, true);
+                eol_acc = e_res.2;
+            }
+
+            // Intern DFA state
+            mut tid: u64 = INF_MAX;
+            for k in 0..keys_lo.len() {
+                if keys_lo[k] == nlo && keys_hi[k] == nhi {
+                    tid = k;
+                    break;
+                }
+            }
+            if tid == INF_MAX {
+                tid = keys_lo.len();
+                if tid >= 512 { return dfa_empty(); }
+                keys_lo.push(nlo);
+                keys_hi.push(nhi);
+                accept.push(if nacc { 1u8 } else if eol_acc { 2u8 } else { 0u8 });
+                for _ in 0..ncls { trans.push(0u16); }
+            }
+            trans[qi.wrap_mul(ncls).wrap_add(ci)] = tid.u16();
+        }
+        qi = qi.wrap_add(1);
+    }
+
+    // Check if NFA had any mid-pattern BOL anchor that wouldn't fire on mid-line transitions;
+    // since we work on individual lines (no '\n' inside line), BOL only ever fires at col 0 and EOL only at col == line.len()!
+    _ := mid_lo; _ := mid_hi;
+    FlatDfa {
+        valid: true,
+        ncls,
+        cls: cls.clone(),
+        trans,
+        accept,
+        start_bol,
+        start_mid: start_bol,
+        anchored_bol: nfa.anchored_bol
+    }
+}
+
+// Ultra-fast anchored DFA end-finder for greedy regexes: returns rightmost accepting offset >= `hit`, or None!
+fn dfa_find_end(dfa: &FlatDfa, line: &[u8], hit: u64) -> u64? {
+    mut st := dfa.start_bol.u64();
+    mut last_acc: u64 = INF_MAX;
+    if dfa.accept[st] == 1 { last_acc = hit; }
+    ncls := dfa.ncls;
+    n := line.len();
+    base := line.data_addr();
+    mut i := hit;
+    while i < n {
+        c := dfa.cls[byte_at_raw(base, i).u64()].u64();
+        st = dfa.trans[st.wrap_mul(ncls).wrap_add(c)].u64();
+        if st == 0 { break; }
+        i = i.wrap_add(1);
+        if dfa.accept[st] == 1 { last_acc = i; }
+    }
+    if i == n && st != 0 && dfa.accept[st] == 2 { last_acc = i; }
+    if last_acc != INF_MAX { Some(last_acc) } else { None }
+}
+
+// Ultra-fast anchored DFA check starting right at `hit` (stops on '\n' or dead state 0 in ~2ns on misses!).
+fn dfa_match_from_hit(dfa: &FlatDfa, buf: &[u8], hit: u64) -> bool {
+    mut st := dfa.start_bol.u64();
+    if dfa.accept[st] == 1 { return true; }
+    ncls := dfa.ncls;
+    n := buf.len();
+    base := buf.data_addr();
+    mut i := hit;
+    while i < n {
+        b := byte_at_raw(base, i);
+        if b == 10 || b == 13 { break; }
+        c := dfa.cls[b.u64()].u64();
+        st = dfa.trans[st.wrap_mul(ncls).wrap_add(c)].u64();
+        if st == 0 { return false; }
+        if dfa.accept[st] == 1 { return true; }
+        i = i.wrap_add(1);
+    }
+    dfa.accept[st] != 0
+}
+
+// Fast flat-DFA match on a single line (no embedded '\n'): ~2 cycles/byte, zero allocations!
+fn dfa_line_match(dfa: &FlatDfa, line: &[u8]) -> bool {
+    mut st := dfa.start_bol.u64();
+    if dfa.accept[st] == 1 { return true; }
+    ncls := dfa.ncls;
+    n := line.len();
+    base := line.data_addr();
+    mut i: u64 = 0;
+    while i < n {
+        c := dfa.cls[byte_at_raw(base, i).u64()].u64();
+        st = dfa.trans[st.wrap_mul(ncls).wrap_add(c)].u64();
+        if st == 0 { return false; }
+        if dfa.accept[st] == 1 { return true; }
+        i = i.wrap_add(1);
+    }
+    dfa.accept[st] != 0
+}
+
+// ---- Mandatory Prefilter Extractor for General Regexes -----------------------------------------
+
+const PRE_NONE: u8 = 0;
+const PRE_LIT: u8 = 1;
+const PRE_TEDDY: u8 = 2;
+
+struct Prefilter {
+    kind: u8,
+    is_prefix: bool,
+    lit: LitPlan,
+    teddy: TeddyPlan
+}
+
+fn prefilter_none() -> Prefilter {
+    Prefilter {
+        kind: PRE_NONE,
+        is_prefix: false,
+        lit: build_lit_plan(b"", false),
+        teddy: build_teddy_plan([][]u8(), false)
+    }
+}
+
+fn lit_selectivity(p: &[u8]) -> u64 {
+    if p.len() == 0 { return 0; }
+    mut best: u64 = 0;
+    mut sum: u64 = 0;
+    for ch in p {
+        r := byte_rarity(ch);
+        if r > best { best = r; }
+        sum = sum.wrap_add(r);
+    }
+    // Length dominates selectivity (a 2-byte literal like `fn` is ~20x rarer than a 1-byte `(`!)
+    p.len().wrap_mul(48).wrap_add(best.wrap_mul(3)).wrap_add(sum)
+}
+
+fn extract_best_prefilter(nodes: &[HirNode], root: u64) -> Prefilter {
+    // Walk top-level concatenation to find the highest-selectivity mandatory literal or <=8-way Teddy set!
+    mut best_score: u64 = 0;
+    mut best := prefilter_none();
+
+    mut items := []u64();
+    if nodes[root].kind == HIR_CONCAT {
+        for ci in 0..nodes[root].items.len() { items.push(nodes[root].items[ci]); }
+    } else {
+        items.push(root);
+    }
+
+    // Group adjacent exact-literal runs AND try combining a literal run with an adjacent small class/alt (e.g. `ms=[89]` -> `ms=8|ms=9`, `svc-(0|1)` -> `svc-0|svc-1`!)
+    mut i: u64 = 0;
+    while i < items.len() {
+        // 1. Expand maximal consecutive literal+small-alt/class window up to 8 total patterns
+        mut cur_pats := [][]u8();
+        cur_pats.push([]u8());
+        mut cur_ic := false;
+        mut valid_win := false;
+        mut j := i;
+        mut stop_after := false;
+        while j < items.len() && !stop_after {
+            item_node := &nodes[items[j]];
+            sub := if item_node.kind == HIR_REPEAT && item_node.rep_min >= 1 {
+                stop_after = true;
+                // Expand ONE required copy of the repeated child (e.g. `fn\s+` -> `fn `, `fn\t`, ...)!
+                expand_literals(nodes, item_node.child, 8)
+            } else {
+                expand_literals(nodes, items[j], 8)
+            };
+            if !sub.exact || sub.pats.len() == 0 { break; }
+            if cur_pats.len().wrap_mul(sub.pats.len()) > 8 { break; }
+            // Keep uniform icase
+            if valid_win && sub.icase != cur_ic {
+                // Only mix if one side has no alpha chars
+                mut s_alpha := false;
+                for sp in &sub.pats[..] {
+                    for ci2 in 0..sp.len() {
+                        ch := sp[ci2]; if is_ascii_alpha(ch) { s_alpha = true; } }
+                }
+                if s_alpha { break; }
+            } else if !valid_win {
+                cur_ic = sub.icase;
+            }
+            mut next := [][]u8();
+            for a in &cur_pats[..] {
+                for b in &sub.pats[..] {
+                    mut c := []u8::with_capacity(a.len().wrap_add(b.len()));
+                    c.append(&a[..]);
+                    c.append(&b[..]);
+                    next.push(c);
+                }
+            }
+            cur_pats = next;
+            valid_win = true;
+            j = j.wrap_add(1);
+
+            // Score this prefix of the window immediately (so 2B single lit `fn` is evaluated before 6-way `fn\s`)
+            mut min_l: u64 = INF_MAX;
+            mut min_sc: u64 = INF_MAX;
+            for p in &cur_pats[..] {
+                if p.len() < min_l { min_l = p.len(); }
+                sc := lit_selectivity(&p[..]);
+                if sc < min_sc { min_sc = sc; }
+            }
+            if min_l >= 1 {
+                pen := cur_pats.len().wrap_sub(1).wrap_mul(6);
+                prefix_bonus: u64 = if i == 0 { 24 } else { 0 };
+                base_sc := min_sc.wrap_add(prefix_bonus);
+                adj_sc := if base_sc > pen { base_sc.wrap_sub(pen) } else { 1 };
+                if adj_sc > best_score {
+                    best_score = adj_sc;
+                    if cur_pats.len() == 1 {
+                        best = Prefilter {
+                            kind: PRE_LIT,
+                            is_prefix: i == 0,
+                            lit: build_lit_plan(&cur_pats[0][..], cur_ic),
+                            teddy: build_teddy_plan([][]u8(), false)
+                        };
+                    } else {
+                        mut cloned := [][]u8::with_capacity(cur_pats.len());
+                        for p in &cur_pats[..] { cloned.push(p.to_vec()); }
+                        best = Prefilter {
+                            kind: PRE_TEDDY,
+                            is_prefix: i == 0,
+                            lit: build_lit_plan(b"", false),
+                            teddy: build_teddy_plan(cloned, cur_ic)
+                        };
+                    }
+                }
+            }
+        }
+        if valid_win && j > i { i = j; continue; }
+        i = i.wrap_add(1);
+    }
+
+    best
+}
+
+fn prefilter_find(pre: &Prefilter, buf: &[u8], from: u64) -> u64? {
+    if pre.kind == PRE_LIT {
+        return lit_find(&pre.lit, buf, from);
+    }
+    if pre.kind == PRE_TEDDY {
+        if Some((s, _)) := teddy_find(&pre.teddy, buf, from) {
+            return Some(s);
+        }
+        return None;
+    }
+    None
+}
+
+// ---- Public Compiled `Regex` -------------------------------------------------------------------
+
+const PLAN_LITERAL: u8 = 0;
+const PLAN_TEDDY: u8 = 1;
+const PLAN_DFA: u8 = 2;
+const PLAN_NFA: u8 = 3;
+
+pub struct Regex {
+    plan: u8,
+    lit: LitPlan,
+    teddy: TeddyPlan,
+    pre: Prefilter,
+    dfa: FlatDfa,
+    dfa_anc: FlatDfa,
+    nfa: Nfa,
+    word_boundary: bool,
+    all_greedy: bool
+}
+
+fn find_newline_fwd(base: u64, n: u64, from: u64) -> u64 {
+    vnl := u8x32::splat(10u8);
+    mut i := from;
+    while i.wrap_add(32) <= n {
+        m := load32_raw(base, i).eq(vnl).bitmask();
+        if m != 0 { return i.wrap_add(m.trailing_zeros().u64()); }
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        if byte_at_raw(base, i) == 10 { return i; }
+        i = i.wrap_add(1);
+    }
+    n
+}
+
+fn find_newline_rev(base: u64, before: u64) -> u64 {
+    // Returns index immediately AFTER the previous '\n', or 0 if none before `before`.
+    vnl := u8x32::splat(10u8);
+    mut i := before;
+    while i >= 32 {
+        i = i.wrap_sub(32);
+        m := load32_raw(base, i).eq(vnl).bitmask();
+        if m != 0 {
+            hi := 63u64.wrap_sub(m.leading_zeros().u64());
+            return i.wrap_add(hi).wrap_add(1);
+        }
+    }
+    while i > 0 {
+        i = i.wrap_sub(1);
+        if byte_at_raw(base, i) == 10 { return i.wrap_add(1); }
+    }
+    0
+}
+
+fn count_newlines_fast(base: u64, from: u64, to: u64) -> u64 {
+    vnl := u8x32::splat(10u8);
+    mut i := from;
+    mut cnt: u64 = 0;
+    while i.wrap_add(128) <= to {
+        m0 := load32_raw(base, i).eq(vnl).bitmask();
+        m1 := load32_raw(base, i.wrap_add(32)).eq(vnl).bitmask();
+        m2 := load32_raw(base, i.wrap_add(64)).eq(vnl).bitmask();
+        m3 := load32_raw(base, i.wrap_add(96)).eq(vnl).bitmask();
+        cnt = cnt.wrap_add(m0.count_ones().u64())
+                 .wrap_add(m1.count_ones().u64())
+                 .wrap_add(m2.count_ones().u64())
+                 .wrap_add(m3.count_ones().u64());
+        i = i.wrap_add(128);
+    }
+    while i.wrap_add(32) <= to {
+        cnt = cnt.wrap_add(load32_raw(base, i).eq(vnl).bitmask().count_ones().u64());
+        i = i.wrap_add(32);
+    }
+    while i < to {
+        if byte_at_raw(base, i) == 10 { cnt = cnt.wrap_add(1); }
+        i = i.wrap_add(1);
+    }
+    cnt
+}
+
+fn check_word_bounds(buf: &[u8], s: u64, e: u64) -> bool {
+    left_ok := s == 0 || !is_word_byte(buf[s.wrap_sub(1)]);
+    right_ok := e >= buf.len() || !is_word_byte(buf[e]);
+    left_ok && right_ok
+}
+
+impl Regex {
+    pub fn compile_literal(needle: &[u8], ignore_case: bool) -> Regex {
+        Regex {
+            plan: PLAN_LITERAL,
+            lit: build_lit_plan(needle, ignore_case),
+            teddy: build_teddy_plan([][]u8(), false),
+            pre: prefilter_none(),
+            dfa: dfa_empty(),
+            dfa_anc: dfa_empty(),
+            nfa: Nfa { states: []NfaState(), start: 0, has_anchors: false, has_word_boundary: false, anchored_bol: false },
+            word_boundary: false,
+            all_greedy: true
+        }
+    }
+
+    pub fn compile(pattern: &[u8], opts: Options) -> RegexError!Regex {
+        if opts.literal && !opts.word_boundary {
+            return Ok(Regex::compile_literal(pattern, opts.ignore_case));
+        }
+
+        mut parser := Parser {
+            src: pattern,
+            pos: 0,
+            nodes: []HirNode(),
+            icase: opts.ignore_case,
+            multi_line: opts.multi_line,
+            dot_all: opts.dot_all,
+            err: None
+        };
+
+        root := if opts.literal {
+            mut items := []u64();
+            for ch in pattern { items.push(parser.make_byte(ch, opts.ignore_case)); }
+            if items.len() == 0 { parser.make_empty() }
+            else if items.len() == 1 { items[0] }
+            else {
+                parser.push(HirNode {
+                    kind: HIR_CONCAT, byte_val: 0, icase: false, greedy: true, anchor: 0,
+                    bset: bset_empty(), rep_min: 0, rep_max: 0, child: 0, items
+                })
+            }
+        } else {
+            r := parser.parse_alt();
+            if parser.err.is_none() && parser.pos < pattern.len() {
+                _ := parser.fail("unexpected trailing ')' in regex");
+            }
+            r
+        };
+
+        if Some(msg) := parser.err {
+            return Err(RegexError { message: msg });
+        }
+
+        // Tier 1 / Tier 2: Check if exact literal or exact multi-literal alternation (<= 64 pats)!
+        lset := expand_literals(&parser.nodes[..], root, 64);
+        if lset.exact && lset.pats.len() == 1 {
+            lit_plan := build_lit_plan(&lset.pats[0][..], lset.icase);
+            if !opts.word_boundary {
+                return Ok(Regex {
+                    plan: PLAN_LITERAL,
+                    lit: lit_plan,
+                    teddy: build_teddy_plan([][]u8(), false),
+                    pre: prefilter_none(),
+                    dfa: dfa_empty(),
+                    dfa_anc: dfa_empty(),
+                    nfa: Nfa { states: []NfaState(), start: 0, has_anchors: false, has_word_boundary: false, anchored_bol: false },
+                    word_boundary: false,
+                    all_greedy: true
+                });
+            }
+            // Literal with `-w` word boundary: still use AVX2 literal scan + word boundary verification!
+            return Ok(Regex {
+                plan: PLAN_LITERAL,
+                lit: lit_plan,
+                teddy: build_teddy_plan([][]u8(), false),
+                pre: prefilter_none(),
+                dfa: dfa_empty(),
+                dfa_anc: dfa_empty(),
+                nfa: Nfa { states: []NfaState(), start: 0, has_anchors: false, has_word_boundary: false, anchored_bol: false },
+                word_boundary: true,
+                all_greedy: true
+            });
+        }
+        if lset.exact && lset.pats.len() >= 2 && lset.pats.len() <= 64 {
+            mut min_l: u64 = INF_MAX;
+            for p in &lset.pats[..] { if p.len() < min_l { min_l = p.len(); } }
+            if min_l >= 1 {
+                return Ok(Regex {
+                    plan: PLAN_TEDDY,
+                    lit: build_lit_plan(b"", false),
+                    teddy: build_teddy_plan(lset.pats, lset.icase),
+                    pre: prefilter_none(),
+                    dfa: dfa_empty(),
+                    dfa_anc: dfa_empty(),
+                    nfa: Nfa { states: []NfaState(), start: 0, has_anchors: false, has_word_boundary: false, anchored_bol: false },
+                    word_boundary: opts.word_boundary,
+                    all_greedy: true
+                });
+            }
+        }
+
+        // Tier 3 / Tier 4: Compile NFA + Flat Byte-Class DFA + Mandatory SIMD Prefilter!
+        nfa := compile_hir_to_nfa(&parser.nodes[..], root, opts.word_boundary);
+        pre := extract_best_prefilter(&parser.nodes[..], root);
+        dfa := build_flat_dfa(&nfa, false);
+        dfa_anc := if pre.kind != PRE_NONE && pre.is_prefix && !nfa.has_anchors { build_flat_dfa(&nfa, true) } else { dfa_empty() };
+        mut all_greedy := true;
+        for hi in 0..parser.nodes.len() { if !parser.nodes[hi].greedy { all_greedy = false; break; } }
+        plan := if dfa.valid { PLAN_DFA } else { PLAN_NFA };
+
+        Ok(Regex {
+            plan,
+            lit: build_lit_plan(b"", false),
+            teddy: build_teddy_plan([][]u8(), false),
+            pre,
+            dfa,
+            dfa_anc,
+            nfa,
+            word_boundary: opts.word_boundary,
+            all_greedy
+        })
+    }
+
+    // Returns a mandatory literal slice (lowercased if icase) for trigram cache filtering, if length >= 3.
+    pub fn trigram_literal<a>(&a self) -> (&a [u8])? {
+        if self.plan == PLAN_LITERAL && self.lit.needle.len() >= 3 {
+            return Some(&self.lit.needle[..]);
+        }
+        if self.pre.kind == PRE_LIT && self.pre.lit.needle.len() >= 3 {
+            return Some(&self.pre.lit.needle[..]);
+        }
+        None
+    }
+
+    pub fn plan_name(&self) -> string {
+        if self.plan == PLAN_LITERAL { return "literal-avx2"; }
+        if self.plan == PLAN_TEDDY { return "teddy-avx2"; }
+        if self.plan == PLAN_DFA {
+            if self.pre.kind == PRE_LIT { return "pre-lit+dfa"; }
+            if self.pre.kind == PRE_TEDDY { return "pre-teddy+dfa"; }
+            return "dfa";
+        }
+        if self.pre.kind != PRE_NONE { return "pre+nfa"; }
+        "nfa"
+    }
+
+    // Returns `true` if `line` (without trailing '\n') matches.
+    pub fn is_match_line(&self, line: &[u8]) -> bool {
+        if self.plan == PLAN_LITERAL {
+            if !self.word_boundary {
+                return lit_find(&self.lit, line, 0).is_some();
+            }
+            mut at: u64 = 0;
+            mlen := self.lit.needle.len();
+            while Some(pos) := lit_find(&self.lit, line, at) {
+                if check_word_bounds(line, pos, pos.wrap_add(mlen)) { return true; }
+                at = pos.wrap_add(1);
+            }
+            return false;
+        }
+        if self.plan == PLAN_TEDDY {
+            if !self.word_boundary {
+                return teddy_find(&self.teddy, line, 0).is_some();
+            }
+            mut at: u64 = 0;
+            while Some((s, e)) := teddy_find(&self.teddy, line, at) {
+                if check_word_bounds(line, s, e) { return true; }
+                at = s.wrap_add(1);
+            }
+            return false;
+        }
+        if self.pre.kind != PRE_NONE {
+            if prefilter_find(&self.pre, line, 0).is_none() { return false; }
+        }
+        if self.plan == PLAN_DFA {
+            return dfa_line_match(&self.dfa, line);
+        }
+        nfa_is_match(&self.nfa, line)
+    }
+
+    pub fn is_match(&self, text: &[u8]) -> bool {
+        if self.plan == PLAN_LITERAL || self.plan == PLAN_TEDDY {
+            return self.is_match_line(text);
+        }
+        if self.pre.kind != PRE_NONE && prefilter_find(&self.pre, text, 0).is_none() {
+            return false;
+        }
+        nfa_is_match(&self.nfa, text)
+    }
+
+    // First leftmost-first match `(start, end)` in `line[from..]`.
+    pub fn find(&self, line: &[u8], from: u64) -> (u64, u64)? {
+        if self.plan == PLAN_LITERAL {
+            mlen := self.lit.needle.len();
+            mut at := from;
+            while Some(pos) := lit_find(&self.lit, line, at) {
+                if !self.word_boundary || check_word_bounds(line, pos, pos.wrap_add(mlen)) {
+                    return Some((pos, pos.wrap_add(mlen)));
+                }
+                at = pos.wrap_add(1);
+            }
+            return None;
+        }
+        if self.plan == PLAN_TEDDY {
+            mut at := from;
+            while Some((s, e)) := teddy_find(&self.teddy, line, at) {
+                if !self.word_boundary || check_word_bounds(line, s, e) {
+                    return Some((s, e));
+                }
+                at = s.wrap_add(1);
+            }
+            return None;
+        }
+        if self.pre.kind != PRE_NONE && self.pre.is_prefix && !self.nfa.has_anchors {
+            mut at := from;
+            while Some(hit) := prefilter_find(&self.pre, line, at) {
+                if self.dfa_anc.valid && self.all_greedy {
+                    if Some(end) := dfa_find_end(&self.dfa_anc, line, hit) {
+                        return Some((hit, end));
+                    }
+                    at = hit.wrap_add(1);
+                } else {
+                    return nfa_find(&self.nfa, line, hit);
+                }
+            }
+            return None;
+        }
+        nfa_find(&self.nfa, line, from)
+    }
+
+    // Collect all non-overlapping matches `(start, end)` on a single line (for `--json` submatches).
+    pub fn find_all_in_line(&self, line: &[u8], out: &mut [](u64, u64)) {
+        out.clear();
+        mut at: u64 = 0;
+        n := line.len();
+        while at <= n {
+            if Some((s, e)) := self.find(line, at) {
+                out.push((s, e));
+                at = if e > s { e } else { s.wrap_add(1) };
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Fast bulk count of matching lines across a whole buffer (NO backward scan on pure literal/Teddy!).
+    pub fn count_matching_lines(&self, buf: &[u8]) -> u64 {
+        n := buf.len();
+        if n == 0 { return 0; }
+        base := buf.data_addr();
+
+        if self.plan == PLAN_LITERAL && !self.word_boundary {
+            // If literal contains '\n', fall back to line scan; else jump straight from hit -> next '\n'!
+            mut has_nl := false;
+            for ci2 in 0..self.lit.needle.len() { if self.lit.needle[ci2] == 10 { has_nl = true; break; } }
+            if !has_nl {
+                mut cnt: u64 = 0;
+                mut at: u64 = 0;
+                while Some(hit) := lit_find(&self.lit, buf, at) {
+                    cnt = cnt.wrap_add(1);
+                    nl := find_newline_fwd(base, n, hit);
+                    if nl >= n { break; }
+                    at = nl.wrap_add(1);
+                }
+                return cnt;
+            }
+        }
+
+        if self.plan == PLAN_TEDDY && !self.word_boundary {
+            mut cnt: u64 = 0;
+            mut at: u64 = 0;
+            while Some((hit, _)) := teddy_find(&self.teddy, buf, at) {
+                cnt = cnt.wrap_add(1);
+                nl := find_newline_fwd(base, n, hit);
+                if nl >= n { break; }
+                at = nl.wrap_add(1);
+            }
+            return cnt;
+        }
+
+        // Prefiltered DFA / NFA: jump across non-matching buffers at AVX2 speed!
+        if self.pre.kind != PRE_NONE {
+            mut cnt: u64 = 0;
+            mut at: u64 = 0;
+            if self.dfa_anc.valid {
+                while Some(hit) := prefilter_find(&self.pre, buf, at) {
+                    if dfa_match_from_hit(&self.dfa_anc, buf, hit) {
+                        cnt = cnt.wrap_add(1);
+                        le := find_newline_fwd(base, n, hit);
+                        if le >= n { break; }
+                        at = le.wrap_add(1);
+                    } else {
+                        at = hit.wrap_add(1);
+                    }
+                }
+                return cnt;
+            }
+            while Some(hit) := prefilter_find(&self.pre, buf, at) {
+                ls := find_newline_rev(base, hit);
+                le := find_newline_fwd(base, n, hit);
+                line := if le > ls && byte_at_raw(base, le.wrap_sub(1)) == 13 {
+                    &buf[ls..le.wrap_sub(1)]
+                } else {
+                    &buf[ls..le]
+                };
+                if if self.plan == PLAN_DFA { dfa_line_match(&self.dfa, line) } else { nfa_is_match(&self.nfa, line) } {
+                    cnt = cnt.wrap_add(1);
+                }
+                if le >= n { break; }
+                at = le.wrap_add(1);
+            }
+            return cnt;
+        }
+
+        // Pure unprefiltered line-by-line DFA / NFA
+        mut cnt: u64 = 0;
+        mut ls: u64 = 0;
+        while ls < n {
+            le := find_newline_fwd(base, n, ls);
+            line := if le > ls && byte_at_raw(base, le.wrap_sub(1)) == 13 {
+                &buf[ls..le.wrap_sub(1)]
+            } else {
+                &buf[ls..le]
+            };
+            if self.is_match_line(line) {
+                cnt = cnt.wrap_add(1);
+            }
+            if le >= n { break; }
+            ls = le.wrap_add(1);
+        }
+        cnt
+    }
+
+    // Bulk buffer line visitor with LAZY AVX2 newline counting (`on_line(line_no, line_start, line_end, line_slice) -> bool`).
+    // Only counts '\n' when a match actually occurs — non-matching 100 KiB files spend ZERO cycles counting lines!
+    pub fn for_each_matching_line<F: FnMut(u64, u64, u64, &[u8]) -> bool>(
+        &self,
+        buf: &[u8],
+        need_line_no: bool,
+        base_line_no: u64,
+        mut on_line: F
+    ) {
+        n := buf.len();
+        if n == 0 { return; }
+        base := buf.data_addr();
+        mut cur_lno := base_line_no;
+        mut counted_to: u64 = 0;
+
+        if self.plan == PLAN_LITERAL {
+            mlen := self.lit.needle.len();
+            mut at: u64 = 0;
+            while Some(hit) := lit_find(&self.lit, buf, at) {
+                ls := find_newline_rev(base, hit);
+                le := find_newline_fwd(base, n, hit);
+                mut ok := true;
+                if self.word_boundary {
+                    line := &buf[ls..le];
+                    ok = check_word_bounds(line, hit.wrap_sub(ls), hit.wrap_sub(ls).wrap_add(mlen));
+                    if !ok {
+                        // Maybe another occurrence later on the same line matches word boundary
+                        ok = self.is_match_line(line);
+                    }
+                }
+                if ok {
+                    if need_line_no {
+                        cur_lno = cur_lno.wrap_add(count_newlines_fast(base, counted_to, ls));
+                        counted_to = ls;
+                    }
+                    if !on_line(cur_lno, ls, le, &buf[ls..le]) { return; }
+                }
+                if le >= n { break; }
+                at = le.wrap_add(1);
+            }
+            return;
+        }
+
+        if self.plan == PLAN_TEDDY {
+            mut at: u64 = 0;
+            while Some((hit, end)) := teddy_find(&self.teddy, buf, at) {
+                ls := find_newline_rev(base, hit);
+                le := find_newline_fwd(base, n, hit);
+                mut ok := true;
+                if self.word_boundary {
+                    line := &buf[ls..le];
+                    ok = check_word_bounds(line, hit.wrap_sub(ls), end.wrap_sub(ls));
+                    if !ok { ok = self.is_match_line(line); }
+                }
+                if ok {
+                    if need_line_no {
+                        cur_lno = cur_lno.wrap_add(count_newlines_fast(base, counted_to, ls));
+                        counted_to = ls;
+                    }
+                    if !on_line(cur_lno, ls, le, &buf[ls..le]) { return; }
+                }
+                if le >= n { break; }
+                at = le.wrap_add(1);
+            }
+            return;
+        }
+
+        if self.pre.kind != PRE_NONE {
+            mut at: u64 = 0;
+            if self.dfa_anc.valid {
+                while Some(hit) := prefilter_find(&self.pre, buf, at) {
+                    if dfa_match_from_hit(&self.dfa_anc, buf, hit) {
+                        ls := find_newline_rev(base, hit);
+                        le := find_newline_fwd(base, n, hit);
+                        if need_line_no {
+                            cur_lno = cur_lno.wrap_add(count_newlines_fast(base, counted_to, ls));
+                            counted_to = ls;
+                        }
+                        if !on_line(cur_lno, ls, le, &buf[ls..le]) { return; }
+                        if le >= n { break; }
+                        at = le.wrap_add(1);
+                    } else {
+                        at = hit.wrap_add(1);
+                    }
+                }
+                return;
+            }
+            while Some(hit) := prefilter_find(&self.pre, buf, at) {
+                ls := find_newline_rev(base, hit);
+                le := find_newline_fwd(base, n, hit);
+                line_clean := if le > ls && byte_at_raw(base, le.wrap_sub(1)) == 13 {
+                    &buf[ls..le.wrap_sub(1)]
+                } else {
+                    &buf[ls..le]
+                };
+                if if self.plan == PLAN_DFA { dfa_line_match(&self.dfa, line_clean) } else { nfa_is_match(&self.nfa, line_clean) } {
+                    if need_line_no {
+                        cur_lno = cur_lno.wrap_add(count_newlines_fast(base, counted_to, ls));
+                        counted_to = ls;
+                    }
+                    if !on_line(cur_lno, ls, le, &buf[ls..le]) { return; }
+                }
+                if le >= n { break; }
+                at = le.wrap_add(1);
+            }
+            return;
+        }
+
+        // Unprefiltered line scan
+        mut ls: u64 = 0;
+        while ls < n {
+            le := find_newline_fwd(base, n, ls);
+            line_clean := if le > ls && byte_at_raw(base, le.wrap_sub(1)) == 13 {
+                &buf[ls..le.wrap_sub(1)]
+            } else {
+                &buf[ls..le]
+            };
+            if self.is_match_line(line_clean) {
+                if !on_line(cur_lno, ls, le, &buf[ls..le]) { return; }
+            }
+            cur_lno = cur_lno.wrap_add(1);
+            if le >= n { break; }
+            ls = le.wrap_add(1);
+        }
+    }
+}

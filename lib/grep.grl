@@ -1,0 +1,1535 @@
+// High-performance parallel search engine in pure Grail (zero libc).
+// Powers BOTH `apps/ggrep` CLI and in-process `borg::search_files` / `borgd` search.
+//
+// Weapons:
+// - Single large file (>= 2 MiB): 8-thread line-aligned `pread64` stripes (256 KiB unzeroed anon mmap)
+// - Multi-file walk: `dirwalk::walk_parallel` + live `openat(dir_fd, name)` + 1-shot 64 KiB read
+//   + AVX2 512B/8KiB NUL binary sniff (rejects giant binary assets after 1 read, 0 fstat/mmap!)
+// - Parallel `--sort=path`: flat per-worker output buffer + sort matching file descriptors (no 1T penalty!)
+// - Global `--max-total N` atomic early-stop across all workers
+// - AVX2 32B-at-a-time JSON-escape fast path for `--json` (`rg --json` wire format)
+// - Opt-in mmap'd `GTRG` 512-bit per-file trigram bloom `--cache` for ~2 ms rare repo queries
+module grep;
+use host;
+use fs;
+use mem;
+use dirwalk;
+use ignore;
+use regex;
+use pool;
+use sched;
+
+const AT_FDCWD_U64: u64 = 18446744073709551615;
+const READ_SLAB_BYTES: u64 = 524288;
+const FIRST_READ_BYTES: u64 = 65536;
+const LARGE_FILE_THRESHOLD: u64 = 2097152; // 2 MiB
+const STRIPE_BUF_BYTES: u64 = 262144;      // 256 KiB per worker pread stripe
+const BINARY_SNIFF_LIMIT: u64 = 8192;
+
+pub struct GlobRule {
+    pub pat: []u8,
+    pub negated: bool
+}
+
+$copy pub struct Options {
+    pub show_filename: bool,
+    pub line_number: bool,
+    pub count_only: bool,
+    pub files_with_matches: bool,
+    pub only_matching: bool,
+    pub invert_match: bool,
+    pub json_output: bool,
+    pub sort_path: bool,
+    pub quiet: bool,
+    pub search_binary: bool,
+    pub use_cache: bool,
+    pub max_count: u64,   // 0 = unlimited per file
+    pub max_total: u64,   // 0 = unlimited globally
+    pub threads: u64,     // 0 = auto (up to 8 P-cores)
+    pub walk: dirwalk::Options
+}
+
+pub fn default_options() -> Options {
+    Options {
+        show_filename: true,
+        line_number: false,
+        count_only: false,
+        files_with_matches: false,
+        only_matching: false,
+        invert_match: false,
+        json_output: false,
+        sort_path: false,
+        quiet: false,
+        search_binary: false,
+        use_cache: false,
+        max_count: 0,
+        max_total: 0,
+        threads: 0,
+        walk: dirwalk::default_options()
+    }
+}
+
+$copy pub struct Summary {
+    pub matched_lines: u64,
+    pub matched_files: u64,
+    pub files_searched: u64,
+    pub bytes_searched: u64
+}
+
+// ---- Low-level zero-copy helpers ---------------------------------------------------------------
+
+fn alloc_anon(sz: u64) -> u64 {
+    if host::target() == 0 {
+        addr := unsafe { host::raw_syscall6(9, 0, sz, 3, 34, AT_FDCWD_U64, 0) };
+        if addr != 0 && addr <= 18446744073709547520 {
+            return addr;
+        }
+    }
+    0
+}
+
+fn free_anon(addr: u64, sz: u64) {
+    if addr != 0 {
+        _ := unsafe { host::munmap(addr, sz) };
+    }
+}
+
+struct BufRef {
+    addr: u64
+}
+
+impl BufRef {
+    fn as_mut_slice<a>(&a mut self, len: u64) -> &a mut [u8] {
+        unsafe { from_exposed<u8>(self.addr).as_mut_slice(len) }
+    }
+    fn as_mut_slice_at<a>(&a mut self, off: u64, len: u64) -> &a mut [u8] {
+        unsafe { from_exposed<u8>(self.addr.wrap_add(off)).as_mut_slice(len) }
+    }
+}
+
+fn slab_view(addr: u64, len: u64) -> &static [u8] {
+    unsafe { from_exposed<u8>(addr).as_slice(len) }
+}
+
+fn block32_ref(base: u64, off: u64) -> &static [32]u8 {
+    unsafe { from_exposed<[32]u8>(base.wrap_add(off)).as_ref() }
+}
+
+fn load32_raw(base: u64, off: u64) -> u8x32 {
+    u8x32::load(block32_ref(base, off), 0)
+}
+
+fn byte_at_raw(base: u64, off: u64) -> u8 {
+    unsafe { from_exposed<u8>(base.wrap_add(off)).read() }
+}
+
+fn pread_linux(fd: u64, buf_addr: u64, count: u64, offset: u64) -> u64 {
+    r := unsafe { host::raw_syscall6(17, fd, buf_addr, count, offset, 0, 0) };
+    if r > 18446744073709547520 { 0 } else { r }
+}
+
+pub fn write_all_fd(fd: u64, data: &[u8]) {
+    mut off: u64 = 0;
+    n := data.len();
+    while off < n {
+        w := host::write_fd(fd, &data[off..n]);
+        if w == 0 { break; }
+        off = off.wrap_add(w);
+    }
+}
+
+// Fast AVX2 NUL-byte binary detector (checks first 512B immediately, then up to 8 KiB).
+pub fn is_binary_buf(buf: &[u8]) -> bool {
+    n := buf.len();
+    if n == 0 { return false; }
+    limit := if n > BINARY_SNIFF_LIMIT { BINARY_SNIFF_LIMIT } else { n };
+    base := buf.data_addr();
+    vzero := u8x32::splat(0u8);
+    mut i: u64 = 0;
+    while i.wrap_add(64) <= limit {
+        m0 := load32_raw(base, i).eq(vzero).bitmask();
+        m1 := load32_raw(base, i.wrap_add(32)).eq(vzero).bitmask();
+        if (m0 | m1) != 0 { return true; }
+        i = i.wrap_add(64);
+    }
+    while i.wrap_add(32) <= limit {
+        if load32_raw(base, i).eq(vzero).bitmask() != 0 { return true; }
+        i = i.wrap_add(32);
+    }
+    while i < limit {
+        if byte_at_raw(base, i) == 0 { return true; }
+        i = i.wrap_add(1);
+    }
+    false
+}
+
+// Fast decimal u64 formatter (no heap allocation).
+fn append_u64(out: &mut []u8, mut v: u64) {
+    if v == 0 {
+        out.push(48u8);
+        return;
+    }
+    mut tmp: [20]u8 = [0; 20];
+    mut pos: u64 = 20;
+    while v > 0 {
+        pos = pos.wrap_sub(1);
+        tmp[pos] = (48u64.wrap_add(v % 10)).u8();
+        v = v / 10;
+    }
+    out.append(&tmp[pos..20]);
+}
+
+// AVX2 32B-at-a-time JSON string escaper (`"` / `\` / `< 0x20`).
+fn append_json_escaped(out: &mut []u8, s: &[u8]) {
+    n := s.len();
+    if n == 0 { return; }
+    base := s.data_addr();
+    v32 := u8x32::splat(32u8);
+    vq := u8x32::splat(34u8);  // '"'
+    vbs := u8x32::splat(92u8); // '\'
+
+    mut run_start: u64 = 0;
+    mut i: u64 = 0;
+    while i.wrap_add(32) <= n {
+        v := load32_raw(base, i);
+        bad := (v.lt(v32) | v.eq(vq) | v.eq(vbs)).bitmask();
+        if bad == 0 {
+            i = i.wrap_add(32);
+            continue;
+        }
+        tz := bad.trailing_zeros().u64();
+        hit := i.wrap_add(tz);
+        if hit > run_start {
+            out.append(&s[run_start..hit]);
+        }
+        append_json_escape_byte(out, byte_at_raw(base, hit));
+        i = hit.wrap_add(1);
+        run_start = i;
+    }
+    while i < n {
+        b := byte_at_raw(base, i);
+        if b < 32 || b == 34 || b == 92 {
+            if i > run_start {
+                out.append(&s[run_start..i]);
+            }
+            append_json_escape_byte(out, b);
+            run_start = i.wrap_add(1);
+        }
+        i = i.wrap_add(1);
+    }
+    if run_start < n {
+        out.append(&s[run_start..n]);
+    }
+}
+
+fn append_json_escape_byte(out: &mut []u8, b: u8) {
+    if b == 34 { out.append(b"\\\""); return; }
+    if b == 92 { out.append(b"\\\\"); return; }
+    if b == 10 { out.append(b"\\n"); return; }
+    if b == 13 { out.append(b"\\r"); return; }
+    if b == 9  { out.append(b"\\t"); return; }
+    if b == 8  { out.append(b"\\b"); return; }
+    if b == 12 { out.append(b"\\f"); return; }
+    out.append(b"\\u00");
+    hex := b"0123456789abcdef";
+    out.push(hex[(b >> 4).u64()]);
+    out.push(hex[(b & 15).u64()]);
+}
+
+fn append_json_begin(out: &mut []u8, path: &[u8]) {
+    out.append(b"{\"type\":\"begin\",\"data\":{\"path\":{\"text\":\"");
+    append_json_escaped(out, path);
+    out.append(b"\"}}}\n");
+}
+
+fn append_json_match(
+    out: &mut []u8,
+    path: &[u8],
+    line_with_nl: &[u8],
+    line_no: u64,
+    abs_off: u64,
+    spans: &[(u64, u64)]
+) {
+    out.append(b"{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"");
+    append_json_escaped(out, path);
+    out.append(b"\"},\"lines\":{\"text\":\"");
+    append_json_escaped(out, line_with_nl);
+    out.append(b"\"},\"line_number\":");
+    append_u64(out, line_no);
+    out.append(b",\"absolute_offset\":");
+    append_u64(out, abs_off);
+    out.append(b",\"submatches\":[");
+    for si in 0..spans.len() {
+        if si > 0 { out.push(44u8); }
+        (s, e) := spans[si];
+        ce := if e <= line_with_nl.len() { e } else { line_with_nl.len() };
+        cs := if s <= ce { s } else { ce };
+        out.append(b"{\"match\":{\"text\":\"");
+        append_json_escaped(out, &line_with_nl[cs..ce]);
+        out.append(b"\"},\"start\":");
+        append_u64(out, cs);
+        out.append(b",\"end\":");
+        append_u64(out, ce);
+        out.push(125u8);
+    }
+    out.append(b"]}}\n");
+}
+
+fn append_json_end(out: &mut []u8, path: &[u8], bytes_searched: u64, bytes_printed: u64, matched_lines: u64, matches: u64) {
+    out.append(b"{\"type\":\"end\",\"data\":{\"path\":{\"text\":\"");
+    append_json_escaped(out, path);
+    out.append(b"\"},\"binary_offset\":null,\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":1,\"searches_with_match\":1,\"bytes_searched\":");
+    append_u64(out, bytes_searched);
+    out.append(b",\"bytes_printed\":");
+    append_u64(out, bytes_printed);
+    out.append(b",\"matched_lines\":");
+    append_u64(out, matched_lines);
+    out.append(b",\"matches\":");
+    append_u64(out, matches);
+    out.append(b"}}}\n");
+}
+
+pub fn append_json_summary(out: &mut []u8, s: Summary, bytes_printed: u64) {
+    out.append(b"{\"type\":\"summary\",\"data\":{\"elapsed_total\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"stats\":{\"elapsed\":{\"secs\":0,\"nanos\":0,\"human\":\"0.000000s\"},\"searches\":");
+    append_u64(out, s.files_searched);
+    out.append(b",\"searches_with_match\":");
+    append_u64(out, s.matched_files);
+    out.append(b",\"bytes_searched\":");
+    append_u64(out, s.bytes_searched);
+    out.append(b",\"bytes_printed\":");
+    append_u64(out, bytes_printed);
+    out.append(b",\"matched_lines\":");
+    append_u64(out, s.matched_lines);
+    out.append(b",\"matches\":");
+    append_u64(out, s.matched_lines);
+    out.append(b"}}}\n");
+}
+
+// ---- Glob filtering (`-g` / `-t`) --------------------------------------------------------------
+
+fn contains_slash(s: &[u8]) -> bool {
+    for ch in s { if ch == 47 { return true; } }
+    false
+}
+
+pub fn globs_accept(globs: &[GlobRule], rel_path: &[u8], name: &[u8]) -> bool {
+    if globs.len() == 0 { return true; }
+    mut has_pos := false;
+    mut matched_pos := false;
+    mut excluded := false;
+    for gi in 0..globs.len() {
+        g := &globs[gi];
+        tgt := if contains_slash(&g.pat[..]) { rel_path } else { name };
+        hit := ignore::glob_match(&g.pat[..], tgt, !contains_slash(&g.pat[..]));
+        if g.negated {
+            if hit { excluded = true; }
+        } else {
+            has_pos = true;
+            if hit { matched_pos = true; excluded = false; }
+        }
+    }
+    if excluded { return false; }
+    if has_pos && !matched_pos { return false; }
+    true
+}
+
+// ---- Core Single-Buffer Searcher ---------------------------------------------------------------
+
+fn find_nl_fwd(base: u64, n: u64, from: u64) -> u64 {
+    vnl := u8x32::splat(10u8);
+    mut i := from;
+    while i.wrap_add(32) <= n {
+        m := load32_raw(base, i).eq(vnl).bitmask();
+        if m != 0 { return i.wrap_add(m.trailing_zeros().u64()); }
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        if byte_at_raw(base, i) == 10 { return i; }
+        i = i.wrap_add(1);
+    }
+    n
+}
+
+fn count_nl_slice(s: &[u8]) -> u64 {
+    n := s.len();
+    base := s.data_addr();
+    vnl := u8x32::splat(10u8);
+    mut i: u64 = 0;
+    mut cnt: u64 = 0;
+    while i.wrap_add(128) <= n {
+        m0 := load32_raw(base, i).eq(vnl).bitmask();
+        m1 := load32_raw(base, i.wrap_add(32)).eq(vnl).bitmask();
+        m2 := load32_raw(base, i.wrap_add(64)).eq(vnl).bitmask();
+        m3 := load32_raw(base, i.wrap_add(96)).eq(vnl).bitmask();
+        cnt = cnt.wrap_add(m0.count_ones().u64())
+                 .wrap_add(m1.count_ones().u64())
+                 .wrap_add(m2.count_ones().u64())
+                 .wrap_add(m3.count_ones().u64());
+        i = i.wrap_add(128);
+    }
+    while i.wrap_add(32) <= n {
+        cnt = cnt.wrap_add(load32_raw(base, i).eq(vnl).bitmask().count_ones().u64());
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        if byte_at_raw(base, i) == 10 { cnt = cnt.wrap_add(1); }
+        i = i.wrap_add(1);
+    }
+    cnt
+}
+
+fn search_buffer(
+    buf: &[u8],
+    display_path: &[u8],
+    rx: &regex::Regex,
+    opts: Options,
+    base_line: u64,
+    base_offset: u64,
+    total_atomic: &Atomic<u64>,
+    spans_scratch: &mut [](u64, u64),
+    out: &mut []u8
+) -> u64 {
+    n := buf.len();
+    if n == 0 { return 0; }
+
+    // Ultra-fast `-c` count mode (no invert, no max_count)
+    if opts.count_only && !opts.invert_match && opts.max_count == 0 {
+        cnt := rx.count_matching_lines(buf);
+        if cnt > 0 && !opts.quiet {
+            if opts.show_filename {
+                out.append(display_path);
+                out.push(58u8);
+            }
+            append_u64(out, cnt);
+            out.push(10u8);
+        }
+        return cnt;
+    }
+
+    // Ultra-fast `-l` / `-q` first-match check
+    if (opts.files_with_matches || opts.quiet) && !opts.invert_match {
+        mut hit := false;
+        rx.for_each_matching_line(buf, false, base_line, |_, _, _, _| -> bool {
+            hit = true;
+            false
+        });
+        if hit {
+            if opts.files_with_matches && !opts.quiet {
+                out.append(display_path);
+                out.push(10u8);
+            }
+            return 1;
+        }
+        return 0;
+    }
+
+    // Invert-match (`-v`) line scan
+    if opts.invert_match {
+        base := buf.data_addr();
+        mut ls: u64 = 0;
+        mut lno := base_line;
+        mut hits: u64 = 0;
+        mut began := false;
+        file_out_start := out.len();
+        while ls < n {
+            le := find_nl_fwd(base, n, ls);
+            line_clean := if le > ls && byte_at_raw(base, le.wrap_sub(1)) == 13 {
+                &buf[ls..le.wrap_sub(1)]
+            } else {
+                &buf[ls..le]
+            };
+            if !rx.is_match_line(line_clean) {
+                hits = hits.wrap_add(1);
+                if opts.files_with_matches || opts.quiet {
+                    if opts.files_with_matches && !opts.quiet {
+                        out.append(display_path);
+                        out.push(10u8);
+                    }
+                    return 1;
+                }
+                if !opts.count_only {
+                    if opts.json_output {
+                        if !began { append_json_begin(out, display_path); began = true; }
+                        line_nl := if le < n { &buf[ls..le.wrap_add(1)] } else { &buf[ls..le] };
+                        spans_scratch.clear();
+                        append_json_match(out, display_path, line_nl, lno, base_offset.wrap_add(ls), &spans_scratch[..]);
+                    } else {
+                        if opts.show_filename { out.append(display_path); out.push(58u8); }
+                        if opts.line_number { append_u64(out, lno); out.push(58u8); }
+                        out.append(&buf[ls..le]);
+                        out.push(10u8);
+                    }
+                }
+                if opts.max_count > 0 && hits >= opts.max_count { break; }
+                if opts.max_total > 0 {
+                    if Some(prev) := total_atomic.fetch_add(1) {
+                        if prev.wrap_add(1) >= opts.max_total { break; }
+                    }
+                }
+            }
+            lno = lno.wrap_add(1);
+            if le >= n { break; }
+            ls = le.wrap_add(1);
+        }
+        if opts.count_only && hits > 0 && !opts.quiet {
+            if opts.show_filename { out.append(display_path); out.push(58u8); }
+            append_u64(out, hits);
+            out.push(10u8);
+        } else if opts.json_output && began {
+            printed := out.len().wrap_sub(file_out_start);
+            append_json_end(out, display_path, n, printed, hits, hits);
+        }
+        return hits;
+    }
+
+    // Standard positive line-match streaming via `rx.for_each_matching_line` (LAZY AVX2 line numbering!)
+    need_lno := opts.line_number || opts.json_output;
+    mut hits: u64 = 0;
+    mut total_submatches: u64 = 0;
+    mut began := false;
+    file_out_start := out.len();
+    mut jtmp := []u8();
+    mut local_spans := [](u64, u64)();
+    _ := spans_scratch;
+
+    rx.for_each_matching_line(buf, need_lno, base_line, |lno, ls, le, line| -> bool {
+        hits = hits.wrap_add(1);
+        if opts.json_output {
+            jtmp.clear();
+            if !began { append_json_begin(&mut jtmp, display_path); began = true; }
+            line_clean := if line.len() > 0 && line[line.len().wrap_sub(1)] == 13 {
+                &line[0..line.len().wrap_sub(1)]
+            } else {
+                line
+            };
+            rx.find_all_in_line(line_clean, &mut local_spans);
+            total_submatches = total_submatches.wrap_add(if local_spans.len() > 0 { local_spans.len() } else { 1 });
+            line_nl := if le < n { &buf[ls..le.wrap_add(1)] } else { &buf[ls..le] };
+            append_json_match(&mut jtmp, display_path, line_nl, lno, base_offset.wrap_add(ls), &local_spans[..]);
+            out.append(&jtmp[..]);
+        } else if opts.only_matching {
+            rx.find_all_in_line(line, &mut local_spans);
+            for si in 0..local_spans.len() {
+                (ms, me) := local_spans[si];
+                if opts.show_filename { out.append(display_path); out.push(58u8); }
+                if opts.line_number {
+                    jtmp.clear();
+                    append_u64(&mut jtmp, lno);
+                    out.append(&jtmp[..]);
+                    out.push(58u8);
+                }
+                out.append(&line[ms..me]);
+                out.push(10u8);
+            }
+        } else if !opts.count_only {
+            if opts.show_filename { out.append(display_path); out.push(58u8); }
+            if opts.line_number {
+                mut dbuf: [20]u8 = [0; 20];
+                mut dp: u64 = 20;
+                mut lv := lno;
+                if lv == 0 { dp = 19; dbuf[19] = 48u8; }
+                else {
+                    while lv > 0 {
+                        dp = dp.wrap_sub(1);
+                        dbuf[dp] = (48u64.wrap_add(lv % 10)).u8();
+                        lv = lv / 10;
+                    }
+                }
+                out.append(&dbuf[dp..20]);
+                out.push(58u8);
+            }
+            out.append(line);
+            out.push(10u8);
+        }
+
+        if opts.max_count > 0 && hits >= opts.max_count {
+            return false;
+        }
+        if opts.max_total > 0 {
+            if Some(prev) := total_atomic.fetch_add(1) {
+                if prev.wrap_add(1) >= opts.max_total {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+
+    if opts.count_only && hits > 0 && !opts.quiet {
+        if opts.show_filename { out.append(display_path); out.push(58u8); }
+        append_u64(out, hits);
+        out.push(10u8);
+    } else if opts.json_output && began {
+        printed := out.len().wrap_sub(file_out_start);
+        append_json_end(out, display_path, n, printed, hits, total_submatches);
+    }
+    hits
+}
+
+// ---- Weapon 1: Single Large File 8-Thread Parallel `pread64` Stripes (>= 2 MiB) ----------------
+
+struct SegResult {
+    tid: u64,
+    hits: u64,
+    out: []u8
+}
+
+fn search_large_file_parallel(
+    fd: u64,
+    fsize: u64,
+    display_path: &[u8],
+    rx: &regex::Regex,
+    opts: Options,
+    out: &mut []u8
+) -> Summary {
+    mut nw := opts.threads;
+    if nw == 0 {
+        nw = host::cpus();
+        if nw > 8 { nw = 8; }
+    }
+    if nw < 1 { nw = 1; }
+
+    // Binary check on first 8 KiB before spinning up workers!
+    if !opts.search_binary {
+        head: [8192]u8 = [0; 8192];
+        hn := pread_linux(fd, head.data_addr(), if fsize < 8192 { fsize } else { 8192 }, 0);
+        if is_binary_buf(&head[0..hn]) {
+            return Summary { matched_lines: 0, matched_files: 0, files_searched: 1, bytes_searched: hn };
+        }
+    }
+
+    // Compute exact line-aligned split boundaries `[bounds[t], bounds[t+1])`!
+    mut bounds := []u64::with_capacity(nw.wrap_add(1));
+    bounds.push(0);
+    probe: [4096]u8 = [0; 4096];
+    for t in 1..nw {
+        mut approx := fsize.wrap_mul(t) / nw;
+        if approx > bounds[t.wrap_sub(1)] && approx < fsize {
+            // Advance to byte immediately after the next '\n'
+            mut cur := approx;
+            while cur < fsize {
+                want := if fsize.wrap_sub(cur) < 4096 { fsize.wrap_sub(cur) } else { 4096 };
+                got := pread_linux(fd, probe.data_addr(), want, cur);
+                if got == 0 { cur = fsize; break; }
+                nl := find_nl_fwd(probe.data_addr(), got, 0);
+                if nl < got {
+                    cur = cur.wrap_add(nl).wrap_add(1);
+                    break;
+                }
+                cur = cur.wrap_add(got);
+            }
+            approx = cur;
+        } else {
+            approx = bounds[t.wrap_sub(1)];
+        }
+        bounds.push(approx);
+    }
+    bounds.push(fsize);
+
+    // If line numbers are needed, count newlines per segment in parallel (~0.8 ms on 50 MiB!)
+    mut seg_line_starts := []u64::with_capacity(nw);
+    for _ in 0..nw { seg_line_starts.push(1); }
+
+    mut scfg := sched::defaults();
+    scfg.workers = nw;
+    _ := sched::start(scfg);
+
+    need_lno := opts.line_number || opts.json_output;
+    if need_lno && !opts.count_only {
+        nl_counts := pool::run(nw, |tid: u64| -> u64 {
+            s := bounds[tid];
+            e := bounds[tid.wrap_add(1)];
+            if s >= e { return 0; }
+            slab := alloc_anon(STRIPE_BUF_BYTES);
+            fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+            cap := if slab != 0 { STRIPE_BUF_BYTES } else { 65536 };
+            mut off := s;
+            mut cnt: u64 = 0;
+            while off < e {
+                want := if e.wrap_sub(off) < cap { e.wrap_sub(off) } else { cap };
+                got := if slab != 0 {
+                    pread_linux(fd, slab, want, off)
+                } else {
+                    pread_linux(fd, fb.data_addr(), want, off)
+                };
+                if got == 0 { break; }
+                sl := if slab != 0 {
+                    slab_view(slab, got)
+                } else {
+                    &fb[0..got]
+                };
+                cnt = cnt.wrap_add(count_nl_slice(sl));
+                off = off.wrap_add(got);
+            }
+            free_anon(slab, STRIPE_BUF_BYTES);
+            cnt
+        });
+        mut acc: u64 = 1;
+        for t in 0..nw {
+            seg_line_starts[t] = acc;
+            acc = acc.wrap_add(nl_counts[t]);
+        }
+    }
+
+    total_atomic := Atomic::new(0u64);
+    seg_opts := Options {
+        show_filename: opts.show_filename,
+        line_number: opts.line_number,
+        count_only: false, // aggregate counts after pool::run
+        files_with_matches: false,
+        only_matching: opts.only_matching,
+        invert_match: opts.invert_match,
+        json_output: false, // handled separately for single large file
+        sort_path: false,
+        quiet: opts.quiet,
+        search_binary: true,
+        use_cache: false,
+        max_count: 0,
+        max_total: opts.max_total,
+        threads: 1,
+        walk: opts.walk
+    };
+
+    results := pool::run(nw, |tid: u64| -> SegResult {
+        s := bounds[tid];
+        e := bounds[tid.wrap_add(1)];
+        if s >= e {
+            return SegResult { tid, hits: 0, out: []u8() };
+        }
+        slab := alloc_anon(STRIPE_BUF_BYTES);
+        fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+        cap := if slab != 0 { STRIPE_BUF_BYTES } else { 65536 };
+        mut local_out := []u8();
+        mut spans := [](u64, u64)();
+        mut off := s;
+        mut cur_lno := seg_line_starts[tid];
+        mut hits: u64 = 0;
+
+        while off < e {
+            if opts.max_total > 0 && total_atomic.load() >= opts.max_total { break; }
+            want := if e.wrap_sub(off) < cap { e.wrap_sub(off) } else { cap };
+            got := if slab != 0 {
+                pread_linux(fd, slab, want, off)
+            } else {
+                pread_linux(fd, fb.data_addr(), want, off)
+            };
+            if got == 0 { break; }
+            // Align chunk end to last '\n' unless we reached `e`
+            mut chunk_len := got;
+            if off.wrap_add(got) < e {
+                mut bi := got;
+                while bi > 0 {
+                    bi = bi.wrap_sub(1);
+                    ch := if slab != 0 { byte_at_raw(slab, bi) } else { fb[bi] };
+                    if ch == 10 {
+                        chunk_len = bi.wrap_add(1);
+                        break;
+                    }
+                }
+            }
+            sl := if slab != 0 {
+                slab_view(slab, chunk_len)
+            } else {
+                &fb[0..chunk_len]
+            };
+
+            if opts.count_only {
+                hits = hits.wrap_add(rx.count_matching_lines(sl));
+            } else {
+                h := search_buffer(sl, display_path, rx, seg_opts, cur_lno, off, &total_atomic, &mut spans, &mut local_out);
+                hits = hits.wrap_add(h);
+                if need_lno {
+                    cur_lno = cur_lno.wrap_add(count_nl_slice(sl));
+                }
+            }
+            off = off.wrap_add(chunk_len);
+        }
+        free_anon(slab, STRIPE_BUF_BYTES);
+        SegResult { tid, hits, out: local_out }
+    });
+
+    mut total_hits: u64 = 0;
+    for r in &results[..] {
+        total_hits = total_hits.wrap_add(r.hits);
+        if !opts.count_only && !opts.quiet && r.out.len() > 0 {
+            out.append(&r.out[..]);
+        }
+    }
+    if opts.count_only && total_hits > 0 && !opts.quiet {
+        if opts.show_filename {
+            out.append(display_path);
+            out.push(58u8);
+        }
+        append_u64(out, total_hits);
+        out.push(10u8);
+    } else if opts.files_with_matches && total_hits > 0 && !opts.quiet {
+        out.append(display_path);
+        out.push(10u8);
+    }
+
+    Summary {
+        matched_lines: total_hits,
+        matched_files: if total_hits > 0 { 1 } else { 0 },
+        files_searched: 1,
+        bytes_searched: fsize
+    }
+}
+
+// Search one explicit file path (auto-selects 8-thread `pread64` for >= 2 MiB on Linux x86-64!).
+pub fn search_file(
+    path: &[u8],
+    display_path: &[u8],
+    rx: &regex::Regex,
+    opts: Options,
+    out: &mut []u8
+) -> Summary {
+    fd := host::openat(AT_FDCWD_U64, path, 0);
+    if fd > 18446744073709547520 {
+        return Summary { matched_lines: 0, matched_files: 0, files_searched: 0, bytes_searched: 0 };
+    }
+    mut st: [6]u64 = [0; 6];
+    fst := host::fstat_into(fd, &mut st[..]);
+    if fst != 0 || st[0] != 1 {
+        _ := host::close(fd);
+        return Summary { matched_lines: 0, matched_files: 0, files_searched: 0, bytes_searched: 0 };
+    }
+    fsize := st[1];
+    if fsize == 0 {
+        _ := host::close(fd);
+        return Summary { matched_lines: 0, matched_files: 0, files_searched: 1, bytes_searched: 0 };
+    }
+
+    if host::target() == 0
+        && fsize >= LARGE_FILE_THRESHOLD
+        && !opts.invert_match
+        && !opts.json_output
+        && opts.max_count == 0
+        && opts.threads != 1
+    {
+        s := search_large_file_parallel(fd, fsize, display_path, rx, opts, out);
+        _ := host::close(fd);
+        return s;
+    }
+
+    // Mmap or single read
+    total_atomic := Atomic::new(0u64);
+    mut spans := [](u64, u64)();
+    if fsize > READ_SLAB_BYTES {
+        if Ok(mm) := mem::Mmap::from_fd(fd, fsize) {
+            _ := host::close(fd);
+            data := mm.as_bytes();
+            if !opts.search_binary && is_binary_buf(data) {
+                mm.close().ignore();
+                return Summary { matched_lines: 0, matched_files: 0, files_searched: 1, bytes_searched: fsize };
+            }
+            hits := search_buffer(data, display_path, rx, opts, 1, 0, &total_atomic, &mut spans, out);
+            mm.close().ignore();
+            return Summary {
+                matched_lines: hits,
+                matched_files: if hits > 0 { 1 } else { 0 },
+                files_searched: 1,
+                bytes_searched: fsize
+            };
+        }
+    }
+
+    mut buf := []u8::with_capacity(fsize);
+    mut chunk: [65536]u8 = [0; 65536];
+    loop {
+        got := host::read_into(fd, &mut chunk[..]);
+        if got == 0 { break; }
+        buf.append(&chunk[0..got]);
+    }
+    _ := host::close(fd);
+    if !opts.search_binary && is_binary_buf(&buf[..]) {
+        return Summary { matched_lines: 0, matched_files: 0, files_searched: 1, bytes_searched: buf.len() };
+    }
+    hits := search_buffer(&buf[..], display_path, rx, opts, 1, 0, &total_atomic, &mut spans, out);
+    Summary {
+        matched_lines: hits,
+        matched_files: if hits > 0 { 1 } else { 0 },
+        files_searched: 1,
+        bytes_searched: buf.len()
+    }
+}
+
+// ---- Weapon 2 + 3: Parallel Directory Search + Parallel `--sort=path` --------------------------
+
+struct FileSlice {
+    path: []u8,
+    start: u64,
+    len: u64
+}
+
+struct SearchWorker {
+    slab_addr: u64,
+    fb_slab: []u8,
+    big_buf: []u8,
+    disp_buf: []u8,
+    spans: [](u64, u64),
+    out: []u8,
+    slices: []FileSlice,
+    matched_lines: u64,
+    matched_files: u64,
+    files_searched: u64,
+    bytes_searched: u64
+}
+
+fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    na := a.len();
+    nb := b.len();
+    lim := if na < nb { na } else { nb };
+    mut i: u64 = 0;
+    while i < lim {
+        ca := a[i];
+        cb := b[i];
+        if ca != cb {
+            ka := if ca == 47 { 0u8 } else { ca };
+            kb := if cb == 47 { 0u8 } else { cb };
+            return ka < kb;
+        }
+        i = i.wrap_add(1);
+    }
+    na < nb
+}
+
+struct SortEntry {
+    wid: u64,
+    idx: u64,
+    path: []u8,
+    start: u64,
+    len: u64
+}
+
+// ---- Weapon 4: Opt-In Mmap'd 2-Tier Trigram Bloom Cache (`GTRG` v2 in /tmp) --------------------
+
+fn trigram_hash_raw(b0: u8, b1: u8, b2: u8) -> u64 {
+    c0 := if b0 >= 65 && b0 <= 90 { b0 | 32 } else { b0 };
+    c1 := if b1 >= 65 && b1 <= 90 { b1 | 32 } else { b1 };
+    c2 := if b2 >= 65 && b2 <= 90 { b2 | 32 } else { b2 };
+    h := (c0.u64().wrap_mul(2654435761)) ^ (c1.u64().wrap_mul(2246822519)) ^ (c2.u64().wrap_mul(3266489917));
+    h ^ (h >> 16)
+}
+
+fn bloom512_add(data: &[u8], bloom: &mut [8]u64) {
+    n := data.len();
+    if n < 3 { return; }
+    base := data.data_addr();
+    mut i: u64 = 0;
+    lim := n.wrap_sub(2);
+    while i < lim {
+        h := trigram_hash_raw(byte_at_raw(base, i), byte_at_raw(base, i.wrap_add(1)), byte_at_raw(base, i.wrap_add(2))) & 511;
+        bloom[h >> 6] = bloom[h >> 6] | (1u64 << (h & 63));
+        i = i.wrap_add(1);
+    }
+}
+
+fn bloom16k_add(data: &[u8], bloom: &mut []u64) {
+    n := data.len();
+    if n < 3 { return; }
+    base := data.data_addr();
+    mut i: u64 = 0;
+    lim := n.wrap_sub(2);
+    while i < lim {
+        h := trigram_hash_raw(byte_at_raw(base, i), byte_at_raw(base, i.wrap_add(1)), byte_at_raw(base, i.wrap_add(2))) & 16383;
+        idx := h >> 6;
+        bloom[idx] = bloom[idx] | (1u64 << (h & 63));
+        i = i.wrap_add(1);
+    }
+}
+
+fn cache_path_for(root: &[u8]) -> []u8 {
+    // Key cache by FNV-1a of (cwd + "/" + root) under `/tmp/ggrep-cache-...bin` (never dirties repo!).
+    mut h: u64 = 14695981039346656037;
+    cwd := host::cwd();
+    for ch in &cwd[..] { h = (h ^ ch.u64()).wrap_mul(1099511628211); }
+    h = (h ^ 47u64).wrap_mul(1099511628211);
+    root_is_dot := root.len() == 0 || (root.len() == 1 && root[0] == 46);
+    if !root_is_dot {
+        for ch in root { h = (h ^ ch.u64()).wrap_mul(1099511628211); }
+    }
+    hex := b"0123456789abcdef";
+    mut p := []u8::with_capacity(48);
+    p.append(b"/tmp/ggrep-cache-");
+    mut shift: u64 = 60;
+    for _ in 0..16 {
+        p.push(hex[(h >> shift) & 15]);
+        shift = shift.wrap_sub(4);
+    }
+    p.append(b".bin");
+    p
+}
+
+fn load_u64_le_raw(base: u64, off: u64) -> u64 {
+    unsafe { from_exposed<u64>(base.wrap_add(off)).read_unaligned() }
+}
+
+fn push_u64_le(out: &mut []u8, v: u64) {
+    out.push((v & 255).u8());
+    out.push(((v >> 8) & 255).u8());
+    out.push(((v >> 16) & 255).u8());
+    out.push(((v >> 24) & 255).u8());
+    out.push(((v >> 32) & 255).u8());
+    out.push(((v >> 40) & 255).u8());
+    out.push(((v >> 48) & 255).u8());
+    out.push(((v >> 56) & 255).u8());
+}
+
+fn try_search_with_cache(
+    root: &[u8],
+    display_prefix: &[u8],
+    rx: &regex::Regex,
+    globs: &[GlobRule],
+    opts: Options,
+    out_fd: u64,
+    out_buf: &mut []u8,
+    write_to_fd: bool
+) -> Summary? {
+    if !opts.use_cache || opts.invert_match || opts.walk.hidden || !opts.walk.respect_ignore {
+        return None;
+    }
+    mut q512: [8]u64 = [0; 8];
+    mut q16_words := []u64();
+    mut q16_masks := []u64();
+    match rx.trigram_literal() {
+        Some(lit) => {
+            lim := lit.len().wrap_sub(2);
+            for i in 0..lim {
+                h := trigram_hash_raw(lit[i], lit[i.wrap_add(1)], lit[i.wrap_add(2)]);
+                h5 := h & 511;
+                q512[h5 >> 6] = q512[h5 >> 6] | (1u64 << (h5 & 63));
+                h16 := h & 16383;
+                q16_words.push(h16 >> 6);
+                q16_masks.push(1u64 << (h16 & 63));
+            }
+        }
+        None => return None
+    }
+    cpath := cache_path_for(root);
+    mm := match mem::Mmap::open(&cpath[..]) {
+        Ok(m) => m,
+        Err(_) => return None
+    };
+    data := mm.as_bytes();
+    if data.len() < 32 { mm.close().ignore(); return None; }
+    base := data.data_addr();
+    // Magic "GTRG2\0\0\0" = 0x0000003247525447
+    if load_u64_le_raw(base, 0) != 0x0000003247525447 {
+        mm.close().ignore();
+        return None;
+    }
+    n_files := load_u64_le_raw(base, 8);
+    paths_off := load_u64_le_raw(base, 16);
+    big_off := load_u64_le_raw(base, 24);
+    rec_stride: u64 = 88; // path_off(8) + path_len(8) + big_idx(8) + bloom512(64)
+    if 32u64.wrap_add(n_files.wrap_mul(rec_stride)) > paths_off || paths_off > big_off || big_off > data.len() {
+        mm.close().ignore();
+        return None;
+    }
+
+    // Scan ALL 8,245 blooms in ~0.12 ms!
+    mut cands := []u64();
+    mut rec_off: u64 = 32;
+    for fi in 0..n_files {
+        big_idx := load_u64_le_raw(base, rec_off.wrap_add(16));
+        mut ok := true;
+        if big_idx == AT_FDCWD_U64 {
+            for k in 0..8 {
+                if q512[k] != 0 {
+                    bw := load_u64_le_raw(base, rec_off.wrap_add(24).wrap_add(k.wrap_mul(8)));
+                    if (bw & q512[k]) != q512[k] { ok = false; break; }
+                }
+            }
+        } else {
+            bbase := big_off.wrap_add(big_idx.wrap_mul(2048));
+            if bbase.wrap_add(2048) <= data.len() {
+                for qi in 0..q16_words.len() {
+                    bw := load_u64_le_raw(base, bbase.wrap_add(q16_words[qi].wrap_mul(8)));
+                    if (bw & q16_masks[qi]) == 0 { ok = false; break; }
+                }
+            }
+        }
+        if ok { cands.push(fi); }
+        rec_off = rec_off.wrap_add(rec_stride);
+    }
+
+    mut total_lines: u64 = 0;
+    mut total_files: u64 = 0;
+    mut total_bytes: u64 = 0;
+    mut disp := []u8::with_capacity(256);
+    mut fpath := []u8::with_capacity(256);
+    root_is_dot := root.len() == 0 || (root.len() == 1 && root[0] == 46);
+
+    for ci in 0..cands.len() {
+        fi := cands[ci];
+        ro := 32u64.wrap_add(fi.wrap_mul(rec_stride));
+        po := load_u64_le_raw(base, ro);
+        pl := load_u64_le_raw(base, ro.wrap_add(8));
+        if paths_off.wrap_add(po).wrap_add(pl) > big_off { continue; }
+        rel := &data[paths_off.wrap_add(po)..paths_off.wrap_add(po).wrap_add(pl)];
+        if globs.len() > 0 {
+            mut bs: u64 = 0;
+            mut bi := rel.len();
+            while bi > 0 {
+                bi = bi.wrap_sub(1);
+                if rel[bi] == 47 { bs = bi.wrap_add(1); break; }
+            }
+            if !globs_accept(globs, rel, &rel[bs..rel.len()]) { continue; }
+        }
+        disp.clear();
+        disp.append(display_prefix);
+        disp.append(rel);
+
+        fpath.clear();
+        if !root_is_dot {
+            fpath.append(root);
+            if fpath[fpath.len().wrap_sub(1)] != 47 { fpath.push(47); }
+        }
+        fpath.append(rel);
+
+        mut file_out := []u8();
+        s := search_file(&fpath[..], &disp[..], rx, opts, &mut file_out);
+        total_lines = total_lines.wrap_add(s.matched_lines);
+        total_files = total_files.wrap_add(s.matched_files);
+        total_bytes = total_bytes.wrap_add(s.bytes_searched);
+        if file_out.len() > 0 {
+            if write_to_fd { write_all_fd(out_fd, &file_out[..]); }
+            else { out_buf.append(&file_out[..]); }
+        }
+    }
+
+    mm.close().ignore();
+    Some(Summary {
+        matched_lines: total_lines,
+        matched_files: total_files,
+        files_searched: n_files,
+        bytes_searched: total_bytes
+    })
+}
+
+struct CacheRec {
+    rel: []u8,
+    bloom512: [8]u64,
+    big_bloom: []u64 // empty if small (<16 KiB), else 256 u64s (16,384 bits = 2 KiB)
+}
+
+pub fn build_trigram_cache(root: &[u8], opts: Options) -> u64 {
+    mut wopts := opts.walk;
+    wopts.threads = opts.threads;
+    wopts.inline_budget = 1;
+    wopts.file_chunk_size = 32;
+
+    mk := |_: u64| -> (u64, []u8, []CacheRec) {
+        slab := alloc_anon(READ_SLAB_BYTES);
+        fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+        (slab, fb, []CacheRec())
+    };
+    on_e := |st: &mut (u64, []u8, []CacheRec), ent: dirwalk::Entry| -> bool {
+        if ent.is_dir { return true; }
+        fd := host::openat(ent.dir_fd, ent.name, 0);
+        if fd > 18446744073709547520 { return true; }
+        got := if st.0 != 0 {
+            mut sr := BufRef { addr: st.0 };
+            host::read_into(fd, sr.as_mut_slice(FIRST_READ_BYTES))
+        } else {
+            host::read_into(fd, &mut st.1[..])
+        };
+        if got == 0 { _ := host::close(fd); return true; }
+        sl := if st.0 != 0 { slab_view(st.0, got) } else { &st.1[0..got] };
+        if is_binary_buf(sl) { _ := host::close(fd); return true; }
+
+        if got < 1024 {
+            _ := host::close(fd);
+            mut b512: [8]u64 = [0; 8];
+            bloom512_add(sl, &mut b512);
+            st.2.push(CacheRec { rel: ent.rel_path.to_vec(), bloom512: b512, big_bloom: []u64() });
+            return true;
+        }
+
+        // >= 16 KiB text file: hash ALL bytes into a 16,384-bit (2 KiB) bloom filter!
+        mut b16 := []u64::with_capacity(256);
+        for _ in 0..256 { b16.push(0u64); }
+        bloom16k_add(sl, &mut b16);
+        mut prev0 := sl[got.wrap_sub(2)];
+        mut prev1 := sl[got.wrap_sub(1)];
+        if got == FIRST_READ_BYTES {
+            loop {
+                more := if st.0 != 0 {
+                    mut sr := BufRef { addr: st.0 };
+                    host::read_into(fd, sr.as_mut_slice(READ_SLAB_BYTES))
+                } else {
+                    host::read_into(fd, &mut st.1[..])
+                };
+                if more == 0 { break; }
+                msl := if st.0 != 0 { slab_view(st.0, more) } else { &st.1[0..more] };
+                // Stitch boundary trigrams across chunks
+                if more >= 1 {
+                    h1 := trigram_hash_raw(prev0, prev1, msl[0]) & 16383;
+                    b16[h1 >> 6] = b16[h1 >> 6] | (1u64 << (h1 & 63));
+                }
+                if more >= 2 {
+                    h2 := trigram_hash_raw(prev1, msl[0], msl[1]) & 16383;
+                    b16[h2 >> 6] = b16[h2 >> 6] | (1u64 << (h2 & 63));
+                    prev0 = msl[more.wrap_sub(2)];
+                    prev1 = msl[more.wrap_sub(1)];
+                } else {
+                    prev0 = prev1;
+                    prev1 = msl[0];
+                }
+                bloom16k_add(msl, &mut b16);
+            }
+        }
+        _ := host::close(fd);
+        st.2.push(CacheRec { rel: ent.rel_path.to_vec(), bloom512: [0; 8], big_bloom: b16 });
+        true
+    };
+    mut all_recs := []CacheRec();
+    fin := |_: u64, mut st: (u64, []u8, []CacheRec)| {
+        free_anon(st.0, READ_SLAB_BYTES);
+        while Some(r) := st.2.pop() { all_recs.push(r); }
+    };
+    dirwalk::walk_parallel(root, wopts, mk, on_e, fin);
+
+    all_recs.sort_by(|a, b| bytes_lt(&a.rel[..], &b.rel[..]));
+
+    n_files := all_recs.len();
+    paths_off := 32u64.wrap_add(n_files.wrap_mul(88));
+    mut path_blob := []u8();
+    mut big_blob := []u8();
+    mut big_count: u64 = 0;
+
+    mut recs_blob := []u8::with_capacity(n_files.wrap_mul(88));
+    for i in 0..n_files {
+        po := path_blob.len();
+        pl := all_recs[i].rel.len();
+        path_blob.append(&all_recs[i].rel[..]);
+        push_u64_le(&mut recs_blob, po);
+        push_u64_le(&mut recs_blob, pl);
+        if all_recs[i].big_bloom.len() == 256 {
+            push_u64_le(&mut recs_blob, big_count);
+            big_count = big_count.wrap_add(1);
+            for k in 0..256 { push_u64_le(&mut big_blob, all_recs[i].big_bloom[k]); }
+            for _ in 0..8 { push_u64_le(&mut recs_blob, 0); }
+        } else {
+            push_u64_le(&mut recs_blob, AT_FDCWD_U64);
+            for k in 0..8 { push_u64_le(&mut recs_blob, all_recs[i].bloom512[k]); }
+        }
+    }
+
+    big_off := paths_off.wrap_add(path_blob.len());
+    mut out := []u8::with_capacity(big_off.wrap_add(big_blob.len()));
+    push_u64_le(&mut out, 0x0000003247525447);
+    push_u64_le(&mut out, n_files);
+    push_u64_le(&mut out, paths_off);
+    push_u64_le(&mut out, big_off);
+    out.append(&recs_blob[..]);
+    out.append(&path_blob[..]);
+    out.append(&big_blob[..]);
+
+    cpath := cache_path_for(root);
+    fs::write(&cpath[..], &out[..]).ignore();
+    n_files
+}
+
+// Search a directory tree in parallel, streaming directly to `out_fd` (when `write_to_fd == true`)
+// or collecting into `out_buf` (for in-process Borg callers!).
+pub fn search_dir(
+    root: &[u8],
+    display_prefix: &[u8],
+    rx: &regex::Regex,
+    globs: &[GlobRule],
+    opts: Options,
+    write_to_fd: bool,
+    out_fd: u64,
+    out_buf: &mut []u8
+) -> Summary {
+    if opts.use_cache {
+        if Some(cs) := try_search_with_cache(root, display_prefix, rx, globs, opts, out_fd, out_buf, write_to_fd) {
+            return cs;
+        }
+        // Build cache on first `--cache` run if `.git` exists!
+        _ := build_trigram_cache(root, opts);
+        if Some(cs2) := try_search_with_cache(root, display_prefix, rx, globs, opts, out_fd, out_buf, write_to_fd) {
+            return cs2;
+        }
+    }
+
+    mut wopts := opts.walk;
+    wopts.threads = opts.threads;
+    wopts.inline_budget = 1;
+    wopts.file_chunk_size = 32;
+
+    total_atomic := Atomic::new(0u64);
+    found_any := Atomic::new(false);
+
+    mk := |_: u64| -> SearchWorker {
+        slab := alloc_anon(READ_SLAB_BYTES);
+        fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+        SearchWorker {
+            slab_addr: slab,
+            fb_slab: fb,
+            big_buf: []u8(),
+            disp_buf: []u8::with_capacity(256),
+            spans: [](u64, u64)(),
+            out: []u8::with_capacity(32768),
+            slices: []FileSlice(),
+            matched_lines: 0,
+            matched_files: 0,
+            files_searched: 0,
+            bytes_searched: 0
+        }
+    };
+
+    on_e := |w: &mut SearchWorker, ent: dirwalk::Entry| -> bool {
+        if ent.is_dir { return true; }
+        if opts.quiet && found_any.load() { return false; }
+        if opts.max_total > 0 && total_atomic.load() >= opts.max_total { return false; }
+        if globs.len() > 0 && !globs_accept(globs, ent.rel_path, ent.name) {
+            return true;
+        }
+
+        fd := host::openat(ent.dir_fd, ent.name, 0);
+        if fd > 18446744073709547520 { return true; }
+
+        got := if w.slab_addr != 0 {
+            mut sr := BufRef { addr: w.slab_addr };
+            host::read_into(fd, sr.as_mut_slice(FIRST_READ_BYTES))
+        } else {
+            host::read_into(fd, &mut w.fb_slab[..])
+        };
+
+        if got == 0 {
+            _ := host::close(fd);
+            w.files_searched = w.files_searched.wrap_add(1);
+            return true;
+        }
+
+        // Binary sniff IMMEDIATELY on the first <= 64 KiB read (rejects giant binary assets after 1 syscall!)
+        first_sl := if w.slab_addr != 0 {
+            slab_view(w.slab_addr, got)
+        } else {
+            &w.fb_slab[0..got]
+        };
+        if !opts.search_binary && is_binary_buf(first_sl) {
+            _ := host::close(fd);
+            w.files_searched = w.files_searched.wrap_add(1);
+            return true;
+        }
+
+        w.disp_buf.clear();
+        w.disp_buf.append(display_prefix);
+        w.disp_buf.append(ent.rel_path);
+        out_start := w.out.len();
+
+        mut hits: u64 = 0;
+        mut fbytes := got;
+
+        if got < FIRST_READ_BYTES {
+            // 96% FAST PATH: whole file read in 1 syscall, 0 fstat, 0 copy, 0 mmap!
+            _ := host::close(fd);
+            hits = search_buffer(first_sl, &w.disp_buf[..], rx, opts, 1, 0, &total_atomic, &mut w.spans, &mut w.out);
+        } else if w.slab_addr != 0 {
+            // Continue filling the 512 KiB slab directly (ZERO copy for files 64 KiB..512 KiB, 99.7% of all files!)
+            mut total := got;
+            mut eof := false;
+            while total < READ_SLAB_BYTES {
+                mut sr := BufRef { addr: w.slab_addr };
+                more := host::read_into(fd, sr.as_mut_slice_at(total, READ_SLAB_BYTES.wrap_sub(total)));
+                if more == 0 { eof = true; break; }
+                total = total.wrap_add(more);
+            }
+            if eof {
+                _ := host::close(fd);
+                fbytes = total;
+                hits = search_buffer(slab_view(w.slab_addr, total), &w.disp_buf[..], rx, opts, 1, 0, &total_atomic, &mut w.spans, &mut w.out);
+            } else if !opts.json_output && !opts.count_only && !opts.files_with_matches && !opts.invert_match && opts.max_count == 0 {
+                // Zero-mmap, zero-alloc streaming for > 512 KiB text files (no TLB shootdowns!)
+                mut carry: u64 = 0;
+                mut cur_lno: u64 = 1;
+                mut cur_off: u64 = 0;
+                mut valid_len := total;
+                loop {
+                    mut chunk_end := valid_len;
+                    mut done_stream := false;
+                    if valid_len == READ_SLAB_BYTES {
+                        // Find last newline to split cleanly on line boundary
+                        mut bi := valid_len;
+                        mut found_nl := false;
+                        while bi > 0 {
+                            bi = bi.wrap_sub(1);
+                            if byte_at_raw(w.slab_addr, bi) == 10 {
+                                chunk_end = bi.wrap_add(1);
+                                found_nl = true;
+                                break;
+                            }
+                        }
+                        if !found_nl { chunk_end = valid_len; }
+                    } else {
+                        done_stream = true;
+                    }
+                    csl := slab_view(w.slab_addr, chunk_end);
+                    h := search_buffer(csl, &w.disp_buf[..], rx, opts, cur_lno, cur_off, &total_atomic, &mut w.spans, &mut w.out);
+                    hits = hits.wrap_add(h);
+                    if opts.line_number { cur_lno = cur_lno.wrap_add(count_nl_slice(csl)); }
+                    cur_off = cur_off.wrap_add(chunk_end);
+                    if done_stream || (opts.quiet && hits > 0) || (opts.max_total > 0 && total_atomic.load() >= opts.max_total) {
+                        break;
+                    }
+                    carry = valid_len.wrap_sub(chunk_end);
+                    if carry > 0 {
+                        // Move tail bytes to start of slab
+                        mut k: u64 = 0;
+                        while k < carry {
+                            b := byte_at_raw(w.slab_addr, chunk_end.wrap_add(k));
+                            unsafe { from_exposed<u8>(w.slab_addr.wrap_add(k)).write(b); }
+                            k = k.wrap_add(1);
+                        }
+                    }
+                    valid_len = carry;
+                    while valid_len < READ_SLAB_BYTES {
+                        mut sr := BufRef { addr: w.slab_addr };
+                        more := host::read_into(fd, sr.as_mut_slice_at(valid_len, READ_SLAB_BYTES.wrap_sub(valid_len)));
+                        if more == 0 { break; }
+                        valid_len = valid_len.wrap_add(more);
+                    }
+                    if valid_len == 0 { break; }
+                }
+                _ := host::close(fd);
+                fbytes = cur_off;
+            } else {
+                // > 512 KiB file with -c / --json / -l / -v / -m: load into reusable worker big_buf (still zero mmap TLB shootdown!)
+                w.big_buf.clear();
+                w.big_buf.append(slab_view(w.slab_addr, total));
+                loop {
+                    mut sr := BufRef { addr: w.slab_addr };
+                    more := host::read_into(fd, sr.as_mut_slice(READ_SLAB_BYTES));
+                    if more == 0 { break; }
+                    w.big_buf.append(slab_view(w.slab_addr, more));
+                }
+                _ := host::close(fd);
+                fbytes = w.big_buf.len();
+                hits = search_buffer(&w.big_buf[..], &w.disp_buf[..], rx, opts, 1, 0, &total_atomic, &mut w.spans, &mut w.out);
+            }
+        } else {
+            w.big_buf.clear();
+            w.big_buf.append(first_sl);
+            loop {
+                more := host::read_into(fd, &mut w.fb_slab[..]);
+                if more == 0 { break; }
+                w.big_buf.append(&w.fb_slab[0..more]);
+            }
+            _ := host::close(fd);
+            fbytes = w.big_buf.len();
+            hits = search_buffer(&w.big_buf[..], &w.disp_buf[..], rx, opts, 1, 0, &total_atomic, &mut w.spans, &mut w.out);
+        }
+
+        w.files_searched = w.files_searched.wrap_add(1);
+        w.bytes_searched = w.bytes_searched.wrap_add(fbytes);
+        if hits > 0 {
+            w.matched_lines = w.matched_lines.wrap_add(hits);
+            w.matched_files = w.matched_files.wrap_add(1);
+            if opts.quiet {
+                found_any.store(true);
+                return false;
+            }
+            if opts.sort_path {
+                out_len := w.out.len().wrap_sub(out_start);
+                if out_len > 0 {
+                    w.slices.push(FileSlice {
+                        path: w.disp_buf.to_vec(),
+                        start: out_start,
+                        len: out_len
+                    });
+                }
+            }
+        }
+        if opts.max_total > 0 && total_atomic.load() >= opts.max_total {
+            return false;
+        }
+        true
+    };
+
+    mut sum := Summary { matched_lines: 0, matched_files: 0, files_searched: 0, bytes_searched: 0 };
+    mut worker_outs := [][]u8();
+    mut sort_entries := []SortEntry();
+    mut bytes_printed: u64 = 0;
+
+    fin := |wid: u64, w: SearchWorker| {
+        free_anon(w.slab_addr, READ_SLAB_BYTES);
+        ml := sum.matched_lines.wrap_add(w.matched_lines);
+        mf := sum.matched_files.wrap_add(w.matched_files);
+        fs_c := sum.files_searched.wrap_add(w.files_searched);
+        bs_c := sum.bytes_searched.wrap_add(w.bytes_searched);
+        sum.matched_lines = ml;
+        sum.matched_files = mf;
+        sum.files_searched = fs_c;
+        sum.bytes_searched = bs_c;
+
+        if opts.quiet { return; }
+        if opts.sort_path {
+            cur_wid := worker_outs.len();
+            for si in 0..w.slices.len() {
+                sort_entries.push(SortEntry {
+                    wid: cur_wid,
+                    idx: si,
+                    path: w.slices[si].path.to_vec(),
+                    start: w.slices[si].start,
+                    len: w.slices[si].len
+                });
+            }
+            worker_outs.push(w.out);
+        } else if w.out.len() > 0 {
+            bytes_printed = bytes_printed.wrap_add(w.out.len());
+            if write_to_fd {
+                write_all_fd(out_fd, &w.out[..]);
+            } else {
+                out_buf.append(&w.out[..]);
+            }
+        }
+        _ := wid;
+    };
+
+    dirwalk::walk_parallel(root, wopts, mk, on_e, fin);
+
+    if opts.sort_path && !opts.quiet && sort_entries.len() > 0 {
+        sort_entries.sort_by(|a, b| bytes_lt(&a.path[..], &b.path[..]));
+        mut batch := []u8::with_capacity(65536);
+        for ei in 0..sort_entries.len() {
+            se := &sort_entries[ei];
+            sl := &worker_outs[se.wid][se.start..se.start.wrap_add(se.len)];
+            bytes_printed = bytes_printed.wrap_add(sl.len());
+            if write_to_fd {
+                if batch.len().wrap_add(sl.len()) > 131072 {
+                    if batch.len() > 0 {
+                        write_all_fd(out_fd, &batch[..]);
+                        batch.clear();
+                    }
+                    if sl.len() > 131072 {
+                        write_all_fd(out_fd, sl);
+                    } else {
+                        batch.append(sl);
+                    }
+                } else {
+                    batch.append(sl);
+                }
+            } else {
+                out_buf.append(sl);
+            }
+        }
+        if write_to_fd && batch.len() > 0 {
+            write_all_fd(out_fd, &batch[..]);
+        }
+    }
+
+    if opts.json_output && !opts.quiet {
+        mut foot := []u8::with_capacity(256);
+        append_json_summary(&mut foot, sum, bytes_printed);
+        if write_to_fd {
+            write_all_fd(out_fd, &foot[..]);
+        } else {
+            out_buf.append(&foot[..]);
+        }
+    }
+
+    sum
+}

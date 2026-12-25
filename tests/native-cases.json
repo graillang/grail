@@ -35103,5 +35103,30 @@
     ],
     "source": "module main;\nuse git_index;\nuse dirwalk;\n\nfn push_be32(out: &mut []u8, v: u64) {\n    out.push(((v >> 24) & 255).u8());\n    out.push(((v >> 16) & 255).u8());\n    out.push(((v >> 8) & 255).u8());\n    out.push((v & 255).u8());\n}\n\nfn push_entry_v2(out: &mut []u8, name: &[u8]) {\n    start := out.len();\n    for _ in 0..60 { out.push(0u8); }\n    n := name.len();\n    out.push(((n >> 8) & 15).u8());\n    out.push((n & 255).u8());\n    out.append(name);\n    out.push(0u8);\n    while ((out.len() - start) & 7) != 0 { out.push(0u8); }\n}\n\nfn main() -> u64 {\n    mut idx := []u8();\n    idx.append(b\"DIRC\");\n    push_be32(&mut idx, 2);\n    push_be32(&mut idx, 3);\n    push_entry_v2(&mut idx, b\".hidden\");\n    push_entry_v2(&mut idx, b\"a/foo.grl\");\n    push_entry_v2(&mut idx, b\"b/bar.grl\");\n\n    mut out := []u8();\n    n_vis := git_index::dump_index_bytes(&idx[..], b\"\", 10, false, &mut out);\n    assert(n_vis == Some(2u64));\n    assert(&out[..] == b\"a/foo.grl\\nb/bar.grl\\n\");\n\n    mut out_h := []u8();\n    n_all := git_index::dump_index_bytes(&idx[..], b\"\", 10, true, &mut out_h);\n    assert(n_all == Some(3u64));\n    assert(&out_h[..] == b\".hidden\\na/foo.grl\\nb/bar.grl\\n\");\n\n    opts := dirwalk::default_options();\n    assert(opts.respect_ignore && !opts.hidden);\n    println(\"ok\");\n    0\n}\n",
     "stdout": "ok\n"
+  },
+  {
+    "name": "m2-regex-engine",
+    "libs": [
+      "regex"
+    ],
+    "source": "module main;\nuse regex;\nfn main() -> u64 {\n    r1 := regex::Regex::compile(b\"ERROR\", regex::default_options()).expect(\"r1\");\n    assert(r1.is_match_line(b\"2026 ERROR boom\"));\n    assert(!r1.is_match_line(b\"2026 error boom\"));\n    assert(r1.count_matching_lines(b\"ok\\nERROR 1\\nok\\nERROR 2\\n\") == 2);\n\n    mut oi := regex::default_options();\n    oi.ignore_case = true;\n    r1i := regex::Regex::compile(b\"error\", oi).expect(\"r1i\");\n    assert(r1i.is_match_line(b\"2026 ERROR boom\"));\n\n    r2 := regex::Regex::compile(b\"svc-07|19|42|61\", regex::default_options()).expect(\"r2\");\n    assert(r2.count_matching_lines(b\"a svc-07\\nb 19\\nc 00\\nd 61\\n\") == 3);\n\n    r2p := regex::Regex::compile(b\"abcmesh|abgeo|abtex|abmat\", regex::default_options()).expect(\"r2p\");\n    assert(r2p.is_match_line(b\"load foo.abtex now\"));\n    assert(!r2p.is_match_line(b\"load foo.abxyz now\"));\n\n    r3 := regex::Regex::compile(b\"fn\\\\s+[a-z_]{6,}\\\\(\", regex::default_options()).expect(\"r3\");\n    assert(r3.is_match_line(b\"pub fn hello_world(x: u64) {\"));\n    assert(!r3.is_match_line(b\"pub fn short(x: u64) {\"));\n    assert(r3.find(b\"pub fn hello_world(x: u64) {\", 0) == Some((4u64, 19u64)));\n\n    r4 := regex::Regex::compile(b\"svc-(0[0-9]|1[0-5]).*ms=[89][0-9]{2}\", regex::default_options()).expect(\"r4\");\n    assert(r4.is_match_line(b\"2026 svc-07 ok ms=845 end\"));\n    assert(!r4.is_match_line(b\"2026 svc-16 ok ms=845 end\"));\n\n    mut ow := regex::default_options();\n    ow.word_boundary = true;\n    rw := regex::Regex::compile(b\"foo\", ow).expect(\"rw\");\n    assert(rw.is_match_line(b\"a foo b\"));\n    assert(!rw.is_match_line(b\"a foobar b\"));\n\n    // Linear-time ReDoS immunity check on (a+)+b\n    redos := regex::Regex::compile(b\"(a+)+b\", regex::default_options()).expect(\"redos\");\n    mut evil := []u8();\n    for _ in 0..40 { evil.push(97u8); }\n    assert(!redos.is_match_line(&evil[..]));\n\n    println(\"ok\");\n    0\n}\n",
+    "stdout": "ok\n"
+  },
+  {
+    "name": "m2-grep-engine",
+    "libs": [
+      "grep",
+      "regex",
+      "dirwalk",
+      "ignore",
+      "fs",
+      "mem",
+      "host",
+      "pool",
+      "sched",
+      "rc"
+    ],
+    "source": "module main;\nuse grep;\nuse regex;\nfn main() -> u64 {\n    assert(!grep::is_binary_buf(b\"hello world\\nline 2\\n\"));\n    assert(grep::is_binary_buf(b\"ELF\\x00\\x01\\x02\"));\n    mut globs := []grep::GlobRule();\n    globs.push(grep::GlobRule { pat: b\"*.grl\".to_vec(), negated: false });\n    globs.push(grep::GlobRule { pat: b\"skip_*\".to_vec(), negated: true });\n    assert(grep::globs_accept(&globs[..], b\"src/main.grl\", b\"main.grl\"));\n    assert(!grep::globs_accept(&globs[..], b\"src/skip_me.grl\", b\"skip_me.grl\"));\n    assert(!grep::globs_accept(&globs[..], b\"src/main.rs\", b\"main.rs\"));\n    rx := regex::Regex::compile(b\"alpha|beta\", regex::default_options()).expect(\"rx\");\n    assert(rx.count_matching_lines(b\"one\\nalpha\\ntwo\\nbeta\\n\") == 2);\n    println(\"ok\");\n    0\n}\n",
+    "stdout": "ok\n"
   }
 ]

@@ -1,5 +1,6 @@
 // Adaptive inline-then-parallel `openat` + `getdents64` directory walker with zero-lstat `d_type`,
-// immutable Arc-chained `.gitignore`/`.ignore` filtering, worker-local LIFO queues, and live `dir_fd` visitor.
+// immutable Arc-chained `.gitignore`/`.ignore` filtering, worker-local LIFO queues, automatic
+// work-stealable file-batch sharding for huge flat directories (e.g. 1,500-file dirs), and live `dir_fd` visitor.
 // Monomorphized over visitor closures so LLVM inlines filtering directly into the `getdents64` loop.
 module dirwalk;
 use host;
@@ -15,8 +16,10 @@ $copy pub struct Options {
     pub hidden: bool,
     pub respect_ignore: bool,
     pub follow_symlinks: bool,
-    pub max_depth: u64, // 0 = unlimited
-    pub threads: u64    // 0 = auto (up to 8 P-cores)
+    pub max_depth: u64,       // 0 = unlimited
+    pub threads: u64,         // 0 = auto (up to 8 P-cores)
+    pub inline_budget: u64,   // 0 = default (24 dirs for metadata walk); set 1 for heavy file-I/O visitors
+    pub file_chunk_size: u64  // 0 = process dir entries inline; >0 = shard large flat dirs into batches of N files
 }
 
 pub fn default_options() -> Options {
@@ -25,7 +28,9 @@ pub fn default_options() -> Options {
         respect_ignore: true,
         follow_symlinks: false,
         max_depth: 0,
-        threads: 0
+        threads: 0,
+        inline_budget: 0,
+        file_chunk_size: 0
     }
 }
 
@@ -38,20 +43,27 @@ pub struct Entry<a> {
     pub depth: u64
 }
 
-struct DirTask {
+struct FileItem {
+    name: []u8,
+    is_symlink: bool
+}
+
+struct WorkTask {
+    is_batch: bool,
     rel: []u8,
     depth: u64,
-    ig: ignore::IgnoreChain
+    ig: ignore::IgnoreChain,
+    files: []FileItem
 }
 
 struct SharedQueue {
-    tasks: []DirTask,
+    tasks: []WorkTask,
     active: u64,
     done: bool
 }
 
 struct InitPack<W> {
-    queues: [][]DirTask,
+    queues: [][]WorkTask,
     workers: []W
 }
 
@@ -70,9 +82,6 @@ struct SlabRef {
 }
 
 impl SlabRef {
-    fn as_slice<a>(&a self, len: u64) -> &a [u8] {
-        unsafe { from_exposed<u8>(self.addr).as_slice(len) }
-    }
     fn as_mut_slice<a>(&a mut self, len: u64) -> &a mut [u8] {
         unsafe { from_exposed<u8>(self.addr).as_mut_slice(len) }
     }
@@ -81,8 +90,6 @@ impl SlabRef {
 fn slab_view(addr: u64, len: u64) -> &static [u8] {
     unsafe { from_exposed<u8>(addr).as_slice(len) }
 }
-
-
 
 fn free_slab(addr: u64) {
     if addr != 0 {
@@ -130,15 +137,63 @@ fn open_dir_path(root: &[u8], rel: &[u8], follow: bool, path_buf: &mut []u8) -> 
     host::openat(AT_FDCWD_U64, &path_buf[..], flags)
 }
 
+fn run_file_batch<W: Owned, V: Fn(&mut W, Entry) -> bool>(
+    root: &[u8],
+    task: &WorkTask,
+    opts: Options,
+    path_buf: &mut []u8,
+    rel_buf: &mut []u8,
+    stop: &Atomic<bool>,
+    w: &mut W,
+    on_entry: &V
+) -> bool {
+    if stop.load() { return false; }
+    dfd := open_dir_path(root, &task.rel[..], opts.follow_symlinks || task.depth == 0, path_buf);
+    if dfd > 18446744073709547520 {
+        return true;
+    }
+
+    rel_buf.clear();
+    if task.rel.len() > 0 {
+        rel_buf.append(&task.rel[..]);
+        rel_buf.push(47);
+    }
+    rel_prefix_len := rel_buf.len();
+    mut keep_going := true;
+
+    for fi in 0..task.files.len() {
+        if stop.load() { keep_going = false; break; }
+        it := &task.files[fi];
+        rel_buf.truncate(rel_prefix_len);
+        rel_buf.append(&it.name[..]);
+        if !on_entry(w, Entry {
+            dir_fd: dfd,
+            rel_path: &rel_buf[..],
+            name: &it.name[..],
+            is_dir: false,
+            is_symlink: it.is_symlink,
+            depth: task.depth
+        }) {
+            stop.store(true);
+            keep_going = false;
+            break;
+        }
+    }
+
+    _ := host::close(dfd);
+    keep_going
+}
+
 fn scan_one_dir<W: Owned, V: Fn(&mut W, Entry) -> bool>(
     root: &[u8],
-    task: &DirTask,
+    task: &WorkTask,
     opts: Options,
+    shard_enabled: bool,
     slab_addr: u64,
     fallback_slab: &mut []u8,
     path_buf: &mut []u8,
     rel_buf: &mut []u8,
-    out_subdirs: &mut []DirTask,
+    out_tasks: &mut []WorkTask,
     stop: &Atomic<bool>,
     w: &mut W,
     on_entry: &V
@@ -155,6 +210,7 @@ fn scan_one_dir<W: Owned, V: Fn(&mut W, Entry) -> bool>(
     mut saw_gitignore := false;
     mut saw_ignore := false;
     mut multi_slab := false;
+    mut raw_entry_count: u64 = 0;
 
     loop {
         got := if slab_addr != 0 && !multi_slab {
@@ -176,7 +232,7 @@ fn scan_one_dir<W: Owned, V: Fn(&mut W, Entry) -> bool>(
         }
         if !multi_slab {
             first_len = got;
-            if opts.respect_ignore {
+            if opts.respect_ignore || shard_enabled {
                 slab_slice := if slab_addr != 0 {
                     slab_view(slab_addr, first_len)
                 } else {
@@ -184,10 +240,13 @@ fn scan_one_dir<W: Owned, V: Fn(&mut W, Entry) -> bool>(
                 };
                 mut pos: u64 = 0;
                 while Some(ent) := fs::next_dirent(slab_slice, &mut pos) {
-                    if ent.name.len() == 10 && is_gitignore_name(ent.name) {
-                        saw_gitignore = true;
-                    } else if ent.name.len() == 7 && is_ignore_name(ent.name) {
-                        saw_ignore = true;
+                    raw_entry_count = raw_entry_count.wrap_add(1);
+                    if opts.respect_ignore {
+                        if ent.name.len() == 10 && is_gitignore_name(ent.name) {
+                            saw_gitignore = true;
+                        } else if ent.name.len() == 7 && is_ignore_name(ent.name) {
+                            saw_ignore = true;
+                        }
                     }
                 }
             }
@@ -201,14 +260,17 @@ fn scan_one_dir<W: Owned, V: Fn(&mut W, Entry) -> bool>(
             } else {
                 break;
             }
-        } else if opts.respect_ignore {
+        } else if opts.respect_ignore || shard_enabled {
             tail := &extra_bytes[extra_bytes.len().wrap_sub(got)..extra_bytes.len()];
             mut pos: u64 = 0;
             while Some(ent) := fs::next_dirent(tail, &mut pos) {
-                if ent.name.len() == 10 && is_gitignore_name(ent.name) {
-                    saw_gitignore = true;
-                } else if ent.name.len() == 7 && is_ignore_name(ent.name) {
-                    saw_ignore = true;
+                raw_entry_count = raw_entry_count.wrap_add(1);
+                if opts.respect_ignore {
+                    if ent.name.len() == 10 && is_gitignore_name(ent.name) {
+                        saw_gitignore = true;
+                    } else if ent.name.len() == 7 && is_ignore_name(ent.name) {
+                        saw_ignore = true;
+                    }
                 }
             }
         }
@@ -245,20 +307,20 @@ fn scan_one_dir<W: Owned, V: Fn(&mut W, Entry) -> bool>(
     next_depth := task.depth.wrap_add(1);
     can_descend := opts.max_depth == 0 || next_depth < opts.max_depth;
 
+    chunk_sz := opts.file_chunk_size;
+    // Shard large flat directories (> chunk_sz entries) into work-stealable file batches!
+    do_shard := shard_enabled && chunk_sz > 0 && raw_entry_count > chunk_sz;
+    mut batch_files := []FileItem();
+    mut inline_files: u64 = 0;
+
     mut pos: u64 = 0;
     mut keep_going := true;
     while Some(ent) := fs::next_dirent(entries_buf, &mut pos) {
         name := ent.name;
-        if is_dot_or_dotdot(name) {
-            continue;
-        }
-        if is_dot_git(name) && (!opts.hidden || opts.respect_ignore) {
-            continue;
-        }
+        if is_dot_or_dotdot(name) { continue; }
+        if is_dot_git(name) && (!opts.hidden || opts.respect_ignore) { continue; }
         is_dot := name.len() > 0 && name[0] == 46;
-        if !opts.hidden && is_dot && !has_neg {
-            continue;
-        }
+        if !opts.hidden && is_dot && !has_neg { continue; }
 
         mut d_type := ent.d_type;
         mut is_symlink := d_type == fs::DT_LNK;
@@ -277,14 +339,29 @@ fn scan_one_dir<W: Owned, V: Fn(&mut W, Entry) -> bool>(
 
         if has_ig {
             st := cur_ig.match_status(&rel_buf[..], name, is_dir);
-            if st == ignore::MATCH_IGNORED {
-                continue;
-            }
-            if !opts.hidden && is_dot && st != ignore::MATCH_WHITELISTED {
-                continue;
-            }
+            if st == ignore::MATCH_IGNORED { continue; }
+            if !opts.hidden && is_dot && st != ignore::MATCH_WHITELISTED { continue; }
         } else if !opts.hidden && is_dot {
             continue;
+        }
+
+        if !is_dir && do_shard && inline_files >= chunk_sz {
+            batch_files.push(FileItem { name: name.to_vec(), is_symlink });
+            if batch_files.len() >= chunk_sz {
+                out_tasks.push(WorkTask {
+                    is_batch: true,
+                    rel: task.rel.to_vec(),
+                    depth: next_depth,
+                    ig: ignore::IgnoreChain::empty(),
+                    files: batch_files
+                });
+                batch_files = []FileItem();
+            }
+            continue;
+        }
+
+        if !is_dir {
+            inline_files = inline_files.wrap_add(1);
         }
 
         if !on_entry(w, Entry {
@@ -301,12 +378,24 @@ fn scan_one_dir<W: Owned, V: Fn(&mut W, Entry) -> bool>(
         }
 
         if is_dir && can_descend {
-            out_subdirs.push(DirTask {
+            out_tasks.push(WorkTask {
+                is_batch: false,
                 rel: rel_buf.to_vec(),
                 depth: next_depth,
-                ig: cur_ig.clone_chain()
+                ig: cur_ig.clone_chain(),
+                files: []FileItem()
             });
         }
+    }
+
+    if batch_files.len() > 0 && keep_going {
+        out_tasks.push(WorkTask {
+            is_batch: true,
+            rel: task.rel.to_vec(),
+            depth: next_depth,
+            ig: ignore::IgnoreChain::empty(),
+            files: batch_files
+        });
     }
 
     _ := host::close(dfd);
@@ -319,7 +408,7 @@ fn run_worker_loop<W: Owned, V: Fn(&mut W, Entry) -> bool>(
     global_q: &Mutex<SharedQueue>,
     idle: &Atomic<u64>,
     stop: &Atomic<bool>,
-    mut q: []DirTask,
+    mut q: []WorkTask,
     w: &mut W,
     on_entry: &V
 ) {
@@ -332,7 +421,8 @@ fn run_worker_loop<W: Owned, V: Fn(&mut W, Entry) -> bool>(
     loop {
         if stop.load() { break; }
         if Some(task) := q.pop() {
-            if q.len() >= 3 && idle.load() > 0 {
+            // Donate half of local tasks immediately whenever another worker is idle OR queue grew large (e.g. from sharding a 1,500-file dir!)
+            if (q.len() >= 2 && idle.load() > 0) || q.len() >= 12 {
                 global_q.lock(|gq| {
                     donate_n := q.len() / 2;
                     for _ in 0..donate_n {
@@ -340,13 +430,16 @@ fn run_worker_loop<W: Owned, V: Fn(&mut W, Entry) -> bool>(
                     }
                 });
             }
-            if !scan_one_dir(
-                root, &task, opts,
-                slab, &mut fb, &mut pbuf, &mut rbuf,
-                &mut q, stop, w, on_entry
-            ) {
-                break;
-            }
+            ok := if task.is_batch {
+                run_file_batch(root, &task, opts, &mut pbuf, &mut rbuf, stop, w, on_entry)
+            } else {
+                scan_one_dir(
+                    root, &task, opts, true,
+                    slab, &mut fb, &mut pbuf, &mut rbuf,
+                    &mut q, stop, w, on_entry
+                )
+            };
+            if !ok { break; }
         } else {
             mut done_now := false;
             mut got_work := false;
@@ -354,7 +447,7 @@ fn run_worker_loop<W: Owned, V: Fn(&mut W, Entry) -> bool>(
                 if gq.tasks.len() > 0 {
                     mut take := gq.tasks.len() / 2;
                     if take == 0 { take = 1; }
-                    if take > 8 { take = 8; }
+                    if take > 4 { take = 4; }
                     for _ in 0..take {
                         if Some(dt) := gq.tasks.pop() { q.push(dt); }
                     }
@@ -413,21 +506,32 @@ pub fn walk_parallel<
     mut fb0 := if slab0 == 0 { [0u8; 32768].to_vec() } else { []u8() };
     mut path_buf0 := []u8::with_capacity(512);
     mut rel_buf0 := []u8::with_capacity(512);
-    mut stack0 := []DirTask();
-    stack0.push(DirTask { rel: []u8(), depth: 0, ig: root_ig });
+    mut stack0 := []WorkTask();
+    stack0.push(WorkTask { is_batch: false, rel: []u8(), depth: 0, ig: root_ig, files: []FileItem() });
     stop := Atomic::new(false);
 
-    inline_budget: u64 = if nthreads == 1 { 18446744073709551615 } else { 24 };
+    inline_budget: u64 = if nthreads == 1 {
+        18446744073709551615
+    } else if opts.inline_budget > 0 {
+        opts.inline_budget
+    } else {
+        24
+    };
+    min_fanout: u64 = if opts.inline_budget > 0 && opts.inline_budget <= 2 { 2 } else { 6 };
+
     mut scanned: u64 = 0;
     while scanned < inline_budget {
         if Some(task) := stack0.pop() {
-            if !scan_one_dir(
-                root, &task, opts,
-                slab0, &mut fb0, &mut path_buf0, &mut rel_buf0,
-                &mut stack0, &stop, &mut w0, &on_entry
-            ) {
-                break;
-            }
+            ok := if task.is_batch {
+                run_file_batch(root, &task, opts, &mut path_buf0, &mut rel_buf0, &stop, &mut w0, &on_entry)
+            } else {
+                scan_one_dir(
+                    root, &task, opts, nthreads > 1,
+                    slab0, &mut fb0, &mut path_buf0, &mut rel_buf0,
+                    &mut stack0, &stop, &mut w0, &on_entry
+                )
+            };
+            if !ok { break; }
             scanned = scanned.wrap_add(1);
             if nthreads > 1 && scanned >= 2 && stack0.len() >= 24 {
                 break;
@@ -437,15 +541,18 @@ pub fn walk_parallel<
         }
     }
 
-    if stack0.len() < 6 || nthreads <= 1 || stop.load() {
+    if stack0.len() < min_fanout || nthreads <= 1 || stop.load() {
         while Some(task) := stack0.pop() {
-            if !scan_one_dir(
-                root, &task, opts,
-                slab0, &mut fb0, &mut path_buf0, &mut rel_buf0,
-                &mut stack0, &stop, &mut w0, &on_entry
-            ) {
-                break;
-            }
+            ok := if task.is_batch {
+                run_file_batch(root, &task, opts, &mut path_buf0, &mut rel_buf0, &stop, &mut w0, &on_entry)
+            } else {
+                scan_one_dir(
+                    root, &task, opts, false,
+                    slab0, &mut fb0, &mut path_buf0, &mut rel_buf0,
+                    &mut stack0, &stop, &mut w0, &on_entry
+                )
+            };
+            if !ok { break; }
         }
         free_slab(slab0);
         finish_worker(0, w0);
@@ -460,11 +567,11 @@ pub fn walk_parallel<
     scfg.workers = nw;
     _ := sched::start(scfg);
 
-    global_q := Mutex::new(SharedQueue { tasks: []DirTask(), active: nw, done: false });
+    global_q := Mutex::new(SharedQueue { tasks: []WorkTask(), active: nw, done: false });
     idle := Atomic::new(0u64);
 
-    mut init_queues := [][]DirTask();
-    for _ in nw { init_queues.push([]DirTask()); }
+    mut init_queues := [][]WorkTask();
+    for _ in nw { init_queues.push([]WorkTask()); }
     mut rr: u64 = 0;
     while Some(t) := stack0.pop() {
         init_queues[rr % nw].push(t);
