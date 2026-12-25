@@ -2351,6 +2351,38 @@ fn rt_free(p: u64) -> u64 {
     }
     return rt_free_any_slow(p);
 }
+// Single-threaded slab free when caller already verified `(p & 15) == 0`, single-threaded mode,
+// and `rt_slab_dir_tag(p) != 0` (e.g. `rt_drop_seq`), avoiding a second 2-level radix lookup.
+// Kept `noinline` and `!tbaa`-free by `compiler/llvm.grl` alongside `rt_free`.
+fn rt_free_slab_st(p: u64) -> u64 {
+    state := raw_state();
+    slab := p & 18446744073709486080;
+    base := slab.wrap_add(1152);
+    off := p.wrap_sub(base);
+    stride := raw_load(slab.wrap_add(72));
+    idx := (off.wrap_mul(raw_load(slab.wrap_add(64)))) >> 32;
+    if (p < base) | (idx.wrap_mul(stride) != off) {
+        rt_abort();
+    }
+    bw := slab.wrap_add(128.wrap_add((idx >> 6) << 3));
+    mask := 1 << (idx & 63);
+    bits := raw_load(bw);
+    if (bits & mask) == 0 {
+        rt_abort();
+    }
+    raw_store(bw, bits ^ mask);
+    raw_store(p, raw_load(slab.wrap_add(16)));
+    raw_store(slab.wrap_add(16), p);
+    used := raw_load(slab.wrap_add(80)).wrap_sub(1);
+    raw_store(slab.wrap_add(80), used);
+    live := state.wrap_add(24);
+    raw_store(live, raw_load(live).wrap_sub(1));
+    flags := raw_load(slab.wrap_add(96));
+    if ((flags & 2) == 0) & ((used == 0) | ((flags & 1) == 0)) {
+        return rt_slab_state_change_st(slab, used);
+    }
+    return 0;
+}
 fn rt_free_any_slow(at: u64) -> u64 {
     mut p := at;
     if (p & 8) != 0 {
@@ -3845,11 +3877,23 @@ fn rt_seq_static(s: u64) -> u64 {
     return raw_load(s.wrap_sub(8)) == 2;
 }
 // Releases a sequence header and its data buffer, excluding inline data and literals.
+// Walks the slab radix directory at most once: a slab-resident header is never static and frees
+// directly through `rt_free_slab_st` (single-threaded) or `rt_free_shared`.
 fn rt_drop_seq(s: u64) -> u64 {
     if s == 0 {
         return 0;
     }
-    if rt_seq_static(s) != 0 {
+    if ((s & 15) == 0) & (rt_slab_dir_tag(s) != 0) {
+        data := raw_load(s);
+        if (data != 0) & (data != s.wrap_add(24)) {
+            rt_free(data);
+        }
+        if raw_load(raw_state().wrap_add(3416)) != 0 {
+            return rt_free_shared(s);
+        }
+        return rt_free_slab_st(s);
+    }
+    if raw_load(s.wrap_sub(8)) == 2 {
         return 0;
     }
     data := raw_load(s);

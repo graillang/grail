@@ -4319,25 +4319,100 @@ fn generic_element(l: &mut L, target: &[u8]) -> bool {
         clear_args(&mut l);
         return true;
     }
-    if eq(target, "rt_pop") && (l.verify == 0) {
+    if (l.verify == 0) && (eq(target, "rt_pop") || eq(target, "rt_pop4") || eq(target, "rt_pop2") || eq(target, "rt_popb")
+        || eq(target, "rt_pop_quiet") || eq(target, "rt_pop4_quiet") || eq(target, "rt_pop2_quiet") || eq(target, "rt_popb_quiet")) {
+        quiet := ends(target, "_quiet");
+        mut pwidth: u64 = 8;
+        if eq(target, "rt_pop4") || eq(target, "rt_pop4_quiet") {
+            pwidth = 4;
+        } else if eq(target, "rt_pop2") || eq(target, "rt_pop2_quiet") {
+            pwidth = 2;
+        } else if eq(target, "rt_popb") || eq(target, "rt_popb_quiet") {
+            pwidth = 1;
+        }
         s := get_reg(&mut l, "rdi");
         h := def(&mut l, "inttoptr i64 {} to ptr", &[][]u8[s]);
         lp := def(&mut l, "getelementptr i8, ptr {}, i64 8", &[][]u8[copy(h)]);
         n := def(&mut l, "load i64, ptr {}, align 8, !tbaa !1", &[][]u8[copy(lp)]);
         empty := def(&mut l, "icmp eq i64 {}, 0", &[][]u8[copy(n)]);
         good := fresh_block(&mut l);
+        if quiet {
+            empty_b := fresh_block(&mut l);
+            done_b := fresh_block(&mut l);
+            emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[empty, copy(empty_b), copy(good)]);
+            begin_block(&mut l, empty_b);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done_b)]);
+            begin_block(&mut l, good);
+            last := def(&mut l, "sub i64 {}, 1", &[][]u8[copy(n)]);
+            d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
+            mut ep := []u8();
+            if pwidth == 1 {
+                ep = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(last)]);
+            } else {
+                mut ws := copy("8");
+                if pwidth == 4 { ws = copy("4"); } else if pwidth == 2 { ws = copy("2"); }
+                off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(last), ws]);
+                ep = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+            }
+            mut v := []u8();
+            if pwidth == 8 {
+                v = def(&mut l, "load i64, ptr {}, align 8, !tbaa !3", &[][]u8[ep]);
+            } else if pwidth == 4 {
+                raw32 := def(&mut l, "load i32, ptr {}, align 4, !tbaa !3", &[][]u8[ep]);
+                v = def(&mut l, "zext i32 {} to i64", &[][]u8[raw32]);
+            } else if pwidth == 2 {
+                raw16 := def(&mut l, "load i16, ptr {}, align 2, !tbaa !3", &[][]u8[ep]);
+                v = def(&mut l, "zext i16 {} to i64", &[][]u8[raw16]);
+            } else {
+                raw8 := def(&mut l, "load i8, ptr {}, align 1, !tbaa !3", &[][]u8[ep]);
+                v = def(&mut l, "zext i8 {} to i64", &[][]u8[raw8]);
+            }
+            emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[last, lp]);
+            emit(&mut l, "br label %{}", &[][]u8[copy(done_b)]);
+            begin_block(&mut l, done_b);
+            res := def(&mut l, "phi i64 [ 0, %{} ], [ {}, %{} ]", &[][]u8[empty_b, v, good]);
+            set_reg(&mut l, "rax", res);
+            set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
+            set_chain(&mut l, reg_index("rdx") + 1, 0, 0, 0);
+            clear_args(&mut l);
+            return true;
+        }
         wrong := fresh_block(&mut l);
         emit(&mut l, "br i1 {}, label %{}, label %{}", &[][]u8[empty, copy(wrong), copy(good)]);
         begin_block(&mut l, wrong);
         site_hint(&mut l);
-        rt_call_void(&mut l, "rt_fail", &[][]u8[copy("8"), copy("0"), copy("0")]);
+        if pwidth == 8 {
+            rt_call_void(&mut l, "rt_fail", &[][]u8[copy("8"), copy("0"), copy("0")]);
+        } else {
+            l.calls.push(copy("rt_abort"));
+            emit(&mut l, "call {i64, i64} @\"rt_abort\"(i64 0, i64 0, i64 0, i64 0, i64 0, i64 0)", &[][]u8());
+        }
         emit(&mut l, "unreachable", &[][]u8());
         begin_block(&mut l, good);
         last := def(&mut l, "sub i64 {}, 1", &[][]u8[copy(n)]);
         d := def(&mut l, "load ptr, ptr {}, align 8, !tbaa !1", &[][]u8[h]);
-        off := def(&mut l, "mul i64 {}, 8", &[][]u8[copy(last)]);
-        ep := def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
-        v := def(&mut l, "load i64, ptr {}, align 8, !tbaa !3", &[][]u8[ep]);
+        mut ep := []u8();
+        if pwidth == 1 {
+            ep = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, copy(last)]);
+        } else {
+            mut ws := copy("8");
+            if pwidth == 4 { ws = copy("4"); } else if pwidth == 2 { ws = copy("2"); }
+            off := def(&mut l, "mul i64 {}, {}", &[][]u8[copy(last), ws]);
+            ep = def(&mut l, "getelementptr i8, ptr {}, i64 {}", &[][]u8[d, off]);
+        }
+        mut v := []u8();
+        if pwidth == 8 {
+            v = def(&mut l, "load i64, ptr {}, align 8, !tbaa !3", &[][]u8[ep]);
+        } else if pwidth == 4 {
+            raw32 := def(&mut l, "load i32, ptr {}, align 4, !tbaa !3", &[][]u8[ep]);
+            v = def(&mut l, "zext i32 {} to i64", &[][]u8[raw32]);
+        } else if pwidth == 2 {
+            raw16 := def(&mut l, "load i16, ptr {}, align 2, !tbaa !3", &[][]u8[ep]);
+            v = def(&mut l, "zext i16 {} to i64", &[][]u8[raw16]);
+        } else {
+            raw8 := def(&mut l, "load i8, ptr {}, align 1, !tbaa !3", &[][]u8[ep]);
+            v = def(&mut l, "zext i8 {} to i64", &[][]u8[raw8]);
+        }
         emit(&mut l, "store i64 {}, ptr {}, align 8, !tbaa !1", &[][]u8[last, lp]);
         set_reg(&mut l, "rax", v);
         set_chain(&mut l, reg_index("rax") + 1, 0, 0, 0);
@@ -14770,7 +14845,7 @@ fn lower_range(l: &mut L, lines: &[[]u8], funcs: &[Func], lo: u64, hi: u64, fact
             }
             // `rt_free` / `rt_free_unlocked` stay `noinline` so LLVM never sees a freed pointer
             // recycled in the same function alongside `noalias` alloc returns + header/element TBAA.
-            if eq(f.name, "rt_alloc_shared") || eq(f.name, "rt_alloc_unzeroed_shared") || eq(f.name, "rt_free_shared") || eq(f.name, "rt_alloc_shared_from") || eq(f.name, "rt_alloc_shared_slow") || eq(f.name, "rt_free_shared_slow") || eq(f.name, "rt_free") || eq(f.name, "rt_free_unlocked") {
+            if eq(f.name, "rt_alloc_shared") || eq(f.name, "rt_alloc_unzeroed_shared") || eq(f.name, "rt_free_shared") || eq(f.name, "rt_alloc_shared_from") || eq(f.name, "rt_alloc_shared_slow") || eq(f.name, "rt_free_shared_slow") || eq(f.name, "rt_free") || eq(f.name, "rt_free_unlocked") || eq(f.name, "rt_free_slab_st") {
                 put(&mut p.functions, " noinline");
             } else if starts(f.name, "rt_") && ends(f.name, "_slow") {
                 put(&mut p.functions, " noinline cold");
@@ -15385,6 +15460,105 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
             }
         }
     }
+    // Lift short Linux ELF static byte/string views (`emit_static_bytes_view`, <= 256 bytes) from
+    // `data` into LLVM `internal constant` globals with `hidden alias` symbols at offset +16 (so
+    // `-8(ptr) == 2` is preserved for `rt_seq_static` while LLVM sees exact literal lengths & bytes
+    // and folds `rt_append`/`memmove` into inline stores).
+    mut skip_data := []u8();
+    if has(triple, "linux") && (data.len() >= 11) {
+        mut refset := set_new(l.refs.len() * 2 + 16);
+        for ri in l.refs.len() {
+            rr := l.refs[ri][..];
+            if is_local_label(rr) && !set_has(&callset, rr) && !set_has(&lifted, rr) {
+                set_add(&mut refset, rr);
+            }
+        }
+        if refset.count != 0 {
+            skip_data = []u8[0; data.len()];
+            mut di: u64 = 0;
+            while di + 10 < data.len() {
+                if eq(data[di], ".p2align 4") && eq(data[di + 1], ".quad 0") && eq(data[di + 2], ".quad 2") {
+                    dlbl := label_of(data[di + 3]);
+                    if (dlbl.len() != 0) && is_local_label(dlbl) && (dlbl.len() + 1 == data[di + 3].len()) {
+                        mut k := di + 4;
+                        while (k < data.len()) && (k - (di + 4) <= 257) && starts(data[k], ".byte ") {
+                            k += 1;
+                        }
+                        nb := k - (di + 4);
+                        if (nb >= 1) && (nb <= 257) && eq(data[k - 1], ".byte 0") && (k + 5 < data.len()) {
+                            if eq(data[k], ".p2align 4") && eq(data[k + 1], ".quad 0") && eq(data[k + 2], ".quad 2") {
+                                slbl := label_of(data[k + 3]);
+                                if (slbl.len() != 0) && is_local_label(slbl) && (slbl.len() + 1 == data[k + 3].len())
+                                    && starts(data[k + 4], ".quad ") && eq(sub(data[k + 4], 6, data[k + 4].len()), dlbl)
+                                    && starts(data[k + 5], ".quad ") {
+                                    nlen_p := parse_int(sub(data[k + 5], 6, data[k + 5].len()));
+                                    if (nlen_p.ok != 0) && (nlen_p.v >= 0) && (nlen_p.v.u64() == nb - 1)
+                                        && (set_has(&refset, slbl) || set_has(&refset, dlbl))
+                                        && !set_has(&exported, slbl) && !set_has(&exported, dlbl) {
+                                        // Parse byte values and verify all fit in 0..255
+                                        mut bvals := []u8::with_capacity(nb);
+                                        mut bok := true;
+                                        for bi in nb {
+                                            bl := data[di + 4 + bi][..];
+                                            bp := parse_int(sub(bl, 6, bl.len()));
+                                            if (bp.ok == 0) || (bp.v < 0) || (bp.v > 255) {
+                                                bok = false;
+                                                break;
+                                            }
+                                            bvals.push(bp.v.u8());
+                                        }
+                                        if bok {
+                                            dpn := pool_name(dlbl);
+                                            spn := pool_name(slbl);
+                                            // @"grail.pool.D.raw" = internal constant { i64, i64, [nb x i8] } { i64 0, i64 2, [nb x i8] c"..." }, align 16
+                                            put(&mut ir, "@\"");
+                                            put(&mut ir, dpn);
+                                            put(&mut ir, ".raw\" = private unnamed_addr constant { i64, i64, [");
+                                            num(&mut ir, nb);
+                                            put(&mut ir, " x i8] } { i64 0, i64 2, [");
+                                            num(&mut ir, nb);
+                                            put(&mut ir, " x i8] c\"");
+                                            for bi in nb {
+                                                bv := bvals[bi].u64();
+                                                ir.push(92);
+                                                ir.push(hex_digit(bv >> 4));
+                                                ir.push(hex_digit(bv & 15));
+                                            }
+                                            put(&mut ir, "\" }, align 16\n@\"");
+                                            put(&mut ir, dpn);
+                                            put(&mut ir, "\" = weak_odr hidden alias i8, getelementptr inbounds (i8, ptr @\"");
+                                            put(&mut ir, dpn);
+                                            put(&mut ir, ".raw\", i64 16)\n@\"");
+                                            put(&mut ir, spn);
+                                            put(&mut ir, ".raw\" = private unnamed_addr constant { i64, i64, ptr, i64 } { i64 0, i64 2, ptr @\"");
+                                            put(&mut ir, dpn);
+                                            put(&mut ir, "\", i64 ");
+                                            num(&mut ir, nb - 1);
+                                            put(&mut ir, " }, align 16\n@\"");
+                                            put(&mut ir, spn);
+                                            put(&mut ir, "\" = weak_odr hidden alias i8, getelementptr inbounds (i8, ptr @\"");
+                                            put(&mut ir, spn);
+                                            put(&mut ir, ".raw\", i64 16)\n");
+                                            set_add(&mut exported, dlbl);
+                                            set_add(&mut exported, slbl);
+                                            mut sj := di;
+                                            while sj < k + 6 {
+                                                skip_data[sj] = 1;
+                                                sj += 1;
+                                            }
+                                            di = k + 6;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                di += 1;
+            }
+        }
+    }
     mut slot_symbols := [][]u8();
     for i in l.refs.len() {
         r := l.refs[i][..];
@@ -15925,6 +16099,9 @@ fn lower_attempt(stream: &[u8], triple: &[u8], target: u64, facts: &Facts, verif
         put(&mut native, ".text\n");
     }
     for i in data.len() {
+        if (i < skip_data.len()) && (skip_data[i] != 0) {
+            continue;
+        }
         line := data[i][..];
         if starts(line, ".type ") && set_has(&lifted, type_name(line)) {
             continue;

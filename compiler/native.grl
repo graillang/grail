@@ -5922,6 +5922,8 @@ fn drop_slot_typed(c: &mut C, slot: u64, ty: u64) {
                 dsym := drop_in_place_ref(&mut c, ty);
                 mir_bridge::emit_drop_call(&mut c.mb, slot, dsym, 0);
             }
+        } else if is_leaf_seq_drop(&mut c, ty) {
+            mir_bridge::emit_drop_call(&mut c.mb, slot, copy_bytes("rt_drop_seq"), 0);
         } else {
             dsym := drop_ref_name(&mut c, ty);
             mir_bridge::emit_drop_call(&mut c.mb, slot, dsym, 0);
@@ -11941,6 +11943,37 @@ fn drop_target_out(c: &mut C, ty: u64, sym: &[u8]) {
         call_out(&mut c, sym);
     }
 }
+// True when dropping `ty` only calls `rt_drop_seq` (a heap sequence/string/bytes with no user
+// `Drop` hook and trivial elements), so direct drop sites can call `rt_drop_seq` directly instead
+// of going through unlifted `.D`/`.S` worklist wrappers.
+fn is_leaf_seq_drop(c: &mut C, ty: u64) -> bool {
+    if !concrete_type(&mut c, ty) || framed(&mut c, ty) {
+        return false;
+    }
+    if drop_hook_symbol(&mut c, ty).len() != 0 {
+        return false;
+    }
+    base := base_type(&mut c, closure_record(&mut c, ty));
+    if (base != ty) && (drop_hook_symbol(&mut c, base).len() != 0) {
+        return false;
+    }
+    kind := ty_kind(&mut c, base);
+    if (kind == 3) || (kind == 4) {
+        return true;
+    }
+    if kind == 6 {
+        arg := ty_arg(&mut c, base);
+        fw := flat_bytes(&mut c, arg);
+        if (fw != 0) && frame_drops(&mut c, arg) {
+            return false;
+        }
+        if needs_drop(&mut c, arg) && (fw == 0) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
 // A call to a type's drop helper: the `Drop` reached through the compiler's glue is a real edge.
 fn drop_call_out(c: &mut C, ty: u64) {
     // A framed record's words belong to a frame or to the place that holds them: nothing to free.
@@ -11954,12 +11987,19 @@ fn drop_call_out(c: &mut C, ty: u64) {
         drop_target_out(&mut c, ty, drop_in_place_ref(&mut c, ty));
         return;
     }
+    if is_leaf_seq_drop(&mut c, ty) {
+        drop_target_out(&mut c, ty, "rt_drop_seq");
+        return;
+    }
     name := drop_ref_name(&mut c, ty);
     drop_target_out(&mut c, ty, name);
     return;
 }
 fn drop_call_check(c: &mut C, ty: u64) {
     if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
+        return;
+    }
+    if is_leaf_seq_drop(&mut c, ty) {
         return;
     }
     mut target := closure_record(&mut c, ty);
@@ -12345,6 +12385,8 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
                 if frame_drops(&mut c, elem) {
                     edsym = drop_in_place_ref(&mut c, elem);
                 }
+            } else if is_leaf_seq_drop(&mut c, elem) {
+                edsym = copy_bytes("rt_drop_seq");
             } else if needs_drop(&mut c, elem) {
                 edsym = drop_ref_name(&mut c, elem);
             }
@@ -12400,6 +12442,8 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
                 if frame_drops(&mut c, ty) {
                     dsym = drop_in_place_ref(&mut c, ty);
                 }
+            } else if is_leaf_seq_drop(&mut c, ty) {
+                dsym = copy_bytes("rt_drop_seq");
             } else {
                 dsym = drop_ref_name(&mut c, ty);
             }

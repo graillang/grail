@@ -49,7 +49,7 @@ try {
   }
 
   const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
-  for (const name of ['rt_free', 'rt_free_unlocked']) {
+  for (const name of ['rt_free', 'rt_free_unlocked', 'rt_free_slab_st']) {
     const d = defs.get(name) || '';
     assert(d.includes(' noinline'), `${name} must be noinline: ${d}`);
     assert(!d.includes(' inlinehint'), `${name} must not be inlinehint: ${d}`);
