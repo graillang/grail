@@ -1,0 +1,2036 @@
+// High-performance unified diff & fuzzy edit-alignment library in pure Grail (zero libc).
+// Powers BOTH `apps/gdiff` CLI and in-process fuzzy edit alignment inside Borg (`edit_file`).
+//
+// Weapons:
+// - Zero-copy read-only `mmap` (`host::mmap_ro`) on regular files with portable `fs::read` fallback.
+// - AVX2 64B-unrolled common prefix & suffix byte trimming (`u8x32` + `m8x32.bitmask()`).
+// - Single-pass AVX2 newline indexing fused with unaligned 64-bit line hashing.
+// - Compact L2-resident equivalence table + theorem-preserving non-matching line discard
+//   (reduces typical sparse-edit 50k-line diffs to O(N) with D = 0 Myers work!).
+// - Linear-space Hirschberg-Myers divide-and-conquer + Patience unique-anchor fallback +
+//   GNU `diff` canonical hunk boundary shifting for 100% `diff -u` parity.
+module diff;
+use host;
+use fs;
+
+const AT_FDCWD_U64: u64 = 18446744073709551615;
+const MYERS_BUDGET: i64 = 2048;
+
+pub const OP_EQUAL: u8 = 0;
+pub const OP_DELETE: u8 = 1;
+pub const OP_INSERT: u8 = 2;
+
+$copy pub struct Options {
+    pub context: u64,
+    pub brief: bool,
+    pub stat: bool,
+    pub report_identical: bool
+}
+
+pub fn default_options() -> Options {
+    Options {
+        context: 3,
+        brief: false,
+        stat: false,
+        report_identical: false
+    }
+}
+
+$copy pub struct Edit {
+    pub kind: u8,
+    pub old_start: u64,
+    pub old_len: u64,
+    pub new_start: u64,
+    pub new_len: u64
+}
+
+$copy pub struct DiffStat {
+    pub insertions: u64,
+    pub deletions: u64,
+    pub hunks: u64,
+    pub changed: bool
+}
+
+$copy pub struct MatchSpan {
+    pub found: bool,
+    pub exact: bool,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub score: u64
+}
+
+// ================================================================================================
+// 1. Low-Level Zero-Libc I/O, Unaligned Reads & AVX2 Byte Kernels
+// ================================================================================================
+
+pub fn write_all_fd(fd: u64, data: &[u8]) {
+    if data.len() == 0 { return; }
+    mut off: u64 = 0;
+    while off < data.len() {
+        n := host::write_fd(fd, &data[off..]);
+        if n == 0 || n > 18446744073709547520 { break; }
+        off = off.wrap_add(n);
+    }
+}
+
+fn slab_view(addr: u64, len: u64) -> &static [u8] {
+    if len == 0 { return b""; }
+    unsafe { from_exposed<u8>(addr).as_slice(len) }
+}
+
+fn blk32_at(base: u64, off: u64) -> &static [32]u8 {
+    unsafe { from_exposed<[32]u8>(base.wrap_add(off)).as_ref() }
+}
+
+fn read_u64_unaligned(addr: u64) -> u64 {
+    unsafe { from_exposed<u64>(addr).read_unaligned() }
+}
+
+fn read_u32_unaligned(addr: u64) -> u32 {
+    unsafe { from_exposed<u32>(addr).read_unaligned() }
+}
+
+fn read_u8_at(addr: u64) -> u8 {
+    unsafe { from_exposed<u8>(addr).read() }
+}
+
+// Fast AVX2 64B-unrolled byte-slice equality.
+pub fn is_equal(a: &[u8], b: &[u8]) -> bool {
+    n := a.len();
+    if n != b.len() { return false; }
+    if n == 0 { return true; }
+    ba := a.data_addr();
+    bb := b.data_addr();
+    mut i: u64 = 0;
+    while i + 64 <= n {
+        va0 := u8x32::load(blk32_at(ba, i), 0);
+        vb0 := u8x32::load(blk32_at(bb, i), 0);
+        va1 := u8x32::load(blk32_at(ba, i + 32), 0);
+        vb1 := u8x32::load(blk32_at(bb, i + 32), 0);
+        m0 := va0.eq(vb0).bitmask();
+        m1 := va1.eq(vb1).bitmask();
+        if (m0 & m1) != 0xFFFFFFFF { return false; }
+        i = i + 64;
+    }
+    while i + 32 <= n {
+        va := u8x32::load(blk32_at(ba, i), 0);
+        vb := u8x32::load(blk32_at(bb, i), 0);
+        if va.eq(vb).bitmask() != 0xFFFFFFFF { return false; }
+        i = i + 32;
+    }
+    while i + 8 <= n {
+        if read_u64_unaligned(ba.wrap_add(i)) != read_u64_unaligned(bb.wrap_add(i)) { return false; }
+        i = i + 8;
+    }
+    while i < n {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn raw_memeq(ba: u64, bb: u64, n: u64) -> bool {
+    mut i: u64 = 0;
+    while i + 32 <= n {
+        va := u8x32::load(blk32_at(ba, i), 0);
+        vb := u8x32::load(blk32_at(bb, i), 0);
+        if va.eq(vb).bitmask() != 0xFFFFFFFF { return false; }
+        i = i + 32;
+    }
+    while i + 8 <= n {
+        if read_u64_unaligned(ba.wrap_add(i)) != read_u64_unaligned(bb.wrap_add(i)) { return false; }
+        i = i + 8;
+    }
+    if i + 4 <= n {
+        if read_u32_unaligned(ba.wrap_add(i)) != read_u32_unaligned(bb.wrap_add(i)) { return false; }
+        i = i + 4;
+    }
+    while i < n {
+        if read_u8_at(ba.wrap_add(i)) != read_u8_at(bb.wrap_add(i)) { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn common_prefix_bytes(a: &[u8], b: &[u8]) -> u64 {
+    lim := if a.len() < b.len() { a.len() } else { b.len() };
+    if lim == 0 { return 0; }
+    ba := a.data_addr();
+    bb := b.data_addr();
+    mut i: u64 = 0;
+    while i + 64 <= lim {
+        va0 := u8x32::load(blk32_at(ba, i), 0);
+        vb0 := u8x32::load(blk32_at(bb, i), 0);
+        m0 := va0.eq(vb0).bitmask();
+        if m0 != 0xFFFFFFFF {
+            return i + (m0 ^ 0xFFFFFFFF).trailing_zeros().u64();
+        }
+        va1 := u8x32::load(blk32_at(ba, i + 32), 0);
+        vb1 := u8x32::load(blk32_at(bb, i + 32), 0);
+        m1 := va1.eq(vb1).bitmask();
+        if m1 != 0xFFFFFFFF {
+            return i + 32 + (m1 ^ 0xFFFFFFFF).trailing_zeros().u64();
+        }
+        i = i + 64;
+    }
+    while i + 32 <= lim {
+        va := u8x32::load(blk32_at(ba, i), 0);
+        vb := u8x32::load(blk32_at(bb, i), 0);
+        m := va.eq(vb).bitmask();
+        if m != 0xFFFFFFFF {
+            return i + (m ^ 0xFFFFFFFF).trailing_zeros().u64();
+        }
+        i = i + 32;
+    }
+    while i < lim && a[i] == b[i] {
+        i = i + 1;
+    }
+    i
+}
+
+fn common_suffix_bytes(a: &[u8], min_a: u64, b: &[u8], min_b: u64) -> u64 {
+    rem_a := a.len().wrap_sub(min_a);
+    rem_b := b.len().wrap_sub(min_b);
+    lim := if rem_a < rem_b { rem_a } else { rem_b };
+    if lim == 0 { return 0; }
+    ea := a.data_addr().wrap_add(a.len());
+    eb := b.data_addr().wrap_add(b.len());
+    mut s: u64 = 0;
+    while s + 32 <= lim {
+        ns := s + 32;
+        va := u8x32::load(blk32_at(ea.wrap_sub(ns), 0), 0);
+        vb := u8x32::load(blk32_at(eb.wrap_sub(ns), 0), 0);
+        m := va.eq(vb).bitmask();
+        if m != 0xFFFFFFFF {
+            diff_m := m ^ 0xFFFFFFFF;
+            return s + (diff_m << 32).leading_zeros().u64();
+        }
+        s = ns;
+    }
+    while s < lim && read_u8_at(ea.wrap_sub(s + 1)) == read_u8_at(eb.wrap_sub(s + 1)) {
+        s = s + 1;
+    }
+    s
+}
+
+fn count_nl_avx2(buf: &[u8], start: u64, end: u64) -> u64 {
+    if start >= end { return 0; }
+    base := buf.data_addr();
+    mut i := start;
+    mut cnt: u64 = 0;
+    while i + 64 <= end {
+        nl := u8x32::splat(10);
+        m0 := u8x32::load(blk32_at(base, i), 0).eq(nl).bitmask();
+        m1 := u8x32::load(blk32_at(base, i + 32), 0).eq(nl).bitmask();
+        cnt = cnt + m0.count_ones().u64() + m1.count_ones().u64();
+        i = i + 64;
+    }
+    while i + 32 <= end {
+        nl := u8x32::splat(10);
+        m := u8x32::load(blk32_at(base, i), 0).eq(nl).bitmask();
+        cnt = cnt + m.count_ones().u64();
+        i = i + 32;
+    }
+    while i < end {
+        if buf[i] == 10 { cnt = cnt + 1; }
+        i = i + 1;
+    }
+    cnt
+}
+
+fn hash_line_raw(addr: u64, len: u64) -> u64 {
+    mut h: u64 = len.wrap_mul(0x9e3779b97f4a7c15);
+    mut k: u64 = 0;
+    while k + 8 <= len {
+        w := read_u64_unaligned(addr.wrap_add(k));
+        h = (h ^ w).wrap_mul(0xbf58476d1ce4e5b9);
+        k = k + 8;
+    }
+    if k + 4 <= len {
+        w := read_u32_unaligned(addr.wrap_add(k)).u64();
+        h = (h ^ w).wrap_mul(0x94d049bb133111eb);
+        k = k + 4;
+    }
+    mut tail: u64 = 0;
+    mut sh: u64 = 0;
+    while k < len {
+        tail = tail | (read_u8_at(addr.wrap_add(k)).u64() << sh);
+        sh = sh + 8;
+        k = k + 1;
+    }
+    if sh > 0 {
+        h = (h ^ tail).wrap_mul(0x94d049bb133111eb);
+    }
+    h = h ^ (h >> 30);
+    h = h.wrap_mul(0xbf58476d1ce4e5b9);
+    h ^ (h >> 27)
+}
+
+// ================================================================================================
+// 2. Single-Pass AVX2 Line Indexer + Inline 64-bit Hashing
+// ================================================================================================
+
+struct LineIndex {
+    offs: []u64,   // length = count + 1; line i is buf[offs[i]..offs[i+1]] (including trailing '\n' if any)
+    hashes: []u64  // length = count
+}
+
+fn index_lines_range(buf: &[u8], start: u64, end: u64) -> LineIndex {
+    if start >= end {
+        mut offs := []u64::with_capacity(1);
+        offs.push(start);
+        return LineIndex { offs, hashes: []u64() };
+    }
+    est := (end.wrap_sub(start) / 36).wrap_add(16);
+    mut offs := []u64::with_capacity(est.wrap_add(1));
+    mut hashes := []u64::with_capacity(est);
+    offs.push(start);
+
+    base := buf.data_addr();
+    mut line_start := start;
+    mut i := start;
+
+    while i + 32 <= end {
+        nl := u8x32::splat(10);
+        mut m := u8x32::load(blk32_at(base, i), 0).eq(nl).bitmask();
+        while m != 0 {
+            tz := m.trailing_zeros().u64();
+            nl_end := i + tz + 1;
+            offs.push(nl_end);
+            hashes.push(hash_line_raw(base.wrap_add(line_start), nl_end.wrap_sub(line_start)));
+            line_start = nl_end;
+            m = m & m.wrap_sub(1);
+        }
+        i = i + 32;
+    }
+    while i < end {
+        if buf[i] == 10 {
+            nl_end := i + 1;
+            offs.push(nl_end);
+            hashes.push(hash_line_raw(base.wrap_add(line_start), nl_end.wrap_sub(line_start)));
+            line_start = nl_end;
+        }
+        i = i + 1;
+    }
+    if line_start < end {
+        offs.push(end);
+        hashes.push(hash_line_raw(base.wrap_add(line_start), end.wrap_sub(line_start)));
+    }
+    LineIndex { offs, hashes }
+}
+
+// ================================================================================================
+// 3. Equivalence Classes, Non-Matching Discard, Linear-Space Myers & Boundary Shifting
+// ================================================================================================
+
+fn next_pow2(n: u64) -> u64 {
+    mut p: u64 = 16;
+    while p < n {
+        p = p << 1;
+    }
+    p
+}
+
+// Middle-snake result from Hirschberg-Myers divide-and-conquer.
+$copy struct SnakeSplit {
+    found: bool,
+    // Left subproblem: [a0 .. a0 + lx), [b0 .. b0 + ly)
+    lx: i64,
+    ly: i64,
+    // Single middle edit (at a0 + edit_idx if edit_del else b0 + edit_idx)
+    has_edit: bool,
+    edit_del: bool,
+    edit_idx: i64,
+    // Right subproblem: [a0 + rx .. a1), [b0 + ry .. b1)
+    rx: i64,
+    ry: i64
+}
+
+fn find_middle_snake(
+    fa: &[u32], a0: u64, n_u: u64,
+    fb: &[u32], b0: u64, m_u: u64,
+    vf: &mut []i64, vb: &mut []i64, off: i64, budget: i64
+) -> SnakeSplit {
+    n := n_u.i64();
+    m := m_u.i64();
+    delta := n - m;
+    odd := (delta & 1) != 0;
+    half := (n + m + 1) / 2;
+    max_d := if half < budget { half } else { budget };
+
+    // d = 0 base wave (0 edits): forward from (0, 0), reverse from (n, m).
+    mut fx0: i64 = 0;
+    while fx0 < n && fx0 < m && fa[a0 + fx0.u64()] == fb[b0 + fx0.u64()] {
+        fx0 = fx0 + 1;
+    }
+    vf[off.u64()] = fx0;
+
+    mut bx0: i64 = n;
+    mut by0: i64 = m;
+    while bx0 > 0 && by0 > 0 && fa[a0 + (bx0 - 1).u64()] == fb[b0 + (by0 - 1).u64()] {
+        bx0 = bx0 - 1;
+        by0 = by0 - 1;
+    }
+    vb[off.u64()] = bx0;
+
+    mut d: i64 = 1;
+    while d <= max_d {
+        // Forward wave
+        mut k := -d;
+        while k <= d {
+            go_down := k == -d || (k != d && vf[(k - 1 + off).u64()] < vf[(k + 1 + off).u64()]);
+            px := if go_down { vf[(k + 1 + off).u64()] } else { vf[(k - 1 + off).u64()] };
+            x0 := if go_down { px } else { px + 1 };
+            y0 := x0 - k;
+            py := if go_down { y0 - 1 } else { y0 };
+
+            mut x := x0;
+            mut y := y0;
+            if x >= 0 && y >= 0 {
+                while x < n && y < m && fa[a0 + x.u64()] == fb[b0 + y.u64()] {
+                    x = x + 1;
+                    y = y + 1;
+                }
+            }
+            vf[(k + off).u64()] = x;
+
+            if odd && d > 0 {
+                kb := k - delta;
+                if kb >= -(d - 1) && kb <= (d - 1) {
+                    if x >= vb[(kb + off).u64()] && x0 >= 0 && y0 >= 0 && x0 <= n && y0 <= m {
+                        return SnakeSplit {
+                            found: true,
+                            lx: px,
+                            ly: py,
+                            has_edit: true,
+                            edit_del: !go_down,
+                            edit_idx: if !go_down { px } else { py },
+                            rx: x,
+                            ry: y
+                        };
+                    }
+                }
+            }
+            k = k + 2;
+        }
+
+        // Reverse wave
+        mut kb := -d;
+        while kb <= d {
+            c := kb + delta;
+            go_left := kb == -d || (kb != d && vb[(kb + 1 + off).u64()] <= vb[(kb - 1 + off).u64()]);
+            px := if go_left { vb[(kb + 1 + off).u64()] } else { vb[(kb - 1 + off).u64()] };
+            x0 := if go_left { px - 1 } else { px };
+            y0 := x0 - c;
+            py := if go_left { y0 } else { y0 + 1 };
+
+            mut x := x0;
+            mut y := y0;
+            if x <= n && y <= m {
+                while x > 0 && y > 0 && fa[a0 + (x - 1).u64()] == fb[b0 + (y - 1).u64()] {
+                    x = x - 1;
+                    y = y - 1;
+                }
+            }
+            vb[(kb + off).u64()] = x;
+
+            if !odd && d > 0 {
+                if c >= -d && c <= d {
+                    if vf[(c + off).u64()] >= x && x0 >= 0 && y0 >= 0 && px <= n && py <= m {
+                        return SnakeSplit {
+                            found: true,
+                            lx: x,
+                            ly: y,
+                            has_edit: true,
+                            edit_del: go_left,
+                            edit_idx: if go_left { x0 } else { y0 },
+                            rx: px,
+                            ry: py
+                        };
+                    }
+                }
+            }
+            kb = kb + 2;
+        }
+        d = d + 1;
+    }
+
+    SnakeSplit { found: false, lx: 0, ly: 0, has_edit: false, edit_del: false, edit_idx: 0, rx: 0, ry: 0 }
+}
+
+// Patience unique-line LIS anchor split fallback for giant worst-case diffs exceeding MYERS_BUDGET.
+fn patience_split(
+    fa: &[u32], fa_idx: &[u32], a0: u64, a1: u64,
+    fb: &[u32], fb_idx: &[u32], b0: u64, b1: u64,
+    max_id: u64,
+    del_a: &mut []u8, ins_b: &mut []u8,
+    vf: &mut []i64, vb: &mut []i64, off: i64
+) -> bool {
+    n := a1 - a0;
+    m := b1 - b0;
+    // Count occurrences of IDs within this subrange using dense arrays if small enough.
+    if max_id > 524288 { return false; }
+    mut ca := []u32::with_capacity(max_id + 1);
+    mut cb := []u32::with_capacity(max_id + 1);
+    mut pos_b := []u32::with_capacity(max_id + 1);
+    mut z: u64 = 0;
+    while z <= max_id {
+        ca.push(0);
+        cb.push(0);
+        pos_b.push(0);
+        z = z + 1;
+    }
+    mut i := a0;
+    while i < a1 {
+        id := fa[i].u64();
+        ca[id] = ca[id].wrap_add(1);
+        i = i + 1;
+    }
+    mut j := b0;
+    while j < b1 {
+        id := fb[j].u64();
+        cb[id] = cb[id].wrap_add(1);
+        pos_b[id] = j.u32();
+        j = j + 1;
+    }
+    // Collect unique anchors (in order of A) and find LIS on their B positions.
+    mut anc_a := []u32();
+    mut anc_b := []u32();
+    i = a0;
+    while i < a1 {
+        id := fa[i].u64();
+        if ca[id] == 1 && cb[id] == 1 {
+            anc_a.push(i.u32());
+            anc_b.push(pos_b[id]);
+        }
+        i = i + 1;
+    }
+    if anc_a.len() == 0 { return false; }
+
+    // Patience sorting LIS on anc_b.
+    k_cnt := anc_a.len();
+    mut tails_val := []u32();
+    mut tails_idx := []u32();
+    mut prev_link := []i32::with_capacity(k_cnt);
+    mut p: u64 = 0;
+    while p < k_cnt { prev_link.push(-1); p = p + 1; }
+
+    p = 0;
+    while p < k_cnt {
+        bv := anc_b[p];
+        mut lo: u64 = 0;
+        mut hi := tails_val.len();
+        while lo < hi {
+            mid := (lo + hi) >> 1;
+            if tails_val[mid] < bv { lo = mid + 1; } else { hi = mid; }
+        }
+        if lo > 0 {
+            prev_link[p] = tails_idx[lo - 1].i32();
+        }
+        if lo == tails_val.len() {
+            tails_val.push(bv);
+            tails_idx.push(p.u32());
+        } else {
+            tails_val[lo] = bv;
+            tails_idx[lo] = p.u32();
+        }
+        p = p + 1;
+    }
+
+    // Reconstruct LIS anchors in forward order.
+    lis_len := tails_idx.len();
+    mut chain := []u32::with_capacity(lis_len);
+    mut cur := tails_idx[lis_len - 1].i32();
+    while cur >= 0 {
+        chain.push(cur.u32());
+        cur = prev_link[cur.u64()];
+    }
+
+    // Recurse on each gap between consecutive LIS anchors (stored in reverse in `chain`).
+    mut prev_a := a0;
+    mut prev_b := b0;
+    mut ci := chain.len();
+    while ci > 0 {
+        ci = ci - 1;
+        idx := chain[ci].u64();
+        aa := anc_a[idx].u64();
+        bb := anc_b[idx].u64();
+        myers_dc(fa, fa_idx, prev_a, aa, fb, fb_idx, prev_b, bb, max_id, del_a, ins_b, vf, vb, off);
+        prev_a = aa + 1;
+        prev_b = bb + 1;
+    }
+    myers_dc(fa, fa_idx, prev_a, a1, fb, fb_idx, prev_b, b1, max_id, del_a, ins_b, vf, vb, off);
+    _ := n; _ := m;
+    true
+}
+
+fn myers_dc(
+    fa: &[u32], fa_idx: &[u32], a0_in: u64, a1_in: u64,
+    fb: &[u32], fb_idx: &[u32], b0_in: u64, b1_in: u64,
+    max_id: u64,
+    del_a: &mut []u8, ins_b: &mut []u8,
+    vf: &mut []i64, vb: &mut []i64, off: i64
+) {
+    mut a0 := a0_in;
+    mut a1 := a1_in;
+    mut b0 := b0_in;
+    mut b1 := b1_in;
+
+    // Trim matching prefix & suffix first.
+    while a0 < a1 && b0 < b1 && fa[a0] == fb[b0] {
+        a0 = a0 + 1;
+        b0 = b0 + 1;
+    }
+    while a1 > a0 && b1 > b0 && fa[a1 - 1] == fb[b1 - 1] {
+        a1 = a1 - 1;
+        b1 = b1 - 1;
+    }
+
+    if a0 >= a1 {
+        mut j := b0;
+        while j < b1 {
+            ins_b[fb_idx[j].u64()] = 1;
+            j = j + 1;
+        }
+        return;
+    }
+    if b0 >= b1 {
+        mut i := a0;
+        while i < a1 {
+            del_a[fa_idx[i].u64()] = 1;
+            i = i + 1;
+        }
+        return;
+    }
+
+    n := a1 - a0;
+    m := b1 - b0;
+    // Dynamic budget so small/medium ranges always find exact shortest edit script.
+    sp := find_middle_snake(fa, a0, n, fb, b0, m, vf, vb, off, MYERS_BUDGET);
+    if sp.found {
+        if sp.has_edit {
+            if sp.edit_del {
+                del_a[fa_idx[a0 + sp.edit_idx.u64()].u64()] = 1;
+            } else {
+                ins_b[fb_idx[b0 + sp.edit_idx.u64()].u64()] = 1;
+            }
+        }
+        myers_dc(fa, fa_idx, a0, a0 + sp.lx.u64(), fb, fb_idx, b0, b0 + sp.ly.u64(), max_id, del_a, ins_b, vf, vb, off);
+        myers_dc(fa, fa_idx, a0 + sp.rx.u64(), a1, fb, fb_idx, b0 + sp.ry.u64(), b1, max_id, del_a, ins_b, vf, vb, off);
+        return;
+    }
+
+    // Exceeded Myers work budget on huge dissimilar range: try Patience LIS anchors first.
+    if patience_split(fa, fa_idx, a0, a1, fb, fb_idx, b0, b1, max_id, del_a, ins_b, vf, vb, off) {
+        return;
+    }
+
+    // Final linear-time fallback: mark entire dissimilar block delete + insert.
+    mut i := a0;
+    while i < a1 { del_a[fa_idx[i].u64()] = 1; i = i + 1; }
+    mut j := b0;
+    while j < b1 { ins_b[fb_idx[j].u64()] = 1; j = j + 1; }
+}
+
+// GNU diff canonical hunk-boundary shifting (slide runs to the bottom of repeated blocks and merge).
+fn shift_boundaries(flags: &mut []u8, ids: &[u32], other_flags: &[u8]) {
+    n := flags.len();
+    m := other_flags.len();
+    mut i: u64 = 0;
+    mut j: u64 = 0;
+    while i < n {
+        // Advance to next changed run in `flags`, keeping `j` synchronized in `other_flags`.
+        while i < n && flags[i] == 0 {
+            i = i + 1;
+            while j < m && other_flags[j] != 0 { j = j + 1; }
+            if j < m { j = j + 1; }
+        }
+        if i >= n { break; }
+        mut start := i;
+        mut end := i;
+        while end < n && flags[end] != 0 { end = end + 1; }
+
+        loop {
+            run_len := end - start;
+
+            // 1) Shift up as far as possible, merging with any adjacent prior run.
+            while start > 0 && ids[start - 1] == ids[end - 1] {
+                start = start - 1;
+                end = end - 1;
+                flags[start] = 1;
+                flags[end] = 0;
+                while start > 0 && flags[start - 1] != 0 { start = start - 1; }
+                while j > 0 && other_flags[j - 1] != 0 { j = j - 1; }
+                if j > 0 { j = j - 1; }
+            }
+
+            mut best_start := start;
+            mut best_end := end;
+            mut best_j := j;
+            mut has_corresp := (j < m && other_flags[j] != 0) || (j > 0 && other_flags[j - 1] != 0);
+
+            // 2) Shift down as far as possible, merging with any following run.
+            while end < n && ids[start] == ids[end] {
+                flags[start] = 0;
+                flags[end] = 1;
+                start = start + 1;
+                end = end + 1;
+                while end < n && flags[end] != 0 { end = end + 1; }
+                while j < m && other_flags[j] != 0 { j = j + 1; }
+                if j < m { j = j + 1; }
+                now_corresp := (j < m && other_flags[j] != 0) || (j > 0 && other_flags[j - 1] != 0);
+                if now_corresp {
+                    has_corresp = true;
+                    best_start = start;
+                    best_end = end;
+                    best_j = j;
+                }
+            }
+
+            // If we didn't grow the run (no merges), settle at either the bottom-most
+            // corresponding-change boundary or the bottom-most position overall.
+            if end - start == run_len {
+                if has_corresp && best_end != end {
+                    // Roll back from [start..end) to [best_start..best_end).
+                    mut k := start;
+                    while k < end { flags[k] = 0; k = k + 1; }
+                    k = best_start;
+                    while k < best_end { flags[k] = 1; k = k + 1; }
+                    end = best_end;
+                    j = best_j;
+                }
+                break;
+            }
+        }
+        i = end;
+    }
+}
+
+struct MidDiff {
+    prefix_bytes: u64,
+    prefix_lines: u64,
+    suf_a: u64,
+    suf_b: u64,
+    la: LineIndex,
+    lb: LineIndex,
+    del_a: []u8,
+    ins_b: []u8
+}
+
+fn compute_mid_diff(old: &[u8], new: &[u8]) -> MidDiff {
+    mut p := common_prefix_bytes(old, new);
+    // Rewind `p` to the start of its line so prefix always ends right after '\n' (or at 0).
+    while p > 0 && old[p - 1] != 10 {
+        p = p - 1;
+    }
+
+    suf_len := common_suffix_bytes(old, p, new, p);
+    mut suf_a := old.len().wrap_sub(suf_len);
+    mut suf_b := new.len().wrap_sub(suf_len);
+    if suf_len > 0 {
+        at_boundary := (suf_a == p || old[suf_a - 1] == 10) && (suf_b == p || new[suf_b - 1] == 10);
+        if !at_boundary {
+            // Advance past the next '\n' (or to EOF if none).
+            while suf_a < old.len() && old[suf_a] != 10 {
+                suf_a = suf_a + 1;
+                suf_b = suf_b + 1;
+            }
+            if suf_a < old.len() {
+                suf_a = suf_a + 1;
+                suf_b = suf_b + 1;
+            }
+        }
+    }
+
+    prefix_lines := count_nl_avx2(old, 0, p);
+    la := index_lines_range(old, p, suf_a);
+    lb := index_lines_range(new, p, suf_b);
+    na := la.hashes.len();
+    nb := lb.hashes.len();
+
+    mut del_a := []u8::with_capacity(na);
+    mut ins_b := []u8::with_capacity(nb);
+    mut i: u64 = 0;
+    while i < na { del_a.push(0); i = i + 1; }
+    mut j: u64 = 0;
+    while j < nb { ins_b.push(0); j = j + 1; }
+
+    if na == 0 {
+        j = 0;
+        while j < nb { ins_b[j] = 1; j = j + 1; }
+        return MidDiff { prefix_bytes: p, prefix_lines, suf_a, suf_b, la, lb, del_a, ins_b };
+    }
+    if nb == 0 {
+        i = 0;
+        while i < na { del_a[i] = 1; i = i + 1; }
+        return MidDiff { prefix_bytes: p, prefix_lines, suf_a, suf_b, la, lb, del_a, ins_b };
+    }
+
+    // Build compact equivalence-class hash table over A's lines only (L2-resident).
+    cap := next_pow2(na.wrap_mul(2).wrap_add(4));
+    mask := cap.wrap_sub(1);
+    mut slots := []u32::with_capacity(cap);
+    mut z: u64 = 0;
+    while z < cap { slots.push(0); z = z + 1; }
+
+    mut u_hash := []u64::with_capacity(na + 1);
+    mut u_off := []u64::with_capacity(na + 1);
+    mut u_len := []u32::with_capacity(na + 1);
+    mut u_cnt_b := []u32::with_capacity(na + 1);
+    u_hash.push(0); u_off.push(0); u_len.push(0); u_cnt_b.push(0);
+
+    mut id_a := []u32::with_capacity(na);
+    mut id_b := []u32::with_capacity(nb);
+
+    base_a := old.data_addr();
+    base_b := new.data_addr();
+
+    i = 0;
+    while i < na {
+        h := la.hashes[i];
+        off_i := la.offs[i];
+        len_i := la.offs[i + 1].wrap_sub(off_i);
+        mut slot := h & mask;
+        mut assigned: u32 = 0;
+        loop {
+            cur := slots[slot];
+            if cur == 0 {
+                assigned = u_hash.len().u32();
+                slots[slot] = assigned;
+                u_hash.push(h);
+                u_off.push(off_i);
+                u_len.push(len_i.u32());
+                u_cnt_b.push(0);
+                break;
+            }
+            cu := cur.u64();
+            if u_hash[cu] == h && u_len[cu].u64() == len_i && raw_memeq(base_a.wrap_add(u_off[cu]), base_a.wrap_add(off_i), len_i) {
+                assigned = cur;
+                break;
+            }
+            slot = slot.wrap_add(1) & mask;
+        }
+        id_a.push(assigned);
+        i = i + 1;
+    }
+
+    // Probe B's lines against A's table (B-only lines get id = 0 without touching `slots`).
+    j = 0;
+    while j < nb {
+        h := lb.hashes[j];
+        off_j := lb.offs[j];
+        len_j := lb.offs[j + 1].wrap_sub(off_j);
+        mut slot := h & mask;
+        mut found: u32 = 0;
+        loop {
+            cur := slots[slot];
+            if cur == 0 { break; }
+            cu := cur.u64();
+            if u_hash[cu] == h && u_len[cu].u64() == len_j && raw_memeq(base_a.wrap_add(u_off[cu]), base_b.wrap_add(off_j), len_j) {
+                found = cur;
+                u_cnt_b[cu] = u_cnt_b[cu].wrap_add(1);
+                break;
+            }
+            slot = slot.wrap_add(1) & mask;
+        }
+        id_b.push(found);
+        j = j + 1;
+    }
+
+    // Discard theorem: lines absent from the opposite file can never belong to any LCS.
+    mut fa := []u32::with_capacity(na);
+    mut fa_idx := []u32::with_capacity(na);
+    i = 0;
+    while i < na {
+        id := id_a[i];
+        if u_cnt_b[id.u64()] == 0 {
+            del_a[i] = 1;
+        } else {
+            fa.push(id);
+            fa_idx.push(i.u32());
+        }
+        i = i + 1;
+    }
+
+    mut fb := []u32::with_capacity(nb);
+    mut fb_idx := []u32::with_capacity(nb);
+    j = 0;
+    while j < nb {
+        id := id_b[j];
+        if id == 0 {
+            ins_b[j] = 1;
+        } else {
+            fb.push(id);
+            fb_idx.push(j.u32());
+        }
+        j = j + 1;
+    }
+
+    // Fast prefix/suffix trim on filtered equivalence IDs (often solves sparse-edit diffs with D = 0!).
+    mut a0: u64 = 0;
+    mut a1 := fa.len();
+    mut b0: u64 = 0;
+    mut b1 := fb.len();
+    while a0 < a1 && b0 < b1 && fa[a0] == fb[b0] {
+        a0 = a0 + 1;
+        b0 = b0 + 1;
+    }
+    while a1 > a0 && b1 > b0 && fa[a1 - 1] == fb[b1 - 1] {
+        a1 = a1 - 1;
+        b1 = b1 - 1;
+    }
+
+    if a0 >= a1 {
+        mut k := b0;
+        while k < b1 { ins_b[fb_idx[k].u64()] = 1; k = k + 1; }
+    } else if b0 >= b1 {
+        mut k := a0;
+        while k < a1 { del_a[fa_idx[k].u64()] = 1; k = k + 1; }
+    } else {
+        // Allocate reusable Myers frontier arrays once.
+        rem_half := ((a1 - a0) + (b1 - b0) + 1) / 2;
+        cap_d := if rem_half.i64() < MYERS_BUDGET { rem_half.i64() } else { MYERS_BUDGET };
+        off := cap_d + 2;
+        vlen := (2 * cap_d + 6).u64();
+        mut vf := []i64::with_capacity(vlen);
+        mut vb := []i64::with_capacity(vlen);
+        mut vi: u64 = 0;
+        while vi < vlen { vf.push(0); vb.push(0); vi = vi + 1; }
+        myers_dc(&fa[..], &fa_idx[..], a0, a1, &fb[..], &fb_idx[..], b0, b1, u_hash.len(), &mut del_a, &mut ins_b, &mut vf, &mut vb, off);
+    }
+
+    // Canonical GNU diff hunk boundary shifting.
+    shift_boundaries(&mut del_a, &id_a[..], &ins_b[..]);
+    shift_boundaries(&mut ins_b, &id_b[..], &del_a[..]);
+
+    MidDiff { prefix_bytes: p, prefix_lines, suf_a, suf_b, la, lb, del_a, ins_b }
+}
+
+// ================================================================================================
+// 4. Streaming AVX2 Synchronized Fast-Path (Zero Hashing / Zero Line-Table Allocation!)
+// ================================================================================================
+
+$copy struct SyncEdit {
+    a_b0: u64,
+    a_b1: u64,
+    b_b0: u64,
+    b_b1: u64,
+    a_l0: u64, // 0-based line start in old
+    a_cnt: u64,
+    b_l0: u64, // 0-based line start in new
+    b_cnt: u64
+}
+
+// Fused AVX2 64B-unrolled equal-prefix scan + newline counter starting at `(a0, b0)`.
+// Returns `(matched_bytes, newlines_in_matched_prefix)`.
+fn scan_eq_and_count_nl(old: &[u8], a0: u64, new: &[u8], b0: u64) -> (u64, u64) {
+    rem_a := old.len().wrap_sub(a0);
+    rem_b := new.len().wrap_sub(b0);
+    lim := if rem_a < rem_b { rem_a } else { rem_b };
+    if lim == 0 { return (0, 0); }
+    ba := old.data_addr().wrap_add(a0);
+    bb := new.data_addr().wrap_add(b0);
+    mut i: u64 = 0;
+    mut nl_cnt: u64 = 0;
+    while i + 64 <= lim {
+        nl := u8x32::splat(10);
+        va0 := u8x32::load(blk32_at(ba, i), 0);
+        vb0 := u8x32::load(blk32_at(bb, i), 0);
+        m0 := va0.eq(vb0).bitmask();
+        if m0 != 0xFFFFFFFF {
+            tz := (m0 ^ 0xFFFFFFFF).trailing_zeros().u64();
+            if tz > 0 {
+                nlm := va0.eq(nl).bitmask() & ((1u64 << tz).wrap_sub(1));
+                nl_cnt = nl_cnt + nlm.count_ones().u64();
+            }
+            return (i + tz, nl_cnt);
+        }
+        va1 := u8x32::load(blk32_at(ba, i + 32), 0);
+        vb1 := u8x32::load(blk32_at(bb, i + 32), 0);
+        m1 := va1.eq(vb1).bitmask();
+        if m1 != 0xFFFFFFFF {
+            nlm0 := va0.eq(nl).bitmask();
+            nl_cnt = nl_cnt + nlm0.count_ones().u64();
+            tz := (m1 ^ 0xFFFFFFFF).trailing_zeros().u64();
+            if tz > 0 {
+                nlm1 := va1.eq(nl).bitmask() & ((1u64 << tz).wrap_sub(1));
+                nl_cnt = nl_cnt + nlm1.count_ones().u64();
+            }
+            return (i + 32 + tz, nl_cnt);
+        }
+        nl_cnt = nl_cnt + va0.eq(nl).bitmask().count_ones().u64() + va1.eq(nl).bitmask().count_ones().u64();
+        i = i + 64;
+    }
+    while i + 32 <= lim {
+        nl := u8x32::splat(10);
+        va := u8x32::load(blk32_at(ba, i), 0);
+        vb := u8x32::load(blk32_at(bb, i), 0);
+        m := va.eq(vb).bitmask();
+        if m != 0xFFFFFFFF {
+            tz := (m ^ 0xFFFFFFFF).trailing_zeros().u64();
+            if tz > 0 {
+                nlm := va.eq(nl).bitmask() & ((1u64 << tz).wrap_sub(1));
+                nl_cnt = nl_cnt + nlm.count_ones().u64();
+            }
+            return (i + tz, nl_cnt);
+        }
+        nl_cnt = nl_cnt + va.eq(nl).bitmask().count_ones().u64();
+        i = i + 32;
+    }
+    while i < lim {
+        c := read_u8_at(ba.wrap_add(i));
+        if c != read_u8_at(bb.wrap_add(i)) {
+            return (i, nl_cnt);
+        }
+        if c == 10 { nl_cnt = nl_cnt + 1; }
+        i = i + 1;
+    }
+    (i, nl_cnt)
+}
+
+// Find byte offset immediately after the line starting at `pos` (including '\n' if present).
+fn next_line_end(buf: &[u8], pos: u64) -> u64 {
+    n := buf.len();
+    if pos >= n { return n; }
+    base := buf.data_addr();
+    mut i := pos;
+    while i + 32 <= n {
+        nl := u8x32::splat(10);
+        m := u8x32::load(blk32_at(base, i), 0).eq(nl).bitmask();
+        if m != 0 {
+            return i + m.trailing_zeros().u64() + 1;
+        }
+        i = i + 32;
+    }
+    while i < n {
+        if buf[i] == 10 { return i + 1; }
+        i = i + 1;
+    }
+    n
+}
+
+// Verify that starting at `(pa, pb)`, `old` and `new` have at least `min_lines` identical
+// full lines (or match identically all the way to simultaneous EOF).
+fn verify_sync_anchor(old: &[u8], pa: u64, new: &[u8], pb: u64, min_lines: u64) -> bool {
+    na := old.len();
+    nb := new.len();
+    if pa == na && pb == nb { return true; }
+    if pa == na || pb == nb { return false; }
+    mut a := pa;
+    mut b := pb;
+    mut lines: u64 = 0;
+    ba := old.data_addr();
+    bb := new.data_addr();
+    while lines < min_lines {
+        if a == na && b == nb { return true; }
+        if a == na || b == nb { return false; }
+        ea := next_line_end(old, a);
+        eb := next_line_end(new, b);
+        la := ea - a;
+        lb := eb - b;
+        if la != lb || !raw_memeq(ba.wrap_add(a), bb.wrap_add(b), la) {
+            return false;
+        }
+        a = ea;
+        b = eb;
+        lines = lines + 1;
+    }
+    true
+}
+
+// Attempt zero-hash streaming AVX2 diff over sparse local edits (1-2 line ins/del/replace).
+// Returns `(true, edits)` on guaranteed-optimal sync, or `(false, empty)` to fall back to Myers.
+fn try_streaming_sync(old: &[u8], new: &[u8]) -> (bool, []SyncEdit) {
+    mut edits := []SyncEdit();
+    na := old.len();
+    nb := new.len();
+    mut a: u64 = 0;
+    mut b: u64 = 0;
+    mut la: u64 = 0;
+    mut lb: u64 = 0;
+
+    while a < na || b < nb {
+        (eq_b, eq_nl) := scan_eq_and_count_nl(old, a, new, b);
+        mut pa := a + eq_b;
+        mut pb := b + eq_b;
+        la = la + eq_nl;
+        lb = lb + eq_nl;
+
+        if pa == na && pb == nb {
+            break;
+        }
+
+        // Rewind to the start of the current line (never crossing a '\n' or before `(a, b)`).
+        while pa > a && old[pa - 1] != 10 {
+            pa = pa - 1;
+            pb = pb - 1;
+        }
+
+        // Precompute up to 3 line boundaries in each file from `(pa, pb)`.
+        mut a_ends := [pa, pa, pa, pa];
+        mut a_avail: u64 = 0;
+        mut cur := pa;
+        while a_avail < 3 && cur < na {
+            cur = next_line_end(old, cur);
+            a_avail = a_avail + 1;
+            a_ends[a_avail] = cur;
+        }
+
+        mut b_ends := [pb, pb, pb, pb];
+        mut b_avail: u64 = 0;
+        cur = pb;
+        while b_avail < 3 && cur < nb {
+            cur = next_line_end(new, cur);
+            b_avail = b_avail + 1;
+            b_ends[b_avail] = cur;
+        }
+
+        // Try candidate local edits ordered strictly by edit cost `da + db` (1, then 2, then 3, then 4).
+        mut matched := false;
+        mut best_da: u64 = 0;
+        mut best_db: u64 = 0;
+
+        // Cost 1: (1,0), (0,1)
+        if !matched && a_avail >= 1 && verify_sync_anchor(old, a_ends[1], new, pb, 3) {
+            matched = true; best_da = 1; best_db = 0;
+        }
+        if !matched && b_avail >= 1 && verify_sync_anchor(old, pa, new, b_ends[1], 3) {
+            matched = true; best_da = 0; best_db = 1;
+        }
+        // Cost 2: (1,1), (2,0), (0,2)
+        if !matched && a_avail >= 1 && b_avail >= 1 && verify_sync_anchor(old, a_ends[1], new, b_ends[1], 3) {
+            matched = true; best_da = 1; best_db = 1;
+        }
+        if !matched && a_avail >= 2 && verify_sync_anchor(old, a_ends[2], new, pb, 4) {
+            matched = true; best_da = 2; best_db = 0;
+        }
+        if !matched && b_avail >= 2 && verify_sync_anchor(old, pa, new, b_ends[2], 4) {
+            matched = true; best_da = 0; best_db = 2;
+        }
+        // Cost 3: (2,1), (1,2)
+        if !matched && a_avail >= 2 && b_avail >= 1 && verify_sync_anchor(old, a_ends[2], new, b_ends[1], 4) {
+            matched = true; best_da = 2; best_db = 1;
+        }
+        if !matched && a_avail >= 1 && b_avail >= 2 && verify_sync_anchor(old, a_ends[1], new, b_ends[2], 4) {
+            matched = true; best_da = 1; best_db = 2;
+        }
+        // Cost 4: (2,2)
+        if !matched && a_avail >= 2 && b_avail >= 2 && verify_sync_anchor(old, a_ends[2], new, b_ends[2], 4) {
+            matched = true; best_da = 2; best_db = 2;
+        }
+
+        if !matched {
+            return (false, []SyncEdit());
+        }
+
+        // Guard: for pure delete/insert, ensure the deleted/inserted line doesn't match the line
+        // right after so we never break GNU diff's canonical bottom-shifted placement.
+        if best_da > 0 && best_db == 0 && a_ends[best_da] < na {
+            e_next := next_line_end(old, a_ends[best_da]);
+            l0 := a_ends[1] - pa;
+            ln := e_next - a_ends[best_da];
+            if l0 == ln && raw_memeq(old.data_addr().wrap_add(pa), old.data_addr().wrap_add(a_ends[best_da]), l0) {
+                return (false, []SyncEdit());
+            }
+        }
+        if best_db > 0 && best_da == 0 && b_ends[best_db] < nb {
+            e_next := next_line_end(new, b_ends[best_db]);
+            l0 := b_ends[1] - pb;
+            ln := e_next - b_ends[best_db];
+            if l0 == ln && raw_memeq(new.data_addr().wrap_add(pb), new.data_addr().wrap_add(b_ends[best_db]), l0) {
+                return (false, []SyncEdit());
+            }
+        }
+
+        edits.push(SyncEdit {
+            a_b0: pa,
+            a_b1: a_ends[best_da],
+            b_b0: pb,
+            b_b1: b_ends[best_db],
+            a_l0: la,
+            a_cnt: best_da,
+            b_l0: lb,
+            b_cnt: best_db
+        });
+        a = a_ends[best_da];
+        b = b_ends[best_db];
+        la = la + best_da;
+        lb = lb + best_db;
+    }
+
+    (true, edits)
+}
+
+// Emit lines in `buf[s..e]` with prefix byte `pref` (`' '`, `'-'`, or `'+'`).
+fn emit_span_lines(out: &mut []u8, buf: &[u8], s_in: u64, e_in: u64, pref: u8) {
+    mut cur := s_in;
+    while cur < e_in {
+        nxt := next_line_end(buf, cur);
+        end := if nxt < e_in { nxt } else { e_in };
+        emit_line(out, pref, &buf[cur..end]);
+        cur = end;
+    }
+}
+
+// Rewind up to `want` full lines before byte offset `p` in `buf`. Returns `(start_byte, lines_rewound)`.
+fn rewind_lines(buf: &[u8], p: u64, want: u64) -> (u64, u64) {
+    mut cur := p;
+    mut got: u64 = 0;
+    while cur > 0 && got < want {
+        cur = cur - 1; // skip '\n' of previous line
+        while cur > 0 && buf[cur - 1] != 10 {
+            cur = cur - 1;
+        }
+        got = got + 1;
+    }
+    (cur, got)
+}
+
+// Advance up to `want` full lines after byte offset `p` in `buf`. Returns `(end_byte, lines_advanced)`.
+fn advance_lines(buf: &[u8], p: u64, want: u64) -> (u64, u64) {
+    n := buf.len();
+    mut cur := p;
+    mut got: u64 = 0;
+    while cur < n && got < want {
+        cur = next_line_end(buf, cur);
+        got = got + 1;
+    }
+    (cur, got)
+}
+
+fn format_sync_edits(
+    old: &[u8], new: &[u8],
+    edits: &[SyncEdit],
+    header_a: &[u8], header_b: &[u8],
+    context: u64, out: &mut []u8
+) {
+    n_ed := edits.len();
+    out.try_reserve(n_ed.wrap_mul(context.wrap_mul(100).wrap_add(200)).wrap_add(256)).ignore();
+    out.append(b"--- ");
+    out.append(header_a);
+    out.push(10);
+    out.append(b"+++ ");
+    out.append(header_b);
+    out.push(10);
+
+    mut idx: u64 = 0;
+    while idx < n_ed {
+        first := edits[idx];
+        mut last_idx := idx;
+        while last_idx + 1 < n_ed {
+            cur := edits[last_idx];
+            nxt := edits[last_idx + 1];
+            gap_lines := nxt.a_l0.wrap_sub(cur.a_l0 + cur.a_cnt);
+            if gap_lines <= context.wrap_mul(2) {
+                last_idx = last_idx + 1;
+            } else {
+                break;
+            }
+        }
+        last := edits[last_idx];
+
+        (lead_b, lead_cnt) := rewind_lines(old, first.a_b0, context);
+        (trail_b, trail_cnt) := advance_lines(old, last.a_b1, context);
+
+        a_start_1 := first.a_l0 + 1 - lead_cnt;
+        b_start_1 := first.b_l0 + 1 - lead_cnt;
+        a_total := (last.a_l0 + last.a_cnt - first.a_l0) + lead_cnt + trail_cnt;
+        b_total := (last.b_l0 + last.b_cnt - first.b_l0) + lead_cnt + trail_cnt;
+
+        out.append(b"@@ -");
+        emit_range(out, a_start_1, a_total);
+        out.append(b" +");
+        emit_range(out, b_start_1, b_total);
+        out.append(b" @@\n");
+
+        // Leading context
+        emit_span_lines(out, old, lead_b, first.a_b0, 32);
+
+        // Edits and intervening context
+        mut k := idx;
+        while k <= last_idx {
+            ed := edits[k];
+            if ed.a_b0 < ed.a_b1 {
+                emit_span_lines(out, old, ed.a_b0, ed.a_b1, 45);
+            }
+            if ed.b_b0 < ed.b_b1 {
+                emit_span_lines(out, new, ed.b_b0, ed.b_b1, 43);
+            }
+            if k < last_idx {
+                nxt := edits[k + 1];
+                emit_span_lines(out, old, ed.a_b1, nxt.a_b0, 32);
+            }
+            k = k + 1;
+        }
+
+        // Trailing context
+        emit_span_lines(out, old, last.a_b1, trail_b, 32);
+
+        idx = last_idx + 1;
+    }
+}
+
+// ================================================================================================
+// 5. Unified Diff Formatter (100% GNU `diff -u` Compatible) & Public Diff APIs
+// ================================================================================================
+
+fn append_u64(out: &mut []u8, v_in: u64) {
+    if v_in == 0 {
+        out.push(48);
+        return;
+    }
+    mut tmp := [0u8; 24];
+    mut n: u64 = 0;
+    mut v := v_in;
+    while v > 0 {
+        tmp[n] = (48 + (v % 10)).u8();
+        v = v / 10;
+        n = n + 1;
+    }
+    while n > 0 {
+        n = n - 1;
+        out.push(tmp[n]);
+    }
+}
+
+fn append_u64_pad(out: &mut []u8, v_in: u64, width: u64) {
+    mut tmp := [48u8; 24];
+    mut pos := width;
+    mut v := v_in;
+    while pos > 0 {
+        pos = pos - 1;
+        tmp[pos] = (48 + (v % 10)).u8();
+        v = v / 10;
+    }
+    out.append(&tmp[..width]);
+}
+
+// Howard Hinnant civil-from-days UTC timestamp formatter matching GNU `diff -u`:
+// `YYYY-MM-DD HH:MM:SS.NNNNNNNNN +0000`
+fn append_utc_mtime(out: &mut []u8, sec: u64, nsec: u64) {
+    days := (sec / 86400).i64();
+    rem := sec % 86400;
+    hour := rem / 3600;
+    min := (rem % 3600) / 60;
+    s := rem % 60;
+
+    z := days + 719468;
+    era := (if z >= 0 { z } else { z - 146096 }) / 146097;
+    doe := (z - era * 146097).u64();
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    mut y := yoe.i64() + era * 400;
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp := (5 * doy + 2) / 153;
+    day := doy - (153 * mp + 2) / 5 + 1;
+    month := if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 { y = y + 1; }
+
+    append_u64_pad(out, y.u64(), 4);
+    out.push(45);
+    append_u64_pad(out, month, 2);
+    out.push(45);
+    append_u64_pad(out, day, 2);
+    out.push(32);
+    append_u64_pad(out, hour, 2);
+    out.push(58);
+    append_u64_pad(out, min, 2);
+    out.push(58);
+    append_u64_pad(out, s, 2);
+    out.push(46);
+    append_u64_pad(out, nsec % 1000000000, 9);
+    out.append(b" +0000");
+}
+
+fn emit_range(out: &mut []u8, start_1based: u64, count: u64) {
+    if count == 1 {
+        append_u64(out, start_1based);
+    } else if count == 0 {
+        append_u64(out, if start_1based > 0 { start_1based - 1 } else { 0 });
+        out.push(44);
+        out.push(48);
+    } else {
+        append_u64(out, start_1based);
+        out.push(44);
+        append_u64(out, count);
+    }
+}
+
+fn emit_line(out: &mut []u8, prefix: u8, line: &[u8]) {
+    out.push(prefix);
+    out.append(line);
+    if line.len() == 0 || line[line.len() - 1] != 10 {
+        out.append(b"\n\\ No newline at end of file\n");
+    }
+}
+
+// Collect up to `need` context lines immediately before byte offset `p` in `buf`.
+fn collect_prefix_context(buf: &[u8], p: u64, need: u64) -> []u64 {
+    mut offs := []u64();
+    if need == 0 || p == 0 { return offs; }
+    // `p` is right after a '\n'. Walk backward over `need` lines.
+    mut cur := p;
+    mut got: u64 = 0;
+    while cur > 0 && got < need {
+        cur = cur - 1; // skip trailing '\n' of previous line
+        while cur > 0 && buf[cur - 1] != 10 {
+            cur = cur - 1;
+        }
+        got = got + 1;
+    }
+    // Scan forward from `cur` to `p` collecting exact line offsets (got + 1 entries).
+    offs.push(cur);
+    mut k := cur;
+    while k < p {
+        if buf[k] == 10 {
+            offs.push(k + 1);
+        }
+        k = k + 1;
+    }
+    offs
+}
+
+// Collect up to `need` context lines immediately after byte offset `suf` in `buf`.
+fn collect_suffix_context(buf: &[u8], suf: u64, need: u64) -> []u64 {
+    mut offs := []u64();
+    if need == 0 || suf >= buf.len() { return offs; }
+    offs.push(suf);
+    mut k := suf;
+    mut got: u64 = 0;
+    while k < buf.len() && got < need {
+        if buf[k] == 10 {
+            offs.push(k + 1);
+            got = got + 1;
+        }
+        k = k + 1;
+    }
+    if got < need && offs[offs.len() - 1] < buf.len() {
+        offs.push(buf.len());
+    }
+    offs
+}
+
+$copy struct HunkSpan {
+    a_start: u64, // 0-based index in trimmed mid A
+    a_end: u64,
+    b_start: u64, // 0-based index in trimmed mid B
+    b_end: u64,
+    pre_ctx: u64, // extra leading context lines needed from trimmed prefix
+    suf_ctx: u64  // extra trailing context lines needed from trimmed suffix
+}
+
+fn format_unified_inner(
+    old: &[u8], new: &[u8],
+    header_a: &[u8], header_b: &[u8],
+    context: u64, out: &mut []u8
+) -> bool {
+    // Fast path: zero-hash AVX2 streaming diff for sparse local edits!
+    (sync_ok, sync_edits) := try_streaming_sync(old, new);
+    if sync_ok {
+        if sync_edits.len() == 0 { return false; }
+        format_sync_edits(old, new, &sync_edits[..], header_a, header_b, context, out);
+        return true;
+    }
+
+    if is_equal(old, new) { return false; }
+
+    md := compute_mid_diff(old, new);
+    na := md.la.hashes.len();
+    nb := md.lb.hashes.len();
+
+    // Collect hunk spans across [0..na) x [0..nb).
+    mut hunks := []HunkSpan();
+    mut i: u64 = 0;
+    mut j: u64 = 0;
+    mut changed_lines: u64 = 0;
+
+    // Walk aligned pairs: whenever del_a[i] == 0 && ins_b[j] == 0, they are an equal line pair.
+    mut in_hunk := false;
+    mut ha0: u64 = 0;
+    mut hb0: u64 = 0;
+    mut ha_last_chg: u64 = 0;
+    mut hb_last_chg: u64 = 0;
+    mut eq_run: u64 = 0;
+
+    while i < na || j < nb {
+        if i < na && md.del_a[i] != 0 {
+            if !in_hunk {
+                in_hunk = true;
+                ha0 = if i > context { i - context } else { 0 };
+                hb0 = if j > context { j - context } else { 0 };
+            }
+            while i < na && md.del_a[i] != 0 { i = i + 1; changed_lines = changed_lines + 1; }
+            ha_last_chg = i;
+            hb_last_chg = j;
+            eq_run = 0;
+        } else if j < nb && md.ins_b[j] != 0 {
+            if !in_hunk {
+                in_hunk = true;
+                ha0 = if i > context { i - context } else { 0 };
+                hb0 = if j > context { j - context } else { 0 };
+            }
+            while j < nb && md.ins_b[j] != 0 { j = j + 1; changed_lines = changed_lines + 1; }
+            ha_last_chg = i;
+            hb_last_chg = j;
+            eq_run = 0;
+        } else {
+            // Equal line pair.
+            i = i + 1;
+            j = j + 1;
+            if in_hunk {
+                eq_run = eq_run + 1;
+                if eq_run > context.wrap_mul(2) {
+                    a_end := ha_last_chg + context;
+                    b_end := hb_last_chg + context;
+                    hunks.push(HunkSpan { a_start: ha0, a_end, b_start: hb0, b_end, pre_ctx: 0, suf_ctx: 0 });
+                    in_hunk = false;
+                }
+            }
+        }
+    }
+    if in_hunk {
+        a_end := if ha_last_chg + context < na { ha_last_chg + context } else { na };
+        b_end := if hb_last_chg + context < nb { hb_last_chg + context } else { nb };
+        hunks.push(HunkSpan { a_start: ha0, a_end, b_start: hb0, b_end, pre_ctx: 0, suf_ctx: 0 });
+    }
+
+    if hunks.len() == 0 { return false; }
+
+    // Pull leading prefix context for the first hunk if it starts near `p`, and trailing
+    // suffix context for the last hunk if it ends near `suf_a`.
+    mut pre_offs := []u64();
+    if hunks[0].a_start == 0 && context > 0 && md.prefix_lines > 0 {
+        // How many equal lines at the start of mid A are already before the first change?
+        mut lead_eq: u64 = 0;
+        while lead_eq < na && lead_eq < nb && md.del_a[lead_eq] == 0 && md.ins_b[lead_eq] == 0 && lead_eq < context {
+            lead_eq = lead_eq + 1;
+        }
+        need := context.wrap_sub(lead_eq);
+        if need > 0 {
+            pre_offs = collect_prefix_context(old, md.prefix_bytes, need);
+            if pre_offs.len() > 1 {
+                hunks[0].pre_ctx = pre_offs.len() - 1;
+            }
+        }
+    }
+
+    mut suf_offs := []u64();
+    last_hi := hunks.len() - 1;
+    if hunks[last_hi].a_end == na && context > 0 && md.suf_a < old.len() {
+        mut trail_eq: u64 = 0;
+        mut ai := na;
+        mut bi := nb;
+        while ai > 0 && bi > 0 && md.del_a[ai - 1] == 0 && md.ins_b[bi - 1] == 0 && trail_eq < context {
+            ai = ai - 1;
+            bi = bi - 1;
+            trail_eq = trail_eq + 1;
+        }
+        need := context.wrap_sub(trail_eq);
+        if need > 0 {
+            suf_offs = collect_suffix_context(old, md.suf_a, need);
+            if suf_offs.len() > 1 {
+                hunks[last_hi].suf_ctx = suf_offs.len() - 1;
+            }
+        }
+    }
+
+    // Reserve output buffer generously to avoid reallocations.
+    out.try_reserve(changed_lines.wrap_mul(96).wrap_add(hunks.len().wrap_mul(context.wrap_mul(96).wrap_add(64))).wrap_add(256)).ignore();
+
+    out.append(b"--- ");
+    out.append(header_a);
+    out.push(10);
+    out.append(b"+++ ");
+    out.append(header_b);
+    out.push(10);
+
+    mut hi: u64 = 0;
+    while hi < hunks.len() {
+        hk := hunks[hi];
+        a_cnt := hk.pre_ctx + (hk.a_end - hk.a_start) + hk.suf_ctx;
+        b_cnt := hk.pre_ctx + (hk.b_end - hk.b_start) + hk.suf_ctx;
+        a_1 := md.prefix_lines + hk.a_start + 1 - hk.pre_ctx;
+        b_1 := md.prefix_lines + hk.b_start + 1 - hk.pre_ctx;
+
+        out.append(b"@@ -");
+        emit_range(out, a_1, a_cnt);
+        out.append(b" +");
+        emit_range(out, b_1, b_cnt);
+        out.append(b" @@\n");
+
+        // Leading trimmed-prefix context lines.
+        if hk.pre_ctx > 0 {
+            mut pi: u64 = 0;
+            while pi < hk.pre_ctx {
+                emit_line(out, 32, &old[pre_offs[pi]..pre_offs[pi + 1]]);
+                pi = pi + 1;
+            }
+        }
+
+        // Hunk body inside trimmed mid.
+        mut ai := hk.a_start;
+        mut bi := hk.b_start;
+        while ai < hk.a_end || bi < hk.b_end {
+            if ai < hk.a_end && md.del_a[ai] != 0 {
+                while ai < hk.a_end && md.del_a[ai] != 0 {
+                    emit_line(out, 45, &old[md.la.offs[ai]..md.la.offs[ai + 1]]);
+                    ai = ai + 1;
+                }
+            } else if bi < hk.b_end && md.ins_b[bi] != 0 {
+                while bi < hk.b_end && md.ins_b[bi] != 0 {
+                    emit_line(out, 43, &new[md.lb.offs[bi]..md.lb.offs[bi + 1]]);
+                    bi = bi + 1;
+                }
+            } else {
+                emit_line(out, 32, &old[md.la.offs[ai]..md.la.offs[ai + 1]]);
+                ai = ai + 1;
+                bi = bi + 1;
+            }
+        }
+
+        // Trailing trimmed-suffix context lines.
+        if hk.suf_ctx > 0 {
+            mut si: u64 = 0;
+            while si < hk.suf_ctx {
+                emit_line(out, 32, &old[suf_offs[si]..suf_offs[si + 1]]);
+                si = si + 1;
+            }
+        }
+        hi = hi + 1;
+    }
+    true
+}
+
+// Compute a GNU `diff -u` compatible unified diff between `old` and `new`.
+// Returns `true` if the inputs differ (and appends the diff into `out`), `false` if identical.
+pub fn diff_unified(
+    old: &[u8], new: &[u8],
+    old_label: &[u8], new_label: &[u8],
+    context: u64, out: &mut []u8
+) -> bool {
+    format_unified_inner(old, new, old_label, new_label, context, out)
+}
+
+// Compute insertions, deletions, and hunk count between `old` and `new`.
+pub fn diff_stat(old: &[u8], new: &[u8]) -> DiffStat {
+    (sync_ok, sync_edits) := try_streaming_sync(old, new);
+    if sync_ok {
+        if sync_edits.len() == 0 {
+            return DiffStat { insertions: 0, deletions: 0, hunks: 0, changed: false };
+        }
+        mut ins: u64 = 0;
+        mut del: u64 = 0;
+        mut hunks: u64 = 1;
+        mut k: u64 = 0;
+        while k < sync_edits.len() {
+            ins = ins + sync_edits[k].b_cnt;
+            del = del + sync_edits[k].a_cnt;
+            if k > 0 {
+                prev := sync_edits[k - 1];
+                gap := sync_edits[k].a_l0.wrap_sub(prev.a_l0 + prev.a_cnt);
+                if gap > 6 { hunks = hunks + 1; }
+            }
+            k = k + 1;
+        }
+        return DiffStat { insertions: ins, deletions: del, hunks, changed: true };
+    }
+    if is_equal(old, new) {
+        return DiffStat { insertions: 0, deletions: 0, hunks: 0, changed: false };
+    }
+    md := compute_mid_diff(old, new);
+    na := md.la.hashes.len();
+    nb := md.lb.hashes.len();
+    mut ins: u64 = 0;
+    mut del: u64 = 0;
+    mut hunks: u64 = 0;
+    mut i: u64 = 0;
+    mut j: u64 = 0;
+    mut in_h := false;
+    mut eq_run: u64 = 0;
+    while i < na || j < nb {
+        if i < na && md.del_a[i] != 0 {
+            if !in_h { in_h = true; hunks = hunks + 1; }
+            while i < na && md.del_a[i] != 0 { del = del + 1; i = i + 1; }
+            eq_run = 0;
+        } else if j < nb && md.ins_b[j] != 0 {
+            if !in_h { in_h = true; hunks = hunks + 1; }
+            while j < nb && md.ins_b[j] != 0 { ins = ins + 1; j = j + 1; }
+            eq_run = 0;
+        } else {
+            i = i + 1;
+            j = j + 1;
+            if in_h {
+                eq_run = eq_run + 1;
+                if eq_run > 6 { in_h = false; }
+            }
+        }
+    }
+    DiffStat { insertions: ins, deletions: del, hunks, changed: true }
+}
+
+// Compute compact edit spans (0-based line coordinates in `old` and `new`).
+pub fn diff_edits(old: &[u8], new: &[u8]) -> []Edit {
+    mut out := []Edit();
+    if is_equal(old, new) {
+        nl := count_nl_avx2(old, 0, old.len()) + (if old.len() > 0 && old[old.len() - 1] != 10 { 1 } else { 0 });
+        if nl > 0 {
+            out.push(Edit { kind: OP_EQUAL, old_start: 0, old_len: nl, new_start: 0, new_len: nl });
+        }
+        return out;
+    }
+    md := compute_mid_diff(old, new);
+    if md.prefix_lines > 0 {
+        out.push(Edit { kind: OP_EQUAL, old_start: 0, old_len: md.prefix_lines, new_start: 0, new_len: md.prefix_lines });
+    }
+    na := md.la.hashes.len();
+    nb := md.lb.hashes.len();
+    mut i: u64 = 0;
+    mut j: u64 = 0;
+    while i < na || j < nb {
+        if i < na && md.del_a[i] != 0 {
+            s := i;
+            while i < na && md.del_a[i] != 0 { i = i + 1; }
+            out.push(Edit { kind: OP_DELETE, old_start: md.prefix_lines + s, old_len: i - s, new_start: md.prefix_lines + j, new_len: 0 });
+        } else if j < nb && md.ins_b[j] != 0 {
+            s := j;
+            while j < nb && md.ins_b[j] != 0 { j = j + 1; }
+            out.push(Edit { kind: OP_INSERT, old_start: md.prefix_lines + i, old_len: 0, new_start: md.prefix_lines + s, new_len: j - s });
+        } else {
+            sa := i;
+            sb := j;
+            while i < na && j < nb && md.del_a[i] == 0 && md.ins_b[j] == 0 {
+                i = i + 1;
+                j = j + 1;
+            }
+            out.push(Edit { kind: OP_EQUAL, old_start: md.prefix_lines + sa, old_len: i - sa, new_start: md.prefix_lines + sb, new_len: j - sb });
+        }
+    }
+    if md.suf_a < old.len() {
+        suf_lines := count_nl_avx2(old, md.suf_a, old.len()) + (if old[old.len() - 1] != 10 { 1 } else { 0 });
+        if suf_lines > 0 {
+            out.push(Edit { kind: OP_EQUAL, old_start: md.prefix_lines + na, old_len: suf_lines, new_start: md.prefix_lines + nb, new_len: suf_lines });
+        }
+    }
+    out
+}
+
+// ================================================================================================
+// 5. Fast Exact & Fuzzy Edit Alignment (for `borg::edit_file`)
+// ================================================================================================
+
+fn find_exact_avx2(hay: &[u8], ned: &[u8]) -> (bool, u64) {
+    hn := hay.len();
+    nn := ned.len();
+    if nn == 0 { return (true, 0); }
+    if nn > hn { return (false, 0); }
+    b0 := ned[0];
+    b1 := ned[nn - 1];
+    lim := hn - nn + 1;
+    h_addr := hay.data_addr();
+    n_addr := ned.data_addr();
+    mut i: u64 = 0;
+    while i + 32 <= lim {
+        v0 := u8x32::splat(b0);
+        v1 := u8x32::splat(b1);
+        c0 := u8x32::load(blk32_at(h_addr, i), 0);
+        c1 := u8x32::load(blk32_at(h_addr, i + nn - 1), 0);
+        mut m := c0.eq(v0).bitmask() & c1.eq(v1).bitmask();
+        while m != 0 {
+            tz := m.trailing_zeros().u64();
+            pos := i + tz;
+            if nn <= 2 || raw_memeq(h_addr.wrap_add(pos), n_addr, nn) {
+                return (true, pos);
+            }
+            m = m & m.wrap_sub(1);
+        }
+        i = i + 32;
+    }
+    while i < lim {
+        if hay[i] == b0 && hay[i + nn - 1] == b1 && raw_memeq(h_addr.wrap_add(i), n_addr, nn) {
+            return (true, i);
+        }
+        i = i + 1;
+    }
+    (false, 0)
+}
+
+fn trim_ws_bounds(buf: &[u8], s_in: u64, e_in: u64) -> (u64, u64) {
+    mut s := s_in;
+    mut e := e_in;
+    while s < e && (buf[s] == 32 || buf[s] == 9 || buf[s] == 13 || buf[s] == 10) { s = s + 1; }
+    while e > s && (buf[e - 1] == 32 || buf[e - 1] == 9 || buf[e - 1] == 13 || buf[e - 1] == 10) { e = e - 1; }
+    (s, e)
+}
+
+// Locate `needle` inside `haystack`:
+// 1. Exact AVX2 byte search first (`exact: true`, `score: 1000`).
+// 2. Whitespace-trimmed line match (`exact: false`, `score: 950`).
+// 3. Sliding-window trimmed-line similarity match (`score >= 700` out of 1000).
+pub fn edit_match(haystack: &[u8], needle: &[u8]) -> MatchSpan {
+    (ex_ok, ex_pos) := find_exact_avx2(haystack, needle);
+    if ex_ok {
+        sl := count_nl_avx2(haystack, 0, ex_pos) + 1;
+        end_b := ex_pos + needle.len();
+        el := sl + count_nl_avx2(haystack, ex_pos, end_b);
+        return MatchSpan { found: true, exact: true, start_byte: ex_pos, end_byte: end_b, start_line: sl, end_line: el, score: 1000 };
+    }
+    if haystack.len() == 0 || needle.len() == 0 {
+        return MatchSpan { found: false, exact: false, start_byte: 0, end_byte: 0, start_line: 0, end_line: 0, score: 0 };
+    }
+    hl := index_lines_range(haystack, 0, haystack.len());
+    nl := index_lines_range(needle, 0, needle.len());
+    hn := hl.hashes.len();
+    nn := nl.hashes.len();
+    if nn == 0 || nn > hn {
+        return MatchSpan { found: false, exact: false, start_byte: 0, end_byte: 0, start_line: 0, end_line: 0, score: 0 };
+    }
+
+    // Compute trimmed hashes for all lines in haystack and needle.
+    h_base := haystack.data_addr();
+    n_base := needle.data_addr();
+    mut h_th := []u64::with_capacity(hn);
+    mut i: u64 = 0;
+    while i < hn {
+        (ts, te) := trim_ws_bounds(haystack, hl.offs[i], hl.offs[i + 1]);
+        h_th.push(hash_line_raw(h_base.wrap_add(ts), te.wrap_sub(ts)));
+        i = i + 1;
+    }
+    mut n_th := []u64::with_capacity(nn);
+    i = 0;
+    while i < nn {
+        (ts, te) := trim_ws_bounds(needle, nl.offs[i], nl.offs[i + 1]);
+        n_th.push(hash_line_raw(n_base.wrap_add(ts), te.wrap_sub(ts)));
+        i = i + 1;
+    }
+
+    // Sliding window over `hn - nn + 1` candidate starts.
+    mut best_score: u64 = 0;
+    mut best_start: u64 = 0;
+    lim := hn - nn + 1;
+    mut s: u64 = 0;
+    while s < lim {
+        mut matches: u64 = 0;
+        mut k: u64 = 0;
+        while k < nn {
+            if h_th[s + k] == n_th[k] {
+                matches = matches + 1;
+            }
+            k = k + 1;
+        }
+        sc := (matches.wrap_mul(1000)) / nn;
+        if sc > best_score {
+            best_score = sc;
+            best_start = s;
+            if sc == 1000 { break; }
+        }
+        s = s + 1;
+    }
+
+    if best_score >= 700 {
+        final_score := if best_score == 1000 { 950u64 } else { best_score };
+        sb := hl.offs[best_start];
+        eb := hl.offs[best_start + nn];
+        return MatchSpan {
+            found: true,
+            exact: false,
+            start_byte: sb,
+            end_byte: eb,
+            start_line: best_start + 1,
+            end_line: best_start + nn,
+            score: final_score
+        };
+    }
+    MatchSpan { found: false, exact: false, start_byte: 0, end_byte: 0, start_line: 0, end_line: 0, score: best_score }
+}
+
+// ================================================================================================
+// 6. Zero-Copy File Driver (`gdiff` CLI)
+// ================================================================================================
+
+struct MappedFile {
+    ok: bool,
+    mapped: bool,
+    addr: u64,
+    len: u64,
+    mtime_sec: u64,
+    mtime_nsec: u64,
+    owned: []u8
+}
+
+fn eq_lit(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    mut i: u64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn open_input(path: &[u8]) -> MappedFile {
+    if eq_lit(path, b"-") {
+        mut data := []u8();
+        mut tmp := [0u8; 65536];
+        loop {
+            n := host::read_into(0, &mut tmp[..]);
+            if n == 0 || n > 18446744073709547520 { break; }
+            data.append(&tmp[..n]);
+        }
+        len := data.len();
+        return MappedFile { ok: true, mapped: false, addr: 0, len, mtime_sec: 0, mtime_nsec: 0, owned: data };
+    }
+    fd := host::openat(AT_FDCWD_U64, path, 0);
+    if fd <= 18446744073709547520 {
+        mut st: [6]u64 = [0; 6];
+        fst := host::fstat_into(fd, &mut st[..]);
+        if fst == 0 && st[0] == 1 {
+            fsize := st[1];
+            if fsize == 0 {
+                _ := host::close(fd);
+                return MappedFile { ok: true, mapped: false, addr: 0, len: 0, mtime_sec: st[2], mtime_nsec: st[3], owned: []u8() };
+            }
+            addr := unsafe { host::mmap_ro(fd, fsize) };
+            _ := host::close(fd);
+            if addr != 0 && addr <= 18446744073709547520 {
+                return MappedFile { ok: true, mapped: true, addr, len: fsize, mtime_sec: st[2], mtime_nsec: st[3], owned: []u8() };
+            }
+        } else {
+            _ := host::close(fd);
+        }
+    }
+    match fs::read(path) {
+        Ok(b) => {
+            len := b.len();
+            MappedFile { ok: true, mapped: false, addr: 0, len, mtime_sec: 0, mtime_nsec: 0, owned: b }
+        },
+        Err(_) => MappedFile { ok: false, mapped: false, addr: 0, len: 0, mtime_sec: 0, mtime_nsec: 0, owned: []u8() }
+    }
+}
+
+fn close_input(f: &MappedFile) {
+    if f.mapped && f.addr != 0 && f.len > 0 {
+        _ := unsafe { host::munmap(f.addr, f.len) };
+    }
+}
+
+fn input_slice<a>(f: &a MappedFile) -> &a [u8] {
+    if f.mapped {
+        slab_view(f.addr, f.len)
+    } else {
+        &f.owned[..]
+    }
+}
+
+fn build_header(path: &[u8], label: &[u8], has_label: bool, sec: u64, nsec: u64) -> []u8 {
+    mut h := []u8::with_capacity(path.len() + 48);
+    if has_label {
+        h.append(label);
+    } else {
+        h.append(path);
+        h.push(9);
+        append_utc_mtime(&mut h, sec, nsec);
+    }
+    h
+}
+
+// Diff two files (or `-` stdin) and write output to `out_fd`.
+// Returns POSIX `diff` exit status: 0 = identical, 1 = different, 2 = error.
+pub fn diff_files_to_fd(
+    path_a: &[u8], path_b: &[u8],
+    label_a: &[u8], label_b: &[u8],
+    has_label_a: bool, has_label_b: bool,
+    opts: Options, out_fd: u64
+) -> u64 {
+    fa := open_input(path_a);
+    if !fa.ok { return 2; }
+    fb := open_input(path_b);
+    if !fb.ok {
+        close_input(&fa);
+        return 2;
+    }
+
+    sa := input_slice(&fa);
+    sb := input_slice(&fb);
+
+    mut rc: u64 = 0;
+    if opts.brief || opts.report_identical {
+        if is_equal(sa, sb) {
+            if opts.report_identical {
+                mut msg := []u8();
+                msg.append(b"Files ");
+                msg.append(path_a);
+                msg.append(b" and ");
+                msg.append(path_b);
+                msg.append(b" are identical\n");
+                write_all_fd(out_fd, &msg[..]);
+            }
+            rc = 0;
+        } else if opts.brief {
+            mut msg := []u8();
+            msg.append(b"Files ");
+            msg.append(path_a);
+            msg.append(b" and ");
+            msg.append(path_b);
+            msg.append(b" differ\n");
+            write_all_fd(out_fd, &msg[..]);
+            rc = 1;
+        } else if opts.stat {
+            st := diff_stat(sa, sb);
+            mut out := []u8::with_capacity(128);
+            out.append(b" ");
+            out.append(if has_label_b { label_b } else { path_b });
+            out.append(b" | ");
+            append_u64(&mut out, st.insertions + st.deletions);
+            out.append(b" (+");
+            append_u64(&mut out, st.insertions);
+            out.append(b" -");
+            append_u64(&mut out, st.deletions);
+            out.append(b", ");
+            append_u64(&mut out, st.hunks);
+            out.append(b" hunks)\n");
+            write_all_fd(out_fd, &out[..]);
+            rc = 1;
+        } else {
+            ha := build_header(path_a, label_a, has_label_a, fa.mtime_sec, fa.mtime_nsec);
+            hb := build_header(path_b, label_b, has_label_b, fb.mtime_sec, fb.mtime_nsec);
+            mut out := []u8();
+            changed := format_unified_inner(sa, sb, &ha[..], &hb[..], opts.context, &mut out);
+            if changed {
+                write_all_fd(out_fd, &out[..]);
+                rc = 1;
+            }
+        }
+    } else if opts.stat {
+        st := diff_stat(sa, sb);
+        if st.changed {
+            mut out := []u8::with_capacity(128);
+            out.append(b" ");
+            out.append(if has_label_b { label_b } else { path_b });
+            out.append(b" | ");
+            append_u64(&mut out, st.insertions + st.deletions);
+            out.append(b" (+");
+            append_u64(&mut out, st.insertions);
+            out.append(b" -");
+            append_u64(&mut out, st.deletions);
+            out.append(b", ");
+            append_u64(&mut out, st.hunks);
+            out.append(b" hunks)\n");
+            write_all_fd(out_fd, &out[..]);
+            rc = 1;
+        }
+    } else {
+        ha := build_header(path_a, label_a, has_label_a, fa.mtime_sec, fa.mtime_nsec);
+        hb := build_header(path_b, label_b, has_label_b, fb.mtime_sec, fb.mtime_nsec);
+        mut out := []u8();
+        changed := format_unified_inner(sa, sb, &ha[..], &hb[..], opts.context, &mut out);
+        if changed {
+            write_all_fd(out_fd, &out[..]);
+            rc = 1;
+        }
+    }
+
+    close_input(&fa);
+    close_input(&fb);
+    rc
+}

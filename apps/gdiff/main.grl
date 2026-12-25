@@ -1,0 +1,128 @@
+// gdiff: zero-libc AVX2 unified diff CLI (GNU `diff -u` compatible).
+module main;
+use env;
+use host;
+use diff;
+
+fn write_err(s: &[u8]) { diff::write_all_fd(2, s); }
+fn write_out(s: &[u8]) { diff::write_all_fd(1, s); }
+
+fn eq_b(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    mut i: u64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn starts_b(a: &[u8], pre: &[u8]) -> bool {
+    if a.len() < pre.len() { return false; }
+    mut i: u64 = 0;
+    while i < pre.len() {
+        if a[i] != pre[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn parse_u64(s: &[u8]) -> (bool, u64) {
+    if s.len() == 0 { return (false, 0); }
+    mut v: u64 = 0;
+    for c in s {
+        if c < 48 || c > 57 { return (false, 0); }
+        v = v.wrap_mul(10).wrap_add((c - 48).u64());
+    }
+    (true, v)
+}
+
+fn print_help() {
+    write_out(b"gdiff 0.1.0 - zero-libc AVX2 unified diff (GNU diff -u compatible)\n\nUsage: gdiff [OPTIONS] FILE1 FILE2\n\nOptions:\n  -u, --unified              output unified diff with 3 lines of context (default)\n  -U, --unified=<N>          output unified diff with N lines of context\n      --label <LABEL>        use LABEL instead of filename and timestamp (pass twice)\n  -q, --brief                report only whether files differ\n  -s, --report-identical-files  report when two files are identical\n      --stat                 print insertion/deletion summary\n  -V, --version              print version\n  -h, --help                 show this help\n");
+}
+
+fn main() {
+    args := env::args();
+    mut opts := diff::default_options();
+    mut label_a := []u8();
+    mut label_b := []u8();
+    mut label_cnt: u64 = 0;
+    mut files := [][]u8();
+    mut end_opts := false;
+    mut i: u64 = 1;
+
+    while i < args.len() {
+        a := args[i].bytes();
+        if !end_opts && a.len() >= 2 && a[0] == 45 {
+            if eq_b(a, b"--") { end_opts = true; i = i + 1; continue; }
+            if eq_b(a, b"-h") || eq_b(a, b"--help") { print_help(); return; }
+            if eq_b(a, b"-V") || eq_b(a, b"--version") { write_out(b"gdiff 0.1.0\n"); return; }
+            if eq_b(a, b"-u") || eq_b(a, b"--unified") { opts.context = 3; i = i + 1; continue; }
+            if eq_b(a, b"-q") || eq_b(a, b"--brief") { opts.brief = true; i = i + 1; continue; }
+            if eq_b(a, b"-s") || eq_b(a, b"--report-identical-files") { opts.report_identical = true; i = i + 1; continue; }
+            if eq_b(a, b"--stat") { opts.stat = true; i = i + 1; continue; }
+            if eq_b(a, b"-U") {
+                i = i + 1;
+                if i >= args.len() { write_err(b"gdiff: -U requires a number\n"); host::exit(2); }
+                (ok, v) := parse_u64(args[i].bytes());
+                if !ok { write_err(b"gdiff: invalid -U context\n"); host::exit(2); }
+                opts.context = v;
+                i = i + 1;
+                continue;
+            }
+            if starts_b(a, b"-U") && a.len() > 2 {
+                (ok, v) := parse_u64(&a[2..]);
+                if !ok { write_err(b"gdiff: invalid -U context\n"); host::exit(2); }
+                opts.context = v;
+                i = i + 1;
+                continue;
+            }
+            if starts_b(a, b"--unified=") {
+                (ok, v) := parse_u64(&a[10..]);
+                if !ok { write_err(b"gdiff: invalid --unified= value\n"); host::exit(2); }
+                opts.context = v;
+                i = i + 1;
+                continue;
+            }
+            if eq_b(a, b"--label") || eq_b(a, b"-L") {
+                i = i + 1;
+                if i >= args.len() { write_err(b"gdiff: --label requires an argument\n"); host::exit(2); }
+                if label_cnt == 0 { label_a = args[i].bytes().to_vec(); label_cnt = 1; }
+                else if label_cnt == 1 { label_b = args[i].bytes().to_vec(); label_cnt = 2; }
+                else { write_err(b"gdiff: too many --label options\n"); host::exit(2); }
+                i = i + 1;
+                continue;
+            }
+            if starts_b(a, b"--label=") {
+                val := &a[8..];
+                if label_cnt == 0 { label_a = val.to_vec(); label_cnt = 1; }
+                else if label_cnt == 1 { label_b = val.to_vec(); label_cnt = 2; }
+                else { write_err(b"gdiff: too many --label options\n"); host::exit(2); }
+                i = i + 1;
+                continue;
+            }
+            write_err(b"gdiff: unknown option\n");
+            host::exit(2);
+        }
+        files.push(a.to_vec());
+        i = i + 1;
+    }
+
+    if files.len() != 2 {
+        write_err(b"gdiff: expected exactly two file arguments\n");
+        host::exit(2);
+    }
+
+    rc := diff::diff_files_to_fd(
+        &files[0][..], &files[1][..],
+        &label_a[..], &label_b[..],
+        label_cnt >= 1, label_cnt >= 2,
+        opts, 1
+    );
+    if rc == 2 {
+        write_err(b"gdiff: cannot open input file\n");
+    }
+    if rc != 0 {
+        host::exit(rc);
+    }
+}
