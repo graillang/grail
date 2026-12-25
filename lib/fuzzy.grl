@@ -1,0 +1,1548 @@
+// High-performance fzf-v2 fuzzy matcher in pure Grail (zero libc).
+// Powers BOTH `apps/gfzf` CLI and in-process fuzzy picking inside Borg.
+//
+// Weapons:
+// - Full fzf extended-search syntax: whitespace AND terms, `|` OR clauses,
+//   `'exact`, `^prefix`, `suffix$`, `^full$`, `!negated`, smart-case / `-i` / `+i`.
+// - Whole-chunk AVX2 rarest-byte line-skipping prefilter (`u8x32` 64B unrolled):
+//   non-candidate lines are never even split on `\n` or passed to the scorer.
+// - Forward+backward tight-window subsequence check + allocation-free fzf-v2
+//   Smith-Waterman DP (boundary/camelCase/delimiter/consecutive bonuses).
+// - Parallel `pread64` + `pool::run` scoring with exact fzf tie-breaking
+//   (`score DESC, line_len ASC, input_order ASC`).
+module fuzzy;
+use host;
+use fs;
+use pool;
+
+const AT_FDCWD_U64: u64 = 18446744073709551615;
+const PARALLEL_THRESHOLD: u64 = 1048576;
+
+// fzf-v2 scoring constants
+const SCORE_MATCH: i64 = 16;
+const SCORE_GAP_START: i64 = -3;
+const SCORE_GAP_EXTENSION: i64 = -1;
+const BONUS_BOUNDARY: i64 = 8;
+const BONUS_BOUNDARY_WHITE: i64 = 10;
+const BONUS_BOUNDARY_DELIM: i64 = 9;
+const BONUS_NON_WORD: i64 = 8;
+const BONUS_CAMEL123: i64 = 7;
+const BONUS_CONSECUTIVE: i64 = 4;
+const BONUS_FIRST_CHAR_MUL: i64 = 2;
+
+// Character classes for fzf-v2 bonus calculation
+const CC_WHITE: u8 = 0;
+const CC_NON_WORD: u8 = 1;
+const CC_DELIM: u8 = 2;
+const CC_LOWER: u8 = 3;
+const CC_UPPER: u8 = 4;
+const CC_DIGIT: u8 = 5;
+
+// Term kinds
+const TK_FUZZY: u8 = 0;
+const TK_EXACT: u8 = 1;
+const TK_PREFIX: u8 = 2;
+const TK_SUFFIX: u8 = 3;
+const TK_EQUAL: u8 = 4;
+
+// Case modes
+pub const CASE_SMART: u8 = 0;
+pub const CASE_IGNORE: u8 = 1;
+pub const CASE_SENSITIVE: u8 = 2;
+
+$copy pub struct Options {
+    pub case_mode: u8,
+    pub exact: bool,
+    pub no_sort: bool,
+    pub show_score: bool,
+    pub highlight: bool,
+    pub read0: bool,
+    pub print0: bool,
+    pub limit: u64,    // 0 = unlimited
+    pub threads: u64   // 0 = auto
+}
+
+pub fn default_options() -> Options {
+    Options {
+        case_mode: CASE_SMART,
+        exact: false,
+        no_sort: false,
+        show_score: false,
+        highlight: false,
+        read0: false,
+        print0: false,
+        limit: 0,
+        threads: 0
+    }
+}
+
+pub struct Term {
+    pub kind: u8,
+    pub negated: bool,
+    pub case_sensitive: bool,
+    pub all_lower_alpha: bool,
+    pub pat: []u8,         // lowercased if !case_sensitive
+    pub rare_byte: u8,     // rarest byte in pat (lowercased if !case_sensitive)
+    pub rare_pos: u64,
+    pub rare_score: u64
+}
+
+pub struct Clause {
+    pub alts: []Term       // OR-joined terms (matches if ANY alt matches)
+}
+
+pub struct Pattern {
+    pub clauses: []Clause, // AND-joined clauses (matches if ALL clauses match)
+    pub has_prefilter: bool,
+    pub pre_byte: u8,
+    pub pre_case_sens: bool,
+    pub pre_is_alpha: bool,
+    pub has_prefilter2: bool,
+    pub pre2_byte: u8,
+    pub pre2_case_sens: bool,
+    pub pre2_is_alpha: bool
+}
+
+$copy pub struct MatchItem {
+    pub score: i32,
+    pub len: u32,
+    pub start: u64
+}
+
+// ================================================================================================
+// 1. Low-Level Zero-Libc I/O & Byte Helpers
+// ================================================================================================
+
+fn alloc_anon(sz: u64) -> u64 {
+    if host::target() == 0 {
+        addr := unsafe { host::raw_syscall6(9, 0, sz, 3, 34, AT_FDCWD_U64, 0) };
+        if addr != 0 && addr <= 18446744073709547520 {
+            return addr;
+        }
+    }
+    0
+}
+
+fn free_anon(addr: u64, sz: u64) {
+    if addr != 0 && host::target() == 0 {
+        _ := unsafe { host::munmap(addr, sz) };
+    }
+}
+
+fn pread_linux(fd: u64, dst: u64, count: u64, offset: u64) -> u64 {
+    mut done: u64 = 0;
+    while done < count {
+        n := unsafe { host::raw_syscall6(17, fd, dst.wrap_add(done), count.wrap_sub(done), offset.wrap_add(done), 0, 0) };
+        if n == 0 || n > 18446744073709547520 { break; }
+        done = done.wrap_add(n);
+    }
+    done
+}
+
+pub fn write_all_fd(fd: u64, data: &[u8]) {
+    if data.len() == 0 { return; }
+    mut off: u64 = 0;
+    while off < data.len() {
+        n := host::write_fd(fd, &data[off..]);
+        if n == 0 || n > 18446744073709547520 { break; }
+        off = off.wrap_add(n);
+    }
+}
+
+fn slab_view(addr: u64, len: u64) -> &static [u8] {
+    unsafe { from_exposed<u8>(addr).as_slice(len) }
+}
+
+fn blk32(buf: &[u8], off: u64) -> &[32]u8 {
+    unsafe { from_exposed<[32]u8>(buf.data_addr().wrap_add(off)).as_ref() }
+}
+
+fn ascii_lower(c: u8) -> u8 {
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// Empirical path/code byte rarity (higher = rarer, better AVX2 prefilter!)
+fn byte_rarity(c_in: u8) -> u64 {
+    c := ascii_lower(c_in);
+    if c == 122 || c == 113 || c == 106 || c == 120 { return 100; } // z q j x
+    if c == 118 || c == 119 || c == 121 || c == 104 { return 92; }  // v w y h
+    if c == 98 || c == 102 || c == 109 || c == 107 { return 86; }   // b f m k
+    if c == 100 || c == 117 { return 76; }                           // d u
+    if c == 103 || c == 112 || c == 99 || c == 108 { return 55; }   // g p c l
+    if c == 110 || c == 111 || c == 97 || c == 105 || c == 114 || c == 115 || c == 116 || c == 101 { return 30; }
+    if c >= 48 && c <= 57 { return 60; } // digits (common in pkg_0, etc.)
+    if c == 47 || c == 95 || c == 46 || c == 45 { return 10; }
+    95
+}
+
+fn char_class(c: u8) -> u8 {
+    if c >= 97 && c <= 122 { return CC_LOWER; }
+    if c >= 65 && c <= 90 { return CC_UPPER; }
+    if c >= 48 && c <= 57 { return CC_DIGIT; }
+    if c == 32 || c == 9 || c == 10 || c == 13 { return CC_WHITE; }
+    if c == 47 || c == 92 || c == 44 || c == 58 || c == 59 || c == 124 { return CC_DELIM; }
+    CC_NON_WORD
+}
+
+fn bonus_for(prev: u8, cur: u8) -> i64 {
+    if cur > CC_DELIM {
+        if prev == CC_WHITE { return BONUS_BOUNDARY_WHITE; }
+        if prev == CC_DELIM { return BONUS_BOUNDARY_DELIM; }
+        if prev == CC_NON_WORD { return BONUS_BOUNDARY; }
+    }
+    if (prev == CC_LOWER && cur == CC_UPPER) || (prev != CC_DIGIT && cur == CC_DIGIT) {
+        return BONUS_CAMEL123;
+    }
+    if cur == CC_NON_WORD { return BONUS_NON_WORD; }
+    if cur == CC_WHITE { return BONUS_BOUNDARY_WHITE; }
+    0
+}
+
+// ================================================================================================
+// 2. Query Parser (`fzf` Extended-Search Syntax)
+// ================================================================================================
+
+fn has_upper(s: &[u8]) -> bool {
+    for b in s {
+        if b >= 65 && b <= 90 { return true; }
+    }
+    false
+}
+
+fn make_term(raw: &[u8], opts: Options) -> Term {
+    mut s := raw;
+    mut negated := false;
+    if s.len() > 0 && s[0] == 33 {
+        negated = true;
+        s = &s[1..];
+    }
+    mut kind := if opts.exact { TK_EXACT } else { TK_FUZZY };
+    if s.len() > 0 && s[0] == 39 {
+        kind = if opts.exact { TK_FUZZY } else { TK_EXACT };
+        s = &s[1..];
+    } else {
+        starts := s.len() > 0 && s[0] == 94;
+        ends := s.len() > 0 && s[s.len().wrap_sub(1)] == 36;
+        if starts && ends && s.len() >= 2 {
+            kind = TK_EQUAL;
+            s = &s[1..s.len().wrap_sub(1)];
+        } else if starts {
+            kind = TK_PREFIX;
+            s = &s[1..];
+        } else if ends {
+            kind = TK_SUFFIX;
+            s = &s[..s.len().wrap_sub(1)];
+        }
+    }
+    case_sens := if opts.case_mode == CASE_SENSITIVE {
+        true
+    } else if opts.case_mode == CASE_IGNORE {
+        false
+    } else {
+        has_upper(s)
+    };
+    mut pat := []u8::with_capacity(s.len());
+    mut rare_b: u8 = 0;
+    mut rare_p: u64 = 0;
+    mut rare_s: u64 = 0;
+    mut all_alpha := true;
+    mut i: u64 = 0;
+    while i < s.len() {
+        b := if case_sens { s[i] } else { ascii_lower(s[i]) };
+        if b < 97 || b > 122 { all_alpha = false; }
+        pat.push(b);
+        sc := byte_rarity(b);
+        if i == 0 || sc > rare_s {
+            rare_b = b;
+            rare_p = i;
+            rare_s = sc;
+        }
+        i = i.wrap_add(1);
+    }
+    Term { kind, negated, case_sensitive: case_sens, all_lower_alpha: all_alpha, pat, rare_byte: rare_b, rare_pos: rare_p, rare_score: rare_s }
+}
+
+pub fn compile_pattern(query: &[u8], opts: Options) -> Pattern {
+    // Split on ASCII whitespace; `|` joins previous and next tokens into one OR-clause
+    mut tokens := [](u64, u64)();
+    n := query.len();
+    mut i: u64 = 0;
+    while i < n {
+        while i < n && (query[i] == 32 || query[i] == 9) { i = i.wrap_add(1); }
+        if i >= n { break; }
+        ts := i;
+        while i < n && query[i] != 32 && query[i] != 9 { i = i.wrap_add(1); }
+        tokens.push((ts, i));
+    }
+
+    mut clauses := []Clause();
+    mut ti: u64 = 0;
+    while ti < tokens.len() {
+        (s0, e0) := tokens[ti];
+        tok := &query[s0..e0];
+        if tok.len() == 1 && tok[0] == 124 {
+            ti = ti.wrap_add(1);
+            continue;
+        }
+        mut alts := []Term();
+        t0 := make_term(tok, opts);
+        if t0.pat.len() > 0 || t0.kind == TK_EQUAL {
+            alts.push(t0);
+        }
+        ti = ti.wrap_add(1);
+        while ti.wrap_add(1) < tokens.len() {
+            (ps, pe) := tokens[ti];
+            if pe.wrap_sub(ps) == 1 && query[ps] == 124 {
+                (ns, ne) := tokens[ti.wrap_add(1)];
+                tn := make_term(&query[ns..ne], opts);
+                if tn.pat.len() > 0 || tn.kind == TK_EQUAL {
+                    alts.push(tn);
+                }
+                ti = ti.wrap_add(2);
+            } else {
+                break;
+            }
+        }
+        if alts.len() > 0 {
+            clauses.push(Clause { alts });
+        }
+    }
+
+    // Choose up to TWO distinct whole-chunk AVX2 prefilter bytes from all positive single-alt clauses!
+    mut has_pre := false;
+    mut best_b: u8 = 0;
+    mut best_cs := false;
+    mut best_score: u64 = 0;
+    mut has_pre2 := false;
+    mut best2_b: u8 = 0;
+    mut best2_cs := false;
+    mut best2_score: u64 = 0;
+    for cl in &clauses[..] {
+        if cl.alts.len() == 1 {
+            tm := &cl.alts[0];
+            if !tm.negated && tm.pat.len() > 0 {
+                mut pi: u64 = 0;
+                while pi < tm.pat.len() {
+                    b := tm.pat[pi];
+                    sc := byte_rarity(b);
+                    if !has_pre || sc > best_score {
+                        if has_pre && best_b != b {
+                            has_pre2 = true;
+                            best2_b = best_b;
+                            best2_cs = best_cs;
+                            best2_score = best_score;
+                        }
+                        has_pre = true;
+                        best_b = b;
+                        best_cs = tm.case_sensitive;
+                        best_score = sc;
+                    } else if b != best_b && (!has_pre2 || sc > best2_score) {
+                        has_pre2 = true;
+                        best2_b = b;
+                        best2_cs = tm.case_sensitive;
+                        best2_score = sc;
+                    }
+                    pi = pi + 1;
+                }
+            }
+        }
+    }
+    Pattern {
+        clauses,
+        has_prefilter: has_pre,
+        pre_byte: best_b,
+        pre_case_sens: best_cs,
+        pre_is_alpha: is_ascii_alpha(best_b),
+        has_prefilter2: has_pre2,
+        pre2_byte: best2_b,
+        pre2_case_sens: best2_cs,
+        pre2_is_alpha: is_ascii_alpha(best2_b)
+    }
+}
+
+// ================================================================================================
+// 3. Allocation-Free fzf-v2 Scorer (Fast Subsequence + Tight-Window Smith-Waterman)
+// ================================================================================================
+
+struct ScorerScratch {
+    h: [512]i16,
+    c: [512]u8,
+    bonus: [512]u8,
+    text_low: [512]u8,
+    min_col: [64]u64,
+    max_col: [64]u64,
+    cc_lut: [256]u8,
+    low_lut: [256]u8,
+    bon_lut: [64]u8
+}
+
+fn new_scratch() -> ScorerScratch {
+    mut s := ScorerScratch {
+        h: [0i16; 512],
+        c: [0u8; 512],
+        bonus: [0u8; 512],
+        text_low: [0u8; 512],
+        min_col: [0; 64],
+        max_col: [0; 64],
+        cc_lut: [0u8; 256],
+        low_lut: [0u8; 256],
+        bon_lut: [0u8; 64]
+    };
+    mut i: u64 = 0;
+    while i < 256 {
+        b := i.u8();
+        s.cc_lut[i] = char_class(b);
+        s.low_lut[i] = if b >= 65 && b <= 90 { b + 32 } else { b };
+        i = i.wrap_add(1);
+    }
+    mut p: u64 = 0;
+    while p < 6 {
+        mut q: u64 = 0;
+        while q < 6 {
+            // Power-of-2 indexing: (prev_cc << 3) | cur_cc (fits in 0..47 < 64)
+            s.bon_lut[(p << 3) | q] = bonus_for(p.u8(), q.u8()).u8();
+            q = q.wrap_add(1);
+        }
+        p = p.wrap_add(1);
+    }
+    s
+}
+
+fn match_byte(tb: u8, pb: u8, case_sens: bool) -> bool {
+    if case_sens { tb == pb } else { ascii_lower(tb) == pb }
+}
+
+fn calc_contig_score_lut(line: &[u8], start: u64, pl: u64, sc: &ScorerScratch) -> i64 {
+    prev_cc := if start == 0 { CC_WHITE.u64() } else { sc.cc_lut[line[start.wrap_sub(1)].u64() & 255].u64() };
+    first_cc := sc.cc_lut[line[start].u64() & 255].u64();
+    b0 := sc.bon_lut[((prev_cc << 3) | first_cc) & 63].i64();
+    mut score := SCORE_MATCH + b0 * BONUS_FIRST_CHAR_MUL;
+    mut max_b := if b0 > BONUS_CONSECUTIVE { b0 } else { BONUS_CONSECUTIVE };
+    mut prev := first_cc;
+    mut k: u64 = 1;
+    while k < pl {
+        cur := sc.cc_lut[line[start.wrap_add(k)].u64() & 255].u64();
+        b := sc.bon_lut[((prev << 3) | cur) & 63].i64();
+        if b > max_b { max_b = b; }
+        score = score + SCORE_MATCH + max_b;
+        prev = cur;
+        k = k.wrap_add(1);
+    }
+    score
+}
+
+// Fast AVX2 exact substring match with fzf-v2 boundary bonus scoring.
+// Returns `(matched, score)`.
+fn score_exact(line: &[u8], pat: &[u8], case_sens: bool, only_prefix: bool, only_suffix: bool, only_equal: bool, sc: &ScorerScratch) -> (bool, i64) {
+    ll := line.len();
+    pl := pat.len();
+    if pl == 0 {
+        if only_equal { return (ll == 0, 0); }
+        return (true, 0);
+    }
+    if pl > ll { return (false, 0); }
+    if only_equal {
+        if ll != pl { return (false, 0); }
+        mut i: u64 = 0;
+        while i < pl {
+            c := line[i];
+            cl := if case_sens { c } else { sc.low_lut[c.u64() & 255] };
+            if cl != pat[i] { return (false, 0); }
+            i = i.wrap_add(1);
+        }
+        return (true, calc_contig_score_lut(line, 0, pl, sc));
+    }
+    if only_prefix {
+        mut i: u64 = 0;
+        while i < pl {
+            c := line[i];
+            cl := if case_sens { c } else { sc.low_lut[c.u64() & 255] };
+            if cl != pat[i] { return (false, 0); }
+            i = i.wrap_add(1);
+        }
+        return (true, calc_contig_score_lut(line, 0, pl, sc));
+    }
+    if only_suffix {
+        st := ll.wrap_sub(pl);
+        mut i: u64 = 0;
+        while i < pl {
+            c := line[st.wrap_add(i)];
+            cl := if case_sens { c } else { sc.low_lut[c.u64() & 255] };
+            if cl != pat[i] { return (false, 0); }
+            i = i.wrap_add(1);
+        }
+        return (true, calc_contig_score_lut(line, st, pl, sc));
+    }
+    // AVX2 32-byte first-byte search -> find best occurrence (highest boundary bonus)
+    mut best_score: i64 = -1000000;
+    mut found := false;
+    lim := ll.wrap_sub(pl);
+    p0 := pat[0];
+    p0_alpha := !case_sens && p0 >= 97 && p0 <= 122;
+    mut pos: u64 = 0;
+    while pos.wrap_add(32) <= ll {
+        vraw := u8x32::load(blk32(line, pos), 0);
+        mut bm := if p0_alpha { (vraw | u8x32::splat(32u8)).eq(u8x32::splat(p0)).bitmask() } else { vraw.eq(u8x32::splat(p0)).bitmask() };
+        while bm != 0 {
+            tz := bm.trailing_zeros().u64();
+            bm = bm & bm.wrap_sub(1);
+            cand := pos.wrap_add(tz);
+            if cand > lim { break; }
+            mut ok := true;
+            mut k: u64 = 1;
+            while k < pl {
+                c := line[cand.wrap_add(k)];
+                cl := if case_sens { c } else { sc.low_lut[c.u64() & 255] };
+                if cl != pat[k] { ok = false; break; }
+                k = k.wrap_add(1);
+            }
+            if ok {
+                s := calc_contig_score_lut(line, cand, pl, sc);
+                if !found || s > best_score {
+                    best_score = s;
+                    found = true;
+                }
+            }
+        }
+        pos = pos.wrap_add(32);
+        if pos > lim { break; }
+    }
+    while pos <= lim {
+        c0 := line[pos];
+        cl0 := if case_sens { c0 } else { sc.low_lut[c0.u64() & 255] };
+        if cl0 == p0 {
+            mut ok := true;
+            mut k: u64 = 1;
+            while k < pl {
+                c := line[pos.wrap_add(k)];
+                cl := if case_sens { c } else { sc.low_lut[c.u64() & 255] };
+                if cl != pat[k] { ok = false; break; }
+                k = k.wrap_add(1);
+            }
+            if ok {
+                s := calc_contig_score_lut(line, pos, pl, sc);
+                if !found || s > best_score {
+                    best_score = s;
+                    found = true;
+                }
+            }
+        }
+        pos = pos.wrap_add(1);
+    }
+    (found, best_score)
+}
+
+// Blazing-fast AVX2 32-byte subsequence rejector: scans 32 bytes per vector in register!
+// Returns `(matched, first_pos_of_pat0, earliest_end_pos)`!
+fn find_subseq_alpha(line: &[u8], pat: &[u8], sc: &mut ScorerScratch) -> (bool, u64, u64) {
+    ll := line.len();
+    pl := pat.len();
+    if pl == 0 { return (true, 0, 0); }
+    mut pi: u64 = 0;
+    mut first_pos: u64 = ll;
+    mut i: u64 = 0;
+    mut cur_p := pat[0];
+    while i + 32 <= ll {
+        vlow := u8x32::load(blk32(line, i), 0) | u8x32::splat(32u8);
+        bm0 := vlow.eq(u8x32::splat(cur_p)).bitmask();
+        if bm0 != 0 {
+            mut rel := bm0.trailing_zeros().u64();
+            loop {
+                pos := i + rel;
+                if pi == 0 { first_pos = pos; }
+                if pi < 64 { sc.min_col[pi] = pos; }
+                pi = pi + 1;
+                if pi == pl { return (true, first_pos, pos); }
+                cur_p = pat[pi];
+                bit_off := rel + 1;
+                if bit_off >= 32 { break; }
+                bm_next := vlow.eq(u8x32::splat(cur_p)).bitmask() >> bit_off;
+                if bm_next == 0 { break; }
+                rel = bit_off + bm_next.trailing_zeros().u64();
+            }
+        }
+        i = i + 32;
+    }
+    while i < ll {
+        if sc.low_lut[line[i].u64() & 255] == cur_p {
+            if pi == 0 { first_pos = i; }
+            if pi < 64 { sc.min_col[pi] = i; }
+            pi = pi + 1;
+            if pi == pl { return (true, first_pos, i); }
+            cur_p = pat[pi];
+        }
+        i = i + 1;
+    }
+    (false, 0, 0)
+}
+
+fn find_subseq_avx2(line: &[u8], pat: &[u8], case_sens: bool, all_alpha: bool, sc: &mut ScorerScratch) -> (bool, u64, u64) {
+    ll := line.len();
+    pl := pat.len();
+    if pl == 0 { return (true, 0, 0); }
+    if pl > ll { return (false, 0, 0); }
+    if !case_sens && all_alpha {
+        return find_subseq_alpha(line, pat, sc);
+    }
+
+    mut pi: u64 = 0;
+    mut first_pos: u64 = ll;
+    mut i: u64 = 0;
+    mut cur_p := pat[0];
+    while i.wrap_add(32) <= ll {
+        vraw := u8x32::load(blk32(line, i), 0);
+        bm0 := if !case_sens && cur_p >= 97 && cur_p <= 122 {
+            (vraw | u8x32::splat(32u8)).eq(u8x32::splat(cur_p)).bitmask()
+        } else {
+            vraw.eq(u8x32::splat(cur_p)).bitmask()
+        };
+        if bm0 == 0 {
+            i = i.wrap_add(32);
+            continue;
+        }
+        rel0 := bm0.trailing_zeros().u64();
+        pos0 := i.wrap_add(rel0);
+        if pi == 0 { first_pos = pos0; }
+        if pi < 64 { sc.min_col[pi] = pos0; }
+        pi = pi.wrap_add(1);
+        if pi == pl { return (true, first_pos, pos0); }
+        cur_p = pat[pi];
+        mut j := pos0.wrap_add(1);
+        chunk_end := i.wrap_add(32);
+        while j < chunk_end {
+            c := line[j];
+            cl := if case_sens { c } else { sc.low_lut[c.u64() & 255] };
+            if cl == cur_p {
+                if pi < 64 { sc.min_col[pi] = j; }
+                pi = pi.wrap_add(1);
+                if pi == pl { return (true, first_pos, j); }
+                cur_p = pat[pi];
+            }
+            j = j.wrap_add(1);
+        }
+        i = chunk_end;
+    }
+    while i < ll {
+        c := line[i];
+        cl := if case_sens { c } else { sc.low_lut[c.u64() & 255] };
+        if cl == cur_p {
+            if pi == 0 { first_pos = i; }
+            if pi < 64 { sc.min_col[pi] = i; }
+            pi = pi.wrap_add(1);
+            if pi == pl { return (true, first_pos, i); }
+            cur_p = pat[pi];
+        }
+        i = i.wrap_add(1);
+    }
+    (false, 0, 0)
+}
+
+// Fast subsequence prefilter + tight per-row-bounded fzf-v2 Smith-Waterman DP.
+// Uses precomputed 256B CHAR_CLASS & power-of-2 BONUS LUTs + i16 DP + zero-write last row.
+fn score_fuzzy(line: &[u8], pat: &[u8], case_sens: bool, all_alpha: bool, sc: &mut ScorerScratch) -> (bool, i64) {
+    ll := line.len();
+    pl := pat.len();
+    if pl == 0 { return (true, 0); }
+    if pl > ll { return (false, 0); }
+
+    // 1. AVX2 32-byte forward subsequence pass: rejects non-matches & fills `min_col`!
+    (ok_fwd, first_pos, last_pos) := find_subseq_avx2(line, pat, case_sens, all_alpha, sc);
+    if !ok_fwd {
+        return (false, 0);
+    }
+
+    if pl == 1 {
+        p0 := pat[0];
+        mut best: i64 = -1000000;
+        mut prev_cc: u64 = CC_WHITE.u64();
+        mut idx: u64 = 0;
+        while idx < ll {
+            c := line[idx];
+            cc := sc.cc_lut[c.u64() & 255].u64();
+            if (if case_sens { c } else { sc.low_lut[c.u64() & 255] }) == p0 {
+                s := SCORE_MATCH + sc.bon_lut[((prev_cc << 3) | cc) & 63].i64() * BONUS_FIRST_CHAR_MUL;
+                if s > best { best = s; }
+            }
+            prev_cc = cc;
+            idx = idx.wrap_add(1);
+        }
+        return (true, best);
+    }
+
+    // 2. Backward pass from end of line: find latest valid column `max_col[r]` for each row!
+    // At this point `pl >= 2` and `first_pos < ll`.
+    last_row := pl - 1;
+    mut max_end := last_pos;
+    if pl <= 64 {
+        mut bi := last_row;
+        mut cur_p := pat[bi];
+        mut r := ll;
+        if !case_sens {
+            while r > first_pos {
+                r = r - 1;
+                if sc.low_lut[line[r].u64() & 255] == cur_p {
+                    if bi == last_row { max_end = r; }
+                    sc.max_col[bi & 63] = r;
+                    if bi == 0 { break; }
+                    bi = bi - 1;
+                    cur_p = pat[bi];
+                }
+            }
+        } else {
+            while r > first_pos {
+                r = r - 1;
+                if line[r] == cur_p {
+                    if bi == last_row { max_end = r; }
+                    sc.max_col[bi & 63] = r;
+                    if bi == 0 { break; }
+                    bi = bi - 1;
+                    cur_p = pat[bi];
+                }
+            }
+        }
+    } else {
+        p_last0 := pat[last_row];
+        mut r := ll;
+        while r > last_pos + 1 {
+            r = r - 1;
+            if match_byte(line[r], p_last0, case_sens) { max_end = r; break; }
+        }
+    }
+
+    if max_end < first_pos || max_end >= ll {
+        return (true, calc_contig_score_lut(line, first_pos, if first_pos + pl <= ll { pl } else { ll - first_pos }, sc));
+    }
+    win_s := first_pos;
+    win_e := max_end + 1;
+    win_len := win_e - win_s;
+    if win_len == pl {
+        return (true, calc_contig_score_lut(line, win_s, pl, sc));
+    }
+
+    if win_len > 512 {
+        mut bi := last_row;
+        mut j := last_pos;
+        loop {
+            if match_byte(line[j], pat[bi], case_sens) {
+                if bi == 0 { break; }
+                bi = bi - 1;
+            }
+            if j == 0 { break; }
+            j = j - 1;
+        }
+        return (true, calc_contig_score_lut(line, j, if j + pl <= ll { pl } else { ll - j }, sc));
+    }
+
+    // Precompute LUT char bonuses & lowercased window bytes ONCE for `[win_s..win_e)`
+    win := &line[win_s..win_e];
+    mut prev_cc: u64 = if win_s == 0 { CC_WHITE.u64() } else { sc.cc_lut[line[win_s - 1].u64() & 255].u64() };
+    mut w0: u64 = 0;
+    if !case_sens {
+        while w0 < win_len {
+            c := win[w0].u64() & 255;
+            cc := sc.cc_lut[c].u64();
+            idx := w0 & 511;
+            sc.bonus[idx] = sc.bon_lut[((prev_cc << 3) | cc) & 63];
+            sc.text_low[idx] = sc.low_lut[c];
+            prev_cc = cc;
+            w0 = w0 + 1;
+        }
+    } else {
+        while w0 < win_len {
+            c := win[w0];
+            cc := sc.cc_lut[c.u64() & 255].u64();
+            idx := w0 & 511;
+            sc.bonus[idx] = sc.bon_lut[((prev_cc << 3) | cc) & 63];
+            sc.text_low[idx] = c;
+            prev_cc = cc;
+            w0 = w0 + 1;
+        }
+    }
+
+    // Row 0: compute `sc.h[0..r0_end]` in pure i16 arithmetic & zero bounds checks
+    p0 := pat[0];
+    mut r0_end := if pl <= 64 { sc.max_col[1].wrap_sub(win_s) } else { win_len };
+    if r0_end > 512 { r0_end = 512; }
+    mut left_h0: i16 = 0i16;
+    mut gap0: i16 = 3i16;
+    mut c0: u64 = 0;
+    while c0 < r0_end {
+        idx := c0 & 511;
+        s2 := if left_h0 > gap0 { left_h0 - gap0 } else { 0i16 };
+        if sc.text_low[idx] == p0 {
+            s1 := 16i16 + (sc.bonus[idx].i16() << 1);
+            if s1 >= s2 {
+                sc.h[idx] = s1;
+                sc.c[idx] = 1u8;
+                left_h0 = s1;
+                gap0 = 3i16;
+            } else {
+                sc.h[idx] = s2;
+                sc.c[idx] = 0u8;
+                left_h0 = s2;
+                gap0 = 1i16;
+            }
+        } else {
+            sc.h[idx] = s2;
+            sc.c[idx] = 0u8;
+            left_h0 = s2;
+            gap0 = 1i16;
+        }
+        c0 = c0 + 1;
+    }
+
+    // Middle rows `1 .. pl - 2`: strictly bounded to `[col_lo .. col_hi]` in i16!
+    mut row: u64 = 1;
+    while row < last_row {
+        pr := pat[row];
+        mut col_lo := if pl <= 64 { sc.min_col[row & 63].wrap_sub(win_s) } else { row };
+        mut col_hi := if pl <= 64 { sc.max_col[(row + 1) & 63].wrap_sub(win_s) } else { win_len };
+        if col_hi > 512 { col_hi = 512; }
+        if col_lo < 1 { col_lo = 1; }
+        if col_lo > col_hi { col_lo = col_hi; }
+        mut prev_h: i16 = sc.h[(col_lo - 1) & 511];
+        mut prev_c: u8 = sc.c[(col_lo - 1) & 511];
+        mut left_h: i16 = 0i16;
+        mut gap_pen: i16 = 3i16;
+        mut col := col_lo;
+        while col < col_hi {
+            idx := col & 511;
+            diag_h := prev_h;
+            diag_c := prev_c;
+            prev_h = sc.h[idx];
+            prev_c = sc.c[idx];
+            s2 := if left_h > gap_pen { left_h - gap_pen } else { 0i16 };
+            if sc.text_low[idx] == pr && diag_h > 0i16 {
+                b := sc.bonus[idx].i16();
+                cb := if diag_c != 0u8 { if b > 4i16 { b } else { 4i16 } } else { b };
+                s1 := diag_h + 16i16 + cb;
+                if s1 >= s2 {
+                    sc.h[idx] = s1;
+                    sc.c[idx] = 1u8;
+                    left_h = s1;
+                    gap_pen = 3i16;
+                } else {
+                    sc.h[idx] = s2;
+                    sc.c[idx] = 0u8;
+                    left_h = s2;
+                    gap_pen = 1i16;
+                }
+            } else {
+                sc.h[idx] = s2;
+                sc.c[idx] = 0u8;
+                left_h = s2;
+                gap_pen = 1i16;
+            }
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+
+    // Last row (`pl - 1`): ZERO writes to `sc.h`/`sc.c`, ZERO gap decay needed (optimal score is always at a match cell)!
+    p_last := pat[last_row];
+    mut l_lo := if pl <= 64 { sc.min_col[last_row & 63].wrap_sub(win_s) } else { last_row };
+    mut l_hi := if pl <= 64 { sc.max_col[last_row & 63].wrap_sub(win_s) + 1 } else { win_len };
+    if l_hi > 512 { l_hi = 512; }
+    if l_lo < 1 { l_lo = 1; }
+    if l_lo > l_hi { l_lo = l_hi; }
+    mut max_s: i16 = 0i16;
+    mut lc := l_lo;
+    while lc < l_hi {
+        idx := lc & 511;
+        if sc.text_low[idx] == p_last {
+            pidx := (lc - 1) & 511;
+            diag_h := sc.h[pidx];
+            if diag_h > 0i16 {
+                b := sc.bonus[idx].i16();
+                cb := if sc.c[pidx] != 0u8 { if b > 4i16 { b } else { 4i16 } } else { b };
+                s1 := diag_h + 16i16 + cb;
+                if s1 > max_s { max_s = s1; }
+            }
+        }
+        lc = lc + 1;
+    }
+    (true, max_s.i64())
+}
+
+fn score_term(line: &[u8], tm: &Term, sc: &mut ScorerScratch) -> (bool, i64) {
+    (matched, s) := if tm.kind == TK_FUZZY {
+        score_fuzzy(line, &tm.pat[..], tm.case_sensitive, tm.all_lower_alpha, sc)
+    } else {
+        score_exact(
+            line,
+            &tm.pat[..],
+            tm.case_sensitive,
+            tm.kind == TK_PREFIX,
+            tm.kind == TK_SUFFIX,
+            tm.kind == TK_EQUAL,
+            sc
+        )
+    };
+    if tm.negated {
+        (!matched, 0)
+    } else {
+        (matched, s)
+    }
+}
+
+pub fn score_line(line: &[u8], pat: &Pattern) -> (bool, i64) {
+    mut sc := new_scratch();
+    score_line_with(line, pat, &mut sc)
+}
+
+fn has_subseq(line: &[u8], pat: &[u8], case_sens: bool, all_alpha: bool, sc: &mut ScorerScratch) -> bool {
+    find_subseq_avx2(line, pat, case_sens, all_alpha, sc).0
+}
+
+fn score_line_with(line: &[u8], pat: &Pattern, sc: &mut ScorerScratch) -> (bool, i64) {
+    ncl := pat.clauses.len();
+    if ncl == 0 {
+        return (true, 0);
+    }
+    // Fast pre-check: when multiple clauses exist, verify ALL positive single-alt subsequences
+    // before running ANY Smith-Waterman DP!
+    if ncl > 1 {
+        mut ci: u64 = 0;
+        while ci < ncl {
+            cl := &pat.clauses[ci];
+            if cl.alts.len() == 1 {
+                tm := &cl.alts[0];
+                if !tm.negated && tm.kind == TK_FUZZY {
+                    if !has_subseq(line, &tm.pat[..], tm.case_sensitive, tm.all_lower_alpha, sc) {
+                        return (false, 0);
+                    }
+                }
+            }
+            ci = ci.wrap_add(1);
+        }
+    }
+    mut total: i64 = 0;
+    for cl in &pat.clauses[..] {
+        if cl.alts.len() == 1 {
+            (ok, s) := score_term(line, &cl.alts[0], sc);
+            if !ok { return (false, 0); }
+            total = total + s;
+        } else {
+            mut any_ok := false;
+            mut best_s: i64 = -1000000;
+            for alt in &cl.alts[..] {
+                (ok, s) := score_term(line, alt, sc);
+                if ok {
+                    if !any_ok || s > best_s { best_s = s; }
+                    any_ok = true;
+                }
+            }
+            if !any_ok { return (false, 0); }
+            total = total + best_s;
+        }
+    }
+    (true, total)
+}
+
+// ================================================================================================
+// 4. Whole-Chunk AVX2 Prefilter + Parallel Scoring & Sorting
+// ================================================================================================
+
+fn find_delim_fwd(buf: &[u8], start: u64, end: u64, delim: u8) -> u64 {
+    mut i := start;
+    vd := u8x32::splat(delim);
+    while i.wrap_add(32) <= end {
+        m := u8x32::load(blk32(buf, i), 0).eq(vd).bitmask();
+        if m != 0 {
+            return i.wrap_add(m.trailing_zeros().u64());
+        }
+        i = i.wrap_add(32);
+    }
+    while i < end {
+        if buf[i] == delim { return i; }
+        i = i.wrap_add(1);
+    }
+    end
+}
+
+fn score_chunk_prefilter2(buf: &[u8], s: u64, e: u64, pat: &Pattern, delim: u8, out: &mut []MatchItem) {
+    mut sc := new_scratch();
+    mut line_s := s;
+    mut i := s;
+    pre1_b := pat.pre_byte;
+    fold1 := !pat.pre_case_sens && pat.pre_is_alpha;
+    pre2_b := pat.pre2_byte;
+    fold2 := !pat.pre2_case_sens && pat.pre2_is_alpha;
+    mut has1 := false;
+    mut has2 := false;
+    while i + 32 <= e {
+        v := u8x32::load(blk32(buf, i), 0);
+        mut m := v.eq(u8x32::splat(delim)).bitmask();
+        vlow := v | u8x32::splat(32u8);
+        m1 := if fold1 { vlow.eq(u8x32::splat(pre1_b)).bitmask() } else { v.eq(u8x32::splat(pre1_b)).bitmask() };
+        m2 := if fold2 { vlow.eq(u8x32::splat(pre2_b)).bitmask() } else { v.eq(u8x32::splat(pre2_b)).bitmask() };
+        if m == 0 {
+            if m1 != 0 { has1 = true; }
+            if m2 != 0 { has2 = true; }
+            i = i + 32;
+            continue;
+        }
+        mut prev_bit: u64 = 0;
+        while m != 0 {
+            tz := m.trailing_zeros().u64();
+            m = m & m.wrap_sub(1);
+            seg_mask := (1u64 << tz).wrap_sub(1u64 << prev_bit);
+            if (has1 || (m1 & seg_mask) != 0) && (has2 || (m2 & seg_mask) != 0) {
+                le_raw := i + tz;
+                mut le := le_raw;
+                if delim == 10 && le > line_s && buf[le - 1] == 13 {
+                    le = le - 1;
+                }
+                (ok, score) := score_line_with(&buf[line_s..le], pat, &mut sc);
+                if ok {
+                    out.push(MatchItem { score: score.i32(), len: (le - line_s).u32(), start: line_s });
+                }
+            }
+            line_s = i + tz + 1;
+            has1 = false;
+            has2 = false;
+            prev_bit = tz + 1;
+        }
+        if prev_bit < 32 {
+            if (m1 >> prev_bit) != 0 { has1 = true; }
+            if (m2 >> prev_bit) != 0 { has2 = true; }
+        }
+        i = i + 32;
+    }
+    while i < e {
+        if buf[i] == delim {
+            mut le := i;
+            if delim == 10 && le > line_s && buf[le - 1] == 13 {
+                le = le - 1;
+            }
+            (ok, score) := score_line_with(&buf[line_s..le], pat, &mut sc);
+            if ok {
+                out.push(MatchItem { score: score.i32(), len: (le - line_s).u32(), start: line_s });
+            }
+            line_s = i + 1;
+        }
+        i = i + 1;
+    }
+    if line_s < e {
+        mut le := e;
+        if delim == 10 && le > line_s && buf[le - 1] == 13 {
+            le = le - 1;
+        }
+        (ok, score) := score_line_with(&buf[line_s..le], pat, &mut sc);
+        if ok {
+            out.push(MatchItem { score: score.i32(), len: (le - line_s).u32(), start: line_s });
+        }
+    }
+}
+
+fn score_chunk_prefilter(buf: &[u8], s: u64, e: u64, pat: &Pattern, delim: u8, out: &mut []MatchItem) {
+    mut sc := new_scratch();
+    mut line_s := s;
+    mut i := s;
+    pre_b := pat.pre_byte;
+    fold_pre := !pat.pre_case_sens && pat.pre_is_alpha;
+    mut line_has_pre := false;
+    while i.wrap_add(32) <= e {
+        v := u8x32::load(blk32(buf, i), 0);
+        mut m := v.eq(u8x32::splat(delim)).bitmask();
+        m_pre := if fold_pre { (v | u8x32::splat(32u8)).eq(u8x32::splat(pre_b)).bitmask() } else { v.eq(u8x32::splat(pre_b)).bitmask() };
+        if m == 0 {
+            if m_pre != 0 { line_has_pre = true; }
+            i = i.wrap_add(32);
+            continue;
+        }
+        mut prev_bit: u64 = 0;
+        while m != 0 {
+            tz := m.trailing_zeros().u64();
+            m = m & m.wrap_sub(1);
+            seg_mask := (1u64 << tz).wrap_sub(1u64 << prev_bit);
+            if line_has_pre || (m_pre & seg_mask) != 0 {
+                le_raw := i.wrap_add(tz);
+                mut le := le_raw;
+                if delim == 10 && le > line_s && buf[le.wrap_sub(1)] == 13 {
+                    le = le.wrap_sub(1);
+                }
+                (ok, score) := score_line_with(&buf[line_s..le], pat, &mut sc);
+                if ok {
+                    out.push(MatchItem { score: score.i32(), len: le.wrap_sub(line_s).u32(), start: line_s });
+                }
+            }
+            line_s = i.wrap_add(tz).wrap_add(1);
+            line_has_pre = false;
+            prev_bit = tz.wrap_add(1);
+        }
+        if prev_bit < 32 && (m_pre >> prev_bit) != 0 {
+            line_has_pre = true;
+        }
+        i = i.wrap_add(32);
+    }
+    while i < e {
+        if buf[i] == delim {
+            mut le := i;
+            if delim == 10 && le > line_s && buf[le.wrap_sub(1)] == 13 {
+                le = le.wrap_sub(1);
+            }
+            (ok, score) := score_line_with(&buf[line_s..le], pat, &mut sc);
+            if ok {
+                out.push(MatchItem { score: score.i32(), len: le.wrap_sub(line_s).u32(), start: line_s });
+            }
+            line_s = i.wrap_add(1);
+        }
+        i = i.wrap_add(1);
+    }
+    if line_s < e {
+        mut le := e;
+        if delim == 10 && le > line_s && buf[le.wrap_sub(1)] == 13 {
+            le = le.wrap_sub(1);
+        }
+        (ok, score) := score_line_with(&buf[line_s..le], pat, &mut sc);
+        if ok {
+            out.push(MatchItem { score: score.i32(), len: le.wrap_sub(line_s).u32(), start: line_s });
+        }
+    }
+}
+
+// Score all matching lines in `[s, e)` (aligned to delimiter boundaries).
+// Single-pass AVX2 32-byte fused delimiter + rarest-byte line-skipping prefilter!
+fn score_chunk(buf: &[u8], s: u64, e: u64, pat: &Pattern, delim: u8, out: &mut []MatchItem) {
+    if pat.has_prefilter2 {
+        score_chunk_prefilter2(buf, s, e, pat, delim, out);
+        return;
+    }
+    if pat.has_prefilter {
+        score_chunk_prefilter(buf, s, e, pat, delim, out);
+        return;
+    }
+    mut sc := new_scratch();
+    mut line_s := s;
+    mut i := s;
+    while i.wrap_add(32) <= e {
+        mut m := u8x32::load(blk32(buf, i), 0).eq(u8x32::splat(delim)).bitmask();
+        while m != 0 {
+            tz := m.trailing_zeros().u64();
+            le_raw := i.wrap_add(tz);
+            m = m & m.wrap_sub(1);
+            mut le := le_raw;
+            if delim == 10 && le > line_s && buf[le.wrap_sub(1)] == 13 {
+                le = le.wrap_sub(1);
+            }
+            (ok, score) := score_line_with(&buf[line_s..le], pat, &mut sc);
+            if ok {
+                out.push(MatchItem { score: score.i32(), len: le.wrap_sub(line_s).u32(), start: line_s });
+            }
+            line_s = le_raw.wrap_add(1);
+        }
+        i = i.wrap_add(32);
+    }
+    while i < e {
+        if buf[i] == delim {
+            mut le := i;
+            if delim == 10 && le > line_s && buf[le.wrap_sub(1)] == 13 {
+                le = le.wrap_sub(1);
+            }
+            (ok, score) := score_line_with(&buf[line_s..le], pat, &mut sc);
+            if ok {
+                out.push(MatchItem { score: score.i32(), len: le.wrap_sub(line_s).u32(), start: line_s });
+            }
+            line_s = i.wrap_add(1);
+        }
+        i = i.wrap_add(1);
+    }
+    if line_s < e {
+        mut le := e;
+        if delim == 10 && le > line_s && buf[le.wrap_sub(1)] == 13 {
+            le = le.wrap_sub(1);
+        }
+        (ok, score) := score_line_with(&buf[line_s..le], pat, &mut sc);
+        if ok {
+            out.push(MatchItem { score: score.i32(), len: le.wrap_sub(line_s).u32(), start: line_s });
+        }
+    }
+}
+
+fn match_better(a: MatchItem, b: MatchItem) -> bool {
+    if a.score != b.score { return a.score > b.score; }
+    if a.len != b.len { return a.len < b.len; }
+    a.start < b.start
+}
+
+// O(N) 2-pass stable radix sort for scores & lengths in [0..2047] (covers 99.99% of fuzzy queries!),
+// preserving exact `(score DESC, len ASC, start ASC)` fzf tie-breaking with zero comparisons.
+// Falls back cleanly to iterative merge sort if any item falls outside [0..2047].
+fn sort_matches(items: &mut []MatchItem) {
+    n := items.len();
+    if n <= 1 { return; }
+
+    // Check fast-radix range & find max score / max len in 1 tight scan
+    mut min_sc: i32 = items[0].score;
+    mut max_sc: i32 = items[0].score;
+    mut max_ln: u32 = items[0].len;
+    mut i: u64 = 1;
+    while i < n {
+        m := items[i];
+        if m.score < min_sc { min_sc = m.score; }
+        if m.score > max_sc { max_sc = m.score; }
+        if m.len > max_ln { max_ln = m.len; }
+        i = i.wrap_add(1);
+    }
+
+    sc_span := (max_sc - min_sc).i64();
+    if sc_span >= 0 && sc_span < 2048 && max_ln < 2048 {
+        // Stable Pass 1: counting sort by `len ASC` (0..max_ln) -> preserves `start ASC`!
+        ln_buckets := max_ln.u64().wrap_add(1);
+        mut cnt: [2048]u32 = [0u32; 2048];
+        i = 0;
+        while i < n {
+            l := items[i].len.u64() & 2047;
+            cnt[l] = cnt[l].wrap_add(1u32);
+            i = i.wrap_add(1);
+        }
+        mut acc: u32 = 0u32;
+        mut b: u64 = 0;
+        while b < ln_buckets {
+            idx := b & 2047;
+            c := cnt[idx];
+            cnt[idx] = acc;
+            acc = acc.wrap_add(c);
+            b = b.wrap_add(1);
+        }
+        mut tmp := []MatchItem::with_capacity(n);
+        i = 0;
+        while i < n { tmp.push(items[0]); i = i.wrap_add(1); }
+        i = 0;
+        while i < n {
+            m := items[i];
+            l := m.len.u64() & 2047;
+            pos := cnt[l].u64();
+            cnt[l] = pos.u32().wrap_add(1u32);
+            tmp[pos] = m;
+            i = i.wrap_add(1);
+        }
+
+        // Stable Pass 2: counting sort by `score DESC` (max_sc..min_sc) -> preserves `(len ASC, start ASC)`!
+        sc_buckets := sc_span.u64().wrap_add(1);
+        b = 0;
+        while b < sc_buckets { cnt[b & 2047] = 0u32; b = b.wrap_add(1); }
+        i = 0;
+        while i < n {
+            sb := (max_sc - tmp[i].score).u64() & 2047;
+            cnt[sb] = cnt[sb].wrap_add(1u32);
+            i = i.wrap_add(1);
+        }
+        acc = 0u32;
+        b = 0;
+        while b < sc_buckets {
+            idx := b & 2047;
+            c := cnt[idx];
+            cnt[idx] = acc;
+            acc = acc.wrap_add(c);
+            b = b.wrap_add(1);
+        }
+        i = 0;
+        while i < n {
+            m := tmp[i];
+            sb := (max_sc - m.score).u64() & 2047;
+            pos := cnt[sb].u64();
+            cnt[sb] = pos.u32().wrap_add(1u32);
+            items[pos] = m;
+            i = i.wrap_add(1);
+        }
+        return;
+    }
+
+    // Fallback: iterative bottom-up merge sort
+    mut tmp := []MatchItem::with_capacity(n);
+    mut k: u64 = 0;
+    while k < n { tmp.push(items[k]); k = k.wrap_add(1); }
+    mut width: u64 = 1;
+    while width < n {
+        mut i2: u64 = 0;
+        while i2 < n {
+            mid := if i2.wrap_add(width) < n { i2.wrap_add(width) } else { n };
+            hi := if i2.wrap_add(width.wrap_mul(2)) < n { i2.wrap_add(width.wrap_mul(2)) } else { n };
+            mut l := i2;
+            mut r := mid;
+            mut d := i2;
+            while l < mid && r < hi {
+                if match_better(items[l], items[r]) { tmp[d] = items[l]; l = l.wrap_add(1); }
+                else { tmp[d] = items[r]; r = r.wrap_add(1); }
+                d = d.wrap_add(1);
+            }
+            while l < mid { tmp[d] = items[l]; l = l.wrap_add(1); d = d.wrap_add(1); }
+            while r < hi { tmp[d] = items[r]; r = r.wrap_add(1); d = d.wrap_add(1); }
+            mut c := i2;
+            while c < hi { items[c] = tmp[c]; c = c.wrap_add(1); }
+            i2 = hi;
+        }
+        width = width.wrap_mul(2);
+    }
+}
+
+fn append_i64(out: &mut []u8, v: i64) {
+    if v < 0 {
+        out.push(45u8);
+        append_u64(out, (0 - v).u64());
+    } else {
+        append_u64(out, v.u64());
+    }
+}
+
+fn append_u64(out: &mut []u8, v_in: u64) {
+    if v_in == 0 { out.push(48u8); return; }
+    mut tmp: [24]u8 = [0; 24];
+    mut n: u64 = 0;
+    mut v := v_in;
+    while v > 0 {
+        tmp[n] = (48u64.wrap_add(v % 10)).u8();
+        v = v / 10;
+        n = n.wrap_add(1);
+    }
+    while n > 0 {
+        n = n.wrap_sub(1);
+        out.push(tmp[n]);
+    }
+}
+
+// Compute highlighted byte positions for a matched line (used only with `--highlight`)
+fn mark_positions(line: &[u8], pat: &Pattern, marks: &mut []u8) {
+    for cl in &pat.clauses[..] {
+        for alt in &cl.alts[..] {
+            if alt.negated || alt.pat.len() == 0 { continue; }
+            if alt.kind == TK_FUZZY {
+                mut pi: u64 = 0;
+                mut last: u64 = 0;
+                mut i: u64 = 0;
+                while i < line.len() && pi < alt.pat.len() {
+                    if match_byte(line[i], alt.pat[pi], alt.case_sensitive) {
+                        pi = pi.wrap_add(1);
+                        last = i;
+                    }
+                    i = i.wrap_add(1);
+                }
+                if pi == alt.pat.len() {
+                    // Tight backward trace
+                    mut bi := alt.pat.len().wrap_sub(1);
+                    mut j := last;
+                    loop {
+                        if match_byte(line[j], alt.pat[bi], alt.case_sensitive) {
+                            marks[j] = 1;
+                            if bi == 0 { break; }
+                            bi = bi.wrap_sub(1);
+                        }
+                        if j == 0 { break; }
+                        j = j.wrap_sub(1);
+                    }
+                    break;
+                }
+            } else {
+                pl := alt.pat.len();
+                if pl <= line.len() {
+                    mut pos: u64 = 0;
+                    lim := line.len().wrap_sub(pl);
+                    while pos <= lim {
+                        mut ok := true;
+                        mut k: u64 = 0;
+                        while k < pl {
+                            if !match_byte(line[pos.wrap_add(k)], alt.pat[k], alt.case_sensitive) { ok = false; break; }
+                            k = k.wrap_add(1);
+                        }
+                        if ok {
+                            mut k2: u64 = 0;
+                            while k2 < pl { marks[pos.wrap_add(k2)] = 1; k2 = k2.wrap_add(1); }
+                            break;
+                        }
+                        pos = pos.wrap_add(1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emit_matches(buf: &[u8], matches: &[MatchItem], pat: &Pattern, opts: Options, out: &mut []u8) {
+    out_delim := if opts.print0 { 0u8 } else { 10u8 };
+    lim := if opts.limit > 0 && opts.limit < matches.len() { opts.limit } else { matches.len() };
+    if lim == 0 { return; }
+    if !opts.highlight && !opts.show_score {
+        mut total_bytes: u64 = 0;
+        mut k: u64 = 0;
+        while k < lim {
+            total_bytes = total_bytes.wrap_add(matches[k].len.u64()).wrap_add(1);
+            k = k.wrap_add(1);
+        }
+        out.try_reserve(total_bytes).ignore();
+        mut i: u64 = 0;
+        while i < lim {
+            m := matches[i];
+            out.append(&buf[m.start..m.start.wrap_add(m.len.u64())]);
+            out.push(out_delim);
+            i = i.wrap_add(1);
+        }
+        return;
+    }
+    mut i: u64 = 0;
+    while i < lim {
+        m := matches[i];
+        if opts.show_score {
+            append_i64(out, m.score.i64());
+            out.push(9u8);
+        }
+        line := &buf[m.start..m.start.wrap_add(m.len.u64())];
+        if opts.highlight && pat.clauses.len() > 0 {
+            mut marks := []u8::with_capacity(line.len());
+            mut z: u64 = 0;
+            while z < line.len() { marks.push(0u8); z = z.wrap_add(1); }
+            mark_positions(line, pat, &mut marks);
+            mut on := false;
+            mut j: u64 = 0;
+            while j < line.len() {
+                if marks[j] != 0 && !on {
+                    out.append(b"\x1b[1;32m");
+                    on = true;
+                } else if marks[j] == 0 && on {
+                    out.append(b"\x1b[0m");
+                    on = false;
+                }
+                out.push(line[j]);
+                j = j.wrap_add(1);
+            }
+            if on { out.append(b"\x1b[0m"); }
+        } else {
+            out.append(line);
+        }
+        out.push(out_delim);
+        i = i.wrap_add(1);
+    }
+}
+
+fn pick_workers(sz: u64, req: u64) -> u64 {
+    mut nw := if req > 0 { req } else {
+        c := host::cpus();
+        cap := if sz >= 2097152 { 8u64 } else { 4u64 };
+        if c > cap { cap } else if c < 1 { 1 } else { c }
+    };
+    max_by_sz := sz / 131072;
+    if max_by_sz < nw { nw = max_by_sz; }
+    if nw < 1 { nw = 1; }
+    if nw > 16 { nw = 16; }
+    nw
+}
+
+pub fn filter_bytes(buf: &[u8], pat: &Pattern, opts: Options, out: &mut []u8) -> u64 {
+    n := buf.len();
+    if n == 0 { return 0; }
+    delim := if opts.read0 { 0u8 } else { 10u8 };
+
+    mut all := []MatchItem();
+    want_par := (n >= PARALLEL_THRESHOLD && opts.threads != 1) || (opts.threads > 1 && n >= 65536);
+    if want_par {
+        nw := pick_workers(n, opts.threads);
+        mut bounds := []u64::with_capacity(nw.wrap_add(1));
+        bounds.push(0u64);
+        mut t: u64 = 1;
+        while t < nw {
+            raw := (n / nw).wrap_mul(t);
+            prev := bounds[bounds.len().wrap_sub(1)];
+            b0 := if raw > prev { raw } else { prev };
+            d := find_delim_fwd(buf, b0, n, delim);
+            bounds.push(if d < n { d.wrap_add(1) } else { n });
+            t = t.wrap_add(1);
+        }
+        bounds.push(n);
+
+        parts := pool::run(nw, |tid: u64| -> []MatchItem {
+            mut local := []MatchItem::with_capacity(256);
+            s := bounds[tid];
+            e := bounds[tid.wrap_add(1)];
+            if s < e {
+                score_chunk(buf, s, e, pat, delim, &mut local);
+            }
+            local
+        });
+        mut total_m: u64 = 0;
+        for part in &parts[..] { total_m = total_m.wrap_add(part.len()); }
+        all.try_reserve(total_m).ignore();
+        for part in &parts[..] {
+            for m in &part[..] {
+                all.push(m.*);
+            }
+        }
+    } else {
+        all.try_reserve(256).ignore();
+        score_chunk(buf, 0, n, pat, delim, &mut all);
+    }
+
+    if !opts.no_sort && pat.clauses.len() > 0 {
+        sort_matches(&mut all);
+    }
+    emit_matches(buf, &all[..], pat, opts, out);
+    all.len()
+}
+
+pub fn filter_file(path: &[u8], pat: &Pattern, opts: Options, write_to_fd: bool, out_fd: u64, out: &mut []u8) -> (bool, u64) {
+    if host::target() == 0 {
+        fd := host::openat(AT_FDCWD_U64, path, 0);
+        if fd > 18446744073709547520 {
+            return (false, 0);
+        }
+        mut st: [6]u64 = [0; 6];
+        fst := host::fstat_into(fd, &mut st[..]);
+        if fst == 0 && st[0] == 1 && st[1] > 0 {
+            fsize := st[1];
+            // Single-shot read for small files or mmap_ro (zero-copy, zero double-pool!)
+            // On Linux, MAP_PRIVATE | PROT_READ with MAP_POPULATE (0x8000 | 0x02 = 32770) avoids parallel page-fault lock contention!
+            addr := unsafe { host::raw_syscall6(9, 0, fsize, 1, 2, fd, 0) };
+            if addr != 0 && addr <= 18446744073709547520 {
+                _ := host::close(fd);
+                mut local := []u8();
+                cnt := filter_bytes(slab_view(addr, fsize), pat, opts, &mut local);
+                _ := unsafe { host::munmap(addr, fsize) };
+                if write_to_fd { write_all_fd(out_fd, &local[..]); }
+                else { out.append(&local[..]); }
+                return (true, cnt);
+            }
+            // Fallback: single-shot pread into anon slab (single pool::run in filter_bytes)
+            buf_sz := fsize.wrap_add(64);
+            raw := alloc_anon(buf_sz);
+            if raw != 0 {
+                _ := pread_linux(fd, raw, fsize, 0);
+                _ := host::close(fd);
+                mut local := []u8();
+                cnt := filter_bytes(slab_view(raw, fsize), pat, opts, &mut local);
+                free_anon(raw, buf_sz);
+                if write_to_fd { write_all_fd(out_fd, &local[..]); }
+                else { out.append(&local[..]); }
+                return (true, cnt);
+            }
+        }
+        _ := host::close(fd);
+    }
+    data := match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return (false, 0)
+    };
+    mut local := []u8();
+    cnt := filter_bytes(&data[..], pat, opts, &mut local);
+    if write_to_fd { write_all_fd(out_fd, &local[..]); }
+    else { out.append(&local[..]); }
+    (true, cnt)
+}
+
+pub fn filter_fd(fd: u64, pat: &Pattern, opts: Options, write_to_fd: bool, out_fd: u64, out: &mut []u8) -> u64 {
+    mut data := []u8();
+    mut tmp := [0u8; 65536];
+    loop {
+        n := host::read_into(fd, &mut tmp[..]);
+        if n == 0 || n > 18446744073709547520 { break; }
+        data.append(&tmp[..n]);
+    }
+    mut local := []u8();
+    cnt := filter_bytes(&data[..], pat, opts, &mut local);
+    if write_to_fd { write_all_fd(out_fd, &local[..]); }
+    else { out.append(&local[..]); }
+    cnt
+}

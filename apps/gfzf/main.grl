@@ -1,0 +1,124 @@
+// gfzf: zero-libc parallel AVX2 fzf-v2 fuzzy filter CLI.
+module main;
+use env;
+use host;
+use fuzzy;
+
+fn write_err(s: &[u8]) { fuzzy::write_all_fd(2, s); }
+fn write_out(s: &[u8]) { fuzzy::write_all_fd(1, s); }
+
+fn eq_b(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    mut i: u64 = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i = i.wrap_add(1);
+    }
+    true
+}
+
+fn parse_u64(s: &[u8]) -> (bool, u64) {
+    if s.len() == 0 { return (false, 0); }
+    mut v: u64 = 0;
+    for c in s {
+        if c < 48 || c > 57 { return (false, 0); }
+        v = v.wrap_mul(10).wrap_add((c - 48).u64());
+    }
+    (true, v)
+}
+
+fn print_help() {
+    write_out(b"gfzf 0.1.0 - zero-libc parallel AVX2 fuzzy filter (fzf --filter compatible)\n\nUsage: gfzf [OPTIONS] [QUERY] [FILE]\n\nOptions:\n  -f, --filter, --query <Q>  query string\n      --limit <N>            print at most N matches\n  -j, --threads <N>          worker threads (default: auto up to 8)\n  -i, --ignore-case          case-insensitive match\n  +i, --case-sensitive       case-sensitive match\n      --exact                exact substring match by default\n      --no-sort              preserve input order\n      --score                prefix each line with score and tab\n      --highlight            ANSI-highlight matched bytes\n      --color <WHEN>         always or never\n      --read0                NUL-separated input\n      --print0               NUL-terminated output\n  -V, --version              print version\n  -h, --help                 show this help\n");
+}
+
+fn main() {
+    args := env::args();
+    mut opts := fuzzy::default_options();
+    mut query_set := false;
+    mut query := []u8();
+    mut file_set := false;
+    mut file_path := []u8();
+    mut end_opts := false;
+    mut i: u64 = 1;
+
+    while i < args.len() {
+        a := args[i].bytes();
+        if !end_opts && a.len() >= 2 && (a[0] == 45 || a[0] == 43) {
+            if eq_b(a, b"--") { end_opts = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"-h") || eq_b(a, b"--help") { print_help(); return; }
+            if eq_b(a, b"-V") || eq_b(a, b"--version") { write_out(b"gfzf 0.1.0\n"); return; }
+            if eq_b(a, b"-i") || eq_b(a, b"--ignore-case") { opts.case_mode = fuzzy::CASE_IGNORE; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"+i") || eq_b(a, b"--case-sensitive") { opts.case_mode = fuzzy::CASE_SENSITIVE; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--exact") || eq_b(a, b"-e") { opts.exact = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--no-sort") || eq_b(a, b"+s") { opts.no_sort = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--score") { opts.show_score = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--highlight") { opts.highlight = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--read0") { opts.read0 = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"--print0") { opts.print0 = true; i = i.wrap_add(1); continue; }
+            if eq_b(a, b"-f") || eq_b(a, b"--filter") || eq_b(a, b"--query") {
+                i = i.wrap_add(1);
+                if i >= args.len() { write_err(b"gfzf: --filter requires a query\n"); host::exit(2); }
+                query = args[i].bytes().to_vec();
+                query_set = true;
+                i = i.wrap_add(1);
+                continue;
+            }
+            if eq_b(a, b"--limit") {
+                i = i.wrap_add(1);
+                if i >= args.len() { write_err(b"gfzf: --limit requires a number\n"); host::exit(2); }
+                (ok, v) := parse_u64(args[i].bytes());
+                if !ok { write_err(b"gfzf: invalid --limit\n"); host::exit(2); }
+                opts.limit = v;
+                i = i.wrap_add(1);
+                continue;
+            }
+            if eq_b(a, b"-j") || eq_b(a, b"--threads") {
+                i = i.wrap_add(1);
+                if i >= args.len() { write_err(b"gfzf: --threads requires a number\n"); host::exit(2); }
+                (ok, v) := parse_u64(args[i].bytes());
+                if !ok { write_err(b"gfzf: invalid --threads\n"); host::exit(2); }
+                opts.threads = v;
+                i = i.wrap_add(1);
+                continue;
+            }
+            if eq_b(a, b"--color") {
+                i = i.wrap_add(1);
+                if i >= args.len() { write_err(b"gfzf: --color requires always|never\n"); host::exit(2); }
+                if eq_b(args[i].bytes(), b"always") { opts.highlight = true; }
+                else if eq_b(args[i].bytes(), b"never") { opts.highlight = false; }
+                else { write_err(b"gfzf: invalid --color\n"); host::exit(2); }
+                i = i.wrap_add(1);
+                continue;
+            }
+            write_err(b"gfzf: unknown option\n");
+            host::exit(2);
+        }
+        if !query_set {
+            query = a.to_vec();
+            query_set = true;
+        } else if !file_set {
+            file_path = a.to_vec();
+            file_set = true;
+        } else {
+            write_err(b"gfzf: unexpected extra argument\n");
+            host::exit(2);
+        }
+        i = i.wrap_add(1);
+    }
+
+    pat := fuzzy::compile_pattern(&query[..], opts);
+    mut scratch := []u8();
+    cnt := if file_set && !eq_b(&file_path[..], b"-") {
+        (ok, n) := fuzzy::filter_file(&file_path[..], &pat, opts, true, 1, &mut scratch);
+        if !ok {
+            write_err(b"gfzf: cannot read input file\n");
+            host::exit(2);
+        }
+        n
+    } else {
+        fuzzy::filter_fd(0, &pat, opts, true, 1, &mut scratch)
+    };
+    if cnt == 0 {
+        host::exit(1);
+    }
+}
