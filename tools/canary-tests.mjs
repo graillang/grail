@@ -24,7 +24,14 @@ const stage = join(root, '.work/canary');
 // Deliberate offline sample, not the full gate. Review before extending (even loopback,
 // daemon, device, bench and desktop tests are out of scope). Include known failures.
 const samples = {
-  mothership: ['wave.grl', 'rackview.grl', 'controls.grl', 'flow.grl', 'band_order.grl'],
+  mothership: [
+    'wave.grl', 'rackview.grl', 'controls.grl', 'flow.grl', 'band_order.grl',
+    'bus_edits.grl', 'dsp_rates_planar.grl', 'flowexec_parity.grl', 'groove.grl',
+    'lfo_sync.grl', 'line.grl', 'loudness.grl', 'modroute.grl',
+    'music.grl', 'noteaudio.grl', 'operators.grl', 'oversample.grl',
+    'response.grl', 'signal_order.grl', 'sourcemodes.grl', 'sources.grl',
+    'tables.grl', 'voiceblocks.grl', 'voicing.grl', 'wire_signal.grl',
+  ],
   abundance: [
     'circuit_test.grl', 'claim_beacon_test.grl',
     'character_garment_finish_test.grl', 'wiring_test.grl',

@@ -11,6 +11,23 @@ test('selection is explicit and exact; no silent narrowing', () => {
     ['room.grl'], ['../wave.grl'], ['--sample']]) expect(() => choose(...bad)).toThrow();
 });
 
+test('expanded Mothership run keeps the worker failure and excludes devices and benches', () => {
+  const inventory = [
+    'wave.grl', 'rackview.grl', 'controls.grl', 'flow.grl',
+    'band_order.grl', 'bus_edits.grl', 'dsp_rates_planar.grl', 'flowexec_parity.grl',
+    'groove.grl', 'lfo_sync.grl', 'line.grl', 'loudness.grl',
+    'modroute.grl', 'music.grl', 'noteaudio.grl', 'operators.grl',
+    'oversample.grl', 'response.grl', 'signal_order.grl', 'sourcemodes.grl',
+    'sources.grl', 'tables.grl', 'voiceblocks.grl', 'voicing.grl',
+    'wire_signal.grl',
+    'audiobackend.grl', 'bench_exec.grl', 'room.grl',
+  ];
+  const plan = select('mothership', ['--sample'], inventory);
+  expect(plan).toEqual(inventory.slice(0, -3));
+  expect(() => select('mothership', ['--sample'], inventory.filter(id => id !== 'controls.grl'))).toThrow();
+  for (const id of inventory.slice(-3)) expect(() => select('mothership', [id], inventory)).toThrow();
+});
+
 const id = '/scratch/tests/controls.grl';
 function events(evidence, status) {
   return [

@@ -172,3 +172,35 @@ scratch. All 41 selected tests built. Execution:
 zero, status 134). See the [priority prerequisite](#worker-priority-prerequisite).
 The fast `check` timings are after builds, not a cold-cache benchmark.
 The unchanged failure and unselected tests still preclude sign-off.
+
+## Expanded Mothership comparison
+
+Use the [checked arithmetic compiler](#checked-arithmetic-replay) with
+`46bb968-p3` and the unconverted tests with the original `d3a1f33`
+toolchain. The runner now selects 25/248 tests instead of 5. The 20
+additions cover offline DSP buffers and parity, synthesis, timing, meter
+math and routing. No device, service or benchmark runs. Selection is
+explicit: `bun test tools/canary-tests.test.mjs tools/canary-inputs.test.mjs`
+checks the list, retains the failing tests and rejects unrelated inputs.
+
+```sh
+bun tools/canary-tests.mjs mothership --sample
+bun tools/canary-tests.mjs mothership --baseline --sample
+```
+
+Both commands exited 1. Each built 25/25, ran 25/25 without reusing test
+results and passed 22/25. The same 223 remain unselected. These failures
+had the same locations, callers and status (134) on both toolchains:
+
+| Test | Assertion | Caller | Observation on `066ab3ae9` |
+|---|---|---|---|
+| `controls.grl` | 302:5 | 340:5 | Zero tasks; see [worker priority](#worker-priority-prerequisite). |
+| `sources.grl` | 31:5 | 149:5 | The combined buffer-equality and energy assertion failed. It does not report which clause. |
+| `voicing.grl` | 132:13 | 142:5 | Left-channel absolute error `0.44762673696443067`, required below `0.00003`. |
+
+Only the new compiler prints operand values. Do not infer bit-identical
+results or a root cause from the matching assertion sites. The two added
+failing test sources differ only in vector and slice spelling. Neither
+app nor expectation was patched. Together with the same compiler's Borg
+and Abundance selections, 58/61 offline tests passed. This is not a
+passing app gate.
