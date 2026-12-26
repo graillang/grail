@@ -22,3 +22,14 @@ remainder by zero used to say overflow; overflow said negative conversion.
 `OP_NEG` is inside the numeric interval from `OP_ADD` to `OP_SHR` but takes
 **one** operand. The old dispatch silently returned its input on native and
 emitted a shift by nonexistent `%v0` on LLVM.
+
+## Raw addresses and alignment
+
+`bun tests/mir/raw-pointer-offset.mjs "$G"` requires all five driver functions
+in strict MIR, both native and LLVM. A raw offset is a wrapping word count
+times the **source layout** stride; forming a one-past or unaligned address
+is not itself a load. An LLVM raw pointer parameter must not promise its
+pointee's alignment, which previously let the optimizer discard a required
+trap. The test checks both direct and offset reads for the alignment abort,
+addresses with negative offsets, record stride, overflow and once-only
+argument evaluation. This does not make an arbitrary dereference safe.

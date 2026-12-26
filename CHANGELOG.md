@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Raw-pointer MIR:** lower `.add()` and `.sub()` with source strides and wrapping offsets. Remove an unsound LLVM raw parameter alignment promise so accesses still diagnose misalignment.
 - **MIR integer operations:** use runtime diagnostic codes consistently in checked arithmetic and conversions. Route unary negation to the unary emitter, not a two-input shift. Added four-path trap controls and executable tests of generated assembly and LLVM IR.
 - **Phase 9 ledger:** record scratch, generator and mandatory-MIR proofs. Track the first-warm-build cache regressions at seed 700003; neither the incomplete run nor earlier pins count toward the million.
 - **Gate 1:** require actual MIR bodies and matching execution on both emitters for indexed loops, option evaluation, constants and SIMD. All eight new cells caught baseline fallback; the current 16 tables pass 2,196/2,196. Reject empty selections and zero workers; fix the baseline regeneration command.
