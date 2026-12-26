@@ -1,6 +1,6 @@
 # Wave 1 entry: residual checks in lowered functions
 
-**Not met at `56e952302`.** [The decision](joint-decision.md) requires at least
+**[Passed at `cb74a4bc0`](#first-entry-pass-at-cb74a4bc0).** Not met at `56e952302`. [The decision](joint-decision.md) requires at least
 95% **per app**. One representative target per project, pinned Linux x86-64
 compiler, checked overflow, migrated sources, no linking or running the apps.
 These are dev residuals, not the release/LLVM or prover-removal exit gates.
@@ -153,6 +153,33 @@ but its engine unit emitted invalid LLVM. The unit-storage fix and a
 [paired object check](mir-guards.md#unit-results-are-not-void-locals)
 precede this replay. See the [app test results](../phase9-own-tests.md#checked-atomic-replay)
 separately. No proof credits are inferred from the coverage numbers.
+
+## First entry pass at `cb74a4bc0`
+
+Compiler SHA-256 `0722f1ffd397f7ff9ad4d1e93cfa764d0ad1f9e60ed1820b88cb8f321db09504`.
+Same three snapshots, same denominators and procedure. No missing pass,
+ambiguous match or unmatched source row, including all 627 Abundance units.
+
+| Application | Checks | In lowered bodies | Explicit skip | Unmatched | Coverage | Checks above minimum |
+|---|---:|---:|---:|---:|---:|---:|
+| Borg daemon | 11,201 | 10,655 | 510 | 36 | 95.13% | 14 |
+| Mothership native | 32,136 | 31,233 | 865 | 38 | 97.19% | 703 |
+| Abundance engine | 79,850 | 76,346 | 3,466 | 38 | 95.61% | 488 |
+
+**Wave 1 entry passes on this pin**. Minimum means `ceil(0.95 * checks)`
+for each application, without rounding the percentage first. No excluded
+library or location-free residuals; all skips and unmatched rows count
+against the threshold. Source-path coverage alone is 8,457/8,728 (96.90%),
+29,415/30,039 (97.92%) and 64,323/66,721 (96.41%). Gains since `c7eb22dd3`:
+478, 52 and 390 checks after [record liveness](mir-guards.md#record-liveness)
+and [C record output support](mir-guards.md#output-records-and-unsigned-inputs).
+
+The defined symbol sets in the two MIR objects again match exactly for
+Borg (5,770) and Mothership (5,591). All scratch builds (68.5, 105.0,
+483.6 seconds for Mothership, Borg, Abundance) and `check` runs (1.1,
+12.5, 7.9 seconds) passed. This is a gate for starting shadow analysis,
+not the independent source counter, proof-removal results, sole-backend
+readiness, application-suite gate or independent review.
 
 ## Where checks were stranded at `56e952302`
 
