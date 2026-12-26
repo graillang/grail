@@ -222,3 +222,43 @@ The staged inputs for the `--sample` commands were byte-identical to the
 The same `controls`, `sources` and `voicing` assertions failed as above,
 with the same exit codes, locations, callers and printed values as on
 `066ab3ae9`. This is 58/61 selected cases, not a pass of the app gate.
+
+## Mothership phase diagnostic
+
+Separate diagnostic copies only. The original and migrated app tests above
+still fail. These probes are **not** tests passed toward the gate.
+
+`synth::new` uses `generator::primary` (`src/dsp_core/synth.grl:853`).
+The fundamental of its rising saw has phase **0.5 cycles** by design
+(`src/dsp_core/generator.grl:66–70,141–144`). Both tests set the amplitude
+of the fundamental to one, leaving the phase unchanged. Their references
+expect phase zero. A half-cycle shift reverses the sign of a sine.
+
+On both `368396a51` and the unmodified `d3a1f33` toolchain, diagnostic
+prints immediately before the failed assertions showed:
+
+* `sources.grl:31`: `energy(&a, 300, 3600)` and the corresponding energy
+  for `b` were both 0.023904829993621965 (threshold 0.01). All 8,192
+  entries differed. For every index `a[i] == -b[i]`. The **equality**
+  clause fails, not the energy threshold.
+* `voicing.grl:132`: first block after attack, first frame, two voices,
+  spread 70. Left `0.2238135` versus expected `-0.22381323298379407`;
+  right `-0.119191974` versus expected `0.11919179503645588`. The left
+  error after negation is about 0.000000271, below 0.00003.
+
+For a one-change control, start with two more clean, separate scratch
+copies (one per toolchain). Do **not** use these for the gate. Immediately
+after the unique `e.sources[0].amp[0] = 1.0;` in each of `tests/sources.grl`
+(line 28) and `tests/voicing.grl` (line 98) insert:
+
+```grail
+e.sources[0].phase[0] = 0.0;
+```
+
+Keep all assertions and tolerances. Run each file with `grail test
+--affected --jobs 1 --json tests/FILE.grl` in the same sandbox as the
+[replay](#replay). Both entire files passed on both toolchains. The only
+changes in those diagnostic trees were the two added assignments; there
+was no change to the synth, the compiler, the app checkout, or the frozen
+gate inputs. The result supports an app test setup issue, not changing
+Grail's floating-point semantics. The official sample remains **58/61**.

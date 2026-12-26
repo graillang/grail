@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **App tests:** isolate the default half-cycle phase behind two Mothership failures on both toolchains. Diagnostic copies do not count toward the unchanged app gate.
 - **Return lifetimes:** check borrow origins through loop backedges to a fixed point in the offline MIR audit. Include the legal and escaping loop under both MIR backends.
 - **MIR ownership:** check shared scalar return origins against source lifetimes in the offline audit, including both sides of branches, direct calls and PHI inputs. This does not certify full ownership or remove native fallbacks.
 - **Guard audit:** trace short-circuit Boolean joins on the actual incoming edges, including decisions delayed across other branches. Keep both routes distinct when checking divisors.
