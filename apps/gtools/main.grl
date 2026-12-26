@@ -1,0 +1,557 @@
+// gtools: Atomic POSIX PATH shim switcher & status manager for the Grail Agent-Tools Ecosystem.
+// Manages `~/.grail/shims` for drop-in accelerated CLI commands (`rg -> ggrep`, `fd -> gfd`,
+// `jq -> gjson`, `fzf -> gfzf`, `diff -> gdiff`, `wc -> gwc`, `sd -> gsd`, `tokei -> gloc`),
+// preserving exit code 1 (no-match/diff-found), falling back cleanly to real upstream binaries
+// on unsupported flags or `GRAIL_SHIM_OFF=1`, and never self-recursing on PATH.
+module main;
+use env;
+use fs;
+use host;
+
+const SHIM_COUNT: u64 = 8;
+
+fn write_all(fd: u64, data: &[u8]) {
+    mut off: u64 = 0;
+    n := data.len();
+    while off < n {
+        w := host::write_fd(fd, &data[off..n]);
+        if w == 0 { break; }
+        off = off.wrap_add(w);
+    }
+}
+
+fn append_u64(out: &mut []u8, mut v: u64) {
+    if v == 0 { out.push(48u8); return; }
+    mut tmp: [20]u8 = [0; 20];
+    mut pos: u64 = 20;
+    while v > 0 {
+        pos = pos.wrap_sub(1);
+        tmp[pos] = (48u64.wrap_add(v % 10)).u8();
+        v = v / 10;
+    }
+    out.append(&tmp[pos..20]);
+}
+
+fn append_json_str(out: &mut []u8, s: &[u8]) {
+    out.push(34u8);
+    for b in s {
+        if b == 34 { out.append(b"\\\""); }
+        else if b == 92 { out.append(b"\\\\"); }
+        else if b == 10 { out.append(b"\\n"); }
+        else if b == 13 { out.append(b"\\r"); }
+        else if b == 9 { out.append(b"\\t"); }
+        else { out.push(b); }
+    }
+    out.push(34u8);
+}
+
+fn append_sh_single_quoted(out: &mut []u8, s: &[u8]) {
+    out.push(39u8);
+    for b in s {
+        if b == 39 {
+            out.append(b"'\\''");
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(39u8);
+}
+
+fn shim_upstream(i: u64) -> &static [u8] {
+    if i == 0 { return b"rg"; }
+    if i == 1 { return b"fd"; }
+    if i == 2 { return b"jq"; }
+    if i == 3 { return b"fzf"; }
+    if i == 4 { return b"diff"; }
+    if i == 5 { return b"wc"; }
+    if i == 6 { return b"sd"; }
+    b"tokei"
+}
+
+fn shim_grail_bin(i: u64) -> &static [u8] {
+    if i == 0 { return b"ggrep"; }
+    if i == 1 { return b"gfd"; }
+    if i == 2 { return b"gjson"; }
+    if i == 3 { return b"gfzf"; }
+    if i == 4 { return b"gdiff"; }
+    if i == 5 { return b"gwc"; }
+    if i == 6 { return b"gsd"; }
+    b"gloc"
+}
+
+fn shim_env_guard(i: u64) -> &static [u8] {
+    if i == 0 { return b"GRAIL_SHIM_OFF_RG"; }
+    if i == 1 { return b"GRAIL_SHIM_OFF_FD"; }
+    if i == 2 { return b"GRAIL_SHIM_OFF_JQ"; }
+    if i == 3 { return b"GRAIL_SHIM_OFF_FZF"; }
+    if i == 4 { return b"GRAIL_SHIM_OFF_DIFF"; }
+    if i == 5 { return b"GRAIL_SHIM_OFF_WC"; }
+    if i == 6 { return b"GRAIL_SHIM_OFF_SD"; }
+    b"GRAIL_SHIM_OFF_TOKEI"
+}
+
+fn shim_desc(i: u64) -> &static [u8] {
+    if i == 0 { return b"AVX2 parallel regex search & trigram --cache"; }
+    if i == 1 { return b"Zero-lstat openat/getdents64 file finder"; }
+    if i == 2 { return b"Parallel AVX2 NDJSON/JSON query & RecordPlan pushdown"; }
+    if i == 3 { return b"Parallel AVX2 non-interactive `fzf --filter` matcher"; }
+    if i == 4 { return b"AVX2 streaming unified diff (Myers + Patience LIS)"; }
+    if i == 5 { return b"AVX2 + parallel-pread line/word/char/byte counter"; }
+    if i == 6 { return b"Parallel AVX2 capture-group find & replace"; }
+    b"Parallel AVX2 48-language line counter (incl. Grail .grl)"
+}
+
+fn find_shim_index(name: &[u8]) -> u64 {
+    for i in 0..SHIM_COUNT {
+        if name == shim_upstream(i) || name == shim_grail_bin(i) {
+            return i;
+        }
+    }
+    SHIM_COUNT
+}
+
+fn join_path(dir: &[u8], file: &[u8]) -> []u8 {
+    mut out := []u8::with_capacity(dir.len().wrap_add(file.len()).wrap_add(1));
+    out.append(dir);
+    if out.len() > 0 && out[out.len().wrap_sub(1)] != 47 {
+        out.push(47u8);
+    }
+    out.append(file);
+    out
+}
+
+fn is_executable_file(path: &[u8]) -> bool {
+    if Ok(m) := fs::metadata(path) {
+        return m.is_file() && m.is_executable();
+    }
+    false
+}
+
+fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    nl := needle.len();
+    if nl == 0 { return true; }
+    hl := hay.len();
+    if hl < nl { return false; }
+    for i in 0..hl.wrap_sub(nl).wrap_add(1) {
+        mut ok := true;
+        for k in 0..nl {
+            if hay[i.wrap_add(k)] != needle[k] { ok = false; break; }
+        }
+        if ok { return true; }
+    }
+    false
+}
+
+fn is_our_shim(path: &[u8]) -> bool {
+    if Ok(data) := fs::read(path) {
+        return contains_bytes(&data[..], b"# grail-gtools-shim");
+    }
+    false
+}
+
+// Search PATH (excluding `skip_dir`) for an executable `cmd`. Returns empty `[]u8` if not found.
+fn find_upstream_on_path(cmd: &[u8], skip_dir: &[u8]) -> []u8 {
+    path_env := match env::var("PATH") {
+        Some(v) => v,
+        None => return []u8()
+    };
+    pb := path_env.bytes();
+    mut start: u64 = 0;
+    n := pb.len();
+    while start <= n {
+        mut end := start;
+        while end < n && pb[end] != 58 { end = end.wrap_add(1); }
+        seg := &pb[start..end];
+        if seg.len() > 0 && seg != skip_dir {
+            cand := join_path(seg, cmd);
+            if is_executable_file(&cand[..]) {
+                return cand;
+            }
+        }
+        if end >= n { break; }
+        start = end.wrap_add(1);
+    }
+    []u8()
+}
+
+fn path_has_shims_first(shims_dir: &[u8]) -> u64 {
+    // 2 = first on PATH, 1 = on PATH (not first), 0 = not on PATH
+    path_env := match env::var("PATH") {
+        Some(v) => v,
+        None => return 0
+    };
+    pb := path_env.bytes();
+    mut start: u64 = 0;
+    mut idx: u64 = 0;
+    n := pb.len();
+    while start <= n {
+        mut end := start;
+        while end < n && pb[end] != 58 { end = end.wrap_add(1); }
+        seg := &pb[start..end];
+        if seg == shims_dir {
+            return if idx == 0 { 2 } else { 1 };
+        }
+        idx = idx.wrap_add(1);
+        if end >= n { break; }
+        start = end.wrap_add(1);
+    }
+    0
+}
+
+// Generate POSIX sh script for shim index `idx`.
+// Guarantees:
+// 1. Self-recursion-free real upstream fallback (strips SHIM_DIR from PATH before `command -v`).
+// 2. Escape hatches: `GRAIL_SHIM_OFF=1` or `GRAIL_SHIM_OFF_<UPSTREAM>=1`.
+// 3. Conservative flag screening: unsupported flags fall back cleanly to real upstream binary.
+// 4. Direct `exec` preserves exact exit codes (including 1 for no-match / diff-found).
+fn build_shim_script(idx: u64, shims_dir: &[u8], bin_dir: &[u8]) -> []u8 {
+    up := shim_upstream(idx);
+    gbin := shim_grail_bin(idx);
+    guard := shim_env_guard(idx);
+    tool_path := join_path(bin_dir, gbin);
+
+    mut s := []u8::with_capacity(2048);
+    s.append(b"#!/bin/sh\n# grail-gtools-shim (");
+    s.append(up);
+    s.append(b" -> ");
+    s.append(gbin);
+    s.append(b")\nSHIM_DIR=");
+    append_sh_single_quoted(&mut s, shims_dir);
+    s.append(b"\nGRAIL_BIN=");
+    append_sh_single_quoted(&mut s, &tool_path[..]);
+    s.append(b"\nUPSTREAM=");
+    append_sh_single_quoted(&mut s, up);
+    s.append(b"\n\nfallback() {\n  _clean=\"\"\n  _old_ifs=$IFS\n  IFS=:\n  for _d in $PATH; do\n    [ \"$_d\" = \"$SHIM_DIR\" ] && continue\n    if [ -z \"$_clean\" ]; then _clean=\"$_d\"; else _clean=\"$_clean:$_d\"; fi\n  done\n  IFS=$_old_ifs\n  PATH=\"$_clean\" _real=$(command -v \"$UPSTREAM\" 2>/dev/null)\n  if [ -n \"$_real\" ]; then\n    PATH=\"$_clean\" exec \"$_real\" \"$@\"\n  fi\n  printf '%s: upstream binary not found on PATH\\n' \"$UPSTREAM\" >&2\n  exit 127\n}\n\n");
+
+    s.append(b"if [ \"${GRAIL_SHIM_OFF:-0}\" = \"1\" ] || [ \"${");
+    s.append(guard);
+    s.append(b":-0}\" = \"1\" ] || [ ! -x \"$GRAIL_BIN\" ]; then\n  fallback \"$@\"\nfi\n\n");
+
+    // Per-tool conservative unsupported-flag screening
+    if idx == 0 {
+        // rg -> ggrep
+        s.append(b"for _a in \"$@\"; do\n  case \"$_a\" in\n    --) break ;;\n    -P|--pcre2|-U|--multiline|--multiline-dotall|-z|--search-zip|-r|--replace|--replace=*|--passthru|--vimgrep|--stats|--pre|--pre=*|--pre-glob|--pre-glob=*|--type-list|--type-add|--type-add=*|--type-clear|--type-clear=*|--dfa-size-limit|--dfa-size-limit=*|--engine|--engine=*|--heading|--context-separator|--context-separator=*|--field-context-separator=*|--field-match-separator=*|--null-data|--encoding|--encoding=*|--mmap|--no-mmap|--hyperlink-format=*|--include-zero|--trim|--sortr|--sortr=*|--max-columns|--max-columns=*|-b|--byte-offset|--column|-o|--only-matching)\n      fallback \"$@\" ;;\n  esac\ndone\n");
+    } else if idx == 1 {
+        // fd -> gfd
+        s.append(b"for _a in \"$@\"; do\n  case \"$_a\" in\n    --) break ;;\n    -x|--exec|-X|--exec-batch|-S|--size|--size=*|--changed-within|--changed-within=*|--changed-before|--changed-before=*|-o|--owner|--owner=*|-l|--list-details|--format|--format=*|-j|--threads|--batch-size|--batch-size=*|--strip-cwd-prefix|--prune|--and|--and=*|--one-file-system|--base-directory|--base-directory=*)\n      fallback \"$@\" ;;\n  esac\ndone\n");
+    } else if idx == 2 {
+        // jq -> gjson
+        s.append(b"for _a in \"$@\"; do\n  case \"$_a\" in\n    --) break ;;\n    --arg|--argjson|--slurpfile|--rawfile|--argfile|--args|--jsonargs|--stream|--seq|--indent|--tab|-C|--color-output|-L|--from-file|-f|--raw-output0|--join-output|-j|--ascii-output|-a|--unbuffered|--exit-status|-e)\n      fallback \"$@\" ;;\n  esac\ndone\n");
+    } else if idx == 3 {
+        // fzf -> gfzf: ONLY accelerate non-interactive `fzf -f` / `fzf --filter`!
+        s.append(b"_has_filter=0\nfor _a in \"$@\"; do\n  case \"$_a\" in\n    --) break ;;\n    -f|--filter|--filter=*) _has_filter=1 ;;\n    --tac|--tiebreak=*|--delimiter=*|-d|--nth=*|-n|--with-nth=*|--bind=*|--preview=*|--multi|-m|--ansi|--exact|-e|--literal|--algo=*|--scheme=*|--disabled|--filepath-word)\n      fallback \"$@\" ;;\n  esac\ndone\n[ \"$_has_filter\" = \"1\" ] || fallback \"$@\"\n");
+    } else if idx == 4 {
+        // diff -> gdiff: accelerate unified (-u / -U / --unified), brief (-q), report-identical (-s), --label, --stat
+        s.append(b"_can_fast=0\nfor _a in \"$@\"; do\n  case \"$_a\" in\n    --) break ;;\n    -u|-U|-U*|--unified|--unified=*|-q|--brief|-s|--report-identical-files|--stat) _can_fast=1 ;;\n    --label|--label=*|-V|--version|-h|--help) ;;\n    -r|--recursive|-c|-C|--context|--context=*|-y|--side-by-side|-w|--ignore-all-space|-b|--ignore-space-change|-B|--ignore-blank-lines|-i|--ignore-case|-E|--ignore-tab-expansion|-Z|--ignore-trailing-space|-N|--new-file|-p|--show-c-function|-F|--show-function-line=*|-I|--ignore-matching-lines=*|--color|--color=*|-a|--text|-e|--ed|-n|--rcs|-D|--ifdef=*|-W|--width=*)\n      fallback \"$@\" ;;\n    -?*) fallback \"$@\" ;;\n  esac\ndone\n[ \"$_can_fast\" = \"1\" ] || fallback \"$@\"\n");
+    } else if idx == 5 {
+        // wc -> gwc
+        s.append(b"for _a in \"$@\"; do\n  case \"$_a\" in\n    --) break ;;\n    --files0-from|--files0-from=*|--total|--total=*|--debug)\n      fallback \"$@\" ;;\n  esac\ndone\n");
+    } else if idx == 6 {
+        // sd -> gsd
+        s.append(b"for _a in \"$@\"; do\n  case \"$_a\" in\n    --) break ;;\n    --flags=*)\n      fallback \"$@\" ;;\n  esac\ndone\n");
+    } else {
+        // tokei -> gloc
+        s.append(b"for _a in \"$@\"; do\n  case \"$_a\" in\n    --) break ;;\n    -o|--output|--output=*|-e|--exclude|--exclude=*|-c|--columns|--columns=*|-i|--input|--input=*|-r|--rsort|--rsort=*|-n|--num-format|--num-format=*|-C|--compact|-l|--languages|--streaming|--streaming=*)\n      fallback \"$@\" ;;\n  esac\ndone\n");
+    }
+
+    s.append(b"exec \"$GRAIL_BIN\" \"$@\"\n");
+    s
+}
+
+fn default_home_sub(sub: &[u8]) -> []u8 {
+    match env::var("HOME") {
+        Some(h) => join_path(h.bytes(), sub),
+        None => join_path(b".", sub)
+    }
+}
+
+// Parse comma-separated `--tools rg,fd,jq` into a bitmask. Returns 0 on error.
+fn parse_tools_mask(spec: &[u8]) -> u64 {
+    mut mask: u64 = 0;
+    mut start: u64 = 0;
+    n := spec.len();
+    while start <= n {
+        mut end := start;
+        while end < n && spec[end] != 44 { end = end.wrap_add(1); }
+        tok := &spec[start..end];
+        if tok.len() > 0 {
+            if tok == b"all" {
+                mask = (1u64 << SHIM_COUNT).wrap_sub(1);
+            } else {
+                idx := find_shim_index(tok);
+                if idx >= SHIM_COUNT { return 0; }
+                mask = mask | (1u64 << idx);
+            }
+        }
+        if end >= n { break; }
+        start = end.wrap_add(1);
+    }
+    mask
+}
+
+fn install_shim_atomic(shim_path: &[u8], content: &[u8]) -> bool {
+    // Write to sibling temp file, chmod 0755, then atomic rename!
+    mut tmp := []u8::with_capacity(shim_path.len().wrap_add(32));
+    tmp.append(shim_path);
+    tmp.append(b".tmp.");
+    append_u64(&mut tmp, host::now_ns());
+    if Err(_) := fs::write(&tmp[..], content) {
+        return false;
+    }
+    if host::chmod(&tmp[..], 493) != 0 {
+        fs::remove_file(&tmp[..]).ignore();
+        return false;
+    }
+    if Err(_) := fs::rename(&tmp[..], shim_path) {
+        fs::remove_file(&tmp[..]).ignore();
+        return false;
+    }
+    true
+}
+
+fn print_help() {
+    write_all(1, b"usage: gtools <COMMAND> [OPTIONS]\n\nAtomic PATH shim switcher for the Grail Agent-Tools Ecosystem.\n\nCOMMANDS:\n  status                    Show installed Grail tools, active shims, and PATH status\n  install                   Atomically install POSIX shims into ~/.grail/shims\n  uninstall                 Remove gtools-managed shims from ~/.grail/shims\n  path                      Print shell `export PATH=...` snippet for eval\n  list                      List all managed upstream -> Grail tool mappings\n\nOPTIONS:\n  --bin-dir <DIR>           Directory containing built g* binaries (default: ~/.grail/bin)\n  --shims-dir <DIR>         Target shim directory (default: ~/.grail/shims)\n  --tools <LIST>            Comma-separated tool subset (e.g. rg,fd,jq,diff,wc,sd,tokei,fzf or all)\n  --dry-run                 Show what install/uninstall would do without modifying files\n  --json                    Machine-readable JSON output (for status/list)\n  -V, --version             Print version\n  -h, --help                Print help\n\nESCAPE HATCHES:\n  GRAIL_SHIM_OFF=1          Bypass all shims and exec real upstream binaries\n  GRAIL_SHIM_OFF_RG=1       Bypass a single shim (also _FD, _JQ, _FZF, _DIFF, _WC, _SD, _TOKEI)\n");
+}
+
+fn main() -> u64 {
+    args := env::args();
+    if args.len() < 2 {
+        print_help();
+        return 0;
+    }
+
+    mut cmd := []u8();
+    mut bin_dir := default_home_sub(b".grail/bin");
+    mut shims_dir := default_home_sub(b".grail/shims");
+    mut mask: u64 = (1u64 << SHIM_COUNT).wrap_sub(1);
+    mut dry_run := false;
+    mut json_out := false;
+
+    mut ai: u64 = 1;
+    while ai < args.len() {
+        a := args[ai].bytes();
+        if a == b"-V" || a == b"--version" {
+            write_all(1, b"gtools 0.1.0 (Grail)\n");
+            return 0;
+        } else if a == b"-h" || a == b"--help" {
+            print_help();
+            return 0;
+        } else if a == b"--bin-dir" && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            bin_dir = args[ai].bytes().to_vec();
+        } else if a == b"--shims-dir" && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            shims_dir = args[ai].bytes().to_vec();
+        } else if a == b"--tools" && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            m := parse_tools_mask(args[ai].bytes());
+            if m == 0 {
+                write_all(2, b"gtools: invalid --tools list (expected comma-separated rg,fd,jq,fzf,diff,wc,sd,tokei or all)\n");
+                return 2;
+            }
+            mask = m;
+        } else if a == b"--dry-run" {
+            dry_run = true;
+        } else if a == b"--json" {
+            json_out = true;
+        } else if a.len() > 0 && a[0] == 45 {
+            write_all(2, b"gtools: unknown option\n");
+            return 2;
+        } else if cmd.len() == 0 {
+            cmd = a.to_vec();
+        } else {
+            write_all(2, b"gtools: unexpected positional argument\n");
+            return 2;
+        }
+        ai = ai.wrap_add(1);
+    }
+
+    if cmd.len() == 0 {
+        print_help();
+        return 0;
+    }
+
+    if &cmd[..] == b"path" {
+        mut out := []u8::with_capacity(shims_dir.len().wrap_add(32));
+        out.append(b"export PATH=");
+        append_sh_single_quoted(&mut out, &shims_dir[..]);
+        out.append(b":\"$PATH\"\n");
+        write_all(1, &out[..]);
+        return 0;
+    }
+
+    if &cmd[..] == b"list" {
+        mut out := []u8::with_capacity(2048);
+        if json_out {
+            out.append(b"{\"shims\":[");
+            for i in 0..SHIM_COUNT {
+                if i > 0 { out.push(44u8); }
+                out.append(b"{\"upstream\":");
+                append_json_str(&mut out, shim_upstream(i));
+                out.append(b",\"grail\":");
+                append_json_str(&mut out, shim_grail_bin(i));
+                out.append(b",\"env_off\":");
+                append_json_str(&mut out, shim_env_guard(i));
+                out.append(b",\"description\":");
+                append_json_str(&mut out, shim_desc(i));
+                out.push(125u8);
+            }
+            out.append(b"]}\n");
+        } else {
+            out.append(b"UPSTREAM  GRAIL   DESCRIPTION\n");
+            for i in 0..SHIM_COUNT {
+                up := shim_upstream(i);
+                gb := shim_grail_bin(i);
+                out.append(up);
+                for _ in 0..10u64.wrap_sub(up.len()) { out.push(32u8); }
+                out.append(gb);
+                for _ in 0..8u64.wrap_sub(gb.len()) { out.push(32u8); }
+                out.append(shim_desc(i));
+                out.push(10u8);
+            }
+        }
+        write_all(1, &out[..]);
+        return 0;
+    }
+
+    if &cmd[..] == b"status" {
+        pstate := path_has_shims_first(&shims_dir[..]);
+        mut out := []u8::with_capacity(4096);
+        if json_out {
+            out.append(b"{\"bin_dir\":");
+            append_json_str(&mut out, &bin_dir[..]);
+            out.append(b",\"shims_dir\":");
+            append_json_str(&mut out, &shims_dir[..]);
+            out.append(b",\"path_status\":");
+            append_json_str(&mut out, if pstate == 2 { b"first" } else if pstate == 1 { b"present" } else { b"missing" });
+            out.append(b",\"tools\":[");
+            for i in 0..SHIM_COUNT {
+                if i > 0 { out.push(44u8); }
+                up := shim_upstream(i);
+                gb := shim_grail_bin(i);
+                gpath := join_path(&bin_dir[..], gb);
+                spath := join_path(&shims_dir[..], up);
+                has_bin := is_executable_file(&gpath[..]);
+                has_shim := is_executable_file(&spath[..]) && is_our_shim(&spath[..]);
+                up_path := find_upstream_on_path(up, &shims_dir[..]);
+                out.append(b"{\"upstream\":");
+                append_json_str(&mut out, up);
+                out.append(b",\"grail\":");
+                append_json_str(&mut out, gb);
+                out.append(b",\"bin_ready\":");
+                out.append(if has_bin { b"true" } else { b"false" });
+                out.append(b",\"shim_installed\":");
+                out.append(if has_shim { b"true" } else { b"false" });
+                out.append(b",\"upstream_path\":");
+                append_json_str(&mut out, &up_path[..]);
+                out.push(125u8);
+            }
+            out.append(b"]}\n");
+        } else {
+            out.append(b"bin_dir:   ");
+            out.append(&bin_dir[..]);
+            out.push(10u8);
+            out.append(b"shims_dir: ");
+            out.append(&shims_dir[..]);
+            out.append(if pstate == 2 { b" (first on PATH)\n\n" } else if pstate == 1 { b" (on PATH, not first)\n\n" } else { b" (NOT on PATH)\n\n" });
+            out.append(b"UPSTREAM  GRAIL   BIN      SHIM       UPSTREAM_FALLBACK\n");
+            for i in 0..SHIM_COUNT {
+                up := shim_upstream(i);
+                gb := shim_grail_bin(i);
+                gpath := join_path(&bin_dir[..], gb);
+                spath := join_path(&shims_dir[..], up);
+                has_bin := is_executable_file(&gpath[..]);
+                has_shim := is_executable_file(&spath[..]) && is_our_shim(&spath[..]);
+                up_path := find_upstream_on_path(up, &shims_dir[..]);
+                out.append(up);
+                for _ in 0..10u64.wrap_sub(up.len()) { out.push(32u8); }
+                out.append(gb);
+                for _ in 0..8u64.wrap_sub(gb.len()) { out.push(32u8); }
+                out.append(if has_bin { b"ready    " } else { b"missing  " });
+                out.append(if has_shim { b"installed  " } else { b"off        " });
+                if up_path.len() > 0 { out.append(&up_path[..]); } else { out.append(b"(none)"); }
+                out.push(10u8);
+            }
+        }
+        write_all(1, &out[..]);
+        return 0;
+    }
+
+    if &cmd[..] == b"install" {
+        if !dry_run {
+            if Err(_) := fs::create_dir_all(&shims_dir[..]) {
+                write_all(2, b"gtools: failed to create shims directory\n");
+                return 1;
+            }
+        }
+        mut out := []u8::with_capacity(2048);
+        mut installed: u64 = 0;
+        for i in 0..SHIM_COUNT {
+            if (mask & (1u64 << i)) == 0 { continue; }
+            up := shim_upstream(i);
+            gb := shim_grail_bin(i);
+            spath := join_path(&shims_dir[..], up);
+            if dry_run {
+                out.append(b"[dry-run] install ");
+                out.append(&spath[..]);
+                out.append(b" -> ");
+                out.append(gb);
+                out.push(10u8);
+                installed = installed.wrap_add(1);
+                continue;
+            }
+            script := build_shim_script(i, &shims_dir[..], &bin_dir[..]);
+            if !install_shim_atomic(&spath[..], &script[..]) {
+                write_all(2, b"gtools: failed to install shim\n");
+                return 1;
+            }
+            out.append(b"installed ");
+            out.append(&spath[..]);
+            out.append(b" -> ");
+            out.append(gb);
+            out.push(10u8);
+            installed = installed.wrap_add(1);
+        }
+        if path_has_shims_first(&shims_dir[..]) != 2 {
+            out.append(b"\nAdd to your shell profile:\n  export PATH=");
+            append_sh_single_quoted(&mut out, &shims_dir[..]);
+            out.append(b":\"$PATH\"\n");
+        }
+        write_all(1, &out[..]);
+        return 0;
+    }
+
+    if &cmd[..] == b"uninstall" {
+        mut out := []u8::with_capacity(1024);
+        for i in 0..SHIM_COUNT {
+            if (mask & (1u64 << i)) == 0 { continue; }
+            up := shim_upstream(i);
+            spath := join_path(&shims_dir[..], up);
+            if !fs::exists(&spath[..]) { continue; }
+            if !is_our_shim(&spath[..]) {
+                out.append(b"skipped ");
+                out.append(&spath[..]);
+                out.append(b" (not managed by gtools)\n");
+                continue;
+            }
+            if dry_run {
+                out.append(b"[dry-run] remove ");
+                out.append(&spath[..]);
+                out.push(10u8);
+                continue;
+            }
+            if Err(_) := fs::remove_file(&spath[..]) {
+                write_all(2, b"gtools: failed to remove shim\n");
+                return 1;
+            }
+            out.append(b"removed ");
+            out.append(&spath[..]);
+            out.push(10u8);
+        }
+        write_all(1, &out[..]);
+        return 0;
+    }
+
+    write_all(2, b"gtools: unknown command (expected status|install|uninstall|path|list)\n");
+    2
+}
