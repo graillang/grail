@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { checkHoles, output as holeOutput } from '../tests/mir/hole-sites.mjs';
 import { checkFixed, checkLocals, traps as fixedTraps } from '../tests/mir/fixed-bounds.mjs';
+import { checkDropOrder } from '../tests/mir/drop-order.mjs';
 import { auditMainReborrows } from './audit-mir-reborrows.mjs';
 import { checkMainLinear } from './audit-mir-linear.mjs';
 import { checkMainTransfers } from './audit-mir-transfers.mjs';
@@ -66,6 +67,7 @@ function cell(table, name, source, spec) {
     flags: spec.flags ?? [],
     warmDigest: spec.warmDigest ?? null,
     cShim: spec.cShim ?? null,
+    checkDropOrder: spec.checkDropOrder ?? false,
     checkReborrows: spec.checkReborrows ?? false,
     checkLinear: spec.checkLinear ?? false,
     checkTransfers: spec.checkTransfers ?? false,
@@ -1003,6 +1005,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['decisions', 'mir/word-decisions', ['branch', 'apply', 'checked', 'main'], ''],
       ['shared', 'mir/shared-ledger', ['read4', 'plus', 'at', 'tail', 'main'], ''],
       ['ledger', 'mir/ledger', ['pair', 'repeat', 'plain', 'mult', 'folded', 'main'], ''],
+      ['cleanup', 'loans/drop_branches', ['run', 'main'], 'made 11\ndrop 11\ndrop 10\nmade 21\ndrop 21\ndrop 20'],
       ['reborrows', 'mir/reborrow-reads', ['shared', 'exclusive', 'ended', 'dead', 'main'], ''],
       ['linear', 'mir/linear-obligations', ['direct', 'chain', 'both', 'join', 'main'], ''],
       ['transfers', 'mir/ticket-transfers', ['pass', 'choose', 'join', 'cycle', 'main'], ''],
@@ -1025,6 +1028,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       add('t16_lowering_x_backends', `${name}_${backend}`, readFileSync(join(root, 'tests', path + '.grl'), 'utf8'), {
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
         runArgs,
+        checkDropOrder: name === 'cleanup',
         checkReborrows: name === 'reborrows',
         checkLinear: name === 'linear',
         checkTransfers: name === 'transfers',
@@ -1203,6 +1207,13 @@ async function runCellBody(compiler, workRoot, c, dir) {
     }
     if (/^  local \$\d+ .*: void$/m.test(dump)) {
       return { ...c, status: 'FAIL_COMPILE', detail: 'void is a return type, not a local storage type' };
+    }
+    if (c.checkDropOrder) {
+      try {
+        checkDropOrder(dump);
+      } catch (e) {
+        return { ...c, status: 'FAIL_COMPILE', detail: e.message.slice(0, 220) };
+      }
     }
     if (c.checkReborrows) {
       try {

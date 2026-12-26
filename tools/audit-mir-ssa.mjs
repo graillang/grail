@@ -3,7 +3,7 @@
 // dominators, PHI annotations or SSA allocation order.
 import assert from 'node:assert/strict';
 
-export function blocksOf(symbol, lines) {
+export function blocksOf(symbol, lines, { drops = false } = {}) {
   const blocks = new Map();
   let bb;
   for (const line of lines) {
@@ -13,7 +13,11 @@ export function blocksOf(symbol, lines) {
       bb = { id, prev: new Map(), code: [] };
       blocks.set(id, bb);
     } else if (/^  (?:%|memcpy |store )/.test(line)) bb.code.push(line);
-    else {
+    else if (drops && line.startsWith('  call @.P')) bb.code.push(line);
+    else if (drops && line === '  ret') {
+      bb.next = [];
+      bb = undefined;
+    } else {
       const term = /^  (?:ret (%\d+)|br (bb\d+)|condbr (%\d+), (bb\d+), (bb\d+))$/.exec(line);
       assert.ok(term, `${symbol} ${bb.id}: unexpected ${line}`);
       bb.ret = term[1];

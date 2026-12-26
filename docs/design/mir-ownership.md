@@ -168,6 +168,38 @@ six loads have merged origins. Replacing the surviving shared child cast
 by its parent fails the standalone audit. **Neither missing evidence nor
 an accepted source trace certifies a loan in the optimized program.**
 
+## Caller cleanup on both branches
+
+[The branch fixture](../../tests/loans/drop_branches.grl) makes `a`,
+updates it on two paths (one via an exclusive loan), then makes `c`.
+Both paths must drop `c` before `a`. The two linked t16 cells check the
+actual output as well as the MIR:
+
+```text
+made 11
+drop 11
+drop 10
+made 21
+drop 21
+drop 20
+```
+
+[The caller check](../../tests/mir/drop-order.mjs) follows the two
+16-byte moves from temporaries into distinct record slots. It checks
+the live-byte initialization (offset 8, value 1, size 1) and the two
+calls to the same in-place wrapper, in reverse order, on each path.
+This fixture-specific control does not validate arbitrary stores,
+prove a destructor body, or substitute for a lifetime checker.
+
+`bun tools/audit-mir-ownership.mjs "$GRAIL_COMPILER" --test` rejects
+seven mutations per MIR backend: missing call, duplicate call, reversed
+order, partial move, wrong live offset, unset live byte and a return on
+only one arm before cleanup. The development and release compilers at
+`489cb62ea` gave the same results. The unflagged audit still refuses:
+`.P` is an extern in this MIR module. The `.D` and `.P` wrappers drive
+`.S` and `.Q` steps which can return a continuation and an argument.
+Following only the caller's void wrapper calls cannot verify this loop.
+
 ## Why B2.3 remains open
 
 The four source distinctions in the original audit still erase to identical

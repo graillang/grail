@@ -52,6 +52,7 @@
 // then passes only slot, has-value and loc 0 to mir_bridge::emit_ret_slot.
 
 import assert from "node:assert/strict";
+import { checkDropOrder } from "../tests/mir/drop-order.mjs";
 import { auditReborrows } from "./audit-mir-reborrows.mjs";
 import { checkLinear } from "./audit-mir-linear.mjs";
 import { checkTransfers } from "./audit-mir-transfers.mjs";
@@ -256,6 +257,24 @@ function coverage(id, file, { lowered, closures = 0, helpers = 0, bypass = [], e
     assert.equal(ds.length, helpers, where);
     for (const n of cs) assert(localExterns.includes(n), `${where}: closure not referenced: ${n}`);
     if (required) assert(r.bodies.includes(required), where);
+    if (id === "drop_branches") {
+      const wrapper = checkDropOrder(r.mir);
+      assert.deepEqual(localExterns, [wrapper]);
+      const calls = [...r.mir.matchAll(/^  (%\d+: u64 = op53 )(%\d+)\n(  call @\.P[0-9a-f]{16}\(%\d+\))$/gm)];
+      assert.equal(calls.length, 2);
+      const [last, first] = calls;
+      const reversed = r.mir.replace(last[0], `  ${last[1]}${first[2]}\n${last[3]}`)
+        .replace(first[0], `  ${first[1]}${last[2]}\n${first[3]}`);
+      const flag = /call @rt_store_sized\(%\d+, (%\d+), /.exec(r.mir)[1];
+      for (const bad of [r.mir.replace(last[3] + "\n", ""), r.mir.replace(first[3], last[3]), reversed,
+        r.mir.replace("const.int 16", "const.int 8"), r.mir.replace("const.int 8", "const.int 4"),
+        r.mir.replace(`  ${flag}: u64 = const.int 1`, `  ${flag}: u64 = const.int 0`),
+        r.mir.replace(/(  store %\d+, %\d+\n)  br bb\d+/, "$1  ret")]) {
+        assert.notEqual(bad, r.mir);
+        assert.throws(() => checkDropOrder(bad));
+      }
+      console.log(`CLEANUP ${backend}: both paths, LIFO calls, 7 mutations rejected; wrapper still native`);
+    }
     const other = r.native.filter(n => !cs.includes(n) && !ds.includes(n));
     assert.deepEqual(other, bypass, where);
     return { native: r.native, asExtern: localExterns, skips: r.skips };

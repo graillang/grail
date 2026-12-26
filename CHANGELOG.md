@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR ownership:** check the caller’s live-byte marks, record moves and cleanup order on both branches of `drop_branches`, including linked output and seven negative controls per MIR backend.
 - **MIR auditing:** independently check the final control-flow edges for every proved rule 6 unit increment and subtraction, rejecting bypasses and stale comparisons.
 - **MIR auditing:** `--require-signed` checks the final signed MIN/−1 trap and remainder merge independently of the nonzero audit. Require both in the linked guard matrix.
 - **MIR ownership:** audit surviving reborrow loads against a scalar source trace. Count eliminated reads and merged origins separately rather than certifying them.
