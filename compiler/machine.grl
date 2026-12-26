@@ -761,6 +761,75 @@ $copy pub struct Atom {
     pub signed: u64
 }
 // The parsed line, or kind 0 when `line` is not an atomic op. A malformed one is a compiler bug.
+// Method-to-instruction selection shared by the inline and MIR paths. The
+// type and effect checks remain at the source call. Order 5 denotes no match.
+pub struct AtomMethod {
+    pub op: []u8,
+    pub order: u64,
+    pub arithmetic: u64
+}
+// `name` is `base` alone or `base` followed by one of the ordering suffixes; the order it names
+// (0 relaxed, 1 acquire, 2 release, 3 acqrel, 4 sequentially consistent), or 5 when it is not.
+fn atomic_suffix(name: &[u8], base: &[u8]) -> u64 {
+    if name.len() < base.len() {
+        return 5;
+    }
+    if !eq(name[.. base.len()], base) {
+        return 5;
+    }
+    rest := name[base.len()..];
+    if rest.len() == 0 {
+        return 4;
+    }
+    if eq(rest, "_relaxed") {
+        return 0;
+    }
+    if eq(rest, "_acquire") {
+        return 1;
+    }
+    if eq(rest, "_release") {
+        return 2;
+    }
+    if eq(rest, "_acqrel") {
+        return 3;
+    }
+    return 5;
+}
+pub fn atom_method(name: &[u8]) -> AtomMethod {
+    mut op := []u8();
+    mut order := 5;
+    mut arithmetic := 0;
+    loads := atomic_suffix(name, "load");
+    if (loads == 0) || (loads == 1) || (loads == 4) {
+        op = copy_bytes("load");
+        order = loads;
+    }
+    stores := atomic_suffix(name, "store");
+    if (stores == 0) || (stores == 2) || (stores == 4) {
+        op = copy_bytes("store");
+        order = stores;
+    }
+    names := [][]u8[copy_bytes("swap"), copy_bytes("fetch_wrap_add"), copy_bytes("fetch_wrap_sub"), copy_bytes("fetch_and"), copy_bytes("fetch_or"), copy_bytes("fetch_xor"), copy_bytes("fetch_min"), copy_bytes("fetch_max"), copy_bytes("compare_exchange"), copy_bytes("compare_exchange_weak")];
+    ops := [][]u8[copy_bytes("rmw xchg"), copy_bytes("rmw add"), copy_bytes("rmw sub"), copy_bytes("rmw and"), copy_bytes("rmw or"), copy_bytes("rmw xor"), copy_bytes("rmw min"), copy_bytes("rmw max"), copy_bytes("cas"), copy_bytes("casw")];
+    for i in names.len() {
+        r := atomic_suffix(name, names[i]);
+        if r < 5 {
+            op = ops[i].clone();
+            order = r;
+        }
+    }
+    add := atomic_suffix(name, "fetch_add");
+    sub := atomic_suffix(name, "fetch_sub");
+    if add < 5 {
+        arithmetic = 43;
+        order = add;
+    }
+    if sub < 5 {
+        arithmetic = 45;
+        order = sub;
+    }
+    return AtomMethod { op: op, order: order, arithmetic: arithmetic };
+}
 pub fn atom_parse(line: &[u8]) -> Atom {
     mut a := Atom { kind: 0, op: 0, order: 4, bits: 64, signed: 0 };
     if !starts(line, "atom.") {

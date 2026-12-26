@@ -138,3 +138,22 @@ dumps before the fix. All five bodies now lower; two `is_null` controls
 still skip. Seven source errors cover unsafe context, count type, allocation
 effect, temporary addresses, conflicting reads/writes and escape. A raw
 load one byte past an aligned base must abort with the alignment diagnostic.
+
+## Atomic words and fences
+
+`bun tests/mir/atomic-word.mjs "$G"` requires definitions for six word
+operations and callers, and three nested-record probes. The old compiler
+skipped five of the six bodies and two of three nested probes on both
+backends. A shared record containing an atomic is not `readonly` even three
+records deep. A plain record remains `readonly`. The expected CAS value is
+snapshotted before evaluating the desired argument, which may change the
+binding. Load/store, fences, wrapping arithmetic, unsigned min/max, bitwise
+operations, swap and strong compare-exchange use the requested ordering.
+LLVM CAS failure ordering is acquire for acquire/acqrel, monotonic for
+relaxed/release and seq_cst for seq_cst. Native CAS-loop labels are assigned
+after joining the fallback and MIR streams so they cannot collide.
+
+The mixed fixture still requires explicit fallback for a narrow cell,
+weak CAS, checked addition and a boolean cell. A move during the store
+argument is refused. An operand that divides by zero must abort before the
+store. This is not a switch to an all-MIR backend.

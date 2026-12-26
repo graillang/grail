@@ -838,6 +838,54 @@ pub fn emit_raw_ptr_offset(b: &mut MirBridge, dst_slot: u64, base_slot: u64, cou
     store_slot_val(&mut b, dst_slot, addr, ptr_ty, loc_id);
 }
 
+// Only the typed word operations have the same cell layout and result in MIR.
+// `order` is atomic_suffix's ORD_* value, not arithmetic instruction flags.
+pub fn emit_atomic_word(b: &mut MirBridge, dst: u64, cell: u64, op: &[u8], order: u64, args: &[u64], loc_id: u64) {
+    if !in_func(&b) { return; }
+    fid := cur_fid(&b);
+    bb := open_bb(&mut b);
+    ty := b.mod_mir.types.t_u64;
+    pt := mir::ty_ptr(&mut b.mod_mir.types, ty, mir::PTR_RAW);
+    ptr := load_slot(&mut b, cell, pt, loc_id);
+    mut result := 0;
+    if bytes_eq(op, "load") && (args.len() == 0) {
+        result = mir::emit_atomic_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, ty, ptr, order, loc_id);
+    } else if bytes_eq(op, "cas") && (args.len() == 2) {
+        expected := load_slot(&mut b, args[0], ty, loc_id);
+        desired := load_slot(&mut b, args[1], ty, loc_id);
+        result = mir::emit_atomic_cas(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, ty, ptr, expected, desired, order, loc_id);
+    } else if args.len() == 1 {
+        v := load_slot(&mut b, args[0], ty, loc_id);
+        if bytes_eq(op, "store") {
+            _ := mir::emit_atomic_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, ptr, v, order, loc_id);
+            emit_const_int(&mut b, dst, ty, 0, loc_id); // Unit's ABI word, not the void store.
+            return;
+        }
+        mut sub := 0;
+        if bytes_eq(op, "rmw xchg") { sub = mir::RMW_XCHG; }
+        else if bytes_eq(op, "rmw add") { sub = mir::RMW_ADD; }
+        else if bytes_eq(op, "rmw sub") { sub = mir::RMW_SUB; }
+        else if bytes_eq(op, "rmw and") { sub = mir::RMW_AND; }
+        else if bytes_eq(op, "rmw or") { sub = mir::RMW_OR; }
+        else if bytes_eq(op, "rmw xor") { sub = mir::RMW_XOR; }
+        else if bytes_eq(op, "rmw min") { sub = mir::RMW_MIN; }
+        else if bytes_eq(op, "rmw max") { sub = mir::RMW_MAX; }
+        else { mark_unsupported(&mut b, op); return; }
+        result = mir::emit_atomic_rmw(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, ty, sub, ptr, v, order, loc_id);
+    } else {
+        mark_unsupported(&mut b, op);
+        return;
+    }
+    store_slot_val(&mut b, dst, result, ty, loc_id);
+}
+
+pub fn emit_fence(b: &mut MirBridge, order: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    fid := cur_fid(&b);
+    bb := open_bb(&mut b);
+    _ := mir::emit_fence(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, order, loc_id);
+}
+
 pub fn emit_deref_load(b: &mut MirBridge, dst_slot: u64, ptr_slot: u64, elem_ty: u64, loc_id: u64) {
     if !in_func(&b) { return; }
     bb := open_bb(&mut b);

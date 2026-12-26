@@ -629,7 +629,13 @@ pub fn ty_float(tt: &mut MirTypeTable, bits: u64) -> u64 {
 }
 
 pub fn ty_ptr(tt: &mut MirTypeTable, pointee: u64, ptr_kind: u64) -> u64 {
-    has_uc := (pointee < tt.items.len()) && tt.items[pointee].has_unsafe_cell;
+    return ty_ptr_with_cell(&mut tt, pointee, ptr_kind, false);
+}
+
+// A source cell can have a plain word ABI. Preserve reference provenance but
+// never infer readonly from that lowered representation.
+pub fn ty_ptr_with_cell(tt: &mut MirTypeTable, pointee: u64, ptr_kind: u64, cell: bool) -> u64 {
+    has_uc := cell || ((pointee < tt.items.len()) && tt.items[pointee].has_unsafe_cell);
     nonnull := (ptr_kind == PTR_SHARED) || (ptr_kind == PTR_MUT) || (ptr_kind == PTR_BOX) || (ptr_kind == PTR_ARENA) || (ptr_kind == PTR_OUT);
     noalias := (ptr_kind == PTR_MUT) || (ptr_kind == PTR_BOX) || (ptr_kind == PTR_OUT);
     for i in tt.items.len() {
@@ -2837,9 +2843,19 @@ pub fn dump_func(out: &mut []u8, f: &MirFunc, tt: &MirTypeTable) {
                 push_s(&mut out, " = ");
             }
             dump_op_name(&mut out, inst.op);
-            if (inst.flags & FLAG_NUW) != 0 { push_s(&mut out, " nuw"); }
-            if (inst.flags & FLAG_NSW) != 0 { push_s(&mut out, " nsw"); }
-            if (inst.flags & FLAG_INBOUNDS) != 0 { push_s(&mut out, " inbounds"); }
+            if (inst.op >= OP_ATOMIC_LOAD) && (inst.op <= OP_FENCE) {
+                // The low flag bits are the memory order, not NUW/NSW.
+                ord := inst.flags & 7;
+                if ord == ORD_RELAXED { push_s(&mut out, " relaxed"); }
+                else if ord == ORD_ACQUIRE { push_s(&mut out, " acquire"); }
+                else if ord == ORD_RELEASE { push_s(&mut out, " release"); }
+                else if ord == ORD_ACQ_REL { push_s(&mut out, " acqrel"); }
+                else { push_s(&mut out, " seqcst"); }
+            } else {
+                if (inst.flags & FLAG_NUW) != 0 { push_s(&mut out, " nuw"); }
+                if (inst.flags & FLAG_NSW) != 0 { push_s(&mut out, " nsw"); }
+                if (inst.flags & FLAG_INBOUNDS) != 0 { push_s(&mut out, " inbounds"); }
+            }
             if inst.op == OP_CONST_INT {
                 push_s(&mut out, " ");
                 push_u64(&mut out, inst.imm);

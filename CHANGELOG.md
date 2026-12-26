@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Atomic words in MIR:** preserve evaluation order, acquire on failed compare-exchange, writable storage inside shared records and distinct native retry labels; keep unhandled widths and operations on fallback.
 - **Allocation lowering:** keep wrapped byte strides, zeroing and borrowed record addresses in MIR. Test the allocation effect, C pointer lifetime and alignment errors.
 - **Checked arithmetic sites:** retain exact operator positions in MIR, including indexed compound assignments. Keep numeric proof IDs out of the trap pointer argument on both backends.
 - **MIR coverage reports:** validate file and location tables without counting them as lowered bodies. Reject malformed or out-of-order tables and declarations after the trailer.
