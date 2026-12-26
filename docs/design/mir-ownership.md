@@ -76,6 +76,43 @@ Giving `y` the same lifetime as `x` allows the change. The reader accepts
 that real lowering with the shared lifetime, but rejects it against the
 original contract. The wrong input reaches the exit only via a backedge.
 
+## Copy and take at calls and joins
+
+A declaration `distinct Ticket = u64;` moves its value. Adding `$copy`
+allows reuse. The two versions of `fn call(v: Ticket) -> Ticket { return
+pass(v); }` lower identically. Change the body to `_ := pass(v); return
+v;` and only the copy version compiles. The original source checker
+reports E0006 on the other one.
+
+[The transfer check](../../tools/audit-mir-transfers.mjs) reads the
+explicit declaration and the complete function signatures alongside the
+final MIR. It accepts a closed module with one such distinct type, Boolean
+flags, direct calls and an empty `main`. The same ABI word can hold a flag
+or a Ticket. They are **not** interchangeable. Both kinds must match the
+corresponding parameter or result. No calls without a contract.
+
+For a non-copy Ticket, track the set of registers that may have moved.
+Union predecessor sets. A call consumes each Ticket argument and creates a
+fresh result. A return consumes its operand. For a PHI, consume the input
+on just its own predecessor edge. Read all those inputs before defining
+any PHI results. Revisit a block whenever its incoming set grows, including
+on backedges. Reuse fails even if the move occurred on only one path.
+Unused values are allowed here: this type is affine, not linear.
+
+```sh
+bun test tools/audit-mir-origins.test.mjs tools/audit-mir-transfers.test.mjs
+bun tools/audit-mir-ownership.mjs "$G" --test
+```
+
+The [transfer fixture](../../tests/mir/ticket-transfers.grl) adds five
+returns, four calls and four PHIs on each linked MIR path. The standalone
+audit also runs the real copy-only lowering against the take contract
+and changes the loop PHI to select the consumed input rather than its
+replacement. Both fail under take and pass under copy. The two readers
+share [CFG, dominance and inventory checks](../../tools/audit-mir-ssa.mjs).
+The unit tests cover both contracts, missing definitions, same-word type
+confusion, duplicate transfers, joins and backedges (109 assertions).
+
 ## Why B2.3 remains open
 
 The four source distinctions in the original audit still erase to identical

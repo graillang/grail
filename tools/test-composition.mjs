@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { checkHoles, output as holeOutput } from '../tests/mir/hole-sites.mjs';
 import { checkFixed, checkLocals, traps as fixedTraps } from '../tests/mir/fixed-bounds.mjs';
+import { checkMainTransfers } from './audit-mir-transfers.mjs';
 import { checkMainOrigins } from './audit-mir-origins.mjs';
 import { inventory as guardInventory } from './audit-mir-guards.mjs';
 import { checkDivisors, divisorTraps } from '../tests/mir/divisor-guards.mjs';
@@ -63,6 +64,7 @@ function cell(table, name, source, spec) {
     flags: spec.flags ?? [],
     warmDigest: spec.warmDigest ?? null,
     cShim: spec.cShim ?? null,
+    checkTransfers: spec.checkTransfers ?? false,
     checkOrigins: spec.checkOrigins ?? false,
     checkEdges: spec.checkEdges ?? false,
     checkSelector: spec.checkSelector ?? false,
@@ -997,6 +999,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['decisions', 'mir/word-decisions', ['branch', 'apply', 'checked', 'main'], ''],
       ['shared', 'mir/shared-ledger', ['read4', 'plus', 'at', 'tail', 'main'], ''],
       ['ledger', 'mir/ledger', ['pair', 'repeat', 'plain', 'mult', 'folded', 'main'], ''],
+      ['transfers', 'mir/ticket-transfers', ['pass', 'choose', 'join', 'cycle', 'main'], ''],
       ['origins', 'mir/borrow-origins', ['pick', 'same', 'choose', 'again', 'select', 'main'], ''],
       ['edges', 'mir/edge-guards', ['scan', 'wider', 'main'], ''],
       ['selector', 'mir/selector', ['lifted', 'inline_limit', 'direct', 'short_guarded', 'main'], ''],
@@ -1016,6 +1019,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       add('t16_lowering_x_backends', `${name}_${backend}`, readFileSync(join(root, 'tests', path + '.grl'), 'utf8'), {
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
         runArgs,
+        checkTransfers: name === 'transfers',
         checkOrigins: name === 'origins',
         checkEdges: name === 'edges',
         checkSelector: name === 'selector',
@@ -1191,6 +1195,14 @@ async function runCellBody(compiler, workRoot, c, dir) {
     }
     if (/^  local \$\d+ .*: void$/m.test(dump)) {
       return { ...c, status: 'FAIL_COMPILE', detail: 'void is a return type, not a local storage type' };
+    }
+    if (c.checkTransfers) {
+      try {
+        const stats = checkMainTransfers(c.source, dump);
+        if (stats.returns !== 5 || stats.calls !== 4 || stats.phis !== 4) throw Error('missing transfer coverage');
+      } catch (e) {
+        return { ...c, status: 'FAIL_COMPILE', detail: e.message.slice(0, 220) };
+      }
     }
     if (c.checkOrigins) {
       try {

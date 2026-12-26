@@ -52,6 +52,7 @@
 // then passes only slot, has-value and loc 0 to mir_bridge::emit_ret_slot.
 
 import assert from "node:assert/strict";
+import { checkTransfers } from "./audit-mir-transfers.mjs";
 import { checkOrigins } from "./audit-mir-origins.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -189,6 +190,12 @@ function collision(p) {
     assert.match(body, p.op, where);
     assert(left.mir === right.mir && left.direct === right.direct, `${where}: lowering now differs; re-audit`);
     assert(left.mir !== control.mir, `${where}: failed to observe body change`);
+    if (p.id === "transfer") {
+      checkTransfers(read(a), left.mir);
+      checkTransfers(read(b), right.mir);
+      checkTransfers(read(valid), control.mir);
+      assert.throws(() => checkTransfers(read(b), control.mir), /call bb0 return: %1 may already be moved/);
+    }
     if (p.id === "origin") {
       checkOrigins(read(a), left.mir);
       checkOrigins(read(b), right.mir);
@@ -283,6 +290,18 @@ fn as_shape(s: &Square) -> &dyn Shape { return s; }`);
   }
   console.log("Comparing mir-native and mir-llvm; identical findings required:");
   for (const p of pairs) collision(p);
+  const tickets = join(root, "tests/mir/ticket-transfers.grl");
+  const contract = read(tickets);
+  for (const backend of backends) {
+    const { mir, native } = compile("transfers", backend, tickets);
+    assert.deepEqual(native, []);
+    assert.deepEqual(checkTransfers(contract, mir), { returns: 5, calls: 4, phis: 4 });
+    const stale = mir.replace("[bb5: %38]", "[bb5: %48]");
+    assert.notEqual(stale, mir);
+    checkTransfers("$copy " + contract, stale);
+    assert.throws(() => checkTransfers(contract, stale), /cycle bb5 -> bb6: %48 may already be moved/);
+  }
+  console.log("TRANSFERS distinct u64: 5 returns, 4 calls, 4 PHIs; stale call result and loop input rejected on both MIR paths");
   const fixture = join(root, "tests/mir/borrow-origins.grl");
   const source = read(fixture);
   const swapped = source.replace("chosen = x;", "chosen = y;");

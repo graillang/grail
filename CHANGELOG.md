@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR ownership:** check scalar copy and take contracts independently at calls, returns and PHI edges, including loop backedges. The whole-program ownership gate stays open.
 - **MIR proofs:** verify comparison facts across blocks and backedges in shadow mode. Check actual branch arms and both operand definitions; do not remove checks.
 - **App tests:** isolate the default half-cycle phase behind two Mothership failures on both toolchains. Diagnostic copies do not count toward the unchanged app gate.
 - **Return lifetimes:** check borrow origins through loop backedges to a fixed point in the offline MIR audit. Include the legal and escaping loop under both MIR backends.
