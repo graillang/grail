@@ -11,6 +11,7 @@
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
+import { stale, freezeManifest, freezeProtocol, parseAbundanceInputs } from './canary-inputs.mjs';
 import { buildCompiler, root } from './native.mjs';
 
 const args = process.argv.slice(2);
@@ -409,7 +410,7 @@ function stageMothership() {
   const sha = gitHead(srcRepo) + '-p3';
   const dst = join(CANARY_ROOT, 'mothership');
   const stamp = join(dst, '.canary-stamp');
-  if (resync || !existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== sha) {
+  if (resync || stale(dst, sha, withTests, 'mothership')) {
     rmSync(dst, { recursive: true, force: true });
     mkdirSync(dst, { recursive: true });
     cpSync(join(srcRepo, 'src'), join(dst, 'src'), { recursive: true });
@@ -449,10 +450,11 @@ function stageBorg() {
   const sha = gitHead(srcRepo) + '-p3';
   const dst = join(CANARY_ROOT, 'borg');
   const stamp = join(dst, '.canary-stamp');
-  if (resync || !existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== sha) {
+  if (resync || stale(dst, sha, withTests, 'borg')) {
     rmSync(dst, { recursive: true, force: true });
     mkdirSync(dst, { recursive: true });
     cpSync(join(srcRepo, 'borg/src'), join(dst, 'src'), { recursive: true });
+    freezeProtocol(srcRepo, dst);
     if (existsSync(join(srcRepo, 'borg/ui'))) symlinkSync(join(srcRepo, 'borg/ui'), join(dst, 'ui'));
     runConvert(join(dst, 'src'));
     if (withTests && existsSync(join(srcRepo, 'borg/tests'))) {
@@ -475,10 +477,11 @@ function stageAbundance() {
   const sha = gitHead(srcRepo) + '-p3';
   const dst = join(CANARY_ROOT, 'abundance');
   const stamp = join(dst, '.canary-stamp');
-  if (resync || !existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== sha) {
+  if (resync || stale(dst, sha, withTests, 'abundance')) {
     rmSync(dst, { recursive: true, force: true });
     mkdirSync(dst, { recursive: true });
     cpSync(join(srcRepo, 'src'), join(dst, 'src'), { recursive: true });
+    freezeManifest(srcRepo, dst);
     for (const sub of ['third_party', 'tools', 'shaders', 'assets']) {
       if (existsSync(join(srcRepo, sub))) symlinkSync(join(srcRepo, sub), join(dst, sub));
     }
@@ -490,18 +493,6 @@ function stageAbundance() {
     writeFileSync(stamp, sha + '\n');
   }
   return { dst, sha };
-}
-
-function parseAbundanceInputs() {
-  const txt = readFileSync('/home/shulgin/abundance/tools/build-ab-engine.mjs', 'utf8');
-  const m = txt.match(/function engineInputs\(\)\s*\{\s*return \[([\s\S]*?)\];\s*\}/);
-  if (!m) throw new Error('could not parse engineInputs() in build-ab-engine.mjs');
-  const out = [];
-  for (const line of m[1].split('\n')) {
-    const clean = line.replace(/\/\/.*$/, '').trim();
-    for (const sm of clean.matchAll(/'([^']+)'/g)) out.push(sm[1]);
-  }
-  return out;
 }
 
 function formatFailure(text) {
@@ -594,7 +585,7 @@ if (want.has('abundance')) {
   const outDir = join(dst, 'out');
   mkdirSync(cacheDir, { recursive: true });
   mkdirSync(outDir, { recursive: true });
-  const inputs = parseAbundanceInputs().map(p => p.startsWith('abundance/') ? p.slice('abundance/'.length) : join(root, p));
+  const inputs = parseAbundanceInputs(dst).map(p => p.startsWith('abundance/') ? p.slice('abundance/'.length) : join(root, p));
   const cmd = checkOnly
     ? ['check', ...vf, '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), ...inputs]
     : ['build', ...cacheFlag, ...(release ? ['--release'] : []), ...vf, '--overflow=checked', '--trap-policy=contain', '--module-root', join(root, 'lib'), '-o', join(outDir, 'ab-engine-grail'), ...inputs];

@@ -18,7 +18,7 @@ Borg: core state machines, core config, accounts CLI, TUI core and rendering pas
 
 ## Replay
 
-Use separate clean scratch worktrees with matching compiler sources. Run `bun tools/canary-apps.mjs all --resync --with-tests` in the staging tree, then copy the regular-file inputs listed at the top of the runner to the **test** tree. Materialize generated sources; do not bind original checkouts, devices or package caches. For the historical comparison populate `.work/baseline/` as described there. Linux requires `bwrap` and GNU `timeout`.
+Use separate clean scratch worktrees with matching compiler sources. The canary builder snapshots the generated Borg protocol and Abundance engine manifest together with their source trees. Warm runs reject older, unfrozen stages, and requesting tests after a build-only run restages them. `bun test tools/canary-inputs.test.mjs` mutates the originals after staging to verify that the snapshots stay fixed. Run `bun tools/canary-apps.mjs all --resync --with-tests` in the staging tree, then copy the regular-file inputs listed at the top of the runner to the **test** tree. Materialize generated sources; do not bind original checkouts, devices or package caches. For the historical comparison populate `.work/baseline/` as described there. Linux requires `bwrap` and GNU `timeout`.
 
 ```sh
 export SDL_AUDIODRIVER=dummy GRAIL_BIN=/absolute/path/to/the/pinned/grail
