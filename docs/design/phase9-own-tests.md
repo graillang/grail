@@ -100,3 +100,20 @@ failure. The compiled `controls.grl` test exited 134, with zero on both
 sides at `302:5`, called from `340:5`. Keep this as a failure even though the
 assertion also fails in the pinned app. No application edits or changes to
 the test selections.
+
+## Channel replay
+
+`16826f654`, compiler `c642b7844c373d0902ccc45ceb95994754362fba4ab069a3c76d00ab4c644cf0`.
+After building and checking the same staged projects, diff the frozen
+sample inputs against the checked-atomic run, then rerun the three
+`--sample` commands with fresh build scratch and the matching runtime.
+
+| Application | Build | Check | Own tests built | Passed | Not selected |
+|---|---:|---:|---:|---:|---:|
+| Mothership | 60.7 s | 1.0 s | 5 | 4 | 243 |
+| Borg (five binaries) | 112.4 s | 15.2 s | 5 | 5 | 26 |
+| Abundance (611 inputs) | 357.8 s | 8.6 s | 31 | 31 | 962 |
+
+Same failure: `controls.grl:302:5`, left and right both 0, called from
+`340:5`, exit 134. The other 40 selected tests passed. No claim for
+unselected tests or for passing the app gate.

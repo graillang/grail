@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Channel verification:** record three scratch build and check passes, 40/41 selected application tests, and exact matching MIR function symbols for both app targets and the engine entry unit.
 - **Channel reads:** lower a one-word holder load for both narrow and boxed payloads. Require both `recv_with` and `Drop` specializations in the linked composition matrix (2,244 cells).
 - **Differential testing:** isolate paired and control sources and keep both reproducers even on matching index and failure class. Share successful dependency checks within a fresh negative-only cache. No changes to existing gate receipts.
 - **Wave 1 entry:** record a single compiler above 95% MIR coverage on all three app targets, including unmatched checks in the denominator. Add linked drop flags and C outputs to the composition matrix (2,242 cells).

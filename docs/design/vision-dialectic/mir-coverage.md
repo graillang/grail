@@ -181,6 +181,27 @@ Borg (5,770) and Mothership (5,591). All scratch builds (68.5, 105.0,
 not the independent source counter, proof-removal results, sole-backend
 readiness, application-suite gate or independent review.
 
+## Channel replay at `16826f654`
+
+Compiler SHA-256 `c642b7844c373d0902ccc45ceb95994754362fba4ab069a3c76d00ab4c644cf0`.
+Same snapshots, no missing units, no failed pass, no ambiguous matches.
+All three targets still exceed 95%. Source-path totals did not move: the
+gain is in library code, including [channel holder reads](mir-guards.md#channel-holder-reads).
+
+| Application | Checks | In lowered bodies | Explicit skip | Unmatched | Coverage | Gain over `cb74a4bc0` |
+|---|---:|---:|---:|---:|---:|---:|
+| Borg daemon | 11,201 | 10,763 | 402 | 36 | 96.09% | 108 |
+| Mothership native | 32,136 | 31,302 | 796 | 38 | 97.40% | 69 |
+| Abundance engine (627 units) | 79,850 | 77,030 | 2,782 | 38 | 96.47% | 684 |
+
+Assemble `.mir.s` with `cc -c` and `.mir.ll` with `clang -c -O0`.
+Compare `nm -S --defined-only` with `awk '$(NF-1)=="T" && $NF~/^f_/ {print $NF}' | sort`
+(size is optional). Equal lists: 5,770 Borg, 5,591 Mothership, and 192
+in the Abundance **main unit**, including `run_engine` in both objects.
+This doesn't test the other 626 units at object level or link any of these
+objects. [Scratch builds and samples](../phase9-own-tests.md#channel-replay)
+are separate, using the normal compiler path.
+
 ## Where checks were stranded at `56e952302`
 
 First line of the recorded skip reason, stripped of surrounding whitespace;
