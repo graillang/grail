@@ -117,3 +117,39 @@ sample inputs against the checked-atomic run, then rerun the three
 Same failure: `controls.grl:302:5`, left and right both 0, called from
 `340:5`, exit 134. The other 40 selected tests passed. No claim for
 unselected tests or for passing the app gate.
+
+## Worker priority prerequisite
+
+The audio test `controls.grl:302` needs a **background** worker to have
+performed work. On `46bb968-p3`, `studio::set_threads` records the requested
+thread count. `rtpool::new` requests `Priority::High` for each of the other
+three participants but uses `?? continue` on spawn failure. Its pool can
+therefore be present, with `worker.threads == 4`, but have no background
+worker. The render thread does not increment `worker_tasks`.
+
+With the same read-only staging as above, check the prerequisite separately:
+
+```sh
+bun test tools/canary-tests.test.mjs
+bun tools/canary-tests.mjs mothership --worker-probe
+bun tools/canary-tests.mjs mothership --baseline --worker-probe
+```
+
+[The probe](../../tests/design-completion/worker-priority.grl) makes three
+high and three normal spawn/join attempts in the same isolation as the
+app tests. It uses syntax understood by both compilers. It writes
+`probe.json`, **not** `results.jsonl`. Status 1 means not all high-priority
+attempts succeeded. Status 2 is an infrastructure or control failure. Even
+status 0 does not imply a worker will claim work in the app test.
+
+On this Linux host all four runs (dev and release, binary
+`2c969ac5a5cd293cd45874bb145d7193e0f91a4fb342505a9b4eaf5263b09875`
+and Mothership’s `d3a1f33`) reported **high 0/3, normal 3/3**. Separately
+matching the current `thread::spawn` result instead of `?? return 0`
+reported `Refused::Priority`, errno 13 (`EACCES`), all three times in
+both modes. [Linux](../../compiler/os-linux.grl) requests nice −10 for
+`High`; the host has a zero nice resource limit and the test process cannot
+raise priority. Changing affinity does not address this. Re-run the
+unchanged app tests on an appropriately provisioned worker. Do not ignore
+the thread contract, grant privileges to this runner, or score the failure
+as a pass. No app, runtime or test expectation changed for this probe.

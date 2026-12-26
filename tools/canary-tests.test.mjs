@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { input, projectResult, select } from './canary-tests.mjs';
+import { input, projectResult, select, workerCount } from './canary-tests.mjs';
 
 test('selection is explicit and exact; no silent narrowing', () => {
   const inventory = ['controls.grl', 'wave.grl', 'room.grl'];
@@ -51,4 +51,15 @@ test('scratch input refuses links in the root, parents and nested files', () => 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('priority probe needs the normal worker control, never counts as an app result', () => {
+  const ok = 'high 3/3\nnormal 3/3\n';
+  expect(workerCount(0, ok)).toBe(3);
+  expect(workerCount(0, 'high 0/3\nnormal 3/3\n')).toBe(0);
+  expect(() => workerCount(1, ok)).toThrow();
+  for (const bad of ['', ok + ok, 'high 2/3\n', 'high 3/3\nnormal 0/3\n', 'high 4/3\nnormal 3/3\n']) {
+    expect(() => workerCount(0, bad)).toThrow();
+  }
+  expect(() => projectResult(id, 0, ok)).toThrow();
 });

@@ -4,6 +4,7 @@
 //   bun tools/canary-tests.mjs mothership rackview.grl controls.grl
 //   bun tools/canary-tests.mjs borg --sample
 //   bun tools/canary-tests.mjs mothership --baseline controls.grl
+//   bun tools/canary-tests.mjs mothership [--baseline] --worker-probe
 // Input: copies of canary-apps --with-tests --resync under .work/canary, NOT real checkouts.
 // Copy only src/, tests/, .canary-stamp and (Mothership) deps/, grail.toml, grail.lock,
 // web/{index.html,stepedit.wasm}.
@@ -132,6 +133,13 @@ function sandbox(app, dir, compiler, home, work) {
     { cwd: root, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
 }
 
+// This is an environment prerequisite, never a successful app case.
+export function workerCount(status, output) {
+  const match = /^high ([0-3])\/3\nnormal 3\/3\n$/.exec(output);
+  requireThat(status === 0 && match, `incomplete worker probe (exit ${status}): ${output}`);
+  return Number(match[1]);
+}
+
 function main([app, ...args]) {
   requireThat(Object.hasOwn(samples, app), 'choose mothership, borg or abundance');
   const baseline = app === 'mothership' && args[0] === '--baseline';
@@ -145,7 +153,8 @@ function main([app, ...args]) {
     console.log(JSON.stringify({ app, inventory, sample: samples[app] }));
     return;
   }
-  const selected = select(app, args, inventory);
+  const probe = app === 'mothership' && args.length === 1 && args[0] === '--worker-probe';
+  const selected = probe ? [] : select(app, args, inventory);
   const stamp = readFileSync(input(join(dir, baseline ? '.grail-toolchain' : '.canary-stamp')), 'utf8').trim();
   requireThat(!baseline || /^[0-9a-f]{40}$/.test(stamp), 'invalid baseline toolchain pin');
   const home = baseline ? join(dirname(dir), stamp) : root;
@@ -158,6 +167,28 @@ function main([app, ...args]) {
   const run = mkdtempSync(join(logs, baseline ? `baseline-${app}-` : `${app}-`));
   const work = join(run, 'build');
   mkdirSync(join(work, 'cache'), { recursive: true });
+  if (probe) {
+    try {
+      const launch = sandbox(app, dir, compiler, home, work);
+      const src = join(work, 'priority.grl');
+      writeFileSync(src, readFileSync(input(join(root, 'tests/design-completion/worker-priority.grl'))));
+      const summaries = [];
+      for (const flags of [[], ['--release']]) {
+        const mode = flags.length ? 'release' : 'dev';
+        const exe = join(work, mode);
+        const build = launch([compiler, 'build', ...flags, '--no-cache', '-o', exe, src], 120);
+        requireThat(build.status === 0, `probe build: ${build.stderr}${build.stdout}`);
+        const r = launch([exe], 10);
+        const high = workerCount(r.status, r.stdout);
+        summaries.push({ mode, high, normal: 3 });
+        console.log(`${mode} worker probe (not a test result): high ${high}/3, normal 3/3`);
+      }
+      writeFileSync(join(run, 'probe.json'), JSON.stringify({ stamp, compiler, baseline, summaries }) + '\n');
+      console.log(run);
+      if (summaries.some(s => s.high !== 3)) process.exitCode = 1;
+    } finally { rmSync(work, { recursive: true, force: true }); }
+    return;
+  }
   const record = entry => appendFileSync(join(run, 'results.jsonl'), JSON.stringify(entry) + '\n');
   record({ event: 'plan', app, baseline, stamp, compiler, inventory, selected, scope: 'offline sample',
     unselected: inventory.length - selected.length, started: new Date().toISOString() });
