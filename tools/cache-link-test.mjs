@@ -31,6 +31,20 @@ fn main(){ ${which === 'b' ? 'println("0");' : ''} println(f"{may(false) ?? 0}")
 `);
     const log = check(cwd, join(base, 'store'), flags, which === 'b' ? '0\n1' : '1');
     // may and the derived Error.message are unchanged; main alone must be rebuilt.
+    // main carries an f-string virtual file, so dr_note omits main (2 noted) while still
+    // replaying both unchanged bodies (may + derived Error.message) from the body record.
+    if (which === order[1]) assert.match(log, /body record: 2 bodies applied from it, 2 noted/, log);
+  }
+  const plainBase = join(work, 'plain-' + order + flags.join(''));
+  for (const which of order) {
+    const cwd = join(plainBase, which);
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(cwd, 'a.grl'), `$derive(Error)
+enum Bad { No }
+fn may(f: bool) -> Bad!u64 { if f { return Bad::No; } return 1; }
+fn main(){ ${which === 'b' ? 'println("0");' : ''} if (may(false) ?? 0) == 1 { println("1"); } }
+`);
+    const log = check(cwd, join(plainBase, 'store'), flags, which === 'b' ? '0\n1' : '1');
     if (which === order[1]) assert.match(log, /body record: 2 bodies applied from it, 3 noted/, log);
   }
 }

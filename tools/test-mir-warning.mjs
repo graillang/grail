@@ -13,10 +13,10 @@ try {
     for (const foreign of [false, true]) {
       const file = join(dir, 'main.grl');
       const out = join(dir, `${backend}-${foreign}.s`);
-      writeFileSync(file, `${foreign ? 'extern "C" lib "c" as "getpid" fn pid() -> i32;' : ''}
+      writeFileSync(file, `${foreign ? 'extern "C" lib "c" as "getpid" fn pid(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> i32;' : ''}
 fn checked(x: u64) -> u64 {
     y := x.u64();
-    ${foreign ? 'unsafe { _ := pid(); }' : ''}
+    ${foreign ? 'unsafe { _ := pid(1, 2, 3, 4, 5, 6, 7); }' : ''}
     y + 1
 }
 fn main() { _ := checked(1); }

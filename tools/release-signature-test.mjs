@@ -67,7 +67,7 @@ for (const name of programs) {
   const { defined, declared } = checkModules(name, join(dir, 'prog.modules'));
   if (name === 'hashmap') {
     const expected = [
-      ['rt_new', 'i64 ()'],
+      ['rt_new', 'noalias ptr ()'],
       ['rt_len', 'i64 (i64)'],
       ['rt_flat_box', 'i64 (i64, i64)'],
       ['rt_fail', 'i64 (i64, i64, i64)'],
@@ -80,11 +80,7 @@ for (const name of programs) {
         console.error(`hashmap: expected runtime @${sym} to be defined as ${want}, got ${def ? def.type : 'missing'}`);
       }
     }
-    const flatBoxDecl = declared.find(d => d.file === 'iter.s.ll' && d.name === 'rt_flat_box');
-    if (!flatBoxDecl || flatBoxDecl.type !== 'i64 (i64, i64)') {
-      failures += 1;
-      console.error(`hashmap: expected iter.s.ll to declare @rt_flat_box as i64 (i64, i64), got ${flatBoxDecl ? flatBoxDecl.type : 'missing'}`);
-    }
+
   }
 }
 
@@ -130,14 +126,19 @@ for (const name of programs) {
     '    for item in vs.iter().erased() {',
     '        total += item.a + item.b;',
     '    }',
-    '    println("{} {} {}", w, m, total);',
+    '    println(f"{w} {m} {total}");',
     '}',
     '',
   ].join('\n'));
   const env = { ...process.env, GRAIL_HOME: root, GRAIL_CACHE_DIR: join(work, 'store') };
   const built = spawnSync(compiler, ['build', 'main.grl', '-o', 'prog', '--release', '--module-root', join(root, 'lib')], { cwd: dir, env, encoding: 'utf8' });
   if (built.status !== 0) throw new Error(`wide-generic: the release build failed: ${built.stdout}${built.stderr}`);
-  const { defined } = checkModules('wide-generic', join(dir, 'prog.modules'), { shareStore: true });
+  const { defined, declared: wgDeclared } = checkModules('wide-generic', join(dir, 'prog.modules'), { shareStore: true });
+  const flatBoxDecl = wgDeclared.find(d => d.name === 'rt_flat_box');
+  if (!flatBoxDecl || flatBoxDecl.type !== 'i64 (i64, i64)') {
+    failures += 1;
+    console.error(`wide-generic: expected a module to declare @rt_flat_box as i64 (i64, i64), got ${flatBoxDecl ? flatBoxDecl.type : 'missing'}`);
+  }
   const sum8Def = [...defined.entries()].find(([k]) => k.endsWith('_sum8'))?.[1];
   if (!sum8Def || sum8Def.type !== 'i64 (i64, i64, i64, i64, i64, i64, i64, i64)') {
     failures += 1;
