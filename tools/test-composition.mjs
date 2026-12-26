@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Feature-composition matrix runner (docs/design/design-completion.md, Phase 0 & Gate 1).
-// Generates one Grail program per cell across all 11 composition tables, builds & runs
+// Generates one Grail program per cell across all composition tables, builds & runs
 // each cell in parallel, and verifies every cell against its target 1.0 contract:
 //   - expect: "ok"      -> must compile cleanly and exit 0 (matching `stdout` if given)
 //   - expect: "refused" -> must fail to compile cleanly (no crash/ICE) for a written language reason
@@ -24,6 +24,7 @@ const opt = (flag, def = null) => {
   return i === -1 ? def : args[i + 1];
 };
 const jobs = Number(opt('--jobs', '16'));
+if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error('positive integer --jobs required');
 const tableFilter = opt('--table', null);
 const writeBaseline = opt('--write-baseline', null);
 const strictMode = args.includes('--strict');
@@ -42,6 +43,8 @@ function cell(table, name, source, spec) {
     stdout: spec.stdout ?? null,
     diagMatch: spec.diagMatch ?? null,
     flags: spec.flags ?? [],
+    mirBodies: spec.mirBodies ?? null,
+    runArgs: spec.runArgs ?? [],
     run: spec.run ?? true,
     expectRunFail: spec.expectRunFail ?? false,
     extraFiles: spec.extraFiles ?? null,
@@ -849,6 +852,29 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
   }
 
   addExpandedCompositionCells(add);
+
+  // Table 16: run on both MIR emitters. Library fallback is counted separately;
+  // the named application bodies must actually be present, not external stubs.
+  const vectorOutput = [
+    '14', '-8', '0', 'inf -inf NaN -0',
+    '0 -0 / 0 -0', '3 -7 / 3 -7', '4 -5 / 8 6', 'NaN -inf / NaN inf',
+    '0 -0 3 -7 / 0 -0 3 -7', 'NaN -inf 4 -5 / NaN inf 8 6',
+    '1 4 6 8 10 17 19', '1 4 5 6 9', '2 2.5',
+  ].join('\n');
+  for (const backend of ['mir-native', 'mir-llvm']) {
+    for (const [name, path, mirBodies, stdout] of [
+      ['loop', 'mir/indexed-loop', ['visit', 'nested', 'main'], ''],
+      ['options', 'mir/enum-options/evaluation', ['side', 'changed', 'main'], 'called\ncalled\ncalled\ncalled'],
+      ['constants', 'mir/rodata/payload', ['color', 'main'], 'red\0!\nchecked'],
+      ['vectors', 'simd/mir_f64', ['pair', 'quad', 'ordered', 'extrema_pair', 'extrema_quad', 'clip_group', 'main'], vectorOutput],
+    ]) {
+      add('t16_lowering_x_backends', `${name}_${backend}`, readFileSync(join(root, 'tests', path + '.grl'), 'utf8'), {
+        flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
+        runArgs: name === 'vectors' ? [''] : [],
+      });
+    }
+  }
+
   return cells;
 }
 
@@ -915,8 +941,16 @@ async function runCellBody(compiler, workRoot, c, dir) {
     const lines = combined.split('\n').filter(l => l.trim() && !l.startsWith('Compiling [') && !l.startsWith('Cached ['));
     return { ...c, status: 'FAIL_COMPILE', detail: lines.slice(0, 4).join(' | ').slice(0, 220) };
   }
+  if (c.mirBodies) {
+    const path = `${binPath}.s.mir`;
+    const dump = existsSync(path) ? readFileSync(path, 'utf8') : '';
+    const missing = c.mirBodies.filter(name => !dump.includes(`\nfn @f_4_main_${name}(`));
+    if (missing.length) {
+      return { ...c, status: 'FAIL_COMPILE', detail: `missing MIR bodies: ${missing.join(', ')}` };
+    }
+  }
   if (!c.run) return { ...c, status: 'PASS_OK', detail: '' };
-  const runRes = await spawnAsync(binPath, [], { cwd: dir, env, timeoutMs: 10000 });
+  const runRes = await spawnAsync(binPath, c.runArgs, { cwd: dir, env, timeoutMs: 10000 });
   if (c.expectRunFail) {
     if (runRes.code === 0 && !runRes.signal) {
       return { ...c, status: 'FAIL_WRONG', detail: 'expected non-zero/abort exit, got 0' };
@@ -935,7 +969,7 @@ async function runCellBody(compiler, workRoot, c, dir) {
   return { ...c, status: 'PASS_OK', detail: '' };
 }
 
-const compiler = buildCompiler({ progress: false });
+const compiler = process.env.GRAIL_COMPILER || buildCompiler({ progress: false });
 let cells = buildTables();
 // Assert every cell has a unique id and a unique sanitized working directory.
 {
@@ -952,6 +986,8 @@ let cells = buildTables();
   }
 }
 if (tableFilter) cells = cells.filter(c => c.table.includes(tableFilter));
+
+if (!cells.length) throw new Error(`no composition cells selected: ${tableFilter}`);
 
 const workRoot = join(tmpdir(), `grail-comp-${process.pid}`);
 mkdirSync(workRoot, { recursive: true });

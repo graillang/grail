@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Gate 1:** require actual MIR bodies and matching execution on both emitters for indexed loops, option evaluation, constants and SIMD. All eight new cells caught baseline fallback; the current 16 tables pass 2,196/2,196. Reject empty selections and zero workers; fix the baseline regeneration command.
 - **MIR constant payloads:** lower ordinary and associated strings, word-padded aggregates, fixed arrays and fresh vector constants through aligned byte globals. `bun tests/mir/rodata/check.mjs /absolute/path/to/grail` checks emitted bodies and runs the byte and bounds controls on both MIR backends.
 - **Scratch app tests:** expand Abundance’s isolated offline selection from 3 to 31, retain per-case build and execution results, and document the frozen inputs. All selected checks passed; this is not the full app gate.
 - **Abundance follow-up:** the `29a06a561` run completed 627 fresh module pairs with 73.52% remaining-check coverage (58,703/79,850), a gain of 3,838, still below the 95% threshold.

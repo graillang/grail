@@ -29,6 +29,7 @@ const tableMeta = {
   t12_const_generics_x_unification: ['Value Generics x Unification', 'Phase 5', 'Rule 7'],
   t13_type_diff_x_meeting_sites: ['Type Difference x Meeting Sites', 'Phase 1', 'Rule 7'],
   t15_slice_receivers_x_methods: ['Slice Receivers x Library Methods', 'Phase 8', 'Rule 7'],
+  t16_lowering_x_backends: ['Required MIR Bodies x Emitters', 'Phase 9', 'Rule 10'],
   t14_nested_wrappers: ['Nested Wrapper Expected-Type Propagation', 'Phase 1', 'Rule 7'],
 };
 
@@ -43,7 +44,7 @@ const lines = [
   '[Design Completion Plan](design/design-completion.md) Gate 1).',
   '',
   `- **Recorded baseline:** **${b.pass} / ${b.total} (${pct(b.pass, b.total)})** cells passing`,
-  `- **Compiler crashes / ICEs:** **${b.crash}** (distinct causes: ${b.distinctCrashCauses})`,
+  `- **Compiler crashes / ICEs:** **${b.crash}** (distinct causes: ${Object.keys(b.distinctCrashCauses).length})`,
   `- **Remaining planned cells:** ${b.fail}`,
   '',
   '## Summary by Table',
@@ -88,7 +89,7 @@ lines.push(
   '## Regenerating',
   '',
   '```bash',
-  'bun tools/test-composition.mjs --jobs 16 --out tests/design-completion/baseline.json',
+  'bun tools/test-composition.mjs --jobs 16 --strict --write-baseline tests/design-completion/baseline.json',
   'bun tools/gen-composition-doc.mjs',
   '```',
   '',
