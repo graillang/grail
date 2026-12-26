@@ -33,3 +33,13 @@ pointee's alignment, which previously let the optimizer discard a required
 trap. The test checks both direct and offset reads for the alignment abort,
 addresses with negative offsets, record stride, overflow and once-only
 argument evaluation. This does not make an arbitrary dereference safe.
+
+## C record projections
+
+`bun tests/mir/c-fields.mjs "$G"` exercises the supported field layouts and
+checks explicit fallback for over-aligned x86 native frames and potentially
+unaligned inner projections in packed LLVM records. Projecting an aligned
+word uses the ordinary word path; reading a packed word or a narrow scalar
+uses its actual storage width. Interior addresses, copies of embedded arrays
+and snapshots of nested records must not alias each other accidentally.
+Fallback is checked against both strict compilation and the linked dump.

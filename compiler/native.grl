@@ -62627,21 +62627,30 @@ fn cfield_load(c: &mut C, base: u64, d: u64, k: u64, address: u64) -> u64 {
     off := ffi_offset(&mut c, d, k);
     size := ffi_field_size(&mut c, ty);
     more := types::replace(&mut c.cfield_more, 0);
-    if ty_kind(&mut c, ty) == 32 {
+    if (c.backend == 3) && (c.quiet == 0) && mir_bridge::in_func(&c.mb) && (ffi_record_align(&mut c, d) > 16) {
+        mir_bridge::mark_unsupported(&mut c.mb, "over-aligned C record in native MIR");
+    }
+    array := ty_kind(&mut c, ty) == 32;
+    project_array := array && ((more != 0) || (kind(&mut c) == 91) || (kind(&mut c) == 46));
+    // Even a word at offset zero can have an unaligned base. Use sized access for
+    // packed scalars; a further projection could assume the inner word's alignment.
+    packed_llvm := (c.backend == 2) && (c.decls[d].is_packed != 0);
+    if packed_llvm && (project_array || (more != 0)) && (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        if ffi_field_align(&mut c, ty) >= 8 {
+            mir_bridge::mark_unsupported(&mut c.mb, "potentially unaligned packed C projection");
+        }
+    }
+    if array {
         // An array field is its bytes in place, as an embedded record's are: a reference, an index,
         // a method or an assignment uses that interior address; a whole read copies the elements
         // into storage of the reader's own, since a C struct is plain data.
-        get(&mut c, base, "%rax");
-        o(&mut c, "leaq ");
-        on(&mut c, off);
-        o(&mut c, "(%rax),%rax\n");
-        at := save(&mut c);
+        at := ptr_add_const(&mut c, base, off);
         if address != 0 {
             c.caddr.push(at);
             c.caddr.push(ty);
             return at;
         }
-        if (more != 0) || (kind(&mut c) == 91) || (kind(&mut c) == 46) {
+        if project_array {
             return at;
         }
         copy := array_fresh_copy(&mut c, at, ty);
@@ -62652,11 +62661,7 @@ fn cfield_load(c: &mut C, base: u64, d: u64, k: u64, address: u64) -> u64 {
         // The embedded record's bytes start at base+off: a further projection (o.inner.x) and an
         // assignment place (o.inner = r) use that interior address; a value read copies them
         // into a fresh record, since C structs are plain data.
-        get(&mut c, base, "%rax");
-        o(&mut c, "leaq ");
-        on(&mut c, off);
-        o(&mut c, "(%rax),%rax\n");
-        at := save(&mut c);
+        at := ptr_add_const(&mut c, base, off);
         if address != 0 {
             c.caddr.push(at);
             c.caddr.push(ty);
@@ -62667,27 +62672,28 @@ fn cfield_load(c: &mut C, base: u64, d: u64, k: u64, address: u64) -> u64 {
         }
         return c_record_copy(&mut c, at, ty);
     }
-    get(&mut c, base, "%rax");
+    word := (size == 8) && ((off % 8) == 0) && !packed_llvm;
     if address != 0 {
-        o(&mut c, "leaq ");
-        on(&mut c, off);
-        o(&mut c, "(%rax),%rax\n");
-        at := save(&mut c);
-        if size != 8 || is_f32(&mut c, ty) || ((off % 8) != 0) {
+        at := ptr_add_const(&mut c, base, off);
+        if !word || is_f32(&mut c, ty) {
             caddr_push(&mut c, at, ty, size);
         }
         return at;
     }
-    if (size == 8) && ((off % 8) == 0) {
-        o(&mut c, "movq ");
-        on(&mut c, off);
-        o(&mut c, "(%rax),%rax\n");
-        return save(&mut c);
+    if word {
+        return word_load(&mut c, base, off / 8, 0);
     }
+    c.mir_cov += 1;
+    get(&mut c, base, "%rax");
     o(&mut c, "addq $");
     on(&mut c, off);
     o(&mut c, ",%rax\n");
     addr := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u8 := c.mb.mod_mir.types.t_u8;
+        mir_bridge::emit_byte_offset_load(&mut c.mb, addr, base, off, t_u8, true, 0);
+    }
     mut signed := 0;
     if ty_kind(&mut c, ty) == 18 {
         signed = ty_mode(&mut c, ty);
@@ -62777,50 +62783,37 @@ fn cfield_store(c: &mut C, base: u64, d: u64, k: u64, value: u64) {
     ty := field_ty(&mut c, d, k);
     off := ffi_offset(&mut c, d, k);
     size := ffi_field_size(&mut c, ty);
+    // Native MIR aligns offsets relative to a 16-byte-aligned frame, not the frame itself.
+    if (c.backend == 3) && (c.quiet == 0) && mir_bridge::in_func(&c.mb) && (ffi_record_align(&mut c, d) > 16) {
+        mir_bridge::mark_unsupported(&mut c.mb, "over-aligned C record in native MIR");
+    }
     if ty_kind(&mut c, ty) == 32 {
         // A whole array into the field: N elements, the count fixed by the type.
-        get(&mut c, base, "%rax");
-        o(&mut c, "leaq ");
-        on(&mut c, off);
-        o(&mut c, "(%rax),%rax\n");
-        at := save(&mut c);
+        at := ptr_add_const(&mut c, base, off);
         array_copy(&mut c, at, value, array_bytes(&mut c, ty));
         return;
     }
     if is_c_record(&mut c, ty) != 0 {
-        get(&mut c, base, "%rax");
-        o(&mut c, "leaq ");
-        on(&mut c, off);
-        o(&mut c, "(%rax),%rax\n");
-        at := save(&mut c);
+        at := ptr_add_const(&mut c, base, off);
         caddr_store(&mut c, at, ty, value);
         return;
     }
     if (size == 8) && ((off % 8) == 0) {
-        get(&mut c, base, "%rcx");
-        get(&mut c, value, "%rax");
-        o(&mut c, "movq %rax,");
-        on(&mut c, off);
-        o(&mut c, "(%rcx)\n");
+        rec_store(&mut c, base, off / 8, value);
         return;
     }
-    if sized_inline(&c, size) {
-        get(&mut c, base, "%rax");
-        o(&mut c, "addq $");
-        on(&mut c, off);
-        o(&mut c, ",%rax\n");
-        at := save(&mut c);
-        sized_store(&mut c, at, value, size);
-        return;
-    }
-    stored := value;
+    c.mir_cov += 1;
     get(&mut c, base, "%rax");
     o(&mut c, "addq $");
     on(&mut c, off);
     o(&mut c, ",%rax\n");
     addr := save(&mut c);
-    w := imm(&mut c, size);
-    invoke(&mut c, "rt_store_sized", three(addr, stored, w));
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u8 := c.mb.mod_mir.types.t_u8;
+        mir_bridge::emit_byte_offset_load(&mut c.mb, addr, base, off, t_u8, true, 0);
+    }
+    sized_store(&mut c, addr, value, size);
     return;
 }
 // A fresh record holding a copy of the C record bytes at `src`.
