@@ -311,3 +311,19 @@ that test expected two bodies and five skips. It now requires three
 bodies and four specifically identified native drop helpers. Both MIR
 backends still reject `--mir-strict` on the helpers, and the audit without
 `--test` still exits 1 because all four ownership collisions reproduce.
+
+## Output records and unsigned inputs
+
+`bun tests/mir/ffi-args/check.mjs "$G"` and
+`bun tests/mir/ffi-slices/check.mjs "$G"` now also exercise one or two
+trailing `&mut` C records, nonempty, unpacked and aligned to at most eight
+bytes. The pointers cross as raw SysV words. `u32` inputs are checked with
+high bits set in registers and on the stack. The C shims check distinct
+bindings, signed field values and an inline three-byte array alongside
+two slice arguments (eleven ABI words).
+
+The `records` and `commit` inputs went from 1/7 and 1/2 lowered functions
+to 7/7 and 2/2 on each backend. Misplaced, packed, over-aligned or three
+outputs, unsupported unsigned returns and three byte views still fall
+back. Retain the five source checks for loans and effects; expanding a
+pointer ABI does not grant another mutable borrow.

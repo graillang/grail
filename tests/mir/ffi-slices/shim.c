@@ -38,3 +38,8 @@ uint64_t toy_split(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, c
 uint64_t toy_three(const uint8_t *a, uint64_t n, const uint8_t *b, uint64_t m, const uint8_t *c, uint64_t k) {
     return (n == 1 && m == 2 && k == 3 && a[0] == 'A' && b[1] == 'C' && c[2] == 'F') ? 123 : 1;
 }
+
+typedef struct __attribute__((packed)) { uint8_t tag; uint64_t id; } Tight;
+typedef struct __attribute__((aligned(16))) { uint64_t value; uint64_t n; } Aligned;
+int32_t toy_tight(Tight *out) { if (out->tag != 5 || out->id != 33) return 7; out->tag = 45; out->id *= 2; return -7; }
+int32_t toy_aligned(Aligned *out) { if ((uintptr_t)out % 16 || out->value != 9 || out->n != 17) return 8; out->value *= 2; out->n *= 2; return -8; }

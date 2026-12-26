@@ -19,7 +19,7 @@ function expect(p, status = 0) {
 }
 try {
   expect(run('cc', '-O2', '-c', join(import.meta.dir, 'shim.c'), '-o', join(dir, 'shim.o')));
-  for (const name of ['views', 'fallback']) {
+  for (const name of ['views', 'commit', 'fallback']) {
     const source = join(dir, name + '.grl');
     copyFileSync(join(import.meta.dir, name + '.grl'), source);
     const ref = join(dir, name + '-legacy');
@@ -34,11 +34,20 @@ try {
       }
       const strict = run(compiler, ...flags, '--mir-strict', out + '.unit.s', source);
       if (name === 'views') assert.match(expect(strict), /mir-stats: lowered=4 skipped=0\b/);
-      else assert.match(expect(strict, 1), /mir-stats: lowered=1 skipped=2\b/);
+      else if (name === 'commit') assert.match(expect(strict), /mir-stats: lowered=2 skipped=0\b/);
+      else assert.match(expect(strict, 1), /mir-stats: lowered=1 skipped=3\b/);
       expect(run(compiler, 'build', ...flags, '--no-cache', '-o', out, source));
       const mir = readFileSync(out + '.s.mir', 'utf8');
       if (name === 'fallback') {
-        for (const fn of ['put_data', 'call']) assert(mir.includes(`\nextern fn @f_4_main_${fn}(`));
+        for (const fn of ['tight', 'aligned', 'call']) assert(mir.includes(`\nextern fn @f_4_main_${fn}(`));
+      } else if (name === 'commit') {
+        assert.match(mir, /\nfn @f_4_main_put_data\(/);
+        assert.match(mir, /call @rt_mir_ffi_enter\(\)\n.*i32 = call @toy_commit\(%\d+(?:, %\d+){10}\)\n.*call @rt_mir_ffi_leave/);
+        if (backend === 'mir-llvm') {
+          const ll = readFileSync(out + '.s.mir.ll', 'utf8');
+          assert.match(ll, /declare i32 @toy_commit\(i64 noundef(?:, ptr noundef){6}, i64 noundef, ptr noundef, i64 noundef, ptr noundef\)/);
+          assert.match(ll, /call i32 @toy_commit\(.*\) nobuiltin/);
+        }
       } else {
         for (const [sym, arity] of [['read', 5], ['put', 11], ['split', 7]]) {
           const call = mir.match(new RegExp(`call @rt_mir_ffi_enter\\(\\)\\n.*call @toy_${sym}\\((.*)\\)\\n.*call @rt_mir_ffi_leave`));
