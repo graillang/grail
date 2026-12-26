@@ -47,7 +47,7 @@ function guards(mir, shadow, result) {
     assert.ok(['104', '105', '106'].includes(kind), `unknown guard kind: ${k}`);
     count(result, status);
     assert.equal(rule === '0', status === 'checked' || status === 'skipped', `claim/status mismatch: ${k}`);
-    assert.ok(Number(rule) <= 5 && (witness !== '0') === ['2', '3', '5'].includes(rule), `bad witness: ${k}`);
+    assert.ok(Number(rule) <= 6 && (witness !== '0') === ['2', '3', '5', '6'].includes(rule), `bad witness: ${k}`);
     insert(checks, k, { fn, id, loc, kind, op, ty, a, b, site: locations.get(loc), witness, rule, status });
   }
   for (const [k, g] of checks) {

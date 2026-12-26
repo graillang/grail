@@ -259,6 +259,37 @@ fn branch(f: &mir::MirFunc, c: Claim, cmp: &mir::MirInst, taken: bool) -> bool {
     return (c.subop == mir::OP_ADD) && strict && (lo == c.a) && (one.op == mir::OP_CONST_INT) && (one.imm == 1);
 }
 
+// Rule 6: every visit to the check must cross the selected edge after
+// both comparison operands were last defined. Start at entry and at
+// each definition (including PHIs), and look for a path to the check
+// with that one edge removed. This independently covers all backedges,
+// switch arms and bypasses. No loop invariance or induction is assumed.
+fn crossed(f: &mir::MirFunc, dst: u64, cmp: &mir::MirInst, yes: bool) -> bool {
+    b := &f.blocks[cmp.block];
+    if (b.term_op != mir::TERM_CONDBR) || (b.term_a != cmp.id) { return false; }
+    skip := if yes { b.term_b } else { b.term_c };
+    x := f.insts[cmp.a - 1].block;
+    y := f.insts[cmp.b - 1].block;
+    mut seen := []u64[0; f.blocks.len()];
+    mut todo := []u64[0];
+    seen[0] = 1;
+    if seen[x] == 0 { seen[x] = 1; todo.push(x); }
+    if seen[y] == 0 { seen[y] = 1; todo.push(y); }
+    mut i := 0;
+    while i < todo.len() {
+        bb := todo[i];
+        i += 1;
+        if bb == dst { return false; }
+        p := &f.blocks[bb];
+        for j in successors(p) {
+            to := target(p, j);
+            if (bb == cmp.block) && (to == skip) { continue; }
+            if seen[to] == 0 { seen[to] = 1; todo.push(to); }
+        }
+    }
+    return true;
+}
+
 // Success of an earlier unsigned test in this same block can imply a
 // second test with a different literal limit. The compared value must be
 // the same SSA definition. No evidence is carried between activations.
@@ -312,7 +343,12 @@ pub fn accepts(f: &mir::MirFunc, tt: &mir::MirTypeTable, claim: Claim) -> bool {
             && (prev.a == i.a) && (prev.b == i.b) && word(&f, &tt, &pos, prev.a, w)
             && ((prev.b == 0) || word(&f, &tt, &pos, prev.b, w));
     }
-    if (claim.rule != 3) || (i.block == 0) || (prev.op != mir::OP_ICMP) || (prev.ty != tt.t_bool)
+    if (i.block == 0) || (prev.op != mir::OP_ICMP) || (prev.ty != tt.t_bool)
         || !word(&f, &tt, &pos, prev.a, w) || !word(&f, &tt, &pos, prev.b, w) { return false; }
-    return branch(&f, claim, prev, f.blocks[prev.block].term_b == i.block);
+    if claim.rule == 6 {
+        if (prev.args.len() != 0) || (prev.phi_blocks.len() != 0) { return false; }
+        if branch(&f, claim, prev, true) { return crossed(&f, i.block, prev, true); }
+        return branch(&f, claim, prev, false) && crossed(&f, i.block, prev, false);
+    }
+    return (claim.rule == 3) && branch(&f, claim, prev, f.blocks[prev.block].term_b == i.block);
 }

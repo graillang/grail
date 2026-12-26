@@ -1249,3 +1249,47 @@ reports 1,108 guarded, 930 constant, 44 branch, 5 selector and 13 unresolved
 uses (1 Borg, 12 Mothership, 0 Abundance main only). It never treats a
 second load as the same value just because it has the same address. This
 is not an ownership, volatility or concurrent-memory proof.
+
+## Rule 6: comparisons across blocks and backedges
+
+A string scan reads `v.bytes()[i]` before `i += 1`. Lowering the read
+puts several blocks between the loop test `i < v.len()` and the addition.
+Rule 3 needs an immediate edge in an acyclic graph. Rule 6 instead asks:
+**can we get to the addition without passing the strict test on this
+value of the index?** It does not infer a range from the first PHI arm.
+
+The search tries at most 32 immediate dominators, after the existing
+rules. It proposes one comparison ID. The checker reads the comparison,
+its operands and the branch from raw instructions and terminators. It
+validates operand availability, PHI inputs and type, normalizes the actual
+predicate and selects the required edge. Remove just that edge. Start a
+reachability walk from entry **and** both operand definitions. Reject if
+any path reaches the guard, including a switch arm or a backedge. Thus
+every visit crosses the edge after the last definition of each operand.
+The walk uses no cached predecessor or dominator information. The same
+rule can establish bounds, subtraction and nonzero facts. Existing budgets
+and the shadow-only policy are unchanged.
+
+`tests/mir/edge-guards.grl` compares increments by one and two. Only the
+unit step is proved. `bun tests/mir/edge-guards.mjs OUTPUT.mir` also
+rejects eight corrupted reports on each of four compiler paths. The old
+compiler failed both new linked t16 cases (87/89) and the old checker
+failed the loop-edge control. Now 89/89 t16, 2,321/2,321 strict, direct
+proof, search and decision controls pass in dev and release. Surface
+57/57, Gate 3 6/6, 107/107 refusals and 89/89 forged with 2/2 controls.
+
+Fixed [shadow replays](#shadow-replay) against `368396a51`:
+
+| Unit | New proofs (+1 / subtraction) | New rejected | Total proved |
+|---|---:|---:|---:|
+| Borg | 68 / 2 | 0 | 135 / 2,730 |
+| Mothership | 44 / 4 | 1 | 455 / 21,346 |
+| Abundance main only | 4 / 0 | 0 | 4 / 600 |
+
+All 123 changed rows previously said `checked`. `music::chord`'s
+comparison of `%471` against `%295` (a flagged multiply in the final
+MIR) remains unproved. No credit for the rejected proposal. No other
+row changed. All three native assembly, MIR, MIR assembly, MIR LLVM,
+source and typed outputs were byte-identical. All three scratch app
+builds and checks passed. These 122 shadow proofs neither remove checks
+nor count toward the app reduction gate.

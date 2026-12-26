@@ -18,6 +18,7 @@ import { checkMainOrigins } from './audit-mir-origins.mjs';
 import { inventory as guardInventory } from './audit-mir-guards.mjs';
 import { checkDivisors, divisorTraps } from '../tests/mir/divisor-guards.mjs';
 import { checkConverted, checkSized, sizedTraps } from '../tests/mir/sized-guards.mjs';
+import { checkEdges } from '../tests/mir/edge-guards.mjs';
 import { checkLoopGuards, loopTraps } from '../tests/mir/loop-guards.mjs';
 import { checkPrior, priorTraps } from '../tests/mir/prior-limit.mjs';
 import { checkRanges } from '../tests/mir/range.mjs';
@@ -63,6 +64,7 @@ function cell(table, name, source, spec) {
     warmDigest: spec.warmDigest ?? null,
     cShim: spec.cShim ?? null,
     checkOrigins: spec.checkOrigins ?? false,
+    checkEdges: spec.checkEdges ?? false,
     checkSelector: spec.checkSelector ?? false,
     checkSites: spec.checkSites ?? false,
     checkShadow: spec.checkShadow ?? false,
@@ -996,6 +998,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['shared', 'mir/shared-ledger', ['read4', 'plus', 'at', 'tail', 'main'], ''],
       ['ledger', 'mir/ledger', ['pair', 'repeat', 'plain', 'mult', 'folded', 'main'], ''],
       ['origins', 'mir/borrow-origins', ['pick', 'same', 'choose', 'again', 'select', 'main'], ''],
+      ['edges', 'mir/edge-guards', ['scan', 'wider', 'main'], ''],
       ['selector', 'mir/selector', ['lifted', 'inline_limit', 'direct', 'short_guarded', 'main'], ''],
       ['shadow', 'mir/shadow', ['repeated', 'branch', 'changed', 'stale', 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'main'], ''],
       ['chan_slots', 'mir/chan-slot-read', [], 'drop 1\ndone\ndrop 2'],
@@ -1014,6 +1017,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
         runArgs,
         checkOrigins: name === 'origins',
+        checkEdges: name === 'edges',
         checkSelector: name === 'selector',
         checkSites: name === 'sites',
         checkShadow: name === 'shadow',
@@ -1204,7 +1208,7 @@ async function runCellBody(compiler, workRoot, c, dir) {
         }
       }
     }
-    if (c.checkSelector || c.checkSites || c.checkShadow || c.checkShared || c.checkLedger || c.checkDecisions || c.checkDivisors || c.checkConverted || c.checkSized || c.checkLoopGuards || c.checkPrior || c.checkRanges || c.checkFixed || c.checkLocals || c.checkHoles) {
+    if (c.checkEdges || c.checkSelector || c.checkSites || c.checkShadow || c.checkShared || c.checkLedger || c.checkDecisions || c.checkDivisors || c.checkConverted || c.checkSized || c.checkLoopGuards || c.checkPrior || c.checkRanges || c.checkFixed || c.checkLocals || c.checkHoles) {
       try {
         const typed = readFileSync(path + '.typed', 'utf8');
         const shadow = readFileSync(path + '.shadow', 'utf8');
@@ -1212,6 +1216,7 @@ async function runCellBody(compiler, workRoot, c, dir) {
         const { divisors } = guardInventory(dump, shadow, typed, plan, {
           requireDivisors: true, sources: new Map([[srcPath, readFileSync(srcPath)]]),
         });
+        if (c.checkEdges) checkEdges(dump, shadow);
         if (c.checkSelector) {
           const guard = name => dump.split(`fn @f_4_main_${name}(`)[1].split('\n}')[0].includes('  zero.check ');
           if (divisors.selector !== 1 || guard('lifted') || guard('short_guarded') || !guard('inline_limit') || !guard('direct')) {
