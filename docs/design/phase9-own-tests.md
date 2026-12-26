@@ -37,6 +37,8 @@ Each invocation gets its own `.work/canary-tests/` directory, private cache, pla
 
 At `56e952302` all scratch builds passed: Mothership, all five Borg binaries, Abundance (611 inputs). The compiler sources through `58b0320e0` passed the same builds and `grail check` for all three apps on the pinned sources. A first Abundance attempt had inadvertently used a newer 612-entry manifest and failed with missing `src/oil_slick.grl`. Replaying the saved 611-entry manifest with the original scratch inputs passed. This is the regression covered by the input-freezing tests. The checks are not execution of app tests, and these results predate the later enum patch.
 
+At `6a961a6b1`, the compiler used for the [paired coverage report](vision-dialectic/mir-coverage.md) passed all three scratch builds (Mothership 46.2 s, Borg 5 bins 77.8 s, Abundance 611 inputs 359.2 s) and the corresponding checks (0.9, 4.9 and 7.8 s). The offline tests above were a separate run, not part of those build times.
+
 ## Expanded offline selection
 
 On `a8eee2844-p3`, `bun tools/canary-tests.mjs abundance --sample` built and executed **31/31** in the sandbox with compiler SHA-256 `17806e63a59320d01ff42607c6208efd94b2e31ff6738027e332d0d94fdb3dae`. The other 962 are unselected. The 28 additions exercise fixed-input terrain, NPC simulation, circuits, hazards, motion, arithmetic, geometry and streaming hashes. These check Grail assertions, not a C++ parity oracle. The runner keeps a shared in-batch compiler cache, uses two build jobs, and discards each executable after its run. The ordinary 60 s execution limit is unchanged.

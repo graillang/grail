@@ -82,7 +82,31 @@ control pass. The 93 selected parity cases passed on each emitter (filter
 paired source/execution tests per emitter, covering evaluation order,
 conditional narrowing, lifetime, payloads, tags and array fallback.
 
-## Where checks are stranded
+## Follow-up at `6a961a6b1`
+
+A clean build integrating checked raw pointer offsets, field access, byte
+stores, map snapshots, indexed loops, literals and SIMD, with integer trap
+and negation fixes. SHA-256 of the measured compiler:
+`530f3e5375c6209a323e444aec44b525b2b3e21980b14fd5e7396ad5ab0ec75b`.
+Same input snapshots, fresh paired captures, no failed passes, no change to
+any denominator. Gains are relative to `29a06a561`.
+
+| Application | Checks | In lowered bodies | Explicit skip | Unmatched | Coverage | Gain | Still needed for 95% |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Borg daemon | 11,201 | 8,985 | 2,180 | 36 | 80.22% | +1,372 | 1,656 |
+| Mothership native | 32,136 | 29,896 | 2,202 | 38 | 93.03% | +1,738 | 634 |
+| Abundance engine | 79,850 | 70,865 | 8,947 | 38 | 88.75% | +12,162 | 4,993 |
+
+Source-path coverage is 6,974/8,728 (79.90%), 28,199/30,039 (93.87%)
+and 61,457/66,721 (92.11%). No unmatched source rows. All 627 Abundance
+units counted. The remaining checks include 1,236 in Borg, 483 in Mothership
+and 1,262 in Abundance where the first uncovered operation is the foreign-call
+marker. Seven Mothership functions (635 checks) first stop at `ge`.
+Abundance still has 4,755 checks behind `movq` and 2,463 behind `leaq`.
+These are first blockers, not additive promises of gains. **No application
+meets entry yet.** See the [executable guards](mir-guards.md).
+
+## Where checks were stranded at `56e952302`
 
 First line of the recorded skip reason, stripped of surrounding whitespace;
 counts are **checks** in those functions, not occurrences of that instruction.
