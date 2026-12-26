@@ -521,3 +521,29 @@ backend dumps were identical. Every `checked` row had a unique matching
 
 Scratch builds passed in 50.1, 100.1, 311.6 seconds (Mothership, Borg,
 Abundance) and `check` in 0.5, 7.9, 5.2 seconds.
+
+## Compiler cost through typed word decisions
+
+Commit `9e52be269`, matching binary and runtime per the [typed replay](#typed-word-decisions-before-the-front-end-prover).
+Keep the checked-in baselines; do not use `--update` or `--write-baseline`.
+
+```sh
+export GRAIL_HOME="$PWD" SDL_AUDIODRIVER=dummy
+G=$(bun tools/native.mjs build)
+GRAIL_COMPILER="$G" bun tools/bench-phase7-daw.mjs --strict
+GRAIL_COMPILER="$G" bun tools/bench-check-compiler.mjs --rounds 3 --jobs 8 --max-pct 5
+bun tools/compile-perf.mjs
+```
+
+All 12 modelled kernels: zero checks in both dev and release. Release
+checksum 7148.393674; 5,737 / 7,537 / 9,417 µs (median 7,537 µs).
+Compiler check, 37 modules: median 281,939,608,139 user instructions
+(−59.60% vs `12195a293`), CPU 40,827 ms, wall 41,537 ms (+14.56%).
+The guard tests **instructions**, not wall time. These runs shared the
+machine with other compiles; not a wall-time improvement claim.
+
+Stage-2 dev compiler guard passed: hello 0.090 G, syn1000 3.536 G,
+syn4000 13.898 G, ratio 3.93; syn1000 build cold 17.144 G and edited
+4.924 G. No claim for the separate Wave C target of ≤9 G. Neither
+`check` invocation requests a shadow dump, and these are **not** timings
+of replacing the production prover.
