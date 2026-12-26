@@ -105,3 +105,23 @@ signed ties and unordered inputs. The quad probes require exact masks
 `2 13 0 2 9 11` and `8 7 1 9 4 12` as well as both combined masks (9, 5).
 All four linked configurations agree. Other shapes and reductions still use
 the existing fallback tests in `bun tests/simd/mir_f64.mjs "$G"`.
+
+## Arithmetic source identities
+
+`bun tests/mir/check-sites.mjs "$G"` finds 14 checked operator tokens in a
+small source fixture independently of the dump. It checks the owning function,
+path, line, column and check kind even with multiple operators per line,
+signed and unsigned arithmetic, and indexed compound assignment. Native,
+LLVM and both MIR targets must agree, reject six corrupted dumps apiece,
+then link and run. Before this change neither MIR composition cell had the
+required identities. This fixture is **not** a general source-obligation
+counter. It excludes static proofs, generics, strings and comments.
+
+A checked integer operation carries a nonzero module-local ID and a location
+when the source operator is available. `; file` and `; loc` trailers encode
+its file path (hex bytes), line and column. A module-local ID is **not** the
+address of a failure record. `rt_trap_site` takes a pointer or zero; both
+emitters pass zero until they have an actual record. Passing ID 1 instead
+made both linked overflow probes segfault during error reporting. The core
+fixture keeps ID 777 in the dump but not the call. `bun tests/mir/arithmetic-traps.mjs "$G"` checks the ten trap messages and abort signals, including overflow and
+division by zero, rather than accepting an arbitrary failure.

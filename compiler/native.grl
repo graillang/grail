@@ -64899,7 +64899,7 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
     // A typed enum (`enum Mode: u8 { .. }`) is its discriminant word, not a boxed tag and payload.
     typed := (k == 8) && (typed_enum(&mut c, ty) != NO_TYPE);
     if (ty == 0) || (k == 18) || (k == 19) || (k == 22) || (k == 23) || typed {
-        return binary(&mut c, 258, x, y);
+        return binary(&mut c, 258, x, y, 0);
     }
     // A `distinct` type compares as its representation.
     if k == 39 {
@@ -65007,7 +65007,7 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
                 sub := structural_eq(&mut c, a, b, fty, depth + 1);
                 release_temporary(&mut c, a);
                 release_temporary(&mut c, b);
-                acc = binary(&mut c, 38, acc, sub);
+                acc = binary(&mut c, 38, acc, sub, 0);
             }
             return acc;
         }
@@ -75230,10 +75230,15 @@ fn exchange_into(c: &mut C, a: Val, b: Val) -> Val {
     } else if (c.backend == 0) && (c.emit_ir == 0) {
         // The native backend writes the exchange out, so the optimiser sees a load and a store
         // (and drops the load when the old value is not wanted). The LLVM lifter keys on the call.
+        c.mir_cov += 1;
         get(&mut c, a.t, "%rdi");
         get(&mut c, b.t, "%rsi");
         o(&mut c, "movq (%rdi),%rax\nmovq %rsi,(%rdi)\n");
         slot = save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_invoke_words(&mut c.mb, slot, "rt_xchg", &two(a.t, b.t), 0);
+        }
     } else {
         slot = apply(&mut c, "rt_xchg", two(a.t, b.t));
     }
@@ -76466,7 +76471,7 @@ fn pointer_assignment(c: &mut C, p: Val, op: u64) {
         start := c.pos;
         mut rhs := expr(&mut c, 0);
         rhs = adopt_value(&mut c, rhs, start, c.pos, pointee);
-        v = compound_value(&mut c, compound_operator(op), current.t, rhs, pointee);
+        v = compound_value(&mut c, compound_operator(op), current.t, rhs, pointee, start - 1);
     } else {
         fail(&mut c, "expected = after *pointer");
     }
@@ -80077,7 +80082,13 @@ fn int_checked_method(c: &mut C, xt: u64, xty: u64, name: &[u8], lstart: u64, do
     own(&mut c, slot, opt);
     return val(slot, opt);
 }
-fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
+// Preserve the operator token across RHS traversal, not the parser's later cursor.
+fn mir_operator_site(c: &mut C, at: u64) -> u64 {
+    if (at >= c.toks.len()) || (c.file == 0) { return 0; }
+    path := file_path(&mut c, c.file);
+    return mir_bridge::check_site(&mut c.mb, path, c.toks[at].line, c.toks[at].col);
+}
+fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64, at: u64) -> Val {
     // Sized integers are canonical (sign-extended) words, so most operations are emitted inline.
     bits := ty_arg(&mut c, ty);
     signed := ty_mode(&mut c, ty);
@@ -80108,7 +80119,7 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
             ty2 := bool_type(&mut c);
             return val(slot, ty2);
         }
-        slot := binary(&mut c, k, left, right);
+        slot := binary(&mut c, k, left, right, at);
         ty2 := bool_type(&mut c);
         return val(slot, ty2);
     }
@@ -80146,7 +80157,8 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             mt := mir_ty(&mut c, ty);
             subop := if k == 43 { mir::OP_ADD } else if k == 45 { mir::OP_SUB } else { mir::OP_MUL };
-            mir_bridge::emit_overflow_binop(&mut c.mb, s, subop, mt, left, right, 0, 0);
+            site := mir_operator_site(&mut c, at);
+            mir_bridge::emit_overflow_binop(&mut c.mb, s, subop, mt, left, right, site, site);
         }
         return val(s, ty);
     }
@@ -80212,7 +80224,8 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             mt := mir_ty(&mut c, ty);
             mop := if k == 47 { mir::OP_DIV } else { mir::OP_REM };
-            mir_bridge::emit_divrem(&mut c.mb, s, mop, mt, left, right, bits, signed != 0, 0);
+            site := mir_operator_site(&mut c, at);
+            mir_bridge::emit_divrem(&mut c.mb, s, mop, mt, left, right, bits, signed != 0, site);
         }
         return val(s, ty);
     }
@@ -80290,7 +80303,8 @@ fn int_binary(c: &mut C, k: u64, left: u64, right: u64, ty: u64) -> Val {
         c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
             mt := mir_ty(&mut c, ty);
-            mir_bridge::emit_overflow_binop(&mut c.mb, s, mir::OP_MUL, mt, left, right, 0, 0);
+            site := mir_operator_site(&mut c, at);
+            mir_bridge::emit_overflow_binop(&mut c.mb, s, mir::OP_MUL, mt, left, right, site, site);
         }
         return val(s, ty);
     }
@@ -82964,7 +82978,7 @@ fn capture_assignment(c: &mut C, name: &[u8]) {
             rstart := c.pos;
             mut rhs := expr(&mut c, 0);
             rhs = adopt_value(&mut c, rhs, rstart, c.pos, fty);
-            v = compound_value(&mut c, compound_operator(op), read.t, rhs, fty);
+            v = compound_value(&mut c, compound_operator(op), read.t, rhs, fty, vstart - 1);
         } else {
             fail(&mut c, "expected = after a captured value");
         }
@@ -95911,7 +95925,7 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
             fail(&mut c, "unary minus needs a signed integer");
         }
         zero := imm(&mut c, 0);
-        return int_binary(&mut c, 45, zero, operand.t, ot);
+        return int_binary(&mut c, 45, zero, operand.t, ot, start);
     }
     if is(&mut c, "true") || is(&mut c, "false") {
         truth := is(&mut c, "true").u64();
@@ -97228,7 +97242,7 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
     mark(&mut c, end);
     return finalize_join_value(&mut c, slot, ok_ty, dst_place, tgt, tset);
 }
-fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
+fn binary(c: &mut C, k: u64, left: u64, right: u64, at: u64) -> u64 {
     mut p := 0;
     if is_comparison(k) {
         p = 3;
@@ -97354,7 +97368,8 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
             if proved {
                 mir_bridge::emit_binop(&mut c.mb, out_slot, subop, t_u64, left, right, mir::FLAG_NUW, 0);
             } else {
-                mir_bridge::emit_overflow_binop(&mut c.mb, out_slot, subop, t_u64, left, right, 0, 0);
+                site := mir_operator_site(&mut c, at);
+                mir_bridge::emit_overflow_binop(&mut c.mb, out_slot, subop, t_u64, left, right, site, site);
             }
         } else if k == 38 {
             mir_bridge::emit_binop(&mut c.mb, out_slot, mir::OP_AND, t_u64, left, right, 0, 0);
@@ -97376,7 +97391,8 @@ fn binary(c: &mut C, k: u64, left: u64, right: u64) -> u64 {
             }
         } else if (k == 47) || (k == 37) {
             if !proved || (c.verify_facts != 0) {
-                mir_bridge::emit_zero_check(&mut c.mb, right, t_u64, 0, 0);
+                site := mir_operator_site(&mut c, at);
+                mir_bridge::emit_zero_check(&mut c.mb, right, t_u64, site, site);
             }
             op_d := if k == 47 { mir::OP_DIV } else { mir::OP_REM };
             mir_bridge::emit_binop(&mut c.mb, out_slot, op_d, t_u64, left, right, 0, 0);
@@ -98900,7 +98916,7 @@ fn operator_call(c: &mut C, k: u64, left: Val, right: Val) -> Val {
     if (id == 0) && (k2 == 39) && (lk != 10) {
         rbase := base_type(&mut c, right.ty);
         if ((k == 258) || (k == 259)) && (same_type(&mut c, lty, rbase) != 0) && !is_float(&mut c, repr_ty(&mut c, lty)) {
-            slot := binary(&mut c, k, left.t, right.t);
+            slot := binary(&mut c, k, left.t, right.t, 0);
             return val(slot, bool_type(&mut c));
         }
         mut msg := copy_bytes("`");
@@ -98964,7 +98980,7 @@ fn operator_call(c: &mut C, k: u64, left: Val, right: Val) -> Val {
         // nominal type keeps its identity, not its arithmetic.
         if ((k == 258) || (k == 259)) && (k2 == 39) && (same_type(&mut c, lty, rarg) != 0)
             && !is_float(&mut c, repr_ty(&mut c, lty)) {
-            slot := binary(&mut c, k, left.t, right.t);
+            slot := binary(&mut c, k, left.t, right.t, 0);
             return val(slot, bool_type(&mut c));
         }
         // A `distinct` value - or a record implementing the operator for other right operands -
@@ -99961,7 +99977,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 t = eqv;
                                 if k == 259 {
                                     zero := imm(&mut c, 0);
-                                    t = binary(&mut c, 258, eqv, zero);
+                                    t = binary(&mut c, 258, eqv, zero, 0);
                                 }
                                 ty = bool_type(&mut c);
                             } else {
@@ -100022,7 +100038,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                                     "operator not defined for char (compare, or convert with c.u32())"
                                                 );
                                             }
-                                            t = binary(&mut c, k, snap, right.t);
+                                            t = binary(&mut c, k, snap, right.t, op_pos);
                                             ty = bool_type(&mut c);
                                         } else {
                                             // A stated sized-integer type decides the operation's
@@ -100058,13 +100074,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                                     if ((k == 271) || (k == 272)) && (c.raw == 0) {
                                                         c.pv_arith_ok = pv_shift_ok(&mut c, rstart, rend, ty_arg(&mut c, it)).u64();
                                                     }
-                                                    result := int_binary(
-                                                        &mut c,
-                                                        k,
-                                                        snap,
-                                                        right.t,
-                                                        it
-                                                    );
+                                                    result := int_binary(&mut c, k, snap, right.t, it, op_pos);
                                                     t = result.t;
                                                     ty = result.ty;
                                                 } else {
@@ -100104,7 +100114,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                                 if (k == 43) || (k == 45) || (k == 42) || (k == 47) || (k == 37) {
                                                     c.pos = rstart - 1;
                                                 }
-                                                t = binary(&mut c, k, snap, right.t);
+                                                t = binary(&mut c, k, snap, right.t, op_pos);
                                                 c.pos = end_pos;
                                                 ty = 0;
                                                 if is_comparison(k)
@@ -101728,36 +101738,16 @@ fn shift_assign_builtin(c: &mut C, start: u64, op_pos: u64) {
     return;
 }
 fn compound_operator(k: u64) -> u64 {
-    if k == 262 {
-        return 43;
-    }
-    if k == 263 {
-        return 45;
-    }
-    if k == 264 {
-        return 42;
-    }
-    if k == 265 {
-        return 47;
-    }
-    if k == 266 {
-        return 37;
-    }
-    if k == 275 {
-        return 94;
-    }
-    if k == 277 {
-        return 38;
-    }
-    if k == 278 {
-        return 124;
-    }
-    if k == 279 {
-        return 271;
-    }
-    if k == 280 {
-        return 272;
-    }
+    if k == 262 { return 43; }
+    if k == 263 { return 45; }
+    if k == 264 { return 42; }
+    if k == 265 { return 47; }
+    if k == 266 { return 37; }
+    if k == 275 { return 94; }
+    if k == 277 { return 38; }
+    if k == 278 { return 124; }
+    if k == 279 { return 271; }
+    if k == 280 { return 272; }
     return 267;
 }
 // `xs[i] = v;`, `s.items[i] += v;`, `buf[i] = b;`: the operator token position, or 0.
@@ -101830,7 +101820,7 @@ fn chained_field_assignment_ahead(c: &mut C) -> bool {
     return (chain[0] != 0) && (chain[3] != 0);
 }
 // Combines an old numeric value with an operand for a compound assignment of type ty.
-fn compound_value(c: &mut C, op: u64, old: u64, v: Val, ty: u64) -> Val {
+fn compound_value(c: &mut C, op: u64, old: u64, v: Val, ty: u64, at: u64) -> Val {
     if (c.raw == 0) && is_float(&mut c, ty) {
         require_type(&mut c, v.ty, ty);
         if (op != 43) && (op != 45) && (op != 42) && (op != 47) {
@@ -101847,14 +101837,14 @@ fn compound_value(c: &mut C, op: u64, old: u64, v: Val, ty: u64) -> Val {
         if (c.raw == 0) && !shift_ok {
             require_type(&mut c, v.ty, ty);
         }
-        r := int_binary(&mut c, op, old, v.t, ty);
+        r := int_binary(&mut c, op, old, v.t, ty, at);
         return val(r.t, ty);
     }
     if c.raw == 0 {
         require_type(&mut c, ty, 0);
         require_type(&mut c, v.ty, 0);
     }
-    value := binary(&mut c, op, old, v.t);
+    value := binary(&mut c, op, old, v.t, at);
     return val(value, 0);
 }
 // Look ahead through named fields without evaluating the target or key.
@@ -102024,7 +102014,7 @@ fn map_index_assignment(c: &mut C) {
             }
             release_temporary(&mut c, b.t);
         } else if is_num_rhs {
-            held = compound_value(&mut c, op, oldvalue, held, valuety);
+            held = compound_value(&mut c, op, oldvalue, held, valuety, oppos);
             old := exchange_into(&mut c, target, held);
             release_slot(&mut c, old.t);
         } else {
@@ -102913,7 +102903,7 @@ fn index_assignment(c: &mut C) {
                 release_temporary(&mut c, b.t);
             } else if integer(&mut c, valuety) || is_float(&mut c, valuety) {
                 old := ref_load(&mut c, target.t, valuety);
-                nv := compound_value(&mut c, op, old, v, valuety);
+                nv := compound_value(&mut c, op, old, v, valuety, oppos);
                 old_val := exchange_into(&mut c, target, nv);
                 discard_value(&mut c, old_val);
             } else {
@@ -102952,7 +102942,7 @@ fn index_assignment(c: &mut C) {
                 fail(&mut c, "compound assignment needs numeric elements");
             }
             old := ref_load(&mut c, r.t, elem);
-            v = compound_value(&mut c, op, old, v, elem);
+            v = compound_value(&mut c, op, old, v, elem, oppos);
         }
         require_type(&mut c, v.ty, elem);
         rt := r.t;
@@ -102980,7 +102970,7 @@ fn index_assignment(c: &mut C) {
                 fail(&mut c, "compound assignment needs numeric elements");
             }
             old := array_load_elem(&mut c, r.t, elem);
-            v = compound_value(&mut c, op, old, v, elem);
+            v = compound_value(&mut c, op, old, v, elem, oppos);
         }
         require_type(&mut c, v.ty, elem);
         require_write(&mut c, r.t);
@@ -103027,10 +103017,10 @@ fn index_assignment(c: &mut C) {
             }
             if is_be {
                 old := ref_load(&mut c, r.t, elem);
-                v = compound_value(&mut c, op, old, v, elem);
+                v = compound_value(&mut c, op, old, v, elem, oppos);
             } else if code != 0 {
                 old := sized_load(&mut c, r.t, narrow_bytes(code), narrow_signed(code));
-                v = compound_value(&mut c, op, old, v, elem);
+                v = compound_value(&mut c, op, old, v, elem, oppos);
             } else {
                 c.mir_cov += 1;
                 get(&mut c, r.t, "%rax");
@@ -103040,7 +103030,7 @@ fn index_assignment(c: &mut C) {
                 if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
                     mir_bridge::emit_deref_load(&mut c.mb, old, r.t, mir_ty(&mut c, elem), 0);
                 }
-                v = compound_value(&mut c, op, old, v, elem);
+                v = compound_value(&mut c, op, old, v, elem, oppos);
             }
         }
         if is_be {
@@ -103106,7 +103096,7 @@ fn index_assignment(c: &mut C) {
         }
         if operator != 61 {
             old := invoke(&mut c, "rt_atb", two(x.t, index.t));
-            v = compound_value(&mut c, op, old, val(v.t, 0), 0);
+            v = compound_value(&mut c, op, old, val(v.t, 0), 0, oppos);
         }
         require_write(&mut c, x.t);
         mut args := two(x.t, index.t);
@@ -107063,6 +107053,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
         r := expr(&mut c, 11);
         rt := r.t;
         rty := r.ty;
+        ref_op_pos := c.pos;
         op := kind(&mut c);
         if ty_kind(&mut c, rty) == 34 {
             pointer_assignment(&mut c, r, op);
@@ -107154,7 +107145,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                         rhs = adopt_value(&mut c, rhs, rstart, c.pos, current.ty);
                     }
                     c.place_pins = lhs_pins.clone();
-                    v = compound_value(&mut c, cop, current.t, rhs, current.ty);
+                    v = compound_value(&mut c, cop, current.t, rhs, current.ty, ref_op_pos);
                 }
             } else {
                 c.place_pins = lhs_pins.clone();
@@ -107510,7 +107501,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
                     }
                     require_type(&mut c, vty, expected);
                 }
-                r := int_binary(&mut c, op, oldvalue, v.t, expected);
+                r := int_binary(&mut c, op, oldvalue, v.t, expected, op_tok);
                 v = val(r.t, expected);
             } else {
                 if c.raw == 0 {
@@ -107527,7 +107518,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
                 } else if (op == 47) || (op == 37) {
                     c.pv_arith_ok = pv_nonzero_divisor(&mut c, vstart, vend).u64();
                 }
-                value := binary(&mut c, op, oldvalue, v.t);
+                value := binary(&mut c, op, oldvalue, v.t, op_tok);
                 v = val(value, 0);
             }
         }

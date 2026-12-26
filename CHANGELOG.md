@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Checked arithmetic sites:** retain exact operator positions in MIR, including indexed compound assignments. Keep numeric proof IDs out of the trap pointer argument on both backends.
 - **MIR coverage reports:** validate file and location tables without counting them as lowered bodies. Reject malformed or out-of-order tables and declarations after the trailer.
 - **Floating masks:** keep two- and four-lane comparisons, mask composition and bit-preserving selection in MIR. Exercise NaNs, signed zero, infinities and the high lane on both emitters.
 - **Unsigned byte masks:** lower `u8x16.ge` on both MIR paths, including hashmap insertion. Compare all 65,536 byte pairs and keep unsupported vector shapes on fallback.
