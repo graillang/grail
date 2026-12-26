@@ -52,6 +52,7 @@
 // then passes only slot, has-value and loc 0 to mir_bridge::emit_ret_slot.
 
 import assert from "node:assert/strict";
+import { checkOrigins } from "./audit-mir-origins.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -188,6 +189,14 @@ function collision(p) {
     assert.match(body, p.op, where);
     assert(left.mir === right.mir && left.direct === right.direct, `${where}: lowering now differs; re-audit`);
     assert(left.mir !== control.mir, `${where}: failed to observe body change`);
+    if (p.id === "origin") {
+      checkOrigins(read(a), left.mir);
+      checkOrigins(read(b), right.mir);
+      checkOrigins(read(valid), control.mir);
+      // A real, structurally valid lowering for the permissive contract
+      // is an invalid lowering for the restricted one.
+      assert.throws(() => checkOrigins(read(b), control.mir), /pick.*bb0.*may return input y/);
+    }
   }
   console.log(`ERASED f_4_main_${p.site}: ${p.fact}; control: ${p.error}`);
 }
@@ -274,6 +283,16 @@ fn as_shape(s: &Square) -> &dyn Shape { return s; }`);
   }
   console.log("Comparing mir-native and mir-llvm; identical findings required:");
   for (const p of pairs) collision(p);
+  const fixture = join(root, "tests/mir/borrow-origins.grl");
+  const source = read(fixture);
+  for (const backend of backends) {
+    const { mir, native } = compile("origins", backend, fixture);
+    assert.deepEqual(native, []);
+    assert.deepEqual(checkOrigins(source, mir), { returns: 6, calls: 2, phis: 1 });
+    const wrong = mir.replace(/call @f_4_main_pick\(%1, %2\)/, "call @f_4_main_pick(%2, %1)");
+    assert.throws(() => checkOrigins(source, wrong), /choose.*may return input y/);
+  }
+  console.log("ORIGINS shared u64: 6 returns, 2 calls, 1 join; wrong call and return rejected on both MIR paths");
   coverage("dyn", dyn, { lowered: 2, bypass: ["f_4_main_as_shape"], external: 0 });
   coverage("closures", join(root, "compiler/tests/closures.grl"), { lowered: 4, closures: 7, helpers: 8, external: 10 });
   coverage("borrows", join(root, "compiler/tests/borrows.grl"), { lowered: 6, helpers: 6, external: 1 });

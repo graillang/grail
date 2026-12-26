@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR ownership:** check shared scalar return origins against source lifetimes in the offline audit, including both sides of branches, direct calls and PHI inputs. This does not certify full ownership or remove native fallbacks.
 - **Guard audit:** trace short-circuit Boolean joins on the actual incoming edges, including decisions delayed across other branches. Keep both routes distinct when checking divisors.
 - **Design evidence:** record the `368396a51` app replay, 17 unresolved final divisors and the new million-case pin. The app and generator gates remain open.
 - **Guard audit:** verify the actual comparison and both return paths of small local selectors used as integer divisors. Two linked regressions bring the strict matrix to 2,317 cells.

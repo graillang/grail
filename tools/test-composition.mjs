@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { checkHoles, output as holeOutput } from '../tests/mir/hole-sites.mjs';
 import { checkFixed, checkLocals, traps as fixedTraps } from '../tests/mir/fixed-bounds.mjs';
+import { checkMainOrigins } from './audit-mir-origins.mjs';
 import { inventory as guardInventory } from './audit-mir-guards.mjs';
 import { checkDivisors, divisorTraps } from '../tests/mir/divisor-guards.mjs';
 import { checkConverted, checkSized, sizedTraps } from '../tests/mir/sized-guards.mjs';
@@ -61,6 +62,7 @@ function cell(table, name, source, spec) {
     flags: spec.flags ?? [],
     warmDigest: spec.warmDigest ?? null,
     cShim: spec.cShim ?? null,
+    checkOrigins: spec.checkOrigins ?? false,
     checkSelector: spec.checkSelector ?? false,
     checkSites: spec.checkSites ?? false,
     checkShadow: spec.checkShadow ?? false,
@@ -993,6 +995,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['decisions', 'mir/word-decisions', ['branch', 'apply', 'checked', 'main'], ''],
       ['shared', 'mir/shared-ledger', ['read4', 'plus', 'at', 'tail', 'main'], ''],
       ['ledger', 'mir/ledger', ['pair', 'repeat', 'plain', 'mult', 'folded', 'main'], ''],
+      ['origins', 'mir/borrow-origins', ['pick', 'same', 'choose', 'again', 'main'], ''],
       ['selector', 'mir/selector', ['lifted', 'inline_limit', 'direct', 'short_guarded', 'main'], ''],
       ['shadow', 'mir/shadow', ['repeated', 'branch', 'changed', 'stale', 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'main'], ''],
       ['chan_slots', 'mir/chan-slot-read', [], 'drop 1\ndone\ndrop 2'],
@@ -1010,6 +1013,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       add('t16_lowering_x_backends', `${name}_${backend}`, readFileSync(join(root, 'tests', path + '.grl'), 'utf8'), {
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
         runArgs,
+        checkOrigins: name === 'origins',
         checkSelector: name === 'selector',
         checkSites: name === 'sites',
         checkShadow: name === 'shadow',
@@ -1183,6 +1187,14 @@ async function runCellBody(compiler, workRoot, c, dir) {
     }
     if (/^  local \$\d+ .*: void$/m.test(dump)) {
       return { ...c, status: 'FAIL_COMPILE', detail: 'void is a return type, not a local storage type' };
+    }
+    if (c.checkOrigins) {
+      try {
+        const stats = checkMainOrigins(c.source, dump);
+        if (stats.returns !== 6 || stats.calls !== 2 || stats.phis !== 1) throw Error('missing borrow origin coverage');
+      } catch (e) {
+        return { ...c, status: 'FAIL_COMPILE', detail: e.message.slice(0, 220) };
+      }
     }
     if (c.checkChannel) {
       const definitions = dump.split('\n').filter(line => line.startsWith('fn @'));
