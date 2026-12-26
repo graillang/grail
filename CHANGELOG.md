@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Scratch app tests:** expand Abundance’s isolated offline selection from 3 to 31, retain per-case build and execution results, and document the frozen inputs. All selected checks passed; this is not the full app gate.
 - **Abundance follow-up:** the `29a06a561` run completed 627 fresh module pairs with 73.52% remaining-check coverage (58,703/79,850), a gain of 3,838, still below the 95% threshold.
 - **Differential testing:** execute a separate `build --interface` client and compare it with source, including single-file replays. A clean verification alone does not count.
 - **MIR iteration:** lower indexed loop bindings through an independent word copy of the induction slot. `bun tests/mir/indexed-loop.mjs /absolute/path/to/grail` verifies strict lowering and execution of nested loops, empty input, `continue` and `break` on both MIR backends.

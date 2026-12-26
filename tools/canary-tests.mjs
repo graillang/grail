@@ -24,7 +24,24 @@ const stage = join(root, '.work/canary');
 // daemon, device, bench and desktop tests are out of scope). Include known failures.
 const samples = {
   mothership: ['wave.grl', 'rackview.grl', 'controls.grl', 'flow.grl', 'band_order.grl'],
-  abundance: ['circuit_test.grl', 'claim_beacon_test.grl', 'character_garment_finish_test.grl'],
+  abundance: [
+    'circuit_test.grl', 'claim_beacon_test.grl',
+    'character_garment_finish_test.grl', 'wiring_test.grl',
+    'datacentre_test.grl', 'pipe_visuals_test.grl',
+    'wave0_contracts_test.grl', 'structure_materials_test.grl',
+    'construction_module_masks_test.grl', 'structural_solver_test.grl',
+    'systemic_hazards_test.grl', 'animation_momentum_test.grl',
+    'character_view_motion_test.grl', 'climbing_rope_live_test.grl',
+    'damage_impacts_test.grl', 'hit_marker_test.grl',
+    'npc_brain_test.grl', 'npc_tactics_test.grl',
+    'npc_perception_test.grl', 'faction_life_test.grl',
+    'explosives_test.grl', 'combat_pellet_test.grl',
+    'split_crown_test.grl', 'grass_los_cover_test.grl',
+    'dry_ground_mantle_test.grl', 'lighting_foliage_sc_bounce_test.grl',
+    'bedrock_distribution_test.grl', 'mountain_landform_test.grl',
+    'book_port_finance_contracts_pricing_test.grl', 'book_port_geometry_wind_binding_test.grl',
+    'xxhash3_test.grl',
+  ],
   borg: ['core_state_machines_test.grl', 'core_config_test.grl', 'accounts_cli_test.grl',
     'tui_core_test.grl', 'tui_render_test.grl'],
 };
@@ -109,7 +126,7 @@ function sandbox(app, dir, compiler, home, work) {
     '--proc', '/proc', '--dev', '/dev', '--dir', '/tmp', '--dir', '/tmp/home', '--dir', dir,
     ...files.flatMap(p => ['--ro-bind', input(p), p]), '--bind', work, work, '--chdir', dir];
   const env = { PATH: '/usr/bin:/bin', HOME: '/tmp/home', LC_ALL: 'C', SDL_AUDIODRIVER: 'dummy',
-    SDL_VIDEODRIVER: 'dummy', GRAIL_HOME: home, GRAIL_CACHE_DIR: join(work, 'cache'), GRAIL_JOBS: '3' };
+    SDL_VIDEODRIVER: 'dummy', GRAIL_HOME: home, GRAIL_CACHE_DIR: join(work, 'cache'), GRAIL_JOBS: '2' };
   if (app === 'borg') env.GRAIL_LINKER = join(dir, 'tools/borg-link.sh');
   return (cmd, seconds) => spawnSync('/usr/bin/timeout', ['-k', '2', String(seconds), '/usr/bin/bwrap', ...box, ...cmd],
     { cwd: root, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
@@ -175,6 +192,7 @@ function main([app, ...args]) {
           result.build = step('build', [compiler, 'build', '--cache', ...flags,
             '--module-root', join(root, 'lib'), '-o', exe, ...sources(file)], 180).status;
           if (result.build === 0) result.run = step('run', [exe], 60).status;
+          rmSync(exe, { force: true });
         }
       } catch (e) {
         result.infrastructure = e.message;
