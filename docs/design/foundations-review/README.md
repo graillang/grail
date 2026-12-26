@@ -1,5 +1,7 @@
 # Grail foundations review — first experiments
 
+**Follow-up on main.** The measurements below are the original baseline. The [large record result](storage.md) and [mutable cursor](../../deliberate-limits.md#17-mutable-cursor-descent-in-a-loop) reductions now run; `replay.py` still targets the old compiler. See [final iterator timings](iterator.md#final-implementation), [cloth layouts](layout.md) and [length facts across interfaces](facts.md) for the other three tracks. No general layout change, unchecked indexing or new prover rule was needed.
+
 **Recommendation: investigate storage lifetime first, then small-batch abstractions.** We have a concrete program whose ability to run depends on how its temporaries are spelled. We also have a case where the safer idiom wins on both compiler paths. Neither calls for sacrificing expressive power. The layout results justify an application experiment, not a new layout keyword.
 
 This is evidence for choosing a direction, **not** a new roadmap, a benchmark gate, or permission to change semantics. No wave, owner decision or completion criterion has been changed. The [original brainstorm](../foundations-brainstorm.md) is the verbatim public reply from journal event 30723. Its links were written relative to the repository root: [unboxed values](../unboxed-values.md), [performance](../performance-1.0.md), [deliberate limits](../../deliberate-limits.md).

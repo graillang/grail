@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Benchmark follow-up:** [Final integrated iterator measurements](docs/design/foundations-review/iterator.md#final-implementation) supersede the extracted-helper numbers, including controls that did not improve.
 - **Mutable tree cursors:** `node = &mut node.kids[i];` can now step down a vector field in loops when the original exclusive loan suffices and no old alias remains usable. [Limits and examples](docs/deliberate-limits.md#17-mutable-cursor-descent-in-a-loop).
 - **Borrowed iterator results:** keep the reverse slice loop in `fold`, so a borrowed accumulator retains its input lifetime. Added a reverse `reduce` regression; the earlier helper timings are historical.
 - **Iterator folds:** skip provably empty in-place cleanup and separate the reverse slice fold. Small batches improved in the [matched helper benchmark](docs/design/foundations-review/iterator.md); other call sites vary.
