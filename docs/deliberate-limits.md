@@ -128,5 +128,8 @@ Other temporaries and bindings may retain their own slots for the whole function
 A call to a generic type's own function (`Node::empty()` inside `impl<K, V> Node<K, V>`) must fix its type arguments at the call site from arguments, the expected type, or explicit `Node<K, V>::empty()` syntax; inference does not look ahead to how the binding is used on later lines. `error[E0021]` names the fix.
 
 ### 17. Mutable Cursor Descent in a Loop
-Reassigning a `&mut` binding to a child borrowed through itself inside a loop (`mut node := root; while ... { node = &mut node.kids[0]; }`) is refused at the loop backedge (`E0008`), because the single-pass borrow checker does not track reborrowing a mutable cursor through itself across iterations (shared `&T` cursor descent `node = &node.kids[0]` is accepted).
+A `&mut` cursor may walk down a tree in a loop with exactly this step: `node = &mut node.kids[i];`, where `kids` is a vector field and `i` is a single name or literal. The cursor keeps its original exclusive borrow, so the tree stays locked while the cursor is in use. The step is refused (`E0008`) when:
+- a reference, slice or closure taken from the old node is still in use, even one to a different field;
+- the reference the cursor was made from (`root` after `mut node := root`) is mentioned on any later path, including the next iteration;
+- the node type contains borrows, or the step is written another way: a longer path (`node.a.kids[i]`), a computed index (`node.kids[i + 1]`), a plain field, a `Box`, or a method that returns `&mut Node`.
 - **What to use instead:** Recurse on `&mut Node` (one stack frame per tree level — O(log N) for balanced trees) or maintain an index path (`[]u64`) and navigate from the root on mutation.

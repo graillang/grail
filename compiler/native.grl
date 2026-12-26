@@ -75921,7 +75921,7 @@ fn fail_backedge(c: &mut C, what: &[u8]) {
         } else {
             push_bytes(&mut msg, ": a borrow made in the loop is still held when it repeats, and the next iteration would conflict with it");
         }
-        help = copy_bytes("end the borrow before the loop repeats; for mutable cursor descent (`node = &mut node.child`), use recursion or an index path instead of reassigning `&mut` in a loop");
+        help = copy_bytes("end the borrow before the loop repeats; a mutable cursor may step in a loop as `node = &mut node.kids[i]` when nothing saved from the old node, and no earlier name for it, is used again; otherwise use recursion or an index path");
     } else if name.len() == 0 {
         push_bytes(&mut msg, ": a value the loop enters with is moved in the body, so a second iteration would use a moved value");
         help = copy_bytes("copy it (`x.clone()`), borrow it (`&x`), or move it before the loop");
@@ -107383,10 +107383,73 @@ fn string_append_assign(c: &mut C, id: u64, target: u64, through: u64, expected:
     release_temporary(&mut c, b.t);
     return;
 }
+// Whether the moved reference in `holder` may be named again on a path from token `from`. The local
+// is found by its storage, not its name: an inner binding may shadow it with a shorter scope.
+fn cursor_alias_live(c: &mut C, holder: u64, from: u64) -> bool {
+    for i in c.locals.len() {
+        root := place_of(&mut c, c.locals[i].id);
+        if (root == 0) || !ownership::ancestor(&c.check, root, holder) { continue; }
+        name := c.locals[i].name.clone();
+        mut lo := c.locals[i].born;
+        mut hi := c.locals[i].scope;
+        if hi == 0 {
+            // A parameter records no scope: it lives in the body, the outermost block around here.
+            while (lo < from) && ((kind_at(&mut c, lo) != 123) || (lo >= c.brace_match.len()) || (c.brace_match[lo] <= from)) {
+                lo += 1;
+            }
+            if lo >= from { return true; }
+            hi = c.brace_match[lo] - 1;
+            lo += 1;
+        }
+        return (name.len() == 0) || (lv_live(&mut c, name, from, hi, lo, false) != 0);
+    }
+    // A capture is no local, and its name may still reach it; a temporary has no name to reach it by.
+    return (c.closure_env != 0) || (lv_place_local(&mut c, holder) != 0);
+}
+// A direct `n = &mut n.children[i]` can keep n's original, wider loan. The
+// freshly borrowed field and element are private to the RHS and expire as
+// temporaries; neither escapes as a second authority over the old parent.
+fn cursor_descent(c: &mut C, slot: u64, rhs: Val, start: u64, end: u64, loans: u64, bonds: u64) -> bool {
+    if (end != start + 8) || (c.check.loans.len() != loans + 2) || (c.bonds.len() != bonds + 2)
+        || !is_at(&mut c, start, "&") || !is_at(&mut c, start + 1, "mut") || (kind_at(&mut c, start + 3) != 46)
+        || (kind_at(&mut c, start + 5) != 91) || (kind_at(&mut c, start + 7) != 93) {
+        return false;
+    }
+    l := find_local(&mut c, tok_text(&mut c, start + 2));
+    if (l == 0) || (local_id(&mut c, l - 1) != slot) { return false; }
+    ty := ty_arg(&mut c, rhs.ty);
+    if (ty_kind(&mut c, ty) != 8) || contains_borrow(&mut c, ty, 0) || may_hide_borrow(&mut c, ty) { return false; }
+    holder := place_of(&mut c, slot);
+    result := place_of(&mut c, rhs.t);
+    root := target_of(&mut c, slot);
+    element := target_of(&mut c, rhs.t);
+    parent := ownership::cursor_step(&c.check, root, element, loans + 1);
+    if (parent == 0) || (ownership::status(&c.check, holder) != 1) || (ownership::status(&c.check, result) != 1) { return false; }
+    if (c.bonds[bonds].loan != loans + 1) || (c.bonds[bonds].guard != 0)
+        || (c.bonds[bonds + 1].loan != loans + 2) || (c.bonds[bonds + 1].guard != 0) || (c.bonds[bonds + 1].holder != result) {
+        return false;
+    }
+    mut found := false;
+    for i in bonds {
+        b := c.bonds[i];
+        if (b.holder == holder) && (loan_live(&mut c, b.loan) != 0) {
+            if (b.guard != 0) || (b.loan != parent) { return false; }
+            found = true;
+        } else if b.loan == parent {
+            // A moved holder (`root` after `mut n := root`) still projects through this loan, so no
+            // path from here, around the loop included, may mention it again.
+            if ownership::status(&c.check, b.holder) != 2 { return false; }
+            if cursor_alias_live(&mut c, b.holder, end) { return false; }
+        }
+    }
+    return found;
+}
 // The rest of an assignment once its target is known: `target` is the binding slot (through =
 // 0, `l` its local) or a field reference (through = 1, `fieldty` the field type); `path_start` is
 // the token the target's own place path begins at.
 fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fieldty: []u64, fname: &[u8], rtype: u64, preparsed: u64, rhs_t: u64, rhs_ty: u64, rhs_start: u64, rhs_end: u64, path_start: u64) {
+    loan_mark := c.check.loans.len();
+    bond_mark := c.bonds.len();
     through := through_fieldty[0];
     fieldty := through_fieldty[1];
     // The field the path ends at, when the target was read by `assign_field_path`.
@@ -107672,6 +107735,9 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
             move_out(&mut c, val(v.t, v.ty));
         }
     }
+    descend := (through == 0) && (c.raw == 0) && (c.loop_end != 0) && (preparsed == 0)
+        && (ty_kind(&mut c, ty) == 7) && (ty_mode(&mut c, ty) == 1)
+        && cursor_descent(&mut c, target, v, vstart, vend, loan_mark, bond_mark);
     if through == 0 {
         old := resource(&mut c, target);
         if old != 0 {
@@ -107763,6 +107829,14 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
         }
     }
     if through == 0 {
+        // The child reborrow kept the parent live across release/initialize.
+        // Keep its bond and abstract target, not a growing path of reborrows.
+        if descend {
+            // The same abstract place now stands for another node: what was known of the old one ends.
+            ownership::vec_len_clear(&mut c.check, target_of(&mut c, target));
+            move_out(&mut c, val(v.t, v.ty));
+            return;
+        }
         transfer_bonds(&mut c, source, destination);
         newtarget := target_of(&mut c, v.t);
         if rhs_shared_copy {
