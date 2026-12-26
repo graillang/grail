@@ -124,7 +124,11 @@ fn main() {
 }`);
     const arcOut = join(dir, `${backend}-arc`);
     compile(0, 'build', flag, '--no-cache', '--dump-mir', '-o', arcOut, arc);
-    const drop = read(arcOut + '.s.mir').match(/^fn @.*\$rc\$Drop\$.*_drop\$.*\{\n[\s\S]*?^}/m)[0];
+    const dump = read(arcOut + '.s.mir');
+    const clone = dump.match(/^fn @.*\$rc\$Arc_clone\$.*\{\n[\s\S]*?^}/m)?.[0];
+    assert(clone, 'missing Arc::clone MIR body');
+    assert.equal(clone.match(/atomic\.cas relaxed/g)?.length, 1);
+    const drop = dump.match(/^fn @.*\$rc\$Drop\$.*_drop\$.*\{\n[\s\S]*?^}/m)[0];
     assert.equal(drop.match(/atomic\.cas release/g)?.length, 2);
     assert.equal(drop.match(/fence acquire/g)?.length, 2);
     const arcRun = run(arcOut);

@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Record construction:** preserve drop flags in MIR, including tail padding. Require both the actual `Arc::clone` body and the newly visible `drop_branches` body; still reject native-only drop helpers.
 - **MIR validation:** check arithmetic dataflow as well as operator locations. Catch swapped operands, changed widths or signs and guards that protect a different divisor.
 - **Validation receipts:** record the 2,236-cell matrix, 40/41 selected offline tests and coverage of the three apps on the checked-counter compiler. Abundance reached 95.12%; Borg still needed 464 checks.
 - **Linked MIR coverage:** require opaque handles, byte views, unit values and checked counters on both emitters in the strict composition matrix (2,236 passing cells).

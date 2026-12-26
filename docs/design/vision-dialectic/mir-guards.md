@@ -292,3 +292,22 @@ proof of CFG semantics. It models these straight-line expressions, the
 zero branch of signed remainder, and the fixture's single vector cell.
 It does not prove comparison predicates, dominance, loop facts or arbitrary
 aliases. Nothing is elided by this test.
+
+## Record liveness
+
+Constructing a non-C record with `Drop` writes one live byte immediately
+after the last field. Reuse the same MIR byte-address calculation used for
+field access. `tests/mir/drop-live.grl` covers byte 9 in tail padding and
+byte 8 in the trailing storage word. The old compiler skipped `padded` and
+`extra`; the new one includes both. All four executions (dev, release,
+MIR native and MIR LLVM) print `tail 17 251`, `full 29`, `tail 31 251` in
+that order. `bun tests/mir/atomic-word.mjs "$G"` also requires the actual
+`Arc::clone` MIR body, one relaxed CAS and reference counts 1 → 2 → 1.
+`Arc::new` is still separate.
+
+`bun tools/audit-mir-ownership.mjs "$G" --test` now requires `run` in
+`drop_branches`, including diagnostic-only dumps. Before this change
+that test expected two bodies and five skips. It now requires three
+bodies and four specifically identified native drop helpers. Both MIR
+backends still reject `--mir-strict` on the helpers, and the audit without
+`--test` still exits 1 because all four ownership collisions reproduce.

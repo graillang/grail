@@ -62536,20 +62536,25 @@ fn live_byte_offset(c: &mut C, alias: u64) -> u64 {
     n := c.layout_offsets[at].len();
     return c.layout_offsets[at][n - 2] / 2;
 }
+// Compute a byte address inside record storage. The drop bit is a byte, not
+// an extra field: for framed values it can occupy the record's tail padding.
+fn record_byte_addr(c: &mut C, base: u64, off: u64) -> u64 {
+    c.mir_cov += 1;
+    get(&mut c, base, "%rax");
+    o(&mut c, "leaq ");
+    on(&mut c, off);
+    o(&mut c, "(%rax),%rax\n");
+    addr := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_byte_offset_load(&mut c.mb, addr, base, off, c.mb.mod_mir.types.t_u8, true, 0);
+    }
+    return addr;
+}
 fn field_store(c: &mut C, base: u64, ty: u64, k: u64, value: u64) {
     if inline_field(&mut c, ty, k) {
         ioff := field_offset(&mut c, ty, k);
-        c.mir_cov += 1;
-        get(&mut c, base, "%rax");
-        o(&mut c, "leaq ");
-        on(&mut c, ioff);
-        o(&mut c, "(%rax),%rax\n");
-        dst := save(&mut c);
-        c.mir_cov -= 1;
-        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-            t_u8 := c.mb.mod_mir.types.t_u8;
-            mir_bridge::emit_byte_offset_load(&mut c.mb, dst, base, ioff, t_u8, true, 0);
-        }
+        dst := record_byte_addr(&mut c, base, ioff);
         copy_into(&mut c, dst, value, field_type(&mut c, ty, k));
         return;
     }
@@ -62557,17 +62562,7 @@ fn field_store(c: &mut C, base: u64, ty: u64, k: u64, value: u64) {
     ft := field_type(&mut c, ty, k);
     width := narrow_width(&mut c, base_type(&mut c, ft));
     if framable(&mut c, ty) && ((width < 8) || ((off % 8) != 0)) {
-        c.mir_cov += 1;
-        get(&mut c, base, "%rax");
-        o(&mut c, "leaq ");
-        on(&mut c, off);
-        o(&mut c, "(%rax),%rax\n");
-        addr := save(&mut c);
-        c.mir_cov -= 1;
-        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-            t_u8 := c.mb.mod_mir.types.t_u8;
-            mir_bridge::emit_byte_offset_load(&mut c.mb, addr, base, off, t_u8, true, 0);
-        }
+        addr := record_byte_addr(&mut c, base, off);
         sized_store(&mut c, addr, value, width);
         return;
     }
@@ -67655,11 +67650,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
     }
     if live_word(&mut c, ty) {
         loff := live_byte_offset(&mut c, ty);
-        get(&mut c, n, "%rax");
-        o(&mut c, "addq $");
-        on(&mut c, loff);
-        o(&mut c, ",%rax\n");
-        at := save(&mut c);
+        at := record_byte_addr(&mut c, n, loff);
         sized_store(&mut c, at, imm(&mut c, 1), 1);
     }
     own(&mut c, n, ty);

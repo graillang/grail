@@ -195,15 +195,14 @@ function collision(p) {
 // Inventory only the relevant Linux x86-64 symbols in these fixtures: f_ bodies
 // (including closure bodies) and .D/.P drop helpers with .S/.Q steps. Compare
 // with actual native definitions, not an assumption that all externs are local.
-function coverage(id, file, { lowered, closures = 0, helpers = 0, bypass = [], skip, external }) {
+function coverage(id, file, { lowered, closures = 0, helpers = 0, bypass = [], external, required }) {
   const baseline = labels(compile(id, "native", file));
   const reports = backends.map(backend => {
-    const r = compile(id, backend, file, { strict: !(skip || helpers || closures || bypass.length) });
+    const r = compile(id, backend, file, { strict: !(helpers || closures || bypass.length) });
     const where = `${backend}/${id}`;
     assert.deepEqual([...r.bodies, ...r.native].sort(), baseline, where);
     assert.equal(r.bodies.length, lowered, where);
     const expectedSkips = [
-      ...(skip ? [`${skip}: movq`] : []),
       ...bypass.map(n => `${n}: native function ABI`),
       ...r.native.filter(n => n.startsWith(".")).map(n => `${n}: native drop helper`),
       ...r.native.filter(n => n.startsWith("f_8_.closure_")).map(n => `${n}: native closure body`),
@@ -225,8 +224,8 @@ function coverage(id, file, { lowered, closures = 0, helpers = 0, bypass = [], s
     assert.equal(cs.length, closures, where);
     assert.equal(ds.length, helpers, where);
     for (const n of cs) assert(localExterns.includes(n), `${where}: closure not referenced: ${n}`);
-    if (skip) assert(localExterns.includes(skip), where);
-    const other = r.native.filter(n => !cs.includes(n) && !ds.includes(n) && n !== skip);
+    if (required) assert(r.bodies.includes(required), where);
+    const other = r.native.filter(n => !cs.includes(n) && !ds.includes(n));
     assert.deepEqual(other, bypass, where);
     return { native: r.native, asExtern: localExterns, skips: r.skips };
   });
@@ -235,7 +234,6 @@ function coverage(id, file, { lowered, closures = 0, helpers = 0, bypass = [], s
   console.log(`GAP ${id}: lowered=${lowered} skipped=${r.skips.length} strict=${r.skips.length ? "rejected" : "accepted"}`);
   console.log(`  native only: ${r.native.join(", ")}`);
   console.log(`  of which MIR extern: ${r.asExtern.join(", ") || "none"}`);
-  if (skip) console.log(`  source skip: ${r.skips.find(s => s.startsWith(skip + ":"))}`);
 }
 
 try {
@@ -280,18 +278,18 @@ fn as_shape(s: &Square) -> &dyn Shape { return s; }`);
   coverage("closures", join(root, "compiler/tests/closures.grl"), { lowered: 4, closures: 7, helpers: 8, external: 10 });
   coverage("borrows", join(root, "compiler/tests/borrows.grl"), { lowered: 6, helpers: 6, external: 1 });
   const drop = join(root, "tests/loans/drop_branches.grl");
-  coverage("drop_branches", drop, { lowered: 2, helpers: 4, skip: "f_4_main_run", external: 1 });
+  coverage("drop_branches", drop, { lowered: 3, helpers: 4, required: "f_4_main_run", external: 1 });
   // A diagnostic dump is subject to the same completeness test as a MIR backend.
   for (const backend of ["native", "llvm"]) {
     const bodies = compile("dump-only", backend, drop, { dumpOnly: true, strict: false });
-    assert.equal(bodies.length, 2);
-    assert(!bodies.includes("f_4_main_run"));
+    assert.equal(bodies.length, 3);
+    assert(bodies.includes("f_4_main_run"));
     const log = compile("dump-strict", backend, drop, {
-      dumpOnly: true, error: 'error: --mir-strict: 5 function(s) were not lowered to MIR',
+      dumpOnly: true, error: 'error: --mir-strict: 4 function(s) were not lowered to MIR',
     });
-    assert(log.includes("  skip f_4_main_run: movq"));
+    assert.equal(matches(log, /^  skip (\.[DPQS][0-9a-f]{16}): native drop helper$/gm).length, 4);
   }
-  console.log("DUMP ONLY drop_branches: native and llvm report lowered=2 skipped=5 strict=rejected");
+  console.log("DUMP ONLY drop_branches: native and llvm report lowered=3 skipped=4 strict=rejected");
   console.log("B2.3 BLOCKED: reproduced ownership information loss and incomplete MIR coverage.");
   process.exitCode = flags.includes("--test") ? 0 : 1;
 } catch (e) {
