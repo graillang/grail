@@ -84032,7 +84032,11 @@ fn simd_mir(c: &mut C, ty: u64, op: &[u8]) -> bool {
         return (ty_mode(&mut c, simd_elem(&mut c, ty)) == 0)
             && (same(op, "copy") || same(op, "copya") || same(op, "copyd") || same(op, "splat") || same(op, "eq") || same(op, "ge"));
     }
-    return ((lanes == 2) || (lanes == 4)) && simd_float(&mut c, ty) && (simd_bits(&mut c, ty) == 64);
+    if ((lanes != 2) && (lanes != 4)) || (simd_bits(&mut c, ty) != 64) { return false; }
+    if simd_is_mask(&mut c, ty) {
+        return same(op, "copy") || same(op, "bitmask") || same(op, "and") || same(op, "or") || same(op, "xor");
+    }
+    return simd_float(&mut c, ty);
 }
 // One `simd.OP SHAPE [K]` line over frame vectors: `dst` (a fresh vector of `rty`'s words when `rty`
 // is a vector type), operand addresses in `a`, `b`, `third` (slots holding addresses, or SIMD_NONE),
@@ -84049,7 +84053,7 @@ fn simd_emit(c: &mut C, op: &[u8], shape_ty: u64, rty: u64, a: u64, b: u64, thir
         dst = imm(&mut c, 0);
     }
     zero := imm(&mut c, 0);
-    mirror := simd_mir(&mut c, shape_ty, op) && !scratch && (third == SIMD_NONE);
+    mirror := simd_mir(&mut c, shape_ty, op) && !scratch && ((third == SIMD_NONE) || same(op, "select"));
     c.mir_cov += mirror.u64();
     get(&mut c, dst, "%rdi");
     if a != SIMD_NONE {
@@ -84098,7 +84102,7 @@ fn simd_emit(c: &mut C, op: &[u8], shape_ty: u64, rty: u64, a: u64, b: u64, thir
     }
     c.mir_cov -= mirror.u64();
     if mirror {
-        mir_bridge::emit_simd(&mut c.mb, op, simd_lanes(&mut c, shape_ty), dst, a, b, scalar, k, 0);
+        mir_bridge::emit_simd(&mut c.mb, op, simd_lanes(&mut c, shape_ty), dst, a, b, third, scalar, k, 0);
     }
     if checked {
         // %rdx is a lane mask, in stage order for a sum. Even unused results must trap.
@@ -84138,7 +84142,7 @@ fn simd_copy_op(c: &mut C, op: &[u8], dst: u64, src: u64, ty: u64) {
     o(&mut c, line);
     c.mir_cov -= mirror.u64();
     if mirror {
-        mir_bridge::emit_simd(&mut c.mb, op, simd_lanes(&mut c, ty), dst, src, SIMD_NONE, SIMD_NONE, 0, 0);
+        mir_bridge::emit_simd(&mut c.mb, op, simd_lanes(&mut c, ty), dst, src, SIMD_NONE, SIMD_NONE, SIMD_NONE, 0, 0);
     }
     return;
 }

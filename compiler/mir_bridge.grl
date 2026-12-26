@@ -914,7 +914,71 @@ fn f64_lane_ptr(b: &mut MirBridge, base: u64, lane: u64, loc_id: u64) -> u64 {
     return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BYTE_PTR, b.mod_mir.types.t_ptr_u8, base, off, 0, 0, 0, loc_id);
 }
 
-pub fn emit_simd(b: &mut MirBridge, op: &[u8], lanes: u64, dst: u64, lhs: u64, rhs: u64, scalar: u64, lane: u64, loc_id: u64) {
+// Comparison masks are canonical all-zero/all-one words. Use the same word
+// representation for Boolean composition and selection (including signed zero).
+fn emit_f64_mask(b: &mut MirBridge, op: &[u8], lanes: u64, dst: u64, lhs: u64, rhs: u64, other: u64, loc_id: u64) -> bool {
+    mut code := mir::OP_FCMP;
+    mut cc := mir::FCC_OEQ;
+    if bytes_eq(op, "ne") { cc = mir::FCC_UNE; }
+    else if bytes_eq(op, "lt") { cc = mir::FCC_OLT; }
+    else if bytes_eq(op, "le") { cc = mir::FCC_OLE; }
+    else if bytes_eq(op, "gt") { cc = mir::FCC_OGT; }
+    else if bytes_eq(op, "ge") { cc = mir::FCC_OGE; }
+    else if bytes_eq(op, "and") { code = mir::OP_AND; }
+    else if bytes_eq(op, "or") { code = mir::OP_OR; }
+    else if bytes_eq(op, "xor") { code = mir::OP_XOR; }
+    else if bytes_eq(op, "select") { code = mir::OP_SELECT; }
+    else if bytes_eq(op, "bitmask") { code = mir::OP_SIMD_BITMASK; }
+    else if !bytes_eq(op, "eq") { return false; }
+    fid := cur_fid(&b);
+    bb := open_bb(&mut b);
+    ptr := b.mod_mir.types.t_ptr_u8;
+    word := b.mod_mir.types.t_u64;
+    flag := b.mod_mir.types.t_bool;
+    ty := if code == mir::OP_FCMP { b.mod_mir.types.t_f64 } else { word };
+    av := load_slot(&mut b, lhs, ptr, loc_id);
+    zero := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, word, 0, loc_id);
+    mut bits := zero;
+    mut bv := 0;
+    mut cv := 0;
+    mut dv := 0;
+    if code != mir::OP_SIMD_BITMASK {
+        bv = load_slot(&mut b, rhs, ptr, loc_id);
+        dv = load_slot(&mut b, dst, ptr, loc_id);
+        if code == mir::OP_SELECT { cv = load_slot(&mut b, other, ptr, loc_id); }
+    }
+    for i in lanes {
+        ap := f64_lane_ptr(&mut b, av, i, loc_id);
+        x := mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, ty, ap, loc_id);
+        if code == mir::OP_SIMD_BITMASK {
+            lane := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, word, 1 << i, loc_id);
+            bit := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_AND, word, x, lane, 0, 0, 0, loc_id);
+            bits = mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_OR, word, bits, bit, 0, 0, 0, loc_id);
+            continue;
+        }
+        bp := f64_lane_ptr(&mut b, bv, i, loc_id);
+        y := mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, ty, bp, loc_id);
+        mut z := 0;
+        if code == mir::OP_FCMP {
+            cond := mir::emit(&mut b.mod_mir.funcs[fid], bb, code, flag, x, y, 0, cc, 0, loc_id);
+            ones := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, word, 18446744073709551615, loc_id);
+            z = mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_SELECT, word, cond, ones, zero, 0, 0, loc_id);
+        } else if code == mir::OP_SELECT {
+            cp := f64_lane_ptr(&mut b, cv, i, loc_id);
+            alt := mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, word, cp, loc_id);
+            cond := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ICMP, flag, x, zero, 0, mir::CC_NE, 0, loc_id);
+            z = mir::emit(&mut b.mod_mir.funcs[fid], bb, code, word, cond, y, alt, 0, 0, loc_id);
+        } else {
+            z = mir::emit(&mut b.mod_mir.funcs[fid], bb, code, word, x, y, 0, 0, 0, loc_id);
+        }
+        dp := f64_lane_ptr(&mut b, dv, i, loc_id);
+        _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, dp, z, loc_id);
+    }
+    if code == mir::OP_SIMD_BITMASK { store_slot_val(&mut b, dst, bits, word, loc_id); }
+    return true;
+}
+
+pub fn emit_simd(b: &mut MirBridge, op: &[u8], lanes: u64, dst: u64, lhs: u64, rhs: u64, third: u64, scalar: u64, lane: u64, loc_id: u64) {
     if !in_func(&b) { return; }
     if lanes == 16 {
         emit_simd_u8x16(&mut b, op, dst, lhs, rhs, scalar, loc_id);
@@ -951,6 +1015,7 @@ pub fn emit_simd(b: &mut MirBridge, op: &[u8], lanes: u64, dst: u64, lhs: u64, r
     else if bytes_eq(op, "min") { code = mir::OP_SELECT; fcc = mir::FCC_OGT; }
     else if bytes_eq(op, "max") { code = mir::OP_SELECT; fcc = mir::FCC_OLT; }
     else {
+        if emit_f64_mask(&mut b, op, lanes, dst, lhs, rhs, third, loc_id) { return; }
         mark_unsupported(&mut b, op);
         return;
     }

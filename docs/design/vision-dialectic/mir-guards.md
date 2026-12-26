@@ -92,3 +92,16 @@ and both orders of a mixed vector (59227 and 31413). The previous compiler
 skipped both compare bodies. Mixed-support tests still require four honest
 skips: unsigned `lt`, wider lanes, mask splat and mask negation. The same
 `ge` case that formerly had to fall back must now be a definition.
+
+## Floating comparisons and selection
+
+`tests/simd/mir_f64_mask.grl` (`float_mask` in `t16`) previously skipped
+`pair` and `quad` at `ge`. Both now have linked definitions. `f64x2` and
+`f64x4` comparisons produce canonical zero/all-ones masks. `ne` includes
+unordered lanes; `eq` and the four order relations are ordered. `&`, `|`,
+`^` and `bitmask` consume those words. `select` reads the chosen word without
+converting either float. The two probe lines `-0 8` and `NaN inf` exercise
+signed ties and unordered inputs. The quad probes require exact masks
+`2 13 0 2 9 11` and `8 7 1 9 4 12` as well as both combined masks (9, 5).
+All four linked configurations agree. Other shapes and reductions still use
+the existing fallback tests in `bun tests/simd/mir_f64.mjs "$G"`.
