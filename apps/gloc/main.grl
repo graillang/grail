@@ -1,0 +1,419 @@
+// gloc: Zero-libc parallel AVX2 code line counter in pure Grail.
+// Recognizes 48 languages (including Grail `.grl`), respects `.gitignore`/`.ignore`,
+// supports `--tracked` (.git/index fast path), `--json`, `--files`, `--sort`, and `-t/--type`.
+module main;
+use env;
+use host;
+use loc;
+
+const SORT_CODE: u64 = 0;
+const SORT_LINES: u64 = 1;
+const SORT_FILES: u64 = 2;
+const SORT_COMMENTS: u64 = 3;
+const SORT_BLANKS: u64 = 4;
+const SORT_NAME: u64 = 5;
+
+fn write_all(fd: u64, data: &[u8]) {
+    mut off: u64 = 0;
+    n := data.len();
+    while off < n {
+        w := host::write_fd(fd, &data[off..n]);
+        if w == 0 { break; }
+        off = off.wrap_add(w);
+    }
+}
+
+fn parse_u64(b: &[u8], fallback: u64) -> u64 {
+    if b.len() == 0 { return fallback; }
+    mut v: u64 = 0;
+    for ch in b {
+        if ch < 48 || ch > 57 { return fallback; }
+        v = v.wrap_mul(10).wrap_add((ch - 48).u64());
+    }
+    v
+}
+
+fn append_u64(out: &mut []u8, mut v: u64) {
+    if v == 0 {
+        out.push(48u8);
+        return;
+    }
+    mut tmp: [20]u8 = [0; 20];
+    mut pos: u64 = 20;
+    while v > 0 {
+        pos = pos.wrap_sub(1);
+        tmp[pos] = (48u64.wrap_add(v % 10)).u8();
+        v = v / 10;
+    }
+    out.append(&tmp[pos..20]);
+}
+
+fn append_u64_rpad(out: &mut []u8, v: u64, width: u64) {
+    mut tmp: [20]u8 = [0; 20];
+    mut pos: u64 = 20;
+    if v == 0 {
+        pos = 19;
+        tmp[19] = 48u8;
+    } else {
+        mut x := v;
+        while x > 0 {
+            pos = pos.wrap_sub(1);
+            tmp[pos] = (48u64.wrap_add(x % 10)).u8();
+            x = x / 10;
+        }
+    }
+    dlen := 20u64.wrap_sub(pos);
+    if width > dlen {
+        for _ in 0..width.wrap_sub(dlen) {
+            out.push(32u8);
+        }
+    }
+    out.append(&tmp[pos..20]);
+}
+
+fn append_str_lpad(out: &mut []u8, s: &[u8], width: u64) {
+    if s.len() >= width {
+        out.append(&s[0..width]);
+        return;
+    }
+    out.append(s);
+    for _ in 0..width.wrap_sub(s.len()) {
+        out.push(32u8);
+    }
+}
+
+fn append_rule(out: &mut []u8, ch: u8, n: u64) {
+    for _ in 0..n { out.push(ch); }
+    out.push(10u8);
+}
+
+fn append_json_str(out: &mut []u8, s: &[u8]) {
+    out.push(34u8);
+    for b in s {
+        if b == 34 { out.append(b"\\\""); }
+        else if b == 92 { out.append(b"\\\\"); }
+        else if b == 10 { out.append(b"\\n"); }
+        else if b == 13 { out.append(b"\\r"); }
+        else if b == 9 { out.append(b"\\t"); }
+        else if b < 32 {
+            out.append(b"\\u00");
+            hex := b"0123456789abcdef";
+            out.push(hex[(b >> 4).u64()]);
+            out.push(hex[(b & 15).u64()]);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(34u8);
+}
+
+fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    na := a.len();
+    nb := b.len();
+    lim := if na < nb { na } else { nb };
+    mut i: u64 = 0;
+    while i < lim {
+        if a[i] != b[i] { return a[i] < b[i]; }
+        i = i.wrap_add(1);
+    }
+    na < nb
+}
+
+fn lang_before(a: u64, b: u64, langs: &[loc::LangCounts], sort_by: u64) -> bool {
+    ca := langs[a];
+    cb := langs[b];
+    if sort_by == SORT_NAME {
+        return bytes_lt(loc::lang_name(a), loc::lang_name(b));
+    }
+    la := ca.code.wrap_add(ca.comments).wrap_add(ca.blanks);
+    lb := cb.code.wrap_add(cb.comments).wrap_add(cb.blanks);
+    ka := if sort_by == SORT_CODE { ca.code }
+        else if sort_by == SORT_LINES { la }
+        else if sort_by == SORT_FILES { ca.files }
+        else if sort_by == SORT_COMMENTS { ca.comments }
+        else { ca.blanks };
+    kb := if sort_by == SORT_CODE { cb.code }
+        else if sort_by == SORT_LINES { lb }
+        else if sort_by == SORT_FILES { cb.files }
+        else if sort_by == SORT_COMMENTS { cb.comments }
+        else { cb.blanks };
+    if ka != kb { return ka > kb; }
+    if la != lb { return la > lb; }
+    bytes_lt(loc::lang_name(a), loc::lang_name(b))
+}
+
+fn sort_lang_ids(ids: &mut []u64, langs: &[loc::LangCounts], sort_by: u64) {
+    n := ids.len();
+    mut i: u64 = 1;
+    while i < n {
+        key := ids[i];
+        mut j := i;
+        while j > 0 && lang_before(key, ids[j.wrap_sub(1)], langs, sort_by) {
+            ids[j] = ids[j.wrap_sub(1)];
+            j = j.wrap_sub(1);
+        }
+        ids[j] = key;
+        i = i.wrap_add(1);
+    }
+}
+
+fn sort_file_indices(idxs: &mut []u64, files: &[loc::FileStat], sort_by: u64) {
+    n := idxs.len();
+    if n <= 1 { return; }
+    // Shell sort (fast, zero recursion, zero extra heap)
+    mut gap := n / 2;
+    while gap > 0 {
+        mut i := gap;
+        while i < n {
+            key := idxs[i];
+            fk := &files[key];
+            lk := fk.code.wrap_add(fk.comments).wrap_add(fk.blanks);
+            mut j := i;
+            while j >= gap {
+                prev := idxs[j.wrap_sub(gap)];
+                fp := &files[prev];
+                lp := fp.code.wrap_add(fp.comments).wrap_add(fp.blanks);
+                before := if sort_by == SORT_NAME {
+                    bytes_lt(&fk.path[..], &fp.path[..])
+                } else {
+                    kv := if sort_by == SORT_CODE { fk.code }
+                        else if sort_by == SORT_LINES { lk }
+                        else if sort_by == SORT_COMMENTS { fk.comments }
+                        else if sort_by == SORT_BLANKS { fk.blanks }
+                        else { fk.code };
+                    pv := if sort_by == SORT_CODE { fp.code }
+                        else if sort_by == SORT_LINES { lp }
+                        else if sort_by == SORT_COMMENTS { fp.comments }
+                        else if sort_by == SORT_BLANKS { fp.blanks }
+                        else { fp.code };
+                    if kv != pv { kv > pv } else { bytes_lt(&fk.path[..], &fp.path[..]) }
+                };
+                if !before { break; }
+                idxs[j] = prev;
+                j = j.wrap_sub(gap);
+            }
+            idxs[j] = key;
+            i = i.wrap_add(1);
+        }
+        gap = gap / 2;
+    }
+}
+
+fn parse_sort(s: &[u8]) -> u64? {
+    if s == b"code" { return Some(SORT_CODE); }
+    if s == b"lines" { return Some(SORT_LINES); }
+    if s == b"files" { return Some(SORT_FILES); }
+    if s == b"comments" { return Some(SORT_COMMENTS); }
+    if s == b"blanks" { return Some(SORT_BLANKS); }
+    if s == b"name" { return Some(SORT_NAME); }
+    None
+}
+
+fn print_help() {
+    write_all(1, b"usage: gloc [OPTIONS] [PATHS...]\n\nCount lines of code, comments, and blanks across 48 languages (incl. Grail .grl).\n\nOPTIONS:\n  --tracked            Read tracked files directly from .git/index\n  -H, --hidden         Include hidden files and directories\n  -I, --no-ignore      Do not respect .gitignore/.ignore files\n  -f, --files          Print per-file statistics under each language\n  --json               Output machine-readable JSON\n  -s, --sort <COL>     Sort by: code (default), lines, files, comments, blanks, name\n  -t, --type <LANG>    Filter to language (repeatable, e.g. -t grail -t rust)\n  -j, --threads <N>    Number of worker threads\n  -V, --version        Print version\n  -h, --help           Print help\n");
+}
+
+fn main() -> u64 {
+    args := env::args();
+    mut opts := loc::default_options();
+    mut json_out := false;
+    mut sort_by := SORT_CODE;
+    mut paths := [][]u8();
+    mut end_opts := false;
+
+    mut ai: u64 = 1;
+    while ai < args.len() {
+        a := args[ai].bytes();
+        if !end_opts && a == b"--" {
+            end_opts = true;
+        } else if !end_opts && (a == b"-V" || a == b"--version") {
+            write_all(1, b"gloc 0.1.0 (Grail)\n");
+            return 0;
+        } else if !end_opts && (a == b"-h" || a == b"--help") {
+            print_help();
+            return 0;
+        } else if !end_opts && a == b"--tracked" {
+            opts.tracked = true;
+        } else if !end_opts && (a == b"-H" || a == b"--hidden") {
+            opts.hidden = true;
+        } else if !end_opts && (a == b"-I" || a == b"--no-ignore") {
+            opts.respect_ignore = false;
+        } else if !end_opts && (a == b"-f" || a == b"--files") {
+            opts.collect_files = true;
+        } else if !end_opts && a == b"--json" {
+            json_out = true;
+        } else if !end_opts && (a == b"-s" || a == b"--sort") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            match parse_sort(args[ai].bytes()) {
+                Some(sk) => { sort_by = sk; },
+                None => {
+                    write_all(2, b"gloc: invalid --sort value (expected code|lines|files|comments|blanks|name)\n");
+                    return 2;
+                }
+            }
+        } else if !end_opts && (a == b"-t" || a == b"--type") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            lid := loc::find_lang_by_name(args[ai].bytes());
+            if lid >= loc::LANG_COUNT {
+                write_all(2, b"gloc: unknown language for --type\n");
+                return 2;
+            }
+            opts.filter_mask = opts.filter_mask | (1u64 << lid);
+        } else if !end_opts && (a == b"-j" || a == b"--threads") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            opts.threads = parse_u64(args[ai].bytes(), 0);
+        } else if !end_opts && a.len() >= 2 && a[0] == 45 && a[1] != 45 {
+            for j in 1..a.len() {
+                ch := a[j];
+                if ch == 72 { opts.hidden = true; }
+                else if ch == 73 { opts.respect_ignore = false; }
+                else if ch == 102 { opts.collect_files = true; }
+                else {
+                    write_all(2, b"gloc: unknown option\n");
+                    return 2;
+                }
+            }
+        } else if !end_opts && a.len() >= 2 && a[0] == 45 && a[1] == 45 {
+            write_all(2, b"gloc: unknown option\n");
+            return 2;
+        } else {
+            paths.push(a.to_vec());
+        }
+        ai = ai.wrap_add(1);
+    }
+
+    if paths.len() == 0 {
+        paths.push(b".".to_vec());
+    }
+
+    report := loc::scan_paths(&paths[..], opts);
+
+    mut active_langs := []u64();
+    for id in 0..loc::LANG_COUNT {
+        if report.langs[id].files > 0 {
+            active_langs.push(id);
+        }
+    }
+    sort_lang_ids(&mut active_langs, &report.langs[..], sort_by);
+
+    mut out := []u8::with_capacity(8192);
+    if json_out {
+        tot_lines := report.total.code.wrap_add(report.total.comments).wrap_add(report.total.blanks);
+        out.append(b"{\"total\":{\"files\":");
+        append_u64(&mut out, report.total.files);
+        out.append(b",\"lines\":");
+        append_u64(&mut out, tot_lines);
+        out.append(b",\"code\":");
+        append_u64(&mut out, report.total.code);
+        out.append(b",\"comments\":");
+        append_u64(&mut out, report.total.comments);
+        out.append(b",\"blanks\":");
+        append_u64(&mut out, report.total.blanks);
+        out.append(b"},\"languages\":[");
+        for i in 0..active_langs.len() {
+            if i > 0 { out.push(44u8); }
+            id := active_langs[i];
+            c := report.langs[id];
+            lines := c.code.wrap_add(c.comments).wrap_add(c.blanks);
+            out.append(b"{\"name\":");
+            append_json_str(&mut out, loc::lang_name(id));
+            out.append(b",\"files\":");
+            append_u64(&mut out, c.files);
+            out.append(b",\"lines\":");
+            append_u64(&mut out, lines);
+            out.append(b",\"code\":");
+            append_u64(&mut out, c.code);
+            out.append(b",\"comments\":");
+            append_u64(&mut out, c.comments);
+            out.append(b",\"blanks\":");
+            append_u64(&mut out, c.blanks);
+            if opts.collect_files {
+                mut fidxs := []u64();
+                for fi in 0..report.files.len() {
+                    if report.files[fi].lang == id { fidxs.push(fi); }
+                }
+                sort_file_indices(&mut fidxs, &report.files[..], sort_by);
+                out.append(b",\"reports\":[");
+                for k in 0..fidxs.len() {
+                    if k > 0 { out.push(44u8); }
+                    f := &report.files[fidxs[k]];
+                    flines := f.code.wrap_add(f.comments).wrap_add(f.blanks);
+                    out.append(b"{\"path\":");
+                    append_json_str(&mut out, &f.path[..]);
+                    out.append(b",\"lines\":");
+                    append_u64(&mut out, flines);
+                    out.append(b",\"code\":");
+                    append_u64(&mut out, f.code);
+                    out.append(b",\"comments\":");
+                    append_u64(&mut out, f.comments);
+                    out.append(b",\"blanks\":");
+                    append_u64(&mut out, f.blanks);
+                    out.push(125u8);
+                }
+                out.push(93u8);
+            }
+            out.push(125u8);
+        }
+        out.append(b"]}\n");
+        write_all(1, &out[..]);
+        return 0;
+    }
+
+    // Clean aligned table output (width 78)
+    append_rule(&mut out, 61u8, 78);
+    out.append(b" Language            Files        Lines         Code     Comments       Blanks\n");
+    append_rule(&mut out, 61u8, 78);
+
+    for i in 0..active_langs.len() {
+        id := active_langs[i];
+        c := report.langs[id];
+        lines := c.code.wrap_add(c.comments).wrap_add(c.blanks);
+        out.push(32u8);
+        append_str_lpad(&mut out, loc::lang_name(id), 17);
+        append_u64_rpad(&mut out, c.files, 8);
+        append_u64_rpad(&mut out, lines, 13);
+        append_u64_rpad(&mut out, c.code, 13);
+        append_u64_rpad(&mut out, c.comments, 13);
+        append_u64_rpad(&mut out, c.blanks, 13);
+        out.push(10u8);
+        if opts.collect_files {
+            mut fidxs := []u64();
+            for fi in 0..report.files.len() {
+                if report.files[fi].lang == id { fidxs.push(fi); }
+            }
+            sort_file_indices(&mut fidxs, &report.files[..], sort_by);
+            for k in 0..fidxs.len() {
+                f := &report.files[fidxs[k]];
+                flines := f.code.wrap_add(f.comments).wrap_add(f.blanks);
+                out.append(b"  |- ");
+                p := &f.path[..];
+                if p.len() > 21 {
+                    out.append(b"...");
+                    out.append(&p[p.len().wrap_sub(18)..p.len()]);
+                } else {
+                    append_str_lpad(&mut out, p, 21);
+                }
+                append_u64_rpad(&mut out, flines, 13);
+                append_u64_rpad(&mut out, f.code, 13);
+                append_u64_rpad(&mut out, f.comments, 13);
+                append_u64_rpad(&mut out, f.blanks, 13);
+                out.push(10u8);
+            }
+        }
+    }
+
+    append_rule(&mut out, 61u8, 78);
+    tot_lines := report.total.code.wrap_add(report.total.comments).wrap_add(report.total.blanks);
+    out.push(32u8);
+    append_str_lpad(&mut out, b"Total", 17);
+    append_u64_rpad(&mut out, report.total.files, 8);
+    append_u64_rpad(&mut out, tot_lines, 13);
+    append_u64_rpad(&mut out, report.total.code, 13);
+    append_u64_rpad(&mut out, report.total.comments, 13);
+    append_u64_rpad(&mut out, report.total.blanks, 13);
+    out.push(10u8);
+    append_rule(&mut out, 61u8, 78);
+
+    write_all(1, &out[..]);
+    0
+}

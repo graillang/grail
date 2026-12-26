@@ -1,0 +1,1946 @@
+// High-performance parallel code line counter in pure Grail (zero libc).
+// Powers `apps/gloc` CLI and in-process codebase stats.
+//
+// Weapons:
+// - O(1) packed-u64 extension classifier (48 languages incl. Grail `.grl`; unrecognized binaries never opened!)
+// - Zero-fstat 1-shot `openat(dir_fd, name)` + 64 KiB unzeroed anon-mmap streaming read slab
+// - Pure 256-bit AVX2 bit-level blank/non-blank line counter for JSON/Markdown/Plain Text
+// - AVX2 32B fast-skip streaming comment/string/blank state machines for C-like, Rust/Grail nested,
+//   Hash/Shell/TOML/YAML, Python (with `"""`/`'''`), SQL/Lean/Lua, Assembly/LLVM, XML/HTML/SVG, OCaml
+// - Zero-false-sharing worker-local `[48]LangCounts` arrays + `--tracked` `.git/index` parallel fast path
+module loc;
+use host;
+use fs;
+use mem;
+use dirwalk;
+use git_index;
+use pool;
+use sched;
+
+const AT_FDCWD_U64: u64 = 18446744073709551615;
+const READ_SLAB_BYTES: u64 = 262144;
+const ERR_THRESHOLD: u64 = 18446744073709547520;
+const ERR_EINTR_U64: u64 = 18446744073709551612;
+
+pub const LANG_COUNT: u64 = 48;
+pub const LANG_NONE: u64 = 255;
+
+// Language IDs
+pub const LANG_GRAIL: u64 = 0;
+pub const LANG_RUST: u64 = 1;
+pub const LANG_C: u64 = 2;
+pub const LANG_C_HEADER: u64 = 3;
+pub const LANG_CPP: u64 = 4;
+pub const LANG_CPP_HEADER: u64 = 5;
+pub const LANG_HLSL: u64 = 6;
+pub const LANG_GLSL: u64 = 7;
+pub const LANG_UNREAL_SHADER: u64 = 8;
+pub const LANG_JS: u64 = 9;
+pub const LANG_JSX: u64 = 10;
+pub const LANG_TS: u64 = 11;
+pub const LANG_TSX: u64 = 12;
+pub const LANG_GO: u64 = 13;
+pub const LANG_ZIG: u64 = 14;
+pub const LANG_JAVA: u64 = 15;
+pub const LANG_CSHARP: u64 = 16;
+pub const LANG_KOTLIN: u64 = 17;
+pub const LANG_SWIFT: u64 = 18;
+pub const LANG_CSS: u64 = 19;
+pub const LANG_PROTO: u64 = 20;
+pub const LANG_TEMPL: u64 = 21;
+pub const LANG_PYTHON: u64 = 22;
+pub const LANG_SHELL: u64 = 23;
+pub const LANG_TOML: u64 = 24;
+pub const LANG_YAML: u64 = 25;
+pub const LANG_MAKEFILE: u64 = 26;
+pub const LANG_CMAKE: u64 = 27;
+pub const LANG_JUST: u64 = 28;
+pub const LANG_DOCKERFILE: u64 = 29;
+pub const LANG_AUTOCONF: u64 = 30;
+pub const LANG_BITBAKE: u64 = 31;
+pub const LANG_POWERSHELL: u64 = 32;
+pub const LANG_RUBY: u64 = 33;
+pub const LANG_NIX: u64 = 34;
+pub const LANG_SQL: u64 = 35;
+pub const LANG_LEAN: u64 = 36;
+pub const LANG_LUA: u64 = 37;
+pub const LANG_ASM: u64 = 38;
+pub const LANG_LLVM: u64 = 39;
+pub const LANG_OCAML: u64 = 40;
+pub const LANG_HTML: u64 = 41;
+pub const LANG_XML: u64 = 42;
+pub const LANG_SVG: u64 = 43;
+pub const LANG_JSON: u64 = 44;
+pub const LANG_MARKDOWN: u64 = 45;
+pub const LANG_TEXT: u64 = 46;
+pub const LANG_DEF: u64 = 47;
+
+// Syntax families
+const SYN_DATA_CODE: u8 = 0;   // No comments; non-blank = code (JSON)
+const SYN_DATA_PROSE: u8 = 1;  // No comments; non-blank = comments (Markdown, Plain Text)
+const SYN_C: u8 = 2;           // // and /* */ (non-nested), " strings, ' char-lit
+const SYN_C_NEST: u8 = 3;      // // and nested /* /* */ */, " strings, ' char-lit / lifetime
+const SYN_C_SQ: u8 = 4;        // // and /* */, both " and ' strings (JS/TS/CSS)
+const SYN_SLASH_ONLY: u8 = 5;  // // only, no block comments (Zig)
+const SYN_HASH: u8 = 6;        // # line comment, " and ' strings
+const SYN_PYTHON: u8 = 7;      // # line comment, """/''' triple-quoted strings, "/' strings
+const SYN_SEMI: u8 = 8;        // ; line comment (LLVM, .def)
+const SYN_ASM: u8 = 9;         // ; / # / // line + /* */ block
+const SYN_DASH_C: u8 = 10;     // -- line + /* */ block (SQL)
+const SYN_DASH_NEST: u8 = 11;  // -- line + /- -/ nested block (Lean)
+const SYN_DASH_ONLY: u8 = 12;  // -- line (Lua)
+const SYN_XML: u8 = 13;        // <!-- ... --> block (HTML/XML/SVG)
+const SYN_OCAML: u8 = 14;      // (* ... *) nested block (OCaml)
+
+$copy pub struct LangCounts {
+    pub files: u64,
+    pub code: u64,
+    pub comments: u64,
+    pub blanks: u64
+}
+
+pub fn zero_counts() -> LangCounts {
+    LangCounts { files: 0, code: 0, comments: 0, blanks: 0 }
+}
+
+pub struct FileStat {
+    pub lang: u64,
+    pub path: []u8,
+    pub code: u64,
+    pub comments: u64,
+    pub blanks: u64
+}
+
+pub struct Report {
+    pub langs: []LangCounts,
+    pub files: []FileStat,
+    pub total: LangCounts
+}
+
+$copy pub struct Options {
+    pub hidden: bool,
+    pub respect_ignore: bool,
+    pub tracked: bool,
+    pub collect_files: bool,
+    pub threads: u64,
+    pub filter_mask: u64 // 0 = all languages; bit `lang_id` filters to that language
+}
+
+pub fn default_options() -> Options {
+    Options {
+        hidden: false,
+        respect_ignore: true,
+        tracked: false,
+        collect_files: false,
+        threads: 0,
+        filter_mask: 0
+    }
+}
+
+pub fn lang_name(id: u64) -> &static [u8] {
+    if id == LANG_GRAIL { return b"Grail"; }
+    if id == LANG_RUST { return b"Rust"; }
+    if id == LANG_C { return b"C"; }
+    if id == LANG_C_HEADER { return b"C Header"; }
+    if id == LANG_CPP { return b"C++"; }
+    if id == LANG_CPP_HEADER { return b"C++ Header"; }
+    if id == LANG_HLSL { return b"HLSL"; }
+    if id == LANG_GLSL { return b"GLSL"; }
+    if id == LANG_UNREAL_SHADER { return b"Unreal Shader"; }
+    if id == LANG_JS { return b"JavaScript"; }
+    if id == LANG_JSX { return b"JSX"; }
+    if id == LANG_TS { return b"TypeScript"; }
+    if id == LANG_TSX { return b"TSX"; }
+    if id == LANG_GO { return b"Go"; }
+    if id == LANG_ZIG { return b"Zig"; }
+    if id == LANG_JAVA { return b"Java"; }
+    if id == LANG_CSHARP { return b"C#"; }
+    if id == LANG_KOTLIN { return b"Kotlin"; }
+    if id == LANG_SWIFT { return b"Swift"; }
+    if id == LANG_CSS { return b"CSS"; }
+    if id == LANG_PROTO { return b"Protobuf"; }
+    if id == LANG_TEMPL { return b"Templ"; }
+    if id == LANG_PYTHON { return b"Python"; }
+    if id == LANG_SHELL { return b"Shell"; }
+    if id == LANG_TOML { return b"TOML"; }
+    if id == LANG_YAML { return b"YAML"; }
+    if id == LANG_MAKEFILE { return b"Makefile"; }
+    if id == LANG_CMAKE { return b"CMake"; }
+    if id == LANG_JUST { return b"Just"; }
+    if id == LANG_DOCKERFILE { return b"Dockerfile"; }
+    if id == LANG_AUTOCONF { return b"Autoconf"; }
+    if id == LANG_BITBAKE { return b"BitBake"; }
+    if id == LANG_POWERSHELL { return b"PowerShell"; }
+    if id == LANG_RUBY { return b"Ruby"; }
+    if id == LANG_NIX { return b"Nix"; }
+    if id == LANG_SQL { return b"SQL"; }
+    if id == LANG_LEAN { return b"Lean"; }
+    if id == LANG_LUA { return b"Lua"; }
+    if id == LANG_ASM { return b"Assembly"; }
+    if id == LANG_LLVM { return b"LLVM"; }
+    if id == LANG_OCAML { return b"OCaml"; }
+    if id == LANG_HTML { return b"HTML"; }
+    if id == LANG_XML { return b"XML"; }
+    if id == LANG_SVG { return b"SVG"; }
+    if id == LANG_JSON { return b"JSON"; }
+    if id == LANG_MARKDOWN { return b"Markdown"; }
+    if id == LANG_TEXT { return b"Plain Text"; }
+    if id == LANG_DEF { return b"Module-Def"; }
+    b"Unknown"
+}
+
+fn lang_syntax(id: u64) -> u8 {
+    if id == LANG_JSON { return SYN_DATA_CODE; }
+    if id == LANG_MARKDOWN || id == LANG_TEXT { return SYN_DATA_PROSE; }
+    if id == LANG_GRAIL || id == LANG_RUST || id == LANG_KOTLIN || id == LANG_SWIFT { return SYN_C_NEST; }
+    if id == LANG_JS || id == LANG_JSX || id == LANG_TS || id == LANG_TSX || id == LANG_CSS { return SYN_C_SQ; }
+    if id == LANG_ZIG { return SYN_SLASH_ONLY; }
+    if id <= LANG_TEMPL { return SYN_C; }
+    if id == LANG_PYTHON { return SYN_PYTHON; }
+    if id <= LANG_NIX { return SYN_HASH; }
+    if id == LANG_SQL { return SYN_DASH_C; }
+    if id == LANG_LEAN { return SYN_DASH_NEST; }
+    if id == LANG_LUA { return SYN_DASH_ONLY; }
+    if id == LANG_ASM { return SYN_ASM; }
+    if id == LANG_LLVM || id == LANG_DEF { return SYN_SEMI; }
+    if id == LANG_OCAML { return SYN_OCAML; }
+    if id == LANG_HTML || id == LANG_XML || id == LANG_SVG { return SYN_XML; }
+    SYN_DATA_CODE
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b | 32 } else { b }
+}
+
+fn eq_icase(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false; }
+    }
+    true
+}
+
+pub fn find_lang_by_name(q: &[u8]) -> u64 {
+    for id in 0..LANG_COUNT {
+        if eq_icase(q, lang_name(id)) { return id; }
+    }
+    if eq_icase(q, b"grl") { return LANG_GRAIL; }
+    if eq_icase(q, b"rs") { return LANG_RUST; }
+    if eq_icase(q, b"cpp") || eq_icase(q, b"cxx") { return LANG_CPP; }
+    if eq_icase(q, b"hpp") { return LANG_CPP_HEADER; }
+    if eq_icase(q, b"h") { return LANG_C_HEADER; }
+    if eq_icase(q, b"js") || eq_icase(q, b"mjs") { return LANG_JS; }
+    if eq_icase(q, b"ts") { return LANG_TS; }
+    if eq_icase(q, b"py") { return LANG_PYTHON; }
+    if eq_icase(q, b"sh") || eq_icase(q, b"bash") { return LANG_SHELL; }
+    if eq_icase(q, b"md") { return LANG_MARKDOWN; }
+    if eq_icase(q, b"txt") || eq_icase(q, b"text") { return LANG_TEXT; }
+    if eq_icase(q, b"asm") { return LANG_ASM; }
+    if eq_icase(q, b"cs") { return LANG_CSHARP; }
+    if eq_icase(q, b"rb") { return LANG_RUBY; }
+    if eq_icase(q, b"ps1") { return LANG_POWERSHELL; }
+    if eq_icase(q, b"yml") { return LANG_YAML; }
+    if eq_icase(q, b"ush") || eq_icase(q, b"usf") { return LANG_UNREAL_SHADER; }
+    LANG_NONE
+}
+
+// Pack 1..=8 ASCII lowercase bytes into little-endian u64 constants for O(1) dispatch!
+fn pack_ext(name: &[u8], start: u64, len: u64) -> u64 {
+    mut v: u64 = 0;
+    mut shift: u64 = 0;
+    mut i: u64 = 0;
+    while i < len {
+        v = v | (ascii_lower(name[start.wrap_add(i)]).u64() << shift);
+        shift = shift.wrap_add(8);
+        i = i.wrap_add(1);
+    }
+    v
+}
+
+// O(1) extension & special filename classifier (0 heap allocations!).
+pub fn classify_name(name: &[u8]) -> u64 {
+    n := name.len();
+    if n == 0 { return LANG_NONE; }
+
+    // Find last '.' within trailing 14 bytes
+    mut dot: u64 = n;
+    mut scan := n;
+    min_scan := if n > 14 { n.wrap_sub(14) } else { 0 };
+    while scan > min_scan {
+        scan = scan.wrap_sub(1);
+        if name[scan] == 46 {
+            dot = scan;
+            break;
+        }
+    }
+
+    if dot == n || dot == 0 {
+        // Exact filenames without extension
+        if n == 8 && eq_icase(name, b"Makefile") { return LANG_MAKEFILE; }
+        if n == 11 && eq_icase(name, b"GNUmakefile") { return LANG_MAKEFILE; }
+        if n == 8 && eq_icase(name, b"Justfile") { return LANG_JUST; }
+        if n == 10 && eq_icase(name, b"Dockerfile") { return LANG_DOCKERFILE; }
+        return LANG_NONE;
+    }
+
+    // Special dotted filenames
+    if n == 14 && eq_icase(name, b"CMakeLists.txt") { return LANG_CMAKE; }
+
+    elen := n.wrap_sub(dot).wrap_sub(1);
+    if elen == 0 || elen > 10 { return LANG_NONE; }
+    if elen == 10 {
+        if eq_icase(&name[dot.wrap_add(1)..n], b"dockerfile") { return LANG_DOCKERFILE; }
+        return LANG_NONE;
+    }
+    if elen > 8 { return LANG_NONE; }
+
+    ext := pack_ext(name, dot.wrap_add(1), elen);
+    if elen == 1 {
+        if ext == 99 { return LANG_C; }            // "c"
+        if ext == 104 { return LANG_C_HEADER; }    // "h"
+        if ext == 115 { return LANG_ASM; }         // "s" / "S"
+        return LANG_NONE;
+    }
+    if elen == 2 {
+        if ext == 0x7372 { return LANG_RUST; }       // "rs"
+        if ext == 0x7970 { return LANG_PYTHON; }     // "py"
+        if ext == 0x736a { return LANG_JS; }         // "js"
+        if ext == 0x7374 { return LANG_TS; }         // "ts"
+        if ext == 0x6f67 { return LANG_GO; }         // "go"
+        if ext == 0x646d { return LANG_MARKDOWN; }   // "md"
+        if ext == 0x6873 { return LANG_SHELL; }      // "sh"
+        if ext == 0x6363 { return LANG_CPP; }        // "cc"
+        if ext == 0x6868 { return LANG_CPP_HEADER; } // "hh"
+        if ext == 0x7363 { return LANG_CSHARP; }     // "cs"
+        if ext == 0x746b { return LANG_KOTLIN; }     // "kt"
+        if ext == 0x6272 { return LANG_RUBY; }       // "rb"
+        if ext == 0x6b6d { return LANG_MAKEFILE; }   // "mk"
+        if ext == 0x6e69 { return LANG_AUTOCONF; }   // "in"
+        if ext == 0x6361 { return LANG_AUTOCONF; }   // "ac"
+        if ext == 0x346d { return LANG_AUTOCONF; }   // "m4"
+        if ext == 0x6262 { return LANG_BITBAKE; }    // "bb"
+        if ext == 0x6c6c { return LANG_LLVM; }       // "ll"
+        if ext == 0x6c6d { return LANG_OCAML; }      // "ml"
+        if ext == 0x7866 { return LANG_HLSL; }       // "fx"
+        return LANG_NONE;
+    }
+    if elen == 3 {
+        if ext == 0x6c7267 { return LANG_GRAIL; }          // "grl"
+        if ext == 0x707063 { return LANG_CPP; }            // "cpp"
+        if ext == 0x787863 { return LANG_CPP; }            // "cxx"
+        if ext == 0x2b2b63 { return LANG_CPP; }            // "c++"
+        if ext == 0x707068 { return LANG_CPP_HEADER; }     // "hpp"
+        if ext == 0x787868 { return LANG_CPP_HEADER; }     // "hxx"
+        if ext == 0x2b2b68 { return LANG_CPP_HEADER; }     // "h++"
+        if ext == 0x6c6e69 { return LANG_CPP_HEADER; }     // "inl"
+        if ext == 0x747874 { return LANG_TEXT; }           // "txt"
+        if ext == 0x687375 { return LANG_UNREAL_SHADER; }  // "ush"
+        if ext == 0x667375 { return LANG_UNREAL_SHADER; }  // "usf"
+        if ext == 0x736a6d { return LANG_JS; }             // "mjs"
+        if ext == 0x736a63 { return LANG_JS; }             // "cjs"
+        if ext == 0x78736a { return LANG_JSX; }            // "jsx"
+        if ext == 0x73746d { return LANG_TS; }             // "mts"
+        if ext == 0x737463 { return LANG_TS; }             // "cts"
+        if ext == 0x787374 { return LANG_TSX; }            // "tsx"
+        if ext == 0x67697a { return LANG_ZIG; }            // "zig"
+        if ext == 0x737363 { return LANG_CSS; }            // "css"
+        if ext == 0x697970 { return LANG_PYTHON; }         // "pyi"
+        if ext == 0x68737a { return LANG_SHELL; }          // "zsh"
+        if ext == 0x6c6d79 { return LANG_YAML; }           // "yml"
+        if ext == 0x6b616d { return LANG_MAKEFILE; }       // "mak"
+        if ext == 0x636e69 { return LANG_BITBAKE; }        // "inc"
+        if ext == 0x317370 { return LANG_POWERSHELL; }     // "ps1"
+        if ext == 0x78696e { return LANG_NIX; }            // "nix"
+        if ext == 0x6c7173 { return LANG_SQL; }            // "sql"
+        if ext == 0x61756c { return LANG_LUA; }            // "lua"
+        if ext == 0x6d7361 { return LANG_ASM; }            // "asm"
+        if ext == 0x696c6d { return LANG_OCAML; }          // "mli"
+        if ext == 0x6d7468 { return LANG_HTML; }           // "htm"
+        if ext == 0x6c6d78 { return LANG_XML; }            // "xml"
+        if ext == 0x677673 { return LANG_SVG; }            // "svg"
+        if ext == 0x666564 { return LANG_DEF; }            // "def"
+        if ext == 0x73746b { return LANG_KOTLIN; }         // "kts"
+        return LANG_NONE;
+    }
+    if elen == 4 {
+        if ext == 0x6e6f736a { return LANG_JSON; }        // "json"
+        if ext == 0x6c736c68 { return LANG_HLSL; }        // "hlsl"
+        if ext == 0x6c736c67 { return LANG_GLSL; }        // "glsl"
+        if ext == 0x74726576 { return LANG_GLSL; }        // "vert"
+        if ext == 0x67617266 { return LANG_GLSL; }        // "frag"
+        if ext == 0x706d6f63 { return LANG_GLSL; }        // "comp"
+        if ext == 0x6d6f6567 { return LANG_GLSL; }        // "geom"
+        if ext == 0x63736574 { return LANG_GLSL; }        // "tesc"
+        if ext == 0x65736574 { return LANG_GLSL; }        // "tese"
+        if ext == 0x6c6d6f74 { return LANG_TOML; }        // "toml"
+        if ext == 0x6c6d6179 { return LANG_YAML; }        // "yaml"
+        if ext == 0x68736162 { return LANG_SHELL; }       // "bash"
+        if ext == 0x6176616a { return LANG_JAVA; }        // "java"
+        if ext == 0x73736373 { return LANG_CSS; }         // "scss"
+        if ext == 0x7373656c { return LANG_CSS; }         // "less"
+        if ext == 0x7473756a { return LANG_JUST; }        // "just"
+        if ext == 0x6e61656c { return LANG_LEAN; }        // "lean"
+        if ext == 0x6c6d7468 { return LANG_HTML; }        // "html"
+        if ext == 0x316d7370 { return LANG_POWERSHELL; }  // "psm1"
+        return LANG_NONE;
+    }
+    if elen == 5 {
+        if ext == 0x656b616d63 { return LANG_CMAKE; }     // "cmake"
+        if ext == 0x7466697773 { return LANG_SWIFT; }     // "swift"
+        if ext == 0x6f746f7270 { return LANG_PROTO; }     // "proto"
+        if ext == 0x6c706d6574 { return LANG_TEMPL; }     // "templ"
+        if ext == 0x6c6e6f736a { return LANG_JSON; }      // "jsonl"
+        return LANG_NONE;
+    }
+    if elen == 6 {
+        if ext == 0x6e6f736a646e { return LANG_JSON; }    // "ndjson"
+        return LANG_NONE;
+    }
+    if elen == 7 {
+        if ext == 0x7373616c636262 { return LANG_BITBAKE; } // "bbclass"
+        return LANG_NONE;
+    }
+    if elen == 8 {
+        if ext == 0x6e776f646b72616d { return LANG_MARKDOWN; } // "markdown"
+        return LANG_NONE;
+    }
+    LANG_NONE
+}
+
+// ---- Low-level zero-copy & SIMD helpers --------------------------------------------------------
+
+fn openat_fast(dir_fd: u64, name: &[u8], cbuf: &mut []u8) -> u64 {
+    if host::target() == 0 {
+        n := name.len();
+        if n == 0 { return 18446744073709551615; }
+        cbuf.clear();
+        cbuf.append(name);
+        cbuf.push(0u8);
+        // SYS_openat = 257 on Linux x86-64; O_RDONLY = 0
+        return unsafe { host::raw_syscall6(257, dir_fd, cbuf[..].data_addr(), 0, 0, 0, 0) };
+    }
+    host::openat(dir_fd, name, 0)
+}
+
+fn openat_cstr_fast(dir_fd: u64, cstr_addr: u64, rel: &[u8]) -> u64 {
+    if host::target() == 0 {
+        return unsafe { host::raw_syscall6(257, dir_fd, cstr_addr, 0, 0, 0, 0) };
+    }
+    host::openat(dir_fd, rel, 0)
+}
+
+fn close_fast(fd: u64) {
+    if host::target() == 0 {
+        _ := unsafe { host::raw_syscall6(3, fd, 0, 0, 0, 0, 0) };
+        return;
+    }
+    _ := host::close(fd);
+}
+
+fn alloc_anon(sz: u64) -> u64 {
+    if host::target() == 0 {
+        addr := unsafe { host::raw_syscall6(9, 0, sz, 3, 34, AT_FDCWD_U64, 0) };
+        if addr != 0 && addr <= 18446744073709547520 {
+            return addr;
+        }
+    }
+    0
+}
+
+fn free_anon(addr: u64, sz: u64) {
+    if addr != 0 {
+        _ := unsafe { host::munmap(addr, sz) };
+    }
+}
+
+struct SlabMut {
+    addr: u64
+}
+
+impl SlabMut {
+    fn as_mut_slice<a>(&a mut self, len: u64) -> &a mut [u8] {
+        unsafe { from_exposed<u8>(self.addr).as_mut_slice(len) }
+    }
+}
+
+fn slab_view(addr: u64, len: u64) -> &static [u8] {
+    unsafe { from_exposed<u8>(addr).as_slice(len) }
+}
+
+fn block32_ref(base: u64, off: u64) -> &static [32]u8 {
+    unsafe { from_exposed<[32]u8>(base.wrap_add(off)).as_ref() }
+}
+
+fn load32_raw(base: u64, off: u64) -> u8x32 {
+    u8x32::load(block32_ref(base, off), 0)
+}
+
+fn byte_at_raw(base: u64, off: u64) -> u8 {
+    unsafe { from_exposed<u8>(base.wrap_add(off)).read() }
+}
+
+fn find_nl_fwd(base: u64, n: u64, from: u64) -> u64 {
+    vnl := u8x32::splat(10u8);
+    mut i := from;
+    while i.wrap_add(32) <= n {
+        m := load32_raw(base, i).eq(vnl).bitmask();
+        if m != 0 { return i.wrap_add(m.trailing_zeros().u64()); }
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        if byte_at_raw(base, i) == 10 { return i; }
+        i = i.wrap_add(1);
+    }
+    n
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+// ---- Streaming AVX2 Line Classifier State Machine ----------------------------------------------
+
+$copy struct Scanner {
+    syn: u8,
+    in_line_comment: bool,
+    block_depth: u64,
+    in_str: u8,       // 0=none, 34='"', 39='\'', 134='"""', 139="'''"
+    escaped: bool,
+    pending: u8,      // language-specific partial token across chunk boundary
+    line_has_code: bool,
+    line_has_comment: bool,
+    any_bytes: bool,
+    ended_with_nl: bool,
+    code: u64,
+    comments: u64,
+    blanks: u64
+}
+
+fn scanner_new(syn: u8) -> Scanner {
+    Scanner {
+        syn,
+        in_line_comment: false,
+        block_depth: 0,
+        in_str: 0,
+        escaped: false,
+        pending: 0,
+        line_has_code: false,
+        line_has_comment: false,
+        any_bytes: false,
+        ended_with_nl: true,
+        code: 0,
+        comments: 0,
+        blanks: 0
+    }
+}
+
+fn commit_line(st: &mut Scanner) {
+    if st.line_has_code {
+        st.code = st.code.wrap_add(1);
+    } else if st.line_has_comment {
+        st.comments = st.comments.wrap_add(1);
+    } else {
+        st.blanks = st.blanks.wrap_add(1);
+    }
+    st.line_has_code = false;
+    st.line_has_comment = false;
+}
+
+// Pure 64B-unrolled AVX2 bit-level blank vs non-blank scanner (JSON, Markdown, Plain Text).
+fn feed_no_comments(st: &mut Scanner, base: u64, n: u64, as_prose: bool) {
+    vnl := u8x32::splat(10u8);
+    vsp := u8x32::splat(32u8);
+    vtab := u8x32::splat(9u8);
+    vcr := u8x32::splat(13u8);
+    mut has := if as_prose { st.line_has_comment } else { st.line_has_code };
+    mut nonblank: u64 = 0;
+    mut blanks: u64 = 0;
+    mut i: u64 = 0;
+
+    // 64B-unrolled AVX2 loop: combine two 32B masks into u64 for 1-popcnt/64B fast path.
+    while i.wrap_add(64) <= n {
+        v0 := load32_raw(base, i);
+        v1 := load32_raw(base, i.wrap_add(32));
+        nl0 := v0.eq(vnl).bitmask();
+        nl1 := v1.eq(vnl).bitmask();
+        nl64 := nl0 | (nl1 << 32);
+        if nl64 == 0 {
+            if !has {
+                ws0 := (v0.eq(vsp) | v0.eq(vtab) | v0.eq(vcr)).bitmask();
+                ws1 := (v1.eq(vsp) | v1.eq(vtab) | v1.eq(vcr)).bitmask();
+                if (ws0 & ws1) != 0xFFFFFFFF { has = true; }
+            }
+        } else {
+            ws0 := (v0.eq(vsp) | v0.eq(vtab) | v0.eq(vcr) | v0.eq(vnl)).bitmask();
+            ws1 := (v1.eq(vsp) | v1.eq(vtab) | v1.eq(vcr) | v1.eq(vnl)).bitmask();
+            nws64 := (ws0 | (ws1 << 32)) ^ 0xFFFFFFFFFFFFFFFF;
+            if nws64 == 0 {
+                cnt := nl64.count_ones().u64();
+                if has {
+                    nonblank = nonblank.wrap_add(1);
+                    blanks = blanks.wrap_add(cnt.wrap_sub(1));
+                    has = false;
+                } else {
+                    blanks = blanks.wrap_add(cnt);
+                }
+            } else {
+                // Fast path: if every '\n' is immediately preceded by a non-ws byte (or bit 0 with has==true),
+                // ZERO lines in this 64B block are blank. Since (nl64 & nws64) == 0 and nl64 != 0,
+                // trailing non-ws exists after the last '\n' iff nws64 > nl64.
+                prev_ok := (nws64 << 1) | (if has { 1u64 } else { 0u64 });
+                if (nl64 & (prev_ok ^ 0xFFFFFFFFFFFFFFFF)) == 0 {
+                    nonblank = nonblank.wrap_add(nl64.count_ones().u64());
+                    has = nws64 > nl64;
+                } else {
+                    mut m := nl64;
+                    mut prev_mask: u64 = 0;
+                    while m != 0 {
+                        pos := m.trailing_zeros().u64();
+                        end_mask := (1u64 << pos).wrap_sub(1);
+                        seg_mask := end_mask ^ prev_mask;
+                        if has || ((nws64 & seg_mask) != 0) {
+                            nonblank = nonblank.wrap_add(1);
+                        } else {
+                            blanks = blanks.wrap_add(1);
+                        }
+                        has = false;
+                        prev_mask = if pos == 63 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << pos.wrap_add(1)).wrap_sub(1) };
+                        m = m & m.wrap_sub(1);
+                    }
+                    tail_mask := 0xFFFFFFFFFFFFFFFF ^ prev_mask;
+                    if (nws64 & tail_mask) != 0 { has = true; }
+                }
+            }
+        }
+        i = i.wrap_add(64);
+    }
+
+    while i.wrap_add(32) <= n {
+        v := load32_raw(base, i);
+        nl_m := v.eq(vnl).bitmask();
+        if nl_m == 0 {
+            if !has {
+                ws_m := (v.eq(vsp) | v.eq(vtab) | v.eq(vcr)).bitmask();
+                if ws_m != 0xFFFFFFFF { has = true; }
+            }
+        } else {
+            ws_m := (v.eq(vsp) | v.eq(vtab) | v.eq(vcr) | v.eq(vnl)).bitmask();
+            nws_m := ws_m ^ 0xFFFFFFFF;
+            if nws_m == 0 {
+                cnt := nl_m.count_ones().u64();
+                if has {
+                    nonblank = nonblank.wrap_add(1);
+                    blanks = blanks.wrap_add(cnt.wrap_sub(1));
+                    has = false;
+                } else {
+                    blanks = blanks.wrap_add(cnt);
+                }
+            } else {
+                prev_ok := (nws_m << 1) | (if has { 1u64 } else { 0u64 });
+                if (nl_m & (prev_ok ^ 0xFFFFFFFF)) == 0 {
+                    nonblank = nonblank.wrap_add(nl_m.count_ones().u64());
+                    has = nws_m > nl_m;
+                } else {
+                    mut m := nl_m;
+                    mut prev_mask: u64 = 0;
+                    while m != 0 {
+                        pos := m.trailing_zeros().u64();
+                        end_mask := (1u64 << pos).wrap_sub(1);
+                        seg_mask := end_mask ^ prev_mask;
+                        if has || ((nws_m & seg_mask) != 0) {
+                            nonblank = nonblank.wrap_add(1);
+                        } else {
+                            blanks = blanks.wrap_add(1);
+                        }
+                        has = false;
+                        prev_mask = (1u64 << pos.wrap_add(1)).wrap_sub(1);
+                        m = m & m.wrap_sub(1);
+                    }
+                    tail_mask := 0xFFFFFFFF ^ prev_mask;
+                    if (nws_m & tail_mask) != 0 { has = true; }
+                }
+            }
+        }
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        b := byte_at_raw(base, i);
+        if b == 10 {
+            if has { nonblank = nonblank.wrap_add(1); }
+            else { blanks = blanks.wrap_add(1); }
+            has = false;
+        } else if !is_ws(b) {
+            has = true;
+        }
+        i = i.wrap_add(1);
+    }
+    if as_prose {
+        st.comments = st.comments.wrap_add(nonblank);
+        st.line_has_comment = has;
+    } else {
+        st.code = st.code.wrap_add(nonblank);
+        st.line_has_code = has;
+    }
+    st.blanks = st.blanks.wrap_add(blanks);
+}
+
+// Helper: consume a span [0, limit) of bits from a 32B normal-code block containing NO specials.
+fn consume_normal_bits_regs(
+    nl_m_in: u64,
+    nws_m_in: u64,
+    limit: u64,
+    code: &mut u64,
+    comments: &mut u64,
+    blanks: &mut u64,
+    has_code: &mut bool,
+    has_comment: &mut bool
+) {
+    lim_mask := if limit >= 32 { 0xFFFFFFFF } else { (1u64 << limit).wrap_sub(1) };
+    nl_m := nl_m_in & lim_mask;
+    nws_m := nws_m_in & lim_mask;
+    if nl_m == 0 {
+        if nws_m != 0 { has_code.* = true; }
+        return;
+    }
+    if nws_m == 0 && !has_code.* && !has_comment.* {
+        blanks.* = blanks.*.wrap_add(nl_m.count_ones().u64());
+        return;
+    }
+    prev_ok := (nws_m << 1) | (if has_code.* { 1u64 } else { 0u64 });
+    if (nl_m & (prev_ok ^ 0xFFFFFFFF)) == 0 {
+        code.* = code.*.wrap_add(nl_m.count_ones().u64());
+        has_code.* = nws_m > nl_m;
+        has_comment.* = false;
+        return;
+    }
+    mut m := nl_m;
+    mut prev_mask: u64 = 0;
+    while m != 0 {
+        pos := m.trailing_zeros().u64();
+        end_mask := (1u64 << pos).wrap_sub(1);
+        seg_mask := end_mask ^ prev_mask;
+        if has_code.* || ((nws_m & seg_mask) != 0) {
+            code.* = code.*.wrap_add(1);
+        } else if has_comment.* {
+            comments.* = comments.*.wrap_add(1);
+        } else {
+            blanks.* = blanks.*.wrap_add(1);
+        }
+        has_code.* = false;
+        has_comment.* = false;
+        prev_mask = (1u64 << pos.wrap_add(1)).wrap_sub(1);
+        m = m & m.wrap_sub(1);
+    }
+    tail_mask := lim_mask ^ prev_mask;
+    if (nws_m & tail_mask) != 0 { has_code.* = true; }
+}
+
+// Helper: consume a span [0, limit) of bits inside a block comment (no `*` or nested `/` in span).
+fn consume_block_bits_regs(
+    nl_m_in: u64,
+    nws_m_in: u64,
+    limit: u64,
+    code: &mut u64,
+    comments: &mut u64,
+    blanks: &mut u64,
+    has_code: &mut bool,
+    has_comment: &mut bool
+) {
+    lim_mask := if limit >= 32 { 0xFFFFFFFF } else { (1u64 << limit).wrap_sub(1) };
+    nl_m := nl_m_in & lim_mask;
+    nws_m := nws_m_in & lim_mask;
+    if nl_m == 0 {
+        if nws_m != 0 { has_comment.* = true; }
+        return;
+    }
+    if !has_code.* {
+        prev_ok := (nws_m << 1) | (if has_comment.* { 1u64 } else { 0u64 });
+        if (nl_m & (prev_ok ^ 0xFFFFFFFF)) == 0 {
+            comments.* = comments.*.wrap_add(nl_m.count_ones().u64());
+            has_comment.* = nws_m > nl_m;
+            return;
+        }
+    }
+    mut m := nl_m;
+    mut prev_mask: u64 = 0;
+    while m != 0 {
+        pos := m.trailing_zeros().u64();
+        end_mask := (1u64 << pos).wrap_sub(1);
+        seg_mask := end_mask ^ prev_mask;
+        if has_code.* {
+            code.* = code.*.wrap_add(1);
+        } else if has_comment.* || ((nws_m & seg_mask) != 0) {
+            comments.* = comments.*.wrap_add(1);
+        } else {
+            blanks.* = blanks.*.wrap_add(1);
+        }
+        has_code.* = false;
+        has_comment.* = false;
+        prev_mask = (1u64 << pos.wrap_add(1)).wrap_sub(1);
+        m = m & m.wrap_sub(1);
+    }
+    tail_mask := lim_mask ^ prev_mask;
+    if (nws_m & tail_mask) != 0 { has_comment.* = true; }
+}
+
+// Register-resident AVX2 fast-skip C-like scanner (`SYN_C`, `SYN_C_NEST`, `SYN_C_SQ`, `SYN_SLASH_ONLY`).
+fn feed_c_like(st: &mut Scanner, base: u64, n: u64, allow_block: bool, allow_nested: bool, sq_is_str: bool) {
+    vnl := u8x32::splat(10u8);
+    vsp := u8x32::splat(32u8);
+    vtab := u8x32::splat(9u8);
+    vcr := u8x32::splat(13u8);
+    vsl := u8x32::splat(47u8);   // '/'
+    vst := u8x32::splat(42u8);   // '*'
+    vdq := u8x32::splat(34u8);   // '"'
+    vsq := u8x32::splat(39u8);   // '\''
+    vbs := u8x32::splat(92u8);   // '\\'
+
+    mut in_line_comment := st.in_line_comment;
+    mut block_depth := st.block_depth;
+    mut in_str := st.in_str;
+    mut escaped := st.escaped;
+    mut pending := st.pending;
+    mut has_code := st.line_has_code;
+    mut has_comment := st.line_has_comment;
+    mut code := st.code;
+    mut comments := st.comments;
+    mut blanks := st.blanks;
+
+    mut i: u64 = 0;
+
+    // Resolve any pending cross-chunk 2-byte token prefix
+    if pending != 0 && n > 0 {
+        p := pending;
+        pending = 0;
+        b0 := byte_at_raw(base, 0);
+        if p == 47 {
+            if b0 == 47 {
+                in_line_comment = true;
+                has_comment = true;
+                i = 1;
+            } else if b0 == 42 && allow_block {
+                block_depth = 1;
+                has_comment = true;
+                i = 1;
+            } else {
+                has_code = true;
+            }
+        } else if p == 42 {
+            if b0 == 47 {
+                block_depth = block_depth.wrap_sub(1);
+                has_comment = true;
+                i = 1;
+            } else {
+                has_comment = true;
+            }
+        } else if p == 147 {
+            if b0 == 42 {
+                block_depth = block_depth.wrap_add(1);
+                has_comment = true;
+                i = 1;
+            } else {
+                has_comment = true;
+            }
+        }
+    }
+
+    while i < n {
+        if in_line_comment {
+            while i.wrap_add(32) <= n {
+                m := load32_raw(base, i).eq(vnl).bitmask();
+                if m != 0 {
+                    i = i.wrap_add(m.trailing_zeros().u64());
+                    break;
+                }
+                i = i.wrap_add(32);
+            }
+            while i < n && byte_at_raw(base, i) != 10 {
+                i = i.wrap_add(1);
+            }
+            if i < n {
+                if has_code { code = code.wrap_add(1); }
+                else if has_comment { comments = comments.wrap_add(1); }
+                else { blanks = blanks.wrap_add(1); }
+                has_code = false;
+                has_comment = false;
+                in_line_comment = false;
+                i = i.wrap_add(1);
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        if in_str != 0 {
+            if escaped {
+                b := byte_at_raw(base, i);
+                escaped = false;
+                if b == 10 {
+                    if has_code { code = code.wrap_add(1); }
+                    else if has_comment { comments = comments.wrap_add(1); }
+                    else { blanks = blanks.wrap_add(1); }
+                    has_code = true;
+                    has_comment = false;
+                }
+                i = i.wrap_add(1);
+                continue;
+            }
+            vq := if in_str == 34 { vdq } else { vsq };
+            while i.wrap_add(32) <= n {
+                v := load32_raw(base, i);
+                sm := (v.eq(vq) | v.eq(vbs) | v.eq(vnl)).bitmask();
+                if sm == 0 {
+                    i = i.wrap_add(32);
+                    continue;
+                }
+                i = i.wrap_add(sm.trailing_zeros().u64());
+                break;
+            }
+            if i >= n { break; }
+            b := byte_at_raw(base, i);
+            if b == 92 {
+                escaped = true;
+                i = i.wrap_add(1);
+            } else if b == in_str {
+                in_str = 0;
+                i = i.wrap_add(1);
+            } else if b == 10 {
+                if has_code { code = code.wrap_add(1); }
+                else if has_comment { comments = comments.wrap_add(1); }
+                else { blanks = blanks.wrap_add(1); }
+                has_code = true;
+                has_comment = false;
+                i = i.wrap_add(1);
+            } else {
+                i = i.wrap_add(1);
+            }
+            continue;
+        }
+
+        if block_depth > 0 {
+            while i.wrap_add(32) <= n {
+                v := load32_raw(base, i);
+                spec := if allow_nested {
+                    (v.eq(vst) | v.eq(vsl)).bitmask()
+                } else {
+                    v.eq(vst).bitmask()
+                };
+                nl_m := v.eq(vnl).bitmask();
+                if spec == 0 && nl_m == 0 && has_comment {
+                    i = i.wrap_add(32);
+                    continue;
+                }
+                ws_m := (v.eq(vsp) | v.eq(vtab) | v.eq(vcr) | v.eq(vnl)).bitmask();
+                nws_m := ws_m ^ 0xFFFFFFFF;
+                if spec == 0 {
+                    consume_block_bits_regs(nl_m, nws_m, 32, &mut code, &mut comments, &mut blanks, &mut has_code, &mut has_comment);
+                    i = i.wrap_add(32);
+                    continue;
+                }
+                hit := spec.trailing_zeros().u64();
+                if hit > 0 {
+                    consume_block_bits_regs(nl_m, nws_m, hit, &mut code, &mut comments, &mut blanks, &mut has_code, &mut has_comment);
+                    i = i.wrap_add(hit);
+                }
+                break;
+            }
+            if i >= n { break; }
+            b := byte_at_raw(base, i);
+            if b == 42 {
+                if i.wrap_add(1) < n {
+                    if byte_at_raw(base, i.wrap_add(1)) == 47 {
+                        block_depth = block_depth.wrap_sub(1);
+                        has_comment = true;
+                        i = i.wrap_add(2);
+                    } else {
+                        has_comment = true;
+                        i = i.wrap_add(1);
+                    }
+                } else {
+                    pending = 42;
+                    has_comment = true;
+                    break;
+                }
+            } else if allow_nested && b == 47 {
+                if i.wrap_add(1) < n {
+                    if byte_at_raw(base, i.wrap_add(1)) == 42 {
+                        block_depth = block_depth.wrap_add(1);
+                        has_comment = true;
+                        i = i.wrap_add(2);
+                    } else {
+                        has_comment = true;
+                        i = i.wrap_add(1);
+                    }
+                } else {
+                    pending = 147;
+                    has_comment = true;
+                    break;
+                }
+            } else if b == 10 {
+                if has_code { code = code.wrap_add(1); }
+                else if has_comment { comments = comments.wrap_add(1); }
+                else { blanks = blanks.wrap_add(1); }
+                has_code = false;
+                has_comment = false;
+                i = i.wrap_add(1);
+            } else {
+                if !is_ws(b) { has_comment = true; }
+                i = i.wrap_add(1);
+            }
+            continue;
+        }
+
+        // Normal code state: register-resident AVX2 32B fast-skip!
+        while i.wrap_add(32) <= n {
+            v := load32_raw(base, i);
+            spec := (v.eq(vsl) | v.eq(vdq) | v.eq(vsq)).bitmask();
+            nl_m := v.eq(vnl).bitmask();
+            if spec == 0 {
+                if nl_m == 0 {
+                    if !has_code {
+                        ws_m := (v.eq(vsp) | v.eq(vtab) | v.eq(vcr)).bitmask();
+                        if ws_m != 0xFFFFFFFF { has_code = true; }
+                    }
+                    i = i.wrap_add(32);
+                    continue;
+                }
+                ws_m := (v.eq(vsp) | v.eq(vtab) | v.eq(vcr) | v.eq(vnl)).bitmask();
+                nws_m := ws_m ^ 0xFFFFFFFF;
+                prev_ok := (nws_m << 1) | (if has_code { 1u64 } else { 0u64 });
+                if (nl_m & (prev_ok ^ 0xFFFFFFFF)) == 0 {
+                    code = code.wrap_add(nl_m.count_ones().u64());
+                    has_code = nws_m > nl_m;
+                    has_comment = false;
+                } else {
+                    consume_normal_bits_regs(nl_m, nws_m, 32, &mut code, &mut comments, &mut blanks, &mut has_code, &mut has_comment);
+                }
+                i = i.wrap_add(32);
+                continue;
+            }
+            hit := spec.trailing_zeros().u64();
+            if hit > 0 {
+                lim_mask := (1u64 << hit).wrap_sub(1);
+                sub_nl := nl_m & lim_mask;
+                if sub_nl == 0 {
+                    if !has_code {
+                        sb := byte_at_raw(base, i.wrap_add(hit));
+                        if sb != 34 && sb != 39 {
+                            ws_m := (v.eq(vsp) | v.eq(vtab) | v.eq(vcr)).bitmask();
+                            if ((ws_m ^ 0xFFFFFFFF) & lim_mask) != 0 { has_code = true; }
+                        }
+                    }
+                } else {
+                    ws_m := (v.eq(vsp) | v.eq(vtab) | v.eq(vcr) | v.eq(vnl)).bitmask();
+                    nws_m := ws_m ^ 0xFFFFFFFF;
+                    consume_normal_bits_regs(nl_m, nws_m, hit, &mut code, &mut comments, &mut blanks, &mut has_code, &mut has_comment);
+                }
+                i = i.wrap_add(hit);
+            }
+            break;
+        }
+        if i >= n { break; }
+        b := byte_at_raw(base, i);
+        if b == 47 {
+            if i.wrap_add(1) < n {
+                b1 := byte_at_raw(base, i.wrap_add(1));
+                if b1 == 47 {
+                    has_comment = true;
+                    i = i.wrap_add(2);
+                    // Inline line-comment skip using already-resident vnl!
+                    while i.wrap_add(32) <= n {
+                        m := load32_raw(base, i).eq(vnl).bitmask();
+                        if m != 0 {
+                            i = i.wrap_add(m.trailing_zeros().u64());
+                            break;
+                        }
+                        i = i.wrap_add(32);
+                    }
+                    while i < n && byte_at_raw(base, i) != 10 {
+                        i = i.wrap_add(1);
+                    }
+                    if i < n {
+                        if has_code { code = code.wrap_add(1); }
+                        else { comments = comments.wrap_add(1); }
+                        has_code = false;
+                        has_comment = false;
+                        i = i.wrap_add(1);
+                    } else {
+                        in_line_comment = true;
+                        break;
+                    }
+                } else if b1 == 42 && allow_block {
+                    block_depth = 1;
+                    has_comment = true;
+                    i = i.wrap_add(2);
+                } else {
+                    has_code = true;
+                    i = i.wrap_add(1);
+                }
+            } else {
+                pending = 47;
+                break;
+            }
+        } else if b == 34 {
+            has_code = true;
+            i = i.wrap_add(1);
+            // Inline fast string scan handling escapes directly without exiting normal mode!
+            mut closed := false;
+            while i.wrap_add(32) <= n {
+                v := load32_raw(base, i);
+                sm := (v.eq(vdq) | v.eq(vbs) | v.eq(vnl)).bitmask();
+                if sm == 0 {
+                    i = i.wrap_add(32);
+                    continue;
+                }
+                i = i.wrap_add(sm.trailing_zeros().u64());
+                sb := byte_at_raw(base, i);
+                if sb == 34 {
+                    i = i.wrap_add(1);
+                    closed = true;
+                    break;
+                } else if sb == 92 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) != 10 {
+                    i = i.wrap_add(2);
+                    continue;
+                }
+                break;
+            }
+            if !closed {
+                in_str = 34;
+                escaped = false;
+            }
+        } else if b == 39 {
+            has_code = true;
+            if sq_is_str {
+                in_str = 39;
+                escaped = false;
+                i = i.wrap_add(1);
+            } else {
+                // C/Rust/Grail char literal vs lifetime ('a)
+                if i.wrap_add(2) < n && byte_at_raw(base, i.wrap_add(1)) != 92 && byte_at_raw(base, i.wrap_add(1)) != 10 && byte_at_raw(base, i.wrap_add(2)) == 39 {
+                    i = i.wrap_add(3);
+                } else if i.wrap_add(3) < n && byte_at_raw(base, i.wrap_add(1)) == 92 && byte_at_raw(base, i.wrap_add(2)) != 10 && byte_at_raw(base, i.wrap_add(3)) == 39 {
+                    i = i.wrap_add(4);
+                } else {
+                    i = i.wrap_add(1);
+                }
+            }
+        } else if b == 10 {
+            if has_code { code = code.wrap_add(1); }
+            else if has_comment { comments = comments.wrap_add(1); }
+            else { blanks = blanks.wrap_add(1); }
+            has_code = false;
+            has_comment = false;
+            i = i.wrap_add(1);
+        } else {
+            if !is_ws(b) { has_code = true; }
+            i = i.wrap_add(1);
+        }
+    }
+
+    st.in_line_comment = in_line_comment;
+    st.block_depth = block_depth;
+    st.in_str = in_str;
+    st.escaped = escaped;
+    st.pending = pending;
+    st.line_has_code = has_code;
+    st.line_has_comment = has_comment;
+    st.code = code;
+    st.comments = comments;
+    st.blanks = blanks;
+}
+
+// Register-resident AVX2 fast-skip single-char line-comment scanner (`SYN_HASH`, `SYN_SEMI`, `SYN_PYTHON`).
+fn feed_single_line_com(st: &mut Scanner, base: u64, n: u64, com_byte: u8, is_python: bool) {
+    vnl := u8x32::splat(10u8);
+    vsp := u8x32::splat(32u8);
+    vtab := u8x32::splat(9u8);
+    vcr := u8x32::splat(13u8);
+    vcom := u8x32::splat(com_byte);
+    vdq := u8x32::splat(34u8);
+    vsq := u8x32::splat(39u8);
+    vbs := u8x32::splat(92u8);
+
+    mut in_line_comment := st.in_line_comment;
+    mut in_str := st.in_str;
+    mut escaped := st.escaped;
+    mut has_code := st.line_has_code;
+    mut has_comment := st.line_has_comment;
+    mut code := st.code;
+    mut comments := st.comments;
+    mut blanks := st.blanks;
+
+    mut i: u64 = 0;
+    while i < n {
+        if in_line_comment {
+            while i.wrap_add(32) <= n {
+                m := load32_raw(base, i).eq(vnl).bitmask();
+                if m != 0 {
+                    i = i.wrap_add(m.trailing_zeros().u64());
+                    break;
+                }
+                i = i.wrap_add(32);
+            }
+            while i < n && byte_at_raw(base, i) != 10 {
+                i = i.wrap_add(1);
+            }
+            if i < n {
+                if has_code { code = code.wrap_add(1); }
+                else if has_comment { comments = comments.wrap_add(1); }
+                else { blanks = blanks.wrap_add(1); }
+                has_code = false;
+                has_comment = false;
+                in_line_comment = false;
+                i = i.wrap_add(1);
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        if in_str != 0 {
+            if escaped {
+                b := byte_at_raw(base, i);
+                escaped = false;
+                if b == 10 {
+                    if has_code { code = code.wrap_add(1); }
+                    else if has_comment { comments = comments.wrap_add(1); }
+                    else { blanks = blanks.wrap_add(1); }
+                    has_code = true;
+                    has_comment = false;
+                }
+                i = i.wrap_add(1);
+                continue;
+            }
+            is_triple := in_str >= 100;
+            qbyte := if is_triple { in_str - 100 } else { in_str };
+            vq := if qbyte == 34 { vdq } else { vsq };
+            while i.wrap_add(32) <= n {
+                v := load32_raw(base, i);
+                sm := (v.eq(vq) | v.eq(vbs) | v.eq(vnl)).bitmask();
+                if sm == 0 {
+                    i = i.wrap_add(32);
+                    continue;
+                }
+                i = i.wrap_add(sm.trailing_zeros().u64());
+                break;
+            }
+            if i >= n { break; }
+            b := byte_at_raw(base, i);
+            if b == 92 {
+                escaped = true;
+                i = i.wrap_add(1);
+            } else if b == qbyte {
+                if is_triple {
+                    if i.wrap_add(2) < n && byte_at_raw(base, i.wrap_add(1)) == qbyte && byte_at_raw(base, i.wrap_add(2)) == qbyte {
+                        in_str = 0;
+                        i = i.wrap_add(3);
+                    } else {
+                        i = i.wrap_add(1);
+                    }
+                } else {
+                    in_str = 0;
+                    i = i.wrap_add(1);
+                }
+            } else if b == 10 {
+                if has_code { code = code.wrap_add(1); }
+                else if has_comment { comments = comments.wrap_add(1); }
+                else { blanks = blanks.wrap_add(1); }
+                has_comment = false;
+                if is_triple {
+                    has_code = true;
+                } else {
+                    has_code = false;
+                    in_str = 0;
+                }
+                i = i.wrap_add(1);
+            } else {
+                i = i.wrap_add(1);
+            }
+            continue;
+        }
+
+        while i.wrap_add(32) <= n {
+            v := load32_raw(base, i);
+            spec := (v.eq(vcom) | v.eq(vdq) | v.eq(vsq)).bitmask();
+            nl_m := v.eq(vnl).bitmask();
+            if spec == 0 {
+                if nl_m == 0 {
+                    if !has_code {
+                        ws_m := (v.eq(vsp) | v.eq(vtab) | v.eq(vcr)).bitmask();
+                        if ws_m != 0xFFFFFFFF { has_code = true; }
+                    }
+                    i = i.wrap_add(32);
+                    continue;
+                }
+                ws_m := (v.eq(vsp) | v.eq(vtab) | v.eq(vcr) | v.eq(vnl)).bitmask();
+                nws_m := ws_m ^ 0xFFFFFFFF;
+                prev_ok := (nws_m << 1) | (if has_code { 1u64 } else { 0u64 });
+                if (nl_m & (prev_ok ^ 0xFFFFFFFF)) == 0 {
+                    code = code.wrap_add(nl_m.count_ones().u64());
+                    has_code = nws_m > nl_m;
+                    has_comment = false;
+                } else {
+                    consume_normal_bits_regs(nl_m, nws_m, 32, &mut code, &mut comments, &mut blanks, &mut has_code, &mut has_comment);
+                }
+                i = i.wrap_add(32);
+                continue;
+            }
+            hit := spec.trailing_zeros().u64();
+            if hit > 0 {
+                ws_m := (v.eq(vsp) | v.eq(vtab) | v.eq(vcr) | v.eq(vnl)).bitmask();
+                nws_m := ws_m ^ 0xFFFFFFFF;
+                consume_normal_bits_regs(nl_m, nws_m, hit, &mut code, &mut comments, &mut blanks, &mut has_code, &mut has_comment);
+                i = i.wrap_add(hit);
+            }
+            break;
+        }
+        if i >= n { break; }
+        b := byte_at_raw(base, i);
+        if b == com_byte {
+            has_comment = true;
+            i = i.wrap_add(1);
+            while i.wrap_add(32) <= n {
+                m := load32_raw(base, i).eq(vnl).bitmask();
+                if m != 0 {
+                    i = i.wrap_add(m.trailing_zeros().u64());
+                    break;
+                }
+                i = i.wrap_add(32);
+            }
+            while i < n && byte_at_raw(base, i) != 10 {
+                i = i.wrap_add(1);
+            }
+            if i < n {
+                if has_code { code = code.wrap_add(1); }
+                else { comments = comments.wrap_add(1); }
+                has_code = false;
+                has_comment = false;
+                i = i.wrap_add(1);
+            } else {
+                in_line_comment = true;
+                break;
+            }
+        } else if b == 34 || b == 39 {
+            has_code = true;
+            escaped = false;
+            if is_python && i.wrap_add(2) < n && byte_at_raw(base, i.wrap_add(1)) == b && byte_at_raw(base, i.wrap_add(2)) == b {
+                in_str = b + 100;
+                i = i.wrap_add(3);
+            } else {
+                in_str = b;
+                i = i.wrap_add(1);
+            }
+        } else if b == 10 {
+            if has_code { code = code.wrap_add(1); }
+            else if has_comment { comments = comments.wrap_add(1); }
+            else { blanks = blanks.wrap_add(1); }
+            has_code = false;
+            has_comment = false;
+            i = i.wrap_add(1);
+        } else {
+            if !is_ws(b) { has_code = true; }
+            i = i.wrap_add(1);
+        }
+    }
+
+    st.in_line_comment = in_line_comment;
+    st.in_str = in_str;
+    st.escaped = escaped;
+    st.line_has_code = has_code;
+    st.line_has_comment = has_comment;
+    st.code = code;
+    st.comments = comments;
+    st.blanks = blanks;
+}
+
+// General streaming scanner for SQL/Lean/Lua/ASM/XML/OCaml.
+fn feed_other(st: &mut Scanner, base: u64, n: u64) {
+    syn := st.syn;
+    mut i: u64 = 0;
+    while i < n {
+        if st.in_line_comment {
+            nl := find_nl_fwd(base, n, i);
+            if nl < n {
+                commit_line(st);
+                st.in_line_comment = false;
+                i = nl.wrap_add(1);
+            } else {
+                return;
+            }
+            continue;
+        }
+
+        b := byte_at_raw(base, i);
+        if st.in_str != 0 {
+            if st.escaped {
+                st.escaped = false;
+                if b == 10 { commit_line(st); st.line_has_code = true; }
+            } else if b == 92 {
+                st.escaped = true;
+            } else if b == st.in_str {
+                st.in_str = 0;
+            } else if b == 10 {
+                commit_line(st);
+                st.line_has_code = true;
+            }
+            i = i.wrap_add(1);
+            continue;
+        }
+
+        if st.block_depth > 0 {
+            if syn == SYN_XML {
+                // End on -->
+                if b == 45 && i.wrap_add(2) < n && byte_at_raw(base, i.wrap_add(1)) == 45 && byte_at_raw(base, i.wrap_add(2)) == 62 {
+                    st.block_depth = 0;
+                    st.line_has_comment = true;
+                    i = i.wrap_add(3);
+                    continue;
+                }
+            } else if syn == SYN_OCAML {
+                if b == 42 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 41 {
+                    st.block_depth = st.block_depth.wrap_sub(1);
+                    st.line_has_comment = true;
+                    i = i.wrap_add(2);
+                    continue;
+                }
+                if b == 40 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 42 {
+                    st.block_depth = st.block_depth.wrap_add(1);
+                    st.line_has_comment = true;
+                    i = i.wrap_add(2);
+                    continue;
+                }
+            } else if syn == SYN_DASH_NEST {
+                // Lean: /- ... -/
+                if b == 45 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 47 {
+                    st.block_depth = st.block_depth.wrap_sub(1);
+                    st.line_has_comment = true;
+                    i = i.wrap_add(2);
+                    continue;
+                }
+                if b == 47 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 45 {
+                    st.block_depth = st.block_depth.wrap_add(1);
+                    st.line_has_comment = true;
+                    i = i.wrap_add(2);
+                    continue;
+                }
+            } else {
+                // C block comment /* ... */ (SQL, ASM)
+                if b == 42 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 47 {
+                    st.block_depth = 0;
+                    st.line_has_comment = true;
+                    i = i.wrap_add(2);
+                    continue;
+                }
+            }
+            if b == 10 {
+                commit_line(st);
+            } else if !is_ws(b) {
+                st.line_has_comment = true;
+            }
+            i = i.wrap_add(1);
+            continue;
+        }
+
+        // Normal mode
+        if syn == SYN_XML {
+            if b == 60 && i.wrap_add(3) < n && byte_at_raw(base, i.wrap_add(1)) == 33 && byte_at_raw(base, i.wrap_add(2)) == 45 && byte_at_raw(base, i.wrap_add(3)) == 45 {
+                st.block_depth = 1;
+                st.line_has_comment = true;
+                i = i.wrap_add(4);
+                continue;
+            }
+        } else if syn == SYN_OCAML {
+            if b == 40 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 42 {
+                st.block_depth = 1;
+                st.line_has_comment = true;
+                i = i.wrap_add(2);
+                continue;
+            }
+        } else if syn == SYN_ASM {
+            if b == 59 || b == 35 {
+                st.in_line_comment = true;
+                st.line_has_comment = true;
+                i = i.wrap_add(1);
+                continue;
+            }
+            if b == 47 && i.wrap_add(1) < n {
+                b1 := byte_at_raw(base, i.wrap_add(1));
+                if b1 == 47 { st.in_line_comment = true; st.line_has_comment = true; i = i.wrap_add(2); continue; }
+                if b1 == 42 { st.block_depth = 1; st.line_has_comment = true; i = i.wrap_add(2); continue; }
+            }
+        } else {
+            // SQL / Lean / Lua: `--` line comment
+            if b == 45 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 45 {
+                st.in_line_comment = true;
+                st.line_has_comment = true;
+                i = i.wrap_add(2);
+                continue;
+            }
+            if syn == SYN_DASH_C && b == 47 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 42 {
+                st.block_depth = 1;
+                st.line_has_comment = true;
+                i = i.wrap_add(2);
+                continue;
+            }
+            if syn == SYN_DASH_NEST && b == 47 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 45 {
+                st.block_depth = 1;
+                st.line_has_comment = true;
+                i = i.wrap_add(2);
+                continue;
+            }
+        }
+
+        if b == 34 || (b == 39 && syn != SYN_OCAML && syn != SYN_DASH_NEST) {
+            st.line_has_code = true;
+            st.in_str = b;
+            st.escaped = false;
+        } else if b == 10 {
+            commit_line(st);
+        } else if !is_ws(b) {
+            st.line_has_code = true;
+        }
+        i = i.wrap_add(1);
+    }
+}
+
+fn scanner_feed(st: &mut Scanner, buf: &[u8]) {
+    n := buf.len();
+    if n == 0 { return; }
+    base := buf.data_addr();
+    st.any_bytes = true;
+    st.ended_with_nl = byte_at_raw(base, n.wrap_sub(1)) == 10;
+    syn := st.syn;
+    if syn == SYN_DATA_CODE {
+        feed_no_comments(st, base, n, false);
+    } else if syn == SYN_DATA_PROSE {
+        feed_no_comments(st, base, n, true);
+    } else if syn == SYN_C {
+        feed_c_like(st, base, n, true, false, false);
+    } else if syn == SYN_C_NEST {
+        feed_c_like(st, base, n, true, true, false);
+    } else if syn == SYN_C_SQ {
+        feed_c_like(st, base, n, true, false, true);
+    } else if syn == SYN_SLASH_ONLY {
+        feed_c_like(st, base, n, false, false, false);
+    } else if syn == SYN_HASH {
+        feed_single_line_com(st, base, n, 35u8, false);
+    } else if syn == SYN_PYTHON {
+        feed_single_line_com(st, base, n, 35u8, true);
+    } else if syn == SYN_SEMI {
+        feed_single_line_com(st, base, n, 59u8, false);
+    } else {
+        feed_other(st, base, n);
+    }
+}
+
+fn scanner_finish(st: &mut Scanner) -> LangCounts {
+    if st.pending == 47 {
+        st.line_has_code = true;
+        st.pending = 0;
+    }
+    if st.any_bytes && !st.ended_with_nl {
+        commit_line(st);
+    }
+    LangCounts {
+        files: 1,
+        code: st.code,
+        comments: st.comments,
+        blanks: st.blanks
+    }
+}
+
+pub fn count_bytes(lang_id: u64, data: &[u8]) -> LangCounts {
+    mut sc := scanner_new(lang_syntax(lang_id));
+    scanner_feed(&mut sc, data);
+    scanner_finish(&mut sc)
+}
+
+// ---- Parallel Directory & Tracked-Index Scanner ------------------------------------------------
+
+fn read_slab_once(fd: u64, slab_addr: u64, fb_slab: &mut []u8) -> u64 {
+    if slab_addr != 0 && host::target() == 0 {
+        loop {
+            r := unsafe { host::raw_syscall6(0, fd, slab_addr, READ_SLAB_BYTES, 0, 0, 0) };
+            if r == ERR_EINTR_U64 { continue; }
+            if r > ERR_THRESHOLD { return 0; }
+            return r;
+        }
+    }
+    if slab_addr != 0 {
+        mut sm := SlabMut { addr: slab_addr };
+        return host::read_into(fd, sm.as_mut_slice(READ_SLAB_BYTES));
+    }
+    host::read_into(fd, &mut fb_slab[..])
+}
+
+fn scan_open_fd(fd: u64, lang_id: u64, slab_addr: u64, fb_slab: &mut []u8) -> LangCounts {
+    mut sc := scanner_new(lang_syntax(lang_id));
+    cap := if slab_addr != 0 { READ_SLAB_BYTES } else { fb_slab.len() };
+    loop {
+        got := read_slab_once(fd, slab_addr, fb_slab);
+        if got == 0 { break; }
+        view := if slab_addr != 0 {
+            slab_view(slab_addr, got)
+        } else {
+            &fb_slab[0..got]
+        };
+        scanner_feed(&mut sc, view);
+        if got < cap { break; }
+    }
+    scanner_finish(&mut sc)
+}
+
+fn zero_lang_vec() -> []LangCounts {
+    mut v := []LangCounts::with_capacity(LANG_COUNT);
+    for _ in 0..LANG_COUNT { v.push(zero_counts()); }
+    v
+}
+
+struct LocWorker {
+    slab_addr: u64,
+    fb_slab: []u8,
+    cbuf: []u8,
+    counts: []LangCounts,
+    files: []FileStat,
+    collect_files: bool,
+    filter_mask: u64
+}
+
+fn add_counts(dst: &mut LangCounts, src: LangCounts) {
+    dst.files = dst.files.wrap_add(src.files);
+    dst.code = dst.code.wrap_add(src.code);
+    dst.comments = dst.comments.wrap_add(src.comments);
+    dst.blanks = dst.blanks.wrap_add(src.blanks);
+}
+
+fn basename_of<a>(path: &a [u8]) -> &a [u8] {
+    mut i := path.len();
+    while i > 0 {
+        i = i.wrap_sub(1);
+        if path[i] == 47 {
+            return &path[i.wrap_add(1)..path.len()];
+        }
+    }
+    path
+}
+
+fn make_display_path(root: &[u8], rel: &[u8]) -> []u8 {
+    root_is_dot := root.len() == 0 || (root.len() == 1 && root[0] == 46);
+    if root_is_dot {
+        return rel.to_vec();
+    }
+    mut out := []u8::with_capacity(root.len().wrap_add(rel.len()).wrap_add(1));
+    out.append(root);
+    if out.len() > 0 && out[out.len().wrap_sub(1)] != 47 {
+        out.push(47u8);
+    }
+    out.append(rel);
+    out
+}
+
+$copy struct TrackedItem {
+    lang: u64,
+    off: u64,
+    len: u64
+}
+
+struct TrackedWorkerOut {
+    counts: []LangCounts,
+    files: []FileStat
+}
+
+fn scan_tracked_repo(root: &[u8], opts: Options, report: &mut Report) -> bool {
+    idx_path := match git_index::resolve_index_path(root) {
+        Some(p) => p,
+        None => return false
+    };
+    mm := match mem::Mmap::open(&idx_path[..]) {
+        Ok(m) => m,
+        Err(_) => return false
+    };
+
+    // Pack all NUL-terminated relative paths into one flat buffer: 0 per-file heap allocations!
+    mut items := []TrackedItem::with_capacity(2048);
+    mut paths_buf := []u8::with_capacity(131072);
+    fmask := opts.filter_mask;
+    _ := git_index::for_each_in_bytes(mm.as_bytes(), opts.hidden, |rel| {
+        lang := classify_name(basename_of(rel));
+        if lang >= LANG_COUNT { return; }
+        if fmask != 0 && ((fmask & (1u64 << lang)) == 0) { return; }
+        off := paths_buf.len();
+        paths_buf.append(rel);
+        paths_buf.push(0u8);
+        items.push(TrackedItem { lang, off, len: rel.len() });
+    });
+    mm.close().ignore();
+
+    n_items := items.len();
+    if n_items == 0 { return true; }
+
+    mut nw := opts.threads;
+    if nw == 0 {
+        nw = host::cpus();
+        if nw > 16 { nw = 16; }
+        need := n_items.wrap_add(255) / 256;
+        if nw > need { nw = need; }
+    }
+    if nw < 1 { nw = 1; }
+    if n_items < 32 { nw = 1; }
+    else if nw > n_items / 16 { nw = n_items / 16; }
+    if nw < 1 { nw = 1; }
+
+    root_fd := host::openat(AT_FDCWD_U64, if root.len() == 0 { b"." } else { root }, 1);
+    if root_fd > ERR_THRESHOLD { return false; }
+
+    pbase := paths_buf[..].data_addr();
+    paths_slice := &paths_buf[..];
+
+    if nw == 1 {
+        slab := alloc_anon(READ_SLAB_BYTES);
+        mut fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+        for i in 0..n_items {
+            it := items[i];
+            rel := &paths_slice[it.off..it.off.wrap_add(it.len)];
+            fd := openat_cstr_fast(root_fd, pbase.wrap_add(it.off), rel);
+            if fd > ERR_THRESHOLD { continue; }
+            c := scan_open_fd(fd, it.lang, slab, &mut fb);
+            close_fast(fd);
+            add_counts(&mut report.langs[it.lang], c);
+            add_counts(&mut report.total, c);
+            if opts.collect_files {
+                report.files.push(FileStat {
+                    lang: it.lang,
+                    path: make_display_path(root, rel),
+                    code: c.code,
+                    comments: c.comments,
+                    blanks: c.blanks
+                });
+            }
+        }
+        free_anon(slab, READ_SLAB_BYTES);
+        close_fast(root_fd);
+        return true;
+    }
+
+    mut scfg := sched::defaults();
+    scfg.workers = nw;
+    scfg.idle_spin_us = 200;
+    _ := sched::start(scfg);
+
+    items_ref := &items[..];
+    next_idx := Atomic::new(0u64);
+    outs := pool::run(nw, |_: u64| -> TrackedWorkerOut {
+        slab := alloc_anon(READ_SLAB_BYTES);
+        mut fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+        mut counts := zero_lang_vec();
+        mut files := []FileStat();
+        loop {
+            start := match next_idx.fetch_add(16) {
+                Some(v) => v,
+                None => break
+            };
+            if start >= n_items { break; }
+            mut end := start.wrap_add(16);
+            if end > n_items { end = n_items; }
+            for idx in start..end {
+                it := items_ref[idx];
+                rel := &paths_slice[it.off..it.off.wrap_add(it.len)];
+                fd := openat_cstr_fast(root_fd, pbase.wrap_add(it.off), rel);
+                if fd > ERR_THRESHOLD { continue; }
+                c := scan_open_fd(fd, it.lang, slab, &mut fb);
+                close_fast(fd);
+                add_counts(&mut counts[it.lang], c);
+                if opts.collect_files {
+                    files.push(FileStat {
+                        lang: it.lang,
+                        path: make_display_path(root, rel),
+                        code: c.code,
+                        comments: c.comments,
+                        blanks: c.blanks
+                    });
+                }
+            }
+        }
+        free_anon(slab, READ_SLAB_BYTES);
+        TrackedWorkerOut { counts, files }
+    });
+    close_fast(root_fd);
+
+    for wi in 0..outs.len() {
+        w := &outs[wi];
+        for li in 0..LANG_COUNT {
+            if w.counts[li].files > 0 {
+                wc := LangCounts {
+                    files: w.counts[li].files,
+                    code: w.counts[li].code,
+                    comments: w.counts[li].comments,
+                    blanks: w.counts[li].blanks
+                };
+                add_counts(&mut report.langs[li], wc);
+                add_counts(&mut report.total, wc);
+            }
+        }
+        if opts.collect_files {
+            for fi in 0..w.files.len() {
+                f := &w.files[fi];
+                report.files.push(FileStat {
+                    lang: f.lang,
+                    path: f.path.to_vec(),
+                    code: f.code,
+                    comments: f.comments,
+                    blanks: f.blanks
+                });
+            }
+        }
+    }
+    true
+}
+
+fn scan_dir_path(root: &[u8], opts: Options, report: &mut Report) {
+    if opts.tracked {
+        if scan_tracked_repo(root, opts, report) {
+            return;
+        }
+    }
+
+    mut nw := opts.threads;
+    if nw == 0 {
+        nw = host::cpus();
+        if nw > 12 { nw = 12; }
+    }
+    if nw < 1 { nw = 1; }
+
+    if nw > 1 {
+        mut scfg := sched::defaults();
+        scfg.workers = nw;
+        scfg.idle_spin_us = 200;
+        _ := sched::start(scfg);
+    }
+
+    mut wopts := dirwalk::default_options();
+    wopts.hidden = opts.hidden;
+    wopts.respect_ignore = opts.respect_ignore;
+    wopts.threads = nw;
+    wopts.inline_budget = 1;
+    wopts.file_chunk_size = 16;
+
+    collect := opts.collect_files;
+    fmask := opts.filter_mask;
+
+    mk := |_: u64| -> LocWorker {
+        slab := alloc_anon(READ_SLAB_BYTES);
+        fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+        LocWorker {
+            slab_addr: slab,
+            fb_slab: fb,
+            cbuf: []u8::with_capacity(256),
+            counts: zero_lang_vec(),
+            files: []FileStat(),
+            collect_files: collect,
+            filter_mask: fmask
+        }
+    };
+
+    on_e := |w: &mut LocWorker, ent: dirwalk::Entry| -> bool {
+        if ent.is_dir || ent.is_symlink { return true; }
+        lang := classify_name(ent.name);
+        if lang >= LANG_COUNT { return true; }
+        if w.filter_mask != 0 && ((w.filter_mask & (1u64 << lang)) == 0) { return true; }
+
+        fd := openat_fast(ent.dir_fd, ent.name, &mut w.cbuf);
+        if fd > ERR_THRESHOLD { return true; }
+        c := scan_open_fd(fd, lang, w.slab_addr, &mut w.fb_slab);
+        close_fast(fd);
+        add_counts(&mut w.counts[lang], c);
+        if w.collect_files {
+            w.files.push(FileStat {
+                lang,
+                path: make_display_path(root, ent.rel_path),
+                code: c.code,
+                comments: c.comments,
+                blanks: c.blanks
+            });
+        }
+        true
+    };
+
+    fin := |_: u64, w: LocWorker| {
+        for li in 0..LANG_COUNT {
+            if w.counts[li].files > 0 {
+                wc := LangCounts {
+                    files: w.counts[li].files,
+                    code: w.counts[li].code,
+                    comments: w.counts[li].comments,
+                    blanks: w.counts[li].blanks
+                };
+                add_counts(&mut report.langs[li], wc);
+                add_counts(&mut report.total, wc);
+            }
+        }
+        if collect {
+            for fi in 0..w.files.len() {
+                f := &w.files[fi];
+                report.files.push(FileStat {
+                    lang: f.lang,
+                    path: f.path.to_vec(),
+                    code: f.code,
+                    comments: f.comments,
+                    blanks: f.blanks
+                });
+            }
+        }
+        free_anon(w.slab_addr, READ_SLAB_BYTES);
+    };
+
+    dirwalk::walk_parallel(root, wopts, mk, on_e, fin);
+}
+
+pub fn scan_paths(paths: &[[]u8], opts: Options) -> Report {
+    mut langs := []LangCounts::with_capacity(LANG_COUNT);
+    for _ in 0..LANG_COUNT {
+        langs.push(zero_counts());
+    }
+    mut report := Report {
+        langs,
+        files: []FileStat(),
+        total: zero_counts()
+    };
+
+    for pi in 0..paths.len() {
+        p := &paths[pi][..];
+        if Ok(st) := fs::fstatat_info(AT_FDCWD_U64, p, true) {
+            match st.kind {
+                .File => {
+                    lang := classify_name(basename_of(p));
+                    if lang < LANG_COUNT && (opts.filter_mask == 0 || ((opts.filter_mask & (1u64 << lang)) != 0)) {
+                        fd := host::openat(AT_FDCWD_U64, p, 0);
+                        if fd <= 18446744073709547520 {
+                            slab := alloc_anon(READ_SLAB_BYTES);
+                            mut fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+                            c := scan_open_fd(fd, lang, slab, &mut fb);
+                            _ := host::close(fd);
+                            free_anon(slab, READ_SLAB_BYTES);
+                            add_counts(&mut report.langs[lang], c);
+                            add_counts(&mut report.total, c);
+                            if opts.collect_files {
+                                report.files.push(FileStat {
+                                    lang,
+                                    path: p.to_vec(),
+                                    code: c.code,
+                                    comments: c.comments,
+                                    blanks: c.blanks
+                                });
+                            }
+                        }
+                    }
+                },
+                .Dir => {
+                    scan_dir_path(p, opts, &mut report);
+                },
+                _ => {}
+            }
+        }
+    }
+
+    report
+}
