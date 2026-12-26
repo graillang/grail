@@ -3,6 +3,7 @@
 // follow source paths in the dump or count two views of a check twice.
 import assert from 'node:assert/strict';
 import { origins } from './audit-mir-inputs.mjs';
+import { auditDivisors } from './audit-mir-divisors.mjs';
 import { verifyFlow } from './audit-mir-flow.mjs';
 import { readFileSync } from 'node:fs';
 
@@ -225,7 +226,7 @@ function instruction({ id, loc, kind, op, ty, a, b }) {
   if (kind === '105') return `zero.check %${a}${site}`;
   return `%${id}: ${widths.get(ty)} = overflow.check %${a}, %${b}${site} op ${names.get(op)}`;
 }
-function surviving(mir, checks, indexed, matched) {
+function surviving(mir, checks, indexed, matched, divisors, required) {
   assert.ok(checks.size > 0, 'empty shadow guard inventory');
   const expected = new Map(), bodies = new Set();
   for (const [k, g] of checks) {
@@ -233,7 +234,7 @@ function surviving(mir, checks, indexed, matched) {
     const line = `${g.fn}  ${instruction(g)}`;
     expected.set(line, (expected.get(line) ?? 0) + 1);
   }
-  let fn, present = 0, start;
+  let fn, present = 0, start, division;
   const lines = mir.split('\n');
   for (const [pos, line] of lines.entries()) {
     if (line.startsWith('fn @')) {
@@ -242,8 +243,10 @@ function surviving(mir, checks, indexed, matched) {
       fn = head[1];
       bodies.add(fn);
       start = pos;
+      division = false;
     } else if (line === '}') {
       assert.ok(fn, 'unexpected end of function');
+      if (division) auditDivisors(fn, lines.slice(start, pos), divisors, required);
       if (matched.has(fn)) {
         verifyFlow(fn, lines.slice(start, pos), matched.get(fn), (id, divisor) => {
           const { loc, a } = checks.get(key(fn, id));
@@ -257,6 +260,9 @@ function surviving(mir, checks, indexed, matched) {
       assert.ok(fn && expected.get(k) > 0, `no matching shadow guard: ${k}`);
       expected.set(k, expected.get(k) - 1);
       present++;
+    } else if (/ = (?:div|rem)\b/.test(line)) {
+      assert.ok(fn, `division outside function: ${line}`);
+      division = true;
     }
   }
   assert.ok(!fn && present > 0, 'unterminated function or no surviving checks');
@@ -265,7 +271,7 @@ function surviving(mir, checks, indexed, matched) {
   return { present, shadowOnly: checks.size - present };
 }
 
-export function inventory(mir, shadow, typed, source, { requireTyped = false, sources, templates } = {}) {
+export function inventory(mir, shadow, typed, source, { requireTyped = false, requireDivisors = false, sources, templates } = {}) {
   const results = () => ({ checked: 0, proved: 0, rejected: 0, skipped: 0 });
   const decisionsByStatus = () => ({ checked: 0, gap: 0, fallback: 0 });
   const all = results(), withTyped = results(), withSource = results();
@@ -282,7 +288,10 @@ export function inventory(mir, shadow, typed, source, { requireTyped = false, so
   }
   const report = { declarations, bindings, inputs, all, withTyped, withSource,
     withoutTyped: checks.size - indexed.size, withoutSource: checks.size - used.size };
-  if (requireTyped) report.surviving = surviving(mir, checks, indexed, matched);
+  if (requireTyped || requireDivisors) {
+    report.divisors = { guarded: 0, constant: 0, unresolved: [] };
+    report.surviving = surviving(mir, checks, indexed, matched, report.divisors, requireDivisors);
+  }
   if (sources || templates) report.origins = origins(sources, records, matched, templates);
   return report;
 }
@@ -291,6 +300,8 @@ if (import.meta.main) {
   const args = process.argv.slice(2);
   const requireTyped = args[0] === '--require-typed';
   if (requireTyped) args.shift();
+  const requireDivisors = args[0] === '--require-divisors';
+  if (requireDivisors) args.shift();
   const templates = new Map();
   while (args[0] === '--template') {
     const [, label, dump] = args.splice(0, 3);
@@ -299,11 +310,11 @@ if (import.meta.main) {
   }
   const [file, ...extra] = args;
   if (!file || file.startsWith('--') || (extra.length && (extra[0] !== '--sources' || extra.length < 2))) {
-    throw Error('usage: bun tools/audit-mir-guards.mjs [--require-typed] [--template FILE.iface DUMP]... OUTPUT.mir [--sources INPUT.grl ...]');
+    throw Error('usage: bun tools/audit-mir-guards.mjs [--require-typed] [--require-divisors] [--template FILE.iface DUMP]... OUTPUT.mir [--sources INPUT.grl ...]');
   }
   const sources = extra.length ? new Map(extra.slice(1).map(path => [path, readFileSync(path)])) : null;
   const read = suffix => readFileSync(file + suffix, 'utf8');
   const report = inventory(read(''), read('.shadow'), read('.typed'), read('.shadow.source'),
-    { requireTyped, sources, templates: templates.size ? templates : null });
+    { requireTyped, requireDivisors, sources, templates: templates.size ? templates : null });
   console.log(JSON.stringify(report, null, 2));
 }

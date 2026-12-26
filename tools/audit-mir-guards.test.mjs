@@ -324,3 +324,78 @@ test('an ambiguous impl cannot be selected by the operator being checked', () =>
   const plain = `word f_4_unit_value$0123456789abcdef ${virtual('unit::value')} 1 32 43 2 3 0 gap\n`;
   expect(fromDump(both, plain).templates.gap).toBe(1);
 });
+
+
+// No matched-plan evidence for these. An earlier check of %2 on one
+// incoming path is not a guard of %2 on every visit to the join.
+const split = repeated.replace('  zero.check', `  %3: bool = icmp %1, %2
+  condbr %3, bb1, bb2
+bb1:
+  zero.check`).replace('  %18:', `  br bb3
+bb2:
+  zero.check %2 ; site 2 loc 2
+  br bb3
+bb3:
+  %18:`);
+const divisors = (text, requireDivisors = true) => inventory(text, repeatNotes, repeatInputs,
+  'grail source 1\n', { requireTyped: true, requireDivisors }).divisors;
+
+test('guard the actual integer divisor on every path, not just one incoming edge', () => {
+  expect(divisors(split)).toEqual({ guarded: 2, constant: 0, unresolved: [] });
+  const missing = split.replace('  zero.check %2 ; site 2 loc 2\n', '');
+  expect(divisors(missing, false).unresolved).toEqual([
+    { fn: 'repeat', block: 'bb3', result: '%18', divisor: '%2' },
+    { fn: 'repeat', block: 'bb3', result: '%36', divisor: '%2' },
+  ]);
+  expect(() => divisors(missing)).toThrow(/repeat.*%18.*%2/);
+  for (const bad of [split.replace('div %1, %2', 'div %2, %1'),
+    split.replace('rem %18, %2', 'rem %18, %1'), split.replace('bb1, bb2', 'bb1, bb3'),
+    split.replace('bb1, bb2', 'bb1, bb4'), split.replace('bb2:', 'bb1:'),
+    split.replace('condbr %3, bb1, bb2', 'switch %3, default bb1'),
+    split.replace('  %2: u64', '  %2: u32'), split.replace('  %18:', '  %2: u64 = const.int 9\n  %18:'),
+    split.replace('  %2: u64 = param #1\n', ''), split.replace('  %18:', '  %2: u64 = const.int 0\n  %18:')]) {
+    expect(() => divisors(bad)).toThrow();
+  }
+});
+
+test('backedges must not carry a guard through a new visit to a PHI definition', () => {
+  const loop = repeated.replace('  %2: u64 = param #1', `  %3: u64 = param #1
+  br bb1
+bb1:
+  %2: u64 = phi [bb0: %3], [bb2: %36]`).replace('  ret %36', `  %4: bool = icmp %36, %1
+  condbr %4, bb2, bb3
+bb2:
+  br bb1
+bb3:
+  ret %36`);
+  expect(divisors(loop).guarded).toBe(2);
+  const stale = loop.replace('  zero.check %2 ; site 1 loc 1\n', '')
+    .replace('bb2:\n', 'bb2:\n  zero.check %2 ; site 1 loc 1\n');
+  expect(() => divisors(stale)).toThrow();
+  expect(() => divisors(loop.replace(', [bb2: %36]', ''))).toThrow();
+  expect(() => divisors(loop.replace('bb2: %36', 'bb0: %36'))).toThrow();
+  expect(() => divisors(loop.replace('bb2: %36', 'bb2: %99'))).toThrow();
+});
+
+test('evaluate integer constants at the divisor width and require the definition on all paths', () => {
+  const literal = repeated.replace('param #1', 'const.int 256')
+    .replace('  zero.check %2 ; site 1 loc 1\n', '');
+  // Retain a different function's check so presence of at least one check isn't the reason for refusal.
+  const run = text => inventory(text.replace('; file', `fn @spare(x: u64) -> u64 {
+bb0:
+  %1: u64 = param #0
+  zero.check %1 ; site 3 loc 3
+  ret %1
+}
+; file`), repeatNotes + 'check spare 10 3 3 105 0 0 1 0 0 0 checked\n',
+    repeatInputs + 'word spare 612067726c 5 6 47 1 2 10 checked\n', 'grail source 1\n',
+    { requireDivisors: true }).divisors;
+  expect(run(literal).constant).toBe(2);
+  expect(() => run(literal.replaceAll('u64', 'u8'))).toThrow();
+  expect(run(literal.replaceAll('u64', 'i8').replace('int 256', 'int 18446744073709551615')).constant).toBe(2);
+  const bypass = literal.replace('  %2: u64', `  %3: bool = icmp %1, %1
+  condbr %3, bb1, bb2
+bb1:
+  %2: u64`).replace('  %18:', '  br bb2\nbb2:\n  %18:');
+  expect(() => run(bypass)).toThrow();
+});

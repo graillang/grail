@@ -1116,3 +1116,39 @@ and 16 fallback positions match template bytes. Four `thread` fallback
 rows for `drop` remain unmapped: `Thread` and `ScopedThread` both implement
 `Drop`. This does not change `origins.verified` or the two matched source
 plans. It is not a proof of safety or of complete source coverage.
+
+## Final integer divisors
+
+`--require-typed` inventories **uses** of integer `div` and `rem`, even
+outside the small source grammar and in functions with no zero guards.
+`--require-divisors` additionally rejects the first unresolved use. Neither
+option relies on a solver result. The ordinary report stays unchanged.
+
+Rebuild reachable predecessors from final terminators. Check both operand
+types and availability at the use. For a PHI divisor require exactly one
+input per predecessor, available on that edge. Accept a nonzero constant
+at the actual width or a `zero.check` of that SSA value on every incoming
+path **after** its definition. A check before a fresh PHI definition is
+not evidence for the next iteration. Refuse an incomplete graph, including
+`switch` (the dump omits the non-default targets). This is not a full MIR
+verifier and does not check signed `MIN / -1` or the computations producing
+the operands.
+
+| `066ab3ae9` final unit | Checked on all paths | Nonzero constant | Unresolved |
+|---|---:|---:|---:|
+| Borg | 72 | 177 | 13 |
+| Mothership | 1,019 | 690 | 48 |
+| Abundance main only | 17 | 63 | 1 |
+
+These are 2,100 final uses, **not** a partition of the 83 missing zero
+checks. One check can protect several uses, and some divisions never
+had a shadow check. An unresolved row gives function, block, result and
+divisor. It is neither evidence of safety nor evidence of a fault.
+
+`68daf5099` failed three new reader tests. Now 17/17, 144 assertions.
+On each of four dump paths 13 of the 14 standalone fixtures pass
+`--require-divisors`; `shadow.grl` is refused at `branch`, where the
+front end discharges the condition but the dump omits the `icmp`
+predicate. All linked guard fixtures also include `u64.checked_div`
+from `lib/scalar.grl`, with the same limitation. The 28 t16 guard cases
+pin the exact unresolved sites; strict 83/83 and 2,315/2,315 overall.
