@@ -879,10 +879,13 @@ pub fn emit_simd_f64(b: &mut MirBridge, op: &[u8], lanes: u64, dst: u64, lhs: u6
         return;
     }
     mut code := 0;
+    mut fcc := 0;
     if bytes_eq(op, "add") { code = mir::OP_FADD; }
     else if bytes_eq(op, "sub") { code = mir::OP_FSUB; }
     else if bytes_eq(op, "mul") { code = mir::OP_FMUL; }
     else if bytes_eq(op, "div") { code = mir::OP_FDIV; }
+    else if bytes_eq(op, "min") { code = mir::OP_SELECT; fcc = mir::FCC_OGT; }
+    else if bytes_eq(op, "max") { code = mir::OP_SELECT; fcc = mir::FCC_OLT; }
     else {
         mark_unsupported(&mut b, op);
         return;
@@ -897,7 +900,18 @@ pub fn emit_simd_f64(b: &mut MirBridge, op: &[u8], lanes: u64, dst: u64, lhs: u6
         dp := f64_lane_ptr(&mut b, dv, i, loc_id);
         x := mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, ty, ap, loc_id);
         y := mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, ty, bp, loc_id);
-        z := mir::emit(&mut b.mod_mir.funcs[fid], bb, code, ty, x, y, 0, 0, 0, loc_id);
+        mut z := 0;
+        if code == mir::OP_SELECT {
+            // Unlike LLVM minnum/maxnum, ties (including opposite zeros) must keep x.
+            // Pick y only if x is NaN or y strictly wins the ordered comparison.
+            t_bool := b.mod_mir.types.t_bool;
+            x_nan := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_FCMP, t_bool, x, x, 0, mir::FCC_UNO, 0, loc_id);
+            wins := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_FCMP, t_bool, x, y, 0, fcc, 0, loc_id);
+            take_y := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_OR, t_bool, x_nan, wins, 0, 0, 0, loc_id);
+            z = mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_SELECT, ty, take_y, y, x, 0, 0, loc_id);
+        } else {
+            z = mir::emit(&mut b.mod_mir.funcs[fid], bb, code, ty, x, y, 0, 0, 0, loc_id);
+        }
         _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, dp, z, loc_id);
     }
 }

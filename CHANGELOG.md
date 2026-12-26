@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR f64x2/f64x4 min/max:** preserve NaN handling and the left operand’s signed zero on ties. The strict SIMD suite checks ordered results, both lane counts, 12 traps per backend and independent unsupported-operation controls.
 - **Abundance baseline:** paired all 627 modules and recovered all timed-out compiler reports. 54,865/79,850 checks in lowered functions (68.71%); the complete denominator still misses the threshold.
 - **Differential testing:** verify warm cache hits, per-module cold misses, interface artifacts and the primary diagnostic location rather than relying on successful process exits.
 - **Wave 1 rerun:** 7,613/11,201 remaining checks in lowered Borg daemon bodies and 28,158/32,136 in Mothership at `29a06a561`. The 95% per-app entry test remains open.
