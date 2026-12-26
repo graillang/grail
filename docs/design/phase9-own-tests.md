@@ -82,3 +82,21 @@ entries: eight stripes of 362 and four of 361, counting skips.
 
 These are not a two-backend result for a single pin. Neither baseline
 substitutes for the release gate.
+
+## Checked atomic replay
+
+`c7eb22dd3`, binary `fbf5e69a02ae9ba8e48bb2ff76c5551a9b68c5080fb068cf48bbae2389919360`.
+Same staging stamps and inputs. Matching runtime and compiler, with no
+second migration or refresh during these runs.
+
+| Application | Build | Check | Own tests built | Passed | Not selected |
+|---|---:|---:|---:|---:|---:|
+| Mothership | 50.7 s | 6.8 s | 5 | 4 | 243 |
+| Borg (five binaries) | 96.8 s | 13.2 s | 5 | 5 | 26 |
+| Abundance (611 inputs) | 342.8 s | 27.7 s | 31 | 31 | 962 |
+
+The three offline `--sample` runs above again produced 40 successes and one
+failure. The compiled `controls.grl` test exited 134, with zero on both
+sides at `302:5`, called from `340:5`. Keep this as a failure even though the
+assertion also fails in the pinned app. No application edits or changes to
+the test selections.

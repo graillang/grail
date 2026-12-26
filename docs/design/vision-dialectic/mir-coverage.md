@@ -129,6 +129,31 @@ operations or cells there. A first blocker can hide another. The dump reader
 accepts [source tables](#reading-dumps-with-source-tables), but does not award
 proof credit for them.
 
+## Checked counter replay at `c7eb22dd3`
+
+Compiler SHA-256 `fbf5e69a02ae9ba8e48bb2ff76c5551a9b68c5080fb068cf48bbae2389919360`.
+Same protocol and sources as above, including the 627 engine units. No
+failed pass or ambiguous row. No source-path row went unmatched.
+
+| Application | Checks | In lowered bodies | Explicit skip | Unmatched | Coverage | Gain since `1446121ff` |
+|---|---:|---:|---:|---:|---:|---:|
+| Borg daemon | 11,201 | 10,177 | 988 | 36 | 90.86% | +261 |
+| Mothership native | 32,136 | 31,181 | 917 | 38 | 97.03% | +82 |
+| Abundance engine | 79,850 | 75,956 | 3,856 | 38 | 95.12% | +2,319 |
+
+Source-path coverage is 8,061/8,728 (92.36%), 29,411/30,039 (97.91%) and
+64,038/66,721 (95.98%). Abundance cleared the threshold. **Borg is 464
+checks short**, with 624 still behind the first C-call marker. Both MIR
+object files compiled for each of Borg and Mothership. Comparing sets of
+defined `T f_` names (`nm -S`) gave identical sets on both paths, 5,699 and
+5,575 respectively. That is not equivalent to executing the apps.
+
+The preceding experimental handle capture hit 75,887/79,850 in Abundance
+but its engine unit emitted invalid LLVM. The unit-storage fix and a
+[paired object check](mir-guards.md#unit-results-are-not-void-locals)
+precede this replay. See the [app test results](../phase9-own-tests.md#checked-atomic-replay)
+separately. No proof credits are inferred from the coverage numbers.
+
 ## Where checks were stranded at `56e952302`
 
 First line of the recorded skip reason, stripped of surrounding whitespace;
