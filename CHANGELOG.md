@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Design evidence:** record the linked guard, origin, conversion and cyclic-proof findings through the 2,293-cell strict composition replay.
 - **MIR integer audit:** trace signed and narrow arithmetic to typed overflow guards, including negation, compound assignment and slot conversions.
 - **MIR proof checker:** validate block-local claims on each visit in cyclic functions, checking raw predecessor edges and PHI inputs without reusing loop facts.
 - **MIR shadow checker:** verify weaker literal bounds and unsigned arithmetic requirements against a preceding guard on the same SSA value.
