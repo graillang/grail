@@ -12,6 +12,7 @@
 //   bun tools/test-composition.mjs [--jobs N] [--table PREFIX] [--write-baseline PATH] [--strict]
 
 import { createHash } from 'node:crypto';
+import { checkSites } from '../tests/mir/check-sites.mjs';
 import { validBatch } from './fuzz-differential.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -46,6 +47,8 @@ function cell(table, name, source, spec) {
     diagMatch: spec.diagMatch ?? null,
     flags: spec.flags ?? [],
     warmDigest: spec.warmDigest ?? null,
+    cShim: spec.cShim ?? null,
+    checkSites: spec.checkSites ?? false,
     mirBodies: spec.mirBodies ?? null,
     runArgs: spec.runArgs ?? [],
     trapArgs: spec.trapArgs ?? [],
@@ -876,12 +879,29 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['fields', 'mir/c-fields', ['check', 'main'], ''],
       ['map', 'mir/map-value', ['snap', 'signed', 'number', 'keep', 'main'], ''],
       ['bytes', 'mir/byte-store', ['set', 'inc', 'fill', 'typed', 'main'], '', ['']],
+      ['atom', 'mir/atomic-word', ['access', 'change', 'update', 'exchange', 'field', 'main'], '', ['']],
+      ['atom_nest', 'mir/atomic-nest', ['inspect', 'read', 'main'], ''],
+      ['alloc', 'mir/alloc', ['blocks', 'count', 'uninit', 'record', 'main'], '', ['']],
+      ['ffi_args', 'mir/ffi-args/args', ['open', 'write', 'call7', 'nonnull', 'signed_value', 'main'], ''],
+      ['sites', 'mir/check-sites', ['unsigned', 'signed', 'updates', 'main'], ''],
+      ['float_mask', 'simd/mir_f64_mask', ['pair', 'quad', 'main'],
+        '-0 8\nNaN inf\n1 -0 2 -1\n2 13 0 2 9 11\n9\ninf NaN -0 1\n8 7 1 9 4 12\n5'],
+      ['byte_ge', 'simd/mir_u8x16_ge', ['compare', 'mixed', 'main'], '59227 31413'],
+      ['truncate', 'mir/vec-truncate/owned', ['words', 'pairs', 'main'],
+        'drop 4\ndrop 3\nkept words\ndrop 2\ndrop 1\nend words\ndrop 5\n'
+        + 'drop 10\ndrop 11\ndrop 8\ndrop 9\nkept pair\ndrop 6\ndrop 7\nend pairs\ndrop 12\ndrop 13'],
+      ['ffi_words', 'mir/ffi-words/words', ['zero', 'regular', 'signed_word', 'six', 'unit', 'nested', 'main'], ''],
       ['masks', 'simd/mir_u8x16_strict', ['mask_bits', 'scan', 'copy_group', 'aligned', 'main'], `${0x02020108}\n${0x01018084}`, ['']],
     ]) {
       add('t16_lowering_x_backends', `${name}_${backend}`, readFileSync(join(root, 'tests', path + '.grl'), 'utf8'), {
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
         runArgs,
+        checkSites: name === 'sites',
+        cShim: name === 'ffi_words' ? join(root, 'tests/mir/ffi-words/shim.c')
+          : name === 'ffi_args' ? join(root, 'tests/mir/ffi-args/shim.c') : null,
         trapArgs: name === 'arithmetic' ? [['x', 'arithmetic overflow'], ['xxxx', 'division by zero']]
+          : name === 'atom' ? [['x', 'division by zero']]
+          : name === 'alloc' ? [['x', 'address <misaligned> is not 8-byte aligned for this raw pointer access (use read_unaligned/write_unaligned)']]
           : name === 'bytes' ? [['x', 'index out of bounds'], ['xx', 'index 5 out of bounds for length 5'],
               ['xxx', 'index out of bounds'], ['xxxx', 'index out of bounds']] : [],
       });
@@ -946,6 +966,10 @@ async function runCellBody(compiler, workRoot, c, dir) {
   }
   const env = { ...process.env, GRAIL_HOME: root, SDL_AUDIODRIVER: 'dummy' };
   if (c.warmDigest) Object.assign(env, { GRAIL_JOBS: '1', GRAIL_CACHE_LOG: '1', GRAIL_CACHE_DIR: join(dir, 'cache') });
+  if (c.cShim) {
+    const cc = await spawnAsync('cc', ['-O2', '-c', c.cShim, '-o', 'shim.o'], { cwd: dir, env, timeoutMs: 20000 });
+    if (cc.code !== 0 || cc.signal) return { ...c, status: 'FAIL_COMPILE', detail: cc.stderr.slice(0, 180) };
+  }
   const modFlags = c.extraFiles ? ['--module-root', dir] : [];
   const buildRes = await spawnAsync(compiler, ['build', ...modFlags, ...c.flags, srcPath, '-o', binPath], { cwd: dir, env, timeoutMs: c.warmDigest ? 120000 : 25000 });
   const combined = `${buildRes.stderr}\n${buildRes.stdout}`.trim();
@@ -973,6 +997,11 @@ async function runCellBody(compiler, workRoot, c, dir) {
     const missing = c.mirBodies.filter(name => !dump.includes(`\nfn @f_4_main_${name}(`));
     if (missing.length) {
       return { ...c, status: 'FAIL_COMPILE', detail: `missing MIR bodies: ${missing.join(', ')}` };
+    }
+    if (c.checkSites) {
+      try { checkSites(c.source, srcPath, dump); } catch (e) {
+        return { ...c, status: 'FAIL_COMPILE', detail: e.message.slice(0, 180) };
+      }
     }
   }
   if (!c.run) return { ...c, status: 'PASS_OK', detail: '' };
@@ -1011,7 +1040,13 @@ async function runCellBody(compiler, workRoot, c, dir) {
   }
   for (const [arg, reason] of c.trapArgs) {
     const r = await spawnAsync(binPath, [arg], { cwd: dir, env, timeoutMs: 10000 });
-    if (r.signal !== 'SIGABRT' || r.stdout !== '' || r.stderr.split('\n')[0] !== `error: ${reason}`) {
+    // ASLR changes only the address. This probe uses an aligned base plus one.
+    let line = r.stderr.split('\n')[0];
+    if (reason.startsWith('address <misaligned>')) {
+      line = line.replace(/^error: address (\d+) /, (text, n) =>
+        BigInt(n) > 1n && BigInt(n) % 8n === 1n ? 'error: address <misaligned> ' : text);
+    }
+    if (r.signal !== 'SIGABRT' || r.stdout !== '' || line !== `error: ${reason}`) {
       return { ...c, status: r.signal && r.signal !== 'SIGABRT' ? 'FAIL_CRASH' : 'FAIL_WRONG',
         detail: `${arg}: expected SIGABRT: ${reason}, got ${r.signal ?? r.code}: ${r.stderr.slice(0, 140)}` };
     }

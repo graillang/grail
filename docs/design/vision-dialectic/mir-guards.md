@@ -183,3 +183,26 @@ the call `nobuiltin`: an external name alone does not grant libc semantics.
 
 These are offline C shims, not calls into the real store. Neither suite
 relaxes the unsafe boundary, non-blocking checks or fallback for other ABIs.
+
+## Linked composition replay
+
+From `1446121ff` plus this table, with a matching compiler `G`:
+
+```sh
+export GRAIL_HOME="$PWD" GRAIL_COMPILER="$G" SDL_AUDIODRIVER=dummy
+bun tools/test-composition.mjs --strict --table t16
+bun tools/test-composition.mjs --strict
+bun tools/gen-composition-doc.mjs --check
+```
+
+`t16` grew from 20 to 38 cells. The previous compiler failed each addition
+at its introduction: 8/8 missing bodies for owned truncation, byte and
+float masks and marked foreign calls; 2/2 missing check identities; 8/8
+missing bodies for allocation, atomic words, nested cells and C arguments.
+The two assembly paths also require linked execution, C shims compiled
+inside the test directory and exact traps. Only the changing decimal address
+is normalized for the misaligned read, after checking it is 1 modulo 8.
+Result: 38/38 and 2,228/2,228 across 17 tables. The same candidate passed
+`bun tools/audit-surface-budget.mjs` (57/57), `bun tools/test-gate3.mjs --strict` (6/6) and `bun tools/test-prover-attacks.mjs` (107/107, 89/89
+forged facts and both positive controls). The separate ownership audit
+still reproduced the erased distinctions. No verifier credit.
