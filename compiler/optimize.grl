@@ -1889,8 +1889,15 @@ pub fn f32_const_ops(s: &[u8]) -> []u8 {
         return s.to_vec();
     }
     mut out := []u8();
+    mut copy_from: u64 = 0;
     mut a := 0;
-    while a < s.len() {
+    n := s.len();
+    while a < n {
+        b0 := s[a];
+        if b0 != 109 {
+            a = match s.find_byte(a, 10) { Some(v) => v + 1, None => n };
+            continue;
+        }
         e := line_at(s, a);
         mut done := false;
         if (e - a > 14) && ir::at(s, a, "movabsq $") && ir::at(s, e - 5, ",%rcx") {
@@ -1902,7 +1909,7 @@ pub fn f32_const_ops(s: &[u8]) -> []u8 {
             e4 := line_at(s, l4);
             l5 := e4 + 1;
             e5 := line_at(s, l5);
-            if (e5 <= s.len()) && (l5 < s.len()) && ir::at(s, l2, "cvtss2sd %xmm") && ir::at(s, e2 - 6, ",%xmm0")
+            if (e5 <= n) && (l5 < n) && ir::at(s, l2, "cvtss2sd %xmm") && ir::at(s, e2 - 6, ",%xmm0")
                 && ir::same_range(s, l3, e3, "movq %rcx,%xmm1")
                 && (e4 - l4 == 17) && ir::at(s, l4 + 3, "sd %xmm1,%xmm0")
                 && ir::same_range(s, l5, e5, "cvtsd2ss %xmm0,%xmm0") {
@@ -1919,6 +1926,7 @@ pub fn f32_const_ops(s: &[u8]) -> []u8 {
                 }
                 f := f32_exact_bits(bits);
                 if okop && digits && (f != 0) && (e - 5 - (a + 9) < 21) && !reg_read_later(s, e5 + 1, "%rcx", "%ecx") && !reg_read_later(s, e5 + 1, "%xmm1", "") {
+                    out.append(s[copy_from..a]);
                     out.append("movl $");
                     put_num(&mut out, f - 1);
                     out.append(",%ecx\nmovd %ecx,%xmm1\n");
@@ -1928,7 +1936,7 @@ pub fn f32_const_ops(s: &[u8]) -> []u8 {
                     l6 := e5 + 1;
                     e6 := line_at(s, l6);
                     mut dst := []u8();
-                    if (l6 < s.len()) && (e6 - l6 >= 18) && (e6 - l6 <= 19) && ir::at(s, l6, "movaps %xmm0,%xmm") {
+                    if (l6 < n) && (e6 - l6 >= 18) && (e6 - l6 <= 19) && ir::at(s, l6, "movaps %xmm0,%xmm") {
                         d := s[l6 + 13..e6].to_vec();
                         if !ir::same_range(d, 0, d.len(), "%xmm1") && !reg_read_later(s, e6 + 1, "%xmm0", "") {
                             dst = d;
@@ -1945,7 +1953,7 @@ pub fn f32_const_ops(s: &[u8]) -> []u8 {
                         out.append(op);
                         out.append("ss %xmm1,");
                         out.append(dst);
-                        if e6 < s.len() {
+                        if e6 < n {
                             out.push(10);
                         }
                         a = e6 + 1;
@@ -1957,31 +1965,36 @@ pub fn f32_const_ops(s: &[u8]) -> []u8 {
                         }
                         out.append(op);
                         out.append("ss %xmm1,%xmm0");
-                        if e5 < s.len() {
+                        if e5 < n {
                             out.push(10);
                         }
                         a = e5 + 1;
                     }
+                    copy_from = a;
                     done = true;
                 }
             }
         }
-        if !done && (s[a] == 109) {
-            next := scratch_fold(s, a, &mut out);
+        if !done && (e - a >= 18) && ir::at(s, a, "movaps %xmm") {
+            mut tmp := []u8();
+            next := scratch_fold(s, a, &mut tmp);
             if next != 0 {
+                out.append(s[copy_from..a]);
+                out.append(tmp);
                 a = next;
+                copy_from = a;
                 done = true;
             }
         }
         if !done {
-            for x in a..e {
-                out.push(s[x]);
-            }
-            if e < s.len() {
-                out.push(10);
-            }
             a = e + 1;
         }
+    }
+    if copy_from == 0 {
+        return s.to_vec();
+    }
+    if copy_from < n {
+        out.append(s[copy_from..n]);
     }
     return out;
 }
@@ -2722,6 +2735,19 @@ fn function(o: &mut ir::Body, s: &[u8], desc: &[u64]) {
     mut dchain := []u64();
     // At a drop helper call, the SSE registers (bit per register number) to save around it.
     mut xsave := []u64[0; last];
+    mut has_xmm := o.vxmm != 0;
+    if !has_xmm {
+        for i in last {
+            if o.del[i] != 0 {
+                continue;
+            }
+            op := o.op[i];
+            if ir::is_float_op(op) || (op == 120) || (o.k0[i] == 6) || (o.k1[i] == 6) || (o.k0[i] == 7) || (o.k1[i] == 7) {
+                has_xmm = true;
+                break;
+            }
+        }
+    }
     if prologue != 0 {
         mut opens := []u64[0; last + 1];
         mut closes := []u64[0; last + 1];
@@ -2774,7 +2800,9 @@ fn function(o: &mut ir::Body, s: &[u8], desc: &[u64]) {
                 }
             }
         }
-        xmm_choose(&o, s, &mut f, ns, prologue, &mut xchosen, &mut xslots, &mut xinit, &mut xsave);
+        if has_xmm {
+            xmm_choose(&o, s, &mut f, ns, prologue, &mut xchosen, &mut xslots, &mut xinit, &mut xsave);
+        }
         free := []u64[3, 12, 13, 14, 15];
         mut avail := []u64();
         for r in free.len() {
@@ -3092,11 +3120,13 @@ fn function(o: &mut ir::Body, s: &[u8], desc: &[u64]) {
     const_divs(&mut o, s, last);
     array_regs(&mut o, s, last);
     dead_defs(&mut o, s, first, last);
-    xmm_loads(&mut o, s, last);
-    xmm_stores(&mut o, s, last);
-    xmm_fold(&mut o, s, last, &mut noflow);
-    xmm_memops(&mut o, s, last);
-    xmm_copies(&mut o, s, last, &mut noflow);
+    if has_xmm {
+        xmm_loads(&mut o, s, last);
+        xmm_stores(&mut o, s, last);
+        xmm_fold(&mut o, s, last, &mut noflow);
+        xmm_memops(&mut o, s, last);
+        xmm_copies(&mut o, s, last, &mut noflow);
+    }
     index_cse(&mut o, s, last);
     // Last, so the SSE and addressing patterns above still see the `%rax` moves they match.
     lea_moves(&mut o, s, last);
@@ -3127,18 +3157,22 @@ fn function(o: &mut ir::Body, s: &[u8], desc: &[u64]) {
     // The address lines desc_regs took out may have stood between a float operation's scratch lines;
     // and the scratch of a loop's last statement is dead only by what the whole loop does not read,
     // which whole-body liveness (xmm_dead_flow, recomputed after an edit at most 32 times) can tell.
-    mut flows := xflow_new(32);
-    loop_consts(&mut o, s, last, &mut cpre, &mut cline, &mut cval, &mut flows);
+    mut flows := xflow_new(if has_xmm { 32 } else { 0 });
+    if has_xmm {
+        loop_consts(&mut o, s, last, &mut cpre, &mut cline, &mut cval, &mut flows);
+    }
     copy_backs(&mut o, last);
     dead_defs(&mut o, s, first, last);
-    xmm_loads(&mut o, s, last);
-    xmm_stores(&mut o, s, last);
-    xmm_fold(&mut o, s, last, &mut flows);
-    xmm_copies(&mut o, s, last, &mut flows);
-    // A copy the passes left of a register onto itself is nothing.
-    for i in last {
-        if (o.del[i] == 0) && (o.op[i] == 68) && (xmm_no(&o, s, i, 0) != 99) && (xmm_no(&o, s, i, 0) == xmm_no(&o, s, i, 1)) {
-            kill(&mut o, i);
+    if has_xmm {
+        xmm_loads(&mut o, s, last);
+        xmm_stores(&mut o, s, last);
+        xmm_fold(&mut o, s, last, &mut flows);
+        xmm_copies(&mut o, s, last, &mut flows);
+        // A copy the passes left of a register onto itself is nothing.
+        for i in last {
+            if (o.del[i] == 0) && (o.op[i] == 68) && (xmm_no(&o, s, i, 0) != 99) && (xmm_no(&o, s, i, 0) == xmm_no(&o, s, i, 1)) {
+                kill(&mut o, i);
+            }
         }
     }
     // What that took out may leave an element address parked in a slot right before it is read back.
@@ -3166,8 +3200,10 @@ fn function(o: &mut ir::Body, s: &[u8], desc: &[u64]) {
         }
         zkeep = slots_live_in(&o, s, &zc, prologue);
     }
-    xmm_late(&mut o, s, last, &mut flows);
-    f32_indexed(&mut o, s, last);
+    if has_xmm {
+        xmm_late(&mut o, s, last, &mut flows);
+        f32_indexed(&mut o, s, last);
+    }
     fstart := o.out.len();
     for i in last {
         if (newframe != 0) && (i + 1 == last) {
