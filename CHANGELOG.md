@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Gate 4 evidence:** pin and verify the compiler, library, generator and paired test settings. Resume from complete per-round receipts, preserve failed attempts and avoid repeated generator states. [Runner instructions](tools/gate4.md).
 - **Reactor regression:** check that a compute-only scheduler has not initialized I/O, then verify first-use initialization, reuse of its handle and the io_uring/forced-epoll selection. No runtime change.
 - **MIR ownership readiness:** added an executable information-loss audit covering copy, linear obligations, borrow origins and reborrow modes. Strict lowering statistics alone do not demonstrate ownership coverage.
 - **Gate 4:** test one-edit counterparts of the generated valid sources, including the diagnostic code and line. Keep the existing independent negatives as extra controls, without double counting.
