@@ -633,6 +633,39 @@ pub fn emit_call(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, callee: &[u8], a
     }
 }
 
+// Linux x86-64 fixed INTEGER-class calls only (checked by emit_resolved_call). The saved pair and
+// result are SSA values live across clobbering calls; never reload a worker after a retake.
+pub fn emit_ffi_words(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, symbol: &[u8], slots: &[u64], abi_tys: &[u64], loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    fid := cur_fid(&b);
+    word := b.mod_mir.types.t_u64;
+    mut args := []u64();
+    for i in slots.len() {
+        ty := slot_ty(&b, slots[i]);
+        if (ty != word) && (ty != b.mod_mir.types.t_i64) && (ty != b.mod_mir.types.t_i32) && (ty != b.mod_mir.types.t_ptr_u8) {
+            mark_unsupported(&mut b, "unsupported SysV C argument slot");
+            return;
+        }
+        args.push(load_slot(&mut b, slots[i], abi_tys[i], loc_id));
+    }
+    // The retake warning uses the actual C symbol, not a Grail alias or a string descriptor.
+    // A .L temporary cannot be referenced from another LLVM codegen partition.
+    name := next_ro_sym(&mut b, "grail_mir_ffi_");
+    mut bytes := copy_s(symbol);
+    bytes.push(0);
+    _ := mir::add_global(&mut b.mod_mir, name, b.mod_mir.types.t_u8, true, false, false, true, 1, bytes);
+    ptr := mir::emit_global_addr(&mut b.mod_mir.funcs[fid], bb, b.mod_mir.types.t_ptr_u8, name, loc_id);
+    mut leave := []u64();
+    leave.push(coerce_val(&mut b, ptr, word, loc_id));
+    empty := []u64();
+    pair := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, word, "rt_mir_ffi_enter", &empty, 0, loc_id);
+    leave.push(pair);
+    result := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, ret_ty, symbol, &args, mir::FLAG_C_ABI, loc_id);
+    _ := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, word, "rt_mir_ffi_leave", &leave, 0, loc_id);
+    if ret_ty != b.mod_mir.types.t_void { store_slot_val(&mut b, dst_slot, result, ret_ty, loc_id); }
+}
+
 pub fn emit_call_indirect(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, fn_ptr_slot: u64, arg_slots: &[u64], arg_tys: &[u64], flags: u64, loc_id: u64) {
     if !in_func(&b) { return; }
     bb := open_bb(&mut b);

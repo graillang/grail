@@ -157,3 +157,29 @@ The mixed fixture still requires explicit fallback for a narrow cell,
 weak CAS, checked addition and a boolean cell. A move during the store
 argument is refused. An operand that divides by zero must abort before the
 store. This is not a switch to an all-MIR backend.
+
+## Marked C calls on Linux x86-64
+
+For ordinary fixed SysV calls, MIR saves the worker and timing information
+before entering C, passes the actual arguments and preserves the result
+across the return hook. No worker reload after retake. A warning names the
+C symbol, not the Grail alias. The name must survive LLVM splitting a unit
+between workers; a `.L` assembler temporary failed to link. LLVM also marks
+the call `nobuiltin`: an external name alone does not grant libc semantics.
+
+* `bun tests/mir/ffi-words/check.mjs "$G"`: six or fewer integer words,
+  nested calls, signed and unit results, a worker retake and the warning.
+  Seven source bodies lower on both MIR paths. Bare, blocking, narrow,
+  floating, seven plain words and both variadic controls still skip.
+* `bun tests/mir/ffi-args/check.mjs "$G"`: six source bodies exercise
+  `CStr`, immutable `CPtr`, signed `i32`, and an optional final borrowed
+  C record containing one naturally aligned `u64`. Seven or eight arguments
+  require that final output. C sees the storage address; pointers are not
+  assumed distinct, non-null or write-only. A shim returns dirty upper
+  bits above `eax`. Two stack positions, incoming data, repeated writes,
+  aliasing, active loans and temporary output diagnostics are checked.
+  Seven unsupported shapes still skip. Both backends formerly skipped
+  `open`, `write`, `call7`, `nonnull` and `signed_value`.
+
+These are offline C shims, not calls into the real store. Neither suite
+relaxes the unsafe boundary, non-blocking checks or fallback for other ABIs.

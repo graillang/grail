@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Fixed C calls:** lower marked Linux x86-64 word calls, signed 32-bit values and narrow pointer/output shapes without losing the worker handoff. Test stack order, aliasing and split LLVM code generation against offline C shims.
 - **Atomic words in MIR:** preserve evaluation order, acquire on failed compare-exchange, writable storage inside shared records and distinct native retry labels; keep unhandled widths and operations on fallback.
 - **Allocation lowering:** keep wrapped byte strides, zeroing and borrowed record addresses in MIR. Test the allocation effect, C pointer lifetime and alignment errors.
 - **Checked arithmetic sites:** retain exact operator positions in MIR, including indexed compound assignments. Keep numeric proof IDs out of the trap pointer argument on both backends.

@@ -37153,6 +37153,18 @@ fn ffi_out_slot_type(c: &mut C, ty: u64) -> bool {
     }
     return (ty_kind(&mut c, ty) == 23) || (ty_kind(&mut c, ty) == 26);
 }
+// Only these scalar C integers use the fixed SysV word path. i32 crosses at its actual width.
+fn mir_ffi_int(c: &mut C, ty: u64) -> bool {
+    return (ty == 0) || is_default_i64(&mut c, ty) || ((ty_kind(&mut c, ty) == types::TY_INT) && (int_code(&mut c, ty) == 288));
+}
+// Argument preparation has already loaded the record's address through the borrow. Never
+// pass the address of the binding, or infer a `noalias`/`writeonly` contract for C.
+fn mir_ffi_out(c: &mut C, ty: u64) -> bool {
+    inner := ffi_record_out_param(&mut c, ty);
+    if inner == 0 { return false; }
+    d := ty_arg(&mut c, inner);
+    return (c.decls[d].count == 1) && (field_ty(&mut c, d, 0) == 0) && (ffi_record_align(&mut c, d) == 8);
+}
 // `p: &mut R` in an extern declaration: the C `R *`, written by the callee.
 fn ffi_record_out_param(c: &mut C, ty: u64) -> u64 {
     if ty_kind(&mut c, ty) != 7 {
@@ -70841,47 +70853,60 @@ fn emit_resolved_call(
             }
         }
     }
-    // A foreign call is the unsafe boundary: it is rejected outside `unsafe`.
-    // Scalars cross by value in the C argument registers, so no Grail storage is
-    // moved, bonded or cleaned up by the call itself.
     if ext != 0 {
         // A call by name to a checked Grail callback (ext == 2) has a known body.
         if (ext != 2) && (c.raw == 0) && (c.unsafe_depth == 0) && !extern_is_safe(&c, index - 1) {
             diag_help(&mut c, "if every call is sound whatever its arguments are, declare it `$safe extern \"C\" fn`");
             fail(&mut c, "extern C call requires an unsafe block");
         }
-        // A C function whose declaration claims `$deterministic` is trusted to be one; any other
-        // foreign call is an unsafe operation the proof cannot see into.
-        if (ext != 2) && (c.funcs[index - 1].deterministic == 0) {
-            unsafe_used(&mut c);
-        }
+        // A `$deterministic` foreign declaration is trusted; a checked callback has a known body.
+        if (ext != 2) && (c.funcs[index - 1].deterministic == 0) { unsafe_used(&mut c); }
         if c.validating == 0 {
             for i in c.funcs[index - 1].links.len() {
                 input := c.funcs[index - 1].links[i].clone();
                 ffi_link(&mut c, input);
             }
         }
-        if ext == 3 {
-            c.ffi_fixed = count;
-        }
+        if ext == 3 { c.ffi_fixed = count; }
         for bi in c.ffi_blocking.len() {
-            if same(c.ffi_blocking[bi], ffi_symbol) {
-                c.ffi_call_mode = 1;
-            }
+            if same(c.ffi_blocking[bi], ffi_symbol) { c.ffi_call_mode = 1; }
         }
-        // A declaration claimed `$no_block` is called bare: no foreign-call marker, and its call
-        // edge says so (bit 64). The claim lives on the declaration record, so an imported
-        // interface carries it without a symbol list.
-        if (c.ffi_call_mode == 0) && ((c.funcs[f - 1].no_block & 1) != 0) {
-            c.ffi_call_mode = 2;
-        }
-        // The declared parameter types decide which arguments cross by value (`byval`); the values
-        // were checked against them above.
+        // `$no_block` is carried on the declaration (including imported interfaces): bare, edge bit 64.
+        if (c.ffi_call_mode == 0) && ((c.funcs[f - 1].no_block & 1) != 0) { c.ffi_call_mode = 2; }
+        // Only marked, fixed C calls where SysV and the MIR word ABI agree. ext == 1 also excludes
+        // variadics with zero extras. Keep the native emission for effects, link facts and fallback.
+        mut words := (c.quiet == 0) && (c.mir_cov == 0) && mir_bridge::in_func(&c.mb)
+            && (c.validating == 0) && (c.raw == 0) && (runtime_platform_file(&c) == 0)
+            && (ext == 1) && (c.ffi_call_mode == 0) && (c.target == 0) && (c.plat == 0) && (c.pic == 0)
+            && (count <= 8) && (count == args.len()) && (count == argtypes.len()) && valid_c_export_name(ffi_symbol)
+            && ((ret == 1) || mir_ffi_int(&mut c, ret));
         mut formals := []u64();
+        mut abi_tys := []u64();
         for i in count {
-            formals.push(c.params[template_first + i]);
+            ty := c.params[template_first + i];
+            formals.push(ty);
+            if !words { continue; }
+            // Only a trailing single-u64 C output may extend the six-register slice.
+            out := (i + 1 == count) && mir_ffi_out(&mut c, ty);
+            // The input borrow and the declaration have different region ids. require_type and
+            // the loan pass checked them before the record address was extracted.
+            words = ((argtypes[i] == ty) || (out && (same_type(&mut c, argtypes[i], ty) != 0)))
+                && ((count <= 6) || (i + 1 < count) || out);
+            k := ty_kind(&mut c, ty);
+            if out || (k == types::TY_CSTR) || ((k == types::TY_CPTR) && (ty_mode(&mut c, ty) == 0)) {
+                abi_tys.push(c.mb.mod_mir.types.t_ptr_u8);
+            } else if mir_ffi_int(&mut c, ty) {
+                abi_tys.push(mir_ty(&mut c, ty));
+            } else { words = false; }
         }
-        return ffi_emit_call(&mut c, &args, &argtypes, &formals, ret, ffi_symbol, 0, 0);
+        if words { c.mir_cov += 1; }
+        result := ffi_emit_call(&mut c, &args, &argtypes, &formals, ret, ffi_symbol, 0, 0);
+        if words {
+            c.mir_cov -= 1;
+            mt := mir_ty(&mut c, ret);
+            mir_bridge::emit_ffi_words(&mut c.mb, result.t, mt, ffi_symbol, &args, &abi_tys, 0);
+        }
+        return result;
     }
     need_once_sym := (c.once_had_param != 0) || (c.once_checks.len() != 0);
     mut once_callee := []u8();
