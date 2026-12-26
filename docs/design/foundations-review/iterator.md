@@ -1,10 +1,10 @@
 # Small-batch iterator costs
 
-On top of the [first experiment](README.md#what-actually-ran-faster), two changes: skip an in-place cleanup call only when a bounded walk proves that all its inline fields have no work to do; keep the reverse slice fold out of the forward loop. This does **not** make a move-only record copyable, remove the ownership checks, assume that every iterator has empty cleanup or reorder callbacks. Unknown, boxed, captured-owner or user-defined cleanup stays on the normal path. The compiler abandons the proof after 32 fields in total.
+On top of the [first experiment](README.md#what-actually-ran-faster), two changes: skip an in-place cleanup call only when a bounded walk proves that all its inline fields have no work to do; let the reverse loop return early within the same method. Extracting that loop into a helper failed the borrowed-accumulator regression (`iter-default-consumers-and-slice`); it was removed. This does **not** make a move-only record copyable, remove the ownership checks, assume that every iterator has empty cleanup or reorder callbacks. Unknown, boxed, captured-owner or user-defined cleanup stays on the normal path. The compiler abandons the proof after 32 fields in total.
 
 ## Linux x86-64, CPU 10, checked overflow
 
-Measured on the isolated patch against `047144e63`, matching library and compiler each time. Ratios are median **paired** elapsed times (after / before), not ratios of two separately chosen best samples. [First run](iterator-1.csv) · [rebuilt repeat](iterator-2.csv). Each row contains 11 timings in milliseconds following a discarded warm-up, checked by checksum. Process launch is included. The repeat saw more system contention. Do not compare absolute times across runs.
+**Historical candidate, not final results.** These figures include the discarded helper. Measured on the isolated patch against `047144e63`, matching library and compiler each time. Ratios are median **paired** elapsed times (after / before), not ratios of two separately chosen best samples. [First run](iterator-1.csv) · [rebuilt repeat](iterator-2.csv). Each row contains 11 timings in milliseconds following a discarded warm-up, checked by checksum. Process launch is included. The repeat saw more system contention. Do not compare absolute times across runs.
 
 | Batch | Dev I | Dev II | Release I | Release II |
 |---|---:|---:|---:|---:|
