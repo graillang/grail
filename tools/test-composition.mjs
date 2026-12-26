@@ -993,7 +993,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['decisions', 'mir/word-decisions', ['branch', 'apply', 'checked', 'main'], ''],
       ['shared', 'mir/shared-ledger', ['read4', 'plus', 'at', 'tail', 'main'], ''],
       ['ledger', 'mir/ledger', ['pair', 'repeat', 'plain', 'mult', 'folded', 'main'], ''],
-      ['selector', 'mir/selector', ['lifted', 'inline_limit', 'direct', 'main'], ''],
+      ['selector', 'mir/selector', ['lifted', 'inline_limit', 'direct', 'short_guarded', 'main'], ''],
       ['shadow', 'mir/shadow', ['repeated', 'branch', 'changed', 'stale', 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'main'], ''],
       ['chan_slots', 'mir/chan-slot-read', [], 'drop 1\ndone\ndrop 2'],
       ['unit', 'mir/unit-call', ['tick', 'work', 'main'], ''],
@@ -1202,7 +1202,7 @@ async function runCellBody(compiler, workRoot, c, dir) {
         });
         if (c.checkSelector) {
           const guard = name => dump.split(`fn @f_4_main_${name}(`)[1].split('\n}')[0].includes('  zero.check ');
-          if (divisors.selector !== 1 || guard('lifted') || !guard('inline_limit') || !guard('direct')) {
+          if (divisors.selector !== 1 || guard('lifted') || guard('short_guarded') || !guard('inline_limit') || !guard('direct')) {
             throw Error('expected a proven local selector and guarded inline and direct divisors');
           }
         }

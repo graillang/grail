@@ -1223,3 +1223,29 @@ On the [same dumps](#integer-comparison-edges), five more Mothership
 uses have evidence: `loudness::{hop,push,push_bus}`, `ink::graph` and
 `fxvisuals::crush_scope`. Unresolved counts: Borg 1, Mothership 16,
 Abundance main unit 0. No new shadow proof, guard removal or pin change.
+
+## Short-circuit nonzero evidence
+
+A zero divisor may select a Boolean literal that only triggers an early
+return *after* a join. Start at the use. When crossing a conditional on
+a Boolean PHI, verify dominance and bind every input to its actual CFG
+predecessor. Trace the required value back to the PHI definition. Exclude
+only incoming edges with the opposite Boolean literal. Different targets
+cannot share a visited mark: a bypass still needs its own evidence. Stop
+at a fresh definition even on a loop. The search tracks one condition at
+a time. Dropping an older constraint can only lose evidence.
+
+`tests/mir/selector.grl` now exercises both reasons to return early and
+the fall-through division. Before this change, `--require-divisors` failed
+in `short_guarded` at `%50`, despite linked execution succeeding. The
+reader tests include delayed branches, bypasses, swapped targets and stale
+PHI operands. `bun test tools/audit-mir-guards.test.mjs`: 22/22 (225
+assertions). Strict t16 85/85; 2,317/2,317 across the matrix.
+
+On the `368396a51` dumps, branch evidence also covers `studio::feed_ring`,
+`wave::transfer` and two `wave::header` uses in Mothership. The later
+header division needs the condition across several blocks. The reader now
+reports 1,108 guarded, 930 constant, 44 branch, 5 selector and 13 unresolved
+uses (1 Borg, 12 Mothership, 0 Abundance main only). It never treats a
+second load as the same value just because it has the same address. This
+is not an ownership, volatility or concurrent-memory proof.

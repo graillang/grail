@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Guard audit:** trace short-circuit Boolean joins on the actual incoming edges, including decisions delayed across other branches. Keep both routes distinct when checking divisors.
 - **Design evidence:** record the `368396a51` app replay, 17 unresolved final divisors and the new million-case pin. The app and generator gates remain open.
 - **Guard audit:** verify the actual comparison and both return paths of small local selectors used as integer divisors. Two linked regressions bring the strict matrix to 2,317 cells.
 - **MIR:** preserve integer predicates in dumps. Check divisor facts on the actual branch edge and require full nonzero evidence in the linked guard fixtures.

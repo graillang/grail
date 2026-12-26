@@ -497,3 +497,52 @@ test('inspect both return edges of a local unsigned selector before relying on i
     expect(() => divisors(bad)).toThrow();
   }
 });
+
+
+// A zero divisor forces the first comparison's true edge. That feeds
+// true into the PHI, so the false arm containing div/rem is unreachable.
+const joined = compareEdge(0, false).replace('  condbr %4, bb1, bb2\nbb1:', `  condbr %4, bb3, bb4
+bb3:
+  %5: bool = const.int 1
+  br bb5
+bb4:
+  %6: bool = const.int 0
+  br bb5
+bb5:
+  %7: bool = phi [bb3: %5], [bb4: %6]
+  condbr %7, bb1, bb2
+bb1:`);
+
+test('short circuit PHI evidence is specific to both incoming and outgoing edges', () => {
+  expect(divisors(joined).branch).toBe(2);
+  expect(divisors(joined.replace('[bb3: %5], [bb4: %6]', '[bb4: %6], [bb3: %5]')).branch).toBe(2);
+  for (const bad of [joined.replace('cc 0', 'cc 1'), joined.replace('const.int 1', 'const.int 0'),
+    joined.replace('%5: bool', '%5: u64'), joined.replace('[bb3: %5], ', ''),
+    joined.replace('bb3: %5', 'bb4: %5'), joined.replace('bb3: %5', 'bb3: %6'),
+    joined.replace('bb3: %5', 'bb3: %45'), joined.replace('condbr %7, bb1, bb2', 'condbr %7, bb2, bb1'),
+    joined.replace('condbr %7, bb1, bb2', 'condbr %7, bb2, bb2'),
+    joined.replace('  ret %1', '  br bb2').replace('  zero.check %2 ; site 1 loc 1\n', '')
+      .replace('  ret %36', '  zero.check %2 ; site 1 loc 1\n  ret %36')]) {
+    expect(() => divisors(bad)).toThrow();
+  }
+});
+
+const delayed = joined.replace('  condbr %7, bb1, bb2', `  %9: bool = icmp %1, %3 ; cc 1
+  condbr %9, bb6, bb7
+bb6:
+  br bb8
+bb7:
+  br bb8
+bb8:
+  condbr %7, bb1, bb2`);
+
+test('Boolean PHI arm selection survives an intervening diamond, not an earlier use', () => {
+  expect(divisors(delayed).branch).toBe(2);
+  for (const bad of [delayed.replace('condbr %7, bb1, bb2', 'condbr %7, bb2, bb1'),
+    delayed.replace('bb7:\n  br bb8', 'bb7:\n  br bb2').replace('bb6:\n  br bb8', 'bb6:\n  br bb2'),
+    delayed.replace('bb6:\n  br bb8', 'bb6:\n  condbr %4, bb2, bb8'),
+    delayed.replace('condbr %4, bb3, bb4', 'condbr %4, bb8, bb4')
+      .replace('bb4:\n  %6: bool = const.int 0\n  br bb5', 'bb4:\n  %6: bool = const.int 0\n  condbr %4, bb3, bb5')]) {
+    expect(() => divisors(bad)).toThrow();
+  }
+});

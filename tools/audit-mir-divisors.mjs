@@ -56,9 +56,9 @@ function graph(fn, lines) {
 
 // Is there a backwards path to entry not passing the definition? For a
 // guard, stop the search also at the definition: an earlier visit to a
-// loop header checked a different dynamic value. Walk each block at most
-// once per query, with a separate cursor for the initial partial block.
-function covers(def, use, guard, edge) {
+// loop header checked a different dynamic value. Visit each block once
+// per tracked condition plus the initial partial block.
+function covers(def, use, guard, edge, condition) {
   function stop(bb, before) {
     const check = bb.guards.get(def.id);
     if (guard && check < before && (def.bb !== bb || def.pos < check)) return true;
@@ -67,17 +67,23 @@ function covers(def, use, guard, edge) {
   }
   const local = stop(use.bb, use.pos);
   if (local !== undefined) return local;
-  const pending = new Set();
-  function visit(bb) {
-    for (const pred of bb.prev) {
-      if (!pending.has(pred) && !edge?.(pred, bb)) pending.add(pred);
+  const pending = [{ bb: use.bb }], seen = new Set();
+  for (const { bb, want } of pending) {
+    for (const from of bb.prev) {
+      if (want?.phi.bb === bb && want.reject(from)) continue;
+      if (edge?.(from, bb)) continue;
+      const done = stop(from, from.end);
+      if (done === false) return false;
+      if (done) continue;
+      // Trace at most one PHI constraint backwards. A new constraint
+      // can replace an older one (losing information is conservative).
+      // Never reuse a fact beyond the PHI definition on a loop backedge.
+      const carry = condition?.(from, bb) ?? (want?.phi.bb === bb ? undefined : want);
+      const key = `${from.id}:${carry?.key ?? '-'}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pending.push({ bb: from, want: carry });
     }
-  }
-  visit(use.bb);
-  for (const block of pending) {
-    const done = stop(block, block.end);
-    if (done === false) return false;
-    if (done !== true) visit(block);
   }
   return true;
 }
@@ -158,25 +164,43 @@ export function auditDivisors(fn, lines, totals, required, body) {
     assert.ok(def && def.type === type && covers(def, use, false), `${fn} unavailable ${type} ${id} in ${use.bb.id}`);
     return def;
   }
+  // The target selected by a Boolean PHI can constrain the incoming
+  // edge, but only when the actual input on that edge is known. Validate
+  // every arm first, including those we'd otherwise discard.
+  const phis = new Map();
+  function inputs(d) {
+    if (phis.has(d)) return phis.get(d);
+    const incoming = new Map(d.bb.prev.map(b => [b.id, b]));
+    const values = new Map();
+    for (const arm of d.expr.slice(4).split(', ')) {
+      const edge = /^\[(bb\d+): (%\d+)\]$/.exec(arm);
+      const pred = edge && incoming.get(edge[1]);
+      assert.ok(pred, `${fn} unexpected incoming edge ${arm}`);
+      values.set(pred, operand(edge[2], d.type, { bb: pred, pos: pred.end }));
+      incoming.delete(edge[1]);
+    }
+    assert.equal(incoming.size, 0, `${fn} missing input to ${d.id}`);
+    phis.set(d, values);
+    return values;
+  }
+  function condition(from, to) {
+    if (from.next.length !== 2) return;
+    const phi = defs.get(from.condition);
+    if (phi?.type !== 'bool' || !phi.expr.startsWith('phi ')) return;
+    operand(phi.id, 'bool', { bb: from, pos: from.end });
+    const values = inputs(phi);
+    const forbidden = from.next[0] === to.id ? 'const.int 0' : 'const.int 1';
+    return { phi, key: phi.id + forbidden, reject: pred => values.get(pred).expr === forbidden };
+  }
   for (const use of uses) {
     const pair = /^(?:div|rem) (%\d+), (%\d+)$/.exec(use.expr);
     assert.ok(pair && /^[iu](?:8|16|32|64)$/.test(use.type), `${fn} unexpected division: ${use.expr}`);
     operand(pair[1], use.type, use);
     const d = operand(pair[2], use.type, use);
-    if (d.expr.startsWith('phi ')) {
-      const incoming = new Map(d.bb.prev.map(b => [b.id, b]));
-      for (const arm of d.expr.slice(4).split(', ')) {
-        const edge = /^\[(bb\d+): (%\d+)\]$/.exec(arm);
-        const pred = edge && incoming.get(edge[1]);
-        assert.ok(pred, `${fn} unexpected incoming edge ${arm}`);
-        operand(edge[2], d.type, { bb: pred, pos: pred.end });
-        incoming.delete(edge[1]);
-      }
-      assert.equal(incoming.size, 0, `${fn} missing input to ${d.id}`);
-    }
+    if (d.expr.startsWith('phi ')) inputs(d);
     if (integer(d)) totals.constant++;
     else if (covers(d, use, true)) totals.guarded++;
-    else if (covers(d, use, true, (p, t) => excludesZero(defs, operand, d, p, t))) totals.branch++;
+    else if (covers(d, use, true, (p, t) => excludesZero(defs, operand, d, p, t), condition)) totals.branch++;
     else if (selector(d, operand, body)) totals.selector++;
     else {
       assert.ok(!required, `${fn} ${use.bb.id} ${use.id} unresolved divisor ${d.id}`);
