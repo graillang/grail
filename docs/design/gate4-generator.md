@@ -23,3 +23,39 @@ At compiler `29a06a561` the 28-pair all-mode smoke passed again (seed 700001, st
 The explicit interface build passed the 28-pair sweep above (compiler binary `17806e63a59320d01ff42607c6208efd94b2e31ff6738027e332d0d94fdb3dae`). An isolated two-module test printed `314`; deliberately changing only the helper digest in the manifest made `check --interface DIR --verify` reject it. The fake compiler additionally refuses only the interface link or emits a wrong client program; both are findings, even when the source build is correct.
 
 Changing these checks changes the runner's input hash. Receipts from the `c90069fc2` baseline are useful for diagnosis but cannot satisfy a new pin.
+
+## First warm build after standard-library discovery
+
+The `9bc46e9e3` baseline stopped at 1,024 after seed 700003. The native
+warm builds missed `h_583`, `c_583`, `h_584` (batch 576) and `h_695`,
+`c_695`, `h_696` (688). Even though all 47/48 modules of the **final** graph
+hit, earlier discovery attempts had recompiled three each. A third build hit
+77/77 and 82/82. Repeating the warm build until it hits would hide the bug.
+
+Cache `map/discovery/` records only the requested standard-library edges of a
+retry, never success, emitted code or a new type-check decision. A record is
+specific to the compiler, target, roots, flags, ordered graph, raw source
+contents, paths, working directory and tracked assets, not the output filename.
+The ordinary resolver applies these edges and validates the resulting graph;
+all final units go through their normal dependency and artifact checks. Check
+and verification requests, untracked assets, and diagnostic-output builds do
+not take this shortcut. Corrupt records are discarded. Pruning and size-based
+GC include the new records.
+
+`GRAIL_COMPILER="$G" bun tools/test-composition.mjs --strict --table t17`
+reconstructs both original batches (27 and 28 files). Each runs with a new
+store, a second output filename and one build job. It checks the cold stdout
+against the saved digest and requires first-warm hits with **no** misses,
+then identical execution. Both cells failed before, both pass after (47/47
+and 48/48). `bun tools/test-cache-discovery.mjs "$G"` additionally checks a
+corrupt edge record, a changed transitive function body and removed demand.
+
+For the complete replay run the following twice with `i=576` and `i=688`:
+
+```bash
+GRAIL_JOBS=1 bun tools/fuzz-differential.mjs --grail "$G" --seed 700003 \
+  --start-index "$i" --batch 16 --count 16 --invalid 16 --jobs 2 --modes all
+```
+
+32/32 valid programs agreed and 32/32 mutations were refused with the expected
+code and line. Diagnostic runs do not contribute to a new Gate 4 pin.

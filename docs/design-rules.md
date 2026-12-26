@@ -65,7 +65,7 @@ rules settle it; every rule is pinned by automated tests in `tools/`.
    and module-level caching; native dev builds target instant edit-check-run loops while LLVM
    `--release` optimizes the same semantics. Cyclic `use` graphs fall back automatically to
    whole-program compilation so every command agrees.
-   *Tests:* `tools/interface-test.mjs`, `tools/split-test.mjs`, `tools/cache-test.mjs`, `tools/test-mir-parity.mjs`.
+   *Tests:* `tools/interface-test.mjs`, `tools/split-test.mjs`, `tools/cache-test.mjs`, `tools/test-mir-parity.mjs`, `tools/test-cache-discovery.mjs`, `tools/test-composition.mjs` (`t17`).
 
 10. **Native and LLVM backends, interpreter, and source vs `.iface` agree bit-for-bit.**
     Valid programs produce identical stdout and exit codes across `grail check`, native dev (cold

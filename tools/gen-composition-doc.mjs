@@ -29,6 +29,7 @@ const tableMeta = {
   t12_const_generics_x_unification: ['Value Generics x Unification', 'Phase 5', 'Rule 7'],
   t13_type_diff_x_meeting_sites: ['Type Difference x Meeting Sites', 'Phase 1', 'Rule 7'],
   t15_slice_receivers_x_methods: ['Slice Receivers x Library Methods', 'Phase 8', 'Rule 7'],
+  t17_discovery_x_warm_cache: ['Stdlib Discovery x Warm Build', 'Phase 9', 'Rule 9'],
   t16_lowering_x_backends: ['Required MIR Bodies x Emitters', 'Phase 9', 'Rule 10'],
   t14_nested_wrappers: ['Nested Wrapper Expected-Type Propagation', 'Phase 1', 'Rule 7'],
 };

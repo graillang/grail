@@ -2778,8 +2778,9 @@ function rewriteCaseAsModule(prog, caseId) {
   return { modName, outFiles };
 }
 
-async function testValidBatch(grail, indices, opts, scratchRoot, batchId) {
-  const progs = indices.map(idx => ({ idx, prog: pairedCase(opts.seed, idx).valid }));
+// Shared by the exact Gate 4 regressions in the composition matrix.
+export function validBatch(seed, indices) {
+  const progs = indices.map(idx => ({ idx, prog: pairedCase(seed, idx).valid }));
   const files = {};
   const uses = [];
   const calls = [];
@@ -2791,6 +2792,11 @@ async function testValidBatch(grail, indices, opts, scratchRoot, batchId) {
     calls.push(`    ${modName}::run();`);
   }
   files['main.grl'] = `${uses.join('\n')}\n\nfn main() {\n${calls.join('\n')}\n}\n`;
+  return { progs, files };
+}
+
+async function testValidBatch(grail, indices, opts, scratchRoot, batchId) {
+  const { progs, files } = validBatch(opts.seed, indices);
   const failure = await verifyValid(grail, join(scratchRoot, `batch_${batchId}`), files, opts, indices);
   if (!failure) return progs.map(({ prog }) => ({ ok: true, family: prog.family, multiMod: prog.multiMod }));
 
@@ -2992,4 +2998,4 @@ async function main() {
   }
 }
 
-await main();
+if (import.meta.main) await main();

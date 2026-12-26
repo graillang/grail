@@ -11,6 +11,8 @@
 // Usage:
 //   bun tools/test-composition.mjs [--jobs N] [--table PREFIX] [--write-baseline PATH] [--strict]
 
+import { createHash } from 'node:crypto';
+import { validBatch } from './fuzz-differential.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -43,6 +45,7 @@ function cell(table, name, source, spec) {
     stdout: spec.stdout ?? null,
     diagMatch: spec.diagMatch ?? null,
     flags: spec.flags ?? [],
+    warmDigest: spec.warmDigest ?? null,
     mirBodies: spec.mirBodies ?? null,
     runArgs: spec.runArgs ?? [],
     trapArgs: spec.trapArgs ?? [],
@@ -885,6 +888,18 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
     }
   }
 
+  // Gate 4, seed 700003. The initial graphs can differ from the final graph
+  // after standard-library discovery. Keep the original module order and names.
+  for (const [start, digest] of [
+    [576, '282dd9d8e175890529da579665b00c138d3b8f313bbd47b300da4cdde791a717'],
+    [688, '88aab6c45369fae5c6d8978774dee4ef282dea535bd6f1b94da266190abc37fc'],
+  ]) {
+    const { files } = validBatch(700003, Array.from({ length: 16 }, (_, i) => start + i));
+    const { 'main.grl': main, ...extraFiles } = files;
+    add('t17_discovery_x_warm_cache', `batch_${start}`, main.trimEnd(), {
+      extraFiles, flags: ['--cache'], warmDigest: digest,
+    });
+  }
   return cells;
 }
 
@@ -930,8 +945,9 @@ async function runCellBody(compiler, workRoot, c, dir) {
     for (const [k, v] of Object.entries(c.extraFiles)) writeFileSync(join(dir, k), v);
   }
   const env = { ...process.env, GRAIL_HOME: root, SDL_AUDIODRIVER: 'dummy' };
+  if (c.warmDigest) Object.assign(env, { GRAIL_JOBS: '1', GRAIL_CACHE_LOG: '1', GRAIL_CACHE_DIR: join(dir, 'cache') });
   const modFlags = c.extraFiles ? ['--module-root', dir] : [];
-  const buildRes = await spawnAsync(compiler, ['build', ...modFlags, ...c.flags, srcPath, '-o', binPath], { cwd: dir, env, timeoutMs: 25000 });
+  const buildRes = await spawnAsync(compiler, ['build', ...modFlags, ...c.flags, srcPath, '-o', binPath], { cwd: dir, env, timeoutMs: c.warmDigest ? 120000 : 25000 });
   const combined = `${buildRes.stderr}\n${buildRes.stdout}`.trim();
   const crash = isInternalCrash(buildRes.code, buildRes.signal, combined);
   if (crash) {
@@ -975,6 +991,23 @@ async function runCellBody(compiler, workRoot, c, dir) {
   }
   if (c.stdout !== null && runRes.stdout.trim() !== c.stdout) {
     return { ...c, status: 'FAIL_WRONG', detail: `stdout mismatch: got ${JSON.stringify(runRes.stdout.trim())}, expected ${JSON.stringify(c.stdout)}` };
+  }
+  if (c.warmDigest) {
+    const report = r => [...`${r.stdout}\n${r.stderr}`.matchAll(/^grail: cache: (\d+) hit, (\d+) miss/gm)];
+    const cold = report(buildRes);
+    if (cold.length !== 1 || Number(cold[0][2]) <= 0 || createHash('sha256').update(runRes.stdout).digest('hex') !== c.warmDigest) {
+      return { ...c, status: 'FAIL_WRONG', detail: 'cold build did not compile or output changed' };
+    }
+    const fresh = join(dir, 'warm');
+    const r = await spawnAsync(compiler, ['build', ...modFlags, ...c.flags, srcPath, '-o', fresh], { cwd: dir, env, timeoutMs: 120000 });
+    const info = report(r);
+    if (r.code !== 0 || r.signal || info.length !== 1 || Number(info[0][1]) < Object.keys(c.extraFiles).length + 1 || Number(info[0][2]) !== 0) {
+      return { ...c, status: r.signal ? 'FAIL_CRASH' : 'FAIL_COMPILE', detail: `warm cache not clean: ${r.stdout.slice(0, 180)}` };
+    }
+    const again = await spawnAsync(fresh, [], { cwd: dir, env, timeoutMs: 10000 });
+    if (again.code !== 0 || again.signal || again.stdout !== runRes.stdout) {
+      return { ...c, status: again.signal ? 'FAIL_CRASH' : 'FAIL_WRONG', detail: 'execution differs on warm cache' };
+    }
   }
   for (const [arg, reason] of c.trapArgs) {
     const r = await spawnAsync(binPath, [arg], { cwd: dir, env, timeoutMs: 10000 });

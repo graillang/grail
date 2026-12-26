@@ -1981,28 +1981,39 @@ fn compile_mode(
         while s15_round < 64 {
             mut need_from := [][]u8();
             mut need_to := [][]u8();
-            built = per_module_build(
-                &s15_cmd,
-                s15_at,
-                &mut groups,
-                &s15_assets,
-                output,
-                target,
-                emulation,
-                &assemble,
-                &mut store,
-                &s15_id,
-                s15_program,
-                cache,
-                &mut js,
-                &env,
-                &mut need_from,
-                &mut need_to,
-                progress_mode,
-                lib_kind,
-                lto_off,
-                fast_check_key
-            );
+            mut retry_key := []u8();
+            if (cache != 0) && (check_only == 0) && (verify == 0) && (diag.len() == 0) && (lib_kind == 0) {
+                retry_key = discovery_key(&mut store, &s15_id, target, &groups, &s15_assets);
+            }
+            if discovery_restore(&mut store, retry_key, &mut need_from, &mut need_to) {
+                built = 79;
+            } else {
+                built = per_module_build(
+                    &s15_cmd,
+                    s15_at,
+                    &mut groups,
+                    &s15_assets,
+                    output,
+                    target,
+                    emulation,
+                    &assemble,
+                    &mut store,
+                    &s15_id,
+                    s15_program,
+                    cache,
+                    &mut js,
+                    &env,
+                    &mut need_from,
+                    &mut need_to,
+                    progress_mode,
+                    lib_kind,
+                    lto_off,
+                    fast_check_key
+                );
+                if (built == 79) && (need_to.len() != 0) {
+                    discovery_file(&mut store, retry_key, &need_from, &need_to);
+                }
+            }
             if (built != 79) || (need_to.len() == 0) {
                 break;
             }
@@ -4409,6 +4420,79 @@ fn said_has_warning(s: &[u8]) -> bool {
 fn is_need_std_status(st: u64) -> bool {
     return ((st & 127) == 0) && (((st / 256) & 255) == 79);
 }
+// A discovery pass can finish some units and then request another standard
+// module (status 79). Recompiling the abandoned graph on a warm build can
+// miss different units depending on scheduling. Memoize only the requested
+// edges for this particular graph, never a successful build or an interface.
+fn discovery_key(store: &mut Cache, id: &BuildId, target: &[u8], groups: &[ModuleGroup], assets: &Assets) -> []u8 {
+    if assets.untracked || (store.root.len() == 0) { return []u8(); }
+    // The destination is not an input. Include the ordered resolved graph,
+    // not just the command-line sources: a transitive body can change demand.
+    program := cache_program_key(&mut store, id, target, "");
+    mut buf := copy("grail-cache-discovery 1\n");
+    push_bytes(&mut buf, asset_key(program, assets));
+    push_bytes(&mut buf, native::store_hash(store.cwd));
+    for g in groups.len() {
+        push_bytes(&mut buf, "\nmodule ");
+        push_bytes(&mut buf, groups[g].name);
+        for u in groups[g].uses.len() {
+            buf.push(32);
+            push_bytes(&mut buf, groups[g].uses[u]);
+        }
+        for f in groups[g].files.len() {
+            p := groups[g].files[f];
+            digest := cache_digest_file(&mut store, p);
+            if digest.len() != 64 { return []u8(); }
+            buf.push(10);
+            push_bytes(&mut buf, native::store_hash(p));
+            push_bytes(&mut buf, digest);
+        }
+    }
+    return native::store_hash(buf);
+}
+fn discovery_file(store: &mut Cache, key: &[u8], sources: &[[]u8], targets: &[[]u8]) {
+    if key.len() == 0 { return; }
+    mut edges := []u8();
+    for i in targets.len() {
+        push_bytes(&mut edges, sources[i]);
+        edges.push(32);
+        push_bytes(&mut edges, targets[i]);
+        edges.push(10);
+    }
+    mut record := copy("// grail-cache-discovery 1\n");
+    push_bytes(&mut record, native::store_hash(cat(key, edges)));
+    record.push(10);
+    push_bytes(&mut record, edges);
+    cache_record_put(&mut store, "discovery", key, record);
+}
+fn discovery_restore(store: &mut Cache, key: &[u8], sources: &mut [][]u8, targets: &mut [][]u8) -> bool {
+    if key.len() == 0 { return false; }
+    path := cache_record_path(store.root, "discovery", key);
+    if host::exists(path) == 0 { return false; }
+    text := read_if_present(path);
+    header := copy("// grail-cache-discovery 1\n");
+    n := header.len();
+    if !starts(text, header) || (text.len() <= n + 65) || (text[n + 64] != 10)
+        || !eq(text[n..n + 64], native::store_hash(cat(key, text[n + 65..]))) {
+        cache_quarantine_record(path);
+        return false;
+    }
+    rows := lines(text[n + 65..]);
+    for i in rows.len() {
+        w := words(item(&rows, i));
+        if w.len() == 0 { continue; }
+        if w.len() != 2 {
+            sources.clear();
+            targets.clear();
+            cache_quarantine_record(path);
+            return false;
+        }
+        sources.push(item(&w, 0));
+        targets.push(item(&w, 1));
+    }
+    cache_touch(store.root, "discovery", key);
+    return targets.len() != 0;
+}
 fn collect_need_std(
     dir: &[u8],
     groups: &[ModuleGroup],
@@ -5874,6 +5958,7 @@ fn link_objects(
 // over exactly what determines the artifact it names (docs/design/separate-compilation.md, "Stage 4
 // as built: a build cache"):
 //
+//   map/discovery/<key> a resolved graph needing another standard module           -> requested edges
 //   map/prog/<key>   every input the build reads, the compiler and the toolchain  -> the image
 //   map/lnk/<key>    the object set, the link inputs and the linker               -> the image
 //   map/mod/<key>    one module's inputs and the assembler                        -> its object
@@ -6126,6 +6211,7 @@ fn cache_ensure(c: &mut Cache) {
     host::mkdir(path_join(c.root, "map"));
     host::mkdir(path_join(c.root, "map/prog"));
     host::mkdir(path_join(c.root, "map/prog-check"));
+    host::mkdir(path_join(c.root, "map/discovery"));
     host::mkdir(path_join(c.root, "map/lnk"));
     host::mkdir(path_join(c.root, "map/mod"));
     host::mkdir(path_join(c.root, "map/unit"));
@@ -7075,7 +7161,7 @@ fn cache_gc(root: &[u8], cap: u64) -> []u64 {
             total += size;
         }
     }
-    kinds := [][]u8[copy("prog"), copy("prog-check"), copy("lnk"), copy("mod"), copy("unit"), copy("check")];
+    kinds := [][]u8[copy("prog"), copy("prog-check"), copy("lnk"), copy("mod"), copy("unit"), copy("check"), copy("discovery")];
     for k in kinds.len() {
         dir := path_join(path_join(root, "map"), item(&kinds, k));
         if host::exists(dir) == 0 {
@@ -7360,7 +7446,7 @@ fn cache_command(args: &[[]u8]) -> u64 {
         now := cache_generation(root);
         mut live_slots := gc_zero_slots(4096);
         mut live_names := [][]u8();
-        kinds := [][]u8[copy("prog"), copy("prog-check"), copy("lnk"), copy("mod"), copy("unit"), copy("check")];
+        kinds := [][]u8[copy("prog"), copy("prog-check"), copy("lnk"), copy("mod"), copy("unit"), copy("check"), copy("discovery")];
         for k in kinds.len() {
             dir := path_join(path_join(root, "map"), item(&kinds, k));
             if host::exists(dir) == 0 {
