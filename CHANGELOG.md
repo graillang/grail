@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Authority test harness:** forward `linkInputs` (for `lib/socket.grl` libc symbols) and `GRAIL_COMPILER` in `tools/test-authority.mjs` so all 127 authority checks link and pass.
 - **Phase 9:** record the clean `ddc99b93a` compiler pin, 58/61 frozen offline app replay, and fresh Gate 4 run from zero after retiring `489cb62ea` at 12,800 clean cases.
 - **Prover validator:** fix closure-parameter, `for`-pattern, self-shadowing, and sub-block skip soundness gaps in `compiler/validate.grl`, stop `vlin_gather_mode` at closure boundaries, and pin exact refusal sites and retained index checks across 128 prover attacks (110 forged-fact controls) and 2,398 strict composition cells.
 - **Cursor descent:** cover all 31 archived loop refusals, named-index and nested tree walks, alias and closure refusals, and stale lengths in the borrowing table. Distinguish the Trial 12 replay from a fresh trial.

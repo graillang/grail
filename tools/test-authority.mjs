@@ -3,10 +3,10 @@
 import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
-import { root, hostTarget, targetName, buildCompiler, assemble, execute } from './native.mjs';
+import { root, hostTarget, targetName, buildCompiler, assemble, execute, linkInputs } from './native.mjs';
 
 const target = targetName(process.argv[2] ?? hostTarget);
-const compiler = buildCompiler();
+const compiler = process.env.GRAIL_COMPILER || buildCompiler();
 const work = join(root, '.work/authority-tests', target);
 rmSync(work, { recursive: true, force: true });
 mkdirSync(work, { recursive: true });
@@ -36,7 +36,7 @@ function compile(name, entry, { deny = false, prior = false } = {}) {
 }
 function build(compiled, name) {
   const executable = join(compiled.directory, name);
-  return assemble(compiled.assembly, executable, target);
+  return assemble(compiled.assembly, executable, target, linkInputs(readFileSync(compiled.assembly, 'utf8'), compiled.directory));
 }
 function run(executable, cwd) {
   const result = execute(executable, [], target, { cwd });
@@ -353,7 +353,7 @@ fn main(root: authority::Root) -> !() {
   const cliAsm = join(cliDir, 'strict_cli.s');
   const cliBuild = runCompiler(['--target', target, '--forbid-ambient-host', cliAsm, cliSrc, ...standard, runtime, osRuntime], cliDir);
   assert.equal(cliBuild.status, 0, `strict CLI compile failed\n${cliBuild.stdout}${cliBuild.stderr}`);
-  const cliExe = assemble(cliAsm, join(cliDir, 'strict_cli'), target);
+  const cliExe = assemble(cliAsm, join(cliDir, 'strict_cli'), target, linkInputs(readFileSync(cliAsm, 'utf8'), cliDir));
   const cliRun = execute(cliExe, ['alpha'], target, { cwd: cliDir });
   assert.equal(cliRun.status, 0, `strict CLI run failed: ${cliRun.signal}\n${cliRun.stdout}${cliRun.stderr}`);
   ok('strict CLI stdout matches', cliRun.stdout.toString().trim() === 'argc=2 tag=5 copied=12 denied=2', cliRun.stdout.toString());
