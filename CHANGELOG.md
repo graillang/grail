@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Allocation lowering:** keep wrapped byte strides, zeroing and borrowed record addresses in MIR. Test the allocation effect, C pointer lifetime and alignment errors.
 - **Checked arithmetic sites:** retain exact operator positions in MIR, including indexed compound assignments. Keep numeric proof IDs out of the trap pointer argument on both backends.
 - **MIR coverage reports:** validate file and location tables without counting them as lowered bodies. Reject malformed or out-of-order tables and declarations after the trailer.
 - **Floating masks:** keep two- and four-lane comparisons, mask composition and bit-preserving selection in MIR. Exercise NaNs, signed zero, infinities and the high lane on both emitters.

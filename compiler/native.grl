@@ -75369,13 +75369,10 @@ fn cptr_record(c: &mut C, reference: u64, x: Val, writable: u64) -> Val {
     } else {
         observe(&mut c, x.t);
     }
-    // The slot's own word is the address of the record's fields: `deref` already loaded it out of
-    // the borrow - a whole binding's record pointer, or an embedded field's interior address - so
-    // the pointer is a word copy and not a projection of the record. For a byte sequence the slot
-    // holds a view record, one word further out, which is why `rt_view_ptr` reads that one.
-    get(&mut c, x.t, "%rax");
-    slot := save(&mut c);
+    // `deref` already got the record's address (possibly an embedded field), not a view
+    // or a slot whose address we need to take. Copy that word into a fresh loan holder.
     ty := intern_full(&mut c, 26, 0, writable, []u64());
+    slot := mir_word_copy(&mut c, x.t, ty);
     pointer_borrow(&mut c, slot, ty, reference, x.t, writable);
     return val(slot, ty);
 }
@@ -76368,9 +76365,6 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
         return val(imm(&mut c, 0), intern(&mut c, 2, 0));
     }
     if id == 49 {
-        // `alloc(T, n)`: `*mut T` over n zeroed elements. The element size is the one `add`/`sub`
-        // step by: the natural width of a sized integer, f32 and f64, one word for everything else.
-        // `alloc_uninit(T, n)` is the same block without the clearing pass.
         zeroed := !same(tok_text(&mut c, c.pos - 2), "alloc_uninit");
         raw_pointer_gate(&mut c, "alloc");
         elem := parse_type(&mut c);
@@ -76378,15 +76372,21 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
         nv := expr(&mut c, 0);
         expect(&mut c, ")");
         nx := deref(&mut c, nv);
-        if !integer(&mut c, nx.ty) {
-            fail(&mut c, "alloc takes an element count");
-        }
+        if !integer(&mut c, nx.ty) { fail(&mut c, "alloc takes an element count"); }
         size := ptr_stride(&mut c, elem);
+        c.mir_cov += 1;
         get(&mut c, nx.t, "%rax");
         o(&mut c, "movq $");
         on(&mut c, size);
         o(&mut c, ",%rcx\nimulq %rcx,%rax\n");
         total := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            word := c.mb.mod_mir.types.t_u64;
+            // Reuse the result slot for the stride. Scale at word width with wrap, like pointer add/sub.
+            mir_bridge::emit_const_int(&mut c.mb, total, word, size, 0);
+            mir_bridge::emit_binop(&mut c.mb, total, mir::OP_MUL, word, nx.t, total, mir::FLAG_WRAP, 0);
+        }
         pslot := invoke(&mut c, "rt_alloc_unzeroed", one(total));
         if zeroed {
             invoke(&mut c, "rt_zero", two(pslot, total));

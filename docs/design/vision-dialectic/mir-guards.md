@@ -125,3 +125,16 @@ emitters pass zero until they have an actual record. Passing ID 1 instead
 made both linked overflow probes segfault during error reporting. The core
 fixture keeps ID 777 in the dump but not the call. `bun tests/mir/arithmetic-traps.mjs "$G"` checks the ten trap messages and abort signals, including overflow and
 division by zero, rather than accepting an arbitrary failure.
+
+## Raw allocations and borrowed C records
+
+`bun tests/mir/alloc.mjs "$G"` exercises the default backend and both MIR
+paths. `alloc` and `alloc_uninit` evaluate the count once, multiply by the
+same byte stride as pointer arithmetic with word wrap, then clear the block
+only for `alloc`. The C record address is the dereferenced storage word,
+not the address of the binding. Copying that word must still create a fresh
+loan holder. `blocks`, `uninit` and `record` were missing from both MIR
+dumps before the fix. All five bodies now lower; two `is_null` controls
+still skip. Seven source errors cover unsafe context, count type, allocation
+effect, temporary addresses, conflicting reads/writes and escape. A raw
+load one byte past an aligned base must abort with the alignment diagnostic.
