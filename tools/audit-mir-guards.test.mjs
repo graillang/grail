@@ -120,7 +120,7 @@ bb0:
   ret %20
 }
 ; file`);
-const strict = (dump, notes = shadow, inputs = typed, plan = source) =>
+const strict = (dump, notes = shadow, inputs = typed, plan = 'grail source 1\n') =>
   inventory(dump, notes, inputs, plan, { requireTyped: true });
 
 test('require-typed accepts a shadow-only guard but not missing or empty evidence', () => {
@@ -146,4 +146,86 @@ test('require-typed refuses stale or extra checks in the optimized MIR', () => {
   const inputs = typed + 'sized bar 612067726c 5 6 47 4 2 64 1 23 checked\n';
   expect(strict(div, notes, inputs).surviving.present).toBe(3);
   expect(() => strict(div.replace('zero.check %2', 'zero.check %1'), notes, inputs)).toThrow();
+});
+
+// Unlike the multiset tests, supply a complete source body. The second
+// guard can disappear but the first may not, regardless of solver status.
+const repeated = mir.replace('; file', `fn @repeat(x: u64, d: u64) -> u64 {
+bb0:
+  %1: u64 = param #0
+  %2: u64 = param #1
+  zero.check %2 ; site 1 loc 1
+  %18: u64 = div %1, %2
+  %36: u64 = rem %18, %2
+  ret %36
+}
+; file`);
+const repeatNotes = `check repeat 13 1 1 105 0 0 2 0 0 0 checked
+check repeat 31 2 2 105 0 0 2 0 2 13 proved
+`;
+const repeatInputs = `word repeat 612067726c 3 2 47 1 2 13 checked
+word repeat 612067726c 4 5 37 3 2 31 checked
+`;
+const repeatPlan = `grail source 1
+fn repeat 612067726c 0 56 2 4 matched
+node 1 1 0 0 0 1 10
+node 2 1 0 0 1 1 18
+node 3 47 1 2 0 3 2
+node 4 37 3 2 0 4 5
+bind 3 18 13 checked
+bind 4 36 31 checked
+`;
+
+test('a checked source division needs a surviving guard before that exact use', () => {
+  const run = text => strict(text, repeatNotes, repeatInputs, repeatPlan).surviving;
+  const both = repeated.replace('  %36:', '  zero.check %2 ; site 2 loc 2\n  %36:');
+  expect(run(repeated).shadowOnly).toBe(1);
+  expect(run(both).shadowOnly).toBe(0);
+  for (const bad of [both.replace('  zero.check %2 ; site 1 loc 1\n', ''),
+    repeated.replace('div %1, %2', 'div %2, %1'), repeated.replace('rem %18', 'rem %1'),
+    repeated.replace('rem %18, %2', 'rem %18, %1'), repeated.replace('rem ', 'div '),
+    repeated.replace('param #1', 'param #0'), repeated.replace('ret %36', 'ret %18'),
+    repeated.replace('  %36:', '  br bb1\nbb1:\n  %36:')]) {
+    expect(() => run(bad)).toThrow();
+  }
+});
+
+// A surviving bounds check of the right index is not evidence that the
+// following unchecked address uses that index, base or byte stride.
+test('follow the checked index through the address, pointer, load and return', () => {
+  const access = body.replace('  bounds.check %2, %5 ; site 1 loc 1', `  %1: &u64 = param #0
+  %2: u64 = param #1
+  %3: u64 = op53 %1
+  %5: u64 = const.int 3
+  %6: u64 = const.int 8
+  bounds.check %2, %5 ; site 1 loc 1
+  %11: u64 = call @rt_aslotu(%3, %2, %6)
+  %12: *u64 = op54 %11
+  %21: u64 = load %12`);
+  const plan = source.replace('2 4 matched', '2 3 matched').replace(/^(?:node 4|bind 4) .*\n/gm, '');
+  const run = text => strict(text, shadow.replace(/^check foo 40 .+\n/m, ''),
+    typed.replace(/^fixed foo .* 40 checked\n/m, ''), plan);
+  expect(run(access).withSource.checked).toBe(1);
+  for (const bad of [access.replace('op53 %1', 'op53 %2'), access.replace('const.int 3', 'const.int 4'),
+    access.replace('const.int 8', 'const.int 1'), access.replace('%3, %2, %6', '%3, %6, %2'),
+    access.replace('op54 %11', 'op54 %3'), access.replace('load %12', 'load %1'),
+    access.replace('  ret %21', '  ret %2'), access.replace(/^  bounds.check .+\n/m, '')]) {
+    expect(() => run(bad)).toThrow();
+  }
+});
+
+test('recompute a folded result even after both literal operands disappear', () => {
+  const dump = body.replace('; file', `fn @scalar() -> u64 {
+bb0:
+  %13: u64 = const.int 21
+  ret %13
+}
+; file`);
+  const plan = scalar.replace('59 1 3', '59 0 3').replace('1 1 0 0 0', '1 2 0 0 3').replace('3 47', '3 42');
+  const run = (text, src = plan) => strict(text, shadow, typed, src);
+  expect(run(dump).bindings.constant).toBe(1);
+  expect(() => run(dump.replace('const.int 21', 'const.int 20'))).toThrow();
+  expect(() => run(dump, plan.replace('0 7 3', '0 8 3'))).toThrow();
+  expect(() => run(body)).toThrow();
+  expect(run(dump.replace('const.int 21', 'const.int 3'), plan.replace('0 7 3', '0 1 3')).bindings.constant).toBe(1);
 });

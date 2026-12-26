@@ -1009,3 +1009,28 @@ passes 69 assertions. All 14 guard fixtures pass on four dump paths. The
 addition to** their specific site, operation and runtime controls. t16
 83/83, all 18 tables 2,315/2,315. Default inventory JSON unchanged on the
 three units. No compiler, generator or library changes.
+
+## Final data flow of matched bodies
+
+At `1973a3ef5` deleting the first `zero.check` in `tests/mir/ledger.grl`'s
+`pair` dump passed `--require-typed`: the multiset comparison counted it as
+one more missing check. This happens even with unchanged shadow and typed
+reports. The new reader test failed (7/8). With the same mutation the
+reader now reports `f_4_main_pair unguarded divisor %1`.
+
+For **matched** straight-line source plans the required mode also replays
+ordered data flow against the final dump. Check parameter types and
+ordinals, constants, operation results and return value. A removed zero
+check needs the same previously checked SSA divisor in that one block or
+a nonzero constant derived from the source plan. The solver's status is
+not a premise. For shared reads, check the full sequence from the base
+through the bounds check and unchecked address to the loaded word. For
+folded results require the recomputed word even if both input literals
+are gone. Unexpected instructions, control flow and changed IDs fail
+closed. This is intentionally narrower than a general optimizer proof.
+
+`bun test tools/audit-mir-guards.test.mjs`: 93 assertions. All 56 dumps
+and all three replay units retained their counts. 83/83 in t16 and
+2,315/2,315 strict. Only two application functions have a matched plan;
+this verifier does **not** justify the other bodies' missing guards or
+establish that the source plans themselves are complete.

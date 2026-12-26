@@ -2,6 +2,7 @@
 // Reconcile a single --dump-mir output and its three sidecars. Do not
 // follow source paths in the dump or count two views of a check twice.
 import assert from 'node:assert/strict';
+import { verifyFlow } from './audit-mir-flow.mjs';
 import { readFileSync } from 'node:fs';
 
 const subop = new Map([['43', '10'], ['45', '11'], ['42', '12']]);
@@ -124,7 +125,7 @@ function definitions(fn) {
 function ledger(text, checks, indexed, counts, bindings) {
   const [version, ...blocks] = text.split('\nfn ');
   assert.equal(version, blocks.length ? 'grail source 1' : 'grail source 1\n');
-  const used = new Set(), matched = new Set();
+  const used = new Set(), matched = new Map();
   for (const [j, block] of blocks.entries()) {
     const [head, ...body] = rows(j + 1 === blocks.length ? block : block + '\n');
     const [fn, path, start, end, arity, root, status] = head;
@@ -160,7 +161,7 @@ function ledger(text, checks, indexed, counts, bindings) {
     const binds = body.slice(nodes.length);
     if (status !== 'matched') { assert.equal(binds.length, 0); continue; }
     assert.ok(!matched.has(fn), `duplicate match: ${fn}`);
-    matched.add(fn);
+    matched.set(fn, { nodes, binds, root, literals });
     const bind = definitions(fn);
     for (const row of binds) {
       const [tag, id, result, witness, reason] = row, n = ops.get(id);
@@ -206,7 +207,7 @@ function ledger(text, checks, indexed, counts, bindings) {
   for (const [k, g] of checks) {
     if (matched.has(g.fn)) assert.ok(used.has(k), `unbound check: ${k}`);
   }
-  return used;
+  return { used, matched };
 }
 
 // Shadow runs before the last optimizations. A check can disappear in the
@@ -223,7 +224,7 @@ function instruction({ id, loc, kind, op, ty, a, b }) {
   if (kind === '105') return `zero.check %${a}${site}`;
   return `%${id}: ${widths.get(ty)} = overflow.check %${a}, %${b}${site} op ${names.get(op)}`;
 }
-function surviving(mir, checks, indexed) {
+function surviving(mir, checks, indexed, matched) {
   assert.ok(checks.size > 0, 'empty shadow guard inventory');
   const expected = new Map(), bodies = new Set();
   for (const [k, g] of checks) {
@@ -231,15 +232,24 @@ function surviving(mir, checks, indexed) {
     const line = `${g.fn}  ${instruction(g)}`;
     expected.set(line, (expected.get(line) ?? 0) + 1);
   }
-  let fn, present = 0;
-  for (const line of mir.split('\n')) {
+  let fn, present = 0, start;
+  const lines = mir.split('\n');
+  for (const [pos, line] of lines.entries()) {
     if (line.startsWith('fn @')) {
       const head = /^fn @([^ (]+)\(.*\) -> .+ \{$/.exec(line);
       assert.ok(head && !fn && !bodies.has(head[1]), `unexpected function: ${line}`);
       fn = head[1];
       bodies.add(fn);
+      start = pos;
     } else if (line === '}') {
       assert.ok(fn, 'unexpected end of function');
+      if (matched.has(fn)) {
+        verifyFlow(fn, lines.slice(start, pos), matched.get(fn), (id, divisor) => {
+          const { loc, a } = checks.get(key(fn, id));
+          if (divisor) assert.equal(a, divisor, `${fn} divisor at site ${loc}`);
+          return `site ${loc} loc ${loc}`;
+        });
+      }
       fn = undefined;
     } else if (line.includes('.check ') || line.includes(' ; site ')) {
       const k = fn + line;
@@ -249,6 +259,7 @@ function surviving(mir, checks, indexed) {
     }
   }
   assert.ok(!fn && present > 0, 'unterminated function or no surviving checks');
+  for (const fn of matched.keys()) assert.ok(bodies.has(fn), `missing matched body: ${fn}`);
   for (const { fn } of checks.values()) assert.ok(bodies.has(fn), `missing body for ${fn}`);
   return { present, shadowOnly: checks.size - present };
 }
@@ -262,14 +273,14 @@ export function inventory(mir, shadow, typed, source, { requireTyped = false } =
   const bindings = { checked: 0, constant: 0, prior: 0 };
   const checks = guards(mir, shadow, all);
   const indexed = decisions(typed, checks, inputs);
-  const used = ledger(source, checks, indexed, declarations, bindings);
+  const { used, matched } = ledger(source, checks, indexed, declarations, bindings);
   for (const [k, g] of indexed) {
     count(withTyped, g.status);
     if (used.has(k)) count(withSource, g.status);
   }
   const report = { declarations, bindings, inputs, all, withTyped, withSource,
     withoutTyped: checks.size - indexed.size, withoutSource: checks.size - used.size };
-  if (requireTyped) report.surviving = surviving(mir, checks, indexed);
+  if (requireTyped) report.surviving = surviving(mir, checks, indexed, matched);
   return report;
 }
 

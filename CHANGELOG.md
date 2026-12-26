@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Guard audit:** replay the data flow of matched word and array bodies in final MIR. Reject dropped divisor checks without an earlier guard of the same value or a nonzero constant.
 - **Guard inventory:** add `--require-typed` to require typed witnesses for all shadow guards and reconcile surviving MIR checks. Run it on all 28 linked guard fixtures in table 16.
 - **Design evidence:** record the qualified-constant and guard results, unchanged 40/41 offline app replay and fresh Gate 4 pin at `066ab3ae9`.
 - **MIR audit:** match checked word additions with converted operands and byte additions with an inferred ASCII literal. Keep plain additions out of the guard count.
