@@ -827,6 +827,81 @@ pub fn emit_deref_store(b: &mut MirBridge, ptr_slot: u64, val_slot: u64, elem_ty
     _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, pv, vv, loc_id);
 }
 
+// simd_elements checks the last lane, saturating to UINT64_MAX on carry.
+// A wrapping last lane would let an invalid slice index pass its bounds check.
+pub fn emit_simd_last_index(b: &mut MirBridge, dst: u64, index: u64, lanes: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    bb := open_bb(&mut b);
+    fid := cur_fid(&b);
+    ty := b.mod_mir.types.t_u64;
+    start := load_slot(&mut b, index, ty, loc_id);
+    delta := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, ty, lanes - 1, loc_id);
+    last := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ADD, ty, start, delta, 0, 0, 0, loc_id);
+    carry := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_ICMP, b.mod_mir.types.t_bool, last, start, 0, mir::CC_LT, 0, loc_id);
+    max := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, ty, 18446744073709551615, loc_id);
+    res := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_SELECT, ty, carry, max, last, 0, 0, loc_id);
+    store_slot_val(&mut b, dst, res, ty, loc_id);
+}
+
+// Frame vectors are addresses, not SIMD SSA values. Native MIR only transfers
+// 16 bytes for MT_SIMD, and the frame may be only word-aligned. Use the same
+// strict, ordered f64 operations for both widths and both backends.
+fn f64_lane_ptr(b: &mut MirBridge, base: u64, lane: u64, loc_id: u64) -> u64 {
+    if lane == 0 { return base; }
+    fid := cur_fid(&b);
+    bb := cur_bb(&b);
+    off := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, b.mod_mir.types.t_u64, lane * 8, loc_id);
+    return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BYTE_PTR, b.mod_mir.types.t_ptr_u8, base, off, 0, 0, 0, loc_id);
+}
+
+pub fn emit_simd_f64(b: &mut MirBridge, op: &[u8], lanes: u64, dst: u64, lhs: u64, rhs: u64, scalar: u64, lane: u64, loc_id: u64) {
+    if !in_func(&b) { return; }
+    ty := b.mod_mir.types.t_f64;
+    if bytes_eq(op, "lane") {
+        emit_byte_offset_load(&mut b, dst, lhs, lane * 8, ty, false, loc_id);
+        return;
+    }
+    if bytes_eq(op, "splat") {
+        for i in lanes {
+            emit_byte_offset_store(&mut b, dst, i * 8, scalar, ty, loc_id);
+        }
+        return;
+    }
+    bb := open_bb(&mut b);
+    fid := cur_fid(&b);
+    ptr := b.mod_mir.types.t_ptr_u8;
+    if bytes_eq(op, "copy") || bytes_eq(op, "copya") || bytes_eq(op, "copyd") {
+        // Assignment can name the same storage on both sides.
+        dv := load_slot(&mut b, dst, ptr, loc_id);
+        sv := load_slot(&mut b, lhs, ptr, loc_id);
+        len := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, b.mod_mir.types.t_u64, lanes * 8, loc_id);
+        _ := mir::emit_memmove(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, dv, sv, len, 8, loc_id);
+        return;
+    }
+    mut code := 0;
+    if bytes_eq(op, "add") { code = mir::OP_FADD; }
+    else if bytes_eq(op, "sub") { code = mir::OP_FSUB; }
+    else if bytes_eq(op, "mul") { code = mir::OP_FMUL; }
+    else if bytes_eq(op, "div") { code = mir::OP_FDIV; }
+    else {
+        mark_unsupported(&mut b, op);
+        return;
+    }
+    // Arithmetic always has a fresh destination, distinct from both inputs.
+    dv := load_slot(&mut b, dst, ptr, loc_id);
+    av := load_slot(&mut b, lhs, ptr, loc_id);
+    bv := load_slot(&mut b, rhs, ptr, loc_id);
+    for i in lanes {
+        ap := f64_lane_ptr(&mut b, av, i, loc_id);
+        bp := f64_lane_ptr(&mut b, bv, i, loc_id);
+        dp := f64_lane_ptr(&mut b, dv, i, loc_id);
+        x := mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, ty, ap, loc_id);
+        y := mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, ty, bp, loc_id);
+        z := mir::emit(&mut b.mod_mir.funcs[fid], bb, code, ty, x, y, 0, 0, 0, loc_id);
+        _ := mir::emit_store(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, dp, z, loc_id);
+    }
+}
+
 pub fn emit_byte_offset_load(b: &mut MirBridge, dst_slot: u64, base_slot: u64, byte_off: u64, elem_ty: u64, addr_only: bool, loc_id: u64) {
     if !in_func(&b) { return; }
     bb := open_bb(&mut b);

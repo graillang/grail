@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR f64x2/f64x4:** lower arithmetic, splats, lane access, copies and checked loads/stores through ordered f64 lanes. Keep unsupported vector operations on the original path. `bun tests/simd/mir_f64.mjs /absolute/path/to/grail` checks strict source lowering, backend code, output, seven guard traps and fallback on both emitters.
 - **MIR coverage:** warning text is not an unlowered machine instruction. Keep `W0007` and the checked body; a subsequent native-only call still causes a skip. `bun tools/test-mir-warning.mjs /absolute/path/to/grail` covers all four backend selections.
 - **MIR statistics and strict mode:** report bypassed function ABIs, native-only closures and generated drop helpers. Explicit requests activate coverage tracking without a MIR backend; diagnostic dumps no longer count unmirrored instructions as lowered. `bun tools/audit-mir-ownership.mjs /absolute/path/to/grail --test` checks both emitters and ordinary output parity.
 - **Scratch app tests:** run reviewed Mothership, Borg and Abundance tests in private Linux environments and record separate build and execution results, including the failing pre-migration control. [Evidence](docs/design/phase9-own-tests.md).
