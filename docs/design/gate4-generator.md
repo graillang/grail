@@ -134,3 +134,9 @@ This is a new run, not a pass.
 Linux x86-64 `ddc99b93a`, release SHA-256
 `b342134bd1b351e740ba06204ff78f4b69b30a7690663a24b6992b1c8467bbb5`.
 The release build passed its output comparison and corpus slice, `bun test tools/gate4.test.mjs` passed 5/5 (3,969 assertions), and a separate 32-case smoke resumed at 32/32. The dedicated checkout matched `compiler/`, `lib/` and the generator. The [runner](../../tools/gate4.md) started from zero with 12 jobs, batch 16, all modes and paired coded refusals. Only validated receipts under `.work/gate4-ddc99b93a/run/logs/` count toward the million. The 12,800 clean cases (0 failures) on the retired `489cb62ea` pin and the 32-case smoke run do not. This records the start of the run, not a pass.
+
+## SWAR and match-budget pin
+
+Linux x86-64 `53944bc25` (including the `a0bde54a6` `lib/strings.grl` SWAR carry-borrow fix, `a82e69a82` `AB_COVERAGE` match-exhaustiveness work-budget restoration, and `53944bc25` tool-test updates), release SHA-256
+`57f647613e864e19cce7a7673717f1e08097682168c14bdc5a0a36dd284808a7`.
+The release build passed its output comparison and corpus slice, `bun test tools/gate4.test.mjs` passed 5/5, `bun tools/test-fuzz-differential.mjs` passed all 168 exact pairs and synthetic fault controls, and a separate 32-case smoke resumed at 32/32 (`e4fdddcb8324bc5a0f90bac7e960eba084228ed5df0f701109ce1ebdbc14427b`). The dedicated checkout matched `compiler/`, `lib/` and the generator. The [runner](../../tools/gate4.md) started from zero (`3283f710afe8bf626a3d9de70cb705df0fafb4050f65298928af8feaf4d9523a`) with 8 jobs (resumable to 12 jobs when idle), batch 16, all modes and paired coded refusals. Only validated receipts under `.work/gate4-53944bc25/run/logs/` count toward the million. The 6,656 clean cases (0 failures) on the retired `ddc99b93a` pin and the 32-case smoke runs on `a0bde54a6` and `53944bc25` do not. This records the start of the run, not a pass.
