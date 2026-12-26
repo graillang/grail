@@ -76814,17 +76814,16 @@ fn fx_parallel_dispatch(c: &mut C, fty: u64, input: u64, name: &[u8], args: []u6
 // A runtime call that drops elements through the dropper it is handed (FX_EDGE_DROPS): the dropper
 // is recorded as this body's own call, so a lock callback that shortens a vector of records is
 // judged by what their drops do, not refused for the runtime's call through a value.
-fn fx_drop_dispatch(c: &mut C, dropper: &[u8], name: &[u8], args: []u64) -> u64 {
-    if dropper.len() == 0 {
-        return invoke(&mut c, name, args);
-    }
+fn fx_drop_dispatch(c: &mut C, dropper: &[u8], name: &[u8], args: []u64) {
+    // The final argument is the address of the very helper charged to the caller.
+    mut args := args;
+    args.push(mir_func_addr(&mut c, dropper));
     fx_edge(&mut c, dropper, 0);
     dispatch := c.fx_edge_kind.len();
-    slot := invoke(&mut c, name, args);
+    invoke(&mut c, name, args);
     if dispatch < c.fx_edge_kind.len() {
         c.fx_edge_kind[dispatch] = c.fx_edge_kind[dispatch] | FX_EDGE_DROPS;
     }
-    return slot;
 }
 // `xs.par_split(chunks, f)` over `&mut [T]`: the exclusive-slice shape of the pool, and the one
 // Abundance's geometry work wants. The caller's slice is split by the runtime into `chunks`
@@ -92891,36 +92890,17 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             }
             if is_byte {
                 invoke(&mut c, "rt_bytes_truncate", two(xt, keep));
-                return val(imm(&mut c, 0), 1);
-            }
-            mut dropper := imm(&mut c, 0);
-            mut dropper_sym := []u8();
-            // A word element's dropper (an inline element is dropped in place below).
-            if needs_drop(&mut c, elem) && (width == 0) {
-                dropper_sym = dropper_symbol(&mut c, elem);
-                o(&mut c, "leaq ");
-                push_bytes(&mut c.out, dropper_sym);
-                o(&mut c, "(%rip),%rax\n");
-                dropper = save(&mut c);
-            }
-            if (width != 0) && frame_drops(&mut c, elem) {
-                // Inline elements that own something are dropped in place as they go.
-                inplace_sym := drop_in_place_ref(&mut c, elem);
-                o(&mut c, "leaq ");
-                push_bytes(&mut c.out, inplace_sym);
-                o(&mut c, "(%rip),%rax\n");
-                inplace := save(&mut c);
-                mut args := three(xt, keep, imm(&mut c, width));
-                args.push(inplace);
-                fx_drop_dispatch(&mut c, inplace_sym, "rt_vec_truncatew", args);
-                return val(imm(&mut c, 0), 1);
-            }
-            if (code != 0) || (width != 0) || !needs_drop(&mut c, elem) {
-                // Drop-free word, 4-byte and plain inline elements own nothing: shortening is setting the length.
+            } else if (width != 0) && frame_drops(&mut c, elem) {
+                // Inline owners are dropped at their address, not freed as boxes.
+                sym := drop_in_place_ref(&mut c, elem);
+                fx_drop_dispatch(&mut c, sym, "rt_vec_truncatew", three(xt, keep, imm(&mut c, width)));
+            } else if (code != 0) || (width != 0) || !needs_drop(&mut c, elem) {
+                // Drop-free elements: shortening is setting the length.
                 invoke(&mut c, "rt_vec_truncate4", two(xt, keep));
-                return val(imm(&mut c, 0), 1);
+            } else {
+                sym := dropper_symbol(&mut c, elem);
+                fx_drop_dispatch(&mut c, sym, "rt_vec_truncate", two(xt, keep));
             }
-            fx_drop_dispatch(&mut c, dropper_sym, "rt_vec_truncate", three(xt, keep, dropper));
             return val(imm(&mut c, 0), 1);
         }
         if same(name, "remove") {

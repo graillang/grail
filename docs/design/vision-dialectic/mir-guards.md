@@ -69,3 +69,15 @@ The 12 new cells failed with the preceding `00b300218` compiler: missing
 bodies in ten, wrong arithmetic diagnostics in two. With the combined changes
 all 20 pass and `--strict` passes 2,208/2,208 cells. This checks selected
 operations, not the 95% application requirement or the ownership verifier.
+
+## Truncating owned vectors
+
+`bun tests/mir/vec-truncate/check.mjs "$G"` emits and executes both MIR paths.
+The word and inline cases previously fell back at the dropper address load.
+Both now charge the actual helper's effects, pass its address last to the
+runtime, and drop the removed tail backwards. Thirteen drops in the fixture
+include repeated clear, drop order within a pair and fresh values at exit.
+A no-allocation caller with an allocating drop still fails with E6221. Plain
+words and byte vectors do not acquire a helper. The native glue itself still
+counts as skipped: `--mir-strict` correctly rejects the owned unit even
+though all four source bodies are present. This is not an ownership proof.
