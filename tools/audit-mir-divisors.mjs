@@ -34,6 +34,7 @@ function graph(fn, lines) {
       const jump = /^  br (bb\d+)$/.exec(line) ?? /^  condbr %\d+, (bb\d+), (bb\d+)$/.exec(line);
       if (jump) bb.next = [...new Set(jump.slice(1))];
       else assert.ok(/^  (?:ret(?: %\d+)?|unreachable)$/.test(line), `${fn} unsupported terminator: ${line}`);
+      bb.condition = /^  condbr (%\d+),/.exec(line)?.[1];
       bb.end = pos;
       bb = undefined;
     } else assert.ok(!line.startsWith('  %') && !line.includes(' = '), `${fn} bad definition: ${line}`);
@@ -57,7 +58,7 @@ function graph(fn, lines) {
 // guard, stop the search also at the definition: an earlier visit to a
 // loop header checked a different dynamic value. Walk each block at most
 // once per query, with a separate cursor for the initial partial block.
-function covers(def, use, guard) {
+function covers(def, use, guard, edge) {
   function stop(bb, before) {
     const check = bb.guards.get(def.id);
     if (guard && check < before && (def.bb !== bb || def.pos < check)) return true;
@@ -66,13 +67,49 @@ function covers(def, use, guard) {
   }
   const local = stop(use.bb, use.pos);
   if (local !== undefined) return local;
-  const pending = new Set(use.bb.prev);
+  const pending = new Set();
+  function visit(bb) {
+    for (const pred of bb.prev) {
+      if (!pending.has(pred) && !edge?.(pred, bb)) pending.add(pred);
+    }
+  }
+  visit(use.bb);
   for (const block of pending) {
     const done = stop(block, block.end);
     if (done === false) return false;
-    if (done !== true) for (const pred of block.prev) pending.add(pred);
+    if (done !== true) visit(block);
   }
   return true;
+}
+
+// Ask whether this particular edge is impossible when the divisor
+// equals zero. Interpret constants at the comparison width, not as the
+// unsigned decimal bit pattern printed in the dump.
+function integer(def) {
+  const literal = /^const\.int (\d+)$/.exec(def.expr);
+  if (!literal) return undefined;
+  const narrow = def.type.startsWith('i') ? BigInt.asIntN : BigInt.asUintN;
+  return narrow(Number(def.type.slice(1)), BigInt(literal[1]));
+}
+
+function excludesZero(defs, operand, d, pred, target) {
+  if (pred.next.length !== 2) return false;
+  const cmp = defs.get(pred.condition);
+  if (cmp?.bb !== pred || cmp.type !== 'bool') return false;
+  const test = /^icmp (%\d+), (%\d+) ; cc ([0-5])$/.exec(cmp.expr);
+  if (!test || (test[1] !== d.id && test[2] !== d.id)) return false;
+  const lhs = operand(test[1], d.type, cmp), rhs = operand(test[2], d.type, cmp);
+  // Put d on the left. CC_EQ, NE, LT, LE, GT, GE in mir.grl.
+  const cc = lhs === d ? +test[3] : [0, 1, 4, 5, 2, 3][test[3]];
+  const other = lhs === d ? rhs : lhs;
+  const value = other === d ? 0n : integer(other);
+  const taken = pred.next[0] === target.id;
+  if (value === undefined) {
+    // d > x, or !(d <= x), for arbitrary unsigned x.
+    return d.type.startsWith('u') && (taken ? cc === 4 : cc === 3);
+  }
+  const atZero = [0n === value, 0n !== value, 0n < value, 0n <= value, 0n > value, 0n >= value];
+  return taken !== atZero[cc];
 }
 
 export function auditDivisors(fn, lines, totals, required) {
@@ -98,9 +135,9 @@ export function auditDivisors(fn, lines, totals, required) {
       }
       assert.equal(incoming.size, 0, `${fn} missing input to ${d.id}`);
     }
-    const literal = /^const\.int (\d+)$/.exec(d.expr);
-    if (literal && BigInt.asUintN(Number(d.type.slice(1)), BigInt(literal[1])) !== 0n) totals.constant++;
+    if (integer(d)) totals.constant++;
     else if (covers(d, use, true)) totals.guarded++;
+    else if (covers(d, use, true, (p, t) => excludesZero(defs, operand, d, p, t))) totals.branch++;
     else {
       assert.ok(!required, `${fn} ${use.bb.id} ${use.id} unresolved divisor ${d.id}`);
       totals.unresolved.push({ fn, block: use.bb.id, result: use.id, divisor: d.id });

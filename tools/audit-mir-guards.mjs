@@ -289,7 +289,7 @@ export function inventory(mir, shadow, typed, source, { requireTyped = false, re
   const report = { declarations, bindings, inputs, all, withTyped, withSource,
     withoutTyped: checks.size - indexed.size, withoutSource: checks.size - used.size };
   if (requireTyped || requireDivisors) {
-    report.divisors = { guarded: 0, constant: 0, unresolved: [] };
+    report.divisors = { guarded: 0, constant: 0, branch: 0, unresolved: [] };
     report.surviving = surviving(mir, checks, indexed, matched, report.divisors, requireDivisors);
   }
   if (sources || templates) report.origins = origins(sources, records, matched, templates);

@@ -341,7 +341,7 @@ const divisors = (text, requireDivisors = true) => inventory(text, repeatNotes, 
   'grail source 1\n', { requireTyped: true, requireDivisors }).divisors;
 
 test('guard the actual integer divisor on every path, not just one incoming edge', () => {
-  expect(divisors(split)).toEqual({ guarded: 2, constant: 0, unresolved: [] });
+  expect(divisors(split)).toEqual({ guarded: 2, constant: 0, branch: 0, unresolved: [] });
   const missing = split.replace('  zero.check %2 ; site 2 loc 2\n', '');
   expect(divisors(missing, false).unresolved).toEqual([
     { fn: 'repeat', block: 'bb3', result: '%18', divisor: '%2' },
@@ -398,4 +398,59 @@ bb0:
 bb1:
   %2: u64`).replace('  %18:', '  br bb2\nbb2:\n  %18:');
   expect(() => run(bypass)).toThrow();
+});
+
+
+// There is still a valid zero check on the return-only arm. It cannot
+// justify either operation on the other arm.
+function compareEdge(cc, yes, { left = '%2', right = '%3', type = 'u64', constant = '0' } = {}) {
+  const [yesBlock, noBlock] = yes ? ['bb2', 'bb1'] : ['bb1', 'bb2'];
+  return repeated.replace('  zero.check', `  %3: u64 = const.int ${constant}
+  %4: bool = icmp ${left}, ${right} ; cc ${cc}
+  condbr %4, ${yesBlock}, ${noBlock}
+bb1:
+  zero.check`).replace('  %18:', '  ret %1\nbb2:\n  %18:').replaceAll('u64', type);
+}
+
+test('branch evidence needs the exact integer predicate, width, direction and arm', () => {
+  // Against zero, if both operands were zero, the branch would be taken
+  // for EQ, LE and GE. Only the opposite edge can exclude zero.
+  for (const [cc, trueAtZero] of [true, false, false, true, false, true].entries()) {
+    for (const pair of [{}, { left: '%3', right: '%2' }]) {
+      expect(divisors(compareEdge(cc, !trueAtZero, pair)).branch).toBe(2);
+      expect(() => divisors(compareEdge(cc, trueAtZero, pair))).toThrow();
+    }
+  }
+  const yes = compareEdge(1, true);
+  for (const bad of [yes.replace(' ; cc 1', ''), yes.replace(' ; cc 1', ' ; cc 9'),
+    yes.replace('icmp %2', 'icmp %1'), yes.replace('%4, bb2, bb1', '%4, bb2, bb2'),
+    yes.replace('condbr %4', 'condbr %1'), yes.replace('bool = icmp', 'u64 = icmp'),
+    yes.replace('%3: u64', '%3: u32'), yes.replace('  ret %1', '  br bb2').replace('  zero.check %2 ; site 1 loc 1\n', '')]) {
+    expect(() => divisors(bad)).toThrow();
+  }
+  // d > x implies nonzero for unsigned x, not signed x. A literal -1
+  // also cannot exclude signed zero on the greater-than arm.
+  expect(divisors(compareEdge(4, true, { right: '%1' })).branch).toBe(2);
+  expect(() => divisors(compareEdge(4, true, { right: '%1', type: 'i64' }))).toThrow();
+  expect(() => divisors(compareEdge(4, true, { type: 'i8', constant: '255' }))).toThrow();
+  expect(divisors(compareEdge(0, true, { constant: '1' })).branch).toBe(2);
+  expect(() => divisors(compareEdge(0, true, { type: 'u8', constant: '256' }))).toThrow();
+});
+
+
+test('an edge fact cannot outlive a redefinition or cover both arms of a join', () => {
+  const loop = compareEdge(1, true).replace('  %2: u64 = param #1', `  %5: u64 = param #1
+  br bb4
+bb4:
+  %2: u64 = phi [bb0: %5], [bb2: %36]`).replace('  ret %36', '  br bb4');
+  expect(divisors(loop).branch).toBe(2);
+  expect(() => divisors(loop.replace('bb2, bb1', 'bb1, bb2'))).toThrow(/unresolved divisor/);
+  const join = compareEdge(1, true).replace('  ret %1', '  br bb2');
+  expect(divisors(join).branch).toBe(2);
+  // The missing edge has no guard. Keep a check on the good edge
+  // so rejection cannot be caused by an empty final guard inventory.
+  const bypass = join.replace('  zero.check %2 ; site 1 loc 1\n', '')
+    .replace('condbr %4, bb2, bb1', 'condbr %4, bb3, bb1')
+    .replace('bb1:\n', 'bb3:\n  zero.check %2 ; site 1 loc 1\n  br bb2\nbb1:\n');
+  expect(() => divisors(bypass)).toThrow(/unresolved divisor/);
 });

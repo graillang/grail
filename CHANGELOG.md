@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR:** preserve integer predicates in dumps. Check divisor facts on the actual branch edge and require full nonzero evidence in the linked guard fixtures.
 - **Guard audit:** track every final integer divisor across branches and backedges. `--require-typed` lists unresolved uses, and `--require-divisors` rejects them.
 - **Offline app tests:** expand Mothership from 5 to 25 selected cases. Both compiler pins pass 22; the same three runtime assertions fail.
 - **Guard audit:** `--template FILE.iface DUMP` checks virtual positions using explicitly supplied interface dumps. Report ambiguous implementations separately from matches.

@@ -1152,3 +1152,48 @@ front end discharges the condition but the dump omits the `icmp`
 predicate. All linked guard fixtures also include `u64.checked_div`
 from `lib/scalar.grl`, with the same limitation. The 28 t16 guard cases
 pin the exact unresolved sites; strict 83/83 and 2,315/2,315 overall.
+
+## Integer comparison edges
+
+Two opposite comparisons used to have identical textual MIR. The final
+`icmp` line now ends in `; cc N`, where N is 0 for equality, 1 for
+inequality, then 2, 3, 4 and 5 for `<`, `<=`, `>` and `>=`. This is a
+change to `--dump-mir`, not to emitted code or guard removal.
+
+When a check or constant is insufficient, the divisor audit tests each
+incoming edge separately. A conditional branch must use a Boolean
+comparison from that predecessor with distinct successors. Check availability
+and types again at the comparison. Normalize the divisor to the left,
+interpret any other literal at its signed or unsigned width, and ask
+whether the observed edge is possible with a **zero** divisor. A dynamic
+unsigned `x` also rules out zero on `d > x` or `!(d <= x)`. Never infer
+an edge fact from an unannotated comparison, even on an older dump.
+A fact cannot cross a fresh definition. A `branch` result may use both
+edge and guard evidence. No call name or load identity is trusted.
+
+| Unit | Predicates printed | Guarded | Constant | Branch | Unresolved |
+|---|---:|---:|---:|---:|---:|
+| Borg | 59,183 | 72 | 177 | 12 | 1 |
+| Mothership | 55,052 | 1,019 | 690 | 27 | 21 |
+| Abundance main only | 7,212 | 17 | 63 | 1 | 0 |
+
+Against `066ab3ae9`, all three original MIR files are reproduced exactly
+by removing only the predicate suffixes. Both assembly outputs, LLVM IR,
+typed, shadow and source reports were byte-identical. Of 62 previously
+unresolved final uses, 40 now have branch evidence. This does not change
+the shadow score or count as an independent source proof.
+
+`bun tests/mir/shadow.mjs "$G"`: `066ab3ae9` fails the six-operator
+fixture because equality and inequality print the same. All four dump
+paths now reject ten changed shadow reports and a changed predicate,
+and pass linked execution. `bun test tools/audit-mir-guards.test.mjs`:
+19/19, 185 assertions including false edges, swapped operands, signedness,
+PHI backedges and bypasses. All 56 standalone and 28 linked guard cases
+now require **no unresolved divisors**, including `branch` and the linked
+`checked_div`. The old compiler failed all 28 of these
+cells. Now strict t16 83/83; matrix 2,315/2,315. Surface 57/57, Gate 3
+6/6, 107/107 refusals, 89/89 forged and two positive controls. Proof,
+shadow and typed controls passed in dev and release. The ownership audit
+still reports four lost distinctions and four skipped drop helpers.
+All three scratch apps built and passed `grail check`. No app tests
+are inferred from build or check results.

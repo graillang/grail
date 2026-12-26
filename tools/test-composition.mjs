@@ -992,7 +992,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['decisions', 'mir/word-decisions', ['branch', 'apply', 'checked', 'main'], ''],
       ['shared', 'mir/shared-ledger', ['read4', 'plus', 'at', 'tail', 'main'], ''],
       ['ledger', 'mir/ledger', ['pair', 'repeat', 'plain', 'mult', 'folded', 'main'], ''],
-      ['shadow', 'mir/shadow', ['repeated', 'branch', 'changed', 'stale', 'main'], ''],
+      ['shadow', 'mir/shadow', ['repeated', 'branch', 'changed', 'stale', 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'main'], ''],
       ['chan_slots', 'mir/chan-slot-read', [], 'drop 1\ndone\ndrop 2'],
       ['unit', 'mir/unit-call', ['tick', 'work', 'main'], ''],
       ['sites', 'mir/check-sites', ['unsigned', 'signed', 'updates', 'main'], ''],
@@ -1194,18 +1194,9 @@ async function runCellBody(compiler, workRoot, c, dir) {
         const typed = readFileSync(path + '.typed', 'utf8');
         const shadow = readFileSync(path + '.shadow', 'utf8');
         const plan = readFileSync(path + '.shadow.source', 'utf8');
-        const { divisors } = guardInventory(dump, shadow, typed, plan, {
-          requireTyped: true, sources: new Map([[srcPath, readFileSync(srcPath)]]),
+        guardInventory(dump, shadow, typed, plan, {
+          requireDivisors: true, sources: new Map([[srcPath, readFileSync(srcPath)]]),
         });
-        // MIR 1.0 does not print the predicate of icmp. Pin the exact
-        // unresolved uses in the linked library and the branch fixture.
-        const gaps = ['f_31_.inherent_type$957b88b12730e646_checked_div bb3 %66 %2'];
-        if (c.checkShadow) gaps.push('f_4_main_branch bb3 %33 %2');
-        const actual = divisors.unresolved.map(({ fn, block, result, divisor }) =>
-          `${fn} ${block} ${result} ${divisor}`);
-        if (actual.sort().join(';') !== gaps.sort().join(';')) {
-          throw Error(`changed unresolved integer divisions: ${actual.join(';')}`);
-        }
         if (c.checkSites) checkSites(c.source, srcPath, dump);
         if (c.checkHoles) checkHoles(c.source, srcPath, dump, typed, shadow);
         if (c.checkLocals) checkLocals(c.source, srcPath, dump, typed, shadow);

@@ -7,6 +7,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { join, resolve } from 'node:path';
 
 export function checkShadow(source, path, dump, log) {
+  // Every comparison has the same operand IDs. Reversing either the
+  // predicate or the arguments changes the edge fact available to a reader.
+  for (const [cc, name] of ['eq', 'ne', 'lt', 'le', 'gt', 'ge'].entries()) {
+    const body = dump.split(`fn @f_4_main_${name}(`)[1].split('\n}')[0];
+    const comparisons = body.split('\n').filter(line => line.includes(' = icmp '));
+    assert.equal(comparisons.length, 1, name);
+    assert.ok(comparisons[0].endsWith(` = icmp %1, %2 ; cc ${cc}`), comparisons[0]);
+  }
   const hex = Buffer.from(path).toString('hex');
   const files = new Map([...dump.matchAll(/^; file (\d+) (\w+)$/gm)].map(([, i, f]) => [i, f]));
   const locs = new Map([...dump.matchAll(/^; loc (\d+) (\d+) (\d+) (\d+)$/gm)]
@@ -73,10 +81,13 @@ if (import.meta.main) {
       const flags = backend === 'native' ? [] : [`--backend=${backend}`];
       const out = join(dir, backend);
       assert.match(run(compiler, ...flags, '--mir-stats', '--dump-mir', '--mir-strict', out + '.s', src),
-        /mir-stats: lowered=5 skipped=0/);
+        /mir-stats: lowered=11 skipped=0/);
       const dump = readFileSync(out + '.s.mir', 'utf8');
       const log = readFileSync(out + '.s.mir.shadow', 'utf8');
       checkShadow(source, src, dump, log);
+      const changedPredicate = dump.replace(' = icmp %1, %2 ; cc 0\n', ' = icmp %1, %2 ; cc 1\n');
+      assert.notEqual(changedPredicate, dump);
+      assert.throws(() => checkShadow(source, src, changedPredicate, log));
       const rows = log.trimEnd().split('\n').map(l => l.split(' '));
       const mutations = [
         r => r.splice(1, 1), r => r.push(r[0]), r => { r[1][11] = r[1][2]; },
@@ -96,7 +107,7 @@ if (import.meta.main) {
       run(compiler, 'build', ...(backend === 'llvm' ? ['--release'] : flags), '--no-cache', '--dump-mir', '-o', exe, src);
       checkShadow(source, src, readFileSync(exe + '.s.mir', 'utf8'), readFileSync(exe + '.s.mir.shadow', 'utf8'));
       assert.equal(run(exe), '');
-      console.log(`${backend}: six pre-SCCP guards, one proved duplicate, ten corruptions rejected, linked execution ok`);
+      console.log(`${backend}: six pre-SCCP guards, one proved duplicate, six predicates, eleven corruptions rejected, linked execution ok`);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
