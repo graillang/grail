@@ -49997,19 +49997,8 @@ fn eval_const_rhs(c: &mut C, ty: u64, name: &[u8], at_name: u64) -> (u64, []u8) 
 fn emit_constant_payload(c: &mut C, ty: u64, result_ty: u64, value: u64, text: &[u8], start: u64) -> Val {
     if (ty != 3) && (ty != 0) && (ct_seq_elem(&mut c, ty) != NO_TYPE) {
         elem := ct_seq_elem(&mut c, ty);
-        l := label(&mut c);
-        rodata(&mut c);
-        o(&mut c, ".balign 8\n");
-        mark(&mut c, l);
-        for j in text.len() {
-            o(&mut c, ".byte ");
-            on(&mut c, text[j].u64());
-            c.out.push(10);
-        }
-        o(&mut c, ".byte 0\n.popsection\nleaq ");
-        lname(&mut c, l);
-        o(&mut c, "(%rip),%rax\n");
-        ptr := save(&mut c);
+        // Each read loads a fresh vector from the NUL-padded table.
+        ptr := literal_bytes(&mut c, text, 8, true);
         e := carray_elem_of(&mut c, elem);
         mut args := []u64[ptr];
         args.push(imm(&mut c, value));
@@ -50020,34 +50009,11 @@ fn emit_constant_payload(c: &mut C, ty: u64, result_ty: u64, value: u64, text: &
         return own(&mut c, t, result_ty);
     }
     if ct_is_const_aggregate(&mut c, ty) {
-        l := label(&mut c);
-        rodata(&mut c);
-        o(&mut c, ".balign 8\n");
-        mark(&mut c, l);
-        for j in text.len() {
-            o(&mut c, ".byte ");
-            on(&mut c, text[j].u64());
-            c.out.push(10);
-        }
-        o(&mut c, ".popsection\nleaq ");
-        lname(&mut c, l);
-        o(&mut c, "(%rip),%rax\n");
-        ptr := save(&mut c);
+        ptr := literal_bytes(&mut c, text, 8, false);
         words := record_words(&mut c, base_type(&mut c, ty));
         dst := frame_alloc_fresh(&mut c, words, result_ty);
-        if 8 < words {
-            invoke(&mut c, "rt_copy_bytes", three(dst, ptr, imm(&mut c, words * 8)));
-        } else {
-            get(&mut c, ptr, "%rcx");
-            get(&mut c, dst, "%rdx");
-            for w in words {
-                o(&mut c, "movq ");
-                on(&mut c, w * 8);
-                o(&mut c, "(%rcx),%rax\nmovq %rax,");
-                on(&mut c, w * 8);
-                o(&mut c, "(%rdx)\n");
-            }
-        }
+        // The packed constant includes the last word's padding, even for narrow arrays.
+        array_copy(&mut c, dst, ptr, words * 8);
         c.temps.push(dst);
         return own(&mut c, dst, result_ty);
     }
@@ -50056,18 +50022,7 @@ fn emit_constant_payload(c: &mut C, ty: u64, result_ty: u64, value: u64, text: &
         return val(v.t, result_ty);
     }
     if ty == 3 {
-        l := label(&mut c);
-        rodata(&mut c);
-        mark(&mut c, l);
-        for j in text.len() {
-            o(&mut c, ".byte ");
-            on(&mut c, text[j].u64());
-            c.out.push(10);
-        }
-        o(&mut c, ".byte 0\n.popsection\nleaq ");
-        lname(&mut c, l);
-        o(&mut c, "(%rip),%rax\n");
-        ptr := save(&mut c);
+        ptr := rodata_bytes(&mut c, text);
         n := imm(&mut c, text.len());
         mut f := "rt_string_lit";
         if utf8_well_formed(&text) {
@@ -50218,87 +50173,11 @@ fn constant_value(c: &mut C, module: &[u8], name: &[u8], start: u64) -> Val {
             if kpublic != 1 {
                 require_visible_level(&mut c, khome, name_buf, kpublic);
             }
-            if (ty != 3) && (ty != 0) && (ct_seq_elem(&mut c, ty) != NO_TYPE) {
-                // A compile-time table: its elements in read-only data, copied into a fresh vector
-                // at each use (as a string constant is).
-                elem := ct_seq_elem(&mut c, ty);
-                l := label(&mut c);
-                rodata(&mut c);
-                o(&mut c, ".balign 8\n");
-                mark(&mut c, l);
-                for j in text.len() {
-                    o(&mut c, ".byte ");
-                    on(&mut c, text[j].u64());
-                    c.out.push(10);
-                }
-                o(&mut c, ".byte 0\n.popsection\nleaq ");
-                lname(&mut c, l);
-                o(&mut c, "(%rip),%rax\n");
-                ptr := save(&mut c);
-                e := carray_elem_of(&mut c, elem);
-                mut args := []u64[ptr];
-                args.push(imm(&mut c, value));
-                for j in 4 {
-                    args.push(imm(&mut c, e[j]));
-                }
-                t := invoke(&mut c, "rt_carray_load", args);
-                return own(&mut c, t, ty);
-            }
-            if ct_is_const_aggregate(&mut c, ty) {
-                l := label(&mut c);
-                rodata(&mut c);
-                o(&mut c, ".balign 8\n");
-                mark(&mut c, l);
-                for j in text.len() {
-                    o(&mut c, ".byte ");
-                    on(&mut c, text[j].u64());
-                    c.out.push(10);
-                }
-                o(&mut c, ".popsection\nleaq ");
-                lname(&mut c, l);
-                o(&mut c, "(%rip),%rax\n");
-                ptr := save(&mut c);
-                words := record_words(&mut c, base_type(&mut c, ty));
-                dst := frame_alloc_fresh(&mut c, words, ty);
-                if 8 < words {
-                    invoke(&mut c, "rt_copy_bytes", three(dst, ptr, imm(&mut c, words * 8)));
-                } else {
-                    get(&mut c, ptr, "%rcx");
-                    get(&mut c, dst, "%rdx");
-                    for w in words {
-                        o(&mut c, "movq ");
-                        on(&mut c, w * 8);
-                        o(&mut c, "(%rcx),%rax\nmovq %rax,");
-                        on(&mut c, w * 8);
-                        o(&mut c, "(%rdx)\n");
-                    }
-                }
-                c.temps.push(dst);
-                return own(&mut c, dst, ty);
+            if (ty == 3) || (ct_seq_elem(&mut c, ty) != NO_TYPE) || ct_is_const_aggregate(&mut c, ty) {
+                return emit_constant_payload(&mut c, ty, ty, value, &text, start);
             }
             if (ty_kind(&mut c, ty) == 5) && (ty_mode(&mut c, ty) == 0) {
                 return emit_static_bytes_view(&mut c, text, is_str(&mut c, ty));
-            }
-            if ty == 3 {
-                l := label(&mut c);
-                rodata(&mut c);
-                mark(&mut c, l);
-                for j in text.len() {
-                    o(&mut c, ".byte ");
-                    on(&mut c, text[j].u64());
-                    c.out.push(10);
-                }
-                o(&mut c, ".byte 0\n.popsection\nleaq ");
-                lname(&mut c, l);
-                o(&mut c, "(%rip),%rax\n");
-                ptr := save(&mut c);
-                n := imm(&mut c, text.len());
-                mut f := "rt_string_lit";
-                if utf8_well_formed(&text) {
-                    f = "rt_lit";
-                }
-                t := invoke(&mut c, f.bytes(), two(ptr, n));
-                return own(&mut c, t, 3);
             }
             if is_f32(&mut c, ty) {
                 return val(imm(&mut c, f64_bits_to_f32_bits(value)), ty);
@@ -64209,7 +64088,7 @@ fn static_cstr_bytes(c: &mut C, bytes: []u8) -> Val {
     slot := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_rodata_bytes(&mut c.mb, slot, &bytes, false, 0);
+        mir_bridge::emit_rodata_bytes(&mut c.mb, slot, &bytes, 1, false, 0);
     }
     return val(slot, intern(&mut c, 24, 0));
 }
@@ -64270,11 +64149,19 @@ fn string_lit(c: &mut C) -> Val {
     advance(&mut c);
     return string_from_bytes(&mut c, &bytes);
 }
-// The bytes as read-only data, and the address of the first one.
 fn rodata_bytes(c: &mut C, bytes: &[u8]) -> u64 {
+    return literal_bytes(&mut c, bytes, 1, true);
+}
+// A data label, not a control-flow label: both paths save the address of its first byte.
+fn literal_bytes(c: &mut C, bytes: &[u8], align: u64, nul_term: bool) -> u64 {
     l := label(&mut c);
     c.mir_cov += 1;
     rodata(&mut c);
+    if align > 1 {
+        o(&mut c, ".balign ");
+        on(&mut c, align);
+        c.out.push(10);
+    }
     lname(&mut c, l);
     o(&mut c, ":\n");
     for i in bytes.len() {
@@ -64282,13 +64169,14 @@ fn rodata_bytes(c: &mut C, bytes: &[u8]) -> u64 {
         on(&mut c, bytes[i].u64());
         c.out.push(10);
     }
-    o(&mut c, ".byte 0\n.popsection\nleaq ");
+    if nul_term { o(&mut c, ".byte 0\n"); }
+    o(&mut c, ".popsection\nleaq ");
     lname(&mut c, l);
     o(&mut c, "(%rip),%rax\n");
     s := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_rodata_bytes(&mut c.mb, s, &bytes, true, 0);
+        mir_bridge::emit_rodata_bytes(&mut c.mb, s, &bytes, align, nul_term, 0);
     }
     return s;
 }
@@ -74204,7 +74092,7 @@ fn format_raw(c: &mut C, acc: u64, piece: &[u8]) {
     ptr := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, piece, false, 0);
+        mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, piece, 1, false, 0);
     }
     n := imm(&mut c, piece.len());
     invoke(&mut c, "rt_fmt_raw", three(acc, ptr, n));
@@ -74962,7 +74850,7 @@ fn print_raw(c: &mut C, piece: &[u8]) {
     ptr := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, piece, false, 0);
+        mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, piece, 1, false, 0);
     }
     n := imm(&mut c, piece.len());
     invoke(&mut c, "rt_print_raw", two(ptr, n));
