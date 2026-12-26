@@ -10978,16 +10978,25 @@ fn f_host_workers() -> u64 {
     s := rt_sched();
     return raw_load(s + 32);
 }
+// Two-word stack buffer for `struct timespec` (16 bytes, 8-byte aligned). Keeping clock
+// queries off the heap avoids allocator traffic and ensures idle spinning workers
+// (`sched::Config.idle_spin_us`) never hold live allocations during `rt_leak_exit()`.
+// In an unsafe module (`c.raw != 0`), `&mut spec` yields the address of the local holding
+// the stack struct's address, so `raw_load(&mut spec)` recovers the 16-byte stack buffer
+// pointer directly without copying `spec`.
+$c struct RtTimespec {
+    sec: u64,
+    nsec: u64,
+}
 fn f_host_now_ms() -> u64 {
     ts := rt_test_sched();
     if ts != 0 {
         return raw_load(ts + 336);
     }
-    spec := rt_alloc(16);
-    rt_syscall_low(228, 1, spec, 0);
-    ms := raw_load(spec) * 1000 + (raw_load(spec + 8)) / 1000000;
-    rt_free(spec);
-    return ms;
+    mut spec: RtTimespec;
+    p := raw_load(&mut spec);
+    rt_syscall_low(228, 1, p, 0);
+    return raw_load(p) * 1000 + (raw_load(p + 8)) / 1000000;
 }
 // The same monotonic clock in microseconds: a frame time or a join cost is not measurable in
 // whole milliseconds.
@@ -10996,11 +11005,10 @@ fn f_host_now_us() -> u64 {
     if ts != 0 {
         return raw_load(ts + 336) * 1000;
     }
-    spec := rt_alloc(16);
-    rt_syscall_low(228, 1, spec, 0);
-    us := raw_load(spec) * 1000000 + (raw_load(spec + 8)) / 1000;
-    rt_free(spec);
-    return us;
+    mut spec: RtTimespec;
+    p := raw_load(&mut spec);
+    rt_syscall_low(228, 1, p, 0);
+    return raw_load(p) * 1000000 + (raw_load(p + 8)) / 1000;
 }
 // The monotonic clock in nanoseconds: the deadline scale of host::wait_fd_until.
 fn f_host_now_ns() -> u64 {
@@ -11008,20 +11016,18 @@ fn f_host_now_ns() -> u64 {
     if ts != 0 {
         return raw_load(ts + 336) * 1000000;
     }
-    spec := rt_alloc(16);
-    rt_syscall_low(228, 1, spec, 0);
-    ns := raw_load(spec) * 1000000000 + raw_load(spec + 8);
-    rt_free(spec);
-    return ns;
+    mut spec: RtTimespec;
+    p := raw_load(&mut spec);
+    rt_syscall_low(228, 1, p, 0);
+    return raw_load(p) * 1000000000 + raw_load(p + 8);
 }
 // CLOCK_REALTIME (clockid 0) in milliseconds since the Unix epoch; the wall clock a program
 // reports rather than the monotonic one it measures with. Both fit u64 milliseconds.
 fn f_host_wall_ms() -> u64 {
-    spec := rt_alloc(16);
-    rt_syscall_low(228, 0, spec, 0);
-    ms := raw_load(spec) * 1000 + (raw_load(spec + 8)) / 1000000;
-    rt_free(spec);
-    return ms;
+    mut spec: RtTimespec;
+    p := raw_load(&mut spec);
+    rt_syscall_low(228, 0, p, 0);
+    return raw_load(p) * 1000 + (raw_load(p + 8)) / 1000000;
 }
 fn f_host_pipe() -> u64 {
     // Two descriptors: eight bytes on POSIX, two handles on Windows, so the platform layer is what
