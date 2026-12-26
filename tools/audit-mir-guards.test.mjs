@@ -546,3 +546,72 @@ test('Boolean PHI arm selection survives an intervening diamond, not an earlier 
     expect(() => divisors(bad)).toThrow();
   }
 });
+
+
+// The zero check remains intact in all these mutations. The distinct
+// signed MIN/-1 exceptional edge must also survive simplification.
+const signedBody = (op, bits = 8) => mir.replace('; file', `fn @repeat(x: i${bits}, d: i${bits}) -> i${bits} {
+bb0:
+  %1: i${bits} = param #0
+  %2: i${bits} = param #1
+  zero.check %2 ; site 1 loc 1
+  %3: i${bits} = const.int ${1n << BigInt(bits - 1)}
+  %4: i${bits} = const.int 18446744073709551615
+  %5: bool = icmp %1, %3 ; cc 0
+  %6: bool = icmp %2, %4 ; cc 0
+  %7: bool = and %5, %6
+  condbr %7, bb1, bb2
+bb1:
+${op === 'div' ? '  trap\n  unreachable' : `  %8: i${bits} = const.int 0\n  br bb3`}
+bb2:
+  %9: i${bits} = ${op} %1, %2
+${op === 'div' ? '  ret %9' : `  br bb3
+bb3:
+  %10: i${bits} = phi [bb2: %9], [bb1: %8]
+  ret %10`}
+}
+; file`);
+const signedEdges = (text, requireSigned = true) => inventory(text, repeatNotes, repeatInputs,
+  'grail source 1\n', { requireDivisors: true, requireSigned }).signedEdges;
+
+test('nonzero alone does not establish signed division or remainder safety', () => {
+  const q = signedBody('div');
+  for (const bad of [q.replace('  trap\n', ''), q.replace('cc 0', 'cc 1'),
+    q.replace('and %5, %6', 'and %5, %5'), q.replace('and %5, %6', 'or %5, %6'),
+    q.replace('bb1, bb2', 'bb2, bb1'), q.replace('bb1, bb2', 'bb2, bb2'),
+    q.replace('icmp %1', 'icmp %2'), q.replace('icmp %2', 'icmp %1'),
+    q.replace('int 128', 'int 127'), q.replace('18446744073709551615', '254'),
+    q.replace('  %3:', '  %11: bool = const.int 1\n  condbr %11, bb2, bb4\nbb4:\n  %3:')]) {
+    expect(() => signedEdges(bad)).toThrow();
+  }
+  expect(signedEdges(q.replace('  trap\n', ''), false).unresolved[0].result).toBe('%9');
+});
+
+
+test('width-specific exceptional arithmetic: trap division but select zero for remainder', () => {
+  for (const width of [8, 16, 32, 64]) {
+    const q = signedBody('div', width), r = signedBody('rem', width);
+    expect(signedEdges(q)).toEqual({ constant: 0, trap: 1, zero: 0, unresolved: [] });
+    expect(signedEdges(r)).toEqual({ constant: 0, trap: 0, zero: 1, unresolved: [] });
+    const minusOne = (1n << BigInt(width)) - 1n;
+    expect(signedEdges(q.replace('18446744073709551615', String(minusOne))).trap).toBe(1);
+    expect(() => signedEdges(q.replace('18446744073709551615', String(minusOne - 1n)))).toThrow();
+  }
+  const r = signedBody('rem');
+  for (const bad of [r.replace('int 0', 'int 1'), r.replace('bb2: %9', 'bb2: %1'),
+    r.replace('bb1: %8', 'bb1: %1'), r.replace('bb1: %8', 'bb2: %8'),
+    r.replace('phi [bb2: %9], [bb1: %8]', 'const.int 0'), r.replace('br bb3', 'br bb2'),
+    r.replace('bb1, bb2', 'bb2, bb1'), r.replace('icmp %1', 'icmp %2'),
+    r.replace('%7: bool', '%7: u64'), r.replace('  %8: i8 = const.int 0', '  trap')]) {
+    expect(() => signedEdges(bad)).toThrow();
+  }
+  expect(signedEdges(r.replace('int 0', 'int 256')).zero).toBe(1);
+});
+
+test('a nonexceptional constant suffices even without an exceptional fork', () => {
+  const text = repeated.replaceAll('u64', 'i8');
+  expect(signedEdges(text.replace('param #1', 'const.int 254')).constant).toBe(2);
+  expect(() => signedEdges(text.replace('param #1', 'const.int 255'))).toThrow(/signed div edge/);
+  expect(signedEdges(text.replace('param #0', 'const.int 0'), false).constant).toBe(1);
+  expect(signedEdges(text.replace('param #0', 'const.int 128'), false).constant).toBe(0);
+});

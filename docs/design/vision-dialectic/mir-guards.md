@@ -1293,3 +1293,44 @@ row changed. All three native assembly, MIR, MIR assembly, MIR LLVM,
 source and typed outputs were byte-identical. All three scratch app
 builds and checks passed. These 122 shadow proofs neither remove checks
 nor count toward the app reduction gate.
+
+## Signed exceptions in final MIR
+
+There are two distinct requirements on each signed division or remainder.
+A zero divisor must be excluded. Even a nonzero divisor can still give
+`MIN / -1` (trap) or `MIN % -1` (zero). The [pre-promotion
+check](#signed-and-narrow-divisors) is not evidence that the final
+optimizer kept the exceptional fork. Inspect the final function instead:
+
+```sh
+bun tools/audit-mir-guards.mjs --require-divisors --require-signed OUTPUT.mir
+```
+
+`--require-signed` requires only the second arithmetic obligation in
+addition to the typed inventory; `--require-divisors` requires the first.
+The linked guard matrix requires both. The reader accepts a constant that
+excludes the exceptional pair at the actual width. Otherwise both equality
+tests on the exact operands must feed the AND and branch. No bypass may
+enter the normal operation. The other edge must trap and end unreachable
+for division, or contribute the zero input of the same PHI whose opposite
+edge supplies the remainder. This checks the fork through the merge, not
+later uses of the arithmetic result. Unrecognized shapes are unresolved.
+
+The previous reader accepted a missing overflow trap with the zero check
+still present. `bun test tools/audit-mir-guards.test.mjs`: 25 tests, 268
+assertions, including bypass, bit width, predicate and PHI mutations. On
+`489cb62ea` the 15 self-contained guard fixtures pass in all four compiler
+modes (60 dumps), and `selector` with the library linked passes on both
+MIR paths. Strict t16: 95/95. Full matrix: 2,327/2,327.
+
+| Fixed rule 6 replay | Trap | Zero merge | Unresolved signed edges | Unresolved nonzero |
+|---|---:|---:|---:|---:|
+| Borg | 35 | 17 | 0 | 1 |
+| Mothership | 894 | 31 | 0 | 12 |
+| Abundance main only | 2 | 6 | 0 | 0 |
+
+All 985 signed uses have a checked fork. **Not** all divisors have
+nonzero evidence: the combined command still refuses Borg and Mothership.
+For example, four Mothership divisors use the result of a three-argument
+`clamp` whose body is not in this dump. Its spelling and two positive
+arguments are not sufficient evidence. No check elimination follows.

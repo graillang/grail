@@ -226,7 +226,7 @@ function instruction({ id, loc, kind, op, ty, a, b }) {
   if (kind === '105') return `zero.check %${a}${site}`;
   return `%${id}: ${widths.get(ty)} = overflow.check %${a}, %${b}${site} op ${names.get(op)}`;
 }
-function surviving(mir, checks, indexed, matched, divisors, required) {
+function surviving(mir, checks, indexed, matched, divisors, required, signed) {
   assert.ok(checks.size > 0, 'empty shadow guard inventory');
   const expected = new Map(), bodies = new Map(), externs = new Set();
   for (const [k, g] of checks) {
@@ -275,12 +275,12 @@ function surviving(mir, checks, indexed, matched, divisors, required) {
     return lines.slice(range.start, range.pos);
   }
   for (const [name, range] of bodies) {
-    if (range.division) auditDivisors(name, lines.slice(range.start, range.pos), divisors, required, body);
+    if (range.division) auditDivisors(name, lines.slice(range.start, range.pos), divisors, required, body, signed);
   }
   return { present, shadowOnly: checks.size - present };
 }
 
-export function inventory(mir, shadow, typed, source, { requireTyped = false, requireDivisors = false, sources, templates } = {}) {
+export function inventory(mir, shadow, typed, source, { requireTyped = false, requireDivisors = false, requireSigned = false, sources, templates } = {}) {
   const results = () => ({ checked: 0, proved: 0, rejected: 0, skipped: 0 });
   const decisionsByStatus = () => ({ checked: 0, gap: 0, fallback: 0 });
   const all = results(), withTyped = results(), withSource = results();
@@ -297,9 +297,12 @@ export function inventory(mir, shadow, typed, source, { requireTyped = false, re
   }
   const report = { declarations, bindings, inputs, all, withTyped, withSource,
     withoutTyped: checks.size - indexed.size, withoutSource: checks.size - used.size };
-  if (requireTyped || requireDivisors) {
+  if (requireTyped || requireDivisors || requireSigned) {
     report.divisors = { guarded: 0, constant: 0, branch: 0, selector: 0, unresolved: [] };
-    report.surviving = surviving(mir, checks, indexed, matched, report.divisors, requireDivisors);
+    report.signedEdges = { constant: 0, trap: 0, zero: 0, unresolved: [] };
+    report.surviving = surviving(mir, checks, indexed, matched, report.divisors, requireDivisors, report.signedEdges);
+    const gap = report.signedEdges.unresolved[0];
+    if (requireSigned && gap) throw Error(`${gap.fn} ${gap.block} ${gap.result} unresolved signed ${gap.op} edge`);
   }
   if (sources || templates) report.origins = origins(sources, records, matched, templates);
   return report;
@@ -311,6 +314,8 @@ if (import.meta.main) {
   if (requireTyped) args.shift();
   const requireDivisors = args[0] === '--require-divisors';
   if (requireDivisors) args.shift();
+  const requireSigned = args[0] === '--require-signed';
+  if (requireSigned) args.shift();
   const templates = new Map();
   while (args[0] === '--template') {
     const [, label, dump] = args.splice(0, 3);
@@ -319,11 +324,11 @@ if (import.meta.main) {
   }
   const [file, ...extra] = args;
   if (!file || file.startsWith('--') || (extra.length && (extra[0] !== '--sources' || extra.length < 2))) {
-    throw Error('usage: bun tools/audit-mir-guards.mjs [--require-typed] [--require-divisors] [--template FILE.iface DUMP]... OUTPUT.mir [--sources INPUT.grl ...]');
+    throw Error('usage: bun tools/audit-mir-guards.mjs [--require-typed] [--require-divisors] [--require-signed] [--template FILE.iface DUMP]... OUTPUT.mir [--sources INPUT.grl ...]');
   }
   const sources = extra.length ? new Map(extra.slice(1).map(path => [path, readFileSync(path)])) : null;
   const read = suffix => readFileSync(file + suffix, 'utf8');
   const report = inventory(read(''), read('.shadow'), read('.typed'), read('.shadow.source'),
-    { requireTyped, requireDivisors, sources, templates: templates.size ? templates : null });
+    { requireTyped, requireDivisors, requireSigned, sources, templates: templates.size ? templates : null });
   console.log(JSON.stringify(report, null, 2));
 }

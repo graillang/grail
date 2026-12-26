@@ -1,6 +1,6 @@
 // Audit final integer div/rem instructions, independently of the shadow
-// decision and original guard count. This checks nonzero only, not the
-// separate signed MIN/-1 overflow arm or arbitrary operand computation.
+// decision and original guard count. Nonzero and signed MIN/-1 are
+// distinct obligations. This does not certify operand computation.
 import assert from 'node:assert/strict';
 
 // Read both arms from the terminator. In particular, never infer an
@@ -14,7 +14,7 @@ function graph(fn, lines) {
     if (line.startsWith('bb')) {
       const id = /^(bb\d+):$/.exec(line)?.[1];
       assert.ok(id && !bb && !blocks.has(id), `${fn} unexpected block: ${line}`);
-      bb = { id, prev: [], next: [], guards: new Map() };
+      bb = { id, start: pos, prev: [], next: [], guards: new Map() };
       blocks.set(id, bb);
       continue;
     }
@@ -51,7 +51,7 @@ function graph(fn, lines) {
     }
   }
   assert.equal(reachable.size, blocks.size, `${fn} unreachable block`);
-  return { defs, uses };
+  return { blocks, defs, uses };
 }
 
 // Is there a backwards path to entry not passing the definition? For a
@@ -157,8 +157,46 @@ function selector(d, operand, body) {
   return (test ? yes : no) === positive;
 }
 
-export function auditDivisors(fn, lines, totals, required, body) {
-  const { defs, uses } = graph(fn, lines);
+// The signed operation itself must not see MIN/-1. Recognize the
+// exceptional fork and its effect on the actual operands, independently
+// of nonzero evidence. No inference from mere presence of a trap.
+function signedEdge(use, x, y, op, blocks, lines, operand, inputs) {
+  const min = -(1n << BigInt(Number(use.type.slice(1)) - 1));
+  const a = integer(x), b = integer(y);
+  if ((a !== undefined && a !== min) || (b !== undefined && b !== -1n)) return 'constant';
+  const normal = use.bb;
+  if (normal.prev.length !== 1 || normal.start + 1 !== use.pos) return;
+  const fork = normal.prev[0];
+  if (fork.next.length !== 2 || fork.next[1] !== normal.id) return;
+  const cond = operand(fork.condition, 'bool', { bb: fork, pos: fork.end });
+  const pair = /^and (%\d+), (%\d+)$/.exec(cond.expr);
+  if (!pair || cond.bb !== fork) return;
+  function equality(id, v, n) {
+    const cmp = operand(id, 'bool', cond);
+    const m = /^icmp (%\d+), (%\d+) ; cc 0$/.exec(cmp.expr);
+    if (!m || cmp.bb !== fork || m[1] !== v.id) return false;
+    return operand(m[1], use.type, cmp) === v && integer(operand(m[2], use.type, cmp)) === n;
+  }
+  if (!equality(pair[1], x, min) || !equality(pair[2], y, -1n)) return;
+  const exceptional = blocks.get(fork.next[0]);
+  if (exceptional.prev.length !== 1 || exceptional.end !== exceptional.start + 2) return;
+  if (op === 'div') {
+    if (lines[exceptional.start + 1] === '  trap' && lines[exceptional.end] === '  unreachable') return 'trap';
+    return;
+  }
+  if (normal.end !== use.pos + 1 || normal.next.length !== 1 || exceptional.next.length !== 1 ||
+      normal.next[0] !== exceptional.next[0]) return;
+  const join = blocks.get(normal.next[0]);
+  if (join.prev.length !== 2) return;
+  const phi = /^  (%\d+): (i\d+) = phi /.exec(lines[join.start + 1]);
+  if (!phi || phi[2] !== use.type) return;
+  const values = inputs(operand(phi[1], use.type, { bb: join, pos: join.end }));
+  const zero = values.get(exceptional);
+  if (values.get(normal) === use && zero.bb === exceptional && integer(zero) === 0n) return 'zero';
+}
+
+export function auditDivisors(fn, lines, totals, required, body, signed) {
+  const { blocks, defs, uses } = graph(fn, lines);
   function operand(id, type, use) {
     const def = defs.get(id);
     assert.ok(def && def.type === type && covers(def, use, false), `${fn} unavailable ${type} ${id} in ${use.bb.id}`);
@@ -195,9 +233,16 @@ export function auditDivisors(fn, lines, totals, required, body) {
   for (const use of uses) {
     const pair = /^(?:div|rem) (%\d+), (%\d+)$/.exec(use.expr);
     assert.ok(pair && /^[iu](?:8|16|32|64)$/.test(use.type), `${fn} unexpected division: ${use.expr}`);
-    operand(pair[1], use.type, use);
+    const x = operand(pair[1], use.type, use);
     const d = operand(pair[2], use.type, use);
     if (d.expr.startsWith('phi ')) inputs(d);
+    if (use.type.startsWith('i')) {
+      if (x.expr.startsWith('phi ')) inputs(x);
+      const op = use.expr.slice(0, 3);
+      const outcome = signedEdge(use, x, d, op, blocks, lines, operand, inputs);
+      if (outcome) signed[outcome]++;
+      else signed.unresolved.push({ fn, block: use.bb.id, result: use.id, op });
+    }
     if (integer(d)) totals.constant++;
     else if (covers(d, use, true)) totals.guarded++;
     else if (covers(d, use, true, (p, t) => excludesZero(defs, operand, d, p, t), condition)) totals.branch++;

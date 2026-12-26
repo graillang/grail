@@ -1250,7 +1250,7 @@ async function runCellBody(compiler, workRoot, c, dir) {
         const shadow = readFileSync(path + '.shadow', 'utf8');
         const plan = readFileSync(path + '.shadow.source', 'utf8');
         const { divisors } = guardInventory(dump, shadow, typed, plan, {
-          requireDivisors: true, sources: new Map([[srcPath, readFileSync(srcPath)]]),
+          requireDivisors: true, requireSigned: true, sources: new Map([[srcPath, readFileSync(srcPath)]]),
         });
         if (c.checkEdges) checkEdges(dump, shadow);
         if (c.checkSelector) {

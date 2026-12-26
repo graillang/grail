@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR auditing:** `--require-signed` checks the final signed MIN/−1 trap and remainder merge independently of the nonzero audit. Require both in the linked guard matrix.
 - **MIR ownership:** audit surviving reborrow loads against a scalar source trace. Count eliminated reads and merged origins separately rather than certifying them.
 - **Phase 9:** record the `489cb62ea` scratch replay and fresh Gate 4 run. Neither earlier compiler counts nor diagnostic app edits count toward a pass.
 - **Diagnostics:** the `String` hint now suggests `&str` for a borrowed text view instead of the invalid bare `str`. Check that both suggested replacements compile.
