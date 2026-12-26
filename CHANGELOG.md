@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Integer constants:** allow comparisons and shifts after qualified constants, diagnose out-of-range constant operations (`E0015`, `E0022`) and accept signed minimum modulo −1 as zero.
 - **MIR audit:** reject forged constant discharges and inconsistent SSA IDs between independent source results and later guard operands.
 - **MIR integer audit:** trace signed and narrow divisors through zero checks, division overflow traps and the zero-result remainder branch.
 - **Design evidence:** record the linked guard, origin, conversion and cyclic-proof findings through the 2,293-cell strict composition replay.

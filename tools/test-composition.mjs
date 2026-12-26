@@ -846,6 +846,70 @@ fn main() {
   // -------------------------------------------------------------------------
   {
     const T = 't11_literals_defaults_x_contexts';
+    add(T, 'qualified_limits', `
+fn bits(n: u64) -> u64 { u64::MAX << (n - 1) }
+fn main() {
+    assert(bits(2) == 18446744073709551614);
+    assert(u64::MIN < bits(3));
+    assert(i64::MIN < -2i64);
+    assert(u8::BITS << 1 == 16u32);
+    assert(u64::MAX >> 63 == 1);
+    assert(u32::MIN <= 1u32);
+    assert(u8::MAX << 1 == 254u8);
+}`, { stdout: '' });
+    add(T, 'associated_comparison_shift', `
+interface Base { const CAP: u64; }
+interface Bounded: Base {}
+struct Data { n: u64 }
+impl Base for Data { const CAP: u64 = 3; }
+impl Bounded for Data {}
+impl Data { fn scale(n: u64) -> u64 { Self::CAP << n } }
+fn larger<T: Bounded>(n: u64) -> bool { T::CAP < n }
+fn twice<T: Base>() -> u64 { T::CAP << 1 }
+fn main() {
+    assert(Data::CAP < 4);
+    assert(Data::scale(2) == 12);
+    assert(larger<Data>(4));
+    assert(!larger<Data>(3));
+    assert(twice<Data>() == 6);
+}`, { stdout: '' });
+    for (const [path, flag] of [['source', '--no-cache'], ['separate', '--cache']]) {
+      add(T, `constant_or_generic_${path}`, `
+module main;
+use other;
+fn main() {
+    assert(other::MAX << 1 == 14);
+    assert(other::MAX < other::ident<u64>(9));
+    assert(other::ident<u64>(5) < other::MAX);
+    assert(other::ident<u64>(other::MAX >> 1) == 3);
+}`, {
+        extraFiles: { 'other.grl': 'module other;\npub const MAX: u64 = 7;\npub fn ident<T>(x: T) -> T { x }\n' },
+        flags: [flag], stdout: '',
+      });
+    }
+    for (const w of [8, 16, 32, 64]) {
+      const min = -(1n << BigInt(w - 1));
+      add(T, `signed_min_rem_i${w}`, `
+const ZERO: i${w} = i${w}::MIN % -1i${w};
+fn main() {
+    assert(ZERO == 0i${w});
+    assert(i${w}::MIN % -1i${w} == ZERO);
+    assert(${min}i${w} % -1i${w} == ZERO);
+}`, { stdout: '' });
+      add(T, `signed_min_div_i${w}`, `fn main() { _ := i${w}::MIN / -1i${w}; }`, {
+        expect: 'refused', diagMatch: 'E0022', diagLine: 1, reason: `+${-min} cannot fit in i${w}`,
+      });
+    }
+    for (const [expr, name, diagMatch, reason] of [
+      ['u64::MIN << 64', 'left_limit', 'E0015', 'the count must be below the operand width even when shifting zero'],
+      ['1u8 << u8::BITS', 'right_limit', 'E0015', 'the type width is not a valid shift count'],
+      ['u8::MAX + 1u8', 'overflow', 'E0022', '256 does not fit in u8'],
+      ['i32::MIN - 1i32', 'underflow', 'E0022', 'the result is below the signed minimum'],
+      ['7 / u64::MIN', 'zero_div', 'E0022', 'cannot divide by zero'],
+      ['7 % u64::MIN', 'zero_rem', 'E0022', 'cannot take the remainder modulo zero'],
+    ]) add(T, `constant_${name}`, `fn main() {\n    _ := ${expr};\n}`, {
+      expect: 'refused', reason, diagMatch, diagLine: 2,
+    });
     add(T, 'range_i32_typed', `
 fn main() {
     mut s: i32 = 0;

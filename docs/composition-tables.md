@@ -6,7 +6,7 @@ Grail measures language completeness by compiling and running feature-pair compo
 through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Rule 7 and
 [Design Completion Plan](design/design-completion.md) Gate 1).
 
-- **Recorded baseline:** **2295 / 2295 (100.0%)** cells passing
+- **Recorded baseline:** **2313 / 2313 (100.0%)** cells passing
 - **Compiler crashes / ICEs:** **0** (distinct causes: 0)
 - **Remaining planned cells:** 0
 
@@ -25,7 +25,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 | `t15_slice_receivers_x_methods` | Slice Receivers x Library Methods | Phase 8 | Rule 7 | 504/504 | 0 | 0 | 100.0% |
 | `t09_borrows_x_contexts` | Borrows x Contexts | Phase 5 | Rule 1 | 206/206 | 0 | 0 | 100.0% |
 | `t10_errors_linear_x_control` | Errors & Linear Types x Control Flow | Phase 1 / 6 | Rule 1 / Rule 3 | 137/137 | 0 | 0 | 100.0% |
-| `t11_literals_defaults_x_contexts` | Literals & Defaults x Contexts | Phase 5 | Rule 2 / Rule 7 | 152/152 | 0 | 0 | 100.0% |
+| `t11_literals_defaults_x_contexts` | Literals & Defaults x Contexts | Phase 5 | Rule 2 / Rule 7 | 170/170 | 0 | 0 | 100.0% |
 | `t12_const_generics_x_unification` | Value Generics x Unification | Phase 5 | Rule 7 | 80/80 | 0 | 0 | 100.0% |
 | `t13_type_diff_x_meeting_sites` | Type Difference x Meeting Sites | Phase 1 | Rule 7 | 124/124 | 0 | 0 | 100.0% |
 | `t14_nested_wrappers` | Nested Wrapper Expected-Type Propagation | Phase 1 | Rule 7 | 89/89 | 0 | 0 | 100.0% |
@@ -46,7 +46,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 - **`t15_slice_receivers_x_methods`**: **504/504 (100% complete)**
 - **`t09_borrows_x_contexts`**: **206/206 (100% complete)**
 - **`t10_errors_linear_x_control`**: **137/137 (100% complete)**
-- **`t11_literals_defaults_x_contexts`**: **152/152 (100% complete)**
+- **`t11_literals_defaults_x_contexts`**: **170/170 (100% complete)**
 - **`t12_const_generics_x_unification`**: **80/80 (100% complete)**
 - **`t13_type_diff_x_meeting_sites`**: **124/124 (100% complete)**
 - **`t14_nested_wrappers`**: **89/89 (100% complete)**

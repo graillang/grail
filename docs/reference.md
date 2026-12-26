@@ -137,7 +137,18 @@ fn main() {
 | SIMD vectors | `f32x4`, `f32x8`, `f64x2`, `f64x4`, `i32x4`, `i32x8`, `i64x2`, `i64x4`, `u8x16`, `u8x32`, `u32x4`, `u32x8` | Built-in fixed-width lane types; checked integer lane arithmetic and `.wrap_sum()`, `.sat_trunc_i32()`. Masks: `m8x16`, `m8x32`, `m32x4`, `m32x8`, `m64x2`, `m64x4`. |
 
 Every integer type exposes built-in associated constants `T::MIN`, `T::MAX`, and `T::BITS` (for
-example `u64::MAX`, `i32::MIN`, `u8::BITS`).
+example `u64::MAX`, `i32::MIN`, `u8::BITS`). `MIN` and `MAX` have the named type; `BITS` is a `u32`.
+Like other qualified constants they can appear directly before `<` or `<<`. The compiler rejects
+constant integer overflow and division or remainder by zero (`E0022`), and out-of-range constant
+shift counts (`E0015`). `i8::MIN / -1i8` overflows, but `i8::MIN % -1i8` is zero.
+
+```grail
+fn main() {
+    assert(i32::MIN < 0i32);
+    assert(u8::MAX << 1 == 254u8);
+    assert(i8::MIN % -1i8 == 0i8);
+}
+```
 
 SIMD vectors construct with `T::new(...)`, `T::splat(x)`, `T::load(&slice[..], i)` / `::load_aligned(...)`,
 and `f32x4::from_bits(u32x4)`-style bit casts (an array literal is not a vector); read lanes with

@@ -95249,6 +95249,12 @@ fn primary_operand(c: &mut C, expected: u64) -> Val {
     }
     return primary_operand_slow(&mut c, expected, k);
 }
+// `Type::CONST < x` and `Type::CONST << n` are not generic calls.
+fn qualified_call(c: &mut C) -> bool {
+    if kind(&mut c) != 60 { return kind(&mut c) == 40; }
+    end := generic_args_end(&mut c, c.pos, 0);
+    return (end != 0) && (kind_at(&mut c, end + 1) == 40);
+}
 fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
     if (k == 1) && (c.raw == 0) && is(&mut c, "error") && (next_kind(&mut c) == 40) {
         advance(&mut c);
@@ -96146,12 +96152,10 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
                 }
                 return call(&mut c, owner, third);
             }
-            if !(is(&mut c, "(") || is(&mut c, "<")) {
+            if !qualified_call(&mut c) {
                 nt := intern(&mut c, 8, d - 1);
                 ac := emit_concrete_assoc_const(&mut c, nt, third, here_pos - 1);
-                if ac.ty != NO_TYPE {
-                    return ac;
-                }
+                if ac.ty != NO_TYPE { return ac; }
             }
             return variant(&mut c, d - 1, third, NO_TYPE);
         }
@@ -96175,19 +96179,15 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
         }
         // `Self::method(...)` and `Self::CONST` inside `impl` and `interface` blocks.
         if (fsp == 4) && (c.self_type != NO_TYPE) {
-            if !(is(&mut c, "(") || is(&mut c, "<")) {
+            if !qualified_call(&mut c) {
                 if c.current_impl != 0 {
                     sc := c.implementations[c.current_impl - 1].contract;
                     sv := emit_iface_const_for_type(&mut c, sc, c.self_type, second, here_pos - 1);
-                    if sv.ty != NO_TYPE {
-                        return sv;
-                    }
+                    if sv.ty != NO_TYPE { return sv; }
                     ssups := all_supers(&mut c, sc);
                     for ssi in ssups.len() {
                         sv2 := emit_iface_const_for_type(&mut c, ssups[ssi], c.self_type, second, here_pos - 1);
-                        if sv2.ty != NO_TYPE {
-                            return sv2;
-                        }
+                        if sv2.ty != NO_TYPE { return sv2; }
                     }
                 }
                 if ty_kind(&mut c, c.self_type) == 9 {
@@ -96196,23 +96196,17 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
                         if ty_kind(&mut c, sproofs[spi]) == 15 {
                             sc := ty_arg(&mut c, sproofs[spi]);
                             sv := emit_iface_const_for_type(&mut c, sc, c.self_type, second, here_pos - 1);
-                            if sv.ty != NO_TYPE {
-                                return sv;
-                            }
+                            if sv.ty != NO_TYPE { return sv; }
                             ssups := all_supers(&mut c, sc);
                             for ssi in ssups.len() {
                                 sv2 := emit_iface_const_for_type(&mut c, ssups[ssi], c.self_type, second, here_pos - 1);
-                                if sv2.ty != NO_TYPE {
-                                    return sv2;
-                                }
+                                if sv2.ty != NO_TYPE { return sv2; }
                             }
                         }
                     }
                 }
                 sac := emit_concrete_assoc_const(&mut c, c.self_type, second, here_pos - 1);
-                if sac.ty != NO_TYPE {
-                    return sac;
-                }
+                if sac.ty != NO_TYPE { return sac; }
             }
             st := base_type(&mut c, c.self_type);
             if ty_kind(&mut c, st) == 8 {
@@ -96263,7 +96257,7 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
                         cand := reqs[ri];
                         if (cand != 0) && (cand < CALLABLE_BOUND) {
                             cm := private_module(".interface_", cand);
-                            if !(is(&mut c, "(") || is(&mut c, "<")) {
+                            if !qualified_call(&mut c) {
                                 tc := emit_iface_const_for_type(&mut c, cand, tp_ty, second, here_pos - 1);
                                 if tc.ty != NO_TYPE {
                                     return tc;
@@ -96275,7 +96269,7 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
                             }
                             supers := all_supers(&mut c, cand);
                             for si in supers.len() {
-                                if !(is(&mut c, "(") || is(&mut c, "<")) {
+                                if !qualified_call(&mut c) {
                                     tc2 := emit_iface_const_for_type(&mut c, supers[si], tp_ty, second, here_pos - 1);
                                     if tc2.ty != NO_TYPE {
                                         return tc2;
@@ -96332,7 +96326,7 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
             }
         }
         if d != 0 {
-            if !(is(&mut c, "(") || is(&mut c, "<")) {
+            if !qualified_call(&mut c) {
                 nt := intern(&mut c, 8, d - 1);
                 ac := emit_concrete_assoc_const(&mut c, nt, second, here_pos - 1);
                 if ac.ty != NO_TYPE {
@@ -96354,9 +96348,10 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
         if (r != 0) && is(&mut c, "{") {
             return record(&mut c, r - 1, NO_TYPE);
         }
-        if !(is(&mut c, "(") || is(&mut c, "<")) {
+        if !is(&mut c, "(") && (!is(&mut c, "<") || (find_func(&mut c, qmod, second) == 0)) {
             limit := int_limit(&mut c, qmod, second);
             if limit.found != 0 {
+                known_value(&mut c, here_pos - 1, limit.value, limit.ty);
                 return val(imm(&mut c, limit.value), limit.ty);
             }
             pty := primitive_type_by_name(&mut c, qmod);
@@ -102373,7 +102368,7 @@ fn check_const_int_trap(
                 fail_at(&mut c, op_pos, "compile-time remainder by zero");
             }
         }
-        if (sa == smin) && (sb == -1) {
+        if (k == 47) && (sa == smin) && (sb == -1) {
             mut msg := copy_bytes("compile-time integer overflow in `");
             push_bytes(&mut msg, source_type_name(&mut c, ty));
             push_bytes(&mut msg, "` division");

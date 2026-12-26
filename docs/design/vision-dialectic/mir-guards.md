@@ -919,3 +919,28 @@ In particular, if the compiler cannot match an entire body and reports
 `mismatch`, the reader counts that status without crediting its operations.
 For example, `fn nested() -> u64 { (3 * 7) + (9 - 5) }` returns 25, but
 that single result is not evidence that all three operations were matched.
+
+## Constant expressions in the divisor controls
+
+`4db300db6` parsed `u64::MAX << (n - 1)` as an unknown function call,
+not a shift. `T::CAP < x` was also misread. Preserve generic calls, but
+distinguish `<` from actual argument lists when reading an associated
+constant. Pass integer limits through the same known-value path as other
+named constants. For signed minimum and −1, only **division** overflows;
+**remainder** is zero. This applies to literals and limit constants alike.
+`grail explain E0022` covers constant overflow, underflow and zero divisors;
+`E0015` still covers an out-of-range shift count.
+
+`bun tools/test-composition.mjs --strict --table t11`: 152/170 before,
+170/170 after. The 18 cells include qualified limits, `Self`, concrete
+and inherited interface constants, ordinary module constants and generic
+calls through source and separate compilation. Negative controls require
+the correct code and line. Seven examples including all four signed widths
+also passed `grail run --check` and 28 linked executions across native,
+release, MIR native and MIR LLVM. All 18 tables: 2,313/2,313. CLI: 865
+checks; reference: 14/14; surface 57/57, Gate 3 6/6, 107/107 refusals, 89/89 forged with
+2/2 positive controls. No change in combined assembly, MIR, either backend
+dump or any of the three sidecars on the [replays](#shadow-replay).
+Compiler `19a4c83f62c021ee6dc5712a82fec2b7c8ee03d037e707ea5631046fdbe7ab74`.
+Mothership / Borg / Abundance scratch builds: 25.3 / 53.9 / 198.9 s;
+`check`: 0.4 / 7.6 / 3.2 s, not own tests.

@@ -93,12 +93,14 @@ E0006: use of a moved value
 | E0012 | type is not `Send` |
 | E0013 | type is not `Share` |
 | E0014 | type does not satisfy an interface bound |
-| E0015 | literal out of range |
+| E0015 | literal or constant shift count out of range |
 | E0016 | drop of a moved value |
 | E0017 | private item or field |
 | E0018 | wrong number of arguments |
 | E0019 | `@assert` failed |
 | E0020 | requires an `unsafe` block |
+| E0021 | cannot infer a type argument |
+| E0022 | constant integer arithmetic would trap (overflow, underflow, zero divisor) |
 
 The table and the explanations live in `compiler/explain.grl`, compiled into the `grail` binary.
 `grail explain E6101` through `E6104` cover work path reservation, worker status, simulation counts and binding-safe rename respectively. See `E6113` and `E6191` for compile-time I/O and constant evaluation, `E6220` for callable property/effect mismatches, and `E6221` for checked effect violations (`$no_alloc`, `$no_panic`, `$no_block`, `$no_suspend`, `$no_host`, `$deterministic`, and forbidden ambient host access). (`E6116` was retired when `$derive(Ord)` was unified with `order::Ord`'s total float ordering.)
