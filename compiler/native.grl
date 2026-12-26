@@ -65018,10 +65018,7 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
     // A typed enum (`enum Mode: u8 { .. }`) is its discriminant word, not a boxed tag and payload.
     typed := (k == 8) && (typed_enum(&mut c, ty) != NO_TYPE);
     if (ty == 0) || (k == 18) || (k == 19) || (k == 22) || (k == 23) || typed {
-        get(&mut c, y, "%rcx");
-        get(&mut c, x, "%rax");
-        o(&mut c, "cmpq %rcx,%rax\nsete %al\nmovzbq %al,%rax\n");
-        return save(&mut c);
+        return binary(&mut c, 258, x, y);
     }
     // A `distinct` type compares as its representation.
     if k == 39 {
@@ -65129,10 +65126,7 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
                 sub := structural_eq(&mut c, a, b, fty, depth + 1);
                 release_temporary(&mut c, a);
                 release_temporary(&mut c, b);
-                get(&mut c, sub, "%rcx");
-                get(&mut c, acc, "%rax");
-                o(&mut c, "andq %rcx,%rax\n");
-                acc = save(&mut c);
+                acc = binary(&mut c, 38, acc, sub);
             }
             return acc;
         }
@@ -65141,19 +65135,30 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
         done := label(&mut c);
         ta := enum_tag_load(&mut c, x, ty);
         tb := enum_tag_load(&mut c, y, ty);
+        c.mir_cov += 1;
         get(&mut c, tb, "%rcx");
         get(&mut c, ta, "%rax");
         o(&mut c, "cmpq %rcx,%rax\n");
         jump(&mut c, "jne", done);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_NE, c.mb.mod_mir.types.t_u64, ta, tb, done, 0);
+        }
+        // Only the matching arm may read either payload or invoke its equality implementation.
         for i in count {
             pty := field_type(&mut c, ty, i);
             next := label(&mut c);
+            c.mir_cov += 1;
             o(&mut c, "movabsq $");
             on(&mut c, i);
             o(&mut c, ",%rcx\n");
             get(&mut c, ta, "%rax");
             o(&mut c, "cmpq %rcx,%rax\n");
             jump(&mut c, "jne", next);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_cmp_imm_branch(&mut c.mb, mir::CC_NE, ta, i, next, 0);
+            }
             mut sub := 0;
             if pty == 1 {
                 sub = imm(&mut c, 1);
@@ -65168,10 +65173,7 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
                 release_temporary(&mut c, a);
                 release_temporary(&mut c, b);
             }
-            get(&mut c, sub, "%rax");
-            o(&mut c, "movq %rax,");
-            stack_slot(&mut c, result);
-            c.out.push(10);
+            copy_slot_raw(&mut c, result, sub);
             jump(&mut c, "jmp", done);
             mark(&mut c, next);
         }
@@ -99754,6 +99756,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 advance(&mut c);
                                 none_index := find_field(&mut c, ty_arg(&mut c, ty), "None");
                                 tag := enum_tag_load(&mut c, t, ty);
+                                c.mir_cov += 1;
                                 get(&mut c, tag, "%rax");
                                 o(&mut c, "cmpq $");
                                 on(&mut c, none_index);
@@ -99763,6 +99766,11 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                     o(&mut c, ",%rax\nsetne %al\nmovzbq %al,%rax\n");
                                 }
                                 tested := save(&mut c);
+                                c.mir_cov -= 1;
+                                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                                    cc := if k == 258 { mir::CC_EQ } else { mir::CC_NE };
+                                    mir_bridge::emit_icmp_imm(&mut c.mb, tested, cc, tag, none_index, 0);
+                                }
                                 // A temporary optional (`find(s, a) == None`) is done with once its tag
                                 // is read: its loan ends here, so `|| find(s, b) == None` may borrow
                                 // `s` again. A named optional is left as it is.
@@ -100077,13 +100085,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                 t = eqv;
                                 if k == 259 {
                                     zero := imm(&mut c, 0);
-                                    get(&mut c, zero, "%rcx");
-                                    get(&mut c, eqv, "%rax");
-                                    o(
-                                        &mut c,
-                                        "cmpq %rcx,%rax\nsete %al\nmovzbq %al,%rax\n"
-                                    );
-                                    t = save(&mut c);
+                                    t = binary(&mut c, 258, eqv, zero);
                                 }
                                 ty = bool_type(&mut c);
                             } else {
@@ -103562,16 +103564,12 @@ fn optional_narrow(c: &mut C, mode: u64, at: u64) {
     before := ownership::snapshot(&c.check);
     other := label(&mut c);
     end := label(&mut c);
-    get(&mut c, tag, "%rax");
-    o(&mut c, "cmpq $");
-    on(&mut c, k);
-    o(&mut c, ",%rax\n");
     // The first block runs where the test holds: `!=` jumps away when the tag is not Some, `==` when
     // it is.
     if present {
-        jump(&mut c, "jne", other);
+        cmp_imm_branch(&mut c, tag, k, "jne", mir::CC_NE, other);
     } else {
-        jump(&mut c, "je", other);
+        cmp_imm_branch(&mut c, tag, k, "je", mir::CC_EQ, other);
     }
     mark := c.locals.len();
     c.terminated = 0;
