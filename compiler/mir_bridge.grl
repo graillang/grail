@@ -1204,22 +1204,32 @@ fn next_ro_sym(b: &mut MirBridge, prefix: &[u8]) -> []u8 {
 }
 
 pub fn emit_frame_alloc(b: &mut MirBridge, ptr_slot: u64, byte_size: u64, align: u64, loc_id: u64) {
-    if !in_func(&b) { return; }
-    mut sz := byte_size;
-    if sz == 0 { sz = 8; }
-    mut al := align;
-    if al < 8 { al = 8; }
+    _ := emit_frame_home(&mut b, ptr_slot, byte_size, align, loc_id, 0);
+}
+
+// A reusable aggregate has one local for its backing storage. Each new use
+// takes its address again, even when the previous use was on another edge.
+// Local zero is valid, so the caller carries the handle as local + 1.
+pub fn emit_frame_home(b: &mut MirBridge, ptr_slot: u64, byte_size: u64, align: u64, loc_id: u64, prev: u64) -> u64 {
+    if !in_func(&b) { return 0; }
     t_u8 := b.mod_mir.types.t_u8;
-    arr_ty := mir::ty_array(&mut b.mod_mir.types, t_u8, sz);
-    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, t_u8, mir::PTR_MUT);
     top := b.stack.len() - 1;
     fid := b.stack[top].fid;
-    lid := mir::add_local(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, "agg", arr_ty, true, loc_id);
-    b.mod_mir.funcs[fid].locals[lid].align = al;
-    b.mod_mir.funcs[fid].locals[lid].addr_taken = true;
+    mut home := prev;
+    if home == 0 {
+        sz := if byte_size == 0 { 8 } else { byte_size };
+        al := if align < 8 { 8 } else { align };
+        arr_ty := mir::ty_array(&mut b.mod_mir.types, t_u8, sz);
+        lid := mir::add_local(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, "agg", arr_ty, true, loc_id);
+        b.mod_mir.funcs[fid].locals[lid].align = al;
+        b.mod_mir.funcs[fid].locals[lid].addr_taken = true;
+        home = lid + 1;
+    }
+    ptr_ty := mir::ty_ptr(&mut b.mod_mir.types, t_u8, mir::PTR_MUT);
     bb := open_bb(&mut b);
-    la := mir::emit_local_addr(&mut b.mod_mir.funcs[fid], bb, ptr_ty, lid, loc_id);
+    la := mir::emit_local_addr(&mut b.mod_mir.funcs[fid], bb, ptr_ty, home - 1, loc_id);
     store_slot_val(&mut b, ptr_slot, la, ptr_ty, loc_id);
+    return home;
 }
 
 pub fn emit_memcpy_const(b: &mut MirBridge, dst_slot: u64, src_slot: u64, nbytes: u64, align: u64, loc_id: u64) {

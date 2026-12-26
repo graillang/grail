@@ -118,8 +118,11 @@ Recorded explicitly in `docs/design/blood-dialectic/joint-decision.md` so future
 - **No runtime-only contracts or `@budget`:** Contracts (`requires`/`ensures`/struct predicates) participate in static verification and `--verify-facts`, never silent runtime-only assertions.
 - **No silent narrowing, unseeded default maps, cloning lookups, second-class closures, import-free dot-paths, or unaudited in-repo crypto/TLS/UI:** Keep conversions explicit, map hashing DoS-resistant, lookups zero-allocation (`BorrowedKey<K>`), closures first-class (`Box<Fn<...>>`), module imports explicit, and external security/UI dependencies cleanly bounded.
 
-### 15. Frame slots Are Not Reused Across Scopes
-Each temporary and binding in a function has its own stack slot, and a large value returned by value gets both a return slot and the destination binding's slot. Disjoint blocks in one function therefore do not share storage, so a function that calls a constructor returning a big value (for example a 132 KB record) sixty separate times allocates about 16 MB of frame and is refused as over the 8 MiB task stack (the `flow::new` path in Mothership). Until slot reuse is implemented, keep such records in a vector or static, or create them through a helper function so each call's frame is released on return. (`grail` still reports the frame size and points at the largest array, so the refusal is clear.)
+### 15. Stack storage reuse is limited
+
+A direct binding can take the caller's result buffer for a plain, non-borrowing record of at least 512 words (4 KiB) with alignment at most 8. After that binding's block and cleanup finish, another call returning the same type can reuse those bytes. Overlapping bindings still need separate storage. This is an optimization, not a layout or address guarantee.
+
+Other temporaries and bindings may retain their own slots for the whole function. The compiler rejects a frame larger than 8 MiB; smaller frames along a call chain can still overflow a task's stack. Keep large long-lived buffers in vectors or move construction into a helper when the combined frames are too large. [Measurements and controls](design/foundations-review/storage.md).
 
 ### 16. Generic Type-Argument Inference Is Not Look-Ahead
 A call to a generic type's own function (`Node::empty()` inside `impl<K, V> Node<K, V>`) must fix its type arguments at the call site from arguments, the expected type, or explicit `Node<K, V>::empty()` syntax; inference does not look ahead to how the binding is used on later lines. `error[E0021]` names the fix.

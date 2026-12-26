@@ -767,6 +767,14 @@ struct OnceCheck {
     param: u64,
     is_linear: u64
 }
+// Reuse backing words, never the identity of a pointer slot, place or loan.
+struct ResultHome {
+    first: u64,
+    ty: u64,
+    mir_home: u64, // MIR local + 1, or zero without a bridge
+    holder: u64, // 0 once the local that took this result has left its block
+    bound: bool, // only the first binding can take over the fresh result
+}
 struct C {
     src: []u8,
     // The loaded file's tokens. Each knows where it starts (line, col), worked out once by the
@@ -1155,6 +1163,7 @@ struct C {
     array_big_at: u64,
     // Slots holding the address of array storage nothing is bound to yet (a literal's, a copy's).
     array_fresh: []u64,
+    result_homes: []ResultHome,
     // site_pos's position cache (file, byte offset, line, column).
     // `@for f in fields(T)` bindings in scope, innermost last: name, decl, field index.
     ct_loop_names: [][]u8,
@@ -5678,7 +5687,7 @@ fn shape_pair_result(c: &mut C, slot: u64, ty: u64) {
 // A `&dyn I` comes back from a call as the pair's two words (%rax data, %rdx vtable), so the caller
 // builds the pair in its own frame and holds the handle: a handle into the callee's frame would not
 // outlive the return.
-fn save_result(c: &mut C, ret: u64) -> u64 {
+fn save_result(c: &mut C, ret: u64, dest: u64) -> u64 {
     if (c.raw == 0) && is_simd(&mut c, ret) && (record_words(&mut c, base_type(&mut c, ret)) == 2) {
         // The two result words back into a vector through `simd.frompair` (see frame_result).
         lo := save(&mut c);
@@ -5715,6 +5724,13 @@ fn save_result(c: &mut C, ret: u64) -> u64 {
         if is_array(&mut c, ret) {
             // Nothing else holds the destination: a binding takes it as its own (bind_value).
             c.array_fresh.push(slot);
+        } else if (words >= 512) && (dest != 0) {
+            for i in c.result_homes.len() {
+                if c.result_homes[i].holder == dest {
+                    c.result_homes[i].holder = slot;
+                    break;
+                }
+            }
         }
         return slot;
     }
@@ -7488,7 +7504,40 @@ fn call_dest(c: &mut C, ret: u64) -> u64 {
     if !needs_dest(&mut c, ret) {
         return 0;
     }
-    return frame_alloc_fresh(&mut c, record_words(&mut c, base_type(&mut c, ret)), ret);
+    words := record_words(&mut c, base_type(&mut c, ret));
+    if !large_plain_result(&mut c, ret, words) {
+        return frame_alloc_fresh(&mut c, words, ret);
+    }
+    // A previous address need not dominate us. Share the backing range and
+    // its single aggregate fact, but form a fresh address in the current block.
+    mut index := c.result_homes.len();
+    for i in index {
+        if (c.result_homes[i].holder == 0) && (c.result_homes[i].ty == ret) {
+            index = i;
+            break;
+        }
+    }
+    if index == c.result_homes.len() {
+        first := frame_words(&mut c, words, 1);
+        c.result_homes.push(ResultHome { first: first, ty: ret, holder: 0, mir_home: 0, bound: false });
+    }
+    first := c.result_homes[index].first;
+    dst := frame_address(&mut c, first);
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        prev := c.result_homes[index].mir_home;
+        home := mir_bridge::emit_frame_home(&mut c.mb, dst, words * 8, 8, 0, prev);
+        c.result_homes[index].mir_home = home;
+    }
+    c.result_homes[index].holder = dst;
+    return dst;
+}
+// Large, plain, word-aligned records only. A call writes the whole value into
+// a fresh caller destination; the same one-shot handoff as a record literal
+// avoids a second stack object. Do not elide borrow or drop transitions.
+fn large_plain_result(c: &mut C, ty: u64, words: u64) -> bool {
+    return (words >= 512) && (c.raw == 0) && (ty_kind(&mut c, ty) == 8)
+        && container_record(&mut c, ty) && plain(&mut c, ty)
+        && (type_align(&mut c, ty) <= 8) && !contains_borrow(&mut c, ty, 0);
 }
 fn needs_dest(c: &mut C, ret: u64) -> bool {
     if !framed(&mut c, ret) {
@@ -15022,6 +15071,7 @@ fn pred_validate(c: &mut C, pred: Pred, names: &[[]u8], slots: &[u64], tys: &[u6
     saved_quiet := types::replace(&mut c.quiet, 1);
     saved_out_len := c.out.len();
     saved_next := c.next;
+    saved_homes := types::take(&mut c.result_homes);
     saved_label := c.label;
     saved_ref_next := c.ref_next;
     saved_fx_calls := c.fx_calls;
@@ -15104,6 +15154,7 @@ fn pred_validate(c: &mut C, pred: Pred, names: &[[]u8], slots: &[u64], tys: &[u6
     }
     c.out.truncate(saved_out_len);
     c.next = saved_next;
+    c.result_homes = saved_homes;
     c.label = saved_label;
     c.ref_next = saved_ref_next;
     c.fx_calls = saved_fx_calls;
@@ -40172,6 +40223,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         array_big: s.array_big,
         array_big_at: s.array_big_at,
         array_fresh: []u64(),
+        result_homes: []ResultHome(),
         ct_loop_names: [][]u8(),
         ct_loop_owners: []u64(),
         ct_loop_index: []u64(),
@@ -42063,6 +42115,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.resources.clear();
     resources_swapped(&mut c);
     c.next = 0;
+    c.result_homes.clear();
     c.fnval_slots.clear();
     c.fnval_syms.clear();
     // Facts are keyed by the symbol this body will be lifted under, and the `rt_f32_op` ordinals
@@ -62032,7 +62085,7 @@ fn frame_alloc_fresh(c: &mut C, words: u64, ty: u64) -> u64 {
     // that payload. So its words need no zeroing either (json's `Value |? Error`, every node).
     return frame_alloc_as_aligned(&mut c, words, type_align(&mut c, ty), 1);
 }
-fn frame_alloc_as(c: &mut C, words: u64, written: u64) -> u64 {
+fn frame_words(c: &mut C, words: u64, written: u64) -> u64 {
     mut first := 0;
     for _ in words {
         first = fresh(&mut c);
@@ -62040,12 +62093,20 @@ fn frame_alloc_as(c: &mut C, words: u64, written: u64) -> u64 {
     if c.facts_fn.len() != 0 {
         llvm::fact_aggregate(&mut c.facts, copy_bytes(c.facts_fn), first, words, written);
     }
+    return first;
+}
+fn frame_address(c: &mut C, first: u64) -> u64 {
     c.mir_cov += 1;
     o(&mut c, "leaq ");
     stack_slot(&mut c, first);
     o(&mut c, ",%rax\n");
     ps := save(&mut c);
     c.mir_cov -= 1;
+    return ps;
+}
+fn frame_alloc_as(c: &mut C, words: u64, written: u64) -> u64 {
+    first := frame_words(&mut c, words, written);
+    ps := frame_address(&mut c, first);
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
         mir_bridge::emit_frame_alloc(&mut c.mb, ps, words * 8, 8, 0);
         if written == 0 {
@@ -65919,6 +65980,17 @@ fn array_fresh_copy(c: &mut C, src: u64, ty: u64) -> u64 {
 // than copying it: the binding's scope ends before the site that made the storage can run again.
 // Anything else (a binding, an element, an assignment's target) gets a copy (move_value).
 fn bind_value(c: &mut C, v: Val, ty: u64) -> Val {
+    // Hand off only to a direct binding, not to an assignment, argument,
+    // projection or escaping block result. move_value still checks the move.
+    if c.result_homes.len() != 0 && v.t != 0 {
+        for i in c.result_homes.len() {
+            if (c.result_homes[i].holder == v.t) && !c.result_homes[i].bound && (c.result_homes[i].ty == ty) {
+                c.result_homes[i].bound = true;
+                c.temps.push(v.t);
+                break;
+            }
+        }
+    }
     // An array that owns its elements is bound as any owner is: the binding gets an owner record of
     // its own (move_value), so its scope's end drops the elements.
     if is_array(&mut c, ty) && !needs_drop(&mut c, ty) {
@@ -68646,6 +68718,7 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     saved_move_at := types::take(&mut c.move_at);
     saved_origins := types::take(&mut c.origins);
     saved_next := types::replace(&mut c.next, 0);
+    saved_homes := types::take(&mut c.result_homes);
     saved_interior := types::take(&mut c.interior);
     saved_boxed := types::take(&mut c.boxed);
     saved_temps := types::take(&mut c.temps);
@@ -68765,6 +68838,7 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     c.move_at = saved_move_at;
     c.origins = saved_origins;
     c.next = saved_next;
+    c.result_homes = saved_homes;
     c.interior = saved_interior;
     c.boxed = saved_boxed;
     c.temps = saved_temps;
@@ -70959,7 +71033,7 @@ fn emit_resolved_call(
         }
     }
     release_call_args(&mut c, area);
-    slot := save_result(&mut c, ret);
+    slot := save_result(&mut c, ret, dest);
     if mir_call_ok { c.mir_cov -= 1; }
     if (c.quiet == 0) && mir_call_ok && mir_bridge::in_func(&c.mb) {
         mut m_atys := []u64();
@@ -72324,7 +72398,7 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
         }
     }
     release_call_args(&mut c, area);
-    slot := save_result(&mut c, resulttype);
+    slot := save_result(&mut c, resulttype, dest);
     if mir_close_ok { c.mir_cov -= 1; }
     if (c.quiet == 0) && mir_close_ok && mir_bridge::in_func(&c.mb) {
         mut sent := []u64();
@@ -77542,7 +77616,7 @@ fn task_scope_builtin(c: &mut C) -> Val {
         call_slot_out(&mut c, "call *%rax\n", "a call through a value the compiler did not name");
     }
     release_call_args(&mut c, area);
-    slot := save_result(&mut c, result);
+    slot := save_result(&mut c, result, dest);
     invoke(&mut c, "rt_scope_end", one(handle));
     if once {
         once_mark_invoked(&mut c, input);
@@ -81126,6 +81200,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
     saved_move_at := types::take(&mut c.move_at);
     saved_origins := types::take(&mut c.origins);
     saved_next := types::replace(&mut c.next, 0);
+    saved_homes := types::take(&mut c.result_homes);
     // Slot numbers restart in the nested body, so what is known about this function's slots is set
     // aside with them.
     saved_interior := types::take(&mut c.interior);
@@ -81251,6 +81326,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
     c.move_at = saved_move_at;
     c.origins = saved_origins;
     c.next = saved_next;
+    c.result_homes = saved_homes;
     c.interior = saved_interior;
     c.boxed = saved_boxed;
     c.temps = saved_temps;
@@ -83220,6 +83296,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         c.resources = []Resource();
         resources_swapped(&mut c);
         c.next = 0;
+        c.result_homes.clear();
         c.fnval_slots = []u64();
         c.fnval_syms = [][]u8();
         c.interior = []u64();
@@ -101104,6 +101181,21 @@ fn block(c: &mut C) {
     }
     check_dead_defers(&mut c, dmark);
     pop_resources(&mut c, owners);
+    // Only a named local witnesses the end of storage. Never release an
+    // unbound temporary here: e.g. a block expression can yield one. Defers
+    // and cleanup have run; nested blocks cannot retire an outer binding.
+    for i in c.result_homes.len() {
+        holder := c.result_homes[i].holder;
+        if c.result_homes[i].bound {
+            for j in c.locals.len() - mark {
+                if c.locals[mark + j].id == holder {
+                    c.result_homes[i].holder = 0;
+                    c.result_homes[i].bound = false;
+                    break;
+                }
+            }
+        }
+    }
     pop_locals(&mut c, mark);
     while c.local_items.len() > litem_mark {
         c.local_items.pop() ?? panic("local_items is not empty");
@@ -101164,6 +101256,9 @@ fn loop_block_checked(c: &mut C, body_entry: &ownership::State) {
     fx_body_mark := c.fx_body_sym.len();
     saved_quiet := types::replace(&mut c.quiet, 1);
     saved_val := types::replace(&mut c.validating, 1);
+    // This pass discards its aggregate facts. It must not publish homes or
+    // consume those of the emitted body, even if it takes different branches.
+    saved_homes := types::take(&mut c.result_homes);
     saved_allow2 := types::replace(&mut c.loop_unbonded_allow, 0);
     saved_hit2 := types::replace(&mut c.loop_unbonded_hit, 0);
     saved_fakes2 := types::take(&mut c.loop_fake_loans);
@@ -101199,6 +101294,7 @@ fn loop_block_checked(c: &mut C, body_entry: &ownership::State) {
     }
     c.quiet = saved_quiet;
     c.validating = saved_val;
+    c.result_homes = saved_homes;
     c.loop_unbonded_allow = saved_allow2;
     c.loop_unbonded_hit = saved_hit2;
     c.loop_fake_loans = saved_fakes2;
@@ -104804,6 +104900,7 @@ fn local_type_item(c: &mut C) {
         sv_dbg_cl := types::replace(&mut c.dbg_closure, 1);
         sv_res := types::take(&mut c.resources);
         sv_next := types::replace(&mut c.next, 0);
+        saved_homes := types::take(&mut c.result_homes);
         sv_fnval_slots := types::take(&mut c.fnval_slots);
         sv_fnval_syms := types::take(&mut c.fnval_syms);
         sv_facts_fn := types::take(&mut c.facts_fn);
@@ -104872,6 +104969,7 @@ fn local_type_item(c: &mut C) {
         c.resources = sv_res;
         resources_swapped(&mut c);
         c.next = sv_next;
+        c.result_homes = saved_homes;
         c.fnval_slots = sv_fnval_slots;
         c.fnval_syms = sv_fnval_syms;
         c.facts_fn = sv_facts_fn;
@@ -104945,6 +105043,7 @@ fn local_generic_fn(c: &mut C) {
     sv_debug_vars := types::take(&mut c.debug_vars);
     sv_resources := types::take(&mut c.resources);
     sv_next := types::replace(&mut c.next, 0);
+    saved_homes := types::take(&mut c.result_homes);
     sv_fnval_slots := types::take(&mut c.fnval_slots);
     sv_fnval_syms := types::take(&mut c.fnval_syms);
     sv_facts_fn := types::take(&mut c.facts_fn);
@@ -104979,6 +105078,7 @@ fn local_generic_fn(c: &mut C) {
     c.resources = sv_resources;
     resources_swapped(&mut c);
     c.next = sv_next;
+    c.result_homes = saved_homes;
     c.fnval_slots = sv_fnval_slots;
     c.fnval_syms = sv_fnval_syms;
     c.facts_fn = sv_facts_fn;
@@ -117442,6 +117542,7 @@ pub fn run_compiler() -> u64 {
         array_big: 0,
         array_big_at: 0,
         array_fresh: []u64(),
+        result_homes: []ResultHome(),
         ct_loop_names: [][]u8(),
         ct_loop_owners: []u64(),
         ct_loop_index: []u64(),

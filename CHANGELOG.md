@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Large returned records:** Direct bindings can take over caller storage, and disjoint scopes can reuse it for eligible plain records. The 60 × 128 KiB reduction now runs on the original 8 MiB stack. [Scope and measurements](docs/design/foundations-review/storage.md).
 - **Checked lengths:** `bun tools/test-length-facts.mjs` verifies equal-length guards through helpers, generic callbacks and separate interfaces, including invalidation, alias and first-fault controls. See [coverage and limitations](docs/design/foundations-review/facts.md).
 - **Foundations review:** Added [reproducible storage, ownership, contract and runtime probes](docs/design/foundations-review/README.md) with two sets of paired timings. No compiler or language behavior changed.
 - **Language design:** Archived the [foundations brainstorm](docs/design/foundations-brainstorm.md) on runtime performance, compile speed, safety and expressivity. This is a discussion record, not a change to Grail.
