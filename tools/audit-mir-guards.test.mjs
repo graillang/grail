@@ -341,7 +341,7 @@ const divisors = (text, requireDivisors = true) => inventory(text, repeatNotes, 
   'grail source 1\n', { requireTyped: true, requireDivisors }).divisors;
 
 test('guard the actual integer divisor on every path, not just one incoming edge', () => {
-  expect(divisors(split)).toEqual({ guarded: 2, constant: 0, branch: 0, unresolved: [] });
+  expect(divisors(split)).toEqual({ guarded: 2, constant: 0, branch: 0, selector: 0, unresolved: [] });
   const missing = split.replace('  zero.check %2 ; site 2 loc 2\n', '');
   expect(divisors(missing, false).unresolved).toEqual([
     { fn: 'repeat', block: 'bb3', result: '%18', divisor: '%2' },
@@ -453,4 +453,47 @@ bb4:
     .replace('condbr %4, bb2, bb1', 'condbr %4, bb3, bb1')
     .replace('bb1:\n', 'bb3:\n  zero.check %2 ; site 1 loc 1\n  br bb2\nbb1:\n');
   expect(() => divisors(bypass)).toThrow(/unresolved divisor/);
+});
+
+
+// The callee follows its uses. Resolve a literal argument and a choice
+// of parameters from the actual body, never from a standard-library name.
+const selecting = repeated.replace('  %2: u64 = param #1', `  %3: u64 = const.int 1
+  %2: u64 = call @choose(%1, %3)`)
+  .replace('  zero.check %2 ; site 1 loc 1\n', '')
+  .replace('  ret %36\n}', `  zero.check %2 ; site 1 loc 1
+  ret %36
+}
+fn @choose(x: u64, y: u64) -> u64 {
+bb0:
+  %8: u64 = param #0
+  %9: u64 = param #1
+  %12: bool = icmp %9, %8 ; cc 4
+  condbr %12, bb2, bb1
+bb1:
+  br bb3
+bb2:
+  ret %9
+bb3:
+  ret %8
+}`);
+
+test('inspect both return edges of a local unsigned selector before relying on its result', () => {
+  expect(divisors(selecting).selector).toBe(2);
+  expect(divisors(selecting.replace('choose(%1, %3)', 'choose(%3, %1)')).selector).toBe(2);
+  expect(divisors(selecting.replace('icmp %9, %8 ; cc 4', 'icmp %8, %9 ; cc 3')).selector).toBe(2);
+  for (const bad of [selecting.replace('const.int 1', 'const.int 0'),
+    selecting.replace('const.int 1', 'param #1'), selecting.replace('cc 4', 'cc 2'),
+    selecting.replace('cc 4', 'cc 0'), selecting.replace(' ; cc 4', ''),
+    selecting.replace('bb2, bb1', 'bb1, bb2'), selecting.replace('bb2, bb1', 'bb1, bb1'),
+    selecting.replace('param #1', 'param #0'), selecting.replace('ret %9', 'ret %8'),
+    selecting.replace('br bb3', 'br bb1'), selecting.replace('br bb3', 'br bb4'),
+    selecting.replace('  ret %9', '  %17: u64 = const.int 0\n  ret %17'),
+    selecting.replace('y: u64', 'y: i64'), selecting.replace('  %9: u64', '  %9: i64'),
+    selecting.replace('call @choose', 'call @max'), selecting.replace('const.int 1', 'call @opaque()'),
+    selecting.replace('fn @choose', 'extern fn @choose(x: u64, y: u64) -> u64\nfn @choose'),
+    selecting.replace('ret %9', 'ret %10'), selecting.replace('cc 4', 'cc 3'),
+    selecting.replace('  %3: u64 = const.int 1\n', '').replace('  %18:', '  %3: u64 = const.int 1\n  %18:')]) {
+    expect(() => divisors(bad)).toThrow();
+  }
 });

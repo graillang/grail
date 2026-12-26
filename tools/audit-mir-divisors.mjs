@@ -112,7 +112,46 @@ function excludesZero(defs, operand, d, pred, target) {
   return taken !== atZero[cc];
 }
 
-export function auditDivisors(fn, lines, totals, required) {
+// Prove a tiny pure, unsigned two-argument selector by its complete body.
+// A positive input alone is not enough: if the other input were zero,
+// the comparison must choose the positive one. When both are positive,
+// either return is safe. Neither the symbol name nor its suffix is evidence.
+function selector(d, operand, body) {
+  const call = /^call @([^ (]+)\((%\d+), (%\d+)\)$/.exec(d.expr);
+  if (!call || d.type !== 'u64') return false;
+  const lines = body(call[1]);
+  if (!lines || !/^fn @[^ (]+\(\w+: u64, \w+: u64\) -> u64 \{$/.test(lines[0]) || lines[1] !== 'bb0:') return false;
+  const a = /^  (%[1-9]\d*): u64 = param #0$/.exec(lines[2])?.[1];
+  const b = /^  (%[1-9]\d*): u64 = param #1$/.exec(lines[3])?.[1];
+  const cmp = /^  (%[1-9]\d*): bool = icmp (%\d+), (%\d+) ; cc ([0-5])$/.exec(lines[4]);
+  const cond = /^  condbr (%\d+), (bb\d+), (bb\d+)$/.exec(lines[5]);
+  if (!a || !b || !cmp || !cond || new Set([a, b, cmp[1]]).size !== 3 || cmp[1] !== cond[1]) return false;
+  if (!((cmp[2] === a && cmp[3] === b) || (cmp[2] === b && cmp[3] === a))) return false;
+  const blocks = new Map();
+  for (let i = 6; i < lines.length; i += 2) {
+    const id = /^(bb[1-9]\d*):$/.exec(lines[i])?.[1];
+    const term = /^  (?:br (bb\d+)|ret (%\d+))$/.exec(lines[i + 1]);
+    if (!id || !term || blocks.has(id)) return false;
+    blocks.set(id, term[1] ?? term[2]);
+  }
+  function result(id) {
+    for (let i = 0; i < blocks.size; i++) {
+      id = blocks.get(id);
+      if (id === a || id === b) return id;
+    }
+  }
+  const yes = result(cond[2]), no = result(cond[3]);
+  if (!yes || !no) return false;
+  const x = integer(operand(call[2], d.type, d)), y = integer(operand(call[3], d.type, d));
+  if (x && y) return true;
+  if (!x && !y) return false;
+  const positive = x ? a : b;
+  const greater = cmp[2] === positive;
+  const test = [false, true, !greater, !greater, greater, greater][cmp[4]];
+  return (test ? yes : no) === positive;
+}
+
+export function auditDivisors(fn, lines, totals, required, body) {
   const { defs, uses } = graph(fn, lines);
   function operand(id, type, use) {
     const def = defs.get(id);
@@ -138,6 +177,7 @@ export function auditDivisors(fn, lines, totals, required) {
     if (integer(d)) totals.constant++;
     else if (covers(d, use, true)) totals.guarded++;
     else if (covers(d, use, true, (p, t) => excludesZero(defs, operand, d, p, t))) totals.branch++;
+    else if (selector(d, operand, body)) totals.selector++;
     else {
       assert.ok(!required, `${fn} ${use.bb.id} ${use.id} unresolved divisor ${d.id}`);
       totals.unresolved.push({ fn, block: use.bb.id, result: use.id, divisor: d.id });

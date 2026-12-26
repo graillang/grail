@@ -1197,3 +1197,29 @@ shadow and typed controls passed in dev and release. The ownership audit
 still reports four lost distinctions and four skipped drop helpers.
 All three scratch apps built and passed `grail check`. No app tests
 are inferred from build or check results.
+
+## Local selector calls
+
+For an unguarded `u64` divisor produced by a direct, two-argument call,
+look up the callee in the same dump, even when it follows its caller. Do
+not trust names like `max`. Require a unique local definition, no extern
+declaration and at most 24 lines. Match the parameter ordinals, comparison
+and conditional branch, following both return paths through unconditional
+jumps. Both paths must return parameters. At least one argument must be a
+nonzero literal available at the call. If the other argument were zero,
+the branch must select the nonzero parameter. If both are positive, either
+result is safe. Unknown bodies, extra instructions, stale arguments and
+cycles do not earn credit. `divisors.selector` counts these uses separately.
+
+The linked `tests/mir/selector.grl` fixture exercises both the local result
+and an inline call. The former has no zero guard; the latter and the direct
+remainder keep theirs. At `368396a51`, `--require-divisors` rejected the
+local use and the new reader test failed. Now `bun test tools/audit-mir-guards.test.mjs`
+passes 20 tests (208 assertions), including wrong targets and changed
+constants. Both new t16 cells build and execute. Strict 85/85 in t16,
+2,317/2,317 across 18 tables.
+
+On the [same dumps](#integer-comparison-edges), five more Mothership
+uses have evidence: `loudness::{hop,push,push_bus}`, `ink::graph` and
+`fxvisuals::crush_scope`. Unresolved counts: Borg 1, Mothership 16,
+Abundance main unit 0. No new shadow proof, guard removal or pin change.

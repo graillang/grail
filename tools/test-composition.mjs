@@ -61,6 +61,7 @@ function cell(table, name, source, spec) {
     flags: spec.flags ?? [],
     warmDigest: spec.warmDigest ?? null,
     cShim: spec.cShim ?? null,
+    checkSelector: spec.checkSelector ?? false,
     checkSites: spec.checkSites ?? false,
     checkShadow: spec.checkShadow ?? false,
     checkLedger: spec.checkLedger ?? false,
@@ -992,6 +993,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['decisions', 'mir/word-decisions', ['branch', 'apply', 'checked', 'main'], ''],
       ['shared', 'mir/shared-ledger', ['read4', 'plus', 'at', 'tail', 'main'], ''],
       ['ledger', 'mir/ledger', ['pair', 'repeat', 'plain', 'mult', 'folded', 'main'], ''],
+      ['selector', 'mir/selector', ['lifted', 'inline_limit', 'direct', 'main'], ''],
       ['shadow', 'mir/shadow', ['repeated', 'branch', 'changed', 'stale', 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'main'], ''],
       ['chan_slots', 'mir/chan-slot-read', [], 'drop 1\ndone\ndrop 2'],
       ['unit', 'mir/unit-call', ['tick', 'work', 'main'], ''],
@@ -1008,6 +1010,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       add('t16_lowering_x_backends', `${name}_${backend}`, readFileSync(join(root, 'tests', path + '.grl'), 'utf8'), {
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
         runArgs,
+        checkSelector: name === 'selector',
         checkSites: name === 'sites',
         checkShadow: name === 'shadow',
         checkLedger: name === 'ledger',
@@ -1189,14 +1192,20 @@ async function runCellBody(compiler, workRoot, c, dir) {
         }
       }
     }
-    if (c.checkSites || c.checkShadow || c.checkShared || c.checkLedger || c.checkDecisions || c.checkDivisors || c.checkConverted || c.checkSized || c.checkLoopGuards || c.checkPrior || c.checkRanges || c.checkFixed || c.checkLocals || c.checkHoles) {
+    if (c.checkSelector || c.checkSites || c.checkShadow || c.checkShared || c.checkLedger || c.checkDecisions || c.checkDivisors || c.checkConverted || c.checkSized || c.checkLoopGuards || c.checkPrior || c.checkRanges || c.checkFixed || c.checkLocals || c.checkHoles) {
       try {
         const typed = readFileSync(path + '.typed', 'utf8');
         const shadow = readFileSync(path + '.shadow', 'utf8');
         const plan = readFileSync(path + '.shadow.source', 'utf8');
-        guardInventory(dump, shadow, typed, plan, {
+        const { divisors } = guardInventory(dump, shadow, typed, plan, {
           requireDivisors: true, sources: new Map([[srcPath, readFileSync(srcPath)]]),
         });
+        if (c.checkSelector) {
+          const guard = name => dump.split(`fn @f_4_main_${name}(`)[1].split('\n}')[0].includes('  zero.check ');
+          if (divisors.selector !== 1 || guard('lifted') || !guard('inline_limit') || !guard('direct')) {
+            throw Error('expected a proven local selector and guarded inline and direct divisors');
+          }
+        }
         if (c.checkSites) checkSites(c.source, srcPath, dump);
         if (c.checkHoles) checkHoles(c.source, srcPath, dump, typed, shadow);
         if (c.checkLocals) checkLocals(c.source, srcPath, dump, typed, shadow);

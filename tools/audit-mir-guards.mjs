@@ -228,7 +228,7 @@ function instruction({ id, loc, kind, op, ty, a, b }) {
 }
 function surviving(mir, checks, indexed, matched, divisors, required) {
   assert.ok(checks.size > 0, 'empty shadow guard inventory');
-  const expected = new Map(), bodies = new Set();
+  const expected = new Map(), bodies = new Map(), externs = new Set();
   for (const [k, g] of checks) {
     assert.ok(indexed.has(k), `no typed witness: ${k}`);
     const line = `${g.fn}  ${instruction(g)}`;
@@ -241,12 +241,13 @@ function surviving(mir, checks, indexed, matched, divisors, required) {
       const head = /^fn @([^ (]+)\(.*\) -> .+ \{$/.exec(line);
       assert.ok(head && !fn && !bodies.has(head[1]), `unexpected function: ${line}`);
       fn = head[1];
-      bodies.add(fn);
       start = pos;
       division = false;
+    } else if (line.startsWith('extern fn @')) {
+      externs.add(line.slice(11).split('(')[0]);
     } else if (line === '}') {
       assert.ok(fn, 'unexpected end of function');
-      if (division) auditDivisors(fn, lines.slice(start, pos), divisors, required);
+      bodies.set(fn, { start, pos, division });
       if (matched.has(fn)) {
         verifyFlow(fn, lines.slice(start, pos), matched.get(fn), (id, divisor) => {
           const { loc, a } = checks.get(key(fn, id));
@@ -268,6 +269,14 @@ function surviving(mir, checks, indexed, matched, divisors, required) {
   assert.ok(!fn && present > 0, 'unterminated function or no surviving checks');
   for (const fn of matched.keys()) assert.ok(bodies.has(fn), `missing matched body: ${fn}`);
   for (const { fn } of checks.values()) assert.ok(bodies.has(fn), `missing body for ${fn}`);
+  function body(name) {
+    const range = bodies.get(name);
+    if (!range || externs.has(name) || range.pos - range.start > 24) return;
+    return lines.slice(range.start, range.pos);
+  }
+  for (const [name, range] of bodies) {
+    if (range.division) auditDivisors(name, lines.slice(range.start, range.pos), divisors, required, body);
+  }
   return { present, shadowOnly: checks.size - present };
 }
 
@@ -289,7 +298,7 @@ export function inventory(mir, shadow, typed, source, { requireTyped = false, re
   const report = { declarations, bindings, inputs, all, withTyped, withSource,
     withoutTyped: checks.size - indexed.size, withoutSource: checks.size - used.size };
   if (requireTyped || requireDivisors) {
-    report.divisors = { guarded: 0, constant: 0, branch: 0, unresolved: [] };
+    report.divisors = { guarded: 0, constant: 0, branch: 0, selector: 0, unresolved: [] };
     report.surviving = surviving(mir, checks, indexed, matched, report.divisors, requireDivisors);
   }
   if (sources || templates) report.origins = origins(sources, records, matched, templates);
