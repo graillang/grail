@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR diagnostics:** point guard locations and typed decisions in interpolated strings at the original operator or opening bracket, including nested holes and UTF-8 text.
 - **Fixed arrays:** emit an explicit MIR guard at each checked dynamic subscript, reuse the exact index for the address, and audit the typed base, index, length and stride before promotion.
 - **MIR dumps:** record the short-circuit branch and the normalized right-hand result on the LLVM lifter path. Check side effects, nested booleans and both taken zero-divide traps in table 16.
 - **Design checklist:** linked the 24 source and separate-compilation generator cases, including the two malformed diagnostic regressions, and the complete 18-table replay.

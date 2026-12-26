@@ -661,3 +661,28 @@ new t16 cells (65/67); this build passes 67/67, 2,281/2,281 overall. Also
 Compiler `0a8b2ab0f519815b4e5738fec7974d5f906024161f3a8ffffd7cf1885360bf26`.
 Frozen Mothership, Borg (five bins), Abundance scratch builds:
 52.5 / 80.1 / 321.3 s; `check`: 1.2 / 13.6 / 8.4 s. No app test credit.
+
+## Guard origins inside interpolated strings
+
+`99b76ea3c` reported `f-string hole` and coordinates inside the temporary
+token stream, typically line 1 column 2 or 3. Use the existing diagnostic
+origin and accumulated hole offset for both guard sites and the pre-proof
+word and fixed-array records. Outside holes retain the original token.
+`bun tests/mir/hole-sites.mjs "$G"` checks five positions (line 2 columns
+20/28/36 and line 3 columns 27/35), including a multibyte character and a
+nested string. All four paths reject three mutations and run the linked
+example. The old compiler failed both new t16 rows, 67/69. Now 69/69,
+2,283/2,283 strict across 18 tables. Gates 2–3: 57/57, 6/6; attacks:
+107/107, 89/89 forged plus 2/2 positive controls.
+
+[Same entry replays](mir-coverage.md#channel-replay-at-16826f654), with the
+**same working directory** on both sides: 26 corrected word positions in
+Borg, 78 word and 41 subscript positions in Mothership, 16 word positions
+in the Abundance main unit. All 161 changed positions point at the expected
+source byte; no other typed fields changed. Of the 41 subscripts two had
+an explicit guard and 39 were gaps. Non-comment MIR, shadow, source ledger,
+MIR assembly, LLVM IR and combined assembly all matched byte for byte.
+
+Compiler `ccaa49d2dcbe27c205564c6bf7003128256533b747a83bebd1092270d2995fac`.
+Mothership, Borg, Abundance scratch builds: 47.0 / 92.8 / 338.9 s;
+`check`: 0.8 / 15.3 / 7.6 s. Builds and checks are not app test runs.
