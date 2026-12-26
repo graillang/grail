@@ -935,6 +935,18 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
     }
   }
 
+  // The LLVM lifter and --emit-ir take the compare/merge path rather
+  // than the native path with a second branch. Check the recorded bodies,
+  // the observable RHS side effects and both taken zero-divide traps.
+  for (const [mode, flags] of [
+    ['llvm', ['--release']], ['mir-native', ['--backend=mir-native']], ['mir-llvm', ['--backend=mir-llvm']],
+  ]) {
+    add('t16_lowering_x_backends', `short_${mode}`, readFileSync(join(root, 'tests/mir/short-paths.grl'), 'utf8'), {
+      flags: [...flags, '--no-cache', '--dump-mir'], mirBodies: ['probe', 'guards', 'exercise', 'main'],
+      stdout: '', runArgs: [''], trapArgs: [['x', 'division by zero'], ['xx', 'division by zero']],
+    });
+  }
+
   // Gate 4, seed 700003. The initial graphs can differ from the final graph
   // after standard-library discovery. Keep the original module order and names.
   for (const [start, digest] of [

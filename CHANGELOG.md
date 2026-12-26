@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR dumps:** record the short-circuit branch and the normalized right-hand result on the LLVM lifter path. Check side effects, nested booleans and both taken zero-divide traps in table 16.
 - **Design checklist:** linked the 24 source and separate-compilation generator cases, including the two malformed diagnostic regressions, and the complete 18-table replay.
 - **Program generator:** bind refusal codes to the location on that error, not another diagnostic. Verify 168 exact one-edit pairs and require source and separate compilation to reject each fault with the right code and line in table 18.
 - **Unsigned MIR ranges:** check a single layer of masks, remainders, right shifts and zero extensions independently of the shadow solver. Report accepted and rejected claims without removing runtime checks.

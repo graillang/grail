@@ -590,3 +590,38 @@ skips and any unsupported code get **no** credit.
 Byte-identical combined assembly, final MIR, native MIR assembly and LLVM IR
 on all three replays. Scratch builds (Mothership, Borg, Abundance):
 51.9 / 85.7 / 274.1 s; `check`: 0.7 / 10.3 / 6.3 s.
+
+## Short-circuit paths in the LLVM dump
+
+A strict dump of `tests/mir/short-paths.grl` used to lose `guards` and
+`exercise` on `--backend=llvm` (2 lowered, 2 skipped at `movq`). Even
+`assert((n == 0) && (n != 7));` was sufficient. The LLVM lifter starts
+with a default result and jumps directly to the merge. Record that
+conditional edge in MIR, and write `rhs != 0` only on the fall-through
+edge. The native and direct MIR paths still use two conditional branches.
+This repairs **dump coverage**; the lifter still generates ordinary
+release code. It does not show that release is a sole-MIR backend.
+
+From the repository root with `$G` set as above:
+
+```sh
+for backend in llvm mir-native mir-llvm; do
+  "$G" --backend="$backend" --mir-strict --mir-stats --dump-mir \
+    ".work/short-$backend.s" tests/mir/short-paths.grl
+done
+GRAIL_COMPILER="$G" bun tools/test-composition.mjs --strict --table t16
+```
+
+All four paths including unflagged native: 4 lowered, 0 skipped.
+Table 16 requires the four bodies in each linked dump, executes all eight
+boolean triples with a side-effect counter and checks two distinct taken
+zero-divisor traps plus an untaken one. Before: 64/65 (`short_llvm`
+missing the two bodies). After: 65/65; all 18 tables 2,279/2,279.
+Surface 57/57, Gate 3 6/6, refusals 107/107, forged facts 89/89 with
+two positive controls. The ownership audit still reproduces four lost
+distinctions and four missing helpers.
+
+Compiler `8837a6a26244651e55b1103adc9ac70d42fd914d6a11a00651b08a713f867744`.
+Frozen Mothership, Borg (five bins), Abundance scratch builds:
+44.8 / 102.1 / 337.2 s; `check`: 6.2 / 14.4 / 72.9 s. These are not
+app test runs.
