@@ -1,0 +1,423 @@
+// gast: Zero-libc parallel AVX2 structural repo outline & exact symbol reader in pure Grail.
+// Category leap over Blood & ripgrep: replaces 3-5 grep+read agent turns with one sub-12ms query.
+// Supports Grail, Rust, C/C++/HLSL/GLSL, TypeScript/JavaScript, Python, Go, and SQL.
+module main;
+use env;
+use fs;
+use host;
+use outline;
+
+const MODE_OUTLINE: u64 = 0;
+const MODE_FIND: u64 = 1;
+const MODE_READ: u64 = 2;
+
+fn write_all(fd: u64, data: &[u8]) {
+    mut off: u64 = 0;
+    n := data.len();
+    while off < n {
+        w := host::write_fd(fd, &data[off..n]);
+        if w == 0 { break; }
+        off = off.wrap_add(w);
+    }
+}
+
+fn parse_u64(b: &[u8], fallback: u64) -> u64 {
+    if b.len() == 0 { return fallback; }
+    mut v: u64 = 0;
+    for ch in b {
+        if ch < 48 || ch > 57 { return fallback; }
+        v = v.wrap_mul(10).wrap_add((ch - 48).u64());
+    }
+    v
+}
+
+fn append_u64(out: &mut []u8, mut v: u64) {
+    if v == 0 { out.push(48u8); return; }
+    mut tmp: [20]u8 = [0; 20];
+    mut pos: u64 = 20;
+    while v > 0 {
+        pos = pos.wrap_sub(1);
+        tmp[pos] = (48u64.wrap_add(v % 10)).u8();
+        v = v / 10;
+    }
+    out.append(&tmp[pos..20]);
+}
+
+fn append_json_str(out: &mut []u8, s: &[u8]) {
+    out.push(34u8);
+    for b in s {
+        if b == 34 { out.append(b"\\\""); }
+        else if b == 92 { out.append(b"\\\\"); }
+        else if b == 10 { out.append(b"\\n"); }
+        else if b == 13 { out.append(b"\\r"); }
+        else if b == 9 { out.append(b"\\t"); }
+        else if b < 32 {
+            out.append(b"\\u00");
+            hex := b"0123456789abcdef";
+            out.push(hex[(b >> 4).u64()]);
+            out.push(hex[(b & 15).u64()]);
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(34u8);
+}
+
+fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    na := a.len();
+    nb := b.len();
+    lim := if na < nb { na } else { nb };
+    mut i: u64 = 0;
+    while i < lim {
+        if a[i] != b[i] { return a[i] < b[i]; }
+        i = i.wrap_add(1);
+    }
+    na < nb
+}
+
+fn sort_file_order(order: &mut []u64, files: &[outline::FileOutline]) {
+    n := order.len();
+    if n <= 1 { return; }
+    mut gap := n / 2;
+    while gap > 0 {
+        mut i := gap;
+        while i < n {
+            key := order[i];
+            kp := &files[key].path[..];
+            mut j := i;
+            while j >= gap && bytes_lt(kp, &files[order[j.wrap_sub(gap)]].path[..]) {
+                order[j] = order[j.wrap_sub(gap)];
+                j = j.wrap_sub(gap);
+            }
+            order[j] = key;
+            i = i.wrap_add(1);
+        }
+        gap = gap / 2;
+    }
+}
+
+fn padded_kind(kind: u8) -> &static [u8] {
+    if kind == outline::KIND_FN { return b"fn        "; }
+    if kind == outline::KIND_METHOD { return b"method    "; }
+    if kind == outline::KIND_STRUCT { return b"struct    "; }
+    if kind == outline::KIND_CLASS { return b"class     "; }
+    if kind == outline::KIND_ENUM { return b"enum      "; }
+    if kind == outline::KIND_INTERFACE { return b"interface "; }
+    if kind == outline::KIND_IMPL { return b"impl      "; }
+    if kind == outline::KIND_TYPE { return b"type      "; }
+    if kind == outline::KIND_CONST { return b"const     "; }
+    if kind == outline::KIND_MOD { return b"mod       "; }
+    if kind == outline::KIND_MACRO { return b"macro     "; }
+    if kind == outline::KIND_TABLE { return b"table     "; }
+    b"sym       "
+}
+
+fn append_numbered_lines(out: &mut []u8, src: &[u8], start_line: u64) {
+    mut ln := start_line;
+    mut pos: u64 = 0;
+    n := src.len();
+    while pos < n {
+        mut end := pos;
+        while end < n && src[end] != 10 { end = end.wrap_add(1); }
+        append_u64(out, ln);
+        out.append(b" | ");
+        out.append(&src[pos..end]);
+        out.push(10u8);
+        ln = ln.wrap_add(1);
+        pos = if end < n { end.wrap_add(1) } else { n };
+    }
+}
+
+fn print_help() {
+    write_all(1, b"usage: gast [OPTIONS] [PATHS...]\n\nParallel SIMD structural repo outline & exact symbol reader (Grail, Rust, C/C++, TS/JS, Python, Go, SQL).\n\nMODES:\n  --outline                 Print per-file structural repo map (default)\n  -f, --find-symbol <Q>     Search symbols by exact/substring/glob name\n  -r, --read-symbol <Q>     Print exact start..=end definition span(s) for matching symbol(s)\n\nOPTIONS:\n  -e, --exact               Exact symbol name match (also matches unqualified Method in Type::Method)\n  -i, --ignore-case         Case-insensitive symbol match\n  -k, --kind <KIND>         Filter by kind: fn, method, struct, class, enum, interface, impl, type, const, mod, macro, table\n  -l, --lang <LANG>         Filter by language: grail, rust, c, cpp, ts, js, py, go, sql (alias: -t/--type)\n  -n, --line-number         Prefix source lines with line numbers in --read-symbol mode\n  --limit <N>               Maximum number of matching symbols to print\n  --stats                   Print summary counts only\n  --json                    Output machine-readable JSON\n  --tracked                 Read tracked files directly from .git/index\n  -H, --hidden              Include hidden files and directories\n  -I, --no-ignore           Do not respect .gitignore/.ignore\n  -j, --threads <N>         Number of worker threads\n  -V, --version             Print version\n  -h, --help                Print help\n");
+}
+
+fn main() -> u64 {
+    args := env::args();
+    mut opts := outline::default_options();
+    mut mode := MODE_OUTLINE;
+    mut query := []u8();
+    mut json_out := false;
+    mut stats_only := false;
+    mut line_nums := false;
+    mut limit: u64 = 0;
+    mut paths := [][]u8();
+    mut end_opts := false;
+
+    mut ai: u64 = 1;
+    while ai < args.len() {
+        a := args[ai].bytes();
+        if !end_opts && a == b"--" {
+            end_opts = true;
+        } else if !end_opts && (a == b"-V" || a == b"--version") {
+            write_all(1, b"gast 0.1.0 (Grail)\n");
+            return 0;
+        } else if !end_opts && (a == b"-h" || a == b"--help") {
+            print_help();
+            return 0;
+        } else if !end_opts && a == b"--outline" {
+            mode = MODE_OUTLINE;
+        } else if !end_opts && (a == b"-f" || a == b"--find-symbol" || a == b"--find") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            mode = MODE_FIND;
+            query = args[ai].bytes().to_vec();
+        } else if !end_opts && (a == b"-r" || a == b"--read-symbol" || a == b"--read") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            mode = MODE_READ;
+            query = args[ai].bytes().to_vec();
+            opts.query_exact = true;
+        } else if !end_opts && (a == b"-e" || a == b"--exact") {
+            opts.query_exact = true;
+        } else if !end_opts && (a == b"-i" || a == b"--ignore-case") {
+            opts.query_icase = true;
+        } else if !end_opts && (a == b"-n" || a == b"--line-number") {
+            line_nums = true;
+        } else if !end_opts && a == b"--json" {
+            json_out = true;
+        } else if !end_opts && a == b"--stats" {
+            stats_only = true;
+        } else if !end_opts && a == b"--tracked" {
+            opts.tracked = true;
+        } else if !end_opts && (a == b"-H" || a == b"--hidden") {
+            opts.hidden = true;
+        } else if !end_opts && (a == b"-I" || a == b"--no-ignore") {
+            opts.respect_ignore = false;
+        } else if !end_opts && a == b"--limit" && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            limit = parse_u64(args[ai].bytes(), 0);
+        } else if !end_opts && (a == b"-k" || a == b"--kind") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            k := outline::find_kind_by_name(args[ai].bytes());
+            if k >= outline::KIND_COUNT.u8() {
+                write_all(2, b"gast: unknown --kind value\n");
+                return 2;
+            }
+            opts.kind_mask = opts.kind_mask | (1u64 << k.u64());
+        } else if !end_opts && (a == b"-l" || a == b"--lang" || a == b"-t" || a == b"--type") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            l := outline::find_lang_by_name(args[ai].bytes());
+            if l == outline::LANG_NONE {
+                write_all(2, b"gast: unknown --lang value\n");
+                return 2;
+            }
+            opts.lang_mask = opts.lang_mask | (1u64 << l.u64());
+        } else if !end_opts && (a == b"-j" || a == b"--threads") && ai + 1 < args.len() {
+            ai = ai.wrap_add(1);
+            opts.threads = parse_u64(args[ai].bytes(), 0);
+        } else if !end_opts && a.len() >= 2 && a[0] == 45 && a[1] != 45 {
+            for j in 1..a.len() {
+                ch := a[j];
+                if ch == 72 { opts.hidden = true; }
+                else if ch == 73 { opts.respect_ignore = false; }
+                else if ch == 101 { opts.query_exact = true; }
+                else if ch == 105 { opts.query_icase = true; }
+                else if ch == 110 { line_nums = true; }
+                else {
+                    write_all(2, b"gast: unknown option\n");
+                    return 2;
+                }
+            }
+        } else if !end_opts && a.len() >= 2 && a[0] == 45 && a[1] == 45 {
+            write_all(2, b"gast: unknown option\n");
+            return 2;
+        } else {
+            paths.push(a.to_vec());
+        }
+        ai = ai.wrap_add(1);
+    }
+
+    if paths.len() == 0 {
+        paths.push(b".".to_vec());
+    }
+
+    opts.stats_only = stats_only;
+    repo := outline::scan_paths(&paths[..], &query[..], opts);
+
+    if stats_only {
+        mut out := []u8::with_capacity(128);
+        if json_out {
+            out.append(b"{\"files_scanned\":");
+            append_u64(&mut out, repo.files_scanned);
+            out.append(b",\"files_with_symbols\":");
+            append_u64(&mut out, repo.files.len());
+            out.append(b",\"symbols\":");
+            append_u64(&mut out, repo.total_symbols);
+            out.append(b"}\n");
+        } else {
+            append_u64(&mut out, repo.files_scanned);
+            out.append(b" files scanned, ");
+            append_u64(&mut out, repo.files.len());
+            out.append(b" with symbols, ");
+            append_u64(&mut out, repo.total_symbols);
+            out.append(b" symbols\n");
+        }
+        write_all(1, &out[..]);
+        return 0;
+    }
+
+    // Deterministic path order
+    mut order := []u64::with_capacity(repo.files.len());
+    for i in 0..repo.files.len() { order.push(i); }
+    sort_file_order(&mut order, &repo.files[..]);
+
+    mut out := []u8::with_capacity(524288);
+
+    if json_out {
+        out.append(b"{\"files_scanned\":");
+        append_u64(&mut out, repo.files_scanned);
+        out.append(b",\"total_symbols\":");
+        append_u64(&mut out, repo.total_symbols);
+        out.append(b",\"symbols\":[");
+        mut emitted: u64 = 0;
+        for oi in 0..order.len() {
+            if limit > 0 && emitted >= limit { break; }
+            f := &repo.files[order[oi]];
+            mut file_bytes := []u8();
+            if mode == MODE_READ {
+                if Ok(data) := fs::read(&f.path[..]) {
+                    file_bytes = data;
+                }
+            }
+            for si in 0..f.symbols.len() {
+                if limit > 0 && emitted >= limit { break; }
+                s := f.symbols[si];
+                if emitted > 0 { out.push(44u8); }
+                out.append(b"{\"file\":");
+                append_json_str(&mut out, &f.path[..]);
+                out.append(b",\"lang\":");
+                append_json_str(&mut out, outline::lang_name(s.lang));
+                out.append(b",\"kind\":");
+                append_json_str(&mut out, outline::kind_name(s.kind));
+                out.append(b",\"name\":");
+                append_json_str(&mut out, f.sym_name(s));
+                out.append(b",\"sig\":");
+                append_json_str(&mut out, f.sym_sig(s));
+                out.append(b",\"start_line\":");
+                append_u64(&mut out, s.start_line);
+                out.append(b",\"end_line\":");
+                append_u64(&mut out, s.end_line);
+                if mode == MODE_READ && s.end_byte <= file_bytes.len() && s.start_byte <= s.end_byte {
+                    out.append(b",\"source\":");
+                    append_json_str(&mut out, &file_bytes[s.start_byte..s.end_byte]);
+                }
+                out.push(125u8);
+                emitted = emitted.wrap_add(1);
+            }
+            if out.len() >= 131072 {
+                write_all(1, &out[..]);
+                out.clear();
+            }
+        }
+        out.append(b"]}\n");
+        write_all(1, &out[..]);
+        if (mode == MODE_FIND || mode == MODE_READ) && emitted == 0 { return 1; }
+        return 0;
+    }
+
+    if mode == MODE_READ {
+        mut emitted: u64 = 0;
+        for oi in 0..order.len() {
+            if limit > 0 && emitted >= limit { break; }
+            f := &repo.files[order[oi]];
+            if Ok(data) := fs::read(&f.path[..]) {
+                for si in 0..f.symbols.len() {
+                    if limit > 0 && emitted >= limit { break; }
+                    s := f.symbols[si];
+                    if s.end_byte > data.len() || s.start_byte > s.end_byte { continue; }
+                    if emitted > 0 { out.push(10u8); }
+                    out.append(b"=== ");
+                    out.append(&f.path[..]);
+                    out.push(58u8);
+                    append_u64(&mut out, s.start_line);
+                    out.push(45u8);
+                    append_u64(&mut out, s.end_line);
+                    out.append(b" (");
+                    out.append(outline::kind_name(s.kind));
+                    out.push(32u8);
+                    out.append(f.sym_name(s));
+                    out.append(b") ===\n");
+                    span := &data[s.start_byte..s.end_byte];
+                    if line_nums {
+                        append_numbered_lines(&mut out, span, s.start_line);
+                    } else {
+                        out.append(span);
+                        if span.len() > 0 && span[span.len().wrap_sub(1)] != 10 {
+                            out.push(10u8);
+                        }
+                    }
+                    emitted = emitted.wrap_add(1);
+                    if out.len() >= 131072 {
+                        write_all(1, &out[..]);
+                        out.clear();
+                    }
+                }
+            }
+        }
+        if out.len() > 0 { write_all(1, &out[..]); }
+        if emitted == 0 { return 1; }
+        return 0;
+    }
+
+    if mode == MODE_FIND {
+        mut emitted: u64 = 0;
+        for oi in 0..order.len() {
+            if limit > 0 && emitted >= limit { break; }
+            f := &repo.files[order[oi]];
+            for si in 0..f.symbols.len() {
+                if limit > 0 && emitted >= limit { break; }
+                s := f.symbols[si];
+                out.append(&f.path[..]);
+                out.push(58u8);
+                append_u64(&mut out, s.start_line);
+                out.push(45u8);
+                append_u64(&mut out, s.end_line);
+                out.append(b": ");
+                out.append(padded_kind(s.kind));
+                out.append(f.sym_name(s));
+                out.append(b" | ");
+                out.append(f.sym_sig(s));
+                out.push(10u8);
+                emitted = emitted.wrap_add(1);
+                if out.len() >= 458752 {
+                    write_all(1, &out[..]);
+                    out.clear();
+                }
+            }
+        }
+        if out.len() > 0 { write_all(1, &out[..]); }
+        if emitted == 0 { return 1; }
+        return 0;
+    }
+
+    // Default MODE_OUTLINE: clean grouped per-file repo map
+    mut emitted: u64 = 0;
+    for oi in 0..order.len() {
+        if limit > 0 && emitted >= limit { break; }
+        f := &repo.files[order[oi]];
+        out.append(&f.path[..]);
+        out.append(b" [");
+        out.append(outline::lang_name(f.lang));
+        out.append(b"]\n");
+        for si in 0..f.symbols.len() {
+            if limit > 0 && emitted >= limit { break; }
+            s := f.symbols[si];
+            out.append(b"  L");
+            append_u64(&mut out, s.start_line);
+            if s.end_line > s.start_line {
+                out.push(45u8);
+                append_u64(&mut out, s.end_line);
+            }
+            out.append(b"\t");
+            out.append(padded_kind(s.kind));
+            out.append(f.sym_sig(s));
+            out.push(10u8);
+            emitted = emitted.wrap_add(1);
+        }
+        if out.len() >= 458752 {
+            write_all(1, &out[..]);
+            out.clear();
+        }
+    }
+    if out.len() > 0 { write_all(1, &out[..]); }
+    0
+}

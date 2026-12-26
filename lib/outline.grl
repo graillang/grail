@@ -1,0 +1,2688 @@
+// High-performance parallel SIMD-assisted structural code outline & symbol extractor (zero libc).
+// Powers `apps/gast` CLI and in-process agent symbol navigation (`--outline`, `--find-symbol`, `--read-symbol`).
+//
+// Supported languages (7 families):
+//   Grail (.grl), Rust (.rs), C/C++/HLSL/GLSL/USH (.c/.h/.cc/.cpp/.hpp/.hlsl/.glsl/.ush/.usf),
+//   TypeScript/JavaScript (.ts/.tsx/.js/.jsx/.mjs/.cjs), Python (.py/.pyi), Go (.go), SQL (.sql).
+//
+// Performance weapons:
+// - O(1) packed-u64 extension classifier (JSON/Markdown/Text/binaries are never opened!)
+// - Zero-alloc Linux openat/read/close into reusable 256 KiB unzeroed worker slabs (single fstat+reserve for huge files)
+// - Arena-packed `FileOutline.strings` + `$copy struct Symbol` (1 slab per file instead of 200k heap allocs!)
+// - Specialized AVX2 32B brace-body fast-skipper (~92% of bytes): 1 popcnt/32B with hoisted registers & inline comment/string skips
+// - Dual-segment AVX2 pre-parse prefilter for `--find-symbol` / `--read-symbol` (`Type::method` checks both `Type` and `method`!)
+// - Fine-grained work sharding (`file_chunk_size = 4`, tracked chunk = `4`) so `compiler/native.grl` runs in parallel with siblings
+module outline;
+use host;
+use fs;
+use mem;
+use dirwalk;
+use git_index;
+use pool;
+use sched;
+
+const AT_FDCWD_U64: u64 = 18446744073709551615;
+const READ_SLAB_BYTES: u64 = 262144;
+const ERR_THRESHOLD: u64 = 18446744073709547520;
+const ERR_EINTR_U64: u64 = 18446744073709551612;
+const MAX_SIG_BYTES: u64 = 140;
+
+// Language IDs
+pub const LANG_GRAIL: u8 = 0;
+pub const LANG_RUST: u8 = 1;
+pub const LANG_C: u8 = 2;
+pub const LANG_CPP: u8 = 3;
+pub const LANG_TS: u8 = 4;
+pub const LANG_JS: u8 = 5;
+pub const LANG_PYTHON: u8 = 6;
+pub const LANG_GO: u8 = 7;
+pub const LANG_SQL: u8 = 8;
+pub const LANG_COUNT: u64 = 9;
+pub const LANG_NONE: u8 = 255;
+
+// Symbol Kinds
+pub const KIND_FN: u8 = 0;
+pub const KIND_METHOD: u8 = 1;
+pub const KIND_STRUCT: u8 = 2;
+pub const KIND_CLASS: u8 = 3;
+pub const KIND_ENUM: u8 = 4;
+pub const KIND_INTERFACE: u8 = 5;
+pub const KIND_IMPL: u8 = 6;
+pub const KIND_TYPE: u8 = 7;
+pub const KIND_CONST: u8 = 8;
+pub const KIND_MOD: u8 = 9;
+pub const KIND_MACRO: u8 = 10;
+pub const KIND_TABLE: u8 = 11;
+pub const KIND_COUNT: u64 = 12;
+
+// Plain `$copy` symbol descriptor indexing into `FileOutline.strings` (0 per-symbol heap allocs!).
+$copy pub struct Symbol {
+    pub kind: u8,
+    pub lang: u8,
+    pub name_off: u32,
+    pub name_len: u32,
+    pub sig_off: u32,
+    pub sig_len: u32,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub start_byte: u64,
+    pub end_byte: u64
+}
+
+pub struct FileOutline {
+    pub path: []u8,
+    pub lang: u8,
+    pub strings: []u8,
+    pub symbols: []Symbol
+}
+
+impl FileOutline {
+    pub fn sym_name<a>(&a self, s: Symbol) -> &a [u8] {
+        lo := s.name_off.u64();
+        hi := lo.wrap_add(s.name_len.u64());
+        if hi <= self.strings.len() { &self.strings[lo..hi] } else { b"" }
+    }
+
+    pub fn sym_sig<a>(&a self, s: Symbol) -> &a [u8] {
+        lo := s.sig_off.u64();
+        hi := lo.wrap_add(s.sig_len.u64());
+        if hi <= self.strings.len() { &self.strings[lo..hi] } else { b"" }
+    }
+}
+
+pub struct RepoOutline {
+    pub files: []FileOutline,
+    pub files_scanned: u64,
+    pub total_symbols: u64
+}
+
+$copy pub struct Options {
+    pub hidden: bool,
+    pub respect_ignore: bool,
+    pub tracked: bool,
+    pub threads: u64,
+    pub lang_mask: u64,    // 0 = all languages; bit `lang` filters
+    pub kind_mask: u64,    // 0 = all kinds; bit `kind` filters
+    pub query_exact: bool,
+    pub query_icase: bool,
+    pub stats_only: bool   // skip formatting sig strings when only counts are needed
+}
+
+pub fn default_options() -> Options {
+    Options {
+        hidden: false,
+        respect_ignore: true,
+        tracked: false,
+        threads: 0,
+        lang_mask: 0,
+        kind_mask: 0,
+        query_exact: false,
+        query_icase: false,
+        stats_only: false
+    }
+}
+
+pub fn lang_name(lang: u8) -> &static [u8] {
+    if lang == LANG_GRAIL { return b"Grail"; }
+    if lang == LANG_RUST { return b"Rust"; }
+    if lang == LANG_C { return b"C"; }
+    if lang == LANG_CPP { return b"C++"; }
+    if lang == LANG_TS { return b"TypeScript"; }
+    if lang == LANG_JS { return b"JavaScript"; }
+    if lang == LANG_PYTHON { return b"Python"; }
+    if lang == LANG_GO { return b"Go"; }
+    if lang == LANG_SQL { return b"SQL"; }
+    b"Unknown"
+}
+
+pub fn kind_name(kind: u8) -> &static [u8] {
+    if kind == KIND_FN { return b"fn"; }
+    if kind == KIND_METHOD { return b"method"; }
+    if kind == KIND_STRUCT { return b"struct"; }
+    if kind == KIND_CLASS { return b"class"; }
+    if kind == KIND_ENUM { return b"enum"; }
+    if kind == KIND_INTERFACE { return b"interface"; }
+    if kind == KIND_IMPL { return b"impl"; }
+    if kind == KIND_TYPE { return b"type"; }
+    if kind == KIND_CONST { return b"const"; }
+    if kind == KIND_MOD { return b"mod"; }
+    if kind == KIND_MACRO { return b"macro"; }
+    if kind == KIND_TABLE { return b"table"; }
+    b"sym"
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b | 32 } else { b }
+}
+
+fn eq_icase(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false; }
+    }
+    true
+}
+
+pub fn find_lang_by_name(q: &[u8]) -> u8 {
+    if eq_icase(q, b"grail") || eq_icase(q, b"grl") { return LANG_GRAIL; }
+    if eq_icase(q, b"rust") || eq_icase(q, b"rs") { return LANG_RUST; }
+    if eq_icase(q, b"c") || eq_icase(q, b"h") { return LANG_C; }
+    if eq_icase(q, b"cpp") || eq_icase(q, b"c++") || eq_icase(q, b"cxx") || eq_icase(q, b"hpp") || eq_icase(q, b"hlsl") || eq_icase(q, b"glsl") { return LANG_CPP; }
+    if eq_icase(q, b"ts") || eq_icase(q, b"tsx") || eq_icase(q, b"typescript") { return LANG_TS; }
+    if eq_icase(q, b"js") || eq_icase(q, b"jsx") || eq_icase(q, b"javascript") { return LANG_JS; }
+    if eq_icase(q, b"py") || eq_icase(q, b"python") { return LANG_PYTHON; }
+    if eq_icase(q, b"go") || eq_icase(q, b"golang") { return LANG_GO; }
+    if eq_icase(q, b"sql") { return LANG_SQL; }
+    LANG_NONE
+}
+
+pub fn find_kind_by_name(q: &[u8]) -> u8 {
+    if eq_icase(q, b"fn") || eq_icase(q, b"func") || eq_icase(q, b"function") { return KIND_FN; }
+    if eq_icase(q, b"method") { return KIND_METHOD; }
+    if eq_icase(q, b"struct") { return KIND_STRUCT; }
+    if eq_icase(q, b"class") { return KIND_CLASS; }
+    if eq_icase(q, b"enum") { return KIND_ENUM; }
+    if eq_icase(q, b"interface") || eq_icase(q, b"trait") { return KIND_INTERFACE; }
+    if eq_icase(q, b"impl") { return KIND_IMPL; }
+    if eq_icase(q, b"type") { return KIND_TYPE; }
+    if eq_icase(q, b"const") || eq_icase(q, b"static") { return KIND_CONST; }
+    if eq_icase(q, b"mod") || eq_icase(q, b"module") || eq_icase(q, b"namespace") { return KIND_MOD; }
+    if eq_icase(q, b"macro") { return KIND_MACRO; }
+    if eq_icase(q, b"table") { return KIND_TABLE; }
+    255
+}
+
+fn pack_ext(name: &[u8], start: u64, len: u64) -> u64 {
+    mut v: u64 = 0;
+    mut shift: u64 = 0;
+    mut i: u64 = 0;
+    while i < len {
+        v = v | (ascii_lower(name[start.wrap_add(i)]).u64() << shift);
+        shift = shift.wrap_add(8);
+        i = i.wrap_add(1);
+    }
+    v
+}
+
+// O(1) packed-u64 code extension classifier (0 heap allocations; non-code files return LANG_NONE).
+pub fn classify_name(name: &[u8]) -> u8 {
+    n := name.len();
+    if n < 2 { return LANG_NONE; }
+    mut dot: u64 = n;
+    mut scan := n;
+    min_scan := if n > 8 { n.wrap_sub(8) } else { 0 };
+    while scan > min_scan {
+        scan = scan.wrap_sub(1);
+        if name[scan] == 46 {
+            dot = scan;
+            break;
+        }
+    }
+    if dot == n || dot == 0 { return LANG_NONE; }
+    elen := n.wrap_sub(dot).wrap_sub(1);
+    if elen == 0 || elen > 5 { return LANG_NONE; }
+    ext := pack_ext(name, dot.wrap_add(1), elen);
+    if elen == 1 {
+        if ext == 99 { return LANG_C; }   // c
+        if ext == 104 { return LANG_C; }  // h
+        return LANG_NONE;
+    }
+    if elen == 2 {
+        if ext == 0x7372 { return LANG_RUST; }   // rs
+        if ext == 0x7970 { return LANG_PYTHON; } // py
+        if ext == 0x7374 { return LANG_TS; }     // ts
+        if ext == 0x736a { return LANG_JS; }     // js
+        if ext == 0x6f67 { return LANG_GO; }     // go
+        if ext == 0x6363 { return LANG_CPP; }    // cc
+        if ext == 0x6868 { return LANG_CPP; }    // hh
+        return LANG_NONE;
+    }
+    if elen == 3 {
+        if ext == 0x6c7267 { return LANG_GRAIL; }  // grl
+        if ext == 0x707063 { return LANG_CPP; }    // cpp
+        if ext == 0x787863 { return LANG_CPP; }    // cxx
+        if ext == 0x707068 { return LANG_CPP; }    // hpp
+        if ext == 0x787868 { return LANG_CPP; }    // hxx
+        if ext == 0x6c6e69 { return LANG_CPP; }    // inl
+        if ext == 0x787374 { return LANG_TS; }     // tsx
+        if ext == 0x73746d { return LANG_TS; }     // mts
+        if ext == 0x737463 { return LANG_TS; }     // cts
+        if ext == 0x78736a { return LANG_JS; }     // jsx
+        if ext == 0x736a6d { return LANG_JS; }     // mjs
+        if ext == 0x736a63 { return LANG_JS; }     // cjs
+        if ext == 0x697970 { return LANG_PYTHON; } // pyi
+        if ext == 0x6c7173 { return LANG_SQL; }    // sql
+        if ext == 0x687375 { return LANG_CPP; }    // ush
+        if ext == 0x667375 { return LANG_CPP; }    // usf
+        return LANG_NONE;
+    }
+    if elen == 4 {
+        if ext == 0x6c736c68 { return LANG_CPP; }  // hlsl
+        if ext == 0x6c736c67 { return LANG_CPP; }  // glsl
+        if ext == 0x74726576 { return LANG_CPP; }  // vert
+        if ext == 0x67617266 { return LANG_CPP; }  // frag
+        if ext == 0x706d6f63 { return LANG_CPP; }  // comp
+        return LANG_NONE;
+    }
+    LANG_NONE
+}
+
+// ---- Low-level OS, Arena & SIMD Helpers --------------------------------------------------------
+
+fn openat_fast(dir_fd: u64, name: &[u8], cbuf: &mut []u8) -> u64 {
+    if host::target() == 0 {
+        n := name.len();
+        if n == 0 { return 18446744073709551615; }
+        cbuf.clear();
+        cbuf.append(name);
+        cbuf.push(0u8);
+        return unsafe { host::raw_syscall6(257, dir_fd, cbuf[..].data_addr(), 0, 0, 0, 0) };
+    }
+    host::openat(dir_fd, name, 0)
+}
+
+fn openat_cstr_fast(dir_fd: u64, cstr_addr: u64, rel: &[u8]) -> u64 {
+    if host::target() == 0 {
+        return unsafe { host::raw_syscall6(257, dir_fd, cstr_addr, 0, 0, 0, 0) };
+    }
+    host::openat(dir_fd, rel, 0)
+}
+
+fn close_fast(fd: u64) {
+    if host::target() == 0 {
+        _ := unsafe { host::raw_syscall6(3, fd, 0, 0, 0, 0, 0) };
+        return;
+    }
+    _ := host::close(fd);
+}
+
+fn alloc_anon(sz: u64) -> u64 {
+    if host::target() == 0 {
+        addr := unsafe { host::raw_syscall6(9, 0, sz, 3, 34, AT_FDCWD_U64, 0) };
+        if addr != 0 && addr <= ERR_THRESHOLD {
+            return addr;
+        }
+    }
+    0
+}
+
+fn free_anon(addr: u64, sz: u64) {
+    if addr != 0 {
+        _ := unsafe { host::munmap(addr, sz) };
+    }
+}
+
+struct SlabMut {
+    addr: u64
+}
+
+impl SlabMut {
+    fn as_mut_slice<a>(&a mut self, len: u64) -> &a mut [u8] {
+        unsafe { from_exposed<u8>(self.addr).as_mut_slice(len) }
+    }
+}
+
+fn slab_view(addr: u64, len: u64) -> &static [u8] {
+    unsafe { from_exposed<u8>(addr).as_slice(len) }
+}
+
+fn block32_ref(base: u64, off: u64) -> &static [32]u8 {
+    unsafe { from_exposed<[32]u8>(base.wrap_add(off)).as_ref() }
+}
+
+fn load32_raw(base: u64, off: u64) -> u8x32 {
+    u8x32::load(block32_ref(base, off), 0)
+}
+
+fn byte_at_raw(base: u64, off: u64) -> u8 {
+    unsafe { from_exposed<u8>(base.wrap_add(off)).read() }
+}
+
+fn read_once_slab(fd: u64, slab_addr: u64, fb_slab: &mut []u8) -> u64 {
+    if slab_addr != 0 && host::target() == 0 {
+        loop {
+            r := unsafe { host::raw_syscall6(0, fd, slab_addr, READ_SLAB_BYTES, 0, 0, 0) };
+            if r == ERR_EINTR_U64 { continue; }
+            if r > ERR_THRESHOLD { return 0; }
+            return r;
+        }
+    }
+    if slab_addr != 0 {
+        mut sm := SlabMut { addr: slab_addr };
+        return host::read_into(fd, sm.as_mut_slice(READ_SLAB_BYTES));
+    }
+    host::read_into(fd, &mut fb_slab[..])
+}
+
+// Read whole file: 1-shot zero-alloc into 256 KiB slab; for huge files (>= 256 KiB), fstat-reserve
+// once into reusable `big_buf` (0 reallocs!).
+// Returns `0` = empty, `1` = slab[0..out_len], `2` = big_buf[0..out_len].
+fn read_whole_fd(fd: u64, slab_addr: u64, fb_slab: &mut []u8, big_buf: &mut []u8, out_len: &mut u64) -> u64 {
+    cap := if slab_addr != 0 { READ_SLAB_BYTES } else { fb_slab.len() };
+    first := read_once_slab(fd, slab_addr, fb_slab);
+    if first == 0 {
+        out_len.* = 0;
+        return 0;
+    }
+    if first < cap {
+        out_len.* = first;
+        return 1;
+    }
+    big_buf.clear();
+    mut st: [6]u64 = [0; 6];
+    fstat_ok := host::fstat_into(fd, &mut st[..]) == 0;
+    if fstat_ok && st[1] > first {
+        big_buf.reserve(st[1]);
+    }
+    if slab_addr != 0 {
+        big_buf.append(slab_view(slab_addr, first));
+    } else {
+        big_buf.append(&fb_slab[0..first]);
+    }
+    loop {
+        got := read_once_slab(fd, slab_addr, fb_slab);
+        if got == 0 { break; }
+        if slab_addr != 0 {
+            big_buf.append(slab_view(slab_addr, got));
+        } else {
+            big_buf.append(&fb_slab[0..got]);
+        }
+        if got < cap { break; }
+    }
+    out_len.* = big_buf.len();
+    2
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 36
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+fn is_hws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13
+}
+
+fn slice_eq(base: u64, pos: u64, len: u64, lit: &[u8]) -> bool {
+    if len != lit.len() { return false; }
+    for k in 0..len {
+        if byte_at_raw(base, pos.wrap_add(k)) != lit[k] { return false; }
+    }
+    true
+}
+
+fn slice_eq_icase(base: u64, pos: u64, len: u64, lit: &[u8]) -> bool {
+    if len != lit.len() { return false; }
+    for k in 0..len {
+        if ascii_lower(byte_at_raw(base, pos.wrap_add(k))) != ascii_lower(lit[k]) { return false; }
+    }
+    true
+}
+
+fn find_line_start(base: u64, pos: u64) -> u64 {
+    mut p := pos;
+    while p > 0 {
+        prev := p.wrap_sub(1);
+        if byte_at_raw(base, prev) == 10 { return p; }
+        p = prev;
+    }
+    0
+}
+
+fn find_line_end(base: u64, n: u64, pos: u64) -> u64 {
+    vnl := u8x32::splat(10u8);
+    mut p := pos;
+    while p.wrap_add(32) <= n {
+        m := load32_raw(base, p).eq(vnl).bitmask();
+        if m != 0 { return p.wrap_add(m.trailing_zeros().u64()).wrap_add(1); }
+        p = p.wrap_add(32);
+    }
+    while p < n {
+        if byte_at_raw(base, p) == 10 { return p.wrap_add(1); }
+        p = p.wrap_add(1);
+    }
+    n
+}
+
+fn find_nl_fwd(base: u64, n: u64, from: u64) -> u64 {
+    vnl := u8x32::splat(10u8);
+    mut i := from;
+    while i.wrap_add(32) <= n {
+        m := load32_raw(base, i).eq(vnl).bitmask();
+        if m != 0 { return i.wrap_add(m.trailing_zeros().u64()); }
+        i = i.wrap_add(32);
+    }
+    while i < n {
+        if byte_at_raw(base, i) == 10 { return i; }
+        i = i.wrap_add(1);
+    }
+    n
+}
+
+// Arena string helpers (append directly into single `strings: []u8`, returning `(off, len)`).
+fn arena_push_raw(arena: &mut []u8, base: u64, start: u64, len: u64) -> (u32, u32) {
+    off := arena.len();
+    if len > 0 {
+        arena.append(slab_view(base.wrap_add(start), len));
+    }
+    (off.u32(), len.u32())
+}
+
+fn arena_push_qual(arena: &mut []u8, prefix_off: u32, prefix_len: u32, base: u64, start: u64, len: u64) -> (u32, u32) {
+    if prefix_len == 0 {
+        return arena_push_raw(arena, base, start, len);
+    }
+    off := arena.len();
+    plo := prefix_off.u64();
+    plen := prefix_len.u64();
+    // Copy prefix bytes (safe against realloc via index loop after reserving)
+    arena.reserve(off.wrap_add(plen).wrap_add(2).wrap_add(len));
+    for k in 0..plen {
+        b := arena[plo.wrap_add(k)];
+        arena.push(b);
+    }
+    arena.append(b"::");
+    if len > 0 {
+        arena.append(slab_view(base.wrap_add(start), len));
+    }
+    (off.u32(), arena.len().wrap_sub(off).u32())
+}
+
+fn arena_push_qual_raw(arena: &mut []u8, base: u64, ps: u64, pl: u64, ns: u64, nl: u64) -> (u32, u32) {
+    off := arena.len();
+    arena.reserve(off.wrap_add(pl).wrap_add(2).wrap_add(nl));
+    if pl > 0 { arena.append(slab_view(base.wrap_add(ps), pl)); }
+    arena.append(b"::");
+    if nl > 0 { arena.append(slab_view(base.wrap_add(ns), nl)); }
+    (off.u32(), arena.len().wrap_sub(off).u32())
+}
+
+fn arena_push_sig(arena: &mut []u8, base: u64, start: u64, end: u64, skip_sig: bool) -> (u32, u32) {
+    if skip_sig { return (0u32, 0u32); }
+    mut e := end;
+    while e > start && is_ws(byte_at_raw(base, e.wrap_sub(1))) {
+        e = e.wrap_sub(1);
+    }
+    mut s := start;
+    while s < e && is_ws(byte_at_raw(base, s)) {
+        s = s.wrap_add(1);
+    }
+    off := arena.len();
+    mut written: u64 = 0;
+    mut p := s;
+    mut prev_sp := false;
+    while p < e {
+        b := byte_at_raw(base, p);
+        if is_ws(b) {
+            if !prev_sp && written > 0 {
+                if written >= MAX_SIG_BYTES {
+                    arena.append(b"...");
+                    return (off.u32(), arena.len().wrap_sub(off).u32());
+                }
+                arena.push(32u8);
+                written = written.wrap_add(1);
+                prev_sp = true;
+            }
+        } else {
+            if written >= MAX_SIG_BYTES {
+                arena.append(b"...");
+                return (off.u32(), arena.len().wrap_sub(off).u32());
+            }
+            arena.push(b);
+            written = written.wrap_add(1);
+            prev_sp = false;
+        }
+        p = p.wrap_add(1);
+    }
+    (off.u32(), written.u32())
+}
+
+// ---- Query Matching & Dual-Segment AVX2 Pre-parse Prefilter ------------------------------------
+
+struct QueryNeedles {
+    n1: []u8,
+    n2: []u8
+}
+
+// Extract up to two plain literal tokens (e.g. `Regex::compile` -> `Regex` AND `compile`) for pre-parse skipping.
+fn query_prefilter_needles(query: &[u8], icase: bool) -> QueryNeedles {
+    if query.len() < 2 || icase { return QueryNeedles { n1: []u8(), n2: []u8() }; }
+    mut segs_s := []u64();
+    mut segs_l := []u64();
+    mut cur_s: u64 = 0;
+    mut i: u64 = 0;
+    n := query.len();
+    while i < n {
+        b := query[i];
+        if b == 42 || b == 63 || b == 58 {
+            l := i.wrap_sub(cur_s);
+            if l >= 2 { segs_s.push(cur_s); segs_l.push(l); }
+            cur_s = i.wrap_add(1);
+        }
+        i = i.wrap_add(1);
+    }
+    l := n.wrap_sub(cur_s);
+    if l >= 2 { segs_s.push(cur_s); segs_l.push(l); }
+    if segs_s.len() == 0 { return QueryNeedles { n1: []u8(), n2: []u8() }; }
+    if segs_s.len() == 1 {
+        return QueryNeedles { n1: query[segs_s[0]..segs_s[0].wrap_add(segs_l[0])].to_vec(), n2: []u8() };
+    }
+    // Put first and last (or two longest) segments as dual required needles
+    mut b1: u64 = 0;
+    mut b2: u64 = 1;
+    if segs_l[1] > segs_l[0] { b1 = 1; b2 = 0; }
+    for k in 2..segs_s.len() {
+        if segs_l[k] > segs_l[b1] { b2 = b1; b1 = k; }
+        else if segs_l[k] > segs_l[b2] { b2 = k; }
+    }
+    QueryNeedles {
+        n1: query[segs_s[b1]..segs_s[b1].wrap_add(segs_l[b1])].to_vec(),
+        n2: query[segs_s[b2]..segs_s[b2].wrap_add(segs_l[b2])].to_vec()
+    }
+}
+
+// AVX2 first+last byte pair prefilter: checks if `needle` (len >= 2) occurs anywhere in `hay`.
+fn hay_contains_needle(hay: &[u8], needle: &[u8]) -> bool {
+    nl := needle.len();
+    if nl == 0 { return true; }
+    hl := hay.len();
+    if hl < nl { return false; }
+    base := hay.data_addr();
+    nb := needle.data_addr();
+    b0 := needle[0];
+    blast := needle[nl.wrap_sub(1)];
+    span := nl.wrap_sub(1);
+    v0 := u8x32::splat(b0);
+    vl := u8x32::splat(blast);
+    mut i: u64 = 0;
+    lim := hl.wrap_sub(span);
+    while i.wrap_add(32) <= lim {
+        m := (load32_raw(base, i).eq(v0) & load32_raw(base, i.wrap_add(span)).eq(vl)).bitmask();
+        mut mm := m;
+        while mm != 0 {
+            off := mm.trailing_zeros().u64();
+            pos := i.wrap_add(off);
+            mut ok := true;
+            for k in 1..span {
+                if byte_at_raw(base, pos.wrap_add(k)) != byte_at_raw(nb, k) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok { return true; }
+            mm = mm & mm.wrap_sub(1);
+        }
+        i = i.wrap_add(32);
+    }
+    while i < lim {
+        if byte_at_raw(base, i) == b0 && byte_at_raw(base, i.wrap_add(span)) == blast {
+            mut ok := true;
+            for k in 1..span {
+                if byte_at_raw(base, i.wrap_add(k)) != byte_at_raw(nb, k) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok { return true; }
+        }
+        i = i.wrap_add(1);
+    }
+    false
+}
+
+fn glob_match(pat: &[u8], text: &[u8], icase: bool) -> bool {
+    mut pi: u64 = 0;
+    mut ti: u64 = 0;
+    mut star_p: u64 = 18446744073709551615;
+    mut star_t: u64 = 0;
+    pn := pat.len();
+    tn := text.len();
+    while ti < tn {
+        if pi < pn && pat[pi] == 42 {
+            star_p = pi;
+            star_t = ti;
+            pi = pi.wrap_add(1);
+        } else if pi < pn && (pat[pi] == 63 || (if icase { ascii_lower(pat[pi]) == ascii_lower(text[ti]) } else { pat[pi] == text[ti] })) {
+            pi = pi.wrap_add(1);
+            ti = ti.wrap_add(1);
+        } else if star_p != 18446744073709551615 {
+            pi = star_p.wrap_add(1);
+            star_t = star_t.wrap_add(1);
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < pn && pat[pi] == 42 { pi = pi.wrap_add(1); }
+    pi == pn
+}
+
+fn contains_sub(hay: &[u8], needle: &[u8], icase: bool) -> bool {
+    nl := needle.len();
+    if nl == 0 { return true; }
+    hl := hay.len();
+    if hl < nl { return false; }
+    for i in 0..hl.wrap_sub(nl).wrap_add(1) {
+        mut ok := true;
+        for k in 0..nl {
+            a := hay[i.wrap_add(k)];
+            b := needle[k];
+            if if icase { ascii_lower(a) != ascii_lower(b) } else { a != b } {
+                ok = false;
+                break;
+            }
+        }
+        if ok { return true; }
+    }
+    false
+}
+
+pub fn symbol_matches_query(sym_name: &[u8], query: &[u8], exact: bool, icase: bool) -> bool {
+    if query.len() == 0 { return true; }
+    mut has_glob := false;
+    for b in query {
+        if b == 42 || b == 63 { has_glob = true; break; }
+    }
+    if has_glob {
+        if glob_match(query, sym_name, icase) { return true; }
+        mut has_col := false;
+        for b in query { if b == 58 { has_col = true; break; } }
+        if !has_col {
+            mut last_col: u64 = 0;
+            for i in 0..sym_name.len() {
+                if sym_name[i] == 58 { last_col = i.wrap_add(1); }
+            }
+            if last_col > 0 && last_col < sym_name.len() {
+                return glob_match(query, &sym_name[last_col..sym_name.len()], icase);
+            }
+        }
+        return false;
+    }
+    if exact {
+        if if icase { eq_icase(sym_name, query) } else { sym_name == query } { return true; }
+        mut has_col := false;
+        for b in query { if b == 58 { has_col = true; break; } }
+        if !has_col {
+            mut last_col: u64 = 0;
+            for i in 0..sym_name.len() {
+                if sym_name[i] == 58 { last_col = i.wrap_add(1); }
+            }
+            if last_col > 0 && last_col < sym_name.len() {
+                suf := &sym_name[last_col..sym_name.len()];
+                return if icase { eq_icase(suf, query) } else { suf == query };
+            }
+        }
+        return false;
+    }
+    contains_sub(sym_name, query, icase)
+}
+
+// ---- AVX2 Body Fast-Skip & Comment/String Skippers ---------------------------------------------
+
+fn skip_ws_and_comments(base: u64, n: u64, mut i: u64, line: &mut u64, nested_block: bool) -> u64 {
+    while i < n {
+        b := byte_at_raw(base, i);
+        if b == 10 {
+            line.* = line.*.wrap_add(1);
+            i = i.wrap_add(1);
+        } else if is_hws(b) {
+            i = i.wrap_add(1);
+        } else if b == 47 && i.wrap_add(1) < n {
+            b1 := byte_at_raw(base, i.wrap_add(1));
+            if b1 == 47 {
+                nl := find_nl_fwd(base, n, i.wrap_add(2));
+                if nl < n {
+                    line.* = line.*.wrap_add(1);
+                    i = nl.wrap_add(1);
+                } else {
+                    return n;
+                }
+            } else if b1 == 42 {
+                i = i.wrap_add(2);
+                mut depth: u64 = 1;
+                while i < n && depth > 0 {
+                    c := byte_at_raw(base, i);
+                    if c == 10 {
+                        line.* = line.*.wrap_add(1);
+                        i = i.wrap_add(1);
+                    } else if c == 42 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 47 {
+                        depth = depth.wrap_sub(1);
+                        i = i.wrap_add(2);
+                    } else if nested_block && c == 47 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 42 {
+                        depth = depth.wrap_add(1);
+                        i = i.wrap_add(2);
+                    } else {
+                        i = i.wrap_add(1);
+                    }
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_string(base: u64, n: u64, start: u64, line: &mut u64, is_raw_backtick: bool) -> u64 {
+    q := byte_at_raw(base, start);
+    mut i := start.wrap_add(1);
+    vq := u8x32::splat(q);
+    vbs := u8x32::splat(92u8);
+    vnl := u8x32::splat(10u8);
+    while i < n {
+        while i.wrap_add(32) <= n {
+            v := load32_raw(base, i);
+            sm := if is_raw_backtick {
+                (v.eq(vq) | v.eq(vnl)).bitmask()
+            } else {
+                (v.eq(vq) | v.eq(vbs) | v.eq(vnl)).bitmask()
+            };
+            if sm == 0 {
+                i = i.wrap_add(32);
+                continue;
+            }
+            i = i.wrap_add(sm.trailing_zeros().u64());
+            break;
+        }
+        if i >= n { return n; }
+        b := byte_at_raw(base, i);
+        if b == q {
+            return i.wrap_add(1);
+        } else if !is_raw_backtick && b == 92 {
+            if i.wrap_add(1) < n {
+                if byte_at_raw(base, i.wrap_add(1)) == 10 {
+                    line.* = line.*.wrap_add(1);
+                }
+                i = i.wrap_add(2);
+            } else {
+                return n;
+            }
+        } else if b == 10 {
+            line.* = line.*.wrap_add(1);
+            i = i.wrap_add(1);
+        } else {
+            i = i.wrap_add(1);
+        }
+    }
+    n
+}
+
+// Specialized zero-branch AVX2 32B brace-body skipper for Grail, Rust, C, C++, HLSL, GLSL (~95% of codebases!).
+// Hoists all 7 YMM constants and inlines `//` + `"` skipping directly using resident registers.
+fn skip_brace_body_c_avx2(base: u64, n: u64, start: u64, line: &mut u64, nested_block: bool) -> u64 {
+    vob := u8x32::splat(123u8); // '{'
+    vcb := u8x32::splat(125u8); // '}'
+    vsl := u8x32::splat(47u8);  // '/'
+    vdq := u8x32::splat(34u8);  // '"'
+    vsq := u8x32::splat(39u8);  // '\''
+    vbs := u8x32::splat(92u8);  // '\\'
+    vnl := u8x32::splat(10u8);  // '\n'
+
+    mut i := start;
+    mut depth: u64 = 1;
+    mut ln := line.*;
+
+    while i < n && depth > 0 {
+        while i.wrap_add(32) <= n {
+            v := load32_raw(base, i);
+            spec := (v.eq(vob) | v.eq(vcb) | v.eq(vsl) | v.eq(vdq) | v.eq(vsq)).bitmask();
+            nl_m := v.eq(vnl).bitmask();
+            if spec == 0 {
+                ln = ln.wrap_add(nl_m.count_ones().u64());
+                i = i.wrap_add(32);
+                continue;
+            }
+            hit := spec.trailing_zeros().u64();
+            if hit > 0 {
+                lim_mask := (1u64 << hit).wrap_sub(1);
+                ln = ln.wrap_add((nl_m & lim_mask).count_ones().u64());
+                i = i.wrap_add(hit);
+            }
+            break;
+        }
+        if i >= n { break; }
+        b := byte_at_raw(base, i);
+        if b == 123 {
+            depth = depth.wrap_add(1);
+            i = i.wrap_add(1);
+        } else if b == 125 {
+            depth = depth.wrap_sub(1);
+            i = i.wrap_add(1);
+        } else if b == 10 {
+            ln = ln.wrap_add(1);
+            i = i.wrap_add(1);
+        } else if b == 47 {
+            if i.wrap_add(1) < n {
+                b1 := byte_at_raw(base, i.wrap_add(1));
+                if b1 == 47 {
+                    i = i.wrap_add(2);
+                    while i.wrap_add(32) <= n {
+                        m := load32_raw(base, i).eq(vnl).bitmask();
+                        if m != 0 { i = i.wrap_add(m.trailing_zeros().u64()); break; }
+                        i = i.wrap_add(32);
+                    }
+                    while i < n && byte_at_raw(base, i) != 10 { i = i.wrap_add(1); }
+                    if i < n { ln = ln.wrap_add(1); i = i.wrap_add(1); }
+                } else if b1 == 42 {
+                    i = i.wrap_add(2);
+                    mut bdepth: u64 = 1;
+                    while i < n && bdepth > 0 {
+                        c := byte_at_raw(base, i);
+                        if c == 10 {
+                            ln = ln.wrap_add(1);
+                            i = i.wrap_add(1);
+                        } else if c == 42 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 47 {
+                            bdepth = bdepth.wrap_sub(1);
+                            i = i.wrap_add(2);
+                        } else if nested_block && c == 47 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 42 {
+                            bdepth = bdepth.wrap_add(1);
+                            i = i.wrap_add(2);
+                        } else {
+                            i = i.wrap_add(1);
+                        }
+                    }
+                } else {
+                    i = i.wrap_add(1);
+                }
+            } else {
+                i = i.wrap_add(1);
+            }
+        } else if b == 34 {
+            i = i.wrap_add(1);
+            while i < n {
+                while i.wrap_add(32) <= n {
+                    v := load32_raw(base, i);
+                    sm := (v.eq(vdq) | v.eq(vbs) | v.eq(vnl)).bitmask();
+                    if sm == 0 { i = i.wrap_add(32); continue; }
+                    i = i.wrap_add(sm.trailing_zeros().u64());
+                    break;
+                }
+                if i >= n { break; }
+                sb := byte_at_raw(base, i);
+                if sb == 34 { i = i.wrap_add(1); break; }
+                if sb == 92 && i.wrap_add(1) < n {
+                    if byte_at_raw(base, i.wrap_add(1)) == 10 { ln = ln.wrap_add(1); }
+                    i = i.wrap_add(2);
+                    continue;
+                }
+                if sb == 10 { ln = ln.wrap_add(1); }
+                i = i.wrap_add(1);
+            }
+        } else if b == 39 {
+            // C/Rust/Grail char literal vs lifetime ('a)
+            if i.wrap_add(2) < n && byte_at_raw(base, i.wrap_add(1)) != 92 && byte_at_raw(base, i.wrap_add(1)) != 10 && byte_at_raw(base, i.wrap_add(2)) == 39 {
+                i = i.wrap_add(3);
+            } else if i.wrap_add(3) < n && byte_at_raw(base, i.wrap_add(1)) == 92 && byte_at_raw(base, i.wrap_add(2)) != 10 && byte_at_raw(base, i.wrap_add(3)) == 39 {
+                i = i.wrap_add(4);
+            } else {
+                i = i.wrap_add(1);
+            }
+        } else {
+            i = i.wrap_add(1);
+        }
+    }
+    line.* = ln;
+    i
+}
+
+// General AVX2 brace-body skipper supporting backtick strings (JS/TS/Go) and single-quoted strings (JS/TS).
+fn skip_brace_body_bt_avx2(base: u64, n: u64, start: u64, line: &mut u64, sq_is_str: bool) -> u64 {
+    vob := u8x32::splat(123u8);
+    vcb := u8x32::splat(125u8);
+    vsl := u8x32::splat(47u8);
+    vdq := u8x32::splat(34u8);
+    vsq := u8x32::splat(39u8);
+    vbt := u8x32::splat(96u8);
+    vbs := u8x32::splat(92u8);
+    vnl := u8x32::splat(10u8);
+
+    mut i := start;
+    mut depth: u64 = 1;
+    mut ln := line.*;
+
+    while i < n && depth > 0 {
+        while i.wrap_add(32) <= n {
+            v := load32_raw(base, i);
+            spec := (v.eq(vob) | v.eq(vcb) | v.eq(vsl) | v.eq(vdq) | v.eq(vsq) | v.eq(vbt)).bitmask();
+            nl_m := v.eq(vnl).bitmask();
+            if spec == 0 {
+                ln = ln.wrap_add(nl_m.count_ones().u64());
+                i = i.wrap_add(32);
+                continue;
+            }
+            hit := spec.trailing_zeros().u64();
+            if hit > 0 {
+                lim_mask := (1u64 << hit).wrap_sub(1);
+                ln = ln.wrap_add((nl_m & lim_mask).count_ones().u64());
+                i = i.wrap_add(hit);
+            }
+            break;
+        }
+        if i >= n { break; }
+        b := byte_at_raw(base, i);
+        if b == 123 {
+            depth = depth.wrap_add(1);
+            i = i.wrap_add(1);
+        } else if b == 125 {
+            depth = depth.wrap_sub(1);
+            i = i.wrap_add(1);
+        } else if b == 10 {
+            ln = ln.wrap_add(1);
+            i = i.wrap_add(1);
+        } else if b == 47 {
+            if i.wrap_add(1) < n {
+                b1 := byte_at_raw(base, i.wrap_add(1));
+                if b1 == 47 {
+                    i = i.wrap_add(2);
+                    while i.wrap_add(32) <= n {
+                        m := load32_raw(base, i).eq(vnl).bitmask();
+                        if m != 0 { i = i.wrap_add(m.trailing_zeros().u64()); break; }
+                        i = i.wrap_add(32);
+                    }
+                    while i < n && byte_at_raw(base, i) != 10 { i = i.wrap_add(1); }
+                    if i < n { ln = ln.wrap_add(1); i = i.wrap_add(1); }
+                } else if b1 == 42 {
+                    i = i.wrap_add(2);
+                    while i < n {
+                        c := byte_at_raw(base, i);
+                        if c == 10 { ln = ln.wrap_add(1); i = i.wrap_add(1); }
+                        else if c == 42 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 47 { i = i.wrap_add(2); break; }
+                        else { i = i.wrap_add(1); }
+                    }
+                } else { i = i.wrap_add(1); }
+            } else { i = i.wrap_add(1); }
+        } else if b == 34 {
+            i = i.wrap_add(1);
+            while i < n {
+                while i.wrap_add(32) <= n {
+                    v := load32_raw(base, i);
+                    sm := (v.eq(vdq) | v.eq(vbs) | v.eq(vnl)).bitmask();
+                    if sm == 0 { i = i.wrap_add(32); continue; }
+                    i = i.wrap_add(sm.trailing_zeros().u64());
+                    break;
+                }
+                if i >= n { break; }
+                sb := byte_at_raw(base, i);
+                if sb == 34 { i = i.wrap_add(1); break; }
+                if sb == 92 && i.wrap_add(1) < n {
+                    if byte_at_raw(base, i.wrap_add(1)) == 10 { ln = ln.wrap_add(1); }
+                    i = i.wrap_add(2);
+                    continue;
+                }
+                if sb == 10 { ln = ln.wrap_add(1); }
+                i = i.wrap_add(1);
+            }
+        } else if b == 39 {
+            if sq_is_str {
+                line.* = ln;
+                i = skip_string(base, n, i, line, false);
+                ln = line.*;
+            } else {
+                if i.wrap_add(2) < n && byte_at_raw(base, i.wrap_add(1)) != 92 && byte_at_raw(base, i.wrap_add(1)) != 10 && byte_at_raw(base, i.wrap_add(2)) == 39 {
+                    i = i.wrap_add(3);
+                } else if i.wrap_add(3) < n && byte_at_raw(base, i.wrap_add(1)) == 92 && byte_at_raw(base, i.wrap_add(2)) != 10 && byte_at_raw(base, i.wrap_add(3)) == 39 {
+                    i = i.wrap_add(4);
+                } else { i = i.wrap_add(1); }
+            }
+        } else if b == 96 {
+            line.* = ln;
+            i = skip_string(base, n, i, line, true);
+            ln = line.*;
+        } else {
+            i = i.wrap_add(1);
+        }
+    }
+    line.* = ln;
+    i
+}
+
+fn skip_balanced(base: u64, n: u64, start: u64, open_b: u8, close_b: u8, line: &mut u64, nested_block: bool, sq_is_str: bool) -> u64 {
+    mut i := start.wrap_add(1);
+    mut depth: u64 = 1;
+    while i < n && depth > 0 {
+        b := byte_at_raw(base, i);
+        if b == open_b { depth = depth.wrap_add(1); i = i.wrap_add(1); }
+        else if b == close_b { depth = depth.wrap_sub(1); i = i.wrap_add(1); }
+        else if b == 10 { line.* = line.*.wrap_add(1); i = i.wrap_add(1); }
+        else if b == 34 { i = skip_string(base, n, i, line, false); }
+        else if b == 39 && sq_is_str { i = skip_string(base, n, i, line, false); }
+        else if b == 47 && i.wrap_add(1) < n && (byte_at_raw(base, i.wrap_add(1)) == 47 || byte_at_raw(base, i.wrap_add(1)) == 42) {
+            i = skip_ws_and_comments(base, n, i, line, nested_block);
+        } else { i = i.wrap_add(1); }
+    }
+    i
+}
+
+fn scan_to_body_or_semi(base: u64, n: u64, start: u64, line: &mut u64, nested_block: bool, sq_is_str: bool, allow_backtick: bool) -> u64 {
+    mut i := start;
+    mut pdepth: u64 = 0;
+    while i < n {
+        b := byte_at_raw(base, i);
+        if b == 40 || b == 91 { pdepth = pdepth.wrap_add(1); i = i.wrap_add(1); }
+        else if (b == 41 || b == 93) && pdepth > 0 { pdepth = pdepth.wrap_sub(1); i = i.wrap_add(1); }
+        else if pdepth == 0 && (b == 123 || b == 59) { return i; }
+        else if b == 10 { line.* = line.*.wrap_add(1); i = i.wrap_add(1); }
+        else if b == 34 { i = skip_string(base, n, i, line, false); }
+        else if b == 39 && sq_is_str { i = skip_string(base, n, i, line, false); }
+        else if allow_backtick && b == 96 { i = skip_string(base, n, i, line, true); }
+        else if b == 47 && i.wrap_add(1) < n && (byte_at_raw(base, i.wrap_add(1)) == 47 || byte_at_raw(base, i.wrap_add(1)) == 42) {
+            i = skip_ws_and_comments(base, n, i, line, nested_block);
+        } else { i = i.wrap_add(1); }
+    }
+    n
+}
+
+fn read_ident(base: u64, n: u64, start: u64) -> u64 {
+    mut i := start;
+    while i < n && is_ident_cont(byte_at_raw(base, i)) {
+        i = i.wrap_add(1);
+    }
+    i
+}
+
+$copy struct ScopeEntry {
+    sym_idx: u64,
+    depth: u64,
+    prefix_off: u32,
+    prefix_len: u32
+}
+
+// ---- Extractor 1: Grail & Rust -----------------------------------------------------------------
+
+fn extract_grail_rust(base: u64, n: u64, lang: u8, skip_sig: bool, arena: &mut []u8, out: &mut []Symbol) {
+    is_rust := lang == LANG_RUST;
+    mut i: u64 = 0;
+    mut line: u64 = 1;
+    mut depth: u64 = 0;
+    mut scopes := []ScopeEntry();
+
+    mut decl_start_pos: u64 = 0;
+    mut decl_start_line: u64 = 0;
+    mut have_decl_start := false;
+
+    while i < n {
+        i = skip_ws_and_comments(base, n, i, &mut line, true);
+        if i >= n { break; }
+        b := byte_at_raw(base, i);
+
+        if b == 125 {
+            have_decl_start = false;
+            if depth > 0 { depth = depth.wrap_sub(1); }
+            if scopes.len() > 0 && scopes[scopes.len().wrap_sub(1)].depth > depth {
+                sc := scopes.pop().expect("sc");
+                if sc.sym_idx < out.len() {
+                    out[sc.sym_idx].end_line = line;
+                    out[sc.sym_idx].end_byte = find_line_end(base, n, i);
+                }
+            }
+            i = i.wrap_add(1);
+            continue;
+        }
+
+        if !is_rust && b == 36 {
+            i = read_ident(base, n, i.wrap_add(1));
+            if i < n && byte_at_raw(base, i) == 40 {
+                i = skip_balanced(base, n, i, 40u8, 41u8, &mut line, true, false);
+            }
+            continue;
+        }
+        if is_rust && b == 35 {
+            i = i.wrap_add(1);
+            if i < n && byte_at_raw(base, i) == 33 { i = i.wrap_add(1); }
+            if i < n && byte_at_raw(base, i) == 91 {
+                i = skip_balanced(base, n, i, 91u8, 93u8, &mut line, true, false);
+            }
+            continue;
+        }
+        if b == 34 {
+            have_decl_start = false;
+            i = skip_string(base, n, i, &mut line, false);
+            continue;
+        }
+        if b == 123 {
+            have_decl_start = false;
+            i = skip_brace_body_c_avx2(base, n, i.wrap_add(1), &mut line, true);
+            continue;
+        }
+        if !is_ident_start(b) {
+            if b == 59 { have_decl_start = false; }
+            i = i.wrap_add(1);
+            continue;
+        }
+
+        tok_s := i;
+        tok_line := line;
+        tok_e := read_ident(base, n, i);
+        tlen := tok_e.wrap_sub(tok_s);
+        i = tok_e;
+
+        if slice_eq(base, tok_s, tlen, b"pub") {
+            if !have_decl_start { decl_start_pos = tok_s; decl_start_line = tok_line; have_decl_start = true; }
+            i = skip_ws_and_comments(base, n, i, &mut line, true);
+            if is_rust && i < n && byte_at_raw(base, i) == 40 {
+                i = skip_balanced(base, n, i, 40u8, 41u8, &mut line, true, false);
+            }
+            continue;
+        }
+        if slice_eq(base, tok_s, tlen, b"unsafe") || slice_eq(base, tok_s, tlen, b"async") || slice_eq(base, tok_s, tlen, b"default") {
+            if !have_decl_start { decl_start_pos = tok_s; decl_start_line = tok_line; have_decl_start = true; }
+            continue;
+        }
+        if slice_eq(base, tok_s, tlen, b"extern") {
+            if !have_decl_start { decl_start_pos = tok_s; decl_start_line = tok_line; have_decl_start = true; }
+            i = skip_ws_and_comments(base, n, i, &mut line, true);
+            if i < n && byte_at_raw(base, i) == 34 {
+                i = skip_string(base, n, i, &mut line, false);
+            }
+            continue;
+        }
+        if is_rust && slice_eq(base, tok_s, tlen, b"const") {
+            mut save_ln := line;
+            la := skip_ws_and_comments(base, n, i, &mut save_ln, true);
+            la_e := read_ident(base, n, la);
+            if slice_eq(base, la, la_e.wrap_sub(la), b"fn") || slice_eq(base, la, la_e.wrap_sub(la), b"unsafe") {
+                if !have_decl_start { decl_start_pos = tok_s; decl_start_line = tok_line; have_decl_start = true; }
+                continue;
+            }
+        }
+
+        dpos := if have_decl_start { decl_start_pos } else { tok_s };
+        dline := if have_decl_start { decl_start_line } else { tok_line };
+        have_decl_start = false;
+
+        mut poff: u32 = 0;
+        mut plen: u32 = 0;
+        if scopes.len() > 0 && scopes[scopes.len().wrap_sub(1)].depth == depth {
+            poff = scopes[scopes.len().wrap_sub(1)].prefix_off;
+            plen = scopes[scopes.len().wrap_sub(1)].prefix_len;
+        }
+
+        // 1. `fn`
+        if slice_eq(base, tok_s, tlen, b"fn") {
+            i = skip_ws_and_comments(base, n, i, &mut line, true);
+            if i >= n || !is_ident_start(byte_at_raw(base, i)) { continue; }
+            ns := i;
+            ne := read_ident(base, n, ns);
+            i = ne;
+            body_at := scan_to_body_or_semi(base, n, i, &mut line, true, false, false);
+            (noff, nlen) := arena_push_qual(arena, poff, plen, base, ns, ne.wrap_sub(ns));
+            (soff, slen) := arena_push_sig(arena, base, dpos, body_at, skip_sig);
+            sbyte := find_line_start(base, dpos);
+            kind := if plen > 0 { KIND_METHOD } else { KIND_FN };
+            if body_at < n && byte_at_raw(base, body_at) == 123 {
+                after := skip_brace_body_c_avx2(base, n, body_at.wrap_add(1), &mut line, true);
+                ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                out.push(Symbol { kind, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                i = after;
+            } else {
+                ebyte := find_line_end(base, n, body_at);
+                out.push(Symbol { kind, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                i = if body_at < n { body_at.wrap_add(1) } else { n };
+            }
+            continue;
+        }
+
+        // 2. `impl`
+        if slice_eq(base, tok_s, tlen, b"impl") {
+            i = skip_ws_and_comments(base, n, i, &mut line, true);
+            if i < n && byte_at_raw(base, i) == 60 {
+                i = skip_balanced(base, n, i, 60u8, 62u8, &mut line, true, false);
+                i = skip_ws_and_comments(base, n, i, &mut line, true);
+            }
+            body_at := scan_to_body_or_semi(base, n, i, &mut line, true, false, false);
+            mut target_s: u64 = 0;
+            mut target_l: u64 = 0;
+            mut scan_p := i;
+            mut seen_for := false;
+            while scan_p < body_at {
+                cb := byte_at_raw(base, scan_p);
+                if cb == 60 {
+                    mut dummy_ln: u64 = 0;
+                    scan_p = skip_balanced(base, body_at, scan_p, 60u8, 62u8, &mut dummy_ln, true, false);
+                    continue;
+                }
+                if is_ident_start(cb) {
+                    is_s := scan_p;
+                    is_e := read_ident(base, body_at, scan_p);
+                    ilen := is_e.wrap_sub(is_s);
+                    if slice_eq(base, is_s, ilen, b"where") { break; }
+                    if slice_eq(base, is_s, ilen, b"for") {
+                        seen_for = true;
+                        target_l = 0;
+                    } else if seen_for {
+                        target_s = is_s;
+                        target_l = ilen;
+                        if is_e.wrap_add(1) < body_at && byte_at_raw(base, is_e) == 58 && byte_at_raw(base, is_e.wrap_add(1)) == 58 {
+                            scan_p = is_e.wrap_add(2);
+                            continue;
+                        }
+                        break;
+                    } else if target_l == 0 {
+                        target_s = is_s;
+                        target_l = ilen;
+                        if is_e.wrap_add(1) < body_at && byte_at_raw(base, is_e) == 58 && byte_at_raw(base, is_e.wrap_add(1)) == 58 {
+                            target_l = 0;
+                            scan_p = is_e.wrap_add(2);
+                            continue;
+                        }
+                    }
+                    scan_p = is_e;
+                    continue;
+                }
+                scan_p = scan_p.wrap_add(1);
+            }
+            (noff, nlen) := if target_l > 0 {
+                arena_push_raw(arena, base, target_s, target_l)
+            } else {
+                off0 := arena.len().u32();
+                arena.append(b"impl");
+                (off0, 4u32)
+            };
+            (soff, slen) := arena_push_sig(arena, base, dpos, body_at, skip_sig);
+            sbyte := find_line_start(base, dpos);
+            if body_at < n && byte_at_raw(base, body_at) == 123 {
+                sym_idx := out.len();
+                out.push(Symbol { kind: KIND_IMPL, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: find_line_end(base, n, body_at) });
+                depth = depth.wrap_add(1);
+                scopes.push(ScopeEntry { sym_idx, depth, prefix_off: noff, prefix_len: nlen });
+                i = body_at.wrap_add(1);
+            } else {
+                i = if body_at < n { body_at.wrap_add(1) } else { n };
+            }
+            continue;
+        }
+
+        // 3. `struct`, `enum`, `interface`, `trait`
+        mut ty_kind: u8 = 255;
+        if slice_eq(base, tok_s, tlen, b"struct") { ty_kind = KIND_STRUCT; }
+        else if slice_eq(base, tok_s, tlen, b"enum") { ty_kind = KIND_ENUM; }
+        else if slice_eq(base, tok_s, tlen, b"interface") || (is_rust && slice_eq(base, tok_s, tlen, b"trait")) { ty_kind = KIND_INTERFACE; }
+        if ty_kind != 255 {
+            i = skip_ws_and_comments(base, n, i, &mut line, true);
+            if i >= n || !is_ident_start(byte_at_raw(base, i)) { continue; }
+            ns := i;
+            ne := read_ident(base, n, ns);
+            i = ne;
+            body_at := scan_to_body_or_semi(base, n, i, &mut line, true, false, false);
+            (noff, nlen) := arena_push_raw(arena, base, ns, ne.wrap_sub(ns));
+            (soff, slen) := arena_push_sig(arena, base, dpos, body_at, skip_sig);
+            sbyte := find_line_start(base, dpos);
+            if body_at < n && byte_at_raw(base, body_at) == 123 {
+                if ty_kind == KIND_INTERFACE {
+                    sym_idx := out.len();
+                    out.push(Symbol { kind: ty_kind, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: find_line_end(base, n, body_at) });
+                    depth = depth.wrap_add(1);
+                    scopes.push(ScopeEntry { sym_idx, depth, prefix_off: noff, prefix_len: nlen });
+                    i = body_at.wrap_add(1);
+                } else {
+                    after := skip_brace_body_c_avx2(base, n, body_at.wrap_add(1), &mut line, true);
+                    ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                    out.push(Symbol { kind: ty_kind, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                    i = after;
+                }
+            } else {
+                ebyte := find_line_end(base, n, body_at);
+                out.push(Symbol { kind: ty_kind, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                i = if body_at < n { body_at.wrap_add(1) } else { n };
+            }
+            continue;
+        }
+
+        // 4. `type`, `distinct`, `const`, `static`, `mod`, `macro_rules`
+        mut skind: u8 = 255;
+        if slice_eq(base, tok_s, tlen, b"type") || (!is_rust && slice_eq(base, tok_s, tlen, b"distinct")) { skind = KIND_TYPE; }
+        else if slice_eq(base, tok_s, tlen, b"const") || slice_eq(base, tok_s, tlen, b"static") { skind = KIND_CONST; }
+        else if is_rust && slice_eq(base, tok_s, tlen, b"mod") { skind = KIND_MOD; }
+        else if is_rust && slice_eq(base, tok_s, tlen, b"macro_rules") { skind = KIND_MACRO; }
+        if skind != 255 {
+            if skind == KIND_MACRO && i < n && byte_at_raw(base, i) == 33 { i = i.wrap_add(1); }
+            i = skip_ws_and_comments(base, n, i, &mut line, true);
+            if i >= n || !is_ident_start(byte_at_raw(base, i)) { continue; }
+            ns := i;
+            ne := read_ident(base, n, ns);
+            i = ne;
+            body_at := scan_to_body_or_semi(base, n, i, &mut line, true, false, false);
+            (noff, nlen) := arena_push_qual(arena, poff, plen, base, ns, ne.wrap_sub(ns));
+            (soff, slen) := arena_push_sig(arena, base, dpos, body_at, skip_sig);
+            sbyte := find_line_start(base, dpos);
+            if body_at < n && byte_at_raw(base, body_at) == 123 {
+                if skind == KIND_MOD {
+                    sym_idx := out.len();
+                    out.push(Symbol { kind: KIND_MOD, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: find_line_end(base, n, body_at) });
+                    depth = depth.wrap_add(1);
+                    scopes.push(ScopeEntry { sym_idx, depth, prefix_off: noff, prefix_len: nlen });
+                    i = body_at.wrap_add(1);
+                } else {
+                    after := skip_brace_body_c_avx2(base, n, body_at.wrap_add(1), &mut line, true);
+                    ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                    out.push(Symbol { kind: skind, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                    i = after;
+                }
+            } else {
+                ebyte := find_line_end(base, n, body_at);
+                out.push(Symbol { kind: skind, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                i = if body_at < n { body_at.wrap_add(1) } else { n };
+            }
+            continue;
+        }
+
+        if slice_eq(base, tok_s, tlen, b"use") || slice_eq(base, tok_s, tlen, b"module") {
+            body_at := scan_to_body_or_semi(base, n, i, &mut line, true, false, false);
+            i = if body_at < n { body_at.wrap_add(1) } else { n };
+            continue;
+        }
+    }
+}
+
+// ---- Extractor 2: C / C++ / HLSL / GLSL --------------------------------------------------------
+
+fn is_c_control_kw(base: u64, s: u64, len: u64) -> bool {
+    slice_eq(base, s, len, b"if") || slice_eq(base, s, len, b"while") || slice_eq(base, s, len, b"for")
+    || slice_eq(base, s, len, b"switch") || slice_eq(base, s, len, b"catch") || slice_eq(base, s, len, b"return")
+    || slice_eq(base, s, len, b"else") || slice_eq(base, s, len, b"do") || slice_eq(base, s, len, b"case")
+    || slice_eq(base, s, len, b"sizeof") || slice_eq(base, s, len, b"alignof") || slice_eq(base, s, len, b"decltype")
+    || slice_eq(base, s, len, b"typeof") || slice_eq(base, s, len, b"static_assert") || slice_eq(base, s, len, b"extern")
+    || slice_eq(base, s, len, b"delete") || slice_eq(base, s, len, b"new") || slice_eq(base, s, len, b"throw")
+    || slice_eq(base, s, len, b"namespace") || slice_eq(base, s, len, b"struct") || slice_eq(base, s, len, b"class")
+    || slice_eq(base, s, len, b"enum") || slice_eq(base, s, len, b"union") || slice_eq(base, s, len, b"typedef")
+    || slice_eq(base, s, len, b"using") || slice_eq(base, s, len, b"requires") || slice_eq(base, s, len, b"__attribute__")
+}
+
+fn extract_c_cpp(base: u64, n: u64, lang: u8, skip_sig: bool, arena: &mut []u8, out: &mut []Symbol) {
+    mut i: u64 = 0;
+    mut line: u64 = 1;
+    mut depth: u64 = 0;
+    mut scopes := []ScopeEntry();
+
+    mut stmt_start_pos: u64 = 0;
+    mut stmt_start_line: u64 = 1;
+    mut have_stmt := false;
+    mut last_id_s: u64 = 0;
+    mut last_id_l: u64 = 0;
+    mut qual_prefix_s: u64 = 0;
+    mut qual_prefix_l: u64 = 0;
+    mut saw_colcol := false;
+
+    while i < n {
+        i = skip_ws_and_comments(base, n, i, &mut line, false);
+        if i >= n { break; }
+        b := byte_at_raw(base, i);
+
+        if b == 35 {
+            dpos := i;
+            dline := line;
+            i = i.wrap_add(1);
+            while i < n && is_hws(byte_at_raw(base, i)) { i = i.wrap_add(1); }
+            ds := i;
+            de := read_ident(base, n, ds);
+            i = de;
+            is_def := slice_eq(base, ds, de.wrap_sub(ds), b"define");
+            mut ns: u64 = 0;
+            mut nl: u64 = 0;
+            if is_def {
+                while i < n && is_hws(byte_at_raw(base, i)) { i = i.wrap_add(1); }
+                if i < n && is_ident_start(byte_at_raw(base, i)) {
+                    ns = i;
+                    ne := read_ident(base, n, ns);
+                    nl = ne.wrap_sub(ns);
+                    i = ne;
+                }
+            }
+            mut end_ln := dline;
+            mut end_p := i;
+            loop {
+                nli := find_nl_fwd(base, n, i);
+                if nli >= n { end_p = n; i = n; break; }
+                mut prev := nli;
+                if prev > i && byte_at_raw(base, prev.wrap_sub(1)) == 13 { prev = prev.wrap_sub(1); }
+                if prev > i && byte_at_raw(base, prev.wrap_sub(1)) == 92 {
+                    line = line.wrap_add(1);
+                    end_ln = line;
+                    i = nli.wrap_add(1);
+                    continue;
+                }
+                end_p = nli;
+                line = line.wrap_add(1);
+                i = nli.wrap_add(1);
+                break;
+            }
+            if is_def && nl > 0 {
+                (noff, nlen) := arena_push_raw(arena, base, ns, nl);
+                (soff, slen) := arena_push_sig(arena, base, dpos, end_p, skip_sig);
+                sbyte := find_line_start(base, dpos);
+                ebyte := if end_p < n { end_p.wrap_add(1) } else { n };
+                out.push(Symbol { kind: KIND_MACRO, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: end_ln, start_byte: sbyte, end_byte: ebyte });
+            }
+            have_stmt = false;
+            last_id_l = 0;
+            qual_prefix_l = 0;
+            saw_colcol = false;
+            continue;
+        }
+
+        if b == 125 {
+            have_stmt = false;
+            last_id_l = 0;
+            qual_prefix_l = 0;
+            saw_colcol = false;
+            if depth > 0 { depth = depth.wrap_sub(1); }
+            if scopes.len() > 0 && scopes[scopes.len().wrap_sub(1)].depth > depth {
+                sc := scopes.pop().expect("sc");
+                if sc.sym_idx < out.len() {
+                    out[sc.sym_idx].end_line = line;
+                    out[sc.sym_idx].end_byte = find_line_end(base, n, i);
+                }
+            }
+            i = i.wrap_add(1);
+            continue;
+        }
+
+        if b == 59 {
+            have_stmt = false;
+            last_id_l = 0;
+            qual_prefix_l = 0;
+            saw_colcol = false;
+            i = i.wrap_add(1);
+            continue;
+        }
+        if b == 34 || b == 39 {
+            i = skip_string(base, n, i, &mut line, false);
+            continue;
+        }
+
+        if b == 58 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 58 {
+            if last_id_l > 0 {
+                qual_prefix_s = last_id_s;
+                qual_prefix_l = last_id_l;
+                saw_colcol = true;
+            }
+            i = i.wrap_add(2);
+            continue;
+        }
+
+        if b == 40 && last_id_l > 0 && !is_c_control_kw(base, last_id_s, last_id_l) {
+            fn_name_s := last_id_s;
+            fn_name_l := last_id_l;
+            q_s := if saw_colcol { qual_prefix_s } else { 0 };
+            q_l := if saw_colcol { qual_prefix_l } else { 0 };
+            dpos := if have_stmt { stmt_start_pos } else { fn_name_s };
+            dline := if have_stmt { stmt_start_line } else { line };
+            after_p := skip_balanced(base, n, i, 40u8, 41u8, &mut line, false, false);
+            mut p := after_p;
+            mut body_at: u64 = n;
+            while p < n {
+                p = skip_ws_and_comments(base, n, p, &mut line, false);
+                if p >= n { break; }
+                cb := byte_at_raw(base, p);
+                if cb == 123 { body_at = p; break; }
+                if cb == 59 || cb == 44 || cb == 61 { body_at = p; break; }
+                if cb == 40 { p = skip_balanced(base, n, p, 40u8, 41u8, &mut line, false, false); continue; }
+                if cb == 91 { p = skip_balanced(base, n, p, 91u8, 93u8, &mut line, false, false); continue; }
+                if cb == 60 { p = skip_balanced(base, n, p, 60u8, 62u8, &mut line, false, false); continue; }
+                if cb == 34 { p = skip_string(base, n, p, &mut line, false); continue; }
+                p = p.wrap_add(1);
+            }
+            have_stmt = false;
+            last_id_l = 0;
+            qual_prefix_l = 0;
+            saw_colcol = false;
+            if body_at < n && byte_at_raw(base, body_at) == 123 {
+                mut poff: u32 = 0;
+                mut plen: u32 = 0;
+                if scopes.len() > 0 && scopes[scopes.len().wrap_sub(1)].depth == depth {
+                    poff = scopes[scopes.len().wrap_sub(1)].prefix_off;
+                    plen = scopes[scopes.len().wrap_sub(1)].prefix_len;
+                }
+                (noff, nlen) := if q_l > 0 {
+                    arena_push_qual_raw(arena, base, q_s, q_l, fn_name_s, fn_name_l)
+                } else {
+                    arena_push_qual(arena, poff, plen, base, fn_name_s, fn_name_l)
+                };
+                (soff, slen) := arena_push_sig(arena, base, dpos, body_at, skip_sig);
+                sbyte := find_line_start(base, dpos);
+                kind := if q_l > 0 || plen > 0 { KIND_METHOD } else { KIND_FN };
+                after := skip_brace_body_c_avx2(base, n, body_at.wrap_add(1), &mut line, false);
+                ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                out.push(Symbol { kind, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                i = after;
+            } else {
+                i = if body_at < n { body_at.wrap_add(1) } else { n };
+            }
+            continue;
+        }
+
+        if b == 123 {
+            have_stmt = false;
+            last_id_l = 0;
+            qual_prefix_l = 0;
+            saw_colcol = false;
+            depth = depth.wrap_add(1);
+            scopes.push(ScopeEntry { sym_idx: 18446744073709551615, depth, prefix_off: 0, prefix_len: 0 });
+            i = i.wrap_add(1);
+            continue;
+        }
+        if b == 60 { i = skip_balanced(base, n, i, 60u8, 62u8, &mut line, false, false); continue; }
+        if b == 91 { i = skip_balanced(base, n, i, 91u8, 93u8, &mut line, false, false); continue; }
+
+        if !is_ident_start(b) {
+            if b == 61 {
+                body_at := scan_to_body_or_semi(base, n, i.wrap_add(1), &mut line, false, false, false);
+                if body_at < n && byte_at_raw(base, body_at) == 123 {
+                    i = skip_brace_body_c_avx2(base, n, body_at.wrap_add(1), &mut line, false);
+                } else {
+                    i = if body_at < n { body_at.wrap_add(1) } else { n };
+                    have_stmt = false;
+                    last_id_l = 0;
+                    qual_prefix_l = 0;
+                    saw_colcol = false;
+                }
+                continue;
+            }
+            i = i.wrap_add(1);
+            continue;
+        }
+
+        tok_s := i;
+        tok_line := line;
+        tok_e := read_ident(base, n, i);
+        tlen := tok_e.wrap_sub(tok_s);
+        i = tok_e;
+
+        if !have_stmt {
+            stmt_start_pos = tok_s;
+            stmt_start_line = tok_line;
+            have_stmt = true;
+        }
+
+        if slice_eq(base, tok_s, tlen, b"public") || slice_eq(base, tok_s, tlen, b"private") || slice_eq(base, tok_s, tlen, b"protected") {
+            mut la_ln := line;
+            la := skip_ws_and_comments(base, n, i, &mut la_ln, false);
+            if la < n && byte_at_raw(base, la) == 58 && (la.wrap_add(1) >= n || byte_at_raw(base, la.wrap_add(1)) != 58) {
+                line = la_ln;
+                i = la.wrap_add(1);
+                have_stmt = false;
+                last_id_l = 0;
+                continue;
+            }
+        }
+
+        mut ckind: u8 = 255;
+        if slice_eq(base, tok_s, tlen, b"struct") || slice_eq(base, tok_s, tlen, b"union") { ckind = KIND_STRUCT; }
+        else if slice_eq(base, tok_s, tlen, b"class") { ckind = KIND_CLASS; }
+        else if slice_eq(base, tok_s, tlen, b"enum") { ckind = KIND_ENUM; }
+        else if slice_eq(base, tok_s, tlen, b"namespace") { ckind = KIND_MOD; }
+
+        if ckind != 255 {
+            mut la_ln := line;
+            mut p := skip_ws_and_comments(base, n, i, &mut la_ln, false);
+            if ckind == KIND_ENUM && p < n && is_ident_start(byte_at_raw(base, p)) {
+                pe := read_ident(base, n, p);
+                if slice_eq(base, p, pe.wrap_sub(p), b"class") || slice_eq(base, p, pe.wrap_sub(p), b"struct") {
+                    p = skip_ws_and_comments(base, n, pe, &mut la_ln, false);
+                }
+            }
+            if p < n && is_ident_start(byte_at_raw(base, p)) {
+                ns := p;
+                ne := read_ident(base, n, ns);
+                p2 := skip_ws_and_comments(base, n, ne, &mut la_ln, false);
+                mut is_def := false;
+                if p2 < n {
+                    cb := byte_at_raw(base, p2);
+                    if cb == 123 || cb == 58 { is_def = true; }
+                    else if is_ident_start(cb) {
+                        pe2 := read_ident(base, n, p2);
+                        if slice_eq(base, p2, pe2.wrap_sub(p2), b"final") { is_def = true; }
+                    }
+                }
+                if is_def {
+                    dpos := stmt_start_pos;
+                    dline := stmt_start_line;
+                    line = la_ln;
+                    body_at := scan_to_body_or_semi(base, n, p2, &mut line, false, false, false);
+                    if body_at < n && byte_at_raw(base, body_at) == 123 {
+                        mut poff: u32 = 0;
+                        mut plen: u32 = 0;
+                        if scopes.len() > 0 && scopes[scopes.len().wrap_sub(1)].depth == depth {
+                            poff = scopes[scopes.len().wrap_sub(1)].prefix_off;
+                            plen = scopes[scopes.len().wrap_sub(1)].prefix_len;
+                        }
+                        (noff, nlen) := arena_push_qual(arena, poff, plen, base, ns, ne.wrap_sub(ns));
+                        (soff, slen) := arena_push_sig(arena, base, dpos, body_at, skip_sig);
+                        sbyte := find_line_start(base, dpos);
+                        have_stmt = false;
+                        last_id_l = 0;
+                        qual_prefix_l = 0;
+                        saw_colcol = false;
+                        if ckind == KIND_ENUM {
+                            after := skip_brace_body_c_avx2(base, n, body_at.wrap_add(1), &mut line, false);
+                            ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                            out.push(Symbol { kind: KIND_ENUM, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                            i = after;
+                        } else {
+                            sym_idx := out.len();
+                            out.push(Symbol { kind: ckind, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: find_line_end(base, n, body_at) });
+                            depth = depth.wrap_add(1);
+                            scopes.push(ScopeEntry { sym_idx, depth, prefix_off: noff, prefix_len: nlen });
+                            i = body_at.wrap_add(1);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if !saw_colcol { qual_prefix_l = 0; }
+        last_id_s = tok_s;
+        last_id_l = tlen;
+    }
+}
+
+// ---- Extractor 3: TypeScript & JavaScript ------------------------------------------------------
+
+fn is_ts_control_kw(base: u64, s: u64, len: u64) -> bool {
+    slice_eq(base, s, len, b"if") || slice_eq(base, s, len, b"while") || slice_eq(base, s, len, b"for")
+    || slice_eq(base, s, len, b"switch") || slice_eq(base, s, len, b"catch") || slice_eq(base, s, len, b"return")
+    || slice_eq(base, s, len, b"else") || slice_eq(base, s, len, b"typeof") || slice_eq(base, s, len, b"new")
+    || slice_eq(base, s, len, b"super") || slice_eq(base, s, len, b"import") || slice_eq(base, s, len, b"export")
+}
+
+fn extract_ts_js(base: u64, n: u64, lang: u8, skip_sig: bool, arena: &mut []u8, out: &mut []Symbol) {
+    mut i: u64 = 0;
+    mut line: u64 = 1;
+    mut depth: u64 = 0;
+    mut scopes := []ScopeEntry();
+
+    mut decl_start_pos: u64 = 0;
+    mut decl_start_line: u64 = 0;
+    mut have_decl := false;
+
+    while i < n {
+        i = skip_ws_and_comments(base, n, i, &mut line, false);
+        if i >= n { break; }
+        b := byte_at_raw(base, i);
+
+        if b == 125 {
+            have_decl = false;
+            if depth > 0 { depth = depth.wrap_sub(1); }
+            if scopes.len() > 0 && scopes[scopes.len().wrap_sub(1)].depth > depth {
+                sc := scopes.pop().expect("sc");
+                if sc.sym_idx < out.len() {
+                    out[sc.sym_idx].end_line = line;
+                    out[sc.sym_idx].end_byte = find_line_end(base, n, i);
+                }
+            }
+            i = i.wrap_add(1);
+            continue;
+        }
+        if b == 34 || b == 39 { have_decl = false; i = skip_string(base, n, i, &mut line, false); continue; }
+        if b == 96 { have_decl = false; i = skip_string(base, n, i, &mut line, true); continue; }
+        if b == 123 { have_decl = false; i = skip_brace_body_bt_avx2(base, n, i.wrap_add(1), &mut line, true); continue; }
+        if !is_ident_start(b) { if b == 59 { have_decl = false; } i = i.wrap_add(1); continue; }
+
+        tok_s := i;
+        tok_line := line;
+        tok_e := read_ident(base, n, i);
+        tlen := tok_e.wrap_sub(tok_s);
+        i = tok_e;
+
+        if slice_eq(base, tok_s, tlen, b"export") || slice_eq(base, tok_s, tlen, b"default")
+            || slice_eq(base, tok_s, tlen, b"async") || slice_eq(base, tok_s, tlen, b"declare")
+            || slice_eq(base, tok_s, tlen, b"abstract") || slice_eq(base, tok_s, tlen, b"public")
+            || slice_eq(base, tok_s, tlen, b"private") || slice_eq(base, tok_s, tlen, b"protected")
+            || slice_eq(base, tok_s, tlen, b"static") || slice_eq(base, tok_s, tlen, b"readonly")
+            || slice_eq(base, tok_s, tlen, b"override") {
+            if !have_decl { decl_start_pos = tok_s; decl_start_line = tok_line; have_decl = true; }
+            continue;
+        }
+
+        dpos := if have_decl { decl_start_pos } else { tok_s };
+        dline := if have_decl { decl_start_line } else { tok_line };
+        have_decl = false;
+
+        in_class := scopes.len() > 0 && scopes[scopes.len().wrap_sub(1)].depth == depth;
+        mut poff: u32 = 0;
+        mut plen: u32 = 0;
+        if in_class {
+            poff = scopes[scopes.len().wrap_sub(1)].prefix_off;
+            plen = scopes[scopes.len().wrap_sub(1)].prefix_len;
+        }
+
+        if slice_eq(base, tok_s, tlen, b"function") {
+            i = skip_ws_and_comments(base, n, i, &mut line, false);
+            if i < n && byte_at_raw(base, i) == 42 {
+                i = skip_ws_and_comments(base, n, i.wrap_add(1), &mut line, false);
+            }
+            if i >= n || !is_ident_start(byte_at_raw(base, i)) { continue; }
+            ns := i;
+            ne := read_ident(base, n, ns);
+            i = ne;
+            body_at := scan_to_body_or_semi(base, n, i, &mut line, false, true, true);
+            (noff, nlen) := arena_push_qual(arena, poff, plen, base, ns, ne.wrap_sub(ns));
+            (soff, slen) := arena_push_sig(arena, base, dpos, body_at, skip_sig);
+            sbyte := find_line_start(base, dpos);
+            if body_at < n && byte_at_raw(base, body_at) == 123 {
+                after := skip_brace_body_bt_avx2(base, n, body_at.wrap_add(1), &mut line, true);
+                ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                out.push(Symbol { kind: KIND_FN, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                i = after;
+            } else {
+                ebyte := find_line_end(base, n, body_at);
+                out.push(Symbol { kind: KIND_FN, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                i = if body_at < n { body_at.wrap_add(1) } else { n };
+            }
+            continue;
+        }
+
+        mut tkind: u8 = 255;
+        if slice_eq(base, tok_s, tlen, b"class") { tkind = KIND_CLASS; }
+        else if slice_eq(base, tok_s, tlen, b"interface") { tkind = KIND_INTERFACE; }
+        else if slice_eq(base, tok_s, tlen, b"enum") { tkind = KIND_ENUM; }
+        if tkind != 255 {
+            i = skip_ws_and_comments(base, n, i, &mut line, false);
+            if i >= n || !is_ident_start(byte_at_raw(base, i)) { continue; }
+            ns := i;
+            ne := read_ident(base, n, ns);
+            i = ne;
+            body_at := scan_to_body_or_semi(base, n, i, &mut line, false, true, true);
+            (noff, nlen) := arena_push_raw(arena, base, ns, ne.wrap_sub(ns));
+            (soff, slen) := arena_push_sig(arena, base, dpos, body_at, skip_sig);
+            sbyte := find_line_start(base, dpos);
+            if body_at < n && byte_at_raw(base, body_at) == 123 {
+                if tkind == KIND_CLASS {
+                    sym_idx := out.len();
+                    out.push(Symbol { kind: KIND_CLASS, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: find_line_end(base, n, body_at) });
+                    depth = depth.wrap_add(1);
+                    scopes.push(ScopeEntry { sym_idx, depth, prefix_off: noff, prefix_len: nlen });
+                    i = body_at.wrap_add(1);
+                } else {
+                    after := skip_brace_body_bt_avx2(base, n, body_at.wrap_add(1), &mut line, true);
+                    ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                    out.push(Symbol { kind: tkind, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                    i = after;
+                }
+            } else {
+                i = if body_at < n { body_at.wrap_add(1) } else { n };
+            }
+            continue;
+        }
+
+        if slice_eq(base, tok_s, tlen, b"type") && !in_class {
+            i = skip_ws_and_comments(base, n, i, &mut line, false);
+            if i >= n || !is_ident_start(byte_at_raw(base, i)) { continue; }
+            ns := i;
+            ne := read_ident(base, n, ns);
+            i = ne;
+            end_ln := line;
+            nl := find_nl_fwd(base, n, i);
+            body_at := scan_to_body_or_semi(base, n, i, &mut line, false, true, true);
+            (noff, nlen) := arena_push_raw(arena, base, ns, ne.wrap_sub(ns));
+            if body_at < n && byte_at_raw(base, body_at) == 123 {
+                (soff, slen) := arena_push_sig(arena, base, dpos, if nl < body_at { nl } else { body_at }, skip_sig);
+                after := skip_brace_body_bt_avx2(base, n, body_at.wrap_add(1), &mut line, true);
+                ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                out.push(Symbol { kind: KIND_TYPE, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: find_line_start(base, dpos), end_byte: ebyte });
+                i = after;
+            } else {
+                end_p := if body_at < nl { body_at } else { nl };
+                (soff, slen) := arena_push_sig(arena, base, dpos, end_p, skip_sig);
+                if end_p == nl { line = end_ln; }
+                ebyte := find_line_end(base, n, end_p);
+                out.push(Symbol { kind: KIND_TYPE, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: find_line_start(base, dpos), end_byte: ebyte });
+                i = if end_p < n { end_p.wrap_add(1) } else { n };
+                if end_p == nl { line = line.wrap_add(1); }
+            }
+            continue;
+        }
+
+        if !in_class && (slice_eq(base, tok_s, tlen, b"const") || slice_eq(base, tok_s, tlen, b"let") || slice_eq(base, tok_s, tlen, b"var")) {
+            i = skip_ws_and_comments(base, n, i, &mut line, false);
+            if i >= n || !is_ident_start(byte_at_raw(base, i)) { continue; }
+            ns := i;
+            ne := read_ident(base, n, ns);
+            i = ne;
+            mut p := i;
+            mut eq_at: u64 = n;
+            while p < n {
+                cb := byte_at_raw(base, p);
+                if cb == 61 && (p.wrap_add(1) >= n || byte_at_raw(base, p.wrap_add(1)) != 62) {
+                    eq_at = p;
+                    break;
+                }
+                if cb == 59 || cb == 10 { break; }
+                p = p.wrap_add(1);
+            }
+            if eq_at < n {
+                rhs := skip_ws_and_comments(base, n, eq_at.wrap_add(1), &mut line, false);
+                mut is_fn_rhs := false;
+                mut scan_rhs := rhs;
+                if scan_rhs < n && is_ident_start(byte_at_raw(base, scan_rhs)) {
+                    re := read_ident(base, n, scan_rhs);
+                    if slice_eq(base, scan_rhs, re.wrap_sub(scan_rhs), b"async") {
+                        scan_rhs = skip_ws_and_comments(base, n, re, &mut line, false);
+                    }
+                    if scan_rhs < n && is_ident_start(byte_at_raw(base, scan_rhs)) {
+                        re2 := read_ident(base, n, scan_rhs);
+                        if slice_eq(base, scan_rhs, re2.wrap_sub(scan_rhs), b"function") { is_fn_rhs = true; }
+                    }
+                }
+                if !is_fn_rhs && scan_rhs < n && byte_at_raw(base, scan_rhs) == 40 {
+                    mut ln2 := line;
+                    after_p := skip_balanced(base, n, scan_rhs, 40u8, 41u8, &mut ln2, false, true);
+                    mut check_p := skip_ws_and_comments(base, n, after_p, &mut ln2, false);
+                    while check_p < n {
+                        cb := byte_at_raw(base, check_p);
+                        if cb == 61 && check_p.wrap_add(1) < n && byte_at_raw(base, check_p.wrap_add(1)) == 62 {
+                            is_fn_rhs = true;
+                            break;
+                        }
+                        if cb == 59 || cb == 123 || cb == 10 { break; }
+                        check_p = check_p.wrap_add(1);
+                    }
+                }
+                if is_fn_rhs {
+                    body_at := scan_to_body_or_semi(base, n, rhs, &mut line, false, true, true);
+                    (noff, nlen) := arena_push_raw(arena, base, ns, ne.wrap_sub(ns));
+                    (soff, slen) := arena_push_sig(arena, base, dpos, body_at, skip_sig);
+                    sbyte := find_line_start(base, dpos);
+                    if body_at < n && byte_at_raw(base, body_at) == 123 {
+                        after := skip_brace_body_bt_avx2(base, n, body_at.wrap_add(1), &mut line, true);
+                        ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                        out.push(Symbol { kind: KIND_FN, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                        i = after;
+                    } else {
+                        ebyte := find_line_end(base, n, body_at);
+                        out.push(Symbol { kind: KIND_FN, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                        i = if body_at < n { body_at.wrap_add(1) } else { n };
+                    }
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        if in_class && !is_ts_control_kw(base, tok_s, tlen) {
+            mut la_ln := line;
+            mut la := skip_ws_and_comments(base, n, i, &mut la_ln, false);
+            if la < n && byte_at_raw(base, la) == 60 {
+                la = skip_balanced(base, n, la, 60u8, 62u8, &mut la_ln, false, true);
+                la = skip_ws_and_comments(base, n, la, &mut la_ln, false);
+            }
+            if la < n && byte_at_raw(base, la) == 40 {
+                line = la_ln;
+                body_at := scan_to_body_or_semi(base, n, la, &mut line, false, true, true);
+                if body_at < n && byte_at_raw(base, body_at) == 123 {
+                    (noff, nlen) := arena_push_qual(arena, poff, plen, base, tok_s, tlen);
+                    (soff, slen) := arena_push_sig(arena, base, dpos, body_at, skip_sig);
+                    sbyte := find_line_start(base, dpos);
+                    after := skip_brace_body_bt_avx2(base, n, body_at.wrap_add(1), &mut line, true);
+                    ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                    out.push(Symbol { kind: KIND_METHOD, lang, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: dline, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                    i = after;
+                    continue;
+                }
+            }
+        }
+    }
+}
+
+// ---- Extractor 4: Go ---------------------------------------------------------------------------
+
+fn extract_go(base: u64, n: u64, skip_sig: bool, arena: &mut []u8, out: &mut []Symbol) {
+    mut i: u64 = 0;
+    mut line: u64 = 1;
+    while i < n {
+        i = skip_ws_and_comments(base, n, i, &mut line, false);
+        if i >= n { break; }
+        b := byte_at_raw(base, i);
+        if b == 34 || b == 39 { i = skip_string(base, n, i, &mut line, false); continue; }
+        if b == 96 { i = skip_string(base, n, i, &mut line, true); continue; }
+        if b == 123 { i = skip_brace_body_bt_avx2(base, n, i.wrap_add(1), &mut line, false); continue; }
+        if !is_ident_start(b) { i = i.wrap_add(1); continue; }
+
+        tok_s := i;
+        tok_line := line;
+        tok_e := read_ident(base, n, i);
+        tlen := tok_e.wrap_sub(tok_s);
+        i = tok_e;
+
+        if slice_eq(base, tok_s, tlen, b"func") {
+            i = skip_ws_and_comments(base, n, i, &mut line, false);
+            mut recv_s: u64 = 0;
+            mut recv_l: u64 = 0;
+            if i < n && byte_at_raw(base, i) == 40 {
+                recv_end := skip_balanced(base, n, i, 40u8, 41u8, &mut line, false, false);
+                mut rp := i.wrap_add(1);
+                while rp < recv_end {
+                    rb := byte_at_raw(base, rp);
+                    if rb == 91 { break; }
+                    if is_ident_start(rb) {
+                        re := read_ident(base, recv_end, rp);
+                        recv_s = rp;
+                        recv_l = re.wrap_sub(rp);
+                        rp = re;
+                        continue;
+                    }
+                    rp = rp.wrap_add(1);
+                }
+                i = skip_ws_and_comments(base, n, recv_end, &mut line, false);
+            }
+            if i >= n || !is_ident_start(byte_at_raw(base, i)) { continue; }
+            ns := i;
+            ne := read_ident(base, n, ns);
+            i = ne;
+            body_at := scan_to_body_or_semi(base, n, i, &mut line, false, false, true);
+            (noff, nlen) := if recv_l > 0 {
+                arena_push_qual_raw(arena, base, recv_s, recv_l, ns, ne.wrap_sub(ns))
+            } else {
+                arena_push_raw(arena, base, ns, ne.wrap_sub(ns))
+            };
+            (soff, slen) := arena_push_sig(arena, base, tok_s, body_at, skip_sig);
+            sbyte := find_line_start(base, tok_s);
+            kind := if recv_l > 0 { KIND_METHOD } else { KIND_FN };
+            if body_at < n && byte_at_raw(base, body_at) == 123 {
+                after := skip_brace_body_bt_avx2(base, n, body_at.wrap_add(1), &mut line, false);
+                ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                out.push(Symbol { kind, lang: LANG_GO, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: tok_line, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                i = after;
+            } else {
+                ebyte := find_line_end(base, n, body_at);
+                out.push(Symbol { kind, lang: LANG_GO, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: tok_line, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                i = if body_at < n { body_at.wrap_add(1) } else { n };
+            }
+            continue;
+        }
+
+        if slice_eq(base, tok_s, tlen, b"type") {
+            i = skip_ws_and_comments(base, n, i, &mut line, false);
+            if i >= n || !is_ident_start(byte_at_raw(base, i)) { continue; }
+            ns := i;
+            ne := read_ident(base, n, ns);
+            i = skip_ws_and_comments(base, n, ne, &mut line, false);
+            if i < n && byte_at_raw(base, i) == 91 {
+                i = skip_balanced(base, n, i, 91u8, 93u8, &mut line, false, false);
+                i = skip_ws_and_comments(base, n, i, &mut line, false);
+            }
+            mut tkind := KIND_TYPE;
+            if i < n && is_ident_start(byte_at_raw(base, i)) {
+                ke := read_ident(base, n, i);
+                if slice_eq(base, i, ke.wrap_sub(i), b"struct") { tkind = KIND_STRUCT; }
+                else if slice_eq(base, i, ke.wrap_sub(i), b"interface") { tkind = KIND_INTERFACE; }
+            }
+            nl := find_nl_fwd(base, n, i);
+            sbyte := find_line_start(base, tok_s);
+            (noff, nlen) := arena_push_raw(arena, base, ns, ne.wrap_sub(ns));
+            if tkind == KIND_STRUCT || tkind == KIND_INTERFACE {
+                body_at := scan_to_body_or_semi(base, n, i, &mut line, false, false, true);
+                if body_at < n && byte_at_raw(base, body_at) == 123 {
+                    (soff, slen) := arena_push_sig(arena, base, tok_s, body_at, skip_sig);
+                    after := skip_brace_body_bt_avx2(base, n, body_at.wrap_add(1), &mut line, false);
+                    ebyte := find_line_end(base, n, if after > 0 { after.wrap_sub(1) } else { after });
+                    out.push(Symbol { kind: tkind, lang: LANG_GO, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: tok_line, end_line: line, start_byte: sbyte, end_byte: ebyte });
+                    i = after;
+                    continue;
+                }
+            }
+            (soff, slen) := arena_push_sig(arena, base, tok_s, nl, skip_sig);
+            ebyte := if nl < n { nl.wrap_add(1) } else { n };
+            out.push(Symbol { kind: tkind, lang: LANG_GO, name_off: noff, name_len: nlen, sig_off: soff, sig_len: slen, start_line: tok_line, end_line: line, start_byte: sbyte, end_byte: ebyte });
+            if nl < n { line = line.wrap_add(1); i = nl.wrap_add(1); } else { i = n; }
+            continue;
+        }
+    }
+}
+
+// ---- Extractor 5: Python (Indentation-Bounded + Triple-Quote Aware) ----------------------------
+
+$copy struct PyScope {
+    sym_idx: u64,
+    indent: u64,
+    is_class: bool,
+    name_off: u32,
+    name_len: u32
+}
+
+fn extract_python(base: u64, n: u64, skip_sig: bool, arena: &mut []u8, out: &mut []Symbol) {
+    mut i: u64 = 0;
+    mut line: u64 = 1;
+    mut last_content_line: u64 = 1;
+    mut last_content_end: u64 = 0;
+    mut in_triple: u8 = 0;
+    mut stack := []PyScope();
+
+    while i < n {
+        line_start := i;
+        nl := find_nl_fwd(base, n, i);
+        line_end := if nl < n { nl.wrap_add(1) } else { n };
+
+        if in_triple != 0 {
+            mut p := line_start;
+            while p < nl {
+                cb := byte_at_raw(base, p);
+                if cb == 92 { p = p.wrap_add(2); continue; }
+                if cb == in_triple && p.wrap_add(2) < nl && byte_at_raw(base, p.wrap_add(1)) == in_triple && byte_at_raw(base, p.wrap_add(2)) == in_triple {
+                    in_triple = 0;
+                    p = p.wrap_add(3);
+                    continue;
+                }
+                p = p.wrap_add(1);
+            }
+            last_content_line = line;
+            last_content_end = line_end;
+            line = line.wrap_add(1);
+            i = line_end;
+            continue;
+        }
+
+        mut p := line_start;
+        mut indent: u64 = 0;
+        while p < nl {
+            cb := byte_at_raw(base, p);
+            if cb == 32 { indent = indent.wrap_add(1); p = p.wrap_add(1); }
+            else if cb == 9 { indent = indent.wrap_add(4); p = p.wrap_add(1); }
+            else if cb == 13 { p = p.wrap_add(1); }
+            else { break; }
+        }
+
+        if p >= nl || byte_at_raw(base, p) == 35 {
+            line = line.wrap_add(1);
+            i = line_end;
+            continue;
+        }
+
+        while stack.len() > 0 && stack[stack.len().wrap_sub(1)].indent >= indent {
+            sc := stack.pop().expect("pysc");
+            out[sc.sym_idx].end_line = last_content_line;
+            out[sc.sym_idx].end_byte = last_content_end;
+        }
+
+        mut is_def := false;
+        mut is_cls := false;
+        mut kw_after := p;
+        if is_ident_start(byte_at_raw(base, p)) {
+            ke := read_ident(base, nl, p);
+            klen := ke.wrap_sub(p);
+            if slice_eq(base, p, klen, b"def") { is_def = true; kw_after = ke; }
+            else if slice_eq(base, p, klen, b"class") { is_cls = true; kw_after = ke; }
+            else if slice_eq(base, p, klen, b"async") {
+                mut q := ke;
+                while q < nl && is_hws(byte_at_raw(base, q)) { q = q.wrap_add(1); }
+                if q < nl && is_ident_start(byte_at_raw(base, q)) {
+                    qe := read_ident(base, nl, q);
+                    if slice_eq(base, q, qe.wrap_sub(q), b"def") { is_def = true; kw_after = qe; }
+                }
+            }
+        }
+
+        if is_def || is_cls {
+            mut ns := kw_after;
+            while ns < nl && is_hws(byte_at_raw(base, ns)) { ns = ns.wrap_add(1); }
+            if ns < nl && is_ident_start(byte_at_raw(base, ns)) {
+                ne := read_ident(base, nl, ns);
+                mut sig_end := nl;
+                mut pdepth: u64 = 0;
+                mut sp := ne;
+                mut cur_ln := line;
+                mut cur_end := line_end;
+                while sp < n {
+                    cb := byte_at_raw(base, sp);
+                    if cb == 40 || cb == 91 { pdepth = pdepth.wrap_add(1); }
+                    else if (cb == 41 || cb == 93) && pdepth > 0 { pdepth = pdepth.wrap_sub(1); }
+                    else if cb == 58 && pdepth == 0 { sig_end = sp; break; }
+                    else if cb == 35 {
+                        sp = find_nl_fwd(base, n, sp);
+                        if pdepth == 0 { sig_end = sp; break; }
+                        continue;
+                    } else if cb == 10 {
+                        if pdepth == 0 { sig_end = sp; break; }
+                        cur_ln = cur_ln.wrap_add(1);
+                        nxt := find_nl_fwd(base, n, sp.wrap_add(1));
+                        cur_end = if nxt < n { nxt.wrap_add(1) } else { n };
+                    }
+                    sp = sp.wrap_add(1);
+                }
+                mut cls_off: u32 = 0;
+                mut cls_len: u32 = 0;
+                mut si := stack.len();
+                while si > 0 {
+                    si = si.wrap_sub(1);
+                    if stack[si].is_class {
+                        cls_off = stack[si].name_off;
+                        cls_len = stack[si].name_len;
+                        break;
+                    }
+                }
+                (noff, nlen) := if is_def && cls_len > 0 {
+                    arena_push_qual(arena, cls_off, cls_len, base, ns, ne.wrap_sub(ns))
+                } else {
+                    arena_push_raw(arena, base, ns, ne.wrap_sub(ns))
+                };
+                kind := if is_cls { KIND_CLASS } else if cls_len > 0 { KIND_METHOD } else { KIND_FN };
+                (soff, slen) := arena_push_sig(arena, base, p, sig_end, skip_sig);
+                sym_idx := out.len();
+                out.push(Symbol {
+                    kind,
+                    lang: LANG_PYTHON,
+                    name_off: noff,
+                    name_len: nlen,
+                    sig_off: soff,
+                    sig_len: slen,
+                    start_line: line,
+                    end_line: cur_ln,
+                    start_byte: line_start,
+                    end_byte: cur_end
+                });
+                stack.push(PyScope { sym_idx, indent, is_class: is_cls, name_off: noff, name_len: nlen });
+                last_content_line = cur_ln;
+                last_content_end = cur_end;
+                line = cur_ln.wrap_add(1);
+                i = cur_end;
+                continue;
+            }
+        }
+
+        mut sp2 := p;
+        while sp2 < nl {
+            cb := byte_at_raw(base, sp2);
+            if cb == 35 { break; }
+            if cb == 34 || cb == 39 {
+                if sp2.wrap_add(2) < nl && byte_at_raw(base, sp2.wrap_add(1)) == cb && byte_at_raw(base, sp2.wrap_add(2)) == cb {
+                    q := cb;
+                    sp2 = sp2.wrap_add(3);
+                    mut closed := false;
+                    while sp2 < nl {
+                        b2 := byte_at_raw(base, sp2);
+                        if b2 == 92 { sp2 = sp2.wrap_add(2); continue; }
+                        if b2 == q && sp2.wrap_add(2) < nl && byte_at_raw(base, sp2.wrap_add(1)) == q && byte_at_raw(base, sp2.wrap_add(2)) == q {
+                            sp2 = sp2.wrap_add(3);
+                            closed = true;
+                            break;
+                        }
+                        sp2 = sp2.wrap_add(1);
+                    }
+                    if !closed { in_triple = q; break; }
+                    continue;
+                } else {
+                    q := cb;
+                    sp2 = sp2.wrap_add(1);
+                    while sp2 < nl {
+                        b2 := byte_at_raw(base, sp2);
+                        if b2 == 92 { sp2 = sp2.wrap_add(2); continue; }
+                        if b2 == q { sp2 = sp2.wrap_add(1); break; }
+                        sp2 = sp2.wrap_add(1);
+                    }
+                    continue;
+                }
+            }
+            sp2 = sp2.wrap_add(1);
+        }
+
+        last_content_line = line;
+        last_content_end = line_end;
+        line = line.wrap_add(1);
+        i = line_end;
+    }
+
+    while stack.len() > 0 {
+        sc := stack.pop().expect("pyeof");
+        out[sc.sym_idx].end_line = last_content_line;
+        out[sc.sym_idx].end_byte = last_content_end;
+    }
+}
+
+// ---- Extractor 6: SQL --------------------------------------------------------------------------
+
+fn extract_sql(base: u64, n: u64, skip_sig: bool, arena: &mut []u8, out: &mut []Symbol) {
+    mut i: u64 = 0;
+    mut line: u64 = 1;
+    while i < n {
+        while i < n {
+            b := byte_at_raw(base, i);
+            if b == 10 { line = line.wrap_add(1); i = i.wrap_add(1); }
+            else if is_hws(b) { i = i.wrap_add(1); }
+            else if b == 45 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 45 {
+                nl := find_nl_fwd(base, n, i.wrap_add(2));
+                if nl < n { line = line.wrap_add(1); i = nl.wrap_add(1); } else { i = n; }
+            } else if b == 47 && i.wrap_add(1) < n && byte_at_raw(base, i.wrap_add(1)) == 42 {
+                i = skip_ws_and_comments(base, n, i, &mut line, false);
+            } else { break; }
+        }
+        if i >= n { break; }
+        b := byte_at_raw(base, i);
+        if b == 39 || b == 34 { i = skip_string(base, n, i, &mut line, false); continue; }
+        if !is_ident_start(b) { i = i.wrap_add(1); continue; }
+
+        dpos := i;
+        dline := line;
+        te := read_ident(base, n, i);
+        tlen := te.wrap_sub(i);
+        i = te;
+
+        if slice_eq_icase(base, dpos, tlen, b"create") {
+            mut kind: u8 = 255;
+            mut name_s: u64 = 0;
+            mut name_l: u64 = 0;
+            mut hops: u64 = 0;
+            while i < n && hops < 8 {
+                while i < n && is_ws(byte_at_raw(base, i)) {
+                    if byte_at_raw(base, i) == 10 { line = line.wrap_add(1); }
+                    i = i.wrap_add(1);
+                }
+                if i >= n { break; }
+                cb := byte_at_raw(base, i);
+                if cb == 59 || cb == 40 { break; }
+                if !is_ident_start(cb) { i = i.wrap_add(1); continue; }
+                ws := i;
+                we := read_ident(base, n, ws);
+                wl := we.wrap_sub(ws);
+                i = we;
+                hops = hops.wrap_add(1);
+                if kind == 255 {
+                    if slice_eq_icase(base, ws, wl, b"table") || slice_eq_icase(base, ws, wl, b"view") || slice_eq_icase(base, ws, wl, b"index") {
+                        kind = KIND_TABLE;
+                    } else if slice_eq_icase(base, ws, wl, b"function") || slice_eq_icase(base, ws, wl, b"procedure") || slice_eq_icase(base, ws, wl, b"trigger") {
+                        kind = KIND_FN;
+                    }
+                } else {
+                    if slice_eq_icase(base, ws, wl, b"if") || slice_eq_icase(base, ws, wl, b"not") || slice_eq_icase(base, ws, wl, b"exists") {
+                        continue;
+                    }
+                    name_s = ws;
+                    name_l = wl;
+                    break;
+                }
+            }
+            mut semi := i;
+            while semi < n {
+                cb := byte_at_raw(base, semi);
+                if cb == 59 { break; }
+                if cb == 10 { line = line.wrap_add(1); }
+                else if cb == 39 { semi = skip_string(base, n, semi, &mut line, false); continue; }
+                semi = semi.wrap_add(1);
+            }
+            if kind != 255 && name_l > 0 {
+                nl := find_nl_fwd(base, n, dpos);
+                (noff, nlen) := arena_push_raw(arena, base, name_s, name_l);
+                (soff, slen) := arena_push_sig(arena, base, dpos, if nl < semi { nl } else { semi }, skip_sig);
+                out.push(Symbol {
+                    kind,
+                    lang: LANG_SQL,
+                    name_off: noff,
+                    name_len: nlen,
+                    sig_off: soff,
+                    sig_len: slen,
+                    start_line: dline,
+                    end_line: line,
+                    start_byte: find_line_start(base, dpos),
+                    end_byte: find_line_end(base, n, semi)
+                });
+            }
+            i = if semi < n { semi.wrap_add(1) } else { n };
+        }
+    }
+}
+
+fn extract_into(lang: u8, data: &[u8], skip_sig: bool, arena: &mut []u8, out: &mut []Symbol) {
+    n := data.len();
+    if n == 0 { return; }
+    base := data.data_addr();
+    if lang == LANG_GRAIL || lang == LANG_RUST {
+        extract_grail_rust(base, n, lang, skip_sig, arena, out);
+    } else if lang == LANG_C || lang == LANG_CPP {
+        extract_c_cpp(base, n, lang, skip_sig, arena, out);
+    } else if lang == LANG_TS || lang == LANG_JS {
+        extract_ts_js(base, n, lang, skip_sig, arena, out);
+    } else if lang == LANG_GO {
+        extract_go(base, n, skip_sig, arena, out);
+    } else if lang == LANG_PYTHON {
+        extract_python(base, n, skip_sig, arena, out);
+    } else if lang == LANG_SQL {
+        extract_sql(base, n, skip_sig, arena, out);
+    }
+}
+
+// Public single-buffer extractor returning an arena-backed `FileOutline`!
+pub fn extract_file(path: &[u8], lang: u8, data: &[u8]) -> FileOutline {
+    n := data.len();
+    mut strings := []u8::with_capacity(if n / 16 < 256 { 256 } else { n / 16 });
+    mut symbols := []Symbol::with_capacity(if n / 512 < 16 { 16 } else { n / 512 });
+    extract_into(lang, data, false, &mut strings, &mut symbols);
+    FileOutline { path: path.to_vec(), lang, strings, symbols }
+}
+
+fn filter_symbols_in_place(strings: &[u8], syms: &mut []Symbol, kind_mask: u64, query: &[u8], exact: bool, icase: bool) {
+    if kind_mask == 0 && query.len() == 0 { return; }
+    mut w: u64 = 0;
+    for i in 0..syms.len() {
+        s := syms[i];
+        if kind_mask != 0 && ((kind_mask & (1u64 << s.kind.u64())) == 0) { continue; }
+        if query.len() > 0 {
+            lo := s.name_off.u64();
+            hi := lo.wrap_add(s.name_len.u64());
+            nm := if hi <= strings.len() { &strings[lo..hi] } else { b"" };
+            if !symbol_matches_query(nm, query, exact, icase) { continue; }
+        }
+        syms[w] = s;
+        w = w.wrap_add(1);
+    }
+    syms.truncate(w);
+}
+
+// ---- Parallel Repo Scanner (Walk & --tracked .git/index) ---------------------------------------
+
+fn basename_of<a>(path: &a [u8]) -> &a [u8] {
+    mut i := path.len();
+    while i > 0 {
+        i = i.wrap_sub(1);
+        if path[i] == 47 {
+            return &path[i.wrap_add(1)..path.len()];
+        }
+    }
+    path
+}
+
+fn make_display_path(root: &[u8], rel: &[u8]) -> []u8 {
+    root_is_dot := root.len() == 0 || (root.len() == 1 && root[0] == 46);
+    if root_is_dot {
+        return rel.to_vec();
+    }
+    mut out := []u8::with_capacity(root.len().wrap_add(rel.len()).wrap_add(1));
+    out.append(root);
+    if out.len() > 0 && out[out.len().wrap_sub(1)] != 47 {
+        out.push(47u8);
+    }
+    out.append(rel);
+    out
+}
+
+struct OutlineWorker {
+    slab_addr: u64,
+    fb_slab: []u8,
+    big_buf: []u8,
+    cbuf: []u8,
+    files: []FileOutline,
+    files_scanned: u64,
+    total_symbols: u64
+}
+
+$copy struct TrackedCodeItem {
+    lang: u8,
+    off: u64,
+    len: u64
+}
+
+struct TrackedOutlineOut {
+    files: []FileOutline,
+    files_scanned: u64,
+    total_symbols: u64
+}
+
+fn process_fd_into(
+    fd: u64,
+    lang: u8,
+    root: &[u8],
+    rel: &[u8],
+    slab_addr: u64,
+    fb_slab: &mut []u8,
+    big_buf: &mut []u8,
+    n1: &[u8],
+    n2: &[u8],
+    query: &[u8],
+    opts: Options,
+    out_files: &mut []FileOutline,
+    total_symbols: &mut u64
+) {
+    mut flen: u64 = 0;
+    where_data := read_whole_fd(fd, slab_addr, fb_slab, big_buf, &mut flen);
+    if where_data == 0 { return; }
+    data := if where_data == 1 {
+        if slab_addr != 0 { slab_view(slab_addr, flen) } else { &fb_slab[0..flen] }
+    } else {
+        &big_buf[0..flen]
+    };
+    if n1.len() > 0 && !hay_contains_needle(data, n1) { return; }
+    if n2.len() > 0 && !hay_contains_needle(data, n2) { return; }
+
+    skip_sig := opts.stats_only;
+    str_cap := if skip_sig { 128 } else if flen / 16 < 256 { 256 } else { flen / 16 };
+    sym_cap := if flen / 512 < 16 { 16 } else { flen / 512 };
+    mut strings := []u8::with_capacity(str_cap);
+    mut symbols := []Symbol::with_capacity(sym_cap);
+    extract_into(lang, data, skip_sig, &mut strings, &mut symbols);
+    filter_symbols_in_place(&strings[..], &mut symbols, opts.kind_mask, query, opts.query_exact, opts.query_icase);
+    if symbols.len() > 0 {
+        total_symbols.* = total_symbols.*.wrap_add(symbols.len());
+        if !opts.stats_only {
+            out_files.push(FileOutline { path: make_display_path(root, rel), lang, strings, symbols });
+        } else {
+            out_files.push(FileOutline { path: []u8(), lang, strings: []u8(), symbols: []Symbol() });
+        }
+    }
+}
+
+fn scan_tracked_repo(root: &[u8], query: &[u8], n1: &[u8], n2: &[u8], opts: Options, repo: &mut RepoOutline) -> bool {
+    idx_path := match git_index::resolve_index_path(root) {
+        Some(p) => p,
+        None => return false
+    };
+    mm := match mem::Mmap::open(&idx_path[..]) {
+        Ok(m) => m,
+        Err(_) => return false
+    };
+
+    mut items := []TrackedCodeItem::with_capacity(2048);
+    mut paths_buf := []u8::with_capacity(131072);
+    lmask := opts.lang_mask;
+    _ := git_index::for_each_in_bytes(mm.as_bytes(), opts.hidden, |rel| {
+        lang := classify_name(basename_of(rel));
+        if lang == LANG_NONE { return; }
+        if lmask != 0 && ((lmask & (1u64 << lang.u64())) == 0) { return; }
+        off := paths_buf.len();
+        paths_buf.append(rel);
+        paths_buf.push(0u8);
+        items.push(TrackedCodeItem { lang, off, len: rel.len() });
+    });
+    mm.close().ignore();
+
+    n_items := items.len();
+    if n_items == 0 { return true; }
+
+    mut nw := opts.threads;
+    if nw == 0 {
+        nw = host::cpus();
+        if nw > 16 { nw = 16; }
+        need := n_items.wrap_add(127) / 128;
+        if nw > need { nw = need; }
+    }
+    if nw < 1 { nw = 1; }
+    if n_items < 24 { nw = 1; }
+
+    root_fd := host::openat(AT_FDCWD_U64, if root.len() == 0 { b"." } else { root }, 1);
+    if root_fd > ERR_THRESHOLD { return false; }
+
+    pbase := paths_buf[..].data_addr();
+    paths_slice := &paths_buf[..];
+
+    if nw == 1 {
+        slab := alloc_anon(READ_SLAB_BYTES);
+        mut fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+        mut big := []u8();
+        for i in 0..n_items {
+            it := items[i];
+            rel := &paths_slice[it.off..it.off.wrap_add(it.len)];
+            fd := openat_cstr_fast(root_fd, pbase.wrap_add(it.off), rel);
+            if fd > ERR_THRESHOLD { continue; }
+            repo.files_scanned = repo.files_scanned.wrap_add(1);
+            process_fd_into(fd, it.lang, root, rel, slab, &mut fb, &mut big, n1, n2, query, opts, &mut repo.files, &mut repo.total_symbols);
+            close_fast(fd);
+        }
+        free_anon(slab, READ_SLAB_BYTES);
+        close_fast(root_fd);
+        return true;
+    }
+
+    mut scfg := sched::defaults();
+    scfg.workers = nw;
+    scfg.idle_spin_us = 200;
+    _ := sched::start(scfg);
+
+    items_ref := &items[..];
+    next_idx := Atomic::new(0u64);
+    mut outs := pool::run(nw, |_: u64| -> TrackedOutlineOut {
+        slab := alloc_anon(READ_SLAB_BYTES);
+        mut fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+        mut big := []u8();
+        mut files := []FileOutline();
+        mut scanned: u64 = 0;
+        mut syms: u64 = 0;
+        loop {
+            start := match next_idx.fetch_add(4) {
+                Some(v) => v,
+                None => break
+            };
+            if start >= n_items { break; }
+            mut end := start.wrap_add(4);
+            if end > n_items { end = n_items; }
+            for idx in start..end {
+                it := items_ref[idx];
+                rel := &paths_slice[it.off..it.off.wrap_add(it.len)];
+                fd := openat_cstr_fast(root_fd, pbase.wrap_add(it.off), rel);
+                if fd > ERR_THRESHOLD { continue; }
+                scanned = scanned.wrap_add(1);
+                process_fd_into(fd, it.lang, root, rel, slab, &mut fb, &mut big, n1, n2, query, opts, &mut files, &mut syms);
+                close_fast(fd);
+            }
+        }
+        free_anon(slab, READ_SLAB_BYTES);
+        TrackedOutlineOut { files, files_scanned: scanned, total_symbols: syms }
+    });
+    close_fast(root_fd);
+
+    // Zero-copy O(N_files) move merge!
+    while Some(mut w) := outs.pop() {
+        repo.files_scanned = repo.files_scanned.wrap_add(w.files_scanned);
+        repo.total_symbols = repo.total_symbols.wrap_add(w.total_symbols);
+        while Some(f) := w.files.pop() {
+            repo.files.push(f);
+        }
+    }
+    true
+}
+
+fn scan_dir_path(root: &[u8], query: &[u8], n1: &[u8], n2: &[u8], opts: Options, repo: &mut RepoOutline) {
+    if opts.tracked {
+        if scan_tracked_repo(root, query, n1, n2, opts, repo) {
+            return;
+        }
+    }
+
+    mut nw := opts.threads;
+    if nw == 0 {
+        nw = host::cpus();
+        if nw > 12 { nw = 12; }
+    }
+    if nw < 1 { nw = 1; }
+
+    if nw > 1 {
+        mut scfg := sched::defaults();
+        scfg.workers = nw;
+        scfg.idle_spin_us = 200;
+        _ := sched::start(scfg);
+    }
+
+    mut wopts := dirwalk::default_options();
+    wopts.hidden = opts.hidden;
+    wopts.respect_ignore = opts.respect_ignore;
+    wopts.threads = nw;
+    wopts.inline_budget = 1;
+    wopts.file_chunk_size = 4;
+
+    lmask := opts.lang_mask;
+
+    mk := |_: u64| -> OutlineWorker {
+        slab := alloc_anon(READ_SLAB_BYTES);
+        fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+        OutlineWorker {
+            slab_addr: slab,
+            fb_slab: fb,
+            big_buf: []u8(),
+            cbuf: []u8::with_capacity(256),
+            files: []FileOutline(),
+            files_scanned: 0,
+            total_symbols: 0
+        }
+    };
+
+    on_e := |w: &mut OutlineWorker, ent: dirwalk::Entry| -> bool {
+        if ent.is_dir || ent.is_symlink { return true; }
+        lang := classify_name(ent.name);
+        if lang == LANG_NONE { return true; }
+        if lmask != 0 && ((lmask & (1u64 << lang.u64())) == 0) { return true; }
+
+        fd := openat_fast(ent.dir_fd, ent.name, &mut w.cbuf);
+        if fd > ERR_THRESHOLD { return true; }
+        w.files_scanned = w.files_scanned.wrap_add(1);
+        process_fd_into(fd, lang, root, ent.rel_path, w.slab_addr, &mut w.fb_slab, &mut w.big_buf, n1, n2, query, opts, &mut w.files, &mut w.total_symbols);
+        close_fast(fd);
+        true
+    };
+
+    fin := |_: u64, mut w: OutlineWorker| {
+        prev_fs := repo.files_scanned;
+        repo.files_scanned = prev_fs.wrap_add(w.files_scanned);
+        prev_ts := repo.total_symbols;
+        repo.total_symbols = prev_ts.wrap_add(w.total_symbols);
+        while Some(f) := w.files.pop() {
+            repo.files.push(f);
+        }
+        free_anon(w.slab_addr, READ_SLAB_BYTES);
+    };
+
+    dirwalk::walk_parallel(root, wopts, mk, on_e, fin);
+}
+
+pub fn scan_paths(paths: &[[]u8], query: &[u8], opts: Options) -> RepoOutline {
+    needles := query_prefilter_needles(query, opts.query_icase);
+    mut repo := RepoOutline {
+        files: []FileOutline(),
+        files_scanned: 0,
+        total_symbols: 0
+    };
+
+    for pi in 0..paths.len() {
+        p := &paths[pi][..];
+        if Ok(st) := fs::fstatat_info(AT_FDCWD_U64, p, true) {
+            match st.kind {
+                .File => {
+                    lang := classify_name(basename_of(p));
+                    if lang != LANG_NONE && (opts.lang_mask == 0 || ((opts.lang_mask & (1u64 << lang.u64())) != 0)) {
+                        mut cbuf := []u8::with_capacity(p.len().wrap_add(1));
+                        fd := openat_fast(AT_FDCWD_U64, p, &mut cbuf);
+                        if fd <= ERR_THRESHOLD {
+                            slab := alloc_anon(READ_SLAB_BYTES);
+                            mut fb := if slab == 0 { [0u8; 65536].to_vec() } else { []u8() };
+                            mut big := []u8();
+                            repo.files_scanned = repo.files_scanned.wrap_add(1);
+                            process_fd_into(fd, lang, b"", p, slab, &mut fb, &mut big, &needles.n1[..], &needles.n2[..], query, opts, &mut repo.files, &mut repo.total_symbols);
+                            close_fast(fd);
+                            free_anon(slab, READ_SLAB_BYTES);
+                        }
+                    }
+                },
+                .Dir => {
+                    scan_dir_path(p, query, &needles.n1[..], &needles.n2[..], opts, &mut repo);
+                },
+                _ => {}
+            }
+        }
+    }
+
+    repo
+}
