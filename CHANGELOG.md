@@ -1,5 +1,8 @@
 ## Unreleased
 
+- **Wave 0c Part A — Single-task cancellation & listener-accept wakeup (`compiler/runtime.grl`, `compiler/native.grl`, `lib/socket.grl`):**
+  - Added `Task::cancel(&self)` and `Task::cancelled(&self) -> bool` using free task-record word `56`, waking a single task immediately out of any cancellable wait (`Listener::accept`, `Stream::read`, `Channel::recv`, `time::sleep_cancellable_ms`, `sync` waits) with `Cancelled` without cancelling its enclosing `task_scope` or sibling in-flight handler tasks, while respecting `task::shield` during cleanup.
+  - Added `socket::Listener::shutdown(&self) -> io::Error!()` (`shutdown(fd, SHUT_RDWR)`) to wake pending `accept` calls from another task or thread holding `&Listener` without closing or reusing the descriptor.
 - **Wave 0b Root Effects (`compiler/native.grl`, `compiler/cli.grl`, `compiler/runtime.grl`, `lib/sync.grl`):**
   - Added inherent/written-type method resolution (`module::Type::method` and `Type::method`) to `--report effects` and `--report inputs` (`fx_report_target`).
   - Added worst-first offending call-path reporting via `grail check --report effects:<effect>:<function> [--json]` (`block`, `alloc`, `panic`, `suspend`, `host`), ranking immediate call-graph branches and distinct offending leaves worst-first by severity tier (`wait` > `sync` > `io` > `ffi` > `fs` > `callee`/`indirect`/`undeclared`), call-site count, distinct callers, and shortest depth with source `file:line` locations; multi-offender `$no_block` refusals (`E6221`) now also append a top-5 worst-first summary (including `.iface` witness causes) and point to `--report effects:block:<root>`.

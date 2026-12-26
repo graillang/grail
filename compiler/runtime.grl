@@ -8267,7 +8267,7 @@ fn rt_spawn_enqueue(s: u64, t: u64) -> u64 {
 // Task words: 0 saved sp (Windows: the fiber handle), 8 stack base, 16 stack size,
 // 24 park state (0 running, 1 parking,
 // 2 parked, 3 wake pending), 32 the platform's wait key (Linux: the sleep's timer-heap index + 1; 0
-// when none), 40 callback, 48 closure object, 56 unused, 64 active borrowers (rt_borrow_push),
+// when none), 40 callback, 48 closure object, 56 single-task cancel flag (0 live, 1 cancelled), 64 active borrowers (rt_borrow_push),
 // 72 cancel flag address, 80 result, 88 joiner (0 none, 1 finished, else waiting task),
 // 96 finished (futex word for OS-thread joiners), 104 handle (0 live, 1 joined, 2 abandoned),
 // 112 result drop function, 120 scope link, 128 in cancellable wait, 136 yield request,
@@ -10096,6 +10096,9 @@ fn rt_scope_open(deadline: u64) -> u64 {
     // A scope opened inside a parallel region (task word 152) belongs to a job, which does not
     // observe cancellation by waking (rt_park_until): it has no enclosing scope and no owner.
     if (t != 0) && (raw_load(t + 152) == 0) {
+        if raw_atomic_load(t + 56) != 0 {
+            raw_atomic_store(s + 8, 1);
+        }
         rt_scope_enter(s, t);
     }
     return s;
@@ -10137,13 +10140,24 @@ fn rt_scope_cancelled(s: u64) -> u64 {
     return raw_atomic_load(s + 8);
 }
 // What a cancellable wait of task `t` answers now: 0 wait, 3 a deadline on its chain has passed,
-// 4 a scope on its chain was cancelled. Both are sticky: every later wait answers at once.
+// 4 a scope on its chain (or this task itself via `Task::cancel`) was cancelled. Both are sticky:
+// every later wait answers at once unless shielded by `task::shield`.
 fn rt_stop(t: u64) -> u64 {
     mut s := raw_load(t + 72);
     mut now := 0;
+    mut shielded := 0;
     while s != 0 {
+        if raw_load(s) == 1 {
+            shielded = 1;
+        }
         if raw_atomic_load(s + 8) != 0 {
             return 4;
+        }
+        owner := raw_load(s + 64);
+        if (owner != 0) && (owner != t) && (raw_load(s) != 1) {
+            if raw_atomic_load(owner + 56) != 0 {
+                return 4;
+            }
         }
         d := raw_load(s + 56);
         if d != 0 {
@@ -10155,6 +10169,9 @@ fn rt_stop(t: u64) -> u64 {
             }
         }
         s = raw_load(s + 48);
+    }
+    if (shielded == 0) && (raw_atomic_load(t + 56) != 0) {
+        return 4;
     }
     return 0;
 }
@@ -10322,6 +10339,7 @@ fn rt_task_spawn(s: u64, f: u64, object: u64, dropper: u64) -> u64 {
     t := rt_task_record_new();
     raw_store(t + 40, f);
     raw_store(t + 48, object);
+    raw_store(t + 56, 0);
     raw_store(t + 72, s);
     raw_store(t + 112, dropper);
     raw_store(t + 120, raw_load(s + 24));
@@ -10467,6 +10485,25 @@ fn rt_fail_text_with(kind: u64, msg: u64, site: u64, prev_stacks: u64, prev_pois
 // without waiting, waking or taking the outcome.
 fn rt_task_finished(t: u64) -> u64 {
     return raw_atomic_load(t + 96) == 1;
+}
+// Cooperative single-task cancellation: cancels `t` and wakes it from any cancellable wait
+// (`rt_wait_fd_until`, `rt_park_until`, `rt_sleep_for`, `Listener::accept`, etc.) without
+// cancelling its enclosing `task_scope` or sibling tasks.
+fn rt_task_cancel(t: u64) -> u64 {
+    if t == 0 {
+        return 0;
+    }
+    raw_atomic_store(t + 56, 1);
+    if raw_atomic_load(t + 128) != 0 {
+        rt_wake(t);
+    }
+    return 0;
+}
+fn rt_task_cancelled(t: u64) -> u64 {
+    if t == 0 {
+        return 0;
+    }
+    return raw_atomic_load(t + 56) != 0;
 }
 // `try_join`: the same join, but the outcome is a value. Result: the task's result word on success,
 // and a two-word union record `{tag, payload}` on both arms - tag 0 carries the result, tag 1 a

@@ -326,16 +326,15 @@ total := task_scope(|sc| -> u64 {
 });
 ```
 
-The simplest way to stop a server on a signal is to poll: give `accept` a short timeout
-(`listener.accept(50)`) and treat `io::Error::TimedOut` as "check the stop flag and retry". In-flight
-handlers run in their own spawned tasks and finish normally while the loop drains. Move the listener
-into the `task_scope` body and call `listener.close().ignore()` right after the accept loop breaks,
-before `task_scope` waits for the handlers; otherwise the kernel keeps accepting new connections into
-its backlog while they drain.
-
-To stop at once instead, accept inside a nested `task_scope`. Cancelling that inner scope wakes the
-blocked `accept` without touching the handlers, which belong to the outer one. The inner task returns
-the connection through `join`, because a channel cannot carry a `$linear` value:
+The cleanest way to stop accepting immediately without cancelling in-flight handlers is
+**single-task cancellation** (`t.cancel()`, queried with `t.cancelled()`): spawn the accept loop
+(or wait on `srv.accept(0)`) as one task and call `accept_task.cancel()` on shutdown. That wakes
+the pending `accept(0)` immediately with `io::Error::Cancelled` while leaving the enclosing
+`task_scope` and every sibling handler task uncancelled until they finish draining. If another
+task or thread only holds `&socket::Listener`, `srv.shutdown()` also wakes any pending `accept`
+call without releasing the descriptor (call `srv.close().ignore()` once the acceptor exits).
+Alternatively, poll `listener.accept(50)` with a short timeout or accept inside a nested
+`task_scope` (`accepting.cancel()`):
 
 ```grail
 fn serve(srv: socket::Listener, stop: &chan::Channel<bool>) {
