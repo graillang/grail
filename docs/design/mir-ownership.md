@@ -113,6 +113,36 @@ share [CFG, dominance and inventory checks](../../tools/audit-mir-ssa.mjs).
 The unit tests cover both contracts, missing definitions, same-word type
 confusion, duplicate transfers, joins and backedges (109 assertions).
 
+## Linear records and return paths
+
+For `struct Ticket { id: u64 }` an unused input can be discarded. For
+`$linear struct Ticket { id: u64 }` it must be consumed. Returning a
+fresh `Ticket { id: 9 }` instead of the input is legal only for the
+first contract. The source checker reports E6202 for the second.
+
+[The record check](../../tools/audit-mir-linear.mjs) verifies this
+particular whole-record representation, not arbitrary memory. It tracks
+an input place, eight-byte aggregate slots and loaded return values. An
+address cast is not a move. A full record copy consumes the old place and
+fills the destination. A load for return moves the obligation into the
+register until `ret` consumes it. A literal store creates a fresh value.
+Missing, overlapping or partial copies, reuse after a move, overwrite of
+a live slot and unrecognized instructions are rejected. Only the linear
+contract additionally requires no outstanding value on **every** exit.
+
+For this small acyclic subset the reader visits both arms of each branch,
+even for a constant condition. It selects a PHI address on the actual
+incoming edge, before defining any new PHI. Cycles or more than 2,048
+block visits per function are refused, not silently skipped. This is not
+a general alias or destructor analysis.
+
+`bun test tools/audit-mir-linear.test.mjs`: 39 assertions. On both
+MIR paths the [linked fixture](../../tests/mir/linear-obligations.grl)
+checks eight exit paths and six copy executions, including a join with
+different source slots. The standalone audit checks both the real affine
+lowering against the linear contract and a mutation that uses the old
+address on just one arm of the join. Neither is accepted.
+
 ## Why B2.3 remains open
 
 The four source distinctions in the original audit still erase to identical

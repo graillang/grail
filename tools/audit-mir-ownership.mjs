@@ -52,6 +52,7 @@
 // then passes only slot, has-value and loc 0 to mir_bridge::emit_ret_slot.
 
 import assert from "node:assert/strict";
+import { checkLinear } from "./audit-mir-linear.mjs";
 import { checkTransfers } from "./audit-mir-transfers.mjs";
 import { checkOrigins } from "./audit-mir-origins.mjs";
 import { spawnSync } from "node:child_process";
@@ -190,6 +191,12 @@ function collision(p) {
     assert.match(body, p.op, where);
     assert(left.mir === right.mir && left.direct === right.direct, `${where}: lowering now differs; re-audit`);
     assert(left.mir !== control.mir, `${where}: failed to observe body change`);
+    if (p.id === "obligation") {
+      checkLinear(read(a), left.mir);
+      checkLinear(read(b), right.mir);
+      checkLinear(read(valid), control.mir);
+      assert.throws(() => checkLinear(read(b), control.mir), /forward.*unconsumed Ticket at v/);
+    }
     if (p.id === "transfer") {
       checkTransfers(read(a), left.mir);
       checkTransfers(read(b), right.mir);
@@ -290,6 +297,16 @@ fn as_shape(s: &Square) -> &dyn Shape { return s; }`);
   }
   console.log("Comparing mir-native and mir-llvm; identical findings required:");
   for (const p of pairs) collision(p);
+  const records = join(root, "tests/mir/linear-obligations.grl");
+  for (const backend of backends) {
+    const { mir, native } = compile("records", backend, records);
+    assert.deepEqual(native, []);
+    assert.deepEqual(checkLinear(read(records), mir), { exits: 8, moves: 6 });
+    const stale = mir.replace("[bb2: %26]", "[bb2: %1]");
+    assert.notEqual(stale, mir);
+    assert.throws(() => checkLinear(read(records), stale), /join bb3: unavailable Ticket at v/);
+  }
+  console.log("LINEAR Ticket: 8 exit paths, 6 moves; discarded input and stale address rejected on both MIR paths");
   const tickets = join(root, "tests/mir/ticket-transfers.grl");
   const contract = read(tickets);
   for (const backend of backends) {

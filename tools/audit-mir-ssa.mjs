@@ -3,7 +3,7 @@
 // dominators, PHI annotations or SSA allocation order.
 import assert from 'node:assert/strict';
 
-export function graph(symbol, lines) {
+export function blocksOf(symbol, lines) {
   const blocks = new Map();
   let bb;
   for (const line of lines) {
@@ -12,7 +12,7 @@ export function graph(symbol, lines) {
       assert.ok(id && !blocks.has(id), `${symbol}: unexpected ${line}`);
       bb = { id, prev: new Map(), code: [] };
       blocks.set(id, bb);
-    } else if (line.startsWith('  %')) bb.code.push(line);
+    } else if (/^  (?:%|memcpy |store )/.test(line)) bb.code.push(line);
     else {
       const term = /^  (?:ret (%\d+)|br (bb\d+)|condbr (%\d+), (bb\d+), (bb\d+))$/.exec(line);
       assert.ok(term, `${symbol} ${bb.id}: unexpected ${line}`);
@@ -33,6 +33,11 @@ export function graph(symbol, lines) {
   const reachable = new Set([entry]);
   for (const b of reachable) for (const id of b.next) reachable.add(blocks.get(id));
   assert.equal(reachable.size, blocks.size, `${symbol}: unreachable blocks`);
+  return { entry, blocks, reachable };
+}
+
+export function graph(symbol, lines) {
+  const { entry, blocks, reachable } = blocksOf(symbol, lines);
   const values = new Map();
   for (const b of reachable) {
     b.defs = b.code.map((line, index) => {
