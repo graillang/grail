@@ -12,6 +12,7 @@
 //   bun tools/test-composition.mjs [--jobs N] [--table PREFIX] [--write-baseline PATH] [--strict]
 
 import { createHash } from 'node:crypto';
+import { checkShadow } from '../tests/mir/shadow.mjs';
 import { checkSites } from '../tests/mir/check-sites.mjs';
 import { validBatch } from './fuzz-differential.mjs';
 import { spawn } from 'node:child_process';
@@ -49,6 +50,7 @@ function cell(table, name, source, spec) {
     warmDigest: spec.warmDigest ?? null,
     cShim: spec.cShim ?? null,
     checkSites: spec.checkSites ?? false,
+    checkShadow: spec.checkShadow ?? false,
     checkChannel: spec.checkChannel ?? false,
     mirBodies: spec.mirBodies ?? null,
     runArgs: spec.runArgs ?? [],
@@ -890,6 +892,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['ffi_records', 'mir/ffi-args/records', ['two', 'field', 'update', 'paired', 'unsigned', 'spill', 'main'], ''],
       ['ffi_args', 'mir/ffi-args/args', ['open', 'write', 'call7', 'nonnull', 'signed_value', 'main'], ''],
       ['drop_live', 'mir/drop-live', ['padded', 'extra', 'main'], 'tail 17 251\nfull 29\ntail 31 251'],
+      ['shadow', 'mir/shadow', ['repeated', 'branch', 'changed', 'stale', 'main'], ''],
       ['chan_slots', 'mir/chan-slot-read', [], 'drop 1\ndone\ndrop 2'],
       ['unit', 'mir/unit-call', ['tick', 'work', 'main'], ''],
       ['sites', 'mir/check-sites', ['unsigned', 'signed', 'updates', 'main'], ''],
@@ -906,6 +909,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
         runArgs,
         checkSites: name === 'sites',
+        checkShadow: name === 'shadow',
         checkChannel: name === 'chan_slots',
         cShim: name.startsWith('ffi_') ? join(root, 'tests', path, '..', 'shim.c') : null,
         trapArgs: name === 'arithmetic' ? [['x', 'arithmetic overflow'], ['xxxx', 'division by zero']]
@@ -1019,8 +1023,11 @@ async function runCellBody(compiler, workRoot, c, dir) {
         }
       }
     }
-    if (c.checkSites) {
-      try { checkSites(c.source, srcPath, dump); } catch (e) {
+    if (c.checkSites || c.checkShadow) {
+      try {
+        if (c.checkSites) checkSites(c.source, srcPath, dump);
+        if (c.checkShadow) checkShadow(c.source, srcPath, dump, readFileSync(path + '.shadow', 'utf8'));
+      } catch (e) {
         return { ...c, status: 'FAIL_COMPILE', detail: e.message.slice(0, 180) };
       }
     }

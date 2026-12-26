@@ -1,0 +1,273 @@
+module main;
+use mir;
+use mir_proof;
+use host;
+
+fn expect(ok: bool, what: &[u8]) {
+    if !ok { host::print(what); panic("mir_proof fixture failed"); }
+}
+
+fn claim(f: &mir::MirFunc, id: u64, rule: u64, witness: u64) -> mir_proof::Claim {
+    i := &f.insts[id - 1];
+    return mir_proof::Claim { check: id, site: i.imm, op: i.op, subop: i.c,
+        a: i.a, b: i.b, ty: i.ty, rule: rule, witness: witness };
+}
+
+fn accepts(f: &mir::MirFunc, tt: &mir::MirTypeTable, id: u64, rule: u64, w: u64) -> bool {
+    return mir_proof::accepts(&f, &tt, claim(&f, id, rule, w));
+}
+
+fn constants(f: &mut mir::MirFunc, tt: &mir::MirTypeTable) {
+    t := tt.t_u64;
+    bb := mir::add_block(&mut f, "entry");
+    z := mir::emit_const_int(&mut f, bb, t, 0, 0);
+    o := mir::emit_const_int(&mut f, bb, t, 1, 0);
+    max := mir::emit_const_int(&mut f, bb, t, u64::MAX, 0);
+    safe := mir::emit_zero_check(&mut f, &tt, bb, o, 1, 1);
+    zero := mir::emit_zero_check(&mut f, &tt, bb, z, 2, 2);
+    good := mir::emit_bounds_check(&mut f, &tt, bb, o, max, 3, 3);
+    bad := mir::emit_bounds_check(&mut f, &tt, bb, max, max, 4, 4);
+    mir::term_ret(&mut f, bb, 0, 0);
+    expect(accepts(&f, &tt, safe, 1, 0), "nonzero");
+    expect(!accepts(&f, &tt, zero, 1, 0), "zero");
+    expect(accepts(&f, &tt, good, 1, 0), "strict");
+    expect(!accepts(&f, &tt, bad, 1, 0), "equal");
+    two := mir::emit_const_int(&mut f, bb, t, 2, 0);
+    add := mir::emit_overflow_check(&mut f, bb, t, mir::OP_ADD, max, z, 5, 5);
+    sub := mir::emit_overflow_check(&mut f, bb, t, mir::OP_SUB, max, max, 6, 6);
+    mul := mir::emit_overflow_check(&mut f, bb, t, mir::OP_MUL, max, z, 7, 7);
+    expect(accepts(&f, &tt, add, 1, 0), "MAX+0");
+    expect(accepts(&f, &tt, sub, 1, 0), "MAX-MAX");
+    expect(accepts(&f, &tt, mul, 1, 0), "MAX*0");
+    f.insts[mul - 1].b = o;
+    expect(accepts(&f, &tt, mul, 1, 0), "MAX*1");
+    f.insts[mul - 1].b = two;
+    f.insts[add - 1].b = o;
+    f.insts[sub - 1].a = z;
+    expect(!accepts(&f, &tt, add, 1, 0), "MAX+1");
+    expect(!accepts(&f, &tt, sub, 1, 0), "0-MAX");
+    expect(!accepts(&f, &tt, mul, 1, 0), "MAX*2");
+
+    valid := claim(&f, good, 1, 0);
+    mut forged := valid;
+    forged.check = 0;
+    expect(!mir_proof::accepts(&f, &tt, forged), "zero id");
+    forged.check = u64::MAX;
+    expect(!mir_proof::accepts(&f, &tt, forged), "bad id");
+    forged = valid; forged.a = z;
+    expect(!mir_proof::accepts(&f, &tt, forged), "different index");
+    forged = valid; forged.b = two;
+    expect(!mir_proof::accepts(&f, &tt, forged), "different length");
+    forged = valid; forged.op = mir::OP_ZERO_CHECK;
+    expect(!mir_proof::accepts(&f, &tt, forged), "different operation");
+    forged = valid; forged.subop = mir::OP_ADD;
+    expect(!mir_proof::accepts(&f, &tt, forged), "different suboperation");
+    forged = valid; forged.ty = t;
+    expect(!mir_proof::accepts(&f, &tt, forged), "different result");
+    forged = valid; forged.site = 4;
+    expect(!mir_proof::accepts(&f, &tt, forged), "different site");
+    expect(!accepts(&f, &tt, good, 9, 0), "unknown rule");
+    expect(!accepts(&f, &tt, good, 1, o), "spurious witness");
+    f.insts[good - 1].loc_id = 4;
+    expect(!accepts(&f, &tt, good, 1, 0), "site mismatch");
+    f.insts[good - 1].loc_id = 0;
+    f.insts[good - 1].imm = 0;
+    expect(!accepts(&f, &tt, good, 1, 0), "missing site");
+    f.insts[safe - 1].ty = t;
+    expect(!accepts(&f, &tt, safe, 1, 0), "nonvoid zero check");
+    f.insts[safe - 1].ty = tt.t_void;
+    f.insts[o - 1].ty = tt.t_u32;
+    expect(!accepts(&f, &tt, safe, 1, 0), "narrow operand");
+    f.insts[o - 1].ty = tt.t_i64;
+    expect(!accepts(&f, &tt, safe, 1, 0), "signed operand");
+    f.insts[o - 1].ty = t;
+    f.insts[safe - 1].a = u64::MAX;
+    expect(!accepts(&f, &tt, safe, 1, 0), "invalid operand");
+}
+
+fn repeat(f: &mut mir::MirFunc, tt: &mir::MirTypeTable) {
+    bb := mir::add_block(&mut f, "entry");
+    p := mir::emit_param(&mut f, bb, 0, 0);
+    x := mir::emit_load(&mut f, &tt, bb, tt.t_u64, p, 0);
+    len := mir::emit_const_int(&mut f, bb, tt.t_u64, 10, 0);
+    z := mir::emit_zero_check(&mut f, &tt, bb, x, 1, 1);
+    a := mir::emit_bounds_check(&mut f, &tt, bb, x, len, 2, 2);
+    _ := mir::emit_store(&mut f, &tt, bb, p, len, 0);
+    y := mir::emit_load(&mut f, &tt, bb, tt.t_u64, p, 0);
+    z2 := mir::emit_zero_check(&mut f, &tt, bb, x, 3, 3);
+    b := mir::emit_bounds_check(&mut f, &tt, bb, x, len, 4, 4);
+    mir::term_ret(&mut f, bb, 0, 0);
+    expect(accepts(&f, &tt, z2, 2, z), "same value after write");
+    expect(accepts(&f, &tt, b, 2, a), "same bounds");
+    expect(!accepts(&f, &tt, b, 2, z), "different check");
+    expect(!accepts(&f, &tt, b, 2, b), "self");
+    expect(!accepts(&f, &tt, a, 2, b), "later");
+    f.insts[b - 1].a = y;
+    expect(!accepts(&f, &tt, b, 2, a), "stale load");
+    f.insts[b - 1].a = x;
+    f.insts[a - 1].dead = true;
+    expect(!accepts(&f, &tt, b, 2, a), "dead witness");
+    f.insts[a - 1].dead = false;
+    f.blocks[bb].insts[a - 1] = b;
+    f.blocks[bb].insts[b - 1] = a;
+    expect(!accepts(&f, &tt, b, 2, a), "order changed");
+    expect(accepts(&f, &tt, a, 2, b), "slot order not allocation order");
+}
+
+fn branches(f: &mut mir::MirFunc, tt: &mir::MirTypeTable) {
+    entry := mir::add_block(&mut f, "entry");
+    body := mir::add_block(&mut f, "body");
+    exit := mir::add_block(&mut f, "exit");
+    x := mir::emit_param(&mut f, entry, 0, 0);
+    y := mir::emit_param(&mut f, entry, 1, 0);
+    zero := mir::emit_const_int(&mut f, entry, tt.t_u64, 0, 0);
+    one := mir::emit_const_int(&mut f, entry, tt.t_u64, 1, 0);
+    cmp := mir::emit(&mut f, entry, mir::OP_ICMP, tt.t_bool, x, y, 0, mir::CC_LT, 0, 0);
+    other := mir::emit(&mut f, entry, mir::OP_ICMP, tt.t_bool, x, y, 0, mir::CC_LT, 0, 0);
+    mir::term_condbr(&mut f, entry, cmp, body, exit, 0, 0);
+    check := mir::emit_bounds_check(&mut f, &tt, body, x, y, 1, 1);
+    sub := mir::emit_overflow_check(&mut f, body, tt.t_u64, mir::OP_SUB, y, x, 2, 2);
+    inc := mir::emit_overflow_check(&mut f, body, tt.t_u64, mir::OP_ADD, x, one, 3, 3);
+    nz := mir::emit_zero_check(&mut f, &tt, body, x, 4, 4);
+    mir::term_ret(&mut f, body, 0, 0);
+    mir::term_ret(&mut f, exit, 0, 0);
+    // Deliberately bogus metadata. The checker must neither consult nor repair it.
+    f.blocks[body].preds.push(u64::MAX);
+    f.blocks[body].idom = exit;
+    f.rpo.push(u64::MAX);
+    expect(accepts(&f, &tt, check, 3, cmp), "true lt");
+    expect(accepts(&f, &tt, sub, 3, cmp), "strict implies non-strict");
+    expect(accepts(&f, &tt, inc, 3, cmp), "increment");
+    expect(!accepts(&f, &tt, nz, 3, cmp), "lt does not imply nonzero");
+    expect(!accepts(&f, &tt, check, 3, other), "not the branch condition");
+    expect(!accepts(&f, &tt, check, 3, u64::MAX), "invalid comparison id");
+    expect(!accepts(&f, &tt, check, 3, 0), "absent comparison");
+    expect((f.rpo[0] == u64::MAX) && (f.blocks[body].idom == exit) && !f.insts[check - 1].dead, "shadow only");
+    f.insts[inc - 1].b = zero;
+    expect(!accepts(&f, &tt, inc, 3, cmp), "increment must be one");
+    f.insts[inc - 1].b = one;
+    f.insts[cmp - 1].imm = mir::CC_LE;
+    expect(accepts(&f, &tt, sub, 3, cmp), "unsigned subtract");
+    expect(!accepts(&f, &tt, inc, 3, cmp), "weak bound overflows");
+    expect(!accepts(&f, &tt, check, 3, cmp), "weak bound");
+    mir::term_condbr(&mut f, entry, cmp, exit, body, 0, 0);
+    expect(!accepts(&f, &tt, sub, 3, cmp), "opposite direction");
+    f.insts[cmp - 1].imm = mir::CC_GE;
+    expect(accepts(&f, &tt, check, 3, cmp), "false ge");
+    f.insts[cmp - 1].imm = mir::CC_EQ;
+    f.insts[cmp - 1].b = zero;
+    expect(accepts(&f, &tt, nz, 3, cmp), "false eq zero");
+    f.insts[cmp - 1].imm = mir::CC_NE;
+    expect(!accepts(&f, &tt, nz, 3, cmp), "false ne");
+    mir::term_condbr(&mut f, entry, cmp, body, exit, 0, 0);
+    expect(accepts(&f, &tt, nz, 3, cmp), "true ne zero");
+    f.insts[cmp - 1].b = one;
+    expect(!accepts(&f, &tt, nz, 3, cmp), "ne one");
+    f.insts[cmp - 1].b = y;
+    f.insts[cmp - 1].imm = mir::CC_LT;
+    f.insts[cmp - 1].dead = true;
+    expect(!accepts(&f, &tt, check, 3, cmp), "dead compare");
+    f.insts[cmp - 1].dead = false;
+    f.insts[cmp - 1].flags = mir::FLAG_NSW;
+    expect(!accepts(&f, &tt, check, 3, cmp), "unexpected flags");
+    f.insts[cmp - 1].flags = 0;
+    f.insts[y - 1].ty = tt.t_i64;
+    expect(!accepts(&f, &tt, inc, 3, cmp), "signed comparator bound");
+    f.insts[y - 1].ty = tt.t_u64;
+    f.insts[check - 1].dead = true;
+    expect(!accepts(&f, &tt, check, 3, cmp), "dead check");
+    f.insts[check - 1].dead = false;
+
+    mir::term_condbr(&mut f, entry, cmp, body, body, 0, 0);
+    expect(!accepts(&f, &tt, check, 3, cmp), "both arms");
+    mir::term_condbr(&mut f, entry, cmp, body, exit, 0, 0);
+    mir::term_br(&mut f, exit, body, 0);
+    expect(!accepts(&f, &tt, check, 3, cmp), "extra edge");
+    end := mir::add_block(&mut f, "end");
+    mir::term_ret(&mut f, end, 0, 0);
+    mir::term_switch(&mut f, exit, x, end, &[]u64[1], &[]u64[body], 0);
+    expect(!accepts(&f, &tt, check, 3, cmp), "switch case bypass");
+    mir::term_switch(&mut f, exit, x, body, &[]u64[1], &[]u64[end], 0);
+    expect(!accepts(&f, &tt, check, 3, cmp), "switch default bypass");
+    mir::term_br(&mut f, exit, end, 0);
+    expect(accepts(&f, &tt, check, 3, cmp), "repaired graph");
+    mir::term_br(&mut f, end, exit, 0);
+    expect(!accepts(&f, &tt, check, 3, cmp), "cycle away from check");
+    mir::term_br(&mut f, end, u64::MAX, 0);
+    expect(!accepts(&f, &tt, check, 3, cmp), "bad target");
+    mir::term_br(&mut f, end, entry, 0);
+    expect(!accepts(&f, &tt, check, 3, cmp), "entry backedge");
+    mir::term_ret(&mut f, end, 0, 0);
+    mir::term_br(&mut f, body, body, 0);
+    expect(!accepts(&f, &tt, check, 3, cmp), "self backedge");
+}
+
+fn promoted(f: &mut mir::MirFunc, tt: &mir::MirTypeTable, ptr: u64) -> mir_proof::Claim {
+    bb := mir::add_block(&mut f, "entry");
+    slot := mir::add_local(&mut f, &tt, "v", tt.t_u64, true, 1);
+    p := mir::emit_local_addr(&mut f, bb, ptr, slot, 1);
+    x := mir::emit_const_int(&mut f, bb, tt.t_u64, 42, 1);
+    _ := mir::emit_store(&mut f, &tt, bb, p, x, 1);
+    load := mir::emit_load(&mut f, &tt, bb, tt.t_u64, p, 1);
+    check := mir::emit_zero_check(&mut f, &tt, bb, load, 2, 2);
+    mir::term_ret(&mut f, bb, 0, 0);
+    old := claim(&f, check, 1, 0);
+    expect(!mir_proof::accepts(&f, &tt, old), "no folding a load");
+    expect(mir::mem2reg(&mut f, &tt) == 1, "promote local");
+    expect(!mir_proof::accepts(&f, &tt, old), "reject pre-promotion operand");
+    expect(accepts(&f, &tt, check, 1, 0), "use rewritten SSA operands");
+    return claim(&f, check, 1, 0);
+}
+
+fn budget(f: &mut mir::MirFunc, tt: &mir::MirTypeTable) {
+    bb := mir::add_block(&mut f, "entry");
+    x := mir::emit_const_int(&mut f, bb, tt.t_u64, 42, 1);
+    id := mir::emit_zero_check(&mut f, &tt, bb, x, 2, 2);
+    end := mir::add_block(&mut f, "exit");
+    mir::term_ret(&mut f, end, 0, 0);
+    mut vals := []u64();
+    mut dests := []u64();
+    for i in 2048 { vals.push(i); dests.push(end); }
+    mir::term_switch(&mut f, bb, x, end, &vals, &dests, 0);
+    expect(!accepts(&f, &tt, id, 1, 0), "default also consumes edge budget");
+    _ := f.blocks[bb].switch_bbs.pop();
+    expect(!accepts(&f, &tt, id, 1, 0), "bad switch shape");
+    _ := f.blocks[bb].switch_vals.pop();
+    expect(accepts(&f, &tt, id, 1, 0), "edge limit");
+    for _ in 510 {
+        block := mir::add_block(&mut f, "unused");
+        mir::term_unreachable(&mut f, block, 0);
+    }
+    for _ in 4094 { _ := mir::emit_const_int(&mut f, bb, tt.t_u64, 0, 0); }
+    expect(accepts(&f, &tt, id, 1, 0), "exact limits");
+    _ := mir::add_block(&mut f, "too many");
+    expect(!accepts(&f, &tt, id, 1, 0), "block limit");
+    _ := f.blocks.pop();
+    _ := mir::emit_const_int(&mut f, bb, tt.t_u64, 0, 0);
+    expect(!accepts(&f, &tt, id, 1, 0), "instruction limit");
+}
+
+pub fn main() -> u64 {
+    mut m := mir::new_module("proof", mir::TARGET_LINUX_X64);
+    v := m.types.t_void;
+    a := mir::add_func(&mut m, "constant", v, &[]u64(), &[][]u8(), false);
+    constants(&mut m.funcs[a], &m.types);
+    ptr := mir::ty_ptr(&mut m.types, m.types.t_u64, mir::PTR_MUT);
+    b := mir::add_func(&mut m, "same", v, &[]u64[ptr], &[][]u8(), false);
+    repeat(&mut m.funcs[b], &m.types);
+    u := m.types.t_u64;
+    c := mir::add_func(&mut m, "branch", v, &[]u64[u, u], &[][]u8(), false);
+    branches(&mut m.funcs[c], &m.types);
+    d := mir::add_func(&mut m, "promoted", v, &[]u64(), &[][]u8(), false);
+    promoted_claim := promoted(&mut m.funcs[d], &m.types, ptr);
+    e := mir::add_func(&mut m, "budget", v, &[]u64(), &[][]u8(), false);
+    budget(&mut m.funcs[e], &m.types);
+    expect(mir_proof::accepts(&m.funcs[d], &m.types, promoted_claim), "width baseline");
+    m.types.items[u].bits = 32;
+    expect(!mir_proof::accepts(&m.funcs[d], &m.types, promoted_claim), "wrong table width");
+    m.types.items[u].bits = 64;
+    m.types.items[u].signed = true;
+    expect(!mir_proof::accepts(&m.funcs[d], &m.types, promoted_claim), "wrong signedness");
+    host::print("mir_proof ok\n");
+    return 0;
+}

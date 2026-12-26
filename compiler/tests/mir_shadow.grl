@@ -1,0 +1,59 @@
+module main;
+use mir;
+use mir_shadow;
+
+fn count(hay: &[u8], needle: &[u8]) -> u64 {
+    if hay.len() < needle.len() { return 0; }
+    mut seen := 0;
+    for i in hay.len() - needle.len() + 1 {
+        mut hit := true;
+        for k in needle.len() {
+            if hay[i + k] != needle[k] { hit = false; break; }
+        }
+        if hit { seen += 1; }
+    }
+    return seen;
+}
+
+fn main() {
+    mut m := mir::new_module("shadow", mir::TARGET_LINUX_X64);
+    word := m.types.t_u64;
+    ps := []u64[word, word];
+    pn := [][]u8["x".bytes().to_vec(), "y".bytes().to_vec()];
+    id := mir::add_func(&mut m, "limits", word, &ps, &pn, false);
+    f := &mut m.funcs[id];
+    bb := mir::add_block(&mut f, "entry");
+    x := mir::emit_param(&mut f, bb, 0, 0);
+    y := mir::emit_param(&mut f, bb, 1, 0);
+    one := mir::emit_const_int(&mut f, bb, word, 1, 0);
+    max := mir::emit_const_int(&mut f, bb, word, u64::MAX, 0);
+    two := mir::emit_const_int(&mut f, bb, word, 2, 0);
+    _ := mir::emit_overflow_check(&mut f, bb, word, mir::OP_ADD, max, one, 1, 1);
+    _ := mir::emit_overflow_check(&mut f, bb, word, mir::OP_MUL, two, max, 2, 2);
+    _ := mir::emit_overflow_check(&mut f, bb, word, mir::OP_SUB, one, two, 3, 3);
+    _ := mir::emit_bounds_check(&mut f, &m.types, bb, two, two, 4, 4);
+    first := mir::emit_bounds_check(&mut f, &m.types, bb, x, y, 5, 5);
+    _ := mir::emit_bounds_check(&mut f, &m.types, bb, x, y, 6, 6);
+    _ := mir::emit_bounds_check(&mut f, &m.types, bb, y, x, 7, 7);
+    _ := mir::emit_overflow_check(&mut f, bb, word, mir::OP_ADD, one, two, 8, 8);
+    _ := mir::emit_overflow_check(&mut f, bb, word, mir::OP_MUL, max, one, 9, 9);
+    _ := mir::emit_overflow_check(&mut f, bb, word, mir::OP_SUB, max, two, 10, 10);
+    for i in 65 { _ := mir::emit_zero_check(&mut f, &m.types, bb, one, i + 11, i + 11); }
+    mir::term_ret(&mut f, bb, x, 0);
+    assert(mir::verify_promoted(&mut f, &m.types).len() == 0);
+    mut out := []u8();
+    mir_shadow::inspect(&f, &m.types, &mut out);
+    assert(count(out, " checked\n") == 6);
+    assert(count(out, " proved\n") == 64);
+    assert(count(out, " skipped\n") == 5);
+    assert(count(out, " rejected\n") == 0);
+    assert(!f.insts[first - 1].dead);
+    // Promotion leaves tombstones. Only the pre-DCE verifier may see one;
+    // neither verifier may accept a live use of a dead value.
+    f.insts[first - 1].dead = true;
+    assert(mir::verify_promoted(&mut f, &m.types).len() == 0);
+    assert(mir::verify_func(&mut f, &m.types).len() != 0);
+    f.insts[one - 1].dead = true;
+    assert(mir::verify_promoted(&mut f, &m.types).len() != 0);
+    println("shadow limits ok");
+}

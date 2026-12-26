@@ -1,5 +1,6 @@
 module mir_bridge;
 use mir;
+use mir_shadow;
 
 // Frontend -> Typed SSA MIR Bridge (`compiler/native.grl` -> `compiler/mir.grl`).
 //
@@ -30,6 +31,7 @@ pub struct MirBridge {
     // asm away: nothing they emit may enter the enclosing function's MIR). Nesting depth.
     pub suspend_depth: u64,
     pub dump_mir: bool,
+    pub shadow: []u8,
     pub mod_mir: mir::MirModule,
     pub stack: []FnState,
     // Memoizes native TypeId -> (MirTypeId + 1), 0 = unmapped
@@ -60,6 +62,7 @@ pub fn new_bridge(name: &[u8], target: u64, active: bool, dump_mir: bool, has_de
         active: active,
         suspend_depth: 0,
         dump_mir: dump_mir,
+        shadow: []u8(),
         mod_mir: m,
         stack: []FnState(),
         ty_map: []u64(),
@@ -209,7 +212,22 @@ pub fn end_func(b: &mut MirBridge, keep: bool) -> bool {
             }
         }
     }
-    _ := mir::optimize_func(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
+    mut rows := []u8();
+    if b.dump_mir {
+        _ := mir::mem2reg(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
+        diag := mir::verify_promoted(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
+        if diag.len() == 0 {
+            mir_shadow::inspect(&b.mod_mir.funcs[fid], &b.mod_mir.types, &mut rows);
+        } else {
+            mir::push_s(&mut rows, "unverified ");
+            mir::push_s(&mut rows, fname);
+            rows.push(32); mir::push_s(&mut rows, diag);
+            rows.push(10);
+        }
+        _ := mir::optimize_ssa(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
+    } else {
+        _ := mir::optimize_func(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
+    }
     verr := mir::verify_func(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
     if verr.len() != 0 {
         if (fid + 1) == b.mod_mir.funcs.len() {
@@ -225,6 +243,8 @@ pub fn end_func(b: &mut MirBridge, keep: bool) -> bool {
         b.skipped_reasons.push(verr);
         return false;
     }
+    // Never claim a proof for a body subsequently rejected by the verifier.
+    if b.dump_mir { mir::push_s(&mut b.shadow, rows); }
     b.lowered_funcs += 1;
     b.lowered_names.push(fname);
     return true;
@@ -2139,4 +2159,21 @@ pub fn emit_call_indirect_to_frame(
     c8 := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, t_u64, 8, loc_id);
     fp1 := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BYTE_PTR, t_p8, fp, c8, 0, 0, 0, loc_id);
     _ := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_STORE, b.mod_mir.types.t_void, fp1, w1, 0, 8, 0, loc_id);
+}
+
+// Keep the stats and the exact causes of skipped native bodies together.
+pub fn stats(b: &MirBridge) -> []u8 {
+    mut st := copy_s("mir-stats: lowered=");
+    mir::push_u64(&mut st, b.lowered_funcs);
+    mir::push_s(&mut st, " skipped=");
+    mir::push_u64(&mut st, b.skipped_funcs);
+    st.push(10);
+    for si in b.skipped_names.len() {
+        mir::push_s(&mut st, "  skip ");
+        mir::push_s(&mut st, b.skipped_names[si]);
+        mir::push_s(&mut st, ": ");
+        mir::push_s(&mut st, b.skipped_reasons[si]);
+        st.push(10);
+    }
+    return st;
 }

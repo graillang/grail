@@ -1,0 +1,138 @@
+module mir_shadow;
+use mir;
+use mir_proof;
+
+// Diagnostic only. Work on pre-SCCP SSA and never request an elision.
+// A claim is local to this exact MirFunc. The checker does not use this
+// module, the optimizer's fact stack or any cache populated by the search.
+const WINDOW: u64 = 32;
+const MAX_ATTEMPTS: u64 = 64;
+
+fn integer(f: &mir::MirFunc, tt: &mir::MirTypeTable, id: u64) -> bool {
+    if (id == 0) || (id > f.insts.len()) { return false; }
+    v := &f.insts[id - 1];
+    return !v.dead && (v.ty == tt.t_u64);
+}
+
+fn constant(f: &mir::MirFunc, v: &mir::MirInst) -> bool {
+    a := &f.insts[v.a - 1];
+    if a.op != mir::OP_CONST_INT { return false; }
+    if v.op == mir::OP_ZERO_CHECK { return a.imm != 0; }
+    b := &f.insts[v.b - 1];
+    if b.op != mir::OP_CONST_INT { return false; }
+    if v.op == mir::OP_BOUNDS_CHECK { return a.imm < b.imm; }
+    max := u64::MAX;
+    if v.c == mir::OP_SUB { return a.imm >= b.imm; }
+    if v.c == mir::OP_ADD { return a.imm <= (max - b.imm); }
+    if v.c == mir::OP_MUL { return (b.imm == 0) || (a.imm <= (max / b.imm)); }
+    return false;
+}
+
+// The search can use cached predecessors; the checker must rediscover them.
+fn guard(f: &mir::MirFunc, tt: &mir::MirTypeTable, v: &mir::MirInst) -> u64 {
+    bb := v.block;
+    if (bb == 0) || (f.blocks[bb].preds.len() != 1) { return 0; }
+    p := &f.blocks[f.blocks[bb].preds[0]];
+    if (p.term_op != mir::TERM_CONDBR) || (p.term_b == p.term_c) { return 0; }
+    id := p.term_a;
+    if (id == 0) || (id > f.insts.len()) { return 0; }
+    cmp := &f.insts[id - 1];
+    if cmp.dead || (cmp.op != mir::OP_ICMP) || (cmp.block != p.id) { return 0; }
+    if !integer(&f, &tt, cmp.a) || !integer(&f, &tt, cmp.b) { return 0; }
+    yes := p.term_b == bb;
+    pred := cmp.imm;
+    if v.op == mir::OP_ZERO_CHECK {
+        if (yes && (pred == mir::CC_NE)) || (!yes && (pred == mir::CC_EQ)) {
+            other := if cmp.a == v.a { cmp.b } else { cmp.a };
+            z := &f.insts[other - 1];
+            if ((cmp.a == v.a) || (cmp.b == v.a)) && (z.op == mir::OP_CONST_INT) && (z.imm == 0) { return id; }
+        }
+        return 0;
+    }
+    lt := (yes && (pred == mir::CC_LT)) || (!yes && (pred == mir::CC_GE));
+    gt := (yes && (pred == mir::CC_GT)) || (!yes && (pred == mir::CC_LE));
+    le := (yes && (pred == mir::CC_LE)) || (!yes && (pred == mir::CC_GT));
+    ge := (yes && (pred == mir::CC_GE)) || (!yes && (pred == mir::CC_LT));
+    if !lt && !gt && !le && !ge { return 0; }
+    small := if lt || le { cmp.a } else { cmp.b };
+    large := if lt || le { cmp.b } else { cmp.a };
+    if v.op == mir::OP_BOUNDS_CHECK {
+        if (lt || gt) && (small == v.a) && (large == v.b) { return id; }
+    } else if v.c == mir::OP_SUB {
+        if (small == v.b) && (large == v.a) { return id; }
+    } else if (v.c == mir::OP_ADD) && (lt || gt) && (small == v.a) {
+        one := &f.insts[v.b - 1];
+        if (one.op == mir::OP_CONST_INT) && (one.imm == 1) { return id; }
+    }
+    return 0;
+}
+
+fn propose(f: &mir::MirFunc, tt: &mir::MirTypeTable, v: &mir::MirInst, pos: u64) -> mir_proof::Claim {
+    mut c := mir_proof::Claim {
+        check: v.id, op: v.op, site: v.imm, subop: v.c, a: v.a, b: v.b, ty: v.ty, rule: 0, witness: 0
+    };
+    if (v.imm == 0) || (v.imm != v.loc_id) || !integer(&f, &tt, v.a) { return c; }
+    if (v.op != mir::OP_ZERO_CHECK) && !integer(&f, &tt, v.b) { return c; }
+    if (v.op == mir::OP_OVERFLOW_CHECK) && (v.ty != tt.t_u64) { return c; }
+    if constant(&f, &v) { c.rule = 1; return c; }
+    if v.op != mir::OP_OVERFLOW_CHECK {
+        mut i := pos;
+        while (i > 0) && ((pos - i) < WINDOW) {
+            i -= 1;
+            w := &f.insts[f.blocks[v.block].insts[i] - 1];
+            if !w.dead && (w.op == v.op) && (w.a == v.a) && (w.b == v.b) && (w.imm != 0) && (w.imm == w.loc_id) {
+                c.rule = 2;
+                c.witness = w.id;
+                return c;
+            }
+        }
+    }
+    w := guard(&f, &tt, &v);
+    if w != 0 { c.witness = w; c.rule = 3; }
+    return c;
+}
+
+// One row per live guard, including those with no candidate. The location
+// table is in the matching .mir file. These IDs precede simplification.
+pub fn inspect(f: &mir::MirFunc, tt: &mir::MirTypeTable, out: &mut []u8) {
+    mut attempts := 0;
+    for bb in f.blocks.len() {
+        block := &f.blocks[bb];
+        if !block.reachable { continue; }
+        for pos in block.insts.len() {
+            v := &f.insts[block.insts[pos] - 1];
+            if v.dead { continue; }
+            if (v.op != mir::OP_ZERO_CHECK) && (v.op != mir::OP_BOUNDS_CHECK) && (v.op != mir::OP_OVERFLOW_CHECK) { continue; }
+            mut rule := 0;
+            mut witness := 0;
+            mut result := 0;
+            if (f.blocks.len() > 512) || (f.insts.len() > 4096) || (attempts == MAX_ATTEMPTS) {
+                result = 3;
+            } else {
+                c := propose(&f, &tt, &v, pos);
+                rule = c.rule;
+                witness = c.witness;
+                if rule != 0 {
+                    attempts += 1;
+                    result = if mir_proof::accepts(&f, &tt, c) { 1 } else { 2 };
+                }
+            }
+            mir::push_s(&mut out, "check ");
+            mir::push_s(&mut out, f.name);
+            number(&mut out, v.id); number(&mut out, v.imm); number(&mut out, v.loc_id);
+            number(&mut out, v.op); number(&mut out, v.c); number(&mut out, v.ty);
+            number(&mut out, v.a); number(&mut out, v.b);
+            number(&mut out, rule); number(&mut out, witness);
+            if result == 1 { mir::push_s(&mut out, " proved"); }
+            else if result == 2 { mir::push_s(&mut out, " rejected"); }
+            else if result == 3 { mir::push_s(&mut out, " skipped"); }
+            else { mir::push_s(&mut out, " checked"); }
+            out.push(10);
+        }
+    }
+}
+
+fn number(out: &mut []u8, n: u64) {
+    out.push(32);
+    mir::push_u64(&mut out, n);
+}

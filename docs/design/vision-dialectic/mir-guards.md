@@ -338,3 +338,82 @@ guard the alignment. Both channel specializations of `recv_with` and
 `Drop` must lower. Test the narrow negative value, an empty receive, and
 exact output `drop 1`, `done`, `drop 2` (received and queued records).
 Native-only drop helpers are still reported, including in strict mode.
+
+## First shadow pass on typed MIR
+
+`--dump-mir` writes an additional `<output>.mir.shadow` beside the MIR.
+This is a diagnostic, **not an input to optimization**. The bridge reads
+promoted SSA before constant folding or `validate_checks`. Discard its rows
+if final verification fails; an early verification error on a retained
+function instead produces `unverified SYMBOL REASON`. An empty file is
+not evidence of completeness. The front end can already have removed
+operations, and some kinds of checks never appear as MIR guards.
+
+Each `check SYMBOL ID SITE LOC OP SUBOP TY A B RULE WITNESS RESULT` row
+describes a live bounds, zero or overflow check in a reachable block.
+Numbers are decimal; IDs and operand IDs refer to **pre-SCCP** instructions,
+not the final `.mir`. `SITE` and `LOC` identify the `.mir` location row.
+`checked` means no claim, `skipped` means outside the search budget,
+`rejected` means a claim failed verification, `proved` means the independent
+checker accepted the claim. Even `proved` does not request removal. The
+existing passes may independently remove or retain any of these checks.
+
+The solver looks back at most 32 slots and proposes at most 64 claims per
+function. The checker reads the actual operands, types and locations and
+reconstructs the edges from the terminators, not the solver's predecessor
+cache. It accepts only unsigned 64-bit operands and acyclic CFGs. Rule 1
+checks literal operands; rule 2 cites a preceding identical zero/bounds
+guard in the block; rule 3 cites an integer comparison on the sole incoming
+edge. An extra edge, missing guard, different SSA load or wrong width is
+not evidence. Maximum 4,096 definitions, 4,096 block slots, 512 blocks
+and 2,048 raw edges per claim. A promoted slot can leave a dead instruction
+in its block list until DCE; a live use of it remains invalid. The final
+verifier still rejects even a listed tombstone.
+
+```sh
+export GRAIL_HOME="$PWD" GRAIL_JOBS=2 SDL_AUDIODRIVER=dummy
+G=$(bun tools/native.mjs build)
+for mode in '' --release; do
+  for name in mir_proof mir_shadow mir_core; do
+    "$G" build --no-cache --module-root "$PWD/compiler" $mode \
+      "$PWD/compiler/tests/$name.grl" -o ".work/test-$name"
+    ".work/test-$name"
+  done
+done
+bun tests/mir/shadow.mjs "$G"
+GRAIL_COMPILER="$G" bun tools/test-composition.mjs --strict --table t16
+```
+
+All three direct suites passed in dev and release. The checker tests 80
+assertions, including forged site and value IDs, changed predicates,
+stale loads, a switch predecessor and a backedge. The shadow limit test
+requires 64 accepted claims then five skipped. The linked test checks
+six pre-SCCP guard sites, only the identical repeated divisor proved,
+and ten corruptions rejected on each of four compiler paths. The two new
+t16 cells failed with missing reports on `16826f654` (54/56) and passed
+on the shadow compiler (56/56; full strict 2,246/2,246).
+
+### Shadow replay
+
+Binary `b41c305a05a44b8b218846d3907d25930222b9d368b01c85a3d6dc06e0e86a9d`.
+Compare against `16826f654` using the [entry inputs](mir-coverage.md#channel-replay-at-16826f654):
+same raw argv except compiler and output paths, same cwd, same runtime and
+standard library. Keep the actual build arguments; a stale command using
+an older runtime omitted `rt_mir_ffi_enter` and `rt_mir_ffi_leave`. Changing
+the working directory also changes embedded `required by` paths. With
+those inputs held fixed the combined assembly, `.mir`, `.mir.s` and
+`.mir.ll` files were byte identical for each row.
+
+| Target | Guard rows | Checked | Proved | Rejected | Skipped |
+|---|---:|---:|---:|---:|---:|
+| Borg daemon | 2,602 | 1,880 | 0 | 10 | 712 |
+| Mothership native | 16,701 | 7,775 | 10 | 37 | 8,879 |
+| Abundance main unit **only** | 592 | 139 | 0 | 1 | 452 |
+
+No unverified retained body. All ten accepted proposals were constants.
+These are counts of explicit **MIR instructions**, not source obligations,
+not release check counts, and not measurements of improvement over LLVM.
+In particular this does not prove the exit gate. Scratch builds (Mothership,
+Borg, Abundance) passed in 61.3, 111.2, 377.0 seconds; `check` passed in
+0.5, 8.3, 7.2 seconds. Gates 2–3 still pass (57/57, 6/6); prover attacks
+107/107, forged facts 89/89, valid controls 2/2. Ownership audit still blocked.

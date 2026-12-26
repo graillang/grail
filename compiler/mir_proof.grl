@@ -1,0 +1,182 @@
+module mir_proof;
+use mir;
+
+// Shadow checker for structurally valid, post-mem2reg, pre-SCCP SSA. Only the
+// instruction stream and terminators are evidence. No solver or CFG caches.
+$copy pub struct Claim {
+    pub check: u64,
+    pub site: u64,
+    pub op: u64,
+    pub subop: u64,
+    pub a: u64,
+    pub b: u64,
+    pub ty: u64,
+    pub rule: u64,
+    pub witness: u64
+}
+
+const MAX_INSTS: u64 = 4096;
+const MAX_BLOCKS: u64 = 512;
+const MAX_EDGES: u64 = 2048;
+
+fn target(b: &mir::MirBlock, i: u64) -> u64 {
+    if b.term_op == mir::TERM_BR { return b.term_a; }
+    if i == 0 { return b.term_b; } // true or switch default
+    if b.term_op == mir::TERM_CONDBR { return b.term_c; }
+    return b.switch_bbs[i - 1];
+}
+
+// Count *edges*, not distinct predecessors, including from unreachable blocks.
+// A non-recursive topological walk rejects cycles and establishes reachability.
+// Positions use the block list, not SSA allocation order (mem2reg prepends IDs).
+fn inspect(f: &mir::MirFunc, dst: u64, guard: u64, pos: &mut []u64) -> bool {
+    n := f.blocks.len();
+    mut degree := []u64[0; n];
+    mut arity := []u64[0; n];
+    mut slots := MAX_INSTS;
+    mut edges := MAX_EDGES;
+    for bb in n {
+        block := &f.blocks[bb];
+        if (block.id != bb) || (block.insts.len() > slots) { return false; }
+        slots -= block.insts.len();
+        for k in block.insts.len() {
+            v := block.insts[k];
+            if (v == 0) || (v >= pos.len()) || (pos[v] != 0) { return false; }
+            inst := &f.insts[v - 1];
+            if (inst.id != v) || (inst.block != bb) { return false; }
+            pos[v] = k + 1;
+        }
+        op := block.term_op;
+        if op == mir::TERM_BR {
+            arity[bb] = 1;
+        } else if op == mir::TERM_CONDBR {
+            if block.term_b == block.term_c { return false; }
+            arity[bb] = 2;
+        } else if op == mir::TERM_SWITCH {
+            cases := block.switch_bbs.len();
+            if (cases != block.switch_vals.len()) || (cases >= edges) { return false; }
+            arity[bb] = cases + 1;
+        } else if (op != mir::TERM_RET) && (op != mir::TERM_UNREACHABLE) {
+            return false;
+        }
+        if arity[bb] > edges { return false; }
+        edges -= arity[bb];
+        for i in arity[bb] {
+            to := target(block, i);
+            if (to == 0) || (to >= n) { return false; }
+            degree[to] += 1;
+            if (guard != 0) && (to == dst) {
+                if (op != mir::TERM_CONDBR) || (block.term_a != guard)
+                    || (f.insts[guard - 1].block != bb) { return false; }
+            }
+        }
+    }
+    if (guard != 0) && (degree[dst] != 1) { return false; }
+    mut ready := []u64();
+    mut reached := []u64[0; n];
+    reached[0] = 1;
+    for bb in n {
+        if degree[bb] == 0 { ready.push(bb); }
+    }
+    mut next := 0;
+    while next < ready.len() {
+        bb := ready[next];
+        next += 1;
+        for i in arity[bb] {
+            to := target(&f.blocks[bb], i);
+            reached[to] = reached[to] | reached[bb];
+            degree[to] -= 1;
+            if degree[to] == 0 { ready.push(to); }
+        }
+    }
+    return (next == n) && (reached[dst] != 0);
+}
+
+fn word(f: &mir::MirFunc, tt: &mir::MirTypeTable, pos: &[u64], v: u64, use_id: u64) -> bool {
+    if (v == 0) || (v >= pos.len()) || (pos[v] == 0) { return false; }
+    x := &f.insts[v - 1];
+    if x.dead || (x.ty != tt.t_u64) || (x.flags != 0)
+        || (x.op == mir::OP_CONST_UNDEF) || (x.op == mir::OP_NOP) { return false; }
+    if (x.block == f.insts[use_id - 1].block) && (pos[v] >= pos[use_id]) { return false; }
+    if x.op == mir::OP_PARAM {
+        return (x.imm < f.param_tys.len()) && (f.param_tys[x.imm] == tt.t_u64);
+    }
+    if x.op == mir::OP_CONST_INT {
+        return (x.a == 0) && (x.b == 0) && (x.c == 0);
+    }
+    return true; // opaque SSA value: never equate distinct loads, even from the same address
+}
+
+fn constant(f: &mir::MirFunc, c: Claim) -> bool {
+    lhs := &f.insts[c.a - 1];
+    if (c.witness != 0) || (lhs.op != mir::OP_CONST_INT) { return false; }
+    x := lhs.imm;
+    if c.op == mir::OP_ZERO_CHECK { return x != 0; }
+    rhs := &f.insts[c.b - 1];
+    if rhs.op != mir::OP_CONST_INT { return false; }
+    y := rhs.imm;
+    if c.op == mir::OP_BOUNDS_CHECK { return x < y; }
+    if c.subop == mir::OP_ADD { return x <= u64::MAX - y; }
+    if c.subop == mir::OP_SUB { return y <= x; }
+    return (c.subop == mir::OP_MUL) && ((y == 0) || (x <= u64::MAX / y));
+}
+
+fn branch(f: &mir::MirFunc, c: Claim, cmp: &mir::MirInst, taken: bool) -> bool {
+    x := cmp.a;
+    y := cmp.b;
+    cc := cmp.imm;
+    if c.op == mir::OP_ZERO_CHECK {
+        if cc != (if taken { mir::CC_NE } else { mir::CC_EQ }) { return false; }
+        if (x != c.a) && (y != c.a) { return false; }
+        other := if x == c.a { y } else { x };
+        z := &f.insts[other - 1];
+        return (z.op == mir::OP_CONST_INT) && (z.imm == 0);
+    }
+    // Normalize the actual edge to lo < hi or lo <= hi. Reject unknown predicates.
+    if (cc < mir::CC_LT) || (cc > mir::CC_GE) { return false; }
+    forward := ((cc == mir::CC_LT) || (cc == mir::CC_LE)) == taken;
+    strict := ((cc == mir::CC_LT) || (cc == mir::CC_GT)) == taken;
+    lo := if forward { x } else { y };
+    hi := if forward { y } else { x };
+    if c.op == mir::OP_BOUNDS_CHECK { return strict && (lo == c.a) && (hi == c.b); }
+    if c.subop == mir::OP_SUB { return (lo == c.b) && (hi == c.a); }
+    one := &f.insts[c.b - 1];
+    return (c.subop == mir::OP_ADD) && strict && (lo == c.a) && (one.op == mir::OP_CONST_INT) && (one.imm == 1);
+}
+
+pub fn accepts(f: &mir::MirFunc, tt: &mir::MirTypeTable, claim: Claim) -> bool {
+    n := f.insts.len();
+    if f.is_extern || (n > MAX_INSTS) || (f.blocks.len() > MAX_BLOCKS) { return false; }
+    if (claim.check == 0) || (claim.check > n) || (claim.witness > n) { return false; }
+    if (tt.t_void >= tt.items.len()) || (tt.t_u64 >= tt.items.len()) || (tt.t_bool >= tt.items.len()) { return false; }
+    t := &tt.items[tt.t_u64];
+    if (t.kind != mir::MT_INT) || t.signed || (t.bits != 64) || (t.size != 8)
+        || (tt.items[tt.t_void].kind != mir::MT_VOID) || (tt.items[tt.t_void].size != 0)
+        || (tt.items[tt.t_bool].kind != mir::MT_BOOL) || (tt.items[tt.t_bool].bits != 1) { return false; }
+    i := &f.insts[claim.check - 1];
+    if i.dead || (i.block >= f.blocks.len()) || (i.flags != 0) || (claim.site == 0)
+        || (claim.site != i.loc_id) || (claim.site != i.imm) || (claim.op != i.op)
+        || (claim.ty != i.ty) || (claim.subop != i.c) || (claim.a != i.a) || (claim.b != i.b) { return false; }
+    if (i.op == mir::OP_ZERO_CHECK) || (i.op == mir::OP_BOUNDS_CHECK) {
+        if (i.ty != tt.t_void) || (i.c != 0) || ((i.op == mir::OP_ZERO_CHECK) != (i.b == 0)) { return false; }
+    } else if (i.op != mir::OP_OVERFLOW_CHECK) || (i.ty != tt.t_u64) || (i.b == 0)
+        || ((i.c != mir::OP_ADD) && (i.c != mir::OP_SUB) && (i.c != mir::OP_MUL)) { return false; }
+    guard := if claim.rule == 3 { claim.witness } else { 0 };
+    mut pos := []u64[0; n + 1];
+    if !inspect(&f, i.block, guard, &mut pos) || (pos[claim.check] == 0) { return false; }
+    if !word(&f, &tt, &pos, i.a, claim.check) || ((i.b != 0) && !word(&f, &tt, &pos, i.b, claim.check)) { return false; }
+    if claim.rule == 1 { return constant(&f, claim); }
+    w := claim.witness;
+    if (w == 0) || (pos[w] == 0) { return false; }
+    prev := &f.insts[w - 1];
+    if prev.dead || (prev.flags != 0) || (prev.c != 0) { return false; }
+    if claim.rule == 2 {
+        return (i.op != mir::OP_OVERFLOW_CHECK) && (prev.block == i.block) && (pos[w] < pos[claim.check])
+            && (prev.op == i.op) && (prev.ty == i.ty) && (prev.imm != 0) && (prev.imm == prev.loc_id)
+            && (prev.a == i.a) && (prev.b == i.b) && word(&f, &tt, &pos, prev.a, w)
+            && ((prev.b == 0) || word(&f, &tt, &pos, prev.b, w));
+    }
+    if (claim.rule != 3) || (i.block == 0) || (prev.op != mir::OP_ICMP) || (prev.ty != tt.t_bool)
+        || !word(&f, &tt, &pos, prev.a, w) || !word(&f, &tt, &pos, prev.b, w) { return false; }
+    return branch(&f, claim, prev, f.blocks[prev.block].term_b == i.block);
+}
