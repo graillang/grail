@@ -1,7 +1,7 @@
 module mir_decisions;
 use mir;
 
-// Checked syntax has chosen a word operation but has NOT yet asked the
+// Checked syntax has chosen an operation but has NOT yet asked the
 // front-end prover. Record the virtual inputs and exact insertion point.
 // A typed decision is a cross-check on lowering, NOT proof about the
 // correctness or completeness of the type checker (see mir_source).
@@ -15,7 +15,9 @@ pub struct Decision {
     pub first: u64,
     pub bb: u64,
     pub length: u64,
-    pub stride: u64
+    pub stride: u64,
+    pub bits: u64,
+    pub signed: bool
 }
 
 fn at(f: &mir::MirFunc, id: u64, op: u64, t: u64, bb: u64) -> bool {
@@ -65,13 +67,49 @@ fn slot_type(f: &mir::MirFunc, slots: &[u64], slot: u64) -> u64 {
     return f.locals[slots[slot] - 1].ty;
 }
 
-fn fixed_arg(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], slot: u64, addr: u64, bb: u64, base: bool) -> u64 {
+fn slot_load(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], slot: u64, addr: u64, bb: u64) -> u64 {
     ty := slot_type(&f, slots, slot);
     if (ty == 0) || (ty >= m.types.items.len()) || !local(&f, slots, slot, addr, ty, bb) { return 0; }
     a := &f.insts[addr - 1];
     if !at(&f, addr, mir::OP_LOCAL_ADDR, a.ty, bb) || (a.ty >= m.types.items.len()) { return 0; }
     p := &m.types.items[a.ty];
     if (p.kind != mir::MT_PTR) || (p.elem != ty) || (p.ptr_kind != mir::PTR_MUT) || (p.size != 8) { return 0; }
+    return ty;
+}
+
+fn converted(f: &mir::MirFunc, addr: u64, bb: u64, op: u64, w: u64) -> u64 {
+    if !at(&f, addr + 2, op, w, bb) { return 0; }
+    cast := &f.insts[addr + 1];
+    if (cast.a != addr + 1) || (cast.b != 0) || (cast.c != 0) || (cast.imm != 0) { return 0; }
+    return addr + 2;
+}
+
+// Neither the result nor an intervening cast determines the expected
+// width. Use the source integer kind and the independently recorded slot.
+fn integer_type(t: &mir::MirTypeTable, bits: u64, signed: bool) -> u64 {
+    if bits == 8 { return if signed { t.t_i8 } else { t.t_u8 }; }
+    if bits == 16 { return if signed { t.t_i16 } else { t.t_u16 }; }
+    if bits == 32 { return if signed { t.t_i32 } else { t.t_u32 }; }
+    if bits == 64 { return if signed { t.t_i64 } else { t.t_u64 }; }
+    return 0;
+}
+
+fn integer_arg(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], slot: u64, addr: u64, bb: u64, dst: u64) -> u64 {
+    ty := slot_load(&m, &f, slots, slot, addr, bb);
+    if ty == 0 { return 0; }
+    if ty == dst { return addr + 1; }
+    src := &m.types.items[ty];
+    if (src.kind != mir::MT_INT) || (src.size != src.bits / 8)
+        || (ty != integer_type(&m.types, src.bits, src.signed)) { return 0; }
+    bits := m.types.items[dst].bits;
+    op := if bits == src.bits { mir::OP_BITCAST } else if bits < src.bits { mir::OP_TRUNC }
+          else if src.signed { mir::OP_SEXT } else { mir::OP_ZEXT };
+    return converted(&f, addr, bb, op, dst);
+}
+
+fn fixed_arg(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], slot: u64, addr: u64, bb: u64, base: bool) -> u64 {
+    ty := slot_load(&m, &f, slots, slot, addr, bb);
+    if ty == 0 { return 0; }
     w := m.types.t_u64;
     if ty == w { return addr + 1; }
     arg := &m.types.items[ty];
@@ -86,10 +124,7 @@ fn fixed_arg(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], slot: u64, add
             || ((arg.bits != 8) && (arg.bits != 16) && (arg.bits != 32)) { return 0; }
     }
     op := if base { mir::OP_PTR_TO_INT } else if ty == m.types.t_i64 { mir::OP_BITCAST } else { mir::OP_ZEXT };
-    if !at(&f, addr + 2, op, w, bb) { return 0; }
-    cast := &f.insts[addr + 1];
-    if (cast.a != addr + 1) || (cast.b != 0) || (cast.c != 0) || (cast.imm != 0) { return 0; }
-    return addr + 2;
+    return converted(&f, addr, bb, op, w);
 }
 
 fn fixed_guard(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], d: &Decision, k: u64) -> u64 {
@@ -127,14 +162,19 @@ fn fixed_guard(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], d: &Decision
 pub fn guard(m: &mir::MirModule, fid: u64, slots: &[u64], d: &Decision) -> u64 {
     if fid >= m.funcs.len() { return 0; }
     f := &m.funcs[fid];
-    w := m.types.t_u64;
-    if (f.is_extern) || (w >= m.types.items.len()) || (d.bb >= f.blocks.len()) { return 0; }
+    bits := if d.op == 91 { 64 } else { d.bits };
+    w := integer_type(&m.types, bits, d.signed);
+    if (w == 0) || f.is_extern || (w >= m.types.items.len()) || (d.bb >= f.blocks.len()) { return 0; }
     ty := &m.types.items[w];
-    if ty.signed || (ty.kind != mir::MT_INT) || (ty.size != 8) || (ty.bits != 64) { return 0; }
+    if (ty.signed != d.signed) || (ty.kind != mir::MT_INT) || (ty.size != bits / 8) || (ty.bits != bits) { return 0; }
+    sized := w != m.types.t_u64;
     div := (d.op == 47) || (d.op == 37);
     mut count := if div { 8 } else { 5 };
-    if d.op == 91 {
-        count = 16;
+    if (d.op == 91) || sized {
+        if d.op == 91 {
+            if d.signed || (d.bits != 0) { return 0; }
+            count = 16;
+        } else if div { return 0; }
         if slot_type(&f, slots, d.lhs) != w { count += 1; }
         if slot_type(&f, slots, d.rhs) != w { count += 1; }
     }
@@ -144,6 +184,13 @@ pub fn guard(m: &mir::MirModule, fid: u64, slots: &[u64], d: &Decision) -> u64 {
     if (start == 0) || (start > f.insts.len()) || (f.insts.len() - start < count - 1) { return 0; }
     for i in count { if ids[d.first + i] != start + i { return 0; } }
     if d.op == 91 { return fixed_guard(&m, &f, slots, &d, start); }
+    if sized {
+        left := integer_arg(&m, &f, slots, d.lhs, start, d.bb, w);
+        if left == 0 { return 0; }
+        right := integer_arg(&m, &f, slots, d.rhs, left + 1, d.bb, w);
+        if right == 0 { return 0; }
+        return overflow(&m, &f, &d, w, left, right);
+    }
     left := if div { start + 3 } else { start };
     right := left + 2;
     if !local(&f, slots, d.lhs, left, w, d.bb) || !local(&f, slots, d.rhs, right, w, d.bb) { return 0; }
@@ -158,6 +205,13 @@ pub fn guard(m: &mir::MirModule, fid: u64, slots: &[u64], d: &Decision) -> u64 {
         if (z.a != start + 1) || !origin(&m, z, &d) { return 0; }
         return start + 2;
     }
+    return overflow(&m, &f, &d, w, left + 1, right + 1);
+}
+
+fn overflow(m: &mir::MirModule, f: &mir::MirFunc, d: &Decision, w: u64, left: u64, right: u64) -> u64 {
+    result := right + 1;
+    r := &f.insts[result - 1];
+    if (r.a != left) || (r.b != right) { return 0; }
     k := if d.op == 43 { mir::OP_ADD } else if d.op == 45 { mir::OP_SUB }
          else if d.op == 42 { mir::OP_MUL } else { 0 };
     if (k == 0) || (r.c != k) || !at(&f, result, mir::OP_OVERFLOW_CHECK, w, d.bb) || !origin(&m, r, &d) { return 0; }
@@ -173,6 +227,7 @@ pub fn emit(out: &mut []u8, name: &[u8], ds: &[Decision], ids: &[u64], retained:
     for i in ds.len() {
         d := &ds[i];
         if d.op == 91 { mir::push_s(&mut out, "fixed "); }
+        else if d.signed || (d.bits != 64) { mir::push_s(&mut out, "sized "); }
         else { mir::push_s(&mut out, "word "); }
         mir::push_s(&mut out, name);
         alphabet := "0123456789abcdef".bytes();
@@ -184,6 +239,7 @@ pub fn emit(out: &mut []u8, name: &[u8], ds: &[Decision], ids: &[u64], retained:
         number(&mut out, d.line); number(&mut out, d.col); number(&mut out, d.op);
         number(&mut out, d.lhs); number(&mut out, d.rhs);
         if d.op == 91 { number(&mut out, d.length); number(&mut out, d.stride); }
+        else if d.signed || (d.bits != 64) { number(&mut out, d.bits); number(&mut out, d.signed.u64()); }
         id := if retained && (i < ids.len()) { ids[i] } else { 0 };
         number(&mut out, id);
         if !retained { mir::push_s(&mut out, " fallback"); }

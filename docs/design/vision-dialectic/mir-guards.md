@@ -842,3 +842,32 @@ MIR, both backend dumps, source and typed reports stayed byte-identical.
 Compiler `9ad5d189c0ddd67d007903991bcf089f150bbbac67a99b3d9f5a9d0b5554ea50`.
 Mothership / Borg / Abundance scratch builds: 40.3 / 64.5 / 316.8 s;
 `check`: 0.8 / 11.8 / 6.5 s. These aren't own-test results.
+
+## Signed and narrow overflow checks
+
+`--dump-mir` now records the typed decision before lowering checked
+`+`, `-` and `*` on sized integers, including negation and compound
+assignment. `sized SYMBOL PATH_HEX LINE COL ASCII LHS RHS BITS SIGNED GUARD STATUS`
+uses the two original temporary slots; `SIGNED` is 0 or 1. `word` and
+`fixed` records are unchanged. An overflow match requires five to seven
+consecutive pre-promotion instructions. Check the pointer, local, load
+and expected conversion for each slot independently, then the operator,
+operand order, type and site. A cast with the right result type but the
+wrong sign extension is not evidence.
+
+`bun tests/mir/sized-guards.mjs "$G"`: eight guards, seven report mutations
+rejected, linked success and four overflow traps on each of four paths.
+Dev and release decision tests also mutate the original slot, width,
+operation and conversion. `9ab483b88` passed 77/79 in t16 (zero sized rows
+instead of eight); now 79/79 and strict 2,293/2,293. 57/57, 6/6, 107/107,
+89/89 forged and 2/2 positive controls.
+
+[Replays](#shadow-replay): assembly, MIR, both backend dumps, source and
+shadow reports were byte-identical to `9ab483b88`. Only the typed report
+grew. New checked / gap / fallback: Borg 376 / 6 / 4, Mothership
+8,595 / 0 / 78, Abundance main unit 36 / 0 / 0. Respectively 81, 944
+and 10 shadow instructions still lack a matching typed record. A typed
+match isn't an independent source match or a proof.
+Compiler `3c56360fe378dcf3341a0bc1e6c15c4ad05b286216efc657e0a6ba5eacd12416`.
+Mothership / Borg / Abundance scratch builds: 37.1 / 54.4 / 236.3 s;
+`check`: 0.9 / 9.5 / 6.4 s, not own tests.

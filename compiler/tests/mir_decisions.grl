@@ -17,7 +17,7 @@ fn body(div: bool) -> mir_bridge::MirBridge {
     mir_bridge::bind_param_slot(&mut b, 0, 1, word, "a", 0);
     mir_bridge::bind_param_slot(&mut b, 1, 2, word, "b", 0);
     op := if div { 47 } else { 45 };
-    mir_bridge::word(&mut b, "src".bytes().to_vec(), 3, 5, op, 1, 2);
+    mir_bridge::integer(&mut b, "src".bytes().to_vec(), 3, 5, op, 1, 2, 64, false);
     id := mir_bridge::check_site(&mut b, "src", 3, 5);
     if div {
         mir_bridge::emit_zero_check(&mut b, 2, word, id, id);
@@ -125,7 +125,49 @@ fn arrays() {
     assert(evidence(&b) == 0);
 }
 
+fn sized() {
+    mut b := mir_bridge::new_bridge("audit", mir::TARGET_LINUX_X64, true, true, false);
+    word := b.mod_mir.types.t_u64;
+    ty := b.mod_mir.types.t_i16;
+    args := []u64[word, ty];
+    names := [][]u8["a".bytes().to_vec(), "b".bytes().to_vec()];
+    mir_bridge::begin_func(&mut b, "narrow", ty, &args, &names, 0);
+    mir_bridge::bind_param_slot(&mut b, 0, 1, word, "a", 0);
+    mir_bridge::bind_param_slot(&mut b, 1, 2, ty, "b", 0);
+    mir_bridge::integer(&mut b, "src".bytes().to_vec(), 3, 5, 42, 1, 2, 16, true);
+    id := mir_bridge::check_site(&mut b, "src", 3, 5);
+    mir_bridge::emit_overflow_binop(&mut b, 3, mir::OP_MUL, ty, 1, 2, id, id);
+    mir_bridge::emit_ret_slot(&mut b, 3, true, 0);
+    g := evidence(&b);
+    assert(g != 0);
+    cast := b.mod_mir.funcs[0].insts[g - 1].a;
+    assert(b.mod_mir.funcs[0].insts[cast - 1].op == mir::OP_TRUNC);
+    b.stack[0].decisions[0].bits = 32;
+    assert(evidence(&b) == 0);
+    b.stack[0].decisions[0].bits = 16;
+    b.stack[0].decisions[0].signed = false;
+    assert(evidence(&b) == 0);
+    b.stack[0].decisions[0].signed = true;
+    b.mod_mir.funcs[0].insts[cast - 1].op = mir::OP_BITCAST;
+    assert(evidence(&b) == 0);
+    b.mod_mir.funcs[0].insts[cast - 1].op = mir::OP_TRUNC;
+    b.mod_mir.funcs[0].insts[cast - 1].a = cast;
+    assert(evidence(&b) == 0);
+    b.mod_mir.funcs[0].insts[cast - 1].a = cast - 1;
+    b.mod_mir.funcs[0].insts[g - 1].a = cast - 1;
+    assert(evidence(&b) == 0);
+    b.mod_mir.funcs[0].insts[g - 1].a = cast;
+    b.mod_mir.funcs[0].insts[g - 1].ty = b.mod_mir.types.t_u16;
+    assert(evidence(&b) == 0);
+    b.mod_mir.funcs[0].insts[g - 1].ty = ty;
+    b.mod_mir.funcs[0].insts[g - 1].flags = mir::FLAG_NSW;
+    assert(evidence(&b) == 0);
+    b.mod_mir.funcs[0].insts[g - 1].flags = 0;
+    assert(evidence(&b) == g);
+}
+
 fn main() {
+    sized();
     arrays();
     mut x := body(false);
     sub := evidence(&x);
