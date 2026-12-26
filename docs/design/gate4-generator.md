@@ -88,3 +88,17 @@ Compiler `a9c700cab`, `GRAIL_JOBS=1`: the all-mode smoke above (`--invalid
 28`, seed 700001, start 256) passed both halves 28/28. `--count 0 --invalid
 168 --seed 701000 --jobs 3` passed all paired negatives plus their separate
 controls. Neither run counts toward Gate 4.
+
+## Checked arithmetic pin
+
+`066ab3ae9`, Linux x86-64, `bun tools/native.mjs release`. Output comparison
+and compiler corpus slice passed. The pinned checkout matched `compiler/`,
+`lib/` and `tools/fuzz-differential.mjs` in the build tree. Release SHA-256
+`d5b0369c32c11dd82035a146b523fe238916ebc7dfeea7f586e8796b97a19ac2`.
+
+[Runner](../../tools/gate4.md) protocol tests: 5 passed. Separate 32-program
+smoke with batch 16 and two jobs passed; resume reported 32/32. The million
+started **from zero** with eight jobs, batch 16, all modes and paired
+refusals. Neither the smoke nor the 19,456 completed cases on the retired
+`6b8f20615` pin count. The start of a run is not a pass. Inspect validated
+round receipts under `.work/gate4-066ab3ae9/run/logs/` for the actual count.

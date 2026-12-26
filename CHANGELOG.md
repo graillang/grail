@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Design evidence:** record the qualified-constant and guard results, unchanged 40/41 offline app replay and fresh Gate 4 pin at `066ab3ae9`.
 - **MIR audit:** match checked word additions with converted operands and byte additions with an inferred ASCII literal. Keep plain additions out of the guard count.
 - **Integer constants:** allow comparisons and shifts after qualified constants, diagnose out-of-range constant operations (`E0015`, `E0022`) and accept signed minimum modulo −1 as zero.
 - **MIR audit:** reject forged constant discharges and inconsistent SSA IDs between independent source results and later guard operands.

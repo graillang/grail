@@ -153,3 +153,22 @@ raise priority. Changing affinity does not address this. Re-run the
 unchanged app tests on an appropriately provisioned worker. Do not ignore
 the thread contract, grant privileges to this runner, or score the failure
 as a pass. No app, runtime or test expectation changed for this probe.
+
+## Checked arithmetic replay
+
+`066ab3ae9`, native compiler
+`f2ca972475689d6dcbf59c7061972638292cca09754230719803d1d5360204a5`.
+The staged inputs for the offline tests matched [the channel replay](#channel-replay)
+byte for byte. Run the three `--sample` commands above with fresh build
+scratch. All 41 selected tests built. Execution:
+
+| Application | Build | Check | Selected tests passed | Not selected |
+|---|---:|---:|---:|---:|
+| Mothership | 29.7 s | 0.8 s | 4/5 | 243 |
+| Borg (five binaries) | 53.9 s | 11.9 s | 5/5 | 26 |
+| Abundance (611 inputs) | 216.7 s | 5.1 s | 31/31 | 962 |
+
+`tests/controls.grl:302:5` failed again (called from `340:5`, both sides
+zero, status 134). See the [priority prerequisite](#worker-priority-prerequisite).
+The fast `check` timings are after builds, not a cold-cache benchmark.
+The unchanged failure and unselected tests still preclude sign-off.
