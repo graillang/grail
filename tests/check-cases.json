@@ -211,5 +211,36 @@
     "source": "use json;\nuse zlib;\nfn main() {\n    assert(\"strict-provenance-0123456789\" == \"strict-provenance-0123456789\");\n    assert(\"strict-provenance-0123456788\" < \"strict-provenance-0123456789\");\n    vs := []string[\"beta\".to_string(), \"alpha\".to_string(), \"gamma\".to_string()];\n    assert(vs.join(\",\") == \"beta,alpha,gamma\");\n    mut cb := []u8[65, 66, 67, 68, 69, 70, 71, 72];\n    assert(cb.copy_back(2, 10));\n    mut vu := []u64();\n    for i in 600 { vu.push((600 - i) * 17); }\n    vu.sort();\n    assert(vu[0] == 17 && vu[599] == 10200);\n    mut ws := []string();\n    for i in 60 { ws.push(f\"common_prefix_{(60 - i):03}\"); }\n    ws.sort();\n    assert(ws[0] == \"common_prefix_001\" && ws[59] == \"common_prefix_060\");\n    js := \"{\\\"a\\\":null,\\\"b\\\":true,\\\"c\\\":-42,\\\"d\\\":\\\"ok\\\"}\";\n    assert(json::to_text(&json::parse(js).expect(\"j\")) == js);\n    comp := zlib::compress(js.bytes(), 6);\n    assert(zlib::inflate(&comp).expect(\"z\")[..] == js.bytes());\n    mut big: [1024]u64 = [0; 1024];\n    big[900] = 777;\n    unsafe {\n        a := (&mut big[0]).mut_ptr().expose();\n        assert(from_exposed<u64>(a.wrap_add(900 * 8)).read() == 777);\n    }\n    println(\"ok\");\n}\n",
     "stdout": "ok\n",
     "status": 0
+  },
+  {
+    "name": "check-subword-disjoint-writes-no-race",
+    "note": "Concurrent writes to disjoint sub-word bytes inside one 8-byte word (u8/u16/u32) are not a data race.",
+    "source": "use thread;\nfn main() {\n    unsafe {\n        p := alloc(u8, 8);\n        a := p.expose();\n        t := thread::spawn<u64>(thread::config(), [copy a] |ctx: &thread::Ctx| -> u64 {\n            unsafe {\n                from_exposed<u8>(a.wrap_add(1)).write(22);\n                from_exposed<u32>(a.wrap_add(4)).write(0x11223344);\n            }\n            return 0;\n        }).expect(\"spawned\");\n        p.write(11);\n        from_exposed<u16>(a.wrap_add(2)).write(0x5566);\n        t.join();\n        assert(p.read() == 11);\n        assert(from_exposed<u8>(a.wrap_add(1)).read() == 22);\n        assert(from_exposed<u16>(a.wrap_add(2)).read() == 0x5566);\n        assert(from_exposed<u32>(a.wrap_add(4)).read() == 0x11223344);\n        p.free();\n    }\n    println(\"ok\");\n}\n",
+    "stdout": "ok\n",
+    "status": 0
+  },
+  {
+    "name": "check-subword-overlapping-race-caught",
+    "note": "Overlapping concurrent sub-word writes (u16 at +2 and u8 at +3) inside one 8-byte word still report a data race.",
+    "source": "use thread;\nfn main() {\n    unsafe {\n        p := alloc(u8, 8);\n        a := p.expose();\n        t := thread::spawn<u64>(thread::config(), [copy a] |ctx: &thread::Ctx| -> u64 {\n            unsafe {\n                from_exposed<u16>(a.wrap_add(2)).write(0x1234);\n            }\n            return 0;\n        }).expect(\"spawned\");\n        from_exposed<u8>(a.wrap_add(3)).write(99);\n        t.join();\n        p.free();\n    }\n}\n",
+    "status": 99,
+    "stderr": [
+      "grail --check: data race: a write by thread 0 conflicts with a write by thread 1 that does not happen before it",
+      "input.grl:12:9 (f_4_main_main)",
+      "the other access, by thread 1, was at ",
+      "input.grl:8:17"
+    ]
+  },
+  {
+    "name": "check-subword-whole-vs-byte-race-caught",
+    "note": "A whole-word write on thread 1 followed by an unsynchronised byte write to byte +7 on thread 0 splits the word with the prior write epoch and reports a data race.",
+    "source": "use thread;\nfn main() {\n    unsafe {\n        p := alloc(u64, 1);\n        a := p.expose();\n        t := thread::spawn<u64>(thread::config(), [copy a] |ctx: &thread::Ctx| -> u64 {\n            unsafe {\n                from_exposed<u64>(a).write(1);\n            }\n            return 0;\n        }).expect(\"spawned\");\n        from_exposed<u8>(a.wrap_add(7)).write(2);\n        t.join();\n        p.free();\n    }\n}\n",
+    "status": 99,
+    "stderr": [
+      "grail --check: data race: a write by thread 0 conflicts with a write by thread 1 that does not happen before it",
+      "input.grl:12:9 (f_4_main_main)",
+      "the other access, by thread 1, was at ",
+      "input.grl:8:17"
+    ]
   }
 ]

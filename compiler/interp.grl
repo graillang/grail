@@ -1528,6 +1528,8 @@ struct M {
     // A vector clock per thread; one per synchronising address (a futex word, an atomic cell, an
     // eventfd), found by open addressing; and per 8-byte word of a region the last write and the
     // last read the program made, as epochs (thread + 1 << 40 | clock), with the instruction of each.
+    // A word touched by a sub-word access splits on demand into 8 per-byte slots in `bwe`/`bre`/
+    // `bws`/`brs`, keyed by `rwe[r][k]` in `1..EPOCH-1`, so disjoint sub-word accesses never collide.
     vc: [][]u64,
     skey: []u64,
     sval: [][]u64,
@@ -1536,6 +1538,10 @@ struct M {
     rre: [][]u64,
     rws: [][]u32,
     rrs: [][]u32,
+    bwe: []u64,
+    bre: []u64,
+    bws: []u32,
+    brs: []u32,
     // Per byte of a region that holds an `alloc_uninit` block: 1 once written (made on first use,
     // with every byte written).
     rinit: [][]u8,
@@ -1552,7 +1558,7 @@ fn new_machine() -> M {
         lblock: []u64(), lparent: []u64(), lbase: []u64(), lsize: []u64(), lmut: []u64(), lalive: []u64(), lsite: []u64(), lend: []u64(),
         bleases: [][]u64(), lcode: 0,
         ths: []Th(), cur: 0, slice: 4096, next_tid: 4242, fds: []Fd(), t0_mono: 0, t0_wall: 0, jumped: 0, nsys: 0, nswitch: 0,
-        vc: [][]u64(), skey: []u64(), sval: [][]u64(), scount: 0, rwe: [][]u64(), rre: [][]u64(), rws: [][]u32(), rrs: [][]u32(), rinit: [][]u8(),
+        vc: [][]u64(), skey: []u64(), sval: [][]u64(), scount: 0, rwe: [][]u64(), rre: [][]u64(), rws: [][]u32(), rrs: [][]u32(), bwe: []u64(), bre: []u64(), bws: []u32(), brs: []u32(), rinit: [][]u8(),
         race_site: NONE, race_thread: 0 };
     for _ in 16 {
         m.r.push(0);
@@ -2482,9 +2488,48 @@ fn acquire(m: &mut M, t: u64, key: u64) {
     joined := join_vc(&m.vc[t], &m.sval[j]);
     m.vc[t] = joined;
 }
+// Split an 8-byte word cell into 8 per-byte cells on first sub-word access, propagating any prior
+// whole-word epoch so later accesses see exact byte-level history without overhead for 64-bit words.
+fn split_race_word(m: &mut M, r: u64, k: u64) -> u64 {
+    we := m.rwe[r][k];
+    if (we > 0) && (we < EPOCH) {
+        return (we - 1) * 8;
+    }
+    re := m.rre[r][k];
+    ws := m.rws[r][k];
+    rs := m.rrs[r][k];
+    base := m.bwe.len();
+    for _ in 8 {
+        m.bwe.push(we);
+        m.bre.push(re);
+        m.bws.push(ws);
+        m.brs.push(rs);
+    }
+    m.rwe[r][k] = (base >> 3) + 1;
+    return base;
+}
+fn race_check_cell(m: &mut M, we: u64, re: u64, ws: u32, rs: u32, write: bool, t: u64) -> bool {
+    if we != 0 {
+        wt := we / EPOCH - 1;
+        wc := we % EPOCH;
+        if (wt != t) && ((wt >= m.vc[t].len()) || (wc > m.vc[t][wt])) {
+            race_report(&mut m, write, false, wt, ws.u64());
+            return true;
+        }
+    }
+    if write && (re != 0) {
+        rtd := re / EPOCH - 1;
+        rc := re % EPOCH;
+        if (rtd != t) && ((rtd >= m.vc[t].len()) || (rc > m.vc[t][rtd])) {
+            race_report(&mut m, true, true, rtd, rs.u64());
+            return true;
+        }
+    }
+    return false;
+}
 // The program's own access to `[addr, addr + w)` by the running thread, against the last write
-// and read of each word it touches. A conflicting access by another thread that the running
-// thread has not synchronised with is a data race.
+// and read of each byte it touches (kept at word granularity until a sub-word access splits it).
+// A conflicting access by another thread that the running thread has not synchronised with is a data race.
 fn race_access(m: &mut M, addr: u64, w: u64, write: bool, site: u64) {
     if (m.vc.len() < 2) || (m.stop != 0) || (w == 0) {
         return;
@@ -2503,34 +2548,50 @@ fn race_access(m: &mut M, addr: u64, w: u64, write: bool, site: u64) {
     t := m.cur;
     now := (t + 1) * EPOCH + m.vc[t][t];
     off := addr - m.rb[r];
+    end := off + w;
     mut k := off >> 3;
-    last := (off + w - 1) >> 3;
+    last := (end - 1) >> 3;
     while k <= last {
-        we := m.rwe[r][k];
-        if we != 0 {
-            wt := we / EPOCH - 1;
-            wc := we % EPOCH;
-            if (wt != t) && ((wt >= m.vc[t].len()) || (wc > m.vc[t][wt])) {
-                race_report(&mut m, write, false, wt, m.rws[r][k].u64());
-                return;
-            }
+        wbase := k << 3;
+        mut lo: u64 = 0;
+        if off > wbase {
+            lo = off - wbase;
         }
-        if write {
-            re := m.rre[r][k];
-            if re != 0 {
-                rtd := re / EPOCH - 1;
-                rc := re % EPOCH;
-                if (rtd != t) && ((rtd >= m.vc[t].len()) || (rc > m.vc[t][rtd])) {
-                    race_report(&mut m, true, true, rtd, m.rrs[r][k].u64());
+        mut hi: u64 = 8;
+        if end < wbase + 8 {
+            hi = end - wbase;
+        }
+        we := m.rwe[r][k];
+        if ((we > 0) && (we < EPOCH)) || (lo != 0) || (hi != 8) {
+            base := split_race_word(&mut m, r, k);
+            mut b := lo;
+            while b < hi {
+                idx := base + b;
+                if race_check_cell(&mut m, m.bwe[idx], m.bre[idx], m.bws[idx], m.brs[idx], write, t) {
                     return;
                 }
+                if write {
+                    m.bwe[idx] = now;
+                    m.bws[idx] = site.u32();
+                    m.bre[idx] = 0;
+                } else {
+                    m.bre[idx] = now;
+                    m.brs[idx] = site.u32();
+                }
+                b += 1;
             }
-            m.rwe[r][k] = now;
-            m.rws[r][k] = site.u32();
-            m.rre[r][k] = 0;
         } else {
-            m.rre[r][k] = now;
-            m.rrs[r][k] = site.u32();
+            if race_check_cell(&mut m, we, m.rre[r][k], m.rws[r][k], m.rrs[r][k], write, t) {
+                return;
+            }
+            if write {
+                m.rwe[r][k] = now;
+                m.rws[r][k] = site.u32();
+                m.rre[r][k] = 0;
+            } else {
+                m.rre[r][k] = now;
+                m.rrs[r][k] = site.u32();
+            }
         }
         k += 1;
     }
