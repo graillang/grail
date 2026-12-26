@@ -1034,3 +1034,45 @@ and all three replay units retained their counts. 83/83 in t16 and
 2,315/2,315 strict. Only two application functions have a matched plan;
 this verifier does **not** justify the other bodies' missing guards or
 establish that the source plans themselves are complete.
+
+## Original input bytes
+
+For example, run in the directory used for compilation, with exactly the
+same source path spelling on both commands:
+
+```sh
+"$G" --mir-strict --backend=mir-native --dump-mir .work/plain.s tests/mir/ledger.grl
+bun tools/audit-mir-guards.mjs --require-typed .work/plain.s.mir --sources tests/mir/ledger.grl
+```
+
+Only files named by the caller are read. **Never** expand the source list
+from untrusted reports. For every typed decision from those files, check
+the operator byte at the reported one-based line and byte column, even
+for a gap or fallback. `origins.verified` counts such byte checks, **not**
+independent proof obligations. `origins.unmapped` counts the rest. The
+reader rejects an unrelated supplied file. No source path is resolved from
+a dump or read implicitly.
+
+For matched bodies in supplied inputs, `origins.plans` counts a stronger
+check. Starting from the reported byte extent, independently tokenize the
+bounded word grammar, including nested block comments. Check the function
+name, parameter ordinals, fixed sizes, constants, precedence, ordered uses,
+node positions and return value against the plan. A swapped operand can
+leave the operator byte untouched but must fail this comparison. The raw
+check still trusts the declaration inventory and offsets; it cannot detect
+a whole function omitted from every view. `--require-typed` additionally
+checks the final flow described above.
+
+| `066ab3ae9` unit | Files supplied | Checked operator bytes | Gap bytes | Fallback bytes | Unmapped decisions | Plans |
+|---|---:|---:|---:|---:|---:|---:|
+| Borg | 67 | 2,730 | 1,254 | 141 | 0 | 0 |
+| Mothership | 210 | 21,346 | 4,338 | 310 | 0 | 2 |
+| Abundance main only | 1 | 517 | 199 | 1 | 137 | 0 |
+
+The 137 unmapped decisions (83 checked, 34 gap, 20 fallback) are in
+replayed `.iface` bodies. Their positions are relative to the template,
+not the file that instantiated it. No credit as source-file matches.
+Before: `a72392094` failed two new tests. Now 12/12, 110 assertions
+including stale names, different operands and UTF-8 byte positions.
+56 standalone dumps; 28 linked t16 guard cases check the scratch input
+bytes as well. Strict 2,315/2,315. No compiler, library or generator change.

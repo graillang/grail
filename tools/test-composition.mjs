@@ -1194,7 +1194,9 @@ async function runCellBody(compiler, workRoot, c, dir) {
         const typed = readFileSync(path + '.typed', 'utf8');
         const shadow = readFileSync(path + '.shadow', 'utf8');
         const plan = readFileSync(path + '.shadow.source', 'utf8');
-        guardInventory(dump, shadow, typed, plan, { requireTyped: true });
+        guardInventory(dump, shadow, typed, plan, {
+          requireTyped: true, sources: new Map([[srcPath, readFileSync(srcPath)]]),
+        });
         if (c.checkSites) checkSites(c.source, srcPath, dump);
         if (c.checkHoles) checkHoles(c.source, srcPath, dump, typed, shadow);
         if (c.checkLocals) checkLocals(c.source, srcPath, dump, typed, shadow);

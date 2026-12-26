@@ -229,3 +229,38 @@ bb0:
   expect(() => run(body)).toThrow();
   expect(run(dump.replace('const.int 21', 'const.int 3'), plan.replace('0 7 3', '0 1 3')).bindings.constant).toBe(1);
 });
+
+// A compatible set of sidecars can still be stale for the original file.
+const raw = 'fn repeat(x: u64, d: u64) -> u64 {\n/* é /* / */ */\n n := x / d;\n n % d\n}';
+const file = 'a grl';
+const end = Buffer.byteLength(raw);
+const rawPlan = repeatPlan.replace('0 56', `0 ${end}`).replace('1 10', '1 11').replace('1 18', '1 19')
+  .replace('3 2\n', '3 9\n').replace('4 5\n', '4 4\n');
+const rawInputs = repeatInputs.replace('3 2 47', '3 9 47').replace('4 5 37', '4 4 37');
+const rawDump = repeated.replace('1 0 3 2', '1 0 3 9').replace('2 0 4 5', '2 0 4 4');
+const fromBytes = (text, plan = rawPlan, inputs = rawInputs, name = file) => inventory(rawDump, repeatNotes,
+  inputs, plan, { requireTyped: true, sources: new Map([[name, Buffer.from(text)]]) });
+
+test('original bytes determine the matched plan, including operand order and root', () => {
+  expect(fromBytes(raw).origins.plans).toBe(1);
+  for (const bad of [raw.replace('x / d', 'd / x'), raw.replace('n % d', 'x % d'),
+    raw.replace('x / d', 'x + d'), raw.replace('/* / */', '*/ / /*'), raw.slice(0, -1),
+    raw.replace('n % d', 'n % x'), raw.replace('x / d', 'x / 0')]) {
+    expect(() => fromBytes(bad)).toThrow();
+  }
+  expect(() => fromBytes(raw, rawPlan.replace('2 4 matched', '2 3 matched'))).toThrow();
+  expect(() => fromBytes(raw, rawPlan.replace('0 ' + end, '1 ' + end))).toThrow();
+  expect(() => fromBytes(raw, rawPlan, rawInputs, 'other.grl')).toThrow();
+  expect(() => fromBytes(raw.replace('repeat', 'mutant'))).toThrow();
+});
+
+test('check typed operator bytes even outside matched bodies; never read paths from reports', () => {
+  const extra = 'word other 612067726c 6 4 43 2 3 0 gap\nword other 2f78 1 1 45 4 5 0 fallback\n';
+  const text = raw + '\né + x';
+  const result = fromBytes(text, rawPlan, rawInputs + extra);
+  expect(result.origins.verified).toEqual({ checked: 2, gap: 1, fallback: 0 });
+  expect(result.origins.unmapped).toEqual({ checked: 0, gap: 0, fallback: 1 });
+  for (const bad of ['6 3', '5 6', '7 4']) {
+    expect(() => fromBytes(text, rawPlan, rawInputs + extra.replace('6 4', bad))).toThrow();
+  }
+});

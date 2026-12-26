@@ -2,6 +2,7 @@
 // Reconcile a single --dump-mir output and its three sidecars. Do not
 // follow source paths in the dump or count two views of a check twice.
 import assert from 'node:assert/strict';
+import { origins } from './audit-mir-inputs.mjs';
 import { verifyFlow } from './audit-mir-flow.mjs';
 import { readFileSync } from 'node:fs';
 
@@ -57,9 +58,9 @@ function guards(mir, shadow, result) {
   return checks;
 }
 
-function decisions(text, checks, result) {
+function decisions(records, checks, result) {
   const indexed = new Map();
-  for (const row of rows(text)) {
+  for (const row of records) {
     const [tag, fn, path, line, col, op, , , width, sign] = row;
     const id = row.at(-2), status = row.at(-1), k = key(fn, id);
     assert.ok(fn && hex.test(path) && positive.test(line) && positive.test(col), `bad origin: ${k}`);
@@ -161,7 +162,7 @@ function ledger(text, checks, indexed, counts, bindings) {
     const binds = body.slice(nodes.length);
     if (status !== 'matched') { assert.equal(binds.length, 0); continue; }
     assert.ok(!matched.has(fn), `duplicate match: ${fn}`);
-    matched.set(fn, { nodes, binds, root, literals });
+    matched.set(fn, { nodes, binds, root, literals, path, start, end, arity });
     const bind = definitions(fn);
     for (const row of binds) {
       const [tag, id, result, witness, reason] = row, n = ops.get(id);
@@ -264,7 +265,7 @@ function surviving(mir, checks, indexed, matched) {
   return { present, shadowOnly: checks.size - present };
 }
 
-export function inventory(mir, shadow, typed, source, { requireTyped = false } = {}) {
+export function inventory(mir, shadow, typed, source, { requireTyped = false, sources } = {}) {
   const results = () => ({ checked: 0, proved: 0, rejected: 0, skipped: 0 });
   const decisionsByStatus = () => ({ checked: 0, gap: 0, fallback: 0 });
   const all = results(), withTyped = results(), withSource = results();
@@ -272,7 +273,8 @@ export function inventory(mir, shadow, typed, source, { requireTyped = false } =
   const declarations = { matched: 0, unsupported: 0, missing: 0, mismatch: 0 };
   const bindings = { checked: 0, constant: 0, prior: 0 };
   const checks = guards(mir, shadow, all);
-  const indexed = decisions(typed, checks, inputs);
+  const records = rows(typed);
+  const indexed = decisions(records, checks, inputs);
   const { used, matched } = ledger(source, checks, indexed, declarations, bindings);
   for (const [k, g] of indexed) {
     count(withTyped, g.status);
@@ -281,6 +283,7 @@ export function inventory(mir, shadow, typed, source, { requireTyped = false } =
   const report = { declarations, bindings, inputs, all, withTyped, withSource,
     withoutTyped: checks.size - indexed.size, withoutSource: checks.size - used.size };
   if (requireTyped) report.surviving = surviving(mir, checks, indexed, matched);
+  if (sources) report.origins = origins(sources, records, matched);
   return report;
 }
 
@@ -289,8 +292,11 @@ if (import.meta.main) {
   const requireTyped = args[0] === '--require-typed';
   if (requireTyped) args.shift();
   const [file, ...extra] = args;
-  if (!file || file.startsWith('--') || extra.length) throw Error('usage: bun tools/audit-mir-guards.mjs [--require-typed] OUTPUT.mir');
+  if (!file || file.startsWith('--') || (extra.length && (extra[0] !== '--sources' || extra.length < 2))) {
+    throw Error('usage: bun tools/audit-mir-guards.mjs [--require-typed] OUTPUT.mir [--sources INPUT.grl ...]');
+  }
+  const sources = extra.length ? new Map(extra.slice(1).map(path => [path, readFileSync(path)])) : null;
   const read = suffix => readFileSync(file + suffix, 'utf8');
-  const report = inventory(read(''), read('.shadow'), read('.typed'), read('.shadow.source'), { requireTyped });
+  const report = inventory(read(''), read('.shadow'), read('.typed'), read('.shadow.source'), { requireTyped, sources });
   console.log(JSON.stringify(report, null, 2));
 }
