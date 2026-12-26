@@ -14,7 +14,7 @@
 //      Every mutated program must be refused (exit != 0), never ICE/crash,
 //      and carry a diagnostic error code (`error[E...]`).
 
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -2677,7 +2677,7 @@ async function verifyValid(grail, dir, files, opts, indices = null) {
     kind, mode, detail: `${prefix}rc=${r.code} sig=${r.signal} out=${r.stdout} err=${r.stderr}`.slice(0, 1200),
   });
   const compiler = (args, cache, timeout = 120_000) => runCmd(grail, args, {
-    cwd: dir, timeout, env: { GRAIL_CACHE_DIR: join(dir, cache) },
+    cwd: dir, timeout, env: { GRAIL_CACHE_DIR: join(dir, cache), GRAIL_CACHE_LOG: '1' },
   });
   const bad = r => r.code !== 0 || isCrash(r);
   try {
@@ -2700,12 +2700,29 @@ async function verifyValid(grail, dir, files, opts, indices = null) {
       return null;
     }
     async function builds(tier, flags) {
+      // Auto-std discovery may restart resolution and reuse intermediate units
+      // within a single invocation. Start with no cache, require every generated
+      // module in the miss list, then demand hits and no recompilation on reuse.
+      if (existsSync(join(dir, tier))) return { kind: 'valid_cache_not_empty', mode: tier };
+      const modules = Object.keys(files).map(n => n.slice(0, -4));
       for (const temperature of ['cold', 'warm']) {
         const mode = `${tier}-${temperature}`;
         // Share the cache, not the output. A no-op warm build must not run a stale executable.
         const bin = join(dir, mode);
         const b = await compiler(['build', '--cache', ...flags, ...inputs, '-o', bin], tier, 180_000);
         if (bad(b)) return problem('valid_build_fail', mode, b);
+        // A second executable alone doesn't prove the warm path was exercised.
+        const reports = [...`${b.stdout}\n${b.stderr}`.matchAll(/^grail: cache: (\d+) hit, (\d+) miss(?: \(([^)]+)\))?;/gm)];
+        if (reports.length !== 1) return problem('valid_cache_report', mode, b);
+        const hits = Number(reports[0][1]), misses = Number(reports[0][2]);
+        if (temperature === 'cold') {
+          const names = new Set((reports[0][3] ?? '').split(', '));
+          if (misses < modules.length || modules.some(name => !names.has(name))) {
+            return problem('valid_cache_cold', mode, b, `expected misses for ${modules}; `);
+          }
+        } else if (misses || hits < modules.length) {
+          return problem('valid_cache_warm', mode, b, `expected at least ${modules.length} hits, 0 misses; `);
+        }
         const failure = compare(await runCmd(bin, [], { cwd: dir, timeout: 60_000 }), mode);
         if (failure) return failure;
       }
@@ -2723,6 +2740,12 @@ async function verifyValid(grail, dir, files, opts, indices = null) {
       for (const verify of [false, true]) {
         const check = await compiler(['check', '--interface', ifaces, ...(verify ? ['--verify'] : []), ...inputs], 'interfaces');
         if (bad(check)) return problem('valid_iface_fail', verify ? 'iface-verify' : 'iface-emit', check);
+        for (const name of ['interfaces.manifest', ...Object.keys(files).map(n => n.slice(0, -4) + '.iface')]) {
+          const path = join(ifaces, name);
+          if (!existsSync(path) || !statSync(path).isFile() || !statSync(path).size) {
+            return problem('valid_iface_missing', verify ? 'iface-verify' : 'iface-emit', check, `${name}: `);
+          }
+        }
       }
     }
     return null;
@@ -2797,7 +2820,8 @@ async function testInvalidProgram(grail, prog, idx, opts, scratchRoot) {
       return { ok: false, kind: 'invalid_accepted', cls: prog.cls, mutKind: prog.kind, idx, detail: out.trim().slice(0, 600), files: prog.files };
     }
     const codeMatch = out.match(/error\[(E\d+)\]:/);
-    if (prog.code && (codeMatch?.[1] !== prog.code || !out.includes(`--> ${mainFile}:${prog.line}:`))) {
+    const primary = out.slice(codeMatch?.index ?? 0).match(/^\s*--> ([^\n]+)/m);
+    if (prog.code && (codeMatch?.[1] !== prog.code || !primary?.[1].startsWith(`${mainFile}:${prog.line}:`))) {
       return { ok: false, kind: 'invalid_wrong_diagnostic', cls: prog.cls, mutKind: prog.kind, idx,
         detail: `wanted ${prog.code} at main.grl:${prog.line}: ${out.trim().slice(0, 600)}`, files: prog.files };
     }

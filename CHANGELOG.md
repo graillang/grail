@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Differential testing:** verify warm cache hits, per-module cold misses, interface artifacts and the primary diagnostic location rather than relying on successful process exits.
 - **Wave 1 rerun:** 7,613/11,201 remaining checks in lowered Borg daemon bodies and 28,158/32,136 in Mothership at `29a06a561`. The 95% per-app entry test remains open.
 - **MIR enum comparisons:** lower tag and payload equality, optional comparisons against `None` and narrowed arms. Keep conditional evaluation, temporary drops and unsupported-array fallback. Exercise both emitters with `bun tests/mir/enum-options/check.mjs /absolute/path/to/grail`.
 - **Wave 1 measurement:** pair native residual checks with actual MIR definitions per program or per module. Refuse percentages on incomplete native reports and keep skipped, unmatched and unavailable MIR checks in view. [Baseline and commands](docs/design/vision-dialectic/mir-coverage.md).

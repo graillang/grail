@@ -22,7 +22,18 @@ if [ "$1" = check ]; then
     fi
     echo "error[$code]: test" >&2
     echo " --> $PWD/main.grl:$line:1" >&2
+    if [ "$FAULT" = wrong-line ]; then
+      echo "error[E0008]: unrelated" >&2
+      echo " --> $PWD/main.grl:$(awk '/gate_probe_0: u64 = false/ {print NR; exit}' main.grl):1" >&2
+    fi
     exit 1
+  fi
+  if [ "$2" = --interface ]; then
+    echo v1 > "$3/interfaces.manifest"
+    for src in *.grl; do
+      [ "$FAULT" != no-iface ] || continue
+      echo content > "$3/\${src%.grl}.iface"
+    done
   fi
   if [ "$FAULT" = batch ] && [ -f c_12.grl ]; then echo 'synthetic refusal' >&2; exit 1; fi
   exit 0
@@ -40,6 +51,13 @@ release=0
 while [ "$1" != -o ]; do if [ "$1" = --release ]; then release=1; fi; shift; done
 bin=$2
 mkdir -p "$GRAIL_CACHE_DIR"
+if [ "$FAULT" != no-report ]; then
+  if [ -f "$GRAIL_CACHE_DIR/built" ] && [ "$FAULT" != recompile ]; then
+    echo 'grail: cache: 12 hit, 0 miss; image linked'
+  else
+    echo 'grail: cache: 2 hit, 12 miss (runtime, core, main, helper, c_12, c_13, h_12, h_13, core, scalar, main, helper); image linked'
+  fi
+fi
 {
   echo '#!/bin/sh'
   if [ "$FAULT" = warm ] && [ "$release" = 1 ] && [ -f "$GRAIL_CACHE_DIR/built" ]; then
@@ -49,7 +67,7 @@ mkdir -p "$GRAIL_CACHE_DIR"
   fi
 } > "$bin"
 chmod +x "$bin"
-if [ "$release" = 1 ]; then touch "$GRAIL_CACHE_DIR/built"; fi
+touch "$GRAIL_CACHE_DIR/built"
 `, { mode: 0o755 });
 
   function run(fault, batch, failure) {
@@ -78,6 +96,9 @@ if [ "$release" = 1 ]; then touch "$GRAIL_CACHE_DIR/built"; fi
     }
   }
   run('none', 2);
+  run('no-report', 2, /valid_cache_report/);
+  run('recompile', 2, /valid_cache_warm/);
+  run('no-iface', 2, /valid_iface_missing/);
   run('batch', 2, /valid_check_fail/);
   run('missing', 2, /valid_missing_cases/);
   run('warm', 2, /llvm-release-warm/);
@@ -88,7 +109,7 @@ if [ "$release" = 1 ]; then touch "$GRAIL_CACHE_DIR/built"; fi
     assert.equal(result.status, 1);
     assert.match(result.stdout, /invalid_wrong_diagnostic/);
   }
-  console.log('generator: clean control, batch-only refusal, missing case, cold/warm LLVM, wrong diagnostic code and line OK');
+  console.log('generator: clean control, batch-only refusal, missing case, cold/warm LLVM, cache and .iface receipts, wrong diagnostic code and line OK');
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
