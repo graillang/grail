@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// B2.3 evidence at 56e952302, NOT an ownership verifier or a phase gate.
+// B2.3 ownership evidence, NOT an ownership verifier or a phase gate.
 // From the repo root: bun tools/audit-mir-ownership.mjs /absolute/path/to/grail [--test] [--keep]
 // Exit 1: reproduced blockers. --test exits 0 for that exact reproduction only.
 // Exit 2: evidence changed or a probe failed; inspect, don't infer completeness.
@@ -7,7 +7,7 @@
 //
 // design-completion.md:319 and blood-dialectic/joint-decision.md:78 require sole MIR.
 // phase9-joint-recommendation.md:29 recommends deferral. native.grl:118653,119587,119731:
-// native/llvm don't enable the bridge; even the MIR paths keep native remainders.
+// native/llvm without explicit MIR flags do not enable the bridge. MIR paths keep native remainders.
 // mir_bridge::end_func optimizes *before* mir::verify_func (structural); unsupported
 // bodies can disappear or become extern. declare_missing_callees even synthesizes
 // declarations from uses. These are not source ownership contracts.
@@ -76,8 +76,10 @@ function compile(id, backend, source, { strict = true, error, dumpOnly = false }
   const out = join(tmp, `${id}.${backend}.s`);
   const options = backend === "native" ? [] : [`--backend=${backend}`];
   if (dumpOnly || backends.includes(backend)) options.push("--dump-mir");
-  options.push("--mir-stats");
-  if (strict) options.push("--mir-strict");
+  if (dumpOnly || backends.includes(backend)) {
+    options.push("--mir-stats");
+    if (strict) options.push("--mir-strict");
+  }
   const result = spawnSync(grail, [...options, out, source], {
     cwd: root, encoding: "utf8", timeout: 10000,
     env: { ...process.env, GRAIL_HOME: root, TMPDIR: tmp, SDL_AUDIODRIVER: "dummy" },
@@ -196,16 +198,22 @@ function collision(p) {
 function coverage(id, file, { lowered, closures = 0, helpers = 0, bypass = [], skip, external }) {
   const baseline = labels(compile(id, "native", file));
   const reports = backends.map(backend => {
-    const r = compile(id, backend, file, { strict: !skip });
+    const r = compile(id, backend, file, { strict: !(skip || helpers || closures || bypass.length) });
     const where = `${backend}/${id}`;
     assert.deepEqual([...r.bodies, ...r.native].sort(), baseline, where);
     assert.equal(r.bodies.length, lowered, where);
-    assert.deepEqual(r.skips, skip ? [`${skip}: movq`] : [], where);
-    if (skip) {
+    const expectedSkips = [
+      ...(skip ? [`${skip}: movq`] : []),
+      ...bypass.map(n => `${n}: native function ABI`),
+      ...r.native.filter(n => n.startsWith(".")).map(n => `${n}: native drop helper`),
+      ...r.native.filter(n => n.startsWith("f_8_.closure_")).map(n => `${n}: native closure body`),
+    ].sort();
+    assert.deepEqual(r.skips.slice().sort(), expectedSkips, where);
+    if (expectedSkips.length) {
       const log = compile(`${id}-strict`, backend, file, {
-        error: "error: --mir-strict: 1 function(s) were not lowered to MIR",
+        error: `error: --mir-strict: ${expectedSkips.length} function(s) were not lowered to MIR`,
       });
-      assert(log.includes(`  skip ${skip}: movq`), where);
+      for (const reason of expectedSkips) assert(log.includes(`  skip ${reason}`), where);
     }
     const ext = matches(r.mir, /^extern fn @([^ (]+)\(/gm);
     const calls = matches(r.mir, /(?:call|func\.addr) @([^ (\n]+)/g);
@@ -224,10 +232,10 @@ function coverage(id, file, { lowered, closures = 0, helpers = 0, bypass = [], s
   });
   assert.deepEqual(reports[0], reports[1], `${id}: coverage differs across backends`);
   const r = reports[0];
-  console.log(`GAP ${id}: lowered=${lowered} skipped=${r.skips.length} strict=${skip ? "rejected" : "accepted"}`);
+  console.log(`GAP ${id}: lowered=${lowered} skipped=${r.skips.length} strict=${r.skips.length ? "rejected" : "accepted"}`);
   console.log(`  native only: ${r.native.join(", ")}`);
   console.log(`  of which MIR extern: ${r.asExtern.join(", ") || "none"}`);
-  if (skip) console.log(`  reported skip: ${r.skips[0]}`);
+  if (skip) console.log(`  source skip: ${r.skips.find(s => s.startsWith(skip + ":"))}`);
 }
 
 try {
@@ -238,7 +246,34 @@ fn as_shape(s: &Square) -> &dyn Shape { return s; }`);
   const ordinary = input("ordinary", pairs[0].program(true, false));
   assert.match(compile("ordinary", "native", ordinary), /^f_4_main_call:$/m);
   assert.match(compile("ordinary", "llvm", ordinary), /^define .*@"f_4_main_call"\(/m);
-  console.log("BYPASS native and llvm emit call() with --mir-stats --mir-strict but no bridge stats");
+  console.log("BASELINE native and llvm still emit call() without a MIR request");
+  // Stats and strictness also work without --dump-mir or a MIR backend. These must
+  // not silently bypass the bridge or change the assembly that is kept.
+  for (const backend of ["native", "llvm"]) {
+    const flags = backend === "native" ? [] : ["--backend=llvm"];
+    const file = join(root, "compiler/tests/closures.grl");
+    const reference = compile("reference", backend, file);
+    for (const option of ["--mir-stats", "--mir-strict"]) {
+      // LLVM encodes the output path: use the same path for the byte comparison.
+      const output = join(tmp, `reference.${backend}.s`);
+      for (const suffix of ['', '.ll']) rmSync(output + suffix, { force: true });
+      const result = spawnSync(grail, [...flags, option, output, file], {
+        cwd: root, encoding: "utf8", timeout: 10000,
+        env: { ...process.env, GRAIL_HOME: root, TMPDIR: tmp, SDL_AUDIODRIVER: "dummy" },
+      });
+      if (result.error) throw result.error;
+      const log = result.stdout + result.stderr;
+      if (option === "--mir-stats") {
+        assert.equal(result.status, 0, log);
+        assert(log.includes("mir-stats: lowered=4 skipped=15"), log);
+        assert.equal(read(backend === "llvm" ? output + ".ll" : output), reference);
+      } else {
+        assert.equal(result.status, 1, log);
+        assert(log.includes("error: --mir-strict: 15 function(s) were not lowered to MIR"), log);
+        assert(!existsSync(output) && !existsSync(output + '.ll'));
+      }
+    }
+  }
   console.log("Comparing mir-native and mir-llvm; identical findings required:");
   for (const p of pairs) collision(p);
   coverage("dyn", dyn, { lowered: 2, bypass: ["f_4_main_as_shape"], external: 0 });
@@ -246,13 +281,17 @@ fn as_shape(s: &Square) -> &dyn Shape { return s; }`);
   coverage("borrows", join(root, "compiler/tests/borrows.grl"), { lowered: 6, helpers: 6, external: 1 });
   const drop = join(root, "tests/loans/drop_branches.grl");
   coverage("drop_branches", drop, { lowered: 2, helpers: 4, skip: "f_4_main_run", external: 1 });
-  // native.grl:2371 only marks unmirrored asm unsupported when backend >= 2.
+  // A diagnostic dump is subject to the same completeness test as a MIR backend.
   for (const backend of ["native", "llvm"]) {
-    const bodies = compile("dump-only", backend, drop, { dumpOnly: true });
-    assert.equal(bodies.length, 3);
-    assert(bodies.includes("f_4_main_run"));
+    const bodies = compile("dump-only", backend, drop, { dumpOnly: true, strict: false });
+    assert.equal(bodies.length, 2);
+    assert(!bodies.includes("f_4_main_run"));
+    const log = compile("dump-strict", backend, drop, {
+      dumpOnly: true, error: 'error: --mir-strict: 5 function(s) were not lowered to MIR',
+    });
+    assert(log.includes("  skip f_4_main_run: movq"));
   }
-  console.log("DUMP ONLY drop_branches: native and llvm report lowered=3 skipped=0 strict=accepted");
+  console.log("DUMP ONLY drop_branches: native and llvm report lowered=2 skipped=5 strict=rejected");
   console.log("B2.3 BLOCKED: reproduced ownership information loss and incomplete MIR coverage.");
   process.exitCode = flags.includes("--test") ? 0 : 1;
 } catch (e) {

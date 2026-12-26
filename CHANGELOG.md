@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR statistics and strict mode:** report bypassed function ABIs, native-only closures and generated drop helpers. Explicit requests activate coverage tracking without a MIR backend; diagnostic dumps no longer count unmirrored instructions as lowered. `bun tools/audit-mir-ownership.mjs /absolute/path/to/grail --test` checks both emitters and ordinary output parity.
 - **Scratch app tests:** run reviewed Mothership, Borg and Abundance tests in private Linux environments and record separate build and execution results, including the failing pre-migration control. [Evidence](docs/design/phase9-own-tests.md).
 - **Gate 4 evidence:** pin and verify the compiler, library, generator and paired test settings. Resume from complete per-round receipts, preserve failed attempts and avoid repeated generator states. [Runner instructions](tools/gate4.md).
 - **Reactor regression:** check that a compute-only scheduler has not initialized I/O, then verify first-use initialization, reuse of its handle and the io_uring/forced-epoll selection. No runtime change.
