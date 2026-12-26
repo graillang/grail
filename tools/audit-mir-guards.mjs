@@ -265,7 +265,7 @@ function surviving(mir, checks, indexed, matched) {
   return { present, shadowOnly: checks.size - present };
 }
 
-export function inventory(mir, shadow, typed, source, { requireTyped = false, sources } = {}) {
+export function inventory(mir, shadow, typed, source, { requireTyped = false, sources, templates } = {}) {
   const results = () => ({ checked: 0, proved: 0, rejected: 0, skipped: 0 });
   const decisionsByStatus = () => ({ checked: 0, gap: 0, fallback: 0 });
   const all = results(), withTyped = results(), withSource = results();
@@ -283,7 +283,7 @@ export function inventory(mir, shadow, typed, source, { requireTyped = false, so
   const report = { declarations, bindings, inputs, all, withTyped, withSource,
     withoutTyped: checks.size - indexed.size, withoutSource: checks.size - used.size };
   if (requireTyped) report.surviving = surviving(mir, checks, indexed, matched);
-  if (sources) report.origins = origins(sources, records, matched);
+  if (sources || templates) report.origins = origins(sources, records, matched, templates);
   return report;
 }
 
@@ -291,12 +291,19 @@ if (import.meta.main) {
   const args = process.argv.slice(2);
   const requireTyped = args[0] === '--require-typed';
   if (requireTyped) args.shift();
+  const templates = new Map();
+  while (args[0] === '--template') {
+    const [, label, dump] = args.splice(0, 3);
+    assert.ok(label?.endsWith('.iface') && dump && !templates.has(label), 'expected --template UNIQUE.iface DUMP');
+    templates.set(label, readFileSync(dump));
+  }
   const [file, ...extra] = args;
   if (!file || file.startsWith('--') || (extra.length && (extra[0] !== '--sources' || extra.length < 2))) {
-    throw Error('usage: bun tools/audit-mir-guards.mjs [--require-typed] OUTPUT.mir [--sources INPUT.grl ...]');
+    throw Error('usage: bun tools/audit-mir-guards.mjs [--require-typed] [--template FILE.iface DUMP]... OUTPUT.mir [--sources INPUT.grl ...]');
   }
   const sources = extra.length ? new Map(extra.slice(1).map(path => [path, readFileSync(path)])) : null;
   const read = suffix => readFileSync(file + suffix, 'utf8');
-  const report = inventory(read(''), read('.shadow'), read('.typed'), read('.shadow.source'), { requireTyped, sources });
+  const report = inventory(read(''), read('.shadow'), read('.typed'), read('.shadow.source'),
+    { requireTyped, sources, templates: templates.size ? templates : null });
   console.log(JSON.stringify(report, null, 2));
 }

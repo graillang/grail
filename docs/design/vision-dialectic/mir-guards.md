@@ -1076,3 +1076,43 @@ Before: `a72392094` failed two new tests. Now 12/12, 110 assertions
 including stale names, different operands and UTF-8 byte positions.
 56 standalone dumps; 28 linked t16 guard cases check the scratch input
 bytes as well. Strict 2,315/2,315. No compiler, library or generator change.
+
+## Checking a replayed template
+
+Provide the **exact** interface label and a fresh `grail iface dump` from
+that interface. Repeat `--template LABEL DUMP` before the MIR filename
+for multiple interfaces. The label is not opened by the audit. Dump text
+is trusted input, not a way to verify a binary interface's integrity.
+
+```sh
+D=$(mktemp -d)
+mkdir "$D/ifaces"
+printf 'module arith;\npub fn bumped<T>(x: u64, _v: T) -> u64 { x + 1 }\n' > "$D/arith.grl"
+printf 'use arith;\nfn main() { assert(arith::bumped(42, true) == 43); }\n' > "$D/main.grl"
+"$G" --no-entry --emit-interface "$D/ifaces" "$D/library.s" "$D/arith.grl"
+I="$D/ifaces/arith.iface"
+"$G" iface dump "$I" > "$D/arith.dump"
+"$G" --use "$D/ifaces" --dump-mir --backend=mir-native "$D/main.s" "$D/main.grl"
+bun tools/audit-mir-guards.mjs --require-typed --template "$I" "$D/arith.dump" "$D/main.s.mir"
+```
+
+All four dump paths give `origins.templates.checked = 1`. Replacing `x + 1`
+by `x - 1` only in the dump fails at `1:40`. `1eb915ec3` failed the new
+lookup test. `bun test tools/audit-mir-guards.test.mjs`: 14/14, 122
+assertions, including two same-named inherent methods and ambiguous
+implementations. All 56 fixture dumps and strict 2,315/2,315 passed.
+
+Format 31. Match the module, function and owner **before** reading the
+operator position. Decode ordinary instantiated symbols and named
+inherent owners. The implementation digest is opaque to this reader;
+accept only a unique contract name and method in the interface. An
+ambiguous implementation stays unmapped. Never use a matching line or
+byte to choose between candidate bodies.
+
+The `066ab3ae9` Abundance main-unit replay supplied `abundance_sky_model`,
+`chan`, `hashmap`, `rc`, `sync` and `thread` dumps in addition to the
+original `.grl`. Of the 137 previously unmapped rows, 83 checked, 34 gap
+and 16 fallback positions match template bytes. Four `thread` fallback
+rows for `drop` remain unmapped: `Thread` and `ScopedThread` both implement
+`Drop`. This does not change `origins.verified` or the two matched source
+plans. It is not a proof of safety or of complete source coverage.

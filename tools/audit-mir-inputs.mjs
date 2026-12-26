@@ -1,6 +1,7 @@
 // The caller supplies the input bytes. A path in the report is only a key,
 // never a filename to open. Use byte offsets, including inside UTF-8 comments.
 import assert from 'node:assert/strict';
+import { templateInputs } from './audit-mir-templates.mjs';
 
 function input(bytes) {
   const lines = [0];
@@ -126,14 +127,22 @@ function verifyPlan(symbol, { bytes, offset }, { start, end, nodes, root, arity 
   assert.ok(pos === words.length && next === nodes.length, 'incomplete source match');
 }
 
-export function origins(sources, typed, matched) {
+export function origins(sources, typed, matched, templates) {
+  const imported = templates && templateInputs(templates);
   const files = new Map(), seen = new Set();
-  for (const [path, bytes] of sources) files.set(Buffer.from(path).toString('hex'), input(bytes));
+  for (const [path, bytes] of sources ?? []) files.set(Buffer.from(path).toString('hex'), input(bytes));
   const counts = () => ({ checked: 0, gap: 0, fallback: 0 });
   const result = { verified: counts(), unmapped: counts(), plans: 0 };
+  if (imported) result.templates = counts();
   for (const row of typed) {
     const [, fn, path, line, col, op] = row, file = files.get(path);
-    if (!file) { result.unmapped[row.at(-1)]++; continue; }
+    if (!file) {
+      const lines = imported?.lookup(path, fn);
+      if (!lines) { result.unmapped[row.at(-1)]++; continue; }
+      assert.equal(lines[line - 1]?.charCodeAt(col - 1), +op, `template byte: ${fn} at ${line}:${col}`);
+      result.templates[row.at(-1)]++;
+      continue;
+    }
     assert.equal(file.bytes[file.offset(line, col)], +op, `source byte: ${fn} at ${line}:${col}`);
     seen.add(path);
     result.verified[row.at(-1)]++;
@@ -144,6 +153,7 @@ export function origins(sources, typed, matched) {
     seen.add(plan.path);
     result.plans++;
   }
-  assert.ok(seen.size && seen.size === files.size, 'source supplied without a typed site or matched plan');
+  imported?.finish();
+  assert.ok((seen.size || templates?.size) && seen.size === files.size, 'source supplied without a typed site or matched plan');
   return result;
 }

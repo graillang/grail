@@ -264,3 +264,63 @@ test('check typed operator bytes even outside matched bodies; never read paths f
     expect(() => fromBytes(text, rawPlan, rawInputs + extra.replace('6 4', bad))).toThrow();
   }
 });
+
+
+const iface = `grail-interface 31
+module unit
+source "ignore.grl"
+fn unit::value <1> (...) -> u64
+body
+|fn value<T>(x: u64) -> u64 { x + 1 }
+inherent unit::One params=1 lifetimes=0
+  fn value <1> (...) -> u64
+  body
+  |fn value(&self, x: u64) -> u64 {
+  |    x + 1
+  |}
+inherent unit::Two params=1 lifetimes=0
+  fn value <1> (...) -> u64
+  body
+  |fn value(&self, x: u64) -> u64 {
+  |    x - 1
+  |}
+`;
+const virtual = key => Buffer.from(`unit.iface:${key}`).toString('hex');
+const instance = 'f_18_.inherent$unit$One_value$1234567890abcdef';
+const templated = `word ${instance} ${virtual('.inherent_27::value')} 2 7 43 2 3 0 gap\n`;
+function fromDump(text, records = templated) {
+  return inventory(mir, '', records, 'grail source 1\n', {
+    templates: new Map([['unit.iface', Buffer.from(text)]]),
+  }).origins;
+}
+
+test('virtual origin chooses a unique owner and template before reading the operator', () => {
+  expect(fromDump(iface).templates.gap).toBe(1);
+  expect(() => fromDump(iface, templated.replace('$One', '$Two'))).toThrow();
+  expect(() => fromDump(iface, templated.replace('f_18_', 'f_17_'))).toThrow();
+  expect(() => fromDump(iface, templated.replace(virtual('.inherent_27::value'), virtual('unit::value')))).toThrow();
+  expect(() => fromDump(iface.replace('unit::Two', 'unit::One'))).toThrow();
+  expect(() => fromDump(iface.replace('interface 31', 'interface 30'))).toThrow();
+  expect(() => fromDump(iface.replace('module unit', 'module wrong'))).toThrow();
+  expect(() => fromDump(iface.replace('    x + 1', '    x / 1'))).toThrow();
+});
+
+
+test('an ambiguous impl cannot be selected by the operator being checked', () => {
+  const impl = `impl .builtin::Drop for (named unit::One (tparam 0 0 [])) params=1 lifetimes=0
+  fn drop <1> (...) -> ()
+  body
+  |fn drop(&mut self) {
+  |    x + 1
+  |}
+`;
+  const label = 'f_32_.impl$unit$Drop$0123456789abcdef_drop$1234567890abcdef';
+  const row = `word ${label} ${virtual('.impl_11::drop')} 2 7 43 2 3 0 fallback\n`;
+  expect(fromDump(iface + impl, row).templates.fallback).toBe(1);
+  const both = iface + impl + impl.replace('One', 'Two').replace('x + 1', 'x - 1');
+  const counts = fromDump(both, row);
+  expect(counts.unmapped.fallback).toBe(1);
+  expect(counts.templates.fallback).toBe(0);
+  const plain = `word f_4_unit_value$0123456789abcdef ${virtual('unit::value')} 1 32 43 2 3 0 gap\n`;
+  expect(fromDump(both, plain).templates.gap).toBe(1);
+});

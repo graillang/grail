@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Guard audit:** `--template FILE.iface DUMP` checks virtual positions using explicitly supplied interface dumps. Report ambiguous implementations separately from matches.
 - **Guard audit:** `--sources` checks typed operator bytes against caller-supplied files and independently parses matched word and array declarations. Linked guard tests require this comparison.
 - **Guard audit:** replay the data flow of matched word and array bodies in final MIR. Reject dropped divisor checks without an earlier guard of the same value or a nonzero constant.
 - **Guard inventory:** add `--require-typed` to require typed witnesses for all shadow guards and reconcile surviving MIR checks. Run it on all 28 linked guard fixtures in table 16.
