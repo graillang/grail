@@ -275,3 +275,20 @@ Before their respective changes, four handle/slice cells failed for missing
 bodies (38/42), two unit cells failed for void locals or LLVM codegen (42/44)
 and two checked-counter cells failed for missing bodies (44/46). A fallback
 that happens to return the right answer cannot pass.
+
+## Arithmetic source and operand controls
+
+`bun tests/mir/check-sites.mjs "$G"` independently parses the source
+expressions in `check-sites.grl`. Compare the ordered arithmetic operands,
+widths, signedness and result flow with the MIR, without depending on SSA
+numbers. For each of the four compiler modes, the test accepts the direct
+and linked dumps, executes the binary, and rejects 14 corrupt dumps and
+four source-only edits. Changing the guarded value, swapping operands,
+narrowing the result or dividing by a different value all passed the
+previous location-only oracle. Both t16 `sites` cells use the stronger check.
+
+This is a fixture oracle, **not** a general source-obligation counter or a
+proof of CFG semantics. It models these straight-line expressions, the
+zero branch of signed remainder, and the fixture's single vector cell.
+It does not prove comparison predicates, dominance, loop facts or arbitrary
+aliases. Nothing is elided by this test.

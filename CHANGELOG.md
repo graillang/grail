@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR validation:** check arithmetic dataflow as well as operator locations. Catch swapped operands, changed widths or signs and guards that protect a different divisor.
 - **Validation receipts:** record the 2,236-cell matrix, 40/41 selected offline tests and coverage of the three apps on the checked-counter compiler. Abundance reached 95.12%; Borg still needed 464 checks.
 - **Linked MIR coverage:** require opaque handles, byte views, unit values and checked counters on both emitters in the strict composition matrix (2,236 passing cells).
 - **Checked atomics:** lower checked unsigned word fetches with retry, observed values and failure order intact. Overflow returns `None` without a write.
