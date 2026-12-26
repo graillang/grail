@@ -264,3 +264,14 @@ old values, overflow and underflow traps from `expect`, narrow-cell fallback,
 rejected borrowed moves, and both release loops and acquire fences in the
 actual `Arc<u64>` destructor. The checked fixture gains four MIR bodies
 (`retain`, `release`, `edges`, `main`); `change` was already present.
+
+## Linked replay through checked atomics
+
+On `c7eb22dd3` the strict t16 subtable runs **46/46** and the full matrix
+**2,236/2,236**. Use `bun tools/test-composition.mjs --strict --table t16`
+then repeat without `--table t16`. The new linked cells require the declared
+MIR bodies, exact output, no void locals and both checked counter aborts.
+Before their respective changes, four handle/slice cells failed for missing
+bodies (38/42), two unit cells failed for void locals or LLVM codegen (42/44)
+and two checked-counter cells failed for missing bodies (44/46). A fallback
+that happens to return the right answer cannot pass.

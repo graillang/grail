@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Linked MIR coverage:** require opaque handles, byte views, unit values and checked counters on both emitters in the strict composition matrix (2,236 passing cells).
 - **Checked atomics:** lower checked unsigned word fetches with retry, observed values and failure order intact. Overflow returns `None` without a write.
 - **C handle arguments:** pass an opaque handle as one SysV word without relaxing source checks or accepting handle outputs.
 - **Unit storage:** do not load, store or allocate `void` for a unit binding. Keep side effects and reject void locals in the MIR verifier.

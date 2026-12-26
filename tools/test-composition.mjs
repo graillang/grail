@@ -880,9 +880,13 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['map', 'mir/map-value', ['snap', 'signed', 'number', 'keep', 'main'], ''],
       ['bytes', 'mir/byte-store', ['set', 'inc', 'fill', 'typed', 'main'], '', ['']],
       ['atom', 'mir/atomic-word', ['access', 'change', 'update', 'exchange', 'field', 'main'], '', ['']],
+      ['atom_checked', 'mir/atomic-checked', ['retain', 'release', 'change', 'edges', 'main'], '', ['']],
       ['atom_nest', 'mir/atomic-nest', ['inspect', 'read', 'main'], ''],
       ['alloc', 'mir/alloc', ['blocks', 'count', 'uninit', 'record', 'main'], '', ['']],
+      ['ffi_handles', 'mir/ffi-handles/handles', ['close', 'select', 'main'], ''],
+      ['ffi_slices', 'mir/ffi-slices/views', ['read_buf', 'put_data', 'split', 'main'], ''],
       ['ffi_args', 'mir/ffi-args/args', ['open', 'write', 'call7', 'nonnull', 'signed_value', 'main'], ''],
+      ['unit', 'mir/unit-call', ['tick', 'work', 'main'], ''],
       ['sites', 'mir/check-sites', ['unsigned', 'signed', 'updates', 'main'], ''],
       ['float_mask', 'simd/mir_f64_mask', ['pair', 'quad', 'main'],
         '-0 8\nNaN inf\n1 -0 2 -1\n2 13 0 2 9 11\n9\ninf NaN -0 1\n8 7 1 9 4 12\n5'],
@@ -897,9 +901,9 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
         runArgs,
         checkSites: name === 'sites',
-        cShim: name === 'ffi_words' ? join(root, 'tests/mir/ffi-words/shim.c')
-          : name === 'ffi_args' ? join(root, 'tests/mir/ffi-args/shim.c') : null,
+        cShim: name.startsWith('ffi_') ? join(root, 'tests/mir', name.replace('_', '-'), 'shim.c') : null,
         trapArgs: name === 'arithmetic' ? [['x', 'arithmetic overflow'], ['xxxx', 'division by zero']]
+          : name === 'atom_checked' ? [['x', 'count underflow'], ['xx', 'count overflow']]
           : name === 'atom' ? [['x', 'division by zero']]
           : name === 'alloc' ? [['x', 'address <misaligned> is not 8-byte aligned for this raw pointer access (use read_unaligned/write_unaligned)']]
           : name === 'bytes' ? [['x', 'index out of bounds'], ['xx', 'index 5 out of bounds for length 5'],
@@ -997,6 +1001,9 @@ async function runCellBody(compiler, workRoot, c, dir) {
     const missing = c.mirBodies.filter(name => !dump.includes(`\nfn @f_4_main_${name}(`));
     if (missing.length) {
       return { ...c, status: 'FAIL_COMPILE', detail: `missing MIR bodies: ${missing.join(', ')}` };
+    }
+    if (/^  local \$\d+ .*: void$/m.test(dump)) {
+      return { ...c, status: 'FAIL_COMPILE', detail: 'void is a return type, not a local storage type' };
     }
     if (c.checkSites) {
       try { checkSites(c.source, srcPath, dump); } catch (e) {
