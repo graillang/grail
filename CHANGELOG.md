@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Unsigned byte masks:** lower `u8x16.ge` on both MIR paths, including hashmap insertion. Compare all 65,536 byte pairs and keep unsupported vector shapes on fallback.
 - **Owned vector truncation:** keep the concrete dropper address and effect edge in MIR for clear and truncate; prove ordered drops on word and inline vectors without counting native helper bodies as lowered.
 - **Verification:** link the two first-warm regressions and complete three-app build and check evidence to `a61cf5b5f`. The million-program gate has a separate zero-based pin.
 - **First warm build:** reuse verified standard-library discovery edges without recompiling provisional graphs. Both seed 700003 regressions now hit all final units with zero misses. The 17-table composition matrix passes 2,210/2,210.

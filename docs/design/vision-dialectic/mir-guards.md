@@ -81,3 +81,14 @@ A no-allocation caller with an allocating drop still fails with E6221. Plain
 words and byte vectors do not acquire a helper. The native glue itself still
 counts as skipped: `--mir-strict` correctly rejects the owned unit even
 though all four source bodies are present. This is not an ownership proof.
+
+## Unsigned byte comparisons
+
+`bun tests/simd/mir_u8x16.mjs "$G"` requires actual `simd.ge.u8x16` and
+`simd.bitmask` in `hashmap::insert_slow` and the test probes on both MIR
+backends. x86 tests `min_unsigned(x,y) == y`; LLVM uses `icmp uge` and
+sign-extends the one-bit mask. `mir_u8x16_ge.grl` checks all 65,536 pairs
+and both orders of a mixed vector (59227 and 31413). The previous compiler
+skipped both compare bodies. Mixed-support tests still require four honest
+skips: unsigned `lt`, wider lanes, mask splat and mask negation. The same
+`ge` case that formerly had to fall back must now be a definition.

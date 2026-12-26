@@ -77,11 +77,16 @@ function check(backend) {
     assert.match(body(mixed.mir, `f_4_main_${fn}`), /simd\.eq\.u8x16 [^]*simd\.bitmask /);
   }
 
+  const allPairs = build('_ge', '59227 31413\n');
+  for (const fn of ['compare', 'mixed']) {
+    assert.match(body(allPairs.mir, `f_4_main_${fn}`), /simd\.ge\.u8x16 [^]*simd\.bitmask /);
+  }
   const rejected = run(compiler, ...flags, '--mir-strict', unit + '.negative.s', source('_fallback'));
   assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
   assert.match(rejected.stdout, /error: --mir-strict: 4 function\(s\) were not lowered to MIR/);
-  const fallback = build('_fallback', '65535 4294967295 65535 0\n');
-  for (const fn of ['unsigned_ge', 'wide', 'mask_splat', 'unsupported_mask']) {
+  const fallback = build('_fallback', '65535 0 4294967295 65535 0\n');
+  assert.match(body(fallback.mir, 'f_4_main_unsigned_ge'), /simd\.ge\.u8x16 /);
+  for (const fn of ['unsigned_lt', 'wide', 'mask_splat', 'unsupported_mask']) {
     const name = `f_4_main_${fn}`;
     assert(rejected.stdout.includes(`skip ${name}:`) && fallback.stats.includes(`skip ${name}:`), name);
     assert(fallback.mir.includes(`\nextern fn @${name}(`) && !fallback.mir.includes(`\nfn @${name}(`), name);
@@ -91,6 +96,9 @@ function check(backend) {
   const probes = [...map.mir.matchAll(/^fn @(f_7_hashmap_locate_key_idx(?:_slow)?\$\w+)\(/gm)];
   assert.equal(probes.length, 2, map.stats);
   for (const [, name] of probes) assert.match(body(map.mir, name), /simd\.eq\.u8x16 [^]*simd\.bitmask /);
+  const inserts = [...map.mir.matchAll(/^fn @(f_7_hashmap_insert_slow\$\w+)\(/gm)];
+  assert.equal(inserts.length, 1, map.stats);
+  assert.match(body(map.mir, inserts[0][1]), /simd\.ge\.u8x16 [^]*simd\.bitmask /);
   console.log(`${backend}: strict u8x16, 16 lanes, 13 guards, fallback and hashmap ok`);
 }
 try {
