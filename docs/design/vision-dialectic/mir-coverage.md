@@ -106,6 +106,29 @@ Abundance still has 4,755 checks behind `movq` and 2,463 behind `leaq`.
 These are first blockers, not additive promises of gains. **No application
 meets entry yet.** See the [executable guards](mir-guards.md).
 
+## Follow-up at `1446121ff`
+
+Compiler SHA-256 `45cd646521e78913210d807674cfcfb6eb28f51b1f1b933445c3f1ed80282ab5`.
+Same snapshots and denominators, all 627 Abundance units, no failed pass,
+no ambiguous match and no unmatched source row. The [linked controls](mir-guards.md)
+cover vector drops, byte and float masks, operator locations, raw allocations,
+atomic words and marked SysV calls. Gains are relative to `6a961a6b1`.
+
+| Application | Checks | In lowered bodies | Explicit skip | Unmatched | Coverage | Gain | Still needed for 95% |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Borg daemon | 11,201 | 9,916 | 1,249 | 36 | 88.53% | +931 | 725 |
+| Mothership native | 32,136 | 31,099 | 999 | 38 | 96.77% | +1,203 | 0 |
+| Abundance engine | 79,850 | 73,637 | 6,175 | 38 | 92.22% | +2,772 | 2,221 |
+
+Source-path coverage is 7,864/8,728 (90.10%), 29,387/30,039 (97.83%) and
+61,785/66,721 (92.60%). Mothership cleared the threshold; **the three-app
+entry gate is still open**. The C-call marker is the first uncovered operation
+for 821, 487 and 3,905 checks respectively. In Abundance this includes 2,197
+in `run_engine` alone. There are also 660 checks behind unsupported atomic
+operations or cells there. A first blocker can hide another. The dump reader
+accepts [source tables](#reading-dumps-with-source-tables), but does not award
+proof credit for them.
+
 ## Where checks were stranded at `56e952302`
 
 First line of the recorded skip reason, stripped of surrounding whitespace;

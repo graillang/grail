@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Compiler validation:** record the 2,228-cell replay, 627-unit engine capture and app executions on `1446121ff`. Mothership crossed 95% MIR coverage. Its task-counter assertion still fails, and the other two apps remain below the coverage threshold.
 - **Composition coverage:** add 18 linked MIR cells for owned drops, masks, source identities, allocations, atomics and C calls. Check the full alignment diagnostic including the low bits of the reported address.
 - **Fixed C calls:** lower marked Linux x86-64 word calls, signed 32-bit values and narrow pointer/output shapes without losing the worker handoff. Test stack order, aliasing and split LLVM code generation against offline C shims.
 - **Atomic words in MIR:** preserve evaluation order, acquire on failed compare-exchange, writable storage inside shared records and distinct native retry labels; keep unhandled widths and operations on fallback.

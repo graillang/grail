@@ -50,3 +50,35 @@ A separate `taskset -c 24-31` check of `controls.grl` on Mothership `46bb968-p3`
 ## Discovery fix
 
 `a61cf5b5f`, binary `71c43cf352b07016efd3194a9bf1a19f1e9c20b4d2f8a4d6d20830295c51c16c`, passed all three scratch builds (Mothership 47.2 s, Borg 5 bins 70.3 s, Abundance 611 inputs 282.5 s) and checks (2.3, 5.1 and 12.1 s). This is not a claim about their own test suites. See [the two unchanged-input cache regressions](gate4-generator.md).
+
+## MIR integration replay
+
+`1446121ff`, binary `45cd646521e78913210d807674cfcfb6eb28f51b1f1b933445c3f1ed80282ab5`.
+Matching compiler and runtime; all three scratch builds and checks passed,
+then the unchanged offline selections ran separately in the isolated runner.
+
+| Snapshot | Build | Check | Own tests built | Passed | Not selected |
+|---|---:|---:|---:|---:|---:|
+| Mothership `46bb968-p3` | 92.9 s | 0.8 s | 5 | 4 | 243 |
+| Borg `aa036118-p3`, five binaries | 124.7 s | 9.8 s | 5 | 5 | 26 |
+| Abundance `a8eee2844-p3`, 611 inputs | 454.3 s | 7.0 s | 31 | 31 | 962 |
+
+Replay with the three `--sample` commands above. Mothership's `controls.grl`
+again exited 134, both operands zero at 302:5, called from 340:5. The other
+four selected programs ran successfully. This is 40/41 selected executions,
+not a pass of the app gate.
+
+### Separate compiler regression baselines
+
+With `SDL_AUDIODRIVER=dummy GRAIL_JOBS=1`, run `bun tools/test-native.mjs x86_64 --jobs J --shard i/12` for `i` from 1 through 12. All 12 processes
+exited zero on each baseline. The position stripes partition the same 4,340
+entries: eight stripes of 362 and four of 361, counting skips.
+
+* `GRAIL_BACKEND=llvm`, J=8, compiler and corrected corpus as at `91e78c277`:
+  4,075 passed, 0 failed, 265 skipped.
+* `GRAIL_BACKEND=native`, J=5, `GRAIL_TEST_COMPILER` pinned to the earlier
+  integration `2f7cfe43a06bbcb5cb1941cc4a0d14031ccfbc1eee01758a9d7775964d3646e1`:
+  4,316 passed, 0 failed, 24 skipped.
+
+These are not a two-backend result for a single pin. Neither baseline
+substitutes for the release gate.
