@@ -15,7 +15,55 @@ fn count(hay: &[u8], needle: &[u8]) -> u64 {
     return seen;
 }
 
+// Endpoints and the first value outside each range. Deliberately keep
+// unsafe operations in MIR; this test inspects evidence without executing.
+fn intervals() {
+    mut m := mir::new_module("ranges", mir::TARGET_LINUX_X64);
+    word := m.types.t_u64;
+    ty := []u64[word];
+    names := [][]u8["x".bytes().to_vec()];
+    fid := mir::add_func(&mut m, "limits", word, &ty, &names, false);
+    f := &mut m.funcs[fid];
+    bb := mir::add_block(&mut f, "entry");
+    x := mir::emit_param(&mut f, bb, 0, 0);
+    byte := mir::emit_const_int(&mut f, bb, word, 255, 0);
+    base := mir::emit_const_int(&mut f, bb, word, 256, 0);
+    zero := mir::emit_const_int(&mut f, bb, word, 0, 0);
+    factor := mir::emit_const_int(&mut f, bb, word, u64::MAX / 255, 0);
+    above := mir::emit_const_int(&mut f, bb, word, u64::MAX / 255 + 1, 0);
+    mask := mir::emit(&mut f, bb, mir::OP_AND, word, byte, x, 0, 0, 0, 0);
+    high := mir::emit(&mut f, bb, mir::OP_OR, word, x, base, 0, 0, 0, 0);
+    maybe := mir::emit(&mut f, bb, mir::OP_OR, word, zero, x, 0, 0, 0, 0);
+    rem := mir::emit(&mut f, bb, mir::OP_REM, word, x, base, 0, 0, 0, 0);
+    _ := mir::emit_bounds_check(&mut f, &m.types, bb, mask, high, 1, 1);
+    _ := mir::emit_bounds_check(&mut f, &m.types, bb, mask, byte, 2, 2);
+    _ := mir::emit_overflow_check(&mut f, bb, word, mir::OP_MUL, mask, factor, 3, 3);
+    _ := mir::emit_overflow_check(&mut f, bb, word, mir::OP_MUL, mask, above, 4, 4);
+    _ := mir::emit_zero_check(&mut f, &m.types, bb, high, 5, 5);
+    _ := mir::emit_zero_check(&mut f, &m.types, bb, maybe, 6, 6);
+    _ := mir::emit_bounds_check(&mut f, &m.types, bb, rem, base, 7, 7);
+    _ := mir::emit_bounds_check(&mut f, &m.types, bb, rem, byte, 8, 8);
+    mir::term_ret(&mut f, bb, x, 0);
+    assert(mir::verify_promoted(&mut f, &m.types).len() == 0);
+    mut out := []u8();
+    mir_shadow::inspect(&f, &m.types, &mut out);
+    assert(count(out, " 4 0 proved\n") == 4);
+    assert(count(out, " 0 0 checked\n") == 4);
+    // The safe/unsafe order matters as much as the counts.
+    mut rows := 0;
+    for i in out.len() {
+        if out[i] == 10 {
+            assert(i >= 7);
+            if rows % 2 == 0 { assert(count(out[i - 6..i], "proved") == 1); }
+            else { assert(count(out[i - 7..i], "checked") == 1); }
+            rows += 1;
+        }
+    }
+    assert(rows == 8);
+}
+
 fn main() {
+    intervals();
     mut m := mir::new_module("shadow", mir::TARGET_LINUX_X64);
     word := m.types.t_u64;
     ps := []u64[word, word];

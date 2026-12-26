@@ -547,3 +547,46 @@ syn4000 13.898 G, ratio 3.93; syn1000 build cold 17.144 G and edited
 4.924 G. No claim for the separate Wave C target of ≤9 G. Neither
 `check` invocation requests a shadow dump, and these are **not** timings
 of replacing the production prover.
+
+## One-step unsigned ranges
+
+Rule 4 uses a zero witness: neither proposed intervals nor solver facts
+are inputs to the checker. The checker independently reads the guard’s two
+definitions (one for a zero check) and at most **one** layer of operands.
+A plain word spans 0 through `u64::MAX`. Literals, masks (`&` and `|`),
+remainder by a positive literal, logical right shift by a literal below 64,
+and zero extension of unsigned 8-, 16- or 32-bit values can tighten an
+endpoint. No signed inference, recursive search, inferred load equality,
+loop reasoning or change to the work budgets. A malformed premise cannot
+stand for an empty range. Rule 1 still requires literal operands.
+
+For `[a,b]`, `[c,d]`, accept `b < c` for indexing, `a > 0` for nonzero,
+`b <= MAX - d` for addition, `d <= a` for subtraction and
+`d == 0 || b <= MAX / d` for multiplication. Checks are **not** elided.
+The [direct suites](#first-shadow-pass-on-typed-mir) pass in both modes:
+126 checker assertion sites including changed masks, counts, flags, stale
+operands and types; eight additional alternating solver controls cover the
+safe endpoint and first unsafe product, bounds, remainders and divisors.
+`bun tests/mir/range.mjs "$G"` on all four paths: three real guards with
+accepted proofs, one unsafe product still checked, six corruptions rejected,
+linked execution correct. No credit for the fixture’s front-end discharges.
+The new t16 cells failed with `9e52be269` (60/62) and passed with this
+change (62/62; 2,252/2,252 strict overall). Also 57/57, 6/6, 107/107
+refusals and 89/89 forged facts with both positive controls.
+
+Binary `e7782897427f341fcb1c20e3f4e621f01738924b9e591e27c1c7564fb607ba58`,
+[same replay protocol](#shadow-replay). All 19,895 shadow rows retained
+identical guard IDs, locations, opcodes, types and operands. Only these 70
+previously unclaimed guards changed status; all 70 point to their actual
+operator token. The 10 previous constant proofs still pass. Rejections,
+skips and any unsupported code get **no** credit.
+
+| Input | New proofs (+ / − / ×) | Rejected proposals | Total proofs |
+|---|---:|---:|---:|
+| Borg daemon | 18 / 1 / 12 | 5 | 31 |
+| Mothership native | 9 / 1 / 8 | 16 | 28 |
+| Abundance main only | 0 / 0 / 0 | 0 | 0 |
+
+Byte-identical combined assembly, final MIR, native MIR assembly and LLVM IR
+on all three replays. Scratch builds (Mothership, Borg, Abundance):
+51.9 / 85.7 / 274.1 s; `check`: 0.7 / 10.3 / 6.3 s.

@@ -92,33 +92,83 @@ fn inspect(f: &mir::MirFunc, dst: u64, guard: u64, pos: &mut []u64) -> bool {
     return (next == n) && (reached[dst] != 0);
 }
 
-fn word(f: &mir::MirFunc, tt: &mir::MirTypeTable, pos: &[u64], v: u64, use_id: u64) -> bool {
+fn live(f: &mir::MirFunc, pos: &[u64], v: u64, use_id: u64) -> bool {
     if (v == 0) || (v >= pos.len()) || (pos[v] == 0) { return false; }
     x := &f.insts[v - 1];
-    if x.dead || (x.ty != tt.t_u64) || (x.flags != 0)
+    if x.dead || (x.flags != 0)
         || (x.op == mir::OP_CONST_UNDEF) || (x.op == mir::OP_NOP) { return false; }
     if (x.block == f.insts[use_id - 1].block) && (pos[v] >= pos[use_id]) { return false; }
-    if x.op == mir::OP_PARAM {
-        return (x.imm < f.param_tys.len()) && (f.param_tys[x.imm] == tt.t_u64);
-    }
-    if x.op == mir::OP_CONST_INT {
-        return (x.a == 0) && (x.b == 0) && (x.c == 0);
+    if (x.op == mir::OP_PARAM) || (x.op == mir::OP_CONST_INT) {
+        if (x.a != 0) || (x.b != 0) || (x.c != 0) || (x.args.len() != 0) || (x.phi_blocks.len() != 0) { return false; }
+        return (x.op == mir::OP_CONST_INT) || ((x.imm < f.param_tys.len()) && (f.param_tys[x.imm] == x.ty));
     }
     return true; // opaque SSA value: never equate distinct loads, even from the same address
 }
 
-fn constant(f: &mir::MirFunc, c: Claim) -> bool {
-    lhs := &f.insts[c.a - 1];
-    if (c.witness != 0) || (lhs.op != mir::OP_CONST_INT) { return false; }
-    x := lhs.imm;
-    if c.op == mir::OP_ZERO_CHECK { return x != 0; }
-    rhs := &f.insts[c.b - 1];
-    if rhs.op != mir::OP_CONST_INT { return false; }
-    y := rhs.imm;
-    if c.op == mir::OP_BOUNDS_CHECK { return x < y; }
-    if c.subop == mir::OP_ADD { return x <= u64::MAX - y; }
-    if c.subop == mir::OP_SUB { return y <= x; }
-    return (c.subop == mir::OP_MUL) && ((y == 0) || (x <= u64::MAX / y));
+fn word(f: &mir::MirFunc, tt: &mir::MirTypeTable, pos: &[u64], v: u64, use_id: u64) -> bool {
+    return live(&f, pos, v, use_id) && (f.insts[v - 1].ty == tt.t_u64);
+}
+
+// Closed unsigned intervals. An inverted interval denotes an invalid premise,
+// never an empty set from which a proof could be inferred.
+$copy struct Bounds { lo: u64, hi: u64 }
+
+// The check's direct operands have passed word(). Inspect at most their direct
+// inputs: a nested expression is an opaque SSA word, not another inference.
+fn bounds(f: &mir::MirFunc, tt: &mir::MirTypeTable, pos: &[u64], v: u64, literal_only: bool) -> Bounds {
+    bad := Bounds { lo: 1, hi: 0 };
+    full := Bounds { lo: 0, hi: u64::MAX };
+    x := &f.insts[v - 1];
+    op := x.op;
+    if op == mir::OP_CONST_INT { return Bounds { lo: x.imm, hi: x.imm }; }
+    if literal_only { return bad; }
+    if (op != mir::OP_AND) && (op != mir::OP_OR) && (op != mir::OP_REM)
+        && (op != mir::OP_SHR) && (op != mir::OP_ZEXT) { return full; }
+    if (x.c != 0) || (x.imm != 0) || (x.args.len() != 0) || (x.phi_blocks.len() != 0) { return bad; }
+    if op == mir::OP_ZEXT {
+        if (x.b != 0) || !live(&f, pos, x.a, v) { return bad; }
+        src := &f.insts[x.a - 1];
+        ty := src.ty;
+        if ty >= tt.items.len() { return bad; }
+        t := &tt.items[ty];
+        narrow := ((ty == tt.t_u8) && (t.bits == 8)) || ((ty == tt.t_u16) && (t.bits == 16))
+            || ((ty == tt.t_u32) && (t.bits == 32));
+        if !narrow || (t.kind != mir::MT_INT) || t.signed || (t.size != t.bits / 8) { return bad; }
+        hi := u64::MAX >> (64 - t.bits);
+        if (src.op == mir::OP_CONST_INT) && (src.imm > hi) { return bad; }
+        return Bounds { lo: 0, hi: hi };
+    }
+    if !word(&f, &tt, pos, x.a, v) || !word(&f, &tt, pos, x.b, v) { return bad; }
+    a := &f.insts[x.a - 1];
+    b := &f.insts[x.b - 1];
+    if (op == mir::OP_AND) || (op == mir::OP_OR) {
+        // Unknown words constrain no bits. Use either or both literal masks.
+        identity := if op == mir::OP_AND { u64::MAX } else { 0 };
+        left := if a.op == mir::OP_CONST_INT { a.imm } else { identity };
+        right := if b.op == mir::OP_CONST_INT { b.imm } else { identity };
+        if op == mir::OP_AND { return Bounds { lo: 0, hi: left & right }; }
+        return Bounds { lo: left | right, hi: u64::MAX };
+    }
+    if b.op != mir::OP_CONST_INT { return full; }
+    if op == mir::OP_REM {
+        if b.imm == 0 { return bad; }
+        return Bounds { lo: 0, hi: b.imm - 1 };
+    }
+    if b.imm >= 64 { return bad; }
+    return Bounds { lo: 0, hi: u64::MAX >> b.imm };
+}
+
+fn bounded(f: &mir::MirFunc, tt: &mir::MirTypeTable, pos: &[u64], c: Claim) -> bool {
+    if c.witness != 0 { return false; }
+    x := bounds(&f, &tt, pos, c.a, c.rule == 1);
+    if x.lo > x.hi { return false; }
+    if c.op == mir::OP_ZERO_CHECK { return x.lo != 0; }
+    y := bounds(&f, &tt, pos, c.b, c.rule == 1);
+    if y.lo > y.hi { return false; }
+    if c.op == mir::OP_BOUNDS_CHECK { return x.hi < y.lo; }
+    if c.subop == mir::OP_ADD { return x.hi <= u64::MAX - y.hi; }
+    if c.subop == mir::OP_SUB { return y.hi <= x.lo; }
+    return (c.subop == mir::OP_MUL) && ((y.hi == 0) || (x.hi <= u64::MAX / y.hi));
 }
 
 fn branch(f: &mir::MirFunc, c: Claim, cmp: &mir::MirInst, taken: bool) -> bool {
@@ -155,6 +205,7 @@ pub fn accepts(f: &mir::MirFunc, tt: &mir::MirTypeTable, claim: Claim) -> bool {
         || (tt.items[tt.t_bool].kind != mir::MT_BOOL) || (tt.items[tt.t_bool].bits != 1) { return false; }
     i := &f.insts[claim.check - 1];
     if i.dead || (i.block >= f.blocks.len()) || (i.flags != 0) || (claim.site == 0)
+        || (i.args.len() != 0) || (i.phi_blocks.len() != 0)
         || (claim.site != i.loc_id) || (claim.site != i.imm) || (claim.op != i.op)
         || (claim.ty != i.ty) || (claim.subop != i.c) || (claim.a != i.a) || (claim.b != i.b) { return false; }
     if (i.op == mir::OP_ZERO_CHECK) || (i.op == mir::OP_BOUNDS_CHECK) {
@@ -165,7 +216,7 @@ pub fn accepts(f: &mir::MirFunc, tt: &mir::MirTypeTable, claim: Claim) -> bool {
     mut pos := []u64[0; n + 1];
     if !inspect(&f, i.block, guard, &mut pos) || (pos[claim.check] == 0) { return false; }
     if !word(&f, &tt, &pos, i.a, claim.check) || ((i.b != 0) && !word(&f, &tt, &pos, i.b, claim.check)) { return false; }
-    if claim.rule == 1 { return constant(&f, claim); }
+    if (claim.rule == 1) || (claim.rule == 4) { return bounded(&f, &tt, &pos, claim); }
     w := claim.witness;
     if (w == 0) || (pos[w] == 0) { return false; }
     prev := &f.insts[w - 1];

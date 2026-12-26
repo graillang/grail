@@ -28,6 +28,49 @@ fn constant(f: &mir::MirFunc, v: &mir::MirInst) -> bool {
     return false;
 }
 
+// Local unsigned envelope. Use only a single defining operation so a
+// search step never walks a cycle, consults old facts or aliases loads.
+$copy struct Span { lo: u64, hi: u64 }
+
+fn bounds(f: &mir::MirFunc, tt: &mir::MirTypeTable, id: u64) -> Span {
+    unknown := Span { lo: 0, hi: u64::MAX };
+    v := &f.insts[id - 1];
+    if v.flags != 0 { return unknown; }
+    if v.op == mir::OP_CONST_INT { return Span { lo: v.imm, hi: v.imm }; }
+    if (v.a == 0) || (v.a > f.insts.len()) { return unknown; }
+    x := &f.insts[v.a - 1];
+    if v.op == mir::OP_ZEXT {
+        if x.dead || (x.ty >= tt.items.len()) { return unknown; }
+        t := &tt.items[x.ty];
+        if (t.kind == mir::MT_INT) && !t.signed && ((t.bits == 8) || (t.bits == 16) || (t.bits == 32)) {
+            return Span { lo: 0, hi: (1 << t.bits) - 1 };
+        }
+        return unknown;
+    }
+    if !integer(&f, &tt, v.a) || !integer(&f, &tt, v.b) { return unknown; }
+    y := &f.insts[v.b - 1];
+    if (v.op == mir::OP_OR) || (v.op == mir::OP_AND) {
+        if (x.op != mir::OP_CONST_INT) && (y.op != mir::OP_CONST_INT) { return unknown; }
+        k := if x.op == mir::OP_CONST_INT { x.imm } else { y.imm };
+        if v.op == mir::OP_OR { return Span { lo: k, hi: u64::MAX }; }
+        return Span { lo: 0, hi: k };
+    }
+    if y.op != mir::OP_CONST_INT { return unknown; }
+    if (v.op == mir::OP_REM) && (y.imm > 0) { return Span { lo: 0, hi: y.imm - 1 }; }
+    if (v.op == mir::OP_SHR) && (y.imm < 64) { return Span { lo: 0, hi: u64::MAX >> y.imm }; }
+    return unknown;
+}
+
+fn bounded(f: &mir::MirFunc, tt: &mir::MirTypeTable, v: &mir::MirInst) -> bool {
+    a := bounds(&f, &tt, v.a);
+    if v.op == mir::OP_ZERO_CHECK { return a.lo > 0; }
+    b := bounds(&f, &tt, v.b);
+    if v.op == mir::OP_BOUNDS_CHECK { return a.hi < b.lo; }
+    if v.c == mir::OP_SUB { return b.hi <= a.lo; }
+    if v.c == mir::OP_ADD { return b.hi <= u64::MAX - a.hi; }
+    return (v.c == mir::OP_MUL) && ((a.hi == 0) || (b.hi <= u64::MAX / a.hi));
+}
+
 // The search can use cached predecessors; the checker must rediscover them.
 fn guard(f: &mir::MirFunc, tt: &mir::MirTypeTable, v: &mir::MirInst) -> u64 {
     bb := v.block;
@@ -89,6 +132,7 @@ fn propose(f: &mir::MirFunc, tt: &mir::MirTypeTable, v: &mir::MirInst, pos: u64)
     }
     w := guard(&f, &tt, &v);
     if w != 0 { c.witness = w; c.rule = 3; }
+    else if bounded(&f, &tt, &v) { c.rule = 4; }
     return c;
 }
 
