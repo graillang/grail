@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR source ledger:** match final expressions and shared fixed-word-array reads to complete SSA load sequences, including the source length, base and index.
 - **MIR array audit:** verify local array addresses and index conversions against the original slots, including the unsigned bits of a wrapped `i64` index.
 - **MIR diagnostics:** point guard locations and typed decisions in interpolated strings at the original operator or opening bracket, including nested holes and UTF-8 text.
 - **Fixed arrays:** emit an explicit MIR guard at each checked dynamic subscript, reuse the exact index for the address, and audit the typed base, index, length and stride before promotion.

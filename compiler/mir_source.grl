@@ -6,7 +6,8 @@ use lexer;
 // evaluating a discarded expression can still trap.
 
 /// kind 1: parameter ordinal in value (zero based); 2: decimal value;
-/// otherwise the ASCII infix operator, with ordered operand IDs a and b.
+/// 3: shared fixed word array (ordinal in value, element count in a);
+/// 91: subscript (a = array parameter, b = index); otherwise ASCII infix.
 /// The location is that of the parameter name, literal or operator token.
 $copy pub struct Node {
     pub kind: u64,
@@ -155,6 +156,17 @@ fn expression(p: &mut Parser, src: &[u8], t: &[lexer::Token], min: u64, depth: u
     mut left := 0;
     if tok.kind == 1 {
         left = lookup(&p, src, tok);
+        if (left != 0) && (p.nodes[left - 1].kind == 3) {
+            // Only a named index: no intervening evaluation can change
+            // the order of the base projection and the subscript.
+            if !eat(&mut p, t, 91) || (p.pos >= t.len()) || (t[p.pos].kind != 1) { return 0; }
+            bracket := t[p.pos - 1];
+            index := lookup(&p, src, t[p.pos]);
+            if (index == 0) || (p.nodes[index - 1].kind == 3) { return 0; }
+            p.pos += 1;
+            if !eat(&mut p, t, 93) { return 0; }
+            left = node(&mut p, bracket, left, index, 0);
+        }
     } else if tok.kind == 2 {
         mut v := 0;
         for i in tok.start..tok.end {
@@ -182,8 +194,9 @@ fn expression(p: &mut Parser, src: &[u8], t: &[lexer::Token], min: u64, depth: u
 
 /// Parse exactly tokens[start..end], from fn through the closing brace (no EOF).
 /// The caller checks declaration context outside the range (safe, not raw or a
-/// replay). Only plain u64 signatures, immutable := bindings, a final return,
-/// names, decimal digits, parentheses and + - * / % are supported. Never fold.
+/// replay). Plain u64 or &[N]u64 parameters, immutable := bindings, a final
+/// return or tail, named reads, decimal digits, parentheses and + - * / %.
+/// Never fold or infer that a missing guard was safe.
 pub fn parse(src: &[u8], tokens: &[lexer::Token], start: u64, end: u64) -> Inventory {
     if (start >= end) || (end > tokens.len()) || (end - start > TOKEN_LIMIT) { return refused(); }
     t := tokens[start..end];
@@ -198,9 +211,22 @@ pub fn parse(src: &[u8], tokens: &[lexer::Token], start: u64, end: u64) -> Inven
             name := t[p.pos];
             if !name_ok(src, name) || (lookup(&p, src, name) != 0) { return refused(); }
             p.pos += 1;
-            if !eat(&mut p, t, 58) || !word(&mut p, src, t, "u64") { return refused(); }
+            if !eat(&mut p, t, 58) { return refused(); }
+            mut length := 0;
+            if eat(&mut p, t, 38) {
+                if !eat(&mut p, t, 91) || !eat(&mut p, t, 2) { return refused(); }
+                n := t[p.pos - 1];
+                for i in n.start..n.end {
+                    digit := src[i].u64() - 48;
+                    if length > (u64::MAX / 8 - digit) / 10 { return refused(); }
+                    length = length * 10 + digit;
+                }
+                if (length == 0) || !eat(&mut p, t, 93) { return refused(); }
+            }
+            if !word(&mut p, src, t, "u64") { return refused(); }
             ordinal := p.names.len();
-            id := node(&mut p, name, 0, 0, ordinal);
+            id := node(&mut p, name, length, 0, ordinal);
+            if length != 0 { p.nodes[id - 1].kind = 3; }
             p.names.push(Binding { name, id });
             if eat(&mut p, t, 41) { break; }
             if !eat(&mut p, t, 44) { return refused(); }
@@ -208,8 +234,7 @@ pub fn parse(src: &[u8], tokens: &[lexer::Token], start: u64, end: u64) -> Inven
     }
     arity := p.names.len();
     if !eat(&mut p, t, 256) || !word(&mut p, src, t, "u64") || !eat(&mut p, t, 123) { return refused(); }
-    while !word(&mut p, src, t, "return") {
-        if p.pos >= t.len() { return refused(); }
+    while (p.pos + 1 < t.len()) && (t[p.pos + 1].kind == 261) {
         name := t[p.pos];
         if !name_ok(src, name) || (lookup(&p, src, name) != 0) { return refused(); }
         p.pos += 1;
@@ -218,7 +243,8 @@ pub fn parse(src: &[u8], tokens: &[lexer::Token], start: u64, end: u64) -> Inven
         if (id == 0) || !eat(&mut p, t, 59) { return refused(); }
         p.names.push(Binding { name, id });
     }
+    explicit := word(&mut p, src, t, "return");
     root := expression(&mut p, src, t, 1, 0);
-    if (root == 0) || !eat(&mut p, t, 59) || !eat(&mut p, t, 125) || (p.pos != t.len()) { return refused(); }
+    if (root == 0) || (explicit && !eat(&mut p, t, 59)) || !eat(&mut p, t, 125) || (p.pos != t.len()) { return refused(); }
     return Inventory { nodes: p.nodes, root, arity };
 }

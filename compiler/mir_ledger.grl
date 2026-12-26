@@ -127,6 +127,45 @@ fn evidence(out: &mut []u8, node: u64, result: u64, guard: u64, prior: bool) {
     out.push(10);
 }
 
+fn pointer(m: &mir::MirModule, ty: u64, kind: u64) -> bool {
+    if ty >= m.types.items.len() { return false; }
+    p := &m.types.items[ty];
+    return (p.kind == mir::MT_PTR) && (p.ptr_kind == kind) && (p.size == 8) && (p.elem == m.types.t_u64);
+}
+
+// Match a complete read against the independent source graph. The shared
+// parameter's erased MIR type does not encode the array length. Never take
+// N or the stride from lowering as the expected value.
+fn read_word(m: &mir::MirModule, f: &mir::MirFunc, e: &Entry, n: mir_source::Node, base: u64, index: u64, ids: &[u64]) -> bool {
+    word := m.types.t_u64;
+    param := e.plan.nodes[n.a - 1];
+    if (param.kind != 3) || (param.a == 0) || (e.plan.nodes[n.b - 1].kind == 3) { return false; }
+    for k in ids.len() {
+        i := &f.insts[ids[k] - 1];
+        if (i.flags != 0) || (i.c != 0) || ((k != 4) && (i.args.len() != 0)) { return false; }
+        if (k != 3) && (i.b != 0) { return false; }
+        if ((k == 1) || (k == 2) || (k == 4)) && (i.a != 0) { return false; }
+        if ((k == 0) || (k >= 4)) && (i.imm != 0) { return false; }
+        if (k != 3) && (k != 5) && (i.ty != word) { return false; }
+    }
+    addr := &f.insts[ids[0] - 1];
+    len := &f.insts[ids[1] - 1];
+    stride := &f.insts[ids[2] - 1];
+    guard := &f.insts[ids[3] - 1];
+    call := &f.insts[ids[4] - 1];
+    ptr := &f.insts[ids[5] - 1];
+    load := &f.insts[ids[6] - 1];
+    return (addr.op == mir::OP_PTR_TO_INT) && (addr.a == base)
+        && (len.op == mir::OP_CONST_INT) && (len.imm == param.a)
+        && (stride.op == mir::OP_CONST_INT) && (stride.imm == 8)
+        && (guard.op == mir::OP_BOUNDS_CHECK) && (guard.ty == m.types.t_void)
+        && (guard.a == index) && (guard.b == len.id) && site(&m, e.path, n, guard)
+        && (call.op == mir::OP_CALL) && equal(call.sym, "rt_aslotu") && (call.loc_id == guard.loc_id)
+        && (call.args.len() == 3) && (call.args[0] == addr.id) && (call.args[1] == index) && (call.args[2] == stride.id)
+        && (ptr.op == mir::OP_INT_TO_PTR) && (ptr.a == call.id) && pointer(&m, ptr.ty, mir::PTR_RAW)
+        && (load.op == mir::OP_LOAD) && (load.a == ptr.id) && (load.align == 8);
+}
+
 // Compare the entire sequence, including unused intermediates, to live
 // instructions in evaluation order. The only omitted records are the
 // unused entry undefs synthesized by mem2reg and already-dead slot traffic.
@@ -140,10 +179,18 @@ pub fn matches(m: &mir::MirModule, fid: u64, e: &Entry, out: &mut []u8) -> bool 
     if (word >= m.types.items.len()) || (f.ret_ty != word) { return false; }
     t := &m.types.items[word];
     if t.signed || (t.kind != mir::MT_INT) || (t.bits != 64) || (t.size != 8) { return false; }
-    for k in f.param_tys.len() { if f.param_tys[k] != word { return false; } }
+    if p.arity > p.nodes.len() { return false; }
+    for k in p.arity {
+        arg := p.nodes[k];
+        if arg.value != k { return false; }
+        if arg.kind == 3 {
+            if !pointer(&m, f.param_tys[k], mir::PTR_SHARED) { return false; }
+        } else if (arg.kind != 1) || (f.param_tys[k] != word) { return false; }
+    }
     bb := &f.blocks[0];
     if bb.term_op != mir::TERM_RET { return false; }
     mut seen := []u64[0];
+    mut read := []u64();
     mut pending := 0;
     for pos in bb.insts.len() {
         id := bb.insts[pos];
@@ -151,11 +198,13 @@ pub fn matches(m: &mir::MirModule, fid: u64, e: &Entry, out: &mut []u8) -> bool 
         i := &f.insts[id - 1];
         if i.dead || (i.op == mir::OP_CONST_UNDEF) { continue; }
         next := seen.len();
-        if (next > p.nodes.len()) || (i.id != id) || (i.block != 0) || (i.args.len() != 0) { return false; }
+        if (next > p.nodes.len()) || (i.id != id) || (i.block != 0) { return false; }
         n := p.nodes[next - 1];
-        if (n.kind == 1) || (n.kind == 2) {
-            op := if n.kind == 1 { mir::OP_PARAM } else { mir::OP_CONST_INT };
-            if (pending != 0) || (i.op != op) || (i.ty != word) || (i.imm != n.value)
+        if (n.kind != 91) && (i.args.len() != 0) { return false; }
+        if (next <= p.arity) || (n.kind == 2) {
+            op := if n.kind == 2 { mir::OP_CONST_INT } else { mir::OP_PARAM };
+            ty := if n.kind == 2 { word } else { f.param_tys[next - 1] };
+            if (pending != 0) || (i.op != op) || (i.ty != ty) || (i.imm != n.value)
                 || (i.a != 0) || (i.b != 0) || (i.c != 0) || (i.flags != 0) { return false; }
             seen.push(id);
             continue;
@@ -163,6 +212,16 @@ pub fn matches(m: &mir::MirModule, fid: u64, e: &Entry, out: &mut []u8) -> bool 
         if (n.a == 0) || (n.b == 0) || (n.a >= next) || (n.b >= next) { return false; }
         a := seen[n.a];
         b := seen[n.b];
+        if n.kind == 91 {
+            if pending != 0 { return false; }
+            read.push(id);
+            if read.len() < 7 { continue; }
+            if !read_word(&m, &f, &e, n, a, b, &read) { return false; }
+            evidence(&mut out, next, id, read[3], false);
+            read.truncate(0);
+            seen.push(id);
+            continue;
+        }
         div := (n.kind == 47) || (n.kind == 37);
         if div && (i.op == mir::OP_ZERO_CHECK) {
             if (pending != 0) || (i.a != b) || (i.b != 0) || (i.c != 0) || (i.flags != 0)

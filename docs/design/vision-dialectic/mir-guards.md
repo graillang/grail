@@ -721,3 +721,35 @@ MIR, both backend dumps, source ledger and shadow were byte-identical.
 Compiler `c419091e9c7909bfa7ee4539ef70b8f23ae2ea6aef6678ba62ee991cdfce3123`.
 Scratch Mothership / Borg / Abundance builds: 46.4 / 84.2 / 296.0 s;
 `check`: 0.7 / 10.2 / 7.2 s, not app test runs.
+
+## Source ledger: fixed word reads and expression tails
+
+The bounded parser now handles both `return expr;` and a final bare
+expression, with immutable bindings before either. A statement `expr;` is
+not a tail. A shared `&[N]u64` parameter is a node of kind 3: `value` is
+the zero-based parameter number, `a` the positive literal element count.
+A subscript (kind 91 at `[`) names that parameter and a previously bound
+word. No arbitrary index expressions, other element widths, mutable arrays,
+generic lengths or partial parses. Keep the same parser budgets.
+
+The ledger matches the **whole** read: base projection, length, stride,
+bounds check, address, cast and load. It does not infer a length from
+`&u64` in MIR. The `bind` result is the loaded value, not the guard. On
+`df0d6e4ef` all four examples were unsupported (both new t16 rows failed,
+71/73). `bun tests/mir/shared-ledger.mjs "$G"`: five reads, five arithmetic
+operations, six report mutations rejected and a linked run on each of
+four paths. `mir_source` and `mir_ledger` dev/release tests include changing
+both check and call to the same **wrong** index, changing the base or
+length, removing the guard and returning the wrong load. Both ledger
+fixtures pass; strict 73/73 in t16 and 2,287/2,287 overall. 57/57, 6/6,
+107/107, 89/89 forged and 2/2 positive controls.
+
+[Replays](#shadow-replay): the independent parser now matches two complete
+Mothership declarations, `operators::blend` and `dspbuf::align4` (four
+arithmetic operations: three checked, one constant). Still unsupported:
+6,616 Borg, 6,543 Mothership, 195 Abundance main-unit declarations.
+No claim of app-wide completeness. MIR, both backend dumps, combined
+assembly, typed and shadow reports were byte-identical to `df0d6e4ef`.
+Compiler `1dbd54c98f00ce9e8848213e5cc956b825fa6f83d6a97993cc48495bb05160ed`.
+Mothership / Borg / Abundance scratch builds: 46.1 / 71.1 / 282.6 s;
+`check`: 6.7 / 13.7 / 21.3 s (not own-test runs).

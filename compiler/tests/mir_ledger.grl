@@ -20,7 +20,72 @@ fn entry(src: &[u8]) -> mir_ledger::Entry {
     return book.pop() ?? panic("missing declaration");
 }
 
+fn shared() {
+    e := entry("fn f(a:&[4]u64,b:&[4]u64,i:u64,j:u64)->u64{a[i]}");
+    assert(e.plan.root == 5);
+    mut m := mir::new_module("ledger", mir::TARGET_LINUX_X64);
+    path := mir::add_file(&mut m, "test.grl", "");
+    site := mir::add_loc(&mut m, path, 1, e.plan.nodes[4].col);
+    u := m.types.t_u64;
+    p := mir::ty_ptr(&mut m.types, u, mir::PTR_SHARED);
+    r := mir::ty_ptr(&mut m.types, u, mir::PTR_RAW);
+    ty := []u64[p,p,u,u];
+    names := [][]u8["a".bytes().to_vec(), "b".bytes().to_vec(), "i".bytes().to_vec(), "j".bytes().to_vec()];
+    fid := mir::add_func(&mut m, "f", u, &ty, &names, false);
+    bb := mir::add_block(&mut m.funcs[fid], "entry");
+    a := mir::emit_param(&mut m.funcs[fid], bb, 0, 0);
+    b := mir::emit_param(&mut m.funcs[fid], bb, 1, 0);
+    i := mir::emit_param(&mut m.funcs[fid], bb, 2, 0);
+    j := mir::emit_param(&mut m.funcs[fid], bb, 3, 0);
+    base := mir::emit(&mut m.funcs[fid], bb, mir::OP_PTR_TO_INT, u, a, 0, 0, 0, 0, 0);
+    n := mir::emit_const_int(&mut m.funcs[fid], bb, u, 4, 0);
+    w := mir::emit_const_int(&mut m.funcs[fid], bb, u, 8, 0);
+    z := mir::emit_bounds_check(&mut m.funcs[fid], &m.types, bb, i, n, site, site);
+    c := mir::emit_call(&mut m.funcs[fid], bb, u, "rt_aslotu", &[base, i, w], 0, site);
+    addr := mir::emit(&mut m.funcs[fid], bb, mir::OP_INT_TO_PTR, r, c, 0, 0, 0, 0, 0);
+    v := mir::emit_load(&mut m.funcs[fid], &m.types, bb, u, addr, 0);
+    mir::term_ret(&mut m.funcs[fid], bb, v, 0);
+    assert(ok(&m, fid, &e));
+    // Keeping guard and call consistent is insufficient: they must both
+    // agree with the source expression and the declared length.
+    m.funcs[fid].insts[base - 1].a = b;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[base - 1].a = a;
+    m.funcs[fid].insts[z - 1].a = j;
+    m.funcs[fid].insts[c - 1].args[1] = j;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[z - 1].a = i;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[c - 1].args[1] = i;
+    m.funcs[fid].insts[z - 1].dead = true;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[z - 1].dead = false;
+    m.funcs[fid].insts[n - 1].imm = 5;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[n - 1].imm = 4;
+    m.funcs[fid].insts[w - 1].imm = 1;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[w - 1].imm = 8;
+    m.funcs[fid].insts[c - 1].sym = "rt_slotu".bytes().to_vec();
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[c - 1].sym = "rt_aslotu".bytes().to_vec();
+    m.funcs[fid].insts[v - 1].a = a;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[v - 1].a = addr;
+    m.funcs[fid].insts[v - 1].ty = m.types.t_u32;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[v - 1].ty = u;
+    m.locs[0].col += 1;
+    assert(!ok(&m, fid, &e));
+    m.locs[0].col -= 1;
+    assert(ok(&m, fid, &e));
+    m.funcs[fid].param_tys[0] = r;
+    m.funcs[fid].insts[a - 1].ty = r;
+    assert(!ok(&m, fid, &e));
+}
+
 fn main() {
+    shared();
     e := entry("fn f(a:u64, b:u64)->u64 { left := a - b; return left / b; }");
     assert(e.plan.root == 4);
     mut m := mir::new_module("ledger", mir::TARGET_LINUX_X64);
