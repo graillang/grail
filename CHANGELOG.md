@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Differential testing:** execute a separate `build --interface` client and compare it with source, including single-file replays. A clean verification alone does not count.
 - **MIR iteration:** lower indexed loop bindings through an independent word copy of the induction slot. `bun tests/mir/indexed-loop.mjs /absolute/path/to/grail` verifies strict lowering and execution of nested loops, empty input, `continue` and `break` on both MIR backends.
 - **MIR f64x2/f64x4 min/max:** preserve NaN handling and the left operand’s signed zero on ties. The strict SIMD suite checks ordered results, both lane counts, 12 traps per backend and independent unsupported-operation controls.
 - **Abundance baseline:** paired all 627 modules and recovered all timed-out compiler reports. 54,865/79,850 checks in lowered functions (68.71%); the complete denominator still misses the threshold.

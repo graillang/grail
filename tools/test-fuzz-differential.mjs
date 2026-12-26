@@ -48,7 +48,16 @@ output() {
 if [ "$1" = run ]; then output; exit 0; fi
 [ "$1" = build ]
 release=0
-while [ "$1" != -o ]; do if [ "$1" = --release ]; then release=1; fi; shift; done
+client=0
+while [ "$1" != -o ]; do
+  if [ "$1" = --release ]; then release=1; fi
+  if [ "$1" = --interface ]; then
+    test -s "$2/main.iface"
+    if [ "$FAULT" = bad-link ]; then exit 1; fi
+    client=1
+  fi
+  shift
+done
 bin=$2
 mkdir -p "$GRAIL_CACHE_DIR"
 if [ "$FAULT" != no-report ]; then
@@ -60,7 +69,9 @@ if [ "$FAULT" != no-report ]; then
 fi
 {
   echo '#!/bin/sh'
-  if [ "$FAULT" = warm ] && [ "$release" = 1 ] && [ -f "$GRAIL_CACHE_DIR/built" ]; then
+  if [ "$FAULT" = wrong-client ] && [ "$client" = 1 ]; then
+    echo 'echo wrong'
+  elif [ "$FAULT" = warm ] && [ "$release" = 1 ] && [ -f "$GRAIL_CACHE_DIR/built" ]; then
     echo 'echo wrong'
   else
     echo "echo '$(output)'"
@@ -99,6 +110,9 @@ touch "$GRAIL_CACHE_DIR/built"
   run('no-report', 2, /valid_cache_report/);
   run('recompile', 2, /valid_cache_warm/);
   run('no-iface', 2, /valid_iface_missing/);
+  run('bad-link', 2, /iface-link/);
+  run('wrong-client', 1, /iface-run/);
+  run('wrong-client', 2, /iface-run/);
   run('batch', 2, /valid_check_fail/);
   run('missing', 2, /valid_missing_cases/);
   run('warm', 2, /llvm-release-warm/);

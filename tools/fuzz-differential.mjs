@@ -2734,21 +2734,23 @@ async function verifyValid(grail, dir, files, opts, indices = null) {
     if (interp || opts.modes !== 'all') return interp;
     const release = await builds('llvm-release', ['--release']);
     if (release) return release;
-    if (indices || files['helper.grl']) {
-      const ifaces = join(dir, 'ifaces');
-      mkdirSync(ifaces);
-      for (const verify of [false, true]) {
-        const check = await compiler(['check', '--interface', ifaces, ...(verify ? ['--verify'] : []), ...inputs], 'interfaces');
-        if (bad(check)) return problem('valid_iface_fail', verify ? 'iface-verify' : 'iface-emit', check);
-        for (const name of ['interfaces.manifest', ...Object.keys(files).map(n => n.slice(0, -4) + '.iface')]) {
-          const path = join(ifaces, name);
-          if (!existsSync(path) || !statSync(path).isFile() || !statSync(path).size) {
-            return problem('valid_iface_missing', verify ? 'iface-verify' : 'iface-emit', check, `${name}: `);
-          }
+    const ifaces = join(dir, 'ifaces');
+    mkdirSync(ifaces);
+    for (const verify of [false, true]) {
+      const check = await compiler(['check', '--interface', ifaces, ...(verify ? ['--verify'] : []), ...inputs], 'interfaces');
+      if (bad(check)) return problem('valid_iface_fail', verify ? 'iface-verify' : 'iface-emit', check);
+      for (const name of ['interfaces.manifest', ...Object.keys(files).map(n => n.slice(0, -4) + '.iface')]) {
+        const path = join(ifaces, name);
+        if (!existsSync(path) || !statSync(path).isFile() || !statSync(path).size) {
+          return problem('valid_iface_missing', verify ? 'iface-verify' : 'iface-emit', check, `${name}: `);
         }
       }
     }
-    return null;
+    // Verification alone can't detect a consumer that links the wrong code.
+    const client = join(dir, 'iface-client');
+    const link = await compiler(['build', '--interface', ifaces, ...inputs, '-o', client], 'iface-link', 180_000);
+    if (bad(link)) return problem('valid_iface_fail', 'iface-link', link);
+    return compare(await runCmd(client, [], { cwd: dir, timeout: 60_000 }), 'iface-run');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
