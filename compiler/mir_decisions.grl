@@ -13,7 +13,9 @@ pub struct Decision {
     pub lhs: u64,
     pub rhs: u64,
     pub first: u64,
-    pub bb: u64
+    pub bb: u64,
+    pub length: u64,
+    pub stride: u64
 }
 
 fn at(f: &mir::MirFunc, id: u64, op: u64, t: u64, bb: u64) -> bool {
@@ -42,6 +44,45 @@ fn origin(m: &mir::MirModule, check: &mir::MirInst, d: &Decision) -> bool {
     return true;
 }
 
+// Raw lowering of fixed-array access: two literal stores for N and W,
+// four ordered slot loads, guard, then address calculation. Do not equate
+// distinct memories just because both operands have the word type.
+fn stored(f: &mir::MirFunc, bb: u64, k: u64, src: u64, want: u64, w: u64, v: u64) -> bool {
+    if !at(&f, k, mir::OP_CONST_INT, w, bb) || (f.insts[k - 1].imm != want) { return false; }
+    a := &f.insts[k];
+    p := &f.insts[src - 1];
+    if !at(&f, k + 1, mir::OP_LOCAL_ADDR, a.ty, bb) || !at(&f, src, mir::OP_LOCAL_ADDR, a.ty, bb)
+        || (p.imm != a.imm) || (p.imm >= f.locals.len()) || (f.locals[p.imm].ty != w) { return false; }
+    s := &f.insts[k + 1];
+    return at(&f, k + 2, mir::OP_STORE, v, bb) && (s.a == k + 1) && (s.b == k)
+        && at(&f, src + 1, mir::OP_LOAD, w, bb) && (f.insts[src].a == src);
+}
+
+fn fixed_guard(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], d: &Decision, k: u64) -> u64 {
+    bb := d.bb;
+    w := m.types.t_u64;
+    v := m.types.t_void;
+    if !local(&f, slots, d.lhs, k + 6, w, bb) || !local(&f, slots, d.rhs, k + 8, w, bb)
+        || !stored(&f, bb, k, k + 10, d.length, w, v) || !stored(&f, bb, k + 3, k + 12, d.stride, w, v) { return 0; }
+    n := f.insts[k].imm;
+    width := f.insts[k + 3].imm;
+    if (n == width) || (d.stride == 0) { return 0; }
+    for i in 2 {
+        a := f.insts[k + 5 + i * 2].imm;
+        if (a == n) || (a == width) { return 0; }
+    }
+    z := &f.insts[k + 13];
+    if !at(&f, k + 14, mir::OP_BOUNDS_CHECK, v, bb) || !origin(&m, z, &d) || (z.c != 0)
+        || (z.a != k + 9) || (z.b != k + 11) { return 0; }
+    call := &f.insts[k + 14];
+    target := "rt_aslotu".bytes();
+    if call.dead || (call.id != k + 15) || (call.block != bb) || (call.op != mir::OP_CALL)
+        || (call.ty != w) || (call.loc_id != z.loc_id) || (call.flags != 0) || (call.sym.len() != target.len())
+        || (call.args.len() != 3) || (call.args[0] != k + 7) || (call.args[1] != z.a) || (call.args[2] != k + 13) { return 0; }
+    for i in target.len() { if call.sym[i] != target[i] { return 0; } }
+    return k + 14;
+}
+
 // Slot lowering emits exact local_addr/load pairs. In a division, a
 // checked divisor is loaded once for zero.check and again for div/rem;
 // require the SAME slot and no intervening write. Never accept a NUW
@@ -55,12 +96,13 @@ pub fn guard(m: &mir::MirModule, fid: u64, slots: &[u64], d: &Decision) -> u64 {
     ty := &m.types.items[w];
     if ty.signed || (ty.kind != mir::MT_INT) || (ty.size != 8) || (ty.bits != 64) { return 0; }
     div := (d.op == 47) || (d.op == 37);
-    count := if div { 8 } else { 5 };
+    count := if d.op == 91 { 16 } else if div { 8 } else { 5 };
     ids := &f.blocks[d.bb].insts;
     if (d.first >= ids.len()) || (ids.len() - d.first < count) { return 0; }
     start := ids[d.first];
     if (start == 0) || (start > f.insts.len()) || (f.insts.len() - start < count - 1) { return 0; }
     for i in count { if ids[d.first + i] != start + i { return 0; } }
+    if d.op == 91 { return fixed_guard(&m, &f, slots, &d, start); }
     left := if div { start + 3 } else { start };
     right := left + 2;
     if !local(&f, slots, d.lhs, left, w, d.bb) || !local(&f, slots, d.rhs, right, w, d.bb) { return 0; }
@@ -89,7 +131,8 @@ fn number(out: &mut []u8, x: u64) {
 pub fn emit(out: &mut []u8, name: &[u8], ds: &[Decision], ids: &[u64], retained: bool) {
     for i in ds.len() {
         d := &ds[i];
-        mir::push_s(&mut out, "word ");
+        if d.op == 91 { mir::push_s(&mut out, "fixed "); }
+        else { mir::push_s(&mut out, "word "); }
         mir::push_s(&mut out, name);
         alphabet := "0123456789abcdef".bytes();
         out.push(32);
@@ -99,6 +142,7 @@ pub fn emit(out: &mut []u8, name: &[u8], ds: &[Decision], ids: &[u64], retained:
         }
         number(&mut out, d.line); number(&mut out, d.col); number(&mut out, d.op);
         number(&mut out, d.lhs); number(&mut out, d.rhs);
+        if d.op == 91 { number(&mut out, d.length); number(&mut out, d.stride); }
         id := if retained && (i < ids.len()) { ids[i] } else { 0 };
         number(&mut out, id);
         if !retained { mir::push_s(&mut out, " fallback"); }

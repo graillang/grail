@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Fixed arrays:** emit an explicit MIR guard at each checked dynamic subscript, reuse the exact index for the address, and audit the typed base, index, length and stride before promotion.
 - **MIR dumps:** record the short-circuit branch and the normalized right-hand result on the LLVM lifter path. Check side effects, nested booleans and both taken zero-divide traps in table 16.
 - **Design checklist:** linked the 24 source and separate-compilation generator cases, including the two malformed diagnostic regressions, and the complete 18-table replay.
 - **Program generator:** bind refusal codes to the location on that error, not another diagnostic. Verify 168 exact one-edit pairs and require source and separate compilation to reject each fault with the right code and line in table 18.

@@ -625,3 +625,39 @@ Compiler `8837a6a26244651e55b1103adc9ac70d42fd914d6a11a00651b08a713f867744`.
 Frozen Mothership, Borg (five bins), Abundance scratch builds:
 44.8 / 102.1 / 337.2 s; `check`: 6.2 / 14.4 / 72.9 s. These are not
 app test runs.
+
+## Dynamic fixed-array subscripts
+
+Direct MIR now splits the four-word `rt_aslot(base, i, N, W)` for a
+source subscript into `bounds.check i, N` and `rt_aslotu(base, i, W)`.
+The two instructions use **one** index value. The guard has the location
+of the opening bracket, not the token after the index expression. The
+ordinary native and LLVM paths still use the checked helper. Synthetic
+checks such as the SIMD last lane also keep the helper. No extra prover
+assumption and no new check removal.
+
+New record in `.mir.typed` (the `word` format did not change):
+
+`fixed SYMBOL PATH_HEX LINE COL 91 BASE_SLOT INDEX_SLOT LENGTH STRIDE GUARD STATUS`
+
+The slot IDs, number of elements and element size in bytes come from the
+typed access **before** the legacy proof. The first matcher accepts only
+two literal stores, four ordered word loads, the correctly located bounds
+guard and the exact unchecked address call in a contiguous block. It
+rejects aliases between the literal temporaries or with the input slots.
+`gap` includes unsupported conversions and prior discharges. `fallback`
+is still unproved. A syntactic integer subscript is handled separately
+at compile time. This is not a count of all source obligations.
+
+`bun tests/mir/fixed-bounds.mjs "$G"`: all four paths lower 7/7 bodies,
+match six guards (including a byte read, a write, a compound assignment
+and two accesses on one line), reject nine mutations per path and pass
+the linked result and all 24 trap controls (including the maximum word).
+The direct `mir_decisions` tests in dev and release also change the length,
+base, index, stride, target, site and liveness. `f9f01e4c2` failed the two
+new t16 cells (65/67); this build passes 67/67, 2,281/2,281 overall. Also
+57/57, 6/6, 107/107 refusals and 89/89 forged facts with both controls.
+
+Compiler `0a8b2ab0f519815b4e5738fec7974d5f906024161f3a8ffffd7cf1885360bf26`.
+Frozen Mothership, Borg (five bins), Abundance scratch builds:
+52.5 / 80.1 / 321.3 s; `check`: 1.2 / 13.6 / 8.4 s. No app test credit.

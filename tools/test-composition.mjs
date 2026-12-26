@@ -12,6 +12,7 @@
 //   bun tools/test-composition.mjs [--jobs N] [--table PREFIX] [--write-baseline PATH] [--strict]
 
 import { createHash } from 'node:crypto';
+import { checkFixed, traps as fixedTraps } from '../tests/mir/fixed-bounds.mjs';
 import { checkRanges } from '../tests/mir/range.mjs';
 import { checkDecisions } from '../tests/mir/word-decisions.mjs';
 import { checkLedger } from '../tests/mir/ledger.mjs';
@@ -58,6 +59,7 @@ function cell(table, name, source, spec) {
     checkLedger: spec.checkLedger ?? false,
     checkDecisions: spec.checkDecisions ?? false,
     checkRanges: spec.checkRanges ?? false,
+    checkFixed: spec.checkFixed ?? false,
     checkChannel: spec.checkChannel ?? false,
     mirBodies: spec.mirBodies ?? null,
     runArgs: spec.runArgs ?? [],
@@ -899,6 +901,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['ffi_records', 'mir/ffi-args/records', ['two', 'field', 'update', 'paired', 'unsigned', 'spill', 'main'], ''],
       ['ffi_args', 'mir/ffi-args/args', ['open', 'write', 'call7', 'nonnull', 'signed_value', 'main'], ''],
       ['drop_live', 'mir/drop-live', ['padded', 'extra', 'main'], 'tail 17 251\nfull 29\ntail 31 251'],
+      ['fixed', 'mir/fixed-bounds', ['read4', 'set4', 'add4', 'byte3', 'pair', 'first', 'main'], '', ['']],
       ['range', 'mir/range', ['masked', 'biased', 'floor', 'odd', 'small', 'shrunk', 'widen', 'keep', 'main'], ''],
       ['decisions', 'mir/word-decisions', ['branch', 'apply', 'checked', 'main'], ''],
       ['ledger', 'mir/ledger', ['pair', 'repeat', 'plain', 'mult', 'folded', 'main'], ''],
@@ -923,12 +926,14 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
         checkLedger: name === 'ledger',
         checkDecisions: name === 'decisions',
         checkRanges: name === 'range',
+        checkFixed: name === 'fixed',
         checkChannel: name === 'chan_slots',
         cShim: name.startsWith('ffi_') ? join(root, 'tests', path, '..', 'shim.c') : null,
         trapArgs: name === 'arithmetic' ? [['x', 'arithmetic overflow'], ['xxxx', 'division by zero']]
           : name === 'atom_checked' ? [['x', 'count underflow'], ['xx', 'count overflow']]
           : name === 'atom' ? [['x', 'division by zero']]
           : name === 'alloc' ? [['x', 'address <misaligned> is not 8-byte aligned for this raw pointer access (use read_unaligned/write_unaligned)']]
+          : name === 'fixed' ? fixedTraps
           : name === 'bytes' ? [['x', 'index out of bounds'], ['xx', 'index 5 out of bounds for length 5'],
               ['xxx', 'index out of bounds'], ['xxxx', 'index out of bounds']] : [],
       });
@@ -1082,9 +1087,10 @@ async function runCellBody(compiler, workRoot, c, dir) {
         }
       }
     }
-    if (c.checkSites || c.checkShadow || c.checkLedger || c.checkDecisions || c.checkRanges) {
+    if (c.checkSites || c.checkShadow || c.checkLedger || c.checkDecisions || c.checkRanges || c.checkFixed) {
       try {
         if (c.checkSites) checkSites(c.source, srcPath, dump);
+        if (c.checkFixed) checkFixed(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
         if (c.checkRanges) checkRanges(c.source, srcPath, dump, readFileSync(path + '.shadow', 'utf8'));
         if (c.checkDecisions) checkDecisions(c.source, srcPath, readFileSync(path + '.typed', 'utf8'),
           readFileSync(path + '.shadow', 'utf8'));

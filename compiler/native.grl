@@ -7664,6 +7664,9 @@ fn int_cast(c: &mut C, v: u64, from: u64, to: u64, proved: bool) -> u64 {
     return cs;
 }
 fn invoke(c: &mut C, name: &[u8], args: []u64) -> u64 {
+    return invoke_at(&mut c, name, args, 0);
+}
+fn invoke_at(c: &mut C, name: &[u8], args: []u64, bracket: u64) -> u64 {
     if 6 < args.len() {
         // Runtime helpers take at most six words; more would need the spill record.
         fail(&mut c, "runtime call exceeds six arguments");
@@ -7698,7 +7701,8 @@ fn invoke(c: &mut C, name: &[u8], args: []u64) -> u64 {
     inv_slot := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_invoke_words(&mut c.mb, inv_slot, name, &args, 0);
+        site := if bracket == 0 { 0 } else { mir_operator_site(&mut c, bracket) };
+        mir_bridge::emit_invoke_words(&mut c.mb, inv_slot, name, &args, site);
     }
     return inv_slot;
 }
@@ -65982,14 +65986,14 @@ fn array_offset(c: &mut C, base: u64, off: u64) -> u64 {
 // index is plain arithmetic; any other is checked by one compare against the constant N - nothing
 // is loaded to learn the length - in `rt_aslot`, which the optimiser writes in line and the LLVM
 // lifter turns into a compare and a `getelementptr`.
-fn array_element(c: &mut C, base: u64, index: u64, ty: u64, proved: bool) -> u64 {
+fn array_element(c: &mut C, base: u64, index: u64, ty: u64, proved: bool, bracket: u64) -> u64 {
     n := array_len(&mut c, ty);
     w := array_elem_bytes(&mut c, array_elem(&mut c, ty));
     if !proved {
         mut args := two(base, index);
         args.push(imm(&mut c, n));
         args.push(imm(&mut c, w));
-        return invoke(&mut c, "rt_aslot", args);
+        return invoke_at(&mut c, "rt_aslot", args, bracket);
     }
     return invoke(&mut c, "rt_aslotu", three(base, index, imm(&mut c, w)));
 }
@@ -66476,8 +66480,12 @@ fn array_index(c: &mut C, value: Val, x: Val, access: u64, base_name: []u8, brac
     if literal != 0 {
         slot = array_offset(&mut c, xt, konst * w);
     } else {
+        if (c.dump_mir != 0) && (c.raw == 0) && (c.quiet == 0) && (c.validating == 0) && (c.file != 0) {
+            path := file_path(&mut c, c.file);
+            mir_bridge::fixed(&mut c.mb, path, c.toks[bracket].line, c.toks[bracket].col, xt, bound.t, n, w);
+        }
         proved := !array_parametric(&mut c, xty) && pv_array_index_ok(&mut c, bracket, bstart, bend, n, base_name);
-        slot = array_element(&mut c, xt, bound.t, xty, proved);
+        slot = array_element(&mut c, xt, bound.t, xty, proved, bracket);
     }
     array_mark(&mut c, slot, elem);
     // A boxed record held as an owning word is reached by its own address, as in a vector.
@@ -72853,24 +72861,9 @@ fn view_of(c: &mut C, source: u64) -> u64 {
 fn apply(c: &mut C, f: &[u8], args: []u64) -> u64 {
     return invoke(&mut c, f, args);
 }
-fn one(a: u64) -> []u64 {
-    mut v := []u64();
-    v.push(a);
-    return v;
-}
-fn two(a: u64, b: u64) -> []u64 {
-    mut v := []u64();
-    v.push(a);
-    v.push(b);
-    return v;
-}
-fn three(a: u64, b: u64, d: u64) -> []u64 {
-    mut v := []u64();
-    v.push(a);
-    v.push(b);
-    v.push(d);
-    return v;
-}
+fn one(a: u64) -> []u64 { return []u64[a]; }
+fn two(a: u64, b: u64) -> []u64 { return []u64[a, b]; }
+fn three(a: u64, b: u64, d: u64) -> []u64 { return []u64[a, b, d]; }
 // Trusted escape hatch: raw memory/syscalls are only accepted in an explicit unsafe runtime module.
 fn raw_builtin(c: &mut C, id: u64) -> Val {
     if c.raw == 0 {
@@ -84506,9 +84499,9 @@ fn simd_elements(c: &mut C, ty: u64, write: bool) -> u64 {
                 fail(&mut c, "the array's element type is not the vector's");
             }
             if !proved {
-                array_element(&mut c, src.t, last, inner, false);
+                array_element(&mut c, src.t, last, inner, false, 0);
             }
-            return array_element(&mut c, src.t, index, inner, true);
+            return array_element(&mut c, src.t, index, inner, true, 0);
         }
         st = inner;
     }
@@ -106507,7 +106500,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
         if arrty != 0 {
             // The loop runs i over 0..N, so the element address needs no check.
             observe(&mut c, seq);
-            mut at := array_element(&mut c, seq, i, arrty, true);
+            mut at := array_element(&mut c, seq, i, arrty, true, 0);
             array_mark(&mut c, at, elemty);
             if (byref != 0) && !array_record_elem(&mut c, elemty) && !is_array(&mut c, elemty) {
                 at = word_reference(&mut c, at, elemty);

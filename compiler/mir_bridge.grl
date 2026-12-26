@@ -171,7 +171,18 @@ pub fn word(b: &mut MirBridge, path: []u8, line: u64, col: u64, k: u64, lhs: u64
     fid := b.stack[top].fid;
     first := b.mod_mir.funcs[fid].blocks[bb].insts.len();
     b.stack[top].decisions.push(mir_decisions::Decision { path: path, line: line, col: col,
-        op: k, lhs: lhs, rhs: rhs, bb: bb, first: first });
+        op: k, lhs: lhs, rhs: rhs, bb: bb, first: first, length: 0, stride: 0 });
+}
+
+// Capture the typed array shape before the front end consults the prover.
+pub fn fixed(b: &mut MirBridge, path: []u8, line: u64, col: u64, base: u64, index: u64, n: u64, width: u64) {
+    if !b.dump_mir || (b.suspend_depth != 0) || (b.stack.len() == 0) { return; }
+    top := b.stack.len() - 1;
+    bb := b.stack[top].cur_bb;
+    fid := b.stack[top].fid;
+    first := b.mod_mir.funcs[fid].blocks[bb].insts.len();
+    b.stack[top].decisions.push(mir_decisions::Decision { path: path, line: line, col: col,
+        op: 91, lhs: base, rhs: index, bb: bb, first: first, length: n, stride: width });
 }
 
 // Bind parameter `param_idx` into native virtual slot `slot_id`.
@@ -709,6 +720,16 @@ pub fn emit_call(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, callee: &[u8], a
         avals.push(load_slot(&mut b, arg_slots[i], aty, loc_id));
     }
     fid := cur_fid(&b);
+    // A fixed-array access at an actual `[` splits into one guard and the
+    // same unchecked address calculation. No second index load. Synthetic
+    // helper calls (e.g. SIMD last lane) keep the checked runtime helper.
+    if (loc_id != 0) && (avals.len() == 4) && bytes_eq(callee, "rt_aslot") {
+        _ := mir::emit_bounds_check(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, avals[1], avals[2], loc_id, loc_id);
+        args := []u64[avals[0], avals[1], avals[3]];
+        addr := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, ret_ty, "rt_aslotu", &args, flags, loc_id);
+        store_result(&mut b, dst_slot, addr, ret_ty, loc_id);
+        return;
+    }
     res := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, ret_ty, callee, &avals, flags, loc_id);
     store_result(&mut b, dst_slot, res, ret_ty, loc_id);
 }
@@ -805,16 +826,6 @@ pub fn emit_ret_slot(b: &mut MirBridge, val_slot: u64, has_val: bool, loc_id: u6
     cur := b.stack[top].cur_bb;
     mir::term_ret(&mut b.mod_mir.funcs[fid], cur, rv, loc_id);
     b.stack[top].terminated = true;
-}
-
-pub fn emit_bounds_check(b: &mut MirBridge, idx_slot: u64, len_slot: u64, site_id: u64, loc_id: u64) {
-    if !in_func(&b) { return; }
-    bb := open_bb(&mut b);
-    t_u64 := b.mod_mir.types.t_u64;
-    iv := load_slot(&mut b, idx_slot, t_u64, loc_id);
-    lv := load_slot(&mut b, len_slot, t_u64, loc_id);
-    fid := cur_fid(&b);
-    _ := mir::emit_bounds_check(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, iv, lv, site_id, loc_id);
 }
 
 pub fn emit_zero_check(b: &mut MirBridge, div_slot: u64, ty: u64, site_id: u64, loc_id: u64) {
