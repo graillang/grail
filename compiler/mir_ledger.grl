@@ -1,0 +1,213 @@
+module mir_ledger;
+use mir;
+use mir_source;
+use lexer;
+
+// A source declaration is enrolled once, before compiling any of its
+// expressions. Never synthesize the expected list from what got lowered.
+// This slice is monomorphic and straight-line. The output is scoped to
+// the particular module dump, not a persisted key for reuse in other builds.
+pub struct Entry {
+    pub name: []u8,
+    pub path: []u8,
+    pub begin: u64,
+    pub end: u64,
+    pub plan: mir_source::Inventory,
+    pub status: u64,
+    pub evidence: []u8
+}
+
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in a.len() { if a[i] != b[i] { return false; } }
+    return true;
+}
+
+pub fn enroll(book: &mut []Entry, candidates: &mut []u64, name: []u8, path: []u8, src: &[u8], tokens: &[lexer::Token], start: u64, end: u64, plain: bool) {
+    plan := if plain { mir_source::parse(src, tokens, start, end) }
+        else { mir_source::Inventory { nodes: []mir_source::Node(), root: 0, arity: 0 } };
+    status := if plan.root == 0 { 1 } else { 0 };
+    if status == 0 { candidates.push(book.len()); }
+    book.push(Entry { name: name, path: path, begin: tokens[start].start, end: tokens[end - 1].end,
+                      plan: plan, status: status, evidence: []u8() });
+}
+
+fn number(out: &mut []u8, n: u64) {
+    out.push(32);
+    mir::push_u64(&mut out, n);
+}
+
+fn hex(out: &mut []u8, bytes: &[u8]) {
+    alphabet := "0123456789abcdef".bytes();
+    out.push(32);
+    for i in bytes.len() {
+        c := bytes[i].u64();
+        out.push(alphabet[c >> 4]); out.push(alphabet[c & 15]);
+    }
+}
+
+pub fn report(book: &[Entry]) -> []u8 {
+    mut out := []u8();
+    mir::push_s(&mut out, "grail source 1\n");
+    for i in book.len() {
+        e := &book[i];
+        mir::push_s(&mut out, "fn ");
+        mir::push_s(&mut out, e.name);
+        hex(&mut out, e.path);
+        number(&mut out, e.begin); number(&mut out, e.end);
+        number(&mut out, e.plan.arity); number(&mut out, e.plan.root);
+        if e.status == 0 { mir::push_s(&mut out, " missing"); }
+        else if e.status == 1 { mir::push_s(&mut out, " unsupported"); }
+        else if e.status == 2 { mir::push_s(&mut out, " matched"); }
+        else { mir::push_s(&mut out, " mismatch"); }
+        out.push(10);
+        for k in e.plan.nodes.len() {
+            n := e.plan.nodes[k];
+            mir::push_s(&mut out, "node");
+            number(&mut out, k + 1); number(&mut out, n.kind);
+            number(&mut out, n.a); number(&mut out, n.b); number(&mut out, n.value);
+            number(&mut out, n.line); number(&mut out, n.col);
+            out.push(10);
+        }
+        if e.status == 2 { mir::push_s(&mut out, e.evidence); }
+    }
+    return out;
+}
+
+fn site(m: &mir::MirModule, path: &[u8], n: mir_source::Node, i: &mir::MirInst) -> bool {
+    if (i.imm == 0) || (i.imm != i.loc_id) || (i.imm > m.locs.len()) { return false; }
+    loc := m.locs[i.imm - 1];
+    return (loc.line == n.line) && (loc.col == n.col) && (loc.file_id < m.files.len())
+        && equal(path, m.files[loc.file_id]);
+}
+
+// A plain instruction or NUW flag does not discharge an obligation. For
+// exact identity operations re-derive a proof from the frozen source node;
+// other legacy discharges are gaps, not evidence that the site was safe.
+fn identity(n: mir_source::Node, rhs: mir_source::Node) -> bool {
+    if rhs.kind != 2 { return false; }
+    if (n.kind == 47) || (n.kind == 37) { return rhs.value != 0; }
+    if n.kind == 42 { return rhs.value <= 1; }
+    return ((n.kind == 43) || (n.kind == 45)) && (rhs.value == 0);
+}
+
+// Fold only exact word results. The two inputs are already bound to
+// earlier source nodes; never use the front end's folded value as proof.
+fn folded(f: &mir::MirFunc, a: u64, b: u64, k: u64, result: u64) -> bool {
+    l := &f.insts[a - 1];
+    r := &f.insts[b - 1];
+    if (l.op != mir::OP_CONST_INT) || (r.op != mir::OP_CONST_INT) { return false; }
+    x := l.imm;
+    y := r.imm;
+    if k == 43 { return (x <= u64::MAX - y) && (x + y == result); }
+    if k == 45 { return (y <= x) && (x - y == result); }
+    if k == 42 { return ((y == 0) || (x <= u64::MAX / y)) && (x * y == result); }
+    if y == 0 { return false; }
+    if k == 47 { return (x / y) == result; }
+    return (k == 37) && ((x % y) == result);
+}
+
+// A successful earlier overflow check covers the same two immutable
+// SSA values in this one block. The returned instruction ID is the proof.
+fn earlier(f: &mir::MirFunc, pos: u64, op: u64, a: u64, b: u64) -> u64 {
+    for k in pos {
+        id := f.blocks[0].insts[k];
+        i := &f.insts[id - 1];
+        if !i.dead && (i.op == mir::OP_OVERFLOW_CHECK) && (i.c == op) && (i.a == a) && (i.b == b) { return id; }
+    }
+    return 0;
+}
+
+fn evidence(out: &mut []u8, node: u64, result: u64, guard: u64, prior: bool) {
+    mir::push_s(&mut out, "bind");
+    number(&mut out, node); number(&mut out, result); number(&mut out, guard);
+    if prior { mir::push_s(&mut out, " prior"); }
+    else if guard == 0 { mir::push_s(&mut out, " constant"); }
+    else { mir::push_s(&mut out, " checked"); }
+    out.push(10);
+}
+
+// Compare the entire sequence, including unused intermediates, to live
+// instructions in evaluation order. The only omitted records are the
+// unused entry undefs synthesized by mem2reg and already-dead slot traffic.
+pub fn matches(m: &mir::MirModule, fid: u64, e: &Entry, out: &mut []u8) -> bool {
+    if fid >= m.funcs.len() { return false; }
+    f := &m.funcs[fid];
+    p := &e.plan;
+    if (p.root == 0) || (p.root > p.nodes.len()) || (p.arity != f.param_tys.len())
+        || f.is_extern || (f.blocks.len() != 1) || !equal(e.name, f.name) { return false; }
+    word := m.types.t_u64;
+    if (word >= m.types.items.len()) || (f.ret_ty != word) { return false; }
+    t := &m.types.items[word];
+    if t.signed || (t.kind != mir::MT_INT) || (t.bits != 64) || (t.size != 8) { return false; }
+    for k in f.param_tys.len() { if f.param_tys[k] != word { return false; } }
+    bb := &f.blocks[0];
+    if bb.term_op != mir::TERM_RET { return false; }
+    mut seen := []u64[0];
+    mut pending := 0;
+    for pos in bb.insts.len() {
+        id := bb.insts[pos];
+        if (id == 0) || (id > f.insts.len()) { return false; }
+        i := &f.insts[id - 1];
+        if i.dead || (i.op == mir::OP_CONST_UNDEF) { continue; }
+        next := seen.len();
+        if (next > p.nodes.len()) || (i.id != id) || (i.block != 0) || (i.args.len() != 0) { return false; }
+        n := p.nodes[next - 1];
+        if (n.kind == 1) || (n.kind == 2) {
+            op := if n.kind == 1 { mir::OP_PARAM } else { mir::OP_CONST_INT };
+            if (pending != 0) || (i.op != op) || (i.ty != word) || (i.imm != n.value)
+                || (i.a != 0) || (i.b != 0) || (i.c != 0) || (i.flags != 0) { return false; }
+            seen.push(id);
+            continue;
+        }
+        if (n.a == 0) || (n.b == 0) || (n.a >= next) || (n.b >= next) { return false; }
+        a := seen[n.a];
+        b := seen[n.b];
+        div := (n.kind == 47) || (n.kind == 37);
+        if div && (i.op == mir::OP_ZERO_CHECK) {
+            if (pending != 0) || (i.a != b) || (i.b != 0) || (i.c != 0) || (i.flags != 0)
+                || (i.ty != m.types.t_void) || !site(&m, e.path, n, i) { return false; }
+            pending = id;
+            continue;
+        }
+        if (pending == 0) && (i.op == mir::OP_CONST_INT) {
+            if (i.ty != word) || (i.flags != 0) || (i.a != 0) || (i.b != 0) || (i.c != 0)
+                || !folded(&f, a, b, n.kind, i.imm) { return false; }
+            evidence(&mut out, next, id, 0, false);
+            seen.push(id);
+            continue;
+        }
+        mut prior := false;
+        if (i.ty != word) || (i.a != a) || (i.b != b) { return false; }
+        op := if n.kind == 43 { mir::OP_ADD } else if n.kind == 45 { mir::OP_SUB }
+              else if n.kind == 42 { mir::OP_MUL } else if n.kind == 47 { mir::OP_DIV }
+              else if n.kind == 37 { mir::OP_REM } else { 0 };
+        if op == 0 { return false; }
+        if !div && (i.op == mir::OP_OVERFLOW_CHECK) {
+            if (i.c != op) || (i.flags != 0) || !site(&m, e.path, n, i) { return false; }
+            pending = id;
+        } else {
+            flags := if div { 0 } else { mir::FLAG_NUW };
+            if (i.op != op) || (i.c != 0) || (i.imm != 0) || (i.flags != flags) { return false; }
+            if (pending == 0) && !identity(n, p.nodes[n.b - 1]) {
+                if div { return false; }
+                pending = earlier(&f, pos, op, a, b);
+                if pending == 0 { return false; }
+                prior = true;
+            }
+        }
+        evidence(&mut out, next, id, pending, prior);
+        pending = 0;
+        seen.push(id);
+    }
+    return (pending == 0) && (seen.len() == p.nodes.len() + 1) && (bb.term_a == seen[p.root]);
+}
+
+// Only the enrolled body can supply evidence, and never an aborted retry.
+pub fn lookup(book: &[Entry], candidates: &[u64], name: &[u8]) -> u64 {
+    for i in candidates.len() {
+        k := candidates[i];
+        if equal(book[k].name, name) { return k + 1; }
+    }
+    return 0;
+}

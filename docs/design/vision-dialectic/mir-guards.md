@@ -417,3 +417,59 @@ In particular this does not prove the exit gate. Scratch builds (Mothership,
 Borg, Abundance) passed in 61.3, 111.2, 377.0 seconds; `check` passed in
 0.5, 8.3, 7.2 seconds. Gates 2–3 still pass (57/57, 6/6); prover attacks
 107/107, forged facts 89/89, valid controls 2/2. Ownership audit still blocked.
+
+## Source-to-SSA ledger: bounded arithmetic slice
+
+The front end can remove a check **before** the shadow pass sees it.
+`--dump-mir` therefore also writes `<output>.mir.shadow.source`. These
+are separate denominators. Do not join the two by count. The source
+side runs in declaration pass 2, after the closing brace is known and
+before the body is compiled. It parses the original token range, not
+an expression emitted by the prover or the MIR builder. It refuses
+unaccounted source between tokens. The lexer and declaration boundaries
+are still trusted. This diagnostic is not consumed by code generation.
+
+* `fn SYMBOL PATH_HEX START END ARITY ROOT STATUS`: offsets are bytes,
+  end exclusive. Identity is local to this dump. `unsupported` means
+  the grammar or context refused the declaration, **not** zero checks.
+  `missing` means it was enrolled but no retained lowering was compared.
+  `mismatch` means it was enrolled but did not match in full. `matched`
+  requires the ordered graph and the return value. Only a match may
+  publish bindings. Discarded tries cannot publish a match.
+* `node ID KIND A B VALUE LINE COL`: postorder, one-based. Kind 1 is a
+  parameter (zero-based ordinal in VALUE), 2 a decimal literal, otherwise
+  the ASCII operator. A and B are ordered source operands. Even discarded
+  results and repeated expressions count.
+* `bind NODE RESULT WITNESS REASON`: pre-SCCP instruction IDs. `checked`
+  requires the correct location, type, guard and operands. `prior` cites
+  an earlier overflow check on exactly the same two immutable operands.
+  `constant` has witness 0: independently re-evaluate an exact fold or
+  check that a literal divisor/identity suffices. Neither NUW nor merely
+  finding an unguarded instruction is a proof.
+
+This first recognizer only handles ordinary monomorphic safe `fn` with
+`u64` parameters and result, immutable `:=` bindings, an explicit final
+`return`, parentheses and `+ - * / %`. Limits: 512 tokens, 8,192 bytes,
+32 recursive calls. One straight-line block, no mutable memory reasoning.
+No specialization keys, implicit tails, named constants, branches,
+closures, shifts, index checks or other widths. Raw code and units not
+parsed in this invocation (including cache hits) are outside this audit.
+
+Repeat the [direct suite](#first-shadow-pass-on-typed-mir) with
+`mir_source mir_ledger` as the test names, and run
+`bun tests/mir/ledger.mjs "$G"`. Both direct suites passed in dev and
+release. The tests mutate operands, widths, sites, a whole operation,
+just the zero check, NUW, a folded result and the returned value. The
+linked fixture on four paths requires 12 source operations, 9 guarded,
+2 constant, 1 prior; seven corrupt reports rejected per path. The two
+new t16 cells failed with missing evidence on `ad52e9a1c` (56/58) and
+passed here (58/58; strict matrix 2,248/2,248).
+
+Replay `1bd8d35d7bf8e39f66af89a6ed914877dde8c357de096f681c2cfd303b184227`
+with the [same three inputs](#shadow-replay). Assembly, MIR and both
+backend dumps were unchanged. **No whole declarations matched**: 6,616
+unsupported on Borg, 6,545 on Mothership, 195 on the Abundance entry unit.
+An explicit return plus no calls or control flow is very rare there.
+This is a tested lowering oracle for its slice, not app proof coverage.
+Scratch builds passed in 49.4, 77.8, 309.0 seconds (Mothership, Borg,
+Abundance) and `check` in 4.3, 10.0, 20.9 seconds.

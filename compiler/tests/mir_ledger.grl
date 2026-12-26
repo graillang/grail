@@ -1,0 +1,99 @@
+module main;
+use mir;
+use lexer;
+use mir_ledger;
+
+fn ok(m: &mir::MirModule, id: u64, e: &mir_ledger::Entry) -> bool {
+    mut log := []u8();
+    return mir_ledger::matches(&m, id, &e, &mut log);
+}
+
+fn entry(src: &[u8]) -> mir_ledger::Entry {
+    t := lexer::tokenize(src);
+    mut book := []mir_ledger::Entry();
+    mut candidates := []u64();
+    mir_ledger::enroll(&mut book, &mut candidates, "f".bytes().to_vec(), "test.grl".bytes().to_vec(),
+                       src, &t, 0, t.len() - 1, true);
+    assert(candidates.len() == 1);
+    assert(mir_ledger::lookup(&book, &candidates, "g") == 0);
+    assert(mir_ledger::lookup(&book, &candidates, "f") == 1);
+    return book.pop() ?? panic("missing declaration");
+}
+
+fn main() {
+    e := entry("fn f(a:u64, b:u64)->u64 { left := a - b; return left / b; }");
+    assert(e.plan.root == 4);
+    mut m := mir::new_module("ledger", mir::TARGET_LINUX_X64);
+    path := mir::add_file(&mut m, "test.grl", "");
+    sub := mir::add_loc(&mut m, path, 1, e.plan.nodes[2].col);
+    div := mir::add_loc(&mut m, path, 1, e.plan.nodes[3].col);
+    u := m.types.t_u64;
+    ty := []u64[u,u];
+    names := [][]u8["a".bytes().to_vec(), "b".bytes().to_vec()];
+    fid := mir::add_func(&mut m, "f", u, &ty, &names, false);
+    bb := mir::add_block(&mut m.funcs[fid], "entry");
+    a := mir::emit_param(&mut m.funcs[fid], bb, 0, 0);
+    b := mir::emit_param(&mut m.funcs[fid], bb, 1, 0);
+    v := mir::emit_overflow_check(&mut m.funcs[fid], bb, u, mir::OP_SUB, a, b, sub, sub);
+    z := mir::emit_zero_check(&mut m.funcs[fid], &m.types, bb, b, div, div);
+    q := mir::emit(&mut m.funcs[fid], bb, mir::OP_DIV, u, v, b, 0, 0, 0, 0);
+    mir::term_ret(&mut m.funcs[fid], bb, q, 0);
+    assert(ok(&m, fid, &e));
+    // Missing check with exactly the same result operands.
+    m.funcs[fid].insts[z - 1].dead = true;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[z - 1].dead = false;
+    m.funcs[fid].insts[z - 1].a = a;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[z - 1].a = b;
+    m.funcs[fid].insts[q - 1].b = a;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[q - 1].b = b;
+    m.funcs[fid].insts[v - 1].a = b;
+    m.funcs[fid].insts[v - 1].b = a;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[v - 1].a = a;
+    m.funcs[fid].insts[v - 1].b = b;
+    m.funcs[fid].insts[v - 1].c = mir::OP_ADD;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[v - 1].c = mir::OP_SUB;
+    m.funcs[fid].insts[v - 1].ty = m.types.t_u32;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[v - 1].ty = u;
+    // Identical count, false location, or return an earlier value.
+    m.funcs[fid].insts[z - 1].imm = sub;
+    m.funcs[fid].insts[z - 1].loc_id = sub;
+    assert(!ok(&m, fid, &e));
+    m.funcs[fid].insts[z - 1].imm = div;
+    m.funcs[fid].insts[z - 1].loc_id = div;
+    mir::term_ret(&mut m.funcs[fid], bb, v, 0);
+    assert(!ok(&m, fid, &e));
+    mir::term_ret(&mut m.funcs[fid], bb, q, 0);
+    assert(ok(&m, fid, &e));
+    // A forged proof flag must not stand in for the required subtraction check.
+    m.funcs[fid].insts[v - 1].op = mir::OP_SUB;
+    m.funcs[fid].insts[v - 1].flags = mir::FLAG_NUW;
+    m.funcs[fid].insts[v - 1].c = 0;
+    m.funcs[fid].insts[v - 1].imm = 0;
+    m.funcs[fid].insts[v - 1].loc_id = 0;
+    assert(!ok(&m, fid, &e));
+    // Even losing both the operation and guard is not an empty inventory.
+    m.funcs[fid].insts[v - 1].dead = true;
+    m.funcs[fid].insts[z - 1].dead = true;
+    m.funcs[fid].insts[q - 1].dead = true;
+    mir::term_ret(&mut m.funcs[fid], bb, a, 0);
+    assert(!ok(&m, fid, &e));
+    // Constant-folded expressions must agree with the source, not merely
+    // match the return type and have the expected number of instructions.
+    f := entry("fn f()->u64 { return 7 * 9; }");
+    k := mir::add_func(&mut m, "f", u, &[]u64(), &[][]u8(), false);
+    start := mir::add_block(&mut m.funcs[k], "entry");
+    _ := mir::emit_const_int(&mut m.funcs[k], start, u, 7, 0);
+    _ := mir::emit_const_int(&mut m.funcs[k], start, u, 9, 0);
+    value := mir::emit_const_int(&mut m.funcs[k], start, u, 63, 0);
+    mir::term_ret(&mut m.funcs[k], start, value, 0);
+    assert(ok(&m, k, &f));
+    m.funcs[k].insts[value - 1].imm = 62;
+    assert(!ok(&m, k, &f));
+    println("mir_ledger ok");
+}

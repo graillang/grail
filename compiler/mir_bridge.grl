@@ -1,6 +1,7 @@
 module mir_bridge;
 use mir;
 use mir_shadow;
+use mir_ledger;
 
 // Frontend -> Typed SSA MIR Bridge (`compiler/native.grl` -> `compiler/mir.grl`).
 //
@@ -32,6 +33,8 @@ pub struct MirBridge {
     pub suspend_depth: u64,
     pub dump_mir: bool,
     pub shadow: []u8,
+    pub source: []mir_ledger::Entry,
+    pub candidates: []u64,
     pub mod_mir: mir::MirModule,
     pub stack: []FnState,
     // Memoizes native TypeId -> (MirTypeId + 1), 0 = unmapped
@@ -63,6 +66,8 @@ pub fn new_bridge(name: &[u8], target: u64, active: bool, dump_mir: bool, has_de
         suspend_depth: 0,
         dump_mir: dump_mir,
         shadow: []u8(),
+        source: []mir_ledger::Entry(),
+        candidates: []u64(),
         mod_mir: m,
         stack: []FnState(),
         ty_map: []u64(),
@@ -213,10 +218,17 @@ pub fn end_func(b: &mut MirBridge, keep: bool) -> bool {
         }
     }
     mut rows := []u8();
+    mut key := 0;
+    mut matched := false;
+    mut proof := []u8();
     if b.dump_mir {
         _ := mir::mem2reg(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
+        key = mir_ledger::lookup(&b.source, &b.candidates, fname);
         diag := mir::verify_promoted(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
         if diag.len() == 0 {
+            if key != 0 {
+                matched = mir_ledger::matches(&b.mod_mir, fid, &b.source[key - 1], &mut proof);
+            }
             mir_shadow::inspect(&b.mod_mir.funcs[fid], &b.mod_mir.types, &mut rows);
         } else {
             mir::push_s(&mut rows, "unverified ");
@@ -245,6 +257,14 @@ pub fn end_func(b: &mut MirBridge, keep: bool) -> bool {
     }
     // Never claim a proof for a body subsequently rejected by the verifier.
     if b.dump_mir { mir::push_s(&mut b.shadow, rows); }
+    if key != 0 {
+        if matched && (b.source[key - 1].status == 0) {
+            b.source[key - 1].status = 2;
+            b.source[key - 1].evidence = proof;
+        } else {
+            b.source[key - 1].status = 3;
+        }
+    }
     b.lowered_funcs += 1;
     b.lowered_names.push(fname);
     return true;
@@ -2176,4 +2196,18 @@ pub fn stats(b: &MirBridge) -> []u8 {
         st.push(10);
     }
     return st;
+}
+
+pub fn strict_error(b: &MirBridge) -> []u8 {
+    mut err := copy_s("error: --mir-strict: ");
+    mir::push_u64(&mut err, b.skipped_funcs);
+    mir::push_s(&mut err, " function(s) were not lowered to MIR\n");
+    for si in b.skipped_names.len() {
+        mir::push_s(&mut err, "  ");
+        mir::push_s(&mut err, b.skipped_names[si]);
+        mir::push_s(&mut err, ": ");
+        mir::push_s(&mut err, b.skipped_reasons[si]);
+        err.push(10);
+    }
+    return err;
 }

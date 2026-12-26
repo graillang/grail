@@ -1,0 +1,166 @@
+module main;
+use lexer;
+use mir_source;
+
+fn parse(src: &[u8]) -> mir_source::Inventory {
+    tokens := lexer::tokenize(src);
+    return mir_source::parse(src, &tokens, 0, tokens.len() - 1);
+}
+fn refused(inv: mir_source::Inventory) {
+    assert(inv.root == 0 && inv.arity == 0 && inv.nodes.len() == 0);
+}
+fn reject(src: &[u8]) {
+    refused(parse(src));
+}
+fn expect(n: mir_source::Node, kind: u64, a: u64, b: u64, value: u64, line: u64, col: u64) {
+    assert(n.kind == kind && n.a == a && n.b == b && n.value == value);
+    assert(n.line == line && n.col == col);
+}
+fn graph() {
+    src := "fn f(x: u64, y: u64, z: u64) -> u64 {\n  q := x - y - x;\n  return (q + y) * x / 7 % q;\n}";
+    inv := parse(src.bytes());
+    assert(inv.nodes.len() == 10 && inv.root == 10 && inv.arity == 3);
+    expect(inv.nodes[0], 1, 0, 0, 0, 1, 6);
+    expect(inv.nodes[1], 1, 0, 0, 1, 1, 14);
+    expect(inv.nodes[2], 1, 0, 0, 2, 1, 22);
+    expect(inv.nodes[3], 45, 1, 2, 0, 2, 10);
+    expect(inv.nodes[4], 45, 4, 1, 0, 2, 14);
+    expect(inv.nodes[5], 43, 5, 2, 0, 3, 13);
+    expect(inv.nodes[6], 42, 6, 1, 0, 3, 18);
+    expect(inv.nodes[7], 2, 0, 0, 7, 3, 24);
+    expect(inv.nodes[8], 47, 7, 8, 0, 3, 22);
+    expect(inv.nodes[9], 37, 9, 5, 0, 3, 26);
+    // Preserve repeated, unused and potentially trapping evaluations.
+    a := parse("fn g(x:u64)->u64{q:=x; a:=x+q*0; b:=x+q*0; return q;}");
+    assert(a.root == 1 && a.nodes.len() == 7);
+    assert(a.nodes[2].kind == 42 && a.nodes[3].kind == 43 && a.nodes[3].b == 3);
+    assert(a.nodes[5].kind == 42 && a.nodes[6].kind == 43 && a.nodes[6].b == 6);
+    b := parse("fn max()->u64{return 18446744073709551615;}");
+    assert(b.arity == 0 && b.root == 1 && b.nodes.len() == 1);
+    expect(b.nodes[0], 2, 0, 0, 18446744073709551615, 1, 22);
+}
+
+fn ranges() {
+    // Restrict parsing to the second of three declarations. Byte columns,
+    // nested comments, and operators inside comments must be handled correctly.
+    src := "fn before(){}\n  fn g(a:u64)->u64{ // return a/b;\n\treturn a /* * /* - */ */ + 5; } fn after(){}";
+    t := lexer::tokenize(src.bytes());
+    start := 6;
+    end := t.len() - 7;
+    a := mir_source::parse(src.bytes(), &t, start, end);
+    assert(a.root == 3 && a.arity == 1 && a.nodes.len() == 3);
+    expect(a.nodes[0], 1, 0, 0, 0, 2, 8);
+    expect(a.nodes[2], 43, 1, 2, 0, 3, 27);
+    refused(mir_source::parse(src.bytes(), &t, start, end + 1));
+    refused(mir_source::parse(src.bytes(), &t, end, start));
+    refused(mir_source::parse(src.bytes(), &t, 0, 18446744073709551615));
+    refused(mir_source::parse(src.bytes(), &t, 18446744073709551615, 0));
+    for i in start..end { refused(mir_source::parse(src.bytes(), &t, start, i)); }
+}
+
+fn unsupported() {
+    reject("");
+    reject("fn f()->u64{return 1;} fn h()->u64{return 2;}");
+    reject("fn f(x:u32)->u64{return x;}");
+    reject("fn f(x:u64)->i64{return x;}");
+    reject("fn f<T>(x:T)->u64{return 9;}");
+    reject("fn f(x:&u64)->u64{return x;}");
+    reject("unsafe fn f(x:u64)->u64{return x;}");
+    reject("fn f(x:u64,x:u64)->u64{return x;}");
+    reject("fn f(while:u64)->u64{return while;}");
+    reject("fn f(x:u64)->u64{x:=x+1;return x;}");
+    reject("fn f(x:u64)->u64{y:=y+1;return x;}");
+    reject("fn f(x:u64)->u64{mut a:=x;a+=1;return a;}");
+    reject("fn f(x:u64)->u64{if x>0{return x;}return 0;}");
+    reject("fn f(x:u64)->u64{x + 1}");
+    reject("fn f(x:u64)->u64{return -x;}");
+    reject("fn f(x:u64)->u64{return x.wrap_add(1);}");
+    reject("fn f(x:u64)->u64{return x<<1;}");
+    reject("fn f(x:u64)->u64{return g(x);}");
+    reject("fn f(x:u64)->u64{return x;return x;}");
+    reject("fn f(x:u64)->u64{return (x+3;}");
+    reject("fn f(x:u64)->u64{return x*/1;}");
+    reject("fn f(x:u64)->u64{return x+;}");
+    reject("fn f(x:u64)->u64{return x /*}");
+    reject("fn f()->u64{return 18446744073709551616;}");
+    reject("fn f()->u64{return 99999999999999999999999999;}");
+    reject("fn f()->u64{return 0xff;}");
+    reject("fn f()->u64{return 1_000;}");
+    reject("fn f()->u64{return 1u64;}");
+    reject("fn f()->u64{return 1.0;}");
+}
+
+fn forged() {
+    src := "fn f(x:u64)->u64{return x+1;}";
+    mut t := lexer::tokenize(src.bytes());
+    end := t.len() - 1;
+    refused(mir_source::parse(src.bytes(), &t, 0, t.len()));
+    refused(mir_source::parse("", &t, 0, end));
+    refused(mir_source::parse("fn f(x:u64)->u64{return x-1;}", &t, 0, end));
+    refused(mir_source::parse("fn f(x:u64)->u64{return x+z;}", &t, 0, end));
+    refused(mir_source::parse("fn f(x:u64)=>u64{return x+1;}", &t, 0, end));
+    for i in end {
+        orig := t[i];
+        t[i].kind = 999;
+        refused(mir_source::parse(src.bytes(), &t, 0, end));
+        t[i] = orig;
+        t[i].end = 18446744073709551615;
+        refused(mir_source::parse(src.bytes(), &t, 0, end));
+        t[i] = orig;
+        t[i].start = orig.end;
+        refused(mir_source::parse(src.bytes(), &t, 0, end));
+        t[i] = orig;
+        t[i].line = 0;
+        refused(mir_source::parse(src.bytes(), &t, 0, end));
+        t[i] = orig;
+        t[i].col += 1;
+        refused(mir_source::parse(src.bytes(), &t, 0, end));
+        t[i] = orig;
+    }
+    // A forged split cannot turn the identifier return1 into return + a literal.
+    mut split := lexer::tokenize("fn f()->u64{return 1;}");
+    for i in 8..split.len() {
+        split[i].start -= 1;
+        split[i].end -= 1;
+        split[i].col -= 1;
+    }
+    refused(mir_source::parse("fn f()->u64{return1;}", &split, 0, split.len() - 1));
+    // The apparent division starts a line comment, not a division and trivia.
+    mut div := lexer::tokenize("fn f(x:u64)->u64{return x+/*a*/x;}");
+    for i in div.len() {
+        if div[i].kind == 43 { div[i].kind = 47; }
+    }
+    refused(mir_source::parse("fn f(x:u64)->u64{return x//*a*/x;}", &div, 0, div.len() - 1));
+    // Deleting both + and 1 still leaves a valid token grammar but a source gap.
+    mut short := []lexer::Token();
+    for i in end {
+        if (t[i].kind != 43) && (t[i].kind != 2) { short.push(t[i]); }
+    }
+    refused(mir_source::parse(src.bytes(), &short, 0, short.len()));
+}
+
+fn budgets() {
+    mut deep := "fn f()->u64{return ".bytes().to_vec();
+    for _ in 40 { deep.push(40); }
+    deep.push(49);
+    for _ in 40 { deep.push(41); }
+    deep.append(";}".bytes());
+    reject(&deep);
+    mut wide := "fn f()->u64{return 1".bytes().to_vec();
+    for _ in 260 { wide.append("+1".bytes()); }
+    wide.append(";}".bytes());
+    reject(&wide);
+    mut padded := "fn f()->u64{return ".bytes().to_vec();
+    for _ in 8192 { padded.push(32); }
+    padded.append("0;}".bytes());
+    reject(&padded);
+}
+
+fn main() {
+    graph();
+    ranges();
+    unsupported();
+    forged();
+    budgets();
+    println("mir_source ok");
+}

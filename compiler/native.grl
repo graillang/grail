@@ -6,6 +6,7 @@ use mir;
 use llvm_mir;
 use native_mir;
 use mir_bridge;
+use mir_ledger;
 use fncache;
 use validate;
 use jobs;
@@ -42686,6 +42687,12 @@ fn func(c: &mut C, pass: u64, public: u64) {
             c.funcs[index - 1].body = (c.src[from.. c.toks[c.pos - 1].end]).to_vec();
         } else {
             skip_braces(&mut c);
+        }
+        if c.mb.dump_mir && (file != 0) && (raw == 0) {
+            sym := body_label(&c, c.funcs[index - 1].module, c.funcs[index - 1].name, c.funcs[index - 1].symbol, export);
+            path := file_path(&mut c, file);
+            plain := (export | unsafe_fn | typecount | c.current_impl | c.inherent | ret) == 0;
+            mir_ledger::enroll(&mut c.mb.source, &mut c.mb.candidates, sym, path, c.src, &c.toks, position, c.pos, plain);
         }
         return;
     }
@@ -119489,17 +119496,7 @@ pub fn run_compiler() -> u64 {
             host::print(mir_bridge::stats(&c.mb));
         }
         if (c.mir_strict != 0) && (c.mb.skipped_funcs > 0) {
-            mut err := copy_bytes("error: --mir-strict: ");
-            decimal(&mut err, c.mb.skipped_funcs);
-            push_bytes(&mut err, " function(s) were not lowered to MIR\n");
-            for si in c.mb.skipped_names.len() {
-                push_bytes(&mut err, "  ");
-                push_bytes(&mut err, c.mb.skipped_names[si]);
-                push_bytes(&mut err, ": ");
-                push_bytes(&mut err, c.mb.skipped_reasons[si]);
-                err.push(10);
-            }
-            host::print(err);
+            host::print(mir_bridge::strict_error(&c.mb));
             return 1;
         }
     }
@@ -119512,6 +119509,9 @@ pub fn run_compiler() -> u64 {
         push_bytes(&mut mir_path, ".shadow");
         sw := host::write_file(mir_path, c.mb.shadow);
         if sw != 0 { return sw; }
+        push_bytes(&mut mir_path, ".source");
+        sr := host::write_file(mir_path, mir_ledger::report(&c.mb.source));
+        if sr != 0 { return sr; }
         mut ll_path := copy_bytes(host::arg(1 + offset));
         push_bytes(&mut ll_path, ".mir.ll");
         em := llvm_mir::emit_module(&c.mb.mod_mir, "");

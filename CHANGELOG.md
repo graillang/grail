@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Source-to-MIR audit:** `--dump-mir` now records an independent inventory of straight-line word expressions and compares their ordered operands, guards, exact folds, and results against pre-SCCP SSA. Unsupported declarations are explicit.
 - **MIR shadow diagnostics:** `--dump-mir` now reports bounded solver proposals and their independent verification in `.mir.shadow`. Keep actual optimization unchanged. Require direct and linked guard checks on four compiler paths.
 - **Channel verification:** record three scratch build and check passes, 40/41 selected application tests, and exact matching MIR function symbols for both app targets and the engine entry unit.
 - **Channel reads:** lower a one-word holder load for both narrow and boxed payloads. Require both `recv_with` and `Drop` specializations in the linked composition matrix (2,244 cells).
