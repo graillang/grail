@@ -195,7 +195,52 @@ function signedEdge(use, x, y, op, blocks, lines, operand, inputs) {
   if (values.get(normal) === use && zero.bb === exceptional && integer(zero) === 0n) return 'zero';
 }
 
-export function auditDivisors(fn, lines, totals, required, body, signed) {
+// Replay a rule 6 comparison on the final CFG, not on numeric instruction
+// order or an optimizer assertion like nuw. Only the actual
+// branch that rules out overflow is evidence.
+function verifyEdge(g, defs, operand, inputs) {
+  const label = `${g.fn} %${g.id} rule 6`;
+  const cmp = defs.get('%' + g.witness), use = defs.get('%' + g.id);
+  assert.ok(cmp?.type === 'bool' && cmp.bb.condition === cmp.id && cmp.bb.next.length === 2, `${label} missing fork`);
+  assert.ok(use?.type === 'u64' && g.kind === '106' && g.ty === '9', `${label} missing arithmetic`);
+  const test = /^icmp (%\d+), (%\d+) ; cc ([2-5])$/.exec(cmp.expr);
+  assert.ok(test && (g.op === '10' || g.op === '11'), `${label} unsupported comparison or operation`);
+  function value(id, site) {
+    const v = operand(id, 'u64', site);
+    if (v.expr.startsWith('phi ')) inputs(v);
+    return v;
+  }
+  const a = value('%' + g.a, use), b = value('%' + g.b, use);
+  const left = value(test[1], cmp), right = value(test[2], cmp);
+  const add = g.op === '10', op = add ? 'add' : 'sub';
+  const args = `${a.id}, ${b.id}`;
+  assert.ok(use.expr === `${op} nuw ${args}` ||
+    use.expr === `overflow.check ${args} ; site ${g.loc} loc ${g.loc} op ${op}`, `${label} changed instruction`);
+  if (add) assert.equal(integer(b), 1n, `${label} not a unit step`);
+  // If a + 1 wraps, a = MAX and cannot be less than any unsigned value.
+  // If a - b wraps, a < b. A branch that cannot be taken in that case
+  // proves safety, but only if it was crossed after BOTH definitions.
+  const cc = +test[3];
+  const allowed = cmp.bb.next.filter((_, i) => {
+    // True successor: <, <=, >, >=. False successor uses the complement.
+    const relation = i === 0 ? cc : 7 - cc;
+    const lo = relation <= 3 ? left : right, hi = relation <= 3 ? right : left;
+    return add ? lo === a && (relation === 2 || relation === 4) : lo === b && hi === a;
+  });
+  assert.equal(allowed.length, 1, `${label} comparison does not imply safety`);
+  // Reverse walk to the witness edge. A fresh value invalidates the
+  // comparison even when an earlier visit dominates this instruction.
+  const pending = new Set([use.bb]);
+  for (const bb of pending) {
+    assert.ok(bb.id !== 'bb0' && bb !== left.bb && bb !== right.bb, `${label} bypass or stale predicate`);
+    for (const pred of bb.prev) {
+      if (pred !== cmp.bb || bb.id !== allowed[0]) pending.add(pred);
+    }
+  }
+  return op;
+}
+
+export function auditArithmetic(fn, lines, totals, required, body, signed, claims, edges) {
   const { blocks, defs, uses } = graph(fn, lines);
   function operand(id, type, use) {
     const def = defs.get(id);
@@ -230,6 +275,7 @@ export function auditDivisors(fn, lines, totals, required, body, signed) {
     const forbidden = from.next[0] === to.id ? 'const.int 0' : 'const.int 1';
     return { phi, key: phi.id + forbidden, reject: pred => values.get(pred).expr === forbidden };
   }
+  for (const g of claims) edges[verifyEdge(g, defs, operand, inputs)]++;
   for (const use of uses) {
     const pair = /^(?:div|rem) (%\d+), (%\d+)$/.exec(use.expr);
     assert.ok(pair && /^[iu](?:8|16|32|64)$/.test(use.type), `${fn} unexpected division: ${use.expr}`);

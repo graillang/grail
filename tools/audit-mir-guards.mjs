@@ -3,7 +3,7 @@
 // follow source paths in the dump or count two views of a check twice.
 import assert from 'node:assert/strict';
 import { origins } from './audit-mir-inputs.mjs';
-import { auditDivisors } from './audit-mir-divisors.mjs';
+import { auditArithmetic } from './audit-mir-divisors.mjs';
 import { verifyFlow } from './audit-mir-flow.mjs';
 import { readFileSync } from 'node:fs';
 
@@ -226,11 +226,16 @@ function instruction({ id, loc, kind, op, ty, a, b }) {
   if (kind === '105') return `zero.check %${a}${site}`;
   return `%${id}: ${widths.get(ty)} = overflow.check %${a}, %${b}${site} op ${names.get(op)}`;
 }
-function surviving(mir, checks, indexed, matched, divisors, required, signed) {
+function surviving(mir, checks, indexed, matched, divisors, required, signed, edges) {
   assert.ok(checks.size > 0, 'empty shadow guard inventory');
+  const claims = new Map();
   const expected = new Map(), bodies = new Map(), externs = new Set();
   for (const [k, g] of checks) {
     assert.ok(indexed.has(k), `no typed witness: ${k}`);
+    if (g.rule === '6' && g.status === 'proved') {
+      if (!claims.has(g.fn)) claims.set(g.fn, []);
+      claims.get(g.fn).push(g);
+    }
     const line = `${g.fn}  ${instruction(g)}`;
     expected.set(line, (expected.get(line) ?? 0) + 1);
   }
@@ -275,7 +280,9 @@ function surviving(mir, checks, indexed, matched, divisors, required, signed) {
     return lines.slice(range.start, range.pos);
   }
   for (const [name, range] of bodies) {
-    if (range.division) auditDivisors(name, lines.slice(range.start, range.pos), divisors, required, body, signed);
+    if (range.division || claims.has(name)) {
+      auditArithmetic(name, lines.slice(range.start, range.pos), divisors, required, body, signed, claims.get(name) ?? [], edges);
+    }
   }
   return { present, shadowOnly: checks.size - present };
 }
@@ -300,7 +307,9 @@ export function inventory(mir, shadow, typed, source, { requireTyped = false, re
   if (requireTyped || requireDivisors || requireSigned) {
     report.divisors = { guarded: 0, constant: 0, branch: 0, selector: 0, unresolved: [] };
     report.signedEdges = { constant: 0, trap: 0, zero: 0, unresolved: [] };
-    report.surviving = surviving(mir, checks, indexed, matched, report.divisors, requireDivisors, report.signedEdges);
+    report.branchClaims = { add: 0, sub: 0 };
+    report.surviving = surviving(mir, checks, indexed, matched, report.divisors, requireDivisors,
+      report.signedEdges, report.branchClaims);
     const gap = report.signedEdges.unresolved[0];
     if (requireSigned && gap) throw Error(`${gap.fn} ${gap.block} ${gap.result} unresolved signed ${gap.op} edge`);
   }

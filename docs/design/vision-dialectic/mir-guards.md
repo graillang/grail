@@ -1334,3 +1334,30 @@ nonzero evidence: the combined command still refuses Borg and Mothership.
 For example, four Mothership divisors use the result of a three-argument
 `clamp` whose body is not in this dump. Its spelling and two positive
 arguments are not sufficient evidence. No check elimination follows.
+
+## Rule 6 claims against final instructions
+
+The compiler checker works before simplification. A successful shadow
+row alone cannot certify later arithmetic. On the `edge-guards` dump,
+swapping the two targets of the loop test preserved both the surviving
+guard inventory and the row marked `proved`. Before this check the general
+reader accepted the swap.
+
+`bun tools/audit-mir-guards.mjs --require-typed OUTPUT.mir` now follows
+every proved rule 6 row to its final `u64` unit addition or subtraction.
+Require the exact operands and result, and either the original check or
+the corresponding `nuw` instruction. Locate the comparison and its actual
+terminator. Determine which successor would exclude overflow. Walk
+**backwards** from the arithmetic, stopping only on that edge. Reaching
+entry or a new definition of either comparison operand is a failure.
+Check PHI inputs on their respective predecessor edges. A missing witness
+or unsupported final form is a failure, not a counted proof.
+
+`bun test tools/audit-mir-guards.test.mjs`: 27 tests, 290 assertions.
+Controls include changing the predicate, swapping operands, using a step
+of two, bypassing the comparison across a join and redirecting a PHI.
+Strict t16 95/95, full matrix 2,327/2,327. The same 60 standalone and
+two linked selector dumps pass. On the fixed rule 6 replays all 122
+claims matched: Borg 68 additions and 2 subtractions, Mothership 44 and
+4, Abundance main only 4 and 0. None of the rejected proposals counted.
+These are checks of existing shadow claims, not additional elisions.

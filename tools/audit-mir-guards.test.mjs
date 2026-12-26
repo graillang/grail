@@ -615,3 +615,72 @@ test('a nonexceptional constant suffices even without an exceptional fork', () =
   expect(signedEdges(text.replace('param #0', 'const.int 0'), false).constant).toBe(1);
   expect(signedEdges(text.replace('param #0', 'const.int 128'), false).constant).toBe(0);
 });
+
+
+const stepped = mir.replace('; file', `fn @scan(x: u64, limit: u64) -> u64 {
+bb0:
+  %1: u64 = param #0
+  %2: u64 = param #1
+  zero.check %2 ; site 1 loc 1
+  br bb1
+bb1:
+  %3: u64 = phi [bb0: %1], [bb4: %6]
+  %4: bool = icmp %3, %2 ; cc 2
+  condbr %4, bb2, bb5
+bb2:
+  br bb3
+bb3:
+  %5: u64 = const.int 1
+  %6: u64 = add nuw %3, %5
+  br bb4
+bb4:
+  br bb1
+bb5:
+  ret %3
+}
+; file`);
+const stepGuards = `check scan 10 1 1 105 0 0 2 0 0 0 checked
+check scan 6 2 2 106 10 9 3 5 6 4 proved
+`;
+const stepTypes = `word scan 612067726c 3 2 47 1 2 10 checked
+word scan 612067726c 4 5 43 1 2 6 checked
+`;
+const branchAudit = (dump, guards = stepGuards, types = stepTypes) =>
+  inventory(dump, guards, types, 'grail source 1\n', { requireTyped: true }).branchClaims;
+
+test('replay the actual rule 6 unit step on every loop visit', () => {
+  expect(branchAudit(stepped)).toEqual({ add: 1, sub: 0 });
+  expect(branchAudit(stepped.replace('cc 2', 'cc 5').replace('bb2, bb5', 'bb5, bb2')).add).toBe(1);
+  expect(branchAudit(stepped.replace('add nuw %3, %5', 'overflow.check %3, %5 ; site 2 loc 2 op add')).add).toBe(1);
+  for (const bad of [stepped.replace('bb2, bb5', 'bb5, bb2'), stepped.replace('bb2, bb5', 'bb2, bb2'),
+    stepped.replace('cc 2', 'cc 3'), stepped.replace('cc 2', 'cc 0'), stepped.replace('const.int 1', 'const.int 2'),
+    stepped.replace('bb4: %6', 'bb2: %6'), stepped.replace('bb4: %6', 'bb4: %40'),
+    stepped.replace('add nuw', 'sub nuw'), stepped.replace('add nuw %3,', 'add nuw %1,'),
+    stepped.replace('icmp %3', 'icmp %1'), stepped.replace('bb2, bb5', 'bb2, bb3')]) {
+    expect(() => branchAudit(bad)).toThrow();
+  }
+  expect(() => branchAudit(stepped, stepGuards.replace('6 4 proved', '6 40 proved'))).toThrow();
+});
+
+
+test('subtraction allows equality but not reversed operands or an untested backedge', () => {
+  const dump = stepped.replace('cc 2', 'cc 3').replace('add nuw %3, %5', 'sub nuw %2, %3');
+  const guards = stepGuards.replace('10 9 3 5', '11 9 2 3');
+  const types = stepTypes.replace('43 1 2', '45 1 2');
+  const run = text => branchAudit(text, guards, types);
+  expect(run(dump)).toEqual({ add: 0, sub: 1 });
+  expect(run(dump.replace('cc 3', 'cc 2')).sub).toBe(1);
+  expect(run(dump.replace('cc 3', 'cc 4').replace('bb2, bb5', 'bb5, bb2')).sub).toBe(1);
+  expect(() => run(dump.replace('cc 3', 'cc 5'))).toThrow();
+  expect(() => run(dump.replace('sub nuw %2, %3', 'sub nuw %3, %2'))).toThrow();
+  // A bypass from the PHI is unsafe even though every value dominates its use.
+  const bypass = dump.replace('  %4: bool', `  %7: bool = icmp %3, %1 ; cc 0
+  condbr %7, bb3, bb6
+bb6:
+  %4: bool`);
+  expect(() => run(bypass)).toThrow(/bypass or stale/);
+  // Re-entering the operation with the SAME values is different. The
+  // backedge is allowed until it reaches either operand definition.
+  const same = dump.replace('bb4:\n  br bb1', 'bb4:\n  condbr %4, bb1, bb3');
+  expect(run(same).sub).toBe(1);
+});
