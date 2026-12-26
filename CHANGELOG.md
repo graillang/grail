@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Scratch app tests:** run reviewed Mothership, Borg and Abundance tests in private Linux environments and record separate build and execution results, including the failing pre-migration control. [Evidence](docs/design/phase9-own-tests.md).
 - **Gate 4 evidence:** pin and verify the compiler, library, generator and paired test settings. Resume from complete per-round receipts, preserve failed attempts and avoid repeated generator states. [Runner instructions](tools/gate4.md).
 - **Reactor regression:** check that a compute-only scheduler has not initialized I/O, then verify first-use initialization, reuse of its handle and the io_uring/forced-epoll selection. No runtime change.
 - **MIR ownership readiness:** added an executable information-loss audit covering copy, linear obligations, borrow origins and reborrow modes. Strict lowering statistics alone do not demonstrate ownership coverage.

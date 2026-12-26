@@ -1,0 +1,34 @@
+# Phase 9: running the apps’ own tests
+
+`--with-tests` on [canary-apps](../../tools/canary-apps.mjs) **stages** tests; it does not run them. [canary-tests](../../tools/canary-tests.mjs) runs an explicit, reviewed offline selection. This is diagnostic work toward the app gate, **not** a substitute for passing the suites.
+
+## Pinned baseline
+
+Linux x86-64, Grail `56e952302`, binary SHA-256 `1142a840fa94c9fae84934dceccd192fa74d38dda8999b4c864ec145b9aac366`, migrated copies:
+
+| Application | Selected / discovered | Built | Passed execution |
+|---|---:|---:|---:|
+| Mothership `46bb968-p3` | 5 / 248 | 5 | 4 |
+| Borg `aa036118-p3` | 5 / 31 | 5 | 5 |
+| Abundance `a8eee2844-p3` | 3 / 993 | 3 | 3 |
+
+Mothership: `wave`, `rackview`, `flow`, `band_order` passed. `tests/controls.grl:302:5` asserted `studio::wave_worker_tasks(&worker) > 0` and exited 134. A separate fresh pre-migration copy using the original manifest, lock, cached UI sources and pinned compiler/runtime `d3a1f332666ade1e06a738d8ac1974e26848a07d` compiled 232 units with no reused result and failed at the same assertion with the same status. The two test files both hash to `c045d152ac1eb1abdec76e8812b94e8a6782e8e6bacb1f2f672a06d18a72b2f1`. This is a reproduced baseline failure, **not** a pass or a waiver. Neither test nor application was patched for the run.
+
+Borg: core state machines, core config, accounts CLI, TUI core and rendering passed (1,562 checks). Abundance: circuit, claim beacon and character garment finish passed. Results refer to the selected entries, not all discovered files or every application binary.
+
+## Replay
+
+Use separate clean scratch worktrees with matching compiler sources. Run `bun tools/canary-apps.mjs all --resync --with-tests` in the staging tree, then copy the regular-file inputs listed at the top of the runner to the **test** tree. Materialize generated sources; do not bind original checkouts, devices or package caches. For the historical comparison populate `.work/baseline/` as described there. Linux requires `bwrap` and GNU `timeout`.
+
+```sh
+export SDL_AUDIODRIVER=dummy GRAIL_BIN=/absolute/path/to/the/pinned/grail
+ulimit -c 0
+bun test tools/canary-tests.test.mjs
+bun tools/canary-tests.mjs mothership --list
+bun tools/canary-tests.mjs borg --sample
+bun tools/canary-tests.mjs abundance --sample
+bun tools/canary-tests.mjs mothership --sample
+bun tools/canary-tests.mjs mothership --baseline controls.grl
+```
+
+Each invocation gets its own `.work/canary-tests/` directory, private cache, plan, exact case records, raw diagnostics and summary. The runner restricts inputs to reviewed names, distinguishes build, execution and infrastructure failures, and refuses links or reused, skipped, partial or mismatched Mothership records. A failing command is expected to return nonzero. No network, daemon or device-dependent runs are inferred from the samples.
