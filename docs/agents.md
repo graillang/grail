@@ -36,6 +36,14 @@ Read those first; this page is the working loop.
 
 ## Before writing a generic or resource-owning call
 
+- **Audit root effects worst-first before annotating.** To audit an event-loop or
+  frame-loop root before (or while) applying `$no_block`, `$no_alloc`, `$no_panic`,
+  `$no_suspend`, or `$no_host`, run
+  `grail check --report effects:block:module::Type::method [--json]` (substituting
+  `alloc`, `panic`, `suspend`, or `host`). The report ranks immediate call-graph
+  branches and distinct offending leaves worst-first by severity tier (`wait` >
+  `sync` > `io` > `ffi` > `fs` > `indirect`/`undeclared`) and call-site count, with
+  shortest call paths and source `file:line` sites.
 - **Ask what is promised, then what was proved.** For `api::relay<T>`, run
   `grail check --json --report effects:api::relay` in the client project. A
   `template` row is a contract, not a measurement. Inspect `declared` and

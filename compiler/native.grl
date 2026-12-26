@@ -57019,7 +57019,29 @@ fn fx_report_target(c: &mut C, selector: &[u8]) -> (u64, u64) {
     if start >= end {
         return (0, 0);
     }
-    decl := find_func_direct(&mut c, m, selector[start..end]);
+    mut decl := find_func_direct(&mut c, m, selector[start..end]);
+    if decl == 0 {
+        // Inherent and written-type methods live in private `.method_*` modules; match the
+        // source-level label (`module::Type::method` or `Type::method` in the entry module).
+        mut prefix := []u8();
+        if c.entry != 0 {
+            prefix = c.funcs[c.entry - 1].module.clone();
+            push_bytes(&mut prefix, "::");
+            push_bytes(&mut prefix, selector[..end]);
+        }
+        mut hits := 0;
+        for f in c.funcs.len() {
+            if c.funcs[f].raw != 0 { continue; }
+            label := fx_report_label(&mut c, f);
+            if same(label, selector[..end]) || ((prefix.len() != 0) && same(label, prefix)) {
+                decl = f + 1;
+                hits += 1;
+            }
+        }
+        if hits != 1 {
+            decl = 0;
+        }
+    }
     if (decl == 0) || (c.funcs[decl - 1].raw != 0) {
         return (0, 0);
     }
@@ -57030,13 +57052,13 @@ fn fx_report_target(c: &mut C, selector: &[u8]) -> (u64, u64) {
         return (decl, fx_find(&mut c, fx_func_symbol(&mut c, decl - 1)));
     }
     mut found := 0;
+    decl_mod := c.funcs[decl - 1].module.clone();
     for i in c.specs.len() {
         if c.specs[i].template != decl - 1 {
             continue;
         }
-        mut sym := []u8();
         instance := special_name(&mut c, i);
-        mangle_into(&mut sym, c.plat, m, instance);
+        sym := mangle_name(&mut c, decl_mod, instance);
         k := fx_find(&mut c, sym);
         if (k != 0) && (c.fx_body[k - 1] != 0) && same(c.fx_fn_name[k - 1], selector[start..]) {
             if (found != 0) && (found != k) {
@@ -57408,12 +57430,791 @@ fn fx_json_published(c: &mut C, f: u64, label: &[u8], detail: &[u8], bit: u64, s
     out.push(125);
     return;
 }
+const FX_OFF_BLOCK: u64 = 1;
+const FX_OFF_ALLOC: u64 = 2;
+const FX_OFF_PANIC: u64 = 3;
+const FX_OFF_SUSPEND: u64 = 4;
+const FX_OFF_HOST: u64 = 5;
+
+struct FxOffender {
+    sev: u64,
+    cat: []u8,
+    leaf: []u8,
+    sites: u64,
+    callers: u64,
+    depth: u64,
+    site_file: u64,
+    site_pos: u64,
+    caller_k: u64,
+    branch_k: u64,
+    last_caller: u64
+}
+
+struct FxOffBranch {
+    k: u64,
+    max_sev: u64,
+    max_cat: []u8,
+    leaves: u64,
+    sites: u64,
+    worst_leaf: []u8
+}
+
+fn fx_bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    n := if a.len() < b.len() { a.len() } else { b.len() };
+    for i in n {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    return a.len() < b.len();
+}
+
+fn fx_off_parse_prefix(sel: &[u8]) -> (u64, []u8) {
+    // Only single-colon `<effect>:<target>` (never `<mod>::<fn>`).
+    if starts_with(sel, "block:") && (sel.len() > 6) && (sel[6] != 58) {
+        return (FX_OFF_BLOCK, copy_bytes(sel[6..]));
+    }
+    if starts_with(sel, "alloc:") && (sel.len() > 6) && (sel[6] != 58) {
+        return (FX_OFF_ALLOC, copy_bytes(sel[6..]));
+    }
+    if starts_with(sel, "panic:") && (sel.len() > 6) && (sel[6] != 58) {
+        return (FX_OFF_PANIC, copy_bytes(sel[6..]));
+    }
+    if starts_with(sel, "suspend:") && (sel.len() > 8) && (sel[8] != 58) {
+        return (FX_OFF_SUSPEND, copy_bytes(sel[8..]));
+    }
+    if starts_with(sel, "host:") && (sel.len() > 5) && (sel[5] != 58) {
+        return (FX_OFF_HOST, copy_bytes(sel[5..]));
+    }
+    return (0, []u8());
+}
+
+fn fx_off_eff_name(eff: u64) -> []u8 {
+    if eff == FX_OFF_BLOCK { return copy_bytes("no_block"); }
+    if eff == FX_OFF_ALLOC { return copy_bytes("no_alloc"); }
+    if eff == FX_OFF_PANIC { return copy_bytes("no_panic"); }
+    if eff == FX_OFF_SUSPEND { return copy_bytes("no_suspend"); }
+    return copy_bytes("no_host");
+}
+
+fn fx_off_strip_sym(sym: &[u8]) -> &[u8] {
+    if (sym.len() > 1) && (sym[0] == 95) {
+        return sym[1..];
+    }
+    return sym;
+}
+
+fn fx_off_pretty_leaf(c: &C, sym: &[u8]) -> []u8 {
+    s := fx_off_strip_sym(sym);
+    if starts_with(s, "f_host_") && (s.len() > 7) {
+        mut out := copy_bytes("host::");
+        push_bytes(&mut out, s[7..]);
+        return out;
+    }
+    return fx_name(c, sym);
+}
+
+fn fx_off_block_class(sym: &[u8]) -> (u64, []u8) {
+    s := fx_off_strip_sym(sym);
+    if same(s, "rt_sleep_for") || same(s, "rt_sleep_now") || same(s, "rt_sleep_plain")
+        || same(s, "rt_wait_fd_until") || same(s, "rt_os_poll_fd")
+        || same(s, "rt_park_until") || same(s, "rt_thread_join")
+        || same(s, "rt_task_wait") || same(s, "rt_job_park") || same(s, "rt_suspend")
+        || same(s, "f_host_wait") || same(s, "f_host_flock") || same(s, "f_host_tcp_connect") {
+        return (6, copy_bytes("wait"));
+    }
+    if same(s, "f_host_sync_fd") || same(s, "f_host_sync_dir") {
+        return (5, copy_bytes("sync"));
+    }
+    if same(s, "rt_read_file_blocking") || same(s, "rt_write_file_blocking")
+        || same(s, "rt_read_now") || same(s, "rt_pread_now")
+        || same(s, "rt_write_now") || same(s, "rt_write_all") || same(s, "rt_write_std")
+        || same(s, "f_host_spawn") || same(s, "f_host_tcp_listen")
+        || same(s, "f_host_tcp_bind") || same(s, "f_host_ready") {
+        return (4, copy_bytes("io"));
+    }
+    if starts_with(s, "f_host_") {
+        return (2, copy_bytes("fs"));
+    }
+    return (4, copy_bytes("io"));
+}
+
+fn fx_off_node_has(c: &C, k: u64, eff: u64) -> bool {
+    if eff == FX_OFF_BLOCK { return (c.fx_block[k] != 0) && (c.fx_fail_entry[k] == 0); }
+    if eff == FX_OFF_ALLOC { return c.fx_alloc[k] != 0; }
+    if eff == FX_OFF_PANIC { return c.fx_panic[k] != 0; }
+    if eff == FX_OFF_SUSPEND { return (c.fx_suspend[k] != 0) && (c.fx_fail_entry[k] == 0); }
+    return (c.fx_host_boundary[k] == 0) && ((c.fx_host[k] != 0) || (c.fx_host_ind[k] != 0));
+}
+
+fn fx_off_node_own(c: &C, k: u64, eff: u64) -> bool {
+    if eff == FX_OFF_BLOCK { return c.fx_own_block[k] != 0; }
+    if eff == FX_OFF_ALLOC { return c.fx_own_alloc[k] != 0; }
+    if eff == FX_OFF_PANIC { return c.fx_own_panic[k] != 0; }
+    if eff == FX_OFF_SUSPEND { return c.fx_own_suspend[k] != 0; }
+    return (c.fx_host_boundary[k] == 0) && (c.fx_own_host[k] != 0);
+}
+
+fn fx_off_decl_map(c: &mut C, source: &[u64]) -> []u64 {
+    mut out := copy_numbers(source);
+    for f in c.funcs.len() {
+        if (c.funcs[f].raw != 0) || (c.funcs[f].types != 0) || (c.funcs[f].ext == 1) || (c.funcs[f].ext == 3) {
+            continue;
+        }
+        sym := fx_func_symbol(&mut c, f);
+        k := fx_find(&mut c, sym);
+        if (k != 0) && (out[k - 1] == 0) {
+            out[k - 1] = f + 1;
+        }
+    }
+    return out;
+}
+
+fn fx_off_iface_block_class(c: &C, kk: u64) -> (u64, []u8, []u8) {
+    sym := c.fx_syms[kk][..];
+    if fx_is_block_root(fx_off_strip_sym(sym)) {
+        (sev, cat) := fx_off_block_class(sym);
+        return (sev, cat, []u8());
+    }
+    mut at := kk;
+    mut hops := 0;
+    while (hops < 8) && (c.fx_block_thru[at] != 0) {
+        at = c.fx_block_thru[at] - 1;
+        hops += 1;
+    }
+    if at != kk {
+        wsym := c.fx_syms[at][..];
+        ws := fx_off_strip_sym(wsym);
+        wname := fx_off_pretty_leaf(c, wsym);
+        if fx_is_block_root(ws) {
+            (sev, cat) := fx_off_block_class(wsym);
+            return (sev, cat, wname);
+        }
+        if !starts_with(ws, "f_") && !starts_with(ws, ".") && !starts_with(ws, "rt_") {
+            return (3, copy_bytes("ffi"), wname);
+        }
+        return (2, copy_bytes("callee"), wname);
+    }
+    return (2, copy_bytes("callee"), []u8());
+}
+
+fn fx_off_node_label(c: &mut C, source: &[u64], k: u64) -> []u8 {
+    if (k < source.len()) && (source[k] != 0) {
+        return fx_report_node(&mut c, source[k] - 1, k);
+    }
+    if c.fx_fn_name[k].len() != 0 {
+        return c.fx_fn_name[k].clone();
+    }
+    return fx_off_pretty_leaf(&c, c.fx_syms[k]);
+}
+
+// Classify whether call edge `e` (from `from`) directly introduces an offending leaf for `eff`.
+// Returns (sev, cat, leaf_name, descend): `sev != 0` records a leaf, `descend` follows into `to - 1`.
+fn fx_off_edge(c: &mut C, e: u64, eff: u64, source: &[u64]) -> (u64, []u8, []u8, bool) {
+    kind := c.fx_edge_kind[e];
+    if (kind & (FX_EDGE_DROPS + FX_EXECUTION_ONLY)) != 0 {
+        return (0, []u8(), []u8(), false);
+    }
+    from := c.fx_edge_from[e];
+    to := c.fx_edge_to[e];
+    if (eff == FX_OFF_HOST) && (c.fx_host_boundary[from] != 0) {
+        return (0, []u8(), []u8(), false);
+    }
+    if (eff == FX_OFF_PANIC) && ((kind & 16) != 0) {
+        return (0, []u8(), []u8(), false);
+    }
+    if (eff == FX_OFF_SUSPEND) && ((kind & 128) != 0) {
+        return (0, []u8(), []u8(), false);
+    }
+    cross_pkg := (to != 0) && fx_cross_pkg_declared(&c, from, to);
+    if to != 0 {
+        kk := to - 1;
+        if ((eff == FX_OFF_BLOCK) || (eff == FX_OFF_SUSPEND)) && (c.fx_fail_entry[kk] != 0) {
+            return (0, []u8(), []u8(), false);
+        }
+        if (eff == FX_OFF_PANIC) && (c.fx_entry_panic[kk] != 0) && ((kind & 8) == 0) {
+            mut nm := fx_off_node_label(&mut c, source, kk);
+            push_bytes(&mut nm, " (requires)");
+            return (3, copy_bytes("requires"), nm, false);
+        }
+        if cross_pkg {
+            mut bad := false;
+            if eff == FX_OFF_BLOCK { bad = c.fx_attr_block[kk] == 0; }
+            else if eff == FX_OFF_ALLOC { bad = c.fx_attr_alloc[kk] == 0; }
+            else if eff == FX_OFF_PANIC { bad = c.fx_attr_panic[kk] == 0; }
+            else if eff == FX_OFF_SUSPEND { bad = c.fx_attr_suspend[kk] == 0; }
+            else if eff == FX_OFF_HOST { bad = (c.fx_attr_host[kk] == 0) && (c.fx_host_boundary[kk] == 0); }
+            if bad {
+                return (1, copy_bytes("undeclared"), fx_off_node_label(&mut c, source, kk), false);
+            }
+            return (0, []u8(), []u8(), false);
+        }
+        if c.fx_body[kk] == 0 {
+            mut bad := false;
+            if eff == FX_OFF_BLOCK { bad = (fx_callee_block(&c, to) != 0) && ((kind & 64) == 0); }
+            else if eff == FX_OFF_ALLOC { bad = fx_callee_alloc(&c, to) != 0; }
+            else if eff == FX_OFF_PANIC { bad = fx_callee_panic(&c, to) != 0; }
+            else if eff == FX_OFF_SUSPEND { bad = fx_suspends(&c, e); }
+            else if eff == FX_OFF_HOST {
+                ename := fx_off_strip_sym(c.fx_edge_name[e]);
+                from_fetched := (from < c.fx_fn_file.len()) && is_fetched_owner(&c, path_owner(&c, input_path(&c, c.fx_fn_file[from])));
+                if fx_is_host_root(ename) {
+                    bad = true;
+                } else if ((kind & 128) != 0) && (from_fetched || (c.fx_attr_host[kk] == 0)) {
+                    bad = true;
+                } else {
+                    bad = fx_callee_host(&c, to) != 0;
+                }
+            }
+            if !bad {
+                return (0, []u8(), []u8(), false);
+            }
+            if (kind & 128) != 0 {
+                return (3, copy_bytes("ffi"), fx_name(&c, c.fx_syms[kk]), false);
+            }
+            if eff == FX_OFF_BLOCK {
+                (sev, cat, via) := fx_off_iface_block_class(&c, kk);
+                mut lbl := fx_off_node_label(&mut c, source, kk);
+                if (via.len() != 0) && !same(via, lbl) {
+                    push_bytes(&mut lbl, " (via ");
+                    push_bytes(&mut lbl, via);
+                    lbl.push(41);
+                }
+                return (sev, cat, lbl, false);
+            }
+            return (2, copy_bytes("callee"), fx_off_node_label(&mut c, source, kk), false);
+        }
+        // Emitted body: if it is itself an own root of this effect, stop here as the leaf.
+        if fx_off_node_own(&c, kk, eff) {
+            if eff == FX_OFF_BLOCK {
+                (sev, cat) := fx_off_block_class(c.fx_syms[kk]);
+                return (sev, cat, fx_off_pretty_leaf(&c, c.fx_syms[kk]), false);
+            }
+            if eff == FX_OFF_ALLOC {
+                return (4, copy_bytes("alloc"), fx_off_pretty_leaf(&c, c.fx_syms[kk]), false);
+            }
+            if eff == FX_OFF_PANIC {
+                return (4, copy_bytes("trap"), fx_off_pretty_leaf(&c, c.fx_syms[kk]), false);
+            }
+            if eff == FX_OFF_SUSPEND {
+                return (4, copy_bytes("suspend"), fx_off_pretty_leaf(&c, c.fx_syms[kk]), false);
+            }
+            return (4, copy_bytes("host"), fx_off_pretty_leaf(&c, c.fx_syms[kk]), false);
+        }
+        if fx_off_node_has(&c, kk, eff) {
+            return (0, []u8(), []u8(), true);
+        }
+        return (0, []u8(), []u8(), false);
+    }
+    // `to == 0`: unresolved symbol (C FFI, unknown extern, or indirect / vtable call).
+    if eff == FX_OFF_HOST {
+        ename := fx_off_strip_sym(c.fx_edge_name[e]);
+        if fx_is_host_root(ename) {
+            return (4, copy_bytes("host"), fx_off_pretty_leaf(&c, c.fx_edge_name[e]), false);
+        }
+        if (kind & 128) != 0 {
+            return (3, copy_bytes("ffi"), fx_name(&c, c.fx_edge_name[e]), false);
+        }
+        if ((kind & 1) != 0) && ((kind & FX_EDGE_NO_HOST) == 0) {
+            why := if c.fx_edge_why[e].len() != 0 { c.fx_edge_why[e].clone() } else { copy_bytes("indirect call") };
+            return (1, copy_bytes("indirect"), why, false);
+        }
+        return (0, []u8(), []u8(), false);
+    }
+    if (kind & 1) == 0 {
+        return (0, []u8(), []u8(), false);
+    }
+    if (eff == FX_OFF_BLOCK) && ((kind & 64) != 0) { return (0, []u8(), []u8(), false); }
+    if (eff == FX_OFF_ALLOC) && ((kind & FX_EDGE_NO_ALLOC) != 0) { return (0, []u8(), []u8(), false); }
+    if (eff == FX_OFF_PANIC) && ((kind & FX_EDGE_NO_PANIC) != 0) { return (0, []u8(), []u8(), false); }
+    if (eff == FX_OFF_SUSPEND) && ((kind & FX_EDGE_NO_SUSPEND) != 0) { return (0, []u8(), []u8(), false); }
+    if c.fx_edge_name[e].len() != 0 {
+        if (kind & 128) != 0 {
+            return (3, copy_bytes("ffi"), fx_name(&c, c.fx_edge_name[e]), false);
+        }
+        return (1, copy_bytes("unknown"), fx_off_pretty_leaf(&c, c.fx_edge_name[e]), false);
+    }
+    why := if c.fx_edge_why[e].len() != 0 { c.fx_edge_why[e].clone() } else { copy_bytes("indirect call") };
+    return (1, copy_bytes("indirect"), why, false);
+}
+
+fn fx_off_clone(o: &FxOffender) -> FxOffender {
+    return FxOffender {
+        sev: o.sev,
+        cat: o.cat.clone(),
+        leaf: o.leaf.clone(),
+        sites: o.sites,
+        callers: o.callers,
+        depth: o.depth,
+        site_file: o.site_file,
+        site_pos: o.site_pos,
+        caller_k: o.caller_k,
+        branch_k: o.branch_k,
+        last_caller: o.last_caller
+    };
+}
+
+fn fx_off_branch_clone(b: &FxOffBranch) -> FxOffBranch {
+    return FxOffBranch {
+        k: b.k,
+        max_sev: b.max_sev,
+        max_cat: b.max_cat.clone(),
+        leaves: b.leaves,
+        sites: b.sites,
+        worst_leaf: b.worst_leaf.clone()
+    };
+}
+
+fn fx_off_better(a: &FxOffender, b: &FxOffender) -> bool {
+    if a.sev != b.sev { return a.sev > b.sev; }
+    if a.sites != b.sites { return a.sites > b.sites; }
+    if a.callers != b.callers { return a.callers > b.callers; }
+    if a.depth != b.depth { return a.depth < b.depth; }
+    return fx_bytes_lt(a.leaf, b.leaf);
+}
+
+fn fx_off_branch_better(a: &FxOffBranch, b: &FxOffBranch) -> bool {
+    if a.max_sev != b.max_sev { return a.max_sev > b.max_sev; }
+    if a.leaves != b.leaves { return a.leaves > b.leaves; }
+    if a.sites != b.sites { return a.sites > b.sites; }
+    return a.k < b.k;
+}
+
+fn fx_site_loc(c: &mut C, file: u64, pos: u64) -> []u8 {
+    if file == 0 {
+        return []u8();
+    }
+    saved_file := c.file;
+    saved_pos := c.pos;
+    load_file(&mut c, file);
+    mut st := c.src.len();
+    if pos < c.toks.len() {
+        st = c.toks[pos].start;
+    }
+    base := diag_offset(&c);
+    here := diag_pos(diag_source(&c), base + st);
+    path := file_path(&mut c, if base != 0 { hole_site(&c).source } else { file });
+    mut out := copy_bytes(path);
+    out.push(58);
+    decimal(&mut out, here.line);
+    if saved_file != 0 {
+        load_file(&mut c, saved_file);
+    }
+    c.file = saved_file;
+    c.pos = saved_pos;
+    return out;
+}
+
+fn fx_off_collect(c: &mut C, root: u64, eff: u64, source: &[u64]) -> ([]FxOffender, []FxOffBranch, []u64) {
+    n := c.fx_syms.len();
+    (first, next) := fx_report_edges(&c);
+    mut parent := []u64[0; n];
+    mut depth := []u64[0; n];
+    mut branch_of := []u64[0; n];
+    mut offenders := []FxOffender();
+    mut branches := []FxOffBranch();
+    if (root >= n) || !fx_off_node_has(&c, root, eff) {
+        return (offenders, branches, parent);
+    }
+    parent[root] = c.fx_edge_from.len() + 1;
+    mut queue := []u64[root];
+    mut cursor := 0;
+    // Record own root fact if root itself is an effect primitive.
+    if fx_off_node_own(&c, root, eff) {
+        mut sev: u64 = 4;
+        mut cat := copy_bytes("own");
+        if eff == FX_OFF_BLOCK {
+            (s0, c0) := fx_off_block_class(c.fx_syms[root]);
+            sev = s0;
+            cat = c0;
+        }
+        offenders.push(FxOffender {
+            sev: sev,
+            cat: cat,
+            leaf: fx_off_pretty_leaf(&c, c.fx_syms[root]),
+            sites: 1,
+            callers: 1,
+            depth: 0,
+            site_file: c.fx_fn_file[root],
+            site_pos: c.fx_fn_pos[root],
+            caller_k: root,
+            branch_k: 0,
+            last_caller: root + 1
+        });
+        return (offenders, branches, parent);
+    }
+    // Map each edge that hits a leaf to its offender index + 1 so per-branch aggregation is exact.
+    mut edge_off := []u64[0; c.fx_edge_from.len()];
+    mut root_children := []u64();
+    while cursor < queue.len() {
+        k := queue[cursor];
+        cursor += 1;
+        mut link := first[k];
+        while link != 0 {
+            e := link - 1;
+            link = next[e];
+            (sev, cat, leaf, descend) := fx_off_edge(&mut c, e, eff, source);
+            if sev != 0 {
+                mut idx := offenders.len();
+                for oi in offenders.len() {
+                    if same(offenders[oi].cat, cat) && same(offenders[oi].leaf, leaf) {
+                        idx = oi;
+                        break;
+                    }
+                }
+                if idx == offenders.len() {
+                    offenders.push(FxOffender {
+                        sev: sev,
+                        cat: cat,
+                        leaf: leaf,
+                        sites: 1,
+                        callers: 1,
+                        depth: depth[k] + 1,
+                        site_file: c.fx_edge_file[e],
+                        site_pos: c.fx_edge_pos[e],
+                        caller_k: k,
+                        branch_k: branch_of[k],
+                        last_caller: k + 1
+                    });
+                } else {
+                    offenders[idx].sites += 1;
+                    if offenders[idx].last_caller != k + 1 {
+                        offenders[idx].last_caller = k + 1;
+                        offenders[idx].callers += 1;
+                    }
+                }
+                edge_off[e] = idx + 1;
+            } else if descend {
+                at := c.fx_edge_to[e] - 1;
+                if k == root {
+                    mut seen_rc := false;
+                    for rci in root_children.len() {
+                        if root_children[rci] == at { seen_rc = true; break; }
+                    }
+                    if !seen_rc { root_children.push(at); }
+                }
+                if parent[at] == 0 {
+                    parent[at] = e + 1;
+                    depth[at] = depth[k] + 1;
+                    branch_of[at] = if k == root { at + 1 } else { branch_of[k] };
+                    queue.push(at);
+                }
+            }
+        }
+    }
+    // Aggregate per immediate branch of root (distinct leaves, total sites, worst leaf).
+    if (root_children.len() > 0) && (offenders.len() > 0) {
+        mut visit_mark := []u64[0; n];
+        mut leaf_mark := []u64[0; offenders.len()];
+        mut gen: u64 = 0;
+        for bi in root_children.len() {
+            bk := root_children[bi];
+            gen += 1;
+            visit_mark[bk] = gen;
+            mut bq := []u64[bk];
+            mut bc := 0;
+            mut b_leaves: u64 = 0;
+            mut b_sites: u64 = 0;
+            mut b_best_oi := offenders.len();
+            while bc < bq.len() {
+                u := bq[bc];
+                bc += 1;
+                mut lk := first[u];
+                while lk != 0 {
+                    e := lk - 1;
+                    lk = next[e];
+                    eo := edge_off[e];
+                    if eo != 0 {
+                        oi := eo - 1;
+                        b_sites += 1;
+                        if leaf_mark[oi] != gen {
+                            leaf_mark[oi] = gen;
+                            b_leaves += 1;
+                        }
+                        if (b_best_oi == offenders.len()) || fx_off_better(&offenders[oi], &offenders[b_best_oi]) {
+                            b_best_oi = oi;
+                        }
+                    } else {
+                        to := c.fx_edge_to[e];
+                        if (to != 0) && (parent[to - 1] != 0) && (to - 1 != root) && (visit_mark[to - 1] != gen) {
+                            // Only traverse edges that descend under `eff`.
+                            if ((c.fx_edge_kind[e] & (FX_EDGE_DROPS + FX_EXECUTION_ONLY)) == 0)
+                                && !fx_cross_pkg_declared(&c, u, to)
+                                && (c.fx_body[to - 1] != 0)
+                                && !fx_off_node_own(&c, to - 1, eff)
+                                && fx_off_node_has(&c, to - 1, eff) {
+                                visit_mark[to - 1] = gen;
+                                bq.push(to - 1);
+                            }
+                        }
+                    }
+                }
+            }
+            if b_leaves != 0 {
+                branches.push(FxOffBranch {
+                    k: bk,
+                    max_sev: offenders[b_best_oi].sev,
+                    max_cat: offenders[b_best_oi].cat.clone(),
+                    leaves: b_leaves,
+                    sites: b_sites,
+                    worst_leaf: offenders[b_best_oi].leaf.clone()
+                });
+            }
+        }
+    }
+    // Sort offenders worst-first (insertion sort: deterministic, tiny N).
+    for i in 1..offenders.len() {
+        mut j := i;
+        while (j > 0) && fx_off_better(&offenders[j], &offenders[j - 1]) {
+            a := fx_off_clone(&offenders[j - 1]);
+            b := fx_off_clone(&offenders[j]);
+            offenders[j - 1] = b;
+            offenders[j] = a;
+            j -= 1;
+        }
+    }
+    for i in 1..branches.len() {
+        mut j := i;
+        while (j > 0) && fx_off_branch_better(&branches[j], &branches[j - 1]) {
+            a := fx_off_branch_clone(&branches[j - 1]);
+            b := fx_off_branch_clone(&branches[j]);
+            branches[j - 1] = b;
+            branches[j] = a;
+            j -= 1;
+        }
+    }
+    return (offenders, branches, parent);
+}
+
+fn fx_off_path_nodes(c: &mut C, parent: &[u64], source: &[u64], caller_k: u64, leaf: &[u8]) -> [][]u8 {
+    mut chain := []u64();
+    mut at := caller_k;
+    mut steps := 0;
+    while steps < 64 {
+        steps += 1;
+        if !fx_step_link(&c, at) {
+            chain.push(at);
+        }
+        pe := parent[at];
+        if (pe == 0) || (pe > c.fx_edge_from.len()) {
+            break;
+        }
+        at = c.fx_edge_from[pe - 1];
+    }
+    mut out := [][]u8();
+    mut last := []u8();
+    for i in chain.len() {
+        k := chain[chain.len() - i - 1];
+        lbl := fx_off_node_label(&mut c, source, k);
+        if !same(lbl, last) {
+            out.push(lbl.clone());
+            last = lbl;
+        }
+    }
+    if !same(leaf, last) {
+        out.push(copy_bytes(leaf));
+    }
+    return out;
+}
+
+fn fx_off_diag_summary(c: &mut C, root_k: u64, eff: u64) -> []u8 {
+    src0 := fx_source_functions(&mut c);
+    source := fx_off_decl_map(&mut c, &src0);
+    (offenders, _, parent) := fx_off_collect(&mut c, root_k, eff, &source);
+    if offenders.len() <= 1 {
+        return []u8();
+    }
+    mut total_sites: u64 = 0;
+    for i in offenders.len() {
+        total_sites += offenders[i].sites;
+    }
+    mut out := copy_bytes("worst offending ");
+    push_bytes(&mut out, fx_off_eff_name(eff));
+    push_bytes(&mut out, " leaves from `");
+    root_lbl := fx_off_node_label(&mut c, &source, root_k);
+    push_bytes(&mut out, root_lbl);
+    push_bytes(&mut out, "` (");
+    decimal(&mut out, offenders.len());
+    push_bytes(&mut out, " leaves, ");
+    decimal(&mut out, total_sites);
+    push_bytes(&mut out, " sites):");
+    shown := if offenders.len() < 5 { offenders.len() } else { 5 };
+    for i in shown {
+        o := &offenders[i];
+        push_bytes(&mut out, "\n   ");
+        decimal(&mut out, i + 1);
+        push_bytes(&mut out, ". [");
+        push_bytes(&mut out, o.cat);
+        push_bytes(&mut out, "] ");
+        push_bytes(&mut out, o.leaf);
+        push_bytes(&mut out, " (");
+        decimal(&mut out, o.sites);
+        push_bytes(&mut out, if o.sites == 1 { " site, " } else { " sites, " });
+        decimal(&mut out, o.callers);
+        push_bytes(&mut out, if o.callers == 1 { " caller): " } else { " callers): " });
+        nodes := fx_off_path_nodes(&mut c, &parent, &source, o.caller_k, o.leaf);
+        for j in nodes.len() {
+            if j != 0 { push_bytes(&mut out, " -> "); }
+            push_bytes(&mut out, nodes[j]);
+        }
+    }
+    push_bytes(&mut out, "\n   run `grail check --report effects:block:");
+    push_bytes(&mut out, root_lbl);
+    push_bytes(&mut out, "` for the full worst-first list");
+    return out;
+}
+
+fn fx_off_report(c: &mut C, eff: u64, root_decl: u64, root_k: u64, source: &[u64], jsonout: bool) {
+    decls := fx_off_decl_map(&mut c, source);
+    root_lbl := if root_decl != 0 { fx_report_node(&mut c, root_decl - 1, root_k) } else { fx_off_node_label(&mut c, &decls, root_k) };
+    eff_name := fx_off_eff_name(eff);
+    (offenders, branches, parent) := fx_off_collect(&mut c, root_k, eff, &decls);
+    mut total_sites: u64 = 0;
+    for i in offenders.len() {
+        total_sites += offenders[i].sites;
+    }
+    if jsonout {
+        mut out := copy_bytes("{\"root\":");
+        fx_json_str(&mut out, root_lbl);
+        push_bytes(&mut out, ",\"effect\":");
+        fx_json_str(&mut out, eff_name);
+        push_bytes(&mut out, ",\"total_leaves\":");
+        decimal(&mut out, offenders.len());
+        push_bytes(&mut out, ",\"total_sites\":");
+        decimal(&mut out, total_sites);
+        push_bytes(&mut out, ",\"branches\":[");
+        for i in branches.len() {
+            if i != 0 { out.push(44); }
+            b := &branches[i];
+            blbl := fx_off_node_label(&mut c, &decls, b.k);
+            push_bytes(&mut out, "{\"branch\":");
+            fx_json_str(&mut out, blbl);
+            push_bytes(&mut out, ",\"max_severity\":");
+            fx_json_str(&mut out, b.max_cat);
+            push_bytes(&mut out, ",\"leaves\":");
+            decimal(&mut out, b.leaves);
+            push_bytes(&mut out, ",\"sites\":");
+            decimal(&mut out, b.sites);
+            push_bytes(&mut out, ",\"worst_leaf\":");
+            fx_json_str(&mut out, b.worst_leaf);
+            out.push(125);
+        }
+        push_bytes(&mut out, "],\"offenders\":[");
+        for i in offenders.len() {
+            if i != 0 { out.push(44); }
+            o := &offenders[i];
+            nodes := fx_off_path_nodes(&mut c, &parent, &decls, o.caller_k, o.leaf);
+            loc := fx_site_loc(&mut c, o.site_file, o.site_pos);
+            br_lbl := if o.branch_k != 0 { fx_off_node_label(&mut c, &decls, o.branch_k - 1) } else { copy_bytes("") };
+            push_bytes(&mut out, "{\"rank\":");
+            decimal(&mut out, i + 1);
+            push_bytes(&mut out, ",\"severity\":");
+            fx_json_str(&mut out, o.cat);
+            push_bytes(&mut out, ",\"leaf\":");
+            fx_json_str(&mut out, o.leaf);
+            push_bytes(&mut out, ",\"sites\":");
+            decimal(&mut out, o.sites);
+            push_bytes(&mut out, ",\"callers\":");
+            decimal(&mut out, o.callers);
+            push_bytes(&mut out, ",\"depth\":");
+            decimal(&mut out, o.depth);
+            push_bytes(&mut out, ",\"branch\":");
+            fx_json_str(&mut out, br_lbl);
+            push_bytes(&mut out, ",\"location\":");
+            fx_json_str(&mut out, loc);
+            push_bytes(&mut out, ",\"path\":[");
+            for j in nodes.len() {
+                if j != 0 { out.push(44); }
+                fx_json_str(&mut out, nodes[j]);
+            }
+            push_bytes(&mut out, "]}");
+        }
+        push_bytes(&mut out, "]}\n");
+        host::print(out);
+        return;
+    }
+    mut text := copy_bytes("offending call paths for $");
+    push_bytes(&mut text, eff_name);
+    push_bytes(&mut text, " from ");
+    push_bytes(&mut text, root_lbl);
+    push_bytes(&mut text, " (");
+    decimal(&mut text, offenders.len());
+    push_bytes(&mut text, if offenders.len() == 1 { " leaf, " } else { " leaves, " });
+    decimal(&mut text, total_sites);
+    push_bytes(&mut text, if total_sites == 1 { " site)\n" } else { " sites)\n" });
+    if offenders.len() == 0 {
+        push_bytes(&mut text, "  clean (no offending call paths)\n");
+        host::print(text);
+        return;
+    }
+    if branches.len() > 0 {
+        push_bytes(&mut text, "branches (worst first):\n");
+        for i in branches.len() {
+            b := &branches[i];
+            push_bytes(&mut text, "  ");
+            decimal(&mut text, i + 1);
+            push_bytes(&mut text, ". ");
+            push_bytes(&mut text, fx_off_node_label(&mut c, &decls, b.k));
+            push_bytes(&mut text, ": ");
+            decimal(&mut text, b.leaves);
+            push_bytes(&mut text, if b.leaves == 1 { " leaf (" } else { " leaves (" });
+            decimal(&mut text, b.sites);
+            push_bytes(&mut text, if b.sites == 1 { " site) worst [" } else { " sites) worst [" });
+            push_bytes(&mut text, b.max_cat);
+            push_bytes(&mut text, "] ");
+            push_bytes(&mut text, b.worst_leaf);
+            text.push(10);
+        }
+    }
+    push_bytes(&mut text, "offending leaves (worst first):\n");
+    for i in offenders.len() {
+        o := &offenders[i];
+        push_bytes(&mut text, "  ");
+        decimal(&mut text, i + 1);
+        push_bytes(&mut text, ". [");
+        push_bytes(&mut text, o.cat);
+        push_bytes(&mut text, "] ");
+        push_bytes(&mut text, o.leaf);
+        push_bytes(&mut text, " (");
+        decimal(&mut text, o.sites);
+        push_bytes(&mut text, if o.sites == 1 { " site, " } else { " sites, " });
+        decimal(&mut text, o.callers);
+        push_bytes(&mut text, if o.callers == 1 { " caller, depth " } else { " callers, depth " });
+        decimal(&mut text, o.depth);
+        push_bytes(&mut text, ")\n     path: ");
+        nodes := fx_off_path_nodes(&mut c, &parent, &decls, o.caller_k, o.leaf);
+        for j in nodes.len() {
+            if j != 0 { push_bytes(&mut text, " -> "); }
+            push_bytes(&mut text, nodes[j]);
+        }
+        loc := fx_site_loc(&mut c, o.site_file, o.site_pos);
+        if loc.len() != 0 {
+            push_bytes(&mut text, "\n     at: ");
+            push_bytes(&mut text, loc);
+        }
+        text.push(10);
+    }
+    host::print(text);
+}
+
 // The current `--report effects[:FUNCTION]`: a human-readable (or JSON) whole-program view, not a
 // proof. Two sections: (1) declared promises that rely on inferred callees across the boundary (the
 // original report), and (2) the computed effect summary of every published declaration, read from
 // its interface row even when this run has no body for it.
 fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
     source := fx_source_functions(&mut c);
+    (off_eff, off_target) := fx_off_parse_prefix(selector);
+    if off_eff != 0 {
+        (decl, body) := fx_report_target(&mut c, off_target);
+        if (decl == 0) || (body == 0) || (c.fx_body[body - 1] == 0) {
+            host::print("grail: effect path report needs one emitted function; cannot resolve `");
+            host::print(off_target);
+            host::print("`\n");
+            host::exit(1);
+        }
+        fx_off_report(&mut c, off_eff, decl, body - 1, &source, jsonout);
+        return;
+    }
     mut sel := selector;
     mut dep_only := false;
     if same(selector, "declared") {
@@ -58693,6 +59494,8 @@ fn fx_report(c: &mut C) {
         }
         (k, note) := fx_claim_site(&c, root, &c.fx_block_thru, &c.fx_attr_block, &c.fx_block, "$no_block");
         if note.len() != 0 { diag_help(&mut c, note); }
+        off_note := fx_off_diag_summary(&mut c, k, FX_OFF_BLOCK);
+        if off_note.len() != 0 { diag_help(&mut c, off_note); }
         name := c.fx_fn_name[k].clone();
         mut msg := copy_bytes("`$no_block` function `");
         push_bytes(&mut msg, name);

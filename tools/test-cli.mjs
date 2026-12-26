@@ -940,6 +940,100 @@ fn main() {
   assert.notEqual(run([...args('discard').slice(0, -1), 'inputs:parts::discard'], dir, false).status, 0);
   checks++;
 }
+// Wave 0b: inherent method resolution in `--report effects` and worst-first offending call paths
+// (`--report effects:<effect>:<function>` + multi-offender `$no_block` refusal summary + try_lock).
+{
+  const dir = join(work, 'effect-offenders');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'block.grl'), `module block;
+pub fn helper() -> u64 { 42 }
+`);
+  writeFileSync(join(dir, 'app.grl'), `module app;
+use host;
+use fs;
+use sync;
+use block;
+
+pub struct Loop { pub count: u64 }
+impl Loop {
+    fn a_fs(&self) -> bool { fs::exists("/tmp/grail_wave0b_nonexistent") }
+    fn b_io(&self) -> u64 { println("hi"); 0 }
+    fn c_sync(&self) { _ := host::sync_fd(0, 0); }
+    fn d_wait(&self) { host::sleep_ms(1); }
+    fn e_clean(&self) -> u64 { self.count + block::helper() }
+
+    pub fn step(&mut self) -> u64 {
+        mut n := self.e_clean();
+        if self.a_fs() { n += 1; }
+        n += self.b_io();
+        self.c_sync();
+        self.d_wait();
+        n
+    }
+
+    pub fn pure_step(&self) -> u64 { self.e_clean() }
+}
+
+$no_block pub fn nonblocking_try_lock(m: &Mutex<u64>) -> u64 {
+    m.try_lock(|v| v.*) ?? 0
+}
+`);
+  writeFileSync(join(dir, 'main.grl'), `use app;
+use sync;
+fn main() {
+    mut l := app::Loop { count: 1 };
+    _ := l.step();
+    _ := l.pure_step();
+    m := Mutex::new(7u64);
+    _ := app::nonblocking_try_lock(&m);
+}
+`);
+  const runRep = (rep, extra = []) => run(['check', '--module-root', '.', 'main.grl', '--report', rep, ...extra], dir);
+  // Inherent method selector works for both summary and offending-path reports.
+  const sumOut = runRep('effects:app::Loop::step').stdout;
+  assert.match(sumOut, /app::Loop::step: computed .* block 1 /);
+  // Module named `block` (`block::helper`) is NOT confused with the `block:` effect prefix.
+  const modOut = runRep('effects:block::helper').stdout;
+  assert.match(modOut, /block::helper: computed .* block 0 /);
+  // Worst-first offending call paths for `$no_block`: wait > sync > io > fs; clean branch omitted.
+  const offText = runRep('effects:block:app::Loop::step').stdout;
+  assert.match(offText, /offending call paths for \$no_block from app::Loop::step/);
+  assert.doesNotMatch(offText, /e_clean/);
+  const idxWait = offText.indexOf('[wait] rt_sleep_for');
+  const idxSync = offText.indexOf('[sync] host::sync_');
+  const idxIo = offText.indexOf('[io] rt_write_std');
+  const idxFs = offText.indexOf('[fs] host::exists');
+  assert.ok(idxWait > 0 && idxSync > idxWait && idxIo > idxSync && idxFs > idxIo, `expected wait < sync < io < fs ordering:\n${offText}`);
+  assert.match(offText, /path: app::Loop::step -> app::Loop::d_wait -> .*rt_sleep_for/);
+  assert.match(offText, /at: /);
+  // JSON report matches the same worst-first order and structure.
+  const offJson = JSON.parse(runRep('effects:block:app::Loop::step', ['--json']).stdout);
+  assert.equal(offJson.root, 'app::Loop::step');
+  assert.equal(offJson.effect, 'no_block');
+  assert.ok(offJson.branches.length >= 4 && offJson.branches[0].branch === 'app::Loop::d_wait');
+  assert.equal(offJson.offenders[0].rank, 1);
+  assert.equal(offJson.offenders[0].severity, 'wait');
+  assert.equal(offJson.offenders[0].leaf, 'rt_sleep_for');
+  assert.ok(Array.isArray(offJson.offenders[0].path) && offJson.offenders[0].path[0] === 'app::Loop::step');
+  // Clean method reports clean.
+  assert.match(runRep('effects:block:app::Loop::pure_step').stdout, /clean \(no offending call paths\)/);
+  // Multi-offender `$no_block` refusal includes worst-first summary and points to `--report effects:block:`.
+  writeFileSync(join(dir, 'bad.grl'), `use host;
+use fs;
+fn do_fs() -> bool { fs::exists("/tmp/x") }
+fn do_wait() { host::sleep_ms(1); }
+$no_block fn bad_root() { _ := do_fs(); do_wait(); }
+fn main() { bad_root(); }
+`);
+  const badRes = run(['check', 'bad.grl'], dir, false);
+  assert.notEqual(badRes.status, 0);
+  const badOut = badRes.stdout + badRes.stderr;
+  assert.match(badOut, /worst offending no_block leaves/);
+  assert.match(badOut, /\[wait\] .*rt_sleep_for/);
+  assert.ok(badOut.indexOf('[wait]') < badOut.indexOf('[fs]'), 'wait ranked ahead of fs in refusal summary');
+  assert.match(badOut, /grail check --report effects:block:/);
+  checks += 12;
+}
 // D7: effects are always part of the published interface (format 28). A callee whose body starts
 // allocating changes its published computed summary: the caller's `$no_alloc` promise is broken
 // once interfaces are rebuilt/reported, `--report effects --json` shows the widened facts, and

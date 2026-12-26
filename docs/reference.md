@@ -1115,9 +1115,11 @@ Computed facts remain published in `.iface` files for diagnostics, inspection, a
 checking. To **promise** a property across package boundaries, annotate the exported function itself.
 A generic promise is checked on each emitted instance; a template's published row has status
 `template` and its declared cap bound. To see published summaries and where a public claim relies on
-inference, use `grail check --report effects` (or `--report effects:module::function` for one
-declaration; `--report effects:declared` for only the inferred-dependency section; add `--json` for
-machine readable output). `grail iface diff OLD.iface NEW.iface [--json] [--declared-only]` compares
+inference, use `grail check --report effects` (or `--report effects:module::function` /
+`--report effects:module::Type::method` for one declaration; `--report effects:declared` for only
+the inferred-dependency section; `--report effects:block:FUNCTION` — or `alloc`, `panic`,
+`suspend`, `host` — for all offending call paths from `FUNCTION` ranked worst-first by severity
+and call-site blast radius; add `--json` for machine readable output). `grail iface diff OLD.iface NEW.iface [--json] [--declared-only]` compares
 two interfaces (exiting 1 on a breaking change; `--declared-only` treats widening an unannotated
 function's computed fact as non-breaking while keeping removed declared promises breaking), and
 `grail iface dump` renders the declared and computed rows.
