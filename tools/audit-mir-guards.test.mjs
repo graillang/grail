@@ -64,3 +64,45 @@ test('independent source binds refer to complete and distinct guard rows', () =>
   expect(() => inventory(mir, shadow, '', source)).toThrow();
   expect(() => inventory(mir, shadow, typed, '')).toThrow();
 });
+
+// A source report is not allowed to assert "constant" by fiat. These
+// are separate functions so each bad input tests just one obligation.
+const scalar = `grail source 1
+fn scalar 612067726c 0 59 1 3 matched
+node 1 1 0 0 0 1 5
+node 2 2 0 0 7 3 6
+node 3 47 1 2 0 3 2
+bind 3 13 0 constant
+`;
+test('constant bindings require an identity or an exact in-range word expression', () => {
+  const accepts = plan => inventory(mir, '', '', plan).bindings.constant;
+  expect(accepts(scalar)).toBe(1);
+  const two = scalar.replace('59 1 3', '59 0 3').replace('1 1 0 0 0', '1 2 0 0 3');
+  expect(accepts(two.replace('3 47', '3 42'))).toBe(1);
+  const nested = two.replace('59 0 3', '59 0 4').replace('3 47', '3 42')
+    .replace('bind 3', 'node 4 43 2 3 0 3 8\nbind 3') + 'bind 4 19 0 constant\n';
+  expect(accepts(nested)).toBe(2);
+  expect(() => accepts(nested.replace('4 43', '4 45'))).toThrow();
+  for (const bad of [scalar.replace('0 7 3', '0 0 3'), scalar.replace('3 47', '3 43'),
+    scalar.replace('3 47', '3 42'), scalar.replace('3 47', '3 91'),
+    scalar.replace('0 7 3', '0 18446744073709551616 3'), scalar.replace('0 0 0 1 5', '0 0 2 1 5'),
+    two.replace('3 47', '3 45'), two.replace('3 47', '3 42').replace('0 7 3', '0 18446744073709551615 3')]) {
+    expect(() => accepts(bad)).toThrow();
+  }
+});
+
+test('use the original ordered SSA results, including the index of the second read', () => {
+  const sum = source.replace('2 4 matched', '2 5 matched').replace('bind 3', 'node 5 45 3 4 0 5 6\nbind 3')
+    .replace('fn bar', 'bind 5 43 43 checked\nfn bar');
+  const checks = shadow + 'check foo 43 3 3 106 11 9 21 41 0 0 checked\n';
+  const words = typed + 'word foo 612067726c 5 6 45 2 3 43 checked\n';
+  expect(inventory(mir, checks, words, sum).bindings.checked).toBe(3);
+  for (const bad of [checks.replace('21 41', '41 21'), checks.replace('21 41', '21 20'),
+    checks.replace(' 2 7 5 ', ' 3 7 5 ')]) {
+    expect(() => inventory(mir, bad, words, sum)).toThrow();
+  }
+  for (const bad of [sum.replace('4 41 40', '4 21 40'), sum.replace('3 21 20', '3 20 20'),
+    sum.replace('45 3 4', '45 4 3'), sum.replace('45 3 4', '45 1 4')]) {
+    expect(() => inventory(mir, checks, words, bad)).toThrow();
+  }
+});

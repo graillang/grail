@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR audit:** reject forged constant discharges and inconsistent SSA IDs between independent source results and later guard operands.
 - **MIR integer audit:** trace signed and narrow divisors through zero checks, division overflow traps and the zero-result remainder branch.
 - **Design evidence:** record the linked guard, origin, conversion and cyclic-proof findings through the 2,293-cell strict composition replay.
 - **MIR integer audit:** trace signed and narrow arithmetic to typed overflow guards, including negation, compound assignment and slot conversions.

@@ -900,3 +900,22 @@ shadow guards without typed matches: 20 / 8 / 1, all additions.
 Compiler `d622b035040483baf112d3d62d7e7e19cfdf40b2518170af94b49ff3a94d4221`.
 Mothership / Borg / Abundance scratch builds: 39.2 / 69.5 / 283.7 s;
 `check`: 6.4 / 15.7 / 83.9 s. These are not own tests.
+
+## Source binding controls
+
+`bun test tools/audit-mir-guards.test.mjs`: 50 assertions. At `4db300db6`
+the reader accepted a source report claiming a zero divisor was a safe
+constant, and a subtraction using the two loads in reverse order. Both
+new tests failed. The reader now re-evaluates the source-only word
+operations with `BigInt`, checks parameter ordinals and array shapes,
+and requires consistent SSA IDs across result bindings and **ordered**
+uses. A zero or bounds check is void and cannot be the result of the
+division or load. This is a consistency check on reports. A single use
+of a leaf does not independently identify the declaration of that SSA
+value. Only the compiler-side matcher sees the entire pre-SCCP graph.
+
+Counts from eleven dump fixtures and the three replay units are unchanged.
+In particular, if the compiler cannot match an entire body and reports
+`mismatch`, the reader counts that status without crediting its operations.
+For example, `fn nested() -> u64 { (3 * 7) + (9 - 5) }` returns 25, but
+that single result is not evidence that all three operations were matched.

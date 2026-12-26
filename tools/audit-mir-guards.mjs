@@ -45,7 +45,7 @@ function guards(mir, shadow, result) {
     count(result, status);
     assert.equal(rule === '0', status === 'checked' || status === 'skipped', `claim/status mismatch: ${k}`);
     assert.ok(Number(rule) <= 5 && (witness !== '0') === ['2', '3', '5'].includes(rule), `bad witness: ${k}`);
-    insert(checks, k, { fn, kind, op, ty, site: locations.get(loc), witness, rule, status });
+    insert(checks, k, { fn, kind, op, ty, a, b, site: locations.get(loc), witness, rule, status });
   }
   for (const [k, g] of checks) {
     if (!['2', '5'].includes(g.rule)) continue;
@@ -81,6 +81,43 @@ function decisions(text, checks, result) {
   return indexed;
 }
 
+const maxWord = (1n << 64n) - 1n;
+
+// A source-only identity can justify a missing check even when its value
+// is not known. Otherwise require two constants and an exact word result.
+function constant(literals, id, { op, a, b }) {
+  const x = literals.get(a), y = literals.get(b);
+  if (y === undefined) return false;
+  if (x === undefined) {
+    if (op === '47' || op === '37') return y !== 0n;
+    if (op === '42') return y <= 1n;
+    return (op === '43' || op === '45') && y === 0n;
+  }
+  let value;
+  if (op === '43') value = x + y;
+  else if (op === '45') value = x - y;
+  else if (op === '42') value = x * y;
+  else if (op === '47' && y !== 0n) value = x / y;
+  else if (op === '37' && y !== 0n) value = x % y;
+  else return false;
+  if (value < 0n || value > maxWord) return false;
+  literals.set(id, value);
+  return true;
+}
+
+// Node IDs are local to the source plan. The reports don't name the MIR
+// definition of every leaf, but all uses of a leaf must agree. Distinct
+// source definitions in this straight-line slice cannot share an SSA ID.
+function definitions(fn) {
+  const values = new Map(), owners = new Map();
+  return (node, id) => {
+    assert.ok(!values.has(node) || values.get(node) === id, `inconsistent value: ${fn} node ${node}`);
+    assert.ok(!owners.has(id) || owners.get(id) === node, `aliased value: ${key(fn, id)}`);
+    values.set(node, id);
+    owners.set(id, node);
+  };
+}
+
 // A matched source body accounts for every operation in its plan. A
 // constant has no witness. A repeated operation cites a previous check;
 // it cannot turn that one check into two independent matches.
@@ -98,31 +135,46 @@ function ledger(text, checks, indexed, counts, bindings) {
       assert.deepEqual([arity, root, body.length], ['0', '0', 0]);
       continue;
     }
-    const nodes = [], ops = new Map(), prior = new Map();
+    const nodes = [], ops = new Map(), prior = new Map(), literals = new Map();
     for (const row of body) {
       if (row[0] !== 'node') break;
-      const [, id, op, a, b, , line, col] = row;
+      const [, id, op, a, b, value, line, col] = row;
       assert.ok(row.length === 8 && row.slice(1).every(n => decimal.test(n)) && +id === nodes.length + 1, `bad node: ${fn}`);
-      if (+id <= +arity) assert.ok(op === '1' || op === '3');
-      else if (op !== '2') {
+      assert.ok(positive.test(line) && positive.test(col), `bad node site: ${fn}`);
+      if (+id <= +arity) {
+        assert.ok(b === '0' && value === String(+id - 1), `bad parameter: ${fn}`);
+        assert.ok(op === '3' ? a !== '0' && BigInt(a) <= maxWord / 8n : op === '1' && a === '0');
+      } else if (op === '2') {
+        assert.ok(a === '0' && b === '0' && BigInt(value) <= maxWord, `bad literal: ${fn}`);
+        literals.set(id, BigInt(value));
+      } else {
         assert.ok(['43', '45', '42', '47', '37', '91'].includes(op) && +a > 0 && +b > 0 && +a < +id && +b < +id,
           `bad operation: ${fn} node ${id}`);
+        assert.ok(value === '0' && (op === '91') === (nodes[a - 1][2] === '3') && nodes[b - 1][2] !== '3',
+          `bad operands: ${fn} node ${id}`);
         insert(ops, id, { op, a, b, site: [path, line, col] });
       }
       nodes.push(row);
     }
-    assert.ok(+root > 0 && +root <= nodes.length && +arity <= nodes.length, `bad root: ${fn}`);
+    assert.ok(+root > 0 && +root <= nodes.length && +arity <= nodes.length && nodes[root - 1][2] !== '3', `bad root: ${fn}`);
     const binds = body.slice(nodes.length);
     if (status !== 'matched') { assert.equal(binds.length, 0); continue; }
     assert.ok(!matched.has(fn), `duplicate match: ${fn}`);
     matched.add(fn);
+    const bind = definitions(fn);
     for (const row of binds) {
       const [tag, id, result, witness, reason] = row, n = ops.get(id);
       assert.ok(tag === 'bind' && row.length === 5 && n && positive.test(result) && decimal.test(witness), `bad binding: ${fn}`);
+      assert.equal(id, ops.keys().next().value, `binding order: ${fn}`);
       ops.delete(id);
+      bind(id, result);
       count(bindings, reason);
       const k = key(fn, witness);
-      if (reason === 'constant') { assert.equal(witness, '0'); continue; }
+      if (reason === 'constant') {
+        assert.equal(witness, '0');
+        assert.ok(constant(literals, id, n), `unsupported constant: ${fn} node ${id}`);
+        continue;
+      }
       if (reason === 'prior') {
         assert.ok(subop.has(n.op));
         assert.deepEqual(prior.get(k), [n.op, n.a, n.b], `wrong prior: ${k}`);
@@ -132,12 +184,20 @@ function ledger(text, checks, indexed, counts, bindings) {
       assert.ok(typed && !used.has(k), `unmatched source check: ${k}`);
       assert.equal(typed.tag, n.op === '91' ? 'fixed' : 'word');
       assert.deepEqual([typed.op, typed.site], [n.op, n.site], `source origin: ${k}`);
+      const g = checks.get(k);
+      if (subop.has(n.op)) {
+        assert.equal(result, witness, `overflow result: ${k}`);
+        bind(n.a, g.a);
+        bind(n.b, g.b);
+      } else {
+        assert.notEqual(result, witness, `void guard as result: ${k}`);
+        bind(n.b, g.a);
+      }
       if (n.op === '91') {
         const array = nodes[n.a - 1];
         assert.equal(array[2], '3', `source base: ${k}`);
         assert.deepEqual([typed.width, typed.stride], [array[3], '8'], `source shape: ${k}`);
       }
-      if (subop.has(n.op)) assert.equal(result, witness, `overflow result: ${k}`);
       used.add(k);
       prior.set(k, [n.op, n.a, n.b]);
     }
