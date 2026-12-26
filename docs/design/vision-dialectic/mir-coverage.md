@@ -45,6 +45,34 @@ separated warnings from instructions. Always rerun the pair on changed
 compilers. Neither change proves a check redundant. Keep the MIR backend flag:
 we need the actual lowering, not just a diagnostic dump.
 
+## Follow-up at `29a06a561`
+
+Both reports were regenerated on the identical frozen app inputs, not inferred
+from changes in `--mir-stats`. Borg used the daemon and the materialized
+protocol, not its subsequently changed symlink. Both passes used the same
+compiler binary. The two native denominators remained unchanged.
+
+| Application | Checks | In lowered bodies | Explicit skip | Unmatched | Coverage | Gain | Still needed for 95% |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Borg daemon | 11,201 | 7,613 | 3,552 | 36 | 67.97% | +741 | 3,028 |
+| Mothership native | 32,136 | 28,158 | 3,940 | 38 | 87.62% | +1,221 | 2,372 |
+
+The source-path view now has 5,813/8,728 (66.60%) and 26,698/30,039
+(88.88%) respectively. No source-path row is unmatched. In Borg, 2,199
+checks still have a `movq`-first skip and 462 a `leaq`-first skip. In
+Mothership 1,309 have `movq`, 943 `.pushsection .rodata`, and 889 `max`.
+The different first fragments after real lowering are **not** evidence that
+the entire corresponding function has been recovered.
+
+The `58b0320e0` SIMD fixture requires eight source bodies in strict mode;
+the linked build additionally reports the standard prelude's native `clamp`
+refinement bodies. Seven guard cases per backend and the mixed fallback
+control pass. The 93 selected parity cases passed on each emitter (filter
+`simd|enum|borrows|closures|drop_branches|dyn-`). At `29a06a561`, run
+`bun tests/mir/enum-options/check.mjs /absolute/path/to/grail` for six
+paired source/execution tests per emitter, covering evaluation order,
+conditional narrowing, lifetime, payloads, tags and array fallback.
+
 ## Where checks are stranded
 
 First line of the recorded skip reason, stripped of surrounding whitespace;
