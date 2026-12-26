@@ -45,6 +45,7 @@ function cell(table, name, source, spec) {
     flags: spec.flags ?? [],
     mirBodies: spec.mirBodies ?? null,
     runArgs: spec.runArgs ?? [],
+    trapArgs: spec.trapArgs ?? [],
     run: spec.run ?? true,
     expectRunFail: spec.expectRunFail ?? false,
     extraFiles: spec.extraFiles ?? null,
@@ -862,15 +863,24 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
     '1 4 6 8 10 17 19', '1 4 5 6 9', '2 2.5',
   ].join('\n');
   for (const backend of ['mir-native', 'mir-llvm']) {
-    for (const [name, path, mirBodies, stdout] of [
+    for (const [name, path, mirBodies, stdout, runArgs] of [
       ['loop', 'mir/indexed-loop', ['visit', 'nested', 'main'], ''],
       ['options', 'mir/enum-options/evaluation', ['side', 'changed', 'main'], 'called\ncalled\ncalled\ncalled'],
       ['constants', 'mir/rodata/payload', ['color', 'main'], 'red\0!\nchecked'],
-      ['vectors', 'simd/mir_f64', ['pair', 'quad', 'ordered', 'extrema_pair', 'extrema_quad', 'clip_group', 'main'], vectorOutput],
+      ['vectors', 'simd/mir_f64', ['pair', 'quad', 'ordered', 'extrema_pair', 'extrema_quad', 'clip_group', 'main'], vectorOutput, ['']],
+      ['arithmetic', 'mir/arithmetic-traps', ['add', 'sub', 'mul', 'div', 'rem', 'narrow', 'shift', 'neg_to_u', 'signed_div', 'signed_rem', 'main'], '', ['']],
+      ['pointers', 'mir/raw-pointer-offset', ['step', 'read_plain', 'read_at', 'exercise', 'main'], '', ['']],
+      ['fields', 'mir/c-fields', ['check', 'main'], ''],
+      ['map', 'mir/map-value', ['snap', 'signed', 'number', 'keep', 'main'], ''],
+      ['bytes', 'mir/byte-store', ['set', 'inc', 'fill', 'typed', 'main'], '', ['']],
+      ['masks', 'simd/mir_u8x16_strict', ['mask_bits', 'scan', 'copy_group', 'aligned', 'main'], `${0x02020108}\n${0x01018084}`, ['']],
     ]) {
       add('t16_lowering_x_backends', `${name}_${backend}`, readFileSync(join(root, 'tests', path + '.grl'), 'utf8'), {
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
-        runArgs: name === 'vectors' ? [''] : [],
+        runArgs,
+        trapArgs: name === 'arithmetic' ? [['x', 'arithmetic overflow'], ['xxxx', 'division by zero']]
+          : name === 'bytes' ? [['x', 'index out of bounds'], ['xx', 'index 5 out of bounds for length 5'],
+              ['xxx', 'index out of bounds'], ['xxxx', 'index out of bounds']] : [],
       });
     }
   }
@@ -965,6 +975,13 @@ async function runCellBody(compiler, workRoot, c, dir) {
   }
   if (c.stdout !== null && runRes.stdout.trim() !== c.stdout) {
     return { ...c, status: 'FAIL_WRONG', detail: `stdout mismatch: got ${JSON.stringify(runRes.stdout.trim())}, expected ${JSON.stringify(c.stdout)}` };
+  }
+  for (const [arg, reason] of c.trapArgs) {
+    const r = await spawnAsync(binPath, [arg], { cwd: dir, env, timeoutMs: 10000 });
+    if (r.signal !== 'SIGABRT' || r.stdout !== '' || r.stderr.split('\n')[0] !== `error: ${reason}`) {
+      return { ...c, status: r.signal && r.signal !== 'SIGABRT' ? 'FAIL_CRASH' : 'FAIL_WRONG',
+        detail: `${arg}: expected SIGABRT: ${reason}, got ${r.signal ?? r.code}: ${r.stderr.slice(0, 140)}` };
+    }
   }
   return { ...c, status: 'PASS_OK', detail: '' };
 }

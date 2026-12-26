@@ -52,3 +52,20 @@ zero is bit zero. The test checks every mask and its inverse, thirteen guards
 per emitter and the two hashmap probe bodies on an executable that inserts
 200 entries and prints `200 21900`. The separate negative driver must still
 report four skipped bodies, including 32 lanes and unsigned greater-or-equal.
+
+## Indexed reads and writes
+
+`GRAIL_COMPILER="$G" bun tools/test-composition.mjs --strict --table t16`
+requires the *linked* definitions. Byte assignments exercise both a known
+in-bounds offset and the runtime index check. The value check on a wide input
+must happen before truncation even for a proved index. The test writes through
+slices, leaves neighbours unchanged and checks empty iteration, values 255,
+256 and UINT64_MAX, compound assignment, and the distinct indexed bounds
+message. The four bad runs per emitter require SIGABRT, no stdout and the
+expected first error line. The map test snapshots scalar, signed and floating
+values across mutations. It previously ran entirely through fallback.
+
+The 12 new cells failed with the preceding `00b300218` compiler: missing
+bodies in ten, wrong arithmetic diagnostics in two. With the combined changes
+all 20 pass and `--strict` passes 2,208/2,208 cells. This checks selected
+operations, not the 95% application requirement or the ownership verifier.

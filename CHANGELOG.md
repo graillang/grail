@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Indexed access:** preserve wide-value checks and slices in proved byte stores, lower scalar map snapshots, and check the actual linked bodies and trap messages in 12 new composition cases.
 - **MIR byte vectors:** lower guarded u8x16 splat, load, store and equality to a bitmask on native and LLVM. Check all masks, failure paths and both hashmap probe bodies.
 - **MIR record fields:** lower word, narrow and embedded C fields while retaining fallback for unsupported frame alignment and packed inner projections.
 - **Raw-pointer MIR:** lower `.add()` and `.sub()` with source strides and wrapping offsets. Remove an unsound LLVM raw parameter alignment promise so accesses still diagnose misalignment.
