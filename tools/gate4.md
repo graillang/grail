@@ -40,3 +40,25 @@ GATE4_DIR="$PWD/.work/gate4-pinned" GATE4_JOBS=1 bash tools/gate4.sh
   whole foreground process group on interruption to avoid orphaned workers.
 - `bun test tools/gate4.test.mjs` exercises the protocol and production seed
   schedule without running the million.
+
+## Invalid programs and failure retention
+
+Each negative pool starts with a new cache, separate from the valid
+programs. A paired program and its control are always written to different
+source directories and each gets its own `grail check`. Only successful
+dependency checks may be reused. A stale primary diagnostic from a sibling
+path fails the paired oracle. The generator saves each retained finding
+under a freshly created directory, even when the kind, class and index are
+identical or the same case is replayed. The existing limit is 50 saved
+source bundles per attempt; a failure still stops the gate.
+
+`bun tools/test-fuzz-differential.mjs` exercises the four independent
+checker calls for two pairs, stale diagnostic source, unexpected success and
+the two colliding findings on two runs. Before the fix a second finding
+could overwrite the first one's source. `bun test tools/gate4.test.mjs`
+checks the runner separately. On the `c7eb22dd3` compiler, seed 701000
+passed 168 negative cases plus their controls. An isolated one-worker
+32-program run (seed 700001, batch 16) passed both halves in 160.40 s;
+resuming did not change its receipt. These measurements do **not** count
+toward the million. The generator hash changed, so existing pinned runs
+keep their original checker and counts.

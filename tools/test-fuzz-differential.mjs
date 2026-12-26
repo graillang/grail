@@ -14,6 +14,18 @@ try {
   writeFileSync(compiler, `#!/bin/sh
 set -eu
 if [ "$1" = check ]; then
+  if [ "$FAULT" = negative-store ]; then
+    echo "$GRAIL_CACHE_DIR|$PWD" >> "$TRACE"
+    code=E0004
+    if grep -q 'gate_probe_1: u8' main.grl; then code=E0015; fi
+    line=$(awk '/gate_probe_0: u64 = false|gate_probe_1: u8/ {print NR; exit}' main.grl)
+    file=$PWD/main.grl
+    if [ "$CACHED_FAULT" = stale ] && [ "$code" = E0015 ]; then file=$PWD/../inv_0/main.grl; fi
+    if [ "$CACHED_FAULT" = accept-control ] && [ -z "$line" ]; then exit 0; fi
+    echo "error[$code]: test" >&2
+    echo " --> $file:$line:1" >&2
+    exit 1
+  fi
   if [ "$FAULT" = wrong-code ] || [ "$FAULT" = wrong-line ]; then
     code=E0004
     line=$(awk '/gate_probe_0: u64 = false/ {print NR; exit}' main.grl)
@@ -123,7 +135,36 @@ touch "$GRAIL_CACHE_DIR/built"
     assert.equal(result.status, 1);
     assert.match(result.stdout, /invalid_wrong_diagnostic/);
   }
-  console.log('generator: clean control, batch-only refusal, missing case, cold/warm LLVM, cache and .iface receipts, wrong diagnostic code and line OK');
+  // Two pairs: four independent compiler calls and source directories, but
+  // no need to recheck the same clean standard library four times.
+  const trace = join(dir, 'checks');
+  function runNegatives(fault) {
+    return spawnSync(process.execPath, [script, '--grail', compiler, '--count', '0', '--invalid', '2', '--jobs', '1'],
+      { env: { ...process.env, FAULT: 'negative-store', CACHED_FAULT: fault, TRACE: trace, TMPDIR: dir }, encoding: 'utf8' });
+  }
+  const negatives = runNegatives('none');
+  assert.equal(negatives.status, 0, negatives.stdout + negatives.stderr);
+  const calls = readFileSync(trace, 'utf8').trim().split('\n').map(s => s.split('|'));
+  assert.equal(calls.length, 4);
+  assert.equal(new Set(calls.map(([store]) => store)).size, 1, 'one store per negative pool');
+  assert.equal(new Set(calls.map(([, cwd]) => cwd)).size, 4, 'fresh source for every negative');
+  for (const [fault, kind] of [['stale', /invalid_wrong_diagnostic/], ['accept-control', /invalid_accepted/]]) {
+    const result = runNegatives(fault);
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, kind);
+  }
+  // A pair and its control can fail in the same class at the same index.
+  // Neither reproducer may replace the other (or an earlier run's).
+  const rejected = join(dir, 'accepted-invalid');
+  for (const n of [1, 2]) {
+    const result = spawnSync(process.execPath, [script, '--grail', compiler, '--only', 'invalid:0', '--keep-failures', rejected],
+      { env: { ...process.env, FAULT: 'none', TMPDIR: dir }, encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    const sources = readdirSync(rejected).map(name => readFileSync(join(rejected, name, 'main.grl'), 'utf8'));
+    assert.equal(sources.length, 2 * n, 'preserve both negative failures');
+    assert.equal(sources.filter(src => src.includes('gate_probe_0')).length, n);
+  }
+  console.log('generator: clean control, batch-only refusal, missing case, cold/warm LLVM, cache and .iface receipts, wrong diagnostic code and line, negative store OK');
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

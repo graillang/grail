@@ -2811,15 +2811,18 @@ async function testValidBatch(grail, indices, opts, scratchRoot, batchId) {
   return { batchFailure: result, isolated };
 }
 
-async function testInvalidProgram(grail, prog, idx, opts, scratchRoot) {
-  const dir = join(scratchRoot, `inv_${idx}`);
+async function testInvalidProgram(grail, prog, idx, opts, scratchRoot, role) {
+  const dir = join(scratchRoot, `${role}_${idx}`);
   mkdirSync(dir, { recursive: true });
   for (const [name, content] of Object.entries(prog.files)) {
     writeFileSync(join(dir, name), content);
   }
   const mainFile = join(dir, 'main.grl');
   try {
-    const chk = await runCmd(grail, ['check', mainFile], { cwd: dir, env: { GRAIL_CACHE_DIR: join(dir, 'cache') } });
+    // Only successful dependency checks are reusable. Every negative gets
+    // its own sources and checker invocation; failures are never cached by
+    // the driver. This store lives for one pool, separate from valid builds.
+    const chk = await runCmd(grail, ['check', mainFile], { cwd: dir, env: { GRAIL_CACHE_DIR: join(scratchRoot, 'negative-cache') } });
     const out = `${chk.stdout}\n${chk.stderr}`;
     if (isCrash(chk)) {
       return { ok: false, kind: 'invalid_crash', cls: prog.cls, mutKind: prog.kind, idx, detail: out.trim().slice(0, 600), files: prog.files };
@@ -2925,8 +2928,8 @@ async function main() {
     let invalidDone = 0;
     const invalidRes = await runPool(invalidIndices, opts.jobs, async idx => {
       const pair = pairedCase(opts.seed, idx);
-      const r = await testInvalidProgram(grail, pair.invalid, idx, opts, scratchRoot);
-      const control = await testInvalidProgram(grail, generateInvalid(opts.seed, idx), idx, opts, scratchRoot);
+      const r = await testInvalidProgram(grail, pair.invalid, idx, opts, scratchRoot, 'inv');
+      const control = await testInvalidProgram(grail, generateInvalid(opts.seed, idx), idx, opts, scratchRoot, 'control');
       if (!control.ok) failures.push(control);
       invalidDone++;
       if (opts.progress > 0 && (invalidDone % opts.progress === 0 || invalidDone === invalidIndices.length)) {
@@ -2945,8 +2948,8 @@ async function main() {
     if (opts.keepFailures && failures.length > 0) {
       mkdirSync(opts.keepFailures, { recursive: true });
       for (const f of failures.slice(0, 50)) {
-        const sub = join(opts.keepFailures, `${f.kind}_${f.cls || f.family}_${f.idx}`);
-        mkdirSync(sub, { recursive: true });
+        // A paired case and its control can fail with the same kind/class/index.
+        const sub = mkdtempSync(join(opts.keepFailures, `${f.kind}_${f.cls || f.family}_${f.idx}-`));
         for (const [name, content] of Object.entries(f.files || {})) {
           writeFileSync(join(sub, name), content);
         }
