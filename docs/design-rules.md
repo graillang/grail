@@ -71,7 +71,7 @@ rules settle it; every rule is pinned by automated tests in `tools/`.
     Valid programs produce identical stdout and exit codes across `grail check`, native dev (cold
     and warm), LLVM `--release`, checked interpreter (`--check`), and `.iface` replay; invalid
     programs are refused with diagnostic codes.
-    *Tests:* `tools/fuzz-differential.mjs`, `tools/test-mir-parity.mjs`, `tools/semantic-consistency-test.mjs`, `tools/test-composition.mjs` (`t16`, required bodies in the MIR dump).
+    *Tests:* `tools/fuzz-differential.mjs`, `tools/test-mir-parity.mjs`, `tools/semantic-consistency-test.mjs`, `tools/test-composition.mjs` (`t16`, required bodies in the MIR dump; `t18`, paired source and interface refusals), `tools/test-fuzz-differential.mjs`.
 
 11. **Refinements and facts are checked by a deterministic, bounded prover and an independent validator.**
     No external SMT solver sits in the compiler. Every optimization fact and proved check removal is

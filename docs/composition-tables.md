@@ -6,7 +6,7 @@ Grail measures language completeness by compiling and running feature-pair compo
 through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Rule 7 and
 [Design Completion Plan](design/design-completion.md) Gate 1).
 
-- **Recorded baseline:** **2252 / 2252 (100.0%)** cells passing
+- **Recorded baseline:** **2276 / 2276 (100.0%)** cells passing
 - **Compiler crashes / ICEs:** **0** (distinct causes: 0)
 - **Remaining planned cells:** 0
 
@@ -31,6 +31,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 | `t14_nested_wrappers` | Nested Wrapper Expected-Type Propagation | Phase 1 | Rule 7 | 89/89 | 0 | 0 | 100.0% |
 | `t16_lowering_x_backends` | Required MIR Bodies x Emitters | Phase 9 | Rule 10 | 62/62 | 0 | 0 | 100.0% |
 | `t17_discovery_x_warm_cache` | Stdlib Discovery x Warm Build | Phase 9 | Rule 9 | 2/2 | 0 | 0 | 100.0% |
+| `t18_generated_x_refusals` | Generated Programs x One-Edit Refusals | Phase 9 | Rule 10 | 24/24 | 0 | 0 | 100.0% |
 
 ## Remaining Cells by Table
 
@@ -51,6 +52,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 - **`t14_nested_wrappers`**: **89/89 (100% complete)**
 - **`t16_lowering_x_backends`**: **62/62 (100% complete)**
 - **`t17_discovery_x_warm_cache`**: **2/2 (100% complete)**
+- **`t18_generated_x_refusals`**: **24/24 (100% complete)**
 
 ## Regenerating
 

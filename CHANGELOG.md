@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Program generator:** bind refusal codes to the location on that error, not another diagnostic. Verify 168 exact one-edit pairs and require source and separate compilation to reject each fault with the right code and line in table 18.
 - **Unsigned MIR ranges:** check a single layer of masks, remainders, right shifts and zero extensions independently of the shadow solver. Report accepted and rejected claims without removing runtime checks.
 - **Compiler-check evidence:** recorded the post-shadow strict matrix, DAW check counts, three-run instruction median and stage-2 scaling guard against the unchanged baselines.
 - **Typed word decisions:** `--dump-mir` now records the two input slots at arithmetic type checking, including compound assignments. Independently validate guard shape and location before promotion. Report missing evidence and fallback explicitly.

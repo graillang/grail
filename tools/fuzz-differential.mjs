@@ -2394,7 +2394,7 @@ function generateValid(seed, index) {
 // Turn one local, deterministic edit into the sole difference between the
 // program compared across backends and the case the checker must refuse.
 // Rotate classes between sweeps even when the number of families is even.
-function pairedCase(seed, index) {
+export function pairedCase(seed, index) {
   const base = generateValid(seed, index);
   const files = { ...base.files };
   const stamp = 256 + index;
@@ -2811,6 +2811,21 @@ async function testValidBatch(grail, indices, opts, scratchRoot, batchId) {
   return { batchFailure: result, isolated };
 }
 
+// A later diagnostic's arrow cannot supply a missing primary location.
+// Never join stdout and stderr into a synthetic diagnostic either.
+export function firstError(stdout, stderr) {
+  const errors = [];
+  for (const stream of [stdout, stderr]) {
+    const lines = stream.split(/\r?\n/);
+    const i = lines.findIndex(s => /^error(?:\[|:)/.test(s));
+    if (i < 0) continue;
+    const code = /^error\[(E\d+)\]:/.exec(lines[i])?.[1];
+    const site = /^\s*--> (.+):([1-9]\d*):([1-9]\d*)$/.exec(lines[i + 1] ?? '');
+    errors.push({ code, path: site?.[1], line: Number(site?.[2]) });
+  }
+  return errors.length === 1 ? errors[0] : {};
+}
+
 async function testInvalidProgram(grail, prog, idx, opts, scratchRoot, role) {
   const dir = join(scratchRoot, `${role}_${idx}`);
   mkdirSync(dir, { recursive: true });
@@ -2830,17 +2845,16 @@ async function testInvalidProgram(grail, prog, idx, opts, scratchRoot, role) {
     if (chk.code === 0) {
       return { ok: false, kind: 'invalid_accepted', cls: prog.cls, mutKind: prog.kind, idx, detail: out.trim().slice(0, 600), files: prog.files };
     }
-    const codeMatch = out.match(/error\[(E\d+)\]:/);
-    const primary = out.slice(codeMatch?.index ?? 0).match(/^\s*--> ([^\n]+)/m);
-    if (prog.code && (codeMatch?.[1] !== prog.code || !primary?.[1].startsWith(`${mainFile}:${prog.line}:`))) {
+    const primary = firstError(chk.stdout, chk.stderr);
+    if (prog.code && (primary.code !== prog.code || primary.path !== mainFile || primary.line !== prog.line)) {
       return { ok: false, kind: 'invalid_wrong_diagnostic', cls: prog.cls, mutKind: prog.kind, idx,
         detail: `wanted ${prog.code} at main.grl:${prog.line}: ${out.trim().slice(0, 600)}`, files: prog.files };
     }
-    if (opts.requireCode && !codeMatch) {
+    if (opts.requireCode && !primary.code) {
       const firstErr = out.split('\n').find(l => l.startsWith('error')) || out.trim().slice(0, 200);
       return { ok: false, kind: 'invalid_no_code', cls: prog.cls, mutKind: prog.kind, idx, detail: firstErr, files: prog.files };
     }
-    return { ok: true, cls: prog.cls, mutKind: prog.kind, code: codeMatch ? codeMatch[1] : null };
+    return { ok: true, cls: prog.cls, mutKind: prog.kind, code: primary.code ?? null };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -17,7 +17,7 @@ import { checkDecisions } from '../tests/mir/word-decisions.mjs';
 import { checkLedger } from '../tests/mir/ledger.mjs';
 import { checkShadow } from '../tests/mir/shadow.mjs';
 import { checkSites } from '../tests/mir/check-sites.mjs';
-import { validBatch } from './fuzz-differential.mjs';
+import { firstError, pairedCase, validBatch } from './fuzz-differential.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -44,11 +44,12 @@ function cell(table, name, source, spec) {
     id: `${table}::${name}`,
     table,
     name,
-    source: source.trimStart(),
+    source: spec.exactSource ? source : source.trimStart(),
     expect: spec.expect ?? 'ok',
     reason: spec.reason ?? '',
     stdout: spec.stdout ?? null,
     diagMatch: spec.diagMatch ?? null,
+    diagLine: spec.diagLine ?? null,
     flags: spec.flags ?? [],
     warmDigest: spec.warmDigest ?? null,
     cShim: spec.cShim ?? null,
@@ -946,6 +947,34 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       extraFiles, flags: ['--cache'], warmDigest: digest,
     });
   }
+  // Compile and run the real six positive sources. Keep the paired edit
+  // and its expected diagnostic independent of the generator's own oracle.
+  const edits = [
+    ['type', 'E0004', 38, 'false is not a u64'],
+    ['size', 'E0015', 58, '257 does not fit in u8'],
+    ['effect', 'E6221', 4, 'owned string creation allocates in a $no_alloc function'],
+    ['borrow', 'E0008', 6, 'push may invalidate a live reference to a vector element'],
+    ['must_use', 'E6200', 37, 'the error union must be handled'],
+    ['visibility', 'E0002', 7, 'a private helper cannot be called from another module'],
+  ];
+  for (const [i, [cls, code, line, reason]] of edits.entries()) {
+    const { valid, invalid } = pairedCase(700001, i);
+    if (invalid.cls !== cls || invalid.code !== code || invalid.line !== line) {
+      throw new Error(`unexpected paired probe ${i}`);
+    }
+    for (const [mode, input] of [['valid', valid], ['refused', invalid]]) {
+      const { 'main.grl': main, ...extraFiles } = input.files;
+      for (const [path, flag] of [['source', '--no-cache'], ['separate', '--cache']]) {
+        // A non-exported, unreferenced helper is not part of the interface.
+        // Only a whole-source caller can distinguish it from a missing name.
+        const diagMatch = cls === 'visibility' && path === 'source' ? 'E0017' : code;
+        add('t18_generated_x_refusals', `${cls}_${mode}_${path}`, main.trimEnd(), {
+          extraFiles, exactSource: true, flags: [flag],
+          ...(mode === 'refused' ? { expect: 'refused', reason, diagMatch, diagLine: line } : {}),
+        });
+      }
+    }
+  }
   return cells;
 }
 
@@ -1009,6 +1038,12 @@ async function runCellBody(compiler, workRoot, c, dir) {
     }
     if (c.diagMatch && !combined.includes(c.diagMatch)) {
       return { ...c, status: 'FAIL_BAD_DIAG', detail: `missing ${c.diagMatch} in: ${combined.slice(0, 180)}` };
+    }
+    if (c.diagLine) {
+      const first = firstError(buildRes.stdout, buildRes.stderr);
+      if (first.code !== c.diagMatch || first.path !== srcPath || first.line !== c.diagLine) {
+        return { ...c, status: 'FAIL_BAD_DIAG', detail: `wanted ${c.diagMatch} at main.grl:${c.diagLine}: ${combined.slice(0, 180)}` };
+      }
     }
     return { ...c, status: 'PASS_REFUSED', detail: '' };
   }

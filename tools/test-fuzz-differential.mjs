@@ -5,6 +5,34 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
+import { pairedCase } from './fuzz-differential.mjs';
+
+// Reconstruct each mutation from the *positive* source. Cover every
+// generator family and class; in particular, visibility edits the helper,
+// but the diagnostic must point at the unchanged main module.
+const edits = {
+  type: ['E0004', i => [`gate_probe_${i}: u64 = ${256 + i}`, `gate_probe_${i}: u64 = false`]],
+  size: ['E0015', i => [`gate_probe_${i}: u64`, `gate_probe_${i}: u8`]],
+  effect: ['E6221', i => [`fn gate_probe_${i}()`, `$no_alloc fn gate_probe_${i}()`]],
+  borrow: ['E0008', i => [`_ := gate_probe_${i}_p.*`, `gate_probe_${i}.push(1); _ := gate_probe_${i}_p.*`]],
+  must_use: ['E6200', i => [`_ := gate_probe_${i}() ?? 0;`, `gate_probe_${i}();`]],
+  visibility: ['E0002', i => [`pub fn gate_probe_${i}()`, `fn gate_probe_${i}()`, `helper::gate_probe_${i}()`]],
+};
+const seen = new Set();
+for (let i = 0; i < 28 * 6; i++) {
+  const { valid, invalid } = pairedCase(701000, i);
+  const [code, edit] = edits[invalid.cls];
+  const [before, after, site = after] = edit(i);
+  const file = invalid.cls === 'visibility' ? 'helper.grl' : 'main.grl';
+  const src = valid.files[file];
+  assert.equal(src.split(before).length, 2);
+  assert.deepEqual(invalid.files, { ...valid.files, [file]: src.replace(before, () => after) });
+  assert.equal(invalid.code, code);
+  assert.ok(invalid.files['main.grl'].split('\n')[invalid.line - 1].includes(site));
+  seen.add(`${valid.family}:${invalid.cls}`);
+}
+assert.equal(seen.size, 28 * 6);
+
 const dir = mkdtempSync(join(tmpdir(), 'grail-fuzz-controls-'));
 const compiler = join(dir, 'compiler');
 const script = join(import.meta.dirname, 'fuzz-differential.mjs');
@@ -24,6 +52,18 @@ if [ "$1" = check ]; then
     if [ "$CACHED_FAULT" = accept-control ] && [ -z "$line" ]; then exit 0; fi
     echo "error[$code]: test" >&2
     echo " --> $file:$line:1" >&2
+    exit 1
+  fi
+  if [ "$FAULT" = split-diagnostic ] || [ "$FAULT" = missing-column ]; then
+    line=$(awk '/gate_probe_0: u64 = false/ {print NR; exit}' main.grl)
+    echo 'error[E0004]: test' >&2
+    if [ -z "$line" ]; then exit 1; fi
+    if [ "$FAULT" = split-diagnostic ]; then
+      echo 'error[E0008]: unrelated' >&2
+      echo " --> $PWD/main.grl:$line:1" >&2
+    else
+      echo " --> $PWD/main.grl:$line:" >&2
+    fi
     exit 1
   fi
   if [ "$FAULT" = wrong-code ] || [ "$FAULT" = wrong-line ]; then
@@ -129,10 +169,10 @@ touch "$GRAIL_CACHE_DIR/built"
   run('missing', 2, /valid_missing_cases/);
   run('warm', 2, /llvm-release-warm/);
   run('warm', 1, /llvm-release-warm/);
-  for (const fault of ['wrong-code', 'wrong-line']) {
+  for (const fault of ['wrong-code', 'wrong-line', 'split-diagnostic', 'missing-column']) {
     const result = spawnSync(process.execPath, [script, '--grail', compiler, '--only', 'invalid:0'],
       { env: { ...process.env, FAULT: fault, TMPDIR: dir }, encoding: 'utf8' });
-    assert.equal(result.status, 1);
+    assert.equal(result.status, 1, `${fault} was credited`);
     assert.match(result.stdout, /invalid_wrong_diagnostic/);
   }
   // Two pairs: four independent compiler calls and source directories, but
@@ -164,7 +204,7 @@ touch "$GRAIL_CACHE_DIR/built"
     assert.equal(sources.length, 2 * n, 'preserve both negative failures');
     assert.equal(sources.filter(src => src.includes('gate_probe_0')).length, n);
   }
-  console.log('generator: clean control, batch-only refusal, missing case, cold/warm LLVM, cache and .iface receipts, wrong diagnostic code and line, negative store OK');
+  console.log('generator: 168 exact pairs, clean control, batch-only refusal, missing case, cold/warm LLVM, cache and .iface receipts, wrong code, split and malformed diagnostics, negative store OK');
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

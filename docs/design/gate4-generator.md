@@ -59,3 +59,32 @@ GRAIL_JOBS=1 bun tools/fuzz-differential.mjs --grail "$G" --seed 700003 \
 
 32/32 valid programs agreed and 32/32 mutations were refused with the expected
 code and line. Diagnostic runs do not contribute to a new Gate 4 pin.
+
+## Paired diagnostic integrity
+
+`bun tools/test-fuzz-differential.mjs` independently reconstructs all 28 × 6
+edits (seed 701000). The only changed file must differ by the exact
+replacement, and the expected diagnostic line must contain the use. Before
+this fix, an `E0004` with no arrow followed by an unrelated error with the
+right arrow passed. So did an arrow ending in `:line:`. The paired oracle
+now requires a coded first error followed immediately by its own location,
+including a positive column, in one output stream. It never joins unrelated
+diagnostics to get a match. Both counterexamples now fail the simulated
+run. This changes the generator pin.
+
+`GRAIL_COMPILER="$G" bun tools/test-composition.mjs --strict --table t18`
+checks the six real pairs, seed 700001, indices 0–5, on **both** whole
+source (`--no-cache`) and separate compilation (`--cache`). Positive cells
+link and execute. Every refusal has its own language reason, required first
+code and file/line. The first whole-source run was 11/12: the private
+helper at `main.grl:7` reports `E0017` there, not `E0002`. Replaying both
+`check` and `build` with and without `--module-root` showed the cause:
+whole source sees the private declaration; the generated public interface
+intentionally does **not** export the unreferenced helper. An importer sees
+an unknown name (`E0002`). See [visibility](separate-compilation.md#visibility).
+The 24 cells require **the specific code for each path**, not either code.
+
+Compiler `a9c700cab`, `GRAIL_JOBS=1`: the all-mode smoke above (`--invalid
+28`, seed 700001, start 256) passed both halves 28/28. `--count 0 --invalid
+168 --seed 701000 --jobs 3` passed all paired negatives plus their separate
+controls. Neither run counts toward Gate 4.
