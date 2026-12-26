@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { checkHoles, output as holeOutput } from '../tests/mir/hole-sites.mjs';
 import { checkFixed, checkLocals, traps as fixedTraps } from '../tests/mir/fixed-bounds.mjs';
+import { checkLoopGuards, loopTraps } from '../tests/mir/loop-guards.mjs';
 import { checkPrior, priorTraps } from '../tests/mir/prior-limit.mjs';
 import { checkRanges } from '../tests/mir/range.mjs';
 import { checkDecisions } from '../tests/mir/word-decisions.mjs';
@@ -64,6 +65,7 @@ function cell(table, name, source, spec) {
     checkDecisions: spec.checkDecisions ?? false,
     checkRanges: spec.checkRanges ?? false,
     checkPrior: spec.checkPrior ?? false,
+    checkLoopGuards: spec.checkLoopGuards ?? false,
     checkFixed: spec.checkFixed ?? false,
     checkLocals: spec.checkLocals ?? false,
     checkHoles: spec.checkHoles ?? false,
@@ -911,6 +913,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['holes', 'mir/hole-sites', ['line', 'main'], holeOutput],
       ['local', 'mir/local-bounds', ['local4', 'sized', 'arg4', 'small', 'signed_bits', 'main'], '', ['']],
       ['fixed', 'mir/fixed-bounds', ['read4', 'set4', 'add4', 'byte3', 'pair', 'first', 'main'], '', ['']],
+      ['loopguards', 'mir/loop-guards', ['pair', 'narrow', 'reload', 'masked', 'main'], '', ['']],
       ['prior', 'mir/prior-limit', ['first_large', 'same', 'first_small', 'different', 'add', 'sub', 'mul', 'harder', 'main'], '', ['']],
       ['range', 'mir/range', ['masked', 'biased', 'floor', 'odd', 'small', 'shrunk', 'widen', 'keep', 'main'], ''],
       ['decisions', 'mir/word-decisions', ['branch', 'apply', 'checked', 'main'], ''],
@@ -939,6 +942,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
         checkDecisions: name === 'decisions',
         checkRanges: name === 'range',
         checkPrior: name === 'prior',
+        checkLoopGuards: name === 'loopguards',
         checkFixed: name === 'fixed',
         checkLocals: name === 'local',
         checkHoles: name === 'holes',
@@ -950,6 +954,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
           : name === 'alloc' ? [['x', 'address <misaligned> is not 8-byte aligned for this raw pointer access (use read_unaligned/write_unaligned)']]
           : name === 'local' ? [['x', 'index 4 out of bounds for length 4'], ['xx', 'index 3 out of bounds for length 3'],
               ['xxx', 'index 255 out of bounds for length 4'], ['xxxx', 'index 18446744073709551615 out of bounds for length 4']]
+          : name === 'loopguards' ? loopTraps
           : name === 'prior' ? priorTraps
           : name === 'fixed' ? fixedTraps
           : name === 'bytes' ? [['x', 'index out of bounds'], ['xx', 'index 5 out of bounds for length 5'],
@@ -1105,12 +1110,13 @@ async function runCellBody(compiler, workRoot, c, dir) {
         }
       }
     }
-    if (c.checkSites || c.checkShadow || c.checkShared || c.checkLedger || c.checkDecisions || c.checkPrior || c.checkRanges || c.checkFixed || c.checkLocals || c.checkHoles) {
+    if (c.checkSites || c.checkShadow || c.checkShared || c.checkLedger || c.checkDecisions || c.checkLoopGuards || c.checkPrior || c.checkRanges || c.checkFixed || c.checkLocals || c.checkHoles) {
       try {
         if (c.checkSites) checkSites(c.source, srcPath, dump);
         if (c.checkHoles) checkHoles(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
         if (c.checkLocals) checkLocals(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
         if (c.checkFixed) checkFixed(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
+        if (c.checkLoopGuards) checkLoopGuards(dump, readFileSync(path + '.shadow', 'utf8'));
         if (c.checkPrior) checkPrior(dump, readFileSync(path + '.shadow', 'utf8'));
         if (c.checkRanges) checkRanges(c.source, srcPath, dump, readFileSync(path + '.shadow', 'utf8'));
         if (c.checkDecisions) checkDecisions(c.source, srcPath, readFileSync(path + '.typed', 'utf8'),

@@ -446,6 +446,65 @@ fn weaker(f: &mut mir::MirFunc, tt: &mir::MirTypeTable) {
     }
 }
 
+fn cyclic(f: &mut mir::MirFunc, tt: &mir::MirTypeTable) {
+    u := tt.t_u64;
+    start := mir::add_block(&mut f, "start");
+    head := mir::add_block(&mut f, "head");
+    body := mir::add_block(&mut f, "body");
+    latch := mir::add_block(&mut f, "latch");
+    end := mir::add_block(&mut f, "end");
+    n := mir::emit_param(&mut f, start, 0, 0);
+    zero := mir::emit_const_int(&mut f, start, u, 0, 0);
+    one := mir::emit_const_int(&mut f, start, u, 1, 0);
+    mir::term_br(&mut f, start, head, 0);
+    x := mir::emit(&mut f, head, mir::OP_PHI, u, 0, 0, 0, 0, 0, 0);
+    cmp := mir::emit(&mut f, head, mir::OP_ICMP, tt.t_bool, x, n, 0, mir::CC_LT, 0, 0);
+    mir::term_condbr(&mut f, head, cmp, body, end, 0, 0);
+    small := mir::emit_const_int(&mut f, body, u, 3, 0);
+    large := mir::emit_const_int(&mut f, body, u, 4, 0);
+    a := mir::emit_bounds_check(&mut f, &tt, body, x, small, 1, 1);
+    b := mir::emit_bounds_check(&mut f, &tt, body, x, large, 2, 2);
+    mask := mir::emit(&mut f, body, mir::OP_AND, u, x, small, 0, 0, 0, 0);
+    c := mir::emit_bounds_check(&mut f, &tt, body, mask, large, 3, 3);
+    d := mir::emit_zero_check(&mut f, &tt, body, one, 4, 4);
+    e := mir::emit_bounds_check(&mut f, &tt, body, x, small, 5, 5);
+    mir::term_br(&mut f, body, latch, 0);
+    next := mir::emit(&mut f, latch, mir::OP_ADD, u, x, one, 0, 0, 0, 0);
+    mir::term_br(&mut f, latch, head, 0);
+    f.insts[x - 1].phi_blocks = []u64[start, latch];
+    f.insts[x - 1].args = []u64[zero, next];
+    mir::term_ret(&mut f, end, 0, 0);
+    expect(mir::verify_promoted(&mut f, &tt).len() == 0, "valid loop");
+    expect(accepts(&f, &tt, b, 5, a), "same iteration");
+    expect(accepts(&f, &tt, c, 4, 0), "per-iteration mask");
+    expect(accepts(&f, &tt, d, 1, 0), "invariant literal");
+    expect(accepts(&f, &tt, e, 2, a), "same iteration repeat");
+    expect(!accepts(&f, &tt, a, 2, e), "previous iteration cannot witness next");
+    expect(!accepts(&f, &tt, a, 4, 0), "first arm is not a range");
+    // Do not repair the cached CFG or dominance tree after mutations.
+    mir::term_br(&mut f, latch, end, 0);
+    expect(!accepts(&f, &tt, b, 5, a), "lost backedge");
+    mir::term_br(&mut f, latch, head, 0);
+    f.insts[x - 1].phi_blocks[1] = start;
+    expect(!accepts(&f, &tt, b, 5, a), "duplicate incoming");
+    f.insts[x - 1].phi_blocks[1] = latch;
+    f.insts[x - 1].args[1] = 0;
+    expect(!accepts(&f, &tt, c, 4, 0), "missing backedge input");
+    f.insts[x - 1].args[1] = cmp;
+    expect(!accepts(&f, &tt, b, 5, a), "mistyped arm");
+    f.insts[x - 1].args[1] = next;
+    f.insts[x - 1].args[0] = next;
+    expect(!accepts(&f, &tt, b, 5, a), "incoming does not dominate predecessor");
+    f.insts[x - 1].args[0] = zero;
+    first := mir::emit(&mut f, start, mir::OP_ICMP, tt.t_bool, n, one, 0, mir::CC_NE, 0, 0);
+    mir::term_condbr(&mut f, start, first, head, body, 0, 0);
+    expect(!accepts(&f, &tt, b, 5, a), "bypass definition");
+    mir::term_br(&mut f, start, end, 0);
+    expect(!accepts(&f, &tt, d, 1, 0), "unreachable cycle");
+    mir::term_br(&mut f, start, head, 0);
+    expect(accepts(&f, &tt, b, 5, a), "restored loop");
+}
+
 pub fn main() -> u64 {
     mut m := mir::new_module("proof", mir::TARGET_LINUX_X64);
     v := m.types.t_void;
@@ -457,6 +516,8 @@ pub fn main() -> u64 {
     relaxed := mir::add_func(&mut m, "weaker", v, &[]u64[ptr], &[][]u8(), false);
     weaker(&mut m.funcs[relaxed], &m.types);
     u := m.types.t_u64;
+    loop_id := mir::add_func(&mut m, "loop", v, &[]u64[u], &[][]u8(), false);
+    cyclic(&mut m.funcs[loop_id], &m.types);
     c := mir::add_func(&mut m, "branch", v, &[]u64[u, u], &[][]u8(), false);
     branches(&mut m.funcs[c], &m.types);
     d := mir::add_func(&mut m, "promoted", v, &[]u64(), &[][]u8(), false);

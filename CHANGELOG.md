@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR proof checker:** validate block-local claims on each visit in cyclic functions, checking raw predecessor edges and PHI inputs without reusing loop facts.
 - **MIR shadow checker:** verify weaker literal bounds and unsigned arithmetic requirements against a preceding guard on the same SSA value.
 - **MIR audit:** `bun tools/audit-mir-guards.mjs OUTPUT.mir` reconciles typed guards, shadow checks and complete source matches without counting repeated evidence.
 - **MIR source ledger:** match final expressions and shared fixed-word-array reads to complete SSA load sequences, including the source length, base and index.

@@ -811,3 +811,34 @@ is not an estimate of eliminated checks.
 Compiler `fedc649755f88957fd0371b718fbb8d73802e1b2100641c23550e5ca102be912`.
 Mothership / Borg / Abundance scratch builds: 40.7 / 55.9 / 256.1 s;
 `check`: 0.6 / 9.7 / 5.6 s, no app test credit.
+
+## Per-visit proofs in cyclic functions
+
+A successful earlier check on the **same visit** to a basic block can
+justify another check even in a function with loops. Rules 1, 2, 4 and
+5 are local in that sense. No assumption survives a backedge. Rule 3
+(branch facts) still needs an acyclic graph. This is not induction.
+
+The checker walks raw terminator targets. It tests reachability and
+rejects definitions whose block can be bypassed, without trusting stored
+predecessors, dominators or reachability. An observed PHI is an opaque
+value, not its first input. Require at most 16 arms, one per actual
+predecessor including backedges, with live, typed incoming definitions
+available on those edges. Refusing a proposal never removes the guard.
+
+`bun tests/mir/loop-guards.mjs "$G"`: four paths, one accepted out of
+six, six corrupted reports refused, three linked traps per path. The
+proof-checker dev/release tests include stale caches, a missing edge,
+a duplicated PHI arm and a missing input. `efe5442fe` failed the two
+new t16 cells (75/77). Now 77/77 and strict 2,291/2,291 overall; 57/57,
+6/6, 107/107, 89/89 forged and 2/2 positive controls.
+
+[Replays](#shadow-replay): the only differences were rejected proposals
+now accepted. Borg: 29 (1, 1, 12, 15 by rules 1, 2, 4, 5), now 65
+accepted and 9 rejected out of 2,730 guards. Mothership: 288 (24, 4,
+24, 236), now 407 accepted and 16 rejected out of 21,346 guards.
+Abundance main unit unchanged (0, 1 out of 600). Combined assembly,
+MIR, both backend dumps, source and typed reports stayed byte-identical.
+Compiler `9ad5d189c0ddd67d007903991bcf089f150bbbac67a99b3d9f5a9d0b5554ea50`.
+Mothership / Borg / Abundance scratch builds: 40.3 / 64.5 / 316.8 s;
+`check`: 0.8 / 11.8 / 6.5 s. These aren't own-test results.

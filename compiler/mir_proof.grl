@@ -26,8 +26,40 @@ fn target(b: &mir::MirBlock, i: u64) -> u64 {
     return b.switch_bbs[i - 1];
 }
 
+// Only used after inspect has checked every terminator and the edge budget.
+fn successors(b: &mir::MirBlock) -> u64 {
+    if b.term_op == mir::TERM_BR { return 1; }
+    if b.term_op == mir::TERM_CONDBR { return 2; }
+    if b.term_op == mir::TERM_SWITCH { return b.switch_bbs.len() + 1; }
+    return 0;
+}
+
+// Refuse a premise if its definition can be bypassed on the way to its
+// use. With omit == n this tests ordinary reachability. No idom cache.
+fn reaches(f: &mir::MirFunc, dst: u64, omit: u64) -> bool {
+    if omit == 0 { return false; }
+    mut seen := []u64[0; f.blocks.len()];
+    seen[0] = 1;
+    mut todo := []u64[0];
+    mut k := 0;
+    while k < todo.len() {
+        bb := todo[k];
+        if bb == dst { return true; }
+        k += 1;
+        b := &f.blocks[bb];
+        for j in successors(b) {
+            to := target(b, j);
+            if (to != omit) && (seen[to] == 0) {
+                seen[to] = 1;
+                todo.push(to);
+            }
+        }
+    }
+    return false;
+}
+
 // Count *edges*, not distinct predecessors, including from unreachable blocks.
-// A non-recursive topological walk rejects cycles and establishes reachability.
+// Only conditional-edge proofs still require an acyclic graph.
 // Positions use the block list, not SSA allocation order (mem2reg prepends IDs).
 fn inspect(f: &mir::MirFunc, dst: u64, guard: u64, pos: &mut []u64) -> bool {
     n := f.blocks.len();
@@ -71,7 +103,9 @@ fn inspect(f: &mir::MirFunc, dst: u64, guard: u64, pos: &mut []u64) -> bool {
             }
         }
     }
-    if (guard != 0) && (degree[dst] != 1) { return false; }
+    // A block-local proof holds anew on every execution of its block.
+    if guard == 0 { return reaches(&f, dst, n); }
+    if degree[dst] != 1 { return false; }
     mut ready := []u64();
     mut reached := []u64[0; n];
     reached[0] = 1;
@@ -92,12 +126,43 @@ fn inspect(f: &mir::MirFunc, dst: u64, guard: u64, pos: &mut []u64) -> bool {
     return (next == n) && (reached[dst] != 0);
 }
 
+// An opaque PHI can change each iteration. Do not infer a range from its
+// initial arm. Require one typed input per actual predecessor, including
+// backedges. Bound the number of dominance walks even for a forged PHI.
+fn incoming(f: &mir::MirFunc, pos: &[u64], x: &mir::MirInst) -> bool {
+    n := x.args.len();
+    if (n == 0) || (n > 16) || (x.phi_blocks.len() != n) { return false; }
+    mut pred := []u64[0; f.blocks.len()];
+    mut count := 0;
+    for bb in f.blocks.len() {
+        b := &f.blocks[bb];
+        for j in successors(b) {
+            if target(b, j) == x.block { pred[bb] = 1; count += 1; break; }
+        }
+    }
+    if count != n { return false; }
+    for j in n {
+        p := x.phi_blocks[j];
+        v := x.args[j];
+        if (p >= pred.len()) || (pred[p] == 0) || (v == 0) || (v >= pos.len()) || (pos[v] == 0) { return false; }
+        pred[p] = 0;
+        d := &f.insts[v - 1];
+        if d.dead || (d.ty != x.ty) || (d.op == mir::OP_CONST_UNDEF) || (d.op == mir::OP_NOP)
+            || ((d.block != p) && reaches(&f, p, d.block)) { return false; }
+    }
+    return true;
+}
+
 fn live(f: &mir::MirFunc, pos: &[u64], v: u64, use_id: u64) -> bool {
     if (v == 0) || (v >= pos.len()) || (pos[v] == 0) { return false; }
     x := &f.insts[v - 1];
     if x.dead || (x.flags != 0)
         || (x.op == mir::OP_CONST_UNDEF) || (x.op == mir::OP_NOP) { return false; }
-    if (x.block == f.insts[use_id - 1].block) && (pos[v] >= pos[use_id]) { return false; }
+    bb := f.insts[use_id - 1].block;
+    if x.block == bb {
+        if pos[v] >= pos[use_id] { return false; }
+    } else if reaches(&f, bb, x.block) { return false; }
+    if x.op == mir::OP_PHI { return incoming(&f, pos, x); }
     if (x.op == mir::OP_PARAM) || (x.op == mir::OP_CONST_INT) {
         if (x.a != 0) || (x.b != 0) || (x.c != 0) || (x.args.len() != 0) || (x.phi_blocks.len() != 0) { return false; }
         return (x.op == mir::OP_CONST_INT) || ((x.imm < f.param_tys.len()) && (f.param_tys[x.imm] == x.ty));
