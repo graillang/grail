@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Foundations review:** Added [reproducible storage, ownership, contract and runtime probes](docs/design/foundations-review/README.md) with two sets of paired timings. No compiler or language behavior changed.
 - **Language design:** Archived the [foundations brainstorm](docs/design/foundations-brainstorm.md) on runtime performance, compile speed, safety and expressivity. This is a discussion record, not a change to Grail.
 - **Wave C — Compile speed (`compiler/native.grl`, `compiler/ownership.grl`, `compiler/optimize.grl`, `compiler/machine.grl`, `compiler/cli.grl`, `tools/rivals/measure.c`, `bench/results/compile-perf.json`):**
   - **20-unit `syn4000` release cold check:** cut from `13.6 G` to **`7.062 G`** instructions (`1.93×` faster, beating the `<= 9.0 G` Wave C gate and `<= 8.0 G` stretch goal); apples-to-apples single-file dev `syn4000` (104,006 lines) cut from `36.237 G` (`5.24 s`, ratio `4.65×`) to **`13.898 G`** (`2.16 s`, ratio `3.93×`, `2.61×` fewer instructions); single-file release `syn4000` **`5.509 G`** instructions.
