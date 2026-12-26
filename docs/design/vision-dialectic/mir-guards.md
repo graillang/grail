@@ -327,3 +327,14 @@ to 7/7 and 2/2 on each backend. Misplaced, packed, over-aligned or three
 outputs, unsupported unsigned returns and three byte views still fall
 back. Retain the five source checks for loans and effects; expanding a
 pointer ABI does not grant another mutable borrow.
+
+## Channel holder reads
+
+`bun tests/mir/chan-slot-read.mjs "$G"` exercises the standard library's
+private holder protocol. Load one eight-byte aligned word even for the
+narrow scalar and boxed record. For a boxed frame, copy its contents and
+free the same address once. Preserve the private method diagnostic and
+guard the alignment. Both channel specializations of `recv_with` and
+`Drop` must lower. Test the narrow negative value, an empty receive, and
+exact output `drop 1`, `done`, `drop 2` (received and queued records).
+Native-only drop helpers are still reported, including in strict mode.

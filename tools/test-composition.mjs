@@ -49,6 +49,7 @@ function cell(table, name, source, spec) {
     warmDigest: spec.warmDigest ?? null,
     cShim: spec.cShim ?? null,
     checkSites: spec.checkSites ?? false,
+    checkChannel: spec.checkChannel ?? false,
     mirBodies: spec.mirBodies ?? null,
     runArgs: spec.runArgs ?? [],
     trapArgs: spec.trapArgs ?? [],
@@ -889,6 +890,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['ffi_records', 'mir/ffi-args/records', ['two', 'field', 'update', 'paired', 'unsigned', 'spill', 'main'], ''],
       ['ffi_args', 'mir/ffi-args/args', ['open', 'write', 'call7', 'nonnull', 'signed_value', 'main'], ''],
       ['drop_live', 'mir/drop-live', ['padded', 'extra', 'main'], 'tail 17 251\nfull 29\ntail 31 251'],
+      ['chan_slots', 'mir/chan-slot-read', [], 'drop 1\ndone\ndrop 2'],
       ['unit', 'mir/unit-call', ['tick', 'work', 'main'], ''],
       ['sites', 'mir/check-sites', ['unsigned', 'signed', 'updates', 'main'], ''],
       ['float_mask', 'simd/mir_f64_mask', ['pair', 'quad', 'main'],
@@ -904,6 +906,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
         runArgs,
         checkSites: name === 'sites',
+        checkChannel: name === 'chan_slots',
         cShim: name.startsWith('ffi_') ? join(root, 'tests', path, '..', 'shim.c') : null,
         trapArgs: name === 'arithmetic' ? [['x', 'arithmetic overflow'], ['xxxx', 'division by zero']]
           : name === 'atom_checked' ? [['x', 'count underflow'], ['xx', 'count overflow']]
@@ -1007,6 +1010,14 @@ async function runCellBody(compiler, workRoot, c, dir) {
     }
     if (/^  local \$\d+ .*: void$/m.test(dump)) {
       return { ...c, status: 'FAIL_COMPILE', detail: 'void is a return type, not a local storage type' };
+    }
+    if (c.checkChannel) {
+      const definitions = dump.split('\n').filter(line => line.startsWith('fn @'));
+      for (const kind of ['_recv_with$', '.impl$chan$Drop$']) {
+        if (definitions.filter(line => line.includes(kind)).length !== 2) {
+          return { ...c, status: 'FAIL_COMPILE', detail: `missing narrow and owned channel bodies for ${kind}` };
+        }
+      }
     }
     if (c.checkSites) {
       try { checkSites(c.source, srcPath, dump); } catch (e) {

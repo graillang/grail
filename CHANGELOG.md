@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Channel reads:** lower a one-word holder load for both narrow and boxed payloads. Require both `recv_with` and `Drop` specializations in the linked composition matrix (2,244 cells).
 - **Differential testing:** isolate paired and control sources and keep both reproducers even on matching index and failure class. Share successful dependency checks within a fresh negative-only cache. No changes to existing gate receipts.
 - **Wave 1 entry:** record a single compiler above 95% MIR coverage on all three app targets, including unmatched checks in the denominator. Add linked drop flags and C outputs to the composition matrix (2,242 cells).
 - **C outputs:** pass one or two trailing native-aligned C output records and unsigned 32-bit inputs through the fixed SysV bridge. Test high bits in registers and on the stack, reserved bytes and distinct output addresses.
