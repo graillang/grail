@@ -143,6 +143,31 @@ different source slots. The standalone audit checks both the real affine
 lowering against the linear contract and a mutation that uses the old
 address on just one arm of the join. Neither is accepted.
 
+## Reborrow reads
+
+With `v: &mut u64`, `x := &v; _ := v.* + x.*;` reads the parent through
+one operand and the shared child through the other. Replace `&v` by
+`&mut v` and the parent is suspended through the last statement that
+uses `x`. The source checker rejects the parent read. A parent read in
+the **next** statement can be legal.
+
+[The reborrow audit](../../tools/audit-mir-reborrows.mjs) independently
+replays those source reads in straight-line, single-child functions.
+For the surviving additions it checks the actual cast, load, operand
+order, checked operation and return address. It reports separately:
+
+* `erased`: a discarded read without an addition can disappear entirely.
+  The two original child modes have identical MIR for `_ := x.*;`.
+* `merged`: a load through an exclusive child can use the same address
+  register as its parent. The source distinguishes them; the MIR does not.
+
+`bun test tools/audit-mir-reborrows.test.mjs`: 25 assertions. The
+[linked fixture](../../tests/mir/reborrow-reads.grl) on each MIR path has
+six loads and three additions. Two other reads are erased and two of the
+six loads have merged origins. Replacing the surviving shared child cast
+by its parent fails the standalone audit. **Neither missing evidence nor
+an accepted source trace certifies a loan in the optimized program.**
+
 ## Why B2.3 remains open
 
 The four source distinctions in the original audit still erase to identical

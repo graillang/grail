@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR ownership:** audit surviving reborrow loads against a scalar source trace. Count eliminated reads and merged origins separately rather than certifying them.
 - **Phase 9:** record the `489cb62ea` scratch replay and fresh Gate 4 run. Neither earlier compiler counts nor diagnostic app edits count toward a pass.
 - **Diagnostics:** the `String` hint now suggests `&str` for a borrowed text view instead of the invalid bare `str`. Check that both suggested replacements compile.
 - **MIR ownership:** follow one-word record moves through local storage and joins, checking linear obligations on every return in a bounded offline audit.

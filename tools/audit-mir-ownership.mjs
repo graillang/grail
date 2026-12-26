@@ -52,6 +52,7 @@
 // then passes only slot, has-value and loc 0 to mir_bridge::emit_ret_slot.
 
 import assert from "node:assert/strict";
+import { auditReborrows } from "./audit-mir-reborrows.mjs";
 import { checkLinear } from "./audit-mir-linear.mjs";
 import { checkTransfers } from "./audit-mir-transfers.mjs";
 import { checkOrigins } from "./audit-mir-origins.mjs";
@@ -191,6 +192,13 @@ function collision(p) {
     assert.match(body, p.op, where);
     assert(left.mir === right.mir && left.direct === right.direct, `${where}: lowering now differs; re-audit`);
     assert(left.mir !== control.mir, `${where}: failed to observe body change`);
+    if (p.id === "reborrow") {
+      for (const [file, dump] of [[a, left], [b, right]]) {
+        assert.deepEqual(auditReborrows(read(file), dump.mir), { loads: 0, checks: 0, erased: 1, merged: 0 });
+      }
+      assert.deepEqual(auditReborrows(read(valid), control.mir), { loads: 2, checks: 1, erased: 0, merged: 0 });
+      assert.throws(() => auditReborrows(read(invalid), control.mir), /loan.*parent suspended/);
+    }
     if (p.id === "obligation") {
       checkLinear(read(a), left.mir);
       checkLinear(read(b), right.mir);
@@ -297,6 +305,17 @@ fn as_shape(s: &Square) -> &dyn Shape { return s; }`);
   }
   console.log("Comparing mir-native and mir-llvm; identical findings required:");
   for (const p of pairs) collision(p);
+  const loans = join(root, "tests/mir/reborrow-reads.grl");
+  const loanSource = read(loans);
+  for (const backend of backends) {
+    const { mir, native } = compile("loans", backend, loans);
+    assert.deepEqual(native, []);
+    assert.deepEqual(auditReborrows(loanSource, mir), { loads: 6, checks: 3, erased: 2, merged: 2 });
+    const wrong = mir.replace("*u64 = op52 %10", "*u64 = op52 %1");
+    assert.notEqual(wrong, mir);
+    assert.throws(() => auditReborrows(loanSource, wrong), /shared.*unexpected/);
+  }
+  console.log("REBORROW u64: 6 loads, 3 checks, 2 erased reads, 2 merged origins; parent substitution rejected");
   const records = join(root, "tests/mir/linear-obligations.grl");
   for (const backend of backends) {
     const { mir, native } = compile("records", backend, records);

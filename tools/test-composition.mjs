@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { checkHoles, output as holeOutput } from '../tests/mir/hole-sites.mjs';
 import { checkFixed, checkLocals, traps as fixedTraps } from '../tests/mir/fixed-bounds.mjs';
+import { auditMainReborrows } from './audit-mir-reborrows.mjs';
 import { checkMainLinear } from './audit-mir-linear.mjs';
 import { checkMainTransfers } from './audit-mir-transfers.mjs';
 import { checkMainOrigins } from './audit-mir-origins.mjs';
@@ -65,6 +66,7 @@ function cell(table, name, source, spec) {
     flags: spec.flags ?? [],
     warmDigest: spec.warmDigest ?? null,
     cShim: spec.cShim ?? null,
+    checkReborrows: spec.checkReborrows ?? false,
     checkLinear: spec.checkLinear ?? false,
     checkTransfers: spec.checkTransfers ?? false,
     checkOrigins: spec.checkOrigins ?? false,
@@ -1001,6 +1003,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['decisions', 'mir/word-decisions', ['branch', 'apply', 'checked', 'main'], ''],
       ['shared', 'mir/shared-ledger', ['read4', 'plus', 'at', 'tail', 'main'], ''],
       ['ledger', 'mir/ledger', ['pair', 'repeat', 'plain', 'mult', 'folded', 'main'], ''],
+      ['reborrows', 'mir/reborrow-reads', ['shared', 'exclusive', 'ended', 'dead', 'main'], ''],
       ['linear', 'mir/linear-obligations', ['direct', 'chain', 'both', 'join', 'main'], ''],
       ['transfers', 'mir/ticket-transfers', ['pass', 'choose', 'join', 'cycle', 'main'], ''],
       ['origins', 'mir/borrow-origins', ['pick', 'same', 'choose', 'again', 'select', 'main'], ''],
@@ -1022,6 +1025,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       add('t16_lowering_x_backends', `${name}_${backend}`, readFileSync(join(root, 'tests', path + '.grl'), 'utf8'), {
         flags: [`--backend=${backend}`, '--no-cache', '--dump-mir'], mirBodies, stdout,
         runArgs,
+        checkReborrows: name === 'reborrows',
         checkLinear: name === 'linear',
         checkTransfers: name === 'transfers',
         checkOrigins: name === 'origins',
@@ -1199,6 +1203,14 @@ async function runCellBody(compiler, workRoot, c, dir) {
     }
     if (/^  local \$\d+ .*: void$/m.test(dump)) {
       return { ...c, status: 'FAIL_COMPILE', detail: 'void is a return type, not a local storage type' };
+    }
+    if (c.checkReborrows) {
+      try {
+        const stats = auditMainReborrows(c.source, dump);
+        if (stats.loads !== 6 || stats.checks !== 3 || stats.erased !== 2 || stats.merged !== 2) throw Error('missing reborrow coverage');
+      } catch (e) {
+        return { ...c, status: 'FAIL_COMPILE', detail: e.message.slice(0, 220) };
+      }
     }
     if (c.checkLinear) {
       try {
