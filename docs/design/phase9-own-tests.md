@@ -46,3 +46,7 @@ On `a8eee2844-p3`, `bun tools/canary-tests.mjs abundance --sample` built and exe
 The selection comprises 31 unmodified test inputs and 71 application sources from their `use` closures. SHA-256 of concatenated records sorted by relative path, each `<lowercase file SHA-256>  <tests/... or src/...>\n` with two spaces and LF, is `e973689536f5715ee185a6bc80543444a6f75573f70d3bce1b23c9095dfff035`. List exact filenames with `bun tools/canary-tests.mjs abundance --list`.
 
 A separate `taskset -c 24-31` check of `controls.grl` on Mothership `46bb968-p3` with Grail `29a06a561` and the unmodified `d3a1f33` baseline failed on both at line 302, status 134. `dispatch_wave_unified` lets the render thread claim work; only background workers increment `worker_tasks`. This alone does not establish why the observed count is zero. No test expectations were changed.
+
+## Discovery fix
+
+`a61cf5b5f`, binary `71c43cf352b07016efd3194a9bf1a19f1e9c20b4d2f8a4d6d20830295c51c16c`, passed all three scratch builds (Mothership 47.2 s, Borg 5 bins 70.3 s, Abundance 611 inputs 282.5 s) and checks (2.3, 5.1 and 12.1 s). This is not a claim about their own test suites. See [the two unchanged-input cache regressions](gate4-generator.md).

@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Verification:** link the two first-warm regressions and complete three-app build and check evidence to `a61cf5b5f`. The million-program gate has a separate zero-based pin.
 - **First warm build:** reuse verified standard-library discovery edges without recompiling provisional graphs. Both seed 700003 regressions now hit all final units with zero misses. The 17-table composition matrix passes 2,210/2,210.
 - **Wave 1 census:** record 8,985/11,201 checks in lowered functions for Borg, 29,896/32,136 for Mothership and 70,865/79,850 for Abundance on `6a961a6b1`, along with the remaining gaps and scratch build results.
 - **Indexed access:** preserve wide-value checks and slices in proved byte stores, lower scalar map snapshots, and check the actual linked bodies and trap messages in 12 new composition cases.
