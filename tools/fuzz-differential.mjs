@@ -2605,88 +2605,76 @@ function generateInvalid(seed, index) {
 // Runners
 // ---------------------------------------------------------------------------
 
-async function testValidProgram(grail, prog, idx, opts, scratchRoot) {
-  const dir = join(scratchRoot, `v_${idx}`);
+// Batch and single-case replays must exercise the same paths. Only the files and
+// expected case markers differ; an isolated pass cannot pardon a failed batch.
+async function verifyValid(grail, dir, files, opts, indices = null) {
   mkdirSync(dir, { recursive: true });
-  for (const [name, content] of Object.entries(prog.files)) {
-    writeFileSync(join(dir, name), content);
-  }
-  const mainFile = join(dir, 'main.grl');
-  const cacheDir = join(dir, 'cache');
-  const envCold = { GRAIL_CACHE_DIR: cacheDir };
-
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
+  const main = join(dir, 'main.grl');
+  const inputs = indices ? ['--module-root', dir, main] : [main];
+  const problem = (kind, mode, r, prefix = '') => ({
+    kind, mode, detail: `${prefix}rc=${r.code} sig=${r.signal} out=${r.stdout} err=${r.stderr}`.slice(0, 1200),
+  });
+  const compiler = (args, cache, timeout = 120_000) => runCmd(grail, args, {
+    cwd: dir, timeout, env: { GRAIL_CACHE_DIR: join(dir, cache) },
+  });
+  const bad = r => r.code !== 0 || isCrash(r);
   try {
-    // 1. grail check (cold)
-    const chk = await runCmd(grail, ['check', mainFile], { cwd: dir, env: envCold });
-    if (chk.code !== 0 || isCrash(chk)) {
-      return { ok: false, kind: 'valid_check_fail', mode: 'check', family: prog.family, multiMod: prog.multiMod, idx, detail: (chk.stdout + chk.stderr).trim().slice(0, 600), files: prog.files };
-    }
-
-    // 2. Native dev build (cold cache) + run
-    const binDev = join(dir, 'app_dev');
-    const bDev = await runCmd(grail, ['build', mainFile, '-o', binDev], { cwd: dir, env: envCold });
-    if (bDev.code !== 0 || isCrash(bDev)) {
-      return { ok: false, kind: 'valid_build_fail', mode: 'native-dev-cold', family: prog.family, multiMod: prog.multiMod, idx, detail: (bDev.stdout + bDev.stderr).trim().slice(0, 600), files: prog.files };
-    }
-    const rDev = await runCmd(binDev, [], { cwd: dir });
-    if (rDev.code !== 0 || isCrash(rDev)) {
-      return { ok: false, kind: 'valid_run_fail', mode: 'native-dev-cold', family: prog.family, multiMod: prog.multiMod, idx, detail: `rc=${rDev.code} sig=${rDev.signal} out=${rDev.stdout} err=${rDev.stderr}`.slice(0, 600), files: prog.files };
-    }
-    const expectedOut = rDev.stdout;
-
-    // 3. Native dev build (warm cache — second build reusing cacheDir) + run
-    const binWarm = join(dir, 'app_warm');
-    const bWarm = await runCmd(grail, ['build', mainFile, '-o', binWarm], { cwd: dir, env: envCold });
-    if (bWarm.code !== 0 || isCrash(bWarm)) {
-      return { ok: false, kind: 'valid_build_fail', mode: 'native-dev-warm', family: prog.family, multiMod: prog.multiMod, idx, detail: (bWarm.stdout + bWarm.stderr).trim().slice(0, 600), files: prog.files };
-    }
-    const rWarm = await runCmd(binWarm, [], { cwd: dir });
-    if (rWarm.code !== 0 || rWarm.stdout !== expectedOut) {
-      return { ok: false, kind: 'valid_diff', mode: 'native-dev-warm', family: prog.family, multiMod: prog.multiMod, idx, detail: `expected=${JSON.stringify(expectedOut)} got=${JSON.stringify(rWarm.stdout)} rc=${rWarm.code}`, files: prog.files };
-    }
-
-    // 4. Interpreter (`grail run --check`)
-    const rInterp = await runCmd(grail, ['run', '--check', mainFile], { cwd: dir, env: envCold });
-    if (rInterp.code !== 0 || isCrash(rInterp)) {
-      return { ok: false, kind: 'valid_run_fail', mode: 'interp', family: prog.family, multiMod: prog.multiMod, idx, detail: `rc=${rInterp.code} out=${rInterp.stdout} err=${rInterp.stderr}`.slice(0, 600), files: prog.files };
-    }
-    if (rInterp.stdout !== expectedOut) {
-      return { ok: false, kind: 'valid_diff', mode: 'interp', family: prog.family, multiMod: prog.multiMod, idx, detail: `expected=${JSON.stringify(expectedOut)} got=${JSON.stringify(rInterp.stdout)}`, files: prog.files };
-    }
-
-    if (opts.modes === 'all') {
-      // 5. LLVM release build (`grail build --release`) + run
-      const binRel = join(dir, 'app_rel');
-      const bRel = await runCmd(grail, ['build', '--release', mainFile, '-o', binRel], { cwd: dir, env: envCold, timeout: 60_000 });
-      if (bRel.code !== 0 || isCrash(bRel)) {
-        return { ok: false, kind: 'valid_build_fail', mode: 'llvm-release', family: prog.family, multiMod: prog.multiMod, idx, detail: (bRel.stdout + bRel.stderr).trim().slice(0, 600), files: prog.files };
-      }
-      const rRel = await runCmd(binRel, [], { cwd: dir });
-      if (rRel.code !== 0 || isCrash(rRel) || rRel.stdout !== expectedOut) {
-        return { ok: false, kind: 'valid_diff', mode: 'llvm-release', family: prog.family, multiMod: prog.multiMod, idx, detail: `expected=${JSON.stringify(expectedOut)} got=${JSON.stringify(rRel.stdout)} rc=${rRel.code} err=${rRel.stderr}`.slice(0, 600), files: prog.files };
-      }
-
-      // 6. For 2-module programs, verify `--interface` export + `.iface` verification + warm-cache check!
-      if (prog.multiMod) {
-        const ifaceDir = join(dir, 'ifaces');
-        mkdirSync(ifaceDir, { recursive: true });
-        const emitIf = await runCmd(grail, ['check', '--interface', ifaceDir, mainFile], { cwd: dir, env: envCold });
-        if (emitIf.code !== 0 || isCrash(emitIf)) {
-          return { ok: false, kind: 'valid_iface_fail', mode: 'iface-emit', family: prog.family, multiMod: prog.multiMod, idx, detail: (emitIf.stdout + emitIf.stderr).trim().slice(0, 600), files: prog.files };
+    const check = await compiler(['check', ...inputs], 'check');
+    if (bad(check)) return problem('valid_check_fail', 'check', check);
+    let expected;
+    function compare(r, mode) {
+      if (bad(r)) return problem('valid_run_fail', mode, r);
+      if (expected === undefined) {
+        if (indices) {
+          const seen = [...r.stdout.matchAll(/^===CASE (\d+)===$/gm)].map(m => Number(m[1]));
+          if (seen.length !== indices.length || seen.some((id, i) => id !== indices[i])) {
+            return problem('valid_missing_cases', mode, r, `expected markers=${indices} got=${seen} `);
+          }
         }
-        const verIf = await runCmd(grail, ['check', '--interface', ifaceDir, '--verify', mainFile], { cwd: dir, env: envCold });
-        if (verIf.code !== 0 || isCrash(verIf)) {
-          return { ok: false, kind: 'valid_iface_fail', mode: 'iface-verify', family: prog.family, multiMod: prog.multiMod, idx, detail: (verIf.stdout + verIf.stderr).trim().slice(0, 600), files: prog.files };
-        }
+        expected = r.stdout;
+      } else if (r.stdout !== expected) {
+        return problem('valid_diff', mode, r, `expected=${JSON.stringify(expected).slice(0, 450)} `);
+      }
+      return null;
+    }
+    async function builds(tier, flags) {
+      for (const temperature of ['cold', 'warm']) {
+        const mode = `${tier}-${temperature}`;
+        // Share the cache, not the output. A no-op warm build must not run a stale executable.
+        const bin = join(dir, mode);
+        const b = await compiler(['build', '--cache', ...flags, ...inputs, '-o', bin], tier, 180_000);
+        if (bad(b)) return problem('valid_build_fail', mode, b);
+        const failure = compare(await runCmd(bin, [], { cwd: dir, timeout: 60_000 }), mode);
+        if (failure) return failure;
+      }
+      return null;
+    }
+    const native = await builds('native-dev', []);
+    if (native) return native;
+    const interp = compare(await compiler(['run', '--check', ...inputs], 'check'), 'interp');
+    if (interp || opts.modes !== 'all') return interp;
+    const release = await builds('llvm-release', ['--release']);
+    if (release) return release;
+    if (indices || files['helper.grl']) {
+      const ifaces = join(dir, 'ifaces');
+      mkdirSync(ifaces);
+      for (const verify of [false, true]) {
+        const check = await compiler(['check', '--interface', ifaces, ...(verify ? ['--verify'] : []), ...inputs], 'interfaces');
+        if (bad(check)) return problem('valid_iface_fail', verify ? 'iface-verify' : 'iface-emit', check);
       }
     }
-
-    return { ok: true, family: prog.family, multiMod: prog.multiMod };
+    return null;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
+async function testValidProgram(grail, prog, idx, opts, scratchRoot) {
+  const failure = await verifyValid(grail, join(scratchRoot, `v_${idx}`), prog.files, opts);
+  const result = { family: prog.family, multiMod: prog.multiMod };
+  return failure ? { ...result, ok: false, ...failure, idx, files: prog.files } : { ...result, ok: true };
+}
 
 function rewriteCaseAsModule(prog, caseId) {
   const modName = `c_${caseId}`;
@@ -2706,90 +2694,29 @@ function rewriteCaseAsModule(prog, caseId) {
 
 async function testValidBatch(grail, indices, opts, scratchRoot, batchId) {
   const progs = indices.map(idx => ({ idx, prog: generateValid(opts.seed, idx) }));
-  const dir = join(scratchRoot, `batch_${batchId}`);
-  mkdirSync(dir, { recursive: true });
+  const files = {};
   const uses = [];
   const calls = [];
   for (const { idx, prog } of progs) {
     const { modName, outFiles } = rewriteCaseAsModule(prog, idx);
-    for (const [fname, content] of Object.entries(outFiles)) {
-      writeFileSync(join(dir, fname), content);
-    }
+    Object.assign(files, outFiles);
     uses.push(`use ${modName};`);
     calls.push(`    println("===CASE ${idx}===");`);
     calls.push(`    ${modName}::run();`);
   }
-  const mainFile = join(dir, 'main.grl');
-  writeFileSync(mainFile, `${uses.join('\n')}\n\nfn main() {\n${calls.join('\n')}\n}\n`);
-  const envCold = { GRAIL_CACHE_DIR: join(dir, 'cache_cold') };
-  const envWarm = { GRAIL_CACHE_DIR: join(dir, 'cache_warm') };
-  const modArgs = ['--module-root', dir];
+  files['main.grl'] = `${uses.join('\n')}\n\nfn main() {\n${calls.join('\n')}\n}\n`;
+  const failure = await verifyValid(grail, join(scratchRoot, `batch_${batchId}`), files, opts, indices);
+  if (!failure) return progs.map(({ prog }) => ({ ok: true, family: prog.family, multiMod: prog.multiMod }));
 
-  let batchOk = true;
-  try {
-    const chk = await runCmd(grail, ['check', ...modArgs, mainFile], { cwd: dir, env: envCold, timeout: 120_000 });
-    if (chk.code !== 0 || isCrash(chk)) batchOk = false;
-
-    let coldOut = null;
-    if (batchOk) {
-      const binCold = join(dir, 'prog_cold');
-      const bCold = await runCmd(grail, ['build', ...modArgs, mainFile, '-o', binCold], { cwd: dir, env: envCold, timeout: 120_000 });
-      if (bCold.code !== 0 || isCrash(bCold)) batchOk = false;
-      else {
-        const rCold = await runCmd(binCold, [], { cwd: dir, timeout: 60_000 });
-        if (rCold.code !== 0 || isCrash(rCold)) batchOk = false;
-        else coldOut = rCold.stdout;
-      }
-    }
-
-    if (batchOk) {
-      const binWarm = join(dir, 'prog_warm');
-      const bWarm = await runCmd(grail, ['build', '--cache', ...modArgs, mainFile, '-o', binWarm], { cwd: dir, env: envWarm, timeout: 120_000 });
-      const bWarm2 = bWarm.code === 0 ? await runCmd(grail, ['build', '--cache', ...modArgs, mainFile, '-o', binWarm], { cwd: dir, env: envWarm, timeout: 120_000 }) : bWarm;
-      if (bWarm2.code !== 0 || isCrash(bWarm2)) batchOk = false;
-      else {
-        const rWarm = await runCmd(binWarm, [], { cwd: dir, timeout: 60_000 });
-        if (rWarm.code !== 0 || isCrash(rWarm) || rWarm.stdout !== coldOut) batchOk = false;
-      }
-    }
-
-    if (batchOk) {
-      const rInterp = await runCmd(grail, ['run', '--check', ...modArgs, mainFile], { cwd: dir, env: envCold, timeout: 120_000 });
-      if (rInterp.code !== 0 || isCrash(rInterp) || rInterp.stdout !== coldOut) batchOk = false;
-    }
-
-    if (batchOk && opts.modes === 'all') {
-      const binRel = join(dir, 'prog_rel');
-      const bRel = await runCmd(grail, ['build', '--release', ...modArgs, mainFile, '-o', binRel], { cwd: dir, env: envCold, timeout: 180_000 });
-      if (bRel.code !== 0 || isCrash(bRel)) batchOk = false;
-      else {
-        const rRel = await runCmd(binRel, [], { cwd: dir, timeout: 60_000 });
-        if (rRel.code !== 0 || isCrash(rRel) || rRel.stdout !== coldOut) batchOk = false;
-      }
-    }
-
-    if (batchOk && opts.modes === 'all') {
-      const ifaceDir = join(dir, 'ifaces');
-      mkdirSync(ifaceDir, { recursive: true });
-      const emitIf = await runCmd(grail, ['check', '--interface', ifaceDir, ...modArgs, mainFile], { cwd: dir, env: envCold, timeout: 120_000 });
-      const verIf = emitIf.code === 0 ? await runCmd(grail, ['check', '--interface', ifaceDir, '--verify', ...modArgs, mainFile], { cwd: dir, env: envCold, timeout: 120_000 }) : emitIf;
-      if (emitIf.code !== 0 || verIf.code !== 0 || isCrash(emitIf) || isCrash(verIf)) batchOk = false;
-    }
-
-    if (batchOk) {
-      return progs.map(({ prog }) => ({ ok: true, family: prog.family, multiMod: prog.multiMod }));
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-
-  // Fallback: bisect/run each case individually to isolate the exact failing program(s)
-  console.error(`[batch ${batchId}] fallback to single-case isolation`);
+  // Keep the entire reproducer (including the driver) exactly once. Isolation
+  // is diagnostic only: a module interaction can disappear in every single case.
+  console.error(`[batch ${batchId}] ${failure.kind} in ${failure.mode}; isolating ${indices.length} cases`);
   const isolated = [];
   for (const { idx, prog } of progs) {
     isolated.push(await testValidProgram(grail, prog, idx, opts, scratchRoot));
   }
-  return isolated;
+  const result = { ok: false, family: 'batch', ...failure, idx: indices[0], indices, files };
+  return { batchFailure: result, isolated };
 }
 
 async function testInvalidProgram(grail, prog, idx, opts, scratchRoot) {
@@ -2874,7 +2801,17 @@ async function main() {
         }
         return res;
       });
-      validRes = chunkRes.flat();
+      validRes = [];
+      for (const chunk of chunkRes) {
+        if (chunk.batchFailure) {
+          failures.push(chunk.batchFailure);
+          failures.push(...chunk.isolated.filter(r => !r.ok));
+          // None of this batch has passed *all* required paths.
+          validRes.push(...chunk.isolated.map(() => ({ ok: false, reported: true })));
+        } else {
+          validRes.push(...chunk);
+        }
+      }
     } else {
       validRes = await runPool(validIndices, opts.jobs, async idx => {
         const prog = generateValid(opts.seed, idx);
@@ -2903,7 +2840,7 @@ async function main() {
     const validPassed = validRes.filter(r => r.ok).length;
     const invalidPassed = invalidRes.filter(r => r.ok).length;
     for (const r of [...validRes, ...invalidRes]) {
-      if (!r.ok) failures.push(r);
+      if (!r.ok && !r.reported) failures.push(r);
     }
 
     if (opts.keepFailures && failures.length > 0) {
@@ -2930,6 +2867,10 @@ async function main() {
     const elapsedSec = ((Date.now() - t0) / 1000).toFixed(2);
     const summary = {
       seed: opts.seed,
+      startIndex: opts.startIndex,
+      batch: opts.batch,
+      requireCode: opts.requireCode,
+      grail,
       hostTarget,
       modes: opts.modes,
       elapsedSec: Number(elapsedSec),
@@ -2950,7 +2891,7 @@ async function main() {
       for (const g of groups.values()) {
         console.log(`    [${g.count}x] ${g.key}`);
       }
-      process.exit(1);
+      process.exitCode = 1;
     }
   } finally {
     rmSync(scratchRoot, { recursive: true, force: true });

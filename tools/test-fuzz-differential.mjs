@@ -1,0 +1,78 @@
+// Synthetic compiler faults must never advance the Phase 9 evidence counter.
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+
+const dir = mkdtempSync(join(tmpdir(), 'grail-fuzz-controls-'));
+const compiler = join(dir, 'compiler');
+const script = join(import.meta.dirname, 'fuzz-differential.mjs');
+try {
+  // Refuse only the batch, drop a marker everywhere, or diverge only on
+  // the second release build. Individual replays otherwise always succeed.
+  writeFileSync(compiler, `#!/bin/sh
+set -eu
+if [ "$1" = check ]; then
+  if [ "$FAULT" = batch ] && [ -f c_12.grl ]; then echo 'synthetic refusal' >&2; exit 1; fi
+  exit 0
+fi
+output() {
+  if [ -f c_12.grl ]; then
+    echo '===CASE 12==='
+    if [ "$FAULT" != missing ]; then echo '===CASE 13==='; fi
+  fi
+  echo ok
+}
+if [ "$1" = run ]; then output; exit 0; fi
+[ "$1" = build ]
+release=0
+while [ "$1" != -o ]; do if [ "$1" = --release ]; then release=1; fi; shift; done
+bin=$2
+mkdir -p "$GRAIL_CACHE_DIR"
+{
+  echo '#!/bin/sh'
+  if [ "$FAULT" = warm ] && [ "$release" = 1 ] && [ -f "$GRAIL_CACHE_DIR/built" ]; then
+    echo 'echo wrong'
+  else
+    echo "echo '$(output)'"
+  fi
+} > "$bin"
+chmod +x "$bin"
+if [ "$release" = 1 ]; then touch "$GRAIL_CACHE_DIR/built"; fi
+`, { mode: 0o755 });
+
+  function run(fault, batch, failure) {
+    const name = `${fault}-${batch}`;
+    const report = join(dir, `${name}.json`);
+    const saved = join(dir, name);
+    const result = spawnSync(process.execPath, [script, '--grail', compiler, '--batch', String(batch),
+      '--seed', '137', '--start-index', '12', '--count', '2', '--invalid', '0', '--modes', 'all',
+      '--json', report, '--keep-failures', saved], { env: { ...process.env, FAULT: fault, TMPDIR: dir }, encoding: 'utf8' });
+    const log = result.stdout + result.stderr;
+    assert.equal(result.status, failure ? 1 : 0, log);
+    const summary = JSON.parse(readFileSync(report, 'utf8'));
+    assert.equal(summary.valid.total, 2);
+    assert.equal(summary.valid.passed, failure ? 0 : 2, log);
+    assert.equal(summary.valid.failed, failure ? 2 : 0, log);
+    assert.equal(summary.startIndex, 12);
+    assert.equal(summary.requireCode, true);
+    assert.equal(summary.batch, batch);
+    if (!failure) return assert.deepEqual(summary.distinctFindings, []);
+    assert.match(JSON.stringify(summary.distinctFindings), failure);
+    if (batch > 1) {
+      const sample = readdirSync(saved).find(f => f.includes('_batch_'));
+      const path = join(saved, sample);
+      assert.deepEqual(JSON.parse(readFileSync(join(path, 'failure.json'), 'utf8')).indices, [12, 13]);
+      assert.match(readFileSync(join(path, 'main.grl'), 'utf8'), /c_13::run/);
+    }
+  }
+  run('none', 2);
+  run('batch', 2, /valid_check_fail/);
+  run('missing', 2, /valid_missing_cases/);
+  run('warm', 2, /llvm-release-warm/);
+  run('warm', 1, /llvm-release-warm/);
+  console.log('generator: clean control, batch-only refusal, missing case, cold/warm LLVM (single and batch) OK');
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}
