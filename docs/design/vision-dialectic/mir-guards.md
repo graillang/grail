@@ -206,3 +206,19 @@ Result: 38/38 and 2,228/2,228 across 17 tables. The same candidate passed
 `bun tools/audit-surface-budget.mjs` (57/57), `bun tools/test-gate3.mjs --strict` (6/6) and `bun tools/test-prover-attacks.mjs` (107/107, 89/89
 forged facts and both positive controls). The separate ownership audit
 still reproduced the erased distinctions. No verifier credit.
+
+## Byte views across the SysV boundary
+
+`bun tests/mir/ffi-slices/check.mjs "$G"` builds an offline C shim. Both
+MIR emitters split a borrowed byte view into its data address and byte
+length, including a split across register six and the stack. The pointer
+is raw. Empty views can have a null address, shared views can overlap,
+and the descriptor storage can be written as integer words. The tests
+read and modify a subview, check the bytes on both sides, exercise two
+shared views and verify eleven argument words in order. Loan, unsafe,
+type and effect diagnostics are checked separately.
+
+The earlier compiler (`1446121ff`, optional second argument) lowered 1/4
+positive functions. Now all four lower and execute. Three view parameters
+and a four-field output remain explicit fallbacks at this step. Both still
+execute against the C shim. No implicit `str` conversion was added.

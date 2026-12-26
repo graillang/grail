@@ -633,6 +633,21 @@ pub fn emit_call(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, callee: &[u8], a
     }
 }
 
+// Only a tag in the call plan: the slice type and its reference attributes never reach C.
+pub fn ffi_view_ty(b: &mut MirBridge, writable: bool) -> u64 {
+    return mir::ty_slice(&mut b.mod_mir.types, b.mod_mir.types.t_u8, writable);
+}
+
+// Keep the tested limit of eight formals except for two byte views and a final one-word
+// record output (checked by emit_resolved_call). At most eleven SysV words after expansion.
+pub fn ffi_arity_ok(b: &MirBridge, tys: &[u64]) -> bool {
+    mut views := 0;
+    for i in tys.len() {
+        if b.mod_mir.types.items[tys[i]].kind == mir::MT_SLICE { views += 1; }
+    }
+    return (views <= 2) && ((tys.len() <= 8) || (views == 2));
+}
+
 // Linux x86-64 fixed INTEGER-class calls only (checked by emit_resolved_call). The saved pair and
 // result are SSA values live across clobbering calls; never reload a worker after a retake.
 pub fn emit_ffi_words(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, symbol: &[u8], slots: &[u64], abi_tys: &[u64], loc_id: u64) {
@@ -647,7 +662,21 @@ pub fn emit_ffi_words(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, symbol: &[u
             mark_unsupported(&mut b, "unsupported SysV C argument slot");
             return;
         }
-        args.push(load_slot(&mut b, slots[i], abi_tys[i], loc_id));
+        if b.mod_mir.types.items[abi_tys[i]].kind == mir::MT_SLICE {
+            // Grail holds the descriptor's address. SysV takes its two words separately, even
+            // across the register/stack boundary. No reference attributes on the raw data pointer:
+            // empty views may be null, and two shared views may overlap.
+            raw := b.mod_mir.types.t_ptr_u8;
+            desc := load_slot(&mut b, slots[i], raw, loc_id);
+            // Descriptors can also be written as integer words. Do not tag this load as pointer-only TBAA.
+            data := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_LOAD, raw, desc, 0, 0, 0, 0, loc_id);
+            eight := mir::emit_const_int(&mut b.mod_mir.funcs[fid], bb, word, 8, loc_id);
+            lenp := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BYTE_PTR, raw, desc, eight, 0, 0, 0, loc_id);
+            args.push(data);
+            args.push(mir::emit_load(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, word, lenp, loc_id));
+        } else {
+            args.push(load_slot(&mut b, slots[i], abi_tys[i], loc_id));
+        }
     }
     // The retake warning uses the actual C symbol, not a Grail alias or a string descriptor.
     // A .L temporary cannot be referenced from another LLVM codegen partition.

@@ -70878,7 +70878,7 @@ fn emit_resolved_call(
         mut words := (c.quiet == 0) && (c.mir_cov == 0) && mir_bridge::in_func(&c.mb)
             && (c.validating == 0) && (c.raw == 0) && (runtime_platform_file(&c) == 0)
             && (ext == 1) && (c.ffi_call_mode == 0) && (c.target == 0) && (c.plat == 0) && (c.pic == 0)
-            && (count <= 8) && (count == args.len()) && (count == argtypes.len()) && valid_c_export_name(ffi_symbol)
+            && (count <= 9) && (count == args.len()) && (count == argtypes.len()) && valid_c_export_name(ffi_symbol)
             && ((ret == 1) || mir_ffi_int(&mut c, ret));
         mut formals := []u64();
         mut abi_tys := []u64();
@@ -70886,19 +70886,19 @@ fn emit_resolved_call(
             ty := c.params[template_first + i];
             formals.push(ty);
             if !words { continue; }
-            // Only a trailing single-u64 C output may extend the six-register slice.
-            out := (i + 1 == count) && mir_ffi_out(&mut c, ty);
-            // The input borrow and the declaration have different region ids. require_type and
-            // the loan pass checked them before the record address was extracted.
-            words = ((argtypes[i] == ty) || (out && (same_type(&mut c, argtypes[i], ty) != 0)))
-                && ((count <= 6) || (i + 1 < count) || out);
             k := ty_kind(&mut c, ty);
-            if out || (k == types::TY_CSTR) || ((k == types::TY_CPTR) && (ty_mode(&mut c, ty) == 0)) {
+            view := (k == types::TY_VIEW) && !is_str(&mut c, ty);
+            out := (i + 1 == count) && mir_ffi_out(&mut c, ty);
+            // require_type and the loan pass already checked the borrows (region ids can differ).
+            words = ((argtypes[i] == ty) || ((out || view) && (same_type(&mut c, argtypes[i], ty) != 0)))
+                && ((count <= 6) || (i + 1 < count) || out);
+            if view { abi_tys.push(mir_bridge::ffi_view_ty(&mut c.mb, c.types[ty].mode != 0)); }
+            else if out || (k == types::TY_CSTR) || ((k == types::TY_CPTR) && (ty_mode(&mut c, ty) == 0)) {
                 abi_tys.push(c.mb.mod_mir.types.t_ptr_u8);
-            } else if mir_ffi_int(&mut c, ty) {
-                abi_tys.push(mir_ty(&mut c, ty));
-            } else { words = false; }
+            } else if mir_ffi_int(&mut c, ty) { abi_tys.push(mir_ty(&mut c, ty)); }
+            else { words = false; }
         }
+        words = words && mir_bridge::ffi_arity_ok(&c.mb, &abi_tys);
         if words { c.mir_cov += 1; }
         result := ffi_emit_call(&mut c, &args, &argtypes, &formals, ret, ffi_symbol, 0, 0);
         if words {
