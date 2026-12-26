@@ -9,7 +9,7 @@ These are dev residuals, not the release/LLVM or prover-removal exit gates.
 |---|---:|---:|---:|---:|---:|---:|
 | Borg daemon (`aa036118-p3`) | 11,201 | 6,872 | 4,260 | 69 | 0 | 61.35% |
 | Mothership native (`46bb968-p3`) | 32,136 | 26,937 | 4,988 | 211 | 0 | 83.82% |
-| Abundance engine (`a8eee2844-p3`) | incomplete | — | — | — | — | unknown |
+| Abundance engine (`a8eee2844-p3`) | 79,850 | 54,865 | 24,489 | 496 | 0 | 68.71% |
 
 Borg needs **3,769** more covered checks at this denominator; Mothership
 needs **3,593**. Function counts (5,483 lowered / 788 skipped and 5,404 / 629,
@@ -25,18 +25,22 @@ the containing function. Borg: 5,072/8,728 (58.11%), 2,449 outside, 24 without
 location. Mothership: 25,477/30,039 (84.81%), 2,071 outside, 26 without location.
 This split is sensitive to inlining, `.iface` paths and inaccurate spans.
 
-**Abundance denominator incomplete.** The compiler resolved 627 units. At the
+**Abundance denominator recovered.** The compiler resolved 627 units. At the
 180 s limit, native `main` had not supplied a usable count. The other 626 units
-alone have 76,663 rows: 48,363 in lowered bodies, 16,841 explicitly skipped,
-396 unmatched and 11,063 with unavailable MIR. This is **not** a percentage
-for the project. `--modules` rejects this input until `main` succeeds. Do
-not add a different build's `main` to it. `--modules --subtotal` preserves
-`failed_native` and returns only known counts, suppressing percentages and
-thresholds. The 15 failed MIR passes were timeouts, not compiler refusals.
-Of 64,121 known app-path rows, 41,235 were in lowered bodies; 12,516 other
-rows were outside `src/` and 26 had no location. To complete this denominator,
-capture `units/main/native.cmd` successfully against the same frozen interfaces,
-then the corresponding MIR pass. No body was inferred from old logs.
+alone provided 76,663 rows. The scorer refused to assign a percentage to
+that subtotal. Run `--modules --subtotal` to preserve the failed native
+unit names and known counts without percentages or thresholds.
+
+The same `main` invocation against the frozen interfaces completed with a
+640 s native / 720 s MIR budget. Replaying only the other 15 timed-out MIR
+commands (240 s each) recovered all 11,063 outstanding checks. All 627
+pairs now have successful, unambiguous records. Of 66,721 app-path checks,
+47,204 were in lowered bodies (70.75%); 19,116 were explicitly skipped and
+401 unmatched. Across all rows the 95% test needs another 20,993 checks at
+this denominator. The 611-item engine list used for this snapshot (one
+relative path per line, LF terminated, including `abundance/` or `lib/`)
+hashes to `41d3547c55bc3a56415c8413a62166d7694d9325ed5810b5f951e89eb119731e`.
+The original failed passes were retained, never added to the successful ones.
 
 These are **historical** skip reasons from the baseline pin. Since this capture,
 `372073554` made both diagnostic and backend paths account for uncovered
@@ -93,7 +97,10 @@ checks, 2,553 in Borg and 2,939 in Mothership have app `src/` locations
 | `leaq` | 385: `f_26_.inherent$rt_daemon$Daemon_team_call` (72) | 234: `f_9_chainfile_get_track_graph_parts` (120) |
 | `call` | 1: `f_13_tool_builtins_wait_fds` | 0 |
 
-On the 626 non-entry Abundance units the first fragments by check count are
+The full 627-unit Abundance baseline has 19,379 checks behind `movq`,
+4,463 behind `warning[`, 550 behind `cmpq $0,rt_state+184(%rip)`, 80
+behind `leaq`, 10 behind `.pushsection .rodata` and seven behind `subq $`.
+For comparison, before timeout recovery the 626-unit subtotal had
 `movq` 12,586 (`f_29_abundance_engine_traced_trees_record_prepare` 213),
 `warning[` 3,648 (`f_23_abundance_factory_world_solve_power` 124),
 `cmpq $0,rt_state+184(%rip)` 539 (`f_15_abundance_abgeo_measure_trunk_radius_m` 229),
@@ -262,7 +269,7 @@ a 300 s ceiling. Module passes used up to three independent workers, 60 s per
 native invocation (the entry module alone was retried with identical argv and
 a 180 s limit after a timeout); the first large MIR timeout was at 60 s, then a 12 s
 per-unit MIR budget to bound the survey. This can exclude otherwise successful
-units under load and is **not** a compiler refusal.
+units under load and is **not** a compiler refusal. The completed baseline table above uses the longer bounded retries, not that subtotal.
 
 This is a compiler-only reconstruction of separate compilation, **not** an
 assertion of exact driver parity. Resolve declared `use` edges and the

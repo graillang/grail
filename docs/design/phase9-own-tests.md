@@ -32,3 +32,7 @@ bun tools/canary-tests.mjs mothership --baseline controls.grl
 ```
 
 Each invocation gets its own `.work/canary-tests/` directory, private cache, plan, exact case records, raw diagnostics and summary. The runner restricts inputs to reviewed names, distinguishes build, execution and infrastructure failures, and refuses links or reused, skipped, partial or mismatched Mothership records. A failing command is expected to return nonzero. No network, daemon or device-dependent runs are inferred from the samples.
+
+## Build-only cross-check
+
+At `56e952302` all scratch builds passed: Mothership, all five Borg binaries, Abundance (611 inputs). The compiler sources through `58b0320e0` passed the same builds and `grail check` for all three apps on the pinned sources. A first Abundance attempt had inadvertently used a newer 612-entry manifest and failed with missing `src/oil_slick.grl`. Replaying the saved 611-entry manifest with the original scratch inputs passed. This is the regression covered by the input-freezing tests. The checks are not execution of app tests, and these results predate the later enum patch.
