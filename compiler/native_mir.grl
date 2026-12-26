@@ -1122,10 +1122,17 @@ fn emit_x64_func(out: &mut []u8, m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                 continue;
             }
 
-            // SIMD <4 x f32> / <4 x i32> / <2 x i64> native SSE2
+            // SIMD <16 x i8> / <4 x f32> / <4 x i32> / <2 x i64> native SSE2
             if op == mir::OP_SIMD_SPLAT {
                 ety := tt.items[ty].elem;
-                if tt.items[ety].bits == 32 {
+                if (tt.items[ety].bits == 8) && (tt.items[ty].len == 16) {
+                    // Broadcast the low byte within a dword, then across dwords.
+                    push_s(&mut out, "movzbl ");
+                    push_slot(&mut out, val_off[inst.a]);
+                    push_s(&mut out, ", %eax\nimulq $16843009, %rax\nmovd %eax, %xmm0\npshufd $0, %xmm0, %xmm0\nmovdqu %xmm0, ");
+                    push_slot(&mut out, dst);
+                    out.push(10);
+                } else if tt.items[ety].bits == 32 {
                     push_s(&mut out, "movss ");
                     push_slot(&mut out, val_off[inst.a]);
                     push_s(&mut out, ", %xmm0\nshufps $0, %xmm0, %xmm0\nmovdqu %xmm0, ");
@@ -1188,6 +1195,14 @@ fn emit_x64_func(out: &mut []u8, m: &mir::MirModule, fid: u64, f: &mir::MirFunc)
                 else if esz == 2 { push_s(&mut out, "movw %ax, "); push_slot(&mut out, lane_off); out.push(10); }
                 else if esz == 4 { push_s(&mut out, "movl %eax, "); push_slot(&mut out, lane_off); out.push(10); }
                 else { push_store_val(&mut out, "%rax", lane_off); }
+                continue;
+            }
+            if op == mir::OP_SIMD_EQ_U8X16 {
+                push_s(&mut out, "movdqu "); push_slot(&mut out, val_off[inst.a]); push_s(&mut out, ", %xmm0\n");
+                push_s(&mut out, "movdqu "); push_slot(&mut out, val_off[inst.b]); push_s(&mut out, ", %xmm1\n");
+                push_s(&mut out, "pcmpeqb %xmm1, %xmm0\nmovdqu %xmm0, ");
+                push_slot(&mut out, dst);
+                out.push(10);
                 continue;
             }
             if op == mir::OP_SIMD_BITMASK {

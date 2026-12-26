@@ -43,3 +43,12 @@ word uses the ordinary word path; reading a packed word or a narrow scalar
 uses its actual storage width. Interior addresses, copies of embedded arrays
 and snapshots of nested records must not alias each other accidentally.
 Fallback is checked against both strict compilation and the linked dump.
+
+## Byte vectors
+
+`bun tests/simd/mir_u8x16.mjs "$G"` checks splat, guarded load/store,
+equality and bitmask on both paths. Each true byte must be all ones; lane
+zero is bit zero. The test checks every mask and its inverse, thirteen guards
+per emitter and the two hashmap probe bodies on an executable that inserts
+200 entries and prints `200 21900`. The separate negative driver must still
+report four skipped bodies, including 32 lanes and unsigned greater-or-equal.

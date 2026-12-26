@@ -1,0 +1,54 @@
+// Mixed driver: both the chained probe and reusing a group after loading must lower.
+fn matches(ctrl: &[u8], base: u64, h2: u8) -> u64 {
+    return u8x16::load(ctrl, base).eq(u8x16::splat(h2)).bitmask();
+}
+fn probe(ctrl: &[u8], base: u64, tag: u64) -> u64 {
+    h2 := u8x16::splat((tag >> 25).u8());
+    empty := u8x16::splat(0x80u8);
+    group := u8x16::load(ctrl, base);
+    hits := group.eq(h2);
+    return hits.bitmask() | (group.eq(empty).bitmask() << 16);
+}
+fn adjacent(ctrl: &[u8], i: u64) -> u64 {
+    return u8x16::load(ctrl, 0).eq(u8x16::load(ctrl, i)).bitmask();
+}
+fn fixed(ctrl: &[17]u8, base: u64) -> u64 {
+    return u8x16::load(ctrl, base).eq(u8x16::splat(0xffu8)).bitmask();
+}
+fn main(arg: &[u8]) {
+    mut ctrl := []u8[0x81u8; 17];
+    a: [17]u8 = [0xffu8; 17];
+    n := arg.len();
+    if n == 1 { _ := matches(&ctrl[..], 2, 0); }
+    if n == 2 { _ := matches(&ctrl[..15], 0, 0); }
+    if n == 3 { _ := matches(&ctrl[..], 18446744073709551614, 0); }
+    if n == 4 { _ := adjacent(&ctrl[..], 2); }
+    if n == 5 { _ := fixed(&a, 2); }
+    if n == 6 { _ := fixed(&a, 18446744073709551615); }
+    println(f"{fixed(&a, 1)} {matches(&ctrl[..], 1, 0x81)} {matches(&ctrl[..], 1, 1)}");
+    // Unaligned, last valid group. Match one high-bit byte at each lane, next
+    // to bytes differing by one or just the sign bit.
+    for i in 16 {
+        ctrl[i + 1] = 0x80u8;
+        println(f"{matches(&ctrl[..], 1, 0x80)}");
+        ctrl[i + 1] = 0x81u8;
+    }
+    for i in 16 {
+        ctrl[i + 1] = if (i & 1) == 0 { 0x7fu8 } else { 0x80u8 };
+    }
+    ctrl[0] = 0x7fu8;
+    ctrl[16] = 0x7fu8;
+    println(f"{probe(&ctrl[..], 1, 0xfe000000)} {adjacent(&ctrl[..], 1)}");
+    // Every mask and its inverse, varying both the offset and all eight tag bits.
+    mut bytes := []u8[0u8; 31];
+    for mask in 65536 {
+        off := mask & 15;
+        hit := (mask & 255).u8();
+        miss := ((mask & 255) ^ 128).u8();
+        for lane in 16 {
+            bytes[off + lane] = if (mask & (1 << lane)) == 0 { miss } else { hit };
+        }
+        if matches(&bytes[..], off, hit) != mask { panic("mask"); }
+        if matches(&bytes[..], off, miss) != (mask ^ 65535) { panic("inverse"); }
+    }
+}

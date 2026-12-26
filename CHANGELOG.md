@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **MIR byte vectors:** lower guarded u8x16 splat, load, store and equality to a bitmask on native and LLVM. Check all masks, failure paths and both hashmap probe bodies.
 - **MIR record fields:** lower word, narrow and embedded C fields while retaining fallback for unsupported frame alignment and packed inner projections.
 - **Raw-pointer MIR:** lower `.add()` and `.sub()` with source strides and wrapping offsets. Remove an unsound LLVM raw parameter alignment promise so accesses still diagnose misalignment.
 - **MIR integer operations:** use runtime diagnostic codes consistently in checked arithmetic and conversions. Route unary negation to the unary emitter, not a two-input shift. Added four-path trap controls and executable tests of generated assembly and LLVM IR.

@@ -84025,9 +84025,14 @@ fn simd_shape(c: &mut C, ty: u64) -> []u8 {
 fn simd_mask_of(c: &mut C, ty: u64) -> u64 {
     return intern_full(&mut c, 36, int_type(&mut c, simd_bits(&mut c, ty), 1), simd_lanes(&mut c, ty) + 1024, []u64());
 }
-fn simd_mir_f64(c: &mut C, ty: u64) -> bool {
+fn simd_mir(c: &mut C, ty: u64, op: &[u8]) -> bool {
     if (c.quiet != 0) || !mir_bridge::in_func(&c.mb) || (c.target != 0) { return false; }
     lanes := simd_lanes(&mut c, ty);
+    if (lanes == 16) && (simd_bits(&mut c, ty) == 8) {
+        if simd_is_mask(&mut c, ty) { return same(op, "copy") || same(op, "bitmask"); }
+        return (ty_mode(&mut c, simd_elem(&mut c, ty)) == 0)
+            && (same(op, "copy") || same(op, "copya") || same(op, "copyd") || same(op, "splat") || same(op, "eq"));
+    }
     return ((lanes == 2) || (lanes == 4)) && simd_float(&mut c, ty) && (simd_bits(&mut c, ty) == 64);
 }
 // One `simd.OP SHAPE [K]` line over frame vectors: `dst` (a fresh vector of `rty`'s words when `rty`
@@ -84045,7 +84050,7 @@ fn simd_emit(c: &mut C, op: &[u8], shape_ty: u64, rty: u64, a: u64, b: u64, thir
         dst = imm(&mut c, 0);
     }
     zero := imm(&mut c, 0);
-    mirror := simd_mir_f64(&mut c, shape_ty) && !scratch && (third == SIMD_NONE);
+    mirror := simd_mir(&mut c, shape_ty, op) && !scratch && (third == SIMD_NONE);
     c.mir_cov += mirror.u64();
     get(&mut c, dst, "%rdi");
     if a != SIMD_NONE {
@@ -84094,7 +84099,7 @@ fn simd_emit(c: &mut C, op: &[u8], shape_ty: u64, rty: u64, a: u64, b: u64, thir
     }
     c.mir_cov -= mirror.u64();
     if mirror {
-        mir_bridge::emit_simd_f64(&mut c.mb, op, simd_lanes(&mut c, shape_ty), dst, a, b, scalar, k, 0);
+        mir_bridge::emit_simd(&mut c.mb, op, simd_lanes(&mut c, shape_ty), dst, a, b, scalar, k, 0);
     }
     if checked {
         // %rdx is a lane mask, in stage order for a sum. Even unused results must trap.
@@ -84120,7 +84125,7 @@ fn simd_copy_to(c: &mut C, dst: u64, src: u64, ty: u64) {
 // aligned copies copya (source aligned) and copyd (destination aligned).
 fn simd_copy_op(c: &mut C, op: &[u8], dst: u64, src: u64, ty: u64) {
     zero := imm(&mut c, 0);
-    mirror := simd_mir_f64(&mut c, ty);
+    mirror := simd_mir(&mut c, ty, op);
     c.mir_cov += mirror.u64();
     get(&mut c, dst, "%rdi");
     get(&mut c, src, "%rsi");
@@ -84134,7 +84139,7 @@ fn simd_copy_op(c: &mut C, op: &[u8], dst: u64, src: u64, ty: u64) {
     o(&mut c, line);
     c.mir_cov -= mirror.u64();
     if mirror {
-        mir_bridge::emit_simd_f64(&mut c.mb, op, simd_lanes(&mut c, ty), dst, src, SIMD_NONE, SIMD_NONE, 0, 0);
+        mir_bridge::emit_simd(&mut c.mb, op, simd_lanes(&mut c, ty), dst, src, SIMD_NONE, SIMD_NONE, 0, 0);
     }
     return;
 }
@@ -84399,7 +84404,7 @@ fn simd_elements(c: &mut C, ty: u64, write: bool) -> u64 {
     expect(&mut c, ")");
     mut last := 0;
     if !proved {
-        mirror := simd_mir_f64(&mut c, ty);
+        mirror := simd_mir(&mut c, ty, "copy");
         c.mir_cov += mirror.u64();
         get(&mut c, index, "%rax");
         o(&mut c, "addq $");
@@ -84501,7 +84506,7 @@ fn simd_static(c: &mut C, ty: u64, name: &[u8]) -> Val {
             }
             s := simd_scalar_arg(&mut c, elem);
             zero := imm(&mut c, 0);
-            mirror := simd_mir_f64(&mut c, ty);
+            mirror := simd_mir(&mut c, ty, "insert");
             c.mir_cov += mirror.u64();
             get(&mut c, dst, "%rdi");
             get(&mut c, zero, "%rsi");

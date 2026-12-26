@@ -861,6 +861,47 @@ pub fn emit_simd_last_index(b: &mut MirBridge, dst: u64, index: u64, lanes: u64,
     store_slot_val(&mut b, dst, res, ty, loc_id);
 }
 
+// A group may start at any byte of a slice, and a frame need not be 16-byte aligned.
+// Use byte alignment and no vector TBAA on both sides of the transfer: the same
+// storage may also be accessed as bytes. Load before storing, even for assignment.
+fn load_group(b: &mut MirBridge, slot: u64, ty: u64, loc_id: u64) -> u64 {
+    addr := load_slot(&mut b, slot, b.mod_mir.types.t_ptr_u8, loc_id);
+    fid := cur_fid(&b);
+    bb := cur_bb(&b);
+    v := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_LOAD, ty, addr, 0, 0, 0, 0, loc_id);
+    b.mod_mir.funcs[fid].insts[v - 1].align = 1;
+    return v;
+}
+
+fn emit_simd_u8x16(b: &mut MirBridge, op: &[u8], dst: u64, lhs: u64, rhs: u64, scalar: u64, loc_id: u64) {
+    bb := open_bb(&mut b);
+    fid := cur_fid(&b);
+    byte := b.mod_mir.types.t_u8;
+    ty := mir::ty_simd(&mut b.mod_mir.types, byte, 16);
+    mut v := 0;
+    if bytes_eq(op, "splat") {
+        x := load_slot(&mut b, scalar, byte, loc_id);
+        v = mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_SIMD_SPLAT, ty, x, 0, 0, 0, 0, loc_id);
+    } else if bytes_eq(op, "eq") {
+        x := load_group(&mut b, lhs, ty, loc_id);
+        y := load_group(&mut b, rhs, ty, loc_id);
+        v = mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_SIMD_EQ_U8X16, ty, x, y, 0, 0, 0, loc_id);
+    } else if bytes_eq(op, "bitmask") {
+        x := load_group(&mut b, lhs, ty, loc_id);
+        bits := mir::emit_simd_bitmask(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, bb, x, loc_id);
+        store_slot_val(&mut b, dst, bits, b.mod_mir.types.t_u64, loc_id);
+        return;
+    } else if bytes_eq(op, "copy") || bytes_eq(op, "copya") || bytes_eq(op, "copyd") {
+        v = load_group(&mut b, lhs, ty, loc_id);
+    } else {
+        mark_unsupported(&mut b, op);
+        return;
+    }
+    addr := load_slot(&mut b, dst, b.mod_mir.types.t_ptr_u8, loc_id);
+    st := mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_STORE, b.mod_mir.types.t_void, addr, v, 0, 0, 0, loc_id);
+    b.mod_mir.funcs[fid].insts[st - 1].align = 1;
+}
+
 // Frame vectors are addresses, not SIMD SSA values. Native MIR only transfers
 // 16 bytes for MT_SIMD, and the frame may be only word-aligned. Use the same
 // strict, ordered f64 operations for both widths and both backends.
@@ -872,8 +913,12 @@ fn f64_lane_ptr(b: &mut MirBridge, base: u64, lane: u64, loc_id: u64) -> u64 {
     return mir::emit(&mut b.mod_mir.funcs[fid], bb, mir::OP_BYTE_PTR, b.mod_mir.types.t_ptr_u8, base, off, 0, 0, 0, loc_id);
 }
 
-pub fn emit_simd_f64(b: &mut MirBridge, op: &[u8], lanes: u64, dst: u64, lhs: u64, rhs: u64, scalar: u64, lane: u64, loc_id: u64) {
+pub fn emit_simd(b: &mut MirBridge, op: &[u8], lanes: u64, dst: u64, lhs: u64, rhs: u64, scalar: u64, lane: u64, loc_id: u64) {
     if !in_func(&b) { return; }
+    if lanes == 16 {
+        emit_simd_u8x16(&mut b, op, dst, lhs, rhs, scalar, loc_id);
+        return;
+    }
     ty := b.mod_mir.types.t_f64;
     if bytes_eq(op, "lane") {
         emit_byte_offset_load(&mut b, dst, lhs, lane * 8, ty, false, loc_id);
