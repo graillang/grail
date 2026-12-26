@@ -51,20 +51,25 @@ we need the actual lowering, not just a diagnostic dump.
 
 ## Follow-up at `29a06a561`
 
-Both reports were regenerated on the identical frozen app inputs, not inferred
+All three reports were regenerated on the same frozen app inputs, not inferred
 from changes in `--mir-stats`. Borg used the daemon and the materialized
-protocol, not its subsequently changed symlink. Both passes used the same
-compiler binary. The two native denominators remained unchanged.
+protocol, not its subsequently changed symlink. All 627 Abundance units used
+newly generated interfaces. The native and MIR passes used the same binary
+(`d469421a22b26dec4309a81501257ae165f57b3b9b434b607a8cd0931ef75457`).
+The three native denominators remained unchanged.
 
 | Application | Checks | In lowered bodies | Explicit skip | Unmatched | Coverage | Gain | Still needed for 95% |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Borg daemon | 11,201 | 7,613 | 3,552 | 36 | 67.97% | +741 | 3,028 |
 | Mothership native | 32,136 | 28,158 | 3,940 | 38 | 87.62% | +1,221 | 2,372 |
+| Abundance engine | 79,850 | 58,703 | 21,109 | 38 | 73.52% | +3,838 | 17,155 |
 
-The source-path view now has 5,813/8,728 (66.60%) and 26,698/30,039
-(88.88%) respectively. No source-path row is unmatched. In Borg, 2,199
+The source-path view now has 5,813/8,728 (66.60%), 26,698/30,039 (88.88%)
+and 51,036/66,721 (76.49%) respectively. No source-path row is unmatched. In Borg, 2,199
 checks still have a `movq`-first skip and 462 a `leaq`-first skip. In
 Mothership 1,309 have `movq`, 943 `.pushsection .rodata`, and 889 `max`.
+In Abundance `movq` is first for 19,954 checks, the foreign-call marker for
+600 and a native closure body for 454; there are no `warning[`-first skips left.
 The different first fragments after real lowering are **not** evidence that
 the entire corresponding function has been recovered.
 
