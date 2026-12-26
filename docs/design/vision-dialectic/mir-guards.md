@@ -944,3 +944,36 @@ dump or any of the three sidecars on the [replays](#shadow-replay).
 Compiler `19a4c83f62c021ee6dc5712a82fec2b7c8ee03d037e707ea5631046fdbe7ab74`.
 Mothership / Borg / Abundance scratch builds: 25.3 / 53.9 / 198.9 s;
 `check`: 0.4 / 7.6 / 3.2 s, not own tests.
+
+## Converted arithmetic operands
+
+For word `+`, `-` and `*`, match the exact slot, load and optional integer
+conversion on each side before matching the guard. Accept an inferred
+ASCII `u8` in a `char` slot only through the expected truncation. No
+cast on the wrong side, stale load or unguarded addition counts. With
+`5fad51fbc` both new rows reported `gap` instead of guard 17 (81/83).
+
+`bun tests/mir/sized-guards.mjs "$G" --converted` on all four paths:
+three guarded additions, one plain addition still a gap, seven mutations
+rejected, linked success and three overflow traps each. Also rechecked
+ordinary sized and word fixtures and ran the direct `mir_decisions` tests
+in dev and release. Strict t16 83/83; full 2,315/2,315. Surface 57/57,
+Gate 3 6/6, refusals 107/107, forged 89/89 plus 2/2 positive controls.
+
+[Replays](#shadow-replay): assembly, MIR, both backend dumps, source and
+shadow unchanged. Only the guard ID and status changed on 29 additions:
+14 word + 6 byte in Borg, 8 word in Mothership, 1 word in the Abundance
+main unit. Every shadow guard now has a typed match in **these units**.
+
+| Unit | Shadow = typed matches | Other typed gaps | Typed fallback | Guards in matched source bodies |
+|---|---:|---:|---:|---:|
+| Borg | 2,730 | 1,254 | 141 | 0 |
+| Mothership | 21,346 | 4,338 | 310 | 3 |
+| Abundance main only | 600 | 233 | 21 | 0 |
+
+This does not account for every source obligation, identify the reason for
+every gap, or remove any checks. The independent ledger still matches just
+two functions across these units. The ownership audit is still blocked.
+Compiler `f2ca972475689d6dcbf59c7061972638292cca09754230719803d1d5360204a5`.
+Mothership / Borg / Abundance scratch builds: 29.7 / 53.9 / 216.7 s;
+`check`: 0.8 / 11.9 / 5.1 s. Not app test results.
