@@ -26,11 +26,11 @@ fn at(f: &mir::MirFunc, id: u64, op: u64, t: u64, bb: u64) -> bool {
 }
 
 fn local(f: &mir::MirFunc, slots: &[u64], slot: u64, addr: u64, word: u64, bb: u64) -> bool {
-    if (slot >= slots.len()) || (slots[slot] == 0) || (slots[slot] > f.locals.len()) { return false; }
+    if (word == 0) || (slot_type(&f, slots, slot) != word) { return false; }
     ptr := &f.insts[addr - 1];
     lid := slots[slot] - 1;
     return (ptr.op == mir::OP_LOCAL_ADDR) && (ptr.imm == lid) && (ptr.block == bb) && !ptr.dead
-        && (ptr.id == addr) && (f.locals[lid].ty == word)
+        && (ptr.id == addr)
         && at(&f, addr + 1, mir::OP_LOAD, word, bb) && (f.insts[addr].a == addr);
 }
 
@@ -58,29 +58,65 @@ fn stored(f: &mir::MirFunc, bb: u64, k: u64, src: u64, want: u64, w: u64, v: u64
         && at(&f, src + 1, mir::OP_LOAD, w, bb) && (f.insts[src].a == src);
 }
 
+// Extra instructions are determined by the original slots, never by
+// skipping over an unknown instruction in the candidate lowering.
+fn slot_type(f: &mir::MirFunc, slots: &[u64], slot: u64) -> u64 {
+    if (slot >= slots.len()) || (slots[slot] == 0) || (slots[slot] > f.locals.len()) { return 0; }
+    return f.locals[slots[slot] - 1].ty;
+}
+
+fn fixed_arg(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], slot: u64, addr: u64, bb: u64, base: bool) -> u64 {
+    ty := slot_type(&f, slots, slot);
+    if (ty == 0) || (ty >= m.types.items.len()) || !local(&f, slots, slot, addr, ty, bb) { return 0; }
+    a := &f.insts[addr - 1];
+    if !at(&f, addr, mir::OP_LOCAL_ADDR, a.ty, bb) || (a.ty >= m.types.items.len()) { return 0; }
+    p := &m.types.items[a.ty];
+    if (p.kind != mir::MT_PTR) || (p.elem != ty) || (p.ptr_kind != mir::PTR_MUT) || (p.size != 8) { return 0; }
+    w := m.types.t_u64;
+    if ty == w { return addr + 1; }
+    arg := &m.types.items[ty];
+    if base {
+        if (arg.kind != mir::MT_PTR) || (arg.size != 8) { return 0; }
+    } else if ty == m.types.t_i64 {
+        // A wrap_u64() can leave an i64 in the slot. The exact same
+        // 64 bits, interpreted unsigned, reach both guard and address.
+        if (arg.kind != mir::MT_INT) || !arg.signed || (arg.size != 8) || (arg.bits != 64) { return 0; }
+    } else {
+        if (arg.kind != mir::MT_INT) || arg.signed || (arg.size != arg.bits / 8)
+            || ((arg.bits != 8) && (arg.bits != 16) && (arg.bits != 32)) { return 0; }
+    }
+    op := if base { mir::OP_PTR_TO_INT } else if ty == m.types.t_i64 { mir::OP_BITCAST } else { mir::OP_ZEXT };
+    if !at(&f, addr + 2, op, w, bb) { return 0; }
+    cast := &f.insts[addr + 1];
+    if (cast.a != addr + 1) || (cast.b != 0) || (cast.c != 0) || (cast.imm != 0) { return 0; }
+    return addr + 2;
+}
+
 fn fixed_guard(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], d: &Decision, k: u64) -> u64 {
     bb := d.bb;
     w := m.types.t_u64;
     v := m.types.t_void;
-    if !local(&f, slots, d.lhs, k + 6, w, bb) || !local(&f, slots, d.rhs, k + 8, w, bb)
-        || !stored(&f, bb, k, k + 10, d.length, w, v) || !stored(&f, bb, k + 3, k + 12, d.stride, w, v) { return 0; }
+    base := fixed_arg(&m, &f, slots, d.lhs, k + 6, bb, true);
+    if base == 0 { return 0; }
+    index := fixed_arg(&m, &f, slots, d.rhs, base + 1, bb, false);
+    if (index == 0) || !stored(&f, bb, k, index + 1, d.length, w, v)
+        || !stored(&f, bb, k + 3, index + 3, d.stride, w, v) { return 0; }
     n := f.insts[k].imm;
     width := f.insts[k + 3].imm;
-    if (n == width) || (d.stride == 0) { return 0; }
-    for i in 2 {
-        a := f.insts[k + 5 + i * 2].imm;
-        if (a == n) || (a == width) { return 0; }
-    }
-    z := &f.insts[k + 13];
-    if !at(&f, k + 14, mir::OP_BOUNDS_CHECK, v, bb) || !origin(&m, z, &d) || (z.c != 0)
-        || (z.a != k + 9) || (z.b != k + 11) { return 0; }
-    call := &f.insts[k + 14];
+    x := f.insts[k + 5].imm;
+    y := f.insts[base].imm;
+    if (n == width) || (d.stride == 0) || (x == n) || (x == width) || (y == n) || (y == width) { return 0; }
+    guard_id := index + 5;
+    z := &f.insts[guard_id - 1];
+    if !at(&f, guard_id, mir::OP_BOUNDS_CHECK, v, bb) || !origin(&m, z, &d) || (z.c != 0)
+        || (z.a != index) || (z.b != index + 2) { return 0; }
+    call := &f.insts[guard_id];
     target := "rt_aslotu".bytes();
-    if call.dead || (call.id != k + 15) || (call.block != bb) || (call.op != mir::OP_CALL)
+    if call.dead || (call.id != guard_id + 1) || (call.block != bb) || (call.op != mir::OP_CALL)
         || (call.ty != w) || (call.loc_id != z.loc_id) || (call.flags != 0) || (call.sym.len() != target.len())
-        || (call.args.len() != 3) || (call.args[0] != k + 7) || (call.args[1] != z.a) || (call.args[2] != k + 13) { return 0; }
+        || (call.args.len() != 3) || (call.args[0] != base) || (call.args[1] != z.a) || (call.args[2] != index + 4) { return 0; }
     for i in target.len() { if call.sym[i] != target[i] { return 0; } }
-    return k + 14;
+    return guard_id;
 }
 
 // Slot lowering emits exact local_addr/load pairs. In a division, a
@@ -96,7 +132,12 @@ pub fn guard(m: &mir::MirModule, fid: u64, slots: &[u64], d: &Decision) -> u64 {
     ty := &m.types.items[w];
     if ty.signed || (ty.kind != mir::MT_INT) || (ty.size != 8) || (ty.bits != 64) { return 0; }
     div := (d.op == 47) || (d.op == 37);
-    count := if d.op == 91 { 16 } else if div { 8 } else { 5 };
+    mut count := if div { 8 } else { 5 };
+    if d.op == 91 {
+        count = 16;
+        if slot_type(&f, slots, d.lhs) != w { count += 1; }
+        if slot_type(&f, slots, d.rhs) != w { count += 1; }
+    }
     ids := &f.blocks[d.bb].insts;
     if (d.first >= ids.len()) || (ids.len() - d.first < count) { return 0; }
     start := ids[d.first];

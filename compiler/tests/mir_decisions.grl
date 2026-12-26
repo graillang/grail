@@ -29,20 +29,71 @@ fn body(div: bool) -> mir_bridge::MirBridge {
     return b;
 }
 
-fn arrays() {
+fn array_body(pointer: bool, bits: u64, signed: bool) -> mir_bridge::MirBridge {
     mut b := mir_bridge::new_bridge("audit", mir::TARGET_LINUX_X64, true, true, false);
     word := b.mod_mir.types.t_u64;
-    ty := []u64[word, word];
+    base := if pointer { b.mod_mir.types.t_ptr_u8 } else { word };
+    index := if signed { b.mod_mir.types.t_i64 } else if bits == 8 { b.mod_mir.types.t_u8 } else if bits == 16 { b.mod_mir.types.t_u16 }
+        else if bits == 32 { b.mod_mir.types.t_u32 } else { word };
+    ty := []u64[base, index];
     names := [][]u8["base".bytes().to_vec(), "i".bytes().to_vec()];
     mir_bridge::begin_func(&mut b, "index", word, &ty, &names, 0);
-    mir_bridge::bind_param_slot(&mut b, 0, 1, word, "base", 0);
-    mir_bridge::bind_param_slot(&mut b, 1, 2, word, "i", 0);
+    mir_bridge::bind_param_slot(&mut b, 0, 1, base, "base", 0);
+    mir_bridge::bind_param_slot(&mut b, 1, 2, index, "i", 0);
     mir_bridge::fixed(&mut b, "src".bytes().to_vec(), 3, 5, 1, 2, 4, 8);
     mir_bridge::emit_const_int(&mut b, 3, word, 4, 0);
     mir_bridge::emit_const_int(&mut b, 4, word, 8, 0);
     id := mir_bridge::check_site(&mut b, "src", 3, 5);
     mir_bridge::emit_invoke_words(&mut b, 5, "rt_aslot", &[1, 2, 3, 4], id);
     mir_bridge::emit_ret_slot(&mut b, 5, true, 0);
+    return b;
+}
+
+fn arrays() {
+    for bits in []u64[8, 16, 32, 64] {
+        mut p := array_body(true, bits, false);
+        z := evidence(&p);
+        assert(z != 0);
+        // Both conversions must read the exact slot load and nothing else.
+        base := p.mod_mir.funcs[0].insts[z].args[0];
+        assert(p.mod_mir.funcs[0].insts[base - 1].op == mir::OP_PTR_TO_INT);
+        p.mod_mir.funcs[0].insts[base - 1].op = mir::OP_BITCAST;
+        assert(evidence(&p) == 0);
+        p.mod_mir.funcs[0].insts[base - 1].op = mir::OP_PTR_TO_INT;
+        p.mod_mir.funcs[0].insts[base - 1].a -= 1;
+        assert(evidence(&p) == 0);
+        p.mod_mir.funcs[0].insts[base - 1].a += 1;
+        if bits < 64 {
+            i := p.mod_mir.funcs[0].insts[z - 1].a;
+            assert(p.mod_mir.funcs[0].insts[i - 1].op == mir::OP_ZEXT);
+            p.mod_mir.funcs[0].insts[i - 1].op = mir::OP_SEXT;
+            assert(evidence(&p) == 0);
+            p.mod_mir.funcs[0].insts[i - 1].op = mir::OP_ZEXT;
+            p.mod_mir.funcs[0].insts[i - 1].flags = mir::FLAG_NUW;
+            assert(evidence(&p) == 0);
+            p.mod_mir.funcs[0].insts[i - 1].flags = 0;
+            p.mod_mir.funcs[0].insts[i - 1].a = base;
+            assert(evidence(&p) == 0);
+            p.mod_mir.funcs[0].insts[i - 1].a = i - 1;
+        }
+        assert(evidence(&p) == z);
+        p.mod_mir.funcs[0].insts[base - 3].ty = p.mod_mir.types.t_u64;
+        assert(evidence(&p) == 0);
+        other := array_body(false, bits, false);
+        assert(evidence(&other) != 0);
+    }
+    mut signed := array_body(true, 64, true);
+    z := evidence(&signed);
+    assert(z != 0);
+    idx := signed.mod_mir.funcs[0].insts[z - 1].a;
+    assert(signed.mod_mir.funcs[0].insts[idx - 1].op == mir::OP_BITCAST);
+    signed.mod_mir.funcs[0].insts[idx - 1].op = mir::OP_ZEXT;
+    assert(evidence(&signed) == 0);
+    signed.mod_mir.funcs[0].insts[idx - 1].op = mir::OP_BITCAST;
+    assert(evidence(&signed) == z);
+    signed.mod_mir.funcs[0].insts[idx - 1].ty = signed.mod_mir.types.t_u32;
+    assert(evidence(&signed) == 0);
+    mut b := array_body(false, 64, false);
     guard := evidence(&b);
     assert(guard != 0);
     // Substitute the guard's length, change the index after the guard,
@@ -68,7 +119,7 @@ fn arrays() {
     b.stack[0].decisions[0].stride = 8;
     b.mod_mir.funcs[0].insts[guard - 1].imm = 0;
     assert(evidence(&b) == 0);
-    b.mod_mir.funcs[0].insts[guard - 1].imm = id;
+    b.mod_mir.funcs[0].insts[guard - 1].imm = b.mod_mir.funcs[0].insts[guard - 1].loc_id;
     assert(evidence(&b) == guard);
     b.mod_mir.funcs[0].insts[guard - 1].dead = true;
     assert(evidence(&b) == 0);

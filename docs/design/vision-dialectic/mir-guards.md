@@ -686,3 +686,38 @@ MIR assembly, LLVM IR and combined assembly all matched byte for byte.
 Compiler `ccaa49d2dcbe27c205564c6bf7003128256533b747a83bebd1092270d2995fac`.
 Mothership, Borg, Abundance scratch builds: 47.0 / 92.8 / 338.9 s;
 `check`: 0.8 / 15.3 / 7.6 s. Builds and checks are not app test runs.
+
+## Matching fixed-array conversions
+
+The word-only load pattern left false gaps for stack arrays, by-value
+arguments and narrower indexes. Compute the required run of 16–18 raw
+instructions from the original slots. Require an exact mutable local
+address and matching load. The only extra instructions admitted are a
+64-bit pointer-to-word conversion of the base, zero extension of unsigned
+8/16/32-bit indexes, or the same-width bitcast of an `i64` left by
+`wrap_u64()`. Check the input, result, flags and order. Never scan past
+an unknown conversion or accept a sign extension on the index.
+
+The `local` rows in `bun tools/test-composition.mjs --strict --table t16`
+failed on `5e39cea22` (69/71). The intermediate pointer/extension matcher
+also failed both rows on `signed_bits`. Now 71/71, six checked accesses
+and four failing inputs on each backend, including −1 wrapped to the
+maximum word. The dev and release `mir_decisions` tests also substitute
+operands, flags, widths and opcodes. Strict 2,285/2,285 overall; 57/57,
+6/6; 107/107 attacks and 89/89 forged inputs plus 2/2 controls.
+
+[Same three replays](#shadow-replay), compared with `5e39cea22`:
+
+| Fixed-array decisions | Total | Checked before → after | Gap after | Fallback |
+|---|---:|---:|---:|---:|
+| Borg daemon | 333 | 79 → 128 | 192 | 13 |
+| Mothership native | 6,262 | 1,936 → 4,645 | 1,569 | 48 |
+| Abundance main unit only | 8 | 0 → 8 | 0 | 0 |
+
+All explicit shadow bounds guards matched a typed record, one to one.
+This does **not** imply all source subscripts had guards or were proved.
+Only seven bounds claims were proved (Mothership). Combined assembly,
+MIR, both backend dumps, source ledger and shadow were byte-identical.
+Compiler `c419091e9c7909bfa7ee4539ef70b8f23ae2ea6aef6678ba62ee991cdfce3123`.
+Scratch Mothership / Borg / Abundance builds: 46.4 / 84.2 / 296.0 s;
+`check`: 0.7 / 10.2 / 7.2 s, not app test runs.

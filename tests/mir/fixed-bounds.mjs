@@ -54,6 +54,47 @@ export function checkFixed(source, path, dump, typed, shadow) {
   }
 }
 
+// The local array's address and the sized index arrive via distinct
+// conversions. Check the promoted definitions as well as the raw ledger.
+export function checkLocals(source, path, dump, typed, shadow) {
+  const hex = Buffer.from(path).toString('hex');
+  const rows = typed.trimEnd().split('\n').map(l => l.split(' ')).filter(r => r[0] === 'fixed' && r[2] === hex);
+  const guards = shadow.trimEnd().split('\n').map(l => l.split(' ')).filter(r => r[1]?.startsWith('f_4_main_') && r[5] === '104');
+  const names = ['local4', 'sized', 'sized', 'arg4', 'small', 'signed_bits'];
+  assert.equal(rows.length, names.length);
+  assert.equal(guards.length, names.length);
+  for (const [i, name] of names.entries()) {
+    const fn = `f_4_main_${name}`;
+    const row = rows[i], g = guards[i];
+    const line = source.split('\n')[Number(row[3]) - 1];
+    const subscript = name === 'signed_bits' ? '[i.wrap_u64()]' : '[i]';
+    assert.ok(line.startsWith(subscript, Number(row[4]) - 1));
+    assert.equal(row[1], fn);
+    assert.equal(g[1], fn);
+    assert.deepEqual(row.slice(10), [g[2], 'checked']);
+    const body = dump.split(`fn @${fn}(`)[1].split('\n}')[0];
+    const [before, after] = body.split(`bounds.check %${g[8]}, %${g[9]} ; site ${g[3]} loc ${g[4]}\n`);
+    assert.ok(after);
+    const call = /^  %\d+: u64 = call @rt_aslotu\(%(\d+), %(\d+), %\d+\)/.exec(after);
+    assert.equal(call?.[2], g[8]);
+    if (name === 'local4' || name === 'small') {
+      const addr = before.match(new RegExp(`^  %${call[1]}: u64 = op53 %(\\d+)$`, 'm'));
+      assert.ok(addr);
+      assert.ok(before.includes(`%${addr[1]}: &mut u8 = local.addr `));
+    }
+    if (name === 'signed_bits') {
+      const cast = before.match(new RegExp(`^  %${g[8]}: u64 = op52 %(\\d+)$`, 'm'));
+      assert.ok(cast);
+      assert.ok(before.includes(`%${cast[1]}: i64 = param #0\n`));
+    }
+    if (name === 'small') {
+      const ext = before.match(new RegExp(`^  %${g[8]}: u64 = zext %(\\d+)$`, 'm'));
+      assert.ok(ext);
+      assert.ok(before.includes(`%${ext[1]}: u8 = trunc `));
+    }
+  }
+}
+
 if (import.meta.main) {
   const compiler = resolve(process.argv[2]);
   const root = resolve(import.meta.dir, '../..');
