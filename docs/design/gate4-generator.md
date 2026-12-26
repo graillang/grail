@@ -116,3 +116,15 @@ The [runner](../../tools/gate4.md) started from zero with batch 16,
 12 jobs, all modes and paired refusals. Its target is 1,000,000. Only
 validated receipts under `.work/gate4-368396a51/run/logs/` count. This
 records the start of the run, not a pass.
+
+## Edge proof and text hint pin
+
+Linux x86-64 `489cb62ea`, release SHA-256
+`245c88db4514dd057087d81edb60fe96bf576462812c2e77946448f9a9b5bb6e`.
+The release passed its output comparison and corpus slice, and a separate
+32-case smoke resumed at 32/32. The dedicated checkout matched `compiler/`,
+`lib/` and the generator. The [runner](../../tools/gate4.md) started from
+zero with 12 jobs, batch 16, all modes and paired coded refusals. Only
+validated receipts under `.work/gate4-489cb62ea/run/logs/` count toward
+the million. The 10,752 cases on `368396a51` and the smoke run do not.
+This is a new run, not a pass.

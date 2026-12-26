@@ -262,3 +262,24 @@ changes in those diagnostic trees were the two added assignments; there
 was no change to the synth, the compiler, the app checkout, or the frozen
 gate inputs. The result supports an app test setup issue, not changing
 Grail's floating-point semantics. The official sample remains **58/61**.
+
+## Edge proof and text hint replay
+
+`489cb62ea`, native SHA-256
+`6faf77bc79fa763cf9e935537db4e29e92eba448b336e30c5adb0a9bf735be83`.
+Builds and checks on all three scratch copies passed. An initial attempt
+to run `--sample` from a worktree without staged tests failed before
+running any case. For the actual replay, copy the frozen migrated inputs
+from the [predicate replay](#predicate-dump-replay) to a fresh scratch
+location. `diff -qr` on the trees and byte comparison of all three
+`--list` inventories found no differences. Run `--sample` there as above.
+
+| Application | Build | Check | Selected tests passed | Not selected |
+|---|---:|---:|---:|---:|
+| Mothership | 50.8 s | 1.0 s | 22/25 | 223 |
+| Borg (five binaries) | 84.1 s | 18.9 s | 5/5 | 26 |
+| Abundance (611 inputs) | 414.1 s | 10.0 s | 31/31 | 962 |
+
+All 61 cases built. The same three Mothership assertions failed with
+exit 134 and identical locations and callers. Neither diagnostic phase
+reset was applied. **58/61 selected; the gate remains open.**
