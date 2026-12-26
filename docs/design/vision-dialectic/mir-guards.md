@@ -222,3 +222,22 @@ The earlier compiler (`1446121ff`, optional second argument) lowered 1/4
 positive functions. Now all four lower and execute. Three view parameters
 and a four-field output remain explicit fallbacks at this step. Both still
 execute against the C shim. No implicit `str` conversion was added.
+
+## Unit results are not void locals
+
+`tests/mir/unit-call.grl` discards, binds and reassigns the result of a
+state-changing unit function. Both MIR backends must include `tick`, `work`
+and `main`, perform exactly three increments, and return success. With the
+previous bridge the dump had five locals of type `void`. The x86 object
+linked despite the invalid IR; clang rejected `alloca void`. The bridge
+now keeps the void call and synthesizes a zero word for its unit result.
+Local storage is never void. `compiler/tests/mir_core.grl` also forges an
+unused void local and checks verifier rejection.
+
+This was reduced from an ignored `register_player_wallet` result in the
+Abundance engine. With the handle call below, `run_engine` became visible
+in MIR for the first time in this replay. The first LLVM dump could not
+produce an object. After the fix, `cc -c mir.s.mir.s` and
+`clang -c -O0 mir.s.mir.ll` each produced an object defining
+`f_4_main_run_engine` with an external `ab_sl_SDL_Vulkan_DestroySurface`
+reference. That checks object generation, not a graphics run.

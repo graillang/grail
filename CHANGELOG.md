@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Unit storage:** do not load, store or allocate `void` for a unit binding. Keep side effects and reject void locals in the MIR verifier.
 - **SysV byte views:** expand borrowed C inputs and outputs into an address and length in MIR. Check zero-length and overlapping views, stack arguments and sibling bytes.
 - **Compiler validation:** record the 2,228-cell replay, 627-unit engine capture and app executions on `1446121ff`. Mothership crossed 95% MIR coverage. Its task-counter assertion still fails, and the other two apps remain below the coverage threshold.
 - **Composition coverage:** add 18 linked MIR cells for owned drops, masks, source identities, allocations, atomics and C calls. Check the full alignment diagnostic including the low bits of the reported address.

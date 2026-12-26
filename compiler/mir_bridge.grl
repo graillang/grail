@@ -368,9 +368,11 @@ pub fn ensure_slot_named(b: &mut MirBridge, slot_id: u64, ty: u64, name: &[u8], 
         return existing - 1;
     }
     fid := b.stack[top].fid;
-    lid := mir::add_local(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, name, ty, is_mut, loc_id);
+    // LLVM void is not a storage type, even for an unused unit binding.
+    storage := if ty == b.mod_mir.types.t_void { b.mod_mir.types.t_u64 } else { ty };
+    lid := mir::add_local(&mut b.mod_mir.funcs[fid], &b.mod_mir.types, name, storage, is_mut, loc_id);
     b.stack[top].slot_local[slot_id] = lid + 1;
-    b.stack[top].slot_ty[slot_id] = ty;
+    b.stack[top].slot_ty[slot_id] = storage;
     return lid;
 }
 
@@ -569,6 +571,10 @@ pub fn emit_const_int(b: &mut MirBridge, dst_slot: u64, ty: u64, val: u64, loc_i
 
 pub fn emit_copy_slot(b: &mut MirBridge, dst_slot: u64, src_slot: u64, ty: u64, loc_id: u64) {
     if !in_func(&b) { return; }
+    if ty == b.mod_mir.types.t_void {
+        emit_const_int(&mut b, dst_slot, b.mod_mir.types.t_u64, 0, loc_id);
+        return;
+    }
     v := load_slot(&mut b, src_slot, ty, loc_id);
     store_slot_val(&mut b, dst_slot, v, ty, loc_id);
 }
@@ -617,6 +623,16 @@ pub fn emit_icmp(b: &mut MirBridge, dst_slot: u64, cc: u64, op_ty: u64, lhs_slot
     store_slot_val(&mut b, dst_slot, res, t_bool, loc_id);
 }
 
+// A unit call returns void, not an SSA value. Its source result may still be
+// bound, reassigned or passed to another function as the unit ABI word.
+fn store_result(b: &mut MirBridge, slot: u64, result: u64, ty: u64, loc: u64) {
+    if ty == b.mod_mir.types.t_void {
+        emit_const_int(&mut b, slot, b.mod_mir.types.t_u64, 0, loc);
+    } else {
+        store_slot_val(&mut b, slot, result, ty, loc);
+    }
+}
+
 pub fn emit_call(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, callee: &[u8], arg_slots: &[u64], arg_tys: &[u64], flags: u64, loc_id: u64) {
     if !in_func(&b) { return; }
     bb := open_bb(&mut b);
@@ -628,9 +644,7 @@ pub fn emit_call(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, callee: &[u8], a
     }
     fid := cur_fid(&b);
     res := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, ret_ty, callee, &avals, flags, loc_id);
-    if ret_ty != b.mod_mir.types.t_void {
-        store_slot_val(&mut b, dst_slot, res, ret_ty, loc_id);
-    }
+    store_result(&mut b, dst_slot, res, ret_ty, loc_id);
 }
 
 // Only a tag in the call plan: the slice type and its reference attributes never reach C.
@@ -692,7 +706,7 @@ pub fn emit_ffi_words(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, symbol: &[u
     leave.push(pair);
     result := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, ret_ty, symbol, &args, mir::FLAG_C_ABI, loc_id);
     _ := mir::emit_call(&mut b.mod_mir.funcs[fid], bb, word, "rt_mir_ffi_leave", &leave, 0, loc_id);
-    if ret_ty != b.mod_mir.types.t_void { store_slot_val(&mut b, dst_slot, result, ret_ty, loc_id); }
+    store_result(&mut b, dst_slot, result, ret_ty, loc_id);
 }
 
 pub fn emit_call_indirect(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, fn_ptr_slot: u64, arg_slots: &[u64], arg_tys: &[u64], flags: u64, loc_id: u64) {
@@ -708,9 +722,7 @@ pub fn emit_call_indirect(b: &mut MirBridge, dst_slot: u64, ret_ty: u64, fn_ptr_
     fnv := load_slot(&mut b, fn_ptr_slot, t_p8, loc_id);
     fid := cur_fid(&b);
     res := mir::emit_call_indirect(&mut b.mod_mir.funcs[fid], bb, ret_ty, fnv, &avals, flags, loc_id);
-    if ret_ty != b.mod_mir.types.t_void {
-        store_slot_val(&mut b, dst_slot, res, ret_ty, loc_id);
-    }
+    store_result(&mut b, dst_slot, res, ret_ty, loc_id);
 }
 
 pub fn emit_ret_slot(b: &mut MirBridge, val_slot: u64, has_val: bool, loc_id: u64) {
