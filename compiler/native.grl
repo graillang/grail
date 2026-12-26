@@ -85063,16 +85063,15 @@ fn atomic_emit(c: &mut C, op: &[u8], order: u64, width: &[u8]) {
 // %rax holds the newly observed value; recheck it without evaluating either operand again.
 fn atomic_checked(c: &mut C, cell: u64, delta: u64, elem: u64, k: u64, order: u64) -> Val {
     width := atomic_width(&mut c, elem);
-    mut read_order := order;
-    if (order == 2) || (order == 3) {
-        read_order = order - 2;
-    }
+    read_order := if (order == 2) || (order == 3) { order - 2 } else { order };
     opt := make_option_type(&mut c, elem);
     some := success_variant(&mut c, ty_arg(&mut c, opt));
     tag := imm(&mut c, 1 - some);
     retry := label(&mut c);
     fits := label(&mut c);
     done := label(&mut c);
+    mirror := (c.quiet == 0) && mir_bridge::in_func(&c.mb);
+    c.mir_cov += mirror.u64();
     get(&mut c, cell, "%rdi");
     atomic_emit(&mut c, "load", read_order, width);
     mark(&mut c, retry);
@@ -85087,21 +85086,20 @@ fn atomic_checked(c: &mut C, cell: u64, delta: u64, elem: u64, k: u64, order: u6
     get(&mut c, previous, "%rcx");
     o(&mut c, "cmpq %rcx,%rax\n");
     jump(&mut c, "jne", retry);
+    c.mir_cov -= mirror.u64();
+    if mirror {
+        observed := fresh(&mut c);
+        desired := fresh(&mut c);
+        mir_bridge::emit_checked_atomic(&mut c.mb, cell, delta, k, order, read_order, previous, observed, desired, retry, fits, done);
+    }
     bool_store(&mut c, tag, some != 0);
     mark(&mut c, done);
     slot := enum_frame(&mut c, tag, previous, opt, elem);
     own(&mut c, slot, opt);
     return val(slot, opt);
 }
-// load_slot would otherwise create a fresh, uninitialized local for a missing
-// operand. Only snapshot values produced by this function's MIR.
 fn atomic_snapshot(c: &mut C, src: u64, ty: u64) -> u64 {
-    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        top := c.mb.stack.len() - 1;
-        if (src >= c.mb.stack[top].slot_local.len()) || (c.mb.stack[top].slot_local[src] == 0) {
-            mir_bridge::mark_unsupported(&mut c.mb, "missing atomic operand");
-        }
-    }
+    if c.quiet == 0 { mir_bridge::require_atomic_operand(&mut c.mb, src); }
     return mir_word_copy(&mut c, src, ty);
 }
 // An `Atomic<T>` method emits inline `atom.*` ops. The ordering is the name's suffix and only
@@ -85143,10 +85141,9 @@ fn atomic_method(c: &mut C, value: Val, source: u64, name: &[u8]) -> Val {
     if is_fenum && !same(op, "load") && !same(op, "store") && !same(op, "rmw xchg") && !same(op, "cas") && !same(op, "casw") {
         atomic_no_method(&mut c, value.ty, name, "an Atomic<Enum> has load, store, swap, compare_exchange and compare_exchange_weak");
     }
-    // Only the x86-64 word cell maps directly. Checked arithmetic returns an
-    // Option, and weak CAS reports a bool, not the observed word.
+    // Weak CAS reports a bool, not the observed word.
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb)
-        && ((c.target != 0) || (elem != 0) || (arithmetic != 0) || same(op, "casw")) {
+        && ((c.target != 0) || (elem != 0) || same(op, "casw")) {
         mir_bridge::mark_unsupported(&mut c.mb, "unsupported atomic operation or cell");
     }
     observe(&mut c, cell);
@@ -85169,13 +85166,7 @@ fn atomic_method(c: &mut C, value: Val, source: u64, name: &[u8]) -> Val {
         keeper = atomic_snapshot(&mut c, cell, ty);
         borrow_reference(&mut c, keeper, ty, source, target, 0);
     }
-    mut arity := 1;
-    if same(op, "load") {
-        arity = 0;
-    }
-    if same(op, "cas") || same(op, "casw") {
-        arity = 2;
-    }
+    arity := if same(op, "load") { 0 } else if same(op, "cas") || same(op, "casw") { 2 } else { 1 };
     mut args := []u64();
     for i in arity {
         if i != 0 {
@@ -90081,6 +90072,13 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
         }
         return derived_pointer(&mut c, word, slot, pty);
     }
+    // Arc<u64> holds its payload inline in one aligned word.
+    if same(name, "read") || (same(name, "slot_read") && in_std_context(&c) && (base_type(&mut c, pointee) == 0)) {
+        expect(&mut c, ")");
+        v := pointer_read(&mut c, address, pointee);
+        release_temporary(&mut c, word);
+        return v;
+    }
     // A one-word holder is not a pointer to a record's fields: only these explicit
     // slot operations may box a frame value and take it out of its box again.
     if same(name, "slot_read") {
@@ -90120,12 +90118,6 @@ fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
         move_out(&mut c, val(v.t, v.ty));
         release_temporary(&mut c, word);
         return val(imm(&mut c, 0), intern(&mut c, 2, 0));
-    }
-    if same(name, "read") {
-        expect(&mut c, ")");
-        v := pointer_read(&mut c, address, pointee);
-        release_temporary(&mut c, word);
-        return v;
     }
     if same(name, "write") {
         pointer_writable(&mut c, mode);

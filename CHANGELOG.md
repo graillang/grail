@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Checked atomics:** lower checked unsigned word fetches with retry, observed values and failure order intact. Overflow returns `None` without a write.
 - **C handle arguments:** pass an opaque handle as one SysV word without relaxing source checks or accepting handle outputs.
 - **Unit storage:** do not load, store or allocate `void` for a unit binding. Keep side effects and reject void locals in the MIR verifier.
 - **SysV byte views:** expand borrowed C inputs and outputs into an address and length in MIR. Check zero-length and overlapping views, stack arguments and sibling bytes.

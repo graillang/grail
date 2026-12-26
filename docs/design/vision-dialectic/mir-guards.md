@@ -252,3 +252,15 @@ optional second binary: all three positive functions skipped there, all
 three now lower, link and execute with both emitters. Output handles,
 unmarked calls and blocking calls stay on the existing path. Mismatched
 handle types, forging a handle and missing `unsafe` remain diagnostics.
+
+## Checked atomic counters
+
+`bun tests/mir/atomic-word.mjs "$G"` exercises the five legal orders for
+both checked fetch methods on unsigned 64-bit cells. A failed bound returns
+`None` without writing, not even a no-op CAS. The success path compares and
+swaps, tests its returned word against the expected value and reuses the
+observed value on retry. Arguments run once. Tests inspect the control flow,
+old values, overflow and underflow traps from `expect`, narrow-cell fallback,
+rejected borrowed moves, and both release loops and acquire fences in the
+actual `Arc<u64>` destructor. The checked fixture gains four MIR bodies
+(`retain`, `release`, `edges`, `main`); `change` was already present.

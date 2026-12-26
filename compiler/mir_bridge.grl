@@ -912,6 +912,35 @@ pub fn emit_raw_ptr_offset(b: &mut MirBridge, dst_slot: u64, base_slot: u64, cou
     store_slot_val(&mut b, dst_slot, addr, ptr_ty, loc_id);
 }
 
+// load_slot would otherwise create an uninitialized local for a missing operand.
+pub fn require_atomic_operand(b: &mut MirBridge, src: u64) {
+    if !in_func(&b) { return; }
+    top := b.stack.len() - 1;
+    if (src >= b.stack[top].slot_local.len()) || (b.stack[top].slot_local[src] == 0) {
+        mark_unsupported(&mut b, "missing atomic operand");
+    }
+}
+
+// The caller initializes the Option tag to None and writes Some on fallthrough.
+// A miss supplies the next observation; neither the address nor delta is reevaluated.
+pub fn emit_checked_atomic(
+    b: &mut MirBridge, cell: u64, delta: u64, k: u64, order: u64, read_order: u64,
+    previous: u64, observed: u64, desired: u64, retry: u64, fits: u64, done: u64
+) {
+    if !in_func(&b) { return; }
+    if (k != 43) && (k != 45) { mark_unsupported(&mut b, "checked atomic operation"); return; }
+    ty := b.mod_mir.types.t_u64;
+    op := if k == 43 { mir::OP_ADD } else { mir::OP_SUB };
+    emit_atomic_word(&mut b, observed, cell, "load", read_order, &[]u64(), 0);
+    mark_label(&mut b, retry, 0);
+    emit_copy_slot(&mut b, previous, observed, ty, 0);
+    emit_checked_arith_branch(&mut b, desired, op, ty, previous, delta, fits, 0);
+    emit_br(&mut b, done, 0); // Overflow: no CAS, even a no-op CAS would be a write.
+    mark_label(&mut b, fits, 0);
+    emit_atomic_word(&mut b, observed, cell, "cas", order, &[]u64[previous, desired], 0);
+    emit_cmp_branch(&mut b, mir::CC_NE, ty, observed, previous, retry, 0);
+}
+
 // Only the typed word operations have the same cell layout and result in MIR.
 // `order` is atomic_suffix's ORD_* value, not arithmetic instruction flags.
 pub fn emit_atomic_word(b: &mut MirBridge, dst: u64, cell: u64, op: &[u8], order: u64, args: &[u64], loc_id: u64) {

@@ -24,7 +24,8 @@ try {
     for (const [test, lowered, skipped] of [
       ['atomic-word', ['change', 'access', 'update', 'exchange', 'field', 'main'], []],
       ['atomic-nest', ['inspect', 'read', 'main'], []],
-      ['atomic-fallback', ['main'], ['narrow', 'weak', 'checked', 'mixed']],
+      ['atomic-checked', ['retain', 'release', 'change', 'edges', 'main'], []],
+      ['atomic-fallback', ['checked', 'main'], ['narrow', 'weak', 'narrow_checked', 'mixed']],
     ]) {
       const src = join(import.meta.dir, test + '.grl');
       const out = join(dir, `${backend}-${test}`);
@@ -36,7 +37,7 @@ try {
       for (const name of [...lowered, ...skipped]) {
         assert.equal(mir.includes(`\nfn @f_4_main_${name}(`), lowered.includes(name), `${backend} ${name}`);
       }
-      const good = run(out, ...(test === 'atomic-word' ? [''] : []));
+      const good = run(out, ...(test === 'atomic-word' || test === 'atomic-checked' ? [''] : []));
       assert.equal(good.status, 0, good.stderr);
       assert.equal(good.stdout + good.stderr, '');
       if (skipped.length) {
@@ -45,6 +46,31 @@ try {
           compile(0, flag, out + '.mixed.s', src);
           const labels = read(out + '.mixed.s').match(/^\.Latom\d+:/gm);
           assert(labels.length >= 2 && new Set(labels).size === labels.length);
+        }
+        continue;
+      }
+      if (test === 'atomic-checked') {
+        // A no-op CAS on overflow would still be a write. Only the fits edge
+        // may reach CAS; a miss must recheck the returned word at the loop head.
+        for (const [name, op, order] of [['retain', 'add', 'relaxed'], ['release', 'sub', 'release']]) {
+          const fn = mir.split(`\nfn @f_4_main_${name}(`)[1].split('\n}')[0];
+          assert.doesNotMatch(fn, /atomic\.(store|rmw)|overflow\.check/);
+          assert.equal(fn.match(/atomic\.load relaxed/g)?.length, 1);
+          assert.equal(fn.match(/atomic\.cas/g)?.length, 1);
+          const blocks = new Map([...fn.matchAll(/^(bb\d+):\n((?:  .*\n)+)/gm)].map(m => [m[1], m[2]]));
+          const [retry, loop] = [...blocks].find(([, text]) => text.includes(` = ${op} `));
+          const [, fits, miss] = loop.match(/condbr %\d+, (bb\d+), (bb\d+)/);
+          assert.match(blocks.get(miss), /^  br bb\d+\n$/);
+          const cas = blocks.get(fits);
+          const seen = cas.match(new RegExp(`(%\\d+): u64 = atomic\\.cas ${order} `))[1];
+          assert(loop.includes(`[${fits}: ${seen}]`));
+          assert(cas.includes(`, ${retry}, `));
+        }
+        for (const [arg, reason] of [['x', 'underflow'], ['xx', 'overflow']]) {
+          const bad = run(out, arg);
+          assert.equal(bad.signal, 'SIGABRT', bad.stderr);
+          assert.equal(bad.stdout, '');
+          assert.equal(bad.stderr.split('\n')[0], `error: count ${reason}`);
         }
         continue;
       }
@@ -85,9 +111,31 @@ try {
         assert.match(ll, /atomicrmw umax .* seq_cst, align 8/);
       }
     }
+    // The last strong and last weak count each release, then acquire before cleanup.
+    const arc = join(dir, 'arc.grl');
+    writeFileSync(arc, `use rc;
+fn main() {
+    a := rc::Arc::new(9);
+    {
+        b := a.clone();
+        assert(b.get().* == 9 && a.strong_count() == 2);
+    }
+    assert(a.strong_count() == 1);
+}`);
+    const arcOut = join(dir, `${backend}-arc`);
+    compile(0, 'build', flag, '--no-cache', '--dump-mir', '-o', arcOut, arc);
+    const drop = read(arcOut + '.s.mir').match(/^fn @.*\$rc\$Drop\$.*_drop\$.*\{\n[\s\S]*?^}/m)[0];
+    assert.equal(drop.match(/atomic\.cas release/g)?.length, 2);
+    assert.equal(drop.match(/fence acquire/g)?.length, 2);
+    const arcRun = run(arcOut);
+    assert.equal(arcRun.status, 0, arcRun.stderr);
     const invalid = join(dir, 'loan.grl');
     writeFileSync(invalid, 'fn take(x: Atomic<u64>) -> u64 { return 1; } fn main() { c := Atomic::new(0); c.store(take(c)); }');
     assert.match(compile(1, flag, join(dir, 'bad.s'), invalid), /move of unavailable or borrowed value/);
-    console.log(backend, 'atomic word, orders, fallback and loan passed');
+    writeFileSync(invalid, 'fn take(x: Atomic<u64>) -> u64 { return 1; } fn main() { c := Atomic::new(0); c.fetch_sub_release(take(c)); }');
+    assert.match(compile(1, flag, join(dir, 'bad.s'), invalid), /move of unavailable or borrowed value/);
+    writeFileSync(invalid, 'fn main() { mut n := 0; unsafe { _ := (&mut n).mut_ptr().slot_read(); } }');
+    assert.match(compile(1, flag, join(dir, 'bad.s'), invalid), /`slot_read` is internal to the standard library/);
+    console.log(backend, 'atomic word, checked, orders, fallback and loan passed');
   }
 } finally { rmSync(dir, { recursive: true, force: true }); }
