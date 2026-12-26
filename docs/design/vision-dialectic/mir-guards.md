@@ -241,3 +241,14 @@ produce an object. After the fix, `cc -c mir.s.mir.s` and
 `clang -c -O0 mir.s.mir.ll` each produced an object defining
 `f_4_main_run_engine` with an external `ab_sl_SDL_Vulkan_DestroySurface`
 reference. That checks object generation, not a graphics run.
+
+## Opaque handle arguments
+
+`bun tests/mir/ffi-handles/check.mjs "$G"` passes a typed handle
+by value and checks its bits with C on x86-64 Linux. The compiler does not
+turn a handle into a Grail integer or a pointer. The marked bridge passes one
+integer-class word to the foreign function. Compare `1446121ff` as the
+optional second binary: all three positive functions skipped there, all
+three now lower, link and execute with both emitters. Output handles,
+unmarked calls and blocking calls stay on the existing path. Mismatched
+handle types, forging a handle and missing `unsafe` remain diagnostics.

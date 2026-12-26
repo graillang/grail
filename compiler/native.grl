@@ -37153,9 +37153,12 @@ fn ffi_out_slot_type(c: &mut C, ty: u64) -> bool {
     }
     return (ty_kind(&mut c, ty) == 23) || (ty_kind(&mut c, ty) == 26);
 }
-// Only these scalar C integers use the fixed SysV word path. i32 crosses at its actual width.
-fn mir_ffi_int(c: &mut C, ty: u64) -> bool {
-    return (ty == 0) || is_default_i64(&mut c, ty) || ((ty_kind(&mut c, ty) == types::TY_INT) && (int_code(&mut c, ty) == 288));
+// A handle is opaque in Grail but crosses the fixed SysV boundary as one full word.
+// This does not include &mut Handle: that path passes the address of a slot.
+fn mir_ffi_scalar(c: &mut C, ty: u64) -> bool {
+    k := ty_kind(&mut c, ty);
+    return (ty == 0) || (k == types::TY_HANDLE) || is_default_i64(&mut c, ty)
+        || ((k == types::TY_INT) && (int_code(&mut c, ty) == 288));
 }
 // Argument preparation has already loaded the record's address through the borrow. Never
 // pass the address of the binding, or infer a `noalias`/`writeonly` contract for C.
@@ -37927,7 +37930,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
         // Checked on every build, not only `--shared`/`--staticlib`: the symbol is emitted into
         // the object either way, and a reserved or non-identifier name would silently collide
         // with the runtime (`rt_`, `f_`, `grail_`) or fail inside the assembler.
-        if c.pending_publish && !valid_c_export_name(symbol) {
+        if c.pending_publish && !machine::valid_c_export_name(symbol) {
             fail_at(&mut c, position, "a `pub extern \"C\" as \"...\"` export needs a valid C identifier that does not start with `rt_`, `f_`, or `grail_`");
         }
         mut exported := symbol;
@@ -70878,8 +70881,8 @@ fn emit_resolved_call(
         mut words := (c.quiet == 0) && (c.mir_cov == 0) && mir_bridge::in_func(&c.mb)
             && (c.validating == 0) && (c.raw == 0) && (runtime_platform_file(&c) == 0)
             && (ext == 1) && (c.ffi_call_mode == 0) && (c.target == 0) && (c.plat == 0) && (c.pic == 0)
-            && (count <= 9) && (count == args.len()) && (count == argtypes.len()) && valid_c_export_name(ffi_symbol)
-            && ((ret == 1) || mir_ffi_int(&mut c, ret));
+            && (count <= 9) && (count == args.len()) && (count == argtypes.len()) && machine::valid_c_export_name(ffi_symbol)
+            && ((ret == 1) || mir_ffi_scalar(&mut c, ret));
         mut formals := []u64();
         mut abi_tys := []u64();
         for i in count {
@@ -70895,7 +70898,7 @@ fn emit_resolved_call(
             if view { abi_tys.push(mir_bridge::ffi_view_ty(&mut c.mb, c.types[ty].mode != 0)); }
             else if out || (k == types::TY_CSTR) || ((k == types::TY_CPTR) && (ty_mode(&mut c, ty) == 0)) {
                 abi_tys.push(c.mb.mod_mir.types.t_ptr_u8);
-            } else if mir_ffi_int(&mut c, ty) { abi_tys.push(mir_ty(&mut c, ty)); }
+            } else if mir_ffi_scalar(&mut c, ty) { abi_tys.push(mir_ty(&mut c, ty)); }
             else { words = false; }
         }
         words = words && mir_bridge::ffi_arity_ok(&c.mb, &abi_tys);
@@ -108307,20 +108310,6 @@ fn push_bytes(out: &mut []u8, s: &[u8]) {
 }
 // The list is written in source: only `pub extern "C" as "name" fn ... { ... }`.
 // A private callback still has a linkable address. It never enters the library export list.
-fn valid_c_export_name(name: &[u8]) -> bool {
-    if name.len() == 0 || starts_with(name, "rt_") || starts_with(name, "f_") || starts_with(name, "grail_") {
-        return false;
-    }
-    for i in name.len() {
-        ch := name[i];
-        is_alpha := (65 <= ch && ch <= 90) || (97 <= ch && ch <= 122) || ch == 95;
-        is_digit := 48 <= ch && ch <= 57;
-        if !(is_alpha || (is_digit && i != 0)) {
-            return false;
-        }
-    }
-    return true;
-}
 fn record_c_export(c: &mut C, sym: &[u8]) {
     fn_use(&mut c, FN_LINK);
     for i in c.c_exports.len() {
