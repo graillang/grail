@@ -90,3 +90,60 @@ bb0:
     expect(() => checkMainOrigins(branchSource, bad)).toThrow();
   }
 });
+
+const loop = `; grail mir 1.0 module grail
+fn @f_4_main_select(x: &u64, y: &u64, swap: u64, repeat: u64) -> &u64 {
+bb0:
+  %1: &u64 = param #0
+  %2: &u64 = param #1
+  %3: u64 = param #2
+  %4: u64 = param #3
+  %9: bool = trunc %3
+  %12: bool = trunc %4
+  br bb1
+bb1:
+  %43: bool = phi [bb0: %12], [bb6: %30]
+  %42: &u64 = phi [bb0: %1], [bb6: %41]
+  condbr %43, bb3, bb2
+bb2:
+  ret %42
+bb3:
+  %25: u64 = const.int 0
+  %30: bool = trunc %25
+  condbr %9, bb5, bb4
+bb4:
+  br bb6
+bb5:
+  br bb6
+bb6:
+  %41: &u64 = phi [bb4: %42], [bb5: %1]
+  br bb1
+}
+fn @f_4_main_main() -> void {
+bb0:
+  ret
+}
+`;
+const controls = `fn select(x: &a u64, y: &b u64, swap: bool, repeat: bool) -> &a u64 {
+    mut chosen := x;
+    mut active := repeat;
+    while active {
+        active = false;
+        if swap { chosen = x; }
+    }
+    return chosen;
+}
+fn main() {}`;
+
+test('backedge origins: the exit must include inputs discovered only on a second visit', () => {
+  expect(checkOrigins(controls, loop)).toEqual({ returns: 1, calls: 0, phis: 3 });
+  const stale = loop.replace('bb5: %1', 'bb5: %2');
+  expect(() => checkOrigins(controls, stale)).toThrow(/select.*bb2.*may return input y/);
+  expect(checkOrigins(controls.replace('y: &b', 'y: &a'), stale).returns).toBe(1);
+  for (const bad of [loop.replace('bb6: %41', 'bb6: %30'), loop.replace(', [bb6: %41]', ''),
+    loop.replace('bb4: %42', 'bb4: %41'), loop.replace('bb0: %1]', 'bb0: %42]'),
+    loop.replace('bb0: %12', 'bb0: %30'), loop.replace('ret %42', 'ret %41'),
+    loop.replace('br bb1', 'br bb2'), loop.replace('bb3, bb2', 'bb3, bb3')]) {
+    expect(() => checkOrigins(controls, bad)).toThrow();
+  }
+});

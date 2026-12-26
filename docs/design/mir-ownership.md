@@ -18,16 +18,16 @@ and an empty `main`. For these functions it:
    entire `main` module, not the linked standard library. Calls outside this
    module have no contract and are refused.
 2. Tracks possible input roots of each shared reference in the control-flow
-   graph. At joins only registers available on **all** paths remain live
-   in the analysis. For a PHI, read each argument on its own predecessor
+   graph. At joins only registers defined on **all** paths can be used
+   directly. For a PHI, read each argument on its own predecessor
    edge and take the union of possible origins.
 3. Checks every direct call against the callee signature and includes every
    argument allowed by its declared output lifetime, even if the body
    currently returns only one. Checks the callee body too.
 4. Requires every possible origin on every return to have the declared
    result lifetime. A wrong origin reports the function, block, returned
-   register and offending input. Missing PHI arms, cycles and unsupported
-   operations are errors in this subset, not evidence of success.
+   register and offending input. Missing PHI arms, unreachable blocks and
+   unsupported operations are errors, not evidence of success.
 
 This is an offline check of the return contract, not a reconstruction of
 source-body events. It does not check exclusive reborrows, mutation,
@@ -52,9 +52,29 @@ Before this change the audit demonstrated the missing information but did
 not check a real permissive lowering against a restrictive contract. Now
 that cross-check rejects returning `y` on `mir-native` and `mir-llvm`.
 [The shared-reference fixture](../../tests/mir/borrow-origins.grl) adds
-six return edges, two calls and one PHI per backend. Swapping the call
-arguments also fails. Unit controls: 38 assertions. Both linked t16 cases
+seven return edges, two calls and four PHIs per backend. Swapping the call
+arguments also fails. Unit controls: 49 assertions. Both linked t16 cases
 check the same inventory before execution.
+
+## Loop backedges
+
+`select` starts with a borrow of `x`. The loop may execute once and
+assign to `chosen`. A return of `chosen` must be checked against **both**
+the original value and the value from that assignment. `26005ba5a`
+rejected even the legal loop as cyclic.
+
+The reader now checks availability separately: on each use, including a
+PHI's predecessor edge, the definition must be earlier in the block or
+lie on every path from entry. Then propagate possible roots from the
+parameters through PHIs and allowed call arguments. Each register gains
+each input at most once. Only check the returns after propagation stops.
+This deliberately ignores whether the path condition can be true.
+
+The audit changes `chosen = x` to `chosen = y`. Both compilers reject
+that source with E0010 when the two parameters have distinct lifetimes.
+Giving `y` the same lifetime as `x` allows the change. The reader accepts
+that real lowering with the shared lifetime, but rejects it against the
+original contract. The wrong input reaches the exit only via a backedge.
 
 ## Why B2.3 remains open
 

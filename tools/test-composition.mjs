@@ -995,7 +995,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['decisions', 'mir/word-decisions', ['branch', 'apply', 'checked', 'main'], ''],
       ['shared', 'mir/shared-ledger', ['read4', 'plus', 'at', 'tail', 'main'], ''],
       ['ledger', 'mir/ledger', ['pair', 'repeat', 'plain', 'mult', 'folded', 'main'], ''],
-      ['origins', 'mir/borrow-origins', ['pick', 'same', 'choose', 'again', 'main'], ''],
+      ['origins', 'mir/borrow-origins', ['pick', 'same', 'choose', 'again', 'select', 'main'], ''],
       ['selector', 'mir/selector', ['lifted', 'inline_limit', 'direct', 'short_guarded', 'main'], ''],
       ['shadow', 'mir/shadow', ['repeated', 'branch', 'changed', 'stale', 'eq', 'ne', 'lt', 'le', 'gt', 'ge', 'main'], ''],
       ['chan_slots', 'mir/chan-slot-read', [], 'drop 1\ndone\ndrop 2'],
@@ -1191,7 +1191,7 @@ async function runCellBody(compiler, workRoot, c, dir) {
     if (c.checkOrigins) {
       try {
         const stats = checkMainOrigins(c.source, dump);
-        if (stats.returns !== 6 || stats.calls !== 2 || stats.phis !== 1) throw Error('missing borrow origin coverage');
+        if (stats.returns !== 7 || stats.calls !== 2 || stats.phis !== 4) throw Error('missing borrow origin coverage');
       } catch (e) {
         return { ...c, status: 'FAIL_COMPILE', detail: e.message.slice(0, 220) };
       }

@@ -285,14 +285,21 @@ fn as_shape(s: &Square) -> &dyn Shape { return s; }`);
   for (const p of pairs) collision(p);
   const fixture = join(root, "tests/mir/borrow-origins.grl");
   const source = read(fixture);
+  const swapped = source.replace("chosen = x;", "chosen = y;");
+  const invalid = input("loop-invalid", swapped.split("fn main()")[0]);
+  const valid = input("loop-valid", swapped.replace("fn select(x: &a u64, y: &b", "fn select(x: &a u64, y: &a").split("fn main()")[0]);
   for (const backend of backends) {
     const { mir, native } = compile("origins", backend, fixture);
     assert.deepEqual(native, []);
-    assert.deepEqual(checkOrigins(source, mir), { returns: 6, calls: 2, phis: 1 });
+    assert.deepEqual(checkOrigins(source, mir), { returns: 7, calls: 2, phis: 4 });
     const wrong = mir.replace(/call @f_4_main_pick\(%1, %2\)/, "call @f_4_main_pick(%2, %1)");
     assert.throws(() => checkOrigins(source, wrong), /choose.*may return input y/);
+    compile("loop-invalid", backend, invalid, { error: "error[E0010]: returned borrow escapes its declared input lifetime" });
+    const control = compile("loop-valid", backend, valid);
+    checkOrigins(read(valid), control.mir);
+    assert.throws(() => checkOrigins(source, control.mir), /select.*may return input y/);
   }
-  console.log("ORIGINS shared u64: 6 returns, 2 calls, 1 join; wrong call and return rejected on both MIR paths");
+  console.log("ORIGINS shared u64: 7 returns, 2 calls, 4 PHIs; wrong call, return and backedge rejected on both MIR paths");
   coverage("dyn", dyn, { lowered: 2, bypass: ["f_4_main_as_shape"], external: 0 });
   coverage("closures", join(root, "compiler/tests/closures.grl"), { lowered: 4, closures: 7, helpers: 8, external: 10 });
   coverage("borrows", join(root, "compiler/tests/borrows.grl"), { lowered: 6, helpers: 6, external: 1 });

@@ -42,12 +42,12 @@ function contracts(source) {
   return all;
 }
 
-// Acyclic, closed MIR only. Inputs arrive on predecessor edges. At joins a
+// Closed MIR only. Inputs arrive on predecessor edges. At joins a
 // register is available only if defined on every path; a PHI reads each
 // predecessor's own outgoing state. Track all possible roots of a result.
 function verify(symbol, lines, all, stats) {
   const { params } = all.get(symbol);
-  const blocks = new Map(), defined = new Set();
+  const blocks = new Map();
   let bb;
   for (const line of lines) {
     if (!bb) {
@@ -71,25 +71,41 @@ function verify(symbol, lines, all, stats) {
     assert.ok(id !== 'bb0' && blocks.has(id), `${symbol}: invalid target ${id}`);
     blocks.get(id).prev.set(b.id, b);
   }
-  const ready = new Set([entry]);
-  for (const b of ready) {
-    const where = `${symbol} ${b.id}`;
-    const incoming = [...b.prev.values()];
-    const state = new Map(incoming[0]?.out);
-    for (const id of state.keys()) if (!incoming.every(p => p.out.has(id))) state.delete(id);
-    function read(id, type, env = state) {
-      const value = env.get(id);
-      assert.ok(value?.type === type, `${where}: unavailable ${type} ${id}`);
-      return value.roots;
-    }
-    let nextParam = 0, phiPrefix = true;
-    for (const line of b.code) {
+  // Check dominance independently of root propagation. A backedge must
+  // not make an otherwise unavailable operand visible on first entry.
+  const reachable = new Set([entry]);
+  for (const b of reachable) for (const id of b.next) reachable.add(blocks.get(id));
+  assert.equal(reachable.size, blocks.size, `${symbol}: unreachable blocks`);
+  const values = new Map(), returns = [];
+  for (const b of reachable) {
+    b.defs = b.code.map((line, index) => {
       const def = /^  (%[1-9]\d*): (&u64|u64|bool) = (.+)$/.exec(line);
-      assert.ok(def && !defined.has(def[1]), `${where}: unexpected ${line}`);
+      assert.ok(def && !values.has(def[1]), `${symbol} ${b.id}: unexpected ${line}`);
       const [, id, type, expr] = def;
-      defined.add(id);
-      const roots = new Set();
-      const include = values => { for (const root of values) roots.add(root); };
+      const value = { id, type, expr, b, index, roots: new Set(), users: new Set() };
+      values.set(id, value);
+      return value;
+    });
+  }
+  function read(id, type, b, index = b.code.length) {
+    const v = values.get(id);
+    const where = `${symbol} ${b.id}: unavailable ${type} ${id}`;
+    assert.ok(v?.type === type, where);
+    if (v.b === b) assert.ok(v.index < index, where);
+    else {
+      const ancestors = new Set([b]);
+      for (const p of ancestors) {
+        assert.ok(p !== entry, where);
+        for (const before of p.prev.values()) if (before !== v.b) ancestors.add(before);
+      }
+    }
+    return v;
+  }
+  for (const b of reachable) {
+    const where = `${symbol} ${b.id}`;
+    let nextParam = 0, phiPrefix = true;
+    for (const v of b.defs) {
+      const { expr, type, index, roots } = v;
       const call = /^call @(\w+)\((%\d+(?:, %\d+)*)\)$/.exec(expr);
       if (b === entry && nextParam < params.length) {
         const p = params[nextParam];
@@ -97,7 +113,9 @@ function verify(symbol, lines, all, stats) {
         if (type === '&u64') roots.add(p);
         nextParam++;
       } else if (type === 'bool' && /^trunc %\d+$/.test(expr)) {
-        read(expr.slice(6), 'u64');
+        read(expr.slice(6), 'u64', b, index);
+      } else if (type === 'u64' && /^const\.int [01]$/.test(expr)) {
+        // Boolean literal before truncation, not a reference.
       } else if (type === '&u64' && call) {
         const args = call[2].split(', ');
         const formals = all.get(call[1])?.params;
@@ -105,39 +123,45 @@ function verify(symbol, lines, all, stats) {
         // Every root allowed by the contract, not just ones observed in
         // the current callee implementation. Verify each callee separately.
         formals.forEach((p, i) => {
-          const actual = read(args[i], p.type);
-          if (p.returns) include(actual);
+          const actual = read(args[i], p.type, b, index);
+          if (p.returns) actual.users.add(v);
         });
         stats.calls++;
-      } else if (type === '&u64' && expr.startsWith('phi ') && phiPrefix) {
+      } else if (type !== 'u64' && expr.startsWith('phi ') && phiPrefix) {
         const todo = new Map(b.prev);
         for (const edge of expr.slice(4).split(', ')) {
           const pair = /^\[(bb\d+): (%\d+)\]$/.exec(edge);
           assert.ok(pair && todo.has(pair[1]), `${where}: unexpected input ${edge}`);
-          include(read(pair[2], type, todo.get(pair[1]).out));
+          const actual = read(pair[2], type, todo.get(pair[1]));
+          if (type === '&u64') actual.users.add(v);
           todo.delete(pair[1]);
         }
         assert.equal(todo.size, 0, `${where}: missing PHI input`);
         stats.phis++;
-      } else assert.fail(`${where}: unsupported ${line}`);
+      } else assert.fail(`${where}: unsupported ${expr}`);
       phiPrefix = expr.startsWith('phi ');
-      state.set(id, { type, roots });
     }
     if (b === entry) assert.equal(nextParam, params.length, `${where}: missing parameter`);
-    if (b.cond) read(b.cond, 'bool');
-    if (b.ret) {
-      const roots = read(b.ret, '&u64');
-      assert.ok(roots.size, `${where}: no origin for ${b.ret}`);
-      for (const p of roots) assert.ok(p.returns, `${where}: ${b.ret} may return input ${p.name}`);
-      stats.returns++;
-    }
-    b.out = state;
-    for (const id of b.next) {
-      const to = blocks.get(id);
-      if ([...to.prev.values()].every(p => p.out)) ready.add(to);
+    if (b.cond) read(b.cond, 'bool', b);
+    if (b.ret) returns.push({ where, v: read(b.ret, '&u64', b) });
+  }
+  // Least fixed point over (register, input) pairs. A PHI can acquire
+  // another root long after we first encounter its exit. Never validate
+  // a return until all new roots have propagated around all backedges.
+  const work = [];
+  for (const v of values.values()) for (const p of v.roots) work.push([v, p]);
+  for (const [v, p] of work) {
+    for (const user of v.users) if (!user.roots.has(p)) {
+      user.roots.add(p);
+      work.push([user, p]);
     }
   }
-  assert.equal(ready.size, blocks.size, `${symbol}: cyclic or unreachable blocks`);
+  assert.ok(returns.length, `${symbol}: no returns`);
+  for (const { where, v } of returns) {
+    assert.ok(v.roots.size, `${where}: no origin for ${v.id}`);
+    for (const p of v.roots) assert.ok(p.returns, `${where}: ${v.id} may return input ${p.name}`);
+    stats.returns++;
+  }
 }
 
 export function checkOrigins(source, mir) {
