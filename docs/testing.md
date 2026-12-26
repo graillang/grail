@@ -140,6 +140,35 @@ The seed does not control real I/O, `thread::spawn` threads or pool jobs. Those 
 runs differ. A task that busy-waits without yielding holds the only worker. Before reporting a
 deadlock, the scheduler gives real I/O and OS threads one second to finish an outside wait.
 
+### Deterministic simulated I/O (`lib/sim`)
+
+To make file, network and subprocess I/O deterministic under `GRAIL_TEST_SCHED_SEED` (with zero
+libc dependencies and instantaneous virtual-clock advance), import `sim`:
+
+- **Seed & virtual clock:** `sim::env_seed(default_seed)` reads `GRAIL_TEST_SCHED_SEED` with the
+  same decimal parser as the scheduler; `sim::now_ms()` and `sim::sleep_ms(ms)` use the active
+  virtual clock and wake on `Task::cancel()` / `scope.cancel()`; `sim::SimRng` provides seeded
+  `next_u64`, `range`, `chance_pct`, and `fork`.
+- **Crash-consistent filesystem (`sim::SimFs`):** separates volatile page cache from durable disk
+  (`write_file`, `write_all`, `sync_file`, `rename`, `sync_dir`, `write_atomic`, `read_file`,
+  `exists`, `remove_file`, `crash`) with configurable `sim::FsFaults` (`short_write_pct`,
+  `enospc_pct`, `io_err_pct`, `max_latency_ms`, `reorder_unsynced`). `crash()` drops unsynced data
+  and can leave seeded torn prefixes on dirty files, while `write_atomic` commits atomically.
+- **Fault-injecting virtual network (`sim::SimNet`):** `listen`/`connect`, `sim::SimListener`
+  (`accept`, `accept_timeout`, `shutdown`), `sim::SimStream` (implements `io::Read` and
+  `io::Write`, plus `read_timeout`, `try_read`, `close_write`, `reset`, `close`), `partition`/
+  `heal`, and `sim::NetFaults` (`min_delay_ms`, `max_delay_ms`, `chunk_split_pct`, `reset_pct`,
+  `accept_delay_ms`) with monotonic virtual-time delivery and `Task::cancel()` wakeup.
+- **Bounded-pipe subprocess simulator (`sim::SimPipe` & `sim::run_sim_child`):** models bounded
+  POSIX pipe backpressure (`write_all`, `read`, `try_read`, `close_write`, `close_read` ->
+  `ERR_EPIPE`) and seeded interleaved stdout/stderr emission under `sim::ProcFaults`
+  (`pipe_cap_bytes`, `chunk_max_bytes`, `max_chunk_delay_ms`, `stall_pct`).
+
+`bun tools/test-dst.mjs` builds and runs `tests/dst/borg_dst_test.grl` (reproducing past Borg
+ordering, crash-consistency, and bounded dual-pipe bugs plus a full simulated daemon shutdown loop)
+and verifies byte-identical replay across repeated runs, native vs LLVM release, and
+`GRAIL_TEST_SCHED_TRACE` / `GRAIL_TEST_SCHED_REPLAY`.
+
 ## `grail test`: one command, two corpora
 
 `grail test` runs project programs by default. The suite is explicit:

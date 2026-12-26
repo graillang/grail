@@ -1,0 +1,883 @@
+// Wave 0c Deterministic Simulation Test (DST) suite for Grail `lib/sim`.
+// Reproduces three real past Borg ordering/protocol bugs from a single 64-bit seed
+// (`GRAIL_TEST_SCHED_SEED`) and exercises a full simulated Borg daemon loop with
+// `SimNet`, `SimFs`, `SimPipe`/`run_sim_child`, virtual time, and `Task::cancel()`.
+
+use io;
+use rc;
+use sim;
+use sync;
+
+fn digest_mix(h: u64, v: u64) -> u64 {
+    mut x := h ^ v.wrap_add(11400714819323198485);
+    x = (x ^ (x >> 30)).wrap_mul(13787848793156543929);
+    x = (x ^ (x >> 27)).wrap_mul(10723151780598845931);
+    x ^ (x >> 31)
+}
+
+fn digest_bytes(h: u64, data: &[u8]) -> u64 {
+    mut out := digest_mix(h, data.len());
+    for i in data.len() {
+        out = digest_mix(out, data[i].u64());
+    }
+    out
+}
+
+// Read one newline-delimited frame from a SimStream, handling arbitrary TCP chunk splits.
+fn read_line(stream: &sim::SimStream, pending: &mut []u8, timeout_ms: u64) -> io::Error!(string?) {
+    mut scratch := [0u8; 64];
+    loop {
+        for i in pending.len() {
+            if pending[i] == 10 {
+                line_bytes := pending[0..i].to_vec();
+                rem := pending[i + 1..].to_vec();
+                pending.clear();
+                for j in rem.len() {
+                    pending.push(rem[j]);
+                }
+                return Some(line_bytes.to_text_lossy());
+            }
+        }
+        n := stream.read_timeout(&mut scratch[..], timeout_ms)?;
+        if n == 0 {
+            if pending.len() > 0 {
+                rem := pending.clone();
+                pending.clear();
+                return Some(rem.to_text_lossy());
+            }
+            return None;
+        }
+        for i in n {
+            pending.push(scratch[i]);
+        }
+    }
+}
+
+fn try_pop_line(stream: &sim::SimStream, pending: &mut []u8) -> io::Error!(string?) {
+    mut scratch := [0u8; 64];
+    loop {
+        match stream.try_read(&mut scratch[..]) {
+            Ok(Some(n)) => {
+                if n == 0 {
+                    break;
+                }
+                for i in n {
+                    pending.push(scratch[i]);
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return e,
+        }
+    }
+    for i in pending.len() {
+        if pending[i] == 10 {
+            line_bytes := pending[0..i].to_vec();
+            rem := pending[i + 1..].to_vec();
+            pending.clear();
+            for j in rem.len() {
+                pending.push(rem[j]);
+            }
+            return Some(line_bytes.to_text_lossy());
+        }
+    }
+    None
+}
+
+// =================================================================================================
+// Scenario 1: Real Borg Bug `88a493b3` — Steering arriving during a streaming tool call
+// =================================================================================================
+// Pre-fix Borg cancelled an in-flight provider stream immediately upon receiving a user `STEER`,
+// dropping any tool call whose JSON arguments were still streaming (`Phase::Stream` with
+// `streaming_tools.len() > 0`). The fix tracks `writing_call` + `steer_after_call = true` so
+// the tool finishes streaming and starts cleanly before the steer is delivered.
+
+struct Bug1Result {
+    completed_tools: u64,
+    lost_tools: u64,
+    steers_delivered: u64,
+    trace_hash: u64
+}
+
+fn run_bug1_steer_mid_tool(seed: u64, use_fix: bool) -> Bug1Result {
+    net := sim::SimNet::with_faults(
+        seed ^ 0x101,
+        sim::NetFaults {
+            min_delay_ms: 2,
+            max_delay_ms: 14,
+            chunk_split_pct: 85,
+            reset_pct: 0,
+            accept_delay_ms: 2,
+        }
+    );
+    Ok(prov_listener) := net.listen("provider") else {
+        panic("listen provider failed");
+    };
+    Ok(client_listener) := net.listen("client") else {
+        panic("listen client failed");
+    };
+
+    mut completed_tools: u64 = 0;
+    mut lost_tools: u64 = 0;
+    mut steers_delivered: u64 = 0;
+    mut trace_hash: u64 = 1;
+
+    _ := task_scope(|s| {
+        // Provider streams a tool call in chunks across virtual time.
+        net_p := net.clone_handle();
+        _ := s.spawn([move net_p, &seed] || {
+            mut rng := sim::SimRng::new(seed ^ 0x102);
+            Ok(conn) := net_p.connect("provider") else {
+                return;
+            };
+            conn.write_all("TEXT:thinking\n".bytes()).ignore();
+            sim::sleep_ms(3 + rng.range(6)).ignore();
+            conn.write_all("TOOL_START:call_1\n".bytes()).ignore();
+            // Multi-chunk tool argument generation window where user steer races in.
+            sim::sleep_ms(12 + rng.range(10)).ignore();
+            conn.write_all("TOOL_ARGS:{\"path\":\"src/main.grl\"}\n".bytes()).ignore();
+            sim::sleep_ms(10 + rng.range(8)).ignore();
+            conn.write_all("TOOL_END:call_1\n".bytes()).ignore();
+            sim::sleep_ms(2).ignore();
+            conn.write_all("DONE\n".bytes()).ignore();
+            conn.close_write();
+        });
+
+        // User client sends a STEER mid-stream (racing with TOOL_START..TOOL_END).
+        net_c := net.clone_handle();
+        _ := s.spawn([move net_c, &seed] || {
+            mut rng := sim::SimRng::new(seed ^ 0x103);
+            Ok(conn) := net_c.connect("client") else {
+                return;
+            };
+            // Delay into the middle of tool-argument streaming window.
+            sim::sleep_ms(10 + rng.range(10)).ignore();
+            conn.write_all("STEER:also_check_tests\n".bytes()).ignore();
+            conn.close_write();
+        });
+
+        // Daemon event loop coordinating provider stream + client steer channel.
+        Ok(prov_conn) := prov_listener.accept_timeout(500) else {
+            return;
+        };
+        Ok(cli_conn) := client_listener.accept_timeout(500) else {
+            return;
+        };
+
+        mut prov_buf := []u8();
+        mut cli_buf := []u8();
+        mut writing_call := false;
+        mut steer_after_call := false;
+        mut pending_steer := false;
+        mut stream_done := false;
+        mut stream_aborted := false;
+
+        mut ticks: u64 = 0;
+        while !stream_done && (ticks < 400) {
+            ticks += 1;
+            // Poll client steer first (as borgd polls client IPC on each step).
+            if Ok(Some(cline)) := try_pop_line(&cli_conn, &mut cli_buf) {
+                if cline.starts_with("STEER:") {
+                    trace_hash = digest_mix(trace_hash, 100 + ticks);
+                    if !use_fix {
+                        // BUG `88a493b3`: immediately aborts stream even when mid-tool-call!
+                        if writing_call {
+                            lost_tools += 1;
+                            writing_call = false;
+                        }
+                        steers_delivered += 1;
+                        stream_aborted = true;
+                        stream_done = true;
+                        break;
+                    } else {
+                        if writing_call {
+                            steer_after_call = true;
+                            pending_steer = true;
+                        } else {
+                            steers_delivered += 1;
+                        }
+                    }
+                }
+            }
+
+            // Poll provider stream events.
+            if Ok(Some(pline)) := try_pop_line(&prov_conn, &mut prov_buf) {
+                if pline.starts_with("TOOL_START:") {
+                    writing_call = true;
+                    trace_hash = digest_mix(trace_hash, 200 + ticks);
+                } else if pline.starts_with("TOOL_END:") {
+                    if writing_call {
+                        writing_call = false;
+                        completed_tools += 1;
+                        trace_hash = digest_mix(trace_hash, 300 + ticks);
+                        if steer_after_call && pending_steer {
+                            steers_delivered += 1;
+                            steer_after_call = false;
+                            pending_steer = false;
+                            trace_hash = digest_mix(trace_hash, 400 + ticks);
+                        }
+                    }
+                } else if pline == "DONE" {
+                    stream_done = true;
+                }
+            }
+
+            if !stream_done {
+                sim::sleep_ms(1).ignore();
+            }
+        }
+        if !stream_aborted && pending_steer {
+            steers_delivered += 1;
+        }
+        prov_conn.close();
+        cli_conn.close();
+    });
+
+    prov_listener.shutdown();
+    client_listener.shutdown();
+    Bug1Result { completed_tools, lost_tools, steers_delivered, trace_hash }
+}
+
+// =================================================================================================
+// Scenario 2: Real Borg Bug `18f864fa` + `efb27694` — Durable session/outbox crash consistency
+// =================================================================================================
+// Pre-fix un-fsynced writes (or rename without fsync(tmp)) leave torn/lost records across sudden
+// daemon SIGKILL/power loss. Fixed `write_atomic` (write tmp -> sync_file -> rename -> sync_dir)
+// preserves either the full previous record or the full new record with zero corruption.
+
+fn make_outbox_record(seq: u64) -> []u8 {
+    body := f"OUTBOX:seq={seq}:payload=turn_commit_state_0123456789abcdef:END";
+    body.bytes().to_vec()
+}
+
+fn is_valid_outbox_record(data: &[u8]) -> u64? {
+    text := data.to_text_lossy();
+    if !text.starts_with("OUTBOX:seq=") {
+        return None;
+    }
+    if !text.ends_with(":payload=turn_commit_state_0123456789abcdef:END") {
+        return None;
+    }
+    // Extract decimal seq between "OUTBOX:seq=" (len 11) and ":payload="
+    mut seq: u64 = 0;
+    mut pos: u64 = 11;
+    mut digits: u64 = 0;
+    b := text.bytes();
+    while (pos < b.len()) && (b[pos] >= 48) && (b[pos] <= 57) {
+        seq = seq * 10 + (b[pos] - 48).u64();
+        pos += 1;
+        digits += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    Some(seq)
+}
+
+struct Bug2Result {
+    torn_reads: u64,
+    lost_acks: u64,
+    recovered_seq: u64,
+    trace_hash: u64
+}
+
+fn run_bug2_crash_outbox(seed: u64, use_fix: bool) -> Bug2Result {
+    fs := sim::SimFs::with_faults(
+        seed ^ 0x201,
+        sim::FsFaults {
+            short_write_pct: 40,
+            enospc_pct: 12,
+            io_err_pct: 5,
+            max_latency_ms: 2,
+            reorder_unsynced: true,
+        }
+    );
+    mut rng := sim::SimRng::new(seed ^ 0x202);
+    path := "/var/borg/outbox.state";
+
+    // Seed initial committed state seq=0 with clean faults so recovery always has a baseline.
+    fs.set_faults(sim::fs_faults_clean());
+    fs.write_atomic(path, &make_outbox_record(0)[..]).expect("seed write_atomic failed");
+    fs.set_faults(
+        sim::FsFaults {
+            short_write_pct: 40,
+            enospc_pct: 12,
+            io_err_pct: 5,
+            max_latency_ms: 2,
+            reorder_unsynced: true,
+        }
+    );
+
+    mut acked_seq: u64 = 0;
+    mut torn_reads: u64 = 0;
+    mut lost_acks: u64 = 0;
+    mut trace_hash: u64 = 2;
+
+    for step in 1..15 {
+        rec := make_outbox_record(step);
+        if !use_fix {
+            // BUG: naive direct write (no sync_file/rename/sync_dir), acknowledging immediately.
+            match fs.write_file(path, &rec[..]) {
+                Ok(_) => {
+                    acked_seq = step;
+                }
+                Err(_) => {}
+            }
+        } else {
+            // FIX: retry transient ENOSPC/EIO, acknowledge ONLY after `write_atomic` succeeds.
+            mut retries: u64 = 0;
+            while retries < 8 {
+                match fs.write_atomic(path, &rec[..]) {
+                    Ok(_) => {
+                        acked_seq = step;
+                        break;
+                    }
+                    Err(_) => {
+                        retries += 1;
+                    }
+                }
+            }
+        }
+
+        // Inject deterministic crash on ~45% of steps.
+        if rng.chance_pct(45) {
+            fs.crash();
+            trace_hash = digest_mix(trace_hash, step * 100 + acked_seq);
+            // Read after reboot with clean read faults to inspect actual recovered disk image.
+            saved_faults := sim::FsFaults {
+                short_write_pct: 40,
+                enospc_pct: 12,
+                io_err_pct: 5,
+                max_latency_ms: 2,
+                reorder_unsynced: true,
+            };
+            fs.set_faults(sim::fs_faults_clean());
+            match fs.read_file(path) {
+                Ok(bytes) => {
+                    trace_hash = digest_bytes(trace_hash, &bytes[..]);
+                    match is_valid_outbox_record(&bytes[..]) {
+                        Some(disk_seq) => {
+                            if disk_seq < acked_seq {
+                                lost_acks += 1;
+                            }
+                            acked_seq = disk_seq;
+                        }
+                        None => {
+                            torn_reads += 1;
+                            // Repair baseline so loop can continue collecting stats.
+                            fs
+                                .write_atomic(path, &make_outbox_record(acked_seq)[..])
+                                .expect("repair write_atomic failed");
+                        }
+                    }
+                }
+                Err(_) => {
+                    lost_acks += 1;
+                    fs
+                        .write_atomic(path, &make_outbox_record(acked_seq)[..])
+                        .expect("repair write_atomic failed");
+                }
+            }
+            fs.set_faults(saved_faults);
+        }
+    }
+
+    Bug2Result { torn_reads, lost_acks, recovered_seq: acked_seq, trace_hash }
+}
+
+// =================================================================================================
+// Scenario 3: Real Borg Bug `0160557d` + `b2175c9a` — Bounded 4 KiB dual-pipe deadlock & EPIPE cap
+// =================================================================================================
+// Pre-fix sequential drain (read all stdout before reading stderr) deadlocks when a tool writes
+// >4 KiB to stderr before closing stdout. Fixed concurrent dual-pipe drain polls both pipes
+// non-blockingly and enforces output limits cleanly via `close_read()` (`EPIPE`).
+
+struct Bug3Result {
+    deadlocked: bool,
+    stdout_ok: bool,
+    stderr_ok: bool,
+    epipe_cap_ok: bool,
+    trace_hash: u64
+}
+
+fn make_pattern(seed: u64, len: u64) -> []u8 {
+    mut rng := sim::SimRng::new(seed);
+    mut out := []u8();
+    for _ in len {
+        out.push((65 + rng.range(26)).u8());
+    }
+    out
+}
+
+fn run_bug3_dual_pipe(seed: u64, use_fix: bool) -> Bug3Result {
+    faults := sim::ProcFaults {
+        pipe_cap_bytes: 4096,
+        chunk_max_bytes: 768,
+        max_chunk_delay_ms: 3,
+        stall_pct: 40,
+    };
+    stdout_expected := make_pattern(seed ^ 0x301, 10240);
+    stderr_expected := make_pattern(seed ^ 0x302, 10240);
+
+    stdout_pipe := sim::SimPipe::new(faults.pipe_cap_bytes);
+    stderr_pipe := sim::SimPipe::new(faults.pipe_cap_bytes);
+
+    mut deadlocked := false;
+    mut stdout_got := []u8();
+    mut stderr_got := []u8();
+
+    _ := task_scope(|s| {
+        out_child := stdout_pipe.clone_handle();
+        err_child := stderr_pipe.clone_handle();
+        exp_out := stdout_expected.clone();
+        exp_err := stderr_expected.clone();
+        child_task := s.spawn([move out_child, move err_child, move exp_out, move exp_err, &seed, &faults] || {
+            // Virtual-clock write timeout of 1500 ms catches deadlock cleanly in <1 ms wall time!
+            sim::run_sim_child(
+                seed ^ 0x303,
+                faults,
+                &out_child,
+                &err_child,
+                &exp_out[..],
+                &exp_err[..],
+                1500
+            ).ignore();
+        });
+
+        mut chunk := [0u8; 512];
+        if !use_fix {
+            // BUG: drain stdout completely before ever touching stderr -> 4 KiB pipe deadlock!
+            loop {
+                match stdout_pipe.read(&mut chunk[..], 1500) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        for i in n {
+                            stdout_got.push(chunk[i]);
+                        }
+                    }
+                    Err(.TimedOut) => {
+                        deadlocked = true;
+                        child_task.cancel();
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !deadlocked {
+                loop {
+                    match stderr_pipe.read(&mut chunk[..], 1500) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            for i in n {
+                                stderr_got.push(chunk[i]);
+                            }
+                        }
+                        Err(.TimedOut) => {
+                            deadlocked = true;
+                            child_task.cancel();
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        } else {
+            // FIX: concurrent dual-pipe non-blocking poll drains both stdout and stderr!
+            mut out_eof := false;
+            mut err_eof := false;
+            while !out_eof || !err_eof {
+                mut progressed := false;
+                if !out_eof {
+                    match stdout_pipe.try_read(&mut chunk[..]) {
+                        Some(0) => {
+                            out_eof = true;
+                            progressed = true;
+                        }
+                        Some(n) => {
+                            for i in n {
+                                stdout_got.push(chunk[i]);
+                            }
+                            progressed = true;
+                        }
+                        None => {}
+                    }
+                }
+                if !err_eof {
+                    match stderr_pipe.try_read(&mut chunk[..]) {
+                        Some(0) => {
+                            err_eof = true;
+                            progressed = true;
+                        }
+                        Some(n) => {
+                            for i in n {
+                                stderr_got.push(chunk[i]);
+                            }
+                            progressed = true;
+                        }
+                        None => {}
+                    }
+                }
+                if !progressed {
+                    sim::sleep_ms(1).ignore();
+                }
+            }
+        }
+        _ := child_task.join();
+    });
+
+    stdout_ok := stdout_got == stdout_expected;
+    stderr_ok := stderr_got == stderr_expected;
+
+    // Also verify early `close_read()` output cap delivers EPIPE cleanly without hanging child!
+    mut epipe_cap_ok := false;
+    if use_fix {
+        p_out := sim::SimPipe::new(1024);
+        p_err := sim::SimPipe::new(1024);
+        big := make_pattern(seed ^ 0x304, 16384);
+        mut child_finished := false;
+        _ := task_scope(|s| {
+            c_out := p_out.clone_handle();
+            c_err := p_err.clone_handle();
+            big_c := big.clone();
+            t := s.spawn([move c_out, move c_err, move big_c, &seed, &faults] || -> bool {
+                res := sim::run_sim_child(
+                    seed ^ 0x305,
+                    faults,
+                    &c_out,
+                    &c_err,
+                    &big_c[..],
+                    &[]u8()[..],
+                    1000
+                );
+                if Ok(_) := res {
+                    return true;
+                }
+                false
+            });
+            mut buf := [0u8; 512];
+            p_out.read(&mut buf[..], 1000).ignore();
+            // Enforce output cap by closing read end -> writer gets EPIPE and finishes cleanly!
+            p_out.close_read();
+            p_err.close_read();
+            child_finished = t.join();
+        });
+        epipe_cap_ok = child_finished;
+    }
+
+    mut h: u64 = 3;
+    h = digest_bytes(h, &stdout_got[..]);
+    h = digest_bytes(h, &stderr_got[..]);
+    Bug3Result { deadlocked, stdout_ok, stderr_ok, epipe_cap_ok, trace_hash: h }
+}
+
+// =================================================================================================
+// Scenario 4: Full Simulated Borg Daemon Loop + Graceful `Task::cancel()` Shutdown
+// =================================================================================================
+// Runs acceptor task + 4 concurrent clients over `SimNet`, each turn invokes a simulated tool
+// over `SimPipe`, commits durable state via `SimFs::write_atomic`, and sends reply.
+// While in-flight handlers are active, shutdown cancels ONLY the acceptor task (`accept_t.cancel()`)
+// — verifying acceptor wakes immediately while all in-flight turns finish and survive `fs.crash()`.
+
+struct DaemonResult {
+    accepted: u64,
+    completed: u64,
+    accept_cancelled: bool,
+    durable_ok: bool,
+    trace_hash: u64,
+    end_ms: u64
+}
+
+fn run_borg_daemon_sim(seed: u64) -> DaemonResult {
+    net := sim::SimNet::with_faults(
+        seed ^ 0x401,
+        sim::NetFaults {
+            min_delay_ms: 2,
+            max_delay_ms: 10,
+            chunk_split_pct: 75,
+            reset_pct: 0,
+            accept_delay_ms: 2,
+        }
+    );
+    fs := sim::SimFs::with_faults(
+        seed ^ 0x402,
+        sim::FsFaults {
+            short_write_pct: 30,
+            enospc_pct: 5,
+            io_err_pct: 0,
+            max_latency_ms: 2,
+            reorder_unsynced: true,
+        }
+    );
+    Ok(listener) := net.listen("borgd.sock") else {
+        panic("listen borgd.sock failed");
+    };
+
+    log_mu := rc::Arc::new(Mutex::new([]u64()));
+    accepted_atomic := rc::Arc::new(Atomic::new(0u64));
+    completed_atomic := rc::Arc::new(Atomic::new(0u64));
+    mut accept_cancelled := false;
+    client_count: u64 = 4;
+
+    _ := task_scope(|s| {
+        // Spawn acceptor task: handles incoming clients by spawning handler tasks in the scope.
+        // We track accepted count via Atomic and handle each accepted stream in a child task.
+        // To let in-flight handlers finish after `accept_t.cancel()`, we push accepted streams
+        // to a small queue and spawn a dispatcher/worker pool, or run a worker per client.
+        queue_mu := rc::Arc::new(Mutex::new([]sim::SimStream()));
+        queue_cv := rc::Arc::new(sync::Condition::new());
+        accept_done := rc::Arc::new(Atomic::new(0u64));
+
+        // 2 worker tasks draining accepted connections (keep running after accept_t.cancel()!).
+        for w in 2 {
+            qmu := queue_mu.clone();
+            qcv := queue_cv.clone();
+            adone := accept_done.clone();
+            fs_w := fs.clone_handle();
+            comp_w := completed_atomic.clone();
+            lmu := log_mu.clone();
+            _ := s.spawn([move qmu, move qcv, move adone, move fs_w, move comp_w, move lmu, &seed, move w] || {
+                loop {
+                    mut conn_opt: sim::SimStream? = None;
+                    mut done := false;
+                    qcv
+                        .get()
+                        .wait(qmu.get(), |q| (
+                            q.len() > 0
+                        ) || (adone.get().load() != 0), |q| -> u64 {
+                        if q.len() > 0 {
+                            conn_opt = Some(q.remove(0));
+                            1
+                        } else {
+                            done = adone.get().load() != 0;
+                            0
+                        }
+                    }).ignore();
+                    if Some(conn) := conn_opt {
+                        mut pbuf := []u8();
+                        if Ok(Some(req)) := read_line(&conn, &mut pbuf, 2000) {
+                            // Simulate tool subprocess execution over bounded SimPipe.
+                            sp_out := sim::SimPipe::new(2048);
+                            sp_err := sim::SimPipe::new(2048);
+                            tool_out := f"TOOL_OK:{req}".bytes().to_vec();
+                            sim::run_sim_child(
+                                seed ^ (0x500 + w),
+                                sim::ProcFaults {
+                                    pipe_cap_bytes: 2048,
+                                    chunk_max_bytes: 64,
+                                    max_chunk_delay_ms: 2,
+                                    stall_pct: 10,
+                                },
+                                &sp_out,
+                                &sp_err,
+                                &tool_out[..],
+                                &[]u8()[..],
+                                1000
+                            ).ignore();
+                            mut rbuf := [0u8; 256];
+                            mut tool_res := []u8();
+                            loop {
+                                match sp_out.try_read(&mut rbuf[..]) {
+                                    Some(0) => break,
+                                    Some(n) => {
+                                        for i in n {
+                                            tool_res.push(rbuf[i]);
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                            // Persist turn state atomically to SimFs (retry transient ENOSPC).
+                            jpath := f"/var/borg/turn_{req}.state";
+                            mut tries: u64 = 0;
+                            while tries < 8 {
+                                match fs_w.write_atomic(&jpath, &tool_res[..]) {
+                                    Ok(_) => break,
+                                    Err(_) => {
+                                        tries += 1;
+                                    }
+                                }
+                            }
+                            // Write response back over faulted SimNet.
+                            reply := f"REPLY:{tool_res.to_text_lossy()}\n";
+                            conn.write_all(reply.bytes()).ignore();
+                            conn.close_write();
+                            _ := comp_w.get().fetch_add(1);
+                            ev_t := sim::now_ms();
+                            lmu.get().lock(|lg| {
+                                lg.push(ev_t);
+                            });
+                        }
+                        conn.close();
+                    } else if done {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // Acceptor task: waits forever in `listener.accept()` until `accept_t.cancel()` wakes it!
+        qmu_a := queue_mu.clone();
+        qcv_a := queue_cv.clone();
+        acc_a := accepted_atomic.clone();
+        adone_a := accept_done.clone();
+        accept_t := s.spawn([&listener, move qmu_a, move qcv_a, move acc_a, move adone_a] || -> bool {
+            mut was_cancelled := false;
+            loop {
+                match listener.accept() {
+                    Ok(stream) => {
+                        _ := acc_a.get().fetch_add(1);
+                        qmu_a.get().lock([move stream] |q| {
+                            q.push(stream);
+                        });
+                        qcv_a.get().notify_one();
+                    }
+                    Err(.Cancelled) => {
+                        was_cancelled = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            adone_a.get().store(1);
+            qcv_a.get().notify_all();
+            was_cancelled
+        });
+
+        // Spawn 4 clients connecting at staggered virtual times.
+        for cid in client_count {
+            net_c := net.clone_handle();
+            _ := s.spawn([move net_c, &seed, move cid] || {
+                mut rng := sim::SimRng::new(seed ^ (0x600 + cid));
+                sim::sleep_ms(cid * 5 + rng.range(4)).ignore();
+                Ok(conn) := net_c.connect("borgd.sock") else {
+                    panic("client connect failed");
+                };
+                msg := f"req_{cid}\n";
+                conn.write_all(msg.bytes()).ignore();
+                conn.close_write();
+                mut pbuf := []u8();
+                Ok(Some(resp)) := read_line(&conn, &mut pbuf, 3000) else {
+                    panic("client missing reply");
+                };
+                expected := f"REPLY:TOOL_OK:req_{cid}";
+                assert(resp == expected);
+                conn.close();
+            });
+        }
+
+        // Wait until all 4 clients are accepted (while handlers are still mid-flight!),
+        // then cancel ONLY the acceptor task (`accept_t.cancel()`).
+        while accepted_atomic.get().load() < client_count {
+            sim::sleep_ms(1).ignore();
+        }
+        // Give acceptor one tick to re-enter blocking `listener.accept()`.
+        sim::sleep_ms(2).ignore();
+        accept_t.cancel();
+        accept_cancelled = accept_t.join();
+        // Workers continue and complete all in-flight turns before task_scope exits!
+    });
+
+    listener.shutdown();
+
+    // Simulate power loss after graceful shutdown and verify all 4 durable records survived!
+    fs.crash();
+    fs.set_faults(sim::fs_faults_clean());
+    mut durable_ok := true;
+    mut h: u64 = 4;
+    for cid in client_count {
+        jpath := f"/var/borg/turn_req_{cid}.state";
+        expected := f"TOOL_OK:req_{cid}";
+        match fs.read_file(&jpath) {
+            Ok(bytes) => {
+                if bytes.to_text_lossy() != expected {
+                    durable_ok = false;
+                }
+                h = digest_bytes(h, &bytes[..]);
+            }
+            Err(_) => {
+                durable_ok = false;
+            }
+        }
+    }
+    log_mu.get().lock(|lg| {
+        for i in lg.len() {
+            h = digest_mix(h, lg[i]);
+        }
+    });
+
+    DaemonResult {
+        accepted: accepted_atomic.get().load(),
+        completed: completed_atomic.get().load(),
+        accept_cancelled,
+        durable_ok,
+        trace_hash: h,
+        end_ms: sim::now_ms(),
+    }
+}
+
+fn main() {
+    seed := sim::env_seed(42);
+    mut total_hash := digest_mix(0x9e3779b97f4a7c15, seed);
+
+    // 1. Reproduce Bug 1 (88a493b3) with pre-fix code, verify fix across 25 seeds.
+    b1_bug := run_bug1_steer_mid_tool(seed, false);
+    assert(b1_bug.lost_tools == 1);
+    assert(b1_bug.completed_tools == 0);
+    total_hash = digest_mix(total_hash, b1_bug.trace_hash);
+
+    mut b1_fix_ok: u64 = 0;
+    for k in 25 {
+        r := run_bug1_steer_mid_tool(seed.wrap_add(k * 97), true);
+        assert(r.lost_tools == 0);
+        assert(r.completed_tools == 1);
+        assert(r.steers_delivered == 1);
+        total_hash = digest_mix(total_hash, r.trace_hash);
+        b1_fix_ok += 1;
+    }
+
+    // 2. Reproduce Bug 2 (18f864fa + efb27694) with pre-fix code, verify fix across 25 seeds.
+    mut b2_bug_hits: u64 = 0;
+    for k in 10 {
+        r := run_bug2_crash_outbox(seed.wrap_add(k * 31), false);
+        b2_bug_hits += r.torn_reads + r.lost_acks;
+        total_hash = digest_mix(total_hash, r.trace_hash);
+    }
+    assert(b2_bug_hits > 0);
+
+    mut b2_fix_ok: u64 = 0;
+    for k in 25 {
+        r := run_bug2_crash_outbox(seed.wrap_add(k * 31), true);
+        assert(r.torn_reads == 0);
+        assert(r.lost_acks == 0);
+        assert(r.recovered_seq > 0);
+        total_hash = digest_mix(total_hash, r.trace_hash);
+        b2_fix_ok += 1;
+    }
+
+    // 3. Reproduce Bug 3 (0160557d + b2175c9a) with pre-fix code, verify fix across 15 seeds.
+    b3_bug := run_bug3_dual_pipe(seed, false);
+    assert(b3_bug.deadlocked);
+    total_hash = digest_mix(total_hash, b3_bug.trace_hash);
+
+    mut b3_fix_ok: u64 = 0;
+    for k in 15 {
+        r := run_bug3_dual_pipe(seed.wrap_add(k * 53), true);
+        assert(!r.deadlocked);
+        assert(r.stdout_ok);
+        assert(r.stderr_ok);
+        assert(r.epipe_cap_ok);
+        total_hash = digest_mix(total_hash, r.trace_hash);
+        b3_fix_ok += 1;
+    }
+
+    // 4. Full simulated Borg daemon loop + graceful `Task::cancel()` accept wakeup.
+    d := run_borg_daemon_sim(seed);
+    assert(d.accepted == 4);
+    assert(d.completed == 4);
+    assert(d.accept_cancelled);
+    assert(d.durable_ok);
+    total_hash = digest_mix(total_hash, d.trace_hash);
+
+    println(
+        f"dst seed={seed} bug1=repro+fix({b1_fix_ok}) bug2=repro({b2_bug_hits})+fix({b2_fix_ok}) bug3=repro+fix({b3_fix_ok}) daemon=ok(acc={d.accepted},done={d.completed},cancel={d.accept_cancelled},durable={d.durable_ok}) t={d.end_ms}ms digest={total_hash}"
+    );
+}

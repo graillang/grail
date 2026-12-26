@@ -1433,6 +1433,12 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     `compare_exchange`, and `compare_exchange_weak` (and their ordering variants) are available.
 - **Channels (`lib/chan`):** Bounded MPMC `chan::bounded<T>(capacity)` with `send`, `try_send`,
   `send_until`, `recv`, `try_recv`, `recv_until`, `close`, `is_closed`, `select2`, and `select_any`.
+- **Deterministic simulation testing (`lib/sim`):** Zero-libc fault-injecting virtual I/O
+  integrated with `GRAIL_TEST_SCHED_SEED` and virtual time: `sim::env_seed`, `sim::now_ms`,
+  `sim::sleep_ms`, `sim::SimRng`, crash-consistent `sim::SimFs` (`sim::FsFaults`, `write_atomic`,
+  `crash`), virtual TCP `sim::SimNet` / `sim::SimListener` / `sim::SimStream` (`io::Read` +
+  `io::Write`, `sim::NetFaults`, `partition`/`heal`, cancellable `accept`), and bounded-pipe
+  subprocess simulation `sim::SimPipe` / `sim::run_sim_child` (`sim::ProcFaults`).
 
 ```grl
 use chan;

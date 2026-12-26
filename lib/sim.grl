@@ -1,0 +1,1406 @@
+module sim;
+
+// Deterministic Simulation Testing (DST) primitives integrated with Grail's
+// `GRAIL_TEST_SCHED_SEED` scheduler and virtual clock (`time::now`, `time::sleep_cancellable_ms`,
+// `sync::Condition::wait_until`, `Task::cancel`).
+//
+// Zero libc dependencies: compiles cleanly on all Grail targets and reproduces disk, network,
+// and pipe fault/ordering bugs deterministically from a single 64-bit seed.
+
+use env;
+use io;
+use rc;
+use sync;
+use time;
+
+pub const ERR_IO: u64 = 5;
+pub const ERR_ENOSPC: u64 = 28;
+pub const ERR_EPIPE: u64 = 32;
+pub const ERR_ECONNRESET: u64 = 104;
+pub const ERR_ECONNREFUSED: u64 = 111;
+
+// ---- Seed & deterministic PRNG -----------------------------------------------------------------
+
+// Parse `GRAIL_TEST_SCHED_SEED` when set (matching the runtime test scheduler's decimal u64
+// parser), falling back to `default_seed` when unset or invalid.
+pub fn env_seed(default_seed: u64) -> u64 {
+    if Some(raw) := env::var("GRAIL_TEST_SCHED_SEED") {
+        b := raw.bytes();
+        if b.len() > 0 {
+            mut n: u64 = 0;
+            mut ok := true;
+            for i in b.len() {
+                c := b[i];
+                if (c < 48) || (c > 57) {
+                    ok = false;
+                    break;
+                }
+                if (n > 1844674407370955161) || ((n == 1844674407370955161) && (c > 53)) {
+                    ok = false;
+                    break;
+                }
+                n = n * 10 + (c - 48).u64();
+            }
+            if ok {
+                return n;
+            }
+        }
+    }
+    default_seed
+}
+
+// Current monotonic milliseconds (virtual clock when `GRAIL_TEST_SCHED_SEED` is set).
+pub fn now_ms() -> u64 {
+    time::now().millis()
+}
+
+// Sleep on the active clock (instantaneous virtual-time advance under `GRAIL_TEST_SCHED_SEED`),
+// waking immediately on `Task::cancel()` or `scope.cancel()`.
+pub fn sleep_ms(ms: u64) -> io::Error!() {
+    if ms == 0 {
+        return ();
+    }
+    match time::sleep_cancellable_ms(ms) {
+        Ok(_) => (),
+        Err(.Cancelled) => io::Error::Cancelled,
+        Err(.TimedOut) => io::Error::TimedOut,
+    }
+}
+
+fn mix64(x_in: u64) -> u64 {
+    mut z := x_in.wrap_add(11400714819323198485);
+    z = (z ^ (z >> 30)).wrap_mul(13787848793156543929);
+    z = (z ^ (z >> 27)).wrap_mul(10723151780598845931);
+    z ^ (z >> 31)
+}
+
+$copy pub struct SimRng {
+    state: u64
+}
+
+impl SimRng {
+    pub fn new(seed: u64) -> SimRng {
+        s := mix64(seed);
+        SimRng { state: if s == 0 { 1 } else { s } }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        mut x := self.state;
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        self.state = if x == 0 { 1 } else { x };
+        self.state.wrap_mul(2685821657736338717)
+    }
+
+    pub fn range(&mut self, bound: u64) -> u64 {
+        if bound <= 1 {
+            return 0;
+        }
+        self.next_u64() % bound
+    }
+
+    pub fn chance_pct(&mut self, pct: u64) -> bool {
+        if pct == 0 {
+            return false;
+        }
+        if pct >= 100 {
+            return true;
+        }
+        self.range(100) < pct
+    }
+
+    pub fn fork(&mut self, tag: u64) -> SimRng {
+        SimRng::new(self.next_u64() ^ mix64(tag))
+    }
+}
+
+// ---- SimFs: crash-consistent fault-injecting virtual filesystem --------------------------------
+
+$copy pub struct FsFaults {
+    pub short_write_pct: u64,
+    pub enospc_pct: u64,
+    pub io_err_pct: u64,
+    pub max_latency_ms: u64,
+    pub reorder_unsynced: bool
+}
+
+pub fn fs_faults_clean() -> FsFaults {
+    FsFaults {
+        short_write_pct: 0,
+        enospc_pct: 0,
+        io_err_pct: 0,
+        max_latency_ms: 0,
+        reorder_unsynced: false,
+    }
+}
+
+struct FsFile {
+    path: string,
+    data: []u8,
+    synced: bool
+}
+
+struct FsInner {
+    rng: SimRng,
+    faults: FsFaults,
+    durable: []FsFile,
+    volatile: []FsFile,
+    dirty_paths: []string,
+    ops_count: u64,
+    crashes: u64
+}
+
+fn fs_find(list: &[FsFile], path: &str) -> u64? {
+    for i in list.len() {
+        if list[i].path == path {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn fs_set(list: &mut []FsFile, path: &str, data: &[u8], synced: bool) {
+    if Some(i) := fs_find(&list[..], path) {
+        list[i].data = data.to_vec();
+        list[i].synced = synced;
+        return;
+    }
+    list.push(FsFile { path: path.to_string(), data: data.to_vec(), synced });
+}
+
+fn fs_del(list: &mut []FsFile, path: &str) -> bool {
+    if Some(i) := fs_find(&list[..], path) {
+        _ := list.remove(i);
+        return true;
+    }
+    false
+}
+
+fn fs_mark_dirty(dirty: &mut []string, path: &str) {
+    for i in dirty.len() {
+        if dirty[i] == path {
+            return;
+        }
+    }
+    dirty.push(path.to_string());
+}
+
+fn fs_clear_dirty(dirty: &mut []string, path: &str) {
+    mut i: u64 = 0;
+    while i < dirty.len() {
+        if dirty[i] == path {
+            _ := dirty.remove(i);
+            return;
+        }
+        i += 1;
+    }
+}
+
+pub struct SimFs {
+    inner: rc::Arc<Mutex<FsInner>>
+}
+
+impl SimFs {
+    pub fn new(seed: u64) -> SimFs {
+        SimFs::with_faults(seed, fs_faults_clean())
+    }
+
+    pub fn with_faults(seed: u64, faults: FsFaults) -> SimFs {
+        inner := FsInner {
+            rng: SimRng::new(seed ^ 1001),
+            faults,
+            durable: []FsFile(),
+            volatile: []FsFile(),
+            dirty_paths: []string(),
+            ops_count: 0,
+            crashes: 0,
+        };
+        SimFs { inner: rc::Arc::new(Mutex::new(inner)) }
+    }
+
+    pub fn clone_handle(&self) -> SimFs {
+        SimFs { inner: self.inner.clone() }
+    }
+
+    pub fn set_faults(&self, faults: FsFaults) {
+        self.inner.get().lock(|st| {
+            st.faults = faults;
+        });
+    }
+
+    pub fn ops_count(&self) -> u64 {
+        self.inner.get().lock(|st| st.ops_count)
+    }
+
+    pub fn crash_count(&self) -> u64 {
+        self.inner.get().lock(|st| st.crashes)
+    }
+
+    fn maybe_delay(&self) -> io::Error!() {
+        delay := self.inner.get().lock(|st| {
+            if st.faults.max_latency_ms == 0 {
+                0
+            } else {
+                st.rng.range(st.faults.max_latency_ms + 1)
+            }
+        });
+        sleep_ms(delay)
+    }
+
+    // Write bytes to the volatile page cache (NOT durable until `sync_file` + `sync_dir`).
+    // Returns bytes accepted (may be short when `short_write_pct > 0`).
+    pub fn write_file(&self, path: &str, data: &[u8]) -> io::Error!u64 {
+        self.maybe_delay()?;
+        mut err_code: u64 = 0;
+        mut wrote: u64 = 0;
+        self.inner.get().lock(|st| {
+            st.ops_count += 1;
+            if st.rng.chance_pct(st.faults.enospc_pct) {
+                err_code = ERR_ENOSPC;
+                return;
+            }
+            if st.rng.chance_pct(st.faults.io_err_pct) {
+                err_code = ERR_IO;
+                return;
+            }
+            mut n := data.len();
+            if (n > 1) && st.rng.chance_pct(st.faults.short_write_pct) {
+                n = 1 + st.rng.range(n - 1);
+            }
+            fs_set(&mut st.volatile, path, &data[0..n], false);
+            fs_mark_dirty(&mut st.dirty_paths, path);
+            wrote = n;
+        });
+        if err_code != 0 {
+            return io::Error::Other(err_code);
+        }
+        wrote
+    }
+
+    // Write all bytes to volatile cache, retrying short writes. Still un-fsynced until `sync_file`.
+    pub fn write_all(&self, path: &str, data: &[u8]) -> io::Error!() {
+        self.maybe_delay()?;
+        mut err_code: u64 = 0;
+        self.inner.get().lock(|st| {
+            st.ops_count += 1;
+            if st.rng.chance_pct(st.faults.enospc_pct) {
+                err_code = ERR_ENOSPC;
+                return;
+            }
+            if st.rng.chance_pct(st.faults.io_err_pct) {
+                err_code = ERR_IO;
+                return;
+            }
+            fs_set(&mut st.volatile, path, data, false);
+            fs_mark_dirty(&mut st.dirty_paths, path);
+        });
+        if err_code != 0 {
+            return io::Error::Other(err_code);
+        }
+        ()
+    }
+
+    // Flush one file's bytes from volatile cache to durable storage (models `fsync`/`fdatasync`).
+    pub fn sync_file(&self, path: &str) -> io::Error!() {
+        self.maybe_delay()?;
+        mut err_code: u64 = 0;
+        mut missing := false;
+        self.inner.get().lock(|st| {
+            st.ops_count += 1;
+            if st.rng.chance_pct(st.faults.io_err_pct) {
+                err_code = ERR_IO;
+                return;
+            }
+            if Some(i) := fs_find(&st.volatile[..], path) {
+                st.volatile[i].synced = true;
+                bytes := st.volatile[i].data.clone();
+                fs_set(&mut st.durable, path, &bytes[..], true);
+                fs_clear_dirty(&mut st.dirty_paths, path);
+            } else {
+                missing = true;
+            }
+        });
+        if err_code != 0 {
+            return io::Error::Other(err_code);
+        }
+        if missing {
+            return io::Error::NotFound;
+        }
+        ()
+    }
+
+    // Rename in volatile directory table (NOT durable across crash until `sync_dir`).
+    pub fn rename(&self, from: &str, to: &str) -> io::Error!() {
+        self.maybe_delay()?;
+        mut missing := false;
+        mut err_code: u64 = 0;
+        self.inner.get().lock(|st| {
+            st.ops_count += 1;
+            if st.rng.chance_pct(st.faults.io_err_pct) {
+                err_code = ERR_IO;
+                return;
+            }
+            if Some(i) := fs_find(&st.volatile[..], from) {
+                bytes := st.volatile[i].data.clone();
+                was_synced := st.volatile[i].synced;
+                _ := st.volatile.remove(i);
+                fs_set(&mut st.volatile, to, &bytes[..], was_synced);
+                fs_clear_dirty(&mut st.dirty_paths, from);
+                if was_synced {
+                    fs_clear_dirty(&mut st.dirty_paths, to);
+                } else {
+                    fs_mark_dirty(&mut st.dirty_paths, to);
+                }
+            } else {
+                missing = true;
+            }
+        });
+        if err_code != 0 {
+            return io::Error::Other(err_code);
+        }
+        if missing {
+            return io::Error::NotFound;
+        }
+        ()
+    }
+
+    // Commit directory entries (renames & removals) to durable storage.
+    // Only files whose data was already `sync_file`'d have their new bytes committed here;
+    // unsynced files keep their prior durable bytes (or remain absent on disk) until synced.
+    pub fn sync_dir(&self) -> io::Error!() {
+        self.maybe_delay()?;
+        mut err_code: u64 = 0;
+        self.inner.get().lock(|st| {
+            st.ops_count += 1;
+            if st.rng.chance_pct(st.faults.io_err_pct) {
+                err_code = ERR_IO;
+                return;
+            }
+            mut next_dur := []FsFile();
+            for i in st.volatile.len() {
+                if st.volatile[i].synced {
+                    next_dur.push(
+                        FsFile {
+                            path: st.volatile[i].path.clone(),
+                            data: st.volatile[i].data.clone(),
+                            synced: true,
+                        }
+                    );
+                } else if Some(di) := fs_find(&st.durable[..], &st.volatile[i].path) {
+                    next_dur.push(
+                        FsFile {
+                            path: st.durable[di].path.clone(),
+                            data: st.durable[di].data.clone(),
+                            synced: true,
+                        }
+                    );
+                }
+            }
+            st.durable = next_dur;
+        });
+        if err_code != 0 {
+            return io::Error::Other(err_code);
+        }
+        ()
+    }
+
+    // Crash-safe atomic write protocol: write tmp -> sync_file(tmp) -> rename(tmp, path) -> sync_dir().
+    // If any step fails with ENOSPC/EIO or a crash happens mid-flight, `path` holds either the
+    // intact previous contents or the intact new contents — never partial/torn bytes.
+    pub fn write_atomic(&self, path: &str, data: &[u8]) -> io::Error!() {
+        tmp := f"{path}.tmp";
+        self.write_all(&tmp, data)?;
+        self.sync_file(&tmp)?;
+        self.rename(&tmp, path)?;
+        self.sync_dir()?;
+        ()
+    }
+
+    pub fn read_file(&self, path: &str) -> io::Error![]u8 {
+        self.maybe_delay()?;
+        mut found := false;
+        mut out := []u8();
+        mut err_code: u64 = 0;
+        self.inner.get().lock(|st| {
+            st.ops_count += 1;
+            if st.rng.chance_pct(st.faults.io_err_pct) {
+                err_code = ERR_IO;
+                return;
+            }
+            if Some(i) := fs_find(&st.volatile[..], path) {
+                out = st.volatile[i].data.clone();
+                found = true;
+            }
+        });
+        if err_code != 0 {
+            return io::Error::Other(err_code);
+        }
+        if !found {
+            return io::Error::NotFound;
+        }
+        out
+    }
+
+    pub fn exists(&self, path: &str) -> bool {
+        self.inner.get().lock(|st| fs_find(&st.volatile[..], path).is_some())
+    }
+
+    pub fn remove_file(&self, path: &str) -> io::Error!() {
+        self.maybe_delay()?;
+        mut existed := false;
+        self.inner.get().lock(|st| {
+            st.ops_count += 1;
+            existed = fs_del(&mut st.volatile, path);
+            if existed {
+                fs_mark_dirty(&mut st.dirty_paths, path);
+            }
+        });
+        if !existed {
+            return io::Error::NotFound;
+        }
+        ()
+    }
+
+    // Simulate sudden power loss / SIGKILL: drop un-fsynced volatile state back to durable disk.
+    // When `reorder_unsynced` is true, dirty un-fsynced files may either revert completely or
+    // persist as seeded torn prefixes (modelling un-ordered page-cache writeback).
+    pub fn crash(&self) {
+        self.inner.get().lock(|st| {
+            st.crashes += 1;
+            mut recovered := []FsFile();
+            for i in st.durable.len() {
+                recovered.push(
+                    FsFile {
+                        path: st.durable[i].path.clone(),
+                        data: st.durable[i].data.clone(),
+                        synced: true,
+                    }
+                );
+            }
+            if st.faults.reorder_unsynced {
+                for di in st.dirty_paths.len() {
+                    dp := st.dirty_paths[di].clone();
+                    if Some(vi) := fs_find(&st.volatile[..], &dp) {
+                        vlen := st.volatile[vi].data.len();
+                        // 50% chance a dirty un-fsynced file leaves a torn prefix on disk
+                        if (vlen > 1) && st.rng.chance_pct(50) {
+                            cut := 1 + st.rng.range(vlen - 1);
+                            torn := st.volatile[vi].data[0..cut].to_vec();
+                            fs_set(&mut recovered, &dp, &torn[..], true);
+                        }
+                    }
+                }
+            }
+            // Also restore durable view from recovered (disk state after crash/reboot)
+            mut dur_copy := []FsFile();
+            for i in recovered.len() {
+                dur_copy.push(
+                    FsFile {
+                        path: recovered[i].path.clone(),
+                        data: recovered[i].data.clone(),
+                        synced: true,
+                    }
+                );
+            }
+            st.volatile = recovered;
+            st.durable = dur_copy;
+            st.dirty_paths.clear();
+        });
+    }
+}
+
+// ---- SimNet: deterministic virtual-time fault-injecting in-memory network ----------------------
+
+$copy pub struct NetFaults {
+    pub min_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub chunk_split_pct: u64,
+    pub reset_pct: u64,
+    pub accept_delay_ms: u64
+}
+
+pub fn net_faults_clean() -> NetFaults {
+    NetFaults {
+        min_delay_ms: 0,
+        max_delay_ms: 0,
+        chunk_split_pct: 0,
+        reset_pct: 0,
+        accept_delay_ms: 0,
+    }
+}
+
+struct NetChunk {
+    deliver_at_ms: u64,
+    data: []u8,
+    offset: u64
+}
+
+struct ChannelHalf {
+    chunks: []NetChunk,
+    closed: bool,
+    reset: bool
+}
+
+struct PipeEnd {
+    mu: Mutex<ChannelHalf>,
+    cv: sync::Condition
+}
+
+impl PipeEnd {
+    fn new() -> rc::Arc<PipeEnd> {
+        rc::Arc::new(
+            PipeEnd {
+                mu: Mutex::new(ChannelHalf { chunks: []NetChunk(), closed: false, reset: false }),
+                cv: sync::Condition::new(),
+            }
+        )
+    }
+}
+
+pub struct SimStream {
+    rx: rc::Arc<PipeEnd>,
+    tx: rc::Arc<PipeEnd>,
+    net: rc::Arc<Mutex<NetInner>>,
+    peer_addr: string
+}
+
+struct ListenerState {
+    addr: string,
+    backlog: []SimStream,
+    closed: bool
+}
+
+struct ListenerBox {
+    mu: Mutex<ListenerState>,
+    cv: sync::Condition
+}
+
+pub struct SimListener {
+    box_: rc::Arc<ListenerBox>,
+    net: rc::Arc<Mutex<NetInner>>,
+    addr: string
+}
+
+struct ListenerEntry {
+    addr: string,
+    box_: rc::Arc<ListenerBox>
+}
+
+struct NetInner {
+    rng: SimRng,
+    faults: NetFaults,
+    listeners: []ListenerEntry,
+    partitioned: []string
+}
+
+fn net_is_partitioned(list: &[string], addr: &str) -> bool {
+    for i in list.len() {
+        if list[i] == addr {
+            return true;
+        }
+    }
+    false
+}
+
+pub struct SimNet {
+    inner: rc::Arc<Mutex<NetInner>>
+}
+
+impl SimNet {
+    pub fn new(seed: u64) -> SimNet {
+        SimNet::with_faults(seed, net_faults_clean())
+    }
+
+    pub fn with_faults(seed: u64, faults: NetFaults) -> SimNet {
+        inner := NetInner {
+            rng: SimRng::new(seed ^ 2002),
+            faults,
+            listeners: []ListenerEntry(),
+            partitioned: []string(),
+        };
+        SimNet { inner: rc::Arc::new(Mutex::new(inner)) }
+    }
+
+    pub fn clone_handle(&self) -> SimNet {
+        SimNet { inner: self.inner.clone() }
+    }
+
+    pub fn set_faults(&self, faults: NetFaults) {
+        self.inner.get().lock(|st| {
+            st.faults = faults;
+        });
+    }
+
+    pub fn partition(&self, addr: &str) {
+        self.inner.get().lock(|st| {
+            if !net_is_partitioned(&st.partitioned[..], addr) {
+                st.partitioned.push(addr.to_string());
+            }
+        });
+    }
+
+    pub fn heal(&self, addr: &str) {
+        self.inner.get().lock(|st| {
+            mut i: u64 = 0;
+            while i < st.partitioned.len() {
+                if st.partitioned[i] == addr {
+                    _ := st.partitioned.remove(i);
+                    return;
+                }
+                i += 1;
+            }
+        });
+    }
+
+    pub fn listen(&self, addr: &str) -> io::Error!SimListener {
+        box_ := rc::Arc::new(
+            ListenerBox {
+                mu: Mutex::new(
+                    ListenerState { addr: addr.to_string(), backlog: []SimStream(), closed: false }
+                ),
+                cv: sync::Condition::new(),
+            }
+        );
+        mut dup := false;
+        self.inner.get().lock(|st| {
+            for i in st.listeners.len() {
+                if st.listeners[i].addr == addr {
+                    dup = true;
+                    return;
+                }
+            }
+            st.listeners.push(ListenerEntry { addr: addr.to_string(), box_: box_.clone() });
+        });
+        if dup {
+            return io::Error::AlreadyExists;
+        }
+        SimListener { box_, net: self.inner.clone(), addr: addr.to_string() }
+    }
+
+    pub fn connect(&self, addr: &str) -> io::Error!SimStream {
+        mut found: rc::Arc<ListenerBox>? = None;
+        mut delay: u64 = 0;
+        mut refused := false;
+        self.inner.get().lock(|st| {
+            if net_is_partitioned(&st.partitioned[..], addr) {
+                refused = true;
+                return;
+            }
+            for i in st.listeners.len() {
+                if st.listeners[i].addr == addr {
+                    found = Some(st.listeners[i].box_.clone());
+                    break;
+                }
+            }
+            if st.faults.accept_delay_ms > 0 {
+                delay = st.rng.range(st.faults.accept_delay_ms + 1);
+            }
+        });
+        if refused {
+            return io::Error::Other(ERR_ECONNREFUSED);
+        }
+        Some(lbox) := found else {
+            return io::Error::Other(ERR_ECONNREFUSED);
+        };
+        sleep_ms(delay)?;
+        c_to_s := PipeEnd::new();
+        s_to_c := PipeEnd::new();
+        server_side := SimStream {
+            rx: c_to_s.clone(),
+            tx: s_to_c.clone(),
+            net: self.inner.clone(),
+            peer_addr: addr.to_string(),
+        };
+        client_side := SimStream {
+            rx: s_to_c,
+            tx: c_to_s,
+            net: self.inner.clone(),
+            peer_addr: addr.to_string(),
+        };
+        mut was_closed := false;
+        lbox.get().mu.lock([move server_side, &mut was_closed] |ls| {
+            if ls.closed {
+                was_closed = true;
+            } else {
+                ls.backlog.push(server_side);
+            }
+        });
+        if was_closed {
+            return io::Error::Other(ERR_ECONNREFUSED);
+        }
+        lbox.get().cv.notify_one();
+        client_side
+    }
+}
+
+impl SimListener {
+    pub fn accept(&self) -> io::Error!SimStream {
+        self.accept_timeout(0)
+    }
+
+    pub fn accept_timeout(&self, timeout_ms: u64) -> io::Error!SimStream {
+        deadline := if timeout_ms == 0 { 0 } else { now_ms() + timeout_ms };
+        lb := self.box_.get();
+        loop {
+            mut got: SimStream? = None;
+            mut is_closed := false;
+            wait_res := if deadline
+                == 0 { lb.cv.wait(&lb.mu, |ls| ls.closed || (ls.backlog.len() > 0), |ls| -> u64 {
+                if ls.backlog.len() > 0 {
+                    got = Some(ls.backlog.remove(0));
+                    1
+                } else {
+                    is_closed = ls.closed;
+                    0
+                }
+            }) } else { lb.cv.wait_until(&lb.mu, time::at_ns(
+                deadline * 1_000_000
+            ), |ls| ls.closed || (ls.backlog.len() > 0), |ls| -> u64 {
+                if ls.backlog.len() > 0 {
+                    got = Some(ls.backlog.remove(0));
+                    1
+                } else {
+                    is_closed = ls.closed;
+                    0
+                }
+            }) };
+            match wait_res {
+                Err(.Cancelled) => return io::Error::Cancelled,
+                Err(.TimedOut) => return io::Error::TimedOut,
+                Ok(_) => {
+                    if Some(s) := got {
+                        return s;
+                    }
+                    if is_closed {
+                        return io::Error::Cancelled;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        lb := self.box_.get();
+        lb.mu.lock(|ls| {
+            ls.closed = true;
+        });
+        lb.cv.notify_all();
+        addr := self.addr.clone();
+        self.net.get().lock(|st| {
+            mut i: u64 = 0;
+            while i < st.listeners.len() {
+                if st.listeners[i].addr == addr {
+                    _ := st.listeners.remove(i);
+                    return;
+                }
+                i += 1;
+            }
+        });
+    }
+}
+
+fn net_pop_ready(h: &mut ChannelHalf, now: u64, buf: &mut [u8]) -> u64 {
+    // Preserve FIFO byte stream order on TCP: check head chunk only!
+    if h.chunks.len() == 0 {
+        return 0;
+    }
+    if h.chunks[0].deliver_at_ms > now {
+        return 0;
+    }
+    avail := h.chunks[0].data.len() - h.chunks[0].offset;
+    take := if avail < buf.len() { avail } else { buf.len() };
+    off := h.chunks[0].offset;
+    for i in take {
+        buf[i] = h.chunks[0].data[off + i];
+    }
+    h.chunks[0].offset += take;
+    if h.chunks[0].offset >= h.chunks[0].data.len() {
+        _ := h.chunks.remove(0);
+    }
+    take
+}
+
+impl SimStream {
+    pub fn clone_handle(&self) -> SimStream {
+        SimStream {
+            rx: self.rx.clone(),
+            tx: self.tx.clone(),
+            net: self.net.clone(),
+            peer_addr: self.peer_addr.clone(),
+        }
+    }
+
+    pub fn write(&self, data: &[u8]) -> io::Error!u64 {
+        if data.len() == 0 {
+            return 0;
+        }
+        mut partitioned := false;
+        mut do_reset := false;
+        mut split_pieces := [][]u8();
+        mut delays := []u64();
+        self.net.get().lock(|st| {
+            if net_is_partitioned(&st.partitioned[..], &self.peer_addr) {
+                partitioned = true;
+                return;
+            }
+            if st.rng.chance_pct(st.faults.reset_pct) {
+                do_reset = true;
+                return;
+            }
+            // Seeded chunk fragmentation: splits a write into 2..4 fragments with individual delays
+            if (data.len() > 1) && st.rng.chance_pct(st.faults.chunk_split_pct) {
+                mut pos: u64 = 0;
+                while pos < data.len() {
+                    rem := data.len() - pos;
+                    step := if rem <= 2 { rem } else { 1 + st.rng.range(rem / 2 + 1) };
+                    split_pieces.push(data[pos..pos + step].to_vec());
+                    span := if st.faults.max_delay_ms >= st.faults.min_delay_ms {
+                        st.faults.max_delay_ms - st.faults.min_delay_ms
+                    } else {
+                        0
+                    };
+                    d := st.faults.min_delay_ms + st.rng.range(span + 1);
+                    delays.push(d);
+                    pos += step;
+                }
+            } else {
+                split_pieces.push(data.to_vec());
+                span := if st.faults.max_delay_ms >= st.faults.min_delay_ms {
+                    st.faults.max_delay_ms - st.faults.min_delay_ms
+                } else {
+                    0
+                };
+                delays.push(st.faults.min_delay_ms + st.rng.range(span + 1));
+            }
+        });
+        if partitioned {
+            return io::Error::Other(ERR_ECONNRESET);
+        }
+        tx := self.tx.get();
+        if do_reset {
+            tx.mu.lock(|h| {
+                h.reset = true;
+                h.closed = true;
+            });
+            tx.cv.notify_all();
+            return io::Error::Other(ERR_ECONNRESET);
+        }
+        base_now := now_ms();
+        mut was_closed := false;
+        tx.mu.lock(|h| {
+            if h.closed || h.reset {
+                was_closed = true;
+                return;
+            }
+            // Keep TCP delivery timestamps monotonic per stream!
+            mut prev_at := base_now;
+            if h.chunks.len() > 0 {
+                tail_at := h.chunks[h.chunks.len() - 1].deliver_at_ms;
+                if tail_at > prev_at {
+                    prev_at = tail_at;
+                }
+            }
+            for i in split_pieces.len() {
+                cand := base_now + delays[i];
+                at := if cand > prev_at { cand } else { prev_at };
+                prev_at = at;
+                h
+                    .chunks
+                    .push(NetChunk { deliver_at_ms: at, data: split_pieces[i].clone(), offset: 0 });
+            }
+        });
+        if was_closed {
+            return io::Error::Other(ERR_EPIPE);
+        }
+        tx.cv.notify_all();
+        data.len()
+    }
+
+    pub fn write_all(&self, data: &[u8]) -> io::Error!() {
+        mut sent: u64 = 0;
+        while sent < data.len() {
+            n := self.write(&data[sent..])?;
+            if n == 0 {
+                return io::Error::Other(ERR_EPIPE);
+            }
+            sent += n;
+        }
+        ()
+    }
+
+    // Blocking read (cancellable via `Task::cancel()` / `scope.cancel()`). Returns 0 on clean EOF.
+    pub fn read(&self, buf: &mut [u8]) -> io::Error!u64 {
+        self.read_timeout(buf, 0)
+    }
+
+    // Read available bytes (waiting on the virtual clock for delayed chunks, cancellable via
+    // `Task::cancel()` / `scope.cancel()`). Returns 0 on clean EOF.
+    pub fn read_timeout(&self, buf: &mut [u8], timeout_ms: u64) -> io::Error!u64 {
+        if buf.len() == 0 {
+            return 0;
+        }
+        deadline := if timeout_ms == 0 { 0 } else { now_ms() + timeout_ms };
+        rx := self.rx.get();
+        loop {
+            now := now_ms();
+            mut got: u64 = 0;
+            mut eof := false;
+            mut is_reset := false;
+            mut next_at: u64 = 0;
+            b := &mut buf[..];
+            rx.mu.lock(|h| {
+                got = net_pop_ready(h, now, &mut b[..]);
+                if got > 0 {
+                    return;
+                }
+                if h.chunks.len() > 0 {
+                    next_at = h.chunks[0].deliver_at_ms;
+                    return;
+                }
+                if h.reset {
+                    is_reset = true;
+                } else if h.closed {
+                    eof = true;
+                }
+            });
+            if got > 0 {
+                return got;
+            }
+            if is_reset {
+                return io::Error::Other(ERR_ECONNRESET);
+            }
+            if eof {
+                return 0;
+            }
+            if (deadline != 0) && (now >= deadline) {
+                return io::Error::TimedOut;
+            }
+            mut wake_at := deadline;
+            if (next_at != 0) && ((wake_at == 0) || (next_at < wake_at)) {
+                wake_at = next_at;
+            }
+            had_chunks := next_at != 0;
+            wait_res := if wake_at
+                == 0 {
+                    rx
+                        .cv
+                        .wait(
+                            &rx.mu,
+                            |h| h.closed || h.reset || (h.chunks.len() > 0),
+                            |_h| -> u64 0
+                        )
+                } else if !had_chunks {
+                    rx
+                        .cv
+                        .wait_until(
+                            &rx.mu,
+                            time::at_ns(wake_at * 1_000_000),
+                            |h| h.closed || h.reset || (h.chunks.len() > 0),
+                            |_h| -> u64 0
+                        )
+                } else { // Head chunk is in flight until `next_at`: do NOT wake early on `h.closed` (half-close
+            // EOF only takes effect after queued chunks are delivered); only `h.reset` aborts early.
+            rx
+                .cv
+                .wait_until(
+                    &rx.mu,
+                    time::at_ns(wake_at * 1_000_000),
+                    |h| h.reset || ((h.chunks.len() > 0) && (h.chunks[0].deliver_at_ms < next_at)),
+                    |_h| -> u64 0
+                ) };
+            match wait_res {
+                Err(.Cancelled) => return io::Error::Cancelled,
+                Err(.TimedOut) => {}
+                Ok(_) => {}
+            }
+        }
+    }
+
+    // Non-blocking poll read: returns immediately with None if no chunk has arrived yet at `now_ms()`.
+    pub fn try_read(&self, buf: &mut [u8]) -> io::Error!(u64?) {
+        now := now_ms();
+        rx := self.rx.get();
+        mut got: u64 = 0;
+        mut eof := false;
+        mut is_reset := false;
+        rx.mu.lock(|h| {
+            got = net_pop_ready(h, now, &mut buf[..]);
+            if (got == 0) && (h.chunks.len() == 0) {
+                if h.reset {
+                    is_reset = true;
+                } else if h.closed {
+                    eof = true;
+                }
+            }
+        });
+        if got > 0 {
+            return Some(got);
+        }
+        if is_reset {
+            return io::Error::Other(ERR_ECONNRESET);
+        }
+        if eof {
+            return Some(0);
+        }
+        None
+    }
+
+    pub fn close_write(&self) {
+        tx := self.tx.get();
+        tx.mu.lock(|h| {
+            h.closed = true;
+        });
+        tx.cv.notify_all();
+    }
+
+    pub fn reset(&self) {
+        tx := self.tx.get();
+        tx.mu.lock(|h| {
+            h.reset = true;
+            h.closed = true;
+        });
+        tx.cv.notify_all();
+        rx := self.rx.get();
+        rx.mu.lock(|h| {
+            h.reset = true;
+            h.closed = true;
+        });
+        rx.cv.notify_all();
+    }
+
+    pub fn close(&self) {
+        self.close_write();
+        rx := self.rx.get();
+        rx.mu.lock(|h| {
+            h.closed = true;
+        });
+        rx.cv.notify_all();
+    }
+}
+
+impl io::Read for SimStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Error!u64 {
+        self.read_timeout(buffer, 0)
+    }
+}
+
+impl io::Write for SimStream {
+    fn write(&mut self, data: &[u8]) -> io::Error!u64 {
+        SimStream::write(self, data)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Error!() {
+        SimStream::write_all(self, data)
+    }
+}
+
+// ---- SimProc / SimPipe: deterministic bounded-pipe subprocess simulator ------------------------
+
+$copy pub struct ProcFaults {
+    pub pipe_cap_bytes: u64,
+    pub chunk_max_bytes: u64,
+    pub max_chunk_delay_ms: u64,
+    pub stall_pct: u64
+}
+
+pub fn proc_faults_default() -> ProcFaults {
+    ProcFaults { pipe_cap_bytes: 4096, chunk_max_bytes: 1024, max_chunk_delay_ms: 5, stall_pct: 25 }
+}
+
+struct PipeBuf {
+    cap: u64,
+    buf: []u8,
+    head: u64,
+    write_closed: bool,
+    read_closed: bool
+}
+
+struct SimPipeBox {
+    mu: Mutex<PipeBuf>,
+    cv_read: sync::Condition,
+    cv_write: sync::Condition
+}
+
+pub struct SimPipe {
+    box_: rc::Arc<SimPipeBox>
+}
+
+impl SimPipe {
+    pub fn new(cap_bytes: u64) -> SimPipe {
+        cap := if cap_bytes == 0 { 4096 } else { cap_bytes };
+        SimPipe {
+            box_: rc::Arc::new(
+                SimPipeBox {
+                    mu: Mutex::new(
+                        PipeBuf {
+                            cap,
+                            buf: []u8(),
+                            head: 0,
+                            write_closed: false,
+                            read_closed: false,
+                        }
+                    ),
+                    cv_read: sync::Condition::new(),
+                    cv_write: sync::Condition::new(),
+                }
+            ),
+        }
+    }
+
+    pub fn clone_handle(&self) -> SimPipe {
+        SimPipe { box_: self.box_.clone() }
+    }
+
+    // Write all bytes into the bounded pipe, blocking when full (models POSIX pipe backpressure!).
+    // Returns `Other(ERR_EPIPE)` when the reader closes its end early.
+    pub fn write_all(&self, data: &[u8], timeout_ms: u64) -> io::Error!() {
+        deadline := if timeout_ms == 0 { 0 } else { now_ms() + timeout_ms };
+        pb := self.box_.get();
+        mut pos: u64 = 0;
+        while pos < data.len() {
+            mut wrote: u64 = 0;
+            mut broken := false;
+            wait_res := if deadline
+                == 0 { pb.cv_write.wait(&pb.mu, |st| st.read_closed || (
+                    (st.buf.len() - st.head) < st.cap
+                ), |st| -> u64 {
+                if st.read_closed {
+                    broken = true;
+                    return 0;
+                }
+                used := st.buf.len() - st.head;
+                room := st.cap - used;
+                rem := data.len() - pos;
+                take := if room < rem { room } else { rem };
+                for i in take {
+                    st.buf.push(data[pos + i]);
+                }
+                wrote = take;
+                take
+            }) } else { pb.cv_write.wait_until(&pb.mu, time::at_ns(
+                deadline * 1_000_000
+            ), |st| st.read_closed || ((st.buf.len() - st.head) < st.cap), |st| -> u64 {
+                if st.read_closed {
+                    broken = true;
+                    return 0;
+                }
+                used := st.buf.len() - st.head;
+                room := st.cap - used;
+                rem := data.len() - pos;
+                take := if room < rem { room } else { rem };
+                for i in take {
+                    st.buf.push(data[pos + i]);
+                }
+                wrote = take;
+                take
+            }) };
+            match wait_res {
+                Err(.Cancelled) => return io::Error::Cancelled,
+                Err(.TimedOut) => return io::Error::TimedOut,
+                Ok(_) => {
+                    if broken {
+                        return io::Error::Other(ERR_EPIPE);
+                    }
+                    pos += wrote;
+                    if wrote > 0 {
+                        pb.cv_read.notify_all();
+                    }
+                }
+            }
+        }
+        ()
+    }
+
+    // Blocking read (cancellable, virtual-clock timeout). Returns 0 on EOF.
+    pub fn read(&self, out: &mut [u8], timeout_ms: u64) -> io::Error!u64 {
+        if out.len() == 0 {
+            return 0;
+        }
+        deadline := if timeout_ms == 0 { 0 } else { now_ms() + timeout_ms };
+        pb := self.box_.get();
+        mut got: u64 = 0;
+        wait_res := if deadline
+            == 0 { pb.cv_read.wait(&pb.mu, |st| st.write_closed || (
+                st.head < st.buf.len()
+            ), |st| -> u64 {
+            avail := st.buf.len() - st.head;
+            take := if avail < out.len() { avail } else { out.len() };
+            for i in take {
+                out[i] = st.buf[st.head + i];
+            }
+            st.head += take;
+            if st.head == st.buf.len() {
+                st.buf.clear();
+                st.head = 0;
+            }
+            got = take;
+            take
+        }) } else { pb.cv_read.wait_until(&pb.mu, time::at_ns(
+            deadline * 1_000_000
+        ), |st| st.write_closed || (st.head < st.buf.len()), |st| -> u64 {
+            avail := st.buf.len() - st.head;
+            take := if avail < out.len() { avail } else { out.len() };
+            for i in take {
+                out[i] = st.buf[st.head + i];
+            }
+            st.head += take;
+            if st.head == st.buf.len() {
+                st.buf.clear();
+                st.head = 0;
+            }
+            got = take;
+            take
+        }) };
+        match wait_res {
+            Err(.Cancelled) => return io::Error::Cancelled,
+            Err(.TimedOut) => return io::Error::TimedOut,
+            Ok(_) => {
+                if got > 0 {
+                    pb.cv_write.notify_all();
+                }
+                got
+            }
+        }
+    }
+
+    // Non-blocking poll read: `Some(n)` if data arrived, `Some(0)` on EOF, `None` if would block.
+    pub fn try_read(&self, out: &mut [u8]) -> u64? {
+        pb := self.box_.get();
+        mut got: u64 = 0;
+        mut eof := false;
+        pb.mu.lock(|st| {
+            avail := st.buf.len() - st.head;
+            if avail > 0 {
+                take := if avail < out.len() { avail } else { out.len() };
+                for i in take {
+                    out[i] = st.buf[st.head + i];
+                }
+                st.head += take;
+                if st.head == st.buf.len() {
+                    st.buf.clear();
+                    st.head = 0;
+                }
+                got = take;
+            } else if st.write_closed {
+                eof = true;
+            }
+        });
+        if got > 0 {
+            pb.cv_write.notify_all();
+            return Some(got);
+        }
+        if eof {
+            return Some(0);
+        }
+        None
+    }
+
+    pub fn close_write(&self) {
+        pb := self.box_.get();
+        pb.mu.lock(|st| {
+            st.write_closed = true;
+        });
+        pb.cv_read.notify_all();
+    }
+
+    pub fn close_read(&self) {
+        pb := self.box_.get();
+        pb.mu.lock(|st| {
+            st.read_closed = true;
+        });
+        pb.cv_write.notify_all();
+    }
+}
+
+// Deterministic emitter helper for a simulated child process running in a `task_scope` task:
+// interleaves stdout and stderr chunks according to `seed` and `faults`, honoring bounded pipe
+// backpressure and `EPIPE` on early reader close.
+pub fn run_sim_child(
+    seed: u64,
+    faults: ProcFaults,
+    stdout_pipe: &SimPipe,
+    stderr_pipe: &SimPipe,
+    stdout_data: &[u8],
+    stderr_data: &[u8],
+    write_timeout_ms: u64
+) -> io::Error!() {
+    mut rng := SimRng::new(seed ^ 3003);
+    mut out_pos: u64 = 0;
+    mut err_pos: u64 = 0;
+    mut out_broken := false;
+    mut err_broken := false;
+    chunk_cap := if faults.chunk_max_bytes == 0 { 1024 } else { faults.chunk_max_bytes };
+    while (out_pos < stdout_data.len() && !out_broken)
+        || (err_pos < stderr_data.len() && !err_broken) {
+        if faults.max_chunk_delay_ms > 0 {
+            d := rng.range(faults.max_chunk_delay_ms + 1);
+            if d > 0 {
+                sleep_ms(d)?;
+            }
+        }
+        can_out := (out_pos < stdout_data.len()) && !out_broken;
+        can_err := (err_pos < stderr_data.len()) && !err_broken;
+        pick_err := if can_out && can_err {
+            rng.chance_pct(50 + faults.stall_pct / 2)
+        } else {
+            can_err
+        };
+        if pick_err {
+            rem := stderr_data.len() - err_pos;
+            n := if rem <= 1 {
+                rem
+            } else {
+                1 + rng.range(if rem < chunk_cap { rem } else { chunk_cap })
+            };
+            match stderr_pipe.write_all(&stderr_data[err_pos..err_pos + n], write_timeout_ms) {
+                Ok(_) => {
+                    err_pos += n;
+                },
+                Err(io::Error::Other(code)) => {
+                    if code == ERR_EPIPE {
+                        err_broken = true;
+                    } else {
+                        stdout_pipe.close_write();
+                        stderr_pipe.close_write();
+                        return io::Error::Other(code);
+                    }
+                },
+                Err(e) => {
+                    stdout_pipe.close_write();
+                    stderr_pipe.close_write();
+                    return e;
+                },
+            }
+        } else {
+            rem := stdout_data.len() - out_pos;
+            n := if rem <= 1 {
+                rem
+            } else {
+                1 + rng.range(if rem < chunk_cap { rem } else { chunk_cap })
+            };
+            match stdout_pipe.write_all(&stdout_data[out_pos..out_pos + n], write_timeout_ms) {
+                Ok(_) => {
+                    out_pos += n;
+                },
+                Err(io::Error::Other(code)) => {
+                    if code == ERR_EPIPE {
+                        out_broken = true;
+                    } else {
+                        stdout_pipe.close_write();
+                        stderr_pipe.close_write();
+                        return io::Error::Other(code);
+                    }
+                },
+                Err(e) => {
+                    stdout_pipe.close_write();
+                    stderr_pipe.close_write();
+                    return e;
+                },
+            }
+        }
+    }
+    stdout_pipe.close_write();
+    stderr_pipe.close_write();
+    ()
+}
