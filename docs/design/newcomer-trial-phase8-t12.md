@@ -35,3 +35,35 @@ trials 1-10 were `claude-opus-5-5` at `low`. Part of the drop from trial 11 may 
    unreachable `None`.
 4. **poor-message (http): a module constant without `const`** (`POLL_MS: u64 = 20;`) -> "expected `fn`, found `POLL_MS`",
    with no hint of `const NAME: T = value;`. The cheat sheet has no row for module constants.
+
+## Follow-up: cursor replay, not a new trial
+
+`2f77c6c19` subsequently allowed `node = &mut node.kids[i];` in a loop
+for a vector field with a literal or named index. The earlier reference
+must not be used again, and no saved borrow from the old node may still
+be live. See [the precise limit](../deliberate-limits.md) and the
+[generic tree example](../../tests/loans/cursor_generic.grl). A computed
+index such as `i + 0` is still outside this rule. Bind it to a name before
+the step. This change does **not** make the original trial clean.
+
+Replay on Linux x86-64 at compiler `489cb62ea`:
+
+```sh
+export GRAIL_HOME="$PWD" GRAIL_TEST_COMPILER="$GRAIL_COMPILER" SDL_AUDIODRIVER=dummy
+for backend in native llvm; do
+  GRAIL_BACKEND="$backend" bun tools/test-native.mjs x86_64 --jobs 3 \
+    --filter '^(t11-loop-mut-cursor|backedge-attack-|handoff-cursor12-|handoff-backedge-shared-|t12-)'
+done
+bun tools/test-composition.mjs --strict --table t09 --jobs 3
+```
+
+Both backends pass 48/48: 13 cursor cases, 31 backedge refusals, two
+positive controls from the reviewer's archive and the two trial-12
+diagnostics. Of the 31, 29 already had named cases. `scalar_hold.grl`
+and `string_replace.grl` now pin E0008 and the borrowed root. The
+archived `cursor12.grl` walks to the last child and prints `6`;
+`r3_control_no_mutate.grl` keeps a shared view and prints `5`.
+The generic tree prints `1 2 8` in dev, release and both MIR modes.
+The borrowing table passes 254/254, including the stale-length trap and
+an E0008 refusal on the computed-index control. These are implementer
+replays, **not** the independent attack or fresh-tester sign-off.

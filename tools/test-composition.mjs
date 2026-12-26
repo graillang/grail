@@ -788,6 +788,37 @@ fn main() {
     mut it := BufIter { buf: []u64[7, 8], idx: 0 };
     if Some(r) := it.next() { println(f"{r.*}"); }
 }`, { expect: 'ok', stdout: '7' });
+    // Trial 11/12: direct descent is allowed, but not a second live
+    // authority over the old parent. Reuse the exact native cases and
+    // diagnostics so the composition table cannot drift from them.
+    const native = JSON.parse(readFileSync(join(root, 'tests/native-cases.json'), 'utf8'));
+    const cursor = native.filter(c => c.name.startsWith('t11-loop-mut-cursor-'));
+    if (cursor.length < 13) throw Error('missing cursor controls');
+    for (const c of cursor) {
+      const name = c.name.slice('t11-loop-mut-'.length);
+      if (c.reject) add(T, name, c.source, { expect: 'refused', diagMatch: c.diagnostic, reason: c.note });
+      else if (c.signal === 'SIGABRT') {
+        // Preserve the trap program unchanged under a nonempty argument.
+        const source = c.source.replace('fn main() {', 'fn main(arg: &[u8]) {\n    if arg.len() == 0 { return; }');
+        add(T, name, source, { runArgs: [''], stdout: '', trapArgs: [['x', 'index 1 out of bounds for length 1']] });
+      } else add(T, name, c.source, { stdout: c.stdout.trimEnd() });
+    }
+    const generic = readFileSync(join(root, 'tests/loans/cursor_generic.grl'), 'utf8');
+    add(T, 'cursor_generic_index', generic, { stdout: '1 2 8' });
+    add(T, 'cursor_generic_expr', generic.replace('kids[index]', 'kids[index + 0]'), {
+      expect: 'refused', diagMatch: 'E0008', diagLine: 6,
+      reason: 'loop-carried child reborrow outside the direct named-index step',
+    });
+    const backedges = native.filter(c => c.name.startsWith('backedge-attack-'));
+    if (backedges.length < 31) throw Error('missing backedge controls');
+    for (const c of backedges) {
+      const diagMatch = Array.isArray(c.diagnostic) ? c.diagnostic[0] : c.diagnostic;
+      add(T, c.name, c.source, { expect: 'refused', diagMatch, reason: c.note });
+    }
+    for (const name of ['handoff-cursor12-last-child', 'handoff-backedge-shared-no-mutation']) {
+      const c = native.find(c => c.name === name);
+      add(T, name, c.source, { stdout: c.stdout.trimEnd() });
+    }
     // All 16 borrow-checker soundness attacks (MUST ALL BE REFUSED!)
     for (const e of loadJson('borrow-attacks.json')) {
       add(T, `attack_${e.name}`, e.source, { expect: 'refused', reason: 'borrow-checker soundness attack must be refused' });

@@ -1,6 +1,10 @@
 # Grail language design — final report (Phase 9)
 
-*Written against `main` at the close of Phase 9 work; the checklist is `docs/design/design-completion.md` (164 of 174 boxes ticked, 10 open — see "Open items" below).*
+> Historical report, written after Trial 10. For current evidence and open
+> gates use [the checklist](design-completion.md). The owner subsequently
+> approved `Ord: Eq`. [Trial 11](newcomer-trial-phase8-t11.md) and
+> [Trial 12](newcomer-trial-phase8-t12.md) both passed the four tasks but
+> neither was clean. The later cursor change does not alter those scores.
 
 ## 1. What changed
 
