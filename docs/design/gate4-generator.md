@@ -128,3 +128,9 @@ zero with 12 jobs, batch 16, all modes and paired coded refusals. Only
 validated receipts under `.work/gate4-489cb62ea/run/logs/` count toward
 the million. The 10,752 cases on `368396a51` and the smoke run do not.
 This is a new run, not a pass.
+
+## Validator shadowing and skip pin
+
+Linux x86-64 `ddc99b93a`, release SHA-256
+`b342134bd1b351e740ba06204ff78f4b69b30a7690663a24b6992b1c8467bbb5`.
+The release build passed its output comparison and corpus slice, `bun test tools/gate4.test.mjs` passed 5/5 (3,969 assertions), and a separate 32-case smoke resumed at 32/32. The dedicated checkout matched `compiler/`, `lib/` and the generator. The [runner](../../tools/gate4.md) started from zero with 12 jobs, batch 16, all modes and paired coded refusals. Only validated receipts under `.work/gate4-ddc99b93a/run/logs/` count toward the million. The 12,800 clean cases (0 failures) on the retired `489cb62ea` pin and the 32-case smoke run do not. This records the start of the run, not a pass.
