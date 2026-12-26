@@ -49,6 +49,15 @@ try {
     }
     if (/error\[E\d+\]:/.test(out)) withCode++;
     if (/= help:/.test(out)) withHelp++;
+    if (c.name === 'rust_05_String_type') {
+      const help = out.split('= help: ')[1]?.split('\n')[0];
+      assert.equal(help, 'write `string` (or `&str` for a borrowed text view)');
+      for (const type of ['string', '&str']) {
+        writeFileSync(file, c.source.replace('String', type));
+        const fixed = spawnSync(compiler, ['check', '--no-cache', file], { encoding: 'utf8', timeout: 30_000 });
+        assert.equal(fixed.status, 0, `${c.name} ${type}: ${fixed.stderr}`);
+      }
+    }
     if (FIX_RE.test(out)) {
       withFix++;
     } else {
