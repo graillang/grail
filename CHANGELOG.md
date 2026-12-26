@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Gate 4:** test one-edit counterparts of the generated valid sources, including the diagnostic code and line. Keep the existing independent negatives as extra controls, without double counting.
 - **Differential testing:** preserve batch-only failures, check every case marker and compare cold and warm LLVM runs as well as native runs. [Gate 4 controls](docs/design/gate4-generator.md).
 - **Benchmark follow-up:** [Final integrated iterator measurements](docs/design/foundations-review/iterator.md#final-implementation) supersede the extracted-helper numbers, including controls that did not improve.
 - **Mutable tree cursors:** `node = &mut node.kids[i];` can now step down a vector field in loops when the original exclusive loan suffices and no old alias remains usable. [Limits and examples](docs/deliberate-limits.md#17-mutable-cursor-descent-in-a-loop).

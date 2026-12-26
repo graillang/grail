@@ -14,6 +14,16 @@ try {
   writeFileSync(compiler, `#!/bin/sh
 set -eu
 if [ "$1" = check ]; then
+  if [ "$FAULT" = wrong-code ] || [ "$FAULT" = wrong-line ]; then
+    code=E0004
+    line=$(awk '/gate_probe_0: u64 = false/ {print NR; exit}' main.grl)
+    if [ -n "$line" ]; then
+      if [ "$FAULT" = wrong-code ]; then code=E6200; else line=999; fi
+    fi
+    echo "error[$code]: test" >&2
+    echo " --> $PWD/main.grl:$line:1" >&2
+    exit 1
+  fi
   if [ "$FAULT" = batch ] && [ -f c_12.grl ]; then echo 'synthetic refusal' >&2; exit 1; fi
   exit 0
 fi
@@ -72,7 +82,13 @@ if [ "$release" = 1 ]; then touch "$GRAIL_CACHE_DIR/built"; fi
   run('missing', 2, /valid_missing_cases/);
   run('warm', 2, /llvm-release-warm/);
   run('warm', 1, /llvm-release-warm/);
-  console.log('generator: clean control, batch-only refusal, missing case, cold/warm LLVM (single and batch) OK');
+  for (const fault of ['wrong-code', 'wrong-line']) {
+    const result = spawnSync(process.execPath, [script, '--grail', compiler, '--only', 'invalid:0'],
+      { env: { ...process.env, FAULT: fault, TMPDIR: dir }, encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /invalid_wrong_diagnostic/);
+  }
+  console.log('generator: clean control, batch-only refusal, missing case, cold/warm LLVM, wrong diagnostic code and line OK');
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

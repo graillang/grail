@@ -2391,6 +2391,67 @@ function generateValid(seed, index) {
   return gen(rng, multiMod);
 }
 
+// Turn one local, deterministic edit into the sole difference between the
+// program compared across backends and the case the checker must refuse.
+// Rotate classes between sweeps even when the number of families is even.
+function pairedCase(seed, index) {
+  const base = generateValid(seed, index);
+  const files = { ...base.files };
+  const stamp = 256 + index;
+  const name = `gate_probe_${index}`;
+  const which = (index + Math.floor(index / VALID_GENERATORS.length)) % 6;
+  let main = files['main.grl'];
+  let declaration = '';
+  let statement;
+  let edit;
+  switch (which) {
+    case 0:
+      statement = `${name}: u64 = ${stamp}; _ := ${name};`;
+      edit = ['type', 'E0004', `${name}: u64 = ${stamp}`, `${name}: u64 = false`];
+      break;
+    case 1:
+      statement = `${name}: u64 = ${stamp}; _ := ${name};`;
+      edit = ['size', 'E0015', `${name}: u64`, `${name}: u8`];
+      break;
+    case 2:
+      declaration = `fn ${name}() -> u64 { s := "${stamp}".to_string(); s.len() }\n`;
+      statement = `_ := ${name}();`;
+      edit = ['effect', 'E6221', `fn ${name}()`, `$no_alloc fn ${name}()`];
+      break;
+    case 3:
+      statement = `mut ${name}: []u64 = [${stamp}]; ${name}_p := &${name}[0]; _ := ${name}_p.*; ${name}.push(1);`;
+      edit = ['borrow', 'E0008', `_ := ${name}_p.*`, `${name}.push(1); _ := ${name}_p.*`];
+      break;
+    case 4:
+      declaration = `fn ${name}() -> u64!u64 { Ok(${stamp}) }\n`;
+      statement = `_ := ${name}() ?? 0;`;
+      edit = ['must_use', 'E6200', statement, `${name}();`];
+      break;
+    case 5:
+      if (!files['helper.grl']) {
+        main = `use helper;\n${main}`;
+        files['helper.grl'] = 'module helper;\n';
+      }
+      files['helper.grl'] += `\npub fn ${name}() -> u64 { ${stamp} }\n`;
+      statement = `_ := helper::${name}();`;
+      edit = ['visibility', 'E0002', `pub fn ${name}()`, `fn ${name}()`, 'helper.grl'];
+      break;
+  }
+  const entry = /\bfn\s+main\s*\(\s*\)\s*\{/;
+  if (!entry.test(main)) throw new Error(`missing entry in ${base.family}`);
+  files['main.grl'] = main.replace(entry, match => `${declaration}${match}\n    ${statement}\n`);
+  const [cls, code, before, after, file = 'main.grl'] = edit;
+  const source = files[file];
+  if (source.split(before).length !== 2) throw new Error(`ambiguous ${cls} edit for ${index}`);
+  const mutated = { ...files, [file]: source.replace(before, () => after) };
+  const site = cls === 'visibility' ? statement : after;
+  const line = mutated['main.grl'].split(site)[0].split('\n').length;
+  return {
+    valid: { ...base, files, multiMod: !!files['helper.grl'] },
+    invalid: { cls, code, line, kind: `paired_${cls}`, files: mutated },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Half 2: 1-edit invalid mutations across 6 required classes
 // ---------------------------------------------------------------------------
@@ -2693,7 +2754,7 @@ function rewriteCaseAsModule(prog, caseId) {
 }
 
 async function testValidBatch(grail, indices, opts, scratchRoot, batchId) {
-  const progs = indices.map(idx => ({ idx, prog: generateValid(opts.seed, idx) }));
+  const progs = indices.map(idx => ({ idx, prog: pairedCase(opts.seed, idx).valid }));
   const files = {};
   const uses = [];
   const calls = [];
@@ -2736,6 +2797,10 @@ async function testInvalidProgram(grail, prog, idx, opts, scratchRoot) {
       return { ok: false, kind: 'invalid_accepted', cls: prog.cls, mutKind: prog.kind, idx, detail: out.trim().slice(0, 600), files: prog.files };
     }
     const codeMatch = out.match(/error\[(E\d+)\]:/);
+    if (prog.code && (codeMatch?.[1] !== prog.code || !out.includes(`--> ${mainFile}:${prog.line}:`))) {
+      return { ok: false, kind: 'invalid_wrong_diagnostic', cls: prog.cls, mutKind: prog.kind, idx,
+        detail: `wanted ${prog.code} at main.grl:${prog.line}: ${out.trim().slice(0, 600)}`, files: prog.files };
+    }
     if (opts.requireCode && !codeMatch) {
       const firstErr = out.split('\n').find(l => l.startsWith('error')) || out.trim().slice(0, 200);
       return { ok: false, kind: 'invalid_no_code', cls: prog.cls, mutKind: prog.kind, idx, detail: firstErr, files: prog.files };
@@ -2814,7 +2879,7 @@ async function main() {
       }
     } else {
       validRes = await runPool(validIndices, opts.jobs, async idx => {
-        const prog = generateValid(opts.seed, idx);
+        const prog = pairedCase(opts.seed, idx).valid;
         const r = await testValidProgram(grail, prog, idx, opts, scratchRoot);
         validDone++;
         if (opts.progress > 0 && (validDone % opts.progress === 0 || validDone === validIndices.length)) {
@@ -2827,14 +2892,16 @@ async function main() {
 
     let invalidDone = 0;
     const invalidRes = await runPool(invalidIndices, opts.jobs, async idx => {
-      const prog = generateInvalid(opts.seed, idx);
-      const r = await testInvalidProgram(grail, prog, idx, opts, scratchRoot);
+      const pair = pairedCase(opts.seed, idx);
+      const r = await testInvalidProgram(grail, pair.invalid, idx, opts, scratchRoot);
+      const control = await testInvalidProgram(grail, generateInvalid(opts.seed, idx), idx, opts, scratchRoot);
+      if (!control.ok) failures.push(control);
       invalidDone++;
       if (opts.progress > 0 && (invalidDone % opts.progress === 0 || invalidDone === invalidIndices.length)) {
         const dt = ((Date.now() - t0) / 1000).toFixed(1);
         console.error(`[progress] invalid ${invalidDone}/${invalidIndices.length} (${dt}s)`);
       }
-      return r;
+      return !control.ok && r.ok ? { ok: false, reported: true } : r;
     });
 
     const validPassed = validRes.filter(r => r.ok).length;
@@ -2867,6 +2934,7 @@ async function main() {
     const elapsedSec = ((Date.now() - t0) / 1000).toFixed(2);
     const summary = {
       seed: opts.seed,
+      paired: true,
       startIndex: opts.startIndex,
       batch: opts.batch,
       requireCode: opts.requireCode,
