@@ -782,3 +782,32 @@ This comparison cannot establish that the reports didn't all omit a site.
 | Abundance main unit only | 600 | 554 | 0 | 46 |
 
 None of the independent matches here was a shadow proof.
+
+## Rule 5: an earlier guard with a stronger literal requirement
+
+Search considers at most one more candidate: the preceding live guard
+in this block. The independent checker re-reads both guards in block
+order. The left input must be the same SSA definition; the right inputs
+must be distinct unsigned 64-bit literal definitions. A successful
+`i < N` with positive `N` implies `i < M` for `M >= N`. For checked
+addition, subtraction and multiplication with the same unsigned left
+input, the second right operand must be **no larger**. An earlier load
+through the same pointer is not the same SSA value. No facts cross a
+block boundary; no optimization is requested.
+
+`bun tests/mir/prior-limit.mjs "$G"`: four paths, five implications,
+six corruptions rejected and three linked traps on each path. The dev
+and release `mir_proof` controls change width, site, operation, limit,
+liveness, flags and order, and substitute a new load after a write.
+`5114f6409` failed both new t16 rows (73/75). Now 75/75 and strict
+2,289/2,289 overall; 57/57, 6/6, 107/107, 89/89 forged and 2/2 controls.
+
+[Replays](#shadow-replay): every change was `checked` to a rule 5
+proposal. Borg: 5 accepted and 15 rejected. Mothership: 84 accepted
+(70 bounds, 9 additions, 4 products and 1 subtraction), 238 rejected.
+Abundance main unit: none. Combined assembly, MIR, both backend dumps,
+source and typed ledgers were identical to the preceding compiler. This
+is not an estimate of eliminated checks.
+Compiler `fedc649755f88957fd0371b718fbb8d73802e1b2100641c23550e5ca102be912`.
+Mothership / Borg / Abundance scratch builds: 40.7 / 55.9 / 256.1 s;
+`check`: 0.6 / 9.7 / 5.6 s, no app test credit.

@@ -110,7 +110,20 @@ fn guard(f: &mir::MirFunc, tt: &mir::MirTypeTable, v: &mir::MirInst) -> u64 {
     return 0;
 }
 
-fn propose(f: &mir::MirFunc, tt: &mir::MirTypeTable, v: &mir::MirInst, pos: u64) -> mir_proof::Claim {
+// One cached candidate per block. This is a hint, not a premise: the
+// checker recovers block order and re-reads both literal definitions.
+fn implies(f: &mir::MirFunc, tt: &mir::MirTypeTable, last: u64, v: &mir::MirInst) -> bool {
+    if (last == 0) || (v.b == 0) { return false; }
+    p := &f.insts[last - 1];
+    if (p.op != v.op) || (p.c != v.c) || (p.a != v.a) || (p.b == v.b) || !integer(&f, &tt, p.b) { return false; }
+    a := &f.insts[p.b - 1];
+    b := &f.insts[v.b - 1];
+    if (a.op != mir::OP_CONST_INT) || (b.op != mir::OP_CONST_INT) { return false; }
+    if v.op == mir::OP_OVERFLOW_CHECK { return a.imm >= b.imm; }
+    return (v.op == mir::OP_BOUNDS_CHECK) && (a.imm > 0) && (b.imm >= a.imm);
+}
+
+fn propose(f: &mir::MirFunc, tt: &mir::MirTypeTable, v: &mir::MirInst, pos: u64, last: u64) -> mir_proof::Claim {
     mut c := mir_proof::Claim {
         check: v.id, op: v.op, site: v.imm, subop: v.c, a: v.a, b: v.b, ty: v.ty, rule: 0, witness: 0
     };
@@ -133,6 +146,7 @@ fn propose(f: &mir::MirFunc, tt: &mir::MirTypeTable, v: &mir::MirInst, pos: u64)
     w := guard(&f, &tt, &v);
     if w != 0 { c.witness = w; c.rule = 3; }
     else if bounded(&f, &tt, &v) { c.rule = 4; }
+    else if implies(&f, &tt, last, &v) { c.rule = 5; c.witness = last; }
     return c;
 }
 
@@ -143,6 +157,7 @@ pub fn inspect(f: &mir::MirFunc, tt: &mir::MirTypeTable, out: &mut []u8) {
     for bb in f.blocks.len() {
         block := &f.blocks[bb];
         if !block.reachable { continue; }
+        mut last := 0;
         for pos in block.insts.len() {
             v := &f.insts[block.insts[pos] - 1];
             if v.dead { continue; }
@@ -153,7 +168,8 @@ pub fn inspect(f: &mir::MirFunc, tt: &mir::MirTypeTable, out: &mut []u8) {
             if (f.blocks.len() > 512) || (f.insts.len() > 4096) || (attempts == MAX_ATTEMPTS) {
                 result = 3;
             } else {
-                c := propose(&f, &tt, &v, pos);
+                c := propose(&f, &tt, &v, pos, last);
+                last = v.id;
                 rule = c.rule;
                 witness = c.witness;
                 if rule != 0 {

@@ -194,6 +194,24 @@ fn branch(f: &mir::MirFunc, c: Claim, cmp: &mir::MirInst, taken: bool) -> bool {
     return (c.subop == mir::OP_ADD) && strict && (lo == c.a) && (one.op == mir::OP_CONST_INT) && (one.imm == 1);
 }
 
+// Success of an earlier unsigned test in this same block can imply a
+// second test with a different literal limit. The compared value must be
+// the same SSA definition. No evidence is carried between activations.
+fn relaxed(f: &mir::MirFunc, tt: &mir::MirTypeTable, pos: &[u64], i: &mir::MirInst, prev: &mir::MirInst) -> bool {
+    if (i.block != prev.block) || (pos[prev.id] >= pos[i.id]) || (prev.op != i.op) || (prev.ty != i.ty)
+        || (prev.imm == 0) || (prev.imm != prev.loc_id) || (prev.imm == i.imm) || (prev.c != i.c)
+        || (prev.args.len() != 0) || (prev.phi_blocks.len() != 0) || (prev.a != i.a)
+        || !word(&f, &tt, pos, prev.a, prev.id) || !word(&f, &tt, pos, prev.b, prev.id) { return false; }
+    if (i.b == 0) || (i.b == prev.b) { return false; }
+    old := &f.insts[prev.b - 1];
+    now := &f.insts[i.b - 1];
+    if (old.op != mir::OP_CONST_INT) || (now.op != mir::OP_CONST_INT) { return false; }
+    if i.op == mir::OP_BOUNDS_CHECK { return (old.imm != 0) && (old.imm <= now.imm); }
+    // For addition, subtraction and multiplication, lowering the right
+    // operand of a successful unsigned check cannot introduce overflow.
+    return (i.op == mir::OP_OVERFLOW_CHECK) && (now.imm <= old.imm);
+}
+
 pub fn accepts(f: &mir::MirFunc, tt: &mir::MirTypeTable, claim: Claim) -> bool {
     n := f.insts.len();
     if f.is_extern || (n > MAX_INSTS) || (f.blocks.len() > MAX_BLOCKS) { return false; }
@@ -220,7 +238,9 @@ pub fn accepts(f: &mir::MirFunc, tt: &mir::MirTypeTable, claim: Claim) -> bool {
     w := claim.witness;
     if (w == 0) || (pos[w] == 0) { return false; }
     prev := &f.insts[w - 1];
-    if prev.dead || (prev.flags != 0) || (prev.c != 0) { return false; }
+    if prev.dead || (prev.flags != 0) { return false; }
+    if claim.rule == 5 { return relaxed(&f, &tt, &pos, i, prev); }
+    if prev.c != 0 { return false; }
     if claim.rule == 2 {
         return (i.op != mir::OP_OVERFLOW_CHECK) && (prev.block == i.block) && (pos[w] < pos[claim.check])
             && (prev.op == i.op) && (prev.ty == i.ty) && (prev.imm != 0) && (prev.imm == prev.loc_id)

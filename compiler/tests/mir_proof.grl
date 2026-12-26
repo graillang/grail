@@ -394,6 +394,58 @@ fn extensions(f: &mut mir::MirFunc, tt: &mir::MirTypeTable) {
     expect(!accepts(&f, &tt, id, 4, 0), "forged param type");
 }
 
+fn weaker(f: &mut mir::MirFunc, tt: &mir::MirTypeTable) {
+    bb := mir::add_block(&mut f, "entry");
+    p := mir::emit_param(&mut f, bb, 0, 0);
+    u := tt.t_u64;
+    x := mir::emit_load(&mut f, &tt, bb, u, p, 0);
+    four := mir::emit_const_int(&mut f, bb, u, 4, 0);
+    a := mir::emit_bounds_check(&mut f, &tt, bb, x, four, 1, 1);
+    five := mir::emit_const_int(&mut f, bb, u, 5, 0);
+    _ := mir::emit_store(&mut f, &tt, bb, p, five, 0);
+    y := mir::emit_load(&mut f, &tt, bb, u, p, 0);
+    b := mir::emit_bounds_check(&mut f, &tt, bb, x, five, 2, 2);
+    mir::term_ret(&mut f, bb, 0, 0);
+    expect(accepts(&f, &tt, b, 5, a), "wider literal length");
+    expect(!accepts(&f, &tt, b, 2, a), "distinct SSA lengths");
+    expect(!accepts(&f, &tt, a, 5, b), "later guard");
+    expect(!accepts(&f, &tt, b, 5, b), "self witness");
+    f.insts[b - 1].a = y;
+    expect(!accepts(&f, &tt, b, 5, a), "stale index after write");
+    f.insts[b - 1].a = x;
+    f.insts[a - 1].dead = true;
+    expect(!accepts(&f, &tt, b, 5, a), "lost first check");
+    f.insts[a - 1].dead = false;
+    f.insts[five - 1].imm = 4;
+    expect(accepts(&f, &tt, b, 5, a), "same literal length");
+    f.insts[five - 1].imm = 3;
+    expect(!accepts(&f, &tt, b, 5, a), "narrower by one");
+    f.insts[five - 1].imm = 5;
+    f.insts[four - 1].ty = tt.t_u32;
+    expect(!accepts(&f, &tt, b, 5, a), "wrong prior width");
+    f.insts[four - 1].ty = u;
+    f.insts[a - 1].b = x;
+    expect(!accepts(&f, &tt, b, 5, a), "nonliteral prior");
+    f.insts[a - 1].b = four;
+    f.insts[a - 1].loc_id = 2;
+    expect(!accepts(&f, &tt, b, 5, a), "wrong prior site");
+    f.insts[a - 1].loc_id = 1;
+    expect(accepts(&f, &tt, b, 5, a), "restored");
+    for op in []u64[mir::OP_ADD, mir::OP_SUB, mir::OP_MUL] {
+        left := mir::emit_overflow_check(&mut f, bb, u, op, x, five, 3, 3);
+        right := mir::emit_overflow_check(&mut f, bb, u, op, x, four, 4, 4);
+        expect(accepts(&f, &tt, right, 5, left), "smaller arithmetic RHS");
+        f.insts[four - 1].imm = 6;
+        expect(!accepts(&f, &tt, right, 5, left), "larger arithmetic RHS");
+        f.insts[four - 1].imm = 4;
+        f.insts[left - 1].c = if op == mir::OP_MUL { mir::OP_SUB } else { mir::OP_MUL };
+        expect(!accepts(&f, &tt, right, 5, left), "other arithmetic");
+        f.insts[left - 1].c = op;
+        f.insts[left - 1].flags = mir::FLAG_NUW;
+        expect(!accepts(&f, &tt, right, 5, left), "prior nowrap");
+    }
+}
+
 pub fn main() -> u64 {
     mut m := mir::new_module("proof", mir::TARGET_LINUX_X64);
     v := m.types.t_void;
@@ -402,6 +454,8 @@ pub fn main() -> u64 {
     ptr := mir::ty_ptr(&mut m.types, m.types.t_u64, mir::PTR_MUT);
     b := mir::add_func(&mut m, "same", v, &[]u64[ptr], &[][]u8(), false);
     repeat(&mut m.funcs[b], &m.types);
+    relaxed := mir::add_func(&mut m, "weaker", v, &[]u64[ptr], &[][]u8(), false);
+    weaker(&mut m.funcs[relaxed], &m.types);
     u := m.types.t_u64;
     c := mir::add_func(&mut m, "branch", v, &[]u64[u, u], &[][]u8(), false);
     branches(&mut m.funcs[c], &m.types);
