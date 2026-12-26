@@ -49,7 +49,24 @@ def definitions(path):
     with path.open() as stream:
         if not stream.readline().startswith("; grail mir 1.0 module "):
             raise ValueError(f"{path}: expected a Grail MIR 1.0 dump")
+        files = locations = 0
         for line in stream:
+            # Numeric locations are a trailer, not evidence of a body. Paths
+            # are opaque hex, not names to resolve against the host filesystem.
+            if line.startswith("; file "):
+                match = re.fullmatch(r"; file (\d+) ((?:[0-9a-f]{2})+)\n", line)
+                if not match or locations or match[1] != str(files):
+                    raise ValueError(f"{path}: malformed MIR file table")
+                files += 1
+                continue
+            if line.startswith("; loc "):
+                match = re.fullmatch(r"; loc (\d+) (\d+) [1-9]\d* [1-9]\d*\n", line)
+                if not match or match[1] != str(locations + 1) or int(match[2]) >= files:
+                    raise ValueError(f"{path}: malformed MIR location table")
+                locations += 1
+                continue
+            if files:
+                raise ValueError(f"{path}: declarations after MIR tables")
             if line.startswith("extern fn @"):
                 if not re.fullmatch(r"extern fn @[^\s(]+\(.*\) -> .+\n", line):
                     raise ValueError(f"{path}: malformed extern declaration")

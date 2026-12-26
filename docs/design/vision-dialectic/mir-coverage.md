@@ -326,3 +326,17 @@ not a replacement for the compiler's resolver:
 * Additional std edges: `strings` → `errs`, `bytes`, `vecs`; `vecs` → `errs`;
   `json` → `hashmap`, `errs`, `bytes`; `env`, `fs` → `strings`; `io`, `time`
   → `errs`; `order`, `sha256` → `bytes`; `clipper2` → `math`.
+
+### Reading dumps with source tables
+
+After the final body or extern declaration the reader accepts a contiguous
+file table (`; file INDEX PATH_HEX`, zero based), followed by an optional
+location table (`; loc ID FILE LINE COLUMN`, one based except the file
+index). Paths are hex-encoded bytes; the reporter neither opens nor resolves
+them. Trailing declarations, duplicate or missing indexes, odd byte strings,
+unknown files and zero lines/columns fail closed. Tables never contribute to
+the numerator. Neither a location nor a call proves a function was lowered.
+
+`python tools/test-mir-coverage.py` covers the old and new formats, including
+seven corruptions of the trailer. The previous reporter rejected the new
+format at its first `; file` line, as did the first real Borg capture.

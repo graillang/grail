@@ -54,6 +54,27 @@ class Coverage(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             return json.loads(run.stdout)
 
+    def test_location_trailer_cannot_introduce_a_body(self):
+        capture(self.d, checks("same", "absent"), ["same"])
+        path = self.d / "mir.s.mir"
+        base = path.read_text()
+        report = self.cli()
+        table = "; file 0 6120620a\n; file 1 61\n; loc 1 0 5 9\n; loc 2 1 3 2\n"
+        path.write_text(base + table)
+        self.assertEqual(self.cli(), report)
+        for trailer, error in [
+            ("; file 0 123\n", "file table"),
+            ("; file 1 6162\n", "file table"),
+            (table + "; file 2 61\n", "file table"),
+            (table + "; loc 2 0 7 9\n", "location table"),
+            (table + "; loc 3 2 7 9\n", "location table"),
+            (table + "; loc 3 1 7 0\n", "location table"),
+            (table + "fn @absent() -> void {\nbb0:\n  ret\n}\n", "after MIR tables"),
+        ]:
+            with self.subTest(trailer=trailer):
+                path.write_text(base + trailer)
+                self.cli(error=error)
+
     def test_weighted_rows_and_exact_identity(self):
         log = checks("f_a$1", "f_a$1", "f_a", "foreign", "only_called", "f_b", "f_b", "f_c", "f_d")
         # Same site twice; another copy in a different containing symbol. Do
