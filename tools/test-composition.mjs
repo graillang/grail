@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { checkHoles, output as holeOutput } from '../tests/mir/hole-sites.mjs';
 import { checkFixed, checkLocals, traps as fixedTraps } from '../tests/mir/fixed-bounds.mjs';
+import { checkDivisors, divisorTraps } from '../tests/mir/divisor-guards.mjs';
 import { checkSized, sizedTraps } from '../tests/mir/sized-guards.mjs';
 import { checkLoopGuards, loopTraps } from '../tests/mir/loop-guards.mjs';
 import { checkPrior, priorTraps } from '../tests/mir/prior-limit.mjs';
@@ -68,6 +69,7 @@ function cell(table, name, source, spec) {
     checkPrior: spec.checkPrior ?? false,
     checkLoopGuards: spec.checkLoopGuards ?? false,
     checkSized: spec.checkSized ?? false,
+    checkDivisors: spec.checkDivisors ?? false,
     checkFixed: spec.checkFixed ?? false,
     checkLocals: spec.checkLocals ?? false,
     checkHoles: spec.checkHoles ?? false,
@@ -915,6 +917,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
       ['holes', 'mir/hole-sites', ['line', 'main'], holeOutput],
       ['local', 'mir/local-bounds', ['local4', 'sized', 'arg4', 'small', 'signed_bits', 'main'], '', ['']],
       ['fixed', 'mir/fixed-bounds', ['read4', 'set4', 'add4', 'byte3', 'pair', 'first', 'main'], '', ['']],
+      ['divisors', 'mir/divisor-guards', ['quotient', 'remainder', 'byte', 'residual', 'unsigned', 'small', 'main'], '', ['']],
       ['sizedguards', 'mir/sized-guards', ['add', 'neg', 'step', 'mul', 'tiny', 'medium', 'unsigned', 'small', 'main'], '', ['']],
       ['loopguards', 'mir/loop-guards', ['pair', 'narrow', 'reload', 'masked', 'main'], '', ['']],
       ['prior', 'mir/prior-limit', ['first_large', 'same', 'first_small', 'different', 'add', 'sub', 'mul', 'harder', 'main'], '', ['']],
@@ -947,6 +950,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
         checkPrior: name === 'prior',
         checkLoopGuards: name === 'loopguards',
         checkSized: name === 'sizedguards',
+        checkDivisors: name === 'divisors',
         checkFixed: name === 'fixed',
         checkLocals: name === 'local',
         checkHoles: name === 'holes',
@@ -958,6 +962,7 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
           : name === 'alloc' ? [['x', 'address <misaligned> is not 8-byte aligned for this raw pointer access (use read_unaligned/write_unaligned)']]
           : name === 'local' ? [['x', 'index 4 out of bounds for length 4'], ['xx', 'index 3 out of bounds for length 3'],
               ['xxx', 'index 255 out of bounds for length 4'], ['xxxx', 'index 18446744073709551615 out of bounds for length 4']]
+          : name === 'divisors' ? divisorTraps
           : name === 'sizedguards' ? sizedTraps
           : name === 'loopguards' ? loopTraps
           : name === 'prior' ? priorTraps
@@ -1115,12 +1120,13 @@ async function runCellBody(compiler, workRoot, c, dir) {
         }
       }
     }
-    if (c.checkSites || c.checkShadow || c.checkShared || c.checkLedger || c.checkDecisions || c.checkSized || c.checkLoopGuards || c.checkPrior || c.checkRanges || c.checkFixed || c.checkLocals || c.checkHoles) {
+    if (c.checkSites || c.checkShadow || c.checkShared || c.checkLedger || c.checkDecisions || c.checkDivisors || c.checkSized || c.checkLoopGuards || c.checkPrior || c.checkRanges || c.checkFixed || c.checkLocals || c.checkHoles) {
       try {
         if (c.checkSites) checkSites(c.source, srcPath, dump);
         if (c.checkHoles) checkHoles(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
         if (c.checkLocals) checkLocals(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
         if (c.checkFixed) checkFixed(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
+        if (c.checkDivisors) checkDivisors(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
         if (c.checkSized) checkSized(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
         if (c.checkLoopGuards) checkLoopGuards(dump, readFileSync(path + '.shadow', 'utf8'));
         if (c.checkPrior) checkPrior(dump, readFileSync(path + '.shadow', 'utf8'));

@@ -159,6 +159,69 @@ fn fixed_guard(m: &mir::MirModule, f: &mir::MirFunc, slots: &[u64], d: &Decision
 // require the SAME slot and no intervening write. Never accept a NUW
 // flag or unguarded division as evidence. Return the actual guard id,
 // or zero for any gap, including an old-frontend discharge.
+// Verify the sized-integer path, including the signed MIN/-1 exception.
+// A zero guard alone is not evidence that the checked divisor was used.
+fn exact(f: &mir::MirFunc, id: u64, op: u64, ty: u64, bb: u64, site: u64, a: u64, b: u64, imm: u64) -> bool {
+    if !at(&f, id, op, ty, bb) { return false; }
+    v := &f.insts[id - 1];
+    return (v.loc_id == site) && (v.a == a) && (v.b == b) && (v.c == 0) && (v.imm == imm);
+}
+
+// Both remainder arms must store into the same local before joining.
+fn rem_local(m: &mir::MirModule, f: &mir::MirFunc, bb: u64, ty: u64, site: u64) -> u64 {
+    ids := &f.blocks[bb].insts;
+    if (ids.len() != 3) || (ids[1] == 0) || (ids[1] > f.insts.len()) { return 0; }
+    p := &f.insts[ids[1] - 1];
+    if (p.imm >= f.locals.len()) || (p.ty >= m.types.items.len()) || (f.locals[p.imm].ty != ty) { return 0; }
+    t := &m.types.items[p.ty];
+    if (t.kind != mir::MT_PTR) || (t.elem != ty) || (t.ptr_kind != mir::PTR_MUT) || (t.size != 8)
+        || !exact(&f, ids[1], mir::OP_LOCAL_ADDR, p.ty, bb, site, 0, 0, p.imm)
+        || !exact(&f, ids[2], mir::OP_STORE, m.types.t_void, bb, site, ids[1], ids[0], 0) { return 0; }
+    return p.imm + 1;
+}
+
+fn divisor(m: &mir::MirModule, f: &mir::MirFunc, d: &Decision, w: u64, left: u64, right: u64) -> u64 {
+    z := right + 1;
+    check := &f.insts[z - 1];
+    bb := d.bb;
+    site := check.loc_id;
+    void := m.types.t_void;
+    if !origin(&m, check, &d) || !exact(&f, z, mir::OP_ZERO_CHECK, void, bb, site, right, 0, site) { return 0; }
+    op := if d.op == 47 { mir::OP_DIV } else { mir::OP_REM };
+    if !d.signed {
+        if !exact(&f, z + 1, op, w, bb, site, left, right, 0) { return 0; }
+        return z;
+    }
+    flag := m.types.t_bool;
+    mask := u64::MAX;
+    min := mask << (d.bits - 1);
+    if !exact(&f, z + 1, mir::OP_CONST_INT, w, bb, site, 0, 0, min)
+        || !exact(&f, z + 2, mir::OP_CONST_INT, w, bb, site, 0, 0, u64::MAX)
+        || !exact(&f, z + 3, mir::OP_ICMP, flag, bb, site, left, z + 1, mir::CC_EQ)
+        || !exact(&f, z + 4, mir::OP_ICMP, flag, bb, site, right, z + 2, mir::CC_EQ)
+        || !exact(&f, z + 5, mir::OP_AND, flag, bb, site, z + 3, z + 4, 0) { return 0; }
+    branch := &f.blocks[bb];
+    yes := branch.term_b;
+    no := branch.term_c;
+    if (branch.term_op != mir::TERM_CONDBR) || (branch.term_loc != site) || (branch.term_a != z + 5)
+        || (branch.insts[branch.insts.len() - 1] != z + 5) || (yes == no) || (yes == bb) || (no == bb)
+        || (yes >= f.blocks.len()) || (no >= f.blocks.len()) { return 0; }
+    error := &f.blocks[yes];
+    ok := &f.blocks[no];
+    if (ok.insts.len() == 0) || !exact(&f, ok.insts[0], op, w, no, site, left, right, 0) { return 0; }
+    if op == mir::OP_DIV {
+        if (error.insts.len() != 1) || (error.term_op != mir::TERM_UNREACHABLE)
+            || !exact(&f, error.insts[0], mir::OP_TRAP, void, yes, site, 0, 0, mir::TRAP_OVERFLOW) { return 0; }
+    } else {
+        dest := rem_local(&m, &f, yes, w, site);
+        if (dest == 0) || (dest != rem_local(&m, &f, no, w, site))
+            || !exact(&f, error.insts[0], mir::OP_CONST_INT, w, yes, site, 0, 0, 0)
+            || (error.term_op != mir::TERM_BR) || (ok.term_op != mir::TERM_BR) || (error.term_a != ok.term_a)
+            || (ok.term_a >= f.blocks.len()) || (ok.term_a == yes) || (ok.term_a == no) || (ok.term_a == bb) { return 0; }
+    }
+    return z;
+}
+
 pub fn guard(m: &mir::MirModule, fid: u64, slots: &[u64], d: &Decision) -> u64 {
     if fid >= m.funcs.len() { return 0; }
     f := &m.funcs[fid];
@@ -174,7 +237,7 @@ pub fn guard(m: &mir::MirModule, fid: u64, slots: &[u64], d: &Decision) -> u64 {
         if d.op == 91 {
             if d.signed || (d.bits != 0) { return 0; }
             count = 16;
-        } else if div { return 0; }
+        } else if div { count = if d.signed { 10 } else { 6 }; }
         if slot_type(&f, slots, d.lhs) != w { count += 1; }
         if slot_type(&f, slots, d.rhs) != w { count += 1; }
     }
@@ -189,6 +252,7 @@ pub fn guard(m: &mir::MirModule, fid: u64, slots: &[u64], d: &Decision) -> u64 {
         if left == 0 { return 0; }
         right := integer_arg(&m, &f, slots, d.rhs, left + 1, d.bb, w);
         if right == 0 { return 0; }
+        if div { return divisor(&m, &f, &d, w, left, right); }
         return overflow(&m, &f, &d, w, left, right);
     }
     left := if div { start + 3 } else { start };

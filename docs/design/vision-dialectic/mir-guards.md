@@ -871,3 +871,32 @@ match isn't an independent source match or a proof.
 Compiler `3c56360fe378dcf3341a0bc1e6c15c4ad05b286216efc657e0a6ba5eacd12416`.
 Mothership / Borg / Abundance scratch builds: 37.1 / 54.4 / 236.3 s;
 `check`: 0.9 / 9.5 / 6.4 s, not own tests.
+
+## Signed and narrow divisors
+
+A sized `/` or `%` is now a `sized` decision. The witness is the zero
+check, not the later arithmetic. The matcher requires the same converted
+divisor in both and the right numerator, width and operation. Signed
+operations must compare both inputs against the width-specific minimum
+and −1, AND the equalities, and branch in the correct direction. Division
+must trap on that edge. Remainder must store zero and join the normal
+remainder arm through the same local. This check is on pre-promotion MIR,
+not a proof of nonzero inputs. The inventory accepts sized divisors but
+cannot infer a type from a void `zero.check` on its own.
+
+`bun tests/mir/divisor-guards.mjs "$G"`: six checks per backend, seven
+corruptions rejected, one successful linked run and six trap runs each.
+Direct `mir_decisions` tests in dev and release mutate the divisor,
+minimum, comparison, boolean operation, successors, special result,
+normal operand and terminators. `d5cb7aa1a` failed the two new t16 rows
+(79/81); now 81/81 and strict 2,295/2,295 overall. 57/57, 6/6, 107/107,
+89/89 forged and 2/2 positive controls.
+
+[Replays](#shadow-replay): assembly, MIR, both backend dumps, source and
+shadow reports unchanged. The typed audit now matches all zero checks:
+61 additional matches in Borg, 936 in Mothership and 9 in the Abundance
+main unit. Five new Mothership `fallback` rows are not matches. Remaining
+shadow guards without typed matches: 20 / 8 / 1, all additions.
+Compiler `d622b035040483baf112d3d62d7e7e19cfdf40b2518170af94b49ff3a94d4221`.
+Mothership / Borg / Abundance scratch builds: 39.2 / 69.5 / 283.7 s;
+`check`: 6.4 / 15.7 / 83.9 s. These are not own tests.

@@ -69,7 +69,7 @@ function decisions(text, checks, result) {
     const expected = tag === 'fixed' ? ['104', '0', '0'] : div ? ['105', '0', '0']
       : ['106', subop.get(op), tag === 'word' ? '9' : types.get(`${width}:${sign}`)];
     assert.ok(tag === 'fixed' ? op === '91' && width !== '0' && sign !== '0'
-      : expected.every(Boolean) && (!div || tag === 'word'), `bad typed operation: ${k}`);
+      : expected.every(Boolean) && (tag === 'word' || types.has(`${width}:${sign}`)), `bad typed operation: ${k}`);
     assert.equal(status === 'checked', id !== '0', `bad decision ID: ${k}`);
     if (status !== 'checked') continue;
     const g = checks.get(k);
