@@ -1,0 +1,24 @@
+# MIR lowering controls (Linux x86-64)
+
+These regression checks are for code generation, not a way to count application
+coverage. Set `G` to the absolute path of a compiler built from the checkout.
+Run from the root with `ulimit -c 0` (some tests deliberately abort).
+
+## Integer operations
+
+- `bun tests/mir/arithmetic-traps.mjs "$G"`: two MIR paths, native and release
+  execute the same checked program. Require success on valid inputs and **both**
+  SIGABRT and the exact first diagnostic line for each of ten dynamic failures.
+  The legacy paths also append source locations, which this test does not require
+  of MIR. Check the linked dump, not just output. A fallback cannot pass as MIR.
+- `bun tests/mir/emit-neg.mjs "$G"`: construct the unary opcode via the compiler API,
+  assemble and link the two emitted bodies with clang and execute five word
+  patterns per path. Testing only source `-x` can instead exercise subtraction.
+
+The runtime assigns 1 to bounds, 2 to overflow, 3 to negative-to-unsigned, and
+5 to division by zero. The bridge and both emitters must use these same codes,
+including for the checked shift and signed minimum divided by −1. Division and
+remainder by zero used to say overflow; overflow said negative conversion.
+`OP_NEG` is inside the numeric interval from `OP_ADD` to `OP_SHR` but takes
+**one** operand. The old dispatch silently returned its input on native and
+emitted a shift by nonexistent `%v0` on LLVM.
