@@ -1,0 +1,176 @@
+#!/usr/bin/env bun
+// Reconcile a single --dump-mir output and its three sidecars. Do not
+// follow source paths in the dump or count two views of a check twice.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+const subop = new Map([['43', '10'], ['45', '11'], ['42', '12']]);
+// IDs in the MIR 1.0 built-in type table. Never infer signedness from
+// the guard we are trying to check.
+const types = new Map([['8:1', '2'], ['8:0', '3'], ['16:1', '4'], ['16:0', '5'],
+  ['32:1', '6'], ['32:0', '7'], ['64:1', '8']]);
+const decimal = /^(0|[1-9]\d*)$/;
+const positive = /^[1-9]\d*$/;
+const hex = /^(?:[0-9a-f]{2})+$/;
+const key = (fn, id) => `${fn} %${id}`;
+function rows(text) {
+  if (!text) return [];
+  assert.ok(text.endsWith('\n'), 'unterminated record');
+  return text.slice(0, -1).split('\n').map(l => l.split(' '));
+}
+function insert(table, id, row) {
+  assert.ok(!table.has(id), `duplicate ${id}`);
+  table.set(id, row);
+}
+function count(table, status) {
+  assert.ok(Object.hasOwn(table, status), `unexpected status: ${status}`);
+  table[status]++;
+}
+
+function guards(mir, shadow, result) {
+  assert.ok(mir.startsWith('; grail mir 1.0 module '), 'unknown MIR version');
+  const files = new Map(), locations = new Map(), checks = new Map();
+  for (const [, id, path] of mir.matchAll(/^; file (\d+) (\S+)$/gm)) insert(files, id, path);
+  for (const [, id, file, line, col] of mir.matchAll(/^; loc (\d+) (\d+) (\d+) (\d+)$/gm)) {
+    assert.ok(files.has(file), `missing file ${file}`);
+    insert(locations, id, [files.get(file), line, col]);
+  }
+  for (const row of rows(shadow)) {
+    const [tag, fn, id, site, loc, kind, op, ty, a, b, rule, witness, status] = row;
+    const k = key(fn, id);
+    assert.ok(tag === 'check' && row.length === 13 && row.slice(2, 12).every(n => decimal.test(n)), `bad shadow row: ${k}`);
+    assert.ok(fn && id !== '0' && site !== '0' && site === loc && locations.has(loc), `missing site: ${k}`);
+    assert.ok(a !== '0' && (kind === '105') === (b === '0'), `bad operands: ${k}`);
+    assert.ok(['104', '105', '106'].includes(kind), `unknown guard kind: ${k}`);
+    count(result, status);
+    assert.equal(rule === '0', status === 'checked' || status === 'skipped', `claim/status mismatch: ${k}`);
+    assert.ok(Number(rule) <= 5 && (witness !== '0') === ['2', '3', '5'].includes(rule), `bad witness: ${k}`);
+    insert(checks, k, { fn, kind, op, ty, site: locations.get(loc), witness, rule, status });
+  }
+  for (const [k, g] of checks) {
+    if (!['2', '5'].includes(g.rule)) continue;
+    const prior = key(g.fn, g.witness);
+    const p = checks.get(prior);
+    assert.ok(prior !== k && p && p.kind === g.kind && p.op === g.op && p.ty === g.ty, `missing or wrong prior: ${k}`);
+  }
+  return checks;
+}
+
+function decisions(text, checks, result) {
+  const indexed = new Map();
+  for (const row of rows(text)) {
+    const [tag, fn, path, line, col, op, , , width, sign] = row;
+    const id = row.at(-2), status = row.at(-1), k = key(fn, id);
+    assert.ok(fn && hex.test(path) && positive.test(line) && positive.test(col), `bad origin: ${k}`);
+    assert.ok(row.length === (tag === 'word' ? 10 : 12) && row.slice(3, -1).every(n => decimal.test(n)), `bad typed row: ${k}`);
+    assert.ok(Object.hasOwn(result, tag), `unexpected decision: ${tag}`);
+    count(result[tag], status);
+    const div = op === '47' || op === '37';
+    const expected = tag === 'fixed' ? ['104', '0', '0'] : div ? ['105', '0', '0']
+      : ['106', subop.get(op), tag === 'word' ? '9' : types.get(`${width}:${sign}`)];
+    assert.ok(tag === 'fixed' ? op === '91' && width !== '0' && sign !== '0'
+      : expected.every(Boolean) && (!div || tag === 'word'), `bad typed operation: ${k}`);
+    assert.equal(status === 'checked', id !== '0', `bad decision ID: ${k}`);
+    if (status !== 'checked') continue;
+    const g = checks.get(k);
+    assert.ok(g, `no guard for ${k}`);
+    assert.deepEqual([g.kind, g.op, g.ty], expected, `guard type: ${k}`);
+    assert.deepEqual(g.site, [path, line, col], `guard origin: ${k}`);
+    insert(indexed, k, { op, site: g.site, tag, width, stride: sign, status: g.status });
+  }
+  return indexed;
+}
+
+// A matched source body accounts for every operation in its plan. A
+// constant has no witness. A repeated operation cites a previous check;
+// it cannot turn that one check into two independent matches.
+function ledger(text, checks, indexed, counts, bindings) {
+  const [version, ...blocks] = text.split('\nfn ');
+  assert.equal(version, blocks.length ? 'grail source 1' : 'grail source 1\n');
+  const used = new Set(), matched = new Set();
+  for (const [j, block] of blocks.entries()) {
+    const [head, ...body] = rows(j + 1 === blocks.length ? block : block + '\n');
+    const [fn, path, start, end, arity, root, status] = head;
+    assert.ok(head.length === 7 && fn && hex.test(path) && head.slice(2, 6).every(n => decimal.test(n))
+      && BigInt(start) < BigInt(end), `bad declaration: ${fn}`);
+    count(counts, status);
+    if (status === 'unsupported') {
+      assert.deepEqual([arity, root, body.length], ['0', '0', 0]);
+      continue;
+    }
+    const nodes = [], ops = new Map(), prior = new Map();
+    for (const row of body) {
+      if (row[0] !== 'node') break;
+      const [, id, op, a, b, , line, col] = row;
+      assert.ok(row.length === 8 && row.slice(1).every(n => decimal.test(n)) && +id === nodes.length + 1, `bad node: ${fn}`);
+      if (+id <= +arity) assert.ok(op === '1' || op === '3');
+      else if (op !== '2') {
+        assert.ok(['43', '45', '42', '47', '37', '91'].includes(op) && +a > 0 && +b > 0 && +a < +id && +b < +id,
+          `bad operation: ${fn} node ${id}`);
+        insert(ops, id, { op, a, b, site: [path, line, col] });
+      }
+      nodes.push(row);
+    }
+    assert.ok(+root > 0 && +root <= nodes.length && +arity <= nodes.length, `bad root: ${fn}`);
+    const binds = body.slice(nodes.length);
+    if (status !== 'matched') { assert.equal(binds.length, 0); continue; }
+    assert.ok(!matched.has(fn), `duplicate match: ${fn}`);
+    matched.add(fn);
+    for (const row of binds) {
+      const [tag, id, result, witness, reason] = row, n = ops.get(id);
+      assert.ok(tag === 'bind' && row.length === 5 && n && positive.test(result) && decimal.test(witness), `bad binding: ${fn}`);
+      ops.delete(id);
+      count(bindings, reason);
+      const k = key(fn, witness);
+      if (reason === 'constant') { assert.equal(witness, '0'); continue; }
+      if (reason === 'prior') {
+        assert.ok(subop.has(n.op));
+        assert.deepEqual(prior.get(k), [n.op, n.a, n.b], `wrong prior: ${k}`);
+        continue;
+      }
+      const typed = indexed.get(k);
+      assert.ok(typed && !used.has(k), `unmatched source check: ${k}`);
+      assert.equal(typed.tag, n.op === '91' ? 'fixed' : 'word');
+      assert.deepEqual([typed.op, typed.site], [n.op, n.site], `source origin: ${k}`);
+      if (n.op === '91') {
+        const array = nodes[n.a - 1];
+        assert.equal(array[2], '3', `source base: ${k}`);
+        assert.deepEqual([typed.width, typed.stride], [array[3], '8'], `source shape: ${k}`);
+      }
+      if (subop.has(n.op)) assert.equal(result, witness, `overflow result: ${k}`);
+      used.add(k);
+      prior.set(k, [n.op, n.a, n.b]);
+    }
+    assert.equal(ops.size, 0, `missing binding: ${fn}`);
+  }
+  for (const [k, g] of checks) {
+    if (matched.has(g.fn)) assert.ok(used.has(k), `unbound check: ${k}`);
+  }
+  return used;
+}
+
+export function inventory(mir, shadow, typed, source) {
+  const results = () => ({ checked: 0, proved: 0, rejected: 0, skipped: 0 });
+  const decisionsByStatus = () => ({ checked: 0, gap: 0, fallback: 0 });
+  const all = results(), withTyped = results(), withSource = results();
+  const inputs = { word: decisionsByStatus(), fixed: decisionsByStatus(), sized: decisionsByStatus() };
+  const declarations = { matched: 0, unsupported: 0, missing: 0, mismatch: 0 };
+  const bindings = { checked: 0, constant: 0, prior: 0 };
+  const checks = guards(mir, shadow, all);
+  const indexed = decisions(typed, checks, inputs);
+  const used = ledger(source, checks, indexed, declarations, bindings);
+  for (const [k, g] of indexed) {
+    count(withTyped, g.status);
+    if (used.has(k)) count(withSource, g.status);
+  }
+  return { declarations, bindings, inputs, all, withTyped, withSource,
+    withoutTyped: checks.size - indexed.size, withoutSource: checks.size - used.size };
+}
+
+if (import.meta.main) {
+  const [file, ...extra] = process.argv.slice(2);
+  if (!file || extra.length) throw Error('usage: bun tools/audit-mir-guards.mjs OUTPUT.mir');
+  const read = suffix => readFileSync(file + suffix, 'utf8');
+  const report = inventory(read(''), read('.shadow'), read('.typed'), read('.shadow.source'));
+  console.log(JSON.stringify(report, null, 2));
+}

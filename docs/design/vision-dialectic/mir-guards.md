@@ -753,3 +753,32 @@ assembly, typed and shadow reports were byte-identical to `df0d6e4ef`.
 Compiler `1dbd54c98f00ce9e8848213e5cc956b825fa6f83d6a97993cc48495bb05160ed`.
 Mothership / Borg / Abundance scratch builds: 46.1 / 71.1 / 282.6 s;
 `check`: 6.7 / 13.7 / 21.3 s (not own-test runs).
+
+## Reconciling the three reports
+
+Run `bun tools/audit-mir-guards.mjs OUTPUT.mir` on a fresh `--dump-mir`
+output. Keep `.mir.typed`, `.mir.shadow`, `.mir.shadow.source` and `.mir`
+together. This reports **consistency**, not a pass on proof coverage. It
+never opens source paths embedded in the dumps. Missing files, unverified
+bodies, malformed joins, changed sites, duplicate IDs and a missing
+binding from a matched body are errors. See `bun test tools/audit-mir-guards.test.mjs`
+(30 assertions, including two functions reusing the same instruction ID).
+
+Read `all`, `withTyped` and `withSource` as **nested** counts, not a sum.
+The key is the symbol plus pre-SCCP instruction number. A typed match
+also requires the right guard kind, operation, width, signedness and
+original token location. An independent match additionally requires a
+complete source plan with the checked node bound to that guard. A constant
+or a repeated operation citing an earlier guard doesn't add another guard.
+`withoutTyped` and `withoutSource` count unmatched **shadow instructions**;
+neither counts source sites omitted from MIR. Check `inputs` for gaps and
+fallbacks and `declarations` for unsupported, missing and mismatched plans.
+This comparison cannot establish that the reports didn't all omit a site.
+
+| `5114f6409` replay | All | With typed | With source | Without typed |
+|---|---:|---:|---:|---:|
+| Borg daemon | 2,730 | 2,273 | 0 | 457 |
+| Mothership native | 21,346 | 11,807 | 3 | 9,539 |
+| Abundance main unit only | 600 | 554 | 0 | 46 |
+
+None of the independent matches here was a shadow proof.
