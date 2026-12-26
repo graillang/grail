@@ -1,0 +1,109 @@
+module mir_decisions;
+use mir;
+
+// Checked syntax has chosen a word operation but has NOT yet asked the
+// front-end prover. Record the virtual inputs and exact insertion point.
+// A typed decision is a cross-check on lowering, NOT proof about the
+// correctness or completeness of the type checker (see mir_source).
+pub struct Decision {
+    pub path: []u8,
+    pub line: u64,
+    pub col: u64,
+    pub op: u64,
+    pub lhs: u64,
+    pub rhs: u64,
+    pub first: u64,
+    pub bb: u64
+}
+
+fn at(f: &mir::MirFunc, id: u64, op: u64, t: u64, bb: u64) -> bool {
+    if (id == 0) || (id > f.insts.len()) { return false; }
+    v := &f.insts[id - 1];
+    return !v.dead && (v.id == id) && (v.block == bb) && (v.op == op) && (v.ty == t)
+        && (v.flags == 0) && (v.args.len() == 0);
+}
+
+fn local(f: &mir::MirFunc, slots: &[u64], slot: u64, addr: u64, word: u64, bb: u64) -> bool {
+    if (slot >= slots.len()) || (slots[slot] == 0) || (slots[slot] > f.locals.len()) { return false; }
+    ptr := &f.insts[addr - 1];
+    lid := slots[slot] - 1;
+    return (ptr.op == mir::OP_LOCAL_ADDR) && (ptr.imm == lid) && (ptr.block == bb) && !ptr.dead
+        && (ptr.id == addr) && (f.locals[lid].ty == word)
+        && at(&f, addr + 1, mir::OP_LOAD, word, bb) && (f.insts[addr].a == addr);
+}
+
+fn origin(m: &mir::MirModule, check: &mir::MirInst, d: &Decision) -> bool {
+    if (check.imm == 0) || (check.loc_id != check.imm) || (check.imm > m.locs.len()) { return false; }
+    loc := m.locs[check.imm - 1];
+    if (loc.file_id >= m.files.len()) || (d.line == 0) || (d.col == 0) || (loc.line != d.line) || (loc.col != d.col) { return false; }
+    path := &m.files[loc.file_id];
+    if (path.len() != d.path.len()) || (path.len() == 0) { return false; }
+    for i in path.len() { if path[i] != d.path[i] { return false; } }
+    return true;
+}
+
+// Slot lowering emits exact local_addr/load pairs. In a division, a
+// checked divisor is loaded once for zero.check and again for div/rem;
+// require the SAME slot and no intervening write. Never accept a NUW
+// flag or unguarded division as evidence. Return the actual guard id,
+// or zero for any gap, including an old-frontend discharge.
+pub fn guard(m: &mir::MirModule, fid: u64, slots: &[u64], d: &Decision) -> u64 {
+    if fid >= m.funcs.len() { return 0; }
+    f := &m.funcs[fid];
+    w := m.types.t_u64;
+    if (f.is_extern) || (w >= m.types.items.len()) || (d.bb >= f.blocks.len()) { return 0; }
+    ty := &m.types.items[w];
+    if ty.signed || (ty.kind != mir::MT_INT) || (ty.size != 8) || (ty.bits != 64) { return 0; }
+    div := (d.op == 47) || (d.op == 37);
+    count := if div { 8 } else { 5 };
+    ids := &f.blocks[d.bb].insts;
+    if (d.first >= ids.len()) || (ids.len() - d.first < count) { return 0; }
+    start := ids[d.first];
+    if (start == 0) || (start > f.insts.len()) || (f.insts.len() - start < count - 1) { return 0; }
+    for i in count { if ids[d.first + i] != start + i { return 0; } }
+    left := if div { start + 3 } else { start };
+    right := left + 2;
+    if !local(&f, slots, d.lhs, left, w, d.bb) || !local(&f, slots, d.rhs, right, w, d.bb) { return 0; }
+    result := right + 2;
+    r := &f.insts[result - 1];
+    if (r.a != left + 1) || (r.b != right + 1) { return 0; }
+    if div {
+        k := if d.op == 47 { mir::OP_DIV } else { mir::OP_REM };
+        if !at(&f, result, k, w, d.bb) || !local(&f, slots, d.rhs, start, w, d.bb)
+            || !at(&f, start + 2, mir::OP_ZERO_CHECK, m.types.t_void, d.bb) { return 0; }
+        z := &f.insts[start + 1];
+        if (z.a != start + 1) || !origin(&m, z, &d) { return 0; }
+        return start + 2;
+    }
+    k := if d.op == 43 { mir::OP_ADD } else if d.op == 45 { mir::OP_SUB }
+         else if d.op == 42 { mir::OP_MUL } else { 0 };
+    if (k == 0) || (r.c != k) || !at(&f, result, mir::OP_OVERFLOW_CHECK, w, d.bb) || !origin(&m, r, &d) { return 0; }
+    return result;
+}
+
+fn number(out: &mut []u8, x: u64) {
+    out.push(32);
+    mir::push_u64(&mut out, x);
+}
+
+pub fn emit(out: &mut []u8, name: &[u8], ds: &[Decision], ids: &[u64], retained: bool) {
+    for i in ds.len() {
+        d := &ds[i];
+        mir::push_s(&mut out, "word ");
+        mir::push_s(&mut out, name);
+        alphabet := "0123456789abcdef".bytes();
+        out.push(32);
+        for k in d.path.len() {
+            v := d.path[k].u64();
+            out.push(alphabet[v >> 4]); out.push(alphabet[v & 15]);
+        }
+        number(&mut out, d.line); number(&mut out, d.col); number(&mut out, d.op);
+        number(&mut out, d.lhs); number(&mut out, d.rhs);
+        id := if retained && (i < ids.len()) { ids[i] } else { 0 };
+        number(&mut out, id);
+        if !retained { mir::push_s(&mut out, " fallback"); }
+        else if id == 0 { mir::push_s(&mut out, " gap"); }
+        else { mir::push_s(&mut out, " checked"); }
+        out.push(10);
+    }
+}

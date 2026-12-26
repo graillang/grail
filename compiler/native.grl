@@ -6,6 +6,7 @@ use mir;
 use llvm_mir;
 use native_mir;
 use mir_bridge;
+use mir_report;
 use mir_ledger;
 use fncache;
 use validate;
@@ -80134,6 +80135,12 @@ fn int_checked_method(c: &mut C, xt: u64, xty: u64, name: &[u8], lstart: u64, do
     return val(slot, opt);
 }
 // Preserve the operator token across RHS traversal, not the parser's later cursor.
+fn word_decision(c: &mut C, k: u64, x: u64, y: u64, at: u64) {
+    if (c.dump_mir == 0) || (c.quiet != 0) || (c.raw != 0) || (c.validating != 0) || (c.file == 0)
+        || (at >= c.toks.len()) || ((k != 43) && (k != 45) && (k != 42) && (k != 47) && (k != 37)) { return; }
+    path := file_path(&mut c, c.file);
+    mir_bridge::word(&mut c.mb, path, c.toks[at].line, c.toks[at].col, k, x, y);
+}
 fn mir_operator_site(c: &mut C, at: u64) -> u64 {
     if (at >= c.toks.len()) || (c.file == 0) { return 0; }
     path := file_path(&mut c, c.file);
@@ -100107,6 +100114,7 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                                         require_type(&mut c, rty, 0);
                                                     }
                                                 }
+                                                word_decision(&mut c, k, snap, right.t, op_pos);
                                                 if ((k == 45) || (k == 43) || (k == 42)) && (c.raw == 0) {
                                                     pv_arith_proof(&mut c, k, lstart, rstart, rend);
                                                 } else if (k == 47) || (k == 37) {
@@ -101852,6 +101860,7 @@ fn compound_value(c: &mut C, op: u64, old: u64, v: Val, ty: u64, at: u64) -> Val
         require_type(&mut c, ty, 0);
         require_type(&mut c, v.ty, 0);
     }
+    word_decision(&mut c, op, old, v.t, at);
     value := binary(&mut c, op, old, v.t, at);
     return val(value, 0);
 }
@@ -107515,6 +107524,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
                 if c.raw == 0 {
                     require_type(&mut c, v.ty, 0);
                 }
+                word_decision(&mut c, op, oldvalue, v.t, op_tok);
                 // `x op= e` is `x op e`: the same overflow proof, over the target's tokens and the
                 // value's span.
                 if ((op == 43) || (op == 45) || (op == 42)) && (c.raw == 0) && (op_tok >= 1) {
@@ -119501,29 +119511,8 @@ pub fn run_compiler() -> u64 {
         }
     }
     if c.dump_mir != 0 {
-        mut mir_path := copy_bytes(host::arg(1 + offset));
-        push_bytes(&mut mir_path, ".mir");
-        mir_text := mir::dump_module(&c.mb.mod_mir);
-        mw := host::write_file(mir_path, mir_text);
-        if mw != 0 { return mw; }
-        push_bytes(&mut mir_path, ".shadow");
-        sw := host::write_file(mir_path, c.mb.shadow);
-        if sw != 0 { return sw; }
-        push_bytes(&mut mir_path, ".source");
-        sr := host::write_file(mir_path, mir_ledger::report(&c.mb.source));
-        if sr != 0 { return sr; }
-        mut ll_path := copy_bytes(host::arg(1 + offset));
-        push_bytes(&mut ll_path, ".mir.ll");
-        em := llvm_mir::emit_module(&c.mb.mod_mir, "");
-        if em.error.len() == 0 {
-            _ := host::write_file(ll_path, em.ir);
-        }
-        mut s_path := copy_bytes(host::arg(1 + offset));
-        push_bytes(&mut s_path, ".mir.s");
-        nat := native_mir::emit_target_asm(&c.mb.mod_mir);
-        if nat.error.len() == 0 {
-            _ := host::write_file(s_path, nat.asm);
-        }
+        dumped := mir_report::dump(&c.mb, host::arg(1 + offset));
+        if dumped != 0 { return dumped; }
     }
     if c.emit_ir != 0 {
         mut ir_path := copy_bytes(host::arg(1 + offset));

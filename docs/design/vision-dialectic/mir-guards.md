@@ -473,3 +473,51 @@ An explicit return plus no calls or control flow is very rare there.
 This is a tested lowering oracle for its slice, not app proof coverage.
 Scratch builds passed in 49.4, 77.8, 309.0 seconds (Mothership, Borg,
 Abundance) and `check` in 4.3, 10.0, 20.9 seconds.
+
+## Typed word decisions before the front-end prover
+
+`--dump-mir` also writes `<output>.mir.typed`. Read this alongside the
+whole-body ledger and shadow dump, **not** as a replacement for either.
+The ledger can detect an entire missing operation; this diagnostic can
+find a missing guard even in code too complex for that parser. It trusts
+the type checker’s choice of operation and input slots.
+
+`word SYMBOL PATH_HEX LINE COL ASCII_OP LHS_SLOT RHS_SLOT GUARD STATUS`
+records each ordinary safe `u64` `+ - * / %` decision at its operator,
+including local and projected compound assignments. Capture the typed
+operands and insertion point **before** the legacy proof. On raw slot MIR,
+check the local addresses and loads, ordered inputs, signedness, width,
+operation, location and site. For division and remainder also require the
+tested slot be loaded again without an intervening write. `checked` means
+a concrete guard at that pre-SCCP instruction ID; `gap` means no verified
+guard shape (this includes legitimate front-end discharges, **not** proof
+credit); `fallback` means the containing body failed lowering. A discarded
+attempt cannot publish a row. A guard may be optimized away afterwards.
+This counts decisions inside bridge attempts only. Whole functions that
+never enter the bridge, early folds, shifts, indexing, other widths and
+synthetic operations are **not** covered by this metric.
+
+Run `bun tests/mir/word-decisions.mjs "$G"` and the [direct suite](#first-shadow-pass-on-typed-mir)
+with `mir_decisions` as the test name. In dev and release the direct suite
+rejects a stale slot, extra store, dead check, substituted no-wrap flag,
+wrong operator, width or source column and distinguishes discard from
+fallback. All four linked paths: nine decisions in branches, implicit tails
+and mutable compounds, eight guards, one front-end discharge reported as a
+gap, six corruptions rejected per path. The two added t16 cells failed with
+no typed report on `1b6b7874a` (58/60), passed here (60/60; full strict
+2,250/2,250). Gates 2–3: 57/57, 6/6; rejection suite: 107/107, 89/89 forged
+facts, 2/2 controls. The ownership audit still reports the known blockers.
+
+Binary `2c969ac5a5cd293cd45874bb145d7193e0f91a4fb342505a9b4eaf5263b09875`,
+[same three inputs](#shadow-replay). Combined assembly, MIR and both
+backend dumps were identical. Every `checked` row had a unique matching
+`(symbol, guard ID)` in the shadow dump.
+
+| Replay input | Decisions | Checked | Gap | Fallback |
+|---|---:|---:|---:|---:|
+| Borg daemon | 3,345 | 2,145 | 1,076 | 124 |
+| Mothership native | 10,118 | 7,162 | 2,777 | 179 |
+| Abundance main unit only | 801 | 546 | 234 | 21 |
+
+Scratch builds passed in 50.1, 100.1, 311.6 seconds (Mothership, Borg,
+Abundance) and `check` in 0.5, 7.9, 5.2 seconds.

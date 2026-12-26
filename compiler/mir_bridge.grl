@@ -2,6 +2,7 @@ module mir_bridge;
 use mir;
 use mir_shadow;
 use mir_ledger;
+use mir_decisions;
 
 // Frontend -> Typed SSA MIR Bridge (`compiler/native.grl` -> `compiler/mir.grl`).
 //
@@ -23,6 +24,7 @@ pub struct FnState {
     // Maps native label_id -> (MirBlockId + 1), 0 = unallocated
     pub label_bb: []u64,
     // Parameter ValueIds in entry block
+    pub decisions: []mir_decisions::Decision,
     pub param_vals: []u64
 }
 
@@ -33,6 +35,7 @@ pub struct MirBridge {
     pub suspend_depth: u64,
     pub dump_mir: bool,
     pub shadow: []u8,
+    pub typed: []u8,
     pub source: []mir_ledger::Entry,
     pub candidates: []u64,
     pub mod_mir: mir::MirModule,
@@ -66,6 +69,7 @@ pub fn new_bridge(name: &[u8], target: u64, active: bool, dump_mir: bool, has_de
         suspend_depth: 0,
         dump_mir: dump_mir,
         shadow: []u8(),
+        typed: []u8(),
         source: []mir_ledger::Entry(),
         candidates: []u64(),
         mod_mir: m,
@@ -153,8 +157,21 @@ pub fn begin_func(
         slot_local: []u64(),
         slot_ty: []u64(),
         label_bb: []u64(),
+        decisions: []mir_decisions::Decision(),
         param_vals: pvals
     });
+}
+
+// Preserve obligations even if a different construct in this function
+// already ruled out MIR. Drop the entire list for discarded attempts.
+pub fn word(b: &mut MirBridge, path: []u8, line: u64, col: u64, k: u64, lhs: u64, rhs: u64) {
+    if !b.dump_mir || (b.suspend_depth != 0) || (b.stack.len() == 0) { return; }
+    top := b.stack.len() - 1;
+    bb := b.stack[top].cur_bb;
+    fid := b.stack[top].fid;
+    first := b.mod_mir.funcs[fid].blocks[bb].insts.len();
+    b.stack[top].decisions.push(mir_decisions::Decision { path: path, line: line, col: col,
+        op: k, lhs: lhs, rhs: rhs, bb: bb, first: first });
 }
 
 // Bind parameter `param_idx` into native virtual slot `slot_id`.
@@ -189,6 +206,7 @@ pub fn end_func(b: &mut MirBridge, keep: bool) -> bool {
     st := b.stack.pop() ?? panic("mir_bridge stack empty");
     fid := st.fid;
     fname := copy_s(b.mod_mir.funcs[fid].name);
+    mut guards := []u64();
     if !keep || st.unsupported {
         if (fid + 1) == b.mod_mir.funcs.len() {
             _ := b.mod_mir.funcs.pop();
@@ -199,6 +217,7 @@ pub fn end_func(b: &mut MirBridge, keep: bool) -> bool {
             b.mod_mir.funcs[fid].locals = []mir::MirLocal();
         }
         if keep && st.unsupported {
+            mir_decisions::emit(&mut b.typed, fname, &st.decisions, &guards, false);
             b.skipped_funcs += 1;
             b.skipped_names.push(fname);
             b.skipped_reasons.push(st.unsupported_reason);
@@ -222,6 +241,9 @@ pub fn end_func(b: &mut MirBridge, keep: bool) -> bool {
     mut matched := false;
     mut proof := []u8();
     if b.dump_mir {
+        for j in st.decisions.len() {
+            guards.push(mir_decisions::guard(&b.mod_mir, fid, &st.slot_local, &st.decisions[j]));
+        }
         _ := mir::mem2reg(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
         key = mir_ledger::lookup(&b.source, &b.candidates, fname);
         diag := mir::verify_promoted(&mut b.mod_mir.funcs[fid], &b.mod_mir.types);
@@ -251,12 +273,16 @@ pub fn end_func(b: &mut MirBridge, keep: bool) -> bool {
             b.mod_mir.funcs[fid].locals = []mir::MirLocal();
         }
         b.skipped_funcs += 1;
+        mir_decisions::emit(&mut b.typed, fname, &st.decisions, &guards, false);
         b.skipped_names.push(fname);
         b.skipped_reasons.push(verr);
         return false;
     }
     // Never claim a proof for a body subsequently rejected by the verifier.
-    if b.dump_mir { mir::push_s(&mut b.shadow, rows); }
+    if b.dump_mir {
+        mir::push_s(&mut b.shadow, rows);
+        mir_decisions::emit(&mut b.typed, fname, &st.decisions, &guards, true);
+    }
     if key != 0 {
         if matched && (b.source[key - 1].status == 0) {
             b.source[key - 1].status = 2;

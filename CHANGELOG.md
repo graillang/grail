@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Typed word decisions:** `--dump-mir` now records the two input slots at arithmetic type checking, including compound assignments. Independently validate guard shape and location before promotion. Report missing evidence and fallback explicitly.
 - **Offline canary diagnostics:** `mothership --worker-probe` checks high-priority vs ordinary Grail thread startup on the current and pinned toolchains without counting a probe as an app test.
 - **Source-to-MIR audit:** `--dump-mir` now records an independent inventory of straight-line word expressions and compares their ordered operands, guards, exact folds, and results against pre-SCCP SSA. Unsupported declarations are explicit.
 - **MIR shadow diagnostics:** `--dump-mir` now reports bounded solver proposals and their independent verification in `.mir.shadow`. Keep actual optimization unchanged. Require direct and linked guard checks on four compiler paths.

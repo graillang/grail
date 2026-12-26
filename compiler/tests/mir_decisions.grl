@@ -1,0 +1,82 @@
+module main;
+use mir;
+use mir_bridge;
+use mir_decisions;
+
+fn evidence(b: &mir_bridge::MirBridge) -> u64 {
+    s := &b.stack[0];
+    return mir_decisions::guard(&b.mod_mir, s.fid, &s.slot_local, &s.decisions[0]);
+}
+
+fn body(div: bool) -> mir_bridge::MirBridge {
+    mut b := mir_bridge::new_bridge("audit", mir::TARGET_LINUX_X64, true, true, false);
+    word := b.mod_mir.types.t_u64;
+    ty := []u64[word, word];
+    names := [][]u8["a".bytes().to_vec(), "b".bytes().to_vec()];
+    mir_bridge::begin_func(&mut b, "f", word, &ty, &names, 0);
+    mir_bridge::bind_param_slot(&mut b, 0, 1, word, "a", 0);
+    mir_bridge::bind_param_slot(&mut b, 1, 2, word, "b", 0);
+    op := if div { 47 } else { 45 };
+    mir_bridge::word(&mut b, "src".bytes().to_vec(), 3, 5, op, 1, 2);
+    id := mir_bridge::check_site(&mut b, "src", 3, 5);
+    if div {
+        mir_bridge::emit_zero_check(&mut b, 2, word, id, id);
+        mir_bridge::emit_binop(&mut b, 3, mir::OP_DIV, word, 1, 2, 0, 0);
+    } else {
+        mir_bridge::emit_overflow_binop(&mut b, 3, mir::OP_SUB, word, 1, 2, id, id);
+    }
+    mir_bridge::emit_ret_slot(&mut b, 3, true, 0);
+    return b;
+}
+
+fn main() {
+    mut x := body(false);
+    sub := evidence(&x);
+    assert(sub != 0);
+    x.mod_mir.funcs[0].insts[sub - 1].c = mir::OP_ADD;
+    assert(evidence(&x) == 0);
+    x.mod_mir.funcs[0].insts[sub - 1].c = mir::OP_SUB;
+    x.stack[0].decisions[0].op = 42;
+    assert(evidence(&x) == 0);
+    x.stack[0].decisions[0].op = 45;
+    x.mod_mir.funcs[0].insts[sub - 1].ty = x.mod_mir.types.t_u32;
+    assert(evidence(&x) == 0);
+    x.mod_mir.funcs[0].insts[sub - 1].ty = x.mod_mir.types.t_u64;
+    x.mod_mir.locs[0].col += 1;
+    assert(evidence(&x) == 0);
+    x.mod_mir.locs[0].col -= 1;
+    assert(evidence(&x) == sub);
+    x.mod_mir.funcs[0].insts[sub - 1].op = mir::OP_SUB;
+    x.mod_mir.funcs[0].insts[sub - 1].flags = mir::FLAG_NUW;
+    assert(evidence(&x) == 0);
+    mut y := body(true);
+    z := evidence(&y);
+    assert(z != 0);
+    // Replace the operand with a different slot after the check.
+    old := y.mod_mir.funcs[0].insts[z + 2].imm;
+    y.mod_mir.funcs[0].insts[z + 2].imm = y.mod_mir.funcs[0].insts[z].imm;
+    assert(evidence(&y) == 0);
+    y.mod_mir.funcs[0].insts[z + 2].imm = old;
+    // Insert a store between the zero check and the guarded operation.
+    bb := y.stack[0].decisions[0].bb;
+    pos := y.stack[0].decisions[0].first + 3;
+    ops := y.mod_mir.funcs[0].blocks[bb].insts.clone();
+    store := ops[ops.len() - 3];
+    assert(y.mod_mir.funcs[0].insts[store - 1].op == mir::OP_STORE);
+    y.mod_mir.funcs[0].blocks[bb].insts.truncate(pos);
+    y.mod_mir.funcs[0].blocks[bb].insts.push(store);
+    for i in pos..ops.len() { y.mod_mir.funcs[0].blocks[bb].insts.push(ops[i]); }
+    assert(evidence(&y) == 0);
+    y.mod_mir.funcs[0].blocks[bb].insts = ops;
+    assert(evidence(&y) == z);
+    y.mod_mir.funcs[0].insts[z - 1].dead = true;
+    assert(evidence(&y) == 0);
+    mut discarded := body(true);
+    assert(!mir_bridge::end_func(&mut discarded, false));
+    assert(discarded.typed.len() == 0);
+    mut skipped := body(false);
+    mir_bridge::mark_unsupported(&mut skipped, "forced");
+    assert(!mir_bridge::end_func(&mut skipped, true));
+    assert(skipped.typed.len() != 0);
+    println("mir_decisions ok");
+}

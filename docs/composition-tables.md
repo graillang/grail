@@ -6,7 +6,7 @@ Grail measures language completeness by compiling and running feature-pair compo
 through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Rule 7 and
 [Design Completion Plan](design/design-completion.md) Gate 1).
 
-- **Recorded baseline:** **2248 / 2248 (100.0%)** cells passing
+- **Recorded baseline:** **2250 / 2250 (100.0%)** cells passing
 - **Compiler crashes / ICEs:** **0** (distinct causes: 0)
 - **Remaining planned cells:** 0
 
@@ -29,7 +29,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 | `t12_const_generics_x_unification` | Value Generics x Unification | Phase 5 | Rule 7 | 80/80 | 0 | 0 | 100.0% |
 | `t13_type_diff_x_meeting_sites` | Type Difference x Meeting Sites | Phase 1 | Rule 7 | 124/124 | 0 | 0 | 100.0% |
 | `t14_nested_wrappers` | Nested Wrapper Expected-Type Propagation | Phase 1 | Rule 7 | 89/89 | 0 | 0 | 100.0% |
-| `t16_lowering_x_backends` | Required MIR Bodies x Emitters | Phase 9 | Rule 10 | 58/58 | 0 | 0 | 100.0% |
+| `t16_lowering_x_backends` | Required MIR Bodies x Emitters | Phase 9 | Rule 10 | 60/60 | 0 | 0 | 100.0% |
 | `t17_discovery_x_warm_cache` | Stdlib Discovery x Warm Build | Phase 9 | Rule 9 | 2/2 | 0 | 0 | 100.0% |
 
 ## Remaining Cells by Table
@@ -49,7 +49,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 - **`t12_const_generics_x_unification`**: **80/80 (100% complete)**
 - **`t13_type_diff_x_meeting_sites`**: **124/124 (100% complete)**
 - **`t14_nested_wrappers`**: **89/89 (100% complete)**
-- **`t16_lowering_x_backends`**: **58/58 (100% complete)**
+- **`t16_lowering_x_backends`**: **60/60 (100% complete)**
 - **`t17_discovery_x_warm_cache`**: **2/2 (100% complete)**
 
 ## Regenerating
