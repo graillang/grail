@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Iterator folds:** skip provably empty in-place cleanup and separate the reverse slice fold. Small batches improved in the [matched helper benchmark](docs/design/foundations-review/iterator.md); other call sites vary.
 - **Layout experiment:** [Preallocated cloth benchmark](docs/design/foundations-review/layout.md) compares records, columns, bare slices and a checked view at flag and stress sizes; includes scalar bit replay and raw timings.
 - **Large returned records:** Direct bindings can take over caller storage, and disjoint scopes can reuse it for eligible plain records. The 60 × 128 KiB reduction now runs on the original 8 MiB stack. [Scope and measurements](docs/design/foundations-review/storage.md).
 - **Checked lengths:** `bun tools/test-length-facts.mjs` verifies equal-length guards through helpers, generic callbacks and separate interfaces, including invalidation, alias and first-fault controls. See [coverage and limitations](docs/design/foundations-review/facts.md).

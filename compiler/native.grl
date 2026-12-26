@@ -12611,6 +12611,36 @@ fn once_exit_effects(c: &mut C, root: u64) {
         }
     }
 }
+// Some move-only records (e.g. adapters over a slice and borrowed callbacks)
+// still have drop flags, but emit_drop_in_place would only call other empty
+// steps. Prove that for a concrete container, not for its boxed helper or a
+// closure's word captures. Bound the total field walk across nested records.
+fn empty_frame_drop(c: &mut C, alias: u64, budget: &mut u64) -> bool {
+    ty := base_type(&mut c, alias);
+    if !container_record(&mut c, ty) || (drop_type(&mut c, ty) != 0) {
+        return false;
+    }
+    count := c.decls[type_decl(&c, ty)].count;
+    if count > budget.* {
+        return false;
+    }
+    budget.* -= count;
+    for i in count {
+        ft := field_type(&mut c, ty, i);
+        if framed(&mut c, ft) {
+            // A frame value held indirectly still owns its box.
+            if !inline_field(&mut c, ty, i) {
+                return false;
+            }
+            if frame_drops(&mut c, ft) && !empty_frame_drop(&mut c, ft, &mut budget) {
+                return false;
+            }
+        } else if needs_drop(&mut c, ft) {
+            return false;
+        }
+    }
+    return true;
+}
 fn release(c: &mut C, index: u64) {
     release_resource(&mut c, index, false);
 }
@@ -12758,7 +12788,8 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
             get(&mut c, slot, "%rdi");
             mut dsym := []u8();
             if framed(&mut c, ty) {
-                if frame_drops(&mut c, ty) {
+                mut budget := 32;
+                if frame_drops(&mut c, ty) && !empty_frame_drop(&mut c, ty, &mut budget) {
                     dsym = drop_in_place_ref(&mut c, ty);
                 }
             } else if is_leaf_seq_drop(&mut c, ty) {
