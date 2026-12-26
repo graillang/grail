@@ -45,7 +45,7 @@ function guards(mir, shadow, result) {
     count(result, status);
     assert.equal(rule === '0', status === 'checked' || status === 'skipped', `claim/status mismatch: ${k}`);
     assert.ok(Number(rule) <= 5 && (witness !== '0') === ['2', '3', '5'].includes(rule), `bad witness: ${k}`);
-    insert(checks, k, { fn, kind, op, ty, a, b, site: locations.get(loc), witness, rule, status });
+    insert(checks, k, { fn, id, loc, kind, op, ty, a, b, site: locations.get(loc), witness, rule, status });
   }
   for (const [k, g] of checks) {
     if (!['2', '5'].includes(g.rule)) continue;
@@ -209,7 +209,51 @@ function ledger(text, checks, indexed, counts, bindings) {
   return used;
 }
 
-export function inventory(mir, shadow, typed, source) {
+// Shadow runs before the last optimizations. A check can disappear in the
+// final dump, but a surviving check must still have its original witness.
+// Compare a multiset: void checks have no result ID in the text format.
+const names = new Map([['10', 'add'], ['11', 'sub'], ['12', 'mul']]);
+const widths = new Map([['9', 'u64'], ...Array.from(types, ([desc, id]) => {
+  const [bits, signed] = desc.split(':');
+  return [id, (signed === '1' ? 'i' : 'u') + bits];
+})]);
+function instruction({ id, loc, kind, op, ty, a, b }) {
+  const site = ` ; site ${loc} loc ${loc}`;
+  if (kind === '104') return `bounds.check %${a}, %${b}${site}`;
+  if (kind === '105') return `zero.check %${a}${site}`;
+  return `%${id}: ${widths.get(ty)} = overflow.check %${a}, %${b}${site} op ${names.get(op)}`;
+}
+function surviving(mir, checks, indexed) {
+  assert.ok(checks.size > 0, 'empty shadow guard inventory');
+  const expected = new Map(), bodies = new Set();
+  for (const [k, g] of checks) {
+    assert.ok(indexed.has(k), `no typed witness: ${k}`);
+    const line = `${g.fn}  ${instruction(g)}`;
+    expected.set(line, (expected.get(line) ?? 0) + 1);
+  }
+  let fn, present = 0;
+  for (const line of mir.split('\n')) {
+    if (line.startsWith('fn @')) {
+      const head = /^fn @([^ (]+)\(.*\) -> .+ \{$/.exec(line);
+      assert.ok(head && !fn && !bodies.has(head[1]), `unexpected function: ${line}`);
+      fn = head[1];
+      bodies.add(fn);
+    } else if (line === '}') {
+      assert.ok(fn, 'unexpected end of function');
+      fn = undefined;
+    } else if (line.includes('.check ') || line.includes(' ; site ')) {
+      const k = fn + line;
+      assert.ok(fn && expected.get(k) > 0, `no matching shadow guard: ${k}`);
+      expected.set(k, expected.get(k) - 1);
+      present++;
+    }
+  }
+  assert.ok(!fn && present > 0, 'unterminated function or no surviving checks');
+  for (const { fn } of checks.values()) assert.ok(bodies.has(fn), `missing body for ${fn}`);
+  return { present, shadowOnly: checks.size - present };
+}
+
+export function inventory(mir, shadow, typed, source, { requireTyped = false } = {}) {
   const results = () => ({ checked: 0, proved: 0, rejected: 0, skipped: 0 });
   const decisionsByStatus = () => ({ checked: 0, gap: 0, fallback: 0 });
   const all = results(), withTyped = results(), withSource = results();
@@ -223,14 +267,19 @@ export function inventory(mir, shadow, typed, source) {
     count(withTyped, g.status);
     if (used.has(k)) count(withSource, g.status);
   }
-  return { declarations, bindings, inputs, all, withTyped, withSource,
+  const report = { declarations, bindings, inputs, all, withTyped, withSource,
     withoutTyped: checks.size - indexed.size, withoutSource: checks.size - used.size };
+  if (requireTyped) report.surviving = surviving(mir, checks, indexed);
+  return report;
 }
 
 if (import.meta.main) {
-  const [file, ...extra] = process.argv.slice(2);
-  if (!file || extra.length) throw Error('usage: bun tools/audit-mir-guards.mjs OUTPUT.mir');
+  const args = process.argv.slice(2);
+  const requireTyped = args[0] === '--require-typed';
+  if (requireTyped) args.shift();
+  const [file, ...extra] = args;
+  if (!file || file.startsWith('--') || extra.length) throw Error('usage: bun tools/audit-mir-guards.mjs [--require-typed] OUTPUT.mir');
   const read = suffix => readFileSync(file + suffix, 'utf8');
-  const report = inventory(read(''), read('.shadow'), read('.typed'), read('.shadow.source'));
+  const report = inventory(read(''), read('.shadow'), read('.typed'), read('.shadow.source'), { requireTyped });
   console.log(JSON.stringify(report, null, 2));
 }

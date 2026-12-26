@@ -977,3 +977,35 @@ two functions across these units. The ownership audit is still blocked.
 Compiler `f2ca972475689d6dcbf59c7061972638292cca09754230719803d1d5360204a5`.
 Mothership / Borg / Abundance scratch builds: 29.7 / 53.9 / 216.7 s;
 `check`: 0.8 / 11.9 / 5.1 s. Not app test results.
+
+## Surviving checks in the final dump
+
+Use `bun tools/audit-mir-guards.mjs --require-typed OUTPUT.mir` on dumps
+expected to contain checks. Unlike the default inventory, this requires a
+nonempty shadow and a typed match for every shadow guard. It also checks
+the final dump in the other direction. Match every surviving check to a
+shadow record in the same function, with the original location, operation,
+ordered operands, overflow result ID and type. Void instructions have no
+printed result ID. Preserve multiplicity: an extra copy needs another
+record. The comparison is deliberately conservative; renumbering operands
+would require new evidence, not a weaker comparison.
+
+| `066ab3ae9` replay | Still in dump | Shadow only |
+|---|---:|---:|
+| Borg | 2,606 | 124 |
+| Mothership | 21,065 | 281 |
+| Abundance main only | 536 | 64 |
+
+`surviving.shadowOnly` counts checks absent after optimization, **not**
+checks proved safe. For instance, a second division by the same SSA value
+can lose its guard. The multiset comparison alone cannot tell an omitted
+necessary check from such an optimization, or detect a source site missing
+from every record. It is not proof of correct lowering.
+
+Before: `066ab3ae9` passed 5/7 reader tests, accepting changed operands
+and lacking the required typed mode. Now `bun test tools/audit-mir-guards.test.mjs`
+passes 69 assertions. All 14 guard fixtures pass on four dump paths. The
+28 corresponding linked composition cells require the same audit **in
+addition to** their specific site, operation and runtime controls. t16
+83/83, all 18 tables 2,315/2,315. Default inventory JSON unchanged on the
+three units. No compiler, generator or library changes.

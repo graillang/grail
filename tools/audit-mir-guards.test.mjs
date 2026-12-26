@@ -106,3 +106,44 @@ test('use the original ordered SSA results, including the index of the second re
     expect(() => inventory(mir, checks, words, bad)).toThrow();
   }
 });
+
+// A row can go away in both sidecars. Require a witness for each final
+// check, without confusing a later optimization with a shadow proof.
+const body = mir.replace('; file', `fn @foo(a: &u64, i: u64) -> u64 {
+bb0:
+  bounds.check %2, %5 ; site 1 loc 1
+  ret %21
+}
+fn @bar(a: i64, b: i64) -> i64 {
+bb0:
+  %20: i64 = overflow.check %1, %2 ; site 3 loc 3 op sub
+  ret %20
+}
+; file`);
+const strict = (dump, notes = shadow, inputs = typed, plan = source) =>
+  inventory(dump, notes, inputs, plan, { requireTyped: true });
+
+test('require-typed accepts a shadow-only guard but not missing or empty evidence', () => {
+  expect(strict(body).surviving).toEqual({ present: 2, shadowOnly: 1 });
+  const less = typed.replace(/^sized .+\n/m, '');
+  expect(() => strict(body, shadow, less)).toThrow();
+  expect(() => strict(body, shadow.replace(/^check bar .+\n/m, ''), less)).toThrow();
+  expect(() => strict(mir, '', '', 'grail source 1\n')).toThrow();
+  expect(() => strict(mir)).toThrow();
+  expect(inventory(body, shadow, less, source).withoutTyped).toBe(1);
+});
+
+test('require-typed refuses stale or extra checks in the optimized MIR', () => {
+  for (const bad of [body.replace('i64 =', 'u64 ='), body.replace('i64 =', 'i32 ='),
+    body.replace('%20:', '%22:'), body.replace('%1, %2', '%2, %1'), body.replace('op sub', 'op add'),
+    body.replace('%2, %5', '%2, %6'), body.replace('loc 1', 'loc 2'), body.replace('bar(', 'baz('),
+    body.replace(' ; site 1 loc 1', ''), body.replace('bounds.check', 'size.check'),
+    body.replace('ret %21', 'bounds.check %2, %5 ; site 1 loc 1\n  ret %21')]) {
+    expect(() => strict(bad)).toThrow();
+  }
+  const div = body.replace('  ret %20', '  zero.check %2 ; site 3 loc 3\n  ret %20');
+  const notes = shadow + 'check bar 23 3 3 105 0 0 2 0 0 0 checked\n';
+  const inputs = typed + 'sized bar 612067726c 5 6 47 4 2 64 1 23 checked\n';
+  expect(strict(div, notes, inputs).surviving.present).toBe(3);
+  expect(() => strict(div.replace('zero.check %2', 'zero.check %1'), notes, inputs)).toThrow();
+});

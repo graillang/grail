@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { checkHoles, output as holeOutput } from '../tests/mir/hole-sites.mjs';
 import { checkFixed, checkLocals, traps as fixedTraps } from '../tests/mir/fixed-bounds.mjs';
+import { inventory as guardInventory } from './audit-mir-guards.mjs';
 import { checkDivisors, divisorTraps } from '../tests/mir/divisor-guards.mjs';
 import { checkConverted, checkSized, sizedTraps } from '../tests/mir/sized-guards.mjs';
 import { checkLoopGuards, loopTraps } from '../tests/mir/loop-guards.mjs';
@@ -1190,23 +1191,24 @@ async function runCellBody(compiler, workRoot, c, dir) {
     }
     if (c.checkSites || c.checkShadow || c.checkShared || c.checkLedger || c.checkDecisions || c.checkDivisors || c.checkConverted || c.checkSized || c.checkLoopGuards || c.checkPrior || c.checkRanges || c.checkFixed || c.checkLocals || c.checkHoles) {
       try {
+        const typed = readFileSync(path + '.typed', 'utf8');
+        const shadow = readFileSync(path + '.shadow', 'utf8');
+        const plan = readFileSync(path + '.shadow.source', 'utf8');
+        guardInventory(dump, shadow, typed, plan, { requireTyped: true });
         if (c.checkSites) checkSites(c.source, srcPath, dump);
-        if (c.checkHoles) checkHoles(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkLocals) checkLocals(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkFixed) checkFixed(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkDivisors) checkDivisors(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkConverted) checkConverted(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkSized) checkSized(c.source, srcPath, dump, readFileSync(path + '.typed', 'utf8'), readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkLoopGuards) checkLoopGuards(dump, readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkPrior) checkPrior(dump, readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkRanges) checkRanges(c.source, srcPath, dump, readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkDecisions) checkDecisions(c.source, srcPath, readFileSync(path + '.typed', 'utf8'),
-          readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkShared) checkShared(c.source, srcPath, readFileSync(path + '.shadow.source', 'utf8'),
-          readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkLedger) checkLedger(c.source, srcPath, readFileSync(path + '.shadow.source', 'utf8'),
-          readFileSync(path + '.shadow', 'utf8'));
-        if (c.checkShadow) checkShadow(c.source, srcPath, dump, readFileSync(path + '.shadow', 'utf8'));
+        if (c.checkHoles) checkHoles(c.source, srcPath, dump, typed, shadow);
+        if (c.checkLocals) checkLocals(c.source, srcPath, dump, typed, shadow);
+        if (c.checkFixed) checkFixed(c.source, srcPath, dump, typed, shadow);
+        if (c.checkDivisors) checkDivisors(c.source, srcPath, dump, typed, shadow);
+        if (c.checkConverted) checkConverted(c.source, srcPath, dump, typed, shadow);
+        if (c.checkSized) checkSized(c.source, srcPath, dump, typed, shadow);
+        if (c.checkLoopGuards) checkLoopGuards(dump, shadow);
+        if (c.checkPrior) checkPrior(dump, shadow);
+        if (c.checkRanges) checkRanges(c.source, srcPath, dump, shadow);
+        if (c.checkDecisions) checkDecisions(c.source, srcPath, typed, shadow);
+        if (c.checkShared) checkShared(c.source, srcPath, plan, shadow);
+        if (c.checkLedger) checkLedger(c.source, srcPath, plan, shadow);
+        if (c.checkShadow) checkShadow(c.source, srcPath, dump, shadow);
       } catch (e) {
         return { ...c, status: 'FAIL_COMPILE', detail: e.message.slice(0, 180) };
       }
