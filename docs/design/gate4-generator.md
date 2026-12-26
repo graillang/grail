@@ -140,3 +140,19 @@ The release build passed its output comparison and corpus slice, `bun test tools
 Linux x86-64 `53944bc25` (including the `a0bde54a6` `lib/strings.grl` SWAR carry-borrow fix, `a82e69a82` `AB_COVERAGE` match-exhaustiveness work-budget restoration, and `53944bc25` tool-test updates), release SHA-256
 `57f647613e864e19cce7a7673717f1e08097682168c14bdc5a0a36dd284808a7`.
 The release build passed its output comparison and corpus slice, `bun test tools/gate4.test.mjs` passed 5/5, `bun tools/test-fuzz-differential.mjs` passed all 168 exact pairs and synthetic fault controls, and a separate 32-case smoke resumed at 32/32 (`e4fdddcb8324bc5a0f90bac7e960eba084228ed5df0f701109ce1ebdbc14427b`). The dedicated checkout matched `compiler/`, `lib/` and the generator. The [runner](../../tools/gate4.md) started from zero (`3283f710afe8bf626a3d9de70cb705df0fafb4050f65298928af8feaf4d9523a`) with 8 jobs (resumable to 12 jobs when idle), batch 16, all modes and paired coded refusals. Only validated receipts under `.work/gate4-53944bc25/run/logs/` count toward the million. The 6,656 clean cases (0 failures) on the retired `ddc99b93a` pin and the 32-case smoke runs on `a0bde54a6` and `53944bc25` do not. This records the start of the run, not a pass.
+
+## Static-pool lifter and sub-word race pin
+
+Linux x86-64 `709ebb4ab` (preserving the 3rd `.quad` capacity word when lifting const-promoted
+`static_seq_object` `[]u8[...]` headers in `compiler/llvm.grl`, adding on-demand split-word byte
+granularity to `compiler/interp.grl` `race_access`, and tagging `m1-fast-fs-mmap-uring` `x86_64`-only),
+release SHA-256
+`f10b2eff39aa1ee1a02e11bc4af8d287fe3e24bb1d8d55d6bfe45b13d9f57ef0`.
+The release build passed its output comparison and corpus slice, `bun test tools/gate4.test.mjs` passed 5/5,
+`bun tools/test-fuzz-differential.mjs` passed all 168 exact pairs and synthetic fault controls, and a separate
+32-case smoke resumed at 32/32 (`c80725c804f2099c967519fb2c173a71479ad4735f9535b40286c543e1d80ca4`). The
+dedicated checkout matched `compiler/`, `lib/` and the generator. The [runner](../../tools/gate4.md) started
+from zero (`5763ef7cc079716b3d28af10595735bf832c3a8596a3ef04f1f94e926e55dfd7`) with 10 jobs, batch 16, all
+modes and paired coded refusals. Only validated receipts under `.work/gate4-709ebb4ab/run/logs/` count toward
+the million. The 24,576 clean cases (0 failures) on the retired `53944bc25` pin and the 32-case smoke run do
+not. This records the start of the run, not a pass.

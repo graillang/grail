@@ -311,3 +311,22 @@ Scratch builds and `grail check` passed on all three applications. For the offli
 | Abundance (611 inputs) | 319.5 s | 4.7 s | 31/31 | 962 |
 
 All 61 selected cases built. The same three Mothership assertions (`controls.grl`, `sources.grl`, `voicing.grl`) failed with exit 134, line-for-line identical to `ddc99b93a`. Neither diagnostic phase reset was applied. **58/61 selected; the gate remains open.**
+
+## Static-pool lifter and sub-word race replay
+
+`709ebb4ab`, native SHA-256
+`bbf415aa29bdd6d9e083581d28026c835c16a6c1f1a6cf816d29ae0bc4544f24`.
+Scratch builds and `grail check` passed on all three applications. For the offline test replay, the frozen
+migrated scratch inputs from `53944bc25` were copied into the clean `709ebb4ab` checkout (with read-only
+`native/dist/lib` and Abundance read-only asset/third_party symlinks restored; all three `--list` inventories
+byte-identical to `53944bc25`), and `bun tools/canary-tests.mjs <app> --sample` was run against `709ebb4ab`:
+
+| Application | Build | Check | Selected tests passed | Not selected |
+|---|---:|---:|---:|---:|
+| Mothership | 34.1 s | 0.5 s | 22/25 | 223 |
+| Borg (five binaries) | 72.2 s | 6.2 s | 5/5 | 26 |
+| Abundance (611 inputs) | 4.1 s warm (209.1 s compile) | 4.2 s | 31/31 | 962 |
+
+All 61 selected cases built. The same three Mothership assertions (`controls.grl`, `sources.grl`,
+`voicing.grl`) failed with exit 134, line-for-line identical to `53944bc25`. Neither diagnostic phase reset
+was applied. **58/61 selected; the gate remains open.**
