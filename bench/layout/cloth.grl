@@ -1,0 +1,279 @@
+// Layout pilot; see docs/design/foundations-review/layout.md. Timing excludes
+// setup, warm-up, validation and output. All kernels keep the same operation order.
+use host;
+use env;
+use motion;
+
+const dt: f64 = 0.004;
+const damp: f64 = 0.999;
+const warmup: u64 = 2;
+
+$copy struct Particle {
+    px: f64,
+    py: f64,
+    pz: f64,
+    prev_x: f64,
+    prev_y: f64,
+    prev_z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    inv_mass: f64
+}
+
+// Synthetic 15-wide strips with a fixed hoist edge. Distinct previous
+// positions make missing writes observable even for pinned particles.
+fn initial(i: u64) -> Particle {
+    x := (i % 15).f64() * 0.1;
+    y := (i / 15 % 9).f64() * 0.1;
+    t := (i % 251).f64() / 251.0;
+    Particle {
+        px: x,
+        py: y,
+        pz: 5.0 + t,
+        prev_x: -1.0,
+        prev_y: -2.0,
+        prev_z: -3.0,
+        vx: t,
+        vy: t - 0.5,
+        vz: t * 0.125,
+        inv_mass: if i % 15 == 0 { 0.0 } else { 1.25 },
+    }
+}
+
+fn make_columns(n: u64) -> motion::Columns {
+    mut c := motion::Columns {
+        px: []f64[0.0; n],
+        py: []f64[0.0; n],
+        pz: []f64[0.0; n],
+        prev_x: []f64[0.0; n],
+        prev_y: []f64[0.0; n],
+        prev_z: []f64[0.0; n],
+        vx: []f64[0.0; n],
+        vy: []f64[0.0; n],
+        vz: []f64[0.0; n],
+        inv_mass: []f64[0.0; n],
+    };
+    for i in n {
+        p := initial(i);
+        c.px[i] = p.px;
+        c.py[i] = p.py;
+        c.pz[i] = p.pz;
+        c.prev_x[i] = p.prev_x;
+        c.prev_y[i] = p.prev_y;
+        c.prev_z[i] = p.prev_z;
+        c.vx[i] = p.vx;
+        c.vy[i] = p.vy;
+        c.vz[i] = p.vz;
+        c.inv_mass[i] = p.inv_mass;
+    }
+    c
+}
+
+fn read(c: &motion::Columns, i: u64) -> Particle {
+    Particle {
+        px: c.px[i],
+        py: c.py[i],
+        pz: c.pz[i],
+        prev_x: c.prev_x[i],
+        prev_y: c.prev_y[i],
+        prev_z: c.prev_z[i],
+        vx: c.vx[i],
+        vy: c.vy[i],
+        vz: c.vz[i],
+        inv_mass: c.inv_mass[i],
+    }
+}
+
+$no_alloc $no_block fn records(rows: &mut [Particle], full: bool, steps: u64, dt: f64, damp: f64) {
+    for _ in steps {
+        if full {
+            for i in rows.len() {
+                p := &mut rows[i];
+                p.prev_x = p.px;
+                p.prev_y = p.py;
+                p.prev_z = p.pz;
+                if p.inv_mass <= 0.0 {
+                    continue;
+                }
+                p.vx = (p.vx + 0.5 * dt) * damp;
+                p.vy = (p.vy + 0.125 * dt) * damp;
+                p.vz = (p.vz - 9.81 * dt) * damp;
+                p.px = p.px + p.vx * dt;
+                p.py = p.py + p.vy * dt;
+                p.pz = p.pz + p.vz * dt;
+            }
+        } else {
+            for i in rows.len() {
+                p := &mut rows[i];
+                p.prev_z = p.pz;
+                if p.inv_mass <= 0.0 {
+                    continue;
+                }
+                p.vz = (p.vz - 9.81 * dt) * damp;
+                p.pz = p.pz + p.vz * dt;
+            }
+        }
+    }
+}
+
+$no_alloc $no_block fn columns(
+    c: &mut motion::Columns,
+    full: bool,
+    steps: u64,
+    dt: f64,
+    damp: f64
+) {
+    for _ in steps {
+        if full {
+            for i in c.px.len() {
+                c.prev_x[i] = c.px[i];
+                c.prev_y[i] = c.py[i];
+                c.prev_z[i] = c.pz[i];
+                if c.inv_mass[i] <= 0.0 {
+                    continue;
+                }
+                c.vx[i] = (c.vx[i] + 0.5 * dt) * damp;
+                c.vy[i] = (c.vy[i] + 0.125 * dt) * damp;
+                c.vz[i] = (c.vz[i] - 9.81 * dt) * damp;
+                c.px[i] = c.px[i] + c.vx[i] * dt;
+                c.py[i] = c.py[i] + c.vy[i] * dt;
+                c.pz[i] = c.pz[i] + c.vz[i] * dt;
+            }
+        } else {
+            for i in c.px.len() {
+                c.prev_z[i] = c.pz[i];
+                if c.inv_mass[i] <= 0.0 {
+                    continue;
+                }
+                c.vz[i] = (c.vz[i] - 9.81 * dt) * damp;
+                c.pz[i] = c.pz[i] + c.vz[i] * dt;
+            }
+        }
+    }
+}
+
+// Matched control for Motion.predict: take the same local slice borrows
+// directly from the owner, with no view struct or shape guarantee.
+$no_alloc $no_block fn slices(c: &mut motion::Columns, full: bool, steps: u64, dt: f64, damp: f64) {
+    px := &mut c.px[..];
+    py := &mut c.py[..];
+    pz := &mut c.pz[..];
+    prev_x := &mut c.prev_x[..];
+    prev_y := &mut c.prev_y[..];
+    prev_z := &mut c.prev_z[..];
+    vx := &mut c.vx[..];
+    vy := &mut c.vy[..];
+    vz := &mut c.vz[..];
+    inv_mass := &c.inv_mass[..];
+    for _ in steps {
+        if full {
+            for i in px.len() {
+                prev_x[i] = px[i];
+                prev_y[i] = py[i];
+                prev_z[i] = pz[i];
+                if inv_mass[i] <= 0.0 {
+                    continue;
+                }
+                vx[i] = (vx[i] + 0.5 * dt) * damp;
+                vy[i] = (vy[i] + 0.125 * dt) * damp;
+                vz[i] = (vz[i] - 9.81 * dt) * damp;
+                px[i] = px[i] + vx[i] * dt;
+                py[i] = py[i] + vy[i] * dt;
+                pz[i] = pz[i] + vz[i] * dt;
+            }
+        } else {
+            for i in px.len() {
+                prev_z[i] = pz[i];
+                if inv_mass[i] <= 0.0 {
+                    continue;
+                }
+                vz[i] = (vz[i] - 9.81 * dt) * damp;
+                pz[i] = pz[i] + vz[i] * dt;
+            }
+        }
+    }
+}
+
+// Untimed row-major replay (all steps for one particle) vs timed step-major
+// sweeps. Check even the fields a particular sweep should leave untouched.
+fn verify(i: u64, got: &Particle, full: bool, steps: u64) {
+    mut p := initial(i);
+    for _ in steps {
+        if full {
+            p.prev_x = p.px;
+            p.prev_y = p.py;
+        }
+        p.prev_z = p.pz;
+        if p.inv_mass > 0.0 {
+            if full {
+                p.vx = (p.vx + 0.5 * dt) * damp;
+                p.px += p.vx * dt;
+                p.vy = (p.vy + 0.125 * dt) * damp;
+                p.py += p.vy * dt;
+            }
+            p.vz = (p.vz - 9.81 * dt) * damp;
+            p.pz += p.vz * dt;
+        }
+    }
+    assert(got.px.to_bits() == p.px.to_bits());
+    assert(got.py.to_bits() == p.py.to_bits());
+    assert(got.pz.to_bits() == p.pz.to_bits());
+    assert(got.prev_x.to_bits() == p.prev_x.to_bits());
+    assert(got.prev_y.to_bits() == p.prev_y.to_bits());
+    assert(got.prev_z.to_bits() == p.prev_z.to_bits());
+    assert(got.vx.to_bits() == p.vx.to_bits());
+    assert(got.vy.to_bits() == p.vy.to_bits());
+    assert(got.vz.to_bits() == p.vz.to_bits());
+    assert(got.inv_mass.to_bits() == p.inv_mass.to_bits());
+}
+
+fn main() {
+    args := env::args();
+    assert(args.len() == 5);
+    assert(args[2] == "z" || args[2] == "xyz");
+    full := args[2] == "xyz";
+    n := args[3].parse_u64().expect("particles");
+    steps := args[4].parse_u64().expect("steps");
+    mut elapsed: u64 = 0;
+    if args[1] == "aos" {
+        mut rows := []Particle[initial(0); n];
+        for i in n {
+            rows[i] = initial(i);
+        }
+        records(&mut rows[..], full, warmup, dt, damp);
+        start := host::now_ns();
+        records(&mut rows[..], full, steps, dt, damp);
+        elapsed = host::now_ns() - start;
+        for i in n {
+            verify(i, &rows[i], full, warmup + steps);
+        }
+    } else {
+        mut c := make_columns(n);
+        if args[1] == "view" {
+            mut view := motion::borrow(&mut c).expect("equal lengths");
+            view.predict(full, warmup, dt, damp);
+            start := host::now_ns();
+            view.predict(full, steps, dt, damp);
+            elapsed = host::now_ns() - start;
+        } else if args[1] == "slices" {
+            slices(&mut c, full, warmup, dt, damp);
+            start := host::now_ns();
+            slices(&mut c, full, steps, dt, damp);
+            elapsed = host::now_ns() - start;
+        } else {
+            assert(args[1] == "columns");
+            columns(&mut c, full, warmup, dt, damp);
+            start := host::now_ns();
+            columns(&mut c, full, steps, dt, damp);
+            elapsed = host::now_ns() - start;
+        }
+        for i in n {
+            verify(i, &read(&c, i), full, warmup + steps);
+        }
+        // Even a mismatch on a cold field must be rejected before any sweep.
+        c.py.push(0.0);
+        assert(motion::borrow(&mut c).is_none());
+    }
+    println(f"{elapsed}");
+}

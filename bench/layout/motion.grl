@@ -1,0 +1,103 @@
+module motion;
+
+// Storage shared by the direct column and borrowed view cases.
+pub struct Columns {
+    pub px: []f64,
+    pub py: []f64,
+    pub pz: []f64,
+    pub prev_x: []f64,
+    pub prev_y: []f64,
+    pub prev_z: []f64,
+    pub vx: []f64,
+    pub vy: []f64,
+    pub vz: []f64,
+    pub inv_mass: []f64
+}
+
+// The caller can neither change a length through the view nor grow the
+// underlying vectors while the borrow is live. Only the mass is read-only.
+pub struct Motion<a> {
+    px: &a mut [f64],
+    py: &a mut [f64],
+    pz: &a mut [f64],
+    prev_x: &a mut [f64],
+    prev_y: &a mut [f64],
+    prev_z: &a mut [f64],
+    vx: &a mut [f64],
+    vy: &a mut [f64],
+    vz: &a mut [f64],
+    inv_mass: &a [f64]
+}
+
+pub fn borrow<a>(c: &a mut Columns) -> Motion<a>? {
+    n := c.px.len();
+    if (c.py.len() != n)
+        || (c.pz.len() != n)
+        || (c.prev_x.len() != n)
+        || (c.prev_y.len() != n)
+        || (c.prev_z.len() != n)
+        || (c.vx.len() != n)
+        || (c.vy.len() != n)
+        || (c.vz.len() != n)
+        || (c.inv_mass.len() != n) {
+        return None;
+    }
+    Some(
+        Motion {
+            px: &mut c.px[..],
+            py: &mut c.py[..],
+            pz: &mut c.pz[..],
+            prev_x: &mut c.prev_x[..],
+            prev_y: &mut c.prev_y[..],
+            prev_z: &mut c.prev_z[..],
+            vx: &mut c.vx[..],
+            vy: &mut c.vy[..],
+            vz: &mut c.vz[..],
+            inv_mass: &c.inv_mass[..],
+        }
+    )
+}
+
+impl<a> Motion<a> {
+    $no_alloc $no_block pub fn predict(&mut self, full: bool, steps: u64, dt: f64, damp: f64) {
+        // Reborrow once. Indexing the mutable fields of self directly in a
+        // loop hits the checker's backedge restriction (E0008).
+        px := &mut self.px[..];
+        py := &mut self.py[..];
+        pz := &mut self.pz[..];
+        prev_x := &mut self.prev_x[..];
+        prev_y := &mut self.prev_y[..];
+        prev_z := &mut self.prev_z[..];
+        vx := &mut self.vx[..];
+        vy := &mut self.vy[..];
+        vz := &mut self.vz[..];
+        inv_mass := &self.inv_mass[..];
+        for _ in steps {
+            if full {
+                for i in px.len() {
+                    prev_x[i] = px[i];
+                    prev_y[i] = py[i];
+                    prev_z[i] = pz[i];
+                    if inv_mass[i] <= 0.0 {
+                        continue;
+                    }
+                    vx[i] = (vx[i] + 0.5 * dt) * damp;
+                    vy[i] = (vy[i] + 0.125 * dt) * damp;
+                    vz[i] = (vz[i] - 9.81 * dt) * damp;
+                    px[i] = px[i] + vx[i] * dt;
+                    py[i] = py[i] + vy[i] * dt;
+                    pz[i] = pz[i] + vz[i] * dt;
+                }
+            } else {
+                for i in px.len() {
+                    prev_z[i] = pz[i];
+                    if inv_mass[i] <= 0.0 {
+                        continue;
+                    }
+                    vz[i] = (vz[i] - 9.81 * dt) * damp;
+                    pz[i] = pz[i] + vz[i] * dt;
+                }
+            }
+        }
+    }
+}
