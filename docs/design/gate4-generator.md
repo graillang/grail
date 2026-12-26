@@ -102,3 +102,17 @@ started **from zero** with eight jobs, batch 16, all modes and paired
 refusals. Neither the smoke nor the 19,456 completed cases on the retired
 `6b8f20615` pin count. The start of a run is not a pass. Inspect validated
 round receipts under `.work/gate4-066ab3ae9/run/logs/` for the actual count.
+
+## Predicate dump pin
+
+`368396a51`, Linux x86-64, release SHA-256
+`a613a707430c1ab54b077a1832e35b3efe5c1c658556d7669b829113cc90cc95`.
+The release build passed its output comparison and corpus slice. The
+separate checkout matched `compiler/`, `lib/` and the generator. The
+32-case smoke and restart passed in a separate directory. Neither that
+control nor the retired `066ab3ae9` pin's 9,728 cases count for this pin.
+
+The [runner](../../tools/gate4.md) started from zero with batch 16,
+12 jobs, all modes and paired refusals. Its target is 1,000,000. Only
+validated receipts under `.work/gate4-368396a51/run/logs/` count. This
+records the start of the run, not a pass.

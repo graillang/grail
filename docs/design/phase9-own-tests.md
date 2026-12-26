@@ -204,3 +204,21 @@ failing test sources differ only in vector and slice spelling. Neither
 app nor expectation was patched. Together with the same compiler's Borg
 and Abundance selections, 58/61 offline tests passed. This is not a
 passing app gate.
+
+## Predicate dump replay
+
+`368396a51`, native SHA-256
+`64f2ed12fd5e47d8f1ca346c719073654f132ca74f87412acc635635546980d5`.
+Separate scratch builds and post-build checks passed on all three apps.
+The staged inputs for the `--sample` commands were byte-identical to the
+[expanded selection](#expanded-mothership-comparison). All 61 cases built.
+
+| Application | Build | Check | Selected tests passed | Not selected |
+|---|---:|---:|---:|---:|
+| Mothership | 33.9 s | 0.8 s | 22/25 | 223 |
+| Borg (five binaries) | 75.8 s | 10.1 s | 5/5 | 26 |
+| Abundance (611 inputs) | 331.6 s | 7.0 s | 31/31 | 962 |
+
+The same `controls`, `sources` and `voicing` assertions failed as above,
+with the same exit codes, locations, callers and printed values as on
+`066ab3ae9`. This is 58/61 selected cases, not a pass of the app gate.
