@@ -31,6 +31,7 @@ import { checkShared } from '../tests/mir/shared-ledger.mjs';
 import { checkLedger } from '../tests/mir/ledger.mjs';
 import { checkShadow } from '../tests/mir/shadow.mjs';
 import { checkSites } from '../tests/mir/check-sites.mjs';
+import { kept } from './prover-diagnostics.mjs';
 import { firstError, pairedCase, validBatch } from './fuzz-differential.mjs';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -67,6 +68,7 @@ function cell(table, name, source, spec) {
     flags: spec.flags ?? [],
     warmDigest: spec.warmDigest ?? null,
     cShim: spec.cShim ?? null,
+    indexCheck: spec.indexCheck ?? null,
     checkDropOrder: spec.checkDropOrder ?? false,
     checkReborrows: spec.checkReborrows ?? false,
     checkLinear: spec.checkLinear ?? false,
@@ -564,6 +566,22 @@ fn main() { mut b := Buf { data: []f32[1.0, 2.0], n: 2 }; zero(&mut b); println(
     // All 16 stale-fact attacks from tests/design-completion/stale-facts.json (MUST ALL BE REFUSED!)
     for (const e of loadJson('stale-facts.json')) {
       add(T, `stale_${e.name}`, e.source, { expect: 'refused', flags: ['--strict-refinements'], reason: 'stale-fact prover soundness attack must be refused under --strict-refinements' });
+    }
+    // Check the linked build's own index site, never just an earlier E6221.
+    for (const e of loadJson('prover-attacks.json')) {
+      if (!e.index_line && !e.name.startsWith('atk_shadow_')) continue;
+      const indexCheck = e.index_line
+        ? { expect_fn: 'f_4_main_f', expect_line: e.index_line, expect_column: 5, expect_kind: 'index' }
+        : e;
+      add(T, `guard_${e.name}`, e.source.replace('$no_panic ', ''), {
+        indexCheck, flags: ['--no-cache', '--report', 'checks'], run: false, exactSource: true,
+      });
+    }
+    for (const e of loadJson('prover-attacks.json')) {
+      if (!e.name.startsWith('atk_skip_')) continue;
+      add(T, `skip_${e.name}`, e.source, {
+        expect: 'refused', flags: ['--no-cache'], reason: e.desc, exactSource: true,
+      });
     }
     // All 15 prover-battery cases from tests/design-completion/prover-battery.json
     for (const e of loadJson('prover-battery.json')) {
@@ -1228,6 +1246,9 @@ async function runCellBody(compiler, workRoot, c, dir) {
   if (buildRes.code !== 0) {
     const lines = combined.split('\n').filter(l => l.trim() && !l.startsWith('Compiling [') && !l.startsWith('Cached ['));
     return { ...c, status: 'FAIL_COMPILE', detail: lines.slice(0, 4).join(' | ').slice(0, 220) };
+  }
+  if (c.indexCheck && !kept(combined, srcPath, c.indexCheck)) {
+    return { ...c, status: 'FAIL_WRONG', detail: `missing index check at ${srcPath}:${c.indexCheck.expect_line}` };
   }
   if (c.mirBodies) {
     const path = `${binPath}.s.mir`;

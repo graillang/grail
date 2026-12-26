@@ -10,10 +10,19 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { refusal, kept } from './prover-diagnostics.mjs';
 import { buildCompiler, root } from './native.mjs';
 
 const compiler = process.env.GRAIL_COMPILER || buildCompiler();
 const attacks = JSON.parse(readFileSync(join(root, 'tests/design-completion/prover-attacks.json'), 'utf8'));
+// A `$no_panic` error can refer to an earlier operation (allocation,
+// arithmetic, pop, ...). Check the index independently in those cases.
+for (const a of attacks.filter(a => a.index_line)) {
+  const source = a.source.replace('$no_panic ', '');
+  if (source === a.source || !a.forge_index) throw Error(`bad index control ${a.name}`);
+  attacks.push({ name: a.name + '_index', desc: a.desc, source, mode: 'check_kept',
+    expect_fn: 'f_4_main_f', expect_kind: 'index', expect_line: a.index_line, expect_column: 5, forge_index: true });
+}
 const work = mkdtempSync(join(tmpdir(), 'grail-prover-atk-'));
 
 const failures = [];
@@ -23,6 +32,7 @@ try {
   for (const a of attacks) {
     const file = join(work, `${a.name}.grl`);
     writeFileSync(file, a.source);
+    let normal;
     if (a.mode === 'check_kept') {
       const bin = join(work, `${a.name}.bin`);
       const r = spawnSync(compiler, ['build', '--no-cache', '--report', 'checks', '-o', bin, file], {
@@ -34,8 +44,7 @@ try {
         failures.push(`BUILD-FAIL ${a.name} (${a.desc}): rc=${r.status} ${out.trim().slice(0, 180)}`);
         continue;
       }
-      const pat = new RegExp(`${a.expect_fn}\\t[^\\n]*:${a.expect_line}:\\d+\\t${a.expect_kind}`);
-      if (!pat.test(out)) {
+      if (!kept(out, file, a)) {
         failures.push(`UNSOUND ELISION ${a.name} (${a.desc}): expected ${a.expect_kind} check at line ${a.expect_line} in ${a.expect_fn}, got:\n${out.trim().slice(0, 300)}`);
       }
     } else {
@@ -64,6 +73,13 @@ try {
           continue;
         }
       }
+      if (a.forge_index) {
+        normal = refusal(r, file, a);
+        if (!normal) {
+          failures.push(`WRONG-REFUSAL ${a.name}: ${out.trim().slice(0, 180)}`);
+          continue;
+        }
+      }
     }
 
     if (a.forge_index) {
@@ -82,14 +98,12 @@ try {
       );
       const fout = `${rf.stdout ?? ''}\n${rf.stderr ?? ''}`;
       if (a.mode === 'check_kept') {
-        const pat = new RegExp(`${a.expect_fn}\\t[^\\n]*:${a.expect_line}:\\d+\\t${a.expect_kind}`);
-        if (rf.status !== 0 || !pat.test(fout)) {
+        if (rf.status !== 0 || !kept(fout, file, a)) {
           failures.push(`FORGE-BYPASS ${a.name}: validate.grl did not keep ${a.expect_kind} at line ${a.expect_line} under --forge-index-facts (rc=${rf.status})`);
         }
       } else {
-        const wantSym = a.expect_diag || 'rt_slot';
-        if (rf.status === 0 || !fout.includes('error[E6221]') || !fout.includes(wantSym)) {
-          failures.push(`FORGE-BYPASS ${a.name}: validate.grl accepted forged index proof (rc=${rf.status}) ${fout.trim().slice(0, 180)}`);
+        if (refusal(rf, file, a) !== normal) {
+          failures.push(`FORGE-BYPASS ${a.name}: missing or changed refusal with forged index proof (rc=${rf.status}) ${fout.trim().slice(0, 180)}`);
         }
       }
     }
@@ -174,5 +188,5 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log(
-  `prover-attacks: ${attacks.length}/${attacks.length} pinned adversarial attacks rejected at exact diagnostic+line (0 unsound accepts, 0 crashes; ${forgeChecked}/${forgeChecked} --forge-index-facts attacks caught + 2/2 valid controls passed; B1.1 3/3 forged-multiplier controls caught + --verify-lin-cert passed)`
+  `prover-attacks: ${attacks.length}/${attacks.length} pinned refusals and retained checks (0 unsound accepts, 0 crashes; ${forgeChecked}/${forgeChecked} --forge-index-facts attacks caught + 2/2 valid controls passed; B1.1 3/3 forged-multiplier controls caught + --verify-lin-cert passed)`
 );

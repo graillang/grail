@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Prover validator:** fix closure-parameter, `for`-pattern, self-shadowing, and sub-block skip soundness gaps in `compiler/validate.grl`, stop `vlin_gather_mode` at closure boundaries, and pin exact refusal sites and retained index checks across 128 prover attacks (110 forged-fact controls) and 2,398 strict composition cells.
 - **Cursor descent:** cover all 31 archived loop refusals, named-index and nested tree walks, alias and closure refusals, and stale lengths in the borrowing table. Distinguish the Trial 12 replay from a fresh trial.
 - **MIR ownership:** check the caller’s live-byte marks, record moves and cleanup order on both branches of `drop_branches`, including linked output and seven negative controls per MIR backend.
 - **MIR auditing:** independently check the final control-flow edges for every proved rule 6 unit increment and subtraction, rejecting bypasses and stale comparisons.
