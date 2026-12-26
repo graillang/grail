@@ -1,0 +1,264 @@
+#!/usr/bin/env bun
+// B2.3 evidence at 56e952302, NOT an ownership verifier or a phase gate.
+// From the repo root: bun tools/audit-mir-ownership.mjs /absolute/path/to/grail [--test] [--keep]
+// Exit 1: reproduced blockers. --test exits 0 for that exact reproduction only.
+// Exit 2: evidence changed or a probe failed; inspect, don't infer completeness.
+// --keep retains inputs, diagnostics and artifacts in a fresh directory under .work.
+//
+// design-completion.md:319 and blood-dialectic/joint-decision.md:78 require sole MIR.
+// phase9-joint-recommendation.md:29 recommends deferral. native.grl:118653,119587,119731:
+// native/llvm don't enable the bridge; even the MIR paths keep native remainders.
+// mir_bridge::end_func optimizes *before* mir::verify_func (structural); unsupported
+// bodies can disappear or become extern. declare_missing_callees even synthesizes
+// declarations from uses. These are not source ownership contracts.
+//
+// Proposed minimum input to an independent verifier (not present in MirModule):
+//   module(version, body_inventory, contracts, functions). Inventory every emitted
+//   specialization, closure, thunk, drop helper and fallback, not just begin_func.
+//   Each body needs verified MIR; a genuine imported/runtime boundary instead needs
+//   a trusted, version-matched contract, never one inferred from the caller's ABI.
+//   contract(symbol, logical params/result, ABI lane map incl. sret, captures,
+//     param modes [copy|take|shared|exclusive|out], result/retained loan origins
+//     [region -> allowed input paths], effects per success/error edge). Bind direct,
+//   indirect, dyn and callback sites to contracts; carry them across .iface/cache.
+//   place(id, root, parent, projection [field|variant|index/range|deref via loan],
+//     logical type, Copy, must-handle/linear, destructor, external, entry state
+//     [uninitialized|live|moved|maybe], filled). Distinguish rebinds/slot
+//   reuse. Include partial aggregates, element obligations and split proofs;
+//   unknown overlap may alias.
+//   loan(id, source place, holder path, parent loan, shared|exclusive, region,
+//     disjoint group/part). Track holder transfer, reborrow, suspension and end.
+//   event(id, span, block, before/after inst or terminator/successor edge, order,
+//     op, source/dest places, loans, value/operand bindings, contract, guard).
+//   Cover storage start/end, init/fill, read/write, copy vs move, borrow/reborrow/end,
+//   call/return, destruction and guarded cleanup (including defer, error, early exit,
+//   break/continue and trap policy). For cleanup bind the live flag,
+//   initialized fields/variant, drop target and order to the actual edge. Include
+//   semantic-only events even without a value. End each loan on each last-use edge.
+//
+// Capture before ABI erasure; check before mem2reg/DCE. Require correspondence in
+// both directions with actual MIR accesses/transfers; no trusting a frontend 'ok'
+// bit. Remap or prove deletion on each rewrite and recheck before either emitter.
+// Recompute place/loan state to a CFG fixed point (phi inputs on predecessor edges;
+// require definite live+filled, union possible conflicts, preserve conditional drop
+// flags). Reject missing/stale records, illegal access/escape, double or missing
+// consumption on any required exit with function, edge/site, span and place/loan.
+// No silent fallback. The dump omits dead instructions, promoted locals and other
+// fields: byte equality below is evidence about the observable lowering, not a
+// serialization proof. Cross-check mir.grl:240,314-392 (MirType/Local/Inst/Func)
+// against ownership.grl:1-74 (State) and native.grl:11189 (validate_return/bonds).
+// native.grl:5850-5923 erases distinct types and uses ABI words; 12848-12917 checks
+// moves but mirrors flag stores, not takes. 105351-105408 checks and cleans up,
+// then passes only slot, has-value and loc 0 to mir_bridge::emit_ret_slot.
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
+
+const root = resolve(import.meta.dir, "..");
+const [grail, ...flags] = process.argv.slice(2);
+if (!grail || !isAbsolute(grail) || flags.some(f => f !== "--test" && f !== "--keep")) {
+  console.error("usage: bun tools/audit-mir-ownership.mjs /absolute/path/to/grail [--test] [--keep]");
+  process.exit(2);
+}
+mkdirSync(join(root, ".work"), { recursive: true });
+const tmp = mkdtempSync(join(root, ".work/ownership-mir-"));
+const read = file => readFileSync(file, "utf8");
+const matches = (text, re) => Array.from(text.matchAll(re), m => m[1]).sort();
+const labels = asm => matches(asm, /^(f_[^:\s]+|\.[DPQS][0-9a-f]{16}):$/gm);
+const definitions = mir => matches(mir, /^fn @([^ (]+)\(/gm);
+const backends = ["mir-native", "mir-llvm"];
+
+// Invoke the compiler proper (OUT.s ENTRY.grl), not a cached driver build. These
+// standalone inputs need no imports. No changes to the compiler or the fixtures.
+function compile(id, backend, source, { strict = true, error, dumpOnly = false } = {}) {
+  const out = join(tmp, `${id}.${backend}.s`);
+  const options = backend === "native" ? [] : [`--backend=${backend}`];
+  if (dumpOnly || backends.includes(backend)) options.push("--dump-mir");
+  options.push("--mir-stats");
+  if (strict) options.push("--mir-strict");
+  const result = spawnSync(grail, [...options, out, source], {
+    cwd: root, encoding: "utf8", timeout: 10000,
+    env: { ...process.env, GRAIL_HOME: root, TMPDIR: tmp, SDL_AUDIODRIVER: "dummy" },
+  });
+  if (result.error) throw result.error;
+  const log = result.stdout + result.stderr;
+  writeFileSync(out + ".log", log);
+  assert.equal(result.status, error ? 1 : 0, `${out}: ${result.signal ?? ""}\n${log}`);
+  assert.deepEqual(matches(log, /^(error(?:\[E\d+\])?: .+)$/gm), error ? [error] : [], `${out}\n${log}`);
+  if (error) {
+    assert(!existsSync(out + ".mir") && !existsSync(out), `${out}: unexpected output after rejection`);
+    return log;
+  }
+  const asm = read(out);
+  if (!dumpOnly && !backends.includes(backend)) {
+    assert.doesNotMatch(log, /mir-stats:/);
+    return backend === "llvm" ? read(out + ".ll") : asm;
+  }
+  const mir = read(out + ".mir");
+  const bodies = definitions(mir);
+  const skips = matches(log, /^  skip (.+)$/gm).map(s => s.trim());
+  assert(mir.startsWith("; grail mir 1.0 module ") && bodies.length, `${out}: empty/unknown MIR`);
+  assert.deepEqual(matches(log, /^(mir-stats: .+)$/gm), [`mir-stats: lowered=${bodies.length} skipped=${skips.length}`], out);
+  if (strict) assert.deepEqual(skips, [], out);
+  if (dumpOnly) return bodies;
+  // Check real emitted definitions too; do not mistake a dump or extern for code.
+  const direct = read(out + (backend === "mir-native" ? ".mir.s" : ".mir.ll"));
+  let remainder = asm;
+  if (backend === "mir-native") {
+    assert(asm.endsWith(direct), `${out}: MIR assembly not appended`);
+    assert.deepEqual(labels(direct), bodies, out);
+    remainder = asm.slice(0, -direct.length);
+  } else {
+    assert(read(out + ".ll") === direct, `${out}: direct LLVM output differs`);
+    assert.deepEqual(matches(direct, /^define .*?@([^ (]+)\(/gm), bodies, out);
+  }
+  return { mir, bodies, direct, skips, native: labels(remainder) };
+}
+
+// Each row changes exactly one source ownership distinction. Both legal versions
+// must lower in full. Make the *same* body change in both: one must still lower,
+// the other must be refused by the source checker with the specified diagnostic.
+const pairs = [
+  {
+    id: "transfer", site: "call", fact: "pass argument 0: copy vs take",
+    program: (restricted, challenge) => `${restricted ? "" : "$copy "}distinct Ticket = u64;
+fn pass(v: Ticket) -> Ticket { return v; }
+fn call(v: Ticket) -> Ticket { ${challenge ? "_ := pass(v); return v;" : "return pass(v);"} }`,
+    op: /call @f_4_main_pass\(%\d+\)/,
+    error: "error[E0006]: use of moved, borrowed or partially initialized value: `v` was moved, so it cannot be read here",
+  },
+  {
+    id: "obligation", site: "forward", fact: "Ticket: affine vs linear; discard input",
+    program: (restricted, challenge) => `${restricted ? "$linear " : ""}struct Ticket { id: u64 }
+fn forward(v: Ticket) -> Ticket { ${challenge ? "return Ticket { id: 9 };" : "w := v; return w;"} }`,
+    op: /memcpy /,
+    error: "error[E6202]: linear value must be consumed",
+  },
+  {
+    id: "origin", site: "pick", fact: "result may derive from {x,y} vs {x}; return y",
+    program: (restricted, challenge) =>
+      `fn pick(x: &a u64, y: &${restricted ? "b" : "a"} u64) -> &a u64 { return ${challenge ? "y" : "x"}; }`,
+    op: /param #1\n  ret %1/,
+    error: "error[E0010]: returned borrow escapes its declared input lifetime",
+  },
+  {
+    id: "reborrow", site: "loan", fact: "shared vs exclusive child; read parent before child",
+    // The dead read can legally disappear. A check *after* optimization cannot
+    // reconstruct the deleted events from the surviving &mut parameter and ret.
+    program: (restricted, challenge) =>
+      `fn loan(v: &mut u64) -> &mut u64 { x := &${restricted ? "mut " : ""}v; _ := ${challenge ? "v.* + " : ""}x.*; return v; }`,
+    op: /&mut u64 = param #0\n  ret %1/,
+    error: "error: reference is suspended or expired",
+  },
+];
+
+function input(id, text) {
+  const file = join(tmp, id + ".grl");
+  writeFileSync(file, text + "\nfn main() {}\n");
+  return file;
+}
+
+function collision(p) {
+  const a = input(p.id + "-a", p.program(false, false));
+  const b = input(p.id + "-b", p.program(true, false));
+  const valid = input(p.id + "-valid", p.program(false, true));
+  const invalid = input(p.id + "-invalid", p.program(true, true));
+  const expected = labels(compile(p.id, "native", a));
+  for (const backend of backends) {
+    const run = (suffix, src, opts) => compile(`${p.id}-${suffix}`, backend, src, opts);
+    const left = run("a", a);
+    const right = run("b", b);
+    const control = run("valid", valid);
+    const rejected = run("invalid", invalid, { error: p.error });
+    assert(rejected.includes(`${invalid}:`), `${backend}/${p.id}: diagnostic missing source location`);
+    assert.doesNotMatch(rejected, /mir-stats:/);
+    const where = `${backend}/${p.id}`;
+    for (const result of [left, right, control]) {
+      assert.deepEqual(result.bodies, expected, where);
+      assert.deepEqual(result.native, [], where);
+    }
+    const symbol = `f_4_main_${p.site}`;
+    assert(left.bodies.includes(symbol), `${where}: missing ${symbol}`);
+    const body = left.mir.split(`\nfn @${symbol}(`)[1]?.split("\n}")[0];
+    assert(body, `${where}: missing witness body`);
+    assert.match(body, p.op, where);
+    assert(left.mir === right.mir && left.direct === right.direct, `${where}: lowering now differs; re-audit`);
+    assert(left.mir !== control.mir, `${where}: failed to observe body change`);
+  }
+  console.log(`ERASED f_4_main_${p.site}: ${p.fact}; control: ${p.error}`);
+}
+
+// Inventory only the relevant Linux x86-64 symbols in these fixtures: f_ bodies
+// (including closure bodies) and .D/.P drop helpers with .S/.Q steps. Compare
+// with actual native definitions, not an assumption that all externs are local.
+function coverage(id, file, { lowered, closures = 0, helpers = 0, bypass = [], skip, external }) {
+  const baseline = labels(compile(id, "native", file));
+  const reports = backends.map(backend => {
+    const r = compile(id, backend, file, { strict: !skip });
+    const where = `${backend}/${id}`;
+    assert.deepEqual([...r.bodies, ...r.native].sort(), baseline, where);
+    assert.equal(r.bodies.length, lowered, where);
+    assert.deepEqual(r.skips, skip ? [`${skip}: movq`] : [], where);
+    if (skip) {
+      const log = compile(`${id}-strict`, backend, file, {
+        error: "error: --mir-strict: 1 function(s) were not lowered to MIR",
+      });
+      assert(log.includes(`  skip ${skip}: movq`), where);
+    }
+    const ext = matches(r.mir, /^extern fn @([^ (]+)\(/gm);
+    const calls = matches(r.mir, /(?:call|func\.addr) @([^ (\n]+)/g);
+    const localExterns = r.native.filter(n => ext.includes(n));
+    assert.equal(localExterns.length, external, where);
+    for (const n of localExterns) assert(calls.includes(n), `${where}: no MIR reference to ${n}`);
+    const cs = r.native.filter(n => n.startsWith("f_8_.closure_"));
+    const ds = r.native.filter(n => n.startsWith("."));
+    assert.equal(cs.length, closures, where);
+    assert.equal(ds.length, helpers, where);
+    for (const n of cs) assert(localExterns.includes(n), `${where}: closure not referenced: ${n}`);
+    if (skip) assert(localExterns.includes(skip), where);
+    const other = r.native.filter(n => !cs.includes(n) && !ds.includes(n) && n !== skip);
+    assert.deepEqual(other, bypass, where);
+    return { native: r.native, asExtern: localExterns, skips: r.skips };
+  });
+  assert.deepEqual(reports[0], reports[1], `${id}: coverage differs across backends`);
+  const r = reports[0];
+  console.log(`GAP ${id}: lowered=${lowered} skipped=${r.skips.length} strict=${skip ? "rejected" : "accepted"}`);
+  console.log(`  native only: ${r.native.join(", ")}`);
+  console.log(`  of which MIR extern: ${r.asExtern.join(", ") || "none"}`);
+  if (skip) console.log(`  reported skip: ${r.skips[0]}`);
+}
+
+try {
+  const dyn = input("dyn", `interface Shape { fn area(&self) -> u64; }
+struct Square { side: u64 }
+impl Shape for Square { fn area(&self) -> u64 { return self.side; } }
+fn as_shape(s: &Square) -> &dyn Shape { return s; }`);
+  const ordinary = input("ordinary", pairs[0].program(true, false));
+  assert.match(compile("ordinary", "native", ordinary), /^f_4_main_call:$/m);
+  assert.match(compile("ordinary", "llvm", ordinary), /^define .*@"f_4_main_call"\(/m);
+  console.log("BYPASS native and llvm emit call() with --mir-stats --mir-strict but no bridge stats");
+  console.log("Comparing mir-native and mir-llvm; identical findings required:");
+  for (const p of pairs) collision(p);
+  coverage("dyn", dyn, { lowered: 2, bypass: ["f_4_main_as_shape"], external: 0 });
+  coverage("closures", join(root, "compiler/tests/closures.grl"), { lowered: 4, closures: 7, helpers: 8, external: 10 });
+  coverage("borrows", join(root, "compiler/tests/borrows.grl"), { lowered: 6, helpers: 6, external: 1 });
+  const drop = join(root, "tests/loans/drop_branches.grl");
+  coverage("drop_branches", drop, { lowered: 2, helpers: 4, skip: "f_4_main_run", external: 1 });
+  // native.grl:2371 only marks unmirrored asm unsupported when backend >= 2.
+  for (const backend of ["native", "llvm"]) {
+    const bodies = compile("dump-only", backend, drop, { dumpOnly: true });
+    assert.equal(bodies.length, 3);
+    assert(bodies.includes("f_4_main_run"));
+  }
+  console.log("DUMP ONLY drop_branches: native and llvm report lowered=3 skipped=0 strict=accepted");
+  console.log("B2.3 BLOCKED: reproduced ownership information loss and incomplete MIR coverage.");
+  process.exitCode = flags.includes("--test") ? 0 : 1;
+} catch (e) {
+  console.error("Audit evidence changed or probe failed:", e);
+  process.exitCode = 2;
+} finally {
+  if (flags.includes("--keep")) console.log(`Artifacts: ${tmp}`);
+  else rmSync(tmp, { recursive: true, force: true });
+}
