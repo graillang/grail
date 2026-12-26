@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Strings SWAR fix:** replace the borrowing `(w - 0x01..01) & ~w & 0x80..80` multi-hit mask with carry-free `swar_zero_bytes` across all six loops in `lib/strings.grl` (`[u8]::split_byte`, `[u8]::lines`, `str::split`, `str::lines`, `find_from`, and `verify_hits_32`), fixing false splits on `"a/../../b".split("/")` (restoring `borg-test` 14/14) and `"1,-2,-3,4".split(",")` and false substring hits in 17+-byte `find()`.
 - **Authority test harness:** forward `linkInputs` (for `lib/socket.grl` libc symbols) and `GRAIL_COMPILER` in `tools/test-authority.mjs` so all 127 authority checks link and pass.
 - **Phase 9:** record the clean `ddc99b93a` compiler pin, 58/61 frozen offline app replay, and fresh Gate 4 run from zero after retiring `489cb62ea` at 12,800 clean cases.
 - **Prover validator:** fix closure-parameter, `for`-pattern, self-shadowing, and sub-block skip soundness gaps in `compiler/validate.grl`, stop `vlin_gather_mode` at closure boundaries, and pin exact refusal sites and retained index checks across 128 prover attacks (110 forged-fact controls) and 2,398 strict composition cells.

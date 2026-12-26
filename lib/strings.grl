@@ -624,6 +624,15 @@ fn swar_lowest_byte(found: u64) -> u64 {
     found.trailing_zeros().u64() >> 3
 }
 
+// Exact per-byte zero detection across all 8 lanes with zero cross-lane borrow/carry:
+// for each byte b of w, (b & 0x7f) + 0x7f <= 0xfe (cannot carry into lane b+1), and
+// bit 7 of (((b & 0x7f) + 0x7f) | b | 0x7f) is 0 iff b == 0.
+// Returns 0x80 in every lane whose input byte is 0x00, and 0x00 in every other lane.
+fn swar_zero_bytes(w: u64) -> u64 {
+    lo7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    (((w & lo7).wrap_add(lo7)) | w | lo7) ^ 0xffff_ffff_ffff_ffff
+}
+
 fn find_simd_u32(
     text: &[u8],
     start: u64,
@@ -903,9 +912,6 @@ fn verify_hits_32(
     p1: u64,
     n: u64
 ) -> u64 {
-    ones_neg: u64 = 0xFEFE_FEFE_FEFE_FEFF;
-    highs: u64 = 0x8080_8080_8080_8080;
-    all: u64 = 0xFFFF_FFFF_FFFF_FFFF;
     unsafe {
         d0 := data.wrap_add(i);
         dm := d0.wrap_add(mid_off);
@@ -915,7 +921,7 @@ fn verify_hits_32(
             w := (from_exposed<u64>(d0.wrap_add(k)).read_unaligned() ^ p0)
                 | (from_exposed<u64>(dm.wrap_add(k)).read_unaligned() ^ pm)
                 | (from_exposed<u64>(e0.wrap_add(k)).read_unaligned() ^ p1);
-            mut cur := w.wrap_add(ones_neg) & (w ^ all) & highs;
+            mut cur := swar_zero_bytes(w);
             while cur != 0 {
                 hit := i.wrap_add(k).wrap_add(swar_lowest_byte(cur));
                 if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
@@ -1017,9 +1023,6 @@ fn find_from(text: &[u8], start: u64, needle: &[u8]) -> u64 {
         data := text.data_addr();
         ndata := needle.data_addr();
         ones: u64 = 0x0101_0101_0101_0101;
-        neg_ones: u64 = 0xFEFE_FEFE_FEFE_FEFF;
-        highs: u64 = 0x8080_8080_8080_8080;
-        all: u64 = 0xFFFF_FFFF_FFFF_FFFF;
         p0 := first.u64().wrap_mul(ones);
         pm := mid.u64().wrap_mul(ones);
         p1 := last.u64().wrap_mul(ones);
@@ -1057,7 +1060,7 @@ fn find_from(text: &[u8], start: u64, needle: &[u8]) -> u64 {
             w0 := (from_exposed<u64>(d0).read_unaligned() ^ p0)
                 | (from_exposed<u64>(d0.wrap_add(mid_off)).read_unaligned() ^ pm)
                 | (from_exposed<u64>(d0.wrap_add(off)).read_unaligned() ^ p1);
-            mut cur := w0.wrap_add(neg_ones) & (w0 ^ all) & highs;
+            mut cur := swar_zero_bytes(w0);
             while cur != 0 {
                 hit := i.wrap_add(swar_lowest_byte(cur));
                 if eq_bytes_raw(data.wrap_add(hit).wrap_add(1), ndata.wrap_add(1), mid_len) {
@@ -1934,12 +1937,10 @@ impl [u8] {
         data := self.data_addr();
         mut i: u64 = 0;
         ones: u64 = 0x0101_0101_0101_0101;
-        highs: u64 = 0x8080_8080_8080_8080;
-        all_ones: u64 = 0xffff_ffff_ffff_ffff;
         pattern := sep.u64().wrap_mul(ones);
         while i.wrap_add(8) <= n {
             w := unsafe { from_exposed<u64>(data.wrap_add(i)).read_unaligned() } ^ pattern;
-            mut found := w.wrap_sub(ones) & (w ^ all_ones) & highs;
+            mut found := swar_zero_bytes(w);
             while found != 0 {
                 tz := found.trailing_zeros().u64();
                 at := i.wrap_add(tz >> 3);
@@ -2040,13 +2041,10 @@ impl [u8] {
         }
         data := self.data_addr();
         mut i: u64 = 0;
-        ones: u64 = 0x0101_0101_0101_0101;
-        highs: u64 = 0x8080_8080_8080_8080;
-        all_ones: u64 = 0xffff_ffff_ffff_ffff;
         pattern: u64 = 0x0a0a_0a0a_0a0a_0a0a;
         while i.wrap_add(8) <= n {
             w := unsafe { from_exposed<u64>(data.wrap_add(i)).read_unaligned() } ^ pattern;
-            mut found := w.wrap_sub(ones) & (w ^ all_ones) & highs;
+            mut found := swar_zero_bytes(w);
             while found != 0 {
                 tz := found.trailing_zeros().u64();
                 at := i.wrap_add(tz >> 3);
@@ -2132,12 +2130,10 @@ impl str {
             data := bytes.data_addr();
             mut i: u64 = 0;
             ones: u64 = 0x0101_0101_0101_0101;
-            highs: u64 = 0x8080_8080_8080_8080;
-            all_ones: u64 = 0xffff_ffff_ffff_ffff;
             pattern := sb.u64().wrap_mul(ones);
             while i.wrap_add(8) <= n {
                 w := unsafe { from_exposed<u64>(data.wrap_add(i)).read_unaligned() } ^ pattern;
-                mut found := w.wrap_sub(ones) & (w ^ all_ones) & highs;
+                mut found := swar_zero_bytes(w);
                 while found != 0 {
                     tz := found.trailing_zeros().u64();
                     at := i.wrap_add(tz >> 3);
@@ -2221,13 +2217,10 @@ impl str {
         }
         data := bytes.data_addr();
         mut i: u64 = 0;
-        ones: u64 = 0x0101_0101_0101_0101;
-        highs: u64 = 0x8080_8080_8080_8080;
-        all_ones: u64 = 0xffff_ffff_ffff_ffff;
         pattern: u64 = 0x0a0a_0a0a_0a0a_0a0a;
         while i.wrap_add(8) <= n {
             w := unsafe { from_exposed<u64>(data.wrap_add(i)).read_unaligned() } ^ pattern;
-            mut found := w.wrap_sub(ones) & (w ^ all_ones) & highs;
+            mut found := swar_zero_bytes(w);
             while found != 0 {
                 tz := found.trailing_zeros().u64();
                 at := i.wrap_add(tz >> 3);
