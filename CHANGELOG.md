@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Checked lengths:** `bun tools/test-length-facts.mjs` verifies equal-length guards through helpers, generic callbacks and separate interfaces, including invalidation, alias and first-fault controls. See [coverage and limitations](docs/design/foundations-review/facts.md).
 - **Foundations review:** Added [reproducible storage, ownership, contract and runtime probes](docs/design/foundations-review/README.md) with two sets of paired timings. No compiler or language behavior changed.
 - **Language design:** Archived the [foundations brainstorm](docs/design/foundations-brainstorm.md) on runtime performance, compile speed, safety and expressivity. This is a discussion record, not a change to Grail.
 - **Wave C — Compile speed (`compiler/native.grl`, `compiler/ownership.grl`, `compiler/optimize.grl`, `compiler/machine.grl`, `compiler/cli.grl`, `tools/rivals/measure.c`, `bench/results/compile-perf.json`):**
