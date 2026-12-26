@@ -45,6 +45,28 @@ const cases = [
     source: `fn pick(x: u64) -> u64 {\n    match x { ${Array.from({ length: 4000 }, (_, i) => `${2 * i} => ${i}`).join(', ')}, _ => 0 }\n}\nfn main() { println(f"{pick(4)}"); }\n`,
   },
   {
+    name: 'exhaustiveness_nested',
+    what: 'match exhaustiveness of `php`',
+    // 9-color pigeonhole on a 10-tuple: exponential Maranget specialization tree without a step cap.
+    source: (() => {
+      const colors = Array.from({ length: 9 }, (_, k) => `E::C${k}`);
+      const n = 10;
+      const arms = [];
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+          for (const v of colors) {
+            const row = Array(n).fill('_');
+            row[i] = v;
+            row[j] = v;
+            arms.push(`        (${row.join(', ')}) => 1,`);
+          }
+        }
+      }
+      arms.push('        _ => 0');
+      return `enum E { ${Array.from({ length: 9 }, (_, k) => `C${k}`).join(', ')} }\nfn php(t: (${Array(n).fill('E').join(', ')})) -> u64 {\n    match t {\n${arms.join('\n')}\n    }\n}\nfn main() { _ := php((${Array(n).fill('E::C0').join(', ')})); }\n`;
+    })(),
+  },
+  {
     name: 'proof',
     what: 'range proof of `sum`',
     source: (() => {

@@ -775,22 +775,54 @@ struct IntervalSplit {
     first_gap: u64,
 }
 
-fn sort_u64(arr: &mut []u64) {
+pub struct PatBudget {
+    pub spent: u64,
+    pub limit: u64,
+    pub exceeded: bool,
+}
+
+pub fn budget_new(limit: u64) -> PatBudget {
+    return PatBudget { spent: 0, limit: limit, exceeded: false };
+}
+
+fn budget_charge(b: &mut PatBudget, n: u64) -> bool {
+    b.spent += n;
+    if b.spent > b.limit {
+        b.exceeded = true;
+        return false;
+    }
+    return true;
+}
+
+fn empty_interval_split() -> IntervalSplit {
+    return IntervalSplit { cov_lo: []u64(), cov_hi: []u64(), has_gap: false, first_gap: 0 };
+}
+
+fn sort_u64(arr: &mut []u64, b: &mut PatBudget) {
     // Insertion sort (small n: number of distinct endpoints in a single match column).
     mut i := 1;
     while i < arr.len() {
         v := arr[i];
         mut j := i;
+        mut steps := 1;
         while (j > 0) && (arr[j - 1] > v) {
             arr[j] = arr[j - 1];
             j -= 1;
+            steps += 1;
         }
         arr[j] = v;
+        if !budget_charge(b, steps) {
+            return;
+        }
         i += 1;
     }
 }
 
-fn split_int_intervals(dom_lo: u64, dom_hi: u64, is_char: bool, ilo: &[u64], ihi: &[u64]) -> IntervalSplit {
+fn split_int_intervals(dom_lo: u64, dom_hi: u64, is_char: bool, ilo: &[u64], ihi: &[u64], b: &mut PatBudget) -> IntervalSplit {
+    if b.exceeded || !budget_charge(b, ilo.len() + 1) {
+        return empty_interval_split();
+    }
+
     // Collect candidate split points (starts of elementary intervals):
     // dom_lo, each clamped lo, each clamped hi + 1 (if hi < dom_hi),
     // and for char: 55296 and 57344.
@@ -817,7 +849,10 @@ fn split_int_intervals(dom_lo: u64, dom_hi: u64, is_char: bool, ilo: &[u64], ihi
             pts.push(b + 1);
         }
     }
-    sort_u64(&mut pts);
+    sort_u64(&mut pts, b);
+    if b.exceeded {
+        return empty_interval_split();
+    }
     // Deduplicate sorted starts
     mut starts := []u64();
     for i in pts.len() {
@@ -842,11 +877,16 @@ fn split_int_intervals(dom_lo: u64, dom_hi: u64, is_char: bool, ilo: &[u64], ihi
         // Check if any interval covers [seg_lo, seg_hi] (by construction of split points,
         // every input interval either fully covers or is disjoint from [seg_lo, seg_hi]).
         mut covered := false;
+        mut checks := 0;
         for j in ilo.len() {
+            checks += 1;
             if (ilo[j] <= seg_lo) && (seg_hi <= ihi[j]) {
                 covered = true;
                 break;
             }
+        }
+        if !budget_charge(b, checks + 1) {
+            return empty_interval_split();
         }
         if covered {
             cov_lo.push(seg_lo);
@@ -893,7 +933,10 @@ fn row_all_wild(ma: &MArena, r: &[u64]) -> bool {
     return true;
 }
 
-pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], shapes: &[u64], depth: u64) -> UsefulResult {
+pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], shapes: &[u64], depth: u64, b: &mut PatBudget) -> UsefulResult {
+    if b.exceeded || !budget_charge(b, matrix.len() + 1) {
+        return no_witness();
+    }
     if row.len() == 0 {
         if matrix.len() == 0 {
             return UsefulResult { useful: true, witness: [][]u8() };
@@ -909,6 +952,9 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
         return UsefulResult { useful: true, witness: w };
     }
     flat := expand_matrix_heads(ma, matrix);
+    if !budget_charge(b, flat.len() + 1) {
+        return no_witness();
+    }
     for i in flat.len() {
         if row_all_wild(ma, &flat[i]) {
             return no_witness();
@@ -928,7 +974,8 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
                 q.push(row[j]);
                 j += 1;
             }
-            res := is_useful(sa, ma, &flat, &q, shapes, depth + 1);
+            res := is_useful(sa, ma, &flat, &q, shapes, depth + 1, b);
+            if b.exceeded { return no_witness(); }
             if res.useful {
                 return res;
             }
@@ -951,7 +998,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
         sub_row := concat_row(&qargs, row, 1);
         cshapes := ctor_child_shapes(sa, sh0, p0.tag);
         sub_shapes := concat_row(&cshapes, shapes, 1);
-        res := is_useful(sa, ma, &sub_mat, &sub_row, &sub_shapes, depth + 1);
+        res := is_useful(sa, ma, &sub_mat, &sub_row, &sub_shapes, depth + 1, b);
         if !res.useful {
             return no_witness();
         }
@@ -979,19 +1026,21 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
                 ihi.push(fp.hi);
             }
         }
-        sp := split_int_intervals(p0.lo, p0.hi, shape.is_char, &ilo, &ihi);
+        sp := split_int_intervals(p0.lo, p0.hi, shape.is_char, &ilo, &ihi, b);
+        if b.exceeded { return no_witness(); }
         sub_shapes := tail_row(shapes);
         sub_row := tail_row(row);
         if sp.has_gap {
             dmat := default_matrix(ma, &flat);
-            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1, b);
             if res.useful {
                 return with_witness(format_int_key(shape, sp.first_gap), &res.witness);
             }
         }
         for i in sp.cov_lo.len() {
             smat := specialize_int(ma, &flat, sp.cov_lo[i], sp.cov_hi[i]);
-            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
+            if b.exceeded { return no_witness(); }
             if res.useful {
                 return with_witness(format_int_key(shape, sp.cov_lo[i]), &res.witness);
             }
@@ -1004,7 +1053,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
         smat := specialize_text(ma, &flat, &p0.text);
         sub_row := tail_row(row);
         sub_shapes := tail_row(shapes);
-        res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+        res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
         if !res.useful {
             return no_witness();
         }
@@ -1020,7 +1069,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
         smat := specialize_downcast(ma, &flat, p0.tag);
         sub_row := tail_row(row);
         sub_shapes := tail_row(shapes);
-        res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+        res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
         if !res.useful {
             return no_witness();
         }
@@ -1038,7 +1087,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
             eshapes.push(elem_sh);
         }
         sub_shapes := concat_row(&eshapes, shapes, 1);
-        res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+        res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
         if !res.useful {
             return no_witness();
         }
@@ -1089,7 +1138,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
                 eshapes.push(elem_sh);
             }
             sub_shapes := concat_row(&eshapes, shapes, 1);
-            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
             if !res.useful {
                 return no_witness();
             }
@@ -1127,7 +1176,8 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
                 eshapes.push(elem_sh);
             }
             sub_shapes := concat_row(&eshapes, shapes, 1);
-            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
+            if b.exceeded { return no_witness(); }
             if res.useful {
                 mut ew := [][]u8();
                 for i in l {
@@ -1160,7 +1210,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
             dmat := default_matrix(ma, &flat);
             sub_row := tail_row(row);
             sub_shapes := tail_row(shapes);
-            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1, b);
             if !res.useful {
                 return no_witness();
             }
@@ -1171,7 +1221,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
         w := wilds(ma, arity);
         sub_row := concat_row(&w, row, 1);
         sub_shapes := concat_row(&shape.kids, shapes, 1);
-        res := is_useful(sa, ma, &sub_mat, &sub_row, &sub_shapes, depth + 1);
+        res := is_useful(sa, ma, &sub_mat, &sub_row, &sub_shapes, depth + 1, b);
         if !res.useful {
             return no_witness();
         }
@@ -1205,7 +1255,8 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
             // Complete signature: test both false and true.
             for tag in 2 {
                 smat := specialize_ctor(ma, &flat, tag, 0);
-                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
+                if b.exceeded { return no_witness(); }
                 if res.useful {
                     empty_w := [][]u8();
                     return with_witness(format_wild_ctor(sa, sh0, tag, &empty_w), &res.witness);
@@ -1214,7 +1265,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
             return no_witness();
         }
         dmat := default_matrix(ma, &flat);
-        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1, b);
         if !res.useful {
             return no_witness();
         }
@@ -1251,7 +1302,8 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
                 w := wilds(ma, arity);
                 sub_row := concat_row(&w, row, 1);
                 sub_shapes := concat_row(&shape.ctors[tag].child_shapes, shapes, 1);
-                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
+                if b.exceeded { return no_witness(); }
                 if res.useful {
                     mut sub_w := [][]u8();
                     for k in arity {
@@ -1272,7 +1324,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
         dmat := default_matrix(ma, &flat);
         sub_row := tail_row(row);
         sub_shapes := tail_row(shapes);
-        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1, b);
         if !res.useful {
             return no_witness();
         }
@@ -1318,18 +1370,20 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
         sub_shapes := tail_row(shapes);
         if ilo.len() == 0 {
             dmat := default_matrix(ma, &flat);
-            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1, b);
             if !res.useful {
                 return no_witness();
             }
             return with_witness(wild_bytes(), &res.witness);
         }
-        sp := split_int_intervals(shape.dom_lo, shape.dom_hi, shape.is_char, &ilo, &ihi);
+        sp := split_int_intervals(shape.dom_lo, shape.dom_hi, shape.is_char, &ilo, &ihi, b);
+        if b.exceeded { return no_witness(); }
         if !sp.has_gap {
             // Complete interval cover! Test every elementary interval.
             for i in sp.cov_lo.len() {
                 smat := specialize_int(ma, &flat, sp.cov_lo[i], sp.cov_hi[i]);
-                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
+                if b.exceeded { return no_witness(); }
                 if res.useful {
                     return with_witness(format_int_key(shape, sp.cov_lo[i]), &res.witness);
                 }
@@ -1337,7 +1391,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
             return no_witness();
         }
         dmat := default_matrix(ma, &flat);
-        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1, b);
         if !res.useful {
             return no_witness();
         }
@@ -1375,7 +1429,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
             dmat := default_matrix(ma, &flat);
             sub_row := tail_row(row);
             sub_shapes := tail_row(shapes);
-            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+            res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1, b);
             if !res.useful {
                 return no_witness();
             }
@@ -1396,7 +1450,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
                 eshapes.push(elem_sh);
             }
             sub_shapes := concat_row(&eshapes, shapes, 1);
-            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+            res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
             if !res.useful {
                 return no_witness();
             }
@@ -1424,7 +1478,8 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
                     eshapes.push(elem_sh);
                 }
                 sub_shapes := concat_row(&eshapes, shapes, 1);
-                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1);
+                res := is_useful(sa, ma, &smat, &sub_row, &sub_shapes, depth + 1, b);
+                if b.exceeded { return no_witness(); }
                 if res.useful {
                     mut ew := [][]u8();
                     for k in l {
@@ -1446,7 +1501,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
         dmat := default_matrix(ma, &flat);
         sub_row := tail_row(row);
         sub_shapes := tail_row(shapes);
-        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+        res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1, b);
         if !res.useful {
             return no_witness();
         }
@@ -1481,7 +1536,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
     dmat := default_matrix(ma, &flat);
     sub_row := tail_row(row);
     sub_shapes := tail_row(shapes);
-    res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1);
+    res := is_useful(sa, ma, &dmat, &sub_row, &sub_shapes, depth + 1, b);
     if !res.useful {
         return no_witness();
     }
@@ -1508,7 +1563,7 @@ pub struct MatchCheckResult {
 
 // Check each arm (and each branch of a top-level or-pattern) for unreachability, then check
 // whether all unguarded arms together exhaust `root_shape`.
-pub fn check_match(sa: &ShapeArena, ma: &MArena, root_shape: u64, arms: &[ArmCheckInput]) -> MatchCheckResult {
+pub fn check_match(sa: &ShapeArena, ma: &MArena, root_shape: u64, arms: &[ArmCheckInput], bud: &mut PatBudget) -> MatchCheckResult {
     mut shapes := []u64();
     shapes.push(root_shape);
     mut covered := [][]u64();
@@ -1530,7 +1585,8 @@ pub fn check_match(sa: &ShapeArena, ma: &MArena, root_shape: u64, arms: &[ArmChe
             for b in mp.args.len() {
                 mut brow := []u64();
                 brow.push(mp.args[b]);
-                u := is_useful(sa, ma, &local_cov, &brow, &shapes, 0);
+                u := is_useful(sa, ma, &local_cov, &brow, &shapes, 0, bud);
+                if bud.exceeded { break; }
                 if u.useful {
                     any_useful = true;
                     local_cov.push(brow);
@@ -1550,7 +1606,8 @@ pub fn check_match(sa: &ShapeArena, ma: &MArena, root_shape: u64, arms: &[ArmChe
         } else {
             mut qrow := []u64();
             qrow.push(arm.mpat);
-            u := is_useful(sa, ma, &covered, &qrow, &shapes, 0);
+            u := is_useful(sa, ma, &covered, &qrow, &shapes, 0, bud);
+            if bud.exceeded { break; }
             if !u.useful && !has_unreach {
                 has_unreach = true;
                 unreach_at = arm.at;
@@ -1558,6 +1615,7 @@ pub fn check_match(sa: &ShapeArena, ma: &MArena, root_shape: u64, arms: &[ArmChe
                 unreach_sub = false;
             }
         }
+        if bud.exceeded { break; }
         if !arm.guarded {
             mut add_row := []u64();
             add_row.push(arm.mpat);
@@ -1565,9 +1623,19 @@ pub fn check_match(sa: &ShapeArena, ma: &MArena, root_shape: u64, arms: &[ArmChe
         }
     }
 
+    if bud.exceeded {
+        return MatchCheckResult {
+            exhaustive: true,
+            has_unreachable: false,
+            unreachable_at: 0,
+            unreachable_is_wild: false,
+            unreachable_is_subpat: false,
+            missing_witness: []u8(),
+        };
+    }
     mut wild_q := []u64();
     wild_q.push(ma.wild_id);
-    miss := is_useful(sa, ma, &covered, &wild_q, &shapes, 0);
+    miss := is_useful(sa, ma, &covered, &wild_q, &shapes, 0, bud);
     if miss.useful {
         mut w := []u8();
         if miss.witness.len() != 0 {
@@ -1596,7 +1664,7 @@ pub fn check_match(sa: &ShapeArena, ma: &MArena, root_shape: u64, arms: &[ArmChe
 
 // Check whether a single pattern `mpat` is irrefutable for `root_shape`.
 // Returns empty bytes if irrefutable, or the formatted uncovered witness if refutable.
-pub fn check_irrefutable(sa: &ShapeArena, ma: &MArena, root_shape: u64, mpat: u64) -> []u8 {
+pub fn check_irrefutable(sa: &ShapeArena, ma: &MArena, root_shape: u64, mpat: u64, b: &mut PatBudget) -> []u8 {
     mut shapes := []u64();
     shapes.push(root_shape);
     mut mat := [][]u64();
@@ -1605,7 +1673,7 @@ pub fn check_irrefutable(sa: &ShapeArena, ma: &MArena, root_shape: u64, mpat: u6
     mat.push(r);
     mut wild_q := []u64();
     wild_q.push(ma.wild_id);
-    miss := is_useful(sa, ma, &mat, &wild_q, &shapes, 0);
+    miss := is_useful(sa, ma, &mat, &wild_q, &shapes, 0, b);
     if !miss.useful {
         return []u8();
     }
@@ -1618,11 +1686,11 @@ pub fn check_irrefutable(sa: &ShapeArena, ma: &MArena, root_shape: u64, mpat: u6
 // Check whether an obligating sub-pattern `oblig_mpat` (representing a value carrying a linear or
 // must-handle obligation) is STILL reachable after `prior_rows` (used to verify whether a wildcard
 // arm or catch-all can silently discharge an obligation).
-pub fn obligation_reachable(sa: &ShapeArena, ma: &MArena, root_shape: u64, prior_rows: &[[]u64], oblig_mpat: u64) -> bool {
+pub fn obligation_reachable(sa: &ShapeArena, ma: &MArena, root_shape: u64, prior_rows: &[[]u64], oblig_mpat: u64, b: &mut PatBudget) -> bool {
     mut shapes := []u64();
     shapes.push(root_shape);
     mut q := []u64();
     q.push(oblig_mpat);
-    res := is_useful(sa, ma, prior_rows, &q, &shapes, 0);
+    res := is_useful(sa, ma, prior_rows, &q, &shapes, 0, b);
     return res.useful;
 }

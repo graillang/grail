@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **Match exhaustiveness budget (`E6210`):** wire deterministic `PatBudget` step accounting (`AB_COVERAGE`) into `compiler/patterns.grl` (`sort_u64`, `split_int_intervals`, `is_useful`, `check_match`, `check_irrefutable`, `obligation_reachable`) and all six `compiler/native.grl` solver sites via `ab_left`/`ab_charge`, restoring all 38 `tools/budget-test.mjs` checks and adding a nested 9-color/10-tuple exponential Maranget regression (`exhaustiveness_nested`).
 - **Strings SWAR fix:** replace the borrowing `(w - 0x01..01) & ~w & 0x80..80` multi-hit mask with carry-free `swar_zero_bytes` across all six loops in `lib/strings.grl` (`[u8]::split_byte`, `[u8]::lines`, `str::split`, `str::lines`, `find_from`, and `verify_hits_32`), fixing false splits on `"a/../../b".split("/")` (restoring `borg-test` 14/14) and `"1,-2,-3,4".split(",")` and false substring hits in 17+-byte `find()`.
 - **Authority test harness:** forward `linkInputs` (for `lib/socket.grl` libc symbols) and `GRAIL_COMPILER` in `tools/test-authority.mjs` so all 127 authority checks link and pass.
 - **Phase 9:** record the clean `ddc99b93a` compiler pin, 58/61 frozen offline app replay, and fresh Gate 4 run from zero after retiring `489cb62ea` at 12,800 clean cases.
