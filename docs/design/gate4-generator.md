@@ -190,4 +190,30 @@ all passed, and a separate 32-case smoke resumed at 32/32
 (`ce5911f9f18a02ba590c1baf41a69b128c34cca1fdd22c3b64ffa15fe1e6207e`) with 8 jobs (resumable to 10 jobs
 when idle), batch 16, all modes and paired coded refusals. Only validated receipts under
 `.work/gate4-5aba198c6/run/logs/` count toward the million. The 41,984 clean cases (0 failures) on the
-retired `709ebb4ab` pin and the 32-case smoke run do not. This records the start of the run, not a pass.
+retired `709ebb4ab` pin and the 32-case smoke run do not. Across the same `5aba198c6` compiler pin
+(unchanged `compiler/`, `lib/`, and generator after `97d2571f7`'s `tools/test-macos.mjs` stub update),
+the full multi-target verification sweep passed: `x86_64` native (12/12 shards: 4,322 passed, 0 failed,
+24 skipped), `x86_64` LLVM `--range-facts --verify-facts` (12/12 shards: 4,081 passed, 0 failed,
+265 skipped), `aarch64` native under patched `qemu-aarch64-static` (6/6 shards: 4,112/0, 234 skipped),
+`riscv64` native under `qemu-riscv64-static` (6/6 shards: 4,112/0, 234 skipped), `x86_64` `--unit-identity`
+(6/6 shards: 4,322/0; 2,186 programs compiled three ways, 2,477,335 units filed and replayed), `x86_64`
+`GRAIL_ASM_ORACLE=1` (4,322/0), cross-target LLVM `vec` + 1/3 corpus shards (`aarch64` `vec` 127/0 and
+shards 1–2/6 1,316/0; `riscv64` `vec` 127/0 and shards 1–4/12 1,320/0), `tools/test-differential.mjs`
+(12/12 shards: 1,684/1,684 supported cases agree [1,544 native+release+check, 140 native+check], 79 outside
+interpreter subset, 0 differences, 0 build errors, 0 known races, and only the 2 known 300 s `--check`
+live-task stress timeouts on `task-stacks-stay-guarded-past-4096-live-tasks` and
+`phase2a-12000-live-tasks-and-timer-scale`), 33/33 design/probe suites (`pin5aba-design`), `test-ffi` +
+`test-rv64` + `test-ffi-host` + `test-ffi-runtime`, `test-cli` (865 checks), `interface-test` (27 checks),
+`cache-test`, `test-cache-discovery`, `split-test`, `test-facts`, `test-optimiser-jumps`,
+`test-optimiser-atomics`, `test-atomics-litmus`, `test-simd`, `borg-test` (14/14), `grammar-test` (396 checks),
+`lsp-test` (299 checks), `fmt-corpus-test` (4,388 fixed points), `overflow-parity-test` (872/872, 0 differ),
+`semantic-consistency-test` (27/27), `jobs-test`, `pkg-test`, `abi-test`, `windows check` (81 checks),
+`test-windows`, `test-macos` (4 Mach-O objects & 4 executables across `macos-x86_64`/`macos-aarch64`),
+`book.mjs check` (83 Grail + 83 Rust examples), `test-doc-apis` (57 doc files, 603 stdlib refs, 61/61 explain
+codes, 0 rot), `ci.mjs lint` (156 checks), `test-repro`, `property-test`, `bench-phase7-daw`,
+`z3-prover-oracle` (200/200: 125 safe proved, 75 unsafe rejected, 0 soundness bugs), `test-sanitize`
+(ASan+UBSan abi/graphics/ffi), and `test-mir-parity` (`mir-native` 1,526/1,526; `mir-llvm` 1,524/1,528 with
+the 4 known missing `"no-builtins"` `memset` link errors). The active Gate 4 run on `5aba198c6` has reached
+51,712 / 1,000,000 clean validated cases across 101 complete rounds (0 real compiler findings;
+round 52's single `SIGKILL` under host load-51 reproduced clean in 108 s standalone and replayed cleanly
+in round 52) and continues running toward 1,000,000 — this is an in-progress checkpoint, not a pass.
