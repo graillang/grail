@@ -31,9 +31,9 @@ function tool(name, argv) {
 
 // The libSystem entry points the runtime and the darwin module are allowed to import.
 const libSystem = new Set([
-  // _NSGetExecutablePath is dyld's, re-exported through libSystem: the running image's own path,
-  // which is what lets the driver re-invoke itself for `grail build`.
-  '__NSGetExecutablePath',
+  // _NSGetExecutablePath and _NSGetEnviron are dyld/crt_externs entry points re-exported through
+  // libSystem: the running image's own path (`grail build`) and process environment (`env`).
+  '__NSGetExecutablePath', '__NSGetEnviron',
   '_access', '_chmod', '_flock', '_fchmod', '_umask', '_clock_gettime', '_close', '___error', '_execve', '_exit', '_fork', '___getdirentries64',
   '_getpid', '_kill', '_madvise', '_mkdir', '_mmap', '_mprotect', '_munmap', '_nanosleep', '_open', '_pipe',
   // The portable scheduler parks a worker on this thread's address with libsystem_pthread's
@@ -50,7 +50,7 @@ const libSystem = new Set([
   '_getcwd',
   '_kevent',
   '_kqueue',
-  '_lstat',
+  '_fstat', '_fstatat', '_lstat', '_openat',
   '_rename',
   '_sigaction',
   '_sigaltstack',
