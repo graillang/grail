@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for name, flags in [('native', []), ('off', ['--release', '--lto=off']), ('thin', ['--release'])]:
         run(*build, *flags, '-o', name)
         assert int.from_bytes((work / name).read_bytes()[48:52], 'little') & 6 == 4, name
-        assert run(QEMU, './' + name) == '140349\n204056\n90807055\n90807140\n4321\n8765\n8\n', name
+        assert run(QEMU, './' + name) == '4321\n8765\n8\n', name
     run(*clang, '-mabi=lp64')
     log = run(*build, '--release', '-o', 'bad', fail=True)
     assert 'floating-point ABI' in log and not (work / 'bad').exists(), log

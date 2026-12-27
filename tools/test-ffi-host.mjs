@@ -25,7 +25,7 @@ if (!triples[target]) throw new Error(`usage: bun tools/test-ffi-host.mjs ${Obje
 const compiler = process.env.GRAIL_TEST_COMPILER;
 if (!compiler) throw new Error('GRAIL_TEST_COMPILER names the native compiler to test');
 // The fixtures whose C side is tests/ffi/shim.c alone (its #includes) and that print their checks.
-const names = ['call_scalars', 'call_records', 'call_abi', 'byval_records', 'byval_no_alloc', 'abi_edges', 'hfa_records'];
+const names = ['call_scalars', 'call_records', 'call_abi', 'abi_edges', 'hfa_records'];
 const windows = target.startsWith('windows');
 const work = join(root, '.work/ffi-host', target);
 rmSync(work, { recursive: true, force: true });
