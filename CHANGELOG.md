@@ -1,5 +1,6 @@
 ## Unreleased
 
+- **WIP (MIR lowering & debug locations):** land in-progress MIR default debug-location tracking (`default_loc`, `file_map`, `set_loc`) and `eval_const_rhs`/`cfield_load`/`cfield_store`/`structural_eq`/`structural_lt` MIR lowering in `compiler/{mir,mir_bridge,native}.grl` (`grail check --no-cache compiler/cli.grl` ok; not yet full-corpus/Gate-4 verified).
 - **Phase 9 docs & Kova study:** record the `709ebb4ab` verification sweep (41,984 clean Gate 4 cases paused cleanly, 58/58 tool/design/sanitizer/Windows/Z3 suites, 6/6 `test-differential` shards 1,684/1,684 agree, 8/12 `x86_64` LLVM+facts shards including all 5 formerly failing shards 2,719/0) and commit the Kova architecture study note (`docs/design/kova-notes.md`).
 - **Cross-target FFI harnesses:** align `tools/test-rv64.py`, `tools/test-ffi-host.mjs`, and `tests/windows-cases.json` (`ffi-hfa-records`, `ffi-abi-edges`) with the post-`byval` FFI fixtures in `tests/ffi/` and `tools/ffi-fixtures.mjs`.
 - **Phase 9:** record the clean `709ebb4ab` compiler pin, 58/61 frozen offline app replay, all three scratch builds and checks, and fresh Gate 4 run from zero after retiring `53944bc25` at 24,576 clean cases.

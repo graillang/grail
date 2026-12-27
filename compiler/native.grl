@@ -2371,7 +2371,22 @@ fn o(c: &mut C, s: &[u8]) {
         return;
     }
     if c.mb.active && (c.mir_cov == 0) && mir_bridge::in_func(&c.mb) && (s.len() > 0) {
-        mir_bridge::mark_unsupported(&mut c.mb, s);
+        mut why := []u8();
+        if c.file != 0 {
+            push_bytes(&mut why, file_path(&mut c, c.file));
+            why.push(58);
+            if c.pos < c.toks.len() {
+                decimal(&mut why, c.toks[c.pos].line);
+            } else {
+                decimal(&mut why, 0);
+            }
+            push_bytes(&mut why, ": ");
+        }
+        for i in s.len() {
+            if (s[i] == 10) || (i >= 60) { break; }
+            why.push(s[i]);
+        }
+        mir_bridge::mark_unsupported(&mut c.mb, why);
     }
     c.out.append(s);
     return;
@@ -3961,6 +3976,13 @@ fn site_pos(c: &mut C) {
     }
     line := c.toks[p].line;
     col := c.toks[p].col;
+    if mir_bridge::in_func(&c.mb) {
+        if !mir_bridge::has_file(&c.mb, c.file) {
+            fp := if c.file != 0 { file_path(&mut c, c.file) } else { copy_bytes("<none>") };
+            mir_bridge::register_file(&mut c.mb, c.file, fp);
+        }
+        mir_bridge::set_loc(&mut c.mb, c.file, line, col);
+    }
     if line < c.gbase {
         // A statement from above the function being emitted (a body replayed from another place):
         // the base moves up to it, and the body's text now names a line of the file.
@@ -14186,6 +14208,7 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
     c.mir_cov += 1;
     saved_out := types::take(&mut c.out);
     saved_quiet := types::replace(&mut c.quiet, 0);
+    mir_bridge::suspend(&mut c.mb);
     width := diag_digits(here.line);
     if code.len() == 0 {
         o(&mut c, "warning: ");
@@ -14232,6 +14255,7 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
         c.warn_texts.push(c.out.clone());
         host::write_fd(2, c.out);
     }
+    mir_bridge::resume(&mut c.mb);
     c.quiet = saved_quiet;
     c.out = saved_out;
     c.mir_cov -= 1;
@@ -15517,6 +15541,7 @@ fn ref_check(c: &mut C, pred: Pred, names: &[[]u8], slots: &[u64], tys: &[u64], 
     if c.raw == 0 {
         strict_condition(&mut c, v.ty);
     }
+    c.mir_cov += 1;
     get(&mut c, v.t, "%rax");
     o(&mut c, "testq %rax,%rax\n");
     ok := label(&mut c);
@@ -15557,6 +15582,11 @@ fn ref_check(c: &mut C, pred: Pred, names: &[[]u8], slots: &[u64], tys: &[u64], 
     } else {
         o(&mut c, "(%rip),%rsi\n");
         call_out(&mut c, "rt_refine");
+    }
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_branch_if(&mut c.mb, v.t, true, ok, 0);
+        mir_bridge::emit_refine_fail(&mut c.mb, &text, &req, 0);
     }
     mark(&mut c, ok);
     return;
@@ -36313,6 +36343,7 @@ fn float_arith(c: &mut C, op: u64, lhs: u64, rhs: u64, single: u64) -> u64 {
         }
         return t;
     }
+    c.mir_cov += 1;
     get(&mut c, lhs, "%rax");
     get(&mut c, rhs, "%rcx");
     mut instr := "addss";
@@ -36330,6 +36361,7 @@ fn float_arith(c: &mut C, op: u64, lhs: u64, rhs: u64, single: u64) -> u64 {
     o(&mut c, instr.bytes());
     o(&mut c, " %xmm1,%xmm0\nmovd %xmm0,%eax\n");
     s := save(&mut c);
+    c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
         mop := if op == 43 { mir::OP_FADD } else if op == 45 { mir::OP_FSUB } else if op == 42 { mir::OP_FMUL } else { mir::OP_FDIV };
         t_f32 := c.mb.mod_mir.types.t_f32;
@@ -36341,9 +36373,15 @@ fn f32_round(c: &mut C, value: u64) -> u64 {
     if !float_inline(&c) {
         return invoke(&mut c, "rt_f32_round", one(value));
     }
+    c.mir_cov += 1;
     get(&mut c, value, "%rax");
     o(&mut c, "movq %rax,%xmm0\ncvtsd2ss %xmm0,%xmm0\nmovd %xmm0,%eax\n");
-    return save(&mut c);
+    s := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_cast(&mut c.mb, s, mir::OP_FTRUNC, c.mb.mod_mir.types.t_f64, c.mb.mod_mir.types.t_f32, value, 0);
+    }
+    return s;
 }
 // A 64-bit integer to the nearest f32, rounded once (x86 only): `cvtsi2ssq` converts a signed word
 // straight to binary32. A u64 at or above 2^63 is halved first with its low bit kept as a sticky
@@ -36351,15 +36389,26 @@ fn f32_round(c: &mut C, value: u64) -> u64 {
 // compilers use, here without a branch: `s` is the top bit, the word is shifted right by `s` and
 // or'ed with its own low bit masked by `s`, and the product is scaled by 1 + s.
 fn f32_from_wide(c: &mut C, value: u64, signed: bool) -> u64 {
+    c.mir_cov += 1;
     get(&mut c, value, "%rax");
     if signed {
         o(&mut c, "cvtsi2ssq %rax,%xmm0\nmovd %xmm0,%eax\n");
-        return save(&mut c);
+        s := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_cast(&mut c.mb, s, mir::OP_INT_TO_FLOAT, c.mb.mod_mir.types.t_i64, c.mb.mod_mir.types.t_f32, value, 0);
+        }
+        return s;
     }
     o(&mut c, "movq %rax,%rcx\nshrq $63,%rcx\nmovq %rax,%rdx\nandq %rcx,%rdx\nshrq %cl,%rax\norq %rdx,%rax\n");
     o(&mut c, "cvtsi2ssq %rax,%xmm0\naddq $1,%rcx\ncvtsi2ssq %rcx,%xmm1\nmulss %xmm1,%xmm0\n");
     o(&mut c, "movd %xmm0,%eax\n");
-    return save(&mut c);
+    s := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_cast(&mut c.mb, s, mir::OP_INT_TO_FLOAT, c.mb.mod_mir.types.t_u64, c.mb.mod_mir.types.t_f32, value, 0);
+    }
+    return s;
 }
 fn float_op_call(c: &mut C, op: u64, lhs: u64, rhs: u64) -> u64 {
     if float_inline(&c) {
@@ -50036,8 +50085,24 @@ fn eval_const_rhs(c: &mut C, ty: u64, name: &[u8], at_name: u64) -> (u64, []u8) 
 fn emit_constant_payload(c: &mut C, ty: u64, result_ty: u64, value: u64, text: &[u8], start: u64) -> Val {
     if (ty != 3) && (ty != 0) && (ct_seq_elem(&mut c, ty) != NO_TYPE) {
         elem := ct_seq_elem(&mut c, ty);
-        // Each read loads a fresh vector from the NUL-padded table.
-        ptr := literal_bytes(&mut c, text, 8, true);
+        l := label(&mut c);
+        c.mir_cov += 1;
+        rodata(&mut c);
+        o(&mut c, ".balign 8\n");
+        mark(&mut c, l);
+        for j in text.len() {
+            o(&mut c, ".byte ");
+            on(&mut c, text[j].u64());
+            c.out.push(10);
+        }
+        o(&mut c, ".byte 0\n.popsection\nleaq ");
+        lname(&mut c, l);
+        o(&mut c, "(%rip),%rax\n");
+        ptr := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, text, true, 0);
+        }
         e := carray_elem_of(&mut c, elem);
         mut args := []u64[ptr];
         args.push(imm(&mut c, value));
@@ -50048,11 +50113,44 @@ fn emit_constant_payload(c: &mut C, ty: u64, result_ty: u64, value: u64, text: &
         return own(&mut c, t, result_ty);
     }
     if ct_is_const_aggregate(&mut c, ty) {
-        ptr := literal_bytes(&mut c, text, 8, false);
+        l := label(&mut c);
+        c.mir_cov += 1;
+        rodata(&mut c);
+        o(&mut c, ".balign 8\n");
+        mark(&mut c, l);
+        for j in text.len() {
+            o(&mut c, ".byte ");
+            on(&mut c, text[j].u64());
+            c.out.push(10);
+        }
+        o(&mut c, ".popsection\nleaq ");
+        lname(&mut c, l);
+        o(&mut c, "(%rip),%rax\n");
+        ptr := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, text, false, 0);
+        }
         words := record_words(&mut c, base_type(&mut c, ty));
         dst := frame_alloc_fresh(&mut c, words, result_ty);
-        // The packed constant includes the last word's padding, even for narrow arrays.
-        array_copy(&mut c, dst, ptr, words * 8);
+        if 8 < words {
+            invoke(&mut c, "rt_copy_bytes", three(dst, ptr, imm(&mut c, words * 8)));
+        } else {
+            c.mir_cov += 1;
+            get(&mut c, ptr, "%rcx");
+            get(&mut c, dst, "%rdx");
+            for w in words {
+                o(&mut c, "movq ");
+                on(&mut c, w * 8);
+                o(&mut c, "(%rcx),%rax\nmovq %rax,");
+                on(&mut c, w * 8);
+                o(&mut c, "(%rdx)\n");
+            }
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_memcpy_const(&mut c.mb, dst, ptr, words * 8, 8, 0);
+            }
+        }
         c.temps.push(dst);
         return own(&mut c, dst, result_ty);
     }
@@ -50061,7 +50159,23 @@ fn emit_constant_payload(c: &mut C, ty: u64, result_ty: u64, value: u64, text: &
         return val(v.t, result_ty);
     }
     if ty == 3 {
-        ptr := rodata_bytes(&mut c, text);
+        l := label(&mut c);
+        c.mir_cov += 1;
+        rodata(&mut c);
+        mark(&mut c, l);
+        for j in text.len() {
+            o(&mut c, ".byte ");
+            on(&mut c, text[j].u64());
+            c.out.push(10);
+        }
+        o(&mut c, ".byte 0\n.popsection\nleaq ");
+        lname(&mut c, l);
+        o(&mut c, "(%rip),%rax\n");
+        ptr := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, text, true, 0);
+        }
         n := imm(&mut c, text.len());
         mut f := "rt_string_lit";
         if utf8_well_formed(&text) {
@@ -50212,11 +50326,107 @@ fn constant_value(c: &mut C, module: &[u8], name: &[u8], start: u64) -> Val {
             if kpublic != 1 {
                 require_visible_level(&mut c, khome, name_buf, kpublic);
             }
-            if (ty == 3) || (ct_seq_elem(&mut c, ty) != NO_TYPE) || ct_is_const_aggregate(&mut c, ty) {
-                return emit_constant_payload(&mut c, ty, ty, value, &text, start);
+            if (ty != 3) && (ty != 0) && (ct_seq_elem(&mut c, ty) != NO_TYPE) {
+                // A compile-time table: its elements in read-only data, copied into a fresh vector
+                // at each use (as a string constant is).
+                elem := ct_seq_elem(&mut c, ty);
+                l := label(&mut c);
+                c.mir_cov += 1;
+                rodata(&mut c);
+                o(&mut c, ".balign 8\n");
+                mark(&mut c, l);
+                for j in text.len() {
+                    o(&mut c, ".byte ");
+                    on(&mut c, text[j].u64());
+                    c.out.push(10);
+                }
+                o(&mut c, ".byte 0\n.popsection\nleaq ");
+                lname(&mut c, l);
+                o(&mut c, "(%rip),%rax\n");
+                ptr := save(&mut c);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, &text, true, 0);
+                }
+                e := carray_elem_of(&mut c, elem);
+                mut args := []u64[ptr];
+                args.push(imm(&mut c, value));
+                for j in 4 {
+                    args.push(imm(&mut c, e[j]));
+                }
+                t := invoke(&mut c, "rt_carray_load", args);
+                return own(&mut c, t, ty);
+            }
+            if ct_is_const_aggregate(&mut c, ty) {
+                l := label(&mut c);
+                c.mir_cov += 1;
+                rodata(&mut c);
+                o(&mut c, ".balign 8\n");
+                mark(&mut c, l);
+                for j in text.len() {
+                    o(&mut c, ".byte ");
+                    on(&mut c, text[j].u64());
+                    c.out.push(10);
+                }
+                o(&mut c, ".popsection\nleaq ");
+                lname(&mut c, l);
+                o(&mut c, "(%rip),%rax\n");
+                ptr := save(&mut c);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, &text, false, 0);
+                }
+                words := record_words(&mut c, base_type(&mut c, ty));
+                dst := frame_alloc_fresh(&mut c, words, ty);
+                if 8 < words {
+                    invoke(&mut c, "rt_copy_bytes", three(dst, ptr, imm(&mut c, words * 8)));
+                } else {
+                    c.mir_cov += 1;
+                    get(&mut c, ptr, "%rcx");
+                    get(&mut c, dst, "%rdx");
+                    for w in words {
+                        o(&mut c, "movq ");
+                        on(&mut c, w * 8);
+                        o(&mut c, "(%rcx),%rax\nmovq %rax,");
+                        on(&mut c, w * 8);
+                        o(&mut c, "(%rdx)\n");
+                    }
+                    c.mir_cov -= 1;
+                    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                        mir_bridge::emit_memcpy_const(&mut c.mb, dst, ptr, words * 8, 8, 0);
+                    }
+                }
+                c.temps.push(dst);
+                return own(&mut c, dst, ty);
             }
             if (ty_kind(&mut c, ty) == 5) && (ty_mode(&mut c, ty) == 0) {
                 return emit_static_bytes_view(&mut c, text, is_str(&mut c, ty));
+            }
+            if ty == 3 {
+                l := label(&mut c);
+                c.mir_cov += 1;
+                rodata(&mut c);
+                mark(&mut c, l);
+                for j in text.len() {
+                    o(&mut c, ".byte ");
+                    on(&mut c, text[j].u64());
+                    c.out.push(10);
+                }
+                o(&mut c, ".byte 0\n.popsection\nleaq ");
+                lname(&mut c, l);
+                o(&mut c, "(%rip),%rax\n");
+                ptr := save(&mut c);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, &text, true, 0);
+                }
+                n := imm(&mut c, text.len());
+                mut f := "rt_string_lit";
+                if utf8_well_formed(&text) {
+                    f = "rt_lit";
+                }
+                t := invoke(&mut c, f.bytes(), two(ptr, n));
+                return own(&mut c, t, 3);
             }
             if is_f32(&mut c, ty) {
                 return val(imm(&mut c, f64_bits_to_f32_bits(value)), ty);
@@ -62661,20 +62871,7 @@ fn cfield_load(c: &mut C, base: u64, d: u64, k: u64, address: u64) -> u64 {
     off := ffi_offset(&mut c, d, k);
     size := ffi_field_size(&mut c, ty);
     more := types::replace(&mut c.cfield_more, 0);
-    if (c.backend == 3) && (c.quiet == 0) && mir_bridge::in_func(&c.mb) && (ffi_record_align(&mut c, d) > 16) {
-        mir_bridge::mark_unsupported(&mut c.mb, "over-aligned C record in native MIR");
-    }
-    array := ty_kind(&mut c, ty) == 32;
-    project_array := array && ((more != 0) || (kind(&mut c) == 91) || (kind(&mut c) == 46));
-    // Even a word at offset zero can have an unaligned base. Use sized access for
-    // packed scalars; a further projection could assume the inner word's alignment.
-    packed_llvm := (c.backend == 2) && (c.decls[d].is_packed != 0);
-    if packed_llvm && (project_array || (more != 0)) && (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        if ffi_field_align(&mut c, ty) >= 8 {
-            mir_bridge::mark_unsupported(&mut c.mb, "potentially unaligned packed C projection");
-        }
-    }
-    if array {
+    if ty_kind(&mut c, ty) == 32 {
         // An array field is its bytes in place, as an embedded record's are: a reference, an index,
         // a method or an assignment uses that interior address; a whole read copies the elements
         // into storage of the reader's own, since a C struct is plain data.
@@ -62684,7 +62881,7 @@ fn cfield_load(c: &mut C, base: u64, d: u64, k: u64, address: u64) -> u64 {
             c.caddr.push(ty);
             return at;
         }
-        if project_array {
+        if (more != 0) || (kind(&mut c) == 91) || (kind(&mut c) == 46) {
             return at;
         }
         copy := array_fresh_copy(&mut c, at, ty);
@@ -62706,16 +62903,26 @@ fn cfield_load(c: &mut C, base: u64, d: u64, k: u64, address: u64) -> u64 {
         }
         return c_record_copy(&mut c, at, ty);
     }
-    word := (size == 8) && ((off % 8) == 0) && !packed_llvm;
     if address != 0 {
         at := ptr_add_const(&mut c, base, off);
-        if !word || is_f32(&mut c, ty) {
+        if size != 8 || is_f32(&mut c, ty) || ((off % 8) != 0) {
             caddr_push(&mut c, at, ty, size);
         }
         return at;
     }
-    if word {
-        return word_load(&mut c, base, off / 8, 0);
+    if (size == 8) && ((off % 8) == 0) {
+        c.mir_cov += 1;
+        get(&mut c, base, "%rax");
+        o(&mut c, "movq ");
+        on(&mut c, off);
+        o(&mut c, "(%rax),%rax\n");
+        s := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_byte_offset_load(&mut c.mb, s, base, off, t_u64, false, 0);
+        }
+        return s;
     }
     c.mir_cov += 1;
     get(&mut c, base, "%rax");
@@ -62725,8 +62932,8 @@ fn cfield_load(c: &mut C, base: u64, d: u64, k: u64, address: u64) -> u64 {
     addr := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        t_u8 := c.mb.mod_mir.types.t_u8;
-        mir_bridge::emit_byte_offset_load(&mut c.mb, addr, base, off, t_u8, true, 0);
+        t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+        mir_bridge::emit_byte_offset_load(&mut c.mb, addr, base, off, t_p8, true, 0);
     }
     mut signed := 0;
     if ty_kind(&mut c, ty) == 18 {
@@ -62817,10 +63024,6 @@ fn cfield_store(c: &mut C, base: u64, d: u64, k: u64, value: u64) {
     ty := field_ty(&mut c, d, k);
     off := ffi_offset(&mut c, d, k);
     size := ffi_field_size(&mut c, ty);
-    // Native MIR aligns offsets relative to a 16-byte-aligned frame, not the frame itself.
-    if (c.backend == 3) && (c.quiet == 0) && mir_bridge::in_func(&c.mb) && (ffi_record_align(&mut c, d) > 16) {
-        mir_bridge::mark_unsupported(&mut c.mb, "over-aligned C record in native MIR");
-    }
     if ty_kind(&mut c, ty) == 32 {
         // A whole array into the field: N elements, the count fixed by the type.
         at := ptr_add_const(&mut c, base, off);
@@ -62833,9 +63036,35 @@ fn cfield_store(c: &mut C, base: u64, d: u64, k: u64, value: u64) {
         return;
     }
     if (size == 8) && ((off % 8) == 0) {
-        rec_store(&mut c, base, off / 8, value);
+        c.mir_cov += 1;
+        get(&mut c, base, "%rcx");
+        get(&mut c, value, "%rax");
+        o(&mut c, "movq %rax,");
+        on(&mut c, off);
+        o(&mut c, "(%rcx)\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_byte_offset_store(&mut c.mb, base, off, value, t_u64, 0);
+        }
         return;
     }
+    if sized_inline(&c, size) {
+        c.mir_cov += 1;
+        get(&mut c, base, "%rax");
+        o(&mut c, "addq $");
+        on(&mut c, off);
+        o(&mut c, ",%rax\n");
+        at := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+            mir_bridge::emit_byte_offset_load(&mut c.mb, at, base, off, t_p8, true, 0);
+        }
+        sized_store(&mut c, at, value, size);
+        return;
+    }
+    stored := value;
     c.mir_cov += 1;
     get(&mut c, base, "%rax");
     o(&mut c, "addq $");
@@ -62844,10 +63073,11 @@ fn cfield_store(c: &mut C, base: u64, d: u64, k: u64, value: u64) {
     addr := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        t_u8 := c.mb.mod_mir.types.t_u8;
-        mir_bridge::emit_byte_offset_load(&mut c.mb, addr, base, off, t_u8, true, 0);
+        t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+        mir_bridge::emit_byte_offset_load(&mut c.mb, addr, base, off, t_p8, true, 0);
     }
-    sized_store(&mut c, addr, value, size);
+    w := imm(&mut c, size);
+    invoke(&mut c, "rt_store_sized", three(addr, stored, w));
     return;
 }
 // A fresh record holding a copy of the C record bytes at `src`.
@@ -64115,7 +64345,7 @@ fn static_cstr_bytes(c: &mut C, bytes: []u8) -> Val {
     slot := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_rodata_bytes(&mut c.mb, slot, &bytes, 1, false, 0);
+        mir_bridge::emit_rodata_bytes(&mut c.mb, slot, &bytes, false, 0);
     }
     return val(slot, intern(&mut c, 24, 0));
 }
@@ -64176,19 +64406,11 @@ fn string_lit(c: &mut C) -> Val {
     advance(&mut c);
     return string_from_bytes(&mut c, &bytes);
 }
+// The bytes as read-only data, and the address of the first one.
 fn rodata_bytes(c: &mut C, bytes: &[u8]) -> u64 {
-    return literal_bytes(&mut c, bytes, 1, true);
-}
-// A data label, not a control-flow label: both paths save the address of its first byte.
-fn literal_bytes(c: &mut C, bytes: &[u8], align: u64, nul_term: bool) -> u64 {
     l := label(&mut c);
     c.mir_cov += 1;
     rodata(&mut c);
-    if align > 1 {
-        o(&mut c, ".balign ");
-        on(&mut c, align);
-        c.out.push(10);
-    }
     lname(&mut c, l);
     o(&mut c, ":\n");
     for i in bytes.len() {
@@ -64196,14 +64418,13 @@ fn literal_bytes(c: &mut C, bytes: &[u8], align: u64, nul_term: bool) -> u64 {
         on(&mut c, bytes[i].u64());
         c.out.push(10);
     }
-    if nul_term { o(&mut c, ".byte 0\n"); }
-    o(&mut c, ".popsection\nleaq ");
+    o(&mut c, ".byte 0\n.popsection\nleaq ");
     lname(&mut c, l);
     o(&mut c, "(%rip),%rax\n");
     s := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_rodata_bytes(&mut c.mb, s, &bytes, align, nul_term, 0);
+        mir_bridge::emit_rodata_bytes(&mut c.mb, s, &bytes, true, 0);
     }
     return s;
 }
@@ -64871,9 +65092,16 @@ fn seq_elem_load(c: &mut C, seq: u64, idx: u64, elem0: u64) -> u64 {
         return flat_element(&mut c, seq, idx, width, true);
     }
     at := invoke(&mut c, "rt_slotu", two(seq, idx));
+    c.mir_cov += 1;
     get(&mut c, at, "%rax");
     o(&mut c, "movq (%rax),%rax\n");
-    return save(&mut c);
+    s := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u64 := c.mb.mod_mir.types.t_u64;
+        mir_bridge::emit_deref_load(&mut c.mb, s, at, t_u64, 0);
+    }
+    return s;
 }
 fn box_elem_load(c: &mut C, bx: u64, inner0: u64) -> u64 {
     inner := base_type(&mut c, inner0);
@@ -64933,7 +65161,17 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
     // A typed enum (`enum Mode: u8 { .. }`) is its discriminant word, not a boxed tag and payload.
     typed := (k == 8) && (typed_enum(&mut c, ty) != NO_TYPE);
     if (ty == 0) || (k == 18) || (k == 19) || (k == 22) || (k == 23) || typed {
-        return binary(&mut c, 258, x, y, 0);
+        c.mir_cov += 1;
+        get(&mut c, y, "%rcx");
+        get(&mut c, x, "%rax");
+        o(&mut c, "cmpq %rcx,%rax\nsete %al\nmovzbq %al,%rax\n");
+        s := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_icmp(&mut c.mb, s, mir::CC_EQ, t_u64, x, y, 0);
+        }
+        return s;
     }
     // A `distinct` type compares as its representation.
     if k == 39 {
@@ -64976,33 +65214,55 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
         ly := invoke(&mut c, "rt_len", one(y));
         res := imm(&mut c, 0);
         done := label(&mut c);
+        c.mir_cov += 1;
         get(&mut c, ly, "%rcx");
         get(&mut c, lx, "%rax");
         o(&mut c, "cmpq %rcx,%rax\n");
         jump(&mut c, "jne", done);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_NE, t_u64, lx, ly, done, 0);
+        }
         i := imm(&mut c, 0);
         head := label(&mut c);
         eq_ok := label(&mut c);
         mark(&mut c, head);
+        c.mir_cov += 1;
         get(&mut c, lx, "%rcx");
         get(&mut c, i, "%rax");
         o(&mut c, "cmpq %rcx,%rax\n");
         jump(&mut c, "jae", eq_ok);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_GE, t_u64, i, lx, eq_ok, 0);
+        }
         a := seq_elem_load(&mut c, x, i, e);
         b := seq_elem_load(&mut c, y, i, e);
         sub := structural_eq(&mut c, a, b, e, depth + 1);
-        get(&mut c, sub, "%rax");
-        o(&mut c, "testq %rax,%rax\n");
-        jump(&mut c, "jz", done);
+        branch_if_nz(&mut c, sub, false, done);
+        c.mir_cov += 1;
         get(&mut c, i, "%rax");
         o(&mut c, "addq $1,%rax\nmovq %rax,");
         stack_slot(&mut c, i);
         o(&mut c, "\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_inc_slot(&mut c.mb, i, t_u64, 0);
+        }
         jump(&mut c, "jmp", head);
         mark(&mut c, eq_ok);
+        c.mir_cov += 1;
         o(&mut c, "movq $1,");
         stack_slot(&mut c, res);
         o(&mut c, "\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_const_int(&mut c.mb, res, t_u64, 1, 0);
+        }
         mark(&mut c, done);
         return res;
     }
@@ -65041,7 +65301,17 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
                 sub := structural_eq(&mut c, a, b, fty, depth + 1);
                 release_temporary(&mut c, a);
                 release_temporary(&mut c, b);
-                acc = binary(&mut c, 38, acc, sub, 0);
+                c.mir_cov += 1;
+                get(&mut c, sub, "%rcx");
+                get(&mut c, acc, "%rax");
+                o(&mut c, "andq %rcx,%rax\n");
+                prev_acc := acc;
+                acc = save(&mut c);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    t_u64 := c.mb.mod_mir.types.t_u64;
+                    mir_bridge::emit_binop(&mut c.mb, acc, mir::OP_AND, t_u64, prev_acc, sub, 0, 0);
+                }
             }
             return acc;
         }
@@ -65057,9 +65327,9 @@ fn structural_eq(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
         jump(&mut c, "jne", done);
         c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-            mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_NE, c.mb.mod_mir.types.t_u64, ta, tb, done, 0);
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_NE, t_u64, ta, tb, done, 0);
         }
-        // Only the matching arm may read either payload or invoke its equality implementation.
         for i in count {
             pty := field_type(&mut c, ty, i);
             next := label(&mut c);
@@ -65138,6 +65408,7 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
                 is_signed = (ty_arg(&mut c, rt) & 128) != 0;
             }
         }
+        c.mir_cov += 1;
         get(&mut c, y, "%rcx");
         get(&mut c, x, "%rax");
         if is_signed {
@@ -65145,7 +65416,13 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
         } else {
             o(&mut c, "cmpq %rcx,%rax\nsetb %al\nmovzbq %al,%rax\n");
         }
-        return save(&mut c);
+        s := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            op_ty := if is_signed { c.mb.mod_mir.types.t_i64 } else { c.mb.mod_mir.types.t_u64 };
+            mir_bridge::emit_icmp(&mut c.mb, s, mir::CC_LT, op_ty, x, y, 0);
+        }
+        return s;
     }
     if k == 21 {
         op := imm(&mut c, 60);
@@ -65187,40 +65464,61 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
         ret_one := label(&mut c);
         done := label(&mut c);
         mark(&mut c, head);
+        c.mir_cov += 1;
         get(&mut c, lx, "%rcx");
         get(&mut c, i, "%rax");
         o(&mut c, "cmpq %rcx,%rax\n");
         jump(&mut c, "jae", len_cmp);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_GE, c.mb.mod_mir.types.t_u64, i, lx, len_cmp, 0);
+        }
+        c.mir_cov += 1;
         get(&mut c, ly, "%rcx");
         get(&mut c, i, "%rax");
         o(&mut c, "cmpq %rcx,%rax\n");
         jump(&mut c, "jae", len_cmp);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_GE, c.mb.mod_mir.types.t_u64, i, ly, len_cmp, 0);
+        }
         a := seq_elem_load(&mut c, x, i, e);
         b := seq_elem_load(&mut c, y, i, e);
         lt1 := structural_lt(&mut c, a, b, e, depth + 1);
-        get(&mut c, lt1, "%rax");
-        o(&mut c, "testq %rax,%rax\n");
-        jump(&mut c, "jnz", ret_one);
+        branch_if_nz(&mut c, lt1, true, ret_one);
         lt2 := structural_lt(&mut c, b, a, e, depth + 1);
-        get(&mut c, lt2, "%rax");
-        o(&mut c, "testq %rax,%rax\n");
-        jump(&mut c, "jnz", done);
+        branch_if_nz(&mut c, lt2, true, done);
+        c.mir_cov += 1;
         get(&mut c, i, "%rax");
         o(&mut c, "addq $1,%rax\nmovq %rax,");
         stack_slot(&mut c, i);
         o(&mut c, "\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_inc_slot(&mut c.mb, i, c.mb.mod_mir.types.t_u64, 0);
+        }
         jump(&mut c, "jmp", head);
         mark(&mut c, len_cmp);
+        c.mir_cov += 1;
         get(&mut c, ly, "%rcx");
         get(&mut c, lx, "%rax");
         o(&mut c, "cmpq %rcx,%rax\nsetb %al\nmovzbq %al,%rax\nmovq %rax,");
         stack_slot(&mut c, res);
         o(&mut c, "\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_icmp(&mut c.mb, res, mir::CC_LT, c.mb.mod_mir.types.t_u64, lx, ly, 0);
+        }
         jump(&mut c, "jmp", done);
         mark(&mut c, ret_one);
+        c.mir_cov += 1;
         o(&mut c, "movq $1,");
         stack_slot(&mut c, res);
         o(&mut c, "\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_const_int(&mut c.mb, res, c.mb.mod_mir.types.t_u64, 1, 0);
+        }
         mark(&mut c, done);
         return res;
     }
@@ -65234,11 +65532,16 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
         ret_one := label(&mut c);
         done := label(&mut c);
         mark(&mut c, head);
+        c.mir_cov += 1;
         get(&mut c, i, "%rax");
         o(&mut c, "cmpq $");
         on(&mut c, n);
         o(&mut c, ",%rax\n");
         jump(&mut c, "jae", done);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_cmp_imm_branch(&mut c.mb, mir::CC_GE, i, n, done, 0);
+        }
         ax := invoke(&mut c, "rt_aslotu", three(x, i, imm(&mut c, w)));
         bx := invoke(&mut c, "rt_aslotu", three(y, i, imm(&mut c, w)));
         mut a := ax;
@@ -65249,22 +65552,28 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
         }
         eb := base_type(&mut c, elem);
         lt1 := structural_lt(&mut c, a, b, eb, depth + 1);
-        get(&mut c, lt1, "%rax");
-        o(&mut c, "testq %rax,%rax\n");
-        jump(&mut c, "jnz", ret_one);
+        branch_if_nz(&mut c, lt1, true, ret_one);
         lt2 := structural_lt(&mut c, b, a, eb, depth + 1);
-        get(&mut c, lt2, "%rax");
-        o(&mut c, "testq %rax,%rax\n");
-        jump(&mut c, "jnz", done);
+        branch_if_nz(&mut c, lt2, true, done);
+        c.mir_cov += 1;
         get(&mut c, i, "%rax");
         o(&mut c, "addq $1,%rax\nmovq %rax,");
         stack_slot(&mut c, i);
         o(&mut c, "\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_inc_slot(&mut c.mb, i, c.mb.mod_mir.types.t_u64, 0);
+        }
         jump(&mut c, "jmp", head);
         mark(&mut c, ret_one);
+        c.mir_cov += 1;
         o(&mut c, "movq $1,");
         stack_slot(&mut c, res);
         o(&mut c, "\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_const_int(&mut c.mb, res, c.mb.mod_mir.types.t_u64, 1, 0);
+        }
         mark(&mut c, done);
         return res;
     }
@@ -65295,18 +65604,19 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
                 lt2 := structural_lt(&mut c, b, a, fty, depth + 1);
                 release_temporary(&mut c, a);
                 release_temporary(&mut c, b);
-                get(&mut c, lt1, "%rax");
-                o(&mut c, "testq %rax,%rax\n");
-                jump(&mut c, "jnz", ret_one);
-                get(&mut c, lt2, "%rax");
-                o(&mut c, "testq %rax,%rax\n");
-                jump(&mut c, "jnz", done);
+                branch_if_nz(&mut c, lt1, true, ret_one);
+                branch_if_nz(&mut c, lt2, true, done);
             }
             jump(&mut c, "jmp", done);
             mark(&mut c, ret_one);
+            c.mir_cov += 1;
             o(&mut c, "movq $1,");
             stack_slot(&mut c, res);
             o(&mut c, "\n");
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_const_int(&mut c.mb, res, c.mb.mod_mir.types.t_u64, 1, 0);
+            }
             mark(&mut c, done);
             return res;
         }
@@ -65318,17 +65628,22 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
             done := label(&mut c);
             ta := enum_tag_load(&mut c, x, ty);
             tb := enum_tag_load(&mut c, y, ty);
+            c.mir_cov += 1;
             get(&mut c, tb, "%rcx");
             get(&mut c, ta, "%rax");
             o(&mut c, "cmpq %rcx,%rax\n");
             jump(&mut c, "je", same_tag);
             // ta != tb: None(1) < Some(0) iff ta > tb.
             jump(&mut c, "ja", ret_one);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                t_u64 := c.mb.mod_mir.types.t_u64;
+                mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_EQ, t_u64, ta, tb, same_tag, 0);
+                mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_GT, t_u64, ta, tb, ret_one, 0);
+            }
             jump(&mut c, "jmp", done);
             mark(&mut c, same_tag);
-            get(&mut c, ta, "%rax");
-            o(&mut c, "testq %rax,%rax\n");
-            jump(&mut c, "jnz", done);
+            branch_if_nz(&mut c, ta, true, done);
             pty := field_type(&mut c, ty, 0);
             a := payload_load(&mut c, x, ty, pty);
             alias_field(&mut c, a, pty, x, 1, 1);
@@ -65339,15 +65654,17 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
             sub := structural_lt(&mut c, a, b, pty, depth + 1);
             release_temporary(&mut c, a);
             release_temporary(&mut c, b);
-            get(&mut c, sub, "%rax");
-            o(&mut c, "movq %rax,");
-            stack_slot(&mut c, res);
-            o(&mut c, "\n");
+            copy_slot_raw(&mut c, res, sub);
             jump(&mut c, "jmp", done);
             mark(&mut c, ret_one);
+            c.mir_cov += 1;
             o(&mut c, "movq $1,");
             stack_slot(&mut c, res);
             o(&mut c, "\n");
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_const_int(&mut c.mb, res, c.mb.mod_mir.types.t_u64, 1, 0);
+            }
             mark(&mut c, done);
             return res;
         }
@@ -65359,22 +65676,34 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
             done := label(&mut c);
             ta := enum_tag_load(&mut c, x, ty);
             tb := enum_tag_load(&mut c, y, ty);
+            c.mir_cov += 1;
             get(&mut c, tb, "%rcx");
             get(&mut c, ta, "%rax");
             o(&mut c, "cmpq %rcx,%rax\n");
             jump(&mut c, "je", same_tag);
             jump(&mut c, "jb", ret_one);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                t_u64 := c.mb.mod_mir.types.t_u64;
+                mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_EQ, t_u64, ta, tb, same_tag, 0);
+                mir_bridge::emit_cmp_branch(&mut c.mb, mir::CC_LT, t_u64, ta, tb, ret_one, 0);
+            }
             jump(&mut c, "jmp", done);
             mark(&mut c, same_tag);
             for i in count {
                 pty := field_type(&mut c, ty, i);
                 next := label(&mut c);
+                c.mir_cov += 1;
                 o(&mut c, "movabsq $");
                 on(&mut c, i);
                 o(&mut c, ",%rcx\n");
                 get(&mut c, ta, "%rax");
                 o(&mut c, "cmpq %rcx,%rax\n");
                 jump(&mut c, "jne", next);
+                c.mir_cov -= 1;
+                if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                    mir_bridge::emit_cmp_imm_branch(&mut c.mb, mir::CC_NE, ta, i, next, 0);
+                }
                 if pty != 1 {
                     a := payload_load(&mut c, x, ty, pty);
                     alias_field(&mut c, a, pty, x, 1, 1);
@@ -65385,19 +65714,21 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
                     sub := structural_lt(&mut c, a, b, pty, depth + 1);
                     release_temporary(&mut c, a);
                     release_temporary(&mut c, b);
-                    get(&mut c, sub, "%rax");
-                    o(&mut c, "movq %rax,");
-                    stack_slot(&mut c, res);
-                    o(&mut c, "\n");
+                    copy_slot_raw(&mut c, res, sub);
                 }
                 jump(&mut c, "jmp", done);
                 mark(&mut c, next);
             }
             jump(&mut c, "jmp", done);
             mark(&mut c, ret_one);
+            c.mir_cov += 1;
             o(&mut c, "movq $1,");
             stack_slot(&mut c, res);
             o(&mut c, "\n");
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_const_int(&mut c.mb, res, c.mb.mod_mir.types.t_u64, 1, 0);
+            }
             mark(&mut c, done);
             return res;
         }
@@ -74117,7 +74448,7 @@ fn format_raw(c: &mut C, acc: u64, piece: &[u8]) {
     ptr := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, piece, 1, false, 0);
+        mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, piece, false, 0);
     }
     n := imm(&mut c, piece.len());
     invoke(&mut c, "rt_fmt_raw", three(acc, ptr, n));
@@ -74875,7 +75206,7 @@ fn print_raw(c: &mut C, piece: &[u8]) {
     ptr := save(&mut c);
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, piece, 1, false, 0);
+        mir_bridge::emit_rodata_bytes(&mut c.mb, ptr, piece, false, 0);
     }
     n := imm(&mut c, piece.len());
     invoke(&mut c, "rt_print_raw", two(ptr, n));
@@ -75269,7 +75600,9 @@ fn exchange_into(c: &mut C, a: Val, b: Val) -> Val {
         slot = save(&mut c);
         c.mir_cov -= 1;
         if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-            mir_bridge::emit_invoke_words(&mut c.mb, slot, "rt_xchg", &two(a.t, b.t), 0);
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_deref_load(&mut c.mb, slot, a.t, t_u64, 0);
+            mir_bridge::emit_deref_store(&mut c.mb, a.t, b.t, t_u64, 0);
         }
     } else {
         slot = apply(&mut c, "rt_xchg", two(a.t, b.t));
@@ -76858,16 +77191,17 @@ fn fx_parallel_dispatch(c: &mut C, fty: u64, input: u64, name: &[u8], args: []u6
 // A runtime call that drops elements through the dropper it is handed (FX_EDGE_DROPS): the dropper
 // is recorded as this body's own call, so a lock callback that shortens a vector of records is
 // judged by what their drops do, not refused for the runtime's call through a value.
-fn fx_drop_dispatch(c: &mut C, dropper: &[u8], name: &[u8], args: []u64) {
-    // The final argument is the address of the very helper charged to the caller.
-    mut args := args;
-    args.push(mir_func_addr(&mut c, dropper));
+fn fx_drop_dispatch(c: &mut C, dropper: &[u8], name: &[u8], args: []u64) -> u64 {
+    if dropper.len() == 0 {
+        return invoke(&mut c, name, args);
+    }
     fx_edge(&mut c, dropper, 0);
     dispatch := c.fx_edge_kind.len();
-    invoke(&mut c, name, args);
+    slot := invoke(&mut c, name, args);
     if dispatch < c.fx_edge_kind.len() {
         c.fx_edge_kind[dispatch] = c.fx_edge_kind[dispatch] | FX_EDGE_DROPS;
     }
+    return slot;
 }
 // `xs.par_split(chunks, f)` over `&mut [T]`: the exclusive-slice shape of the pool, and the one
 // Abundance's geometry work wants. The caller's slice is split by the runtime into `chunks`
@@ -83830,9 +84164,15 @@ fn box_new_value_prec(c: &mut C, expected: u64, min_prec: u64) -> Val {
         ptr = frame_box(&mut c, a.t, held_ty);
     } else {
         ptr = invoke(&mut c, "rt_alloc_unzeroed", one(imm(&mut c, 8)));
+        c.mir_cov += 1;
         get(&mut c, ptr, "%rcx");
         get(&mut c, a.t, "%rax");
         o(&mut c, "movq %rax,(%rcx)\n");
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_deref_store(&mut c.mb, ptr, a.t, t_u64, 0);
+        }
     }
     own(&mut c, ptr, ty);
     if (c.raw == 0) && (contains_borrow(&mut c, held_ty, 0) || !concrete_type(&mut c, held_ty) || (may_hide_borrow(&mut c, held_ty) && holds_live_loan(&mut c, old_place))) {
@@ -83876,9 +84216,15 @@ fn box_into_inner(c: &mut C, value: Val) -> Val {
         out = frame_copy(&mut c, value.t, inner);
         c.temps.push(out);
     } else {
+        c.mir_cov += 1;
         get(&mut c, value.t, "%rax");
         o(&mut c, "movq (%rax),%rax\n");
         out = save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            t_u64 := c.mb.mod_mir.types.t_u64;
+            mir_bridge::emit_deref_load(&mut c.mb, out, value.t, t_u64, 0);
+        }
     }
     invoke(&mut c, "rt_free", one(value.t));
     own(&mut c, out, inner);
@@ -92926,17 +93272,30 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             }
             if is_byte {
                 invoke(&mut c, "rt_bytes_truncate", two(xt, keep));
-            } else if (width != 0) && frame_drops(&mut c, elem) {
-                // Inline owners are dropped at their address, not freed as boxes.
-                sym := drop_in_place_ref(&mut c, elem);
-                fx_drop_dispatch(&mut c, sym, "rt_vec_truncatew", three(xt, keep, imm(&mut c, width)));
-            } else if (code != 0) || (width != 0) || !needs_drop(&mut c, elem) {
-                // Drop-free elements: shortening is setting the length.
-                invoke(&mut c, "rt_vec_truncate4", two(xt, keep));
-            } else {
-                sym := dropper_symbol(&mut c, elem);
-                fx_drop_dispatch(&mut c, sym, "rt_vec_truncate", two(xt, keep));
+                return val(imm(&mut c, 0), 1);
             }
+            mut dropper := imm(&mut c, 0);
+            mut dropper_sym := []u8();
+            // A word element's dropper (an inline element is dropped in place below).
+            if needs_drop(&mut c, elem) && (width == 0) {
+                dropper_sym = dropper_symbol(&mut c, elem);
+                dropper = mir_func_addr(&mut c, dropper_sym);
+            }
+            if (width != 0) && frame_drops(&mut c, elem) {
+                // Inline elements that own something are dropped in place as they go.
+                inplace_sym := drop_in_place_ref(&mut c, elem);
+                inplace := mir_func_addr(&mut c, inplace_sym);
+                mut args := three(xt, keep, imm(&mut c, width));
+                args.push(inplace);
+                fx_drop_dispatch(&mut c, inplace_sym, "rt_vec_truncatew", args);
+                return val(imm(&mut c, 0), 1);
+            }
+            if (code != 0) || (width != 0) || !needs_drop(&mut c, elem) {
+                // Drop-free word, 4-byte and plain inline elements own nothing: shortening is setting the length.
+                invoke(&mut c, "rt_vec_truncate4", two(xt, keep));
+                return val(imm(&mut c, 0), 1);
+            }
+            fx_drop_dispatch(&mut c, dropper_sym, "rt_vec_truncate", three(xt, keep, dropper));
             return val(imm(&mut c, 0), 1);
         }
         if same(name, "remove") {
@@ -103117,8 +103476,17 @@ fn index_assignment(c: &mut C) {
         args.push(v.t);
         // A u64 value must fit in a byte; u8 values always do.
         if v.ty != u {
+            lim := imm(&mut c, 256);
+            c.mir_cov += 1;
+            get(&mut c, lim, "%rcx");
+            get(&mut c, v.t, "%rax");
+            o(&mut c, "cmpq %rcx,%rax\n");
             ok := label(&mut c);
-            cmp_imm_branch(&mut c, v.t, 256, "jb", mir::CC_LT, ok);
+            jump(&mut c, "jb", ok);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_cmp_imm_branch(&mut c.mb, mir::CC_LT, v.t, 256, ok, 0);
+            }
             site_kind(&mut c, 11);
             abort_out(&mut c, true);
             mark(&mut c, ok);
@@ -103130,7 +103498,9 @@ fn index_assignment(c: &mut C) {
             get(&mut c, v.t, "%rdx");
             o(&mut c, "movq (%rdi),%rax\nmovb %dl,(%rax,%rsi,1)\n");
             c.mir_cov -= 1;
-            if c.quiet == 0 { mir_bridge::emit_byte_store(&mut c.mb, x.t, index.t, v.t, 0); }
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                mir_bridge::emit_byte_store_flat(&mut c.mb, x.t, index.t, v.t, 0);
+            }
         } else {
             invoke(&mut c, "rt_write", args);
         }
