@@ -192,6 +192,26 @@ pub fn main() -> u64 {
     ov := mir::emit_overflow_check(&mut m.funcs[fid_chk], cb, t_u64, mir::OP_ADD, px, py, 777, loc2);
     mir::term_ret(&mut m.funcs[fid_chk], cb, ov, loc2);
 
+    // 7. Unsigned u64 -> f32 conversion, default_loc preserving unknown check loc=0, and debug line-0 call loc
+    mut cvt_tys := []u64();
+    cvt_tys.push(t_u64);
+    mut cvt_names := [][]u8();
+    cvt_names.push("x".bytes().to_vec());
+    fid_cvt := mir::add_func(&mut m, "u64_to_f32_pub", t_f32, &cvt_tys, &cvt_names, false);
+    m.funcs[fid_cvt].loc_id = loc1;
+    m.funcs[fid_cvt].default_loc = loc2;
+    fb := mir::add_block(&mut m.funcs[fid_cvt], "entry");
+    fx := mir::emit_param(&mut m.funcs[fid_cvt], fb, 0, 0);
+    // Explicit loc_id=0 on a check must stay 0 (never invent an origin from default_loc).
+    _ := mir::emit_overflow_check(&mut m.funcs[fid_cvt], fb, t_u64, mir::OP_ADD, fx, fx, 888, 0);
+    // A call with loc_id=0 in a debug-info function must still receive a synthetic line-0 !DILocation.
+    mut call_args := []u64[fx, fx];
+    _ := mir::emit_call(&mut m.funcs[fid_cvt], fb, t_u64, "checked_add_pub", &call_args, 0, 0);
+    m.funcs[fid_cvt].default_loc = 0;
+    _ := mir::emit_call(&mut m.funcs[fid_cvt], fb, t_u64, "checked_add_pub", &call_args, 0, 0);
+    ff := mir::emit(&mut m.funcs[fid_cvt], fb, mir::OP_INT_TO_FLOAT, t_f32, fx, 0, 0, 0, 0, loc1);
+    mir::term_ret(&mut m.funcs[fid_cvt], fb, ff, loc1);
+
     // Verify entire module & dump MIR
     merr := mir::verify_module(&mut m);
     check(merr.len() == 0, "verify_module must succeed");
@@ -220,6 +240,9 @@ pub fn main() -> u64 {
     check(has_sub(ir, "!DICompileUnit("), "must emit DWARF compile unit");
     check(has_sub(ir, "!DISubprogram("), "must emit DWARF subprogram");
     check(has_sub(ir, "!DILocation("), "must emit DWARF locations");
+    check(has_sub(dump, " ; site 888 loc 0 op add"), "default_loc must not overwrite unknown check loc 0");
+    check(has_sub(ir, "uitofp i64 "), "llvm_mir must emit unsigned uitofp for u64 -> f32");
+    check(has_sub(ir, "!DILocation(line: 0, scope: !"), "llvm_mir must attach artificial line-0 !DILocation on debug calls with loc 0");
 
     // Write IR out to /tmp/mir_core_test.ll so external clang -O3 harness can compile & execute it!
     _ := host::write_file("/tmp/mir_core_test.ll", ir);
@@ -227,6 +250,8 @@ pub fn main() -> u64 {
     // Emit native x86-64 assembly DIRECTLY via native_mir (assembled by internal grail asm / asm_x86!)
     nat := native_mir::emit_target_asm(&m);
     check(nat.asm.len() > 64, "native_mir must emit non-empty assembly");
+    check(has_sub(nat.asm, "shrq $63, %rcx"), "native_mir must handle unsigned u64 -> f32 with sticky-bit half sequence");
+    check(has_sub(nat.asm, "movd %xmm0, %eax"), "native_mir must zero-extend 32-bit float results into 64-bit slots");
     _ := host::write_file("/tmp/mir_core_native.s", nat.asm);
 
     // Also verify all 6 other targets emit valid target triples & datalayouts (including macOS & Win64 CodeView)!
