@@ -155,4 +155,12 @@ dedicated checkout matched `compiler/`, `lib/` and the generator. The [runner](.
 from zero (`5763ef7cc079716b3d28af10595735bf832c3a8596a3ef04f1f94e926e55dfd7`) with 10 jobs, batch 16, all
 modes and paired coded refusals. Only validated receipts under `.work/gate4-709ebb4ab/run/logs/` count toward
 the million. The 24,576 clean cases (0 failures) on the retired `53944bc25` pin and the 32-case smoke run do
-not. This records the start of the run, not a pass.
+not. The `709ebb4ab` run accumulated **41,984 clean validated cases** across 82 complete rounds (0 failures)
+before being paused cleanly on user directive; on the same `709ebb4ab` pin, 58/58 tool/design/probe/doc/sanitizer/Windows/Z3
+suites plus `test-mir-coverage`, `property-test`, and post-`a50f44065` `test-rv64`/`test-ffi-host`/`test-ffi-runtime`
+passed `rc=0`, `tools/test-differential.mjs` 6/6 shards agreed on 1,684/1,684 supported cases (0 differences,
+0 build errors; only the 2 known 300 s live-task stress timeouts on `task-stacks-stay-guarded-past-4096-live-tasks`
+and `phase2a-12000-live-tasks-and-timer-scale`), and 8/12 `x86_64` LLVM `--range-facts --verify-facts` shards
+(all 5 formerly failing shards `1, 4, 6, 7, 8/12` plus `10, 11, 12/12`) passed 2,719/0. Because a subsequent
+WIP MIR commit lands compiler changes onto `main` after `709ebb4ab`, any future Gate 4 1,000,000-program run
+on top of `HEAD` must re-pin and restart from zero (the 41,984 `709ebb4ab` receipts do not transfer).
