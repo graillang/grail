@@ -214,6 +214,7 @@ codes, 0 rot), `ci.mjs lint` (156 checks), `test-repro`, `property-test`, `bench
 `z3-prover-oracle` (200/200: 125 safe proved, 75 unsafe rejected, 0 soundness bugs), `test-sanitize`
 (ASan+UBSan abi/graphics/ffi), and `test-mir-parity` (`mir-native` 1,526/1,526; `mir-llvm` 1,524/1,528 with
 the 4 known missing `"no-builtins"` `memset` link errors). The active Gate 4 run on `5aba198c6` has reached
-51,712 / 1,000,000 clean validated cases across 101 complete rounds (0 real compiler findings;
-round 52's single `SIGKILL` under host load-51 reproduced clean in 108 s standalone and replayed cleanly
-in round 52) and continues running toward 1,000,000 — this is an in-progress checkpoint, not a pass.
+101,376 / 1,000,000 clean validated cases across 198 complete rounds (0 real compiler findings;
+round 52's load-51 `SIGKILL` reproduced clean in 108 s standalone and replayed cleanly, and round 186's
+load-48 `llvm-release-cold` 120 s timeout at `GATE4_JOBS=16` replayed cleanly in 4m01s at `GATE4_JOBS=8`
+with 0 failures) and continues running toward 1,000,000 — this is an in-progress checkpoint, not a pass.
