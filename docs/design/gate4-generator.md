@@ -164,3 +164,30 @@ and `phase2a-12000-live-tasks-and-timer-scale`), and 8/12 `x86_64` LLVM `--range
 (all 5 formerly failing shards `1, 4, 6, 7, 8/12` plus `10, 11, 12/12`) passed 2,719/0. Because a subsequent
 WIP MIR commit lands compiler changes onto `main` after `709ebb4ab`, any future Gate 4 1,000,000-program run
 on top of `HEAD` must re-pin and restart from zero (the 41,984 `709ebb4ab` receipts do not transfer).
+
+## MIR reconciliation and debug-loc pin
+
+Linux x86-64 `5aba198c6` (reconciling WIP commit `491ef15a9` to restore `00b300218`, `21cfb6fa0`,
+`6a961a6b1`, `4dab048be`, and `039a36b06` while keeping `ref_check`/`emit_refine_fail`, `f32`,
+`seq_elem_load`, `structural_eq`/`structural_lt`, and `Box` MIR lowerings, debug-gating `default_loc`/`set_loc`
+with unknown check `loc_id=0` preserved, attaching line-0 `!DILocation` to debug-mode calls in
+`compiler/llvm_mir.grl`, and fixing unsigned 64-bit `OP_INT_TO_FLOAT` plus 32-bit float slot
+zero-extension in `compiler/native_mir.grl`), release SHA-256
+`84e3f436cf71418b92d703d11869628f9b297dd48081ab4c6b514c1879cbcbce` (dev SHA-256
+`d6e41d7f90c7021a2e63636c1179057bf382702be48c0bb6aadc1b767bc361d3`).
+The release build passed its output comparison and corpus slice; on the clean `5aba198c6` checkout,
+`bun test` passed 142/142 (including `tools/gate4.test.mjs` 5/5), `bun tools/test-fuzz-differential.mjs`
+passed all 168 exact pairs and synthetic fault controls, all 26 `tests/mir/*.mjs` (including
+`c-fields.mjs`, `check-sites.mjs`, and `refine-structural-box.mjs`), both `tests/simd/mir_*.mjs`,
+6/6 `compiler/tests/mir_*.grl`, `test-mir-warning.mjs`, `audit-mir-ownership.mjs --test`,
+`test-mir-coverage.py`, `test-debug-lines.mjs`, `test-composition --strict` (2,398/2,398),
+`gen-composition-doc --check`, `test-design-rules`, `audit-surface-budget`, `test-gate3 --strict` (6/6),
+`test-selfhost` (stage 2 == stage 3, 111,741,457 bytes), and release prover suites
+(`test-prover-attacks` 128/128, `test-phase7-prover --strict` 28/28, `test-phase7-round2-attacks` 34/34)
+all passed, and a separate 32-case smoke resumed at 32/32
+(`08c370dbf484dece1c53446d1c0e2e3ccc90b10176488aaace000fb256e020bd`). The dedicated checkout matched
+`compiler/`, `lib/` and the generator. The [runner](../../tools/gate4.md) started from zero
+(`ce5911f9f18a02ba590c1baf41a69b128c34cca1fdd22c3b64ffa15fe1e6207e`) with 8 jobs (resumable to 10 jobs
+when idle), batch 16, all modes and paired coded refusals. Only validated receipts under
+`.work/gate4-5aba198c6/run/logs/` count toward the million. The 41,984 clean cases (0 failures) on the
+retired `709ebb4ab` pin and the 32-case smoke run do not. This records the start of the run, not a pass.

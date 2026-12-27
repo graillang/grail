@@ -330,3 +330,22 @@ byte-identical to `53944bc25`), and `bun tools/canary-tests.mjs <app> --sample` 
 All 61 selected cases built. The same three Mothership assertions (`controls.grl`, `sources.grl`,
 `voicing.grl`) failed with exit 134, line-for-line identical to `53944bc25`. Neither diagnostic phase reset
 was applied. **58/61 selected; the gate remains open.**
+
+## MIR reconciliation and debug-loc replay
+
+`5aba198c6`, native SHA-256
+`d6e41d7f90c7021a2e63636c1179057bf382702be48c0bb6aadc1b767bc361d3`.
+Scratch builds and `grail check` passed on all three applications. For the offline test replay, the frozen
+migrated scratch inputs from `709ebb4ab` were moved into the clean `5aba198c6` checkout (with canary build
+cache cleared; all three `--list` inventories byte-identical to `709ebb4ab`), and
+`bun tools/canary-tests.mjs <app> --sample` was run against `5aba198c6`:
+
+| Application | Build | Check | Selected tests passed | Not selected |
+|---|---:|---:|---:|---:|
+| Mothership | 39.7 s | 0.7 s | 22/25 | 223 |
+| Borg (five binaries) | 83.0 s | 10.2 s | 5/5 | 26 |
+| Abundance (611 inputs) | 313.2 s | 6.0 s | 31/31 | 962 |
+
+All 61 selected cases built. The same three Mothership assertions (`controls.grl`, `sources.grl`,
+`voicing.grl`) failed with exit 134, line-for-line identical to `709ebb4ab`. Neither diagnostic phase reset
+was applied. **58/61 selected; the gate remains open.**
