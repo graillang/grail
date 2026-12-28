@@ -118,6 +118,10 @@ try {
       name: 'ctrl_row_rule_valid',
       source: '$no_panic fn ok(d: &[u64], r: u64, c: u64, i: u64, j: u64) -> u64 requires r <= 8 && c <= 64 && i < r && j < c && r * c <= d.len() { d[i * c + j] }\nfn main() { v := [0u64; 16]; _ := ok(&v, 4, 4, 2, 3); }\n',
     },
+    {
+      name: 'ctrl_after_defer_and_closure',
+      source: '$no_panic fn ok(a: &[u64], i: u64) -> u64 { mut x: u64 = 0; if i < a.len() { defer x = 1; for i in 0..2 { x = x.wrap_add(i); } return a[i]; } return x; }\nfn main() { a := [10u64, 20]; _ := ok(&a[..], 1); }\n',
+    },
   ];
   for (const ctrl of controls) {
     const file = join(work, `${ctrl.name}.grl`);
@@ -188,5 +192,5 @@ if (failures.length > 0) {
   process.exit(1);
 }
 console.log(
-  `prover-attacks: ${attacks.length}/${attacks.length} pinned refusals and retained checks (0 unsound accepts, 0 crashes; ${forgeChecked}/${forgeChecked} --forge-index-facts attacks caught + 2/2 valid controls passed; B1.1 3/3 forged-multiplier controls caught + --verify-lin-cert passed)`
+  `prover-attacks: ${attacks.length}/${attacks.length} pinned refusals and retained checks (0 unsound accepts, 0 crashes; ${forgeChecked}/${forgeChecked} --forge-index-facts attacks caught + 3/3 valid controls passed; B1.1 3/3 forged-multiplier controls caught + --verify-lin-cert passed)`
 );
