@@ -119,9 +119,13 @@ received bytes into `buffer` and answers `Packet { count, from: ip::Ip, port }` 
 timeout (`recv_from` answers only `count`, 0 on timeout). Passing `timeout_ms == 0` to
 `connect`, `accept`, `read`, or `read_all` waits indefinitely (non-zero is a timeout in milliseconds).
 When the time runs out, `connect`, `accept` and `read` answer `io::Error::TimedOut` (`read_all` returns
-what arrived so far); a wait the task's scope stopped answers `Cancelled` or `TimedOut`. A loop that
-must notice a shutdown request calls `accept` with a short timeout and treats `TimedOut` as "check
-the flag and try again".
+what arrived so far); a wait stopped by an enclosing task scope answers `io::Error::Cancelled` or
+`io::Error::TimedOut` (whereas waking a blocking `accept(0)` via `listener.shutdown()` returns a
+socket `Err(io::Error)` whose exact OS variant is platform-dependent; handle `Err(_)` and break
+when shutting down). Calling `listener.shutdown()` wakes a blocking `accept(0)` immediately without
+polling; alternatively, a flag-only shutdown loop that does not call `listener.shutdown()` can call
+`accept` with a short timeout and treat `TimedOut` as "check the flag and try again" (see also the
+Concurrency chapter).
 Every socket is non-blocking and every wait is a poll in one-millisecond slices, so a waiting task
 suspends and the other tasks on the worker keep running. This module calls
 the C library, so a program that uses it is linked against `-lc`: it builds where the host's libc is

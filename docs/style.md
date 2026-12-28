@@ -489,7 +489,8 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   storage); both report `Utf8Error { valid_up_to, error_len }`.
 - **Live.** Only `f"..."` reads bindings; in `println` and `write_fmt`, pass values to
   `{}`. Bytes never go into text under a plain `{}`: write `{b:?}` (escaped), `{b:x}` (hex) or
-  `{b.to_text_lossy()}`. `[]u8` targets and `println` to stdout take raw bytes.
+  `{b.to_text_lossy()}`. `println` and `print` are text-only (`&str`, `string`, or `f"..."`);
+  use `write_fmt` on a `[]u8` target or a raw byte sink (`io::Write` / `fs::File` / `socket::Stream`) for raw bytes.
 - **Live.** `s += t` appends text to an owned `string` (the same as `s.append(t)`).
 - **Live.** Library functions take `&str` where the data is text (split/find/join on text, JSON
   keys, environment variable names) and `&[u8]` where it is bytes or an OS path; a `&str` passes

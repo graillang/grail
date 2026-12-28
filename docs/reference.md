@@ -182,10 +182,17 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
 - **Optional element access:** `s.get(i)`, `s.first()` and `s.last()` work on vectors and
   slices, including byte views. They return `(&T)?` without allocation or panic. The borrow
   cannot outlive the source. Use `s[i]` when an invalid index is a programming error.
-- **Byte-order helpers:** on `&[u8]` / `&mut [u8]`, `load_u16_le`/`_be`, `load_u32_le`/`_be`,
-  `load_u64_le`/`_be` read a fixed-width integer at a byte offset, and `store_u16_le`/`_be`,
-  `store_u32_le`/`_be`, `store_u64_le`/`_be` write one; each `requires` the length covers the
-  field (`2 <= len` and `at <= len - 2`, `4`, `8`), so a short buffer is refused at the call.
+- **Byte-order helpers:** on `&[u8]` / `&mut [u8]`, the typed methods
+  `load_u16_le(&self, at: u64) -> u16`, `load_u16_be(&self, at: u64) -> u16`,
+  `load_u32_le(&self, at: u64) -> u32`, `load_u32_be(&self, at: u64) -> u32`,
+  `load_u64_le(&self, at: u64) -> u64`, `load_u64_be(&self, at: u64) -> u64` read a fixed-width
+  integer at byte offset `at`, and `store_u16_le(&mut self, at: u64, value: u16) -> ()`,
+  `store_u16_be(&mut self, at: u64, value: u16) -> ()`,
+  `store_u32_le(&mut self, at: u64, value: u32) -> ()`,
+  `store_u32_be(&mut self, at: u64, value: u32) -> ()`,
+  `store_u64_le(&mut self, at: u64, value: u64) -> ()`,
+  `store_u64_be(&mut self, at: u64, value: u64) -> ()` write one; each `requires` the length covers
+  the field (`2 <= len` and `at <= len - 2`, `4`, `8`), so a short buffer is refused at the call.
   `text.lines()` returns `[]str` (a vector of lines, not an iterator).
 - **Empty slices:** no zero-length fixed arrays (`[0]T` is refused; a length is a positive
   constant). For a non-allocating empty `&[u8]` use `b""` or a slice range `v[..0]`; `[]u8()` is an
@@ -974,6 +981,8 @@ fn main() {
   - `msg` is a `string` or `&str` expression, not a callback. Its effects are checked even though
     it runs only on failure. Passing an owned `string` may move it, so it cannot be reused after
     the call.
+- `opt.is_some(&self) -> bool` and `opt.is_none(&self) -> bool` test whether a `T?` holds a value
+  without consuming `opt`, so move-only payloads remain owned after the test.
 - `.expect("reason")` unwraps `Some(v)` / success `v` or traps with `"reason"` (evaluated lazily
   only on failure). Postfix `!` and `.unwrap()` were removed.
 - `opt.ok_or(error)` turns `T?` into `E!T`: `Some(v)` passes through, and `None` becomes

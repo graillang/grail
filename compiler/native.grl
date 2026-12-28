@@ -11882,7 +11882,17 @@ fn observe(c: &mut C, slot: u64) {
             }
         }
         if checked == 0 {
-            fail(&mut c, "reference lacks checked source");
+            name := place_name(&mut c, place);
+            mut msg := copy_bytes("cannot verify borrow origin of reference");
+            if name.len() != 0 {
+                _ := label_local_decl(&mut c, name, "borrowed binding declared here");
+                push_bytes(&mut msg, " `");
+                push_bytes(&mut msg, name);
+                push_bytes(&mut msg, "`");
+            }
+            push_bytes(&mut msg, ": its source borrow is no longer tracked here");
+            diag_help(&mut c, "keep the borrow tied directly to its owner, or select an index/key and re-slice the owner here");
+            fail(&mut c, msg);
         }
     }
     return;
@@ -42196,6 +42206,26 @@ fn func(c: &mut C, pass: u64, public: u64) {
         here_file := c.file;
         for i in c.skip_bodies.len() / 2 {
             if (c.skip_bodies[2 * i] == here_file) && (c.skip_bodies[2 * i + 1] == position + 1) {
+                // Record a clean placeholder effect entry for the skipped body/specialisation so
+                // callers with `$no_alloc`/`$no_panic`/`$no_block`/`$deterministic` do not emit
+                // a false "missing body and effect summary" cascade on top of the primary error.
+                // Compilation still exits 1 because `c.skip_bodies` is non-empty.
+                mut sm := decl_module(&mut c);
+                if c.current_impl != 0 {
+                    sm = private_module(".impl_", c.current_impl);
+                }
+                if c.inherent != 0 {
+                    sm = private_module(".inherent_", c.inherent - 1);
+                }
+                mut slabel := name.clone();
+                if c.current_spec != 0 {
+                    slabel = special_name(&mut c, c.current_spec - 1);
+                }
+                su := symbol_unit(&mut c, sm);
+                sexp := c.pending_symbol.clone();
+                ssym := body_label(&c, su, slabel, sexp, c.pending_ext);
+                sk := fx_sym(&mut c, ssym) - 1;
+                c.fx_body[sk] = 1;
                 body_brace(&mut c, position);
                 skip_braces(&mut c);
                 return;
@@ -73644,6 +73674,14 @@ fn print_builtin(c: &mut C, newline: u64) -> Val {
     if c.raw == 0 {
         pv := deref(&mut c, input);
         if !is_str(&mut c, input.ty) && !is_str(&mut c, pv.ty) && (ty_kind(&mut c, pv.ty) != 4) {
+            if byte_arg(&mut c, input.ty) {
+                if newline != 0 {
+                    diag_help(&mut c, "write `println(f\"{b:x}\")` for hex, `println(f\"{b:?}\")` for escaped bytes, `println(f\"{b.to_text_lossy()}\")` for lossy text, or write raw bytes to a byte sink");
+                    fail(&mut c, "`println` takes text (`&str` / `string`), not raw bytes");
+                }
+                diag_help(&mut c, "write `print(f\"{b:x}\")` for hex, `print(f\"{b:?}\")` for escaped bytes, `print(f\"{b.to_text_lossy()}\")` for lossy text, or write raw bytes to a byte sink");
+                fail(&mut c, "`print` takes text (`&str` / `string`), not raw bytes");
+            }
             if newline != 0 {
                 diag_help(&mut c, "write `println(f\"{value}\")` to format a value");
                 fail(&mut c, "`println` takes text (`&str` / `string`) or an f-string: write `println(f\"{x}\")`");
@@ -89170,7 +89208,7 @@ fn unified_match(c: &mut C) {
 }
 
 // ---- ENTRY POINT 2: `if Pat := expr [&& ...] { ... } [else ...]` (statement & expression) ------
-fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, hint: u64, dst_slot: u64, dst_place: u64) -> Val {
+fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, is_chained: bool, hint: u64, dst_slot: u64, dst_place: u64) -> Val {
     mut arena := patterns::arena_new();
     pid := pat_parse(&mut c, &mut arena);
     expect(&mut c, ":=");
@@ -89289,20 +89327,23 @@ fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, hint: u64, 
         }
     }
 
-    // Compile `then` block
+    // Compile `then` block (share `c.if_place`/`c.if_target`/`c.if_target_set` with `if_value`
+    // so borrowed results from `then`, `else if`, and `else` all bond onto `dst_place` cleanly).
+    old_if_place := c.if_place;
+    old_if_target := c.if_target;
+    old_if_tset := c.if_target_set;
+    if is_expr && !is_chained {
+        c.if_place = dst_place;
+        c.if_target = 0;
+        c.if_target_set = 0;
+    }
     c.terminated = 0;
     mut then_ty := NO_TYPE;
     if is_expr {
         if !is(&mut c, "{") {
             fail_at(&mut c, at, "an arm of an `if` expression is written `{ value }`");
         }
-        old_target := c.if_target;
-        old_tset := c.if_target_set;
-        c.if_target = 0;
-        c.if_target_set = 0;
         then_ty = value_block(&mut c, 1, hint, 0, dst_slot);
-        c.if_target = old_target;
-        c.if_target_set = old_tset;
         if (then_ty == NO_TYPE) && (c.terminated == 0) {
             fail_at(&mut c, at, "this arm of an `if` expression has no value");
         }
@@ -89395,23 +89436,36 @@ fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, hint: u64, 
             require_type(&mut c, else_ty, res_ty);
         }
     }
+    if is_chained {
+        if res_ty == NO_TYPE {
+            return val(imm(&mut c, 0), 1);
+        }
+        return val(dst_slot, res_ty);
+    }
+    tgt := types::replace(&mut c.if_target, old_if_target);
+    tset := types::replace(&mut c.if_target_set, old_if_tset);
+    c.if_place = old_if_place;
     if res_ty == NO_TYPE {
         return val(imm(&mut c, 0), 1);
     }
-    return finalize_join_value(&mut c, dst_slot, res_ty, dst_place, 0, 0);
+    return finalize_join_value(&mut c, dst_slot, res_ty, dst_place, tgt, tset);
 }
 
 fn unified_if_pat(c: &mut C, mode: u64, at: u64) {
-    _ := unified_if_pat_core(&mut c, mode, at, false, NO_TYPE, 0, 0);
+    _ := unified_if_pat_core(&mut c, mode, at, false, false, NO_TYPE, 0, 0);
 }
 
 fn unified_if_pat_value(c: &mut C, hint: u64, at: u64, into: u64) -> Val {
-    slot := if into != NO_TYPE { into } else { fresh(&mut c) };
-    mut dst_place := 0;
-    if c.raw == 0 {
-        dst_place = ownership::root(&mut c.check, 0, 1);
+    is_chained := into != NO_TYPE;
+    slot := if is_chained { into } else { fresh(&mut c) };
+    mut dst_place := c.if_place;
+    if !is_chained {
+        dst_place = 0;
+        if c.raw == 0 {
+            dst_place = ownership::root(&mut c.check, 0, 1);
+        }
     }
-    return unified_if_pat_core(&mut c, 0, at, true, hint, slot, dst_place);
+    return unified_if_pat_core(&mut c, 0, at, true, is_chained, hint, slot, dst_place);
 }
 
 // ---- ENTRY POINT 3: `Pat := expr else { ... };` AND irrefutable `Pat := expr;` -----------------

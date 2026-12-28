@@ -595,7 +595,8 @@ using the stack. Narrow integers are sign- or zero-extended and `f32` widened wh
 
 ## The unsafe boundary
 
-Every foreign call must sit inside an `unsafe { ... }` block:
+By default, every foreign call must sit inside an `unsafe { ... }` block unless the declaration
+carries `$safe` (see [Safe declarations](#safe-declarations) above):
 
 ```grl
 fn main() -> u64 {
@@ -608,8 +609,8 @@ fn main() -> u64 {
 }
 ```
 
-A call outside such a block is a compile error: `extern C call requires an unsafe
-block`. `unsafe` is lexical and checked — it is the explicit marker that this call has
+Calling a non-`$safe` foreign declaration outside such a block is a compile error (E0020):
+`extern C call requires an unsafe block`. `unsafe` is lexical and checked — it is the explicit marker that this call has
 obligations the compiler cannot verify (the C function may do anything with its
 arguments). It does not disable move, drop, borrow or lifetime checking inside the
 block. Declarations themselves may be written at module scope without an `unsafe`

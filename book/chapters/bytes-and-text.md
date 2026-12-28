@@ -1,6 +1,6 @@
 # Bytes and text
 
-`[]u8` creates an empty owned growable byte sequence; `[]u8[10, 20, 30]` initializes one directly,
+`[]u8` is the owned growable byte-vector type: `[]u8()` creates an empty one (or `[]` when the type is known from context), `[]u8[10, 20, 30]` initializes one directly,
 and `[]u8[0; n]` makes `n` copies of one byte (a value above 255 is a compile-time range error,
 E0015).
 `data.push(byte)` appends a byte, `data.pop()` takes the last byte off as an option (`data.pop().expect("reason")` when there must be one), and `data.len()` reports its
@@ -128,8 +128,13 @@ empty `&[u8]` literal and `""` an empty `&str`, and `[]u8()` is an owned empty v
 array's length must be a positive constant, so `[0]u8` does not exist.
 
 Byte-order helpers on any `&[u8]` / `&mut [u8]` read and write fixed-width integers in one call:
-`data.load_u16_le(at)`, `load_u16_be`, `load_u32_le`, `load_u32_be`, `load_u64_le`, `load_u64_be`,
-and `data.store_u16_le(at, value)` (and `_be`, `u32`, `u64`). Each carries a `requires` that the
+`load_u16_le(&self, at: u64) -> u16`, `load_u16_be(&self, at: u64) -> u16`,
+`load_u32_le(&self, at: u64) -> u32`, `load_u32_be(&self, at: u64) -> u32`,
+`load_u64_le(&self, at: u64) -> u64`, `load_u64_be(&self, at: u64) -> u64`, and
+`store_u16_le(&mut self, at: u64, value: u16) -> ()`, `store_u16_be(&mut self, at: u64, value: u16) -> ()`,
+`store_u32_le(&mut self, at: u64, value: u32) -> ()`, `store_u32_be(&mut self, at: u64, value: u32) -> ()`,
+`store_u64_le(&mut self, at: u64, value: u64) -> ()`, `store_u64_be(&mut self, at: u64, value: u64) -> ()`.
+Each carries a `requires` that the
 buffer covers the field (`2 <= len` and `at <= len - 2`, and so on), so a short buffer is refused
 where the call is written, with no manual bounds check: `n := data.load_u32_le(offset);`.
 

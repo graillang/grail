@@ -227,8 +227,10 @@ rather than silently dropping the cause.
 
 ## Optional combinators
 
-`T?` provides methods that transform or unwrap without failing: `is_some`, `is_none`,
-`map`, and `ok_or` (which turns `None` into the explicit result union `E!T`).
+`T?` provides non-consuming predicates `is_some(&self) -> bool` and `is_none(&self) -> bool`
+(both borrow the option without moving a move-only `T`, so you can test `opt.is_none()` and still
+return or move `opt` afterward), as well as consuming combinators `map`, `ok_or` (which turns
+`None` into the explicit result union `E!T`), and `ok_or_else`.
 `expect(reason)` is the one extraction that fails the task, for invariant bugs.
 
 ## A standard error interface
