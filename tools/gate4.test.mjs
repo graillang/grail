@@ -131,7 +131,10 @@ test('batch size is explicit and pinned; no single-case downgrade', () => fixtur
 test('production schedule only: exact tail, disjoint indices and PRNG states', () => {
   const states = new Set();
   let end = 0;
-  for (const { startIndex, seed, count } of schedule(1_000_000)) {
+  const rounds = schedule(100_000);
+  expect(rounds).toHaveLength(196);
+  expect(rounds.at(-1).count).toBe(80);
+  for (const { startIndex, seed, count } of rounds) {
     expect(startIndex).toBe(end);
     expect(count % 16).toBe(0);
     end += count;
@@ -141,6 +144,10 @@ test('production schedule only: exact tail, disjoint indices and PRNG states', (
       }
     }
   }
-  expect(end).toBe(500_000);
-  expect(states.size).toBe(1_000_000);
+  expect(end).toBe(50_000);
+  expect(states.size).toBe(100_000);
 });
+
+test('target cap enforces owner 100,000 maximum', () => fixture(({ run }) => {
+  expect(run('', { GATE4_TARGET: '100032' })).toContain('up to 100000');
+}));

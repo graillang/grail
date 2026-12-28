@@ -213,12 +213,17 @@ live-task stress timeouts on `task-stacks-stay-guarded-past-4096-live-tasks` and
 codes, 0 rot), `ci.mjs lint` (156 checks), `test-repro`, `property-test`, `bench-phase7-daw`,
 `z3-prover-oracle` (200/200: 125 safe proved, 75 unsafe rejected, 0 soundness bugs), `test-sanitize`
 (ASan+UBSan abi/graphics/ffi), and `test-mir-parity` (`mir-native` 1,526/1,526; `mir-llvm` 1,524/1,528 with
-the 4 known missing `"no-builtins"` `memset` link errors). The active Gate 4 run on `5aba198c6` has reached
-600,064 / 1,000,000 clean validated cases across 1,172 complete rounds (0 real compiler findings;
-round 52's load-51 `SIGKILL`, round 186's load-48 batch timeout, and round 202's load-46 180 s
-`runCmd` timer race—which exited `rc=0` with `image linked` and replayed standalone in 6.0 s with
-identical output—all replayed cleanly at lower concurrency with 0 failures; migrated cleanly at
-round 409 [209,408 cases] to paired x86_64 peer `archlinux` [identical `clang 23.1.5` / `glibc 2.44`
+the 4 known missing `"no-builtins"` `memset` link errors). The pinned Gate 4 run on `5aba198c6` completed **666,624** clean validated cases across **1,302**
+complete rounds (333,312 valid programs across native, LLVM, interpreter, dev, release, source, and
+`.iface` cold/warm + 333,312 paired 1-edit invalid programs refused with coded diagnostics; **0 real
+compiler findings**; round 52's load-51 `SIGKILL`, round 186's load-48 batch timeout, and round 202's
+load-46 180 s `runCmd` timer race—which exited `rc=0` with `image linked` and replayed standalone in
+6.0 s with identical output—all replayed cleanly at lower concurrency with 0 failures; migrated cleanly
+at round 409 [209,408 cases] to paired x86_64 peer `archlinux` [identical `clang 23.1.5` / `glibc 2.44`
 / `bun 1.4.5`, verified identical `grail-release` SHA-256 `84e3f436...` and `manifest.json`
-`ce5911f9...`], now running uninterrupted with `nice -n 10` and `GATE4_JOBS=16`) and continues
-running toward 1,000,000 — this is an in-progress checkpoint, not a pass.
+`ce5911f9...`], where rounds 410–1,302 ran uninterrupted with 0 retries). On 2026-12-28 the owner
+accepted this 666,624-case clean sample as sufficient for Gate 4 on `5aba198c6` and capped future
+re-pin runs at 100,000 maximum (*"thats sufficient. i think no more than 100k max in future"*);
+`tools/gate4.mjs` now defaults to and caps `GATE4_TARGET` at `100_000` (195 rounds of 256+256 plus
+80+80). Any subsequent change to `compiler/`, `lib/`, or the generator still requires a fresh
+<=100,000 run from zero on the new pin.

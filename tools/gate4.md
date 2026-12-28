@@ -23,9 +23,11 @@ GATE4_DIR="$PWD/.work/gate4-pinned" GATE4_JOBS=1 bash tools/gate4.sh
 - `GATE4_JOBS` (1–16, default 16) controls generator concurrency, not checks.
   Each compiler gets one job. Increase concurrency only with headroom for
   the generator timeouts. You can change `GATE4_JOBS` on restart.
-- `GATE4_TARGET` counts **both** halves; smaller targets require an explicit
-  directory and multiples of twice the batch size. The million uses 1,953
-  rounds of 256+256, then 32+32. `GATE4_BATCH` is pinned (default 16; 8 or
+- `GATE4_TARGET` counts **both** halves (default and maximum **100,000** per
+  owner decision 2026-12-28: *"thats sufficient. i think no more than 100k max
+  in future"*); smaller targets require an explicit directory and multiples of
+  twice the batch size. The 100,000 run uses 195 rounds of 256+256, then 80+80.
+  `GATE4_BATCH` is pinned (default 16; 8 or
   4 also supported). No automatic retry or change of batch size. Always all
   modes and paired one-edit invalid cases with coded refusals. Additional negative
   controls must pass but do not count.
@@ -39,7 +41,7 @@ GATE4_DIR="$PWD/.work/gate4-pinned" GATE4_JOBS=1 bash tools/gate4.sh
   and their index range retried; failed logs are not overwritten. Stop the
   whole foreground process group on interruption to avoid orphaned workers.
 - `bun test tools/gate4.test.mjs` exercises the protocol and production seed
-  schedule without running the million.
+  schedule without running the full 100,000.
 
 ## Invalid programs and failure retention
 
@@ -60,5 +62,5 @@ checks the runner separately. On the `c7eb22dd3` compiler, seed 701000
 passed 168 negative cases plus their controls. An isolated one-worker
 32-program run (seed 700001, batch 16) passed both halves in 160.40 s;
 resuming did not change its receipt. These measurements do **not** count
-toward the million. The generator hash changed, so existing pinned runs
+toward Gate 4. The generator hash changed, so existing pinned runs
 keep their original checker and counts.

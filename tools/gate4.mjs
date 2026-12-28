@@ -13,7 +13,7 @@ const root = resolve(import.meta.dir, '..');
 const hostTarget = { x64: 'x86_64', arm64: 'aarch64', riscv64: 'riscv64' }[process.arch];
 const generator = 'tools/fuzz-differential.mjs';
 const batch = Number(process.env.GATE4_BATCH ?? 16);
-const perHalf = 256, goal = 1_000_000;
+const perHalf = 256, goal = 100_000;
 
 function check(ok, message) {
   if (!ok) throw new Error(message);
