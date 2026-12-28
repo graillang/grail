@@ -15,6 +15,8 @@ typedef struct MiniStats {
 
 uint32_t mini_crc32(const uint8_t *data, size_t len);
 uint64_t mini_fnv1a64(const uint8_t *data, size_t len);
+/* Returns 0 on success (-1 if out is NULL).
+ * For empty input (len == 0), sets bytes=0, byte_sum=0, min_byte=0, max_byte=0. */
 int32_t mini_stats(const uint8_t *data, size_t len, MiniStats *out);
 
 #endif

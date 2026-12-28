@@ -331,8 +331,10 @@ The cleanest way to stop accepting immediately without cancelling in-flight hand
 (or wait on `srv.accept(0)`) as one task and call `accept_task.cancel()` on shutdown. That wakes
 the pending `accept(0)` immediately with `io::Error::Cancelled` while leaving the enclosing
 `task_scope` and every sibling handler task uncancelled until they finish draining. If another
-task or thread only holds `&socket::Listener`, `srv.shutdown()` also wakes any pending `accept`
-call without releasing the descriptor (call `srv.close().ignore()` once the acceptor exits).
+task or thread only holds `&socket::Listener`, `srv.shutdown() -> io::Error!()` stops accepting
+new connections and wakes any pending `accept` call with an `io::Error` (handle its must-handle
+result, e.g. `srv.shutdown().ignore()`, and break out of the accept loop on `Err` when the stop
+flag is set) without releasing the descriptor (call `srv.close().ignore()` once the acceptor exits).
 Alternatively, poll `listener.accept(50)` with a short timeout or accept inside a nested
 `task_scope` (`accepting.cancel()`):
 
@@ -445,7 +447,7 @@ another task` (exit status 71).
 
 `handle.join()` is "this task must have succeeded": a task that fails a check - a bounds index, a
 checked overflow, a division by zero, `expect` on a missing option or a failed result, `assert` - or that calls
-`panic(text)` explicitly reports that failure at the join, and the process ends there as it
+`panic(text)` explicitly reports that failure at the join (allocating a heap copy of `text`, so `$no_alloc` functions use `assert(cond)` or `.expect("reason")` instead), and the process ends there as it
 always has. Under the default `--trap-policy=abort`, worker traps abort the process instead of
 being contained, so `try_join()` is rejected at compile time (`'try_join' is unavailable under
 '--trap-policy=abort'`); build or run with `--trap-policy=contain` (or set

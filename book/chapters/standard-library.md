@@ -98,9 +98,14 @@ operating system for an unused port, and `listener.port() -> u64` reports the on
 accepts an IPv4 peer as `::ffff:127.0.0.1`. For an IPv4 address (`0.0.0.0`, `127.0.0.1`) the listener is
 IPv4-only and the argument has no effect: pass `false`.
 The TCP stream signatures are `socket::connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream`,
-`listener.accept(timeout_ms: u64) -> io::Error!Stream`, `stream.read(&mut buf, timeout_ms: u64) -> io::Error!u64`,
+`listener.accept(timeout_ms: u64) -> io::Error!Stream`, `listener.shutdown() -> io::Error!()`, `stream.read(&mut buf, timeout_ms: u64) -> io::Error!u64`,
 `stream.read_all(timeout_ms: u64) -> io::Error![]u8`, `stream.write_all(data: &[u8]) -> io::Error!bool`
 (no `timeout_ms` parameter), `peer()`/`local() -> ip::Ip?`, and linear `close(self) -> io::Error!()`.
+`listener.shutdown()` calls `shutdown(SHUT_RDWR)` on the listener socket: it refuses new
+connections immediately and wakes any pending `accept` call with an `io::Error` while in-flight
+handler streams finish draining, without releasing the descriptor (handle its `io::Error!()`
+result — e.g. `listener.shutdown().ignore()` — and still call `listener.close().ignore()` once
+the acceptor exits).
 The UDP side is `bound_datagram(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!Datagram`
 (`bound_port()` reports the chosen port), `datagram(family: u64) -> io::Error!Datagram`,
 `Datagram::send_to(addr: &ip::Ip, port: u64, data: &[u8]) -> bool`, and

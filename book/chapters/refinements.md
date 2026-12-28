@@ -257,7 +257,11 @@ error: `$no_alloc` function `grow` performs a heap allocation: it calls grow -> 
 A read-only constant byte/vector literal whose elements are all compile-time constants and that is
 never mutated (such as `[]u8[1, 2]` or `b"hello"`) lives in static read-only storage and is accepted
 in `$no_alloc` code; an untyped runtime literal `[x, y]` or any mutable/growing `[]T` allocates on
-the heap (use a fixed stack array `x: [N]T = [..]` instead).
+the heap (use a fixed stack array `x: [N]T = [..]` instead). Likewise, explicit `panic(text)`
+allocates a heap copy of its message (`rt_task_fail`) so contained task failures can carry owned
+text, and is rejected in `$no_alloc` functions (`E6221`); inside `$no_alloc` code and `$no_alloc`
+tests, use `assert(cond)` or `.expect("reason")` instead (for example, match an expected `Err`
+into a `bool` and pass it to `assert(...)`), which trap without heap allocation.
 
 A refined parameter's check belongs to the caller. A `$no_panic` function that calls `get` with an
 index it has proved in bounds reaches `get`'s proved entry and passes; one that has not is refused,

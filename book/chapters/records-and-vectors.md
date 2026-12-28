@@ -86,8 +86,9 @@ each step mutably for the statement, and a mutating method call such as `rows[i]
 `world.items[i].tags.clear()` does the same. On byte buffers, `buf[i] = b` stores a
 byte and stops the program if the value does not fit.
 
-Popping an empty collection or indexing out of bounds stops the program with a message that
-says what went wrong and where, as Rust's panics do:
+Unwrapping an empty `pop()` with `.expect(...)`, calling `remove(i)` or `insert(i, x)` out of
+range, or indexing out of bounds stops the program with a message that says what went wrong and
+where, as Rust's panics do (`v.pop()` by itself returns `None` when the vector is empty):
 
 ```
 error: index 7 out of bounds for length 3
