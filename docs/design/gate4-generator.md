@@ -214,8 +214,11 @@ codes, 0 rot), `ci.mjs lint` (156 checks), `test-repro`, `property-test`, `bench
 `z3-prover-oracle` (200/200: 125 safe proved, 75 unsafe rejected, 0 soundness bugs), `test-sanitize`
 (ASan+UBSan abi/graphics/ffi), and `test-mir-parity` (`mir-native` 1,526/1,526; `mir-llvm` 1,524/1,528 with
 the 4 known missing `"no-builtins"` `memset` link errors). The active Gate 4 run on `5aba198c6` has reached
-203,776 / 1,000,000 clean validated cases across 398 complete rounds (0 real compiler findings;
+300,032 / 1,000,000 clean validated cases across 586 complete rounds (0 real compiler findings;
 round 52's load-51 `SIGKILL`, round 186's load-48 batch timeout, and round 202's load-46 180 s
 `runCmd` timer race—which exited `rc=0` with `image linked` and replayed standalone in 6.0 s with
-identical output—all replayed cleanly at lower concurrency with 0 failures) and continues running
-toward 1,000,000 — this is an in-progress checkpoint, not a pass.
+identical output—all replayed cleanly at lower concurrency with 0 failures; migrated cleanly at
+round 409 [209,408 cases] to paired x86_64 peer `archlinux` [identical `clang 23.1.5` / `glibc 2.44`
+/ `bun 1.4.5`, verified identical `grail-release` SHA-256 `84e3f436...` and `manifest.json`
+`ce5911f9...`], now running uninterrupted with `nice -n 10` and `GATE4_JOBS=16`) and continues
+running toward 1,000,000 — this is an in-progress checkpoint, not a pass.
