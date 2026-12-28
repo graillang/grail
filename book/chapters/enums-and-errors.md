@@ -324,9 +324,12 @@ match b { .Empty => {}, _ => println(f"{13}") }        // b stays on the _ path;
 
 ## Matching through a borrow
 
-`match &value` inspects the enum in place: payloads are bound as references instead of being
-moved out. The borrow ends at the last use of those payload references, so an arm may then assign
-`value` itself. Using a payload after that assignment is rejected.
+`match &value` inspects the enum in place without moving it: concrete plain-value payloads
+(numbers, `bool`, `char`, typed enums, raw pointers) are copied into their binders, while
+non-scalar or generic payloads (records, vectors, strings, tuples) are bound as shared references
+(matching *Binding through a reference* above). For borrowed payloads, the borrow ends at the last
+use of those references, so an arm may then assign `value` itself; using a borrowed payload after
+that assignment is rejected.
 
 {{example:match-update}}
 

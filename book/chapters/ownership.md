@@ -157,7 +157,21 @@ Stored references are part of a nominal type, so struct and enum declarations st
 lifetimes they store: `struct Cursor<a> { source: &a [u8] }`. Function signatures, local bindings,
 and container constructors do not have to repeat them: `fn show(c: Cursor) -> &[u8]`,
 `c: Cursor = ...`, `c: Cursor<_> = ...`, `[]Cursor[...]`, `[]&str()`, and `[&str: u64]()` all
-elide lifetimes under the same rules as bare references.
+elide lifetimes under the same rules as bare references. To return a vector of references borrowed
+from a container (for example an in-order traversal), name the lifetime on the receiver, the
+returned vector, and any recursive accumulator:
+
+```grl
+fn in_order<a>(&a self) -> []&a K {
+    mut out: []&a K = [];
+    self.collect(&mut out); // fn collect<a>(&a self, out: &mut []&a K)
+    out
+}
+```
+
+Indexing a vector of references (`keys[i]`) borrows the slot (`&&K`), so dereference once
+(`keys[0].* < keys[1].*`) when comparing or reading the stored `&K` directly (or iterate with
+`for k in &keys` and read `k.*`).
 
 A lifetime name is not a heap allocation, a target identity, or a request to extend a value's life.
 Distinct mutable inputs remain distinct abstract targets even if they use one lifetime label.

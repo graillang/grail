@@ -472,8 +472,9 @@ inherits the restriction, because its environment is part of its type.
 
 A C function sometimes cannot return the object it creates: `vkCreateInstance(..., VkInstance
 *pInstance)` writes the new instance through a slot the caller passes, and so do the D3D12 and Metal
-create functions. A declaration spells that slot as a mutable borrow of a handle or bare pointer
-binding, and the call passes `&mut` of it:
+create functions. A declaration spells that slot as a mutable borrow of a handle, bare pointer,
+or `$c struct` binding (`mut stats: MiniStats;`), and the call passes `&mut` of it (zeroed
+storage for C to fill before Grail reads any field):
 
 ```grail
 handle Instance;
@@ -519,8 +520,9 @@ fn main() -> u64 {
   initializer is null, not uninitialized (`mut instance: Instance;`), so the callee always reads a
   defined word even if it only writes. A binding that already holds a value keeps it, so a second
   call sees what the first one wrote; that is also how a slot is seeded. No other type is
-  null-initialized this way: a record or integer binding without an initializer is still
-  uninitialized and still rejected where it is used.
+  null-initialized this way: a non-`$c` record or integer binding without an initializer is still
+  uninitialized and still rejected where it is used (while an `$c struct` binding without an
+  initializer starts zeroed for fill-only out-parameters, as described above).
 - The slot is an ordinary mutable borrow. The same binding cannot be handed to one call twice
   (`borrow conflicts with active access`), and nothing may read or write it while the call runs.
 - The borrow is call-scoped, like a view: the write is visible after the call, and the callee must

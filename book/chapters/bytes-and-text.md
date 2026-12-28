@@ -18,7 +18,8 @@ which the type makes visible (and `$no_alloc` refuses). `b"hello"` is the same b
 expressions in braces (`{{` and `}}` are literal braces). Inside `print(f"...")` and
 `println(f"...")`, literal text and integer/`bool`/`char`/`&str` holes stream directly without
 allocating on the heap (accepted in `$no_alloc` code; floats and precision specifiers like `:.4`
-still allocate). Borrowing a `string` gives a `&str`, and
+still allocate). Borrowing a `string` gives a `&str` in text positions (while in a generic container instantiated
+with `K = string`, a `&K` parameter has type `&string`, accepting both `&s` and a literal `"hi"`), and
 `.bytes()` views either as `&[u8]`. A `string` is text, not a byte buffer: `mut s := "x".to_string()`
 makes the binding reassignable and appendable, not the bytes writable, as in Rust. Copy it to edit bytes — `mut b: []u8 = s.bytes().to_vec()` — and write through the vector. `.to_string()` converts borrowed text into an owned `string`, and `bytes.to_str()` / `bytes.to_string()` validate UTF-8.
 Text length is measured in **bytes**, not Unicode characters or grapheme clusters.

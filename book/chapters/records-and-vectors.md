@@ -17,8 +17,10 @@ buffer). Only what a record owns - its strings, vectors and other heap data - is
 the record itself, whether or not it owns anything or implements `Drop`. When a record ends, its
 fields are dropped in place, in declaration order, after its own `drop` if it has one; a vector
 drops its elements in index order. Moving a field out leaves that field empty, so only the rest is
-dropped. An enum can store a record inline, including in `T?`; recursive payloads can require
-indirection. An owned interface object (`Box<dyn I>`) stores the record in its heap cell. A borrowed
+dropped. An enum can store a record inline, including in `T?`. Recursive structs and enums need heap
+indirection: a vector field such as `children: []Node<K, V>` already provides that heap
+indirection directly (no `Box` is needed for child vectors), while a single direct recursive child
+uses `Box<Node>`. An owned interface object (`Box<dyn I>`) stores the record in its heap cell. A borrowed
 object (`&dyn I`) only points to the record and does not box it.
 
 `[10, 20, 30]` is a vector: the first element fixes the element type, and every other element is

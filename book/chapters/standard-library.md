@@ -100,7 +100,12 @@ IPv4-only and the argument has no effect: pass `false`.
 The TCP stream signatures are `socket::connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream`,
 `listener.accept(timeout_ms: u64) -> io::Error!Stream`, `listener.shutdown() -> io::Error!()`, `stream.read(&mut buf, timeout_ms: u64) -> io::Error!u64`,
 `stream.read_all(timeout_ms: u64) -> io::Error![]u8`, `stream.write_all(data: &[u8]) -> io::Error!bool`
-(no `timeout_ms` parameter), `peer()`/`local() -> ip::Ip?`, and linear `close(self) -> io::Error!()`.
+(no per-call `timeout_ms` parameter — bound slow writes with an enclosing `task_scope` deadline;
+returns `Ok(true)` when all bytes were written, `Ok(false)` when the peer closed or reset partway
+through, or `Err(io::Error::Cancelled | TimedOut)` if the enclosing scope stopped), `peer()`/`local() -> ip::Ip?`, and linear `close(self) -> io::Error!()`.
+On Linux, the Grail runtime ignores `SIGPIPE` at process startup, so writing to a disconnected
+peer returns `Ok(false)` (or an `io::Error` via `io::Write::write`) instead of terminating the
+process with a signal.
 `listener.shutdown()` calls `shutdown(SHUT_RDWR)` on the listener socket: it refuses new
 connections immediately and wakes any pending `accept` call with an `io::Error` while in-flight
 handler streams finish draining, without releasing the descriptor (handle its `io::Error!()`
@@ -167,7 +172,7 @@ fn serve_one(listener: &socket::Listener) -> io::Error!() {
 
 `accept(timeout_ms)` returns `io::Error!Stream` (`TimedOut` when no client arrived in time);
 `stream.read(&mut buf, timeout_ms) -> io::Error!u64` returns the bytes read, `0` at the peer's close;
-`stream.write_all(bytes) -> io::Error!bool` writes every byte; `stream.close() -> io::Error!()`
+`stream.write_all(bytes) -> io::Error!bool` returns `Ok(true)` when every byte is written, `Ok(false)` on a partial write after peer disconnect/reset (Linux ignores `SIGPIPE` at startup), or `Err(...)` if the enclosing `task_scope` was cancelled/timed out; `stream.close() -> io::Error!()`
 consumes the linear handle, so a `defer stream.close().ignore();` right after `accept` closes it on
 every exit path (the `?` operators included). (For the authority-granted listener see `docs/authority.md`; its
 `port()` returns `authority::Error!u64`.)
