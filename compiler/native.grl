@@ -18055,6 +18055,21 @@ fn pv_mentions(term: &[u8], name: &[u8]) -> bool {
             }
         }
     }
+    // Trailing `[` (`"s["`) kills both `s[...]` and nested indexed paths `s.a[...]` while preserving `s.len` and `s.a.len`.
+    if (name.len() > 1) && (name[name.len() - 1] == 91) && (term.len() > name.len()) {
+        plen := name.len() - 1;
+        mut dpref := term[plen] == 46;
+        if dpref {
+            for i in plen {
+                if term[i] != name[i] { dpref = false; break; }
+            }
+        }
+        if dpref {
+            for i in (plen + 1)..term.len() {
+                if term[i] == 91 { return true; }
+            }
+        }
+    }
     // Check bracketed index variable inside indexed field terms (`a.b[idx].f`): writing `idx` kills it!
     for i in term.len() {
         if term[i] == 91 {
@@ -19070,7 +19085,7 @@ fn pv_fbound_kill_c(c: &mut C, name: &[u8], keep_len: bool) {
     for i in c.pv_fbounds.len() {
         below.push(kept);
         fb := &c.pv_fbounds[i];
-        mut hit := same(fb.name, name);
+        mut hit := pv_lin_var_mentions(fb.name, name, keep_len);
         if !hit && fb.has_hi_lin {
             for j in fb.hi_lin.vars.len() {
                 if pv_lin_var_mentions(fb.hi_lin.vars[j], name, keep_len) { hit = true; break; }
@@ -19184,14 +19199,34 @@ fn pv_float_eval(c: &mut C, lo0: u64, hi0: u64, extra_fin: &[u8], out: &mut Floa
         mut ok := false;
         v := pv_parse_f64_lit(tok_text(&mut c, lo), false, &mut ok);
         if !ok { return false; }
-        out.* = FloatBound { name: []u8(), lo: v, hi: v, has_hi_lin: false, hi_lin: empty_e };
+        v32 := v.f32().f64();
+        mut lo_v := if v32 < v { v32 } else { v };
+        mut hi_v := if v32 > v { v32 } else { v };
+        if v32 != v {
+            dv := hi_v - lo_v;
+            lo_v = lo_v - dv;
+            hi_v = hi_v + dv;
+            if (v >= 0.0) && (lo_v < 0.0) { lo_v = 0.0; }
+            if (v <= 0.0) && (hi_v > 0.0) { hi_v = 0.0; }
+        }
+        out.* = FloatBound { name: []u8(), lo: lo_v, hi: hi_v, has_hi_lin: false, hi_lin: empty_e };
         return true;
     }
     if (hi == lo + 2) && (kind_at(&mut c, lo) == 45) && (kind_at(&mut c, lo + 1) == 5) {
         mut ok := false;
         v := pv_parse_f64_lit(tok_text(&mut c, lo + 1), true, &mut ok);
         if !ok { return false; }
-        out.* = FloatBound { name: []u8(), lo: v, hi: v, has_hi_lin: false, hi_lin: empty_e };
+        v32 := v.f32().f64();
+        mut lo_v := if v32 < v { v32 } else { v };
+        mut hi_v := if v32 > v { v32 } else { v };
+        if v32 != v {
+            dv := hi_v - lo_v;
+            lo_v = lo_v - dv;
+            hi_v = hi_v + dv;
+            if (v >= 0.0) && (lo_v < 0.0) { lo_v = 0.0; }
+            if (v <= 0.0) && (hi_v > 0.0) { hi_v = 0.0; }
+        }
+        out.* = FloatBound { name: []u8(), lo: lo_v, hi: hi_v, has_hi_lin: false, hi_lin: empty_e };
         return true;
     }
     if (hi == lo + 1) && (kind_at(&mut c, lo) == 1) {
@@ -19287,8 +19322,16 @@ fn pv_float_eval(c: &mut C, lo0: u64, hi0: u64, extra_fin: &[u8], out: &mut Floa
         if pv_float_eval(&mut c, lo, mul_at, extra_fin, &mut fl, depth + 1)
             && pv_float_eval(&mut c, mul_at + 1, hi, extra_fin, &mut fr, depth + 1)
             && (fl.lo >= 0.0) && (fr.lo >= 0.0) && (fl.hi <= 1048576.0) && (fr.hi <= 1048576.0) {
-            plo := fl.lo * fr.lo;
-            phi := fl.hi * fr.hi;
+            mut plo := fl.lo * fr.lo;
+            if (plo > 0.0) && ((fl.lo > 16777216.0) || (fr.lo > 16777216.0) || (plo > 16777216.0)
+                || (fl.lo != fl.lo.u64().f64()) || (fr.lo != fr.lo.u64().f64()) || (plo != plo.u64().f64())) {
+                plo = if plo < 1.0e-30 { 0.0 } else { plo * 0.9999995 };
+            }
+            mut phi := fl.hi * fr.hi;
+            if (phi > 0.0) && ((fl.hi > 16777216.0) || (fr.hi > 16777216.0) || (phi > 16777216.0)
+                || (fl.hi != fl.hi.u64().f64()) || (fr.hi != fr.hi.u64().f64()) || (phi != phi.u64().f64())) {
+                phi = if phi < 1.0e-30 { 1.0e-29 } else { phi * 1.0000005 };
+            }
             if (phi == phi) && (phi <= 1125899906842624.0) {
                 out.* = FloatBound { name: []u8(), lo: plo, hi: phi, has_hi_lin: false, hi_lin: empty_e };
                 return true;
@@ -19320,9 +19363,12 @@ fn pv_float_eval(c: &mut C, lo0: u64, hi0: u64, extra_fin: &[u8], out: &mut Floa
                     mut facts := []Atom();
                     pv_ir_read(&mut c, &mut facts);
                     lins := pv_lin_copy_vec(&c.pv_lin);
+                    is_f32 := same(mname, "f32");
+                    cap_k := if is_f32 { 16777216i64 } else { PV_ARITH_CAP };
+                    hi_cap := if is_f32 { 16777216.0 } else { 1125899906842624.0 };
                     zero := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
                     one := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 1 };
-                    cap := LinExpr { vars: [][]u8(), coefs: []i64(), konst: PV_ARITH_CAP };
+                    cap := LinExpr { vars: [][]u8(), coefs: []i64(), konst: cap_k };
                     mut ok0 := true;
                     g0 := pv_lin_le_fact(&zero, &ie, false, &mut ok0);
                     mut okc := true;
@@ -19334,7 +19380,7 @@ fn pv_float_eval(c: &mut C, lo0: u64, hi0: u64, extra_fin: &[u8], out: &mut Floa
                         if ok1 && pv_lin_entails(&mut c, &facts, &lins, &aux, &g1) {
                             fl_lo = 1.0;
                         }
-                        out.* = FloatBound { name: []u8(), lo: fl_lo, hi: 1125899906842624.0, has_hi_lin: (aux.len() == 0), hi_lin: ie };
+                        out.* = FloatBound { name: []u8(), lo: fl_lo, hi: hi_cap, has_hi_lin: (aux.len() == 0), hi_lin: ie };
                         return true;
                     }
                 }
@@ -19380,13 +19426,15 @@ fn pv_float_fits_int(fb: &FloatBound, to_code: u64) -> bool {
         if fb.lo < 0.0 { return false; }
         if bits == 8 { return fb.hi <= 255.0; }
         if bits == 16 { return fb.hi <= 65535.0; }
-        if bits == 32 { return fb.hi <= 4294967295.0; }
+        // Largest exact f32 below 2^32 is 2^32 - 256 (4294967040.0); 4294967295.0f32 rounds up to 2^32.
+        if bits == 32 { return fb.hi <= 4294967040.0; }
         if bits == 64 { return fb.hi <= 1125899906842624.0; }
         return false;
     }
     if bits == 8 { return (fb.lo >= -128.0) && (fb.hi <= 127.0); }
     if bits == 16 { return (fb.lo >= -32768.0) && (fb.hi <= 32767.0); }
-    if bits == 32 { return (fb.lo >= -2147483648.0) && (fb.hi <= 2147483647.0); }
+    // Largest exact f32 below 2^31 is 2^31 - 128 (2147483520.0); 2147483647.0f32 rounds up to 2^31.
+    if bits == 32 { return (fb.lo >= -2147483648.0) && (fb.hi <= 2147483520.0); }
     if bits == 64 { return (fb.lo >= -1125899906842624.0) && (fb.hi <= 1125899906842624.0); }
     return false;
 }
@@ -21945,7 +21993,7 @@ fn pv_clamp(c: &mut C, cond_at: u64, cond_end: u64) {
     }
     x := tok_text(&mut c, cond_at);
     b := pv_span_term(&mut c, cond_at + 2, cond_end);
-    if (b.len() == 0) || pv_mentions(b, x) {
+    if (b.len() == 0) || pv_mentions(b, x) || pv_float_term(&mut c, x) || pv_float_term(&mut c, b) {
         return;
     }
     blen := cond_end - cond_at - 2;
@@ -44812,7 +44860,7 @@ fn is_s15_math_method(name: &[u8]) -> bool {
         || same(name, "tanh") || same(name, "fmod");
 }
 fn is_s15_strings_str_method(name: &[u8]) -> bool {
-    return same(name, "find") || same(name, "split") || same(name, "split_owned")
+    return same(name, "find") || same(name, "split") || same(name, "split_once") || same(name, "split_owned")
         || same(name, "lines") || same(name, "split_whitespace")
         || same(name, "trim") || same(name, "trim_start") || same(name, "trim_end")
         || same(name, "strip_prefix") || same(name, "strip_suffix")
@@ -44831,7 +44879,7 @@ fn is_s15_iter_method(name: &[u8]) -> bool {
         || same(name, "windows") || same(name, "chunks");
 }
 fn is_s15_vecs_method(name: &[u8]) -> bool {
-    return same(name, "to_vec") || same(name, "try_reserve") || same(name, "push_within")
+    return same(name, "to_vec") || same(name, "try_reserve") || same(name, "push_within") || same(name, "split_off")
         || same(name, "min_by_key") || same(name, "max_by_key")
         || same(name, "sort_by") || same(name, "sort_by_key")
         || same(name, "contains") || same(name, "dedup")
@@ -44949,10 +44997,23 @@ fn maybe_request_auto_std(c: &mut C, std_mod: &[u8]) {
     argv.push(host::exe_path());
     argv.push(copy_bytes("--auto-std"));
     argv.push(copy_bytes(std_mod));
+    for i in c.reported.len() {
+        argv.push(copy_bytes("--reported"));
+        argv.push(c.reported[i].clone());
+    }
+    for i in c.reported_warnings.len() {
+        argv.push(copy_bytes("--reported-warning"));
+        argv.push(c.reported_warnings[i].clone());
+    }
     argc := host::argc();
     mut ai: u64 = 1;
     while ai < argc {
-        argv.push(host::arg(ai));
+        arg := host::arg(ai);
+        if same(arg, "--reported") || same(arg, "--reported-warning") {
+            ai += 2;
+            continue;
+        }
+        argv.push(arg);
         ai += 1;
     }
     rc := host::command(argv);
@@ -75984,7 +76045,7 @@ fn is_pointer_loan(c: &mut C, loan: u64) -> u64 {
 // of the methods that move lengths: `v.push(..)`, `self.grow()`, `f(&mut s)` and a closure that
 // captures `v` mutably all borrow it mutably first (docs/design/native-range-facts.md).
 fn pv_lent(c: &mut C, place: u64) {
-    if !pv_ir_live(&c) || (place == 0) || (c.pv_element != 0) {
+    if !pv_ir_live(&c) || (place == 0) {
         return;
     }
     name := place_name(&mut c, place);
@@ -76007,6 +76068,22 @@ fn pv_lent(c: &mut C, place: u64) {
     mut start := 0;
     if (name.len() > 0) && (name[0] == 42) {
         start = 1;
+    }
+    if c.pv_element != 0 {
+        // An element write or mutable element/subslice loan: `a[i] = ...`, `a[i].f = ...`,
+        // `s.a[i].f = ...`, `&mut a[i]`, `&mut a[..]`) keeps `.len` intact, but invalidates
+        // any indexed element/field fact `a[...]` / `s.a[...]`.
+        mut ep := []u8();
+        mut j := start;
+        while (j < name.len()) && (name[j] != 91) {
+            ep.push(name[j]);
+            j += 1;
+        }
+        if ep.len() != 0 {
+            ep.push(91);
+            pv_ir_wrote(&mut c, ep);
+        }
+        return;
     }
     if (start + root.len() < name.len()) && (name[start + root.len()] == 46) {
         mut field := []u8();
@@ -93846,6 +93923,12 @@ fn reference_borrow(c: &mut C, write: u64, expected: u64) -> Val {
         commit_flex(&mut c, deferred_index_local - 1);
         advance(&mut c);
         require_mutable_binding(&mut c, id, 1);
+        if c.raw == 0 {
+            p0 := place_of(&mut c, id);
+            if (p0 != 0) && (ownership::status(&c.check, p0) != 1) {
+                fail_unusable(&mut c, p0);
+            }
+        }
         quiet := types::replace(&mut c.quiet, 1);
         probe := place_slot(&mut c, id, lty, 1);
         c.quiet = quiet;
@@ -118694,6 +118777,7 @@ pub fn run_compiler() -> u64 {
                 fail_option(&mut c, "--reported-warning needs a key");
             }
             c.reported_warnings.push(copy_bytes(host::arg(offset + 2)));
+            c.warning_count += 1;
             offset += 2;
         } else if same(option, "--forbid-ambient-host") {
             c.forbid_ambient = 1;

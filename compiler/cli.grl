@@ -2017,6 +2017,9 @@ fn compile_mode(
             if (built != 79) || (need_to.len() == 0) {
                 break;
             }
+            if diag.len() != 0 {
+                host::write_file(diag, []u8());
+            }
             mut any_new := false;
             for ni in need_to.len() {
                 mf := need_from[ni].clone();
@@ -4876,6 +4879,7 @@ fn per_module_build(
     for _gw in gcount {
         mod_warns.push([]u8());
     }
+    mut pending_stderr := []u8();
     mut active_running := []u64();
     mut running: u64 = 0;
     mut build_failed := false;
@@ -4971,8 +4975,7 @@ fn per_module_build(
                     if checking && (cached_warn.len() != 0) {
                         any_warn = true;
                         mod_warns[g] = cached_warn.clone();
-                        progress_bar_clear(&mut prog);
-                        host::write_fd(2, cached_warn);
+                        push_bytes(&mut pending_stderr, cached_warn);
                     }
                     if prog.enabled {
                         done_now := cached_count + finished_compiles + skipped_count;
@@ -5270,14 +5273,21 @@ fn per_module_build(
                         state[ag] = 3;
                     }
                     collect_need_std(dir, &groups, &statuses, out_need_from, out_need_to);
+                    if diag_path.len() != 0 {
+                        host::write_file(diag_path, []u8());
+                    }
                     progress_finish(&mut prog, false);
                     return 79;
                 }
                 if said.len() != 0 {
-                    progress_bar_clear(&mut prog);
                     if status == 0 {
-                        host::write_fd(2, said);
+                        push_bytes(&mut pending_stderr, said);
                     } else {
+                        progress_bar_clear(&mut prog);
+                        if pending_stderr.len() != 0 {
+                            host::write_fd(2, pending_stderr);
+                            pending_stderr.clear();
+                        }
                         host::print(said);
                     }
                     if prog.enabled && prog.tty && (running > 0) && ((status == 0) || checking) {
@@ -5415,6 +5425,9 @@ fn per_module_build(
                 state[ag] = 3;
             }
             collect_need_std(dir, &groups, &statuses, out_need_from, out_need_to);
+            if diag_path.len() != 0 {
+                host::write_file(diag_path, []u8());
+            }
             progress_finish(&mut prog, false);
             return 79;
         }
@@ -5425,6 +5438,10 @@ fn per_module_build(
                 host::close(pipes[ag]);
                 host::wait(pids[ag]);
                 state[ag] = 3;
+            }
+            if pending_stderr.len() != 0 {
+                host::write_fd(2, pending_stderr);
+                pending_stderr.clear();
             }
             for fg in gcount {
                 if (state[fg] == 3) && (statuses[fg] != 0) {
@@ -5614,6 +5631,10 @@ fn per_module_build(
         }
     }
     progress_bar_clear(&mut prog);
+    if pending_stderr.len() != 0 {
+        host::write_fd(2, pending_stderr);
+        pending_stderr.clear();
+    }
     if checking {
         if (failed == 0) && (cache != 0) && (fast_check_key.len() != 0) && (diag_path.len() == 0) {
             mut all_warns := []u8();

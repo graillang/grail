@@ -19,9 +19,10 @@ Read those first; this page is the working loop.
 
 ## The check loop
 
-1. Every diagnostic carries a stable code. `grail explain E6200` prints what
-   it means and how to fix it. Use `grail check --json` for structured output.
-   Read the code's explanation before editing — most codes name the repair.
+1. Most diagnostics carry a stable code (see [docs/diagnostics.md](diagnostics.md)).
+   `grail explain E6200` prints what a code means and how to fix it. Use
+   `grail check --json` for structured output, and read any code's explanation
+   before editing — most codes name the repair.
 2. Refinement failures under `$strict` / `--strict-refinements` print a
    **goal packet**: the goal, the facts in scope, the function's contract,
    and the next step. Work from it literally:

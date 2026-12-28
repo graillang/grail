@@ -55,8 +55,12 @@ without failing.
 `net.listen(0)` returns a linear `authority::Listener` (a different type from `socket::Listener`:
 its `port() -> Error!u64` returns an error union, while `socket::Listener::port() -> u64` does not;
 the `authority::Listener` has no accept timeout). For a server with timeouts and graceful shutdown
-use `socket::Listener` (`socket::bind`, `accept(timeout_ms)`); use the authority `Listener` when the
-capability grant is what matters.
+use `socket::Listener`: parse an address with `ip::Ip::parse(text: &[u8]) -> ip::Ip?` (`&str` passes
+as `&[u8]`), bind with `socket::bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!socket::Listener`
+(port `0` picks an ephemeral port read via `listener.port() -> u64`), accept with
+`listener.accept(timeout_ms: u64) -> io::Error!socket::Stream` (`timeout_ms: 0` waits indefinitely),
+and stop accepting with `listener.shutdown()`. Use the authority `Listener` when the capability grant
+is what matters.
 `listener.accept()` and `net.connect(address, port)` return a linear `Socket`. Use
 `socket.read(max)` and `socket.write(bytes)`. These operations return error unions. Close
 each handle with `handle.close()`, which consumes it and returns `Error!()`. No operation

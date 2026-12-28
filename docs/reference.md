@@ -104,7 +104,7 @@ were removed during the `0.9` pre-1.0 consolidation; each fails with an error na
 | Byte char | `b'a'`, `b'\n'`, `b'\xFF'` | Typed `u8`. Single ASCII character or escape (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\"`, `\xHH`). |
 | String | `"hello\n"`, `r"a\b"`, `r#"a"b"#` | Typed `&static str` (read-only validated UTF-8, zero heap allocation). Escapes in `"..."`: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x00`–`\x7F`, `\u{...}`. Raw strings `r"..."` / `r#"..."#` preserve bytes verbatim and must be valid UTF-8. Converts to owned `string` only when expected by type or via `.to_string()`. |
 | Byte string | `b"raw\xFF"`, `br"a\b"`, `br#"a"b"#` | Typed `&static [u8]` (zero heap allocation). Escapes include `\x00`–`\xFF`; `\u{...}` is rejected. Raw byte strings `br"..."` / `br#"..."#` disable escapes. |
-| f-string | `f"id={id}, hex={n:04x}"` | Produces an owned `string` (allocating on the heap), except inside `print(f"...")` / `println(f"...")`, which streams literal text and integer/`bool`/`char`/`&str` holes directly with zero heap allocation (accepted in `$no_alloc` code; floats and precision specifiers like `:.4` still allocate). `{...}` holes evaluate expressions with optional format specifiers (bind `@embed(...)` to a local outside the hole; inside a hole its path currently fails to resolve); `{{` and `}}` escape literal braces. Plain `"..."` strings never interpolate. Bytes in text require an explicit format policy (`{b:?}`, `{b:x}`, or `{b.to_text_lossy()}`). |
+| f-string | `f"id={id}, hex={n:04x}"` | Produces an owned `string` (allocating on the heap), except inside `print(f"...")` / `println(f"...")`, which streams literal text and integer/`bool`/`char`/`&str` holes directly with zero heap allocation (accepted in `$no_alloc` code; floats and precision specifiers like `:.4` still allocate). `{...}` holes evaluate expressions with optional format specifiers (bind `@embed(...)` to a local outside the hole; inside a hole its path currently fails to resolve); `{{` and `}}` escape literal braces. Plain `"..."` strings never interpolate. Bytes in text require an explicit format policy (`{b:?}`, `{b:x}`, or `{b.to_text_lossy()}`). `print` and `println` write directly to fd 1 with no user-space buffer holding lines back when stdout is piped. |
 
 ```grl
 fn main() {
@@ -177,8 +177,13 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   when the element type is inferred, repeat `[]T[v; n]`, or empty `[]T()` (or `[]` with an expected
   type). Prefix vectors compose cleanly with fixed arrays and boxes (`[][4]f32`, `[4][]f32`,
   `[]Box<dyn Shape>`); group optional vectors as `([]T)?` and vectors of optionals as `[](T?)` (`[]T?`
-  is rejected). Capacity methods: `[]T::with_capacity(n)`, `v.reserve(n)`, `v.try_reserve(n)`,
-  `v.push_within(x)` (standard vector methods resolve without `use vecs;`).
+  is rejected). Capacity and mutation methods (standard vector methods resolve without `use vecs;`):
+  `[]T::with_capacity(n)`, `v.reserve(n)`, `v.try_reserve(n)`, `v.push_within(x)`, `v.push(x)`,
+  `v.pop() -> T?`, `v.insert(at: u64, value: T)` (shifts elements right; traps if `at > len`),
+  `v.remove(at: u64) -> T` (removes and returns the owned element, shifting left; traps if `at >= len`),
+  `v.split_off(at: u64) -> []T` (moves `v[at..]` into a new owned vector and truncates `v` to `at`;
+  traps if `at > len`), `v.truncate(len: u64)`, `v.clear()`, `v.swap(a: u64, b: u64)`,
+  `v.reverse()`, and `v.append(other: []T)`.
 - **Optional element access:** `s.get(i)`, `s.first()` and `s.last()` work on vectors and
   slices, including byte views. They return `(&T)?` without allocation or panic. The borrow
   cannot outlive the source. Use `s[i]` when an invalid index is a programming error.
@@ -206,6 +211,13 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     fall on UTF-8 character boundaries; `s.get(a..b)` returns `(&str)?`.
     Generic slice methods do not apply to text. For example, `s.bytes().get(i)`
     borrows one byte, not a character. Explicit `impl [u8]` APIs still accept text.
+  - Common `&str` and `&[u8]` methods resolve automatically without `use strings;`:
+    `s.find(needle) -> u64?` (first byte offset), `s.strip_prefix(prefix) -> (&str)?` / `(&[u8])?`,
+    `s.strip_suffix(suffix) -> (&str)?` / `(&[u8])?`, `s.split_once(sep) -> (&str, &str)?` /
+    `(&[u8], &[u8])?` (head and unsplit tail on the first occurrence of `sep`), `s.split(sep) -> []&str` /
+    `[]&[u8]`, `s.lines() -> []&str`, `s.trim()` / `s.trim_start()` / `s.trim_end()`, and strict
+    parsing helpers `s.parse_u64() -> u64?`, `s.parse_i64() -> i64?`, and `s.parse_f64() -> f64?`
+    (no surrounding whitespace accepted; call `s.trim().parse_u64()` when trimming is desired).
   - Add `use strings;` for the qualified call and validate external bytes once with
     `strings::validate(bytes)` (`Utf8Error!&str`) or `vec.decode_utf8()` (`string`, or `Err((bytes, e))`
     returning the original byte buffer with `strings::Utf8Error` on failure).
@@ -1395,11 +1407,23 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `A` must be droppable; must-handle results are rejected. A non-cooperative loser that never waits
   or checks runs to completion while the scope waits for it). `task::first_ok(a, b) -> E!A` returns
   the first `Ok`, cancelling the other task, or the first `Err` when both fail.
-- **Byte streams (`io::Read` / `io::Write`, `lib/io`):** `fn read(&mut self, buffer: &mut [u8]) -> Error!u64`
-  and `fn write(&mut self, data: &[u8]) -> Error!u64` / `write_all(&mut self, data: &[u8]) -> Error!()`.
+- **Byte streams (`io::Read` / `io::Write`, `lib/io`) and TCP sockets (`lib/socket`, `lib/ip`):**
+  The generic traits declare `fn read(&mut self, buffer: &mut [u8]) -> Error!u64` and
+  `fn write(&mut self, data: &[u8]) -> Error!u64` / `write_all(&mut self, data: &[u8]) -> Error!()`.
   Errors keep `io::Error::Cancelled` and `TimedOut` distinct from end of file or a short read.
   `fs::File` implements both traits (`impl io::Read for File`, `impl io::Write for File`), so a
   generic `R: io::Read + W: io::Write` function works over files or in-memory fakes.
+  Concrete `socket` TCP APIs (`use ip; use socket;`) take an explicit address and relative timeouts:
+  parse an IPv4 or IPv6 address with `ip::Ip::parse(text: &[u8]) -> ip::Ip?` (`&str` passes directly),
+  bind a `$linear` listener with `socket::bind(addr: &ip::Ip, port: u64, v6_only: bool) -> io::Error!socket::Listener`
+  (port `0` picks an ephemeral port returned by `listener.port() -> u64`), accept connections with
+  `listener.accept(timeout_ms: u64) -> io::Error!socket::Stream` (and `socket::connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!socket::Stream`),
+  read into a buffer with `stream.read(&mut self, buffer: &mut [u8], timeout_ms: u64) -> io::Error!u64`
+  (`0` means peer EOF; requires `&mut` receiver), write all bytes with
+  `stream.write_all(&self, data: &[u8]) -> io::Error!bool` (`&self` receiver; `Ok(true)` means every
+  byte was written, `Ok(false)` means a partial write / closed peer), and consume each handle with
+  `close(self) -> io::Error!()`. For all socket timeouts, `timeout_ms: 0` waits indefinitely (no
+  per-call deadline; scope cancellation still wakes it).
 
 ### Data-Parallelism (`lib/pool`), OS Threads (`lib/thread`), `sync`, and `chan`
 
@@ -1625,7 +1649,10 @@ fn main() {
   The Root form does not restrict the command-line argument count. Through the ambient `env` module,
   `env::args() -> []string` provides lossily UTF-8-decoded arguments (non-UTF-8 Unix bytes become
   `U+FFFD`), while `env::args_bytes() -> [][]u8` and `env::arg_bytes(i: u64) -> ([]u8)?` (or
-  `host::argc() -> u64` / `host::arg(i: u64) -> []u8`) preserve raw OS argument bytes.
+  `host::argc() -> u64` / `host::arg(i: u64) -> []u8`) preserve raw OS argument bytes; index `0` is
+  the executable name (`argv[0]`) and index `1` is the first user argument. For whole-file reads via
+  `use fs;`, `fs::read(path: &[u8]) -> fs::Error![]u8` returns the raw bytes and its `fs::Error`
+  message already includes `path`.
 - **Private by default:** Every top-level item, struct field, import, and constant is private to
   its module.
   - `pub` exposes an item to other modules in the package, and externally if listed in `[exports]`
