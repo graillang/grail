@@ -349,3 +349,19 @@ cache cleared; all three `--list` inventories byte-identical to `709ebb4ab`), an
 All 61 selected cases built. The same three Mothership assertions (`controls.grl`, `sources.grl`,
 `voicing.grl`) failed with exit 134, line-for-line identical to `709ebb4ab`. Neither diagnostic phase reset
 was applied. **58/61 selected; the gate remains open.**
+
+## Modern Mothership and validator-hardening replay (61/61 PASS)
+
+`f927d63e7`, native SHA-256
+`6f6a7891d5d0f4e1c0b9958938257919fe4829d45dc3f83807d87ed6db1872b8` (run on paired `archlinux`, `SDL_AUDIODRIVER=dummy`).
+Following the owner decision (`"fix failures."`, 2026-12-28), Mothership was staged from unmodified modern Mothership `6f627e5` (which upgraded to modern Grail syntax, pinned `grail-ui` `e460ba3bf754` and `grail-ui-text` `f139c11439e2` with `[allow] grail-ui-text = ["c_unsafe"]`, and fixed the three upstream app test failures in `controls.grl`, `sources.grl`, and `voicing.grl` — no Grail workarounds, no waivers, and no test expectations relaxed). Borg (`aa036118-p3`, with matching `aa036118` native `.a` libraries) and Abundance (`a8eee2844-p3`, 611 inputs) were staged cleanly from read-only git archives.
+
+All three applications passed `grail check`, `grail build`, and their complete reviewed offline test selections (`bun tools/canary-tests.mjs <app> --sample`):
+
+| Application | Snapshot | Check | Build | Selected tests passed | Not selected |
+|---|---|---:|---:|---:|---:|
+| Mothership | `6f627e5` (unmodified) | 21.3 s | 42.0 s | **25/25** | 243 |
+| Borg (five binaries) | `aa036118-p3` | 17.0 s | 48.1 s | **5/5** | 26 |
+| Abundance (611 inputs) | `a8eee2844-p3` | 89.0 s | 231.1 s | **31/31** | 962 |
+
+All 61 selected cases built and executed cleanly in the `bwrap` offline sandbox (**61/61 PASS**, 0 failures, including `controls.grl`, `sources.grl`, and `voicing.grl`). `tools/canary-apps.mjs` (`stageMothership`) was updated to support both modern post-B0.3 Mothership manifests (`[allow]` + manifest-pinned `grail-ui`/`grail-ui-text` revisions) and legacy `-p3` checkouts. **App gate `L346` closed.**

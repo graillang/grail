@@ -407,7 +407,10 @@ const baseEnv = { ...process.env, GRAIL_HOME: root, SDL_AUDIODRIVER: 'dummy' };
 
 function stageMothership() {
   const srcRepo = '/home/shulgin/mothership';
-  const sha = gitHead(srcRepo) + '-p3';
+  const manifestPath = join(srcRepo, 'grail.toml');
+  const manifestText = existsSync(manifestPath) ? readFileSync(manifestPath, 'utf8') : '';
+  const modern = /^\[allow\]/m.test(manifestText);
+  const sha = modern ? gitHead(srcRepo) : gitHead(srcRepo) + '-p3';
   const dst = join(CANARY_ROOT, 'mothership');
   const stamp = join(dst, '.canary-stamp');
   if (resync || stale(dst, sha, withTests, 'mothership')) {
@@ -416,17 +419,20 @@ function stageMothership() {
     cpSync(join(srcRepo, 'src'), join(dst, 'src'), { recursive: true });
     if (withTests && existsSync(join(srcRepo, 'tests'))) {
       cpSync(join(srcRepo, 'tests'), join(dst, 'tests'), { recursive: true });
-      runConvert(join(dst, 'tests'));
+      if (!modern) runConvert(join(dst, 'tests'));
     }
     for (const sub of ['assets', 'web']) {
       if (existsSync(join(srcRepo, sub))) symlinkSync(join(srcRepo, sub), join(dst, sub));
     }
     mkdirSync(join(dst, 'deps'), { recursive: true });
-    const uiSrc = findCachedPkg('d7b87c720690');
-    const uitSrc = findCachedPkg('18b9a5198cdf');
-    if (!uiSrc || !uitSrc) throw new Error(`missing cached grail-ui (${uiSrc}) or grail-ui-text (${uitSrc})`);
+    const uiRev = (manifestText.match(/^grail-ui\s*=.*rev\s*=\s*"([0-9a-f]{12,})"/m)?.[1] || 'd7b87c720690').slice(0, 12);
+    const uitRev = (manifestText.match(/^grail-ui-text\s*=.*rev\s*=\s*"([0-9a-f]{12,})"/m)?.[1] || '18b9a5198cdf').slice(0, 12);
+    const uiSrc = findCachedPkg(uiRev);
+    const uitSrc = findCachedPkg(uitRev);
+    if (!uiSrc || !uitSrc) throw new Error(`missing cached grail-ui (${uiRev}: ${uiSrc}) or grail-ui-text (${uitRev}: ${uitSrc})`);
     cpSync(uiSrc, join(dst, 'deps/grail-ui'), { recursive: true });
     cpSync(uitSrc, join(dst, 'deps/grail-ui-text'), { recursive: true });
+    const allowBlock = modern ? '\n' + manifestText.slice(manifestText.search(/^\[allow\]/m)).trimEnd() + '\n' : '';
     writeFileSync(join(dst, 'grail.toml'), `[package]
 name = "mothership"
 version = "0.1.0"
@@ -436,8 +442,8 @@ trap_policy = "contain"
 [dependencies]
 grail-ui = { path = "deps/grail-ui" }
 grail-ui-text = { path = "deps/grail-ui-text" }
-`);
-    runConvert(dst);
+${allowBlock}`);
+    if (!modern) runConvert(dst);
     const upd = spawnSync(compiler, ['update'], { cwd: dst, env: baseEnv, encoding: 'utf8' });
     if (upd.status !== 0) throw new Error(`mothership grail update failed:\n${upd.stderr}\n${upd.stdout}`);
     writeFileSync(stamp, sha + '\n');
