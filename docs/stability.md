@@ -47,7 +47,7 @@ distinct compatibility promises before and after `1.0.0`:
 | `grail.toml` & `grail.lock` | Strict TOML subset; `grail.lock` format 2 | **Stable**; additive manifest keys on minor; lock schema versioned explicitly (`"lock": N`) |
 | CLI subcommands & primary flags | Stabilizing | **Stable** for documented user-facing subcommands and flags |
 | `--json` / `--diagnostics-json` | Protocol version 1 | **Versioned**; additive fields backwards-compatible within a protocol version |
-| Grail-to-Grail ABI, `.iface` (format 28), build caches | **Unstable** (toolchain-version-scoped) | **Unstable in `1.0`** by design — packages ship as source; C exports use explicit `extern "C" as "..."` names (versioned `_vN` by convention) |
+| Grail-to-Grail ABI, `.iface` (format 31), build caches | **Unstable** (toolchain-version-scoped) | **Unstable in `1.0`** by design — packages ship as source; C exports use explicit `extern "C" as "..."` names (versioned `_vN` by convention) |
 | Exported C library symbols (`pub extern "C" as "name"`) | Explicit C identifier (`_vN` recommended) | Explicit C identifier; C ABI contract in `docs/ffi.md` |
 
 ---
@@ -250,7 +250,7 @@ Deprecations are marked in source with `$deprecated` or `$deprecated("reason")`,
 
 The [pre-1.0 audit closure ledger](../research/experiments/audit48/README.md) records the
 compatibility-relevant changes made while resolving its decisions. For source built against an
-earlier compiler in this line, rebuild generated `.iface` files (current format 28), then:
+earlier compiler in this line, rebuild generated `.iface` files (current format 31), then:
 
 - Replace the retired byte forwarders with methods: `bytes::find_byte(s, from, b)` becomes
   `s.find_byte(from, b)` (returning `u64?`, `None` when absent), `bytes::load_u64(s, at)` becomes `s.load_u64_le(at)`, and

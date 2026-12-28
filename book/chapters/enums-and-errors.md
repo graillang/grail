@@ -133,8 +133,9 @@ fn forward(flag: u64) -> ParseError!(bool | u64) {
 Results (`E!T`, `!T`) are matched with `Ok(v)` and `Err(e)`; for multi-error unions `(E1 | E2)!T`,
 narrow each failure arm with `Err(e: E1)` and `Err(e: E2)`. Plain structural unions (`T | U`) match
 by member type (`data: []u8`). A pattern looks through references at any depth: `Some(.Ready)` matches
-a `(&State)?`, and `match (a, b)` on two references names their variants directly. What it binds is
-then borrowed. Any nested pattern works inside `Ok`, `Err`, `Some`, tuples, records,
+a `(&State)?`, and `match (a, b)` on two references names their variants directly. Binding through a
+reference copies concrete plain scalars (`u32`, `u64`, `bool`, etc.) by value, and borrows
+non-scalars and generic `T` as `&T` / `&mut T` (see *Matching through references* below). Any nested pattern works inside `Ok`, `Err`, `Some`, tuples, records,
 and slices: `if Ok(Some((a, b))) := pair { .. }`, `for Pair { a, b } in pairs`, or
 `Some(n) as whole := opt else { return 0; }`.
 

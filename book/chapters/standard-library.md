@@ -85,7 +85,7 @@ binds the same IPv4 listener on all interfaces as `socket::bind(0.0.0.0, port, f
 the authority grant; its `port() -> authority::Error!u64` is a different type from
 `socket::Listener::port() -> u64`). A server that must shut down gracefully uses `socket::Listener`.
 
-`stream.read(&mut buffer, timeout_ms)` reads at most `buffer.len()` bytes and returns the count:
+`stream.read(buffer: &mut [u8], timeout_ms: u64)` reads at most `buffer.len()` bytes into any mutable byte slice (`&mut [u8]`, including `&mut buf[used..]` or an auto-borrowed `&mut []u8` vector) and returns the count:
 `0` means the peer closed the connection, and `TimedOut` when nothing arrived within the timeout
 (data that arrived is returned). `io::Error` is `NotFound`, `PermissionDenied`,
 `AlreadyExists`, `NotADirectory`, `IsADirectory`, `NotEmpty`, `InvalidUtf8(u64)`, `ShortWrite(u64)`,
@@ -98,7 +98,7 @@ operating system for an unused port, and `listener.port() -> u64` reports the on
 accepts an IPv4 peer as `::ffff:127.0.0.1`. For an IPv4 address (`0.0.0.0`, `127.0.0.1`) the listener is
 IPv4-only and the argument has no effect: pass `false`.
 The TCP stream signatures are `socket::connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream`,
-`listener.accept(timeout_ms: u64) -> io::Error!Stream`, `listener.shutdown() -> io::Error!()`, `stream.read(&mut buf, timeout_ms: u64) -> io::Error!u64`,
+`listener.accept(timeout_ms: u64) -> io::Error!Stream`, `listener.shutdown() -> io::Error!()`, `stream.read(buffer: &mut [u8], timeout_ms: u64) -> io::Error!u64` (accepts any `&mut [u8]` slice such as `&mut req[used..]` or a `&mut []u8` vector via auto-borrow, matching untimed `io::Read::read`),
 `stream.read_all(timeout_ms: u64) -> io::Error![]u8`, `stream.write_all(data: &[u8]) -> io::Error!bool`
 (no per-call `timeout_ms` parameter — bound slow writes with an enclosing `task_scope` deadline;
 returns `Ok(true)` when all bytes were written, `Ok(false)` when the peer closed or reset partway
@@ -374,7 +374,7 @@ ALPN protocol and the peer's certificate subject are available as `version()`, `
 `peer_subject()`.
 ## Files
 
-`fs` answers a value or an `fs::Error`, and the error names the path it happened on — `fs::read(path: &[u8]) -> fs::Error![]u8`
+`fs` answers a value or an `fs::Error` (`err.path: []u8`, `err.kind: io::Error`), and `err.show()` names the path it happened on (valid UTF-8 verbatim, empty paths as `""`, and non-UTF-8 Unix bytes escaped losslessly as `\xHH`) — `fs::read(path: &[u8]) -> fs::Error![]u8`
 reads raw bytes, `fs::read_text(path: &[u8]) -> fs::Error!string` validates UTF-8, and `fs::write` / `fs::write_atomic` write bytes: a program says
 `cannot read tree/one.txt: not found` because the failure carries both halves. Nothing in the module
 stops the program; `expect(reason)` is there when a caller decides a failure cannot be handled.

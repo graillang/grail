@@ -590,9 +590,10 @@ fn main() {
 ```
 
 - Functions returning `()` may omit `-> ()` and the final `return;`.
-- **Named arguments and parameter defaults:** Callers may pass arguments by name
+- **Named arguments, parameter defaults, and trailing commas:** Callers may pass arguments by name
   (`rect(1, height: 2, width: 5)` — including alongside inline closures, `|`, `||`, nested generic
-  calls, and two-phase `&mut` borrows) and omit trailing parameters that declare defaults. Parameter
+  calls, and two-phase `&mut` borrows), include an optional trailing comma after the last argument
+  (`f(a, b,)`), and omit trailing parameters that declare defaults. Parameter
   and field defaults resolve lexically in their defining module with caller locals hidden; explicit
   arguments evaluate left-to-right, followed by omitted defaults in parameter order, contributing
   their effects and cleanup obligations to the call. Public parameter names and defaults are part of

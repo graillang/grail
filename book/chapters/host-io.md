@@ -17,9 +17,12 @@ For stderr and non-zero exit status, return a failure from `fn main() -> !()` (`
 non-zero, so do not repeat the `error: ` prefix yourself), or use `authority::Root::stderr()` / `host::write_fd(2, bytes)`. More general host
 access is explicit through `host`. File byte buffers remain owned values:
 
-An `fs::Error` prints in an f-string with its path already in the text (`/nonexist: not found`),
-so `println(f"{err}")` needs no extra path; its `kind()` is `NotFound`, `PermissionDenied` and the
-other `io::Error`-style variants.
+An `fs::Error` stores the original raw path bytes in `err.path: []u8` (`err.path() -> &[u8]`)
+and the underlying OS error in the `err.kind: io::Error` field (`NotFound`, `PermissionDenied`,
+and the other `io::Error` variants — `err.kind` is a field, not a `kind()` method; `err.into_io()`
+moves it out). In an f-string or `.context(...)`, `err.show()` prints `path: reason` with valid
+UTF-8 paths verbatim, empty paths quoted as `""`, and non-UTF-8 Unix paths escaped byte-for-byte
+with `\xHH` so distinct invalid-byte filenames remain distinguishable.
 
 {{example:files}}
 

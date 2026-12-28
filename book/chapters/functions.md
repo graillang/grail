@@ -68,8 +68,9 @@ itself be `()`: `fn f() { a + 1 }` is refused with the help to end it with `;` o
 
 ## Naming arguments, and letting the declaration fill them in
 
-A call may name the parameter each argument fills. Positional arguments come first; after the first
-named one every argument is named, so the argument list reads as a set of slots rather than a
+A call may name the parameter each argument fills, and multiline calls accept an optional
+trailing comma after the last argument (`f(a, b,)`). Positional arguments come first; after the
+first named one every argument is named, so the argument list reads as a set of slots rather than a
 sequence a reader has to count:
 
 ```grail

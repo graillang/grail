@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Trial 17 compiler, stdlib, diagnostic, and documentation fixes (`B1`, `L1`–`L3`, `P1`–`P2`, `D1`–`D6`):**
+  - `--report effects` now prints `IFACE_VERSION` (`format 31`) instead of hardcoded `format 28` (`compiler/native.grl:58814`, `docs/stability.md`, `B1`).
+  - Function and method call argument lists now accept an optional trailing comma (`f(a, b,)`) across positional, named, variadic, and closure calls, round-tripping cleanly through `grail fmt` (`compiler/native.grl`, `L2`, `P1`, `D5`).
+  - Argument `E0004` type-mismatch diagnostics in `call()` now point at the offending argument expression (`astart` / `start`) rather than the comma separator after it (`compiler/native.grl`, `P2`).
+  - Widened `socket::Stream::read(&mut self, buffer: &mut [u8], timeout_ms: u64) -> io::Error!u64` from `&mut []u8` to `&mut [u8]`, remaining 100% backwards-compatible with `&mut []u8` auto-borrows while allowing direct timed reads into mutable tail slices such as `&mut req[used..]` (`lib/socket.grl`, `L3`, `D6`).
+  - Updated `fs::Error::show()` to render valid UTF-8 paths verbatim, empty paths as `""`, and non-UTF-8 Unix paths losslessly with `\xHH` escapes so distinct invalid-byte filenames stay distinguishable in error output (`lib/fs.grl`, `L1`, `D3`).
+  - Fixed all six Trial 17 documentation gaps (`D1`–`D6`) across `docs/ffi.md`, `docs/reference.md`, and `book/chapters/{host-io,enums-and-errors,functions,standard-library}.md` (fetched-package qualification for FFI `[allow]`, `fs::Error.kind` field vs `kind()` method, lossless path display contract, shared-reference scalar copy vs non-scalar borrow rule, call trailing commas, and timed `socket::Stream::read(&mut [u8], timeout_ms)` signature).
+  - Archived Trial 17 (`docs/design/newcomer-trial-phase8-t17.md`: 4/4 official PASS, 4/4 `fmt`, 4/4 strict/no-cache, `generic_btree` 0/0 clean, not clean overall, streak 0/2) and added 4 regression tests (`tests/native-cases.json`, 4/4 native + LLVM).
 - **Trial 16 compiler, stdlib, diagnostic, and documentation fixes (`B1`, `L1`–`L3`, `P1`–`P6`, `D1`–`D9`):**
   - Pre-entry method calls and non-`mut` slice-parameter method calls in `compiler/validate.grl` (`matching_paren_end`, `write_hit`, `writes_with`, `path_writes`, hardened `is_slice_param`) no longer kill pre-call receiver length facts before the call runs (while still rejecting mutating argument expressions), so `$strict` / `--strict-refinements` proves sequential `store_u32_be`/`store_u16_be` and `load_u32_be`/`load_u16_be` calls cleanly (`L3`, `P3`–`P4`).
   - `src_where()` in `compiler/native.grl` now returns empty when `file == 0` for `.iface`-imported declarations instead of indexing `host::arg(c.arg_offset)` and printing `--fn-cache-quiet:1:1` (`P5`–`P6`).

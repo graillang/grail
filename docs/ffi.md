@@ -246,8 +246,9 @@ fn distance(a: i64, b: i64) -> i64 {
 
 `$safe` is a promise the compiler cannot check. Do not make it for a function that reads through a pointer,
 needs another call first, or may only run on one thread. It travels in interface files, so callers in other
-modules need no `unsafe` either. A package that declares any `extern "C"` function still needs its root
-manifest's approval (docs/packages.md).
+modules need no `unsafe` either. A **fetched external package** that declares any `extern "C"` function still requires the root
+manifest's `[allow]` approval (`docs/packages.md`; standalone files and local `path` dependencies
+do not require a root `[allow]` entry unless the root opts into package restrictions).
 
 ### C strings
 
