@@ -6,9 +6,12 @@ argument. The manifest supplies `café` when verifying this example.
 {{example:arguments}}
 
 The native entry shim rejects the wrong argument count with OS status 2. For variable numbers of
-arguments, `use env;` imports the module (it is not in scope otherwise), then `env::args() ->
-[]string` (`args[0]` is the executable path and CLI arguments start at `args[1]`) and
-`env::var(name: &str) -> string?`. `print` and `println` write directly to stdout (unbuffered).
+arguments, `use env;` imports the module (it is not in scope otherwise):
+- `env::args() -> []string` returns UTF-8 command-line arguments (`args[0]` is the executable path and CLI arguments start at `args[1]`); on Unix, non-UTF-8 OS bytes are decoded lossily to `U+FFFD` and `.bytes()` cannot recover the original bytes.
+- `env::args_bytes() -> [][]u8` and `env::arg_bytes(index: u64) -> ([]u8)?` return the raw byte-exact OS arguments without UTF-8 decoding — use these (or `authority::Root::args()` / `host::argc() -> u64` + `host::arg(index: u64) -> []u8` for in-range `index < host::argc()`) whenever CLI paths may contain arbitrary non-UTF-8 Unix bytes.
+- `env::var(name: &str) -> string?` reads one environment variable (`None` when unset).
+
+`print` and `println` write directly to stdout (unbuffered).
 For stderr and non-zero exit status, return a failure from `fn main() -> !()` (`main` may return
 `()`, `u64` or `!()` only; `return error("message")` prints `error: message` to stderr and exits
 non-zero, so do not repeat the `error: ` prefix yourself), or use `authority::Root::stderr()` / `host::write_fd(2, bytes)`. More general host
@@ -39,20 +42,21 @@ or `W: io::Write` can read and write files without duplicating buffer loops:
 
 {{example:file-chunks}}
 
-A small recoverable read, including a path from the command line (a `string` argument's bytes are
-the `&[u8]` path `fs::read` takes):
+A small recoverable read, including a raw byte-exact path from the command line (for UTF-8-only
+arguments `env::args()` works too, but `env::args()` replaces non-UTF-8 Unix bytes with `U+FFFD`;
+use `env::arg_bytes(1)` or `env::args_bytes()` when preserving arbitrary OS path bytes):
 
 ```grl
 use fs;
 use env;
 
 fn main() -> !() {
-    args := env::args();
+    args := env::args_bytes();
     if args.len() < 2 {
         return error("usage: show FILE");
     }
-    data := fs::read(args[1].bytes()) ?? return error(f"cannot read {args[1]}");
-    println(f"{args[1]}: {data.len()} bytes");
+    data := fs::read(args[1]) ?? return error(f"cannot read {args[1].to_text_lossy()}");
+    println(f"{args[1].to_text_lossy()}: {data.len()} bytes");
 }
 ```
 

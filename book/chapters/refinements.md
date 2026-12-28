@@ -158,9 +158,9 @@ Where the facts show the arithmetic cannot wrap, the constant is ordinary intege
 `i - 1` needs a lower bound (`i > 0`, `i >= 3`), and `i + 1` needs something above `i` (`i < n`,
 or a literal bound such as `i < 10`). Where they do not, the whole expression is one opaque value:
 a fact about `j + 1` proves an obligation about `j + 1` and nothing about `j`, and it ends when `j`
-is written. That is why `get(v, i - 1)` under `i < v.len()` alone is not proved - `i` may be `0`,
-and in a release build the argument would be 2^64-1 - and why `i + 1 < n + 1` does not prove
-`i < n`. The rule covers `u64`; a sized integer's sum is always the opaque kind.
+is written. That is why `get(v, i - 1)` under `i < v.len()` alone is not proved — `i` may be `0`,
+where `i - 1` traps with arithmetic overflow in both debug and release builds (checked arithmetic
+is the default) — and why `i + 1 < n + 1` does not prove `i < n`. The rule covers `u64`; a sized integer's sum is always the opaque kind.
 
 The prover also reads parenthesized, commutative (`1 + i`), and same-sign chained (`i + 1 + 1`)
 linear expressions; `!= 0` on unsigned values; De Morgan negations `!(a || b)` and `else`/early-return
@@ -257,11 +257,10 @@ error: `$no_alloc` function `grow` performs a heap allocation: it calls grow -> 
 A read-only constant byte/vector literal whose elements are all compile-time constants and that is
 never mutated (such as `[]u8[1, 2]` or `b"hello"`) lives in static read-only storage and is accepted
 in `$no_alloc` code; an untyped runtime literal `[x, y]` or any mutable/growing `[]T` allocates on
-the heap (use a fixed stack array `x: [N]T = [..]` instead). Likewise, explicit `panic(text)`
-allocates a heap copy of its message (`rt_task_fail`) so contained task failures can carry owned
-text, and is rejected in `$no_alloc` functions (`E6221`); inside `$no_alloc` code and `$no_alloc`
-tests, use `assert(cond)` or `.expect("reason")` instead (for example, match an expected `Err`
-into a `bool` and pass it to `assert(...)`), which trap without heap allocation.
+the heap (use a fixed stack array `x: [N]T = [..]` instead). Zero-argument `panic()` / `todo()` / `unreachable()` and constant string literals such as
+`panic("reason")` keep their text in read-only data and trap without heap allocation (accepted in
+`$no_alloc` functions, just like `assert(cond)` and `.expect("reason")`); only dynamic messages
+such as `panic(f"...")` or an owned `string` allocate and are rejected under `$no_alloc` (`E6221`).
 
 A refined parameter's check belongs to the caller. A `$no_panic` function that calls `get` with an
 index it has proved in bounds reaches `get`'s proved entry and passes; one that has not is refused,

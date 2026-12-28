@@ -14176,6 +14176,11 @@ fn find_deprecated(c: &C, kind: u64, module: &[u8], name: &[u8]) -> u64 {
 }
 // Emit a non-fatal compiler warning at token `pos`, preserving `c.out` (the emitted code stream).
 fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
+    // Bundled standard-library files compiled as dependencies of a user program never emit
+    // warnings or trip the user's `--deny-warnings` in either modular or `--no-cache` mode.
+    if ((c.no_entry != 0) || (c.file >= c.mod_base)) && (in_std_file(&mut c, c.file) != 0) {
+        return;
+    }
     mut p := pos;
     if p >= c.toks.len() {
         if c.toks.len() != 0 {
@@ -15039,6 +15044,11 @@ fn pred_of_text(c: &mut C, label: &[u8], text: &[u8]) -> Pred {
 }
 // `file:line:col` of a token in `file`: where a declaration is written, for the requirement line.
 fn src_where(c: &mut C, file: u64, pos: u64) -> []u8 {
+    // An interface-imported declaration with no source file in this compile has `file == 0`;
+    // never index `host::arg(c.arg_offset)` (which holds the last CLI flag such as `--fn-cache-quiet`).
+    if file == 0 {
+        return []u8();
+    }
     // The text this returns names a line of the file, and it is going into the body's bytes.
     fn_use(&mut c, FN_ABSOLUTE);
     saved_file := c.file;
@@ -75331,11 +75341,10 @@ fn expect_failure(c: &mut C) {
 // `(message)` of panic/todo/unreachable/expect, with the cursor after `(`: fails the task with it.
 fn task_fail_message(c: &mut C, id: u64) {
     at := c.pos;
-    mut msg_slot := 0;
-    mut msg_temp := 0;
-    if (kind(&mut c) == 3) && (next_kind(&mut c) == 41) {
-        refuse_plain_capture(&mut c, decode_literal(&mut c, c.pos));
-    }
+    // Zero-arg `panic()`/`todo()`/`unreachable()` and constant string literals `panic("reason")`
+    // stay in read-only data and trap via `rt_fail(25, ptr, n)` without heap allocation, so
+    // `$no_alloc` functions can trap with clear messages just like `assert(...)` and `.expect("...")`,
+    // while `$no_panic` still rejects them and contained `try_join` still recovers the message.
     if eat(&mut c, ")") {
         mut def := copy_bytes("explicit panic");
         if id == 69 {
@@ -75345,8 +75354,38 @@ fn task_fail_message(c: &mut C, id: u64) {
         }
         ptr := rodata_bytes(&mut c, &def);
         n := imm(&mut c, def.len());
-        msg_slot = invoke(&mut c, "rt_lit", two(ptr, n));
-    } else if (kind(&mut c) == 3) && (next_kind(&mut c) == 44) {
+        site_kind(&mut c, 13);
+        site := c.fx_edge_from.len();
+        invoke(&mut c, "rt_fail", three(imm(&mut c, 25), ptr, n));
+        if (id != 0) && (site < c.fx_edge_from.len()) {
+            c.fx_edge_kind[site] = c.fx_edge_kind[site] | FX_PANIC_EXIT;
+            if at >= 2 {
+                c.fx_edge_pos[site] = at - 2;
+            }
+        }
+        return;
+    }
+    if (kind(&mut c) == 3) && (next_kind(&mut c) == 41) {
+        text := decode_literal(&mut c, c.pos);
+        refuse_plain_capture(&mut c, text);
+        advance(&mut c);
+        advance(&mut c);
+        ptr := rodata_bytes(&mut c, &text);
+        n := imm(&mut c, text.len());
+        site_kind(&mut c, 13);
+        site := c.fx_edge_from.len();
+        invoke(&mut c, "rt_fail", three(imm(&mut c, 25), ptr, n));
+        if (id != 0) && (site < c.fx_edge_from.len()) {
+            c.fx_edge_kind[site] = c.fx_edge_kind[site] | FX_PANIC_EXIT;
+            if at >= 2 {
+                c.fx_edge_pos[site] = at - 2;
+            }
+        }
+        return;
+    }
+    mut msg_slot := 0;
+    mut msg_temp := 0;
+    if (kind(&mut c) == 3) && (next_kind(&mut c) == 44) {
         diag_help(&mut c, "write an f-string: `panic(f\"x = {x}\")`");
         fail(&mut c, "format strings with arguments were removed: write an f-string");
     } else {

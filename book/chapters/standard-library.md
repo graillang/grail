@@ -423,8 +423,11 @@ close is a use of a moved value, and a `File` left open at the end of its scope 
 ## Environment and command-line arguments
 
 `use env;` exposes the process's full argument vector and environment variables: `env::args() -> []string`
-returns `argv` with `args[0]` as the executable path and CLI arguments starting at `args[1]`, and
-`env::var(name: &str) -> string?` reads one environment variable (`None` when unset). `print` and
+returns `argv` decoded lossily as UTF-8 (`args[0]` is the executable path and CLI arguments start at
+`args[1]`; non-UTF-8 Unix bytes become `U+FFFD` and `.bytes()` cannot recover them),
+`env::args_bytes() -> [][]u8` and `env::arg_bytes(index: u64) -> ([]u8)?` return the raw byte-exact
+OS arguments for arbitrary Unix paths, and `env::var(name: &str) -> string?` reads one environment
+variable (`None` when unset). `print` and
 `println` write directly to stdout via unbuffered `write(2)` (no explicit flush needed); for stderr
 output, take `root: authority::Root` as `main`'s parameter (startup supplies the only `Root`) and
 write with `root.stderr().write(...)`, which returns `authority::Error!()`, so propagate it from

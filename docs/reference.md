@@ -1119,7 +1119,7 @@ not the source of the fact. The named caps close under these implication rules:
 
 | Attribute | Proved property |
 |---|---|
-| `$no_alloc` | No heap allocation anywhere in the reachable call graph (including drops). Explicit `panic(text)` allocates a heap message copy (`rt_task_fail`) and is rejected (`E6221`); use `assert(cond)` or `.expect("reason")` instead. |
+| `$no_alloc` | No heap allocation anywhere in the reachable call graph (including drops). `assert(cond)`, `.expect("reason")`, `panic()`/`todo()`/`unreachable()`, and string-literal `panic("reason")` keep their text in read-only data and allocate nothing; dynamic `panic(f"...")` allocates and is rejected (`E6221`). |
 | `$no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`). |
 | `$no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not claimed `$no_block`). Does not imply `$no_alloc` or `$no_suspend`. |
 | `$no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
@@ -1613,8 +1613,10 @@ fn main() {
   (mapped to `DIR/a/b.grl` under `src/`, `--module-root`, or the stdlib root); the entry file may omit it and defines
   `fn main()` (returning `()`, `-> u64` for exit status, or `-> !()` for recoverable error reporting via `error(...)` to stderr with exit status 1 — see §7 and `book/chapters/host-io.md`; optionally taking one `arg: &[u8]`
   argument view, or one owned `root: authority::Root` for [explicit OS grants](authority.md)).
-  The Root form does not restrict the command-line argument count. `env::args()` provides the
-  full argument vector through the ambient interface.
+  The Root form does not restrict the command-line argument count. Through the ambient `env` module,
+  `env::args() -> []string` provides lossily UTF-8-decoded arguments (non-UTF-8 Unix bytes become
+  `U+FFFD`), while `env::args_bytes() -> [][]u8` and `env::arg_bytes(i: u64) -> ([]u8)?` (or
+  `host::argc() -> u64` / `host::arg(i: u64) -> []u8`) preserve raw OS argument bytes.
 - **Private by default:** Every top-level item, struct field, import, and constant is private to
   its module.
   - `pub` exposes an item to other modules in the package, and externally if listed in `[exports]`

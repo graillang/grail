@@ -123,7 +123,7 @@ fetcher = ["fs", "net"]
 | --- | --- |
 | `fs` | File-system I/O (`fs::*`, `host::read_file`, `write_file`, `open`, `remove`, `mkdir`, etc.) |
 | `net` | Network, sockets, TLS, and DNS (`socket::*`, `net::*`, `tls::*`, `dns::*`, `host::tcp_*`) |
-| `process` | Spawning, exec, process exit/args (`process::*`, `env::args`, `host::command`, `spawn`, `fork`, `exit`, `argc`, `arg`) |
+| `process` | Spawning, exec, process exit/args (`process::*`, `env::args`, `env::args_bytes`, `env::arg_bytes`, `host::command`, `spawn`, `fork`, `exit`, `host::argc() -> u64`, `host::arg(i: u64) -> []u8` raw OS bytes for `i < host::argc()`) |
 | `env` | Environment variables (`env::*`, `host::env`, `host::environment`) — separate from `clock_random` because env vars hold secrets |
 | `clock_random` | Clocks, sleep, and OS randomness (`time::*`, `rand::*`, `host::now_*`, `wall_ms`, `sleep_*`, `random_*`) |
 | `c_unsafe` | Any `unsafe` block/fn/struct/module, `extern "C"` declaration/link/call, or `reload::*` |
