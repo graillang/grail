@@ -424,7 +424,7 @@ fn main() {
     mut st := State { a: 1, b: 10 };
     x := run_cb(|k| { st.a += k; st.a }, st.b);
     println(f"{x}");
-}`, { expect: 'refused', diagMatch: 'E0006', reason: 'implicit whole-struct borrow conflicts with st.b; E0006 should suggest [&mut st.a]' });
+}`, { expect: 'refused', diagMatch: 'E0008', reason: 'implicit whole-struct borrow conflicts with st.b; E0008 should suggest [&mut st.a]' });
     add(T, 'thread_spawn_fnonce_owned_string', `
 use thread;
 fn eat(s: string) -> u64 { s.len() }

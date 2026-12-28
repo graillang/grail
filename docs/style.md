@@ -247,7 +247,9 @@ must still wait goes in `task::shield(ms, f)`.
 - **Live.** A projection `a[i].f[j]` reads through the element: indices are checked once and only
   the value read is copied, so `data[b].gets[j]` loads one word, not the whole record. An index or
   slice bound that writes, moves or drops what it indexes is a borrow conflict (`v[f(&mut v)]`):
-  bind the index first. A part of an element that owns storage moves only with `.clone()`.
+  bind the index first (read-only bounds like `v[v.len() - 1]` and `&mut buf[..buf.len()]` are fine;
+  for a self-reading bound on a mutably borrowed field path like `&mut s.buf[..s.buf.len()]`, bind
+  the bound first). A part of an element that owns storage moves only with `.clone()`.
 - **Live.** A type whose values must not be dropped silently (a ticket, a transaction, `fs::File`)
   is declared `$linear struct T { .. }`: every normal path passes it on, returns it or takes it
   apart (E6202). It cannot implement `Drop`, and a generic parameter admits it only as `$linear T`.
@@ -316,7 +318,10 @@ captured value away (`[move job] || job`) is `FnOnce` and runs once. Take `F: Fn
 callback called at most once; it accepts every closure. A borrow in a capture list can name a field
 path (`[&v.a]`), leaving the rest of the record usable.
 
-**Live.** Callback parameters are lent for the call: call them, bind them, pass them on. A function
+**Live.** Callback parameters are lent for the call (not retained past it): call `f(...)`
+repeatedly (`Fn`/`FnMut`), or pass `f` by value once. Passing a closure binding by value moves that
+binding; for recursive helpers that both call and forward the same callback, take `&mut FnMut(..)`
+or `&Fn(..)` and pass `&mut visit` / `&visit`. A function
 that returns or stores a generic callback keeps `F: Fn(..)` directly (borrow checking tracks capture
 loans through the return type). Storing or returning an erased closure boxes it explicitly
 (`Box<Fn<Owned>(..)>` / `Box<Fn<s>(..)>`, built with `Box::new(...)`). Invocation effects use prefix `$`; remaining callable properties are written

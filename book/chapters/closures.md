@@ -191,9 +191,14 @@ boxed. A field, a result, a static or an element of type `Fn(..)` is refused (th
 diagnostic, E6220); write `Box<Fn(..)>` and construct it explicitly with `Box::new(...)` so every
 heap allocation is visible.
 
-A callback parameter (`f: Fn(..)`, or `f: F` with a callable bound) is lent for the call. The
-function may call it, bind it to a local (`mut call := f;`) and pass it on to another callable
-parameter. A function that keeps an erased closure past the call — returning it, storing it in a
+A callback parameter (`f: Fn(..)`, or `f: F` with a callable bound) is lent for the call — the
+callee does not retain an erased closure past the call. The function may call `f(...)` as many times
+as its kind allows (`Fn` or `FnMut`), bind it to a local (`mut call := f;`), or pass it by value
+once to another callable parameter. Passing a closure binding *by value* (`child.walk(visit)`)
+moves that local binding (even when the callee does not store it), so it cannot be called or
+forwarded again afterwards; to call and forward the same callback repeatedly (for example in a
+recursive traversal), take a reference (`visit: &mut FnMut(..)` or `visit: &Fn(..)`) and pass
+`&mut visit` or `&visit`. A function that keeps an erased closure past the call — returning it, storing it in a
 field or a collection, or passing it to a parameter that stores it — boxes it explicitly with
 `Box<Fn<Owned>(..)>` (or `Box<Fn<s>(..)>` when borrowing storage of lifetime `s`); generic
 parameters keep closures by value with no heap allocation:

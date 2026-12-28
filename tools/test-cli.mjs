@@ -1096,7 +1096,8 @@ fn main() { bad_root(); }
     const rep = cli(['check', '--no-cache', '--report', 'effects', prog]);
     assert.equal(rep.status, 0, `Gate 5: --report effects on single file must succeed\n${rep.stdout}${rep.stderr}`);
     assert.ok(!rep.stdout.includes('no declared effects on the selected functions'), rep.stdout);
-    assert.match(rep.stdout, /helper: computed alloc 0 .* promises no_alloc/, rep.stdout);
+    assert.match(rep.stdout, /0 = absent, 1 = may happen/, rep.stdout);
+    assert.match(rep.stdout, /helper: computed alloc 0 panic 1 .* panic-via rt_abort promises no_alloc/, rep.stdout);
   }
   // Building the program from source after the edit also refuses the promise.
   const rebuilt = cli(['build', '--module-root', '.', '-o', 'target/prog', 'main.grl']);

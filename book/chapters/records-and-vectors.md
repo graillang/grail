@@ -76,9 +76,11 @@ that moves - an array of move-only records, a vector - is not taken out of the e
 
 Because the base is held while an index is evaluated, an index that changes what it indexes is a
 borrow conflict, for vectors, slices, arrays, slice bounds, assignment targets and `ops::Index`
-types alike: `v[f(&mut v)]` and `data[0].gets[reset(&mut data)]` are refused. An index that only
-reads its base is fine (`v[v.len() - 1]`). When the old element is what you mean, evaluate the index
-first: `i := f(&mut v); v[i]`.
+types alike: `v[f(&mut v)]` and `data[0].gets[reset(&mut data)]` are refused. An index or slice
+bound that only reads its base is fine for reads and for `&mut` slices/indexes of a binding
+(`v[v.len() - 1]`, `&mut buf[..buf.len()]`). When a bound mutates the base — or reads through a
+field path already borrowed mutably (`&mut s.buf[..s.buf.len()]`) — bind the index or bound first:
+`i := f(&mut v); v[i]` or `n := s.buf.len(); &mut s.buf[..n]`.
 
 `values[i] = value` replaces an element (the old one is dropped) and `values[i] += 1` updates a
 numeric one; both work through field paths such as `grid.cells[i] = 0`. The right-hand side is

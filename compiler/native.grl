@@ -11307,6 +11307,37 @@ fn place_of(c: &mut C, slot: u64) -> u64 {
 fn fail_unusable(c: &mut C, place: u64) {
     name := place_name(&mut c, place);
     state := ownership::status(&c.check, place);
+    mut pty := NO_TYPE;
+    mut ri := c.resources.len();
+    while ri != 0 {
+        ri -= 1;
+        if c.resources[ri].place == place {
+            pty = c.resources[ri].ty;
+            break;
+        }
+    }
+    if (pty == NO_TYPE) && (name.len() != 0) {
+        li := local_named(&mut c, name);
+        if li != 0 {
+            pty = c.locals[li - 1].ty;
+        }
+    }
+    mut closure_kind: u64 = 0;
+    if (pty != NO_TYPE) && (pty != 0) && is_type_id(pty) {
+        mut inner_pty := base_type(&mut c, pty);
+        if ty_kind(&mut c, inner_pty) == 38 {
+            inner_pty = base_type(&mut c, ty_arg(&mut c, inner_pty));
+        }
+        if ty_kind(&mut c, inner_pty) == 20 {
+            if (ty_mode(&mut c, inner_pty) & CLOSURE_ONCE) != 0 {
+                closure_kind = 1;
+            } else if (ty_mode(&mut c, inner_pty) & CLOSURE_FNMUT) != 0 {
+                closure_kind = 2;
+            } else {
+                closure_kind = 3;
+            }
+        }
+    }
     mut msg := copy_bytes("use of moved, borrowed or partially initialized value");
     if name.len() != 0 {
         push_bytes(&mut msg, ": `");
@@ -11328,10 +11359,33 @@ fn fail_unusable(c: &mut C, place: u64) {
                 push_bytes(&mut mtxt, "` was moved here");
                 diag_label(&mut c, mat, mtxt);
             }
-            mut help := copy_bytes("move it on every path or on none, or copy it (`");
-            push_bytes(&mut help, name);
-            push_bytes(&mut help, ".clone()`)");
-            diag_help(&mut c, help);
+            if closure_kind == 1 {
+                mut help := copy_bytes("an `FnOnce` callback is consumed by one call or move; to call and forward it more than once, take `&mut FnMut(...)` (or `&Fn(...)`) and pass `&mut ");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` (or `&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`)");
+                diag_help(&mut c, help);
+            } else if closure_kind == 2 {
+                mut help := copy_bytes("passing `");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` by value moves it; to call and forward the same callback more than once, take `&mut FnMut(...)` in the helper and pass `&mut ");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`");
+                diag_help(&mut c, help);
+            } else if closure_kind == 3 {
+                mut help := copy_bytes("passing `");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` by value moves it; to call and forward the same callback more than once, take `&Fn(...)` in the helper and pass `&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`");
+                diag_help(&mut c, help);
+            } else {
+                mut help := copy_bytes("move it on every path or on none, or copy it (`");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, ".clone()`)");
+                diag_help(&mut c, help);
+            }
         } else if state == 1 {
             _ := label_local_decl(&mut c, name, "is declared here without an initial value");
             push_bytes(&mut msg, "` holds no value yet");
@@ -11370,25 +11424,50 @@ fn fail_unusable(c: &mut C, place: u64) {
                     }
                 }
             }
-            mut help := copy_bytes("copy it (`");
-            push_bytes(&mut help, name);
-            push_bytes(&mut help, ".clone()`), borrow it (`&");
-            push_bytes(&mut help, name);
-            push_bytes(&mut help, "`), or keep the value the move produced");
-            diag_help(&mut c, help);
+            if closure_kind == 1 {
+                mut help := copy_bytes("an `FnOnce` callback is consumed by one call or move; to call and forward it more than once, take `&mut FnMut(...)` (or `&Fn(...)`) and pass `&mut ");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` (or `&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`)");
+                diag_help(&mut c, help);
+            } else if closure_kind == 2 {
+                mut help := copy_bytes("passing `");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` by value moves it; to call and forward the same callback more than once, take `&mut FnMut(...)` in the helper and pass `&mut ");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`");
+                diag_help(&mut c, help);
+            } else if closure_kind == 3 {
+                mut help := copy_bytes("passing `");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` by value moves it; to call and forward the same callback more than once, take `&Fn(...)` in the helper and pass `&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`");
+                diag_help(&mut c, help);
+            } else {
+                mut help := copy_bytes("copy it (`");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, ".clone()`), borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`), or keep the value the move produced");
+                diag_help(&mut c, help);
+            }
         }
     }
     fail(&mut c, msg);
 }
-// E0006 for a read of storage that holds a value but is lent exclusively (a live `&mut` or a closure
+// E0008 for a read of storage that holds a value but is lent exclusively (a live `&mut` or a closure
 // that writes it): which binding, and which borrow is in the way.
 fn fail_borrowed_read(c: &mut C, place: u64) {
     name := place_name(&mut c, place);
-    mut msg := copy_bytes("use of moved, borrowed or partially initialized value");
+    mut msg := copy_bytes("borrow conflicts with read");
     if name.len() != 0 {
         push_bytes(&mut msg, ": `");
         push_bytes(&mut msg, name);
         push_bytes(&mut msg, "` is borrowed exclusively, so it cannot be read here");
+    } else {
+        push_bytes(&mut msg, ": value is borrowed exclusively");
     }
     borrow_context(&mut c, place, "read");
     fail(&mut c, msg);
@@ -57768,7 +57847,7 @@ fn fx_published_line(c: &mut C, f: u64, label: &[u8], s: &FxSummary) -> []u8 {
     }
     push_bytes(&mut line, " alloc ");
     decimal(&mut line, s.alloc);
-    push_bytes(&mut line, " fail ");
+    push_bytes(&mut line, " panic ");
     decimal(&mut line, s.panic);
     push_bytes(&mut line, " entry ");
     decimal(&mut line, s.entry);
@@ -57787,7 +57866,7 @@ fn fx_published_line(c: &mut C, f: u64, label: &[u8], s: &FxSummary) -> []u8 {
         push_bytes(&mut line, fx_report_witness(&mut c, s.alloc_via));
     }
     if s.panic_via.len() != 0 {
-        push_bytes(&mut line, " fail-via ");
+        push_bytes(&mut line, " panic-via ");
         push_bytes(&mut line, fx_report_witness(&mut c, s.panic_via));
     }
     if s.block_via.len() != 0 {
@@ -58813,7 +58892,7 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
                 push_bytes(&mut head, if c.package_root.len() == 0 { "non-std modules" } else { "root package declarations" });
                 push_bytes(&mut head, " (computed effects, format ");
                 decimal(&mut head, IFACE_VERSION);
-                push_bytes(&mut head, ")\n");
+                push_bytes(&mut head, "; 0 = absent, 1 = may happen)\n");
             }
             push_bytes(&mut text, head);
         }
@@ -59725,6 +59804,44 @@ fn fx_report(c: &mut C) {
     if c.fx_any == 0 {
         return;
     }
+    for e in c.fx_edge_kind.len() {
+        if (c.fx_edge_kind[e] & FX_PRED_CALLEE) == 0 {
+            continue;
+        }
+        to := c.fx_edge_to[e];
+        mut reason := []u8();
+        if to == 0 {
+            reason = copy_bytes(" has unverified effects");
+        } else if c.fx_body[to - 1] != 0 {
+            if c.fx_alloc[to - 1] != 0 {
+                reason = copy_bytes(" allocates on the heap");
+            } else if c.fx_panic[to - 1] != 0 {
+                reason = copy_bytes(" may trap or panic");
+            } else if (c.fx_block[to - 1] != 0) || (c.fx_suspend[to - 1] != 0) || (c.fx_host[to - 1] != 0) || (c.fx_det[to - 1] != 0) {
+                reason = copy_bytes(" is not side-effect-free and deterministic");
+            }
+        } else {
+            if fx_callee_alloc(&c, to) != 0 {
+                reason = copy_bytes(" allocates on the heap");
+            } else if fx_callee_panic(&c, to) != 0 {
+                reason = copy_bytes(" may trap or panic");
+            } else if (fx_callee_block(&c, to) != 0) || (fx_callee_host(&c, to) != 0) || (c.fx_det[to - 1] != 0) {
+                reason = copy_bytes(" is not side-effect-free and deterministic");
+            }
+        }
+        if reason.len() != 0 {
+            mut msg := copy_bytes("a refinement predicate cannot call a function: ");
+            if (to != 0) && (c.fx_fn_name[to - 1].len() != 0) {
+                push_bytes(&mut msg, c.fx_fn_name[to - 1]);
+            } else if c.fx_edge_why[e].len() != 0 {
+                push_bytes(&mut msg, c.fx_edge_why[e]);
+            } else {
+                push_bytes(&mut msg, c.fx_edge_name[e]);
+            }
+            push_bytes(&mut msg, reason);
+            fx_fail(&mut c, c.fx_edge_file[e], c.fx_edge_pos[e], msg);
+        }
+    }
     for root in c.fx_syms.len() {
         if (c.fx_body[root] != 0) && (c.fx_attr_det[root] != 0) && (c.fx_det[root] != 0) {
             fx_det_report(&mut c, root);
@@ -60090,44 +60207,6 @@ fn fx_report(c: &mut C) {
             at_pos = c.fx_edge_pos[he];
         }
         fx_fail_in(&mut c, k, at_file, at_pos, msg);
-    }
-    for e in c.fx_edge_kind.len() {
-        if (c.fx_edge_kind[e] & FX_PRED_CALLEE) == 0 {
-            continue;
-        }
-        to := c.fx_edge_to[e];
-        mut reason := []u8();
-        if to == 0 {
-            reason = copy_bytes(" has unverified effects");
-        } else if c.fx_body[to - 1] != 0 {
-            if c.fx_alloc[to - 1] != 0 {
-                reason = copy_bytes(" allocates on the heap");
-            } else if c.fx_panic[to - 1] != 0 {
-                reason = copy_bytes(" may trap or panic");
-            } else if (c.fx_block[to - 1] != 0) || (c.fx_suspend[to - 1] != 0) || (c.fx_host[to - 1] != 0) || (c.fx_det[to - 1] != 0) {
-                reason = copy_bytes(" is not side-effect-free and deterministic");
-            }
-        } else {
-            if fx_callee_alloc(&c, to) != 0 {
-                reason = copy_bytes(" allocates on the heap");
-            } else if fx_callee_panic(&c, to) != 0 {
-                reason = copy_bytes(" may trap or panic");
-            } else if (fx_callee_block(&c, to) != 0) || (fx_callee_host(&c, to) != 0) || (c.fx_det[to - 1] != 0) {
-                reason = copy_bytes(" is not side-effect-free and deterministic");
-            }
-        }
-        if reason.len() != 0 {
-            mut msg := copy_bytes("a refinement predicate cannot call a function: ");
-            if (to != 0) && (c.fx_fn_name[to - 1].len() != 0) {
-                push_bytes(&mut msg, c.fx_fn_name[to - 1]);
-            } else if c.fx_edge_why[e].len() != 0 {
-                push_bytes(&mut msg, c.fx_edge_why[e]);
-            } else {
-                push_bytes(&mut msg, c.fx_edge_name[e]);
-            }
-            push_bytes(&mut msg, reason);
-            fx_fail(&mut c, c.fx_edge_file[e], c.fx_edge_pos[e], msg);
-        }
     }
     return;
 }
@@ -75357,9 +75436,10 @@ fn expect_failure(c: &mut C) {
 fn task_fail_message(c: &mut C, id: u64) {
     at := c.pos;
     // Zero-arg `panic()`/`todo()`/`unreachable()` and constant string literals `panic("reason")`
-    // stay in read-only data and trap via `rt_fail(25, ptr, n)` without heap allocation, so
-    // `$no_alloc` functions can trap with clear messages just like `assert(...)` and `.expect("...")`,
-    // while `$no_panic` still rejects them and contained `try_join` still recovers the message.
+    // stay in read-only data and trap via `rt_fail(13, ptr, n)` (FailureKind::Panic = 13) without
+    // heap allocation, so `$no_alloc` functions can trap with clear messages just like `assert(...)`
+    // and `.expect("...")`, while `$no_panic` (including uninstantiated generic templates) still
+    // rejects them and contained `try_join` still recovers both kind 13 and the exact message.
     if eat(&mut c, ")") {
         mut def := copy_bytes("explicit panic");
         if id == 69 {
@@ -75371,7 +75451,10 @@ fn task_fail_message(c: &mut C, id: u64) {
         n := imm(&mut c, def.len());
         site_kind(&mut c, 13);
         site := c.fx_edge_from.len();
-        invoke(&mut c, "rt_fail", three(imm(&mut c, 25), ptr, n));
+        if (c.fx_cur == 0) && (c.fx_template != 0) {
+            fx_record_edge(&mut c, c.fx_template, "rt_fail", 0);
+        }
+        invoke(&mut c, "rt_fail", three(imm(&mut c, 13), ptr, n));
         if (id != 0) && (site < c.fx_edge_from.len()) {
             c.fx_edge_kind[site] = c.fx_edge_kind[site] | FX_PANIC_EXIT;
             if at >= 2 {
@@ -75389,7 +75472,10 @@ fn task_fail_message(c: &mut C, id: u64) {
         n := imm(&mut c, text.len());
         site_kind(&mut c, 13);
         site := c.fx_edge_from.len();
-        invoke(&mut c, "rt_fail", three(imm(&mut c, 25), ptr, n));
+        if (c.fx_cur == 0) && (c.fx_template != 0) {
+            fx_record_edge(&mut c, c.fx_template, "rt_fail", 0);
+        }
+        invoke(&mut c, "rt_fail", three(imm(&mut c, 13), ptr, n));
         if (id != 0) && (site < c.fx_edge_from.len()) {
             c.fx_edge_kind[site] = c.fx_edge_kind[site] | FX_PANIC_EXIT;
             if at >= 2 {
@@ -93688,6 +93774,7 @@ fn reference_borrow(c: &mut C, write: u64, expected: u64) -> Val {
     // `&mut s[i]` through a binding holding a slice or byte view borrows through the view's own
     // capability (as `s[i] = x` does): the binding is read, not written, so it needs no `mut`.
     mut through_view := 0;
+    mut deferred_index_local: u64 = 0;
     if c.raw == 0 {
         here := c.pos;
         name := tok_text(&mut c, here);
@@ -93705,6 +93792,24 @@ fn reference_borrow(c: &mut C, write: u64, expected: u64) -> Val {
                     fail(&mut c, "writing an element needs a mutable slice or view");
                 }
                 through_view = 1;
+            } else if write != 0 {
+                // `&mut buf[..buf.len()]`, `&mut arr[..arr.len()]`, `&mut v[v.len() - 1]`:
+                // verify mutability and check for pre-existing borrows up front, then let
+                // `index_view`'s shared `index_guard` hold the base while bounds/index evaluate
+                // before taking the exclusive loan.
+                mut inner_t := lt;
+                mut ok_mut := true;
+                if lk == 7 {
+                    if ty_mode(&mut c, lt) == 0 {
+                        ok_mut = false;
+                    } else {
+                        inner_t = ty_arg(&mut c, lt);
+                    }
+                }
+                ik := ty_kind(&mut c, inner_t);
+                if ok_mut && ((ik == 3) || (ik == 6) || is_array(&mut c, inner_t)) {
+                    deferred_index_local = l;
+                }
             }
         }
     }
@@ -93733,6 +93838,19 @@ fn reference_borrow(c: &mut C, write: u64, expected: u64) -> Val {
     old_el_sv := types::replace(&mut c.pv_element, if is_mut_slice_view != 0 { 1 } else { c.pv_element });
     if through_view != 0 {
         v = primary(&mut c, NO_TYPE);
+    } else if deferred_index_local != 0 {
+        mark_local_used(&mut c, deferred_index_local - 1);
+        mark_local_mutated(&mut c, deferred_index_local - 1);
+        id := local_id(&mut c, deferred_index_local - 1);
+        lty := local_ty(&mut c, deferred_index_local - 1);
+        commit_flex(&mut c, deferred_index_local - 1);
+        advance(&mut c);
+        require_mutable_binding(&mut c, id, 1);
+        quiet := types::replace(&mut c.quiet, 1);
+        probe := place_slot(&mut c, id, lty, 1);
+        c.quiet = quiet;
+        release_temporary(&mut c, probe.t);
+        v = val(id, lty);
     } else {
         v = place(&mut c, write, 1);
     }
@@ -98941,8 +99059,8 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         return val(result, rty);
     }
     write := (access == 2).u64();
+    bk := ty_kind(&mut c, x.ty);
     if (write != 0) && (c.raw == 0) {
-        bk := ty_kind(&mut c, x.ty);
         if bk == 4 {
             refuse_string_bytes(&mut c);
         }
@@ -98953,11 +99071,7 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             require_mutable_binding(&mut c, x.t, 0);
         }
     }
-    vty := intern_full(&mut c, 5, 0, write, []u64());
-    slot := view_of(&mut c, x.t);
-    own(&mut c, slot, vty);
-    view_bonds(&mut c, slot, x.t, write, false);
-    release_temporary(&mut c, input);
+    guard := index_guard(&mut c, x.t, bk == 5);
     mut start := 0;
     mut full_lo := false;
     mut view_lo := 0;
@@ -98994,7 +99108,6 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             if inclusive {
                 fail(&mut c, "inclusive slice range `..=` needs an upper bound");
             }
-            end = apply(&mut c, "rt_len", one(slot));
             full_hi = true;
         } else {
             bstart := c.pos;
@@ -99009,6 +99122,15 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
             }
         }
         expect(&mut c, "]");
+        index_guard_end(&mut c, guard);
+        vty := intern_full(&mut c, 5, 0, write, []u64());
+        slot := view_of(&mut c, x.t);
+        own(&mut c, slot, vty);
+        view_bonds(&mut c, slot, x.t, write, false);
+        release_temporary(&mut c, input);
+        if full_hi {
+            end = apply(&mut c, "rt_len", one(slot));
+        }
         mut args := two(slot, start);
         args.push(end);
         // `s[a..b]` on text (`&str` or `string`) is a `&str`, and traps when either end splits a
@@ -99033,6 +99155,12 @@ fn index_view_inner(c: &mut C, value: Val, access: u64) -> Val {
         f = "rt_atbu";
     }
     expect(&mut c, "]");
+    index_guard_end(&mut c, guard);
+    vty := intern_full(&mut c, 5, 0, write, []u64());
+    slot := view_of(&mut c, x.t);
+    own(&mut c, slot, vty);
+    view_bonds(&mut c, slot, x.t, write, false);
+    release_temporary(&mut c, input);
     result := apply(&mut c, f.bytes(), two(slot, start));
     release_temporary(&mut c, slot);
     c.byte_end = c.pos;

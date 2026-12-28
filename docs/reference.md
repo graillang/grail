@@ -724,7 +724,11 @@ fn main() {
   `grail fmt` rewrites property lists into canonical order. Duplicates and contradictions are
   refused (`FnMut<Share>`, `thread_affine` with `Send`/`Share`, `Owned` with a lifetime).
 - **Retention and boxing:**
-  - A bare `Fn(..)` parameter is lent for the call. Generic combinators (`F: FnMut(..)`) may store
+  - A bare `Fn(..)` / `FnMut(..)` parameter is lent for the call (the callee cannot retain it past
+    the call). Calling `f(...)` does not consume an `Fn`/`FnMut` binding, but passing `f` *by value*
+    to another function moves that local binding (even if the callee does not store it). To both call
+    and forward the same callback repeatedly (e.g. in recursive traversal), take `&mut FnMut(..)` or
+    `&Fn(..)` and pass `&mut f` or `&f`. Generic combinators (`F: FnMut(..)`) may store
     and return `F` directly (`keep` was removed — borrow checking tracks capture loans through the
     return type).
   - Storing or returning an erased closure in a struct field, result, static, or collection element
@@ -1092,7 +1096,11 @@ published facts therefore cannot silently change when a callee's body changes: c
 function's computed effect changes the interface surface and invalidates dependents. `grail check
 --report effects[:FUNCTION]` prints these published summaries (and `--json` emits them as records);
 `grail iface dump` shows each declaration's `effects` (declared claims) and `computed` (facts)
-rows.
+rows. Each `--report effects` summary line reports per-function hazard bits (`0` = absent, `1` = may
+happen — a static reachability fact on a successful exit-0 check, not a failed build or test):
+`alloc`, `panic` (may reach a trap/abort/assert/panic path), `entry` (checked refined-parameter
+entry), `block`, `suspend`, `host`, `execution`, and `nondeterministic`, followed by optional witness
+chains (`alloc-via`, `panic-via`, `block-via`) and any declared `promises`.
 
 **Primitive effects.** The solver tracks five checked primitive hazards plus the determinism
 hazards:
