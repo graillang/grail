@@ -976,7 +976,8 @@ fn find_from(text: &[u8], start: u64, needle: &[u8]) -> u64 {
     if (m == 0) || (start > n) || (m > n.wrap_sub(start)) {
         return n;
     }
-    first := needle[0];
+    ndata0 := needle.data_addr();
+    first := unsafe { from_exposed<u8>(ndata0).read() };
     if m == 1 {
         return match text.find_byte(start, first) {
             Some(v) => v,
@@ -984,9 +985,9 @@ fn find_from(text: &[u8], start: u64, needle: &[u8]) -> u64 {
         };
     }
     off := m.wrap_sub(1);
-    last := needle[off];
+    last := unsafe { from_exposed<u8>(ndata0.wrap_add(off)).read() };
     mid_off := m >> 1;
-    mid := needle[mid_off];
+    mid := unsafe { from_exposed<u8>(ndata0.wrap_add(mid_off)).read() };
     limit := n.wrap_sub(off);
     if (m >= 4) && (m <= 8) {
         tail := m.wrap_sub(4);
@@ -1089,6 +1090,11 @@ fn text_slice<a>(view: &a [u8]) -> &a str {
     unsafe {
         view.to_str_unchecked()
     }
+}
+
+// Non-trapping byte subslice for internal helpers whose bounds are already established.
+fn byte_sub<a>(view: &a [u8], lo: u64, hi: u64) -> &a [u8] {
+    view.get(lo..hi) ?? view[..]
 }
 
 // [0..9]: 10^k for k=0..8; [9..18]: 8-byte LE tail masks for k=0..8; [18..23]: 4-byte LE tail masks for k=0..4.
@@ -1203,6 +1209,13 @@ fn parse_u64_slow(data: u64, n: u64) -> u64? {
     }
 }
 
+fn dec_swar(idx: u64) -> u64 {
+    if idx < 23 {
+        return DEC_SWAR_TBL[idx];
+    }
+    0
+}
+
 fn parse_u64_raw(data: u64, n: u64) -> u64? {
     unsafe {
         if n < 4 {
@@ -1228,24 +1241,24 @@ fn parse_u64_raw(data: u64, n: u64) -> u64? {
             tail := n.wrap_sub(4);
             d0 := from_exposed<u32>(data).read_unaligned() ^ 0x3030_3030u32;
             d1 := from_exposed<u32>(data.wrap_add(tail)).read_unaligned() ^ 0x3030_3030u32;
-            m1 := d1 & DEC_SWAR_TBL[tail.wrap_add(18)].wrap_u32();
+            m1 := d1 & dec_swar(tail.wrap_add(18)).wrap_u32();
             w := d0.u64() | (m1.u64() << 32);
             if swar8_non_dec(w) != 0 {
                 return None;
             }
             t1 := w.wrap_mul(2561) >> 8;
             t2 := (t1 & 0x00FF_00FF_00FF_00FF).wrap_mul(6553601) >> 16;
-            return Some((t2 & 0xFFFF).wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(t2 >> 32));
+            return Some((t2 & 0xFFFF).wrap_mul(dec_swar(tail)).wrap_add(t2 >> 32));
         }
         if n <= 16 {
             tail := n.wrap_sub(8);
             d0 := from_exposed<u64>(data).read_unaligned() ^ 0x3030_3030_3030_3030;
             d1 := from_exposed<u64>(data.wrap_add(tail)).read_unaligned() ^ 0x3030_3030_3030_3030;
-            m1 := d1 & DEC_SWAR_TBL[tail.wrap_add(9)];
+            m1 := d1 & dec_swar(tail.wrap_add(9));
             if (swar8_non_dec(d0) | swar8_non_dec(m1)) != 0 {
                 return None;
             }
-            return Some(swar8_dec(d0).wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar8_dec(m1)));
+            return Some(swar8_dec(d0).wrap_mul(dec_swar(tail)).wrap_add(swar8_dec(m1)));
         }
         if n <= 19 {
             tail := n.wrap_sub(16);
@@ -1254,12 +1267,12 @@ fn parse_u64_raw(data: u64, n: u64) -> u64? {
             m2 := (
                 from_exposed<u32>(data.wrap_add(n.wrap_sub(4))).read_unaligned() ^ 0x3030_3030u32
             )
-                & DEC_SWAR_TBL[tail.wrap_add(18)].wrap_u32();
+                & dec_swar(tail.wrap_add(18)).wrap_u32();
             if (swar8_non_dec(d0) | swar8_non_dec(d1) | swar8_non_dec(m2.u64())) != 0 {
                 return None;
             }
             hi16 := swar8_dec(d0).wrap_mul(100000000).wrap_add(swar8_dec(d1));
-            return Some(hi16.wrap_mul(DEC_SWAR_TBL[tail]).wrap_add(swar4_dec(m2)));
+            return Some(hi16.wrap_mul(dec_swar(tail)).wrap_add(swar4_dec(m2)));
         }
         parse_u64_slow(data, n)
     }
@@ -1923,18 +1936,18 @@ impl [u8] {
         n := self.len();
         cap := if n >= 256 { n >> 5 } else { 4u64 };
         mut out := []&a [u8]::with_capacity(cap);
+        data := self.data_addr();
         mut start: u64 = 0;
         if n < 8 {
             for i in n {
-                if self[i] == sep {
-                    out.push(self[start..i]);
+                if unsafe { from_exposed<u8>(data.wrap_add(i)).read() } == sep {
+                    out.push(byte_sub(self, start, i));
                     start = i.wrap_add(1);
                 }
             }
-            out.push(self[start..n]);
+            out.push(byte_sub(self, start, n));
             return out;
         }
-        data := self.data_addr();
         mut i: u64 = 0;
         ones: u64 = 0x0101_0101_0101_0101;
         pattern := sep.u64().wrap_mul(ones);
@@ -1944,52 +1957,54 @@ impl [u8] {
             while found != 0 {
                 tz := found.trailing_zeros().u64();
                 at := i.wrap_add(tz >> 3);
-                out.push(self[start..at]);
+                out.push(byte_sub(self, start, at));
                 start = at.wrap_add(1);
                 found = found & found.wrap_sub(1);
             }
             i = i.wrap_add(8);
         }
         while i < n {
-            if self[i] == sep {
-                out.push(self[start..i]);
+            if unsafe { from_exposed<u8>(data.wrap_add(i)).read() } == sep {
+                out.push(byte_sub(self, start, i));
                 start = i.wrap_add(1);
             }
             i = i.wrap_add(1);
         }
-        out.push(self[start..n]);
+        out.push(byte_sub(self, start, n));
         out
     }
     // Split on the first occurrence of `sep`, returning the slices before and after it, or None
     // when `sep` does not appear.
     pub fn split_once(&self, sep: &[u8]) -> (&[u8], &[u8])? {
         at := self.find(sep)?;
-        Some((self[0..at], self[at + sep.len()..self.len()]))
+        left := self.get(0..at)?;
+        right := self.get(at.wrap_add(sep.len())..self.len())?;
+        Some((left, right))
     }
     // The pieces between occurrences of the pattern `sep`, in order: n separators give n + 1
     // pieces, empty ones included ("a::b::::c".split("::") gives ["a", "b", "", "c"]).
     pub fn split(&self, sep: &[u8]) -> []&[u8] {
         if sep.len() == 1 {
-            return self.split_byte(sep[0]);
+            return self.split_byte(unsafe { from_exposed<u8>(sep.data_addr()).read() });
         }
         mut out := []&a [u8]();
         n := self.len();
         if sep.len() == 0 {
-            out.push(self[0..0]);
+            out.push(byte_sub(self, 0, 0));
             for i in n {
-                out.push(self[i..i + 1]);
+                out.push(byte_sub(self, i, i.wrap_add(1)));
             }
-            out.push(self[n..n]);
+            out.push(byte_sub(self, n, n));
             return out;
         }
         mut start: u64 = 0;
         loop {
             at := find_from(self, start, sep);
-            out.push(self[start..at]);
+            out.push(byte_sub(self, start, at));
             if at == n {
                 return out;
             }
-            start = at + sep.len();
+            start = at.wrap_add(sep.len());
         }
     }
     // `split` with each piece copied out.
@@ -2006,32 +2021,35 @@ impl [u8] {
         self.trim_start().trim_end()
     }
     pub fn trim_start(&self) -> &[u8] {
+        n := self.len();
+        data := self.data_addr();
         mut start: u64 = 0;
-        while (start < self.len()) && strings::blank(self[start]) {
-            start += 1;
+        while (start < n) && strings::blank(unsafe { from_exposed<u8>(data.wrap_add(start)).read() }) {
+            start = start.wrap_add(1);
         }
-        self[start..self.len()]
+        byte_sub(self, start, n)
     }
     pub fn trim_end(&self) -> &[u8] {
+        data := self.data_addr();
         mut end := self.len();
-        while (end > 0) && strings::blank(self[end - 1]) {
-            end -= 1;
+        while (end > 0) && strings::blank(unsafe { from_exposed<u8>(data.wrap_add(end.wrap_sub(1))).read() }) {
+            end = end.wrap_sub(1);
         }
-        self[0..end]
+        byte_sub(self, 0, end)
     }
     // The bytes after `prefix`, when this slice starts with it.
     pub fn strip_prefix(&self, prefix: &[u8]) -> (&[u8])? {
         if !self.starts_with(prefix) {
             return None;
         }
-        Some(self[prefix.len()..self.len()])
+        self.get(prefix.len()..self.len())
     }
     // The bytes before `suffix`, when this slice ends with it.
     pub fn strip_suffix(&self, suffix: &[u8]) -> (&[u8])? {
         if !self.ends_with(suffix) {
             return None;
         }
-        Some(self[0..self.len() - suffix.len()])
+        self.get(0..self.len().wrap_sub(suffix.len()))
     }
     // The lines, split at '\n' with the carriage return of a CRLF pair dropped. The last line has
     // no trailing newline; text that ends in a newline does not produce a final empty line.
@@ -2042,24 +2060,24 @@ impl [u8] {
         }
         cap := if n >= 256 { n >> 5 } else { 4u64 };
         mut out := []&a [u8]::with_capacity(cap);
+        data := self.data_addr();
         mut start: u64 = 0;
         if n < 8 {
             for i in n {
-                if self[i] == 10 {
+                if unsafe { from_exposed<u8>(data.wrap_add(i)).read() } == 10 {
                     mut end := i;
-                    if (end > start) && (self[end.wrap_sub(1)] == b'\r') {
+                    if (end > start) && (unsafe { from_exposed<u8>(data.wrap_add(end.wrap_sub(1))).read() } == b'\r') {
                         end = end.wrap_sub(1);
                     }
-                    out.push(self[start..end]);
+                    out.push(byte_sub(self, start, end));
                     start = i.wrap_add(1);
                 }
             }
             if start < n {
-                out.push(self[start..n]);
+                out.push(byte_sub(self, start, n));
             }
             return out;
         }
-        data := self.data_addr();
         mut i: u64 = 0;
         pattern: u64 = 0x0a0a_0a0a_0a0a_0a0a;
         while i.wrap_add(8) <= n {
@@ -2069,28 +2087,28 @@ impl [u8] {
                 tz := found.trailing_zeros().u64();
                 at := i.wrap_add(tz >> 3);
                 mut end := at;
-                if (end > start) && (self[end.wrap_sub(1)] == b'\r') {
+                if (end > start) && (unsafe { from_exposed<u8>(data.wrap_add(end.wrap_sub(1))).read() } == b'\r') {
                     end = end.wrap_sub(1);
                 }
-                out.push(self[start..end]);
+                out.push(byte_sub(self, start, end));
                 start = at.wrap_add(1);
                 found = found & found.wrap_sub(1);
             }
             i = i.wrap_add(8);
         }
         while i < n {
-            if self[i] == 10 {
+            if unsafe { from_exposed<u8>(data.wrap_add(i)).read() } == 10 {
                 mut end := i;
-                if (end > start) && (self[end.wrap_sub(1)] == b'\r') {
+                if (end > start) && (unsafe { from_exposed<u8>(data.wrap_add(end.wrap_sub(1))).read() } == b'\r') {
                     end = end.wrap_sub(1);
                 }
-                out.push(self[start..end]);
+                out.push(byte_sub(self, start, end));
                 start = i.wrap_add(1);
             }
             i = i.wrap_add(1);
         }
         if start < n {
-            out.push(self[start..n]);
+            out.push(byte_sub(self, start, n));
         }
         out
     }
@@ -2098,17 +2116,18 @@ impl [u8] {
     pub fn split_whitespace(&self) -> []&[u8] {
         mut out := []&a [u8]();
         n := self.len();
+        data := self.data_addr();
         mut start: u64 = 0;
         for i in n {
-            if strings::blank(self[i]) {
+            if strings::blank(unsafe { from_exposed<u8>(data.wrap_add(i)).read() }) {
                 if i > start {
-                    out.push(self[start..i]);
+                    out.push(byte_sub(self, start, i));
                 }
-                start = i + 1;
+                start = i.wrap_add(1);
             }
         }
         if n > start {
-            out.push(self[start..n]);
+            out.push(byte_sub(self, start, n));
         }
         out
     }
@@ -2132,7 +2151,9 @@ impl str {
         b := self.bytes();
         s := sep.bytes();
         at := b.find(s)?;
-        Some((text_slice(b[0..at]), text_slice(b[at + s.len()..b.len()])))
+        left := b.get(0..at)?;
+        right := b.get(at.wrap_add(s.len())..b.len())?;
+        Some((text_slice(left), text_slice(right)))
     }
     // An empty separator matches every scalar boundary, including both ends. The byte
     // splitter instead matches every byte boundary, including inside multibyte scalars.
@@ -2141,22 +2162,22 @@ impl str {
         n := bytes.len();
         sepb := sep.bytes();
         if sepb.len() == 1 {
-            sb := sepb[0];
+            sb := unsafe { from_exposed<u8>(sepb.data_addr()).read() };
             cap := if n >= 256 { n >> 5 } else { 4u64 };
             mut out := []&a str();
             out.reserve(cap);
+            data := bytes.data_addr();
             mut start: u64 = 0;
             if n < 8 {
                 for i in n {
-                    if bytes[i] == sb {
-                        out.push(text_slice(bytes[start..i]));
+                    if unsafe { from_exposed<u8>(data.wrap_add(i)).read() } == sb {
+                        out.push(text_slice(byte_sub(bytes, start, i)));
                         start = i.wrap_add(1);
                     }
                 }
-                out.push(text_slice(bytes[start..n]));
+                out.push(text_slice(byte_sub(bytes, start, n)));
                 return out;
             }
-            data := bytes.data_addr();
             mut i: u64 = 0;
             ones: u64 = 0x0101_0101_0101_0101;
             pattern := sb.u64().wrap_mul(ones);
@@ -2166,33 +2187,35 @@ impl str {
                 while found != 0 {
                     tz := found.trailing_zeros().u64();
                     at := i.wrap_add(tz >> 3);
-                    out.push(text_slice(bytes[start..at]));
+                    out.push(text_slice(byte_sub(bytes, start, at)));
                     start = at.wrap_add(1);
                     found = found & found.wrap_sub(1);
                 }
                 i = i.wrap_add(8);
             }
             while i < n {
-                if bytes[i] == sb {
-                    out.push(text_slice(bytes[start..i]));
+                if unsafe { from_exposed<u8>(data.wrap_add(i)).read() } == sb {
+                    out.push(text_slice(byte_sub(bytes, start, i)));
                     start = i.wrap_add(1);
                 }
                 i = i.wrap_add(1);
             }
-            out.push(text_slice(bytes[start..n]));
+            out.push(text_slice(byte_sub(bytes, start, n)));
             return out;
         }
         if sepb.len() == 0 {
             mut out := []&a str();
             out.reserve(n.wrap_add(2));
-            out.push(self[..0]);
+            out.push(text_slice(byte_sub(bytes, 0, 0)));
+            data := bytes.data_addr();
             mut at: u64 = 0;
             while at < n {
-                end := at.wrap_add(utf8_width(bytes[at]));
-                out.push(self[at..end]);
+                b0 := unsafe { from_exposed<u8>(data.wrap_add(at)).read() };
+                end := at.wrap_add(utf8_width(b0));
+                out.push(text_slice(byte_sub(bytes, at, end)));
                 at = end;
             }
-            out.push(self[at..]);
+            out.push(text_slice(byte_sub(bytes, at, n)));
             return out;
         }
         // A nonempty multi-byte UTF-8 pattern can only match at scalar boundaries.
@@ -2201,7 +2224,7 @@ impl str {
         mut start: u64 = 0;
         loop {
             at := find_from(bytes, start, sepb);
-            out.push(text_slice(bytes[start..at]));
+            out.push(text_slice(byte_sub(bytes, start, at)));
             if at == n {
                 return out;
             }
@@ -2227,24 +2250,24 @@ impl str {
         cap := if n >= 256 { n >> 5 } else { 4u64 };
         mut out := []&a str();
         out.reserve(cap);
+        data := bytes.data_addr();
         mut start: u64 = 0;
         if n < 8 {
             for i in n {
-                if bytes[i] == 10 {
+                if unsafe { from_exposed<u8>(data.wrap_add(i)).read() } == 10 {
                     mut end := i;
-                    if (end > start) && (bytes[end.wrap_sub(1)] == b'\r') {
+                    if (end > start) && (unsafe { from_exposed<u8>(data.wrap_add(end.wrap_sub(1))).read() } == b'\r') {
                         end = end.wrap_sub(1);
                     }
-                    out.push(text_slice(bytes[start..end]));
+                    out.push(text_slice(byte_sub(bytes, start, end)));
                     start = i.wrap_add(1);
                 }
             }
             if start < n {
-                out.push(text_slice(bytes[start..n]));
+                out.push(text_slice(byte_sub(bytes, start, n)));
             }
             return out;
         }
-        data := bytes.data_addr();
         mut i: u64 = 0;
         pattern: u64 = 0x0a0a_0a0a_0a0a_0a0a;
         while i.wrap_add(8) <= n {
@@ -2254,28 +2277,28 @@ impl str {
                 tz := found.trailing_zeros().u64();
                 at := i.wrap_add(tz >> 3);
                 mut end := at;
-                if (end > start) && (bytes[end.wrap_sub(1)] == b'\r') {
+                if (end > start) && (unsafe { from_exposed<u8>(data.wrap_add(end.wrap_sub(1))).read() } == b'\r') {
                     end = end.wrap_sub(1);
                 }
-                out.push(text_slice(bytes[start..end]));
+                out.push(text_slice(byte_sub(bytes, start, end)));
                 start = at.wrap_add(1);
                 found = found & found.wrap_sub(1);
             }
             i = i.wrap_add(8);
         }
         while i < n {
-            if bytes[i] == 10 {
+            if unsafe { from_exposed<u8>(data.wrap_add(i)).read() } == 10 {
                 mut end := i;
-                if (end > start) && (bytes[end.wrap_sub(1)] == b'\r') {
+                if (end > start) && (unsafe { from_exposed<u8>(data.wrap_add(end.wrap_sub(1))).read() } == b'\r') {
                     end = end.wrap_sub(1);
                 }
-                out.push(text_slice(bytes[start..end]));
+                out.push(text_slice(byte_sub(bytes, start, end)));
                 start = i.wrap_add(1);
             }
             i = i.wrap_add(1);
         }
         if start < n {
-            out.push(text_slice(bytes[start..n]));
+            out.push(text_slice(byte_sub(bytes, start, n)));
         }
         out
     }
@@ -2283,20 +2306,21 @@ impl str {
     pub fn split_whitespace(&self) -> []&str {
         bytes := self.bytes();
         n := bytes.len();
+        data := bytes.data_addr();
         mut out := []&a str();
         out.reserve(4);
         mut start: u64 = 0;
         for i in n {
-            b := bytes[i];
+            b := unsafe { from_exposed<u8>(data.wrap_add(i)).read() };
             if (b <= 32) && ((b == 32) || (b == 9) || (b == 10) || (b == 13)) {
                 if i > start {
-                    out.push(text_slice(bytes[start..i]));
+                    out.push(text_slice(byte_sub(bytes, start, i)));
                 }
                 start = i.wrap_add(1);
             }
         }
         if n > start {
-            out.push(text_slice(bytes[start..n]));
+            out.push(text_slice(byte_sub(bytes, start, n)));
         }
         out
     }
@@ -2317,7 +2341,7 @@ impl str {
         if !b.starts_with(p) {
             return None;
         }
-        rest := b[p.len()..b.len()];
+        rest := b.get(p.len()..b.len())?;
         Some(text_slice(rest))
     }
     // The text before `suffix`, when it ends with it.
@@ -2327,7 +2351,7 @@ impl str {
         if !b.ends_with(p) {
             return None;
         }
-        rest := b[0..b.len() - p.len()];
+        rest := b.get(0..b.len().wrap_sub(p.len()))?;
         Some(text_slice(rest))
     }
     // ASCII-only case mapping: every byte outside the ASCII letter range, including every byte of

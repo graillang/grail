@@ -211,7 +211,9 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   - `string` is an owned heap-allocated UTF-8 buffer (`s += t` appends).
   - Text has byte length (`s.len()`) and no integer subscript (`s[i]` is rejected). Use
     `s.bytes()[i]`, `s.chars()`, or `s.char_indices()`. Slicing `s[a..b]` traps unless both ends
-    fall on UTF-8 character boundaries; `s.get(a..b)` returns `(&str)?`.
+    fall on UTF-8 character boundaries; `s.get(a..b)` returns `(&str)?`. On byte sequences
+    (`&[u8]`, `&mut [u8]`, `[]u8`), `b.get(a..b)` returns `(&[u8])?` and `b.get_mut(a..b)` returns
+    `(&mut [u8])?` without trapping (`b.get(i)` / `b.get_mut(i)` remain single-byte accessors).
     Generic slice methods do not apply to text. For example, `s.bytes().get(i)`
     borrows one byte, not a character. Explicit `impl [u8]` APIs still accept text.
   - Common `&str` and `&[u8]` methods resolve automatically without `use strings;`:

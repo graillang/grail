@@ -27,7 +27,9 @@ Text has no integer subscript, because a position could mean a byte, a character
 read a byte with `s.bytes()[i]` or walk characters with `s.chars()`. A range of byte offsets,
 `s[a..b]`, is a `&str`, and stops the program if either end falls inside a character;
 `s.get(a..b)` is the same slice as an option, `None` where `s[a..b]` would stop. The bytes of a
-range are `s.bytes()[a..b]`.
+range are `s.bytes()[a..b]`, and byte sequences offer the same non-trapping range accessors
+`b.get(a..b) -> (&[u8])?` and `b.get_mut(a..b) -> (&mut [u8])?` (distinct from single-byte
+`b.get(i)` / `b.get_mut(i)`).
 `greeting.append(text)`, or `greeting += text`, appends validated text; arbitrary byte sequences and text are deliberately
 different concepts. On a byte vector, `data.append(&buf[..n])` (or `data.append(other)`) appends a
 byte slice of any length (and on a vector of records it appends another slice); `push` adds one

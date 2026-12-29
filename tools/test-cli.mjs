@@ -3426,8 +3426,68 @@ fn main() { f(); }
   assert.notEqual(rt48bad.status, 0, 'T48 value-expr assert must be rejected');
   assert.ok((rt48bad.stdout + rt48bad.stderr).includes('`assert` is a statement'), `T48 value-expr diagnostic:\n${rt48bad.stdout}${rt48bad.stderr}`);
 
+  // Trial 49 regressions: P1 accurate E0006 clone help + L1 zero-W0003 byte/string helpers under --trap-policy=contain
+  const t49p1 = join(t44dir, 't49_p1.grl');
+  writeFileSync(t49p1, [
+    '$derive(Eq)',
+    'struct Packet { id: u32, payload: []u8 }',
+    'fn take(p: Packet) -> u32 { p.id }',
+    'fn main() {',
+    '    yes := Packet { id: 1u32, payload: []u8[1] };',
+    '    _ := take(yes);',
+    '    println(f"{yes.id}");',
+    '}',
+    '',
+  ].join('\n'));
+  const rt49p1 = spawnSync(grail, ['check', '--no-cache', t49p1], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rt49p1.status, 0, 'T49 P1 moved non-Clone Packet must fail');
+  const t49p1out = rt49p1.stdout + rt49p1.stderr;
+  assert.ok(t49p1out.includes('add `$derive(Clone)` to `Packet`'), `T49 P1 should suggest derive(Clone):\n${t49p1out}`);
+  assert.ok(!t49p1out.includes('yes.clone()'), `T49 P1 must not suggest yes.clone() for non-Clone Packet:\n${t49p1out}`);
+
+  const t49l1 = join(t44dir, 't49_l1.grl');
+  writeFileSync(t49l1, [
+    '$linear struct Tok { x: u64 }',
+    'fn drop_tok(t: Tok) { Tok { x } := t; _ := x; }',
+    'fn worker(t: Tok, head: &[u8]) {',
+    '    mut buf := []u8[1, 2, 3, 4];',
+    '    _ := head.split_once(b"\r\n");',
+    '    for field in head.lines() { _ := field.split_once(b":"); }',
+    '    _ := head.split(b":");',
+    '    _ := head.split_byte(b\':\');',
+    '    _ := head.split_whitespace();',
+    '    _ := head.trim();',
+    '    _ := head.strip_prefix(b"GET ");',
+    '    _ := head.strip_suffix(b" HTTP/1.1");',
+    '    _ := head.find(b"\r\n");',
+    '    _ := head.find_byte(0, b\'\n\');',
+    '    _ := head.starts_with(b"GET");',
+    '    _ := head.ends_with(b"1.1");',
+    '    _ := head.to_lower();',
+    '    _ := head.to_upper();',
+    '    _ := b"12345".parse_u64();',
+    '    _ := b"-42".parse_i64();',
+    '    _ := "a:b".split_once(":");',
+    '    _ := "a\nb".lines();',
+    '    _ := " a ".trim();',
+    '    _ := "ab".strip_prefix("a");',
+    '    _ := "ab".strip_suffix("b");',
+    '    _ := head.get(0..2);',
+    '    _ := buf.get_mut(1..3);',
+    '    drop_tok(t);',
+    '}',
+    'fn main() {',
+    '    task_scope(|s| {',
+    '        s.spawn(|| worker(Tok { x: 1 }, b"GET / HTTP/1.1\r\nHost: x\r\n"));',
+    '    });',
+    '}',
+    '',
+  ].join('\n'));
+  const rt49l1 = spawnSync(grail, ['check', '--no-cache', '--trap-policy=contain', '--deny-warnings', t49l1], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt49l1.status, 0, `T49 L1 contain --deny-warnings must pass with 0 W0003 warnings:\n${rt49l1.stdout}${rt49l1.stderr}`);
+
   rmSync(t44dir, { recursive: true, force: true });
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 26;
+  checks += 30;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

@@ -12777,25 +12777,188 @@ fn place_of(c: &mut C, slot: u64) -> u64 {
 }
 // E0006: a read of storage that holds no value. "use of moved, borrowed or partially initialized
 // value" named no value and no state; the clause after the colon says which binding and which of the
+// Look up the static type of the binding `name` (or ownership `place` for field/deref places).
+fn place_type(c: &mut C, place: u64, name: &[u8]) -> u64 {
+    if name.len() != 0 {
+        li := local_named(&mut c, name);
+        if li != 0 {
+            return c.locals[li - 1].ty;
+        }
+    }
+    if place != 0 {
+        mut ri := c.resources.len();
+        while ri != 0 {
+            ri -= 1;
+            if c.resources[ri].place == place {
+                return c.resources[ri].ty;
+            }
+        }
+    }
+    return NO_TYPE;
+}
+// Whether `x.clone()` is valid for a value of type `ty` (used so move diagnostics never
+// recommend `.clone()` on a type that has no `clone` method or `Clone` implementation).
+// Note: type ID 0 is `u64`, so only `NO_TYPE` / `!is_type_id(ty)` means absent.
+fn type_supports_clone(c: &mut C, ty: u64, depth: u64) -> bool {
+    if (depth > 16) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return false;
+    }
+    t := base_type(&mut c, ty);
+    if !is_type_id(t) || holds_linear(&mut c, t) {
+        return false;
+    }
+    k := ty_kind(&mut c, t);
+    if types::is_scalar_copy(k) || (k == 3) || (k == 4) {
+        return true;
+    }
+    if (k == 6) || (k == 38) {
+        return type_supports_clone(&mut c, ty_arg(&mut c, t), depth + 1);
+    }
+    if k == 32 {
+        return !array_moves(&mut c, t);
+    }
+    if k == 9 {
+        if tparam_is_copy(&mut c, t) {
+            return true;
+        }
+        clone_ic := find_interface(&c, "clone", "Clone");
+        if clone_ic != 0 {
+            proofs := type_args(&mut c, t);
+            for i in proofs.len() {
+                if ty_kind(&mut c, proofs[i]) == 15 {
+                    pid := ty_arg(&mut c, proofs[i]);
+                    if pid == clone_ic {
+                        return true;
+                    }
+                    sups := all_supers(&mut c, pid);
+                    for si in sups.len() {
+                        if sups[si] == clone_ic {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    if k == 39 {
+        dd := distinct_decl(&c, t);
+        if (dd != 0) && (dd < c.decls.len()) && (c.decls[dd].is_copy != 0) && (c.decls[dd].drop == 0) {
+            return true;
+        }
+        if (dd != 0) && (dd < c.decls.len()) {
+            dm := find_func(&mut c, private_module(".inherent_", dd), "clone");
+            if (dm != 0) && (c.funcs[dm - 1].count == 1) {
+                return true;
+            }
+        }
+        inh := inherent_method_for(&mut c, t, "clone");
+        if (inh != 0) && (c.funcs[inh - 1].count == 1) {
+            return true;
+        }
+        clone_ic := find_interface(&c, "clone", "Clone");
+        return (clone_ic != 0) && (find_implementation(&mut c, clone_ic, t) != 0);
+    }
+    if k == 8 {
+        d := ty_arg(&mut c, t);
+        if (d == 0) || (d >= c.decls.len()) {
+            return false;
+        }
+        if is_option_storage(&mut c, t) || is_result_union(&mut c, t)
+            || (same(c.decls[d].module, ".tuple") && (c.decls[d].count <= 6)) {
+            cnt := c.decls[d].count;
+            is_en := c.decls[d].is_enum;
+            for i in cnt {
+                ft := field_type(&mut c, t, i);
+                if (is_en != 0) && (ft == 1) {
+                    continue;
+                }
+                if !type_supports_clone(&mut c, ft, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (c.decls[d].drop == 0) && ((c.decls[d].is_copy != 0) || (c.decls[d].repr != NO_TYPE)) {
+            return true;
+        }
+        dm := find_func(&mut c, private_module(".inherent_", d), "clone");
+        if (dm != 0) && (c.funcs[dm - 1].count == 1) {
+            return true;
+        }
+        inh := inherent_method_for(&mut c, t, "clone");
+        if (inh != 0) && (c.funcs[inh - 1].count == 1) {
+            return true;
+        }
+        clone_ic := find_interface(&c, "clone", "Clone");
+        return (clone_ic != 0) && (find_implementation(&mut c, clone_ic, t) != 0);
+    }
+    return false;
+}
+// Whether adding `$derive(Clone)` to a local struct/enum `ty` will compile cleanly.
+fn can_derive_clone(c: &mut C, ty: u64) -> bool {
+    if (ty == NO_TYPE) || !is_type_id(ty) {
+        return false;
+    }
+    t := base_type(&mut c, ty);
+    if !is_type_id(t) || (ty_kind(&mut c, t) != 8) || holds_linear(&mut c, t) {
+        return false;
+    }
+    d := ty_arg(&mut c, t);
+    if (d == 0) || (d >= c.decls.len()) {
+        return false;
+    }
+    if !same(c.decls[d].module, c.module) {
+        return false;
+    }
+    if (c.decls[d].opaque != 0) || (c.decls[d].c_layout != 0) || (c.decls[d].drop != 0)
+        || (c.decls[d].is_linear != 0) || (c.decls[d].is_distinct != 0)
+        || (c.decls[d].regions != 0) || (c.decls[d].types != 0) {
+        return false;
+    }
+    if contains_borrow(&mut c, t, 0) {
+        return false;
+    }
+    is_enum := c.decls[d].is_enum;
+    count := c.decls[d].count;
+    for i in count {
+        fty := field_type(&mut c, t, i);
+        if (is_enum != 0) && (fty == 1) {
+            continue;
+        }
+        vkind := c.fields[c.decls[d].first + i].variant_kind;
+        if (is_enum != 0) && (vkind == 1) {
+            sub := type_args(&mut c, fty);
+            for si in sub.len() {
+                if !type_supports_clone(&mut c, sub[si], 1) {
+                    return false;
+                }
+            }
+        } else if (is_enum != 0) && (vkind == 2) {
+            syn_d := ty_arg(&mut c, fty);
+            for si in c.decls[syn_d].count {
+                if !type_supports_clone(&mut c, c.fields[c.decls[syn_d].first + si].ty, 1) {
+                    return false;
+                }
+            }
+        } else {
+            if !type_supports_clone(&mut c, fty, 1) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+fn derive_clone_type_name(c: &mut C, ty: u64) -> []u8 {
+    t := base_type(&mut c, ty);
+    d := ty_arg(&mut c, t);
+    return c.decls[d].name.clone();
+}
 // three it is, and the help line says what to do about it.
 fn fail_unusable(c: &mut C, place: u64) {
     name := place_name(&mut c, place);
     state := ownership::status(&c.check, place);
-    mut pty := NO_TYPE;
-    mut ri := c.resources.len();
-    while ri != 0 {
-        ri -= 1;
-        if c.resources[ri].place == place {
-            pty = c.resources[ri].ty;
-            break;
-        }
-    }
-    if (pty == NO_TYPE) && (name.len() != 0) {
-        li := local_named(&mut c, name);
-        if li != 0 {
-            pty = c.locals[li - 1].ty;
-        }
-    }
+    pty := place_type(&mut c, place, name);
     mut closure_kind: u64 = 0;
     mut pty_is_ref := false;
     mut pty_is_mut_ref := false;
@@ -12881,10 +13044,23 @@ fn fail_unusable(c: &mut C, place: u64) {
                 push_bytes(&mut help, name);
                 push_bytes(&mut help, "`) or consume it on every path or on none");
                 diag_help(&mut c, help);
-            } else {
+            } else if type_supports_clone(&mut c, pty, 0) {
                 mut help := copy_bytes("move it on every path or on none, or copy it (`");
                 push_bytes(&mut help, name);
                 push_bytes(&mut help, ".clone()`)");
+                diag_help(&mut c, help);
+            } else if can_derive_clone(&mut c, pty) {
+                tname := derive_clone_type_name(&mut c, pty);
+                mut help := copy_bytes("move it on every path or on none, borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`), or add `$derive(Clone)` to `");
+                push_bytes(&mut help, tname);
+                push_bytes(&mut help, "` to copy it");
+                diag_help(&mut c, help);
+            } else {
+                mut help := copy_bytes("move it on every path or on none, or borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`)");
                 diag_help(&mut c, help);
             }
         } else if state == 1 {
@@ -12966,12 +13142,25 @@ fn fail_unusable(c: &mut C, place: u64) {
                 push_bytes(&mut help, name);
                 push_bytes(&mut help, "`) before consuming it");
                 diag_help(&mut c, help);
-            } else {
+            } else if type_supports_clone(&mut c, pty, 0) {
                 mut help := copy_bytes("copy it (`");
                 push_bytes(&mut help, name);
                 push_bytes(&mut help, ".clone()`), borrow it (`&");
                 push_bytes(&mut help, name);
                 push_bytes(&mut help, "`), or keep the value the move produced");
+                diag_help(&mut c, help);
+            } else if can_derive_clone(&mut c, pty) {
+                tname := derive_clone_type_name(&mut c, pty);
+                mut help := copy_bytes("borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`), keep the value the move produced, or add `$derive(Clone)` to `");
+                push_bytes(&mut help, tname);
+                push_bytes(&mut help, "` to copy it");
+                diag_help(&mut c, help);
+            } else {
+                mut help := copy_bytes("borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`) or keep the value the move produced");
                 diag_help(&mut c, help);
             }
         }
@@ -58707,7 +58896,7 @@ fn fx_det_runtime(s: &[u8]) -> bool {
         || same(s, "rt_pop") || same(s, "rt_pop2") || same(s, "rt_pop4") || same(s, "rt_popb")
         || same(s, "rt_pop_quiet") || same(s, "rt_pop2_quiet") || same(s, "rt_pop4_quiet") || same(s, "rt_popb_quiet")
         || same(s, "rt_copy") || same(s, "rt_vec_copy") || same(s, "rt_vec_copyw") || same(s, "rt_vec_copywa") || same(s, "rt_vec_copy2") || same(s, "rt_vec_copy4") || same(s, "rt_alloc_aligned") || same(s, "rt_flat_box_aligned") || same(s, "rt_grow_aligned") || same(s, "rt_pushwka") || same(s, "rt_pushwa") || same(s, "rt_vec_insertwka") || same(s, "rt_vec_insertwa") || same(s, "rt_reserve_aligned")
-        || same(s, "rt_slice") || same(s, "rt_slice_into") || same(s, "rt_slice_into_ok") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_vslice_into_ok") || same(s, "rt_aslice_into") || same(s, "rt_aslice_into_ok")
+        || same(s, "rt_slice") || same(s, "rt_slice_into") || same(s, "rt_slice_into_ok") || same(s, "rt_slice_get_into") || same(s, "rt_str_get_into") || same(s, "rt_vslice") || same(s, "rt_vslice_into") || same(s, "rt_vslice_into_ok") || same(s, "rt_aslice_into") || same(s, "rt_aslice_into_ok")
         || same(s, "rt_fill") || same(s, "rt_fill2") || same(s, "rt_fill4") || same(s, "rt_fillb") || same(s, "rt_fillw")
         || same(s, "rt_slotu") || same(s, "rt_slot2u") || same(s, "rt_slot4u") || same(s, "rt_slotbu") || same(s, "rt_slotwu") || same(s, "rt_atbu") || same(s, "rt_at2u") || same(s, "rt_at4u")
         || same(s, "rt_xchg") || same(s, "rt_swap")
@@ -61111,7 +61300,7 @@ fn fx_reuse_runtime(s: &[u8]) -> bool {
         || same(s, "rt_pushw") || same(s, "rt_pushwk") || same(s, "rt_pushb_checked")
         || same(s, "rt_bytes_truncate") || same(s, "rt_bytes_insert") || same(s, "rt_bytes_remove")
         || same(s, "rt_bytes_swap") || same(s, "rt_bytes_contains") || same(s, "rt_bytes_from")
-        || same(s, "rt_str_slice_into") || same(s, "rt_str_get_into")
+        || same(s, "rt_str_slice_into") || same(s, "rt_str_get_into") || same(s, "rt_slice_get_into")
         || same(s, "rt_vec_insert") || same(s, "rt_vec_insertb") || same(s, "rt_vec_insert2")
         || same(s, "rt_vec_insert4") || same(s, "rt_vec_insertw") || same(s, "rt_vec_insertwk");
 }
@@ -78509,16 +78698,48 @@ fn fail_backedge(c: &mut C, what: &[u8]) {
         help = copy_bytes("end the borrow before the loop repeats; a mutable cursor may step in a loop as `node = &mut node.kids[i]` when nothing saved from the old node, and no earlier name for it, is used again; otherwise use recursion or an index path");
     } else if name.len() == 0 {
         push_bytes(&mut msg, ": a value the loop enters with is moved in the body, so a second iteration would use a moved value");
-        help = copy_bytes("copy it (`x.clone()`), borrow it (`&x`), or move it before the loop");
+        pty := place_type(&mut c, place, name);
+        if (pty != NO_TYPE) && is_type_id(pty) && holds_linear(&mut c, base_type(&mut c, pty)) {
+            help = copy_bytes("a `$linear` value cannot be cloned; borrow it before the loop or consume it after the loop");
+        } else if (pty == NO_TYPE) || type_supports_clone(&mut c, pty, 0) {
+            help = copy_bytes("copy it (`x.clone()`), borrow it (`&x`), or move it before the loop");
+        } else if can_derive_clone(&mut c, pty) {
+            tname := derive_clone_type_name(&mut c, pty);
+            help = copy_bytes("borrow it (`&x`), move it before the loop, or add `$derive(Clone)` to `");
+            push_bytes(&mut help, tname);
+            push_bytes(&mut help, "` to copy it");
+        } else {
+            help = copy_bytes("borrow it (`&x`) or move it before the loop");
+        }
     } else {
         push_bytes(&mut msg, ": `");
         push_bytes(&mut msg, name);
         push_bytes(&mut msg, "` is moved out of it, so a second iteration would use a moved value");
-        help = copy_bytes("copy it (`");
-        push_bytes(&mut help, name);
-        push_bytes(&mut help, ".clone()`), borrow it (`&");
-        push_bytes(&mut help, name);
-        push_bytes(&mut help, "`), or move it before the loop");
+        pty := place_type(&mut c, place, name);
+        if (pty != NO_TYPE) && is_type_id(pty) && holds_linear(&mut c, base_type(&mut c, pty)) {
+            help = copy_bytes("a `$linear` value cannot be cloned; borrow it (`&");
+            push_bytes(&mut help, name);
+            push_bytes(&mut help, "` / `&mut ");
+            push_bytes(&mut help, name);
+            push_bytes(&mut help, "`) inside the loop or consume it after");
+        } else if (pty == NO_TYPE) || type_supports_clone(&mut c, pty, 0) {
+            help = copy_bytes("copy it (`");
+            push_bytes(&mut help, name);
+            push_bytes(&mut help, ".clone()`), borrow it (`&");
+            push_bytes(&mut help, name);
+            push_bytes(&mut help, "`), or move it before the loop");
+        } else if can_derive_clone(&mut c, pty) {
+            tname := derive_clone_type_name(&mut c, pty);
+            help = copy_bytes("borrow it (`&");
+            push_bytes(&mut help, name);
+            push_bytes(&mut help, "`), move it before the loop, or add `$derive(Clone)` to `");
+            push_bytes(&mut help, tname);
+            push_bytes(&mut help, "` to copy it");
+        } else {
+            help = copy_bytes("borrow it (`&");
+            push_bytes(&mut help, name);
+            push_bytes(&mut help, "`) or move it before the loop");
+        }
     }
     diag_help(&mut c, help);
     // The check runs once the body has been parsed, so the position is one token past the loop's
@@ -78902,15 +79123,38 @@ fn move_context(c: &mut C, place: u64) {
         _ := label_local_decl(&mut c, name, "is declared here");
     }
     if c.diag_help.len() == 0 {
+        pty := place_type(&mut c, place, name);
         if name.len() != 0 {
-            mut help := copy_bytes("copy it (`");
-            push_bytes(&mut help, name);
-            push_bytes(&mut help, ".clone()`), borrow it (`&");
-            push_bytes(&mut help, name);
-            push_bytes(&mut help, "`), or avoid moving it twice");
-            diag_help(&mut c, help);
+            if (pty != NO_TYPE) && is_type_id(pty) && holds_linear(&mut c, base_type(&mut c, pty)) {
+                mut help := copy_bytes("a `$linear` value cannot be cloned; borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` / `&mut ");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`) or avoid moving it twice");
+                diag_help(&mut c, help);
+            } else if (pty == NO_TYPE) || type_supports_clone(&mut c, pty, 0) {
+                mut help := copy_bytes("copy it (`");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, ".clone()`), borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`), or avoid moving it twice");
+                diag_help(&mut c, help);
+            } else if can_derive_clone(&mut c, pty) {
+                tname := derive_clone_type_name(&mut c, pty);
+                mut help := copy_bytes("borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`), avoid moving it twice, or add `$derive(Clone)` to `");
+                push_bytes(&mut help, tname);
+                push_bytes(&mut help, "` to copy it");
+                diag_help(&mut c, help);
+            } else {
+                mut help := copy_bytes("borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`) or avoid moving it twice");
+                diag_help(&mut c, help);
+            }
         } else {
-            diag_help(&mut c, "borrow the value (`&value`) or copy it instead of moving it while it is unavailable or borrowed");
+            diag_help(&mut c, "borrow the value (`&value`) instead of moving it while it is unavailable or borrowed");
         }
     }
     return;
@@ -87076,7 +87320,7 @@ fn box_method_needs_write(c: &mut C, box_ty: u64, name: &[u8]) -> u64 {
         || same(name, "store_u16_le") || same(name, "store_u16_be")
         || same(name, "store_u32_le") || same(name, "store_u32_be")
         || same(name, "store_u64_le") || same(name, "store_u64_be")
-        || same(name, "copy_back") {
+        || same(name, "copy_back") || same(name, "get_mut") {
         return 1;
     }
     return 0;
@@ -93099,6 +93343,91 @@ fn text_get(c: &mut C, xt: u64, xty: u64) -> Val {
     move_out(&mut c, val(dst, rvty));
     return val(out, opt);
 }
+// `b.get(lo..hi)` / `b.get_mut(lo..hi)` on bytes (`&[u8]`, `&mut [u8]`, `[]u8`): `Some` of the
+// byte subslice when `0 <= lo <= hi <= b.len()`, `None` otherwise. Never traps.
+fn bytes_get(c: &mut C, inty: u64, xt: u64, xty: u64, write: bool) -> Val {
+    if write {
+        if (ty_kind(&mut c, xty) == 5) && (ty_mode(&mut c, xty) == 0) {
+            fail(&mut c, "cannot get mutable subslice from a shared `&[u8]` slice");
+        }
+        if (ty_kind(&mut c, inty) == 7) && (ty_mode(&mut c, inty) == 0) {
+            fail(&mut c, "cannot get mutable subslice through a shared reference");
+        }
+        require_write(&mut c, xt);
+    }
+    wmode := write.u64();
+    vty := intern_full(&mut c, 5, 0, wmode, []u64());
+    slot := view_of(&mut c, xt);
+    own(&mut c, slot, vty);
+    view_bonds(&mut c, slot, xt, wmode, false);
+    mut lo := 0;
+    if dotdot_at(&mut c) {
+        lo = imm(&mut c, 0);
+    } else {
+        old_nr := types::replace(&mut c.no_range, 1);
+        bstart := c.pos;
+        mut bound := expr(&mut c, 0);
+        c.no_range = old_nr;
+        bound = adopt_unsigned_index(&mut c, bound, bstart, c.pos);
+        c.mir_cov += 1;
+        get(&mut c, bound.t, "%rax");
+        lo = save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_copy_slot(&mut c.mb, lo, bound.t, mir_ty(&mut c, bound.ty), 0);
+        }
+    }
+    if !eat_dotdot(&mut c) {
+        fail(&mut c, "`get` on bytes takes a byte range `b.get(lo..hi)` or an element index `b.get(i)`");
+    }
+    if eat(&mut c, "=") {
+        fail(&mut c, "`get` on bytes takes a half-open range `lo..hi`, not `lo..=hi`");
+    }
+    mut hi := 0;
+    if is(&mut c, ")") {
+        hi = apply(&mut c, "rt_len", one(slot));
+    } else {
+        bstart := c.pos;
+        mut bound := expr(&mut c, 0);
+        bound = adopt_unsigned_index(&mut c, bound, bstart, c.pos);
+        hi = bound.t;
+    }
+    expect(&mut c, ")");
+    dst := frame_alloc_as(&mut c, 2, 1);
+    mut args := two(slot, lo);
+    args.push(hi);
+    args.push(dst);
+    ok := invoke(&mut c, "rt_slice_get_into", args);
+    own(&mut c, dst, vty);
+    view_bonds(&mut c, dst, slot, wmode, false);
+    release_temporary(&mut c, slot);
+    opt := make_option_type(&mut c, vty);
+    some := success_variant(&mut c, ty_arg(&mut c, opt));
+    c.mir_cov += 1;
+    get(&mut c, ok, "%rax");
+    if some == 0 {
+        o(&mut c, "xorq $1,%rax\n");
+    }
+    tag := save(&mut c);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        mir_bridge::emit_copy_slot(&mut c.mb, tag, ok, c.mb.mod_mir.types.t_u64, 0);
+        if some == 0 {
+            mir_bridge::emit_xor_imm(&mut c.mb, tag, tag, 1, 0);
+        }
+    }
+    source := place_of(&mut c, dst);
+    mut out := 0;
+    if framed(&mut c, opt) {
+        out = enum_frame(&mut c, tag, dst, opt, vty);
+    } else {
+        out = boxed_enum(&mut c, tag, dst, opt, vty);
+    }
+    own(&mut c, out, opt);
+    transfer_bonds(&mut c, source, place_of(&mut c, out));
+    move_out(&mut c, val(dst, vty));
+    return val(out, opt);
+}
 fn text_method(c: &mut C, xt: u64, xty: u64, name: &[u8]) -> Val {
     mut result := 2;
     // Text in, text out: a `string` or a `&str` receiver gives a `string`.
@@ -95333,7 +95662,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     // all (protocol_method_name, builtin_method_name), except that `contains` on a vector of integers
     // or bools stays the compiler's own (builtin_contains). A declared type's own methods were looked
     // up above (k == 8).
-    if ((k != 8) || written) && !(same(name, "contains") && builtin_contains(&mut c, xty)) {
+    bytes_range_get := (c.raw == 0) && ((k == 3) || ((k == 5) && !is_str(&mut c, xty)))
+        && (same(name, "get") || same(name, "get_mut")) && range_argument_ahead(&mut c);
+    if ((k != 8) || written) && !(same(name, "contains") && builtin_contains(&mut c, xty)) && !bytes_range_get {
         direct := inherent_method_split(&mut c, xty, name);
         mut method := direct.0;
         // Concrete `impl [u8]` methods take priority over `impl<T> T[]` methods.
@@ -95921,6 +96252,12 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         release_temporary(&mut c, input);
         bt := bool_type(&mut c);
         return val(r, bt);
+    }
+    if (c.raw == 0) && ((k == 3) || ((k == 5) && !is_str(&mut c, xty)))
+        && (same(name, "get") || same(name, "get_mut")) && range_argument_ahead(&mut c) {
+        res := bytes_get(&mut c, inty, xt, xty, same(name, "get_mut"));
+        release_temporary(&mut c, input);
+        return res;
     }
     if (c.raw == 0) && (k != 6) && (k != 27) {
         text := text_method(&mut c, xt, xty, name);
@@ -110578,11 +110915,20 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
             observe(&mut c, seq);
             code := narrow_code(&mut c, elemty);
             proved := (consume == 0) && pv_whole_loop(&mut c, iter_at, iter_end, open, loopend);
-            // Borrowing the elements (`byref != 0`) or iterating a snapshotted slice (`is_slice != 0`)
-            // pins a fixed-length sequence for the whole loop: its length cannot change and every index
-            // below `e` is in bounds, wherever the sequence lives (`&s.items`, `&[T]`, `&[u8]`, `&str`).
+            // Borrowing the elements (`byref != 0`), iterating a snapshotted slice (`is_slice != 0`),
+            // consuming a moved vector (`consume != 0`), or iterating an unaliased temporary vector
+            // (`for x in headers.lines()`) pins a fixed-length sequence for the whole loop: nothing in
+            // the body can name or resize it, so every index below `e` is in bounds.
             // Under `--verify-facts`, keep runtime checks live while preserving `$no_panic` verification.
-            pinned := (c.raw == 0) && ((byref != 0) || (is_slice != 0));
+            mut temp_seq := false;
+            if (c.raw == 0) && (ty_kind(&mut c, v.ty) != 7) && !is_local_slot(&mut c, seq) {
+                sr := resource(&mut c, seq);
+                if sr != 0 {
+                    sinfo := &c.resources[sr - 1];
+                    temp_seq = (sinfo.base == 0) && (sinfo.place != 0) && (sinfo.authority == 0) && (sinfo.target == 0);
+                }
+            }
+            pinned := (c.raw == 0) && ((byref != 0) || (is_slice != 0) || (consume != 0) || temp_seq);
             whole := (proved || pinned) && (c.verify_facts == 0);
             c.fx_verified_index = ((pinned || proved) && !whole).u64();
             if (code != 0) && (byref == 0) {

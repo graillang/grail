@@ -129,12 +129,11 @@ fn failure(errno: u64) -> io::Error {
 // call in between may overwrite it.
 fn errno_now() -> u64 {
     mut cell := []u8[0; 4];
-    mut where: CPtr = CPtr::null();
     unsafe {
-        where = c_errno_location();
+        where := c_errno_location();
         c_memcpy(cell.cptr_mut(), where, 4);
+        from_exposed<u32>(cell.data_addr()).read_unaligned().u64()
     }
-    get_le(&cell, 0, 4)
 }
 
 // The `count`-byte big-endian number at `bytes[at]`.
@@ -224,7 +223,7 @@ fn deadline_after(timeout_ms: u64) -> u64 {
     if timeout_ms == 0 {
         return 0;
     }
-    host::now_ns() + timeout_ms * 1_000_000
+    host::now_ns().saturating_add(timeout_ms.checked_mul(1_000_000) ?? u64::MAX)
 }
 
 // Parks this task until `fd` is ready for `events` (READABLE or WRITABLE) or `deadline_ns` passes.
@@ -451,10 +450,10 @@ impl Stream {
         loop {
             mut got: i64 = 0;
             unsafe {
-                got = c_recvfrom(self.fd.i32(), buffer, 0, CMutPtr::null(), CMutPtr::null());
+                got = c_recvfrom(self.fd.wrap_i32(), buffer, 0, CMutPtr::null(), CMutPtr::null());
             }
             if got >= 0 {
-                return got.u64();
+                return got.wrap_u64();
             }
             errno := errno_now();
             if errno == EINTR {
@@ -491,7 +490,9 @@ impl Stream {
             if count == 0 {
                 return out;
             }
-            out.append(chunk[0..count]);
+            if Some(part) := chunk.get(0..count) {
+                out.append(part);
+            }
         }
     }
 
@@ -515,12 +516,13 @@ impl Stream {
         deadline := deadline_after(timeout_ms);
         mut sent: u64 = 0;
         while sent < data.len() {
+            rest := data.get(sent..data.len()) ?? data[..];
             mut n: i64 = 0;
             unsafe {
-                n = c_sendto(self.fd.i32(), data[sent..], MSG_NOSIGNAL.i32(), CPtr::null(), 0);
+                n = c_sendto(self.fd.wrap_i32(), rest, MSG_NOSIGNAL.wrap_i32(), CPtr::null(), 0);
             }
             if n > 0 {
-                sent += n.u64();
+                sent = sent.saturating_add(n.wrap_u64());
                 continue;
             }
             if n == 0 {
@@ -582,10 +584,10 @@ impl io::Read for Stream {
         loop {
             mut got: i64 = 0;
             unsafe {
-                got = c_recvfrom(self.fd.i32(), buffer, 0, CMutPtr::null(), CMutPtr::null());
+                got = c_recvfrom(self.fd.wrap_i32(), buffer, 0, CMutPtr::null(), CMutPtr::null());
             }
             if got >= 0 {
-                return got.u64();
+                return got.wrap_u64();
             }
             errno := errno_now();
             if errno == EINTR {
@@ -616,14 +618,15 @@ impl io::Write for Stream {
     fn write_all(&mut self, data: &[u8]) -> io::Error!() {
         mut sent: u64 = 0;
         while sent < data.len() {
-            n := self.write(data[sent..])?;
+            rest := data.get(sent..) ?? b"";
+            n := self.write(rest)?;
             if n == 0 {
                 if Some(stop) := scope_stop() {
                     return stop;
                 }
                 return io::Error::ShortWrite(sent);
             }
-            sent += n;
+            sent = sent.saturating_add(n);
         }
         ()
     }
@@ -674,7 +677,7 @@ impl Listener {
                     self.fd.i32(),
                     peer.cptr_mut(),
                     length.cptr_mut(),
-                    (SOCK_NONBLOCK + SOCK_CLOEXEC).i32()
+                    (SOCK_NONBLOCK | SOCK_CLOEXEC).i32()
                 );
             }
             if fd >= 0 {
@@ -696,7 +699,7 @@ impl Listener {
     pub fn shutdown(&self) -> io::Error!() {
         mut rc: i32 = 0;
         unsafe {
-            rc = c_shutdown(self.fd.i32(), SHUT_RDWR.i32());
+            rc = c_shutdown(self.fd.wrap_i32(), SHUT_RDWR.wrap_i32());
         }
         if rc != 0 {
             errno := errno_now();
