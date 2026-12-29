@@ -70,13 +70,16 @@ Text values (`string`, `[]u8` and string literals) compare by content with `==` 
 `+`, and answer methods for everyday work: `contains`, `starts_with`, `ends_with`, `strip_prefix`,
 `strip_suffix`, `split_once`, `replace`, `to_upper`, `to_lower`, `is_empty` and `chars`. The rest are `strings` methods on the same text (resolved automatically on built-in text types
 without a `use strings;` import — `use strings;` is only needed for free functions like
-`strings::validate`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines` (returns `[]&str`), `split_whitespace`,
+`strings::validate`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines` (returns `[]&str` on text or `[]&[u8]` on bytes), `split_whitespace`,
 `find`, `parse_u64`, `parse_i64`, `parse_f64`, `is_utf8`, `utf8_error`, `char_count`,
 `is_char_boundary`, `slice_chars`, `char_indices`, `to_text_lossy`, with `chunks`, `windows` and
 `push_char` on a byte vector and `join(sep)` on a vector of parts (see `docs/reference.md` for every signature). A byte vector, a `string` and a
 view are all byte text, so `bytes.find(x)`, `text.find(x)` and `bytes[..].find(x)` are one method;
-likewise `strip_prefix` / `strip_suffix` return `(&str)?` on text or `(&[u8])?` on bytes, and `split_once`
-returns `(&str, &str)?` on text or `(&[u8], &[u8])?` on bytes without allocating.
+likewise `strip_prefix` / `strip_suffix` return `(&str)?` on text or `(&[u8])?` on bytes, `split_once`
+returns `(&str, &str)?` on text or `(&[u8], &[u8])?` on bytes without allocating, and `to_upper` /
+`to_lower` allocate an owned `string` on text or an owned `[]u8` on bytes (mapping ASCII letters and
+valid 2-byte UTF-8 sequences and passing other or ill-formed bytes through unchanged without
+validating UTF-8; `to_ascii_upper` / `to_ascii_lower` are `&str`/`string`-only).
 
 {{example:text-methods}}
 
@@ -123,8 +126,9 @@ descriptor, use `host::write_fd`.
 
 Also try a non-ASCII greeting and compare its byte length with the number of visible letters.
 
-`text.lines()` returns a vector of `&str` lines (`[]&str`), not an iterator: walk it with
-`for line in text.lines()` or index it, and `text.lines().len()` is the line count.
+On text (`string` / `&str`), `text.lines()` returns a vector of `&str` lines (`[]&str`), and on
+bytes (`[]u8` / `&[u8]`), `bytes.lines()` returns `[]&[u8]` — a vector, not an iterator: walk it
+with `for line in text.lines()` or index it, and `.lines().len()` is the line count.
 
 An empty byte slice costs nothing: `v[..0]` is an empty slice of any existing vector, `b""` is an
 empty `&[u8]` literal and `""` an empty `&str`, and `[]u8()` is an owned empty vector. A fixed
@@ -138,9 +142,12 @@ little-endian (`_le`) and big-endian (`_be`) integers in one call:
 `store_u16_le(&mut self, at: u64, value: u16) -> ()`, `store_u16_be(&mut self, at: u64, value: u16) -> ()`,
 `store_u32_le(&mut self, at: u64, value: u32) -> ()`, `store_u32_be(&mut self, at: u64, value: u32) -> ()`,
 `store_u64_le(&mut self, at: u64, value: u64) -> ()`, `store_u64_be(&mut self, at: u64, value: u64) -> ()`.
-Each carries a `requires` that the
-buffer covers the field (`2 <= len` and `at <= len - 2`, and so on), so a short buffer is refused
-where the call is written, with no manual bounds check: `n := data.load_u32_le(offset);`.
+Each declares a `requires` precondition that the
+buffer covers the field (`2 <= len` and `at <= len - 2`, and so on): an unproved call is rejected
+at compile time under `--strict-refinements` (`$strict`) and aborts at runtime (`SIGABRT`) in
+default and `--release` builds if violated (never returning an error value). Check `data.len()`
+first when parsing untrusted input; once proved, `n := data.load_u32_le(offset);` needs no extra
+bounds check.
 
 ## UTF-8
 

@@ -3322,7 +3322,20 @@ fn main() { f(); }
   const p1txt = rt42p1.stdout + rt42p1.stderr;
   assert.ok(p1txt.includes('temporarily remove `$no_panic` and run `grail build --report checks`') && p1txt.includes('--report effects:panic:boom'), `T42 P1: E6221 must explain temporary $no_panic removal for --report checks/effects:\n${p1txt}`);
 
+  // Trial 43 M1: E0004 spells borrowed views with source-level `&` (`&str`, `&[u8]`, `[]&str`, `[]&[u8]`, `(&str)?`, `(&[u8])?`).
+  const t43m1a = join(t38dir, 't43_m1a.grl');
+  writeFileSync(t43m1a, 'fn main() { bytes := []u8[65, 10, 66]; parts: []&str = bytes.lines(); assert(parts.len() == 2); }\n');
+  const rm1a = spawnSync(grail, ['check', '--no-cache', t43m1a], { cwd: t38dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rm1a.status, 0);
+  assert.ok((rm1a.stdout + rm1a.stderr).includes('expected `[]&str`, found `[]&[u8]`'), `T43 M1a:\n${rm1a.stdout}${rm1a.stderr}`);
+
+  const t43m1b = join(t38dir, 't43_m1b.grl');
+  writeFileSync(t43m1b, 'fn main() { bytes := []u8[65]; opt: (&str)? = Some(bytes[..]); _ := opt; }\n');
+  const rm1b = spawnSync(grail, ['check', '--no-cache', t43m1b], { cwd: t38dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rm1b.status, 0);
+  assert.ok((rm1b.stdout + rm1b.stderr).includes('expected `(&str)?`, found `(&[u8])?`'), `T43 M1b:\n${rm1b.stdout}${rm1b.stderr}`);
+
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 8;
+  checks += 10;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

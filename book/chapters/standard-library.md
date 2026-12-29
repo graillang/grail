@@ -47,7 +47,7 @@ fn main() {
 `find` returns the byte index of the first occurrence, `contains` is its boolean form, and
 `starts_with`, `ends_with`, `replace`, `split`, `trim`, `join`, `to_upper`, `to_lower`, `repeat`
 and `chars` cover the everyday cases - `chars`, `replace`, `repeat`, `starts_with`, `ends_with` and
-`to_upper`/`to_lower` are the compiler's own methods on text, the rest are `strings`. `split`, `trim`
+`to_upper`/`to_lower` are the compiler's own methods (returning an owned `string` on `&str`/`string` or an owned `[]u8` on `&[u8]`/`[]u8`, mapping ASCII and valid 2-byte UTF-8 sequences and leaving other/ill-formed bytes unchanged), while the rest (including `&str`/`string`-only `to_ascii_upper`/`to_ascii_lower`) are `strings`. `split`, `trim`
 (with `trim_start` and `trim_end`), `lines` and `split_whitespace` return views of the text rather
 than copies; `split_owned` copies the pieces. `parse_f64` is correctly rounded (Eisel-Lemire with an
 exact fallback, shared with `json`). `parse_u64` accepts decimal

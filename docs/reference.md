@@ -196,9 +196,12 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   `store_u32_le(&mut self, at: u64, value: u32) -> ()`,
   `store_u32_be(&mut self, at: u64, value: u32) -> ()`,
   `store_u64_le(&mut self, at: u64, value: u64) -> ()`,
-  `store_u64_be(&mut self, at: u64, value: u64) -> ()` write one; each `requires` the length covers
-  the field (`2 <= len` and `at <= len - 2`, `4`, `8`), so a short buffer is refused at the call.
-  `text.lines()` returns `[]&str` (a vector of lines, not an iterator).
+  `store_u64_be(&mut self, at: u64, value: u64) -> ()` write one; each declares a `requires`
+  precondition that the buffer covers the field (`2 <= len` and `at <= len - 2`, `4`, `8`).
+  Unproved calls are rejected at compile time under `--strict-refinements` (`$strict`) and abort at
+  runtime (`SIGABRT`) in default and `--release` builds if violated (never returning a `Result` or
+  `Option`); parsers over untrusted input must check `buf.len()` first and return their own error.
+  `text.lines()` returns `[]&str` on text (`[]&[u8]` on bytes) — a vector of lines, not an iterator.
 - **Empty slices:** no zero-length fixed arrays (`[0]T` is refused; a length is a positive
   constant). For a non-allocating empty `&[u8]` use `b""` or a slice range `v[..0]`; `[]u8()` is an
   empty owned vector.
@@ -225,8 +228,12 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     wrapper type. `utf8` keeps checked byte-to-text gates and refusing character operations:
     `utf8::from_bytes(bytes) -> Error!string`, `utf8::slice_chars(text, lo, hi) -> Error!string`, and ASCII-only `utf8::to_upper`/`to_lower`
     (its `Error` names the first ill-formed byte offset, a non-boundary offset, or the unmappable
-    code point). `str::to_ascii_upper()`/`to_ascii_lower()` map ASCII letters only, leaving other
-    bytes unchanged; `to_upper()`/`to_lower()` apply the built-in Unicode mapping.
+    code point). Case conversion: `to_upper()`/`to_lower()` allocate and return an owned `string` on
+    `&str`/`string` or an owned `[]u8` on `&[u8]`/`[]u8`, applying the built-in Unicode case table
+    (ASCII letters and valid 2-byte UTF-8 sequences) and passing all other bytes — including
+    ill-formed UTF-8 bytes and 3+/4-byte sequences on raw byte receivers — through unchanged without
+    UTF-8 validation or error. `to_ascii_upper()`/`to_ascii_lower()` are defined on `&str`/`string`
+    only (not `&[u8]`/`[]u8`), allocate an owned `string`, and map ASCII letters only.
 - **Maps:** `[K: V]` (backed by `hashmap::Map<K, V>`, compact insertion-ordered keyed SipHash map).
   Construct with `[K: V]()`, `[K: V]::with_seed(k0, k1)`, literal `["a": 1, "b": 2]`, or empty
   `[:]` when the type is known. Custom keys implement `hash::Hash` and `ops::Eq` (so `$derive(Eq, Hash)` works directly as a map key). IEEE `f32`/`f64` do not implement `hash::Hash`; with `use hash;` use `hash::CanonicalF64::new(f)` / `hash::CanonicalF32::new(f)` for canonical float keys. Writing a
