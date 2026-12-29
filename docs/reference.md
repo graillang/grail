@@ -509,7 +509,7 @@ is incomplete. Guarded arms (`pat if cond => ...`) never count toward exhaustive
 One unified pattern grammar works across **every pattern position**: `match` arms (including
 `match (a, b)`), `if Pat := expr`, `while Pat := expr`, `Pat := expr else { ... }`, `for Pat in`,
 irrefutable `Pat := expr;`, and irrefutable function parameters (`fn sum((a, b): (u64, u64)) -> u64`).
-`return`, `break`, and `continue` are allowed directly as `match` arm bodies without braces.
+`return`, `break`, `continue`, and `assert(...)` are allowed directly as `match` arm bodies without braces.
 
 Supported pattern forms (nestable to arbitrary depth, including owned payloads):
 - Wildcard `_` and variable binding `name` / `mut name` (a bare name **always** binds; it never
@@ -1585,9 +1585,12 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
   `p.wrap_add(n)`, `p.cast(U)`, `p.is_null()`. `mem::Uninit<T>::assume_init` is `pub unsafe fn`.
   The compiler's one-word holder protocol (`slot_read`/`slot_write`/`slot_ref`/`slot_mut`) is internal
   to the standard library and not part of the public `*mut T` inline-storage contract.
-- Run `grail run --check` / `grail test --check` to execute unsafe code under the checking
-  interpreter, which detects use-after-free, double free, leaks, aliasing violations, unexposed
-  `from_exposed(p.addr())` provenance violations, uninitialized reads, and data races.
+- Run `grail run --check` / `grail test --check` to execute pure Grail `unsafe` code under the
+  checking interpreter, which detects use-after-free, double free, leaks, aliasing violations,
+  unexposed `from_exposed(p.addr())` provenance violations, uninitialized reads, and data races.
+  **Checked subset:** host filesystem I/O and foreign `extern "C"` calls are outside the checking
+  interpreter's subset and exit with code 98 (`outside the checked subset`); verify FFI and
+  host-I/O paths with native builds (`grail build` / `grail run` / `grail test`).
 
 ### C Interop (`extern "C"`)
 
@@ -1764,8 +1767,8 @@ shapes = ["Circle", "area"]
 |---|---|
 | `grail build [FILE] [flags]` | Compile executable or library (`-o OUT` — omitting `-o` writes `target/<stem>` for a standalone file or `target/<project>` in a project; `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--cache\|--no-cache`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json FILE`, `--report checks`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
 | `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--no-cache`, `--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FN] [--json]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
-| `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs under the memory-checking interpreter; `--reload` runs under the hot-reload supervisor). |
-| `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check`, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |
+| `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs pure Grail under the memory-checking interpreter — host filesystem I/O and `extern "C"` calls exit 98; `--reload` runs under the hot-reload supervisor). |
+| `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check` for pure-Grail checked subset, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |
 | `grail fmt [--check] [--json] [PATHS]` | Layout-only formatter (100 columns, 4 spaces); `--json` previews edits without writing. |
 | `grail doc [--out DIR] PATHS` | Generate HTML module reference documentation and `index.json` (`PATHS` is required, e.g. `src` or `src/main.grl`). |
 | `grail lsp` | Start the Grail language server (`grail-lsp`) on stdio. |

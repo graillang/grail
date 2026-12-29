@@ -441,11 +441,15 @@ boxed.push(Box::new(Square { side: 4 })); // the one allocation, visible
   keeps `p`'s provenance. `p.*`, `p.read()` and `p.write(v)` need natural alignment; say
   `read_unaligned`/`write_unaligned`, `read_volatile`/`write_volatile` (or `mem::device<T>(addr)` for
   a register) and `alloc_uninit(T, n)` where you mean them.
-- **Live.** Run code with `unsafe` under the checking interpreter: `grail run --check` and
-  `grail test --check` report use after free, double free, out-of-bounds and aliasing violations
-  with the sites involved.
-- **Live.** Bindings are generated and checked by the target C compiler; safe
-  wrappers are generated from short per-function contracts instead of written by hand.
+- **Live.** Run pure Grail `unsafe` pointer/slice logic under the checking interpreter:
+  `grail run --check` and `grail test --check` report use after free, double free, out-of-bounds,
+  and aliasing violations with the sites involved. Note the checking interpreter's supported subset:
+  host filesystem I/O and foreign `extern "C"` calls are outside the checked subset (exiting 98);
+  isolate pure `unsafe` logic for `--check` and verify FFI / host-I/O code with native builds and
+  tests (`grail build` / `grail test`).
+- **Live.** For small C surfaces (a handful of functions and structs), write typed `extern "C"`
+  declarations directly (see `docs/ffi.md`); for larger system or vendor headers, generate bindings
+  with `grail bindgen` and check them against the target C compiler.
 
 ## Numbers
 
@@ -492,10 +496,12 @@ h = (h ^ b.u32()).wrap_mul(16777619);
 - **Live.** `s.get(a..b)` is the non-trapping slice (an option). Bytes become text once, at
   `strings::validate(bytes)` (a `&str`, no copy) or `vec.decode_utf8()` (a `string`, same
   storage); both report `Utf8Error { valid_up_to, error_len }`.
-- **Live.** Only `f"..."` reads bindings; in `println` and `write_fmt`, pass values to
-  `{}`. Bytes never go into text under a plain `{}`: write `{b:?}` (escaped), `{b:x}` (hex) or
+- **Live.** Formatting always uses f-strings (`f"..."`); positional format arguments (`println("{}", x)`,
+  `out.write_fmt("{}", b)`) were removed. Write `println(f"LISTEN {port}")` and `out.write_fmt(f"{body}")`.
+  Bytes never go into text under a plain `{b}`: write `{b:?}` (escaped), `{b:x}` (hex), or
   `{b.to_text_lossy()}`. `println` and `print` are text-only (`&str`, `string`, or `f"..."`);
-  use `write_fmt` on a `[]u8` target or a raw byte sink (`io::Write` / `fs::File` / `socket::Stream`) for raw bytes.
+  `out.write_fmt(f"{bytes}")` on a `[]u8` target (or a raw byte sink like `io::Write` / `fs::File` /
+  `socket::Stream`) writes raw bytes directly.
 - **Live.** `s += t` appends text to an owned `string` (the same as `s.append(t)`).
 - **Live.** Library functions take `&str` where the data is text (split/find/join on text, JSON
   keys, environment variable names) and `&[u8]` where it is bytes or an OS path; a `&str` passes

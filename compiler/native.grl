@@ -29234,15 +29234,43 @@ fn resolve_import(c: &mut C, n: &[u8]) -> []u8 {
     }
     return r.module;
 }
+fn mark_use_interface_ref(c: &mut C, iface: u64) {
+    if (iface == 0) || (iface > c.interfaces.len()) {
+        return;
+    }
+    ihome := c.interfaces[iface - 1].module.clone();
+    iname := c.interfaces[iface - 1].name.clone();
+    mark_use_module(&mut c, ihome);
+    here := c.module.clone();
+    for i in c.use_sites.len() {
+        if (c.use_sites[i].is_item != 0) && same(c.use_sites[i].from_mod, here) && same(c.use_sites[i].target_mod, ihome) {
+            c.use_sites[i].used = 1;
+            note_use_mark(&mut c, c.use_sites[i].file, c.use_sites[i].pos, 1);
+        }
+    }
+    for i in c.reexports.len() {
+        if same(c.reexports[i].target_mod, ihome) && same(c.reexports[i].target_name, iname) {
+            rmod := c.reexports[i].module.clone();
+            mark_use_module(&mut c, rmod);
+        }
+    }
+    return;
+}
 fn resolve_interface_checked(c: &mut C, module: &[u8], name: &[u8]) -> u64 {
     direct := find_interface_direct(&c, module, name);
     if direct != 0 {
         check_package_path(&mut c, module, name);
+        mark_use_interface_ref(&mut c, direct);
         return direct;
     }
     re := resolve_reexport(&mut c, module, name);
     if re.found != 0 {
-        return find_interface_direct(&c, re.module, re.name);
+        id := find_interface_direct(&c, re.module, re.name);
+        if id != 0 {
+            mark_use_interface_ref(&mut c, id);
+            mark_use_module(&mut c, module);
+        }
+        return id;
     }
     return 0;
 }
@@ -29252,6 +29280,7 @@ fn interface_visible(c: &mut C, id: u64) {
     if (id == 0) || (c.interfaces[id - 1].defined == 0) {
         return;
     }
+    mark_use_interface_ref(&mut c, id);
     if c.deprecations.len() != 0 {
         imod := c.interfaces[id - 1].module.clone();
         iname := c.interfaces[id - 1].name.clone();
@@ -47599,7 +47628,11 @@ fn check_interfaces(c: &mut C) {
             if gfound != 0 {
                 mut h := copy_bytes("write `use ");
                 push_bytes(&mut h, gmod);
-                push_bytes(&mut h, ";`, or qualify the bound as `");
+                push_bytes(&mut h, "::");
+                push_bytes(&mut h, name);
+                push_bytes(&mut h, ";` to bound with `");
+                push_bytes(&mut h, name);
+                push_bytes(&mut h, "`, or qualify the bound as `");
                 push_bytes(&mut h, gmod);
                 push_bytes(&mut h, "::");
                 push_bytes(&mut h, name);
@@ -47610,7 +47643,7 @@ fn check_interfaces(c: &mut C) {
                 push_bytes(&mut h, name);
                 push_bytes(&mut h, "` is a module: write `use ");
                 push_bytes(&mut h, name);
-                push_bytes(&mut h, ";` or name the interface's module, as in `order::Ord`");
+                push_bytes(&mut h, ";` and qualify the bound (e.g. `order::Ord`), or import the interface (`use order::Ord;`)");
                 diag_help(&mut c, h);
             } else {
                 sm := std_interface_module(name);
@@ -47621,9 +47654,13 @@ fn check_interfaces(c: &mut C) {
                     push_bytes(&mut h, sm);
                     push_bytes(&mut h, "`: write `use ");
                     push_bytes(&mut h, sm);
+                    push_bytes(&mut h, "::");
+                    push_bytes(&mut h, name);
                     push_bytes(&mut h, ";` and bound with `");
                     push_bytes(&mut h, name);
-                    push_bytes(&mut h, "`, or write `");
+                    push_bytes(&mut h, "`, or write `use ");
+                    push_bytes(&mut h, sm);
+                    push_bytes(&mut h, ";` and bound with `");
                     push_bytes(&mut h, sm);
                     push_bytes(&mut h, "::");
                     push_bytes(&mut h, name);
@@ -106405,6 +106442,38 @@ fn subject_missed(c: &mut C, tests: u64, xt: u64, xty: u64) {
 // match on an integer or bool: `0 => {..}`, `1 | 2 => {..}`, `'a' => {..}`, `_ => {..}`.
 // A keyword that starts a statement, never an expression: an arm body written that way needs the
 // braces of the block form. `true`/`false` are values, so they are not here.
+fn assert_expr(c: &mut C, require_semi: bool) -> Val {
+    expect(&mut c, "(");
+    at_at := c.pos;
+    watched := types::replace(&mut c.assert_op, assert_comparison(&mut c));
+    c.assert_left = val(0, NO_TYPE);
+    c.assert_right = val(0, NO_TYPE);
+    v := expr(&mut c, 0);
+    op := types::replace(&mut c.assert_op, watched);
+    at_end := c.pos;
+    if c.raw == 0 {
+        strict_condition(&mut c, v.ty);
+    }
+    expect(&mut c, ")");
+    if require_semi {
+        expect(&mut c, ";");
+    }
+    ok := label(&mut c);
+    branch_if_nz(&mut c, v.t, true, ok);
+    assert_sides(&mut c, at_at, op, at_end);
+    site_kind(&mut c, 12);
+    abort_out(&mut c, true);
+    mark(&mut c, ok);
+    // An assertion is a fact for the rest of the block, exactly as an `if` condition is for its
+    // body - and a call inside it states nothing, since it may write what it names.
+    mut claimed := pv_ir_atoms(&mut c, at_at, at_end);
+    if claimed.len() == 0 {
+        claimed = pv_ir_conjuncts(&mut c, at_at, at_end);
+    }
+    pv_ir_statement(&mut c, at_at, at_end);
+    pv_ir_add_all(&mut c, &claimed);
+    return val(imm(&mut c, 0), 1);
+}
 fn arm_statement_word(c: &mut C) -> bool {
     if kind(&mut c) != 1 {
         return false;
@@ -106423,8 +106492,7 @@ fn arm_statement_word(c: &mut C) -> bool {
         || is(&mut c, "loop")
         || is(&mut c, "match")
         || is(&mut c, "mut")
-        || is(&mut c, "unsafe")
-        || is(&mut c, "assert");
+        || is(&mut c, "unsafe");
 }
 // A match arm's body: a block, or one expression (`Pat => f(x),`), which reaches the same code as
 // the block form `Pat => { f(x) }` because the expression's temporaries are released here and the
@@ -106479,7 +106547,7 @@ fn arm_body(c: &mut C) {
         word := tok_text(&mut c, at);
         mut msg := copy_bytes("this arm body is a statement, so it needs braces: write `Pat => { ");
         push_bytes(&mut msg, word);
-        push_bytes(&mut msg, if same(word, "assert") { "(...); }`" } else { " ... }`" });
+        push_bytes(&mut msg, " ... }`");
         fail(&mut c, msg);
     }
     if (c.arm_value == 0) && (c.arm_tail == 1) && (c.result != 1) {
@@ -106493,6 +106561,14 @@ fn arm_body(c: &mut C) {
         hint = c.arm_ty;
     }
     value_at := c.pos;
+    if statement_builtin(&mut c, "assert") {
+        av := assert_expr(&mut c, false);
+        if c.arm_value != 0 {
+            match_arm_value(&mut c, av, value_at);
+        }
+        arm_end(&mut c);
+        return;
+    }
     mut v := expr_expected(&mut c, 0, hint);
     if kind(&mut c) == 61 {
         fail(
@@ -106927,54 +107003,115 @@ fn if_value(c: &mut C, hint: u64, hint_at: u64, into: u64) -> Val {
         c.if_target = 0;
         c.if_target_set = 0;
     }
-    c.mir_cov += 1;
-    get(&mut c, v.t, "%rax");
-    no := label(&mut c);
-    end := label(&mut c);
-    o(&mut c, "testq %rax,%rax\n");
-    jump(&mut c, "jz", no);
-    c.mir_cov -= 1;
-    if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, v.t, false, no, 0); }
-    before := ownership::snapshot(&c.check);
-    pv_ir_pending(&mut c, &conds);
-    then_at := c.pos;
-    ty := if_arm(&mut c, hint, hint_at, slot);
-    yt := c.terminated;
-    yes := ownership::snapshot(&c.check);
-    jump(&mut c, "jmp", end);
-    mark(&mut c, no);
-    ownership::restore(&mut c.check, &before);
-    c.terminated = 0;
-    // The `else` arm checks itself against the arm that already produced a value, when there is one.
-    mut next_hint := 0;
-    mut next_at := 0;
-    if ty != NO_TYPE {
-        next_hint = ty;
-        next_at = then_at;
-    }
-    expect(&mut c, "else");
+    // When there is no outer type hint and the `then` arm is a bare context-sensitive literal
+    // (`{ [] }`, `{ [:] }`, or `{ None }`), compile the `else` arm first so its type informs `then`.
+    then_is_empty_vec := (after == c.pos + 3) && (kind_at(&mut c, c.pos + 1) == 91) && (kind_at(&mut c, c.pos + 2) == 93);
+    then_is_empty_map := (after == c.pos + 4) && (kind_at(&mut c, c.pos + 1) == 91) && (kind_at(&mut c, c.pos + 2) == 58) && (kind_at(&mut c, c.pos + 3) == 93);
+    then_is_none := (after == c.pos + 2) && (kind_at(&mut c, c.pos + 1) == 1) && is_at(&mut c, c.pos + 1, "None");
+    defer_then := ((hint == 0) || (hint == NO_TYPE)) && (c.raw == 0) && (then_is_empty_vec || then_is_empty_map || then_is_none);
+    mut ty := 0;
     mut et := 0;
-    if is(&mut c, "if") {
-        // `else if`: what the failed condition stated still holds while the next one is tested.
-        pv_ir_open(&mut c);
-        pv_ir_add_all(&mut c, &gains);
-        inner := if_value(&mut c, next_hint, next_at, slot);
-        pv_ir_close(&mut c);
-        et = inner.ty;
-    } else {
-        pv_ir_pending(&mut c, &gains);
-        et = if_arm(&mut c, next_hint, next_at, slot);
-    }
-    nt := c.terminated;
-    if yt == 0 {
-        if nt != 0 {
-            ownership::restore(&mut c.check, &yes);
+    mut yt := 0;
+    mut nt := 0;
+    end := label(&mut c);
+    if defer_then {
+        then_lbl := label(&mut c);
+        c.mir_cov += 1;
+        get(&mut c, v.t, "%rax");
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jnz", then_lbl);
+        c.mir_cov -= 1;
+        if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, v.t, true, then_lbl, 0); }
+        before := ownership::snapshot(&c.check);
+        then_at := c.pos;
+        c.pos = after + 1;
+        expect(&mut c, "else");
+        else_at := c.pos;
+        if is(&mut c, "if") {
+            pv_ir_open(&mut c);
+            pv_ir_add_all(&mut c, &gains);
+            inner := if_value(&mut c, 0, 0, slot);
+            pv_ir_close(&mut c);
+            et = inner.ty;
         } else {
-            ownership::merge(&mut c.check, &yes);
+            pv_ir_pending(&mut c, &gains);
+            et = if_arm(&mut c, 0, 0, slot);
         }
+        after_else := c.pos;
+        nt = c.terminated;
+        no_snap := ownership::snapshot(&c.check);
+        jump(&mut c, "jmp", end);
+        mark(&mut c, then_lbl);
+        ownership::restore(&mut c.check, &before);
+        c.terminated = 0;
+        mut then_hint := 0;
+        mut then_hint_at := 0;
+        if et != NO_TYPE {
+            then_hint = et;
+            then_hint_at = else_at;
+        }
+        c.pos = then_at;
+        pv_ir_pending(&mut c, &conds);
+        ty = if_arm(&mut c, then_hint, then_hint_at, slot);
+        yt = c.terminated;
+        c.pos = after_else;
+        if nt == 0 {
+            if yt != 0 {
+                ownership::restore(&mut c.check, &no_snap);
+            } else {
+                ownership::merge(&mut c.check, &no_snap);
+            }
+        }
+        c.terminated = yt & nt;
+        mark(&mut c, end);
+    } else {
+        c.mir_cov += 1;
+        get(&mut c, v.t, "%rax");
+        no := label(&mut c);
+        o(&mut c, "testq %rax,%rax\n");
+        jump(&mut c, "jz", no);
+        c.mir_cov -= 1;
+        if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, v.t, false, no, 0); }
+        before := ownership::snapshot(&c.check);
+        pv_ir_pending(&mut c, &conds);
+        then_at := c.pos;
+        ty = if_arm(&mut c, hint, hint_at, slot);
+        yt = c.terminated;
+        yes := ownership::snapshot(&c.check);
+        jump(&mut c, "jmp", end);
+        mark(&mut c, no);
+        ownership::restore(&mut c.check, &before);
+        c.terminated = 0;
+        // The `else` arm checks itself against the arm that already produced a value, when there is one.
+        mut next_hint := 0;
+        mut next_at := 0;
+        if ty != NO_TYPE {
+            next_hint = ty;
+            next_at = then_at;
+        }
+        expect(&mut c, "else");
+        if is(&mut c, "if") {
+            // `else if`: what the failed condition stated still holds while the next one is tested.
+            pv_ir_open(&mut c);
+            pv_ir_add_all(&mut c, &gains);
+            inner := if_value(&mut c, next_hint, next_at, slot);
+            pv_ir_close(&mut c);
+            et = inner.ty;
+        } else {
+            pv_ir_pending(&mut c, &gains);
+            et = if_arm(&mut c, next_hint, next_at, slot);
+        }
+        nt = c.terminated;
+        if yt == 0 {
+            if nt != 0 {
+                ownership::restore(&mut c.check, &yes);
+            } else {
+                ownership::merge(&mut c.check, &yes);
+            }
+        }
+        c.terminated = yt & nt;
+        mark(&mut c, end);
     }
-    c.terminated = yt & nt;
-    mark(&mut c, end);
     if (yt != 0) && (nt != 0) {
         diag_help(&mut c, "write it as a statement, with each arm's statements ending in `;`");
         fail_at(
@@ -109774,33 +109911,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
         }
     }
     if statement_builtin(&mut c, "assert") {
-        expect(&mut c, "(");
-        at_at := c.pos;
-        watched := types::replace(&mut c.assert_op, assert_comparison(&mut c));
-        c.assert_left = val(0, NO_TYPE);
-        c.assert_right = val(0, NO_TYPE);
-        v := expr(&mut c, 0);
-        op := types::replace(&mut c.assert_op, watched);
-        at_end := c.pos;
-        if c.raw == 0 {
-            strict_condition(&mut c, v.ty);
-        }
-        expect(&mut c, ")");
-        expect(&mut c, ";");
-        ok := label(&mut c);
-        branch_if_nz(&mut c, v.t, true, ok);
-        assert_sides(&mut c, at_at, op, at_end);
-        site_kind(&mut c, 12);
-        abort_out(&mut c, true);
-        mark(&mut c, ok);
-        // An assertion is a fact for the rest of the block, exactly as an `if` condition is for its
-        // body - and a call inside it states nothing, since it may write what it names.
-        mut claimed := pv_ir_atoms(&mut c, at_at, at_end);
-        if claimed.len() == 0 {
-            claimed = pv_ir_conjuncts(&mut c, at_at, at_end);
-        }
-        pv_ir_statement(&mut c, at_at, at_end);
-        pv_ir_add_all(&mut c, &claimed);
+        _ := assert_expr(&mut c, true);
         return;
     }
     if (c.raw == 0) && (kind(&mut c) != 281) {

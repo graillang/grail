@@ -108,13 +108,14 @@ f-string — `println(f"{x}")`). A plain literal whose braces spell a binding in
 (`println("x is {x}")`) is refused with the f-string spelled out, so it is never printed with its
 braces by mistake; one whose braces name nothing (`println("{json}")`) is just text.
 
-Text sinks only ever receive text. Formatting into a `string` - an f-string or
-`write_fmt` on a `string` - and `println`/`print`, which write text to standard output, refuse a
-byte argument under a plain `{}` (`error: bytes are not text: formatting them into text needs a
-policy`): choose `{b:x}` (two hex digits per byte), `{b:?}` (printable ASCII as it is, other bytes
-as `\xNN`), or `{b.to_text_lossy()}`. The byte sink is `write_fmt` on a `[]u8`, which takes the raw
-bytes under `{}`; `{:x}`/`{:?}` work there too. For raw bytes on a file descriptor, use
-`host::write_fd`.
+Text sinks only ever receive text. Formatting uses f-strings (`f"..."`) — positional format
+arguments were removed. Formatting into a `string` (an f-string or `s.write_fmt(f"...")`) and
+`println`/`print`, which write text to standard output, refuse a byte expression `b` under a plain
+`{b}` (`error: bytes are not text: formatting them into text needs a policy`): choose `{b:x}` (two
+hex digits per byte), `{b:?}` (printable ASCII as it is, other bytes as `\xNN`), or
+`{b.to_text_lossy()}`. The byte sink is `buf.write_fmt(f"{b}")` on a `[]u8`, which writes raw bytes
+under `{b}`; `{b:x}` and `{b:?}` work inside `buf.write_fmt(f"...")` too. For raw bytes on a file
+descriptor, use `host::write_fd`.
 
 **Try it:** print `clean.len()` and `line.len()` to see what `trim` removed.
 
