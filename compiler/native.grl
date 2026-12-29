@@ -26088,7 +26088,7 @@ fn pv_strict_fail_why(c: &mut C, pred: Pred, pos: u64, need: &[u8], why: &[u8]) 
             push_bytes(&mut msg, pred_text(&mut c, rp));
         }
     }
-    push_bytes(&mut msg, "\n   next: prove the goal from the known facts (assert a known fact, or strengthen a requires); if it truly cannot hold, the contract is wrong - say so in review, do not edit it away.");
+    push_bytes(&mut msg, "\n   next: check the caller's branch or arguments first (the facts in scope may contradict the goal); otherwise prove the goal from the known facts (assert a known fact, or strengthen a requires) - never weaken the contract to silence a failed proof.");
     c.pos = pos;
     fail(&mut c, msg);
     return;
@@ -90536,7 +90536,12 @@ fn pat_slice_elem(c: &mut C, slot: u64, ty0: u64, idx_slot: u64, const_idx: u64,
         mut eaddr := 0;
         if use_const {
             off := const_idx * eb;
-            eaddr = if off == 0 { slot } else { ptr_add_const(&mut c, slot, off) };
+            if off == 0 {
+                eaddr = fresh(&mut c);
+                copy_slot_raw(&mut c, eaddr, slot);
+            } else {
+                eaddr = ptr_add_const(&mut c, slot, off);
+            }
         } else {
             eb_slot := imm(&mut c, eb);
             c.mir_cov += 1;
@@ -91342,7 +91347,7 @@ fn pat_bind_owned(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0: u
         for i in pref {
             el := pat_slice_elem(&mut c, slot, ty, imm(&mut c, i), i, true);
             mut es := el.0;
-            if keep_copy && framed(&mut c, elem_ty) {
+            if framed(&mut c, elem_ty) {
                 es = frame_copy(&mut c, es, elem_ty);
             }
             pat_bind_owned(&mut c, a, p.kids[i], es, elem_ty, keep_copy, owner_slot, out);
@@ -91365,7 +91370,7 @@ fn pat_bind_owned(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0: u
             idx := alen - suf + j;
             el := pat_slice_elem(&mut c, slot, ty, imm(&mut c, idx), idx, true);
             mut es := el.0;
-            if keep_copy && framed(&mut c, elem_ty) {
+            if framed(&mut c, elem_ty) {
                 es = frame_copy(&mut c, es, elem_ty);
             }
             pat_bind_owned(&mut c, a, p.kids[pref + j], es, elem_ty, keep_copy, owner_slot, out);
@@ -91509,7 +91514,9 @@ fn pat_bind_owned(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0: u
         }
         done_lbl := label(&mut c);
         nk := p.kids.len();
+        or_check := ownership::snapshot(&c.check);
         for i in nk {
+            ownership::restore(&mut c.check, &or_check);
             next_try := label(&mut c);
             if i + 1 < nk {
                 pat_test(&mut c, a, p.kids[i], slot, ty, 0, next_try);
@@ -91525,11 +91532,33 @@ fn pat_bind_owned(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0: u
                     }
                 }
             }
+            // Drop branch-local unbound/wildcard/rest resources registered by `pat_defer_drop`
+            // in LIFO order before disarming the branch's transferred bindings.
+            mut ri := c.resources.len();
+            while ri > sub_res {
+                ri -= 1;
+                rslot := c.resources[ri].slot;
+                rflag := c.resources[ri].flag;
+                rbase := c.resources[ri].base;
+                if (rflag != 0) && (rbase == 0) {
+                    mut is_bound := false;
+                    for s in sub_b.slots.len() {
+                        if sub_b.slots[s] == rslot {
+                            is_bound = true;
+                            break;
+                        }
+                    }
+                    if !is_bound {
+                        release(&mut c, ri);
+                    }
+                }
+            }
             // Disarm branch-local resource records: ownership transfers to `dsts` at `done_lbl`!
             pop_resources(&mut c, sub_res);
             jump(&mut c, "jmp", done_lbl);
             mark(&mut c, next_try);
         }
+        ownership::restore(&mut c.check, &or_check);
         mark(&mut c, done_lbl);
         for j in cn.len() {
             if !scalar(&mut c, ct[j]) {
