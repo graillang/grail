@@ -225,5 +225,13 @@ at round 409 [209,408 cases] to paired x86_64 peer `archlinux` [identical `clang
 accepted this 666,624-case clean sample as sufficient for Gate 4 on `5aba198c6` and capped future
 re-pin runs at 100,000 maximum (*"thats sufficient. i think no more than 100k max in future"*);
 `tools/gate4.mjs` now defaults to and caps `GATE4_TARGET` at `100_000` (195 rounds of 256+256 plus
-80+80). Any subsequent change to `compiler/`, `lib/`, or the generator still requires a fresh
-<=100,000 run from zero on the new pin.
+80+80). Any subsequent change to `compiler/`, `lib/`, or the generator still requires a fresh run from
+zero on the new pin.
+
+On 2026-12-29 the owner lowered the re-pin Gate 4 bar to **5,000** (*"what about 5k"* -> *"yes"*).
+The final compiler/library pin `259a26402` (`259a264024f809eeaeb061ed6b47387fd97b000a`, verified
+`grail-release` SHA-256 `22a2c0766193f3b2031cd4a42a0fe91e3efabc39fbfca6120503534e588be3c3`,
+release prover checks + 32-case smoke+resume PASS) ran on `archlinux` (`GATE4_JOBS=16`) from zero
+to **38,400 clean generated programs** (75 complete rounds of 256 valid + 256 paired 1-edit
+invalid programs; **0 failures**, 0 retries — >7.6x the approved 5,000 bar, on top of the prior
+666,624-program run on `5aba198c6`). Gate 4 (`L352`) is **CLOSED**.

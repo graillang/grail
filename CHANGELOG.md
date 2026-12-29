@@ -1,5 +1,7 @@
 ## Unreleased
 
+- **Phase 9 Gate 4 (`L352`) CLOSED on final compiler/library pin `259a26402`:** 38,400 clean generated programs with 0 failures (`grail-release` SHA-256 `22a2c0766193f3b2031cd4a42a0fe91e3efabc39fbfca6120503534e588be3c3`, 32-case smoke+resume + release prover PASS), exceeding the owner-approved 5,000 re-pin bar (*"what about 5k"* -> *"yes"*, on top of the earlier 666,624-program run on `5aba198c6`). Recorded in `docs/design/gate4-generator.md` and `docs/design/design-completion.md`.
+
 - **Trial 52 docs-only fix (`D-01`, `book/chapters/records-and-vectors.md`) & verbatim Trial 52 archive (`docs/design/newcomer-trial-phase8-t52.md`):**
   - Fixed the empty-vector constructor typo in `book/chapters/records-and-vectors.md` (`` `[]T` `` -> `` `[]T()` ``, or `` `[]` `` when the element type is known from context).
   - Archived Trial 52 verbatim (`1b009c2b0`, 4/4 grader, 17/17 independent verification, 12/12 0-warning quality, 0/0/0 diff, 0 bugs/limitations/poor-messages; `NOT CLEAN` on `D-01` only, SHA-256 `07c1802a8541b00156a5403fd09ea7b9786e52ee041eb4502bdce6dd8d34c463`).
