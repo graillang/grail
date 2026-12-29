@@ -222,7 +222,7 @@ numbers.
   runs on is refused at the array that makes it so - keep such data in a vector or a static.
 
 A fixed array's length is a positive constant: `[0]T` is refused. When a value may be empty use an
-empty vector `[]T()` or pass an empty slice `&[]T` (an existing row gives one as `row[0..0]`).
+empty vector `[]T()` or pass an empty slice of type `&[T]` (an existing row gives one as `row[0..0]`, or `b""` for `&[u8]`).
 
 A fixed array can be named and collected like any element type: `type V3 = [3]f32;` gives it a
 name, and `[][3]u32` (or `[]V3`) is a vector of them - `tris.push([0, 1, 2])`, `tris[i][0]`.

@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Trial 30 doc fix (`D1`) & archived Trial 30 report:**
+  - **Empty-slice type syntax (`D1`, `book/chapters/records-and-vectors.md`):** Fixed stale `&[]T` wording in the fixed-array paragraph to `pass an empty slice of type &[T] (an existing row gives one as row[0..0], or b"" for &[u8])`, matching `docs/reference.md`, `docs/style.md`, and the compiler.
+  - **Gate 5 Trial 30 archive:** Archived `docs/design/newcomer-trial-phase8-t30.md` verbatim (`openai/gpt-6.3-astra` `max`, 0 fallbacks audited in `journal.db`, 0/0/0 checkout integrity violations, 0 Grail compiler/runtime/limitation/poor-message findings).
+
 - **Trial 29 fixes (`C1`–`C3`, `T1`–`T4`) & archived Trial 29 report:**
   - **Safe `rt_view_free` slab guard (`C3`, `compiler/runtime.grl`):** Guarded `rt_view_free(v)` with `(v & 15) == 8`, `rt_slab_dir_tag(p) == 2`, and 32-byte slot alignment before checking the heap-view magic word and freeing `p` directly, eliminating uninitialized stack reads below frame views (Valgrind `Conditional jump or move depends on uninitialised value(s)` in `fs::read` / `host::open`).
   - **Static promotion for read-only `.is_empty()` (`C2`, `compiler/native.grl`):** Allowed `.is_empty()` alongside `.len()` in `promote_literal_ok` so constant integer vectors like `a := []u8[1, 2]; assert(!a.is_empty());` stay in static storage under `$no_alloc`, and sharpened the `fx_why` hint when an explicit `[]T[..]` literal allocates on the heap.
