@@ -35882,5 +35882,91 @@
     "note": "Peer 01a29afd positive control: generic wrapper holding T? breaks recursion cleanly",
     "source": "struct Wrap<T> { x: T? }\nstruct Node { v: u64, next: Wrap<Node> }\nfn main() {\n    n := Node { v: 7, next: Wrap { x: Some(Node { v: 35, next: Wrap { x: None } }) } };\n    s := match n.next.x {\n        Some(m) => n.v + m.v,\n        None => n.v,\n    };\n    println(f\"{s}\");\n}\n",
     "stdout": "42\n"
+  },
+  {
+    "name": "t23-match-unbraced-break-scope",
+    "note": "Trial 23 B1: unbraced break/continue/return in a match initializer must not prematurely expire outer live bindings like &Scope",
+    "source": "fn main() {\n    mut total: u64 = 0;\n    task_scope(|sc| {\n        mut i: u64 = 0;\n        loop {\n            n := match i { 2 => break, _ => i };\n            t := sc.spawn([copy n] || -> u64 { n + 10 });\n            total += t.join();\n            i += 1;\n        }\n    });\n    println(f\"{total}\");\n}\n",
+    "stdout": "21\n"
+  },
+  {
+    "name": "t23-match-unbraced-break-after-loop-uaf-rejected",
+    "note": "Trial 23 B1 soundness control: unbraced `1 => break` before an unconditional `return` must still keep post-loop borrows live (reject E0008)",
+    "source": "fn main() {\n    mut v := []u64[1];\n    r := &v[0];\n    mut i: u64 = 1;\n    loop {\n        v.push(2);\n        match i {\n            1 => break,\n            _ => {},\n        }\n        return;\n    }\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "t23-fail-unusable-linear-no-clone-help",
+    "note": "Trial 23 P1: moved $linear value reports E0006 without bogus .clone() help",
+    "source": "$linear struct Tok { id: u64 }\nfn drop_tok(t: Tok) { match t { Tok { id: _ } => {} } }\nfn main() {\n    t := Tok { id: 1 };\n    drop_tok(t);\n    drop_tok(t);\n}\n",
+    "reject": true,
+    "diagnostic": "a `$linear` value cannot be cloned"
+  },
+  {
+    "name": "fstring-u-escape-hole-and-escaped-brace",
+    "note": "Peer 01a29afd P0 audit: \\u{41}{x} works cleanly and \\u{41}{{x}} prints literal braces without executing x",
+    "source": "fn main() {\n    x: u64 = 42;\n    println(f\"\\u{41}{x} \\u{41}{{x}}\");\n}\n",
+    "stdout": "A42 A{x}\n"
+  },
+  {
+    "name": "fstring-u-escape-unmatched-brace-rejected",
+    "note": "Peer 01a29afd P0 audit: \\u{41}{{expr}}} must reject unmatched brace instead of skipping { and executing {expr}",
+    "source": "fn eat(v: []u8) -> u64 { v.len() }\nfn main() {\n    v := []u8[1, 2, 3, 4];\n    println(f\"\\u{41}{{eat(v)}}}\");\n}\n",
+    "reject": true,
+    "diagnostic": "unmatched brace in format string"
+  },
+  {
+    "name": "fstring-u-escape-closure-no-false-capture",
+    "note": "Peer 01a29afd audit: lexer::fstring_code must skip \\u{e9} so closures do not falsely capture moved local e9",
+    "source": "fn eat(s: string) -> u64 { s.len() }\nfn main() {\n    e9 := \"hi\".to_string();\n    _ := eat(e9);\n    f := || { println(f\"\\u{61}\"); };\n    f();\n}\n",
+    "stdout": "a\n"
+  },
+  {
+    "name": "fstring-nested-colon-in-inner-str",
+    "note": "Peer 01a29afd audit: fstring_spec_colon skips nested f-strings so `:` inside an inner string literal does not split the outer spec",
+    "source": "fn id(s: &str) -> &str { s }\nfn main() {\n    println(f\"{f\"{id(\"a:b\")}\"}\");\n}\n",
+    "stdout": "a:b\n"
+  },
+  {
+    "name": "fstring-closure-fnonce-and-fnmut",
+    "note": "Peer 01a29afd audit: closures moving or mutating captures inside f-string holes infer FnOnce / FnMut, while bare f\"{s}\" stays Fn",
+    "source": "fn eat(s: string) -> u64 { s.len() }\nfn main() {\n    s := \"hello\".to_string();\n    f_once := [move s] || { println(f\"{eat(s)}\"); };\n    f_once();\n    mut x: u64 = 0;\n    mut f_mut := || { println(f\"{ { x += 1; x } }\"); };\n    f_mut();\n    f_mut();\n    k := \"ok\".to_string();\n    f_fn := || { println(f\"{k}\"); };\n    f_fn();\n    f_fn();\n}\n",
+    "stdout": "5\n1\n2\nok\nok\n"
+  },
+  {
+    "name": "record-cycle-fwd-generic-wrap",
+    "note": "Peer 01a29afd audit: forward-declared generic wrapper cycle (Inf before Wrap<T>) must reject cleanly",
+    "source": "struct Inf { w: Wrap<Inf> }\nstruct Wrap<T> { x: T }\nfn f(x: Inf) -> u64 { 1 }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "contains itself by value"
+  },
+  {
+    "name": "record-cycle-alias-wrap",
+    "note": "Peer 01a29afd audit: forward-declared type-alias generic wrapper cycle must reject cleanly",
+    "source": "struct Inf { w: W }\ntype W = Wrap<Inf>;\nstruct Wrap<T> { x: T }\nfn f(x: Inf) -> u64 { 1 }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "recursive or unresolved type alias"
+  },
+  {
+    "name": "record-cycle-chain-70",
+    "note": "Peer 01a29afd audit: 70-struct value cycle (>64) must reject cleanly instead of overflowing stack",
+    "source": "struct C0 { next: C1 }\nstruct C1 { next: C2 }\nstruct C2 { next: C3 }\nstruct C3 { next: C4 }\nstruct C4 { next: C5 }\nstruct C5 { next: C6 }\nstruct C6 { next: C7 }\nstruct C7 { next: C8 }\nstruct C8 { next: C9 }\nstruct C9 { next: C10 }\nstruct C10 { next: C11 }\nstruct C11 { next: C12 }\nstruct C12 { next: C13 }\nstruct C13 { next: C14 }\nstruct C14 { next: C15 }\nstruct C15 { next: C16 }\nstruct C16 { next: C17 }\nstruct C17 { next: C18 }\nstruct C18 { next: C19 }\nstruct C19 { next: C20 }\nstruct C20 { next: C21 }\nstruct C21 { next: C22 }\nstruct C22 { next: C23 }\nstruct C23 { next: C24 }\nstruct C24 { next: C25 }\nstruct C25 { next: C26 }\nstruct C26 { next: C27 }\nstruct C27 { next: C28 }\nstruct C28 { next: C29 }\nstruct C29 { next: C30 }\nstruct C30 { next: C31 }\nstruct C31 { next: C32 }\nstruct C32 { next: C33 }\nstruct C33 { next: C34 }\nstruct C34 { next: C35 }\nstruct C35 { next: C36 }\nstruct C36 { next: C37 }\nstruct C37 { next: C38 }\nstruct C38 { next: C39 }\nstruct C39 { next: C40 }\nstruct C40 { next: C41 }\nstruct C41 { next: C42 }\nstruct C42 { next: C43 }\nstruct C43 { next: C44 }\nstruct C44 { next: C45 }\nstruct C45 { next: C46 }\nstruct C46 { next: C47 }\nstruct C47 { next: C48 }\nstruct C48 { next: C49 }\nstruct C49 { next: C50 }\nstruct C50 { next: C51 }\nstruct C51 { next: C52 }\nstruct C52 { next: C53 }\nstruct C53 { next: C54 }\nstruct C54 { next: C55 }\nstruct C55 { next: C56 }\nstruct C56 { next: C57 }\nstruct C57 { next: C58 }\nstruct C58 { next: C59 }\nstruct C59 { next: C60 }\nstruct C60 { next: C61 }\nstruct C61 { next: C62 }\nstruct C62 { next: C63 }\nstruct C63 { next: C64 }\nstruct C64 { next: C65 }\nstruct C65 { next: C66 }\nstruct C66 { next: C67 }\nstruct C67 { next: C68 }\nstruct C68 { next: C69 }\nstruct C69 { next: C0 }\nfn main() { _ := 1; }\n",
+    "reject": true,
+    "diagnostic": "contains itself by value"
+  },
+  {
+    "name": "record-cycle-poly-recursion",
+    "note": "Peer 01a29afd audit: polymorphic recursion (Deep<T> -> Deep<Wrap<T>>?) must reject cleanly instead of overflowing stack",
+    "source": "struct Wrap<T> { x: T }\nstruct Deep<T> { x: Deep<Wrap<T>>? }\nfn f(x: Deep<u64>) -> u64 { 1 }\nfn main() {}\n",
+    "reject": true,
+    "diagnostic": "polymorphic recursion is not supported"
+  },
+  {
+    "name": "t23-fail-unusable-mut-ref-reborrow-help",
+    "note": "Trial 23 P1: moved &mut T reports E0006 with reborrow help instead of bogus .clone() / &r advice",
+    "source": "fn main() {\n    mut x: u64 = 1;\n    r := &mut x;\n    s := r;\n    _ := r.*;\n    _ := s.*;\n}\n",
+    "reject": true,
+    "diagnostic": "reborrow it instead (`&mut r.*`)"
   }
 ]

@@ -1001,6 +1001,8 @@ struct C {
     // times two, plus one when the field is itself inline, and then the record's size in words
     // times two. Empty until asked (field_layout). Types are never removed, so it never goes stale.
     layout_offsets: [][]u64,
+    layout_visiting: []u64,
+    ty_depth: []u64,
     enum_layouts: [][]u64,
     // An exported callback's float result: 0 none, 1 f64, 2 f32 (returned in xmm0/d0/fa0).
     export_fret: u64,
@@ -9322,17 +9324,7 @@ fn fstring_mentions(src: &[u8], body_start: u64, body_end: u64, name: &[u8], dep
     while i < body_end {
         b := src[i];
         if b == 92 {
-            if (i + 2 < body_end) && (src[i + 1] == 117) && (src[i + 2] == 123) {
-                i += 3;
-                while (i < body_end) && (src[i] != 125) {
-                    i += 1;
-                }
-                if i < body_end {
-                    i += 1;
-                }
-            } else {
-                i += 2;
-            }
+            i = lexer::fstring_skip_escape(src, i, body_end);
             continue;
         }
         if ((b == 123) || (b == 125)) && (i + 1 < body_end) && (src[i + 1] == b) {
@@ -9436,26 +9428,34 @@ fn fstring_mentions(src: &[u8], body_start: u64, body_end: u64, name: &[u8], dep
     }
     return false;
 }
+fn ln_push_raw_words(c: &mut C, mask: u64, gen: u64, tok_i: u64, lo: u64, hi: u64, end: u64) {
+    mut q := lo;
+    while q < hi {
+        if ln_word_byte(c.src[q]) {
+            ws := q;
+            while (q < hi) && ln_word_byte(c.src[q]) {
+                q += 1;
+            }
+            ln_push_event(&mut c, mask, gen, tok_i, 2, ws, q, end);
+        } else {
+            q += 1;
+        }
+    }
+}
 // Records identifier events inside an f-string's real `{ ... }` holes for `ln_build`.
 fn ln_push_fstring(c: &mut C, mask: u64, gen: u64, tok_i: u64, body_start: u64, body_end: u64, end: u64, depth: u64) {
-    if (body_end <= body_start) || (16 <= depth) {
+    if body_end <= body_start {
+        return;
+    }
+    if 16 <= depth {
+        ln_push_raw_words(&mut c, mask, gen, tok_i, body_start, body_end, end);
         return;
     }
     mut i := body_start;
     while i < body_end {
         b := c.src[i];
         if b == 92 {
-            if (i + 2 < body_end) && (c.src[i + 1] == 117) && (c.src[i + 2] == 123) {
-                i += 3;
-                while (i < body_end) && (c.src[i] != 125) {
-                    i += 1;
-                }
-                if i < body_end {
-                    i += 1;
-                }
-            } else {
-                i += 2;
-            }
+            i = lexer::fstring_skip_escape(&c.src, i, body_end);
             continue;
         }
         if ((b == 123) || (b == 125)) && (i + 1 < body_end) && (c.src[i + 1] == b) {
@@ -9537,6 +9537,8 @@ fn ln_push_fstring(c: &mut C, mask: u64, gen: u64, tok_i: u64, body_start: u64, 
                         p = q;
                         continue;
                     }
+                    ln_push_raw_words(&mut c, mask, gen, tok_i, ws, code_end, end);
+                    break;
                 }
                 before := if ws > i + 1 { c.src[ws - 1] } else { 0u8 };
                 member_before := ((before == 46) && ((ws < i + 3) || (c.src[ws - 2] != 46)))
@@ -10500,11 +10502,14 @@ fn lv_walk(c: &mut C, name: &[u8], from: u64, scope_end: u64, lo: u64, kill_ok: 
             }
             if k == 1 {
                 pk := kind_at(&mut c, j - 1);
-                // Only a transfer that is a statement ends the path: `x ?? return e` is conditional.
-                at_start := (pk == 59) || (pk == 123) || (pk == 125) || (pk == 257);
-                if at_start && (is_at(&mut c, j, "return") || is_at(&mut c, j, "break") || is_at(&mut c, j, "continue")) {
+                // Only a statement-level transfer ends the straight-line path; an unbraced match arm
+                // (`Pat => break/continue/return`) or coalesce fallback (`x ?? break/continue/return`)
+                // is conditional: record its loop jump targets, then keep scanning remaining arms / fallthrough.
+                at_start := (pk == 59) || (pk == 123) || (pk == 125);
+                cond_xfer := (pk == 257) || (pk == 276);
+                if (at_start || cond_xfer) && (is_at(&mut c, j, "return") || is_at(&mut c, j, "break") || is_at(&mut c, j, "continue")) {
                     straight = false;
-                    if lv_statement_uses(&mut c, j + 1, name, &mut budget) {
+                    if at_start && lv_statement_uses(&mut c, j + 1, name, &mut budget) {
                         if budget.* == 0 { return 2; }
                         return 1;
                     }
@@ -10525,7 +10530,9 @@ fn lv_walk(c: &mut C, name: &[u8], from: u64, scope_end: u64, lo: u64, kill_ok: 
                             e = c.lv_enc[open - c.lv_lo];
                         }
                     }
-                    break;
+                    if at_start {
+                        break;
+                    }
                 }
                 if lv_use(&mut c, j, name) {
                     prev := kind_at(&mut c, j - 1);
@@ -11997,8 +12004,17 @@ fn fail_unusable(c: &mut C, place: u64) {
         }
     }
     mut closure_kind: u64 = 0;
+    mut pty_is_ref := false;
+    mut pty_is_mut_ref := false;
+    mut pty_is_linear := false;
     if (pty != NO_TYPE) && (pty != 0) && is_type_id(pty) {
         mut inner_pty := base_type(&mut c, pty);
+        if ty_kind(&mut c, inner_pty) == 7 {
+            pty_is_ref = true;
+            pty_is_mut_ref = ty_mode(&mut c, inner_pty) != 0;
+        } else if holds_linear(&mut c, inner_pty) {
+            pty_is_linear = true;
+        }
         if ty_kind(&mut c, inner_pty) == 38 {
             inner_pty = base_type(&mut c, ty_arg(&mut c, inner_pty));
         }
@@ -12053,6 +12069,23 @@ fn fail_unusable(c: &mut C, place: u64) {
                 push_bytes(&mut help, "` by value moves it; to call and forward the same callback more than once, take `&Fn(...)` in the helper and pass `&");
                 push_bytes(&mut help, name);
                 push_bytes(&mut help, "`");
+                diag_help(&mut c, help);
+            } else if pty_is_mut_ref {
+                mut help := copy_bytes("reborrow it instead (`&mut ");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, ".*`), or move it on every path or on none");
+                diag_help(&mut c, help);
+            } else if pty_is_ref {
+                mut help := copy_bytes("`");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` is already a shared reference; keep it live across all paths instead of moving it");
+                diag_help(&mut c, help);
+            } else if pty_is_linear {
+                mut help := copy_bytes("a `$linear` value cannot be cloned; borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` / `&mut ");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`) or consume it on every path or on none");
                 diag_help(&mut c, help);
             } else {
                 mut help := copy_bytes("move it on every path or on none, or copy it (`");
@@ -12118,6 +12151,25 @@ fn fail_unusable(c: &mut C, place: u64) {
                 push_bytes(&mut help, "` by value moves it; to call and forward the same callback more than once, take `&Fn(...)` in the helper and pass `&");
                 push_bytes(&mut help, name);
                 push_bytes(&mut help, "`");
+                diag_help(&mut c, help);
+            } else if pty_is_mut_ref {
+                mut help := copy_bytes("passing `&mut` by value moves it; reborrow it instead (`&mut ");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, ".*`)");
+                diag_help(&mut c, help);
+            } else if pty_is_ref {
+                mut help := copy_bytes("`");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` is already a shared reference and cannot be cloned or re-borrowed with `&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`");
+                diag_help(&mut c, help);
+            } else if pty_is_linear {
+                mut help := copy_bytes("a `$linear` value cannot be cloned; borrow it (`&");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "` / `&mut ");
+                push_bytes(&mut help, name);
+                push_bytes(&mut help, "`) before consuming it");
                 diag_help(&mut c, help);
             } else {
                 mut help := copy_bytes("copy it (`");
@@ -25668,6 +25720,29 @@ fn intern_env(
             h = (h + 1) & mask;
         }
     }
+    while c.ty_depth.len() < c.types.len() {
+        c.ty_depth.push(1);
+    }
+    mut nd: u64 = 1;
+    if types::arg_is_type(k) && (k != types::TY_SPEC) && (arg < c.ty_depth.len()) {
+        d0 := c.ty_depth[arg] + 1;
+        if d0 > nd {
+            nd = d0;
+        }
+    }
+    for ai in args.len() {
+        a := args[ai];
+        if a < c.ty_depth.len() {
+            da := c.ty_depth[a] + 1;
+            if da > nd {
+                nd = da;
+            }
+        }
+    }
+    if nd > 64 {
+        fail(&mut c, "recursive generic type exceeds maximum nesting depth (polymorphic recursion is not supported)");
+    }
+    c.ty_depth.push(nd);
     c.types.push(Ty { kind: k, arg: arg, mode: mode, regions: regions, args: args, env: env });
     return c.types.len() - 1;
 }
@@ -36089,10 +36164,14 @@ fn handle_declaration(c: &mut C, pass: u64) {
 // reference (it points at a record, it does not hold one), and `T?` - Option is an enum whose `None`
 // is a value, so `next: T?` is how a recursive record is spelled here.
 // `decl` refuses a record that contains itself by value (docs/design/frontend-robustness.md).
-fn needs_type(c: &mut C, target: u64, ty: u64, seen: &[u64], depth: u64) -> bool {
-    if (64 <= depth) || (ty == 0) || !is_type_id(ty) {
+fn needs_type(c: &mut C, target: u64, ty0: u64, seen: &[u64], depth: u64) -> bool {
+    if 512 <= depth {
+        return true;
+    }
+    if (ty0 == 0) || !is_type_id(ty0) {
         return false;
     }
+    ty := base_type(&mut c, ty0);
     k := ty_kind(&mut c, ty);
     if k == types::TY_ARRAY {
         // Fixed arrays `[N]T` always have `N >= 1` and hold `T` inline by value.
@@ -36117,9 +36196,8 @@ fn needs_type(c: &mut C, target: u64, ty: u64, seen: &[u64], depth: u64) -> bool
     return false;
 }
 fn needs_record(c: &mut C, target: u64, ty: u64, seen: &[u64], depth: u64) -> bool {
-    // A record graph deeper than this is not a person's program, and the walk is only a diagnostic.
-    if 64 <= depth {
-        return false;
+    if 512 <= depth {
+        return true;
     }
     for i in seen.len() {
         if seen[i] == ty {
@@ -36157,6 +36235,55 @@ fn needs_record(c: &mut C, target: u64, ty: u64, seen: &[u64], depth: u64) -> bo
         return all;
     }
     return any;
+}
+// Post-header pass: re-check all records once every forward-declared generic wrapper and type
+// alias has populated fields so forward-declared cycles (e.g. `Inf -> Wrap<Inf>` before `Wrap`)
+// reject cleanly before layout/ABI runs.
+fn check_all_record_cycles(c: &mut C) {
+    none := []u64();
+    nd := c.decls.len();
+    for d in nd {
+        count := c.decls[d].count;
+        if (count == 0) || same(c.decls[d].module, ".tuple") {
+            continue;
+        }
+        first := c.decls[d].first;
+        is_enum := c.decls[d].is_enum;
+        mut any_needs := false;
+        mut all_need := true;
+        mut field_name := []u8();
+        for i in count {
+            fty := c.fields[first + i].ty;
+            if needs_type(&mut c, d, fty, &none, 1) {
+                any_needs = true;
+                if field_name.len() == 0 {
+                    field_name = c.fields[first + i].name.clone();
+                }
+            } else {
+                all_need = false;
+            }
+        }
+        mut impossible := any_needs;
+        if is_enum != 0 {
+            impossible = any_needs && all_need;
+        }
+        if impossible {
+            name := c.decls[d].name.clone();
+            mut said := copy_bytes("`");
+            push_bytes(&mut said, name);
+            push_bytes(&mut said, "` contains itself by value: ");
+            if is_enum != 0 {
+                push_bytes(&mut said, "every variant carries the record itself, so no value of it can be built. Give it a variant with no payload, or hold the record behind a reference");
+            } else {
+                push_bytes(&mut said, "the field `");
+                push_bytes(&mut said, field_name);
+                push_bytes(&mut said, "` carries the record itself, so no value of it can be built. Break the cycle with an optional field (`");
+                push_bytes(&mut said, name);
+                push_bytes(&mut said, "?`, whose value can be `None`), a reference, or a vector");
+            }
+            fail(&mut c, said);
+        }
+    }
 }
 fn decl(c: &mut C, pass: u64) {
     is_enum := is(&mut c, "enum").u64();
@@ -41052,6 +41179,8 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         zip_adapters: copy_numbers(&s.zip_adapters),
         layout_memo: copy_numbers(&s.layout_memo),
         layout_offsets: [][]u64(),
+        layout_visiting: []u64(),
+        ty_depth: copy_numbers(&s.ty_depth),
         enum_layouts: [][]u64(),
         export_fret: s.export_fret,
         cb_thunked: s.cb_thunked,
@@ -61675,6 +61804,12 @@ fn field_layout(c: &mut C, alias: u64) -> u64 {
     if c.layout_offsets[ty].len() == count + 2 {
         return ty;
     }
+    for vi in c.layout_visiting.len() {
+        if c.layout_visiting[vi] == ty {
+            fail(&mut c, "recursive type has infinite size");
+        }
+    }
+    c.layout_visiting.push(ty);
     // Entries: each field's byte offset * 2 + 1 when it is held inline, then the end of the last
     // field * 2, then the record's alignment.
     packed := c.decls[d].is_packed != 0;
@@ -61755,6 +61890,9 @@ fn field_layout(c: &mut C, alias: u64) -> u64 {
     table.push(at * 2);
     table.push(align);
     c.layout_offsets[ty] = table;
+    if c.layout_visiting.len() != 0 {
+        _ := c.layout_visiting.pop();
+    }
     return ty;
 }
 // A plain record: a struct or tuple with no `Drop`, whose every field is a number, a bool, a char,
@@ -74629,13 +74767,7 @@ fn fstring_into(c: &mut C, acc: u64) -> bool {
         b := src[i];
         if b == 92 {
             // An escape is decoded with its run; `\u{...}` holds braces that open no hole.
-            if (i + 2 < close) && (src[i + 1] == 117) && (src[i + 2] == 123) {
-                i += 3;
-                while (i < close) && (src[i] != 125) {
-                    i += 1;
-                }
-            }
-            i += 2;
+            i = lexer::fstring_skip_escape(&src, i, close);
             continue;
         }
         mut next := 0;
@@ -74844,13 +74976,7 @@ fn print_fstring(c: &mut C, newline: u64) {
     while i < close {
         b := src[i];
         if b == 92 {
-            if (i + 2 < close) && (src[i + 1] == 117) && (src[i + 2] == 123) {
-                i += 3;
-                while (i < close) && (src[i] != 125) {
-                    i += 1;
-                }
-            }
-            i += 2;
+            i = lexer::fstring_skip_escape(&src, i, close);
             continue;
         }
         mut next := 0;
@@ -74934,6 +75060,22 @@ fn fstring_spec_colon(text: &[u8], from: u64, to: u64) -> u64 {
             depth += 1;
         } else if ((b == 41) || (b == 93) || (b == 125)) && (depth != 0) {
             depth -= 1;
+        } else if (b == 34) && (i > from) && (text[i - 1] == 102) && ((i - 1 == from) || !ln_word_byte(text[i - 2])) {
+            // Nested `f"..."` inside a hole: skip as a whole so `:` inside its holes/strings cannot split the outer spec.
+            mut nb := 0;
+            q := lexer::fstring_end(text, i - 1, &mut nb);
+            if (nb == 0) && (q > i) && (q <= to) {
+                i = q;
+                continue;
+            }
+            mut j := i + 1;
+            while (j < to) && (text[j] != b) {
+                if text[j] == 92 {
+                    j += 1;
+                }
+                j += 1;
+            }
+            i = j;
         } else if (b == 34) || (b == 39) {
             // A string or a character literal: skipped to its closing quote.
             mut j := i + 1;
@@ -82802,6 +82944,262 @@ fn inherent_takes_by_value(c: &mut C, name: &[u8], ty: u64) -> bool {
     }
     return false;
 }
+// Whether `name` is moved/consumed inside any `{ ... }` hole of an f-string slice `src[body_start..body_end]`.
+// Formatting a bare binding (`f"{s}"`) borrows it; passing it to a call (`f"{eat(s)}"`), calling an
+// `FnOnce`, calling a by-value method, or moving it inside a block hole gives it away.
+fn capture_given_away_fstring(c: &mut C, name: &[u8], src: &[u8], body_start: u64, body_end: u64, ty: u64, once_callee: bool, depth: u64) -> bool {
+    if (body_end <= body_start) || (16 <= depth) {
+        return false;
+    }
+    mut i := body_start;
+    while i < body_end {
+        b := src[i];
+        if b == 92 {
+            i = lexer::fstring_skip_escape(src, i, body_end);
+            continue;
+        }
+        if ((b == 123) || (b == 125)) && (i + 1 < body_end) && (src[i + 1] == b) {
+            i += 2;
+            continue;
+        }
+        if b != 123 {
+            i += 1;
+            continue;
+        }
+        mut bad := 0;
+        stop := lexer::fstring_hole_end(src, i, &mut bad);
+        if (bad != 0) || (stop <= i + 1) || (stop > body_end + 1) {
+            return false;
+        }
+        colon := fstring_spec_colon(src, i + 1, stop - 1);
+        code_end := if colon != 0 { colon } else { stop - 1 };
+        hole := src[i + 1..code_end].to_vec();
+        toks := lexer::tokenize(&hole);
+        mut ntok := toks.len();
+        if (ntok > 0) && (toks[ntok - 1].kind == 0) {
+            ntok -= 1;
+        }
+        if !((ntok == 1) && (toks[0].kind == 1) && same(hole[toks[0].start..toks[0].end], name)) {
+            for ti in ntok {
+                tk := toks[ti].kind;
+                if tk == 8 {
+                    hst := toks[ti].start;
+                    hen := toks[ti].end;
+                    if (hen > hst + 3) && capture_given_away_fstring(&mut c, name, &hole, hst + 2, hen - 1, ty, once_callee, depth + 1) {
+                        return true;
+                    }
+                    continue;
+                }
+                if (tk != 1) || !same(hole[toks[ti].start..toks[ti].end], name) {
+                    continue;
+                }
+                pk := if ti > 0 { toks[ti - 1].kind } else { 0 };
+                nk := if ti + 1 < ntok { toks[ti + 1].kind } else { 0 };
+                if (pk == 46) || (pk == 260) || (pk == 38) || (pk == 281) || (nk == 260) {
+                    continue;
+                }
+                if nk == 58 {
+                    mut in_br := false;
+                    mut d: i64 = 0;
+                    mut bj := ti;
+                    while bj > 0 {
+                        bj -= 1;
+                        bk := toks[bj].kind;
+                        if (bk == 41) || (bk == 93) || (bk == 125) {
+                            d += 1;
+                        } else if (bk == 40) || (bk == 91) || (bk == 123) {
+                            if d == 0 {
+                                in_br = bk == 91;
+                                break;
+                            }
+                            d -= 1;
+                        } else if (d == 0) && (bk == 59) {
+                            break;
+                        }
+                    }
+                    if !in_br {
+                        continue;
+                    }
+                }
+                if nk == 40 {
+                    if once_callee {
+                        return true;
+                    }
+                    continue;
+                }
+                if nk == 46 {
+                    if (ti + 3 < ntok) && (toks[ti + 2].kind == 1) && ((toks[ti + 3].kind == 40) || (toks[ti + 3].kind == 60)) {
+                        mname := hole[toks[ti + 2].start..toks[ti + 2].end].to_vec();
+                        bt := base_type(&mut c, ty);
+                        bk := ty_kind(&mut c, bt);
+                        if (bk == 38) && same(mname, "into_inner") {
+                            return true;
+                        }
+                        if (bk == 8) || (bk == 39) {
+                            if method_takes_by_value(&mut c, mname, bt) {
+                                return true;
+                            }
+                        } else if inherent_takes_by_value(&mut c, mname, bt) {
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                if (nk == 91) || is_comparison(nk) || is_comparison(pk) || (nk == 61) || ((261 < nk) && (nk < 268)) {
+                    continue;
+                }
+                if (pk == 1) && same(hole[toks[ti - 1].start..toks[ti - 1].end], "match") {
+                    continue;
+                }
+                if (pk == 1) && (same(hole[toks[ti - 1].start..toks[ti - 1].end], "mut") || same(hole[toks[ti - 1].start..toks[ti - 1].end], "copy")) {
+                    continue;
+                }
+                if (pk == 1) && same(hole[toks[ti - 1].start..toks[ti - 1].end], "in") {
+                    k := ty_kind(&mut c, base_type(&mut c, ty));
+                    if (k == 3) || (k == 4) || (k == 5) || (k == 6) || (k == 27) || (k == 32) {
+                        continue;
+                    }
+                }
+                return true;
+            }
+        }
+        i = stop;
+    }
+    return false;
+}
+// Whether `name` is mutated inside any `{ ... }` hole of an f-string slice `src[body_start..body_end]`.
+fn capture_written_in_fstring(c: &mut C, name: &[u8], src: &[u8], body_start: u64, body_end: u64, ty: u64, depth: u64) -> bool {
+    if (body_end <= body_start) || (16 <= depth) {
+        return false;
+    }
+    mut i := body_start;
+    while i < body_end {
+        b := src[i];
+        if b == 92 {
+            i = lexer::fstring_skip_escape(src, i, body_end);
+            continue;
+        }
+        if ((b == 123) || (b == 125)) && (i + 1 < body_end) && (src[i + 1] == b) {
+            i += 2;
+            continue;
+        }
+        if b != 123 {
+            i += 1;
+            continue;
+        }
+        mut bad := 0;
+        stop := lexer::fstring_hole_end(src, i, &mut bad);
+        if (bad != 0) || (stop <= i + 1) || (stop > body_end + 1) {
+            return false;
+        }
+        colon := fstring_spec_colon(src, i + 1, stop - 1);
+        code_end := if colon != 0 { colon } else { stop - 1 };
+        hole := src[i + 1..code_end].to_vec();
+        toks := lexer::tokenize(&hole);
+        mut ntok := toks.len();
+        if (ntok > 0) && (toks[ntok - 1].kind == 0) {
+            ntok -= 1;
+        }
+        for ti in ntok {
+            tk := toks[ti].kind;
+            if tk == 8 {
+                hst := toks[ti].start;
+                hen := toks[ti].end;
+                if (hen > hst + 3) && capture_written_in_fstring(&mut c, name, &hole, hst + 2, hen - 1, ty, depth + 1) {
+                    return true;
+                }
+                continue;
+            }
+            if (tk != 1) || !same(hole[toks[ti].start..toks[ti].end], name) {
+                continue;
+            }
+            pk := if ti > 0 { toks[ti - 1].kind } else { 0 };
+            if (pk == 46) || (pk == 260) {
+                continue;
+            }
+            if (ti > 1) && (toks[ti - 2].kind == 38) && same(hole[toks[ti - 1].start..toks[ti - 1].end], "mut") {
+                return true;
+            }
+            mut pj := ti + 1;
+            while pj < ntok {
+                pkj := toks[pj].kind;
+                if pkj == 46 {
+                    if (pj + 1 < ntok) && ((toks[pj + 1].kind == 1) || (toks[pj + 1].kind == 42)) {
+                        pj += 2;
+                        continue;
+                    }
+                    break;
+                }
+                if pkj == 91 {
+                    mut bd := 1;
+                    pj += 1;
+                    while (pj < ntok) && (bd != 0) {
+                        if toks[pj].kind == 91 { bd += 1; }
+                        else if toks[pj].kind == 93 { bd -= 1; }
+                        pj += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            if (pj < ntok) && is_assign_kind(toks[pj].kind) {
+                return true;
+            }
+            if (ti + 1 < ntok) && (toks[ti + 1].kind == 40) {
+                mut callee := ty;
+                if ty_kind(&mut c, callee) == 7 {
+                    callee = spec_closure_alias(&mut c, ty_arg(&mut c, callee));
+                }
+                if ty_kind(&mut c, callee) != 20 {
+                    callee = param_callable(&mut c, callee);
+                }
+                if (callee != NO_TYPE) && (ty_kind(&mut c, callee) == 20) && ((ty_mode(&mut c, callee) & CLOSURE_FNMUT) != 0) {
+                    return true;
+                }
+            }
+            if (ti + 3 < ntok) && (toks[ti + 1].kind == 46) && (toks[ti + 2].kind == 1) && (toks[ti + 3].kind == 40) {
+                bt := base_type(&mut c, ty);
+                k0 := ty_kind(&mut c, bt);
+                if !(((k0 == 5) || (k0 == 7) || (k0 == 27)) && (ty_mode(&mut c, bt) == 0)) {
+                    m := hole[toks[ti + 2].start..toks[ti + 2].end].to_vec();
+                    if same(m, "cptr_mut") || same(m, "mut_ptr") {
+                        return true;
+                    }
+                    mut recv := bt;
+                    if k0 == 7 {
+                        recv = base_type(&mut c, ty_arg(&mut c, bt));
+                    } else if k0 == 38 {
+                        if same(m, "into_inner") || same(m, "as_mut") {
+                            return true;
+                        }
+                        if !same(m, "as_ref") {
+                            recv = base_type(&mut c, ty_arg(&mut c, bt));
+                        }
+                    }
+                    k := ty_kind(&mut c, recv);
+                    if (k == 11) && !same(m, "into_inner") {
+                        continue;
+                    }
+                    if (k == 8) || (k == 39) {
+                        sr := struct_method_access(&mut c, m, recv);
+                        if sr == 1 { continue; }
+                        if sr == 2 { return true; }
+                    }
+                    ir := inherent_type_access(&mut c, m, recv);
+                    if ir == 1 { continue; }
+                    if ir == 2 { return true; }
+                    if builtin_readonly_method(&mut c, m, recv) { continue; }
+                    if (k != 8) && (k != 20) && read_only_method(m) { continue; }
+                    ia := interface_method_access(&mut c, m, recv);
+                    if ia == 1 { continue; }
+                    return true;
+                }
+            }
+        }
+        i = stop;
+    }
+    return false;
+}
 fn capture_given_away(c: &mut C, name: &[u8], from: u64, to: u64, ty: u64) -> bool {
     once_callee := (ty_kind(&mut c, ty) == 20) && ((ty_mode(&mut c, ty) & CLOSURE_ONCE) != 0);
     // A reference, view or slice passed on by name is reborrowed, not given away.
@@ -82809,7 +83207,19 @@ fn capture_given_away(c: &mut C, name: &[u8], from: u64, to: u64, ty: u64) -> bo
         return false;
     }
     for i in from..to {
-        if (kind_at(&mut c, i) != 1) || !same(tok_text(&mut c, i), name) {
+        ki := kind_at(&mut c, i);
+        if ki == 8 {
+            st := c.toks[i].start;
+            en := c.toks[i].end;
+            if (en > st + 3) && fstring_mentions(&c.src, st + 2, en - 1, name, 0) {
+                fs := c.src[st..en].to_vec();
+                if capture_given_away_fstring(&mut c, name, &fs, 2, fs.len() - 1, ty, once_callee, 0) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if (ki != 1) || !same(tok_text(&mut c, i), name) {
             continue;
         }
         pk := kind_at(&mut c, i - 1);
@@ -83367,7 +83777,28 @@ fn closure_literal(c: &mut C) -> Val {
     }
     i = start;
     while i < end {
-        if kind_at(&mut c, i) == 1 {
+        ki := kind_at(&mut c, i);
+        if ki == 8 {
+            st := c.toks[i].start;
+            en := c.toks[i].end;
+            if en > st + 3 {
+                fs := c.src[st..en].to_vec();
+                for ci in captures.len() {
+                    if written[ci] == 0 {
+                        cname := captures[ci].clone();
+                        if fstring_mentions(&fs, 2, fs.len() - 1, cname, 0) {
+                            local := find_local(&mut c, cname);
+                            if local != 0 {
+                                ty := local_ty(&mut c, local - 1);
+                                if capture_written_in_fstring(&mut c, cname, &fs, 2, fs.len() - 1, ty, 0) {
+                                    written[ci] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if ki == 1 {
             name := tok_text(&mut c, i);
             j := capture_index(&captures, name);
             if j != 0 {
@@ -84017,8 +84448,14 @@ fn materialize_outer_capture(
         mut writes := want_how == CAPTURE_EXCLUSIVE;
         if !writes {
             for q in scan_from..scan_to {
-                if (kind_at(&mut c, q) == 1) && same(tok_text(&mut c, q), name) && capture_written_at(&mut c, q, scan_to, inner_ty) {
+                kq := kind_at(&mut c, q);
+                if (kq == 1) && same(tok_text(&mut c, q), name) && capture_written_at(&mut c, q, scan_to, inner_ty) {
                     writes = true;
+                } else if (kq == 8) && (c.toks[q].end > c.toks[q].start + 3) && fstring_mentions(&c.src, c.toks[q].start + 2, c.toks[q].end - 1, name, 0) {
+                    fs := c.src[c.toks[q].start..c.toks[q].end].to_vec();
+                    if capture_written_in_fstring(&mut c, name, &fs, 2, fs.len() - 1, inner_ty, 0) {
+                        writes = true;
+                    }
                 }
             }
         }
@@ -84078,8 +84515,14 @@ fn materialize_outer_capture(
     mut writes := want_how == CAPTURE_EXCLUSIVE;
     if !writes {
         for q in scan_from..scan_to {
-            if (kind_at(&mut c, q) == 1) && same(tok_text(&mut c, q), name) && capture_written_at(&mut c, q, scan_to, inner_ty) {
+            kq := kind_at(&mut c, q);
+            if (kq == 1) && same(tok_text(&mut c, q), name) && capture_written_at(&mut c, q, scan_to, inner_ty) {
                 writes = true;
+            } else if (kq == 8) && (c.toks[q].end > c.toks[q].start + 3) && fstring_mentions(&c.src, c.toks[q].start + 2, c.toks[q].end - 1, name, 0) {
+                fs := c.src[c.toks[q].start..c.toks[q].end].to_vec();
+                if capture_written_in_fstring(&mut c, name, &fs, 2, fs.len() - 1, inner_ty, 0) {
+                    writes = true;
+                }
             }
         }
     }
@@ -118768,6 +119211,8 @@ pub fn run_compiler() -> u64 {
         result_dest: 0,
         layout_memo: []u64(),
         layout_offsets: [][]u64(),
+        layout_visiting: []u64(),
+        ty_depth: []u64(),
         enum_layouts: [][]u64(),
         export_fret: 0,
         cb_thunked: 0,
@@ -120290,6 +120735,7 @@ pub fn run_compiler() -> u64 {
             default_methods(&mut c, 2);
             c.headers_complete = 1;
             c.impls_known = 1;
+            check_all_record_cycles(&mut c);
             check_interfaces(&mut c);
             validate_type_constraints(&mut c);
             resolve_all_pending(&mut c);

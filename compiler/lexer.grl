@@ -620,6 +620,25 @@ fn prescan_code(text: &[u8], st: &mut Prescan, top_level: bool) {
 // `{c == '}'}` close where a reader expects. A raw string or a comment (`//`, `/*`) inside a hole is
 // refused (`bad` 993): neither can be scanned without the parser. `bad` is 995 for a raw control byte in the
 // literal text and 996 when the f-string never closes; it is left alone otherwise.
+// Advances `i` past one backslash escape starting at `source[i] == '\\'` inside an f-string's
+// literal text (bounded by `end`). `\u{...}` stops one byte past its closing `}`; any other
+// escape skips two bytes. Shared across lexer and native f-string scanners so none can desync.
+pub fn fstring_skip_escape(source: &[u8], i: u64, end: u64) -> u64 {
+    if (i + 2 < end) && (source[i + 1] == 117) && (source[i + 2] == 123) {
+        mut j := i + 3;
+        while (j < end) && (source[j] != 125) {
+            j += 1;
+        }
+        if j < end {
+            return j + 1;
+        }
+        return end;
+    }
+    if i + 2 <= end {
+        return i + 2;
+    }
+    return end;
+}
 pub fn fstring_end(source: &[u8], open: u64, bad: &mut u64) -> u64 {
     size := source.len();
     mut i := open + 2;
@@ -629,7 +648,7 @@ pub fn fstring_end(source: &[u8], open: u64, bad: &mut u64) -> u64 {
             return i + 1;
         }
         if b == 92 {
-            i = i + 2;
+            i = fstring_skip_escape(source, i, size);
             continue;
         }
         if (b == 123) && (i + 1 < size) && (source[i + 1] == 123) {
@@ -758,7 +777,7 @@ pub fn fstring_code(source: &[u8], open: u64, end: u64) -> []u8 {
     while (i + 1 < end) && (bad == 0) {
         b := source[i];
         if b == 92 {
-            i = i + 2;
+            i = fstring_skip_escape(source, i, end - 1);
             continue;
         }
         if (b == 123) && (source[i + 1] == 123) {
