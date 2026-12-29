@@ -7,7 +7,10 @@ by default. To let callers reuse a value after passing it by value, write, for e
 implement `Drop`. A record literal can use field punning: when a variable
 already has the field's name, write `Message { body, label }` instead of repeating
 `body: body, label: label`. Moving one owned field does not move its siblings; the remaining fields
-are still released when the record ends.
+are still released when the record ends. Records can also be destructured into local bindings:
+shorthand `{ x, y } := rec;` binds only the listed fields (omitting the rest, with optional
+`, ..`), whereas a typed pattern `Rec { x, y } := rec;` or `match` arm `Rec { x, y } => ...`
+requires every field unless ended with `, ..`.
 
 {{example:records}}
 

@@ -370,7 +370,7 @@ fn main() {
 | `x: T = expr;` | Immutable binding with explicit type. |
 | `mut x: T = expr;` | Mutable binding with explicit type. |
 | `(a, b) := pair;` | Tuple destructuring (`a, b := ...` without parentheses is rejected). |
-| `{ x, y } := rec;` | Record destructuring into local bindings. |
+| `{ x, y } := rec;` | Record destructuring into local bindings; shorthand `{ x, y }` omits unmentioned fields (optional `, ..` is also accepted), while typed `Rec { x, y } := rec;` or `match` arms `Rec { x, y } => ...` require every field unless ended with `, ..`. |
 | `(l, r) := split_at_mut(&mut v[..], mid);` | Splits an exclusive slice view into two disjoint `&mut [T]` halves (`&mut v` alone is rejected; pass `&mut v[..]` or `&mut v[a..b]`). |
 
 - Bare `x = expr;` is always assignment to an existing `mut` binding (E0005 if not `mut`).
