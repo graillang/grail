@@ -235,3 +235,12 @@ release prover checks + 32-case smoke+resume PASS) ran on `archlinux` (`GATE4_JO
 to **38,400 clean generated programs** (75 complete rounds of 256 valid + 256 paired 1-edit
 invalid programs; **0 failures**, 0 retries — >7.6x the approved 5,000 bar, on top of the prior
 666,624-program run on `5aba198c6`). Gate 4 (`L352`) is **CLOSED**.
+
+Subsequent polish pins on `archlinux` (`GATE4_JOBS=14`, release prover checks + 32-case smoke+resume
+PASS on each) re-verified Gate 4 from zero above the 5,000 bar:
+- `862e3882c` (`862e3882c0c414ab6aeae5d744c9b7a05458b409`, `grail-release` SHA-256
+  `c6c55316f73babce63289b10750bab47a2edb52a0f7b2d14cc3a523245980224`): **5,120 clean generated
+  programs** (10 rounds, **0 failures**, 0 retries).
+- `f61b6891b` (`f61b6891be2839d840a203b68df6754a3693ca66`, `grail-release` SHA-256
+  `87a3642271689e33ef25e2d794f362ceeceeecfc4ede8c50374c8c2ceea9af53`): **5,120 clean generated
+  programs** (10 rounds, **0 failures**, 0 retries). Gate 4 (`L352`) is **CLOSED** on `f61b6891b`.

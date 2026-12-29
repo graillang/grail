@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Gate 5 Trial 55 CLEAN (1/2 consecutive on `f61b6891b`) verbatim archive (`docs/design/newcomer-trial-phase8-t55.md`) & Gate 4 (`L352`) CLOSED on `f61b6891b`:**
+  - **Trial 55 CLEAN (1/2):** Pure `openai/gpt-6.3-astra` `max` (5/5 sessions, 0 fallbacks), 4/4 official grader PASS, 4/4 independent verification (17/17 tests) PASS, 12/12 zero-warning `fmt`/`check`/`build`, 0/0/0 checkout diff across 13,662 entries, **0 `doc` / 0 `limitation` / 0 `bug` / 0 `poor-message`** (SHA-256 `18680ccf4b21bbc5b58b9fe0bb9bf61e357a616c6b5d6c55ff9159a81fa05b17`).
+  - **Gate 4 (`L352`) CLOSED on `f61b6891b`:** 5,120 clean generated programs with 0 failures (`grail-release` SHA-256 `87a3642271689e33ef25e2d794f362ceeceeecfc4ede8c50374c8c2ceea9af53`, release prover checks + 32-case smoke+resume PASS), exceeding the owner-approved 5,000 re-pin bar (on top of 666,624 on `5aba198c6`, 38,400 on `259a26402`, and 5,120 on `862e3882c`).
+
 - **Trial 54 fixes (`M1`, `D1`, `D2`, `compiler/native.grl`, `compiler/cli.grl`, `docs/reference.md`, `book/chapters/refinements.md`, `tools/test-cli.mjs`) & verbatim Trial 54 archive (`docs/design/newcomer-trial-phase8-t54.md`):**
   - **Actionable empty capture-list diagnostic (`M1`, `compiler/native.grl`):** Empty closure capture lists (`[] |...|`, `[] || ...`) and empty local-function capture lists (`[] fn name(...)`) now highlight `[` and emit `empty closure capture list \`[]\` is not allowed` / `empty capture list \`[]\` is not allowed` with help to omit `[]` directly instead of the misleading vector-literal hint (`[]u64()`).
   - **Complete `--report effects` selector synopses (`D1`, `compiler/cli.grl`, `docs/reference.md`):** Documented all four selector forms (`effects[:FUNCTION|:EFFECT:FUNCTION|:declared] [--json]`) with summary, offending-path, inferred-dependency, and private-vs-`pub` notes in both `grail --help` and `docs/reference.md`.
