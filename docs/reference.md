@@ -258,12 +258,15 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   - **Typed enums:** `enum Mode: u8 { Opaque = 0, Alpha = 1 }`. Stored as the named integer
     discriminant; `.u8()` reads the value; `Mode::from_u8(x) -> Mode?` checks whether an integer
     matches a declared discriminant (fieldless untyped enums also provide `from_u8`..`from_u64`
-    by declaration ordinal); automatically `Copy`. Because an integer-backed discriminant could
-    carry an out-of-set representation across FFI or `unsafe`, matching a typed enum without a
-    trailing `_` arm emits a defensive invalid-discriminant `rt_abort` guard at the `match`
-    (visible in `--report effects:panic:FUNCTION`, e.g. `--report effects:panic:main::decode`, and rejected by `$no_panic`; replace the last named arm
-    with `_` — appending `_` after every named variant is rejected as unreachable — or use an
-    untyped enum when check-free `panic` reports are required).
+    by declaration ordinal); automatically `Copy`. An immutable value validated locally via
+    `Mode::from_u8(...)` (unwrapped with `??`, `if Some(m) :=`, `Some(m) := ... else`, or `match`)
+    or constructed from a variant literal matches exhaustively with named arms without emitting a
+    defensive panic guard (so it satisfies `$no_panic` and reports `panic 0`). Values of unknown
+    origin (function parameters, struct fields, or `extern "C"` / `unsafe` returns) keep a
+    defensive invalid-discriminant `rt_abort` guard on exhaustive named-arm `match` (visible in
+    `--report effects:panic:FUNCTION`, e.g. `--report effects:panic:main::choose`; replace the last
+    named arm with `_` — appending `_` after every named variant is rejected as unreachable — or
+    use an untyped enum when `$no_panic` is required on a parameter).
   - **Extensible enums:** `$non_exhaustive pub enum Kind { ... }`. Callers in other packages must
     include a `_` arm when matching; the defining package still matches exhaustively.
 - **Errors:** an ordinary struct or enum can be a typed failure. `error` is the owned,

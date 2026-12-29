@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Trial 41 fixes (`L1`, `P1`, `compiler/native.grl`, `docs/reference.md`) & verbatim Trial 41 archive:**
+  - **Check-free exhaustive `match` on locally validated typed enums (`L1`, `compiler/native.grl`, `docs/reference.md`):** Tracked immutable slots proven to hold a valid declared discriminant (`valid_enum_slots`, seeded by `Enum::from_uN` / `from_iN` unwrapped via `??`, `if Some(k) :=`, `Some(k) := ... else`, or `match`, and by variant literals, cleared on mutable bindings and never set for parameters/fields/FFI) so exhaustive named-arm `match` on a locally validated typed enum omits the defensive `rt_abort` guard (satisfying `$no_panic` and reporting `panic 0`) while values of unknown/FFI origin keep the defensive invalid-discriminant abort.
+  - **Exact generic arity in `E0021` constructor/call help (`P1`, `compiler/native.grl`):** Read `c.decls[own - 1].types` (and `c.funcs[f - 1].types` for free generic functions) instead of the caller's `c.tnames`, so `BTree::new()` on a two-parameter `struct BTree<K, V>` suggests `BTree<T1, T2>::new(...)` rather than one-parameter `BTree<T>::new(...)`.
+  - Archived Trial 41 verbatim at `docs/design/newcomer-trial-phase8-t41.md` (SHA-256 `8b3544a2...`, 5/5 `openai/gpt-6.3-astra` `max` audited, 4/4 official + 12/12 quality PASS, 0/0/0 checkout integrity) and added `t41-*` native + CLI regression tests.
+
 - **Gate 5 Trial 40 verbatim archive (docs-only; compiler/lib pin `b65e9f393` unchanged):**
   - Archived Trial 40 verbatim at `docs/design/newcomer-trial-phase8-t40.md` (SHA-256 `a793c3ac...`, 5/5 `openai/gpt-6.3-astra` `max` audited, 4/4 official + 12/12 quality PASS, 0 warnings, 0/0/0 checkout integrity across 13,628 entries, **0 Grail compiler/runtime/doc/limitation/poor-message findings**, 1 submission-only HTTP `HEAD /missing` body bug).
 

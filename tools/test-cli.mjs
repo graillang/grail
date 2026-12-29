@@ -3293,7 +3293,21 @@ fn main() { f(); }
     assert.equal(cr.status, 0, cr.stdout + cr.stderr);
     assert.ok(cr.stdout.includes('checks left in all included functions after optimisation (release):') && cr.stdout.includes('(0 in program modules,'), `Z2 release heading must distinguish program vs library/runtime:\n${cr.stdout}`);
   }
+  // Trial 41 L1 + P1: locally validated Kind::from_u8 exhaustive match has panic 0,
+  // while parameter match keeps defensive rt_abort; 2-param generic constructor help shows 2 slots.
+  const l1Path = join(t38dir, 'l1.grl');
+  writeFileSync(l1Path, 'enum Kind: u8 { Ping = 1, Data = 2, Ack = 3 }\n$no_alloc $no_panic fn dec(raw: u8) -> u64 {\n    k := Kind::from_u8(raw) ?? return 0;\n    match k { .Ping => 1, .Data => 2, .Ack => 3 }\n}\nfn main() { assert(dec(2) == 2); }\n');
+  const rl1 = spawnSync(grail, ['check', '--no-cache', l1Path, '--report', 'effects:main::dec'], { cwd: t38dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rl1.status, 0, rl1.stdout + rl1.stderr);
+  assert.ok(rl1.stdout.includes('main::dec: computed alloc 0 panic 0'), `L1: dec must report panic 0:\n${rl1.stdout}`);
+
+  const p1Path = join(t38dir, 'p1.grl');
+  writeFileSync(p1Path, 'struct BTree<K, V> { ks: []K, vs: []V }\nimpl<K, V> BTree<K, V> { fn new() -> BTree<K, V> { BTree { ks: [], vs: [] } } }\nfn main() { _ := BTree::new(); }\n');
+  const rp1 = spawnSync(grail, ['check', '--no-cache', p1Path], { cwd: t38dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rp1.status, 0);
+  assert.ok((rp1.stdout + rp1.stderr).includes('BTree<T1, T2>::new(...)'), `P1: expected 2-param help:\n${rp1.stdout}${rp1.stderr}`);
+
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 4;
+  checks += 6;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

@@ -1775,6 +1775,7 @@ struct C {
     // bindings preserve a target. Unknown/erased calls stay indirect.
     fnval_slots: []u64,
     fnval_syms: [][]u8,
+    valid_enum_slots: []u64,
     // Set while an argument moves into a call's callable parameter, which lends it for the call.
     cb_lend: u64,
     // The token after the start of an argument whose parameter lends a callable (lent_read), and
@@ -14998,6 +14999,9 @@ fn move_value(c: &mut C, v: Val) -> Val {
         target_sym := fnval_target(&c, v.t);
         fnval_note(&mut c, slot, target_sym);
     }
+    if (c.raw == 0) && (c.valid_enum_slots.len() != 0) && valid_enum_has(&c, v.t) {
+        valid_enum_mark(&mut c, slot);
+    }
     // A value typed by a generic signature (`Iter<T>`, T still a parameter), or a generic call's result
     // that captured its arguments' loans (captured_bonds: an `Iter<u64>` mapping references), may hold
     // borrows its type does not show; its loans move with it all the same.
@@ -16824,6 +16828,7 @@ fn pred_validate(c: &mut C, pred: Pred, names: &[[]u8], slots: &[u64], tys: &[u6
     saved_out_len := c.out.len();
     saved_next := c.next;
     saved_homes := types::take(&mut c.result_homes);
+    saved_valid_enum_slots := types::take(&mut c.valid_enum_slots);
     saved_label := c.label;
     saved_ref_next := c.ref_next;
     saved_fx_calls := c.fx_calls;
@@ -16907,6 +16912,7 @@ fn pred_validate(c: &mut C, pred: Pred, names: &[[]u8], slots: &[u64], tys: &[u6
     c.out.truncate(saved_out_len);
     c.next = saved_next;
     c.result_homes = saved_homes;
+    c.valid_enum_slots = saved_valid_enum_slots;
     c.label = saved_label;
     c.ref_next = saved_ref_next;
     c.fx_calls = saved_fx_calls;
@@ -37830,6 +37836,9 @@ fn bind(c: &mut C, name: []u8, ty: u64, id: u64, mutable: u64) {
             }
         }
     }
+    if mutable != 0 {
+        valid_enum_clear(&mut c, id);
+    }
     // Every binding goes through here, so this is where the facts about the shadowed name stop being
     // about anything - and where they come back, when the block that made the binding closes.
     pv_ir_shadow(&mut c, name);
@@ -42622,6 +42631,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         fnval_hint: NO_TYPE,
         fnval_slots: []u64(),
         fnval_syms: [][]u8(),
+        valid_enum_slots: []u64(),
         cb_lend: 0,
         cb_arg_at: 0,
         cb_call_arg: 0,
@@ -44167,6 +44177,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     c.result_homes.clear();
     c.fnval_slots.clear();
     c.fnval_syms.clear();
+    c.valid_enum_slots.clear();
     // Facts are keyed by the symbol this body will be lifted under, and the `rt_f32_op` ordinals
     // restart with it. Both are known before the signature is parsed, so parameters get facts too.
     mut label := name.clone();
@@ -58008,6 +58019,37 @@ fn fnval_note(c: &mut C, slot: u64, sym: []u8) {
         c.fnval_syms.push(sym);
     }
 }
+fn valid_enum_mark(c: &mut C, slot: u64) {
+    if (c.raw == 0) && (slot != 0) {
+        for i in c.valid_enum_slots.len() {
+            if c.valid_enum_slots[i] == slot {
+                return;
+            }
+        }
+        c.valid_enum_slots.push(slot);
+    }
+}
+fn valid_enum_has(c: &C, slot: u64) -> bool {
+    if slot == 0 {
+        return false;
+    }
+    for i in c.valid_enum_slots.len() {
+        if c.valid_enum_slots[i] == slot {
+            return true;
+        }
+    }
+    return false;
+}
+fn valid_enum_clear(c: &mut C, slot: u64) {
+    if slot == 0 {
+        return;
+    }
+    for i in c.valid_enum_slots.len() {
+        if c.valid_enum_slots[i] == slot {
+            c.valid_enum_slots[i] = 0;
+        }
+    }
+}
 fn fnval_target(c: &C, slot: u64) -> []u8 {
     mut i := c.fnval_slots.len();
     while i != 0 {
@@ -70098,6 +70140,9 @@ fn enum_from_int(c: &mut C, d: u64, name: &[u8], from_ty: u64) -> Val {
         slot = boxed_enum(&mut c, tag, payload, opt, enum_ty);
     }
     own(&mut c, slot, opt);
+    if typed {
+        valid_enum_mark(&mut c, slot);
+    }
     return val(slot, opt);
 }
 fn linear_enum_foreign(c: &C, d: u64) -> bool {
@@ -70342,6 +70387,7 @@ fn variant(c: &mut C, d: u64, name: &[u8], explicit: u64) -> Val {
         tty := nominal_type(&mut c, d);
         tslot := imm(&mut c, typed_enum_word(&mut c, d, k));
         own(&mut c, tslot, tty);
+        valid_enum_mark(&mut c, tslot);
         return val(tslot, tty);
     }
     tag := imm(&mut c, k);
@@ -71006,6 +71052,7 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     saved_origins := types::take(&mut c.origins);
     saved_next := types::replace(&mut c.next, 0);
     saved_homes := types::take(&mut c.result_homes);
+    saved_valid_enum_slots := types::take(&mut c.valid_enum_slots);
     saved_interior := types::take(&mut c.interior);
     saved_boxed := types::take(&mut c.boxed);
     saved_temps := types::take(&mut c.temps);
@@ -71129,6 +71176,7 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     c.origins = saved_origins;
     c.next = saved_next;
     c.result_homes = saved_homes;
+    c.valid_enum_slots = saved_valid_enum_slots;
     c.interior = saved_interior;
     c.boxed = saved_boxed;
     c.temps = saved_temps;
@@ -72912,16 +72960,18 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                 own := c.funcs[f - 1].owner;
                 if own <= c.decls.len() {
                     dname := c.decls[own - 1].name.clone();
+                    nt := c.decls[own - 1].types;
                     mut targs := copy_bytes("");
-                    if c.tnames.len() != 0 {
-                        for ti in c.tnames.len() {
+                    if nt <= 1 {
+                        push_bytes(&mut targs, "T");
+                    } else {
+                        for ti in nt {
                             if ti != 0 {
                                 push_bytes(&mut targs, ", ");
                             }
-                            push_bytes(&mut targs, c.tnames[ti]);
+                            push_bytes(&mut targs, "T");
+                            decimal(&mut targs, ti + 1);
                         }
-                    } else {
-                        push_bytes(&mut targs, "T");
                     }
                     mut h := copy_bytes("give the type's own arguments on the type: `");
                     push_bytes(&mut h, dname);
@@ -72933,7 +72983,23 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                     diag_help(&mut c, h);
                 }
             } else {
-                diag_help(&mut c, "write the type arguments on the call: `name<u64>(...)`");
+                fnt := c.funcs[f - 1].types;
+                mut h := copy_bytes("write the type arguments on the call: `");
+                push_bytes(&mut h, name);
+                push_bytes(&mut h, "<");
+                if fnt <= 1 {
+                    push_bytes(&mut h, "u64");
+                } else {
+                    for ti in fnt {
+                        if ti != 0 {
+                            push_bytes(&mut h, ", ");
+                        }
+                        push_bytes(&mut h, "T");
+                        decimal(&mut h, ti + 1);
+                    }
+                }
+                push_bytes(&mut h, ">(...)`");
+                diag_help(&mut c, h);
             }
             fail_at(&mut c, call_name_pos, "cannot infer function type argument");
         }
@@ -83803,6 +83869,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
     saved_origins := types::take(&mut c.origins);
     saved_next := types::replace(&mut c.next, 0);
     saved_homes := types::take(&mut c.result_homes);
+    saved_valid_enum_slots := types::take(&mut c.valid_enum_slots);
     // Slot numbers restart in the nested body, so what is known about this function's slots is set
     // aside with them.
     saved_interior := types::take(&mut c.interior);
@@ -83932,6 +83999,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
     c.origins = saved_origins;
     c.next = saved_next;
     c.result_homes = saved_homes;
+    c.valid_enum_slots = saved_valid_enum_slots;
     c.interior = saved_interior;
     c.boxed = saved_boxed;
     c.temps = saved_temps;
@@ -86205,6 +86273,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
         c.result_homes.clear();
         c.fnval_slots = []u64();
         c.fnval_syms = [][]u8();
+        c.valid_enum_slots = []u64();
         c.interior = []u64();
         c.boxed = []u64();
         c.temps = []u64();
@@ -91359,6 +91428,9 @@ fn pat_bind_owned(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0: u
             }
         }
         own(&mut c, bslot, ty0);
+        if (bmut == 0) && valid_enum_has(&c, slot) {
+            valid_enum_mark(&mut c, bslot);
+        }
         projected_source(&mut c, place_of(&mut c, owner_slot), bslot, ty0);
         out.names.push(p.name.clone());
         out.slots.push(bslot);
@@ -91569,6 +91641,9 @@ fn pat_bind_owned(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0: u
         pay := payload_load_keep(&mut c, slot, ty, pty, keep_copy);
         if !keep_copy {
             free_enum_shell(&mut c, slot, ty);
+        }
+        if is_option_storage(&mut c, ty) && (k == success_variant(&mut c, d)) && valid_enum_has(&c, slot) && (typed_enum(&mut c, pty) != NO_TYPE) {
+            valid_enum_mark(&mut c, pay);
         }
         if vkind == 1 {
             empty_idx := []u64();
@@ -91915,7 +91990,8 @@ fn unified_match(c: &mut C) {
     mut exits := ownership::new();
     mut have := 0;
     end_lbl := label(&mut c);
-    is_typed_e := (c.raw == 0) && (typed_enum(&mut c, xty) != NO_TYPE);
+    scrut_valid_enum := (c.raw == 0) && (typed_enum(&mut c, xty) != NO_TYPE) && (byref == 0) && valid_enum_has(&c, xt);
+    is_typed_e := (c.raw == 0) && (typed_enum(&mut c, xty) != NO_TYPE) && !scrut_valid_enum;
     mut trap_lbl := 0;
     mut need_trap := false;
     mut all_terminated := true;
@@ -91925,7 +92001,10 @@ fn unified_match(c: &mut C) {
         c.terminated = 0;
         is_last := (i + 1) == arms.len();
         pid := arms[i].pat_id;
-        last_is_irref := is_last && !arms[i].has_guard && ((arena.pats[pid].kind == patterns::PAT_WILD) || (arena.pats[pid].kind == patterns::PAT_BIND));
+        last_is_irref := is_last && !arms[i].has_guard
+            && ((arena.pats[pid].kind == patterns::PAT_WILD)
+                || (arena.pats[pid].kind == patterns::PAT_BIND)
+                || scrut_valid_enum);
         mut next_lbl := end_lbl;
         if !is_last {
             next_lbl = label(&mut c);
@@ -98365,7 +98444,11 @@ fn load_local_operand(c: &mut C, l0: u64, expected: u64, here_pos: u64) -> Val {
         }
     }
     v := field_path(&mut c, id, ty, 0);
-    return val(signed_word(&mut c, v.t, v.ty), v.ty);
+    sw := signed_word(&mut c, v.t, v.ty);
+    if (c.raw == 0) && (c.locals[l - 1].mutable == 0) && (v.t == id) && (sw != id) && valid_enum_has(&c, id) {
+        valid_enum_mark(&mut c, sw);
+    }
+    return val(sw, v.ty);
 }
 fn primary_int_lit_slow(c: &mut C, p: u64) -> Val {
     t := tok_text(&mut c, p);
@@ -100421,6 +100504,7 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
         diag_help(&mut c, "`??` discards the error and takes a fallback expression; use `match` to inspect the error, or `.context(...)` / `?` to wrap and propagate it");
         fail_at(&mut c, rstart, "`??` does not pass the error to a closure");
     }
+    mut rhs_valid_enum := false;
     if eat(&mut c, "return") {
         return_exit(&mut c, 3);
     } else if is(&mut c, "break") || is(&mut c, "continue") {
@@ -100440,17 +100524,23 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
                 loop_record_access(&mut c, dst_place, true);
                 ownership::initialize(&mut c.check, dst_place);
             }
+            rhs_valid_enum = valid_enum_has(&c, v.t);
             store_join_word(&mut c, v, slot, dst_place, &mut tgt, &mut tset);
         }
     }
     if c.terminated != 0 {
+        rhs_valid_enum = true;
         ownership::restore(&mut c.check, &yes);
     } else {
         ownership::merge(&mut c.check, &yes);
     }
     c.terminated = 0;
     mark(&mut c, end);
-    return finalize_join_value(&mut c, slot, ok_ty, dst_place, tgt, tset);
+    res := finalize_join_value(&mut c, slot, ok_ty, dst_place, tgt, tset);
+    if (shape == 3) && !borrowed && valid_enum_has(&c, xt) && rhs_valid_enum && (typed_enum(&mut c, ok_ty) != NO_TYPE) {
+        valid_enum_mark(&mut c, res.t);
+    }
+    return res;
 }
 fn binary(c: &mut C, k: u64, left: u64, right: u64, at: u64) -> u64 {
     mut p := 0;
@@ -104542,6 +104632,7 @@ fn loop_block_checked(c: &mut C, body_entry: &ownership::State) {
     // This pass discards its aggregate facts. It must not publish homes or
     // consume those of the emitted body, even if it takes different branches.
     saved_homes := types::take(&mut c.result_homes);
+    saved_valid_enum_slots := copy_numbers(&c.valid_enum_slots);
     saved_allow2 := types::replace(&mut c.loop_unbonded_allow, 0);
     saved_hit2 := types::replace(&mut c.loop_unbonded_hit, 0);
     saved_fakes2 := types::take(&mut c.loop_fake_loans);
@@ -104578,6 +104669,7 @@ fn loop_block_checked(c: &mut C, body_entry: &ownership::State) {
     c.quiet = saved_quiet;
     c.validating = saved_val;
     c.result_homes = saved_homes;
+    c.valid_enum_slots = saved_valid_enum_slots;
     c.loop_unbonded_allow = saved_allow2;
     c.loop_unbonded_hit = saved_hit2;
     c.loop_fake_loans = saved_fakes2;
@@ -108481,6 +108573,7 @@ fn local_type_item(c: &mut C) {
         saved_homes := types::take(&mut c.result_homes);
         sv_fnval_slots := types::take(&mut c.fnval_slots);
         sv_fnval_syms := types::take(&mut c.fnval_syms);
+        sv_valid_enum_slots := types::take(&mut c.valid_enum_slots);
         sv_facts_fn := types::take(&mut c.facts_fn);
         sv_fn_text_at := types::replace(&mut c.fn_text_at, 0);
         sv_pending_words := types::replace(&mut c.pending_words, 0);
@@ -108553,6 +108646,7 @@ fn local_type_item(c: &mut C) {
         c.result_homes = saved_homes;
         c.fnval_slots = sv_fnval_slots;
         c.fnval_syms = sv_fnval_syms;
+        c.valid_enum_slots = sv_valid_enum_slots;
         c.facts_fn = sv_facts_fn;
         c.fn_text_at = sv_fn_text_at;
         c.pending_words = sv_pending_words;
@@ -108630,6 +108724,7 @@ fn local_generic_fn(c: &mut C) {
     saved_homes := types::take(&mut c.result_homes);
     sv_fnval_slots := types::take(&mut c.fnval_slots);
     sv_fnval_syms := types::take(&mut c.fnval_syms);
+    sv_valid_enum_slots := types::take(&mut c.valid_enum_slots);
     sv_facts_fn := types::take(&mut c.facts_fn);
     sv_fn_text_at := types::replace(&mut c.fn_text_at, 0);
     sv_pending_words := types::replace(&mut c.pending_words, 0);
@@ -108668,6 +108763,7 @@ fn local_generic_fn(c: &mut C) {
     c.result_homes = saved_homes;
     c.fnval_slots = sv_fnval_slots;
     c.fnval_syms = sv_fnval_syms;
+    c.valid_enum_slots = sv_valid_enum_slots;
     c.facts_fn = sv_facts_fn;
     c.fn_text_at = sv_fn_text_at;
     c.pending_words = sv_pending_words;
@@ -121652,6 +121748,7 @@ pub fn run_compiler() -> u64 {
         fnval_hint: NO_TYPE,
         fnval_slots: []u64(),
         fnval_syms: [][]u8(),
+        valid_enum_slots: []u64(),
         cb_lend: 0,
         cb_arg_at: 0,
         cb_call_arg: 0,
