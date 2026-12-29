@@ -141,6 +141,8 @@ fn apply_once<a>(step: &a mut FnMut(u64) -> u64, start: u64) -> u64 {
 }
 ```
 
+For recursive traversal, an outer method taking `mut visit: FnMut(...)` starts with `self.root.walk(&mut visit)`, and a recursive helper taking `visit: &mut FnMut(...)` forwards `visit` (or `&mut visit`) to each child call.
+
 ## Calling once: `FnOnce`
 
 A closure whose body gives away a value it holds - returns it, stores it, passes it on - can run

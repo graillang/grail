@@ -187,7 +187,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
 - **Optional element access:** `s.get(i)`, `s.first()` and `s.last()` work on vectors and
   slices, including byte views. They return `(&T)?` without allocation or panic. The borrow
   cannot outlive the source. Use `s[i]` when an invalid index is a programming error.
-- **Byte-order helpers:** on `&[u8]` / `&mut [u8]`, the typed methods
+- **Byte-order (endianness) helpers:** on `&[u8]` / `&mut [u8]`, the little-endian (`_le`) and big-endian (`_be`) typed methods
   `load_u16_le(&self, at: u64) -> u16`, `load_u16_be(&self, at: u64) -> u16`,
   `load_u32_le(&self, at: u64) -> u32`, `load_u32_be(&self, at: u64) -> u32`,
   `load_u64_le(&self, at: u64) -> u64`, `load_u64_be(&self, at: u64) -> u64` read a fixed-width

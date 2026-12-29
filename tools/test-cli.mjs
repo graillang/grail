@@ -2025,6 +2025,22 @@ if (process.platform === 'linux') {
   }
   checks++;
 }
+// Trial 29 C3: `rt_view_free` must never read uninitialized stack memory below a frame view
+// in `fs::read` across default dev, `--fast`, and `--release` builds (checked via Valgrind when installed).
+if (process.platform === 'linux' && spawnSync('which', ['valgrind'], { encoding: 'utf8' }).status === 0) {
+  const dir = join(work, 't29-c3-fs-read-valgrind'); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'sample.txt'), 'hello world\n');
+  writeFileSync(join(dir, 'main.grl'), 'use fs;\nfn main() -> !() {\n    data := fs::read(b"sample.txt").context("read failed")?;\n    assert(!data.is_empty());\n    println(f"{data.len()}");\n}\n');
+  for (const [tag, extra] of [['dev', []], ['fast', ['--fast']], ['release', ['--release']]]) {
+    const bin = join(dir, `read-${tag}`);
+    const b = spawnSync(grail, ['build', '--no-cache', ...extra, 'main.grl', '-o', bin], { cwd: dir, encoding: 'utf8', timeout: 120_000 });
+    assert.equal(b.status, 0, `${tag} build failed: ${b.stdout}${b.stderr}`);
+    const vg = spawnSync('valgrind', ['--enable-debuginfod=no', '--track-origins=yes', '--error-exitcode=87', bin], { cwd: dir, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(vg.status, 0, `${tag} valgrind failed (rc=${vg.status}):\n${vg.stdout}\n${vg.stderr}`);
+    assert.equal(vg.stdout, '12\n');
+  }
+  checks++;
+}
 // Upward grail.toml discovery: project commands invoked from nested subdirectories find the
 // enclosing manifest, write output under <project>/target, and rebase relative `grail add --path`.
 {

@@ -67,14 +67,16 @@ A function that changes bytes takes `&mut [u8]`, and its caller writes `&mut dat
 ## Working with text
 
 Text values (`string`, `[]u8` and string literals) compare by content with `==` and `<`, join with
-`+`, and answer methods for everyday work: `contains`, `starts_with`, `ends_with`, `replace`,
-`to_upper`, `to_lower`, `is_empty` and `chars`. The rest are `strings` methods on the same text (resolved automatically on built-in text types
+`+`, and answer methods for everyday work: `contains`, `starts_with`, `ends_with`, `strip_prefix`,
+`strip_suffix`, `split_once`, `replace`, `to_upper`, `to_lower`, `is_empty` and `chars`. The rest are `strings` methods on the same text (resolved automatically on built-in text types
 without a `use strings;` import — `use strings;` is only needed for free functions like
 `strings::validate`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines` (returns `[]&str`), `split_whitespace`,
 `find`, `parse_u64`, `parse_i64`, `parse_f64`, `is_utf8`, `utf8_error`, `char_count`,
 `is_char_boundary`, `slice_chars`, `char_indices`, `to_text_lossy`, with `chunks`, `windows` and
-`push_char` on a byte vector and `join(sep)` on a vector of parts. A byte vector, a `string` and a
-view are all byte text, so `bytes.find(x)`, `text.find(x)` and `bytes[..].find(x)` are one method.
+`push_char` on a byte vector and `join(sep)` on a vector of parts (see `docs/reference.md` for every signature). A byte vector, a `string` and a
+view are all byte text, so `bytes.find(x)`, `text.find(x)` and `bytes[..].find(x)` are one method;
+likewise `strip_prefix` / `strip_suffix` return `(&str)?` on text or `(&[u8])?` on bytes, and `split_once`
+returns `(&str, &str)?` on text or `(&[u8], &[u8])?` on bytes without allocating.
 
 {{example:text-methods}}
 
@@ -128,7 +130,8 @@ An empty byte slice costs nothing: `v[..0]` is an empty slice of any existing ve
 empty `&[u8]` literal and `""` an empty `&str`, and `[]u8()` is an owned empty vector. A fixed
 array's length must be a positive constant, so `[0]u8` does not exist.
 
-Byte-order helpers on any `&[u8]` / `&mut [u8]` read and write fixed-width integers in one call:
+Byte-order (endianness) helpers on any `&[u8]` / `&mut [u8]` read and write fixed-width
+little-endian (`_le`) and big-endian (`_be`) integers in one call:
 `load_u16_le(&self, at: u64) -> u16`, `load_u16_be(&self, at: u64) -> u16`,
 `load_u32_le(&self, at: u64) -> u32`, `load_u32_be(&self, at: u64) -> u32`,
 `load_u64_le(&self, at: u64) -> u64`, `load_u64_be(&self, at: u64) -> u64`, and
