@@ -4,9 +4,9 @@ use llvm_mir;
 use native_mir;
 use host;
 
-fn has_sub(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.len() == 0 { return true; }
-    if needle.len() > hay.len() { return false; }
+fn find_sub(hay: &[u8], needle: &[u8]) -> u64 {
+    if needle.len() == 0 { return 0; }
+    if needle.len() > hay.len() { return hay.len(); }
     limit := hay.len() - needle.len() + 1;
     for i in limit {
         mut ok := true;
@@ -16,9 +16,13 @@ fn has_sub(hay: &[u8], needle: &[u8]) -> bool {
                 break;
             }
         }
-        if ok { return true; }
+        if ok { return i; }
     }
-    return false;
+    return hay.len();
+}
+
+fn has_sub(hay: &[u8], needle: &[u8]) -> bool {
+    return find_sub(hay, needle) < hay.len();
 }
 
 fn check(cond: bool, msg: &[u8]) {
@@ -205,7 +209,7 @@ pub fn main() -> u64 {
     // Explicit loc_id=0 on a check must stay 0 (never invent an origin from default_loc).
     _ := mir::emit_overflow_check(&mut m.funcs[fid_cvt], fb, t_u64, mir::OP_ADD, fx, fx, 888, 0);
     // A call with loc_id=0 in a debug-info function must still receive a synthetic line-0 !DILocation.
-    mut call_args := []u64[fx, fx];
+    call_args := []u64[fx, fx];
     _ := mir::emit_call(&mut m.funcs[fid_cvt], fb, t_u64, "checked_add_pub", &call_args, 0, 0);
     m.funcs[fid_cvt].default_loc = 0;
     _ := mir::emit_call(&mut m.funcs[fid_cvt], fb, t_u64, "checked_add_pub", &call_args, 0, 0);
@@ -225,8 +229,12 @@ pub fn main() -> u64 {
     check(em.error.len() == 0, "llvm_mir emit_module must succeed");
     ir := em.ir;
     check(has_sub(ir, "getelementptr inbounds %struct.Rec."), "must emit typed GEP inbounds on struct");
-    check(!has_sub(ir, "inttoptr"), "must emit ZERO inttoptr casts");
-    check(!has_sub(ir, "ptrtoint"), "must emit ZERO ptrtoint casts");
+    // Freestanding weak `memmove` runtime stub compares pointer order with ptrtoint; check user IR before the stubs.
+    stub_at := find_sub(ir, "define weak ptr @\"memset\"");
+    check(stub_at < ir.len(), "must emit freestanding weak memset/memcpy/memmove stubs");
+    user_ir := ir[..stub_at];
+    check(!has_sub(user_ir, "inttoptr"), "must emit ZERO inttoptr casts in user IR");
+    check(!has_sub(user_ir, "ptrtoint"), "must emit ZERO ptrtoint casts in user IR");
     check(has_sub(ir, "noundef nonnull readonly align 8 dereferenceable(16) %arg0"), "&Rec must have nonnull readonly");
     check(has_sub(ir, "noundef nonnull align 8 dereferenceable(16) %arg1"), "&CellRec must omit readonly (UnsafeCell)");
     check(has_sub(ir, "noundef noalias nonnull writeonly align 8 dereferenceable(8) %arg2"), "&out u64 must have noalias nonnull writeonly");
