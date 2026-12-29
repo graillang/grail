@@ -3108,4 +3108,40 @@ fn main() { f(); }
   rmSync(t31dir, { recursive: true, force: true });
   checks += 7;
 }
+// Trial 33 F1/F2/F3: chained result patterns, wildcard E6200 exact span on `_` (not `{` on later line), and missed result ownership.
+{
+  const t33dir = mkdtempSync(join(tmpdir(), 'grail-t33-pats-'));
+  const wildBlockSrc = [
+    'fn calc(fail: bool) -> string!u64 {',
+    '    if fail { "oops".to_string() } else { 42 }',
+    '}',
+    'fn go(fail: bool) -> u64 {',
+    '    x: u64? = Some(8);',
+    '    if Some(_) := x && _ := calc(fail)',
+    '',
+    '    { return 1; }',
+    '    0',
+    '}',
+    'fn main() { println(f"{go(true)}"); }',
+  ].join('\n') + '\n';
+  const wildPath = join(t33dir, 'wild_block.grl');
+  writeFileSync(wildPath, wildBlockSrc);
+  const rw = spawnSync(grail, ['check', '--no-cache', wildPath], { cwd: t33dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw.status, 1, `wild_block should fail:\n${rw.stdout}${rw.stderr}`);
+  const wout = rw.stdout + rw.stderr;
+  assert.ok(wout.includes('error[E6200]: result must be handled'), wout);
+  assert.ok(wout.includes('wild_block.grl:6:24'), `F2 should point at _ on line 6 col 24, not line 8:\n${wout}`);
+  assert.ok(wout.includes('a `_` arm hides the error'), `F2 should retain wildcard-specific help:\n${wout}`);
+
+  const rwj = spawnSync(grail, ['check', '--no-cache', '--json', wildPath], { cwd: t33dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rwj.status, 1, rwj.stdout + rwj.stderr);
+  const events = rwj.stdout.trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const diag = events.find(e => e.event === 'terminal')?.diagnostics?.[0];
+  assert.equal(diag.code, 'E6200', rwj.stdout);
+  assert.equal(diag.line, 6, rwj.stdout);
+  assert.equal(wildBlockSrc.slice(diag.start, diag.end), '_', rwj.stdout);
+
+  rmSync(t33dir, { recursive: true, force: true });
+  checks += 2;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

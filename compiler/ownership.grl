@@ -68,7 +68,10 @@ pub struct State {
     // `vec_len_places[i]` is a place id and `vec_len_vals[i]` is `len + 1` (0 = unknown).
     // Empty for all functions without linear/must-handle vectors.
     pub vec_len_places: []u64,
-    pub vec_len_vals: []u64
+    pub vec_len_vals: []u64,
+    // Places whose non-linear Result obligation (E6200) was discharged on a missed
+    // `if Pat := r` / `Pat := r else` / `while Pat := r` while keeping `r` live for `else`.
+    pub result_handled: []u64
 }
 
 fn get_status_word(words: &[u64], idx: u64) -> u64 {
@@ -193,7 +196,8 @@ pub fn new() -> State {
         snap_places: 0,
         snap_loans: 0,
         vec_len_places: []u64(),
-        vec_len_vals: []u64()
+        vec_len_vals: []u64(),
+        result_handled: []u64()
     };
 }
 pub fn new_compact() -> State {
@@ -215,7 +219,8 @@ pub fn new_compact() -> State {
         snap_places: 0,
         snap_loans: 0,
         vec_len_places: []u64(),
-        vec_len_vals: []u64()
+        vec_len_vals: []u64(),
+        result_handled: []u64()
     };
 }
 pub fn reset_compact(s: &mut State) {
@@ -237,6 +242,7 @@ pub fn reset_compact(s: &mut State) {
     s.snap_loans = 0;
     s.vec_len_places.clear();
     s.vec_len_vals.clear();
+    s.result_handled.clear();
 }
 pub fn root(s: &mut State, copy: u64, initialized: u64) -> u64 {
     s.places.push(Place { parent: 0, status: initialized, copy: copy, filled: initialized, child: 0, next: 0, external: 0 });
@@ -561,6 +567,7 @@ pub fn initialize(s: &mut State, id: u64) -> u64 {
     set_tree(&mut s, id, 1);
     fill_tree(&mut s, id);
     vec_len_clear(&mut s, id);
+    result_handled_clear(&mut s, id);
     return 0;
 }
 // Negative errors are not represented by loan IDs: zero means borrow denied, with no mutation.
@@ -576,6 +583,7 @@ pub fn borrow_place(s: &mut State, id: u64, mode: u64) -> u64 {
     }
     if mode != 0 {
         vec_len_clear(&mut s, id);
+        result_handled_clear(&mut s, id);
     }
     s.loans.push(Loan { source: id, parent: 0, mode: mode, live: 1, group: 0 });
     set_bit_word(&mut s.loan_modes, s.loans.len() - 1, mode);
@@ -879,7 +887,8 @@ pub fn clone(s: &State) -> State {
         snap_places: 0,
         snap_loans: 0,
         vec_len_places: s.vec_len_places.clone(),
-        vec_len_vals: s.vec_len_vals.clone()
+        vec_len_vals: s.vec_len_vals.clone(),
+        result_handled: s.result_handled.clone()
     };
 }
 pub fn snapshot(s: &State) -> State {
@@ -902,7 +911,8 @@ pub fn snapshot(s: &State) -> State {
             snap_places: state_place_count(&s),
             snap_loans: state_loan_count(&s),
             vec_len_places: s.vec_len_places.clone(),
-            vec_len_vals: s.vec_len_vals.clone()
+            vec_len_vals: s.vec_len_vals.clone(),
+            result_handled: s.result_handled.clone()
         };
     }
     return clone(&s);
@@ -972,6 +982,7 @@ pub fn join(s: &mut State, other: &State) -> u64 {
             return 7;
         }
     }
+    result_handled_merge(&mut s, &other);
     for i in s.places.len() {
         a := &s.places[i];
         old := a.status;
@@ -1124,6 +1135,7 @@ pub fn restore(s: &mut State, saved: &State) {
     s.live_ok = 1;
     s.vec_len_places = saved.vec_len_places.clone();
     s.vec_len_vals = saved.vec_len_vals.clone();
+    s.result_handled = saved.result_handled.clone();
     return;
 }
 fn inherited_status_live(s: &State, saved: &State, n_saved: u64, id: u64) -> u64 {
@@ -1198,6 +1210,7 @@ pub fn merge(s: &mut State, saved: &State) {
         s.is_snap = 1;
         s.compact = 1;
     }
+    result_handled_merge(&mut s, &saved);
     if s.is_snap != 0 {
         n_saved := state_place_count(&saved);
         if s.snap_places < n_saved {
@@ -1806,6 +1819,7 @@ pub fn reborrow_place(s: &mut State, parent: u64, target: u64, mode: u64) -> u64
     }
     if mode != 0 {
         vec_len_clear(&mut s, target);
+        result_handled_clear(&mut s, target);
     }
     s.loans.push(Loan { source: target, parent: authority, mode: mode, live: 1, group: s.group_now });
     set_bit_word(&mut s.loan_modes, s.loans.len() - 1, mode);
@@ -1890,5 +1904,88 @@ fn vec_len_merge(s: &mut State, other: &State) {
             }
         }
     }
+    return;
+}
+fn state_status_at(s: &State, id: u64) -> u64 {
+    if id == 0 {
+        return 0;
+    }
+    if s.is_snap != 0 {
+        if id <= s.snap_places {
+            return get_status_word(&s.status_words, id - 1);
+        }
+        return 2;
+    }
+    if id <= s.places.len() {
+        return s.places[id - 1].status;
+    }
+    return 2;
+}
+pub fn result_handled_get(s: &State, id: u64) -> bool {
+    if (id == 0) || (s.result_handled.len() == 0) {
+        return false;
+    }
+    for i in s.result_handled.len() {
+        if s.result_handled[i] == id {
+            return true;
+        }
+    }
+    return false;
+}
+pub fn result_handled_set(s: &mut State, id: u64, val: u64) {
+    if id == 0 {
+        return;
+    }
+    for i in s.result_handled.len() {
+        if s.result_handled[i] == id {
+            if val == 0 {
+                s.result_handled[i] = 0;
+            }
+            return;
+        }
+    }
+    if val != 0 {
+        s.result_handled.push(id);
+    }
+    return;
+}
+pub fn result_handled_clear(s: &mut State, id: u64) {
+    if (id == 0) || (s.result_handled.len() == 0) {
+        return;
+    }
+    for i in s.result_handled.len() {
+        p := s.result_handled[i];
+        if (p != 0) && ((p == id) || ((s.is_snap == 0) && (p <= s.places.len()) && (id <= s.places.len()) && (ancestor(&s, id, p) || ancestor(&s, p, id)))) {
+            s.result_handled[i] = 0;
+        }
+    }
+    return;
+}
+fn result_handled_merge(s: &mut State, other: &State) {
+    if (s.result_handled.len() == 0) && (other.result_handled.len() == 0) {
+        return;
+    }
+    mut out := []u64();
+    for i in s.result_handled.len() {
+        p := s.result_handled[i];
+        if p == 0 {
+            continue;
+        }
+        ost := state_status_at(&other, p);
+        if (ost == 0) || (ost == 2) || result_handled_get(&other, p) {
+            out.push(p);
+        }
+    }
+    for i in other.result_handled.len() {
+        p := other.result_handled[i];
+        if (p == 0) || result_handled_get(&s, p) {
+            continue;
+        }
+        sst := state_status_at(&s, p);
+        if (sst == 0) || (sst == 2) {
+            out.push(p);
+        }
+    }
+    s.result_handled = out;
     return;
 }

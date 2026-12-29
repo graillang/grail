@@ -80349,6 +80349,9 @@ fn obligation_remains(c: &mut C, ty: u64, place: u64, minimum: u64) -> bool {
     if (state == 0) || (state == 2) {
         return false;
     }
+    if ownership::result_handled_get(&c.check, place) {
+        return false;
+    }
     if (state == 3) || result_value_type(&mut c, ty) || linear_decl(&mut c, ty) {
         return true;
     }
@@ -91802,6 +91805,26 @@ fn unified_match(c: &mut C) {
 }
 
 // ---- ENTRY POINT 2: `if Pat := expr [&& ...] { ... } [else ...]` (statement & expression) ------
+// Discharge a non-linear Result's E6200 obligation on a pattern miss (`if Pat := x`,
+// `Pat := x else`, `while Pat := x`, or chained `&& Pat := x`):
+// - Anonymous temporary: move and drop immediately on the miss path so cleanup does not fire E6200.
+// - Caller-owned local or struct field: keep `xt` live and unmoved (so `else` may inspect,
+//   match, ignore, or return it per docs/reference.md) and mark only its E6200 obligation satisfied.
+fn pat_miss_discharge(c: &mut C, xt: u64, xty: u64) {
+    r := resource(&mut c, xt);
+    owned_by_caller := is_local_slot(&mut c, xt) || ((r != 0) && (c.resources[r - 1].base != 0));
+    if owned_by_caller {
+        pl := place_of(&mut c, xt);
+        if pl != 0 {
+            ownership::result_handled_set(&mut c.check, pl, 1);
+        }
+        return;
+    }
+    move_out(&mut c, val(xt, xty));
+    drop_slot_typed(&mut c, xt, xty);
+    return;
+}
+
 fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, is_chained: bool, hint: u64, dst_slot: u64, dst_place: u64) -> Val {
     mut arena := patterns::arena_new();
     pid := pat_parse(&mut c, &mut arena);
@@ -91876,6 +91899,7 @@ fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, is_chained:
             mut ca := patterns::arena_new();
             cpid := pat_parse(&mut c, &mut ca);
             expect(&mut c, ":=");
+            ctests := c.resources.len();
             cs := expr(&mut c, 3);
             mut cbyref := 0;
             mut crefmode := 0;
@@ -91888,14 +91912,37 @@ fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, is_chained:
             cxty := base_type(&mut c, cx.ty);
             pat_check(&mut c, &mut ca, cpid, cxty, cbyref, crefmode);
             pat_check_no_dup_bindings(&mut c, &ca, cpid);
+            mut csa := patterns::shape_arena_new();
+            mut cma := patterns::marena_new();
+            croot_shape := pat_build_shape(&mut c, &mut csa, cxty, 0, pat_depth(&ca, cpid) + 1, pat_has_slice_pattern(&ca, cpid));
+            cempty_prior := [][]u64();
+            pat_check_obligations(&mut c, &ca, &csa, &mut cma, cpid, cxty, cbyref, false, croot_shape, &cempty_prior);
             if (c.raw == 0) && (cbyref == 0) {
                 materialise(&mut c, cxt, cxty);
+            }
+            if cbyref == 0 {
+                subject_evaluated(&mut c, ctests, cxt, cxty);
             }
             cfail := label(&mut c);
             pat_test(&mut c, &ca, cpid, cxt, cxty, cbyref, cfail);
             jump(&mut c, "jmp", ok_lbl);
             mark(&mut c, cfail);
+            ck_hit := ownership::snapshot(&c.check);
+            if (cbyref == 0) && must_handle(&mut c, cxty) {
+                cmp_hit := pat_to_mpat(&mut c, &ca, &csa, &mut cma, cpid, croot_shape);
+                com := pat_oblig_mpat(&mut c, &csa, &mut cma, cxty, croot_shape, false);
+                cprior_hit := [][]u64[[]u64[cmp_hit]];
+                if (com == NO_TYPE) || !pat_obligation_reachable(&mut c, &csa, &cma, croot_shape, &cprior_hit, com) {
+                    pat_miss_discharge(&mut c, cxt, cxty);
+                }
+            }
+            if cbyref == 0 {
+                subject_missed(&mut c, ctests, cxt, cxty);
+            }
+            after_cm := types::replace(&mut c.pos, ca.pats[cpid].at);
             chain_miss(&mut c, payloads, &mut chain_misses, chain_no);
+            c.pos = after_cm;
+            ownership::restore(&mut c.check, &ck_hit);
             mark(&mut c, ok_lbl);
             mut cbinds := pat_binds_new();
             if cbyref != 0 {
@@ -91965,8 +92012,7 @@ fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, is_chained:
         om := pat_oblig_mpat(&mut c, &sa, &mut ma, xty, root_shape, false);
         prior_hit := [][]u64[[]u64[mp_hit]];
         if (om == NO_TYPE) || !pat_obligation_reachable(&mut c, &sa, &ma, root_shape, &prior_hit, om) {
-            move_out(&mut c, val(xt, xty));
-            drop_slot_typed(&mut c, xt, xty);
+            pat_miss_discharge(&mut c, xt, xty);
         }
     }
     subject_missed(&mut c, tests, xt, xty);
@@ -92160,8 +92206,7 @@ fn unified_pat_stmt(c: &mut C) {
         om := pat_oblig_mpat(&mut c, &sa, &mut ma, xty, root_shape, false);
         prior_hit := [][]u64[[]u64[mp_hit]];
         if (om == NO_TYPE) || !pat_obligation_reachable(&mut c, &sa, &ma, root_shape, &prior_hit, om) {
-            move_out(&mut c, val(xt, xty));
-            drop_slot_typed(&mut c, xt, xty);
+            pat_miss_discharge(&mut c, xt, xty);
         }
     }
     if byref == 0 {
@@ -92428,10 +92473,7 @@ fn unified_loop(
             ownership::restore(&mut c.check, &ne);
         }
         if loop_miss_ok {
-            move_out(&mut c, val(scrutinee, scrutty));
-            if !is_local_slot(&mut c, scrutinee) {
-                drop_slot_typed(&mut c, scrutinee, scrutty);
-            }
+            pat_miss_discharge(&mut c, scrutinee, scrutty);
         }
         cleanup(&mut c, loopmark);
         pop_resources(&mut c, loopmark);
