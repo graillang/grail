@@ -518,6 +518,7 @@ struct Local {
     neg: u64,
     origin: u64,
     at: u64,
+    decl_file: u64,
     // 1 for a function's or closure's parameter: it holds what the caller gave for the call, so a
     // callback it holds is called (`f(x)`, an `FnMut` too) without a `mut` rebinding. 2 for a
     // parameter declared `keep`, whose callback the function may keep past the call.
@@ -1438,8 +1439,10 @@ struct C {
     bonds: []Bond,
     pointers: []Pointer,
     loan_at: []u64,
+    loan_file: []u64,
     loan_origin: []u64,
     move_at: []u64,
+    move_file: []u64,
     origins: []Origin,
     scope_end: u64,
     // Per-body index for `last_name` (one linear pass per function body `[ln_start, ln_end)`).
@@ -12694,10 +12697,11 @@ fn fail_unusable(c: &mut C, place: u64) {
             push_bytes(&mut msg, "` may have been moved on another path");
             mat := lookup_move_at(&c, place);
             if mat != 0 {
+                mfile := lookup_move_file(&c, place);
                 mut mtxt := copy_bytes("`");
                 push_bytes(&mut mtxt, name);
                 push_bytes(&mut mtxt, "` was moved here");
-                diag_label(&mut c, mat, mtxt);
+                diag_label_in(&mut c, mfile, mat, mtxt);
             }
             if closure_kind == 1 {
                 mut help := copy_bytes("an `FnOnce` callback is consumed by one call or move; to call and forward it more than once, take `&mut FnMut(...)` (or `&Fn(...)`) and pass `&mut ");
@@ -12759,10 +12763,11 @@ fn fail_unusable(c: &mut C, place: u64) {
         } else {
             mat := lookup_move_at(&c, place);
             if mat != 0 {
+                mfile := lookup_move_file(&c, place);
                 mut mtxt := copy_bytes("`");
                 push_bytes(&mut mtxt, name);
                 push_bytes(&mut mtxt, "` was moved here");
-                diag_label(&mut c, mat, mtxt);
+                diag_label_in(&mut c, mfile, mat, mtxt);
             }
             push_bytes(&mut msg, "` was moved, so it cannot be read here");
             // During replay the diagnostic points into the cleanup, not at the later move.
@@ -15076,11 +15081,51 @@ $copy struct HoleSite {
     outer: u64 // Enclosing string token + 1, zero for nested/non-interpolated files.
 }
 
-fn hole_site(c: &C) -> HoleSite {
-    if (c.file >= 1000000) && (c.file - 1000000 < c.holes.len()) {
-        return c.holes[c.file - 1000000];
+fn hole_site_of(c: &C, file: u64) -> HoleSite {
+    if (file >= 1000000) && (file - 1000000 < c.holes.len()) {
+        return c.holes[file - 1000000];
     }
     return HoleSite { source: 0, offset: 0, outer: 0 };
+}
+
+fn hole_site(c: &C) -> HoleSite {
+    return hole_site_of(c, c.file);
+}
+
+fn diag_root_file(c: &C, file: u64) -> u64 {
+    site := hole_site_of(c, file);
+    if site.offset != 0 {
+        return site.source;
+    }
+    return file;
+}
+
+// Resolve a label token (lfile, lpos) to absolute byte offsets [start, end) in diag_source(c),
+// provided lfile shares the same enclosing source file as c.file (e.g. outer file <-> f-string hole).
+fn diag_label_bytes(c: &C, lfile: u64, lpos: u64) -> (u64, u64, bool) {
+    if diag_root_file(c, lfile) != diag_root_file(c, c.file) {
+        return (0, 0, false);
+    }
+    lbase := hole_site_of(c, lfile).offset;
+    if lfile == c.file {
+        if lpos < c.toks.len() {
+            return (lbase + c.toks[lpos].start, lbase + c.toks[lpos].end, true);
+        }
+        return (0, 0, false);
+    }
+    for i in c.file_cache_index.len() {
+        if c.file_cache_index[i] == lfile {
+            if lpos < c.file_cache_toks[i].len() {
+                return (
+                    lbase + c.file_cache_toks[i][lpos].start,
+                    lbase + c.file_cache_toks[i][lpos].end,
+                    true,
+                );
+            }
+            return (0, 0, false);
+        }
+    }
+    return (0, 0, false);
 }
 
 fn diag_offset(c: &C) -> u64 {
@@ -15116,9 +15161,12 @@ struct Deprecation {
     name: []u8,
     note: []u8
 }
-fn diag_label(c: &mut C, pos: u64, text: &[u8]) {
-    file := c.file;
+fn diag_label_in(c: &mut C, file: u64, pos: u64, text: &[u8]) {
     c.diag_labels.push(DiagLabel { pos: pos, file: file, text: text.to_vec() });
+    return;
+}
+fn diag_label(c: &mut C, pos: u64, text: &[u8]) {
+    diag_label_in(&mut c, c.file, pos, text);
     return;
 }
 fn diag_help(c: &mut C, text: &[u8]) {
@@ -15485,7 +15533,10 @@ fn fail(c: &mut C, msg: &[u8]) {
     helps := types::take(&mut c.diag_help);
     mut primary := types::take(&mut c.diag_primary);
     mut width := diag_digits(here.line);
+    abs_st := base + st;
     mut shown := []DiagLabel();
+    mut shown_start := []u64();
+    mut shown_end := []u64();
     // Which labels have been drawn. This used to be `pos = 0` on the label just rendered, and a real
     // label on a file's *first* token was then read as "already drawn": the loop asked for the label
     // after the last one and indexed past it, so a refusal that labels token 0 - "this `fn` has no
@@ -15493,17 +15544,20 @@ fn fail(c: &mut C, msg: &[u8]) {
     mut rendered := []u64();
     for i in labels.len() {
         l := &labels[i];
-        if (l.file == file) && (l.pos < c.toks.len()) {
-            if l.pos == p {
+        lb := diag_label_bytes(&c, l.file, l.pos);
+        if lb.2 {
+            if lb.0 == abs_st {
                 if primary.len() == 0 {
                     primary = l.text.clone();
                 }
             } else {
-                lp := diag_pos(diag_source(&c), base + c.toks[l.pos].start);
+                lp := diag_pos(diag_source(&c), lb.0);
                 if width < diag_digits(lp.line) {
                     width = diag_digits(lp.line);
                 }
                 shown.push(DiagLabel { pos: l.pos, file: l.file, text: l.text.clone() });
+                shown_start.push(lb.0);
+                shown_end.push(lb.1);
                 rendered.push(0);
             }
         }
@@ -15538,13 +15592,13 @@ fn fail(c: &mut C, msg: &[u8]) {
         mut next_label := shown.len();
         mut best := 0;
         for j in shown.len() {
-            lj := c.toks[shown[j].pos].start;
+            lj := shown_start[j];
             if (rendered[j] == 0) && ((next_label == shown.len()) || (lj < best)) {
                 next_label = j;
                 best = lj;
             }
         }
-        if !done && ((next_label == shown.len()) || (st <= best)) {
+        if !done && ((next_label == shown.len()) || (abs_st <= best)) {
             if (last_line != 0) && (last_line + 1 < here.line) {
                 o(&mut c, "...\n");
             }
@@ -15558,12 +15612,11 @@ fn fail(c: &mut C, msg: &[u8]) {
             done = true;
             continue;
         }
-        lp := diag_pos(diag_source(&c), base + best);
+        lp := diag_pos(diag_source(&c), best);
         if (last_line != 0) && (last_line + 1 < lp.line) {
             o(&mut c, "...\n");
         }
-        ltok := shown[next_label].pos;
-        mut lspan := tok_text(&mut c, ltok).len();
+        mut lspan := shown_end[next_label] - shown_start[next_label];
         if lspan == 0 {
             lspan = 1;
         }
@@ -15873,11 +15926,11 @@ fn diag_record_sev(
     push_bytes(&mut out, ",\"related\":[");
     for i in labels.len() {
         if i != 0 { out.push(44); }
-        at := labels[i].pos;
+        lb := diag_label_bytes(&c, labels[i].file, labels[i].pos);
         push_bytes(&mut out, "{\"start\":");
-        decimal(&mut out, diag_offset(&c) + c.toks[at].start);
+        decimal(&mut out, lb.0);
         push_bytes(&mut out, ",\"end\":");
-        decimal(&mut out, diag_offset(&c) + c.toks[at].end);
+        decimal(&mut out, lb.1);
         push_bytes(&mut out, ",\"label\":\"");
         json_text(&mut out, labels[i].text);
         push_bytes(&mut out, "\"}");
@@ -16615,6 +16668,7 @@ fn pred_value(c: &mut C, pred: Pred, names: &[[]u8], slots: &[u64], tys: &[u64])
                     neg: 0,
                     origin: 0,
                     at: 0,
+                    decl_file: c.file,
                     param: 0,
                     used: 1,
                     mutated: 1,
@@ -37675,6 +37729,7 @@ fn bind(c: &mut C, name: []u8, ty: u64, id: u64, mutable: u64) {
                 neg: 0,
                 origin: 0,
                 at: 0,
+                decl_file: c.file,
                 param: 0,
                 used: 0,
                 mutated: 0,
@@ -42189,8 +42244,10 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         bonds: []Bond(),
         pointers: []Pointer(),
         loan_at: []u64(),
+        loan_file: []u64(),
         loan_origin: []u64(),
         move_at: []u64(),
+        move_file: []u64(),
         origins: []Origin(),
         scope_end: s.scope_end,
         ln_file: 0,
@@ -43976,8 +44033,10 @@ fn func(c: &mut C, pass: u64, public: u64) {
     bonds_swapped(&mut c);
     c.pointers.clear();
     c.loan_at.clear();
+    c.loan_file.clear();
     c.loan_origin.clear();
     c.move_at.clear();
+    c.move_file.clear();
     c.origins.clear();
     c.loop_frames.clear();
     c.defers.clear();
@@ -44028,6 +44087,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
             mut p := []u8();
             mut ty := recv.1;
             mut pat_param_at := 0;
+            mut param_name_at := at_param;
             if shorthand != 0 {
                 p = copy_bytes("self");
             } else if pat_param_ahead(&mut c) {
@@ -44038,6 +44098,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                 decimal(&mut p, count);
                 ty = NO_TYPE;
             } else {
+                param_name_at = c.pos;
                 p = ident(&mut c);
                 ty = NO_TYPE;
             }
@@ -44180,6 +44241,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
             if pat_param_at != 0 { p_pat_slots.push(id); p_pat_tys.push(ty); p_pat_pos.push(pat_param_at); }
             bind(&mut c, p, ty, id, is_mut_param);
             last_local := c.locals.len() - 1;
+            c.locals[last_local].at = param_name_at;
             // A callback parameter is lent for the call unless its type says the callee may keep it: the
             // explicit boxing (`f: Box<FnMut<Send, Owned>(..)>`). A retained closure outlives the call,
             // and names what it may borrow explicitly.
@@ -65624,6 +65686,7 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
     mut ty := lty;
     mut via: u64 = 0;
     mut packed_chain: u64 = 0;
+    mut last_field_at: u64 = 0;
     while is(&mut c, ".") {
         if (after_next_kind(&mut c) == 40) || ((after_next_kind(&mut c) == 60) && method_targs_ahead(&mut c)) {
             break;
@@ -65633,6 +65696,7 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
         }
         advance(&mut c);
         field_at := c.pos;
+        last_field_at = field_at;
         mut descriptor: u64 = 0;
         mut f := []u8();
         if eat(&mut c, "@") {
@@ -65657,7 +65721,13 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
             return val(t, ty);
         }
     }
-    observe(&mut c, t);
+    if last_field_at != 0 {
+        after_fp := types::replace(&mut c.pos, last_field_at);
+        observe(&mut c, t);
+        c.pos = after_fp;
+    } else {
+        observe(&mut c, t);
+    }
     return val(t, ty);
 }
 fn place(c: &mut C, write: u64, slot: u64) -> Val {
@@ -70706,8 +70776,10 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     bonds_swapped(&mut c);
     saved_pointers := types::take(&mut c.pointers);
     saved_loan_at := types::take(&mut c.loan_at);
+    saved_loan_file := types::take(&mut c.loan_file);
     saved_loan_origin := types::take(&mut c.loan_origin);
     saved_move_at := types::take(&mut c.move_at);
+    saved_move_file := types::take(&mut c.move_file);
     saved_origins := types::take(&mut c.origins);
     saved_next := types::replace(&mut c.next, 0);
     saved_homes := types::take(&mut c.result_homes);
@@ -70827,8 +70899,10 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     bonds_swapped(&mut c);
     c.pointers = saved_pointers;
     c.loan_at = saved_loan_at;
+    c.loan_file = saved_loan_file;
     c.loan_origin = saved_loan_origin;
     c.move_at = saved_move_at;
+    c.move_file = saved_move_file;
     c.origins = saved_origins;
     c.next = saved_next;
     c.result_homes = saved_homes;
@@ -77889,7 +77963,11 @@ fn record_loan_at(c: &mut C, loan: u64, at: u64) {
     while c.loan_at.len() < loan {
         c.loan_at.push(0);
     }
+    while c.loan_file.len() < loan {
+        c.loan_file.push(0);
+    }
     c.loan_at[loan - 1] = at;
+    c.loan_file[loan - 1] = c.file;
     return;
 }
 fn record_loan_origin(c: &mut C, loan: u64, parent: u64) {
@@ -77909,7 +77987,11 @@ fn record_move_at(c: &mut C, place: u64, at: u64) {
     while c.move_at.len() <= place {
         c.move_at.push(0);
     }
+    while c.move_file.len() <= place {
+        c.move_file.push(0);
+    }
     c.move_at[place] = at;
+    c.move_file[place] = c.file;
     return;
 }
 fn lookup_move_at(c: &C, place: u64) -> u64 {
@@ -77926,6 +78008,24 @@ fn lookup_move_at(c: &C, place: u64) -> u64 {
         guard += 1;
     }
     return 0;
+}
+fn lookup_move_file(c: &C, place: u64) -> u64 {
+    mut p := place;
+    mut guard := 0;
+    while (p != 0) && (guard < 64) {
+        if (p < c.move_at.len()) && (c.move_at[p] != 0) {
+            if p < c.move_file.len() {
+                return c.move_file[p];
+            }
+            return c.file;
+        }
+        if p >= c.check.places.len() {
+            break;
+        }
+        p = c.check.places[p].parent;
+        guard += 1;
+    }
+    return c.file;
 }
 fn lend(c: &mut C, place: u64, mode: u64) -> u64 {
     loop_record_access(&mut c, place, mode != 0);
@@ -78101,6 +78201,40 @@ fn decl_token(c: &mut C, from: u64, name: &[u8]) -> u64 {
     }
     return from;
 }
+fn decl_token_in(c: &mut C, lfile: u64, from: u64, name: &[u8]) -> u64 {
+    if lfile == c.file {
+        return decl_token(&mut c, from, name);
+    }
+    for i in c.file_cache_index.len() {
+        if c.file_cache_index[i] == lfile {
+            mut at := from;
+            mut steps := 0;
+            while (0 < at) && (steps < 256) {
+                at -= 1;
+                steps += 1;
+                if at < c.file_cache_toks[i].len() {
+                    tk := c.file_cache_toks[i][at].kind;
+                    st := c.file_cache_toks[i][at].start;
+                    en := c.file_cache_toks[i][at].end;
+                    if (tk == 1) && (en - st == name.len()) && (en <= c.file_cache_src[i].len()) {
+                        mut ok := true;
+                        for k in name.len() {
+                            if c.file_cache_src[i][st + k] != name[k] {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            return at;
+                        }
+                    }
+                }
+            }
+            return from;
+        }
+    }
+    return from;
+}
 // The newest local named `name`, or 0.
 fn local_named(c: &mut C, name: &[u8]) -> u64 {
     mut i := c.locals.len();
@@ -78136,15 +78270,16 @@ fn label_local_decl(c: &mut C, raw_name: &[u8], suffix: &[u8]) -> bool {
         return false;
     }
     born := c.locals[local - 1].born;
+    lfile := c.locals[local - 1].decl_file;
     mut at := c.locals[local - 1].at;
     if at == 0 {
-        at = decl_token(&mut c, born, bare);
+        at = decl_token_in(&mut c, lfile, born, bare);
     }
     mut text := copy_bytes("`");
     push_bytes(&mut text, bare);
     push_bytes(&mut text, "` ");
     push_bytes(&mut text, suffix);
-    diag_label(&mut c, at, text);
+    diag_label_in(&mut c, lfile, at, text);
     return true;
 }
 fn closure_field_capture_hint(c: &mut C, source: u64, subject: &[u8], excl: bool) -> []u8 {
@@ -78236,9 +78371,17 @@ fn borrow_context(c: &mut C, place: u64, action: &[u8]) {
                             }
                             born := c.locals[local - 1].born;
                             last := c.locals[local - 1].last;
-                            mut at := decl_token(&mut c, born, holder);
+                            dfile := c.locals[local - 1].decl_file;
+                            mut at_file := dfile;
+                            mut at := c.locals[local - 1].at;
+                            if at == 0 {
+                                at = decl_token_in(&mut c, dfile, born, holder);
+                            }
                             if (i < c.loan_at.len()) && (c.loan_at[i] != 0) {
                                 at = c.loan_at[i];
+                                if i < c.loan_file.len() {
+                                    at_file = c.loan_file[i];
+                                }
                             }
                             mut text := copy_bytes("`");
                             push_bytes(&mut text, holder);
@@ -78251,10 +78394,13 @@ fn borrow_context(c: &mut C, place: u64, action: &[u8]) {
                                 push_bytes(&mut text, "this value ");
                             }
                             push_bytes(&mut text, "here");
-                            diag_label(&mut c, at, text);
-                            if last > c.pos {
+                            diag_label_in(&mut c, at_file, at, text);
+                            site := hole_site(&c);
+                            cmp_ok := (dfile == c.file) || ((site.outer != 0) && (dfile == site.source));
+                            cmp_pos := if dfile == c.file { c.pos } else if site.outer != 0 { site.outer - 1 } else { 0 };
+                            if cmp_ok && (last > cmp_pos) {
                                 later := copy_bytes("the borrow is still in use here");
-                                diag_label(&mut c, last, later);
+                                diag_label_in(&mut c, dfile, last, later);
                             }
                             mut help := copy_bytes("finish using `");
                             push_bytes(&mut help, holder);
@@ -78308,8 +78454,12 @@ fn borrow_context(c: &mut C, place: u64, action: &[u8]) {
                     subject = strip_deref_prefix(place_name(&mut c, source));
                 }
                 mut lat := 0;
+                mut lfile := c.file;
                 if (i < c.loan_at.len()) && (c.loan_at[i] != 0) {
                     lat = c.loan_at[i];
+                    if i < c.loan_file.len() {
+                        lfile = c.loan_file[i];
+                    }
                 }
                 if lat != 0 {
                     mut text := copy_bytes("the earlier borrow of ");
@@ -78321,7 +78471,7 @@ fn borrow_context(c: &mut C, place: u64, action: &[u8]) {
                         push_bytes(&mut text, "this value ");
                     }
                     push_bytes(&mut text, "starts here");
-                    diag_label(&mut c, lat, text);
+                    diag_label_in(&mut c, lfile, lat, text);
                 } else {
                     _ := label_local_decl(&mut c, subject, "is declared here");
                 }
@@ -78360,6 +78510,7 @@ fn move_context(c: &mut C, place: u64) {
     name := strip_deref_prefix(place_name(&mut c, place));
     mat := lookup_move_at(&c, place);
     if mat != 0 {
+        mfile := lookup_move_file(&c, place);
         text := if name.len() != 0 {
             mut t := copy_bytes("`");
             push_bytes(&mut t, name);
@@ -78368,7 +78519,7 @@ fn move_context(c: &mut C, place: u64) {
         } else {
             copy_bytes("value was moved here")
         };
-        diag_label(&mut c, mat, text);
+        diag_label_in(&mut c, mfile, mat, text);
     } else if name.len() != 0 {
         _ := label_local_decl(&mut c, name, "is declared here");
     }
@@ -80239,33 +80390,59 @@ fn require_handled(c: &mut C, ty: u64, place: u64, slot: u64) {
     if (ty_kind(&mut c, base_type(&mut c, ty)) == 6) && (ownership::vec_len_get(&c.check, place) == 1) {
         return;
     }
-    // A binding dropped at the end of its scope is named where it was bound.
-    for i in c.locals.len() {
-        at := c.locals[i].at;
-        if (c.locals[i].id == slot) && (at != 0) && !starts_with(c.locals[i].name, "__") {
-            mut label := copy_bytes("`");
-            push_bytes(&mut label, c.locals[i].name);
-            push_bytes(&mut label, "` is never handled");
-            diag_label(&mut c, at, label);
+    t := base_type(&mut c, ty);
+    is_linear := (ty_kind(&mut c, t) == 9) || holds_linear(&mut c, ty);
+    // A binding dropped at the end of its scope or on an early exit is named where it was bound.
+    mut binding := []u8();
+    mut li := c.locals.len();
+    while li != 0 {
+        li -= 1;
+        if (c.locals[li].id == slot) && !starts_with(c.locals[li].name, "__") && !starts_with(c.locals[li].name, ".") {
+            binding = c.locals[li].name.clone();
+            lfile := c.locals[li].decl_file;
+            mut at := c.locals[li].at;
+            if at == 0 {
+                at = decl_token_in(&mut c, lfile, c.locals[li].born, binding);
+            }
+            if (at != 0) || (c.locals[li].born != 0) {
+                mut label := copy_bytes("`");
+                push_bytes(&mut label, binding);
+                if is_linear {
+                    push_bytes(&mut label, "` is not consumed on this exit");
+                } else {
+                    push_bytes(&mut label, "` is never handled");
+                }
+                diag_label_in(&mut c, lfile, at, label);
+            }
+            break;
         }
     }
     name := source_type_name(&mut c, ty);
-    mut help := copy_bytes("`");
-    push_bytes(&mut help, name);
-    t := base_type(&mut c, ty);
+    mut help := []u8();
+    if binding.len() != 0 {
+        push_bytes(&mut help, "binding `");
+        push_bytes(&mut help, binding);
+        push_bytes(&mut help, "` of type `");
+        push_bytes(&mut help, name);
+        push_bytes(&mut help, "`");
+    } else {
+        push_bytes(&mut help, "`");
+        push_bytes(&mut help, name);
+        push_bytes(&mut help, "`");
+    }
     mut msg := "result must be handled";
     if ty_kind(&mut c, t) == 9 {
-        push_bytes(&mut help, "` has a `linear` bound, so it may hold a result or a linear value: return it, pass it on or take it apart");
+        push_bytes(&mut help, " has a `linear` bound, so it may hold a result or a linear value: return it, pass it on or take it apart");
         msg = "linear value must be consumed";
     } else if holds_linear(&mut c, ty) && (ty_kind(&mut c, t) == 6) {
         // Popping every element still leaves the vector, whose type holds linear values.
-        push_bytes(&mut help, "` holds linear values: consume every element with `for x in v { .. }`, which consumes the vector too");
+        push_bytes(&mut help, " holds linear values: consume every element with `for x in v { .. }`, which consumes the vector too");
         msg = "linear value must be consumed";
     } else if holds_linear(&mut c, ty) {
-        push_bytes(&mut help, "` holds a linear value: pass it on, return it, or consume it with a function that takes it apart");
+        push_bytes(&mut help, " holds a linear value: pass it on, return it, consume it with a function that takes it apart, or clean it up on every exit with `defer`");
         msg = "linear value must be consumed";
     } else {
-        push_bytes(&mut help, "` holds a failure: propagate it with `?`, `match` it, give a fallback with `??`, `expect` it, or discard it with `.ignore()`");
+        push_bytes(&mut help, " holds a failure: propagate it with `?`, `match` it, give a fallback with `??`, `expect` it, or discard it with `.ignore()`");
     }
     diag_help(&mut c, help);
     if c.discard_at != 0 {
@@ -83375,8 +83552,10 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
     bonds_swapped(&mut c);
     saved_pointers := types::take(&mut c.pointers);
     saved_loan_at := types::take(&mut c.loan_at);
+    saved_loan_file := types::take(&mut c.loan_file);
     saved_loan_origin := types::take(&mut c.loan_origin);
     saved_move_at := types::take(&mut c.move_at);
+    saved_move_file := types::take(&mut c.move_file);
     saved_origins := types::take(&mut c.origins);
     saved_next := types::replace(&mut c.next, 0);
     saved_homes := types::take(&mut c.result_homes);
@@ -83502,8 +83681,10 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
     bonds_swapped(&mut c);
     c.pointers = saved_pointers;
     c.loan_at = saved_loan_at;
+    c.loan_file = saved_loan_file;
     c.loan_origin = saved_loan_origin;
     c.move_at = saved_move_at;
+    c.move_file = saved_move_file;
     c.origins = saved_origins;
     c.next = saved_next;
     c.result_homes = saved_homes;
@@ -85806,8 +85987,10 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
     bonds_swapped(&mut c);
         c.pointers = []Pointer();
         c.loan_at = []u64();
+        c.loan_file = []u64();
         c.loan_origin = []u64();
         c.move_at = []u64();
+        c.move_file = []u64();
         c.origins = []Origin();
         c.loop_frames = []LoopFrame();
         c.defers = []Defer();
@@ -97807,7 +97990,13 @@ fn load_local_operand(c: &mut C, l0: u64, expected: u64, here_pos: u64) -> Val {
         lent_read(&mut c, id, here_pos);
     }
     if nk != 46 {
-        observe(&mut c, id);
+        if here_pos != 0 {
+            after_obs := types::replace(&mut c.pos, here_pos - 1);
+            observe(&mut c, id);
+            c.pos = after_obs;
+        } else {
+            observe(&mut c, id);
+        }
         // An untyped literal binding reads as its literal, so the use site may adopt a type.
         if (c.raw == 0) && flex_read(&mut c, l - 1) {
             entry := &c.locals[l - 1];
@@ -107809,8 +107998,10 @@ fn local_type_item(c: &mut C) {
         sv_bonds := types::take(&mut c.bonds);
         sv_pointers := types::take(&mut c.pointers);
         sv_loan_at := types::take(&mut c.loan_at);
+        sv_loan_file := types::take(&mut c.loan_file);
         sv_loan_origin := types::take(&mut c.loan_origin);
         sv_move_at := types::take(&mut c.move_at);
+        sv_move_file := types::take(&mut c.move_file);
         sv_origins := types::take(&mut c.origins);
         sv_loop_frames := types::take(&mut c.loop_frames);
         sv_defers := types::take(&mut c.defers);
@@ -107879,8 +108070,10 @@ fn local_type_item(c: &mut C) {
         c.bonds = sv_bonds;
         c.pointers = sv_pointers;
         c.loan_at = sv_loan_at;
+        c.loan_file = sv_loan_file;
         c.loan_origin = sv_loan_origin;
         c.move_at = sv_move_at;
+        c.move_file = sv_move_file;
         c.origins = sv_origins;
         c.loop_frames = sv_loop_frames;
         c.defers = sv_defers;
@@ -107954,8 +108147,10 @@ fn local_generic_fn(c: &mut C) {
     sv_bonds := types::take(&mut c.bonds);
     sv_pointers := types::take(&mut c.pointers);
     sv_loan_at := types::take(&mut c.loan_at);
+    sv_loan_file := types::take(&mut c.loan_file);
     sv_loan_origin := types::take(&mut c.loan_origin);
     sv_move_at := types::take(&mut c.move_at);
+    sv_move_file := types::take(&mut c.move_file);
     sv_origins := types::take(&mut c.origins);
     sv_loop_frames := types::take(&mut c.loop_frames);
     sv_defers := types::take(&mut c.defers);
@@ -107991,8 +108186,10 @@ fn local_generic_fn(c: &mut C) {
     bonds_swapped(&mut c);
     c.pointers = sv_pointers;
     c.loan_at = sv_loan_at;
+    c.loan_file = sv_loan_file;
     c.loan_origin = sv_loan_origin;
     c.move_at = sv_move_at;
+    c.move_file = sv_move_file;
     c.origins = sv_origins;
     c.loop_frames = sv_loop_frames;
     c.defers = sv_defers;
@@ -108103,6 +108300,8 @@ fn local_function(c: &mut C) {
     vty := v.ty;
     held := bind_value(&mut c, v, vty);
     bind(&mut c, name, held.ty, held.t, mutable);
+    last_fn_local := c.locals.len() - 1;
+    c.locals[last_fn_local].at = name_at;
     return;
 }
 fn statement(c: &mut C) {
@@ -108224,7 +108423,10 @@ fn return_exit(c: &mut C, how: u64) {
         err = returned_failure(&mut c, written, expected_result);
     }
     edges := c.fx_edge_kind.len();
+    exit_at := if ((how == 0) || (how == 3)) && (rstart != 0) { rstart - 1 } else { rstart };
+    after_exit := types::replace(&mut c.pos, exit_at);
     exit_cleanup(&mut c, 0, 0, err, v.t, v.ty);
+    c.pos = after_exit;
     unpin_return_loans(&mut c, ret_hold);
     if c.once_env != 0 {
         exit := if ((how == 0) || (how == 3)) && (rstart != 0) { rstart - 1 } else { rstart };
@@ -108374,7 +108576,9 @@ fn break_or_continue(c: &mut C, need_semi: bool) {
         expect(&mut c, ";");
     }
     frame_defers := c.loop_frames[idx].defers;
+    after_exit := types::replace(&mut c.pos, at);
     exit_cleanup(&mut c, mark, frame_defers, 0, 0, 0);
+    c.pos = after_exit;
     if b {
         edge := ownership::snapshot(&c.check);
         if c.loop_frames[idx].hasbreak != 0 {
@@ -108940,6 +109144,8 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                 c.pos = after_tb;
                 c.cb_lend = old_lend;
                 bind(&mut c, name, ty, held.t, mutable);
+                last_tb := c.locals.len() - 1;
+                c.locals[last_tb].at = name_at;
                 if lent {
                     lent_at := c.locals.len() - 1;
                     c.locals[lent_at].param = 3;
@@ -108966,7 +109172,10 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                 fail(&mut c, "an array starts full, so it is declared with a value");
             }
             if is_c_record(&mut c, ty) != 0 {
-                return zero_record_binding(&mut c, name, ty, mutable);
+                zero_record_binding(&mut c, name, ty, mutable);
+                last_zr := c.locals.len() - 1;
+                c.locals[last_zr].at = name_at;
+                return;
             }
             mut n := imm(&mut c, 0);
             if is_simd(&mut c, ty) && (c.raw == 0) {
@@ -109003,6 +109212,8 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                     );
             }
             bind(&mut c, name, ty, n, mutable);
+            last_un := c.locals.len() - 1;
+            c.locals[last_un].at = name_at;
             mark_local_mutated(&mut c, c.locals.len() - 1);
             return;
         }
@@ -110763,6 +110974,7 @@ fn arm_scrutinee(c: &mut C, slot: u64, ty: u64) {
                 neg: 0,
                 origin: 0,
                 at: 0,
+                decl_file: c.file,
                 param: 0,
                 used: 1,
                 mutated: 1,
@@ -120678,8 +120890,10 @@ pub fn run_compiler() -> u64 {
         bonds: []Bond(),
         pointers: []Pointer(),
         loan_at: []u64(),
+        loan_file: []u64(),
         loan_origin: []u64(),
         move_at: []u64(),
+        move_file: []u64(),
         origins: []Origin(),
         scope_end: 0,
         ln_file: 0,

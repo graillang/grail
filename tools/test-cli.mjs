@@ -2964,4 +2964,148 @@ fn main() { f(); }
   rmSync(ddir, { recursive: true, force: true });
   checks += 4;
 }
+// Trial 31 D1 & D2: f-string cross-hole diagnostic spans (text + --json) and early-exit E6202 linear owner spans.
+{
+  const t31dir = mkdtempSync(join(tmpdir(), 'grail-t31-diags-'));
+  const reducedSrc = [
+    '$c struct MiniStats {',
+    '    bytes: u64,',
+    '}',
+    '',
+    'fn main() {',
+    '    mut stats: MiniStats;',
+    '',
+    '    println(f"{stats.bytes}");',
+    '}',
+  ].join('\n') + '\n';
+  const directSrc = [
+    '$c struct MiniStats {',
+    '    bytes: u64,',
+    '}',
+    '',
+    'fn main() {',
+    '    mut stats: MiniStats;',
+    '',
+    '    value := stats.bytes;',
+    '    println(f"{value}");',
+    '}',
+  ].join('\n') + '\n';
+  const movedFstrSrc = [
+    'fn main() {',
+    '    s := "hi".to_string();',
+    '    t := s;',
+    '    println(f"{s}");',
+    '    println(t);',
+    '}',
+  ].join('\n') + '\n';
+  const borrowFstrSrc = [
+    'fn main() {',
+    '    mut x := 1;',
+    '    r := &mut x;',
+    '    println(f"{x}");',
+    '    println(f"{r.*}");',
+    '}',
+  ].join('\n') + '\n';
+  const leftSrc = [
+    '$linear struct Token { id: u64 }',
+    'fn close_tok(t: Token) { match t { Token { id: _ } => {} } }',
+    'fn serve(first: Token, second: Token, stop: bool) {',
+    '    if stop {',
+    '        close_tok(first);',
+    '        return;',
+    '    }',
+    '    close_tok(first);',
+    '    close_tok(second);',
+    '}',
+    'fn main() { serve(Token { id: 1 }, Token { id: 2 }, true); }',
+  ].join('\n') + '\n';
+  const rightSrc = leftSrc.replace('        close_tok(first);\n        return;', '        close_tok(second);\n        return;');
+  const bothSrc = leftSrc.replace('        close_tok(first);\n        return;', '        close_tok(first);\n        close_tok(second);\n        return;');
+
+  const files = {
+    reduced: [join(t31dir, 'reduced.grl'), reducedSrc],
+    direct: [join(t31dir, 'direct.grl'), directSrc],
+    moved: [join(t31dir, 'moved_fstr.grl'), movedFstrSrc],
+    borrow: [join(t31dir, 'borrow_fstr.grl'), borrowFstrSrc],
+    left: [join(t31dir, 'left.grl'), leftSrc],
+    right: [join(t31dir, 'right.grl'), rightSrc],
+    both: [join(t31dir, 'both.grl'), bothSrc],
+  };
+  for (const [, [p, s]] of Object.entries(files)) writeFileSync(p, s);
+
+  const runJson = (p) => {
+    const r = spawnSync(grail, ['check', '--no-cache', '--json', p], { cwd: t31dir, encoding: 'utf8', timeout: 30_000 });
+    const events = r.stdout.trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+    const term = events.find(e => e.event === 'terminal');
+    return { status: r.status, diag: term?.diagnostics?.[0], raw: r.stdout + r.stderr };
+  };
+  const runText = (p) => spawnSync(grail, ['check', '--no-cache', p], { cwd: t31dir, encoding: 'utf8', timeout: 30_000 });
+
+  // D1: reduced.grl and direct.grl both point related[] at the real declaration of `stats` on line 6 ([61, 66)).
+  const declStart = reducedSrc.indexOf('mut stats') + 4;
+  const declEnd = declStart + 'stats'.length;
+  for (const [label, [p, s]] of [['reduced', files.reduced], ['direct', files.direct]]) {
+    const rt = runText(p);
+    assert.equal(rt.status, 1, `${label} text should fail`);
+    const out = rt.stdout + rt.stderr;
+    assert.ok(out.includes('error[E0006]:'), `${label} missing E0006:\n${out}`);
+    assert.ok(out.includes('6 |     mut stats: MiniStats;'), `${label} missing line 6 decl label:\n${out}`);
+    assert.ok(out.includes('`stats` is declared here without an initial value'), `${label} missing decl text:\n${out}`);
+    const rj = runJson(p);
+    assert.equal(rj.status, 1, `${label} json should fail`);
+    assert.equal(rj.diag.code, 'E0006', rj.raw);
+    assert.equal(rj.diag.line, 8, `${label} primary line:\n${rj.raw}`);
+    assert.equal(s.slice(rj.diag.start, rj.diag.end), 'bytes', `${label} primary slice:\n${rj.raw}`);
+    assert.equal(rj.diag.related.length, 1, `${label} related len:\n${rj.raw}`);
+    assert.equal(rj.diag.related[0].start, declStart, `${label} decl start:\n${rj.raw}`);
+    assert.equal(rj.diag.related[0].end, declEnd, `${label} decl end:\n${rj.raw}`);
+    assert.equal(s.slice(rj.diag.related[0].start, rj.diag.related[0].end), 'stats', `${label} decl slice:\n${rj.raw}`);
+  }
+
+  // D1 general: moved value and active borrow read inside f-string resolve outer-file related spans.
+  const rm = runJson(files.moved[0]);
+  assert.equal(rm.status, 1, rm.raw);
+  assert.equal(rm.diag.code, 'E0006', rm.raw);
+  assert.equal(rm.diag.line, 4, rm.raw);
+  assert.equal(rm.diag.related.length, 1, rm.raw);
+  assert.ok(rm.diag.related[0].label.includes('`s` was moved here'), rm.raw);
+  assert.ok(rm.diag.related[0].start < movedFstrSrc.indexOf('println(f"'), `moved span must be on line 3:\n${rm.raw}`);
+
+  const rb = runJson(files.borrow[0]);
+  assert.equal(rb.status, 1, rb.raw);
+  assert.equal(rb.diag.code, 'E0008', rb.raw);
+  assert.equal(rb.diag.line, 4, rb.raw);
+  assert.ok(rb.diag.related.some(x => x.label.includes('`r` borrows `x` here') && x.start < borrowFstrSrc.indexOf('println(f"{x}")')), rb.raw);
+  assert.ok(rb.diag.related.some(x => x.label.includes('the borrow is still in use here') && x.start > borrowFstrSrc.indexOf('println(f"{x}")')), rb.raw);
+
+  // D2: left.grl vs right.grl distinguish unconsumed `second` vs `first` at line 6 `return;` with exact related spans.
+  const firstStart = leftSrc.indexOf('first: Token');
+  const secondStart = leftSrc.indexOf('second: Token');
+  for (const [label, p, s, wantName, wantStart] of [
+    ['left', files.left[0], leftSrc, 'second', secondStart],
+    ['right', files.right[0], rightSrc, 'first', firstStart],
+  ]) {
+    const rt = runText(p);
+    assert.equal(rt.status, 1, `${label} text should fail`);
+    const out = rt.stdout + rt.stderr;
+    assert.ok(out.includes('error[E6202]: linear value must be consumed'), out);
+    assert.ok(out.includes('6 |         return;'), `${label} should point at return:\n${out}`);
+    assert.ok(out.includes('`' + wantName + '` is not consumed on this exit'), `${label} missing binding label:\n${out}`);
+    assert.ok(out.includes('binding `' + wantName + '` of type `Token` holds a linear value') && out.includes('`defer`'), `${label} help:\n${out}`);
+    const rj = runJson(p);
+    assert.equal(rj.status, 1, rj.raw);
+    assert.equal(rj.diag.code, 'E6202', rj.raw);
+    assert.equal(rj.diag.line, 6, `${label} return line:\n${rj.raw}`);
+    assert.equal(s.slice(rj.diag.start, rj.diag.end), 'return', `${label} primary slice:\n${rj.raw}`);
+    assert.equal(rj.diag.related.length, 1, `${label} related len:\n${rj.raw}`);
+    assert.equal(rj.diag.related[0].start, wantStart, `${label} param start:\n${rj.raw}`);
+    assert.equal(rj.diag.related[0].end, wantStart + wantName.length, `${label} param end:\n${rj.raw}`);
+    assert.equal(s.slice(rj.diag.related[0].start, rj.diag.related[0].end), wantName, `${label} param slice:\n${rj.raw}`);
+  }
+  const rboth = runText(files.both[0]);
+  assert.equal(rboth.status, 0, `both.grl control should pass:\n${rboth.stdout}${rboth.stderr}`);
+
+  rmSync(t31dir, { recursive: true, force: true });
+  checks += 7;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

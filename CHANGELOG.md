@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Trial 31 diagnostic fixes (`D1`–`D2`) & archived Trial 31 report:**
+  - **Cross-hole diagnostic labels and read primary spans (`D1`, `compiler/native.grl`):** Tracked declaration/move/loan source files (`Local.decl_file`, `loan_file`, `move_file`) and resolved secondary labels via `diag_label_bytes` across enclosing files and f-string interpolation holes in both text and `--json` diagnostics, while recording `Local.at` on typed, uninitialized, and zero-initialized bindings and pointing `field_path` / `load_local_operand` ownership refusals directly at the read token (e.g. `bytes`) rather than the following delimiter/hole end.
+  - **Linear binding identity and early-exit spans (`D2`, `compiler/native.grl`):** Recorded `Local.at` on function/method parameters and local functions, aligned `return_exit` and `break_or_continue` cleanup diagnostics with the `return`/`break`/`continue` token instead of the following closing brace, and updated `require_handled` to label the exact unconsumed linear binding (`<name> is not consumed on this exit`) and name it in the help alongside `defer` cleanup guidance.
+  - **Gate 5 Trial 31 archive:** Archived `docs/design/newcomer-trial-phase8-t31.md` verbatim (`openai/gpt-6.3-astra` `max`, 0 fallbacks audited in `journal.db`, 0/0/0 checkout integrity across 23,422 entries, 4/4 official + deep-probe PASS, **0 newcomer findings**; 2 coordinator-only `poor-message` findings `D1`–`D2` fixed above).
+
 - **Trial 30 doc fix (`D1`) & archived Trial 30 report:**
   - **Empty-slice type syntax (`D1`, `book/chapters/records-and-vectors.md`):** Fixed stale `&[]T` wording in the fixed-array paragraph to `pass an empty slice of type &[T] (an existing row gives one as row[0..0], or b"" for &[u8])`, matching `docs/reference.md`, `docs/style.md`, and the compiler.
   - **Gate 5 Trial 30 archive:** Archived `docs/design/newcomer-trial-phase8-t30.md` verbatim (`openai/gpt-6.3-astra` `max`, 0 fallbacks audited in `journal.db`, 0/0/0 checkout integrity violations, 0 Grail compiler/runtime/limitation/poor-message findings).
