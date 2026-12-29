@@ -1583,11 +1583,19 @@ fn sources_embed(store: &mut Cache, entry: &[u8], modules: &[[]u8]) -> bool {
 fn release_part(object: &[u8]) -> []u8 {
     return cat(object, ".s.o");
 }
-fn release_optimise(assemble: &[[]u8], asm: &[u8], object: &[u8], emulation: &[u8], pic: bool = false, lto_off: bool = false) -> [][][]u8 {
+fn release_optimise(assemble: &[[]u8], asm: &[u8], object: &[u8], emulation: &[u8], pic: bool = false, lto_off: bool = false, no_cache: bool = false) -> [][][]u8 {
     lifted := cat(asm, ".ll");
     native_part := release_part(object);
     // `grail llvm-compile` runs `clang` over the module cut in parts, in parallel.
-    mut clang := [][]u8[host::exe_path(), copy("llvm-compile"), copy("--native"), native_part.clone(), lifted.clone(), copy(object), copy(emulation)];
+    mut clang := [][]u8[host::exe_path(), copy("llvm-compile")];
+    if no_cache {
+        clang.push(copy("--no-cache"));
+    }
+    clang.push(copy("--native"));
+    clang.push(native_part.clone());
+    clang.push(lifted.clone());
+    clang.push(copy(object));
+    clang.push(copy(emulation));
     // Clang for the LLVM module, whatever assembled the native part (`grail asm` on Linux).
     clang.push(tool("GRAIL_ASSEMBLER", "clang"));
     if eq(emulation, "aarch64elf") {
@@ -1718,6 +1726,13 @@ fn compile_mode(
         );
         cache = 0;
         store.root = []u8();
+    }
+    emit_ir := (flags / 2048) % 2;
+    if (check_only == 0) || (split != 0) || (emit_ir != 0) {
+        out_dir := dirname(output);
+        if (out_dir.len() != 0) && !eq(out_dir, ".") {
+            cache_mkdirs(out_dir);
+        }
     }
     asm := cat(output, ".s");
     object := cat(output, ".o");
@@ -2206,7 +2221,7 @@ fn compile_mode(
             &assemble
         );
     }
-    optimise := release_optimise(&assemble, asm, object, emulation, lib_kind != 0, lto_off);
+    optimise := release_optimise(&assemble, asm, object, emulation, lib_kind != 0, lto_off, cache == 0);
     assemble.push(copy(asm));
     assemble.push(copy("-o"));
     if release != 0 {
@@ -2839,6 +2854,12 @@ fn resolved_groups(store: &mut Cache, command: &[[]u8], at: u64, list: &[u8], qu
     mut text := resolved_inputs(&mut store, note);
     if text.len() == 0 {
         probe_ms := host::wall_ms();
+        scratch := claim_directory(path_join(profile_temp(), "grail-inputs-"));
+        mut actual_list := copy(list);
+        if scratch.len() != 0 {
+            actual_list = path_join(scratch, "inputs");
+            probe[at + 1] = actual_list.clone();
+        }
         mut status: u64 = 0;
         if quiet {
             // A caller that only asks (a test's reuse key) prints nothing of its own: the build
@@ -2851,12 +2872,19 @@ fn resolved_groups(store: &mut Cache, command: &[[]u8], at: u64, list: &[u8], qu
             status = host::command(probe);
         }
         if status != 0 {
+            if scratch.len() != 0 {
+                reload_remove_tree(scratch);
+            }
             // The compiler printed why (an unresolvable `use` names the module and the roots it
             // searched).
             return groups;
         }
-        text = host::read_file(list);
-        host::remove(list, 0);
+        text = host::read_file(actual_list);
+        if scratch.len() != 0 {
+            reload_remove_tree(scratch);
+        } else {
+            host::remove(actual_list, 0);
+        }
         resolved_note(&mut store, note, command, text, probe_ms);
     }
     mut slots := gc_zero_slots(32);
@@ -3743,14 +3771,25 @@ fn apply_positions(clang: &[[]u8], inputs: &[[]u8], table: &mut []u64, base: &[u
 fn llvm_compile_command(args: &[[]u8]) -> u64 {
     // `--native PATH`: a release unit's native part, put into OUT's archive beside the parts (ThinLTO
     // only), so the unit object is written in one step.
+    // `--no-cache`: skip reading from and writing to the persistent `llvm-parts` store.
     mut first := 0;
     mut native := []u8();
-    if (args.len() > 1) && eq(item(&args, 0), "--native") {
-        native = item(&args, 1);
-        first = 2;
+    mut use_cache := true;
+    while first < args.len() {
+        if eq(item(&args, first), "--no-cache") {
+            use_cache = false;
+            first += 1;
+            continue;
+        }
+        if (first + 1 < args.len()) && eq(item(&args, first), "--native") {
+            native = item(&args, first + 1);
+            first += 2;
+            continue;
+        }
+        break;
     }
     if args.len() < first + 4 {
-        say("usage: grail llvm-compile [--native PART.o] IN.ll OUT.o EMULATION CLANG [ARGS...]");
+        say("usage: grail llvm-compile [--no-cache] [--native PART.o] IN.ll OUT.o EMULATION CLANG [ARGS...]");
         return 1;
     }
     input := item(&args, first);
@@ -3918,8 +3957,11 @@ fn llvm_compile_command(args: &[[]u8]) -> u64 {
     }
     mut compiled := [][]u8();
     mut destinations := [][]u8();
-    parts_store := path_join(cache_base(), "llvm-parts");
-    cache_mkdirs(parts_store);
+    mut parts_store := []u8();
+    if use_cache {
+        parts_store = path_join(cache_base(), "llvm-parts");
+        cache_mkdirs(parts_store);
+    }
     for oi in total_parts {
         k := order[oi];
         mut name := copy(input);
@@ -3928,34 +3970,37 @@ fn llvm_compile_command(args: &[[]u8]) -> u64 {
         part := cat(name, ".ll");
         object := cat(name, ".o");
         part_text := llvm::split_part(text, &plan, k, suffix, !thin);
-        // A part's object is stored under the digest of its text and the compile command (including
-        // opt_flag), so a rebuild after an edit compiles only the parts whose functions changed.
-        mut keyed := []u8();
-        for c in clang.len() {
-            push_bytes(&mut keyed, item(&clang, c));
-            keyed.push(0);
-        }
-        if !has_opt {
-            push_bytes(&mut keyed, opt_flag);
-            keyed.push(0);
-        }
-        push_bytes(&mut keyed, part_text);
-        key_stem := native::store_hash(keyed);
-        stored := path_join(parts_store, cat(key_stem, ".o"));
-        stored_sha := path_join(parts_store, cat(key_stem, ".sha"));
-        if host::exists(stored) != 0 {
-            pbytes := read_if_present(stored);
-            psha := read_if_present(stored_sha);
-            if valid_part_object(pbytes) && (psha.len() == 64) && eq(native::store_hash(pbytes), psha) {
-                part_objects[k] = stored;
-                part_cached += 1;
-                continue;
+        mut stored := []u8();
+        if use_cache {
+            // A part's object is stored under the digest of its text and the compile command (including
+            // opt_flag), so a rebuild after an edit compiles only the parts whose functions changed.
+            mut keyed := []u8();
+            for c in clang.len() {
+                push_bytes(&mut keyed, item(&clang, c));
+                keyed.push(0);
             }
-            // Empty, truncated, invalid magic, or digest mismatch: quarantine and rebuild.
-            cache_quarantine_file(stored);
-            cache_quarantine_file(stored_sha);
-        } else if host::exists(stored_sha) != 0 {
-            cache_quarantine_file(stored_sha);
+            if !has_opt {
+                push_bytes(&mut keyed, opt_flag);
+                keyed.push(0);
+            }
+            push_bytes(&mut keyed, part_text);
+            key_stem := native::store_hash(keyed);
+            stored = path_join(parts_store, cat(key_stem, ".o"));
+            stored_sha := path_join(parts_store, cat(key_stem, ".sha"));
+            if host::exists(stored) != 0 {
+                pbytes := read_if_present(stored);
+                psha := read_if_present(stored_sha);
+                if valid_part_object(pbytes) && (psha.len() == 64) && eq(native::store_hash(pbytes), psha) {
+                    part_objects[k] = stored;
+                    part_cached += 1;
+                    continue;
+                }
+                // Empty, truncated, invalid magic, or digest mismatch: quarantine and rebuild.
+                cache_quarantine_file(stored);
+                cache_quarantine_file(stored_sha);
+            } else if host::exists(stored_sha) != 0 {
+                cache_quarantine_file(stored_sha);
+            }
         }
         host::write_file(part, part_text);
         compiled.push(object.clone());
@@ -4146,18 +4191,20 @@ fn llvm_compile_command(args: &[[]u8]) -> u64 {
             say("grail: clang -O2 produced an empty or invalid LLVM part object");
             return 1;
         }
-        dest := item(&destinations, q);
-        digest := native::store_hash(bytes);
-        // Part objects are validated by magic + SHA-256 on every read, so atomic temp+rename
-        // without per-part fsync(2) is crash-safe and avoids dozens of flushes per module.
-        if cache_checked_write(dest, bytes) {
-            // Strip trailing `.o` and append `.sha`.
-            mut sha_dest := []u8();
-            if dest.len() >= 2 {
-                push_bytes(&mut sha_dest, dest[0..dest.len() - 2]);
+        if use_cache {
+            dest := item(&destinations, q);
+            digest := native::store_hash(bytes);
+            // Part objects are validated by magic + SHA-256 on every read, so atomic temp+rename
+            // without per-part fsync(2) is crash-safe and avoids dozens of flushes per module.
+            if cache_checked_write(dest, bytes) {
+                // Strip trailing `.o` and append `.sha`.
+                mut sha_dest := []u8();
+                if dest.len() >= 2 {
+                    push_bytes(&mut sha_dest, dest[0..dest.len() - 2]);
+                }
+                push_bytes(&mut sha_dest, ".sha");
+                cache_checked_write(sha_dest, digest);
             }
-            push_bytes(&mut sha_dest, ".sha");
-            cache_checked_write(sha_dest, digest);
         }
     }
     if table.len() != 0 {
@@ -4595,8 +4642,16 @@ fn per_module_build(
             release = 1;
         }
     }
-    dir := cat(output, ".modules");
-    host::mkdir(dir);
+    mut scratch_dir := []u8();
+    mut dir := cat(output, ".modules");
+    if checking {
+        claimed := claim_directory(path_join(profile_temp(), "grail-check-"));
+        if claimed.len() != 0 {
+            dir = claimed.clone();
+            scratch_dir = claimed;
+        }
+    }
+    cache_mkdirs(dir);
     ifaces := path_join(dir, "interfaces");
     host::mkdir(ifaces);
     // Every build writes the interface directory afresh, so a module removed from the program leaves
@@ -5096,7 +5151,7 @@ fn per_module_build(
             if !checking && !(inproc && (release == 0)) {
                 unit_object := cat(stem, ".o");
                 if inproc && (release != 0) {
-                    steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0, lto_off);
+                    steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0, lto_off, cache == 0);
                     if steps.len() == 1 {
                         for w in steps[0].len() {
                             s2.push(item(&steps[0], w));
@@ -5122,7 +5177,7 @@ fn per_module_build(
                         s2.push(cat(stem, ".s"));
                         s2.push(copy("-o"));
                         s2.push(release_part(unit_object));
-                        steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0, lto_off);
+                        steps := release_optimise(&prefix, cat(stem, ".s"), unit_object, emulation, lib_kind != 0, lto_off, cache == 0);
                         for q in steps.len() {
                             s2.push(decimal(steps[q].len()));
                             for w in steps[q].len() {
@@ -5157,6 +5212,7 @@ fn per_module_build(
                 progress_bar_clear(&mut prog);
                 say("grail: could not start a compiler run for a module");
                 progress_finish(&mut prog, true);
+                if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
                 return 1;
             }
             state[g] = 1;
@@ -5207,6 +5263,7 @@ fn per_module_build(
                 progress_bar_clear(&mut prog);
                 say("grail: could not start backend compilation for a module");
                 progress_finish(&mut prog, true);
+                if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
                 return 1;
             }
             state[best] = 6;
@@ -5276,6 +5333,7 @@ fn per_module_build(
                         host::write_file(diag_path, []u8());
                     }
                     progress_finish(&mut prog, false);
+                    if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
                     return 79;
                 }
                 if said.len() != 0 {
@@ -5353,6 +5411,7 @@ fn per_module_build(
                         host::wait(pids[ag]);
                     }
                     progress_finish(&mut prog, true);
+                    if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
                     return 1;
                 }
                 if cache != 0 {
@@ -5368,6 +5427,7 @@ fn per_module_build(
                     }
                     say("grail: could not write a module's link inputs");
                     progress_finish(&mut prog, true);
+                    if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
                     return 1;
                 }
                 if cache != 0 {
@@ -5410,6 +5470,7 @@ fn per_module_build(
                 "grail: internal scheduler stalled on a cyclic module graph"
             );
             progress_finish(&mut prog, true);
+            if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
             return 1;
         }
         // In a non-check build where a module already failed (possibly ahead of `rec_q[0]` via
@@ -5428,6 +5489,7 @@ fn per_module_build(
                 host::write_file(diag_path, []u8());
             }
             progress_finish(&mut prog, false);
+            if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
             return 79;
         }
         if !checking && build_failed && ((state[rec_q[0]] == 0) || (state[rec_q[0]] == 5)) {
@@ -5452,6 +5514,7 @@ fn per_module_build(
                 }
             }
             progress_finish(&mut prog, true);
+            if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
             return 1;
         }
         // Stage D: poll active running workers for early atomic `.iface` publication and completion;
@@ -5464,6 +5527,7 @@ fn per_module_build(
             progress_bar_clear(&mut prog);
             say("grail: a module is ready and nothing is running to wait for");
             progress_finish(&mut prog, true);
+            if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
             return 1;
         }
         mut focus := active_running[0];
@@ -5661,6 +5725,9 @@ fn per_module_build(
             cache_auto_gc(&mut store);
         }
         progress_finish(&mut prog, true);
+        if scratch_dir.len() != 0 {
+            reload_remove_tree(scratch_dir);
+        }
         return (failed != 0).u64();
     }
     mut thin_cache := []u8();
@@ -9438,11 +9505,6 @@ fn build(args: &[[]u8], o: &mut Options) -> u64 {
     if (o.json != 0) && eq(host::arg(1), "build") {
         return watch_cycle(&h, o, 2, 1);
     }
-    if o.file.len() == 0 {
-        host::mkdir(path_join(pkg::target_root(), "target"));
-    } else {
-        host::mkdir("target");
-    }
     // `--diagnostics-json FILE`: the driver starts the file, the compiler appends to it. Read out
     // of the options once, because the call below holds the options mutably.
     listener := copy(o.diag);
@@ -9739,7 +9801,6 @@ fn build_pass_inner(h: &Home, o: &mut Options, diag: &[u8]) -> u64 {
             return 1;
         }
         tdir := path_join(ws.root, "target");
-        host::mkdir(tdir);
         for mi in ws.members.len() {
             mem := &ws.members[mi];
             p := pkg::plan_for(mem.name, 0);
@@ -9896,11 +9957,6 @@ fn check_command(given: &[[]u8]) -> u64 {
     if (o.json != 0) && (o.check_report.len() == 0) {
         return watch_cycle(&h, &mut o, 1, 1);
     }
-    if o.file.len() == 0 {
-        host::mkdir(path_join(pkg::target_root(), "target"));
-    } else {
-        host::mkdir("target");
-    }
     // `--diagnostics-json FILE`: the driver starts the file, the compiler appends to it, and nothing
     // is printed - the file is the whole report. Read out of the options once, because the call
     // below holds them.
@@ -9990,7 +10046,6 @@ fn check_pass(h: &Home, o: &Options, diag: &[u8]) -> u64 {
             return 1;
         }
         tdir := path_join(ws.root, "target");
-        host::mkdir(tdir);
         for mi in ws.members.len() {
             mem := &ws.members[mi];
             p := pkg::plan_for(mem.name, 0);

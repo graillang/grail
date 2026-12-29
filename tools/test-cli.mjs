@@ -1978,6 +1978,53 @@ if (process.platform === 'linux') {
   assert.equal(ran.stdout, '55\n');
   checks++;
 }
+// Trial 28 F2 + F5: `check --no-cache` and `build --no-cache -o <external>` create no `target/`
+// directory next to source, and `--release --no-cache` (LTO on and `--lto=off`) writes 0 files
+// into `GRAIL_CACHE_DIR` (including `llvm-parts`).
+if (process.platform === 'linux') {
+  const dir = join(work, 't28-no-cache-and-no-target'); mkdirSync(dir, { recursive: true });
+  const srcDir = join(dir, 'src'); mkdirSync(srcDir, { recursive: true });
+  const outDir = join(dir, 'out'); mkdirSync(outDir, { recursive: true });
+  const storeA = join(dir, 'store-lto');
+  const storeB = join(dir, 'store-nolto');
+  writeFileSync(join(srcDir, 'helper.grl'), 'module helper;\npub fn add(a: u64, b: u64) -> u64 { return a + b; }\n');
+  writeFileSync(join(srcDir, 'main.grl'), 'use helper;\nfn main() { println(f"{helper::add(20, 22)}"); }\n');
+  writeFileSync(join(srcDir, 'solo.grl'), 'fn main() { println("42"); }\n');
+  const envA = { ...process.env, GRAIL_CACHE_DIR: storeA };
+  const envB = { ...process.env, GRAIL_CACHE_DIR: storeB };
+  for (const args of [
+    ['check', '--no-cache', 'solo.grl'],
+    ['check', '--no-cache', '--module-root', '.', 'main.grl'],
+    ['build', '--no-cache', 'solo.grl', '-o', join(outDir, 'solo-dev')],
+    ['build', '--no-cache', '--release', 'solo.grl', '-o', join(outDir, 'solo-rel')],
+  ]) {
+    const r = spawnSync(grail, args, { cwd: srcDir, env: envA, encoding: 'utf8', timeout: 120_000 });
+    assert.equal(r.status, 0, `${args.join(' ')} failed: ${r.stdout}${r.stderr}`);
+    assert.ok(!existsSync(join(srcDir, 'target')), `${args.join(' ')} must not create target/`);
+  }
+  const relNoLto = spawnSync(grail, ['build', '--no-cache', '--release', '--lto=off', 'solo.grl', '-o', join(outDir, 'solo-nolto')], { cwd: srcDir, env: envB, encoding: 'utf8', timeout: 120_000 });
+  assert.equal(relNoLto.status, 0, relNoLto.stdout + relNoLto.stderr);
+  assert.ok(!existsSync(join(srcDir, 'target')), 'release --lto=off -o external must not create target/');
+  assert.ok(!existsSync(storeA), 'GRAIL_CACHE_DIR must not be created under --no-cache (--release)');
+  assert.ok(!existsSync(storeB), 'GRAIL_CACHE_DIR must not be created under --no-cache (--release --lto=off)');
+  // Default (cached) `grail check` also must not create source-side target/.
+  const storeC = join(dir, 'store-check-cached');
+  const envC = { ...process.env, GRAIL_CACHE_DIR: storeC };
+  for (const args of [
+    ['check', 'solo.grl'],
+    ['check', '--module-root', '.', 'main.grl'],
+  ]) {
+    const r = spawnSync(grail, args, { cwd: srcDir, env: envC, encoding: 'utf8', timeout: 120_000 });
+    assert.equal(r.status, 0, `${args.join(' ')} failed: ${r.stdout}${r.stderr}`);
+    assert.ok(!existsSync(join(srcDir, 'target')), `${args.join(' ')} must not create target/`);
+  }
+  for (const bin of ['solo-dev', 'solo-rel', 'solo-nolto']) {
+    const ran = spawnSync(join(outDir, bin), [], { cwd: outDir, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.equal(ran.stdout, '42\n');
+  }
+  checks++;
+}
 // Upward grail.toml discovery: project commands invoked from nested subdirectories find the
 // enclosing manifest, write output under <project>/target, and rebase relative `grail add --path`.
 {

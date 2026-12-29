@@ -495,7 +495,8 @@ From highest precedence to lowest (verified against `fn prec` in `compiler/nativ
   compatible type.
 - **`if Pat :=` and pattern chains:** `if Some(v) := opt { ... } else { ... }`. On a miss, the
   value stays with its owner. Conditions can chain left-to-right with `&&`:
-  `if Some(a) := opt1 && a > 0 && Some(b) := opt2 { ... }`.
+  `if Some(a) := opt1 && a > 0 && Some(b) := opt2 { ... }`. Start a pattern chain with `Pat := expr`
+  before any `&&` boolean guard (or nest `if cond { if Pat := expr { ... } }` when the guard must run first).
 - **`Pat := expr else`:** `Some(v) := opt else { return 0; };`. The `else` block must diverge
   (`return`, `break`, `continue`, `panic`, etc.); on a miss, the value remains available in `else`.
 
@@ -762,7 +763,7 @@ Write `$derive(...)` once immediately before a `struct` or `enum`:
 | Derive | Generated implementation | Notes |
 |---|---|---|
 | `Eq` | `impl ops::Eq` | Field-wise structural equality (auto-loads `ops`). |
-| `Ord` | `impl order::Ord` | Lexicographic ordering via `order::Ord::less` (`order::Ord` extends `ops::Eq`, so `K: order::Ord` implies `==`/`!=` as well; also derive or implement `Eq` on the type); enums order by variant declaration order then payload; includes `f32`/`f64` (total order: NaN sorts after every number, `-0.0 == +0.0`; [decision record](design/float-ord.md)), `bool`, and `char` (auto-loads `order`). |
+| `Ord` | `impl order::Ord` | Lexicographic ordering via `order::Ord::less`. `$derive(Ord)` generates `ops::Eq` automatically (no separate `$derive(Eq)` is needed; a handwritten `impl order::Ord` requires `ops::Eq` to be derived or implemented on the type). `order::Ord` extends `ops::Eq`, so `K: order::Ord` implies `==`/`!=` as well; enums order by variant declaration order then payload; includes `f32`/`f64` (total order: NaN sorts after every number, `-0.0 == +0.0`; [decision record](design/float-ord.md)), `bool`, and `char` (auto-loads `order`). |
 | `Hash` | `impl hash::Hash` | Field-wise hashing (auto-loads `hash`). |
 | `Clone` | `impl clone::Clone` | Deep copy, including vectors, strings, options, and maps (auto-loads `clone`). `$copy` records and enums clone as a value copy without an impl. |
 | `Debug` | `impl debug::Debug` + inherent `show` | Used by `f"{x}"` / `println(f"{x}")`. Auto-loads `debug`. |

@@ -88695,6 +88695,59 @@ fn pat_cond_ahead(c: &mut C) -> bool {
     return end > c.pos;
 }
 
+fn check_if_pat_after_bool(c: &mut C, is_while: bool) {
+    mut p := c.pos;
+    mut depth := 0;
+    while p < c.toks.len() {
+        tk := kind_at(&mut c, p);
+        if tk == 0 {
+            return;
+        }
+        if (tk == 40) || (tk == 91) {
+            depth += 1;
+            p += 1;
+            continue;
+        }
+        if (tk == 41) || (tk == 93) {
+            if depth == 0 {
+                return;
+            }
+            depth -= 1;
+            p += 1;
+            continue;
+        }
+        if depth == 0 {
+            if (tk == 123) || (tk == 59) || (tk == 125) {
+                return;
+            }
+            if (tk == 273) || (tk == 274) {
+                q := p + 1;
+                if q < c.toks.len() {
+                    qk := kind_at(&mut c, q);
+                    if (qk == 1) && is_at(&mut c, q, "let") && (kind_at(&mut c, q + 1) == 1) {
+                        if is_while {
+                            fail_at(&mut c, q, "`while let` was removed: write `while Pat := expr`");
+                        } else {
+                            fail_at(&mut c, q, "`if let` was removed: write `if Pat := expr`");
+                        }
+                    }
+                    qkw := (qk == 1) && (is_at(&mut c, q, "if") || is_at(&mut c, q, "while") || is_at(&mut c, q, "for") || is_at(&mut c, q, "loop") || is_at(&mut c, q, "match") || is_at(&mut c, q, "return") || is_at(&mut c, q, "break") || is_at(&mut c, q, "continue") || is_at(&mut c, q, "unsafe") || is_at(&mut c, q, "defer") || is_at(&mut c, q, "errdefer"));
+                    if !qkw && (pat_scan_end(&mut c, q, 261, "") > q) {
+                        if tk == 274 {
+                            fail_at(&mut c, q, "pattern bindings (`Pat := expr`) chain with `&&`, not `||`");
+                        } else if is_while {
+                            fail_at(&mut c, q, "a pattern binding (`Pat := expr`) in `while` must come before `&&` boolean guards: write `while Pat := expr && cond`");
+                        } else {
+                            fail_at(&mut c, q, "a pattern binding (`Pat := expr`) in `if` must come before `&&` boolean guards: write `if Pat := expr && cond` (or nest `if cond { if Pat := expr { ... } }` when the guard must run first)");
+                        }
+                    }
+                }
+            }
+        }
+        p += 1;
+    }
+}
+
 // Check if statement at c.pos is a compound/refutable pattern binding:
 // - `Pat := expr else { ... };` (refutable, any pattern!)
 // - `(a, b) := expr;`, `{ x, y } := expr;`, `Point { x, y } := expr;`, `[a, b] := expr;` (irrefutable compound!)
@@ -106952,6 +107005,7 @@ fn if_value(c: &mut C, hint: u64, hint_at: u64, into: u64) -> Val {
     if pat_cond_ahead(&mut c) {
         return unified_if_pat_value(&mut c, hint, at, into);
     }
+    check_if_pat_after_bool(&mut c, false);
     tests := c.resources.len();
     cond_at := c.pos;
     v := expr(&mut c, 0);
@@ -108965,6 +109019,8 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
             has_wpat = true;
             w_pat = pat_parse(&mut c, &mut w_arena);
             expect(&mut c, ":=");
+        } else if !endless {
+            check_if_pat_after_bool(&mut c, true);
         }
         mut empty_ia := patterns::arena_new();
         unified_loop(&mut c, endless, has_wpat, &mut w_arena, w_pat, []u8(), 0, 0, 0, 0, false, &mut empty_ia, 0);
@@ -109795,6 +109851,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
             unified_if_pat(&mut c, mode, if_at);
             return;
         }
+        check_if_pat_after_bool(&mut c, false);
         if narrowable(&mut c) {
             optional_narrow(&mut c, mode, if_at);
             return;

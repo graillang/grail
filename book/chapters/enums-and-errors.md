@@ -141,7 +141,9 @@ and slices: `if Ok(Some((a, b))) := pair { .. }`, `for Pair { a, b } in pairs`, 
 `Some(n) as whole := opt else { return 0; }`.
 
 `if Pat :=` can continue with conditions and further patterns joined by `&&`:
-`if Some(g) := a && ready(&g) && Some(k) := b { .. }`. They run left to right. Each match
+`if Some(g) := a && ready(&g) && Some(k) := b { .. }`. Start a pattern chain with `Pat := expr`
+before any `&&` boolean guard (or nest `if cond { if Pat := expr { .. } }` when the guard must run
+first). They run left to right. Each match
 commits at once, and its names are visible in the rest of the chain and in the body. A later
 condition that fails cannot undo an earlier move: what the chain bound is dropped before the
 `else`, so a linear value bound early must be tested by reference or matched with a guard instead.

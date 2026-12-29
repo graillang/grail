@@ -1,5 +1,13 @@
 ## Unreleased
 
+- **Trial 28 fixes (`F1`–`F6`) & archived Trial 28 report:**
+  - **Boolean guard before pattern binding diagnostic (`F1`, `compiler/native.grl`, docs):** Added `check_if_pat_after_bool` in `if` (statement & expression) and `while` so `if cond && Pat := expr` and `if cond || Pat := expr` report an actionable error pointing at the pattern and showing `if Pat := expr && cond` (or nesting `if cond { if Pat := expr { ... } }`) instead of `E0001: undefined name`. Documented the pattern-first rule in `docs/reference.md`, `docs/style.md`, and `book/chapters/enums-and-errors.md`.
+  - **Deferred `target/` creation (`F2`, `compiler/cli.grl`):** Stopped `grail check` and `grail build -o <external>` from creating an empty source-side `target/` directory; `compile_mode` now creates `dirname(output)` only when emitting outputs, and multi-module `grail check` uses and cleans up a temporary scratch directory under `TMPDIR`.
+  - **Release `--no-cache` skips `llvm-parts` store (`F5`, `compiler/cli.grl`):** Added `--no-cache` to `grail llvm-compile` and passed it from all three `release_optimise` call sites whenever caching is off, so `grail build --release --no-cache` (both ThinLTO and `--lto=off`) writes zero files into `GRAIL_CACHE_DIR` / `llvm-parts`.
+  - **Compact postfix dereference before `==` / `=>` (`F6`, `compiler/lexer.grl`):** Updated `postfix_deref` so `p.*==7`, `keys[i].*==mx`, `p.*=>`, `pp.*.*==7`, and `pp.*.*=9` rejoin the split `*=` + adjacent `=`/`>` cleanly into `==`/`=>` and preserve consecutive `.*` runs ending in `.*=`.
+  - **Documentation consistency (`F3`, `F4`):** Fixed `docs/reference.md` to clarify `$derive(Ord)` automatically generates `ops::Eq` (while handwritten `impl order::Ord` requires `ops::Eq`), and added `assert(...)` to the unbraced match-arm list in `docs/style.md`.
+  - **Gate 5 Trial 28 archive:** Archived `docs/design/newcomer-trial-phase8-t28.md` verbatim (`openai/gpt-6.3-astra` `max`, 0 fallbacks audited in `journal.db`).
+
 - **Trial 27 fixes (`B1`–`B4`, `Z1`, `H1`, `C1`–`C5`) & archived Trial 27 report:**
   - **Chained postfix dereference (`B2`, `compiler/lexer.grl`):** Updated `postfix_deref` to scan past the full consecutive `.*` run before checking whether `.` (not `..`), `[`, or `(` continues the chain, fixing `keys[0].*.*.is_nan()` and `r.*.*.field` while preserving `pp.*.*`, `(keys[0].*.*).is_nan()`, `r.*.*..n`, `&r.*.*`, and `r.*.* = v`.
   - **Unused-import `W0004` on qualified interface bounds (`B3`, `compiler/native.grl`):** Added `mark_use_interface_ref` called from `resolve_interface_checked` and `interface_visible` so `use order::Ord;` with `K: order::Ord` (or `impl`/`dyn`/`some` interface bounds) never emits a false `W0004` warning whose removal breaks compilation.

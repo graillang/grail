@@ -523,12 +523,12 @@ h = (h ^ b.u32()).wrap_mul(16777619);
   `.Left(s, n) | .Right(n, s) => ...`).
 - **Live.** Write `.Variant` (or `Enum::Variant`) in patterns — a bare name binds a variable
   (only `Some`, `None`, `Ok`, `Err` stay bare). Write arm bodies as expressions (`Some(v) => v,`)
-  or unbraced `return`/`break`/`continue` (`None => return 0`); use braces for other statements.
-  Join alternatives (`.A | .B =>`) and use ranges (`0..=9 =>`, `10.. =>`).
+  or unbraced `return`/`break`/`continue`/`assert(...)` (`None => return 0`, `Err(_) => assert(false)`);
+  use braces for other statements. Join alternatives (`.A | .B =>`) and use ranges (`0..=9 =>`, `10.. =>`).
 - **Live.** `if Pat :=` for one interesting case, `Pat := expr else` for an unpacking guard, `while Pat :=`
   to drain, `match` for two cases or more. `match &x` inspects without moving. A missed `if Pat :=` or
   `Pat := expr else` leaves its value with its owner, so the `else` branch may still use or return it.
-- **Live.** Chain tests instead of nesting them: `if Some(v) := map.get(&k) && v.ready && Some(job) := v.next() { .. }`. Each match commits left to right and its bindings reach the rest of
+- **Live.** Chain tests instead of nesting them: `if Some(v) := map.get(&k) && v.ready && Some(job) := v.next() { .. }`. Start the chain with the first `Pat := expr` before any `&&` boolean guard (or nest `if cond { if Pat := expr { .. } }` when the guard must run first). Each match commits left to right and its bindings reach the rest of
   the chain and the body.
 - **Live.** A name in a pattern binds; it does not compare with a constant of that name. Match a
   constant's value with a literal or an `if` (`if code == DIR { .. }`).
