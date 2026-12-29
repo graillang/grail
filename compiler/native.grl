@@ -31133,6 +31133,11 @@ fn substitute(c: &mut C, ty: u64, map: &[u64]) -> u64 {
 // cell where `^dyn I` is expected; a method called on it loads its
 // entry from the vtable (emit_resolved_call); dropping it drops the value through the vtable and
 // frees the cell. `&dyn I` and `&mut dyn I` are ordinary references to such a value.
+// Only framed values whose alignment fits the cell's 16-byte allocation live inline in the cell;
+// over-aligned values (`$align(N)` with N > 16, 32-byte SIMD) use `frame_box` (`rt_flat_box_aligned`).
+fn dyn_inline_in_cell(c: &mut C, concrete: u64) -> bool {
+    return framed(&mut c, concrete) && (type_align(&mut c, concrete) <= 16);
+}
 fn dyn_box(c: &mut C, v: Val, expected: u64) -> Val {
     id := ty_arg(&mut c, expected);
     concrete := base_type(&mut c, v.ty);
@@ -31228,7 +31233,7 @@ fn dyn_box(c: &mut C, v: Val, expected: u64) -> Val {
     observe(&mut c, v.t);
     mut value := v.t;
     mut cell := 0;
-    if framed(&mut c, concrete) {
+    if dyn_inline_in_cell(&mut c, concrete) {
         // The record's words live in the cell itself, after {value, vtable}: one allocation, and a
         // method call reaches the record at cell+16 with no load (the cell table's adapters). The
         // value word still addresses them, as docs/design/fat-dyn.md's layout says.
@@ -31241,6 +31246,9 @@ fn dyn_box(c: &mut C, v: Val, expected: u64) -> Val {
         bytes := imm(&mut c, value_bytes(&mut c, concrete));
         invoke(&mut c, "rt_copy_bytes", three(value, v.t, bytes));
     } else {
+        if framed(&mut c, concrete) {
+            value = frame_box(&mut c, v.t, concrete);
+        }
         sz := imm(&mut c, 2);
         cell = invoke(&mut c, "rt_rec", one(sz));
     }
@@ -31589,20 +31597,28 @@ fn emit_vtables(c: &mut C) {
         mut entries := copy_bytes(".quad ");
         if needs_drop(&mut c, concrete) {
             drop_name(&mut c, concrete);
-            if framed(&mut c, concrete) && !frame_drops(&mut c, concrete) {
+            if dyn_inline_in_cell(&mut c, concrete) && !frame_drops(&mut c, concrete) {
                 // The record's words are inside the cell (dyn_box), which the cell's drop frees.
                 entries.push(48);
-            } else if framed(&mut c, concrete) {
+            } else if dyn_inline_in_cell(&mut c, concrete) {
                 // Owners inside the cell are dropped in place; the cell itself is freed after.
                 dropper := drop_in_place_ref(&mut c, concrete);
                 push_bytes(&mut entries, dropper);
+            } else if framed(&mut c, concrete) && !frame_drops(&mut c, concrete) {
+                // Over-aligned plain/copy record in its own aligned box (frame_box): free it.
+                push_bytes(&mut entries, "rt_free");
             } else {
                 dropper := drop_ref_name(&mut c, concrete);
                 push_bytes(&mut entries, dropper);
             }
         } else {
             o(&mut c, "0");
-            entries.push(48);
+            if framed(&mut c, concrete) && !dyn_inline_in_cell(&mut c, concrete) {
+                // Over-aligned `$copy` / SIMD record in its own aligned box (frame_box): free it.
+                push_bytes(&mut entries, "rt_free");
+            } else {
+                entries.push(48);
+            }
         }
         c.out.push(10);
         entries.push(10);
@@ -31643,7 +31659,7 @@ fn emit_vtables(c: &mut C) {
                 // relocates calls and RIP-relative operands, not jumps). A record held in the cell
                 // (dyn_box) is at cell+16: no load at all.
                 mut receiver := ":\nmovq (%rdi),%rdi\n";
-                if framed(&mut c, concrete) {
+                if dyn_inline_in_cell(&mut c, concrete) {
                     receiver = ":\nleaq 16(%rdi),%rdi\n";
                 }
                 if c.target == 0 {
@@ -34794,15 +34810,19 @@ fn emit_error_descs(c: &mut C) {
         push_bytes(&mut c.out, sym);
         o(&mut c, ":\n.quad ");
         if needs_drop(&mut c, ty) {
-            if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
+            if dyn_inline_in_cell(&mut c, ty) && !frame_drops(&mut c, ty) {
                 o(&mut c, "0");
-            } else if framed(&mut c, ty) {
+            } else if dyn_inline_in_cell(&mut c, ty) {
                 dropper := drop_in_place_ref(&mut c, ty);
                 push_bytes(&mut c.out, dropper);
+            } else if framed(&mut c, ty) && !frame_drops(&mut c, ty) {
+                o(&mut c, "rt_free");
             } else {
                 dropper := drop_ref_name(&mut c, ty);
                 push_bytes(&mut c.out, dropper);
             }
+        } else if framed(&mut c, ty) && !dyn_inline_in_cell(&mut c, ty) {
+            o(&mut c, "rt_free");
         } else {
             o(&mut c, "0");
         }
@@ -34862,7 +34882,7 @@ fn box_error(c: &mut C, v: Val) -> Val {
     fx_why(&mut c, "erasing a failure into `!T` allocates; keep the error typed as `E!T` here");
     mut value := v.t;
     mut cell := 0;
-    if framed(&mut c, concrete) {
+    if dyn_inline_in_cell(&mut c, concrete) {
         words := (value_bytes(&mut c, concrete) + 7) / 8;
         sz := imm(&mut c, 4 + words);
         cell = invoke(&mut c, "rt_rec", one(sz));
@@ -34870,6 +34890,9 @@ fn box_error(c: &mut C, v: Val) -> Val {
         bytes := imm(&mut c, value_bytes(&mut c, concrete));
         invoke(&mut c, "rt_copy_bytes", three(value, v.t, bytes));
     } else {
+        if framed(&mut c, concrete) {
+            value = frame_box(&mut c, v.t, concrete);
+        }
         sz := imm(&mut c, 4);
         cell = invoke(&mut c, "rt_rec", one(sz));
     }
@@ -34908,6 +34931,9 @@ fn unbox_error(c: &mut C, err_cell: u64, err_ty: u64) -> Val {
         src := rec_load(&mut c, err_cell, 0, 0);
         bytes := imm(&mut c, value_bytes(&mut c, concrete));
         invoke(&mut c, "rt_copy_bytes", three(out, src, bytes));
+        if !dyn_inline_in_cell(&mut c, concrete) {
+            invoke(&mut c, "rt_free", one(src));
+        }
         invoke(&mut c, "rt_free", one(err_cell));
     } else {
         out = rec_load(&mut c, err_cell, 0, 0);

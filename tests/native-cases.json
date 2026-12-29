@@ -36294,5 +36294,23 @@
     "source": "$align(64) struct A64 { v: u64 }\nstruct Wrap<T> { x: T }\n$packed struct P<T> { pad: u8, w: Wrap<T> }\nfn main() {\n    p := P { pad: 1u8, w: Wrap { x: A64 { v: 9 } } };\n    println(f\"{p.w.x.v}\");\n}\n",
     "reject": true,
     "diagnostic": "with explicit `$align(64)`"
+  },
+  {
+    "name": "box-dyn-align64-and-simd-valid",
+    "note": "Box<dyn I> preserves $align(64) and 32-byte SIMD (u8x32) payload alignment via frame_box (rt_flat_box_aligned)",
+    "source": "interface Probe { fn check(&self) -> u64; }\n$align(64) $copy struct A64 { x: u64 }\nimpl Probe for A64 {\n    fn check(&self) -> u64 {\n        a := unsafe { self.ptr().addr() };\n        assert((a & 63) == 0);\n        self.x\n    }\n}\nstruct SimdBox { v: u8x32 }\nimpl Probe for SimdBox {\n    fn check(&self) -> u64 {\n        a := unsafe { (&self.v).ptr().addr() };\n        assert((a & 31) == 0);\n        self.v.lane(0).u64() + self.v.lane(31).u64()\n    }\n}\nfn main() {\n    b1: Box<dyn Probe> = Box::new(A64 { x: 11 });\n    b2: Box<dyn Probe> = Box::new(A64 { x: 22 });\n    s1: Box<dyn Probe> = Box::new(SimdBox { v: u8x32::splat(7u8) });\n    s2: Box<dyn Probe> = Box::new(SimdBox { v: u8x32::splat(9u8) });\n    println(f\"{b1.check()} {b2.check()} {s1.check()} {s2.check()}\");\n}\n",
+    "stdout": "11 22 14 18\n"
+  },
+  {
+    "name": "box-dyn-align64-drop-valid",
+    "note": "Box<dyn I> with $align(64) Drop type preserves alignment in both method dispatch and Drop::drop",
+    "source": "interface Show { fn get(&self) -> u64; }\n$align(64) struct Drop64 { x: u64 }\nimpl Show for Drop64 {\n    fn get(&self) -> u64 {\n        a := unsafe { self.ptr().addr() };\n        assert((a & 63) == 0);\n        self.x\n    }\n}\nimpl Drop for Drop64 {\n    fn drop(&mut self) {\n        a := unsafe { self.mut_ptr().addr() };\n        assert((a & 63) == 0);\n        println(f\"drop {self.x}\");\n    }\n}\nfn main() {\n    b: Box<dyn Show> = Box::new(Drop64 { x: 42 });\n    println(f\"get {b.get()}\");\n}\n",
+    "stdout": "get 42\ndrop 42\n"
+  },
+  {
+    "name": "anyerror-align64-valid",
+    "note": "Erased !T (AnyError) preserves $align(64) payload alignment on box, drop, and unbox",
+    "source": "use errs;\n$align(64) struct BigErr { code: u64 }\nimpl errs::Error for BigErr {\n    fn message(&self) -> string {\n        a := unsafe { self.ptr().addr() };\n        assert((a & 63) == 0);\n        f\"err {self.code}\"\n    }\n}\nimpl Drop for BigErr {\n    fn drop(&mut self) {\n        a := unsafe { self.mut_ptr().addr() };\n        assert((a & 63) == 0);\n    }\n}\nfn fail_it() -> !u64 { Err(BigErr { code: 77 }) }\nfn main() {\n    match fail_it() {\n        Ok(_) => println(\"ok\"),\n        Err(be: BigErr) => println(f\"unboxed {be.code}\"),\n        Err(e) => println(e.message()),\n    }\n    e2 := fail_it();\n    match e2 {\n        Ok(_) => {},\n        Err(e) => println(e.message()),\n    }\n}\n",
+    "stdout": "unboxed 77\nerr 77\n"
   }
 ]
