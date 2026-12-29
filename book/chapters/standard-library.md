@@ -127,12 +127,16 @@ When the time runs out, `connect`, `accept` and `read` answer `io::Error::TimedO
 what arrived so far); a wait stopped by an enclosing task scope answers `io::Error::Cancelled` or
 `io::Error::TimedOut` (whereas waking a blocking `accept(0)` via `listener.shutdown()` returns a
 socket `Err(io::Error)` whose exact OS variant is platform-dependent; handle `Err(_)` and break
-when shutting down). Calling `listener.shutdown()` wakes a blocking `accept(0)` immediately without
-polling; alternatively, a flag-only shutdown loop that does not call `listener.shutdown()` can call
-`accept` with a short timeout and treat `TimedOut` as "check the flag and try again" (see also the
-Concurrency chapter).
-Every socket is non-blocking and every wait is a poll in one-millisecond slices, so a waiting task
-suspends and the other tasks on the worker keep running. This module calls
+when shutting down). Calling `listener.shutdown()` wakes a blocking `accept(0)` without an
+application-level poll loop; alternatively, a flag-only shutdown loop that does not call
+`listener.shutdown()` can call `accept` with a short timeout and treat `TimedOut` as "check the
+flag and try again" (see also the Concurrency chapter).
+Every socket is non-blocking (`SOCK_NONBLOCK`). When an operation would block (`EAGAIN`), a green
+task parks on the platform readiness reactor (`io_uring` on Linux x86-64 with automatic `epoll`
+fallback elsewhere or when `GRAIL_REACTOR=epoll` / `EPERM` / `ENOSYS`, and an I/O completion port
+on Windows) so other tasks on the worker pool keep running; outside a green task (such as on the
+main thread before spawning tasks), the OS thread waits directly in `ppoll`/`WSAPoll` until
+readiness, deadline expiry, cancellation, or error. This module calls
 the C library, so a program that uses it is linked against `-lc`: it builds where the host's libc is
 available, not in a static cross build.
 

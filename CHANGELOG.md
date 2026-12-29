@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Trial 51 docs-only fixes (`D1`–`D3`, `book/chapters/standard-library.md`, `docs/ffi.md`, `docs/platform-status.md`) & verbatim Trial 51 archive (`docs/design/newcomer-trial-phase8-t51.md`):**
+  - **Accurate socket wait & readiness reactor documentation (`D1`):** Replaced the stale "poll in one-millisecond slices" wording in `book/chapters/standard-library.md` and the `epoll`/`timerfd`-only table in `docs/ffi.md` with the actual non-blocking socket wait contract (`io_uring` on Linux x86-64 with automatic `epoll` fallback, `eventfd` wake, timer min-heap, and direct `ppoll` outside green tasks; IOCP + timer min-heap on Windows).
+  - **Unified task stack size & multi-core Windows scheduler docs (`D2`–`D3`):** Updated `docs/ffi.md` and `docs/platform-status.md` from the obsolete 256 KiB stack / single-threaded Windows FIFO account to match the actual 8 MiB guarded task stack reservation and one-worker-per-CPU (clamped 2–64) scheduler on both Linux and Windows.
+  - **Archived Trial 51 verbatim** at `docs/design/newcomer-trial-phase8-t51.md` (`259a26402`, 4/4 grader, 4/4 verify, 12/12 0-warning quality, 0/0/0 diff, 0 bugs/limitations/poor-messages; `NOT CLEAN` on `D1`–`D3` only, SHA-256 `ff5e44bcb12c38a510d609d68785c7af533e4af500a3a0dd860f3671f853080d`).
+
 - **Gate 5 Trial 50 CLEAN (1/2 consecutive on `259a26402`) verbatim archive (`docs/design/newcomer-trial-phase8-t50.md`):** Pure `openai/gpt-6.3-astra` `max` (5/5 sessions, 0 fallbacks), 4/4 official grader PASS, 4/4 independent verification (17/17 tests) PASS, 12/12 zero-warning `fmt`/`check`/`build`, 0/0/0 checkout diff across 13,656 entries, 0 `doc` / 0 `limitation` / 0 `bug` / 0 `poor-message` (SHA-256 `c0196491a8e566b630f70c3ca78ad2f3c025fba6ee1f901ab8ef673ff6c80b53`).
 
 - **Trial 49 fixes (`P1`, `L1`, `compiler/native.grl`, `compiler/runtime.grl`, `lib/bytes.grl`, `lib/strings.grl`, `lib/socket.grl`, `lib/time.grl`, `docs/reference.md`, `book/chapters/bytes-and-text.md`) & verbatim Trial 49 archive:**

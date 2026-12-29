@@ -47,15 +47,14 @@ each published only after it has run the native corpus on its hosted runner (doc
 Task semantics carry over unchanged: `spawn`, `join`, `task_scope`, `parallel_map`, cancellation
 and the blocking host operations behave the same, a task runs until it yields or blocks, and a
 task parked in `sleep_ms`, `read_fd`/`write_fd` or an offloaded file operation does not stop the
-others. Three things a Linux program may have relied on by accident do not carry over:
+others. Two things a Linux program may have relied on by accident do not carry over:
 
-- **Interleaving order.** Linux works the run queue with one scheduler thread per CPU (clamped to
-  4-64), so two ready tasks can run at the same time. Windows has one scheduler thread, so its
-  queue is FIFO and an interleaving is deterministic - but portable code must not depend on either.
-  Depend on "runs until it yields or blocks", on scope/join, and on the blocking handoff.
-- **Cost, not behaviour.** A task costs a fiber (64 KiB committed inside 256 KiB reserved) instead
-  of a 256 KiB mapping, and a blocked task costs the only scheduler thread instead of one of the
-  pool's.
+- **Interleaving order.** Both Linux and Windows run one scheduler thread per CPU (clamped to
+  2–64), so ready tasks run in parallel and interleaving is never guaranteed. Depend on "runs until
+  it yields or blocks", on scope/join, and on the blocking handoff — never on execution order.
+- **Stack and reactor mechanism (cost, not behaviour).** On Windows a task runs on a Win32 fiber
+  (64 KiB committed inside an 8 MiB guarded reservation) with an I/O completion port instead of
+  Linux's 8 MiB lazy guarded `mmap` stack and `io_uring`/`epoll` reactor.
 
 The Windows machine-level gaps this increment closed were found by running the compiler itself on
 it, and each one made a real program fail:

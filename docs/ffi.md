@@ -738,20 +738,18 @@ observable contract on every target:
   other tasks keep running;
 - `join`, task-scope exit and cancellation behave identically;
 - the interleaving *order* of two tasks is not a guarantee, and portable code must not rely on it.
-  Linux works the run queue with one scheduler thread per CPU (clamped to 4-64), so two ready tasks
-  can run at the same time; Windows has one scheduler thread, so its queue is FIFO and the
-  interleaving is deterministic. A program that leans on Windows' FIFO order is as unportable as
-  one that leans on Linux' parallelism.
+  Both Linux and Windows work the run queue with one scheduler thread per CPU (clamped to 2–64), so
+  ready tasks run in parallel across cores and interleaving is non-deterministic on every platform.
 
 What differs is only the mechanism, and it lives in the platform module:
 
 | | Linux (`os-linux.grl`) | Windows (`os-windows.grl`) |
 | --- | --- | --- |
-| Task stack | 256 KiB mapping with a guard page, `raw_switch` swaps stacks | Win32 fiber (`CreateFiberEx`), `SwitchToFiber` swaps contexts |
-| Scheduler threads | one per CPU, clamped to 4-64 | one |
-| Readiness | epoll + eventfd/timerfd reactor | none: the blocking host operation runs on a helper thread and the task parks (`rt_offload`) |
-| `host::sleep_ms` | timerfd arm + park | `Sleep` on a helper thread + park |
-| `rt_wait_fd_until` | parks on the descriptor's waiter entry (one edge-triggered epoll registration per descriptor, both directions) | `WSAPoll` on an offloaded call; a socket's reads and writes are overlapped operations, one record per direction |
+| Task stack | 8 MiB lazy anonymous reservation with a `PROT_NONE` guard page (recycled with `MADV_DONTNEED` below the top 64 KiB), `raw_switch` swaps stacks | Win32 fiber (`CreateFiberEx`, 64 KiB committed inside an 8 MiB reservation, growing through guard pages), `SwitchToFiber` swaps contexts |
+| Scheduler threads | one per CPU, clamped to 2–64 | one per CPU, clamped to 2–64 |
+| Readiness | `io_uring` on x86-64 (automatic `epoll` fallback on other architectures, `GRAIL_REACTOR=epoll`, or `EPERM`/`ENOSYS`) + `eventfd` wake + timer min-heap | I/O completion port (`CreateIoCompletionPort`) + timer min-heap; blocking host operations use `rt_offload` |
+| `host::sleep_ms` | timer min-heap deadline on the reactor + park | timer min-heap deadline via `GetQueuedCompletionStatus` timeout + park (`rt_offload` fallback) |
+| `rt_wait_fd_until` | in a green task, parks on the descriptor's reactor waiter entry (`io_uring` poll / edge-triggered `epoll` fallback); outside a green task, waits directly on the OS thread (`ppoll`) | `WSAPoll` on an offloaded call / overlapped socket operations on the completion port |
 
 Tasks always use the green scheduler. For a dedicated OS thread, use `thread::spawn`.
 
