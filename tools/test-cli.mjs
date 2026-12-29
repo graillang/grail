@@ -3307,7 +3307,22 @@ fn main() { f(); }
   assert.notEqual(rp1.status, 0);
   assert.ok((rp1.stdout + rp1.stderr).includes('BTree<T1, T2>::new(...)'), `P1: expected 2-param help:\n${rp1.stdout}${rp1.stderr}`);
 
+  // Trial 42 L1 + P1: typed Result `?` & `.ok_or(...)?` preserve `$no_panic` (`panic 0`),
+  // and E6221 tells users to temporarily remove `$no_panic` before running `--report checks` / `--report effects`.
+  const t42l1Path = join(t38dir, 't42_l1.grl');
+  writeFileSync(t42l1Path, 'enum CodecErr { BadKind(u8) }\nenum Kind: u8 { Ping = 1, Data = 2, Ack = 3 }\n$no_alloc $no_panic fn dec(raw: u8) -> CodecErr!u64 {\n    k := Kind::from_u8(raw).ok_or(CodecErr::BadKind(raw))?;\n    match k { .Ping => 1, .Data => 2, .Ack => 3 }\n}\nfn main() { assert((dec(2) ?? 0) == 2); }\n');
+  const rt42l1 = spawnSync(grail, ['check', '--no-cache', t42l1Path, '--report', 'effects:main::dec'], { cwd: t38dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt42l1.status, 0, rt42l1.stdout + rt42l1.stderr);
+  assert.ok(rt42l1.stdout.includes('main::dec: computed alloc 0 panic 0'), `T42 L1: dec with ok_or? must report panic 0:\n${rt42l1.stdout}`);
+
+  const t42p1Path = join(t38dir, 't42_p1.grl');
+  writeFileSync(t42p1Path, '$no_panic fn boom(x: u64) -> u64 { assert(x > 0); x }\nfn main() { _ := boom(1); }\n');
+  const rt42p1 = spawnSync(grail, ['check', '--no-cache', t42p1Path], { cwd: t38dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rt42p1.status, 0);
+  const p1txt = rt42p1.stdout + rt42p1.stderr;
+  assert.ok(p1txt.includes('temporarily remove `$no_panic` and run `grail build --report checks`') && p1txt.includes('--report effects:panic:boom'), `T42 P1: E6221 must explain temporary $no_panic removal for --report checks/effects:\n${p1txt}`);
+
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 6;
+  checks += 8;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

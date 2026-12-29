@@ -62063,7 +62063,9 @@ fn fx_report(c: &mut C) {
                 direct_check := same(tsym, "rt_abort") || same(tsym, "rt_fail") || same(tsym, "rt_trap")
                     || same(tsym, "rt_refine") || same(tsym, "rt_error") || fx_index_accessor(tsym);
                 if direct_check {
-                    push_bytes(&mut msg, "\n = this function leaves a runtime check at this site; run `--report checks` to inspect it, prove it away, or remove `$no_panic`");
+                    push_bytes(&mut msg, "\n = this function leaves a runtime check at this site; prove it away, or remove `$no_panic` (to list all remaining checks or trace the effect path, temporarily remove `$no_panic` and run `grail build --report checks` or `grail check --report effects:panic:");
+                    push_bytes(&mut msg, name);
+                    push_bytes(&mut msg, "`)");
                 } else {
                     push_bytes(&mut msg, "\n = a callee leaves a runtime check, so the whole chain has to be check-free");
                 }
@@ -91642,7 +91644,9 @@ fn pat_bind_owned(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0: u
         if !keep_copy {
             free_enum_shell(&mut c, slot, ty);
         }
-        if is_option_storage(&mut c, ty) && (k == success_variant(&mut c, d)) && valid_enum_has(&c, slot) && (typed_enum(&mut c, pty) != NO_TYPE) {
+        if ((is_option_storage(&mut c, ty) && (k == success_variant(&mut c, d)))
+            || (is_result_union(&mut c, ty) && (result_success_count(&mut c, ty) == 1) && (k == 0)))
+            && valid_enum_has(&c, slot) && (typed_enum(&mut c, pty) != NO_TYPE) {
             valid_enum_mark(&mut c, pay);
         }
         if vkind == 1 {
@@ -95369,7 +95373,19 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             c.receiver_lo = lstart;
             c.receiver_hi = dot_at;
             c.has_receiver = 1;
-            return call_method_targs(&mut c, owner, name, &mut mt_at);
+            ok_or_valid := (c.raw == 0) && same(mhome, "core")
+                && (same(name, "ok_or") || same(name, "ok_or_else"))
+                && (ty_kind(&mut c, inty) != 7)
+                && is_option_storage(&mut c, inty)
+                && valid_enum_has(&c, input);
+            mres := call_method_targs(&mut c, owner, name, &mut mt_at);
+            if ok_or_valid && is_result_union(&mut c, mres.ty) && (result_success_count(&mut c, mres.ty) == 1) {
+                sv_ty := success_members(&mut c, mres.ty);
+                if typed_enum(&mut c, sv_ty) != NO_TYPE {
+                    valid_enum_mark(&mut c, mres.t);
+                }
+            }
+            return mres;
         }
     }
     // An interface method implemented for a non-record type (`impl Show for u64`, or a bound
@@ -100113,10 +100129,17 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
         }
         unwrap_failure(&mut c, unwrap);
     } else {
+        if s >= args.len() {
+            abort_out(&mut c, false);
+        }
         for i in s..args.len() {
             ownership::restore(&mut c.check, &before);
-            next := label(&mut c);
-            cmp_imm_branch(&mut c, ptag, i, "jne", mir::CC_NE, next);
+            more := i + 1 < args.len();
+            mut next := 0;
+            if more {
+                next = label(&mut c);
+                cmp_imm_branch(&mut c, ptag, i, "jne", mir::CC_NE, next);
+            }
             move_out(&mut c, val(xt, ty));
             source := place_of(&mut c, xt);
             mut ns := 0;
@@ -100144,9 +100167,10 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
             exit_cleanup(&mut c, 0, 0, 1, 0, 0);
             unpin_return_loans(&mut c, ret_hold);
             return_and_leave(&mut c, ns, result);
-            mark(&mut c, next);
+            if more {
+                mark(&mut c, next);
+            }
         }
-        abort_out(&mut c, false);
     }
     ownership::restore(&mut c.check, &before);
     // Success path.
@@ -100161,6 +100185,9 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
         dest := place_of(&mut c, payload);
         transfer_bonds(&mut c, source, dest);
         stored_source(&mut c, payload, sty);
+        if (c.raw == 0) && valid_enum_has(&c, xt) && (typed_enum(&mut c, sty) != NO_TYPE) {
+            valid_enum_mark(&mut c, payload);
+        }
         return val(payload, sty);
     } else {
         tag := enum_tag_load(&mut c, xt, ty);
@@ -100283,6 +100310,9 @@ fn propagate(c: &mut C, v: Val, unwrap: u64) -> Val {
     }
     own(&mut c, n, ty);
     projected_source(&mut c, place_of(&mut c, xt), n, ty);
+    if (c.raw == 0) && (ty_kind(&mut c, v.ty) != 7) && valid_enum_has(&c, xt) && (typed_enum(&mut c, ty) != NO_TYPE) {
+        valid_enum_mark(&mut c, n);
+    }
     return val(n, ty);
 }
 // Take the active failure into one owned cell before evaluating the message. In particular a
@@ -100537,7 +100567,7 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
     c.terminated = 0;
     mark(&mut c, end);
     res := finalize_join_value(&mut c, slot, ok_ty, dst_place, tgt, tset);
-    if (shape == 3) && !borrowed && valid_enum_has(&c, xt) && rhs_valid_enum && (typed_enum(&mut c, ok_ty) != NO_TYPE) {
+    if ((shape == 3) || (shape == 2)) && !borrowed && valid_enum_has(&c, xt) && rhs_valid_enum && (typed_enum(&mut c, ok_ty) != NO_TYPE) {
         valid_enum_mark(&mut c, res.t);
     }
     return res;

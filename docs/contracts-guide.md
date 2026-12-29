@@ -34,7 +34,9 @@ check kind (`index`, `overflow`, `divide`, `conversion`, `refinement`, `check`, 
 and comma-separated `kind count` pairs, with no location. Any check the prover settled disappears
 from the listing. When a `$no_panic` function fails to prove, `E6221` points at the failing site and,
 for recognized index, division, shift, overflow, and typed-enum checks, names the missing bound or
-contract; for any remaining check, `--report checks` lists every unproved site and check kind.
+contract; because `--report checks` (and `--report effects:panic:<fn>`) require a compiling build,
+temporarily remove `$no_panic` when running `grail build --report checks` to list every unproved
+site and check kind.
 
 ## 2. State structural invariants once on the struct
 
@@ -159,7 +161,7 @@ counter is visible in source.
 
 ## 8. Checklist when a proof fails
 
-1. Run `grail build --report checks` to see exact `file:line:col` and check kind (`index`,
+1. If `$no_panic` rejects compilation with `E6221`, temporarily remove `$no_panic` and run `grail build --report checks` (or `grail check --report effects:panic:<fn>`) to see exact `file:line:col` and check kind (`index`,
    `overflow`, `divide`, `conversion`, `refinement`, `check`, `other`, `assertion`); add
    `--release` for per-function totals.
 2. Decide whether the missing fact is a **struct invariant** (state once on the struct), a

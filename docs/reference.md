@@ -259,10 +259,11 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     discriminant; `.u8()` reads the value; `Mode::from_u8(x) -> Mode?` checks whether an integer
     matches a declared discriminant (fieldless untyped enums also provide `from_u8`..`from_u64`
     by declaration ordinal); automatically `Copy`. An immutable value validated locally via
-    `Mode::from_u8(...)` (unwrapped with `??`, `if Some(m) :=`, `Some(m) := ... else`, or `match`)
-    or constructed from a variant literal matches exhaustively with named arms without emitting a
-    defensive panic guard (so it satisfies `$no_panic` and reports `panic 0`). Values of unknown
-    origin (function parameters, struct fields, or `extern "C"` / `unsafe` returns) keep a
+    `Mode::from_u8(...)` (unwrapped with `??`, `?`, `.ok_or(...)` / `.ok_or_else(...)` +
+    `?`/`??`/`match`, `if Some(m) :=`, `Some(m) := ... else`, or `match`) or constructed from a
+    variant literal matches exhaustively with named arms without emitting a defensive panic guard
+    (so it satisfies `$no_panic` and reports `panic 0`). Values of unknown origin (function
+    parameters, mutable locals, struct fields, or `extern "C"` / `unsafe` returns) keep a
     defensive invalid-discriminant `rt_abort` guard on exhaustive named-arm `match` (visible in
     `--report effects:panic:FUNCTION`, e.g. `--report effects:panic:main::choose`; replace the last
     named arm with `_` — appending `_` after every named variant is rejected as unreachable — or
@@ -1133,7 +1134,7 @@ hazards:
 | Primitive | Meaning |
 |---|---|
 | `alloc` | May allocate on the Grail heap (`rt_alloc`, `rt_grow`, vector growth, drops that allocate). |
-| `panic` | May reach a failure entry (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`), including the defensive invalid-discriminant `rt_abort` guard emitted on an integer-backed (`enum E: uN`) `match` without a trailing `_` arm (even when the value came from `E::from_uN`); a checked entry's refined-parameter check is tracked separately. |
+| `panic` | May reach a failure entry (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`), including the defensive invalid-discriminant `rt_abort` guard emitted on an integer-backed (`enum E: uN` / `iN`) `match` without a trailing `_` arm when the scrutinee has unknown origin (parameters, mutable locals, fields, or FFI); locally validated immutable values from `E::from_uN` / `from_iN` (see §Enums) and variant literals omit the guard (`panic 0`). A checked entry's refined-parameter check is tracked separately. |
 | `block` | May park/wait: locks that can park, sleeps, channel/task/thread joins, file/socket I/O, or a foreign call without `$no_block`. A failure entry does not propagate `block`. |
 | `suspend` | May move its green task through a scheduler switch (`host::yield_now`), or a wait that can park. |
 | `host` | May perform **unmediated ambient** OS/host access (`host::*`, `fs::*`, `env::*`, `process::*`, clocks, randomness); typed `authority::*` capabilities (`DirRead`, `DirWrite`, `Dir`, `Proc`, `Net`, `Env`, `Clock`, `Rand`, `Stdio`) are explicitly mediated and permitted under `$no_host`. |
@@ -1154,7 +1155,7 @@ not the source of the fact. The named caps close under these implication rules:
 | Attribute | Proved property |
 |---|---|
 | `$no_alloc` | No heap allocation anywhere in the reachable call graph (including drops). `assert(cond)`, `.expect("reason")`, `panic()`/`todo()`/`unreachable()`, and string-literal `panic("reason")` keep their text in read-only data and allocate nothing; dynamic `panic(f"...")` allocates and is rejected (`E6221`). |
-| `$no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`; matching an integer-backed `enum E: uN` needs its last named arm replaced with `_` — appending `_` after all variants is unreachable — or an untyped enum to avoid its defensive invalid-discriminant `rt_abort`). |
+| `$no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`; for an integer-backed `enum E: uN` / `iN`, matching a locally validated immutable value from `E::from_uN` / `from_iN` — unwrapped with `??`, `?`, `.ok_or(...)`/`.ok_or_else(...)` + `?`/`??`/`match`, `if Some(m) :=`, `Some(m) := ... else`, or `match` — or a variant literal needs no `_` arm, whereas matching a value of unknown origin such as a parameter, mutable local, field, or FFI return needs its last named arm replaced with `_` or an untyped enum to avoid the defensive `rt_abort` guard; see §Enums). |
 | `$no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not claimed `$no_block`). Does not imply `$no_alloc` or `$no_suspend`. |
 | `$no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
 | `$deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |
