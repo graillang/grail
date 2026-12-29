@@ -1131,7 +1131,11 @@ declared function and records them in `.iface` files (format 31) beside the decl
 explicit status (`computed`, `assumed`, `template`, `interface-method`, or `unknown`). A caller's
 published facts therefore cannot silently change when a callee's body changes: changing an exported
 function's computed effect changes the interface surface and invalidates dependents. `grail check
---report effects[:FUNCTION]` prints these published summaries (and `--json` emits them as records);
+--report effects[:FUNCTION|:EFFECT:FUNCTION|:declared]` prints these reports (and `--json` emits them as
+records): unqualified `--report effects` lists `pub` and effect-promised declarations, `--report effects:FUNCTION`
+prints the computed summary for one named function (including private functions), `--report effects:EFFECT:FUNCTION`
+traces worst-first offending call paths (for example `effects:alloc:main::encode`), and `--report effects:declared`
+prints only inferred dependencies;
 `grail iface dump` shows each declaration's `effects` (declared claims) and `computed` (facts)
 rows. Each `--report effects` summary line reports per-function static reachability facts on a successful
 exit-0 check (not a failed build or test): six `0`/`1` hazard flags (`0` = absent, `1` = may happen)
@@ -1788,7 +1792,7 @@ shapes = ["Circle", "area"]
 | Command | Purpose |
 |---|---|
 | `grail build [INPUT.grl] [flags]` | Compile executable or library (`-o OUT` — omitting `-o` writes `target/<stem>` for a standalone file or `target/<project>` in a project; `--target T`, `--release [--lto=thin\|off]`, `--fast`/`-O0`, `--debug`, `--no-debug-info`, `--cache\|--no-cache`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json OUT.jsonl` [replaces `OUT.jsonl` with JSON records and omits stdout; refuses `.grl` or input-aliasing paths], `--report checks`, `--strict-refinements`, `--contracts=check\|off`, `--trap-policy=abort\|contain`, `--deny-ambient-host`, `--deny-warnings`). |
-| `grail check [INPUT.grl] [flags]` | Type- and borrow-check without emitting code (omitting `INPUT.grl` checks the current project; `--no-cache`, `--watch`, `--json`, `--diagnostics-json OUT.jsonl` [replaces `OUT.jsonl` with JSON records and omits stdout; refuses `.grl` or input-aliasing paths], `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FN] [--json]`, `--trace-reads OUT`, `--strict-refinements`, `--contracts=check\|off`, `--trap-policy=abort\|contain`, `--deny-ambient-host`, `--deny-warnings`). |
+| `grail check [INPUT.grl] [flags]` | Type- and borrow-check without emitting code (omitting `INPUT.grl` checks the current project; `--no-cache`, `--watch`, `--json`, `--diagnostics-json OUT.jsonl` [replaces `OUT.jsonl` with JSON records and omits stdout; refuses `.grl` or input-aliasing paths], `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FUNCTION\|:EFFECT:FUNCTION\|:declared] [--json]` (summary `:FUNCTION`, offending paths `:EFFECT:FUNCTION`, inferred deps `:declared`), `--trace-reads OUT`, `--strict-refinements`, `--contracts=check\|off`, `--trap-policy=abort\|contain`, `--deny-ambient-host`, `--deny-warnings`). |
 | `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs pure Grail under the memory-checking interpreter — host filesystem I/O and `extern "C"` calls exit 98; `--reload` runs under the hot-reload supervisor). |
 | `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check` for pure-Grail checked subset, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |
 | `grail fmt [--check] [--json] [PATHS]` | Layout-only formatter (100 columns, 4 spaces); `--json` previews edits without writing. |

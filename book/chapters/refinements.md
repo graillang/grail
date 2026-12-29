@@ -254,10 +254,12 @@ that the prover did not remove. The refusal names that chain:
 error: `$no_alloc` function `grow` performs a heap allocation: it calls grow -> rt_push -> rt_push_slow -> rt_grow
 ```
 
-A read-only constant byte/vector literal whose elements are all compile-time constants and that is
-never mutated (such as `[]u8[1, 2]` or `b"hello"`) lives in static read-only storage and is accepted
-in `$no_alloc` code; an untyped runtime literal `[x, y]` or any mutable/growing `[]T` allocates on
-the heap (use a fixed stack array `x: [N]T = [..]` instead). Zero-argument `panic()` / `todo()` / `unreachable()` and constant string literals such as
+In `$no_alloc` code, use a byte literal (`b"hello"`), a fixed stack array (`x: [N]T = [..]`, which
+borrows as `&[T]` without allocating), or a module-level `static` for guaranteed zero-allocation
+constant data. Local `[]T[...]` and untyped `[...]` vector literals allocate on the heap (the compiler
+only elides that allocation in a narrow read-only direct-indexing case and does not elide it when a
+local vector is borrowed as `&v`, interpolated in an f-string, or declared in a block containing a
+closure). Zero-argument `panic()` / `todo()` / `unreachable()` and constant string literals such as
 `panic("reason")` keep their text in read-only data and trap without heap allocation (accepted in
 `$no_alloc` functions, just like `assert(cond)` and `.expect("reason")`); only dynamic messages
 such as `panic(f"...")` or an owned `string` allocate and are rejected under `$no_alloc` (`E6221`).

@@ -3641,8 +3641,78 @@ fn main() { f(); }
   const rt53SafeRun = spawnSync(t53SafeBin, [], { cwd: t44dir, encoding: 'utf8', timeout: 15_000 });
   assert.equal(rt53SafeRun.status, 0, `T53 D4 fabs run failed:\n${rt53SafeRun.stdout}${rt53SafeRun.stderr}`);
 
+  // T54 D1: --help advertises all --report effects selectors (:FUNCTION, :EFFECT:FUNCTION, :declared).
+  for (const hargs of [['--help'], ['check', '--help']]) {
+    const rh54 = spawnSync(grail, hargs, { cwd: t44dir, encoding: 'utf8', timeout: 15_000 });
+    assert.equal(rh54.status, 0, `T54 D1 ${hargs.join(' ')} exit 0`);
+    assert.ok(rh54.stdout.includes('effects[:FUNCTION|:EFFECT:FUNCTION|:declared]'), `T54 D1 missing effects selectors:\n${rh54.stdout}`);
+  }
+
+  // T54 M1: empty closure/local-fn capture list `[]` produces capture-list diagnostic pointing at `[`, not vector advice.
+  const t54Cap1 = join(t44dir, 't54_cap1.grl');
+  writeFileSync(t54Cap1, [
+    'fn main() {',
+    '    task_scope([] |s| {',
+    '        s.spawn(|| {});',
+    '    });',
+    '}',
+    '',
+  ].join('\n'));
+  const r54Cap1 = spawnSync(grail, ['check', '--no-cache', '--json', t54Cap1], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r54Cap1.status, 1, 'T54 M1 cap1 must fail');
+  const d54Cap1 = firstDiag(r54Cap1.stdout);
+  assert.equal(d54Cap1.line, 2, `T54 M1 cap1 line: ${JSON.stringify(d54Cap1)}`);
+  assert.equal(d54Cap1.col, 16, `T54 M1 cap1 col: ${JSON.stringify(d54Cap1)}`);
+  assert.ok(d54Cap1.message.includes('empty closure capture list'), `T54 M1 cap1 msg: ${JSON.stringify(d54Cap1)}`);
+  assert.ok((d54Cap1.help || []).join(' ').includes('omit `[]`'), `T54 M1 cap1 help: ${JSON.stringify(d54Cap1)}`);
+
+  const t54Cap2 = join(t44dir, 't54_cap2.grl');
+  writeFileSync(t54Cap2, [
+    'fn main() {',
+    '    f := [] || 1;',
+    '    _ := f();',
+    '}',
+    '',
+  ].join('\n'));
+  const r54Cap2 = spawnSync(grail, ['check', '--no-cache', '--json', t54Cap2], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r54Cap2.status, 1, 'T54 M1 cap2 must fail');
+  const d54Cap2 = firstDiag(r54Cap2.stdout);
+  assert.equal(d54Cap2.line, 2, `T54 M1 cap2 line: ${JSON.stringify(d54Cap2)}`);
+  assert.equal(d54Cap2.col, 10, `T54 M1 cap2 col: ${JSON.stringify(d54Cap2)}`);
+  assert.ok(d54Cap2.message.includes('empty closure capture list'), `T54 M1 cap2 msg: ${JSON.stringify(d54Cap2)}`);
+
+  const t54Cap3 = join(t44dir, 't54_cap3.grl');
+  writeFileSync(t54Cap3, [
+    'fn main() {',
+    '    [] fn helper() -> u64 { 1 }',
+    '    _ := helper();',
+    '}',
+    '',
+  ].join('\n'));
+  const r54Cap3 = spawnSync(grail, ['check', '--no-cache', '--json', t54Cap3], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r54Cap3.status, 1, 'T54 M1 cap3 must fail');
+  const d54Cap3 = firstDiag(r54Cap3.stdout);
+  assert.equal(d54Cap3.line, 2, `T54 M1 cap3 line: ${JSON.stringify(d54Cap3)}`);
+  assert.equal(d54Cap3.col, 5, `T54 M1 cap3 col: ${JSON.stringify(d54Cap3)}`);
+  assert.ok(d54Cap3.message.includes('empty capture list'), `T54 M1 cap3 msg: ${JSON.stringify(d54Cap3)}`);
+
+  // T54 D2: $no_alloc E6221 on borrowed []u8 literal gives accurate fixed-array/byte-literal/static advice.
+  const t54Lit = join(t44dir, 't54_lit.grl');
+  writeFileSync(t54Lit, [
+    '$no_alloc fn check_len(data: &[u8]) { assert(data.len() == 2); }',
+    '$no_alloc fn main() {',
+    '    v := []u8[2, 0];',
+    '    check_len(&v);',
+    '}',
+    '',
+  ].join('\n'));
+  const r54Lit = spawnSync(grail, ['check', '--no-cache', t54Lit], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r54Lit.status, 1, 'T54 D2 lit must fail');
+  const litOut = r54Lit.stdout + r54Lit.stderr;
+  assert.ok(litOut.includes('E6221') && litOut.includes('fixed stack array') && !litOut.includes('or keep a constant integer vector read-only'), `T54 D2 msg:\n${litOut}`);
+
   rmSync(t44dir, { recursive: true, force: true });
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 42;
+  checks += 52;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);
