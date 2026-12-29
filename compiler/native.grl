@@ -9056,6 +9056,117 @@ fn writeback_allows(c: &mut C, allowed: &[u64], loan: u64) -> bool {
     }
     return false;
 }
+fn fail_writeback_lifetime(c: &mut C, destination: u64, loan: u64) {
+    dst_name := strip_deref_prefix(place_name(&mut c, destination));
+    loan_src := if (loan != 0) && (loan <= c.check.loans.len()) {
+        c.check.loans[loan - 1].source
+    } else {
+        0
+    };
+    src_name := if loan_src != 0 {
+        strip_deref_prefix(place_name(&mut c, loan_src))
+    } else {
+        []u8()
+    };
+    src_region := if loan_src != 0 { region_of(&mut c, loan_src) } else { 0 };
+    if src_name.len() != 0 {
+        sloc := local_named(&mut c, src_name);
+        if sloc != 0 {
+            sfile := c.locals[sloc - 1].decl_file;
+            mut sat := c.locals[sloc - 1].at;
+            if sat == 0 {
+                sat = decl_token_in(&mut c, sfile, c.locals[sloc - 1].born, src_name);
+            }
+            if (sat != 0) || (c.locals[sloc - 1].born != 0) {
+                mut slbl := copy_bytes("borrow comes from `");
+                push_bytes(&mut slbl, src_name);
+                if src_region == 0 {
+                    push_bytes(&mut slbl, "` (local binding dropped when this function returns)");
+                } else {
+                    push_bytes(&mut slbl, "` here");
+                }
+                diag_label_in(&mut c, sfile, sat, slbl);
+            }
+        }
+    }
+    if (dst_name.len() != 0) && !same(dst_name, src_name) {
+        dloc := local_named(&mut c, dst_name);
+        if dloc != 0 {
+            dfile := c.locals[dloc - 1].decl_file;
+            mut dat := c.locals[dloc - 1].at;
+            if dat == 0 {
+                dat = decl_token_in(&mut c, dfile, c.locals[dloc - 1].born, dst_name);
+            }
+            if (dat != 0) || (c.locals[dloc - 1].born != 0) {
+                mut dlbl := copy_bytes("`");
+                push_bytes(&mut dlbl, dst_name);
+                if src_region == 0 {
+                    push_bytes(&mut dlbl, "` outlives this function");
+                } else {
+                    push_bytes(&mut dlbl, "` stores references with an independent lifetime here");
+                }
+                diag_label_in(&mut c, dfile, dat, dlbl);
+            }
+        }
+    }
+    if (loan != 0) && (loan <= c.loan_at.len()) {
+        lat := c.loan_at[loan - 1];
+        lfile := if loan <= c.loan_file.len() { c.loan_file[loan - 1] } else { 0 };
+        if (lat != 0) && ((lat != c.pos) || (diag_root_file(&c, lfile) != diag_root_file(&c, c.file))) {
+            diag_label_in(&mut c, lfile, lat, "borrowed here");
+        }
+    }
+    if src_region == 0 {
+        mut help := copy_bytes("a reference to local ");
+        if src_name.len() != 0 {
+            push_bytes(&mut help, "`");
+            push_bytes(&mut help, src_name);
+            push_bytes(&mut help, "` ");
+        } else {
+            push_bytes(&mut help, "storage ");
+        }
+        push_bytes(&mut help, "cannot be stored into ");
+        if dst_name.len() != 0 {
+            push_bytes(&mut help, "`");
+            push_bytes(&mut help, dst_name);
+            push_bytes(&mut help, "`");
+        } else {
+            push_bytes(&mut help, "outer storage");
+        }
+        push_bytes(&mut help, " because it does not live long enough; store an owned value or borrow from a caller-provided input with a matching lifetime");
+        diag_help(&mut c, help);
+    } else {
+        mut help := copy_bytes("every elided input reference gets its own independent lifetime; tie ");
+        if (src_name.len() != 0) && (dst_name.len() != 0) {
+            push_bytes(&mut help, "`");
+            push_bytes(&mut help, src_name);
+            push_bytes(&mut help, "` and `");
+            push_bytes(&mut help, dst_name);
+            push_bytes(&mut help, "`");
+        } else {
+            push_bytes(&mut help, "the source and destination");
+        }
+        push_bytes(&mut help, " with a shared lifetime parameter `<a>`, e.g. `fn f<a>(&a self, out: &mut []&a T)`");
+        diag_help(&mut c, help);
+    }
+    mut msg := copy_bytes("cannot store borrow");
+    if src_name.len() != 0 {
+        push_bytes(&mut msg, " from `");
+        push_bytes(&mut msg, src_name);
+        push_bytes(&mut msg, "`");
+    }
+    if dst_name.len() != 0 {
+        push_bytes(&mut msg, " into `");
+        push_bytes(&mut msg, dst_name);
+        push_bytes(&mut msg, "`");
+    }
+    if src_region == 0 {
+        push_bytes(&mut msg, ": borrowed local does not live long enough");
+    } else {
+        push_bytes(&mut msg, ": their lifetimes are not linked");
+    }
+    fail(&mut c, msg);
+}
 fn callback_writeback_loan(c: &mut C, destination: u64, ty: u64, loan: u64) {
     region := region_of(&mut c, destination);
     mut owners := []u64();
@@ -9064,7 +9175,7 @@ fn callback_writeback_loan(c: &mut C, destination: u64, ty: u64, loan: u64) {
     } else if region != 0 {
         allowed := type_caps(&mut c, ty, 0);
         if !writeback_allows(&mut c, &allowed, loan) {
-            fail(&mut c, "captured writeback violates invariant lifetime");
+            fail_writeback_lifetime(&mut c, destination, loan);
         }
     }
     bond_kind(&mut c, destination, loan, 1);
@@ -9227,7 +9338,7 @@ fn check_writeback(c: &mut C, destination: u64, ty: u64, source: u64) {
                     "this closure may only be used during the call it was passed to (a parameter typed `Fn(..)` borrows for the call), so it cannot be stored here: take `Fn<Owned>(..)` to keep it"
                 );
             }
-            fail(&mut c, "captured writeback violates invariant lifetime");
+            fail_writeback_lifetime(&mut c, destination, b.loan);
         }
     }
     return;
@@ -95899,7 +96010,10 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         require_type(&mut c, b.ty, elem);
         target := place_of(&mut c, xt);
         source := place_of(&mut c, bt);
+        after_wb := c.pos;
+        c.pos = vstart;
         check_writeback(&mut c, target, elem, source);
+        c.pos = after_wb;
         require_write(&mut c, xt);
         move_out(&mut c, val(bt, b.ty));
         if is_byte {
@@ -96015,7 +96129,10 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             require_type(&mut c, b.ty, expected);
             target := place_of(&mut c, xt);
             source := place_of(&mut c, bt);
+            after_wb := c.pos;
+            c.pos = pstart;
             check_writeback(&mut c, target, expected, source);
+            c.pos = after_wb;
         }
     }
     push_root := place_of(&mut c, xt);
@@ -106517,7 +106634,10 @@ fn joint_field_update(c: &mut C) {
         if c.raw == 0 {
             src_pl := place_of(&mut c, vslot);
             dst_pl = member_place(&mut c, root_place, fk, fty);
+            after_wb := c.pos;
+            c.pos = upd_pos[ui];
             check_writeback(&mut c, dst_pl, fty, src_pl);
+            c.pos = after_wb;
             storage_bonds(&mut c, src_pl, dst_pl);
             mut rhs_shared_copy := false;
             vsk := ty_kind(&mut c, fty);

@@ -3144,4 +3144,46 @@ fn main() { f(); }
   rmSync(t33dir, { recursive: true, force: true });
   checks += 2;
 }
+// Trial 34 G1: E0010 stored-borrow lifetime mismatch points at `item` (not `;`), names source & destination, and gives lifetime-parameter help.
+{
+  const t34dir = mkdtempSync(join(tmpdir(), 'grail-t34-wb-'));
+  const pushSrc = [
+    'struct Bag { items: []u64 }',
+    'impl Bag {',
+    '    fn collect(&self, out: &mut []&u64) {',
+    '        for item in &self.items {',
+    '            out.push(item);',
+    '        }',
+    '    }',
+    '}',
+    'fn main() {',
+    '    b := Bag { items: [7] };',
+    '    mut out: []&u64 = [];',
+    '    b.collect(&mut out);',
+    '    assert(out.len() == 1);',
+    '}',
+  ].join('\n') + '\n';
+  const pushPath = join(t34dir, 'push.grl');
+  writeFileSync(pushPath, pushSrc);
+  const rp = spawnSync(grail, ['check', '--no-cache', pushPath], { cwd: t34dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rp.status, 1, `push.grl should fail:\n${rp.stdout}${rp.stderr}`);
+  const pout = rp.stdout + rp.stderr;
+  assert.ok(pout.includes('error[E0010]: cannot store borrow from `self` into `out`: their lifetimes are not linked'), pout);
+  assert.ok(pout.includes('push.grl:5:22'), `G1 should point at item on line 5 col 22, not semicolon 5:27:\n${pout}`);
+  assert.ok(pout.includes('borrow comes from `self` here'), pout);
+  assert.ok(pout.includes('`out` stores references with an independent lifetime here'), pout);
+  assert.ok(pout.includes('shared lifetime parameter `<a>`'), pout);
+
+  const rpj = spawnSync(grail, ['check', '--no-cache', '--json', pushPath], { cwd: t34dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rpj.status, 1, rpj.stdout + rpj.stderr);
+  const events = rpj.stdout.trim().split('\n').filter(Boolean).map(l => JSON.parse(l));
+  const diag = events.find(e => e.event === 'terminal')?.diagnostics?.[0];
+  assert.equal(diag.code, 'E0010', rpj.stdout);
+  assert.equal(diag.line, 5, rpj.stdout);
+  assert.equal(pushSrc.slice(diag.start, diag.end), 'item', rpj.stdout);
+  assert.ok((diag.related || []).length >= 2, `G1 JSON should include source/dest related labels:\n${rpj.stdout}`);
+
+  rmSync(t34dir, { recursive: true, force: true });
+  checks += 2;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);
