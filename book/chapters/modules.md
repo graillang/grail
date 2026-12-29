@@ -216,7 +216,7 @@ built target/app 210 ms
 No lock is held between cycles, so a `grail build` in the same directory runs while the watching
 process waits. `--json` replaces the summary with two version 1 JSON lines per cycle: `start`, then
 `terminal` with `cycle`, `status`, `ms`, `output` for a build, and the full `diagnostics` array - which is what an editor or a language server reads; the compiler's own
-`--diagnostics-json` seam supplies those fields, so nothing parses printed text. A watch process
+`--diagnostics-json OUT.jsonl` seam (for example `grail check INPUT.grl --diagnostics-json OUT.jsonl`, or omit `INPUT.grl` to check the current project; `OUT.jsonl` is replaced and receives the JSON records) supplies those fields, so nothing parses printed text. A watch process
 ends on a signal, and because the runtime installs no handler the status on termination is the
 signal's (130 for SIGINT), not the last cycle's; `docs/design/incremental-compilation.md` states
 that limit with the reason. This is a driver loop the book cannot execute, like the flags above.

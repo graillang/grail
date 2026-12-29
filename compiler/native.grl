@@ -3924,6 +3924,11 @@ fn site_resolve(c: &C, text: &[u8]) -> []u8 {
         if absolute || site_at(text, a, e, ".gpos ") {
             site_words_into(line, &mut w);
             if w.len() == 4 {
+                if w[3] == 2 {
+                    push_bytes(&mut out, ".gsite_req\n");
+                    a = next;
+                    continue;
+                }
                 internal := w[3] != 0;
                 if !seen_own {
                     seen_own = true;
@@ -4392,10 +4397,16 @@ fn site_table(c: &mut C, text: &[u8]) -> []u8 {
             }
             absolute := site_at(text, a, e, ".gposa ");
             if absolute || site_at(text, a, e, ".gpos ") {
+                site_words_into(text[a..e], &mut w);
+                if (w.len() == 4) && (w[3] == 2) {
+                    out.append(text[pend..a]);
+                    pend = next;
+                    a = next;
+                    continue;
+                }
                 // A new statement: a kind its predecessor stated for an abort that is not there any
                 // more is not this statement's.
                 pending = 0;
-                site_words_into(text[a..e], &mut w);
                 if w.len() == 4 {
                     internal := w[3] != 0;
                     if !seen_own {
@@ -4892,6 +4903,10 @@ fn line_first_file(text: &[u8], from: u64) -> u64 {
     while a < n {
         e := match text.find_byte(a, 10) { Some(v) => v, None => n };
         if (e - a > 6) && (text[a] == 46) && site_at(text, a, e, ".gpos ") {
+            if (e - a >= 2) && (text[e - 2] == 32) && (text[e - 1] == 50) {
+                a = e + 1;
+                continue;
+            }
             mut v := 0;
             mut i := a + 6;
             while (i < e) && (47 < text[i]) && (text[i] < 58) {
@@ -11930,6 +11945,9 @@ fn bind_loan(c: &mut C, value: u64, source: u64, target: u64, mode: u64) {
         }
     }
     if loan == 0 {
+        if (c.raw == 0) && (target != 0) && (ownership::status(&c.check, target) != 1) {
+            fail_unusable(&mut c, target);
+        }
         if (c.raw == 0) && (c.cptr_address != 0) {
             if c.cptr_address == 2 {
                 fail(
@@ -66001,6 +66019,7 @@ fn field_path(c: &mut C, id: u64, lty: u64, address: u64) -> Val {
     return val(t, ty);
 }
 fn place(c: &mut C, write: u64, slot: u64) -> Val {
+    name_at := c.pos;
     name := ident(&mut c);
     l := find_local(&mut c, name);
     if l == 0 {
@@ -66014,6 +66033,13 @@ fn place(c: &mut C, write: u64, slot: u64) -> Val {
     ty := local_ty(&mut c, l - 1);
     commit_flex(&mut c, l - 1);
     next := kind(&mut c);
+    if (c.raw == 0) && (next != 46) {
+        p0 := place_of(&mut c, id);
+        if (p0 != 0) && (ownership::status(&c.check, p0) != 1) {
+            c.pos = name_at;
+            fail_unusable(&mut c, p0);
+        }
+    }
     // `&mut r` on a shared reference binds the slot (never the referent): a whole-binding borrow
     // of a reference is its own storage. Field and index borrows still go through the referent.
     if slot != 0
@@ -66124,6 +66150,9 @@ fn reference_slot(c: &mut C, id: u64, ty: u64) -> Val {
     own(&mut c, slot, out);
     loan := lend(&mut c, target, 1);
     if loan == 0 {
+        if (c.raw == 0) && (target != 0) && (ownership::status(&c.check, target) != 1) {
+            fail_unusable(&mut c, target);
+        }
         fail(&mut c, "borrow conflicts with active access");
     }
     holder := place_of(&mut c, slot);
@@ -73374,6 +73403,8 @@ fn emit_resolved_call(
     mir_call_ok := (dyn_entry == 0) && (borrowed_object(&mut c, ret) == 0) && !(mir_call_framed && (is_simd(&mut c, ret) || (record_words(&mut c, base_type(&mut c, ret)) == 0)));
     if mir_call_ok { c.mir_cov += 1; }
     area := load_call_args(&mut c, &sent, 0);
+    need_req_site := (c.raw == 0) && (c.validating == 0) && (c.contracts_mode == 0) && release_sites(&c)
+        && ((dyn_entry != 0) || (contract != 0) || ((f != 0) && func_has_ppreds(&c, f - 1)));
     if dyn_entry != 0 {
         if dyn_pair != 0 {
             // A borrowed object's receiver is the handle to its pair: word 0 is the value (the
@@ -73381,6 +73412,9 @@ fn emit_resolved_call(
             o(&mut c, "movq 8(%rdi),%rax\nmovq ");
             on(&mut c, (dyn_entry - 1) * 8);
             o(&mut c, "(%rax),%rax\nmovq (%rdi),%rdi\n");
+            if need_req_site {
+                o(&mut c, ".gpos 0 0 0 2\n");
+            }
             call_slot_out(&mut c, "call *%rax\n", iface_reason(&mut c, contract));
         } else {
             // The receiver is a reference to the object's slot: the cell it holds starts with the
@@ -73388,6 +73422,9 @@ fn emit_resolved_call(
             o(&mut c, "movq (%rdi),%rdi\nmovq 8(%rdi),%rax\nmovq ");
             on(&mut c, (dyn_entry - 1) * 8);
             o(&mut c, "(%rax),%rax\n");
+            if need_req_site {
+                o(&mut c, ".gpos 0 0 0 2\n");
+            }
             call_slot_out(&mut c, "call *%rax\n", iface_reason(&mut c, contract));
         }
         iface_caps := fx_claims_caps(
@@ -73425,8 +73462,14 @@ fn emit_resolved_call(
         } else if (proved != 0) && (dyn_entry == 0) && (contract == 0) && (c.verify_facts == 0) {
             call_proved_out(&mut c, callee);
         } else if (proved != 0) && (dyn_entry == 0) && (contract == 0) && (c.verify_facts != 0) {
+            if need_req_site {
+                o(&mut c, ".gpos 0 0 0 2\n");
+            }
             call_verified_out(&mut c, callee);
         } else {
+            if need_req_site {
+                o(&mut c, ".gpos 0 0 0 2\n");
+            }
             call_out(&mut c, callee);
         }
         if (edge < c.fx_edge_pos.len()) && ((c.fx_edge_kind[edge] & FX_LINEAR_LIVE) != 0) {
@@ -88307,6 +88350,9 @@ fn method_receiver(c: &mut C, input: u64, inty: u64, xty: u64, formal: u64) -> V
                         loan = lend(&mut c, target, mode);
                     }
                     if loan == 0 {
+                        if (c.raw == 0) && (target != 0) && (ownership::status(&c.check, target) != 1) {
+                            fail_unusable(&mut c, target);
+                        }
                         pointer_conflict(&mut c, target, "borrow", (mode == 0).u64());
                         fail(&mut c, "borrow conflicts with active access");
                     }
@@ -94334,7 +94380,9 @@ fn collection_method(c: &mut C, value: Val) -> Val {
         }
     }
     mut mt_at: u64 = 0;
+    old_recv_pins := pin_slot_chain(&mut c, value.t);
     v := collection_method_inner(&mut c, value, &mut mt_at);
+    c.place_pins = old_recv_pins;
     if mt_at != 0 {
         c.pos = mt_at;
         fail(&mut c, "only the built-in methods `as_cfn` and `to_vec`, or generic methods, take type arguments");
@@ -95923,9 +95971,11 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     }
     if reserve {
         fallible := same(name, "try_grow_by");
+        tmark := c.resources.len();
         count := expr_expected(&mut c, 0, 0);
         expect(&mut c, ")");
         require_type(&mut c, count.ty, 0);
+        end_mutator_temporaries(&mut c, xt, tmark, 0);
         require_write(&mut c, xt);
         result := reserve_vector(&mut c, xt, xty, count.t, fallible);
         if fallible {
@@ -96116,12 +96166,14 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             return val(imm(&mut c, 0), 1);
         }
         if same(name, "swap") {
+            tmark := c.resources.len();
             i := expr(&mut c, 0);
             require_type(&mut c, i.ty, 0);
             expect(&mut c, ",");
             j := expr(&mut c, 0);
             require_type(&mut c, j.ty, 0);
             expect(&mut c, ")");
+            end_mutator_temporaries(&mut c, xt, tmark, 0);
             require_write(&mut c, xt);
             if is_byte {
                 invoke(&mut c, "rt_bytes_swap", three(xt, i.t, j.t));
@@ -96141,6 +96193,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             return val(imm(&mut c, 0), 1);
         }
         if same(name, "clear") || same(name, "truncate") {
+            tmark := c.resources.len();
             mut keep := 0;
             if same(name, "truncate") {
                 n := expr(&mut c, 0);
@@ -96150,6 +96203,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 keep = imm(&mut c, 0);
             }
             expect(&mut c, ")");
+            if same(name, "truncate") {
+                end_mutator_temporaries(&mut c, xt, tmark, 0);
+            }
             require_write(&mut c, xt);
             if (c.raw == 0) && must_handle(&mut c, elem) {
                 require_handled(&mut c, elem, 0, xt);
@@ -96170,9 +96226,11 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             return val(imm(&mut c, 0), 1);
         }
         if same(name, "remove") {
+            tmark := c.resources.len();
             i := expr(&mut c, 0);
             require_type(&mut c, i.ty, 0);
             expect(&mut c, ")");
+            end_mutator_temporaries(&mut c, xt, tmark, 0);
             root := place_of(&mut c, xt);
             seed_storage(&mut c, root, xty);
             capture_authority(&mut c, root);
@@ -96211,6 +96269,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             return val(slot, elem);
         }
         // insert(index, value): the value is moved in, exactly as push.
+        tmark := c.resources.len();
         i := expr(&mut c, 0);
         require_type(&mut c, i.ty, 0);
         expect(&mut c, ",");
@@ -96227,6 +96286,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         c.pos = vstart;
         check_writeback(&mut c, target, elem, source);
         c.pos = after_wb;
+        if (c.raw == 0) && !contains_borrow(&mut c, elem, 0) {
+            end_mutator_temporaries(&mut c, xt, tmark, bt);
+        }
         require_write(&mut c, xt);
         move_out(&mut c, val(bt, b.ty));
         if is_byte {
@@ -96260,6 +96322,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         return_bonds(&mut c, source, target, 1);
         return val(imm(&mut c, 0), 1);
     }
+    tmark := c.resources.len();
     pstart := c.pos;
     // `v.push(...)` onto a vector: the argument reads the element type as expected type.
     mut pushed := NO_TYPE;
@@ -96283,6 +96346,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             }
             require_type(&mut c, b.ty, ch);
         }
+        end_mutator_temporaries(&mut c, xt, tmark, 0);
         require_write(&mut c, xt);
         invoke(&mut c, "rt_push_utf8", two(xt, b.t));
         return val(imm(&mut c, 0), 1);
@@ -96347,6 +96411,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             check_writeback(&mut c, target, expected, source);
             c.pos = after_wb;
         }
+    }
+    if (c.raw == 0) && !contains_borrow(&mut c, b.ty, 0) {
+        end_mutator_temporaries(&mut c, xt, tmark, bt);
     }
     push_root := place_of(&mut c, xt);
     push_prev_vl := if (c.raw == 0) && (k == 6) && (spare || same(name, "push")) && must_handle(&mut c, ty_arg(&mut c, xty)) {
@@ -96575,6 +96642,41 @@ fn collection_body(
 // parts of the same statement may use what those temporaries borrowed: an assignment's place after
 // its right side (`b.words[i] = f(&b)`), a record field after an earlier field (`M { n: f(&x), x }`),
 // a loop body after its count. They own nothing, so no code is emitted.
+fn pin_slot_chain(c: &mut C, slot: u64) -> []u64 {
+    old_pins := c.place_pins.clone();
+    if c.raw != 0 {
+        return old_pins;
+    }
+    mut cur := slot;
+    mut steps := 0;
+    while steps < 16 {
+        steps += 1;
+        c.place_pins.push(cur);
+        r := resource(&mut c, cur);
+        if r == 0 {
+            break;
+        }
+        auth := c.resources[r - 1].authority;
+        if auth != 0 {
+            c.place_pins.push(auth - 1);
+        }
+        nxt := c.resources[r - 1].base;
+        if nxt == 0 {
+            break;
+        }
+        cur = nxt - 1;
+    }
+    return old_pins;
+}
+fn end_mutator_temporaries(c: &mut C, xt: u64, mark: u64, keep: u64) {
+    if c.raw != 0 {
+        return;
+    }
+    old_pins := pin_slot_chain(&mut c, xt);
+    end_temporaries(&mut c, mark, keep);
+    c.place_pins = old_pins;
+    return;
+}
 fn end_temporaries(c: &mut C, mark: u64, keep: u64) {
     release_temporaries(&mut c, mark, keep);
     close_loans(&mut c);

@@ -3335,7 +3335,74 @@ fn main() { f(); }
   assert.notEqual(rm1b.status, 0);
   assert.ok((rm1b.stdout + rm1b.stderr).includes('expected `(&str)?`, found `(&[u8])?`'), `T43 M1b:\n${rm1b.stdout}${rm1b.stderr}`);
 
+  // Trial 44 G1 + G2: --diagnostics-json must refuse .grl/manifest/input-aliasing paths and never
+  // truncate files before input/project lookup succeeds; --help distinguishes INPUT.grl vs OUT.jsonl.
+  const t44dir = mkdtempSync(join(tmpdir(), 'grail-t44-'));
+  const disp = join(t44dir, 'disposable.grl');
+  const origSrc = 'fn main() {}\n';
+  writeFileSync(disp, origSrc);
+  const rg1a = spawnSync(grail, ['check', '--diagnostics-json', disp], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rg1a.status, 0);
+  assert.equal(readFileSync(disp, 'utf8'), origSrc, 'T44 G1a: disposable.grl must not be truncated');
+  assert.ok((rg1a.stdout + rg1a.stderr).includes('refuses a .grl source path'), `T44 G1a message:\n${rg1a.stdout}${rg1a.stderr}`);
+
+  const alias = join(t44dir, 'alias.grl');
+  writeFileSync(alias, origSrc);
+  const rg1b = spawnSync(grail, ['check', alias, '--diagnostics-json', alias], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rg1b.status, 0);
+  assert.equal(readFileSync(alias, 'utf8'), origSrc, 'T44 G1b: alias.grl must not be overwritten');
+
+  const sentinel = join(t44dir, 'untouched.jsonl');
+  writeFileSync(sentinel, 'KEEP-ME\n');
+  const rg1c = spawnSync(grail, ['check', '--diagnostics-json', sentinel], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rg1c.status, 0);
+  assert.equal(readFileSync(sentinel, 'utf8'), 'KEEP-ME\n', 'T44 G1c: missing grail.toml must not truncate existing output file');
+
+  const rg1d = spawnSync(grail, ['build', '--diagnostics-json', disp], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rg1d.status, 0);
+  assert.equal(readFileSync(disp, 'utf8'), origSrc, 'T44 G1d: build --diagnostics-json must not truncate .grl');
+
+  const goodOut = join(t44dir, 'diag.jsonl');
+  const rg1e = spawnSync(grail, ['check', '--no-cache', disp, '--diagnostics-json', goodOut], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rg1e.status, 0, `T44 G1e separate path failed:\n${rg1e.stdout}${rg1e.stderr}`);
+  assert.equal(readFileSync(disp, 'utf8'), origSrc);
+  assert.equal(readFileSync(goodOut, 'utf8'), '');
+
+  const rhelp = spawnSync(grail, ['--help'], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rhelp.status, 0);
+  assert.ok(rhelp.stdout.includes('[INPUT.grl] --diagnostics-json OUT.jsonl') && rhelp.stdout.includes('replaces OUT.jsonl'), `T44 G2 --help:\n${rhelp.stdout}`);
+
+  // Trial 44 G5: passing moved owner as &mut points at the moved binding with E0006 + moved here.
+  const g5Path = join(t44dir, 'g5_mut.grl');
+  writeFileSync(g5Path, 'fn take(x: []u8) { assert(x.len() == 1); }\nfn inspect(v: &mut []u8) { v.push(2); }\nfn main() {\n    mut bytes := []u8[1];\n    take(bytes);\n    inspect(&mut bytes);\n}\n');
+  const rg5 = spawnSync(grail, ['check', '--no-cache', g5Path], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rg5.status, 0);
+  const g5txt = rg5.stdout + rg5.stderr;
+  assert.ok(g5txt.includes('E0006') && g5txt.includes('moved here') && !g5txt.includes('E0008') && g5txt.includes(':6:18'), `T44 G5 diagnostic:\n${g5txt}`);
+
+  // Trial 44 G6: refinement failure in dev, --release, and --release --lto=off reports the call line (6:5), not line 2:5.
+  const shiftPath = join(t44dir, 'shift.grl');
+  writeFileSync(shiftPath, 'fn main() {\n    buf := b"1234";\n    // blank space\n\n\n    v := buf.load_u32_be(1);\n    println(f"{v}");\n}\n');
+  for (const [tag, extra] of [['dev', []], ['rel', ['--release']], ['rel-nolto', ['--release', '--lto=off']]]) {
+    const bin = join(t44dir, `shift_${tag}`);
+    const b = spawnSync(grail, ['build', '--no-cache', ...extra, shiftPath, '-o', bin], { cwd: t44dir, encoding: 'utf8', timeout: 60_000 });
+    assert.equal(b.status, 0, `T44 G6 build ${tag} failed:\n${b.stdout}${b.stderr}`);
+    const r = spawnSync(bin, [], { cwd: t44dir, encoding: 'utf8', timeout: 15_000 });
+    assert.notEqual(r.status, 0, `T44 G6 run ${tag} unexpectedly exited 0`);
+    const out = r.stdout + r.stderr;
+    assert.ok(out.includes('shift.grl:6:5') && !out.includes('shift.grl:2:5'), `T44 G6 ${tag} wrong site:\n${out}`);
+  }
+  const shiftUser = join(t44dir, 'shift_user.grl');
+  writeFileSync(shiftUser, 'fn zero() -> u64 { 0 }\nfn check_pos(x: u64) -> u64 requires x > 0 { x }\nfn main() {\n    a := check_pos(1);\n    assert(a == 1);\n\n\n    b := check_pos(zero());\n    println(f"{b}");\n}\n');
+  const ubin = join(t44dir, 'shift_user_rel');
+  const bu = spawnSync(grail, ['build', '--no-cache', '--release', shiftUser, '-o', ubin], { cwd: t44dir, encoding: 'utf8', timeout: 60_000 });
+  assert.equal(bu.status, 0, `T44 G6 user build failed:\n${bu.stdout}${bu.stderr}`);
+  const ru = spawnSync(ubin, [], { cwd: t44dir, encoding: 'utf8', timeout: 15_000 });
+  assert.notEqual(ru.status, 0);
+  assert.ok((ru.stdout + ru.stderr).includes('shift_user.grl:8:5') && !(ru.stdout + ru.stderr).includes('shift_user.grl:4:5'), `T44 G6 user wrong site:\n${ru.stdout}${ru.stderr}`);
+
+  rmSync(t44dir, { recursive: true, force: true });
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 10;
+  checks += 20;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

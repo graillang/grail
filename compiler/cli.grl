@@ -9497,6 +9497,9 @@ fn build(args: &[[]u8], o: &mut Options) -> u64 {
             return 1;
         }
     }
+    if validate_diag_path(&o, o.diag[..]) != 0 {
+        return 1;
+    }
     if o.watch != 0 {
         // Watch mode: the same build, once per cycle, in this process (`watch`).
         return watch(&h, o, 2);
@@ -9504,13 +9507,97 @@ fn build(args: &[[]u8], o: &mut Options) -> u64 {
     if (o.json != 0) && eq(host::arg(1), "build") {
         return watch_cycle(&h, o, 2, 1);
     }
-    // `--diagnostics-json FILE`: the driver starts the file, the compiler appends to it. Read out
-    // of the options once, because the call below holds the options mutably.
+    // `--diagnostics-json OUT.jsonl`: read out of the options once because `build_pass` holds them
+    // mutably; the destination file is created/truncated only after inputs or project lookup succeed.
     listener := copy(o.diag);
-    if listener.len() != 0 {
-        host::write_file(listener, "");
-    }
     return build_pass(&h, o, listener);
+}
+fn diag_strip_dot(p: &[u8]) -> []u8 {
+    mut i: u64 = 0;
+    while (i + 1 < p.len()) && (p[i] == 46) && (p[i + 1] == 47) {
+        i += 2;
+        while (i < p.len()) && (p[i] == 47) {
+            i += 1;
+        }
+    }
+    return copy(p[i..p.len()]);
+}
+fn diag_tail(p: &[u8]) -> []u8 {
+    mut last: u64 = 0;
+    mut found := false;
+    for i in p.len() {
+        if (p[i] == 47) || (p[i] == 92) {
+            last = i + 1;
+            found = true;
+        }
+    }
+    if found {
+        return copy(p[last..p.len()]);
+    }
+    return copy(p);
+}
+fn diag_abs(p: &[u8]) -> []u8 {
+    if p.len() == 0 {
+        return []u8();
+    }
+    if (p[0] == 47) || ((p.len() >= 2) && (p[1] == 58)) {
+        return copy(p);
+    }
+    rel := diag_strip_dot(p);
+    return path_join(host::cwd(), rel[..]);
+}
+fn diag_paths_alias(a: &[u8], b: &[u8]) -> bool {
+    if (a.len() == 0) || (b.len() == 0) {
+        return false;
+    }
+    sa := diag_strip_dot(a);
+    sb := diag_strip_dot(b);
+    if eq(sa, sb) {
+        return true;
+    }
+    return eq(diag_abs(a), diag_abs(b));
+}
+fn validate_diag_path(o: &Options, diag: &[u8]) -> u64 {
+    if diag.len() == 0 {
+        return 0;
+    }
+    if ends(diag, ".grl") {
+        say(
+            "error: --diagnostics-json writes JSON diagnostic records to an output file and refuses a .grl source path (usage: `grail check [INPUT.grl] --diagnostics-json OUT.jsonl`)"
+        );
+        return 1;
+    }
+    tail := diag_tail(diag);
+    if eq(tail, "grail.toml") || eq(tail, "grail.lock") {
+        say("error: --diagnostics-json refuses to overwrite grail.toml or grail.lock");
+        return 1;
+    }
+    if diag_paths_alias(diag, o.file[..]) {
+        say("error: --diagnostics-json output path cannot be the same as an input file");
+        return 1;
+    }
+    for i in o.paths.len() {
+        p := item(&o.paths, i);
+        if diag_paths_alias(diag, p[..]) {
+            say("error: --diagnostics-json output path cannot be the same as an input file");
+            return 1;
+        }
+    }
+    if (o.output.len() != 0) && diag_paths_alias(diag, o.output[..]) {
+        say("error: --diagnostics-json output path cannot be the same as -o output");
+        return 1;
+    }
+    return 0;
+}
+fn init_diag_file(diag: &[u8]) -> u64 {
+    if diag.len() == 0 {
+        return 0;
+    }
+    if host::write_file(diag, "") != 0 {
+        say("error: cannot create diagnostic listener");
+        return 1;
+    }
+    return 0;
 }
 // One build, in this process: the named file, or the project's entry, into `-o` or `target/`. `diag`
 // is the file the compiler appends structured diagnostics to, and is empty for a plain `grail build`.
@@ -9819,6 +9906,13 @@ fn release_checks_report(h: &Home, image: &[u8]) -> u64 {
 }
 fn build_pass_inner(h: &Home, o: &mut Options, diag: &[u8]) -> u64 {
     if o.file.len() != 0 {
+        if (diag.len() != 0) && (host::exists(o.file) == 0) {
+            say(cat("error: cannot read ", o.file));
+            return 1;
+        }
+        if init_diag_file(diag) != 0 {
+            return 1;
+        }
         if o.output.len() == 0 {
             stem := basename(o.file);
             o.output = path_join("target", stem);
@@ -9859,6 +9953,9 @@ fn build_pass_inner(h: &Home, o: &mut Options, diag: &[u8]) -> u64 {
             mem := &ws.members[mi];
             p := pkg::plan_for(mem.name, 0);
             if p.name.len() == 0 {
+                return 1;
+            }
+            if (mi == 0) && (init_diag_file(diag) != 0) {
                 return 1;
             }
             out_m := path_join(tdir, p.name);
@@ -9905,6 +10002,9 @@ fn build_pass_inner(h: &Home, o: &mut Options, diag: &[u8]) -> u64 {
     }
     p := pkg::plan_for(o.package, 0);
     if p.name.len() == 0 {
+        return 1;
+    }
+    if init_diag_file(diag) != 0 {
         return 1;
     }
     if o.output.len() == 0 {
@@ -10005,19 +10105,18 @@ fn check_command(given: &[[]u8]) -> u64 {
         o.cache = 1;
         o.cache_quiet = 1;
     }
+    if validate_diag_path(&o, o.diag[..]) != 0 {
+        return 1;
+    }
     if o.watch != 0 {
         return watch(&h, &mut o, 1);
     }
     if (o.json != 0) && (o.check_report.len() == 0) {
         return watch_cycle(&h, &mut o, 1, 1);
     }
-    // `--diagnostics-json FILE`: the driver starts the file, the compiler appends to it, and nothing
-    // is printed - the file is the whole report. Read out of the options once, because the call
-    // below holds them.
+    // `--diagnostics-json OUT.jsonl`: nothing is printed — the file is the whole report, and it is
+    // created/truncated only after inputs or project lookup succeed.
     listener := copy(o.diag);
-    if listener.len() != 0 {
-        host::write_file(listener, "");
-    }
     status := check_pass(&h, &o, listener);
     if (status == 0) && (listener.len() == 0) && (o.check_report.len() == 0) {
         say("ok");
@@ -10028,6 +10127,13 @@ fn check_command(given: &[[]u8]) -> u64 {
 // linking. `diag` is the file the compiler appends structured diagnostics to.
 fn check_pass(h: &Home, o: &Options, diag: &[u8]) -> u64 {
     if o.file.len() != 0 {
+        if (diag.len() != 0) && (host::exists(o.file) == 0) {
+            say(cat("error: cannot read ", o.file));
+            return 1;
+        }
+        if init_diag_file(diag) != 0 {
+            return 1;
+        }
         mut extra := [][]u8();
         mut any_module := false;
         for i in o.paths.len() {
@@ -10106,6 +10212,9 @@ fn check_pass(h: &Home, o: &Options, diag: &[u8]) -> u64 {
             if p.name.len() == 0 {
                 return 1;
             }
+            if (mi == 0) && (init_diag_file(diag) != 0) {
+                return 1;
+            }
             out_m := path_join(tdir, p.name);
             no_ent_m := (o.no_entry != 0) || !mem.has_entry;
             st := compile_mode(
@@ -10132,6 +10241,9 @@ fn check_pass(h: &Home, o: &Options, diag: &[u8]) -> u64 {
     }
     p := pkg::plan_for(o.package, 0);
     if p.name.len() == 0 {
+        return 1;
+    }
+    if init_diag_file(diag) != 0 {
         return 1;
     }
     mut no_ent := o.no_entry != 0;
@@ -10360,7 +10472,7 @@ fn watch_cycle(h: &Home, o: &mut Options, mode: u64, cycle: u64) -> u64 {
     }
     start := host::now_ms();
     mut status := 0;
-    if (diag.len() == 0) || (host::write_file(diag, "") != 0) {
+    if (diag.len() == 0) || (((own.len() != 0) || (o.json != 0)) && (host::write_file(diag, "") != 0)) {
         if own.len() != 0 { host::remove(own, 1); }
         if o.json != 0 {
             report_json(mode, cycle, 1, 0, &[]Diag(), "");
@@ -13692,7 +13804,9 @@ fn help() {
     say("  grail check --report inputs[:FUNCTION]   trace host inputs from the entry or a named function");
     say("  grail check --watch [--json] [--interval MS] [--debounce MS]   re-check on every change");
     say("  grail build --watch [--json] [--interval MS] [--debounce MS]   re-build on every change");
-    say("  grail check --diagnostics-json FILE   diagnostics as JSON records, nothing printed");
+    say(
+        "  grail check [INPUT.grl] --diagnostics-json OUT.jsonl   write JSON diagnostic records to OUT.jsonl (replaces OUT.jsonl; omits stdout; checks the current project when INPUT.grl is omitted)"
+    );
     say("  grail check --interface DIR       write one checked interface per module");
     say(
         "  grail check --interface DIR --verify   refuse an interface that disagrees with its sources"

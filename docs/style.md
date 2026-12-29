@@ -35,17 +35,17 @@ fits stays on one line.
 
 ```grl
 // Before
-trimmed := request.headers().get("content-type").unwrap_or("text/plain").split(";").first().trim();
+media_type := incoming_request.header_text("content-type").split(";").first().trim().to_lower().as_str();
 port := config.primary_endpoint().port_number().checked_u16() ?? default_connection_port_when_missing;
 
 // After
-trimmed := request
-    .headers()
-    .get("content-type")
-    .unwrap_or("text/plain")
+media_type := incoming_request
+    .header_text("content-type")
     .split(";")
     .first()
-    .trim();
+    .trim()
+    .to_lower()
+    .as_str();
 port := config.primary_endpoint().port_number().checked_u16()
     ?? default_connection_port_when_missing;
 ```
