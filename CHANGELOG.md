@@ -1,5 +1,10 @@
 ## Unreleased
 
+- **Trial 37 fixes (`G1`, `G2`, `compiler/cli.grl`, `docs/reference.md`) & verbatim Trial 37 archive:**
+  - **`grail run --check` no longer creates `target/` (`G1`, `compiler/cli.grl`):** Removed the stray `host::mkdir(tdir)` from `interpret_program`, which executes in memory via `--interpret` without writing an artifact.
+  - **Typed-enum panic report selector doc (`G2`, `docs/reference.md`):** Updated `docs/reference.md:264` from bare `--report effects:panic` to `--report effects:panic:FUNCTION` (e.g. `--report effects:panic:main::decode`).
+  - Archived Trial 37 verbatim at `docs/design/newcomer-trial-phase8-t37.md` (SHA-256 `3f15d028...`, 4/4 official + 12/12 quality PASS, 0/0/0 checkout integrity) and added 2 CLI regression tests.
+
 - **Exit-value `defer` snapshot soundness fix (`P0 #18`, `compiler/native.grl`), Trial 36 (`F1`–`F3`, `compiler/native.grl`, `compiler/validate.grl`), & verbatim Trial 36 archive:**
   - **`return` + `defer` exit-value snapshot (`P0 #18`):** Added `snapshot_return_slot` in `compiler/native.grl` and called it before `exit_cleanup` in `return_exit` (covering `return`, implicit function tails, closures, `errdefer`, scalars, strings, `Vec`, `Box`, `Drop` structs, inline arrays/tuples, and 2-word `&dyn` pairs across native, LLVM, and `mir-llvm`), raw `T?` `?`-propagation, and `store_join_word` for `&dyn` with active defers — preventing a `defer` that reassigns a moved local from overwriting, freeing, or triggering spurious `errdefer` on the already-produced return value.
   - **Trial 36 `F1` (`poor-message`):** Deduplicated `--report effects` inferred-dependency rows (text and `--json`) by `(effect, rendered target)` and per root so `.proved` / unchecked entry twins of the same callee (e.g. `[u8]::store_u32_be`) emit one row without inflating caller counts.

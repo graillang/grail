@@ -3236,4 +3236,23 @@ fn main() { f(); }
   rmSync(t36dir, { recursive: true, force: true });
   checks += 3;
 }
+// Trial 37 G1 + G2: `grail run --check` must not create `target/`, and `--report effects:panic:main::choose`
+// locates the defensive typed-enum invalid-discriminant guard.
+{
+  const t37dir = mkdtempSync(join(tmpdir(), 'grail-t37-'));
+  const purePath = join(t37dir, 'pure.grl');
+  writeFileSync(purePath, 'fn main() {\n  println("pure");\n}\n');
+  const rr = spawnSync(grail, ['run', '--check', purePath], { cwd: t37dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rr.status, 0, rr.stdout + rr.stderr);
+  assert.equal(rr.stdout.trim(), 'pure');
+  assert.equal(existsSync(join(t37dir, 'target')), false, 'G1: `grail run --check` must not create target/');
+
+  const guardPath = join(t37dir, 'guard.grl');
+  writeFileSync(guardPath, 'enum Mode: u8 { Off = 0, On = 1 }\nfn choose(m: Mode) -> u64 {\n  match m {\n    .Off => 0,\n    .On => 1,\n  }\n}\nfn main() { assert(choose(.On) == 1); }\n');
+  const rg = spawnSync(grail, ['check', '--no-cache', guardPath, '--report', 'effects:panic:main::choose'], { cwd: t37dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rg.status, 0, rg.stdout + rg.stderr);
+  assert.ok(rg.stdout.includes('rt_abort'), `G2: expected rt_abort in panic report:\n${rg.stdout}`);
+  rmSync(t37dir, { recursive: true, force: true });
+  checks += 2;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

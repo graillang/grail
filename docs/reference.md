@@ -261,7 +261,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     by declaration ordinal); automatically `Copy`. Because an integer-backed discriminant could
     carry an out-of-set representation across FFI or `unsafe`, matching a typed enum without a
     trailing `_` arm emits a defensive invalid-discriminant `rt_abort` guard at the `match`
-    (visible in `--report effects:panic` and rejected by `$no_panic`; replace the last named arm
+    (visible in `--report effects:panic:FUNCTION`, e.g. `--report effects:panic:main::decode`, and rejected by `$no_panic`; replace the last named arm
     with `_` — appending `_` after every named variant is rejected as unreachable — or use an
     untyped enum when check-free `panic` reports are required).
   - **Extensible enums:** `$non_exhaustive pub enum Kind { ... }`. Callers in other packages must
