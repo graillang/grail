@@ -36735,5 +36735,77 @@
     "reject": true,
     "diagnostic": "error[E6202]: linear value must be consumed",
     "source": "$linear struct Lin { id: u64 }\nfn run(has: bool) -> u64 {\n    opt: Lin? = if has { Some(Lin { id: 9 }) } else { None };\n    if None := opt { return 0; }\n    1\n}\nfn main() { println(f\"{run(true)}\"); }\n"
+  },
+  {
+    "name": "p0-15-joint-update-inline-struct-vec-enum-drop",
+    "note": "Peer 01a29afd P0 #15: joint field update copies inline structs, vec-bearing structs, enums, Drop structs, nested inline structs, and swaps cleanly",
+    "source": "struct Inner { x: u64, y: u64 }\nstruct HasVec { v: []u64 }\nenum E { One(u64), Two(u64, u64) }\nstruct D { id: u64 }\nimpl Drop for D { fn drop(&mut self) { println(f\"drop {self.id}\"); } }\nstruct W { a: Inner, b: Inner, hv: HasVec, e: E, d: D, n: u64 }\nstruct Outer { w: W, tag: u64 }\nfn main() {\n    mut o := Outer {\n        w: W { a: Inner { x: 1, y: 2 }, b: Inner { x: 3, y: 4 }, hv: HasVec { v: []u64[10] }, e: E::One(9), d: D { id: 1 }, n: 0 },\n        tag: 7,\n    };\n    o.w.{ a = Inner { x: 111, y: 222 }, hv = HasVec { v: []u64[42, 43] }, e = E::Two(55, 66), d = D { id: 2 }, n = 1 };\n    assert(o.w.a.x == 111 && o.w.a.y == 222);\n    assert(o.w.hv.v.len() == 2 && o.w.hv.v[0] == 42 && o.w.hv.v[1] == 43);\n    match o.w.e {\n        E::One(_) => panic(\"wrong\"),\n        E::Two(p, q) => assert(p == 55 && q == 66),\n    }\n    assert(o.w.n == 1 && o.tag == 7);\n    o.w.{ a = o.w.b, b = o.w.a };\n    assert(o.w.a.x == 3 && o.w.a.y == 4 && o.w.b.x == 111 && o.w.b.y == 222);\n    println(\"after\");\n}\n",
+    "stdout": "drop 1\nafter\ndrop 2\n"
+  },
+  {
+    "name": "p0-15-joint-update-moved-field-reinit",
+    "note": "Peer 01a29afd P0 #15: joint field update on a previously moved-out Drop field does not double-drop the moved storage",
+    "source": "struct D { id: u64 }\nimpl Drop for D { fn drop(&mut self) { println(f\"drop {self.id}\"); } }\nstruct W { d: D, n: u64 }\nfn eat(d: D) { println(f\"eat {d.id}\"); }\nfn main() {\n    mut w := W { d: D { id: 1 }, n: 0 };\n    eat(w.d);\n    w.{ d = D { id: 2 }, n = 1 };\n    assert(w.n == 1);\n    println(\"done\");\n}\n",
+    "stdout": "eat 1\ndrop 1\ndone\ndrop 2\n"
+  },
+  {
+    "name": "p0-15-joint-update-packed-refused",
+    "note": "Peer 01a29afd P0 #15: joint field update rejects $packed structs cleanly",
+    "reject": true,
+    "diagnostic": "joint field update requires a non-packed Grail struct",
+    "source": "$packed struct P { a: u8, b: u64 }\nfn main() {\n    mut p := P { a: 1u8, b: 2u64 };\n    p.{ a = 3u8, b = 4u64 };\n}\n"
+  },
+  {
+    "name": "p0-14-joint-update-after-miss-linear-opt",
+    "note": "Peer 01a29afd P0 #14: joint field update clears result_handled on w.o so a newly stored Option<$linear> still enforces E6202",
+    "reject": true,
+    "diagnostic": "error[E6202]: linear value must be consumed",
+    "source": "$linear struct Tok { x: u64 }\nfn eat(t: Tok) { match t { Tok { x: _ } => {} } }\nstruct W { o: Tok?, n: u64 }\nfn main() {\n    mut w := W { o: None, n: 0 };\n    if Some(t) := w.o { eat(t); }\n    w.{ o = Some(Tok { x: 7 }), n = 1 };\n}\n"
+  },
+  {
+    "name": "p0-14-joint-update-after-miss-linear-res",
+    "note": "Peer 01a29afd P0 #14: joint field update clears result_handled on w.r so a newly stored Result<$linear> still enforces E6202",
+    "reject": true,
+    "diagnostic": "error[E6202]: linear value must be consumed",
+    "source": "$linear struct Tok { x: u64 }\nfn eat(t: Tok) { match t { Tok { x: _ } => {} } }\nfn mk(ok: bool) -> string!Tok { if ok { Ok(Tok { x: 7 }) } else { Err(\"e\".to_string()) } }\nstruct W { r: string!Tok, n: u64 }\nfn main() {\n    mut w := W { r: mk(false), n: 0 };\n    if Ok(t) := w.r { eat(t); }\n    w.{ r = mk(true), n = 1 };\n}\n"
+  },
+  {
+    "name": "p0-14-joint-update-after-miss-e6200",
+    "note": "Peer 01a29afd P0 #14: joint field update clears result_handled on w.r so a newly stored Result still enforces E6200",
+    "reject": true,
+    "diagnostic": "error[E6200]: result must be handled",
+    "source": "fn calc(fail: bool) -> string!u64 { if fail { \"oops\".to_string() } else { 42 } }\nstruct W { r: string!u64, n: u64 }\nfn main() {\n    mut w := W { r: calc(true), n: 0 };\n    if Ok(_) := w.r {}\n    w.{ r = calc(true), n = 1 };\n}\n"
+  },
+  {
+    "name": "p0-14-local-mut-ref-joint-update-linear-leak",
+    "reject": true,
+    "diagnostic": "error[E6202]: linear value must be consumed",
+    "source": "$linear struct Tok { x: u64 }\nfn eat(t: Tok) { match t { Tok { x: _ } => {} } }\nfn mk(ok: bool) -> string!Tok { if ok { Ok(Tok { x: 7 }) } else { Err(\"e\".to_string()) } }\nstruct W { r: string!Tok, n: u64 }\nfn main() {\n    mut w := W { r: mk(false), n: 0 };\n    if Ok(t) := w.r { eat(t); return; }\n    { mr := &mut w; mr.{ r = mk(true), n = 1 }; }\n}\n"
+  },
+  {
+    "name": "p0-14-local-mut-ref-joint-update-ok",
+    "stdout": "9 1 11 22\n",
+    "source": "struct Inner { x: u64, y: u64 }\nstruct W { a: Inner, n: u64 }\nfn main() {\n    mut w := W { a: Inner { x: 1, y: 2 }, n: 0 };\n    { mr := &mut w; mr.{ a = Inner { x: 11, y: 22 }, n = 1 }; }\n    println(f\"9 {w.n} {w.a.x} {w.a.y}\");\n}\n"
+  },
+  {
+    "name": "p0-14-normal-field-assign-after-miss-ok",
+    "stdout": "yes\n",
+    "source": "fn calc(ok: bool) -> string!string {\n    if ok { return Ok(\"yes\".to_string()); }\n    return Err(\"no\".to_string());\n}\nstruct W { r: string!string }\nfn main() {\n    mut w := W { r: calc(false) };\n    if Ok(s) := w.r { println(s); }\n    w.r = calc(true);\n    match w.r {\n        Ok(s) => println(s),\n        Err(e) => println(e),\n    }\n}\n"
+  },
+  {
+    "name": "p0-14-mut-ref-field-assign-after-miss-leak",
+    "reject": true,
+    "diagnostic": "error[E6200]: result must be handled",
+    "source": "fn calc(ok: bool) -> string!string {\n    if ok { return Ok(\"yes\".to_string()); }\n    return Err(\"no\".to_string());\n}\nstruct W { r: string!string }\nfn main() {\n    mut w := W { r: calc(false) };\n    if Ok(s) := w.r { println(s); return; }\n    { mr := &mut w; mr.r = calc(true); }\n}\n"
+  },
+  {
+    "name": "p0-14-outer-nested-joint-update-sibling-handled-ok",
+    "stdout": "yes 1\n",
+    "source": "fn calc(ok: bool) -> string!string {\n    if ok { return Ok(\"yes\".to_string()); }\n    return Err(\"no\".to_string());\n}\nstruct W { r: string!string, other: string!string, n: u64 }\nstruct Outer { w: W }\nfn main() {\n    mut o := Outer { w: W { r: calc(false), other: calc(false), n: 0 } };\n    if Ok(_) := o.w.other {}\n    if Ok(_) := o.w.r {}\n    o.w.{ r = calc(true), n = 1 };\n    match o.w.r {\n        Ok(s) => println(f\"{s} {o.w.n}\"),\n        Err(e) => println(e),\n    }\n}\n"
+  },
+  {
+    "name": "p0-14-refutable-inline-field-miss-preserves-value",
+    "stdout": "hello\n",
+    "source": "fn calc(ok: bool) -> string!string {\n    if ok { return Ok(\"yes\".to_string()); }\n    return Err(\"hello\".to_string());\n}\nstruct W { r: string!string }\nfn main() {\n    w := W { r: calc(false) };\n    if Ok(s) := w.r {\n        println(s);\n    } else {\n        match w.r {\n            Ok(s) => println(s),\n            Err(e) => println(e),\n        }\n    }\n}\n"
   }
 ]

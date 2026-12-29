@@ -11465,6 +11465,8 @@ fn require_write(c: &mut C, slot: u64) {
                 borrow_context(&mut c, target, "modify");
                 fail(&mut c, "field write conflicts with active loan");
             }
+            ownership::vec_len_clear(&mut c.check, target);
+            ownership::result_handled_clear(&mut c.check, target);
         } else {
             loop_record_access(&mut c, target, true);
             if ownership::initialize(&mut c.check, target) != 0 {
@@ -11503,6 +11505,8 @@ fn require_write(c: &mut C, slot: u64) {
             fail(&mut c, "write lacks checked source");
         }
         if (k == 7) && (target != 0) {
+            ownership::vec_len_clear(&mut c.check, target);
+            ownership::result_handled_clear(&mut c.check, target);
             check_drop_reborrow_conflict(&mut c, target, ty_arg(&mut c, ty));
         }
     } else {
@@ -11525,6 +11529,8 @@ fn require_write(c: &mut C, slot: u64) {
                 borrow_context(&mut c, place, "modify");
                 fail(&mut c, "write conflicts with active loan");
             }
+            ownership::vec_len_clear(&mut c.check, place);
+            ownership::result_handled_clear(&mut c.check, place);
         } else {
             loan := lend(&mut c, place, 1);
             if loan == 0 {
@@ -64306,6 +64312,44 @@ fn holder_drop(c: &mut C, ty: u64) {
 }
 // A value that is about to be owned or moved and is still an interior address gets a box of its
 // own holding a copy of the words, and the slot holds the box from here on.
+fn materialise_nondestructive(c: &mut C, slot: u64, ty: u64) {
+    if framed(&mut c, ty) {
+        for i in c.boxed.len() {
+            if c.boxed[i] == slot {
+                c.boxed[i] = 18446744073709551615;
+                unbox_into_frame(&mut c, slot, ty);
+                return;
+            }
+        }
+    }
+    if (c.interior.len() == 0) || (borrowed_object(&mut c, base_type(&mut c, ty)) == 0) {
+        return;
+    }
+    mut found := c.interior.len();
+    for i in c.interior.len() {
+        if c.interior[i] == slot {
+            found = i;
+        }
+    }
+    if found == c.interior.len() {
+        return;
+    }
+    if flat_bytes(&mut c, ty) == 0 {
+        return;
+    }
+    c.interior[found] = 18446744073709551615;
+    copy := view_of(&mut c, slot);
+    c.mir_cov += 1;
+    get(&mut c, copy, "%rax");
+    o(&mut c, "movq %rax,");
+    stack_slot(&mut c, slot);
+    c.out.push(10);
+    c.mir_cov -= 1;
+    if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+        t_u64 := c.mb.mod_mir.types.t_u64;
+        mir_bridge::emit_copy_slot(&mut c.mb, slot, copy, t_u64, 0);
+    }
+}
 fn materialise(c: &mut C, slot: u64, ty: u64) {
     if framed(&mut c, ty) {
         for i in c.boxed.len() {
@@ -91850,7 +91894,7 @@ fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, is_chained:
     pat_check_obligations(&mut c, &arena, &sa, &mut ma, pid, xty, byref, false, root_shape, &empty_prior);
 
     if (c.raw == 0) && (byref == 0) {
-        materialise(&mut c, xt, xty);
+        materialise_nondestructive(&mut c, xt, xty);
     }
     if byref == 0 {
         subject_evaluated(&mut c, tests, xt, xty);
@@ -91877,6 +91921,7 @@ fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, is_chained:
     } else {
         keep_il := pat_should_keep_copy(&mut c, xt, xty);
         if keep_il {
+            if c.raw == 0 { materialise(&mut c, xt, xty); }
             observe(&mut c, xt);
         } else {
             move_out(&mut c, val(xt, xty));
@@ -91918,7 +91963,7 @@ fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, is_chained:
             cempty_prior := [][]u64();
             pat_check_obligations(&mut c, &ca, &csa, &mut cma, cpid, cxty, cbyref, false, croot_shape, &cempty_prior);
             if (c.raw == 0) && (cbyref == 0) {
-                materialise(&mut c, cxt, cxty);
+                materialise_nondestructive(&mut c, cxt, cxty);
             }
             if cbyref == 0 {
                 subject_evaluated(&mut c, ctests, cxt, cxty);
@@ -91950,7 +91995,12 @@ fn unified_if_pat_core(c: &mut C, mode: u64, at: u64, is_expr: bool, is_chained:
                 pat_install_binds(&mut c, &cbinds, c.pos);
             } else {
                 ckeep := pat_should_keep_copy(&mut c, cxt, cxty);
-                if ckeep { observe(&mut c, cxt); } else { move_out(&mut c, val(cxt, cxty)); }
+                if ckeep {
+                    if c.raw == 0 { materialise(&mut c, cxt, cxty); }
+                    observe(&mut c, cxt);
+                } else {
+                    move_out(&mut c, val(cxt, cxty));
+                }
                 pat_bind_owned(&mut c, &ca, cpid, cxt, cxty, ckeep, cxt, &mut cbinds);
                 pat_install_binds(&mut c, &cbinds, c.pos);
             }
@@ -92188,7 +92238,7 @@ fn unified_pat_stmt(c: &mut C) {
     pat_check_obligations(&mut c, &arena, &sa, &mut ma, pid, xty, byref, false, root_shape, &empty_prior);
 
     if (byref == 0) && (c.raw == 0) {
-        materialise(&mut c, xt, xty);
+        materialise_nondestructive(&mut c, xt, xty);
     }
     if byref == 0 {
         subject_evaluated(&mut c, tests, xt, xty);
@@ -92231,7 +92281,12 @@ fn unified_pat_stmt(c: &mut C) {
         pat_install_binds(&mut c, &binds, c.pos);
     } else {
         keep_le := pat_should_keep_copy(&mut c, xt, xty);
-        if keep_le { observe(&mut c, xt); } else { move_out(&mut c, val(xt, xty)); }
+        if keep_le {
+            if c.raw == 0 { materialise(&mut c, xt, xty); }
+            observe(&mut c, xt);
+        } else {
+            move_out(&mut c, val(xt, xty));
+        }
         pat_bind_owned(&mut c, &arena, pid, xt, xty, keep_le, xt, &mut binds);
         pat_install_binds(&mut c, &binds, c.pos);
     }
@@ -92385,7 +92440,7 @@ fn unified_loop(
             }
         }
         if (c.raw == 0) && (byref == 0) {
-            materialise(&mut c, xt, xty);
+            materialise_nondestructive(&mut c, xt, xty);
         }
         nomatch = label(&mut c);
         nomatch_entry = Some(ownership::snapshot(&c.check));
@@ -92403,7 +92458,12 @@ fn unified_loop(
             arm_scrutinee(&mut c, s.t, s.ty);
         } else {
             keep_wl = pat_should_keep_copy(&mut c, xt, xty);
-            if keep_wl { observe(&mut c, xt); } else { move_out(&mut c, val(xt, xty)); }
+            if keep_wl {
+                if c.raw == 0 { materialise(&mut c, xt, xty); }
+                observe(&mut c, xt);
+            } else {
+                move_out(&mut c, val(xt, xty));
+            }
             payloads = c.resources.len();
             pat_bind_owned(&mut c, pat_arena, pat_id, xt, xty, keep_wl, xt, &mut binds);
             pat_install_binds(&mut c, &binds, c.pos);
@@ -106252,8 +106312,8 @@ fn joint_field_update(c: &mut C) {
         fail(&mut c, "joint field update requires a struct value");
     }
     d := ty_arg(&mut c, rty);
-    if (d >= c.decls.len()) || (c.decls[d].is_enum != 0) || (c.decls[d].c_layout != 0) {
-        fail(&mut c, "joint field update requires a Grail struct");
+    if (d >= c.decls.len()) || (c.decls[d].is_enum != 0) || (c.decls[d].c_layout != 0) || (c.decls[d].is_packed != 0) {
+        fail(&mut c, "joint field update requires a non-packed Grail struct");
     }
     mut upd_k := []u64();
     mut upd_slot := []u64();
@@ -106305,7 +106365,19 @@ fn joint_field_update(c: &mut C) {
     }
     mut base_rec := base_slot;
     if through_ref {
-        base_rec = ref_load(&mut c, base_slot, rty);
+        if embedded_place(&mut c, base_slot) {
+            c.mir_cov += 1;
+            get(&mut c, base_slot, "%rax");
+            o(&mut c, "movq (%rax),%rax\n");
+            base_rec = save(&mut c);
+            c.mir_cov -= 1;
+            if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+                t_p8 := c.mb.mod_mir.types.t_ptr_u8;
+                mir_bridge::emit_deref_load(&mut c.mb, base_rec, base_slot, t_p8, 0);
+            }
+        } else {
+            base_rec = ref_load(&mut c, base_slot, rty);
+        }
     }
     for ui in upd_k.len() {
         ref_field(&mut c, d, upd_k[ui], upd_slot[ui], upd_term[ui], upd_pos[ui]);
@@ -106354,9 +106426,71 @@ fn joint_field_update(c: &mut C) {
         }
         ref_field_cross(&mut c, d, j, rty, &by_slot, &by_term, stmt_start, "the facts at this joint field update do not settle the struct predicate");
     }
+    mut has_ref_authority := false;
+    root_place := if through_ref { target_of(&mut c, base_slot) } else { place_of(&mut c, base_slot) };
     if c.raw == 0 {
         if through_ref {
-            require_write(&mut c, cur_slot);
+            require_mutable_binding(&mut c, cur_slot, 0);
+            ridx := resource(&mut c, cur_slot);
+            if ridx == 0 {
+                fail(&mut c, "mutation target is not tracked");
+            }
+            rinfo := &c.resources[ridx - 1];
+            rpl := rinfo.place;
+            rauth := rinfo.authority;
+            rtgt := rinfo.target;
+            rty0 := rinfo.ty;
+            if (rpl == 0) && (rauth == 0) {
+                // Local nested struct (`outer.w.{ ... }`): verify no live borrow on `outer.w`
+                // without calling `ownership::initialize` on the whole struct (which would clobber
+                // moved/handled state on updated and untouched sibling fields).
+                if (rtgt != 0) && !ownership::can_cleanup(&c.check, rtgt) {
+                    pointer_conflict(&mut c, rtgt, "assign to", 0);
+                    borrow_context(&mut c, rtgt, "assign to");
+                    fail(&mut c, "assignment conflicts with live borrow");
+                }
+            } else if rpl == 0 {
+                has_ref_authority = true;
+                ai := resource(&mut c, rauth - 1);
+                aty := c.resources[ai - 1].ty;
+                if ty_mode(&mut c, aty) == 0 {
+                    readonly_context(&mut c, rauth, rtgt, "write");
+                    fail(&mut c, "write through readonly frame");
+                }
+                loan := authority_loan(&mut c, rauth, rtgt);
+                if loan == 0 {
+                    fail(&mut c, "field write has no authority");
+                }
+                loop_record_access(&mut c, rtgt, true);
+                if ownership::access_loan(&c.check, loan, rtgt, 1) != 0 {
+                    borrow_context(&mut c, rtgt, "modify");
+                    fail(&mut c, "field write conflicts with active loan");
+                }
+            } else {
+                has_ref_authority = true;
+                if ty_mode(&mut c, rty0) == 0 {
+                    fail_readonly(&mut c, rpl, "reference");
+                }
+                mut allowed := 0;
+                for bi in c.bonds.len() {
+                    b := &c.bonds[bi];
+                    bholder := b.holder;
+                    bloan := b.loan;
+                    bguard := b.guard;
+                    if (bguard == 0) && ownership::ancestor(&c.check, bholder, rpl) {
+                        if loan_live(&mut c, bloan) != 0 {
+                            allowed = 1;
+                            loop_record_access(&mut c, ownership::loan_source(&c.check, bloan), true);
+                            if ownership::use_loan(&c.check, bloan, 1) != 0 {
+                                fail(&mut c, "write authority is suspended");
+                            }
+                        }
+                    }
+                }
+                if allowed == 0 {
+                    fail(&mut c, "write lacks checked source");
+                }
+            }
         } else {
             pl := place_of(&mut c, id);
             if (pl != 0) && !ownership::can_cleanup(&c.check, pl) {
@@ -106366,26 +106500,86 @@ fn joint_field_update(c: &mut C) {
             }
         }
     }
-    root_place := place_of(&mut c, base_slot);
+    // Pass 1: snapshot inline-aggregate RHS values into non-aliasing slots (safe for swaps like
+    // `w.{ a = w.b, b = w.a }`), verify writeback/bonds, and move out all RHS values before dropping.
+    mut copy_slots := []u64();
+    mut dst_places := []u64();
     for ui in upd_k.len() {
         fk := upd_k[ui];
         fty := upd_ty[ui];
         vslot := upd_slot[ui];
+        mut store_slot := vslot;
+        if inline_field(&mut c, rty, fk) && framed(&mut c, fty) {
+            store_slot = frame_copy(&mut c, vslot, fty);
+        }
+        copy_slots.push(store_slot);
+        mut dst_pl := 0;
         if c.raw == 0 {
             src_pl := place_of(&mut c, vslot);
-            dst_pl := member_place(&mut c, root_place, fk, fty);
+            dst_pl = member_place(&mut c, root_place, fk, fty);
             check_writeback(&mut c, dst_pl, fty, src_pl);
-            require_handled(&mut c, fty, dst_pl, base_slot);
-            check_drop_reborrow_conflict(&mut c, dst_pl, fty);
             storage_bonds(&mut c, src_pl, dst_pl);
-            move_out(&mut c, val(vslot, fty));
+            mut rhs_shared_copy := false;
+            vsk := ty_kind(&mut c, fty);
+            if ((((vsk == 5) || (vsk == 7) || (vsk == 27)) && (ty_mode(&mut c, fty) == 0)) || is_borrow_copy_record(&mut c, fty)) {
+                vres := resource(&mut c, vslot);
+                if is_local_slot(&mut c, vslot) || ((vres != 0) && (c.resources[vres - 1].base != 0)) {
+                    rhs_shared_copy = true;
+                }
+            }
+            if rhs_shared_copy {
+                materialise(&mut c, vslot, fty);
+                observe(&mut c, vslot);
+            } else {
+                move_out(&mut c, val(vslot, fty));
+            }
         }
-        faddr := field_load(&mut c, base_rec, rty, fk, 1);
-        if needs_drop(&mut c, fty) {
-            old_fv := field_load(&mut c, base_rec, rty, fk, 0);
-            drop_slot_typed(&mut c, old_fv, fty);
+        dst_places.push(dst_pl);
+    }
+    // Pass 2: check obligations on still-live old fields, drop live old fields in place or by word,
+    // copy/store the new field bytes via field_store, and re-initialize ownership (clearing result_handled/vec_len).
+    for ui in upd_k.len() {
+        fk := upd_k[ui];
+        fty := upd_ty[ui];
+        store_slot := copy_slots[ui];
+        dst_pl := dst_places[ui];
+        mut old_live := true;
+        if c.raw == 0 {
+            if dst_pl != 0 {
+                st := ownership::status(&c.check, dst_pl);
+                if (st == 0) || (st == 2) {
+                    old_live = false;
+                }
+            }
+            if old_live {
+                require_handled(&mut c, fty, dst_pl, base_slot);
+                check_drop_reborrow_conflict(&mut c, dst_pl, fty);
+            }
         }
-        ref_store(&mut c, faddr, fty, vslot);
+        if inline_field(&mut c, rty, fk) {
+            if old_live && frame_drops(&mut c, fty) {
+                old_addr := record_byte_addr(&mut c, base_rec, field_offset(&mut c, rty, fk));
+                drop_slot_typed(&mut c, old_addr, fty);
+            }
+            field_store(&mut c, base_rec, rty, fk, store_slot);
+        } else {
+            if old_live && needs_drop(&mut c, fty) {
+                old_fv := field_load(&mut c, base_rec, rty, fk, 0);
+                drop_slot_typed(&mut c, old_fv, fty);
+            }
+            field_store(&mut c, base_rec, rty, fk, store_slot);
+        }
+        if (c.raw == 0) && (dst_pl != 0) {
+            loop_record_access(&mut c, dst_pl, true);
+            if has_ref_authority {
+                ownership::vec_len_clear(&mut c.check, dst_pl);
+                ownership::result_handled_clear(&mut c.check, dst_pl);
+            } else if ownership::initialize(&mut c.check, dst_pl) != 0 {
+                pointer_conflict(&mut c, dst_pl, "assign to", 0);
+                borrow_context(&mut c, dst_pl, "assign to");
+                fail_at(&mut c, upd_pos[ui], "field assignment conflicts with live borrow or moved storage");
+            }
+        }
     }
     if c.pv_on != 0 {
         for ui in upd_k.len() {
@@ -110800,9 +110994,16 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
     if through != 0 {
         destination = target_of(&mut c, target);
     }
+    mut old_field_obligated := true;
     if c.raw == 0 {
         check_writeback(&mut c, destination, storage, source);
         if through != 0 {
+            if destination != 0 {
+                old_st := ownership::status(&c.check, destination);
+                if (old_st == 0) || (old_st == 2) || ownership::result_handled_get(&c.check, destination) {
+                    old_field_obligated = false;
+                }
+            }
             after_rw := c.pos;
             c.pos = path_start;
             require_write(&mut c, target);
@@ -110859,7 +111060,9 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
         }
     }
     if through != 0 {
-        require_handled(&mut c, fieldty, destination, target);
+        if old_field_obligated {
+            require_handled(&mut c, fieldty, destination, target);
+        }
         check_drop_reborrow_conflict(&mut c, destination, fieldty);
         storage_bonds(&mut c, source, destination);
         if rhs_shared_copy {
