@@ -101,8 +101,8 @@ A comparison reads through a reference to a plain value by itself: with `n: &u64
 so leave the reference's type inferred. Arithmetic does the same, as in Rust: `n + 1`,
 `map(|x| x * 2)` and `i + x` in `for (i, x) in xs.iter().enumerate()` read the number, and the result
 is a plain value. This holds for integers, floats, bools and chars. Assignment through a reference
-still names it: `n.* += 1`. Text compares through a reference as well; records and vectors compare as
-values only.
+still names it: `n.* += 1`. Text compares through a reference as well; records implementing `Eq` or `Ord` also compare by value
+through `&T` references, while vectors compare as values.
 
 `mem::replace(&mut place, new_value)` (or `mem::replace(reference, new_value)`) replaces the stored value
 and returns the old one instead of dropping it: use it to move an owned value out of a mutable reference. `mem::take(&mut place)` does the same and leaves the type's `Default`, such as an empty vector or map. `mem::swap(&mut a, &mut b)` exchanges two places of the

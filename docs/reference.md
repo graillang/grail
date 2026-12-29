@@ -1112,11 +1112,15 @@ published facts therefore cannot silently change when a callee's body changes: c
 function's computed effect changes the interface surface and invalidates dependents. `grail check
 --report effects[:FUNCTION]` prints these published summaries (and `--json` emits them as records);
 `grail iface dump` shows each declaration's `effects` (declared claims) and `computed` (facts)
-rows. Each `--report effects` summary line reports per-function hazard bits (`0` = absent, `1` = may
-happen — a static reachability fact on a successful exit-0 check, not a failed build or test):
-`alloc`, `panic` (may reach a trap/abort/assert/panic path), `entry` (checked refined-parameter
-entry), `block`, `suspend`, `host`, `execution`, and `nondeterministic`, followed by optional witness
-chains (`alloc-via`, `panic-via`, `block-via`) and any declared `promises`.
+rows. Each `--report effects` summary line reports per-function static reachability facts on a successful
+exit-0 check (not a failed build or test): six `0`/`1` hazard flags (`0` = absent, `1` = may happen)
+— `alloc`, `panic` (may reach a trap/abort/assert/panic path), `entry` (checked refined-parameter
+entry), `block`, `suspend`, `host` — plus `execution` (a non-binary worker/execution hazard bitmask:
+`2` = linear/affine owner, `16` = may trap,
+`32` = may abandon stack, `64` = panic exit,
+`128` = explicit panic) and `nondeterministic` (a reason code: `0` = deterministic,
+`1` = `unsafe`, `2` = `static`, `3` = `atomic`, `4` = indirect or unclaimed call, `5` = `float_bits`),
+followed by optional witness chains (`alloc-via`, `panic-via`, `block-via`) and any declared `promises`.
 
 **Primitive effects.** The solver tracks five checked primitive hazards plus the determinism
 hazards:
@@ -1379,16 +1383,19 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
     Keep linear owners outside `task_scope`, lend shared access, and clean up in the parent after
     all borrowers finish ([file example](../examples/task_cleanup.grl)). Containment does not roll
     back effects or catch process aborts such as out-of-memory termination.
-- **Linear owners in workers:** in a known task, pool job or thread entry, an explicit
-  `panic`, `todo` or `unreachable` with a linear owner on the worker stack is an error
-  (E6203). Extracting the panic into a helper, even in another module, does not change
+- **Linear owners in workers (under `--trap-policy=contain`):** when worker trap containment is
+  enabled (see `--trap-policy=abort` vs `--trap-policy=contain` above; under the default `abort`
+  policy neither `E6203` nor `W0003` fires because any trap aborts the process), in a known task,
+  pool job or thread entry an explicit `panic`, `todo` or `unreachable` with a linear owner on the
+  worker stack is an error (E6203). Extracting the panic into a helper, even in another module, does not change
   the rule. A nested worker runs on a different stack. This includes deferred closes,
   temporaries and remaining fields. It does not
   prohibit a worker from owning resources: consume them before failing, or return a typed
   error so cleanup runs ([close first](../tests/linear/close_before_trap.grl)). An owner
   borrowed from a surviving frame does not belong to the worker.
-- An unproved check (for example a dynamic index) while such an owner is live emits W0003. Use
-  `--deny-warnings` to enforce it. The compiler follows known calls (including immutable
+- Under `--trap-policy=contain`, an unproved check (for example a dynamic index) while such an owner
+  is live emits W0003 (use `--deny-warnings` to enforce it; under default `--trap-policy=abort`,
+  W0003 is not emitted). The compiler follows known calls (including immutable
   bindings and captures of named functions) and published module facts. It does not
   reason about every path condition, mutable callback, or erased call. It reports a witness,
   not an exhaustive list or a proof of leak freedom. Code that needs reliable cleanup
@@ -1424,9 +1431,11 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `listener.accept(timeout_ms: u64) -> io::Error!socket::Stream` (and `socket::connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!socket::Stream`),
   read into a buffer with `stream.read(&mut self, buffer: &mut [u8], timeout_ms: u64) -> io::Error!u64`
   (`0` means peer EOF; requires `&mut` receiver), write all bytes with
-  `stream.write_all(&self, data: &[u8]) -> io::Error!bool` (`&self` receiver; `Ok(true)` means every
-  byte was written, `Ok(false)` means a partial write / closed peer), and consume each handle with
-  `close(self) -> io::Error!()`. For all socket timeouts, `timeout_ms: 0` waits indefinitely (no
+  `stream.write_all(&self, data: &[u8]) -> io::Error!bool` or
+  `stream.write_all_timeout(&self, data: &[u8], timeout_ms: u64) -> io::Error!bool` (`&self`
+  receiver; `Ok(true)` means every byte was written, `Ok(false)` means a partial write / closed peer,
+  and `Err(io::Error::TimedOut | Cancelled)` reports timeout or scope stop), and consume each handle
+  with `close(self) -> io::Error!()`. For all socket timeouts, `timeout_ms: 0` waits indefinitely (no
   per-call deadline; scope cancellation still wakes it).
 
 ### Data-Parallelism (`lib/pool`), OS Threads (`lib/thread`), `sync`, and `chan`
@@ -1752,8 +1761,8 @@ shapes = ["Circle", "area"]
 
 | Command | Purpose |
 |---|---|
-| `grail build [FILE] [flags]` | Compile executable or library (`-o OUT`, `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json FILE`, `--report checks`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
-| `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FN] [--json]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
+| `grail build [FILE] [flags]` | Compile executable or library (`-o OUT` — omitting `-o` writes `target/<stem>` for a standalone file or `target/<project>` in a project; `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--cache\|--no-cache`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json FILE`, `--report checks`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
+| `grail check [FILE] [flags]` | Type- and borrow-check without emitting code (`--no-cache`, `--watch`, `--json`, `--diagnostics-json FILE`, `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FN] [--json]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
 | `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs under the memory-checking interpreter; `--reload` runs under the hot-reload supervisor). |
 | `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check`, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |
 | `grail fmt [--check] [--json] [PATHS]` | Layout-only formatter (100 columns, 4 spaces); `--json` previews edits without writing. |

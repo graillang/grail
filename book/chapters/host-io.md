@@ -7,8 +7,8 @@ argument. The manifest supplies `café` when verifying this example.
 
 The native entry shim rejects the wrong argument count with OS status 2. For variable numbers of
 arguments, `use env;` imports the module (it is not in scope otherwise):
+- `env::args_bytes() -> [][]u8` and `env::arg_bytes(index: u64) -> ([]u8)?` return the raw byte-exact OS arguments (`[0]` is the executable path and CLI arguments start at `[1]`) without UTF-8 decoding — prefer these for CLI tools that accept Unix file paths (or `authority::Root::args()` / `host::argc() -> u64` + `host::arg(index: u64) -> []u8` for in-range `index < host::argc()`).
 - `env::args() -> []string` returns UTF-8 command-line arguments (`args[0]` is the executable path and CLI arguments start at `args[1]`); on Unix, non-UTF-8 OS bytes are decoded lossily to `U+FFFD` and `.bytes()` cannot recover the original bytes.
-- `env::args_bytes() -> [][]u8` and `env::arg_bytes(index: u64) -> ([]u8)?` return the raw byte-exact OS arguments without UTF-8 decoding — use these (or `authority::Root::args()` / `host::argc() -> u64` + `host::arg(index: u64) -> []u8` for in-range `index < host::argc()`) whenever CLI paths may contain arbitrary non-UTF-8 Unix bytes.
 - `env::var(name: &str) -> string?` reads one environment variable (`None` when unset).
 
 `print` and `println` write directly to stdout (unbuffered).
@@ -28,9 +28,9 @@ with `\xHH` so distinct invalid-byte filenames remain distinguishable.
 
 The runner creates `note.txt` containing `Grail` and a newline in this example's scratch directory.
 It verifies that `copy.txt` contains the same bytes. It never writes those names into your project
-root. `&"note.txt"` is a readonly view of the literal. The low-level host interface is not a rich
-error-handling library; for example, file-read failures abort in the current native runtime rather
-than returning a typed error union.
+root. `&"note.txt"` is a readonly view of the literal. For CLI tools and recoverable file I/O, prefer `fs::read` / `fs::read_text` below instead of
+`host::read_file`: the low-level `host` interface is not a rich error-handling library — on failure
+`host::read_file` aborts the process with the path and OS errno instead of returning a typed error.
 
 For typed, recoverable file I/O, use `lib/fs` (`fs::read(path: &[u8]) -> fs::Error![]u8` for raw
 bytes, `fs::read_text(path: &[u8]) -> fs::Error!string` for UTF-8 text, or streaming `fs::open`,

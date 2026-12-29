@@ -94,6 +94,46 @@ fn rt_abort() -> u64 {
     rt_write_all_low(2, buf, n);
     return rt_abort_final();
 }
+fn rt_abort_io(op: string, name: u64, err: u64) -> u64 {
+    if rt_abort_begin() == 0 {
+        rt_abort_park();
+    }
+    buf := rt_report_buf();
+    mut n := rt_fail_put(buf, 0, b"error: ");
+    n = rt_fail_put(buf, n, op);
+    if name != 0 {
+        n = rt_fail_put(buf, n, b" `");
+        n = rt_fail_cstr(buf, n, name);
+        n = rt_fail_put(buf, n, b"`");
+    }
+    n = rt_fail_put(buf, n, b" failed: ");
+    if err == 2 {
+        n = rt_fail_put(buf, n, b"not found");
+    } else if err == 13 {
+        n = rt_fail_put(buf, n, b"permission denied");
+    } else if err == 21 {
+        n = rt_fail_put(buf, n, b"is a directory");
+    } else if err == 20 {
+        n = rt_fail_put(buf, n, b"not a directory");
+    } else if err == 36 {
+        n = rt_fail_put(buf, n, b"name too long");
+    } else if err == 22 {
+        n = rt_fail_put(buf, n, b"invalid path");
+    } else if err == 5 {
+        n = rt_fail_put(buf, n, b"i/o error");
+    } else {
+        n = rt_fail_put(buf, n, b"os error");
+    }
+    if err != 0 {
+        n = rt_fail_put(buf, n, b" (errno ");
+        n = rt_fail_num(buf, n, err);
+        n = rt_fail_put(buf, n, b")");
+    }
+    n = rt_fail_put(buf, n, b"\n");
+    n = rt_fail_where(buf, n);
+    rt_write_all_low(2, buf, n);
+    return rt_abort_final();
+}
 // A task ran past the bottom of its stack into the guard page. The platform calls this from its
 // fault handler (a POSIX signal handler on the alternate stack, a Windows vectored exception
 // handler), so it may neither allocate nor take the allocator lock: the message goes into
@@ -4090,11 +4130,11 @@ fn rt_read_file_blocking(path: u64) -> u64 {
     name := rt_cstr(path);
     rt_view_free(path);
     if name == 0 {
-        rt_abort();
+        rt_abort_io(b"host::read_file", 0, 22);
     }
     fd := rt_syscall(2, name, 524288, 0);
     if rt_error(fd) {
-        rt_abort();
+        rt_abort_io(b"host::read_file", name, 0.wrap_sub(fd));
     }
     // The bytes go straight into the result's storage, sized from the file (one more byte, so the
     // read that finds the end needs no growth) and doubled if the file grew meanwhile.
@@ -4104,7 +4144,6 @@ fn rt_read_file_blocking(path: u64) -> u64 {
         hint = raw_load(rt_slotu(fields, 2)) + 1;
     }
     rt_drop_seq(fields);
-    rt_free(name);
     out := rt_new();
     rt_reserveb(out, hint);
     while 1 {
@@ -4126,11 +4165,13 @@ fn rt_read_file_blocking(path: u64) -> u64 {
             continue;
         }
         if rt_error(n) {
-            rt_abort();
+            rt_syscall(3, fd, 0, 0);
+            rt_abort_io(b"host::read_file", name, 0.wrap_sub(n));
         }
         raw_store(out + 8, have + n);
     }
     rt_syscall(3, fd, 0, 0);
+    rt_free(name);
     return out;
 }
 fn rt_write_all(fd: u64, ptr: u64, n: u64) -> u64 {

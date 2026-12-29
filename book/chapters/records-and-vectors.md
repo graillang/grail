@@ -45,6 +45,7 @@ The vector (and slice) methods and their results:
 | `v.get_mut(i) -> (&mut T)?` | option of an exclusive reference | for in-place writes |
 | `v.swap(i, j)`, `v.reverse()` | nothing | in place |
 | `v.clear()`, `v.truncate(n)` | nothing | shorten; `clear` drops all |
+| `v.split_off(at) -> []T` | new vector of elements from `at..` | truncates `v` to `at` and moves the tail out (`at <= len`, else traps) |
 | `v.contains(x) -> bool`, `v.sort()`, `v.binary_search(x) -> (u64)?` | | search / order (needs `Ord`) |
 | `v.append(other)` | nothing | append all of another slice or vector (`v.append(&buf[..n])`) |
 

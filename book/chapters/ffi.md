@@ -20,8 +20,9 @@ Grail a `u8`..`u32`/`i8`..`i32` is a canonical word - zero-extended when unsigne
 signed - which is exactly what x86-64 System V, Win64 and AArch64 ask of a caller (the value
 extended to 32 bits, the upper half the caller's to leave unspecified). RISC-V 64 LP64D is the one
 target that wants more: the value zero- or sign-extended to 32 bits and then *sign*-extended to 64,
-so a `u32` with bit 31 set arrives as `0xffffffffffffffff` there and as `0x00000000ffffffff`
-elsewhere. The call does that conversion; your code sees the same `u32` on every target. A narrow
+so a `u32` with bit 31 set has its upper 32 bits filled with 1s there (for example `0xffffffffu32`
+arrives as `0xffffffffffffffff` and `0xcbf43926u32` as `0xffffffffcbf43926`) and zero-extended
+(`0x00000000ffffffff`, `0x00000000cbf43926`) elsewhere. The call does that conversion; your code sees the same `u32` on every target. A narrow
 *result* is re-extended from the declared type, because C may leave the bits above the value in the
 result register untouched. `docs/ffi.md` has the rule for each target.
 

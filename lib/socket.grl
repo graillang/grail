@@ -92,6 +92,9 @@ const ENOTCONN: u64 = 107;
 const ECANCELED: u64 = 125;
 const ECONNABORTED: u64 = 103;
 const EINVAL: u64 = 22;
+const EPIPE: u64 = 32;
+const ECONNRESET: u64 = 104;
+const MSG_NOSIGNAL: u64 = 16384;
 
 // One open TCP connection.
 pub $linear struct Stream {
@@ -501,6 +504,46 @@ impl Stream {
                 return stop;
             }
             return false;
+        }
+        true
+    }
+
+    // Writes every byte within `timeout_ms` total (0 waits for good).
+    // Returns `Ok(true)` when all bytes were written, `Ok(false)` when the peer closed or reset
+    // partway through, or `Err(io::Error::TimedOut | Cancelled)` when the deadline or scope expires.
+    pub fn write_all_timeout(&self, data: &[u8], timeout_ms: u64) -> io::Error!bool {
+        deadline := deadline_after(timeout_ms);
+        mut sent: u64 = 0;
+        while sent < data.len() {
+            mut n: i64 = 0;
+            unsafe {
+                n = c_sendto(self.fd.i32(), data[sent..], MSG_NOSIGNAL.i32(), CPtr::null(), 0);
+            }
+            if n > 0 {
+                sent += n.u64();
+                continue;
+            }
+            if n == 0 {
+                if Some(stop) := scope_stop() {
+                    return stop;
+                }
+                return false;
+            }
+            errno := errno_now();
+            if errno == EINTR {
+                continue;
+            }
+            if errno == EAGAIN {
+                ready(self.fd, WRITABLE, deadline)?;
+                continue;
+            }
+            if (errno == EPIPE) || (errno == ECONNRESET) || (errno == ENOTCONN) {
+                if Some(stop) := scope_stop() {
+                    return stop;
+                }
+                return false;
+            }
+            return failure(errno);
         }
         true
     }

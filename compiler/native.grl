@@ -9929,39 +9929,59 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
                 }
             } else {
                 mut top_match := false;
+                mut in_header_expr := false;
                 if pkind.len() != 0 {
                     ti := pkind.len() - 1;
                     if (pdepth[ti] == depth) && (pbrace[ti] == stack.len()) {
                         pk_top := pkind[ti];
                         mut is_cond_brace := false;
-                        // A `{ ... }` directly after `if`/`while`/`match`/`in` or an operator (`:=`, `!`, `&&`, `==`, ...)
-                        // is a condition/scrutinee expression block (e.g. `if { false } { ... }`), never the header's body.
+                        // A `{ ... }` directly after `if`/`while`/`match`/`in`/`unsafe` or an operator
+                        // (`:=`, `!`, `&&`, `||`, `??`, `==`, `<`, ...) is a condition/scrutinee expression
+                        // block, never the header's body. Leave it `LV_OPAQUE` (never `LV_PLAIN`!).
                         if (i != 0) && (is_at(&mut c, i - 1, "if") || is_at(&mut c, i - 1, "while")
                             || is_at(&mut c, i - 1, "match") || is_at(&mut c, i - 1, "in")
+                            || is_at(&mut c, i - 1, "unsafe") || is_at(&mut c, i - 1, "return")
+                            || is_at(&mut c, i - 1, "break")
                             || (prev == 261) || (prev == 61) || (prev == 33) || (prev == 273) || (prev == 274)
-                            || (prev == 258) || (prev == 259) || (prev == 269) || (prev == 270)
+                            || (prev == 276) || (prev == 258) || (prev == 259) || (prev == 269) || (prev == 270)
                             || (prev == 60) || (prev == 62) || (prev == 43) || (prev == 45)
-                            || (prev == 42) || (prev == 47) || (prev == 37) || (prev == 40)
-                            || (prev == 91) || (prev == 44)) {
+                            || (prev == 42) || (prev == 47) || (prev == 37) || (prev == 38)
+                            || (prev == 124) || (prev == 94) || (prev == 40) || (prev == 91)
+                            || (prev == 44) || (prev == 58) || ((prev >= 262) && (prev <= 268))
+                            || (prev == 275) || (prev == 277) || (prev == 278)) {
                             is_cond_brace = true;
                         }
                         mut is_pat_brace := false;
                         if (close > i) && (close < c.toks.len()) {
                             ac := kind_at(&mut c, close);
-                            if (pk_top != LV_MATCH) && ((ac == 261) || (ac == 124) || (ac == 44) || (ac == 41)
+                            if (ac == 261) || (ac == 124) || (ac == 44) || (ac == 41)
                                 || (ac == 258) || (ac == 259) || (ac == 269) || (ac == 270)
-                                || (ac == 273) || (ac == 274) || (ac == 46) || (ac == 63)
-                                || (ac == 43) || (ac == 45) || (ac == 42) || (ac == 47) || (ac == 37)
-                                || ((ac == 1) && (is_at(&mut c, close, "in") || is_at(&mut c, close, "as")))) {
+                                || (ac == 60) || (ac == 62) || (ac == 273) || (ac == 274) || (ac == 276)
+                                || (ac == 46) || (ac == 63) || (ac == 43) || (ac == 45)
+                                || (ac == 42) || (ac == 47) || (ac == 37) || (ac == 38) || (ac == 94)
+                                || ((ac == 1) && (is_at(&mut c, close, "in") || is_at(&mut c, close, "as"))) {
                                 is_pat_brace = true;
-                            }
-                            // Struct literal immediately before header body (`if p == Pair { a: 1 } {` or `match Pair { a: 1 } {`)
-                            if (ac == 123) && (i >= 2) && (prev == 1) && (c.toks[i - 1].start < c.src.len())
-                                && (c.src[c.toks[i - 1].start] >= 65) && (c.src[c.toks[i - 1].start] <= 90) {
-                                pk2 := kind_at(&mut c, i - 2);
-                                if (pk2 == 258) || (pk2 == 259) || (pk2 == 261) || (pk2 == 61)
-                                    || is_at(&mut c, i - 2, "match") || is_at(&mut c, i - 2, "in") {
+                            } else if ac == 123 {
+                                // `... { ... } {` before the header body: struct literal / expression block.
+                                // For `match`, distinguish a struct scrutinee (`match Pair { a: 1 } {`) from a
+                                // match body followed by a standalone block (`match x { 1 => {} } {`) by
+                                // checking whether `{ ... }` contains a top-level `=>` arm arrow.
+                                if pk_top != LV_MATCH {
                                     is_pat_brace = true;
+                                } else {
+                                    mut has_arm := false;
+                                    mut md := 0;
+                                    mut mj := i + 1;
+                                    while mj + 1 < close {
+                                        mk := kind_at(&mut c, mj);
+                                        if (mk == 123) || (mk == 40) || (mk == 91) { md += 1; }
+                                        else if ((mk == 125) || (mk == 41) || (mk == 93)) && (md != 0) { md -= 1; }
+                                        else if (md == 0) && (mk == 257) { has_arm = true; break; }
+                                        mj += 1;
+                                    }
+                                    if !has_arm {
+                                        is_pat_brace = true;
+                                    }
                                 }
                             }
                         }
@@ -9977,13 +9997,19 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
                             _ := phead.pop();
                             _ := pdepth.pop();
                             _ := pbrace.pop();
-                        } else if is_cond_brace {
-                            bk = LV_PLAIN;
+                        } else {
+                            in_header_expr = true;
                         }
                     }
                 }
-                if !top_match && (bk == LV_OPAQUE) {
-                    if (prev == 59) || (prev == 123) || (prev == 125) || is_at(&mut c, i - 1, "unsafe") {
+                // `LV_PLAIN` is ONLY sound for blocks guaranteed to execute unconditionally at statement
+                // position: directly after `;` or `{` (including statement-start `unsafe { ... }`), never
+                // after `}` or inside a header/short-circuit expression. Everything else stays `LV_OPAQUE`.
+                if !top_match && !in_header_expr && (bk == LV_OPAQUE) {
+                    in_match_body := (stack.len() != 0) && (kinds[stack[stack.len() - 1] - lo] == LV_MATCH);
+                    stmt_unsafe := (i >= 2) && is_at(&mut c, i - 1, "unsafe")
+                        && ((kind_at(&mut c, i - 2) == 59) || (kind_at(&mut c, i - 2) == 123));
+                    if !in_match_body && ((prev == 59) || (prev == 123) || stmt_unsafe) {
                         bk = LV_PLAIN;
                     }
                 }
@@ -10011,9 +10037,7 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
 fn lv_colon_in_brackets(c: &C, i: u64) -> bool {
     mut j := i;
     mut d: i64 = 0;
-    mut steps := 0;
-    while (j > 0) && (steps < 256) {
-        steps += 1;
+    while j > 0 {
         j -= 1;
         kj := c.toks[j].kind;
         if (kj == 41) || (kj == 93) || (kj == 125) {
@@ -35818,6 +35842,33 @@ fn handle_declaration(c: &mut C, pass: u64) {
 // reference (it points at a record, it does not hold one), and `T?` - Option is an enum whose `None`
 // is a value, so `next: T?` is how a recursive record is spelled here.
 // `decl` refuses a record that contains itself by value (docs/design/frontend-robustness.md).
+fn needs_type(c: &mut C, target: u64, ty: u64, seen: &[u64], depth: u64) -> bool {
+    if (64 <= depth) || (ty == 0) || !is_type_id(ty) {
+        return false;
+    }
+    k := ty_kind(&mut c, ty);
+    if k == types::TY_ARRAY {
+        // Fixed arrays `[N]T` always have `N >= 1` and hold `T` inline by value.
+        return needs_type(&mut c, target, ty_arg(&mut c, ty), seen, depth + 1);
+    }
+    if k == 8 {
+        inner := ty_arg(&mut c, ty);
+        if inner == target {
+            return true;
+        }
+        if same(c.decls[inner].module, ".tuple") {
+            args := type_args(&mut c, ty);
+            for j in args.len() {
+                if needs_type(&mut c, target, args[j], seen, depth + 1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return needs_record(&mut c, target, inner, seen, depth + 1);
+    }
+    return false;
+}
 fn needs_record(c: &mut C, target: u64, decl: u64, seen: &[u64], depth: u64) -> bool {
     // A record graph deeper than this is not a person's program, and the walk is only a diagnostic.
     if 64 <= depth {
@@ -35844,15 +35895,7 @@ fn needs_record(c: &mut C, target: u64, decl: u64, seen: &[u64], depth: u64) -> 
     mut all := true;
     for i in count {
         fty := c.fields[first + i].ty;
-        mut hit := false;
-        if ty_kind(&mut c, fty) == 8 {
-            inner := ty_arg(&mut c, fty);
-            if inner == target {
-                hit = true;
-            } else {
-                hit = needs_record(&mut c, target, inner, &path, depth + 1);
-            }
-        }
+        hit := needs_type(&mut c, target, fty, &path, depth + 1);
         if hit {
             any = true;
         } else {
@@ -36349,18 +36392,10 @@ fn decl(c: &mut C, pass: u64) {
     mut field_name := []u8();
     mut any_needs := false;
     mut all_need := true;
+    none := []u64();
     for i in pending.len() {
-        mut hit := false;
         fty := pending[i].ty;
-        if ty_kind(&mut c, fty) == 8 {
-            inner := ty_arg(&mut c, fty);
-            if inner == d - 1 {
-                hit = true;
-            } else {
-                none := []u64();
-                hit = needs_record(&mut c, d - 1, inner, &none, 1);
-            }
-        }
+        hit := needs_type(&mut c, d - 1, fty, &none, 1);
         if hit {
             any_needs = true;
             if closes == 0 {
@@ -59393,7 +59428,7 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
                 push_bytes(&mut head, if c.package_root.len() == 0 { "non-std modules" } else { "root package declarations" });
                 push_bytes(&mut head, " (computed effects, format ");
                 decimal(&mut head, IFACE_VERSION);
-                push_bytes(&mut head, "; 0 = absent, 1 = may happen)\n");
+                push_bytes(&mut head, "; 0 = absent, 1 = may happen; execution = hazard bitmask, nondeterministic = reason code)\n");
             }
             push_bytes(&mut text, head);
         }

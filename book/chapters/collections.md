@@ -88,9 +88,9 @@ The lazy chain and consumer names are the `Iterator` family: `v.iter()` borrows 
 (see Iteration). The bulk operations in `vecs` include `sort`,
 `sort_by`, `sort_by_key`, `is_sorted`, `min`, `max`, `min_by_key`, `max_by_key`, `binary_search`,
 `insert_sorted`, `dedup` and, on a `[]u64`, `sum` - plus the built-in `push`, `pop`, `len`, `insert`,
-`remove`, `swap`, `reverse`, `truncate`, `clear`, `contains` and `is_empty`. `dedup` consumes the
+`remove`, `swap`, `reverse`, `truncate`, `split_off`, `clear`, `contains` and `is_empty`. `dedup` consumes the
 vector and returns a new one, so bind it back (`v = v.dedup()`) and do not use `v` afterwards;
-`sort`, `sort_by`, `sort_by_key` and `insert_sorted` borrow it mutably, and the rest borrow it. Nothing aborts where
+`sort`, `sort_by`, `sort_by_key`, `insert_sorted` and `split_off` borrow it mutably (`split_off(at)` truncates `v` to `at` and returns the moved tail as `[]T`), and the rest borrow it. Nothing aborts where
 `None` can answer: `get`, `first`, `last`, `min`, `max`, `min_by_key`, `max_by_key` and
 `binary_search` all answer `None` on an empty vector or a miss, as do the iterator consumers
 `find`, `position` and `reduce`.

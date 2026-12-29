@@ -100,9 +100,11 @@ IPv4-only and the argument has no effect: pass `false`.
 The TCP stream signatures are `socket::connect(addr: &ip::Ip, port: u64, timeout_ms: u64) -> io::Error!Stream`,
 `listener.accept(timeout_ms: u64) -> io::Error!Stream`, `listener.shutdown() -> io::Error!()`, `stream.read(buffer: &mut [u8], timeout_ms: u64) -> io::Error!u64` (accepts any `&mut [u8]` slice such as `&mut req[used..]` or a `&mut []u8` vector via auto-borrow, matching untimed `io::Read::read`),
 `stream.read_all(timeout_ms: u64) -> io::Error![]u8`, `stream.write_all(data: &[u8]) -> io::Error!bool`
-(no per-call `timeout_ms` parameter — bound slow writes with an enclosing `task_scope` deadline;
-returns `Ok(true)` when all bytes were written, `Ok(false)` when the peer closed or reset partway
-through, or `Err(io::Error::Cancelled | TimedOut)` if the enclosing scope stopped), `peer()`/`local() -> ip::Ip?`, and linear `close(self) -> io::Error!()`.
+(no per-call timeout — bound with an enclosing `task_scope` deadline) and
+`stream.write_all_timeout(data: &[u8], timeout_ms: u64) -> io::Error!bool` (per-call total write
+deadline; `timeout_ms == 0` waits indefinitely; both return `Ok(true)` when all bytes were written,
+`Ok(false)` when the peer closed or reset partway through, or `Err(io::Error::Cancelled | TimedOut)`
+when the deadline or enclosing scope stopped), `peer()`/`local() -> ip::Ip?`, and linear `close(self) -> io::Error!()`.
 On Linux, the Grail runtime ignores `SIGPIPE` at process startup, so writing to a disconnected
 peer returns `Ok(false)` (or an `io::Error` via `io::Write::write`) instead of terminating the
 process with a signal.
@@ -117,7 +119,7 @@ The UDP side is `bound_datagram(addr: &ip::Ip, port: u64, v6_only: bool) -> io::
 `Datagram::recv_packet(buffer: &mut []u8, timeout_ms: u64) -> io::Error!Packet?`: it writes the
 received bytes into `buffer` and answers `Packet { count, from: ip::Ip, port }` or `None` on
 timeout (`recv_from` answers only `count`, 0 on timeout). Passing `timeout_ms == 0` to
-`connect`, `accept`, `read`, or `read_all` waits indefinitely (non-zero is a timeout in milliseconds).
+`connect`, `accept`, `read`, `read_all`, or `write_all_timeout` waits indefinitely (non-zero is a timeout in milliseconds).
 When the time runs out, `connect`, `accept` and `read` answer `io::Error::TimedOut` (`read_all` returns
 what arrived so far); a wait stopped by an enclosing task scope answers `io::Error::Cancelled` or
 `io::Error::TimedOut` (whereas waking a blocking `accept(0)` via `listener.shutdown()` returns a
