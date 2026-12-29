@@ -2060,6 +2060,7 @@ struct C {
     lv_defers: []u64,
     // The locals an index assignment's place names, while its right side compiles (pin_place_locals).
     place_pins: []u64,
+    assign_box_loans: []u64,
     // Virtual files emitted by `$derive(...)` on block-local structs/enums, compiled at top level in pass 3.
     local_derive_files: []LocalDeriveFile,
     // Soundness analysis for erased `FnOnce` parameters: per-function consumption summary,
@@ -11472,6 +11473,7 @@ fn require_write(c: &mut C, slot: u64) {
                 );
             }
         }
+        check_drop_reborrow_conflict(&mut c, target, ty_arg(&mut c, ty));
         return;
     }
     if (k == 5) || (k == 7) || (k == 27) {
@@ -11496,6 +11498,9 @@ fn require_write(c: &mut C, slot: u64) {
         }
         if allowed == 0 {
             fail(&mut c, "write lacks checked source");
+        }
+        if (k == 7) && (target != 0) {
+            check_drop_reborrow_conflict(&mut c, target, ty_arg(&mut c, ty));
         }
     } else {
         if authority != 0 {
@@ -11526,6 +11531,7 @@ fn require_write(c: &mut C, slot: u64) {
             }
             ownership::end_loan(&mut c.check, loan);
         }
+        check_drop_reborrow_conflict(&mut c, place, ty);
     }
     return;
 }
@@ -13555,8 +13561,16 @@ fn type_key_mode(c: &mut C, out: &mut []u8, ty: u64, closure_sym: u64) {
 // implementation table, which is only scanned when such an implementation exists.
 fn drop_impl_registered(c: &mut C, ty: u64) {
     mut counted := 0;
+    if ty_kind(&mut c, ty) == 39 {
+        diag_help(&mut c, "wrap the value in a `struct` if you need custom `Drop`");
+        fail(&mut c, "a `distinct` type wraps a Copy scalar and cannot implement Drop");
+    }
     if ty_kind(&mut c, ty) == 8 {
         d := ty_arg(&mut c, ty);
+        if c.decls[d].is_distinct != 0 {
+            diag_help(&mut c, "wrap the value in a `struct` if you need custom `Drop`");
+            fail(&mut c, "a `distinct` type wraps a Copy scalar and cannot implement Drop");
+        }
         if c.decls[d].is_linear != 0 {
             diag_help(&mut c, "consume the value with a function that takes it apart, such as a `close(self)`");
             fail(&mut c, "a linear type cannot implement Drop: it is never dropped implicitly");
@@ -42545,6 +42559,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         lv_no_replay: 0,
         lv_defers: []u64(),
         place_pins: []u64(),
+        assign_box_loans: []u64(),
         local_derive_files: []LocalDeriveFile(),
         once_slot_ids: []u64(),
         once_slot_params: []u64(),
@@ -65392,6 +65407,9 @@ fn field_step(c: &mut C, base_in: Val, ty_in: u64, via_in: u64, packed_in: u64, 
                 require_mutable_binding(&mut c, base.t, 0);
             }
         }
+        if (c.raw == 0) && (c.ref_assign_target != 0) {
+            pin_box_slot(&mut c, base.t);
+        }
         via = 1;
         inner := ty_arg(&mut c, base.ty);
         mut inner_slot := 0;
@@ -66497,6 +66515,10 @@ fn infer_type(c: &mut C, formal: u64, actual: u64, map: &mut []u64) {
         }
     }
     if (k == 6) || (k == 27) || (k == 7) || (k == 13) || (k == 16) || (k == 29) || (k == 34) || (k == 38) {
+        if (ty_kind(&mut c, arg) == 9) && !mentions_unbound(&mut c, formal, &map) {
+            require_type(&mut c, actual, bind_types(&mut c, formal, &map));
+            return;
+        }
         aa := ty_arg(&mut c, actual);
         infer_type(&mut c, arg, aa, &mut map);
         return;
@@ -71723,6 +71745,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         }
         v := val(c.receiver, c.receiver_ty);
         if c.raw == 0 {
+            if (ty_kind(&mut c, v.ty) == 7) && (ty_mode(&mut c, v.ty) != 0) {
+                check_drop_reborrow_conflict(&mut c, target_of(&mut c, v.t), ty_arg(&mut c, v.ty));
+            }
             formal := c.params[template_first];
             if types != 0 {
                 infer_type(&mut c, formal, v.ty, &mut map);
@@ -72009,6 +72034,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                 if kind == 7 {
                     target := target_of(&mut c, v.t);
                     capture_authority(&mut c, target);
+                    if ty_mode(&mut c, v.ty) != 0 {
+                        check_drop_reborrow_conflict(&mut c, target, ty_arg(&mut c, v.ty));
+                    }
                 }
             }
             index := argi;
@@ -72132,7 +72160,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
                         c.cb_once_allow = old_oa;
                         c.cb_once_param = old_op;
                         c.cb_once_at = old_oat;
+                        saved_arg_pos := types::replace(&mut c.pos, astart);
                         infer_type(&mut c, formal, v.ty, &mut map);
+                        c.pos = saved_arg_pos;
                         // A named function given for a closure-typed parameter: once its signature
                         // has fixed the type arguments, it becomes the closure value the parameter
                         // is (as adopt_value does when the parameter type is known up front).
@@ -72298,6 +72328,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         c.receiver_lo = recv_lo;
         c.receiver_hi = recv_hi;
         prepared := method_receiver(&mut c, c.lazy_input, c.lazy_inty, c.lazy_xty, formal);
+        if (c.raw == 0) && (ty_kind(&mut c, prepared.ty) == 7) && (ty_mode(&mut c, prepared.ty) != 0) {
+            check_drop_reborrow_conflict(&mut c, target_of(&mut c, prepared.t), ty_arg(&mut c, prepared.ty));
+        }
         if (c.raw == 0) && (types == 0) {
             require_type(&mut c, prepared.ty, formal);
         }
@@ -72426,6 +72459,9 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
             if k == 7 {
                 target := target_of(&mut c, v.t);
                 capture_authority(&mut c, target);
+                if ty_mode(&mut c, v.ty) != 0 {
+                    check_drop_reborrow_conflict(&mut c, target, ty_arg(&mut c, v.ty));
+                }
             }
             v = coerce_view(&mut c, v, formal);
             if types != 0 {
@@ -73919,7 +73955,7 @@ fn emit_fn_thunk(c: &mut C) {
 // what the first one writes. The loan is taken on the closure's own storage and ends when the call
 // returns; bonding it to that storage keeps `close_loans` from ending it early while the arguments
 // are evaluated.
-fn call_access(c: &mut C, slot: u64) -> u64 {
+fn call_access(c: &mut C, slot: u64, write: u64, holder_out: &mut u64) -> u64 {
     if c.raw != 0 {
         return 0;
     }
@@ -73934,17 +73970,25 @@ fn call_access(c: &mut C, slot: u64) -> u64 {
         if parent == 0 {
             fail(&mut c, "closure call has no live reference authority");
         }
-        loan = relend_place(&mut c, parent, place, 1);
+        loan = relend_place(&mut c, parent, place, write);
     } else {
-        loan = lend(&mut c, place, 1);
+        loan = lend(&mut c, place, write);
     }
     if loan == 0 {
+        if write != 0 {
+            fail(
+                &mut c,
+                "calling a FnMut closure needs exclusive access to the closure: it is already borrowed or being called"
+            );
+        }
         fail(
             &mut c,
-            "calling a FnMut closure needs exclusive access to the closure: it is already borrowed or being called"
+            "calling a closure conflicts with an active mutable borrow of the closure"
         );
     }
-    bond(&mut c, place, loan);
+    h := ownership::root(&mut c.check, 0, 1);
+    bond(&mut c, h, loan);
+    holder_out.* = h;
     return loan;
 }
 // A shared read succeeds while a shared loan lives, so an exclusive loan on the closure (a live
@@ -74067,6 +74111,7 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     // exclusively for the whole call. A closure with no written capture stays `Fn`: reading it
     // through a shared reference and calling it repeatedly is still allowed.
     mut call_loan := 0;
+    mut call_holder := 0;
     once := (kind == 20) && ((ty_mode(&mut c, ty) & CLOSURE_ONCE) != 0) && (c.raw == 0);
     if once {
         // The call gives the closure its environment: only a closure held by value - a binding or
@@ -74079,13 +74124,16 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
             fail(&mut c, "an FnOnce closure's result cannot borrow what it captured: the call ends the closure");
         }
     }
-    if (kind == 20) && ((ty_mode(&mut c, ty) & CLOSURE_FNMUT) != 0) {
+    if (kind == 20) && (once || ((ty_mode(&mut c, ty) & CLOSURE_FNMUT) != 0)) {
         if !once {
             require_exclusive_call(&mut c, pointer);
         }
         call_conflict(&mut c, pointer);
         observe(&mut c, pointer);
-        call_loan = call_access(&mut c, pointer);
+        call_loan = call_access(&mut c, pointer, 1, &mut call_holder);
+    } else if kind == 20 {
+        observe(&mut c, pointer);
+        call_loan = call_access(&mut c, pointer, 0, &mut call_holder);
     } else {
         observe(&mut c, pointer);
     }
@@ -74468,6 +74516,9 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
         // What the body did not give away is dropped now, and the closure is gone.
         once_mark_invoked(&mut c, input);
         once_mark_invoked(&mut c, pointer);
+        if call_holder != 0 {
+            ownership::cleanup(&mut c.check, call_holder);
+        }
         if call_loan != 0 {
             ownership::end_loan(&mut c.check, call_loan);
         }
@@ -74478,6 +74529,9 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
         return val(slot, resulttype);
     }
     release_temporary(&mut c, input);
+    if call_holder != 0 {
+        ownership::cleanup(&mut c.check, call_holder);
+    }
     if call_loan != 0 {
         ownership::end_loan(&mut c.check, call_loan);
     }
@@ -79612,6 +79666,7 @@ fn task_scope_builtin(c: &mut C) -> Val {
         fail(&mut c, "task_scope result cannot contain borrows or Task handles");
     }
     mut call_loan := 0;
+    mut call_holder := 0;
     once := (fk == 20) && ((ty_mode(&mut c, fty) & CLOSURE_ONCE) != 0) && (c.raw == 0);
     if once {
         r := resource(&mut c, input);
@@ -79619,13 +79674,16 @@ fn task_scope_builtin(c: &mut C) -> Val {
             fail(&mut c, "an FnOnce closure is given up by its call: call it from a binding or temporary of its own, not through a reference or a field");
         }
     }
-    if (fk == 20) && ((ty_mode(&mut c, fty) & CLOSURE_FNMUT) != 0) {
+    if (fk == 20) && (once || ((ty_mode(&mut c, fty) & CLOSURE_FNMUT) != 0)) {
         if !once {
             require_exclusive_call(&mut c, pointer);
         }
         call_conflict(&mut c, pointer);
         observe(&mut c, pointer);
-        call_loan = call_access(&mut c, pointer);
+        call_loan = call_access(&mut c, pointer, 1, &mut call_holder);
+    } else if fk == 20 {
+        observe(&mut c, pointer);
+        call_loan = call_access(&mut c, pointer, 0, &mut call_holder);
     } else {
         observe(&mut c, pointer);
     }
@@ -79677,6 +79735,9 @@ fn task_scope_builtin(c: &mut C) -> Val {
     if once {
         once_mark_invoked(&mut c, input);
         once_mark_invoked(&mut c, pointer);
+        if call_holder != 0 {
+            ownership::cleanup(&mut c.check, call_holder);
+        }
         if call_loan != 0 {
             ownership::end_loan(&mut c.check, call_loan);
         }
@@ -79686,6 +79747,9 @@ fn task_scope_builtin(c: &mut C) -> Val {
         }
     } else {
         release_temporary(&mut c, input);
+        if call_holder != 0 {
+            ownership::cleanup(&mut c.check, call_holder);
+        }
         if call_loan != 0 {
             ownership::end_loan(&mut c.check, call_loan);
         }
@@ -90339,7 +90403,7 @@ fn pat_make_ref_slot(c: &mut C, owner_slot: u64, parent_place: u64, field_idx: u
     }
     refty := reference_type(&mut c, ty, refmode);
     root := if parent_place != 0 { parent_place } else { place_of(&mut c, owner_slot) };
-    target := if field_idx != 0 { member_place(&mut c, root, field_idx, ty) } else { root };
+    target := if field_idx != 0 { member_place(&mut c, root, field_idx - 1, ty) } else { root };
     authority := authority_of(&mut c, owner_slot);
     c.resources.push(Resource {
         slot: addr_slot,
@@ -90446,7 +90510,7 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
             fty := field_type(&mut c, ty, i);
             fv := field_load(&mut c, slot, ty, i, 0);
             fa := field_reference(&mut c, slot, ty, i);
-            fplace := member_place(&mut c, cur_place, i + 1, fty);
+            fplace := member_place(&mut c, cur_place, i, fty);
             pat_bind_ref(&mut c, a, p.kids[i], fv, fa, fty, refmode, owner_slot, fplace, out);
         }
         return;
@@ -90463,7 +90527,7 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
             fty := field_type(&mut c, ty, fk);
             fv := field_load(&mut c, slot, ty, fk, 0);
             fa := field_reference(&mut c, slot, ty, fk);
-            fplace := member_place(&mut c, cur_place, fk + 1, fty);
+            fplace := member_place(&mut c, cur_place, fk, fty);
             pat_bind_ref(&mut c, a, p.kids[i], fv, fa, fty, refmode, owner_slot, fplace, out);
         }
         c.pat_in_packed = old_packed;
@@ -90571,7 +90635,7 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
                 eaddr = rec_load(&mut c, cell, 0, 0);
             }
             if p.kids.len() == 1 {
-                eplace := member_place(&mut c, cur_place, 1, p.resolved_sub_ty);
+                eplace := member_place(&mut c, cur_place, 0, p.resolved_sub_ty);
                 pat_bind_ref(&mut c, a, p.kids[0], eaddr, eaddr, p.resolved_sub_ty, refmode, owner_slot, eplace, out);
             }
             return;
@@ -90589,13 +90653,13 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
         pv := payload_load(&mut c, slot, ty, pty);
         at_w := payload_ref_word(&mut c, slot, ty, pty);
         pa := payload_reference(&mut c, at_w, ty, pty);
-        pplace := member_place(&mut c, cur_place, 1, pty);
+        pplace := member_place(&mut c, cur_place, 0, pty);
         if vkind == 1 {
             for i in p.kids.len() {
                 fty := field_type(&mut c, pty, i);
                 fv := field_load(&mut c, pv, pty, i, 0);
                 fa := field_reference(&mut c, pv, pty, i);
-                fplace := member_place(&mut c, pplace, i + 1, fty);
+                fplace := member_place(&mut c, pplace, i, fty);
                 pat_bind_ref(&mut c, a, p.kids[i], fv, fa, fty, refmode, owner_slot, fplace, out);
             }
         } else if vkind == 2 {
@@ -90604,7 +90668,7 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
                 fty := field_type(&mut c, pty, fk);
                 fv := field_load(&mut c, pv, pty, fk, 0);
                 fa := field_reference(&mut c, pv, pty, fk);
-                fplace := member_place(&mut c, pplace, fk + 1, fty);
+                fplace := member_place(&mut c, pplace, fk, fty);
                 pat_bind_ref(&mut c, a, p.kids[i], fv, fa, fty, refmode, owner_slot, fplace, out);
             }
         } else {
@@ -102011,6 +102075,21 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                             r := propagate(&mut c, val(t, ty), 0);
                             t = r.t;
                             ty = r.ty;
+                        } else if (k == 33) && (c.raw == 0) {
+                            mut inner_ty := ty;
+                            if ty_kind(&mut c, inner_ty) == 7 {
+                                inner_ty = ty_arg(&mut c, inner_ty);
+                            }
+                            if is_option_storage(&mut c, inner_ty) || is_result_union(&mut c, inner_ty) {
+                                diag_help(&mut c, "use `.expect(\"reason\")` to insist on a value, or `match` / `??`");
+                                fail(&mut c, "postfix `!` was removed: use `.expect(\"reason\")`");
+                            }
+                            if p == 0 {
+                                break;
+                            }
+                            if p < min {
+                                break;
+                            }
                         } else {
                             if p == 0 {
                                 break;
@@ -102095,33 +102174,47 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                         scoped = true;
                                     }
                                 }
+                                // The right operand executes only when the left does not short-circuit:
+                                // snapshot ownership before RHS, drop RHS temporaries inside the taken
+                                // path, and merge with the skipped path so conditional moves of `$linear`,
+                                // `Result`, or `FnOnce` values are marked maybe-moved (status 3).
+                                short_snap := ownership::snapshot(&c.check);
+                                rhs_owners := c.resources.len();
+                                saved_term := c.terminated;
+                                c.terminated = 0;
                                 right := expr(&mut c, p + 1);
                                 if scoped {
                                     pv_ir_close(&mut c);
                                 }
                                 rt := right.ty;
-                                if c.raw == 0 {
-                                    if !is_bool(&mut c, rt) {
-                                        fail(
-                                            &mut c,
-                                            "&& and || need bool operands"
-                                        );
+                                if c.terminated == 0 {
+                                    if c.raw == 0 {
+                                        if !is_bool(&mut c, rt) {
+                                            fail(
+                                                &mut c,
+                                                "&& and || need bool operands"
+                                            );
+                                        }
                                     }
+                                    cleanup(&mut c, rhs_owners);
                                 }
+                                pop_resources(&mut c, rhs_owners);
                                 if branchy {
-                                    c.mir_cov += 1;
-                                    get(&mut c, right.t, "%rax");
-                                    o(&mut c, "testq %rax,%rax\n");
-                                    short_jump(&mut c, k, short);
-                                    c.mir_cov -= 1;
-                                    if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, right.t, k != 273, short, 0); }
-                                    // Both operands ran: true for `&&`, false for `||`; cut short, the
-                                    // other.
-                                    bool_store(&mut c, result, k == 273);
-                                    jump(&mut c, "jmp", done);
+                                    if c.terminated == 0 {
+                                        c.mir_cov += 1;
+                                        get(&mut c, right.t, "%rax");
+                                        o(&mut c, "testq %rax,%rax\n");
+                                        short_jump(&mut c, k, short);
+                                        c.mir_cov -= 1;
+                                        if c.quiet == 0 { mir_bridge::emit_branch_if(&mut c.mb, right.t, k != 273, short, 0); }
+                                        // Both operands ran: true for `&&`, false for `||`; cut short, the
+                                        // other.
+                                        bool_store(&mut c, result, k == 273);
+                                        jump(&mut c, "jmp", done);
+                                    }
                                     mark(&mut c, short);
                                     bool_store(&mut c, result, k == 274);
-                                } else {
+                                } else if c.terminated == 0 {
                                     c.mir_cov += 1;
                                     get(&mut c, zero, "%rcx");
                                     get(&mut c, right.t, "%rax");
@@ -102135,6 +102228,14 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
                                     if c.quiet == 0 { mir_bridge::emit_icmp(&mut c.mb, result, mir::CC_NE, c.mb.mod_mir.types.t_u64, right.t, zero, 0); }
                                 }
                                 mark(&mut c, done);
+                                if c.terminated == 0 {
+                                    ownership::merge(&mut c.check, &short_snap);
+                                    close_loans(&mut c);
+                                } else {
+                                    ownership::restore(&mut c.check, &short_snap);
+                                    close_loans(&mut c);
+                                    c.terminated = saved_term;
+                                }
                                 t = result;
                                 ty = bool_type(&mut c);
                                 continue;
@@ -103866,6 +103967,47 @@ fn loop_block_checked(c: &mut C, body_entry: &ownership::State) {
 }
 // Last-use ending may retire the lhs reference while parsing the rhs. Retain its
 // concrete capability until the store; the pin has no runtime-owned descriptor.
+fn pin_box_slot(c: &mut C, slot: u64) {
+    if c.raw != 0 {
+        return;
+    }
+    bp := place_of(&mut c, slot);
+    if bp == 0 {
+        return;
+    }
+    ba := authority_of(&mut c, slot);
+    mut bloan := 0;
+    if ba != 0 {
+        bparent := authority_loan(&mut c, ba, bp);
+        if bparent != 0 {
+            bloan = relend_place(&mut c, bparent, bp, 0);
+        }
+    } else {
+        bloan = lend(&mut c, bp, 0);
+    }
+    if bloan == 0 {
+        borrow_context(&mut c, bp, "modify");
+        fail(&mut c, "assignment target conflicts with live borrow");
+    }
+    bh := ownership::root(&mut c.check, 0, 1);
+    bond(&mut c, bh, bloan);
+    c.assign_box_loans.push(bloan);
+    c.assign_box_loans.push(bh);
+    return;
+}
+fn end_assign_box_loans(c: &mut C, mark: u64) {
+    while c.assign_box_loans.len() > mark {
+        bh := c.assign_box_loans.pop().expect("assign_box_loans holder");
+        bloan := c.assign_box_loans.pop().expect("assign_box_loans loan");
+        if bh != 0 {
+            ownership::cleanup(&mut c.check, bh);
+        }
+        if bloan != 0 {
+            ownership::end_loan(&mut c.check, bloan);
+        }
+    }
+    return;
+}
 fn pin_assignment(c: &mut C, target: u64) {
     if c.raw != 0 {
         return;
@@ -105280,10 +105422,11 @@ fn chained_field_assignment(c: &mut C) {
         }
         k = k + 2;
     }
+    box_loan_mark := c.assign_box_loans.len();
     a := assign_field_path(&mut c, base.t, base.ty);
     target := a.t;
     fieldty := ty_arg(&mut c, a.ty);
-    assignment_tail(&mut c, 0, base.t, base.ty, target, []u64[1, fieldty, c.ref_assign_d, c.ref_assign_k, c.ref_assign_base, c.ref_assign_rty], fname, record_ty, preparse, rhs.t, rhs.ty, rhs_start, rhs_end, chain_start);
+    assignment_tail(&mut c, 0, base.t, base.ty, target, []u64[1, fieldty, c.ref_assign_d, c.ref_assign_k, c.ref_assign_base, c.ref_assign_rty, box_loan_mark], fname, record_ty, preparse, rhs.t, rhs.ty, rhs_start, rhs_end, chain_start);
     return;
 }
 // Writing or mutably borrowing a string's bytes. A string literal is a `string` (read-only,
@@ -105754,6 +105897,8 @@ fn joint_field_update(c: &mut C) {
     } else if c.locals[l - 1].mutable == 0 {
         fail(&mut c, "joint field update requires `mut`");
     }
+    jbox_mark := c.assign_box_loans.len();
+    old_rat := types::replace(&mut c.ref_assign_target, 1);
     while (kind(&mut c) == 46) && (kind_at(&mut c, c.pos + 1) == 1) {
         advance(&mut c);
         step_at := c.pos;
@@ -105765,6 +105910,7 @@ fn joint_field_update(c: &mut C) {
         cur_ty = a.ty;
         through_ref = true;
     }
+    c.ref_assign_target = old_rat;
     expect(&mut c, ".");
     expect(&mut c, "{");
     base_slot := cur_slot;
@@ -105827,6 +105973,7 @@ fn joint_field_update(c: &mut C) {
         }
     }
     expect(&mut c, ";");
+    end_assign_box_loans(&mut c, jbox_mark);
     if upd_k.len() == 0 {
         fail_at(&mut c, stmt_start, "joint field update must assign at least one field");
     }
@@ -108208,11 +108355,12 @@ fn assign_stmt(c: &mut C) {
             // exclusive reference to that field, which only an `FnMut` closure may take.
             if (kind(&mut c) == 46) && (next_kind(&mut c) != 40) {
                 head := capture_place(&mut c, key, 1);
+                box_loan_mark := c.assign_box_loans.len();
                 a := assign_field_path(&mut c, head.t, head.ty);
                 target := a.t;
                 fieldty := ty_arg(&mut c, a.ty);
                 none := []u8();
-                assignment_tail(&mut c, 0, head.t, head.ty, target, []u64[1, fieldty, c.ref_assign_d, c.ref_assign_k, c.ref_assign_base, c.ref_assign_rty], none, 0, 0, 0, 0, 0, 0, assign_start);
+                assignment_tail(&mut c, 0, head.t, head.ty, target, []u64[1, fieldty, c.ref_assign_d, c.ref_assign_k, c.ref_assign_base, c.ref_assign_rty, box_loan_mark], none, 0, 0, 0, 0, 0, 0, assign_start);
                 return;
             }
             capture_assignment(&mut c, key);
@@ -108267,6 +108415,7 @@ fn assign_stmt(c: &mut C) {
     if (kind(&mut c) == 46) && (kind_at(&mut c, here_at + 1) == 1) {
         fname = tok_text(&mut c, here_at + 1);
     }
+    box_loan_mark := c.assign_box_loans.len();
     if kind(&mut c) == 46 {
         a := assign_field_path(&mut c, id, ty);
         target = a.t;
@@ -108288,7 +108437,7 @@ fn assign_stmt(c: &mut C) {
         record_ty = shape;
     }
     op_at := c.pos;
-    assignment_tail(&mut c, l, id, ty, target, []u64[through, fieldty, assigned_d, assigned_k, assigned_base, assigned_rty], field_name, record_ty, 0, 0, 0, 0, 0, assign_start);
+    assignment_tail(&mut c, l, id, ty, target, []u64[through, fieldty, assigned_d, assigned_k, assigned_base, assigned_rty, box_loan_mark], field_name, record_ty, 0, 0, 0, 0, 0, assign_start);
     // `x = e` writes the binding; `x.f = e` writes a field of what `x` owns, which is not a fact
     // about `x`'s own value.
     if through != 0 {
@@ -109701,10 +109850,15 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
         expected := ty_arg(&mut c, rty);
         mut v := val(0, 0);
         vstart := c.pos + 1;
+        deref_box_mark := c.assign_box_loans.len();
         if op == 61 {
             advance(&mut c);
+            if is_box_deref {
+                pin_box_slot(&mut c, rt);
+            }
             v = expr_expected(&mut c, 0, expected);
             c.place_pins = lhs_pins.clone();
+            end_assign_box_loans(&mut c, deref_box_mark);
         } else {
             if compound_assign_kind(op) {
                 advance(&mut c);
@@ -109719,7 +109873,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                         require_write(&mut c, rt);
                     }
                     wrt := wr.t;
-                    string_append_assign(&mut c, 0, wrt, 1, expected);
+                    string_append_assign(&mut c, 0, wrt, 1, expected, deref_box_mark);
                     c.place_pins = lhs_pins.clone();
                     expect(&mut c, ";");
                     release_temporary(&mut c, wrt);
@@ -109771,12 +109925,16 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                         cur_slot := ref_load(&mut c, rt, expected);
                         current = val(cur_slot, expected);
                     }
+                    if is_box_deref {
+                        pin_box_slot(&mut c, rt);
+                    }
                     rstart := c.pos;
                     mut rhs := expr_expected(&mut c, 0, if (cop == 271) || (cop == 272) { NO_TYPE } else { current.ty });
                     if (cop != 271) && (cop != 272) {
                         rhs = adopt_value(&mut c, rhs, rstart, c.pos, current.ty);
                     }
                     c.place_pins = lhs_pins.clone();
+                    end_assign_box_loans(&mut c, deref_box_mark);
                     v = compound_value(&mut c, cop, current.t, rhs, current.ty, ref_op_pos);
                 }
             } else {
@@ -109893,7 +110051,7 @@ fn same_place_tokens(c: &mut C, start_a: u64, op: u64, start_b: u64, end_b: u64)
 }
 // `s += t` on an owned `string`: `s.append(t)`, text onto text in one reservation and copy. The right
 // side is text (`&str` or `string`); bytes go onto a `u8[]` with `append`.
-fn string_append_assign(c: &mut C, id: u64, target: u64, through: u64, expected: u64) {
+fn string_append_assign(c: &mut C, id: u64, target: u64, through: u64, expected: u64, box_loan_mark: u64) {
     mut dst := id;
     if through != 0 {
         dst = ref_load(&mut c, target, expected);
@@ -109910,6 +110068,7 @@ fn string_append_assign(c: &mut C, id: u64, target: u64, through: u64, expected:
         diag_help(&mut c, "append bytes to a `[]u8` (`buf.append(bytes)`), or check them first: `strings::validate(bytes)?`");
         fail(&mut c, "`s += t` appends text: `t` must be a `&str` or a `string`");
     }
+    end_assign_box_loans(&mut c, box_loan_mark);
     // A field target is reached through the exclusive reference the assignment took to it, which
     // already excludes other loans; a binding is checked here as `s.append(t)` would be.
     if through == 0 {
@@ -110007,6 +110166,10 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
         assigned_base = through_fieldty[4];
         assigned_rty = through_fieldty[5];
     }
+    mut box_loan_mark := c.assign_box_loans.len();
+    if through_fieldty.len() > 6 {
+        box_loan_mark = through_fieldty[6];
+    }
     if through != 0 {
         pin_assignment(&mut c, target);
     }
@@ -110025,7 +110188,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
     }
     if operator != 61 {
         if (c.raw == 0) && (preparsed == 0) && (compound_operator(operator) == 43) && (ty_kind(&mut c, expected) == 4) {
-            string_append_assign(&mut c, id, target, through, expected);
+            string_append_assign(&mut c, id, target, through, expected, box_loan_mark);
             expect(&mut c, ";");
             return;
         }
@@ -110104,6 +110267,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
             }
         }
     }
+    end_assign_box_loans(&mut c, box_loan_mark);
     if reservation != 0 {
         release(&mut c, reservation - 1);
     }
@@ -119994,6 +120158,7 @@ pub fn run_compiler() -> u64 {
         lv_no_replay: 0,
         lv_defers: []u64(),
         place_pins: []u64(),
+        assign_box_loans: []u64(),
         local_derive_files: []LocalDeriveFile(),
         once_slot_ids: []u64(),
         once_slot_params: []u64(),

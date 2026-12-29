@@ -2283,6 +2283,26 @@ pub fn emit_module(m: &mir::MirModule, cpu: &[u8]) -> EmitResult {
     body_copy := copy_s(ctx.body);
     push_s(&mut ctx.out, body_copy);
 
+    // LLVM -O2 may turn copy/fill loops into calls to memset/memcpy/memmove; freestanding Grail
+    // binaries have no libc, so emit weak no-builtins definitions (matching compiler/llvm.grl).
+    push_s(&mut ctx.out, "\ndefine weak ptr @\"memset\"(ptr %d, i32 %c, i64 %n) nounwind \"no-builtins\" {\n");
+    push_s(&mut ctx.out, "entry:\n  %b = trunc i32 %c to i8\n  br label %loop\n");
+    push_s(&mut ctx.out, "loop:\n  %i = phi i64 [ 0, %entry ], [ %ni, %body ]\n  %cond = icmp ult i64 %i, %n\n  br i1 %cond, label %body, label %exit\n");
+    push_s(&mut ctx.out, "body:\n  %p = getelementptr i8, ptr %d, i64 %i\n  store i8 %b, ptr %p, align 1\n  %ni = add i64 %i, 1\n  br label %loop\n");
+    push_s(&mut ctx.out, "exit:\n  ret ptr %d\n}\n");
+    push_s(&mut ctx.out, "define weak ptr @\"memcpy\"(ptr noalias %d, ptr noalias %s, i64 %n) nounwind \"no-builtins\" {\n");
+    push_s(&mut ctx.out, "entry:\n  br label %loop\n");
+    push_s(&mut ctx.out, "loop:\n  %i = phi i64 [ 0, %entry ], [ %ni, %body ]\n  %cond = icmp ult i64 %i, %n\n  br i1 %cond, label %body, label %exit\n");
+    push_s(&mut ctx.out, "body:\n  %sp = getelementptr i8, ptr %s, i64 %i\n  %v = load i8, ptr %sp, align 1\n  %dp = getelementptr i8, ptr %d, i64 %i\n  store i8 %v, ptr %dp, align 1\n  %ni = add i64 %i, 1\n  br label %loop\n");
+    push_s(&mut ctx.out, "exit:\n  ret ptr %d\n}\n");
+    push_s(&mut ctx.out, "define weak ptr @\"memmove\"(ptr %d, ptr %s, i64 %n) nounwind \"no-builtins\" {\n");
+    push_s(&mut ctx.out, "entry:\n  %di = ptrtoint ptr %d to i64\n  %si = ptrtoint ptr %s to i64\n  %back = icmp ugt i64 %di, %si\n  br i1 %back, label %bwd, label %fwd\n");
+    push_s(&mut ctx.out, "fwd:\n  %fi = phi i64 [ 0, %entry ], [ %fni, %fbody ]\n  %fc = icmp ult i64 %fi, %n\n  br i1 %fc, label %fbody, label %exit\n");
+    push_s(&mut ctx.out, "fbody:\n  %fsp = getelementptr i8, ptr %s, i64 %fi\n  %fv = load i8, ptr %fsp, align 1\n  %fdp = getelementptr i8, ptr %d, i64 %fi\n  store i8 %fv, ptr %fdp, align 1\n  %fni = add i64 %fi, 1\n  br label %fwd\n");
+    push_s(&mut ctx.out, "bwd:\n  %bi = phi i64 [ %n, %entry ], [ %bni, %bbody ]\n  %bc = icmp ne i64 %bi, 0\n  br i1 %bc, label %bbody, label %exit\n");
+    push_s(&mut ctx.out, "bbody:\n  %bni = sub i64 %bi, 1\n  %bsp = getelementptr i8, ptr %s, i64 %bni\n  %bv = load i8, ptr %bsp, align 1\n  %bdp = getelementptr i8, ptr %d, i64 %bni\n  store i8 %bv, ptr %bdp, align 1\n  br label %bwd\n");
+    push_s(&mut ctx.out, "exit:\n  ret ptr %d\n}\n");
+
     // Emit attribute groups (#0 default, #1 cold noreturn trap, #2.. per-function)
     push_s(&mut ctx.out, "\nattributes #0 = { nounwind uwtable");
     if cpu.len() > 0 {

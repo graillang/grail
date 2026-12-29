@@ -119,7 +119,7 @@ function compile(id, backend, source, { strict = true, error, dumpOnly = false }
     remainder = asm.slice(0, -direct.length);
   } else {
     assert(read(out + ".ll") === direct, `${out}: direct LLVM output differs`);
-    assert.deepEqual(matches(direct, /^define .*?@([^ (]+)\(/gm), bodies, out);
+    assert.deepEqual(matches(direct, /^define (?!weak ptr @"(?:memset|memcpy|memmove)"\().*?@([^ (]+)\(/gm), bodies, out);
   }
   return { mir, bodies, direct, skips, native: labels(remainder) };
 }
