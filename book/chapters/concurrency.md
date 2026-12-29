@@ -334,9 +334,25 @@ the pending `accept(0)` immediately with `io::Error::Cancelled` while leaving th
 task or thread only holds `&socket::Listener`, `srv.shutdown() -> io::Error!()` stops accepting
 new connections and wakes any pending `accept` call with an `io::Error` (handle its must-handle
 result, e.g. `srv.shutdown().ignore()`, and break out of the accept loop on `Err` when the stop
-flag is set) without releasing the descriptor (call `srv.close().ignore()` once the acceptor exits).
-Alternatively, poll `listener.accept(50)` with a short timeout or accept inside a nested
-`task_scope` (`accepting.cancel()`):
+flag is set) without releasing the descriptor (call `srv.close().ignore()` once the acceptor exits):
+
+```grail
+fn serve_direct(srv: socket::Listener) {
+    task_scope([&srv] |handlers| {
+        while Ok(stream) := srv.accept(0) {
+            handlers.spawn([move stream, &srv] || handle(stream, &srv));
+        }
+    });
+    // All spawned handlers have finished; now release the listener descriptor.
+    srv.close().ignore();
+}
+```
+
+When a handler (or another thread holding `&srv`) decides to stop accepting, it calls
+`srv.shutdown().ignore()`; the blocked `srv.accept(0)` returns `Err(...)`, the loop exits, and the
+`task_scope` waits for all in-flight handlers before `srv.close().ignore()` runs. Alternatively,
+when shutdown arrives on a channel rather than from `&srv`, poll `listener.accept(50)` with a short
+timeout or accept inside a nested `task_scope` (`accepting.cancel()`):
 
 ```grail
 fn serve(srv: socket::Listener, stop: &chan::Channel<bool>) {

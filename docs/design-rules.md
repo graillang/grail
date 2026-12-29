@@ -67,10 +67,12 @@ rules settle it; every rule is pinned by automated tests in `tools/`.
    whole-program compilation so every command agrees.
    *Tests:* `tools/interface-test.mjs`, `tools/split-test.mjs`, `tools/cache-test.mjs`, `tools/test-mir-parity.mjs`, `tools/test-cache-discovery.mjs`, `tools/test-composition.mjs` (`t17`).
 
-10. **Native and LLVM backends, interpreter, and source vs `.iface` agree bit-for-bit.**
-    Valid programs produce identical stdout and exit codes across `grail check`, native dev (cold
-    and warm), LLVM `--release`, checked interpreter (`--check`), and `.iface` replay; invalid
-    programs are refused with diagnostic codes.
+10. **Native and LLVM backends, checked interpreter subset, and source vs `.iface` agree.**
+    `grail check`, source builds, and `.iface` replay agree on whether a program is valid and on
+    diagnostic codes for invalid programs; valid executables produce identical stdout and exit
+    codes across native dev (cold and warm) and LLVM `--release`, and programs within the pure
+    Grail subset agree identically under the checking interpreter (`grail run --check`, whereas
+    host filesystem I/O and `extern "C"` calls intentionally exit 98 outside that subset).
     *Tests:* `tools/fuzz-differential.mjs`, `tools/test-mir-parity.mjs`, `tools/semantic-consistency-test.mjs`, `tools/test-composition.mjs` (`t16`, required bodies in the MIR dump; `t18`, paired source and interface refusals), `tools/test-fuzz-differential.mjs`.
 
 11. **Refinements and facts are checked by a deterministic, bounded prover and an independent validator.**

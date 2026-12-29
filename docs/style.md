@@ -441,12 +441,12 @@ boxed.push(Box::new(Square { side: 4 })); // the one allocation, visible
   keeps `p`'s provenance. `p.*`, `p.read()` and `p.write(v)` need natural alignment; say
   `read_unaligned`/`write_unaligned`, `read_volatile`/`write_volatile` (or `mem::device<T>(addr)` for
   a register) and `alloc_uninit(T, n)` where you mean them.
-- **Live.** Run pure Grail `unsafe` pointer/slice logic under the checking interpreter:
-  `grail run --check` and `grail test --check` report use after free, double free, out-of-bounds,
-  and aliasing violations with the sites involved. Note the checking interpreter's supported subset:
-  host filesystem I/O and foreign `extern "C"` calls are outside the checked subset (exiting 98);
-  isolate pure `unsafe` logic for `--check` and verify FFI / host-I/O code with native builds and
-  tests (`grail build` / `grail test`).
+- **Live.** Verify FFI and host-I/O programs with native builds and tests (`grail build` /
+  `grail test`). For pure Grail `unsafe` pointer/slice algorithms that do not perform host
+  filesystem I/O or `extern "C"` calls, the checking interpreter (`grail run --check` /
+  `grail test --check`) optionally checks use after free, double free, out-of-bounds, and aliasing
+  violations in memory (host filesystem I/O and foreign calls are deliberately outside its
+  in-memory subset and exit 98).
 - **Live.** For small C surfaces (a handful of functions and structs), write typed `extern "C"`
   declarations directly (see `docs/ffi.md`); for larger system or vendor headers, generate bindings
   with `grail bindgen` and check them against the target C compiler.

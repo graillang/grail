@@ -74575,38 +74575,56 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
                     reborrow = 0;
                 }
             }
+            expected := signature[index];
+            if (c.raw == 0) && closure_at(&mut c, c.pos) {
+                closure_hint(&mut c, expected, &[]u64());
+            }
+            if (c.raw == 0) && lent_parameter(&mut c, expected) {
+                c.lent_arg_at = astart + 1;
+            }
             // A callback handed on to a callable parameter of a function value stays lent.
             old_cb_arg := c.cb_arg_at;
             old_cb_call := types::replace(&mut c.cb_call_arg, c.pos + 1);
-            sk := ty_kind(&mut c, signature[index]);
-            if (sk == 20) && ((ty_mode(&mut c, signature[index]) & CLOSURE_BOXED) == 0) {
+            sk := ty_kind(&mut c, expected);
+            if (sk == 20) && ((ty_mode(&mut c, expected) & CLOSURE_BOXED) == 0) {
                 c.cb_arg_at = c.pos + 1;
             } else {
                 c.cb_arg_at = 0;
             }
-            if reborrow != 0 {
+            shared_slice := shared_slice_argument(&mut c);
+            if shared_slice != 0 {
+                want_shared := (c.raw == 0) && ((sk == 5) || (sk == 27)) && (ty_mode(&mut c, expected) == 0);
+                value = reslice_argument(&mut c, shared_slice, want_shared);
+            } else if reborrow != 0 {
                 value = place(&mut c, reborrow - 1, 0);
+            } else if (c.raw == 0) && string_literal_for_ref(&mut c, expected) {
+                value = static_literal_string_ref(&mut c);
+            } else if (c.raw == 0) && string_literal_for_view(&mut c, expected) {
+                value = static_literal_view(&mut c, expected);
             } else {
-                value = expr(&mut c, 0);
+                want := if (c.raw == 0) && !closure_at(&mut c, c.pos) { expected } else { NO_TYPE };
+                value = expr_expected(&mut c, 0, want);
             }
+            c.lent_arg_at = 0;
             c.cb_arg_at = old_cb_arg;
             c.cb_call_arg = old_cb_call;
             aend := c.pos;
             ind_spans.push(astart);
             ind_spans.push(aend);
-            expected := signature[index];
             if c.raw == 0 {
+                if (value.ty == 0) || (((c.lit_negative != 0) || is_ascii_char_lit(&mut c, value.ty, astart, aend)) && (c.lit_start == astart) && (c.lit_end == aend)) {
+                    if literal_target(&mut c, expected) {
+                        if adopt_literal(&mut c, astart, aend, expected) {
+                            value = val(value.t, expected);
+                        }
+                    } else if (expected == 0) && is_ascii_char_lit(&mut c, value.ty, astart, aend) {
+                        value = val(value.t, 0);
+                    }
+                }
                 value = adopt_value(&mut c, value, astart, aend, expected);
             }
             mut slot := value.t;
             mut actual := value.ty;
-            if (actual == 0
-                    || ((c.lit_negative != 0) && c.lit_start == astart && c.lit_end == aend))
-                && literal_target(&mut c, expected) {
-                if adopt_literal(&mut c, astart, aend, expected) {
-                    actual = expected;
-                }
-            }
             require_type(&mut c, actual, expected);
             kind := ty_kind(&mut c, actual);
             if (kind == 5) || (kind == 7) || (kind == 27) {
