@@ -184,9 +184,9 @@ numbers.
   to change it; that is one word, the address of the elements, and the fastest way in. Where a
   slice is expected, `&a` is one: `&[T]`, `&mut [T]` (for `&mut a`), or `&[u8]` for a `[N]u8`, and
   `a[lo..hi]` is a sub-slice. Every slice method works on an array, and `a.copy_from(&v)` copies a
-  vector or slice of exactly `N` elements in (the length is checked as it runs). Until views are
-  pairs in the frame, making a slice from an array allocates its `{pointer, length}` record, so a
-  hot path takes `&[N]T`.
+  vector or slice of exactly `N` elements in (the length is checked as it runs). A slice made from an array (`&a`, `&mut a`, `a[lo..hi]`) is stored in the stack frame as a
+  `{pointer, length}` pair with no heap allocation (safe in `$no_alloc` code), while `&[N]T`
+  remains a single pointer word when the length is fixed at compile time.
 - **Where arrays live.** In locals, as fields of structs, tuples and generic records (inline, as a
   plain record's fields are), as `T?` options and `enum` / `E!T` variant payloads, and as the
   elements of a vector: `[][4]f32` stores its elements back to back, a C `float[n][4]`, with
@@ -197,8 +197,9 @@ numbers.
   work in place, `&d.name` is a `&[u8]`, `d.ids = [1, 2, 3, 4]` assigns it whole, and reading the
   whole field (`ids := d.ids`) copies it, as reading an embedded C struct does.
 - **By value.** A function can take and return arrays: `fn add(a: [3]f32, b: [3]f32) -> [3]f32`.
-  An argument copies if its elements are `Copy`; otherwise the array moves. Until results travel in registers, a returned array comes back through one short-lived
-  heap block, so a hot inner function fills a `&mut [N]T` instead. `extern "C"` functions take
+  An argument copies if its elements are `Copy`; otherwise the array moves. A returned array is written into caller-provided frame storage with no heap allocation (safe in
+  `$no_alloc` code), though filling a `&mut [N]T` parameter avoids copying large arrays on hot
+  inner paths. `extern "C"` functions take
   and return arrays only as pointers, as C does.
 - **Owned elements.** `[3]string`, `[4][]u64`, `[2](T?)` (the parentheses are needed: `[2]T?` is an
   optional array) and arrays of records that own data hold one owner per element. Such an array

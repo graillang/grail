@@ -9306,6 +9306,252 @@ fn text_mentions(src: &[u8], st: u64, en: u64, name: &[u8], braced: bool) -> boo
     }
     return false;
 }
+// Whether an f-string body slice `src[body_start..body_end]` mentions `name` inside any real
+// `{ ... }` interpolation hole (ignoring literal text outside holes, `\u{...}` escapes, `{{`/`}}`
+// literal braces, format specs after top-level `:`, plain string/char literals inside holes, and
+// field/path members, while recursing into nested `f"..."` strings inside holes).
+fn fstring_mentions(src: &[u8], body_start: u64, body_end: u64, name: &[u8], depth: u64) -> bool {
+    n := name.len();
+    if (n == 0) || (body_end <= body_start) {
+        return false;
+    }
+    if 16 <= depth {
+        return text_mentions(src, body_start - 1, body_end + 1, name, false);
+    }
+    mut i := body_start;
+    while i < body_end {
+        b := src[i];
+        if b == 92 {
+            if (i + 2 < body_end) && (src[i + 1] == 117) && (src[i + 2] == 123) {
+                i += 3;
+                while (i < body_end) && (src[i] != 125) {
+                    i += 1;
+                }
+                if i < body_end {
+                    i += 1;
+                }
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+        if ((b == 123) || (b == 125)) && (i + 1 < body_end) && (src[i + 1] == b) {
+            i += 2;
+            continue;
+        }
+        if b != 123 {
+            i += 1;
+            continue;
+        }
+        mut bad := 0;
+        stop := lexer::fstring_hole_end(src, i, &mut bad);
+        if (bad != 0) || (stop <= i + 1) || (stop > body_end + 1) {
+            // Malformed/unclosed hole: stay conservative (fail closed) on the remainder.
+            return text_mentions(src, i, body_end + 1, name, false);
+        }
+        colon := fstring_spec_colon(src, i + 1, stop - 1);
+        code_end := if colon != 0 { colon } else { stop - 1 };
+        mut p := i + 1;
+        while p < code_end {
+            ch := src[p];
+            if ch == 34 {
+                // Plain string literal inside a hole: skip without matching literal words.
+                p += 1;
+                while p < code_end {
+                    if src[p] == 92 {
+                        p += 2;
+                        continue;
+                    }
+                    if src[p] == 34 {
+                        p += 1;
+                        break;
+                    }
+                    p += 1;
+                }
+                continue;
+            }
+            if ch == 39 {
+                // Character literal inside a hole.
+                mut j := p + 1;
+                if (j < code_end) && (src[j] == 92) {
+                    j += 2;
+                    while (j < code_end) && (src[j] != 39) && (src[j] != 10) && (j < p + 12) {
+                        j += 1;
+                    }
+                } else if j < code_end {
+                    j += 1;
+                    while (j < code_end) && ((src[j] & 192) == 128) {
+                        j += 1;
+                    }
+                }
+                if (j < code_end) && (src[j] == 39) {
+                    p = j + 1;
+                } else {
+                    p += 1;
+                }
+                continue;
+            }
+            if ln_word_byte(ch) {
+                ws := p;
+                while (p < code_end) && ln_word_byte(src[p]) {
+                    p += 1;
+                }
+                // Nested `f"..."` inside a hole: recurse into its holes only.
+                if (p < code_end) && (src[p] == 34) && (p == ws + 1) && (src[ws] == 102) {
+                    mut nb := 0;
+                    q := lexer::fstring_end(src, ws, &mut nb);
+                    if (nb == 0) && (q > p + 1) && (q <= code_end) {
+                        if fstring_mentions(src, p + 1, q - 1, name, depth + 1) {
+                            return true;
+                        }
+                        p = q;
+                        continue;
+                    }
+                    return text_mentions(src, ws, code_end, name, false);
+                }
+                if p - ws == n {
+                    mut eq := true;
+                    mut k := 0;
+                    while eq && (k < n) {
+                        if src[ws + k] != name[k] {
+                            eq = false;
+                        }
+                        k += 1;
+                    }
+                    if eq {
+                        before := if ws > i + 1 { src[ws - 1] } else { 0u8 };
+                        member_before := ((before == 46) && ((ws < i + 3) || (src[ws - 2] != 46)))
+                            || ((before == 58) && (ws >= i + 3) && (src[ws - 2] == 58));
+                        path_after := (p + 1 < code_end) && (src[p] == 58) && (src[p + 1] == 58);
+                        if !member_before && !path_after {
+                            return true;
+                        }
+                    }
+                }
+                continue;
+            }
+            p += 1;
+        }
+        i = stop;
+    }
+    return false;
+}
+// Records identifier events inside an f-string's real `{ ... }` holes for `ln_build`.
+fn ln_push_fstring(c: &mut C, mask: u64, gen: u64, tok_i: u64, body_start: u64, body_end: u64, end: u64, depth: u64) {
+    if (body_end <= body_start) || (16 <= depth) {
+        return;
+    }
+    mut i := body_start;
+    while i < body_end {
+        b := c.src[i];
+        if b == 92 {
+            if (i + 2 < body_end) && (c.src[i + 1] == 117) && (c.src[i + 2] == 123) {
+                i += 3;
+                while (i < body_end) && (c.src[i] != 125) {
+                    i += 1;
+                }
+                if i < body_end {
+                    i += 1;
+                }
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+        if ((b == 123) || (b == 125)) && (i + 1 < body_end) && (c.src[i + 1] == b) {
+            i += 2;
+            continue;
+        }
+        if b != 123 {
+            i += 1;
+            continue;
+        }
+        mut bad := 0;
+        stop := lexer::fstring_hole_end(&c.src, i, &mut bad);
+        if (bad != 0) || (stop <= i + 1) || (stop > body_end + 1) {
+            // Malformed hole: fall back conservatively on remaining words so borrow checks never weaken.
+            mut q := i + 1;
+            while q < body_end {
+                if ln_word_byte(c.src[q]) {
+                    ws := q;
+                    while (q < body_end) && ln_word_byte(c.src[q]) {
+                        q += 1;
+                    }
+                    ln_push_event(&mut c, mask, gen, tok_i, 2, ws, q, end);
+                } else {
+                    q += 1;
+                }
+            }
+            return;
+        }
+        colon := fstring_spec_colon(&c.src, i + 1, stop - 1);
+        code_end := if colon != 0 { colon } else { stop - 1 };
+        mut p := i + 1;
+        while p < code_end {
+            ch := c.src[p];
+            if ch == 34 {
+                p += 1;
+                while p < code_end {
+                    if c.src[p] == 92 {
+                        p += 2;
+                        continue;
+                    }
+                    if c.src[p] == 34 {
+                        p += 1;
+                        break;
+                    }
+                    p += 1;
+                }
+                continue;
+            }
+            if ch == 39 {
+                mut j := p + 1;
+                if (j < code_end) && (c.src[j] == 92) {
+                    j += 2;
+                    while (j < code_end) && (c.src[j] != 39) && (c.src[j] != 10) && (j < p + 12) {
+                        j += 1;
+                    }
+                } else if j < code_end {
+                    j += 1;
+                    while (j < code_end) && ((c.src[j] & 192) == 128) {
+                        j += 1;
+                    }
+                }
+                if (j < code_end) && (c.src[j] == 39) {
+                    p = j + 1;
+                } else {
+                    p += 1;
+                }
+                continue;
+            }
+            if ln_word_byte(ch) {
+                ws := p;
+                while (p < code_end) && ln_word_byte(c.src[p]) {
+                    p += 1;
+                }
+                if (p < code_end) && (c.src[p] == 34) && (p == ws + 1) && (c.src[ws] == 102) {
+                    mut nb := 0;
+                    q := lexer::fstring_end(&c.src, ws, &mut nb);
+                    if (nb == 0) && (q > p + 1) && (q <= code_end) {
+                        ln_push_fstring(&mut c, mask, gen, tok_i, p + 1, q - 1, end, depth + 1);
+                        p = q;
+                        continue;
+                    }
+                }
+                before := if ws > i + 1 { c.src[ws - 1] } else { 0u8 };
+                member_before := ((before == 46) && ((ws < i + 3) || (c.src[ws - 2] != 46)))
+                    || ((before == 58) && (ws >= i + 3) && (c.src[ws - 2] == 58));
+                path_after := (p + 1 < code_end) && (c.src[p] == 58) && (c.src[p + 1] == 58);
+                if !member_before && !path_after {
+                    ln_push_event(&mut c, mask, gen, tok_i, 2, ws, p, end);
+                }
+                continue;
+            }
+            p += 1;
+        }
+        i = stop;
+    }
+}
 fn ln_word_byte(b: u8) -> bool {
     return ((b >= 97) && (b <= 122)) || ((b >= 65) && (b <= 90)) || ((b >= 48) && (b <= 57)) || (b == 95);
 }
@@ -9453,20 +9699,7 @@ fn ln_build(c: &mut C, start: u64, end: u64) {
                 }
             }
         } else if (kind == 8) && (en > st + 3) {
-            mut p := st + 2;
-            while p + 1 < en {
-                if ln_word_byte(c.src[p]) {
-                    ws := p;
-                    while (p + 1 < en) && ln_word_byte(c.src[p]) {
-                        p += 1;
-                    }
-                    if (p > ws) && ((p - ws) + 2 < en - st) {
-                        ln_push_event(&mut c, mask, gen, i, 2, ws, p, end);
-                    }
-                } else {
-                    p += 1;
-                }
-            }
+            ln_push_fstring(&mut c, mask, gen, i, st + 2, en - 1, end, 0);
         }
         i += 1;
     }
@@ -9597,8 +9830,13 @@ fn last_name_direct(c: &mut C, name: &[u8], from: u64, to: u64) -> u64 {
                 last = i;
             }
         }
-        if ((kind == 8) || (kind == 3)) && (hidden == 0) && (name.len() != 0) && (name.len() + 2 < en - st) {
-            if text_mentions(&c.src, st, en, name, kind == 3) {
+        if (kind == 3) && (hidden == 0) && (name.len() != 0) && (name.len() + 2 < en - st) {
+            if text_mentions(&c.src, st, en, name, true) {
+                last = i;
+            }
+        }
+        if (kind == 8) && (hidden == 0) && (name.len() != 0) && (en > st + 3) {
+            if fstring_mentions(&c.src, st + 2, en - 1, name, 0) {
                 last = i;
             }
         }
@@ -10056,13 +10294,22 @@ fn lv_colon_in_brackets(c: &C, i: u64) -> bool {
 // Token `i` is a use of `name`: not a field or path segment, a field label, or a new binding.
 fn lv_use(c: &mut C, i: u64, name: &[u8]) -> bool {
     k := kind_at(&mut c, i);
-    if (k == 3) || (k == 8) {
-        mut st := c.toks[i].start;
+    if k == 3 {
+        st := c.toks[i].start;
         en := c.toks[i].end;
-        if (k == 8) && (i == c.pos) && (c.fstr_tail_start > st) && (c.fstr_tail_start <= en) {
-            st = c.fstr_tail_start - 1;
+        return (name.len() + 2 < en - st) && text_mentions(&c.src, st, en, name, true);
+    }
+    if k == 8 {
+        st := c.toks[i].start;
+        en := c.toks[i].end;
+        if en <= st + 3 {
+            return false;
         }
-        return (name.len() + 2 < en - st) && text_mentions(&c.src, st, en, name, k == 3);
+        mut body_start := st + 2;
+        if (i == c.pos) && (c.fstr_tail_start > st) && (c.fstr_tail_start <= en) {
+            body_start = c.fstr_tail_start - 1;
+        }
+        return fstring_mentions(&c.src, body_start, en - 1, name, 0);
     }
     if (k != 1) || !is_at(&mut c, i, name) {
         return false;
@@ -35865,20 +36112,21 @@ fn needs_type(c: &mut C, target: u64, ty: u64, seen: &[u64], depth: u64) -> bool
             }
             return false;
         }
-        return needs_record(&mut c, target, inner, seen, depth + 1);
+        return needs_record(&mut c, target, ty, seen, depth + 1);
     }
     return false;
 }
-fn needs_record(c: &mut C, target: u64, decl: u64, seen: &[u64], depth: u64) -> bool {
+fn needs_record(c: &mut C, target: u64, ty: u64, seen: &[u64], depth: u64) -> bool {
     // A record graph deeper than this is not a person's program, and the walk is only a diagnostic.
     if 64 <= depth {
         return false;
     }
     for i in seen.len() {
-        if seen[i] == decl {
+        if seen[i] == ty {
             return false;
         }
     }
+    decl := ty_arg(&mut c, ty);
     count := c.decls[decl].count;
     if count == 0 {
         // A record this pass has not read yet: nothing is known about what it holds.
@@ -35886,15 +36134,18 @@ fn needs_record(c: &mut C, target: u64, decl: u64, seen: &[u64], depth: u64) -> 
     }
     first := c.decls[decl].first;
     is_enum := c.decls[decl].is_enum;
+    tparams := c.decls[decl].types;
+    has_args := tparams <= c.types[ty].args.len();
     mut path := []u64();
     for i in seen.len() {
         path.push(seen[i]);
     }
-    path.push(decl);
+    path.push(ty);
     mut any := false;
     mut all := true;
     for i in count {
-        fty := c.fields[first + i].ty;
+        raw_fty := c.fields[first + i].ty;
+        fty := if !ty_closed(&mut c, raw_fty) && has_args { field_type(&mut c, ty, i) } else { raw_fty };
         hit := needs_type(&mut c, target, fty, &path, depth + 1);
         if hit {
             any = true;
@@ -94948,7 +95199,7 @@ fn promote_literal_ok(c: &mut C, cty: u64) -> bool {
         if (same(t, "|") || same(t, "||")) && (same(prev, "(") || same(prev, ",") || same(prev, "=") || same(prev, ":=") || same(prev, "return") || same(prev, "{") || same(prev, ";") || same(prev, "=>")) {
             return false;
         }
-        if (k == 8) && text_mentions(&c.src, c.toks[j].start, c.toks[j].end, name, false) {
+        if (k == 8) && (c.toks[j].end > c.toks[j].start + 3) && fstring_mentions(&c.src, c.toks[j].start + 2, c.toks[j].end - 1, name, 0) {
             return false;
         }
         if (k == 1) && same(t, name) && !same(prev, ".") && !same(prev, "::") {
