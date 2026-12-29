@@ -215,7 +215,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     `s.find(needle) -> u64?` (first byte offset), `s.strip_prefix(prefix) -> (&str)?` / `(&[u8])?`,
     `s.strip_suffix(suffix) -> (&str)?` / `(&[u8])?`, `s.split_once(sep) -> (&str, &str)?` /
     `(&[u8], &[u8])?` (head and unsplit tail on the first occurrence of `sep`), `s.split(sep) -> []&str` /
-    `[]&[u8]`, `s.lines() -> []&str`, `s.trim()` / `s.trim_start()` / `s.trim_end()`, and strict
+    `[]&[u8]`, `s.lines() -> []&str` / `[]&[u8]`, `s.trim()` / `s.trim_start()` / `s.trim_end()`, and strict
     parsing helpers `s.parse_u64() -> u64?`, `s.parse_i64() -> i64?`, and `s.parse_f64() -> f64?`
     (no surrounding whitespace accepted; call `s.trim().parse_u64()` when trimming is desired).
   - Add `use strings;` for the qualified call and validate external bytes once with
@@ -258,7 +258,11 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   - **Typed enums:** `enum Mode: u8 { Opaque = 0, Alpha = 1 }`. Stored as the named integer
     discriminant; `.u8()` reads the value; `Mode::from_u8(x) -> Mode?` checks whether an integer
     matches a declared discriminant (fieldless untyped enums also provide `from_u8`..`from_u64`
-    by declaration ordinal); automatically `Copy`.
+    by declaration ordinal); automatically `Copy`. Because an integer-backed discriminant could
+    carry an out-of-set representation across FFI or `unsafe`, matching a typed enum without a
+    trailing `_` arm emits a defensive invalid-discriminant `rt_abort` guard at the `match`
+    (visible in `--report effects:panic` and rejected by `$no_panic`; add a `_` arm or use an
+    untyped enum when check-free `panic` reports are required).
   - **Extensible enums:** `$non_exhaustive pub enum Kind { ... }`. Callers in other packages must
     include a `_` arm when matching; the defining package still matches exhaustively.
 - **Errors:** an ordinary struct or enum can be a typed failure. `error` is the owned,
@@ -662,7 +666,7 @@ fn main() {
 - **Operators and numeric interface:** Implement interfaces from `lib/ops` (`ops::Eq`, `ops::Add`,
   `ops::Sub`, `ops::Mul`, `ops::Div`, `ops::Rem`, `ops::BitAnd`, `ops::BitOr`, `ops::BitXor`,
   `ops::Shl`, `ops::Shr`, `ops::Neg`, `ops::Not`, and `ops::Num` with `ZERO` and `ONE` for all 10
-  built-in number types, powering generic `sum`, `min`, and `max` on slices and vectors) and `order::Ord`. Every operator method borrows its operands
+  built-in number types, powering generic `sum`, `min`, and `max` on slices and vectors) and `order::Ord`. `order::Ord` extends `ops::Eq` (`pub interface Ord: Eq`), so a single `K: order::Ord` bound grants both ordering (`<`, `<=`, `>`, `>=`) and equality (`==`, `!=`) without writing `K: ops::Eq + order::Ord`. Every operator method borrows its operands
   (`&self` and `rhs: &Rhs`), so generic comparisons and arithmetic work directly on values,
   references, slice elements (`xs[i] < xs[j]`, `xs[i] + xs[j]`), borrowed fields, and `a.*`
   without copying; compound assignments (`+=`, etc.) follow automatically, including through
@@ -757,7 +761,7 @@ Write `$derive(...)` once immediately before a `struct` or `enum`:
 | Derive | Generated implementation | Notes |
 |---|---|---|
 | `Eq` | `impl ops::Eq` | Field-wise structural equality (auto-loads `ops`). |
-| `Ord` | `impl order::Ord` | Lexicographic ordering via `order::Ord::less`; enums order by variant declaration order then payload; includes `f32`/`f64` (total order: NaN sorts after every number, `-0.0 == +0.0`; [decision record](design/float-ord.md)), `bool`, and `char` (auto-loads `order`). |
+| `Ord` | `impl order::Ord` | Lexicographic ordering via `order::Ord::less` (`order::Ord` extends `ops::Eq`, so `K: order::Ord` implies `==`/`!=` as well; also derive or implement `Eq` on the type); enums order by variant declaration order then payload; includes `f32`/`f64` (total order: NaN sorts after every number, `-0.0 == +0.0`; [decision record](design/float-ord.md)), `bool`, and `char` (auto-loads `order`). |
 | `Hash` | `impl hash::Hash` | Field-wise hashing (auto-loads `hash`). |
 | `Clone` | `impl clone::Clone` | Deep copy, including vectors, strings, options, and maps (auto-loads `clone`). `$copy` records and enums clone as a value copy without an impl. |
 | `Debug` | `impl debug::Debug` + inherent `show` | Used by `f"{x}"` / `println(f"{x}")`. Auto-loads `debug`. |
@@ -1120,7 +1124,7 @@ hazards:
 | Primitive | Meaning |
 |---|---|
 | `alloc` | May allocate on the Grail heap (`rt_alloc`, `rt_grow`, vector growth, drops that allocate). |
-| `panic` | May reach a failure entry (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`); a checked entry's refined-parameter check is tracked separately. |
+| `panic` | May reach a failure entry (`rt_abort`, `rt_fail`, `rt_trap`, `rt_refine`), including the defensive invalid-discriminant `rt_abort` guard emitted on an integer-backed (`enum E: uN`) `match` without a trailing `_` arm (even when the value came from `E::from_uN`); a checked entry's refined-parameter check is tracked separately. |
 | `block` | May park/wait: locks that can park, sleeps, channel/task/thread joins, file/socket I/O, or a foreign call without `$no_block`. A failure entry does not propagate `block`. |
 | `suspend` | May move its green task through a scheduler switch (`host::yield_now`), or a wait that can park. |
 | `host` | May perform **unmediated ambient** OS/host access (`host::*`, `fs::*`, `env::*`, `process::*`, clocks, randomness); typed `authority::*` capabilities (`DirRead`, `DirWrite`, `Dir`, `Proc`, `Net`, `Env`, `Clock`, `Rand`, `Stdio`) are explicitly mediated and permitted under `$no_host`. |
@@ -1141,7 +1145,7 @@ not the source of the fact. The named caps close under these implication rules:
 | Attribute | Proved property |
 |---|---|
 | `$no_alloc` | No heap allocation anywhere in the reachable call graph (including drops). `assert(cond)`, `.expect("reason")`, `panic()`/`todo()`/`unreachable()`, and string-literal `panic("reason")` keep their text in read-only data and allocate nothing; dynamic `panic(f"...")` allocates and is rejected (`E6221`). |
-| `$no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`). |
+| `$no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`; matching an integer-backed `enum E: uN` needs a trailing `_` arm or an untyped enum to avoid its defensive invalid-discriminant `rt_abort`). |
 | `$no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not claimed `$no_block`). Does not imply `$no_alloc` or `$no_suspend`. |
 | `$no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
 | `$deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |

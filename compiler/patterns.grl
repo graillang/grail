@@ -1155,18 +1155,26 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
             return with_witness(format_slice_witness(&ew, eff_l < shape.fixed_len), &tail_w);
         }
         mut max_l := min_q;
+        mut max_pref := p0.lo;
+        mut max_suf := p0.hi;
         for i in flat.len() {
             fp := &ma.nodes[flat[i][0]];
             if (fp.kind == MP_SLICE_EXACT) && (fp.tag > max_l) {
                 max_l = fp.tag;
             }
-            if (fp.kind == MP_SLICE_REST) && (fp.lo + fp.hi > max_l) {
-                max_l = fp.lo + fp.hi;
+            if fp.kind == MP_SLICE_REST {
+                if fp.lo + fp.hi > max_l { max_l = fp.lo + fp.hi; }
+                if fp.lo > max_pref { max_pref = fp.lo; }
+                if fp.hi > max_suf { max_suf = fp.hi; }
             }
+        }
+        mut rep_l := max_l + 1;
+        if max_pref + max_suf > rep_l {
+            rep_l = max_pref + max_suf;
         }
         elem_sh := shape.kids[0];
         mut l := min_q;
-        while l <= max_l + 1 {
+        while l <= rep_l {
             smat := specialize_slice(ma, &flat, l);
             mut qargs := []u64();
             _ := slice_pat_for_len(ma, p0, l, &mut qargs);
@@ -1189,7 +1197,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
                     tail_w.push(res.witness[j].clone());
                     j += 1;
                 }
-                return with_witness(format_slice_witness(&ew, l > max_l), &tail_w);
+                return with_witness(format_slice_witness(&ew, l == rep_l), &tail_w);
             }
             l += 1;
         }
@@ -1467,9 +1475,14 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
             return with_witness(format_slice_witness(&ew, eff_l < shape.fixed_len), &tail_w);
         }
         if has_rest {
-            // Complete length signature: test every exact length 0..=max_l AND representative length max_l + 1.
+            // Complete length signature: test every length up to rep_l = max(max_l + 1, max_pref + max_suf),
+            // where no exact pattern matches and every prefix/suffix rest pattern is strictly disjoint.
+            mut rep_l := max_l + 1;
+            if max_pref + max_suf > rep_l {
+                rep_l = max_pref + max_suf;
+            }
             mut l := 0;
-            while l <= max_l + 1 {
+            while l <= rep_l {
                 smat := specialize_slice(ma, &flat, l);
                 w := wilds(ma, l);
                 sub_row := concat_row(&w, row, 1);
@@ -1491,7 +1504,7 @@ pub fn is_useful(sa: &ShapeArena, ma: &MArena, matrix: &[[]u64], row: &[u64], sh
                         tail_w.push(res.witness[j].clone());
                         j += 1;
                     }
-                    return with_witness(format_slice_witness(&ew, l > max_l), &tail_w);
+                    return with_witness(format_slice_witness(&ew, l == rep_l), &tail_w);
                 }
                 l += 1;
             }
@@ -1623,19 +1636,36 @@ pub fn check_match(sa: &ShapeArena, ma: &MArena, root_shape: u64, arms: &[ArmChe
         }
     }
 
+    mut has_unguarded_wild := false;
+    for i in arms.len() {
+        if !arms[i].guarded && (ma.nodes[arms[i].mpat].kind == MP_WILD) {
+            has_unguarded_wild = true;
+            break;
+        }
+    }
     if bud.exceeded {
         return MatchCheckResult {
-            exhaustive: true,
+            exhaustive: has_unguarded_wild,
             has_unreachable: false,
             unreachable_at: 0,
             unreachable_is_wild: false,
             unreachable_is_subpat: false,
-            missing_witness: []u8(),
+            missing_witness: if has_unguarded_wild { []u8() } else { wild_bytes() },
         };
     }
     mut wild_q := []u64();
     wild_q.push(ma.wild_id);
     miss := is_useful(sa, ma, &covered, &wild_q, &shapes, 0, bud);
+    if bud.exceeded {
+        return MatchCheckResult {
+            exhaustive: has_unguarded_wild,
+            has_unreachable: has_unreach,
+            unreachable_at: unreach_at,
+            unreachable_is_wild: unreach_wild,
+            unreachable_is_subpat: unreach_sub,
+            missing_witness: if has_unguarded_wild { []u8() } else { wild_bytes() },
+        };
+    }
     if miss.useful {
         mut w := []u8();
         if miss.witness.len() != 0 {
@@ -1674,6 +1704,9 @@ pub fn check_irrefutable(sa: &ShapeArena, ma: &MArena, root_shape: u64, mpat: u6
     mut wild_q := []u64();
     wild_q.push(ma.wild_id);
     miss := is_useful(sa, ma, &mat, &wild_q, &shapes, 0, b);
+    if b.exceeded {
+        return wild_bytes();
+    }
     if !miss.useful {
         return []u8();
     }
@@ -1692,5 +1725,8 @@ pub fn obligation_reachable(sa: &ShapeArena, ma: &MArena, root_shape: u64, prior
     mut q := []u64();
     q.push(oblig_mpat);
     res := is_useful(sa, ma, prior_rows, &q, &shapes, 0, b);
+    if b.exceeded {
+        return true;
+    }
     return res.useful;
 }

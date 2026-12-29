@@ -6,7 +6,7 @@ Grail measures language completeness by compiling and running feature-pair compo
 through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Rule 7 and
 [Design Completion Plan](design/design-completion.md) Gate 1).
 
-- **Recorded baseline:** **2407 / 2407 (100.0%)** cells passing
+- **Recorded baseline:** **2414 / 2414 (100.0%)** cells passing
 - **Compiler crashes / ICEs:** **0** (distinct causes: 0)
 - **Remaining planned cells:** 0
 
@@ -23,7 +23,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 | `t07_generics_x_ops_bounds_dyn` | Generics x Operators, Bounds & dyn | Phase 4 | Rule 7 | 212/212 | 0 | 0 | 100.0% |
 | `t08_containers_x_elements` | Containers x Element Kinds | Phase 5 | Rule 7 | 92/92 | 0 | 0 | 100.0% |
 | `t15_slice_receivers_x_methods` | Slice Receivers x Library Methods | Phase 8 | Rule 7 | 504/504 | 0 | 0 | 100.0% |
-| `t09_borrows_x_contexts` | Borrows x Contexts | Phase 5 | Rule 1 | 254/254 | 0 | 0 | 100.0% |
+| `t09_borrows_x_contexts` | Borrows x Contexts | Phase 5 | Rule 1 | 261/261 | 0 | 0 | 100.0% |
 | `t10_errors_linear_x_control` | Errors & Linear Types x Control Flow | Phase 1 / 6 | Rule 1 / Rule 3 | 137/137 | 0 | 0 | 100.0% |
 | `t11_literals_defaults_x_contexts` | Literals & Defaults x Contexts | Phase 5 | Rule 2 / Rule 7 | 170/170 | 0 | 0 | 100.0% |
 | `t12_const_generics_x_unification` | Value Generics x Unification | Phase 5 | Rule 7 | 80/80 | 0 | 0 | 100.0% |
@@ -44,7 +44,7 @@ through `bun tools/test-composition.mjs` (see [Design Rules](design-rules.md) Ru
 - **`t07_generics_x_ops_bounds_dyn`**: **212/212 (100% complete)**
 - **`t08_containers_x_elements`**: **92/92 (100% complete)**
 - **`t15_slice_receivers_x_methods`**: **504/504 (100% complete)**
-- **`t09_borrows_x_contexts`**: **254/254 (100% complete)**
+- **`t09_borrows_x_contexts`**: **261/261 (100% complete)**
 - **`t10_errors_linear_x_control`**: **137/137 (100% complete)**
 - **`t11_literals_defaults_x_contexts`**: **170/170 (100% complete)**
 - **`t12_const_generics_x_unification`**: **80/80 (100% complete)**

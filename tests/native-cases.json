@@ -35600,5 +35600,123 @@
     "reject": true,
     "diagnostic": "error[E0006]",
     "note": "Peer 01a29afd Minor #3: deferred &mut slice borrow on uninitialized binding reports E0006 instead of E0008"
+  },
+  {
+    "name": "pat-slice-rest-disjoint-nonexhaustive",
+    "source": "fn classify(s: &[bool]) -> u64 {\n    match s {\n        [] => 10,\n        [_] => 20,\n        [_, _] => 30,\n        [_, true, ..] => 40,\n        [.., false, _] => 50,\n    }\n}\nfn main() {\n    a: [4]bool = [false, false, true, false];\n    println(f\"{classify(&a[..])}\");\n}\n",
+    "reject": true,
+    "diagnostic": "non-exhaustive match",
+    "note": "Peer 01a29afd P0: overlapping prefix+suffix rest patterns leave length max_pref+max_suf uncovered"
+  },
+  {
+    "name": "pat-slice-rest-disjoint-with-wild",
+    "source": "fn classify(s: &[bool]) -> u64 {\n    match s {\n        [] => 10,\n        [_] => 20,\n        [_, _] => 30,\n        [_, true, ..] => 40,\n        [.., false, _] => 50,\n        _ => 60,\n    }\n}\nfn main() {\n    a: [4]bool = [false, false, true, false];\n    println(f\"{classify(&a[..])}\");\n}\n",
+    "note": "Peer 01a29afd P0: trailing _ arm after disjoint prefix+suffix rest patterns is reachable and runs cleanly",
+    "stdout": "60\n"
+  },
+  {
+    "name": "t20-bytes-strip-prefix-suffix",
+    "source": "fn main() {\n    line := b\"GET /ping HTTP/1.1\\r\";\n    stripped := line.strip_suffix(b\"\\r\") ?? panic(\"missing cr\");\n    rest := stripped.strip_prefix(b\"GET \") ?? panic(\"missing prefix\");\n    assert(rest == b\"/ping HTTP/1.1\");\n    assert(rest.strip_prefix(b\"POST \").is_none());\n    assert(rest.strip_suffix(b\"/2.0\").is_none());\n    owned := []u8[1, 2, 3, 4];\n    if Some(mid) := owned.strip_prefix(b\"\\x01\\x02\") {\n        if Some(one) := mid.strip_suffix(b\"\\x04\") {\n            assert(one.len() == 1 && one[0] == 3);\n        } else { panic(\"suffix\"); }\n    } else { panic(\"prefix\"); }\n    println(\"bytes strip ok\");\n}\n",
+    "note": "Trial 20 D1/L1: auto-resolved [u8]::strip_prefix and [u8]::strip_suffix work without use strings",
+    "stdout": "bytes strip ok\n"
+  },
+  {
+    "name": "t20-typed-enum-match-panic-hint",
+    "source": "enum Kind: u8 { A = 1, B = 2 }\n$no_panic fn decode(k: Kind) -> u64 {\n    match k {\n        Kind::A => 1,\n        Kind::B => 2,\n    }\n}\nfn main() { _ := decode(Kind::A); }\n",
+    "reject": true,
+    "diagnostic": "defensive invalid-discriminant guard",
+    "note": "Trial 20 P1: integer-backed enum match rt_abort points at match with invalid-discriminant hint"
+  },
+  {
+    "name": "backedge-attack-slice-vec-rebind",
+    "source": "fn main() {\n    mut v := []u64[10, 20, 30];\n    mut hold := v[0..2];\n    for i in 2 {\n        v = []u64[100 + i, 200 + i, 300 + i];\n        println(f\"{hold[0]}\");\n        hold = v[0..2];\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "error[E0008]",
+    "note": "Peer 01a29afd Bug A: lv_behind_shared must not trust local &[T] slice over mutable local vector"
+  },
+  {
+    "name": "backedge-attack-generic-method-write",
+    "source": "struct Holder { b: Box<u64> }\nimpl Holder {\n    fn reset<T>(&mut self, n: u64) {\n        self.b = Box::new(n);\n    }\n}\nfn main() {\n    mut h := Holder { b: Box::new(1) };\n    mut hold := &h.b.*;\n    for i in 2 {\n        h.reset<u64>(10 + i);\n        println(f\"{hold.*}\");\n        hold = &h.b.*;\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "error[E0008]",
+    "note": "Peer 01a29afd Bug B: generic method mutation h.reset<u64>() must conflict with backedge loan"
+  },
+  {
+    "name": "backedge-attack-paren-method-write",
+    "source": "fn main() {\n    mut v := []u64[1, 2, 3];\n    mut hold := &v[0];\n    for i in 2 {\n        (v).clear();\n        (v).push(10 + i);\n        println(f\"{hold.*}\");\n        hold = &v[0];\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "error[E0008]",
+    "note": "Peer 01a29afd Bug B: parenthesized receiver (v).clear() must conflict with backedge loan"
+  },
+  {
+    "name": "backedge-attack-alias-before-write",
+    "source": "struct Holder { b: Box<u64> }\nimpl Holder {\n    fn reset(&mut self, n: u64) {\n        self.b = Box::new(n);\n    }\n}\nfn main() {\n    dummy: u64 = 7;\n    mut h := Holder { b: Box::new(1) };\n    mut hold := &dummy;\n    for i in 2 {\n        alias := hold;\n        h.reset(10 + i);\n        println(f\"{alias.*}\");\n        hold = &h.b.*;\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "error[E0008]",
+    "note": "Peer 01a29afd Bug C: copying hold into alias before h.reset() must reject backedge loan"
+  },
+  {
+    "name": "backedge-attack-lvtable-if-match",
+    "source": "struct Holder { b: Box<u64> }\nimpl Holder { fn reset(&mut self, n: u64) { self.b = Box::new(n); } }\nfn main() {\n    dummy: u64 = 7;\n    mut h := Holder { b: Box::new(1) };\n    mut r := &dummy;\n    for i in 2 {\n        h.reset(10 + i);\n        if match i { 99 => true, _ => false } { r = &dummy; }\n        println(f\"{r.*}\");\n        r = &h.b.*;\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "error[E0008]",
+    "note": "Peer 01a29afd Bug D: lv_table must not let inner match clobber outer if LV_BRANCH"
+  },
+  {
+    "name": "lvtable-if-match-valid-straightline",
+    "source": "fn main() {\n    a: u64 = 10;\n    b: u64 = 20;\n    mut r: &u64 = &a;\n    _ := 1;\n    if match 0u64 { 99 => true, _ => false } { r = &b; }\n    println(f\"r={r.*}\");\n}\n",
+    "note": "Peer 01a29afd Bug D: valid straight-line if match { ... } must not falsely expire r",
+    "stdout": "r=10\n"
+  },
+  {
+    "name": "lvuse-map-lit-str-var",
+    "source": "fn main() {\n    k := \"hello\";\n    m := [k: 42u64];\n    println(f\"{m.len()} {m[k]}\");\n}\n",
+    "note": "Peer 01a29afd Bug E: lv_use must treat ident: inside [...] map literal as a use",
+    "stdout": "1 42\n"
+  },
+  {
+    "name": "pat-slice-linear-rest-reject",
+    "source": "$linear struct Tok { id: u64 }\nfn consume(t: Tok) -> u64 { Tok { id } := t; id }\nfn main() {\n    arr: [3]Tok = [Tok { id: 1 }, Tok { id: 2 }, Tok { id: 3 }];\n    r := match arr { [x, .., z] => consume(x) + consume(z) };\n    println(f\"{r}\");\n}\n",
+    "reject": true,
+    "diagnostic": "error[E6202]",
+    "note": "Peer 01a29afd PAT_SLICE: rest pattern .. on owned [3]Tok must reject dropping middle $linear element"
+  },
+  {
+    "name": "pat-slice-linear-wild-reject",
+    "source": "$linear struct Tok { id: u64 }\nfn consume(t: Tok) -> u64 { Tok { id } := t; id }\nfn main() {\n    arr: [3]Tok = [Tok { id: 1 }, Tok { id: 2 }, Tok { id: 3 }];\n    r := match arr { [x, _, z] => consume(x) + consume(z) };\n    println(f\"{r}\");\n}\n",
+    "reject": true,
+    "diagnostic": "error[E6202]",
+    "note": "Peer 01a29afd PAT_SLICE: wildcard _ inside [x, _, z] on owned [3]Tok must reject dropping $linear element"
+  },
+  {
+    "name": "pat-slice-must-handle-rest-reject",
+    "source": "fn mk(x: u64) -> u64!u64 { Err(x) }\nfn main() {\n    arr: [3](u64!u64) = [mk(1), mk(2), mk(3)];\n    [a, .., c] := arr;\n    _ := a.is_ok();\n    _ := c.is_ok();\n}\n",
+    "reject": true,
+    "diagnostic": "result must be handled",
+    "note": "Peer 01a29afd PAT_SLICE: rest pattern .. on owned [3](u64!u64) must reject dropping middle must-handle Result"
+  },
+  {
+    "name": "lvuse-map-lit-closure-capture",
+    "source": "fn main() {\n    k := \"hello\";\n    f := || {\n        m := [k: 42u64];\n        m.len()\n    };\n    k2 := \"world\".to_string();\n    g := [move k2] || {\n        m2 := [k2: 7u64];\n        m2.len()\n    };\n    println(f\"{f()} {g()}\");\n}\n",
+    "stdout": "1 1\n"
+  },
+  {
+    "name": "lvuse-map-lit-str-var-last-use",
+    "source": "fn main() {\n    k := \"hello\";\n    m := [k: 42u64];\n    println(f\"{m.len()}\");\n}\n",
+    "stdout": "1\n"
+  },
+  {
+    "name": "backedge-attack-option-none-alias",
+    "source": "struct Holder { b: Box<u64> }\nimpl Holder { fn reset(&mut self, x: u64) { self.b = Box::new(x); } }\nfn main() {\n    mut h := Holder { b: Box::new(111) };\n    mut r: (&u64)? = None;\n    for i in 0..4 {\n        saved := r;\n        h.reset(i + 1000);\n        if Some(p) := saved { println(f\"{p.*}\"); }\n        r = Some(&h.b.*);\n    }\n}\n",
+    "diagnostic": "error[E0008]",
+    "reject": true,
+    "note": "Option::None entry holder copied into alias before write must reject backedge loan"
+  },
+  {
+    "name": "backedge-attack-ref-to-ref-alias",
+    "source": "struct Holder { b: Box<u64> }\nimpl Holder { fn reset(&mut self, x: u64) { self.b = Box::new(x); } }\nstruct Wrap<a> { r: &a u64 }\nfn main() {\n    dummy: u64 = 999;\n    mut h := Holder { b: Box::new(111) };\n    mut w := Wrap { r: &dummy };\n    for i in 0..4 {\n        p := &w;\n        h.reset(i + 1000);\n        println(f\"{p.r.*}\");\n        w = Wrap { r: &h.b.* };\n    }\n}\n",
+    "diagnostic": "error[E0008]",
+    "reject": true,
+    "note": "Borrowing holder via p := &r across write must reject backedge loan"
   }
 ]

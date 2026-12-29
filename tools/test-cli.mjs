@@ -126,6 +126,15 @@ for (const row of JSON.parse(readFileSync(join(root, 'tests/fmt/surface-v1.json'
   assert.equal(readFileSync(bang, 'utf8'), text, 'grail fmt keeps `!&` written together');
   checks++;
 }
+{
+  const arr = join(work, 'fmt-array-ref.grl');
+  const text = 'fn f(xs: [10]&str, ys: [10]&mut u64, zs: [2][10]&str, d: &[u64]) -> u64 {\n    a: [1]&str = ["ok"];\n    _ := xs;\n    _ := ys;\n    _ := zs;\n    _ := a;\n    d[0] & 3\n}\n';
+  writeFileSync(arr, 'fn f(xs: [10]&str, ys: [10]&mut u64, zs: [2][10]&str, d: &[u64]) -> u64 {\n    a: [1]&str = ["ok"];\n    _ := xs;\n    _ := ys;\n    _ := zs;\n    _ := a;\n    d[0]&3\n}\n');
+  run(['fmt', arr]);
+  assert.equal(readFileSync(arr, 'utf8'), text, 'grail fmt keeps `[N]&T` tight and spaces `d[0] & 3`');
+  assert.equal(run(['fmt', '--check', arr]).status, 0);
+  checks++;
+}
 
 // Long lines break at their loosest structure: a signature at its parameter list (generic bounds
 // stay whole), an operator chain only at its lowest-precedence operators, and a closure argument

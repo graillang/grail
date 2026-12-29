@@ -571,6 +571,18 @@ $copy struct Member {
     field: u64,
     place: u64
 }
+struct LoopAccess {
+    place: u64,
+    at: u64,
+    live_loan: []u64,
+    live_holder: []u64,
+    live_pinned: []u64
+}
+struct LoopContCheck {
+    at: u64,
+    state: ownership::State,
+    bonds: []Bond
+}
 struct LoopFrame {
     name: []u8,
     brk: u64,
@@ -588,7 +600,11 @@ struct LoopFrame {
     val_ty: u64,
     val_at: u64,
     val_target: u64,
-    val_target_set: u64
+    val_target_set: u64,
+    entry_max_loan: u64,
+    writes: []LoopAccess,
+    reads: []LoopAccess,
+    cont_checks: []LoopContCheck
 }
 struct DebugVar {
     name: []u8,
@@ -1420,6 +1436,7 @@ struct C {
     bonds: []Bond,
     pointers: []Pointer,
     loan_at: []u64,
+    loan_origin: []u64,
     move_at: []u64,
     origins: []Origin,
     scope_end: u64,
@@ -9407,7 +9424,7 @@ fn ln_build(c: &mut C, start: u64, end: u64) {
                 mut is_use := !member_after(&c, i);
                 if is_use && (i + 1 < tok_len) {
                     next := c.toks[i + 1].kind;
-                    if (next == 58) || (next == 260) || (next == 261) {
+                    if ((next == 58) && !lv_colon_in_brackets(&c, i)) || (next == 260) || (next == 261) {
                         is_use = false;
                     }
                 }
@@ -9563,7 +9580,7 @@ fn last_name_direct(c: &mut C, name: &[u8], from: u64, to: u64) -> u64 {
             }
             if i + 1 < c.toks.len() {
                 next := c.toks[i + 1].kind;
-                if (next == 58) || (next == 260) || (next == 261) {
+                if ((next == 58) && !lv_colon_in_brackets(&c, i)) || (next == 260) || (next == 261) {
                     use = 0;
                 }
             }
@@ -9707,6 +9724,7 @@ fn drop_slot(c: &mut C, slot: u64) {
         rec := &c.resources[r - 1];
         place := rec.place;
         if place != 0 {
+            loop_record_access(&mut c, place, true);
             capture_authority(&mut c, place);
             if ownership::drop_value(&mut c.check, place) != 0 {
                 pointer_conflict(&mut c, place, "drop", 0);
@@ -9854,9 +9872,12 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
     }
     mut defers := []u64();
     mut stack := []u64();
-    mut pend_kind := 0;
-    mut pend_head := 0;
-    mut pend_depth := 0;
+    // Nesting pending-header stack: nested `match`/`if`/block expressions inside an outer `if`/`while`/`for`
+    // condition push and pop independently without clobbering the outer header's `LV_BRANCH`/`LV_LOOP`.
+    mut pkind := []u64();
+    mut phead := []u64();
+    mut pdepth := []u64();
+    mut pbrace := []u64();
     mut depth := 0;
     for i in lo..hi {
         k := kind_at(&mut c, i);
@@ -9867,19 +9888,30 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
             depth += 1;
         } else if ((k == 41) || (k == 93)) && (depth != 0) {
             depth -= 1;
+        } else if (k == 59) || (k == 257) {
+            // `;` or `=>` (e.g. a `match` arm guard `Pat if cond =>`) ends any pending header at this depth/brace.
+            while (pkind.len() != 0) && (pdepth[pkind.len() - 1] == depth) && (pbrace[pkind.len() - 1] == stack.len()) {
+                _ := pkind.pop();
+                _ := phead.pop();
+                _ := pdepth.pop();
+                _ := pbrace.pop();
+            }
         } else if k == 1 {
             if is_at(&mut c, i, "defer") || is_at(&mut c, i, "errdefer") {
                 defers.push(i);
             }
             if is_at(&mut c, i, "if") || is_at(&mut c, i, "match") {
-                pend_kind = LV_BRANCH;
-                if is_at(&mut c, i, "match") { pend_kind = LV_MATCH; }
-                pend_depth = depth;
+                pk_new := if is_at(&mut c, i, "match") { LV_MATCH } else { LV_BRANCH };
+                pkind.push(pk_new);
+                phead.push(0);
+                pdepth.push(depth);
+                pbrace.push(stack.len());
             } else if is_at(&mut c, i, "while") || is_at(&mut c, i, "for") || is_at(&mut c, i, "loop") {
-                pend_kind = LV_LOOP;
-                pend_head = 0;
-                if is_at(&mut c, i, "while") { pend_head = i + 1; }
-                pend_depth = depth;
+                ph_new := if is_at(&mut c, i, "while") { i + 1 } else { 0 };
+                pkind.push(LV_LOOP);
+                phead.push(ph_new);
+                pdepth.push(depth);
+                pbrace.push(stack.len());
             }
         } else if k == 123 {
             mut prev := 0;
@@ -9887,23 +9919,7 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
             mut bk := LV_OPAQUE;
             mut nx := 0;
             close := c.brace_match[i];
-            mut is_pat_brace := false;
-            if (pend_kind != 0) && (pend_depth == depth) && (pend_kind != LV_MATCH) && (close > i) && (close < c.toks.len()) {
-                ac := kind_at(&mut c, close);
-                if (ac == 261) || (ac == 124) || (ac == 44) || (ac == 41)
-                    || ((ac == 1) && (is_at(&mut c, close, "in") || is_at(&mut c, close, "as"))) {
-                    is_pat_brace = true;
-                }
-            }
-            if (pend_kind != 0) && (pend_depth == depth) && !is_pat_brace {
-                bk = pend_kind;
-                if bk == LV_BRANCH { nx = lv_chain_end(&mut c, close); }
-                if bk == LV_LOOP {
-                    nx = pend_head;
-                    if nx == 0 { nx = i + 1; }
-                }
-                pend_kind = 0;
-            } else if is_at(&mut c, i - 1, "else") {
+            if (i != 0) && is_at(&mut c, i - 1, "else") {
                 bk = LV_BRANCH;
                 nx = close;
             } else if prev == 257 {
@@ -9911,8 +9927,66 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
                     bk = LV_ARM;
                     nx = c.brace_match[stack[stack.len() - 1]];
                 }
-            } else if (prev == 59) || (prev == 123) || (prev == 125) || is_at(&mut c, i - 1, "unsafe") {
-                bk = LV_PLAIN;
+            } else {
+                mut top_match := false;
+                if pkind.len() != 0 {
+                    ti := pkind.len() - 1;
+                    if (pdepth[ti] == depth) && (pbrace[ti] == stack.len()) {
+                        pk_top := pkind[ti];
+                        mut is_cond_brace := false;
+                        // A `{ ... }` directly after `if`/`while`/`match`/`in` or an operator (`:=`, `!`, `&&`, `==`, ...)
+                        // is a condition/scrutinee expression block (e.g. `if { false } { ... }`), never the header's body.
+                        if (i != 0) && (is_at(&mut c, i - 1, "if") || is_at(&mut c, i - 1, "while")
+                            || is_at(&mut c, i - 1, "match") || is_at(&mut c, i - 1, "in")
+                            || (prev == 261) || (prev == 61) || (prev == 33) || (prev == 273) || (prev == 274)
+                            || (prev == 258) || (prev == 259) || (prev == 269) || (prev == 270)
+                            || (prev == 60) || (prev == 62) || (prev == 43) || (prev == 45)
+                            || (prev == 42) || (prev == 47) || (prev == 37) || (prev == 40)
+                            || (prev == 91) || (prev == 44)) {
+                            is_cond_brace = true;
+                        }
+                        mut is_pat_brace := false;
+                        if (close > i) && (close < c.toks.len()) {
+                            ac := kind_at(&mut c, close);
+                            if (pk_top != LV_MATCH) && ((ac == 261) || (ac == 124) || (ac == 44) || (ac == 41)
+                                || (ac == 258) || (ac == 259) || (ac == 269) || (ac == 270)
+                                || (ac == 273) || (ac == 274) || (ac == 46) || (ac == 63)
+                                || (ac == 43) || (ac == 45) || (ac == 42) || (ac == 47) || (ac == 37)
+                                || ((ac == 1) && (is_at(&mut c, close, "in") || is_at(&mut c, close, "as")))) {
+                                is_pat_brace = true;
+                            }
+                            // Struct literal immediately before header body (`if p == Pair { a: 1 } {` or `match Pair { a: 1 } {`)
+                            if (ac == 123) && (i >= 2) && (prev == 1) && (c.toks[i - 1].start < c.src.len())
+                                && (c.src[c.toks[i - 1].start] >= 65) && (c.src[c.toks[i - 1].start] <= 90) {
+                                pk2 := kind_at(&mut c, i - 2);
+                                if (pk2 == 258) || (pk2 == 259) || (pk2 == 261) || (pk2 == 61)
+                                    || is_at(&mut c, i - 2, "match") || is_at(&mut c, i - 2, "in") {
+                                    is_pat_brace = true;
+                                }
+                            }
+                        }
+                        if !is_cond_brace && !is_pat_brace {
+                            top_match = true;
+                            bk = pk_top;
+                            if bk == LV_BRANCH { nx = lv_chain_end(&mut c, close); }
+                            if bk == LV_LOOP {
+                                nx = phead[ti];
+                                if nx == 0 { nx = i + 1; }
+                            }
+                            _ := pkind.pop();
+                            _ := phead.pop();
+                            _ := pdepth.pop();
+                            _ := pbrace.pop();
+                        } else if is_cond_brace {
+                            bk = LV_PLAIN;
+                        }
+                    }
+                }
+                if !top_match && (bk == LV_OPAQUE) {
+                    if (prev == 59) || (prev == 123) || (prev == 125) || is_at(&mut c, i - 1, "unsafe") {
+                        bk = LV_PLAIN;
+                    }
+                }
             }
             kinds[i - lo] = bk;
             next[i - lo] = nx;
@@ -9932,6 +10006,29 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
     c.lv_defers = defers;
     return;
 }
+// Whether `ident:` at token `i` is a map-literal key expression (`[k: v]`, `["a": 1, k: v]`)
+// rather than a struct field label, parameter, or typed declaration.
+fn lv_colon_in_brackets(c: &C, i: u64) -> bool {
+    mut j := i;
+    mut d: i64 = 0;
+    mut steps := 0;
+    while (j > 0) && (steps < 256) {
+        steps += 1;
+        j -= 1;
+        kj := c.toks[j].kind;
+        if (kj == 41) || (kj == 93) || (kj == 125) {
+            d += 1;
+        } else if (kj == 40) || (kj == 91) || (kj == 123) {
+            if d == 0 {
+                return kj == 91;
+            }
+            d -= 1;
+        } else if (d == 0) && (kj == 59) {
+            return false;
+        }
+    }
+    return false;
+}
 // Token `i` is a use of `name`: not a field or path segment, a field label, or a new binding.
 fn lv_use(c: &mut C, i: u64, name: &[u8]) -> bool {
     k := kind_at(&mut c, i);
@@ -9950,7 +10047,10 @@ fn lv_use(c: &mut C, i: u64, name: &[u8]) -> bool {
         return false;
     }
     next := kind_at(&mut c, i + 1);
-    return (next != 58) && (next != 260) && (next != 261);
+    if next == 58 {
+        return lv_colon_in_brackets(&c, i);
+    }
+    return (next != 260) && (next != 261);
 }
 // Whether the name at token `i` is a field or a path segment (`p.x`, `m::x`), not a use of a
 // binding. The second dot of a range is not a field access: `x` in `1..x` is a use.
@@ -10434,11 +10534,13 @@ fn require_write(c: &mut C, slot: u64) {
             if loan == 0 {
                 fail(&mut c, "field write has no authority");
             }
+            loop_record_access(&mut c, target, true);
             if ownership::access_loan(&c.check, loan, target, 1) != 0 {
                 borrow_context(&mut c, target, "modify");
                 fail(&mut c, "field write conflicts with active loan");
             }
         } else {
+            loop_record_access(&mut c, target, true);
             if ownership::initialize(&mut c.check, target) != 0 {
                 pointer_conflict(&mut c, target, "modify", 0);
                 borrow_context(&mut c, target, "modify");
@@ -10463,6 +10565,7 @@ fn require_write(c: &mut C, slot: u64) {
             if (guard == 0) && ownership::ancestor(&c.check, holder, place) {
                 if loan_live(&mut c, loan) != 0 {
                     allowed = 1;
+                    loop_record_access(&mut c, ownership::loan_source(&c.check, loan), true);
                     if ownership::use_loan(&c.check, loan, 1) != 0 {
                         fail(&mut c, "write authority is suspended");
                     }
@@ -10487,6 +10590,7 @@ fn require_write(c: &mut C, slot: u64) {
             if loan == 0 {
                 fail(&mut c, "write has no reference authority");
             }
+            loop_record_access(&mut c, place, true);
             if ownership::access_loan(&c.check, loan, place, 1) != 0 {
                 borrow_context(&mut c, place, "modify");
                 fail(&mut c, "write conflicts with active loan");
@@ -10858,17 +10962,188 @@ fn lv_place_local(c: &mut C, place: u64) -> u64 {
     }
     return l;
 }
-// The place is reached through a shared reference local (`*v[..]` for `v: &N[]`).
-fn lv_behind_shared(c: &mut C, place: u64) -> bool {
-    for i in c.locals.len() {
-        lty := c.locals[i].ty;
-        lk := ty_kind(&mut c, lty);
-        if ((lk == 5) || (lk == 27)) && (ty_mode(&mut c, lty) == 0) {
-            borrowed := slice_source(&mut c, c.locals[i].id);
-            if (borrowed != 0) && ownership::ancestor(&c.check, borrowed, place) {
-                return true;
+// Record a semantic place access (write/move/drop/mut-loan when `is_write`, read/shared-loan otherwise)
+// into the active innermost loop frame so backedge validation never relies on token-scanning writes.
+fn loop_merge_access(list: &mut []LoopAccess, place: u64, at: u64, live_loan: &[u64], live_holder: &[u64], live_pinned: &[u64], max_loan: u64) {
+    mut has_kept := false;
+    for j in live_loan.len() {
+        if live_loan[j] <= max_loan {
+            has_kept = true;
+            break;
+        }
+    }
+    mut idx := list.len();
+    for i in list.len() {
+        if list[i].place != place { continue; }
+        if !has_kept && (list[i].live_loan.len() == 0) {
+            return;
+        }
+        if list[i].at == at {
+            idx = i;
+            break;
+        }
+    }
+    if idx == list.len() {
+        mut nl := []u64();
+        mut nh := []u64();
+        mut np := []u64();
+        for j in live_loan.len() {
+            if live_loan[j] <= max_loan {
+                nl.push(live_loan[j]);
+                nh.push(live_holder[j]);
+                np.push(live_pinned[j]);
             }
         }
+        list.push(LoopAccess { place: place, at: at, live_loan: nl, live_holder: nh, live_pinned: np });
+        return;
+    }
+    dst := &mut list[idx];
+    for j in live_loan.len() {
+        ll := live_loan[j];
+        if ll > max_loan { continue; }
+        lh := live_holder[j];
+        lp := live_pinned[j];
+        mut seen := false;
+        for k in dst.live_loan.len() {
+            if (dst.live_loan[k] == ll) && (dst.live_holder[k] == lh) && (dst.live_pinned[k] == lp) {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            dst.live_loan.push(ll);
+            dst.live_holder.push(lh);
+            dst.live_pinned.push(lp);
+        }
+    }
+}
+fn loop_record_access(c: &mut C, place: u64, is_write: bool) {
+    if (c.raw != 0) || (place == 0) || (c.loop_frames.len() == 0) {
+        return;
+    }
+    top := c.loop_frames.len() - 1;
+    max_loan := c.loop_frames[top].entry_max_loan;
+    mut l_loan := []u64();
+    mut l_holder := []u64();
+    mut l_pinned := []u64();
+    if max_loan != 0 {
+        bonds_sync(&mut c);
+        nl := ownership::live_count(&mut c.check);
+        for i in nl {
+            lid := ownership::live_at(&c.check, i);
+            // Any live child/descendant loan of an entry loan — including shared reborrows whose
+            // ownership `parent` was flattened to 0 by `ownership::reborrow` — proves an alias or
+            // reborrow derived from that entry loan is alive at this access.
+            if (lid != 0) && (lid <= c.check.loans.len()) {
+                mut par := if lid <= c.loan_origin.len() { c.loan_origin[lid - 1] } else { 0 };
+                if par == 0 {
+                    par = c.check.loans[lid - 1].parent;
+                }
+                mut hops := 0;
+                while (par != 0) && (par <= c.check.loans.len()) && (hops <= c.check.loans.len()) {
+                    if par <= max_loan {
+                        l_loan.push(par);
+                        l_holder.push(0);
+                        l_pinned.push(1);
+                    }
+                    mut next_par := if par <= c.loan_origin.len() { c.loan_origin[par - 1] } else { 0 };
+                    if next_par == 0 {
+                        next_par = c.check.loans[par - 1].parent;
+                    }
+                    par = next_par;
+                    hops += 1;
+                }
+            }
+            if lid > max_loan { continue; }
+            mut found_holder := false;
+            mut j := 0;
+            if lid < c.bond_head.len() {
+                j = c.bond_head[lid];
+            }
+            while j != 0 {
+                bh := c.bonds[j - 1].holder;
+                st := ownership::status(&c.check, bh);
+                if (st == 1) || (st == 3) {
+                    found_holder = true;
+                    pinned := if ownership::can_cleanup(&c.check, bh) { 0 } else { 1 };
+                    l_loan.push(lid);
+                    l_holder.push(bh);
+                    l_pinned.push(pinned);
+                }
+                j = c.bond_next[j - 1];
+            }
+            if !found_holder {
+                l_loan.push(lid);
+                l_holder.push(0);
+                l_pinned.push(1);
+            }
+        }
+    }
+    at := c.pos;
+    if is_write {
+        loop_merge_access(&mut c.loop_frames[top].writes, place, at, &l_loan, &l_holder, &l_pinned, max_loan);
+    } else {
+        loop_merge_access(&mut c.loop_frames[top].reads, place, at, &l_loan, &l_holder, &l_pinned, max_loan);
+    }
+}
+// Validate deferred innermost `continue` backedge states once the entire loop body's semantic
+// writes and reads have been recorded, then pop the frame and propagate its accesses outward.
+fn loop_check_conts(c: &mut C) {
+    if c.loop_frames.len() == 0 { return; }
+    top := c.loop_frames.len() - 1;
+    n := c.loop_frames[top].cont_checks.len();
+    if n == 0 { return; }
+    conts := types::take(&mut c.loop_frames[top].cont_checks);
+    entry := ownership::snapshot(&c.loop_frames[top].loopcheck);
+    saved_check := ownership::snapshot(&c.check);
+    saved_bonds := c.bonds.clone();
+    saved_pos := c.pos;
+    saved_lc := ownership::snapshot(&c.loopcheck);
+    for i in conts.len() {
+        cc := &conts[i];
+        ownership::restore(&mut c.check, &cc.state);
+        c.bonds = cc.bonds.clone();
+        c.pos = cc.at;
+        c.loopcheck = ownership::snapshot(&entry);
+        if !backedge_ok(&mut c, &entry) {
+            fail_backedge(&mut c, "continue consumes loop-entry storage");
+        }
+    }
+    ownership::restore(&mut c.check, &saved_check);
+    c.bonds = saved_bonds;
+    c.pos = saved_pos;
+    c.loopcheck = saved_lc;
+}
+fn loop_pop_frame(c: &mut C) -> LoopFrame {
+    popped := c.loop_frames.pop() ?? panic("c.loop_frames is not empty");
+    if c.loop_frames.len() != 0 {
+        top := c.loop_frames.len() - 1;
+        max_loan := c.loop_frames[top].entry_max_loan;
+        for i in popped.writes.len() {
+            w := &popped.writes[i];
+            loop_merge_access(&mut c.loop_frames[top].writes, w.place, w.at, &w.live_loan, &w.live_holder, &w.live_pinned, max_loan);
+        }
+        for i in popped.reads.len() {
+            r := &popped.reads[i];
+            loop_merge_access(&mut c.loop_frames[top].reads, r.place, r.at, &r.live_loan, &r.live_holder, &r.live_pinned, max_loan);
+        }
+    }
+    return popped;
+}
+// The place is reached through an immutable shared-reference parameter (`*v[..]` for `v: &T`),
+// backed by external caller storage that cannot be written in this function.
+fn lv_behind_shared(c: &mut C, place: u64) -> bool {
+    if (place == 0) || (place > c.check.places.len()) {
+        return false;
+    }
+    mut rootp := place;
+    mut phops := 0;
+    while (c.check.places[rootp - 1].parent != 0) && (phops <= c.check.places.len()) {
+        rootp = c.check.places[rootp - 1].parent;
+        phops += 1;
+    }
+    if c.check.places[rootp - 1].external == 0 {
+        return false;
     }
     name := place_name(&mut c, place);
     if (name.len() < 2) || (name[0] != 42) {
@@ -10886,54 +11161,20 @@ fn lv_behind_shared(c: &mut C, place: u64) -> bool {
     if l == 0 {
         return false;
     }
+    if c.locals[l - 1].mutable != 0 {
+        return false;
+    }
     ty := c.locals[l - 1].ty;
     return (ty_kind(&mut c, ty) == 7) && (ty_mode(&mut c, ty) == 0);
 }
-// Token `t`, a use of a local, writes it or may: an assignment to it or through a field or index
-// of it, `&mut`, or a method call on it (whose receiver may be `&mut self`).
-fn lv_write_like(c: &mut C, t: u64) -> bool {
-    if is_at(&mut c, t - 1, "mut") {
-        return true;
-    }
-    mut j := t + 1;
-    while true {
-        k := kind_at(&mut c, j);
-        if (k == 61) || ((262 <= k) && (k <= 268)) || (k == 275) || (k == 277) || (k == 278) {
-            return true;
-        }
-        if k == 46 {
-            if kind_at(&mut c, j + 2) == 40 {
-                return true;
-            }
-            j += 2;
-            continue;
-        }
-        if k == 91 {
-            mut depth := 0;
-            while kind_at(&mut c, j) != 0 {
-                kj := kind_at(&mut c, j);
-                if kj == 91 { depth += 1; }
-                if kj == 93 {
-                    depth -= 1;
-                    if depth == 0 { break; }
-                }
-                j += 1;
-            }
-            j += 1;
-            continue;
-        }
-        return false;
-    }
-    return false;
-}
 // A loop's body was checked once, from its entry state. When the backedge state differs only in
 // loans, the next iteration is still the checked one if (1) every entry loan that ended has no
-// holder left that holds nothing live, and (2) no access in the loop to the source of a new loan
-// conflicts with it while one of its holders can still be used. The second is replayed over the
-// tokens of the loop with lv_live; anything this cannot name (a reborrow, a holder behind a
-// reference, a temporary that survives) keeps the old refusal.
+// holder left that holds nothing live, and (2) for every new backedge loan, either the source has
+// NO conflicting semantic access anywhere in the loop (from `LoopFrame.writes`/`reads`), or every
+// holder of the loan is dead from the very start of the next iteration (never read, copied, or
+// captured before being unconditionally overwritten). Anything unnameable keeps the old refusal.
 fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
-    if (c.loop_end == 0) || (c.lv_no_replay != 0) || ((entry.live_ok == 0) && (entry.is_snap != 0)) {
+    if (c.loop_end == 0) || (c.lv_no_replay != 0) || (c.loop_frames.len() == 0) || ((entry.live_ok == 0) && (entry.is_snap != 0)) {
         return false;
     }
     before := lv_ids(&entry);
@@ -10974,6 +11215,29 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
             }
         }
     }
+    // Locate loop header condition span `[c.loop_start, cond_end)` (empty for `for`/`loop` whose
+    // `c.loop_start` is `{`) and body start `body_start = open + 1`.
+    mut cond_end := c.loop_start;
+    mut body_start := c.loop_start;
+    if kind_at(&mut c, c.loop_start) == 123 {
+        body_start = c.loop_start + 1;
+    } else {
+        mut open := c.loop_start;
+        mut dp := 0;
+        mut db := 0;
+        while (open < c.loop_end) && (kind_at(&mut c, open) != 0) {
+            ok := kind_at(&mut c, open);
+            if (ok == 123) && (dp == 0) && (db == 0) { break; }
+            if ok == 40 { dp += 1; }
+            else if ok == 41 { if dp > 0 { dp -= 1; } }
+            else if ok == 91 { db += 1; }
+            else if ok == 93 { if db > 0 { db -= 1; } }
+            open += 1;
+        }
+        cond_end = open;
+        body_start = if open < c.loop_end { open + 1 } else { c.loop_start };
+    }
+    frame_idx := c.loop_frames.len() - 1;
     for n in now.len() {
         id := now[n];
         mut old := false;
@@ -10988,8 +11252,6 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
             return false;
         }
         if (mode == 0) && lv_behind_shared(&mut c, source) {
-            // Storage reached through a shared reference cannot be written while the reference
-            // lives, so a shared loan of it meets no write in the loop.
             continue;
         }
         if (mode == 0) && (source <= c.check.places.len()) {
@@ -11023,44 +11285,184 @@ fn lv_backedge_ok(c: &mut C, entry: &ownership::State) -> bool {
             }
         }
         sl := lv_place_local(&mut c, source);
-        if (sl == 0) || (sl == NO_TYPE) {
+        if (sl == 0) || (sl == NO_TYPE) || (c.locals[sl - 1].born >= c.loop_start) {
             return false;
         }
-        mut holders := []u64();
-        for k in c.bonds.len() {
-            if c.bonds[k].loan != id { continue; }
-            l := lv_place_local(&mut c, c.bonds[k].holder);
-            if l == 0 { continue; }
-            if l == NO_TYPE { return false; }
-            holders.push(l - 1);
+        mut conflict := false;
+        mut loan_conflict := false;
+        // Any overlapping exclusive loan at entry or backedge conflicts with a new shared/exclusive loan.
+        for bi in before.len() {
+            ol := &c.check.loans[before[bi] - 1];
+            if ((ol.mode != 0) || (mode != 0)) && (ownership::ancestor(&c.check, ol.source, source) || ownership::ancestor(&c.check, source, ol.source)) {
+                conflict = true;
+                loan_conflict = true;
+                break;
+            }
         }
-        src := sl - 1;
-        // A shared loan of a binding that is not `mut` meets no write; moves are the entry check's.
-        if (mode == 0) && (c.locals[src].mutable == 0) && (ty_kind(&mut c, c.locals[src].ty) != 7) {
+        if !loan_conflict {
+            for ni in now.len() {
+                if now[ni] == id { continue; }
+                nl := &c.check.loans[now[ni] - 1];
+                if ((nl.mode != 0) || (mode != 0)) && (ownership::ancestor(&c.check, nl.source, source) || ownership::ancestor(&c.check, source, nl.source)) {
+                    conflict = true;
+                    loan_conflict = true;
+                    break;
+                }
+            }
+        }
+        mut c_writes := []u64();
+        nw := c.loop_frames[frame_idx].writes.len();
+        for wi in nw {
+            wplace := c.loop_frames[frame_idx].writes[wi].place;
+            if ownership::ancestor(&c.check, wplace, source) || ownership::ancestor(&c.check, source, wplace) {
+                conflict = true;
+                c_writes.push(wi);
+            }
+        }
+        mut c_reads := []u64();
+        if mode != 0 {
+            nr := c.loop_frames[frame_idx].reads.len();
+            for ri in nr {
+                rplace := c.loop_frames[frame_idx].reads[ri].place;
+                if ownership::ancestor(&c.check, rplace, source) || ownership::ancestor(&c.check, source, rplace) {
+                    conflict = true;
+                    c_reads.push(ri);
+                }
+            }
+        }
+        if !conflict {
             continue;
         }
-        sname := c.locals[src].name.clone();
-        ab_charge(&mut c, AB_LIVENESS, (c.loop_end - c.loop_start) * (holders.len() + 1));
-        for t in c.loop_start..c.loop_end {
-            if !lv_use(&mut c, t, sname) || (kind_at(&mut c, t) != 1) {
+        // Collect every currently live holder of `id` (skipping already-released temporary bonds).
+        mut holders := []u64();
+        mut holder_places := []u64();
+        for k in c.bonds.len() {
+            if c.bonds[k].loan != id { continue; }
+            hp := c.bonds[k].holder;
+            hst := ownership::status(&c.check, hp);
+            if (hst != 1) && (hst != 3) { continue; }
+            l := lv_place_local(&mut c, hp);
+            if (l == 0) || (l == NO_TYPE) { return false; }
+            holders.push(l - 1);
+            holder_places.push(hp);
+        }
+        if holders.len() == 0 {
+            return false;
+        }
+        // When `source` has a conflicting semantic access anywhere in the loop, EVERY live holder
+        // of the backedge loan must either (a) be dead from the very start of the next iteration, or
+        // (b) have held a live entry loan at loop entry such that every overlapping entry loan on it
+        // is dead at the backedge, and at every conflicting access to `source` neither any alias
+        // place nor any active borrow/capture of the holder kept that entry loan alive (and if the
+        // outer holder itself still carried it because `expire_locals` postpones outer loop locals,
+        // the holder is dead from that access onward).
+        ab_charge(&mut c, AB_LIVENESS, (cond_end - c.loop_start + 1) * (holders.len() + 1));
+        entry_max := c.loop_frames[frame_idx].entry_max_loan;
+        for h in holders.len() {
+            hl := holders[h];
+            hp := holder_places[h];
+            hname := c.locals[hl].name.clone();
+            scope := c.locals[hl].scope;
+            born := c.locals[hl].born;
+            hty := c.locals[hl].ty;
+            if (scope == 0) || (born >= c.loop_start) {
+                return false;
+            }
+            mut dead_from_start := true;
+            for tk in c.loop_start..cond_end {
+                if lv_use(&mut c, tk, hname) {
+                    dead_from_start = false;
+                    break;
+                }
+            }
+            if dead_from_start && (lv_live(&mut c, hname, body_start, scope, born, !implicit_use(&mut c, hty)) != 0) {
+                dead_from_start = false;
+            }
+            if dead_from_start {
                 continue;
             }
-            if (mode == 0) && !lv_write_like(&mut c, t) {
-                continue;
+            if loan_conflict {
+                return false;
             }
-            for h in holders.len() {
-                hl := holders[h];
-                hname := c.locals[hl].name.clone();
-                scope := c.locals[hl].scope;
-                born := c.locals[hl].born;
-                hty := c.locals[hl].ty;
-                if (scope == 0) || (born >= c.loop_start) {
-                    return false;
+            mut has_covering_entry := false;
+            mut entry_witness_ok := true;
+            for bk in c.bonds.len() {
+                bl := c.bonds[bk].loan;
+                if bl > entry_max { continue; }
+                mut in_before := false;
+                for bi in before.len() {
+                    if before[bi] == bl { in_before = true; break; }
                 }
-                live := lv_live(&mut c, hname, t, scope, born, !implicit_use(&mut c, hty));
-                if live != 0 {
-                    return false;
+                if !in_before { continue; }
+                bh := c.bonds[bk].holder;
+                bst := ownership::status(&entry, bh);
+                if (bst != 1) && (bst != 3) { continue; }
+                ov_anc := ownership::ancestor(&c.check, bh, hp);
+                ov_sub := !ov_anc && ownership::ancestor(&c.check, hp, bh);
+                if !ov_anc && !ov_sub { continue; }
+                has_covering_entry = true;
+                for ni in now.len() {
+                    if now[ni] == bl {
+                        entry_witness_ok = false;
+                        break;
+                    }
                 }
+                if !entry_witness_ok { break; }
+                // Check every conflicting write access to `source`:
+                for cwi in c_writes.len() {
+                    wi := c_writes[cwi];
+                    w_at := c.loop_frames[frame_idx].writes[wi].at;
+                    w_n := c.loop_frames[frame_idx].writes[wi].live_loan.len();
+                    mut held_self := false;
+                    for lj in w_n {
+                        if c.loop_frames[frame_idx].writes[wi].live_loan[lj] != bl { continue; }
+                        lh := c.loop_frames[frame_idx].writes[wi].live_holder[lj];
+                        lp := c.loop_frames[frame_idx].writes[wi].live_pinned[lj];
+                        if (lp != 0) || (!ownership::ancestor(&c.check, lh, hp) && !ownership::ancestor(&c.check, hp, lh)) {
+                            entry_witness_ok = false;
+                            break;
+                        }
+                        held_self = true;
+                    }
+                    if !entry_witness_ok { break; }
+                    if held_self {
+                        if (w_at < c.loop_start) || (w_at >= c.loop_end)
+                            || (lv_live(&mut c, hname, w_at, scope, born, !implicit_use(&mut c, hty)) != 0) {
+                            entry_witness_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !entry_witness_ok { break; }
+                // Check every conflicting read access to `source` (when `mode != 0`):
+                for cri in c_reads.len() {
+                    ri := c_reads[cri];
+                    r_at := c.loop_frames[frame_idx].reads[ri].at;
+                    r_n := c.loop_frames[frame_idx].reads[ri].live_loan.len();
+                    mut held_self := false;
+                    for lj in r_n {
+                        if c.loop_frames[frame_idx].reads[ri].live_loan[lj] != bl { continue; }
+                        lh := c.loop_frames[frame_idx].reads[ri].live_holder[lj];
+                        lp := c.loop_frames[frame_idx].reads[ri].live_pinned[lj];
+                        if (lp != 0) || (!ownership::ancestor(&c.check, lh, hp) && !ownership::ancestor(&c.check, hp, lh)) {
+                            entry_witness_ok = false;
+                            break;
+                        }
+                        held_self = true;
+                    }
+                    if !entry_witness_ok { break; }
+                    if held_self {
+                        if (r_at < c.loop_start) || (r_at >= c.loop_end)
+                            || (lv_live(&mut c, hname, r_at, scope, born, !implicit_use(&mut c, hty)) != 0) {
+                            entry_witness_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !entry_witness_ok { break; }
+            }
+            if !has_covering_entry || !entry_witness_ok {
+                return false;
             }
         }
     }
@@ -11187,6 +11589,7 @@ fn view_bonds(c: &mut C, slot: u64, source: u64, mode: u64, copied_ref: bool) {
                         fail(&mut c, "unique field reborrow through readonly frame");
                     }
                     parent := authority_loan(&mut c, authority, root);
+                    loop_record_access(&mut c, root, true);
                     if ownership::access_loan(&c.check, parent, root, 1) != 0 {
                         borrow_context(&mut c, root, "mutably borrow");
                         readonly_context(&mut c, authority, root, "mutably borrow");
@@ -11898,11 +12301,13 @@ fn observe(c: &mut C, slot: u64) {
         if loan == 0 {
             fail(&mut c, "access has no live reference authority");
         }
+        loop_record_access(&mut c, place, false);
         if ownership::access_loan(&c.check, loan, place, 0) != 0 {
             borrow_context(&mut c, place, "access");
             fail(&mut c, "reference access conflicts with active borrow");
         }
     } else {
+        loop_record_access(&mut c, place, false);
         code := ownership::read(&c.check, place);
         if code != 0 {
             pointer_conflict(&mut c, place, "use", 1);
@@ -11928,6 +12333,7 @@ fn observe(c: &mut C, slot: u64) {
                 if ((guard == 0) || (guard == 1)) && ownership::ancestor(&c.check, h, place) {
                     if loan_live(&mut c, loan) != 0 {
                         checked = 1;
+                        loop_record_access(&mut c, ownership::loan_source(&c.check, loan), false);
                         if ownership::use_loan_read(&c.check, loan) != 0 {
                             fail(&mut c, "reference is suspended or expired");
                         }
@@ -11950,6 +12356,7 @@ fn observe(c: &mut C, slot: u64) {
                     if (guard == 0) || (guard == 1) {
                         if loan_live(&mut c, loan) != 0 {
                             checked = 1;
+                            loop_record_access(&mut c, ownership::loan_source(&c.check, loan), false);
                             if ownership::use_loan_read(&c.check, loan) != 0 {
                                 fail(&mut c, "reference is suspended or expired");
                             }
@@ -12012,6 +12419,7 @@ fn capture_authority(c: &mut C, place: u64) {
             guard := c.bonds[j - 1].guard;
             if guard == 0 {
                 if ownership::ancestor(&c.check, place, holder) {
+                    loop_record_access(&mut c, ownership::loan_source(&c.check, loan), false);
                     if ownership::use_loan(&c.check, loan, 0) != 0 {
                         fail(&mut c, "captured authority is suspended");
                     }
@@ -13016,6 +13424,7 @@ fn move_out(c: &mut C, v: Val) {
     via := r.via;
     place := r.place;
     if place != 0 {
+        loop_record_access(&mut c, place, true);
         capture_authority(&mut c, place);
         if ownership::take(&mut c.check, place) != 0 {
             pointer_conflict(&mut c, place, "move", 0);
@@ -40643,6 +41052,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         bonds: []Bond(),
         pointers: []Pointer(),
         loan_at: []u64(),
+        loan_origin: []u64(),
         move_at: []u64(),
         origins: []Origin(),
         scope_end: s.scope_end,
@@ -42427,6 +42837,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
     bonds_swapped(&mut c);
     c.pointers.clear();
     c.loan_at.clear();
+    c.loan_origin.clear();
     c.move_at.clear();
     c.origins.clear();
     c.loop_frames.clear();
@@ -58402,6 +58813,25 @@ fn fx_site_loc(c: &mut C, file: u64, pos: u64) -> []u8 {
     return out;
 }
 
+fn fx_site_note(c: &mut C, leaf: &[u8], file: u64, pos: u64) -> []u8 {
+    if (file == 0) || !same(leaf, "rt_abort") {
+        return []u8();
+    }
+    saved_file := c.file;
+    saved_pos := c.pos;
+    load_file(&mut c, file);
+    mut out := []u8();
+    if is_at(&mut c, pos, "match") {
+        out = copy_bytes("defensive invalid-discriminant guard on integer-backed enum match (add a `_` arm or use an untyped enum)");
+    }
+    if saved_file != 0 {
+        load_file(&mut c, saved_file);
+    }
+    c.file = saved_file;
+    c.pos = saved_pos;
+    return out;
+}
+
 fn fx_off_collect(c: &mut C, root: u64, eff: u64, source: &[u64]) -> ([]FxOffender, []FxOffBranch, []u64) {
     n := c.fx_syms.len();
     (first, next) := fx_report_edges(&c);
@@ -58719,6 +59149,11 @@ fn fx_off_report(c: &mut C, eff: u64, root_decl: u64, root_k: u64, source: &[u64
             fx_json_str(&mut out, br_lbl);
             push_bytes(&mut out, ",\"location\":");
             fx_json_str(&mut out, loc);
+            note := fx_site_note(&mut c, o.leaf, o.site_file, o.site_pos);
+            if note.len() != 0 {
+                push_bytes(&mut out, ",\"note\":");
+                fx_json_str(&mut out, note);
+            }
             push_bytes(&mut out, ",\"path\":[");
             for j in nodes.len() {
                 if j != 0 { out.push(44); }
@@ -58788,6 +59223,11 @@ fn fx_off_report(c: &mut C, eff: u64, root_decl: u64, root_k: u64, source: &[u64
         if loc.len() != 0 {
             push_bytes(&mut text, "\n     at: ");
             push_bytes(&mut text, loc);
+        }
+        note := fx_site_note(&mut c, o.leaf, o.site_file, o.site_pos);
+        if note.len() != 0 {
+            push_bytes(&mut text, "\n     note: ");
+            push_bytes(&mut text, note);
         }
         text.push(10);
     }
@@ -60088,6 +60528,9 @@ fn fx_report(c: &mut C) {
                     push_bytes(&mut msg, "\n = integer overflow is not ruled out; add a `requires` upper bound, guard the operands, or handle `None` from `");
                     push_bytes(&mut msg, checked);
                     push_bytes(&mut msg, "`");
+                    hint_added = true;
+                } else if is_at(&mut c, at_pos, "match") {
+                    push_bytes(&mut msg, "\n = integer-backed (`enum E: uN`) match without a trailing `_` arm emits a defensive invalid-discriminant guard (`rt_abort`); add a `_` arm or use an untyped enum");
                     hint_added = true;
                 }
             }
@@ -65747,6 +66190,7 @@ fn slice_bind_ref(c: &mut C, slot: u64, v_slot: u64, x_slot: u64, mode: u64) {
             sp := place_of(&mut c, slot);
             if (vp != 0) && (sp != 0) && has_bonds(&mut c, vp) {
                 transfer_bonds(&mut c, vp, sp);
+                loop_record_access(&mut c, vp, true);
                 _ := ownership::take(&mut c.check, vp);
                 return;
             }
@@ -65955,6 +66399,7 @@ fn reborrow_view_as(c: &mut C, v: Val, vty: u64) -> Val {
         sp := place_of(&mut c, slot);
         if (vp != 0) && (sp != 0) && has_bonds(&mut c, vp) {
             transfer_bonds(&mut c, vp, sp);
+            loop_record_access(&mut c, vp, true);
             _ := ownership::take(&mut c.check, vp);
             return val(slot, vty);
         }
@@ -67657,6 +68102,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                     if !given {
                         mp := member_place(&mut c, uplace, k, fty);
                         if affine(&mut c, fty) {
+                            loop_record_access(&mut c, mp, true);
                             if ownership::take(&mut c.check, mp) != 0 {
                                 c.pos = update_at;
                                 pointer_conflict(&mut c, mp, "move", 0);
@@ -67667,7 +68113,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                                 fail(&mut c, "move of unavailable or borrowed value");
                             }
                             record_move_at(&mut c, mp, update_at);
-                        } else if update_local && (ownership::read(&c.check, mp) != 0) {
+                        } else if update_local && ({ loop_record_access(&mut c, mp, false); ownership::read(&c.check, mp) != 0 }) {
                             c.pos = update_at;
                             pointer_conflict(&mut c, mp, "read", 0);
                             borrow_context(&mut c, mp, "read");
@@ -67773,6 +68219,7 @@ fn record_with(c: &mut C, d: u64, explicit: u64, update_base_in: Val, update_at_
                 fty := field_type(&mut c, base_ty, k);
                 if update_local && (c.raw == 0) && (uplace != 0) {
                     mp := member_place(&mut c, uplace, k, fty);
+                    loop_record_access(&mut c, mp, false);
                     if ownership::read(&c.check, mp) != 0 {
                         c.pos = update_at;
                         pointer_conflict(&mut c, mp, "read", 0);
@@ -68994,6 +69441,7 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     bonds_swapped(&mut c);
     saved_pointers := types::take(&mut c.pointers);
     saved_loan_at := types::take(&mut c.loan_at);
+    saved_loan_origin := types::take(&mut c.loan_origin);
     saved_move_at := types::take(&mut c.move_at);
     saved_origins := types::take(&mut c.origins);
     saved_next := types::replace(&mut c.next, 0);
@@ -69114,6 +69562,7 @@ fn resolve_some_call(c: &mut C, template: u64, map: &[u64], expected_some: u64, 
     bonds_swapped(&mut c);
     c.pointers = saved_pointers;
     c.loan_at = saved_loan_at;
+    c.loan_origin = saved_loan_origin;
     c.move_at = saved_move_at;
     c.origins = saved_origins;
     c.next = saved_next;
@@ -72305,6 +72754,7 @@ fn call_conflict(c: &mut C, slot: u64) {
     if authority_of(&mut c, slot) != 0 {
         return;
     }
+    loop_record_access(&mut c, place, true);
     if ownership::read(&c.check, place) == 3 {
         fail(
             &mut c,
@@ -76123,6 +76573,16 @@ fn record_loan_at(c: &mut C, loan: u64, at: u64) {
     c.loan_at[loan - 1] = at;
     return;
 }
+fn record_loan_origin(c: &mut C, loan: u64, parent: u64) {
+    if loan == 0 {
+        return;
+    }
+    while c.loan_origin.len() < loan {
+        c.loan_origin.push(0);
+    }
+    c.loan_origin[loan - 1] = parent;
+    return;
+}
 fn record_move_at(c: &mut C, place: u64, at: u64) {
     if place == 0 {
         return;
@@ -76149,32 +76609,39 @@ fn lookup_move_at(c: &C, place: u64) -> u64 {
     return 0;
 }
 fn lend(c: &mut C, place: u64, mode: u64) -> u64 {
+    loop_record_access(&mut c, place, mode != 0);
     if mode == 1 {
         pv_lent(&mut c, place);
     }
     loan := ownership::borrow_place(&mut c.check, place, mode);
     if loan != 0 {
         record_loan_at(&mut c, loan, borrow_tok(&mut c));
+        record_loan_origin(&mut c, loan, 0);
     }
     return loan;
 }
 fn relend_place(c: &mut C, parent: u64, place: u64, mode: u64) -> u64 {
+    loop_record_access(&mut c, place, mode != 0);
+    loop_record_access(&mut c, ownership::loan_source(&c.check, parent), mode != 0);
     if mode == 1 {
         pv_lent(&mut c, place);
     }
     loan := ownership::reborrow_place(&mut c.check, parent, place, mode);
     if loan != 0 {
         record_loan_at(&mut c, loan, borrow_tok(&mut c));
+        record_loan_origin(&mut c, loan, parent);
     }
     return loan;
 }
 fn relend(c: &mut C, parent: u64, mode: u64) -> u64 {
+    loop_record_access(&mut c, ownership::loan_source(&c.check, parent), mode != 0);
     if mode == 1 {
         pv_lent(&mut c, ownership::loan_source(&c.check, parent));
     }
     loan := ownership::reborrow(&mut c.check, parent, mode);
     if loan != 0 {
         record_loan_at(&mut c, loan, borrow_tok(&mut c));
+        record_loan_origin(&mut c, loan, parent);
     }
     return loan;
 }
@@ -79861,7 +80328,7 @@ fn adopt_value(c: &mut C, initial: Val, start: u64, end: u64, expected: u64) -> 
         exp_base := base_type(&mut c, expected);
         val_base := base_type(&mut c, v.ty);
         if (ty_kind(&mut c, exp_base) == 33) && (ty_kind(&mut c, val_base) != 33) && (ty_kind(&mut c, val_base) != 9) {
-            fail_at(&mut c, start, "construct an owned interface object explicitly with `^value`");
+            fail_at(&mut c, start, "construct an owned interface object explicitly with `Box::new(value)` as `Box<dyn ...>`");
         }
         if (ty_kind(&mut c, exp_base) == 33) && (ty_kind(&mut c, val_base) == 33) && (same_type(&mut c, val_base, exp_base) == 0) && (dyn_converts(&mut c, val_base, exp_base) != 0) {
             return move_as(&mut c, v, expected);
@@ -81579,6 +82046,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
     bonds_swapped(&mut c);
     saved_pointers := types::take(&mut c.pointers);
     saved_loan_at := types::take(&mut c.loan_at);
+    saved_loan_origin := types::take(&mut c.loan_origin);
     saved_move_at := types::take(&mut c.move_at);
     saved_origins := types::take(&mut c.origins);
     saved_next := types::replace(&mut c.next, 0);
@@ -81705,6 +82173,7 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
     bonds_swapped(&mut c);
     c.pointers = saved_pointers;
     c.loan_at = saved_loan_at;
+    c.loan_origin = saved_loan_origin;
     c.move_at = saved_move_at;
     c.origins = saved_origins;
     c.next = saved_next;
@@ -82060,7 +82529,7 @@ fn capture_given_away(c: &mut C, name: &[u8], from: u64, to: u64, ty: u64) -> bo
         pk := kind_at(&mut c, i - 1);
         nk := kind_at(&mut c, i + 1);
         // A field name, a borrow, a dereference (`r.*` is lexed with its star first), a label.
-        if (pk == 46) || (pk == 260) || (pk == 38) || (pk == 281) || (nk == 58) || (nk == 260) {
+        if (pk == 46) || (pk == 260) || (pk == 38) || (pk == 281) || ((nk == 58) && !lv_colon_in_brackets(&c, i)) || (nk == 260) {
             continue;
         }
         if nk == 40 {
@@ -82588,7 +83057,7 @@ fn closure_literal(c: &mut C) -> Val {
                 }
             }
             nk := kind_at(&mut c, i + 1);
-            if (nk == 58) || (nk == 260) {
+            if ((nk == 58) && !lv_colon_in_brackets(&c, i)) || (nk == 260) {
                 skip = 1;
             }
             if skip == 0 {
@@ -83707,6 +84176,7 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
     bonds_swapped(&mut c);
         c.pointers = []Pointer();
         c.loan_at = []u64();
+        c.loan_origin = []u64();
         c.move_at = []u64();
         c.origins = []Origin();
         c.loop_frames = []LoopFrame();
@@ -87940,6 +88410,29 @@ fn pat_check_obligations(c: &mut C, a: &patterns::PatArena, sa: &patterns::Shape
         }
         return;
     }
+    if pk == patterns::PAT_SLICE {
+        sk := ty_kind(&mut c, ty);
+        if (sk == 27) || (sk == 5) {
+            return;
+        }
+        elem_ty := pat_slice_elem_ty(&mut c, ty);
+        for i in p.kids.len() {
+            pat_check_obligations(&mut c, a, sa, ma, p.kids[i], elem_ty, byref, false, 0, prior_rows);
+        }
+        if (p.flags & patterns::PF_SLICE_REST) != 0 {
+            mut may_drop := true;
+            if is_array(&mut c, ty) && (p.kids.len() >= array_len(&mut c, ty)) {
+                may_drop = false;
+            }
+            if may_drop {
+                ob := obligation(&mut c, elem_ty);
+                if ob != 0 {
+                    pat_fail_obligation(&mut c, elem_ty, ob, p.at);
+                }
+            }
+        }
+        return;
+    }
     if pk == patterns::PAT_TYPE {
         if (p.flags & patterns::PF_TYPE_WILD) != 0 {
             if holds_linear(&mut c, p.resolved_sub_ty) {
@@ -89411,6 +89904,7 @@ fn unified_match(c: &mut C) {
 
     if need_trap {
         mark(&mut c, trap_lbl);
+        c.pos = if (scrut_at > 0) && is_at(&mut c, scrut_at - 1, "match") { scrut_at - 1 } else { scrut_at };
         invoke(&mut c, "rt_abort", []u64());
     }
     // No dead `rt_abort` on untyped enums: match is verified exhaustive by Maranget!
@@ -89891,7 +90385,11 @@ fn unified_loop(
         val_ty: NO_TYPE,
         val_at: 0,
         val_target: 0,
-        val_target_set: 0
+        val_target_set: 0,
+        entry_max_loan: c.check.loans.len(),
+        writes: []LoopAccess(),
+        reads: []LoopAccess(),
+        cont_checks: []LoopContCheck()
     });
     loop_at := pv_loop_mark(&c);
     old_spec_open := c.pv_spec_open;
@@ -90038,6 +90536,7 @@ fn unified_loop(
             fail_backedge(&mut c, "loop backedge consumes entry storage");
         }
     }
+    loop_check_conts(&mut c);
     jump(&mut c, "jmp", head);
     if has_pat {
         body_exit := ownership::snapshot(&c.check);
@@ -90066,7 +90565,7 @@ fn unified_loop(
             ownership::merge(&mut c.check, &entry);
         }
     }
-    popped := c.loop_frames.pop() ?? panic("c.loop_frames is not empty");
+    popped := loop_pop_frame(&mut c);
     if popped.hasbreak != 0 {
         if endless {
             ownership::restore(&mut c.check, &popped.breaks);
@@ -97228,6 +97727,7 @@ fn success_members(c: &mut C, ty: u64) -> u64 {
 fn absent_success(c: &mut C, slot: u64) {
     place := place_of(&mut c, slot);
     if place != 0 {
+        loop_record_access(&mut c, place, true);
         ownership::take(&mut c.check, place);
         record_move_at(&mut c, place, borrow_tok(&mut c));
     }
@@ -97701,6 +98201,7 @@ fn coalesce(c: &mut C, left: Val, at: u64) -> Val {
             if c.raw == 0 {
                 require_type(&mut c, v.ty, ok_ty);
                 // A non-exiting fallback supplies its own value to the same join place.
+                loop_record_access(&mut c, dst_place, true);
                 ownership::initialize(&mut c.check, dst_place);
             }
             store_join_word(&mut c, v, slot, dst_place, &mut tgt, &mut tset);
@@ -105019,7 +105520,11 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
             val_ty: NO_TYPE,
             val_at: 0,
             val_target: 0,
-            val_target_set: 0
+            val_target_set: 0,
+            entry_max_loan: c.check.loans.len(),
+            writes: []LoopAccess(),
+            reads: []LoopAccess(),
+            cont_checks: []LoopContCheck()
         });
         mark(&mut c, head);
         mut has_args := []Val();
@@ -105048,6 +105553,7 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
                 fail_backedge(&mut c, "loop backedge consumes entry storage");
             }
         }
+        loop_check_conts(&mut c);
         if c.terminated != 0 {
             ownership::restore(&mut c.check, &entry);
         } else {
@@ -105056,7 +105562,7 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
         mark(&mut c, step);
         jump(&mut c, "jmp", head);
         mark(&mut c, end);
-        lf := c.loop_frames.pop() ?? panic("c.loop_frames is not empty");
+        lf := loop_pop_frame(&mut c);
         c.hasbreak = lf.hasbreak;
         if c.hasbreak != 0 {
             ownership::merge(&mut c.check, &lf.breaks);
@@ -105137,7 +105643,11 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
         val_ty: NO_TYPE,
         val_at: 0,
         val_target: 0,
-        val_target_set: 0
+        val_target_set: 0,
+        entry_max_loan: c.check.loans.len(),
+        writes: []LoopAccess(),
+        reads: []LoopAccess(),
+        cont_checks: []LoopContCheck()
     });
     mark(&mut c, head);
     get(&mut c, e, "%rcx");
@@ -105181,13 +105691,14 @@ fn map_loop(c: &mut C, name: &[u8], value_name: &[u8], map: Val, loopbase: u64) 
             fail_backedge(&mut c, "loop backedge consumes entry storage");
         }
     }
+    loop_check_conts(&mut c);
     // A body that always returns or continues reaches the exit only through the entry state.
     if c.terminated != 0 {
         ownership::restore(&mut c.check, &entry);
     } else {
         ownership::merge(&mut c.check, &entry);
     }
-    mpopped := c.loop_frames.pop() ?? panic("c.loop_frames is not empty");
+    mpopped := loop_pop_frame(&mut c);
     if mpopped.hasbreak != 0 {
         ownership::merge(&mut c.check, &mpopped.breaks);
     }
@@ -105390,6 +105901,7 @@ fn local_type_item(c: &mut C) {
         sv_bonds := types::take(&mut c.bonds);
         sv_pointers := types::take(&mut c.pointers);
         sv_loan_at := types::take(&mut c.loan_at);
+        sv_loan_origin := types::take(&mut c.loan_origin);
         sv_move_at := types::take(&mut c.move_at);
         sv_origins := types::take(&mut c.origins);
         sv_loop_frames := types::take(&mut c.loop_frames);
@@ -105459,6 +105971,7 @@ fn local_type_item(c: &mut C) {
         c.bonds = sv_bonds;
         c.pointers = sv_pointers;
         c.loan_at = sv_loan_at;
+        c.loan_origin = sv_loan_origin;
         c.move_at = sv_move_at;
         c.origins = sv_origins;
         c.loop_frames = sv_loop_frames;
@@ -105533,6 +106046,7 @@ fn local_generic_fn(c: &mut C) {
     sv_bonds := types::take(&mut c.bonds);
     sv_pointers := types::take(&mut c.pointers);
     sv_loan_at := types::take(&mut c.loan_at);
+    sv_loan_origin := types::take(&mut c.loan_origin);
     sv_move_at := types::take(&mut c.move_at);
     sv_origins := types::take(&mut c.origins);
     sv_loop_frames := types::take(&mut c.loop_frames);
@@ -105569,6 +106083,7 @@ fn local_generic_fn(c: &mut C) {
     bonds_swapped(&mut c);
     c.pointers = sv_pointers;
     c.loan_at = sv_loan_at;
+    c.loan_origin = sv_loan_origin;
     c.move_at = sv_move_at;
     c.origins = sv_origins;
     c.loop_frames = sv_loop_frames;
@@ -105960,13 +106475,28 @@ fn break_or_continue(c: &mut C, need_semi: bool) {
         }
     } else {
         target_entry := ownership::snapshot(&c.loop_frames[idx].loopcheck);
-        c.lv_no_replay = (idx + 1 != c.loop_frames.len()).u64();
-        ok := backedge_ok(&mut c, &target_entry);
-        c.lv_no_replay = 0;
-        if !ok {
-            saved_lc := types::replace(&mut c.loopcheck, target_entry);
-            fail_backedge(&mut c, "continue consumes loop-entry storage");
-            c.loopcheck = saved_lc;
+        if idx + 1 == c.loop_frames.len() {
+            code := ownership::backedge(&c.check, &target_entry);
+            if (code == 3) || (code == 4) {
+                c.loop_frames[idx].cont_checks.push(LoopContCheck {
+                    at: at,
+                    state: ownership::snapshot(&c.check),
+                    bonds: c.bonds.clone()
+                });
+            } else if code != 0 {
+                saved_lc := types::replace(&mut c.loopcheck, target_entry);
+                fail_backedge(&mut c, "continue consumes loop-entry storage");
+                c.loopcheck = saved_lc;
+            }
+        } else {
+            c.lv_no_replay = 1;
+            ok := backedge_ok(&mut c, &target_entry);
+            c.lv_no_replay = 0;
+            if !ok {
+                saved_lc := types::replace(&mut c.loopcheck, target_entry);
+                fail_backedge(&mut c, "continue consumes loop-entry storage");
+                c.loopcheck = saved_lc;
+            }
         }
     }
     jump(&mut c, "jmp", dst);
@@ -106954,7 +107484,11 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
             val_ty: NO_TYPE,
             val_at: 0,
             val_target: 0,
-            val_target_set: 0
+            val_target_set: 0,
+            entry_max_loan: c.check.loans.len(),
+            writes: []LoopAccess(),
+            reads: []LoopAccess(),
+            cont_checks: []LoopContCheck()
         });
         if inclusive != 0 {
             if range_signed != 0 {
@@ -107317,6 +107851,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                 fail_backedge(&mut c, "loop backedge consumes entry storage");
             }
         }
+        loop_check_conts(&mut c);
         // A body that always returns or continues reaches the exit only through the entry state
         // (and any breaks): its dead end state, where `return` dropped every local, must not be
         // merged in.
@@ -107325,7 +107860,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
         } else {
             ownership::merge(&mut c.check, &entry);
         }
-        fpopped := c.loop_frames.pop() ?? panic("c.loop_frames is not empty");
+        fpopped := loop_pop_frame(&mut c);
         if fpopped.hasbreak != 0 {
             ownership::merge(&mut c.check, &fpopped.breaks);
         }
@@ -108220,6 +108755,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
         simd_copy_to(&mut c, target, v.t, ty);
         place := place_of(&mut c, target);
         if place != 0 {
+            loop_record_access(&mut c, place, true);
             ownership::initialize(&mut c.check, place);
         }
     } else if is_array(&mut c, ty) {
@@ -108232,6 +108768,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
             flag := c.resources[old - 1].flag;
             place := place_of(&mut c, target);
             if place != 0 {
+                loop_record_access(&mut c, place, true);
                 ownership::initialize(&mut c.check, place);
             }
             if flag != 0 {
@@ -108262,6 +108799,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
             flag := r.flag;
             place := place_of(&mut c, target);
             if place != 0 {
+                loop_record_access(&mut c, place, true);
                 ownership::initialize(&mut c.check, place);
             }
             if flag != 0 {
@@ -118231,6 +118769,7 @@ pub fn run_compiler() -> u64 {
         bonds: []Bond(),
         pointers: []Pointer(),
         loan_at: []u64(),
+        loan_origin: []u64(),
         move_at: []u64(),
         origins: []Origin(),
         scope_end: 0,
