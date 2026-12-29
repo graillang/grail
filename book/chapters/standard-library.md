@@ -74,16 +74,19 @@ of two or more zero groups as `::`, and an IPv4-mapped address as `::ffff:a.b.c.
 other family, `Ip` is one address of either (`parse` picks the family by the presence of a `:`), and
 `Ipv6::scope`, `Scope::name`, `is_ipv4_mapped` and `ipv4_mapped` classify and unwrap it.
 
-`socket` is the public TCP/UDP API over both families and takes an `ip::Ip`; `net` is only the
-runtime's internal/advanced IPv4 transport below.
+`socket` is the default public TCP/UDP API for all new networking code. It supports both IPv4 and
+IPv6 via `ip::Ip`, takes explicit per-call timeouts (`socket::bind`, `listener.accept(timeout_ms)`,
+`stream.read(&mut buf, timeout_ms)`, `stream.write_all_timeout`), and supports graceful shutdown via
+`listener.shutdown()`.
 
-Which networking API to use: `socket` is the raw descriptor layer (servers that need timeouts and
-fine control: `socket::bind`, `listener.accept(timeout_ms)`, `stream.read(&mut buf, timeout_ms)`);
-`net` is the simpler library layer without timeouts (`net::connect`, `net::bind`, `stream.read`, `listener.accept`); `authority::Net`
-is the capability-checked route (`root.sockets().listen(port) -> authority::Error!Listener`
-binds the same IPv4 listener on all interfaces as `socket::bind(0.0.0.0, port, false)` but records
-the authority grant; its `port() -> authority::Error!u64` is a different type from
-`socket::Listener::port() -> u64`). A server that must shut down gracefully uses `socket::Listener`.
+Which networking API to use: use `socket` directly for ordinary TCP/UDP clients and servers, or
+`authority::Net` when you want capability-checked grants (`root.sockets().listen(port) -> authority::Error!Listener`
+binds the same IPv4 listener on all interfaces as `socket::bind(0.0.0.0, port, false)` while
+recording the authority grant; its `port() -> authority::Error!u64` is a different type from
+`socket::Listener::port() -> u64`). `net` (`net::connect`, `net::bind`) is only the older
+runtime-internal IPv4-only transport: its signatures are shorter because it omits IPv6, per-call
+timeouts, and `shutdown()`, so it is not recommended for new code or servers that need timeouts or
+graceful shutdown.
 
 `stream.read(buffer: &mut [u8], timeout_ms: u64)` reads at most `buffer.len()` bytes into any mutable byte slice (`&mut [u8]`, including `&mut buf[used..]` or an auto-borrowed `&mut []u8` vector) and returns the count:
 `0` means the peer closed the connection, and `TimedOut` when nothing arrived within the timeout
@@ -275,7 +278,6 @@ Port `0` asks the operating system for an unused port, which `port()` reports:
 
 ```grl
 use net;
-use io;
 
 fn client(port: u64) -> u64 {
     mut stream := net::connect("127.0.0.1", port).expect("the server is listening");

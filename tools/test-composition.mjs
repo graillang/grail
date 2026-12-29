@@ -1112,8 +1112,8 @@ fn main() { c := Cfg { a: 10, .. }; println(f"{c.a + c.b}"); }`, { expect: 'ok',
           : name === 'loopguards' ? loopTraps
           : name === 'prior' ? priorTraps
           : name === 'fixed' ? fixedTraps
-          : name === 'bytes' ? [['x', 'index out of bounds'], ['xx', 'index 5 out of bounds for length 5'],
-              ['xxx', 'index out of bounds'], ['xxxx', 'index out of bounds']] : [],
+          : name === 'bytes' ? [['x', 'arithmetic overflow'], ['xx', 'index 5 out of bounds for length 5'],
+              ['xxx', 'arithmetic overflow'], ['xxxx', 'index 9 out of bounds for length 5']] : [],
       });
     }
   }

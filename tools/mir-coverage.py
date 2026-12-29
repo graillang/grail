@@ -11,7 +11,7 @@ from collections import Counter
 from pathlib import Path
 
 
-HEADER = re.compile(r"checks left in the program's own functions: (\d+)")
+HEADER = re.compile(r"checks left in (?:the program's own|all included) functions: (\d+)(?: \(\d+ in program modules, \d+ in library/runtime\))?")
 ROW = re.compile(r"  (\S+)\t(?:([^\t]+):\d+:\d+|\(no location\))\t(\S+)")
 STATS = re.compile(r"mir-stats: lowered=(\d+) skipped=(\d+)")
 SKIP = re.compile(r"  skip (\S+): (.*)")

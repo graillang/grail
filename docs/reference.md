@@ -1436,8 +1436,9 @@ Grail uses stackful green tasks on a work-stealing scheduler rather than `async`
   `stream.write_all(&self, data: &[u8]) -> io::Error!bool` or
   `stream.write_all_timeout(&self, data: &[u8], timeout_ms: u64) -> io::Error!bool` (`&self`
   receiver; `Ok(true)` means every byte was written, `Ok(false)` means a partial write / closed peer,
-  and `Err(io::Error::TimedOut | Cancelled)` reports timeout or scope stop), and consume each handle
-  with `close(self) -> io::Error!()`. For all socket timeouts, `timeout_ms: 0` waits indefinitely (no
+  and `Err(io::Error::TimedOut | Cancelled)` reports timeout or scope stop), stop a listener from
+  accepting new connections and wake any pending `accept` without consuming it via
+  `listener.shutdown(&self) -> io::Error!()`, and consume each handle with `close(self) -> io::Error!()`. For all socket timeouts, `timeout_ms: 0` waits indefinitely (no
   per-call deadline; scope cancellation still wakes it).
 
 ### Data-Parallelism (`lib/pool`), OS Threads (`lib/thread`), `sync`, and `chan`

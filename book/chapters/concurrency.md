@@ -413,12 +413,16 @@ fn fetch(n: u64) -> u64 {
 Cleanup that must still wait runs in `task::shield(ms, f)`: inside it, waits ignore the
 cancellation and answer `TimedOut` once `ms` have passed.
 
-Deadlines belong to scopes, not to calls. `task_scope(body, ms)` gives the scope a deadline
-`ms` milliseconds from now: once it passes, every wait of its tasks answers
-`time::WaitError::TimedOut`. A scope opened inside another keeps the earlier of the two deadlines,
-so a timeout around any piece of code is a nested scope, and no callee can extend its caller's
-deadline. The body's own waits answer too when it runs on a task; on a thread (`main`) only the
-tasks it spawns are bounded.
+Task-scope deadlines apply across a whole scope, while I/O calls can also set a tighter per-call
+timeout. `task_scope(body, ms)` gives the scope a deadline `ms` milliseconds from now: once it
+passes, task waits (`time::sleep_cancellable_ms`, channels, `Condvar`, `join`) answer
+`time::WaitError::TimedOut` and `socket`/`io` waits answer `io::Error::TimedOut`. A scope opened
+inside another keeps the earlier of the two deadlines, so a timeout around any piece of code is a
+nested scope, and neither a nested scope nor a per-call timeout can extend its caller's deadline.
+`socket` operations (`connect`, `accept`, `read`, `write_all_timeout`) additionally accept a
+relative `timeout_ms` (`0` means no per-call limit) to bound a single call and return
+`io::Error::TimedOut` when that call's own limit expires first. The scope body's own waits are
+bounded when it runs on a task; on a thread (`main`) only the tasks it spawns are bounded.
 
 `host::read_file`, `host::write_file`
 and `host::command` inside a green task hand the blocking work to a dedicated OS thread and suspend

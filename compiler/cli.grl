@@ -9517,7 +9517,7 @@ fn build(args: &[[]u8], o: &mut Options) -> u64 {
 fn build_pass(h: &Home, o: &mut Options, diag: &[u8]) -> u64 {
     status := build_pass_inner(&h, &mut o, diag);
     if (status == 0) && (o.report_checks != 0) && (o.release != 0) {
-        return release_checks_report(o.output);
+        return release_checks_report(&h, o.output);
     }
     return status;
 }
@@ -9603,7 +9603,53 @@ fn mov_imm(line: &[u8], reg32: &[u8], reg64: &[u8]) -> u64 {
 // its `.cold` parts) or rt_refine from a program function (`f_*`), counted per function and grouped
 // by kind where the failure code is a constant moved just before the branch (x86-64). A release
 // build has no line tables, so a function is the finest grain the report can name.
-fn release_checks_report(image: &[u8]) -> u64 {
+fn is_std_mod_name(h: &Home, mname: &[u8]) -> bool {
+    if (h.std.len() == 0) || (mname.len() == 0) {
+        return false;
+    }
+    if host::exists(path_join(h.std, cat(mname, ".grl"))) != 0 {
+        return true;
+    }
+    return host::exists(path_join(path_join(h.std, mname), "mod.grl")) != 0;
+}
+fn is_std_mangled_func(h: &Home, func: &[u8]) -> bool {
+    if (func.len() >= 7) && eq(func[0..7], "f_host_") {
+        return true;
+    }
+    if (func.len() < 5) || (func[0] != 102) || (func[1] != 95) {
+        return false;
+    }
+    mut i := 2;
+    mut mlen: u64 = 0;
+    while (i < func.len()) && (func[i] >= 48) && (func[i] <= 57) {
+        mlen = mlen * 10 + (func[i] - 48).u64();
+        i += 1;
+    }
+    if (mlen == 0) || (i >= func.len()) || (func[i] != 95) || (i + 1 + mlen > func.len()) {
+        return false;
+    }
+    mname := func[i + 1..i + 1 + mlen].to_vec();
+    if (mname.len() >= 15) && eq(mname[0..15], ".inherent_type$") {
+        return true;
+    }
+    if (mname.len() > 2) && (mname[0] == 46) {
+        mut d1 := 0;
+        while (d1 < mname.len()) && (mname[d1] != 36) {
+            d1 += 1;
+        }
+        if d1 + 1 < mname.len() {
+            mut d2 := d1 + 1;
+            while (d2 < mname.len()) && (mname[d2] != 36) {
+                d2 += 1;
+            }
+            if d2 > d1 + 1 {
+                return is_std_mod_name(&h, mname[d1 + 1..d2]);
+            }
+        }
+    }
+    return is_std_mod_name(&h, mname);
+}
+fn release_checks_report(h: &Home, image: &[u8]) -> u64 {
     listing := cat(image, ".checks.txt");
     argv := [][]u8[copy("sh"), copy("-c"), copy("exec \"$0\" -d --no-show-raw-insn \"$1\" > \"$2\""), tool("GRAIL_OBJDUMP", "llvm-objdump"), copy(image), listing.clone()];
     if host::command(argv) != 0 {
@@ -9618,6 +9664,7 @@ fn release_checks_report(image: &[u8]) -> u64 {
     mut func := []u8();
     mut recent := [][]u8();
     mut total: u64 = 0;
+    mut user_total: u64 = 0;
     mut a := 0;
     while a < text.len() {
         mut e := a;
@@ -9698,6 +9745,9 @@ fn release_checks_report(image: &[u8]) -> u64 {
         }
         recent = [][]u8();
         total += 1;
+        if !is_std_mangled_func(&h, func) {
+            user_total += 1;
+        }
         mut at := names.len();
         for n in names.len() {
             if eq(item(&names, n), func) {
@@ -9717,7 +9767,12 @@ fn release_checks_report(image: &[u8]) -> u64 {
         ks.append(kind);
         kinds[at] = ks;
     }
-    mut out := cat("checks left in the program's own functions after optimisation (release): ", decimal(total));
+    mut out := cat("checks left in all included functions after optimisation (release): ", decimal(total));
+    out.append(" (");
+    out.append(decimal(user_total));
+    out.append(" in program modules, ");
+    out.append(decimal(total - user_total));
+    out.append(" in library/runtime)");
     out.push(10);
     for n in names.len() {
         // `index index overflow` reads as `index 2, overflow 1`.

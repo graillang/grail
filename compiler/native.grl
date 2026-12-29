@@ -1351,6 +1351,7 @@ struct C {
     report_checks: u64,
     checks_report: []u8,
     checks_count: u64,
+    checks_user_count: u64,
     // 1 when the index the next accessor checks was proved, but --verify-facts keeps the check: the
     // accessor's edge is marked (kind 16), so the check is not a failure the function answers
     // for - as a proved addition's kept check is not (binary).
@@ -4286,6 +4287,9 @@ fn report_check(c: &mut C, func: &[u8], file: u64, line: u64, col: u64, kind: &[
     row.push(10);
     push_bytes(&mut c.checks_report, row);
     c.checks_count = c.checks_count + 1;
+    if (file != 0) && (in_std_dir(&c, site_path(&c, file)) == 0) {
+        c.checks_user_count = c.checks_user_count + 1;
+    }
     return;
 }
 // The number in `movq $K,%REG` on the code line `a..e`, or 0.
@@ -24635,6 +24639,43 @@ fn pv_bind_bounds(c: &mut C, name: &[u8], lo0: u64, hi0: u64) {
                                     pv_add(&mut c.pv_facts, 1, name, y, 0);
                                 }
                             }
+                            mut num_cands := [][]u8();
+                            if pv_digits(n1) {
+                                mut bad1 := 0;
+                                v1 := pv_k_sum(pv_number(n1), o1, &mut bad1);
+                                if (bad1 == 0) && (v1 >= 0) { num_cands.push(decimal_bytes(v1.u64())); }
+                            }
+                            if pv_digits(n2) {
+                                mut bad2 := 0;
+                                v2 := pv_k_sum(pv_number(n2), o2, &mut bad2);
+                                if (bad2 == 0) && (v2 >= 0) { num_cands.push(decimal_bytes(v2.u64())); }
+                            }
+                            for fi in tf.len() {
+                                if (tf[fi].rel <= 2) && pv_digits(tf[fi].b) && (num_cands.len() < 16) {
+                                    num_cands.push(tf[fi].b.clone());
+                                }
+                            }
+                            for fi in ef.len() {
+                                if (ef[fi].rel <= 2) && pv_digits(ef[fi].b) && (num_cands.len() < 24) {
+                                    num_cands.push(ef[fi].b.clone());
+                                }
+                            }
+                            mut best_ub: i64 = -1;
+                            for ci in num_cands.len() {
+                                yv := pv_number(num_cands[ci]);
+                                mut ub_cand: i64 = -1;
+                                if pv_implies_c(&mut c, &tf, 0, n1, num_cands[ci], 0 - o1) && pv_implies_c(&mut c, &ef, 0, n2, num_cands[ci], 0 - o2) {
+                                    if yv > 0 { ub_cand = yv - 1; }
+                                } else if pv_implies_c(&mut c, &tf, 1, n1, num_cands[ci], 0 - o1) && pv_implies_c(&mut c, &ef, 1, n2, num_cands[ci], 0 - o2) {
+                                    ub_cand = yv;
+                                }
+                                if (ub_cand >= 0) && ((best_ub < 0) || (ub_cand < best_ub)) {
+                                    best_ub = ub_cand;
+                                }
+                            }
+                            if best_ub >= 0 {
+                                pv_add(&mut c.pv_facts, 1, name, decimal_bytes(best_ub.u64()), 0);
+                            }
                         }
                     }
                 }
@@ -42304,6 +42345,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         report_checks: s.report_checks,
         checks_report: []u8(),
         checks_count: s.checks_count,
+        checks_user_count: s.checks_user_count,
         fx_verified_index: s.fx_verified_index,
         dyn_result_seen: s.dyn_result_seen,
         proved_label: s.proved_label,
@@ -106016,6 +106058,25 @@ fn index_target_array(c: &mut C, start: u64, op: u64) -> u64 {
         while (ty_kind(&mut c, ty) == 7) || (ty_kind(&mut c, ty) == 38) {
             ty = ty_arg(&mut c, ty);
         }
+        if (kind_at(&mut c, p) == 46) && (p + 1 < op) && (ty_kind(&mut c, ty) == 8) {
+            fname := tok_text(&mut c, p + 1);
+            decl := ty_arg(&mut c, ty);
+            first := c.decls[decl].first;
+            count := c.decls[decl].count;
+            mut found_field := count;
+            for fi in count {
+                if same(c.fields[first + fi].name, fname) {
+                    found_field = fi;
+                    break;
+                }
+            }
+            if found_field == count {
+                return NO_TYPE;
+            }
+            ty = field_type(&mut c, ty, found_field);
+            p += 2;
+            continue;
+        }
         if kind_at(&mut c, p) != 91 {
             return NO_TYPE;
         }
@@ -106023,6 +106084,8 @@ fn index_target_array(c: &mut C, start: u64, op: u64) -> u64 {
             ty = array_elem(&mut c, ty);
         } else if (ty_kind(&mut c, ty) == 6) || (ty_kind(&mut c, ty) == 27) {
             ty = ty_arg(&mut c, ty);
+        } else if (ty_kind(&mut c, ty) == 3) || (ty_kind(&mut c, ty) == 5) {
+            ty = int_type(&mut c, 8, 0);
         } else if is_map_type(&mut c, ty) {
             ty = type_args(&mut c, ty)[1];
         } else {
@@ -106044,7 +106107,7 @@ fn index_target_array(c: &mut C, start: u64, op: u64) -> u64 {
         }
         p += 1;
     }
-    if is_array(&mut c, ty) || is_map_type(&mut c, ty) {
+    if is_array(&mut c, ty) || is_map_type(&mut c, ty) || (ty_kind(&mut c, ty) == 18) || is_float(&mut c, ty) {
         return ty;
     }
     return NO_TYPE;
@@ -106385,24 +106448,25 @@ fn index_assignment(c: &mut C) {
         c.lit_negative = ln;
         u := int_type(&mut c, 8, 0);
         if c.raw == 0 {
+            v = adopt_value(&mut c, v, vstart, vend, u);
             if (c.lit_start == vstart) && (c.lit_end == vend) && ((v.ty == 0) || is_ascii_char_lit(&mut c, v.ty, vstart, vend)) {
                 if adopt_literal(&mut c, vstart, vend, u) {
                     v = val(v.t, u);
                 }
             }
-            if v.ty != u {
-                require_type(&mut c, v.ty, 0);
+            if operator == 61 {
+                require_type(&mut c, v.ty, u);
             }
         }
         if operator != 61 {
             old := invoke(&mut c, "rt_atb", two(x.t, index.t));
-            v = compound_value(&mut c, op, old, val(v.t, 0), 0, oppos);
+            v = compound_value(&mut c, op, old, v, if c.raw == 0 { u } else { 0 }, oppos);
         }
         require_write(&mut c, x.t);
         mut args := two(x.t, index.t);
         args.push(v.t);
-        // A u64 value must fit in a byte; u8 values always do.
-        if v.ty != u {
+        // Safe code requires u8 strictly above; raw runtime code may still store a u64 byte.
+        if (c.raw != 0) && (v.ty != u) {
             ok := label(&mut c);
             cmp_imm_branch(&mut c, v.t, 256, "jb", mir::CC_LT, ok);
             site_kind(&mut c, 11);
@@ -121292,6 +121356,7 @@ pub fn run_compiler() -> u64 {
         report_checks: 0,
         checks_report: []u8(),
         checks_count: 0,
+        checks_user_count: 0,
         fx_verified_index: 0,
         dyn_result_seen: 0,
         proved_label: 0,
@@ -123165,8 +123230,13 @@ pub fn run_compiler() -> u64 {
         jobs::phase("optimised");
         tabled := site_table(&mut c, out);
         if c.report_checks != 0 {
-            mut head := copy_bytes("checks left in the program's own functions: ");
+            mut head := copy_bytes("checks left in all included functions: ");
             decimal(&mut head, c.checks_count);
+            push_bytes(&mut head, " (");
+            decimal(&mut head, c.checks_user_count);
+            push_bytes(&mut head, " in program modules, ");
+            decimal(&mut head, c.checks_count - c.checks_user_count);
+            push_bytes(&mut head, " in library/runtime)");
             head.push(10);
             host::print(head);
             host::print(c.checks_report);

@@ -11,7 +11,7 @@ import unittest
 
 
 TOOL = Path(__file__).resolve().with_name("mir-coverage.py")
-HEADER = "checks left in the program's own functions: "
+HEADER = "checks left in all included functions: "
 MIR = "; grail mir 1.0 module grail\n"
 
 
@@ -158,7 +158,7 @@ class Coverage(unittest.TestCase):
             ("native.log", checks() + "  f\tsrc:3:4\tindex\n", "extra row"),
             ("native.log", HEADER + "1\n  f\tbad\tindex\n", "expected residual"),
             ("native.log", checks("f") + checks("f"), "multiple units"),
-            ("native.log", "checks left in the program's own functions after optimisation (release): 1\n", "format"),
+            ("native.log", "checks left in all included functions after optimisation (release): 1 (1 in program modules, 0 in library/runtime)\n", "format"),
             ("mir.log", "mir-stats: lowered=1 skipped=1\n", "counts disagree"),
             ("mir.log", "mir-stats: lowered=0 skipped=0\n", "counts disagree"),
             ("mir.s.mir", MIR + "fn @f() -> void {\nbb0:\n", "truncated"),

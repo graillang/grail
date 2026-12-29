@@ -3255,4 +3255,45 @@ fn main() { f(); }
   rmSync(t37dir, { recursive: true, force: true });
   checks += 2;
 }
+// Trial 38 C3 + Z1 + Z2: release cast trap points to the cast line (not an earlier statement),
+// byte-slice `if` literal assignment has no panic effect, and `--report checks` names scope cleanly.
+{
+  const t38dir = mkdtempSync(join(tmpdir(), 'grail-t38-'));
+  const castPath = join(t38dir, 'cast.grl');
+  writeFileSync(castPath, 'fn byte(x: u64) -> u8 {\n    x.u8()\n}\nfn main() {\n    println("before");\n    n := byte(256);\n    println(f"{n}");\n}\n');
+  const devBin = join(t38dir, 'cast-dev');
+  const bd = spawnSync(grail, ['build', '--no-cache', castPath, '-o', devBin], { cwd: t38dir, encoding: 'utf8', timeout: 120_000 });
+  assert.equal(bd.status, 0, bd.stdout + bd.stderr);
+  const rd = execute(devBin, []);
+  assert.notEqual(rd.status, 0, 'C3 dev cast trap must exit nonzero');
+  assert.ok(String(rd.stderr).includes('cast.grl:2:5'), `C3 dev trap must point to cast.grl:2:5:\n${rd.stderr}`);
+  if (spawnSync('clang', ['--version']).status === 0) {
+    const relBin = join(t38dir, 'cast-rel');
+    const br = spawnSync(grail, ['build', '--no-cache', '--release', castPath, '-o', relBin], { cwd: t38dir, encoding: 'utf8', timeout: 300_000 });
+    assert.equal(br.status, 0, br.stdout + br.stderr);
+    const rr = execute(relBin, []);
+    assert.notEqual(rr.status, 0, 'C3 release cast trap must exit nonzero');
+    assert.ok(String(rr.stderr).includes('cast.grl:2:5'), `C3 release trap must point to cast.grl:2:5:\n${rr.stderr}`);
+    assert.ok(!String(rr.stderr).includes('cast.grl:5:'), `C3 release trap must not blame line 5:\n${rr.stderr}`);
+  }
+
+  const flagPath = join(t38dir, 'flag.grl');
+  writeFileSync(flagPath, '$no_alloc fn put(out: &mut [u8], ok: bool) {\n    if out.len() == 0 { return; }\n    out[0] = if ok { 1 } else { 0 };\n}\nfn main() {\n    mut buf: [1]u8 = [0];\n    put(&mut buf, true);\n}\n');
+  const rf = spawnSync(grail, ['check', '--no-cache', flagPath, '--report', 'effects:main::put'], { cwd: t38dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rf.status, 0, rf.stdout + rf.stderr);
+  assert.ok(rf.stdout.includes('no inferred dependencies found') && rf.stdout.includes('main::put: computed alloc 0 panic 0'), `Z1: put must report panic 0:\n${rf.stdout}`);
+
+  const emptyPath = join(t38dir, 'empty.grl');
+  writeFileSync(emptyPath, 'fn main() {}\n');
+  const cd = spawnSync(grail, ['build', '--no-cache', emptyPath, '--report', 'checks', '-o', join(t38dir, 'empty-dev')], { cwd: t38dir, encoding: 'utf8', timeout: 120_000 });
+  assert.equal(cd.status, 0, cd.stdout + cd.stderr);
+  assert.ok(cd.stdout.includes('checks left in all included functions:') && cd.stdout.includes('(0 in program modules,'), `Z2 dev heading must distinguish program vs library/runtime:\n${cd.stdout}`);
+  if (spawnSync('clang', ['--version']).status === 0) {
+    const cr = spawnSync(grail, ['build', '--no-cache', '--release', emptyPath, '--report', 'checks', '-o', join(t38dir, 'empty-rel')], { cwd: t38dir, encoding: 'utf8', timeout: 300_000 });
+    assert.equal(cr.status, 0, cr.stdout + cr.stderr);
+    assert.ok(cr.stdout.includes('checks left in all included functions after optimisation (release):') && cr.stdout.includes('(0 in program modules,'), `Z2 release heading must distinguish program vs library/runtime:\n${cr.stdout}`);
+  }
+  rmSync(t38dir, { recursive: true, force: true });
+  checks += 4;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

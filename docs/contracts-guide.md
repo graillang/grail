@@ -12,7 +12,7 @@ This guide uses audio kernels adapted from `tests/design-completion/phase7-daw-1
 from Mothership's `dspbuf` and `flowdsp` modules) as worked examples. Across the fixture's 12
 kernels, **12 contract lines** (1 struct predicate + 11 function `requires`) discharge most
 bounds and overflow checks. On the current compiler, `grail build ... --report checks` still
-reports residual checks: 403 in the program's own functions in dev (including 12 lines on the six
+reports residual checks: 403 across all included functions in dev (including 12 lines on the six
 `f_4_main_*` kernels, e.g. `f_4_main_shp_interp` has an `overflow` at 298:25 and a `refinement`,
 and `f_4_main_ring_read_ch` has three `overflow` entries at 364:25 plus a `refinement`), and 416
 after optimisation in release (including 10 checks across those six kernels). The checked-in
