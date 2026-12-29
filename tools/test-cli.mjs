@@ -3413,8 +3413,21 @@ fn main() { f(); }
   assert.notEqual(rt45bad.status, 0, 'T45 immutable out[..].store_u16_be must be rejected');
   assert.ok((rt45bad.stdout + rt45bad.stderr).includes('E0005'), `T45 imm diagnostic:\n${rt45bad.stdout}${rt45bad.stderr}`);
 
+  // Trial 48 PM-1: short closure assert fmt --check + check --deny-warnings + value-expr diagnostic
+  const t48ok = join(t44dir, 't48_short_assert.grl');
+  writeFileSync(t48ok, 'fn visit<F: Fn(u64, &str)>(f: F) {\n    f(42, "ok");\n}\n\nfn main() {\n    task_scope(|sc| {\n        sc.spawn(|| assert(true));\n    });\n    visit(|k, v| assert(k == 42 && v == "ok"));\n}\n');
+  const rt48fmt = spawnSync(grail, ['fmt', '--check', t48ok], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt48fmt.status, 0, `T48 short closure assert fmt --check:\n${rt48fmt.stdout}${rt48fmt.stderr}`);
+  const rt48chk = spawnSync(grail, ['check', '--no-cache', '--deny-warnings', t48ok], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt48chk.status, 0, `T48 short closure assert check:\n${rt48chk.stdout}${rt48chk.stderr}`);
+  const t48bad = join(t44dir, 't48_val_assert.grl');
+  writeFileSync(t48bad, 'fn main() {\n    _ := 1 + assert(true);\n}\n');
+  const rt48bad = spawnSync(grail, ['check', '--no-cache', t48bad], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rt48bad.status, 0, 'T48 value-expr assert must be rejected');
+  assert.ok((rt48bad.stdout + rt48bad.stderr).includes('`assert` is a statement'), `T48 value-expr diagnostic:\n${rt48bad.stdout}${rt48bad.stderr}`);
+
   rmSync(t44dir, { recursive: true, force: true });
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 22;
+  checks += 26;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

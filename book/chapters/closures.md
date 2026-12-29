@@ -6,7 +6,7 @@ A closure is a function written inline that can use values from where it was cre
 add_offset := |x: u64| -> u64 { x + offset };
 ```
 
-This closure takes a `u64`, returns a `u64` and captures `offset`. For a single expression,
+This closure takes a `u64`, returns a `u64` and captures `offset`. For a single expression (or a single `assert(...)` check such as `|k, v| assert(k > 0)`),
 `|x: u64| x + offset` does the same job. Write the return type when the block uses `return`.
 
 {{example:closures}}

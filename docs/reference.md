@@ -521,7 +521,7 @@ is incomplete. Guarded arms (`pat if cond => ...`) never count toward exhaustive
 One unified pattern grammar works across **every pattern position**: `match` arms (including
 `match (a, b)`), `if Pat := expr`, `while Pat := expr`, `Pat := expr else { ... }`, `for Pat in`,
 irrefutable `Pat := expr;`, and irrefutable function parameters (`fn sum((a, b): (u64, u64)) -> u64`).
-`return`, `break`, `continue`, and `assert(...)` are allowed directly as `match` arm bodies without braces.
+`return`, `break`, `continue`, and `assert(...)` are allowed directly as `match` arm bodies without braces (`assert(...)` is also allowed directly as a short closure body such as `|| assert(cond)` or `|k, v| assert(...)`).
 
 Supported pattern forms (nestable to arbitrary depth, including owned payloads):
 - Wildcard `_` and variable binding `name` / `mut name` (a bare name **always** binds; it never

@@ -71976,6 +71976,10 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
         if (same(name, "ok") || same(name, "err")) && is_result_union(&mut c, c.result) {
             diag_help(&mut c, "a function returning `!()` or `!T` succeeds by reaching its end (`return ();` returns unit); there is no `ok(...)` wrapper: `return error(\"message\")` fails it and `Ok(v)` belongs to a value result `E!T`");
         }
+        if same(name, "assert") && same(m, c.module) {
+            diag_help(&mut c, "`assert(condition)` is a statement (also allowed directly as a `match` arm or short closure body); wrap it in a block `{ assert(condition); }` when needed");
+            fail(&mut c, "`assert` is a statement, not a value-producing function");
+        }
         mut msg := copy_bytes("unknown function `");
         push_bytes(&mut msg, name);
         push_bytes(&mut msg, "` in `");
@@ -83828,7 +83832,7 @@ fn stamp_inferred_region(c: &mut C, ty: u64, r_src: u64, param_regs: &[u64]) -> 
 }
 fn closure_body_type(c: &mut C, names: &[[]u8], params: &[u64]) -> u64 {
     start := c.pos;
-    found := isolated_body_type(&mut c, start, &names, &params);
+    found := isolated_body_type(&mut c, start, &names, &params, true);
     return found[0];
 }
 // The type of the expression starting at `start` and its end token, found by compiling it once in
@@ -83836,7 +83840,7 @@ fn closure_body_type(c: &mut C, names: &[[]u8], params: &[u64]) -> u64 {
 // argument); every other enclosing local the expression names is bound to its type, as a capture
 // would be. The expression's end is the first token at depth zero that cannot continue it - a `,`,
 // a `;`, or a closing bracket - which is exactly where a call argument ends.
-fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> []u64 {
+fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64], allow_assert: bool) -> []u64 {
     // The token this call was made at: the parse below starts at `start` and gives the position back,
     // so a caller that only asks for a type (an argument) leaves the real parse where it was.
     enter := c.pos;
@@ -83996,7 +84000,18 @@ fn isolated_body_type(c: &mut C, start: u64, names: &[[]u8], params: &[u64]) -> 
         param_origins_limit = c.origins.len();
     }
     c.pos = start;
-    v := expr(&mut c, 0);
+    mut v := val(0, NO_TYPE);
+    if allow_assert && statement_builtin(&mut c, "assert") {
+        old_pv_on := types::replace(&mut c.pv_on, 0);
+        v = assert_expr(&mut c, false);
+        c.pv_on = old_pv_on;
+        if c.pos != end {
+            diag_help(&mut c, "`assert(condition)` is a statement (also allowed as a whole short closure body); wrap it in a block `{ assert(condition); ... }` when followed by other tokens");
+            fail(&mut c, "unexpected tokens after `assert(...)` in short closure body (`assert` is a statement, not a value-producing expression)");
+        }
+    } else {
+        v = expr(&mut c, 0);
+    }
     mut result := v.ty;
     if (param_origins_limit != 0) && contains_borrow(&mut c, result, 0) {
         vplace := place_of(&mut c, v.t);
@@ -84126,7 +84141,7 @@ fn immediate_call_hint(c: &mut C) {
         }
         no_names := [][]u8();
         no_params := []u64();
-        found := isolated_body_type(&mut c, at, &no_names, &no_params);
+        found := isolated_body_type(&mut c, at, &no_names, &no_params, false);
         // A parameter type that holds a borrow needs the closure's own input lifetime, which the
         // caller's argument type cannot supply: leave the hint unset and let the annotation error
         // name the parameter (`|v: &[u8]|` is written out for exactly this reason).
@@ -86669,7 +86684,18 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
             }
         } else {
             start := c.pos;
-            mut v := expr_expected(&mut c, 0, ret);
+            mut v := val(0, NO_TYPE);
+            if statement_builtin(&mut c, "assert") {
+                old_pv_on := types::replace(&mut c.pv_on, 0);
+                v = assert_expr(&mut c, false);
+                c.pv_on = old_pv_on;
+                if c.pos != body_end {
+                    diag_help(&mut c, "`assert(condition)` is a statement (also allowed as a whole short closure body); wrap it in a block `{ assert(condition); ... }` when followed by other tokens");
+                    fail(&mut c, "unexpected tokens after `assert(...)` in short closure body (`assert` is a statement, not a value-producing expression)");
+                }
+            } else {
+                v = expr_expected(&mut c, 0, ret);
+            }
             v = adopt_value(&mut c, v, start, c.pos, ret);
             require_type(&mut c, v.ty, ret);
             validate_return(&mut c, val(v.t, v.ty));
@@ -106108,6 +106134,9 @@ fn statement_builtin(c: &mut C, name: &[u8]) -> bool {
         return false;
     }
     if find_local(&mut c, &name) != 0 {
+        return false;
+    }
+    if closure_captures_name(&c, &name) {
         return false;
     }
     advance(&mut c);
