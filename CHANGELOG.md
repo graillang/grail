@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Trial 52 docs-only fix (`D-01`, `book/chapters/records-and-vectors.md`) & verbatim Trial 52 archive (`docs/design/newcomer-trial-phase8-t52.md`):**
+  - Fixed the empty-vector constructor typo in `book/chapters/records-and-vectors.md` (`` `[]T` `` -> `` `[]T()` ``, or `` `[]` `` when the element type is known from context).
+  - Archived Trial 52 verbatim (`1b009c2b0`, 4/4 grader, 17/17 independent verification, 12/12 0-warning quality, 0/0/0 diff, 0 bugs/limitations/poor-messages; `NOT CLEAN` on `D-01` only, SHA-256 `07c1802a8541b00156a5403fd09ea7b9786e52ee041eb4502bdce6dd8d34c463`).
+
 - **Trial 51 docs-only fixes (`D1`–`D3`, `book/chapters/standard-library.md`, `docs/ffi.md`, `docs/platform-status.md`) & verbatim Trial 51 archive (`docs/design/newcomer-trial-phase8-t51.md`):**
   - **Accurate socket wait & readiness reactor documentation (`D1`):** Replaced the stale "poll in one-millisecond slices" wording in `book/chapters/standard-library.md` and the `epoll`/`timerfd`-only table in `docs/ffi.md` with the actual non-blocking socket wait contract (`io_uring` on Linux x86-64 with automatic `epoll` fallback, `eventfd` wake, timer min-heap, and direct `ppoll` outside green tasks; IOCP + timer min-heap on Windows).
   - **Unified task stack size & multi-core Windows scheduler docs (`D2`–`D3`):** Updated `docs/ffi.md` and `docs/platform-status.md` from the obsolete 256 KiB stack / single-threaded Windows FIFO account to match the actual 8 MiB guarded task stack reservation and one-worker-per-CPU (clamped 2–64) scheduler on both Linux and Windows.

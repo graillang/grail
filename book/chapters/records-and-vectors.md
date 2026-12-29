@@ -30,7 +30,7 @@ object (`&dyn I`) only points to the record and does not box it.
 checked against it. Where the context already names a vector type - a typed binding, a parameter, a
 field, a return type, an enclosing literal - the literal takes that type instead, so
 `b: []u8 = [104, 105]` is bytes and `rows: [][]u64 = [[1], []]` needs no type inside. The type can
-also lead the literal: `[]T` creates an empty vector, `[]u64[10, 20, 30]` initializes one, and
+also lead the literal: `[]T()` creates an empty vector (or `[]` when the element type is known from context), `[]u64[10, 20, 30]` initializes one, and
 `[]f32[0.0; n]` (or `[0.0; n]`) makes `n` copies of a plain value in one allocation. A bare `[]` names
 no element, so it is accepted only where a vector type is expected. A `[` that follows an expression
 is still indexing: `v[0]`, `f()[0]`. Owned elements (strings, vectors, records
