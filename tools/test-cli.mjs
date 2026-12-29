@@ -3401,8 +3401,20 @@ fn main() { f(); }
   assert.notEqual(ru.status, 0);
   assert.ok((ru.stdout + ru.stderr).includes('shift_user.grl:8:5') && !(ru.stdout + ru.stderr).includes('shift_user.grl:4:5'), `T44 G6 user wrong site:\n${ru.stdout}${ru.stderr}`);
 
+  // Trial 45 soundness: `mut out: [2]u8; out[..].store_u16_be(...)` marks `out` mutated (0 W0006 warnings under --deny-warnings),
+  // while immutable `out: [2]u8`, `b"ab"[..]`, and `s: &[u8]` are rejected.
+  const t45mut = join(t44dir, 't45_mut_ok.grl');
+  writeFileSync(t45mut, 'fn main() {\n    mut out: [2]u8 = [0; 2];\n    out[..].store_u16_be(0, 0x5678);\n    assert(out[0] == 86 && out[1] == 120);\n}\n');
+  const rt45ok = spawnSync(grail, ['check', '--no-cache', '--deny-warnings', t45mut], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt45ok.status, 0, `T45 mut out[..].store_u16_be should pass --deny-warnings:\n${rt45ok.stdout}${rt45ok.stderr}`);
+  const t45imm = join(t44dir, 't45_imm_bad.grl');
+  writeFileSync(t45imm, 'fn main() {\n    out: [2]u8 = [0; 2];\n    out[..].store_u16_be(0, 0x5678);\n}\n');
+  const rt45bad = spawnSync(grail, ['check', '--no-cache', t45imm], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(rt45bad.status, 0, 'T45 immutable out[..].store_u16_be must be rejected');
+  assert.ok((rt45bad.stdout + rt45bad.stderr).includes('E0005'), `T45 imm diagnostic:\n${rt45bad.stdout}${rt45bad.stderr}`);
+
   rmSync(t44dir, { recursive: true, force: true });
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 20;
+  checks += 22;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

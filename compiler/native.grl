@@ -67812,6 +67812,16 @@ fn structural_lt(c: &mut C, x: u64, y: u64, ty0: u64, depth: u64) -> u64 {
 // When `v_slot` is a temporary reference (`&vec`, `&arr`, `&str`), transfer its loan directly onto
 // `slot` and end `v_slot`'s temporary place so no orphaned borrow outlives the coerced call.
 fn slice_bind_ref(c: &mut C, slot: u64, v_slot: u64, x_slot: u64, mode: u64) {
+    if (c.raw == 0) && (mode != 0) {
+        vidx := resource(&mut c, v_slot);
+        if vidx != 0 {
+            vty := c.resources[vidx - 1].ty;
+            vk := ty_kind(&mut c, vty);
+            if ((vk == 7) || (vk == 5) || (vk == 27)) && (ty_mode(&mut c, vty) == 0) {
+                fail(&mut c, "a mutable slice needs a mutable reference: write `&mut v`");
+            }
+        }
+    }
     if (c.raw == 0) && !is_local_slot(&mut c, v_slot) {
         xidx := resource(&mut c, x_slot);
         mut x_is_view := false;
@@ -68026,6 +68036,9 @@ fn reborrow_view(c: &mut C, v: Val, formal: u64) -> Val {
 // A new view of the same bytes as `v`, typed `vty`, holding a reborrow of `v`'s loan.
 fn reborrow_view_as(c: &mut C, v: Val, vty: u64) -> Val {
     mode := ty_mode(&mut c, vty);
+    if (c.raw == 0) && (mode != 0) && (ty_mode(&mut c, v.ty) == 0) {
+        fail(&mut c, "method needs a mutable receiver but got a shared reference");
+    }
     slot := view_of(&mut c, v.t);
     own(&mut c, slot, vty);
     if (c.raw == 0) && !is_local_slot(&mut c, v.t) {
@@ -69140,6 +69153,12 @@ fn array_subslice(c: &mut C, value: Val, x: Val, access: u64) -> Val {
         mode = ty_mode(&mut c, value.ty);
     }
     if access == 2 {
+        if (c.raw == 0) && (ty_kind(&mut c, value.ty) == 7) && (ty_mode(&mut c, value.ty) == 0) {
+            fail(&mut c, "a mutable slice needs a mutable array reference (&mut [N]T)");
+        }
+        if (c.raw == 0) && (ty_kind(&mut c, value.ty) != 7) {
+            require_mutable_binding(&mut c, x.t, 0);
+        }
         mode = 1;
     }
     elem := array_elem(&mut c, x.ty);
@@ -87015,7 +87034,8 @@ fn box_method_needs_write(c: &mut C, box_ty: u64, name: &[u8]) -> u64 {
     inh := inherent_method_for(&mut c, inner, name);
     if (inh != 0) && (c.funcs[inh - 1].count != 0) {
         formal := c.params[c.funcs[inh - 1].first];
-        if (ty_kind(&mut c, formal) == 7) && (ty_mode(&mut c, formal) != 0) {
+        fk := ty_kind(&mut c, formal);
+        if ((fk == 7) || (fk == 5) || (fk == 27)) && (ty_mode(&mut c, formal) != 0) {
             return 1;
         }
         return 0;
@@ -87024,9 +87044,13 @@ fn box_method_needs_write(c: &mut C, box_ty: u64, name: &[u8]) -> u64 {
         || same(name, "insert") || same(name, "remove") || same(name, "swap")
         || same(name, "reverse") || same(name, "truncate") || same(name, "append")
         || same(name, "append_byte") || same(name, "reserve") || same(name, "extend")
-        || same(name, "sort") || same(name, "sort_by") || same(name, "dedup")
+        || same(name, "sort") || same(name, "sort_by") || same(name, "sort_by_key") || same(name, "dedup")
         || same(name, "retain") || same(name, "set") || same(name, "push_str")
-        || same(name, "push_byte") || same(name, "write") {
+        || same(name, "push_byte") || same(name, "write")
+        || same(name, "store_u16_le") || same(name, "store_u16_be")
+        || same(name, "store_u32_le") || same(name, "store_u32_be")
+        || same(name, "store_u64_le") || same(name, "store_u64_be")
+        || same(name, "copy_back") {
         return 1;
     }
     return 0;
@@ -95401,6 +95425,9 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
             if ty_kind(&mut c, formal) == 5 {
                 mut viewed := val(input, inty);
                 if ty_kind(&mut c, inty) == 5 {
+                    if (ty_mode(&mut c, formal) != 0) && (ty_mode(&mut c, inty) == 0) {
+                        fail(&mut c, "method needs a mutable receiver but got a shared reference");
+                    }
                     // The receiver is itself a view: reborrow the loan for the call, so one binding
                     // stays usable across calls (`text.is_utf8()` then `text.find(...)`).
                     viewed = reborrow_view(&mut c, viewed, formal);
@@ -102850,19 +102877,30 @@ fn expr_rest(c: &mut C, min: u64, expected: u64, lstart: u64, first: Val) -> Val
             ty = result.ty;
         } else {
             if k == 91 {
-                // `v[i].push(x)` / `v[i].f.set(x)`: borrow the element mutably when the call that
-                // follows mutates its receiver; a plain read stays a shared access.
+                // `v[i].push(x)` / `v[i].f.set(x)` / `v[..].store_u16_be(...)`: borrow the element
+                // or slice mutably when the call that follows mutates its receiver; a plain read
+                // stays a shared access.
                 mut access := 0;
                 mut elem := 0;
-                k6 := ty_kind(&mut c, ty);
-                if k6 == 7 {
-                    inner := ty_arg(&mut c, ty);
-                    if (ty_kind(&mut c, inner) == 6) || (ty_kind(&mut c, inner) == 27) {
-                        elem = ty_arg(&mut c, inner);
-                    }
+                mut base_ty := ty;
+                if ty_kind(&mut c, base_ty) == 7 {
+                    base_ty = ty_arg(&mut c, base_ty);
                 }
-                if (k6 == 6) || (k6 == 27) {
-                    elem = ty_arg(&mut c, ty);
+                bk := ty_kind(&mut c, base_ty);
+                if !element_index_ahead_at(&mut c, c.pos) {
+                    if (bk == 3) || (bk == 5) || (is_array(&mut c, base_ty) && (array_elem(&mut c, base_ty) == int_type(&mut c, 8, 0))) {
+                        elem = view_type_of(&mut c);
+                    } else if (bk == 6) || (bk == 27) {
+                        elem = intern_full(&mut c, 27, ty_arg(&mut c, base_ty), 0, []u64());
+                    } else if is_array(&mut c, base_ty) {
+                        elem = intern_full(&mut c, 27, array_elem(&mut c, base_ty), 0, []u64());
+                    }
+                } else {
+                    if (bk == 6) || (bk == 27) {
+                        elem = ty_arg(&mut c, base_ty);
+                    } else if is_array(&mut c, base_ty) {
+                        elem = array_elem(&mut c, base_ty);
+                    }
                 }
                 if mutating_call_after_index(&mut c, elem) != 0 {
                     access = 2;
@@ -105647,7 +105685,7 @@ fn index_assignment_operator(c: &mut C) -> u64 {
 // is `self: &mut ...`, or an inherent method of a written type (`impl<T: order::Ord> T[]`) whose
 // receiver is `&mut self`. `recv` is the receiver's type, or 0 when it is not known.
 fn mutating_method_name(c: &mut C, name: &[u8], recv: u64) -> u64 {
-    builtin := [][]u8[copy_bytes("push"), copy_bytes("pop"), copy_bytes("insert"), copy_bytes("remove"), copy_bytes("clear"), copy_bytes("truncate"), copy_bytes("append"), copy_bytes("sort"), copy_bytes("reverse"), copy_bytes("swap"), copy_bytes("extend"), copy_bytes("get_mut"), copy_bytes("entry"), copy_bytes("retain")];
+    builtin := [][]u8[copy_bytes("push"), copy_bytes("pop"), copy_bytes("insert"), copy_bytes("remove"), copy_bytes("clear"), copy_bytes("truncate"), copy_bytes("append"), copy_bytes("sort"), copy_bytes("sort_by"), copy_bytes("sort_by_key"), copy_bytes("reverse"), copy_bytes("swap"), copy_bytes("extend"), copy_bytes("get_mut"), copy_bytes("entry"), copy_bytes("retain"), copy_bytes("store_u16_le"), copy_bytes("store_u16_be"), copy_bytes("store_u32_le"), copy_bytes("store_u32_be"), copy_bytes("store_u64_le"), copy_bytes("store_u64_be"), copy_bytes("copy_back"), copy_bytes("try_reserve"), copy_bytes("push_within"), copy_bytes("split_off"), copy_bytes("insert_sorted")];
     for i in builtin.len() {
         if same(builtin[i], name) {
             return 1;
@@ -105676,7 +105714,8 @@ fn mutating_method_name(c: &mut C, name: &[u8], recv: u64) -> u64 {
         f := &c.funcs[m - 1];
         if f.count != 0 {
             pty := c.params[f.first];
-            if (ty_kind(&mut c, pty) == 7) && (ty_mode(&mut c, pty) != 0) {
+            pk := ty_kind(&mut c, pty);
+            if ((pk == 7) || (pk == 5) || (pk == 27)) && (ty_mode(&mut c, pty) != 0) {
                 return 1;
             }
         }
@@ -105729,20 +105768,31 @@ fn mutating_call_after_index(c: &mut C, elem: u64) -> u64 {
     while true {
         if (kind_at(&mut c, q) == 46) && (kind_at(&mut c, q + 1) == 1) {
             name := tok_text(&mut c, q + 1);
-            if kind_at(&mut c, q + 2) == 40 {
-
+            if (kind_at(&mut c, q + 2) == 40) || (kind_at(&mut c, q + 2) == 60) {
                 return mutating_method_name(&mut c, name, recv);
             }
             recv = field_type_named(&mut c, recv, name);
             q = q + 2;
         } else if (kind_at(&mut c, q) == 91) && (recv != 0) && (recv != NO_TYPE) {
-            // Another index on the way: the element of what it indexes.
+            // Another index or subslice on the way: advance `recv` to the element or slice type.
             rb := base_type(&mut c, recv);
             rk := ty_kind(&mut c, rb);
-            if (rk == 6) || (rk == 27) {
+            if !element_index_ahead_at(&mut c, q) {
+                if (rk == 3) || (rk == 5) || (is_array(&mut c, rb) && (array_elem(&mut c, rb) == int_type(&mut c, 8, 0))) {
+                    recv = view_type_of(&mut c);
+                } else if (rk == 6) || (rk == 27) {
+                    recv = intern_full(&mut c, 27, ty_arg(&mut c, rb), 0, []u64());
+                } else if is_array(&mut c, rb) {
+                    recv = intern_full(&mut c, 27, array_elem(&mut c, rb), 0, []u64());
+                } else {
+                    return 0;
+                }
+            } else if (rk == 6) || (rk == 27) {
                 recv = ty_arg(&mut c, rb);
             } else if is_array(&mut c, rb) {
                 recv = array_elem(&mut c, rb);
+            } else if (rk == 3) || (rk == 5) {
+                recv = int_type(&mut c, 8, 0);
             } else {
                 return 0;
             }
