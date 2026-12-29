@@ -3221,7 +3221,7 @@ fn main() { f(); }
 
   const repJson = spawnSync(grail, ['check', '--no-cache', progPath, '--report', 'effects:main::encode', '--json'], { cwd: t36dir, encoding: 'utf8', timeout: 30_000 });
   assert.equal(repJson.status, 0, repJson.stdout + repJson.stderr);
-  const rows = JSON.parse(repJson.stdout).filter(r => r.effect === 'no_alloc' && Array.isArray(r.path) && r.path.includes('[u8]::store_u32_be'));
+  const rows = JSON.parse(repJson.stdout).filter(r => r.effect === 'no_alloc' && Array.isArray(r.path) && r.path.includes('&[u8]::store_u32_be'));
   assert.equal(rows.length, 1, `F1 JSON: expected 1 deduplicated store_u32_be row, got:\n${repJson.stdout}`);
 
   const repAll = spawnSync(grail, ['check', '--no-cache', progPath, '--report', 'effects'], { cwd: t36dir, encoding: 'utf8', timeout: 30_000 });
