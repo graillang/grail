@@ -5836,8 +5836,153 @@ fn prefix(root: &[u8], name: &[u8]) -> []u8 {
     out.append(rest);
     return out;
 }
-// The value of a module-level `const NAME: T = LIT;` or `static NAME: T = LIT;`, or -1.
-fn constant(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8]) -> i64 {
+// Checked evaluation of a non-negative integer constant initializer expression (`[lo, hi)`):
+// supports integer literals (with optional integer suffix), parentheses, other module constants,
+// and `+`, `-`, `*`, `/`, `%`, `<<`, `>>` with standard precedence. Returns -1 if any subexpression
+// is unknown, negative, non-integer, or overflows `LIMIT`.
+fn const_eval_range(t: &[lexer::Token], src: &[u8], braces: &[u64], lo0: u64, hi0: u64, depth: u64) -> i64 {
+    if (depth >= 16) || (lo0 >= hi0) {
+        return -1;
+    }
+    mut lo := lo0;
+    mut hi := hi0;
+    // Strip balanced outer parentheses.
+    while (lo + 1 < hi) && (kind(&t, lo) == 40) && (kind(&t, hi - 1) == 41) {
+        mut pd: i64 = 0;
+        mut covers := true;
+        for p in lo..(hi - 1) {
+            pk := kind(&t, p);
+            if pk == 40 { pd += 1; }
+            else if pk == 41 {
+                pd -= 1;
+                if pd == 0 { covers = false; break; }
+            }
+        }
+        if !covers { break; }
+        lo += 1;
+        hi -= 1;
+    }
+    if lo >= hi { return -1; }
+    // Precedence 1 (lowest): shifts `<<` / `>>` (left-to-right; split at rightmost top-level).
+    mut pd: i64 = 0;
+    mut sh_at := 0;
+    mut sh_k := 0;
+    mut i := lo;
+    while i < hi {
+        k := kind(&t, i);
+        if (k == 40) || (k == 91) || (k == 123) { pd += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) {
+            if pd == 0 { return -1; }
+            pd -= 1;
+        } else if (pd == 0) && ((k == 60) || (k == 62)) && (i + 1 < hi) && (kind(&t, i + 1) == k) && (t[i].end == t[i + 1].start) {
+            sh_at = i;
+            sh_k = k;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    if sh_k != 0 {
+        lv := const_eval_range(&t, &src, &braces, lo, sh_at, depth + 1);
+        rv := const_eval_range(&t, &src, &braces, sh_at + 2, hi, depth + 1);
+        if (lv < 0) || (rv < 0) || (rv >= 62) { return -1; }
+        if sh_k == 60 {
+            if (lv != 0) && (lv > (LIMIT >> rv.u64())) { return -1; }
+            res := lv << rv.u64();
+            if (res < 0) || (res >= LIMIT) { return -1; }
+            return res;
+        }
+        return lv >> rv.u64();
+    }
+    // Precedence 2: `+` / `-` (left-to-right; split at rightmost top-level).
+    pd = 0;
+    mut add_at := 0;
+    mut add_k := 0;
+    for j in lo..hi {
+        k := kind(&t, j);
+        if (k == 40) || (k == 91) || (k == 123) { pd += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) {
+            if pd == 0 { return -1; }
+            pd -= 1;
+        } else if (pd == 0) && ((k == 43) || (k == 45)) && (j > lo) {
+            add_at = j;
+            add_k = k;
+        }
+    }
+    if add_k != 0 {
+        lv := const_eval_range(&t, &src, &braces, lo, add_at, depth + 1);
+        rv := const_eval_range(&t, &src, &braces, add_at + 1, hi, depth + 1);
+        if (lv < 0) || (rv < 0) { return -1; }
+        if add_k == 43 {
+            if rv > LIMIT - 1 - lv { return -1; }
+            return lv + rv;
+        }
+        if lv < rv { return -1; }
+        return lv - rv;
+    }
+    // Precedence 3: `*` / `/` / `%` (left-to-right; split at rightmost top-level).
+    pd = 0;
+    mut mul_at := 0;
+    mut mul_k := 0;
+    for j in lo..hi {
+        k := kind(&t, j);
+        if (k == 40) || (k == 91) || (k == 123) { pd += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) {
+            if pd == 0 { return -1; }
+            pd -= 1;
+        } else if (pd == 0) && ((k == 42) || (k == 47) || (k == 37)) {
+            mul_at = j;
+            mul_k = k;
+        }
+    }
+    if mul_k != 0 {
+        lv := const_eval_range(&t, &src, &braces, lo, mul_at, depth + 1);
+        rv := const_eval_range(&t, &src, &braces, mul_at + 1, hi, depth + 1);
+        if (lv < 0) || (rv < 0) { return -1; }
+        if mul_k == 42 {
+            if (lv != 0) && (rv > (LIMIT - 1) / lv) { return -1; }
+            return lv * rv;
+        }
+        if rv == 0 { return -1; }
+        if mul_k == 47 { return lv / rv; }
+        return lv % rv;
+    }
+    // Primary: integer literal (with optional adjacent integer suffix) or module constant name.
+    if lo + 1 == hi {
+        if kind(&t, lo) == 2 {
+            return literal(&t, &src, lo);
+        }
+        if kind(&t, lo) == 1 {
+            return constant_depth(&t, &src, &braces, text(&t, &src, lo), depth + 1);
+        }
+        return -1;
+    }
+    if (lo + 2 == hi) && (kind(&t, lo) == 2) && (kind(&t, lo + 1) == 1) && (t[lo].end == t[lo + 1].start) {
+        return literal(&t, &src, lo);
+    }
+    return -1;
+}
+fn constant_rhs_end(t: &[lexer::Token], e: u64) -> u64 {
+    mut j := e + 1;
+    mut pd: i64 = 0;
+    while j < t.len() {
+        k := kind(&t, j);
+        if (k == 40) || (k == 91) || (k == 123) { pd += 1; }
+        else if (k == 41) || (k == 93) || (k == 125) {
+            if pd == 0 { return 0; }
+            pd -= 1;
+        } else if (pd == 0) && (k == 59) {
+            return j;
+        }
+        j += 1;
+    }
+    return 0;
+}
+// The value of a module-level `const NAME: T = EXPR;` or `static NAME: T = EXPR;`, or -1.
+fn constant_depth(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], depth: u64) -> i64 {
+    if depth >= 16 {
+        return -1;
+    }
     if has_index(&t, &braces) {
         base := t.len();
         ec := braces[base + 2];
@@ -5852,11 +5997,9 @@ fn constant(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8]) -> i64 
                     e += 1;
                 }
                 if kind(&t, e) == 61 {
-                    if kind(&t, e + 2) == 59 {
-                        return literal(&t, &src, e + 1);
-                    }
-                    if (kind(&t, e + 3) == 59) && (kind(&t, e + 1) == 2) && (kind(&t, e + 2) == 1) && (t[e + 1].end == t[e + 2].start) {
-                        return literal(&t, &src, e + 1);
+                    semi := constant_rhs_end(&t, e);
+                    if semi > e + 1 {
+                        return const_eval_range(&t, &src, &braces, e + 1, semi, depth);
                     }
                 }
                 return -1;
@@ -5864,26 +6007,24 @@ fn constant(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8]) -> i64 
         }
         return -1;
     }
-    mut depth: i64 = 0;
+    mut cdepth: i64 = 0;
     mut i := 0;
     while i + 6 < t.len() {
         k := t[i].kind;
         if k == 123 {
             if (i < braces.len()) && (braces[i] > i) { i = braces[i]; continue; }
-            depth += 1;
+            cdepth += 1;
         } else if k == 125 {
-            depth -= 1;
-        } else if (depth == 0) && (k == 1) && (is_word(&t, &src, i, "const") || is_word(&t, &src, i, "static")) && is_word(&t, &src, i + 1, name) && (kind(&t, i + 2) == 58) {
+            cdepth -= 1;
+        } else if (cdepth == 0) && (k == 1) && (is_word(&t, &src, i, "const") || is_word(&t, &src, i, "static")) && is_word(&t, &src, i + 1, name) && (kind(&t, i + 2) == 58) {
             mut e := i + 3;
             while (e < t.len()) && (kind(&t, e) != 61) && (kind(&t, e) != 59) {
                 e += 1;
             }
             if kind(&t, e) == 61 {
-                if kind(&t, e + 2) == 59 {
-                    return literal(&t, &src, e + 1);
-                }
-                if (kind(&t, e + 3) == 59) && (kind(&t, e + 1) == 2) && (kind(&t, e + 2) == 1) && (t[e + 1].end == t[e + 2].start) {
-                    return literal(&t, &src, e + 1);
+                semi := constant_rhs_end(&t, e);
+                if semi > e + 1 {
+                    return const_eval_range(&t, &src, &braces, e + 1, semi, depth);
                 }
             }
             return -1;
@@ -5891,6 +6032,9 @@ fn constant(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8]) -> i64 
         i += 1;
     }
     return -1;
+}
+fn constant(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8]) -> i64 {
+    return constant_depth(&t, &src, &braces, name, 0);
 }
 // `base[lo..hi]` at the `[` token `at`: the index is below the length of the local `base`.
 // ---- Phase 7 independent bounded linear-arithmetic + row-rule verifier -------------------

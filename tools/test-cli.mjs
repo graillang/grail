@@ -3186,4 +3186,54 @@ fn main() { f(); }
   rmSync(t34dir, { recursive: true, force: true });
   checks += 2;
 }
+// Trial 36 F1 + F3: effect reports deduplicate `.proved` twins per (root, effect, rendered target)
+// and qualify derived/interface impl methods as `module::Type::method` so each selects uniquely.
+{
+  const t36dir = mkdtempSync(join(tmpdir(), 'grail-t36-fx-'));
+  const progPath = join(t36dir, 'main.grl');
+  writeFileSync(progPath, [
+    '$derive(Eq)',
+    'struct Packet { tag: u64 }',
+    '$derive(Eq)',
+    'enum CodecErr { Short, BadTag }',
+    '$no_alloc fn encode(out: &mut [u8]) {',
+    '  if out.len() >= 5 {',
+    '    out.store_u32_be(1, 42);',
+    '    out.store_u32_be(2, 99);',
+    '  }',
+    '}',
+    'fn main() {',
+    '  mut buf: [16]u8 = [0; 16];',
+    '  encode(&mut buf);',
+    '  a := Packet { tag: 1 };',
+    '  b := Packet { tag: 1 };',
+    '  e1 := CodecErr::Short;',
+    '  e2 := CodecErr::BadTag;',
+    '  if (a == b) && !(e1 == e2) { println("ok"); }',
+    '}',
+  ].join('\n') + '\n');
+
+  const repEnc = spawnSync(grail, ['check', '--no-cache', progPath, '--report', 'effects:main::encode'], { cwd: t36dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(repEnc.status, 0, repEnc.stdout + repEnc.stderr);
+  const depLines = repEnc.stdout.split('\n').filter(l => l.includes('store_u32_be (inferred, not declared)'));
+  assert.equal(depLines.length, 1, `F1: expected 1 deduplicated store_u32_be row, got:\n${repEnc.stdout}`);
+  assert.ok(!depLines[0].includes('callers]'), `F1: single root must not inflate caller count:\n${repEnc.stdout}`);
+
+  const repJson = spawnSync(grail, ['check', '--no-cache', progPath, '--report', 'effects:main::encode', '--json'], { cwd: t36dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(repJson.status, 0, repJson.stdout + repJson.stderr);
+  const rows = JSON.parse(repJson.stdout).filter(r => r.effect === 'no_alloc' && Array.isArray(r.path) && r.path.includes('[u8]::store_u32_be'));
+  assert.equal(rows.length, 1, `F1 JSON: expected 1 deduplicated store_u32_be row, got:\n${repJson.stdout}`);
+
+  const repAll = spawnSync(grail, ['check', '--no-cache', progPath, '--report', 'effects'], { cwd: t36dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(repAll.status, 0, repAll.stdout + repAll.stderr);
+  assert.ok(repAll.stdout.includes('main::Packet::eq: computed'), `F3: missing main::Packet::eq:\n${repAll.stdout}`);
+  assert.ok(repAll.stdout.includes('main::CodecErr::eq: computed'), `F3: missing main::CodecErr::eq:\n${repAll.stdout}`);
+
+  for (const sel of ['effects:main::Packet::eq', 'effects:main::CodecErr::eq', 'effects:Packet::eq', 'effects:CodecErr::eq']) {
+    const rs = spawnSync(grail, ['check', '--no-cache', progPath, '--report', sel], { cwd: t36dir, encoding: 'utf8', timeout: 30_000 });
+    assert.equal(rs.status, 0, `F3: selector ${sel} failed:\n${rs.stdout}${rs.stderr}`);
+  }
+  rmSync(t36dir, { recursive: true, force: true });
+  checks += 3;
+}
 console.log(`cli: ${checks} formatter/tool checks passed`);

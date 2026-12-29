@@ -59571,16 +59571,7 @@ fn fx_effect_path(c: &mut C, parent: &[u64], source: &[u64], target: u64, effect
             }
         }
         if source[k] != 0 {
-            owner := func_dep_module(&c, source[k] - 1);
-            receiver := c.funcs[source[k] - 1].owner;
-            if inherent_is_type_key(receiver) {
-                ty := inherent_owner_type(&mut c, receiver);
-                push_bytes(&mut line, source_type_name(&mut c, ty));
-            } else if starts_with(owner, ".") {
-                push_bytes(&mut line, c.funcs[source[k] - 1].home);
-            } else {
-                push_bytes(&mut line, owner);
-            }
+            push_bytes(&mut line, fx_report_owner(&mut c, source[k] - 1));
             push_bytes(&mut line, "::");
         }
         push_bytes(&mut line, c.fx_fn_name[k]);
@@ -59588,24 +59579,42 @@ fn fx_effect_path(c: &mut C, parent: &[u64], source: &[u64], target: u64, effect
     push_bytes(&mut line, " (inferred, not declared)");
     return line;
 }
-// The source-level name of a declaration, as a report shows it: `module::name`, a method's owner
-// type and method name, or the type for a written-type method.
-fn fx_report_label(c: &mut C, f: u64) -> []u8 {
+// Source-level qualifier before `::method`: `module::Type` for inherent and interface-impl
+// methods on nominal types, the written type for built-in impls, or the module name.
+fn fx_report_owner(c: &mut C, f: u64) -> []u8 {
     owner := func_dep_module(&c, f);
     receiver := c.funcs[f].owner;
     if inherent_is_type_key(receiver) {
         ty := inherent_owner_type(&mut c, receiver);
-        mut out := source_type_name(&mut c, ty);
-        push_bytes(&mut out, "::");
-        push_bytes(&mut out, c.funcs[f].name);
-        return out;
+        return source_type_name(&mut c, ty);
     }
-    mut out := []u8();
+    if starts_with(owner, ".impl_") {
+        n := module_index(owner, 6);
+        if (1 < n) && (n - 1 <= c.implementations.len()) {
+            ity := base_type(&mut c, c.implementations[n - 2].ty);
+            if ty_kind(&mut c, ity) == 8 {
+                d := ty_arg(&mut c, ity);
+                if d < c.decls.len() {
+                    mut out := copy_bytes(c.decls[d].module);
+                    push_bytes(&mut out, "::");
+                    push_bytes(&mut out, c.decls[d].name);
+                    return out;
+                }
+            }
+            if ity != NO_TYPE {
+                return source_type_name(&mut c, ity);
+            }
+        }
+    }
     if starts_with(owner, ".") {
-        push_bytes(&mut out, c.funcs[f].home);
-    } else {
-        push_bytes(&mut out, owner);
+        return copy_bytes(c.funcs[f].home);
     }
+    return owner;
+}
+// The source-level name of a declaration, as a report shows it: `module::name`, a method's owner
+// type and method name, or the type for a written-type method.
+fn fx_report_label(c: &mut C, f: u64) -> []u8 {
+    mut out := fx_report_owner(&mut c, f);
     push_bytes(&mut out, "::");
     push_bytes(&mut out, c.funcs[f].name);
     return out;
@@ -60686,9 +60695,11 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
     push_bytes(&mut text, if c.package_root.len() == 0 { "module" } else { "package" });
     push_bytes(&mut text, " boundary (emitted functions only)\n");
     mut roots := 0;
-    // Report one source path per (target, effect), not a line for every
-    // public caller of a widely shared helper. A selector narrows the roots.
-    mut row := []u64[0; source.len() * bits.len()];
+    // Report one source path per (rendered target, effect), collapsing internal entry twins
+    // such as `.proved` variants and never counting the same root twice. A selector narrows the roots.
+    mut dep_eff := []u64();
+    mut dep_target := [][]u8();
+    mut dep_last_root := []u64();
     mut paths := [][]u8();
     mut count := []u64();
     mut any_pub_decl := false;
@@ -60736,16 +60747,31 @@ fn fx_effects(c: &mut C, selector: &[u8], jsonout: bool) {
                         // its private helpers. The boundary declaration is sufficient.
                         if !same(home, fx_boundary(&c, source[at] - 1)) {
                             if (fx_promises(&c, at) & effect) == 0 {
-                                key := at * bits.len() + b;
-                                if row[key] == 0 {
-                                    paths.push(fx_effect_path(&mut c, &parent, &source, at, names[b]));
-                                    count.push(0);
-                                    row[key] = paths.len();
+                                tgt_name := fx_report_node(&mut c, source[at] - 1, at);
+                                mut di := dep_eff.len();
+                                for d_i in dep_eff.len() {
+                                    if (dep_eff[d_i] == b) && same(dep_target[d_i], tgt_name) {
+                                        di = d_i;
+                                        break;
+                                    }
                                 }
-                                count[row[key] - 1] += 1;
-                                if jsonout {
-                                    // The dependency root is the selected/owned declaration.
-                                    json_rows.push(fx_dependency_json(&mut c, root, effect, &parent, &source, at));
+                                if di == dep_eff.len() {
+                                    paths.push(fx_effect_path(&mut c, &parent, &source, at, names[b]));
+                                    count.push(1);
+                                    dep_eff.push(b);
+                                    dep_target.push(tgt_name);
+                                    dep_last_root.push(root + 1);
+                                    if jsonout {
+                                        // The dependency root is the selected/owned declaration.
+                                        json_rows.push(fx_dependency_json(&mut c, root, effect, &parent, &source, at));
+                                    }
+                                } else if dep_last_root[di] != root + 1 {
+                                    dep_last_root[di] = root + 1;
+                                    count[di] += 1;
+                                    if jsonout {
+                                        // The dependency root is the selected/owned declaration.
+                                        json_rows.push(fx_dependency_json(&mut c, root, effect, &parent, &source, at));
+                                    }
                                 }
                             }
                             continue;
@@ -100092,9 +100118,13 @@ fn propagate(c: &mut C, v: Val, unwrap: u64) -> Val {
             validate_return(&mut c, val(xt, x.ty));
             ret_hold := pin_return_loans(&mut c, val(xt, x.ty));
             move_out(&mut c, val(xt, x.ty));
+            mut out_xt := xt;
+            if c.defers.len() != 0 {
+                out_xt = snapshot_return_slot(&mut c, xt, x.ty);
+            }
             exit_cleanup(&mut c, 0, 0, 1, 0, 0);
             unpin_return_loans(&mut c, ret_hold);
-            return_and_leave(&mut c, xt, x.ty);
+            return_and_leave(&mut c, out_xt, x.ty);
         }
     }
     mark(&mut c, ok);
@@ -107340,6 +107370,8 @@ fn store_join_word(c: &mut C, v_in: Val, slot: u64, dst_place: u64, out_target: 
             } else {
                 out_slot = frame_copy(&mut c, v.t, v.ty);
             }
+        } else if (c.defers.len() != 0) && (borrowed_object(&mut c, v.ty) != 0) {
+            out_slot = snapshot_return_slot(&mut c, v.t, v.ty);
         }
     }
     c.mir_cov += 1;
@@ -108705,6 +108737,37 @@ fn statement(c: &mut C) {
 // expression `x }` (how 1) and an arm `P => x,` of a `match` that is a body's tail (how 2). All three
 // are one exit, so `fn f() -> u64 { x }` is the same program as `fn f() -> u64 { return x; }`.
 // `opt ?? return x` (how 3) is `return x` without the `;`, which belongs to the enclosing statement.
+// Copy an exiting value out of any local or interior storage into an anonymous slot before
+// `exit_cleanup` runs defers, so a `defer` reassigning a moved local (or mutating a non-affine
+// field) cannot overwrite, alias, or free the value already produced for the exit.
+fn snapshot_return_slot(c: &mut C, src: u64, ty: u64) -> u64 {
+    if borrowed_object(&mut c, ty) != 0 {
+        pair := dyn_pair_slots(&mut c);
+        c.mir_cov += 1;
+        get(&mut c, src, "%rcx");
+        o(&mut c, "movq (%rcx),%rax\n");
+        dyn_pair_word(&mut c, pair, 0, "%rax");
+        o(&mut c, "movq 8(%rcx),%rax\n");
+        dyn_pair_word(&mut c, pair, 1, "%rax");
+        dyn_pair_handle(&mut c, pair);
+        dst := save(&mut c);
+        c.mir_cov -= 1;
+        if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
+            mir_bridge::emit_frame_alloc(&mut c.mb, dst, 16, 8, 0);
+            mir_bridge::emit_memcpy_const(&mut c.mb, dst, src, 16, 8, 0);
+        }
+        return dst;
+    }
+    if framed(&mut c, ty) {
+        if is_simd(&mut c, ty) || is_array(&mut c, ty) || (record_words(&mut c, base_type(&mut c, ty)) != 0) {
+            return frame_copy(&mut c, src, ty);
+        }
+        return src;
+    }
+    dst := fresh(&mut c);
+    pat_copy_slot(&mut c, dst, src, ty);
+    return dst;
+}
 fn return_exit(c: &mut C, how: u64) {
     rstart := c.pos;
     expected_result := c.result;
@@ -108803,6 +108866,9 @@ fn return_exit(c: &mut C, how: u64) {
     move_out(&mut c, val(v.t, v.ty));
     callback_copy_back(&mut c);
     // The value is made before the defers run, so a defer cannot change what is returned.
+    if (c.defers.len() != 0) && (v.ty != 1) && (v.ty != NO_TYPE) {
+        v.t = snapshot_return_slot(&mut c, v.t, v.ty);
+    }
     mut err := 0;
     if (c.defers.len() != 0) && (is_result_union(&mut c, expected_result)) {
         err = returned_failure(&mut c, written, expected_result);
