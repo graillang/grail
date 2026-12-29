@@ -10147,7 +10147,8 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
                 pdepth.push(depth);
                 pbrace.push(stack.len());
             } else if is_at(&mut c, i, "while") || is_at(&mut c, i, "for") || is_at(&mut c, i, "loop") {
-                ph_new := if is_at(&mut c, i, "while") { i + 1 } else { 0 };
+                // phead encoding: 0 = `loop` (re-enter body only), 1 = `for` (re-enter `{` to reach both body and exit), >= 2 = `while` condition at phead - 1.
+                ph_new := if is_at(&mut c, i, "while") { i + 2 } else if is_at(&mut c, i, "for") { 1 } else { 0 };
                 pkind.push(LV_LOOP);
                 phead.push(ph_new);
                 pdepth.push(depth);
@@ -10230,8 +10231,14 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
                             bk = pk_top;
                             if bk == LV_BRANCH { nx = lv_chain_end(&mut c, close); }
                             if bk == LV_LOOP {
-                                nx = phead[ti];
-                                if nx == 0 { nx = i + 1; }
+                                ph := phead[ti];
+                                if ph == 0 {
+                                    nx = i + 1;
+                                } else if ph == 1 {
+                                    nx = i;
+                                } else {
+                                    nx = ph - 1;
+                                }
                             }
                             _ := pkind.pop();
                             _ := phead.pop();
@@ -10342,6 +10349,230 @@ fn member_after(c: &C, i: u64) -> bool {
 }
 // The tokens from `i` to the end of the statement (`;` or the enclosing `}` at depth 0) mention
 // `name`, and where that end is (in `c.lv_stop`).
+// Bitmask of loop-transfer keywords inside any real `{ ... }` hole of an f-string slice
+// `src[body_start..body_end]`: bit 1 = `break`, bit 2 = `continue` (3 = both, fail closed on
+// malformed/unclosed holes or nesting depth >= 16).
+fn fstring_transfers(src: &[u8], body_start: u64, body_end: u64, depth: u64) -> u64 {
+    if body_end <= body_start {
+        return 0;
+    }
+    if 16 <= depth {
+        return 3;
+    }
+    mut mask: u64 = 0;
+    mut i := body_start;
+    while i < body_end {
+        b := src[i];
+        if b == 92 {
+            i = lexer::fstring_skip_escape(src, i, body_end);
+            continue;
+        }
+        if ((b == 123) || (b == 125)) && (i + 1 < body_end) && (src[i + 1] == b) {
+            i += 2;
+            continue;
+        }
+        if b != 123 {
+            i += 1;
+            continue;
+        }
+        mut bad := 0;
+        stop := lexer::fstring_hole_end(src, i, &mut bad);
+        if (bad != 0) || (stop <= i + 1) || (stop > body_end + 1) {
+            return 3;
+        }
+        colon := fstring_spec_colon(src, i + 1, stop - 1);
+        code_end := if colon != 0 { colon } else { stop - 1 };
+        mut p := i + 1;
+        while p < code_end {
+            ch := src[p];
+            if ch == 34 {
+                p += 1;
+                while p < code_end {
+                    if src[p] == 92 {
+                        p += 2;
+                        continue;
+                    }
+                    if src[p] == 34 {
+                        p += 1;
+                        break;
+                    }
+                    p += 1;
+                }
+                continue;
+            }
+            if ch == 39 {
+                mut j := p + 1;
+                if (j < code_end) && (src[j] == 92) {
+                    j += 2;
+                    while (j < code_end) && (src[j] != 39) && (src[j] != 10) && (j < p + 12) {
+                        j += 1;
+                    }
+                } else if j < code_end {
+                    j += 1;
+                    while (j < code_end) && ((src[j] & 192) == 128) {
+                        j += 1;
+                    }
+                }
+                if (j < code_end) && (src[j] == 39) {
+                    p = j + 1;
+                } else {
+                    p += 1;
+                }
+                continue;
+            }
+            if ln_word_byte(ch) {
+                ws := p;
+                while (p < code_end) && ln_word_byte(src[p]) {
+                    p += 1;
+                }
+                if (p < code_end) && (src[p] == 34) && (p == ws + 1) && (src[ws] == 102) {
+                    mut nb := 0;
+                    q := lexer::fstring_end(src, ws, &mut nb);
+                    if (nb == 0) && (q > p + 1) && (q <= code_end) {
+                        mask = mask | fstring_transfers(src, p + 1, q - 1, depth + 1);
+                        p = q;
+                        continue;
+                    }
+                    return 3;
+                }
+                wlen := p - ws;
+                if (wlen == 5) || (wlen == 8) {
+                    before := if ws > i + 1 { src[ws - 1] } else { 0u8 };
+                    member_before := ((before == 46) && ((ws < i + 3) || (src[ws - 2] != 46)))
+                        || ((before == 58) && (ws >= i + 3) && (src[ws - 2] == 58));
+                    if !member_before {
+                        if (wlen == 5) && (src[ws] == 98) && (src[ws + 1] == 114) && (src[ws + 2] == 101) && (src[ws + 3] == 97) && (src[ws + 4] == 107) {
+                            mask = mask | 1;
+                        } else if (wlen == 8) && (src[ws] == 99) && (src[ws + 1] == 111) && (src[ws + 2] == 110) && (src[ws + 3] == 116)
+                            && (src[ws + 4] == 105) && (src[ws + 5] == 110) && (src[ws + 6] == 117) && (src[ws + 7] == 101) {
+                            mask = mask | 2;
+                        }
+                    }
+                }
+                continue;
+            }
+            p += 1;
+        }
+        if mask == 3 {
+            return 3;
+        }
+        i = stop;
+    }
+    return mask;
+}
+// Pushes enclosing loop targets (head for `continue`, exit for `break`) for a transfer at token `at`.
+// Returns false if any enclosing block opens before `c.lv_lo` (caller fails closed with `return 1`).
+fn lv_push_loop_transfer(c: &C, at: u64, want_continue: bool, want_break: bool, work: &mut []u64) -> bool {
+    if (!want_continue && !want_break) {
+        return true;
+    }
+    if (at < c.lv_lo) || (at >= c.lv_hi) {
+        return false;
+    }
+    mut e := c.lv_enc[at - c.lv_lo];
+    while e != 0 {
+        open := e - 1;
+        if open < c.lv_lo {
+            return false;
+        }
+        if c.lv_kinds[open - c.lv_lo] == LV_LOOP {
+            if want_continue {
+                work.push(c.lv_next[open - c.lv_lo]);
+            }
+            if want_break {
+                work.push(c.brace_match[open]);
+            }
+        }
+        e = c.lv_enc[open - c.lv_lo];
+    }
+    return true;
+}
+// Whether `{` at token `open` opens a closure body (`|...| { ... }` / `|...| -> R { ... }`) or
+// `defer { ... }`, whose internal `break`/`continue` cannot target an enclosing outer loop.
+fn lv_is_closure_brace(c: &mut C, open: u64) -> bool {
+    if open == 0 {
+        return false;
+    }
+    pk := kind_at(&mut c, open - 1);
+    if (pk == 124) || (pk == 274) {
+        return true;
+    }
+    if (pk == 1) && is_at(&mut c, open - 1, "defer") {
+        return true;
+    }
+    // Check `|...| -> RetType {` (scan backward across balanced brackets/angles/parens for `->` after `|`/`||`).
+    mut j := open;
+    mut d: i64 = 0;
+    mut steps: u64 = 0;
+    while (j > 0) && (steps < 64) {
+        j -= 1;
+        steps += 1;
+        kj := kind_at(&mut c, j);
+        if (kj == 41) || (kj == 93) || (kj == 62) {
+            d += 1;
+        } else if (kj == 40) || (kj == 91) || (kj == 60) {
+            if d == 0 {
+                return false;
+            }
+            d -= 1;
+        } else if (d == 0) && (kj == 256) {
+            if j > 0 {
+                bk := kind_at(&mut c, j - 1);
+                return (bk == 124) || (bk == 274);
+            }
+            return false;
+        } else if (d == 0) && ((kj == 59) || (kj == 123) || (kj == 125) || (kj == 61) || (kj == 261) || (kj == 257)) {
+            return false;
+        }
+    }
+    return false;
+}
+// Scans a statement/RHS from token `i` up to `;` or enclosing `}` at depth 0, checking for uses of
+// `name` AND recording any loop transfers (`break`=1, `continue`=2) outside nested closure bodies.
+fn lv_statement_uses_ex(c: &mut C, i: u64, name: &[u8], budget: &mut u64, xfer: &mut u64) -> bool {
+    mut j := i;
+    mut depth := 0;
+    mut skip_xfer_until: u64 = 0;
+    while kind_at(&mut c, j) != 0 {
+        if budget.* == 0 { return true; }
+        budget.* -= 1;
+        k := kind_at(&mut c, j);
+        if (depth == 0) && ((k == 59) || (k == 125)) {
+            c.lv_stop = j;
+            return false;
+        }
+        if (k == 40) || (k == 91) || (k == 123) {
+            if (k == 123) && (j >= skip_xfer_until) && lv_is_closure_brace(&mut c, j) && (j < c.brace_match.len()) && (c.brace_match[j] > j) {
+                skip_xfer_until = c.brace_match[j];
+            }
+            depth += 1;
+        }
+        if ((k == 41) || (k == 93) || (k == 125)) && (depth != 0) { depth -= 1; }
+        if lv_use(&mut c, j, name) { return true; }
+        if j >= skip_xfer_until {
+            if (k == 1) && !member_after(&c, j) {
+                if is_at(&mut c, j, "break") {
+                    xfer.* = xfer.* | 1;
+                } else if is_at(&mut c, j, "continue") {
+                    xfer.* = xfer.* | 2;
+                }
+            } else if k == 8 {
+                st := c.toks[j].start;
+                en := c.toks[j].end;
+                if en > st + 3 {
+                    mut body_start := st + 2;
+                    if (j == c.pos) && (c.fstr_tail_start > st) && (c.fstr_tail_start <= en) {
+                        body_start = c.fstr_tail_start - 1;
+                    }
+                    xfer.* = xfer.* | fstring_transfers(&c.src, body_start, en - 1, 0);
+                }
+            }
+        }
+        j += 1;
+    }
+    c.lv_stop = j;
+    return false;
+}
 fn lv_statement_uses(c: &mut C, i: u64, name: &[u8], budget: &mut u64) -> bool {
     mut j := i;
     mut depth := 0;
@@ -10491,46 +10722,67 @@ fn lv_walk(c: &mut C, name: &[u8], from: u64, scope_end: u64, lo: u64, kill_ok: 
                     j = close + 1;
                     continue;
                 }
-                // A closure, `defer` or literal: what it mentions counts as used here.
+                // A closure, `defer`, literal, or non-statement expression block (`_ := { ... }`,
+                // `o ?? { ... }`, `a && { ... }`, `f({ ... })`): check all uses AND any enclosing
+                // loop transfers (`break`/`continue`, including inside f-string holes) unless this
+                // block itself is a closure or `defer` body.
+                in_clos := lv_is_closure_brace(&mut c, j);
+                mut skip_xfer_until: u64 = 0;
                 for t in (j + 1)..close {
                     if budget.* == 0 { return 2; }
                     budget.* -= 1;
                     if lv_use(&mut c, t, name) { return 1; }
+                    if !in_clos {
+                        kt := kind_at(&mut c, t);
+                        if (kt == 123) && (t >= skip_xfer_until) && lv_is_closure_brace(&mut c, t) && (t < c.brace_match.len()) && (c.brace_match[t] > t) {
+                            skip_xfer_until = c.brace_match[t];
+                        } else if t >= skip_xfer_until {
+                            if (kt == 1) && !member_after(&c, t) {
+                                is_brk := is_at(&mut c, t, "break");
+                                is_cont := is_at(&mut c, t, "continue");
+                                if is_brk || is_cont {
+                                    if !lv_push_loop_transfer(&c, j, is_cont, is_brk, &mut work) { return 1; }
+                                }
+                            } else if kt == 8 {
+                                st := c.toks[t].start;
+                                en := c.toks[t].end;
+                                if en > st + 3 {
+                                    xf := fstring_transfers(&c.src, st + 2, en - 1, 0);
+                                    if xf != 0 {
+                                        if !lv_push_loop_transfer(&c, j, (xf & 2) != 0, (xf & 1) != 0, &mut work) { return 1; }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 j = close + 1;
                 continue;
             }
             if k == 1 {
                 pk := kind_at(&mut c, j - 1);
-                // Only a statement-level transfer ends the straight-line path; an unbraced match arm
-                // (`Pat => break/continue/return`) or coalesce fallback (`x ?? break/continue/return`)
-                // is conditional: record its loop jump targets, then keep scanning remaining arms / fallthrough.
+                // Every non-member `break`/`continue` (in any expression position) can jump to an
+                // enclosing loop's exit/head; only a statement-start transfer ends the current
+                // straight-line path.
                 at_start := (pk == 59) || (pk == 123) || (pk == 125);
-                cond_xfer := (pk == 257) || (pk == 276);
-                if (at_start || cond_xfer) && (is_at(&mut c, j, "return") || is_at(&mut c, j, "break") || is_at(&mut c, j, "continue")) {
-                    straight = false;
-                    if at_start && lv_statement_uses(&mut c, j + 1, name, &mut budget) {
-                        if budget.* == 0 { return 2; }
-                        return 1;
+                if !member_after(&c, j) {
+                    is_ret := is_at(&mut c, j, "return");
+                    is_brk := is_at(&mut c, j, "break");
+                    is_cont := is_at(&mut c, j, "continue");
+                    if is_brk || is_cont {
+                        straight = false;
+                        if !lv_push_loop_transfer(&c, j, is_cont, is_brk, &mut work) { return 1; }
                     }
-                    if !is_at(&mut c, j, "return") {
-                        // Every enclosing loop: its head for `continue`, its exit for `break` (a label
-                        // can name an outer one; following all of them only adds paths).
-                        mut e := c.lv_enc[j - c.lv_lo];
-                        while e != 0 {
-                            open := e - 1;
-                            if open < c.lv_lo { return 1; }
-                            if c.lv_kinds[open - c.lv_lo] == LV_LOOP {
-                                if is_at(&mut c, j, "continue") {
-                                    work.push(c.lv_next[open - c.lv_lo]);
-                                } else {
-                                    work.push(c.brace_match[open]);
-                                }
-                            }
-                            e = c.lv_enc[open - c.lv_lo];
+                    if at_start && (is_ret || is_brk || is_cont) {
+                        straight = false;
+                        mut xfer: u64 = 0;
+                        if lv_statement_uses_ex(&mut c, j + 1, name, &mut budget, &mut xfer) {
+                            if budget.* == 0 { return 2; }
+                            return 1;
                         }
-                    }
-                    if at_start {
+                        if xfer != 0 {
+                            if !lv_push_loop_transfer(&c, j, (xfer & 2) != 0, (xfer & 1) != 0, &mut work) { return 1; }
+                        }
                         break;
                     }
                 }
@@ -10538,17 +10790,38 @@ fn lv_walk(c: &mut C, name: &[u8], from: u64, scope_end: u64, lo: u64, kill_ok: 
                     prev := kind_at(&mut c, j - 1);
                     starts := (prev == 59) || (prev == 123) || (prev == 125);
                     if kill_ok && starts && (kind_at(&mut c, j + 1) == 61) {
-                        // A whole overwrite reads its right side first, then ends the old value.
-                        if lv_statement_uses(&mut c, j + 2, name, &mut budget) {
+                        // A whole overwrite reads its right side first, then ends the old value;
+                        // if the RHS can `break` or `continue` before the store runs, follow those
+                        // loop targets where the old value is still live!
+                        mut xfer: u64 = 0;
+                        if lv_statement_uses_ex(&mut c, j + 2, name, &mut budget, &mut xfer) {
                             if budget.* == 0 { return 2; }
                             return 1;
+                        }
+                        if xfer != 0 {
+                            if !lv_push_loop_transfer(&c, j, (xfer & 2) != 0, (xfer & 1) != 0, &mut work) { return 1; }
                         }
                         break;
                     }
                     return 1;
                 }
-            } else if (k == 3) || (k == 8) {
+            } else if k == 3 {
                 if lv_use(&mut c, j, name) { return 1; }
+            } else if k == 8 {
+                if lv_use(&mut c, j, name) { return 1; }
+                st := c.toks[j].start;
+                en := c.toks[j].end;
+                if en > st + 3 {
+                    mut body_start := st + 2;
+                    if (j == c.pos) && (c.fstr_tail_start > st) && (c.fstr_tail_start <= en) {
+                        body_start = c.fstr_tail_start - 1;
+                    }
+                    xf := fstring_transfers(&c.src, body_start, en - 1, 0);
+                    if xf != 0 {
+                        straight = false;
+                        if !lv_push_loop_transfer(&c, j, (xf & 2) != 0, (xf & 1) != 0, &mut work) { return 1; }
+                    }
+                }
             }
             j += 1;
         }
@@ -74839,11 +75112,12 @@ fn fstring_into(c: &mut C, acc: u64) -> bool {
 }
 fn fstring_text(c: &mut C) -> Val {
     acc := invoke(&mut c, "rt_fmt_new", []u64());
+    out := own(&mut c, acc, 3);
     raw := fstring_into(&mut c, acc);
-    if raw {
+    if raw && (c.terminated == 0) {
         invoke(&mut c, "rt_utf8", one(acc));
     }
-    return own(&mut c, acc, 3);
+    return out;
 }
 fn print_fstring_spec(c: &mut C, sp: FormatSpec, value: Val) {
     original := value.t;
@@ -83157,7 +83431,7 @@ fn capture_written_in_fstring(c: &mut C, name: &[u8], src: &[u8], body_start: u6
                     return true;
                 }
             }
-            if (ti + 3 < ntok) && (toks[ti + 1].kind == 46) && (toks[ti + 2].kind == 1) && (toks[ti + 3].kind == 40) {
+            if (ti + 3 < ntok) && (toks[ti + 1].kind == 46) && (toks[ti + 2].kind == 1) && ((toks[ti + 3].kind == 40) || (toks[ti + 3].kind == 60)) {
                 bt := base_type(&mut c, ty);
                 k0 := ty_kind(&mut c, bt);
                 if !(((k0 == 5) || (k0 == 7) || (k0 == 27)) && (ty_mode(&mut c, bt) == 0)) {

@@ -1878,8 +1878,8 @@ fn settlement_reachable(s: &Escrow) -> bool {
   assert.ok(!plain.stderr.includes('\x1b['), `non-TTY default must not emit ANSI: ${JSON.stringify(plain.stderr)}`);
   assert.ok(!plain.stderr.includes('\r'), `non-TTY default must not emit CR: ${JSON.stringify(plain.stderr)}`);
   assert.match(plain.stderr, /   Compiling \[\s*\d+\/\d+\] dep/, plain.stderr);
-  assert.match(plain.stderr, /     Linking app \(\d+ modules\)/, plain.stderr);
-  assert.match(plain.stderr, /    Finished app in \d+\.\d+s \(\d+ cached, \d+ compiled\)/, plain.stderr);
+  assert.match(plain.stderr, /     Linking target\/app \(\d+ modules\)/, plain.stderr);
+  assert.match(plain.stderr, /    Finished target\/app in \d+\.\d+s \(\d+ cached, \d+ compiled\)/, plain.stderr);
   checks++;
 
   // Like Cargo, a cached module prints no line by default: a rebuild after only main.grl changed
@@ -1889,7 +1889,7 @@ fn settlement_reachable(s: &Escrow) -> bool {
   assert.equal(named.status, 0, named.stdout + named.stderr);
   assert.ok(!named.stderr.includes('Cached'), `default build must not print cached modules: ${named.stderr}`);
   assert.match(named.stderr, /   Compiling \[\s*\d+\/\d+\] main/, named.stderr);
-  assert.match(named.stderr, /    Finished app in \d+\.\d+s \([1-9]\d* cached, \d+ compiled\)/, named.stderr);
+  assert.match(named.stderr, /    Finished target\/app in \d+\.\d+s \([1-9]\d* cached, \d+ compiled\)/, named.stderr);
   checks++;
 
   // `--verbose` (like Cargo's `-v`) names each cached module too, and is not in the cache key: the
