@@ -237,15 +237,17 @@ Calling a C function is `unsafe`, because Grail cannot see what it does. When ev
 the arguments are, say so once, on the declaration:
 
 ```grl
-$safe extern "C" lib "c" fn labs(x: i64) -> i64;
+$safe extern "C" lib "m" fn fabs(x: f64) -> f64;
 
-fn distance(a: i64, b: i64) -> i64 {
-    labs(a - b)
+fn magnitude(x: f64) -> f64 {
+    fabs(x)
 }
 ```
 
 `$safe` is a promise the compiler cannot check. Do not make it for a function that reads through a pointer,
-needs another call first, or may only run on one thread. It travels in interface files, so callers in other
+needs another call first, may only run on one thread, or has undefined behavior on edge inputs (for example
+C's `labs`, which is undefined on `LONG_MIN` and disagrees with `i64` width on Windows LLP64; keep partial
+foreign functions ordinary `extern "C"` and wrap them with a checked Grail function). It travels in interface files, so callers in other
 modules need no `unsafe` either. A **fetched external package** that declares any `extern "C"` function still requires the root
 manifest's `[allow]` approval (`docs/packages.md`; standalone files and local `path` dependencies
 do not require a root `[allow]` entry unless the root opts into package restrictions).

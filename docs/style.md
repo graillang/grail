@@ -433,7 +433,9 @@ boxed.push(Box::new(Square { side: 4 })); // the one allocation, visible
   say what in the comment above it.
 - **Live.** `unsafe struct T: Send, Share` claims thread safety for foreign state; it
   needs the same audit comment.
-- **Live.** Every raw foreign call is `unsafe`, including calls through C function pointers.
+- **Live.** Direct foreign calls (`extern "C" fn`) are `unsafe` by default unless the declaration
+  carries a sound `$safe` promise valid for every possible input; calls through C function pointers
+  (`extern "C" fn(...)`) are always `unsafe`.
 - **Live.** Unchecked operations need an `unsafe` block even inside an `unsafe fn`: the declaration
   only obliges callers.
 - **Live.** A pointer keeps the provenance of the reference it came from. An address becomes a

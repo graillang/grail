@@ -3486,8 +3486,163 @@ fn main() { f(); }
   const rt49l1 = spawnSync(grail, ['check', '--no-cache', '--trap-policy=contain', '--deny-warnings', t49l1], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
   assert.equal(rt49l1.status, 0, `T49 L1 contain --deny-warnings must pass with 0 W0003 warnings:\n${rt49l1.stdout}${rt49l1.stderr}`);
 
+  // T53 D2: --help, build --help, and check --help advertise --fast, --strict-refinements, and related flags.
+  for (const hargs of [['--help'], ['build', '--help'], ['check', '--help']]) {
+    const rh = spawnSync(grail, hargs, { cwd: t44dir, encoding: 'utf8', timeout: 15_000 });
+    assert.equal(rh.status, 0, `T53 D2 ${hargs.join(' ')} exit 0`);
+    for (const tok of ['--fast|-O0', '--strict-refinements', '--deny-ambient-host', '--trap-policy=abort|contain', '--shared|--staticlib', '--report checks', '--trace-reads OUT']) {
+      assert.ok(rh.stdout.includes(tok), `T53 D2 ${hargs.join(' ')} missing ${tok}:\n${rh.stdout}`);
+    }
+  }
+
+  // T53 P1: E0020 and unsafe-operation spans point at the offending call/method, not trailing `;` or `}`.
+  const firstDiag = (stdout) => {
+    for (const l of stdout.trim().split('\n')) {
+      if (!l.trim()) continue;
+      const obj = JSON.parse(l);
+      if (obj.event === 'diagnostic') return obj;
+      if (obj.diagnostics && obj.diagnostics.length > 0) return obj.diagnostics[0];
+    }
+    throw new Error(`no diagnostic found in:\n${stdout}`);
+  };
+
+  const t53Tail = join(t44dir, 't53_tail.grl');
+  writeFileSync(t53Tail, [
+    'extern "C" lib "m" fn fabs(x: f64) -> f64;',
+    'fn mag(x: f64) -> f64 {',
+    '    fabs(x)',
+    '}',
+    'fn main() {}',
+    '',
+  ].join('\n'));
+  const rt53Tail = spawnSync(grail, ['check', '--no-cache', '--json', t53Tail], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt53Tail.status, 1, 'T53 P1 tail must fail');
+  const dt53Tail = firstDiag(rt53Tail.stdout);
+  assert.equal(dt53Tail.code, 'E0020', `T53 dt53Tail code: ${JSON.stringify(dt53Tail)}`);
+  assert.equal(dt53Tail.line, 3, `T53 P1 tail line: ${JSON.stringify(dt53Tail)}`);
+  assert.equal(dt53Tail.col, 5, `T53 P1 tail col: ${JSON.stringify(dt53Tail)}`);
+  assert.equal(dt53Tail.col_end, 9, `T53 P1 tail col_end: ${JSON.stringify(dt53Tail)}`);
+
+  const t53Multi = join(t44dir, 't53_multi.grl');
+  writeFileSync(t53Multi, [
+    'extern "C" lib "m" fn fabs(x: f64) -> f64;',
+    'fn mag(x: f64) -> f64 {',
+    '    fabs(x)',
+    '    // trailing comment',
+    '',
+    '}',
+    'fn main() {}',
+    '',
+  ].join('\n'));
+  const rt53Multi = spawnSync(grail, ['check', '--no-cache', '--json', t53Multi], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt53Multi.status, 1, 'T53 P1 multi must fail');
+  const dt53Multi = firstDiag(rt53Multi.stdout);
+  assert.equal(dt53Multi.code, 'E0020', `T53 dt53Multi code: ${JSON.stringify(dt53Multi)}`);
+  assert.equal(dt53Multi.line, 3, `T53 P1 multi line: ${JSON.stringify(dt53Multi)}`);
+  assert.equal(dt53Multi.col, 5, `T53 P1 multi col: ${JSON.stringify(dt53Multi)}`);
+  assert.equal(dt53Multi.col_end, 9, `T53 P1 multi col_end: ${JSON.stringify(dt53Multi)}`);
+
+  const t53Bind = join(t44dir, 't53_bind.grl');
+  writeFileSync(t53Bind, [
+    'extern "C" lib "m" fn fabs(x: f64) -> f64;',
+    'fn mag(x: f64) -> f64 {',
+    '    y := fabs(x);',
+    '    y',
+    '}',
+    'fn main() {}',
+    '',
+  ].join('\n'));
+  const rt53Bind = spawnSync(grail, ['check', '--no-cache', '--json', t53Bind], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt53Bind.status, 1, 'T53 P1 bind must fail');
+  const dt53Bind = firstDiag(rt53Bind.stdout);
+  assert.equal(dt53Bind.code, 'E0020', `T53 dt53Bind code: ${JSON.stringify(dt53Bind)}`);
+  assert.equal(dt53Bind.line, 3, `T53 P1 bind line: ${JSON.stringify(dt53Bind)}`);
+  assert.equal(dt53Bind.col, 10, `T53 P1 bind col: ${JSON.stringify(dt53Bind)}`);
+  assert.equal(dt53Bind.col_end, 14, `T53 P1 bind col_end: ${JSON.stringify(dt53Bind)}`);
+
+  const t53Method = join(t44dir, 't53_method.grl');
+  writeFileSync(t53Method, [
+    'fn bad(b: &[u8]) -> &str {',
+    '    b.to_str_unchecked()',
+    '}',
+    'fn main() {}',
+    '',
+  ].join('\n'));
+  const rt53Method = spawnSync(grail, ['check', '--no-cache', '--json', t53Method], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt53Method.status, 1, 'T53 P1 method must fail');
+  const dt53Method = firstDiag(rt53Method.stdout);
+  assert.equal(dt53Method.code, 'E0020', `T53 dt53Method code: ${JSON.stringify(dt53Method)}`);
+  assert.equal(dt53Method.line, 2, `T53 P1 method line: ${JSON.stringify(dt53Method)}`);
+  assert.equal(dt53Method.col, 7, `T53 P1 method col: ${JSON.stringify(dt53Method)}`);
+
+  const t53Deref = join(t44dir, 't53_deref.grl');
+  writeFileSync(t53Deref, [
+    'fn bad(p: *u64) -> u64 {',
+    '    p.*',
+    '    // gap',
+    '',
+    '}',
+    'fn main() {}',
+    '',
+  ].join('\n'));
+  const rt53Deref = spawnSync(grail, ['check', '--no-cache', '--json', t53Deref], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt53Deref.status, 1, 'T53 P1 deref must fail');
+  const dt53Deref = firstDiag(rt53Deref.stdout);
+  assert.equal(dt53Deref.code, 'E0020', `T53 dt53Deref code: ${JSON.stringify(dt53Deref)}`);
+  assert.equal(dt53Deref.line, 2, `T53 P1 deref line: ${JSON.stringify(dt53Deref)}`);
+
+  const t53Cptr = join(t44dir, 't53_cptr.grl');
+  writeFileSync(t53Cptr, [
+    'fn bad(b: &[u8]) -> CPtr {',
+    '    b.cptr()',
+    '}',
+    'fn main() {}',
+    '',
+  ].join('\n'));
+  const rt53Cptr = spawnSync(grail, ['check', '--no-cache', '--json', t53Cptr], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt53Cptr.status, 1, 'T53 P1 cptr must fail');
+  const dt53Cptr = firstDiag(rt53Cptr.stdout);
+  assert.equal(dt53Cptr.code, 'E0020', `T53 dt53Cptr code: ${JSON.stringify(dt53Cptr)}`);
+  assert.equal(dt53Cptr.line, 2, `T53 P1 cptr line: ${JSON.stringify(dt53Cptr)}`);
+  assert.equal(dt53Cptr.col, 7, `T53 P1 cptr col: ${JSON.stringify(dt53Cptr)}`);
+
+  const t53Alloc = join(t44dir, 't53_alloc.grl');
+  writeFileSync(t53Alloc, [
+    'fn bad() -> *mut u64 {',
+    '    alloc(u64, 4)',
+    '}',
+    'fn main() {}',
+    '',
+  ].join('\n'));
+  const rt53Alloc = spawnSync(grail, ['check', '--no-cache', '--json', t53Alloc], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt53Alloc.status, 1, 'T53 P1 alloc must fail');
+  const dt53Alloc = firstDiag(rt53Alloc.stdout);
+  assert.equal(dt53Alloc.code, 'E0020', `T53 dt53Alloc code: ${JSON.stringify(dt53Alloc)}`);
+  assert.equal(dt53Alloc.line, 2, `T53 P1 alloc line: ${JSON.stringify(dt53Alloc)}`);
+  assert.equal(dt53Alloc.col, 5, `T53 P1 alloc col: ${JSON.stringify(dt53Alloc)}`);
+
+  // T53 D4: total, portable $safe extern "C" lib "m" fn fabs(x: f64) -> f64 compiles and runs cleanly.
+  const t53Safe = join(t44dir, 't53_safe.grl');
+  const t53SafeBin = join(t44dir, 't53_safe');
+  writeFileSync(t53Safe, [
+    '$safe extern "C" lib "m" fn fabs(x: f64) -> f64;',
+    'fn magnitude(x: f64) -> f64 {',
+    '    fabs(x)',
+    '}',
+    'fn main() {',
+    '    if (magnitude(-3.5) != 3.5) || (magnitude(0.0) != 0.0) {',
+    '        panic("bad fabs");',
+    '    }',
+    '}',
+    '',
+  ].join('\n'));
+  const rt53Safe = spawnSync(grail, ['build', '--no-cache', '--deny-warnings', t53Safe, '-o', t53SafeBin], { cwd: t44dir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rt53Safe.status, 0, `T53 D4 fabs build failed:\n${rt53Safe.stdout}${rt53Safe.stderr}`);
+  const rt53SafeRun = spawnSync(t53SafeBin, [], { cwd: t44dir, encoding: 'utf8', timeout: 15_000 });
+  assert.equal(rt53SafeRun.status, 0, `T53 D4 fabs run failed:\n${rt53SafeRun.stdout}${rt53SafeRun.stderr}`);
+
   rmSync(t44dir, { recursive: true, force: true });
   rmSync(t38dir, { recursive: true, force: true });
-  checks += 30;
+  checks += 42;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);

@@ -72331,7 +72331,8 @@ fn call(c: &mut C, m: &[u8], name: &[u8]) -> Val {
     // An `unsafe fn` is called from inside an `unsafe` block, like the foreign calls it stands for.
     if c.funcs[f - 1].unsafe_fn != 0 {
         if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "unsafe function called outside an `unsafe` block");
+            unsafe_at := if (method == 0) && (call_at > 0) && (is_at(&mut c, call_at, "(") || is_at(&mut c, call_at, "<")) { call_at - 1 } else { call_name_pos };
+            fail_at(&mut c, unsafe_at, "unsafe function called outside an `unsafe` block");
         }
         unsafe_used(&mut c);
     }
@@ -73532,7 +73533,8 @@ fn emit_resolved_call(
         // A call by name to a checked Grail callback (ext == 2) has a known body.
         if (ext != 2) && (c.raw == 0) && (c.unsafe_depth == 0) && !extern_is_safe(&c, index - 1) {
             diag_help(&mut c, "if every call is sound whatever its arguments are, declare it `$safe extern \"C\" fn`");
-            fail(&mut c, "extern C call requires an unsafe block");
+            err_at := if (call_at > 0) && (is_at(&mut c, call_at, "(") || is_at(&mut c, call_at, "<")) { call_at - 1 } else { call_at };
+            fail_at(&mut c, err_at, "extern C call requires an unsafe block");
         }
         // A `$deterministic` foreign declaration is trusted; a checked callback has a known body.
         if (ext != 2) && (c.funcs[index - 1].deterministic == 0) { unsafe_used(&mut c); }
@@ -74758,11 +74760,12 @@ fn indirect_call(c: &mut C, given: Val, opened: u64) -> Val {
     }
     // A cfn describes the ABI, never the target's preconditions. Check after dereferencing
     // so that a borrowed pointer has the same obligation as a local one.
+    icall_at := if (opened != 0) && (c.pos > 0) { c.pos - 1 } else { c.pos };
     if (kind == 25) && (c.raw == 0) && (c.unsafe_depth == 0) {
-        fail(&mut c, "indirect C call requires an unsafe block");
+        fail_at(&mut c, icall_at, "indirect C call requires an unsafe block");
     }
     if ((ty_mode(&mut c, ty) & CALL_UNSAFE) != 0) && (c.raw == 0) && (c.unsafe_depth == 0) {
-        fail(&mut c, "unsafe function called outside an `unsafe` block");
+        fail_at(&mut c, icall_at, "unsafe function called outside an `unsafe` block");
     }
     if (kind == 25) || ((ty_mode(&mut c, ty) & CALL_UNSAFE) != 0) {
         unsafe_used(&mut c);
@@ -79358,7 +79361,7 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
     }
     if id == 49 {
         zeroed := !same(tok_text(&mut c, c.pos - 2), "alloc_uninit");
-        raw_pointer_gate(&mut c, "alloc");
+        raw_pointer_gate_at(&mut c, if c.pos >= 2 { c.pos - 2 } else { 0 }, "alloc");
         elem := parse_type(&mut c);
         expect(&mut c, ",");
         nv := expr(&mut c, 0);
@@ -79395,6 +79398,7 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
     if id == 33 {
         return task_scope_builtin(&mut c);
     }
+    builtin_at := if c.pos >= 2 { c.pos - 2 } else { 0 };
     a := expr(&mut c, 0);
     if id == 32 {
         return parallel_map_builtin(&mut c, a);
@@ -79406,7 +79410,7 @@ fn builtin(c: &mut C, id: u64, expected: u64) -> Val {
         return parallel_with_builtin(&mut c, a);
     }
     if id == 59 {
-        return thread_spawn_raw_builtin(&mut c, a);
+        return thread_spawn_raw_builtin(&mut c, a, builtin_at);
     }
     if id == 60 {
         return parallel_class_builtin(&mut c, a);
@@ -80274,10 +80278,10 @@ fn parallel_spawn_builtin(c: &mut C, callee: Val) -> Val {
 // callable inside an `unsafe` block or an `unsafe module`, as raw pointers are. (Not "an unsafe module
 // only": lib/thread.grl is a checked module that opens `unsafe` blocks, and an `unsafe module`
 // type-checks nothing.)
-fn thread_spawn_raw_builtin(c: &mut C, callee: Val) -> Val {
+fn thread_spawn_raw_builtin(c: &mut C, callee: Val, builtin_at: u64) -> Val {
     expect(&mut c, ")");
     if (c.raw == 0) && (c.unsafe_depth == 0) {
-        fail(&mut c, "thread_spawn_raw is the unsafe core's raw entry: call it inside an `unsafe` block; programs use thread::spawn");
+        fail_at(&mut c, builtin_at, "thread_spawn_raw is the unsafe core's raw entry: call it inside an `unsafe` block; programs use thread::spawn");
     }
     unsafe_used(&mut c);
     input := callee.t;
@@ -93535,14 +93539,18 @@ fn ptr_stride(c: &mut C, alias: u64) -> u64 {
 }
 // Every operation on a raw pointer reads or writes memory the checker has not followed, so each one
 // needs an `unsafe` block. The type itself is spellable anywhere.
-fn raw_pointer_gate(c: &mut C, what: &[u8]) {
+fn raw_pointer_gate_at(c: &mut C, at: u64, what: &[u8]) {
     if (c.raw == 0) && (c.unsafe_depth == 0) {
         diag_help(&mut c, "use `&T` / `&mut T` borrows instead of raw pointers, or put the raw pointer operation inside `unsafe { ... }`");
         mut msg := copy_bytes("a raw pointer operation needs an unsafe block: ");
         push_bytes(&mut msg, what);
-        fail(&mut c, msg);
+        fail_at(&mut c, at, msg);
     }
     unsafe_used(&mut c);
+    return;
+}
+fn raw_pointer_gate(c: &mut C, what: &[u8]) {
+    raw_pointer_gate_at(&mut c, c.pos, what);
     return;
 }
 // Offsets and casts change neither the underlying loan nor the retention obligation.
@@ -93559,8 +93567,8 @@ fn derived_pointer(c: &mut C, word: u64, slot: u64, ty: u64) -> Val {
 }
 // The methods of a `*T`. The receiver's word is the address; `name` is the method already read and
 // `(` already expected.
-fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8]) -> Val {
-    raw_pointer_gate(&mut c, name);
+fn pointer_method(c: &mut C, value: Val, pty: u64, name: &[u8], dot_at: u64) -> Val {
+    raw_pointer_gate_at(&mut c, dot_at + 1, name);
     word := value.t;
     x := deref(&mut c, value);
     address := x.t;
@@ -94108,8 +94116,8 @@ fn pointer_store(c: &mut C, address: u64, v: Val, pointee: u64) {
 }
 // `*p`, `**p` and `*p = v` on a raw pointer `p`: the operator spellings of `p.read()` and
 // `p.write(v)`, with the same unsafe gate.
-fn pointer_deref(c: &mut C, p: Val) -> Val {
-    raw_pointer_gate(&mut c, "read");
+fn pointer_deref(c: &mut C, p: Val, deref_at: u64) -> Val {
+    raw_pointer_gate_at(&mut c, deref_at, "read");
     v := pointer_read(&mut c, p.t, ty_arg(&mut c, p.ty));
     release_temporary(&mut c, p.t);
     return v;
@@ -94231,7 +94239,7 @@ fn scalar_postfix_name(name: &[u8]) -> bool {
 // operation. The inverse of `expose`, and the only way from an integer to a pointer.
 // Where a `*T` is expected the pointer is a `*T`.
 fn from_exposed_builtin(c: &mut C, expected: u64) -> Val {
-    raw_pointer_gate(&mut c, "from_exposed");
+    raw_pointer_gate_at(&mut c, if c.pos > 0 { c.pos - 1 } else { 0 }, "from_exposed");
     advance(&mut c);
     pointee := parse_type(&mut c);
     expect(&mut c, ">");
@@ -94469,7 +94477,7 @@ fn universal_early(c: &mut C, value: Val, name: &[u8], lstart: u64, dot_at: u64)
         // already carries. The pointer keeps the reference's loan for the rest of the function: the
         // storage it names is pinned, which is the conservative answer a raw pointer deserves.
         expect(&mut c, ")");
-        raw_pointer_gate(&mut c, name);
+        raw_pointer_gate_at(&mut c, dot_at + 1, name);
         writable := same(name, "mut_ptr");
         if writable && (ty_mode(&mut c, value.ty) == 0) {
             fail(&mut c, "`mut_ptr` needs a `&mut` reference: `(&mut x).mut_ptr()` is `*mut T`, `(&x).ptr()` is `*T`");
@@ -94513,7 +94521,7 @@ fn universal_early(c: &mut C, value: Val, name: &[u8], lstart: u64, dot_at: u64)
 // task, job, scope and slice types: `p.to_bytes()`, `p.to_vec<T>(n)`, `task.join()`,
 // `task.try_join()`, `job.join()`, `scope.spawn(f)`, `xs.par_split(n, f)`,
 // `a.par_for_zip(b, .., grain, f)`. NO_TYPE, with nothing read, when none of them applies.
-fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u8], targ: u64) -> Val {
+fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u8], targ: u64, dot_at: u64) -> Val {
     if (c.in_predicate != 0) && (c.raw == 0) && !((ty_kind(&mut c, xty) == 26) && same(name, "is_null")) {
         if same(name, "cptr") || same(name, "cptr_mut") || same(name, "cstr")
             || same(name, "as_cfn") || same(name, "join") || same(name, "try_join") || same(name, "spawn")
@@ -94535,7 +94543,7 @@ fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u
         }
     }
     if (same(name, "cptr") || same(name, "cptr_mut")) && ((k == 3) || (k == 4) || (k == 5) || (k == 8)) {
-        return cptr_method(&mut c, input, inty, xty, same(name, "cptr_mut"));
+        return cptr_method(&mut c, input, inty, xty, same(name, "cptr_mut"), dot_at);
     }
     if same(name, "cstr") && is_cstring(&mut c, xty) {
         expect(&mut c, ")");
@@ -94544,7 +94552,7 @@ fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u
     if same(name, "cstr") && ((k == 3) || (k == 4) || (k == 5)) {
         expect(&mut c, ")");
         if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "x.cstr() requires an unsafe block");
+            fail_at(&mut c, dot_at + 1, "x.cstr() requires an unsafe block");
         }
         unsafe_used(&mut c);
         return cstr_value(&mut c, val(input, inty));
@@ -94552,7 +94560,7 @@ fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u
     if (k == 26) && same(name, "as_cfn") {
         expect(&mut c, ")");
         if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "p.as_cfn<T>() requires an unsafe block");
+            fail_at(&mut c, dot_at + 1, "p.as_cfn<T>() requires an unsafe block");
         }
         unsafe_used(&mut c);
         if (targ == NO_TYPE) || (ty_kind(&mut c, targ) != 25) {
@@ -94571,7 +94579,7 @@ fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u
         // have handed out a terminated string.
         expect(&mut c, ")");
         if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "p.to_bytes() requires an unsafe block");
+            fail_at(&mut c, dot_at + 1, "p.to_bytes() requires an unsafe block");
         }
         unsafe_used(&mut c);
         slot := apply(&mut c, "rt_cstr_bytes", one(xt));
@@ -94582,7 +94590,7 @@ fn universal_late(c: &mut C, input: u64, inty: u64, xt: u64, xty: u64, name: &[u
         // `p.to_vec<T>(n)`: the n elements of C type T at p (u8 when no type is named) copied into a
         // Grail vector. Unsafe: C must have handed out at least n elements, alive for the copy.
         if (c.raw == 0) && (c.unsafe_depth == 0) {
-            fail(&mut c, "p.to_vec<T>(n) requires an unsafe block");
+            fail_at(&mut c, dot_at + 1, "p.to_vec<T>(n) requires an unsafe block");
         }
         unsafe_used(&mut c);
         mut elem := targ;
@@ -94665,10 +94673,10 @@ fn interface_defines_for(c: &mut C, concrete: u64, name: &[u8]) -> bool {
 }
 // `x.cptr()` / `x.cptr_mut()`: cptr_value of `&x` / `&mut x`, or of the receiver itself when it is
 // already a reference or a view. The cursor is after `(`.
-fn cptr_method(c: &mut C, input: u64, inty: u64, xty: u64, writable: bool) -> Val {
+fn cptr_method(c: &mut C, input: u64, inty: u64, xty: u64, writable: bool, dot_at: u64) -> Val {
     expect(&mut c, ")");
     if (c.raw == 0) && (c.unsafe_depth == 0) {
-        fail(&mut c, "x.cptr() and x.cptr_mut() require an unsafe block");
+        fail_at(&mut c, dot_at + 1, "x.cptr() and x.cptr_mut() require an unsafe block");
     }
     unsafe_used(&mut c);
     mut operand := val(input, inty);
@@ -95173,7 +95181,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
                 }
             }
             if late_universal_name(name) || (same(name, "cstr") && is_cstring(&mut c, xty)) {
-                late := universal_late(&mut c, input, inty, xt, xty, name, targ);
+                late := universal_late(&mut c, input, inty, xt, xty, name, targ, dot_at);
                 if late.ty != NO_TYPE {
                     return late;
                 }
@@ -95550,7 +95558,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     if (c.raw == 0) && (k == 5) && !is_str(&mut c, xty) && same(name, "to_str_unchecked") {
         expect(&mut c, ")");
         if c.unsafe_depth == 0 {
-            fail(&mut c, "`to_str_unchecked()` requires an unsafe block: the caller vouches that the bytes are UTF-8; `.to_str()?` checks them");
+            fail_at(&mut c, dot_at + 1, "`to_str_unchecked()` requires an unsafe block: the caller vouches that the bytes are UTF-8; `.to_str()?` checks them");
         }
         unsafe_used(&mut c);
         return reborrow_view_as(&mut c, val(xt, xty), str_type(&mut c, ty_mode(&mut c, xty), []u64()));
@@ -95560,7 +95568,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     if (c.raw == 0) && (k == 3) && same(name, "into_text_unchecked") {
         expect(&mut c, ")");
         if c.unsafe_depth == 0 {
-            fail(&mut c, "`into_text_unchecked()` requires an unsafe block: the caller vouches that the bytes are UTF-8; `bytes.decode_utf8()` checks them");
+            fail_at(&mut c, dot_at + 1, "`into_text_unchecked()` requires an unsafe block: the caller vouches that the bytes are UTF-8; `bytes.decode_utf8()` checks them");
         }
         unsafe_used(&mut c);
         if ty_kind(&mut c, inty) == 7 {
@@ -95935,7 +95943,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
     // The universal methods answered after every method the receiver's type defines (so
     // `Option::replace` and a library's own `replace` win), and the built-in methods of the C
     // pointer, task, job, scope and slice types.
-    late := universal_late(&mut c, input, inty, xt, xty, name, targ);
+    late := universal_late(&mut c, input, inty, xt, xty, name, targ, dot_at);
     if late.ty != NO_TYPE {
         return late;
     }
@@ -95943,7 +95951,7 @@ fn collection_method_inner(c: &mut C, value: Val, mt_at: &mut u64) -> Val {
         if (c.in_predicate != 0) && (c.raw == 0) && !same(name, "is_null") {
             fail(&mut c, "a refinement predicate cannot call raw pointer methods");
         }
-        return pointer_method(&mut c, val(xt, xty), xty, name);
+        return pointer_method(&mut c, val(xt, xty), xty, name, dot_at);
     }
     if k == 11 {
         if (c.in_predicate != 0) && (c.raw == 0) {
@@ -99194,20 +99202,21 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
     if (k == 281) && (kind_at(&mut c, c.pos + 1) == 281) {
         // `r.*.*` for `r: &&T` (what `filter` hands its predicate over reference items): the inner
         // reference is only passed through, never kept, so it needs no loan of its own.
+        deref_at := c.pos;
         advance(&mut c);
         advance(&mut c);
         r := expr(&mut c, 11);
         // A raw pointer at either level is read through (`pp.*.*` for `pp: *mut *mut T`, or `r.*.*` for
         // `r: &*T`): each `*` is the one it would be alone.
         if ty_kind(&mut c, r.ty) == 34 {
-            inner := pointer_deref(&mut c, r);
+            inner := pointer_deref(&mut c, r, deref_at);
             if ty_kind(&mut c, inner.ty) == 34 {
-                return pointer_deref(&mut c, inner);
+                return pointer_deref(&mut c, inner, deref_at + 1);
             }
             return deref_value(&mut c, inner);
         }
         if (ty_kind(&mut c, r.ty) == 7) && (ty_kind(&mut c, ty_arg(&mut c, r.ty)) == 34) {
-            return pointer_deref(&mut c, deref_value(&mut c, r));
+            return pointer_deref(&mut c, deref_value(&mut c, r), deref_at);
         }
         if ty_kind(&mut c, r.ty) == 38 {
             bi := ty_arg(&mut c, r.ty);
@@ -99223,7 +99232,7 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
                 return deref_value(&mut c, box_borrow(&mut c, outer, 0));
             }
             if bik == 34 {
-                return pointer_deref(&mut c, deref_value(&mut c, box_borrow(&mut c, r, 0)));
+                return pointer_deref(&mut c, deref_value(&mut c, box_borrow(&mut c, r, 0)), deref_at);
             }
             if bik == 7 {
                 outer := box_borrow(&mut c, r, 0);
@@ -99269,11 +99278,12 @@ fn primary_operand_slow(c: &mut C, expected: u64, k: u64) -> Val {
     }
     if k == 281 {
         // `r.*` (the lexer's postfix_deref puts this token in front of the chain it ends).
+        deref_at := c.pos;
         cur_obr := types::replace(&mut c.op_borrow_rhs, 0);
         advance(&mut c);
         r := expr(&mut c, 11);
         if ty_kind(&mut c, r.ty) == 34 {
-            return pointer_deref(&mut c, r);
+            return pointer_deref(&mut c, r, deref_at);
         }
         if ty_kind(&mut c, r.ty) == 38 {
             // `b.*` of a box whose value is not Copy moves the value out (grail-0.4.0-spec.md, 1.3).

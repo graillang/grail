@@ -388,15 +388,21 @@ fn main() {
 - `const NAME: T = expr;` — typed compile-time constant (scalars, `bool`, `char`, floats, `&str`, `string`,
   plain compile-time arrays `[N]T`, structs, vectors `[]T`, or compile-time calls such as `const N: u64 = sum_to(10);`
   and `const ARR: [3]u64 = make_arr();`). `&[u8]` / `&static [u8]` byte-string literals are rejected here (bind one to a local or
-  return it from a helper `fn data() -> &static [u8] { b"..." }`). Initializers accept literals and direct calls
-  only; method calls such as `"hi".to_string()` or `(5u64).abs()` are rejected. Order-independent at module level
+  return it from a helper `fn data() -> &static [u8] { b"..." }`). Initializers accept constant expressions —
+  literals, other constants, integer limits (`u32::MAX`), `size_of`/`align_of`, target queries (`target.os`,
+  `target.arch`, `target.pointer_bits`), arithmetic/bitwise/comparison/logical operators, folded integer conversions
+  (such as `SMALL.u64()` or `(-5).i32()`), composite literals (`[N]T`, structs, `[]T`), and direct compile-time
+  calls (`sum_to(10)`, `@build()`); arbitrary method calls such as `"hi".to_string()` or `(5u64).abs()` are
+  rejected. Order-independent at module level
   and also allowed inside function blocks. (Module-level inferred `NAME := expr;` was removed in 0.9.0.)
 - `static NAME: T = expr;` — one immutable read-only object at a single address (`static mut` does
   not exist; use `Mutex<T>` or `Atomic<T>` for shared mutable state). Module-level only, cannot be generic, and cannot
   hold borrows. Supports integers, floats (`f32`/`f64`), `bool`, `char`, `string`, `distinct` scalars, fixed arrays
   (`[N]T`, including nested arrays and float arrays), structs (including float and array fields), vectors
   (`[]u64[1, 2, 3]`, `[]f64[...]`, `[]P[...]`), and compile-time calls (`static TABLE: []u64 = build();` or `@build()`).
-  Initializers accept literals and direct calls only; method calls such as `"hi".to_string()` are rejected.
+  Initializers accept the same constant expressions as `const` (literals, other constants, operators, folded
+  integer conversions, composite literals, and direct compile-time calls); arbitrary method calls such as
+  `"hi".to_string()` or `(5u64).abs()` are rejected.
 
 ### Place Expressions and Projections
 
@@ -1568,7 +1574,8 @@ Grail has four explicit `unsafe` markers:
 1. **`unsafe { ... }` block:** Required around unchecked operations — taking raw pointers
    (`(&x).ptr()`, `(&mut x).mut_ptr()`), allocating (`alloc(T, n)`, `alloc_uninit(T, n)`), raw pointer
    dereference and reads/writes, `x.cptr()` / `x.cptr_mut()` / `x.cstr()`, calling `unsafe fn`,
-   calling `extern "C"` functions, and calling `extern "C" fn` pointers (E0020, E6142). Borrow and
+   calling `extern "C"` functions (unless the declaration carries `$safe`), and calling `extern "C" fn`
+   pointers (always `unsafe`; E0020, E6142). Borrow and
    move checking still run inside.
    Like a plain block, it yields its tail value (`count := unsafe { f() }`), with the unsafe depth
    raised for the block and restored after.
@@ -1780,8 +1787,8 @@ shapes = ["Circle", "area"]
 
 | Command | Purpose |
 |---|---|
-| `grail build [INPUT.grl] [flags]` | Compile executable or library (`-o OUT` — omitting `-o` writes `target/<stem>` for a standalone file or `target/<project>` in a project; `--target T`, `--release [--lto=thin\|off]`, `--fast`, `--debug`, `--no-debug-info`, `--cache\|--no-cache`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json OUT.jsonl` [replaces `OUT.jsonl` with JSON records and omits stdout; refuses `.grl` or input-aliasing paths], `--report checks`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
-| `grail check [INPUT.grl] [flags]` | Type- and borrow-check without emitting code (omitting `INPUT.grl` checks the current project; `--no-cache`, `--watch`, `--json`, `--diagnostics-json OUT.jsonl` [replaces `OUT.jsonl` with JSON records and omits stdout; refuses `.grl` or input-aliasing paths], `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FN] [--json]`, `--trace-reads`, `--strict-refinements`, `--deny-ambient-host`, `--deny-warnings`). |
+| `grail build [INPUT.grl] [flags]` | Compile executable or library (`-o OUT` — omitting `-o` writes `target/<stem>` for a standalone file or `target/<project>` in a project; `--target T`, `--release [--lto=thin\|off]`, `--fast`/`-O0`, `--debug`, `--no-debug-info`, `--cache\|--no-cache`, `--shared`, `--staticlib`, `--watch`, `--json`, `--diagnostics-json OUT.jsonl` [replaces `OUT.jsonl` with JSON records and omits stdout; refuses `.grl` or input-aliasing paths], `--report checks`, `--strict-refinements`, `--contracts=check\|off`, `--trap-policy=abort\|contain`, `--deny-ambient-host`, `--deny-warnings`). |
+| `grail check [INPUT.grl] [flags]` | Type- and borrow-check without emitting code (omitting `INPUT.grl` checks the current project; `--no-cache`, `--watch`, `--json`, `--diagnostics-json OUT.jsonl` [replaces `OUT.jsonl` with JSON records and omits stdout; refuses `.grl` or input-aliasing paths], `--interface DIR [--verify]`, `--report inputs[:FN]`, `--report effects[:FN] [--json]`, `--trace-reads OUT`, `--strict-refinements`, `--contracts=check\|off`, `--trap-policy=abort\|contain`, `--deny-ambient-host`, `--deny-warnings`). |
 | `grail run [FILE] [-- ARGS]` | Build and execute (`--check` runs pure Grail under the memory-checking interpreter — host filesystem I/O and `extern "C"` calls exit 98; `--reload` runs under the hot-reload supervisor). |
 | `grail test [PATHS] [flags]` | Run project tests or `--corpus` (`--json`, `--check` for pure-Grail checked subset, `--affected`, `--reuse`, `--filter TEXT`, `--list`, `--shard i/n`, `--jobs N`, `--fail-fast`, `--schedule SEED [--schedule-steps N] [--schedule-trace\|--schedule-replay PATH]`). |
 | `grail fmt [--check] [--json] [PATHS]` | Layout-only formatter (100 columns, 4 spaces); `--json` previews edits without writing. |
