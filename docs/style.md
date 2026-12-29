@@ -141,7 +141,7 @@ failed condition as a fact for the rest of the block, which removes checks after
 - **Live.** `if`, `match` and `loop` (with `break value`) are expressions. Bind their result instead
   of assigning a `mut` in each branch.
 - **Live.** Propagate with `?`. For one fallback write `x := opt ?? fallback` (including
-  `?? continue` or `?? return 0`). Use `let … else` for a richer pattern or a recovery block.
+  `?? continue` or `?? return 0`). Use `Pat := expr else { ... };` for a richer pattern or a recovery block.
 - **Live.** Put `?` outside the group for an optional reference `(&T)?`, optional box `(Box<T>)?`
   or nested optional `(T?)?`. `&(T?)` borrows an optional. `&x?` in an expression borrows
   the successful value after propagation.

@@ -11,9 +11,9 @@ scope.
 The receiver parameter says how the method uses the value: `&Counter` reads it,
 `&mut Counter` changes it (so `visits` must be declared `mut`), and `Counter` takes
 ownership. Both languages borrow the receiver automatically at the call site, and mutable access
-stays explicit in the signature. An elided result reference follows the receiver's lifetime. `format`
-builds a `string` with `{}` placeholders, `for day in 1..4` counts 1, 2, 3, and `else if` chains
-conditions.
+stays explicit in the signature. An elided result reference follows the receiver's lifetime. An
+f-string (`f"..."`) builds a `string` with `{expr}` holes, `for day in 1..4` counts 1, 2, 3, and
+`else if` chains conditions.
 
 Methods also work on generic types: `impl<T> Stack<T> { ... }`.
 

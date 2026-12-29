@@ -1970,6 +1970,7 @@ struct C {
     layout_c_pending: u64,
     copy_pending: u64,
     packed_pending: u64,
+    pat_in_packed: u64,
     align_pending: u64,
     // `$thread_affine` before a struct or enum: its values are bound to the thread that made them.
     affine_pending: u64,
@@ -8261,6 +8262,174 @@ fn transfer_bonds(c: &mut C, src: u64, dst: u64) {
     }
     return;
 }
+// Pin borrow loans carried by a value being returned (via `return`, tail expression, or `?`)
+// onto a fresh live root place outside `c.resources` so `exit_cleanup` (`defer`, `errdefer`,
+// and local `Drop`) observes the returned borrow as live until cleanup completes.
+fn pin_return_loans(c: &mut C, v: Val) -> u64 {
+    if (c.raw != 0) || (v.ty == 0) || (v.ty == 1) || (v.ty == NO_TYPE) {
+        return 0;
+    }
+    src := place_of(&mut c, v.t);
+    if (src == 0) || !bond_under(&mut c, src) {
+        return 0;
+    }
+    holder := ownership::root(&mut c.check, 0, 1);
+    transfer_bonds(&mut c, src, holder);
+    return holder;
+}
+fn unpin_return_loans(c: &mut C, holder: u64) {
+    if holder != 0 {
+        _ := ownership::cleanup(&mut c.check, holder);
+        close_loans(&mut c);
+    }
+}
+// Dropping a value with custom `Drop` (or containing one) may read/mutate through any reference
+// it holds. Refuse the drop if any live loan bonded to a live (non-moved) destructor-bearing part
+// under `place` conflicts with another active loan (for example a reborrow taken through a `&mut`
+// field that outlives the guard).
+fn drop_place_live_under(c: &C, root: u64, holder: u64) -> bool {
+    mut p := holder;
+    while (p != 0) && (p <= c.check.places.len()) {
+        if ownership::status(&c.check, p) == 2 {
+            return false;
+        }
+        if p == root {
+            return true;
+        }
+        p = c.check.places[p - 1].parent;
+    }
+    return false;
+}
+fn check_drop_place_loans(c: &mut C, place: u64, direct_only: bool) {
+    if !bond_under(&mut c, place) {
+        return;
+    }
+    bonds_sync(&mut c);
+    n := c.bonds.len();
+    mut loans := []u64();
+    if direct_only {
+        if (c.bond_unranged != 0) || (c.check.places.len() < place) {
+            for i in n {
+                b := &c.bonds[i];
+                loan := b.loan;
+                holder := b.holder;
+                if (holder == place) && (loan_live(&mut c, loan) != 0) {
+                    loans.push(loan);
+                }
+            }
+        } else {
+            mut j := 0;
+            if place < c.bond_hhead.len() {
+                j = c.bond_hhead[place];
+            }
+            while j != 0 {
+                if j - 1 < n {
+                    loan := c.bonds[j - 1].loan;
+                    if loan_live(&mut c, loan) != 0 {
+                        loans.push(loan);
+                    }
+                }
+                j = c.bond_hnext[j - 1];
+            }
+        }
+    } else if (c.bond_unranged != 0) || (c.check.places.len() < place) {
+        for i in n {
+            b := &c.bonds[i];
+            loan := b.loan;
+            holder := b.holder;
+            if (loan_live(&mut c, loan) != 0) && ownership::ancestor(&c.check, place, holder) && drop_place_live_under(&c, place, holder) {
+                loans.push(loan);
+            }
+        }
+    } else {
+        mut stack := []u64();
+        stack.push(place);
+        while Some(p) := stack.pop() {
+            if ownership::status(&c.check, p) == 2 {
+                continue;
+            }
+            mut j := 0;
+            if p < c.bond_hhead.len() {
+                j = c.bond_hhead[p];
+            }
+            while j != 0 {
+                if j - 1 < n {
+                    loan := c.bonds[j - 1].loan;
+                    if loan_live(&mut c, loan) != 0 {
+                        loans.push(loan);
+                    }
+                }
+                j = c.bond_hnext[j - 1];
+            }
+            mut k := c.check.places[p - 1].child;
+            while k != 0 {
+                if (k < c.bond_under.len()) && (c.bond_under[k] != 0) && (ownership::status(&c.check, k) != 2) {
+                    stack.push(k);
+                }
+                k = c.check.places[k - 1].next;
+            }
+        }
+    }
+    for i in loans.len() {
+        loan := loans[i];
+        l := &c.check.loans[loan - 1];
+        src := l.source;
+        mode := l.mode;
+        if ownership::access_loan(&c.check, loan, src, mode) == 3 {
+            borrow_context(&mut c, src, "drop");
+            fail(&mut c, "cleanup conflicts with live loan");
+        }
+    }
+    return;
+}
+fn check_drop_reborrow_inner(c: &mut C, place: u64, ty: u64) -> bool {
+    if (c.raw != 0) || (place == 0) || (ownership::status(&c.check, place) == 2) || !implicit_use(&mut c, ty) {
+        return false;
+    }
+    bty := base_type(&mut c, ty);
+    bk := ty_kind(&mut c, bty);
+    if (bk == 8) && (drop_type(&mut c, bty) == 0) {
+        d := ty_arg(&mut c, bty);
+        if c.decls[d].is_enum == 0 {
+            count := c.decls[d].count;
+            mut any_live := false;
+            for i in count {
+                fty := field_type(&mut c, bty, i);
+                if !implicit_use(&mut c, fty) {
+                    continue;
+                }
+                mut child := 0;
+                for mi in c.members.len() {
+                    m := &c.members[mi];
+                    if (m.base == place) && (m.field == i) {
+                        child = m.place;
+                        break;
+                    }
+                }
+                if child != 0 {
+                    if check_drop_reborrow_inner(&mut c, child, fty) {
+                        any_live = true;
+                    }
+                } else {
+                    any_live = true;
+                }
+            }
+            if any_live {
+                check_drop_place_loans(&mut c, place, true);
+            }
+            return any_live;
+        }
+    }
+    check_drop_place_loans(&mut c, place, false);
+    return true;
+}
+fn check_drop_reborrow_conflict(c: &mut C, place: u64, ty: u64) {
+    if (c.raw != 0) || (place == 0) || !bond_under(&mut c, place) || !implicit_use(&mut c, ty) {
+        return;
+    }
+    _ := check_drop_reborrow_inner(&mut c, place, ty);
+    return;
+}
 fn return_bonds(c: &mut C, src: u64, dst: u64, aggregate: u64) {
     if (src == 0) || (dst == 0) {
         return;
@@ -9649,10 +9818,8 @@ fn ln_build(c: &mut C, start: u64, end: u64) {
             }
         } else if kind == 1 {
             if (en - st == 3) && (c.src[st] == 109) && (c.src[st + 1] == 117) && (c.src[st + 2] == 116) {
-                mut declaration := true;
-                if (i != 0) && (c.toks[i - 1].kind == 38) {
-                    declaration = false;
-                }
+                // Only statement-start `mut name` redeclares in the enclosing scope (not `&mut`, `Some(mut r)`, `|mut r|`, `fn g(mut r)`).
+                mut declaration := (i == start) || (c.toks[i - 1].kind == 59) || (c.toks[i - 1].kind == 123) || (c.toks[i - 1].kind == 125);
                 if declaration && (i + 1 < tok_len) {
                     ds := c.toks[i + 1].start;
                     de := c.toks[i + 1].end;
@@ -9742,11 +9909,8 @@ fn last_name_direct(c: &mut C, name: &[u8], from: u64, to: u64) -> u64 {
     mut pending := 0;
     mut hidden := 0;
     mut skip := 0;
-    if from < c.toks.len() {
-        if kind_at(&mut c, from) == 123 {
-            base = 1;
-        }
-    }
+    // Callers pass the first token inside the enclosing scope (never the enclosing `{`), so a
+    // leading `{` here starts a nested inner block whose declarations cannot shadow the outer scope.
     while i < to {
         t := &c.toks[i];
         kind := t.kind;
@@ -9767,11 +9931,9 @@ fn last_name_direct(c: &mut C, name: &[u8], from: u64, to: u64) -> u64 {
         }
         if (kind == 1) && (hidden == 0) && (pending == 0) {
             if (en - st == 3) && (c.src[st] == 109) && (c.src[st + 1] == 117) && (c.src[st + 2] == 116) {
-                mut declaration := 1;
-                if i != 0 {
-                    if kind_at(&mut c, i - 1) == 38 {
-                        declaration = 0;
-                    }
+                mut declaration := 0;
+                if (i == from) || (kind_at(&mut c, i - 1) == 59) || (kind_at(&mut c, i - 1) == 123) || (kind_at(&mut c, i - 1) == 125) {
+                    declaration = 1;
                 }
                 if declaration != 0 {
                     mut declared := name.len() == 0;
@@ -9878,10 +10040,7 @@ fn last_name(c: &mut C, name: &[u8], from: u64, to: u64) -> u64 {
     if c.ln_slot_gen[slot] != c.ln_gen {
         return last;
     }
-    mut base_depth := fmeta >> 32;
-    if c.toks[from].kind == 123 {
-        base_depth += 1;
-    }
+    base_depth := fmeta >> 32;
     mut hide_until: u64 = 0;
     mut pending_semi: u64 = 0;
     mut pending_break := false;
@@ -9963,9 +10122,11 @@ fn drop_slot(c: &mut C, slot: u64) {
     if r != 0 {
         rec := &c.resources[r - 1];
         place := rec.place;
+        rty := rec.ty;
         if place != 0 {
             loop_record_access(&mut c, place, true);
             capture_authority(&mut c, place);
+            check_drop_reborrow_conflict(&mut c, place, rty);
             if ownership::drop_value(&mut c.check, place) != 0 {
                 pointer_conflict(&mut c, place, "drop", 0);
                 borrow_context(&mut c, place, "drop");
@@ -10067,28 +10228,7 @@ const LV_BRANCH: u64 = 3;
 const LV_LOOP: u64 = 4;
 const LV_MATCH: u64 = 5;
 const LV_ARM: u64 = 6;
-// The token index after an `if` chain whose branch block closes just before `after`.
-fn lv_chain_end(c: &mut C, after: u64) -> u64 {
-    mut k := after;
-    while is_at(&mut c, k, "else") {
-        if is_at(&mut c, k + 1, "if") {
-            mut j := k + 2;
-            mut depth := 0;
-            while (kind_at(&mut c, j) != 0) && !((kind_at(&mut c, j) == 123) && (depth == 0)) {
-                t := kind_at(&mut c, j);
-                if (t == 40) || (t == 91) { depth += 1; }
-                if ((t == 41) || (t == 93)) && (depth != 0) { depth -= 1; }
-                j += 1;
-            }
-            if (j >= c.brace_match.len()) || (c.brace_match[j] == 0) { return j; }
-            k = c.brace_match[j];
-        } else {
-            if (k + 1 >= c.brace_match.len()) || (c.brace_match[k + 1] == 0) { return k; }
-            k = c.brace_match[k + 1];
-        }
-    }
-    return k;
-}
+// `if` / `else if` / `else` chain ends are resolved structurally inside `lv_table` via `branch_if`.
 // What each `{` in [lo, hi) opens, where its successor is (lv_next), and for every token the
 // innermost enclosing `{` (lv_enc, index + 1). Cached for the body being checked.
 fn lv_table(c: &mut C, lo: u64, hi: u64) {
@@ -10104,11 +10244,13 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
     mut next := []u64();
     mut enc := []u64();
     mut opens := []u64();
+    mut branch_if := []u64();
     for _ in lo..hi {
         kinds.push(0);
         next.push(0);
         enc.push(0);
         opens.push(0);
+        branch_if.push(0);
     }
     mut defers := []u64();
     mut stack := []u64();
@@ -10140,19 +10282,47 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
             if is_at(&mut c, i, "defer") || is_at(&mut c, i, "errdefer") {
                 defers.push(i);
             }
-            if is_at(&mut c, i, "if") || is_at(&mut c, i, "match") {
-                pk_new := if is_at(&mut c, i, "match") { LV_MATCH } else { LV_BRANCH };
-                pkind.push(pk_new);
-                phead.push(0);
-                pdepth.push(depth);
-                pbrace.push(stack.len());
+            // Only statement-start control flow is guaranteed to execute unconditionally; expression-position
+            // `if` / `match` / loops (after `&&`, `||`, `??`, `=>`, `(`, `:=`, etc.) stay `LV_OPAQUE` so
+            // short-circuiting or unselected arms can never falsely kill/terminate outer liveness.
+            prev_k := if i > 0 { kind_at(&mut c, i - 1) } else { 0 };
+            in_match := (stack.len() != 0) && (kinds[stack[stack.len() - 1] - lo] == LV_MATCH);
+            stmt_start := (depth == 0) && !in_match && ((i == lo) || (prev_k == 59) || (prev_k == 123) || (prev_k == 125));
+            if is_at(&mut c, i, "if") {
+                else_if_ok := (depth == 0) && !in_match && (i >= lo + 2)
+                    && is_at(&mut c, i - 1, "else") && (kind_at(&mut c, i - 2) == 125)
+                    && (opens[i - 2 - lo] > lo) && (kinds[opens[i - 2 - lo] - 1 - lo] == LV_BRANCH);
+                if stmt_start || else_if_ok {
+                    pkind.push(LV_BRANCH);
+                    phead.push(i + 1);
+                    pdepth.push(depth);
+                    pbrace.push(stack.len());
+                }
+            } else if is_at(&mut c, i, "match") {
+                if stmt_start {
+                    pkind.push(LV_MATCH);
+                    phead.push(0);
+                    pdepth.push(depth);
+                    pbrace.push(stack.len());
+                }
             } else if is_at(&mut c, i, "while") || is_at(&mut c, i, "for") || is_at(&mut c, i, "loop") {
-                // phead encoding: 0 = `loop` (re-enter body only), 1 = `for` (re-enter `{` to reach both body and exit), >= 2 = `while` condition at phead - 1.
-                ph_new := if is_at(&mut c, i, "while") { i + 2 } else if is_at(&mut c, i, "for") { 1 } else { 0 };
-                pkind.push(LV_LOOP);
-                phead.push(ph_new);
-                pdepth.push(depth);
-                pbrace.push(stack.len());
+                mut loop_start := stmt_start;
+                if !loop_start && (depth == 0) && !in_match && (prev_k == 58) && (i >= lo + 2) {
+                    mut lp := i - 2;
+                    if (lp > lo) && (kind_at(&mut c, lp) == 1) && (kind_at(&mut c, lp - 1) == 39) {
+                        lp -= 1;
+                    }
+                    lpk := if lp > 0 { kind_at(&mut c, lp - 1) } else { 0 };
+                    loop_start = (lp == lo) || (lpk == 59) || (lpk == 123) || (lpk == 125);
+                }
+                if loop_start {
+                    // phead encoding: 0 = `loop` (re-enter body only), 1 = `for` (re-enter `{` to reach both body and exit), >= 2 = `while` condition at phead - 1.
+                    ph_new := if is_at(&mut c, i, "while") { i + 2 } else if is_at(&mut c, i, "for") { 1 } else { 0 };
+                    pkind.push(LV_LOOP);
+                    phead.push(ph_new);
+                    pdepth.push(depth);
+                    pbrace.push(stack.len());
+                }
             }
         } else if k == 123 {
             mut prev := 0;
@@ -10160,7 +10330,11 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
             mut bk := LV_OPAQUE;
             mut nx := 0;
             close := c.brace_match[i];
-            if (i != 0) && is_at(&mut c, i - 1, "else") {
+            in_match_eb := (stack.len() != 0) && (kinds[stack[stack.len() - 1] - lo] == LV_MATCH);
+            else_brace_ok := (depth == 0) && !in_match_eb && (i >= lo + 2)
+                && is_at(&mut c, i - 1, "else") && (kind_at(&mut c, i - 2) == 125)
+                && (opens[i - 2 - lo] > lo) && (kinds[opens[i - 2 - lo] - 1 - lo] == LV_BRANCH);
+            if else_brace_ok {
                 bk = LV_BRANCH;
                 nx = close;
             } else if prev == 257 {
@@ -10229,7 +10403,10 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
                         if !is_cond_brace && !is_pat_brace {
                             top_match = true;
                             bk = pk_top;
-                            if bk == LV_BRANCH { nx = lv_chain_end(&mut c, close); }
+                            if bk == LV_BRANCH {
+                                branch_if[i - lo] = phead[ti];
+                                nx = close;
+                            }
                             if bk == LV_LOOP {
                                 ph := phead[ti];
                                 if ph == 0 {
@@ -10269,6 +10446,57 @@ fn lv_table(c: &mut C, lo: u64, hi: u64) {
                 open := stack.pop() ?? panic("stack is not empty");
                 opens[i - lo] = open + 1;
             }
+        }
+    }
+    // Resolve `if` / `else if` / `else` chain ends using `branch_if`, skipping any condition
+    // `{ ... }` block, struct literal, `match`, or nested `if` via `brace_match`.
+    for bi in (hi - lo) {
+        if (kinds[bi] == LV_BRANCH) && (branch_if[bi] != 0) {
+            mut k := c.brace_match[lo + bi];
+            while (k < hi) && is_at(&mut c, k, "else") {
+                if (k + 1 < hi) && is_at(&mut c, k + 1, "if") {
+                    want_if := (k + 1) + 1;
+                    mut j := k + 2;
+                    mut depth_c: i64 = 0;
+                    mut found := false;
+                    while j < hi {
+                        tj := kind_at(&mut c, j);
+                        if (tj == 40) || (tj == 91) {
+                            depth_c += 1;
+                        } else if ((tj == 41) || (tj == 93)) && (depth_c != 0) {
+                            depth_c -= 1;
+                        } else if (tj == 123) && (depth_c == 0) {
+                            if branch_if[j - lo] == want_if {
+                                if (j < c.brace_match.len()) && (c.brace_match[j] > j) {
+                                    k = c.brace_match[j];
+                                    found = true;
+                                }
+                                break;
+                            }
+                            if (j < c.brace_match.len()) && (c.brace_match[j] > j) {
+                                j = c.brace_match[j];
+                                continue;
+                            }
+                            break;
+                        } else if (tj == 59) && (depth_c == 0) {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !found {
+                        k = 0;
+                        break;
+                    }
+                } else {
+                    if (k + 1 < c.brace_match.len()) && (c.brace_match[k + 1] > k + 1) {
+                        k = c.brace_match[k + 1];
+                    } else {
+                        k = 0;
+                        break;
+                    }
+                }
+            }
+            next[bi] = k;
         }
     }
     c.lv_kinds = kinds;
@@ -10487,20 +10715,99 @@ fn lv_push_loop_transfer(c: &C, at: u64, want_continue: bool, want_break: bool, 
     }
     return true;
 }
-// Whether `{` at token `open` opens a closure body (`|...| { ... }` / `|...| -> R { ... }`) or
-// `defer { ... }`, whose internal `break`/`continue` cannot target an enclosing outer loop.
+// Whether a closure expression can legally start at token `pos` (no value operand can end at `pos - 1`).
+fn lv_closure_prefix(c: &mut C, pos: u64) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    pk := kind_at(&mut c, pos - 1);
+    if (pk == 40) || (pk == 44) || (pk == 58) || (pk == 59) || (pk == 61)
+        || (pk == 91) || (pk == 123) || (pk == 257) || (pk == 261) || (pk == 276) {
+        return true;
+    }
+    return (pk == 1) && !member_after(&c, pos - 1) && is_at(&mut c, pos - 1, "return");
+}
+// Whether a closure parameter opener (`|` or `||`) at `bar_pos` is preceded by a strict expression
+// prefix or a valid `[copy/move/&...]` capture list preceded by a strict expression prefix.
+fn lv_closure_opener_ok(c: &mut C, bar_pos: u64) -> bool {
+    if lv_closure_prefix(&mut c, bar_pos) {
+        return true;
+    }
+    if (bar_pos >= 3) && (kind_at(&mut c, bar_pos - 1) == 93) {
+        mut b := bar_pos - 2;
+        mut steps: u64 = 0;
+        while steps < 64 {
+            kb := kind_at(&mut c, b);
+            if kb == 93 {
+                return false;
+            }
+            if kb == 91 {
+                return (capture_list_close(&mut c, b) == bar_pos - 1) && lv_closure_prefix(&mut c, b);
+            }
+            if b == 0 {
+                return false;
+            }
+            b -= 1;
+            steps += 1;
+        }
+    }
+    return false;
+}
+// Whether `|` (`124`) or `||` (`274`) at `close_bar` closes a real closure parameter list.
+fn lv_closure_params_ok(c: &mut C, close_bar: u64) -> bool {
+    bk := kind_at(&mut c, close_bar);
+    if bk == 274 {
+        return lv_closure_opener_ok(&mut c, close_bar);
+    }
+    if bk != 124 {
+        return false;
+    }
+    mut j := close_bar;
+    mut d: i64 = 0;
+    mut steps: u64 = 0;
+    while (j > 0) && (steps < 128) {
+        j -= 1;
+        steps += 1;
+        kj := kind_at(&mut c, j);
+        if (kj == 41) || (kj == 93) || (kj == 62) {
+            d += 1;
+        } else if (kj == 40) || (kj == 91) || (kj == 60) {
+            if d == 0 {
+                return false;
+            }
+            d -= 1;
+        } else if d == 0 {
+            if kj == 124 {
+                return lv_closure_opener_ok(&mut c, j);
+            }
+            if (kj == 2) || (kj == 3) || (kj == 4) || (kj == 5) || (kj == 6) || (kj == 8)
+                || (kj == 59) || (kj == 123) || (kj == 125) || (kj == 61) || (kj == 261) || (kj == 257)
+                || (kj == 273) || (kj == 274) || (kj == 276) || (kj == 277) || (kj == 278)
+                || (kj == 43) || (kj == 45) || (kj == 47) || (kj == 37) || (kj == 94)
+                || (kj == 258) || (kj == 259) || (kj == 269) || (kj == 270)
+                || ((kj >= 262) && (kj <= 268)) {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+// Whether `{` at token `open` strictly opens a closure body (`|...| { ... }` / `|...| -> R { ... }`)
+// or `defer { ... }`, whose internal `break`/`continue` cannot target an enclosing outer loop.
+// Fails closed (`false`) on any ambiguity so binary `||` / `|` before `{` are never skipped.
 fn lv_is_closure_brace(c: &mut C, open: u64) -> bool {
     if open == 0 {
         return false;
     }
     pk := kind_at(&mut c, open - 1);
     if (pk == 124) || (pk == 274) {
+        return lv_closure_params_ok(&mut c, open - 1);
+    }
+    if (pk == 1) && !member_after(&c, open - 1) && is_at(&mut c, open - 1, "defer") {
         return true;
     }
-    if (pk == 1) && is_at(&mut c, open - 1, "defer") {
-        return true;
-    }
-    // Check `|...| -> RetType {` (scan backward across balanced brackets/angles/parens for `->` after `|`/`||`).
+    // Check `|...| -> RetType {`: scan backward across balanced brackets/angles/parens for `->`,
+    // then require a strictly validated closure parameter list immediately before `->`.
     mut j := open;
     mut d: i64 = 0;
     mut steps: u64 = 0;
@@ -10515,14 +10822,22 @@ fn lv_is_closure_brace(c: &mut C, open: u64) -> bool {
                 return false;
             }
             d -= 1;
-        } else if (d == 0) && (kj == 256) {
-            if j > 0 {
-                bk := kind_at(&mut c, j - 1);
-                return (bk == 124) || (bk == 274);
+        } else if d == 0 {
+            if kj == 256 {
+                if j > 0 {
+                    if lv_closure_params_ok(&mut c, j - 1) {
+                        return true;
+                    }
+                    if kind_at(&mut c, j - 1) == 41 {
+                        continue;
+                    }
+                }
+                return false;
             }
-            return false;
-        } else if (d == 0) && ((kj == 59) || (kj == 123) || (kj == 125) || (kj == 61) || (kj == 261) || (kj == 257)) {
-            return false;
+            if (kj == 59) || (kj == 123) || (kj == 125) || (kj == 61) || (kj == 261) || (kj == 257)
+                || (kj == 124) || (kj == 274) || (kj == 273) || (kj == 276) {
+                return false;
+            }
         }
     }
     return false;
@@ -10644,6 +10959,60 @@ fn lv_walk(c: &mut C, name: &[u8], from: u64, scope_end: u64, lo: u64, kill_ok: 
             return 1;
         }
     }
+    // Disable overwrite-kill (`r = ...`) if any inner/later re-declaration shadows `name` in this scope,
+    // so assigning to a shadowed inner `mut r` can never kill liveness of the outer `r`.
+    mut eff_kill_ok := kill_ok;
+    if eff_kill_ok {
+        mut active_same := 0;
+        mut born_tok := 0;
+        for li in c.locals.len() {
+            if same(c.locals[li].name, name) {
+                active_same += 1;
+                born_tok = c.locals[li].born;
+            }
+        }
+        if active_same >= 2 {
+            eff_kill_ok = false;
+        } else {
+            scan_lo := if (born_tok > lo) && (born_tok <= from) { born_tok } else { lo };
+            for t in scan_lo..scope_end {
+                if (kind_at(&mut c, t) == 1) && is_at(&mut c, t, name) && !member_after(&c, t) {
+                    nk := kind_at(&mut c, t + 1);
+                    pk := if t > 0 { kind_at(&mut c, t - 1) } else { 0 };
+                    mut redecl := (nk == 261)
+                        || ((t > 0) && is_at(&mut c, t - 1, "mut") && ((t < 2) || (kind_at(&mut c, t - 2) != 38)))
+                        || ((t > 0) && is_at(&mut c, t - 1, "for") && !member_after(&c, t - 1));
+                    if !redecl && (nk == 58) && !lv_colon_in_brackets(&c, t) {
+                        redecl = (t == lo) || (pk == 59) || (pk == 125) || (pk == 40) || (pk == 44) || (pk == 124)
+                            || ((pk == 123) && (t - 1 >= c.lv_lo) && (t - 1 < c.lv_hi) && (c.lv_kinds[t - 1 - c.lv_lo] != LV_OPAQUE));
+                    }
+                    if !redecl && ((pk == 40) || (pk == 44)) {
+                        mut pd: i64 = 1;
+                        mut pt := t + 1;
+                        mut psteps: u64 = 0;
+                        while (pt < scope_end) && (psteps < 32) && (pd > 0) {
+                            ptk := kind_at(&mut c, pt);
+                            if ptk == 40 { pd += 1; }
+                            else if ptk == 41 { pd -= 1; if pd == 0 { break; } }
+                            else if (ptk == 59) || (ptk == 123) || (ptk == 125) { break; }
+                            pt += 1;
+                            psteps += 1;
+                        }
+                        if (pd == 0) && (pt + 1 < scope_end) {
+                            ak := kind_at(&mut c, pt + 1);
+                            if (ak == 261) || (ak == 58) || (ak == 257) {
+                                redecl = true;
+                            }
+                        }
+                    }
+                    if redecl {
+                        eff_kill_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
     // Positions this walk has started from, stamped with its generation: one step to test each.
     c.lv_gen = c.lv_gen + 1;
     gen := c.lv_gen;
@@ -10675,7 +11044,9 @@ fn lv_walk(c: &mut C, name: &[u8], from: u64, scope_end: u64, lo: u64, kill_ok: 
                 if open < c.lv_lo { return 1; }
                 bk := c.lv_kinds[open - c.lv_lo];
                 if (bk == LV_BRANCH) || (bk == LV_ARM) {
-                    work.push(c.lv_next[open - c.lv_lo]);
+                    nx := c.lv_next[open - c.lv_lo];
+                    if nx == 0 { return 1; }
+                    work.push(nx);
                     break;
                 }
                 if bk == LV_LOOP {
@@ -10789,7 +11160,7 @@ fn lv_walk(c: &mut C, name: &[u8], from: u64, scope_end: u64, lo: u64, kill_ok: 
                 if lv_use(&mut c, j, name) {
                     prev := kind_at(&mut c, j - 1);
                     starts := (prev == 59) || (prev == 123) || (prev == 125);
-                    if kill_ok && starts && (kind_at(&mut c, j + 1) == 61) {
+                    if eff_kill_ok && starts && (kind_at(&mut c, j + 1) == 61) {
                         // A whole overwrite reads its right side first, then ends the old value;
                         // if the RHS can `break` or `continue` before the store runs, follow those
                         // loop targets where the old value is still live!
@@ -10936,7 +11307,7 @@ fn expire_locals(c: &mut C) {
                                 if early {
                                     // Leave live until release (all normal/error exits), a
                                     // move, or replacement of this particular holder.
-                                    if !implicit_use(&mut c, ty) {
+                                    if !implicit_use(&mut c, ty) && !obligation_left(&mut c, ty, place) {
                                         ownership::cleanup(&mut c.check, place);
                                         close_loans(&mut c);
                                     }
@@ -13828,6 +14199,9 @@ fn release_resource(c: &mut C, index: u64, invoked: bool) {
     // skipped or maybe-moved value still owes the full proof. Keep runtime flags.
     covered := invoked || (ownership::status(&c.check, place) == 2);
     if place != 0 {
+        if !covered {
+            check_drop_reborrow_conflict(&mut c, place, ty);
+        }
         if ownership::cleanup(&mut c.check, place) != 0 {
             pointer_conflict(&mut c, place, "", 0);
             borrow_context(&mut c, place, "drop");
@@ -15205,6 +15579,7 @@ fn fail(c: &mut C, msg: &[u8]) {
         }
         diag_record(&mut c, path, here, token_width, code, msg, &shown, &helps);
     } else {
+        c.out.push(10);
         host::print(c.out);
     }
     // A scan that reports several sites at once draws each and stops the run itself.
@@ -15350,6 +15725,7 @@ fn warn_at(c: &mut C, pos: u64, code: &[u8], msg: &[u8], help: &[u8]) {
         }
         diag_record_sev(&mut c, "warning", path, here, token_width, code, msg, &[]DiagLabel(), &helps);
     } else {
+        c.out.push(10);
         c.warn_keys.push(key.clone());
         c.warn_texts.push(c.out.clone());
         host::write_fd(2, c.out);
@@ -30667,7 +31043,11 @@ fn nominal_type(c: &mut C, d: u64) -> u64 {
     }
     require_constraints(&mut c, &args, &declaration_bounds(&c, d));
     require_interfaces(&mut c, &args, &declaration_constraints(&c, d));
-    return intern_args(&mut c, 8, d, 0, rs, args);
+    out := intern_args(&mut c, 8, d, 0, rs, args);
+    if (c.raw == 0) && (c.decls[d].is_packed != 0) && (c.decls[d].count != 0) {
+        packed_type_check(&mut c, out);
+    }
+    return out;
 }
 // The type accessors' refusal, kept out of line: the message is an owned value, and building it in
 // each accessor gave every call - ten million in a large check - a frame that saved, cleared and
@@ -42078,6 +42458,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         layout_c_pending: s.layout_c_pending,
         copy_pending: s.copy_pending,
         packed_pending: s.packed_pending,
+        pat_in_packed: 0,
         align_pending: s.align_pending,
         affine_pending: s.affine_pending,
         linear_pending: s.linear_pending,
@@ -44212,11 +44593,12 @@ fn func(c: &mut C, pass: u64, public: u64) {
     rpf_pin := c.cur_rpred.file;
     rplo_pin := c.cur_rpred.lo;
     rphi_pin := c.cur_rpred.hi;
+    body_from := if (start < end) && (kind_at(&mut c, start) == 123) { start + 1 } else { start };
     for i in c.locals.len() {
         l := &c.locals[i];
         name := l.name.clone();
         slot_id := l.id;
-        mut last := last_name(&mut c, name, start, end);
+        mut last := last_name(&mut c, name, body_from, end);
         if has_rpred && pred_mentions_name(&mut c, Pred { file: rpf_pin, lo: rplo_pin, hi: rphi_pin }, name) {
             if end > last {
                 last = end;
@@ -55562,10 +55944,7 @@ fn has_overalign_type(c: &mut C, ty0: u64, depth: u64) -> u64 {
     }
     t := base_type(&mut c, ty0);
     k := ty_kind(&mut c, t);
-    if k == 32 {
-        return has_overalign_type(&mut c, ty_arg(&mut c, t), depth + 1);
-    }
-    if k == 39 {
+    if (k == 32) || (k == 39) || (k == 40) {
         return has_overalign_type(&mut c, ty_arg(&mut c, t), depth + 1);
     }
     if k == 8 {
@@ -55573,35 +55952,117 @@ fn has_overalign_type(c: &mut C, ty0: u64, depth: u64) -> u64 {
         if c.decls[dd].align_override > 1 {
             return c.decls[dd].align_override;
         }
-        if c.decls[dd].is_enum == 0 {
-            first := c.decls[dd].first;
-            count := c.decls[dd].count;
-            for i in count {
-                ft := c.fields[first + i].ty;
-                ov := has_overalign_type(&mut c, ft, depth + 1);
-                if ov > 1 {
-                    return ov;
-                }
+        count := c.decls[dd].count;
+        is_en := c.decls[dd].is_enum;
+        for i in count {
+            ft := field_type(&mut c, t, i);
+            if (is_en != 0) && (ft == 1) {
+                continue;
+            }
+            ov := has_overalign_type(&mut c, ft, depth + 1);
+            if ov > 1 {
+                return ov;
             }
         }
     }
     return 0;
+}
+fn type_has_real_drop(c: &mut C, ty0: u64, depth: u64) -> bool {
+    if (depth > 32) || (ty0 == 0) || (ty0 == NO_TYPE) || !is_type_id(ty0) {
+        return false;
+    }
+    t := base_type(&mut c, ty0);
+    k := ty_kind(&mut c, t);
+    if (k == 3) || (k == 4) || (k == 6) || (k == 13) || (k == 16) || (k == 20) || (k == 29) || (k == 30) || (k == 33) || (k == 37) || (k == 38) || (k == 44) {
+        return true;
+    }
+    if (k == 32) || (k == 39) || (k == 40) {
+        return type_has_real_drop(&mut c, ty_arg(&mut c, t), depth + 1);
+    }
+    if k == 8 {
+        dd := ty_arg(&mut c, t);
+        if c.decls[dd].repr != NO_TYPE {
+            return false;
+        }
+        if (c.decls[dd].drop != 0) || (drop_type(&mut c, t) != 0) {
+            return true;
+        }
+        count := c.decls[dd].count;
+        is_en := c.decls[dd].is_enum;
+        for i in count {
+            ft := field_type(&mut c, t, i);
+            if (is_en != 0) && (ft == 1) {
+                continue;
+            }
+            if type_has_real_drop(&mut c, ft, depth + 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+fn packed_field_needs_inplace_drop(c: &mut C, ty0: u64) -> bool {
+    if (ty0 == 0) || (ty0 == NO_TYPE) || !is_type_id(ty0) {
+        return false;
+    }
+    t := base_type(&mut c, ty0);
+    k := ty_kind(&mut c, t);
+    // Direct heap handles (`string`, `[]u8`, `[]T`, `Box<T>`, `Mutex<T>`, etc.) are single pointer
+    // words loaded with align-1 and dropped via their aligned heap pointer. Inline aggregates
+    // (structs, enums, tuples, fixed arrays, `UnsafeCell`) run drop-in-place on the field's address,
+    // which would pass an unaligned `&mut self` to `Drop::drop` or field drop glue.
+    if (k == 8) || (k == 32) || (k == 40) {
+        return type_has_real_drop(&mut c, t, 0);
+    }
+    return false;
+}
+fn packed_check_field(c: &mut C, d: u64, i: u64, ft: u64) {
+    first := c.decls[d].first;
+    ov := has_overalign_type(&mut c, ft, 0);
+    if ov > 1 {
+        mut msg := copy_bytes("a `$packed` struct cannot contain field `");
+        push_bytes(&mut msg, c.fields[first + i].name);
+        push_bytes(&mut msg, "` with explicit `$align(");
+        decimal(&mut msg, ov);
+        push_bytes(&mut msg, ")`");
+        diag_help(&mut c, "remove `$packed` or store an unaligned/byte representation instead");
+        fail(&mut c, msg);
+    }
+    if packed_field_needs_inplace_drop(&mut c, ft) {
+        mut msg := copy_bytes("a `$packed` struct cannot contain inline field `");
+        push_bytes(&mut msg, c.fields[first + i].name);
+        push_bytes(&mut msg, "` of type `");
+        push_bytes(&mut msg, source_type_name(&mut c, ft));
+        push_bytes(&mut msg, "` that requires Drop");
+        diag_help(&mut c, "wrap the field in `Box<...>` or remove `$packed`");
+        fail(&mut c, msg);
+    }
+    return;
+}
+fn packed_type_check(c: &mut C, ty: u64) {
+    if (c.raw != 0) || (ty == 0) || (ty == NO_TYPE) || !is_type_id(ty) {
+        return;
+    }
+    if ty_kind(&mut c, ty) != 8 {
+        return;
+    }
+    d := ty_arg(&mut c, ty);
+    if c.decls[d].is_packed == 0 {
+        return;
+    }
+    count := c.decls[d].count;
+    for i in count {
+        ft := field_type(&mut c, ty, i);
+        packed_check_field(&mut c, d, i, ft);
+    }
+    return;
 }
 fn packed_attr_check(c: &mut C, d: u64) {
     first := c.decls[d].first;
     count := c.decls[d].count;
     for i in count {
         ft := c.fields[first + i].ty;
-        ov := has_overalign_type(&mut c, ft, 0);
-        if ov > 1 {
-            mut msg := copy_bytes("a `$packed` struct cannot contain field `");
-            push_bytes(&mut msg, c.fields[first + i].name);
-            push_bytes(&mut msg, "` with explicit `$align(");
-            decimal(&mut msg, ov);
-            push_bytes(&mut msg, ")`");
-            diag_help(&mut c, "remove `$packed` or store an unaligned/byte representation instead");
-            fail(&mut c, msg);
-        }
+        packed_check_field(&mut c, d, i, ft);
     }
     return;
 }
@@ -59510,7 +59971,7 @@ fn fx_site_note(c: &mut C, leaf: &[u8], file: u64, pos: u64) -> []u8 {
     load_file(&mut c, file);
     mut out := []u8();
     if is_at(&mut c, pos, "match") {
-        out = copy_bytes("defensive invalid-discriminant guard on integer-backed enum match (add a `_` arm or use an untyped enum)");
+        out = copy_bytes("defensive invalid-discriminant guard on integer-backed enum match (replace the last named arm with `_` or use an untyped enum)");
     }
     if saved_file != 0 {
         load_file(&mut c, saved_file);
@@ -61126,11 +61587,45 @@ fn fx_report(c: &mut C) {
             at_pos = fx_edge_pos_of(&mut c, k, thru);
             tsym := c.fx_syms[thru - 1].clone();
             mut hint_added := false;
+            mut try_index_hint := false;
+            mut index_br := at_pos;
             if fx_index_accessor(tsym) && (at_file != 0) {
+                try_index_hint = true;
+            } else if same(tsym, "rt_int_from_f64") {
+                push_bytes(&mut msg, "\n = float-to-integer conversion may fail on NaN, negative, or out-of-range values; add `requires x.is_finite()` and clamp into range before converting");
+                hint_added = true;
+            } else if same(tsym, "rt_abort") && (at_file != 0) {
                 load_file(&mut c, at_file);
-                mut br := at_pos;
+                op := kind_at(&mut c, at_pos);
+                if (op == 47) || (op == 37) {
+                    push_bytes(&mut msg, "\n = divisor is not proved non-zero; add `requires d != 0` or guard with `if d != 0`");
+                    hint_added = true;
+                } else if (op == 60) || (op == 62) {
+                    push_bytes(&mut msg, "\n = shift amount is not proved below the bit width; add `requires s < 64` or mask the shift");
+                    hint_added = true;
+                } else if op == 45 {
+                    push_bytes(&mut msg, "\n = integer overflow is not ruled out (underflow); add a `requires` bound (`rhs <= lhs`), guard the operands, or handle `None` from `checked_sub`");
+                    hint_added = true;
+                } else if (op == 43) || (op == 42) {
+                    checked := if op == 43 { copy_bytes("checked_add") } else { copy_bytes("checked_mul") };
+                    push_bytes(&mut msg, "\n = integer overflow is not ruled out; add a `requires` upper bound, guard the operands, or handle `None` from `");
+                    push_bytes(&mut msg, checked);
+                    push_bytes(&mut msg, "`");
+                    hint_added = true;
+                } else if is_at(&mut c, at_pos, "match") {
+                    push_bytes(&mut msg, "\n = integer-backed (`enum E: uN`) match without a trailing `_` arm emits a defensive invalid-discriminant guard (`rt_abort`); replace the last named arm with `_` (a `_` arm after every variant is rejected as unreachable) or use an untyped enum");
+                    hint_added = true;
+                } else if (op == 91) || (op == 93)
+                    || (((op == 61) || ((op >= 262) && (op <= 268))) && (at_pos > 0) && (kind_at(&mut c, at_pos - 1) == 93))
+                    || ((op == 1) && (at_pos + 1 < c.toks.len()) && (kind_at(&mut c, at_pos + 1) == 91)) {
+                    try_index_hint = true;
+                }
+            }
+            if try_index_hint && (at_file != 0) {
+                load_file(&mut c, at_file);
+                mut br := index_br;
                 if (br < c.toks.len()) && (kind_at(&mut c, br) != 91) {
-                    // Check backward for closing `]` (rt_slot records at_pos at or right after `]`) and match back to `[`.
+                    // Check backward for closing `]` (rt_slot / indexed assignment records at_pos at or right after `]`) and match back to `[`.
                     mut cl_b := 0;
                     mut sb := br;
                     mut back_steps := 0;
@@ -61196,34 +61691,15 @@ fn fx_report(c: &mut C) {
                         }
                     }
                 }
-            } else if same(tsym, "rt_int_from_f64") {
-                push_bytes(&mut msg, "\n = float-to-integer conversion may fail on NaN, negative, or out-of-range values; add `requires x.is_finite()` and clamp into range before converting");
-                hint_added = true;
-            } else if same(tsym, "rt_abort") && (at_file != 0) {
-                load_file(&mut c, at_file);
-                op := kind_at(&mut c, at_pos);
-                if (op == 47) || (op == 37) {
-                    push_bytes(&mut msg, "\n = divisor is not proved non-zero; add `requires d != 0` or guard with `if d != 0`");
-                    hint_added = true;
-                } else if (op == 60) || (op == 62) {
-                    push_bytes(&mut msg, "\n = shift amount is not proved below the bit width; add `requires s < 64` or mask the shift");
-                    hint_added = true;
-                } else if op == 45 {
-                    push_bytes(&mut msg, "\n = integer overflow is not ruled out (underflow); add a `requires` bound (`rhs <= lhs`), guard the operands, or handle `None` from `checked_sub`");
-                    hint_added = true;
-                } else if (op == 43) || (op == 42) {
-                    checked := if op == 43 { copy_bytes("checked_add") } else { copy_bytes("checked_mul") };
-                    push_bytes(&mut msg, "\n = integer overflow is not ruled out; add a `requires` upper bound, guard the operands, or handle `None` from `");
-                    push_bytes(&mut msg, checked);
-                    push_bytes(&mut msg, "`");
-                    hint_added = true;
-                } else if is_at(&mut c, at_pos, "match") {
-                    push_bytes(&mut msg, "\n = integer-backed (`enum E: uN`) match without a trailing `_` arm emits a defensive invalid-discriminant guard (`rt_abort`); add a `_` arm or use an untyped enum");
-                    hint_added = true;
-                }
             }
             if !hint_added {
-                push_bytes(&mut msg, "\n = a callee leaves a runtime check, so the whole chain has to be check-free");
+                direct_check := same(tsym, "rt_abort") || same(tsym, "rt_fail") || same(tsym, "rt_trap")
+                    || same(tsym, "rt_refine") || same(tsym, "rt_error") || fx_index_accessor(tsym);
+                if direct_check {
+                    push_bytes(&mut msg, "\n = this function leaves a runtime check at this site; run `--report checks` to inspect it, prove it away, or remove `$no_panic`");
+                } else {
+                    push_bytes(&mut msg, "\n = a callee leaves a runtime check, so the whole chain has to be check-free");
+                }
             }
         } else {
             if c.fx_own_panic[k] != 0 {
@@ -62086,6 +62562,9 @@ fn field_layout(c: &mut C, alias: u64) -> u64 {
     // Entries: each field's byte offset * 2 + 1 when it is held inline, then the end of the last
     // field * 2, then the record's alignment.
     packed := c.decls[d].is_packed != 0;
+    if packed && (c.raw == 0) {
+        packed_type_check(&mut c, ty);
+    }
     c_lay := c.decls[d].c_layout != 0;
     is_en := c.decls[d].is_enum != 0;
     align_ov := c.decls[d].align_override;
@@ -63627,7 +64106,7 @@ fn frame_copy(c: &mut C, src: u64, ty: u64) -> u64 {
         o(&mut c, "(%rdx)\n");
     }
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_memcpy_const(&mut c.mb, dst, src, exact, 8, 0);
+        mir_bridge::emit_memcpy_const(&mut c.mb, dst, src, exact, 1, 0);
     }
     k := ty_kind(&mut c, base_type(&mut c, ty));
     if (k == 5) || (k == 27) || (borrowed_object(&mut c, bty) != 0) {
@@ -66168,7 +66647,11 @@ fn constructed_type(c: &mut C, decl: u64, hint: u64, map: []u64) -> u64 {
     }
     require_constraints(&mut c, &map, &declaration_bounds(&c, decl));
     require_interfaces(&mut c, &map, &declaration_constraints(&c, decl));
-    return intern_args(&mut c, 8, decl, 0, rs, map);
+    out := intern_args(&mut c, 8, decl, 0, rs, map);
+    if (c.raw == 0) && (c.decls[decl].is_packed != 0) {
+        packed_type_check(&mut c, out);
+    }
+    return out;
 }
 // Record member names.
 fn ct_member(c: &mut C, receiver: u64, descriptor: u64) -> u64 {
@@ -67387,7 +67870,7 @@ fn array_copy(c: &mut C, dst: u64, src: u64, bytes: u64) {
     }
     c.mir_cov -= 1;
     if (c.quiet == 0) && mir_bridge::in_func(&c.mb) {
-        mir_bridge::emit_memcpy_const(&mut c.mb, dst, src, bytes, 4, 0);
+        mir_bridge::emit_memcpy_const(&mut c.mb, dst, src, bytes, 1, 0);
     }
     return;
 }
@@ -75350,16 +75833,33 @@ fn fstring_spec_colon(text: &[u8], from: u64, to: u64) -> u64 {
                 j += 1;
             }
             i = j;
-        } else if (b == 34) || (b == 39) {
-            // A string or a character literal: skipped to its closing quote.
+        } else if b == 34 {
+            // A plain string literal: skipped to its closing quote.
             mut j := i + 1;
-            while (j < to) && (text[j] != b) {
+            while (j < to) && (text[j] != 34) {
                 if text[j] == 92 {
                     j += 1;
                 }
                 j += 1;
             }
             i = j;
+        } else if b == 39 {
+            // A character literal (`'x'`, `'\n'`, `'\u{e9}'`), NOT a loop label (`'a`).
+            mut j := i + 1;
+            if (j < to) && (text[j] == 92) {
+                j += 2;
+                while (j < to) && (text[j] != 39) && (text[j] != 10) && (j < i + 12) {
+                    j += 1;
+                }
+            } else if j < to {
+                j += 1;
+                while (j < to) && ((text[j] & 192) == 128) {
+                    j += 1;
+                }
+            }
+            if (j < to) && (text[j] == 39) {
+                i = j;
+            }
         } else if (b == 58) && (depth == 0) {
             pair := ((i + 1 < to) && (text[i + 1] == 58)) || ((from < i) && (text[i - 1] == 58));
             if !pair {
@@ -89807,6 +90307,10 @@ fn pat_install_binds(c: &mut C, b: &PatBinds, scope_start: u64) {
 }
 
 fn pat_make_ref_slot(c: &mut C, owner_slot: u64, parent_place: u64, field_idx: u64, addr_slot: u64, ty: u64, refmode: u64) -> Val {
+    if (c.raw == 0) && (c.pat_in_packed != 0) && (member_align(&mut c, ty) > 1) {
+        diag_help(&mut c, "copy the field value into a local first (`v := p.field`) or use an `unsafe` unaligned pointer read/write");
+        fail(&mut c, "cannot take a reference to a field of a `$packed` struct because it may be unaligned");
+    }
     refty := reference_type(&mut c, ty, refmode);
     root := if parent_place != 0 { parent_place } else { place_of(&mut c, owner_slot) };
     target := if field_idx != 0 { member_place(&mut c, root, field_idx, ty) } else { root };
@@ -89834,7 +90338,9 @@ fn pat_bind_referent(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, ty0
     own(&mut c, held, held_ty);
     projected_source(&mut c, place_of(&mut c, owner_slot), held, held_ty);
     inside := deref(&mut c, val(held, held_ty));
+    old_packed := types::replace(&mut c.pat_in_packed, 0);
     pat_bind_ref(&mut c, a, pid, inside.t, 0, inside.ty, mode, inside.t, 0, out);
+    c.pat_in_packed = old_packed;
 }
 
 // Borrowed Phase 2 binding: used for `match &x`, `match &mut x`, slices, AND match guards!
@@ -89920,6 +90426,12 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
         return;
     }
     if pk == patterns::PAT_STRUCT {
+        sd := ty_arg(&mut c, ty);
+        old_packed := if c.decls[sd].is_packed != 0 {
+            types::replace(&mut c.pat_in_packed, 1)
+        } else {
+            c.pat_in_packed
+        };
         for i in p.kids.len() {
             fk := p.field_indices[i];
             fty := field_type(&mut c, ty, fk);
@@ -89928,6 +90440,7 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
             fplace := member_place(&mut c, cur_place, fk + 1, fty);
             pat_bind_ref(&mut c, a, p.kids[i], fv, fa, fty, refmode, owner_slot, fplace, out);
         }
+        c.pat_in_packed = old_packed;
         return;
     }
     if pk == patterns::PAT_SLICE {
@@ -89944,6 +90457,10 @@ fn pat_bind_ref(c: &mut C, a: &patterns::PatArena, pid: u64, slot: u64, addr_slo
             pat_bind_ref(&mut c, a, p.kids[i], el.0, el.1, elem_ty, s_rm, owner_slot, cur_place, out);
         }
         if (p.flags & patterns::PF_SLICE_REST_BOUND) != 0 {
+            if (c.raw == 0) && (c.pat_in_packed != 0) && is_array(&mut c, ty) && (member_align(&mut c, elem_ty) > 1) {
+                diag_help(&mut c, "copy the array field into a local first before slicing it");
+                fail_at(&mut c, p.at, "cannot take a slice of an array field in a `$packed` struct because it may be unaligned");
+            }
             rv := pat_slice_rest_val(&mut c, slot, ty, slen, pref, suf);
             out.names.push(p.name.clone());
             out.slots.push(rv.t);
@@ -98831,8 +99348,10 @@ fn propagate_result_union(c: &mut C, x: Val, unwrap: u64) -> Val {
                 transfer_bonds(&mut c, source, dest);
             }
             validate_return(&mut c, val(ns, result));
+            ret_hold := pin_return_loans(&mut c, val(ns, result));
             move_out(&mut c, val(ns, result));
             exit_cleanup(&mut c, 0, 0, 1, 0, 0);
+            unpin_return_loans(&mut c, ret_hold);
             return_and_leave(&mut c, ns, result);
             mark(&mut c, next);
         }
@@ -98949,8 +99468,10 @@ fn propagate(c: &mut C, v: Val, unwrap: u64) -> Val {
                 fail(&mut c, "`?` on `T?` returns `None`, which needs a `T?` return type");
             }
             validate_return(&mut c, val(xt, x.ty));
+            ret_hold := pin_return_loans(&mut c, val(xt, x.ty));
             move_out(&mut c, val(xt, x.ty));
             exit_cleanup(&mut c, 0, 0, 1, 0, 0);
+            unpin_return_loans(&mut c, ret_hold);
             return_and_leave(&mut c, xt, x.ty);
         }
     }
@@ -103038,28 +103559,42 @@ fn replay_errdefer_tested(c: &mut C, index: u64, slot: u64, ty: u64) {
         o(&mut c, ",%rax\n");
         jump(&mut c, "jb", skip);
     mut places := []u64();
-    mut states := []u64();
     if c.raw == 0 {
         for r in c.defers[index].res_mark {
             place := c.resources[r].place;
-            places.push(place);
             if place != 0 {
-                states.push(ownership::status(&c.check, place));
-            } else {
-                states.push(0);
+                places.push(place);
             }
         }
     }
     before := ownership::snapshot(&c.check);
+    before_places := c.check.places.len();
     replay_defer(&mut c, index);
     if c.raw == 0 {
-        for r in places.len() {
-            place := places[r];
-            if (place != 0) && (ownership::status(&c.check, place) != states[r]) {
-                diag_help(&mut c, "move it in a `defer` or after the `return`, or `return` the failure where the value is known to be one");
-                lo := c.defers[index].lo;
-                fail_at(&mut c, lo, "an `errdefer` body may not move a value at a `return` that may succeed: the success path would still own it");
+        mut moved := false;
+        for p in 1..(c.check.places.len() + 1) {
+            mut root := p;
+            while c.check.places[root - 1].parent != 0 {
+                root = c.check.places[root - 1].parent;
             }
+            if !numbers_contain(&places, root) {
+                continue;
+            }
+            cur_st := ownership::status(&c.check, p);
+            if p <= before_places {
+                if cur_st != ownership::status(&before, p) {
+                    moved = true;
+                    break;
+                }
+            } else if (cur_st == 2) || (cur_st == 3) {
+                moved = true;
+                break;
+            }
+        }
+        if moved {
+            diag_help(&mut c, "move it in a `defer` or after the `return`, or `return` the failure where the value is known to be one");
+            lo := c.defers[index].lo;
+            fail_at(&mut c, lo, "an `errdefer` body may not move a value at a `return` that may succeed: the success path would still own it");
         }
     }
     ownership::restore(&mut c.check, &before);
@@ -105342,6 +105877,7 @@ fn joint_field_update(c: &mut C) {
             dst_pl := member_place(&mut c, root_place, fk, fty);
             check_writeback(&mut c, dst_pl, fty, src_pl);
             require_handled(&mut c, fty, dst_pl, base_slot);
+            check_drop_reborrow_conflict(&mut c, dst_pl, fty);
             storage_bonds(&mut c, src_pl, dst_pl);
             move_out(&mut c, val(vslot, fty));
         }
@@ -107310,6 +107846,7 @@ fn return_exit(c: &mut C, how: u64) {
     c.pos = after;
     rterm := pv_span_term(&mut c, rstart, rend);
     ref_result(&mut c, v.t, v.ty, rterm, rstart);
+    ret_hold := pin_return_loans(&mut c, val(v.t, v.ty));
     move_out(&mut c, val(v.t, v.ty));
     callback_copy_back(&mut c);
     // The value is made before the defers run, so a defer cannot change what is returned.
@@ -107319,6 +107856,7 @@ fn return_exit(c: &mut C, how: u64) {
     }
     edges := c.fx_edge_kind.len();
     exit_cleanup(&mut c, 0, 0, err, v.t, v.ty);
+    unpin_return_loans(&mut c, ret_hold);
     if c.once_env != 0 {
         exit := if ((how == 0) || (how == 3)) && (rstart != 0) { rstart - 1 } else { rstart };
         for e in edges..c.fx_edge_kind.len() {
@@ -109706,6 +110244,7 @@ fn assignment_tail(c: &mut C, l: u64, id: u64, ty: u64, target: u64, through_fie
     }
     if through != 0 {
         require_handled(&mut c, fieldty, destination, target);
+        check_drop_reborrow_conflict(&mut c, destination, fieldty);
         storage_bonds(&mut c, source, destination);
         if rhs_shared_copy {
             materialise(&mut c, v.t, v.ty);
@@ -119368,6 +119907,7 @@ pub fn run_compiler() -> u64 {
         layout_c_pending: 0,
         copy_pending: 0,
         packed_pending: 0,
+        pat_in_packed: 0,
         align_pending: 0,
         affine_pending: 0,
         linear_pending: 0,

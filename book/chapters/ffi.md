@@ -132,7 +132,7 @@ data.
 - A `handle` is an opaque C token and still cannot be constructed: it comes from a declaration's
   out-parameter or from a record field a foreign call filled.
 - A C-layout record (`$c struct`) crosses parameters by value (`R`, whose C ABI is the address of
-  its fields), or by pointer (`&R`, `&mut R`, or the bare pointer types `CPtr`/`CMutPtr`, which take
+  its fields), as an out-parameter (`&mut R`), or through the bare pointer types `CPtr`/`CMutPtr` (which take
   no type arguments). A callback cannot write through a `CPtr`/`CMutPtr` it is given (there is no
   dereference-assignment through those pointer types; raw `*mut T` pointers do support `p.* = v`),
   and there is no pointer arithmetic, so an array of dynamic length is a fixed-capacity record with

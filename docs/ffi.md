@@ -379,7 +379,7 @@ extern "C" fn c_mixed_fill(m: Mixed, d: i64) -> i64;
 - fields are laid out with C rules — natural alignment, padding between fields, and tail
   padding up to the record alignment — so `offsetof` agrees with the C compiler
   (`a: i32, b: i16, c: i8, d: i64` is `0, 4, 6, 8`, size 16, alignment 8). Add `$packed` for
-  1-byte unpadded layout (taking `&`/`&mut` references to fields of a `$packed` struct is refused)
+  1-byte unpadded layout (taking `&`/`&mut` references to fields — including via patterns — and storing inline fields that require `Drop` or `$align(N)` inside a `$packed` struct are refused)
   or `$align(N)` (power of two in `1..=65536`) to raise minimum alignment on stack, array, box, and
   vector storage;
 - a field may be an 8/16/32/64-bit integer, an `f32`/`f64`, a `handle`, a `CStr`, an inline C
@@ -530,7 +530,8 @@ fn main() -> u64 {
   not keep the pointer. The call still sits inside an `unsafe` block.
 - Only a declaration Grail calls can take a handle or pointer out-parameter. An `extern "C" fn`
   *definition* (a C callback) and an `extern "C" fn` type declaring `&mut H` are refused by name, because
-  Grail has no deref-assignment: a callback could not store a word through the pointer C handed it.
+  Grail does not allow writing through an opaque handle or `CPtr`/`CMutPtr` out-parameter inside a callback
+  (writable raw pointers `*mut T` inside `unsafe` and `&mut T` / `$c struct` out-parameters `&mut R` do support `p.* = v`).
 - A record out-parameter is the exception: a callback may take `p: &mut R` for the `R *` C passes,
   and an `extern "C" fn` type may declare it. The callback's body works on a Grail-owned copy of C's struct,
   and every exit - falling off the end or any `return` - copies the bytes back into C's storage

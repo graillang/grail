@@ -32,8 +32,9 @@ Each dev line prints `function`, `file:line:col` (or `(no location)` for a refin
 check kind (`index`, `overflow`, `divide`, `conversion`, `refinement`, `check`, `other`, or
 `assertion`). With `--release`, each line is a per-function aggregate: `function`, total count,
 and comma-separated `kind count` pairs, with no location. Any check the prover settled disappears
-from the listing. When a `$no_panic` function fails to prove, `E6221` names the exact missing fact
-and the contract line that would supply it.
+from the listing. When a `$no_panic` function fails to prove, `E6221` points at the failing site and,
+for recognized index, division, shift, overflow, and typed-enum checks, names the missing bound or
+contract; for any remaining check, `--report checks` lists every unproved site and check kind.
 
 ## 2. State structural invariants once on the struct
 

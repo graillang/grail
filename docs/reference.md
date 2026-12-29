@@ -198,7 +198,7 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   `store_u64_le(&mut self, at: u64, value: u64) -> ()`,
   `store_u64_be(&mut self, at: u64, value: u64) -> ()` write one; each `requires` the length covers
   the field (`2 <= len` and `at <= len - 2`, `4`, `8`), so a short buffer is refused at the call.
-  `text.lines()` returns `[]str` (a vector of lines, not an iterator).
+  `text.lines()` returns `[]&str` (a vector of lines, not an iterator).
 - **Empty slices:** no zero-length fixed arrays (`[0]T` is refused; a length is a positive
   constant). For a non-allocating empty `&[u8]` use `b""` or a slice range `v[..0]`; `[]u8()` is an
   empty owned vector.
@@ -261,7 +261,8 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
     by declaration ordinal); automatically `Copy`. Because an integer-backed discriminant could
     carry an out-of-set representation across FFI or `unsafe`, matching a typed enum without a
     trailing `_` arm emits a defensive invalid-discriminant `rt_abort` guard at the `match`
-    (visible in `--report effects:panic` and rejected by `$no_panic`; add a `_` arm or use an
+    (visible in `--report effects:panic` and rejected by `$no_panic`; replace the last named arm
+    with `_` — appending `_` after every named variant is rejected as unreachable — or use an
     untyped enum when check-free `panic` reports are required).
   - **Extensible enums:** `$non_exhaustive pub enum Kind { ... }`. Callers in other packages must
     include a `_` arm when matching; the defining package still matches exhaustively.
@@ -298,7 +299,7 @@ larger than 64 bytes emit `warning[W0002]`; borrow the array or use `a.clone()` 
 | Attribute | Applies to | Meaning |
 |---|---|---|
 | `$c` | `struct` | C ABI layout (natural C field alignment and padding). Required for C interop structs and `offset_of`. |
-| `$packed` | `struct`, `$c struct` | 1-byte field alignment with no inter-field or tail padding. Taking references (`&` / `&mut`) to fields or implementing `Drop` on a `$packed` struct is rejected; cannot combine with `$align(N)`. |
+| `$packed` | `struct`, `$c struct` | 1-byte field alignment with no inter-field or tail padding. Taking references (`&` / `&mut`) to fields (including via pattern matching), implementing `Drop` on a `$packed` struct, or storing inline fields that require `Drop` is rejected (wrap them in `Box<T>`, or store `string`/`[]T` directly); cannot combine with `$align(N)` (including through generic type arguments). |
 | `$align(N)` | `struct`, `$c struct` | Minimum alignment `N` (power of two in `1..=65536`), honoured on stack frames, arrays, `Box<T>` boxes, and `[]T` vectors. Cannot appear on fields inside `$packed`. |
 | `$copy` | `struct`, `enum`, `distinct` | Opts into a checked `Copy` contract. |
 | `$thread_affine` | `struct`, `enum` | Marks a type as bound to its OS thread (not `Send`; cannot be live across a task/job suspension, E6139). |
@@ -1149,7 +1150,7 @@ not the source of the fact. The named caps close under these implication rules:
 | Attribute | Proved property |
 |---|---|
 | `$no_alloc` | No heap allocation anywhere in the reachable call graph (including drops). `assert(cond)`, `.expect("reason")`, `panic()`/`todo()`/`unreachable()`, and string-literal `panic("reason")` keep their text in read-only data and allocate nothing; dynamic `panic(f"...")` allocates and is rejected (`E6221`). |
-| `$no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`; matching an integer-backed `enum E: uN` needs a trailing `_` arm or an untyped enum to avoid its defensive invalid-discriminant `rt_abort`). |
+| `$no_panic` | No remaining runtime check that can trap (arithmetic must be proved in range or use `wrap_*`; matching an integer-backed `enum E: uN` needs its last named arm replaced with `_` — appending `_` after all variants is unreachable — or an untyped enum to avoid its defensive invalid-discriminant `rt_abort`). |
 | `$no_block` | No blocking wait (locks that can park, sleep, channel waits, file/socket I/O, joins, or foreign calls not claimed `$no_block`). Does not imply `$no_alloc` or `$no_suspend`. |
 | `$no_suspend` | Never suspends a green task (rules out `host::yield_now()` as well as blocking waits). Suspension is also inferred automatically for thread-affinity checks (E6139). |
 | `$deterministic` | No ambient host inputs, clocks, randomness, synchronization, or uncanonicalized NaN bit inspection; opt-in deterministic `pool` operations are verified inside. |
@@ -1599,8 +1600,8 @@ makes every `unsafe` block, `unsafe fn`, `unsafe` capability claim, foreign decl
     foreign declaration are **trusted** (`assumed` in interfaces; refused under `unsafe = "forbid"`);
     `$no_block` also makes every call through the declaration bare.
   - Standalone link request: `extern "C" lib "m";`.
-- **Types across C:** integers, `f32`, `f64`, `bool`, `$c struct` (by pointer, by value result, or
-  by pointer `&R`/`&mut R`/`CPtr`/`CMutPtr`), opaque `handle H [: Send [, Share]];`, out-parameters
+- **Types across C:** integers, `f32`, `f64`, `bool`, `$c struct` (as a parameter `R` passed by
+  pointer to its fields, by value as a result, as an out-parameter `&mut R`, or via `CPtr`/`CMutPtr`), opaque `handle H [: Send [, Share]];`, out-parameters
   `slot: &mut H` / `slot: &mut R`, `CPtr` / `CMutPtr` / `CStr` (bare, non-generic C pointers;
   `CPtr::null()`, `.is_null()`, `.to_vec(n)`, and `.as_cfn<extern "C" fn(...) -> R>()` inside `unsafe`),
   byte views `&[u8]`, and `extern "C" fn(...) -> R` function pointers (obtained from C or `p.as_cfn<...>()`,

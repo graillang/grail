@@ -31949,7 +31949,7 @@
   },
   {
     "name": "p1_io_error_propagation_fs_read_write_all_contexts",
-    "source": "use fs;\nuse io;\nuse host;\nuse thread;\n\nfn check_all() {\n    match fs::read(\"/tmp\") {\n        Ok(_) => { assert(false); },\n        Err(e) => {\n            match e.kind {\n                .IsADirectory => {},\n                _ => { assert(false); },\n            }\n        },\n    }\n    match fs::read(\"/proc/self/mem\") {\n        Ok(_) => { assert(false); },\n        Err(e) => {\n            match e.kind {\n                .Other(c) => { assert(c != 0); },\n                _ => {},\n            }\n        },\n    }\n    mut d := fs::open(\"/tmp\").expect(\"open dir\");\n    match d.read(16) {\n        Ok(_) => { assert(false); },\n        Err(e) => {\n            match e.kind {\n                .IsADirectory => {},\n                _ => { assert(false); },\n            }\n        },\n    }\n    match d.read_all() {\n        Ok(_) => { assert(false); },\n        Err(e) => {\n            match e.kind {\n                .IsADirectory => {},\n                _ => { assert(false); },\n            }\n        },\n    }\n    d.close().expect(\"close dir\");\n\n    mut z := fs::open(\"/dev/null\").expect(\"open /dev/null\");\n    empty := z.read(16).expect(\"clean EOF after earlier error\");\n    assert(empty.len() == 0);\n    assert(host::io_error() == 0);\n\n    match z.write(\"hello\") {\n        Err(e) => {\n            match e.kind {\n                .Other(c) => { assert(c == 9); },\n                _ => { assert(false); },\n            }\n        },\n        _ => { assert(false); },\n    }\n    z.close().expect(\"close /dev/null\");\n\n    if fs::exists(\"/dev/full\") {\n        mut full := fs::create(\"/dev/full\").expect(\"open /dev/full\");\n        match full.write(\"hello\") {\n            Err(e) => {\n                match e.kind {\n                    .Other(c) => { assert(c == 28); },\n                    _ => { assert(false); },\n                }\n            },\n            _ => { assert(false); },\n        }\n        full.close().ignore();\n    }\n}\n\nfn main() {\n    check_all();\n    task_scope(|s| {\n        h := s.spawn(|| { check_all(); 1 });\n        assert(h.join() == 1);\n    });\n    th := thread::spawn(thread::config(), |_| { check_all(); 2 }).expect(\"thread\");\n    assert(th.join() == 2);\n    println(\"p1-io-all-ok\");\n}\n",
+    "source": "use fs;\nuse io;\nuse host;\nuse thread;\n\nfn check_all() {\n    match fs::read(\"/tmp\") {\n        Ok(_) => { assert(false); },\n        Err(e) => {\n            match e.kind {\n                .IsADirectory => {},\n                _ => { assert(false); },\n            }\n        },\n    }\n    match fs::read(\"/proc/self/mem\") {\n        Ok(_) => { assert(false); },\n        Err(e) => {\n            match e.kind {\n                .Other(c) => { assert(c != 0); },\n                _ => {},\n            }\n        },\n    }\n    mut d := fs::open(\"/tmp\").expect(\"open dir\");\n    match d.read(16) {\n        Ok(_) => { assert(false); },\n        Err(e) => {\n            match e.kind {\n                .IsADirectory => {},\n                _ => { assert(false); },\n            }\n        },\n    }\n    match d.read_all() {\n        Ok(_) => { assert(false); },\n        Err(e) => {\n            match e.kind {\n                .IsADirectory => {},\n                _ => { assert(false); },\n            }\n        },\n    }\n    d.close().expect(\"close dir\");\n\n    mut z := fs::open(\"/dev/null\").expect(\"open /dev/null\");\n    empty := z.read(16).expect(\"clean EOF after earlier error\");\n    assert(empty.len() == 0);\n    assert(host::io_error() == 0);\n\n    match z.write(\"hello\") {\n        Err(e) => {\n            match e.kind {\n                .Other(c) => { assert(c == 9); },\n                _ => { assert(false); },\n            }\n        },\n        _ => { assert(false); },\n    }\n    z.close().expect(\"close /dev/null\");\n\n    if fs::exists(\"/dev/full\") {\n        mut full := fs::create(\"/dev/full\").expect(\"open /dev/full\");\n        match full.write(\"hello\") {\n            Err(e) => {\n                match e.kind {\n                    .NoSpace => {},\n                    _ => { assert(false); },\n                }\n            },\n            _ => { assert(false); },\n        }\n        full.close().ignore();\n    }\n}\n\nfn main() {\n    check_all();\n    task_scope(|s| {\n        h := s.spawn(|| { check_all(); 1 });\n        assert(h.join() == 1);\n    });\n    th := thread::spawn(thread::config(), |_| { check_all(); 2 }).expect(\"thread\");\n    assert(th.join() == 2);\n    println(\"p1-io-all-ok\");\n}\n",
     "stdout": "p1-io-all-ok\n"
   },
   {
@@ -36015,5 +36015,284 @@
     "note": "Peer 01a29afd bd56f1d43 #3: generic mutating method call b.set<u64>(...) inside f-string hole must infer FnMut",
     "source": "struct Boxed { val: u64 }\nimpl Boxed {\n    fn set<T>(&mut self, v: u64, _x: T) -> u64 {\n        self.val = v;\n        self.val\n    }\n}\nfn main() {\n    mut b := Boxed { val: 1 };\n    mut f := || { println(f\"{b.set<u64>(42, 0u64)}\"); };\n    f();\n    println(f\"{b.val}\");\n}\n",
     "stdout": "42\n42\n"
+  },
+  {
+    "name": "lvwalk-logical-or-block-break-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b P0: binary `false || { break; }` must not be misclassified as a closure (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    for i in 0..3 {\n        b = Box::new(1000 + i);\n        if i == 2 {\n            _ := false || { if true { break; } true };\n        }\n        r = &b.*;\n    }\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lvwalk-bitwise-or-chain-block-break-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b P0: `x | y | { break; }` and `{ 0u64 } | y | { break; }` must not be misclassified as closures (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    x: u64 = 1;\n    y: u64 = 2;\n    for i in 0..3 {\n        b = Box::new(1000 + i);\n        if i == 2 {\n            _ := x | y | { if true { break; } 0u64 };\n        }\n        r = &b.*;\n    }\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lvwalk-block-then-or-break-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b P0: `{ false } || { break; }` must not treat `}` as a closure prefix (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    for i in 0..3 {\n        b = Box::new(1000 + i);\n        if i == 2 {\n            _ := { false } || { if true { break; } true };\n        }\n        r = &b.*;\n    }\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lvwalk-arraylit-idx-or-break-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b P0: `[false][0] || { break; }` must not treat `[0]` as a capture list (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    for i in 0..3 {\n        b = Box::new(1000 + i);\n        if i == 2 {\n            _ := [false][0] || { if true { break; } true };\n        }\n        r = &b.*;\n    }\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lvwalk-valid-closures-break-in-loop",
+    "note": "Peer 01a29afd 9ab2abb4b controls: real `||`, `[copy i] ||`, `|x: u64|`, and `|x: u64| -> u64` closures with internal loops still compile cleanly",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    mut i: u64 = 0;\n    while i < 2 {\n        if i == 1 {\n            b = Box::new(222u64);\n            f1 := || { loop { break; } };\n            f2 := [copy i] || { loop { if i > 0 { break; } } };\n            f3 := |x: u64| { loop { if x > 0 { break; } } };\n            f4 := |x: u64| -> u64 { loop { break x; } };\n            f1();\n            f2();\n            f3(1);\n            _ := f4(1);\n        }\n        r = &b.*;\n        i += 1;\n    }\n    println(f\"{r.*}\");\n}\n",
+    "stdout": "222\n"
+  },
+  {
+    "name": "t25-io-enametoolong-message",
+    "note": "Trial 25 P2: io::Error::Other(36) formats as human-readable 'file name too long' instead of 'os error 36'",
+    "modules": [
+      "lib/io.grl"
+    ],
+    "source": "use io;\nfn main() {\n    println(io::from_errno(36).show());\n    println(io::from_errno(28).show());\n    println(io::from_errno(30).show());\n    println(io::from_errno(40).show());\n}\n",
+    "stdout": "file name too long\nno space left on device\nread-only file system\ntoo many levels of symbolic links\n"
+  },
+  {
+    "name": "t25-e6221-local-index-assign-hint",
+    "note": "Trial 25 P3: E6221 on local index-assignment rt_abort names `5 < out.len()` instead of blaming a callee",
+    "source": "$no_alloc $no_panic fn put(out: &mut [u8], ok: bool) {\n    if out.len() < 6 { return; }\n    out[5] = if ok { 1 } else { 0 };\n}\nfn main() { mut bytes: [6]u8 = [0; 6]; put(&mut bytes, true); }\n",
+    "reject": true,
+    "diagnostic": "could not prove `5 < out.len()`"
+  },
+  {
+    "name": "t25-e6221-typed-enum-replace-last-arm-hint",
+    "note": "Trial 25 P4: E6221 on integer-backed enum match advises replacing the last named arm with `_` rather than adding an unreachable `_` arm",
+    "source": "enum K: u8 { A = 1, B = 2 }\n$no_panic fn code(k: K) -> u64 {\n    match k { .A => 1, .B => 2 }\n}\nfn main() { assert(code(.B) == 2); }\n",
+    "reject": true,
+    "diagnostic": "replace the last named arm with `_`"
+  },
+  {
+    "name": "lvwalk-shadow-if-kill-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b F10 P0: inner shadowed `mut r := 0u64; r = 1u64;` must not kill outer `r: &u64` (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    for i in 0..3 {\n        b = Box::new(1000 + i);\n        if i == 1 {\n            mut r := 0u64;\n            r = 1u64;\n            _ := r;\n        }\n        if i == 1 {\n            println(f\"{r.*}\");\n        }\n        r = &b.*;\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lvwalk-shadow-typed-block-kill-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b F10 P0: inner typed `mut r: u64 = 0; r = 1;` in bare block must not kill outer `r` (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    for i in 0..3 {\n        b = Box::new(1000 + i);\n        {\n            mut r: u64 = 0;\n            r = 1;\n            _ := r;\n        }\n        if i == 1 {\n            println(f\"{r.*}\");\n        }\n        r = &b.*;\n    }\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lastname-shadow-next-block-valid",
+    "note": "Peer 01a29afd 9ab2abb4b F10 #2: `{ r := 0; }` immediately after `r := &b.*;` must not expire outer `r`",
+    "source": "fn main() {\n    b := Box::new(111u64);\n    r: &u64 = &b.*;\n    {\n        r := 0u64;\n        _ := r;\n    }\n    {\n        mut r := 0u64;\n        r = 1u64;\n        _ := r;\n    }\n    println(f\"{r.*}\");\n}\n",
+    "stdout": "111\n"
+  },
+  {
+    "name": "lastname-mut-in-if-some-closure-fn-valid",
+    "note": "Peer 01a29afd 9ab2abb4b F11: `if Some(mut r)`, `|mut r|`, and `fn g(mut r)` must not shadow outer `r` in last_name",
+    "source": "fn main() {\n    b := Box::new(77u64);\n    r: &u64 = &b.*;\n    o: u64? = Some(1u64);\n    if Some(mut r) := o {\n        r += 1;\n        _ := r;\n    }\n    f := |mut r: u64| -> u64 { r += 1; r };\n    _ := f(2);\n    fn g(mut r: u64) -> u64 { r += 1; r }\n    _ := g(3);\n    println(f\"{r.*}\");\n}\n",
+    "stdout": "77\n"
+  },
+  {
+    "name": "lvtable-chain-end-block-cond-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b F14 P0: `else if { false } { return; }` must resolve chain end past `else` (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    mut i: u64 = 0;\n    while i < 2 {\n        if i == 1 {\n            b = Box::new(222u64);\n        } else if { false } {\n            return;\n        } else {\n            r = &dummy;\n        }\n        if i == 1 {\n            println(f\"{r.*}\");\n            break;\n        }\n        r = &b.*;\n        i += 1;\n    }\n    _ := r.*;\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lvtable-chain-end-struct-cond-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b F14 P0: `else if Pair { a: 1 }.a == 0 { return; }` must skip struct literal in chain end (E0008)",
+    "source": "struct Pair { a: u64 }\nfn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    mut i: u64 = 0;\n    while i < 2 {\n        if i == 1 {\n            b = Box::new(222u64);\n        } else if Pair { a: 1 }.a == 0 {\n            return;\n        } else {\n            r = &dummy;\n        }\n        if i == 1 {\n            println(f\"{r.*}\");\n            break;\n        }\n        r = &b.*;\n        i += 1;\n    }\n    _ := r.*;\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lvtable-chain-end-block-cond-valid",
+    "note": "Peer 01a29afd 9ab2abb4b F14: straight-line `if true { ... } else if { false } { return; } else { return; } println(r.*)` must compile cleanly",
+    "source": "fn main() {\n    b := Box::new(111u64);\n    r: &u64 = &b.*;\n    if true {\n        _ := 1;\n    } else if { false } {\n        return;\n    } else {\n        return;\n    }\n    println(f\"{r.*}\");\n}\n",
+    "stdout": "111\n"
+  },
+  {
+    "name": "lvtable-shortcircuit-and-if-expr-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b batch13 P0: expression-position `false && if true { return; } else { r = &dummy; true }` must stay LV_OPAQUE (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    mut i: u64 = 0;\n    while i < 2 {\n        if i == 1 {\n            b = Box::new(222u64);\n            _ := false && if true { return; } else { r = &dummy; true };\n            println(f\"{r.*}\");\n        }\n        r = &b.*;\n        i += 1;\n    }\n    _ := r.*;\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lvtable-coalesce-if-expr-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b batch13 P0: `o ?? if true { return; } else { r = &dummy; 0u64 }` must stay LV_OPAQUE (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    mut i: u64 = 0;\n    while i < 2 {\n        if i == 1 {\n            b = Box::new(222u64);\n            o: u64? = Some(0u64);\n            _ := o ?? if true { return; } else { r = &dummy; 0u64 };\n            println(f\"{r.*}\");\n        }\n        r = &b.*;\n        i += 1;\n    }\n    _ := r.*;\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lvtable-match-arm-if-val-kill-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b batch13 P0: unbraced `0 => if true { return; } else { r = &dummy; 0u64 }` inside match arm must stay LV_OPAQUE (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    mut i: u64 = 0;\n    while i < 2 {\n        if i == 1 {\n            b = Box::new(222u64);\n            _ := match i {\n                0 => if true { return; } else { r = &dummy; 0u64 },\n                _ => { println(f\"{r.*}\"); 0u64 },\n            };\n        }\n        r = &b.*;\n        i += 1;\n    }\n    _ := r.*;\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "lvtable-shortcircuit-and-match-expr-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b batch13 P0: `false && match 0u64 { 0 => { r = &dummy; true } _ => { return; } }` must stay LV_OPAQUE (E0008)",
+    "source": "fn main() {\n    dummy: u64 = 999;\n    mut b := Box::new(111u64);\n    mut r: &u64 = &dummy;\n    mut i: u64 = 0;\n    while i < 2 {\n        if i == 1 {\n            b = Box::new(222u64);\n            _ := false && match 0u64 {\n                0 => { r = &dummy; true }\n                _ => { return; }\n            };\n            println(f\"{r.*}\");\n        }\n        r = &b.*;\n        i += 1;\n    }\n    _ := r.*;\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "return-defer-mutates-borrowed-referent-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b F15-18 P0: defer mutating referent of returned borrow must be rejected (E0008)",
+    "source": "fn bad(b: &mut Box<u64>) -> &u64 {\n    defer { b.* = Box::new(999u64); }\n    return &b.*.*;\n}\nfn main() {\n    mut b := Box::new(42u64);\n    r := bad(&mut b);\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "return-drop-mutates-borrowed-referent-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b F17-18 P0: Drop mutating referent of returned borrow (return/tail/?) must be rejected (E0008)",
+    "source": "struct MutOnDrop<a> { target: &a mut Box<u64> }\nimpl<a> Drop for MutOnDrop<a> {\n    fn drop(&mut self) { self.target.* = Box::new(999u64); }\n}\nfn bad<a>(b: &a mut Box<u64>) -> &a u64 {\n    guard := MutOnDrop { target: b };\n    t: &a Box<u64> = guard.target;\n    return &t.*;\n}\nfn main() {\n    mut b := Box::new(42u64);\n    r := bad(&mut b);\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E0008"
+  },
+  {
+    "name": "qmark-errdefer-mutates-borrowed-err-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b F16 P0: errdefer mutating referent of borrow returned via `?` must be rejected (E0008)",
+    "source": "fn fail_ref<a>(b: &a Box<u64>) -> (&a u64)!u64 { Err(&b.*) }\nfn bad<a>(b: &a mut Box<u64>) -> (&a u64)!u64 {\n    errdefer { b.* = Box::new(999u64); }\n    x := fail_ref(b)?;\n    Ok(x)\n}\nfn main() {\n    mut b := Box::new(42u64);\n    bad(&mut b).ignore();\n}\n",
+    "reject": true,
+    "diagnostic": "reference is suspended or expired"
+  },
+  {
+    "name": "return-defer-shared-read-and-unrelated-valid",
+    "note": "Peer 01a29afd 9ab2abb4b F18 controls: defer reading shared borrow or mutating unrelated param/local still compiles cleanly",
+    "source": "struct Cell { v: u64 }\nfn ok1<a>(b: &a Box<Cell>, out: &mut u64) -> &a u64 {\n    defer { out.* = b.v; }\n    return &b.v;\n}\nfn ok2<a>(b: &a Box<Cell>, other: &mut u64) -> &a u64 {\n    mut _tmp := Box::new(Cell { v: 7u64 });\n    defer { _tmp = Box::new(Cell { v: 8u64 }); other.* = 99u64; }\n    return &b.v;\n}\nfn main() {\n    b := Box::new(Cell { v: 42u64 });\n    mut out := 0u64;\n    mut other := 1u64;\n    r1 := ok1(&b, &mut out);\n    r2 := ok2(&b, &mut other);\n    println(f\"{r1.*} {out} {r2.*} {other}\");\n}\n",
+    "stdout": "42 42 42 99\n"
+  },
+  {
+    "name": "drop-reborrow-block-boxcell-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b batch24: custom Drop mutating &mut field while block-escaping reborrow lives must fail E0008",
+    "source": "struct Cell { val: u64 }\nstruct BoxDrop<a> { target: &a mut Box<Cell> }\nimpl<a> Drop for BoxDrop<a> {\n    fn drop(&mut self) { self.target.* = Box::new(Cell { val: 99u64 }); }\n}\nfn main() {\n    mut b := Box::new(Cell { val: 42u64 });\n    r := { guard := BoxDrop { target: &mut b }; &guard.target.val };\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "cleanup conflicts with live loan"
+  },
+  {
+    "name": "drop-reborrow-overwrite-nested-uaf",
+    "note": "Peer 01a29afd 9ab2abb4b batch24: overwriting wrapper containing custom Drop while reborrow lives must fail E0008",
+    "source": "struct Cell { val: u64 }\nstruct BoxDrop<a> { target: &a mut Box<Cell> }\nimpl<a> Drop for BoxDrop<a> {\n    fn drop(&mut self) { self.target.* = Box::new(Cell { val: 99u64 }); }\n}\nstruct Wrap<a> { inner: BoxDrop<a> }\nfn main() {\n    mut b := Box::new(Cell { val: 42u64 });\n    mut b2 := Box::new(Cell { val: 7u64 });\n    mut w := Wrap { inner: BoxDrop { target: &mut b } };\n    r := &w.inner.target.val;\n    w = Wrap { inner: BoxDrop { target: &mut b2 } };\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "cleanup conflicts with live loan"
+  },
+  {
+    "name": "drop-reborrow-nodrop-struct-valid",
+    "note": "Peer 01a29afd 9ab2abb4b batch24 valid control: non-Drop struct holding &mut Box<Cell> allows escaping reborrow",
+    "source": "struct Cell { val: u64 }\nstruct Plain<a> { target: &a mut Box<Cell> }\nfn main() {\n    mut b := Box::new(Cell { val: 42u64 });\n    r := { p := Plain { target: &mut b }; &p.target.val };\n    println(f\"{r.*}\");\n}\n",
+    "stdout": "42\n"
+  },
+  {
+    "name": "fnonce-conditional-linear-leak-rejected",
+    "note": "Peer 01a29afd 9ab2abb4b batch25: calling linear-capturing FnOnce only on one branch must fail E6202 (expire_locals must not clean up must-handle)",
+    "source": "$linear struct Token { id: u64 }\nfn consume(t: Token) -> u64 { Token { id } := t; id }\nfn run(flag: bool) {\n    tok := Token { id: 7u64 };\n    f := [move tok] || -> u64 { consume(tok) };\n    if flag { _ := f(); }\n}\nfn main() { run(false); }\n",
+    "reject": true,
+    "diagnostic": "linear value must be consumed"
+  },
+  {
+    "name": "fnonce-conditional-result-leak-rejected",
+    "note": "Peer 01a29afd 9ab2abb4b batch23: calling Result-capturing FnOnce only on one branch must fail E6200",
+    "source": "fn fallible() -> u64!u64 { Err(1u64) }\nfn main() {\n    r := fallible();\n    f := [move r] || { r.ignore(); };\n    if false { f(); }\n}\n",
+    "reject": true,
+    "diagnostic": "result must be handled"
+  },
+  {
+    "name": "errdefer-dynamic-return-partial-move-rejected",
+    "note": "Peer 01a29afd 9ab2abb4b batch29/30: errdefer partially moving a struct field at a return that may succeed must fail",
+    "source": "struct Inner { x: Box<u64>, y: u64 }\nstruct Outer { i: Inner, z: u64 }\nfn eat(x: Box<u64>) -> u64 { x.* }\nfn bad(res: u64!u64) -> u64!u64 {\n    o := Outer { i: Inner { x: Box::new(42u64), y: 1 }, z: 2 };\n    errdefer { println(f\"{o.i.x.*}\"); }\n    errdefer { _ := eat(o.i.x); }\n    return res;\n}\nfn main() { _ := bad(Err(1u64)).ignore(); }\n",
+    "reject": true,
+    "diagnostic": "an `errdefer` body may not move a value at a `return` that may succeed"
+  },
+  {
+    "name": "io-error-errno-named-variants",
+    "note": "Trial 25 P2: io::from_errno maps ENAMETOOLONG(36), ENOSPC(28), EROFS(30), ELOOP(40) to human-readable named variants while Other(n) keeps os error n",
+    "source": "use io;\nfn main() {\n    println(io::from_errno(36).show());\n    println(io::from_errno(28).show());\n    println(io::from_errno(30).show());\n    println(io::from_errno(40).show());\n    println(io::Error::Other(36).show());\n}\n",
+    "stdout": "file name too long\nno space left on device\nread-only file system\ntoo many levels of symbolic links\nos error 36\n"
+  },
+  {
+    "name": "packed-match-mut-ref-field-rejected",
+    "note": "Peer 01a29afd 9ab2abb4b P0 Bug #5: match &mut p on $packed struct must reject taking &mut to unaligned field",
+    "source": "$packed struct P { pad: u8, b: u64 }\nfn main() {\n    mut p := P { pad: 1u8, b: 42u64 };\n    match &mut p { P { pad: _, b } => { b.* = 99u64; }, }\n}\n",
+    "reject": true,
+    "diagnostic": "cannot take a reference to a field of a `$packed` struct because it may be unaligned"
+  },
+  {
+    "name": "packed-destructure-mut-ref-rejected",
+    "note": "Peer 01a29afd 9ab2abb4b P0 Bug #5: P { pad: _, b } := &mut p on $packed struct must reject unaligned field ref",
+    "source": "$packed struct P { pad: u8, b: u64 }\nfn main() {\n    mut p := P { pad: 1u8, b: 42u64 };\n    P { pad: _, b } := &mut p;\n    b.* = 99u64;\n}\n",
+    "reject": true,
+    "diagnostic": "cannot take a reference to a field of a `$packed` struct because it may be unaligned"
+  },
+  {
+    "name": "packed-nested-match-mut-ref-rejected",
+    "note": "Peer 01a29afd 9ab2abb4b P0 Bug #5 addendum: nested $packed struct inside non-packed struct in match &mut o must reject unaligned ref",
+    "source": "$packed struct P { pad: u8, b: u64 }\nstruct Outer { p: P }\nfn main() {\n    mut o := Outer { p: P { pad: 1u8, b: 42u64 } };\n    match &mut o { Outer { p: P { pad: _, b } } => { b.* = 99u64; }, }\n}\n",
+    "reject": true,
+    "diagnostic": "cannot take a reference to a field of a `$packed` struct because it may be unaligned"
+  },
+  {
+    "name": "packed-match-ref-copy-and-align1-valid",
+    "note": "Peer 01a29afd 9ab2abb4b P0 Bug #5 control: match &p copying u64 by value and binding align-1 u8 by &mut stay valid",
+    "source": "$packed struct P { pad: u8, b: u64 }\nfn main() {\n    mut p := P { pad: 1u8, b: 42u64 };\n    match &mut p { P { pad, b: _ } => { pad.* = 7u8; }, }\n    match &p { P { pad, b } => { println(f\"{pad} {b}\"); }, }\n}\n",
+    "stdout": "7 42\n"
+  },
+  {
+    "name": "drop-struct-partial-move-sibling-borrow-valid",
+    "note": "non-Drop struct with generic field allows returning reborrow from &mut field once generic field is moved (or untouched sibling)",
+    "source": "struct Entry<a, K> { xs: &a mut []u64, key: K, tag: u64 }\nimpl<a, K> Entry<a, K> {\n    fn insert(self, v: u64) -> &a mut u64 {\n        mut xs := self.xs;\n        _k := self.key;\n        xs.push(v);\n        &mut xs[xs.len() - 1]\n    }\n    fn first_mut(mut self) -> &a mut u64 {\n        &mut self.xs[0]\n    }\n}\nfn main() {\n    mut xs := []u64[10];\n    e1 := Entry { xs: &mut xs, key: \"a\".to_string(), tag: 1 };\n    r1 := e1.insert(20);\n    r1.* += 5;\n    e2 := Entry { xs: &mut xs, key: \"b\".to_string(), tag: 2 };\n    r2 := e2.first_mut();\n    println(f\"{r2.*} {xs[1]}\");\n}\n",
+    "stdout": "10 25\n"
+  },
+  {
+    "name": "drop-moved-wrapper-reborrow-refused",
+    "note": "moving a non-Drop wrapper containing a custom Drop guard transfers bonds to the wrapper root and still rejects drop while reborrowed",
+    "source": "struct Cell { val: u64 }\nstruct Guard<a> { target: &a mut Box<Cell> }\nimpl<a> Drop for Guard<a> {\n    fn drop(&mut self) { self.target.* = Box::new(Cell { val: 99 }); }\n}\nstruct Wrap<a> { inner: Guard<a> }\nfn main() {\n    mut b := Box::new(Cell { val: 42 });\n    mut b2 := Box::new(Cell { val: 7 });\n    w1 := Wrap { inner: Guard { target: &mut b } };\n    mut w2 := w1;\n    r := &w2.inner.target.val;\n    w2 = Wrap { inner: Guard { target: &mut b2 } };\n    println(f\"{r.*}\");\n}\n",
+    "reject": true,
+    "diagnostic": "cleanup conflicts with live loan"
+  },
+  {
+    "name": "packed-drop-field-rejected",
+    "note": "$packed struct cannot contain inline Drop field because drop-in-place would pass unaligned &mut self",
+    "source": "struct Inner { x: u64 }\nimpl Drop for Inner { fn drop(&mut self) { println(f\"{self.x}\"); } }\n$packed struct P { pad: u8, inner: Inner }\nfn main() { _p := P { pad: 1u8, inner: Inner { x: 42 } }; }\n",
+    "reject": true,
+    "diagnostic": "cannot contain inline field"
+  },
+  {
+    "name": "packed-nested-tuple-drop-rejected",
+    "note": "$packed struct rejects Drop hidden inside inline struct/enum/tuple/array fields",
+    "source": "struct Inner { x: u64 }\nimpl Drop for Inner { fn drop(&mut self) { println(f\"{self.x}\"); } }\n$packed struct P { pad: u8, pair: (u8, Inner) }\nfn main() { _p := P { pad: 1u8, pair: (2u8, Inner { x: 9 }) }; }\n",
+    "reject": true,
+    "diagnostic": "cannot contain inline field"
+  },
+  {
+    "name": "packed-box-drop-field-valid",
+    "note": "$packed struct allows Box<DropType> because Box is an 8-byte pointer word pointing to aligned heap storage",
+    "source": "struct Inner { x: u64 }\nimpl Drop for Inner { fn drop(&mut self) { println(f\"drop {self.x}\"); } }\n$packed struct P { pad: u8, b: Box<Inner> }\nfn main() {\n    p := P { pad: 1u8, b: Box::new(Inner { x: 77 }) };\n    println(f\"{p.pad}\");\n}\n",
+    "stdout": "1\ndrop 77\n"
+  },
+  {
+    "name": "packed-generic-overalign-rejected",
+    "note": "generic $packed struct P<T> enforces $align(N) check upon instantiation",
+    "source": "$align(64) struct A64 { v: u64 }\n$packed struct P<T> { pad: u8, a: T }\nfn main() {\n    p := P { pad: 1u8, a: A64 { v: 7 } };\n    println(f\"{p.a.v}\");\n}\n",
+    "reject": true,
+    "diagnostic": "with explicit `$align(64)`"
+  },
+  {
+    "name": "packed-generic-nested-overalign-rejected",
+    "note": "generic $packed struct P<Wrap<A64>> enforces nested $align(N) check upon instantiation",
+    "source": "$align(64) struct A64 { v: u64 }\nstruct Wrap<T> { x: T }\n$packed struct P<T> { pad: u8, w: Wrap<T> }\nfn main() {\n    p := P { pad: 1u8, w: Wrap { x: A64 { v: 9 } } };\n    println(f\"{p.w.x.v}\");\n}\n",
+    "reject": true,
+    "diagnostic": "with explicit `$align(64)`"
   }
 ]

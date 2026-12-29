@@ -70,7 +70,7 @@ Text values (`string`, `[]u8` and string literals) compare by content with `==` 
 `+`, and answer methods for everyday work: `contains`, `starts_with`, `ends_with`, `replace`,
 `to_upper`, `to_lower`, `is_empty` and `chars`. The rest are `strings` methods on the same text (resolved automatically on built-in text types
 without a `use strings;` import — `use strings;` is only needed for free functions like
-`strings::validate`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines` (returns `[]str`), `split_whitespace`,
+`strings::validate`): `trim`, `trim_start`, `trim_end`, `split`, `split_owned`, `lines` (returns `[]&str`), `split_whitespace`,
 `find`, `parse_u64`, `parse_i64`, `parse_f64`, `is_utf8`, `utf8_error`, `char_count`,
 `is_char_boundary`, `slice_chars`, `char_indices`, `to_text_lossy`, with `chunks`, `windows` and
 `push_char` on a byte vector and `join(sep)` on a vector of parts. A byte vector, a `string` and a
@@ -108,7 +108,7 @@ f-string — `println(f"{x}")`). A plain literal whose braces spell a binding in
 (`println("x is {x}")`) is refused with the f-string spelled out, so it is never printed with its
 braces by mistake; one whose braces name nothing (`println("{json}")`) is just text.
 
-Text sinks only ever receive text. Formatting into a `string` - an f-string, `format`, or
+Text sinks only ever receive text. Formatting into a `string` - an f-string or
 `write_fmt` on a `string` - and `println`/`print`, which write text to standard output, refuse a
 byte argument under a plain `{}` (`error: bytes are not text: formatting them into text needs a
 policy`): choose `{b:x}` (two hex digits per byte), `{b:?}` (printable ASCII as it is, other bytes
@@ -120,7 +120,7 @@ bytes under `{}`; `{:x}`/`{:?}` work there too. For raw bytes on a file descript
 
 Also try a non-ASCII greeting and compare its byte length with the number of visible letters.
 
-`text.lines()` returns a vector of `&str` lines (`[]str`), not an iterator: walk it with
+`text.lines()` returns a vector of `&str` lines (`[]&str`), not an iterator: walk it with
 `for line in text.lines()` or index it, and `text.lines().len()` is the line count.
 
 An empty byte slice costs nothing: `v[..0]` is an empty slice of any existing vector, `b""` is an

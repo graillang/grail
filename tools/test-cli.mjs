@@ -1,6 +1,7 @@
 // Formatter and `grail` command-line tool regressions (host + cross-target formatter/builds).
 import * as fs from 'node:fs';
-import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync, copyFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, readdirSync, copyFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname, relative } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
@@ -2863,6 +2864,41 @@ fn main() { f(); }
   }
   const rGoodIf = spawnSync(grail, ['check', '--interface', b04If, goodFile], { cwd: b04, encoding: 'utf8', timeout: 30_000 });
   assert.equal(rGoodIf.status, 0, `b04 .iface good failed: ${rGoodIf.stdout}${rGoodIf.stderr}`);
+  checks += 4;
+}
+// Diagnostic spacing between consecutive warnings & errors, plus `--overflow=checked` help text.
+{
+  const hTop = spawnSync(grail, ['--help'], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(hTop.status, 0, hTop.stderr);
+  assert.ok(hTop.stdout.includes('[--overflow=checked]'), hTop.stdout);
+  assert.ok(!hTop.stdout.includes('--overflow=wrap'), `help must not advertise rejected --overflow=wrap:\n${hTop.stdout}`);
+  const hBld = spawnSync(grail, ['build', '--help'], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(hBld.status, 0, hBld.stderr);
+  assert.ok(hBld.stdout.includes('[--overflow=checked]'), hBld.stdout);
+  assert.ok(!hBld.stdout.includes('--overflow=wrap'), `build --help must not advertise rejected --overflow=wrap:\n${hBld.stdout}`);
+
+  const ddir = mkdtempSync(join(tmpdir(), 'grail-diag-sep-'));
+  const wfile = join(ddir, 'warns.grl');
+  writeFileSync(wfile, [
+    'fn main() {',
+    '    a := 1u64;',
+    '    b := 2u64;',
+    '    c := 3u64;',
+    '}',
+  ].join('\n') + '\n');
+  const rw = spawnSync(grail, ['check', '--no-cache', wfile], { cwd: ddir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rw.status, 0, `warns check failed: ${rw.stdout}${rw.stderr}`);
+  const wout = rw.stdout + rw.stderr;
+  const wmatches = wout.match(/warning\[/g) || [];
+  assert.ok(wmatches.length >= 2, `expected >=2 warnings:\n${wout}`);
+  assert.ok(wout.includes('\n\nwarning['), `expected blank line between consecutive warnings:\n${JSON.stringify(wout)}`);
+  // JSON diagnostics remain valid JSON without extra blank-line corruption.
+  const rwj = spawnSync(grail, ['check', '--no-cache', '--json', wfile], { cwd: ddir, encoding: 'utf8', timeout: 30_000 });
+  assert.equal(rwj.status, 0, `warns --json failed: ${rwj.stdout}${rwj.stderr}`);
+  const events = rwj.stdout.trim().split('\n').map(l => JSON.parse(l));
+  const term = events.find(e => e.event === 'terminal');
+  assert.ok(term && Array.isArray(term.diagnostics) && term.diagnostics.length >= 3, rwj.stdout);
+  rmSync(ddir, { recursive: true, force: true });
   checks += 4;
 }
 console.log(`cli: ${checks} formatter/tool checks passed`);
