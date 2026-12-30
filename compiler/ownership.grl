@@ -261,6 +261,16 @@ pub fn external_root(s: &mut State, copy: u64) -> u64 {
     set_ext(&mut s, made - 1);
     return made;
 }
+// Anonymous origin (synthetic referent behind a returned reference or dereferenced borrowed field):
+// `external = 2` keeps shared loans rooted here loop-stable, while branch restore/merge and
+// `consumed_entry` do not resurrect or treat expire_loans GC of an unreachable origin as a move.
+pub fn anon_root(s: &mut State, copy: u64) -> u64 {
+    s.places.push(Place { parent: 0, status: 1, copy: copy, filled: 1, child: 0, next: 0, external: 2 });
+    made := s.places.len();
+    set_status_word(&mut s.status_words, made - 1, 1);
+    set_bit_word(&mut s.filled_words, made - 1, 1);
+    return made;
+}
 // Storage that exists and may be borrowed but holds no value yet: the place a foreign
 // out-parameter is handed, and what `mut r: R;` gives an extern record. `read`/`take` refuse it
 // until `filled` says a write happened.
@@ -285,7 +295,7 @@ pub fn field(s: &mut State, parent: u64, copy: u64) -> u64 {
     s.places[parent - 1].child = made;
     set_status_word(&mut s.status_words, made - 1, status);
     set_bit_word(&mut s.filled_words, made - 1, filled);
-    if ext != 0 {
+    if ext == 1 {
         set_ext(&mut s, made - 1);
     }
     s.field_links.push((made << 32) | parent);
@@ -1051,7 +1061,7 @@ pub fn restore(s: &mut State, saved: &State) {
         mut st: u64 = 2;
         ext := s.places[i].external;
         parent := s.places[i].parent;
-        if ext != 0 {
+        if ext == 1 {
             st = 1;
         } else if parent != 0 {
             st = s.places[parent - 1].status;
@@ -1076,7 +1086,7 @@ pub fn restore(s: &mut State, saved: &State) {
         mut fl: u64 = 0;
         ext := s.places[fi].external;
         parent := s.places[fi].parent;
-        if ext != 0 {
+        if ext == 1 {
             fl = 1;
         } else if parent != 0 {
             fl = s.places[parent - 1].filled;
@@ -1144,7 +1154,7 @@ fn inherited_status_live(s: &State, saved: &State, n_saved: u64, id: u64) -> u64
         if p <= n_saved {
             return get_status_word(&saved.status_words, p - 1);
         }
-        if s.places[p - 1].external != 0 {
+        if s.places[p - 1].external == 1 {
             return 1;
         }
         p = parent_of(&s, p);
@@ -1170,7 +1180,7 @@ fn inherited_filled_live(s: &State, saved: &State, n_saved: u64, id: u64) -> u64
         if p <= n_saved {
             return get_bit_word(&saved.filled_words, p - 1);
         }
-        if s.places[p - 1].external != 0 {
+        if s.places[p - 1].external == 1 {
             return 1;
         }
         p = parent_of(&s, p);
@@ -1356,7 +1366,7 @@ pub fn merge(s: &mut State, saved: &State) {
             ext := p.external;
             mut state: u64 = 2;
             mut fl: u64 = 0;
-            if ext != 0 {
+            if ext == 1 {
                 state = 1;
                 fl = 1;
             } else if parent != 0 {
@@ -1378,7 +1388,7 @@ pub fn merge(s: &mut State, saved: &State) {
             }
             set_status_word(&mut s.status_words, made - 1, state);
             set_bit_word(&mut s.filled_words, made - 1, fl);
-            if ext != 0 {
+            if ext == 1 {
                 set_ext(&mut s, made - 1);
             }
             i = i + 1;
@@ -1405,7 +1415,7 @@ pub fn merge(s: &mut State, saved: &State) {
                     old_st := (old_w >> sh) & 3;
                     inc_st := (inc_w >> sh) & 3;
                     mut next_st: u64 = 3;
-                    if (s.places[base + bit].external != 0) && ((old_st == 1) || (inc_st == 1)) {
+                    if (s.places[base + bit].external == 1) && ((old_st == 1) || (inc_st == 1)) {
                         next_st = 1;
                     }
                     s.places[base + bit].status = next_st;
@@ -1425,7 +1435,7 @@ pub fn merge(s: &mut State, saved: &State) {
         inc_st := get_status_word(&saved.status_words, i);
         if old_st != inc_st {
             mut next_st: u64 = 3;
-            if (s.places[i].external != 0) && ((old_st == 1) || (inc_st == 1)) {
+            if (s.places[i].external == 1) && ((old_st == 1) || (inc_st == 1)) {
                 next_st = 1;
             }
             s.places[i].status = next_st;
@@ -1438,7 +1448,7 @@ pub fn merge(s: &mut State, saved: &State) {
         inc_st := inherited_status_live(&s, &saved, n_saved, i + 1);
         if old_st != inc_st {
             mut next_st: u64 = 3;
-            if (s.places[i].external != 0) && ((old_st == 1) || (inc_st == 1)) {
+            if (s.places[i].external == 1) && ((old_st == 1) || (inc_st == 1)) {
                 next_st = 1;
             }
             s.places[i].status = next_st;
@@ -1579,6 +1589,19 @@ pub fn consumed_entry(s: &State, entry: &State) -> u64 {
     }
     for i in n_entry {
         if get_status_word(&entry.status_words, i) == 1 {
+            // An unreachable anonymous origin (`external == 2`) reclaimed by `expire_loans`
+            // (its root became dead with status 2) is not user storage moved in the loop.
+            if s.places[i].external == 2 {
+                mut r := i + 1;
+                mut rh := 0;
+                while (s.places[r - 1].parent != 0) && (rh <= s.places.len()) {
+                    r = s.places[r - 1].parent;
+                    rh += 1;
+                }
+                if (s.places[r - 1].external == 2) && (s.places[r - 1].status == 2) {
+                    continue;
+                }
+            }
             // Consumed in the body: the place itself died, or it was whole at entry and is not
             // now. A place already partly moved before the loop (`f := r.inner;`) is not; each of
             // its fields is a place of its own, checked here, so a field moved in the body is.

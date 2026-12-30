@@ -37549,5 +37549,39 @@
     "stderr": [
       "out of bounds"
     ]
+  },
+  {
+    "name": "a2-diverge-tail-owned",
+    "note": "diverging todo()/panic()/unreachable() in owned-type fn/if/match/closure tails must not fail with missing ownership record",
+    "source": "fn f_todo() -> string { todo() }\nfn f_vec() -> []u64 { panic(\"x\") }\nfn f_match(x: u64) -> string { match x { 0 => \"zero\".to_string(), _ => unreachable() } }\nfn f_if(x: u64) -> string { if x == 0 { \"a\".to_string() } else { panic(\"no\") } }\nfn f_if2(x: u64) -> string { if x != 0 { todo() } else { \"b\".to_string() } }\nfn main() {\n    c := || -> string todo();\n    _ := &c;\n    println(f\"{f_match(0)} {f_if(0)} {f_if2(0)}\");\n}\n",
+    "stdout": "zero a b\n"
+  },
+  {
+    "name": "a2-box-fn-param-uniform",
+    "note": "Box<Fn(..)> and Box<FnMut(&str) -> ()> parameters store and return uniformly with struct fields",
+    "source": "struct B { h: Box<Fn(u64) -> u64> }\nfn keep(h: Box<Fn(u64) -> u64>) -> B { B { h: h } }\nstruct Bus { handlers: []Box<FnMut(&str) -> ()> }\nimpl Bus {\n    fn on(&mut self, h: Box<FnMut(&str) -> ()>) { self.handlers.push(h); }\n    fn emit(&mut self, msg: &str) {\n        for i in self.handlers.len() {\n            f := &mut self.handlers[i];\n            f(msg);\n        }\n    }\n}\nfn main() {\n    k := 10;\n    b := keep(Box::new([copy k] |x: u64| -> u64 x + k));\n    println(f\"{(b.h)(5)}\");\n    mut bus := Bus { handlers: []Box<FnMut(&str) -> ()>() };\n    mut count := 0;\n    bus.on(Box::new([copy count] |m: &str| { count += m.len(); println(f\"{m}:{count}\"); }));\n    bus.emit(\"hi\");\n    bus.emit(\"grail\");\n}\n",
+    "stdout": "15\nhi:2\ngrail:7\n"
+  },
+  {
+    "name": "a2-box-fn-param-borrowing-rejected",
+    "note": "passing a local-borrowing Box::new([&x] || x) to an unlabelled Box<Fn() -> u64> parameter is rejected at the call site",
+    "reject": true,
+    "diagnostic": "this value holds a borrow its type cannot show",
+    "source": "interface Peek { fn peek(&self) -> u64; }\nstruct Lazy { f: Box<Fn() -> u64> }\nimpl Peek for Lazy { fn peek(&self) -> u64 { g := &self.f; g() } }\nfn sneaky(h: Box<Fn() -> u64>) -> Box<dyn Peek> { Box::new(Lazy { f: h }) }\nfn leak() -> Box<dyn Peek> {\n    x := 41;\n    sneaky(Box::new([&x] || x + 1))\n}\nfn main() { p := leak(); println(f\"{p.peek()}\"); }\n"
+  },
+  {
+    "name": "a2-hashmap-str-entry-or-insert",
+    "note": "map.entry(w).or_insert(0) works on [&str: u64] for both static and heap-backed string slices",
+    "modules": [
+      "lib/hashmap.grl"
+    ],
+    "source": "use hashmap;\nfn main() {\n    text := \"the cat and the dog and the\".to_string();\n    mut m := [&str: u64]();\n    for w in text.split(\" \") {\n        n := m.entry(w).or_insert(0);\n        n.* += 1;\n    }\n    a := if Some(v) := m.get(\"the\") { v.* } else { 0 };\n    b := if Some(v) := m.get(\"cat\") { v.* } else { 0 };\n    c := if Some(v) := m.get(\"and\") { v.* } else { 0 };\n    println(f\"{a} {b} {c}\");\n}\n",
+    "stdout": "3 1 2\n"
+  },
+  {
+    "name": "a2-backedge-match-peek-while",
+    "note": "ok_or()? + match + while on a lifetime-parameterized struct must not falsely fail E0006 from resurrected anonymous origins",
+    "source": "$derive(Error) enum CE { End, Bad(string) }\nenum E { Num(i64), Var(string) }\nstruct P<a> { src: &a [u8], pos: u64 }\nimpl<a> P<a> {\n    fn peek(&mut self) -> u8? { if self.pos < self.src.len() { Some(self.src[self.pos]) } else { None } }\n    fn atom(&mut self) -> CE!E {\n        c := self.peek().ok_or(CE::End)?;\n        match c {\n            b'0'..=b'9' => {\n                mut n := 0i64;\n                while self.pos < self.src.len() && self.src[self.pos] >= b'0' && self.src[self.pos] <= b'9' {\n                    n = n * 10 + (self.src[self.pos] - b'0').i64();\n                    self.pos += 1;\n                }\n                E::Num(n)\n            },\n            b'a'..=b'z' => {\n                while self.pos < self.src.len() && self.src[self.pos] >= b'a' && self.src[self.pos] <= b'z' {\n                    self.pos += 1;\n                }\n                E::Num(self.pos.i64())\n            },\n            _ => CE::End\n        }\n    }\n}\nfn main() {\n    mut p1 := P { src: b\"42\", pos: 0 };\n    mut p2 := P { src: b\"abc\", pos: 0 };\n    match (p1.atom().expect(\"1\"), p2.atom().expect(\"2\")) {\n        (E::Num(a), E::Num(b)) => println(f\"{a} {b}\"),\n        _ => panic(\"bad\"),\n    }\n}\n",
+    "stdout": "42 3\n"
   }
 ]

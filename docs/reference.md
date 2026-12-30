@@ -775,8 +775,12 @@ fn main() {
     and return `F` directly (`keep` was removed — borrow checking tracks capture loans through the
     return type).
   - Storing or returning an erased closure in a struct field, result, static, or collection element
-    requires explicit boxing `Box<Fn<Owned>(..)>` or `Box<Fn<s>(..)>`, constructed explicitly with
-    `Box::new(...)` (no implicit closure boxing).
+    requires explicit boxing `Box<Fn(..)>` (or `Box<Fn<Owned>(..)>` / `Box<Fn<s>(..)>`), constructed
+    explicitly with `Box::new(...)` (no implicit closure boxing). A `Box<Fn(..)>` / `Box<FnMut(..)>`
+    / `Box<FnOnce(..)>` parameter behaves uniformly with a struct field: the callee may store or
+    return it, elided reference inputs (such as `Box<FnMut(&str) -> ()>`) stay per-call, and callers
+    cannot pass a borrowing closure into an unlabelled `Box<Fn(..)>` parameter (declare a lifetime
+    `Box<Fn<s>(..)>` when borrowing is intended).
   - One diagnostic family covers all of these: `error[E6220]` names the failed property
     (`retention`, `lifetime`, `capability`, `effect`, `cleanup` or `boxing`) and the value or effect
     it was asked of; `grail explain E6220` covers the family.

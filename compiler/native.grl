@@ -9305,7 +9305,7 @@ fn call_bonds(
         // cannot make it outlive what it borrows.
         // Only a parameter that may keep the closure: one typed without `Owned` borrows it for the
         // call (docs/design/closure-bounds.md, stage 3), so nothing of it reaches the result.
-        if (kind == 20) && ((ty_mode(&mut c, ty) & CLOSURE_OWNED) != 0) {
+        if (kind == 20) && ((ty_mode(&mut c, ty) & (CLOSURE_OWNED + CLOSURE_BOXED)) != 0) {
             n := resource(&mut c, slot);
             if n != 0 {
                 info := &c.resources[n - 1];
@@ -9396,11 +9396,21 @@ fn check_writeback(c: &mut C, destination: u64, ty: u64, source: u64) {
     if region == 0 {
         return;
     }
-    if region == 18446744073709551615 {
-        writeback_owners(&mut c, destination, true);
-        return;
-    }
     allowed := type_caps(&mut c, ty, 0);
+    if region == 18446744073709551615 {
+        mut has_guard3 := false;
+        for gi in c.bonds.len() {
+            gb := c.bonds[gi];
+            if (gb.guard == 3) && ownership::ancestor(&c.check, destination, gb.holder) && (loan_live(&mut c, gb.loan) != 0) {
+                has_guard3 = true;
+                break;
+            }
+        }
+        if has_guard3 || (allowed.len() == 0) {
+            writeback_owners(&mut c, destination, true);
+            return;
+        }
+    }
     for i in c.bonds.len() {
         b := c.bonds[i];
         if ownership::ancestor(&c.check, source, b.holder) && (loan_live(&mut c, b.loan) != 0)
@@ -9599,7 +9609,7 @@ fn call_writebacks(
                         indirect_unnamed := (j != i) && unnamed && !distinct_closures
                             && ((inner_borrows && (j_inner_has_ref || j_inner_hides)) || (inner_hides && j_inner_hides));
                         indirect_hidden := (j != i) && inner_hides && j_inner_hides && !distinct_closures;
-                        if intersects(&rs, &data) || indirect_unnamed || indirect_hidden {
+                        if (j != i) && (intersects(&rs, &data) || indirect_unnamed || indirect_hidden) {
                             mut source := target_of(&mut c, argument);
                             seed_storage(&mut c, source, act_inner);
                             if (region_of(&mut c, source) == 18446744073709551615)
@@ -11758,7 +11768,11 @@ fn region_of(c: &mut C, place: u64) -> u64 {
     return 0;
 }
 fn external_place(c: &mut C, region: u64, copy: u64) -> u64 {
-    p := ownership::external_root(&mut c.check, copy);
+    p := if region == 18446744073709551615 {
+        ownership::anon_root(&mut c.check, copy)
+    } else {
+        ownership::external_root(&mut c.check, copy)
+    };
     c.origins.push(Origin { place: p, region: region, param_cb: false });
     return p;
 }
@@ -11793,7 +11807,7 @@ fn init_parameter(c: &mut C, slot: u64, ty: u64) {
     // returning it, storing it, or capturing it in a closure that is returned or stored is the
     // ordinary escape error.
     opaque_cb := (k == 20) && (ty_env(&mut c, ty) == 0);
-    if opaque_cb && ((mode & (CLOSURE_OWNED + CLOSURE_UNBUILT)) == 0) && (rs.len() == 0) {
+    if opaque_cb && ((mode & (CLOSURE_OWNED + CLOSURE_BOXED + CLOSURE_UNBUILT)) == 0) && (rs.len() == 0) {
         call := external_place(&mut c, 0, 0);
         oi := c.origins.len() - 1;
         c.origins[oi].param_cb = true;
@@ -11891,6 +11905,8 @@ fn stored_source(c: &mut C, slot: u64, ty: u64) {
         }
         return;
     }
+    is_field_place := (place != 0) && (place <= c.check.places.len()) && (c.check.places[place - 1].parent != 0);
+    field_caps := if is_field_place { type_caps(&mut c, ty, 0) } else { []u64() };
     mut guarded := 0;
     n := c.bonds.len();
     for i in n {
@@ -11901,13 +11917,14 @@ fn stored_source(c: &mut C, slot: u64, ty: u64) {
         if guard != 0 {
             if loan_live(&mut c, loan) != 0 {
                 if ownership::ancestor(&c.check, holder, place) {
-                    bond_kind(&mut c, place, loan, guard);
-                    guarded = 1;
+                    if !(is_field_place && (holder != place)) || loan_fits_field_caps(&mut c, loan, &field_caps) {
+                        bond_kind(&mut c, place, loan, guard);
+                        guarded = 1;
+                    }
                 }
             }
         }
     }
-    is_field_place := (place != 0) && (place <= c.check.places.len()) && (c.check.places[place - 1].parent != 0);
     if guarded != 0 {
         mode := ty_mode(&mut c, ty);
         source := external_place(&mut c, 18446744073709551615, 0);
@@ -12892,6 +12909,8 @@ fn view_bonds(c: &mut C, slot: u64, source: u64, mode: u64, copied_ref: bool) {
                 }
             }
         }
+        vb_is_field := (root != 0) && (root <= c.check.places.len()) && (c.check.places[root - 1].parent != 0);
+        vb_caps := if vb_is_field { type_caps(&mut c, ty, 0) } else { []u64() };
         mut found := 0;
         n := c.bonds.len();
         for i in n {
@@ -12902,8 +12921,10 @@ fn view_bonds(c: &mut C, slot: u64, source: u64, mode: u64, copied_ref: bool) {
             if loan_live(&mut c, parent) != 0 {
                 if ownership::ancestor(&c.check, h, root) {
                     if guard != 0 {
-                        role := if guard == 3 { 3 } else { 1 };
-                        bond_kind(&mut c, holder, parent, role);
+                        if !(vb_is_field && (h != root)) || loan_fits_field_caps(&mut c, parent, &vb_caps) {
+                            role := if guard == 3 { 3 } else { 1 };
+                            bond_kind(&mut c, holder, parent, role);
+                        }
                     } else {
                         loan := relend(&mut c, parent, mode);
                         if loan == 0 {
@@ -13908,10 +13929,26 @@ fn observe(c: &mut C, slot: u64) {
     }
     return;
 }
-fn inherit_guards(c: &mut C, place: u64) {
+fn loan_fits_field_caps(c: &mut C, loan: u64, caps: &[u64]) -> bool {
+    if caps.len() == 0 {
+        return true;
+    }
+    gr := region_of(&mut c, c.check.loans[loan - 1].source);
+    if (gr == 0) || (gr == 18446744073709551615) || (gr == STATIC_REGION) || is_closure_elided_region(gr) {
+        return true;
+    }
+    for i in caps.len() {
+        if caps[i] == gr {
+            return true;
+        }
+    }
+    return false;
+}
+fn inherit_guards(c: &mut C, place: u64, ty: u64) {
     if place == 0 {
         return;
     }
+    caps := if (ty != NO_TYPE) && is_type_id(ty) { type_caps(&mut c, ty, 0) } else { []u64() };
     n := c.bonds.len();
     for i in n {
         b := &c.bonds[i];
@@ -13919,7 +13956,8 @@ fn inherit_guards(c: &mut C, place: u64) {
         loan := b.loan;
         if (holder != place) && (loan_live(&mut c, loan) != 0) {
             if ownership::ancestor(&c.check, holder, place)
-                && !ownership::ancestor(&c.check, place, c.check.loans[loan - 1].source) {
+                && !ownership::ancestor(&c.check, place, c.check.loans[loan - 1].source)
+                && loan_fits_field_caps(&mut c, loan, &caps) {
                 bond_kind(&mut c, place, loan, 1);
             }
         }
@@ -13994,7 +14032,7 @@ fn alias_field(c: &mut C, slot: u64, ty: u64, base: u64, field: u64, via: u64) -
                 }
             );
         if contains_borrow(&mut c, ty, 0) || may_hide_borrow(&mut c, ty) {
-            inherit_guards(&mut c, place);
+            inherit_guards(&mut c, place, ty);
             seed_storage(&mut c, place, ty);
         }
         stored_source(&mut c, slot, ty);
@@ -14928,7 +14966,7 @@ fn pop_resources(c: &mut C, mark: u64) {
     return;
 }
 fn move_out(c: &mut C, v: Val) {
-    if c.raw != 0 {
+    if (c.raw != 0) || (c.terminated != 0) {
         return;
     }
     materialise(&mut c, v.t, v.ty);
@@ -33030,19 +33068,19 @@ fn substitute_effect_mode(c: &mut C, k: u64, mode: u64, map: &[u64]) -> u64 {
 }
 fn field_type(c: &mut C, ty: u64, index: u64) -> u64 {
     d := ty_arg(&mut c, ty);
-    t := field_ty(&mut c, d, index);
-    // The record's arguments and regions are copied out only when they are used: a field whose type
-    // no parameter occurs in is that type, and most records have no regions.
-    mut field := t;
-    if !ty_closed(&mut c, t) {
+    // Substitute the record's declared regions BEFORE instantiating type parameters so concrete
+    // type arguments carrying caller region IDs (e.g. `K = &r2 str`) are not reinterpreted as
+    // 1-based declaration region indices of `d`.
+    mut field := field_ty(&mut c, d, index);
+    if is_type_id(ty) && (c.types[ty].regions.len() != 0) {
+        rs := type_regions(&mut c, ty);
+        field = substitute(&mut c, field, &rs);
+    }
+    if !ty_closed(&mut c, field) {
         args := type_args(&mut c, ty);
-        field = bind_types(&mut c, t, &args);
+        field = bind_types(&mut c, field, &args);
     }
-    if !is_type_id(ty) || (c.types[ty].regions.len() == 0) {
-        return field;
-    }
-    rs := type_regions(&mut c, ty);
-    return substitute(&mut c, field, &rs);
+    return field;
 }
 fn concrete_type(c: &mut C, ty: u64) -> bool {
     k := ty_kind(&mut c, ty);
@@ -36602,7 +36640,23 @@ fn parse_type_base_slow(c: &mut C, k0: u64) -> u64 {
             } else {
                 old_union := types::replace(&mut c.no_union, 0);
                 old_opt := types::replace(&mut c.no_option, 0);
+                mut scan := c.pos;
+                while (kind_at(&mut c, scan) == 36) && (kind_at(&mut c, scan + 1) == 1) {
+                    scan += 2;
+                    if kind_at(&mut c, scan) == 40 {
+                        mut pd := 1;
+                        scan += 1;
+                        while (kind_at(&mut c, scan) != 0) && (pd > 0) {
+                            sk := kind_at(&mut c, scan);
+                            if sk == 40 { pd += 1; } else if sk == 41 { pd -= 1; }
+                            scan += 1;
+                        }
+                    }
+                }
+                box_fn_ahead := (kind_at(&mut c, scan) == 1) && (is_at(&mut c, scan, "Fn") || is_at(&mut c, scan, "FnMut") || is_at(&mut c, scan, "FnOnce"));
+                old_box_pi := if box_fn_ahead { types::replace(&mut c.parsing_input, 0) } else { c.parsing_input };
                 inner := parse_type(&mut c);
+                c.parsing_input = old_box_pi;
                 c.no_union = old_union;
                 c.no_option = old_opt;
                 if (ty_kind(&mut c, inner) == 20) && (ty_env(&mut c, inner) == 0) && ((ty_mode(&mut c, inner) & CLOSURE_BOXED) == 0) {
@@ -84142,7 +84196,7 @@ fn refuse_hidden_loan_argument(c: &mut C, slot: u64, ty: u64, formal: u64) {
     if c.raw != 0 {
         return;
     }
-    if (ty_kind(&mut c, formal) == 20) || contains_borrow(&mut c, formal, 0) || (type_regions(&mut c, formal).len() != 0) {
+    if ((ty_kind(&mut c, formal) == 20) && ((ty_mode(&mut c, formal) & CLOSURE_BOXED) == 0)) || contains_borrow(&mut c, formal, 0) || (type_regions(&mut c, formal).len() != 0) {
         return;
     }
     if !concrete_type(&mut c, formal) {
@@ -87683,16 +87737,18 @@ fn emit_closures(c: &mut C, from: u64) -> u64 {
             } else {
                 v = expr_expected(&mut c, 0, ret);
             }
-            v = adopt_value(&mut c, v, start, c.pos, ret);
-            require_type(&mut c, v.ty, ret);
-            validate_return(&mut c, val(v.t, v.ty));
-            move_out(&mut c, val(v.t, v.ty));
-            after_ce := c.pos;
-            c.pos = start;
-            cleanup(&mut c, 0);
-            c.pos = after_ce;
-            return_and_leave(&mut c, v.t, v.ty);
-            c.terminated = 1;
+            if c.terminated == 0 {
+                v = adopt_value(&mut c, v, start, c.pos, ret);
+                require_type(&mut c, v.ty, ret);
+                validate_return(&mut c, val(v.t, v.ty));
+                move_out(&mut c, val(v.t, v.ty));
+                after_ce := c.pos;
+                c.pos = start;
+                cleanup(&mut c, 0);
+                c.pos = after_ce;
+                return_and_leave(&mut c, v.t, v.ty);
+                c.terminated = 1;
+            }
         }
         if c.terminated == 0 {
             after_c := c.pos;
@@ -87844,7 +87900,7 @@ fn box_borrow(c: &mut C, value: Val, write: u64) -> Val {
     rty := reference_type(&mut c, inner, write);
     target := member_place(&mut c, root, 0, inner);
     if (c.raw == 0) && (contains_borrow(&mut c, inner, 0) || may_hide_borrow(&mut c, inner)) {
-        inherit_guards(&mut c, target);
+        inherit_guards(&mut c, target, NO_TYPE);
     }
     return borrow_reference(&mut c, slot, rty, source, target, write);
 }
@@ -105423,6 +105479,9 @@ fn tail_value(c: &mut C, how: u64) {
         hint := c.sink_hint;
         mut v := expr_expected(&mut c, 0, hint);
         tail_close(&mut c);
+        if c.terminated != 0 {
+            return;
+        }
         if hint != NO_TYPE {
             v = adopt_value(&mut c, v, at, c.pos, hint);
         }
@@ -105431,6 +105490,9 @@ fn tail_value(c: &mut C, how: u64) {
     }
     v := expr(&mut c, 0);
     tail_close(&mut c);
+    if c.terminated != 0 {
+        return;
+    }
     if (c.raw == 0) && (c.tolerant == 0) && (v.ty != 1) && (v.ty != NO_TYPE) {
         this := source_type_name(&mut c, v.ty);
         diag_help(&mut c, "end it with `;` to discard the value");
@@ -108828,6 +108890,10 @@ fn arm_body(c: &mut C) {
             "an arm body is one expression, not a statement: write `Pat => { x += 1; }`"
         );
     }
+    if c.terminated != 0 {
+        arm_end(&mut c);
+        return;
+    }
     if (c.arm_value != 0) && (hint != NO_TYPE) {
         v = adopt_value(&mut c, v, value_at, c.pos, hint);
     }
@@ -109141,6 +109207,13 @@ fn if_arm(c: &mut C, hint: u64, hint_at: u64, slot: u64) -> u64 {
         );
     }
     arm_end := c.pos;
+    if c.terminated != 0 {
+        expect(&mut c, "}");
+        pop_resources(&mut c, owners);
+        pop_locals(&mut c, mark);
+        pv_ir_close(&mut c);
+        return NO_TYPE;
+    }
     if hint != NO_TYPE {
         v = adopt_value(&mut c, v, value_at, arm_end, hint);
     }
@@ -110404,6 +110477,15 @@ fn return_exit(c: &mut C, how: u64) {
         v = expr_expected(&mut c, 0, NO_TYPE);
     } else {
         v = expr_expected(&mut c, 0, expected_result);
+    }
+    if c.terminated != 0 {
+        c.in_return = 0;
+        if how == 0 {
+            expect(&mut c, ";");
+        } else if how == 1 {
+            tail_close(&mut c);
+        }
+        return;
     }
     written := v.ty;
     if (how != 0) && (how != 3) && (expected_result == 1) && (c.raw == 0) && (c.tolerant == 0) && (v.ty != 1) && (v.ty != NO_TYPE) {
