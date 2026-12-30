@@ -1991,11 +1991,11 @@ fn compile_mode(
         mut s15_program := program.clone();
         mut built: u64 = 1;
         mut s15_round: u64 = 0;
-        while s15_round < 64 {
+        while s15_round < (groups.len() * 4 + 64) {
             mut need_from := [][]u8();
             mut need_to := [][]u8();
             mut retry_key := []u8();
-            if (cache != 0) && (check_only == 0) && (verify == 0) && (diag.len() == 0) && (lib_kind == 0) {
+            if (cache != 0) && (verify == 0) && (diag.len() == 0) && (lib_kind == 0) {
                 retry_key = discovery_key(&mut store, &s15_id, target, &groups, &s15_assets);
             }
             if discovery_restore(&mut store, retry_key, &mut need_from, &mut need_to) {
@@ -2103,52 +2103,7 @@ fn compile_mode(
                     }
                 }
             }
-            // Step B: broadcast each auto-added stdlib module to every user group that cannot be
-            // depended on by it (forbidding all s15_added modules and their transitive deps).
-            if !missing_std {
-                mut std_forbid := []u64[0; groups.len()];
-                mut sq := []u64();
-                for ai in s15_added.len() {
-                    ti := group_of(&groups, s15_added[ai]);
-                    if ti == 0 {
-                        missing_std = true;
-                        break;
-                    }
-                    if std_forbid[ti - 1] == 0 {
-                        std_forbid[ti - 1] = 1;
-                        sq.push(ti - 1);
-                    }
-                }
-                mut sqh := 0;
-                while sqh < sq.len() {
-                    cur := sq[sqh];
-                    sqh += 1;
-                    for ui in groups[cur].uses.len() {
-                        di := group_of(&groups, groups[cur].uses[ui]);
-                        if (di != 0) && (std_forbid[di - 1] == 0) {
-                            std_forbid[di - 1] = 1;
-                            sq.push(di - 1);
-                        }
-                    }
-                }
-                for ai in s15_added.len() {
-                    for gi in groups.len() {
-                        if (std_forbid[gi] != 0) || eq(groups[gi].name, "runtime") {
-                            continue;
-                        }
-                        mut has_u := false;
-                        for ui in groups[gi].uses.len() {
-                            if eq(groups[gi].uses[ui], s15_added[ai]) {
-                                has_u = true;
-                                break;
-                            }
-                        }
-                        if !has_u {
-                            groups[gi].uses.push(s15_added[ai].clone());
-                        }
-                    }
-                }
-            }
+
             if missing_std {
                 built = 1;
                 break;
@@ -3262,6 +3217,12 @@ fn unit_file(
         push_bytes(&mut record, "iface ");
         push_bytes(&mut record, b);
         record.push(10);
+        surf := native::store_hash(native::iface_surface(host::read_file(iface)));
+        if surf.len() == 64 {
+            push_bytes(&mut record, "surface ");
+            push_bytes(&mut record, surf);
+            record.push(10);
+        }
     }
     // The runtime's effect summary: the one output a run writes beside the interfaces that is not an
     // interface (docs/design/effects.md).
@@ -3313,6 +3274,14 @@ fn unit_file_check(store: &mut Cache, key: &[u8], ifaces: &[u8], name: &[u8], wa
             push_bytes(&mut record, word);
             push_bytes(&mut record, b);
             record.push(10);
+            if ext == 0 {
+                surf := native::store_hash(native::iface_surface(host::read_file(file)));
+                if surf.len() == 64 {
+                    push_bytes(&mut record, "surface ");
+                    push_bytes(&mut record, surf);
+                    record.push(10);
+                }
+            }
         }
     }
     if warn.len() != 0 {
@@ -3393,9 +3362,13 @@ fn unit_restore_check(
     ifaces: &[u8],
     name: &[u8],
     needed: bool,
-    warn_out: &mut []u8
+    warn_out: &mut []u8,
+    surface_out: &mut []u8,
+    facts_out: &mut []u8
 ) -> bool {
     warn_out.clear();
+    surface_out.clear();
+    facts_out.clear();
     // Lookup order: built unit (raw_key), raw check unit (used for modules with warnings so line
     // numbers stay exact), then canonical-token check unit (clean modules, comment-insensitive).
     for kind in 3 {
@@ -3423,6 +3396,8 @@ fn unit_restore_check(
         mut blobs := [][]u8();
         mut dests := [][]u8();
         mut warn_blob := []u8();
+        mut surf_hash := []u8();
+        mut facts_hash := []u8();
         for i in rows.len() {
             w := words(item(&rows, i));
             if (2 <= w.len()) && (eq(item(&w, 0), "iface") || eq(item(&w, 0), "facts")) {
@@ -3433,9 +3408,15 @@ fn unit_restore_check(
                 mut suffix := copy(".iface");
                 if eq(item(&w, 0), "facts") {
                     suffix = copy(".facts");
+                    facts_hash = b.clone();
                 }
                 blobs.push(b);
                 dests.push(path_join(ifaces, cat(iface_stem(name), suffix)));
+            } else if (2 <= w.len()) && eq(item(&w, 0), "surface") {
+                sh := item(&w, 1);
+                if sh.len() == 64 {
+                    surf_hash = sh;
+                }
             } else if (2 <= w.len()) && eq(item(&w, 0), "warn") {
                 wb := item(&w, 1);
                 if !cache_blob_ok(&mut store, wb) {
@@ -3458,6 +3439,12 @@ fn unit_restore_check(
             if warn_blob.len() == 64 {
                 wbytes := read_if_present(path_join(path_join(store.root, "blob"), warn_blob));
                 push_bytes(&mut warn_out, wbytes);
+            }
+            if surf_hash.len() == 64 {
+                push_bytes(&mut surface_out, surf_hash);
+            }
+            if facts_hash.len() == 64 {
+                push_bytes(&mut facts_out, facts_hash);
             }
             return true;
         }
@@ -4541,14 +4528,117 @@ fn discovery_restore(store: &mut Cache, key: &[u8], sources: &mut [][]u8, target
     cache_touch(store.root, "discovery", key);
     return targets.len() != 0;
 }
+fn unit_file_needstd_one(store: &mut Cache, key: &[u8], targets: &[[]u8]) {
+    if (key.len() == 0) || (targets.len() == 0) || (store.root.len() == 0) {
+        return;
+    }
+    mut body := []u8();
+    for i in targets.len() {
+        push_bytes(&mut body, targets[i]);
+        body.push(10);
+    }
+    mut record := copy("// grail-cache-needstd 1\n");
+    push_bytes(&mut record, native::store_hash(cat(key, body)));
+    record.push(10);
+    push_bytes(&mut record, body);
+    cache_record_put(&mut store, "needstd", key, record);
+}
+fn unit_file_needstd(store: &mut Cache, raw_key: &[u8], tok_key: &[u8], checking: bool, targets: &[[]u8]) {
+    unit_file_needstd_one(&mut store, raw_key, targets);
+    if checking && (tok_key.len() != 0) && !eq(tok_key, raw_key) {
+        unit_file_needstd_one(&mut store, tok_key, targets);
+    }
+}
+fn unit_restore_needstd_one(store: &mut Cache, key: &[u8], out: &mut [][]u8) -> bool {
+    if (key.len() == 0) || (store.root.len() == 0) {
+        return false;
+    }
+    path := cache_record_path(store.root, "needstd", key);
+    if host::exists(path) == 0 {
+        return false;
+    }
+    text := read_if_present(path);
+    header := copy("// grail-cache-needstd 1\n");
+    n := header.len();
+    if !starts(text, header) || (text.len() <= n + 65) || (text[n + 64] != 10)
+        || !eq(text[n..n + 64], native::store_hash(cat(key, text[n + 65..]))) {
+        cache_quarantine_record(path);
+        return false;
+    }
+    rows := lines(text[n + 65..]);
+    for i in rows.len() {
+        r := item(&rows, i);
+        if r.len() != 0 {
+            out.push(r);
+        }
+    }
+    if out.len() == 0 {
+        cache_quarantine_record(path);
+        return false;
+    }
+    cache_touch(store.root, "needstd", key);
+    return true;
+}
+fn unit_restore_needstd(store: &mut Cache, raw_key: &[u8], tok_key: &[u8], checking: bool, out: &mut [][]u8) -> bool {
+    out.clear();
+    if unit_restore_needstd_one(&mut store, raw_key, out) {
+        return true;
+    }
+    if checking && (tok_key.len() != 0) && !eq(tok_key, raw_key) {
+        return unit_restore_needstd_one(&mut store, tok_key, out);
+    }
+    return false;
+}
+fn file_completed_checks_before_retry(
+    store: &mut Cache,
+    groups: &[ModuleGroup],
+    state: &[u64],
+    statuses: &[u64],
+    keys: &[[]u8],
+    tok_keys: &[[]u8],
+    outputs: &[[]u8],
+    ifaces: &[u8],
+    diag_path: &[u8],
+    checking: bool,
+    cache: u64
+) {
+    if !checking || (cache == 0) || (diag_path.len() != 0) {
+        return;
+    }
+    for g in groups.len() {
+        if (state[g] == 3) && (statuses[g] == 0) && (groups[g].done == 0) {
+            said := &outputs[g];
+            if said_has_warning(said) {
+                clean_warn := strip_fn_cache_lines(said);
+                unit_file_check(&mut store, keys[g], ifaces, groups[g].name, clean_warn);
+            } else {
+                unit_file_check(&mut store, tok_keys[g], ifaces, groups[g].name, []u8());
+            }
+        }
+    }
+}
 fn collect_need_std(
+    store: &mut Cache,
     dir: &[u8],
     groups: &[ModuleGroup],
     statuses: &[u64],
+    state: &[u64],
+    keys: &[[]u8],
+    tok_keys: &[[]u8],
+    cached_needstd: &[[][]u8],
+    checking: bool,
+    cache: u64,
     out_from: &mut [][]u8,
     out_to: &mut [][]u8
 ) {
     for g in groups.len() {
+        if (state[g] == 7) && (cached_needstd[g].len() != 0) {
+            for k in cached_needstd[g].len() {
+                out_from.push(groups[g].name.clone());
+                out_to.push(cached_needstd[g][k].clone());
+            }
+            continue;
+        }
         if !is_need_std_status(statuses[g]) {
             continue;
         }
@@ -4558,17 +4648,23 @@ fn collect_need_std(
         }
         txt := host::read_file(ns_path);
         host::remove(ns_path, 0);
+        mut targets := [][]u8();
         mut s: u64 = 0;
         mut i: u64 = 0;
         while i <= txt.len() {
             if (i == txt.len()) || (txt[i] == 10) {
                 if i > s {
+                    t := txt[s..i].to_vec();
                     out_from.push(groups[g].name.clone());
-                    out_to.push(txt[s..i].to_vec());
+                    out_to.push(t.clone());
+                    targets.push(t);
                 }
                 s = i + 1;
             }
             i += 1;
+        }
+        if (cache != 0) && (targets.len() != 0) {
+            unit_file_needstd(&mut store, keys[g], tok_keys[g], checking, &targets);
         }
     }
     return;
@@ -4693,6 +4789,7 @@ fn per_module_build(
     mut facts_hashes := [][]u8();
     mut step2_cmds := [][][]u8();
     mut step2_sizes := []u64();
+    mut cached_needstd := [][][]u8();
     for _ in gcount {
         state.push(0);
         iface_ready.push(0);
@@ -4709,6 +4806,7 @@ fn per_module_build(
         facts_hashes.push([]u8());
         step2_cmds.push([][]u8());
         step2_sizes.push(0);
+        cached_needstd.push([][]u8());
     }
     // Pre-resolve the static module DAG once in O(G + E) using an O(1) name hash table.
     gslots := group_table_build(&groups);
@@ -5018,7 +5116,14 @@ fn per_module_build(
                         &facts_hashes,
                         unit_assets[g]
                     );
-                    hit = unit_restore_check(&mut store, keys[g], tok_keys[g], ifaces, name, read_by, &mut cached_warn);
+                    mut cached_surf := []u8();
+                    mut cached_facts := []u8();
+                    hit = unit_restore_check(&mut store, keys[g], tok_keys[g], ifaces, name, read_by, &mut cached_warn, &mut cached_surf, &mut cached_facts);
+                    if hit && (cached_surf.len() == 64) {
+                        has_iface[g] = 1;
+                        iface_hashes[g] = cached_surf;
+                        facts_hashes[g] = cached_facts;
+                    }
                 } else {
                     hit = unit_restore(&mut store, keys[g], stem, ifaces, name);
                 }
@@ -5039,7 +5144,9 @@ fn per_module_build(
                         }
                         progress_module_cached(&mut prog, checking, done_now, total, name, active);
                     }
-                    record_unit_surfaces(&mut store, &groups, ifaces, g, true, &mut has_iface, &mut iface_hashes, &mut facts_hashes);
+                    if !checking || (iface_hashes[g].len() != 64) {
+                        record_unit_surfaces(&mut store, &groups, ifaces, g, true, &mut has_iface, &mut iface_hashes, &mut facts_hashes);
+                    }
                     exec_done[g] = 1;
                     for r in rdeps[g].len() {
                         c := rdeps[g][r];
@@ -5050,13 +5157,31 @@ fn per_module_build(
                     }
                     continue;
                 }
+                mut cns := [][]u8();
+                if unit_restore_needstd(&mut store, keys[g], tok_keys[g], checking, &mut cns) {
+                    state[g] = 7;
+                    need_std_hit = true;
+                    cached_needstd[g] = cns;
+                    continue;
+                }
             }
             prio_heap_push(&mut spawn_q, g, &cp_work, &height, &src_sizes);
+        }
+        if need_std_hit && (running == 0) {
+            progress_bar_clear(&mut prog);
+            file_completed_checks_before_retry(&mut store, &groups, &state, &statuses, &keys, &tok_keys, &outputs, ifaces, diag_path, checking, cache);
+                    collect_need_std(&mut store, dir, &groups, &statuses, &state, &keys, &tok_keys, &cached_needstd, checking, cache, out_need_from, out_need_to);
+            if diag_path.len() != 0 {
+                host::write_file(diag_path, []u8());
+            }
+            progress_finish(&mut prog, false);
+            if scratch_dir.len() != 0 { reload_remove_tree(scratch_dir); }
+            return 79;
         }
         // Stage B1: launch Step 1 (`compile`) misses in critical-path / LPT order while jobserver
         // slots are free. Step 1 gets priority over Step 2 so all `.iface` files publish rapidly
         // and unblock heavy downstream modules (such as `main`) right at the start of the build.
-        while (spawn_q.len() != 0) && (checking || !build_failed) {
+        while (spawn_q.len() != 0) && !need_std_hit && (checking || !build_failed) {
             if (running != 0) && !jobs::take(&mut js) {
                 break;
             }
@@ -5328,7 +5453,8 @@ fn per_module_build(
                         statuses[ag] = host::wait(pids[ag]);
                         state[ag] = 3;
                     }
-                    collect_need_std(dir, &groups, &statuses, out_need_from, out_need_to);
+                    file_completed_checks_before_retry(&mut store, &groups, &state, &statuses, &keys, &tok_keys, &outputs, ifaces, diag_path, checking, cache);
+                    collect_need_std(&mut store, dir, &groups, &statuses, &state, &keys, &tok_keys, &cached_needstd, checking, cache, out_need_from, out_need_to);
                     if diag_path.len() != 0 {
                         host::write_file(diag_path, []u8());
                     }
@@ -5484,7 +5610,8 @@ fn per_module_build(
                 statuses[ag] = host::wait(pids[ag]);
                 state[ag] = 3;
             }
-            collect_need_std(dir, &groups, &statuses, out_need_from, out_need_to);
+            file_completed_checks_before_retry(&mut store, &groups, &state, &statuses, &keys, &tok_keys, &outputs, ifaces, diag_path, checking, cache);
+                    collect_need_std(&mut store, dir, &groups, &statuses, &state, &keys, &tok_keys, &cached_needstd, checking, cache, out_need_from, out_need_to);
             if diag_path.len() != 0 {
                 host::write_file(diag_path, []u8());
             }
@@ -5710,7 +5837,7 @@ fn per_module_build(
                     }
                 }
             }
-            cache_check_fast_put(&mut store, fast_check_key, command, &groups, assets, all_warns);
+            cache_check_fast_put(&mut store, fast_check_key, command, &groups, assets, all_warns, &mod_warns);
         }
         if prog.enabled && (failed == 0) {
             mut total_ms: u64 = 0;
@@ -6301,6 +6428,7 @@ fn cache_ensure(c: &mut Cache) {
     host::mkdir(path_join(c.root, "map/prog"));
     host::mkdir(path_join(c.root, "map/prog-check"));
     host::mkdir(path_join(c.root, "map/discovery"));
+    host::mkdir(path_join(c.root, "map/needstd"));
     host::mkdir(path_join(c.root, "map/lnk"));
     host::mkdir(path_join(c.root, "map/mod"));
     host::mkdir(path_join(c.root, "map/unit"));
@@ -7250,7 +7378,7 @@ fn cache_gc(root: &[u8], cap: u64) -> []u64 {
             total += size;
         }
     }
-    kinds := [][]u8[copy("prog"), copy("prog-check"), copy("lnk"), copy("mod"), copy("unit"), copy("check"), copy("discovery")];
+    kinds := [][]u8[copy("prog"), copy("prog-check"), copy("lnk"), copy("mod"), copy("unit"), copy("check"), copy("discovery"), copy("needstd")];
     for k in kinds.len() {
         dir := path_join(path_join(root, "map"), item(&kinds, k));
         if host::exists(dir) == 0 {
@@ -7535,7 +7663,7 @@ fn cache_command(args: &[[]u8]) -> u64 {
         now := cache_generation(root);
         mut live_slots := gc_zero_slots(4096);
         mut live_names := [][]u8();
-        kinds := [][]u8[copy("prog"), copy("prog-check"), copy("lnk"), copy("mod"), copy("unit"), copy("check"), copy("discovery")];
+        kinds := [][]u8[copy("prog"), copy("prog-check"), copy("lnk"), copy("mod"), copy("unit"), copy("check"), copy("discovery"), copy("needstd")];
         for k in kinds.len() {
             dir := path_join(path_join(root, "map"), item(&kinds, k));
             if host::exists(dir) == 0 {
@@ -8303,15 +8431,25 @@ fn cache_check_fast_hit(
                 return 0;
             }
             if !eq(row[2..b1], now) {
-                // If cached warnings exist, any file stamp change misses so line numbers stay exact.
-                if warn_blob.len() != 0 {
+                mut b3: u64 = b2 + 1;
+                while (b3 < tab) && (row[b3] != 124) {
+                    b3 += 1;
+                }
+                mut file_has_warn := warn_blob.len() != 0;
+                mut tok_end := tab;
+                if b3 < tab {
+                    tok_end = b3;
+                    file_has_warn = (b3 + 1 < tab) && (row[b3 + 1] != 48);
+                }
+                // If this file had cached warnings, any stamp change misses so line numbers stay exact.
+                if file_has_warn {
                     return 0;
                 }
                 // Fast comment-only check: if the canonical token digest is identical,
                 // neither the code nor module/use/embed directives can have changed.
                 text := host::read_file(item_path);
                 tok := native::store_hash(lexer::canonical_tokens(text));
-                if !eq(tok, row[b2 + 1..tab]) {
+                if !eq(tok, row[b2 + 1..tok_end]) {
                     return 0;
                 }
             }
@@ -8369,15 +8507,19 @@ fn cache_check_fast_put(
     command: &[[]u8],
     groups: &[ModuleGroup],
     assets: &Assets,
-    warns: &[u8]
+    warns: &[u8],
+    mod_warns: &[[]u8]
 ) {
     if (key.len() == 0) || (c.root.len() == 0) || assets.untracked {
         return;
     }
     mut settled := [][]u8();
+    mut settled_warn := []u8();
     for g in groups.len() {
+        gw: u8 = if (g < mod_warns.len()) && (mod_warns[g].len() != 0) { 49 } else { 48 };
         for f in groups[g].files.len() {
             settled.push(groups[g].files[f].clone());
+            settled_warn.push(gw);
         }
     }
     dirs := resolved_dirs(command, &settled);
@@ -8420,6 +8562,8 @@ fn cache_check_fast_put(
         push_bytes(&mut body, info_uses_sig(&finfo));
         body.push(124);
         push_bytes(&mut body, finfo.tok_digest);
+        body.push(124);
+        body.push(settled_warn[i]);
         body.push(9);
         push_bytes(&mut body, p);
         body.push(10);

@@ -326,7 +326,8 @@ struct Func {
     no_panic: u64,
     // Wait claims, bit 0: @no_block, bit 1: @no_suspend. Both propagate to specializations.
     no_block: u64,
-    deterministic: u64
+    deterministic: u64,
+    from_iface: u64
 }
 struct Interface {
     module: []u8,
@@ -920,6 +921,7 @@ struct C {
     // --forge-lin-mult=neg|overflow|missing / --verify-lin-cert (B1.1 controls)
     forge_lin_mult: u64,
     pv_lin_cert: validate::LinCert,
+    has_field_pred: u64,
     // 1 while an element of a sequence is borrowed for an access (`v[i] = x`, `&mut v[i]`): the loan
     // is of the element, and nothing written through it can move the sequence's length.
     pv_element: u64,
@@ -17554,6 +17556,10 @@ fn validate_decl_predicates(c: &mut C) {
         if (c.decls[d].types != 0) || (c.decls[d].is_enum != 0) {
             continue;
         }
+        dmod := c.decls[d].module.clone();
+        if iface_owned(&mut c, dmod) {
+            continue;
+        }
         first := c.decls[d].first;
         count := c.decls[d].count;
         mut any_pred := false;
@@ -17590,7 +17596,7 @@ fn validate_decl_predicates(c: &mut C) {
         }
     }
     for fi in c.funcs.len() {
-        if (c.funcs[fi].contract == 0) || (c.funcs[fi].file == 0) {
+        if (c.funcs[fi].contract == 0) || (c.funcs[fi].file == 0) || (c.funcs[fi].from_iface != 0) {
             continue;
         }
         if !func_has_ppreds(&c, fi) && !has_pred(&c.funcs[fi].rpred) {
@@ -19630,6 +19636,9 @@ fn pv_field_pred(c: &mut C, root: &[u8], field: &[u8]) -> Pred {
 // names, the field's predicate with the field renamed to the path, settled with the facts and added
 // to them. Only the roots pv_field_stable trusts qualify; a `mut` or `&mut` root gets nothing.
 fn pv_field_facts(c: &mut C, term: &[u8], facts: &mut []Atom) {
+    if c.has_field_pred == 0 {
+        return;
+    }
     for i in term.len() {
         if (term[i] == 43) || (term[i] == 45) {
             return;
@@ -23099,7 +23108,9 @@ fn pv_lin_parse_cmp_one(c: &mut C, lo0: u64, hi0: u64, negate: bool, from_pred: 
     if lo >= hi { return; }
     mut has_div := false;
     for di in lo..hi {
-        if kind_at(&mut c, di) == 47 { has_div = true; break; }
+        dk := kind_at(&mut c, di);
+        if dk == 37 { return; }
+        if dk == 47 { has_div = true; }
     }
     mut dummy_atom := Atom { rel: 0, a: []u8(), b: []u8(), k: 0, ao: 0, bo: 0 };
     if !has_div && pv_atom_span(&mut c, lo, hi, &mut dummy_atom) && !pv_lin_span_has_len(&mut c, lo, hi) {
@@ -24109,6 +24120,48 @@ fn pv_lin_check_arith(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64)
     pv_ir_read(&mut c, &mut facts);
     return pv_lin_check_arith_with(&mut c, &facts, k, llo, lhi, rlo, rhi);
 }
+fn pv_lin_term_mentioned(facts: &[Atom], lins: &[LinFact], aux: &[LinFact], v: &[u8]) -> bool {
+    for fi in facts.len() {
+        if (facts[fi].rel <= 2) && (same(facts[fi].a, v) || same(facts[fi].b, v)) { return true; }
+    }
+    for li in lins.len() {
+        for vi in lins[li].vars.len() {
+            if same(lins[li].vars[vi], v) { return true; }
+        }
+    }
+    for ai in aux.len() {
+        for vi in aux[ai].vars.len() {
+            if same(aux[ai].vars[vi], v) { return true; }
+        }
+    }
+    return false;
+}
+fn pv_lin_dot_has_pred(c: &mut C, term: &[u8]) -> bool {
+    if c.has_field_pred == 0 { return false; }
+    segs := pv_split_segs(term);
+    if segs.len() < 2 { return false; }
+    mut rd: u64 = 0; mut rfi: u64 = 0; mut rfty: u64 = 0; mut rstab := false; mut rtrk := false;
+    if !pv_resolve_path(&mut c, &segs, &mut rd, &mut rfi, &mut rfty, &mut rstab, &mut rtrk) { return false; }
+    for j in c.decls[rd].count {
+        f := c.decls[rd].first + j;
+        if (f < c.fields.len()) && (c.fields[f].pred.hi != 0) { return true; }
+    }
+    return false;
+}
+fn pv_lin_var_constrained(c: &mut C, facts: &[Atom], aux: &[LinFact], v: &[u8]) -> bool {
+    if (v.len() == 0) || (v[0] == 35) || pv_digits(v) { return true; }
+    if (v.len() > 4) && (v[v.len() - 4] == 46) && (v[v.len() - 3] == 108) && (v[v.len() - 2] == 101) && (v[v.len() - 1] == 110) { return true; }
+    if pv_term_narrow_upper(&mut c, v) >= 0 { return true; }
+    mut pa := []u8();
+    mut pb := []u8();
+    if pv_lin_split_prod(v, &mut pa, &mut pb) {
+        if pv_lin_term_mentioned(facts, &c.pv_lin, aux, v) { return true; }
+        return pv_lin_var_constrained(&mut c, facts, aux, pa) && pv_lin_var_constrained(&mut c, facts, aux, pb);
+    }
+    if pv_lin_term_mentioned(facts, &c.pv_lin, aux, v) { return true; }
+    if contains_text(v, ".") && pv_lin_dot_has_pred(&mut c, v) { return true; }
+    return false;
+}
 fn pv_lin_check_arith_with(c: &mut C, facts: &[Atom], k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) -> bool {
     mut aux := []LinFact();
     mut slack: u64 = 1;
@@ -24116,8 +24169,8 @@ fn pv_lin_check_arith_with(c: &mut C, facts: &[Atom], k: u64, llo: u64, lhi: u64
     mut rhs := LinExpr { vars: [][]u8(), coefs: []i64(), konst: 0 };
     if !pv_lin_parse(&mut c, llo, lhi, &mut lhs, &mut aux, &mut slack, 0) { return false; }
     if !pv_lin_parse(&mut c, rlo, rhi, &mut rhs, &mut aux, &mut slack, 0) { return false; }
-    lins := pv_lin_copy_vec(&c.pv_lin);
     if k == 45 {
+        lins := pv_lin_copy_vec(&c.pv_lin);
         mut ok := true;
         goal := pv_lin_le_fact(&rhs, &lhs, false, &mut ok);
         return ok && pv_lin_entails(&mut c, facts, &lins, &aux, &goal);
@@ -24145,18 +24198,30 @@ fn pv_lin_check_arith_with(c: &mut C, facts: &[Atom], k: u64, llo: u64, lhi: u64
         return false;
     }
     if !ok { return false; }
+    for ti in target.vars.len() {
+        if (target.coefs[ti] > 0) && !pv_lin_var_constrained(&mut c, facts, &aux, target.vars[ti]) {
+            return false;
+        }
+    }
+    lins := pv_lin_copy_vec(&c.pv_lin);
     cap := LinExpr { vars: [][]u8(), coefs: []i64(), konst: PV_ARITH_CAP };
     goal := pv_lin_le_fact(&target, &cap, false, &mut ok);
     if ok && pv_lin_entails(&mut c, facts, &lins, &aux, &goal) {
         return true;
     }
+    if (lins.len() == 0) && (aux.len() == 0) && (target.vars.len() < 2) {
+        return false;
+    }
     // Any non-negative linear combination bounded by a real u64 term (`ub <= u64::MAX`) cannot overflow u64.
     mut ubs := [][]u8();
     for fi in facts.len() {
         if ubs.len() >= 16 { break; }
-        for side in 2 {
-            ut := if side == 0 { facts[fi].a.clone() } else { facts[fi].b.clone() };
+        if facts[fi].rel > 2 { continue; }
+        sides := if facts[fi].rel == 2 { 2 } else { 1 };
+        for si in sides {
+            ut := if si == 0 { facts[fi].b.clone() } else { facts[fi].a.clone() };
             if (ut.len() == 0) || (ut[0] == 95) || (ut[0] == 36) || (ut[0] == 42) || pv_digits(ut) { continue; }
+            if (target.vars.len() == 1) && same(target.vars[0], ut) { continue; }
             mut dup := false;
             for ui in ubs.len() { if same(ubs[ui], ut) { dup = true; break; } }
             if !dup && pv_u64_term(&mut c, ut) { ubs.push(ut); }
@@ -24165,8 +24230,10 @@ fn pv_lin_check_arith_with(c: &mut C, facts: &[Atom], k: u64, llo: u64, lhi: u64
     for li in lins.len() {
         if ubs.len() >= 16 { break; }
         for vi in lins[li].vars.len() {
+            if lins[li].coefs[vi] >= 0 { continue; }
             ut := lins[li].vars[vi].clone();
             if (ut.len() == 0) || (ut[0] == 95) || (ut[0] == 36) || (ut[0] == 42) || pv_digits(ut) { continue; }
+            if (target.vars.len() == 1) && same(target.vars[0], ut) { continue; }
             mut dup := false;
             for ui in ubs.len() { if same(ubs[ui], ut) { dup = true; break; } }
             if !dup && pv_u64_term(&mut c, ut) { ubs.push(ut); }
@@ -25439,7 +25506,7 @@ fn pv_spec_is_dropped(c: &C, open: u64, rel: u64, a: &[u8], b: &[u8], k: i64) ->
     return false;
 }
 fn pv_spec_push(c: &mut C, open: u64, after: &[Atom], cands: &mut []Atom, rel: u64, a: &[u8], b: &[u8], k: i64) {
-    if pv_holds_c(&mut c, &after, rel, a, b, k) || pv_spec_is_dropped(&c, open, rel, a, b, k) {
+    if pv_has_exact(&after, rel, a, b, k) || pv_holds_c(&mut c, &after, rel, a, b, k) || pv_spec_is_dropped(&c, open, rel, a, b, k) {
         return;
     }
     for i in cands.len() {
@@ -25455,10 +25522,32 @@ fn pv_loop_kill_spec(c: &mut C, open: u64, end: u64, guard_lo: u64, guard_hi: u6
         pv_loop_kill(&mut c, open, end);
         return;
     }
-    c.pv_spec_checking += 1;
+    mut guard_has_lt := false;
+    if guard_lo < guard_hi {
+        for gi in guard_lo..guard_hi {
+            gk := kind_at(&mut c, gi);
+            if (gk == 60) || (gk == 269) { guard_has_lt = true; break; }
+        }
+    }
+    if (c.pv_facts.len() == 0) && !guard_has_lt {
+        pv_loop_kill(&mut c, open, end);
+        c.pv_spec_cands = []Atom();
+        c.pv_spec_open = open;
+        c.pv_spec_used = 0;
+        return;
+    }
+    kl_before := c.pv_kill_log.len();
     mut before := []Atom();
-    pv_ir_read(&mut c, &mut before);
+    copy_atoms(&c.pv_facts, &mut before);
     pv_loop_kill(&mut c, open, end);
+    if (c.pv_kill_log.len() == kl_before) && !guard_has_lt {
+        c.pv_spec_cands = []Atom();
+        c.pv_spec_open = open;
+        c.pv_spec_used = 0;
+        return;
+    }
+    c.pv_spec_checking += 1;
+    pv_resync_opaque(&mut c, &mut before);
     mut after := []Atom();
     pv_ir_read(&mut c, &mut after);
     c.pv_spec_checking -= 1;
@@ -27778,15 +27867,25 @@ fn pv_arith_claim(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
     if !pv_ir_live(&c) || (lhi <= llo) || (rhi <= rlo) {
         return;
     }
+    if (c.pv_facts.len() == 0) && (c.pv_lin.len() == 0) && ((k == 42) || (k == 43))
+        && (lhi == llo + 1) && (kind_at(&mut c, llo) == 1) && (rhi == rlo + 1) && (kind_at(&mut c, rlo) == 1) {
+        lt0 := tok_text(&mut c, llo);
+        rt0 := tok_text(&mut c, rlo);
+        if (lt0.len() != 0) && !((65 <= lt0[0]) && (lt0[0] <= 90)) && (rt0.len() != 0) && !((65 <= rt0[0]) && (rt0[0] <= 90)) {
+            return;
+        }
+    }
     mut facts := []Atom();
-    pv_ir_read(&mut c, &mut facts);
+    if c.pv_facts.len() != 0 {
+        pv_ir_read(&mut c, &mut facts);
+    }
     // The interval reading: both operands' largest values from the facts (pv_span_bound, sums and
     // products of bounded u64 terms, each far below 2^63). Their sum or product is then below 2^63
     // too, so the operation cannot overflow: `i * 3 + k` in `p[i * 3 + k]` with `i < 5`, `k < 3`.
     if (k == 42) || (k == 43) {
-        lmax := pv_index_max(&mut c, &facts, llo, lhi);
-        rmax := pv_index_max(&mut c, &facts, rlo, rhi);
         limit: i64 = 4611686018427387904;
+        lmax := pv_index_max(&mut c, &facts, llo, lhi);
+        rmax := if (0 <= lmax) && (lmax <= limit) { pv_index_max(&mut c, &facts, rlo, rhi) } else { -1 };
         // Both operands are unsigned u64 (pv_arith_proof only fires when require_type == u64).
         // A sum of two values <= 2^62 cannot exceed 2^63 < u64::MAX; a product fits whenever
         // `lmax * rmax <= u64::MAX` (including `u32.u64() * u32.u64()` <= (2^32 - 1)^2 < u64::MAX).
@@ -27828,29 +27927,31 @@ fn pv_arith_claim(c: &mut C, k: u64, llo: u64, lhi: u64, rlo: u64, rhi: u64) {
     if !pv_u64_term(&mut c, left) || !pv_u64_term(&mut c, right) {
         return;
     }
-    mut fseen := [][]u8();
-    if contains_text(left, ".") {
-        fseen.push(left.clone());
-        pv_field_facts(&mut c, left, &mut facts);
-    }
-    if contains_text(right, ".") {
-        fseen.push(right.clone());
-        pv_field_facts(&mut c, right, &mut facts);
-    }
-    n_facts0 := facts.len();
-    for fi in n_facts0 {
-        for side in 2 {
-            ft := if side == 0 { facts[fi].a.clone() } else { facts[fi].b.clone() };
-            if (ft.len() == 0) || !contains_text(ft, ".") {
-                continue;
-            }
-            mut dup := false;
-            for si in fseen.len() {
-                if same(fseen[si], ft) { dup = true; break; }
-            }
-            if !dup {
-                fseen.push(ft.clone());
-                pv_field_facts(&mut c, ft, &mut facts);
+    if c.has_field_pred != 0 {
+        mut fseen := [][]u8();
+        if contains_text(left, ".") {
+            fseen.push(left.clone());
+            pv_field_facts(&mut c, left, &mut facts);
+        }
+        if contains_text(right, ".") {
+            fseen.push(right.clone());
+            pv_field_facts(&mut c, right, &mut facts);
+        }
+        n_facts0 := facts.len();
+        for fi in n_facts0 {
+            for side in 2 {
+                ft := if side == 0 { facts[fi].a.clone() } else { facts[fi].b.clone() };
+                if (ft.len() == 0) || !contains_text(ft, ".") {
+                    continue;
+                }
+                mut dup := false;
+                for si in fseen.len() {
+                    if same(fseen[si], ft) { dup = true; break; }
+                }
+                if !dup {
+                    fseen.push(ft.clone());
+                    pv_field_facts(&mut c, ft, &mut facts);
+                }
             }
         }
     }
@@ -31977,6 +32078,7 @@ fn builtin_drop_interface(c: &mut C) {
                 no_panic: 0,
                 no_block: 0,
                 deterministic: 0,
+                from_iface: 0,
             }
         );
     index := c.funcs.len() - 1;
@@ -32041,6 +32143,7 @@ fn builtin_ordinal_interface(c: &mut C) {
                 no_panic: 0,
                 no_block: 0,
                 deterministic: 0,
+                from_iface: 0,
             }
         );
     index := c.funcs.len() - 1;
@@ -39982,6 +40085,7 @@ fn decl(c: &mut C, pass: u64) {
                         vplo := vfields[vi].pred.lo;
                         vphi := vfields[vi].pred.hi;
                         if vphi != 0 {
+                            c.has_field_pred = 1;
                             ref_field_pred_names(&mut c, f, &vfields, vplo, vphi);
                         }
                     }
@@ -40168,7 +40272,9 @@ fn decl(c: &mut C, pass: u64) {
     }
     first := c.fields.len();
     while reverse.len() != 0 {
-        c.fields.push(reverse.pop() ?? panic("reverse is not empty"));
+        rf := reverse.pop() ?? panic("reverse is not empty");
+        if rf.pred.hi != 0 { c.has_field_pred = 1; }
+        c.fields.push(rf);
     }
     if pass == 2 {
         check_unused_lifetimes(&mut c);
@@ -41929,7 +42035,9 @@ fn ffi_record(c: &mut C, pass: u64) {
     }
     first := c.fields.len();
     while reverse.len() != 0 {
-        c.fields.push(reverse.pop() ?? panic("reverse is not empty"));
+        rf := reverse.pop() ?? panic("reverse is not empty");
+        if rf.pred.hi != 0 { c.has_field_pred = 1; }
+        c.fields.push(rf);
     }
     carried := c.decls[d - 1].declared_at.clone();
     c.decls[d - 1] = Decl {
@@ -42486,6 +42594,7 @@ fn extern_declaration(c: &mut C, pass: u64, public: u64) {
                 no_panic: claimed_panic,
                 no_block: claimed_block,
                 deterministic: claimed_det,
+                from_iface: 0,
             }
         );
     if dep != 0 {
@@ -42552,7 +42661,7 @@ fn fn_open(c: &mut C, unit: &[u8]) -> bool {
     if !fn_on(&c) {
         return false;
     }
-    if c.current_spec != 0 {
+    if (c.current_spec != 0) && (c.check_only == 0) {
         return false;
     }
     return true;
@@ -43616,6 +43725,19 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
         iface_w_type(&mut c, &mut sig, &mut deps, ty);
     }
     iface_w_type(&mut c, &mut sig, &mut deps, ret);
+    if c.current_spec != 0 {
+        sargs := copy_numbers(&c.specs[c.current_spec - 1].args);
+        iface_wv(&mut sig, sargs.len());
+        for si in sargs.len() {
+            iface_w_type(&mut c, &mut sig, &mut deps, sargs[si]);
+        }
+        if c.self_type != NO_TYPE {
+            sig.push(1);
+            iface_w_type(&mut c, &mut sig, &mut deps, c.self_type);
+        } else {
+            sig.push(0);
+        }
+    }
     failed := c.spell_failed;
     c.spell_lenient = old_lenient;
     c.spell_failed = old_failed;
@@ -43693,8 +43815,15 @@ fn fn_key(c: &mut C, unit: &[u8], symbol: &[u8], from: u64, to: u64, at: u64, to
         push_bytes(&mut key, "\ncolumn ");
         decimal(&mut key, place.col);
     }
-    push_bytes(&mut key, "\nordinal ");
-    decimal(&mut key, scope_next(&c));
+    if c.current_spec != 0 {
+        push_bytes(&mut key, "\nspec_mod ");
+        push_bytes(&mut key, c.module);
+        push_bytes(&mut key, "\nspec_req ");
+        push_bytes(&mut key, c.specs[c.current_spec - 1].requester);
+    } else {
+        push_bytes(&mut key, "\nordinal ");
+        decimal(&mut key, scope_next(&c));
+    }
     push_bytes(&mut key, "\nraw ");
     decimal(&mut key, c.raw);
     key.push(10);
@@ -44067,7 +44196,7 @@ fn fn_surface_now(c: &mut C) -> []u8 {
     for i in c.iface_loaded_path.len() {
         p := c.iface_loaded_path[i].clone();
         text := host::read_file(p);
-        iface_ws(&mut out, p);
+        iface_ws(&mut out, c.iface_loaded[i]);
         iface_ws(&mut out, source_digest(&text[0..iface_surface_len(text)]));
     }
     failed := c.spell_failed;
@@ -44130,13 +44259,15 @@ fn fn_flags_now(c: &mut C) -> []u8 {
         }
         // `--check` changes no body's text or registrations (a check stops after the bodies are
         // emitted), so a check's units and a build's are the same units.
-        if same(w, "--fn-cache") || same(w, "--fn-cache-id") || same(w, "--fn-cache-quiet") || same(w, "--check") || same(w, "--object") {
+        if same(w, "--fn-cache") || same(w, "--fn-cache-id") || same(w, "--fn-cache-quiet") || same(w, "--fn-pack")
+            || same(w, "--check") || same(w, "--object") || same(w, "--use") || same(w, "--emit-interface") || same(w, "--need-std") {
             skip = 1;
         }
         if 0 < i {
             // `&` does not short-circuit, so the guard is its own branch: `i - 1` at 0 would wrap.
             prev := host::arg(i - 1);
-            if same(prev, "--fn-cache") || same(prev, "--fn-cache-id") || same(prev, "--object") {
+            if same(prev, "--fn-cache") || same(prev, "--fn-cache-id") || same(prev, "--fn-pack")
+                || same(prev, "--object") || same(prev, "--use") || same(prev, "--emit-interface") || same(prev, "--need-std") {
                 skip = 1;
             }
         }
@@ -44487,6 +44618,7 @@ fn par_worker_new(s: &C, me: u64, start_file: u64, start_off: u64) -> C {
         forge_index: s.forge_index,
         forge_lin_mult: s.forge_lin_mult,
         pv_lin_cert: validate::lin_cert_empty(),
+        has_field_pred: 0,
         pv_element: s.pv_element,
         proj_hold: 0,
         once_env: 0,
@@ -47070,6 +47202,7 @@ fn func(c: &mut C, pass: u64, public: u64) {
                     no_panic: claimed_panic,
                     no_block: claimed_block,
                     deterministic: deterministic,
+                    from_iface: 0,
                 }
             );
         index := c.funcs.len();
@@ -47853,6 +47986,10 @@ fn func(c: &mut C, pass: u64, public: u64) {
         }
         mut regs := []FnReg();
         mut closure_bytes := []u8();
+        if (unit_ok != 0) && (c.current_spec != 0) && (closure_mark < c.closures.len()) {
+            c.fn_why[FN_CLOSURE] = c.fn_why[FN_CLOSURE] + 1;
+            unit_ok = 0;
+        }
         if (unit_ok != 0) && (closure_mark < c.closures.len()) {
             mut cl_ok := 1;
             closure_bytes = fn_closure_encode(&mut c, closure_mark, position, &mut cl_ok);
@@ -48541,6 +48678,7 @@ fn interface_declaration(c: &mut C, pass: u64) {
                     no_panic: fx_caps_no_panic(iface_fx_caps),
                     no_block: fx_caps_no_block_word(iface_fx_caps),
                     deterministic: fx_caps_det(iface_fx_caps),
+                    from_iface: 0,
                 }
             );
         index := c.funcs.len() - 1;
@@ -73997,10 +74135,11 @@ fn emit_specializations(c: &mut C) {
         types := f.types;
         contract := f.contract;
         owner := f.module.clone();
+        from_iface := f.from_iface;
         // A template this run instantiates is replayed here even when another module owns it: that
         // replay is the check the caller owes the instantiation, and it is what refuses a generic
         // instantiated on a type the caller may not share. Only the *code* belongs to the owner.
-        mut check := !iface_owned(&mut c, owner);
+        mut check := (from_iface == 0) && !iface_owned(&mut c, owner);
         if !check {
             check = instantiated(&mut c, i);
         }
@@ -74041,7 +74180,7 @@ fn emit_specializations(c: &mut C) {
     for si in count {
         if (c.funcs[si].types == 0) && (c.funcs[si].contract == 0) && contains_some(&mut c, c.funcs[si].ret) {
             sm := c.funcs[si].module.clone();
-            if !iface_owned(&mut c, sm) {
+            if (c.funcs[si].from_iface == 0) && !iface_owned(&mut c, sm) {
                 empty_m := []u64();
                 _ := resolve_some_call(&mut c, si, &empty_m, c.funcs[si].ret, c.funcs[si].pos);
             }
@@ -74079,6 +74218,10 @@ fn settle_drops(c: &mut C, specs_from: u64, closures_from: u64) -> u64 {
 // them - and returns how many there are. Closures and specialisations can each request the other,
 // so the caller alternates this with emit_closures until neither list grows.
 fn drain_specs(c: &mut C, from: u64) -> u64 {
+    sp_hits_before := c.fn_hits;
+    sp_filed_before := c.fn_filed;
+    sp_kept_before := c.fn_kept;
+    sp_why_before := c.fn_why.clone();
     mut i := from;
     while i < c.specs.len() {
         spec := &c.specs[i];
@@ -74141,6 +74284,15 @@ fn drain_specs(c: &mut C, from: u64) -> u64 {
         c.bindings = []u64();
         c.current_spec = 0;
         i = i + 1;
+    }
+    if c.check_only != 0 {
+        c.tm_hits = c.tm_hits + (c.fn_hits - sp_hits_before);
+        c.tm_filed = c.tm_filed + (c.fn_filed - sp_filed_before);
+        c.tm_kept = c.tm_kept + (c.fn_kept - sp_kept_before);
+        c.fn_hits = sp_hits_before;
+        c.fn_filed = sp_filed_before;
+        c.fn_kept = sp_kept_before;
+        c.fn_why = sp_why_before;
     }
     return i;
 }
@@ -104708,46 +104860,57 @@ fn pv_index_ok(c: &mut C, bracket: u64, lo: u64, hi: u64, base: u64) -> bool {
         }
         c.pv_indexed.push(l);
     }
-    if pv_index_interval(&mut c, name, lo, hi) {
-        return vd_index(&mut c, bracket, lo, hi);
-    }
-    mut off: i64 = 0;
-    term := pv_span_term_off(&mut c, lo, hi, &mut off);
-    if term.len() == 0 {
-        mut len_c := name.clone();
-        push_bytes(&mut len_c, ".len");
-        if pv_index_compound(&mut c, name, lo, hi) || pv_lin_check_index(&mut c, len_c, lo, hi) {
-            return vd_index(&mut c, bracket, lo, hi);
-        }
-        return false;
-    }
     mut facts := []Atom();
     pv_ir_read(&mut c, &mut facts);
     mut len := name.clone();
     push_bytes(&mut len, ".len");
-    if contains_text(name, ".") {
+    if (c.has_field_pred != 0) && contains_text(name, ".") {
         pv_field_facts(&mut c, len, &mut facts);
     }
-    if contains_text(term, ".") {
+    mut off: i64 = 0;
+    term := pv_span_term_off(&mut c, lo, hi, &mut off);
+    if term.len() == 0 {
+        if pv_index_interval_with(&mut c, &facts, len, lo, hi)
+            || pv_index_compound(&mut c, name, lo, hi)
+            || pv_lin_check_index(&mut c, len, lo, hi) {
+            return vd_index(&mut c, bracket, lo, hi);
+        }
+        return false;
+    }
+    if (c.has_field_pred != 0) && contains_text(term, ".") {
         pv_field_facts(&mut c, term, &mut facts);
     }
+    mut off_ok := true;
     if off != 0 {
         if !pv_u64_term(&mut c, term) {
-            return false;
-        }
-        if off < 0 {
+            off_ok = false;
+        } else if off < 0 {
             // `t - c` is the integer it looks like only where `c <= t` (NW-); otherwise it wraps.
             mut low := []u8();
             decimal(&mut low, (0 - off).u64());
             if !pv_implies_c(&mut c, &facts, 1, low, term, 0) {
-                return false;
+                off_ok = false;
             }
         }
     }
-    if !pv_implies_c(&mut c, &facts, 0, term, len, 0 - off) && !pv_lin_check_index(&mut c, len, lo, hi) {
-        return false;
+    if off_ok {
+        want_c := 0 - off;
+        for fi in facts.len() {
+            if (facts[fi].rel == 0) && (facts[fi].k == want_c) && same(facts[fi].a, term) && same(facts[fi].b, len) {
+                return vd_index(&mut c, bracket, lo, hi);
+            }
+        }
+        if pv_implies_c(&mut c, &facts, 0, term, len, want_c) {
+            return vd_index(&mut c, bracket, lo, hi);
+        }
     }
-    return vd_index(&mut c, bracket, lo, hi);
+    if pv_index_interval_with(&mut c, &facts, len, lo, hi) {
+        return vd_index(&mut c, bracket, lo, hi);
+    }
+    if off_ok && pv_lin_check_index(&mut c, len, lo, hi) {
+        return vd_index(&mut c, bracket, lo, hi);
+    }
+    return false;
 }
 // The interval reading for a vector: the index's largest value (pv_index_max) below `v.len`.
 // A prover term as the validator spells it: `v.len` stays, a name or a literal stays; anything else
@@ -104858,23 +105021,14 @@ fn pv_index_compound(c: &mut C, name: &[u8], lo0: u64, hi0: u64) -> bool {
     }
     return false;
 }
-fn pv_index_interval(c: &mut C, name: &[u8], lo: u64, hi: u64) -> bool {
-    mut facts := []Atom();
-    pv_ir_read(&mut c, &mut facts);
-    if contains_text(name, ".") {
-        mut flen := copy_bytes(name);
-        push_bytes(&mut flen, ".len");
-        pv_field_facts(&mut c, flen, &mut facts);
-    }
-    top := pv_index_max(&mut c, &facts, lo, hi);
+fn pv_index_interval_with(c: &mut C, facts: &[Atom], len: &[u8], lo: u64, hi: u64) -> bool {
+    top := pv_index_max(&mut c, facts, lo, hi);
     if top < 0 {
         return false;
     }
-    mut len := copy_bytes(name);
-    push_bytes(&mut len, ".len");
     mut lit := []u8();
     decimal(&mut lit, top.u64());
-    return pv_implies_c(&mut c, &facts, 0, lit, len, 0);
+    return pv_implies_c(&mut c, facts, 0, lit, len, 0);
 }
 fn index_view(c: &mut C, value: Val, access: u64) -> Val {
     old := types::replace(&mut c.pv_element, (access != 0).u64());
@@ -114546,12 +114700,15 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
         pv_parse_disj2(&mut c, cond_at, cond_end, false, &mut dconds);
         mut dgains := []DisjFact();
         pv_parse_disj2(&mut c, cond_at, cond_end, true, &mut dgains);
-        pv_disj_elim_if(&mut c, cond_at, cond_end, &mut conds);
+        if c.pv_disj.len() != 0 {
+            pv_disj_elim_if(&mut c, cond_at, cond_end, &mut conds);
+        }
         mut pre_if_atoms := []Atom();
         mut pre_if_lins := []LinFact();
+        kl_before_if := c.pv_kill_log.len();
         if pv_ir_live(&c) {
             pv_ir_read(&mut c, &mut pre_if_atoms);
-            pre_if_lins = pv_lin_copy_vec(&c.pv_lin);
+            if c.pv_lin.len() != 0 { pre_if_lins = pv_lin_copy_vec(&c.pv_lin); }
         }
         pv_ir_pending(&mut c, &conds);
         c.pv_lin_pending = lconds;
@@ -114578,16 +114735,18 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
             // On the `else` path, `then` never ran: seed pre-`if` facts into `else`'s local scope
             // so facts killed by writes inside `then` remain available inside `else`.
             mut else_seed := []Atom();
-            for pi in pre_if_atoms.len() {
-                pa := &pre_if_atoms[pi];
-                if !pv_has_exact(&c.pv_facts, pa.rel, pa.a, pa.b, pa.k) {
-                    pv_add(&mut else_seed, pa.rel, pa.a, pa.b, pa.k);
+            if c.pv_kill_log.len() != kl_before_if {
+                for pi in pre_if_atoms.len() {
+                    pa := &pre_if_atoms[pi];
+                    if !pv_has_exact(&c.pv_facts, pa.rel, pa.a, pa.b, pa.k) {
+                        pv_add(&mut else_seed, pa.rel, pa.a, pa.b, pa.k);
+                    }
                 }
             }
             for gi in gains.len() {
                 pv_add(&mut else_seed, gains[gi].rel, gains[gi].a, gains[gi].b, gains[gi].k);
             }
-            mut else_lseed := pv_lin_copy_vec(&pre_if_lins);
+            mut else_lseed := if pre_if_lins.len() != 0 { pv_lin_copy_vec(&pre_if_lins) } else { []LinFact() };
             for li in lgains.len() { pv_lin_push(&mut else_lseed, &lgains[li]); }
             c.tail_mode = mode;
             if is(&mut c, "if") {
@@ -114660,7 +114819,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                         pv_add(&mut c.pv_facts, ea.rel, ea.a, ea.b, ea.k);
                     }
                 }
-            } else if (yt == 0) && (nt == 0) && else_has_cap {
+            } else if (yt == 0) && (nt == 0) && else_has_cap && (c.pv_kill_log.len() != kl_before_if) {
                 // Re-add atoms in `else_atoms` implied by `then_atoms`+`then_lins`, and
                 // atoms in `then_atoms` implied by `else_atoms`+`else_lins`.
                 for ei in else_atoms.len() {
@@ -114669,7 +114828,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                     if !pv_term_alive(&mut c, ea.a) || !pv_term_alive(&mut c, ea.b) { continue; }
                     if pv_holds_c(&mut c, &cur_j, ea.rel, ea.a, ea.b, ea.k) { continue; }
                     mut in_then := pv_has_exact(&then_atoms, ea.rel, ea.a, ea.b, ea.k) || pv_holds_c(&mut c, &then_atoms, ea.rel, ea.a, ea.b, ea.k);
-                    if !in_then && (ea.rel <= 1) && (ea.a.len() != 0) && (ea.b.len() != 0) && !pv_digits(ea.a) && !pv_digits(ea.b) {
+                    if !in_then && (then_lins.len() != 0) && (ea.rel <= 1) && (ea.a.len() != 0) && (ea.b.len() != 0) && !pv_digits(ea.a) && !pv_digits(ea.b) {
                         mut lok := true;
                         la := LinExpr { vars: [][]u8[ea.a.clone()], coefs: []i64[1], konst: 0 };
                         lb := LinExpr { vars: [][]u8[ea.b.clone()], coefs: []i64[1], konst: ea.k };
@@ -114686,7 +114845,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                     ta_in_cur := pv_has_exact(&cur_j, ta.rel, ta.a, ta.b, ta.k);
                     if !ta_in_cur && !pv_holds_c(&mut c, &cur_j, ta.rel, ta.a, ta.b, ta.k) {
                         mut in_else := pv_has_exact(&else_atoms, ta.rel, ta.a, ta.b, ta.k) || pv_holds_c(&mut c, &else_atoms, ta.rel, ta.a, ta.b, ta.k);
-                        if !in_else && (ta.rel <= 1) && (ta.a.len() != 0) && (ta.b.len() != 0) && !pv_digits(ta.a) && !pv_digits(ta.b) {
+                        if !in_else && (else_lins.len() != 0) && (ta.rel <= 1) && (ta.a.len() != 0) && (ta.b.len() != 0) && !pv_digits(ta.a) && !pv_digits(ta.b) {
                             mut lok := true;
                             la := LinExpr { vars: [][]u8[ta.a.clone()], coefs: []i64[1], konst: 0 };
                             lb := LinExpr { vars: [][]u8[ta.b.clone()], coefs: []i64[1], konst: ta.k };
@@ -114707,7 +114866,7 @@ fn statement_body_slow(c: &mut C, sk0: u64, snk0: u64) {
                             if pv_has_exact(&cur_j, tb.rel, ta.a, tb.b, tb.k) { continue; }
                             if pv_holds_c(&mut c, &cur_j, tb.rel, ta.a, tb.b, tb.k) { continue; }
                             mut in_else2 := pv_has_exact(&else_atoms, tb.rel, ta.a, tb.b, tb.k) || pv_holds_c(&mut c, &else_atoms, tb.rel, ta.a, tb.b, tb.k);
-                            if !in_else2 && (tb.b.len() != 0) && !pv_digits(ta.a) && !pv_digits(tb.b) {
+                            if !in_else2 && (else_lins.len() != 0) && (tb.b.len() != 0) && !pv_digits(ta.a) && !pv_digits(tb.b) {
                                 mut lok2 := true;
                                 la2 := LinExpr { vars: [][]u8[ta.a.clone()], coefs: []i64[1], konst: 0 };
                                 lb2 := LinExpr { vars: [][]u8[tb.b.clone()], coefs: []i64[1], konst: tb.k };
@@ -116134,6 +116293,7 @@ fn host_fn(c: &mut C, name: &[u8], ret: u64) {
                 no_panic: 0,
                 no_block: 0,
                 deterministic: 0,
+                from_iface: 0,
             }
         );
     return;
@@ -121089,6 +121249,7 @@ fn iface_rec_type(c: &mut C, p: &mut IR) {
         first = c.fields.len();
         for i in pending_fields.len() {
             fitem := &pending_fields[i];
+            if fitem.pred.hi != 0 { c.has_field_pred = 1; }
             c.fields.push(Field {
                 name: fitem.name.clone(),
                 ty: fitem.ty,
@@ -121597,7 +121758,8 @@ fn iface_rec_fn(c: &mut C, p: &mut IR, home: &[u8], module: &[u8], indent: &[u8]
         no_alloc: no_alloc,
         no_panic: no_panic,
         no_block: no_block,
-        deterministic: det
+        deterministic: det,
+        from_iface: 1
     };
     c.funcs.push(f);
     index := c.funcs.len() - 1;
@@ -122416,6 +122578,8 @@ fn iface_walk(c: &mut C, p: &mut IR, home: &[u8], source_index: u64, raw_flag: u
         }
         if tag == IFACE_TAG_MODULE {
             // The header: read once, by `iface_r_head`, before this walk.
+            p.at = p.stop;
+        } else if (p.phase == 1) && (c.iface_vouched != 0) && ((tag == IFACE_TAG_LINK) || (tag == IFACE_TAG_FN) || (tag == IFACE_TAG_INHERENT) || (tag == IFACE_TAG_INHERENT_TYPE) || (tag == IFACE_TAG_IMPL) || (tag == IFACE_TAG_FACTS) || (tag == IFACE_TAG_SIGS)) {
             p.at = p.stop;
         } else if tag == IFACE_TAG_LINK {
             input := iface_rs(&mut p);
@@ -125144,6 +125308,7 @@ pub fn run_compiler() -> u64 {
         forge_index: 0,
         forge_lin_mult: 0,
         pv_lin_cert: validate::lin_cert_empty(),
+        has_field_pred: 0,
         pv_element: 0,
         proj_hold: 0,
         once_env: 0,

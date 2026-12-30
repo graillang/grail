@@ -755,9 +755,12 @@ fn vd_header_span_start(t: &[lexer::Token], src: &[u8], o: u64) -> u64 {
         } else if (d == 0) && (k == 125) {
             // `}` inside a struct pattern (`if Pair { a: mut s } := p {`, `for Pair { a: mut s } in xs {`)
             // or a header expression (`if Some(mut s) := if c { o1 } else { o2 } {`).
+            if (i < o) && !vd_token_continues_header_after_brace(&t, &src, i) {
+                return i;
+            }
             o1 := open_of(&t, i - 1);
             if (o1 == 0) || (o1 >= i - 1) { return i; }
-            if (i < o) && vd_token_continues_header_after_brace(&t, &src, i) {
+            if i < o {
                 i = o1;
                 continue;
             }
@@ -1159,12 +1162,45 @@ fn vd_find_binding(t: &[lexer::Token], src: &[u8], braces: &[u64], at0: u64, nam
         // Braced `match` arm (`Pat => { ... }`): check arm pattern directly against enclosing `match` block.
         braced_arm := (o > 0) && (kind(&t, o - 1) == 257);
         ohs := if braced_arm { o } else { vd_header_span_start(&t, &src, o) };
+        // Fast zero-allocation header scan for simple `[ohs, o)` (no nested `{`, closures, depth-0 `,`, or `defer`).
+        mut top_kind: u64 = 0;
+        mut top_tok: u64 = 0;
+        mut is_defer := false;
+        mut simple_hdr := true;
+        mut shd: i64 = 0;
+        for shk in ohs..o {
+            skk := kind(&t, shk);
+            if (skk == 123) || (skk == 124) || ((skk == 274) && is_closure_open(&t, &src, shk)) {
+                simple_hdr = false;
+                break;
+            }
+            if (skk == 40) || (skk == 91) { shd += 1; continue; }
+            if (skk == 41) || (skk == 93) { if shd > 0 { shd -= 1; } continue; }
+            if shd != 0 { continue; }
+            if skk == 44 { simple_hdr = false; break; }
+            if skk == 1 {
+                if is_word(&t, &src, shk, "fn") && (kind(&t, shk + 1) == 1) { top_kind = 1; top_tok = shk + 1; }
+                else if is_word(&t, &src, shk, "for") { top_kind = 2; top_tok = shk + 1; }
+                else if is_word(&t, &src, shk, "if") { top_kind = 3; top_tok = shk + 1; }
+                else if is_word(&t, &src, shk, "while") { top_kind = 4; top_tok = shk + 1; }
+                else if is_word(&t, &src, shk, "match") { top_kind = 5; top_tok = shk + 1; }
+                else if is_word(&t, &src, shk, "else") {
+                    if (shk + 1 < o) && (kind(&t, shk + 1) == 123) { top_kind = 7; top_tok = shk + 1; }
+                }
+                else if is_word(&t, &src, shk, "defer") || is_word(&t, &src, shk, "errdefer") { is_defer = true; }
+                else if is_word(&t, &src, shk, "struct") || is_word(&t, &src, shk, "enum") || is_word(&t, &src, shk, "interface") || is_word(&t, &src, shk, "impl") {
+                    top_kind = 8;
+                    top_tok = shk + 1;
+                }
+            }
+        }
         // Nesting header stack for `[ohs, o)`: 1=fn, 2=for, 3=if, 4=while, 5=match, 6=closure, 7=else, 8=type_decl.
         // Inner `if`/`else if`/`else`/`match` expressions inside an outer `if`/`while`/`for` header push and pop
         // on their own closed `{ ... }` blocks, leaving the true owner of `o` on top of the stack.
+        if !simple_hdr {
         mut hkind := []u64();
         mut htok := []u64();
-        mut is_defer := false;
+        is_defer = false;
         mut hd: i64 = 0;
         mut hk := ohs;
         while hk < o {
@@ -1246,8 +1282,9 @@ fn vd_find_binding(t: &[lexer::Token], src: &[u8], braces: &[u64], at0: u64, nam
             }
             hk += 1;
         }
-        mut top_kind := if hkind.len() > 0 { hkind[hkind.len() - 1] } else { 0 };
-        mut top_tok := if htok.len() > 0 { htok[htok.len() - 1] } else { 0 };
+        top_kind = if hkind.len() > 0 { hkind[hkind.len() - 1] } else { 0 };
+        top_tok = if htok.len() > 0 { htok[htok.len() - 1] } else { 0 };
+        }
         // If `o` itself is a plain block expression on the RHS of a header (`if Some(s) := { ... }`),
         // it does not belong to the enclosing header's pattern/iterator bindings.
         if (o > 0) && vd_token_starts_expr_before(&t, &src, o - 1)
@@ -3720,9 +3757,14 @@ fn write_hit(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], i: u64
         } else if ((p == 40) || (p == 44)) && ((n == 41) || (n == 44)) && is_mut_ref_name(&t, &src, &braces, i, name) {
             return true;
         }
-        if is_mut_ref_name(&t, &src, &braces, i, name) && (!seq || !is_slice_param(&t, &src, &braces, i, name))
-            && !is_word(&t, &src, i - 1, "in") && !((p == 38) && !is_word(&t, &src, i - 1, "mut")) {
-            if (p == 261) || (p == 61) || (p == 58) || (p == 40) || (p == 44) || (p == 91) || (p == 123) {
+        if (p == 261) || (p == 61) || (p == 58) || (p == 40) || (p == 44) || (p == 123)
+            || ((p == 91) && !((n == 93) && (i >= 2) && (kind(&t, i - 2) == 1)
+                && !is_word(&t, &src, i - 2, "return") && !is_word(&t, &src, i - 2, "break")
+                && !is_word(&t, &src, i - 2, "else") && !is_word(&t, &src, i - 2, "in")
+                && ((i < 3) || ((kind(&t, i - 3) != 93) && (kind(&t, i - 3) != 38)
+                    && (kind(&t, i - 3) != 260) && (kind(&t, i - 3) != 62) && (kind(&t, i - 3) != 63)
+                    && !is_word(&t, &src, i - 3, "mut"))))) {
+            if is_mut_ref_name(&t, &src, &braces, i, name) && (!seq || !is_slice_param(&t, &src, &braces, i, name)) {
                 return true;
             }
         }
@@ -6068,7 +6110,7 @@ fn vd_loop_has_break(t: &[lexer::Token], src: &[u8], open: u64, close: u64) -> b
     return false;
 }
 
-fn gather(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &mut []Fact, loops: &mut []u64, contracts: bool) -> bool {
+fn gather(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &mut []Fact, loops: &mut []u64, want: &[[]u8], contracts: bool) -> bool {
     mut pos := at;
     while true {
         o := enclosing(&t, pos);
@@ -6417,7 +6459,19 @@ fn gather(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &mut [
                             m_idx = []u8();
                             m_hi = len_of(text(&t, &src, lo));
                         }
-                        vd_for_mono_facts(&t, &src, &braces, hs, o, close, at, mono_lo, m_idx, m_hi, inclusive, &mut facts);
+                        mut need_mono := want.len() == 0;
+                        if !need_mono {
+                            for wi in want.len() {
+                                mh_match := same(want[wi], m_hi) || ((m_hi.len() > 5) && (m_hi[0] == 35) && same(want[wi], m_hi[5..]));
+                                if !same(want[wi], m_idx) && !mh_match {
+                                    need_mono = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if need_mono {
+                            vd_for_mono_facts(&t, &src, &braces, hs, o, close, at, mono_lo, m_idx, m_hi, inclusive, &mut facts);
+                        }
                     }
                 }
             }
@@ -6501,9 +6555,6 @@ fn step_offset(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: 
             return false;
         }
     }
-    if is_signed_name(&t, &src, &braces, at, name) {
-        return false;
-    }
     mut steps := 0;
     mut i := lo;
     while i < at {
@@ -6572,7 +6623,10 @@ fn step_offset(t: &[lexer::Token], src: &[u8], braces: &[u64], name: &[u8], lo: 
         }
         i += 1;
     }
-    return steps > 0;
+    if steps == 0 {
+        return false;
+    }
+    return !is_signed_name(&t, &src, &braces, at, name);
 }
 fn side_killed_idx(t: &[lexer::Token], src: &[u8], braces: &[u64], wx: &WriteIndex, at: u64, f: &Fact, side: u64, facts: &[Fact], loops: &[u64]) -> bool {
     mut name := f.x.clone();
@@ -6625,7 +6679,7 @@ fn settle(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, facts: &[Fact
         if !kx && !ky {
             mut nc := facts[f].c;
             sp_d := (facts[f].x.len() != 0) && ((facts[f].x[0] == 37) || (facts[f].x[0] == 33) || (facts[f].x[0] == 94) || (facts[f].x[0] == 63));
-            if !sp_d && (facts[f].whole_hi == 0) && (facts[f].x.len() != 0) && (facts[f].x[0] != 35) && !is_signed_name(&t, &src, &braces, at, facts[f].x) {
+            if !sp_d && (facts[f].whole_hi == 0) && (facts[f].x.len() != 0) && (facts[f].x[0] != 35) {
                 bo_d := enclosing(&t, at);
                 if bo_d != 0 {
                     mut st_d := bo_d + 1;
@@ -6900,7 +6954,7 @@ fn facts_at(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, extra: &[Fa
     }
     mut loops := []u64();
     conjuncts(&t, &src, &braces, at, &mut raw);
-    gather(&t, &src, &braces, at, &mut raw, &mut loops, contracts);
+    gather(&t, &src, &braces, at, &mut raw, &mut loops, want, contracts);
     mut out := []Fact();
     settle(&t, &src, &braces, at, &raw, &loops, &mut out);
     // Module constants the facts or the goal name (`const N: u64 = 8;`, `static N: u64 = 8;`).
@@ -6926,22 +6980,27 @@ fn facts_at(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, extra: &[Fa
             if contracts {
                 field_facts(&t, &src, &braces, at, n, &mut out);
             }
-            if !is_signed_name(&t, &src, &braces, at, n) {
+            mut ib: u64 = 0;
+            mut isig := false;
+            if term_int_info(&t, &src, &braces, at, n, &mut ib, &mut isig) {
+                if !isig {
+                    out.push(Fact { x: []u8(), y: n.clone(), c: 0, from: 0, whole_lo: 0, whole_hi: 0 });
+                    if ib == 8 { out.push(Fact { x: n.clone(), y: []u8(), c: 255, from: 0, whole_lo: 0, whole_hi: 0 }); }
+                    else if ib == 16 { out.push(Fact { x: n.clone(), y: []u8(), c: 65535, from: 0, whole_lo: 0, whole_hi: 0 }); }
+                    else if ib == 32 { out.push(Fact { x: n.clone(), y: []u8(), c: 4294967295, from: 0, whole_lo: 0, whole_hi: 0 }); }
+                } else {
+                    mut smin: i64 = 0;
+                    mut smax: i64 = 0;
+                    if vd_type_bounds(ib, true, &mut smin, &mut smax) {
+                        out.push(Fact { x: n.clone(), y: []u8(), c: smax, from: 0, whole_lo: 0, whole_hi: 0 });
+                        out.push(Fact { x: []u8(), y: n.clone(), c: 0 - smin, from: 0, whole_lo: 0, whole_hi: 0 });
+                    }
+                }
+            } else if !is_signed_name(&t, &src, &braces, at, n) {
                 out.push(Fact { x: []u8(), y: n.clone(), c: 0, from: 0, whole_lo: 0, whole_hi: 0 });
                 nub := narrow_upper(&t, &src, &braces, at, n);
                 if nub >= 0 {
                     out.push(Fact { x: n.clone(), y: []u8(), c: nub, from: 0, whole_lo: 0, whole_hi: 0 });
-                }
-            } else {
-                mut sb: u64 = 0;
-                mut ssig := false;
-                if term_int_info(&t, &src, &braces, at, n, &mut sb, &mut ssig) && ssig {
-                    mut smin: i64 = 0;
-                    mut smax: i64 = 0;
-                    if vd_type_bounds(sb, true, &mut smin, &mut smax) {
-                        out.push(Fact { x: n.clone(), y: []u8(), c: smax, from: 0, whole_lo: 0, whole_hi: 0 });
-                        out.push(Fact { x: []u8(), y: n.clone(), c: 0 - smin, from: 0, whole_lo: 0, whole_hi: 0 });
-                    }
                 }
             }
         }
@@ -9391,11 +9450,31 @@ pub fn index_ok(t: &[lexer::Token], src: &[u8], braces: &[u64], at: u64, lo: u64
         }
         return vlin_index_ok(&t, &src, &braces, &facts, val_at, len_of(base), lo, hi, contracts, cert);
     }
+    len_b := len_of(base);
     mut want := [][]u8();
     want.push(name.clone());
-    want.push(base.clone());
-    facts := facts_at(&t, &src, &braces, val_at, &side, &want, contracts);
+    want.push(len_b.clone());
     goal := add(-1, 0 - off);
+    if !(cert.valid && cert.strict) && (goal > 0 - LIMIT) {
+        mut raw_f := []Fact();
+        for si in side.len() {
+            raw_f.push(Fact { x: side[si].x.clone(), y: side[si].y.clone(), c: side[si].c, from: val_at, whole_lo: 0, whole_hi: 0 });
+        }
+        mut loops_f := []u64();
+        conjuncts(&t, &src, &braces, val_at, &mut raw_f);
+        gather(&t, &src, &braces, val_at, &mut raw_f, &mut loops_f, &want, contracts);
+        mut out_f := []Fact();
+        settle(&t, &src, &braces, val_at, &raw_f, &loops_f, &mut out_f);
+        for fi in out_f.len() {
+            if (out_f[fi].c <= goal) && same(out_f[fi].x, name) && same(out_f[fi].y, len_b) {
+                return true;
+            }
+        }
+        if bound(&out_f, name, len_b) <= goal {
+            return true;
+        }
+    }
+    facts := facts_at(&t, &src, &braces, val_at, &side, &want, contracts);
     if !(cert.valid && cert.strict) && (goal > 0 - LIMIT) && (bound(&facts, name, len_of(base)) <= goal) {
         return true;
     }
