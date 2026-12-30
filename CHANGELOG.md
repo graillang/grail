@@ -1,5 +1,9 @@
 ## Unreleased
 
+- **Wave 5a & 5b (in-repo app contract adoption & Wave 1–4 regression protection):**
+  - Adopted verified `$no_alloc $no_panic` (and `$no_alloc`) contracts on 32 hot-path helpers across 8 in-repo CLI apps (`apps/gwc`, `apps/gfd`, `apps/gloc`, `apps/gast`, `apps/ggrep`, `apps/gdiff`, `apps/gjson`, `apps/gfzf`), replacing wrapping index arithmetic in `apps/gfd` with provable checked arithmetic.
+  - Harvested transitive dotted-path struct field refinements in the arithmetic overflow prover (`compiler/native.grl`) and stopped treating a top-level `root.f = rhs` LHS as already written while checking its own `rhs` (`compiler/validate.grl`), so local-snapshot rewrites like `head := self.head; self.head = (head + 1) % 64;` prove overflow-free in `$no_panic` methods.
+  - Added compact regression coverage for Wave 1–4 contracts and soundness boundaries in `tests/design-completion/phase7-prover-probes.json` (`p7_29_ring_field_len_and_compound_assign`) and `tests/native-cases.json` (`w4d-*`, `w4a-*`, `w4b-*`, `w4c-*`, `w2-*`).
 - **Wave 4d (linear values in `Map` and `Channel`):**
   - Added conditional `$linear` value support to `hashmap::Map<K, $linear V>` (`[K: V]`) and `chan::Channel<$linear T>`, so resources such as `socket::Stream` and custom `$linear` structs can be stored in maps and sent across bounded MPMC channels without sacrificing linear drop enforcement (`E6202`).
   - `Map<K, $linear V>` (`lib/hashmap.grl`): `insert` and `remove` return linear `V?`, `for k, v in m` drains linear maps safely via `MapDrain` (forbidding `break` / early exit that would drop remaining entries), added `into_values(self) -> []V` and `into_vecs(self) -> ([]K, []V)`, tracked known-empty `[:]` drops like `[]Linear()`, and rejected non-empty linear map literals (where duplicate keys would drop entries).

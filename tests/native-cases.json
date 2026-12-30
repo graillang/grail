@@ -37434,5 +37434,102 @@
       "E0006",
       "copy it (`xs.clone()`)"
     ]
+  },
+  {
+    "name": "w4d-linear-map-roundtrip",
+    "note": "Wave 4d: Map<K, $linear V> insert/overwrite/remove/for-drain/into_values/empty-drop",
+    "source": "$linear struct Handle { id: u64 }\nimpl Handle { fn close(self) -> u64 { Handle { id } := self; id } }\nfn main() {\n    empty: [u64: Handle] = [:];\n    assert(empty.len() == 0);\n    mut m: [u64: Handle] = [:];\n    if Some(old) := m.insert(1, Handle { id: 10 }) { _ := old.close(); }\n    if Some(old) := m.insert(2, Handle { id: 20 }) { _ := old.close(); }\n    mut sum := 0;\n    if Some(old) := m.insert(1, Handle { id: 100 }) { sum += old.close(); }\n    if Some(r) := m.get(&1) { sum += r.id; }\n    if Some(r) := m.get_mut(&2) { r.id += 5; }\n    _ := m.entry(3).or_insert_with(|| Handle { id: 30 });\n    if Some(h) := m.remove(&2) { sum += h.close(); }\n    for k, h in m { sum += k + h.close(); }\n    mut m2: [u64: Handle] = [:];\n    if Some(old) := m2.insert(7, Handle { id: 70 }) { _ := old.close(); }\n    for h in m2.into_values() { sum += h.close(); }\n    println(f\"{sum}\");\n}\n",
+    "stdout": "339\n"
+  },
+  {
+    "name": "w4d-linear-map-drop-nonempty-rejected",
+    "note": "Wave 4d soundness: dropping a non-empty linear Map is refused with E6202",
+    "source": "$linear struct Handle { id: u64 }\nimpl Handle { fn close(self) { Handle { id } := self; _ := id; } }\nfn main() {\n    mut m: [u64: Handle] = [:];\n    if Some(o) := m.insert(1, Handle { id: 1 }) { o.close(); }\n}\n",
+    "reject": true,
+    "diagnostic": "E6202"
+  },
+  {
+    "name": "w4d-linear-map-for-break-rejected",
+    "note": "Wave 4d soundness: breaking out of `for k, v in m` on a linear Map is refused with E6202",
+    "source": "$linear struct Handle { id: u64 }\nimpl Handle { fn close(self) { Handle { id } := self; _ := id; } }\nfn main() {\n    mut m: [u64: Handle] = [:];\n    if Some(o) := m.insert(1, Handle { id: 1 }) { o.close(); }\n    for _k, h in m { h.close(); break; }\n}\n",
+    "reject": true,
+    "diagnostic": "E6202"
+  },
+  {
+    "name": "w4d-linear-chan-roundtrip",
+    "note": "Wave 4d: Channel<$linear T> try_send/send_checked/recv/select2/close_drain across task_scope",
+    "modules": [
+      "lib/chan.grl",
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "source": "use chan;\n$linear struct Handle { id: u64 }\nimpl Handle { fn close(self) -> u64 { Handle { id } := self; id } }\nfn main() {\n    c := chan::bounded<Handle>(2);\n    mut sum := 0;\n    task_scope(|s| {\n        h := s.spawn(|| {\n            for i in 1u64..=4u64 {\n                match c.send_checked(Handle { id: i * 10 }) {\n                    Ok(_) => {},\n                    Err(r) => { match r { .Full(x) | .Closed(x) | .TimedOut(x) | .Cancelled(x) => { _ := x.close(); } } }\n                }\n            }\n            c.close();\n        });\n        while Some(x) := c.recv().expect(\"recv\") { sum += x.close(); }\n        h.join();\n    });\n    for rem in c.close_drain() { sum += rem.close(); }\n    println(f\"{sum}\");\n}\n",
+    "stdout": "100\n"
+  },
+  {
+    "name": "w4d-linear-chan-drop-rejected",
+    "note": "Wave 4d soundness: dropping Channel<Linear> without close_drain() is refused with E6202",
+    "modules": [
+      "lib/chan.grl",
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "source": "use chan;\n$linear struct Handle { id: u64 }\nfn main() { c := chan::bounded<Handle>(4); _ := c.is_closed(); }\n",
+    "reject": true,
+    "diagnostic": "E6202"
+  },
+  {
+    "name": "w4d-linear-chan-send-rejected",
+    "note": "Wave 4d soundness: dropping Channel::send() rejects linear T with E6201",
+    "modules": [
+      "lib/chan.grl",
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "source": "use chan;\n$linear struct Handle { id: u64 }\nimpl Handle { fn close(self) { Handle { id } := self; _ := id; } }\nfn main() {\n    c := chan::bounded<Handle>(2);\n    _ := c.send(Handle { id: 1 }).expect(\"send\");\n    for h in c.close_drain() { h.close(); }\n}\n",
+    "reject": true,
+    "diagnostic": "E6201"
+  },
+  {
+    "name": "w4a-errdefer-linear-auto-disarm",
+    "note": "Wave 4a: flat errdefer guarding a single linear local auto-disarms on definitive consumption",
+    "source": "$derive(Error)\nenum E { Write, Close }\n$linear struct Handle { id: u64 }\nimpl Handle {\n    fn write(&mut self, fail: bool) -> E!() { if fail { return E::Write; } () }\n    fn close(self, fail: bool) -> E!() {\n        Handle { id } := self;\n        println(f\"close {id}\");\n        if fail { return E::Close; }\n        ()\n    }\n}\nfn run(id: u64, fail_w: bool, fail_c: bool) -> E!() {\n    mut h := Handle { id };\n    errdefer h.close(false).ignore();\n    h.write(fail_w)?;\n    h.close(fail_c)\n}\nfn main() {\n    run(1, false, false).expect(\"ok\");\n    assert(match run(2, true, false) { Err(E::Write) => true, Err(_) => false, Ok(_) => false });\n    assert(match run(3, false, true) { Err(E::Close) => true, Err(_) => false, Ok(_) => false });\n}\n",
+    "stdout": "close 1\nclose 2\nclose 3\n"
+  },
+  {
+    "name": "w4b-callable-default-drop-and-optout",
+    "note": "Wave 4b: Fn/FnMut/Box<Fn> default drop(...) from prefix effects and support drop($none) opt-out",
+    "modules": [
+      "lib/sync.grl",
+      "lib/time.grl"
+    ],
+    "source": "use sync;\nuse time;\nstruct Spec { body: Box<$no_block $no_suspend Fn<Share>(u64) -> u64> }\nstruct Slow { n: u64 }\nimpl Drop for Slow { fn drop(&mut self) { time::sleep_ms(0); } }\n$no_alloc fn run_na(f: $no_alloc Fn() -> u64) -> u64 { f() }\n$no_block fn hot(f: &$no_block Fn<drop($none)>() -> u64) -> u64 { f() }\nfn outer(f: $no_block Fn<drop($none)>() -> u64) -> u64 { hot(&f) }\nfn main() {\n    m := Mutex::new(Spec { body: Box::new(|x: u64| -> u64 { x + 5 }) });\n    a := m.lock(|s| (s.body)(1));\n    b := run_na(|| 40);\n    s := Slow { n: 9 };\n    c := outer([move s] || s.n);\n    println(f\"{a} {b} {c}\");\n}\n",
+    "stdout": "6 40 9\n"
+  },
+  {
+    "name": "w4b-callable-default-drop-rejects-blocking",
+    "note": "Wave 4b soundness: Box<$no_block Fn<Owned>> defaults drop($no_block) and rejects blocking Drop captures",
+    "modules": [
+      "lib/time.grl"
+    ],
+    "source": "use time;\nstruct Slow { n: u64 }\nimpl Drop for Slow { fn drop(&mut self) { time::sleep_ms(1); } }\nfn main() {\n    s := Slow { n: 3 };\n    b: Box<$no_block Fn<Owned>() -> u64> = Box::new([move s] || s.n);\n    println(f\"{b()}\");\n}\n",
+    "reject": true,
+    "diagnostic": "E6220"
+  },
+  {
+    "name": "w4c-bare-primitive-error-rejected",
+    "note": "Wave 4c: concrete primitive error types in E!T require explicit Err(...)",
+    "source": "fn a() -> string!u64 { return \"done\"; }\nfn main() { a().ignore(); }\n",
+    "reject": true,
+    "diagnostic": "write `Err(...)` explicitly"
+  },
+  {
+    "name": "w2-borrow-and-for-uniformity",
+    "note": "Waves 1-2: (&static str)? match, &a mut []u8 loop push, for over some/generic Iter/&mut [u8]/$copy, (some Show)?, TY_CONST_EXPR",
+    "modules": [
+      "lib/iter.grl"
+    ],
+    "source": "use iter;\ninterface Show { fn show(&self) -> u64; }\nstruct W<a> { out: &a mut []u8 }\nimpl<a> W<a> { fn emit(&mut self, n: u64) { for _ in 0..n { self.out.push(b'a'); } } }\nstruct Num { v: u64 }\nimpl Show for Num { fn show(&self) -> u64 { self.v } }\n$copy struct Pt { x: u64, y: u64 }\nfn tag(ok: bool) -> (&static str)? { if ok { Some(\"hi\") } else { None } }\nfn maybe_show(ok: bool) -> (some Show)? { if ok { Some(Num { v: 7 }) } else { None } }\nfn evens(n: u64) -> some iter::Iterator<Item = u64> { (0..n).filter(|x| x % 2 == 0) }\nfn sum_it<I: iter::Iterator<Item = u64>>(it: I) -> u64 { mut s := 0; for x in it { s += x; } s }\nfn concat<@A: u64, @B: u64>(a: [A]u64, b: [B]u64) -> [B + A]u64 {\n    mut out: [A + B]u64 = [0; A + B];\n    for i in 0..A { out[i] = a[i]; }\n    for j in 0..B { out[A + j] = b[j]; }\n    out\n}\nfn main() {\n    mut buf := []u8();\n    mut w := W { out: &mut buf };\n    w.emit(3);\n    for b in &mut buf[..] { b.* = b.* + 1; }\n    pts := []Pt[Pt { x: 1, y: 2 }, Pt { x: 3, y: 4 }];\n    mut ps := 0;\n    for p in pts { ps += p.x + p.y; }\n    assert(pts.len() == 2);\n    t := match tag(true) { Some(s) => s, None => \"\" };\n    sh := match maybe_show(true) { Some(x) => x.show(), None => 0 };\n    ev := sum_it(evens(6));\n    a1: [2]u64 = [1, 2]; b1: [1]u64 = [3]; arr := concat(a1, b1);\n    println(f\"{t} {buf.len()} {buf[0]} {ps} {sh} {ev} {arr[2]}\");\n}\n",
+    "stdout": "hi 3 98 10 7 6 3\n"
   }
 ]
