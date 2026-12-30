@@ -165,7 +165,8 @@ counter is visible in source.
    `overflow`, `divide`, `conversion`, `refinement`, `check`, `other`, `assertion`); add
    `--release` for per-function totals.
 2. Decide whether the missing fact is a **struct invariant** (state once on the struct), a
-   **caller precondition** (add `requires`), a **value clamp/mask** (`.min(...)`, `.clamp(...)`,
+   **loop invariant** (`while`/`for`/`loop ... invariant <pred> { ... }`), a **caller
+   precondition** (add `requires`), a **value clamp/mask** (`.min(...)`, `.clamp(...)`,
    `& mask`), or an **intentional wrapping counter** (`.wrap_add(...)`).
 3. Keep preconditions minimal — one line per real invariant, never redundant guards inside inner
    loops.

@@ -17832,11 +17832,10 @@
   },
   {
     "name": "refinement-field-loan-method-autoref",
-    "source": "struct R { n: u64 requires n > 5, items: []u64 requires items.len() < 10 }\nfn main() {\n    mut r := R { n: 9, items: []u64() };\n    r.items.push(1);\n    println(f\"{r.items.len()}\");\n}\n",
-    "reject": true,
-    "diagnostic": [
-      "cannot borrow the refined field `R.items` mutably"
-    ],
+    "source": "struct R { n: u64 requires n > 5, items: []u64 requires items.len() < 2 }\nfn main() {\n    mut r := R { n: 9, items: []u64() };\n    r.items.push(1);\n    println(f\"{r.items.len()}\");\n    r.items.push(2);\n}\n",
+    "stdout": "1\n",
+    "signal": "SIGABRT",
+    "stderr": "error: refinement violated: items.len() < 2\n",
     "targets": [
       "x86_64",
       "aarch64",
@@ -17845,32 +17844,29 @@
     "backends": [
       "native"
     ],
-    "note": "a mutating method on the field borrows it mutably: `push` could pass the length bound"
+    "note": "built-in vector mutators on a refined field auto-recheck the field predicate after mutating, trapping if violated"
   },
   {
     "name": "refinement-field-loan-vector-swap",
-    "source": "struct R { n: u64 requires n > 5, items: []u64 requires items.len() < 10 }\nfn main() {\n    mut r := R { n: 9, items: []u64[1, 2] };\n    r.items.swap(0, 1);\n    println(f\"{r.items[0]}\");\n}\n",
-    "reject": true,
-    "diagnostic": [
-      "cannot borrow the refined field `R.items` mutably"
-    ],
+    "source": "struct R { n: u64 requires n > 5, items: []u64 requires items.len() < 10 }\n$no_panic $no_alloc fn flip(r: &mut R) {\n    if r.items.len() >= 2 {\n        r.items.swap(0, 1);\n    }\n}\nfn main() {\n    mut r := R { n: 9, items: []u64[1, 2] };\n    flip(&mut r);\n    println(f\"{r.items[0]}\");\n}\n",
+    "stdout": "2\n",
     "targets": [
       "x86_64",
       "aarch64",
       "riscv64"
     ],
     "backends": [
-      "native"
+      "native",
+      "llvm"
     ],
-    "note": "every mutating vector method on a refined field is refused, not only the ones that change its length"
+    "note": "length-preserving vector methods (`swap`, `reverse`) on a length-only refined field run directly without re-checking the predicate"
   },
   {
     "name": "refinement-field-loan-through-reference",
-    "source": "struct R { n: u64 requires n > 5, items: []u64 requires items.len() < 10 }\nfn grow(r: &mut R) {\n    r.items.push(1);\n}\nfn main() {\n    mut r := R { n: 9, items: []u64() };\n    grow(&mut r);\n    println(f\"{r.n}\");\n}\n",
-    "reject": true,
-    "diagnostic": [
-      "cannot borrow the refined field `R.items` mutably"
-    ],
+    "source": "struct R { n: u64 requires n > 5, items: []u64 requires items.len() < 2 }\nfn grow(r: &mut R, x: u64) {\n    r.items.push(x);\n}\nfn main() {\n    mut r := R { n: 9, items: []u64() };\n    grow(&mut r, 1);\n    println(f\"{r.items.len()}\");\n    grow(&mut r, 2);\n}\n",
+    "stdout": "1\n",
+    "signal": "SIGABRT",
+    "stderr": "error: refinement violated: items.len() < 2\n",
     "targets": [
       "x86_64",
       "aarch64",
@@ -17879,15 +17875,14 @@
     "backends": [
       "native"
     ],
-    "note": "`&mut r` is allowed, and a mutating method on its refined field is refused inside the callee"
+    "note": "mutating a refined vector field through `&mut R` auto-rechecks the field predicate inside the callee"
   },
   {
     "name": "refinement-field-loan-vector-element",
-    "source": "struct R { n: u64 requires n > 5, items: []u64 requires items.len() < 10 }\nfn main() {\n    mut v := []R();\n    v.push(R { n: 9, items: []u64() });\n    v[0].items.push(1);\n    println(f\"{v[0].n}\");\n}\n",
-    "reject": true,
-    "diagnostic": [
-      "cannot borrow the refined field `R.items` mutably"
-    ],
+    "source": "struct R { n: u64 requires n > 5, items: []u64 requires items.len() < 2 }\nfn main() {\n    mut v := []R();\n    v.push(R { n: 9, items: []u64() });\n    v[0].items.push(1);\n    println(f\"{v[0].items.len()}\");\n    v[0].items.push(2);\n}\n",
+    "stdout": "1\n",
+    "signal": "SIGABRT",
+    "stderr": "error: refinement violated: items.len() < 2\n",
     "targets": [
       "x86_64",
       "aarch64",
@@ -17896,7 +17891,7 @@
     "backends": [
       "native"
     ],
-    "note": "a record reached through a vector element is the same record"
+    "note": "mutating a refined vector field on a vector element auto-rechecks the predicate on that element"
   },
   {
     "name": "refinement-field-loan-match-pattern",
@@ -37615,5 +37610,82 @@
     "note": "while guards with non-atom trailing conjuncts (A1-A5), unsigned -= upper-bound preservation, and binary search variants (C1-C5) all prove panic-free under $no_panic",
     "source": "$no_panic fn shift_a1(v: &mut []u64, k: u64) {\n    if k >= v.len() { return; }\n    mut j := k;\n    while j > 0 {\n        if v[j - 1] <= 0 { break; }\n        v[j] = v[j - 1];\n        j -= 1;\n    }\n}\n$no_panic fn shift_a2(v: &mut []u64, k: u64) {\n    mut j := k;\n    while j > 0 && j < v.len() && v[j - 1] > 0 {\n        v[j] = v[j - 1];\n        j -= 1;\n    }\n}\n$no_panic fn bsearch_c2(v: &[u64], key: u64) -> bool {\n    mut lo := 0;\n    mut hi := v.len();\n    while lo < hi {\n        mid := (lo + hi) / 2;\n        if v[mid] == key { return true; }\n        if v[mid] < key { lo = mid + 1; } else { hi = mid; }\n    }\n    false\n}\n$no_panic fn bsearch_c3(v: &[u64], key: u64) -> bool {\n    mut lo := 0;\n    mut hi := v.len();\n    while lo < hi {\n        mid := lo + ((hi - lo) >> 1);\n        if v[mid] == key { return true; }\n        if v[mid] < key { lo = mid + 1; } else { hi = mid; }\n    }\n    false\n}\n$no_panic fn bsearch_c4(v: &[u64], key: u64) -> bool {\n    mut lo := 0;\n    mut hi := v.len();\n    while lo < hi {\n        half := (hi - lo) / 2;\n        mid := lo + half;\n        if v[mid] == key { return true; }\n        if v[mid] < key { lo = mid + 1; } else { hi = mid; }\n    }\n    false\n}\n$no_panic fn bsearch_c5(v: &[u64], key: u64) -> bool {\n    if v.len() == 0 { return false; }\n    mut lo := 0;\n    mut hi := v.len() - 1;\n    while lo <= hi {\n        mid := lo + (hi - lo) / 2;\n        if v[mid] == key { return true; }\n        if v[mid] < key { lo = mid + 1; }\n        else {\n            if mid == 0 { return false; }\n            hi = mid - 1;\n        }\n    }\n    false\n}\nfn main() {\n    mut a := []u64[1, 2, 3, 0];\n    shift_a1(&mut a, 3);\n    mut b := []u64[5, 6, 7, 0];\n    shift_a2(&mut b, 3);\n    s := []u64[10, 20, 30, 40, 50];\n    println(f\"{a[3]} {b[3]} {bsearch_c2(&s, 20)} {bsearch_c3(&s, 40)} {bsearch_c4(&s, 50)} {bsearch_c5(&s, 10)} {bsearch_c5(&s, 5)}\");\n}\n",
     "stdout": "3 7 true true true true false\n"
+  },
+  {
+    "name": "a5-slice-contracts-and-refined-push",
+    "source": "struct Bag {\n    items: []u64 requires items.len() <= 2,\n}\n\n$no_panic $no_alloc fn rev_and_swap(a: &mut [u8], b: &mut [u64]) {\n    a.reverse();\n    b.reverse();\n    if b.len() >= 2 {\n        b.swap(0, 1);\n    }\n}\n\n$no_panic $no_alloc fn sort_bytes(u: &mut [u8], s: &mut [i8]) {\n    u.sort();\n    s.sort();\n}\n\n$strict fn try_add(b: &mut Bag, x: u64) {\n    if b.items.len() < 2 {\n        b.items.push(x);\n    }\n}\n\n$no_panic $no_alloc $strict fn permute_bag(b: &mut Bag) {\n    b.items.reverse();\n    if b.items.len() >= 2 {\n        b.items.swap(0, 1);\n    }\n}\n\n$strict fn reset_bag(b: &mut Bag) {\n    b.items.clear();\n}\n\nfn main() {\n    mut u := []u8[255u8, 3u8, 0u8, 42u8, 1u8, 128u8];\n    mut s := []i8[127i8, -128i8, 0i8, -1i8, 5i8, -42i8];\n    sort_bytes(&mut u[..], &mut s[..]);\n    mut a := []u8[1u8, 2u8, 3u8];\n    mut b := []u64[10, 20, 30];\n    rev_and_swap(&mut a[..], &mut b[..]);\n    mut bag := Bag { items: []u64() };\n    try_add(&mut bag, 10);\n    try_add(&mut bag, 20);\n    try_add(&mut bag, 30);\n    permute_bag(&mut bag);\n    l1 := bag.items.len();\n    x0 := bag.items[0];\n    x1 := bag.items[1];\n    reset_bag(&mut bag);\n    println(f\"{u[0]},{u[5]}|{s[0]},{s[5]}|{a[0]}:{b[0]},{b[1]}|{l1}:{x0},{x1}:{bag.items.len()}\");\n}\n",
+    "stdout": "0,255|-128,127|3:20,30|2:10,20:0\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native",
+      "llvm"
+    ],
+    "note": "Wave A5: $no_panic $no_alloc reverse, proved swap, [u8]/[i8]::sort, and $strict refined-field mutators"
+  },
+  {
+    "name": "a5-textbook-16",
+    "source": "$no_panic fn sum_checked(v: &[u64]) -> u64 {\n    mut s: u64 = 0;\n    for x in v {\n        s = s.wrap_add(x);\n    }\n    return s;\n}\n\n$no_panic fn max_elem(v: &[u64]) -> u64\n    requires v.len() > 0\n{\n    mut m := v[0];\n    for i in 1..v.len() {\n        if v[i] > m { m = v[i]; }\n    }\n    return m;\n}\n\n$no_panic fn binary_search(v: &[u64], target: u64) -> u64? {\n    mut lo: u64 = 0;\n    mut hi := v.len();\n    while lo < hi {\n        mid := lo + (hi - lo) / 2;\n        if v[mid] == target { return Some(mid); }\n        if v[mid] < target { lo = mid + 1; } else { hi = mid; }\n    }\n    return None;\n}\n\n$no_panic fn ring_push(buf: &mut [u64], head: &mut u64, val: u64)\n    requires buf.len() > 0\n{\n    buf[head.* % buf.len()] = val;\n    head.* = head.*.wrap_add(1);\n}\n\n$no_panic fn matmul_flat(a: &[u64], b: &[u64], c: &mut [u64], n: u64)\n    requires n <= 1024 && a.len() >= n * n && b.len() >= n * n && c.len() >= n * n\n{\n    for i in 0..n {\n        for j in 0..n {\n            mut acc: u64 = 0;\n            for k in 0..n {\n                acc = acc.wrap_add(a[i * n + k].wrap_mul(b[k * n + j]));\n            }\n            c[i * n + j] = acc;\n        }\n    }\n}\n\n$no_panic fn image_index(pix: &[u8], w: u64, h: u64, x: u64, y: u64) -> u8\n    requires w <= 65536 && h <= 65536 && pix.len() >= w * h && x < w && y < h\n{\n    return pix[y * w + x];\n}\n\n$no_panic fn gcd(mut a: u64, mut b: u64) -> u64 {\n    while b != 0 {\n        t := a % b;\n        a = b;\n        b = t;\n    }\n    return a;\n}\n\n$no_panic fn parse_u64_basic(s: &[u8]) -> u64? {\n    if s.len() == 0 { return None; }\n    mut acc: u64 = 0;\n    for b in s {\n        if b < b'0' || b > b'9' { return None; }\n        acc = acc.checked_mul(10)?.checked_add((b - b'0').u64())?;\n    }\n    return Some(acc);\n}\n\n$no_panic fn insertion_sort(v: &mut [u64]) {\n    for i in 1..v.len() {\n        mut j := i;\n        while j > 0 && v[j - 1] > v[j] {\n            v.swap(j - 1, j);\n            j -= 1;\n        }\n    }\n}\n\n$no_panic fn reverse_slice(v: &mut [u64]) {\n    mut i: u64 = 0;\n    mut j := v.len();\n    while i < j {\n        j -= 1;\n        v.swap(i, j);\n        i += 1;\n    }\n}\n\n$no_panic fn bubble_sort(v: &mut [u64]) {\n    n := v.len();\n    for i in 0..n {\n        for j in 1..(n - i) {\n            if v[j - 1] > v[j] {\n                v.swap(j - 1, j);\n            }\n        }\n    }\n}\n\n$no_panic fn heap_sift_down(v: &mut [u64], start: u64, n: u64)\n    requires n <= v.len() && start < n\n{\n    mut i := start;\n    while i < n / 2 {\n        l := 2 * i + 1;\n        r := l + 1;\n        mut m := l;\n        if r < n && v[r] > v[l] {\n            m = r;\n        }\n        if v[i] >= v[m] { break; }\n        v.swap(i, m);\n        i = m;\n    }\n}\n\n$no_panic fn partition(v: &mut [u64], pivot: u64) -> u64 {\n    mut store: u64 = 0;\n    for i in 0..v.len() {\n        if v[i] < pivot {\n            v.swap(i, store);\n            store += 1;\n        }\n    }\n    return store;\n}\n\n$no_panic fn dedup(v: &mut [u64]) -> u64 {\n    if v.len() == 0 { return 0; }\n    mut w: u64 = 1;\n    for r in 1..v.len() {\n        if v[r] != v[w - 1] {\n            v[w] = v[r];\n            w += 1;\n        }\n    }\n    return w;\n}\n\n$no_panic fn utf8_len(b: &[u8]) -> u64 {\n    mut n: u64 = 0;\n    for x in b {\n        if (x & 0xC0) != 0x80 {\n            n += 1;\n        }\n    }\n    return n;\n}\n\n$no_panic fn merge(a: &[u64], b: &[u64], out: &mut [u64])\n    requires a.len() <= 1000000 && b.len() <= 1000000 && out.len() >= a.len() + b.len()\n{\n    mut i: u64 = 0;\n    mut j: u64 = 0;\n    while i < a.len() || j < b.len() {\n        if j >= b.len() || (i < a.len() && a[i] <= b[j]) {\n            out[i + j] = a[i];\n            i += 1;\n        } else {\n            out[i + j] = b[j];\n            j += 1;\n        }\n    }\n}\n\nfn main() {\n    mut v1 := []u64[5, 2, 9, 1, 7];\n    s1 := sum_checked(&v1[..]);\n    mx := max_elem(&v1[..]);\n    insertion_sort(&mut v1[..]);\n    bs := binary_search(&v1[..], 7).expect(\"bs\");\n    reverse_slice(&mut v1[..]);\n    bubble_sort(&mut v1[..]);\n    mut ring := []u64[0, 0, 0];\n    mut head: u64 = 4;\n    ring_push(&mut ring[..], &mut head, 99);\n    ma := []u64[1, 2, 3, 4];\n    mb := []u64[5, 6, 7, 8];\n    mut mc := []u64[0, 0, 0, 0];\n    matmul_flat(&ma[..], &mb[..], &mut mc[..], 2);\n    pix := []u8[10u8, 20u8, 30u8, 40u8];\n    px := image_index(&pix[..], 2, 2, 1, 1);\n    g := gcd(48, 18);\n    p := parse_u64_basic(\"4201\".bytes()).expect(\"p\");\n    mut hp := []u64[1, 9, 5, 3, 8];\n    heap_sift_down(&mut hp[..], 0, 5);\n    mut pt := []u64[8, 2, 6, 1, 9, 3];\n    pk := partition(&mut pt[..], 5);\n    mut dd := []u64[1, 1, 2, 3, 3, 3, 4];\n    dn := dedup(&mut dd[..]);\n    ul := utf8_len(\"a\u00e9\u20ac\".bytes());\n    ma2 := []u64[1, 4, 7];\n    mb2 := []u64[2, 3, 8];\n    mut mout := []u64[0, 0, 0, 0, 0, 0];\n    merge(&ma2[..], &mb2[..], &mut mout[..]);\n    println(f\"{s1},{mx},{bs},{v1[0]}:{v1[4]},{ring[1]},{mc[3]},{px},{g},{p},{hp[0]},{pk},{dn},{ul},{mout[0]}:{mout[5]}\");\n}\n",
+    "stdout": "24,9,3,1:9,99,50,40,6,4201,9,3,4,3,1:8\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native",
+      "llvm"
+    ],
+    "note": "Wave A5: all 16 textbook $no_panic functions compile cleanly and produce exact runtime outputs"
+  },
+  {
+    "name": "a5-loop-invariants",
+    "source": "$no_panic $strict fn count_pos(v: &[u64]) -> u64\n    ensures result <= v.len()\n{\n    mut i: u64 = 0;\n    mut acc: u64 = 0;\n    while i < v.len() invariant acc <= i && i <= v.len() {\n        if v[i] == 0 {\n            i += 1;\n            continue;\n        }\n        acc += 1;\n        i += 1;\n    }\n    return acc;\n}\n\n$no_panic $strict fn multi_inv(v: &[u64]) -> u64\n    ensures result <= v.len()\n{\n    mut i: u64 = 0;\n    mut acc: u64 = 0;\n    while i < v.len() invariant i <= v.len() invariant acc <= i {\n        if v[i] > 2 {\n            acc += 1;\n        }\n        i += 1;\n    }\n    return acc;\n}\n\n$no_panic $strict fn loop_inv(v: &[u64]) -> u64 {\n    mut i: u64 = 0;\n    mut sum: u64 = 0;\n    loop invariant i <= v.len() {\n        if i == v.len() { break; }\n        sum = sum.wrap_add(v[i]);\n        i += 1;\n    }\n    return sum;\n}\n\n$no_panic $strict fn for_inv(v: &[u64]) -> u64 {\n    mut s: u64 = 0;\n    for i in 0..v.len() invariant s <= i {\n        if v[i] > 0 {\n            _ := v[s];\n            s += 1;\n        }\n    }\n    return s;\n}\n\n$no_panic fn var_named_invariant() -> u64 {\n    mut invariant: u64 = 0;\n    while invariant < 5 {\n        invariant += 1;\n    }\n    return invariant;\n}\n\nfn main() {\n    v := []u64[0, 3, 0, 5, 1];\n    a := count_pos(&v[..]);\n    b := multi_inv(&v[..]);\n    c := loop_inv(&v[..]);\n    d := for_inv(&v[..]);\n    e := var_named_invariant();\n    println(f\"{a},{b},{c},{d},{e}\");\n}\n",
+    "stdout": "3,2,9,3,5\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native",
+      "llvm"
+    ],
+    "note": "Wave A5: verified loop invariants on while, loop, and for (entry, backedge, continue, post-loop) + contextual keyword"
+  },
+  {
+    "name": "a5-loop-invariant-bogus-reject",
+    "source": "$strict fn bad(v: &[u64]) -> u64 {\n    mut i: u64 = 0;\n    mut acc: u64 = 0;\n    while i < v.len() invariant acc <= i {\n        acc += 2;\n        i += 1;\n    }\n    return acc;\n}\nfn main() { v := []u64[1, 2]; _ := bad(&v[..]); }\n",
+    "reject": true,
+    "diagnostic": [
+      "loop invariant is not proved"
+    ],
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native"
+    ],
+    "note": "Wave A5: $strict rejects unproved loop invariant on backedge"
+  },
+  {
+    "name": "a5-loop-invariant-trap",
+    "source": "fn bad(v: &[u64]) -> u64 {\n    mut i: u64 = 0;\n    mut acc: u64 = 0;\n    while i < v.len() invariant acc <= i {\n        acc += 2;\n        i += 1;\n    }\n    return acc;\n}\nfn main() { v := []u64[1, 2]; _ := bad(&v[..]); }\n",
+    "signal": "SIGABRT",
+    "stderr": "error: refinement violated: acc <= i\n",
+    "targets": [
+      "x86_64",
+      "aarch64",
+      "riscv64"
+    ],
+    "backends": [
+      "native"
+    ],
+    "note": "Wave A5: unproved loop invariant keeps runtime refinement check and traps on violation"
   }
 ]

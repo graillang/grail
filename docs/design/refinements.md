@@ -285,7 +285,7 @@ check it, and a loan can outlive any point where a check could run. Every way to
 | route | where it is refused |
 | --- | --- |
 | `&mut r.f`, also as an argument, held in a binding, given to `exchange` | `field_path`, the last segment of a `&mut` path |
-| a mutating method on the field (`r.items.push(x)`, `swap`, `pop`, ...) | `ref_refuse_field_receiver` in the vector methods, and the receiver autoref of a `&mut self` method |
+| a user `&mut self` method on a refined field (or mutating through an outer refined field `outer.inner.items.push(x)`) | receiver autoref (`ref_receiver_field_info`); direct built-in vector/`bytes` mutators (`r.items.push(x)`, `clear`, `pop`, `swap`, `reverse`, ...) automatically re-check the field and cross-field predicates (`ref_recheck_mutated_field`, skipping re-check on `swap`/`reverse`/`reserve` when predicates only constrain `.len()`/`.is_empty()`) |
 | a record pattern through a `&mut` scrutinee binding a non-copy field | the record pattern (a copy field is bound by value) |
 | `for x in &mut r.items` | the `&mut r.items` it is written with |
 | a closure | closures capture by move; a write in the body is a field write and is checked |
@@ -323,8 +323,11 @@ of another type, is refused at the struct (`ref_field_pred_names`).
 - **No `&mut`** to any field a predicate reads (`ref_field_refined` asks every predicate of the
   record), except element writes (`r.data[i] = v`) and `&mut [T]` slice views (`&mut r.data[..]`,
   `&mut r.data` coerced to `&mut [T]`) when every predicate on the record that mentions `data`
-  only calls `.len()` or `.is_empty()`. Length-changing methods (`push`, `pop`, `clear`, `resize`)
-  and `&mut r.data` as `&mut []T` remain refused; whole-field replacement `r.data = v` re-checks.
+  only calls `.len()` or `.is_empty()`. Built-in vector/`bytes` mutators (`push`, `pop`, `clear`, `truncate`, `insert`, `remove`, `swap`,
+  `reverse`, etc.) automatically re-check every affected field predicate after mutating (eliding
+  the check when statically proved, or on `swap`/`reverse`/`reserve` for length-only predicates);
+  raw `&mut r.data` as `&mut []T` and user `&mut self` methods remain refused, and whole-field
+  replacement `r.data = v` re-checks.
 - **A reader** through any tracked root (`r: R`, `mut r: R`, `r: &R`, `r: &mut R`, `&self`, `&mut self`)
   gets every predicate that reads the field, with each field (or `self.field`) renamed to its path.
 - **`$strict` on impl methods**: `$strict` is accepted on inherent and interface `impl` methods

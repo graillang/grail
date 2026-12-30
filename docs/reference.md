@@ -183,7 +183,8 @@ for the glibc-exact parity tests (`docs/stability.md`), not a second math API.
   `v.remove(at: u64) -> T` (removes and returns the owned element, shifting left; traps if `at >= len`),
   `v.split_off(at: u64) -> []T` (moves `v[at..]` into a new owned vector and truncates `v` to `at`;
   traps if `at > len`), `v.truncate(len: u64)`, `v.clear()`, `v.swap(a: u64, b: u64)`,
-  `v.reverse()`, and `v.append(other: []T)`.
+  `v.reverse()`, and `v.append(other: []T)`. `reverse()`, statically proved `swap(a, b)`,
+  `[u8]::sort()`, and `[i8]::sort()` satisfy `$no_panic $no_alloc`.
 - **Optional element access:** `s.get(i)`, `s.first()` and `s.last()` work on vectors and
   slices, including byte views. They return `(&T)?` without allocation or panic. The borrow
   cannot outlive the source. Use `s[i]` when an invalid index is a programming error.
@@ -576,9 +577,9 @@ Supported pattern forms (nestable to arbitrary depth, including owned payloads):
 
 ### Loops, Labels, `defer`, and `errdefer`
 
-- `while cond { ... }` and `while Pattern := expr { ... }`.
-- `loop { ... }` — infinite loop expression; `break value;` exits with `value`.
-- `for` loops:
+- `while cond [invariant pred ...] { ... }` and `while Pattern := expr { ... }`.
+- `loop [invariant pred ...] { ... }` — infinite loop expression; `break value;` exits with `value`.
+- `for ... [invariant pred ...] { ... }` loops (contextual `invariant` clauses are checked on loop entry, before each `continue`, and on the loop backedge; retained after loop exit when preserved on all `break` paths; variables named `invariant` remain valid):
   - `for i in n` (iterates `0..n` with `i < n` proved as a refinement fact),
   - `for i in a..b` / `for i in a..=b`,
   - `for x in vec` (copies scalar and shared-borrow elements `&T` / `&str` / `&[T]` / `&dyn I` by value while keeping `vec` live and preserving borrow loans; moves owned and exclusive elements out, consuming `vec`),
@@ -705,7 +706,8 @@ fn main() {
   without copying; compound assignments (`+=`, etc.) follow automatically, including through
   exclusive references (`r.* += rhs`, `s.* += "x"` on `&mut string`, and `a.* += rhs` via
   `ops::*`). Mutable slices `&mut [T]` also support in-place `.swap(i, j)` and `.reverse()` for any
-  element type `T`.
+  element type `T` (`reverse()`, proved `swap(i, j)`, `[u8]::sort()`, and `[i8]::sort()` are
+  `$no_panic $no_alloc`).
 - **Opaque return types (`-> some Interface`, S17):**
   - A function or inherent method may hide its concrete return type behind `-> some Interface`
     (with optional fixed associated types and extra bounds: `-> some iter::Iterator<Item = u64> + Send`,
@@ -1113,7 +1115,14 @@ fn main() {
 - **Function contracts:** `requires <bool_expr>` and `ensures <bool_expr>` clauses after the
   parameter list and result type (`result` names the return value in `ensures`).
 - **Field predicates:** `struct Span { lo: u64, hi: u64 requires lo <= hi }`. Checked on construction
-  and writes; mutable borrows of refined fields are refused so invariants cannot be bypassed.
+  and writes; built-in mutating methods on refined vector/`bytes` fields (`push`, `pop`, `clear`,
+  `truncate`, `insert`, `remove`, `swap`, `reverse`, etc.) automatically re-check the field and
+  cross-field predicates after mutating (eliding the check when statically proved, or when
+  `swap`/`reverse`/`reserve` runs on a length-only predicate), while raw `&mut r.f` borrows and
+  user `&mut self` methods remain refused so invariants cannot be bypassed.
+- **Loop invariants:** `while`, `loop`, and `for` accept one or more contextual `invariant <bool_expr>`
+  clauses before `{`, proved or checked at entry, `continue`, and backedge, seeded at the loop
+  header, and retained post-loop when preserved on every `break` path.
 - **Proof and fallback:** A flow-sensitive difference-logic prover (connected-component
   single-source Bellman-Ford, independently verified by `compiler/validate.grl`) tracks linear
   comparisons (`<`, `<=`, `==`, `!=`, parenthesized, commutative `c + x`, and wrap-sound same-sign
@@ -1123,8 +1132,11 @@ fn main() {
   wrap-safe self-updates (`i += 1`, unsigned `j -= k` upper-bound preservation), `while` guards
   with mixed comparison and non-atom conjuncts, binary-search midpoints (`lo + (hi - lo) / 2`,
   `lo + ((hi - lo) >> 1)`, `(lo + hi) / 2`, split `half := (hi - lo) / 2; mid := lo + half`,
-  and `while lo <= hi` with `hi = mid - 1`), byte literals (`b'0'..=b'9'`), inclusive/linear
-  `for` ranges, braced and braceless `match` literal/range arms, and `assert`s. Proved calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep
+  and `while lo <= hi` with `hi = mid - 1`), unsigned division bounds (`i < n / 2` -> `2 * i + 1 < n`),
+  bounded monotone `for`-loop counters (`c += 1` at most once per iteration -> `c <= i`),
+  disjunctive `while`/`if` guards (`while i < a.len() || j < b.len()`), `if`/`else` branch fact joins,
+  break-checked speculative loop preservation, verified loop `invariant` clauses, byte literals
+  (`b'0'..=b'9'`), inclusive/linear `for` ranges, braced and braceless `match` literal/range arms, and `assert`s. Proved calls jump directly to a zero-overhead `<sym>.proved` entry; unproved calls keep
   their runtime check. A call whose constant arguments violate a constant predicate (such as `f(0)`
   for `requires x > 0`) is a compile error; length-dependent predicates on a borrowed slice view are
   checked at run time unless the prover can fold the length.
