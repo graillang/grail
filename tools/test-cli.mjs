@@ -929,7 +929,7 @@ fn main() {
   assert.match(query('idle'), /parts::idle: template promises no_alloc/);
   assert.equal(alloc('idle').declared, true);
   assert.deepEqual(alloc('both').callables, [{parameter: 'cb', type: '$no_block Fn<drop($no_alloc)>(T) -> u64'}]);
-  assert.match(query('indirect'), /callback f: \$no_block Fn<drop\(\$no_block\)>\(u64\) -> u64/);
+  assert.match(query('indirect'), /callback f: \$no_block Fn\(u64\) -> u64/);
   assert.match(query('param'), /callback f: Fn\(T\) -> T/);
   assert.match(query('handoff'), /callback send: FnOnce\(Item\) -> Value/);
   assert.deepEqual(alloc('handoff').callables, [{parameter: 'send', type: 'FnOnce(Item) -> Value'}]);
@@ -3113,7 +3113,7 @@ fn main() { f(); }
   const t33dir = mkdtempSync(join(tmpdir(), 'grail-t33-pats-'));
   const wildBlockSrc = [
     'fn calc(fail: bool) -> string!u64 {',
-    '    if fail { "oops".to_string() } else { 42 }',
+    '    if fail { Err("oops".to_string()) } else { 42 }',
     '}',
     'fn go(fail: bool) -> u64 {',
     '    x: u64? = Some(8);',
